@@ -22,7 +22,7 @@ import threading
 import typing
 import unittest
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from unittest import mock
 
 import numpy
@@ -3345,10 +3345,35 @@ def gqa_split_decode_test_cases():
         yield f"b{b}_past{s2}_buf{s2 + 1 + extra}_nh{n}_{n2}_rot{rotary}_pkd{packed}_qknorm{qk_norm}_pid{pid}", config
 
 
+def gqa_split_decode_rejected_test_cases():
+    base = GQAConfig(
+        batch_size=2,
+        q_sequence_length=1,
+        kv_sequence_length=1,
+        past_kv_sequence_length=300,
+        buffer_sequence_length=309,
+        num_heads=32,
+        kv_num_heads=4,
+        head_size=128,
+        rotary=True,
+        rotary_interleaved=False,
+        packed=False,
+        share_buffer=True,
+        has_qk_norm=True,
+    )
+    cases = {
+        "group4": replace(base, kv_num_heads=8),
+        "head64": replace(base, head_size=64),
+        "local_window": replace(base, local_window_size=128),
+        "softcap": replace(base, softcap=50.0),
+        "interleaved_rope": replace(base, rotary_interleaved=True),
+    }
+    yield from cases.items()
+
+
 def get_attention_kernel_debug_info(run_func):
-    with scoped_env_var("ORT_ENABLE_ATTENTION_KERNEL_DEBUG_INFO", "1"):
-        with CaptureStdout() as captured:
-            run_func()
+    with scoped_env_var("ORT_ENABLE_ATTENTION_KERNEL_DEBUG_INFO", "1"), CaptureStdout() as captured:
+        run_func()
     return captured.output.decode(errors="replace")
 
 
@@ -3461,6 +3486,25 @@ class TestGQASplitDecode(unittest.TestCase):
             info = get_attention_kernel_debug_info(run)
         self.assertNotIn("SplitDecode=1", info)
 
+    @parameterized.expand(gqa_split_decode_rejected_test_cases())
+    def test_gqa_split_decode_rejected_shapes(self, name, config):
+        # Opted in, but outside the shapes split decode handles: another backend runs and parity still holds.
+        def run():
+            parity_check_gqa_past(
+                config=config,
+                ep="CUDAExecutionProvider",
+                device="cuda",
+                torch_type=torch.float16,
+                ort_type=TensorProto.FLOAT16,
+                causal=True,
+                rtol=rtol["fp16"],
+                atol=atol["fp16"],
+            )
+
+        with scoped_env_var("ORT_GQA_SPLIT_DECODE", "1"):
+            info = get_attention_kernel_debug_info(run)
+        self.assertNotIn("SplitDecode=1", info)
+
     @staticmethod
     def _tokens(batch, steps, seed):
         gen = torch.Generator(device="cuda").manual_seed(seed)
@@ -3476,8 +3520,8 @@ class TestGQASplitDecode(unittest.TestCase):
         pasts = [[5, 900], [6, 901], [127, 2047], [128, 4095], [3000, 0], [64, 1]]
         graph = _SplitDecodeRunner(batch, capacity, split_decode=True, cuda_graph=True)
         ref = _SplitDecodeRunner(batch, capacity, split_decode=False)
-        for past, (q, k, v) in zip(pasts, self._tokens(batch, len(pasts), seed=1), strict=True):
-            past = torch.tensor(past, dtype=torch.int32, device="cuda")
+        for past_lens, (q, k, v) in zip(pasts, self._tokens(batch, len(pasts), seed=1), strict=True):
+            past = torch.tensor(past_lens, dtype=torch.int32, device="cuda")
             out = graph.step(q, k, v, past)
             expected = ref.step(q, k, v, past)
             torch.testing.assert_close(out, expected, rtol=rtol["fp16"], atol=atol["fp16"])

@@ -1048,8 +1048,8 @@ Status GroupQueryAttention<T, U>::ComputeInternal(OpKernelContext* context) cons
        IsGQABackendPermitted(execution_phase, GQAReachableBackend::Flash));
   data.use_flash_attention = use_flash_attention;
 
-  // Single-token decode on the regular Flash path (PrepareQKV appends the token, then attention):
-  // run the split decode kernel instead of the flash split-KV + combine kernels.
+  // Single-token decode on the regular Flash path: LaunchGqaSplitDecodePrep and the split decode kernel run
+  // in place of PrepareQKV and the flash split-KV + combine kernels.
   data.use_split_decode = split_decode_shape_ok && use_flash_attention && !data.use_flash_attention_fast_decode;
   if (data.use_split_decode) {
     // The launched split count does not depend on the sequence lengths, so it is the same in every graph replay.

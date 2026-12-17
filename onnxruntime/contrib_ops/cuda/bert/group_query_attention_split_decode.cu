@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 
+#include "core/providers/cuda/cu_inc/common.cuh"
 #include "core/providers/cuda/cuda_common.h"
 
 namespace onnxruntime {
@@ -76,6 +77,11 @@ __global__ void __launch_bounds__(32) GqaSplitDecodePrepKernel(
     }
     if (do_rotary) {
       const int64_t pos = position_ids != nullptr ? position_ids[b] : static_cast<int64_t>(past);
+#if !defined(NDEBUG)
+      if (lane == 0) {
+        CUDA_KERNEL_ASSERT(pos >= 0 && pos < static_cast<int64_t>(rope_max_pos));
+      }
+#endif
       if (pos >= 0 && pos < rope_max_pos) {
         half pair[4];
 #pragma unroll
@@ -201,7 +207,7 @@ __global__ void __launch_bounds__(kThreads, 1) GqaSplitDecodeKernel(const half* 
   __shared__ float s_w[kGroup][kGqaSplitDecodeMaxSplits];
   __shared__ float s_inv[kGroup];
   __shared__ bool s_last;
-  auto& s_red = *reinterpret_cast<float(*)[kWarps][kGroup][kHead]>(s_ring);
+  auto& s_red = *reinterpret_cast<float (*)[kWarps][kGroup][kHead]>(s_ring);
 
   const int kvh = blockIdx.x, split = blockIdx.y, b = blockIdx.z, tid = threadIdx.x;
   const int warp = tid / 32, lane = tid % 32, g = lane / 4, r = lane % 4;
@@ -432,15 +438,10 @@ __global__ void __launch_bounds__(kThreads, 1) GqaSplitDecodeKernel(const half* 
 
 constexpr size_t RingBytes(int stages) { return sizeof(uint4) * kWarps * stages * 2 * kStep * 16; }
 
-// Ring depth for this device: 4 steps (128 KB) where the per-block opt-in shared memory allows it (sm_80,
-// sm_87, sm_90), else 3 (96 KB, within the 99 KB of sm_86, sm_89 and sm_120).
-int RingStages() {
-  int device = 0, optin = 0;
-  if (cudaGetDevice(&device) != cudaSuccess ||
-      cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) != cudaSuccess) {
-    return 3;
-  }
-  return optin >= static_cast<int>(RingBytes(4)) + 4096 ? 4 : 3;  // + the static shared variables
+// Ring depth: 4 steps (128 KB) where the per-block opt-in shared memory allows it (sm_80, sm_87, sm_90),
+// else 3 (96 KB, within the 99 KB of sm_86, sm_89 and sm_120).
+int RingStages(size_t shared_mem_per_block_optin) {
+  return shared_mem_per_block_optin >= RingBytes(4) + 4096 ? 4 : 3;  // + the static shared variables
 }
 
 template <int kStages>
@@ -451,7 +452,7 @@ Status Launch(cudaStream_t stream, dim3 grid, const half* q, const half* k_cache
   ORT_RETURN_IF_ERROR(CUDA_CALL(
       cudaFuncSetAttribute(GqaSplitDecodeKernel<kStages>, cudaFuncAttributeMaxDynamicSharedMemorySize, kBytes)));
   GqaSplitDecodeKernel<kStages><<<grid, kThreads, kBytes, stream>>>(q, k_cache, v_cache, output, total_seq_lens,
-                                                                     scale, capacity, partials, counters);
+                                                                    scale, capacity, partials, counters);
   return CUDA_CALL(cudaGetLastError());
 }
 
@@ -496,8 +497,9 @@ Status LaunchGqaSplitDecodePrep(cudaStream_t stream, const half* packed_qkv, con
 
 Status LaunchGqaSplitDecode(cudaStream_t stream, const half* q, const half* k_cache, const half* v_cache, half* output,
                             const int* total_seq_lens, float scale, int batch_size, int kv_num_heads, int capacity,
-                            int max_splits, float* partials, unsigned int* counters) {
-  const int stages = RingStages();
+                            int max_splits, float* partials, unsigned int* counters,
+                            size_t shared_mem_per_block_optin) {
+  const int stages = RingStages(shared_mem_per_block_optin);
   const dim3 grid(kv_num_heads, max_splits, batch_size);
   return stages == 4 ? Launch<4>(stream, grid, q, k_cache, v_cache, output, total_seq_lens, scale, capacity, partials,
                                  counters)

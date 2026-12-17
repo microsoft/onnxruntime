@@ -1253,8 +1253,8 @@ Status FlashAttention(
       return LaunchGqaSplitDecode(stream, q_out, data.present_key, data.present_value, data.output,
                                   data.total_seq_lens, scale, batch_size, kv_num_heads,
                                   parameters.seqlen_present_kv_cache, data.split_decode_max_splits,
-                                  data.split_decode_partials,
-                                  data.split_decode_counters);
+                                  data.split_decode_partials, data.split_decode_counters,
+                                  device_prop.sharedMemPerBlockOptin);
     }
   }
 

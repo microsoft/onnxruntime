@@ -15,7 +15,7 @@ namespace contrib {
 namespace cuda {
 
 // Single-token decode attention for GroupQueryAttention on a BNSH fp16 KV cache that already holds
-// the new token (PrepareQKV has appended it).
+// the new token (LaunchGqaSplitDecodePrep has appended it; PrepareQKV does not run on this path).
 //
 // The flash path for this case launches a split-KV kernel over all query heads, a combine kernel and
 // two memsets of the split accumulators. This kernel runs one CTA per (batch, kv head, split); its warps
@@ -62,9 +62,11 @@ Status LaunchGqaSplitDecodePrep(cudaStream_t stream, const half* packed_qkv, con
 // q:       [batch, 1, num_heads, head_size] (BSNH, rotated/normalized)
 // k_cache: [batch, kv_num_heads, capacity, head_size] (BNSH), v_cache likewise
 // output:  [batch, 1, num_heads * head_size]
+// shared_mem_per_block_optin: cudaDeviceProp::sharedMemPerBlockOptin of the device; selects the ring depth.
 Status LaunchGqaSplitDecode(cudaStream_t stream, const half* q, const half* k_cache, const half* v_cache, half* output,
                             const int* total_seq_lens, float scale, int batch_size, int kv_num_heads, int capacity,
-                            int max_splits, float* partials, unsigned int* counters);
+                            int max_splits, float* partials, unsigned int* counters,
+                            size_t shared_mem_per_block_optin);
 
 }  // namespace cuda
 }  // namespace contrib
