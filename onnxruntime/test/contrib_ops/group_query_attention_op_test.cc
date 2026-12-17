@@ -4942,6 +4942,33 @@ TEST_P(GroupQueryAttentionBiasTest, CudaMaskedAndNaNRows) {
 #endif
 }
 
+#ifdef USE_CUDA
+// In the last row, key 0 has the highest score and V = 0, so the row must output 0 even for very low scores.
+TEST_P(GroupQueryAttentionBiasTest, CudaKeepsDifferencesOfVeryLowScores) {
+  if (!HasCudaEnvironment(800)) {
+    GTEST_SKIP() << "CUDA SM80 or later not available";
+  }
+  const int seq_len = GetParam();
+  const int last_row = seq_len - 1;
+  const std::vector<float> query(seq_len * 32, 0.0f);
+  const std::vector<float> key(seq_len * 16, 0.0f);
+  std::vector<float> value(seq_len * 16, 2.0f);
+  std::fill_n(value.begin(), 16, 0.0f);
+
+  for (float highest : {-2.1e38f, -3.0e38f}) {
+    SCOPED_TRACE(testing::Message() << "highest score " << highest);
+    std::vector<float> bias(seq_len * seq_len, 0.0f);
+    std::fill_n(bias.begin() + last_row * seq_len, seq_len, highest * 1.1f);
+    bias[last_row * seq_len] = highest;
+    const auto output = RunGQAPromptWithBias<BFloat16>(1, seq_len, 4, 2, 8, 1, 1, query, key, value, bias,
+                                                       GqaTargetEp::kCuda);
+    for (int i = last_row * 32; i < seq_len * 32; ++i) {
+      EXPECT_NEAR(output[i], 0.0f, 0.02f) << "index " << i;
+    }
+  }
+}
+#endif
+
 INSTANTIATE_TEST_SUITE_P(TotalLength, GroupQueryAttentionBiasTest, ::testing::Values(3, 4));
 
 #ifdef USE_CUDA
