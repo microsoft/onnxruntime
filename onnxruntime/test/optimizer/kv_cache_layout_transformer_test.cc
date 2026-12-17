@@ -2943,9 +2943,14 @@ TEST(DynamicSparseAttentionKvFormatCudaTest, K8v4WideRangeBf16QueryMatchesRefere
     SCOPED_TRACE(requires_shrinking_scale);
     auto step = RandomDsaStep(/*past=*/0, /*seq=*/4, 1.0e5f, 11);
     if (requires_shrinking_scale) {
-      // Restoring this query's magnitude before dequantization overflows, but the scaled score is finite.
-      std::fill(step.q.begin(), step.q.end(), 0x1p116f);
-      std::fill(step.k.begin(), step.k.end(), 0.0625f);
+      // Two active Hadamard lanes keep the per-lane reference products finite, but their unscaled
+      // tensor-core sum overflows when restored to the original query magnitude.
+      for (size_t i = 0; i < step.q.size(); ++i) {
+        step.q[i] = i % 2 == 0 ? 0x1p116f : 0.0f;
+      }
+      for (size_t i = 0; i < step.k.size(); ++i) {
+        step.k[i] = i % 2 == 0 ? 0.0625f : 0.0f;
+      }
     }
     DsaDynamicKvRun tensor_core, reference;
     ASSERT_STATUS_OK(RunDsaDynamicKv("k8v4", true, /*head_sink=*/false, {step}, tensor_core));
