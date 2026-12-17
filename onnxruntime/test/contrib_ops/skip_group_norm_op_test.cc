@@ -796,5 +796,96 @@ TEST(SkipGroupNormTest, SkipGroupNorm_Cuda_MixedGroupsInOneBlock) {
   test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
 }
 
+namespace {
+
+// One instance, height x width rows of 64 channels in 32 groups of two, zero skip and bias so that S equals X, gamma 1 and
+// beta 0. Y is computed per group in double. x may be empty for an empty height or width.
+template <typename TX>
+void RunSkipGroupNormCudaRows(int64_t height, int64_t width, const std::vector<float>& x, float epsilon,
+                              float abs_error) {
+  constexpr int64_t channels = 64;
+  constexpr int64_t groups = 32;
+  constexpr int64_t channels_per_group = channels / groups;
+  const int64_t hw = height * width;
+
+  std::vector<float> y(x.size());
+  for (int64_t g = 0; g < groups && hw > 0; ++g) {
+    double sum = 0.0;
+    for (int64_t p = 0; p < hw; ++p) {
+      for (int64_t k = 0; k < channels_per_group; ++k) {
+        sum += x[p * channels + g * channels_per_group + k];
+      }
+    }
+    const double mean = sum / static_cast<double>(hw * channels_per_group);
+    double m2 = 0.0;
+    for (int64_t p = 0; p < hw; ++p) {
+      for (int64_t k = 0; k < channels_per_group; ++k) {
+        const double d = x[p * channels + g * channels_per_group + k] - mean;
+        m2 += d * d;
+      }
+    }
+    const double inv_std = 1.0 / std::sqrt(m2 / static_cast<double>(hw * channels_per_group) + epsilon);
+    for (int64_t p = 0; p < hw; ++p) {
+      for (int64_t k = 0; k < channels_per_group; ++k) {
+        const int64_t idx = p * channels + g * channels_per_group + k;
+        y[idx] = static_cast<float>((x[idx] - mean) * inv_std);
+      }
+    }
+  }
+
+  const std::vector<int64_t> dims{1, height, width, channels};
+  const std::vector<int64_t> channel_dims{channels};
+  OpTester test("SkipGroupNorm", 1, onnxruntime::kMSDomain);
+  test.AddAttribute<float>("epsilon", epsilon);
+  test.AddAttribute<int64_t>("groups", groups);
+  test.AddAttribute<int64_t>("activation", 0);
+  test.AddAttribute<int64_t>("channels_last", 1);
+  test.AddInput<TX>("X", dims, GetTypedArray<TX>(x));
+  test.AddInput<float>("gamma", channel_dims, std::vector<float>(channels, 1.0f));
+  test.AddInput<float>("beta", channel_dims, std::vector<float>(channels, 0.0f));
+  test.AddInput<TX>("skip", dims, GetTypedArray<TX>(std::vector<float>(x.size(), 0.0f)));
+  test.AddInput<TX>("bias", channel_dims, GetTypedArray<TX>(std::vector<float>(channels, 0.0f)));
+  test.AddOutput<TX>("Y", dims, GetTypedArray<TX>(y), false, 0.0f, abs_error);
+  test.AddOutput<TX>("S", dims, GetTypedArray<TX>(x), false, 0.0f, abs_error);
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCudaExecutionProvider());
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
+
+}  // namespace
+
+// hw = 1031 is one block of 2062 values per group, so it takes the chunked path of the sum kernel, where an overflowing
+// chunk is accumulated again by the thread itself. Row 0 starts the first chunk of 128 rows, and its first channel of
+// each group is the anchor of that chunk: +2^63 next to -2^63 makes the shifted square 2^128, which is not finite. M2 of
+// the group is 2^127, which is. The other chunks are all zero and keep their unscaled result. The S output, written by
+// both passes, has to equal X.
+TEST(SkipGroupNormTest, SkipGroupNorm_Cuda_ChunkedOverflowRetry) {
+  if (DefaultCudaExecutionProvider().get() == nullptr) {
+    GTEST_SKIP() << "CUDA EP is not available";
+  }
+
+  constexpr int64_t channels = 64;
+  const float magnitude = std::ldexp(1.0f, 63);
+  std::vector<float> x(static_cast<size_t>(1031 * channels), 0.0f);
+  for (int64_t c = 0; c < channels; c += 2) {
+    x[static_cast<size_t>(c)] = magnitude;
+    x[static_cast<size_t>(c + 1)] = -magnitude;
+  }
+  RunSkipGroupNormCudaRows<float>(1031, 1, x, 1e-5f, 1e-3f);
+}
+
+// An empty height or width has no values to normalize. The launch used to divide by an hw block size of zero.
+TEST(SkipGroupNormTest, SkipGroupNorm_Cuda_EmptySpatialInput) {
+  if (DefaultCudaExecutionProvider().get() == nullptr) {
+    GTEST_SKIP() << "CUDA EP is not available";
+  }
+
+  for (const auto& [height, width] : {std::pair<int64_t, int64_t>{0, 1}, std::pair<int64_t, int64_t>{1, 0}}) {
+    RunSkipGroupNormCudaRows<float>(height, width, {}, 1e-5f, 1e-3f);
+    RunSkipGroupNormCudaRows<MLFloat16>(height, width, {}, 1e-5f, 1e-3f);
+  }
+}
+
 }  // namespace test
 }  // namespace onnxruntime

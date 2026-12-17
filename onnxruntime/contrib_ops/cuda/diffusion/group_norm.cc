@@ -249,6 +249,12 @@ Status GroupNorm::ComputeInternal(OpKernelContext* context) const {
     }
   }
 
+  // Nothing to normalize. Both outputs, including the optional add_out, are already allocated with the input shape, and
+  // the launch below would divide by an hw block size of zero.
+  if (input->Shape().Size() == 0) {
+    return Status::OK();
+  }
+
   auto workspace = GetScratchBuffer<void>(GetGroupNormWorkspaceSizeInBytes(batch_size, num_groups_,
                                                                            static_cast<size_t>(height) * width),
                                           GetComputeStream(context));

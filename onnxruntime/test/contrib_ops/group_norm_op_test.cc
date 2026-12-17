@@ -1209,5 +1209,36 @@ TEST(GroupNormTest, GroupNorm_Cuda_LargeDeltaFinalizeMerge) {
   RunGroupNormCuda<float>(shape, x, false, 5e-3f);
 }
 
+// hw = 1031 is one block of 2062 values per group, so it takes the chunked path of the sum kernel, where an overflowing
+// chunk is accumulated again by the thread itself. Row 0 starts the first chunk of 128 rows, and its first channel of
+// each group is the anchor of that chunk: +2^63 next to -2^63 makes the shifted square 2^128, which is not finite. M2 of
+// the group is 2^127, which is. The other chunks are all zero and keep their unscaled result.
+TEST(GroupNormTest, GroupNorm_Cuda_ChunkedOverflowRetry) {
+  if (DefaultCudaExecutionProvider().get() == nullptr) {
+    GTEST_SKIP() << "CUDA EP is not available";
+  }
+
+  const GroupNormCudaShape shape{1, 1031, 1, 64, 32};
+  const float magnitude = std::ldexp(1.0f, 63);
+  std::vector<float> x(static_cast<size_t>(shape.height * shape.channels), 0.0f);
+  for (int64_t c = 0; c < shape.channels; c += 2) {
+    x[static_cast<size_t>(c)] = magnitude;
+    x[static_cast<size_t>(c + 1)] = -magnitude;
+  }
+  RunGroupNormCuda<float>(shape, x, false, 1e-3f);
+}
+
+// An empty height or width has no values to normalize. The launch used to divide by an hw block size of zero.
+TEST(GroupNormTest, GroupNorm_Cuda_EmptySpatialInput) {
+  if (DefaultCudaExecutionProvider().get() == nullptr) {
+    GTEST_SKIP() << "CUDA EP is not available";
+  }
+
+  for (const GroupNormCudaShape& shape : {GroupNormCudaShape{1, 0, 1, 64, 32}, GroupNormCudaShape{1, 1, 0, 64, 32}}) {
+    RunGroupNormCuda<float>(shape, {}, false, 1e-3f);
+    RunGroupNormCuda<MLFloat16>(shape, {}, false, 1e-3f);
+  }
+}
+
 }  // namespace test
 }  // namespace onnxruntime
