@@ -111,7 +111,8 @@ Status RouterGateUpProj<T>::PrePack(const Tensor& tensor, int input_idx, Allocat
   CUDA_RETURN_IF_ERROR(cudaStreamSynchronize(cudaStreamLegacy));
   if (enable_shexp_w8a8_prefill_ && GetDeviceProp().major >= 12) {
     ORT_RETURN_IF_ERROR(CheckQ8PrefillWeightRange(dst_scale, static_cast<size_t>(k / 32),
-                                                  static_cast<size_t>(rest), enable_shexp_w8a8_prefill_));
+                                                  static_cast<size_t>(rest), !is_bf16,
+                                                  enable_shexp_w8a8_prefill_));
   }
 
   packed_buf_ = std::move(buf);

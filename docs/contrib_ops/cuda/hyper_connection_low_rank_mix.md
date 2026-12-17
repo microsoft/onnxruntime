@@ -43,10 +43,11 @@ scratch memory does not grow with prompt length:
 * `0` (default): off.
 * `1`: W8A8 down projection while keeping the rounded 16-bit normalized streams for
   pre-output mix, inject-gate, and nonfinite row fallback (4,096-row chunks).
-* `2`: fastest mode; omits the 16-bit normalized stream buffer and reuses the
-  quantized INT8 streams in pre-output mix and inject-gate (8,192-row chunks). This
-  avoids the extra 16-bit stream DRAM traffic and reduces peak scratch, trading
-  accuracy when a single normalized channel outlier dominates a row's INT8 scale.
+* `2`: uses the quantized INT8 streams in pre-output mix and inject-gate
+  (8,192-row chunks). A 16-bit fallback preserves rows containing non-finite
+  normalized values; ordinary rows use the INT8 representation. This avoids
+  16-bit stream traffic for ordinary rows, trading accuracy when a single
+  normalized channel outlier dominates a row's INT8 scale.
 
 This session option accepts `0`, `1`, or `2` and overrides `ORT_HC8_W8A8_DOWN_PREFILL`.
 

@@ -130,7 +130,7 @@ Status HyperConnectionLowRankMix<T>::PrePack(const Tensor& tensor, int input_idx
       if (hc8_w8a8_down_prefill_mode_ > 0 && GetDeviceProp().major >= 12) {
         bool usable = false;
         ORT_RETURN_IF_ERROR(CheckQ8PrefillWeightRange(dst_scale, static_cast<size_t>(rows / 32),
-                                                      static_cast<size_t>(cols), usable));
+                                                      static_cast<size_t>(cols), std::is_same_v<T, MLFloat16>, usable));
         if (!usable) {
           hc8_w8a8_down_prefill_mode_ = 0;
         }

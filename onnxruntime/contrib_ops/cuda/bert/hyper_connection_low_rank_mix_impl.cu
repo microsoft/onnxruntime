@@ -4143,7 +4143,15 @@ __global__ void __launch_bounds__(256, 3)
 
       const auto load_hn = [&](int64_t row, float ha) -> float2 {
         if constexpr (kHnInt8) {
-          if (!isfinite(ha)) return make_float2(NAN, NAN);
+          if (!isfinite(ha)) {
+            if (hn == nullptr) return make_float2(NAN, NAN);
+            const uint32_t bits = __ldg(reinterpret_cast<const uint32_t*>(hn + row * kK + k_idx));
+            if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+              return __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bits));
+            } else {
+              return __half22float2(*reinterpret_cast<const half2*>(&bits));
+            }
+          }
           const uint32_t h2 =
               static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(hn_i8 + row * kK + k_idx)));
           const uint32_t b2 = h2 ^ 0x8080u;
@@ -4166,8 +4174,10 @@ __global__ void __launch_bounds__(256, 3)
         pre_sum[n][1] = fmaf(hv1, g1, pre_sum[n][1]);
         if constexpr (kHnInt8) {
           // Dequantize before the inject dot product; unscaled INT8 values can overflow it.
-          hv0 = (hv0 * (1.0f / 127.0f)) * ha_a;
-          hv1 = (hv1 * (1.0f / 127.0f)) * ha_a;
+          if (isfinite(ha_a) || hn == nullptr) {
+            hv0 = (hv0 * (1.0f / 127.0f)) * ha_a;
+            hv1 = (hv1 * (1.0f / 127.0f)) * ha_a;
+          }
         }
         inj_a[0] = fmaf(hv0, wf[0], fmaf(hv1, wf[4], inj_a[0]));
         inj_a[1] = fmaf(hv0, wf[1], fmaf(hv1, wf[5], inj_a[1]));
@@ -4181,8 +4191,10 @@ __global__ void __launch_bounds__(256, 3)
         pre_sum[n][2] = fmaf(hv0, g2, pre_sum[n][2]);
         pre_sum[n][3] = fmaf(hv1, g3, pre_sum[n][3]);
         if constexpr (kHnInt8) {
-          hv0 = (hv0 * (1.0f / 127.0f)) * ha_b;
-          hv1 = (hv1 * (1.0f / 127.0f)) * ha_b;
+          if (isfinite(ha_b) || hn == nullptr) {
+            hv0 = (hv0 * (1.0f / 127.0f)) * ha_b;
+            hv1 = (hv1 * (1.0f / 127.0f)) * ha_b;
+          }
         }
         inj_b[0] = fmaf(hv0, wf[0], fmaf(hv1, wf[4], inj_b[0]));
         inj_b[1] = fmaf(hv0, wf[1], fmaf(hv1, wf[5], inj_b[1]));
@@ -4196,26 +4208,24 @@ __global__ void __launch_bounds__(256, 3)
   // Compute combined scale in double when kHnInt8 is enabled so extreme reduction_scale * ha does not overflow FP32.
   const float ha_out_a = (kHnInt8 && row_a < rows) ? __ldg(&hn_amax[row_a]) : 1.0f;
   const float ha_out_b = (kHnInt8 && row_b < rows) ? __ldg(&hn_amax[row_b]) : 1.0f;
-  const float pre_scale_a =
+  const double pre_scale_a =
       kHnInt8
           ? (isfinite(ha_out_a)
-                 ? static_cast<float>(static_cast<double>(ha_out_a) * static_cast<double>(reduction_scale) *
-                                      (1.0 / 127.0))
-                 : NAN)
-          : reduction_scale;
-  const float pre_scale_b =
+                 ? static_cast<double>(ha_out_a) * static_cast<double>(reduction_scale) * (1.0 / 127.0)
+                 : (hn != nullptr ? static_cast<double>(reduction_scale) : NAN))
+          : static_cast<double>(reduction_scale);
+  const double pre_scale_b =
       kHnInt8
           ? (isfinite(ha_out_b)
-                 ? static_cast<float>(static_cast<double>(ha_out_b) * static_cast<double>(reduction_scale) *
-                                      (1.0 / 127.0))
-                 : NAN)
-          : reduction_scale;
+                 ? static_cast<double>(ha_out_b) * static_cast<double>(reduction_scale) * (1.0 / 127.0)
+                 : (hn != nullptr ? static_cast<double>(reduction_scale) : NAN))
+          : static_cast<double>(reduction_scale);
 #pragma unroll
   for (int n = 0; n < 4; ++n) {
     const int c_off = h0 + warp_n * 32 + n * 8 + 2 * t;
     if (row_a < rows) {
-      const float o0 = pre_sum[n][0] * pre_scale_a;
-      const float o1 = pre_sum[n][1] * pre_scale_a;
+      const float o0 = static_cast<float>(static_cast<double>(pre_sum[n][0]) * pre_scale_a);
+      const float o1 = static_cast<float>(static_cast<double>(pre_sum[n][1]) * pre_scale_a);
       if constexpr (std::is_same_v<T, __nv_bfloat16>) {
         *reinterpret_cast<__nv_bfloat162*>(pre_out + row_a * kHidden + c_off) = __floats2bfloat162_rn(o0, o1);
       } else {
@@ -4223,8 +4233,8 @@ __global__ void __launch_bounds__(256, 3)
       }
     }
     if (row_b < rows) {
-      const float o2 = pre_sum[n][2] * pre_scale_b;
-      const float o3 = pre_sum[n][3] * pre_scale_b;
+      const float o2 = static_cast<float>(static_cast<double>(pre_sum[n][2]) * pre_scale_b);
+      const float o3 = static_cast<float>(static_cast<double>(pre_sum[n][3]) * pre_scale_b);
       if constexpr (std::is_same_v<T, __nv_bfloat16>) {
         *reinterpret_cast<__nv_bfloat162*>(pre_out + row_b * kHidden + c_off) = __floats2bfloat162_rn(o2, o3);
       } else {
@@ -4290,7 +4300,7 @@ __global__ void FinalizePostGatePartialsKernel(const float* __restrict__ gate_pa
 
 // Recompute pre_out for any rows whose down activation was non-finite (preserves signed infinities and Inf * 0
 // without adding register pressure to the hot FusedHcUpPreMixInjectHc8Kernel). Exits immediately on finite inputs.
-template <typename T, int kHidden>
+template <typename T, int kHidden, bool kHnInt8 = false>
 __global__ void __launch_bounds__(256)
     FixupNonfiniteHcUpRowsKernel(const uint32_t* __restrict__ nonfinite_flag,
                                  const float* __restrict__ down_scale,
@@ -4306,25 +4316,30 @@ __global__ void __launch_bounds__(256)
   constexpr int64_t kK = 4 * kHidden;
   for (int64_t r = static_cast<int64_t>(blockIdx.x); r < rows; r += static_cast<int64_t>(gridDim.x)) {
     if (isfinite(down_scale[r])) continue;
-    const float ha = (hn == nullptr) ? hn_amax[r] : 1.0f;
-    const float pre_scale =
-        (hn == nullptr)
+    const float ha = kHnInt8 ? hn_amax[r] : 1.0f;
+    const double pre_scale =
+        kHnInt8
             ? (isfinite(ha)
-                   ? static_cast<float>(static_cast<double>(ha) * static_cast<double>(reduction_scale) * (1.0 / 127.0))
-                   : NAN)
-            : reduction_scale;
+                   ? static_cast<double>(ha) * static_cast<double>(reduction_scale) * (1.0 / 127.0)
+                   : static_cast<double>(reduction_scale))
+            : static_cast<double>(reduction_scale);
     for (int h = static_cast<int>(threadIdx.x) * 2; h < kHidden; h += blockDim.x * 2) {
       float acc0 = 0.0f;
       float acc1 = 0.0f;
       for (int b = 0; b < 4; ++b) {
         const int64_t k_idx = static_cast<int64_t>(b) * kHidden + h;
         float hv0, hv1;
-        if (hn != nullptr) {
+        if constexpr (kHnInt8) {
+          if (isfinite(ha)) {
+            hv0 = static_cast<float>(hn_i8[r * kK + k_idx]);
+            hv1 = static_cast<float>(hn_i8[r * kK + k_idx + 1]);
+          } else {
+            hv0 = to_float<T>(hn[r * kK + k_idx]);
+            hv1 = to_float<T>(hn[r * kK + k_idx + 1]);
+          }
+        } else if (hn != nullptr) {
           hv0 = to_float<T>(hn[r * kK + k_idx]);
           hv1 = to_float<T>(hn[r * kK + k_idx + 1]);
-        } else if (isfinite(ha)) {
-          hv0 = static_cast<float>(hn_i8[r * kK + k_idx]);
-          hv1 = static_cast<float>(hn_i8[r * kK + k_idx + 1]);
         } else {
           hv0 = NAN;
           hv1 = NAN;
@@ -4333,8 +4348,8 @@ __global__ void __launch_bounds__(256)
         acc0 = fmaf(hv0, Rnd<T>(SigmoidF32(Rnd<T>(up.x))), acc0);
         acc1 = fmaf(hv1, Rnd<T>(SigmoidF32(Rnd<T>(up.y))), acc1);
       }
-      pre_out[r * kHidden + h] = from_float<T>(acc0 * pre_scale);
-      pre_out[r * kHidden + h + 1] = from_float<T>(acc1 * pre_scale);
+      pre_out[r * kHidden + h] = from_float<T>(static_cast<float>(static_cast<double>(acc0) * pre_scale));
+      pre_out[r * kHidden + h + 1] = from_float<T>(static_cast<float>(static_cast<double>(acc1) * pre_scale));
     }
   }
 }
@@ -4419,6 +4434,15 @@ __global__ void __launch_bounds__(kHidden / 8, 2)
     hn_amax[row] = row_nonfinite ? INFINITY : row_amax;
   }
   if (row_nonfinite) {
+    if constexpr (!kWriteHn) {
+      if (hn != nullptr) {
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+          const int64_t base = row_base + static_cast<int64_t>(c) * kHidden;
+          reinterpret_cast<uint4*>(hn + base)[tid] = Pack8<T>(out_reg[c]);
+        }
+      }
+    }
 #pragma unroll
     for (int c = 0; c < 4; ++c) {
       reinterpret_cast<uint2*>(hn_i8 + row_base + static_cast<int64_t>(c) * kHidden)[tid] = make_uint2(0, 0);
@@ -4630,10 +4654,10 @@ size_t HyperConnectionLowRankMixFusedHc8UpScratchBytes(const HyperConnectionLowR
   const size_t rows = static_cast<size_t>(config.rows);
   const size_t R = static_cast<size_t>(config.rank);
   const size_t num_tiles = static_cast<size_t>(config.hidden / 64);
-  return Align256(rows * R) +                             // down_i8
-         Align256(rows * sizeof(float)) +                 // down_scale
-         Align256(rows * num_tiles * 4 * sizeof(float)) + // gate_partials
-         Align256(sizeof(uint32_t));                      // nonfinite_flag
+  return Align256(rows * R) +                              // down_i8
+         Align256(rows * sizeof(float)) +                  // down_scale
+         Align256(rows * num_tiles * 4 * sizeof(float)) +  // gate_partials
+         Align256(sizeof(uint32_t));                       // nonfinite_flag
 }
 
 template <typename T>
@@ -4708,8 +4732,8 @@ size_t HyperConnectionLowRankMixFusedHc8W8A8ScratchBytes(const HyperConnectionLo
   const size_t features = static_cast<size_t>(config.branches) * static_cast<size_t>(config.hidden);
   const size_t R = static_cast<size_t>(config.rank);
   const size_t num_tiles = static_cast<size_t>(config.hidden / 64);
-  const size_t hn_bytes = epilogue_hn_int8 ? 0 : Align256(chunk_rows * features * sizeof(uint16_t));
-  return hn_bytes +                                                            // hn (mode 1 only)
+  const size_t hn_bytes = Align256(chunk_rows * features * sizeof(uint16_t));
+  return hn_bytes +                                                            // hn and exceptional rows in mode 2
          Align256(chunk_rows * features) +                                     // hn_i8
          Align256(chunk_rows * sizeof(float)) +                                // hn_amax
          Align256(R * features) +                                              // down_col_i8
@@ -4744,7 +4768,7 @@ Status LaunchHyperConnectionLowRankMixFusedHc8W8A8(cublasHandle_t cublas, cudaSt
     };
     const size_t chunk_sz = static_cast<size_t>(max_chunk);
     const size_t hn_elements = chunk_sz * static_cast<size_t>(features);
-    T* hn = epilogue_hn_int8 ? nullptr : reinterpret_cast<T*>(take(hn_elements * sizeof(T)));
+    T* hn = reinterpret_cast<T*>(take(hn_elements * sizeof(T)));
     int8_t* hn_i8 = reinterpret_cast<int8_t*>(take(hn_elements));
     float* hn_amax = reinterpret_cast<float*>(take(chunk_sz * sizeof(float)));
     int8_t* down_col_i8 = reinterpret_cast<int8_t*>(take(static_cast<size_t>(rank) * static_cast<size_t>(features)));
@@ -4778,11 +4802,11 @@ Status LaunchHyperConnectionLowRankMixFusedHc8W8A8(cublasHandle_t cublas, cudaSt
       if (epilogue_hn_int8) {
         if (has_post) {
           NormVec8B4W8A8Kernel<T, true, kHidden, false><<<static_cast<unsigned>(chunk_rows), kNormThreads, 0, stream>>>(
-              streams_c, prev_block_c, prev_gate_c, tensors.norm_scale, nullptr, hn_i8, hn_amax,
+              streams_c, prev_block_c, prev_gate_c, tensors.norm_scale, hn, hn_i8, hn_amax,
               streams_out_c, config.epsilon);
         } else {
           NormVec8B4W8A8Kernel<T, false, kHidden, false><<<static_cast<unsigned>(chunk_rows), kNormThreads, 0, stream>>>(
-              streams_c, nullptr, nullptr, tensors.norm_scale, nullptr, hn_i8, hn_amax, nullptr, config.epsilon);
+              streams_c, nullptr, nullptr, tensors.norm_scale, hn, hn_i8, hn_amax, nullptr, config.epsilon);
         }
       } else {
         if (has_post) {
@@ -4803,7 +4827,7 @@ Status LaunchHyperConnectionLowRankMixFusedHc8W8A8(cublasHandle_t cublas, cudaSt
       if (epilogue_hn_int8) {
         FusedHcUpPreMixInjectHc8Kernel<T, kHidden, true, true><<<grid, 256, 0, stream>>>(
             down_i8, down_amax, tensors.up_q8, static_cast<const half*>(tensors.up_scale_f16),
-            nullptr, hn_i8, hn_amax, tensors.inject_weight, pre_output_c, gate_partials, chunk_rows, rank,
+            hn, hn_i8, hn_amax, tensors.inject_weight, pre_output_c, gate_partials, chunk_rows, rank,
             config.reduction_scale);
       } else {
         FusedHcUpPreMixInjectHc8Kernel<T, kHidden, true, false><<<grid, 256, 0, stream>>>(
@@ -4814,9 +4838,15 @@ Status LaunchHyperConnectionLowRankMixFusedHc8W8A8(cublasHandle_t cublas, cudaSt
       ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
       FinalizePostGatePartialsKernel<T, kNumTiles><<<static_cast<int>(BlocksFor(gate_count)), kThreads, 0, stream>>>(
           gate_partials, post_gate_c, gate_count, config.gate_div, config.gate_mul);
-      FixupNonfiniteHcUpRowsKernel<T, kHidden><<<fixup_blocks, 256, 0, stream>>>(
-          nonfinite_flag, down_amax, nonfinite_down, tensors.up_q8, static_cast<const half*>(tensors.up_scale_f16),
-          hn, hn_i8, hn_amax, pre_output_c, chunk_rows, rank, config.reduction_scale);
+      if (epilogue_hn_int8) {
+        FixupNonfiniteHcUpRowsKernel<T, kHidden, true><<<fixup_blocks, 256, 0, stream>>>(
+            nonfinite_flag, down_amax, nonfinite_down, tensors.up_q8, static_cast<const half*>(tensors.up_scale_f16),
+            hn, hn_i8, hn_amax, pre_output_c, chunk_rows, rank, config.reduction_scale);
+      } else {
+        FixupNonfiniteHcUpRowsKernel<T, kHidden, false><<<fixup_blocks, 256, 0, stream>>>(
+            nonfinite_flag, down_amax, nonfinite_down, tensors.up_q8, static_cast<const half*>(tensors.up_scale_f16),
+            hn, hn_i8, hn_amax, pre_output_c, chunk_rows, rank, config.reduction_scale);
+      }
       return CUDA_CALL(cudaGetLastError());
     };
 
