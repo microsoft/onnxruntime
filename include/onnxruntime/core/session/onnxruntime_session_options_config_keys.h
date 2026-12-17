@@ -980,7 +980,7 @@ static const char* const kOrtSessionOptionsGqaValueLayout = "session.gqa_value_l
 // instead, and load it without them.
 //
 // Global K/V pair: a preset, a symmetric shorthand/spec, or "k=<spec>|v=<spec>".
-// Basic CPU-only minimal builds reject nonempty session.kv_cache.* settings.
+// In basic CPU-only minimal builds, AddSessionConfigEntry rejects nonempty session.kv_cache.* settings.
 static const char* const kOrtSessionOptionsKvCachePreset = "session.kv_cache.preset";
 // Per-side format (overrides the corresponding side of the preset).
 static const char* const kOrtSessionOptionsKvCacheFormatK = "session.kv_cache.format_k";

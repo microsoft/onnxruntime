@@ -427,6 +427,13 @@ ORT_API_STATUS_IMPL(OrtApis::AddSessionConfigEntry, _Inout_ OrtSessionOptions* o
                                  "AddSessionConfigEntry: options, config_key, and config_value must be non-null");
   }
 
+#if defined(ORT_MINIMAL_BUILD) && !defined(ORT_EXTENDED_MINIMAL_BUILD) && !defined(USE_CUDA) && !defined(USE_WEBGPU)
+  constexpr char kKvPrefix[] = "session.kv_cache.";
+  if (*config_value != '\0' && std::strncmp(config_key, kKvPrefix, sizeof(kKvPrefix) - 1) == 0) {
+    return OrtApis::CreateStatus(ORT_NOT_IMPLEMENTED, "KV cache options unsupported.");
+  }
+#endif
+
   SessionOptionSetterKind kind;
   if (!LookupKnownSessionOption(config_key, kind)) {
     return onnxruntime::ToOrtStatus(options->value.config_options.AddConfigEntry(config_key, config_value));

@@ -1,8 +1,6 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-#include <string_view>
-
 #include "core/framework/config_options.h"
 #include "core/common/common.h"
 #include "core/common/logging/logging.h"
@@ -32,27 +30,23 @@ std::string ConfigOptions::GetConfigOrDefault(const std::string& config_key,
 }
 
 Status ConfigOptions::AddConfigEntry(const char* config_key, const char* config_value) noexcept {
-  const std::string_view key{config_key};
+  std::string key = config_key;
   if (key.empty() || key.length() > kMaxKeyLength)
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "Config key is empty or longer than maximum length ",
                            kMaxKeyLength);
 
-  const std::string_view val{config_value};
+  std::string val = config_value;
   if (val.length() > kMaxValueLength)
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
                            "Config value is longer than maximum length: ", kMaxValueLength);
 
-#if defined(ORT_MINIMAL_BUILD) && !defined(ORT_EXTENDED_MINIMAL_BUILD) && !defined(USE_CUDA) && !defined(USE_WEBGPU)
-  if (!val.empty() && key.starts_with("session.kv_cache.")) {
-    return Status(common::ONNXRUNTIME, common::NOT_IMPLEMENTED, "KV cache options are not supported in this build.");
-  }
-#endif
-
-  auto [iter, inserted] = configurations.try_emplace(std::string{key}, val);
-  if (!inserted) {
+  auto iter = configurations.find(config_key);
+  if (iter != configurations.cend()) {
     LOGS_DEFAULT(WARNING) << "Config with key [" << key << "] already exists with value ["
                           << iter->second << "]. It will be overwritten";
-    iter->second = val;
+    iter->second = std::move(val);
+  } else {
+    configurations[std::move(key)] = std::move(val);
   }
 
   return Status::OK();
