@@ -5,13 +5,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <memory>
 #include <type_traits>
 #include <vector>
 
 #include "core/common/float16.h"
 #include "core/common/safeint.h"
 #include "core/framework/tensor.h"
-#include "core/mlas/inc/mlas.h"
 #include "core/platform/threadpool.h"
 #include "core/providers/cpu/nn/group_norm_helper.h"
 #include "core/util/force_inline.h"
@@ -159,15 +159,20 @@ void RunGroupNorm(concurrency::ThreadPool* thread_pool, const T* x, const T* sca
     const size_t channels = SafeInt<size_t>(p.num_channels);
     scale_float.resize(channels);
     bias_float.resize(channels);
-    for (size_t c = 0; c < channels; ++c) {
-      scale_float[c] = scale[c].ToFloat();
-      bias_float[c] = bias[c].ToFloat();
-    }
+    NarrowToFloat(scale, scale_float.data(), channels);
+    NarrowToFloat(bias, bias_float.data(), channels);
   }
 
   concurrency::ThreadPool::TryParallelFor(
       thread_pool, num_tasks, cost,
       [&](ptrdiff_t first, ptrdiff_t last) {
+        std::unique_ptr<float[]> scratch;
+        size_t count = 0;
+        if constexpr (is_narrow_float_v<T>) {
+          count = SafeInt<size_t>(p.group_size);
+          scratch.reset(new float[count]);
+        }
+
         for (ptrdiff_t task = first; task < last; ++task) {
           const int64_t n = task / p.num_groups;
           const int64_t g = task % p.num_groups;
@@ -175,35 +180,22 @@ void RunGroupNorm(concurrency::ThreadPool* thread_pool, const T* x, const T* sca
           const int64_t offset = (n * p.num_channels + first_channel) * p.spatial_size;
           if constexpr (is_narrow_float_v<T>) {
             // Convert the group to float once (vectorized for fp16), so both stats passes and y read float.
-            const size_t count = SafeInt<size_t>(p.group_size);
-            std::vector<float> scratch(count);
-            if constexpr (std::is_same_v<T, MLFloat16>) {
-              MlasConvertHalfToFloatBuffer(x + offset, scratch.data(), count);
-            } else {
-              for (size_t i = 0; i < count; ++i) {
-                scratch[i] = x[offset + i].ToFloat();
-              }
-            }
+            float* const buf = scratch.get();
+            NarrowToFloat(x + offset, buf, count);
 
-            const RunningStats stats = ComputeStats<C>(scratch.data(), p.group_size);
+            const RunningStats stats = ComputeStats<C>(buf, p.group_size);
             const C mean = static_cast<C>(stats.mean);
             const C inv_std = C(1) / std::sqrt(static_cast<C>(stats.m2 / stats.count) + eps);
             for (int64_t c = 0; c < p.channels_per_group; ++c) {
               const C s = static_cast<C>(scale_float[static_cast<size_t>(first_channel + c)]);
               const C b = static_cast<C>(bias_float[static_cast<size_t>(first_channel + c)]);
-              float* data = scratch.data() + c * p.spatial_size;
+              float* data = buf + c * p.spatial_size;
               for (int64_t i = 0; i < p.spatial_size; ++i) {
                 data[i] = static_cast<float>((static_cast<C>(data[i]) - mean) * inv_std * s + b);
               }
             }
 
-            if constexpr (std::is_same_v<T, MLFloat16>) {
-              MlasConvertFloatToHalfBuffer(scratch.data(), y + offset, count);
-            } else {
-              for (size_t i = 0; i < count; ++i) {
-                y[offset + i] = T(scratch[i]);
-              }
-            }
+            FloatToNarrow(buf, y + offset, count);
           } else {
             NormalizeGroup<T, C>(x + offset, y + offset, scale + first_channel, bias + first_channel,
                                  p.channels_per_group, p.spatial_size, eps);

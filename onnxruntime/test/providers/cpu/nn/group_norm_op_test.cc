@@ -84,11 +84,13 @@ std::vector<double> ReferenceGroupNorm(const std::vector<double>& x, const std::
 // The native kernels are registered for the CPU and CUDA execution providers; run on those only so that the
 // result does not depend on which other providers are built in.
 void RunOnCpuAndCuda(OpTester& test, OpTester::ExpectResult expect_result = OpTester::ExpectResult::kExpectSuccess,
-                     const std::string& expected_failure_string = "") {
+                     const std::string& expected_failure_string = "", bool allow_cpu_fallback = false) {
   test.Config(expect_result, expected_failure_string).ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
   if (auto cuda_ep = DefaultCudaExecutionProvider()) {
     SessionOptions options;
-    ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+    if (!allow_cpu_fallback) {
+      ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+    }
     test.Config(options).ConfigEp(std::move(cuda_ep)).RunWithConfig();
   }
 }
@@ -313,6 +315,35 @@ TEST(GroupNormalizationNativeOpTest, HandChecked) {
   test.AddOutput<float>("Y", {1, 2, 2}, {-2.683271f, -0.894424f, 10.447212f, 11.341635f});
   test.SetOutputTolerance(1e-4f);
   RunOnCpuAndCuda(test);
+}
+
+TEST(GroupNormalizationNativeOpTest, Opset18FunctionBody) {
+  const std::vector<int64_t> dims{2, 4, 2, 3};
+  constexpr int64_t num_groups = 2;
+  constexpr float epsilon = 1e-4f;
+  const std::vector<float> x{
+      -3.f, 1.f, 0.f, 2.f, -1.f, 4.f, 3.f, -2.f, 5.f, 2.f, -4.f, 1.f,
+      6.f, 2.f, 5.f, 9.f, 7.f, 3.f, 10.f, 4.f, 8.f, 5.f, 6.f, 7.f,
+      1.f, 3.f, 2.f, 5.f, 0.f, 4.f, 2.f, 8.f, 6.f, 7.f, 3.f, 9.f,
+      -5.f, -2.f, -7.f, -3.f, -6.f, -4.f, -1.f, -8.f, -4.f, -9.f, -5.f, -2.f};
+  const std::vector<float> scale{1.5f, -0.75f};
+  const std::vector<float> bias{-0.5f, 2.f};
+
+  // Expand the per-group affine parameters for the per-channel reference.
+  const auto y_ref = ReferenceGroupNorm(std::vector<double>(x.begin(), x.end()), dims,
+                                        {scale[0], scale[0], scale[1], scale[1]},
+                                        {bias[0], bias[0], bias[1], bias[1]}, num_groups, epsilon);
+  const std::vector<float> y(y_ref.begin(), y_ref.end());
+
+  OpTester test("GroupNormalization", 18);
+  test.AddAttribute<int64_t>("num_groups", num_groups);
+  test.AddAttribute<float>("epsilon", epsilon);
+  test.AddInput<float>("X", dims, x);
+  test.AddInput<float>("scale", {num_groups}, scale);
+  test.AddInput<float>("bias", {num_groups}, bias);
+  test.AddOutput<float>("Y", dims, y);
+  // The expanded function may place shape-related nodes on CPU in the CUDA session.
+  RunOnCpuAndCuda(test, OpTester::ExpectResult::kExpectSuccess, "", /*allow_cpu_fallback=*/true);
 }
 
 TEST(GroupNormalizationNativeOpTest, NaNAndInfPropagateWithinGroup) {
