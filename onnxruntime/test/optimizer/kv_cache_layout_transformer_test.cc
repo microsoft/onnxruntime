@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <random>
@@ -3612,44 +3613,64 @@ TEST_P(PagedAttentionCptcTest, PresetsMatchReference) {
     auto vs = MakeGpuOrtValue({kNumBlocks, kBlockSize, kKvHeads, vl.side_extent}, u8, vs_d);
     auto btv = MakeGpuOrtValue({1, kNumBlocks}, i32, bt_d);
 
-    auto run_step = [&](int start_tok, int seq_len, const std::vector<float>& values,
-                        std::vector<BFloat16>& out_vec, InferenceSessionWrapper* session = nullptr) -> Status {
-      void* q_d = UploadToDevice(ToBf16(q_f32, static_cast<size_t>(start_tok) * kNumHeads * kHeadDim,
-                                        static_cast<size_t>(seq_len) * kNumHeads * kHeadDim));
-      void* k_d = UploadToDevice(ToBf16(k_f32, static_cast<size_t>(start_tok) * kKvHeads * kHeadDim,
-                                        static_cast<size_t>(seq_len) * kKvHeads * kHeadDim));
-      void* v_d = UploadToDevice(ToBf16(values, static_cast<size_t>(start_tok) * kKvHeads * kHeadDim,
-                                        static_cast<size_t>(seq_len) * kKvHeads * kHeadDim));
-      void* cu_d = UploadToDevice(std::vector<int32_t>{0, seq_len});
-      void* past_d = UploadToDevice(std::vector<int32_t>{start_tok});
+    struct Step {
+      int32_t start;
+      int32_t length;
+      const std::vector<float>& values;
+    };
+    auto run_batch = [&](std::initializer_list<Step> rows, const OrtValue& table,
+                         std::vector<BFloat16>& out_vec, InferenceSessionWrapper& runner) -> Status {
+      std::vector<BFloat16> q, k, v;
+      std::vector<int32_t> cu{0}, past;
+      for (const auto& [start, length, values] : rows) {
+        const auto append = [start, length](std::vector<BFloat16>& dst, const std::vector<float>& src, size_t width) {
+          auto converted = ToBf16(src, start * width, length * width);
+          dst.insert(dst.end(), converted.begin(), converted.end());
+        };
+        append(q, q_f32, kNumHeads * kHeadDim);
+        append(k, k_f32, kKvHeads * kHeadDim);
+        append(v, values, kKvHeads * kHeadDim);
+        cu.push_back(cu.back() + length);
+        past.push_back(start);
+      }
+      const int64_t tokens = cu.back();
+      const int64_t batch = static_cast<int64_t>(rows.size());
+      void* q_d = UploadToDevice(q);
+      void* k_d = UploadToDevice(k);
+      void* v_d = UploadToDevice(v);
+      void* cu_d = UploadToDevice(cu);
+      void* past_d = UploadToDevice(past);
       void* out_d = UploadToDevice(std::vector<BFloat16>(
-          static_cast<size_t>(seq_len) * kNumHeads * kHeadDim, BFloat16(0.0f)));
+          static_cast<size_t>(tokens) * kNumHeads * kHeadDim, BFloat16(0.0f)));
       auto release = gsl::finally([&]() {
         for (void* p : {q_d, k_d, v_d, cu_d, past_d, out_d}) cudaFree(p);
       });
 
-      auto& runner = session ? *session : sess;
       std::unique_ptr<IOBinding> io;
       ORT_RETURN_IF_ERROR(runner.NewIOBinding(&io));
-      ORT_RETURN_IF_ERROR(io->BindInput("q", MakeGpuOrtValue({seq_len, kNumHeads * kHeadDim}, bf16, q_d)));
-      ORT_RETURN_IF_ERROR(io->BindInput("k", MakeGpuOrtValue({seq_len, kKvHeads * kHeadDim}, bf16, k_d)));
-      ORT_RETURN_IF_ERROR(io->BindInput("v", MakeGpuOrtValue({seq_len, kKvHeads * kHeadDim}, bf16, v_d)));
+      ORT_RETURN_IF_ERROR(io->BindInput("q", MakeGpuOrtValue({tokens, kNumHeads * kHeadDim}, bf16, q_d)));
+      ORT_RETURN_IF_ERROR(io->BindInput("k", MakeGpuOrtValue({tokens, kKvHeads * kHeadDim}, bf16, k_d)));
+      ORT_RETURN_IF_ERROR(io->BindInput("v", MakeGpuOrtValue({tokens, kKvHeads * kHeadDim}, bf16, v_d)));
       ORT_RETURN_IF_ERROR(io->BindInput("past_key_values.0.key", pk));
       ORT_RETURN_IF_ERROR(io->BindInput("past_key_values.0.value", pv));
       ORT_RETURN_IF_ERROR(io->BindInput("past_key_values.0.key_side", ks));
       ORT_RETURN_IF_ERROR(io->BindInput("past_key_values.0.value_side", vs));
-      ORT_RETURN_IF_ERROR(io->BindInput("cumulative_seqlens_q", MakeGpuOrtValue({2}, i32, cu_d)));
-      ORT_RETURN_IF_ERROR(io->BindInput("past_seqlens", MakeGpuOrtValue({1}, i32, past_d)));
-      ORT_RETURN_IF_ERROR(io->BindInput("block_table", btv));
-      ORT_RETURN_IF_ERROR(io->BindOutput("out", MakeGpuOrtValue({seq_len, kNumHeads * kHeadDim}, bf16, out_d)));
+      ORT_RETURN_IF_ERROR(io->BindInput("cumulative_seqlens_q", MakeGpuOrtValue({batch + 1}, i32, cu_d)));
+      ORT_RETURN_IF_ERROR(io->BindInput("past_seqlens", MakeGpuOrtValue({batch}, i32, past_d)));
+      ORT_RETURN_IF_ERROR(io->BindInput("block_table", table));
+      ORT_RETURN_IF_ERROR(io->BindOutput("out", MakeGpuOrtValue({tokens, kNumHeads * kHeadDim}, bf16, out_d)));
       ORT_RETURN_IF_ERROR(io->BindOutput("present.0.key", pk));
       ORT_RETURN_IF_ERROR(io->BindOutput("present.0.value", pv));
       ORT_RETURN_IF_ERROR(io->BindOutput("present.0.key_side", ks));
       ORT_RETURN_IF_ERROR(io->BindOutput("present.0.value_side", vs));
       ORT_RETURN_IF_ERROR(runner.Run(*io));
       ORT_RETURN_IF_NOT(cudaDeviceSynchronize() == cudaSuccess, "cudaDeviceSynchronize failed");
-      out_vec = DownloadFromDevice<BFloat16>(out_d, static_cast<size_t>(seq_len) * kNumHeads * kHeadDim);
+      out_vec = DownloadFromDevice<BFloat16>(out_d, q.size());
       return Status::OK();
+    };
+    auto run_step = [&](int32_t start_tok, int32_t seq_len, const std::vector<float>& values,
+                        std::vector<BFloat16>& out_vec, InferenceSessionWrapper* session = nullptr) {
+      return run_batch({{start_tok, seq_len, values}}, btv, out_vec, session ? *session : sess);
     };
 
     auto relative_error = [&](const std::vector<BFloat16>& out, size_t offset) {
@@ -3727,6 +3748,25 @@ TEST_P(PagedAttentionCptcTest, PresetsMatchReference) {
       ASSERT_STATUS_OK(run_step(kTotalSeq - 1, 1, v_f32, out));
       ASSERT_EQ(out.size(), packed_out.size());
       for (size_t i = 0; i < out.size(); ++i) EXPECT_EQ(out[i].val, packed_out[i].val) << i;
+    }
+
+    if (kHeadDim == 32) {
+      // Row 0 reuses the first row's live page IDs. Give both rows distinct values and make only
+      // row 1 finish a sub-block during decode; its earlier prefill covers two sub-blocks per page.
+      constexpr int kOtherPrefill = 415;
+      auto table = MakeGpuOrtValue({2, kNumBlocks / 2}, i32, bt_d);
+      const std::vector<float> negative(v_f32.size(), -2.0f), positive(v_f32.size(), 1.0f);
+      auto check_rows = [](const std::vector<BFloat16>& output, size_t split) {
+        for (size_t i = 0; i < output.size(); ++i) {
+          ASSERT_NEAR(output[i].ToFloat(), i < split ? -2.0f : 1.0f, 0.05f) << i;
+        }
+      };
+      ASSERT_STATUS_OK(run_batch({{0, kPreSeq, negative}, {0, kOtherPrefill, positive}}, table, out, sess));
+      ASSERT_EQ(out.size(), static_cast<size_t>((kPreSeq + kOtherPrefill) * kNumHeads * kHeadDim));
+      check_rows(out, kPreSeq * kNumHeads * kHeadDim);
+      ASSERT_STATUS_OK(run_batch({{kPreSeq, 1, negative}, {kOtherPrefill, 1, positive}}, table, out, sess));
+      ASSERT_EQ(out.size(), static_cast<size_t>(2 * kNumHeads * kHeadDim));
+      check_rows(out, kNumHeads * kHeadDim);
     }
 
     constexpr int kUnchanged = 129;  // Prefix ends one token into a sub-block that will seal.
