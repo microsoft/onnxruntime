@@ -610,7 +610,9 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
                 so.add_session_config_entry("ep.cuda.hyper_connection_hc8_fused_up", fused_up)
                 sessions[fused_up] = ort.InferenceSession(model, so, providers=["CUDAExecutionProvider"])
             with self.subTest(io_elem=io_elem):
-                streams = make_inputs(dtype, 64, C, H, R, False, seed=50)["streams"].numpy()
+                # Exercise the W8A8 down projection on SM120+, and the fused up projection on older devices.
+                rows = 257 if torch.cuda.get_device_capability()[0] >= 12 else 64
+                streams = make_inputs(dtype, rows, C, H, R, False, seed=50)["streams"].numpy()
                 streams[5, 0] = np.nan  # The row's norm, and so its whole down activation row, become NaN.
                 unfused = sessions["0"].run(None, {"streams": streams})
                 pre, gate, streams_out = sessions["1"].run(None, {"streams": streams})
@@ -624,7 +626,8 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
 
     def test_hc8_fused_up_preserves_opposite_infinities(self):
         C, H, R = 4, 2048, 32
-        streams = np.ones((64, C * H), dtype=np.float32)
+        rows = 257 if torch.cuda.get_device_capability()[0] >= 12 else 64
+        streams = np.ones((rows, C * H), dtype=np.float32)
         streams[5] = 0.0
         streams[5, :512] = 1.0
         weights = {

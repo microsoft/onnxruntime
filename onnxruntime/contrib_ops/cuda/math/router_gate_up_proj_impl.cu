@@ -315,12 +315,15 @@ __global__ void __launch_bounds__(256)
   const uint4* x_row = reinterpret_cast<const uint4*>(x + row * k);
 
   float local_max = 0.0f;
+  bool nonfinite = false;
   for (int v = tid; v < vec_k; v += 256) {
     const uint4 raw = __ldg(x_row + v);
     const V* vals = reinterpret_cast<const V*>(&raw);
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-      local_max = fmaxf(local_max, fabsf(ToFloat(vals[i])));
+      const float val = ToFloat(vals[i]);
+      nonfinite |= !isfinite(val);
+      local_max = fmaxf(local_max, fabsf(val));
     }
   }
 #pragma unroll
@@ -331,18 +334,25 @@ __global__ void __launch_bounds__(256)
   const int warp = tid >> 5;
   const int lane = tid & 31;
   if (lane == 0) sm[warp] = local_max;
-  __syncthreads();
+  const bool row_nonfinite = __syncthreads_or(nonfinite) != 0;
   float row_max = 0.0f;
 #pragma unroll
   for (int w = 0; w < 8; ++w) row_max = fmaxf(row_max, sm[w]);
-  if (tid == 0) x_sc[row] = row_max * (1.0f / 127.0f);
-  const float inv = (row_max > 0.0f && isfinite(row_max)) ? (127.0f / row_max) : 0.0f;
+  const float inv = !row_nonfinite && row_max > 0.0f ? 127.0f / row_max : 0.0f;
+  const bool use_exact = row_nonfinite || !isfinite(inv);
+  // An infinite scale tells the epilogue to use the original activation row and group scales.
+  if (tid == 0) x_sc[row] = use_exact ? INFINITY : row_max * (1.0f / 127.0f);
+
+  uint2* out_row = reinterpret_cast<uint2*>(x_i8 + row * k);
+  if (use_exact) {
+    for (int v = tid; v < vec_k; v += 256) out_row[v] = make_uint2(0, 0);
+    return;
+  }
 
   auto q_byte = [](float val) -> uint8_t {
     const int qi = __float2int_rn(val);
     return static_cast<uint8_t>(static_cast<int8_t>(qi > 127 ? 127 : (qi < -127 ? -127 : qi)));
   };
-  uint2* out_row = reinterpret_cast<uint2*>(x_i8 + row * k);
   for (int v = tid; v < vec_k; v += 256) {
     const uint4 raw = __ldg(x_row + v);
     const V* vals = reinterpret_cast<const V*>(&raw);
@@ -452,10 +462,36 @@ __global__ void __launch_bounds__(256)
 }
 
 template <typename V>
+__device__ __noinline__ V ProjectExceptionalShexp(const V* x, const int8_t* w,
+                                                  const __half* scales, int k, int inter, int col,
+                                                  float limit, float alpha, float beta) {
+  const int rest = 2 * inter;
+  float gate = 0.0f;
+  float up = 0.0f;
+  for (int j = 0; j < k; ++j) {
+    const int64_t w_off = static_cast<int64_t>(j) * rest + col;
+    const int64_t s_off = static_cast<int64_t>(j / 32) * rest + col;
+    V wg, wu;
+    FromFloat(static_cast<float>(w[w_off]) * __half2float(scales[s_off]), wg);
+    FromFloat(static_cast<float>(w[w_off + inter]) * __half2float(scales[s_off + inter]), wu);
+    const float a = ToFloat(x[j]);
+    gate = fmaf(a, ToFloat(wg), gate);
+    up = fmaf(a, ToFloat(wu), up);
+  }
+  V g, u, out;
+  FromFloat(gate, g);
+  FromFloat(up, u);
+  FromFloat(SwiGluActivation(ToFloat(g), ToFloat(u), limit, alpha, beta), out);
+  return out;
+}
+
+template <typename V>
 __global__ void __launch_bounds__(256)
     DequantShexpSwiGluVec4Kernel(const int32_t* __restrict__ c_i32, const float* __restrict__ x_sc,
                                  const float* __restrict__ w_sc, V* __restrict__ act_out,
-                                 int64_t rows, int inter, float limit, float alpha, float beta) {
+                                 const V* __restrict__ x, const int8_t* __restrict__ w,
+                                 const __half* __restrict__ scales, int64_t rows, int k, int inter,
+                                 float limit, float alpha, float beta) {
   const int inter4 = inter >> 2;
   const int rest4 = inter4 * 2;
   const int64_t total = rows * inter4;
@@ -464,6 +500,16 @@ __global__ void __launch_bounds__(256)
   const int64_t row = idx / inter4;
   const int col4 = static_cast<int>(idx - row * inter4);
   const float sx = __ldg(&x_sc[row]);
+  uint2 packed;
+  V* out4 = reinterpret_cast<V*>(&packed);
+  if (!isfinite(sx)) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      out4[i] = ProjectExceptionalShexp(x + row * k, w, scales, k, inter, col4 * 4 + i, limit, alpha, beta);
+    }
+    reinterpret_cast<uint2*>(act_out)[idx] = packed;
+    return;
+  }
   const int4 g_i4 = reinterpret_cast<const int4*>(c_i32)[row * rest4 + col4];
   const int4 u_i4 = reinterpret_cast<const int4*>(c_i32)[row * rest4 + inter4 + col4];
   const float4 sg = __ldg(reinterpret_cast<const float4*>(w_sc) + col4);
@@ -471,17 +517,16 @@ __global__ void __launch_bounds__(256)
 
   auto apply_one = [&](int32_t gi, float sgi, int32_t ui, float sui) -> V {
     V gv, uv, ov;
-    FromFloat(static_cast<float>(gi) * sx * sgi, gv);
-    FromFloat(static_cast<float>(ui) * sx * sui, uv);
+    FromFloat((static_cast<float>(gi) * sgi) * sx, gv);
+    FromFloat((static_cast<float>(ui) * sui) * sx, uv);
     FromFloat(SwiGluActivation(ToFloat(gv), ToFloat(uv), limit, alpha, beta), ov);
     return ov;
   };
-  V out4[4];
   out4[0] = apply_one(g_i4.x, sg.x, u_i4.x, su.x);
   out4[1] = apply_one(g_i4.y, sg.y, u_i4.y, su.y);
   out4[2] = apply_one(g_i4.z, sg.z, u_i4.z, su.z);
   out4[3] = apply_one(g_i4.w, sg.w, u_i4.w, su.w);
-  reinterpret_cast<uint2*>(act_out)[idx] = *reinterpret_cast<const uint2*>(out4);
+  reinterpret_cast<uint2*>(act_out)[idx] = packed;
 }
 
 }  // namespace
@@ -490,12 +535,12 @@ size_t RouterGateUpProjShexpW8A8ScratchBytes(int64_t rows, int64_t k, int64_t in
   const size_t r = static_cast<size_t>(rows);
   const size_t kk = static_cast<size_t>(k);
   const size_t rest = static_cast<size_t>(2 * inter);
-  return Align256Size(r * kk) +                                             // x_i8
-         Align256Size(r * sizeof(float)) +                                  // x_sc
-         Align256Size(rest * kk) +                                          // w_col_i8
-         Align256Size(rest * sizeof(float)) +                               // w_col_sc
+  return Align256Size(r * kk) +                                                        // x_i8
+         Align256Size(r * sizeof(float)) +                                             // x_sc
+         Align256Size(rest * kk) +                                                     // w_col_i8
+         Align256Size(rest * sizeof(float)) +                                          // w_col_sc
          Align256Size(static_cast<size_t>(kShexpPackChunks) * rest * sizeof(float)) +  // col_max_part
-         Align256Size(r * rest * sizeof(int32_t));                          // c_i32
+         Align256Size(r * rest * sizeof(int32_t));                                     // c_i32
 }
 
 Status LaunchRouterGateUpProjShexpW8A8(cublasHandle_t cublas, cudaStream_t stream, bool is_bf16, const void* x,
@@ -553,10 +598,12 @@ Status LaunchRouterGateUpProjShexpW8A8(cublasHandle_t cublas, cudaStream_t strea
   const int blocks = static_cast<int>((total_vec4 + 255) / 256);
   if (is_bf16) {
     DequantShexpSwiGluVec4Kernel<__nv_bfloat16><<<blocks, 256, 0, stream>>>(
-        c_i32, x_sc, w_col_sc, static_cast<__nv_bfloat16*>(act_out), rows, static_cast<int>(inter), limit, alpha, beta);
+        c_i32, x_sc, w_col_sc, static_cast<__nv_bfloat16*>(act_out), static_cast<const __nv_bfloat16*>(x),
+        w_shexp_q8, static_cast<const __half*>(s_shexp_f16), rows, ki, static_cast<int>(inter), limit, alpha, beta);
   } else {
     DequantShexpSwiGluVec4Kernel<__half><<<blocks, 256, 0, stream>>>(
-        c_i32, x_sc, w_col_sc, static_cast<__half*>(act_out), rows, static_cast<int>(inter), limit, alpha, beta);
+        c_i32, x_sc, w_col_sc, static_cast<__half*>(act_out), static_cast<const __half*>(x),
+        w_shexp_q8, static_cast<const __half*>(s_shexp_f16), rows, ki, static_cast<int>(inter), limit, alpha, beta);
   }
   return CUDA_CALL(cudaGetLastError());
 }

@@ -4,8 +4,8 @@
 
 PrePack keeps the router columns of a constant W in 16 bits and quantizes the shared-expert gate/up columns to INT8
 with one FP16 scale (amax / 127) per 32 rows of a column. Up to 8 rows run the fused kernel on the packed columns;
-more rows dequantize them to the activation type (W's initializer is released by then) for the cuBLAS path. Both
-must equal MatMul + Split + SwiGLU on the dequantized weight, up to the rounding of the 16-bit outputs.
+larger inputs normally dequantize them for the cuBLAS path. On SM120+, prefill at 256 rows or more can use
+W8A8 for the shared expert, while retaining 16-bit router weights and activations.
 """
 
 import unittest
@@ -141,6 +141,8 @@ class TestRouterGateUpProjShexpQ8(unittest.TestCase):
             np.testing.assert_allclose(act, exp_act.numpy(), rtol=rtol, atol=atol)
 
     def test_q8_w8a8_prefill_rows(self):
+        if torch.cuda.get_device_capability()[0] < 12:
+            self.skipTest("W8A8 prefill needs CUDA SM120+")
         g = torch.Generator().manual_seed(23)
         for io_elem, dtype_name in DTYPES.items():
             dtype = getattr(torch, dtype_name)
@@ -160,6 +162,18 @@ class TestRouterGateUpProjShexpQ8(unittest.TestCase):
             cos = float(np.dot(a0, a1) / (np.linalg.norm(a0) * np.linalg.norm(a1) + 1e-12))
             self.assertGreater(cos, 0.998)
             self.assertLess(float(np.mean(np.abs(a0 - a1))), 0.01)
+
+            # 16 rows use the dequantized GEMM, so INT8 activation quantization must change some prefill results.
+            _, exact = session.run(None, {"x": x[:16].numpy()})
+            self.assertGreater(float(np.max(np.abs(act[:16] - exact))), 0.02)
+
+            x[0, 3] = float("nan")
+            x[1, 7] = float("inf")
+            _, act = session.run(None, {"x": x.numpy()})
+            _, exact = session.run(None, {"x": x[:16].numpy()})
+            self.assertTrue(np.isnan(exact[0]).all())
+            np.testing.assert_array_equal(act[:2], exact[:2])
+            self.assertTrue(np.isfinite(act[2:]).all())
 
     def test_invalid_option(self):
         so = ort.SessionOptions()

@@ -3983,7 +3983,7 @@ __device__ __forceinline__ float HcFastIntToFloat(int32_t c) {
 // Uses up_q8's native 32-row group scales directly per k=32 MMA step: zero weight repack, zero up DRAM traffic.
 // Grid: (H / 64, (rows + 63) / 64), Block: 256 (8 warps arranged 4x2 covering 64 rows x 64 hidden cols).
 // Each 256-thread CTA doubles up_q8 reuse (2x less weight traffic & transpose work), loads 2 k=32 groups per
-// barrier (halving __syncthreads), and halves gate_accum atomicAdds.
+// barrier (halving __syncthreads), and writes one deterministic gate partial per hidden tile.
 template <typename T, int kHidden, bool kHnInt8 = false>
 __global__ void __launch_bounds__(256, 3)
     FusedHcUpPreMixInjectHc8Kernel(const int8_t* __restrict__ down_i8,
@@ -4307,6 +4307,7 @@ __global__ void __launch_bounds__(kHidden / 8, 2)
 
   float out_reg[4][8];
   float local_amax = 0.0f;
+  bool nonfinite = false;
 
 #pragma unroll
   for (int c = 0; c < 4; ++c) {
@@ -4341,6 +4342,7 @@ __global__ void __launch_bounds__(kHidden / 8, 2)
     for (int m = 0; m < 8; ++m) {
       const float ov = v_reg[m] * inv_rms * nw[m];
       out_reg[c][m] = ov;
+      nonfinite |= !isfinite(ov);
       local_amax = fmaxf(local_amax, fabsf(ov));
     }
     if (hn != nullptr) {
@@ -4352,31 +4354,38 @@ __global__ void __launch_bounds__(kHidden / 8, 2)
 #pragma unroll
   for (int off = 16; off > 0; off >>= 1) local_amax = fmaxf(local_amax, __shfl_xor_sync(0xffffffffu, local_amax, off));
   if (lane == 0) sm_red[warp] = local_amax;
-  __syncthreads();
+  const bool row_nonfinite = __syncthreads_or(nonfinite) != 0;
 
   float row_amax = 0.0f;
 #pragma unroll
   for (int w = 0; w < kWarps; ++w) row_amax = fmaxf(row_amax, sm_red[w]);
   if (tid == 0) {
-    hn_scale[row] = row_amax * (1.0f / 127.0f);
+    hn_scale[row] = row_nonfinite ? INFINITY : row_amax * (1.0f / 127.0f);
   }
-  const float inv = (row_amax > 0.0f && isfinite(row_amax)) ? (127.0f / row_amax) : 0.0f;
+  if (row_nonfinite) {
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+      reinterpret_cast<uint2*>(hn_i8 + row_base + static_cast<int64_t>(c) * kHidden)[tid] = make_uint2(0, 0);
+    }
+    return;
+  }
+  const float inv = row_amax > 0.0f ? 127.0f / row_amax : 0.0f;
 
-  auto q_byte = [](float x) -> uint8_t {
-    const int qi = __float2int_rn(x);
+  auto q_byte = [inv, row_amax](float x) -> uint8_t {
+    const int qi = __float2int_rn(isfinite(inv) ? x * inv : (x / row_amax) * 127.0f);
     return static_cast<uint8_t>(static_cast<int8_t>(qi > 127 ? 127 : (qi < -127 ? -127 : qi)));
   };
 #pragma unroll
   for (int c = 0; c < 4; ++c) {
     const int64_t base = row_base + static_cast<int64_t>(c) * kHidden;
-    uint32_t p0 = static_cast<uint32_t>(q_byte(out_reg[c][0] * inv)) |
-                  (static_cast<uint32_t>(q_byte(out_reg[c][1] * inv)) << 8) |
-                  (static_cast<uint32_t>(q_byte(out_reg[c][2] * inv)) << 16) |
-                  (static_cast<uint32_t>(q_byte(out_reg[c][3] * inv)) << 24);
-    uint32_t p1 = static_cast<uint32_t>(q_byte(out_reg[c][4] * inv)) |
-                  (static_cast<uint32_t>(q_byte(out_reg[c][5] * inv)) << 8) |
-                  (static_cast<uint32_t>(q_byte(out_reg[c][6] * inv)) << 16) |
-                  (static_cast<uint32_t>(q_byte(out_reg[c][7] * inv)) << 24);
+    uint32_t p0 = static_cast<uint32_t>(q_byte(out_reg[c][0])) |
+                  (static_cast<uint32_t>(q_byte(out_reg[c][1])) << 8) |
+                  (static_cast<uint32_t>(q_byte(out_reg[c][2])) << 16) |
+                  (static_cast<uint32_t>(q_byte(out_reg[c][3])) << 24);
+    uint32_t p1 = static_cast<uint32_t>(q_byte(out_reg[c][4])) |
+                  (static_cast<uint32_t>(q_byte(out_reg[c][5])) << 8) |
+                  (static_cast<uint32_t>(q_byte(out_reg[c][6])) << 16) |
+                  (static_cast<uint32_t>(q_byte(out_reg[c][7])) << 24);
     reinterpret_cast<uint2*>(hn_i8 + base)[tid] = make_uint2(p0, p1);
   }
 }
@@ -4495,7 +4504,7 @@ __global__ void __launch_bounds__(256)
 
   float val = 0.0f;
   if (tid < rank) {
-    const float raw = static_cast<float>(c_i32[row * rank + tid]) * sa * __ldg(&down_col_sc[tid]);
+    const float raw = (static_cast<float>(c_i32[row * rank + tid]) * __ldg(&down_col_sc[tid])) * sa;
     const float z = Rnd<T>(Rnd<T>(raw) * silu_alpha);
     val = Rnd<T>(z * Rnd<T>(SigmoidF32(z)));
   }
@@ -4507,17 +4516,18 @@ __global__ void __launch_bounds__(256)
   const int warp = tid >> 5;
   const int lane = tid & 31;
   if (lane == 0) sm[warp] = amax;
-  __syncthreads();
+  const bool nonfinite = __syncthreads_or(!isfinite(val)) != 0;
 
   float row_max = 0.0f;
 #pragma unroll
   for (int w = 0; w < 8; ++w) row_max = fmaxf(row_max, sm[w]);
   if (tid == 0) {
-    down_sc[row] = row_max * (1.0f / 127.0f);
+    down_sc[row] = nonfinite ? INFINITY : row_max * (1.0f / 127.0f);
   }
   if (tid < rank) {
-    const float inv = (row_max > 0.0f && isfinite(row_max)) ? (127.0f / row_max) : 0.0f;
-    const int qi = __float2int_rn(val * inv);
+    const float inv = !nonfinite && row_max > 0.0f ? 127.0f / row_max : 0.0f;
+    const int qi = nonfinite ? 0
+                             : __float2int_rn(isfinite(inv) ? val * inv : (val / row_max) * 127.0f);
     down_i8[row * rank + tid] = static_cast<int8_t>(qi > 127 ? 127 : (qi < -127 ? -127 : qi));
   }
 }
@@ -4536,9 +4546,9 @@ size_t HyperConnectionLowRankMixFusedHc8UpScratchBytes(const HyperConnectionLowR
   const size_t rows = static_cast<size_t>(config.rows);
   const size_t R = static_cast<size_t>(config.rank);
   const size_t num_tiles = static_cast<size_t>(config.hidden / 64);
-  return Align256(rows * R) +                               // down_i8
-         Align256(rows * sizeof(float)) +                   // down_scale
-         Align256(rows * num_tiles * 4 * sizeof(float));    // gate_partials
+  return Align256(rows * R) +                             // down_i8
+         Align256(rows * sizeof(float)) +                 // down_scale
+         Align256(rows * num_tiles * 4 * sizeof(float));  // gate_partials
 }
 
 template <typename T>
@@ -4594,15 +4604,15 @@ size_t HyperConnectionLowRankMixFusedHc8W8A8ScratchBytes(const HyperConnectionLo
   const size_t features = static_cast<size_t>(config.branches) * static_cast<size_t>(config.hidden);
   const size_t R = static_cast<size_t>(config.rank);
   const size_t num_tiles = static_cast<size_t>(config.hidden / 64);
-  return Align256(rows * features) +                            // hn_i8
-         Align256(rows * sizeof(float)) +                       // hn_sc
-         Align256(R * features) +                               // down_col_i8
-         Align256(R * sizeof(float)) +                          // down_col_sc
+  return Align256(rows * features) +                                           // hn_i8
+         Align256(rows * sizeof(float)) +                                      // hn_sc
+         Align256(R * features) +                                              // down_col_i8
+         Align256(R * sizeof(float)) +                                         // down_col_sc
          Align256(static_cast<size_t>(kPackDownChunks) * R * sizeof(float)) +  // col_max_part
-         Align256(rows * R * sizeof(int32_t)) +                 // c_i32
-         Align256(rows * R) +                                   // down_i8
-         Align256(rows * sizeof(float)) +                       // down_sc
-         Align256(rows * num_tiles * 4 * sizeof(float));        // gate_partials
+         Align256(rows * R * sizeof(int32_t)) +                                // c_i32
+         Align256(rows * R) +                                                  // down_i8
+         Align256(rows * sizeof(float)) +                                      // down_sc
+         Align256(rows * num_tiles * 4 * sizeof(float));                       // gate_partials
 }
 
 template <typename T>
