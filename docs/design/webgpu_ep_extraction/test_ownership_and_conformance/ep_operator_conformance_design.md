@@ -141,7 +141,7 @@ JSON definition
 ```
 
 Both paths reach runnable cases only through the generator; CI never runs the exporter. See
-[Migrating C++ tests](../../../../onnxruntime/test/ep_op_conformance/README.md#migrating-c-tests).
+[Migrating C++ tests](../../../../onnxruntime/test/ep_op_conformance/docs/MIGRATING_TESTS.md).
 
 ### Definition format
 
@@ -184,12 +184,12 @@ passes. The test then continues as before, including its later assertions.
 
 The exporter accepts a test only if the generator would rebuild exactly the same model from the definition, and
 rejects anything else rather than approximating it. The README's
-[supported subset](../../../../onnxruntime/test/ep_op_conformance/README.md#supported-subset) lists what it accepts.
+[supported subset](../../../../onnxruntime/test/ep_op_conformance/docs/MIGRATING_TESTS.md#supported-subset) lists what it accepts.
 EPs that the test excludes or restricts are reported, so the migration can record them as profile skips.
 
 These checks stop a supported export from silently weakening the test. They cannot find assertions made after
 `Run()` or `GetFetches()`, or EP-dependent guards in the test source; the migration review must check those. The
-[migration guide](../../../../onnxruntime/test/ep_op_conformance/README.md#migrating-c-tests)
+[migration guide](../../../../onnxruntime/test/ep_op_conformance/docs/MIGRATING_TESTS.md)
 describes how a test is migrated.
 
 ## Execution semantics

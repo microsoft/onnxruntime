@@ -5,7 +5,7 @@ migrated (see [Order](#order)).
 
 Part of the [test ownership and conformance workstream](test_ownership_and_conformance_workstream.md), which tracks
 overall status. See the [EP op conformance design](ep_operator_conformance_design.md) for execution, comparison, and CI
-semantics, and the [EP op conformance README](../../../../onnxruntime/test/ep_op_conformance/README.md#migrating-c-tests)
+semantics, and the [EP op conformance migration guide](../../../../onnxruntime/test/ep_op_conformance/docs/MIGRATING_TESTS.md)
 for how to migrate and review a test.
 
 ## Purpose
@@ -211,7 +211,7 @@ prohibition, and trigger routing.
   the developer reviews and checks in its output, and CI generates cases only from checked-in JSON. No artifact-to-JSON
   converter is planned, and CI does not dynamically export cases. The exporter and the offline migration procedure
   are described in
-  [Migrating C++ tests](../../../../onnxruntime/test/ep_op_conformance/README.md#migrating-c-tests).
+  [Migrating C++ tests](../../../../onnxruntime/test/ep_op_conformance/docs/MIGRATING_TESTS.md).
 - Extend the definition format for the pilot family's needs: attributes, required dtypes, exact float round trips,
   non-finite value encoding, optional inputs, and large-tensor references as required.
 - Add a case-ID filter and a documented single-case debug workflow to replace `--gtest_filter` usage.
@@ -230,8 +230,8 @@ the pilot is migrated by deleting its C++ tests.
 
 ### Migrating a test
 
-The EP op conformance README's
-[migration guide](../../../../onnxruntime/test/ep_op_conformance/README.md#migrating-c-tests)
+The EP op conformance
+[migration guide](../../../../onnxruntime/test/ep_op_conformance/docs/MIGRATING_TESTS.md)
 describes how to migrate a test, check its EP coverage, and review the migration. Each migration follows
 [the per-test rule](#the-per-test-rule). Format or runner extensions that a test needs land before or with its
 migration, with focused tests.
