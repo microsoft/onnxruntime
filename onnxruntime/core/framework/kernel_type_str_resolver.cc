@@ -47,7 +47,6 @@ static OpKernelTypeStrMap::const_iterator LookUpOpId(const OpIdentifier& op_id,
 // CPU-only minimal builds do not register kernels for these ops.
 #if !defined(ORT_MINIMAL_BUILD) || defined(USE_CUDA) || defined(USE_WEBGPU)
 #define ORT_UPGRADE_RENAMED_KERNEL_TYPE_STRS 1
-#endif
 
 static bool IsIncompatibleLegacyKvCacheConstraint(const Node& node, const OpIdentifier& op_id,
                                                   std::string_view type_str) {
@@ -81,15 +80,18 @@ static bool IsIncompatibleLegacyKvCacheConstraint(const Node& node, const OpIden
          has_new_format("k_cache_format") || has_new_format("v_cache_format") ||
          has_new_arg(inputs, dsa ? 21 : (paged ? 24 : 22)) || has_new_arg(outputs, dsa ? 4 : 3);
 }
+#endif  // defined(ORT_UPGRADE_RENAMED_KERNEL_TYPE_STRS)
 
 Status KernelTypeStrResolver::ResolveKernelTypeStr(const Node& node, std::string_view kernel_type_str,
                                                    gsl::span<const ArgTypeAndIndex>& resolved_args) const {
   const auto op_id = utils::MakeOpId(node);
   const auto op_it = LookUpOpId(op_id, op_kernel_type_str_map_);
   ORT_RETURN_IF(op_it == op_kernel_type_str_map_.end(), "Failed to find op_id: ", op_id);
+#if defined(ORT_UPGRADE_RENAMED_KERNEL_TYPE_STRS)
   // Kernel matching checks only the first present argument for each legacy constraint.
   ORT_RETURN_IF(IsIncompatibleLegacyKvCacheConstraint(node, op_id, kernel_type_str),
                 "Kernel constraint '", kernel_type_str, "' cannot represent the KV cache layout of ", node.Name());
+#endif
   const auto& type_str_map = op_it->second;
 
   // TODO(edgchen1) maybe we can use transparent hash/eq to enable lookup with string_view

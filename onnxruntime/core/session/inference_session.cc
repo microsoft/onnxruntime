@@ -3158,10 +3158,7 @@ common::Status InferenceSession::Initialize() {
     // would be silently ignored for an ORT format model. Models saved in ORT format with these options already
     // carry the rewritten graph and load without them.
     ORT_RETURN_IF(loading_ort_format && HasKvCacheLayoutConfig(session_options_.config_options),
-                  "session.kv_cache.* KV cache format and streaming options (preset, format_k/v, granularity_k/v, "
-                  "layer_format.*, streamed_inputs) are not supported when loading an ORT format model, because the "
-                  "graph rewrite they request is not applied to ORT format models. Load the ONNX model, or save the "
-                  "ORT format model with these options set and load it without them.");
+                  "KV cache graph rewrite options are not supported for ORT format models.");
 
     if (!loading_ort_format) {
 #if !defined(ORT_MINIMAL_BUILD)

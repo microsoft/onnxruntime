@@ -27,7 +27,7 @@ namespace onnxruntime {
 
 // Returns true when any session.kv_cache.* graph-rewriting option is present.
 inline bool HasKvCacheLayoutConfig(const ConfigOptions& config_options) {
-  static const char* const kKeys[] = {
+  const std::string_view keys[] = {
       kOrtSessionOptionsKvCachePreset,
       kOrtSessionOptionsKvCacheFormatK,
       kOrtSessionOptionsKvCacheFormatV,
@@ -35,16 +35,15 @@ inline bool HasKvCacheLayoutConfig(const ConfigOptions& config_options) {
       kOrtSessionOptionsKvCacheGranularityV,
       kOrtSessionOptionsKvCacheStreamedInputs,
   };
-  for (const char* key : kKeys) {
-    std::string val;
-    if (config_options.TryGetConfigEntry(key, val) && !val.empty()) {
-      return true;
-    }
-  }
   const std::string_view prefix = kOrtSessionOptionsKvCacheLayerFormatPrefix;
   for (const auto& [key, val] : config_options.GetConfigOptionsMap()) {
-    if (!val.empty() && key.size() > prefix.size() && key.compare(0, prefix.size(), prefix) == 0) {
+    if (val.empty()) continue;
+    const std::string_view name{key};
+    if (name.size() > prefix.size() && name.starts_with(prefix)) {
       return true;
+    }
+    for (const auto option : keys) {
+      if (name == option) return true;
     }
   }
   return false;
