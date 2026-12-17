@@ -2579,16 +2579,21 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
 
   if (rel_query != nullptr) {
     // Relative attention is BF16 with 24 x 128 heads. Its epilogue poisons on error, zeroes invalid rows, and only
-    // then rotates and gates valid rows, so a NaN gate cannot leak into a masked row. The epilogue only applies the
-    // Hadamard inverse, so an RHT-rotated V is restored first.
+    // then rotates and gates valid rows, so a NaN gate cannot leak into a masked row. CPTC appends the chunk and
+    // saves its snapshots first, so append errors also poison the output. The epilogue only applies the Hadamard
+    // inverse, so an RHT-rotated V is restored first.
+    if (is_cptc) {
+      ORT_RETURN_IF_ERROR(append_kv());
+    }
     if (p.v_rt.rotate_rht) {
       ORT_RETURN_IF_ERROR(LaunchKvFormatRhtHeads(
           kIsBf16, output->DataRaw(), output->MutableDataRaw(),
           static_cast<int64_t>(token_count) * num_heads_, head_size, /*inverse=*/true, cuda_stream));
     }
-    return LaunchRelDynamicKvEpilogue(
+    ORT_RETURN_IF_ERROR(LaunchRelDynamicKvEpilogue(
         cuda_stream, output->MutableDataRaw(), output_gate ? output_gate->DataRaw() : nullptr, active_cu_q,
-        active_valid, batch_size, token_count, p.v_rt.rotate_hadamard, err_flag_buf.get(), nullptr);
+        active_valid, batch_size, token_count, p.v_rt.rotate_hadamard, err_flag_buf.get(), nullptr));
+    return finish_window();
   }
 
   // Inverse Hadamard / RHT rotation on output if V is rotated.
