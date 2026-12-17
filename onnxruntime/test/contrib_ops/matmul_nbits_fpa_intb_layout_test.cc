@@ -14,6 +14,7 @@
 
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <random>
 #include <string>
 #include <string_view>
@@ -200,6 +201,54 @@ std::string BuildInt8MatMulNBitsModel(int64_t n, int64_t k, const std::vector<ui
 #endif  // USE_FPA_INTB_GEMM
 
 }  // namespace
+
+#if USE_FPA_INTB_GEMM
+TEST(MatMulNBitsFpAIntBLayout, W8A8PreservesActivationNaNs) {
+  if (GetCudaArchitecture() != 1200) GTEST_SKIP() << "W8A8 prefill requires SM 12.0";
+  auto ep = DefaultCudaExecutionProvider();
+  if (!ep) GTEST_SKIP() << "CUDA EP is unavailable";
+
+  constexpr int64_t kRows = 512;
+  constexpr int64_t kBlockSize = 32;
+  const MLFloat16 zero(0.0f);
+  const MLFloat16 nan(std::numeric_limits<float>::quiet_NaN());
+  std::vector<MLFloat16> a(kRows * kK, zero);
+  std::fill_n(a.begin(), kK, nan);
+  a[kK] = nan;
+  // The first weight of each column is zero. W8A8 rounds the unit activation to zero because
+  // of the other large activation, whereas a floating-point fallback returns eight.
+  a[2 * kK] = MLFloat16(1024.0f);
+  a[2 * kK + 1] = MLFloat16(1.0f);
+  std::vector<uint8_t> b(kN * kK, 136);
+  for (int64_t i = 0; i < kN; ++i) {
+    b[i * kK] = 128;
+  }
+  std::vector<MLFloat16> scales(kN * kK / kBlockSize, MLFloat16(1.0f));
+  std::vector<MLFloat16> expected(kRows * kN, zero);
+  std::fill_n(expected.begin(), 2 * kN, nan);
+
+  OpTester test("MatMulNBits", 1, kMSDomain);
+  test.AddAttribute<int64_t>("K", kK);
+  test.AddAttribute<int64_t>("N", kN);
+  test.AddAttribute<int64_t>("block_size", kBlockSize);
+  test.AddAttribute<int64_t>("bits", 8);
+  test.AddInput<MLFloat16>("A", {kRows, kK}, a);
+  test.AddInput<uint8_t>("B", {kN, kK / kBlockSize, kBlockSize}, b, true);
+  test.AddInput<MLFloat16>("scales", {kN, kK / kBlockSize}, scales, true);
+  test.AddOutput<MLFloat16>("Y", {kRows, kN}, expected);
+
+  SessionOptions options;
+  ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBGemm, "1"));
+  ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsCudaMatMulNBitsW8A8Prefill, "1"));
+  ScopedEnvironmentVariables env{EnvVarMap{{"ORT_FPA_INTB_W8A8_MIN_M", "512"}}};
+  std::vector<std::unique_ptr<IExecutionProvider>> eps;
+  eps.emplace_back(std::move(ep));
+  test.Config(options);
+  test.ConfigEps(std::move(eps));
+  test.RunWithConfig();
+}
+#endif
 
 TEST(MatMulNBitsFpAIntBLayout, TensorCoreSessionOptions) {
   if (!HasCudaEnvironment(900)) GTEST_SKIP() << "Tensor-core INT8 GEMV requires SM90";

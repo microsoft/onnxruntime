@@ -1604,21 +1604,6 @@ TEST(MatMulNBitsWorkspace, W8A8ScratchAgreementAcrossLevels) {
     ASSERT_STATUS_OK(session.Run(eager_options, feeds, output_names, &fetches));
     EXPECT_EQ(GetMatMulNBitsLastComputeWorkspaceBytes(op_kernel), expected_bytes(kRows));
     check_output();
-    if (enabled) {
-      const MLFloat16 nan(std::numeric_limits<float>::quiet_NaN());
-      std::fill_n(a_data.begin(), kE2eK, nan);
-      std::fill_n(a_data.begin() + kE2eK, kE2eK, MLFloat16(0.0f));
-      a_data[kE2eK] = nan;
-      CreateMLValue<MLFloat16>(std::array<int64_t, 2>{kRows, kE2eK}, a_data.data(), OrtMemoryInfo(), &feeds.at("A"));
-      ASSERT_STATUS_OK(session.Run(eager_options, feeds, output_names, &fetches));
-      EXPECT_EQ(GetMatMulNBitsLastComputeWorkspaceBytes(op_kernel), w8a8_bytes(kRows));
-      const auto* output_data = fetches[0].Get<Tensor>().Data<MLFloat16>();
-      for (int64_t col = 0; col < kE2eN; ++col) {
-        EXPECT_TRUE(std::isnan(output_data[col].ToFloat()));
-        EXPECT_TRUE(std::isnan(output_data[kE2eN + col].ToFloat()));
-        EXPECT_NEAR(output_data[2 * kE2eN + col].ToFloat(), 8 * kE2eK, 8.0f);
-      }
-    }
   }
 }
 
