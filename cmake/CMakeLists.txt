@@ -374,11 +374,11 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_COMPILER_FRONTEND_VARIAN
                         "(target platform: '${onnxruntime_target_platform}').")
   endif()
   # The Visual Studio ClangCL toolset defaults to lld-link. Link with MSVC link.exe instead, which binary analysis
-  # tooling such as BinSkim supports.
+  # tooling such as BinSkim supports. CMAKE_LINKER_TYPE, including a user-provided value, needs CMake 3.29.
+  if(CMAKE_VERSION VERSION_LESS 3.29)
+    message(FATAL_ERROR "Building with clang-cl requires CMake 3.29 or newer to select the MSVC linker.")
+  endif()
   if(NOT DEFINED CMAKE_LINKER_TYPE)
-    if(CMAKE_VERSION VERSION_LESS 3.29)
-      message(FATAL_ERROR "Building with clang-cl requires CMake 3.29 or newer to select the MSVC linker.")
-    endif()
     set(CMAKE_LINKER_TYPE MSVC)
   endif()
 endif()
@@ -1992,6 +1992,7 @@ endif()
 
 # Link OneCore builds against the OneCore (or Spectre-mitigated OneCore) MSVC runtime libraries.
 onnxruntime_configure_msvc_onecore_runtime()
+onnxruntime_configure_msvc_desktop_spectre_runtime()
 
 foreach(onnxruntime_cmake_file ${ONNXRUNTIME_CMAKE_FILES})
   include(${onnxruntime_cmake_file}.cmake)

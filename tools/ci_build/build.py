@@ -1312,28 +1312,28 @@ def generate_build_tree(
                 ldflags = ["/profile", "/DYNAMICBASE"]
                 # Address Sanitizer libs do not have a Qspectre version. So they two cannot be both enabled.
                 if not args.enable_address_sanitizer:
-                    # clang-cl does not implement /Qspectre, so only the prebuilt MSVC runtime libraries below
-                    # are Spectre-mitigated in clang-cl builds.
                     if args.use_clang_cl:
+                        # clang-cl does not implement /Qspectre. CMake links the Spectre-mitigated MSVC runtime
+                        # libraries from the MSVC tools that the generated projects use.
                         use_msvc_spectre_runtime = True
                     else:
                         cflags += ["/Qspectre"]
-                    # /Qspectre only mitigates ONNX Runtime's own object files. The prebuilt MSVC
-                    # CRT/STL static libraries (libcmt.lib, libcpmt.lib, libvcruntime.lib) that are
-                    # linked into the binaries also have to be the Spectre-mitigated variants,
-                    # otherwise BinSkim BA2024 (EnableSpectreMitigations) still fails. Prepend the
-                    # Spectre lib directory to the linker search path so those libraries are
-                    # resolved ahead of the default (non-mitigated) CRT libraries.
-                    spectre_lib_dir = get_msvc_spectre_lib_dir(args)
-                    if spectre_lib_dir is not None:
-                        ldflags = [f'/LIBPATH:"{spectre_lib_dir}"', *ldflags]
-                    else:
-                        log.warning(
-                            "Could not locate the MSVC Spectre-mitigated CRT/STL libraries. The "
-                            "resulting binaries may fail BinSkim BA2024 (EnableSpectreMitigations). "
-                            "Install the 'C++ Spectre-mitigated libs' component from the Visual "
-                            "Studio installer and build from a Developer Command Prompt."
-                        )
+                        # /Qspectre only mitigates ONNX Runtime's own object files. The prebuilt MSVC
+                        # CRT/STL static libraries (libcmt.lib, libcpmt.lib, libvcruntime.lib) that are
+                        # linked into the binaries also have to be the Spectre-mitigated variants,
+                        # otherwise BinSkim BA2024 (EnableSpectreMitigations) still fails. Prepend the
+                        # Spectre lib directory to the linker search path so those libraries are
+                        # resolved ahead of the default (non-mitigated) CRT libraries.
+                        spectre_lib_dir = get_msvc_spectre_lib_dir(args)
+                        if spectre_lib_dir is not None:
+                            ldflags = [f'/LIBPATH:"{spectre_lib_dir}"', *ldflags]
+                        else:
+                            log.warning(
+                                "Could not locate the MSVC Spectre-mitigated CRT/STL libraries. The "
+                                "resulting binaries may fail BinSkim BA2024 (EnableSpectreMitigations). "
+                                "Install the 'C++ Spectre-mitigated libs' component from the Visual "
+                                "Studio installer and build from a Developer Command Prompt."
+                            )
                 if config == "Release":
                     cflags += ["/O2", "/Ob2", "/DNDEBUG"]
                 elif config == "RelWithDebInfo":
