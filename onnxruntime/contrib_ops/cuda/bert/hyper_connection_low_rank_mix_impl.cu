@@ -4496,7 +4496,8 @@ template <typename T>
 __global__ void __launch_bounds__(256)
     DequantDownSiluQuantInt8Kernel(const int32_t* __restrict__ c_i32, const float* __restrict__ hn_sc,
                                    const float* __restrict__ down_col_sc, int8_t* __restrict__ down_i8,
-                                   float* __restrict__ down_sc, int64_t rows, int rank, float silu_alpha) {
+                                   float* __restrict__ down_sc, T* __restrict__ nonfinite_down,
+                                   int64_t rows, int rank, float silu_alpha) {
   const int64_t row = static_cast<int64_t>(blockIdx.x);
   if (row >= rows) return;
   const int tid = static_cast<int>(threadIdx.x);
@@ -4525,9 +4526,14 @@ __global__ void __launch_bounds__(256)
     down_sc[row] = nonfinite ? INFINITY : row_max * (1.0f / 127.0f);
   }
   if (tid < rank) {
-    const float inv = !nonfinite && row_max > 0.0f ? 127.0f / row_max : 0.0f;
-    const int qi = nonfinite ? 0
-                             : __float2int_rn(isfinite(inv) ? val * inv : (val / row_max) * 127.0f);
+    if (nonfinite) {
+      // The up projection must distinguish signed infinities and Inf * 0, not just propagate a NaN.
+      nonfinite_down[row * rank + tid] = static_cast<T>(val);
+      down_i8[row * rank + tid] = 0;
+      return;
+    }
+    const float inv = row_max > 0.0f ? 127.0f / row_max : 0.0f;
+    const int qi = __float2int_rn(isfinite(inv) ? val * inv : (val / row_max) * 127.0f);
     down_i8[row * rank + tid] = static_cast<int8_t>(qi > 127 ? 127 : (qi < -127 ? -127 : qi));
   }
 }
@@ -4612,6 +4618,7 @@ size_t HyperConnectionLowRankMixFusedHc8W8A8ScratchBytes(const HyperConnectionLo
          Align256(rows * R * sizeof(int32_t)) +                                // c_i32
          Align256(rows * R) +                                                  // down_i8
          Align256(rows * sizeof(float)) +                                      // down_sc
+         Align256(rows * R * sizeof(uint16_t)) +                               // nonfinite_down
          Align256(rows * num_tiles * 4 * sizeof(float));                       // gate_partials
 }
 
@@ -4642,6 +4649,7 @@ Status LaunchHyperConnectionLowRankMixFusedHc8W8A8(cublasHandle_t cublas, cudaSt
     int32_t* c_i32 = reinterpret_cast<int32_t*>(take(static_cast<size_t>(rows) * static_cast<size_t>(rank) * sizeof(int32_t)));
     int8_t* down_i8 = reinterpret_cast<int8_t*>(take(static_cast<size_t>(rows) * static_cast<size_t>(rank)));
     float* down_sc = reinterpret_cast<float*>(take(static_cast<size_t>(rows) * sizeof(float)));
+    T* nonfinite_down = reinterpret_cast<T*>(take(static_cast<size_t>(rows) * static_cast<size_t>(rank) * sizeof(T)));
     float* gate_partials = reinterpret_cast<float*>(take(static_cast<size_t>(rows) * num_tiles * 4 * sizeof(float)));
 
     // 1. Pack down_q8 [features, rank] -> per-column symmetric INT8 [rank, features] + scales.
@@ -4685,7 +4693,7 @@ Status LaunchHyperConnectionLowRankMixFusedHc8W8A8(cublasHandle_t cublas, cudaSt
 
     // 4. Fused dequant + ScaledSilu + INT8 row quantization -> down_i8 [rows, rank] + down_sc [rows].
     DequantDownSiluQuantInt8Kernel<T><<<static_cast<unsigned>(rows), 256, 0, stream>>>(
-        c_i32, hn_sc, down_col_sc, down_i8, down_sc, rows, rank, config.silu_alpha);
+        c_i32, hn_sc, down_col_sc, down_i8, down_sc, nonfinite_down, rows, rank, config.silu_alpha);
     ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
 
     // 5. Deterministic fused hc8 up + PreMix + InjectPostGate reading L2-hot hn_i8 directly (no BF16 hn buffer!).
@@ -4693,7 +4701,7 @@ Status LaunchHyperConnectionLowRankMixFusedHc8W8A8(cublasHandle_t cublas, cudaSt
     const int64_t gate_count = rows * 4;
     if (config.hidden == 2048) {
       FusedHcUpPreMixInjectHc8Kernel<T, 2048, true><<<grid, 256, 0, stream>>>(
-          down_i8, down_sc, nullptr, tensors.up_q8, static_cast<const half*>(tensors.up_scale_f16),
+          down_i8, down_sc, nonfinite_down, tensors.up_q8, static_cast<const half*>(tensors.up_scale_f16),
           nullptr, hn_i8, hn_sc, tensors.inject_weight, tensors.pre_output, gate_partials, rows, rank,
           config.reduction_scale);
       ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
@@ -4701,7 +4709,7 @@ Status LaunchHyperConnectionLowRankMixFusedHc8W8A8(cublasHandle_t cublas, cudaSt
           gate_partials, tensors.post_gate, gate_count, config.gate_div, config.gate_mul);
     } else {
       FusedHcUpPreMixInjectHc8Kernel<T, 2560, true><<<grid, 256, 0, stream>>>(
-          down_i8, down_sc, nullptr, tensors.up_q8, static_cast<const half*>(tensors.up_scale_f16),
+          down_i8, down_sc, nonfinite_down, tensors.up_q8, static_cast<const half*>(tensors.up_scale_f16),
           nullptr, hn_i8, hn_sc, tensors.inject_weight, tensors.pre_output, gate_partials, rows, rank,
           config.reduction_scale);
       ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));

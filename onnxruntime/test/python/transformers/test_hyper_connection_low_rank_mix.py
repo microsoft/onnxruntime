@@ -624,7 +624,7 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
                 np.testing.assert_allclose(gate, unfused[1], rtol=rtol, atol=atol)
                 np.testing.assert_allclose(streams_out, unfused[2], rtol=rtol, atol=atol)
 
-    def test_hc8_fused_up_preserves_opposite_infinities(self):
+    def test_hc8_fused_up_preserves_infinities(self):
         C, H, R = 4, 2048, 32
         rows = 257 if torch.cuda.get_device_capability()[0] >= 12 else 64
         streams = np.ones((rows, C * H), dtype=np.float32)
@@ -638,21 +638,25 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
         }
         # Only row 5 has a small enough RMS to overflow the first two FP16 down outputs.
         weights["down_weight"][:512, :2] = 72.0
-        weights["up_weight"][1] = -0.5
-        model = build_model(TP.FLOAT16, C, H, R, False, ATTRS, weights=weights).SerializeToString()
-        outputs = []
-        for fused_up in ("0", "1"):
-            so = ort.SessionOptions()
-            so.add_session_config_entry("ep.cuda.hyper_connection_hc8", "1")
-            so.add_session_config_entry("ep.cuda.hyper_connection_hc8_fused_up", fused_up)
-            session = ort.InferenceSession(model, so, providers=["CUDAExecutionProvider"])
-            outputs.append(session.run(["pre_output"], {"streams": streams})[0])
+        for second_weight in (-0.5, 0.5):
+            with self.subTest(second_weight=second_weight):
+                weights["up_weight"][1] = second_weight
+                model = build_model(TP.FLOAT16, C, H, R, False, ATTRS, weights=weights).SerializeToString()
+                outputs = []
+                for fused_up in ("0", "1"):
+                    so = ort.SessionOptions()
+                    so.add_session_config_entry("ep.cuda.hyper_connection_hc8", "1")
+                    so.add_session_config_entry("ep.cuda.hyper_connection_hc8_fused_up", fused_up)
+                    session = ort.InferenceSession(model, so, providers=["CUDAExecutionProvider"])
+                    outputs.append(session.run(["pre_output"], {"streams": streams})[0])
 
-        unfused, fused = outputs
-        self.assertTrue(np.isnan(unfused[5]).all())
-        self.assertTrue(np.isnan(fused[5]).all())
-        self.assertTrue(np.isfinite(np.delete(fused, 5, axis=0)).all())
-        np.testing.assert_allclose(fused, unfused, rtol=5e-2, atol=3e-2, equal_nan=True)
+                unfused, fused = outputs
+                if second_weight < 0:
+                    self.assertTrue(np.isnan(unfused[5]).all())
+                    self.assertTrue(np.isfinite(np.delete(fused, 5, axis=0)).all())
+                else:
+                    self.assertTrue(np.isfinite(unfused).all())
+                np.testing.assert_allclose(fused, unfused, rtol=5e-2, atol=3e-2, equal_nan=True)
 
     def test_zero_rows(self):
         C, H, R = 4, 64, 16
