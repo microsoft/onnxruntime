@@ -49,9 +49,18 @@ class FlashAttentionTemplateTest(unittest.TestCase):
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <utility>
 #define ORT_RETURN_IF_NOT(cond, message) if (!(cond)) return 1;
 #define MainFunctionStart() { ss << "// MAIN\\n";
 #define MainFunctionEnd() }
+namespace absl {
+template <typename... T>
+std::string StrCat(T&&... values) {
+  std::ostringstream ss;
+  (ss << ... << std::forward<T>(values));
+  return ss.str();
+}
+}  // namespace absl
 struct StubVar {
   const char* name;
   std::string GetByOffset(const std::string& offset) const { return std::string(name) + "[" + offset + "]"; }

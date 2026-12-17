@@ -216,7 +216,7 @@ $MAIN {
               let k_vec = kv_cache_quant_dequant_vec4(
                   packed >> (vec * 4u * KV_CACHE_QUANT_BITS),
                   kv_cache_k_scales[row_offset + local_row]);
-              let q_vec = vec4<f32>(all_q[m][word_idx * KV_CACHE_QUANT_VEC4S_PER_WORD + vec]) * uniforms.alpha;
+              let q_vec = vec4<f32>(all_q[m][word_idx * KV_CACHE_QUANT_VEC4S_PER_WORD + vec]);
               inner_qk_values[m][row_offset + local_row][local_col] +=
                   dot(vec4<f32>(k_vec), q_vec);
             }
@@ -256,7 +256,7 @@ $MAIN {
         if (total_seq_offset + row_offset + local_row < total_sequence_length) {
           let k_data = present_key.getByOffset(present_key_offset + (total_seq_offset + row_offset + local_row) * uniforms.head_size_vec + k + local_col);
           for (var m = 0u; m < m_tile && q_base + m < uniforms.new_sequence_length; m++) {
-            let q_data = vec4<f32>(tile_q[m][local_col]) * uniforms.alpha;
+            let q_data = vec4<f32>(tile_q[m][local_col]);
             inner_qk_values[m][row_offset + local_row][local_col] +=
                 dot(vec4<f32>(k_data), q_data);
           }
@@ -278,6 +278,7 @@ $MAIN {
       for (var i = 0u; i < tile_size_k_vec; i++) {
         sum += inner_qk_values[m][local_idx][i];
       }
+      sum *= uniforms.alpha;
 #if has_softcap
       sum = apply_softcap(sum);
 #endif
