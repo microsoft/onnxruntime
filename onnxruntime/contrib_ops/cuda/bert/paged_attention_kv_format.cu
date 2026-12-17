@@ -235,6 +235,10 @@ __global__ void KvFormatAppendSideWarpKernel(const T* __restrict__ src,
 
 // ---- PagedAttention SealKV CPTC (k4v4_cptc, k4v2_cptc, k2v2_cptc) Helpers & Kernels ----
 
+constexpr uint32_t kCptcValidRows = 0xFFFFu;
+constexpr uint32_t kCptcSnapshotDirty = 1u << 16;
+constexpr int32_t kCptcUnsupportedRollback = 2;
+
 __device__ __forceinline__ uint32_t PagedWarpReduceMinU32(uint32_t v) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   return __reduce_min_sync(0xffffffffu, v);
@@ -262,6 +266,121 @@ __device__ __forceinline__ int PagedCptcPoolSlot(const PagedCptcRecentCache& w, 
   h ^= h >> 16;
   const uint32_t mask = static_cast<uint32_t>((is_sink ? w.sink_slots : w.ring_slots) - 1);
   return static_cast<int>(h & mask);
+}
+
+__device__ __forceinline__ uint16_t PagedCptcMeanBits(const uint8_t* side0, int64_t row_stride, int head_size) {
+  if (head_size >= 64) {
+    return *reinterpret_cast<const uint16_t*>(side0 + 2 + (head_size >> 5));
+  }
+  return static_cast<uint16_t>(side0[3]) | (static_cast<uint16_t>(side0[row_stride + 3]) << 8);
+}
+
+template <bool kSave>
+__global__ void PagedCptcSnapshotKernel(KvTieredSet pools, KvFormatPagedAttentionParams p) {
+  const bool is_sink = blockIdx.x < static_cast<unsigned>(p.cptc_window.sink_slots);
+  const int idx = is_sink ? blockIdx.x : blockIdx.x - p.cptc_window.sink_slots;
+  auto* tags = is_sink ? p.cptc_window.sink_tags : p.cptc_window.ring_tags;
+  auto* masks = is_sink ? p.cptc_window.sink_valid_mask : p.cptc_window.ring_valid_mask;
+  const uint64_t tag = tags[idx];
+  if (tag == UINT64_MAX) return;
+  const uint32_t mask = masks[idx];
+  if (!(mask & kCptcValidRows) || (kSave && !(mask & kCptcSnapshotDirty))) return;
+  const int page = static_cast<int>(tag >> 36);
+  const int sub_block = static_cast<int>((tag >> 24) & 0xFFF);
+  if (page >= p.num_device_blocks || sub_block >= p.block_size / 16 ||
+      (!kSave && (mask & kCptcSnapshotDirty))) {
+    if (threadIdx.x == 0) tags[idx] = UINT64_MAX;
+    return;
+  }
+
+  const int sub_rows = 16 * p.kv_num_heads;
+  const size_t extents[] = {static_cast<size_t>(p.k_rt.data_extent), static_cast<size_t>(p.v_rt.data_extent),
+                            static_cast<size_t>(p.k_rt.side_extent), static_cast<size_t>(p.v_rt.side_extent)};
+  const KvTieredPools planes[] = {pools.k, pools.v, pools.k_side, pools.v_side};
+  const size_t snapshot_bytes = sub_rows * (extents[0] + extents[1] + extents[2] + extents[3]);
+  uint8_t* snapshot = (is_sink ? p.cptc_window.sink_packed : p.cptc_window.ring_packed) + idx * snapshot_bytes;
+  bool equal = true;
+#pragma unroll
+  for (int plane = 0; plane < 4; ++plane) {
+    const size_t extent = extents[plane];
+    const size_t bytes = sub_rows * extent;
+    const uint8_t* packed = planes[plane].dev + page * planes[plane].block_stride + sub_block * bytes;
+    const size_t mean_end = 2 + (p.head_size >> 5);
+    for (int row = threadIdx.x >> 5; row < sub_rows; row += blockDim.x >> 5) {
+      const int token = row / p.kv_num_heads;
+      const bool valid_row = (mask & (1u << token)) != 0;
+      bool used_mean = valid_row;
+      if (plane >= 2 && !valid_row) {
+        const uint8_t* side0 = packed + (row - token * p.kv_num_heads) * extent;
+        used_mean = (PagedCptcMeanBits(side0, p.kv_num_heads * extent, p.head_size) & 0x7FFFu) != 0;
+      }
+      for (size_t field = threadIdx.x & 31; field < extent; field += 32) {
+        bool used = valid_row;
+        if (plane >= 2 && field >= 2) {
+          // A live mean can use fields beyond the valid rows, but never uses the seal marker.
+          used = field < mean_end    ? used_mean
+                 : p.head_size == 32 ? token <= 1
+                                     : token == 0 && field < mean_end + 2;
+        }
+        const size_t i = row * extent + field;
+        if constexpr (kSave) {
+          snapshot[i] = used ? packed[i] : 0;
+        } else {
+          equal &= !used || snapshot[i] == packed[i];
+        }
+      }
+    }
+    snapshot += bytes;
+  }
+  if constexpr (kSave) {
+    __syncthreads();
+    if (threadIdx.x == 0) masks[idx] = mask & kCptcValidRows;
+  } else {
+    const bool match = __syncthreads_and(equal);
+    if (!match && threadIdx.x == 0) tags[idx] = UINT64_MAX;
+  }
+}
+
+__global__ void PagedCptcValidateRollbackKernel(const uint8_t* k_side_dev, const uint8_t* v_side_dev,
+                                                const int32_t* block_table,
+                                                const int32_t* past_seqlens, const int32_t* cu_q,
+                                                const int32_t* seq_valid, KvFormatPagedAttentionParams p,
+                                                int32_t* err_flag) {
+  const int b = blockIdx.x * blockDim.x + threadIdx.x;
+  if (b >= p.batch_size || (seq_valid && !seq_valid[b]) || cu_q[b] == cu_q[b + 1]) return;
+  const int past = past_seqlens[b];
+  const int retained = past & 15;
+  if (past <= 0 || !retained || past / p.block_size >= p.max_num_blocks_per_seq) return;
+  const int page = block_table[static_cast<int64_t>(b) * p.max_num_blocks_per_seq + past / p.block_size];
+  // The destination of the append must be device resident.
+  if (page < 0 || page >= p.num_device_blocks) return;
+  const int sub_block = (past % p.block_size) >> 4;
+  const int sub_base = past - retained;
+  const bool is_sink = sub_base < p.cptc_window.sink_tokens;
+  const int slots = is_sink ? p.cptc_window.sink_slots : p.cptc_window.ring_slots;
+  if (slots > 0) {
+    const int idx = PagedCptcPoolSlot(p.cptc_window, is_sink, page, sub_block);
+    const auto* tags = is_sink ? p.cptc_window.sink_tags : p.cptc_window.ring_tags;
+    const auto* masks = is_sink ? p.cptc_window.sink_valid_mask : p.cptc_window.ring_valid_mask;
+    const uint32_t keep = (1u << retained) - 1u;
+    if (tags[idx] == PagedCptcPackTag(page, sub_block, sub_base) && (masks[idx] & keep) == keep) return;
+  }
+
+  // A nonzero mean could only have been written with all 16 rows present. Without the retained BF16 rows,
+  // there is no way to undo its dependence on the suffix. Zero-mean per-token fallback rows are safe.
+  const int64_t k_stride = static_cast<int64_t>(p.kv_num_heads) * p.k_rt.side_extent;
+  const int64_t v_stride = static_cast<int64_t>(p.kv_num_heads) * p.v_rt.side_extent;
+  const int64_t slot_start = static_cast<int64_t>(page) * p.block_size + 16 * sub_block;
+  const auto* k_side = k_side_dev + slot_start * k_stride;
+  const auto* v_side = v_side_dev + slot_start * v_stride;
+  for (int h = 0; h < p.kv_num_heads; ++h) {
+    if ((PagedCptcMeanBits(k_side + h * p.k_rt.side_extent, k_stride, p.head_size) & 0x7FFFu) ||
+        (PagedCptcMeanBits(v_side + h * p.v_rt.side_extent, v_stride, p.head_size) & 0x7FFFu)) {
+      atomicExch(err_flag, kCptcUnsupportedRollback);
+      atomicExch(p.cptc_rollback, 1);
+      return;
+    }
+  }
 }
 
 // Strided paged BMS side-plane layout for a 16-token sub-block (base_slot = slot_in_block & ~15):
@@ -312,15 +431,7 @@ __device__ __forceinline__ float PagedCptcReadBmsDim(const uint8_t* data_block,
   const int64_t row_stride = static_cast<int64_t>(kv_num_heads) * rt.side_extent;
   const uint8_t* side0 = side_block + sub_row0 * rt.side_extent;
   const int u_bytes_per_slot = head_size >> 5;  // D / 32 in {1, 2, 4, 8}
-  __half m_h;
-  if (head_size >= 64) {
-    m_h = *reinterpret_cast<const __half*>(side0 + 2 + u_bytes_per_slot);
-  } else {
-    const uint16_t mbits = static_cast<uint16_t>(side0[3]) |
-                           (static_cast<uint16_t>(side0[row_stride + 3]) << 8);
-    m_h = __ushort_as_half(mbits);
-  }
-  const float m = __half2float(m_h);
+  const float m = __half2float(__ushort_as_half(PagedCptcMeanBits(side0, row_stride, head_size)));
   const int u_byte_idx = channel >> 1;
   const int u_slot = u_byte_idx / u_bytes_per_slot;
   const int u_in_slot = u_byte_idx - u_slot * u_bytes_per_slot;
@@ -667,7 +778,9 @@ __global__ void PagedCptcAppendBoundaryKernel(const T* __restrict__ src,
                                               bool is_val,
                                               bool update_mask,
                                               PagedCptcRecentCache win,
+                                              const int32_t* rollback,
                                               int32_t* __restrict__ err_flag) {
+  if (rollback && *rollback) return;
   constexpr int R = HeadDim / 32;
   constexpr int kDataExt = (HeadDim * kBits) / 8;
   constexpr int kCostElems = kBits == 4 ? 64 : 256;
@@ -724,9 +837,9 @@ __global__ void PagedCptcAppendBoundaryKernel(const T* __restrict__ src,
       __nv_bfloat16* dst_w = wbuf + ((((static_cast<int64_t>(idx) * 16 + slot_in_sub) * kv_num_heads) + kv_head) * HeadDim);
 #pragma unroll
       for (int r = 0; r < R; ++r) dst_w[lane + 32 * r] = __float2bfloat16(vals[r]);
-      if (update_mask && kv_head == 0 && lane == 0) {
+      if (kv_head == 0 && lane == 0) {
         uint32_t* masks = is_sink ? win.sink_valid_mask : win.ring_valid_mask;
-        atomicOr(&masks[idx], 1u << slot_in_sub);
+        atomicOr(&masks[idx], (update_mask ? 1u << slot_in_sub : 0u) | kCptcSnapshotDirty);
       }
     }
   }
@@ -752,15 +865,7 @@ __global__ void PagedCptcAppendBoundaryKernel(const T* __restrict__ src,
     // Only a sub-block that began before this append can have a live mean.
     float existing_m = 0.0f;
     if (sub_base < past_len) {
-      __half m_h;
-      if constexpr (HeadDim >= 64) {
-        m_h = *reinterpret_cast<const __half*>(side0 + 2 + u_bytes_per_slot);
-      } else {
-        const uint16_t mbits = static_cast<uint16_t>(side0[3]) |
-                               (static_cast<uint16_t>(side0[row_stride + 3]) << 8);
-        m_h = __ushort_as_half(mbits);
-      }
-      existing_m = __half2float(m_h);
+      existing_m = __half2float(__ushort_as_half(PagedCptcMeanBits(side0, row_stride, HeadDim)));
       if (existing_m != 0.0f) {
 #pragma unroll
         for (int r = 0; r < R; ++r) {
@@ -836,7 +941,9 @@ __global__ void __launch_bounds__(32 * kWarps, 1) PagedCptcSealSubBlocksKernel(
     bool is_val,
     bool update_mask,
     PagedCptcRecentCache win,
+    const int32_t* rollback,
     int32_t* __restrict__ err_flag) {
+  if (rollback && *rollback) return;
   constexpr int kThreads = 32 * kWarps;
   constexpr int R = HeadDim / 32;
   constexpr int kDataExt = (HeadDim * kBits) / 8;
@@ -923,16 +1030,16 @@ __global__ void __launch_bounds__(32 * kWarps, 1) PagedCptcSealSubBlocksKernel(
         if (dst_w != nullptr) dst_w[d] = bf;
       }
     }
-    if (idx >= 0 && update_mask && kv_head == 0 && tid == 0) {
+    if (idx >= 0 && kv_head == 0 && tid == 0) {
       uint32_t* masks = is_sink ? win.sink_valid_mask : win.ring_valid_mask;
-      masks[idx] = 0xFFFFu;
+      masks[idx] = (update_mask ? kCptcValidRows : 0u) | kCptcSnapshotDirty;
     }
   } else {
     if (pool_slots <= 0) return;
     const int idx = PagedCptcPoolSlot(win, is_sink, block_id, sub_blk);
     const uint64_t* tags = is_sink ? win.sink_tags : win.ring_tags;
     const uint32_t* masks = is_sink ? win.sink_valid_mask : win.ring_valid_mask;
-    if (tags[idx] != full_tag || masks[idx] != 0xFFFFu) {
+    if (tags[idx] != full_tag || (masks[idx] & kCptcValidRows) != kCptcValidRows) {
       return;  // Window entry was evicted before completion; Pass 2 fallback CPTC rows remain valid.
     }
     const __nv_bfloat16* wbuf = reinterpret_cast<const __nv_bfloat16*>(
@@ -1571,7 +1678,7 @@ Status LaunchPagedCptcAppendBoundaryOneSide(const T* src,
     part_kernel<<<part_blocks, kPartWarps * 32, kPartSmem, stream>>>(
         src, cache_dev, side_dev, block_table, past_seqlens, cu_q, seq_valid, slot_mapping,
         p.batch_size, p.token_count, p.kv_num_heads, p.block_size, dev_num_slots, p.max_num_blocks_per_seq,
-        src_stride, rt.side_extent, is_val, update_mask, p.cptc_window, err_flag);
+        src_stride, rt.side_extent, is_val, update_mask, p.cptc_window, p.cptc_rollback, err_flag);
     return CUDA_CALL(cudaGetLastError());
   };
   auto dispatch_hd = [&](auto bits_tag) -> Status {
@@ -1625,7 +1732,7 @@ Status LaunchPagedCptcSealOneSide(const T* src,
       seal_k<<<seal_grid, 128, kSealSmem4, stream>>>(
           src, cache_dev, side_dev, block_table, past_seqlens, cu_q, seq_valid, slot_mapping,
           p.batch_size, p.token_count, p.kv_num_heads, p.block_size, dev_num_slots, p.max_num_blocks_per_seq,
-          src_stride, rt.side_extent, is_val, update_mask, p.cptc_window, err_flag);
+          src_stride, rt.side_extent, is_val, update_mask, p.cptc_window, p.cptc_rollback, err_flag);
     } else {
       auto seal_k = PagedCptcSealSubBlocksKernel<T, HD, kBits, 2>;
       CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(
@@ -1633,7 +1740,7 @@ Status LaunchPagedCptcSealOneSide(const T* src,
       seal_k<<<seal_grid, 64, kSealSmem2, stream>>>(
           src, cache_dev, side_dev, block_table, past_seqlens, cu_q, seq_valid, slot_mapping,
           p.batch_size, p.token_count, p.kv_num_heads, p.block_size, dev_num_slots, p.max_num_blocks_per_seq,
-          src_stride, rt.side_extent, is_val, update_mask, p.cptc_window, err_flag);
+          src_stride, rt.side_extent, is_val, update_mask, p.cptc_window, p.cptc_rollback, err_flag);
     }
     return CUDA_CALL(cudaGetLastError());
   };
@@ -1682,6 +1789,15 @@ Status LaunchPagedCptcAppendPair(const T* key,
         params.max_num_blocks_per_seq, params.cptc_window, err_flag);
     CUDA_RETURN_IF_ERROR(cudaGetLastError());
   }
+  if (params.cptc_rollback != nullptr) {
+    // Check after tag preparation: another sequence's append may have evicted a retained prefix.
+    constexpr int kThreads = 128;
+    const int blocks = (params.batch_size - 1) / kThreads + 1;
+    PagedCptcValidateRollbackKernel<<<blocks, kThreads, 0, stream>>>(
+        static_cast<const uint8_t*>(k_side_dev), static_cast<const uint8_t*>(v_side_dev),
+        block_table, past_seqlens, cumulative_seqlens_q, sequence_validity, params, err_flag);
+    CUDA_RETURN_IF_ERROR(cudaGetLastError());
+  }
   const bool has_v = (value_cache_dev != nullptr && value != nullptr);
   // Pass 2: append boundary/partial tokens for K then V (V sets valid_mask so Pass 3 sees both sides complete).
   ORT_RETURN_IF_ERROR(LaunchPagedCptcAppendBoundaryOneSide<T>(
@@ -1702,6 +1818,22 @@ Status LaunchPagedCptcAppendPair(const T* key,
         slot_mapping, params.value_stride, params.v_rt, params, /*is_val=*/true, /*update_mask=*/true, err_flag, stream));
   }
   return Status::OK();
+}
+
+Status LaunchPagedCptcValidateSnapshots(const KvTieredSet& pools, const KvFormatPagedAttentionParams& params,
+                                        cudaStream_t stream) {
+  const int slots = params.cptc_window.sink_slots + params.cptc_window.ring_slots;
+  if (slots == 0) return Status::OK();
+  PagedCptcSnapshotKernel<false><<<slots, 128, 0, stream>>>(pools, params);
+  return CUDA_CALL(cudaGetLastError());
+}
+
+Status LaunchPagedCptcSaveSnapshots(const KvTieredSet& pools, const KvFormatPagedAttentionParams& params,
+                                    cudaStream_t stream) {
+  const int slots = params.cptc_window.sink_slots + params.cptc_window.ring_slots;
+  if (slots == 0) return Status::OK();
+  PagedCptcSnapshotKernel<true><<<slots, 128, 0, stream>>>(pools, params);
+  return CUDA_CALL(cudaGetLastError());
 }
 
 Status LaunchKvFormatAppend(bool is_bf16,
@@ -1826,17 +1958,19 @@ PagedCptcWindowState::~PagedCptcWindowState() {
 }
 
 Status PagedCptcWindowState::Prepare(const AllocatorPtr& allocator, const std::array<const void*, 4>& pool,
-                                     int batch_size, int kv_num_heads, int head_size, int page_size, uint64_t budget,
+                                     int batch_size, int kv_num_heads, int head_size, int page_size,
+                                     size_t packed_sub_block_bytes, uint64_t budget,
                                      cudaStream_t stream) {
   ORT_RETURN_IF_NOT(usable, "PagedAttention: SealKV CPTC window completion event failed.");
 
   const size_t payload = SafeInt<size_t>(16) * kv_num_heads * head_size * sizeof(__nv_bfloat16);
-  const uint64_t slots_per_pool = budget / (2 * (2 * payload + sizeof(uint64_t) + sizeof(uint32_t)));
-  const bool same_geometry = payload == payload_bytes && page_size == block_size;
+  const size_t slot_bytes = SafeInt<size_t>(2) * payload + packed_sub_block_bytes + sizeof(uint64_t) + sizeof(uint32_t);
+  const uint64_t slots_per_pool = (budget / 2) / slot_bytes;
+  const bool same_geometry = payload == payload_bytes && packed_sub_block_bytes == packed_bytes && page_size == block_size;
   auto slots_for = [slots_per_pool](int64_t requested, int allocated) {
     if (slots_per_pool == 0) return 0;
     int slots = 1;
-    while (slots < requested && slots <= INT_MAX / 2 && static_cast<uint64_t>(slots) * 2 <= slots_per_pool) {
+    while (slots < requested && slots <= INT_MAX / 4 && static_cast<uint64_t>(slots) * 2 <= slots_per_pool) {
       slots *= 2;
     }
     return std::max(slots, allocated);
@@ -1859,20 +1993,24 @@ Status PagedCptcWindowState::Prepare(const AllocatorPtr& allocator, const std::a
     for (auto& buffer : buffers) buffer.reset();
     binding = {};
     payload_bytes = payload;
+    packed_bytes = packed_sub_block_bytes;
     block_size = page_size;
     if (sink_slots == 0) return Status::OK();
-    auto allocate_pool = [&](int base, int slots, uint64_t*& tags, uint32_t*& masks, void*& key, void*& value) {
+    auto allocate_pool = [&](int base, int slots, uint64_t*& tags, uint32_t*& masks, void*& key, void*& value,
+                             uint8_t*& packed) {
       buffers[base] = IAllocator::MakeUniquePtr<void>(allocator, static_cast<size_t>(slots) * sizeof(uint64_t));
       buffers[base + 1] = IAllocator::MakeUniquePtr<void>(allocator, static_cast<size_t>(slots) * sizeof(uint32_t));
       buffers[base + 2] = IAllocator::MakeUniquePtr<void>(allocator, SafeInt<size_t>(slots) * payload);
       buffers[base + 3] = IAllocator::MakeUniquePtr<void>(allocator, SafeInt<size_t>(slots) * payload);
+      buffers[base + 4] = IAllocator::MakeUniquePtr<void>(allocator, SafeInt<size_t>(slots) * packed_bytes);
       tags = static_cast<uint64_t*>(buffers[base].get());
       masks = static_cast<uint32_t*>(buffers[base + 1].get());
       key = buffers[base + 2].get();
       value = buffers[base + 3].get();
+      packed = static_cast<uint8_t*>(buffers[base + 4].get());
     };
-    allocate_pool(0, sink_slots, cache.sink_tags, cache.sink_valid_mask, cache.sink_k, cache.sink_v);
-    allocate_pool(4, ring_slots, cache.ring_tags, cache.ring_valid_mask, cache.ring_k, cache.ring_v);
+    allocate_pool(0, sink_slots, cache.sink_tags, cache.sink_valid_mask, cache.sink_k, cache.sink_v, cache.sink_packed);
+    allocate_pool(5, ring_slots, cache.ring_tags, cache.ring_valid_mask, cache.ring_k, cache.ring_v, cache.ring_packed);
     cache.sink_slots = sink_slots;
     cache.ring_slots = ring_slots;
     cache.read_window = true;

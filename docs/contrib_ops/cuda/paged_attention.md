@@ -120,17 +120,19 @@ are rejected).
 - **Physical-block-tagged BF16 Sink/Ring cache (`PagedCptcWindowState`):** Kernel-private device buffers cache the
   leading 128 sink tokens and recent 256-token ring in rotated BF16, keyed by `(physical_block_id, sub_block)` and
   logical `base_pos`. The window uses the CUDA provider allocator and is capped per node by
-  `session.kv_cache.cptc_window_bytes` (default 16 MiB). Switching the bound cache tensors invalidates the window;
-  reads then use the self-contained packed cache. Set the budget to `0` to disable the window, as required for CUDA
-  graph capture or for callers that replace packed pages in place outside the operator.
+  `session.kv_cache.cptc_window_bytes` (default 16 MiB), including packed snapshots used to detect in-place restores.
+  Switching the bound cache tensors or restoring different packed data invalidates the affected window entries;
+  reads then use the self-contained packed cache. Set the budget to `0` for CUDA graph capture.
 - **Write-through sealing:** Full 16-token prefill sub-blocks contained in the step's input are sealed directly from
   the input tensor; boundary and decode tokens stage into the tagged BF16 window and write a valid per-token CPTC
   row until slot 15 completes and seals the full 16-token BMS block when the full window entry is available. Attention
   reads the current chunk before appending or sealing, uses the tagged BF16 window on a hit for previous tokens, and
   falls back to CPTC + BMS decoding otherwise. FP16 activations use FP32 rotated attention intermediates and narrow
   the output only after the seed-0 inverse RHT. Residual scales use the row's RMS with finite FP16 saturation.
-  Rollback should not truncate a sealed sub-block: its packed mean still includes the rejected suffix if the BF16
-  rows are no longer in the window.
+  When rollback truncates a sub-block with a nonzero packed mean, all retained rows must still be in the BF16
+  window. Otherwise the packed mean can depend on the discarded suffix: the invocation leaves the cache unchanged
+  and emits NaNs via the device validation path. Aligned rollbacks and rollbacks into zero-mean per-token
+  sub-blocks do not require a window.
 
 > **Compatibility decision.** `PagedAttention` is already serialized as `com.microsoft::PagedAttention`
 > opset 1. [§4](#4-schema-the-compatible-contract) is the single normative contract for that opset and

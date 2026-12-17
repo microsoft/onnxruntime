@@ -3710,6 +3710,22 @@ TEST_P(PagedAttentionCptcTest, PresetsMatchReference) {
         EXPECT_TRUE(std::isfinite(out[i].ToFloat())) << i;
         EXPECT_EQ(out[i].val, packed_out[i].val) << i;
       }
+
+      // Reusing the same addresses, page IDs and positions cannot reuse the previous request's BF16 rows.
+      const std::array<void*, 4> buffers{pk_d, pv_d, ks_d, vs_d};
+      const std::array<size_t, 4> sizes{slots * kl.data_extent, slots * vl.data_extent,
+                                        slots * kl.side_extent, slots * vl.side_extent};
+      std::array<std::vector<uint8_t>, 4> original;
+      for (size_t i = 0; i < buffers.size(); ++i) {
+        original[i] = DownloadFromDevice<uint8_t>(buffers[i], sizes[i]);
+      }
+      ASSERT_STATUS_OK(run_step(0, kPreSeq, std::vector<float>(v_f32.size(), 32.0f), out));
+      for (size_t i = 0; i < buffers.size(); ++i) {
+        ASSERT_EQ(cudaMemcpy(buffers[i], original[i].data(), sizes[i], cudaMemcpyHostToDevice), cudaSuccess);
+      }
+      ASSERT_STATUS_OK(run_step(kTotalSeq - 1, 1, v_f32, out));
+      ASSERT_EQ(out.size(), packed_out.size());
+      for (size_t i = 0; i < out.size(); ++i) EXPECT_EQ(out[i].val, packed_out[i].val) << i;
     }
 
     constexpr int kUnchanged = 129;  // Prefix ends one token into a sub-block that will seal.
@@ -3823,6 +3839,26 @@ TEST(KvCacheLayoutTransformerCudaTest, PagedSealKvCptcFp16RotationAndConstantRes
     ASSERT_STATUS_OK(run_step(15, zero, out));
     ASSERT_STATUS_OK(run_step(16, zero, out));
     EXPECT_NEAR(out.front().ToFloat(), 240.0f / 17, 4.0f);
+    for (auto v : out) EXPECT_TRUE(std::isfinite(v.ToFloat()));
+
+    // Completing a block from one prefill chunk seals it, even with no BF16 window.
+    // The first row must not be reconstructed from a mean that includes discarded suffix rows.
+    std::vector<MLFloat16> full(kPageSize * kHeadDim, MLFloat16(0.0f));
+    for (int token = 1; token < kPageSize; ++token) full[token * kHeadDim] = MLFloat16(32.0f);
+    ASSERT_STATUS_OK(run_step(0, full, out));
+    const auto sealed_key = DownloadFromDevice<uint8_t>(pk_d, packed.size());
+    const auto sealed_value = DownloadFromDevice<uint8_t>(pv_d, packed.size());
+    const auto sealed_key_side = DownloadFromDevice<uint8_t>(ks_d, side.size());
+    const auto sealed_value_side = DownloadFromDevice<uint8_t>(vs_d, side.size());
+    ASSERT_STATUS_OK(run_step(1, zero, out));
+    for (auto v : out) EXPECT_TRUE(std::isnan(v.ToFloat()));
+    EXPECT_EQ(DownloadFromDevice<uint8_t>(pk_d, packed.size()), sealed_key);
+    EXPECT_EQ(DownloadFromDevice<uint8_t>(pv_d, packed.size()), sealed_value);
+    EXPECT_EQ(DownloadFromDevice<uint8_t>(ks_d, side.size()), sealed_key_side);
+    EXPECT_EQ(DownloadFromDevice<uint8_t>(vs_d, side.size()), sealed_value_side);
+
+    // An aligned continuation remains valid, including after a rejected invocation.
+    ASSERT_STATUS_OK(run_step(16, zero, out));
     for (auto v : out) EXPECT_TRUE(std::isfinite(v.ToFloat()));
   }
 }

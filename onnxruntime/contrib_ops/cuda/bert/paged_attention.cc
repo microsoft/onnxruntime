@@ -2134,8 +2134,11 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
       const std::array<const void*, 4> binding{key_cache->DataRaw(), value_cache->DataRaw(),
                                                k_scale != nullptr ? k_scale->DataRaw() : nullptr,
                                                v_scale != nullptr ? v_scale->DataRaw() : nullptr};
+      const size_t packed_sub_block = SafeInt<size_t>(16) * kv_num_heads_ *
+                                      (p.k_rt.data_extent + p.v_rt.data_extent + p.k_rt.side_extent + p.v_rt.side_extent);
       ORT_RETURN_IF_ERROR(cptc_window_state_->Prepare(Info().GetAllocator(OrtMemType::OrtMemTypeDefault), binding,
-                                                      batch_size, kv_num_heads_, head_size, block_size, budget, cuda_stream));
+                                                      batch_size, kv_num_heads_, head_size, block_size, packed_sub_block,
+                                                      budget, cuda_stream));
       window_state = cptc_window_state_.get();
       p.cptc_window = window_state->cache;
     }
@@ -2280,9 +2283,34 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
   const float* k_static_scale = (p.k_rt.side_extent == 0 && k_scale != nullptr) ? k_scale->Data<float>() : nullptr;
   const float* v_static_scale = (p.v_rt.side_extent == 0 && v_scale != nullptr) ? v_scale->Data<float>() : nullptr;
 
+  // Build tiered pools (per-tensor strides support asymmetric K/V).
+  const size_t block_slots_heads = static_cast<size_t>(block_size) * static_cast<size_t>(kv_num_heads_);
+  KvTieredSet pools;
+  pools.k = {static_cast<const uint8_t*>(key_cache->DataRaw()),
+             key_cache_host ? static_cast<const uint8_t*>(key_cache_host->DataRaw()) : nullptr,
+             num_device_blocks, block_slots_heads * p.k_rt.data_extent * p.k_rt.data_elem_bytes};
+  pools.v = {static_cast<const uint8_t*>(value_cache->DataRaw()),
+             value_cache_host ? static_cast<const uint8_t*>(value_cache_host->DataRaw()) : nullptr,
+             num_device_blocks, block_slots_heads * p.v_rt.data_extent * p.v_rt.data_elem_bytes};
+  if (k_side_dev != nullptr) {
+    pools.k_side = {static_cast<const uint8_t*>(k_side_dev),
+                    k_scale_host ? static_cast<const uint8_t*>(k_scale_host->DataRaw()) : nullptr,
+                    num_device_blocks, block_slots_heads * p.k_rt.side_extent * p.k_rt.side_elem_bytes};
+  }
+  if (v_side_dev != nullptr) {
+    pools.v_side = {static_cast<const uint8_t*>(v_side_dev),
+                    v_scale_host ? static_cast<const uint8_t*>(v_scale_host->DataRaw()) : nullptr,
+                    num_device_blocks, block_slots_heads * p.v_rt.side_extent * p.v_rt.side_elem_bytes};
+  }
+
   // Keep the append error on this invocation's stream, including during CUDA graph replay.
-  auto err_flag_buf = GetScratchBuffer<int32_t>(1, GetComputeStream(context));
-  CUDA_RETURN_IF_ERROR(cudaMemsetAsync(err_flag_buf.get(), 0, sizeof(int32_t), cuda_stream));
+  const size_t error_words = is_cptc ? 2 : 1;
+  auto err_flag_buf = GetScratchBuffer<int32_t>(error_words, GetComputeStream(context));
+  CUDA_RETURN_IF_ERROR(cudaMemsetAsync(err_flag_buf.get(), 0, error_words * sizeof(int32_t), cuda_stream));
+  if (is_cptc) {
+    p.cptc_rollback = err_flag_buf.get() + 1;
+    ORT_RETURN_IF_ERROR(LaunchPagedCptcValidateSnapshots(pools, p, cuda_stream));
+  }
 
   // The optimized relative kernels read the device cache directly, so they need every block on the device.
   const bool k8v4 = p.k_rt.codec == KvSideCodec::kFp8PerTokenHeadFp16 && p.v_rt.codec == KvSideCodec::kNvfp4G16Fp8;
@@ -2379,14 +2407,15 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
         &q_ptr, &k_ptr, &v_ptr, &p.key_stride, &p.value_stride));
   }
 
-  auto append_kv = [&]() {
-    return LaunchKvFormatAppend(
+  auto append_kv = [&]() -> Status {
+    ORT_RETURN_IF_ERROR(LaunchKvFormatAppend(
         kIsBf16, k_ptr, v_ptr,
         const_cast<void*>(key_cache->DataRaw()), const_cast<void*>(value_cache->DataRaw()),
         k_side_dev, v_side_dev, k_static_scale, v_static_scale,
         active_bt, active_past, active_cu_q, active_valid,
         slot_mapping ? slot_mapping->Data<int32_t>() : nullptr,
-        p, err_flag_buf.get(), cuda_stream);
+        p, err_flag_buf.get(), cuda_stream));
+    return is_cptc ? LaunchPagedCptcSaveSnapshots(pools, p, cuda_stream) : Status::OK();
   };
   if (!fused_dynamic && (!is_cptc || kv_append_only)) {
     ORT_RETURN_IF_ERROR(append_kv());
@@ -2432,26 +2461,6 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
           kIsBf16, q_ptr, q_rot_buf.get(), static_cast<int64_t>(token_count) * num_heads_, head_size, cuda_stream));
     }
     q_ptr = q_rot_buf.get();
-  }
-
-  // Build tiered pools (per-tensor strides support asymmetric K/V).
-  const size_t block_slots_heads = static_cast<size_t>(block_size) * static_cast<size_t>(kv_num_heads_);
-  KvTieredSet pools;
-  pools.k = {static_cast<const uint8_t*>(key_cache->DataRaw()),
-             key_cache_host ? static_cast<const uint8_t*>(key_cache_host->DataRaw()) : nullptr,
-             num_device_blocks, block_slots_heads * p.k_rt.data_extent * p.k_rt.data_elem_bytes};
-  pools.v = {static_cast<const uint8_t*>(value_cache->DataRaw()),
-             value_cache_host ? static_cast<const uint8_t*>(value_cache_host->DataRaw()) : nullptr,
-             num_device_blocks, block_slots_heads * p.v_rt.data_extent * p.v_rt.data_elem_bytes};
-  if (k_side_dev != nullptr) {
-    pools.k_side = {static_cast<const uint8_t*>(k_side_dev),
-                    k_scale_host ? static_cast<const uint8_t*>(k_scale_host->DataRaw()) : nullptr,
-                    num_device_blocks, block_slots_heads * p.k_rt.side_extent * p.k_rt.side_elem_bytes};
-  }
-  if (v_side_dev != nullptr) {
-    pools.v_side = {static_cast<const uint8_t*>(v_side_dev),
-                    v_scale_host ? static_cast<const uint8_t*>(v_scale_host->DataRaw()) : nullptr,
-                    num_device_blocks, block_slots_heads * p.v_rt.side_extent * p.v_rt.side_elem_bytes};
   }
 
   // Dense tiered streaming: staged (default, always for prefill) vs opt-in zero-copy decode. The stage is per-call

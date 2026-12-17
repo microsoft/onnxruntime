@@ -29,18 +29,20 @@ inline constexpr bool IsCptcSideCodec(KvSideCodec c) noexcept {
 
 // Physical-block-tagged BF16 recent-token window (sink + ring) for PagedAttention CPTC.
 // Entries are keyed by a single atomic 64-bit tag packing (block_id, sub_blk, base_pos >> 4)
-// plus a 16-bit valid_mask, so continuous batching, batch slot permutation, block recycling,
-// and shared prefix blocks never alias or corrupt each other.
+// plus a 16-bit valid_mask. An exact packed snapshot detects replacement even when the pool
+// addresses, page IDs, and logical positions stay the same.
 struct PagedCptcRecentCache {
   uint64_t* sink_tags = nullptr;        // [sink_slots] = packed (block_id, sub_blk, base_pos >> 4) or UINT64_MAX
   uint32_t* sink_valid_mask = nullptr;  // [sink_slots] = bitmask over 16 slots
   void* sink_k = nullptr;               // [sink_slots, 16, kv_num_heads, head_size] BF16
   void* sink_v = nullptr;               // [sink_slots, 16, kv_num_heads, head_size] BF16
+  uint8_t* sink_packed = nullptr;
 
   uint64_t* ring_tags = nullptr;        // [ring_slots]
   uint32_t* ring_valid_mask = nullptr;  // [ring_slots]
   void* ring_k = nullptr;               // [ring_slots, 16, kv_num_heads, head_size] BF16
   void* ring_v = nullptr;               // [ring_slots, 16, kv_num_heads, head_size] BF16
+  uint8_t* ring_packed = nullptr;
 
   int32_t sink_slots = 0;  // power of 2
   int32_t ring_slots = 0;  // power of 2
@@ -49,17 +51,19 @@ struct PagedCptcRecentCache {
 };
 
 struct PagedCptcWindowState {
-  std::array<IAllocatorUniquePtr<void>, 8> buffers;
+  std::array<IAllocatorUniquePtr<void>, 10> buffers;
   PagedCptcRecentCache cache{};
   std::array<const void*, 4> binding{};
   size_t payload_bytes = 0;
+  size_t packed_bytes = 0;
   int block_size = 0;
   cudaEvent_t ready = nullptr;
   bool recorded = false;
   bool usable = true;
 
   Status Prepare(const AllocatorPtr& allocator, const std::array<const void*, 4>& pool,
-                 int batch_size, int kv_num_heads, int head_size, int page_size, uint64_t budget, cudaStream_t stream);
+                 int batch_size, int kv_num_heads, int head_size, int page_size, size_t packed_sub_block_bytes,
+                 uint64_t budget, cudaStream_t stream);
   Status Record(cudaStream_t stream);
   ~PagedCptcWindowState();
 };
@@ -101,6 +105,7 @@ struct KvFormatPagedAttentionParams {
   KvFormatSideRuntime k_rt;
   KvFormatSideRuntime v_rt;
   PagedCptcRecentCache cptc_window;
+  int32_t* cptc_rollback = nullptr;
   const void* cptc_current_key = nullptr;  // Contiguous, RHT-rotated input chunk
   const void* cptc_current_value = nullptr;
 };
@@ -164,6 +169,12 @@ Status LaunchKvFormatAppend(bool is_bf16,
                             const KvFormatPagedAttentionParams& params,
                             int32_t* err_flag,
                             cudaStream_t stream);
+
+Status LaunchPagedCptcValidateSnapshots(const KvTieredSet& pools, const KvFormatPagedAttentionParams& params,
+                                        cudaStream_t stream);
+
+Status LaunchPagedCptcSaveSnapshots(const KvTieredSet& pools, const KvFormatPagedAttentionParams& params,
+                                    cudaStream_t stream);
 
 Status LaunchKvFormatRotateHeads(bool is_bf16, const void* src, void* dst,
                                  int64_t total_heads, int32_t head_dim, cudaStream_t stream);
