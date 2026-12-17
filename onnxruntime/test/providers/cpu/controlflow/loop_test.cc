@@ -3,6 +3,7 @@
 
 #include <future>
 #include <thread>
+#include <gsl/gsl>
 #include "gtest/gtest.h"
 #include "gmock/gmock.h"
 
@@ -570,12 +571,13 @@ TEST(Loop, InfiniteLoopTermination) {
   std::packaged_task<void()> task{terminator};
   std::future<void> terminator_result = task.get_future();
   std::thread terminator_thread{std::move(task)};
+  // Join even if Run() throws (for example, when an execution provider cannot be created), since destroying a
+  // joinable thread terminates the process.
+  auto join_terminator = gsl::finally([&terminator_thread] { terminator_thread.join(); });
 
   test.Run(OpTester::ExpectResult::kExpectFailure, "Exiting due to terminate flag being set to true",
            {kTensorrtExecutionProvider, kOpenVINOExecutionProvider}, &session_run_options);  // Disable TensorRT on unsupported data type BOOL
 
-  // done with the thread
-  terminator_thread.join();
   // call get to propagate any exception
   terminator_result.get();
 }

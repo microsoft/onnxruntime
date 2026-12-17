@@ -175,7 +175,7 @@ jobs:
             $xml = Join-Path $env:RUNNER_TEMP "$name.xml"
             Push-Location $binDir
             try {
-              & (Join-Path $binDir "$name.exe") "--gtest_output=xml:$xml"
+              & (Join-Path $binDir "$name.exe") --gtest_brief=1 "--gtest_output=xml:$xml"
               $exitCode = $LASTEXITCODE
             } finally {
               Pop-Location
