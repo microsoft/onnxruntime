@@ -171,8 +171,9 @@ TEST_F(GraphTransformationTests, GraphTransformerManagerSkipsMissingOpTypesAndDe
   class ConfigurableTraceTransformer final : public GraphTransformer {
    public:
     ConfigurableTraceTransformer(const std::string& name, bool modify_on_first_call,
-                                 bool defer_resolve, std::vector<std::string_view> required_ops, int& call_count)
-        : GraphTransformer(name),
+                                 bool defer_resolve, std::vector<std::string_view> required_ops, int& call_count,
+                                 const InlinedHashSet<std::string_view>& compatible_eps = {})
+        : GraphTransformer(name, compatible_eps),
           modify_on_first_call_(modify_on_first_call),
           defer_resolve_(defer_resolve),
           required_ops_(std::move(required_ops)),
@@ -203,6 +204,10 @@ TEST_F(GraphTransformationTests, GraphTransformerManagerSkipsMissingOpTypesAndDe
 
   int missing_op_calls = 0;
   int present_op_calls = 0;
+  int mismatched_ep_calls = 0;
+  for (auto& node : model->MainGraph().Nodes()) {
+    node.SetExecutionProviderType(kCpuExecutionProvider);
+  }
   GraphTransformerManager mgr{5};
   ASSERT_STATUS_OK(mgr.Register(
       std::make_unique<ConfigurableTraceTransformer>("MissingOp", /*modify_on_first_call=*/false,
@@ -211,14 +216,23 @@ TEST_F(GraphTransformationTests, GraphTransformerManagerSkipsMissingOpTypesAndDe
                                                      missing_op_calls),
       TransformerLevel::Level1));
   ASSERT_STATUS_OK(mgr.Register(
+      std::make_unique<ConfigurableTraceTransformer>("MismatchedEp", /*modify_on_first_call=*/false,
+                                                     /*defer_resolve=*/false,
+                                                     std::vector<std::string_view>{"Abs"},
+                                                     mismatched_ep_calls,
+                                                     InlinedHashSet<std::string_view>{kCudaExecutionProvider}),
+      TransformerLevel::Level1));
+  ASSERT_STATUS_OK(mgr.Register(
       std::make_unique<ConfigurableTraceTransformer>("PresentOp", /*modify_on_first_call=*/true,
                                                      /*defer_resolve=*/true,
                                                      std::vector<std::string_view>{"Abs"},
-                                                     present_op_calls),
+                                                     present_op_calls,
+                                                     InlinedHashSet<std::string_view>{kCpuExecutionProvider}),
       TransformerLevel::Level1));
   ASSERT_STATUS_OK(mgr.ApplyTransformers(model->MainGraph(), TransformerLevel::Level1, *logger_));
   EXPECT_TRUE(mgr.IsGraphModified());
   EXPECT_EQ(missing_op_calls, 0);
+  EXPECT_EQ(mismatched_ep_calls, 0);
   EXPECT_EQ(present_op_calls, 2);
 }
 

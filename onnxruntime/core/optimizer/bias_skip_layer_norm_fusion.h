@@ -30,6 +30,11 @@ class BiasSkipLayerNormFusion : public GraphTransformer {
       const InlinedHashSet<std::string_view>& compatible_execution_providers = {}) noexcept
       : GraphTransformer("BiasSkipLayerNormFusion", compatible_execution_providers) {}
 
+  gsl::span<const std::string_view> GetRequiredOpTypes() const override {
+    static constexpr std::array<std::string_view, 1> kOps = {"SkipLayerNormalization"};
+    return kOps;
+  }
+
   Status ApplyImpl(Graph& graph, bool& modified, int graph_level, const logging::Logger& logger) const override;
 };
 

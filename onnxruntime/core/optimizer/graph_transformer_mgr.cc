@@ -15,17 +15,51 @@ using namespace ::onnxruntime::common;
 namespace onnxruntime {
 
 namespace {
-void CollectGraphOpTypes(const Graph& graph, InlinedHashSet<std::string_view>& op_types) {
+struct GraphOpEpSummary {
+  InlinedHashSet<std::string_view> present_eps;
+  InlinedHashMap<std::string_view, InlinedHashSet<std::string_view>> op_to_eps;
+
+  void Clear() {
+    present_eps.clear();
+    op_to_eps.clear();
+  }
+};
+
+void CollectGraphOpEpSummary(const Graph& graph, GraphOpEpSummary& summary) {
   for (const auto& node : graph.Nodes()) {
-    op_types.insert(node.OpType());
+    const std::string_view ep = node.GetExecutionProviderType();
+    summary.present_eps.insert(ep);
+    summary.op_to_eps[node.OpType()].insert(ep);
     if (node.ContainsSubgraph()) {
       for (const auto& entry : node.GetAttributeNameToSubgraphMap()) {
         if (entry.second != nullptr) {
-          CollectGraphOpTypes(*entry.second, op_types);
+          CollectGraphOpEpSummary(*entry.second, summary);
         }
       }
     }
   }
+}
+
+bool HasCompatibleEp(const InlinedHashSet<std::string_view>& present_eps,
+                     const InlinedHashSet<std::string_view>& compatible_eps) {
+  if (compatible_eps.empty() || present_eps.contains("")) {
+    return true;
+  }
+  return std::any_of(compatible_eps.begin(), compatible_eps.end(),
+                     [&present_eps](std::string_view ep) { return present_eps.contains(ep); });
+}
+
+bool ShouldSkipTransformer(const GraphTransformer& transformer, const GraphOpEpSummary& summary) {
+  const auto& compatible_eps = transformer.GetCompatibleExecutionProviders();
+  const auto required_ops = transformer.GetRequiredOpTypes();
+  if (required_ops.empty()) {
+    return !HasCompatibleEp(summary.present_eps, compatible_eps);
+  }
+  return std::none_of(required_ops.begin(), required_ops.end(),
+                      [&summary, &compatible_eps](std::string_view op) {
+                        const auto it = summary.op_to_eps.find(op);
+                        return it != summary.op_to_eps.end() && HasCompatibleEp(it->second, compatible_eps);
+                      });
 }
 }  // namespace
 
@@ -51,7 +85,7 @@ common::Status GraphTransformerManager::ApplyTransformers(Graph& graph, Transfor
   LOGS(logger, VERBOSE) << "Applying " << transformers->second.size() << " graph transformer(s) for level "
                         << static_cast<int>(level) << " for up to " << steps_ << " step(s).";
 
-  InlinedHashSet<std::string_view> present_op_types;
+  GraphOpEpSummary graph_summary;
   for (unsigned step = 0; step < steps_; ++step) {
     if (IsLoadCancellationFlagSet()) {
       return ORT_MAKE_STATUS(ONNXRUNTIME, MODEL_LOAD_CANCELED, "Graph transformation canceled due to user request.");
@@ -60,8 +94,8 @@ common::Status GraphTransformerManager::ApplyTransformers(Graph& graph, Transfor
     LOGS(logger, VERBOSE) << "Graph transformer step " << (step + 1) << " of " << steps_
                           << " for level " << static_cast<int>(level) << " started.";
 
-    present_op_types.clear();
-    CollectGraphOpTypes(graph, present_op_types);
+    graph_summary.Clear();
+    CollectGraphOpEpSummary(graph, graph_summary);
 
     bool graph_changed = false;
     bool resolve_pending = false;
@@ -72,12 +106,10 @@ common::Status GraphTransformerManager::ApplyTransformers(Graph& graph, Transfor
         continue;
       }
 
-      const auto required_ops = transformer->GetRequiredOpTypes();
-      if (!required_ops.empty() &&
-          std::none_of(required_ops.begin(), required_ops.end(),
-                       [&present_op_types](std::string_view op) { return present_op_types.contains(op); })) {
+      if (ShouldSkipTransformer(*transformer, graph_summary)) {
         LOGS(logger, VERBOSE) << "Skipping graph transformer " << transformer->Name()
-                              << " on step " << (step + 1) << " because none of its required op types are present.";
+                              << " on step " << (step + 1)
+                              << " because no matching op types or compatible execution providers are present.";
         continue;
       }
 
@@ -90,8 +122,8 @@ common::Status GraphTransformerManager::ApplyTransformers(Graph& graph, Transfor
         graph_changed = true;
         _is_graph_modified = true;
         resolve_pending = defer_resolve;
-        present_op_types.clear();
-        CollectGraphOpTypes(graph, present_op_types);
+        graph_summary.Clear();
+        CollectGraphOpEpSummary(graph, graph_summary);
       }
     }
 

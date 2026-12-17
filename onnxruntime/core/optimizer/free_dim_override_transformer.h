@@ -22,6 +22,8 @@ class FreeDimensionOverrideTransformer : public GraphTransformer {
  public:
   explicit FreeDimensionOverrideTransformer(gsl::span<const FreeDimensionOverride> overrides_to_apply);
 
+  bool ShouldOnlyApplyOnce() const override { return true; }
+
  private:
   Status ApplyImpl(Graph& graph, bool& modified, int graph_level, const logging::Logger& logger) const override;
 
