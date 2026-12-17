@@ -168,6 +168,18 @@ Status RouterGateUpProj<T>::ComputeInternal(OpKernelContext* context) const {
                                        router_size_, inter, limit_, alpha_, beta_, w_shexp_q8_, s_shexp_f16_);
   }
 
+  static const bool enable_shexp_w8a8 =
+      onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_ROUTER_GATE_UP_W8A8_PREFILL", 1) != 0;
+  if (enable_shexp_w8a8 && w_shexp_q8_ != nullptr && GetDeviceProp().major >= 12 && rows >= 256 && k > 0 &&
+      (k % 32) == 0 && (inter % 16) == 0 && (reinterpret_cast<uintptr_t>(x->DataRaw()) & 15u) == 0 &&
+      (reinterpret_cast<uintptr_t>(act->MutableDataRaw()) & 7u) == 0) {
+    const size_t w8a8_bytes = RouterGateUpProjShexpW8A8ScratchBytes(rows, k, inter);
+    auto w8a8_scratch = GetScratchBuffer<uint8_t>(w8a8_bytes, GetComputeStream(context));
+    return LaunchRouterGateUpProjShexpW8A8(GetCublasHandle(context), Stream(context), is_bf16, x->DataRaw(), w_router_,
+                                           w_shexp_q8_, s_shexp_f16_, w8a8_scratch.get(), router->MutableDataRaw(),
+                                           act->MutableDataRaw(), rows, k, router_size_, inter, limit_, alpha_, beta_);
+  }
+
   IAllocatorUniquePtr<T> w_unpacked;
   const void* w_gemm = w_ptr;
   if (w_shexp_q8_ != nullptr) {
