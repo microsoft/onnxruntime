@@ -7,10 +7,6 @@ using namespace ::onnxruntime::common;
 
 namespace onnxruntime {
 
-Status GraphTransformer::Apply(Graph& graph, bool& modified, const logging::Logger& logger) const {
-  return Apply(graph, modified, logger, /*defer_resolve=*/false);
-}
-
 Status GraphTransformer::Apply(Graph& graph, bool& modified, const logging::Logger& logger, bool defer_resolve) const {
   // the Graph should be in a good state prior this being called, so there should be no need to call Resolve here
   // ORT_RETURN_IF_ERROR(graph.Resolve());

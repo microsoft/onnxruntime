@@ -37,12 +37,10 @@ class GraphTransformer {
 
   /** Apply the in-place transformation defined by this transformer to the provided Graph instance.
   @param[out] modified Set to true if the Graph was modified.
+  @param[in] defer_resolve If true, skip calling Graph::Resolve() when modified so the caller can batch it.
   @returns Status with success or error information.
   */
-  Status Apply(Graph& graph, bool& modified, const logging::Logger& logger) const;
-
-  /** Apply the in-place transformation, optionally deferring Graph::Resolve() when modified. */
-  Status Apply(Graph& graph, bool& modified, const logging::Logger& logger, bool defer_resolve) const;
+  Status Apply(Graph& graph, bool& modified, const logging::Logger& logger, bool defer_resolve = false) const;
 
   virtual bool ShouldOnlyApplyOnce() const { return false; }
 
