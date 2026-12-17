@@ -219,13 +219,6 @@ template Status LaunchMaskInvalidTreeRowOutputs<half>(half*, const int32_t*, con
 template Status LaunchMaskInvalidTreeRowOutputs<BFloat16>(BFloat16*, const int32_t*, const int32_t*, int, int,
                                                           cudaStream_t);
 
-Status LaunchMaskInvalidBf16SequenceOutputs(
-    BFloat16* output, const int32_t* sequence_validity, const int32_t* cumulative_seqlens_q,
-    int batch_size, int hidden_size, cudaStream_t stream) {
-  return LaunchMaskInvalidSequenceOutputs(
-      output, sequence_validity, cumulative_seqlens_q, batch_size, hidden_size, stream);
-}
-
 ////////// Quantized paged KV cache helpers
 //
 // Symmetric, zero-point-free quantization with the same numerics GroupQueryAttention uses

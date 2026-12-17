@@ -89,9 +89,6 @@ Status LaunchSanitizeSequenceLengths(int32_t* sanitized_cumulative_seqlens_q,
 
 Status LaunchSanitizeBlockTable(const int32_t* block_table, int32_t* sanitized_block_table,
                                 size_t element_count, int num_blocks, cudaStream_t stream);
-Status LaunchMaskInvalidBf16SequenceOutputs(
-    BFloat16* output, const int32_t* sequence_validity, const int32_t* cumulative_seqlens_q,
-    int batch_size, int hidden_size, cudaStream_t stream);
 Status LaunchPrepareCudnnBlockTable(const int32_t* block_table, int32_t* cudnn_block_table,
                                     const int32_t* cumulative_seqlens_kv,
                                     int32_t* cudnn_seqlens_kv, int32_t* sequence_validity,

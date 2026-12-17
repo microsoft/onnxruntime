@@ -7063,9 +7063,9 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>value_cache_out</tt> (optional) : T_CACHE_V</dt>
 <dd>Aliases value_cache with the same shape and element type. Must be absent when 'kv_cache_layout' is 'LATENT'.</dd>
 <dt><tt>k_scale_out</tt> (optional) : T_K_SCALE</dt>
-<dd>Optional in-place alias of k_scale when k_scale is a dynamic per-row side plane.</dd>
+<dd>Updated k_scale when it is a dynamic per-row side plane; may alias k_scale or be a separate copy.</dd>
 <dt><tt>v_scale_out</tt> (optional) : T_V_SCALE</dt>
-<dd>Optional in-place alias of v_scale when v_scale is a dynamic per-row side plane.</dd>
+<dd>Updated v_scale when it is a dynamic per-row side plane; may alias v_scale or be a separate copy.</dd>
 </dl>
 
 #### Type Constraints
@@ -9658,7 +9658,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Main value-cache quantization: NONE, PER_TENSOR, or PER_CHANNEL (PER_TOKEN_HEAD and PER_GROUP are reserved and not implemented).</dd>
 </dl>
 
-#### Inputs (11 - 27)
+#### Inputs (11 - 24)
 
 <dl>
 <dt><tt>query</tt> : T</dt>
@@ -9709,12 +9709,6 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Optional host-tier key cache (mapped pinned memory).</dd>
 <dt><tt>value_cache_host</tt> (optional) : T_CACHE_V</dt>
 <dd>Optional host-tier value cache (mapped pinned memory).</dd>
-<dt><tt>k_scale_host</tt> (optional) : T_K_SCALE</dt>
-<dd>Optional host-tier key side-plane cache.</dd>
-<dt><tt>v_scale_host</tt> (optional) : T_V_SCALE</dt>
-<dd>Optional host-tier value side-plane cache.</dd>
-<dt><tt>host_block_version</tt> (optional) : S</dt>
-<dd>Optional int32 [1 + num_host_blocks]: [0]=pool generation, [1+i]=version.</dd>
 </dl>
 
 #### Outputs (1 - 3)

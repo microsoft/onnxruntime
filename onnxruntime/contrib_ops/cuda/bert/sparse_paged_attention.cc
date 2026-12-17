@@ -187,12 +187,6 @@ Status SparsePagedAttention<T, TCACHE>::ComputeInternal(
   const Tensor* attention_metadata = context->Input<Tensor>(21);
   const Tensor* key_cache_host = context->InputCount() > 22 ? context->Input<Tensor>(22) : nullptr;
   const Tensor* value_cache_host = context->InputCount() > 23 ? context->Input<Tensor>(23) : nullptr;
-  if ((context->InputCount() > 24 && context->Input<Tensor>(24) != nullptr) ||
-      (context->InputCount() > 25 && context->Input<Tensor>(25) != nullptr)) {
-    return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
-                           "SparsePagedAttention (CUDA): host-tier side planes (k_scale_host / v_scale_host) are "
-                           "not implemented.");
-  }
   ORT_RETURN_IF((key_cache_host == nullptr) != (value_cache_host == nullptr),
                 "SparsePagedAttention: key_cache_host and value_cache_host must be provided together.");
   // Host blocks are addressed with the device cache's strides, so everything except the block count must match.

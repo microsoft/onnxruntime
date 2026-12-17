@@ -2065,12 +2065,10 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
   if (value_cache_out != nullptr && value_cache->DataRaw() != value_cache_out->MutableDataRaw()) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "value_cache and value_cache_out must alias.");
   }
-  if (k_scale_out != nullptr && k_scale->DataRaw() != k_scale_out->MutableDataRaw()) {
-    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "k_scale and k_scale_out must alias.");
-  }
-  if (v_scale_out != nullptr && v_scale->DataRaw() != v_scale_out->MutableDataRaw()) {
-    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "v_scale and v_scale_out must alias.");
-  }
+  // Scale-plane outputs may be bound in place or allocated by ORT. A separate output receives a copy of the input
+  // plane below, and the append and attention then update and read that copy.
+  const bool copy_k_scale_out = k_scale_out != nullptr && k_scale->DataRaw() != k_scale_out->MutableDataRaw();
+  const bool copy_v_scale_out = v_scale_out != nullptr && v_scale->DataRaw() != v_scale_out->MutableDataRaw();
   auto& device_prop = GetDeviceProp();
   KvFormatPagedAttentionParams p;
   p.batch_size = batch_size;
@@ -2146,6 +2144,15 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
                       "k_scale_host / v_scale_host inputs (and only then).");
   }
 
+  if (copy_k_scale_out) {
+    CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(k_scale_out->MutableDataRaw(), k_scale->DataRaw(), k_scale->SizeInBytes(),
+                                         cudaMemcpyDeviceToDevice, cuda_stream));
+  }
+  if (copy_v_scale_out) {
+    CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(v_scale_out->MutableDataRaw(), v_scale->DataRaw(), v_scale->SizeInBytes(),
+                                         cudaMemcpyDeviceToDevice, cuda_stream));
+  }
+
   if (token_count == 0) {
     return Status::OK();
   }
@@ -2215,8 +2222,12 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
   constexpr bool kIsBf16 = std::is_same_v<T, BFloat16>;
   const int rotary_len = cos_cache != nullptr ? static_cast<int>(cos_cache->Shape().GetDims()[0]) : 0;
 
-  void* k_side_dev = (p.k_rt.side_extent > 0 && k_scale != nullptr) ? const_cast<void*>(k_scale->DataRaw()) : nullptr;
-  void* v_side_dev = (p.v_rt.side_extent > 0 && v_scale != nullptr) ? const_cast<void*>(v_scale->DataRaw()) : nullptr;
+  void* k_side_dev = (p.k_rt.side_extent > 0 && k_scale != nullptr)
+                         ? (k_scale_out != nullptr ? k_scale_out->MutableDataRaw() : const_cast<void*>(k_scale->DataRaw()))
+                         : nullptr;
+  void* v_side_dev = (p.v_rt.side_extent > 0 && v_scale != nullptr)
+                         ? (v_scale_out != nullptr ? v_scale_out->MutableDataRaw() : const_cast<void*>(v_scale->DataRaw()))
+                         : nullptr;
   const float* k_static_scale = (p.k_rt.side_extent == 0 && k_scale != nullptr) ? k_scale->Data<float>() : nullptr;
   const float* v_static_scale = (p.v_rt.side_extent == 0 && v_scale != nullptr) ? v_scale->Data<float>() : nullptr;
 
@@ -2437,16 +2448,6 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
         cuda_stream, q_ptr, p.relative_query, p.relative_bias, head_sink ? head_sink->DataRaw() : nullptr,
         key_cache->DataRaw(), value_cache->DataRaw(), active_cu_q, active_past, active_bt,
         rp, workspace.get(), output->MutableDataRaw()));
-    if (fused_dynamic) {
-      return LaunchRelDynamicKvEpilogue(
-          cuda_stream, output->MutableDataRaw(), output_gate ? output_gate->DataRaw() : nullptr, active_cu_q,
-          active_valid, batch_size, token_count, p.v_rt.rotate_hadamard, err_flag_buf.get(),
-          nullptr);
-    }
-    if (active_valid) {
-      ORT_RETURN_IF_ERROR(LaunchMaskInvalidBf16SequenceOutputs(
-          output->MutableData<BFloat16>(), active_valid, active_cu_q, batch_size, hidden_size, cuda_stream));
-    }
   } else {
     const int num_splits = std::max(1, ComputePagedDecodeSplits(token_count, num_heads_, max_kv_len_bound, p.sm_count));
     const size_t partial_heads = static_cast<size_t>(num_splits) * token_count * num_heads_;
@@ -2459,6 +2460,14 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
         attn_bt, active_cu_q, cu_kv_buf.get(), active_valid, p, num_splits,
         partial_out.get(), partial_max.get(), partial_sum.get(),
         output->MutableDataRaw(), cuda_stream));
+  }
+
+  if (rel_query != nullptr) {
+    // Relative attention is BF16 with 24 x 128 heads. Its epilogue poisons on error, zeroes invalid rows, and only
+    // then rotates and gates valid rows, so a NaN gate cannot leak into a masked row.
+    return LaunchRelDynamicKvEpilogue(
+        cuda_stream, output->MutableDataRaw(), output_gate ? output_gate->DataRaw() : nullptr, active_cu_q,
+        active_valid, batch_size, token_count, p.v_rt.rotate_hadamard, err_flag_buf.get(), nullptr);
   }
 
   // Inverse Hadamard rotation on output if V is rotated (H^T = H).

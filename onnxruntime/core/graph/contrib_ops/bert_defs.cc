@@ -2634,12 +2634,12 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                 OpSchema::Optional)
         .Output(3,
                 "k_scale_out",
-                "Optional in-place alias of k_scale when k_scale is a dynamic per-row side plane.",
+                "Updated k_scale when it is a dynamic per-row side plane; may alias k_scale or be a separate copy.",
                 "T_K_SCALE",
                 OpSchema::Optional)
         .Output(4,
                 "v_scale_out",
-                "Optional in-place alias of v_scale when v_scale is a dynamic per-row side plane.",
+                "Updated v_scale when it is a dynamic per-row side plane; may alias v_scale or be a separate copy.",
                 "T_V_SCALE",
                 OpSchema::Optional)
         .TypeConstraint("T", {"tensor(float16)", "tensor(bfloat16)"}, "Constrain input and output to float tensors.")
@@ -2820,9 +2820,6 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                "S", OpSchema::Optional)
         .Input(22, "key_cache_host", "Optional host-tier key cache (mapped pinned memory).", "T_CACHE_K", OpSchema::Optional)
         .Input(23, "value_cache_host", "Optional host-tier value cache (mapped pinned memory).", "T_CACHE_V", OpSchema::Optional)
-        .Input(24, "k_scale_host", "Optional host-tier key side-plane cache.", "T_K_SCALE", OpSchema::Optional)
-        .Input(25, "v_scale_host", "Optional host-tier value side-plane cache.", "T_V_SCALE", OpSchema::Optional)
-        .Input(26, "host_block_version", "Optional int32 [1 + num_host_blocks]: [0]=pool generation, [1+i]=version.", "S", OpSchema::Optional)
         .Output(0, "output", "Shape (token_count, num_heads * head_size).", "T")
         .Output(1, "key_cache_out", "In-place alias of key_cache.", "T_CACHE_K", OpSchema::Optional)
         .Output(2, "value_cache_out", "In-place alias of value_cache.", "T_CACHE_V", OpSchema::Optional)

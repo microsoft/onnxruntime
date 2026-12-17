@@ -39,7 +39,12 @@ on any runtime-format or host-tiered path; an all-linear (`-2`) `tree_parent_ids
 absent, as on the standard path (outside CUDA graph capture, where it cannot be inspected). The
 `session.kv_cache.*` graph rewrite rejects nodes with `tree_parent_ids`, relative attention plus host
 tiering, or other inputs the selected kernel cannot run, before changing them. Host-tier caches occupy
-inputs 24-27. `attention_metadata[2] == -2` (append only) appends the new tokens and returns zeros on
+inputs 24-27. Allocate each host-tier tensor with `cudaHostAlloc(..., cudaHostAllocMapped |
+cudaHostAllocPortable)`, get its device alias with `cudaHostGetDevicePointer`, and bind that alias as a
+CUDA-device `OrtValue` (for example with `OrtMemoryInfo("Cuda", ..., device_id, OrtMemTypeDefault)`).
+Binding the host pointer as ordinary CPU memory makes ORT copy the entire host tier to the GPU before
+each run, so the staging budget below no longer bounds device memory. `attention_metadata[2] == -2`
+(append only) appends the new tokens and returns zeros on
 these paths too. Dense host-tiered attention stages the distinct live host pages of each call into
 per-call device scratch capped by `session.kv_cache.stage_bytes` (default 256 MiB) and reads any pages
 beyond the cap directly from host memory.

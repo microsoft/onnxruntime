@@ -59,7 +59,7 @@ const KvRewriteDescriptor* FindDescriptor(std::string_view op_type) {
        /*k_out_idx=*/1, /*v_out_idx=*/2,
        /*k_side_out_idx=*/-1, /*v_side_out_idx=*/-1,  // no SparsePagedAttention format writes side planes
        /*k_host_idx=*/22, /*v_host_idx=*/23,
-       /*k_side_host_idx=*/24, /*v_side_host_idx=*/25,
+       /*k_side_host_idx=*/-1, /*v_side_host_idx=*/-1,
        /*has_quant_attrs=*/true, /*has_cache_dtype_attrs=*/true},
       {"DynamicSparseAttention",
        /*k_idx=*/3, /*v_idx=*/4, /*block_table_idx=*/-1,
@@ -245,8 +245,11 @@ bool HasCompatibleInGraphStaticScale(const Graph& graph, const Node& node, int s
     return false;
   }
   const bool per_tensor = fmt.scale.granularity == KvQuantGranularity::kPerTensor;
+  // DynamicSparseAttention reads per-channel scales as a flat [kv_num_heads * head_size] tensor.
+  const bool flat_per_channel = node.OpType() == "DynamicSparseAttention";
   if (!per_tensor && side_head_dim > 0 &&
-      (init->dims_size() == 0 || init->dims(init->dims_size() - 1) != side_head_dim)) {
+      (flat_per_channel ? init->dims_size() != 1
+                        : (init->dims_size() == 0 || init->dims(init->dims_size() - 1) != side_head_dim))) {
     return false;
   }
   int64_t remaining = per_tensor ? 1 : geom.kv_heads * side_head_dim;
@@ -858,6 +861,10 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
         reason = CheckKernelRequirements(node, geom, caps_q.pair, io_type, tiered,
                                          caps.quality == KvFormatQuality::kExperimental);
       }
+      if (reason.empty() && tiered && desc->k_side_host_idx < 0 &&
+          (caps_q.pair.k.NeedsSidePlane() || caps_q.pair.v.NeedsSidePlane())) {
+        reason = "host-tier side planes are not supported by this operator";
+      }
       if (!reason.empty()) {
         if (config_.strict) {
           return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
@@ -936,9 +943,12 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
             if (shape != nullptr) {
               const bool per_channel = fmt.scale.granularity == KvQuantGranularity::kPerChannel;
               if (per_channel && side_head_dim > 0) {
-                ORT_RETURN_IF(shape->dim_size() == 0 ||
-                                  (shape->dim(shape->dim_size() - 1).has_dim_value() &&
-                                   shape->dim(shape->dim_size() - 1).dim_value() != side_head_dim),
+                const bool flat_per_channel = node.OpType() == "DynamicSparseAttention";
+                ORT_RETURN_IF(flat_per_channel
+                                  ? shape->dim_size() != 1
+                                  : (shape->dim_size() == 0 ||
+                                     (shape->dim(shape->dim_size() - 1).has_dim_value() &&
+                                      shape->dim(shape->dim_size() - 1).dim_value() != side_head_dim)),
                               "KvCacheLayoutTransformer: incompatible runtime scale shape for '", scale_arg->Name(), "'.");
               }
               const int64_t expected = fmt.scale.granularity == KvQuantGranularity::kPerTensor
@@ -1116,7 +1126,7 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
       add_graph_input(host_arg);
       set_input(node, host_idx, host_arg);
     };
-    EnsureNodeInputSize(graph, node, static_cast<size_t>(desc->v_side_host_idx) + 1);
+    EnsureNodeInputSize(graph, node, static_cast<size_t>(std::max(desc->v_host_idx, desc->v_side_host_idx)) + 1);
     wire_host(desc->k_host_idx, kin);
     if (!is_latent && vin != nullptr && desc->v_host_idx >= 0) {
       wire_host(desc->v_host_idx, vin);
@@ -1129,15 +1139,16 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
                                                : requested)
                                               .NeedsSidePlane();
     };
-    if (has_dynamic_side_plane(desc->k_scale_idx, kin, /*is_key=*/true)) {
-      wire_host(desc->k_side_host_idx, node.InputDefs()[desc->k_scale_idx]);
-    } else {
-      detach_input(node, desc->k_side_host_idx);
-    }
-    if (has_dynamic_side_plane(desc->v_scale_idx, vin, /*is_key=*/false)) {
-      wire_host(desc->v_side_host_idx, node.InputDefs()[desc->v_scale_idx]);
-    } else {
-      detach_input(node, desc->v_side_host_idx);
+    for (const bool is_key : {true, false}) {
+      const int scale_idx = is_key ? desc->k_scale_idx : desc->v_scale_idx;
+      const int side_host_idx = is_key ? desc->k_side_host_idx : desc->v_side_host_idx;
+      if (has_dynamic_side_plane(scale_idx, is_key ? kin : vin, is_key)) {
+        ORT_RETURN_IF(side_host_idx < 0, "KvCacheLayoutTransformer: ", node.OpType(),
+                      " has no host-tier input for dynamic side planes.");
+        wire_host(side_host_idx, node.InputDefs()[scale_idx]);
+      } else {
+        detach_input(node, side_host_idx);
+      }
     }
     ORT_RETURN_IF_ERROR(arg_status);
     if (host_changed) modified = true;

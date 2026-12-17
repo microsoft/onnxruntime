@@ -1097,6 +1097,58 @@ TEST(KvCacheLayoutTransformerTest, Int8PerChannelGraphTransformsToOtherFormatsAn
   }
 }
 
+// DynamicSparseAttention reads PER_CHANNEL scales as a flat [kv_num_heads * head_size] tensor, so a runtime scale
+// with the same element count but a [kv_num_heads, head_size] shape is rejected instead of preserved.
+TEST(KvCacheLayoutTransformerTest, DynamicSparseAttentionRequiresFlatPerChannelRuntimeScale) {
+  for (const bool flat : {true, false}) {
+    SCOPED_TRACE(flat ? "[kv_heads * head_size]" : "[kv_heads, head_size]");
+    auto model = BuildDynamicSparseAttentionTestModel(/*heads=*/4, /*kv_heads=*/2, /*head_dim=*/128);
+    Graph& g = model->MainGraph();
+    Node* dsa = nullptr;
+    for (auto& n : g.Nodes()) {
+      if (n.OpType() == "DynamicSparseAttention") dsa = &n;
+    }
+    ASSERT_NE(dsa, nullptr);
+    for (NodeArg* arg : {dsa->MutableInputDefs()[3], dsa->MutableInputDefs()[4], dsa->MutableOutputDefs()[1],
+                         dsa->MutableOutputDefs()[2]}) {
+      ONNX_NAMESPACE::TypeProto tp = *arg->TypeAsProto();
+      tp.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_INT8);
+      ASSERT_STATUS_OK(arg->UpdateTypeAndShape(tp, false, true, logging::LoggingManager::DefaultLogger()));
+    }
+    const auto scale_tp = flat ? MakeTp(ONNX_NAMESPACE::TensorProto_DataType_FLOAT, {256})
+                               : MakeTp(ONNX_NAMESPACE::TensorProto_DataType_FLOAT, {2, 128});
+    auto& k_scale = g.GetOrCreateNodeArg("k_scale", &scale_tp);
+    auto& v_scale = g.GetOrCreateNodeArg("v_scale", &scale_tp);
+    auto& empty = g.GetOrCreateNodeArg("", nullptr);
+    while (dsa->MutableInputDefs().size() < 20) {
+      dsa->MutableInputDefs().push_back(&empty);
+      dsa->MutableInputArgsCount().push_back(1);
+    }
+    dsa->MutableInputDefs()[18] = &k_scale;
+    dsa->MutableInputDefs()[19] = &v_scale;
+    std::vector<const NodeArg*> graph_inputs(g.GetInputs().begin(), g.GetInputs().end());
+    graph_inputs.push_back(&k_scale);
+    graph_inputs.push_back(&v_scale);
+    g.SetInputs(graph_inputs);
+    g.SetGraphResolveNeeded();
+    ASSERT_STATUS_OK(g.Resolve());
+
+    bool modified = false;
+    const Status st = ApplyKvLayout(g, {{kOrtSessionOptionsKvCacheStrict, "1"}, {kOrtSessionOptionsKvCacheFormatK, "int8"}, {kOrtSessionOptionsKvCacheFormatV, "int8"}, {kOrtSessionOptionsKvCacheGranularityK, "per_channel"}, {kOrtSessionOptionsKvCacheGranularityV, "per_channel"}},
+                                    modified);
+    if (flat) {
+      ASSERT_STATUS_OK(st);
+      const Node* node = FindOp(g, "DynamicSparseAttention");
+      ASSERT_NE(node, nullptr);
+      EXPECT_EQ(node->InputDefs()[18]->Name(), "k_scale");
+      EXPECT_EQ(node->InputDefs()[19]->Name(), "v_scale");
+    } else {
+      EXPECT_FALSE(st.IsOK());
+      EXPECT_NE(st.ErrorMessage().find("incompatible runtime scale shape"), std::string::npos) << st.ErrorMessage();
+    }
+  }
+}
+
 // Static PER_TENSOR scales supplied as graph inputs are not dynamic side planes, so streaming must not give them host
 // side planes.
 TEST(KvCacheLayoutTransformerTest, StreamingStaticGraphInputScalesAddsNoHostSidePlanes) {
@@ -2076,7 +2128,7 @@ TEST(PagedAttentionKvFormatCudaTest, FivePresetsNoReExportMatchReference) {
     float max_err = 0.0f;
     for (size_t i = 0; i < decode_out.size(); ++i) {
       const float expected = ref[static_cast<size_t>(19) * kNumHeads * kHeadDim + i];
-      max_err = std::max(max_err, std::fabs(decode_out[i] - expected));
+      max_err = MaxAbsErr(max_err, decode_out[i], expected);
     }
     EXPECT_LE(max_err, c.max_abs_tol) << "Preset " << c.name << " max_abs_err=" << max_err;
 
@@ -2204,7 +2256,7 @@ TEST(PagedAttentionKvFormatCudaTest, TieredDenseStreamingStagedAndZeroCopyMatchA
     ASSERT_EQ(cudaMemcpy(out_bf.data(), out_d, out_bf.size() * 2, cudaMemcpyDeviceToHost), cudaSuccess);
     float max_err = 0.0f;
     for (size_t i = 0; i < out_bf.size(); ++i) {
-      max_err = std::max(max_err, std::fabs(out_bf[i].ToFloat() - ref[32 * kNumHeads * kHeadDim + i]));
+      max_err = MaxAbsErr(max_err, out_bf[i].ToFloat(), ref[32 * kNumHeads * kHeadDim + i]);
     }
     EXPECT_LE(max_err, 0.02f) << "Tiered dense_mode=" << dense_mode << " max_abs_err=" << max_err;
 
@@ -2787,8 +2839,10 @@ struct DsaDynamicKvStep {
 // Runs the steps in order in one session over the same caches and side planes, starting from zero payloads and
 // recognizable side planes. Only k8v4 and nvfp4_g16 are supported.
 Status RunDsaDynamicKv(const std::string& preset, bool present_outputs, bool head_sink,
-                       const std::vector<DsaDynamicKvStep>& steps, DsaDynamicKvRun& run) {
-  constexpr int64_t kHeads = 2, kKvHeads = 1, kHeadDim = 256, kCapacity = 16, kMaxSelected = 4;
+                       const std::vector<DsaDynamicKvStep>& steps, DsaDynamicKvRun& run,
+                       int64_t capacity = 16, int64_t max_selected = 4) {
+  constexpr int64_t kHeads = 2, kKvHeads = 1, kHeadDim = 256;
+  const int64_t kCapacity = capacity, kMaxSelected = max_selected;
   const bool k8v4 = preset == "k8v4";
   ORT_RETURN_IF_NOT(k8v4 || preset == "nvfp4_g16", "unsupported preset ", preset);
   auto model = BuildDynamicSparseAttentionTestModel(kHeads, kKvHeads, kHeadDim, kCapacity, kMaxSelected,
@@ -3011,6 +3065,35 @@ TEST(DynamicSparseAttentionKvFormatCudaTest, Nvfp4G16PrefillThenDecodeMatchesRef
     EXPECT_GT(max_abs, 0.01f);
     EXPECT_LE(max_err, 0.05f) << "max_abs_err=" << max_err;
   }
+}
+
+// A decode row that selects more than one 32-candidate tile is split across CTAs. The split partials and their merge,
+// followed by the inverse V rotation, must match the FP32 reference path.
+TEST(DynamicSparseAttentionKvFormatCudaTest, Nvfp4G16MultiSplitDecodeMatchesReferencePath) {
+  if (DefaultCudaExecutionProvider() == nullptr) {
+    GTEST_SKIP() << "CUDA EP unavailable";
+  }
+  constexpr int kPrefillTokens = 96;
+  constexpr int64_t kCapacity = 128;
+  constexpr int64_t kMaxSelected = 96;  // three 32-candidate tiles
+  const std::vector<DsaDynamicKvStep> steps = {RandomDsaStep(/*past=*/0, kPrefillTokens, 0.5f, 41),
+                                               RandomDsaStep(kPrefillTokens, /*seq=*/1, 0.5f, 51)};
+  DsaDynamicKvRun tensor_core, reference;
+  ASSERT_STATUS_OK(RunDsaDynamicKv("nvfp4_g16", true, /*head_sink=*/false, steps, tensor_core, kCapacity,
+                                   kMaxSelected));
+  ASSERT_STATUS_OK(RunDsaDynamicKv("nvfp4_g16", true, /*head_sink=*/true, steps, reference, kCapacity,
+                                   kMaxSelected));
+  ASSERT_EQ(tensor_core.output.size(), size_t{(kPrefillTokens + 1) * 2 * 256});
+  ASSERT_EQ(tensor_core.output.size(), reference.output.size());
+  float max_err = 0.0f;
+  float max_abs = 0.0f;
+  for (size_t i = static_cast<size_t>(kPrefillTokens) * 2 * 256; i < reference.output.size(); ++i) {
+    ASSERT_TRUE(std::isfinite(reference.output[i].ToFloat())) << i;
+    max_abs = std::max(max_abs, std::abs(reference.output[i].ToFloat()));
+    max_err = MaxAbsErr(max_err, tensor_core.output[i].ToFloat(), reference.output[i].ToFloat());
+  }
+  EXPECT_GT(max_abs, 0.01f);
+  EXPECT_LE(max_err, 0.05f) << "max_abs_err=" << max_err;
 }
 #endif  // defined(USE_INT4_KV_CACHE)
 
