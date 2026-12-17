@@ -21,6 +21,7 @@
 #include "test/util/include/inference_session_wrapper.h"
 #endif
 
+#include "core/framework/kernel_registry.h"
 #include "core/framework/kv_cache_format.h"
 #include "core/graph/model.h"
 #include "core/session/inference_session.h"
@@ -563,7 +564,8 @@ TEST(KvCacheFormatCapsTest, QualityTiersPerOperator) {
   EXPECT_FALSE(CheckKvFormatCapabilities(q).supported);
 }
 
-// The core's build flags describe only the in-tree CUDA EP; a separately built CUDA plugin validates its own support.
+// The core's build flags describe only the in-tree CUDA EP; a separately built CUDA plugin is gated by the cache
+// types its own kernels register.
 TEST(KvCacheFormatCapsTest, CoreBuildFeaturesDoNotGateCudaPluginEp) {
   KvFormatCapsQuery q;
   q.op_type = "PagedAttention";
@@ -576,9 +578,58 @@ TEST(KvCacheFormatCapsTest, CoreBuildFeaturesDoNotGateCudaPluginEp) {
     q.registered_eps = {"CUDAExecutionProvider"};
     EXPECT_FALSE(CheckKvFormatCapabilities(q).supported);
     q.registered_eps = {"CudaPluginExecutionProvider"};
+    q.plugin_features = KvFormatBuildFeatures{/*cuda_fp8_kv=*/true, /*cuda_int4_kv=*/true};
     const auto res = CheckKvFormatCapabilities(q);
     EXPECT_TRUE(res.supported) << res.reason;
+    q.plugin_features = KvFormatBuildFeatures{/*cuda_fp8_kv=*/false, /*cuda_int4_kv=*/false};
+    EXPECT_FALSE(CheckKvFormatCapabilities(q).supported);
   }
+}
+
+TEST(KvCacheFormatCapsTest, PluginFeaturesFromKernelRegistry) {
+  auto make_registry = [](std::vector<MLDataType> cache_types, bool legacy = false) {
+    auto registry = std::make_unique<KernelRegistry>();
+    KernelDefBuilder builder;
+    builder.SetName("PagedAttention").SetDomain(kMSDomain).SinceVersion(1).Provider(kCudaExecutionProvider);
+    if (legacy) {
+      builder.TypeConstraint("T_CACHE", cache_types);
+    } else {
+      builder.TypeConstraint("T_CACHE_K", cache_types).TypeConstraint("T_CACHE_V", cache_types);
+    }
+    KernelCreateInfo info(builder.Build(),
+                          [](FuncManager&, const OpKernelInfo&, std::unique_ptr<OpKernel>&) { return Status::OK(); });
+    ORT_THROW_IF_ERROR(registry->Register(std::move(info)));
+    return registry;
+  };
+  const auto fp16_only = KvFormatBuildFeaturesFromKernelRegistry(
+      *make_registry({DataTypeImpl::GetTensorType<MLFloat16>(), DataTypeImpl::GetTensorType<int8_t>()}));
+  EXPECT_TRUE(fp16_only.runtime_kv_formats);
+  EXPECT_FALSE(fp16_only.cuda_fp8_kv);
+  EXPECT_FALSE(fp16_only.cuda_int4_kv);
+  const auto int4 = KvFormatBuildFeaturesFromKernelRegistry(*make_registry({DataTypeImpl::GetTensorType<uint8_t>()}));
+  EXPECT_FALSE(int4.cuda_fp8_kv);
+  EXPECT_TRUE(int4.cuda_int4_kv);
+  // No PagedAttention kernel to inspect: leave validation to the plugin's kernels.
+  const auto unknown = KvFormatBuildFeaturesFromKernelRegistry(KernelRegistry());
+  EXPECT_TRUE(unknown.runtime_kv_formats);
+  EXPECT_TRUE(unknown.cuda_fp8_kv);
+  EXPECT_TRUE(unknown.cuda_int4_kv);
+
+  // A plugin built before the K/V split registers the symmetric T_CACHE constraint; its kernels ignore the format
+  // attributes and host-tier inputs, so no rewrite may target it, not even a native-format host-tiering one.
+  const auto legacy = KvFormatBuildFeaturesFromKernelRegistry(
+      *make_registry({DataTypeImpl::GetTensorType<MLFloat16>(), DataTypeImpl::GetTensorType<uint8_t>()}, true));
+  EXPECT_FALSE(legacy.runtime_kv_formats);
+  KvFormatCapsQuery q;
+  q.op_type = "PagedAttention";
+  q.activation_type = kDataTypeFloat16;
+  q.head_dim = 128;
+  q.registered_eps = {"CudaPluginExecutionProvider"};
+  q.plugin_features = legacy;
+  q.tiered = true;
+  const auto res = CheckKvFormatCapabilities(q);
+  EXPECT_FALSE(res.supported);
+  EXPECT_NE(res.reason.find("predates"), std::string::npos) << res.reason;
 }
 
 TEST(KvCacheFormatTest, ShorthandWordsMeanTheSameEverywhere) {
@@ -1071,6 +1122,99 @@ TEST(KvCacheLayoutTransformerTest, SidePlaneNameDoesNotReuseUnrelatedValue) {
   }
 }
 
+// Retyping a cache input changes it for every consumer, so a rewrite is dropped when another consumer of the same cache
+// is left unchanged (here: tree_parent_ids rules out the runtime-format kernel for attn_1).
+TEST(KvCacheLayoutTransformerTest, SharedCacheRewriteNeedsEveryConsumer) {
+  for (const bool strict : {true, false}) {
+    SCOPED_TRACE(strict ? "strict" : "strict=0");
+    auto model = BuildMultiLayerPagedAttentionModel(2, /*shared_block_table=*/true);
+    Graph& g = model->MainGraph();
+    NodeArg* shared_v = g.GetNodeArg("past_key_values.0.value");
+    auto tree_tp = MakeTp(ONNX_NAMESPACE::TensorProto_DataType_INT32, {-1}, {"num_tokens"});
+    NodeArg& tree = g.GetOrCreateNodeArg("tree_parent_ids", &tree_tp);
+    NodeArg& empty = g.GetOrCreateNodeArg("", nullptr);
+    for (auto& n : g.Nodes()) {
+      if (n.Name() != "attn_1") continue;
+      n.MutableInputDefs()[4] = shared_v;
+      while (n.MutableInputDefs().size() < 24) {
+        n.MutableInputDefs().push_back(&empty);
+        n.MutableInputArgsCount().push_back(1);
+      }
+      n.MutableInputDefs()[23] = &tree;
+    }
+    std::vector<const NodeArg*> inputs;
+    for (const auto* in : g.GetInputs()) {
+      if (in->Name() != "past_key_values.1.value") inputs.push_back(in);
+    }
+    inputs.push_back(&tree);
+    g.SetInputs(inputs);
+    g.SetGraphResolveNeeded();
+    ASSERT_STATUS_OK(g.Resolve());
+
+    bool modified = false;
+    const auto st = ApplyKvLayout(g, {{kOrtSessionOptionsKvCacheStrict, strict ? "1" : "0"}, {kOrtSessionOptionsKvCachePreset, "k8v4"}},
+                                  modified);
+    if (strict) {
+      ASSERT_FALSE(st.IsOK());
+      EXPECT_EQ(st.Code(), common::NOT_IMPLEMENTED) << st.ErrorMessage();
+    } else {
+      ASSERT_STATUS_OK(st);
+      EXPECT_FALSE(modified);
+    }
+    for (const char* name : {"past_key_values.0.key", "past_key_values.0.value", "past_key_values.1.key"}) {
+      SCOPED_TRACE(name);
+      EXPECT_EQ(g.GetNodeArg(name)->TypeAsProto()->tensor_type().elem_type(),
+                ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16);
+    }
+  }
+}
+
+// Host-tier inputs and tiered block tables never capture an unrelated value that already uses the default name.
+TEST(KvCacheLayoutTransformerTest, TieringNamesDoNotReuseUnrelatedValues) {
+  auto model = BuildPagedAttentionTestModel(ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16, 8, 2, 128);
+  Graph& g = model->MainGraph();
+  NodeArg* q = g.GetNodeArg("q");
+  ASSERT_NE(q, nullptr);
+  std::vector<const NodeArg*> outputs(g.GetOutputs().begin(), g.GetOutputs().end());
+  for (const char* name : {"past_key_values.0.key_host", "block_table_tiered"}) {
+    NodeArg& unrelated = g.GetOrCreateNodeArg(name, q->TypeAsProto());
+    g.AddNode(std::string("unrelated_") + name, "Identity", "", {q}, {&unrelated});
+    outputs.push_back(&unrelated);
+  }
+  g.SetOutputs(outputs);
+  g.SetGraphResolveNeeded();
+  ASSERT_STATUS_OK(g.Resolve());
+
+  std::string k_host_name;
+  std::string bt_name;
+  for (int pass = 0; pass < 2; ++pass) {
+    SCOPED_TRACE(pass == 0 ? "first pass" : "second pass");
+    bool modified = false;
+    ASSERT_STATUS_OK(ApplyKvLayout(g, {{kOrtSessionOptionsKvCacheStreamedInputs, "past_key_values.0.key"}}, modified));
+    EXPECT_EQ(modified, pass == 0);
+    const Node* pa = FindOp(g, "PagedAttention");
+    ASSERT_NE(pa, nullptr);
+    ASSERT_GT(pa->InputDefs().size(), 25U);
+    ASSERT_TRUE(pa->InputDefs()[24]->Exists());
+    EXPECT_NE(pa->InputDefs()[24]->Name(), "past_key_values.0.key_host");
+    EXPECT_EQ(pa->InputDefs()[25]->Name(), "past_key_values.0.value_host");
+    EXPECT_NE(pa->InputDefs()[7]->Name(), "block_table_tiered");
+    EXPECT_NE(pa->InputDefs()[7]->Name(), "block_table");
+    if (pass == 0) {
+      k_host_name = pa->InputDefs()[24]->Name();
+      bt_name = pa->InputDefs()[7]->Name();
+    } else {
+      EXPECT_EQ(pa->InputDefs()[24]->Name(), k_host_name);
+      EXPECT_EQ(pa->InputDefs()[7]->Name(), bt_name);
+    }
+    for (const char* name : {"past_key_values.0.key_host", "block_table_tiered"}) {
+      SCOPED_TRACE(name);
+      EXPECT_EQ(g.GetNodeArg(name)->TypeAsProto()->tensor_type().elem_type(),
+                ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16);
+    }
+  }
+}
+
 // Every requirement of the kernel path the rewrite selects is checked before the node is changed: strict mode fails,
 // strict=0 leaves the whole node untouched.
 TEST(KvCacheLayoutTransformerTest, RejectsNodeInputsTheSelectedKernelCannotRun) {
@@ -1268,7 +1412,35 @@ TEST(KvCacheFormatCapsTest, EpRegistrationOrderDecidesAssignment) {
   // WebGPU DynamicSparseAttention accepts FP32/FP16 caches, so a tiered native FP16 node would still go to WebGPU.
   EXPECT_FALSE(query(webgpu_first, "auto", /*tiered=*/true, kDataTypeFloat16, "DynamicSparseAttention").supported);
   EXPECT_TRUE(query(webgpu_first, "k8v4", false, kDataTypeFloat16, "DynamicSparseAttention").supported);
+  // WebGPU registers FP32 DynamicSparseAttention but needs the caches to store the activation type, so FP16 caches
+  // for FP32 activations would be assigned to WebGPU and fail there.
+  {
+    const auto r = query(webgpu_first, "fp16", false, kDataTypeFloat, "DynamicSparseAttention");
+    EXPECT_FALSE(r.supported);
+    EXPECT_NE(r.reason.find("WebGpuExecutionProvider"), std::string::npos) << r.reason;
+  }
 
+  // Streaming-only requests check the caches' existing storage: legacy INT8 caches (no *_cache_format attributes)
+  // rule out WebGPU, so the node goes to CUDA.
+  {
+    auto model = BuildPagedAttentionTestModel(ONNX_NAMESPACE::TensorProto_DataType_FLOAT16, 8, 2, 128, 16,
+                                              /*sparse_paged=*/true);
+    Graph& g = model->MainGraph();
+    for (auto& n : g.Nodes()) {
+      if (n.OpType() != "SparsePagedAttention") continue;
+      for (NodeArg* arg : {n.MutableInputDefs()[3], n.MutableInputDefs()[4], n.MutableOutputDefs()[1],
+                           n.MutableOutputDefs()[2]}) {
+        ONNX_NAMESPACE::TypeProto tp = *arg->TypeAsProto();
+        tp.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_INT8);
+        ASSERT_STATUS_OK(arg->UpdateTypeAndShape(tp, false, true, logging::LoggingManager::DefaultLogger()));
+      }
+    }
+    ASSERT_STATUS_OK(g.Resolve());
+    bool modified = false;
+    const auto st = ApplyKvLayout(g, {{kOrtSessionOptionsKvCacheStreamedInputs, "past_key_values.0.key"}}, modified,
+                                  webgpu_first);
+    EXPECT_EQ(st.ErrorMessage().find("WebGpuExecutionProvider"), std::string::npos) << st.ErrorMessage();
+  }
   for (const auto& eps : {webgpu_first, cuda_first}) {
     const bool cuda_wins = eps.front() == "CUDAExecutionProvider";
     SCOPED_TRACE(eps.front());
@@ -2337,88 +2509,126 @@ TEST(PagedAttentionKvFormatCudaTest, TieredStagingIsPerRunUnderConcurrentRuns) {
   }
 }
 
-#if !defined(DISABLE_FLOAT8_TYPES) && defined(USE_FP8_KV_CACHE) && defined(USE_INT4_KV_CACHE)
+#if defined(USE_INT4_KV_CACHE)
 namespace {
 
-// Runs one k8v4 DynamicSparseAttention prefill step (B=1, H=2, Hkv=1, D=256, capacity 16) over zero caches.
-struct DsaK8v4Run {
-  std::vector<BFloat16> output;
-  std::vector<MLFloat16> key_side_after;
+// Final state of a dynamic-KV DynamicSparseAttention run (B=1, H=2, Hkv=1, D=256, capacity 16).
+struct DsaDynamicKvRun {
+  std::vector<BFloat16> output;  // attention output of the last step
+  std::vector<uint8_t> key_side_after;
   std::vector<uint8_t> value_side_after;
   std::vector<uint8_t> past_key_after;
 };
 
-Status RunDsaK8v4(bool present_outputs, bool head_sink, const std::vector<float>& q, const std::vector<float>& k,
-                  const std::vector<float>& v, int seq, DsaK8v4Run& run) {
+// One call: `seq` new tokens appended after `past` cached tokens.
+struct DsaDynamicKvStep {
+  int past = 0;
+  int seq = 0;
+  std::vector<float> q, k, v;
+};
+
+// Runs the steps in order in one session over the same caches and side planes, starting from zero payloads and
+// recognizable side planes. Only k8v4 and nvfp4_g16 are supported.
+Status RunDsaDynamicKv(const std::string& preset, bool present_outputs, bool head_sink,
+                       const std::vector<DsaDynamicKvStep>& steps, DsaDynamicKvRun& run) {
   constexpr int64_t kHeads = 2, kKvHeads = 1, kHeadDim = 256, kCapacity = 16, kMaxSelected = 4;
+  const bool k8v4 = preset == "k8v4";
+  ORT_RETURN_IF_NOT(k8v4 || preset == "nvfp4_g16", "unsupported preset ", preset);
   auto model = BuildDynamicSparseAttentionTestModel(kHeads, kKvHeads, kHeadDim, kCapacity, kMaxSelected,
                                                     present_outputs, head_sink);
   std::string model_bytes;
   ORT_RETURN_IF_NOT(model->ToProto().SerializeToString(&model_bytes), "serialize failed");
   SessionOptions so;
-  ORT_RETURN_IF_ERROR(so.config_options.AddConfigEntry(kOrtSessionOptionsKvCachePreset, "k8v4"));
+  ORT_RETURN_IF_ERROR(so.config_options.AddConfigEntry(kOrtSessionOptionsKvCachePreset, preset.c_str()));
   InferenceSessionWrapper sess{so, GetEnvironment()};
   ORT_RETURN_IF_ERROR(sess.RegisterExecutionProvider(DefaultCudaExecutionProvider()));
   ORT_RETURN_IF_ERROR(sess.Load(model_bytes.data(), static_cast<int>(model_bytes.size())));
   ORT_RETURN_IF_ERROR(sess.Initialize());
 
+  // k8v4: FP8 key + FP16 per-token-head key scale. nvfp4_g16: packed FP4 key + one FP8 scale per 16 values. The value
+  // side is packed FP4 + FP8 G16 scales in both.
   const size_t slots = kKvHeads * kCapacity;
-  void* q_d = UploadToDevice(ToBf16(q, 0, q.size()));
-  void* k_d = UploadToDevice(ToBf16(k, 0, k.size()));
-  void* v_d = UploadToDevice(ToBf16(v, 0, v.size()));
-  void* pk_d = UploadToDevice(std::vector<uint8_t>(slots * kHeadDim, 0));
+  const int64_t key_width = k8v4 ? kHeadDim : kHeadDim / 2;
+  const int64_t key_side_width = k8v4 ? 1 : kHeadDim / 16;
+  const size_t key_side_bytes = slots * key_side_width * (k8v4 ? sizeof(MLFloat16) : 1);
+  const size_t value_side_bytes = slots * (kHeadDim / 16);
+  void* pk_d = UploadToDevice(std::vector<uint8_t>(slots * key_width, 0));
   void* pv_d = UploadToDevice(std::vector<uint8_t>(slots * kHeadDim / 2, 0));
-  // Recognizable past scales: the caller's planes must keep them unless they are aliased with present outputs.
-  void* ks_d = UploadToDevice(std::vector<MLFloat16>(slots, MLFloat16(1.0f)));
-  void* vs_d = UploadToDevice(std::vector<uint8_t>(slots * 16, 0x38));
-  std::vector<int32_t> selected;
-  std::vector<int32_t> counts;
-  for (int s = 0; s < seq; ++s) {
-    for (int j = 0; j < kMaxSelected; ++j) selected.push_back(j < seq ? j : -1);
-    counts.push_back(static_cast<int32_t>(kMaxSelected));
-  }
-  void* sel_d = UploadToDevice(selected);
-  void* cnt_d = UploadToDevice(counts);
-  void* seqlens_d = UploadToDevice(std::vector<int32_t>{seq - 1});
-  std::vector<int32_t> total = {seq};
+  // Recognizable past scales (1.0): the caller's planes must keep them unless they are aliased with present outputs.
+  void* ks_d = k8v4 ? UploadToDevice(std::vector<MLFloat16>(slots, MLFloat16(1.0f)))
+                    : UploadToDevice(std::vector<uint8_t>(key_side_bytes, 0x38));
+  void* vs_d = UploadToDevice(std::vector<uint8_t>(value_side_bytes, 0x38));
   void* sink_d = UploadToDevice(std::vector<BFloat16>(kHeads, BFloat16(-1e30f)));
-  void* out_d = UploadToDevice(std::vector<BFloat16>(static_cast<size_t>(seq) * kHeads * kHeadDim, BFloat16(0.0f)));
-
-  std::unique_ptr<IOBinding> io;
-  ORT_RETURN_IF_ERROR(sess.NewIOBinding(&io));
   auto bf16 = DataTypeImpl::GetType<BFloat16>();
   auto i32 = DataTypeImpl::GetType<int32_t>();
-  ORT_RETURN_IF_ERROR(io->BindInput("q", MakeGpuOrtValue({1, seq, kHeads * kHeadDim}, bf16, q_d)));
-  ORT_RETURN_IF_ERROR(io->BindInput("k", MakeGpuOrtValue({1, seq, kKvHeads * kHeadDim}, bf16, k_d)));
-  ORT_RETURN_IF_ERROR(io->BindInput("v", MakeGpuOrtValue({1, seq, kKvHeads * kHeadDim}, bf16, v_d)));
-  auto pk = MakeGpuOrtValue({1, kKvHeads, kCapacity, kHeadDim}, DataTypeImpl::GetType<Float8E4M3FN>(), pk_d);
-  auto pv = MakeGpuOrtValue({1, kKvHeads, kCapacity, kHeadDim / 2}, DataTypeImpl::GetType<uint8_t>(), pv_d);
-  auto ks = MakeGpuOrtValue({1, kKvHeads, kCapacity, 1}, DataTypeImpl::GetType<MLFloat16>(), ks_d);
-  auto vs = MakeGpuOrtValue({1, kKvHeads, kCapacity, 16}, DataTypeImpl::GetType<uint8_t>(), vs_d);
-  ORT_RETURN_IF_ERROR(io->BindInput("past_key_values.0.key", pk));
-  ORT_RETURN_IF_ERROR(io->BindInput("past_key_values.0.value", pv));
-  ORT_RETURN_IF_ERROR(io->BindInput("past_key_values.0.key_side", ks));
-  ORT_RETURN_IF_ERROR(io->BindInput("past_key_values.0.value_side", vs));
-  ORT_RETURN_IF_ERROR(io->BindInput("selected_indices", MakeGpuOrtValue({seq, kMaxSelected}, i32, sel_d)));
-  ORT_RETURN_IF_ERROR(io->BindInput("selected_counts", MakeGpuOrtValue({seq}, i32, cnt_d)));
-  ORT_RETURN_IF_ERROR(io->BindInput("seqlens_k", MakeGpuOrtValue({1}, i32, seqlens_d)));
-  ORT_RETURN_IF_ERROR(io->BindInput("total_sequence_length", MakeCpuOrtValue({1}, i32, total.data())));
-  if (head_sink) ORT_RETURN_IF_ERROR(io->BindInput("head_sink", MakeGpuOrtValue({kHeads}, bf16, sink_d)));
-  if (present_outputs) {
-    ORT_RETURN_IF_ERROR(io->BindOutput("present.0.key", pk));
-    ORT_RETURN_IF_ERROR(io->BindOutput("present.0.value", pv));
-    ORT_RETURN_IF_ERROR(io->BindOutput("present.0.key_side", ks));
-    ORT_RETURN_IF_ERROR(io->BindOutput("present.0.value_side", vs));
+  auto u8 = DataTypeImpl::GetType<uint8_t>();
+#if !defined(DISABLE_FLOAT8_TYPES)
+  auto key_type = k8v4 ? DataTypeImpl::GetType<Float8E4M3FN>() : u8;
+#else
+  ORT_RETURN_IF(k8v4, "k8v4 needs FLOAT8 types");
+  auto key_type = u8;
+#endif
+  auto pk = MakeGpuOrtValue({1, kKvHeads, kCapacity, key_width}, key_type, pk_d);
+  auto pv = MakeGpuOrtValue({1, kKvHeads, kCapacity, kHeadDim / 2}, u8, pv_d);
+  auto ks = MakeGpuOrtValue({1, kKvHeads, kCapacity, key_side_width}, k8v4 ? DataTypeImpl::GetType<MLFloat16>() : u8,
+                            ks_d);
+  auto vs = MakeGpuOrtValue({1, kKvHeads, kCapacity, kHeadDim / 16}, u8, vs_d);
+
+  Status status;
+  for (const auto& step : steps) {
+    const int seq = step.seq;
+    const int total_len = step.past + seq;
+    void* q_d = UploadToDevice(ToBf16(step.q, 0, step.q.size()));
+    void* k_d = UploadToDevice(ToBf16(step.k, 0, step.k.size()));
+    void* v_d = UploadToDevice(ToBf16(step.v, 0, step.v.size()));
+    std::vector<int32_t> selected;
+    std::vector<int32_t> counts;
+    for (int s = 0; s < seq; ++s) {
+      for (int j = 0; j < kMaxSelected; ++j) selected.push_back(j < total_len ? j : -1);
+      counts.push_back(static_cast<int32_t>(kMaxSelected));
+    }
+    void* sel_d = UploadToDevice(selected);
+    void* cnt_d = UploadToDevice(counts);
+    void* seqlens_d = UploadToDevice(std::vector<int32_t>{total_len - 1});
+    std::vector<int32_t> total = {total_len};
+    void* out_d = UploadToDevice(std::vector<BFloat16>(static_cast<size_t>(seq) * kHeads * kHeadDim, BFloat16(0.0f)));
+    status = [&]() -> Status {
+      std::unique_ptr<IOBinding> io;
+      ORT_RETURN_IF_ERROR(sess.NewIOBinding(&io));
+      ORT_RETURN_IF_ERROR(io->BindInput("q", MakeGpuOrtValue({1, seq, kHeads * kHeadDim}, bf16, q_d)));
+      ORT_RETURN_IF_ERROR(io->BindInput("k", MakeGpuOrtValue({1, seq, kKvHeads * kHeadDim}, bf16, k_d)));
+      ORT_RETURN_IF_ERROR(io->BindInput("v", MakeGpuOrtValue({1, seq, kKvHeads * kHeadDim}, bf16, v_d)));
+      ORT_RETURN_IF_ERROR(io->BindInput("past_key_values.0.key", pk));
+      ORT_RETURN_IF_ERROR(io->BindInput("past_key_values.0.value", pv));
+      ORT_RETURN_IF_ERROR(io->BindInput("past_key_values.0.key_side", ks));
+      ORT_RETURN_IF_ERROR(io->BindInput("past_key_values.0.value_side", vs));
+      ORT_RETURN_IF_ERROR(io->BindInput("selected_indices", MakeGpuOrtValue({seq, kMaxSelected}, i32, sel_d)));
+      ORT_RETURN_IF_ERROR(io->BindInput("selected_counts", MakeGpuOrtValue({seq}, i32, cnt_d)));
+      ORT_RETURN_IF_ERROR(io->BindInput("seqlens_k", MakeGpuOrtValue({1}, i32, seqlens_d)));
+      ORT_RETURN_IF_ERROR(io->BindInput("total_sequence_length", MakeCpuOrtValue({1}, i32, total.data())));
+      if (head_sink) ORT_RETURN_IF_ERROR(io->BindInput("head_sink", MakeGpuOrtValue({kHeads}, bf16, sink_d)));
+      if (present_outputs) {
+        ORT_RETURN_IF_ERROR(io->BindOutput("present.0.key", pk));
+        ORT_RETURN_IF_ERROR(io->BindOutput("present.0.value", pv));
+        ORT_RETURN_IF_ERROR(io->BindOutput("present.0.key_side", ks));
+        ORT_RETURN_IF_ERROR(io->BindOutput("present.0.value_side", vs));
+      }
+      ORT_RETURN_IF_ERROR(io->BindOutput("out", MakeGpuOrtValue({1, seq, kHeads * kHeadDim}, bf16, out_d)));
+      ORT_RETURN_IF_ERROR(sess.Run(*io));
+      ORT_RETURN_IF_NOT(cudaDeviceSynchronize() == cudaSuccess, "cudaDeviceSynchronize failed");
+      run.output = DownloadFromDevice<BFloat16>(out_d, static_cast<size_t>(seq) * kHeads * kHeadDim);
+      return Status::OK();
+    }();
+    for (void* p : {q_d, k_d, v_d, sel_d, cnt_d, seqlens_d, out_d}) cudaFree(p);
+    if (!status.IsOK()) break;
   }
-  ORT_RETURN_IF_ERROR(io->BindOutput("out", MakeGpuOrtValue({1, seq, kHeads * kHeadDim}, bf16, out_d)));
-  ORT_RETURN_IF_ERROR(sess.Run(*io));
-  ORT_RETURN_IF_NOT(cudaDeviceSynchronize() == cudaSuccess, "cudaDeviceSynchronize failed");
-  run.output = DownloadFromDevice<BFloat16>(out_d, static_cast<size_t>(seq) * kHeads * kHeadDim);
-  run.key_side_after = DownloadFromDevice<MLFloat16>(ks_d, slots);
-  run.value_side_after = DownloadFromDevice<uint8_t>(vs_d, slots * 16);
-  run.past_key_after = DownloadFromDevice<uint8_t>(pk_d, slots * kHeadDim);
-  for (void* p : {q_d, k_d, v_d, pk_d, pv_d, ks_d, vs_d, sel_d, cnt_d, seqlens_d, sink_d, out_d}) cudaFree(p);
-  return Status::OK();
+  if (status.IsOK()) {
+    run.key_side_after = DownloadFromDevice<uint8_t>(ks_d, key_side_bytes);
+    run.value_side_after = DownloadFromDevice<uint8_t>(vs_d, value_side_bytes);
+    run.past_key_after = DownloadFromDevice<uint8_t>(pk_d, slots * key_width);
+  }
+  for (void* p : {pk_d, pv_d, ks_d, vs_d, sink_d}) cudaFree(p);
+  return status;
 }
 
 std::vector<float> RandomBf16Values(size_t count, float stddev, uint32_t seed) {
@@ -2429,29 +2639,36 @@ std::vector<float> RandomBf16Values(size_t count, float stddev, uint32_t seed) {
   return out;
 }
 
+DsaDynamicKvStep RandomDsaStep(int past, int seq, float q_stddev, uint32_t seed) {
+  return DsaDynamicKvStep{past, seq, RandomBf16Values(static_cast<size_t>(seq) * 2 * 256, q_stddev, seed),
+                          RandomBf16Values(static_cast<size_t>(seq) * 256, 0.5f, seed + 1),
+                          RandomBf16Values(static_cast<size_t>(seq) * 256, 0.5f, seed + 2)};
+}
+
 }  // namespace
 
+#if !defined(DISABLE_FLOAT8_TYPES) && defined(USE_FP8_KV_CACHE)
 // Without present outputs, the new tokens' payload and scales both go to scratch: the caller's past planes, which no
 // output aliases, must keep their contents.
 TEST(DynamicSparseAttentionKvFormatCudaTest, K8v4OmittedPresentOutputsLeaveCallerScalesIntact) {
   if (DefaultCudaExecutionProvider() == nullptr) {
     GTEST_SKIP() << "CUDA EP unavailable";
   }
-  constexpr int kSeq = 2;
-  const auto q = RandomBf16Values(kSeq * 2 * 256, 0.5f, 1);
-  const auto k = RandomBf16Values(kSeq * 256, 0.5f, 2);
-  const auto v = RandomBf16Values(kSeq * 256, 0.5f, 3);
-  DsaK8v4Run omitted;
-  ASSERT_STATUS_OK(RunDsaK8v4(/*present_outputs=*/false, /*head_sink=*/false, q, k, v, kSeq, omitted));
-  for (const auto& s : omitted.key_side_after) ASSERT_EQ(s.val, MLFloat16(1.0f).val);
+  const std::vector<DsaDynamicKvStep> steps = {RandomDsaStep(/*past=*/0, /*seq=*/2, 0.5f, 1)};
+  DsaDynamicKvRun omitted;
+  ASSERT_STATUS_OK(RunDsaDynamicKv("k8v4", /*present_outputs=*/false, /*head_sink=*/false, steps, omitted));
+  const auto fp16_one = MLFloat16(1.0f).val;
+  for (size_t i = 0; i + 1 < omitted.key_side_after.size(); i += 2) {
+    ASSERT_EQ(static_cast<uint16_t>(omitted.key_side_after[i] | (omitted.key_side_after[i + 1] << 8)), fp16_one);
+  }
   for (uint8_t s : omitted.value_side_after) ASSERT_EQ(s, 0x38);
   for (uint8_t b : omitted.past_key_after) ASSERT_EQ(b, 0);
 
   // With the present outputs aliased in place, both the payload and the scales of the new tokens are updated, and
   // the attention output matches the scratch run.
-  DsaK8v4Run aliased;
-  ASSERT_STATUS_OK(RunDsaK8v4(/*present_outputs=*/true, /*head_sink=*/false, q, k, v, kSeq, aliased));
-  EXPECT_NE(aliased.key_side_after[0].val, MLFloat16(1.0f).val);
+  DsaDynamicKvRun aliased;
+  ASSERT_STATUS_OK(RunDsaDynamicKv("k8v4", /*present_outputs=*/true, /*head_sink=*/false, steps, aliased));
+  EXPECT_NE(static_cast<uint16_t>(aliased.key_side_after[0] | (aliased.key_side_after[1] << 8)), fp16_one);
   ASSERT_EQ(aliased.output.size(), omitted.output.size());
   for (size_t i = 0; i < aliased.output.size(); ++i) {
     ASSERT_EQ(aliased.output[i].val, omitted.output[i].val) << i;
@@ -2464,13 +2681,10 @@ TEST(DynamicSparseAttentionKvFormatCudaTest, K8v4WideRangeBf16QueryMatchesRefere
   if (DefaultCudaExecutionProvider() == nullptr) {
     GTEST_SKIP() << "CUDA EP unavailable";
   }
-  constexpr int kSeq = 4;
-  const auto q = RandomBf16Values(kSeq * 2 * 256, 1.0e5f, 11);
-  const auto k = RandomBf16Values(kSeq * 256, 0.5f, 12);
-  const auto v = RandomBf16Values(kSeq * 256, 0.5f, 13);
-  DsaK8v4Run tensor_core, reference;
-  ASSERT_STATUS_OK(RunDsaK8v4(true, /*head_sink=*/false, q, k, v, kSeq, tensor_core));
-  ASSERT_STATUS_OK(RunDsaK8v4(true, /*head_sink=*/true, q, k, v, kSeq, reference));
+  const std::vector<DsaDynamicKvStep> steps = {RandomDsaStep(/*past=*/0, /*seq=*/4, 1.0e5f, 11)};
+  DsaDynamicKvRun tensor_core, reference;
+  ASSERT_STATUS_OK(RunDsaDynamicKv("k8v4", true, /*head_sink=*/false, steps, tensor_core));
+  ASSERT_STATUS_OK(RunDsaDynamicKv("k8v4", true, /*head_sink=*/true, steps, reference));
   float max_err = 0.0f;
   for (size_t i = 0; i < reference.output.size(); ++i) {
     ASSERT_TRUE(std::isfinite(reference.output[i].ToFloat())) << i;
@@ -2478,7 +2692,47 @@ TEST(DynamicSparseAttentionKvFormatCudaTest, K8v4WideRangeBf16QueryMatchesRefere
   }
   EXPECT_LE(max_err, 0.05f) << "max_abs_err=" << max_err;
 }
-#endif  // !defined(DISABLE_FLOAT8_TYPES) && defined(USE_FP8_KV_CACHE) && defined(USE_INT4_KV_CACHE)
+#endif  // !defined(DISABLE_FLOAT8_TYPES) && defined(USE_FP8_KV_CACHE)
+
+// nvfp4_g16 packs the rotated key into FP4 with FP8 G16 scales (unlike k8v4's FP8 key and FP16 scale). A prefill
+// writes those planes, and the next decode call must read them back: the tensor-core decode path must match the FP32
+// reference path over the caches and side planes the prefill returned.
+TEST(DynamicSparseAttentionKvFormatCudaTest, Nvfp4G16PrefillThenDecodeMatchesReferencePath) {
+  if (DefaultCudaExecutionProvider() == nullptr) {
+    GTEST_SKIP() << "CUDA EP unavailable";
+  }
+  const std::vector<DsaDynamicKvStep> steps = {RandomDsaStep(/*past=*/0, /*seq=*/3, 0.5f, 21),
+                                               RandomDsaStep(/*past=*/3, /*seq=*/1, 0.5f, 31)};
+  DsaDynamicKvRun tensor_core, reference;
+  ASSERT_STATUS_OK(RunDsaDynamicKv("nvfp4_g16", true, /*head_sink=*/false, steps, tensor_core));
+  ASSERT_STATUS_OK(RunDsaDynamicKv("nvfp4_g16", true, /*head_sink=*/true, steps, reference));
+  // The four written tokens replaced the recognizable 1.0 scales and the zero key payload.
+  constexpr size_t kSideWidth = 256 / 16;
+  for (size_t t = 0; t < 4; ++t) {
+    SCOPED_TRACE(t);
+    bool key_side_written = false;
+    bool value_side_written = false;
+    for (size_t i = 0; i < kSideWidth; ++i) {
+      key_side_written = key_side_written || tensor_core.key_side_after[t * kSideWidth + i] != 0x38;
+      value_side_written = value_side_written || tensor_core.value_side_after[t * kSideWidth + i] != 0x38;
+    }
+    EXPECT_TRUE(key_side_written);
+    EXPECT_TRUE(value_side_written);
+  }
+  EXPECT_EQ(tensor_core.key_side_after, reference.key_side_after);
+  EXPECT_EQ(tensor_core.past_key_after, reference.past_key_after);
+  ASSERT_EQ(tensor_core.output.size(), size_t{2 * 256});
+  float max_err = 0.0f;
+  float max_abs = 0.0f;
+  for (size_t i = 0; i < reference.output.size(); ++i) {
+    ASSERT_TRUE(std::isfinite(reference.output[i].ToFloat())) << i;
+    max_abs = std::max(max_abs, std::abs(reference.output[i].ToFloat()));
+    max_err = MaxAbsErr(max_err, tensor_core.output[i].ToFloat(), reference.output[i].ToFloat());
+  }
+  EXPECT_GT(max_abs, 0.01f);
+  EXPECT_LE(max_err, 0.05f) << "max_abs_err=" << max_err;
+}
+#endif  // defined(USE_INT4_KV_CACHE)
 
 #endif  // defined(USE_CUDA)
 

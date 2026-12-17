@@ -15,11 +15,14 @@
 #include "core/framework/kv_cache_format.h"
 
 namespace onnxruntime {
+class KernelRegistry;
+
 namespace kv_cache {
 
 struct KvFormatBuildFeatures {
   bool cuda_fp8_kv = true;
   bool cuda_int4_kv = true;
+  bool runtime_kv_formats = true;  // false for a CUDA plugin EP built before runtime KV formats / host tiering
 };
 
 struct KvFormatCapsQuery {
@@ -28,8 +31,9 @@ struct KvFormatCapsQuery {
   int32_t activation_type = kDataTypeUndefined;  // TensorProto_DataType of query (e.g. FP16/BF16)
   int64_t head_dim = 0;                          // logical head_size (> 0 if known)
   KvCacheFormatPair pair;
-  KvFormatBuildFeatures features;
-  bool tiered = false;  // node is host-tiered (session.kv_cache.streamed_inputs)
+  KvFormatBuildFeatures features;         // in-tree CUDA EP (this core binary's build flags)
+  KvFormatBuildFeatures plugin_features;  // CUDA plugin EP, from its kernel registry (all true when unknown)
+  bool tiered = false;                    // node is host-tiered (session.kv_cache.streamed_inputs)
 };
 
 // Quality tier of a supported combination.
@@ -55,6 +59,10 @@ KvFormatCapsResult CheckKvFormatCapabilities(const KvFormatCapsQuery& query);
 
 // Build-time default feature flags for this ORT binary.
 KvFormatBuildFeatures DefaultKvFormatBuildFeatures() noexcept;
+
+// Feature flags of a separately built EP (e.g. the CUDA plugin EP), read from the cache types its PagedAttention
+// kernels register. Returns all true when the registry has no PagedAttention kernel to inspect.
+KvFormatBuildFeatures KvFormatBuildFeaturesFromKernelRegistry(const KernelRegistry& registry);
 
 }  // namespace kv_cache
 }  // namespace onnxruntime

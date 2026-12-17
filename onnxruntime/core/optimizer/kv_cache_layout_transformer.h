@@ -9,7 +9,6 @@
 
 #if !defined(ORT_MINIMAL_BUILD)
 
-#include <functional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -62,17 +61,17 @@ Status ParseKvCacheLayoutConfig(const ConfigOptions& config_options, KvCacheLayo
 
 class KvCacheLayoutTransformer final : public GraphTransformer {
  public:
-  using CapsCheckerFn = std::function<kv_cache::KvFormatCapsResult(const kv_cache::KvFormatCapsQuery&)>;
-
+  // `build_features` describes the in-tree CUDA EP (this core binary); `plugin_features` describes a registered CUDA
+  // plugin EP (see KvFormatBuildFeaturesFromKernelRegistry).
   KvCacheLayoutTransformer(KvCacheLayoutConfig config,
                            std::vector<std::string> registered_eps,
                            kv_cache::KvFormatBuildFeatures build_features = kv_cache::DefaultKvFormatBuildFeatures(),
-                           CapsCheckerFn caps_checker = nullptr)
+                           kv_cache::KvFormatBuildFeatures plugin_features = {})
       : GraphTransformer("KvCacheLayoutTransformer"),
         config_(std::move(config)),
         registered_eps_(std::move(registered_eps)),
         build_features_(build_features),
-        caps_checker_(std::move(caps_checker)) {}
+        plugin_features_(plugin_features) {}
 
  private:
   Status ApplyImpl(Graph& graph, bool& modified, int graph_level, const logging::Logger& logger) const override;
@@ -80,7 +79,7 @@ class KvCacheLayoutTransformer final : public GraphTransformer {
   KvCacheLayoutConfig config_;
   std::vector<std::string> registered_eps_;
   kv_cache::KvFormatBuildFeatures build_features_;
-  CapsCheckerFn caps_checker_;
+  kv_cache::KvFormatBuildFeatures plugin_features_;
 };
 
 }  // namespace onnxruntime

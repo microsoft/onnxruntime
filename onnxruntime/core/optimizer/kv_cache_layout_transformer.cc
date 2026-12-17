@@ -344,17 +344,6 @@ bool SetNodeArgType(NodeArg& arg, const ONNX_NAMESPACE::TypeProto& tp, const log
   return true;
 }
 
-// The node's current k/v_cache_format attributes ("auto" when absent or unparsable).
-KvCacheFormatPair CurrentNodeFormats(const Node& node) {
-  KvCacheFormatPair pair;
-  std::string err;
-  const std::string k = GetStringAttr(node, "k_cache_format");
-  const std::string v = GetStringAttr(node, "v_cache_format");
-  if (!k.empty() && !ParseKvFormat(k, pair.k, err)) pair.k = KvFormat{};
-  if (!v.empty() && !ParseKvFormat(v, pair.v, err)) pair.v = KvFormat{};
-  return pair;
-}
-
 // The format a side currently stores: its k/v_cache_format attribute, or else the cache element type (with the
 // k/v_cache_dtype and k/v_quant_type attributes) of a pre-quantized model. Auto when it matches the activations.
 KvFormat ExistingSideFormat(const Node& node, const KvRewriteDescriptor& desc, const NodeArg* cache_arg,
@@ -623,9 +612,10 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
       modified = true;
     }
   };
-  // Side planes are named "<cache>_side". That name is reused only when it is already wired to this slot, was created
-  // by this pass for the same cache (shared caches share one plane), or is not used by anything else; otherwise a
-  // unique name is generated so an unrelated value with the same name is never retyped.
+  // Derived inputs/outputs (side planes "<cache>_side", host tiers "<cache>_host") are keyed by the value they derive
+  // from, so consumers of a shared cache share one derived value. A name is reused only when it is already wired to
+  // this slot, was created by this pass for the same key, or is not used by anything else; otherwise a unique name is
+  // generated so an unrelated value with the same name is never retyped or captured.
   std::unordered_map<std::string, NodeArg*> side_args;
   auto name_in_use = [&](const std::string& name) {
     const ONNX_NAMESPACE::TensorProto* init = nullptr;
@@ -643,22 +633,25 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
     }
     return false;
   };
-  auto side_arg = [&](const Node& node, int idx, bool is_output, const std::string& cache_name,
-                      const ONNX_NAMESPACE::TypeProto& tp) -> NodeArg& {
-    const std::string key = (is_output ? "out:" : "in:") + cache_name;
+  auto derived_arg = [&](const Node& node, int idx, bool is_output, const std::string& key, std::string name,
+                         const ONNX_NAMESPACE::TypeProto& tp, bool* changed) -> NodeArg& {
     if (auto it = side_args.find(key); it != side_args.end()) {
-      return ensure_arg(it->second->Name(), tp, nullptr);
+      return ensure_arg(it->second->Name(), tp, changed);
     }
-    std::string name = cache_name + "_side";
     const auto& defs = is_output ? node.OutputDefs() : node.InputDefs();
     const bool wired_here = idx >= 0 && static_cast<size_t>(idx) < defs.size() && defs[idx] != nullptr &&
                             defs[idx]->Exists() && defs[idx]->Name() == name;
     if (!wired_here && name_in_use(name)) {
       name = graph.GenerateNodeArgName(name);
     }
-    NodeArg& arg = ensure_arg(name, tp, nullptr);
+    NodeArg& arg = ensure_arg(name, tp, changed);
     side_args.emplace(key, &arg);
     return arg;
+  };
+  auto side_arg = [&](const Node& node, int idx, bool is_output, const std::string& cache_name,
+                      const ONNX_NAMESPACE::TypeProto& tp) -> NodeArg& {
+    return derived_arg(node, idx, is_output, (is_output ? "out:" : "in:") + cache_name, cache_name + "_side", tp,
+                       nullptr);
   };
 
   // A cache input shared by several rewritable nodes is retyped for every consumer, so all of them must request the
@@ -696,32 +689,43 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
     }
   }
 
-  for (auto& node : graph.Nodes()) {
-    if (node.Domain() != kMSDomain) continue;
+  // Each attention node is first planned without changing the graph (dry_run), so a cache shared by several nodes is
+  // only retyped when every consumer that needs a change can take it; the approved nodes are then rewritten.
+  enum class NodeOutcome { kUnchanged,
+                           kSkipped,
+                           kRewrite };
+  auto process_node = [&](Node& node, bool dry_run, NodeOutcome& outcome, bool& retypes_cache) -> Status {
+    outcome = NodeOutcome::kUnchanged;
+    retypes_cache = false;
+    auto skip = [&outcome]() {
+      outcome = NodeOutcome::kSkipped;
+      return Status::OK();
+    };
+    if (node.Domain() != kMSDomain) return Status::OK();
     const KvRewriteDescriptor* desc = FindDescriptor(node.OpType());
-    if (desc == nullptr) continue;
+    if (desc == nullptr) return Status::OK();
 
-    if (!HasInput(node, desc->k_idx)) continue;
+    if (!HasInput(node, desc->k_idx)) return Status::OK();
     NodeArg* kin = node.MutableInputDefs()[desc->k_idx];
     NodeArg* vin = HasInput(node, desc->v_idx) ? node.MutableInputDefs()[desc->v_idx] : nullptr;
 
     if (conflicting_caches.count(kin) > 0 || (vin != nullptr && conflicting_caches.count(vin) > 0)) {
       LOGS(logger, WARNING) << "KvCacheLayoutTransformer (strict=0): leaving node '" << node.Name()
                             << "' unchanged because a cache input it shares requests conflicting formats.";
-      continue;
+      return skip();
     }
 
     if (!IsNonInitializerGraphInput(graph, kin)) {
       LOGS(logger, WARNING) << "KvCacheLayoutTransformer: skipping node '" << node.Name()
                             << "' because key cache input '" << kin->Name() << "' is not a graph input.";
-      continue;
+      return skip();
     }
 
     const bool is_latent = GetStringAttr(node, "kv_cache_layout", "SEPARATE") == "LATENT";
     if (!is_latent && vin != nullptr && !IsNonInitializerGraphInput(graph, vin)) {
       LOGS(logger, WARNING) << "KvCacheLayoutTransformer: skipping node '" << node.Name()
                             << "' because value cache input '" << vin->Name() << "' is not a graph input.";
-      continue;
+      return skip();
     }
 
     // Resolve format pair for this layer.
@@ -735,11 +739,11 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
     const bool wants_format = !pair.IsAuto();
     const bool wants_stream = config_.streamed_inputs.count(kin->Name()) > 0;
     if (!wants_format && !wants_stream) {
-      continue;
+      return Status::OK();
     }
     if (wants_stream) {
       matched_streamed.insert(kin->Name());
-      if (desc->k_host_idx < 0) {
+      if (desc->k_host_idx < 0 && dry_run) {
         LOGS(logger, WARNING) << "KvCacheLayoutTransformer: '" << kin->Name() << "' is listed in "
                               << kOrtSessionOptionsKvCacheStreamedInputs << " but " << node.OpType()
                               << " has no tiered inputs; host placement is detected from the binding instead.";
@@ -760,7 +764,7 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
       format_rewrite = !(k_already && v_already);
     }
     if (!format_rewrite && !(tier_requested && !already_tiered)) {
-      continue;
+      return Status::OK();
     }
 
     // Validate everything (EP capabilities and the node's other inputs) before changing anything on the node.
@@ -770,19 +774,17 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
       caps_q.registered_eps = registered_eps_;
       caps_q.activation_type = io_type;
       caps_q.head_dim = geom.head_size;
-      caps_q.pair = wants_format ? pair : CurrentNodeFormats(node);
-      if (wants_format) {
-        // rewrite_side leaves an auto side's cache unchanged, so check the format that side actually keeps rather
-        // than resolving it to the activation type.
-        if (pair.k.IsAuto()) caps_q.pair.k = ExistingSideFormat(node, *desc, kin, io_type, /*is_key=*/true);
-        if (pair.v.IsAuto() && !is_latent && vin != nullptr) {
-          caps_q.pair.v = ExistingSideFormat(node, *desc, vin, io_type, /*is_key=*/false);
-        }
+      caps_q.pair = wants_format ? pair : KvCacheFormatPair{};
+      // An auto side keeps its cache unchanged (and a streaming-only request changes neither side), so check the
+      // format the side actually stores, including legacy quantized caches without *_cache_format attributes.
+      if (caps_q.pair.k.IsAuto()) caps_q.pair.k = ExistingSideFormat(node, *desc, kin, io_type, /*is_key=*/true);
+      if (caps_q.pair.v.IsAuto() && !is_latent && vin != nullptr) {
+        caps_q.pair.v = ExistingSideFormat(node, *desc, vin, io_type, /*is_key=*/false);
       }
       caps_q.features = build_features_;
+      caps_q.plugin_features = plugin_features_;
       caps_q.tiered = tiered;
-      const KvFormatCapsResult caps =
-          caps_checker_ ? caps_checker_(caps_q) : CheckKvFormatCapabilities(caps_q);
+      const KvFormatCapsResult caps = CheckKvFormatCapabilities(caps_q);
       std::string reason = caps.supported ? std::string() : caps.reason;
       if (reason.empty()) {
         reason = CheckKernelRequirements(node, geom, caps_q.pair, io_type, tiered,
@@ -796,7 +798,7 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
         }
         LOGS(logger, WARNING) << "KvCacheLayoutTransformer (strict=0): leaving node '" << node.Name()
                               << "' unchanged: " << reason;
-        continue;
+        return skip();
       }
     }
 
@@ -847,7 +849,13 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
         }
         LOGS(logger, WARNING) << "KvCacheLayoutTransformer (strict=0): leaving node '" << node.Name()
                               << "' unchanged: " << scale_status.ErrorMessage();
-        continue;
+        return skip();
+      }
+
+      if (dry_run) {
+        outcome = NodeOutcome::kRewrite;
+        retypes_cache = true;
+        return Status::OK();
       }
 
       auto rewrite_side = [&](bool is_key, const KvFormat& fmt, NodeArg* cache_in, int out_idx,
@@ -943,7 +951,12 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
       ORT_RETURN_IF_ERROR(arg_status);
     }
 
-    if (!tiered) continue;
+    if (dry_run) {
+      outcome = NodeOutcome::kRewrite;
+      return Status::OK();
+    }
+    outcome = NodeOutcome::kRewrite;
+    if (!tiered) return Status::OK();
 
     // Host-tier inputs mirror the (possibly just rewritten) device tensors except for the block count. They are
     // re-synchronized on every rewrite so an earlier rewrite of this graph cannot leave stale host types behind.
@@ -961,7 +974,11 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
         host_shape.mutable_dim(0)->set_dim_param("num_host_blocks");
       }
       const auto tp = MakeTensorTypeProto(GetElementType(dev_arg), host_shape);
-      NodeArg& host_arg = ensure_arg(dev_arg->Name() + "_host", tp, &host_changed);
+      // Keep a host input the node already has (an earlier rewrite or the model author wired it).
+      const std::string preferred =
+          HasInput(node, host_idx) ? node.InputDefs()[host_idx]->Name() : dev_arg->Name() + "_host";
+      NodeArg& host_arg = derived_arg(node, host_idx, /*is_output=*/false, "host:" + dev_arg->Name(), preferred, tp,
+                                      &host_changed);
       add_graph_input(host_arg);
       set_input(node, host_idx, host_arg);
     };
@@ -1000,7 +1017,9 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
           ONNX_NAMESPACE::TensorShapeProto bt_shape;
           if (orig_bt->Shape() != nullptr) bt_shape = *orig_bt->Shape();
           const auto tp = MakeTensorTypeProto(ONNX_NAMESPACE::TensorProto_DataType_INT32, bt_shape);
-          tiered_bt = &graph.GetOrCreateNodeArg(orig_bt->Name() + "_tiered", &tp);
+          std::string tiered_name = orig_bt->Name() + "_tiered";
+          if (name_in_use(tiered_name)) tiered_name = graph.GenerateNodeArgName(tiered_name);
+          tiered_bt = &graph.GetOrCreateNodeArg(tiered_name, &tp);
           add_graph_input(*tiered_bt);
         }
         node.MutableInputDefs()[desc->block_table_idx] = tiered_bt;
@@ -1010,6 +1029,59 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
       }
       modified = true;
     }
+    return Status::OK();
+  };
+
+  std::vector<std::pair<Node*, bool>> planned;        // nodes to rewrite, and whether each retypes its caches
+  std::unordered_set<const NodeArg*> blocked_caches;  // caches of nodes left unchanged although they requested a change
+  auto node_caches = [&](const Node& node) {
+    std::vector<const NodeArg*> caches;
+    const KvRewriteDescriptor* desc = FindDescriptor(node.OpType());
+    if (desc == nullptr) return caches;
+    if (HasInput(node, desc->k_idx)) caches.push_back(node.InputDefs()[desc->k_idx]);
+    if (GetStringAttr(node, "kv_cache_layout", "SEPARATE") != "LATENT" && HasInput(node, desc->v_idx)) {
+      caches.push_back(node.InputDefs()[desc->v_idx]);
+    }
+    return caches;
+  };
+  for (auto& node : graph.Nodes()) {
+    NodeOutcome outcome = NodeOutcome::kUnchanged;
+    bool retypes_cache = false;
+    ORT_RETURN_IF_ERROR(process_node(node, /*dry_run=*/true, outcome, retypes_cache));
+    if (outcome == NodeOutcome::kRewrite) {
+      planned.emplace_back(&node, retypes_cache);
+    } else if (outcome == NodeOutcome::kSkipped) {
+      for (const NodeArg* c : node_caches(node)) blocked_caches.insert(c);
+    }
+  }
+  // Retyping a cache input changes it for every consumer, so a format rewrite is dropped when another consumer of
+  // one of its caches is left unchanged; that in turn blocks the dropped node's other caches.
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (auto it = planned.begin(); it != planned.end();) {
+      const auto caches = node_caches(*it->first);
+      const bool blocked = it->second && std::any_of(caches.begin(), caches.end(), [&](const NodeArg* c) {
+                             return blocked_caches.count(c) > 0;
+                           });
+      if (!blocked) {
+        ++it;
+        continue;
+      }
+      if (config_.strict) {
+        return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED, "KvCacheLayoutTransformer: node '", it->first->Name(),
+                               "' shares a KV cache input with a node that cannot be rewritten.");
+      }
+      LOGS(logger, WARNING) << "KvCacheLayoutTransformer (strict=0): leaving node '" << it->first->Name()
+                            << "' unchanged because it shares a KV cache input with a node left unchanged.";
+      blocked_caches.insert(caches.begin(), caches.end());
+      it = planned.erase(it);
+      changed = true;
+    }
+  }
+  for (const auto& entry : planned) {
+    NodeOutcome outcome = NodeOutcome::kUnchanged;
+    bool retypes_cache = false;
+    ORT_RETURN_IF_ERROR(process_node(*entry.first, /*dry_run=*/false, outcome, retypes_cache));
   }
 
   for (const auto& name : config_.streamed_inputs) {

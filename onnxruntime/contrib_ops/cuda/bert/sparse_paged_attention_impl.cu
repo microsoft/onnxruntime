@@ -14,6 +14,11 @@ namespace onnxruntime {
 namespace contrib {
 namespace cuda {
 
+// Declared in paged_attention_kv_format.h, which is not included here because kv_tiered_addressing.cuh defines
+// kernels with external linkage that may appear in only one translation unit.
+Status LaunchKvPoisonOutputIfFlagged(bool is_bf16, void* output, int64_t elements, const int32_t* err_flag,
+                                     int32_t* host_err_flag, cudaStream_t stream);
+
 template <typename TCACHE>
 __device__ __forceinline__ float SparseCacheValue(TCACHE value, const float* scale,
                                                   int scale_index, bool per_channel) {
@@ -36,6 +41,35 @@ constexpr int64_t kSparsePagedAttentionDirectCandidate = int64_t{1} << 62;
 
 __host__ __device__ __forceinline__ int SparsePagedAttentionChannelGroups(const int head_size) {
   return head_size >= kSparsePagedAttentionThreads ? 1 : (kSparsePagedAttentionThreads / head_size);
+}
+
+// Without slot_mapping a current token is appended at its block_table slot, and the append writes only device blocks.
+// Flags any current token whose block_table entry names a host block (id >= num_blocks), which would otherwise be
+// silently dropped from the cache and from attention.
+__global__ void SparsePagedAttentionCheckDeviceWritesKernel(const int* cumulative_seqlens_q, const int* past_seqlens,
+                                                            const int* block_table, int batch_size, int token_count,
+                                                            int max_num_blocks_per_seq, int block_size,
+                                                            int num_blocks, int32_t* err_flag) {
+  const int token = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (token >= token_count) return;
+  int lo = 0;
+  int hi = batch_size - 1;
+  while (lo < hi) {
+    const int mid = (lo + hi + 1) / 2;
+    if (cumulative_seqlens_q[mid] <= token) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  const int batch = lo;
+  if (token < cumulative_seqlens_q[batch] || token >= cumulative_seqlens_q[batch + 1]) return;
+  const int position = past_seqlens[batch] + token - cumulative_seqlens_q[batch];
+  const int logical_block = position / block_size;
+  if (position < 0 || logical_block >= max_num_blocks_per_seq) return;
+  if (block_table[static_cast<int64_t>(batch) * max_num_blocks_per_seq + logical_block] >= num_blocks) {
+    *err_flag = 1;
+  }
 }
 
 template <typename T, typename TCACHE>
@@ -474,7 +508,8 @@ Status SparseQkvToContext(
     int auxiliary_capacity, int auxiliary_num_heads, SparseAttentionMode attention_mode,
     SelectedKvSource selected_kv_source, bool auxiliary_kv_shared,
     float* partial_out, float* partial_max, float* partial_sum, int num_splits,
-    const TCACHE* key_cache_host, const TCACHE* value_cache_host, int num_host_blocks) {
+    const TCACHE* key_cache_host, const TCACHE* value_cache_host, int num_host_blocks,
+    int32_t* host_write_err_flag) {
   const size_t shared_memory_bytes = GetSparsePagedAttentionSharedMemoryBytes(parameters.head_size);
   if (shared_memory_bytes > static_cast<size_t>(device_prop.sharedMemPerBlock)) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
@@ -500,6 +535,22 @@ Status SparseQkvToContext(
       &prepared_key_stride, &prepared_value_stride)));
 
   const dim3 grid(static_cast<unsigned int>(token_head_count), num_splits);
+  const cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream->GetHandle());
+  const bool check_host_writes = key_cache_host != nullptr && data.slot_mapping == nullptr;
+  if (check_host_writes) {
+    ORT_RETURN_IF(host_write_err_flag == nullptr,
+                  "SparsePagedAttention: host-tier caches without slot_mapping need an error-flag buffer.");
+    ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemsetAsync(host_write_err_flag, 0, sizeof(int32_t), cuda_stream)));
+    if (parameters.token_count > 0) {
+      constexpr int kThreads = 256;
+      const int blocks = (parameters.token_count + kThreads - 1) / kThreads;
+      SparsePagedAttentionCheckDeviceWritesKernel<<<blocks, kThreads, 0, cuda_stream>>>(
+          data.cumulative_seqlens_q, data.past_seqlens, data.block_table, parameters.batch_size,
+          parameters.token_count, parameters.max_num_blocks_per_seq, parameters.block_size, parameters.num_blocks,
+          host_write_err_flag);
+      ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
+    }
+  }
   const float attention_scale =
       parameters.scale == 0.0f ? 1.0f / sqrtf(static_cast<float>(parameters.head_size))
                                : parameters.scale;
@@ -528,7 +579,14 @@ Status SparseQkvToContext(
         data.output, partial_out, partial_max, partial_sum, data.head_sink,
         parameters.token_count, parameters.num_heads, parameters.head_size, num_splits);
   }
-  return CUDA_CALL(cudaGetLastError());
+  ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
+  if (check_host_writes) {
+    ORT_RETURN_IF_ERROR(LaunchKvPoisonOutputIfFlagged(
+        std::is_same<T, BFloat16>::value, data.output,
+        static_cast<int64_t>(parameters.token_count) * parameters.num_heads * parameters.head_size,
+        host_write_err_flag, /*host_err_flag=*/nullptr, cuda_stream));
+  }
+  return Status::OK();
 }
 
 #define INSTANTIATE_SPARSE_PAGED_ATTENTION(T, TCACHE)                        \
@@ -536,7 +594,8 @@ Status SparseQkvToContext(
       const cudaDeviceProp&, Stream*, contrib::PagedAttentionParameters&,    \
       PagedAttentionData<T, TCACHE>&, const int*, const int*, int, const T*, \
       const T*, const int*, int, int, SparseAttentionMode, SelectedKvSource, \
-      bool, float*, float*, float*, int, const TCACHE*, const TCACHE*, int);
+      bool, float*, float*, float*, int, const TCACHE*, const TCACHE*, int,  \
+      int32_t*);
 
 INSTANTIATE_SPARSE_PAGED_ATTENTION(half, half)
 INSTANTIATE_SPARSE_PAGED_ATTENTION(BFloat16, BFloat16)

@@ -297,6 +297,48 @@ TEST(SparsePagedAttention, Cuda_SuppressedCurrentWriteReadsHostTierPrefix) {
   RunCuda(tester);
 }
 
+// Without slot_mapping a current token is appended at its block_table slot; one that names a host block cannot be
+// written (appends target device blocks only), so the output is poisoned instead of silently dropping the token.
+TEST(SparsePagedAttention, Cuda_TieredAppendWithoutSlotMappingRejectsHostBlock) {
+  if (DefaultCudaExecutionProvider() == nullptr) {
+    GTEST_SKIP() << "CUDA EP not available.";
+  }
+
+  for (const int32_t block_id : {0, 1}) {  // device block 0, host block 0 (one device block)
+    SCOPED_TRACE(block_id == 0 ? "device block" : "host block");
+    OpTester tester("SparsePagedAttention", 1, kMSDomain);
+    AddAttributes(tester);
+    tester.AddInput<MLFloat16>("query", {1, kHeadSize}, HalfVector(0.0f));
+    tester.AddInput<MLFloat16>("key", {1, kHeadSize}, HalfVector(0.0f));
+    tester.AddInput<MLFloat16>("value", {1, kHeadSize}, HalfVector(2.0f));
+    tester.AddInput<MLFloat16>("key_cache", {1, kBlockSize, 1, kHeadSize}, HalfVector(0.0f, kCacheElementCount));
+    tester.AddInput<MLFloat16>("value_cache", {1, kBlockSize, 1, kHeadSize}, HalfVector(0.0f, kCacheElementCount));
+    tester.AddInput<int32_t>("cumulative_sequence_length", {2}, {0, 1});
+    tester.AddInput<int32_t>("past_seqlens", {1}, {0});
+    tester.AddInput<int32_t>("block_table", {1, 1}, {block_id});
+    tester.AddOptionalInputEdge<int32_t>();  // slot_mapping
+    tester.AddInput<int32_t>("selected_indices", {1, 1}, {0});
+    tester.AddInput<int32_t>("selected_counts", {1}, {1});
+    tester.AddOptionalInputEdge<MLFloat16>();  // auxiliary_key
+    tester.AddOptionalInputEdge<MLFloat16>();  // auxiliary_value
+    tester.AddOptionalInputEdge<int32_t>();    // auxiliary_lengths
+    tester.AddOptionalInputEdge<MLFloat16>();  // cos_cache
+    tester.AddOptionalInputEdge<MLFloat16>();  // sin_cache
+    tester.AddOptionalInputEdge<MLFloat16>();  // head_sink
+    tester.AddOptionalInputEdge<MLFloat16>();  // q_norm_weight
+    tester.AddOptionalInputEdge<MLFloat16>();  // k_norm_weight
+    tester.AddOptionalInputEdge<float>();      // k_scale
+    tester.AddOptionalInputEdge<float>();      // v_scale
+    tester.AddOptionalInputEdge<int32_t>();    // attention_metadata
+    tester.AddInput<MLFloat16>("key_cache_host", {1, kBlockSize, 1, kHeadSize}, HalfVector(0.0f, kCacheElementCount));
+    tester.AddInput<MLFloat16>("value_cache_host", {1, kBlockSize, 1, kHeadSize},
+                               HalfVector(5.0f, kCacheElementCount));
+    tester.AddOutput<MLFloat16>("output", {1, kHeadSize},
+                                HalfVector(block_id == 0 ? 2.0f : std::numeric_limits<float>::quiet_NaN()));
+    RunCuda(tester);
+  }
+}
+
 TEST(SparsePagedAttention, Cuda_Int8CurrentTokenUsesQuantizedCacheValue) {
   if (DefaultCudaExecutionProvider() == nullptr) {
     GTEST_SKIP() << "CUDA EP not available.";

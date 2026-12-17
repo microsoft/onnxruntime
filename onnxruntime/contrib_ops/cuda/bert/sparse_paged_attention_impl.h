@@ -51,7 +51,10 @@ Status SparseQkvToContext(
     int num_splits,
     const TCACHE* key_cache_host = nullptr,
     const TCACHE* value_cache_host = nullptr,
-    int num_host_blocks = 0);
+    int num_host_blocks = 0,
+    // Device scratch for one int32. Required with host tiers and no slot_mapping: a current token whose
+    // block_table entry names a host block cannot be appended, so the output is poisoned with NaN.
+    int32_t* host_write_err_flag = nullptr);
 
 }  // namespace cuda
 }  // namespace contrib

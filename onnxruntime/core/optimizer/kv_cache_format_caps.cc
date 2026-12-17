@@ -6,6 +6,10 @@
 #include <algorithm>
 #include <string>
 
+#include "core/framework/data_types.h"
+#include "core/framework/kernel_registry.h"
+#include "core/graph/constants.h"
+
 namespace onnxruntime {
 namespace kv_cache {
 
@@ -262,6 +266,44 @@ KvFormatBuildFeatures DefaultKvFormatBuildFeatures() noexcept {
   return f;
 }
 
+KvFormatBuildFeatures KvFormatBuildFeaturesFromKernelRegistry(const KernelRegistry& registry) {
+  KvFormatBuildFeatures f;
+  bool found = false;
+  bool fp8 = false;
+  bool int4 = false;
+  const MLDataType fp8_type =
+#if !defined(DISABLE_FLOAT8_TYPES)
+      DataTypeImpl::GetTensorType<Float8E4M3FN>();
+#else
+      nullptr;
+#endif
+  const MLDataType uint8_type = DataTypeImpl::GetTensorType<uint8_t>();
+  bool split_constraints = false;
+  for (const auto& [key, info] : registry.GetKernelCreateMap()) {
+    const KernelDef* def = info.kernel_def.get();
+    if (def == nullptr || def->OpName() != "PagedAttention" || def->Domain() != kMSDomain) continue;
+    const auto& constraints = def->TypeConstraints();
+    // T_CACHE_K / T_CACHE_V since runtime KV formats; only T_CACHE in older plugin builds, whose kernels ignore the
+    // format attributes and host-tier inputs the rewrite adds.
+    for (const char* name : {"T_CACHE_K", "T_CACHE_V", "T_CACHE"}) {
+      const auto it = constraints.find(name);
+      if (it == constraints.end()) continue;
+      found = true;
+      split_constraints = split_constraints || std::string_view{name} != "T_CACHE";
+      for (MLDataType t : it->second) {
+        fp8 = fp8 || (fp8_type != nullptr && t == fp8_type);
+        int4 = int4 || t == uint8_type;
+      }
+    }
+  }
+  if (found) {
+    f.runtime_kv_formats = split_constraints;
+    f.cuda_fp8_kv = fp8;
+    f.cuda_int4_kv = int4;
+  }
+  return f;
+}
+
 KvFormatCapsResult CheckKvFormatCapabilities(const KvFormatCapsQuery& query) {
   const bool has_cuda = HasEp(query.registered_eps, "CUDAExecutionProvider") ||
                         HasEp(query.registered_eps, "CudaPluginExecutionProvider");
@@ -276,8 +318,12 @@ KvFormatCapsResult CheckKvFormatCapabilities(const KvFormatCapsQuery& query) {
   // not implement. A rewrite that changes the cache types away from WebGPU's constraints falls through to CUDA.
   for (const auto& ep : query.registered_eps) {
     if (ep == "CUDAExecutionProvider" || ep == "CudaPluginExecutionProvider") break;
-    if (ep == "WebGpuExecutionProvider" && WebGpuKernelMatches(query) &&
-        (query.tiered || !IsNativeKvSide(query.pair.k) || !IsNativeKvSide(query.pair.v))) {
+    if (ep != "WebGpuExecutionProvider" || !WebGpuKernelMatches(query)) continue;
+    // WebGPU's kernels also require the caches to store the activation type, so a rewrite to another native type
+    // (e.g. FP16 caches for FP32 DynamicSparseAttention) would match its registration but fail at execution.
+    const bool webgpu_cache_mismatch = query.pair.k.StorageDataType(query.activation_type) != query.activation_type ||
+                                       query.pair.v.StorageDataType(query.activation_type) != query.activation_type;
+    if (query.tiered || webgpu_cache_mismatch || !IsNativeKvSide(query.pair.k) || !IsNativeKvSide(query.pair.v)) {
       return Unsupported("WebGpuExecutionProvider is registered ahead of the CUDA EP and would be assigned '" +
                              std::string(query.op_type) +
                              "'; it implements only native KV caches without host tiering. Register the CUDA EP "
@@ -287,15 +333,19 @@ KvFormatCapsResult CheckKvFormatCapabilities(const KvFormatCapsQuery& query) {
     }
   }
   // The build feature flags describe this core binary, which only matters for the in-tree CUDA EP. A separately built
-  // CUDA plugin EP has its own build options that the core cannot see, so let its kernels validate FP8 / packed
-  // 4-bit support instead of rejecting the rewrite here.
+  // CUDA plugin EP has its own build options, read from the cache types its kernels register.
   const auto first_cuda = std::find_if(query.registered_eps.begin(), query.registered_eps.end(),
                                        [](const std::string& ep) {
                                          return ep == "CUDAExecutionProvider" || ep == "CudaPluginExecutionProvider";
                                        });
   KvFormatCapsQuery effective_query = query;
   if (*first_cuda == "CudaPluginExecutionProvider") {
-    effective_query.features = KvFormatBuildFeatures{};
+    effective_query.features = query.plugin_features;
+    if (!query.plugin_features.runtime_kv_formats) {
+      return Unsupported("the registered CUDA plugin EP predates runtime KV cache formats and host tiering (its '" +
+                             std::string(query.op_type) + "' kernels use the legacy symmetric cache type constraint)",
+                         "a CUDA plugin EP built with runtime KV cache format support");
+    }
   }
   if (query.op_type == "PagedAttention") return CheckCudaPagedAttention(effective_query);
   if (query.op_type == "SparsePagedAttention") return CheckCudaSparsePagedAttention(effective_query);

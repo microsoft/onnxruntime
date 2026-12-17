@@ -1818,15 +1818,23 @@ common::Status InferenceSession::TransformGraph(onnxruntime::Graph& graph, bool 
     KvCacheLayoutConfig kv_layout_cfg;
     ORT_RETURN_IF_ERROR_SESSIONID_(ParseKvCacheLayoutConfig(session_options_.config_options, kv_layout_cfg));
     // The CUDA plugin EP reports kCudaExecutionProvider as its type; name it separately so the capability check uses
-    // the plugin's own kernel validation instead of this core binary's in-tree CUDA build features.
+    // the cache types the plugin's kernels register instead of this core binary's in-tree CUDA build features.
     std::vector<std::string> kv_layout_eps;
     kv_layout_eps.reserve(execution_providers_.NumProviders());
+    kv_cache::KvFormatBuildFeatures kv_plugin_features;
+    bool kv_plugin_seen = false;
     for (const auto& ep : execution_providers_) {
-      kv_layout_eps.push_back(ep->Type() == kCudaExecutionProvider && ep->GetOrtEp() != nullptr
-                                  ? std::string("CudaPluginExecutionProvider")
-                                  : ep->Type());
+      const bool is_cuda_plugin = ep->Type() == kCudaExecutionProvider && ep->GetOrtEp() != nullptr;
+      kv_layout_eps.push_back(is_cuda_plugin ? std::string("CudaPluginExecutionProvider") : ep->Type());
+      if (is_cuda_plugin && !kv_plugin_seen) {
+        kv_plugin_seen = true;
+        if (const auto registry = ep->GetKernelRegistry(); registry != nullptr) {
+          kv_plugin_features = kv_cache::KvFormatBuildFeaturesFromKernelRegistry(*registry);
+        }
+      }
     }
-    KvCacheLayoutTransformer kv_layout_transformer(std::move(kv_layout_cfg), std::move(kv_layout_eps));
+    KvCacheLayoutTransformer kv_layout_transformer(std::move(kv_layout_cfg), std::move(kv_layout_eps),
+                                                   kv_cache::DefaultKvFormatBuildFeatures(), kv_plugin_features);
     ORT_RETURN_IF_ERROR_SESSIONID_(apply_transformer_once(kv_layout_transformer, *session_logger_, graph));
   }
 #endif

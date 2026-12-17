@@ -162,13 +162,34 @@ TEST(KernelTypeStrResolverUtilsTest, LoadsLegacyKvCacheKernelTypeStrsFromOrtForm
   expect_args("DynamicSparseAttention", "TCacheV", {{A::kInput, 4}, {A::kOutput, 2}});
   expect_args("DynamicSparseAttention", "SK", {{A::kInput, 18}});
   expect_args("DynamicSparseAttention", "SV", {{A::kInput, 19}});
-  for (const auto& [op_type, legacy_str] : {std::pair<const char*, const char*>{"PagedAttention", "T_CACHE"},
-                                            {"PagedAttention", "T_KV_SCALE"},
-                                            {"SparsePagedAttention", "T_CACHE"},
-                                            {"DynamicSparseAttention", "TCache"},
-                                            {"DynamicSparseAttention", "S"}}) {
-    EXPECT_EQ(map.at(OpIdentifier{std::string(kMSDomain), op_type, 1}).count(legacy_str), 0U) << legacy_str;
-  }
+  // The legacy strings stay resolvable for kernels of older CUDA plugin EP builds.
+  expect_args("PagedAttention", "T_CACHE", {{A::kInput, 3}, {A::kInput, 4}, {A::kOutput, 1}, {A::kOutput, 2}});
+  expect_args("DynamicSparseAttention", "S", {{A::kInput, 18}, {A::kInput, 19}});
+}
+
+// A separately built CUDA plugin EP from before the split still registers its kernels with the legacy constraint
+// names, so the current schemas also resolve each legacy name to the union of the strings it was split into.
+TEST(KernelTypeStrResolverUtilsTest, SchemaResolvesLegacyKvCacheKernelTypeStrs) {
+  const auto schema_registry = SchemaRegistryManager{};
+  KernelTypeStrResolver resolver;
+  const auto expect_union = [&](const std::string& op_type, const std::string& legacy_str, const std::string& first,
+                                const std::string& second) {
+    SCOPED_TRACE(op_type + " " + legacy_str);
+    const auto* schema = schema_registry.GetSchema(op_type, 1, kMSDomain);
+    ASSERT_NE(schema, nullptr);
+    ASSERT_STATUS_OK(resolver.RegisterOpSchema(*schema));
+    const auto& type_strs = resolver.GetOpKernelTypeStrMap().at(OpIdentifier{std::string(kMSDomain), op_type, 1});
+    InlinedVector<ArgTypeAndIndex> expected = type_strs.at(first);
+    expected.insert(expected.end(), type_strs.at(second).begin(), type_strs.at(second).end());
+    ASSERT_FALSE(expected.empty());
+    EXPECT_EQ(type_strs.at(legacy_str), expected);
+  };
+  expect_union("PagedAttention", "T_CACHE", "T_CACHE_K", "T_CACHE_V");
+  expect_union("PagedAttention", "T_KV_SCALE", "T_K_SCALE", "T_V_SCALE");
+  expect_union("SparsePagedAttention", "T_CACHE", "T_CACHE_K", "T_CACHE_V");
+  expect_union("SparsePagedAttention", "T_KV_SCALE", "T_K_SCALE", "T_V_SCALE");
+  expect_union("DynamicSparseAttention", "TCache", "TCacheK", "TCacheV");
+  expect_union("DynamicSparseAttention", "S", "SK", "SV");
 }
 
 #endif  // !defined(ORT_MINIMAL_BUILD) && !defined(DISABLE_CONTRIB_OPS)
