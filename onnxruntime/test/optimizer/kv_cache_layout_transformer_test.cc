@@ -3609,13 +3609,14 @@ TEST(DynamicSparseAttentionKvFormatCudaTest, SealKvCptcK4v4K4v2AndK2v2PrefillDec
 
     // An unaligned second prefill must seal from both old ring rows and new rows as it wraps the ring.
     constexpr int kRemaining = kPreSeq - kFirstChunk;
-    const auto tail = [](const std::vector<float>& x, int64_t hidden) {
-      return std::vector<float>(x.begin() + kFirstChunk * hidden, x.end());
+    const auto tail = [](const std::vector<float>& x, int start, int64_t hidden) {
+      return std::vector<float>(x.begin() + start * hidden, x.end());
     };
     std::vector<BFloat16> chunked_out;
     ORT_RETURN_IF_ERROR(run_step(kFirstChunk, kFirstChunk, q_pre, k_pre, v_pre, chunked_out));
-    ORT_RETURN_IF_ERROR(run_step(kRemaining, kPreSeq, tail(q_pre, kHeads * kHeadDim),
-                                 tail(k_pre, kKvHeads * kHeadDim), tail(v_pre, kKvHeads * kHeadDim), second_chunk));
+    ORT_RETURN_IF_ERROR(run_step(kRemaining, kPreSeq, tail(q_pre, kFirstChunk, kHeads * kHeadDim),
+                                 tail(k_pre, kFirstChunk, kKvHeads * kHeadDim),
+                                 tail(v_pre, kFirstChunk, kKvHeads * kHeadDim), second_chunk));
     ORT_RETURN_IF_ERROR(run_step(kDecSeq, kPreSeq + kDecSeq, q_dec, k_dec, v_dec, chunked_out));
     ORT_RETURN_IF_ERROR(run_step(kDecSeq, kPreSeq + 2 * kDecSeq, q_dec, k_dec, v_dec, chunked_out));
     for (size_t i = 0; i < dec_out.size(); ++i) {
