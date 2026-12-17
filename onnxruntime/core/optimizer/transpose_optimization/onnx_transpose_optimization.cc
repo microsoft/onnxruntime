@@ -1179,9 +1179,12 @@ static void UnsqueezeInput(OptimizerCtx& ctx, api::NodeRef& node, size_t i, cons
 
 static void Permute1DConstant(api::GraphRef& graph, api::NodeRef& node, api::TensorRef& constant,
                               size_t i, std::string_view input_name, const std::vector<int64_t>& perm) {
-  // Create new transposed initializer
-  auto rank = perm.size();
   auto shape = constant.Shape();
+  if (!shape.empty() && shape.front() == 0) {
+    return;
+  }
+  // Create new transposed initializer.
+  auto rank = perm.size();
   std::vector<uint8_t> data = constant.Data();
   std::vector<uint8_t> new_data(data.size());
   size_t bytes_per_val = data.size() / rank;
@@ -1855,9 +1858,7 @@ static void PermuteInput(api::GraphRef& graph, api::NodeRef& node, size_t i, con
   if (constant != nullptr) {
     auto shape = constant->Shape();
     if (shape.size() == 1 && (shape[0] == rank_int || shape[0] == 0)) {
-      if (shape[0] != 0) {
-        Permute1DConstant(graph, node, *constant, i, input_name, perm);
-      }
+      Permute1DConstant(graph, node, *constant, i, input_name, perm);
       return;
     }
   }
