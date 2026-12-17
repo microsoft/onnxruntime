@@ -161,6 +161,12 @@ class TestRouterGateUpProjShexpQ8(unittest.TestCase):
             session = ort.InferenceSession(model, so, providers=["CUDAExecutionProvider"])
             rtol, atol = TOLERANCES[io_elem]
             x = torch.randn(300, K, generator=g).to(dtype).float()
+            unpacked_so = ort.SessionOptions()
+            unpacked_so.add_session_config_entry(Q8_OPTION, "0")
+            unpacked = ort.InferenceSession(model, unpacked_so, providers=["CUDAExecutionProvider"])
+            short_feeds = {"x": x[:16].numpy()}
+            if np.array_equal(exact_session.run(["act"], short_feeds)[0], unpacked.run(["act"], short_feeds)[0]):
+                self.skipTest("CUDA provider image does not pack shared-expert Q8 weights")
             router, act = session.run(None, {"x": x.numpy()})
             exp_router, exp_act = reference(x, weight, dtype)
             # Router logits stay exact BF16/FP16 on the hybrid prefill path.
@@ -185,6 +191,28 @@ class TestRouterGateUpProjShexpQ8(unittest.TestCase):
             _, exact = exact_session.run(None, {"x": repeated[-16:].numpy()})
             self.assertTrue(np.isnan(exact[-2]).all())
             np.testing.assert_array_equal(long_act[-2:], exact[-2:])
+
+    def test_q8_w8a8_preserves_small_weight_groups(self):
+        if torch.cuda.get_device_capability()[0] < 12:
+            self.skipTest("W8A8 prefill needs CUDA SM120+")
+        weight = torch.zeros(K, N)
+        weight[:, ROUTER:] = 0.001
+        weight[:32, ROUTER:] = 1.0
+        streams = np.ones((256, K), dtype=np.float32)
+        streams[:, :32] = 0.0
+        model = build_model(TensorProto.FLOAT16, weight, torch.float16)
+
+        def run(w8a8):
+            so = ort.SessionOptions()
+            so.add_session_config_entry(Q8_OPTION, "1")
+            so.add_session_config_entry(W8A8_OPTION, w8a8)
+            session = ort.InferenceSession(model, so, providers=["CUDAExecutionProvider"])
+            return session.run(["act"], {"x": streams})[0]
+
+        expected = run("0")
+        actual = run("1")
+        self.assertGreater(float(expected[0, 0]), 5.0)
+        np.testing.assert_array_equal(actual, expected)
 
     def test_q8_w8a8_prefill_bf16_range(self):
         if torch.cuda.get_device_capability()[0] < 12:

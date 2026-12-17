@@ -587,12 +587,14 @@ static const char* const kOrtSessionOptionsCudaMatMulPackedQ8W8A8Prefill =
 /// Opt-in to SM 12.0+ RouterGateUpProj shared-expert W8A8 prefill (at least 256 rows).
 /// Requires prepacked shared-expert Q8 weights. Quantizes the activations and replaces per-group weight scales
 /// with per-column scales, which can lose small activations or weights in the presence of outliers.
+/// Keeps the grouped weight path if the group scales differ too widely.
 /// Router logits remain FP16/BF16. "0" (default) or "1"; overrides ORT_ROUTER_GATE_UP_W8A8_PREFILL.
 static const char* const kOrtSessionOptionsCudaRouterGateUpW8A8Prefill = "ep.cuda.router_gate_up_w8a8_prefill";
 
 /// Opt-in to SM 12.0+ HyperConnectionLowRankMix HC8 W8A8 down prefill (at least 256 rows).
 /// Requires HC8 weights and fused HC8 up prefill. Requantizes the down weights with per-column scales and
-/// quantizes the normalized activations, including the direct pre-output and inject-gate inputs.
+/// quantizes the down projection's normalized activations. Pre-output mix and inject-gate still use
+/// the 16-bit values. The down projection keeps grouped weights if the scales differ too widely.
 /// This trades accuracy for speed. "0" (default) or "1"; overrides ORT_HC8_W8A8_DOWN_PREFILL.
 static const char* const kOrtSessionOptionsCudaHc8W8A8DownPrefill = "ep.cuda.hyper_connection_hc8_w8a8_down_prefill";
 

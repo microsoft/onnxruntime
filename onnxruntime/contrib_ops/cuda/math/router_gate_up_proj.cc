@@ -6,6 +6,7 @@
 #include <type_traits>
 
 #include "contrib_ops/cuda/math/router_gate_up_proj_impl.h"
+#include "contrib_ops/cuda/quantization/q8_prefill_weight_range.h"
 #include "contrib_ops/cuda/moe/decode_l2_prefetch.h"
 #include "core/providers/cuda/cuda_common.h"
 
@@ -108,6 +109,10 @@ Status RouterGateUpProj<T>::PrePack(const Tensor& tensor, int input_idx, Allocat
   ORT_RETURN_IF_ERROR(PackRouterGateUpShexpQ8(
       cudaStreamLegacy, is_bf16, d_src, k, n, router_size_, dst_router, dst_q8, dst_scale));
   CUDA_RETURN_IF_ERROR(cudaStreamSynchronize(cudaStreamLegacy));
+  if (enable_shexp_w8a8_prefill_ && GetDeviceProp().major >= 12) {
+    ORT_RETURN_IF_ERROR(CheckQ8PrefillWeightRange(dst_scale, static_cast<size_t>(k / 32),
+                                                  static_cast<size_t>(rest), enable_shexp_w8a8_prefill_));
+  }
 
   packed_buf_ = std::move(buf);
   w_router_ = dst_router;

@@ -37,10 +37,11 @@ output for the fused up kernel, which is eligible starting at 64 rows.
 On SM 12.0+ with at least 256 rows, `ep.cuda.hyper_connection_hc8_w8a8_down_prefill=1`
 allows that fused prefill path to also quantize the normalized stream activations
 and requantize the down weights with per-column scales. This trades accuracy for
-speed: the quantized streams feed the direct pre-output and inject-gate calculations
-as well as the down projection. Large values can erase smaller values sharing a
-scale. The additional W8A8 path is off by default. This session option accepts
-`0` or `1` and overrides `ORT_HC8_W8A8_DOWN_PREFILL`.
+speed in the down projection. The pre-output mix and inject-gate calculation
+still use the rounded 16-bit streams. Nonfinite normalized rows use the original
+grouped weights; weights with widely differing group scales keep the grouped
+path for the entire projection. The additional W8A8 path is off by default.
+This session option accepts `0` or `1` and overrides `ORT_HC8_W8A8_DOWN_PREFILL`.
 
 ## Environment variables
 

@@ -106,6 +106,6 @@ template <typename T>
 Status LaunchHyperConnectionLowRankMixFusedHc8W8A8(cublasHandle_t cublas, cudaStream_t stream,
                                                    const HyperConnectionLowRankMixConfig& config,
                                                    const HyperConnectionLowRankMixTensors<T>& tensors,
-                                                   T* hn, uint8_t* scratch);
+                                                   uint8_t* scratch);
 
 }  // namespace onnxruntime::contrib::cuda
