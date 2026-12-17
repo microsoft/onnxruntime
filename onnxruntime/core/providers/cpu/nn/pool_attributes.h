@@ -175,6 +175,10 @@ struct PoolAttributes {
       // TODO: Per the ONNX spec, auto_pad and explicit pads are mutually exclusive. ORT currently
       // accepts both and overwrites any explicit pads below when auto_pad is set, rather than
       // rejecting the model, to preserve backward compatibility with existing models.
+      //
+      // SAME_* pads against the dilated kernel extent: per the ONNX spec,
+      // pad_shape = (output_shape - 1) * stride + ((kernel - 1) * dilation + 1) - input_shape.
+      const int64_t dilated_kernel = static_cast<int64_t>(SafeInt<int64_t>(dilation) * (kernel - 1) + 1);
       switch (auto_pad) {
         case AutoPadType::VALID:
           *pad_head = 0;
@@ -183,7 +187,7 @@ struct PoolAttributes {
           break;
         case AutoPadType::SAME_LOWER: {
           int64_t legacy_target_size = (in_size + stride - 1) / stride;
-          int64_t pad_needed = (legacy_target_size - 1) * stride + kernel - in_size;
+          int64_t pad_needed = (legacy_target_size - 1) * stride + dilated_kernel - in_size;
           *pad_head = (pad_needed + 1) / 2;
           *pad_tail = pad_needed - *pad_head;
           *out_size = ComputeOutputSize(in_size, stride, kernel, *pad_head, *pad_tail, dilation);
@@ -191,7 +195,7 @@ struct PoolAttributes {
         }
         case AutoPadType::SAME_UPPER: {
           int64_t legacy_target_size = (in_size + stride - 1) / stride;
-          int64_t pad_needed = (legacy_target_size - 1) * stride + kernel - in_size;
+          int64_t pad_needed = (legacy_target_size - 1) * stride + dilated_kernel - in_size;
           *pad_head = pad_needed / 2;
           *pad_tail = pad_needed - *pad_head;
           *out_size = ComputeOutputSize(in_size, stride, kernel, *pad_head, *pad_tail, dilation);

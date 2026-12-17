@@ -886,6 +886,96 @@ TEST(PoolTest, MaxPool_10_DilationPadding_3d) {
            {kTensorrtExecutionProvider});
 }
 
+// With auto_pad=SAME_UPPER/SAME_LOWER the total padding is
+// (ceil(in / stride) - 1) * stride + dilation * (kernel - 1) + 1 - in, and the output size is ceil(in / stride).
+TEST(PoolTest, MaxPool_10_Dilation_SameUpper_1d) {
+  OpTester test("MaxPool", 10);
+
+  test.AddAttribute("auto_pad", "SAME_UPPER");
+  test.AddAttribute("strides", std::vector<int64_t>{2});
+  test.AddAttribute("kernel_shape", std::vector<int64_t>{2});
+  test.AddAttribute("dilations", std::vector<int64_t>{3});
+
+  // total padding is 3, split as {1, 2}
+  std::vector<float> x_vals = {3, 1, 4, 1, 5, 9, 2};
+  std::vector<int64_t> x_dims = {1, 1, 7};
+  std::vector<int64_t> expected_dims = {1, 1, 4};
+  std::vector<float> expected_vals = {4, 5, 2, 9};
+
+  test.AddInput<float>("X", x_dims, x_vals);
+  test.AddOutput<float>("Y", expected_dims, expected_vals);
+  // TODO: Re-enable DML when fixed #41968513
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider, kDmlExecutionProvider});
+}
+
+TEST(PoolTest, MaxPool_10_Dilation_SameLower_1d) {
+  OpTester test("MaxPool", 10);
+
+  test.AddAttribute("auto_pad", "SAME_LOWER");
+  test.AddAttribute("strides", std::vector<int64_t>{2});
+  test.AddAttribute("kernel_shape", std::vector<int64_t>{2});
+  test.AddAttribute("dilations", std::vector<int64_t>{3});
+
+  // total padding is 3, split as {2, 1}
+  std::vector<float> x_vals = {3, 1, 4, 1, 5, 9, 2};
+  std::vector<int64_t> x_dims = {1, 1, 7};
+  std::vector<int64_t> expected_dims = {1, 1, 4};
+  std::vector<float> expected_vals = {1, 3, 9, 5};
+
+  test.AddInput<float>("X", x_dims, x_vals);
+  test.AddOutput<float>("Y", expected_dims, expected_vals);
+  // TODO: Re-enable DML when fixed #41968513
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider, kDmlExecutionProvider});
+}
+
+TEST(PoolTest, MaxPool_10_Dilation_SameUpper_2d) {
+  OpTester test("MaxPool", 10);
+
+  test.AddAttribute("auto_pad", "SAME_UPPER");
+  test.AddAttribute("strides", std::vector<int64_t>{1, 2});
+  test.AddAttribute("kernel_shape", std::vector<int64_t>{2, 2});
+  test.AddAttribute("dilations", std::vector<int64_t>{3, 2});
+
+  // total padding is 3 along H, split as {1, 2}, and 2 along W, split as {1, 1}
+  std::vector<float> x_vals = {
+      3, 1, 4, 1, 5,
+      9, 2, 6, 5, 3,
+      5, 8, 9, 7, 9,
+      3, 2, 3, 8, 4};
+  std::vector<int64_t> x_dims = {1, 1, 4, 5};
+  std::vector<int64_t> expected_dims = {1, 1, 4, 3};
+  std::vector<float> expected_vals = {
+      8, 8, 7,
+      2, 8, 8,
+      2, 5, 5,
+      8, 8, 7};
+
+  test.AddInput<float>("X", x_dims, x_vals);
+  test.AddOutput<float>("Y", expected_dims, expected_vals);
+  // TODO: Re-enable DML when fixed #41968513
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider, kDmlExecutionProvider});
+}
+
+// The dilated kernel (5) is larger than the input (1): the padding makes up the difference.
+TEST(PoolTest, MaxPool_10_Dilation_SameUpper_DilatedKernelLargerThanInput) {
+  OpTester test("MaxPool", 10);
+
+  test.AddAttribute("auto_pad", "SAME_UPPER");
+  test.AddAttribute("strides", std::vector<int64_t>{1});
+  test.AddAttribute("kernel_shape", std::vector<int64_t>{3});
+  test.AddAttribute("dilations", std::vector<int64_t>{2});
+
+  std::vector<float> x_vals = {7};
+  std::vector<int64_t> x_dims = {1, 1, 1};
+  std::vector<int64_t> expected_dims = {1, 1, 1};
+  std::vector<float> expected_vals = {7};
+
+  test.AddInput<float>("X", x_dims, x_vals);
+  test.AddOutput<float>("Y", expected_dims, expected_vals);
+  // TODO: Re-enable DML when fixed #41968513
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider, kDmlExecutionProvider});
+}
+
 TYPED_TEST(PoolTest, GlobalMaxPool) {
   OpTester test("GlobalMaxPool");
 
@@ -1307,6 +1397,49 @@ TEST(PoolTest, AveragePool_19_dilation_2d) {
   std::vector<int64_t> x_dims = {1, 1, 4, 4};
   std::vector<int64_t> expected_dims = {1, 1, 2, 2};
   std::vector<float> expected_vals = {5.5f, 7.5f, 9.5f, 11.5f};
+
+  test.AddInput<float>("X", x_dims, x_vals);
+  test.AddOutput<float>("Y", expected_dims, expected_vals);
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "",
+           {kCudaExecutionProvider, kCudaNHWCExecutionProvider,
+            kTensorrtExecutionProvider, kOpenVINOExecutionProvider});
+}
+
+TEST(PoolTest, AveragePool_19_Dilation_SameUpper_1d) {
+  OpTester test("AveragePool", 19);
+
+  test.AddAttribute("auto_pad", "SAME_UPPER");
+  test.AddAttribute("strides", std::vector<int64_t>{2});
+  test.AddAttribute("kernel_shape", std::vector<int64_t>{2});
+  test.AddAttribute("dilations", std::vector<int64_t>{3});
+
+  // total padding is 3, split as {1, 2}
+  std::vector<float> x_vals = {3, 1, 4, 1, 5, 9, 2};
+  std::vector<int64_t> x_dims = {1, 1, 7};
+  std::vector<int64_t> expected_dims = {1, 1, 4};
+  std::vector<float> expected_vals = {4, 3, 1.5f, 9};
+
+  test.AddInput<float>("X", x_dims, x_vals);
+  test.AddOutput<float>("Y", expected_dims, expected_vals);
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "",
+           {kCudaExecutionProvider, kCudaNHWCExecutionProvider,
+            kTensorrtExecutionProvider, kOpenVINOExecutionProvider});
+}
+
+TEST(PoolTest, AveragePool_19_Dilation_SameUpper_CountIncludePad_1d) {
+  OpTester test("AveragePool", 19);
+
+  test.AddAttribute("auto_pad", "SAME_UPPER");
+  test.AddAttribute("strides", std::vector<int64_t>{2});
+  test.AddAttribute("kernel_shape", std::vector<int64_t>{2});
+  test.AddAttribute("dilations", std::vector<int64_t>{3});
+  test.AddAttribute("count_include_pad", (int64_t)1);
+
+  // total padding is 3, split as {1, 2}
+  std::vector<float> x_vals = {3, 1, 4, 1, 5, 9, 2};
+  std::vector<int64_t> x_dims = {1, 1, 7};
+  std::vector<int64_t> expected_dims = {1, 1, 4};
+  std::vector<float> expected_vals = {2, 3, 1.5f, 4.5f};
 
   test.AddInput<float>("X", x_dims, x_vals);
   test.AddOutput<float>("Y", expected_dims, expected_vals);
