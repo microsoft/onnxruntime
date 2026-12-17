@@ -194,6 +194,9 @@ class CutlassFpAIntBGemmRunner : public virtual CutlassFpAIntBGemmRunnerInterfac
 
   void setUseSm90Native(bool use) override { use_sm90_native_ = use; }
 
+  // The SM whose kernels dispatch_to_arch runs.
+  int getArch() const { return sm_; }
+
  private:
   template <typename EpilogueTag>
   void dispatch_to_arch(ActivationType const* A, WeightType const* B, ScaleZeroType const* weight_scales,
