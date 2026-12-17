@@ -94,6 +94,19 @@ def reference(x, weight, dtype, router=ROUTER):
     return rd(y[:, :router]), act
 
 
+def q8_packs_weights(model, x):
+    """Whether PrePack packs W: a provider with a pre-SM90 kernel image leaves it unpacked and falls back cleanly."""
+
+    def short_act(q8):
+        so = ort.SessionOptions()
+        so.log_severity_level = 3
+        so.add_session_config_entry(Q8_OPTION, q8)
+        session = ort.InferenceSession(model, so, providers=["CUDAExecutionProvider"])
+        return session.run(["act"], {"x": x})[0]
+
+    return not np.array_equal(short_act("1"), short_act("0"), equal_nan=True)
+
+
 @unittest.skipIf(not has_fused_kernel_device(), reason="the shared-expert Q8 packing needs CUDA sm_90+ and torch")
 class TestRouterGateUpProjShexpQ8(unittest.TestCase):
     def test_q8_packed_weight(self):
@@ -161,11 +174,7 @@ class TestRouterGateUpProjShexpQ8(unittest.TestCase):
             session = ort.InferenceSession(model, so, providers=["CUDAExecutionProvider"])
             rtol, atol = TOLERANCES[io_elem]
             x = torch.randn(300, K, generator=g).to(dtype).float()
-            unpacked_so = ort.SessionOptions()
-            unpacked_so.add_session_config_entry(Q8_OPTION, "0")
-            unpacked = ort.InferenceSession(model, unpacked_so, providers=["CUDAExecutionProvider"])
-            short_feeds = {"x": x[:16].numpy()}
-            if np.array_equal(exact_session.run(["act"], short_feeds)[0], unpacked.run(["act"], short_feeds)[0]):
+            if not q8_packs_weights(model, x[:16].numpy()):
                 self.skipTest("CUDA provider image does not pack shared-expert Q8 weights")
             router, act = session.run(None, {"x": x.numpy()})
             exp_router, exp_act = reference(x, weight, dtype)
@@ -185,8 +194,9 @@ class TestRouterGateUpProjShexpQ8(unittest.TestCase):
             repeated[-2, 3] = float("nan")
             repeated[-1, 7] = float("inf")
             long_router, long_act = session.run(None, {"x": repeated.numpy()})
-            # The 51-row tail exercises both GEMM destinations and the exceptional row offsets.
-            np.testing.assert_allclose(long_router[:-2], np.tile(router, (7, 1))[:-3], rtol=rtol, atol=atol)
+            # The 51-row tail exercises both GEMM destinations and the exceptional row offsets. The router logits
+            # are checked against the reference: another row count may change the GEMM's accumulation order.
+            np.testing.assert_allclose(long_router[:-2], np.tile(exp_router.numpy(), (7, 1))[:-3], rtol=rtol, atol=atol)
             np.testing.assert_allclose(long_act[:-2], np.tile(act, (7, 1))[:-3], rtol=rtol, atol=atol)
             _, exact = exact_session.run(None, {"x": repeated[-16:].numpy()})
             self.assertTrue(np.isnan(exact[-2]).all())
@@ -237,6 +247,8 @@ class TestRouterGateUpProjShexpQ8(unittest.TestCase):
         weight[:, ROUTER:] = 2.0**30
         model = build_model(TensorProto.BFLOAT16, weight, torch.bfloat16)
         feeds = {"x": np.ones((256, K), dtype=np.float32)}
+        if not q8_packs_weights(model, feeds["x"][:16]):
+            self.skipTest("CUDA provider image does not pack shared-expert Q8 weights")
         for w8a8 in ("0", "1"):
             with self.subTest(w8a8=w8a8):
                 so = ort.SessionOptions()

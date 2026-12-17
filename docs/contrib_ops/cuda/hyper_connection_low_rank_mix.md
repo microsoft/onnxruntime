@@ -41,6 +41,8 @@ speed in the down projection. The pre-output mix and inject-gate calculation
 still use the rounded 16-bit streams. Nonfinite normalized rows use the original
 grouped weights; weights with widely differing group scales keep the grouped
 path for the entire projection. The additional W8A8 path is off by default.
+It processes rows in chunks of 4,096 and reuses one chunk-sized scratch
+allocation, so its scratch does not grow with prompt length.
 This session option accepts `0` or `1` and overrides `ORT_HC8_W8A8_DOWN_PREFILL`.
 
 ## Environment variables

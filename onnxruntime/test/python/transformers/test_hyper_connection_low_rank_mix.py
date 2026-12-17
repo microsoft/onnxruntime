@@ -17,6 +17,7 @@ BF16 cases require a confirmed compute capability of 8.0+; FP32/FP16 cases remai
 # Tensor dimensions keep the upper-case names the schema doc gives them.
 # ruff: noqa: N806
 
+import functools
 import os
 import unittest
 from unittest import mock
@@ -76,6 +77,27 @@ def hc8_session(model, fused_up, w8a8_down, *, deterministic=False):
     if w8a8_down is not None:
         so.add_session_config_entry(HC8_W8A8_OPTION, w8a8_down)
     return ort.InferenceSession(model, so, providers=["CUDAExecutionProvider"])
+
+
+@functools.cache
+def hc8_fused_up_dispatches():
+    """Whether the fused hc8 up kernel (and so the W8A8 down path built on it) runs in the loaded CUDA provider.
+
+    Besides compute capability 8.0+, the provider must carry an SM80+ kernel image: a device running pre-SM80 PTX
+    keeps the cuBLAS path. An outlier channel makes the INT8 up activations differ visibly from that path.
+    """
+    if not (has_cuda() and torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8):
+        return False
+    C, H, R = 4, 2048, 256
+    inputs = make_inputs(torch.float16, 64, C, H, R, False, seed=7)
+    weights = {k: inputs[k] for k in ("norm_scale", "down_weight", "up_weight", "inject_weight")}
+    streams = inputs["streams"].numpy()
+    streams[:, 3] = 32.0
+    model = build_model(TP.FLOAT16, C, H, R, False, ATTRS, weights=weights).SerializeToString()
+    feeds = {"streams": streams}
+    cublas = hc8_session(model, "0", "0").run(["pre_output"], feeds)[0]
+    fused = hc8_session(model, "1", "0").run(["pre_output"], feeds)[0]
+    return not np.array_equal(fused, cublas)
 
 
 def make_initializer(name, io_elem, tensor):
@@ -604,7 +626,11 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
                         np.testing.assert_allclose(pre, exp_pre.numpy(), rtol=5e-2, atol=3e-2)
                         np.testing.assert_allclose(gate, exp_gate.numpy(), rtol=rtol, atol=atol)
                         np.testing.assert_allclose(streams_out, exp_streams.numpy(), rtol=rtol, atol=atol)
-                        if rows == 65:
+                        if not hc8_fused_up_dispatches():
+                            # Older devices and pre-SM80 kernel images fall back to the cuBLAS path.
+                            for actual, expected in zip((pre, gate, streams_out), default, strict=True):
+                                np.testing.assert_array_equal(actual, expected)
+                        elif rows == 65:
                             self.assertFalse(np.array_equal(pre, default[0]), "fused up did not dispatch")
                             for actual, expected in zip(
                                 sessions["1"].run(None, feeds), (pre, gate, streams_out), strict=True
@@ -698,7 +724,10 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
                         feeds = {k: v.numpy() for k, v in inputs.items() if k not in weight_names}
                         expected = fallback.run(None, feeds)
                         actual = w8a8.run(None, feeds)
-                        self.assertFalse(np.array_equal(actual[0], expected[0]))
+                        if hc8_fused_up_dispatches():
+                            self.assertFalse(np.array_equal(actual[0], expected[0]), "W8A8 down did not dispatch")
+                        else:
+                            np.testing.assert_array_equal(actual[0], expected[0])
                         np.testing.assert_allclose(actual[0], expected[0], rtol=5e-2, atol=3e-2)
                         np.testing.assert_allclose(actual[1], expected[1], rtol=2e-2, atol=1e-2)
                         np.testing.assert_array_equal(actual[2], expected[2])
@@ -706,6 +735,28 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
                             np.testing.assert_array_equal(result, first)
         with self.assertRaisesRegex(Exception, HC8_W8A8_OPTION):
             hc8_session(model, "1", "yes")
+
+    def test_hc8_w8a8_down_prefill_row_chunks(self):
+        """Rows beyond one 4096-row scratch chunk give the same per-row results as separate shorter runs."""
+        if not has_w8a8_support():
+            self.skipTest("W8A8 down prefill needs CUDA SM120+")
+        C, H, R = 4, 2560, 256
+        rows = 4096 + 257
+        weight_names = ("norm_scale", "down_weight", "up_weight", "inject_weight")
+        inputs = make_inputs(torch.float16, rows, C, H, R, True, seed=31)
+        weights = {k: inputs[k] for k in weight_names}
+        model = build_model(TP.FLOAT16, C, H, R, True, ATTRS, weights=weights).SerializeToString()
+        session = hc8_session(model, "1", "1", deterministic=True)
+        feeds = {k: v.numpy() for k, v in inputs.items() if k not in weight_names}
+        full = session.run(None, feeds)
+        for start, stop in ((0, 4096), (4096, rows)):
+            part = session.run(None, {k: v[start:stop] for k, v in feeds.items()})
+            for actual, expected in zip(full, part, strict=True):
+                np.testing.assert_array_equal(actual[start:stop], expected)
+        fallback = hc8_session(model, "1", "0", deterministic=True).run(None, feeds)
+        np.testing.assert_allclose(full[0], fallback[0], rtol=5e-2, atol=3e-2)
+        np.testing.assert_allclose(full[1], fallback[1], rtol=2e-2, atol=1e-2)
+        np.testing.assert_array_equal(full[2], fallback[2])
 
     def test_hc8_w8a8_normalized_outlier(self):
         if not has_w8a8_support():
@@ -729,7 +780,8 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
         feeds = {"streams": streams}
         expected = hc8_session(model, "1", "0").run(None, feeds)
         actual = hc8_session(model, "1", "1").run(None, feeds)
-        self.assertFalse(np.array_equal(actual[0][:-1], expected[0][:-1]), "W8A8 down did not dispatch")
+        if hc8_fused_up_dispatches():
+            self.assertFalse(np.array_equal(actual[0][:-1], expected[0][:-1]), "W8A8 down did not dispatch")
         np.testing.assert_allclose(actual[0][:-1, 1:], expected[0][:-1, 1:], rtol=0.05, atol=0.03)
         np.testing.assert_array_equal(actual[1], expected[1])
         self.assertTrue(np.isposinf(expected[0][-1, 0]))
