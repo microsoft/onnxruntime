@@ -1600,7 +1600,9 @@ def parity_check_gqa_prompt(
     rtol,
     atol,
     std=0.2,
+    valid_lengths=None,
 ):
+    """`valid_lengths` right-pads the batch entries. Only their valid rows are compared, so it needs causal=True."""
     config.causal = causal
     torch.manual_seed(0)
     q = (
@@ -1775,6 +1777,8 @@ def parity_check_gqa_prompt(
         new_k_ort, new_v_ort = None, None
 
     ort_seqlens = cache_seqlens - 1
+    if valid_lengths is not None:
+        ort_seqlens = torch.tensor(valid_lengths, device=device, dtype=torch.int32) - 1
     out, present_k, present_v = gqa_prompt_func(
         q=q_ort,
         k=k,
@@ -1822,6 +1826,11 @@ def parity_check_gqa_prompt(
     if not config.share_buffer:
         k_cache_ref_np = k_cache_ref_np[:, :, : config.kv_sequence_length, :]
         v_cache_ref_np = v_cache_ref_np[:, :, : config.kv_sequence_length, :]
+
+    for b, length in enumerate(valid_lengths or []):
+        for cache in (present_k_np, present_v_np, k_cache_ref_np, v_cache_ref_np):
+            cache[b, :, length:] = 0
+        out_np[b, length:] = out_ref_np[b, length:] = 0
 
     if config.k_quant_type == "NONE":
         numpy.testing.assert_allclose(present_k_np, k_cache_ref_np, rtol=rtol, atol=atol)
@@ -3498,6 +3507,53 @@ class TestGQAAttentionBias(unittest.TestCase):
                         rtol=rtol["fp16"],
                         atol=atol["fp16"],
                     )
+
+    @parameterized.expand(
+        [
+            (f"{name}_{precision}_s{length}", options, valid_lengths, precision, length)
+            for name, options, valid_lengths in (
+                ("plain", {}, None),
+                ("window", {"local_window_size": 16}, None),
+                ("softcap", {"softcap": 1.0}, None),
+                ("right_padded", {}, (70, 33)),
+            )
+            for precision in ("fp16", "bf16")
+            for length in (127, 128)  # the bias is copied, the bias is read in place
+        ]
+    )
+    def test_gqa_prompt_attention_bias_options(self, name, options, valid_lengths, precision, length):
+        is_bf16 = precision == "bf16"
+        if is_bf16 and not torch.cuda.is_bf16_supported():
+            self.skipTest("bfloat16 not supported on this device")
+        config = GQAConfig(
+            batch_size=2,
+            q_sequence_length=length,
+            kv_sequence_length=length,
+            buffer_sequence_length=length + 8,
+            num_heads=6,
+            kv_num_heads=3,
+            head_size=128,
+            kv_cache_type="bfloat16" if is_bf16 else "float16",
+            has_attention_bias=True,
+            attention_bias_per_head=True,
+            **options,
+        )
+        kernel = get_sdpa_kernel_from_debug_info(
+            lambda: parity_check_gqa_prompt(
+                config=config,
+                ep="CUDAExecutionProvider",
+                device="cuda",
+                torch_type=torch.bfloat16 if is_bf16 else torch.float16,
+                ort_type=TensorProto.BFLOAT16 if is_bf16 else TensorProto.FLOAT16,
+                causal=True,
+                rtol=rtol[precision],
+                atol=atol[precision],
+                std=1.0,  # makes the scores large enough for softcap to change the output
+                valid_lengths=valid_lengths,
+            )
+        )
+        if has_sdpa_kernel("EFFICIENT_ATTENTION"):
+            self.assertEqual(kernel, "EFFICIENT_ATTENTION")
 
     def test_windowed_cache_attention_bias_is_rejected(self):
         config = GQAConfig(

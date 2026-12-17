@@ -211,6 +211,12 @@ inline bool IsGQAMemoryEfficientEligible(const GroupQueryAttentionParameters& pa
         parameters.sequence_length < parameters.total_sequence_length) {
       return false;
     }
+
+    // The K/V expansion grows with the number of heads per group. For large heads, which also use a slower
+    // MEA kernel, it can cost more than MEA saves.
+    if (parameters.head_size > 128 && parameters.num_heads >= 8 * parameters.kv_num_heads) {
+      return false;
+    }
   }
 
   // CUTLASS supports zero-logit smooth softmax, not an arbitrary per-head sink.

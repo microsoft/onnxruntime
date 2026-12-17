@@ -366,6 +366,25 @@ TYPED_TEST(GroupQueryAttentionFp16Bf16EligibilityTest, MemoryEfficientChecksBias
   }
 }
 
+TYPED_TEST(GroupQueryAttentionFp16Bf16EligibilityTest, MemoryEfficientRejectsBiasWithLargeGroupsAndHeads) {
+  contrib::GroupQueryAttentionParameters parameters{};
+  parameters.num_heads = 8;
+  parameters.sequence_length = 64;
+  parameters.total_sequence_length = 64;
+  for (int kv_num_heads : {1, 2}) {
+    for (int head_size : {128, 256}) {
+      for (bool has_attention_bias : {false, true}) {
+        SCOPED_TRACE(testing::Message() << kv_num_heads << " " << head_size << " " << has_attention_bias);
+        parameters.kv_num_heads = kv_num_heads;
+        parameters.head_size = head_size;
+        EXPECT_EQ(contrib::cuda::IsGQAMemoryEfficientEligible<TypeParam>(
+                      parameters, 80, false, false, has_attention_bias, false),
+                  !has_attention_bias || kv_num_heads == 2 || head_size == 128);
+      }
+    }
+  }
+}
+
 TYPED_TEST(GroupQueryAttentionFp16Bf16EligibilityTest, MemoryEfficientChecksEachGate) {
   constexpr bool is_half = std::is_same_v<TypeParam, MLFloat16>;
   const struct {
