@@ -84,7 +84,7 @@ int main(int argc, char** argv) {
                     for use_shm, is_nvidia in ((True, True), (True, False), (False, True)):
                         for max_k_step in (16, 32):
                             expand = is_nvidia and use_shm and head_size // 4 <= 32
-                            for defer_norm in ((False, True) if expand else (False,)):
+                            for defer_norm in (False, True) if expand else (False,):
                                 with self.subTest(
                                     mode=mode,
                                     head_size=head_size,
