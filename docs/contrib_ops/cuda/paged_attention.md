@@ -132,7 +132,8 @@ are rejected).
   When rollback truncates a sub-block with a nonzero packed mean, all retained rows must still be in the BF16
   window. Otherwise the packed mean can depend on the discarded suffix: the invocation leaves the cache unchanged
   and emits NaNs via the device validation path. Aligned rollbacks and rollbacks into zero-mean per-token
-  sub-blocks do not require a window.
+  sub-blocks do not require a window. An accepted rollback that leaves the sub-block partial re-encodes
+  its live rows with zero mean, so later continuations do not depend on retaining the BF16 window.
 
 > **Compatibility decision.** `PagedAttention` is already serialized as `com.microsoft::PagedAttention`
 > opset 1. [§4](#4-schema-the-compatible-contract) is the single normative contract for that opset and

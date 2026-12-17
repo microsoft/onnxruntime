@@ -3924,6 +3924,14 @@ TEST_P(PagedAttentionCptcTest, PresetsMatchReference) {
       ASSERT_STATUS_OK(run_step(kTotalSeq - 1, 1, v_f32, out));
       ASSERT_EQ(out.size(), packed_out.size());
       for (size_t i = 0; i < out.size(); ++i) EXPECT_EQ(out[i].val, packed_out[i].val) << i;
+
+      // Roll back into a sealed sink sub-block and leave it partial. The retaining session owns the BF16
+      // prefix, but an ordinary continuation must also work in a session that only has the packed cache.
+      ASSERT_STATUS_OK(run_step(0, kPreSeq, v_f32, out));
+      ASSERT_STATUS_OK(run_step(1, 1, v_f32, out));
+      for (BFloat16 value : out) ASSERT_TRUE(std::isfinite(value.ToFloat()));
+      ASSERT_STATUS_OK(run_step(2, 1, v_f32, packed_out, &packed_only));
+      for (BFloat16 value : packed_out) ASSERT_TRUE(std::isfinite(value.ToFloat()));
     }
 
     if (kHeadDim == 32) {

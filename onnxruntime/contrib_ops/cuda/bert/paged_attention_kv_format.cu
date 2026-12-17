@@ -920,6 +920,7 @@ constexpr size_t PagedCptcSealSmemBytes() {
 // - Full sub-blocks inside `src`: reads directly from `src` (collision-free for any prefill length!) and populates
 //   tagged Sink/Ring if in Sink or last 256 tokens.
 // - Boundary sub-blocks started in an earlier call: reads all 16 rotated BF16 rows from the tagged Sink/Ring entry.
+// - An incomplete sub-block truncated by rollback: writes zero-mean packed rows from the live window.
 template <typename T, int HeadDim, int kBits, int kWarps>
 __global__ void __launch_bounds__(32 * kWarps, 1) PagedCptcSealSubBlocksKernel(
     const T* __restrict__ src,
@@ -966,13 +967,17 @@ __global__ void __launch_bounds__(32 * kWarps, 1) PagedCptcSealSubBlocksKernel(
   if (seq_valid != nullptr && seq_valid[b] == 0) return;
   const int past_len = past_seqlens[b];
   const int q_len = cu_q[b + 1] - cu_q[b];
-  const int64_t q_offset = (block - row_start(b)) * 16 + 15 - (past_len & 15);
+  const int64_t row_block = block - row_start(b);
+  const int64_t full_end = row_block * 16 + 15 - (past_len & 15);
+  const bool repair_partial = row_block == 0 && (past_len & 15) != 0 && q_len <= full_end;
+  const int64_t q_offset = repair_partial ? static_cast<int64_t>(q_len) - 1 : full_end;
   if (q_offset < 0 || q_offset >= q_len || cu_q[b] + q_offset >= token_count) return;
   const int token_end = cu_q[b] + static_cast<int>(q_offset);
   const int new_len = past_len + q_len;
   const int pos_end = past_len + static_cast<int>(q_offset);
 
-  const int pos_base = pos_end - 15;
+  const int pos_base = pos_end & ~15;
+  const int rows = pos_end - pos_base + 1;
   const int slot_end = KvResolveWriteSlot(token_end, slot_mapping, block_table, past_seqlens, cu_q, seq_valid,
                                           batch_size, max_blocks_per_seq, block_size);
   if (slot_end < 0) return;
@@ -985,6 +990,10 @@ __global__ void __launch_bounds__(32 * kWarps, 1) PagedCptcSealSubBlocksKernel(
   const int sub_blk = slot_in_block_end >> 4;
   const int base_slot_in_block = sub_blk * 16;
   const int base_global_slot = block_id * block_size + base_slot_in_block;
+  const int64_t row_stride = static_cast<int64_t>(kv_num_heads) * side_extent;
+  uint8_t* side0 =
+      reinterpret_cast<uint8_t*>(side_dev) + (static_cast<int64_t>(base_global_slot) * kv_num_heads + kv_head) * side_extent;
+  if (repair_partial && !(PagedCptcMeanBits(side0, row_stride, HeadDim) & 0x7FFFu)) return;
 
   const bool from_src = pos_base >= past_len;
   const bool is_sink = pos_base < win.sink_tokens;
@@ -1039,12 +1048,14 @@ __global__ void __launch_bounds__(32 * kWarps, 1) PagedCptcSealSubBlocksKernel(
     const int idx = PagedCptcPoolSlot(win, is_sink, block_id, sub_blk);
     const uint64_t* tags = is_sink ? win.sink_tags : win.ring_tags;
     const uint32_t* masks = is_sink ? win.sink_valid_mask : win.ring_valid_mask;
-    if (tags[idx] != full_tag || (masks[idx] & kCptcValidRows) != kCptcValidRows) {
-      return;  // Window entry was evicted before completion; Pass 2 fallback CPTC rows remain valid.
+    const uint32_t needed = (1u << rows) - 1u;
+    if (tags[idx] != full_tag || (masks[idx] & needed) != needed) {
+      if (repair_partial && tid == 0 && err_flag != nullptr) atomicExch(err_flag, kCptcUnsupportedRollback);
+      return;
     }
     const __nv_bfloat16* wbuf = reinterpret_cast<const __nv_bfloat16*>(
         is_sink ? (is_val ? win.sink_v : win.sink_k) : (is_val ? win.ring_v : win.ring_k));
-    for (int i = tid; i < 16 * HeadDim; i += kThreads) {
+    for (int i = tid; i < rows * HeadDim; i += kThreads) {
       const int t = i / HeadDim;
       const int d = i - t * HeadDim;
       sBlock[i] = wbuf[((((static_cast<int64_t>(idx) * 16 + t) * kv_num_heads) + kv_head) * HeadDim) + d];
@@ -1052,18 +1063,21 @@ __global__ void __launch_bounds__(32 * kWarps, 1) PagedCptcSealSubBlocksKernel(
   }
   __syncthreads();
 
-  // Compute exact FP32 per-channel 16-token block mean & quantize to INT4 offset-binary.
+  // A partial repair drops the old mean so the packed prefix does not depend on discarded rows.
   float local_max = 0.0f;
   for (int d = tid; d < HeadDim; d += kThreads) {
-    float s0 = __bfloat162float(sBlock[0 * HeadDim + d]) + __bfloat162float(sBlock[1 * HeadDim + d]);
-    float s1 = __bfloat162float(sBlock[2 * HeadDim + d]) + __bfloat162float(sBlock[3 * HeadDim + d]);
-    float s2 = __bfloat162float(sBlock[4 * HeadDim + d]) + __bfloat162float(sBlock[5 * HeadDim + d]);
-    float s3 = __bfloat162float(sBlock[6 * HeadDim + d]) + __bfloat162float(sBlock[7 * HeadDim + d]);
-    float s4 = __bfloat162float(sBlock[8 * HeadDim + d]) + __bfloat162float(sBlock[9 * HeadDim + d]);
-    float s5 = __bfloat162float(sBlock[10 * HeadDim + d]) + __bfloat162float(sBlock[11 * HeadDim + d]);
-    float s6 = __bfloat162float(sBlock[12 * HeadDim + d]) + __bfloat162float(sBlock[13 * HeadDim + d]);
-    float s7 = __bfloat162float(sBlock[14 * HeadDim + d]) + __bfloat162float(sBlock[15 * HeadDim + d]);
-    const float mu = (((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7))) * (1.0f / 16.0f);
+    float mu = 0.0f;
+    if (!repair_partial) {
+      const float s0 = __bfloat162float(sBlock[0 * HeadDim + d]) + __bfloat162float(sBlock[1 * HeadDim + d]);
+      const float s1 = __bfloat162float(sBlock[2 * HeadDim + d]) + __bfloat162float(sBlock[3 * HeadDim + d]);
+      const float s2 = __bfloat162float(sBlock[4 * HeadDim + d]) + __bfloat162float(sBlock[5 * HeadDim + d]);
+      const float s3 = __bfloat162float(sBlock[6 * HeadDim + d]) + __bfloat162float(sBlock[7 * HeadDim + d]);
+      const float s4 = __bfloat162float(sBlock[8 * HeadDim + d]) + __bfloat162float(sBlock[9 * HeadDim + d]);
+      const float s5 = __bfloat162float(sBlock[10 * HeadDim + d]) + __bfloat162float(sBlock[11 * HeadDim + d]);
+      const float s6 = __bfloat162float(sBlock[12 * HeadDim + d]) + __bfloat162float(sBlock[13 * HeadDim + d]);
+      const float s7 = __bfloat162float(sBlock[14 * HeadDim + d]) + __bfloat162float(sBlock[15 * HeadDim + d]);
+      mu = (((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7))) * (1.0f / 16.0f);
+    }
     sMuHat[d] = mu;
     local_max = fmaxf(local_max, fabsf(mu));
   }
@@ -1077,9 +1091,6 @@ __global__ void __launch_bounds__(32 * kWarps, 1) PagedCptcSealSubBlocksKernel(
   const float m_rep = __half2float(m_h);
   const float inv_m = m_rep > 0.0f ? (1.0f / m_rep) : 0.0f;
 
-  const int64_t row_stride = static_cast<int64_t>(kv_num_heads) * side_extent;
-  uint8_t* side0 =
-      reinterpret_cast<uint8_t*>(side_dev) + (static_cast<int64_t>(base_global_slot) * kv_num_heads + kv_head) * side_extent;
   constexpr int kUBytesPerSlot = HeadDim >> 5;
   for (int b_idx = tid; b_idx < HeadDim / 2; b_idx += kThreads) {
     const float mu0 = sMuHat[2 * b_idx];
@@ -1096,12 +1107,12 @@ __global__ void __launch_bounds__(32 * kWarps, 1) PagedCptcSealSubBlocksKernel(
   if (tid == 0) {
     if constexpr (HeadDim >= 64) {
       *reinterpret_cast<__half*>(side0 + 2 + kUBytesPerSlot) = m_h;
-      *reinterpret_cast<uint16_t*>(side0 + row_stride + 2 + kUBytesPerSlot) = 1u;
+      *reinterpret_cast<uint16_t*>(side0 + row_stride + 2 + kUBytesPerSlot) = repair_partial ? 0u : 1u;
     } else {
       const uint16_t mbits = __half_as_ushort(m_h);
       side0[3] = static_cast<uint8_t>(mbits & 0xFFu);
       side0[row_stride + 3] = static_cast<uint8_t>(mbits >> 8);
-      side0[2 * row_stride + 3] = 1u;
+      side0[2 * row_stride + 3] = repair_partial ? 0u : 1u;
       side0[3 * row_stride + 3] = 0u;
     }
   }
@@ -1114,7 +1125,7 @@ __global__ void __launch_bounds__(32 * kWarps, 1) PagedCptcSealSubBlocksKernel(
   uint8_t* w_bp = reinterpret_cast<uint8_t*>(w_cost + kCostElems);
   uint8_t* w_pack = w_bp + HeadDim * kBpCols;
 
-  for (int t = warp; t < 16; t += kWarps) {
+  for (int t = warp; t < rows; t += kWarps) {
     const __nv_bfloat16* row_bf = sBlock + t * HeadDim;
     float e[R];
 #pragma unroll
