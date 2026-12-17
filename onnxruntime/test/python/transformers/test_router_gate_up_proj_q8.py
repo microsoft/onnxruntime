@@ -39,12 +39,14 @@ def has_fused_kernel_device():
     )
 
 
-def build_model(io_elem, weight, dtype):
+def build_model(io_elem, weight, dtype, router=ROUTER):
+    k, n = weight.shape
+    inter = (n - router) // 2
     raw = weight.to(dtype).contiguous().view(torch.uint8).numpy().tobytes()
     nodes = [
         helper.make_node("Cast", ["x"], ["x_t"], to=io_elem),
         helper.make_node(
-            "RouterGateUpProj", ["x_t", "w"], ["router_t", "act_t"], domain="com.microsoft", router_size=ROUTER
+            "RouterGateUpProj", ["x_t", "w"], ["router_t", "act_t"], domain="com.microsoft", router_size=router
         ),
         helper.make_node("Cast", ["router_t"], ["router"], to=TensorProto.FLOAT),
         helper.make_node("Cast", ["act_t"], ["act"], to=TensorProto.FLOAT),
@@ -52,12 +54,12 @@ def build_model(io_elem, weight, dtype):
     graph = helper.make_graph(
         nodes,
         "router_gate_up_q8",
-        [helper.make_tensor_value_info("x", TensorProto.FLOAT, ["rows", K])],
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, ["rows", k])],
         [
-            helper.make_tensor_value_info("router", TensorProto.FLOAT, ["rows", ROUTER]),
-            helper.make_tensor_value_info("act", TensorProto.FLOAT, ["rows", INTER]),
+            helper.make_tensor_value_info("router", TensorProto.FLOAT, ["rows", router]),
+            helper.make_tensor_value_info("act", TensorProto.FLOAT, ["rows", inter]),
         ],
-        initializer=[helper.make_tensor("w", io_elem, [K, N], raw, raw=True)],
+        initializer=[helper.make_tensor("w", io_elem, [k, n], raw, raw=True)],
     )
     model = helper.make_model(
         graph, opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid("com.microsoft", 1)]
@@ -76,53 +78,51 @@ def q8_dequantized(weight):
     return (q * scale).reshape(K, -1)
 
 
-def reference(x, weight, dtype):
+def reference(x, weight, dtype, router=ROUTER):
     def rd(t):
         return t.to(dtype).float()
 
     y = (x.double() @ weight.double()).float()
-    gate = rd(y[:, ROUTER : ROUTER + INTER])
-    up = rd(y[:, ROUTER + INTER :])
+    inter = (y.shape[1] - router) // 2
+    gate = rd(y[:, router : router + inter])
+    up = rd(y[:, router + inter :])
     # SwiGLU with the default attributes: gate * sigmoid(gate) * up.
     act = rd(gate * torch.sigmoid(gate.double()).float() * up)
-    return rd(y[:, :ROUTER]), act
+    return rd(y[:, :router]), act
 
 
 @unittest.skipIf(not has_fused_kernel_device(), reason="the shared-expert Q8 packing needs CUDA sm_90+ and torch")
 class TestRouterGateUpProjShexpQ8(unittest.TestCase):
     def test_q8_packed_weight(self):
         g = torch.Generator().manual_seed(7)
+        so = ort.SessionOptions()
+        so.log_severity_level = 3
+        so.add_session_config_entry(Q8_OPTION, "1")
+        # A grid of 80 wide CTAs is replaced by 160 narrow CTAs. At 128 and 136 CTAs, the wide kernel partially preloads K.
+        # The first shape also uses the same packed weights with the cuBLAS path for rows > 8.
+        shapes = ((ROUTER, INTER, (1, 8, 9, 32)), (1024, 512, (8,)), (1024, 576, (8,)))
         for io_elem, dtype_name in DTYPES.items():
             dtype = getattr(torch, dtype_name)
-            weight = (torch.randn(K, N, generator=g) * K**-0.5).to(dtype).float()
-            dequantized = torch.cat([weight[:, :ROUTER], q8_dequantized(weight[:, ROUTER:])], dim=1)
-            so = ort.SessionOptions()
-            so.log_severity_level = 3
-            so.add_session_config_entry(Q8_OPTION, "1")
-            session = ort.InferenceSession(build_model(io_elem, weight, dtype), so, providers=["CUDAExecutionProvider"])
-            unpacked = ort.InferenceSession(build_model(io_elem, weight, dtype), providers=["CUDAExecutionProvider"])
             rtol, atol = TOLERANCES[io_elem]
-            # The decode rows run the fused kernel, then the same session takes the cuBLAS path.
-            # On SM90+ hardware with an older PTX image, PrePack leaves weights unpacked and falls back cleanly.
-            for rows in (1, 8, 9, 32):
-                with self.subTest(dtype=dtype_name, rows=rows):
-                    x = torch.randn(rows, K, generator=g).to(dtype).float()
-                    router, act = session.run(None, {"x": x.numpy()})
-                    unpacked_router, unpacked_act = unpacked.run(None, {"x": x.numpy()})
-                    if np.array_equal(act, unpacked_act):
-                        # Unquantized fallback (e.g. build without sm_90 PTX image): must match full-precision weight.
-                        exp_router, exp_act = reference(x, weight, dtype)
-                        np.testing.assert_allclose(router, exp_router.numpy(), rtol=rtol, atol=atol)
+            for router, inter, row_counts in shapes:
+                weight = (torch.randn(K, router + 2 * inter, generator=g) * K**-0.5).to(dtype).float()
+                dequantized = torch.cat(
+                    [weight[:, :router], q8_dequantized(weight[:, router:]).to(dtype).float()], dim=1
+                )
+                model = build_model(io_elem, weight, dtype, router)
+                session = ort.InferenceSession(model, so, providers=["CUDAExecutionProvider"])
+                unpacked = ort.InferenceSession(model, providers=["CUDAExecutionProvider"])
+                for rows in row_counts:
+                    with self.subTest(dtype=dtype_name, rows=rows, router=router, inter=inter):
+                        x = torch.randn(rows, K, generator=g).to(dtype).float()
+                        router_out, act = session.run(None, {"x": x.numpy()})
+                        unpacked_router, unpacked_act = unpacked.run(None, {"x": x.numpy()})
+                        # A build without an SM90+ image may leave weights unpacked.
+                        w = weight if np.array_equal(act, unpacked_act) else dequantized
+                        exp_router, exp_act = reference(x, w, dtype, router)
+                        np.testing.assert_allclose(router_out, exp_router.numpy(), rtol=rtol, atol=atol)
+                        np.testing.assert_allclose(unpacked_router, exp_router.numpy(), rtol=rtol, atol=atol)
                         np.testing.assert_allclose(act, exp_act.numpy(), rtol=rtol, atol=atol)
-                    else:
-                        # Both the fused decode kernel (ToBits2) and the cuBLAS path round dequantized weights to dtype.
-                        w = dequantized.to(dtype).float()
-                        exp_router, exp_act = reference(x, w, dtype)
-                        np.testing.assert_allclose(router, exp_router.numpy(), rtol=rtol, atol=atol)
-                        np.testing.assert_allclose(act, exp_act.numpy(), rtol=rtol, atol=atol)
-                        np.testing.assert_allclose(
-                            unpacked_router, reference(x, weight, dtype)[0].numpy(), rtol=rtol, atol=atol
-                        )
 
     def test_q8_disabled_uses_unquantized_weights(self):
         g = torch.Generator().manual_seed(11)

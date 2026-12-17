@@ -78,8 +78,8 @@ __global__ void __launch_bounds__(KWarps * 32)
   }
 
   auto consume = [&](const WeightStage& s, int i) {
-    const uint32_t sc0 = dense_tc::Bf16x2Mul(__byte_perm(s.s[0], s.s[0], 0x1010), dense_tc::kScale128);
-    const uint32_t sc1 = dense_tc::Bf16x2Mul(__byte_perm(s.s[1], s.s[1], 0x1010), dense_tc::kScale128);
+    const auto sc0 = dense_tc::PrepareDequantScale(s.s[0]);
+    const auto sc1 = dense_tc::PrepareDequantScale(s.s[1]);
     const uint32_t wl[4] = {s.w[0].x, s.w[0].y, s.w[0].z, s.w[0].w};
     const uint32_t wh[4] = {s.w[1].x, s.w[1].y, s.w[1].z, s.w[1].w};
 
@@ -98,10 +98,10 @@ __global__ void __launch_bounds__(KWarps * 32)
 
 #pragma unroll
     for (int w = 0; w < 4; ++w) {
-      const uint32_t a0 = dense_tc::DequantScaled(__byte_perm(wl[w], 0u, 0x4240), sc0);
-      const uint32_t a2 = dense_tc::DequantScaled(__byte_perm(wl[w], 0u, 0x4341), sc0);
-      const uint32_t a1 = dense_tc::DequantScaled(__byte_perm(wh[w], 0u, 0x4240), sc1);
-      const uint32_t a3 = dense_tc::DequantScaled(__byte_perm(wh[w], 0u, 0x4341), sc1);
+      const uint32_t a0 = dense_tc::Dequant(__byte_perm(wl[w], 0u, 0x4240), sc0);
+      const uint32_t a2 = dense_tc::Dequant(__byte_perm(wl[w], 0u, 0x4341), sc0);
+      const uint32_t a1 = dense_tc::Dequant(__byte_perm(wh[w], 0u, 0x4240), sc1);
+      const uint32_t a3 = dense_tc::Dequant(__byte_perm(wh[w], 0u, 0x4341), sc1);
 #pragma unroll
       for (int rt = 0; rt < RowTiles; ++rt) {
         const uint32_t b0 = (w == 0) ? a_lo[rt].x : (w == 1) ? a_lo[rt].y
