@@ -7758,7 +7758,7 @@ bool DirectlyFollowsMoEPackedWait(cudaStream_t stream, const void* input, size_t
 }
 
 Status GetMoEPackedWorkspaceBytes(const MoEPackedParams& params, size_t elem_bytes,
-                                 MoEPackedWorkspaceMode mode, size_t& workspace_bytes) {
+                                  MoEPackedWorkspaceMode mode, size_t& workspace_bytes) {
   ORT_RETURN_IF_NOT(params.num_rows >= 0 && params.num_rows <= kMoEPackedMaxOffloadChunkRows &&
                         params.k > 0 && params.k <= 32 &&
                         params.num_experts > 0 && params.num_experts <= kMoEPackedMaxExperts &&
