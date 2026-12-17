@@ -140,6 +140,27 @@ class TestRouterGateUpProjShexpQ8(unittest.TestCase):
             np.testing.assert_allclose(router, exp_router.numpy(), rtol=rtol, atol=atol)
             np.testing.assert_allclose(act, exp_act.numpy(), rtol=rtol, atol=atol)
 
+    def test_q8_w8a8_prefill_rows(self):
+        g = torch.Generator().manual_seed(23)
+        for io_elem, dtype_name in DTYPES.items():
+            dtype = getattr(torch, dtype_name)
+            weight = (torch.randn(K, N, generator=g) * K**-0.5).to(dtype).float()
+            so = ort.SessionOptions()
+            so.log_severity_level = 3
+            so.add_session_config_entry(Q8_OPTION, "1")
+            session = ort.InferenceSession(build_model(io_elem, weight, dtype), so, providers=["CUDAExecutionProvider"])
+            rtol, atol = TOLERANCES[io_elem]
+            x = torch.randn(300, K, generator=g).to(dtype).float()
+            router, act = session.run(None, {"x": x.numpy()})
+            exp_router, exp_act = reference(x, weight, dtype)
+            # Router logits stay exact BF16/FP16 on the hybrid prefill path.
+            np.testing.assert_allclose(router, exp_router.numpy(), rtol=rtol, atol=atol)
+            a0 = exp_act.numpy().ravel()
+            a1 = act.ravel()
+            cos = float(np.dot(a0, a1) / (np.linalg.norm(a0) * np.linalg.norm(a1) + 1e-12))
+            self.assertGreater(cos, 0.998)
+            self.assertLess(float(np.mean(np.abs(a0 - a1))), 0.01)
+
     def test_invalid_option(self):
         so = ort.SessionOptions()
         so.add_session_config_entry(Q8_OPTION, "on")
