@@ -8,7 +8,7 @@ reports results as JSON. Built-in EPs run the same cases in ORT's own tests.
 **Plugin EP developers:** start with [KIT_README.md](KIT_README.md). It is the README of the EP op conformance kit,
 which contains the runner sources and the generated cases, and describes how to run them on your EP.
 
-This README is for ORT developers. It covers authoring shared operator cases, converting existing C++ tests, and
+This README is for ORT developers. It covers authoring shared operator cases, migrating existing C++ tests, and
 maintaining test parity for built-in EPs in the ORT repository.
 
 ## Overview
@@ -131,7 +131,15 @@ public headers. It requires a full (not minimal) shared-library build with C++ e
 when cross-compiling or for Android, iOS, or WebAssembly. To build the runner on its own, see
 [building the runner](docs/BUILDING.md).
 
-## Converting existing C++ tests
+## Migrating C++ tests
+
+Migrating a generic C++ `OpTester` test moves it to a case definition and deletes the C++ test in the same pull
+request. The case must preserve the test's execution and assertions on every EP and in every CI lane where the test
+runs. Keeping the C++ test, or a copy of it, means the test is not migrated. The
+[migration plan](../../../docs/design/webgpu_ep_extraction/test_ownership_and_conformance/migration_plan.md) describes when a test can be migrated and the order of migration, and the
+[workstream](../../../docs/design/webgpu_ep_extraction/test_ownership_and_conformance/test_ownership_and_conformance_workstream.md) describes the extraction requirements.
+
+### Exporting a test
 
 The ORT-private exporter converts an existing `OpTester` test into a JSON definition, once. It is an offline
 developer tool: export locally, review the JSON, and check it in. CI never runs the exporter; it generates
@@ -179,12 +187,9 @@ blocked until support is added; it is not excluded from migration.
 
 ### Migration procedure
 
-Migrating a C++ test moves it to a case definition and deletes the C++ test. The case must preserve the test's
-execution and assertions on every EP and in every CI lane where the test runs. Keeping the C++ test, or a copy of it,
-means the test is not migrated.
-
-1. Select the concrete C++ test variant and a stable case ID. Confirm it is generic operator coverage rather than
-   provider-specific or host-specific behavior; split a test that mixes the two, and migrate only the generic part.
+1. Select the concrete C++ test variant and a case ID. Keep IDs stable when tests are reordered or added. Confirm
+   it is generic operator coverage rather than provider-specific or host-specific behavior; split a test that mixes
+   the two, and migrate only the generic part.
    Likewise, a test that also checks data types the exporter does not support keeps those checks, as
    `MathOpTest.Mul_float16` and `MathOpTest.Mul_bfloat16` do for the float32 case migrated from `MathOpTest.Mul_float`.
 2. Add the export call locally and run the test on CPU; the exporter writes the JSON only if the test passes. Remove
@@ -195,10 +200,11 @@ means the test is not migrated.
    assertions outside the exported data, such as custom checks on fetched outputs, guards, error expectations, and
    provider-dependent behavior. For each provider the C++ test excludes, add a profile exclusion for the case, with its
    reason, or drop a stale exclusion.
-4. Check in the definition file. CI generates the cases from every file in `definitions/` and runs them in each
-   enabled EP lane.
-5. Delete the C++ test only when every lane where it runs executes the replacement as a blocking check. Until then,
-   keep the C++ test running; the case is not migrated.
+4. Check in the definition file and delete the C++ test in the same pull request. CI generates the cases from every
+   file in `definitions/` and runs them in each enabled EP lane.
+5. Confirm in the pull request's CI that the cases run, blocking, in every lane and on every EP where the C++ test ran
+   (see [Checking EP coverage](#checking-ep-coverage)), and record that evidence in the pull request. A test that runs
+   in a lane that doesn't run the cases yet can't be migrated.
 
 For example, with the export call above added to `MathOpTest.Sub_float`, rebuild and run the test to export it:
 
@@ -220,10 +226,40 @@ Exported data does not capture arbitrary follow-up C++ assertions. The
 [comparison contract](docs/TEST_CONTRACTS.md#execution-and-comparison) also identifies the legacy infinity-comparison
 behavior that portable replay does not retain.
 
-Migrate a test only when every lane where it runs executes its cases; see the
-[migration plan](../../../docs/design/webgpu_ep_extraction/test_ownership_and_conformance/migration_plan.md), which also describes the order of migration. The
-[workstream](../../../docs/design/webgpu_ep_extraction/test_ownership_and_conformance/test_ownership_and_conformance_workstream.md) describes the extraction
-requirements.
+### Checking EP coverage
+
+Decide which EPs and lanes a test applies to from where its nodes actually ran, not from a passing test, which may
+have bypassed the EP. `OpTester` runs a test that passes no EP exclusions on every EP in the build, and silently skips
+an EP or falls back to CPU where the EP doesn't take a node. Check each EP's kernel registrations or op builders
+first, then confirm in CI. A run on CPU only, or with the node optimized away, skipped, or failing, doesn't count.
+
+An EP that doesn't support a case skips it in its profile, with a reason. The
+[Windows x64 CPU workflow](../../../.github/workflows/windows_x64_release_build_x64_release.yml) also runs the C++
+tests on the example plugin EP, which the `onnxruntime_provider_test` conformance host doesn't run. Add cases for
+tests that ran there to the example plugin step of the
+[infrastructure workflow](../../../.github/workflows/windows-ep-op-conformance-infrastructure.yml), which runs them
+through the runner.
+
+### Reviewing a migration
+
+Check that:
+
+- Every parameter and loop variant of the C++ test has a corresponding case.
+- Every assertion is preserved, including checks made after `Run()` or `GetFetches()` that the exporter does not
+  capture.
+- Session and run settings, data types, shapes, attributes, and initializer roles match.
+- Expected errors and lifecycle behavior are preserved. The suite doesn't support them yet, so tests that check them
+  can't be migrated until it does.
+- The case runs, blocking, in every lane and on every EP where the C++ test ran, with its nodes assigned to that EP.
+  A pass on CPU only, or with the node optimized away, skipped, or run on another EP, does not count.
+- Each profile skip added for the case has a reason, and the EP doesn't support the case.
+- Provider-specific or host-specific assertions have a recorded owner.
+
+To reproduce a C++ test's applicability and execution, record its source revision, build configuration, test filter,
+random seed, runtime, device, and CI lane.
+
+A required assertion that the suite cannot represent blocks the migration. Extend the suite instead of weakening or
+skipping the check.
 
 ## Built-in EP integration
 

@@ -127,28 +127,10 @@ removal rather than this extraction.
 
 ## Migrating a test
 
-The [migration procedure](../../../../onnxruntime/test/ep_op_conformance/README.md#migration-procedure) in the EP op
-conformance README describes how to migrate a generic C++ test using the
-[exporter](../../../../onnxruntime/test/ep_op_conformance/README.md#converting-existing-c-tests). A migration pull
-request adds the JSON definitions and deletes the C++ test in the same change.
-
-When reviewing a migration, check:
-
-- Every parameter and loop variant of the C++ test has a corresponding case.
-- Every assertion is preserved, including checks made after `Run()` or `GetFetches()` that the exporter does not
-  capture.
-- Session and run settings, data types, shapes, attributes, and initializer roles match.
-- Expected errors and lifecycle behavior are preserved. The suite doesn't support them yet, so tests that check them
-  can't be migrated until it does.
-- The case runs, blocking, in every lane and on every EP where the C++ test ran, with its nodes assigned to that EP.
-  A pass on CPU only, or with the node optimized away, skipped, or run on another EP, does not count.
-- Provider-specific or host-specific assertions have a recorded owner.
-
-To reproduce a C++ test's applicability and execution, record its source revision, build configuration, test filter,
-random seed, runtime, device, and CI lane.
-
-A required assertion that the suite cannot represent blocks the migration. Extend the suite instead of weakening or
-skipping the check.
+The EP op conformance README's
+[migration guide](../../../../onnxruntime/test/ep_op_conformance/README.md#migrating-c-tests)
+describes how to migrate a generic C++ test and what a reviewer checks. A migration pull request adds the JSON definitions and
+deletes the C++ test in the same change, under the [coverage continuity rules](#coverage-continuity-rules).
 
 ## Coverage continuity rules
 

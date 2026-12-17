@@ -141,7 +141,7 @@ JSON definition
 ```
 
 Both paths reach runnable cases only through the generator; CI never runs the exporter. See
-[Converting existing C++ tests](../../../../onnxruntime/test/ep_op_conformance/README.md#converting-existing-c-tests).
+[Migrating C++ tests](../../../../onnxruntime/test/ep_op_conformance/README.md#migrating-c-tests).
 
 ### Definition format
 
@@ -189,7 +189,8 @@ EPs that the test excludes or restricts are reported, so the migration can recor
 
 These checks stop a supported export from silently weakening the test. They cannot find assertions made after
 `Run()` or `GetFetches()`, or EP-dependent guards in the test source; the migration review must check those. The
-[migration plan](migration_plan.md#migrating-a-test) describes how a test is migrated.
+[migration guide](../../../../onnxruntime/test/ep_op_conformance/README.md#migrating-c-tests)
+describes how a test is migrated.
 
 ## Execution semantics
 

@@ -5,8 +5,8 @@ migrated (see [Order](#order)).
 
 Part of the [test ownership and conformance workstream](test_ownership_and_conformance_workstream.md), which tracks
 overall status. See the [EP op conformance design](ep_operator_conformance_design.md) for execution, comparison, and CI
-semantics, and the [EP op conformance README](../../../../onnxruntime/test/ep_op_conformance/README.md#migration-procedure)
-for the step-by-step migration procedure.
+semantics, and the [EP op conformance README](../../../../onnxruntime/test/ep_op_conformance/README.md#migrating-c-tests)
+for how to migrate and review a test.
 
 ## Purpose
 
@@ -211,7 +211,7 @@ prohibition, and trigger routing.
   the developer reviews and checks in its output, and CI generates cases only from checked-in JSON. No artifact-to-JSON
   converter is planned, and CI does not dynamically export cases. The exporter and the offline migration procedure
   are described in
-  [Converting existing C++ tests](../../../../onnxruntime/test/ep_op_conformance/README.md#converting-existing-c-tests).
+  [Migrating C++ tests](../../../../onnxruntime/test/ep_op_conformance/README.md#migrating-c-tests).
 - Extend the definition format for the pilot family's needs: attributes, required dtypes, exact float round trips,
   non-finite value encoding, optional inputs, and large-tensor references as required.
 - Add a case-ID filter and a documented single-case debug workflow to replace `--gtest_filter` usage.
@@ -230,28 +230,11 @@ the pilot is migrated by deleting its C++ tests.
 
 ### Migrating a test
 
-Each migration pull request adds the JSON definitions and deletes the C++ tests, and shows the cases passing in every
-applicable lane. The [migration procedure](../../../../onnxruntime/test/ep_op_conformance/README.md#migration-procedure)
-in the README describes the steps, and the workstream's
-[review checklist](test_ownership_and_conformance_workstream.md#migrating-a-test) describes what a reviewer checks.
-Format or runner extensions that a test needs land before or with its migration, with focused tests.
-
-Verify each replacement against the original test's execution and assertions in every applicable lane. Decide
-applicability from where the nodes actually ran, not from a passing test, which may have bypassed the EP. Execution on
-CPU only, with the node optimized away, skipped, or failing, doesn't count. Keep case IDs stable when tests are
-reordered or added.
-
-`OpTester` runs a test that passes no EP exclusions on every EP in the build, and silently skips an EP or falls back to
-CPU where the EP doesn't take a node. Check each EP's kernel registrations or op builders first, then confirm in CI. An
-EP that doesn't support a case skips it in its profile, with a reason. The
-[Windows x64 CPU workflow](../../../../.github/workflows/windows_x64_release_build_x64_release.yml) also runs the C++
-tests on the example plugin EP, which the `onnxruntime_provider_test` conformance host doesn't run. Cases for tests that
-ran there are added to the example plugin step of the
-[infrastructure workflow](../../../../.github/workflows/windows-ep-op-conformance-infrastructure.yml), which runs them
-through the runner.
-
-Each case records the C++ test it came from in `migrated_from`, and the migration pull request records the per-EP
-evidence.
+The EP op conformance README's
+[migration guide](../../../../onnxruntime/test/ep_op_conformance/README.md#migrating-c-tests)
+describes how to migrate a test, check its EP coverage, and review the migration. Each migration follows
+[the per-test rule](#the-per-test-rule). Format or runner extensions that a test needs land before or with its
+migration, with focused tests.
 
 ### Order
 
