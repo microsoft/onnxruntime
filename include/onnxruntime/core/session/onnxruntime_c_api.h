@@ -3605,6 +3605,20 @@ struct OrtApi {
    *
    * For example, key="trt_max_workspace_size" and value="2147483648"
    *
+   * \note When `trt_timing_cache_enable` is enabled, sessions or processes sharing a timing cache directory
+   * (`trt_timing_cache_path`, or `trt_engine_cache_path` if unset) may share a cache file.
+   * If both paths are unset, the filename is relative to the process working directory.
+   * In one process, a process-wide mutex serializes static engine builds, including cache reads and writes.
+   * Dynamic rebuilds perform cache I/O outside that mutex, and separate processes do not share it.
+   * Concurrent access can cause incomplete reads or lost updates, and a failed cache load can fail the build.
+   * Use separate cache directories or externally serialize builds and rebuilds that share a directory.
+   * `trt_force_timing_cache` does not synchronize access. Separate directories avoid file contention but do
+   * not remove build serialization within a process.
+   *
+   * \warning The timing cache directory must be trusted and writable only by the application's user:
+   * ORT does not authenticate cache contents before passing them to TensorRT and creates or overwrites
+   * cache files in that directory.
+   *
    * \param[in] tensorrt_options
    * \param[in] provider_options_keys Array of UTF-8 null-terminated string for provider options keys
    * \param[in] provider_options_values Array of UTF-8 null-terminated string for provider options values
