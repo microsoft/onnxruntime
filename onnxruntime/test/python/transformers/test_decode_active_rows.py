@@ -40,8 +40,9 @@ def named_outputs(outputs):
     return dict(zip(OUTPUT_NAMES, outputs, strict=True))
 
 
-def gdn_model(tokens):
+def gdn_model(tokens, capacity=CAPACITY, pending=False):
     f16, f32 = TensorProto.FLOAT16, TensorProto.FLOAT
+    update_width = capacity * (DECAY_WIDTH + KEY_WIDTH + DELTA_WIDTH)
     inputs = [
         helper.make_tensor_value_info("qkv", f16, [tokens, PACKED_WIDTH]),
         helper.make_tensor_value_info("decay", f16, [tokens, NUM_HEADS_V]),
@@ -51,20 +52,27 @@ def gdn_model(tokens):
         helper.make_tensor_value_info("dt_bias", f32, [NUM_HEADS_V]),
         helper.make_tensor_value_info("capture_count", TensorProto.INT32, [1]),
     ]
+    node_inputs = ["qkv", "", "", "", "decay", "beta", "initial_state", "a_log", "dt_bias", "capture_count"]
+    if pending:
+        inputs += [
+            helper.make_tensor_value_info("pending_state_update", f32, [1, update_width]),
+            helper.make_tensor_value_info("pending_count", TensorProto.INT32, [1]),
+        ]
+        node_inputs += ["", "pending_state_update", "pending_count"]
     outputs = [
         helper.make_tensor_value_info("output", f16, [tokens, NUM_HEADS_V, HEAD_SIZE]),
         helper.make_tensor_value_info("final_state", f32, list(STATE_SHAPE)),
-        helper.make_tensor_value_info("state_update", f32, [1, UPDATE_WIDTH]),
+        helper.make_tensor_value_info("state_update", f32, [1, update_width]),
     ]
     node = helper.make_node(
         "GatedDeltaNet",
-        ["qkv", "", "", "", "decay", "beta", "initial_state", "a_log", "dt_bias", "capture_count"],
+        node_inputs,
         ["output", "final_state", "state_update"],
         domain="com.microsoft",
         gate_activation="softplus",
         beta_activation="sigmoid",
         qk_l2_norm=1,
-        state_update_capacity=CAPACITY,
+        state_update_capacity=capacity,
     )
     graph = helper.make_graph([node], "gdn_active_rows", inputs, outputs)
     model = helper.make_model(
@@ -217,6 +225,85 @@ class TestGatedDeltaNetActiveRows(unittest.TestCase):
         for value in ("word", "-8", "0x1000", str(self.word.data_ptr() + 4), "18446744073709551616"):
             with self.subTest(value=value), self.assertRaisesRegex(Exception, ACTIVE_ROWS_ENTRY):
                 session.run(None, self.inputs, run_options_with_word(value))
+
+
+@unittest.skipIf(not has_cuda_graph_device(), reason="requires the CUDA execution provider and torch with CUDA")
+class TestGatedDeltaNetDeferredActiveRows(unittest.TestCase):
+    """A padded replay whose capture covers every active token defers the row, as an eager run of those tokens does.
+
+    The capture buffer (capacity 4) is smaller than the window (8) but holds the active prefix (3 tokens). Deciding
+    deferral against the padded window instead would commit the active tokens and also return them for replay.
+    """
+
+    CAPACITY = 4
+
+    def test_padded_replay_defers_active_prefix(self):
+        rng = np.random.default_rng(2027)
+        active, kept = 3, 2
+        width = self.CAPACITY * (DECAY_WIDTH + KEY_WIDTH + DELTA_WIDTH)
+        inputs = make_inputs(rng)
+        inputs["capture_count"] = np.array([active], dtype=np.int32)
+        # Pending transitions from a previous verify step: the plain capture of `kept` earlier tokens.
+        previous = ort.InferenceSession(gdn_model(kept, self.CAPACITY), providers=["CUDAExecutionProvider"])
+        prev_inputs = first_tokens(make_inputs(rng), kept)
+        prev_inputs["capture_count"] = np.array([kept], dtype=np.int32)
+        inputs["pending_state_update"] = previous.run(None, prev_inputs)[2]
+        inputs["pending_count"] = np.array([kept], dtype=np.int32)
+
+        eager = ort.InferenceSession(gdn_model(active, self.CAPACITY, True), providers=["CUDAExecutionProvider"])
+        reference = named_outputs(eager.run(None, first_tokens(inputs, active)))
+
+        session = ort.InferenceSession(
+            gdn_model(WINDOW, self.CAPACITY, True), providers=[("CUDAExecutionProvider", {"enable_cuda_graph": "1"})]
+        )
+        word = torch.zeros(1, dtype=torch.int64, device="cuda")
+        binding = session.io_binding()
+        buffers = {}
+        for name, value in inputs.items():
+            buffers[name] = torch.from_numpy(value).cuda()
+            binding.bind_input(name, "cuda", 0, value.dtype, list(value.shape), buffers[name].data_ptr())
+        for name, shape, dtype in (
+            ("output", (WINDOW, NUM_HEADS_V, HEAD_SIZE), torch.float16),
+            ("final_state", STATE_SHAPE, torch.float32),
+            ("state_update", (1, width), torch.float32),
+        ):
+            buffers[name] = torch.empty(shape, dtype=dtype, device="cuda")
+            binding.bind_output(
+                name,
+                "cuda",
+                0,
+                np.float16 if dtype == torch.float16 else np.float32,
+                list(shape),
+                buffers[name].data_ptr(),
+            )
+        run_options = run_options_with_word(word.data_ptr())
+        torch.cuda.synchronize()
+        for _ in range(3):  # warm-up runs and the capture compute the whole window
+            session.run_with_iobinding(binding, run_options)
+        word.fill_(active)
+        buffers["final_state"].fill_(float("nan"))
+        torch.cuda.synchronize()
+        session.run_with_iobinding(binding, run_options)
+        torch.cuda.synchronize()
+
+        np.testing.assert_allclose(
+            buffers["output"][:active].cpu().numpy().astype(np.float32),
+            reference["output"].astype(np.float32),
+            rtol=1e-3,
+            atol=1e-3,
+        )
+        # Deferred: final_state is the state after the pending transitions, before the active tokens.
+        np.testing.assert_allclose(buffers["final_state"].cpu().numpy(), reference["final_state"], rtol=1e-5, atol=1e-5)
+        row = buffers["state_update"].cpu().numpy().reshape(-1)
+        ref_row = reference["state_update"].reshape(-1)
+        for start, section in (
+            (0, DECAY_WIDTH),
+            (self.CAPACITY * DECAY_WIDTH, KEY_WIDTH),
+            (self.CAPACITY * (DECAY_WIDTH + KEY_WIDTH), DELTA_WIDTH),
+        ):
+            np.testing.assert_allclose(
+                row[start : start + active * section], ref_row[start : start + active * section], rtol=1e-3, atol=1e-3
+            )
 
 
 def qmoe_offload_model(tokens, hidden=256, inter=128, experts=8, top_k=2, block_size=32):

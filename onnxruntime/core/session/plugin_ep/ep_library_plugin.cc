@@ -22,7 +22,10 @@ Status EpLibraryPlugin::Load() {
       // acquired but a required export was missing or CreateEpFactories failed - left the library
       // loaded and half-initialized.
       status = [&]() -> Status {
-        ORT_RETURN_IF_ERROR(Env::Default().LoadDynamicLibrary(library_path_, false, &handle_));
+        if (!handle_) {
+          ORT_RETURN_IF_ERROR(Env::Default().LoadDynamicLibrary(library_path_, false, &handle_));
+          owns_handle_ = true;
+        }
         ORT_RETURN_IF_ERROR(Env::Default().GetSymbolFromLibrary(handle_, "CreateEpFactories",
                                                                 reinterpret_cast<void**>(&create_fn_)));
         ORT_RETURN_IF_ERROR(Env::Default().GetSymbolFromLibrary(handle_, "ReleaseEpFactory",
@@ -59,7 +62,9 @@ Status EpLibraryPlugin::Unload() {
   if (handle_) {
     factories_.clear();
 
-    ORT_RETURN_IF_ERROR(Env::Default().UnloadDynamicLibrary(handle_));
+    if (owns_handle_) {
+      ORT_RETURN_IF_ERROR(Env::Default().UnloadDynamicLibrary(handle_));
+    }
   }
 
   handle_ = nullptr;

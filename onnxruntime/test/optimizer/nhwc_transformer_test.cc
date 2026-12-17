@@ -68,14 +68,14 @@ static bool HasFloatNhwcFusedConvKernel() {
 }
 #endif
 
-static bool HasFloatNhwcNoTransposeSupport(const std::vector<int64_t>& input_shape,
-                                           const std::vector<int64_t>& weight_shape,
-                                           std::vector<int64_t> pads = {},
-                                           std::vector<int64_t> strides = {},
-                                           std::vector<int64_t> dilations = {},
-                                           int64_t group = 1,
-                                           bool has_sum_input = false,
-                                           std::string_view auto_pad = "NOTSET") {
+[[maybe_unused]] static bool HasFloatNhwcNoTransposeSupport(const std::vector<int64_t>& input_shape,
+                                                            const std::vector<int64_t>& weight_shape,
+                                                            std::vector<int64_t> pads = {},
+                                                            std::vector<int64_t> strides = {},
+                                                            std::vector<int64_t> dilations = {},
+                                                            int64_t group = 1,
+                                                            bool has_sum_input = false,
+                                                            std::string_view auto_pad = "NOTSET") {
 #if defined(USE_KLEIDIAI) && defined(MLAS_TARGET_ARM64)
   if (!HasFloatNhwcFusedConvKernel() || !MLAS_CPUIDINFO::GetCPUIDInfo().HasArm_SME()) {
     return false;

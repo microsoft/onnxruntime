@@ -79,7 +79,7 @@ struct GemmKernelArgs {
   int k_tiles;
   int n_tiles;
   const uint32_t* packed_acts;
-  const float* row_scales;
+  const int* row_unshifts;
   int rows;
   int num_groups;
   int k_tiles_per_split;
@@ -99,7 +99,7 @@ template <typename InT, int kExpTarget>
 __global__ void __launch_bounds__(256) PrepareGemmActivationsKernel(const InT* __restrict__ x, int64_t x_stride, int k,
                                                                     const float* __restrict__ pre, bool had_in,
                                                                     __half* __restrict__ packed_acts,
-                                                                    float* __restrict__ row_scales, int num_groups,
+                                                                    int* __restrict__ row_unshifts, int num_groups,
                                                                     bool use_smem_buf) {
   extern __shared__ float row_buf[];
   __shared__ float warp_max_vals[8];
@@ -157,7 +157,7 @@ __global__ void __launch_bounds__(256) PrepareGemmActivationsKernel(const InT* _
   frexpf((max_abs > 0.0f && max_abs <= 3.0e38f) ? max_abs : 1.0f, &exp_val);
   const int shift = kExpTarget - exp_val;
   if (threadIdx.x == 0) {
-    row_scales[row] = ldexpf(1.0f, -shift);
+    row_unshifts[row] = -shift;
   }
 
   __half* row_dst = packed_acts + static_cast<size_t>(row >> 3) * 1024 + (row & 7) * 16;
@@ -200,12 +200,15 @@ __device__ __forceinline__ void FinishGemmRow(const GemmKernelArgs& args, float 
   if (args.had_out) {
     Hadamard128Warp(v, lane);
   }
-  const float r_scale = __ldg(args.row_scales + row);
+  // Keep the unshift as an exponent so it cannot underflow before we combine it with the column scale.
+  const int row_unshift = __ldg(args.row_unshifts + row);
 #pragma unroll
   for (int m = 0; m < 4; ++m) {
     const int o = lane + 32 * m;
     if (o < valid_cols) {
-      const float raw = v[m] * col_scale[m] * r_scale;
+      int c_exp = 0;
+      const float c_man = frexpf(col_scale[m], &c_exp);
+      const float raw = ldexpf(v[m] * c_man, c_exp + row_unshift);
       const float val = ApplyActivation(raw, args.epilogue.activation_type, args.epilogue.softcap,
                                         args.epilogue.act_round_type);
       StoreElement(args.out, args.out_type, static_cast<int64_t>(row) * args.out_stride + out_col0 + o, val);
@@ -682,7 +685,7 @@ int SelectGemmSplits(const DeviceInfo& dev, int k_tiles, int n_tiles, int rows, 
 
 struct GemmWorkspaceLayout {
   size_t acts_off{0};
-  size_t scales_off{0};
+  size_t unshifts_off{0};
   size_t partials_off{0};
   size_t total_bytes{0};
   int kb{0};
@@ -694,8 +697,8 @@ GemmWorkspaceLayout ComputeGemmLayout(const DeviceInfo& dev, int k, int n, int r
   GemmWorkspaceLayout l{};
   l.splits = SelectGemmSplits(dev, k / 16, n / 16, rows, l.kb);
   l.acts_off = 0;
-  l.scales_off = AlignUp256(static_cast<size_t>(k / 128) * num_groups * 2048);
-  l.partials_off = l.scales_off + AlignUp256(static_cast<size_t>(rows) * sizeof(float));
+  l.unshifts_off = AlignUp256(static_cast<size_t>(k / 128) * num_groups * 2048);
+  l.partials_off = l.unshifts_off + AlignUp256(static_cast<size_t>(rows) * sizeof(int));
   l.total_bytes = l.partials_off + (l.splits > 1 ? AlignUp256(static_cast<size_t>(l.splits) * rows * n * sizeof(float))
                                                  : size_t{0});
   return l;
@@ -703,22 +706,22 @@ GemmWorkspaceLayout ComputeGemmLayout(const DeviceInfo& dev, int k, int n, int r
 
 template <int kExpTarget>
 Status LaunchGemmPrologue(const void* x, ElementType x_type, int64_t x_stride, int rows, int k, const float* pre,
-                          bool had_in, __half* packed_acts, float* row_scales, int num_groups, bool use_smem_buf,
+                          bool had_in, __half* packed_acts, int* row_unshifts, int num_groups, bool use_smem_buf,
                           size_t smem_bytes, cudaStream_t stream) {
   switch (x_type) {
     case ElementType::kFloat32:
       PrepareGemmActivationsKernel<float, kExpTarget><<<static_cast<unsigned>(rows), 256, smem_bytes, stream>>>(
-          static_cast<const float*>(x), x_stride, k, pre, had_in, packed_acts, row_scales, num_groups, use_smem_buf);
+          static_cast<const float*>(x), x_stride, k, pre, had_in, packed_acts, row_unshifts, num_groups, use_smem_buf);
       break;
     case ElementType::kBFloat16:
       PrepareGemmActivationsKernel<__nv_bfloat16, kExpTarget>
           <<<static_cast<unsigned>(rows), 256, smem_bytes, stream>>>(
-              static_cast<const __nv_bfloat16*>(x), x_stride, k, pre, had_in, packed_acts, row_scales, num_groups,
+              static_cast<const __nv_bfloat16*>(x), x_stride, k, pre, had_in, packed_acts, row_unshifts, num_groups,
               use_smem_buf);
       break;
     default:
       PrepareGemmActivationsKernel<__half, kExpTarget><<<static_cast<unsigned>(rows), 256, smem_bytes, stream>>>(
-          static_cast<const __half*>(x), x_stride, k, pre, had_in, packed_acts, row_scales, num_groups, use_smem_buf);
+          static_cast<const __half*>(x), x_stride, k, pre, had_in, packed_acts, row_unshifts, num_groups, use_smem_buf);
       break;
   }
   return CUDA_CALL(cudaGetLastError());
@@ -770,7 +773,7 @@ Status LaunchGemm(cudaStream_t stream,
 
   char* ws = static_cast<char*>(workspace);
   __half* packed_acts = reinterpret_cast<__half*>(ws + layout.acts_off);
-  float* row_scales = reinterpret_cast<float*>(ws + layout.scales_off);
+  int* row_unshifts = reinterpret_cast<int*>(ws + layout.unshifts_off);
   const int num_groups = (rows + 7) / 8;
 
   const bool use_smem_buf = (static_cast<size_t>(mat.k) * sizeof(float) <= static_cast<size_t>(kPrologueSmemBudget));
@@ -781,10 +784,10 @@ Status LaunchGemm(cudaStream_t stream,
   // guaranteeing 32-term FP16-acc partial sums <= 884 << 65504 with zero overflow and exact parity.
   if (use_fp16_acc) {
     ORT_RETURN_IF_ERROR(LaunchGemmPrologue<1>(x, x_type, x_stride, rows, mat.k, mat.pre, mat.had_in, packed_acts,
-                                              row_scales, num_groups, use_smem_buf, prologue_smem, stream));
+                                              row_unshifts, num_groups, use_smem_buf, prologue_smem, stream));
   } else {
     ORT_RETURN_IF_ERROR(LaunchGemmPrologue<14>(x, x_type, x_stride, rows, mat.k, mat.pre, mat.had_in, packed_acts,
-                                               row_scales, num_groups, use_smem_buf, prologue_smem, stream));
+                                               row_unshifts, num_groups, use_smem_buf, prologue_smem, stream));
   }
 
   GemmKernelArgs args{};
@@ -792,7 +795,7 @@ Status LaunchGemm(cudaStream_t stream,
   args.k_tiles = mat.k / 16;
   args.n_tiles = mat.n / 16;
   args.packed_acts = reinterpret_cast<const uint32_t*>(packed_acts);
-  args.row_scales = row_scales;
+  args.row_unshifts = row_unshifts;
   args.rows = rows;
   args.num_groups = num_groups;
   args.k_tiles_per_split = layout.kb;

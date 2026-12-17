@@ -5532,7 +5532,7 @@ All remaining slots are zero. capture_count is forbidden when state_update_capac
 
 For memory-safety containment, each GPU work item validates cumulative_sequence_length[0] == 0,
 cumulative_sequence_length[batch_size] == total_tokens, and its local range
-0 <= start < end <= total_tokens before accessing input, state, or output.
+0 <= start <= end <= total_tokens before accessing input, state, or output (an empty request is valid).
 Malformed offsets cause affected work to return without those accesses; outputs are unspecified.
 This device-side containment is not a synchronous validation or rejection mechanism.
 
@@ -5569,7 +5569,7 @@ state_update_capacity) pending input values (slots [0, n) of pending_state_updat
 initial_state window. When state_update is produced and clamp(capture_count[b], 0,
 state_update_capacity) equals the request's sequence length, final_state for that request holds
 this post-pending window, before the request's own tokens; the caller is expected to supply the
-captured values as the next call's pending updates. Otherwise final_state is the state after the
+captured values as the next call's pending updates. pending_state_update must not share memory with state_update. Empty requests still shift in their pending values. Otherwise final_state is the state after the
 request's final token. Pending updates require the basic (non-dynamic, unpacked) mode; the WebGPU
 implementation rejects them.
 )DOC";
@@ -6285,10 +6285,12 @@ Deferred state updates. The optional inputs `pending_state_update` (same layout 
 `state_update`) and `pending_count` (`[batch_size]` int32) must be given together and require
 `initial_state`, `final_state` and a positive C. Request b first folds its first
 `min(pending_count[b], C)` pending transitions into `initial_state` with the replay rule above, then
-runs its tokens from that state. When capture is active and covers every token of request b
-(`min(capture_count[b], C) == sequence_length > 0`), `final_state` holds the state after the pending
+runs its tokens from that state. When `state_update` is produced and capture is active and covers every token of
+request b (`min(capture_count[b], C) == sequence_length > 0`), `final_state` holds the state after the pending
 transitions but before the request's tokens; the caller commits a prefix of the tokens by passing
-the captured `state_update` as the next call's `pending_state_update`. Other requests write the state
+the captured `state_update` as the next call's `pending_state_update`, which must not share memory with `state_update`. Without the `state_update` output no request is
+deferred. For a CUDA graph replay with an active row count (`ep.cuda.decode_active_rows_ptr`), sequence_length is
+the number of active tokens. Other requests write the state
 after their last token as usual. This lets a speculative-decoding verifier keep any accepted prefix
 without a separate state replay pass.
 

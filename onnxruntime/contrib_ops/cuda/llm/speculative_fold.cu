@@ -38,7 +38,7 @@ __global__ void PrefixCommitKernel(const int64_t* tokens, const int64_t* ids, co
                                    const int64_t* ctl, int64_t* ctl_out, const int64_t* ctx, int64_t* ctx_out,
                                    const int64_t* prefixes, const int64_t* ptrs, int32_t* head_c,
                                    int rows, int head_rows, int batch_size, int ids_stride, int ctl_stride,
-                                   int prefix_stride, bool use_active_verify_rows) {
+                                   int prefix_stride, bool use_active_verify_rows, const int64_t* active_rows_ptr) {
   const int b = static_cast<int>(blockIdx.x);
   if (b >= batch_size) return;
   const int64_t* tokens_b = tokens + static_cast<int64_t>(b) * rows;
@@ -79,9 +79,11 @@ __global__ void PrefixCommitKernel(const int64_t* tokens, const int64_t* ids, co
   if (muted) return;
 
   int accepted = 0;
-  // When use_active_verify_rows is enabled, ctl[14] in 1..rows-1 is the active verify row count: the rows from it on
-  // were not computed, are not accepted, and are zeroed in the published ring record.
-  const int64_t active_rows = use_active_verify_rows ? ctl_b[14] : 0;
+  // When active_rows_ptr (from ep.cuda.decode_active_rows_ptr capture) or use_active_verify_rows is enabled,
+  // a value in 1..rows-1 is the active verify row count: the rows from it on were not computed, are not accepted,
+  // and are zeroed in the published ring record.
+  const int64_t active_rows =
+      active_rows_ptr != nullptr ? *active_rows_ptr : (use_active_verify_rows ? ctl_b[14] : 0);
   const int eff_rows = (active_rows > 0 && active_rows < rows) ? static_cast<int>(active_rows) : rows;
   while (accepted + 1 < eff_rows && tokens_b[accepted] == ids_b[accepted + 1]) ++accepted;
   int64_t validation = 0;
@@ -121,11 +123,12 @@ Status LaunchPrefixCommit(const int64_t* tokens, const int64_t* ids, const int32
                           const int64_t* ctl, int64_t* ctl_out, const int64_t* ctx, int64_t* ctx_out,
                           const int64_t* prefixes, const int64_t* ptrs, int32_t* head_c,
                           int rows, int head_rows, int batch_size, int ids_stride, int ctl_stride,
-                          int prefix_stride, bool use_active_verify_rows, cudaStream_t stream) {
+                          int prefix_stride, bool use_active_verify_rows, const int64_t* active_rows_ptr,
+                          cudaStream_t stream) {
   if (batch_size <= 0) return Status::OK();
   PrefixCommitKernel<<<static_cast<unsigned int>(batch_size), 1, 0, stream>>>(
       tokens, ids, status, status_count, ctl, ctl_out, ctx, ctx_out, prefixes, ptrs, head_c,
-      rows, head_rows, batch_size, ids_stride, ctl_stride, prefix_stride, use_active_verify_rows);
+      rows, head_rows, batch_size, ids_stride, ctl_stride, prefix_stride, use_active_verify_rows, active_rows_ptr);
   return LaunchStatus(cudaGetLastError());
 }
 
