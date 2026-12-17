@@ -730,9 +730,12 @@ Status ApplyFlashAttentionPagedPrefill(onnxruntime::webgpu::ComputeContext& cont
                                        kIntelSubgroupSize <= adapter_info.subgroupMaxSize;
 
   // Lanes that share a Q row each hold a slice of its f32 output, which keeps it in registers. Intel has the fewest
-  // registers per lane, so more lanes share a row there.
+  // registers per lane, so more lanes share a row there. Measured on Intel GPUs, 8 lanes are fastest at every head size
+  // on Vulkan, while D3D12 is faster with fewer lanes up to head size 128.
   const uint32_t head_size = static_cast<uint32_t>(parameters.head_size_);
-  uint32_t threads_per_row = is_intel ? (use_intel_subgroup_size ? 8u : 1u) : 2u;
+  const bool is_d3d12 = adapter_info.backendType == wgpu::BackendType::D3D12;
+  const uint32_t intel_threads_per_row = !is_d3d12 ? 8u : (head_size <= 64u ? 1u : (head_size <= 128u ? 4u : 8u));
+  uint32_t threads_per_row = is_intel ? (use_intel_subgroup_size ? intel_threads_per_row : 1u) : 2u;
   while (threads_per_row > 1 && head_size % (4u * threads_per_row) != 0) {
     threads_per_row /= 2u;
   }
@@ -790,7 +793,7 @@ Status ApplyFlashAttentionPagedPrefill(onnxruntime::webgpu::ComputeContext& cont
       .SetWorkgroupSize(workgroup_size)
       .CacheHint(parameters.head_size_, parameters.num_heads_, parameters.is_unidirectional_,
                  parameters.kv_num_heads_, block_size, max_num_blocks_per_seq,
-                 program.max_k_step(), q_varlen, threads_per_row, split_k, output_f32)
+                 program.max_k_step(), q_varlen, threads_per_row, split_k, output_f32, is_intel)
       .AddUniformVariables({{static_cast<uint32_t>(parameters.sequence_length_)},
                             {static_cast<uint32_t>(parameters.total_sequence_length_)},
                             {static_cast<uint32_t>(parameters.batch_size_)},
