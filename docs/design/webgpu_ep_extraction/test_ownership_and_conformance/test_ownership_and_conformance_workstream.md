@@ -62,7 +62,7 @@ required node to the EP, not how the EP used its hardware.
 | Generated case | A case directory generated from a definition: an ONNX model, tensor data, and a manifest. Never edited by hand |
 | Conformance host | A program that runs the cases through the EP op conformance library: the `onnxruntime_provider_test` conformance host for built-in EPs, and the standalone runner for plugin EPs |
 | EP op conformance kit | A distribution containing the generated cases, the runner and library sources with ORT's public headers, build files, and documentation. It supports the ORT version it is packaged from and later versions |
-| Provider profile | An EP's setup options and its reviewed case exclusions. It cannot change expected outputs or comparison tolerances |
+| Provider profile | An EP's setup options and its reviewed case exclusions. It cannot change expected outputs |
 | Migration target set | The generic C++ operator tests to migrate, with their variants and assertions, including tests added or changed during migration |
 | Preserved coverage | Execution and assertions equivalent to the original C++ test, in every applicable EP lane where it ran |
 

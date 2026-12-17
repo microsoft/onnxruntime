@@ -61,15 +61,15 @@ Browser and native static-linkage hosts are deferred (R4).
 
 ## EP lane inventory
 
-Derived from checked-in workflow files. R0 re-verifies it against recent CI runs. Build-only lanes do not count. In the
+Derived from checked-in workflow files and confirmed by CI runs. Build-only lanes do not count. In the
 Host column, `onnxruntime_provider_test` means the `onnxruntime_provider_test` conformance host.
 
 | EP | Lanes executing tests today | Host | Remaining lane work |
 | --- | --- | --- | --- |
 | CPU | Windows, Linux, macOS, Android emulator, iOS simulator, Wasm | `onnxruntime_provider_test` | No-exception lanes (R4) |
 | CUDA | Windows; Linux (build/test split); no-cuDNN variants; Windows and Linux CUDA plugin lanes | `onnxruntime_provider_test` for built-in lanes; runner for plugin lanes. The CUDA plugin shares the built-in CUDA EP's kernels, which the built-in lanes test | A runner step with a CUDA plugin profile in the plugin lanes |
-| TensorRT | Windows; Linux (build/test split) | `onnxruntime_provider_test` | TensorRT builds restrict `OpTester` to TensorRT only. Whether built-in TensorRT lanes are required is open; see open questions. |
-| OpenVINO | Windows and Linux, CPU device | `onnxruntime_provider_test` | Whether built-in OpenVINO lanes are required is open; see open questions. |
+| TensorRT | Windows; Linux (build/test split) | `onnxruntime_provider_test` | None. TensorRT builds restrict `OpTester` and the host to TensorRT only. |
+| OpenVINO | Windows and Linux, CPU device | `onnxruntime_provider_test` | None |
 | DirectML | Windows GPU | `onnxruntime_provider_test` | None |
 | WebGPU | Windows (built-in and plugin), macOS arm64, browser | `onnxruntime_provider_test` for built-in lanes; runner for the plugin lane. The static plugin build does not run the cases on WebGPU: it shares the plugin's kernels, which the plugin lane tests | The Linux test job is disabled (build-only); decide whether to re-enable it. The browser needs R4. |
 | XNNPACK | Windows x64, macOS arm64 Debug, iOS simulator | `onnxruntime_provider_test` | None |
@@ -78,7 +78,7 @@ Host column, `onnxruntime_provider_test` means the `onnxruntime_provider_test` c
 
 Not in scope: QNN (its workflow and build definitions no longer run in CI), Vitis AI and Azure (built or smoke-tested
 only), and DNNL, CANN, MIGraphX, RKNPU, SNPE, and VSINPU (no CI lane found). `base_tester.cc` still tries some of
-these, so R0 confirms no hidden lane exists.
+these, but no workflow builds them and runs their tests.
 
 ## Lane readiness
 
@@ -86,16 +86,18 @@ R0 comes first. R1 precedes R2 and R3. R4 and R5 may proceed in parallel.
 
 ### R0: Inventory and decisions
 
-**Status:** in progress. The inventory above is derived from workflow files; the decisions below are open.
+**Status:** done.
 
-- Confirm the inventory against recent CI runs. For each lane, record workflow, OS/arch, device, build variant
-  (shared/static, Debug/Release, sanitizer, no-exceptions), and whether `OpTester` executes there.
-- The goal is that migrated tests keep running in every build variant that runs them today, including Debug, ASan,
-  x86, and no-cuDNN lanes, and no-exception CPU lanes once those run unit tests; dropping a variant needs explicit
-  approval. Minimal builds are out of scope: they disable many operator tests.
-- Decide where EP-specific comparison tolerances live. The design forbids tolerances in profiles, so tests that vary
-  tolerance by EP need a case-level mechanism or another reviewed approach.
-- Define the support-exclusion policy: who reviews skips, how reasons are recorded, and how stale skips are found.
+- The inventory above matches CI: every lane listed runs the cases (R3), including TensorRT and OpenVINO.
+- Migrated tests keep running in every build variant that runs them, including Debug, ASan, x86, and no-cuDNN lanes,
+  since every variant that runs `onnxruntime_provider_test` runs the cases. No-exception CPU lanes join once they run
+  unit tests (R4). Dropping a variant needs explicit approval. Minimal builds are out of scope: they disable many
+  operator tests.
+- EP-specific tolerances go in provider profiles, as per-case overrides with a reason, reported and reviewed like
+  skips. Provider-wide tolerance inflation is not allowed. The format is defined when the first migration needs it;
+  until then, tests whose tolerance varies by EP stay in C++.
+- Each skip has a reason and is reviewed in the pull request that adds it. The `onnxruntime_provider_test`
+  conformance host fails on a built-in profile skip that names no case.
 
 **Exit:** inventory and decisions are recorded here and reviewed by the affected EP owners.
 
@@ -142,7 +144,7 @@ Done:
 
 **Status:** in progress. Every lane that runs `onnxruntime_provider_test` runs the cases, and the Windows WebGPU
 plugin lane runs them through the runner. The CUDA plugin lanes' runner step, the Azure packaging builds listed
-below, and the TensorRT, OpenVINO, and Linux WebGPU decisions remain.
+below, and the Linux WebGPU decision remain.
 
 Built-in lanes need only the generated cases and built-in profiles, since they already run
 `onnxruntime_provider_test`.
@@ -184,7 +186,7 @@ Order of enablement:
 2. CUDA, DirectML, WebGPU, XNNPACK, CoreML, and NNAPI built-in lanes.
 3. Plugin lanes (CUDA and WebGPU plugins) through the runner, starting with the Windows WebGPU plugin lane; then retire
    `onnxruntime_provider_test`'s dynamic plugin EP support for conformance.
-4. TensorRT and OpenVINO if required, and Linux WebGPU if its test job is re-enabled.
+4. Linux WebGPU, if its test job is re-enabled.
 
 **Exit per lane:** all canonical cases execute blocking with retained results, verified target assignment, fallback
 prohibition, and trigger routing.
@@ -275,8 +277,8 @@ XNNPACK skips Transpose, Add, and Mul, and CoreML skips Transpose.
 | QNN | Op builder; opset below 13 reshapes to 2D | Op builder | Op builder | None: QNN workflows no longer run in CI | Not in scope |
 | CoreML | Op builder; opset below 13 reshapes to 2D | Op builder, but partitions of only trivial ops such as Transpose are left to CPU | Op builder | macOS (NeuralNetwork and ML Program formats) | `onnxruntime_provider_test`, both formats; skips Transpose; iOS lane not required |
 | NNAPI | Op builder; opset below 13 reshapes to 2D | Op builder, rank 1 to 4 | Op builder | [Android emulator full build](../../../../.github/workflows/android.yml) | `onnxruntime_provider_test`; minimal-build lane not required |
-| TensorRT | ONNX parser | ONNX parser | ONNX parser | [Windows](../../../../.github/workflows/windows_tensorrt.yml), [Linux](../../../../.github/workflows/linux_tensorrt_ci.yml) (TensorRT-only `OpTester` runs) | `onnxruntime_provider_test`; open whether built-in lanes are required |
-| OpenVINO | Supported op | Supported op | Supported ops | [Windows](../../../../.github/workflows/windows_openvino.yml), [Linux](../../../../.github/workflows/linux_openvino_ci.yml), CPU device | `onnxruntime_provider_test`; open whether built-in lanes are required |
+| TensorRT | ONNX parser | ONNX parser | ONNX parser | [Windows](../../../../.github/workflows/windows_tensorrt.yml), [Linux](../../../../.github/workflows/linux_tensorrt_ci.yml) (TensorRT-only `OpTester` runs) | `onnxruntime_provider_test` |
+| OpenVINO | Supported op | Supported op | Supported ops | [Windows](../../../../.github/workflows/windows_openvino.yml), [Linux](../../../../.github/workflows/linux_openvino_ci.yml), CPU device | `onnxruntime_provider_test` |
 
 The [Windows x64 CPU workflow](../../../../.github/workflows/windows_x64_release_build_x64_release.yml) also ran the
 C++ tests on the example plugin EP, through `onnxruntime_provider_test`'s dynamic plugin EP support. The example plugin
@@ -297,11 +299,6 @@ workflow calls, runs `ai.onnx.Mul.opset7.float32_3x3` on the example plugin thro
 
 ## Open questions
 
-- Can every build variant that runs migrated tests today keep running them, or do some need an approved exception?
-- Are the built-in TensorRT and OpenVINO lanes required? Both run `OpTester` tests on every pull request today, so
-  excluding them means deleting migrated C++ tests reduces their coverage. Both EPs also exist as plugin EPs, which
-  could run the cases through the runner instead; if so, record the reduction as an approved R0 decision.
-- Where EP-specific tolerances live.
 - How to check target assignment for layout-sensitive operators (Conv, pooling, and others) on EPs that prefer the
   NHWC layout, such as XNNPACK, NNAPI, QNN, and CUDA's NHWC variant. Settle this before the first such operator
   migrates. ORT's layout transformer replaces the case's node with one under a generated name (`node1` becomes

@@ -256,9 +256,9 @@ each step. The design choices behind it:
 - Type-specific rules, ordering rules for operators with several valid output orders, and custom checks are added
   when a migration needs them.
 
-A provider might eventually need a narrow tolerance override where its precision requires it. Such an override would
-need a reason, appear in the report, and be reviewed against the migration gates. Provider-wide tolerance inflation
-is not acceptable. The pilot has no overrides.
+An EP may need a looser tolerance for some cases where its precision requires it. Such overrides go in its provider
+profile, per case, with a reason; they appear in the report and are reviewed like skips. Provider-wide tolerance
+inflation is not acceptable. The override format is defined when the first migration needs it.
 
 ## Provider profiles
 
@@ -277,8 +277,8 @@ runtime's. There are two kinds of profile:
 - **Built-in profiles**, read by the `onnxruntime_provider_test` conformance host. It creates EPs with `OpTester`'s
   factories and uses built-in profiles only for their skips. Built-in profiles cannot contain plugin fields.
 
-Capability declarations, tags, and tolerance overrides would need future explicit contracts; profiles don't accept
-them.
+Profiles don't accept tolerance overrides yet (see [Comparison semantics](#comparison-semantics)). Capability
+declarations and tags would need future explicit contracts.
 
 ## Distribution
 
