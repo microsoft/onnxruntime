@@ -9,6 +9,11 @@ namespace onnxruntime {
 
 class MatMulNBitsQLoRAFusion final : public GraphTransformer {
  public:
+  gsl::span<const std::string_view> GetRequiredOpTypes() const override {
+    static constexpr std::array<std::string_view, 1> kOps = {"Add"};
+    return kOps;
+  }
+
   MatMulNBitsQLoRAFusion() : GraphTransformer("MatMulNBitsQLoRAFusion", {kWebGpuExecutionProvider}) {}
   ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(MatMulNBitsQLoRAFusion);
 

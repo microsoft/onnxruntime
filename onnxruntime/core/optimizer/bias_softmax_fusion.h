@@ -13,6 +13,11 @@ Fuse Softmax(Input + Bias))
 */
 class BiasSoftmaxFusion : public GraphTransformer {
  public:
+  gsl::span<const std::string_view> GetRequiredOpTypes() const override {
+    static constexpr std::array<std::string_view, 1> kOps = {"Softmax"};
+    return kOps;
+  }
+
   BiasSoftmaxFusion(const InlinedHashSet<std::string_view>& compatible_execution_providers = {}) noexcept
       : GraphTransformer("BiasSoftmaxFusion", compatible_execution_providers) {}
 

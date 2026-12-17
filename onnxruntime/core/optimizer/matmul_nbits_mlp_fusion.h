@@ -39,7 +39,10 @@ class MatMulNBitsMlpFusion : public GraphTransformer {
 
   bool CanDeferGraphResolve() const override { return true; }
 
-  bool ShouldTriggerAnotherStep() const override { return false; }
+  gsl::span<const std::string_view> GetRequiredOpTypes() const override {
+    static constexpr std::array<std::string_view, 2> kOps = {"MatMulNBits", "MatMulNBitsQLoRA"};
+    return kOps;
+  }
 
  private:
   Status ApplyImpl(Graph& graph, bool& modified, int graph_level, const logging::Logger& logger) const override;

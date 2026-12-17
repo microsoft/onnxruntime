@@ -167,19 +167,19 @@ TEST_F(GraphTransformationTests, GraphTransformerManagerEmitsVerboseTrace) {
                             "Stopping graph transformer iteration for level 1 after step 1 because the graph was not modified.")));
 }
 
-TEST_F(GraphTransformationTests, GraphTransformerManagerSkipsExtraStepAndDefersResolve) {
+TEST_F(GraphTransformationTests, GraphTransformerManagerSkipsMissingOpTypesAndDefersResolve) {
   class ConfigurableTraceTransformer final : public GraphTransformer {
    public:
     ConfigurableTraceTransformer(const std::string& name, bool modify_on_first_call,
-                                 bool defer_resolve, bool trigger_another_step, int& call_count)
+                                 bool defer_resolve, std::vector<std::string_view> required_ops, int& call_count)
         : GraphTransformer(name),
           modify_on_first_call_(modify_on_first_call),
           defer_resolve_(defer_resolve),
-          trigger_another_step_(trigger_another_step),
+          required_ops_(std::move(required_ops)),
           call_count_(call_count) {}
 
     bool CanDeferGraphResolve() const override { return defer_resolve_; }
-    bool ShouldTriggerAnotherStep() const override { return trigger_another_step_; }
+    gsl::span<const std::string_view> GetRequiredOpTypes() const override { return required_ops_; }
 
    private:
     Status ApplyImpl(Graph& /*graph*/, bool& modified, int /*graph_level*/,
@@ -193,7 +193,7 @@ TEST_F(GraphTransformationTests, GraphTransformerManagerSkipsExtraStepAndDefersR
 
     const bool modify_on_first_call_;
     const bool defer_resolve_;
-    const bool trigger_another_step_;
+    const std::vector<std::string_view> required_ops_;
     int& call_count_;
   };
 
@@ -201,33 +201,25 @@ TEST_F(GraphTransformationTests, GraphTransformerManagerSkipsExtraStepAndDefersR
   std::shared_ptr<Model> model;
   ASSERT_STATUS_OK(Model::Load(model_uri, model, nullptr, *logger_));
 
-  // Case 1: Only a non-triggering, defer-resolve transformer modifies the graph -> stops after step 1.
-  int t1_calls = 0;
-  int t2_calls = 0;
-  GraphTransformerManager mgr1{5};
-  ASSERT_STATUS_OK(mgr1.Register(
-      std::make_unique<ConfigurableTraceTransformer>("DeferNoRetrigger", /*modify_on_first_call=*/true,
-                                                     /*defer_resolve=*/true, /*trigger_another_step=*/false, t1_calls),
+  int missing_op_calls = 0;
+  int present_op_calls = 0;
+  GraphTransformerManager mgr{5};
+  ASSERT_STATUS_OK(mgr.Register(
+      std::make_unique<ConfigurableTraceTransformer>("MissingOp", /*modify_on_first_call=*/false,
+                                                     /*defer_resolve=*/false,
+                                                     std::vector<std::string_view>{"Conv", "Gemm"},
+                                                     missing_op_calls),
       TransformerLevel::Level1));
-  ASSERT_STATUS_OK(mgr1.Register(
-      std::make_unique<ConfigurableTraceTransformer>("Observer", /*modify_on_first_call=*/false,
-                                                     /*defer_resolve=*/false, /*trigger_another_step=*/true, t2_calls),
+  ASSERT_STATUS_OK(mgr.Register(
+      std::make_unique<ConfigurableTraceTransformer>("PresentOp", /*modify_on_first_call=*/true,
+                                                     /*defer_resolve=*/true,
+                                                     std::vector<std::string_view>{"Abs"},
+                                                     present_op_calls),
       TransformerLevel::Level1));
-  ASSERT_STATUS_OK(mgr1.ApplyTransformers(model->MainGraph(), TransformerLevel::Level1, *logger_));
-  EXPECT_TRUE(mgr1.IsGraphModified());
-  EXPECT_EQ(t1_calls, 1);
-  EXPECT_EQ(t2_calls, 1);
-
-  // Case 2: A triggering transformer modifies the graph -> runs step 2 until fixpoint.
-  int t3_calls = 0;
-  GraphTransformerManager mgr2{5};
-  ASSERT_STATUS_OK(mgr2.Register(
-      std::make_unique<ConfigurableTraceTransformer>("Retriggering", /*modify_on_first_call=*/true,
-                                                     /*defer_resolve=*/false, /*trigger_another_step=*/true, t3_calls),
-      TransformerLevel::Level1));
-  ASSERT_STATUS_OK(mgr2.ApplyTransformers(model->MainGraph(), TransformerLevel::Level1, *logger_));
-  EXPECT_TRUE(mgr2.IsGraphModified());
-  EXPECT_EQ(t3_calls, 2);
+  ASSERT_STATUS_OK(mgr.ApplyTransformers(model->MainGraph(), TransformerLevel::Level1, *logger_));
+  EXPECT_TRUE(mgr.IsGraphModified());
+  EXPECT_EQ(missing_op_calls, 0);
+  EXPECT_EQ(present_op_calls, 2);
 }
 
 TEST_F(GraphTransformationTests, IdentityElimination) {

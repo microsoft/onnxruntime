@@ -21,6 +21,11 @@ namespace onnxruntime {
  */
 class MatMulScaleFusion : public GraphTransformer {
  public:
+  gsl::span<const std::string_view> GetRequiredOpTypes() const override {
+    static constexpr std::array<std::string_view, 2> kOps = {"MatMul", "FusedMatMul"};
+    return kOps;
+  }
+
   /**
    * Constructor.
    * @param compatible_execution_providers The compatible execution providers.

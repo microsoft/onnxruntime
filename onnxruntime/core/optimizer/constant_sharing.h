@@ -40,8 +40,6 @@ class ConstantSharing : public GraphTransformer {
 
   bool CanDeferGraphResolve() const override { return true; }
 
-  bool ShouldTriggerAnotherStep() const override { return false; }
-
   static constexpr int64_t TENSOR_ELEM_COUNT_THRESHOLD = 8;
 
  private:

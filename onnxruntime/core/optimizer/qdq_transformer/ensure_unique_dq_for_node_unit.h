@@ -28,6 +28,11 @@ namespace onnxruntime {
  */
 class EnsureUniqueDQForNodeUnit : public GraphTransformer {
  public:
+  gsl::span<const std::string_view> GetRequiredOpTypes() const override {
+    static constexpr std::array<std::string_view, 1> kOps = {"DequantizeLinear"};
+    return kOps;
+  }
+
   EnsureUniqueDQForNodeUnit();
 
  private:

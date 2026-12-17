@@ -9,6 +9,11 @@ namespace onnxruntime {
 
 class SliceConcatToSpaceToDepthFusion : public GraphTransformer {
  public:
+  gsl::span<const std::string_view> GetRequiredOpTypes() const override {
+    static constexpr std::array<std::string_view, 1> kOps = {"Concat"};
+    return kOps;
+  }
+
   SliceConcatToSpaceToDepthFusion(const InlinedHashSet<std::string_view>& compatible_execution_providers = {}) noexcept
       : GraphTransformer("SliceConcatToSpaceToDepthFusion", compatible_execution_providers) {}
 

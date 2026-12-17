@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 #pragma once
+#include <array>
 #include <string>
 
 #include "core/common/common.h"
@@ -56,9 +57,9 @@ class GraphTransformer {
          any newly added nodes before the end-of-step Graph::Resolve() runs. */
   virtual bool CanDeferGraphResolve() const { return false; }
 
-  /** Returns true if modifications made by this transformer may expose new opportunities for earlier
-      transformers in the same level and therefore should trigger another fixpoint step. */
-  virtual bool ShouldTriggerAnotherStep() const { return true; }
+  /** Returns operator types such that at least one must be present in the graph (or its subgraphs)
+      for this transformer to match anything. Returning an empty span means the transformer always runs. */
+  virtual gsl::span<const std::string_view> GetRequiredOpTypes() const { return {}; }
 
  protected:
   /** Helper method to call ApplyImpl on any subgraphs in the Node. */

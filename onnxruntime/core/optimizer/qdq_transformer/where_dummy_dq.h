@@ -37,6 +37,11 @@ namespace onnxruntime {
 */
 class WhereDummyDq : public GraphTransformer {
  public:
+  gsl::span<const std::string_view> GetRequiredOpTypes() const override {
+    static constexpr std::array<std::string_view, 1> kOps = {"Where"};
+    return kOps;
+  }
+
   WhereDummyDq() noexcept : GraphTransformer("WhereDummyDq") {}
 
  private:

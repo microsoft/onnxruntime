@@ -4,6 +4,7 @@
 #include "core/optimizer/graph_transformer_mgr.h"
 #include "core/optimizer/rule_based_graph_transformer.h"
 
+#include <algorithm>
 #include <memory>
 #include <string>
 #include <utility>
@@ -12,6 +13,21 @@ using namespace onnxruntime;
 using namespace ::onnxruntime::common;
 
 namespace onnxruntime {
+
+namespace {
+void CollectGraphOpTypes(const Graph& graph, InlinedHashSet<std::string_view>& op_types) {
+  for (const auto& node : graph.Nodes()) {
+    op_types.insert(node.OpType());
+    if (node.ContainsSubgraph()) {
+      for (const auto& entry : node.GetAttributeNameToSubgraphMap()) {
+        if (entry.second != nullptr) {
+          CollectGraphOpTypes(*entry.second, op_types);
+        }
+      }
+    }
+  }
+}
+}  // namespace
 
 common::Status GraphTransformerManager::SetSteps(unsigned steps) {
   steps_ = steps;
@@ -35,6 +51,7 @@ common::Status GraphTransformerManager::ApplyTransformers(Graph& graph, Transfor
   LOGS(logger, VERBOSE) << "Applying " << transformers->second.size() << " graph transformer(s) for level "
                         << static_cast<int>(level) << " for up to " << steps_ << " step(s).";
 
+  InlinedHashSet<std::string_view> present_op_types;
   for (unsigned step = 0; step < steps_; ++step) {
     if (IsLoadCancellationFlagSet()) {
       return ORT_MAKE_STATUS(ONNXRUNTIME, MODEL_LOAD_CANCELED, "Graph transformation canceled due to user request.");
@@ -43,13 +60,24 @@ common::Status GraphTransformerManager::ApplyTransformers(Graph& graph, Transfor
     LOGS(logger, VERBOSE) << "Graph transformer step " << (step + 1) << " of " << steps_
                           << " for level " << static_cast<int>(level) << " started.";
 
+    present_op_types.clear();
+    CollectGraphOpTypes(graph, present_op_types);
+
     bool graph_changed = false;
-    bool trigger_another_step = false;
     bool resolve_pending = false;
     for (const auto& transformer : transformers->second) {
       if (step > 0 && transformer->ShouldOnlyApplyOnce()) {
         LOGS(logger, VERBOSE) << "Skipping graph transformer " << transformer->Name()
                               << " on step " << (step + 1) << " because it should only apply once.";
+        continue;
+      }
+
+      const auto required_ops = transformer->GetRequiredOpTypes();
+      if (!required_ops.empty() &&
+          std::none_of(required_ops.begin(), required_ops.end(),
+                       [&present_op_types](std::string_view op) { return present_op_types.contains(op); })) {
+        LOGS(logger, VERBOSE) << "Skipping graph transformer " << transformer->Name()
+                              << " on step " << (step + 1) << " because none of its required op types are present.";
         continue;
       }
 
@@ -61,10 +89,9 @@ common::Status GraphTransformerManager::ApplyTransformers(Graph& graph, Transfor
       if (modified) {
         graph_changed = true;
         _is_graph_modified = true;
-        if (transformer->ShouldTriggerAnotherStep()) {
-          trigger_another_step = true;
-        }
         resolve_pending = defer_resolve;
+        present_op_types.clear();
+        CollectGraphOpTypes(graph, present_op_types);
       }
     }
 
@@ -81,12 +108,6 @@ common::Status GraphTransformerManager::ApplyTransformers(Graph& graph, Transfor
     if (!graph_changed) {
       LOGS(logger, VERBOSE) << "Stopping graph transformer iteration for level " << static_cast<int>(level)
                             << " after step " << (step + 1) << " because the graph was not modified.";
-      break;
-    }
-
-    if (!trigger_another_step) {
-      LOGS(logger, VERBOSE) << "Stopping graph transformer iteration for level " << static_cast<int>(level)
-                            << " after step " << (step + 1) << " because no further step is needed.";
       break;
     }
   }
