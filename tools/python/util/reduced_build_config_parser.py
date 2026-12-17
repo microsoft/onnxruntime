@@ -177,9 +177,9 @@ def parse_config(config_file: str, enable_type_reduction: bool = False):
 
             for opset in opsets:
                 if domain not in required_ops:
-                    required_ops[domain] = {opset: operators}
+                    required_ops[domain] = {opset: operators.copy()}
                 elif opset not in required_ops[domain]:
-                    required_ops[domain][opset] = operators
+                    required_ops[domain][opset] = operators.copy()
                 else:
                     required_ops[domain][opset].update(operators)
 
