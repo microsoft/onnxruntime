@@ -97,6 +97,9 @@ class PagedAttention final : public CudaKernel {
   // folds the capture-mode check internally, so a shape change or a second worker thread cannot
   // stale a global latch into a hard dispatch failure.
   const AttentionKernelOptions* kernel_options_;
+  // session.kv_cache.cptc_window_bytes, parsed once at construction.
+  uint64_t cptc_window_bytes_{uint64_t{16} << 20};
+  bool cptc_window_bytes_configured_{false};
   mutable std::mutex cptc_window_mutex_;
   mutable std::unique_ptr<PagedCptcWindowState> cptc_window_state_;
 };

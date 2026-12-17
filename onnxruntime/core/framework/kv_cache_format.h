@@ -714,6 +714,11 @@ inline bool ParseKvFormat(std::string_view spec, KvFormat& out, std::string& err
               out.element == KvLogicalType::kFloat8E5M2
           ? 8
           : 16;
+  // CPTC stores trellis codewords, so its encoded width is independent of the logical element width.
+  // ClassifyKvSideCodec validates the supported CPTC bit rates.
+  if (out.encoding == KvEncoding::kCptc && explicit_bits) {
+    return apply_granularity(granularity_override, out);
+  }
   if (explicit_bits && out.bits_per_value != element_bits) {
     err = "KV format bits must match its logical element width.";
     return false;

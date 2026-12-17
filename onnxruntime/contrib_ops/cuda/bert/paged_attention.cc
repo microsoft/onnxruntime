@@ -346,6 +346,11 @@ PagedAttention<T, TK, TV>::PagedAttention(const OpKernelInfo& info)
       skip_sanitizer_cfg == "1" ||
       (skip_sanitizer_cfg.empty() &&
        ParseEnvironmentVariableWithDefault<int>("ORT_PAGED_ATTENTION_SKIP_SANITIZER", 0) != 0);
+  if (const auto cptc_window_bytes = info.GetConfigOptions().GetConfigEntry(kOrtSessionOptionsKvCacheCptcWindowBytes)) {
+    ORT_ENFORCE(TryParseStringWithClassicLocale(*cptc_window_bytes, cptc_window_bytes_),
+                "PagedAttention: invalid ", kOrtSessionOptionsKvCacheCptcWindowBytes, ": ", *cptc_window_bytes);
+    cptc_window_bytes_configured_ = true;
+  }
   if (std::is_same_v<T, BFloat16> && GetDeviceProp().major >= 8) {
     ORT_THROW_IF_ERROR(GetPagedAttentionBf16TcSupport(info.GetExecutionProvider()->GetDeviceId(), bf16_tc_supported_));
   }
@@ -2123,10 +2128,8 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
     ORT_RETURN_IF_NOT(kc_dims[0] == num_device_blocks && kc_dims[1] == block_size &&
                           static_cast<int64_t>(num_device_blocks) * block_size <= std::numeric_limits<int>::max(),
                       "PagedAttention: SealKV CPTC device cache slots must fit in an int32.");
-    uint64_t budget = uint64_t{16} << 20;
-    const auto configured = Info().GetConfigOptions().GetConfigEntry(kOrtSessionOptionsKvCacheCptcWindowBytes);
-    ORT_RETURN_IF_NOT(!configured || TryParseStringWithClassicLocale(*configured, budget),
-                      "PagedAttention: invalid ", kOrtSessionOptionsKvCacheCptcWindowBytes, ": ", *configured);
+    const uint64_t budget = cptc_window_bytes_;
+    const bool configured = cptc_window_bytes_configured_;
     constexpr int kGenerationInput = kv_cache::kPagedCptcCacheGenerationInput;
     const Tensor* generation = context->InputCount() > kGenerationInput ? context->Input<Tensor>(kGenerationInput)
                                                                         : nullptr;
