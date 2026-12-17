@@ -16,6 +16,10 @@
 #include "test/util/include/compare_ortvalue.h"
 #include "test/util/include/default_providers.h"
 
+#if defined(USE_WEBGPU) && !defined(__wasm__) && !defined(ORT_USE_EP_API_ADAPTERS) && !defined(USE_EXTERNAL_DAWN)
+#include "core/providers/webgpu/webgpu_context.h"
+#endif
+
 namespace onnxruntime::test {
 namespace {
 
@@ -157,6 +161,14 @@ TYPED_TEST(WebGpuResizeLayoutExecutionTest, RewrittenResizeMatchesNchw) {
   if (!nhwc_ep) {
     GTEST_SKIP() << "WebGPU execution provider is not available.";
   }
+#if defined(USE_WEBGPU) && !defined(__wasm__) && !defined(ORT_USE_EP_API_ADAPTERS) && !defined(USE_EXTERNAL_DAWN)
+  if constexpr (std::is_same_v<TypeParam, MLFloat16>) {
+    const auto& context = webgpu::WebGpuContextFactory::GetContext(nhwc_ep->GetDeviceId());
+    if (!context.DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
+      GTEST_SKIP() << "WebGPU adapter does not support shader-f16.";
+    }
+  }
+#endif
 
   Model model("WebGpuResizeLayoutExecution", false, ModelMetaData(), PathString(),
               IOnnxRuntimeOpSchemaRegistryList(), {{kOnnxDomain, 18}}, {}, DefaultLoggingManager().DefaultLogger());
