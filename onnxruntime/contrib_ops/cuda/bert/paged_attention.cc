@@ -2119,6 +2119,9 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
     ORT_RETURN_IF_NOT(block_size >= 16 && (block_size % 16) == 0,
                       "PagedAttention: SealKV CPTC requires block_size to be a positive multiple of 16, got ",
                       block_size);
+    ORT_RETURN_IF_NOT(kc_dims[0] == num_device_blocks && kc_dims[1] == block_size &&
+                          static_cast<int64_t>(num_device_blocks) * block_size <= std::numeric_limits<int>::max(),
+                      "PagedAttention: SealKV CPTC device cache slots must fit in an int32.");
     uint64_t budget = uint64_t{16} << 20;
     const auto configured = Info().GetConfigOptions().GetConfigEntry(kOrtSessionOptionsKvCacheCptcWindowBytes);
     ORT_RETURN_IF_NOT(!configured || TryParseStringWithClassicLocale(*configured, budget),

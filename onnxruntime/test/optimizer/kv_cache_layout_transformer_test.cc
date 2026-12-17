@@ -3927,22 +3927,37 @@ TEST_P(PagedAttentionCptcTest, PresetsMatchReference) {
     }
 
     if (kHeadDim == 32) {
-      // Row 0 reuses the first row's live page IDs. Give both rows distinct values and make only
-      // row 1 finish a sub-block during decode; its earlier prefill covers two sub-blocks per page.
+      // Row 0 reuses the first row's live page IDs. An empty middle row shares a cumulative boundary
+      // with row 2, which finishes a sub-block during decode even though row 0 appends more tokens.
       constexpr int kOtherPrefill = 415;
-      auto table = MakeGpuOrtValue({2, kNumBlocks / 2}, i32, bt_d);
+      std::vector<int32_t> batched_table(bt.begin(), bt.begin() + kNumBlocks / 2);
+      batched_table.insert(batched_table.end(), kNumBlocks / 2, -1);
+      batched_table.insert(batched_table.end(), bt.begin() + kNumBlocks / 2, bt.end());
+      void* batch_table_d = UploadToDevice(batched_table);
+      auto release_table = gsl::finally([&]() { cudaFree(batch_table_d); });
+      auto table = MakeGpuOrtValue({3, kNumBlocks / 2}, i32, batch_table_d);
       const std::vector<float> negative(v_f32.size(), -2.0f), positive(v_f32.size(), 1.0f);
       auto check_rows = [](const std::vector<BFloat16>& output, size_t split) {
         for (size_t i = 0; i < output.size(); ++i) {
           ASSERT_NEAR(output[i].ToFloat(), i < split ? -2.0f : 1.0f, 0.05f) << i;
         }
       };
-      ASSERT_STATUS_OK(run_batch({{0, kPreSeq, negative}, {0, kOtherPrefill, positive}}, table, out, sess));
+      ASSERT_STATUS_OK(run_batch({{0, kPreSeq, negative}, {0, 0, positive}, {0, kOtherPrefill, positive}},
+                                 table, out, sess));
       ASSERT_EQ(out.size(), static_cast<size_t>((kPreSeq + kOtherPrefill) * kNumHeads * kHeadDim));
       check_rows(out, kPreSeq * kNumHeads * kHeadDim);
-      ASSERT_STATUS_OK(run_batch({{kPreSeq, 1, negative}, {kOtherPrefill, 1, positive}}, table, out, sess));
-      ASSERT_EQ(out.size(), static_cast<size_t>(2 * kNumHeads * kHeadDim));
-      check_rows(out, kNumHeads * kHeadDim);
+      ASSERT_STATUS_OK(run_batch({{kPreSeq, 3, negative}, {0, 0, positive}, {kOtherPrefill, 1, positive}},
+                                 table, out, sess));
+      ASSERT_EQ(out.size(), static_cast<size_t>(4 * kNumHeads * kHeadDim));
+      check_rows(out, 3 * kNumHeads * kHeadDim);
+
+      // The first partial write must clear both bytes of the split mean scale, including the byte in the
+      // still-unwritten second row. An infinite scale there would poison a later packed-cache read.
+      const size_t page_start = static_cast<size_t>(bt[0]) * kBlockSize * kKvHeads;
+      auto* split_mean_high = static_cast<uint8_t*>(vs_d) + (page_start + kKvHeads) * vl.side_extent + 3;
+      ASSERT_EQ(cudaMemset(split_mean_high, 0x7C, 1), cudaSuccess);
+      ASSERT_STATUS_OK(run_step(0, 1, v_f32, out));
+      EXPECT_EQ(DownloadFromDevice<uint8_t>(split_mean_high, 1)[0], 0);
     }
 
     constexpr int kUnchanged = 129;  // Prefix ends one token into a sub-block that will seal.

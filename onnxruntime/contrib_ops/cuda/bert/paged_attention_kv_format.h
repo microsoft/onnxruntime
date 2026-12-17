@@ -28,11 +28,10 @@ inline constexpr bool IsCptcSideCodec(KvSideCodec c) noexcept {
 }
 
 // Physical-block-tagged BF16 recent-token window (sink + ring) for PagedAttention CPTC.
-// Entries are keyed by a single atomic 64-bit tag packing (block_id, sub_blk, base_pos >> 4)
-// plus a 16-bit valid_mask. An exact packed snapshot detects replacement even when the pool
-// addresses, page IDs, and logical positions stay the same.
+// Entries are keyed by a single atomic 64-bit tag packing the physical and logical sub-block bases
+// plus a 16-bit valid_mask. Packed snapshots detect changes to the packed rows, not their ownership.
 struct PagedCptcRecentCache {
-  uint64_t* sink_tags = nullptr;        // [sink_slots] = packed (block_id, sub_blk, base_pos >> 4) or UINT64_MAX
+  uint64_t* sink_tags = nullptr;        // [sink_slots] = packed (slot_base, pos_base) or UINT64_MAX
   uint32_t* sink_valid_mask = nullptr;  // [sink_slots] = bitmask over 16 slots
   void* sink_k = nullptr;               // [sink_slots, 16, kv_num_heads, head_size] BF16
   void* sink_v = nullptr;               // [sink_slots, 16, kv_num_heads, head_size] BF16

@@ -249,11 +249,10 @@ __device__ __forceinline__ uint32_t PagedWarpReduceMinU32(uint32_t v) {
 #endif
 }
 
-// Packs (block_id [28b], sub_blk [12b], base_pos >> 4 [24b]) into one atomic 64-bit tag (UINT64_MAX = empty).
-__device__ __forceinline__ uint64_t PagedCptcPackTag(int block_id, int sub_blk, int base_pos) {
-  return (static_cast<uint64_t>(static_cast<uint32_t>(block_id) & 0x0FFFFFFFu) << 36) |
-         (static_cast<uint64_t>(static_cast<uint32_t>(sub_blk) & 0xFFFu) << 24) |
-         static_cast<uint64_t>(static_cast<uint32_t>(base_pos >> 4) & 0xFFFFFFu);
+// The physical and logical sub-block bases each fit in a nonnegative int32.
+__device__ __forceinline__ uint64_t PagedCptcPackTag(int block_id, int sub_blk, int block_size, int base_pos) {
+  const uint32_t slot_base = static_cast<uint32_t>(block_id) * block_size + 16 * sub_blk;
+  return (static_cast<uint64_t>(slot_base) << 32) | static_cast<uint32_t>(base_pos);
 }
 
 __device__ __forceinline__ int PagedCptcPoolSlot(const PagedCptcRecentCache& w, bool is_sink,
@@ -285,10 +284,10 @@ __global__ void PagedCptcSnapshotKernel(KvTieredSet pools, KvFormatPagedAttentio
   if (tag == UINT64_MAX) return;
   const uint32_t mask = masks[idx];
   if (!(mask & kCptcValidRows) || (kSave && !(mask & kCptcSnapshotDirty))) return;
-  const int page = static_cast<int>(tag >> 36);
-  const int sub_block = static_cast<int>((tag >> 24) & 0xFFF);
-  if (page >= p.num_device_blocks || sub_block >= p.block_size / 16 ||
-      (!kSave && (mask & kCptcSnapshotDirty))) {
+  const int slot_base = static_cast<int>(tag >> 32);
+  const int page = slot_base / p.block_size;
+  const int sub_block = (slot_base % p.block_size) >> 4;
+  if (page >= p.num_device_blocks || (!kSave && (mask & kCptcSnapshotDirty))) {
     if (threadIdx.x == 0) tags[idx] = UINT64_MAX;
     return;
   }
@@ -363,7 +362,7 @@ __global__ void PagedCptcValidateRollbackKernel(const uint8_t* k_side_dev, const
     const auto* tags = is_sink ? p.cptc_window.sink_tags : p.cptc_window.ring_tags;
     const auto* masks = is_sink ? p.cptc_window.sink_valid_mask : p.cptc_window.ring_valid_mask;
     const uint32_t keep = (1u << retained) - 1u;
-    if (tags[idx] == PagedCptcPackTag(page, sub_block, sub_base) && (masks[idx] & keep) == keep) return;
+    if (tags[idx] == PagedCptcPackTag(page, sub_block, p.block_size, sub_base) && (masks[idx] & keep) == keep) return;
   }
 
   // A nonzero mean could only have been written with all 16 rows present. Without the retained BF16 rows,
@@ -444,6 +443,7 @@ __device__ __forceinline__ bool PagedCptcTryReadWindow(const PagedCptcRecentCach
                                                        bool is_val,
                                                        int block_id,
                                                        int slot_in_block,
+                                                       int block_size,
                                                        int pos,
                                                        int kv_head,
                                                        int kv_num_heads,
@@ -459,7 +459,7 @@ __device__ __forceinline__ bool PagedCptcTryReadWindow(const PagedCptcRecentCach
   const int idx = PagedCptcPoolSlot(w, is_sink, block_id, sub_blk);
   const uint64_t* tags = is_sink ? w.sink_tags : w.ring_tags;
   const uint32_t* masks = is_sink ? w.sink_valid_mask : w.ring_valid_mask;
-  if (tags[idx] != PagedCptcPackTag(block_id, sub_blk, pos & ~15) ||
+  if (tags[idx] != PagedCptcPackTag(block_id, sub_blk, block_size, pos & ~15) ||
       ((masks[idx] & (1u << slot_in_sub)) == 0u)) {
     return false;
   }
@@ -700,7 +700,7 @@ __global__ void PagedCptcPrepareWindowTagsKernel(const int32_t* __restrict__ blo
   const int sub_base = pos & ~15;
   const int new_len = past_len + (cu_q[b + 1] - cu_q[b]);
   const bool in_sink = sub_base < win.sink_tokens;
-  const uint64_t full_tag = PagedCptcPackTag(block_id, sub_blk, sub_base);
+  const uint64_t full_tag = PagedCptcPackTag(block_id, sub_blk, block_size, sub_base);
 
   if (!is_sub_start) {
     // Mid-sub-block append (or speculative rollback into an existing sub-block): trim any valid bits >= (past_len & 15).
@@ -722,7 +722,7 @@ __global__ void PagedCptcPrepareWindowTagsKernel(const int32_t* __restrict__ blo
     if (win.ring_slots > 0) {
       const int idx = PagedCptcPoolSlot(win, false, block_id, sub_blk);
       const uint64_t old = win.ring_tags[idx];
-      if (old != UINT64_MAX && (old >> 24) == (full_tag >> 24)) {
+      if (old != UINT64_MAX && (old >> 32) == (full_tag >> 32)) {
         atomicCAS(reinterpret_cast<unsigned long long*>(&win.ring_tags[idx]),
                   static_cast<unsigned long long>(old),
                   static_cast<unsigned long long>(UINT64_MAX));
@@ -827,7 +827,7 @@ __global__ void PagedCptcAppendBoundaryKernel(const T* __restrict__ src,
   const int slot_in_sub = slot_in_block & 15;
   const bool is_sink = pos < win.sink_tokens;
   const int pool_slots = is_sink ? win.sink_slots : win.ring_slots;
-  const uint64_t full_tag = PagedCptcPackTag(block_id, sub_blk, sub_base);
+  const uint64_t full_tag = PagedCptcPackTag(block_id, sub_blk, block_size, sub_base);
   if (pool_slots > 0) {
     const int idx = PagedCptcPoolSlot(win, is_sink, block_id, sub_blk);
     const uint64_t* tags = is_sink ? win.sink_tags : win.ring_tags;
@@ -1000,7 +1000,7 @@ __global__ void __launch_bounds__(32 * kWarps, 1) PagedCptcSealSubBlocksKernel(
   const int warp = tid >> 5;
   const int lane = tid & 31;
 
-  const uint64_t full_tag = PagedCptcPackTag(block_id, sub_blk, pos_base);
+  const uint64_t full_tag = PagedCptcPackTag(block_id, sub_blk, block_size, pos_base);
   if (from_src) {
     const int tok_base = token_end - 15;
     int idx = (populate_win && pool_slots > 0) ? PagedCptcPoolSlot(win, is_sink, block_id, sub_blk) : -1;
@@ -1315,7 +1315,8 @@ __global__ void KvFormatPagedDecodeSplitKernel(const T* __restrict__ query,
         if (current) {
           kv = static_cast<float>(static_cast<const T*>(params.cptc_current_key)[current_offset + c]);
         } else if (!IsCptcSideCodec(params.k_rt.codec) ||
-                   !PagedCptcTryReadWindow(params.cptc_window, /*is_val=*/false, block_id, slot_in_block, pos, kv_head,
+                   !PagedCptcTryReadWindow(params.cptc_window, /*is_val=*/false, block_id, slot_in_block,
+                                           params.block_size, pos, kv_head,
                                            params.kv_num_heads, head_size, c, kv)) {
           kv = KvReadDecodedChannel(k_blk, ks_blk, k_static_scale, slot_in_block, kv_head,
                                     params.kv_num_heads, head_size, c, params.k_rt);
@@ -1353,7 +1354,8 @@ __global__ void KvFormatPagedDecodeSplitKernel(const T* __restrict__ query,
         if (current) {
           vv = static_cast<float>(static_cast<const T*>(params.cptc_current_value)[current_offset + c]);
         } else if (!IsCptcSideCodec(params.v_rt.codec) ||
-                   !PagedCptcTryReadWindow(params.cptc_window, /*is_val=*/true, block_id, slot_in_block, pos, kv_head,
+                   !PagedCptcTryReadWindow(params.cptc_window, /*is_val=*/true, block_id, slot_in_block,
+                                           params.block_size, pos, kv_head,
                                            params.kv_num_heads, head_size, c, vv)) {
           vv = KvReadDecodedChannel(v_blk, vs_blk, v_static_scale, slot_in_block, kv_head,
                                     params.kv_num_heads, head_size, c, params.v_rt);
