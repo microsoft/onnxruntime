@@ -16,7 +16,7 @@ Fuse Add + Dropout + optional Add to BiasDropoutFusion
 class BiasDropoutFusion : public GraphTransformer {
  public:
   gsl::span<const std::string_view> GetRequiredOpTypes() const override {
-    static constexpr std::array<std::string_view, 1> kOps = {"Dropout"};
+    static constexpr std::array<std::string_view, 2> kOps = {"Dropout", "BitmaskDropout"};
     return kOps;
   }
 

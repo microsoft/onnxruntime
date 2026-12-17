@@ -172,21 +172,32 @@ TEST_F(GraphTransformationTests, GraphTransformerManagerSkipsMissingOpTypesAndDe
    public:
     ConfigurableTraceTransformer(const std::string& name, bool modify_on_first_call,
                                  bool defer_resolve, std::vector<std::string_view> required_ops, int& call_count,
-                                 const InlinedHashSet<std::string_view>& compatible_eps = {})
+                                 const InlinedHashSet<std::string_view>& compatible_eps = {},
+                                 NodeIndex* added_node_index = nullptr)
         : GraphTransformer(name, compatible_eps),
           modify_on_first_call_(modify_on_first_call),
           defer_resolve_(defer_resolve),
           required_ops_(std::move(required_ops)),
-          call_count_(call_count) {}
+          call_count_(call_count),
+          added_node_index_(added_node_index) {}
 
     bool CanDeferGraphResolve() const override { return defer_resolve_; }
     gsl::span<const std::string_view> GetRequiredOpTypes() const override { return required_ops_; }
 
    private:
-    Status ApplyImpl(Graph& /*graph*/, bool& modified, int /*graph_level*/,
+    Status ApplyImpl(Graph& graph, bool& modified, int /*graph_level*/,
                      const logging::Logger& /*logger*/) const override {
       ++call_count_;
       if (modify_on_first_call_ && call_count_ == 1) {
+        NodeArg* input_arg = const_cast<NodeArg*>(graph.GetInputs().front());
+        NodeArg& output_arg = graph.GetOrCreateNodeArg(graph.GenerateNodeArgName("deferred_id_out"),
+                                                       input_arg->TypeAsProto());
+        Node& added = graph.AddNode(graph.GenerateNodeName("deferred_id"), "Identity",
+                                    "test deferred resolve node", {input_arg}, {&output_arg});
+        added.SetExecutionProviderType(kCpuExecutionProvider);
+        if (added_node_index_ != nullptr) {
+          *added_node_index_ = added.Index();
+        }
         modified = true;
       }
       return Status::OK();
@@ -196,6 +207,31 @@ TEST_F(GraphTransformationTests, GraphTransformerManagerSkipsMissingOpTypesAndDe
     const bool defer_resolve_;
     const std::vector<std::string_view> required_ops_;
     int& call_count_;
+    NodeIndex* added_node_index_;
+  };
+
+  class ResolveObserverTransformer final : public GraphTransformer {
+   public:
+    ResolveObserverTransformer(NodeIndex& watched_node_index, bool& observed_unresolved_in_step1)
+        : GraphTransformer("ResolveObserver"),
+          watched_node_index_(watched_node_index),
+          observed_unresolved_in_step1_(observed_unresolved_in_step1) {}
+
+   private:
+    Status ApplyImpl(Graph& graph, bool& modified, int /*graph_level*/,
+                     const logging::Logger& /*logger*/) const override {
+      modified = false;
+      if (!checked_) {
+        checked_ = true;
+        const Node* watched = graph.GetNode(watched_node_index_);
+        observed_unresolved_in_step1_ = (watched != nullptr && watched->Op() == nullptr);
+      }
+      return Status::OK();
+    }
+
+    NodeIndex& watched_node_index_;
+    bool& observed_unresolved_in_step1_;
+    mutable bool checked_ = false;
   };
 
   constexpr const ORTCHAR_T* model_uri = MODEL_FOLDER "abs-id-max.onnx";
@@ -205,6 +241,8 @@ TEST_F(GraphTransformationTests, GraphTransformerManagerSkipsMissingOpTypesAndDe
   int missing_op_calls = 0;
   int present_op_calls = 0;
   int mismatched_ep_calls = 0;
+  NodeIndex added_node_index = 0;
+  bool observed_unresolved_in_step1 = false;
   for (auto& node : model->MainGraph().Nodes()) {
     node.SetExecutionProviderType(kCpuExecutionProvider);
   }
@@ -227,13 +265,36 @@ TEST_F(GraphTransformationTests, GraphTransformerManagerSkipsMissingOpTypesAndDe
                                                      /*defer_resolve=*/true,
                                                      std::vector<std::string_view>{"Abs"},
                                                      present_op_calls,
-                                                     InlinedHashSet<std::string_view>{kCpuExecutionProvider}),
+                                                     InlinedHashSet<std::string_view>{kCpuExecutionProvider},
+                                                     &added_node_index),
+      TransformerLevel::Level1));
+  ASSERT_STATUS_OK(mgr.Register(
+      std::make_unique<ResolveObserverTransformer>(added_node_index, observed_unresolved_in_step1),
       TransformerLevel::Level1));
   ASSERT_STATUS_OK(mgr.ApplyTransformers(model->MainGraph(), TransformerLevel::Level1, *logger_));
   EXPECT_TRUE(mgr.IsGraphModified());
   EXPECT_EQ(missing_op_calls, 0);
   EXPECT_EQ(mismatched_ep_calls, 0);
   EXPECT_EQ(present_op_calls, 2);
+  EXPECT_TRUE(observed_unresolved_in_step1);
+  const Node* resolved_node = model->MainGraph().GetNode(added_node_index);
+  ASSERT_NE(resolved_node, nullptr);
+  EXPECT_NE(resolved_node->Op(), nullptr);
+
+  // Direct Apply() defaults to defer_resolve=false and must resolve the edited graph immediately.
+  std::shared_ptr<Model> direct_model;
+  ASSERT_STATUS_OK(Model::Load(model_uri, direct_model, nullptr, *logger_));
+  int direct_calls = 0;
+  NodeIndex direct_added_node_index = 0;
+  ConfigurableTraceTransformer direct_transformer(
+      "DirectApply", /*modify_on_first_call=*/true, /*defer_resolve=*/true,
+      std::vector<std::string_view>{"Abs"}, direct_calls, {}, &direct_added_node_index);
+  bool direct_modified = false;
+  ASSERT_STATUS_OK(direct_transformer.Apply(direct_model->MainGraph(), direct_modified, *logger_));
+  EXPECT_TRUE(direct_modified);
+  const Node* direct_resolved_node = direct_model->MainGraph().GetNode(direct_added_node_index);
+  ASSERT_NE(direct_resolved_node, nullptr);
+  EXPECT_NE(direct_resolved_node->Op(), nullptr);
 }
 
 TEST_F(GraphTransformationTests, IdentityElimination) {

@@ -15,7 +15,7 @@ Fuse multiple Gather/Slice nodes that consuming one output to one Split node.
 class GatherSliceToSplitFusion : public GraphTransformer {
  public:
   gsl::span<const std::string_view> GetRequiredOpTypes() const override {
-    static constexpr std::array<std::string_view, 1> kOps = {"Gather"};
+    static constexpr std::array<std::string_view, 2> kOps = {"Gather", "Slice"};
     return kOps;
   }
 

@@ -17,19 +17,18 @@ namespace onnxruntime {
 namespace {
 struct GraphOpEpSummary {
   InlinedHashSet<std::string_view> present_eps;
-  InlinedHashMap<std::string_view, InlinedHashSet<std::string_view>> op_to_eps;
+  InlinedHashSet<std::string_view> present_op_types;
 
   void Clear() {
     present_eps.clear();
-    op_to_eps.clear();
+    present_op_types.clear();
   }
 };
 
 void CollectGraphOpEpSummary(const Graph& graph, GraphOpEpSummary& summary) {
   for (const auto& node : graph.Nodes()) {
-    const std::string_view ep = node.GetExecutionProviderType();
-    summary.present_eps.insert(ep);
-    summary.op_to_eps[node.OpType()].insert(ep);
+    summary.present_eps.insert(node.GetExecutionProviderType());
+    summary.present_op_types.insert(node.OpType());
     if (node.ContainsSubgraph()) {
       for (const auto& entry : node.GetAttributeNameToSubgraphMap()) {
         if (entry.second != nullptr) {
@@ -50,16 +49,15 @@ bool HasCompatibleEp(const InlinedHashSet<std::string_view>& present_eps,
 }
 
 bool ShouldSkipTransformer(const GraphTransformer& transformer, const GraphOpEpSummary& summary) {
-  const auto& compatible_eps = transformer.GetCompatibleExecutionProviders();
+  if (!HasCompatibleEp(summary.present_eps, transformer.GetCompatibleExecutionProviders())) {
+    return true;
+  }
   const auto required_ops = transformer.GetRequiredOpTypes();
   if (required_ops.empty()) {
-    return !HasCompatibleEp(summary.present_eps, compatible_eps);
+    return false;
   }
   return std::none_of(required_ops.begin(), required_ops.end(),
-                      [&summary, &compatible_eps](std::string_view op) {
-                        const auto it = summary.op_to_eps.find(op);
-                        return it != summary.op_to_eps.end() && HasCompatibleEp(it->second, compatible_eps);
-                      });
+                      [&summary](std::string_view op) { return summary.present_op_types.contains(op); });
 }
 }  // namespace
 
