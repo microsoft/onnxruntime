@@ -58,8 +58,12 @@ TEST(CApiTest, minimal_session_options_reject_kv_cache_config) {
   const OrtApi& api = Ort::GetApi();
   Ort::Status status{api.AddSessionConfigEntry(options, kOrtSessionOptionsKvCachePreset, "k8v4")};
   ASSERT_EQ(status.GetErrorCode(), ORT_NOT_IMPLEMENTED);
+  ASSERT_EQ(status.GetErrorMessage(), kOrtSessionOptionsKvCachePreset);
   ASSERT_FALSE(options.HasConfigEntry(kOrtSessionOptionsKvCachePreset));
   options.AddConfigEntry(kOrtSessionOptionsKvCachePreset, "");
+  options.AddConfigEntry("session.kv_cache_other", "1");
+  Ort::Status invalid{api.AddSessionConfigEntry(options, nullptr, "k8v4")};
+  EXPECT_EQ(invalid.GetErrorCode(), ORT_INVALID_ARGUMENT);
 }
 #endif
 

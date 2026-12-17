@@ -422,15 +422,17 @@ OrtStatus* ParseExecutionMode(const char* value, ExecutionMode& out) {
 ORT_API_STATUS_IMPL(OrtApis::AddSessionConfigEntry, _Inout_ OrtSessionOptions* options,
                     _In_z_ const char* config_key, _In_z_ const char* config_value) {
   API_IMPL_BEGIN
-  if (options == nullptr || config_key == nullptr || config_value == nullptr) {
-    return OrtApis::CreateStatus(ORT_INVALID_ARGUMENT,
-                                 "AddSessionConfigEntry: options, config_key, and config_value must be non-null");
-  }
-
+  const bool valid_args = options != nullptr && config_key != nullptr && config_value != nullptr;
+  constexpr char kInvalidArgs[] = "AddSessionConfigEntry: options, config_key, and config_value must be non-null";
 #if defined(ORT_MINIMAL_BUILD) && !defined(ORT_EXTENDED_MINIMAL_BUILD) && !defined(USE_CUDA) && !defined(USE_WEBGPU)
   constexpr char kKvPrefix[] = "session.kv_cache.";
-  if (*config_value != '\0' && std::strncmp(config_key, kKvPrefix, sizeof(kKvPrefix) - 1) == 0) {
-    return OrtApis::CreateStatus(ORT_NOT_IMPLEMENTED, "KV cache options unsupported.");
+  if (!valid_args || (std::strncmp(config_key, kKvPrefix, sizeof(kKvPrefix) - 1) == 0 && *config_value != '\0')) {
+    return OrtApis::CreateStatus(valid_args ? ORT_NOT_IMPLEMENTED : ORT_INVALID_ARGUMENT,
+                                 valid_args ? config_key : kInvalidArgs);
+  }
+#else
+  if (!valid_args) {
+    return OrtApis::CreateStatus(ORT_INVALID_ARGUMENT, kInvalidArgs);
   }
 #endif
 
