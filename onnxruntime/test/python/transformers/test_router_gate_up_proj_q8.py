@@ -230,6 +230,21 @@ class TestRouterGateUpProjShexpQ8(unittest.TestCase):
                 expected = K * value * beta / 256
                 np.testing.assert_allclose(act, expected, rtol=0.02, atol=0)
 
+    def test_q8_w8a8_nonfinite_weight_scale(self):
+        if torch.cuda.get_device_capability()[0] < 12:
+            self.skipTest("W8A8 prefill needs CUDA SM120+")
+        weight = torch.zeros(K, N)
+        weight[:, ROUTER:] = 2.0**30
+        model = build_model(TensorProto.BFLOAT16, weight, torch.bfloat16)
+        feeds = {"x": np.ones((256, K), dtype=np.float32)}
+        for w8a8 in ("0", "1"):
+            with self.subTest(w8a8=w8a8):
+                so = ort.SessionOptions()
+                so.add_session_config_entry(Q8_OPTION, "1")
+                so.add_session_config_entry(W8A8_OPTION, w8a8)
+                session = ort.InferenceSession(model, so, providers=["CUDAExecutionProvider"])
+                self.assertTrue(np.isnan(session.run(["act"], feeds)[0]).all())
+
     def test_invalid_option(self):
         model = build_model(TensorProto.FLOAT16, torch.zeros(K, N), torch.float16)
         for option in (Q8_OPTION, W8A8_OPTION):
