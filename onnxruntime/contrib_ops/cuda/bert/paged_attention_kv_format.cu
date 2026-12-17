@@ -237,6 +237,7 @@ __global__ void KvFormatAppendSideWarpKernel(const T* __restrict__ src,
 
 constexpr uint32_t kCptcValidRows = 0xFFFFu;
 constexpr uint32_t kCptcSnapshotDirty = 1u << 16;
+constexpr uint32_t kCptcRetainedPrefix = 1u << 17;
 constexpr int32_t kCptcUnsupportedRollback = 2;
 
 __device__ __forceinline__ uint32_t PagedWarpReduceMinU32(uint32_t v) {
@@ -340,11 +341,11 @@ __global__ void PagedCptcSnapshotKernel(KvTieredSet pools, KvFormatPagedAttentio
   }
 }
 
-__global__ void PagedCptcValidateRollbackKernel(const uint8_t* k_side_dev, const uint8_t* v_side_dev,
-                                                const int32_t* block_table,
-                                                const int32_t* past_seqlens, const int32_t* cu_q,
-                                                const int32_t* seq_valid, KvFormatPagedAttentionParams p,
-                                                int32_t* err_flag) {
+__global__ void PagedCptcReserveRollbackKernel(const uint8_t* k_side_dev, const uint8_t* v_side_dev,
+                                               const int32_t* block_table,
+                                               const int32_t* past_seqlens, const int32_t* cu_q,
+                                               const int32_t* seq_valid, KvFormatPagedAttentionParams p,
+                                               int32_t* err_flag) {
   const int b = blockIdx.x * blockDim.x + threadIdx.x;
   if (b >= p.batch_size || (seq_valid && !seq_valid[b]) || cu_q[b] == cu_q[b + 1]) return;
   const int past = past_seqlens[b];
@@ -360,9 +361,15 @@ __global__ void PagedCptcValidateRollbackKernel(const uint8_t* k_side_dev, const
   if (slots > 0) {
     const int idx = PagedCptcPoolSlot(p.cptc_window, is_sink, page, sub_block);
     const auto* tags = is_sink ? p.cptc_window.sink_tags : p.cptc_window.ring_tags;
-    const auto* masks = is_sink ? p.cptc_window.sink_valid_mask : p.cptc_window.ring_valid_mask;
     const uint32_t keep = (1u << retained) - 1u;
-    if (tags[idx] == PagedCptcPackTag(page, sub_block, p.block_size, sub_base) && (masks[idx] & keep) == keep) return;
+    if (tags[idx] == PagedCptcPackTag(page, sub_block, p.block_size, sub_base)) {
+      auto* masks = is_sink ? p.cptc_window.sink_valid_mask : p.cptc_window.ring_valid_mask;
+      const uint32_t existing = atomicAnd(&masks[idx], keep | kCptcRetainedPrefix | kCptcSnapshotDirty);
+      if ((existing & keep) == keep) {
+        atomicOr(&masks[idx], kCptcRetainedPrefix);
+        return;
+      }
+    }
   }
 
   // A nonzero mean could only have been written with all 16 rows present. Without the retained BF16 rows,
@@ -674,7 +681,7 @@ __global__ void PagedCptcCopyWindowTagsKernel(PagedCptcRecentCache source, Paged
   const uint64_t tag = (sink ? source.sink_tags : source.ring_tags)[index];
   (sink ? destination.sink_tags : destination.ring_tags)[index] = tag;
   (sink ? destination.sink_valid_mask : destination.ring_valid_mask)[index] =
-      tag == UINT64_MAX ? 0u : (sink ? source.sink_valid_mask : source.ring_valid_mask)[index];
+      tag == UINT64_MAX ? 0u : (sink ? source.sink_valid_mask : source.ring_valid_mask)[index] & ~kCptcRetainedPrefix;
 }
 
 // Pass 1 (once per K+V append): reset tagged window entries for any touched sub-block starting at slot 0
@@ -690,65 +697,50 @@ __global__ void PagedCptcPrepareWindowTagsKernel(const int32_t* __restrict__ blo
                                                  int dev_num_slots,
                                                  int max_blocks_per_seq,
                                                  PagedCptcRecentCache win,
+                                                 const int32_t* rollback,
                                                  int32_t* __restrict__ err_flag) {
   const int token = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (token >= token_count) return;
+  if (token >= token_count || *rollback != 0) return;
   const int b = KvFindBatch(token, cu_q, batch_size);
   if (b < 0 || (seq_valid != nullptr && seq_valid[b] == 0)) return;
   const int past_len = past_seqlens[b];
   const int pos = past_len + (token - cu_q[b]);
-  const bool is_sub_start = (pos & 15) == 0;
-  const bool is_mid_resume = (token == cu_q[b]) && ((past_len & 15) != 0);
-  if (!is_sub_start && !is_mid_resume) return;
+  if ((pos & 15) != 0) return;
 
-  const int slot = KvResolveWriteSlot(token, slot_mapping, block_table, past_seqlens, cu_q, seq_valid,
-                                      batch_size, max_blocks_per_seq, block_size);
+  const int64_t slot = KvResolveWriteSlot(token, slot_mapping, block_table, past_seqlens, cu_q, seq_valid,
+                                          batch_size, max_blocks_per_seq, block_size);
   if (slot < 0) return;
   if (slot >= dev_num_slots) {
     if (err_flag != nullptr) atomicExch(err_flag, 1);
     return;
   }
-  const int block_id = slot / block_size;
-  const int sub_blk = (slot % block_size) >> 4;
-  const int sub_base = pos & ~15;
+  const int block_id = static_cast<int>(slot / block_size);
+  const int sub_blk = static_cast<int>((slot % block_size) >> 4);
+  const int sub_base = pos;
   const int new_len = past_len + (cu_q[b + 1] - cu_q[b]);
   const bool in_sink = sub_base < win.sink_tokens;
   const uint64_t full_tag = PagedCptcPackTag(block_id, sub_blk, block_size, sub_base);
-
-  if (!is_sub_start) {
-    // Mid-sub-block append (or speculative rollback into an existing sub-block): trim any valid bits >= (past_len & 15).
-    const int pool_slots = in_sink ? win.sink_slots : win.ring_slots;
-    if (pool_slots <= 0) return;
-    const int idx = PagedCptcPoolSlot(win, in_sink, block_id, sub_blk);
-    const uint64_t* tags = in_sink ? win.sink_tags : win.ring_tags;
-    uint32_t* masks = in_sink ? win.sink_valid_mask : win.ring_valid_mask;
-    if (tags[idx] == full_tag) {
-      atomicAnd(&masks[idx], (1u << (past_len & 15)) - 1u);
-    }
-    return;
-  }
-
-  const bool in_tail_ring = sub_base >= (new_len - 256);
-  const bool is_partial = (sub_base + 15) >= new_len;
-  if (!in_sink && !in_tail_ring && !is_partial) {
-    // Interior rewritten physical block: invalidate any stale ring entry belonging to this (block_id, sub_blk).
-    if (win.ring_slots > 0) {
-      const int idx = PagedCptcPoolSlot(win, false, block_id, sub_blk);
-      const uint64_t old = win.ring_tags[idx];
-      if (old != UINT64_MAX && (old >> 32) == (full_tag >> 32)) {
-        atomicCAS(reinterpret_cast<unsigned long long*>(&win.ring_tags[idx]),
-                  static_cast<unsigned long long>(old),
-                  static_cast<unsigned long long>(UINT64_MAX));
-      }
-    }
-    return;
-  }
 
   const int pool_slots = in_sink ? win.sink_slots : win.ring_slots;
   if (pool_slots <= 0) return;
   const int idx = PagedCptcPoolSlot(win, in_sink, block_id, sub_blk);
   uint64_t* tags = in_sink ? win.sink_tags : win.ring_tags;
   uint32_t* masks = in_sink ? win.sink_valid_mask : win.ring_valid_mask;
+  if (atomicOr(&masks[idx], 0u) & kCptcRetainedPrefix) return;
+
+  const bool in_tail_ring = sub_base >= (new_len - 256);
+  const bool is_partial = (sub_base + 15) >= new_len;
+  if (!in_sink && !in_tail_ring && !is_partial) {
+    // Interior rewritten physical block: invalidate any stale ring entry belonging to this (block_id, sub_blk).
+    const uint64_t old = tags[idx];
+    if (old != UINT64_MAX && (old >> 32) == (full_tag >> 32)) {
+      atomicCAS(reinterpret_cast<unsigned long long*>(&tags[idx]),
+                static_cast<unsigned long long>(old),
+                static_cast<unsigned long long>(UINT64_MAX));
+    }
+    return;
+  }
+
   atomicExch(reinterpret_cast<unsigned long long*>(&tags[idx]), static_cast<unsigned long long>(full_tag));
   atomicExch(&masks[idx], 0u);
 }
@@ -816,7 +808,7 @@ __global__ void PagedCptcAppendBoundaryKernel(const T* __restrict__ src,
   // Interior full 16-token sub-blocks contained in `src` are handled directly by PagedCptcSealSubBlocksKernel.
   if (sub_base >= past_len && (sub_base + 15) < new_len) return;
 
-  int slot = 0;
+  int64_t slot = 0;
   if (lane == 0) {
     slot = KvResolveWriteSlot(token, slot_mapping, block_table, past_seqlens, cu_q, seq_valid,
                               batch_size, max_blocks_per_seq, block_size);
@@ -834,8 +826,8 @@ __global__ void PagedCptcAppendBoundaryKernel(const T* __restrict__ src,
   for (int r = 0; r < R; ++r) vals[r] = static_cast<float>(row_src[lane + 32 * r]);
   KvRhtForwardWarp<HeadDim>(vals, lane);
 
-  const int block_id = slot / block_size;
-  const int slot_in_block = slot - block_id * block_size;
+  const int block_id = static_cast<int>(slot / block_size);
+  const int slot_in_block = static_cast<int>(slot % block_size);
   const int sub_blk = slot_in_block >> 4;
   const int slot_in_sub = slot_in_block & 15;
   const bool is_sink = pos < win.sink_tokens;
@@ -991,15 +983,15 @@ __global__ void __launch_bounds__(32 * kWarps, 1) PagedCptcSealSubBlocksKernel(
 
   const int pos_base = pos_end & ~15;
   const int rows = pos_end - pos_base + 1;
-  const int slot_end = KvResolveWriteSlot(token_end, slot_mapping, block_table, past_seqlens, cu_q, seq_valid,
-                                          batch_size, max_blocks_per_seq, block_size);
+  const int64_t slot_end = KvResolveWriteSlot(token_end, slot_mapping, block_table, past_seqlens, cu_q, seq_valid,
+                                              batch_size, max_blocks_per_seq, block_size);
   if (slot_end < 0) return;
   if (slot_end >= dev_num_slots) {
     if (threadIdx.x == 0 && err_flag != nullptr) atomicExch(err_flag, 1);
     return;
   }
-  const int block_id = slot_end / block_size;
-  const int slot_in_block_end = slot_end - block_id * block_size;
+  const int block_id = static_cast<int>(slot_end / block_size);
+  const int slot_in_block_end = static_cast<int>(slot_end % block_size);
   const int sub_blk = slot_in_block_end >> 4;
   const int base_slot_in_block = sub_blk * 16;
   const int base_global_slot = block_id * block_size + base_slot_in_block;
@@ -1819,26 +1811,25 @@ Status LaunchPagedCptcAppendPair(const T* key,
     PagedCptcCopyWindowTagsKernel<false><<<metadata_blocks, kMetadataThreads, 0, stream>>>(
         params.cptc_window, pending.cptc_window, params.cptc_rollback);
     CUDA_RETURN_IF_ERROR(cudaGetLastError());
-
-    const int dev_num_slots = params.num_device_blocks * params.block_size;
-    constexpr int kThreads = 256;
-    const int blocks = (params.token_count + kThreads - 1) / kThreads;
-    PagedCptcPrepareWindowTagsKernel<<<blocks, kThreads, 0, stream>>>(
-        block_table, past_seqlens, cumulative_seqlens_q, sequence_validity, slot_mapping,
-        params.batch_size, params.token_count, params.block_size, dev_num_slots,
-        params.max_num_blocks_per_seq, pending.cptc_window, err_flag);
-    CUDA_RETURN_IF_ERROR(cudaGetLastError());
   }
   if (params.cptc_rollback != nullptr) {
-    // Validate the prospective tags (including cross-row evictions) before committing them.
+    // Validate the whole batch and reserve retained BF16 prefixes before installing any new tags.
     constexpr int kThreads = 128;
     const int blocks = (params.batch_size - 1) / kThreads + 1;
-    PagedCptcValidateRollbackKernel<<<blocks, kThreads, 0, stream>>>(
+    PagedCptcReserveRollbackKernel<<<blocks, kThreads, 0, stream>>>(
         static_cast<const uint8_t*>(k_side_dev), static_cast<const uint8_t*>(v_side_dev),
         block_table, past_seqlens, cumulative_seqlens_q, sequence_validity, pending, err_flag);
     CUDA_RETURN_IF_ERROR(cudaGetLastError());
   }
   if (slots != 0) {
+    const int dev_num_slots = params.num_device_blocks * params.block_size;
+    constexpr int kThreads = 256;
+    const int blocks = (params.token_count - 1) / kThreads + 1;
+    PagedCptcPrepareWindowTagsKernel<<<blocks, kThreads, 0, stream>>>(
+        block_table, past_seqlens, cumulative_seqlens_q, sequence_validity, slot_mapping,
+        params.batch_size, params.token_count, params.block_size, dev_num_slots,
+        params.max_num_blocks_per_seq, pending.cptc_window, params.cptc_rollback, err_flag);
+    CUDA_RETURN_IF_ERROR(cudaGetLastError());
     PagedCptcCopyWindowTagsKernel<true><<<metadata_blocks, kMetadataThreads, 0, stream>>>(
         pending.cptc_window, params.cptc_window, params.cptc_rollback);
     CUDA_RETURN_IF_ERROR(cudaGetLastError());

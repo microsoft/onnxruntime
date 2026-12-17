@@ -138,7 +138,9 @@ formats away from CPTC drops the named preset's default window, but preserves an
   falls back to CPTC + BMS decoding otherwise. FP16 activations use FP32 rotated attention intermediates and narrow
   the output only after the seed-0 inverse RHT. Residual scales use the row's RMS with finite FP16 saturation.
   When rollback truncates a sub-block with a nonzero packed mean, all retained rows must still be in the BF16
-  window. Otherwise the packed mean can depend on the discarded suffix: the invocation leaves packed rows and
+  window. Retained rows take priority over new sub-blocks that hash to the same window entry; those new
+  sub-blocks remain packed-only. If the retained rows are missing, the packed mean can depend on the discarded
+  suffix: the invocation leaves packed rows and
   other sequences' live BF16 rows unchanged and emits NaNs via the device validation path. Aligned rollbacks and
   rollbacks into zero-mean per-token sub-blocks do not require a window. An accepted rollback that leaves the sub-block partial re-encodes
   its live rows with zero mean, so later continuations do not depend on retaining the BF16 window.

@@ -4080,18 +4080,34 @@ TEST_P(PagedAttentionCptcTest, PresetsMatchReference) {
       for (BFloat16 value : out) ASSERT_TRUE(std::isnan(value.ToFloat()));
       ASSERT_STATUS_OK(run_step(8, 1, v_f32, out));
       EXPECT_LT(relative_error(out, 8 * kNumHeads * kHeadDim), 0.01);
+
+      // Physical pages 7 and 11 hash to the same entry in the 64-slot ring. The new page at
+      // position 144 must not evict the BF16 rows needed to reseal the prefix at position 128.
+      auto collision_bt = bt;
+      std::iter_swap(collision_bt.begin() + 8, std::find(collision_bt.begin(), collision_bt.end(), 7));
+      std::iter_swap(collision_bt.begin() + 9, std::find(collision_bt.begin(), collision_bt.end(), 11));
+      void* collision_table_d = UploadToDevice(collision_bt);
+      auto release_collision_table = gsl::finally([&]() { cudaFree(collision_table_d); });
+      auto collision_table = MakeGpuOrtValue({1, kNumBlocks}, i32, collision_table_d);
+      const std::vector<float> ones(v_f32.size(), 1.0f);
+      ++generation;
+      ASSERT_STATUS_OK(run_batch({{0, 144, ones}}, collision_table, out, sess));
+      ASSERT_STATUS_OK(run_batch({{133, 12, ones}}, collision_table, out, sess));
+      ASSERT_EQ(out.size(), static_cast<size_t>(12 * kNumHeads * kHeadDim));
+      for (BFloat16 value : out) ASSERT_NEAR(value.ToFloat(), 1.0f, 0.05f);
     }
 
     if (kHeadDim == 32) {
       // Row 0 reuses the first row's live page IDs. An empty middle row shares a cumulative boundary
       // with row 2, which finishes a sub-block during decode even though row 0 appends more tokens.
       constexpr int kOtherPrefill = 415;
-      std::vector<int32_t> batched_table(bt.begin(), bt.begin() + kNumBlocks / 2);
-      batched_table.insert(batched_table.end(), kNumBlocks / 2, -1);
-      batched_table.insert(batched_table.end(), bt.begin() + kNumBlocks / 2, bt.end());
+      constexpr int64_t kRowPages = kNumBlocks / 2;
+      std::vector<int32_t> batched_table(3 * kRowPages, -1);
+      std::copy_n(bt.begin(), kRowPages, batched_table.begin());
+      std::copy(bt.begin() + kRowPages, bt.end(), batched_table.begin() + 2 * kRowPages);
       void* batch_table_d = UploadToDevice(batched_table);
       auto release_table = gsl::finally([&]() { cudaFree(batch_table_d); });
-      auto table = MakeGpuOrtValue({3, kNumBlocks / 2}, i32, batch_table_d);
+      auto table = MakeGpuOrtValue({3, kRowPages}, i32, batch_table_d);
       const std::vector<float> negative(v_f32.size(), -2.0f), positive(v_f32.size(), 1.0f);
       auto check_rows = [](const std::vector<BFloat16>& output, size_t split) {
         for (size_t i = 0; i < output.size(); ++i) {
