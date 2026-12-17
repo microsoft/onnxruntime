@@ -1737,7 +1737,6 @@ TEST(ContribOpLinearAttentionTest, RejectsKvNumHeadsOverflow) {
              {}, nullptr, &execution_providers);
 }
 
-// d_k = 4 is not a decode fast-path shape, so this lands on the generic recurrent kernel.
 // d_k = d_v = 8 is too large for the small-state kernel and matches no fixed shape: generic recurrent kernel.
 TEST(ContribOpLinearAttentionTest, GatedDeltaRule_StateWindow) {
   RunLinearAttentionStateWindowTest(/*B=*/1, /*q_H=*/2, /*kv_H=*/2, /*n_k=*/2, /*T=*/5,
@@ -1750,7 +1749,7 @@ TEST(ContribOpLinearAttentionTest, GatedDeltaRule_StateWindow_MultiBatch) {
                                     /*dk=*/8, /*dv=*/8, /*W=*/3);
 }
 
-// d_k * d_v <= 64 with d_v <= 4 selects the small-state kernel (one thread per kv head).
+// d_k <= 16 and d_v <= 4 selects the small-state kernel (one thread per kv head).
 TEST(ContribOpLinearAttentionTest, GatedDeltaRule_StateWindow_SmallStateKernel) {
   RunLinearAttentionStateWindowTest(/*B=*/2, /*q_H=*/2, /*kv_H=*/2, /*n_k=*/2, /*T=*/5,
                                     /*dk=*/4, /*dv=*/4, /*W=*/3);
@@ -1893,6 +1892,7 @@ TEST(ContribOpLinearAttentionTest, BFloat16_Cuda) {
 // partial tiles, partial blocks of heads, all update rules, both decay layouts, every head-sharing
 // mode, and the Mamba-1 form (d_k = d_state = 16, d_v = 1, one head per channel, q = C and k = B
 // shared). One case checks the shape just past the limit, which the generic kernel runs.
+// d_k % 4 == 0 uses vectorized row loads; other d_k use scalar loads.
 // ===========================================================================
 enum class SmallStateDecay { kNone,
                              kPerHead,
@@ -1907,11 +1907,17 @@ static void RunLinearAttentionSmallStateCudaTest(const std::string& update_rule,
     GTEST_SKIP() << "CUDA execution provider not available";
     return;
   }
+  if constexpr (std::is_same_v<T, BFloat16>) {
+    if (!CudaHasBF16Support()) {
+      GTEST_SKIP() << "CUDA device does not support BFloat16.";
+      return;
+    }
+  }
 
   const bool needs_beta = update_rule == "delta" || update_rule == "gated_delta";
   const float scale = 1.0f / std::sqrt(static_cast<float>(dk));
   std::mt19937 gen(static_cast<uint32_t>(B * 1000003 + kv_H * 1009 + seq_len * 31 + dk * 7 + dv));
-  // fp16 inputs are rounded before the reference runs, so the comparison measures only the kernel.
+  // fp16 / bf16 inputs are rounded before the reference runs, so the comparison measures only the kernel.
   auto make_data = [&gen](size_t count, float lo, float hi) {
     std::uniform_real_distribution<float> dist(lo, hi);
     std::vector<float> out(count);
@@ -1919,6 +1925,8 @@ static void RunLinearAttentionSmallStateCudaTest(const std::string& update_rule,
       v = dist(gen);
       if constexpr (std::is_same_v<T, MLFloat16>) {
         v = MLFloat16(v).ToFloat();
+      } else if constexpr (std::is_same_v<T, BFloat16>) {
+        v = BFloat16(v).ToFloat();
       }
     }
     return out;
@@ -1949,6 +1957,8 @@ static void RunLinearAttentionSmallStateCudaTest(const std::string& update_rule,
   auto to_t = [](const std::vector<float>& data) {
     if constexpr (std::is_same_v<T, MLFloat16>) {
       return ToFloat16(data);
+    } else if constexpr (std::is_same_v<T, BFloat16>) {
+      return ToBFloat16(data);
     } else {
       return data;
     }
@@ -2058,6 +2068,39 @@ TEST(ContribOpLinearAttentionTest, SmallState_GatedDeltaRule_PerKeyDimDecay_Floa
   RunLinearAttentionSmallStateCudaTest<MLFloat16>("gated_delta", /*B=*/2, /*q_H=*/3, /*kv_H=*/6, /*n_k=*/3,
                                                   /*T=*/20, /*dk=*/8, /*dv=*/4, SmallStateDecay::kPerKeyDim,
                                                   /*with_past_state=*/false, 2e-2f);
+}
+
+TEST(ContribOpLinearAttentionTest, SmallState_Mamba1SharedQK_BFloat16_Cuda) {
+  RunLinearAttentionSmallStateCudaTest<BFloat16>("gated", /*B=*/2, /*q_H=*/1, /*kv_H=*/80, /*n_k=*/1, /*T=*/37,
+                                                 /*dk=*/16, /*dv=*/1, SmallStateDecay::kPerKeyDim,
+                                                 /*with_past_state=*/true, 3e-2f);
+}
+
+TEST(ContribOpLinearAttentionTest, SmallState_GatedDeltaRule_StandardGQA_BFloat16_Cuda) {
+  RunLinearAttentionSmallStateCudaTest<BFloat16>("gated_delta", /*B=*/2, /*q_H=*/8, /*kv_H=*/4, /*n_k=*/4,
+                                                 /*T=*/19, /*dk=*/16, /*dv=*/4, SmallStateDecay::kPerHead,
+                                                 /*with_past_state=*/true, 3e-2f);
+}
+
+// Single-token decode with a past state: no prefetch and no intermediate window slot, only the
+// epilogue state write.
+TEST(ContribOpLinearAttentionTest, SmallState_Mamba1SharedQK_Decode_Cuda) {
+  RunLinearAttentionSmallStateCudaTest<float>("gated", /*B=*/3, /*q_H=*/1, /*kv_H=*/80, /*n_k=*/1, /*T=*/1,
+                                              /*dk=*/16, /*dv=*/1, SmallStateDecay::kPerKeyDim,
+                                              /*with_past_state=*/true, 1e-3f);
+}
+
+TEST(ContribOpLinearAttentionTest, SmallState_GatedDeltaRule_Decode_Float16_Cuda) {
+  RunLinearAttentionSmallStateCudaTest<MLFloat16>("gated_delta", /*B=*/2, /*q_H=*/6, /*kv_H=*/6, /*n_k=*/6,
+                                                  /*T=*/1, /*dk=*/16, /*dv=*/4, SmallStateDecay::kPerHead,
+                                                  /*with_past_state=*/true, 2e-2f);
+}
+
+// d_k not a multiple of 4 takes the scalar row loads, here with per-key-dim decay in fp16.
+TEST(ContribOpLinearAttentionTest, SmallState_GatedRule_ScalarRowLoads_Dk6_Float16_Cuda) {
+  RunLinearAttentionSmallStateCudaTest<MLFloat16>("gated", /*B=*/2, /*q_H=*/9, /*kv_H=*/9, /*n_k=*/9, /*T=*/15,
+                                                  /*dk=*/6, /*dv=*/2, SmallStateDecay::kPerKeyDim,
+                                                  /*with_past_state=*/true, 2e-2f);
 }
 #endif  // USE_CUDA
 }  // namespace test
