@@ -123,6 +123,9 @@ fn apply_activation(value : acc_t) -> acc_t {
 }
 
 $MAIN {
+  if (workgroup_idx >= uniforms.M_tiles * uniforms.N_tiles * uniforms.batch) {
+    return;
+  }
   let batch = workgroup_idx / (uniforms.M_tiles * uniforms.N_tiles);
   let row_base = ((workgroup_idx / uniforms.N_tiles) % uniforms.M_tiles) * kTileRows;
   let col_vec_base = (workgroup_idx % uniforms.N_tiles) * kTileColVecs;

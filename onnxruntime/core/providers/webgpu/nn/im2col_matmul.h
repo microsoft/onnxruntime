@@ -48,6 +48,7 @@ class Im2ColMatMulProgram final : public Program<Im2ColMatMulProgram> {
       {"im2col_k", ProgramUniformVariableDataType::Uint32},
       {"M_tiles", ProgramUniformVariableDataType::Uint32},
       {"N_tiles", ProgramUniformVariableDataType::Uint32},
+      {"batch", ProgramUniformVariableDataType::Uint32},
       {"stride_h", ProgramUniformVariableDataType::Uint32},
       {"stride_w", ProgramUniformVariableDataType::Uint32},
       {"pad_h", ProgramUniformVariableDataType::Uint32},
