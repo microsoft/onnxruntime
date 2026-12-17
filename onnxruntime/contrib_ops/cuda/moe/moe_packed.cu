@@ -5581,6 +5581,37 @@ bool IsMoEPackedSm90WgmmaType(int type) {
 }
 #endif
 
+int MoEPackedPrefillTile64MinRoutes() {
+  static const int value = ParseEnvironmentVariableWithDefault<int>("ORT_MOE_PACKED_PREFILL_TILE64_MIN_ROUTES", 2048);
+  return value;
+}
+
+bool UseTrellisPrefillTiles(const MoEPackedParams& params, int total_routes) {
+  return gguf_quant::IsTrellisType(params.gate_type) && total_routes >= std::max(256, params.num_experts * 6);
+}
+
+size_t GetTrellisPrefillPipeWorkspaceBytes(const MoEPackedParams& params, int total_routes) {
+  const int min_routes = MoEPackedPrefillTile64MinRoutes();
+  const int64_t down_stride = static_cast<int64_t>(params.hidden_size) * params.down_row_bytes;
+  if (!UseTrellisPrefillTiles(params, total_routes) || min_routes <= 0 || total_routes < min_routes ||
+      params.borrowed_weights != nullptr || (down_stride & 15) != 0) {
+    return 0;
+  }
+  size_t act_elem_bytes;
+  if (MoEPackedCptcSupported(params) && MoEPackedCptcPrefillPipeEnabled()) {
+    act_elem_bytes = sizeof(int8_t);
+  } else if (MoEPackedExl3Supported(params) && MoEPackedExl3PrefillPipeEnabled()) {
+    act_elem_bytes = sizeof(half);
+  } else {
+    return 0;
+  }
+
+  const int tiles = std::min((total_routes + 63) / 64 + params.num_experts, total_routes);
+  const size_t tile_rows = static_cast<size_t>(tiles) * 64;
+  return AlignUpWorkspace(tile_rows * params.inter_size, act_elem_bytes) +
+         AlignUpWorkspace(tile_rows * (params.inter_size / 128), sizeof(float));
+}
+
 template <typename CudaT>
 Status DispatchMoEPackedCuda(
     cudaStream_t stream,
@@ -5620,23 +5651,18 @@ Status DispatchMoEPackedCuda(
   const int decode_max_routes = allgpu_pipe_eligible ? std::max(128, allgpu_pipe_max_routes) : 128;
   const bool use_prefill_tiles = use_tensor_cores && (total_routes > decode_max_routes);
   // 32/64-route chunked-K EXL3 prefill kernel pays off once average routes per expert approaches a full 8-route tile.
-  const bool use_exl3_prefill_tiles = is_exl3 && (total_routes >= std::max(256, params.num_experts * 6));
-  const int prefill_tile64_min_routes = []() {
-    static const int v = ParseEnvironmentVariableWithDefault<int>("ORT_MOE_PACKED_PREFILL_TILE64_MIN_ROUTES", 2048);
-    return v;
-  }();
+  const bool use_exl3_prefill_tiles = UseTrellisPrefillTiles(params, total_routes);
+  const int prefill_tile64_min_routes = MoEPackedPrefillTile64MinRoutes();
   static const int trellis_prefill_128_min_routes =
       ParseEnvironmentVariableWithDefault<int>("ORT_MOE_TRELLIS_PREFILL_128_MIN_ROUTES", 8192);
   const bool use_exl3_prefill_64 =
       use_exl3_prefill_tiles && (prefill_tile64_min_routes > 0) && (total_routes >= prefill_tile64_min_routes);
-  const bool use_cptc_prefill_pipe =
-      use_exl3_prefill_64 && gguf_quant::IsCptcMoEType(params.gate_type) &&
-      gguf_quant::IsCptcMoEType(params.down_type) && params.up_type == params.gate_type;
-  const bool use_exl3_prefill_pipe =
-      use_exl3_prefill_64 && gguf_quant::IsExl3MoEType(params.gate_type) &&
-      gguf_quant::IsExl3MoEType(params.down_type) && params.up_type == params.gate_type;
+  const size_t trellis_fc2_prep_bytes =
+      use_exl3_prefill_64 && (reinterpret_cast<uintptr_t>(down_weights) & 15u) == 0
+          ? GetTrellisPrefillPipeWorkspaceBytes(params, total_routes)
+          : 0;
   const bool use_exl3_prefill_128 =
-      use_exl3_prefill_64 && !use_cptc_prefill_pipe && !use_exl3_prefill_pipe &&
+      use_exl3_prefill_64 && trellis_fc2_prep_bytes == 0 &&
       (trellis_prefill_128_min_routes > 0) && (total_routes >= trellis_prefill_128_min_routes);
   const bool use_relu_iq2_prefill_64 =
       use_prefill_tiles && params.relu_squared &&
@@ -5881,19 +5907,10 @@ Status DispatchMoEPackedCuda(
   }
 
   if (is_exl3) {
-    size_t trellis_fc2_prep_bytes = 0;
-    if (use_cptc_prefill_pipe || use_exl3_prefill_pipe) {
-      const size_t act_elem_bytes = use_exl3_prefill_pipe ? sizeof(half) : size_t{1};
-      const size_t nblk_fc2 = static_cast<size_t>(params.inter_size >> 7);
-      trellis_fc2_prep_bytes =
-          AlignUpWorkspace(static_cast<size_t>(launch_tiles) * 64 * static_cast<size_t>(params.inter_size),
-                           act_elem_bytes) +
-          AlignUpWorkspace(static_cast<size_t>(launch_tiles) * nblk_fc2 * 64, sizeof(float));
-    }
     ORT_RETURN_IF_ERROR(LaunchMoEPackedExl3Tiles<CudaT>(
         stream, input, gate_weights, up_weights, down_weights, sorted_routes, tiles, d_num_tiles, launch_tiles,
         params, fc1_out, fc2_out, nullptr, nullptr, nullptr, use_exl3_prefill_tiles, use_exl3_prefill_64,
-        use_exl3_prefill_128, (use_cptc_prefill_pipe || use_exl3_prefill_pipe) ? q_act_ws : nullptr,
+        use_exl3_prefill_128, trellis_fc2_prep_bytes != 0 ? q_act_ws : nullptr,
         trellis_fc2_prep_bytes));
   } else if (use_tensor_cores) {
     if constexpr (kIsBf16) {
@@ -7730,7 +7747,8 @@ bool DirectlyFollowsMoEPackedWait(cudaStream_t stream, const void* input, size_t
   return SoleCaptureDependency(stream, capture_id) == record.node && capture_id == record.capture_id;
 }
 
-Status GetMoEPackedWorkspaceBytes(const MoEPackedParams& params, size_t elem_bytes, size_t& workspace_bytes) {
+Status GetMoEPackedWorkspaceBytes(const MoEPackedParams& params, size_t elem_bytes,
+                                 MoEPackedWorkspaceMode mode, size_t& workspace_bytes) {
   ORT_RETURN_IF_NOT(params.num_rows >= 0 && params.num_rows <= kMoEPackedMaxOffloadChunkRows &&
                         params.k > 0 && params.k <= 32 &&
                         params.num_experts > 0 && params.num_experts <= kMoEPackedMaxExperts &&
@@ -7785,22 +7803,8 @@ Status GetMoEPackedWorkspaceBytes(const MoEPackedParams& params, size_t elem_byt
                       "MoEPacked SM120 NVFP4 workspace byte size exceeds the supported address range");
   }
 #endif
-  const bool is_cptc_pipe_ws = gguf_quant::IsCptcMoEType(params.gate_type) &&
-                               gguf_quant::IsCptcMoEType(params.down_type) && params.up_type == params.gate_type;
-  const bool is_exl3_pipe_ws = gguf_quant::IsExl3MoEType(params.gate_type) &&
-                               gguf_quant::IsExl3MoEType(params.down_type) && params.up_type == params.gate_type;
-  static const int prefill_tile64_min_routes =
-      ParseEnvironmentVariableWithDefault<int>("ORT_MOE_PACKED_PREFILL_TILE64_MIN_ROUTES", 2048);
-  if (prefill_tile64_min_routes > 0 && total_routes >= static_cast<size_t>(prefill_tile64_min_routes) &&
-      (is_cptc_pipe_ws || is_exl3_pipe_ws) && (params.inter_size % 128) == 0) {
-    const size_t launch_tiles_64 =
-        std::min<size_t>((total_routes + 63) / 64 + static_cast<size_t>(params.num_experts), total_routes);
-    const size_t act_elem_bytes = is_exl3_pipe_ws ? sizeof(half) : size_t{1};
-    const size_t nblk_fc2 = static_cast<size_t>(params.inter_size >> 7);
-    const size_t fc2_prep_bytes =
-        AlignUpWorkspace(launch_tiles_64 * 64 * static_cast<size_t>(params.inter_size), act_elem_bytes) +
-        AlignUpWorkspace(launch_tiles_64 * nblk_fc2 * 64, sizeof(float));
-    ORT_RETURN_IF_NOT(add_buffer(fc2_prep_bytes, 1),
+  if (mode == MoEPackedWorkspaceMode::FullDispatch) {
+    ORT_RETURN_IF_NOT(add_buffer(GetTrellisPrefillPipeWorkspaceBytes(params, static_cast<int>(total_routes)), 1),
                       "MoEPacked trellis prefill workspace byte size exceeds the supported address range");
   }
   workspace_bytes = bytes;

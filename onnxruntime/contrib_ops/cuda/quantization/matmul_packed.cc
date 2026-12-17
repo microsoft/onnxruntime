@@ -333,10 +333,14 @@ Status MatMulPacked<T>::ComputeInternal(OpKernelContext* context) const {
   params.l2_cache_bytes = GetDeviceProp().l2CacheSize;
   params.sm_arch = GetDeviceProp().major * 10 + GetDeviceProp().minor;
   params.deterministic = context->GetUseDeterministicCompute();
+#ifndef BUILD_CUDA_EP_AS_PLUGIN
   params.q8_w8a8_prefill = q8_w8a8_prefill_;
-  cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-  params.is_capturing =
-      cudaStreamIsCapturing(Stream(context), &cap_status) == cudaSuccess && cap_status != cudaStreamCaptureStatusNone;
+  if (params.q8_w8a8_prefill && !params.deterministic) {
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    CUDA_RETURN_IF_ERROR(cudaStreamIsCapturing(Stream(context), &cap_status));
+    params.is_capturing = cap_status != cudaStreamCaptureStatusNone;
+  }
+#endif  // The CUDA plugin's kernel context cannot report deterministic mode yet.
   params.softcap = softcap_;
   params.output_float = output_float;
   params.bf16_tc_supported = bf16_tc_supported_;

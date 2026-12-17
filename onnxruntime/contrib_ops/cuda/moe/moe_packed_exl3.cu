@@ -1108,7 +1108,7 @@ __global__ __launch_bounds__(kExl3PrefillThreads, Exl3PrefillPipePlan<B>::kBlock
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
     const int col = lane + 32 * j;
-    post[j] = 0.25f * kInvSqrt128 * out_sc * gguf_cuda::Fp16ToFloatDev(gguf_cuda::ReadU16Dev(svh + 2 * col));
+    post[j] = 0.25f * kInvSqrt128 * gguf_cuda::Fp16ToFloatDev(gguf_cuda::ReadU16Dev(svh + 2 * col));
   }
 
   float* red = reinterpret_cast<float*>(smem);
@@ -1141,12 +1141,12 @@ __global__ __launch_bounds__(kExl3PrefillThreads, Exl3PrefillPipePlan<B>::kBlock
           for (int j = 0; j < 4; ++j) {
             const int col = lane + 32 * j;
             const float g_val = Exl3ToF32<CudaT>(dst[col]);
-            dst[col] = Exl3EvalGatedFromRoundedG<CudaT>(g_val, v[j] * post[j], p);
+            dst[col] = Exl3EvalGatedFromRoundedG<CudaT>(g_val, (v[j] * post[j]) * out_sc, p);
           }
         } else {
 #pragma unroll
           for (int j = 0; j < 4; ++j) {
-            dst[lane + 32 * j] = Exl3FromF32<CudaT>(v[j] * post[j]);
+            dst[lane + 32 * j] = Exl3FromF32<CudaT>((v[j] * post[j]) * out_sc);
           }
         }
       }
@@ -1529,7 +1529,7 @@ __global__ __launch_bounds__(kExl3PrefillThreads, 2) void MoEPackedExl3Fc2Prefil
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
     const int col = lane + 32 * j;
-    d_post[j] = 0.25f * kInvSqrt128 * down_sc * gguf_cuda::Fp16ToFloatDev(gguf_cuda::ReadU16Dev(d_svh + 2 * col));
+    d_post[j] = 0.25f * kInvSqrt128 * gguf_cuda::Fp16ToFloatDev(gguf_cuda::ReadU16Dev(d_svh + 2 * col));
   }
 
   for (int c0 = 0; c0 < tile.count; c0 += kRoutes) {
@@ -1595,7 +1595,7 @@ __global__ __launch_bounds__(kExl3PrefillThreads, 2) void MoEPackedExl3Fc2Prefil
           trellis::Hadamard128Warp(v, lane);
           CudaT* dst = fc2_out + static_cast<int64_t>(s_route[m]) * n + o0;
 #pragma unroll
-          for (int j = 0; j < 4; ++j) dst[lane + 32 * j] = Exl3FromF32<CudaT>(v[j] * d_post[j]);
+          for (int j = 0; j < 4; ++j) dst[lane + 32 * j] = Exl3FromF32<CudaT>((v[j] * d_post[j]) * down_sc);
         }
       }
       __syncthreads();
@@ -1641,10 +1641,6 @@ Status LaunchExl3Fc1(cudaStream_t stream, const CudaT* input, const uint8_t* gat
                      bool use_prefill_tiles, bool use_prefill_64, bool use_prefill_128,
                      size_t fc2_out_bytes) {
   if (use_prefill_tiles) {
-    static const bool pipe_prefill_enabled = []() {
-      const char* v = std::getenv("ORT_MOE_EXL3_PREFILL_PIPE");
-      return v == nullptr || std::atoi(v) != 0;
-    }();
     const int64_t g_stride = p.gate_exp_stride_bytes > 0
                                  ? p.gate_exp_stride_bytes
                                  : static_cast<int64_t>(p.inter_size) * p.gate_row_bytes;
@@ -1659,7 +1655,7 @@ Status LaunchExl3Fc1(cudaStream_t stream, const CudaT* input, const uint8_t* gat
                          (reinterpret_cast<uintptr_t>(gate_bank) & 15u) == 0 &&
                          (reinterpret_cast<uintptr_t>(up_bank) & 15u) == 0 &&
                          (g_stride & 15) == 0 && (u_stride & 15) == 0;
-    if (pipe_prefill_enabled && use_prefill_64 && !use_prefill_128 && aligned && up_scratch != nullptr &&
+    if (use_prefill_64 && !use_prefill_128 && MoEPackedExl3PrefillPipeEnabled() && aligned && up_scratch != nullptr &&
         fc2_out_bytes >= per_tile_bytes + 512) {
       const int max_batch_tiles = std::max(1, static_cast<int>((fc2_out_bytes - 512) / per_tile_bytes));
       constexpr size_t kSmem = static_cast<size_t>(Exl3PrefillPipePlan<B>::kSmemBytes);
@@ -1793,10 +1789,6 @@ Status LaunchExl3Fc2(cudaStream_t stream, const CudaT* fc1_out, const uint8_t* d
                      bool use_prefill_tiles, bool use_prefill_64, bool use_prefill_128,
                      void* prefill_act_ws, size_t prefill_act_ws_bytes) {
   if (use_prefill_tiles) {
-    static const bool pipe_prefill_enabled = []() {
-      const char* v = std::getenv("ORT_MOE_EXL3_PREFILL_PIPE");
-      return v == nullptr || std::atoi(v) != 0;
-    }();
     const int64_t d_stride = static_cast<int64_t>(p.hidden_size) * p.down_row_bytes;
     const size_t nblk = static_cast<size_t>(p.inter_size >> 7);
     const size_t acts_bytes =
@@ -1805,7 +1797,7 @@ Status LaunchExl3Fc2(cudaStream_t stream, const CudaT* fc1_out, const uint8_t* d
         ((static_cast<size_t>(launch_tiles) * nblk * 64 * sizeof(float)) + 255u) & ~size_t{255u};
     const bool aligned = down_ptrs == nullptr && p.borrowed_weights == nullptr &&
                          (reinterpret_cast<uintptr_t>(down_bank) & 15u) == 0 && (d_stride & 15) == 0;
-    if (pipe_prefill_enabled && use_prefill_64 && !use_prefill_128 && aligned && prefill_act_ws != nullptr &&
+    if (use_prefill_64 && !use_prefill_128 && aligned && prefill_act_ws != nullptr &&
         acts_bytes + scales_bytes <= prefill_act_ws_bytes) {
       half* packed_acts = static_cast<half*>(prefill_act_ws);
       float* act_scales = reinterpret_cast<float*>(static_cast<uint8_t*>(prefill_act_ws) + acts_bytes);

@@ -1478,6 +1478,20 @@ class TestExl3MoEPacked(unittest.TestCase):
                     got = sess.run(None, {"X_f32": x, "R_f32": logits})[0]
                     self._check(got, _exl3_moe_reference(x, logits, gate_w, up_w, down_w, 8, dtype))
 
+    def test_exl3_moe_prefill_128_route_tiles_without_pipe(self):
+        # The dispatch switches are cached at first use, so test the non-pipelined tiles in a fresh process.
+        env = {
+            **os.environ,
+            "ORT_MOE_EXL3_PREFILL_PIPE": "0",
+            "ORT_MOE_PACKED_PREFILL_TILE64_MIN_ROUTES": "2048",
+            "ORT_MOE_TRELLIS_PREFILL_128_MIN_ROUTES": "2048",
+        }
+        subprocess.run(
+            [sys.executable, __file__, "TestExl3MoEPacked.test_exl3_moe_prefill_64_route_tiles_parity"],
+            env=env,
+            check=True,
+        )
+
     def test_rel_paged_attention_fp16_kv_cp_async_parity(self):
         self._check_rel_paged_attention_kv_prefill_parity(TensorProto.FLOAT16, np.float16)
 
@@ -2500,6 +2514,44 @@ for out in outputs:
                             ref = _cptc_moe_reference(x, logits, *dense, top_k, dtype, activation_type=act)
                             rel_rms = float(np.sqrt(np.mean((got - ref) ** 2) / (np.mean(ref**2) + 1e-12)))
                             self.assertLess(rel_rms, 2e-2)
+
+    def test_trellis_moe_prefill_zero_with_large_expert_scales(self):
+        rng = np.random.default_rng(5159)
+        experts, hidden, inter, rate = 8, 128, 128, 3
+        rows = 256  # 2048 routes: select the 64-route prefill pipeline by default.
+        feed = {
+            "X_f32": np.zeros((rows, hidden), dtype=np.float32),
+            "R_f32": np.zeros((rows, experts), dtype=np.float32),
+        }
+        for make_bank, make_model, packed_type in (
+            (_make_cptc_moe_bank, _cptc_moe_model, _cptc_type(rate)),
+            (_make_exl3_moe_bank, _exl3_moe_model, _exl3_type(rate)),
+        ):
+            with self.subTest(packed_type=packed_type):
+                banks = [make_bank(rng, experts, rate, hidden, inter)[0] for _ in range(3)]
+                for bank in banks:
+                    svh_start = hidden * inter * rate // 8 + 2 * hidden
+                    bank.reshape(experts, -1)[:, svh_start : svh_start + 2 * inter] = np.full(
+                        inter, 32768, dtype=np.float16
+                    ).view(np.uint8)
+                model = make_model(
+                    experts,
+                    hidden,
+                    inter,
+                    experts,
+                    TensorProto.BFLOAT16,
+                    (packed_type, packed_type),
+                    (banks[0].shape[2], banks[2].shape[2]),
+                )
+                moe_node = next(node for node in model.graph.node if node.op_type == "MoEPacked")
+                moe_node.input.extend(["", "GUScale", "DScale"])
+                for name in ("GUScale", "DScale"):
+                    model.graph.initializer.append(
+                        onnx.numpy_helper.from_array(np.full(experts, 2.0**126, dtype=np.float32), name)
+                    )
+                sess = _create_session(model, "CUDAExecutionProvider")
+                got = sess.run(None, {**feed, **dict(zip("GUD", banks, strict=True))})[0]
+                np.testing.assert_array_equal(got, feed["X_f32"])
 
     def test_cptc_moe_cuda_tiny_bf16_and_non_finite_activations(self):
         """Exercise CUDA MoEPacked CPTC decode (CptcDecodeStageInt8) and 32/64-route prefill

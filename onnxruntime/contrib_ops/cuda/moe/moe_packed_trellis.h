@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <cstdlib>
+
 #include <cuda_runtime.h>
 
 #include "contrib_ops/cuda/moe/moe_packed.h"
@@ -10,6 +12,22 @@
 namespace onnxruntime {
 namespace contrib {
 namespace cuda {
+
+inline bool MoEPackedCptcPrefillPipeEnabled() {
+  static const bool enabled = [] {
+    const char* value = std::getenv("ORT_MOE_CPTC_PREFILL_PIPE");
+    return value == nullptr || std::atoi(value) != 0;
+  }();
+  return enabled;
+}
+
+inline bool MoEPackedExl3PrefillPipeEnabled() {
+  static const bool enabled = [] {
+    const char* value = std::getenv("ORT_MOE_EXL3_PREFILL_PIPE");
+    return value == nullptr || std::atoi(value) != 0;
+  }();
+  return enabled;
+}
 
 #if defined(USE_TRELLIS)
 // Native EXL3 and INT8-table CPTC experts. Each expert matrix [N outputs, K inputs] is one slab of N * row_bytes

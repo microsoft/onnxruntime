@@ -1599,11 +1599,10 @@ inline bool CanUseQ8_0W8A8Prefill(const MatMulPackedParams& params, int64_t m) {
          static_cast<int64_t>(params.n) * params.k <= 128LL * 1024 * 1024;
 }
 
-inline int GetQ8_0W8A8ChunkM(int n, int64_t m) {
-  constexpr size_t kMaxCBytes = 128u * 1024u * 1024u;
-  const int64_t max_c_rows =
-      std::max<int64_t>(1, static_cast<int64_t>(kMaxCBytes / (static_cast<size_t>(n) * sizeof(int32_t))));
-  return static_cast<int>(std::min<int64_t>(m, max_c_rows));
+inline int GetQ8_0W8A8ChunkM(int n, int k, int64_t m) {
+  constexpr size_t kMaxBufferBytes = 128u * 1024u * 1024u;
+  const size_t max_row_bytes = std::max(static_cast<size_t>(n) * sizeof(int32_t), static_cast<size_t>(k));
+  return static_cast<int>(std::min<int64_t>(m, kMaxBufferBytes / max_row_bytes));
 }
 
 __device__ __forceinline__ int Q8WordMaxAbs(uint32_t w) {
@@ -1794,7 +1793,8 @@ __global__ __launch_bounds__(256) void MatMulPackedQuantizeBf16RowsToInt8Kernel(
 
 __global__ __launch_bounds__(256) void MatMulPackedDequantInt32ToBf16Kernel(
     const int32_t* __restrict__ c_i32, const float* __restrict__ a_scales,
-    const float* __restrict__ w_scales, __nv_bfloat16* __restrict__ out, int m, int n) {
+    const float* __restrict__ w_scales, const __nv_bfloat16* __restrict__ a,
+    const uint8_t* __restrict__ b, __nv_bfloat16* __restrict__ out, int m, int n, int k, int64_t row_bytes) {
   const int n4 = n >> 2;
   const int64_t total = static_cast<int64_t>(m) * n4;
   const int64_t idx = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
@@ -1804,10 +1804,29 @@ __global__ __launch_bounds__(256) void MatMulPackedDequantInt32ToBf16Kernel(
   const int4 acc = reinterpret_cast<const int4*>(c_i32)[idx];
   const float sa = __ldg(&a_scales[row]);
   const float4 sw = __ldg(reinterpret_cast<const float4*>(w_scales) + col4);
-  const __nv_bfloat162 b0 = __floats2bfloat162_rn(static_cast<float>(acc.x) * sa * sw.x,
-                                                  static_cast<float>(acc.y) * sa * sw.y);
-  const __nv_bfloat162 b1 = __floats2bfloat162_rn(static_cast<float>(acc.z) * sa * sw.z,
-                                                  static_cast<float>(acc.w) * sa * sw.w);
+  const auto rescale = [&](int32_t value, float weight_scale, int col) {
+    if (isfinite(sa) && isfinite(weight_scale)) {
+      return (static_cast<float>(value) * weight_scale) * sa;
+    }
+
+    // Nonfinite rows/columns cannot be quantized: recompute this dot from the original BF16-rounded operands.
+    const auto* a_row = a + static_cast<int64_t>(row) * k;
+    const auto* b_row = b + static_cast<int64_t>(col) * row_bytes;
+    float sum = 0.0f;
+    for (int offset = 0; offset < k; offset += 8) {
+      float weights[8];
+      gguf_cuda::DecodeGgufSubBlock8Impl<gguf_quant::kGgmlTypeQ8_0>(b_row, offset / 32, offset % 32 / 8, weights);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const float w = __bfloat162float(__float2bfloat16_rn(weights[j]));
+        sum = fmaf(__bfloat162float(a_row[offset + j]), w, sum);
+      }
+    }
+    return sum;
+  };
+  const int col = col4 * 4;
+  const __nv_bfloat162 b0 = __floats2bfloat162_rn(rescale(acc.x, sw.x, col), rescale(acc.y, sw.y, col + 1));
+  const __nv_bfloat162 b1 = __floats2bfloat162_rn(rescale(acc.z, sw.z, col + 2), rescale(acc.w, sw.w, col + 3));
   reinterpret_cast<uint2*>(out)[idx] =
       make_uint2(*reinterpret_cast<const uint32_t*>(&b0), *reinterpret_cast<const uint32_t*>(&b1));
 }
@@ -2516,7 +2535,7 @@ Status DispatchMatMulPackedCuda(
         const int n = params.n;
         const int k = params.k;
         const int m_int = static_cast<int>(m);
-        const int chunk_m = GetQ8_0W8A8ChunkM(n, m);
+        const int chunk_m = GetQ8_0W8A8ChunkM(n, k, m);
         const size_t w_i8_bytes = Align256MatMulPacked(static_cast<size_t>(n) * k);
         const size_t w_sc_bytes = Align256MatMulPacked(static_cast<size_t>(n) * sizeof(float));
         const size_t a_i8_bytes = Align256MatMulPacked(static_cast<size_t>(chunk_m) * k);
@@ -2547,7 +2566,7 @@ Status DispatchMatMulPackedCuda(
               c_i32, CUDA_R_32I, n, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
           const int64_t total_n4 = static_cast<int64_t>(cur_m) * (n >> 2);
           MatMulPackedDequantInt32ToBf16Kernel<<<static_cast<unsigned int>((total_n4 + 255) / 256), 256, 0, stream>>>(
-              c_i32, a_scales, w_scales, y_chunk, cur_m, n);
+              c_i32, a_scales, w_scales, a_chunk, params.b_data, y_chunk, cur_m, n, k, params.row_bytes);
           ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
         }
         return Status::OK();
@@ -2716,7 +2735,7 @@ Status GetMatMulPackedWorkspaceBytes(const MatMulPackedParams& params, int64_t m
                         workspace_bytes <= static_cast<size_t>(std::numeric_limits<ptrdiff_t>::max()),
                     "MatMulPacked workspace byte size exceeds the supported address range");
   if (CanUseQ8_0W8A8Prefill(params, m)) {
-    const int chunk_m = GetQ8_0W8A8ChunkM(params.n, m);
+    const int chunk_m = GetQ8_0W8A8ChunkM(params.n, params.k, m);
     const size_t w8a8_bytes =
         Align256MatMulPacked(static_cast<size_t>(params.n) * params.k) +
         Align256MatMulPacked(static_cast<size_t>(params.n) * sizeof(float)) +

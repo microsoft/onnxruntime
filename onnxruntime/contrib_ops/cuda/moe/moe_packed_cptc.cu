@@ -1001,7 +1001,7 @@ __global__ __launch_bounds__(kCptcPrefillThreads, 2) void MoEPackedCptcPrefillPi
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
     const int col = lane + 32 * j;
-    post[j] = trellis::kCptcInvScale * kInvSqrt128 * out_sc *
+    post[j] = trellis::kCptcInvScale * kInvSqrt128 *
               gguf_cuda::Fp16ToFloatDev(gguf_cuda::ReadU16Dev(svh + 2 * col));
   }
 
@@ -1035,12 +1035,12 @@ __global__ __launch_bounds__(kCptcPrefillThreads, 2) void MoEPackedCptcPrefillPi
           for (int j = 0; j < 4; ++j) {
             const int col = lane + 32 * j;
             const float g_val = CptcToF32<CudaT>(dst[col]);
-            dst[col] = CptcEvalGatedFromRoundedG<CudaT>(g_val, v[j] * post[j], p);
+            dst[col] = CptcEvalGatedFromRoundedG<CudaT>(g_val, (v[j] * post[j]) * out_sc, p);
           }
         } else {
 #pragma unroll
           for (int j = 0; j < 4; ++j) {
-            dst[lane + 32 * j] = CptcFromF32<CudaT>(v[j] * post[j]);
+            dst[lane + 32 * j] = CptcFromF32<CudaT>((v[j] * post[j]) * out_sc);
           }
         }
       }
@@ -1428,7 +1428,7 @@ __global__ __launch_bounds__(kCptcPrefillThreads, 2) void MoEPackedCptcFc2Prefil
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
     const int col = lane + 32 * j;
-    d_post[j] = trellis::kCptcInvScale * kInvSqrt128 * down_sc *
+    d_post[j] = trellis::kCptcInvScale * kInvSqrt128 *
                 gguf_cuda::Fp16ToFloatDev(gguf_cuda::ReadU16Dev(d_svh + 2 * col));
   }
 
@@ -1495,7 +1495,7 @@ __global__ __launch_bounds__(kCptcPrefillThreads, 2) void MoEPackedCptcFc2Prefil
           trellis::Hadamard128Warp(v, lane);
           CudaT* dst = fc2_out + static_cast<int64_t>(s_route[m]) * n + o0;
 #pragma unroll
-          for (int j = 0; j < 4; ++j) dst[lane + 32 * j] = CptcFromF32<CudaT>(v[j] * d_post[j]);
+          for (int j = 0; j < 4; ++j) dst[lane + 32 * j] = CptcFromF32<CudaT>((v[j] * d_post[j]) * down_sc);
         }
       }
       __syncthreads();
@@ -1538,10 +1538,6 @@ Status LaunchCptcFc1(cudaStream_t stream, const CudaT* input, const uint8_t* gat
                      size_t fc2_out_bytes) {
   if (use_prefill_tiles) {
     if constexpr (B != 0) {
-      static const bool pipe_prefill_enabled = []() {
-        const char* v = std::getenv("ORT_MOE_CPTC_PREFILL_PIPE");
-        return v == nullptr || std::atoi(v) != 0;
-      }();
       const int64_t g_stride = p.gate_exp_stride_bytes > 0
                                    ? p.gate_exp_stride_bytes
                                    : static_cast<int64_t>(p.inter_size) * p.gate_row_bytes;
@@ -1556,7 +1552,7 @@ Status LaunchCptcFc1(cudaStream_t stream, const CudaT* input, const uint8_t* gat
                            (reinterpret_cast<uintptr_t>(gate_bank) & 15u) == 0 &&
                            (reinterpret_cast<uintptr_t>(up_bank) & 15u) == 0 &&
                            (g_stride & 15) == 0 && (u_stride & 15) == 0;
-      if (pipe_prefill_enabled && use_prefill_64 && !use_prefill_128 && aligned && up_scratch != nullptr &&
+      if (use_prefill_64 && !use_prefill_128 && MoEPackedCptcPrefillPipeEnabled() && aligned && up_scratch != nullptr &&
           acts_bytes + scales_bytes <= fc2_out_bytes) {
         int8_t* packed_acts = reinterpret_cast<int8_t*>(up_scratch);
         float* act_scales = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(up_scratch) + acts_bytes);
@@ -1685,10 +1681,6 @@ Status LaunchCptcFc2(cudaStream_t stream, const CudaT* fc1_out, const uint8_t* d
                      void* prefill_act_ws, size_t prefill_act_ws_bytes) {
   if (use_prefill_tiles) {
     if constexpr (B != 0) {
-      static const bool pipe_prefill_enabled = []() {
-        const char* v = std::getenv("ORT_MOE_CPTC_PREFILL_PIPE");
-        return v == nullptr || std::atoi(v) != 0;
-      }();
       const int64_t d_stride = static_cast<int64_t>(p.hidden_size) * p.down_row_bytes;
       const size_t nblk = static_cast<size_t>(p.inter_size >> 7);
       const size_t acts_bytes = ((static_cast<size_t>(launch_tiles) * 64 * p.inter_size) + 255u) & ~size_t{255u};
@@ -1696,7 +1688,7 @@ Status LaunchCptcFc2(cudaStream_t stream, const CudaT* fc1_out, const uint8_t* d
           ((static_cast<size_t>(launch_tiles) * nblk * 64 * sizeof(float)) + 255u) & ~size_t{255u};
       const bool aligned = down_ptrs == nullptr && p.borrowed_weights == nullptr &&
                            (reinterpret_cast<uintptr_t>(down_bank) & 15u) == 0 && (d_stride & 15) == 0;
-      if (pipe_prefill_enabled && use_prefill_64 && !use_prefill_128 && aligned && prefill_act_ws != nullptr &&
+      if (use_prefill_64 && !use_prefill_128 && aligned && prefill_act_ws != nullptr &&
           acts_bytes + scales_bytes <= prefill_act_ws_bytes) {
         int8_t* packed_acts = static_cast<int8_t*>(prefill_act_ws);
         float* act_scales = reinterpret_cast<float*>(static_cast<uint8_t*>(prefill_act_ws) + acts_bytes);

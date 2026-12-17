@@ -4572,14 +4572,12 @@ class TestGgufPackedOps(unittest.TestCase):
         out_w8a8 = _make_session(hdr_model, w8a8_opt="1").run(None, {"A_f32": a_hdr})[0]
         np.testing.assert_allclose(out_def, 1.0, atol=0.0, rtol=0.0)
         np.testing.assert_allclose(out_opt_off, 1.0, atol=0.0, rtol=0.0)
-        # Plugin EP builds cannot report GetUseDeterministicCompute() yet (adapter stub returns false).
-        capi_dir = os.path.join(os.path.dirname(ort.__file__), "capi")
-        is_plugin_ep = any(
-            os.path.isfile(os.path.join(capi_dir, lib))
-            for lib in ("onnxruntime_providers_cuda.dll", "libonnxruntime_providers_cuda.so")
-        )
-        if not is_plugin_ep:
-            np.testing.assert_allclose(out_det, 1.0, atol=0.0, rtol=0.0)
+        np.testing.assert_allclose(out_det, 1.0, atol=0.0, rtol=0.0)
+        if ", cuda-plugin-ep=" in ort.get_build_info() or any(
+            device.ep_name == "CUDAExecutionProvider" for device in ort.get_ep_devices()
+        ):
+            np.testing.assert_array_equal(out_w8a8, out_opt_off)
+            return
         # W8A8 actually dispatched on opt-in (row-wise INT8 rounds 1.0 relative to 32768.0 to 0).
         np.testing.assert_allclose(out_w8a8, 0.0, atol=0.0, rtol=0.0)
 
@@ -4616,6 +4614,25 @@ class TestGgufPackedOps(unittest.TestCase):
         got_nan_w = sess_nan_w.run(None, {"A_f32": a_ok})[0]
         self.assertTrue(np.isnan(got_nan_w[:, 0]).all())
         self.assertTrue(np.isfinite(got_nan_w[:, 1:]).all())
+
+        # BF16 fallback for exceptional rows/columns preserves signed infinity. The finite dot must not overflow
+        # while applying the W8A8 scales: 64 * 2^120 * 2^-7 = 2^119.
+        inf_b = np.ones((16, 2, 34), dtype=np.uint8)
+        inf_b[:, :, :2] = np.array([2**-7], dtype=np.float16).view(np.uint8)
+        inf_b[0, 0, :2] = np.array([np.inf], dtype=np.float16).view(np.uint8)
+        inf_model = _make_q8_0_model(16, 64, inf_b.reshape(16, -1))
+        a_inf = np.ones((512, 64), dtype=np.float32)
+        a_inf[0, 0] = np.inf
+        a_inf[1, 0] = -np.inf
+        a_inf[2, :] = 2**120
+        got_inf = _make_session(inf_model, w8a8_opt="1").run(None, {"A_f32": a_inf})[0]
+        ref_inf = _make_session(inf_model, w8a8_opt="0").run(None, {"A_f32": a_inf})[0]
+        np.testing.assert_array_equal(got_inf[:3], ref_inf[:3])
+        np.testing.assert_array_equal(got_inf[:, 0], ref_inf[:, 0])
+        self.assertTrue(np.isposinf(got_inf[0, 1]))
+        self.assertTrue(np.isneginf(got_inf[1, 1]))
+        self.assertTrue(np.isposinf(got_inf[3, 0]))
+        np.testing.assert_array_equal(got_inf[2, 1:], np.full(15, 2.0**119, dtype=np.float32))
 
         # 5) Multi-chunk M: N=131072, K=64 caps C buffer at 128 MiB -> 256 rows/chunk (2 chunks at M=512).
         big_n, small_k = 131072, 64
