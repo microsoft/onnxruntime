@@ -3488,18 +3488,7 @@ QMoEOffload::QMoEOffload(const OpKernelInfo& info,
 
   session_controller_ = GetQMoESessionController();
   if (session_controller_) {
-    if (const auto kv_hot_cfg = info.GetConfigOptions().GetConfigEntry("ep.cuda.dsa_kv_hot_cache_tokens");
-        kv_hot_cfg.has_value() && !kv_hot_cfg->empty() && *kv_hot_cfg != "0") {
-      session_controller_->SetKvHotCacheStreaming(true);
-    }
-    if (const auto kv_bytes_cfg = info.GetConfigOptions().GetConfigEntry("ep.cuda.dsa_streamed_host_kv_bytes");
-        kv_bytes_cfg.has_value() && !kv_bytes_cfg->empty()) {
-      char* end_ptr = nullptr;
-      const unsigned long long parsed_bytes = std::strtoull(kv_bytes_cfg->c_str(), &end_ptr, 10);
-      if (end_ptr == kv_bytes_cfg->data() + kv_bytes_cfg->size()) {
-        session_controller_->SetStreamedHostKvBytes(static_cast<uint64_t>(parsed_bytes));
-      }
-    }
+    ConfigureKvBlockStore(info, GetKvBlockStore().get());
     device_id_ = session_controller_->DeviceId();
     int cur_dev = -1;
     if (cudaGetDevice(&cur_dev) == cudaSuccess && cur_dev != device_id_) {
@@ -3642,18 +3631,7 @@ QMoEOffload::QMoEOffload(const OpKernelInfo& info)
 
   session_controller_ = GetQMoESessionController();
   if (session_controller_) {
-    if (const auto kv_hot_cfg = info.GetConfigOptions().GetConfigEntry("ep.cuda.dsa_kv_hot_cache_tokens");
-        kv_hot_cfg.has_value() && !kv_hot_cfg->empty() && *kv_hot_cfg != "0") {
-      session_controller_->SetKvHotCacheStreaming(true);
-    }
-    if (const auto kv_bytes_cfg = info.GetConfigOptions().GetConfigEntry("ep.cuda.dsa_streamed_host_kv_bytes");
-        kv_bytes_cfg.has_value() && !kv_bytes_cfg->empty()) {
-      char* end_ptr = nullptr;
-      const unsigned long long parsed_bytes = std::strtoull(kv_bytes_cfg->c_str(), &end_ptr, 10);
-      if (end_ptr == kv_bytes_cfg->data() + kv_bytes_cfg->size()) {
-        session_controller_->SetStreamedHostKvBytes(static_cast<uint64_t>(parsed_bytes));
-      }
-    }
+    ConfigureKvBlockStore(info, GetKvBlockStore().get());
     device_id_ = session_controller_->DeviceId();
     int cur_dev = -1;
     if (cudaGetDevice(&cur_dev) == cudaSuccess && cur_dev != device_id_) {

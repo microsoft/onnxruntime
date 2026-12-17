@@ -571,16 +571,6 @@ inline bool ParseKvFormat(std::string_view spec, KvFormat& out, std::string& err
         err = "Unknown KV element type: '" + std::string(val) + "'";
         return false;
       }
-      if (!explicit_bits) {
-        if (out.element == KvLogicalType::kInt8 || out.element == KvLogicalType::kFloat8E4M3FN ||
-            out.element == KvLogicalType::kFloat8E5M2) {
-          out.bits_per_value = 8;
-        } else if (out.element == KvLogicalType::kInt4 || out.element == KvLogicalType::kFloat4E2M1) {
-          out.bits_per_value = 4;
-        } else {
-          out.bits_per_value = 16;
-        }
-      }
     } else if (key == "bits") {
       if (!detail::ParseInt32(val, out.bits_per_value) || out.bits_per_value <= 0) {
         err = "Invalid bits value: '" + std::string(val) + "'";
@@ -626,6 +616,17 @@ inline bool ParseKvFormat(std::string_view spec, KvFormat& out, std::string& err
     }
   }
 
+  const int32_t element_bits =
+      out.element == KvLogicalType::kInt4 || out.element == KvLogicalType::kFloat4E2M1 ? 4
+      : out.element == KvLogicalType::kInt8 || out.element == KvLogicalType::kFloat8E4M3FN ||
+              out.element == KvLogicalType::kFloat8E5M2
+          ? 8
+          : 16;
+  if (explicit_bits && out.bits_per_value != element_bits) {
+    err = "KV format bits must match its logical element width.";
+    return false;
+  }
+  out.bits_per_value = element_bits;
   return apply_granularity(granularity_override, out);
 }
 

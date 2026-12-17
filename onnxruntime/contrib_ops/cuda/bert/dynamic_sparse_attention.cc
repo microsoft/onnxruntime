@@ -559,6 +559,14 @@ DynamicSparseAttention<T>::DynamicSparseAttention(const OpKernelInfo& info)
       info.GetAttrOrDefault<std::string>("attention_mode", "selected_only"));
   selected_kv_source_ = ParseKvSource(
       info.GetAttrOrDefault<std::string>("selected_kv_source", "main"));
+  // Admission runs before the first binding. Only a DSA node eligible for the selective host-cache
+  // path, with a nonzero declared pinned host pool, may relax the Windows device memory reserve.
+  if (dynamic_kv_mode_ == DsaDynamicKvMode::kNone &&
+      selected_kv_source_ == DynamicSparseAttentionKvSource::kMain && kv_hot_cache_tokens_ > 0) {
+    if (auto controller = GetQMoESessionController(); controller && controller->StreamedHostKvBytes() > 0) {
+      controller->SetKvHotCacheStreaming(true);
+    }
+  }
 }
 
 template <typename T>

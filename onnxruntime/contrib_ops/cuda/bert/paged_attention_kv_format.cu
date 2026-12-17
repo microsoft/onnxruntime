@@ -46,15 +46,15 @@ __device__ __forceinline__ int KvFindBatch(int token_id, const int32_t* cu_q, in
   return lo;
 }
 
-__device__ __forceinline__ int KvResolveWriteSlot(int token_id,
-                                                  const int32_t* slot_mapping,
-                                                  const int32_t* block_table,
-                                                  const int32_t* past_seqlens,
-                                                  const int32_t* cu_q,
-                                                  const int32_t* seq_valid,
-                                                  int batch_size,
-                                                  int max_blocks_per_seq,
-                                                  int block_size) {
+__device__ __forceinline__ int64_t KvResolveWriteSlot(int token_id,
+                                                      const int32_t* slot_mapping,
+                                                      const int32_t* block_table,
+                                                      const int32_t* past_seqlens,
+                                                      const int32_t* cu_q,
+                                                      const int32_t* seq_valid,
+                                                      int batch_size,
+                                                      int max_blocks_per_seq,
+                                                      int block_size) {
   const int b = KvFindBatch(token_id, cu_q, batch_size);
   if (b < 0 || (seq_valid != nullptr && seq_valid[b] == 0)) return -1;
   if (slot_mapping != nullptr) {
@@ -65,7 +65,7 @@ __device__ __forceinline__ int KvResolveWriteSlot(int token_id,
   if (bidx < 0 || bidx >= max_blocks_per_seq) return -1;
   const int bid = block_table[b * max_blocks_per_seq + bidx];
   if (bid < 0) return -1;
-  return bid * block_size + (pos % block_size);
+  return static_cast<int64_t>(bid) * block_size + (pos % block_size);
 }
 
 // Warp-level encode & write for one (token, kv_head) row on ONE side (K or V).
@@ -84,7 +84,7 @@ __global__ void KvFormatAppendSideWarpKernel(const T* __restrict__ src,
                                              int token_count,
                                              int kv_num_heads,
                                              int block_size,
-                                             int dev_num_slots,
+                                             int64_t dev_num_slots,
                                              int max_blocks_per_seq,
                                              int src_stride,
                                              KvFormatSideRuntime rt,
@@ -98,7 +98,7 @@ __global__ void KvFormatAppendSideWarpKernel(const T* __restrict__ src,
   const int token = warp_global / kv_num_heads;
   const int kv_head = warp_global % kv_num_heads;
 
-  int slot = 0;
+  int64_t slot = 0;
   if (lane == 0) {
     slot = KvResolveWriteSlot(token, slot_mapping, block_table, past_seqlens, cu_q, seq_valid,
                               batch_size, max_blocks_per_seq, block_size);
@@ -121,7 +121,7 @@ __global__ void KvFormatAppendSideWarpKernel(const T* __restrict__ src,
     KvNormalizedHadamardWarp<HeadDim>(vals, lane);
   }
 
-  const int64_t row_index = static_cast<int64_t>(slot) * kv_num_heads + kv_head;
+  const int64_t row_index = slot * kv_num_heads + kv_head;
   const int64_t data_base = row_index * rt.data_extent;
   const int64_t side_base = row_index * rt.side_extent;
 
@@ -683,8 +683,8 @@ Status LaunchKvFormatAppendOneSide(const T* src,
   constexpr int kWarpsPerBlock = 8;
   constexpr int kThreads = kWarpsPerBlock * 32;
   const int total_units = p.token_count * p.kv_num_heads;
-  const int blocks = (total_units + kWarpsPerBlock - 1) / kWarpsPerBlock;
-  const int dev_num_slots = p.num_device_blocks * p.block_size;
+  const int blocks = (total_units - 1) / kWarpsPerBlock + 1;
+  const int64_t dev_num_slots = static_cast<int64_t>(p.num_device_blocks) * p.block_size;
   const size_t smem_bytes =
       (rt.codec == KvSideCodec::kNvfp4G16Fp8 || rt.codec == KvSideCodec::kInt4PerTokenHeadFp32 ||
        rt.codec == KvSideCodec::kInt4StaticFp32)

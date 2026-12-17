@@ -51,7 +51,7 @@ inline bool ParseKvBlockStoreConfig(const std::function<std::string(const char*)
     if (v.empty()) return true;
     uint64_t r = 0;
     for (char c : v) {
-      if (c < '0' || c > '9' || r > (UINT64_MAX - 9) / 10) {
+      if (c < '0' || c > '9' || r > (UINT64_MAX - static_cast<uint64_t>(c - '0')) / 10) {
         err = std::string("invalid non-negative integer for '") + key + "': '" + v + "'";
         return false;
       }
@@ -62,7 +62,13 @@ inline bool ParseKvBlockStoreConfig(const std::function<std::string(const char*)
   };
   const auto parse_u64 = [&](const char* key, uint64_t& dst) { return parse_u64_value(key, get(key), dst); };
   uint64_t u = 0;
-  if (!parse_u64("session.kv_cache.host_pinned_bytes", out.host_pinned_bytes)) return false;
+  const char* pinned_key = "session.kv_cache.host_pinned_bytes";
+  std::string pinned_value = get(pinned_key);
+  if (pinned_value.empty()) {
+    pinned_key = "ep.cuda.dsa_streamed_host_kv_bytes";
+    pinned_value = get(pinned_key);
+  }
+  if (!parse_u64_value(pinned_key, pinned_value, out.host_pinned_bytes)) return false;
   if (!parse_u64("session.kv_cache.stage_bytes", out.stage_bytes)) return false;
   u = 0;
   const char* hot_key = "session.kv_cache.hot_cache_tokens";
@@ -278,6 +284,7 @@ class KvBlockStore {
 
   void Configure(const KvBlockStoreConfig& cfg) {
     std::lock_guard<std::mutex> lock(mu_);
+    if (configured_) return;
     cfg_ = cfg;
     configured_ = true;
     if (error_flag_host_ == nullptr) {
@@ -295,12 +302,8 @@ class KvBlockStore {
       }
       cudaGetLastError();
     }
-    if (qmoe_ && cfg_.host_pinned_bytes > 0) {
+    if (qmoe_) {
       qmoe_->SetStreamedHostKvBytes(cfg_.host_pinned_bytes);
-      // The WDDM reserve relaxation is tuned for the selective (hot-cache) path only.
-      if (cfg_.hot_cache_tokens > 0) {
-        qmoe_->SetKvHotCacheStreaming(true);
-      }
     }
   }
 

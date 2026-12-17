@@ -623,10 +623,14 @@ __global__ void __launch_bounds__(kDynThreads, 2) DynamicSparseAttentionDynamicK
         sc0 *= ks_f[cb];
         sc1 *= ks_f[cb + 1];
       }
-      s0[st * 2] = va[st * 2] ? acc_s[st][0] * q_inv_scale0 * sc0 : -FLT_MAX;
-      s0[st * 2 + 1] = va[st * 2 + 1] ? acc_s[st][1] * q_inv_scale0 * sc1 : -FLT_MAX;
-      s1[st * 2] = va[st * 2] ? acc_s[st][2] * q_inv_scale1 * sc0 : -FLT_MAX;
-      s1[st * 2 + 1] = va[st * 2 + 1] ? acc_s[st][3] * q_inv_scale1 * sc1 : -FLT_MAX;
+      // Apply a shrinking scale before restoring the query magnitude, which can overflow on its own.
+      const auto restore_score = [](float acc, float q_inv, float sc) {
+        return fabsf(sc) < 1.0f ? acc * (q_inv * sc) : (acc * q_inv) * sc;
+      };
+      s0[st * 2] = va[st * 2] ? restore_score(acc_s[st][0], q_inv_scale0, sc0) : -FLT_MAX;
+      s0[st * 2 + 1] = va[st * 2 + 1] ? restore_score(acc_s[st][1], q_inv_scale0, sc1) : -FLT_MAX;
+      s1[st * 2] = va[st * 2] ? restore_score(acc_s[st][2], q_inv_scale1, sc0) : -FLT_MAX;
+      s1[st * 2 + 1] = va[st * 2 + 1] ? restore_score(acc_s[st][3], q_inv_scale1, sc1) : -FLT_MAX;
       m0 = fmaxf(m0, fmaxf(s0[st * 2], s0[st * 2 + 1]));
       m1 = fmaxf(m1, fmaxf(s1[st * 2], s1[st * 2 + 1]));
     }

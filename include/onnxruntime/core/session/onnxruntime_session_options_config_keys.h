@@ -994,11 +994,12 @@ static const char* const kOrtSessionOptionsKvCacheGranularityV = "session.kv_cac
 // should emit both sides ("k=<canonical>|v=<canonical>").
 static const char* const kOrtSessionOptionsKvCacheLayerFormatPrefix = "session.kv_cache.layer_format.";
 // "1" (default): fail session creation on unsupported format pairs or incompatible consumers of a shared cache;
-// "0": leave the affected nodes unchanged and warn.
+// "0": warn and leave affected nodes (including attention inside subgraphs) unchanged.
 static const char* const kOrtSessionOptionsKvCacheStrict = "session.kv_cache.strict";
 // Comma-separated key-cache graph input names that should be wired for host-tiered streaming (Mode B).
 static const char* const kOrtSessionOptionsKvCacheStreamedInputs = "session.kv_cache.streamed_inputs";
 // Total non-pageable pinned host KV bytes allocated by the application; forwarded to QMoESessionController.
+// When unset, falls back to ep.cuda.dsa_streamed_host_kv_bytes; an explicit "0" overrides the legacy value.
 static const char* const kOrtSessionOptionsKvCacheHostPinnedBytes = "session.kv_cache.host_pinned_bytes";
 // Per-layer device hot-cache window in tokens for selective streaming (SparsePagedAttention / DSA).
 // When unset, falls back to ep.cuda.dsa_kv_hot_cache_tokens, then ORT_DSA_KV_HOT_CACHE_TOKENS.

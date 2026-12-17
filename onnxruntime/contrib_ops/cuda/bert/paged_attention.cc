@@ -155,6 +155,8 @@ PagedAttention<T, TK, TV>::PagedAttention(const OpKernelInfo& info)
   int64_t kv_num_heads = 0;
   ORT_ENFORCE(info.GetAttr("num_heads", &num_heads).IsOK() && num_heads > 0);
   ORT_ENFORCE(info.GetAttr("kv_num_heads", &kv_num_heads).IsOK() && kv_num_heads > 0 && num_heads % kv_num_heads == 0);
+  ORT_ENFORCE(num_heads <= std::numeric_limits<int>::max() && kv_num_heads <= std::numeric_limits<int>::max(),
+              "PagedAttention: num_heads and kv_num_heads must fit in int32.");
   num_heads_ = static_cast<int>(num_heads);
   kv_num_heads_ = static_cast<int>(kv_num_heads);
   local_window_size_ = static_cast<int>(info.GetAttrOrDefault<int64_t>("local_window_size", -1));
@@ -240,16 +242,29 @@ PagedAttention<T, TK, TV>::PagedAttention(const OpKernelInfo& info)
       side_needs_format_path(k_format_, cache_type_code(static_cast<TK*>(nullptr)), k_quant_type_, "key");
   const bool v_needs_new =
       side_needs_format_path(v_format_, cache_type_code(static_cast<TV*>(nullptr)), v_quant_type_, "value");
-  // Without a format spec, the legacy attributes cannot describe a group size, so the derived format would be
-  // wrong; PER_GROUP must come with an explicit *_cache_format. (A float4e2m1 cache without a format stays on the
-  // standard path, whose input validation rejects it.)
-  auto check_legacy_side = [&](const kv_cache::KvFormat& f, KVQuantizationType quant, const char* format_attr) {
-    if (f.IsAuto() && quant == KVQuantizationType::PER_GROUP) {
-      ORT_NOT_IMPLEMENTED("PagedAttention (CUDA): PER_GROUP quantization requires the ", format_attr, " attribute.");
+  auto check_legacy_side = [](const kv_cache::KvFormat& f, KVQuantizationType quant, KVCacheDataType logical,
+                              KVCacheDataType storage, const char* dtype_attr, const char* format_attr) {
+    if (!f.IsAuto()) return;
+    if (quant == KVQuantizationType::PER_GROUP || logical == KVCacheDataType::FLOAT4E2M1) {
+      ORT_NOT_IMPLEMENTED("PagedAttention (CUDA): PER_GROUP or float4e2m1 requires the ", format_attr, " attribute.");
     }
+    ORT_THROW_IF_ERROR(paged_attention_helper::CheckKVCacheDataType(logical, storage, dtype_attr));
   };
-  check_legacy_side(k_format_, k_quant_type_, "k_cache_format");
-  check_legacy_side(v_format_, v_quant_type_, "v_cache_format");
+  check_legacy_side(k_format_, k_quant_type_, k_cache_dtype_, CacheStorageDataType<TK>(),
+                    "k_cache_dtype", "k_cache_format");
+  if (InputExists(info, 4)) {
+    check_legacy_side(v_format_, v_quant_type_, v_cache_dtype_, CacheStorageDataType<TV>(),
+                      "v_cache_dtype", "v_cache_format");
+  }
+  auto has_dynamic_scales = [](const kv_cache::KvFormat& f, KVQuantizationType quant, KVCacheDataType storage) {
+    return f.IsAuto() ? quant == KVQuantizationType::PER_TOKEN_HEAD &&
+                            (storage == KVCacheDataType::INT8 || storage == KVCacheDataType::INT4)
+                      : f.NeedsSidePlane();
+  };
+  ORT_ENFORCE(!has_output(3) || has_dynamic_scales(k_format_, k_quant_type_, CacheStorageDataType<TK>()),
+              "PagedAttention: k_scale_out requires a dynamic key scale side plane.");
+  ORT_ENFORCE(!has_output(4) || has_dynamic_scales(v_format_, v_quant_type_, CacheStorageDataType<TV>()),
+              "PagedAttention: v_scale_out requires a dynamic value scale side plane.");
   // BFloat16 activations with an FP16 cache are served by the standard backends only through the
   // relative-bias kernel (dispatched in ComputeInternal when rel_query != nullptr).
   use_kv_format_path_ = !std::is_same_v<TK, TV> || k_needs_new || v_needs_new ||
@@ -1917,17 +1932,28 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
                     "PagedAttention: invalid tensor ranks.");
 
   const bool is_packed_qkv = (key == nullptr && value == nullptr);
+  constexpr auto kMaxCudaDim = std::numeric_limits<int>::max();
+  const int64_t head_divisor = is_packed_qkv ? num_heads_ + 2LL * kv_num_heads_ : num_heads_;
+  const int64_t host_blocks = key_cache_host != nullptr ? key_cache_host->Shape()[0] : 0;
+  const int64_t cumulative_count = cumulative_seqlens_q->Shape()[0];
+  ORT_RETURN_IF_NOT(q_dims[0] >= 0 && q_dims[0] <= kMaxCudaDim / num_heads_ &&
+                        q_dims[1] > 0 && q_dims[1] <= kMaxCudaDim &&
+                        head_divisor <= kMaxCudaDim &&
+                        cumulative_count >= 2 && cumulative_count <= kMaxCudaDim &&
+                        kc_dims[0] > 0 && kc_dims[0] <= kMaxCudaDim && kc_dims[1] > 0 && kc_dims[1] <= kMaxCudaDim &&
+                        host_blocks >= 0 && host_blocks <= kMaxCudaDim - kc_dims[0] &&
+                        bt_dims[1] > 0 && bt_dims[1] <= kMaxCudaDim / kc_dims[1] &&
+                        bt_dims[1] <= kMaxCudaDim / (cumulative_count - 1),
+                    "PagedAttention: runtime cache geometry exceeds CUDA int32 limits.");
   const int token_count = static_cast<int>(q_dims[0]);
-  const int batch_size = static_cast<int>(cumulative_seqlens_q->Shape().GetDims()[0]) - 1;
-  const int head_size = is_packed_qkv
-                            ? static_cast<int>(q_dims[1] / (num_heads_ + 2 * kv_num_heads_))
-                            : static_cast<int>(q_dims[1] / num_heads_);
+  const int batch_size = static_cast<int>(cumulative_count - 1);
+  const int head_size = static_cast<int>(q_dims[1] / head_divisor);
   const int hidden_size = num_heads_ * head_size;
   const int kv_hidden_size = kv_num_heads_ * head_size;
   const int num_device_blocks = static_cast<int>(kc_dims[0]);
   const int block_size = static_cast<int>(kc_dims[1]);
   const int max_num_blocks_per_seq = static_cast<int>(bt_dims[1]);
-  const int num_host_blocks = key_cache_host != nullptr ? static_cast<int>(key_cache_host->Shape().GetDims()[0]) : 0;
+  const int num_host_blocks = static_cast<int>(host_blocks);
   // Every kernel below indexes V, the block table and past_seqlens with K's geometry and batch_size.
   ORT_RETURN_IF_NOT(token_count >= 0 && batch_size > 0 && head_size > 0 &&
                         cumulative_seqlens_q->Shape().NumDimensions() == 1 &&
@@ -1939,7 +1965,7 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
   if (rel_query == nullptr) {
     ORT_RETURN_IF_NOT((key == nullptr) == (value == nullptr), "PagedAttention: key and value must be provided together.");
     ORT_RETURN_IF_NOT(is_packed_qkv
-                          ? q_dims[1] == static_cast<int64_t>(head_size) * (num_heads_ + 2 * kv_num_heads_)
+                          ? q_dims[1] == head_divisor * head_size
                           : (q_dims[1] == hidden_size && key->Shape() == TensorShape({token_count, kv_hidden_size}) &&
                              value->Shape() == TensorShape({token_count, kv_hidden_size})),
                       "PagedAttention: query, key, or value shape mismatch.");
@@ -2213,6 +2239,8 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
                                                        : RelKvType::kK8V4;
   const bool optimized_relative = rel_query && kIsBf16 && bf16_tc_supported_ && block_size >= 32 &&
                                   block_size % 32 == 0 && (k8v4 || int8_g64 || fp8_token_head || int8_token_head || nvfp4_g16) &&
+                                  reinterpret_cast<uintptr_t>(key_cache->DataRaw()) % alignof(uint32_t) == 0 &&
+                                  reinterpret_cast<uintptr_t>(value_cache->DataRaw()) % alignof(uint32_t) == 0 &&
                                   (key_cache_host == nullptr || num_host_blocks == 0);
   // Fused prologue/epilogue: one kernel quantizes K/V into the cache and rotates Q; one finishes the output.
   const bool fused_dynamic = optimized_relative && !kv_append_only && slot_mapping == nullptr &&

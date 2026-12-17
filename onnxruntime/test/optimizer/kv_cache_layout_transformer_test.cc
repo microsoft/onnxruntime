@@ -323,6 +323,20 @@ TEST(KvCacheFormatTest, PresetsRoundTripAndExactLayoutD256) {
   }
 }
 
+TEST(KvCacheFormatTest, ExplicitBitsMustMatchElementWidth) {
+  for (const char* spec : {"linear;elem=int8;bits=4;scale=token_head",
+                           "linear;bits=8;elem=int4;scale=token_head",
+                           "native;elem=bf16;bits=4"}) {
+    KvFormat format;
+    std::string err;
+    EXPECT_FALSE(ParseKvFormat(spec, format, err)) << spec;
+    EXPECT_NE(err.find("bits must match"), std::string::npos) << err;
+  }
+  KvFormat format;
+  std::string err;
+  EXPECT_TRUE(ParseKvFormat("linear;bits=8;elem=int8;scale=token_head", format, err)) << err;
+}
+
 TEST(KvCacheFormatCapsTest, FiveInitialPresetsSupported) {
   const std::vector<std::string> cuda_eps = {"CUDAExecutionProvider"};
   const KvFormatBuildFeatures feats{/*cuda_fp8_kv=*/true, /*cuda_int4_kv=*/true};
@@ -904,7 +918,7 @@ TEST(KvCacheLayoutTransformerTest, RewritingQuantizedToNativeClearsStaleScales) 
 }
 
 TEST(KvCacheLayoutTransformerTest, Int8PerChannelGraphTransformsToOtherFormatsAndRejectsUncalibrated) {
-  auto build_int8_per_channel_model = []() {
+  auto build_int8_per_channel_model = [](bool use_side_name = false) {
     auto model = BuildPagedAttentionTestModel(ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16, 8, 2, 128);
     Graph& g = model->MainGraph();
     Node* pa = nullptr;
@@ -950,7 +964,7 @@ TEST(KvCacheLayoutTransformerTest, Int8PerChannelGraphTransformsToOtherFormatsAn
       pa->MutableInputDefs().push_back(&empty_arg);
       pa->MutableInputArgsCount().push_back(1);
     }
-    pa->MutableInputDefs()[14] = &add_scale_init("calib_k_scale_0", 0.25f);
+    pa->MutableInputDefs()[14] = &add_scale_init(use_side_name ? "past_key_values.0.key_side" : "calib_k_scale_0", 0.25f);
     pa->MutableInputDefs()[15] = &add_scale_init("calib_v_scale_0", 0.5f);
     pa->AddAttribute("k_quant_type", std::string("PER_CHANNEL"));
     pa->AddAttribute("v_quant_type", std::string("PER_CHANNEL"));
@@ -979,7 +993,7 @@ TEST(KvCacheLayoutTransformerTest, Int8PerChannelGraphTransformsToOtherFormatsAn
 
   // 2. Calibrated INT8 per-channel graph -> k8v4 attaches dynamic side planes and drops unused static scales.
   {
-    auto model = build_int8_per_channel_model();
+    auto model = build_int8_per_channel_model(/*use_side_name=*/true);
     Graph& g = model->MainGraph();
     bool modified = false;
     ASSERT_STATUS_OK(ApplyKvLayout(g, {{kOrtSessionOptionsKvCachePreset, "k8v4"}}, modified));
@@ -990,9 +1004,10 @@ TEST(KvCacheLayoutTransformerTest, Int8PerChannelGraphTransformsToOtherFormatsAn
               ONNX_NAMESPACE::TensorProto_DataType_FLOAT8E4M3FN);
     EXPECT_EQ(pa->InputDefs()[4]->TypeAsProto()->tensor_type().elem_type(),
               ONNX_NAMESPACE::TensorProto_DataType_UINT8);
-    EXPECT_EQ(pa->InputDefs()[14]->Name(), "past_key_values.0.key_side");
+    EXPECT_NE(pa->InputDefs()[14]->Name(), "past_key_values.0.key_side");
+    EXPECT_FALSE(g.IsInitializedTensor(pa->InputDefs()[14]->Name()));
     EXPECT_EQ(pa->InputDefs()[15]->Name(), "past_key_values.0.value_side");
-    EXPECT_FALSE(g.IsInitializedTensor("calib_k_scale_0"));
+    EXPECT_FALSE(g.IsInitializedTensor("past_key_values.0.key_side"));
     EXPECT_FALSE(g.IsInitializedTensor("calib_v_scale_0"));
   }
 
@@ -1316,6 +1331,52 @@ TEST(KvCacheLayoutTransformerTest, SharedDeviceCachePreservesDistinctHostBinding
   EXPECT_EQ(second->InputDefs()[24], host);
   EXPECT_EQ(second->InputDefs()[26], host_side);
   EXPECT_EQ(host_side->TypeAsProto()->tensor_type().elem_type(), kDataTypeFloat16);
+}
+
+TEST(KvCacheLayoutTransformerTest, SharedStaticCacheRewriteUsesOriginalScaleDecisions) {
+  for (const char* strict : {"0", "1"}) {
+    SCOPED_TRACE(strict);
+    auto model = BuildMultiLayerPagedAttentionModel(2, /*shared_block_table=*/true);
+    Graph& g = model->MainGraph();
+    const auto scale_tp = MakeTp(kDataTypeFloat, {2, 1, 128});
+    auto& scale = g.GetOrCreateNodeArg("original_channel_scale", &scale_tp);
+    auto& empty = g.GetOrCreateNodeArg("", nullptr);
+    auto inputs = g.GetInputs();
+    inputs.push_back(&scale);
+    g.SetInputs(inputs);
+    for (auto& node : g.Nodes()) {
+      node.MutableInputDefs()[3] = g.GetNodeArg("past_key_values.0.key");
+      node.MutableInputDefs()[4] = g.GetNodeArg("past_key_values.0.value");
+      for (NodeArg* arg : {node.MutableInputDefs()[3], node.MutableInputDefs()[4], node.MutableOutputDefs()[1],
+                           node.MutableOutputDefs()[2]}) {
+        auto tp = *arg->TypeAsProto();
+        tp.mutable_tensor_type()->set_elem_type(kDataTypeInt8);
+        ASSERT_STATUS_OK(arg->UpdateTypeAndShape(tp, false, true, logging::LoggingManager::DefaultLogger()));
+      }
+      while (node.MutableInputDefs().size() < 16) {
+        node.MutableInputDefs().push_back(&empty);
+        node.MutableInputArgsCount().push_back(1);
+      }
+      node.MutableInputDefs()[14] = &scale;
+      node.MutableInputDefs()[15] = &scale;
+      node.AddAttribute("k_quant_type", std::string("PER_CHANNEL"));
+      node.AddAttribute("v_quant_type", std::string("PER_CHANNEL"));
+    }
+    g.SetGraphResolveNeeded();
+    ASSERT_STATUS_OK(g.Resolve());
+
+    bool modified = false;
+    ASSERT_STATUS_OK(ApplyKvLayout(
+        g, {{kOrtSessionOptionsKvCacheStrict, strict}, {kOrtSessionOptionsKvCachePreset, "fp8_tensor"}}, modified));
+    ASSERT_TRUE(modified);
+    for (const auto& node : g.Nodes()) {
+      EXPECT_EQ(node.InputDefs()[3]->TypeAsProto()->tensor_type().elem_type(), kDataTypeFloat8E4M3FN);
+      EXPECT_EQ(node.GetAttributes().at("k_quant_type").s(), "PER_TENSOR");
+      EXPECT_EQ(node.GetAttributes().at("v_quant_type").s(), "PER_TENSOR");
+      EXPECT_TRUE(g.IsInitializedTensor(node.InputDefs()[14]->Name()));
+      EXPECT_TRUE(g.IsInitializedTensor(node.InputDefs()[15]->Name()));
+    }
+  }
 }
 
 // Retyping a cache input changes it for every consumer, so a rewrite is dropped when another consumer of the same cache
@@ -2878,16 +2939,26 @@ TEST(DynamicSparseAttentionKvFormatCudaTest, K8v4WideRangeBf16QueryMatchesRefere
   if (DefaultCudaExecutionProvider() == nullptr) {
     GTEST_SKIP() << "CUDA EP unavailable";
   }
-  const std::vector<DsaDynamicKvStep> steps = {RandomDsaStep(/*past=*/0, /*seq=*/4, 1.0e5f, 11)};
-  DsaDynamicKvRun tensor_core, reference;
-  ASSERT_STATUS_OK(RunDsaDynamicKv("k8v4", true, /*head_sink=*/false, steps, tensor_core));
-  ASSERT_STATUS_OK(RunDsaDynamicKv("k8v4", true, /*head_sink=*/true, steps, reference));
-  float max_err = 0.0f;
-  for (size_t i = 0; i < reference.output.size(); ++i) {
-    ASSERT_TRUE(std::isfinite(reference.output[i].ToFloat())) << i;
-    max_err = MaxAbsErr(max_err, tensor_core.output[i].ToFloat(), reference.output[i].ToFloat());
+  for (bool requires_shrinking_scale : {false, true}) {
+    SCOPED_TRACE(requires_shrinking_scale);
+    auto step = RandomDsaStep(/*past=*/0, /*seq=*/4, 1.0e5f, 11);
+    if (requires_shrinking_scale) {
+      // Restoring this query's magnitude before dequantization overflows, but the scaled score is finite.
+      std::fill(step.q.begin(), step.q.end(), 0x1p116f);
+      std::fill(step.k.begin(), step.k.end(), 0.0625f);
+    }
+    DsaDynamicKvRun tensor_core, reference;
+    ASSERT_STATUS_OK(RunDsaDynamicKv("k8v4", true, /*head_sink=*/false, {step}, tensor_core));
+    ASSERT_STATUS_OK(RunDsaDynamicKv("k8v4", true, /*head_sink=*/true, {step}, reference));
+    float max_err = 0.0f;
+    ASSERT_EQ(reference.output.size(), tensor_core.output.size());
+    for (size_t i = 0; i < reference.output.size(); ++i) {
+      ASSERT_TRUE(std::isfinite(reference.output[i].ToFloat())) << i;
+      ASSERT_TRUE(std::isfinite(tensor_core.output[i].ToFloat())) << i;
+      max_err = MaxAbsErr(max_err, tensor_core.output[i].ToFloat(), reference.output[i].ToFloat());
+    }
+    EXPECT_LE(max_err, 0.05f) << "max_abs_err=" << max_err;
   }
-  EXPECT_LE(max_err, 0.05f) << "max_abs_err=" << max_err;
 }
 #endif  // !defined(DISABLE_FLOAT8_TYPES) && defined(USE_FP8_KV_CACHE)
 
