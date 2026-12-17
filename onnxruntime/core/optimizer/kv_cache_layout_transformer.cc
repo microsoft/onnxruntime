@@ -477,6 +477,10 @@ std::string CheckKernelRequirements(const Node& node, const DerivedGeometry& geo
     }
   }
   if (op == "DynamicSparseAttention") {
+    if ((pair.k.encoding == KvEncoding::kCptc || pair.v.encoding == KvEncoding::kCptc) &&
+        (!HasOutput(node, 1) || !HasOutput(node, 2))) {
+      return "SealKV CPTC on DynamicSparseAttention requires both present-cache outputs for in-place K/V bindings";
+    }
     auto is_dynamic = [](const KvFormat& f) {
       return f.scale.granularity == KvQuantGranularity::kPerTokenHead ||
              f.scale.granularity == KvQuantGranularity::kPerGroup;

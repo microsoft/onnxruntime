@@ -1016,7 +1016,7 @@ static const char* const kOrtSessionOptionsKvCacheZeroCopyMaxQueryTokens = "sess
 // live host pages up to this budget and reads any remaining host pages directly from host memory.
 static const char* const kOrtSessionOptionsKvCacheStageBytes = "session.kv_cache.stage_bytes";
 
-// Maximum bytes per CUDA PagedAttention node for the optional SealKV BF16 window.
+// Maximum bytes per CUDA PagedAttention node with a cptc_cache_generation input for the optional SealKV BF16 window.
 // The default is 16777216 (16 MiB). Set to "0" to use only the packed KV cache.
 static const char* const kOrtSessionOptionsKvCacheCptcWindowBytes = "session.kv_cache.cptc_window_bytes";
 // "1" logs KvBlockStore telemetry on session teardown.

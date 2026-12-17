@@ -2616,6 +2616,14 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                "Optional host-tier value side-plane cache addressed by tiered block_table ids >= num_device_blocks.",
                "T_V_SCALE",
                OpSchema::Optional)
+        .Input(28,
+               "cptc_cache_generation",
+               "Optional CPU int64 scalar identifying the contents of the bound SealKV CPTC page pool. Use the same "
+               "generation for ordinary continuations and a new generation before reading externally recycled or "
+               "restored pages, even if the addresses and packed contents are unchanged. Without this input, CPTC "
+               "uses only the packed cache.",
+               "TI64",
+               OpSchema::Optional)
         .Output(0,
                 "output",
                 "2D output tensor with shape (num_tokens, num_heads * v_head_size), which is "
@@ -2658,7 +2666,7 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         .TypeConstraint("T_PARAM", {"tensor(float)"},
                         "Constrain learned relative-position and clipping parameters to float tensors.")
         .TypeConstraint("S", {"tensor(int32)"}, "Constrain Positional inputs to int tensor.")
-        .TypeConstraint("TI64", {"tensor(int64)"}, "Constrain optional position_ids to int64 tensor.")
+        .TypeConstraint("TI64", {"tensor(int64)"}, "Constrain position_ids and cptc_cache_generation to int64.")
         .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
           PagedAttentionTypeAndShapeInference(ctx);
           PropagatePagedSideOutputs(ctx, 14, 15);

@@ -664,6 +664,19 @@ __device__ __forceinline__ void PagedCptcViterbiEncodeRowWarp(const __half* w_no
   }
 }
 
+template <bool kCommit>
+__global__ void PagedCptcCopyWindowTagsKernel(PagedCptcRecentCache source, PagedCptcRecentCache destination,
+                                              const int32_t* rollback) {
+  const int slot = blockIdx.x * blockDim.x + threadIdx.x;
+  if (slot >= source.sink_slots + source.ring_slots || (kCommit && *rollback != 0)) return;
+  const bool sink = slot < source.sink_slots;
+  const int index = sink ? slot : slot - source.sink_slots;
+  const uint64_t tag = (sink ? source.sink_tags : source.ring_tags)[index];
+  (sink ? destination.sink_tags : destination.ring_tags)[index] = tag;
+  (sink ? destination.sink_valid_mask : destination.ring_valid_mask)[index] =
+      tag == UINT64_MAX ? 0u : (sink ? source.sink_valid_mask : source.ring_valid_mask)[index];
+}
+
 // Pass 1 (once per K+V append): reset tagged window entries for any touched sub-block starting at slot 0
 // (either in Sink pos < sink_tokens, or in the last 256 tokens of the sequence for Ring, or any partial sub-block).
 __global__ void PagedCptcPrepareWindowTagsKernel(const int32_t* __restrict__ block_table,
@@ -1792,23 +1805,42 @@ Status LaunchPagedCptcAppendPair(const T* key,
                                  int32_t* err_flag,
                                  cudaStream_t stream) {
   if (params.token_count <= 0) return Status::OK();
-  if (params.cptc_window.sink_slots > 0 || params.cptc_window.ring_slots > 0) {
+  const int slots = params.cptc_window.sink_slots + params.cptc_window.ring_slots;
+  constexpr int kMetadataThreads = 128;
+  const int metadata_blocks = slots == 0 ? 0 : (slots - 1) / kMetadataThreads + 1;
+  auto pending = params;
+  if (slots != 0) {
+    ORT_RETURN_IF_NOT(params.cptc_rollback && params.cptc_staged_tags && params.cptc_staged_masks,
+                      "PagedAttention: missing rollback preflight buffers for the CPTC window.");
+    pending.cptc_window.sink_tags = params.cptc_staged_tags;
+    pending.cptc_window.ring_tags = params.cptc_staged_tags + params.cptc_window.sink_slots;
+    pending.cptc_window.sink_valid_mask = params.cptc_staged_masks;
+    pending.cptc_window.ring_valid_mask = params.cptc_staged_masks + params.cptc_window.sink_slots;
+    PagedCptcCopyWindowTagsKernel<false><<<metadata_blocks, kMetadataThreads, 0, stream>>>(
+        params.cptc_window, pending.cptc_window, params.cptc_rollback);
+    CUDA_RETURN_IF_ERROR(cudaGetLastError());
+
     const int dev_num_slots = params.num_device_blocks * params.block_size;
     constexpr int kThreads = 256;
     const int blocks = (params.token_count + kThreads - 1) / kThreads;
     PagedCptcPrepareWindowTagsKernel<<<blocks, kThreads, 0, stream>>>(
         block_table, past_seqlens, cumulative_seqlens_q, sequence_validity, slot_mapping,
         params.batch_size, params.token_count, params.block_size, dev_num_slots,
-        params.max_num_blocks_per_seq, params.cptc_window, err_flag);
+        params.max_num_blocks_per_seq, pending.cptc_window, err_flag);
     CUDA_RETURN_IF_ERROR(cudaGetLastError());
   }
   if (params.cptc_rollback != nullptr) {
-    // Check after tag preparation: another sequence's append may have evicted a retained prefix.
+    // Validate the prospective tags (including cross-row evictions) before committing them.
     constexpr int kThreads = 128;
     const int blocks = (params.batch_size - 1) / kThreads + 1;
     PagedCptcValidateRollbackKernel<<<blocks, kThreads, 0, stream>>>(
         static_cast<const uint8_t*>(k_side_dev), static_cast<const uint8_t*>(v_side_dev),
-        block_table, past_seqlens, cumulative_seqlens_q, sequence_validity, params, err_flag);
+        block_table, past_seqlens, cumulative_seqlens_q, sequence_validity, pending, err_flag);
+    CUDA_RETURN_IF_ERROR(cudaGetLastError());
+  }
+  if (slots != 0) {
+    PagedCptcCopyWindowTagsKernel<true><<<metadata_blocks, kMetadataThreads, 0, stream>>>(
+        pending.cptc_window, params.cptc_window, params.cptc_rollback);
     CUDA_RETURN_IF_ERROR(cudaGetLastError());
   }
   const bool has_v = (value_cache_dev != nullptr && value != nullptr);
@@ -1971,7 +2003,7 @@ PagedCptcWindowState::~PagedCptcWindowState() {
 }
 
 Status PagedCptcWindowState::Prepare(const AllocatorPtr& allocator, const std::array<const void*, 4>& pool,
-                                     int batch_size, int kv_num_heads, int head_size, int page_size,
+                                     int64_t pool_generation, int batch_size, int kv_num_heads, int head_size, int page_size,
                                      size_t packed_sub_block_bytes, uint64_t budget,
                                      cudaStream_t stream) {
   ORT_RETURN_IF_NOT(usable, "PagedAttention: SealKV CPTC window completion event failed.");
@@ -2028,7 +2060,7 @@ Status PagedCptcWindowState::Prepare(const AllocatorPtr& allocator, const std::a
     cache.ring_slots = ring_slots;
     cache.read_window = true;
   }
-  if (cache.read_window && pool != binding) {
+  if (cache.read_window && (pool != binding || pool_generation != generation)) {
     const auto invalidate = [&]() -> Status {
       CUDA_RETURN_IF_ERROR(cudaMemsetAsync(cache.sink_tags, 0xFF, static_cast<size_t>(cache.sink_slots) * sizeof(uint64_t), stream));
       CUDA_RETURN_IF_ERROR(cudaMemsetAsync(cache.ring_tags, 0xFF, static_cast<size_t>(cache.ring_slots) * sizeof(uint64_t), stream));
@@ -2040,6 +2072,7 @@ Status PagedCptcWindowState::Prepare(const AllocatorPtr& allocator, const std::a
       return invalidate;
     }
     binding = pool;
+    generation = pool_generation;
   }
   return Status::OK();
 }

@@ -53,6 +53,7 @@ struct PagedCptcWindowState {
   std::array<IAllocatorUniquePtr<void>, 10> buffers;
   PagedCptcRecentCache cache{};
   std::array<const void*, 4> binding{};
+  int64_t generation = 0;
   size_t payload_bytes = 0;
   size_t packed_bytes = 0;
   int block_size = 0;
@@ -61,7 +62,7 @@ struct PagedCptcWindowState {
   bool usable = true;
 
   Status Prepare(const AllocatorPtr& allocator, const std::array<const void*, 4>& pool,
-                 int batch_size, int kv_num_heads, int head_size, int page_size, size_t packed_sub_block_bytes,
+                 int64_t pool_generation, int batch_size, int kv_num_heads, int head_size, int page_size, size_t packed_sub_block_bytes,
                  uint64_t budget, cudaStream_t stream);
   Status Record(cudaStream_t stream);
   ~PagedCptcWindowState();
@@ -104,6 +105,8 @@ struct KvFormatPagedAttentionParams {
   KvFormatSideRuntime k_rt;
   KvFormatSideRuntime v_rt;
   PagedCptcRecentCache cptc_window;
+  uint64_t* cptc_staged_tags = nullptr;
+  uint32_t* cptc_staged_masks = nullptr;
   int32_t* cptc_rollback = nullptr;
   const void* cptc_current_key = nullptr;  // Contiguous, RHT-rotated input chunk
   const void* cptc_current_value = nullptr;

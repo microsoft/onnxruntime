@@ -120,9 +120,13 @@ are rejected).
 - **Physical-block-tagged BF16 Sink/Ring cache (`PagedCptcWindowState`):** Kernel-private device buffers cache the
   leading 128 sink tokens and recent 256-token ring in rotated BF16, keyed by `(physical_block_id, sub_block)` and
   logical `base_pos`. The window uses the CUDA provider allocator and is capped per node by
-  `session.kv_cache.cptc_window_bytes` (default 16 MiB), including packed snapshots used to detect in-place restores.
-  Switching the bound cache tensors or restoring different packed data invalidates the affected window entries;
-  reads then use the self-contained packed cache. Set the budget to `0` for CUDA graph capture.
+  `session.kv_cache.cptc_window_bytes` (default 16 MiB), including packed snapshots. Enable the window by supplying
+  `cptc_cache_generation`, a CPU int64 scalar (input 28). Keep it stable while continuing a cache and change it
+  before using any externally recycled or restored page, even when the addresses and packed bytes match.
+  Changing the generation or the bound cache buffers invalidates the window. Snapshots can detect additional
+  packed-byte changes but cannot identify which BF16 rows produced equal bytes. Without a generation input, or
+  with a budget of `0`, attention uses the packed cache only. An explicit nonzero budget requires the generation
+  input. Use packed-only mode for CUDA graph capture.
 - **Write-through sealing:** Full 16-token prefill sub-blocks contained in the step's input are sealed directly from
   the input tensor; boundary and decode tokens stage into the tagged BF16 window and write a valid per-token CPTC
   row until slot 15 completes and seals the full 16-token BMS block when the full window entry is available. Attention
@@ -130,9 +134,9 @@ are rejected).
   falls back to CPTC + BMS decoding otherwise. FP16 activations use FP32 rotated attention intermediates and narrow
   the output only after the seed-0 inverse RHT. Residual scales use the row's RMS with finite FP16 saturation.
   When rollback truncates a sub-block with a nonzero packed mean, all retained rows must still be in the BF16
-  window. Otherwise the packed mean can depend on the discarded suffix: the invocation leaves the cache unchanged
-  and emits NaNs via the device validation path. Aligned rollbacks and rollbacks into zero-mean per-token
-  sub-blocks do not require a window. An accepted rollback that leaves the sub-block partial re-encodes
+  window. Otherwise the packed mean can depend on the discarded suffix: the invocation leaves packed rows and
+  other sequences' live BF16 rows unchanged and emits NaNs via the device validation path. Aligned rollbacks and
+  rollbacks into zero-mean per-token sub-blocks do not require a window. An accepted rollback that leaves the sub-block partial re-encodes
   its live rows with zero mean, so later continuations do not depend on retaining the BF16 window.
 
 > **Compatibility decision.** `PagedAttention` is already serialized as `com.microsoft::PagedAttention`

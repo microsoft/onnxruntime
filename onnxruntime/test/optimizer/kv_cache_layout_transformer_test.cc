@@ -982,6 +982,28 @@ TEST(KvCacheLayoutTransformerTest, RewritesDynamicSparseAttentionForSealKvCptc) 
   }
 }
 
+TEST(KvCacheLayoutTransformerTest, SealKvDsaRequiresPresentCacheOutputs) {
+  for (const char* strict : {"0", "1"}) {
+    SCOPED_TRACE(strict);
+    auto model = BuildDynamicSparseAttentionTestModel(16, 2, 256, 64, 8, /*present_outputs=*/false);
+    bool modified = false;
+    const auto status = ApplyKvLayout(
+        model->MainGraph(),
+        {{kOrtSessionOptionsKvCachePreset, "k4v4_cptc"}, {kOrtSessionOptionsKvCacheStrict, strict}},
+        modified);
+    if (strict[0] == '1') {
+      EXPECT_EQ(status.Code(), common::NOT_IMPLEMENTED) << status.ErrorMessage();
+      EXPECT_NE(status.ErrorMessage().find("requires both present-cache outputs"), std::string::npos);
+    } else {
+      ASSERT_STATUS_OK(status);
+    }
+    EXPECT_FALSE(modified);
+    const Node* dsa = FindOp(model->MainGraph(), "DynamicSparseAttention");
+    ASSERT_NE(dsa, nullptr);
+    EXPECT_EQ(dsa->InputDefs()[3]->TypeAsProto()->tensor_type().elem_type(), kDataTypeBFloat16);
+  }
+}
+
 TEST(KvCacheLayoutTransformerTest, RewritesPagedAttentionForSealKvCptcAndValidatesConstraints) {
   for (const auto& [preset, expected_k_extent, expected_v_extent] :
        std::vector<std::tuple<const char*, int64_t, int64_t>>{
@@ -3746,6 +3768,12 @@ TEST_P(PagedAttentionCptcTest, PresetsMatchReference) {
 
   auto base_model = BuildPagedAttentionTestModel(ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16,
                                                  kNumHeads, kKvHeads, kHeadDim, kBlockSize);
+  std::string packed_only_model_bytes;
+  if (kHeadDim == 128) {
+    ASSERT_TRUE(base_model->ToProto().SerializeToString(&packed_only_model_bytes));
+  }
+  AttachNodeInput(base_model->MainGraph(), "PagedAttention", 28, "cptc_cache_generation",
+                  MakeTp(ONNX_NAMESPACE::TensorProto_DataType_INT64, {}));
   std::string model_bytes;
   ASSERT_TRUE(base_model->ToProto().SerializeToString(&model_bytes));
 
@@ -3788,6 +3816,7 @@ TEST_P(PagedAttentionCptcTest, PresetsMatchReference) {
     auto ks = MakeGpuOrtValue({kNumBlocks, kBlockSize, kKvHeads, kl.side_extent}, u8, ks_d);
     auto vs = MakeGpuOrtValue({kNumBlocks, kBlockSize, kKvHeads, vl.side_extent}, u8, vs_d);
     auto btv = MakeGpuOrtValue({1, kNumBlocks}, i32, bt_d);
+    int64_t generation = 0;
 
     struct Step {
       int32_t start;
@@ -3834,6 +3863,10 @@ TEST_P(PagedAttentionCptcTest, PresetsMatchReference) {
       ORT_RETURN_IF_ERROR(io->BindInput("cumulative_seqlens_q", MakeGpuOrtValue({batch + 1}, i32, cu_d)));
       ORT_RETURN_IF_ERROR(io->BindInput("past_seqlens", MakeGpuOrtValue({batch}, i32, past_d)));
       ORT_RETURN_IF_ERROR(io->BindInput("block_table", table));
+      if (&runner == &sess) {
+        ORT_RETURN_IF_ERROR(io->BindInput("cptc_cache_generation",
+                                          MakeCpuOrtValue({}, DataTypeImpl::GetType<int64_t>(), &generation)));
+      }
       ORT_RETURN_IF_ERROR(io->BindOutput("out", MakeGpuOrtValue({tokens, kNumHeads * kHeadDim}, bf16, out_d)));
       ORT_RETURN_IF_ERROR(io->BindOutput("present.0.key", pk));
       ORT_RETURN_IF_ERROR(io->BindOutput("present.0.value", pv));
@@ -3894,12 +3927,11 @@ TEST_P(PagedAttentionCptcTest, PresetsMatchReference) {
       ASSERT_STATUS_OK(run_step(0, kPreSeq, std::vector<float>(v_f32.size(), 32.0f), out));
       swap_pool();
       ASSERT_STATUS_OK(run_step(kTotalSeq - 1, 1, v_f32, out));
-      // Rebinding A invalidates the window. Compare to the same packed prefix with window reads disabled,
+      // Rebinding A invalidates the window. Compare to the same packed prefix without a generation input,
       // not to dense attention (which also charges the test for the expected loss of the BF16 window).
-      ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsKvCacheCptcWindowBytes, "0"));
       InferenceSessionWrapper packed_only{so, GetEnvironment()};
       ASSERT_STATUS_OK(packed_only.RegisterExecutionProvider(DefaultCudaExecutionProvider()));
-      ASSERT_STATUS_OK(packed_only.Load(model_bytes.data(), static_cast<int>(model_bytes.size())));
+      ASSERT_STATUS_OK(packed_only.Load(packed_only_model_bytes.data(), static_cast<int>(packed_only_model_bytes.size())));
       ASSERT_STATUS_OK(packed_only.Initialize());
       std::vector<BFloat16> packed_out;
       ASSERT_STATUS_OK(run_step(kTotalSeq - 1, 1, v_f32, packed_out, &packed_only));
@@ -3925,6 +3957,23 @@ TEST_P(PagedAttentionCptcTest, PresetsMatchReference) {
       ASSERT_EQ(out.size(), packed_out.size());
       for (size_t i = 0; i < out.size(); ++i) EXPECT_EQ(out[i].val, packed_out[i].val) << i;
 
+      ASSERT_STATUS_OK(run_step(0, kPreSeq, v_f32, out));
+      ASSERT_STATUS_OK(run_step(kPreSeq, 1, v_f32, out));
+      for (size_t i = 0; i < buffers.size(); ++i) {
+        original[i] = DownloadFromDevice<uint8_t>(buffers[i], sizes[i]);
+      }
+      ASSERT_STATUS_OK(run_step(kPreSeq, 1, v_f32, packed_out, &packed_only));
+      ASSERT_EQ(out.size(), packed_out.size());
+      ASSERT_FALSE(std::equal(out.begin(), out.end(), packed_out.begin(),
+                              [](BFloat16 a, BFloat16 b) { return a.val == b.val; }));
+      // Restoring byte-identical data must invalidate BF16 rows once ownership changes.
+      for (size_t i = 0; i < buffers.size(); ++i) {
+        ASSERT_EQ(cudaMemcpy(buffers[i], original[i].data(), sizes[i], cudaMemcpyHostToDevice), cudaSuccess);
+      }
+      ++generation;
+      ASSERT_STATUS_OK(run_step(kPreSeq, 1, v_f32, out));
+      for (size_t i = 0; i < out.size(); ++i) EXPECT_EQ(out[i].val, packed_out[i].val) << i;
+
       // Roll back into a sealed sink sub-block and leave it partial. The retaining session owns the BF16
       // prefix, but an ordinary continuation must also work in a session that only has the packed cache.
       ASSERT_STATUS_OK(run_step(0, kPreSeq, v_f32, out));
@@ -3932,6 +3981,22 @@ TEST_P(PagedAttentionCptcTest, PresetsMatchReference) {
       for (BFloat16 value : out) ASSERT_TRUE(std::isfinite(value.ToFloat()));
       ASSERT_STATUS_OK(run_step(2, 1, v_f32, packed_out, &packed_only));
       for (BFloat16 value : packed_out) ASSERT_TRUE(std::isfinite(value.ToFloat()));
+
+      // Reject a batch when its second row lost its BF16 prefix, without trimming the first row's mask.
+      void* batch_table_d = UploadToDevice(bt);
+      auto release_table = gsl::finally([&]() { cudaFree(batch_table_d); });
+      auto batch_table = MakeGpuOrtValue({2, kNumBlocks / 2}, i32, batch_table_d);
+      ASSERT_STATUS_OK(run_batch({{0, 16, v_f32}, {0, 16, v_f32}}, batch_table, out, sess));
+      const size_t second_side_offset = static_cast<size_t>(bt[kNumBlocks / 2]) * kBlockSize *
+                                        kKvHeads * vl.side_extent;
+      auto* second_residual_scale = static_cast<uint8_t*>(vs_d) + second_side_offset;
+      const uint8_t changed_scale = DownloadFromDevice<uint8_t>(second_residual_scale, 1)[0] ^ 1;
+      ASSERT_EQ(cudaMemcpy(second_residual_scale, &changed_scale, 1, cudaMemcpyHostToDevice), cudaSuccess);
+      ASSERT_STATUS_OK(run_batch({{5, 1, v_f32}, {5, 1, v_f32}}, batch_table, out, sess));
+      ASSERT_EQ(out.size(), static_cast<size_t>(2 * kNumHeads * kHeadDim));
+      for (BFloat16 value : out) ASSERT_TRUE(std::isnan(value.ToFloat()));
+      ASSERT_STATUS_OK(run_step(8, 1, v_f32, out));
+      EXPECT_LT(relative_error(out, 8 * kNumHeads * kHeadDim), 0.01);
     }
 
     if (kHeadDim == 32) {
@@ -3959,6 +4024,12 @@ TEST_P(PagedAttentionCptcTest, PresetsMatchReference) {
       ASSERT_EQ(out.size(), static_cast<size_t>(4 * kNumHeads * kHeadDim));
       check_rows(out, 3 * kNumHeads * kHeadDim);
 
+      // Rewind and rewrite the previous request's ring pages; position 128 becomes an interior page of the new chunk.
+      ASSERT_STATUS_OK(run_step(0, 144, positive, out));
+      ASSERT_STATUS_OK(run_step(0, kPreSeq, negative, out));
+      ASSERT_STATUS_OK(run_step(kPreSeq, 1, negative, out));
+      for (BFloat16 value : out) ASSERT_NEAR(value.ToFloat(), -2.0f, 0.05f);
+
       // The first partial write must clear both bytes of the split mean scale, including the byte in the
       // still-unwritten second row. An infinite scale there would poison a later packed-cache read.
       const size_t page_start = static_cast<size_t>(bt[0]) * kBlockSize * kKvHeads;
@@ -3966,6 +4037,9 @@ TEST_P(PagedAttentionCptcTest, PresetsMatchReference) {
       ASSERT_EQ(cudaMemset(split_mean_high, 0x7C, 1), cudaSuccess);
       ASSERT_STATUS_OK(run_step(0, 1, v_f32, out));
       EXPECT_EQ(DownloadFromDevice<uint8_t>(split_mean_high, 1)[0], 0);
+      ++generation;
+      ASSERT_STATUS_OK(run_step(1, 1, v_f32, out));
+      for (BFloat16 value : out) ASSERT_TRUE(std::isfinite(value.ToFloat()));
     }
 
     constexpr int kUnchanged = 129;  // Prefix ends one token into a sub-block that will seal.

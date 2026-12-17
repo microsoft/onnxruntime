@@ -62,7 +62,8 @@ constexpr int kFlashSplitKvMaxQueryLength = 64;
           .TypeConstraint("T_PARAM", DataTypeImpl::GetTensorType<float>()) \
           .TypeConstraint("S", DataTypeImpl::GetTensorType<int32_t>())     \
           .TypeConstraint("TI64", DataTypeImpl::GetTensorType<int64_t>())  \
-          .InputMemoryType(OrtMemTypeCPUInput, 16),                        \
+          .InputMemoryType(OrtMemTypeCPUInput, 16)                         \
+          .InputMemoryType(OrtMemTypeCPUInput, 28),                        \
       PagedAttention<T, TK, TV>);
 
 #define REGISTER_KERNEL_TYPED(T, TCACHE) REGISTER_KERNEL_TYPED_KV_TAG(T, TCACHE, TCACHE, T##_##TCACHE)
@@ -2126,7 +2127,13 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
     const auto configured = Info().GetConfigOptions().GetConfigEntry(kOrtSessionOptionsKvCacheCptcWindowBytes);
     ORT_RETURN_IF_NOT(!configured || TryParseStringWithClassicLocale(*configured, budget),
                       "PagedAttention: invalid ", kOrtSessionOptionsKvCacheCptcWindowBytes, ": ", *configured);
-    if (budget != 0 && token_count != 0) {
+    const Tensor* generation = context->InputCount() > 28 ? context->Input<Tensor>(28) : nullptr;
+    ORT_RETURN_IF_NOT(generation == nullptr || generation->Shape().NumDimensions() == 0,
+                      "PagedAttention: cptc_cache_generation must be a scalar.");
+    ORT_RETURN_IF_NOT(!configured || budget == 0 || generation != nullptr,
+                      "PagedAttention: a nonzero ", kOrtSessionOptionsKvCacheCptcWindowBytes,
+                      " requires the cptc_cache_generation input.");
+    if (budget != 0 && generation != nullptr && token_count != 0) {
       cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
       CUDA_RETURN_IF_ERROR(cudaStreamIsCapturing(cuda_stream, &cap_status));
       ORT_RETURN_IF_NOT(cap_status == cudaStreamCaptureStatusNone,
@@ -2140,6 +2147,7 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
       const size_t packed_sub_block = SafeInt<size_t>(16) * kv_num_heads_ *
                                       (p.k_rt.data_extent + p.v_rt.data_extent + p.k_rt.side_extent + p.v_rt.side_extent);
       ORT_RETURN_IF_ERROR(cptc_window_state_->Prepare(Info().GetAllocator(OrtMemType::OrtMemTypeDefault), binding,
+                                                      *generation->Data<int64_t>(),
                                                       batch_size, kv_num_heads_, head_size, block_size, packed_sub_block,
                                                       budget, cuda_stream));
       window_state = cptc_window_state_.get();
@@ -2310,8 +2318,17 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
   const size_t error_words = is_cptc ? 2 : 1;
   auto err_flag_buf = GetScratchBuffer<int32_t>(error_words, GetComputeStream(context));
   CUDA_RETURN_IF_ERROR(cudaMemsetAsync(err_flag_buf.get(), 0, error_words * sizeof(int32_t), cuda_stream));
+  IAllocatorUniquePtr<uint64_t> cptc_staged_tags;
+  IAllocatorUniquePtr<uint32_t> cptc_staged_masks;
   if (is_cptc) {
     p.cptc_rollback = err_flag_buf.get() + 1;
+    const size_t slots = static_cast<size_t>(p.cptc_window.sink_slots) + p.cptc_window.ring_slots;
+    if (slots != 0) {
+      cptc_staged_tags = GetScratchBuffer<uint64_t>(slots, GetComputeStream(context));
+      cptc_staged_masks = GetScratchBuffer<uint32_t>(slots, GetComputeStream(context));
+      p.cptc_staged_tags = cptc_staged_tags.get();
+      p.cptc_staged_masks = cptc_staged_masks.get();
+    }
     ORT_RETURN_IF_ERROR(LaunchPagedCptcValidateSnapshots(pools, p, cuda_stream));
   }
 
