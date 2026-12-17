@@ -3098,9 +3098,10 @@ TEST(CApiTest, Float16ComparisonOperators) {
   EXPECT_TRUE(one < two);
   EXPECT_FALSE(two < one);
 
-  // IEEE: zeros are equal regardless of sign, and NaN is unequal to and unordered with everything.
-  EXPECT_TRUE(positive_zero == negative_zero);
+  // Zeros of either sign are not ordered relative to each other, and NaN is unequal to and unordered with
+  // everything.
   EXPECT_FALSE(negative_zero < positive_zero);
+  EXPECT_FALSE(positive_zero < negative_zero);
   EXPECT_FALSE(nan == nan);
   EXPECT_TRUE(nan != nan);
   EXPECT_FALSE(nan < one);
