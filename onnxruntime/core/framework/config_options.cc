@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <string_view>
+
 #include "core/framework/config_options.h"
 #include "core/common/common.h"
 #include "core/common/logging/logging.h"
@@ -30,12 +32,12 @@ std::string ConfigOptions::GetConfigOrDefault(const std::string& config_key,
 }
 
 Status ConfigOptions::AddConfigEntry(const char* config_key, const char* config_value) noexcept {
-  std::string key = config_key;
+  const std::string_view key{config_key};
   if (key.empty() || key.length() > kMaxKeyLength)
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "Config key is empty or longer than maximum length ",
                            kMaxKeyLength);
 
-  std::string val = config_value;
+  const std::string_view val{config_value};
   if (val.length() > kMaxValueLength)
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
                            "Config value is longer than maximum length: ", kMaxValueLength);
@@ -46,13 +48,11 @@ Status ConfigOptions::AddConfigEntry(const char* config_key, const char* config_
   }
 #endif
 
-  auto iter = configurations.find(config_key);
-  if (iter != configurations.cend()) {
+  auto [iter, inserted] = configurations.try_emplace(std::string{key}, val);
+  if (!inserted) {
     LOGS_DEFAULT(WARNING) << "Config with key [" << key << "] already exists with value ["
                           << iter->second << "]. It will be overwritten";
-    iter->second = std::move(val);
-  } else {
-    configurations[std::move(key)] = std::move(val);
+    iter->second = val;
   }
 
   return Status::OK();
