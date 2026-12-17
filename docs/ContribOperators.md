@@ -6992,7 +6992,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Epsilon of the parameterless V RMSNorm enabled by 'v_rms_norm'. Must be finite and positive. Default value is 1e-6.</dd>
 </dl>
 
-#### Inputs (8 - 28)
+#### Inputs (8 - 29)
 
 <dl>
 <dt><tt>query</tt> : T</dt>
@@ -7051,6 +7051,8 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Optional host-tier key side-plane cache addressed by tiered block_table ids >= num_device_blocks.</dd>
 <dt><tt>v_scale_host</tt> (optional) : T_V_SCALE</dt>
 <dd>Optional host-tier value side-plane cache addressed by tiered block_table ids >= num_device_blocks.</dd>
+<dt><tt>cptc_cache_generation</tt> (optional) : TI64</dt>
+<dd>Optional CPU int64 scalar identifying the contents of the bound SealKV CPTC page pool. Use the same generation for ordinary continuations and a new generation before reading externally recycled or restored pages, even if the addresses and packed contents are unchanged. Without this input, CPTC uses only the packed cache.</dd>
 </dl>
 
 #### Outputs (1 - 5)
@@ -7086,7 +7088,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>S</tt> : tensor(int32)</dt>
 <dd>Constrain Positional inputs to int tensor.</dd>
 <dt><tt>TI64</tt> : tensor(int64)</dt>
-<dd>Constrain optional position_ids to int64 tensor.</dd>
+<dd>Constrain position_ids and cptc_cache_generation to int64.</dd>
 </dl>
 
 
