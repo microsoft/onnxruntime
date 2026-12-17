@@ -50,6 +50,68 @@ namespace onnxruntime {
 namespace test {
 
 #ifdef USE_WEBGPU
+TEST(GroupQueryAttentionTest, WebGpu_DenseMatrixDecode_WindowCoverage) {
+  constexpr int heads = 8, kv_heads = 2, head_size = 128, capacity = 320, window = 258;
+  for (const int total : {window, window + 1}) {
+    SCOPED_TRACE(total);
+    auto ep = DefaultWebGpuExecutionProvider();
+    if (!ep) {
+      GTEST_SKIP() << "WebGPU is not available";
+    }
+    const InlinedVector<MLFloat16> q(heads * head_size, MLFloat16(0.0f));
+    const InlinedVector<MLFloat16> k(kv_heads * head_size, MLFloat16(0.0f));
+    const InlinedVector<MLFloat16> v(kv_heads * head_size, MLFloat16(0.25f));
+    const InlinedVector<MLFloat16> pk(kv_heads * capacity * head_size, MLFloat16(0.0f));
+    InlinedVector<MLFloat16> pv(pk), expected(q);
+    for (int h = 0; h < kv_heads; ++h) {
+      const auto offset = h * capacity * head_size;
+      const float value = h == 0 ? 0.125f : 0.5f;
+      std::fill_n(pv.begin() + offset, (total - 1) * head_size, MLFloat16(value));
+      std::fill_n(pv.begin() + offset, head_size, MLFloat16(1.0f));
+      const float sum = total == window ? 1.25f + (window - 2) * value : 0.25f + (window - 1) * value;
+      std::fill_n(expected.begin() + h * (heads / kv_heads) * head_size,
+                  (heads / kv_heads) * head_size, MLFloat16(sum / window));
+    }
+
+    auto expected_v = pv;
+    for (int h = 0; h < kv_heads; ++h) {
+      std::fill_n(expected_v.begin() + (h * capacity + total - 1) * head_size,
+                  head_size, MLFloat16(0.25f));
+    }
+
+    OpTester test("GroupQueryAttention", 1, kMSDomain);
+    test.AddAttribute<int64_t>("num_heads", heads);
+    test.AddAttribute<int64_t>("kv_num_heads", kv_heads);
+    test.AddAttribute<int64_t>("local_window_size", window);
+    test.AddInput<MLFloat16>("query", {1, 1, heads * head_size}, q);
+    test.AddInput<MLFloat16>("key", {1, 1, kv_heads * head_size}, k);
+    test.AddInput<MLFloat16>("value", {1, 1, kv_heads * head_size}, v);
+    test.AddInput<MLFloat16>("past_key", {1, kv_heads, capacity, head_size}, pk);
+    test.AddInput<MLFloat16>("past_value", {1, kv_heads, capacity, head_size}, pv);
+    test.AddInput<int32_t>("seqlens_k", {1}, {total - 1});
+    test.AddInput<int32_t>("total_sequence_length", {1}, {total}, true);
+    test.AddOutput<MLFloat16>("output", {1, 1, heads * head_size}, expected.data(), expected.size());
+    test.AddOutput<MLFloat16>("present_key", {1, kv_heads, capacity, head_size}, pk.data(), pk.size());
+    test.AddOutput<MLFloat16>("present_value", {1, kv_heads, capacity, head_size}, expected_v.data(), expected_v.size());
+    test.SetOutputTolerance(0.001f);
+    const FlashAttentionProgramTrace trace{*ep};
+    bool expect_matrix = false;
+#if !defined(ORT_USE_EP_API_ADAPTERS)
+    const auto& context = GetWebGpuTestContext(*ep);
+    const webgpu::SubgroupMatrixConfig config{kPrefillF16, kPrefillF32, 8, 8, 8, 32, false};
+    expect_matrix = total == window &&
+                    context.Instance().HasWGSLLanguageFeature(wgpu::WGSLLanguageFeatureName::SubgroupId) &&
+                    GetPrefillMatrixTestConfig(context, config).has_value();
+#endif
+    test.ConfigEp(std::move(ep)).Config(trace.Options()).RunWithConfig();
+    if (expect_matrix) {
+      trace.Check({"FlashAttentionDenseDecodeMatrixReduce"}, "FlashAttentionDecodeQKV");
+    } else {
+      trace.Check({"FlashAttentionDecodeQKV"}, "FlashAttentionDenseDecodeMatrix");
+    }
+  }
+}
+
 TEST(GroupQueryAttentionTest, WebGpu_MatrixPrefill_Fp32Accumulation) {
   for (const int head_size : {128, 256}) {
     SCOPED_TRACE(head_size);

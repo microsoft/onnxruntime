@@ -1,15 +1,17 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-// Paged decode attention on f16 x f16 or f32 x f32 8x8x8 subgroup matrices with f32 results. One workgroup
+// Dense and paged decode attention on f16 x f16 or f32 x f32 8x8x8 subgroup matrices with f32 results. One workgroup
 // (8 subgroups of 32) serves every query token and query head of one KV head over one key split. A key tile is 64
-// keys inside one page. Without a local window, every row runs the same operations in the same order whatever the
-// call's row count, so its result does not depend on the row count.
+// keys inside one page or one dense cache head. Without a local window, every row runs the same operations in
+// the same order whatever the call's row count, so its result does not depend on the row count.
 
 #param has_local_window
 #param head_size_param
 #param is_causal
+#param indirect_split
 #param is_fp16
+#param is_paged
 #param n_reps_param
 #param num_heads_param
 #param q_tokens_param
@@ -44,16 +46,27 @@ var<workgroup> row_sum: array<f32, valid_rows + 1u>;
 var<workgroup> row_scale: array<f32, valid_rows + 1u>;
 
 $MAIN {
-  // Neighbouring workgroups take the KV heads of the same keys, so they read contiguous cache rows.
+  // Neighbouring workgroups take different KV heads of the same key split.
   let kv = workgroup_idx % kv_num_heads;
   let split_idx = workgroup_idx / kv_num_heads;
+#if indirect_split
+  if (split_idx >= split_range[2]) {
+    return;
+  }
+  let total_length = split_range[0];
+#else
   if (split_idx >= uniforms.num_splits) {
     return;
   }
 #if use_seqlen_k
+#if is_paged
   let total_length = u32(seqlens_k.getByOffset(0u)) + 1u;
 #else
+  let total_length = min(u32(max(seqlens_k.getByOffset(0u), 0)) + 1u, uniforms.total_sequence_length);
+#endif
+#else
   let total_length = uniforms.total_sequence_length;
+#endif
 #endif
 #if use_seqlens_q
   let q_length = u32(seqlens_q.getByOffset(0u));
@@ -61,7 +74,9 @@ $MAIN {
   let q_length = uniforms.new_sequence_length;
 #endif
   let past_length = total_length - min(total_length, q_length);
-#if has_local_window
+#if indirect_split
+  let k_begin = (split_range[1] + split_idx) * uniforms.chunk;
+#elif has_local_window
   // Splits start at the tile holding row 0's first key, the earliest in the call.
   let first_end = min(total_length, past_length + 1u);
   let first_key = first_end - min(first_end, uniforms.local_window_size);
@@ -92,13 +107,21 @@ $MAIN {
   }
   // log2(e) for the base-2 softmax.
   let alpha2 = uniforms.alpha * 1.4426950408889634f;
+#if is_paged
   let kv_stride = kv_num_heads * head_size;
+#else
+  let kv_stride = head_size;
+#endif
   for (var k_start = k_begin; k_start < k_end; k_start += kt) {
     let n_valid = min(kt, k_end - k_start);
+#if is_paged
     let page = u32(block_table.getByOffset(k_start / uniforms.block_size));
     let cache_base = ((page * uniforms.block_size + k_start % uniforms.block_size) * kv_num_heads + kv) * head_size;
+#else
+    let cache_base = (kv * uniforms.cache_capacity + k_start) * head_size;
+#endif
 
-    // QK: subgroup sg owns keys sg * 8 to sg * 8 + 7. Keys past n_valid are in the page and masked below.
+    // QK: subgroup sg owns keys sg * 8 to sg * 8 + 7. Keys past n_valid are in the allocated tile and masked below.
     let k_base = cache_base + sg * 8u * kv_stride;
     var qk: array<subgroup_matrix_result<f32, 8, 8>, q_tokens>;
     for (var t = 0u; t < q_tokens; t++) {
