@@ -297,6 +297,96 @@ TEST_F(GraphTransformationTests, GraphTransformerManagerSkipsMissingOpTypesAndDe
   EXPECT_NE(direct_resolved_node->Op(), nullptr);
 }
 
+TEST_F(GraphTransformationTests, GraphTransformerManagerRefreshesOpSummaryOnModification) {
+  class AddOpTransformer final : public GraphTransformer {
+   public:
+    AddOpTransformer(const std::string& name, std::string op_type_to_add, int& call_count)
+        : GraphTransformer(name), op_type_to_add_(std::move(op_type_to_add)), call_count_(call_count) {}
+
+   private:
+    Status ApplyImpl(Graph& graph, bool& modified, int /*graph_level*/,
+                     const logging::Logger& /*logger*/) const override {
+      ++call_count_;
+      if (call_count_ == 1) {
+        NodeArg* input_arg = const_cast<NodeArg*>(graph.GetInputs().front());
+        NodeArg& output_arg = graph.GetOrCreateNodeArg(graph.GenerateNodeArgName("added_op_out"),
+                                                       input_arg->TypeAsProto());
+        Node& added = graph.AddNode(graph.GenerateNodeName("added_op"), op_type_to_add_,
+                                    "test op summary refresh", {input_arg}, {&output_arg});
+        added.SetExecutionProviderType(kCpuExecutionProvider);
+        modified = true;
+      }
+      return Status::OK();
+    }
+
+    const std::string op_type_to_add_;
+    int& call_count_;
+  };
+
+  class RequireOpTransformer final : public GraphTransformer {
+   public:
+    RequireOpTransformer(const std::string& name, std::vector<std::string_view> required_ops, int& call_count)
+        : GraphTransformer(name), required_ops_(std::move(required_ops)), call_count_(call_count) {}
+
+    gsl::span<const std::string_view> GetRequiredOpTypes() const override { return required_ops_; }
+
+   private:
+    Status ApplyImpl(Graph& /*graph*/, bool& modified, int /*graph_level*/,
+                     const logging::Logger& /*logger*/) const override {
+      ++call_count_;
+      modified = false;
+      return Status::OK();
+    }
+
+    const std::vector<std::string_view> required_ops_;
+    int& call_count_;
+  };
+
+  constexpr const ORTCHAR_T* model_uri = MODEL_FOLDER "abs-id-max.onnx";
+
+  // Case 1 (same-step refresh): Producer introduces "Neg" (initially absent); a later transformer
+  // requiring "Neg" must run immediately within step 1.
+  {
+    std::shared_ptr<Model> model;
+    ASSERT_STATUS_OK(Model::Load(model_uri, model, nullptr, *logger_));
+    for (auto& node : model->MainGraph().Nodes()) {
+      node.SetExecutionProviderType(kCpuExecutionProvider);
+    }
+    int producer_calls = 0;
+    int consumer_calls = 0;
+    GraphTransformerManager mgr{1};
+    ASSERT_STATUS_OK(mgr.Register(std::make_unique<AddOpTransformer>("AddNeg", "Neg", producer_calls),
+                                  TransformerLevel::Level1));
+    ASSERT_STATUS_OK(mgr.Register(
+        std::make_unique<RequireOpTransformer>("RequireNeg", std::vector<std::string_view>{"Neg"}, consumer_calls),
+        TransformerLevel::Level1));
+    ASSERT_STATUS_OK(mgr.ApplyTransformers(model->MainGraph(), TransformerLevel::Level1, *logger_));
+    EXPECT_EQ(producer_calls, 1);
+    EXPECT_EQ(consumer_calls, 1);
+  }
+
+  // Case 2 (next-step refresh): Reversed registration order — consumer is skipped in step 1 while
+  // "Neg" is absent, then runs in step 2 after producer introduces "Neg".
+  {
+    std::shared_ptr<Model> model;
+    ASSERT_STATUS_OK(Model::Load(model_uri, model, nullptr, *logger_));
+    for (auto& node : model->MainGraph().Nodes()) {
+      node.SetExecutionProviderType(kCpuExecutionProvider);
+    }
+    int producer_calls = 0;
+    int consumer_calls = 0;
+    GraphTransformerManager mgr{5};
+    ASSERT_STATUS_OK(mgr.Register(
+        std::make_unique<RequireOpTransformer>("RequireNeg", std::vector<std::string_view>{"Neg"}, consumer_calls),
+        TransformerLevel::Level1));
+    ASSERT_STATUS_OK(mgr.Register(std::make_unique<AddOpTransformer>("AddNeg", "Neg", producer_calls),
+                                  TransformerLevel::Level1));
+    ASSERT_STATUS_OK(mgr.ApplyTransformers(model->MainGraph(), TransformerLevel::Level1, *logger_));
+    EXPECT_EQ(producer_calls, 2);
+    EXPECT_EQ(consumer_calls, 1);
+  }
+}
+
 TEST_F(GraphTransformationTests, IdentityElimination) {
   constexpr const ORTCHAR_T* model_uri = MODEL_FOLDER "abs-id-max.onnx";
   std::shared_ptr<Model> model;

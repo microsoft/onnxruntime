@@ -331,6 +331,8 @@ Status MatMulNBitsQkvFusion::ApplyImpl(Graph& graph, bool& modified, int graph_l
                                      &attrs,
                                      kMSDomain);
     fused_node.SetExecutionProviderType(kWebGpuExecutionProvider);
+    ORT_RETURN_IF_NOT(graph.SetOpSchemaFromRegistryForNode(fused_node),
+                      "Failed to set op schema for ", fused_node.Name());
     for (const NodeArg* input_arg : fused_node.InputDefs()) {
       if (input_arg != nullptr && input_arg->Exists()) {
         graph.AddConsumerNode(input_arg->Name(), &fused_node);
