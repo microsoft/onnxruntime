@@ -581,7 +581,7 @@ __global__ void PagedCptcPrepareWindowTagsKernel(const int32_t* __restrict__ blo
                                       batch_size, max_blocks_per_seq, block_size);
   if (slot < 0) return;
   if (slot >= dev_num_slots) {
-    if (err_flag != nullptr) *err_flag = 1;
+    if (err_flag != nullptr) atomicExch(err_flag, 1);
     return;
   }
   const int block_id = slot / block_size;
@@ -698,7 +698,7 @@ __global__ void PagedCptcAppendBoundaryKernel(const T* __restrict__ src,
   slot = __shfl_sync(0xffffffffu, slot, 0);
   if (slot < 0) return;
   if (slot >= dev_num_slots) {
-    if (lane == 0 && err_flag != nullptr) *err_flag = 1;
+    if (lane == 0 && err_flag != nullptr) atomicExch(err_flag, 1);
     return;
   }
 
@@ -843,23 +843,34 @@ __global__ void __launch_bounds__(32 * kWarps, 1) PagedCptcSealSubBlocksKernel(
   constexpr int kCostElems = kBits == 4 ? 64 : 256;
   constexpr int kBpCols = kBits == 4 ? 32 : 64;
 
-  const int token_end = static_cast<int>(blockIdx.x);
   const int kv_head = static_cast<int>(blockIdx.y);
-  if (token_end >= token_count) return;
-  const int b = KvFindBatch(token_end, cu_q, batch_size);
-  if (b < 0 || (seq_valid != nullptr && seq_valid[b] == 0)) return;
+  // Row b starts at cu_q[b] / 16 + b, reserving room for one partial sub-block per row.
+  const auto row_start = [=](int b) { return static_cast<int64_t>(cu_q[b]) / 16 + b; };
+  const int64_t block = blockIdx.x;
+  int b = 0, hi = batch_size;
+  while (b + 1 < hi) {
+    const int mid = b + (hi - b) / 2;
+    if (row_start(mid) <= block) {
+      b = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  if (seq_valid != nullptr && seq_valid[b] == 0) return;
   const int past_len = past_seqlens[b];
   const int q_len = cu_q[b + 1] - cu_q[b];
+  const int64_t q_offset = (block - row_start(b)) * 16 + 15 - (past_len & 15);
+  if (q_offset < 0 || q_offset >= q_len || cu_q[b] + q_offset >= token_count) return;
+  const int token_end = cu_q[b] + static_cast<int>(q_offset);
   const int new_len = past_len + q_len;
-  const int pos_end = past_len + (token_end - cu_q[b]);
-  if ((pos_end & 15) != 15) return;  // Triggered strictly on the 16th token of each completed sub-block.
+  const int pos_end = past_len + static_cast<int>(q_offset);
 
   const int pos_base = pos_end - 15;
   const int slot_end = KvResolveWriteSlot(token_end, slot_mapping, block_table, past_seqlens, cu_q, seq_valid,
                                           batch_size, max_blocks_per_seq, block_size);
   if (slot_end < 0) return;
   if (slot_end >= dev_num_slots) {
-    if (threadIdx.x == 0 && err_flag != nullptr) *err_flag = 1;
+    if (threadIdx.x == 0 && err_flag != nullptr) atomicExch(err_flag, 1);
     return;
   }
   const int block_id = slot_end / block_size;
@@ -1600,7 +1611,8 @@ Status LaunchPagedCptcSealOneSide(const T* src,
                                   cudaStream_t stream) {
   if (src == nullptr || cache_dev == nullptr || p.token_count <= 0) return Status::OK();
   const int dev_num_slots = p.num_device_blocks * p.block_size;
-  const dim3 seal_grid(static_cast<unsigned int>(p.token_count), static_cast<unsigned int>(p.kv_num_heads));
+  const dim3 seal_grid(static_cast<unsigned int>(p.token_count / 16) + static_cast<unsigned int>(p.batch_size),
+                       static_cast<unsigned int>(p.kv_num_heads));
   auto dispatch = [&](auto hd_tag, auto bits_tag) -> Status {
     constexpr int HD = decltype(hd_tag)::value;
     constexpr int kBits = decltype(bits_tag)::value;
