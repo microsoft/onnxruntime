@@ -10,6 +10,7 @@
 #include <memory>
 #include <random>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 namespace onnxruntime::test {
@@ -130,6 +131,74 @@ void CheckTileParity() {
 
 TEST(RouterGateUpProjKernelTest, Float16TileWidthsAreBitwiseEqual) { CheckTileParity<false>(); }
 TEST(RouterGateUpProjKernelTest, BFloat16TileWidthsAreBitwiseEqual) { CheckTileParity<true>(); }
+
+__global__ void ProduceActivationsAfterLaunchSignal(uint16_t* x, int count) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+  // Give the dependent grid time to reach its wait while X still contains zeros.
+  const auto start = clock64();
+  while (clock64() - start < 20'000'000) {
+    __nanosleep(1000);
+  }
+#endif
+  for (int i = threadIdx.x; i < count; i += blockDim.x) {
+    x[i] = __bfloat16_as_ushort(__float2bfloat16(1.0f));
+  }
+}
+
+TEST(RouterGateUpProjKernelTest, NarrowTileWaitsForActivationProducer) {
+  // The small grid selects the 32-column kernel through the production launcher.
+  constexpr int kRows = 8, kK = 2560, kRouter = 128, kInter = 64, kN = kRouter + 2 * kInter;
+  constexpr int kIters = kK / rg::kKSplit / rg::kKPerIter;
+  int device = 0, sm_major = 0;
+  ASSERT_EQ(cudaGetDevice(&device), cudaSuccess);
+  ASSERT_EQ(cudaDeviceGetAttribute(&sm_major, cudaDevAttrComputeCapabilityMajor, device), cudaSuccess);
+  if (sm_major < 9) {
+    GTEST_SKIP() << "Programmatic dependent launch requires SM 9.0+";
+  }
+  cudaFuncAttributes attrs{};
+  ASSERT_EQ(cudaFuncGetAttributes(&attrs, rg::RouterGateUpProjKernel32<kIters, true>), cudaSuccess);
+  if (attrs.ptxVersion < 90) {
+    GTEST_SKIP() << "This build does not provide the SM 9.0+ fused kernel image";
+  }
+
+  constexpr int kRouterElements = kRows * kRouter;
+  constexpr int kOutputElements = kRows * (kRouter + kInter);
+  const auto d_x = Allocate<uint16_t>(kRows * kK);
+  const auto d_w = Upload(std::vector<uint16_t>(kK * kN, __bfloat16_as_ushort(__float2bfloat16(1.0f / 256.0f))));
+  const auto d_output = Allocate<uint16_t>(kOutputElements);
+  const rg::Params params{d_x.get(), d_w.get(), nullptr, nullptr, d_output.get(), d_output.get() + kRouterElements,
+                          kRows, kK, kN, kRouter, kInter, 0.0f, 1.0f, 0.0f, true};
+  const cudaStream_t stream = cudaStreamPerThread;
+  auto run = [&](bool use_pdl) {
+    CheckCuda(cudaMemsetAsync(d_x.get(), 0, kRows * kK * sizeof(uint16_t), stream));
+    CheckCuda(cudaMemsetAsync(d_output.get(), use_pdl ? 0xFE : 0xFF, kOutputElements * sizeof(uint16_t), stream));
+    // Submit both launches together so host launch timing does not prevent overlap.
+    CheckCuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    ProduceActivationsAfterLaunchSignal<<<1, 128, 0, stream>>>(d_x.get(), kRows * kK);
+    CheckCuda(cudaGetLastError());
+    CheckCuda(rg::Launch(params, stream, use_pdl, /*is_bf16=*/true, /*preload_iters=*/2));
+    cudaGraph_t graph = nullptr;
+    CheckCuda(cudaStreamEndCapture(stream, &graph));
+    const std::unique_ptr<std::remove_pointer_t<cudaGraph_t>, decltype(&cudaGraphDestroy)> graph_owner(graph,
+                                                                                                       cudaGraphDestroy);
+    cudaGraphExec_t executable = nullptr;
+    CheckCuda(cudaGraphInstantiate(&executable, graph, 0));
+    const std::unique_ptr<std::remove_pointer_t<cudaGraphExec_t>, decltype(&cudaGraphExecDestroy)> executable_owner(
+        executable, cudaGraphExecDestroy);
+    CheckCuda(cudaGraphLaunch(executable, stream));
+    CheckCuda(cudaStreamSynchronize(stream));
+    std::vector<uint16_t> out(kOutputElements);
+    CheckCuda(cudaMemcpy(out.data(), d_output.get(), out.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+    return out;
+  };
+
+  const auto serialized = run(false);
+  ASSERT_EQ(serialized.front(), __bfloat16_as_ushort(__float2bfloat16(10.0f)));
+  const auto pdl = run(true);
+  const auto mismatch = std::mismatch(serialized.begin(), serialized.end(), pdl.begin());
+  EXPECT_EQ(mismatch.first, serialized.end()) << "output element " << mismatch.first - serialized.begin();
+}
 
 }  // namespace
 }  // namespace onnxruntime::test
