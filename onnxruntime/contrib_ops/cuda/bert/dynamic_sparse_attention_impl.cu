@@ -3492,12 +3492,18 @@ Status LaunchDynamicSparseAttention(
           const bool use_split_k =
               parameters.sequence_length <= 8 && data.attention_workspace != nullptr &&
               IsAligned(data.attention_workspace, 16);
-          auto launch_cptc_tc = [&](auto kbits_tag, auto vbits_tag) -> Status {
+          auto try_launch_cptc_tc = [&](auto kbits_tag, auto vbits_tag) -> std::optional<Status> {
             constexpr int kKBits = decltype(kbits_tag)::value;
             constexpr int kVBits = decltype(vbits_tag)::value;
+            const auto tc_kernel = use_split_k
+                                       ? dsa_cptc::DynamicSparseAttentionCptcTcKernel<true, kKBits, kVBits>
+                                       : dsa_cptc::DynamicSparseAttentionCptcTcKernel<false, kKBits, kVBits>;
+            cudaFuncAttributes attributes{};
+            CUDA_RETURN_IF_ERROR(cudaFuncGetAttributes(&attributes, tc_kernel));
+            if (attributes.ptxVersion < 80) return std::nullopt;
+
             if (use_split_k) {
               constexpr size_t kSmem = dsa_cptc::CptcTcSharedBytes<true, kKBits, kVBits>();
-              auto tc_kernel = dsa_cptc::DynamicSparseAttentionCptcTcKernel<true, kKBits, kVBits>;
               CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(
                   tc_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmem)));
               int blocks_per_sm = 0;
@@ -3571,7 +3577,6 @@ Status LaunchDynamicSparseAttention(
               return CUDA_CALL(cudaGetLastError());
             } else {
               constexpr size_t kSmem = dsa_cptc::CptcTcSharedBytes<false, kKBits, kVBits>();
-              auto tc_kernel = dsa_cptc::DynamicSparseAttentionCptcTcKernel<false, kKBits, kVBits>;
               CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(
                   tc_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmem)));
               const dim3 grid(static_cast<unsigned int>(total_rows),
@@ -3590,13 +3595,12 @@ Status LaunchDynamicSparseAttention(
               return cptc_prefill ? prepare_or_append_cptc(false) : Status::OK();
             }
           };
-          if (data.dynamic_kv_mode == DsaDynamicKvMode::kK2V2Cptc) {
-            return launch_cptc_tc(std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{});
-          }
-          if (data.dynamic_kv_mode == DsaDynamicKvMode::kK4V2Cptc) {
-            return launch_cptc_tc(std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{});
-          }
-          return launch_cptc_tc(std::integral_constant<int, 4>{}, std::integral_constant<int, 4>{});
+          auto status = data.dynamic_kv_mode == DsaDynamicKvMode::kK2V2Cptc
+                            ? try_launch_cptc_tc(std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{})
+                        : data.dynamic_kv_mode == DsaDynamicKvMode::kK4V2Cptc
+                            ? try_launch_cptc_tc(std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{})
+                            : try_launch_cptc_tc(std::integral_constant<int, 4>{}, std::integral_constant<int, 4>{});
+          if (status.has_value()) return std::move(*status);
         }
       }
     }

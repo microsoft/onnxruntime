@@ -46,24 +46,24 @@ constexpr int kFlashSplitKvMaxQueryLength = 64;
 #define KV_SCALE_TYPE_CONSTRAINTS BuildKernelDefConstraints<float, MLFloat16, uint8_t>()
 #endif
 
-#define REGISTER_KERNEL_TYPED_KV_TAG(T, TK, TV, TAG)                       \
-  ONNX_OPERATOR_TYPED_KERNEL_EX(                                           \
-      PagedAttention,                                                      \
-      kMSDomain,                                                           \
-      1,                                                                   \
-      TAG,                                                                 \
-      kCudaExecutionProvider,                                              \
-      (*KernelDefBuilder::Create())                                        \
-          .TypeConstraint("T", DataTypeImpl::GetTensorType<T>())           \
-          .TypeConstraint("T_CACHE_K", DataTypeImpl::GetTensorType<TK>())  \
-          .TypeConstraint("T_CACHE_V", DataTypeImpl::GetTensorType<TV>())  \
-          .TypeConstraint("T_K_SCALE", KV_SCALE_TYPE_CONSTRAINTS)          \
-          .TypeConstraint("T_V_SCALE", KV_SCALE_TYPE_CONSTRAINTS)          \
-          .TypeConstraint("T_PARAM", DataTypeImpl::GetTensorType<float>()) \
-          .TypeConstraint("S", DataTypeImpl::GetTensorType<int32_t>())     \
-          .TypeConstraint("TI64", DataTypeImpl::GetTensorType<int64_t>())  \
-          .InputMemoryType(OrtMemTypeCPUInput, 16)                         \
-          .InputMemoryType(OrtMemTypeCPUInput, 28),                        \
+#define REGISTER_KERNEL_TYPED_KV_TAG(T, TK, TV, TAG)                                      \
+  ONNX_OPERATOR_TYPED_KERNEL_EX(                                                          \
+      PagedAttention,                                                                     \
+      kMSDomain,                                                                          \
+      1,                                                                                  \
+      TAG,                                                                                \
+      kCudaExecutionProvider,                                                             \
+      (*KernelDefBuilder::Create())                                                       \
+          .TypeConstraint("T", DataTypeImpl::GetTensorType<T>())                          \
+          .TypeConstraint("T_CACHE_K", DataTypeImpl::GetTensorType<TK>())                 \
+          .TypeConstraint("T_CACHE_V", DataTypeImpl::GetTensorType<TV>())                 \
+          .TypeConstraint("T_K_SCALE", KV_SCALE_TYPE_CONSTRAINTS)                         \
+          .TypeConstraint("T_V_SCALE", KV_SCALE_TYPE_CONSTRAINTS)                         \
+          .TypeConstraint("T_PARAM", DataTypeImpl::GetTensorType<float>())                \
+          .TypeConstraint("S", DataTypeImpl::GetTensorType<int32_t>())                    \
+          .TypeConstraint("TI64", DataTypeImpl::GetTensorType<int64_t>())                 \
+          .InputMemoryType(OrtMemTypeCPUInput, 16)                                        \
+          .InputMemoryType(OrtMemTypeCPUInput, kv_cache::kPagedCptcCacheGenerationInput), \
       PagedAttention<T, TK, TV>);
 
 #define REGISTER_KERNEL_TYPED(T, TCACHE) REGISTER_KERNEL_TYPED_KV_TAG(T, TCACHE, TCACHE, T##_##TCACHE)
@@ -2127,7 +2127,9 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
     const auto configured = Info().GetConfigOptions().GetConfigEntry(kOrtSessionOptionsKvCacheCptcWindowBytes);
     ORT_RETURN_IF_NOT(!configured || TryParseStringWithClassicLocale(*configured, budget),
                       "PagedAttention: invalid ", kOrtSessionOptionsKvCacheCptcWindowBytes, ": ", *configured);
-    const Tensor* generation = context->InputCount() > 28 ? context->Input<Tensor>(28) : nullptr;
+    constexpr int kGenerationInput = kv_cache::kPagedCptcCacheGenerationInput;
+    const Tensor* generation = context->InputCount() > kGenerationInput ? context->Input<Tensor>(kGenerationInput)
+                                                                        : nullptr;
     ORT_RETURN_IF_NOT(generation == nullptr || generation->Shape().NumDimensions() == 0,
                       "PagedAttention: cptc_cache_generation must be a scalar.");
     ORT_RETURN_IF_NOT(!configured || budget == 0 || generation != nullptr,

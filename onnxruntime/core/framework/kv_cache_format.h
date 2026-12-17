@@ -20,6 +20,8 @@
 namespace onnxruntime {
 namespace kv_cache {
 
+inline constexpr int kPagedCptcCacheGenerationInput = 28;
+
 // Mirrors ONNX_NAMESPACE::TensorProto_DataType integer values to avoid protobuf dependency here.
 enum KvTensorDataType : int32_t {
   kDataTypeUndefined = 0,

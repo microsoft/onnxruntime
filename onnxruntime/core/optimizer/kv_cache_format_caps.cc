@@ -339,6 +339,9 @@ KvFormatBuildFeatures KvFormatBuildFeaturesFromKernelRegistry(const KernelRegist
     const KernelDef* def = info.kernel_def.get();
     if (def == nullptr || def->OpName() != "PagedAttention" || def->Domain() != kMSDomain) continue;
     const auto& constraints = def->TypeConstraints();
+    // Both CPTC operators are built by the same CUDA plugin. The CPTC generation input on
+    // PagedAttention identifies this implementation even when the graph does not supply the optional input.
+    f.plugin_has_cptc = f.plugin_has_cptc || def->IsInputOnCpu(kPagedCptcCacheGenerationInput);
     // T_CACHE_K / T_CACHE_V since runtime KV formats; only T_CACHE in older plugin builds, whose kernels ignore the
     // format attributes and host-tier inputs the rewrite adds.
     for (const char* name : {"T_CACHE_K", "T_CACHE_V", "T_CACHE"}) {
@@ -401,6 +404,11 @@ KvFormatCapsResult CheckKvFormatCapabilities(const KvFormatCapsQuery& query) {
       return Unsupported("the registered CUDA plugin EP predates runtime KV cache formats and host tiering (its '" +
                              std::string(query.op_type) + "' kernels use the legacy symmetric cache type constraint)",
                          "a CUDA plugin EP built with runtime KV cache format support");
+    }
+    if (!query.plugin_features.plugin_has_cptc &&
+        (query.pair.k.encoding == KvEncoding::kCptc || query.pair.v.encoding == KvEncoding::kCptc)) {
+      return Unsupported("the registered CUDA plugin EP does not advertise SealKV CPTC support",
+                         "a CUDA plugin EP built with SealKV CPTC support");
     }
   }
   if (query.op_type == "PagedAttention") return CheckCudaPagedAttention(effective_query);

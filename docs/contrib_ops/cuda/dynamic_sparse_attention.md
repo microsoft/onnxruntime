@@ -365,9 +365,9 @@ and [kv_cache_codecs.cuh](../../../onnxruntime/contrib_ops/cuda/bert/kv_cache_co
    E2M5 bias-1) 1,024-entry Gaussian codebook (`DsaCptcSealBlocksKernel` for `b = 4`, dual-role single-launch
    `DsaCptcSealBlocks2BitKernel` for `b = 2` on V or both K and V, with automatic 2-warp fallback on SM75 64 KiB opt-in
    shared memory).
-4. **BF16 Tensor-Core Attention & Fallback:** On SM80+ with `head_size == 256`, `BFloat16` activations, `head_sink == nullptr`,
+4. **BF16 Tensor-Core Attention & Fallback:** On SM80+ with an SM80+ kernel image, `head_size == 256`, `BFloat16` activations, `head_sink == nullptr`,
    `smooth_softmax == 0`, and `cache_capacity % 4 == 0`, `DynamicSparseAttentionCptcTcKernel<kSplitK, kKBits, kVBits>`
    executes BF16 `m16n8k16` prefill (`kCandTile = 64`) and split-K decode (`kCandTile = 32`) with warp-0 run-length
    deduplicated factored BMS means, fused per-token residual scales, and 4× bank-replicated 32-bit LUT + IMAD packing
    (`PackBf16Imad`). Setting `ORT_DSA_DYNAMIC_KV_REF=1` (or using non-256 `head_size`, FP16/FP32 activations, or
-   `head_sink`) dispatches to the exact FP32 `DsaCptcReferenceKernel`.
+   `head_sink`, or an older PTX image) dispatches to the exact FP32 `DsaCptcReferenceKernel`.

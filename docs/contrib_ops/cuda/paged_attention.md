@@ -111,6 +111,10 @@ which differs between formats. Both runtime formats are within about 0–2.6% of
 and `block_table + past_seqlens` addressing (`slot_mapping`, `kv_cache_layout=LATENT`, and `tree_parent_ids`
 are rejected).
 
+Both PagedAttention and DynamicSparseAttention require a CUDA plugin built with SealKV CPTC support when using
+these presets through the plugin EP. An older plugin is left unmodified in non-strict mode. Overriding both
+formats away from CPTC drops the named preset's default window, but preserves an explicitly supplied window.
+
 - **Paged 16-token BMS side plane:** Each 16-token sub-block within a physical page `[num_blocks, block_size,
   kv_num_heads, side_extent]` (`side_extent = 4, 8, 8, 12` for `D = 32, 64, 128, 256`) stores per-slot FP16
   residual scales (`a_t`) at bytes `[0..1]`, the shared per-channel INT4 offset-binary mean (`u_j`) strided

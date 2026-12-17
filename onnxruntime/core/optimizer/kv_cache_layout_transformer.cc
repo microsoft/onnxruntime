@@ -507,6 +507,9 @@ Status ParseKvCacheLayoutConfig(const ConfigOptions& config_options, KvCacheLayo
                       "Invalid '", kOrtSessionOptionsKvCachePreset, "': '", preset, "': ", err);
     out.has_any_setting = true;
   }
+  const bool inherited_cptc_window = out.global_pair.window && preset.find('|') == std::string::npos &&
+                                     out.global_pair.k.encoding == KvEncoding::kCptc &&
+                                     out.global_pair.v.encoding == KvEncoding::kCptc;
 
   std::string fmt_k, fmt_v, gran_k, gran_v;
   const bool has_k = config_options.TryGetConfigEntry(kOrtSessionOptionsKvCacheFormatK, fmt_k) && !fmt_k.empty();
@@ -530,6 +533,11 @@ Status ParseKvCacheLayoutConfig(const ConfigOptions& config_options, KvCacheLayo
     ORT_RETURN_IF_NOT(ApplyKvGranularityOverride(out.global_pair.v, gran_v, err),
                       "Invalid '", kOrtSessionOptionsKvCacheGranularityV, "': ", err);
     out.has_any_setting = true;
+  }
+
+  if (inherited_cptc_window && has_k && has_v &&
+      out.global_pair.k.encoding != KvEncoding::kCptc && out.global_pair.v.encoding != KvEncoding::kCptc) {
+    out.global_pair.window.reset();
   }
 
   std::string window_str;

@@ -9,6 +9,7 @@
 
 #include "core/graph/constants.h"
 #include "core/common/safeint.h"
+#include "core/framework/kv_cache_format.h"
 #include "core/graph/contrib_ops/contrib_defs.h"
 #include "core/graph/contrib_ops/quantization_defs.h"
 #include "core/graph/contrib_ops/onnx_function_util.h"
@@ -2616,7 +2617,7 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                "Optional host-tier value side-plane cache addressed by tiered block_table ids >= num_device_blocks.",
                "T_V_SCALE",
                OpSchema::Optional)
-        .Input(28,
+        .Input(kv_cache::kPagedCptcCacheGenerationInput,
                "cptc_cache_generation",
                "Optional CPU int64 scalar identifying the contents of the bound SealKV CPTC page pool. Use the same "
                "generation for ordinary continuations and a new generation before reading externally recycled or "

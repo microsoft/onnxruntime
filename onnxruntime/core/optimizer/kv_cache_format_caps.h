@@ -23,6 +23,7 @@ struct KvFormatBuildFeatures {
   bool cuda_fp8_kv = true;
   bool cuda_int4_kv = true;
   bool runtime_kv_formats = true;  // false for a CUDA plugin EP built before runtime KV formats / host tiering
+  bool plugin_has_cptc = false;
 };
 
 struct KvFormatCapsQuery {
@@ -32,7 +33,7 @@ struct KvFormatCapsQuery {
   int64_t head_dim = 0;                          // logical head_size (> 0 if known)
   KvCacheFormatPair pair;
   KvFormatBuildFeatures features;         // in-tree CUDA EP (this core binary's build flags)
-  KvFormatBuildFeatures plugin_features;  // CUDA plugin EP, from its kernel registry (all true when unknown)
+  KvFormatBuildFeatures plugin_features;  // CUDA plugin EP, from its kernel registry
   bool tiered = false;                    // node is host-tiered (session.kv_cache.streamed_inputs)
 };
 
@@ -60,8 +61,8 @@ KvFormatCapsResult CheckKvFormatCapabilities(const KvFormatCapsQuery& query);
 // Build-time default feature flags for this ORT binary.
 KvFormatBuildFeatures DefaultKvFormatBuildFeatures() noexcept;
 
-// Feature flags of a separately built EP (e.g. the CUDA plugin EP), read from the cache types its PagedAttention
-// kernels register. Returns all true when the registry has no PagedAttention kernel to inspect.
+// Feature flags of a separately built EP, read from its PagedAttention kernel registrations.
+// CPTC requires a positive signal even if the registry has no PagedAttention kernel to inspect.
 KvFormatBuildFeatures KvFormatBuildFeaturesFromKernelRegistry(const KernelRegistry& registry);
 
 }  // namespace kv_cache

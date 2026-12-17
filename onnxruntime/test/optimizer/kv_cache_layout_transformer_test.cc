@@ -263,14 +263,15 @@ std::unique_ptr<Model> BuildMultiLayerPagedAttentionModel(int layers, bool share
 }
 
 Status ApplyKvLayout(Graph& g, const std::vector<std::pair<const char*, std::string>>& entries, bool& modified,
-                     std::vector<std::string> eps = {"CUDAExecutionProvider"}) {
+                     std::vector<std::string> eps = {"CUDAExecutionProvider"},
+                     KvFormatBuildFeatures plugin_features = {}) {
   ConfigOptions opts;
   for (const auto& [key, value] : entries) {
     ORT_RETURN_IF_ERROR(opts.AddConfigEntry(key, value.c_str()));
   }
   KvCacheLayoutConfig cfg;
   ORT_RETURN_IF_ERROR(ParseKvCacheLayoutConfig(opts, cfg));
-  KvCacheLayoutTransformer xf(cfg, std::move(eps), KvFormatBuildFeatures{true, true});
+  KvCacheLayoutTransformer xf(cfg, std::move(eps), KvFormatBuildFeatures{true, true}, plugin_features);
   modified = false;
   return xf.Apply(g, modified, logging::LoggingManager::DefaultLogger());
 }
@@ -681,7 +682,7 @@ TEST(KvCacheFormatCapsTest, CoreBuildFeaturesDoNotGateCudaPluginEp) {
 }
 
 TEST(KvCacheFormatCapsTest, PluginFeaturesFromKernelRegistry) {
-  auto make_registry = [](std::vector<MLDataType> cache_types, bool legacy = false) {
+  auto make_registry = [](std::vector<MLDataType> cache_types, bool legacy = false, bool cptc = false) {
     auto registry = std::make_unique<KernelRegistry>();
     KernelDefBuilder builder;
     builder.SetName("PagedAttention").SetDomain(kMSDomain).SinceVersion(1).Provider(kCudaExecutionProvider);
@@ -689,6 +690,9 @@ TEST(KvCacheFormatCapsTest, PluginFeaturesFromKernelRegistry) {
       builder.TypeConstraint("T_CACHE", cache_types);
     } else {
       builder.TypeConstraint("T_CACHE_K", cache_types).TypeConstraint("T_CACHE_V", cache_types);
+    }
+    if (cptc) {
+      builder.InputMemoryType(OrtMemTypeCPUInput, kPagedCptcCacheGenerationInput);
     }
     KernelCreateInfo info(builder.Build(),
                           [](FuncManager&, const OpKernelInfo&, std::unique_ptr<OpKernel>&) { return Status::OK(); });
@@ -703,6 +707,8 @@ TEST(KvCacheFormatCapsTest, PluginFeaturesFromKernelRegistry) {
   const auto int4 = KvFormatBuildFeaturesFromKernelRegistry(*make_registry({DataTypeImpl::GetTensorType<uint8_t>()}));
   EXPECT_FALSE(int4.cuda_fp8_kv);
   EXPECT_TRUE(int4.cuda_int4_kv);
+  const auto cptc = KvFormatBuildFeaturesFromKernelRegistry(
+      *make_registry({DataTypeImpl::GetTensorType<uint8_t>()}, /*legacy=*/false, /*cptc=*/true));
   // No PagedAttention kernel to inspect: leave validation to the plugin's kernels.
   const auto unknown = KvFormatBuildFeaturesFromKernelRegistry(KernelRegistry());
   EXPECT_TRUE(unknown.runtime_kv_formats);
@@ -724,6 +730,22 @@ TEST(KvCacheFormatCapsTest, PluginFeaturesFromKernelRegistry) {
   const auto res = CheckKvFormatCapabilities(q);
   EXPECT_FALSE(res.supported);
   EXPECT_NE(res.reason.find("predates"), std::string::npos) << res.reason;
+
+  ASSERT_TRUE(ResolveKvPreset("k4v2_cptc", q.pair));
+  q.tiered = false;
+  for (const char* op : {"PagedAttention", "DynamicSparseAttention"}) {
+    SCOPED_TRACE(op);
+    q.op_type = op;
+    for (auto features : {int4, unknown}) {
+      q.plugin_features = features;
+      const auto unsupported = CheckKvFormatCapabilities(q);
+      EXPECT_FALSE(unsupported.supported);
+      EXPECT_NE(unsupported.reason.find("does not advertise SealKV CPTC"), std::string::npos);
+    }
+    q.plugin_features = cptc;
+    const auto supported = CheckKvFormatCapabilities(q);
+    EXPECT_TRUE(supported.supported) << supported.reason;
+  }
 }
 
 TEST(KvCacheFormatTest, ShorthandWordsMeanTheSameEverywhere) {
@@ -865,6 +887,23 @@ TEST(KvCacheFormatTest, CptcGranularityOverrideKeepsPresetCodecs) {
   }
 }
 
+TEST(KvCacheFormatTest, ReplacingCptcFormatsClearsOnlyAnInheritedWindow) {
+  constexpr const char* kWindow = "128,256,224,kv,bf16";
+  for (const char* preset : {"k4v2_cptc", "k=fp16|v=fp16|window=128,256,224,kv,bf16"}) {
+    SCOPED_TRACE(preset);
+    ConfigOptions opts;
+    ASSERT_STATUS_OK(opts.AddConfigEntry(kOrtSessionOptionsKvCachePreset, preset));
+    ASSERT_STATUS_OK(opts.AddConfigEntry(kOrtSessionOptionsKvCacheFormatK, "fp16"));
+    ASSERT_STATUS_OK(opts.AddConfigEntry(kOrtSessionOptionsKvCacheFormatV, "fp16"));
+    KvCacheLayoutConfig cfg;
+    ASSERT_STATUS_OK(ParseKvCacheLayoutConfig(opts, cfg));
+    EXPECT_EQ(cfg.global_pair.window.has_value(), std::string_view(preset).starts_with("k="));
+    ASSERT_STATUS_OK(opts.AddConfigEntry(kOrtSessionOptionsKvCacheWindow, kWindow));
+    ASSERT_STATUS_OK(ParseKvCacheLayoutConfig(opts, cfg));
+    EXPECT_TRUE(cfg.global_pair.window.has_value());
+  }
+}
+
 TEST(KvCacheFormatTest, RemovedEncodingsAndWindowsAreRejected) {
   std::string err;
   for (const char* spec : {"scalar_cb;cb=q4_lloyd_max_gauss16_v1", "vector;cb=vq2_d8_p512_sgn7_v1",
@@ -1001,6 +1040,29 @@ TEST(KvCacheLayoutTransformerTest, SealKvDsaRequiresPresentCacheOutputs) {
     const Node* dsa = FindOp(model->MainGraph(), "DynamicSparseAttention");
     ASSERT_NE(dsa, nullptr);
     EXPECT_EQ(dsa->InputDefs()[3]->TypeAsProto()->tensor_type().elem_type(), kDataTypeBFloat16);
+  }
+}
+
+TEST(KvCacheLayoutTransformerTest, SealKvDoesNotRewriteForPreCptcCudaPlugin) {
+  for (const char* strict : {"0", "1"}) {
+    SCOPED_TRACE(strict);
+    auto model = BuildPagedAttentionTestModel(ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16, 8, 2, 256, 16);
+    bool modified = false;
+    const auto status = ApplyKvLayout(
+        model->MainGraph(),
+        {{kOrtSessionOptionsKvCachePreset, "k4v2_cptc"}, {kOrtSessionOptionsKvCacheStrict, strict}},
+        modified, {"CudaPluginExecutionProvider"},
+        KvFormatBuildFeatures{/*cuda_fp8_kv=*/false, /*cuda_int4_kv=*/true});
+    if (strict[0] == '1') {
+      EXPECT_EQ(status.Code(), common::NOT_IMPLEMENTED) << status.ErrorMessage();
+      EXPECT_NE(status.ErrorMessage().find("does not advertise SealKV CPTC"), std::string::npos);
+    } else {
+      ASSERT_STATUS_OK(status);
+    }
+    EXPECT_FALSE(modified);
+    const Node* paged = FindOp(model->MainGraph(), "PagedAttention");
+    ASSERT_NE(paged, nullptr);
+    EXPECT_EQ(paged->InputDefs()[3]->TypeAsProto()->tensor_type().elem_type(), kDataTypeBFloat16);
   }
 }
 
@@ -2606,7 +2668,7 @@ TEST(PagedAttentionKvFormatCudaTest, TieredQuantizedStreamingStageBudgetAndShare
     return d;
   };
 
-  for (const char* preset : {"int8_g64", "k8v4"}) {
+  for (const char* preset : {"int8_g64", "k8v4", "k4v2_cptc"}) {
     SCOPED_TRACE(preset);
     if (!CudaBuildSupportsKvFormat(preset, kHeadDim)) {
       GTEST_LOG_(INFO) << "Skipping KV format '" << preset << "': not enabled in this CUDA build.";
@@ -2674,19 +2736,26 @@ TEST(PagedAttentionKvFormatCudaTest, TieredQuantizedStreamingStageBudgetAndShare
       for (void* p : {q_d, k_d, v_d, cu_d, past_d, bt_d, out_d}) cudaFree(p);
     }
 
-    // 2) Decode token 32 with the prefix on the host tier. "partial_stage" stages one of the two host pages and reads
+    // 2) Compare CPTC host-tier reads with the same sealed pages on device. "partial_stage" stages one host page and reads
     // the other from the host; "shared_prefix" decodes two sequences that share both host pages with a stage that
     // holds exactly the two distinct pages.
     const size_t one_block = block_bytes(0) + block_bytes(1) + block_bytes(2) + block_bytes(3);
-    for (const char* mode : {"staged", "zero_copy", "partial_stage", "shared_prefix"}) {
+    const bool cptc = pair.k.encoding == KvEncoding::kCptc;
+    std::vector<BFloat16> device_out;
+    for (const char* mode : {"device", "staged", "zero_copy", "partial_stage", "shared_prefix"}) {
       SCOPED_TRACE(mode);
       const std::string_view m = mode;
+      const bool tiered = m != "device";
+      if (!tiered && !cptc) continue;
       const int batch_rows = m == "shared_prefix" ? 2 : 1;
       SessionOptions so;
       ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsKvCachePreset, preset));
-      ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsKvCacheStreamedInputs, "past_key_values.0.key"));
-      ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsKvCacheDenseMode,
-                                                        m == "zero_copy" ? "zero_copy" : "staged"));
+      ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsKvCacheStrict, "1"));
+      if (tiered) {
+        ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsKvCacheStreamedInputs, "past_key_values.0.key"));
+        ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsKvCacheDenseMode,
+                                                          m == "zero_copy" ? "zero_copy" : "staged"));
+      }
       if (m == "partial_stage" || m == "shared_prefix") {
         const size_t stage_bytes = (m == "partial_stage" ? 1 : 2) * one_block;
         ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsKvCacheStageBytes,
@@ -2697,19 +2766,23 @@ TEST(PagedAttentionKvFormatCudaTest, TieredQuantizedStreamingStageBudgetAndShare
       ASSERT_STATUS_OK(sess.Load(model_bytes.data(), static_cast<int>(model_bytes.size())));
       ASSERT_STATUS_OK(sess.Initialize());
 
-      constexpr int64_t kDevBlocks = 2;
+      const int64_t dev_blocks = tiered ? 2 : 2 + kHostBlocks;
       void* dev[4] = {};
       std::unique_ptr<IOBinding> io;
       ASSERT_STATUS_OK(sess.NewIOBinding(&io));
       for (int t = 0; t < 4; ++t) {
-        ASSERT_EQ(cudaMalloc(&dev[t], kDevBlocks * block_bytes(t)), cudaSuccess);
-        ASSERT_EQ(cudaMemset(dev[t], 0, kDevBlocks * block_bytes(t)), cudaSuccess);
-        auto ov = MakeGpuOrtValue({kDevBlocks, kBlockSize, kKvHeads, extent(t)}, ml_dt(dtype(t)), dev[t]);
+        ASSERT_EQ(cudaMalloc(&dev[t], dev_blocks * block_bytes(t)), cudaSuccess);
+        ASSERT_EQ(cudaMemset(dev[t], 0, dev_blocks * block_bytes(t)), cudaSuccess);
+        auto ov = MakeGpuOrtValue({dev_blocks, kBlockSize, kKvHeads, extent(t)}, ml_dt(dtype(t)), dev[t]);
         ASSERT_STATUS_OK(io->BindInput(in_names[t], ov));
         ASSERT_STATUS_OK(io->BindOutput(out_names[t], ov));
-        ASSERT_STATUS_OK(io->BindInput(std::string(in_names[t]) + "_host",
-                                       MakeGpuOrtValue({kHostBlocks, kBlockSize, kKvHeads, extent(t)},
-                                                       ml_dt(dtype(t)), host_d[t])));
+        if (tiered) {
+          ASSERT_STATUS_OK(io->BindInput(std::string(in_names[t]) + "_host",
+                                         MakeGpuOrtValue({kHostBlocks, kBlockSize, kKvHeads, extent(t)},
+                                                         ml_dt(dtype(t)), host_d[t])));
+        } else {
+          ASSERT_EQ(cudaMemcpy(dev[t], host_h[t], kHostBlocks * block_bytes(t), cudaMemcpyHostToDevice), cudaSuccess);
+        }
       }
       // Every row appends the same token 32 into its own device block after the shared host prefix.
       std::vector<float> q_rows, k_rows, v_rows;
@@ -2720,7 +2793,11 @@ TEST(PagedAttentionKvFormatCudaTest, TieredQuantizedStreamingStageBudgetAndShare
         v_rows.insert(v_rows.end(), v_f32.begin() + 32 * kKvHeads * kHeadDim, v_f32.begin() + 33 * kKvHeads * kHeadDim);
         cu.push_back(r + 1);
         past.push_back(32);
-        bt.insert(bt.end(), {static_cast<int32_t>(kDevBlocks), static_cast<int32_t>(kDevBlocks + 1), r, -1});
+        if (tiered) {
+          bt.insert(bt.end(), {static_cast<int32_t>(dev_blocks), static_cast<int32_t>(dev_blocks + 1), r, -1});
+        } else {
+          bt.insert(bt.end(), {0, 1, static_cast<int32_t>(kHostBlocks) + r, -1});
+        }
       }
       void* q_d = upload(q_rows, 0, q_rows.size());
       void* k_d = upload(k_rows, 0, k_rows.size());
@@ -2735,7 +2812,8 @@ TEST(PagedAttentionKvFormatCudaTest, TieredQuantizedStreamingStageBudgetAndShare
       ASSERT_STATUS_OK(io->BindInput("v", MakeGpuOrtValue({batch_rows, kKvHeads * kHeadDim}, ml_dt(0), v_d)));
       ASSERT_STATUS_OK(io->BindInput("cumulative_seqlens_q", MakeGpuOrtValue({batch_rows + 1}, DataTypeImpl::GetType<int32_t>(), cu_d)));
       ASSERT_STATUS_OK(io->BindInput("past_seqlens", MakeGpuOrtValue({batch_rows}, DataTypeImpl::GetType<int32_t>(), past_d)));
-      ASSERT_STATUS_OK(io->BindInput("block_table_tiered", MakeGpuOrtValue({batch_rows, 4}, DataTypeImpl::GetType<int32_t>(), bt_d)));
+      ASSERT_STATUS_OK(io->BindInput(tiered ? "block_table_tiered" : "block_table",
+                                     MakeGpuOrtValue({batch_rows, 4}, DataTypeImpl::GetType<int32_t>(), bt_d)));
       ASSERT_STATUS_OK(io->BindOutput("out", MakeGpuOrtValue({batch_rows, kNumHeads * kHeadDim}, ml_dt(0), out_d)));
 
       // Run twice: a second step must not report an error left behind by the first.
@@ -2744,12 +2822,16 @@ TEST(PagedAttentionKvFormatCudaTest, TieredQuantizedStreamingStageBudgetAndShare
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
         std::vector<BFloat16> out_bf(batch_rows * kNumHeads * kHeadDim);
         ASSERT_EQ(cudaMemcpy(out_bf.data(), out_d, out_bf.size() * 2, cudaMemcpyDeviceToHost), cudaSuccess);
+        if (!tiered) device_out = out_bf;
         float max_err = 0.0f;
         for (size_t i = 0; i < out_bf.size(); ++i) {
           const float expected = ref[32 * kNumHeads * kHeadDim + i % (kNumHeads * kHeadDim)];
           max_err = MaxAbsErr(max_err, out_bf[i].ToFloat(), expected);
+          if (cptc && tiered) {
+            EXPECT_EQ(out_bf[i].val, device_out[i % device_out.size()].val) << i;
+          }
         }
-        EXPECT_LE(max_err, std::string_view(preset) == "k8v4" ? 0.16f : 0.04f) << "max_abs_err=" << max_err;
+        EXPECT_LE(max_err, std::string_view(preset) == "int8_g64" ? 0.04f : 0.16f) << "max_abs_err=" << max_err;
       }
       for (void* p : {q_d, k_d, v_d, cu_d, past_d, bt_d, out_d}) cudaFree(p);
       for (void* p : dev) cudaFree(p);
@@ -3772,7 +3854,7 @@ TEST_P(PagedAttentionCptcTest, PresetsMatchReference) {
   if (kHeadDim == 128) {
     ASSERT_TRUE(base_model->ToProto().SerializeToString(&packed_only_model_bytes));
   }
-  AttachNodeInput(base_model->MainGraph(), "PagedAttention", 28, "cptc_cache_generation",
+  AttachNodeInput(base_model->MainGraph(), "PagedAttention", kPagedCptcCacheGenerationInput, "cptc_cache_generation",
                   MakeTp(ONNX_NAMESPACE::TensorProto_DataType_INT64, {}));
   std::string model_bytes;
   ASSERT_TRUE(base_model->ToProto().SerializeToString(&model_bytes));
