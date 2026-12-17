@@ -11,7 +11,11 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest import mock
 
-_CACHE_PATH = Path(__file__).resolve().parents[2] / "python" / "training" / "ort_triton" / "_cache.py"
+_TEST_DIR = Path(__file__).resolve().parent
+_CACHE_PATH = _TEST_DIR / "onnxruntime" / "training" / "ort_triton" / "_cache.py"
+if not _CACHE_PATH.is_file():
+    _CACHE_PATH = _TEST_DIR.parent.parent / "python" / "training" / "ort_triton" / "_cache.py"
+
 _SOURCE = "def kernel():\n    return 42\n"
 
 
