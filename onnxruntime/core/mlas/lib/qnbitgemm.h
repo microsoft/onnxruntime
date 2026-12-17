@@ -103,12 +103,21 @@ struct PackedQuantBDataStruct {
             BlkUnsignedQuantAZeroPointCorrection = nullptr;
             PackedQuantBScale = (T*)((std::byte*)QuantBBlkSum + BlkSumSize);
         }
+
+#if defined(MLAS_TARGET_AMD64_IX86)
+        if constexpr (BlkBitWidth == 4) {
+            // Trailing metadata byte allocated by QNBitGemmPackQuantBDataSize<4> for CompInt8:
+            // 1 when QuantBBlkSum was packed with the default symmetric zero-point (8), 0 otherwise.
+            PackedQuantBSymmetricFlag = reinterpret_cast<uint8_t*>(PackedQuantBScale + N * EffectiveBlockCountK);
+        }
+#endif
     }
 
     std::byte* PackedQuantBData;
     T* PackedQuantBScale;
     T* QuantBBlkSum;
     T* BlkUnsignedQuantAZeroPointCorrection;
+    uint8_t* PackedQuantBSymmetricFlag = nullptr;
 
     void* QuantBWorkspace_;
     size_t N_, BlockCountK_, BlkLen_;
@@ -400,6 +409,27 @@ struct MLAS_QNBIT_GEMM_DISPATCH {
     );
 
     SQ4BitGemmKernel_BlkSum_CompInt8_Fn* SQ4BitGemmKernel_BlkSum_CompInt8 = nullptr;
+
+    /**
+     * @brief Optional M=1 symmetric fast path for 4-bit CompInt8 when PackedQuantB was packed
+     *        with the default symmetric zero-point (8). Computes the zero-point correction from
+     *        QuantBScale and ABlockSum without streaming QuantBBlkSum. Returns true if handled
+     *        for the given BlkLen, or false to fall back to SQ4BitGemmKernel_BlkSum_CompInt8.
+     */
+    typedef bool(SQ4BitGemmM1SymKernel_CompInt8_Fn)(
+        size_t BlkLen,
+        const std::byte* QuantA,
+        const float* QuantAScale,
+        const float* ABlockSum,
+        const std::byte* QuantBData,
+        const float* QuantBScale,
+        float* C,
+        size_t CountN,
+        size_t BlockCountK,
+        const float* Bias
+    );
+
+    SQ4BitGemmM1SymKernel_CompInt8_Fn* SQ4BitGemmM1SymKernel_CompInt8 = nullptr;
 
     /**
      * @brief Multiply quantized 8-bit integer matrix A with quantized 8-bit integer matrix B.

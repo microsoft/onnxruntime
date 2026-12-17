@@ -44,41 +44,6 @@ bool IsDQWeightSigned(int32_t dt_weight) {
          dt_weight == TensorProto::INT8;
 }
 
-// Compute the effective block_size for per-tensor/per-channel DQ nodes that lack a block_size attribute.
-// session_block_size: 0 = default (32), positive = explicit, -1 = min-padding heuristic.
-int64_t ComputeEffectiveBlockSize(int64_t session_block_size, int64_t K) {
-  if (session_block_size > 0) {
-    ORT_ENFORCE(IsValidMatMulNBitsBlockSize(session_block_size),
-                "Explicit qdq_matmulnbits_block_size must be a power-of-two in [",
-                kMatMulNBitsMinBlockSize, ", ", kMatMulNBitsMaxBlockSize,
-                "], got: ", session_block_size);
-    return session_block_size;
-  }
-
-  if (session_block_size == -1) {
-    // Heuristic: largest supported power-of-two that minimizes padding.
-    // We want ceil(K / B) * B - K to be minimized (least wasted padding).
-    int64_t best_bs = kMatMulNBitsMinBlockSize;
-    int64_t best_padding = (((K + (kMatMulNBitsMinBlockSize - 1)) /
-                             kMatMulNBitsMinBlockSize) *
-                            kMatMulNBitsMinBlockSize) -
-                           K;
-    for (int64_t bs = kMatMulNBitsMinBlockSize * 2;
-         bs <= std::min(K, kMatMulNBitsMaxBlockSize);
-         bs *= 2) {
-      int64_t padding = (((K + bs - 1) / bs) * bs) - K;
-      if (padding <= best_padding) {
-        best_padding = padding;
-        best_bs = bs;
-      }
-    }
-    return best_bs;
-  }
-
-  // Default (session_block_size == 0): use 32
-  return 32;
-}
-
 bool IsGemmTransB(const Node& node) {
   if (node.OpType() != "Gemm") {
     return false;
@@ -87,8 +52,38 @@ bool IsGemmTransB(const Node& node) {
   return trans_b != nullptr && trans_b->i() != 0;
 }
 
+// Read K and N from the local weight initializer (matching ValidateDQForMatMulNBits), falling back
+// to the weight NodeArg shape if the initializer is unavailable.
+bool TryGetDQWeightKN(const Graph& graph, const Node& dq_node, bool trans_b, int64_t& K, int64_t& N) {
+  const auto* weight_arg = dq_node.InputDefs().empty() ? nullptr : dq_node.InputDefs()[0];
+  if (weight_arg == nullptr) {
+    return false;
+  }
+
+  const int k_dim_idx = trans_b ? 1 : 0;
+  const int n_dim_idx = trans_b ? 0 : 1;
+
+  if (const auto* weight_proto = graph.GetConstantInitializer(weight_arg->Name(), /*check_outer_scope=*/false);
+      weight_proto != nullptr && weight_proto->dims_size() >= 2) {
+    K = weight_proto->dims(k_dim_idx);
+    N = weight_proto->dims(n_dim_idx);
+    return true;
+  }
+
+  const auto* shape = weight_arg->Shape();
+  if (shape != nullptr && shape->dim_size() >= 2 &&
+      shape->dim(k_dim_idx).has_dim_value() && shape->dim(n_dim_idx).has_dim_value()) {
+    K = static_cast<int64_t>(shape->dim(k_dim_idx).dim_value());
+    N = static_cast<int64_t>(shape->dim(n_dim_idx).dim_value());
+    return true;
+  }
+
+  return false;
+}
+
 // Get the DQ block_size: from the attribute if blockwise, or computed for per-tensor/per-channel.
-int64_t GetEffectiveBlockSize(const Node& dq_node, int64_t block_size_for_non_blockwise, bool trans_b = false) {
+int64_t GetEffectiveBlockSize(const Graph& graph, const Node& dq_node, int64_t block_size_for_non_blockwise,
+                              bool trans_b = false) {
   const auto& dq_attrs = dq_node.GetAttributes();
   const auto bs_iter = dq_attrs.find("block_size");
   if (bs_iter != dq_attrs.end() && bs_iter->second.i() > 0) {
@@ -96,19 +91,18 @@ int64_t GetEffectiveBlockSize(const Node& dq_node, int64_t block_size_for_non_bl
     return bs_iter->second.i();
   }
 
-  // Derive K from the weight input shape if available. Shape information may be missing even
-  // when the weight is a constant initializer, so guard against nullptrs / unknown dims.
-  int64_t K = 32;  // reasonable default consistent with ComputeEffectiveBlockSize default
-  const auto* weight_arg = dq_node.InputDefs()[0];
-  if (weight_arg != nullptr) {
-    const auto* shape = weight_arg->Shape();
-    const int k_dim_idx = trans_b ? 1 : 0;
-    if (shape != nullptr && shape->dim_size() > k_dim_idx && shape->dim(k_dim_idx).has_dim_value()) {
-      K = static_cast<int64_t>(shape->dim(k_dim_idx).dim_value());
-    }
+  if (block_size_for_non_blockwise > 0) {
+    ORT_ENFORCE(IsValidMatMulNBitsBlockSize(block_size_for_non_blockwise),
+                "Explicit qdq_matmulnbits_block_size must be a power-of-two in [",
+                kMatMulNBitsMinBlockSize, ", ", kMatMulNBitsMaxBlockSize,
+                "], got: ", block_size_for_non_blockwise);
   }
 
-  return ComputeEffectiveBlockSize(block_size_for_non_blockwise, K);
+  int64_t K = 32;  // reasonable default consistent with ComputeMatMulNBitsEffectiveBlockSize default
+  int64_t N = 0;
+  (void)TryGetDQWeightKN(graph, dq_node, trans_b, K, N);
+
+  return ComputeMatMulNBitsEffectiveBlockSize(block_size_for_non_blockwise, K);
 }
 
 // Holds transposed weight/scale/zp tensors and their TensorProtos for MatMulNBits.
@@ -519,10 +513,14 @@ Status PackTransposedDQWeightsForMatMulNBits(
         }
       }
     }
-  } else if (!is_signed) {
+  } else if (!is_signed || !allow_omit_signed_zero_zp) {
+    // Unsigned weights have zero-point 0 (xor_byte == 0x00), whereas signed weights without an
+    // explicit zero-point have default zero-point 0 -> 2^(bits-1) after XOR (xor_byte).
+    // Materialize the packed zero-point when signed-zero omission is disabled (non-CPU / unassigned
+    // targets) so downstream EPs such as DirectML do not interpret an omitted zero_point as 0.
     zp_dst_name = graph.GenerateNodeArgName(default_zp_name_prefix + "_zero_point_packed");
     result.zero_point = Tensor(uint8_type, TensorShape{zp_size}, cpu_allocator);
-    memset(result.zero_point->MutableDataRaw(), 0, result.zero_point->SizeInBytes());
+    memset(result.zero_point->MutableDataRaw(), xor_byte, result.zero_point->SizeInBytes());
   }
 
   result.weight_proto = utils::TensorToTensorProto(result.weight, weight_dst_name, true);
@@ -823,20 +821,18 @@ DQMatMulToMatMulNBitsAction::ExtraAttributes(const RuntimeState& runtime_state) 
   NodeAttributes extra_attributes;
 
   const auto* dq_node = runtime_state.selected_nodes.Input(0);
-  const auto* weight_shape = dq_node->InputDefs()[0]->Shape();
-  ORT_ENFORCE(weight_shape != nullptr && weight_shape->dim_size() >= 2,
-              "Weight shape unavailable for DQ node ", dq_node->Name());
-
   const bool trans_b = IsGemmTransB(runtime_state.selected_nodes.Target());
-  const int64_t K = weight_shape->dim(trans_b ? 1 : 0).dim_value();
-  const int64_t N = weight_shape->dim(trans_b ? 0 : 1).dim_value();
+  int64_t K = 0;
+  int64_t N = 0;
+  ORT_ENFORCE(TryGetDQWeightKN(runtime_state.graph, *dq_node, trans_b, K, N),
+              "Weight shape unavailable for DQ node ", dq_node->Name());
 
   utils::SetNodeAttribute(utils::MakeAttribute("K", K), extra_attributes);
   utils::SetNodeAttribute(utils::MakeAttribute("N", N), extra_attributes);
   utils::SetNodeAttribute(utils::MakeAttribute("accuracy_level", accuracy_level_), extra_attributes);
   int32_t dt_weight = dq_node->InputDefs()[0]->TypeAsProto()->tensor_type().elem_type();
   utils::SetNodeAttribute(utils::MakeAttribute("bits", DQWeightBits(dt_weight)), extra_attributes);
-  int64_t effective_bs = GetEffectiveBlockSize(*dq_node, block_size_for_non_blockwise_, trans_b);
+  int64_t effective_bs = GetEffectiveBlockSize(runtime_state.graph, *dq_node, block_size_for_non_blockwise_, trans_b);
   utils::SetNodeAttribute(utils::MakeAttribute("block_size", effective_bs), extra_attributes);
 
   return extra_attributes;
@@ -869,7 +865,7 @@ Status DQMatMulToMatMulNBitsAction::ProcessNewNode(Graph& graph,
                       block_size);
   }
 
-  const int64_t effective_bs = GetEffectiveBlockSize(*dq_node, block_size_for_non_blockwise_, trans_b);
+  const int64_t effective_bs = GetEffectiveBlockSize(graph, *dq_node, block_size_for_non_blockwise_, trans_b);
   ORT_RETURN_IF_NOT(is_supported_block_size(effective_bs),
                     "Effective block_size must be a power-of-two in [",
                     kMatMulNBitsMinBlockSize, ", ", kMatMulNBitsMaxBlockSize,
@@ -877,9 +873,10 @@ Status DQMatMulToMatMulNBitsAction::ProcessNewNode(Graph& graph,
 
   TransposedQuantizedTensors transposed;
   if (trans_b) {
-    // Only omit an explicit all-zero signed zero-point on CPU EP, where omitted zero_point
-    // means symmetric midpoint 2^(bits-1). DirectML treats an omitted zero_point as 0, and
-    // unassigned nodes ("") may later be partitioned to DirectML (e.g., offline optimization).
+    // Only omit an explicit all-zero signed zero-point (or an omitted signed default zero-point)
+    // on CPU EP, where omitted zero_point means symmetric midpoint 2^(bits-1). DirectML treats an
+    // omitted zero_point as 0, and unassigned nodes ("") may later be partitioned to DirectML
+    // (e.g., offline optimization).
     const bool allow_omit_signed_zero_zp =
         selected_nodes.Target().GetExecutionProviderType() == kCpuExecutionProvider;
     ORT_RETURN_IF_ERROR(PackTransposedDQWeightsForMatMulNBits(
@@ -891,12 +888,10 @@ Status DQMatMulToMatMulNBitsAction::ProcessNewNode(Graph& graph,
   }
 
   // Cross-session sharing identity for the generated B weight; computed before it is moved.
-  const auto* weight_arg = dq_node->InputDefs()[0];
-  const auto* weight_shape = weight_arg->Shape();
-  ORT_RETURN_IF_NOT(weight_shape != nullptr && weight_shape->dim_size() >= 2,
+  int64_t K = 0;
+  int64_t N = 0;
+  ORT_RETURN_IF_NOT(TryGetDQWeightKN(graph, *dq_node, trans_b, K, N),
                     "Weight shape unavailable for DQ node ", dq_node->Name());
-  const int64_t K = weight_shape->dim(trans_b ? 1 : 0).dim_value();
-  const int64_t N = weight_shape->dim(trans_b ? 0 : 1).dim_value();
   const std::string share_id = ComputeMatMulNBitsSharingId(
       transposed.weight, transposed.scale, transposed.zero_point,
       N, K, effective_bs, bits, accuracy_level_);

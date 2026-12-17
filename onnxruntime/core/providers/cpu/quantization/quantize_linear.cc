@@ -543,21 +543,29 @@ struct DequantizeLinearApply<T, ScaleT, OutT, true, elements_per_byte> {
         }
       };
 
-      if (total_rows == 1) {
-        const auto zp = zero_point ? zero_point[0].GetElem(0) : static_cast<typename T::UnpackedType>(0);
-        const float sc = static_cast<float>(scale[0]);
+      if (total_rows == 1 || (total_rows < 4 && N >= 65536)) {
         constexpr size_t kBlockElems = 256;
         const size_t num_blocks = (N + kBlockElems - 1) / kBlockElems;
         const TensorOpCost unit_cost{static_cast<double>(kBlockElems / 2),
                                      static_cast<double>(kBlockElems * sizeof(float)),
                                      static_cast<double>(kBlockElems) * 2.0};
-        concurrency::ThreadPool::TryParallelFor(
-            thread_pool, static_cast<std::ptrdiff_t>(num_blocks), unit_cost,
-            [&](std::ptrdiff_t begin, std::ptrdiff_t end) {
-              const size_t elem_begin = static_cast<size_t>(begin) * kBlockElems;
-              const size_t elem_end = std::min(N, static_cast<size_t>(end) * kBlockElems);
-              dequant_4bit_span(elem_begin, elem_end - elem_begin, sc, zp, output + elem_begin);
-            });
+        for (size_t m = 0; m < M; ++m) {
+          for (size_t k = 0; k < K; ++k) {
+            const auto zp =
+                zero_point ? zero_point[k >> 1].GetElem(k & 1) : static_cast<typename T::UnpackedType>(0);
+            const float sc = static_cast<float>(scale[k]);
+            const size_t row_elem_offset = (m * K + k) * N;
+            float* row_out = output + row_elem_offset;
+            concurrency::ThreadPool::TryParallelFor(
+                thread_pool, static_cast<std::ptrdiff_t>(num_blocks), unit_cost,
+                [&](std::ptrdiff_t begin, std::ptrdiff_t end) {
+                  const size_t elem_begin = static_cast<size_t>(begin) * kBlockElems;
+                  const size_t elem_end = std::min(N, static_cast<size_t>(end) * kBlockElems);
+                  dequant_4bit_span(row_elem_offset + elem_begin, elem_end - elem_begin, sc, zp,
+                                    row_out + elem_begin);
+                });
+          }
+        }
       } else {
         const TensorOpCost unit_cost{static_cast<double>((N + 1) / 2),
                                      static_cast<double>(N * sizeof(float)),

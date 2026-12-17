@@ -4502,5 +4502,175 @@ TEST(DequantizeLinearOpTest, LargeSimdAndPerAxisU16S16AndInt4) {
   }
 }
 
+// Covers the 8/16-bit N == 1 contiguous-run branch (per-axis DQ with trailing dim 1),
+// the 3-D M > 1 mid-K TryParallelFor split (k = begin % K wrap), and the 4-bit intra-row split.
+TEST(DequantizeLinearOpTest, PerAxisN1ContiguousRunAnd3DMidKSplit) {
+  // 1. Per-axis N == 1 shape [4, 37, 1], axis=1 (uint16 with zero_point and int8 without zero_point)
+  {
+    constexpr int64_t M = 4, K = 37, N = 1;
+    std::vector<uint16_t> x(static_cast<size_t>(M * K * N));
+    std::vector<float> scales(static_cast<size_t>(K));
+    std::vector<uint16_t> zps(static_cast<size_t>(K));
+    std::vector<float> expected(static_cast<size_t>(M * K * N));
+    for (int64_t k = 0; k < K; ++k) {
+      scales[k] = 0.01f * static_cast<float>((k % 9) + 1);
+      zps[k] = static_cast<uint16_t>(1000 + k * 37);
+    }
+    for (int64_t m = 0; m < M; ++m) {
+      for (int64_t k = 0; k < K; ++k) {
+        const size_t idx = static_cast<size_t>(m * K + k);
+        x[idx] = static_cast<uint16_t>((idx * 613) & 0xFFFF);
+        expected[idx] = static_cast<float>(static_cast<int32_t>(x[idx]) - static_cast<int32_t>(zps[k])) * scales[k];
+      }
+    }
+    OpTester test("DequantizeLinear", 21);
+    test.AddAttribute<int64_t>("axis", 1);
+    test.AddInput<uint16_t>("x", {M, K, N}, x);
+    test.AddInput<float>("x_scale", {K}, scales);
+    test.AddInput<uint16_t>("x_zero_point", {K}, zps);
+    test.AddOutput<float>("y", {M, K, N}, expected);
+    test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider});
+  }
+  {
+    constexpr int64_t M = 4, K = 37, N = 1;
+    std::vector<int8_t> x(static_cast<size_t>(M * K * N));
+    std::vector<float> scales(static_cast<size_t>(K));
+    std::vector<float> expected(static_cast<size_t>(M * K * N));
+    for (int64_t k = 0; k < K; ++k) {
+      scales[k] = 0.05f * static_cast<float>((k % 7) + 1);
+    }
+    for (int64_t m = 0; m < M; ++m) {
+      for (int64_t k = 0; k < K; ++k) {
+        const size_t idx = static_cast<size_t>(m * K + k);
+        x[idx] = static_cast<int8_t>(((idx * 29) % 255) - 127);
+        expected[idx] = static_cast<float>(static_cast<int32_t>(x[idx])) * scales[k];
+      }
+    }
+    OpTester test("DequantizeLinear", 21);
+    test.AddAttribute<int64_t>("axis", 1);
+    test.AddInput<int8_t>("x", {M, K, N}, x);
+    test.AddInput<float>("x_scale", {K}, scales);
+    test.AddOutput<float>("y", {M, K, N}, expected);
+    test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider});
+  }
+
+  // 2. Large per-axis N == 1 shape [1024, 37, 1], axis=1 so TryParallelFor splits mid-K on the N == 1 path
+  {
+    constexpr int64_t M = 1024, K = 37, N = 1;
+    std::vector<uint16_t> x(static_cast<size_t>(M * K * N));
+    std::vector<float> scales(static_cast<size_t>(K));
+    std::vector<uint16_t> zps(static_cast<size_t>(K));
+    std::vector<float> expected(static_cast<size_t>(M * K * N));
+    for (int64_t k = 0; k < K; ++k) {
+      scales[k] = 0.005f * static_cast<float>((k % 11) + 1);
+      zps[k] = static_cast<uint16_t>(500 + k * 53);
+    }
+    for (int64_t m = 0; m < M; ++m) {
+      for (int64_t k = 0; k < K; ++k) {
+        const size_t idx = static_cast<size_t>(m * K + k);
+        x[idx] = static_cast<uint16_t>((idx * 251 + 17) & 0xFFFF);
+        expected[idx] = static_cast<float>(static_cast<int32_t>(x[idx]) - static_cast<int32_t>(zps[k])) * scales[k];
+      }
+    }
+    OpTester test("DequantizeLinear", 21);
+    test.AddAttribute<int64_t>("axis", 1);
+    test.AddInput<uint16_t>("x", {M, K, N}, x);
+    test.AddInput<float>("x_scale", {K}, scales);
+    test.AddInput<uint16_t>("x_zero_point", {K}, zps);
+    test.AddOutput<float>("y", {M, K, N}, expected);
+    test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider});
+  }
+
+  // 3. 3-D [3, K, N] large enough that TryParallelFor splits mid-K (uint16 and Int4x2 with odd N)
+  {
+    constexpr int64_t M = 3, K = 64, N = 1024;
+    const size_t total = static_cast<size_t>(M * K * N);
+    std::vector<uint16_t> x(total);
+    std::vector<float> scales(static_cast<size_t>(K));
+    std::vector<uint16_t> zps(static_cast<size_t>(K));
+    std::vector<float> expected(total);
+    for (int64_t k = 0; k < K; ++k) {
+      scales[k] = 0.01f * static_cast<float>((k % 13) + 1);
+      zps[k] = static_cast<uint16_t>(30000 + k * 41);
+    }
+    for (int64_t m = 0; m < M; ++m) {
+      for (int64_t k = 0; k < K; ++k) {
+        for (int64_t n = 0; n < N; ++n) {
+          const size_t idx = static_cast<size_t>((m * K + k) * N + n);
+          x[idx] = static_cast<uint16_t>((idx * 131 + 7) & 0xFFFF);
+          expected[idx] =
+              static_cast<float>(static_cast<int32_t>(x[idx]) - static_cast<int32_t>(zps[k])) * scales[k];
+        }
+      }
+    }
+    OpTester test("DequantizeLinear", 21);
+    test.AddAttribute<int64_t>("axis", 1);
+    test.AddInput<uint16_t>("x", {M, K, N}, x);
+    test.AddInput<float>("x_scale", {K}, scales);
+    test.AddInput<uint16_t>("x_zero_point", {K}, zps);
+    test.AddOutput<float>("y", {M, K, N}, expected);
+    test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider});
+  }
+  {
+    constexpr int64_t M = 3, K = 64, N = 1025;
+    const size_t total = static_cast<size_t>(M * K * N);
+    std::vector<Int4x2> x(Int4x2::CalcNumInt4Pairs(total), Int4x2(0, 0));
+    std::vector<float> scales(static_cast<size_t>(K));
+    std::vector<Int4x2> zps(Int4x2::CalcNumInt4Pairs(K), Int4x2(0, 0));
+    std::vector<float> expected(total);
+    for (int64_t k = 0; k < K; ++k) {
+      scales[k] = 0.05f * static_cast<float>((k % 7) + 1);
+      const int8_t zp_v = static_cast<int8_t>((k % 5) - 2);
+      zps[k >> 1].SetElem(k & 1, zp_v);
+    }
+    for (int64_t m = 0; m < M; ++m) {
+      for (int64_t k = 0; k < K; ++k) {
+        const int8_t zp_v = zps[k >> 1].GetElem(k & 1);
+        for (int64_t n = 0; n < N; ++n) {
+          const size_t idx = static_cast<size_t>((m * K + k) * N + n);
+          const int8_t v = static_cast<int8_t>(((idx * 7 + m) % 16) - 8);
+          x[idx >> 1].SetElem(idx & 1, v);
+          expected[idx] = static_cast<float>(static_cast<int32_t>(v) - static_cast<int32_t>(zp_v)) * scales[k];
+        }
+      }
+    }
+    OpTester test("DequantizeLinear", 21);
+    test.AddAttribute<int64_t>("axis", 1);
+    test.AddInput<Int4x2>("x", {M, K, N}, x);
+    test.AddInput<float>("x_scale", {K}, scales);
+    test.AddInput<Int4x2>("x_zero_point", {K}, zps);
+    test.AddOutput<float>("y", {M, K, N}, expected);
+    test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider});
+  }
+
+  // 4. 4-bit intra-row parallel split (total_rows < 4 && N >= 65536) with odd row width
+  {
+    constexpr int64_t K = 2, N = 65537;
+    const size_t total = static_cast<size_t>(K * N);
+    std::vector<Int4x2> x(Int4x2::CalcNumInt4Pairs(total), Int4x2(0, 0));
+    std::vector<float> scales{0.125f, 0.25f};
+    std::vector<Int4x2> zps(Int4x2::CalcNumInt4Pairs(K), Int4x2(0, 0));
+    zps[0].SetElem(0, -1);
+    zps[0].SetElem(1, 2);
+    std::vector<float> expected(total);
+    for (int64_t k = 0; k < K; ++k) {
+      const int8_t zp_v = zps[k >> 1].GetElem(k & 1);
+      for (int64_t n = 0; n < N; ++n) {
+        const size_t idx = static_cast<size_t>(k * N + n);
+        const int8_t v = static_cast<int8_t>(((idx * 5 + 3) % 16) - 8);
+        x[idx >> 1].SetElem(idx & 1, v);
+        expected[idx] = static_cast<float>(static_cast<int32_t>(v) - static_cast<int32_t>(zp_v)) * scales[k];
+      }
+    }
+    OpTester test("DequantizeLinear", 21);
+    test.AddAttribute<int64_t>("axis", 0);
+    test.AddInput<Int4x2>("x", {K, N}, x);
+    test.AddInput<float>("x_scale", {K}, scales);
+    test.AddInput<Int4x2>("x_zero_point", {K}, zps);
+    test.AddOutput<float>("y", {K, N}, expected);
+    test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider});
+  }
+}
+
 }  // namespace test
 }  // namespace onnxruntime

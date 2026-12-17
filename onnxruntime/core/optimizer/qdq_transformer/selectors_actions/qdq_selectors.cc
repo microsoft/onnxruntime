@@ -880,29 +880,6 @@ static bool IsSignedNBitsIntType(int32_t data_type) {
          data_type == ONNX_NAMESPACE::TensorProto_DataType::TensorProto_DataType_INT8;
 }
 
-static int64_t ComputeSelectorEffectiveBlockSize(int64_t session_block_size, int64_t K) {
-  if (session_block_size > 0) {
-    return session_block_size;
-  }
-  if (session_block_size == -1) {
-    int64_t best_bs = kMatMulNBitsMinBlockSize;
-    int64_t best_padding = (((K + (kMatMulNBitsMinBlockSize - 1)) / kMatMulNBitsMinBlockSize) *
-                            kMatMulNBitsMinBlockSize) -
-                           K;
-    for (int64_t bs = kMatMulNBitsMinBlockSize * 2;
-         bs <= std::min(K, kMatMulNBitsMaxBlockSize);
-         bs *= 2) {
-      int64_t padding = (((K + bs - 1) / bs) * bs) - K;
-      if (padding <= best_padding) {
-        best_padding = padding;
-        best_bs = bs;
-      }
-    }
-    return best_bs;
-  }
-  return 32;
-}
-
 // Validate that a DQ node has the correct structure for MatMulNBits fusion.
 // Supports three quantization granularities:
 // - Blockwise:
@@ -1048,7 +1025,7 @@ static bool ValidateDQForMatMulNBits(const Graph& graph, const Node& dq_node, co
       return false;
     }
 
-    effective_block_size = ComputeSelectorEffectiveBlockSize(block_size_for_non_blockwise, K);
+    effective_block_size = ComputeMatMulNBitsEffectiveBlockSize(block_size_for_non_blockwise, K);
     if (!IsValidMatMulNBitsBlockSize(effective_block_size)) {
       return false;
     }
