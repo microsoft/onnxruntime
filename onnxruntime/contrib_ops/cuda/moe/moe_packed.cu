@@ -32,6 +32,16 @@ namespace onnxruntime {
 namespace contrib {
 namespace cuda {
 
+bool MoEPackedCptcPrefillPipeEnabled() {
+  static const bool enabled = ParseEnvironmentVariableWithDefault<int>("ORT_MOE_CPTC_PREFILL_PIPE", 1) != 0;
+  return enabled;
+}
+
+bool MoEPackedExl3PrefillPipeEnabled() {
+  static const bool enabled = ParseEnvironmentVariableWithDefault<int>("ORT_MOE_EXL3_PREFILL_PIPE", 1) != 0;
+  return enabled;
+}
+
 namespace {
 
 __device__ __forceinline__ uint32_t FullScoreRank(float value) {
