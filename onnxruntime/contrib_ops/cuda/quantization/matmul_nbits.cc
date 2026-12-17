@@ -1516,7 +1516,8 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
                   w_i8, CUDA_R_8I, k, a_i8, CUDA_R_8I, k, &i0,
                   c_i32, CUDA_R_32I, n, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
               ORT_ENFORCE(onnxruntime::llm::kernels::fpA_intB_gemv::dequantize_int32_gemm_output(
-                  cuda_kernel_type, c_i32, a_scales, w_scales, out_chunk, cur_m, n, stream));
+                  cuda_kernel_type, c_i32, a_scales, w_scales, a_chunk, fpA_intB_weight,
+                  fpA_intB_scale_buffer_.get(), out_chunk, cur_m, n, k, static_cast<int>(block_size_), stream));
             }
             return CUDA_CALL(cudaGetLastError());
           }

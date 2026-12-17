@@ -1843,12 +1843,21 @@ __global__ void MergeDynamicSparseAttentionKernel(const float* partial_max,
                                                   int query_block_count,
                                                   int split_count,
                                                   int head_size,
-                                                  const T* output_gate = nullptr) {
+                                                  const T* output_gate,
+                                                  const int64_t* active_rows = nullptr,
+                                                  int num_heads = 1) {
   const int query_block = static_cast<int>(blockIdx.x);
   if (query_block >= query_block_count) {
     return;
   }
   const int h = static_cast<int>(threadIdx.x);
+  if (active_rows != nullptr &&
+      query_block / num_heads >= dsa_prefill::ActiveRows(active_rows, query_block_count / num_heads)) {
+    if (h < head_size) {
+      output[static_cast<int64_t>(query_block) * head_size + h] = FromFloat<T>(0.0f);
+    }
+    return;
+  }
   const int partial_start = query_block * split_count;
 
   extern __shared__ float reduction[];
@@ -1924,7 +1933,7 @@ __global__ void MergeGroupedDecodeDynamicSparseAttentionKernel(const float* part
 
   const int h = static_cast<int>(threadIdx.x);
   const int lane = h & 31;
-  if (plan.enabled) {
+  if (active_rows != nullptr || plan.enabled) {
     const int active = dsa_prefill::ActiveRows(active_rows, query_block_count / num_heads);
     if (query_block / num_heads >= active) {
       // A row past the active count is never accepted; it gets a zero output instead of a stale one.
@@ -1933,7 +1942,9 @@ __global__ void MergeGroupedDecodeDynamicSparseAttentionKernel(const float* part
       }
       return;
     }
-    split_count = plan.splits[active];
+    if (plan.enabled) {
+      split_count = plan.splits[active];
+    }
   }
   const int partial_start = query_block * split_count;
   __shared__ float max_logit;
@@ -3694,7 +3705,7 @@ Status LaunchDynamicSparseAttention(
             <<<static_cast<int>(query_blocks), threads, 0, stream>>>(
                 partial_max, partial_sum, partial_output, data.output,
                 static_cast<int>(query_blocks), split_count, parameters.head_size,
-                nullptr, dsa_prefill::DecodeSplitPlan{}, 1, data.output_gate);
+                data.active_rows, dsa_prefill::DecodeSplitPlan{}, parameters.num_heads, data.output_gate);
       };
       if (shared_scales) {
         merge(std::true_type{});
@@ -3705,7 +3716,8 @@ Status LaunchDynamicSparseAttention(
       const size_t merge_shared_bytes = static_cast<size_t>(threads) * sizeof(float);
       MergeDynamicSparseAttentionKernel<<<static_cast<int>(query_blocks), threads, merge_shared_bytes, stream>>>(
           partial_max, partial_sum, partial_output, data.output,
-          static_cast<int>(query_blocks), split_count, parameters.head_size, data.output_gate);
+          static_cast<int>(query_blocks), split_count, parameters.head_size,
+          data.output_gate, data.active_rows, parameters.num_heads);
     }
   } else if (use_prefill_kernel) {
     if constexpr (std::is_same_v<T, __nv_bfloat16>) {

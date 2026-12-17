@@ -640,12 +640,12 @@ __global__ void __launch_bounds__((kDV / 8 + 1) * 32) GatedDeltaNetReg16ScanKern
                                          (hist_acc[j] != 0.0f && fabsf(h_scaled) < 0x1p-126f))));
       r[j] = values[j] - unpack(p_scaled);
       hist_acc[j] = unpack(h_scaled);
-      needs_wide |= !isfinite(r[j]);
+      needs_wide |= !isfinite(r[j]) || !isfinite(hist_acc[j]);
     }
 
     float d[4] = {};
     if (__any_sync(0xffffffffu, needs_wide)) {
-      // Keep K*S and the residual wide until the beta-weighted solve has brought them back into range.
+      // Restore Q*S in wide arithmetic, and keep the residual wide through the beta-weighted solve.
       double q_sum[4] = {};
       double k_sum[4] = {};
 #pragma unroll

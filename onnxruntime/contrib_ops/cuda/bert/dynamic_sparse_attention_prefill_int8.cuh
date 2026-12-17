@@ -383,7 +383,7 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionInt8TcKerne
   const int row = blockIdx.x;
   if constexpr (kSplitK) {
     if (row >= ActiveRows(active_rows, static_cast<int>(gridDim.x))) {
-      // The merge reads every row, so an inactive row publishes empty partials and merges to a zero output.
+      // Publish empty partials without reading inactive inputs.
       const int group = num_heads / kv_num_heads;
       if (tid < group) {
         const int partial_block =

@@ -12,6 +12,7 @@
 // and passes a tolerance-based comparison on some shapes.
 #if !defined(ORT_MINIMAL_BUILD) && defined(USE_CUDA)
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <limits>
@@ -203,29 +204,48 @@ std::string BuildInt8MatMulNBitsModel(int64_t n, int64_t k, const std::vector<ui
 }  // namespace
 
 #if USE_FPA_INTB_GEMM
-TEST(MatMulNBitsFpAIntBLayout, W8A8PreservesActivationNaNs) {
+TEST(MatMulNBitsFpAIntBLayout, W8A8PreservesNonFiniteProjection) {
   if (GetCudaArchitecture() != 1200) GTEST_SKIP() << "W8A8 prefill requires SM 12.0";
   auto ep = DefaultCudaExecutionProvider();
   if (!ep) GTEST_SKIP() << "CUDA EP is unavailable";
 
   constexpr int64_t kRows = 512;
   constexpr int64_t kBlockSize = 32;
+  constexpr int64_t kGroups = kK / kBlockSize;
   const MLFloat16 zero(0.0f);
   const MLFloat16 nan(std::numeric_limits<float>::quiet_NaN());
+  const MLFloat16 inf(std::numeric_limits<float>::infinity());
   std::vector<MLFloat16> a(kRows * kK, zero);
   std::fill_n(a.begin(), kK, nan);
   a[kK] = nan;
-  // The first weight of each column is zero. W8A8 rounds the unit activation to zero because
-  // of the other large activation, whereas a floating-point fallback returns eight.
+  // The large activation has zero weight in ordinary columns; the unit activations are rounded away by W8A8.
+  std::fill_n(a.begin() + 2 * kK, kBlockSize, MLFloat16(1.0f));
   a[2 * kK] = MLFloat16(1024.0f);
-  a[2 * kK + 1] = MLFloat16(1.0f);
+  a[3 * kK] = a[3 * kK + 1] = inf;
+  a[4 * kK + 1] = inf;
   std::vector<uint8_t> b(kN * kK, 136);
   for (int64_t i = 0; i < kN; ++i) {
     b[i * kK] = 128;
   }
-  std::vector<MLFloat16> scales(kN * kK / kBlockSize, MLFloat16(1.0f));
+  // Column 1 gives the two infinite activations opposite signs; columns 4 and 5 have infinite weights.
+  b[kK] = b[4 * kK] = b[5 * kK] = 136;
+  b[kK + 1] = 120;
+  std::vector<MLFloat16> scales(kN * kGroups, MLFloat16(1.0f));
+  std::fill_n(scales.begin() + 2 * kGroups, kGroups, nan);
+  scales[3 * kGroups + 2] = nan;
+  scales[4 * kGroups] = inf;
+  scales[5 * kGroups] = MLFloat16(16384.0f);
   std::vector<MLFloat16> expected(kRows * kN, zero);
   std::fill_n(expected.begin(), 2 * kN, nan);
+  for (int64_t row = 2; row < kRows; ++row) {
+    std::fill_n(expected.begin() + row * kN + 2, 4, nan);
+  }
+  expected[2 * kN + 1] = MLFloat16(8192.0f);
+  expected[2 * kN + 4] = expected[2 * kN + 5] = inf;
+  std::fill_n(expected.begin() + 3 * kN, kN, nan);
+  std::fill_n(expected.begin() + 4 * kN, kN, inf);
+  expected[4 * kN + 1] = MLFloat16(-std::numeric_limits<float>::infinity());
+  std::fill_n(expected.begin() + 4 * kN + 2, 4, nan);
 
   OpTester test("MatMulNBits", 1, kMSDomain);
   test.AddAttribute<int64_t>("K", kK);

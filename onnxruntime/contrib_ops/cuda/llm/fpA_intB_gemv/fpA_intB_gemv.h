@@ -280,7 +280,8 @@ bool dequantize_int8_interleaved_to_row_int8(KernelType type, const void* weight
 bool quantize_rows_to_int8(KernelType type, const void* a, int8_t* a_i8, float* a_scales, int m, int k,
                            cudaStream_t stream);
 bool dequantize_int32_gemm_output(KernelType type, const int32_t* c_i32, const float* a_scales,
-                                  const float* w_scales, void* out, int m, int n, cudaStream_t stream);
+                                  const float* w_scales, const void* a, const void* weight, const void* scales,
+                                  void* out, int m, int n, int k, int group_size, cudaStream_t stream);
 
 }  // namespace fpA_intB_gemv
 }  // namespace kernels
