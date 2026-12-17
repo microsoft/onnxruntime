@@ -189,6 +189,7 @@ struct GroupQueryAttentionData {
   bool use_flash_attention = false;
   bool use_memory_efficient_attention = false;
   bool use_flash_attention_fast_decode = false;
+  bool use_grouped_flash_decode = false;
   bool use_xqa = false;
   // cuDNN SDPA (cudnn_frontend) path: preferred on SM>=90 for non-quantized FP16/BF16 GQA.
   bool use_cudnn_sdpa = false;

@@ -512,13 +512,15 @@ Status mha_fwd_kvcache(const cudaDeviceProp& dprops,
   // lets one CTA share each K/V tile load across all G query heads with zero transpose.
   // All G rows share the same query token position, so causal/local masking must be disabled.
   const int ngroups = (num_heads_k > 0) ? (num_heads / num_heads_k) : 1;
-  const bool use_grouped_decode =
-      enable_seqlenq_ngroups_swapped &&
+  const bool can_use_grouped_decode =
       CanUseGQAGroupedFlashDecode(seqlen_q, num_heads, num_heads_k,
                                   local_window_size < 0 ? int64_t{-1} : static_cast<int64_t>(local_window_size) + 1,
                                   seqused_q != nullptr, head_sink != nullptr) &&
       cache_batch_idx == nullptr &&
       !paged_KV;
+  ORT_RETURN_IF(enable_seqlenq_ngroups_swapped && !can_use_grouped_decode,
+                "Grouped FlashAttention decode was requested for an unsupported configuration.");
+  const bool use_grouped_decode = enable_seqlenq_ngroups_swapped;
 
   // In kv-cache case, seqlen_k_max as kv sequence length.
   // Build physical strides first; if use_grouped_decode, override Q/O view dimensions below.
@@ -627,6 +629,9 @@ Status mha_fwd_kvcache(const cudaDeviceProp& dprops,
   }
 
   if (use_grouped_decode) {
+    ORT_RETURN_IF_NOT(
+        params.q_head_stride == head_size && params.o_head_stride == head_size,
+        "Grouped FlashAttention decode requires contiguous Q and O head strides equal to head_size.");
     params.seqlenq_ngroups_swapped = true;
     params.h = num_heads_k;
     params.h_h_k_ratio = 1;

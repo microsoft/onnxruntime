@@ -42,7 +42,6 @@ limitations under the License.
 #include "contrib_ops/cuda/bert/flash_attention/flash_api.h"
 #include "contrib_ops/cuda/bert/unfused_attention.h"
 #include "contrib_ops/cuda/bert/group_query_attention_impl.h"
-#include "contrib_ops/cuda/bert/group_query_attention_workspace.h"
 #include "contrib_ops/cpu/bert/attention_common.h"
 #include "contrib_ops/cuda/bert/group_query_attention_qkv.cuh"
 #include "contrib_ops/cuda/bert/group_query_attention_qdq.cuh"
@@ -1208,9 +1207,6 @@ Status FlashDecoding(
               key, value, present_key, present_value, seqlens_k, static_cast<int>(parameters.is_packed_qkv));
 
   const int local_window_size = parameters.local_window_size > 0 ? parameters.local_window_size - 1 : -1;
-  const bool enable_grouped_decode = CanUseGQAGroupedFlashDecode(
-      sequence_length, num_heads, kv_num_heads,
-      parameters.local_window_size, data.has_query_seqlens, head_sink != nullptr);
 
   ORT_RETURN_IF_ERROR(onnxruntime::flash::mha_fwd_kvcache(
       device_prop, stream, query, present_key, present_value, key, value, data.output,
@@ -1221,7 +1217,7 @@ Status FlashDecoding(
       scale, parameters.softcap, is_causal, is_bf16, parameters.use_smooth_softmax, past_bsnh, parameters.num_splits,
       reinterpret_cast<void*>(data.softmax_lse_accum), reinterpret_cast<void*>(data.out_accum),
       local_window_size, parameters.rotary_interleaved, parameters.is_packed_qkv,
-      0, 1, /*seqused_q=*/nullptr, enable_grouped_decode));
+      0, 1, /*seqused_q=*/nullptr, data.use_grouped_flash_decode));
 
   return Status::OK();
 }
@@ -1279,9 +1275,6 @@ Status FlashAttention(
   constexpr bool is_packed_qkv_for_flash = false;
 
   const int local_window_size = parameters.local_window_size > 0 ? parameters.local_window_size - 1 : -1;
-  const bool enable_grouped_decode = CanUseGQAGroupedFlashDecode(
-      sequence_length, num_heads, kv_num_heads,
-      parameters.local_window_size, data.has_query_seqlens, head_sink != nullptr);
 
   ORT_RETURN_IF_ERROR(onnxruntime::flash::mha_fwd_kvcache(
       device_prop, stream, query, present_key, present_value,
@@ -1296,7 +1289,7 @@ Status FlashAttention(
       reinterpret_cast<void*>(data.softmax_lse_accum),
       reinterpret_cast<void*>(data.out_accum), local_window_size,
       parameters.rotary_interleaved, is_packed_qkv_for_flash, 0, 1, data.query_seqlens,
-      enable_grouped_decode));
+      data.use_grouped_flash_decode));
 
   DUMP_TENSOR("Total Seq Lens", data.total_seq_lens, batch_size, 1);
   DUMP_TENSOR("Past Seq Lens", data.past_seq_lens, batch_size, 1);
@@ -1400,10 +1393,6 @@ Status DequantizeFlashAttentionFallback(
   void* seqlens_k_ptr = const_cast<void*>(reinterpret_cast<const void*>(dequant_seq_lens));
   int local_window_size = parameters.local_window_size > 0 ? parameters.local_window_size - 1 : -1;
 
-  const bool enable_grouped_decode = CanUseGQAGroupedFlashDecode(
-      parameters.sequence_length, parameters.num_heads, parameters.kv_num_heads,
-      parameters.local_window_size, data.has_query_seqlens, data.head_sink != nullptr);
-
   ORT_RETURN_IF_ERROR(onnxruntime::flash::mha_fwd_kvcache(
       device_prop, stream, q_rot, k_dequant, v_dequant, nullptr /*new K*/, nullptr /*new V*/, data.output,
       reinterpret_cast<void*>(data.softmax_lse), seqlens_k_ptr, nullptr /*cos_cache*/, nullptr /*sin_cache*/,
@@ -1413,7 +1402,7 @@ Status DequantizeFlashAttentionFallback(
       scale, parameters.softcap, is_causal, is_bf16, parameters.use_smooth_softmax, is_bsnh, parameters.num_splits,
       reinterpret_cast<void*>(data.softmax_lse_accum), reinterpret_cast<void*>(data.out_accum),
       local_window_size, parameters.rotary_interleaved, false,
-      0, 1, data.query_seqlens, enable_grouped_decode));
+      0, 1, data.query_seqlens, data.use_grouped_flash_decode));
 
   return Status::OK();
 }

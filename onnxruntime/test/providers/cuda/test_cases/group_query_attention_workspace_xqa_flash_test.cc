@@ -435,7 +435,7 @@ TEST(GroupQueryAttentionFlashWorkspaceTest, HandCalculatedOneAndMultipleSplitRec
   EXPECT_EQ(result.recipe.total_backend_bytes, 8704U);
   EXPECT_TRUE(ValidateGQAFlashWorkspaceRecipe(result.recipe).IsOK());
   // Non-fast_decode grouped decode (e.g. non-packed/non-shared-buffer single-token decode) uses
-  // kv_num_heads in the split heuristic whenever CanUseGQAGroupedFlashDecode is true; fast_decode
+  // kv_num_heads in the split heuristic whenever UsesGQAGroupedFlashDecode is true; fast_decode
   // preserves kv_num_heads even with head_sink/local_window so long-window split occupancy stays high.
   {
     auto p = FlashProblem();
@@ -448,13 +448,7 @@ TEST(GroupQueryAttentionFlashWorkspaceTest, HandCalculatedOneAndMultipleSplitRec
     c.fast_decode = false;
 
     auto expect_agreement = [&](const GQAWorkspaceProblem& prob, const GQAFlashConfig& cfg, bool expected_grouped) {
-      const bool helper_grouped =
-          !(prob.is_first_prompt &&
-            (prob.k_quantization != GQAKvQuantizationType::None ||
-             prob.v_quantization != GQAKvQuantizationType::None)) &&
-          onnxruntime::contrib::cuda::CanUseGQAGroupedFlashDecode(
-              prob.sequence_length, prob.num_heads, prob.kv_num_heads,
-              cfg.local_window_size, prob.has_query_seqlens, cfg.has_head_sink);
+      const bool helper_grouped = onnxruntime::contrib::cuda::UsesGQAGroupedFlashDecode(prob, cfg);
       EXPECT_EQ(helper_grouped, expected_grouped);
       auto res = GetGQAFlashWorkspaceRecipe(prob, cfg);
       ASSERT_TRUE(res.status.IsOK()) << res.status.message;

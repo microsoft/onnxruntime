@@ -303,6 +303,22 @@ struct GQAFlashConfig {
   bool has_head_sink = false;
 };
 
+// Shared grouped-decode predicate for Flash workspace planning, runtime dispatch, debug logging,
+// and tests. Quantized first prompts take FlashAttentionAndQuantizeKV (mha_fwd, not mha_fwd_kvcache).
+constexpr bool UsesGQAGroupedFlashDecode(const GQAWorkspaceProblem& problem,
+                                         const GQAFlashConfig& config) noexcept {
+  const bool is_quantized =
+      problem.k_quantization != GQAKvQuantizationType::None ||
+      problem.v_quantization != GQAKvQuantizationType::None;
+  return !(problem.is_first_prompt && is_quantized) &&
+         CanUseGQAGroupedFlashDecode(problem.sequence_length,
+                                     problem.num_heads,
+                                     problem.kv_num_heads,
+                                     config.local_window_size,
+                                     problem.has_query_seqlens,
+                                     config.has_head_sink);
+}
+
 // Flash owns up to three separate runtime allocations. Their offsets describe a
 // 256-byte-aligned concrete root; byte counts remain the exact allocation requests.
 struct GQAFlashWorkspaceRecipe {
