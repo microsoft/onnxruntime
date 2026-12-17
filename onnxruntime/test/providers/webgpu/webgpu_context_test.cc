@@ -2890,7 +2890,8 @@ void RunD3D12AcceleratedExternalInitializerSessionTest(
     const char* mode,
     bool fail_late_registration = false,
     bool use_file_sources = false,
-    size_t element_count = 15) {
+    size_t element_count = 15,
+    bool enable_uma = false) {
   TemporaryDirectory temp_dir{
       ORT_TSTR("webgpu_d3d12_accelerated_session_test")};
   const auto model_path =
@@ -2978,14 +2979,18 @@ void RunD3D12AcceleratedExternalInitializerSessionTest(
     ASSERT_STATUS_OK(
         Env::Default().CreateRandomAccessFileFromHandle(handle.get(), source_file));
     handle.reset();
+    ASSERT_TRUE(std::filesystem::remove(data_path));
     auto sources = std::make_shared<
         InlinedHashMap<PathString, std::shared_ptr<RandomAccessFile>>>();
     sources->emplace(ORT_TSTR("weights.bin"), std::shared_ptr<RandomAccessFile>{std::move(source_file)});
     session_options.external_initializer_file_sources = std::move(sources);
   }
   InferenceSession session{session_options, GetEnvironment()};
-  auto provider = WebGpuProviderFactoryCreator::Create(
-                      WeightLoadAccelerationOptions(mode))
+  auto provider_options = WeightLoadAccelerationOptions(mode);
+  if (enable_uma) {
+    ASSERT_STATUS_OK(provider_options.AddConfigEntry(kEnableFeatures, "weightLoadUma"));
+  }
+  auto provider = WebGpuProviderFactoryCreator::Create(provider_options)
                       ->CreateProvider();
   ASSERT_NE(provider, nullptr);
   if (fail_late_registration) {
@@ -3119,10 +3124,13 @@ TEST(WebGpuContextTest, D3D12AcceleratedLoadsExternalInitializerThroughSession) 
   }
   RunD3D12AcceleratedExternalInitializerSessionTest(
       kWeightLoadAcceleration_Required);
-  RunD3D12AcceleratedExternalInitializerSessionTest(
-      kWeightLoadAcceleration_Required, false, true, 15);
-  RunD3D12AcceleratedExternalInitializerSessionTest(
-      kWeightLoadAcceleration_Required, false, true, 64);
+  for (bool enable_uma : {false, true}) {
+    SCOPED_TRACE(enable_uma);
+    RunD3D12AcceleratedExternalInitializerSessionTest(
+        kWeightLoadAcceleration_Required, false, true, 15, enable_uma);
+    RunD3D12AcceleratedExternalInitializerSessionTest(
+        kWeightLoadAcceleration_Required, false, true, 64, enable_uma);
+  }
 }
 
 TEST(WebGpuContextTest, D3D12AcceleratedRegisteredHandleSupportsNonAsciiLogicalNameAndPreferredFallback) {
