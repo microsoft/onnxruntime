@@ -3,6 +3,7 @@
 
 #include "contrib_ops/cuda/math/router_gate_up_proj_impl.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <mutex>
@@ -301,12 +302,13 @@ Status LaunchRouterGateUpProjGeneric(cublasHandle_t cublas, cudaStream_t stream,
 namespace {
 
 constexpr int kShexpPackChunks = 8;
+constexpr int64_t kShexpPrefillChunkRows = 2048;
 
 inline size_t Align256Size(size_t v) { return (v + 255u) & ~size_t{255u}; }
 
 template <typename V>
 __global__ void __launch_bounds__(256)
-    QuantizeRouterXRowsInt8Kernel(const V* __restrict__ x, int8_t* __restrict__ x_i8, float* __restrict__ x_sc,
+    QuantizeRouterXRowsInt8Kernel(const V* __restrict__ x, int8_t* __restrict__ x_i8, float* __restrict__ x_amax,
                                   int64_t rows, int k) {
   const int64_t row = static_cast<int64_t>(blockIdx.x);
   if (row >= rows) return;
@@ -339,31 +341,32 @@ __global__ void __launch_bounds__(256)
 #pragma unroll
   for (int w = 0; w < 8; ++w) row_max = fmaxf(row_max, sm[w]);
   const float inv = !row_nonfinite && row_max > 0.0f ? 127.0f / row_max : 0.0f;
-  const bool use_exact = row_nonfinite || !isfinite(inv);
-  // An infinite scale tells the epilogue to use the original activation row and group scales.
-  if (tid == 0) x_sc[row] = use_exact ? INFINITY : row_max * (1.0f / 127.0f);
+  // Keep the maximum unscaled so a tiny finite row does not lose its scale.
+  if (tid == 0) x_amax[row] = row_nonfinite ? INFINITY : row_max;
 
   uint2* out_row = reinterpret_cast<uint2*>(x_i8 + row * k);
-  if (use_exact) {
+  if (row_nonfinite) {
     for (int v = tid; v < vec_k; v += 256) out_row[v] = make_uint2(0, 0);
     return;
   }
 
-  auto q_byte = [](float val) -> uint8_t {
-    const int qi = __float2int_rn(val);
+  const bool inv_overflows = !isfinite(inv);
+  auto q_byte = [&](V x_val) -> uint8_t {
+    const float val = ToFloat(x_val);
+    const int qi = __float2int_rn(inv_overflows ? __fdiv_rn(val, row_max) * 127.0f : val * inv);
     return static_cast<uint8_t>(static_cast<int8_t>(qi > 127 ? 127 : (qi < -127 ? -127 : qi)));
   };
   for (int v = tid; v < vec_k; v += 256) {
     const uint4 raw = __ldg(x_row + v);
     const V* vals = reinterpret_cast<const V*>(&raw);
-    const uint32_t p0 = static_cast<uint32_t>(q_byte(ToFloat(vals[0]) * inv)) |
-                        (static_cast<uint32_t>(q_byte(ToFloat(vals[1]) * inv)) << 8) |
-                        (static_cast<uint32_t>(q_byte(ToFloat(vals[2]) * inv)) << 16) |
-                        (static_cast<uint32_t>(q_byte(ToFloat(vals[3]) * inv)) << 24);
-    const uint32_t p1 = static_cast<uint32_t>(q_byte(ToFloat(vals[4]) * inv)) |
-                        (static_cast<uint32_t>(q_byte(ToFloat(vals[5]) * inv)) << 8) |
-                        (static_cast<uint32_t>(q_byte(ToFloat(vals[6]) * inv)) << 16) |
-                        (static_cast<uint32_t>(q_byte(ToFloat(vals[7]) * inv)) << 24);
+    const uint32_t p0 = static_cast<uint32_t>(q_byte(vals[0])) |
+                        (static_cast<uint32_t>(q_byte(vals[1])) << 8) |
+                        (static_cast<uint32_t>(q_byte(vals[2])) << 16) |
+                        (static_cast<uint32_t>(q_byte(vals[3])) << 24);
+    const uint32_t p1 = static_cast<uint32_t>(q_byte(vals[4])) |
+                        (static_cast<uint32_t>(q_byte(vals[5])) << 8) |
+                        (static_cast<uint32_t>(q_byte(vals[6])) << 16) |
+                        (static_cast<uint32_t>(q_byte(vals[7])) << 24);
     out_row[v] = make_uint2(p0, p1);
   }
 }
@@ -487,7 +490,7 @@ __device__ __noinline__ V ProjectExceptionalShexp(const V* x, const int8_t* w,
 
 template <typename V>
 __global__ void __launch_bounds__(256)
-    DequantShexpSwiGluVec4Kernel(const int32_t* __restrict__ c_i32, const float* __restrict__ x_sc,
+    DequantShexpSwiGluVec4Kernel(const int32_t* __restrict__ c_i32, const float* __restrict__ x_amax,
                                  const float* __restrict__ w_sc, V* __restrict__ act_out,
                                  const V* __restrict__ x, const int8_t* __restrict__ w,
                                  const __half* __restrict__ scales, int64_t rows, int k, int inter,
@@ -499,10 +502,10 @@ __global__ void __launch_bounds__(256)
   if (idx >= total) return;
   const int64_t row = idx / inter4;
   const int col4 = static_cast<int>(idx - row * inter4);
-  const float sx = __ldg(&x_sc[row]);
+  const float amax = __ldg(&x_amax[row]);
   uint2 packed;
   V* out4 = reinterpret_cast<V*>(&packed);
-  if (!isfinite(sx)) {
+  if (!isfinite(amax)) {
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       out4[i] = ProjectExceptionalShexp(x + row * k, w, scales, k, inter, col4 * 4 + i, limit, alpha, beta);
@@ -517,8 +520,8 @@ __global__ void __launch_bounds__(256)
 
   auto apply_one = [&](int32_t gi, float sgi, int32_t ui, float sui) -> V {
     V gv, uv, ov;
-    FromFloat((static_cast<float>(gi) * sgi) * sx, gv);
-    FromFloat((static_cast<float>(ui) * sui) * sx, uv);
+    FromFloat((static_cast<float>(gi) * (1.0f / 127.0f) * sgi) * amax, gv);
+    FromFloat((static_cast<float>(ui) * (1.0f / 127.0f) * sui) * amax, uv);
     FromFloat(SwiGluActivation(ToFloat(gv), ToFloat(uv), limit, alpha, beta), ov);
     return ov;
   };
@@ -532,11 +535,11 @@ __global__ void __launch_bounds__(256)
 }  // namespace
 
 size_t RouterGateUpProjShexpW8A8ScratchBytes(int64_t rows, int64_t k, int64_t inter) {
-  const size_t r = static_cast<size_t>(rows);
+  const size_t r = static_cast<size_t>(std::min(rows, kShexpPrefillChunkRows));
   const size_t kk = static_cast<size_t>(k);
   const size_t rest = static_cast<size_t>(2 * inter);
   return Align256Size(r * kk) +                                                        // x_i8
-         Align256Size(r * sizeof(float)) +                                             // x_sc
+         Align256Size(r * sizeof(float)) +                                             // x_amax
          Align256Size(rest * kk) +                                                     // w_col_i8
          Align256Size(rest * sizeof(float)) +                                          // w_col_sc
          Align256Size(static_cast<size_t>(kShexpPackChunks) * rest * sizeof(float)) +  // col_max_part
@@ -549,63 +552,71 @@ Status LaunchRouterGateUpProjShexpW8A8(cublasHandle_t cublas, cudaStream_t strea
                                        int64_t router, int64_t inter, float limit, float alpha, float beta) {
   const int rest = static_cast<int>(2 * inter);
   const int ki = static_cast<int>(k);
+  const auto chunk_rows = static_cast<size_t>(std::min(rows, kShexpPrefillChunkRows));
   uint8_t* p = scratch;
   auto take = [&p](size_t bytes) -> uint8_t* {
     uint8_t* out = p;
     p += Align256Size(bytes);
     return out;
   };
-  int8_t* x_i8 = reinterpret_cast<int8_t*>(take(static_cast<size_t>(rows) * static_cast<size_t>(k)));
-  float* x_sc = reinterpret_cast<float*>(take(static_cast<size_t>(rows) * sizeof(float)));
+  int8_t* x_i8 = reinterpret_cast<int8_t*>(take(chunk_rows * static_cast<size_t>(k)));
+  float* x_amax = reinterpret_cast<float*>(take(chunk_rows * sizeof(float)));
   int8_t* w_col_i8 = reinterpret_cast<int8_t*>(take(static_cast<size_t>(rest) * static_cast<size_t>(k)));
   float* w_col_sc = reinterpret_cast<float*>(take(static_cast<size_t>(rest) * sizeof(float)));
   float* col_max_part =
       reinterpret_cast<float*>(take(static_cast<size_t>(kShexpPackChunks) * static_cast<size_t>(rest) * sizeof(float)));
-  int32_t* c_i32 = reinterpret_cast<int32_t*>(take(static_cast<size_t>(rows) * static_cast<size_t>(rest) * sizeof(int32_t)));
+  int32_t* c_i32 = reinterpret_cast<int32_t*>(take(chunk_rows * static_cast<size_t>(rest) * sizeof(int32_t)));
 
-  // 1. Exact BF16/FP16 router logits directly into router_out [rows, router].
   const float one_f = 1.0f;
   const float zero_f = 0.0f;
+  const int32_t one_i = 1;
+  const int32_t zero_i = 0;
   const cudaDataType_t type = is_bf16 ? CUDA_R_16BF : CUDA_R_16F;
-  CUBLAS_RETURN_IF_ERROR(cublasGemmEx(cublas, CUBLAS_OP_N, CUBLAS_OP_N, static_cast<int>(router),
-                                      static_cast<int>(rows), ki, &one_f, w_router, type, static_cast<int>(router), x,
-                                      type, ki, &zero_f, router_out, type, static_cast<int>(router),
-                                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
-
-  // 2. Quantize activations X [rows, k] -> INT8 and pack shexp Q8 weights [k, 2*inter] -> [2*inter, k].
-  if (is_bf16) {
-    QuantizeRouterXRowsInt8Kernel<__nv_bfloat16><<<static_cast<unsigned>(rows), 256, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(x), x_i8, x_sc, rows, ki);
-  } else {
-    QuantizeRouterXRowsInt8Kernel<__half><<<static_cast<unsigned>(rows), 256, 0, stream>>>(
-        static_cast<const __half*>(x), x_i8, x_sc, rows, ki);
-  }
   const dim3 pack_grid(static_cast<unsigned>((rest + 31) / 32), static_cast<unsigned>(kShexpPackChunks));
+  // Repack weights once, then reuse the INT8 activations and INT32 accumulators across chunks.
   PackShexpColInt8MaxKernel<<<pack_grid, 256, 0, stream>>>(
       w_shexp_q8, static_cast<const __half*>(s_shexp_f16), col_max_part, ki, rest);
   PackShexpColInt8QuantKernel<<<pack_grid, 256, 0, stream>>>(
       w_shexp_q8, static_cast<const __half*>(s_shexp_f16), col_max_part, w_col_i8, w_col_sc, ki, rest);
+  ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
 
-  // 3. W8A8 INT8 Tensor Core shared-expert gate+up GEMM: c_i32 [rows, 2*inter] = x_i8 * w_col_i8^T.
-  const int32_t one_i = 1;
-  const int32_t zero_i = 0;
-  CUBLAS_RETURN_IF_ERROR(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, rest, static_cast<int>(rows), ki, &one_i,
-                                      w_col_i8, CUDA_R_8I, ki, x_i8, CUDA_R_8I, ki, &zero_i, c_i32, CUDA_R_32I, rest,
-                                      CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT));
+  for (int64_t start = 0; start < rows; start += kShexpPrefillChunkRows) {
+    const int count = static_cast<int>(std::min(rows - start, kShexpPrefillChunkRows));
+    const auto* x_chunk = static_cast<const uint16_t*>(x) + start * k;
+    auto* router_chunk = static_cast<uint16_t*>(router_out) + start * router;
+    auto* act_chunk = static_cast<uint16_t*>(act_out) + start * inter;
+    CUBLAS_RETURN_IF_ERROR(cublasGemmEx(cublas, CUBLAS_OP_N, CUBLAS_OP_N, static_cast<int>(router),
+                                        count, ki, &one_f, w_router, type, static_cast<int>(router), x_chunk, type,
+                                        ki, &zero_f, router_chunk, type, static_cast<int>(router),
+                                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
 
-  // 4. Fused dequant + SwiGLU epilogue directly into act_out [rows, inter].
-  const int64_t total_vec4 = rows * (inter >> 2);
-  const int blocks = static_cast<int>((total_vec4 + 255) / 256);
-  if (is_bf16) {
-    DequantShexpSwiGluVec4Kernel<__nv_bfloat16><<<blocks, 256, 0, stream>>>(
-        c_i32, x_sc, w_col_sc, static_cast<__nv_bfloat16*>(act_out), static_cast<const __nv_bfloat16*>(x),
-        w_shexp_q8, static_cast<const __half*>(s_shexp_f16), rows, ki, static_cast<int>(inter), limit, alpha, beta);
-  } else {
-    DequantShexpSwiGluVec4Kernel<__half><<<blocks, 256, 0, stream>>>(
-        c_i32, x_sc, w_col_sc, static_cast<__half*>(act_out), static_cast<const __half*>(x),
-        w_shexp_q8, static_cast<const __half*>(s_shexp_f16), rows, ki, static_cast<int>(inter), limit, alpha, beta);
+    if (is_bf16) {
+      QuantizeRouterXRowsInt8Kernel<__nv_bfloat16><<<count, 256, 0, stream>>>(
+          reinterpret_cast<const __nv_bfloat16*>(x_chunk), x_i8, x_amax, count, ki);
+    } else {
+      QuantizeRouterXRowsInt8Kernel<__half><<<count, 256, 0, stream>>>(
+          reinterpret_cast<const __half*>(x_chunk), x_i8, x_amax, count, ki);
+    }
+    ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
+    CUBLAS_RETURN_IF_ERROR(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, rest, count, ki, &one_i,
+                                        w_col_i8, CUDA_R_8I, ki, x_i8, CUDA_R_8I, ki, &zero_i, c_i32, CUDA_R_32I,
+                                        rest, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT));
+
+    const int64_t total_vec4 = count * (inter >> 2);
+    const int blocks = static_cast<int>((total_vec4 + 255) / 256);
+    if (is_bf16) {
+      DequantShexpSwiGluVec4Kernel<__nv_bfloat16><<<blocks, 256, 0, stream>>>(
+          c_i32, x_amax, w_col_sc, reinterpret_cast<__nv_bfloat16*>(act_chunk),
+          reinterpret_cast<const __nv_bfloat16*>(x_chunk), w_shexp_q8, static_cast<const __half*>(s_shexp_f16),
+          count, ki, static_cast<int>(inter), limit, alpha, beta);
+    } else {
+      DequantShexpSwiGluVec4Kernel<__half><<<blocks, 256, 0, stream>>>(
+          c_i32, x_amax, w_col_sc, reinterpret_cast<__half*>(act_chunk), reinterpret_cast<const __half*>(x_chunk),
+          w_shexp_q8, static_cast<const __half*>(s_shexp_f16), count, ki, static_cast<int>(inter), limit, alpha, beta);
+    }
+    ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
   }
-  return CUDA_CALL(cudaGetLastError());
+  return Status::OK();
 }
 
 }  // namespace cuda

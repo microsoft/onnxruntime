@@ -4,11 +4,13 @@
 
 PrePack keeps the router columns of a constant W in 16 bits and quantizes the shared-expert gate/up columns to INT8
 with one FP16 scale (amax / 127) per 32 rows of a column. Up to 8 rows run the fused kernel on the packed columns;
-larger inputs normally dequantize them for the cuBLAS path. On SM120+, prefill at 256 rows or more can use
-W8A8 for the shared expert, while retaining 16-bit router weights and activations.
+larger inputs normally dequantize them for the cuBLAS path. On SM120+, ep.cuda.router_gate_up_w8a8_prefill
+opts prefill at 256 rows or more into W8A8 for the shared expert, retaining 16-bit router weights and activations.
 """
 
+import os
 import unittest
+from unittest import mock
 
 import numpy as np
 from onnx import TensorProto, helper
@@ -21,6 +23,7 @@ except ImportError:
     torch = None
 
 Q8_OPTION = "ep.cuda.router_gate_up_shexp_q8"
+W8A8_OPTION = "ep.cuda.router_gate_up_w8a8_prefill"
 # A shape the fused kernel supports (K % 512 == 0 and K <= 2560, router % 128 == 0, inter % 64 == 0).
 K, ROUTER, INTER = 2560, 256, 512
 N = ROUTER + 2 * INTER
@@ -39,14 +42,14 @@ def has_fused_kernel_device():
     )
 
 
-def build_model(io_elem, weight, dtype, router=ROUTER):
+def build_model(io_elem, weight, dtype, router=ROUTER, **attrs):
     k, n = weight.shape
     inter = (n - router) // 2
     raw = weight.to(dtype).contiguous().view(torch.uint8).numpy().tobytes()
     nodes = [
         helper.make_node("Cast", ["x"], ["x_t"], to=io_elem),
         helper.make_node(
-            "RouterGateUpProj", ["x_t", "w"], ["router_t", "act_t"], domain="com.microsoft", router_size=router
+            "RouterGateUpProj", ["x_t", "w"], ["router_t", "act_t"], domain="com.microsoft", router_size=router, **attrs
         ),
         helper.make_node("Cast", ["router_t"], ["router"], to=TensorProto.FLOAT),
         helper.make_node("Cast", ["act_t"], ["act"], to=TensorProto.FLOAT),
@@ -147,10 +150,15 @@ class TestRouterGateUpProjShexpQ8(unittest.TestCase):
         for io_elem, dtype_name in DTYPES.items():
             dtype = getattr(torch, dtype_name)
             weight = (torch.randn(K, N, generator=g) * K**-0.5).to(dtype).float()
+            model = build_model(io_elem, weight, dtype)
             so = ort.SessionOptions()
             so.log_severity_level = 3
             so.add_session_config_entry(Q8_OPTION, "1")
-            session = ort.InferenceSession(build_model(io_elem, weight, dtype), so, providers=["CUDAExecutionProvider"])
+            with mock.patch.dict(os.environ):
+                os.environ.pop("ORT_ROUTER_GATE_UP_W8A8_PREFILL", None)
+                exact_session = ort.InferenceSession(model, so, providers=["CUDAExecutionProvider"])
+            so.add_session_config_entry(W8A8_OPTION, "1")
+            session = ort.InferenceSession(model, so, providers=["CUDAExecutionProvider"])
             rtol, atol = TOLERANCES[io_elem]
             x = torch.randn(300, K, generator=g).to(dtype).float()
             router, act = session.run(None, {"x": x.numpy()})
@@ -163,24 +171,44 @@ class TestRouterGateUpProjShexpQ8(unittest.TestCase):
             self.assertGreater(cos, 0.998)
             self.assertLess(float(np.mean(np.abs(a0 - a1))), 0.01)
 
-            # 16 rows use the dequantized GEMM, so INT8 activation quantization must change some prefill results.
-            _, exact = session.run(None, {"x": x[:16].numpy()})
+            # Compare at the same shape: a silent fallback must not satisfy the accuracy checks above.
+            _, exact = exact_session.run(None, {"x": x.numpy()})
             self.assertGreater(float(np.max(np.abs(act[:16] - exact))), 0.02)
 
-            x[0, 3] = float("nan")
-            x[1, 7] = float("inf")
-            _, act = session.run(None, {"x": x.numpy()})
-            _, exact = session.run(None, {"x": x[:16].numpy()})
-            self.assertTrue(np.isnan(exact[0]).all())
-            np.testing.assert_array_equal(act[:2], exact[:2])
-            self.assertTrue(np.isfinite(act[2:]).all())
+            repeated = x.repeat(7, 1)[:-1]
+            repeated[-2, 3] = float("nan")
+            repeated[-1, 7] = float("inf")
+            long_router, long_act = session.run(None, {"x": repeated.numpy()})
+            # The 51-row tail exercises both GEMM destinations and the exceptional row offsets.
+            np.testing.assert_allclose(long_router[:-2], np.tile(router, (7, 1))[:-3], rtol=rtol, atol=atol)
+            np.testing.assert_allclose(long_act[:-2], np.tile(act, (7, 1))[:-3], rtol=rtol, atol=atol)
+            _, exact = exact_session.run(None, {"x": repeated[-16:].numpy()})
+            self.assertTrue(np.isnan(exact[-2]).all())
+            np.testing.assert_array_equal(long_act[-2:], exact[-2:])
+
+    def test_q8_w8a8_prefill_bf16_range(self):
+        if torch.cuda.get_device_capability()[0] < 12:
+            self.skipTest("W8A8 prefill needs CUDA SM120+")
+        so = ort.SessionOptions()
+        so.add_session_config_entry(Q8_OPTION, "1")
+        so.add_session_config_entry(W8A8_OPTION, "1")
+        weight = torch.zeros(K, N)
+        weight[:, ROUTER : ROUTER + INTER] = 1.0 / 128
+        for value, beta in ((2.0**-125, 2.0**30), (2.0**120, 0.0)):
+            with self.subTest(value=value):
+                model = build_model(TensorProto.BFLOAT16, weight, torch.bfloat16, activation_beta=beta)
+                session = ort.InferenceSession(model, so, providers=["CUDAExecutionProvider"])
+                _, act = session.run(None, {"x": np.full((256, K), value, dtype=np.float32)})
+                expected = K * value * beta / 256
+                np.testing.assert_allclose(act, expected, rtol=0.02, atol=0)
 
     def test_invalid_option(self):
-        so = ort.SessionOptions()
-        so.add_session_config_entry(Q8_OPTION, "on")
         model = build_model(TensorProto.FLOAT16, torch.zeros(K, N), torch.float16)
-        with self.assertRaisesRegex(Exception, Q8_OPTION):
-            ort.InferenceSession(model, so, providers=["CUDAExecutionProvider"])
+        for option in (Q8_OPTION, W8A8_OPTION):
+            so = ort.SessionOptions()
+            so.add_session_config_entry(option, "on")
+            with self.assertRaisesRegex(Exception, option):
+                ort.InferenceSession(model, so, providers=["CUDAExecutionProvider"])
 
 
 if __name__ == "__main__":

@@ -30,6 +30,7 @@ class RouterGateUpProj final : public CudaKernel {
   // PrePack the shared-expert columns of W as INT8 with an FP16 scale per 32 rows. Opt-in: it changes the results
   // slightly.
   bool enable_shexp_q8_{false};
+  bool enable_shexp_w8a8_prefill_{false};
 
   IAllocatorUniquePtr<uint8_t> packed_buf_;
   const void* w_router_ = nullptr;

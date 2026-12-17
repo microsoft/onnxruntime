@@ -1,6 +1,6 @@
 # CUDA HyperConnectionLowRankMix decode tuning
 
-The CUDA kernel has two implementations. The operator schema, output layout, and
+By default, the CUDA kernel has two implementations. The operator schema, output layout, and
 accumulation semantics are identical for both.
 
 * **Fused path** (two kernels, `HcDownKernel` + `HcUpPreKernel`): 16-bit types
@@ -26,6 +26,21 @@ accumulation semantics are identical for both.
   deterministic kernel: a four-row kernel for 16-bit `num_branches == 4` with an
   8-byte aligned `inject_weight`, otherwise a one-row kernel tiled over groups of
   eight branches (so `num_branches > 8` is supported).
+
+## Opt-in HC8 prefill
+
+With `ep.cuda.hyper_connection_hc8=1`, eligible constant down and up weights are
+packed in INT8 with one scale per 32 inputs. Set
+`ep.cuda.hyper_connection_hc8_fused_up=1` to also quantize the down projection's
+output for the fused up kernel, which is eligible starting at 64 rows.
+
+On SM 12.0+ with at least 256 rows, `ep.cuda.hyper_connection_hc8_w8a8_down_prefill=1`
+allows that fused prefill path to also quantize the normalized stream activations
+and requantize the down weights with per-column scales. This trades accuracy for
+speed: the quantized streams feed the direct pre-output and inject-gate calculations
+as well as the down projection. Large values can erase smaller values sharing a
+scale. The additional W8A8 path is off by default. This session option accepts
+`0` or `1` and overrides `ORT_HC8_W8A8_DOWN_PREFILL`.
 
 ## Environment variables
 

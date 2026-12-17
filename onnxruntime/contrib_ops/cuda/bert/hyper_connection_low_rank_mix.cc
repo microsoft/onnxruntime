@@ -11,6 +11,7 @@
 #include "contrib_ops/cuda/moe/decode_l2_prefetch.h"
 #include "core/providers/cuda/cuda_type_conversion.h"
 #include "core/platform/env_var_utils.h"
+#include "core/session/onnxruntime_session_options_config_keys.h"
 
 namespace onnxruntime::contrib::cuda {
 
@@ -64,6 +65,11 @@ HyperConnectionLowRankMix<T>::HyperConnectionLowRankMix(const OpKernelInfo& info
       fused_up_cfg.empty()
           ? onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_HC8_FUSED_UP_PREFILL", 0) != 0
           : fused_up_cfg == "1";
+  const std::string w8a8_cfg = info.GetConfigOptions().GetConfigOrDefault(kOrtSessionOptionsCudaHc8W8A8DownPrefill, "");
+  ORT_ENFORCE(w8a8_cfg.empty() || w8a8_cfg == "0" || w8a8_cfg == "1",
+              kOrtSessionOptionsCudaHc8W8A8DownPrefill, " must be \"0\" or \"1\", got \"", w8a8_cfg, "\"");
+  enable_hc8_w8a8_down_prefill_ =
+      w8a8_cfg.empty() ? ParseEnvironmentVariableWithDefault<int>("ORT_HC8_W8A8_DOWN_PREFILL", 0) != 0 : w8a8_cfg == "1";
 }
 
 template <typename T>
@@ -301,8 +307,6 @@ Status HyperConnectionLowRankMix<T>::ComputeInternal(OpKernelContext* context) c
     const bool pre_output_aligned = reinterpret_cast<uintptr_t>(tensors.pre_output) % 4 == 0;
     // Its grid has one y block per 64 rows, bounded by the device's grid-y limit.
     const bool rows_fit_grid = (static_cast<int64_t>(rows) + 63) / 64 <= device_prop.maxGridSize[1];
-    static const bool enable_hc8_w8a8_down =
-        ParseEnvironmentVariableWithDefault<int>("ORT_HC8_W8A8_DOWN_PREFILL", 1) != 0;
     const bool can_fuse_up = enable_hc8_fused_up_ &&
                              device_prop.major >= 8 &&
                              rows >= 64 && rows_fit_grid && branches == 4 && (hidden == 2048 || hidden == 2560) &&
@@ -310,7 +314,7 @@ Status HyperConnectionLowRankMix<T>::ComputeInternal(OpKernelContext* context) c
                              tensors.up_q8 != nullptr && aligned && pre_output_aligned &&
                              HyperConnectionFusedHc8UpKernelImageReady();
     if (can_fuse_up) {
-      const bool can_w8a8_down = enable_hc8_w8a8_down && device_prop.major >= 12 &&
+      const bool can_w8a8_down = enable_hc8_w8a8_down_prefill_ && device_prop.major >= 12 &&
                                  rows >= 256 && tensors.down_q8 != nullptr && (features % 32) == 0 &&
                                  (rank % 32) == 0;
       if (can_w8a8_down) {

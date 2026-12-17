@@ -11,6 +11,7 @@
 
 // Include env_var_utils.h after cuda_common.h (see hyper_connection_low_rank_mix_impl.cu).
 #include "core/platform/env_var_utils.h"
+#include "core/session/onnxruntime_session_options_config_keys.h"
 
 using namespace onnxruntime::cuda;
 
@@ -55,6 +56,12 @@ RouterGateUpProj<T>::RouterGateUpProj(const OpKernelInfo& info) : CudaKernel(inf
   enable_shexp_q8_ = q8_cfg.empty()
                          ? onnxruntime::ParseEnvironmentVariableWithDefault<bool>("ORT_ROUTER_GATE_UP_SHEXP_Q8", false)
                          : q8_cfg == "1";
+  const std::string w8a8_cfg = info.GetConfigOptions().GetConfigOrDefault(kOrtSessionOptionsCudaRouterGateUpW8A8Prefill, "");
+  ORT_ENFORCE(w8a8_cfg.empty() || w8a8_cfg == "0" || w8a8_cfg == "1",
+              kOrtSessionOptionsCudaRouterGateUpW8A8Prefill, " must be \"0\" or \"1\", got \"", w8a8_cfg, "\"");
+  enable_shexp_w8a8_prefill_ = w8a8_cfg.empty()
+                                   ? ParseEnvironmentVariableWithDefault<int>("ORT_ROUTER_GATE_UP_W8A8_PREFILL", 0) != 0
+                                   : w8a8_cfg == "1";
 }
 
 template <typename T>
@@ -168,9 +175,7 @@ Status RouterGateUpProj<T>::ComputeInternal(OpKernelContext* context) const {
                                        router_size_, inter, limit_, alpha_, beta_, w_shexp_q8_, s_shexp_f16_);
   }
 
-  static const bool enable_shexp_w8a8 =
-      onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_ROUTER_GATE_UP_W8A8_PREFILL", 1) != 0;
-  if (enable_shexp_w8a8 && w_shexp_q8_ != nullptr && GetDeviceProp().major >= 12 && rows >= 256 && k > 0 &&
+  if (enable_shexp_w8a8_prefill_ && w_shexp_q8_ != nullptr && GetDeviceProp().major >= 12 && rows >= 256 && k > 0 &&
       (k % 32) == 0 && (inter % 16) == 0 && (reinterpret_cast<uintptr_t>(x->DataRaw()) & 15u) == 0 &&
       (reinterpret_cast<uintptr_t>(act->MutableDataRaw()) & 7u) == 0) {
     const size_t w8a8_bytes = RouterGateUpProjShexpW8A8ScratchBytes(rows, k, inter);
