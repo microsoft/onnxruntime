@@ -31,8 +31,6 @@ class MatMulNBitsQkvFusion : public GraphTransformer {
       : GraphTransformer("MatMulNBitsQkvFusion", compatible_execution_providers),
         enable_qlora_fusion_(enable_qlora_fusion) {}
 
-  bool ShouldOnlyApplyOnce() const override { return true; }
-
   bool CanDeferGraphResolve() const override { return true; }
 
   gsl::span<const std::string_view> GetRequiredOpTypes() const override {

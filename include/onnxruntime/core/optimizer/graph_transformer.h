@@ -49,8 +49,9 @@ class GraphTransformer {
       after this transformer modifies the graph.
 
       A transformer should only return true when ALL of the following hold:
-      1. It leaves all graph edges and topological connectivity valid (unlike transformers that rely on
-         Graph::Resolve() to rebuild connections).
+      1. It leaves all graph edges, topological connectivity, and producer/consumer NodeArg lookups
+         (via AddConsumerNode/RemoveConsumerNode/UpdateProducerNode) valid, unlike transformers that
+         rely on Graph::Resolve() to rebuild connections or lookups.
       2. It preserves valid types and shapes on all modified/output NodeArgs (e.g., by reusing existing
          NodeArgs rather than introducing untyped/unshaped ones).
       3. No subsequent transformer in the same step depends on OpSchema / SinceVersion() being bound on
