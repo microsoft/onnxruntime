@@ -140,7 +140,9 @@ class PosixRandomAccessFile final : public RandomAccessFile {
   PosixRandomAccessFile(ScopedFileDescriptor descriptor, std::string path)
       : descriptor_(std::move(descriptor)), path_(std::move(path)) {}
 
+#if !defined(ORT_MINIMAL_BUILD) || defined(ENABLE_D3D12_FILE_LOADING)
   std::optional<OrtFileHandle> GetNativeHandle() const noexcept override { return descriptor_.Get(); }
+#endif
 
   common::Status GetLength(uint64_t& length) const override {
     struct stat file_stat{};

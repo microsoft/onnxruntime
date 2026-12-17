@@ -365,7 +365,9 @@ class WindowsRandomAccessFile final : public RandomAccessFile {
       : file_handle_(std::move(file_handle)), use_mapped_read_(use_mapped_read) {}
   ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(WindowsRandomAccessFile);
 
+#if !defined(ORT_MINIMAL_BUILD) || defined(ENABLE_D3D12_FILE_LOADING)
   std::optional<OrtFileHandle> GetNativeHandle() const noexcept override { return file_handle_.get(); }
+#endif
 
   Status GetLength(uint64_t& length) const override {
     LARGE_INTEGER file_size{};

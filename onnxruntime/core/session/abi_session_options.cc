@@ -679,7 +679,7 @@ ORT_API_STATUS_IMPL(OrtApis::SessionOptionsSetExternalInitializerFileHandles, _I
   ORT_UNUSED_PARAMETER(names);
   ORT_UNUSED_PARAMETER(handles);
   ORT_UNUSED_PARAMETER(count);
-  return OrtApis::CreateStatus(ORT_NOT_IMPLEMENTED, "File-source loading requires a supported full build");
+  return OrtApis::CreateStatus(ORT_NOT_IMPLEMENTED, "External initializers are not supported in this build");
 #endif
 }
 

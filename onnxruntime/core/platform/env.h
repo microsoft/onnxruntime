@@ -153,10 +153,12 @@ class RandomAccessFile {
    */
   virtual common::Status Read(FileOffsetType offset, gsl::span<char> buffer) const = 0;
 
+#if !defined(ORT_MINIMAL_BUILD) || defined(ENABLE_D3D12_FILE_LOADING)
   /**
    * Return the underlying native handle for this open file, or `std::nullopt` when unavailable.
    */
   virtual std::optional<OrtFileHandle> GetNativeHandle() const noexcept { return std::nullopt; }
+#endif
 
  protected:
   RandomAccessFile() = default;
