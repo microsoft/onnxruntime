@@ -42,6 +42,10 @@ static inline int32_t DivUp(int32_t m, int32_t n) {
 
 int32_t FindMaxDivisor(int32_t n, int32_t max_allowed_divisor);
 
+// The number of equal blocks hw is split into, which is also the number of partial statistics per group. The
+// parameters and the workspace size both use it, so they cannot disagree.
+int32_t GetGroupNormBlocksPerHw(int32_t hw);
+
 int GetChannelsPerBlock(int num_channels, int num_groups);
 
 template <typename T>
@@ -166,8 +170,7 @@ struct GroupNormNHWCParams {
     // This will allocate as many blocks as possible to partition HW.
     // For Stable Diffusion, latent hw is 4K ~ 16K. This will allocate 1024 blocks, and each handles 4~16 hw.
     // TODO: tune this logic to find proper blocks when hw is small.
-    constexpr int32_t max_blocks_per_hw = 1024;
-    const int32_t blocks_per_hw = FindMaxDivisor(this->hw, max_blocks_per_hw);
+    const int32_t blocks_per_hw = GetGroupNormBlocksPerHw(this->hw);
     this->hw_per_block = DivUp(this->hw, blocks_per_hw);
     this->blocks_per_hw = DivUp(this->hw, this->hw_per_block);
 

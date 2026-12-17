@@ -541,7 +541,8 @@ void RunSkipGroupNormCuda(const SkipGroupNormCudaShape& shape, SkipLayout skip_l
 }
 
 // The block layout edge cases of GroupNorm_Cuda_*: hw = 1, a prime hw above 1024, hw = 1023 and a partly filled last
-// channel block. The 2048 channel shape takes the chunked path of the sum kernel.
+// channel block. hw = 2062 is split into two blocks of 1031 rows with two channels per group, which takes the chunked
+// path of the sum kernel and then the finalize kernel.
 const std::vector<SkipGroupNormCudaShape> kSkipGroupNormCudaShapes = {
     {1, 64, 64, 320, 32},
     {2, 32, 32, 640, 32},
@@ -550,7 +551,7 @@ const std::vector<SkipGroupNormCudaShape> kSkipGroupNormCudaShapes = {
     {1, 1, 1031, 64, 32},
     {2, 31, 33, 192, 32},
     {1, 3, 5, 192, 32},
-    {1, 64, 64, 2048, 32},
+    {1, 2, 1031, 64, 32},
 };
 
 }  // namespace

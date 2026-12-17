@@ -211,13 +211,6 @@ Status GroupNorm::ComputeInternal(OpKernelContext* context) const {
                            "Number of channels in beta and input does not match");
   }
 
-  if (context->GetUseDeterministicCompute()) {
-    static std::once_flag log_warning;
-    std::call_once(log_warning, []() {
-      LOGS_DEFAULT(WARNING) << "GroupNorm has no deterministic CUDA kernel, its outputs may still be nondeterministic.";
-    });
-  }
-
   const Tensor* skip = nullptr;
   const Tensor* bias = nullptr;
   Tensor* add_out = nullptr;

@@ -1018,8 +1018,8 @@ void RunGroupNormCuda(const GroupNormCudaShape& shape, const std::vector<float>&
 
 // Several hw blocks per group and several channel blocks per instance, plus the edge cases of the block layout: hw = 1,
 // a prime hw above 1024 (one hw block), hw = 1023 (1023 hw blocks, so two levels of merging), and a channel count that
-// does not fill the last channel block. The 2048 channel shape has 8 * 64 values per group in a block, which takes the
-// chunked path of the sum kernel.
+// does not fill the last channel block. hw = 2062 is split into two blocks of 1031 rows with two channels per group,
+// which takes the chunked path of the sum kernel and then the finalize kernel.
 const std::vector<GroupNormCudaShape> kGroupNormCudaShapes = {
     {1, 64, 64, 320, 32},
     {2, 32, 32, 640, 32},
@@ -1030,7 +1030,7 @@ const std::vector<GroupNormCudaShape> kGroupNormCudaShapes = {
     {1, 1, 1031, 64, 32},
     {2, 31, 33, 192, 32},
     {1, 3, 5, 192, 32},
-    {1, 64, 64, 2048, 32},
+    {1, 2, 1031, 64, 32},
 };
 
 }  // namespace

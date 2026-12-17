@@ -103,11 +103,12 @@ struct GroupStatsOp {
 // Values behind one anchor. The sums are over (x - anchor), and float accumulation error and the loss in
 // sum_sq - sum^2 / n both grow with the number of values, by about 6e-8 * n^1.5 relative to M2 when the anchor is a far
 // outlier. Up to kGroupNormMaxValuesPerAnchor values per (block, group) the block takes one anchor per group and adds
-// plain sums, which is what all Stable Diffusion shapes need. Above it, every thread cuts its rows into chunks of
-// kGroupNormRowsPerChunk with an anchor each and the chunks are merged with the Chan formula, which does not lose
-// anything to a far-off anchor.
+// plain sums, which covers the UNet shapes. Above it (SDXL and the VAE decoder), every thread cuts its rows into chunks
+// of kGroupNormRowsPerChunk with an anchor each and the chunks are merged with the Chan formula, which does not lose
+// anything to a far-off anchor. A chunk is kGroupNormRowsPerChunk rows of two channels, so it holds at most
+// kGroupNormMaxValuesPerAnchor values and has the same error bound as a plain block.
 constexpr int32_t kGroupNormMaxValuesPerAnchor = 256;
-constexpr int32_t kGroupNormRowsPerChunk = 8;
+constexpr int32_t kGroupNormRowsPerChunk = 128;
 
 // Sums are taken on (x - anchor), where the anchor is one of the values being summed: the first one of the block's rows
 // in the group, or in the chunked path the thread's first value of the chunk. Then (anchor - mean)^2 <= M2 and the
@@ -431,7 +432,7 @@ __global__ void GroupNormNHWCSumKernel(T* skip_workspace, float4* group_partials
     // The data for the segmented merge.
     GroupStats inp{cj == 0 ? 1 : 0, thread_moments};
 
-    // Do the segmented scan. InclusiveScan is not deterministic.
+    // Do the segmented scan.
     GroupStats out;
     BlockScan(temp_storage).InclusiveScan(inp, out, GroupStatsOp());
 
@@ -464,7 +465,7 @@ __global__ void GroupNormNHWCSumKernel(T* skip_workspace, float4* group_partials
       // The data for the summations.
       GroupSums inp{cj == 0 ? 1 : 0, sum, sum_sq};
 
-      // Do the segmented scan. InclusiveScan is not deterministic.
+      // Do the segmented scan.
       GroupSums out;
       BlockScan(temp_storage).InclusiveScan(inp, out, GroupSumsOp());
 
