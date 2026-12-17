@@ -3,6 +3,7 @@
 
 #include "core/providers/cpu/tensor/scatter_nd.h"
 
+#include "core/common/inlined_containers.h"
 #include "core/framework/element_type_lists.h"
 #include "core/framework/op_kernel_type_control_utils.h"
 #include "core/platform/threadpool.h"
@@ -310,6 +311,24 @@ struct ScatterNDDispatchTarget {
     }
     if (prepare.serialize_updates) {
       tp = nullptr;
+    }
+
+    // Add/Mul/Min/Max read-modify-write the output directly (Func_Add_ND et al.) with no
+    // synchronization, so two updates landing on the same offset can race under TryParallelFor
+    // and silently drop one. Detect duplicate offsets cheaply, and serialize only when both an
+    // accumulating reduction and a duplicate are present -- the duplicate-free case stays parallel.
+    if (tp != nullptr && reduction != ScatterND::Reduction::None && prepare.element_offsets.size() > 1) {
+      // Bounded by how many distinct slices exist, not the (often much larger) update count.
+      const auto max_distinct_targets = onnxruntime::narrow<size_t>(
+          context->Input<Tensor>(0)->Shape().Size() / static_cast<int64_t>(prepare.element_to_copy));
+      InlinedHashSet<uint64_t> seen_offsets;
+      seen_offsets.reserve(std::min(prepare.element_offsets.size(), max_distinct_targets));
+      for (const auto offset : prepare.element_offsets) {
+        if (!seen_offsets.insert(offset).second) {
+          tp = nullptr;
+          break;
+        }
+      }
     }
 
     auto lambda = [&](ptrdiff_t i) {
