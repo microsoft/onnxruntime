@@ -1278,7 +1278,11 @@ class TestPagedAttentionInt4(unittest.TestCase):
             cases.extend(
                 [
                     (f"{side}_ambiguous_uint8", (f"{prefix}_cache_dtype", ""), "explicit int4"),
-                    (f"{side}_wrong_dtype", (f"{prefix}_cache_dtype", "float4e2m1"), "explicit int4"),
+                    (
+                        f"{side}_wrong_dtype",
+                        (f"{prefix}_cache_dtype", "float4e2m1"),
+                        f"requires the {prefix}_cache_format attribute",
+                    ),
                 ]
             )
         for label, attribute, message in cases:
