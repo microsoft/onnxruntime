@@ -83,12 +83,7 @@ __device__ __forceinline__ CudaT CptcEvalGatedFromRoundedG(float g_val, float u_
 }
 
 template <typename CudaT>
-__device__ __forceinline__ CudaT CptcFc1Activation(float g_raw, float u_raw, int expert, const MoEPackedParams& p) {
-  if (p.gate_up_scales != nullptr) {
-    const float sc = __ldg(p.gate_up_scales + expert);
-    g_raw *= sc;
-    u_raw *= sc;
-  }
+__device__ __forceinline__ CudaT CptcFc1Activation(float g_raw, float u_raw, const MoEPackedParams& p) {
   return CptcEvalGatedFromRoundedG<CudaT>(CptcRoundTrip<CudaT>(g_raw), u_raw, p);
 }
 
@@ -1035,12 +1030,12 @@ __global__ __launch_bounds__(kCptcPrefillThreads, 2) void MoEPackedCptcPrefillPi
           for (int j = 0; j < 4; ++j) {
             const int col = lane + 32 * j;
             const float g_val = CptcToF32<CudaT>(dst[col]);
-            dst[col] = CptcEvalGatedFromRoundedG<CudaT>(g_val, (v[j] * post[j]) * out_sc, p);
+            dst[col] = CptcEvalGatedFromRoundedG<CudaT>(g_val, ScaleMoEPackedTrellisOutput(v[j], post[j], out_sc), p);
           }
         } else {
 #pragma unroll
           for (int j = 0; j < 4; ++j) {
-            dst[lane + 32 * j] = CptcFromF32<CudaT>((v[j] * post[j]) * out_sc);
+            dst[lane + 32 * j] = CptcFromF32<CudaT>(ScaleMoEPackedTrellisOutput(v[j], post[j], out_sc));
           }
         }
       }
@@ -1190,14 +1185,15 @@ __global__ __launch_bounds__(kCptcPrefillThreads, 2) void MoEPackedCptcFc1Prefil
             if (proj == 0) {
 #pragma unroll
               for (int j = 0; j < 4; ++j) {
-                dst[lane + 32 * j] = CptcFromF32<CudaT>((v[j] * g_post[j]) * gu_sc);
+                dst[lane + 32 * j] = CptcFromF32<CudaT>(ScaleMoEPackedTrellisOutput(v[j], g_post[j], gu_sc));
               }
             } else {
 #pragma unroll
               for (int j = 0; j < 4; ++j) {
                 const int col = lane + 32 * j;
                 const float g_val = CptcToF32<CudaT>(dst[col]);
-                dst[col] = CptcEvalGatedFromRoundedG<CudaT>(g_val, (v[j] * u_post[j]) * gu_sc, p);
+                dst[col] = CptcEvalGatedFromRoundedG<CudaT>(
+                    g_val, ScaleMoEPackedTrellisOutput(v[j], u_post[j], gu_sc), p);
               }
             }
           }
@@ -1258,6 +1254,7 @@ __global__ __launch_bounds__(kCptcPrefillThreads, 2) void MoEPackedCptcFc1Prefil
   const int o0 = static_cast<int>(blockIdx.x) * 128;
   const uint8_t* g_svh = g_suh + 2 * (k + o0);
   const uint8_t* u_svh = u_suh + 2 * (k + o0);
+  const float gu_sc = p.gate_up_scales != nullptr ? __ldg(p.gate_up_scales + expert) : 1.0f;
 
   const int warp = static_cast<int>(threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -1361,7 +1358,8 @@ __global__ __launch_bounds__(kCptcPrefillThreads, 2) void MoEPackedCptcFc1Prefil
           CudaT* dst = fc1_out + static_cast<int64_t>(s_route[m]) * n + o0;
 #pragma unroll
           for (int j = 0; j < 4; ++j) {
-            dst[lane + 32 * j] = CptcFc1Activation<CudaT>(gv[j] * g_post[j], uv[j] * u_post[j], expert, p);
+            dst[lane + 32 * j] = CptcFc1Activation<CudaT>(ScaleMoEPackedTrellisOutput(gv[j], g_post[j], gu_sc),
+                                                          ScaleMoEPackedTrellisOutput(uv[j], u_post[j], gu_sc), p);
           }
         }
       }
@@ -1495,7 +1493,9 @@ __global__ __launch_bounds__(kCptcPrefillThreads, 2) void MoEPackedCptcFc2Prefil
           trellis::Hadamard128Warp(v, lane);
           CudaT* dst = fc2_out + static_cast<int64_t>(s_route[m]) * n + o0;
 #pragma unroll
-          for (int j = 0; j < 4; ++j) dst[lane + 32 * j] = CptcFromF32<CudaT>((v[j] * d_post[j]) * down_sc);
+          for (int j = 0; j < 4; ++j) {
+            dst[lane + 32 * j] = CptcFromF32<CudaT>(ScaleMoEPackedTrellisOutput(v[j], d_post[j], down_sc));
+          }
         }
       }
       __syncthreads();

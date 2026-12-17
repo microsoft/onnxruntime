@@ -1480,6 +1480,18 @@ class TestExl3MoEPacked(unittest.TestCase):
 
     def test_exl3_moe_prefill_128_route_tiles_without_pipe(self):
         # The dispatch switches are cached at first use, so test the non-pipelined tiles in a fresh process.
+        runner = """
+import os
+import runpy
+import sys
+try:
+    import torch  # Load PyTorch's bundled CUDA DLLs before importing the test module on Windows.
+except ImportError:
+    pass
+test_file = sys.argv.pop(1)
+sys.path.insert(0, os.path.dirname(test_file))
+runpy.run_path(test_file, run_name="__main__")
+"""
         env = {
             **os.environ,
             "ORT_MOE_EXL3_PREFILL_PIPE": "0",
@@ -1487,7 +1499,7 @@ class TestExl3MoEPacked(unittest.TestCase):
             "ORT_MOE_TRELLIS_PREFILL_128_MIN_ROUTES": "2048",
         }
         subprocess.run(
-            [sys.executable, __file__, "TestExl3MoEPacked.test_exl3_moe_prefill_64_route_tiles_parity"],
+            [sys.executable, "-c", runner, __file__, "TestExl3MoEPacked.test_exl3_moe_prefill_64_route_tiles_parity"],
             env=env,
             check=True,
         )
@@ -2515,25 +2527,42 @@ for out in outputs:
                             rel_rms = float(np.sqrt(np.mean((got - ref) ** 2) / (np.mean(ref**2) + 1e-12)))
                             self.assertLess(rel_rms, 2e-2)
 
-    def test_trellis_moe_prefill_zero_with_large_expert_scales(self):
+    def test_trellis_moe_prefill_extreme_channel_and_expert_scales(self):
         rng = np.random.default_rng(5159)
-        experts, hidden, inter, rate = 8, 128, 128, 3
+        experts, hidden, inter, rate = 8, 128, 1024, 3
         rows = 256  # 2048 routes: select the 64-route prefill pipeline by default.
-        feed = {
-            "X_f32": np.zeros((rows, hidden), dtype=np.float32),
-            "R_f32": np.zeros((rows, experts), dtype=np.float32),
-        }
+        x = np.ones((rows, hidden), dtype=np.float32)
+        logits = np.zeros((rows, experts), dtype=np.float32)
+
+        def with_svh(bank, scale):
+            channels = bank.shape[1]
+            input_size = hidden if channels == inter else inter
+            svh_start = hidden * inter * rate // 8 + 2 * input_size
+            slab = bank.copy().reshape(experts, -1)
+            slab[:, svh_start : svh_start + 2 * channels] = np.full(channels, scale, dtype=np.float16).view(np.uint8)
+            return slab.reshape(bank.shape)
+
+        def run(sess, activations, g, u, d, gu_scale, d_scale):
+            return sess.run(
+                None,
+                {
+                    "X_f32": activations,
+                    "R_f32": logits,
+                    "G": g,
+                    "U": u,
+                    "D": d,
+                    "GUScale": np.full(experts, gu_scale, dtype=np.float32),
+                    "DScale": np.full(experts, d_scale, dtype=np.float32),
+                },
+            )[0]
+
         for make_bank, make_model, packed_type in (
             (_make_cptc_moe_bank, _cptc_moe_model, _cptc_type(rate)),
             (_make_exl3_moe_bank, _exl3_moe_model, _exl3_type(rate)),
         ):
             with self.subTest(packed_type=packed_type):
-                banks = [make_bank(rng, experts, rate, hidden, inter)[0] for _ in range(3)]
-                for bank in banks:
-                    svh_start = hidden * inter * rate // 8 + 2 * hidden
-                    bank.reshape(experts, -1)[:, svh_start : svh_start + 2 * inter] = np.full(
-                        inter, 32768, dtype=np.float16
-                    ).view(np.uint8)
+                gate, up = [make_bank(rng, experts, rate, hidden, inter)[0] for _ in range(2)]
+                down = make_bank(rng, experts, rate, inter, hidden)[0]
                 model = make_model(
                     experts,
                     hidden,
@@ -2541,17 +2570,28 @@ for out in outputs:
                     experts,
                     TensorProto.BFLOAT16,
                     (packed_type, packed_type),
-                    (banks[0].shape[2], banks[2].shape[2]),
+                    (gate.shape[2], down.shape[2]),
                 )
                 moe_node = next(node for node in model.graph.node if node.op_type == "MoEPacked")
                 moe_node.input.extend(["", "GUScale", "DScale"])
                 for name in ("GUScale", "DScale"):
-                    model.graph.initializer.append(
-                        onnx.numpy_helper.from_array(np.full(experts, 2.0**126, dtype=np.float32), name)
-                    )
+                    model.graph.input.append(helper.make_tensor_value_info(name, TensorProto.FLOAT, [experts]))
                 sess = _create_session(model, "CUDAExecutionProvider")
-                got = sess.run(None, {**feed, **dict(zip("GUD", banks, strict=True))})[0]
-                np.testing.assert_array_equal(got, feed["X_f32"])
+
+                down_large = with_svh(down, 2.0**15)
+                zeros = np.zeros_like(x)
+                got_zero = run(
+                    sess, zeros, with_svh(gate, 2.0**15), with_svh(up, 2.0**15), down_large, 2.0**126, 2.0**126
+                )
+                np.testing.assert_array_equal(got_zero, zeros)
+
+                # Large gate/up outputs make the down projection overflow if svh is applied before its expert scale.
+                # Moving the same power of two between the two down scales must not change the finite result.
+                expected = run(sess, x, gate, up, with_svh(down, 1.0), 2.0**55, 2.0**-100)
+                got = run(sess, x, gate, up, down_large, 2.0**55, 2.0**-115)
+                self.assertTrue(np.isfinite(expected).all())
+                self.assertTrue(np.any(expected != 0))
+                np.testing.assert_array_equal(got, expected)
 
     def test_cptc_moe_cuda_tiny_bf16_and_non_finite_activations(self):
         """Exercise CUDA MoEPacked CPTC decode (CptcDecodeStageInt8) and 32/64-route prefill

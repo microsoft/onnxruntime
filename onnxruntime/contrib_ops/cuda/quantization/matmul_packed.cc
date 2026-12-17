@@ -144,7 +144,9 @@ MatMulPacked<T>::MatMulPacked(const OpKernelInfo& info) : CudaKernel(info) {
           : ParseEnvironmentVariableWithDefault<std::string>("ORT_MATMUL_PACKED_Q8_W8A8_PREFILL", "");
   ORT_ENFORCE(q8_w8a8_opt.empty() || q8_w8a8_opt == "0" || q8_w8a8_opt == "1",
               kOrtSessionOptionsCudaMatMulPackedQ8W8A8Prefill, " must be 0 or 1");
-  q8_w8a8_prefill_ = (q8_w8a8_opt == "1");
+#ifndef BUILD_CUDA_EP_AS_PLUGIN
+  q8_w8a8_prefill_ = q8_w8a8_opt == "1" && !info.GetExecutionProvider()->IsGraphCaptureEnabled();
+#endif
   const Tensor* constant_b = nullptr;
   b_is_constant_ = info.TryGetConstantInput(1, &constant_b);
   softcap_ = info.GetAttrOrDefault<float>("softcap", 0.0f);

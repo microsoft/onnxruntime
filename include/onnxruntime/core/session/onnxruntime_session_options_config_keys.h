@@ -577,7 +577,8 @@ static const char* const kOrtSessionOptionsCudaMatMulPackedAllowUnroundedGemv =
 
 /// Opt-in to SM 12.0 W8A8 INT8 Tensor Core prefill for BF16 Q8_0 MatMulPacked ("0" default, "1" enables).
 /// When enabled, eligible large-M (M >= 512) Q8_0 prefill requantizes activations and weights to per-row symmetric
-/// INT8 for cublasGemmEx INT8 Tensor Core execution (skipped during deterministic compute or CUDA graph capture).
+/// INT8 for cublasGemmEx INT8 Tensor Core execution. This path is not used with deterministic compute, CUDA graph
+/// capture, or in CUDA graph-enabled sessions (including warm-up runs).
 /// The CUDA plugin EP does not enable this path because it cannot query deterministic compute.
 /// Overrides the ORT_MATMUL_PACKED_Q8_W8A8_PREFILL environment variable. Accepts only "0" and "1".
 static const char* const kOrtSessionOptionsCudaMatMulPackedQ8W8A8Prefill =

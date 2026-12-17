@@ -15,6 +15,17 @@ bool MoEPackedCptcPrefillPipeEnabled();
 bool MoEPackedExl3PrefillPipeEnabled();
 
 #if defined(USE_TRELLIS)
+#if defined(__CUDACC__)
+__device__ __forceinline__ float ScaleMoEPackedTrellisOutput(float value, float channel_scale, float expert_scale) {
+  const float scaled = value * channel_scale;
+  if (isinf(scaled) && fabsf(expert_scale) < 1.0f) {
+    // A small expert scale can bring an overflowing intermediate back into range.
+    return static_cast<float>(static_cast<double>(value) * channel_scale * expert_scale);
+  }
+  return scaled * expert_scale;
+}
+#endif
+
 // Native EXL3 and INT8-table CPTC experts. Each expert matrix [N outputs, K inputs] is one slab of N * row_bytes
 // bytes: the trellis tiles ((K/16) * (N/16) tiles, k-tile major), then suh (fp16[K]), svh (fp16[N]) and zero
 // padding. A matrix computes y = svh * H128(W^T H128(suh * x)) with normalized 128-point Hadamards; K and N are

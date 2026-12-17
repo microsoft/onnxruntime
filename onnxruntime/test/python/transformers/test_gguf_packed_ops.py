@@ -4644,20 +4644,19 @@ class TestGgufPackedOps(unittest.TestCase):
         got_big = sess_big.run(None, {"A_f32": a_big})[0]
         np.testing.assert_allclose(got_big, 8.0, rtol=1e-2, atol=1e-2)
 
-        # 6) CUDA graph capture fallback runs cleanly without W8A8 scratch over-allocation.
-        sess_cg = _make_session(model, w8a8_opt="1", cuda_graph=True)
-        a_cg = np.ascontiguousarray(a_ok, dtype=np.float32)
-        in_buf = _CudaDriverBuffer(a_cg.nbytes)
-        in_buf.copy_from_numpy(a_cg)
-        out_buf = _CudaDriverBuffer(512 * n * 4)
+        # 6) A graph-enabled session must use the BF16 path from the first warm-up through replay.
+        sess_cg = _make_session(hdr_model, w8a8_opt="1", cuda_graph=True)
+        in_buf = _CudaDriverBuffer(a_hdr.nbytes)
+        in_buf.copy_from_numpy(a_hdr)
+        out_buf = _CudaDriverBuffer(out_def.nbytes)
         binding = sess_cg.io_binding()
-        binding.bind_input("A_f32", "cuda", 0, np.float32, list(a_cg.shape), in_buf.data_ptr())
-        binding.bind_output("Y_f32", "cuda", 0, np.float32, [512, n], out_buf.data_ptr())
-        sess_cg.run_with_iobinding(binding)  # captures (falls back from W8A8 during capture)
-        sess_cg.run_with_iobinding(binding)  # replays
-        got_cg = out_buf.to_numpy_u8().view(np.float32).reshape(512, n)
-        self.assertTrue(np.isfinite(got_cg).all())
-        np.testing.assert_allclose(got_cg, sess_default.run(None, {"A_f32": a_ok})[0], rtol=1e-2, atol=1e-2)
+        binding.bind_input("A_f32", "cuda", 0, np.float32, list(a_hdr.shape), in_buf.data_ptr())
+        binding.bind_output("Y_f32", "cuda", 0, np.float32, list(out_def.shape), out_buf.data_ptr())
+        for phase in ("first warm-up", "second warm-up", "capture", "replay"):
+            with self.subTest(phase=phase):
+                sess_cg.run_with_iobinding(binding)
+                got_cg = out_buf.to_numpy_u8().view(np.float32).reshape(out_def.shape)
+                np.testing.assert_array_equal(got_cg, out_def)
         del sess_default, sess_w8a8, sess_det, sess_nan_w, sess_big, sess_cg
         gc.collect()
 
