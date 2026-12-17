@@ -388,6 +388,12 @@ void DispatchMatMulPackedSm90ByType(
 
 }  // namespace
 
+cudaError_t ProbeMatMulPackedBf16Sm90WgmmaKernels() {
+  cudaFuncAttributes attr{};
+  return cudaFuncGetAttributes(
+      &attr, MatMulPackedBf16Sm90WgmmaKernel<16, onnxruntime::contrib::gguf_quant::kGgmlTypeQ8_0, true, false>);
+}
+
 cudaError_t LaunchMatMulPackedBf16Sm90WgmmaCuda(
     cudaStream_t stream,
     const __nv_bfloat16* a,

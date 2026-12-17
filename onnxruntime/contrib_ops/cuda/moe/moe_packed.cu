@@ -7431,8 +7431,14 @@ Status GetMoEPackedBf16KernelSupport(int device_id, bool& supported, bool* sm90_
       CUDA_RETURN_IF_ERROR(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device_id));
       CUDA_RETURN_IF_ERROR(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device_id));
       if (major == 9 && minor == 0) {
-        CUDA_RETURN_IF_ERROR(InitMoEPackedSm90WgmmaKernels());
-        *sm90_wgmma_supported = true;
+        const cudaError_t sm90_err = InitMoEPackedSm90WgmmaKernels();
+        if (sm90_err == cudaSuccess) {
+          *sm90_wgmma_supported = true;
+        } else if (sm90_err == cudaErrorNoKernelImageForDevice || sm90_err == cudaErrorInvalidDeviceFunction) {
+          cudaGetLastError();
+        } else {
+          CUDA_RETURN_IF_ERROR(sm90_err);
+        }
       }
     }
 #endif

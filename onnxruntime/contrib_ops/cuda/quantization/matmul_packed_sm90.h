@@ -13,6 +13,8 @@ namespace cuda {
 
 struct MatMulPackedParams;
 
+cudaError_t ProbeMatMulPackedBf16Sm90WgmmaKernels();
+
 cudaError_t LaunchMatMulPackedBf16Sm90WgmmaCuda(
     cudaStream_t stream,
     const __nv_bfloat16* a,

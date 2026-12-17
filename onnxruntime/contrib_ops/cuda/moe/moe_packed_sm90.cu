@@ -695,6 +695,12 @@ cudaError_t SetMaxDynamicSmem(KernelT kernel, size_t smem_bytes) {
 
 cudaError_t InitMoEPackedSm90WgmmaKernels() {
   using namespace onnxruntime::contrib::gguf_quant;
+  cudaFuncAttributes probe_attr{};
+  const cudaError_t probe_err =
+      cudaFuncGetAttributes(&probe_attr, MoEPackedFc1SwiGLUSm90WgmmaKernel<kGgmlTypeQ8_0>);
+  if (probe_err != cudaSuccess) {
+    return probe_err;
+  }
   cudaError_t err = cudaSuccess;
   auto chk = [&](cudaError_t e) {
     if (err == cudaSuccess && e != cudaSuccess) err = e;
