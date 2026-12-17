@@ -2370,20 +2370,17 @@ Status LoadExtDataToTensorFromTensorProto(const Env& env, const std::filesystem:
 Status RegisterExternalDataLoadCandidateFromTensorProto(
     const Env& env, const std::filesystem::path& model_path,
     const ONNX_NAMESPACE::TensorProto& tensor_proto,
-    const IExternalDataLoader& ext_data_loader) {
+    const IExternalDataLoader& ext_data_loader,
+    ExternalDataFileCache* file_cache) {
   ORT_ENFORCE(HasExternalData(tensor_proto));
 
-  std::basic_string<ORTCHAR_T> tensor_proto_dir;
-  if (!model_path.empty()) {
-    ORT_RETURN_IF_ERROR(GetDirNameFromFilePath(model_path, tensor_proto_dir));
-  }
-
+  [[maybe_unused]] PathString external_data_rel_path;
   std::basic_string<ORTCHAR_T> external_data_file_path;
   FileOffsetType file_offset;
   SafeInt<size_t> raw_data_safe_len = 0;
-  ORT_RETURN_IF_ERROR(
-      GetExternalDataInfo(tensor_proto, tensor_proto_dir, external_data_file_path, file_offset, raw_data_safe_len));
-  ORT_RETURN_IF_ERROR(ValidateExternalFilePathForTensor(tensor_proto, model_path));
+  ORT_RETURN_IF_ERROR(ResolveExternalDataInfoForTensorProto(
+      model_path, tensor_proto, file_cache, external_data_rel_path,
+      external_data_file_path, file_offset, raw_data_safe_len, nullptr));
 
   size_t tensor_byte_size = 0;
   ORT_RETURN_IF_ERROR(GetSizeInBytesFromTensorProto<0>(tensor_proto, &tensor_byte_size));

@@ -264,6 +264,8 @@ Status RoiAlign<T>::Compute(OpKernelContext* context) const {
   const auto* rois_ptr = context->Input<Tensor>(1);
   const auto* batch_indices_ptr = context->Input<Tensor>(2);
 
+  ORT_RETURN_IF_ERROR(CheckROIAlignValidInput(X_ptr, rois_ptr, batch_indices_ptr));
+
   const auto& x_dims = X_ptr->Shape();
   const auto& rois_dims = rois_ptr->Shape();
   const auto& batch_indices_dims = batch_indices_ptr->Shape();
@@ -271,11 +273,6 @@ Status RoiAlign<T>::Compute(OpKernelContext* context) const {
   auto num_channels = x_dims[1];
   auto num_rois = batch_indices_dims[0];
   auto num_roi_cols = rois_dims[1];
-
-  auto status = CheckROIAlignValidInput(X_ptr, rois_ptr, batch_indices_ptr);
-  if (!status.IsOK()) {
-    return status;
-  }
 
   const T* rois_data = rois_ptr->Data<T>();
   const int64_t rois_size = rois_ptr->Shape().Size();
@@ -286,6 +283,11 @@ Status RoiAlign<T>::Compute(OpKernelContext* context) const {
   }
 
   auto& Y = *context->Output(0, {num_rois, num_channels, this->output_height_, this->output_width_});
+  if (Y.Shape().Size() == 0) {
+    return Status::OK();
+  }
+
+  ORT_RETURN_IF_ERROR(CheckSpatialDimensions(x_dims[2], x_dims[3]));
 
   RoiAlignForward<T>(Y.Shape(), X_ptr->Data<T>(), this->spatial_scale_,
                      x_dims[2],  // height

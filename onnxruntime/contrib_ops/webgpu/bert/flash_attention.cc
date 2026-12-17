@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <algorithm>
 #include <string>
 
 #include "contrib_ops/cpu/bert/multihead_attention_helper.h"
@@ -11,9 +12,9 @@
 #include "contrib_ops/webgpu/bert/turbo_quant_hadamard.h"
 #include "contrib_ops/webgpu/webgpu_contrib_kernels.h"
 
+#include "core/providers/webgpu/math/subgroup_matrix_config.h"
 #include "core/providers/webgpu/webgpu_supported_types.h"
 #include "core/providers/webgpu/webgpu_utils.h"
-#include "core/providers/webgpu/math/subgroup_matrix_config.h"
 
 using namespace onnxruntime::webgpu;
 using namespace ::onnxruntime::common;
@@ -1247,6 +1248,54 @@ Status FlashAttentionPagedDecodeVxReduceProgram::GenerateShaderCode(ShaderHelper
                              WGSL_TEMPLATE_VARIABLE(output, output));
 }
 
+constexpr uint32_t kPagedDecodeMatrixKeyTile = 64u;
+constexpr uint32_t kPagedDecodeMatrixWorkgroupSize = 256u;
+
+Status FlashAttentionPagedDecodeMatrixProgram::GenerateShaderCode(ShaderHelper& shader) const {
+  shader.AddInput("q", ShaderUsage::None);
+  shader.AddInput("key_cache", ShaderUsage::None);
+  const auto& value_cache = shader.AddInput("value_cache", ShaderUsage::None);
+  const auto& block_table = shader.AddInput("block_table", ShaderUsage::None);
+  const ShaderVariableHelper* seqlens_k = nullptr;
+  if (use_seqlen_k_) {
+    seqlens_k = &shader.AddInput("seqlens_k", ShaderUsage::None);
+  }
+  const ShaderVariableHelper* seqlens_q = nullptr;
+  if (use_seqlens_q_) {
+    seqlens_q = &shader.AddInput("seqlens_q", ShaderUsage::None);
+  }
+  const auto& out_split_vx = shader.AddOutput("out_split_vx", ShaderUsage::UseValueTypeAlias);
+  const auto& metadata = shader.AddOutput("metadata", ShaderUsage::None);
+  return WGSL_TEMPLATE_APPLY(shader, "bert/flash_attention_paged_decode_matrix.wgsl.template",
+                             WGSL_TEMPLATE_PARAMETER(has_local_window, local_window_),
+                             WGSL_TEMPLATE_PARAMETER(head_size_param, head_size_),
+                             WGSL_TEMPLATE_PARAMETER(is_causal, causal_),
+                             WGSL_TEMPLATE_PARAMETER(is_fp16, is_fp16_),
+                             WGSL_TEMPLATE_PARAMETER(n_reps_param, n_reps_),
+                             WGSL_TEMPLATE_PARAMETER(num_heads_param, num_heads_),
+                             WGSL_TEMPLATE_PARAMETER(q_tokens_param, q_tokens_),
+                             WGSL_TEMPLATE_PARAMETER(use_seqlen_k, use_seqlen_k_),
+                             WGSL_TEMPLATE_PARAMETER(use_seqlens_q, use_seqlens_q_),
+                             WGSL_TEMPLATE_VARIABLE(block_table, block_table),
+                             WGSL_TEMPLATE_VARIABLE(metadata, metadata),
+                             WGSL_TEMPLATE_VARIABLE(out_split_vx, out_split_vx),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(seqlens_k, seqlens_k),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(seqlens_q, seqlens_q),
+                             WGSL_TEMPLATE_VARIABLE(value_cache, value_cache));
+}
+
+Status FlashAttentionPagedDecodeMatrixReduceProgram::GenerateShaderCode(ShaderHelper& shader) const {
+  const auto& out_split_vx = shader.AddInput("out_split_vx", ShaderUsage::None);
+  const auto& metadata = shader.AddInput("metadata", ShaderUsage::None);
+  const auto& output = shader.AddOutput("output", ShaderUsage::UseValueTypeAlias);
+  return WGSL_TEMPLATE_APPLY(shader, "bert/flash_attention_paged_decode_matrix_reduce.wgsl.template",
+                             WGSL_TEMPLATE_PARAMETER(head_size_param, head_size_),
+                             WGSL_TEMPLATE_PARAMETER(num_heads_param, num_heads_),
+                             WGSL_TEMPLATE_VARIABLE(metadata, metadata),
+                             WGSL_TEMPLATE_VARIABLE(out_split_vx, out_split_vx),
+                             WGSL_TEMPLATE_VARIABLE(output, output));
+}
+
 Status ComputeFlashAttentionDecodeVxReduce(onnxruntime::webgpu::ComputeContext& context,
                                            const Tensor* out_split_vx,
                                            const Tensor* metadata,
@@ -1336,6 +1385,90 @@ Status ComputeFlashAttentionPagedDecodeVxReduce(onnxruntime::webgpu::ComputeCont
 
 namespace {
 
+// The split length must not depend on the total length, or a row would round differently in a 1-row call
+// and in a multi-row call. A window covers few keys, so it gets one key tile per split.
+uint32_t PagedDecodeMatrixChunk(int local_window_size) {
+  return local_window_size > 0 ? kPagedDecodeMatrixKeyTile : 256u;
+}
+
+uint32_t PagedDecodeMatrixNumSplits(uint32_t total_length, uint32_t q_tokens, int local_window_size) {
+  const uint32_t chunk = PagedDecodeMatrixChunk(local_window_size);
+  const uint32_t num_splits = std::max(1u, (total_length + chunk - 1u) / chunk);
+  if (local_window_size <= 0) {
+    return num_splits;
+  }
+  // A call reads at most q_tokens + local_window_size - 1 keys.
+  const uint32_t span = q_tokens + static_cast<uint32_t>(local_window_size) - 1u;
+  return std::min(num_splits, (span + chunk - 1u) / chunk + 1u);
+}
+
+}  // namespace
+
+bool CanApplyPagedDecodeMatrixShape(onnxruntime::webgpu::ComputeContext& context, const Tensor* Q,
+                                    const Tensor* key_cache, const Tensor* value_cache, const Tensor* block_table,
+                                    int batch_size, int num_heads, int kv_num_heads, int head_size, int q_tokens,
+                                    uint32_t total_length, uint32_t block_size, int local_window_size) {
+  const int32_t elem_type = Q->GetElementType();
+  const bool is_fp16 = elem_type == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16;
+  if ((!is_fp16 && elem_type != ONNX_NAMESPACE::TensorProto_DataType_FLOAT) ||
+      key_cache->GetElementType() != elem_type || value_cache->GetElementType() != elem_type || batch_size != 1) {
+    return false;
+  }
+  if (head_size != 32 && head_size != 64 && head_size != 128 && head_size != 256) {
+    return false;
+  }
+  if (num_heads < 8 || kv_num_heads <= 0 || num_heads % kv_num_heads != 0) {
+    return false;
+  }
+  const int n_reps = num_heads / kv_num_heads;
+  if (n_reps > 8 || q_tokens < 1) {
+    return false;
+  }
+  // Up to 8 tokens, or 16 with a local window if the score tile fits in workgroup storage.
+  const uint32_t tokens = static_cast<uint32_t>(q_tokens);
+  const uint32_t max_tokens = local_window_size > 0 ? 16u : 8u;
+  const uint32_t valid_rows = tokens * static_cast<uint32_t>(n_reps);
+  const uint32_t row_groups = kPagedDecodeMatrixWorkgroupSize / static_cast<uint32_t>(head_size / 4);
+  const uint32_t rows_per_thread = (valid_rows + row_groups - 1u) / row_groups;
+  if (tokens > max_tokens || rows_per_thread > 12 || block_size % kPagedDecodeMatrixKeyTile != 0) {
+    return false;
+  }
+  const auto component = is_fp16 ? wgpu::SubgroupMatrixComponentType::F16 : wgpu::SubgroupMatrixComponentType::F32;
+  if (!context.HasFeature(wgpu::FeatureName::Subgroups) ||
+      !context.HasWGSLLanguageFeature(wgpu::WGSLLanguageFeatureName::SubgroupId) ||
+      !SelectSubgroupMatrixConfig(context, {SubgroupMatrixConfig{component, wgpu::SubgroupMatrixComponentType::F32,
+                                                                 8, 8, 8, 32, false}})) {
+    return false;
+  }
+  // Scores, row max, sum and scale of the valid rows plus a spare row, and the QK staging tile.
+  const auto& limits = context.DeviceLimits();
+  const size_t storage =
+      ((static_cast<size_t>(valid_rows) + 1u) * (kPagedDecodeMatrixKeyTile + 3u) +
+       8u * kPagedDecodeMatrixKeyTile) *
+      sizeof(float);
+  // Q, K, V and the two length inputs take one binding each, and the block table and the split outputs take as many
+  // as their sizes need. A call that needs more bindings than the device allows falls back.
+  const uint64_t max_binding_size = limits.maxStorageBufferBindingSize;
+  const uint64_t split_rows = static_cast<uint64_t>(num_heads) * tokens *
+                              PagedDecodeMatrixNumSplits(total_length, tokens, local_window_size);
+  const uint64_t out_split_bytes = split_rows * static_cast<uint64_t>(head_size) * (is_fp16 ? 2u : 4u);
+  const uint64_t metadata_bytes = split_rows * 2u * sizeof(float);
+  const uint32_t bindings = 5u + GetStorageBufferSegmentCount(block_table->SizeInBytes(), max_binding_size) +
+                            GetStorageBufferSegmentCount(out_split_bytes, max_binding_size) +
+                            GetStorageBufferSegmentCount(metadata_bytes, max_binding_size);
+  return bindings <= limits.maxStorageBuffersPerShaderStage &&
+         out_split_bytes <= limits.maxBufferSize &&
+         metadata_bytes <= limits.maxBufferSize &&
+         limits.maxComputeWorkgroupStorageSize >= storage &&
+         limits.maxComputeInvocationsPerWorkgroup >= kPagedDecodeMatrixWorkgroupSize &&
+         limits.maxComputeWorkgroupSizeX >= kPagedDecodeMatrixWorkgroupSize &&
+         Q->SizeInBytes() <= limits.maxStorageBufferBindingSize &&
+         key_cache->SizeInBytes() <= limits.maxStorageBufferBindingSize &&
+         value_cache->SizeInBytes() <= limits.maxStorageBufferBindingSize;
+}
+
+namespace {
+
 bool CanApplyDensePrefill(const Tensor* Q, const WebgpuAttentionParameters& parameters,
                           onnxruntime::webgpu::ComputeContext& context,
                           const Tensor* block_table, uint32_t kv_cache_quantization_bits) {
@@ -1375,6 +1508,92 @@ bool CanApplySplitReduce(const Tensor* Q, const WebgpuAttentionParameters& param
 
 bool CanApplyPagedDecode(const Tensor* block_table, uint32_t kv_cache_quantization_bits) {
   return block_table != nullptr && kv_cache_quantization_bits == 0;
+}
+
+bool CanApplyPagedDecodeMatrix(const Tensor* Q, const Tensor* present_key, const Tensor* present_value,
+                               const Tensor* attention_bias, const Tensor* head_sink,
+                               const WebgpuAttentionParameters& parameters,
+                               onnxruntime::webgpu::ComputeContext& context, const Tensor* block_table,
+                               uint32_t block_size, uint32_t kv_cache_quantization_bits,
+                               int local_window_size, const Tensor* indirect_buffer_ptr) {
+  if (block_table == nullptr || kv_cache_quantization_bits != 0 || attention_bias != nullptr ||
+      head_sink != nullptr || indirect_buffer_ptr != nullptr || parameters.qkv_format_ != Q_K_V_BSNH ||
+      parameters.head_size_ != parameters.v_head_size_ || parameters.kv_num_heads_ <= 0 ||
+      parameters.n_reps != parameters.num_heads_ / parameters.kv_num_heads_) {
+    return false;
+  }
+  return CanApplyPagedDecodeMatrixShape(context, Q, present_key, present_value, block_table, parameters.batch_size_,
+                                        parameters.num_heads_, parameters.kv_num_heads_, parameters.head_size_,
+                                        parameters.sequence_length_,
+                                        static_cast<uint32_t>(parameters.total_sequence_length_), block_size,
+                                        local_window_size);
+}
+
+Status ApplyPagedDecodeMatrix(const Tensor* Q, const Tensor* present_key, const Tensor* present_value,
+                              Tensor* attn_output, const WebgpuAttentionParameters& parameters,
+                              onnxruntime::webgpu::ComputeContext& context, const Tensor* seqlen_k,
+                              const Tensor* seqlens_q, const Tensor* block_table, uint32_t block_size,
+                              int local_window_size) {
+  const uint32_t total_length = static_cast<uint32_t>(parameters.total_sequence_length_);
+  const bool local_window = local_window_size > 0;
+  const uint32_t chunk = PagedDecodeMatrixChunk(local_window_size);
+  const uint32_t num_splits = PagedDecodeMatrixNumSplits(
+      total_length, static_cast<uint32_t>(parameters.sequence_length_), local_window_size);
+
+  Tensor metadata = context.CreateGPUTensor(
+      DataTypeImpl::GetType<float>(),
+      TensorShape({parameters.batch_size_, parameters.num_heads_, parameters.sequence_length_, num_splits, 2}));
+  Tensor out_split_vx = context.CreateGPUTensor(
+      Q->DataType(),
+      TensorShape({parameters.batch_size_, parameters.num_heads_, parameters.sequence_length_, num_splits,
+                   parameters.head_size_}));
+
+  const bool use_seqlen_k = seqlen_k != nullptr;
+  const bool use_seqlens_q = seqlens_q != nullptr;
+  const float alpha = parameters.scale_ == 0.0f ? 1.f / sqrt(static_cast<float>(parameters.head_size_))
+                                                : parameters.scale_;
+  FlashAttentionPagedDecodeMatrixProgram program{parameters.head_size_, parameters.num_heads_, parameters.n_reps,
+                                                 parameters.sequence_length_, parameters.is_unidirectional_,
+                                                 Q->GetElementType() == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16,
+                                                 use_seqlen_k, use_seqlens_q, local_window};
+  program.AddInputs({{Q, ProgramTensorMetadataDependency::TypeAndRank, 1},
+                     {present_key, ProgramTensorMetadataDependency::TypeAndRank, 1},
+                     {present_value, ProgramTensorMetadataDependency::TypeAndRank, 4},
+                     {block_table, ProgramTensorMetadataDependency::TypeAndRank}});
+  if (use_seqlen_k) {
+    program.AddInput({seqlen_k, ProgramTensorMetadataDependency::None});
+  }
+  if (use_seqlens_q) {
+    program.AddInput({seqlens_q, ProgramTensorMetadataDependency::None});
+  }
+  program.AddOutputs({{&out_split_vx, ProgramTensorMetadataDependency::TypeAndRank, 4},
+                      {&metadata, ProgramTensorMetadataDependency::Rank, 2}});
+  program.SetUseSubgroupId(true)
+      .SetWorkgroupSize(kPagedDecodeMatrixWorkgroupSize)
+      .SetDispatchGroupSize(static_cast<uint32_t>(parameters.kv_num_heads_) * num_splits)
+      .CacheHint(parameters.head_size_, parameters.num_heads_, parameters.n_reps, parameters.sequence_length_,
+                 parameters.is_unidirectional_, use_seqlen_k, use_seqlens_q, local_window)
+      .AddUniformVariables({{total_length},
+                            {static_cast<uint32_t>(parameters.sequence_length_)},
+                            {alpha},
+                            {block_size},
+                            {chunk},
+                            {num_splits},
+                            {static_cast<uint32_t>(std::max(0, local_window_size))}});
+  if (context.HasFeature(wgpu::FeatureName::SubgroupSizeControl)) {
+    program.SetSubgroupSize(32);
+  }
+  ORT_RETURN_IF_ERROR(context.RunProgram(program));
+  // Splits past a sequence's end wrote zeros, so the reduce reads every split.
+  FlashAttentionPagedDecodeMatrixReduceProgram reduce{parameters.head_size_, parameters.num_heads_};
+  reduce.AddInputs({{&out_split_vx, ProgramTensorMetadataDependency::TypeAndRank, 4},
+                    {&metadata, ProgramTensorMetadataDependency::TypeAndRank, 2}});
+  reduce.AddOutput({attn_output, ProgramTensorMetadataDependency::TypeAndRank, 4})
+      .SetWorkgroupSize(kPagedDecodeMatrixWorkgroupSize)
+      .SetDispatchGroupSize(static_cast<uint32_t>(parameters.num_heads_ * parameters.sequence_length_))
+      .CacheHint(parameters.head_size_, parameters.num_heads_)
+      .AddUniformVariables({{num_splits}, {static_cast<uint32_t>(parameters.sequence_length_)}});
+  return context.RunProgram(reduce);
 }
 
 Status ApplyDensePrefill(const Tensor* Q, Tensor* present_key, Tensor* present_value,
@@ -1535,6 +1754,17 @@ Status ApplySplitReduce(const Tensor* Q, Tensor* present_key, Tensor* present_va
                         uint32_t block_size, uint32_t max_num_blocks_per_seq,
                         Tensor* indirect_buffer_ptr, uint32_t m_tile,
                         const Tensor* total_seqlen) {
+  if (CanApplyPagedDecodeMatrix(Q, present_key, present_value, attention_bias, head_sink, parameters, context,
+                                block_table, block_size, kv_cache_quantization_bits, local_window_size,
+                                indirect_buffer_ptr)) {
+    return ApplyPagedDecodeMatrix(Q, present_key, present_value, attn_output, parameters, context, seqlen_k,
+                                  seqlens_q, block_table, block_size, local_window_size);
+  }
+  if (block_table != nullptr && local_window_size > 0) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
+                           "FlashAttention (WebGPU): paged decode with a local window needs "
+                           "FlashAttentionPagedDecodeMatrix, which rejected this call.");
+  }
   constexpr uint32_t tile_size = 64;
   const bool use_seqlen_k = seqlen_k != nullptr;
   const bool use_seqlens_q = seqlens_q != nullptr;
