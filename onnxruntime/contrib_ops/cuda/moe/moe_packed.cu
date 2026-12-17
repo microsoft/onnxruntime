@@ -3192,13 +3192,17 @@ __global__ __launch_bounds__((kMaxSubTiles == 1) ? 128 : 256) void MoEPackedFc2B
 #pragma unroll
                   for (int j = 0; j < 4; ++j) {
                     const int e0 = static_cast<int>(((lql0 >> (8 * j + ql_shift)) & 0xFu) |
-                                                    (((lqh0 >> (8 * j + qh_shift)) & 3u) << 4)) - 32;
+                                                    (((lqh0 >> (8 * j + qh_shift)) & 3u) << 4)) -
+                                   32;
                     const int e1 = static_cast<int>(((lql1 >> (8 * j + ql_shift)) & 0xFu) |
-                                                    (((lqh1 >> (8 * j + qh_shift)) & 3u) << 4)) - 32;
+                                                    (((lqh1 >> (8 * j + qh_shift)) & 3u) << 4)) -
+                                   32;
                     const int o0 = static_cast<int>(((hql0 >> (8 * j + ql_shift)) & 0xFu) |
-                                                    (((hqh0 >> (8 * j + qh_shift)) & 3u) << 4)) - 32;
+                                                    (((hqh0 >> (8 * j + qh_shift)) & 3u) << 4)) -
+                                   32;
                     const int o1 = static_cast<int>(((hql1 >> (8 * j + ql_shift)) & 0xFu) |
-                                                    (((hqh1 >> (8 * j + qh_shift)) & 3u) << 4)) - 32;
+                                                    (((hqh1 >> (8 * j + qh_shift)) & 3u) << 4)) -
+                                   32;
                     e_vals[j] = dl_lo * static_cast<float>(e0);
                     e_vals[j + 4] = dl_lo * static_cast<float>(e1);
                     o_vals[j] = dl_hi * static_cast<float>(o0);

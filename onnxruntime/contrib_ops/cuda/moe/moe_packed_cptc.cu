@@ -701,8 +701,8 @@ template <int B>
 struct CptcPrefillPipePlan {
   static constexpr int kTileWords = trellis::RateTraits<B>::kTileWords;
   static constexpr int kCodeWords = 8 * 8 * kTileWords;
-  static constexpr int kActWords = 8 * 256;   // 64 routes x 128 B = 8192 B = 2048 u32
-  static constexpr int kScaleWords = 64;      // 64 floats
+  static constexpr int kActWords = 8 * 256;  // 64 routes x 128 B = 8192 B = 2048 u32
+  static constexpr int kScaleWords = 64;     // 64 floats
   static constexpr int kStageWords = kCodeWords + kActWords + kScaleWords;
   static constexpr int kStageBytes = kStageWords * 4;
   static constexpr int kStaticReserve = 1024;  // lut[128] + s_route[64] + overhead
