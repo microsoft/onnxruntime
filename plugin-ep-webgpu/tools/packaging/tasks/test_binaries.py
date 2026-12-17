@@ -140,15 +140,14 @@ class BuildBinariesCrossCompileTest(unittest.TestCase):
             self.assertNotIn("--build", configure)
             self.assertIn("--build", build)
             self.assertNotIn("--update", build)
-            host_tools_bin = (build_dir / "host_tools" / "Release" / "bin").as_posix()
+            host_tools_bin = (build_dir / "Release" / "host_tools" / "Release" / "bin").as_posix()
             for command in (configure, build):
                 self.assertEqual(command[2], "--use_vcpkg_ms_internal_asset_cache")
                 self.assertIn("--arm64", command)
                 self.assertIn(f"LLVM_TABLEGEN={host_tools_bin}/llvm-tblgen.exe", command)
                 self.assertIn(f"CLANG_TABLEGEN={host_tools_bin}/clang-tblgen.exe", command)
             steps.build_host_tablegen.assert_called_once_with(
-                build_dir / "Release" / "_deps/dawn-src/third_party/directx-shader-compiler/src",
-                build_dir / "host_tools",
+                build_dir / "Release", build_dir / "Release" / "host_tools"
             )
             self.assertEqual(
                 read_build_info(root / "binaries" / "win-arm64" / BUILD_INFO_FILENAME).platform, "win-arm64"

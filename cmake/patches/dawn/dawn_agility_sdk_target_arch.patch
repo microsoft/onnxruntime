@@ -1,7 +1,7 @@
 diff --git a/third_party/agility-sdk/CMakeLists.txt b/third_party/agility-sdk/CMakeLists.txt
 --- a/third_party/agility-sdk/CMakeLists.txt
 +++ b/third_party/agility-sdk/CMakeLists.txt
-@@ -36,8 +36,15 @@ target_compile_definitions(agility-sdk INTERFACE
+@@ -36,8 +36,16 @@ target_compile_definitions(agility-sdk INTERFACE
      DAWN_USE_AGILITY_SDK
  )
  
@@ -15,7 +15,8 @@ diff --git a/third_party/agility-sdk/CMakeLists.txt b/third_party/agility-sdk/CM
 +else()
 +    set(_agility_sdk_target_arch "${CMAKE_SYSTEM_PROCESSOR}")
 +endif()
-+if (_agility_sdk_target_arch MATCHES "ARM64|arm64|aarch64")
++# Match ARM64 exactly: an ARM64EC process loads x64 DLLs.
++if (_agility_sdk_target_arch MATCHES "^(ARM64|arm64|aarch64)$")
      set(_agility_sdk_bin_dir "${CMAKE_CURRENT_SOURCE_DIR}/src/build/native/bin/arm64")
  elseif (CMAKE_SIZEOF_VOID_P EQUAL 4)
      set(_agility_sdk_bin_dir "${CMAKE_CURRENT_SOURCE_DIR}/src/build/native/bin/win32")

@@ -150,7 +150,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
             "\n"
             "The target platform defaults to the host platform. Cross-compiling is supported for:\n"
             + "".join(f"  {target} on {host}\n" for host, target in CROSS_COMPILE_PLATFORMS)
-            + "A Windows arm64 cross build also builds DXC's tablegen tools for the host in <build-dir>/host_tools.\n"
+            + "A Windows arm64 cross build also builds DXC's tablegen tools for the host in <build-dir>/<config>/host_tools.\n"
             "\n"
             "On Windows, the task first gets the pinned Dawn Agility SDK package through the NuGet sources, so\n"
             "nuget.exe must be on PATH. The task checks that each binary matches the target architecture."

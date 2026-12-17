@@ -16,8 +16,8 @@ from _common import PackagingError, run_command
 
 CMAKE_GENERATOR = "Visual Studio 17 2022"
 
-# The DXC source directory in the build.py build directory of a config, as fetched with Dawn.
-_DXC_SOURCE_SUBDIR = Path("_deps/dawn-src/third_party/directx-shader-compiler/src")
+# The DXC source directory in the Dawn source directory.
+_DXC_SOURCE_SUBDIR = Path("third_party/directx-shader-compiler/src")
 # CMake cache variable -> DXC tablegen tool that the build runs.
 _DXC_TABLEGEN_TOOLS = {"LLVM_TABLEGEN": "llvm-tblgen", "CLANG_TABLEGEN": "clang-tblgen"}
 
@@ -102,7 +102,22 @@ def _host_tablegen_paths(host_tools_dir: Path) -> dict[str, Path]:
     return {name: host_tools_dir / "Release" / "bin" / f"{tool}.exe" for name, tool in _DXC_TABLEGEN_TOOLS.items()}
 
 
-def _host_tablegen_commands(dxc_source_dir: Path, host_tools_dir: Path) -> list[list[str]]:
+def _read_cmake_cache(cache_file: Path, names: Sequence[str]) -> dict[str, str]:
+    """Return the values of the given variables in a CMakeCache.txt."""
+    if not cache_file.is_file():
+        raise PackagingError(f"CMake cache not found: {cache_file}")
+    values = {}
+    for line in cache_file.read_text(encoding="utf-8", errors="replace").splitlines():
+        name, sep, value = line.partition("=")
+        if sep and not line.startswith(("#", "//")):
+            values[name.partition(":")[0]] = value
+    missing = [name for name in names if not values.get(name)]
+    if missing:
+        raise PackagingError(f"{cache_file} doesn't set {', '.join(missing)}.")
+    return {name: values[name] for name in names}
+
+
+def _host_tablegen_commands(cmake: str, dxc_source_dir: Path, host_tools_dir: Path) -> list[list[str]]:
     """Return the commands that build the DXC tablegen tools for an x64 Windows host from `dxc_source_dir`.
 
     DXC runs these tools during its build, so a cross-compiled build needs host builds of them. DXC's own support for
@@ -111,7 +126,7 @@ def _host_tablegen_commands(dxc_source_dir: Path, host_tools_dir: Path) -> list[
     """
     return [
         [
-            "cmake",
+            cmake,
             "-S",
             str(dxc_source_dir),
             "-B",
@@ -134,7 +149,7 @@ def _host_tablegen_commands(dxc_source_dir: Path, host_tools_dir: Path) -> list[
             "-DCLANG_FORMAT_EXE=",
         ],
         [
-            "cmake",
+            cmake,
             "--build",
             str(host_tools_dir),
             "--config",
@@ -146,10 +161,16 @@ def _host_tablegen_commands(dxc_source_dir: Path, host_tools_dir: Path) -> list[
     ]
 
 
-def _build_host_tablegen(dxc_source_dir: Path, host_tools_dir: Path) -> None:
+def _build_host_tablegen(config_build_dir: Path, host_tools_dir: Path) -> None:
+    """Build the host DXC tablegen tools from the DXC source of the configured build in `config_build_dir`.
+
+    The configured build's CMake cache gives the CMake executable that build.py used and the Dawn source directory.
+    """
+    cache = _read_cmake_cache(config_build_dir / "CMakeCache.txt", ("CMAKE_COMMAND", "Dawn_SOURCE_DIR"))
+    dxc_source_dir = Path(cache["Dawn_SOURCE_DIR"]) / _DXC_SOURCE_SUBDIR
     if not dxc_source_dir.is_dir():
         raise PackagingError(f"DXC source directory not found: {dxc_source_dir}")
-    for command in _host_tablegen_commands(dxc_source_dir, host_tools_dir):
+    for command in _host_tablegen_commands(cache["CMAKE_COMMAND"], dxc_source_dir, host_tools_dir):
         run_command(command)
     missing = [str(path) for path in _host_tablegen_paths(host_tools_dir).values() if not path.is_file()]
     if missing:
@@ -167,11 +188,12 @@ def cross_compile_arm64(
     `run_build_py(extra_build_py_args, actions)` runs the build-binaries build.py command with the given extra
     arguments and build.py actions.
     """
-    host_tools_dir = build_dir / "host_tools"
+    config_build_dir = build_dir / config
+    host_tools_dir = config_build_dir / "host_tools"
     tablegen_defines = [f"{name}={path.as_posix()}" for name, path in _host_tablegen_paths(host_tools_dir).items()]
     cross_build_py_args = [*extra_build_py_args, "--arm64", "--cmake_extra_defines", *tablegen_defines]
 
     # The host tools are built from the DXC source that the configure step fetches with Dawn.
     run_build_py(cross_build_py_args, ("--update",))
-    _build_host_tablegen(build_dir / config / _DXC_SOURCE_SUBDIR, host_tools_dir)
+    _build_host_tablegen(config_build_dir, host_tools_dir)
     run_build_py(cross_build_py_args, ("--build",))

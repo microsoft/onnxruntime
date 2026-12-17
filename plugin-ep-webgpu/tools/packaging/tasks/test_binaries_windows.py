@@ -146,5 +146,50 @@ class MirrorDawnAgilitySdkTest(unittest.TestCase):
         self.assertFalse(self.destination.exists())
 
 
+class BuildHostTablegenTest(unittest.TestCase):
+    def setUp(self):
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        self.root = Path(temp_dir.name)
+        self.config_build_dir = self.root / "build" / "Release"
+        self.config_build_dir.mkdir(parents=True)
+        # A custom FetchContent directory, as with --cmake_extra_defines FETCHCONTENT_BASE_DIR=<dir>.
+        self.dawn_source_dir = self.root / "fetched" / "dawn-src"
+        self.dxc_source_dir = self.dawn_source_dir / "third_party" / "directx-shader-compiler" / "src"
+        self.dxc_source_dir.mkdir(parents=True)
+        self.host_tools_dir = self.config_build_dir / "host_tools"
+
+    def write_cache(self, entries):
+        lines = ["# This is the CMakeCache file.", "// A comment"]
+        lines += [f"{name}:{kind}={value}" for name, kind, value in entries]
+        (self.config_build_dir / "CMakeCache.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def fake_build(self, command):
+        if "--build" in command:
+            for tool in ("llvm-tblgen", "clang-tblgen"):
+                path = self.host_tools_dir / "Release" / "bin" / f"{tool}.exe"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+
+    def test_uses_cmake_and_dawn_source_of_configured_build(self):
+        cmake = "C:/tools/cmake/bin/cmake.exe"
+        self.write_cache(
+            [("CMAKE_COMMAND", "INTERNAL", cmake), ("Dawn_SOURCE_DIR", "STATIC", self.dawn_source_dir.as_posix())]
+        )
+        with unittest.mock.patch.object(_binaries_windows, "run_command", side_effect=self.fake_build) as run:
+            _binaries_windows._build_host_tablegen(self.config_build_dir, self.host_tools_dir)
+
+        configure, build = (call.args[0] for call in run.call_args_list)
+        self.assertEqual(configure[0], cmake)
+        self.assertEqual(Path(configure[configure.index("-S") + 1]), self.dxc_source_dir)
+        self.assertEqual(Path(configure[configure.index("-B") + 1]), self.host_tools_dir)
+        self.assertEqual(build[:3], [cmake, "--build", str(self.host_tools_dir)])
+
+    def test_rejects_cache_without_dawn_source(self):
+        self.write_cache([("CMAKE_COMMAND", "INTERNAL", "cmake")])
+        with self.assertRaisesRegex(PackagingError, "doesn't set Dawn_SOURCE_DIR"):
+            _binaries_windows._build_host_tablegen(self.config_build_dir, self.host_tools_dir)
+
+
 if __name__ == "__main__":
     unittest.main()
