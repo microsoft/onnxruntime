@@ -1182,7 +1182,9 @@ __global__ void __launch_bounds__(Warps * 32) moe_gemv_int8_fused_finalize_decod
       d = fmaf(wh.x, ah.x, d);
       d = fmaf(wh.y, ah.y, d);
     }
-    acc = fmaf(s_coef[warp][c / kRowChunks], d, acc);
+    // Skip, not multiply by zero: a row of a non-local expert may be unwritten (NaN or Inf).
+    const float coef = s_coef[warp][c / kRowChunks];
+    acc = coef != 0.f ? fmaf(coef, d, acc) : acc;
   }
 #pragma unroll
   for (int offset = 16; offset > 0; offset >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, offset);

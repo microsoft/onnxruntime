@@ -27,7 +27,6 @@
 #include <limits>
 #include <random>
 #include <sstream>
-#include <string>
 
 // Ignore CUTLASS warnings about type punning
 #ifdef __GNUC__
@@ -126,19 +125,8 @@ inline bool MoeFusedRoutingDisabledByEnv() {
 // 64 < num_experts <= 256 and the expert-parallel INT8 FC2 fused-finalize GEMV. Enabled by
 // default; set ORT_QMOE_DECODE_FAST=0 to run the previous kernels instead (A/B comparison).
 inline bool QMoeDecodeFastEnabled() {
-  static const bool enabled = [] {
-#if defined(_WIN32)
-    char* env = nullptr;
-    size_t env_len = 0;
-    const bool off = _dupenv_s(&env, &env_len, "ORT_QMOE_DECODE_FAST") == 0 && env != nullptr &&
-                     std::string(env) == "0";
-    std::free(env);
-    return !off;
-#else
-    const char* env = std::getenv("ORT_QMOE_DECODE_FAST");
-    return !(env != nullptr && std::string(env) == "0");
-#endif
-  }();
+  static const bool enabled =
+      onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_DECODE_FAST", 1) != 0;
   return enabled;
 }
 
@@ -697,14 +685,19 @@ __global__ void fusedRoutingBuildExpertMapsSingleTokenKernel(
   }
 }
 
-// WarpSoftmaxTopN is called out of line here on purpose: inlining its kItemsPerLane == 8
+// On MSVC builds WarpSoftmaxTopN is called out of line on purpose: inlining its kItemsPerLane == 8
 // instantiation into fusedRoutingBuildExpertMapsSingleTokenWarpTopKKernel crashes cicc
 // (CUDA 12.8 with MSVC 14.44, sm_86) in the device optimizer. The kernel runs one warp per
-// token, so the extra call is negligible.
+// token, so the extra call is negligible. Other host compilers keep it inlined.
+#if defined(_MSC_VER)
+#define ORT_FUSED_ROUTING_TOPK_INLINE __noinline__
+#else
+#define ORT_FUSED_ROUTING_TOPK_INLINE __forceinline__
+#endif
 template <typename T, int kItemsPerLane>
-__device__ __noinline__ void warpSoftmaxTopNNoInline(const T* row_logits, int num_experts, int k,
-                                                     bool normalize_scales, uint64_t (&keys)[kItemsPerLane],
-                                                     float (&probs)[kItemsPerLane], float& denom) {
+__device__ ORT_FUSED_ROUTING_TOPK_INLINE void warpSoftmaxTopNFusedRouting(const T* row_logits, int num_experts, int k,
+                                                                          bool normalize_scales, uint64_t (&keys)[kItemsPerLane],
+                                                                          float (&probs)[kItemsPerLane], float& denom) {
   onnxruntime::cuda::topk::WarpSoftmaxTopN<T, kItemsPerLane>(row_logits, num_experts, k, normalize_scales, keys,
                                                              probs, denom);
 }
@@ -734,8 +727,8 @@ __global__ void fusedRoutingBuildExpertMapsSingleTokenWarpTopKKernel(
   uint64_t keys[kItemsPerLane];
   float probs[kItemsPerLane];
   float denom;
-  warpSoftmaxTopNNoInline<T, kItemsPerLane>(router_logits, num_experts, k, normalize_routing_weights, keys, probs,
-                                            denom);
+  warpSoftmaxTopNFusedRouting<T, kItemsPerLane>(router_logits, num_experts, k, normalize_routing_weights, keys, probs,
+                                                denom);
 
   int selected[kItemsPerLane];
 #pragma unroll
