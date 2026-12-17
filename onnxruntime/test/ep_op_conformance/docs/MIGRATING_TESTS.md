@@ -56,8 +56,9 @@ added; it is not excluded from migration.
    the two, and migrate only the generic part.
    Likewise, a test that also checks data types the exporter does not support keeps those checks, as
    `MathOpTest.Mul_float16` and `MathOpTest.Mul_bfloat16` do for the float32 case migrated from `MathOpTest.Mul_float`.
-2. Add the export call locally and run the test on CPU; the exporter writes the JSON only if the test passes. Remove
-   the export call afterwards.
+2. Add the export call locally and run the test on CPU; the exporter writes the JSON only if the test passes. If the
+   infrastructure doesn't [support the test](#supported-subset) yet, add support first, or keep the unsupported
+   variants in C++. Remove the export call afterwards.
    Review the JSON: it must reflect authored expected values and comparison policy, not observed EP outputs.
 3. Add the exported case object, from the `cases` array of the exported file, to its operator's definition file. Run
    the generated case on the built-in EPs with `onnxruntime_provider_test`, alongside the original C++ test. Audit
@@ -105,7 +106,8 @@ Check that:
 
 - Every parameter and loop variant of the C++ test has a corresponding case.
 - Every assertion is preserved, including checks made after `Run()` or `GetFetches()` that the exporter does not
-  capture.
+  capture. If the suite can't represent an assertion, the test can't be migrated yet; the check is not weakened or
+  dropped.
 - Session and run settings, data types, shapes, attributes, and initializer roles match.
 - Expected errors and lifecycle behavior are preserved. The suite doesn't support them yet, so tests that check them
   can't be migrated until it does.
@@ -113,9 +115,3 @@ Check that:
   A pass on CPU only, or with the node optimized away, skipped, or run on another EP, does not count.
 - Each profile skip added for the case has a reason, and the EP doesn't support the case.
 - Provider-specific or host-specific assertions have a recorded owner.
-
-To reproduce a C++ test's applicability and execution, record its source revision, build configuration, test filter,
-random seed, runtime, device, and CI lane.
-
-A required assertion that the suite cannot represent blocks the migration. Extend the suite instead of weakening or
-skipping the check.
