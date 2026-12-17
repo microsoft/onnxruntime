@@ -38,7 +38,9 @@ ONNX_OPERATOR_KERNEL_EX(
         .TypeConstraint("T", DataTypeImpl::GetTensorType<MLFloat16>())
         .TypeConstraint("T_CACHE", DataTypeImpl::GetTensorType<MLFloat16>())
         .TypeConstraint("T_KV_SCALE", DataTypeImpl::GetTensorType<float>())
+        .TypeConstraint("T_PARAM", DataTypeImpl::GetTensorType<float>())
         .TypeConstraint("S", DataTypeImpl::GetTensorType<int32_t>())
+        .TypeConstraint("TI64", DataTypeImpl::GetTensorType<int64_t>())
         .InputMemoryType(OrtMemTypeCPUInput, 16)
         .MayInplace(3, 1)
         .MayInplace(4, 2),
@@ -482,9 +484,20 @@ PagedAttention::PagedAttention(const OpKernelInfo& info) : WebGpuKernel(info) {
   v_head_size_ = static_cast<int>(info.GetAttrOrDefault<int64_t>("v_head_size", 0));
   rotary_offset_ = static_cast<int>(info.GetAttrOrDefault<int64_t>("rotary_offset", 0));
   use_smooth_softmax_ = info.GetAttrOrDefault<int64_t>("use_smooth_softmax", 0) == 1;
+  // Any non-default value, including an invalid negative or NaN one, requests an unsupported extension.
+  ORT_ENFORCE(info.GetAttrOrDefault<float>("qk_clip", 0.0f) == 0.0f &&
+                  info.GetAttrOrDefault<float>("rel_clip", 0.0f) == 0.0f &&
+                  info.GetAttrOrDefault<int64_t>("v_rms_norm", 0) == 0 &&
+                  info.GetAttrOrDefault<float>("log_scale_alpha", 0.0f) == 0.0f,
+              "WebGPU PagedAttention does not support relative-position attention / QK-clip / V-RMSNorm / "
+              "log-temperature extensions (CUDA only).");
 }
 
 Status PagedAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext& context) const {
+  for (int idx = 17; idx <= 23; ++idx) {
+    ORT_RETURN_IF(context.InputCount() > idx && context.Input<Tensor>(idx) != nullptr,
+                  "WebGPU PagedAttention does not support extended input ", idx, " (CUDA only).");
+  }
   // See docs/design/webgpu_paged_attention.md for the phased plan and reuse strategy.
   const Tensor* query = context.Input<Tensor>(0);
   const Tensor* key = context.Input<Tensor>(1);
@@ -824,29 +837,43 @@ Status PagedAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext& cont
                                   static_cast<uint64_t>(max_seqlen_q) *
                                   static_cast<uint64_t>(parameters.hidden_size) * sizeof(MLFloat16);
   const bool has_local_window = local_window_size_ > 0;
-  const bool use_direct_paged_decode = max_seqlen_q < 32 && !has_local_window;
+  const bool uniform_q_lens =
+      static_cast<int64_t>(parameters.batch_size) * max_seqlen_q == parameters.token_count;
+  // A windowed call reads the paged cache directly only on FlashAttentionPagedDecodeMatrix. Every other
+  // windowed call gathers K/V. This must match the gate in ApplySplitReduce.
+  const bool windowed_matrix_decode =
+      has_local_window && max_seqlen_q < 32 && uniform_q_lens &&
+      head_sink == nullptr && !context.KvCacheQuantizationEnabled() &&
+      CanApplyPagedDecodeMatrixShape(context, query, key_cache_out, value_cache_out, block_table,
+                                     parameters.batch_size, parameters.num_heads, parameters.kv_num_heads,
+                                     parameters.head_size, static_cast<int>(max_seqlen_q), max_kv_len,
+                                     static_cast<uint32_t>(parameters.block_size), local_window_size_);
+  const bool use_direct_paged_decode = max_seqlen_q < 32 && (!has_local_window || windowed_matrix_decode);
   // Direct-paged prefill is only safe when the fused paged-prefill shader
   // will actually run for this (adapter, dtype, shape, block_size) tuple.
   // If the helper rejects, dense FA would interpret the paged cache as a
   // BSNH tensor. Same predicate is consulted by ApplyFlashAttention.
   const bool is_fp16_q =
       query->GetElementType() == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16;
+  // Windowed calls require the FP32 softmax in matrix prefill or the dense fallback.
   const bool use_direct_paged_prefill =
-      !has_local_window && head_sink == nullptr &&
+      head_sink == nullptr &&
       CanApplyFlashAttentionPagedPrefill(context, is_fp16_q,
                                          static_cast<int>(max_seqlen_q),
                                          parameters.head_size,
-                                         parameters.block_size);
+                                         parameters.block_size) &&
+      (!has_local_window ||
+       (uniform_q_lens &&
+        SelectPagedPrefillSubgroupMatrixConfig(context, *query, *key_cache_out, *value_cache_out,
+                                               parameters.batch_size, max_seqlen_q, parameters.head_size,
+                                               static_cast<uint32_t>(parameters.block_size))
+            .has_value()));
   const bool use_direct_paged_attention = use_direct_paged_decode || use_direct_paged_prefill;
   // Unpack/Repack fast paths (see full explanation below at the Q/output view
   // construction). skip_unpack_repack must be computed before the
   // q_padded_bytes check because those fast paths do not allocate q_padded /
   // output_padded and legitimately exceed the binding limit on sparse varlen
   // batches (B * max_seqlen_q * hidden > limit while token_count * hidden fits).
-  const bool uniform_q_lens =
-      (static_cast<int64_t>(parameters.batch_size) *
-           static_cast<int64_t>(max_seqlen_q) ==
-       static_cast<int64_t>(parameters.token_count));
   const bool varlen_mode = !uniform_q_lens && use_direct_paged_prefill;
   const bool skip_unpack_repack = uniform_q_lens || varlen_mode;
   const uint64_t kv_padded_bytes = static_cast<uint64_t>(parameters.batch_size) *

@@ -155,6 +155,8 @@ class CUDAExecutionProvider : public IExecutionProvider {
  private:
   mutable std::mutex captured_host_buffers_mutex_;
   mutable std::vector<std::shared_ptr<void>> captured_host_buffers_;
+  void RegisterSharedExpertBridgeOutputs(const onnxruntime::GraphViewer& graph,
+                                         const std::vector<std::unique_ptr<ComputeCapability>>& capabilities) const;
   std::shared_ptr<onnxruntime::cuda::QMoESessionController> qmoe_controller_;
   std::shared_ptr<SessionBudgetAccount> session_budget_account_;
 

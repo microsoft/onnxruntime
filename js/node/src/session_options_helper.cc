@@ -11,6 +11,12 @@
 #include "common.h"
 #include "session_options_helper.h"
 #include "tensor_helper.h"
+#ifdef ORT_NODEJS_TEST_EP_CONTEXT
+#include <algorithm>
+#include <string_view>
+
+#include "ort_singleton_data.h"
+#endif
 #ifdef USE_CUDA
 #include "core/providers/cuda/cuda_provider_options.h"
 #endif
@@ -166,6 +172,16 @@ void ParseExecutionProviders(const Napi::Array epList, Ort::SessionOptions& sess
     // CPU execution provider
     if (name == "cpu") {
       // TODO: handling CPU EP options
+#ifdef ORT_NODEJS_TEST_EP_CONTEXT
+    } else if (name == "example_ep") {
+      auto& env = OrtSingletonData::GetOrtObjects()->env;
+      auto devices = env.GetEpDevices();
+      auto device = std::find_if(devices.begin(), devices.end(), [](const auto& candidate) {
+        return std::string_view(candidate.EpName()) == "example_ep";
+      });
+      ORT_NAPI_THROW_ERROR_IF(device == devices.end(), epList.Env(), "Test EP device was not found.");
+      sessionOptions.AppendExecutionProvider_V2(env, {*device}, std::unordered_map<std::string, std::string>{});
+#endif
 #ifdef USE_CUDA
     } else if (name == "cuda") {
       OrtCUDAProviderOptionsV2* options;

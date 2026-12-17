@@ -477,6 +477,8 @@ Status QMoE::ComputeInternal(ComputeContext& context) const {
                                 fc2_expert_weight_bits_,
                                 fc3_expert_weight_bits_},
       is_fused_swiglu, block_size_));
+  ORT_RETURN_IF(router_logits->DataType() != hidden_state->DataType(),
+                "WebGPU QMoE requires router_probs and input to share the same element type.");
   ORT_RETURN_IF(router_weights && router_weights->Shape() != router_logits->Shape(),
                 "router_weights must have the same shape as router_probs; got ",
                 router_weights->Shape(), " and ", router_logits->Shape());
@@ -896,6 +898,7 @@ ONNX_OPERATOR_KERNEL_EX(
     kWebGpuExecutionProvider,
     (*KernelDefBuilder::Create())
         .TypeConstraint("T", WebGpuSupportedFloatTypes())
+        .TypeConstraint("T_ROUTER", WebGpuSupportedFloatTypes())
         .TypeConstraint("T1", QMoET1Constraint())
         .TypeConstraint("T2", WebGpuSupportedFloatTypes()),
     QMoE);

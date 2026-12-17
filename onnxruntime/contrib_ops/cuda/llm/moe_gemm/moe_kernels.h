@@ -115,7 +115,9 @@ struct MOEParallelismConfig {
 };
 
 struct QuantParams {
-  int tensor_core_min_rows = 33;  // 0 disables tensor-core INT4 GEMV.
+  int tensor_core_min_rows = 33;   // 0 disables tensor-core INT4 GEMV.
+  int w4a8_prefill_min_rows = -1;  // -1: auto (128 on SM120, 0 elsewhere); 0: off; >0: min num_rows.
+  int w4a8_prefill_act_mode = 2;   // 0: per-row, 1: per-32-group, 2: hybrid (FC1 per-row, FC2 per-32-group).
   // Int weight only quantization params
   struct
   {

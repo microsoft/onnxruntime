@@ -51,7 +51,7 @@ class QLoRAOutputProgram final : public Program<QLoRAOutputProgram> {
                                           {"M", ProgramUniformVariableDataType::Uint32});
   Status GenerateShaderCode(ShaderHelper& shader) const override {
     const auto& base = shader.AddInput("base");
-    const auto& lora_t = shader.AddInput("lora_t");
+    const auto& lora_t = shader.AddInput("lora_t", ShaderUsage::None);
     const auto& lora_b = shader.AddInput("lora_b");
     const auto& lora_b_scales = shader.AddInput("lora_b_scales");
     const auto& output = shader.AddOutput("output", ShaderUsage::UseElementTypeAlias);
@@ -177,7 +177,7 @@ class MatMulNBitsQLoRA final : public WebGpuKernel {
     const auto subgroup_m = narrow<uint32_t>(helper.M());
     const bool base_subgroup_matrix =
         fuse_up && CanApplySubgroupMatrixMatMulNBits(
-                       context, accuracy_level, 32, narrow<uint32_t>(helper.OutputOffsets().size()),
+                       context, 32, narrow<uint32_t>(helper.OutputOffsets().size()),
                        narrow<uint32_t>(n), narrow<uint32_t>(k), 4, x->IsDataType<MLFloat16>(),
                        base_subgroup_matrix_config, subgroup_m, false);
     if (rank_a != 0 && base_subgroup_matrix && base_subgroup_matrix_config->Is(8, 16, 16)) {

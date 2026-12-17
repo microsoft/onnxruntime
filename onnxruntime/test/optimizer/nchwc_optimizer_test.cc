@@ -15,6 +15,7 @@
 #include "test/util/include/inference_session_wrapper.h"
 #include <array>
 #include <cmath>
+#include <limits>
 
 #include "gtest/gtest.h"
 
@@ -237,6 +238,58 @@ void NchwcOptimizerTester(const std::function<void(NchwcTestHelper& helper)>& bu
 }
 
 #ifndef DISABLE_CONTRIB_OPS
+
+TEST(NchwcOptimizerTests, UpsampleRejectsOutputDimensionOverflow) {
+  const auto channels = static_cast<int64_t>(MlasNchwcGetBlockSize());
+  if (channels <= 1) {
+    GTEST_SKIP() << "NCHWc is not supported on this platform.";
+  }
+
+  constexpr auto error = "NCHWc Upsample output dimension overflows int64";
+  for (int axis : {2, 3}) {
+    for (bool dynamic : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "axis=" << axis << ", dynamic=" << dynamic);
+      const std::unordered_map<std::string, int> domain_to_version{{kOnnxDomain, 18}, {kMSNchwcDomain, 1}};
+      Model model("nchwc_upsample_overflow", false, {}, {}, {}, domain_to_version, {},
+                  DefaultLoggingManager().DefaultLogger(), ModelOptions(true, true));
+      Graph& graph = model.MainGraph();
+      NchwcTestHelper helper(graph);
+
+      // An empty batch tests shape validation without performing any upsampling.
+      const std::vector<int64_t> shape{0, channels, 2, 2};
+      ONNX_NAMESPACE::TypeProto type;
+      auto& tensor_type = *type.mutable_tensor_type();
+      tensor_type.set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+      for (int64_t dim : shape) {
+        tensor_type.mutable_shape()->add_dim()->set_dim_value(dim);
+      }
+      if (dynamic) {
+        tensor_type.mutable_shape()->mutable_dim(axis)->set_dim_param("spatial");
+      }
+
+      auto* input = helper.MakeInput<float>(shape, type);
+      Node& upsample = helper.AddNode("Upsample", {input}, {helper.MakeOutput()}, kMSNchwcDomain);
+      std::vector<int64_t> scales{1, 1, 1, 1};
+      scales[axis] = std::numeric_limits<int64_t>::max();
+      upsample.AddAttribute("scales", scales);
+
+      if (!dynamic) {
+        EXPECT_STATUS_NOT_OK_AND_HAS_SUBSTR(graph.Resolve(), error);
+        continue;
+      }
+
+      ASSERT_STATUS_OK(graph.Resolve());
+      SessionOptions options;
+      options.graph_optimization_level = TransformerLevel::Default;
+      InferenceSessionWrapper session{options, GetEnvironment()};
+      const auto data = model.ToProto().SerializeAsString();
+      ASSERT_STATUS_OK(session.Load(data.data(), static_cast<int>(data.size())));
+      ASSERT_STATUS_OK(session.Initialize());
+      std::vector<OrtValue> fetches;
+      EXPECT_STATUS_NOT_OK_AND_HAS_SUBSTR(session.Run(RunOptions{}, helper.feeds_, helper.output_names_, &fetches), error);
+    }
+  }
+}
 
 TEST(NchwcOptimizerTests, ConvWithZeroOutputChannelsIsNotTransformed) {
   for (bool no_bias : {false, true}) {
