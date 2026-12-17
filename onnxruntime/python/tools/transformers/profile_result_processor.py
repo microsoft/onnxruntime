@@ -168,12 +168,8 @@ def parse_node_results(sess_time, kernel_time_only=False, threshold=0):
             )
 
             if "provider" in item["args"]:
-                if item["args"]["provider"] == "CPUExecutionProvider":
-                    device = "CPU"
-                elif item["args"]["provider"] == "CUDAExecutionProvider":
-                    device = "CUDA"
-                elif item["args"]["provider"] == "DmlExecutionProvider":
-                    device = "DML"
+                provider = item["args"]["provider"]
+                device = "DML" if provider == "DmlExecutionProvider" else provider.removesuffix("ExecutionProvider")
 
                 if node_name not in node_provider:
                     node_provider[node_name] = device
