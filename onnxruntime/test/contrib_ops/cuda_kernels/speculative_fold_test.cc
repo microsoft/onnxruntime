@@ -103,13 +103,13 @@ struct Fixture {
   }
 
   Status Run(int rows, int head_rows, bool in_place = true, cudaStream_t stream = nullptr,
-             bool use_active_verify_rows = false) {
+             bool use_active_verify_rows = false, const int64_t* active_rows_ptr = nullptr) {
     in_place_ = in_place;
     return fold::LaunchPrefixCommit(tokens.data, ids.data, status.data, 2, ctl.data,
                                     in_place ? ctl.data : ctl_out.data, context.data,
                                     in_place ? context.data : context_out.data, prefixes.data, ptrs.data,
                                     head_c.data, rows, head_rows, batch, ids_stride, kCtlWords, 2 * kMaxRows,
-                                    use_active_verify_rows, stream);
+                                    use_active_verify_rows, active_rows_ptr, stream);
   }
 
   std::vector<int64_t> Ctl() const { return in_place_ ? ctl.Read() : ctl_out.Read(); }
@@ -340,6 +340,31 @@ TEST_F(FoldContribTest, CapturedGraphReplaysWithFreshAcceptance) {
     Check(cudaGraphLaunch(executable, stream));
     Check(cudaStreamSynchronize(stream));
     ExpectCommitted(f, 4, 0, accepted, 0);
+  }
+  Check(cudaGraphExecDestroy(executable));
+  Check(cudaGraphDestroy(graph));
+  Check(cudaStreamDestroy(stream));
+}
+
+TEST_F(FoldContribTest, CapturedGraphReplaysWithFreshActiveRows) {
+  Fixture f;
+  Buffer<int64_t> active_rows(1);
+  cudaStream_t stream{};
+  cudaGraph_t graph{};
+  cudaGraphExec_t executable{};
+  Check(cudaStreamCreate(&stream));
+  f.Reset(kMaxRows, kMaxRows - 1);
+  Check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+  ASSERT_TRUE(f.Run(kMaxRows, kMaxRows, true, stream, false, active_rows.data).IsOK());
+  Check(cudaStreamEndCapture(stream, &graph));
+  Check(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0));
+  for (int rows : {3, kMaxRows, 5}) {
+    SCOPED_TRACE(rows);
+    f.Reset(kMaxRows, kMaxRows - 1);
+    active_rows.Upload({rows});
+    Check(cudaGraphLaunch(executable, stream));
+    Check(cudaStreamSynchronize(stream));
+    ExpectCommitted(f, rows, 0, rows - 1, 0);
   }
   Check(cudaGraphExecDestroy(executable));
   Check(cudaGraphDestroy(graph));

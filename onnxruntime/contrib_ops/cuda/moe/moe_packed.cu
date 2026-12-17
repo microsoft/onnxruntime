@@ -4065,10 +4065,18 @@ __global__ __launch_bounds__(256) void MoEPackedFinalizeKernel(
     int num_rows,
     int hidden_size,
     int k,
-    CudaT* __restrict__ output) {
+    CudaT* __restrict__ output,
+    const int64_t* __restrict__ d_active_rows = nullptr) {
   const int row = static_cast<int>(blockIdx.y);
   const int col = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
-  if (row >= num_rows || col >= hidden_size) return;
+  int eff_rows = num_rows;
+  if (d_active_rows != nullptr) {
+    const int64_t ar = *d_active_rows;
+    if (ar > 0 && ar < static_cast<int64_t>(num_rows)) {
+      eff_rows = static_cast<int>(ar);
+    }
+  }
+  if (row >= eff_rows || col >= hidden_size) return;
 
   const float* scales = topk_scales + static_cast<int64_t>(row) * k;
   const CudaT* row_fc2 = fc2_out + static_cast<int64_t>(row) * k * hidden_size + col;
@@ -5710,7 +5718,8 @@ Status DispatchMoEPackedCuda(
     const dim3 fin_grid(static_cast<unsigned int>((params.hidden_size + 255) / 256),
                         static_cast<unsigned int>(params.num_rows));
     MoEPackedFinalizeKernel<CudaT><<<fin_grid, 256, 0, stream>>>(
-        fc2_out, topk_scales, params.num_rows, params.hidden_size, params.k, output);
+        fc2_out, topk_scales, params.num_rows, params.hidden_size, params.k, output,
+        can_fuse_topk_tiles ? d_active_rows : nullptr);
   }
   return CUDA_CALL(cudaGetLastError());
 }

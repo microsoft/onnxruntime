@@ -177,7 +177,7 @@ class MatMulNBitsQLoRA final : public WebGpuKernel {
     const auto subgroup_m = narrow<uint32_t>(helper.M());
     const bool base_subgroup_matrix =
         fuse_up && CanApplySubgroupMatrixMatMulNBits(
-                       context, accuracy_level, 32, narrow<uint32_t>(helper.OutputOffsets().size()),
+                       context, 32, narrow<uint32_t>(helper.OutputOffsets().size()),
                        narrow<uint32_t>(n), narrow<uint32_t>(k), 4, x->IsDataType<MLFloat16>(),
                        base_subgroup_matrix_config, subgroup_m, false);
     if (rank_a != 0 && base_subgroup_matrix && base_subgroup_matrix_config->Is(8, 16, 16)) {

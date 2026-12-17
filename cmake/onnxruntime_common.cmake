@@ -163,6 +163,13 @@ endif()
 
 source_group(TREE ${REPO_ROOT} FILES ${onnxruntime_common_src})
 
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND
+   CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 15 AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 16)
+  # GCC 15's libstdc++ emits -Wmaybe-uninitialized when formatting wide chrono timestamps.
+  set_property(SOURCE "${ONNXRUNTIME_ROOT}/core/common/logging/logging.cc" APPEND
+               PROPERTY COMPILE_OPTIONS "-Wno-error=maybe-uninitialized")
+endif()
+
 onnxruntime_add_static_library(onnxruntime_common ${onnxruntime_common_src})
 if(WIN32)
   if("cxx_std_23" IN_LIST CMAKE_CXX_COMPILE_FEATURES)

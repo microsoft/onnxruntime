@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <mutex>
 #include <type_traits>
 
 #include "contrib_ops/cpu/quantization/gguf_quant_tables.h"
@@ -1030,15 +1031,17 @@ Status Exl3PrepareKernel(size_t smem) {
   int dev = 0;
   const int req = static_cast<int>(smem);
   if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
-    const int prev = configured_smem[dev].load(std::memory_order_acquire);
-    if (prev > req) return Status::OK();
+    if (configured_smem[dev].load(std::memory_order_acquire) > req) return Status::OK();
+    // Serialize the attribute update with the cache update: otherwise a concurrent smaller request can
+    // lower the driver limit after a larger one has been recorded, and later large launches would fail.
+    static std::mutex configure_mutex;
+    std::lock_guard<std::mutex> lock(configure_mutex);
+    if (configured_smem[dev].load(std::memory_order_acquire) > req) return Status::OK();
     if (req > 0) {
       CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, req));
     }
     CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
-    int cur = prev;
-    while (cur <= req && !configured_smem[dev].compare_exchange_weak(cur, req + 1, std::memory_order_acq_rel)) {
-    }
+    configured_smem[dev].store(req + 1, std::memory_order_release);
     return Status::OK();
   }
   static_cast<void>(cudaGetLastError());

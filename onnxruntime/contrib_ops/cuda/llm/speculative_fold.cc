@@ -3,6 +3,7 @@
 
 #include "contrib_ops/cuda/llm/speculative_fold.h"
 #include "core/providers/cuda/cuda_kernel.h"
+#include "core/providers/cuda/decode_active_rows.h"
 #include "core/common/safeint.h"
 #include <climits>
 
@@ -62,6 +63,8 @@ class SpeculativePrefixCommit final : public CudaKernel {
                       "SpeculativePrefixCommit: updated_ctl and updated_ctx_commit outputs are required");
     ORT_RETURN_IF_NOT(IdenticalOrDisjoint(*ctl, *updated_ctl) && IdenticalOrDisjoint(*committed, *updated_context),
                       "SpeculativePrefixCommit: state outputs must alias or be disjoint from their inputs");
+    cudaStream_t stream = Stream(context);
+    const int64_t* active_rows_ptr = (batch == 1) ? CapturedDecodeActiveRows(stream) : nullptr;
     return speculative_fold::LaunchPrefixCommit(
         tokens->Data<int64_t>(), ids->Data<int64_t>(), status->Data<int32_t>(),
         static_cast<int>(status->Shape().Size()), ctl->Data<int64_t>(), updated_ctl->MutableData<int64_t>(),
@@ -69,7 +72,7 @@ class SpeculativePrefixCommit final : public CudaKernel {
         ptrs->Data<int64_t>(), head_c->MutableData<int32_t>(), static_cast<int>(rows), head_rows_,
         static_cast<int>(batch), static_cast<int>(ids->Shape().Size() / batch),
         static_cast<int>(ctl->Shape().Size() / batch), static_cast<int>(prefixes->Shape().Size() / batch),
-        use_active_verify_rows_, Stream(context));
+        use_active_verify_rows_, active_rows_ptr, stream);
   }
 
  private:
