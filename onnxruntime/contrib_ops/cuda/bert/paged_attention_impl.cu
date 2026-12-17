@@ -4570,7 +4570,7 @@ __global__ __launch_bounds__(128) void RelAttnDynamicKvPrologueKernel(
   if (blk < 0) return;
   if (blk >= p.num_blocks) {
     // New tokens must land in device blocks; a host destination is an invariant violation.
-    if (lane == 0 && err_flag != nullptr) *err_flag = 1;
+    if (lane == 0 && err_flag != nullptr) atomicExch(err_flag, 1);
     return;
   }
   const int slot = kv_pos % p.block_size;

@@ -204,17 +204,26 @@ DerivedGeometry DeriveNodeGeometry(const Node& node) {
   return g;
 }
 
-// Count targeted attention ops in any nested subgraphs recursively.
-size_t CountTargetedNodesInSubgraphs(const Graph& graph) {
+KvCacheFormatPair RequestedPair(const KvCacheLayoutConfig& config, const std::string& key_cache_name) {
+  const auto it = config.layer_overrides.find(key_cache_name);
+  return it == config.layer_overrides.end() ? config.global_pair : it->second;
+}
+
+size_t CountTargetedNodesInSubgraphs(const Graph& graph, const KvCacheLayoutConfig& config) {
   size_t count = 0;
   for (const auto& node : graph.Nodes()) {
     for (const auto& subgraph : node.GetSubgraphs()) {
       for (const auto& sub_node : subgraph->Nodes()) {
-        if (sub_node.Domain() == kMSDomain && FindDescriptor(sub_node.OpType()) != nullptr) {
-          ++count;
+        if (sub_node.Domain() != kMSDomain) continue;
+        const auto* desc = FindDescriptor(sub_node.OpType());
+        if (desc != nullptr && HasInput(sub_node, desc->k_idx)) {
+          const auto& name = sub_node.InputDefs()[desc->k_idx]->Name();
+          if (!RequestedPair(config, name).IsAuto() || config.streamed_inputs.count(name) != 0) {
+            ++count;
+          }
         }
       }
-      count += CountTargetedNodesInSubgraphs(*subgraph);
+      count += CountTargetedNodesInSubgraphs(*subgraph, config);
     }
   }
   return count;
@@ -538,7 +547,7 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
     return Status::OK();
   }
 
-  const size_t sub_count = CountTargetedNodesInSubgraphs(graph);
+  const size_t sub_count = CountTargetedNodesInSubgraphs(graph, config_);
   if (sub_count > 0) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
                            "session.kv_cache.* options cannot rewrite ", sub_count,
@@ -668,10 +677,7 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
       const KvRewriteDescriptor* desc = FindDescriptor(node.OpType());
       if (desc == nullptr || !HasInput(node, desc->k_idx)) continue;
       const NodeArg* kin = node.InputDefs()[desc->k_idx];
-      KvCacheFormatPair pair = config_.global_pair;
-      if (auto it = config_.layer_overrides.find(kin->Name()); it != config_.layer_overrides.end()) {
-        pair = it->second;
-      }
+      const auto pair = RequestedPair(config_, kin->Name());
       const bool is_latent = GetStringAttr(node, "kv_cache_layout", "SEPARATE") == "LATENT";
       std::vector<std::pair<const NodeArg*, KvFormat>> sides = {{kin, pair.k}};
       if (!is_latent && HasInput(node, desc->v_idx)) sides.emplace_back(node.InputDefs()[desc->v_idx], pair.v);
@@ -686,6 +692,24 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
         }
         conflicting_caches.insert(arg);
       }
+    }
+  }
+
+  std::unordered_set<const NodeArg*> originally_consumed;
+  std::unordered_set<const NodeArg*> non_cache_uses;
+  for (const auto& node : graph.Nodes()) {
+    const auto* desc = node.Domain() == kMSDomain ? FindDescriptor(node.OpType()) : nullptr;
+    const auto& inputs = node.InputDefs();
+    for (size_t i = 0; i < inputs.size(); ++i) {
+      if (inputs[i] == nullptr || !inputs[i]->Exists()) continue;
+      originally_consumed.insert(inputs[i]);
+      if (desc == nullptr || (static_cast<int>(i) != desc->k_idx && static_cast<int>(i) != desc->v_idx)) {
+        non_cache_uses.insert(inputs[i]);
+      }
+    }
+    for (const auto* input : node.ImplicitInputDefs()) {
+      originally_consumed.insert(input);
+      non_cache_uses.insert(input);
     }
   }
 
@@ -729,10 +753,7 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
     }
 
     // Resolve format pair for this layer.
-    KvCacheFormatPair pair = config_.global_pair;
-    if (auto it = config_.layer_overrides.find(kin->Name()); it != config_.layer_overrides.end()) {
-      pair = it->second;
-    }
+    const auto pair = RequestedPair(config_, kin->Name());
 
     const int32_t io_type = HasInput(node, 0) ? GetElementType(node.InputDefs()[0]) : GetElementType(kin);
     const DerivedGeometry geom = DeriveNodeGeometry(node);
@@ -753,7 +774,8 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
     const bool tier_requested = wants_stream && desc->k_host_idx >= 0;
     const bool tiered = tier_requested || already_tiered;
 
-    bool format_rewrite = false;
+    bool rewrite_k = false;
+    bool rewrite_v = false;
     if (wants_format) {
       const NodeArg* k_scale_cur = HasInput(node, desc->k_scale_idx) ? node.InputDefs()[desc->k_scale_idx] : nullptr;
       const NodeArg* v_scale_cur = HasInput(node, desc->v_scale_idx) ? node.InputDefs()[desc->v_scale_idx] : nullptr;
@@ -761,8 +783,10 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
                              SideMatchesConverted(node, kin, k_scale_cur, pair.k, io_type, geom.head_size, true);
       const bool v_already = is_latent || vin == nullptr || pair.v.IsAuto() ||
                              SideMatchesConverted(node, vin, v_scale_cur, pair.v, io_type, geom.v_head_size, false);
-      format_rewrite = !(k_already && v_already);
+      rewrite_k = !k_already;
+      rewrite_v = !v_already;
     }
+    const bool format_rewrite = rewrite_k || rewrite_v;
     if (!format_rewrite && !(tier_requested && !already_tiered)) {
       return Status::OK();
     }
@@ -804,25 +828,66 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
 
     if (format_rewrite) {
       // Pre-validate static scale requirements on both sides before mutating any graph types or attributes.
-      auto validate_static_scale = [&](const KvFormat& fmt, const NodeArg* cache_in, int scale_in_idx,
-                                       int64_t side_head_dim, bool& preserve_existing) -> Status {
+      auto validate_side = [&](bool is_key, const KvFormat& fmt, const NodeArg* cache_in, int out_idx,
+                               int scale_in_idx, int side_out_idx, int64_t side_head_dim,
+                               bool& preserve_existing) -> Status {
         preserve_existing = false;
-        if (cache_in == nullptr || fmt.IsAuto() || !fmt.NeedsStaticScale() || scale_in_idx < 0) {
+        const auto layout = fmt.Layout(side_head_dim, io_type);
+        const auto retypes = [&](const NodeArg& arg) {
+          const auto* shape = arg.Shape();
+          return GetElementType(&arg) != layout.data_type ||
+                 (layout.data_extent > 0 && shape != nullptr && shape->dim_size() > 0 &&
+                  (!shape->dim(shape->dim_size() - 1).has_dim_value() ||
+                   shape->dim(shape->dim_size() - 1).dim_value() != layout.data_extent));
+        };
+        ORT_RETURN_IF((retypes(*cache_in) && non_cache_uses.count(cache_in) != 0) ||
+                          (HasOutput(node, out_idx) && originally_consumed.count(node.OutputDefs()[out_idx]) != 0 &&
+                           retypes(*node.OutputDefs()[out_idx])),
+                      "KvCacheLayoutTransformer: cannot retype cache '", cache_in->Name(),
+                      "' used by another graph operation.");
+        ORT_RETURN_IF(HasOutput(node, side_out_idx) && originally_consumed.count(node.OutputDefs()[side_out_idx]) != 0,
+                      "KvCacheLayoutTransformer: cannot replace live side-plane output '",
+                      node.OutputDefs()[side_out_idx]->Name(), "'.");
+        if (!fmt.NeedsStaticScale() || scale_in_idx < 0) {
           return Status::OK();
         }
-        const auto layout = fmt.Layout(side_head_dim, io_type);
         const int32_t orig_cache_dtype = GetElementType(cache_in);
         if (HasCompatibleInGraphStaticScale(graph, node, scale_in_idx, fmt, orig_cache_dtype, layout.data_type,
                                             geom, side_head_dim)) {
           preserve_existing = true;
           return Status::OK();
         }
-        // Scales fed at runtime (graph inputs or computed values) for an unchanged cache type are kept as-is; the
-        // kernel validates their shape.
+        // A runtime scale cannot be recalibrated for a new cache type or granularity.
         if (orig_cache_dtype == layout.data_type && HasInput(node, scale_in_idx)) {
           const NodeArg* scale_arg = node.InputDefs()[scale_in_idx];
           const ONNX_NAMESPACE::TensorProto* init = nullptr;
           if (GetElementType(scale_arg) == kDataTypeFloat && !graph.GetInitializedTensor(scale_arg->Name(), init)) {
+            const auto existing = ExistingSideFormat(node, *desc, cache_in, io_type, is_key);
+            ORT_RETURN_IF(existing.scale.granularity != fmt.scale.granularity,
+                          "KvCacheLayoutTransformer: runtime scale '", scale_arg->Name(),
+                          "' cannot be reused with a different granularity.");
+            const auto* shape = scale_arg->Shape();
+            if (shape != nullptr) {
+              const int64_t expected = fmt.scale.granularity == KvQuantGranularity::kPerTensor
+                                           ? 1
+                                           : geom.kv_heads * side_head_dim;
+              if (expected > 0) {
+                int64_t remaining = expected;
+                bool fully_known = true;
+                for (const auto& dim : shape->dim()) {
+                  if (!dim.has_dim_value()) {
+                    fully_known = false;
+                    continue;
+                  }
+                  const auto size = dim.dim_value();
+                  ORT_RETURN_IF(size <= 0 || remaining % size != 0,
+                                "KvCacheLayoutTransformer: incompatible runtime scale shape for '", scale_arg->Name(), "'.");
+                  remaining /= size;
+                }
+                ORT_RETURN_IF(fully_known && remaining != 1,
+                              "KvCacheLayoutTransformer: incompatible runtime scale shape for '", scale_arg->Name(), "'.");
+              }
+            }
             preserve_existing = true;
             return Status::OK();
           }
@@ -839,9 +904,14 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
 
       bool k_preserve_scale = false;
       bool v_preserve_scale = false;
-      Status scale_status = validate_static_scale(pair.k, kin, desc->k_scale_idx, geom.head_size, k_preserve_scale);
-      if (scale_status.IsOK() && !is_latent && vin != nullptr) {
-        scale_status = validate_static_scale(pair.v, vin, desc->v_scale_idx, geom.v_head_size, v_preserve_scale);
+      Status scale_status = Status::OK();
+      if (rewrite_k) {
+        scale_status = validate_side(true, pair.k, kin, desc->k_out_idx, desc->k_scale_idx, desc->k_side_out_idx,
+                                     geom.head_size, k_preserve_scale);
+      }
+      if (scale_status.IsOK() && rewrite_v) {
+        scale_status = validate_side(false, pair.v, vin, desc->v_out_idx, desc->v_scale_idx, desc->v_side_out_idx,
+                                     geom.v_head_size, v_preserve_scale);
       }
       if (!scale_status.IsOK()) {
         if (config_.strict) {
@@ -942,9 +1012,11 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
         return Status::OK();
       };
 
-      ORT_RETURN_IF_ERROR(rewrite_side(/*is_key=*/true, pair.k, kin, desc->k_out_idx,
-                                       desc->k_scale_idx, desc->k_side_out_idx, geom.head_size, k_preserve_scale));
-      if (!is_latent && vin != nullptr) {
+      if (rewrite_k) {
+        ORT_RETURN_IF_ERROR(rewrite_side(/*is_key=*/true, pair.k, kin, desc->k_out_idx,
+                                         desc->k_scale_idx, desc->k_side_out_idx, geom.head_size, k_preserve_scale));
+      }
+      if (rewrite_v) {
         ORT_RETURN_IF_ERROR(rewrite_side(/*is_key=*/false, pair.v, vin, desc->v_out_idx,
                                          desc->v_scale_idx, desc->v_side_out_idx, geom.v_head_size, v_preserve_scale));
       }

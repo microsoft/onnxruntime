@@ -638,7 +638,13 @@ void DynamicSparseAttentionTypeAndShapeInference(ONNX_NAMESPACE::InferenceContex
         } else {
           present_shape.add_dim();
         }
-        present_shape.add_dim()->set_dim_value(head_size);
+        const auto* past_type = ctx.getInputType(input_index);
+        const bool packed_cache = past_type != nullptr && past_type->has_tensor_type() &&
+                                  past_type->tensor_type().elem_type() == ONNX_NAMESPACE::TensorProto_DataType_UINT8;
+        if (packed_cache && head_size % 2 != 0) {
+          fail_shape_inference("Packed cache storage requires an even head size");
+        }
+        present_shape.add_dim()->set_dim_value(packed_cache ? head_size / 2 : head_size);
         updateOutputShape(ctx, output_index, present_shape);
       }
     }
@@ -2260,16 +2266,17 @@ void PagedAttentionTypeAndShapeInference(ONNX_NAMESPACE::InferenceContext& ctx) 
 }
 
 void PropagatePagedSideOutputs(ONNX_NAMESPACE::InferenceContext& ctx, size_t k_scale_idx, size_t v_scale_idx) {
-  if (ctx.getNumOutputs() > 3 && ctx.hasOutput(3) && ctx.hasInput(k_scale_idx)) {
-    ONNX_NAMESPACE::propagateElemTypeFromInputToOutput(ctx, k_scale_idx, 3);
-    if (hasInputShape(ctx, k_scale_idx)) {
-      ONNX_NAMESPACE::propagateShapeFromInputToOutput(ctx, k_scale_idx, 3);
+  for (const auto& [output, input] : {std::pair<size_t, size_t>{3, k_scale_idx}, {4, v_scale_idx}}) {
+    if (ctx.getNumOutputs() <= output || !ctx.hasOutput(output)) {
+      continue;
     }
-  }
-  if (ctx.getNumOutputs() > 4 && ctx.hasOutput(4) && ctx.hasInput(v_scale_idx)) {
-    ONNX_NAMESPACE::propagateElemTypeFromInputToOutput(ctx, v_scale_idx, 4);
-    if (hasInputShape(ctx, v_scale_idx)) {
-      ONNX_NAMESPACE::propagateShapeFromInputToOutput(ctx, v_scale_idx, 4);
+    if (!ctx.hasInput(input)) {
+      fail_shape_inference(output == 3 ? "k_scale is required when k_scale_out is present."
+                                       : "v_scale is required when v_scale_out is present.");
+    }
+    ONNX_NAMESPACE::propagateElemTypeFromInputToOutput(ctx, input, output);
+    if (hasInputShape(ctx, input)) {
+      ONNX_NAMESPACE::propagateShapeFromInputToOutput(ctx, input, output);
     }
   }
 }

@@ -8,6 +8,7 @@
 #include <type_traits>
 
 #include "contrib_ops/cpu/bert/paged_attention_helper.h"
+#include "contrib_ops/cuda/cuda_session_options.h"
 #include "core/framework/kv_cache_format.h"
 
 namespace onnxruntime {
@@ -51,6 +52,7 @@ constexpr KVCacheDataType SparseCacheStorageDataType() {
 template <typename T, typename TCACHE>
 SparsePagedAttention<T, TCACHE>::SparsePagedAttention(const OpKernelInfo& info)
     : CudaKernel(info) {
+  ConfigureKvBlockStore(info, GetKvBlockStore().get());
   int64_t num_heads = 0;
   int64_t kv_num_heads = 0;
   ORT_ENFORCE(info.GetAttr("num_heads", &num_heads).IsOK() && num_heads > 0);

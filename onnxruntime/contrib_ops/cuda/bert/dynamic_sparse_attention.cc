@@ -488,26 +488,7 @@ DynamicSparseAttention<T>::DynamicSparseAttention(const OpKernelInfo& info)
   decode_int8_tc_tiles_per_split_ =
       ReadCudaSessionOption(info, kOrtSessionOptionsCudaDsaDecodeInt8TcTilesPerSplit,
                             "ORT_DSA_DECODE_INT8_TC_TILES_PER_SPLIT", 0, 0, std::numeric_limits<int>::max());
-  kv_hot_cache_tokens_ =
-      ReadCudaSessionOption(info, kOrtSessionOptionsCudaDsaKvHotCacheTokens,
-                            "ORT_DSA_KV_HOT_CACHE_TOKENS", 0, 0, std::numeric_limits<int>::max());
-  if (kv_hot_cache_tokens_ == 0) {
-    kv_hot_cache_tokens_ =
-        ReadCudaSessionOption(info, kOrtSessionOptionsKvCacheHotCacheTokens,
-                              "ORT_DSA_KV_HOT_CACHE_TOKENS", 0, 0, std::numeric_limits<int>::max());
-  }
-  if (auto store = GetKvBlockStore(); store && !store->IsConfigured()) {
-    onnxruntime::cuda::KvBlockStoreConfig scfg;
-    std::string err;
-    ORT_ENFORCE(onnxruntime::cuda::ParseKvBlockStoreConfig(
-                    [&](const char* key) { return info.GetConfigOptions().GetConfigOrDefault(key, ""); }, scfg, err,
-                    ParseEnvironmentVariableWithDefault<int>("ORT_KV_STORE_LOG", 0) != 0),
-                "DynamicSparseAttention: ", err);
-    if (scfg.hot_cache_tokens == 0) {
-      scfg.hot_cache_tokens = kv_hot_cache_tokens_;  // environment alias
-    }
-    store->Configure(scfg);
-  }
+  kv_hot_cache_tokens_ = ConfigureKvBlockStore(info, GetKvBlockStore().get());
   {
     // Runtime KV formats: native (activation type or fp16), per-channel int8, k8v4, and nvfp4_g16.
     constexpr int32_t kIoType = std::is_same_v<T, BFloat16>    ? kv_cache::kDataTypeBFloat16

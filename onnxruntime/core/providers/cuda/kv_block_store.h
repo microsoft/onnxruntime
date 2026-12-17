@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -43,10 +44,10 @@ struct KvBlockStoreConfig {
 // on which kernel (PagedAttention, DynamicSparseAttention, ...) happens to configure the store first.
 // `get(key)` returns the config value or "" when unset. Returns false and sets `err` on a malformed value.
 inline bool ParseKvBlockStoreConfig(const std::function<std::string(const char*)>& get,
-                                    KvBlockStoreConfig& out, std::string& err, bool env_log = false) {
+                                    KvBlockStoreConfig& out, std::string& err, bool env_log,
+                                    const std::string& env_hot_cache_tokens) {
   out = KvBlockStoreConfig{};
-  auto parse_u64 = [&](const char* key, uint64_t& dst) {
-    const std::string v = get(key);
+  auto parse_u64_value = [&](const char* key, const std::string& v, uint64_t& dst) {
     if (v.empty()) return true;
     uint64_t r = 0;
     for (char c : v) {
@@ -59,12 +60,26 @@ inline bool ParseKvBlockStoreConfig(const std::function<std::string(const char*)
     dst = r;
     return true;
   };
+  const auto parse_u64 = [&](const char* key, uint64_t& dst) { return parse_u64_value(key, get(key), dst); };
   uint64_t u = 0;
   if (!parse_u64("session.kv_cache.host_pinned_bytes", out.host_pinned_bytes)) return false;
   if (!parse_u64("session.kv_cache.stage_bytes", out.stage_bytes)) return false;
   u = 0;
-  if (!parse_u64("session.kv_cache.hot_cache_tokens", u)) return false;
-  if (u == 0 && !parse_u64("ep.cuda.dsa_kv_hot_cache_tokens", u)) return false;
+  const char* hot_key = "session.kv_cache.hot_cache_tokens";
+  std::string hot_value = get(hot_key);
+  if (hot_value.empty()) {
+    hot_key = "ep.cuda.dsa_kv_hot_cache_tokens";
+    hot_value = get(hot_key);
+  }
+  if (hot_value.empty()) {
+    hot_key = "ORT_DSA_KV_HOT_CACHE_TOKENS";
+    hot_value = env_hot_cache_tokens;
+  }
+  if (!parse_u64_value(hot_key, hot_value, u)) return false;
+  if (u > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+    err = std::string(hot_key) + " is out of range";
+    return false;
+  }
   out.hot_cache_tokens = static_cast<int64_t>(u);
   u = static_cast<uint64_t>(out.zero_copy_max_query_tokens);
   if (!parse_u64("session.kv_cache.zero_copy_max_query_tokens", u)) return false;

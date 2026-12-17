@@ -107,7 +107,7 @@ __global__ void KvFormatAppendSideWarpKernel(const T* __restrict__ src,
   if (slot < 0) return;
   if (slot >= dev_num_slots) {
     // New tokens must land in device blocks; a host destination is an invariant violation.
-    if (lane == 0 && err_flag != nullptr) *err_flag = 1;
+    if (lane == 0 && err_flag != nullptr) atomicExch(err_flag, 1);
     return;
   }
 

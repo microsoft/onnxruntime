@@ -273,8 +273,14 @@ class TestPagedAttentionRelBiasFp16Kv(unittest.TestCase):
                         for name in reference_caches:
                             self.assertTrue(torch.equal(actual_caches[name], reference_caches[name]), name)
                         self.assertTrue(torch.isfinite(actual).all().item())
-                        relative_error = ((actual - reference).norm() / reference.norm()).item()
-                        self.assertLess(relative_error, 0.01)
+                        for chunk, (actual_chunk, reference_chunk) in enumerate(
+                            zip(actual.split(chunks), reference.split(chunks), strict=True)
+                        ):
+                            with self.subTest(chunk=chunk):
+                                relative_error = (
+                                    (actual_chunk - reference_chunk).norm() / reference_chunk.norm()
+                                ).item()
+                                self.assertLess(relative_error, 0.01)
 
     def test_rel_bias_fp16_kv_matches_bf16_kv(self):
         cases = [

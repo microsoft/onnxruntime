@@ -22,6 +22,7 @@
 #endif
 
 #include "core/framework/kernel_registry.h"
+#include "core/framework/kernel_type_str_resolver.h"
 #include "core/framework/kv_cache_format.h"
 #include "core/graph/model.h"
 #include "core/session/inference_session.h"
@@ -431,6 +432,71 @@ TEST(KvCacheLayoutTransformerTest, WiresDynamicSparseAttentionSideOutputs) {
   }
   EXPECT_TRUE(has_k_side_output);
   EXPECT_TRUE(has_v_side_output);
+}
+
+TEST(KvCacheLayoutTransformerTest, PackedWithoutPastShapeInfersPhysicalPresentWidth) {
+  auto model = BuildDynamicSparseAttentionTestModel();
+  auto& graph = model->MainGraph();
+  bool modified = false;
+  ASSERT_STATUS_OK(ApplyKvLayout(graph, {{kOrtSessionOptionsKvCachePreset, "k8v4"}}, modified));
+  ASSERT_TRUE(modified);
+  for (const char* name : {"past_key_values.0.key", "past_key_values.0.value", "present.0.key", "present.0.value"}) {
+    graph.GetNodeArg(name)->ClearShape();
+  }
+  graph.SetGraphResolveNeeded();
+  ASSERT_STATUS_OK(graph.Resolve());
+  const auto* key = graph.GetNodeArg("present.0.key")->Shape();
+  const auto* value = graph.GetNodeArg("present.0.value")->Shape();
+  ASSERT_NE(key, nullptr);
+  ASSERT_NE(value, nullptr);
+  EXPECT_EQ(key->dim(3).dim_value(), 256);
+  EXPECT_EQ(value->dim(3).dim_value(), 128);
+}
+
+TEST(KvCacheLayoutTransformerTest, LegacyConstraintRejectsTieredAndAsymmetricPagedAttention) {
+  for (const bool tiered : {false, true}) {
+    SCOPED_TRACE(tiered);
+    auto model = BuildPagedAttentionTestModel(kDataTypeBFloat16, 8, 2, 128);
+    auto& graph = model->MainGraph();
+    ASSERT_EQ(graph.NumberOfNodes(), 1);
+    const auto* node = &*graph.Nodes().begin();
+    ASSERT_NE(node->Op(), nullptr);
+    KernelTypeStrResolver resolver;
+    ASSERT_STATUS_OK(resolver.RegisterOpSchema(*node->Op()));
+    gsl::span<const ArgTypeAndIndex> args;
+    ASSERT_STATUS_OK(resolver.ResolveKernelTypeStr(*node, "T_CACHE", args));
+
+    bool modified = false;
+    const auto option = tiered ? kOrtSessionOptionsKvCacheStreamedInputs : kOrtSessionOptionsKvCachePreset;
+    const auto value = tiered ? "past_key_values.0.key" : "bf16k_fp16v";
+    ASSERT_STATUS_OK(ApplyKvLayout(graph, {{option, value}}, modified));
+    ASSERT_TRUE(modified);
+    EXPECT_FALSE(resolver.ResolveKernelTypeStr(*node, "T_CACHE", args).IsOK());
+    EXPECT_STATUS_OK(resolver.ResolveKernelTypeStr(*node, "T_CACHE_K", args));
+    EXPECT_STATUS_OK(resolver.ResolveKernelTypeStr(*node, "T_CACHE_V", args));
+  }
+}
+
+TEST(KvCacheLayoutTransformerTest, PagedSideOutputRequiresScaleInput) {
+  for (const bool key : {false, true}) {
+    auto model = BuildPagedAttentionTestModel(kDataTypeBFloat16, 8, 2, 128);
+    auto& graph = model->MainGraph();
+    auto& attention = *graph.Nodes().begin();
+    auto& empty = graph.GetOrCreateNodeArg("", nullptr);
+    const auto type = MakeTp(kDataTypeFloat16, {1, 16, 2, 1});
+    auto& side_output = graph.GetOrCreateNodeArg("unmatched_side", &type);
+    auto& node_outputs = attention.MutableOutputDefs();
+    const size_t index = key ? 3 : 4;
+    node_outputs.resize(index + 1, &empty);
+    node_outputs[index] = &side_output;
+    std::vector<const NodeArg*> outputs(graph.GetOutputs().begin(), graph.GetOutputs().end());
+    outputs.push_back(&side_output);
+    graph.SetOutputs(outputs);
+    graph.SetGraphResolveNeeded();
+    const auto status = graph.Resolve();
+    ASSERT_FALSE(status.IsOK());
+    EXPECT_NE(status.ErrorMessage().find(key ? "k_scale is required" : "v_scale is required"), std::string::npos);
+  }
 }
 
 TEST(KvCacheLayoutTransformerTest, WiresTieredHostInputsForPagedAndSparsePaged) {
@@ -1119,6 +1185,39 @@ TEST(KvCacheLayoutTransformerTest, SidePlaneNameDoesNotReuseUnrelatedValue) {
       EXPECT_EQ(pa->InputDefs()[14]->Name(), k_side_name);  // a re-run reuses the plane it wired
     }
     EXPECT_EQ(pa->InputDefs()[15]->Name(), "past_key_values.0.value_side");
+  }
+}
+
+TEST(KvCacheLayoutTransformerTest, PreservesCacheUsedOutsideAttention) {
+  for (const bool side_plane : {false, true}) {
+    SCOPED_TRACE(side_plane);
+    auto model = BuildPagedAttentionTestModel(ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16, 8, 2, 128);
+    auto& graph = model->MainGraph();
+    bool modified = false;
+    if (side_plane) {
+      ASSERT_STATUS_OK(ApplyKvLayout(graph, {{kOrtSessionOptionsKvCachePreset, "k8v4"}}, modified));
+      ASSERT_TRUE(modified);
+    }
+    const auto* attention = FindOp(graph, "PagedAttention");
+    ASSERT_NE(attention, nullptr);
+    auto* used = graph.GetNodeArg((side_plane ? attention->OutputDefs()[3] : attention->InputDefs()[3])->Name());
+    auto& copied = graph.GetOrCreateNodeArg("retained_cache_copy", used->TypeAsProto());
+    graph.AddNode("copy_cache", "Identity", "", {used}, {&copied});
+    std::vector<const NodeArg*> outputs(graph.GetOutputs().begin(), graph.GetOutputs().end());
+    outputs.push_back(&copied);
+    graph.SetOutputs(outputs);
+    ASSERT_STATUS_OK(graph.Resolve());
+    const auto type_before = used->TypeAsProto()->SerializeAsString();
+
+    for (const bool strict : {true, false}) {
+      modified = false;
+      const auto status = ApplyKvLayout(
+          graph, {{kOrtSessionOptionsKvCachePreset, side_plane ? "fp16" : "k8v4"}, {kOrtSessionOptionsKvCacheStrict, strict ? "1" : "0"}},
+          modified);
+      EXPECT_EQ(status.IsOK(), !strict) << status.ErrorMessage();
+      EXPECT_FALSE(modified);
+      EXPECT_EQ(used->TypeAsProto()->SerializeAsString(), type_before);
+    }
   }
 }
 
@@ -2514,7 +2613,7 @@ namespace {
 
 // Final state of a dynamic-KV DynamicSparseAttention run (B=1, H=2, Hkv=1, D=256, capacity 16).
 struct DsaDynamicKvRun {
-  std::vector<BFloat16> output;  // attention output of the last step
+  std::vector<BFloat16> output;  // concatenated attention outputs in step order
   std::vector<uint8_t> key_side_after;
   std::vector<uint8_t> value_side_after;
   std::vector<uint8_t> past_key_after;
@@ -2616,7 +2715,8 @@ Status RunDsaDynamicKv(const std::string& preset, bool present_outputs, bool hea
       ORT_RETURN_IF_ERROR(io->BindOutput("out", MakeGpuOrtValue({1, seq, kHeads * kHeadDim}, bf16, out_d)));
       ORT_RETURN_IF_ERROR(sess.Run(*io));
       ORT_RETURN_IF_NOT(cudaDeviceSynchronize() == cudaSuccess, "cudaDeviceSynchronize failed");
-      run.output = DownloadFromDevice<BFloat16>(out_d, static_cast<size_t>(seq) * kHeads * kHeadDim);
+      const auto chunk = DownloadFromDevice<BFloat16>(out_d, static_cast<size_t>(seq) * kHeads * kHeadDim);
+      run.output.insert(run.output.end(), chunk.begin(), chunk.end());
       return Status::OK();
     }();
     for (void* p : {q_d, k_d, v_d, sel_d, cnt_d, seqlens_d, out_d}) cudaFree(p);
@@ -2701,14 +2801,15 @@ TEST(DynamicSparseAttentionKvFormatCudaTest, Nvfp4G16PrefillThenDecodeMatchesRef
   if (DefaultCudaExecutionProvider() == nullptr) {
     GTEST_SKIP() << "CUDA EP unavailable";
   }
-  const std::vector<DsaDynamicKvStep> steps = {RandomDsaStep(/*past=*/0, /*seq=*/3, 0.5f, 21),
-                                               RandomDsaStep(/*past=*/3, /*seq=*/1, 0.5f, 31)};
+  constexpr int kPrefillTokens = 12;
+  const std::vector<DsaDynamicKvStep> steps = {RandomDsaStep(/*past=*/0, kPrefillTokens, 0.5f, 21),
+                                               RandomDsaStep(kPrefillTokens, /*seq=*/1, 0.5f, 31)};
   DsaDynamicKvRun tensor_core, reference;
   ASSERT_STATUS_OK(RunDsaDynamicKv("nvfp4_g16", true, /*head_sink=*/false, steps, tensor_core));
   ASSERT_STATUS_OK(RunDsaDynamicKv("nvfp4_g16", true, /*head_sink=*/true, steps, reference));
-  // The four written tokens replaced the recognizable 1.0 scales and the zero key payload.
+  // The appended tokens replaced the recognizable 1.0 scales and the zero key payload.
   constexpr size_t kSideWidth = 256 / 16;
-  for (size_t t = 0; t < 4; ++t) {
+  for (size_t t = 0; t < kPrefillTokens + 1; ++t) {
     SCOPED_TRACE(t);
     bool key_side_written = false;
     bool value_side_written = false;
@@ -2721,16 +2822,22 @@ TEST(DynamicSparseAttentionKvFormatCudaTest, Nvfp4G16PrefillThenDecodeMatchesRef
   }
   EXPECT_EQ(tensor_core.key_side_after, reference.key_side_after);
   EXPECT_EQ(tensor_core.past_key_after, reference.past_key_after);
-  ASSERT_EQ(tensor_core.output.size(), size_t{2 * 256});
-  float max_err = 0.0f;
-  float max_abs = 0.0f;
-  for (size_t i = 0; i < reference.output.size(); ++i) {
-    ASSERT_TRUE(std::isfinite(reference.output[i].ToFloat())) << i;
-    max_abs = std::max(max_abs, std::abs(reference.output[i].ToFloat()));
-    max_err = MaxAbsErr(max_err, tensor_core.output[i].ToFloat(), reference.output[i].ToFloat());
+  ASSERT_EQ(tensor_core.output.size(), size_t{(kPrefillTokens + 1) * 2 * 256});
+  ASSERT_EQ(tensor_core.output.size(), reference.output.size());
+  size_t offset = 0;
+  for (const auto& step : steps) {
+    SCOPED_TRACE(step.past);
+    float max_err = 0.0f;
+    float max_abs = 0.0f;
+    const size_t end = offset + static_cast<size_t>(step.seq) * 2 * 256;
+    for (; offset < end; ++offset) {
+      ASSERT_TRUE(std::isfinite(reference.output[offset].ToFloat())) << offset;
+      max_abs = std::max(max_abs, std::abs(reference.output[offset].ToFloat()));
+      max_err = MaxAbsErr(max_err, tensor_core.output[offset].ToFloat(), reference.output[offset].ToFloat());
+    }
+    EXPECT_GT(max_abs, 0.01f);
+    EXPECT_LE(max_err, 0.05f) << "max_abs_err=" << max_err;
   }
-  EXPECT_GT(max_abs, 0.01f);
-  EXPECT_LE(max_err, 0.05f) << "max_abs_err=" << max_err;
 }
 #endif  // defined(USE_INT4_KV_CACHE)
 

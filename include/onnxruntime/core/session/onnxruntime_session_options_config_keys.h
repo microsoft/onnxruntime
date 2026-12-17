@@ -999,6 +999,8 @@ static const char* const kOrtSessionOptionsKvCacheStreamedInputs = "session.kv_c
 // Total non-pageable pinned host KV bytes allocated by the application; forwarded to QMoESessionController.
 static const char* const kOrtSessionOptionsKvCacheHostPinnedBytes = "session.kv_cache.host_pinned_bytes";
 // Per-layer device hot-cache window in tokens for selective streaming (SparsePagedAttention / DSA).
+// When unset, falls back to ep.cuda.dsa_kv_hot_cache_tokens, then ORT_DSA_KV_HOT_CACHE_TOKENS.
+// An explicit "0" disables the hot cache.
 static const char* const kOrtSessionOptionsKvCacheHotCacheTokens = "session.kv_cache.hot_cache_tokens";
 // Dense streaming decode mode: "staged" (default) or "zero_copy".
 static const char* const kOrtSessionOptionsKvCacheDenseMode = "session.kv_cache.dense_mode";

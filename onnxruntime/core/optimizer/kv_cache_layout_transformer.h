@@ -7,29 +7,23 @@
 
 #pragma once
 
-#if !defined(ORT_MINIMAL_BUILD)
-
 #include <string>
 #include <string_view>
+
+#include "core/framework/config_options.h"
+#include "core/session/onnxruntime_session_options_config_keys.h"
+
+#if !defined(ORT_MINIMAL_BUILD)
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
-#include "core/framework/config_options.h"
 #include "core/framework/kv_cache_format.h"
 #include "core/optimizer/graph_transformer.h"
 #include "core/optimizer/kv_cache_format_caps.h"
-#include "core/session/onnxruntime_session_options_config_keys.h"
+#endif
 
 namespace onnxruntime {
-
-struct KvCacheLayoutConfig {
-  kv_cache::KvCacheFormatPair global_pair;
-  std::unordered_map<std::string, kv_cache::KvCacheFormatPair> layer_overrides;  // keyed by key-cache input name
-  std::unordered_set<std::string> streamed_inputs;                               // key-cache input names for P1 tiering
-  bool strict = true;
-  bool has_any_setting = false;
-};
 
 // Returns true when any session.kv_cache.* graph-rewriting option is present.
 inline bool HasKvCacheLayoutConfig(const ConfigOptions& config_options) {
@@ -55,6 +49,15 @@ inline bool HasKvCacheLayoutConfig(const ConfigOptions& config_options) {
   }
   return false;
 }
+
+#if !defined(ORT_MINIMAL_BUILD)
+struct KvCacheLayoutConfig {
+  kv_cache::KvCacheFormatPair global_pair;
+  std::unordered_map<std::string, kv_cache::KvCacheFormatPair> layer_overrides;  // keyed by key-cache input name
+  std::unordered_set<std::string> streamed_inputs;                               // key-cache input names for P1 tiering
+  bool strict = true;
+  bool has_any_setting = false;
+};
 
 // Parses session.kv_cache.* options into KvCacheLayoutConfig.
 Status ParseKvCacheLayoutConfig(const ConfigOptions& config_options, KvCacheLayoutConfig& out);
@@ -82,6 +85,6 @@ class KvCacheLayoutTransformer final : public GraphTransformer {
   kv_cache::KvFormatBuildFeatures plugin_features_;
 };
 
-}  // namespace onnxruntime
-
 #endif  // !defined(ORT_MINIMAL_BUILD)
+
+}  // namespace onnxruntime

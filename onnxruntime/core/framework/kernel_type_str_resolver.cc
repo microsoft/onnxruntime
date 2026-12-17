@@ -44,11 +44,52 @@ static OpKernelTypeStrMap::const_iterator LookUpOpId(const OpIdentifier& op_id,
   return op_it;
 }
 
+// CPU-only minimal builds do not register kernels for these ops.
+#if !defined(ORT_MINIMAL_BUILD) || defined(USE_CUDA) || defined(USE_WEBGPU)
+#define ORT_UPGRADE_RENAMED_KERNEL_TYPE_STRS 1
+#endif
+
+static bool IsIncompatibleLegacyKvCacheConstraint(const Node& node, const OpIdentifier& op_id,
+                                                  std::string_view type_str) {
+  if (op_id.domain != kMSDomain || op_id.since_version != 1) return false;
+  const bool dsa = op_id.op_type == "DynamicSparseAttention";
+  const bool paged = op_id.op_type == "PagedAttention";
+  const bool sparse_paged = op_id.op_type == "SparsePagedAttention";
+  if (!(dsa || paged || sparse_paged) ||
+      (dsa ? type_str != "TCache" && type_str != "S" : type_str != "T_CACHE" && type_str != "T_KV_SCALE")) {
+    return false;
+  }
+
+  const auto inputs = node.InputDefs();
+  const auto outputs = node.OutputDefs();
+  const auto exists = [](const NodeArg* arg) { return arg != nullptr && arg->Exists(); };
+  const auto differ = [&](size_t k, size_t v) {
+    return v < inputs.size() && exists(inputs[k]) && exists(inputs[v]) && inputs[k]->Type() != inputs[v]->Type();
+  };
+  const auto has_new_format = [&](const char* name) {
+    const auto it = node.GetAttributes().find(name);
+    return it != node.GetAttributes().end() && !it->second.s().empty();
+  };
+  const auto has_new_arg = [&](const auto& args, size_t first_new_arg) {
+    for (size_t i = first_new_arg; i < args.size(); ++i) {
+      if (exists(args[i])) return true;
+    }
+    return false;
+  };
+  const size_t scale_index = dsa ? 18 : (paged ? 14 : 19);
+  return differ(3, 4) || differ(scale_index, scale_index + 1) ||
+         has_new_format("k_cache_format") || has_new_format("v_cache_format") ||
+         has_new_arg(inputs, dsa ? 21 : (paged ? 24 : 22)) || has_new_arg(outputs, dsa ? 4 : 3);
+}
+
 Status KernelTypeStrResolver::ResolveKernelTypeStr(const Node& node, std::string_view kernel_type_str,
                                                    gsl::span<const ArgTypeAndIndex>& resolved_args) const {
   const auto op_id = utils::MakeOpId(node);
   const auto op_it = LookUpOpId(op_id, op_kernel_type_str_map_);
   ORT_RETURN_IF(op_it == op_kernel_type_str_map_.end(), "Failed to find op_id: ", op_id);
+  // Kernel matching checks only the first present argument for each legacy constraint.
+  ORT_RETURN_IF(IsIncompatibleLegacyKvCacheConstraint(node, op_id, kernel_type_str),
+                "Kernel constraint '", kernel_type_str, "' cannot represent the KV cache layout of ", node.Name());
   const auto& type_str_map = op_it->second;
 
   // TODO(edgchen1) maybe we can use transparent hash/eq to enable lookup with string_view
@@ -63,12 +104,6 @@ Status KernelTypeStrResolver::ResolveKernelTypeStr(const Node& node, std::string
   resolved_args = type_str_it->second;
   return Status::OK();
 }
-
-// The legacy KV cache kernel type strings are only needed where a kernel for those ops can be registered, so a
-// CPU-only minimal build skips them to keep its binary size unchanged.
-#if !defined(ORT_MINIMAL_BUILD) || defined(USE_CUDA) || defined(USE_WEBGPU)
-#define ORT_UPGRADE_RENAMED_KERNEL_TYPE_STRS 1
-#endif
 
 #if defined(ORT_UPGRADE_RENAMED_KERNEL_TYPE_STRS)
 // Kernel type strings that were split after being released: a legacy string covers what are now a "first" string

@@ -14,8 +14,6 @@
 
 namespace onnxruntime::contrib::cuda {
 
-inline constexpr const char* kOrtSessionOptionsCudaDsaKvHotCacheTokens = "ep.cuda.dsa_kv_hot_cache_tokens";
-
 // An explicit configured value takes precedence over the environment.
 inline std::string ResolveCudaSessionOptionText(const std::optional<std::string>& configured, const char* env,
                                                 const std::string& default_text) {
@@ -71,6 +69,23 @@ inline float ReadCudaSessionOption(const OpKernelInfo& info, const char* key, co
 
 inline bool ReadCudaSessionSwitch(const OpKernelInfo& info, const char* key, const char* env, bool default_value) {
   return ResolveCudaSessionSwitch(info.GetConfigOptions().GetConfigEntry(key), key, env, default_value);
+}
+
+inline int ConfigureKvBlockStore(const OpKernelInfo& info, onnxruntime::cuda::KvBlockStore* store) {
+  if (store != nullptr && store->IsConfigured()) {
+    return static_cast<int>(store->Config().hot_cache_tokens);
+  }
+  onnxruntime::cuda::KvBlockStoreConfig config;
+  std::string error;
+  ORT_ENFORCE(onnxruntime::cuda::ParseKvBlockStoreConfig(
+                  [&](const char* key) { return info.GetConfigOptions().GetConfigOrDefault(key, ""); },
+                  config, error, ParseEnvironmentVariableWithDefault<int>("ORT_KV_STORE_LOG", 0) != 0,
+                  ParseEnvironmentVariableWithDefault<std::string>("ORT_DSA_KV_HOT_CACHE_TOKENS", "")),
+              error);
+  if (store != nullptr) {
+    store->Configure(config);
+  }
+  return static_cast<int>(config.hot_cache_tokens);
 }
 
 }  // namespace onnxruntime::contrib::cuda

@@ -140,6 +140,17 @@ constexpr KVCacheDataType CacheStorageDataType() {
 template <typename T, typename TK, typename TV>
 PagedAttention<T, TK, TV>::PagedAttention(const OpKernelInfo& info)
     : CudaKernel(info) {
+  const auto& node = this->Node();
+  const auto has_output = [&](size_t index) {
+#ifdef BUILD_CUDA_EP_AS_PLUGIN
+    return node.OutputExists(index);
+#else
+    const auto& outputs = node.OutputDefs();
+    return index < outputs.size() && outputs[index]->Exists();
+#endif
+  };
+  ORT_ENFORCE(!has_output(3) || InputExists(info, 14), "k_scale is required when k_scale_out is present.");
+  ORT_ENFORCE(!has_output(4) || InputExists(info, 15), "v_scale is required when v_scale_out is present.");
   int64_t num_heads = 0;
   int64_t kv_num_heads = 0;
   ORT_ENFORCE(info.GetAttr("num_heads", &num_heads).IsOK() && num_heads > 0);
@@ -245,17 +256,7 @@ PagedAttention<T, TK, TV>::PagedAttention(const OpKernelInfo& info)
                         k_quant_type_ == KVQuantizationType::PER_TOKEN_HEAD ||
                         v_quant_type_ == KVQuantizationType::PER_TOKEN_HEAD;
 
-  // Configure the session-scoped KvBlockStore once (every kernel parses the same full config).
-  if (auto store = GetKvBlockStore(); store && !store->IsConfigured()) {
-    const auto& cfg_opts = info.GetConfigOptions();
-    onnxruntime::cuda::KvBlockStoreConfig store_cfg;
-    std::string err;
-    ORT_ENFORCE(onnxruntime::cuda::ParseKvBlockStoreConfig(
-                    [&](const char* key) { return cfg_opts.GetConfigOrDefault(key, ""); }, store_cfg, err,
-                    ParseEnvironmentVariableWithDefault<int>("ORT_KV_STORE_LOG", 0) != 0),
-                "PagedAttention: ", err);
-    store->Configure(store_cfg);
-  }
+  ConfigureKvBlockStore(info, GetKvBlockStore().get());
 
   // Multi-head Latent Attention. "SEPARATE" (the default) is the shipped two-cache layout;
   // "LATENT" makes value/value_cache absent and aliases V onto the leading v_head_size channels of
@@ -2182,17 +2183,6 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
   base_params.use_qk_norm = (q_norm_weight != nullptr && k_norm_weight != nullptr);
   base_params.qk_norm_epsilon = qk_norm_epsilon_;
 
-  const bool needs_prologue = do_rotary_ || base_params.use_qk_norm;
-  size_t ws_bytes = 0;
-  if (rel_query != nullptr) {
-    ws_bytes = sizeof(T) * static_cast<size_t>(token_count) * (hidden_size + 2 * kv_hidden_size);
-  } else if (needs_prologue) {
-    ws_bytes = sizeof(T) * static_cast<size_t>(token_count) * static_cast<size_t>(hidden_size + kv_hidden_size);
-  } else if (is_packed_qkv) {
-    ws_bytes = sizeof(T) * static_cast<size_t>(token_count) * static_cast<size_t>(hidden_size);
-  }
-  auto qkv_ws = GetScratchBuffer<void>(ws_bytes, GetComputeStream(context));
-
   const void *q_ptr = nullptr, *k_ptr = nullptr, *v_ptr = nullptr;
   constexpr bool kIsBf16 = std::is_same_v<T, BFloat16>;
   const int rotary_len = cos_cache != nullptr ? static_cast<int>(cos_cache->Shape().GetDims()[0]) : 0;
@@ -2226,13 +2216,22 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
   const bool fused_dynamic = optimized_relative && !kv_append_only && slot_mapping == nullptr &&
                              k_side_dev != nullptr && v_side_dev != nullptr;
 
+  size_t ws_row_elements = 0;
+  if (rel_query != nullptr) {
+    ws_row_elements = static_cast<size_t>(hidden_size) + (fused_dynamic ? 0 : 2 * static_cast<size_t>(kv_hidden_size));
+  } else if (do_rotary_ || base_params.use_qk_norm) {
+    ws_row_elements = static_cast<size_t>(hidden_size) + kv_hidden_size;
+  } else if (is_packed_qkv) {
+    ws_row_elements = static_cast<size_t>(hidden_size);
+  }
+  auto qkv_ws = GetScratchBuffer<void>(sizeof(T) * static_cast<size_t>(token_count) * ws_row_elements,
+                                       GetComputeStream(context));
+
   IAllocatorUniquePtr<float> relative_query_buf;
   if (rel_query != nullptr) {
     relative_query_buf = GetScratchBuffer<float>(static_cast<size_t>(token_count) * num_heads_ * 16,
                                                  GetComputeStream(context));
     auto* prepared_q = static_cast<uint8_t*>(qkv_ws.get());
-    auto* prepared_k = prepared_q + sizeof(T) * static_cast<size_t>(token_count) * hidden_size;
-    auto* prepared_v = prepared_k + sizeof(T) * static_cast<size_t>(token_count) * kv_hidden_size;
     const void* input_v = value ? value->DataRaw()
                                 : static_cast<const uint8_t*>(key->DataRaw()) + sizeof(T) * kv_hidden_size;
     RelPagedAttentionParams rp{};
@@ -2262,6 +2261,8 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
           prepared_q, relative_query_buf.get(), const_cast<void*>(key_cache->DataRaw()),
           const_cast<void*>(value_cache->DataRaw()), err_flag_buf.get()));
     } else {
+      auto* prepared_k = prepared_q + sizeof(T) * static_cast<size_t>(token_count) * hidden_size;
+      auto* prepared_v = prepared_k + sizeof(T) * static_cast<size_t>(token_count) * kv_hidden_size;
       CUDA_RETURN_IF_ERROR(cudaMemsetAsync(
           prepared_k, 0, sizeof(T) * static_cast<size_t>(token_count) * 2 * kv_hidden_size, cuda_stream));
       ORT_RETURN_IF_ERROR(PrepareRelPagedAttentionQkv(
@@ -2271,10 +2272,10 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
           position_ids ? position_ids->Data<int64_t>() : nullptr,
           active_cu_q, active_past, active_bt, rp,
           prepared_q, prepared_k, prepared_v, relative_query_buf.get()));
+      k_ptr = prepared_k;
+      v_ptr = prepared_v;
     }
     q_ptr = prepared_q;
-    k_ptr = prepared_k;
-    v_ptr = prepared_v;
     p.key_stride = p.value_stride = kv_hidden_size;
     p.relative_query = relative_query_buf.get();
     p.relative_bias = rel_bias->Data<float>();

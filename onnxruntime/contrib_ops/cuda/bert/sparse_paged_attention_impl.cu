@@ -68,7 +68,7 @@ __global__ void SparsePagedAttentionCheckDeviceWritesKernel(const int* cumulativ
   const int logical_block = position / block_size;
   if (position < 0 || logical_block >= max_num_blocks_per_seq) return;
   if (block_table[static_cast<int64_t>(batch) * max_num_blocks_per_seq + logical_block] >= num_blocks) {
-    *err_flag = 1;
+    atomicExch(err_flag, 1);
   }
 }
 
