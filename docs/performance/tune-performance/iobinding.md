@@ -11,6 +11,8 @@ When working with non-CPU execution providers, it's most efficient to have input
 
 To address this, we've introduced the notion of IOBinding. The key idea is to arrange for inputs to be copied to the device and for outputs to be pre-allocated on the device prior to calling `Run()`. IOBinding is available in all our language bindings. 
 
+By default, `Run()` waits for the work on the device to finish before it returns, also when the outputs stay on the device. When you benchmark a model, you can therefore time the `Run()` call without copying the outputs to the CPU first. For the CUDA execution provider, the [`disable_synchronize_execution_providers` run option](../../execution-providers/CUDA-ExecutionProvider.md#performance-tuning) turns this off.
+
 Following are code snippets in various languages demonstrating the usage of this feature.
 
 * C++
