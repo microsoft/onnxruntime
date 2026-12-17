@@ -333,7 +333,8 @@ TEST(GroupNormalizationNativeOpTest, Opset18FunctionBody) {
   const auto y_ref = ReferenceGroupNorm(std::vector<double>(x.begin(), x.end()), dims,
                                         {scale[0], scale[0], scale[1], scale[1]},
                                         {bias[0], bias[0], bias[1], bias[1]}, num_groups, epsilon);
-  const std::vector<float> y(y_ref.begin(), y_ref.end());
+  std::vector<float> y(y_ref.size());
+  for (size_t i = 0; i < y.size(); ++i) y[i] = GnFromDouble<float>(y_ref[i]);
 
   OpTester test("GroupNormalization", 18);
   test.AddAttribute<int64_t>("num_groups", num_groups);
