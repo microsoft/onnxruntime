@@ -636,7 +636,7 @@ TEST(SQNBitGemmCompInt8Validation, AsymmetricNullZeroPointAtComputeMatchesPacked
     const size_t block_count_k = (K + BlkLen - 1) / BlkLen;
     size_t b_data_bytes = 0, b_scale_count = 0, b_zp_bytes = 0;
     MlasBlockwiseQuantizedBufferSizes<BlkBitWidth>(
-        BlkLen, /*columnwise=*/true, static_cast<int>(K), static_cast<int>(N),
+        static_cast<int>(BlkLen), /*columnwise=*/true, static_cast<int>(K), static_cast<int>(N),
         b_data_bytes, b_scale_count, &b_zp_bytes);
 
     std::vector<float> A(M * K);
