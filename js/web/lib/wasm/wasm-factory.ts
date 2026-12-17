@@ -130,6 +130,26 @@ export interface InitializeWebAssemblyOptions {
   };
 }
 
+const blobLoaderImportName = '__asyncjs__OrtLoadWebAssemblyExternalDataAsync';
+const asyncJsImportPrefix = '__asyncjs__';
+
+const readWasmU32 = (bytes: Uint8Array, state: { pos: number }, end: number): number => {
+  let result = 0;
+  let multiplier = 1;
+  let byte = 0;
+  let count = 0;
+  do {
+    if (state.pos >= end || count >= 5) {
+      return -1;
+    }
+    byte = bytes[state.pos++];
+    result += (byte % 128) * multiplier;
+    multiplier *= 128;
+    count++;
+  } while (byte >= 128);
+  return result;
+};
+
 const isJspiWasmBinary = (binary: ArrayBufferLike | Uint8Array): boolean => {
   const bytes = ArrayBuffer.isView(binary)
     ? new Uint8Array(binary.buffer, binary.byteOffset, binary.byteLength)
@@ -149,31 +169,97 @@ const isJspiWasmBinary = (binary: ArrayBufferLike | Uint8Array): boolean => {
     return false;
   }
 
-  // JSPI builds are compiled with modern Wasm EH (-fwasm-exceptions), which emits a Tag section (id = 13);
-  // Asyncify builds use Emscripten JS EH and do not emit a Tag section.
-  let pos = 8;
-  while (pos < bytes.byteLength) {
-    const sectionId = bytes[pos++];
-    if (sectionId === 13) {
-      return true;
-    }
-    let size = 0;
-    let multiplier = 1;
-    let byte = 0;
-    let count = 0;
-    do {
-      if (pos >= bytes.byteLength || count >= 5) {
-        return false;
-      }
-      byte = bytes[pos++];
-      size += (byte % 128) * multiplier;
-      multiplier *= 128;
-      count++;
-    } while (byte >= 128);
-    if (size < 0 || pos + size > bytes.byteLength) {
+  // Inspect the Wasm Import section (id = 2) for JSPI-specific `__asyncjs__*` imports (e.g.,
+  // `__asyncjs__OrtLoadWebAssemblyExternalDataAsync`). Emscripten's JSPI runtime matches these names unminified at
+  // instantiation time, whereas Asyncify and plain CPU builds never emit `__asyncjs__*` imports even if they later
+  // adopt native Wasm EH (Tag section id = 13).
+  const state = { pos: 8 };
+  while (state.pos < bytes.byteLength) {
+    const sectionId = bytes[state.pos++];
+    const size = readWasmU32(bytes, state, bytes.byteLength);
+    if (size < 0 || state.pos + size > bytes.byteLength) {
       return false;
     }
-    pos += size;
+    const sectionEnd = state.pos + size;
+    if (sectionId === 2) {
+      const importCount = readWasmU32(bytes, state, sectionEnd);
+      if (importCount < 0) {
+        return false;
+      }
+      for (let i = 0; i < importCount; i++) {
+        const modLen = readWasmU32(bytes, state, sectionEnd);
+        if (modLen < 0 || state.pos + modLen > sectionEnd) {
+          return false;
+        }
+        state.pos += modLen;
+
+        const nameLen = readWasmU32(bytes, state, sectionEnd);
+        if (nameLen < 0 || state.pos + nameLen > sectionEnd) {
+          return false;
+        }
+        if (nameLen >= asyncJsImportPrefix.length) {
+          let matchesPrefix = true;
+          for (let j = 0; j < asyncJsImportPrefix.length; j++) {
+            if (bytes[state.pos + j] !== asyncJsImportPrefix.charCodeAt(j)) {
+              matchesPrefix = false;
+              break;
+            }
+          }
+          if (matchesPrefix) {
+            return true;
+          }
+        }
+        state.pos += nameLen;
+
+        if (state.pos >= sectionEnd) {
+          return false;
+        }
+        const kind = bytes[state.pos++];
+        if (kind === 0) {
+          // func: typeidx
+          if (readWasmU32(bytes, state, sectionEnd) < 0) {
+            return false;
+          }
+        } else if (kind === 1 || kind === 2) {
+          // table: reftype + limits; memory: limits
+          if (kind === 1) {
+            if (state.pos >= sectionEnd) {
+              return false;
+            }
+            state.pos++;
+          }
+          if (state.pos >= sectionEnd) {
+            return false;
+          }
+          const limitsFlags = bytes[state.pos++];
+          if (readWasmU32(bytes, state, sectionEnd) < 0) {
+            return false;
+          }
+          if (limitsFlags % 2 === 1 && readWasmU32(bytes, state, sectionEnd) < 0) {
+            return false;
+          }
+        } else if (kind === 3) {
+          // global: valtype + mut
+          if (state.pos + 2 > sectionEnd) {
+            return false;
+          }
+          state.pos += 2;
+        } else if (kind === 4) {
+          // tag: attribute (1 byte) + typeidx
+          if (state.pos >= sectionEnd) {
+            return false;
+          }
+          state.pos++;
+          if (readWasmU32(bytes, state, sectionEnd) < 0) {
+            return false;
+          }
+        } else {
+          return false;
+        }
+      }
+      return false;
+    }
+    state.pos = sectionEnd;
   }
   return false;
 };
@@ -239,7 +325,42 @@ const shouldUseJspi = (flags?: Env.WebAssemblyFlags): boolean => {
 
 export const isJspiEnabled = (): boolean => jspiEnabled;
 
-const blobLoaderImportName = '__asyncjs__OrtLoadWebAssemblyExternalDataAsync';
+/**
+ * Determine whether a JSPI load/instantiation failure should trigger an automatic fallback to Asyncify.
+ *
+ * Retries missing-asset errors (HTTP 403/404, browser module import TypeErrors which hide HTTP status codes) and
+ * Wasm instantiation/link/compile mismatches (e.g., a renamed Asyncify `.wasm` passed via `wasmPaths.wasm`).
+ * Avoids redundant retries when the browser is offline, on out-of-memory `RangeError`s, or on non-403/404 HTTP errors.
+ */
+const isRetryableJspiError = (error: unknown): boolean => {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return false;
+  }
+  if (error instanceof RangeError) {
+    return false;
+  }
+  if (
+    typeof WebAssembly !== 'undefined' &&
+    (error instanceof WebAssembly.CompileError ||
+      error instanceof WebAssembly.LinkError ||
+      error instanceof WebAssembly.RuntimeError)
+  ) {
+    return true;
+  }
+  if (error instanceof TypeError) {
+    return true;
+  }
+  if (error instanceof Error) {
+    const httpMatch = /\bHTTP (\d{3})\b/.exec(error.message);
+    if (httpMatch) {
+      return httpMatch[1] === '404' || httpMatch[1] === '403';
+    }
+  }
+  if (typeof error === 'string') {
+    return /fetching of the wasm failed|failed to load/i.test(error);
+  }
+  return false;
+};
 
 export const initializeWebAssembly = async (
   flags: Env.WebAssemblyFlags,
@@ -325,19 +446,57 @@ export const initializeWebAssembly = async (
     };
 
     const loadAndInstantiate = async (activeUseJspi: boolean): Promise<OrtWasmModule> => {
-      getRemainingTimeout();
+      const importRemainingTimeout = getRemainingTimeout();
 
       const effectiveWasmPath =
         wasmPathOverride ??
         (rebasedWasmUrls ? (activeUseJspi ? rebasedWasmUrls.jspi : rebasedWasmUrls.fallback) : undefined);
 
-      const [objectUrl, ortWasmFactory] = await importWasmModule(
+      const importPromise = importWasmModule(
         mjsPathOverride,
         wasmPrefixOverride,
         numThreads > 1,
         !!wasmBinaryOverride || !!effectiveWasmPath,
         activeUseJspi,
       );
+
+      let importTimeoutHandle: ReturnType<typeof setTimeout> | undefined;
+      let importTimedOut = false;
+      let objectUrl: string | undefined;
+      let ortWasmFactory: Awaited<typeof importPromise>[1];
+      try {
+        if (importRemainingTimeout !== undefined) {
+          const raceResult = await Promise.race([
+            importPromise,
+            new Promise<undefined>((resolve) => {
+              importTimeoutHandle = setTimeout(() => {
+                importTimedOut = true;
+                didTimeout = true;
+                resolve(undefined);
+              }, importRemainingTimeout);
+            }),
+          ]);
+          if (importTimedOut) {
+            // Revoke any preloaded Blob URL if the timed-out import eventually resolves, and suppress late rejections.
+            void importPromise.then(
+              ([lateObjectUrl]) => {
+                if (lateObjectUrl) {
+                  URL.revokeObjectURL(lateObjectUrl);
+                }
+              },
+              () => undefined,
+            );
+            throw new Error(`WebAssembly backend initializing failed due to timeout: ${timeout}ms`);
+          }
+          [objectUrl, ortWasmFactory] = raceResult!;
+        } else {
+          [objectUrl, ortWasmFactory] = await importPromise;
+        }
+      } finally {
+        if (importTimeoutHandle !== undefined) {
+          clearTimeout(importTimeoutHandle);
+        }
+      }
 
       let objectUrlRevoked = false;
       const revokeObjectUrl = () => {
@@ -564,7 +723,12 @@ export const initializeWebAssembly = async (
     try {
       module = await loadAndInstantiate(activeUseJspi);
     } catch (e) {
-      if (!canRetryWithAsyncify || didTimeout || (deadlineMs !== undefined && Date.now() >= deadlineMs)) {
+      if (
+        !canRetryWithAsyncify ||
+        didTimeout ||
+        (deadlineMs !== undefined && Date.now() >= deadlineMs) ||
+        !isRetryableJspiError(e)
+      ) {
         throw e;
       }
       // eslint-disable-next-line no-console

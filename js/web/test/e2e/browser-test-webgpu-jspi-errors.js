@@ -73,13 +73,117 @@ it('Browser E2E testing - WebGPU JSPI error handling, overrides, and deprecation
       assert(!wasmEntries.some((name) => name.includes('.jspi.wasm')));
     } else if (mode === 'wasm_binary_asyncify') {
       // Existing consumer passing Asyncify bytes in env.wasm.wasmBinary without setting env.wasm.jspi = false
-      // must auto-detect from the Wasm binary sections and pair with the Asyncify loader.
+      // must auto-detect from the Wasm Import section and pair with the Asyncify loader — even if a Tag section
+      // (section id = 13, Wasm EH) is present.
       const base = `http://localhost:${__ort_arg_port || '9876'}/`;
       const wasmUrl = new URL('./test-wasm-path-override/ort-wasm-simd-threaded.asyncify.wasm', base).href;
       const resp = await fetch(wasmUrl);
       assert(resp.ok);
       ort.env.wasm.wasmBinary = await resp.arrayBuffer();
       await testFunction(ort, { executionProviders: ['webgpu'] });
+    } else if (mode === 'wasm_binary_jspi_blob_streaming') {
+      // Passing genuine JSPI bytes in env.wasm.wasmBinary must auto-detect JSPI from the Wasm Import section,
+      // pair with the JSPI loader, and enable on-demand Blob external-data streaming.
+      const base = `http://localhost:${__ort_arg_port || '9876'}/`;
+      const wasmUrl = new URL('./test-wasm-path-override/ort-wasm-simd-threaded.jspi.wasm', base).href;
+      const resp = await fetch(wasmUrl);
+      assert(resp.ok);
+      ort.env.wasm.wasmBinary = await resp.arrayBuffer();
+      const blob = await (await fetch('./model_with_orig_ext_data.bin')).blob();
+      let arrayBufferCalled = false;
+      let sliceCalled = false;
+      const origSlice = blob.slice.bind(blob);
+      blob.arrayBuffer = () => {
+        arrayBufferCalled = true;
+        throw new Error('Blob.arrayBuffer() must not be called when JSPI Blob streaming is active');
+      };
+      blob.slice = (...args) => {
+        sliceCalled = true;
+        return origSlice(...args);
+      };
+      const session = await ort.InferenceSession.create('./model_with_orig_ext_data.onnx', {
+        executionProviders: ['webgpu'],
+        externalData: [{ data: blob, path: 'model_with_orig_ext_data.bin' }],
+      });
+      assert(!arrayBufferCalled);
+      assert(sliceCalled);
+      const fetches = await session.run({ X: new ort.Tensor('float32', [1, 1], [1, 2]) });
+      assert(fetches.Y instanceof ort.Tensor);
+      assert(fetches.Y.data[0] === 1 && fetches.Y.data[1] === 1 && fetches.Y.data[2] === 0);
+    } else if (mode === 'init_timeout_during_import') {
+      // A stalled cross-origin preload inside importWasmModule must be bounded by env.wasm.initTimeout and must not
+      // start an Asyncify fallback retry after the deadline expires.
+      const warnings = [];
+      const originalFetch = window.fetch;
+      let resolvePendingFetch;
+      let fetchCount = 0;
+      console.warn = (...args) => {
+        warnings.push(args.join(' '));
+        originalWarn.apply(console, args);
+      };
+      window.fetch = (input, init) => {
+        const url = typeof input === 'string' ? input : input && input.url ? input.url : '';
+        if (url.includes('stalled-host.invalid')) {
+          fetchCount++;
+          return new Promise((resolve) => {
+            resolvePendingFetch = resolve;
+          });
+        }
+        return originalFetch.call(window, input, init);
+      };
+      try {
+        ort.env.wasm.wasmPaths = 'http://stalled-host.invalid/dist/';
+        ort.env.wasm.initTimeout = 150;
+        const start = Date.now();
+        let threwTimeout = false;
+        try {
+          await testFunction(ort, { executionProviders: ['webgpu'] });
+        } catch (e) {
+          threwTimeout = /timeout: 150ms/i.test(String(e));
+        }
+        const elapsed = Date.now() - start;
+        assert(threwTimeout);
+        assert(elapsed < 2000);
+        assert(fetchCount === 1);
+        assert(!warnings.some((w) => /Falling back to Asyncify/i.test(w)));
+      } finally {
+        if (resolvePendingFetch) {
+          resolvePendingFetch(new Response('', { status: 404 }));
+        }
+        window.fetch = originalFetch;
+      }
+    } else if (mode === 'non_retryable_500_no_fallback') {
+      // Non-403/404 HTTP errors (e.g., HTTP 500 server failure) from preloading the JSPI module must not trigger a
+      // redundant Asyncify fallback fetch.
+      const warnings = [];
+      const originalFetch = window.fetch;
+      let fetchCount = 0;
+      console.warn = (...args) => {
+        warnings.push(args.join(' '));
+        originalWarn.apply(console, args);
+      };
+      window.fetch = (input, init) => {
+        const url = typeof input === 'string' ? input : input && input.url ? input.url : '';
+        if (url.includes('server-error.invalid')) {
+          fetchCount++;
+          return Promise.resolve(new Response('Internal Server Error', { status: 500 }));
+        }
+        return originalFetch.call(window, input, init);
+      };
+      try {
+        ort.env.wasm.wasmPaths = 'http://server-error.invalid/dist/';
+        let threw500 = false;
+        try {
+          await testFunction(ort, { executionProviders: ['webgpu'] });
+        } catch (e) {
+          threw500 = /HTTP 500/.test(String(e));
+        }
+        assert(threw500);
+        assert(fetchCount === 1);
+        assert(!warnings.some((w) => /Falling back to Asyncify/i.test(w)));
+      } finally {
+        window.fetch = originalFetch;
+      }
     } else if (mode === 'wasm_paths_prefix_asyncify_only') {
       // Existing consumer self-hosting only .asyncify.{mjs,wasm} under a custom wasmPaths string prefix must warn
       // and transparently fall back to Asyncify when .jspi.{mjs,wasm} is absent (404).
