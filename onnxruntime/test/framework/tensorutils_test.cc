@@ -8,6 +8,9 @@
 #include "core/framework/prepacked_weights_container.h"
 #include "core/framework/tensor.h"
 #include "core/framework/tensorprotoutils.h"
+#if defined(ENABLE_D3D12_FILE_LOADING)
+#include "core/framework/external_data_loader.h"
+#endif
 #include "core/graph/onnx_protobuf.h"
 #include "test/util/include/asserts.h"
 #include "test/util/include/temp_dir.h"
@@ -2622,6 +2625,94 @@ TEST(TensorProtoDataSizeShapeValidationTest, UnpackInitializerDataRejectsInlineR
   ASSERT_FALSE(status.IsOK());
   EXPECT_THAT(status.ErrorMessage(), ::testing::HasSubstr("raw_data size"));
 }
+
+#if defined(ENABLE_D3D12_FILE_LOADING) && !defined(ORT_MINIMAL_BUILD)
+TEST(TensorProtoDataSizeShapeValidationTest, RegisterExternalDataLoadCandidateCachesValidatedPath) {
+  class RecordingExternalDataLoader final : public IExternalDataLoader {
+   public:
+    struct Candidate {
+      std::filesystem::path path;
+      std::string name;
+      FileOffsetType offset = 0;
+      size_t length = 0;
+    };
+
+    bool CanLoad(const OrtMemoryInfo&) const override { return true; }
+
+    common::Status RegisterLoadCandidate(const Env&,
+                                         const std::filesystem::path& data_file_path,
+                                         std::string_view tensor_name,
+                                         FileOffsetType data_offset,
+                                         SafeInt<size_t> data_length) const override {
+      candidates.push_back(Candidate{data_file_path, std::string(tensor_name), data_offset,
+                                     static_cast<size_t>(data_length)});
+      return common::Status::OK();
+    }
+
+    mutable std::vector<Candidate> candidates;
+  };
+
+  TemporaryDirectory temp_dir(ORT_TSTR("ext_candidate_cache_test"));
+  const std::filesystem::path temp_dir_path(temp_dir.Path());
+  const auto data_file_path = temp_dir_path / ORT_TSTR("weights.bin");
+  const auto model_path = temp_dir_path / ORT_TSTR("model.onnx");
+  {
+    std::ofstream out(data_file_path, std::ios::binary);
+    const std::array<float, 8> payload{};
+    out.write(reinterpret_cast<const char*>(payload.data()), sizeof(payload));
+  }
+
+  auto make_tensor = [](const char* name, const char* location, int64_t offset, int64_t length) {
+    TensorProto tp;
+    tp.set_name(name);
+    tp.set_data_type(TensorProto_DataType_FLOAT);
+    tp.add_dims(4);
+    tp.set_data_location(TensorProto_DataLocation_EXTERNAL);
+    auto* loc = tp.add_external_data();
+    loc->set_key("location");
+    loc->set_value(location);
+    auto* off = tp.add_external_data();
+    off->set_key("offset");
+    off->set_value(std::to_string(offset));
+    auto* len = tp.add_external_data();
+    len->set_key("length");
+    len->set_value(std::to_string(length));
+    return tp;
+  };
+
+  RecordingExternalDataLoader loader;
+  ExternalDataFileCache file_cache;
+
+  const TensorProto t0 = make_tensor("w0", "weights.bin", 0, 16);
+  const TensorProto t1 = make_tensor("w1", "weights.bin", 16, 16);
+  ASSERT_STATUS_OK(utils::RegisterExternalDataLoadCandidateFromTensorProto(
+      Env::Default(), model_path, t0, loader, &file_cache));
+  EXPECT_TRUE(file_cache.model_dir_initialized);
+  EXPECT_EQ(file_cache.validated_rel_paths.size(), 1u);
+  EXPECT_EQ(file_cache.validated_rel_paths.count(ORT_TSTR("weights.bin")), 1u);
+
+  ASSERT_STATUS_OK(utils::RegisterExternalDataLoadCandidateFromTensorProto(
+      Env::Default(), model_path, t1, loader, &file_cache));
+  EXPECT_EQ(file_cache.validated_rel_paths.size(), 1u);
+  ASSERT_EQ(loader.candidates.size(), 2u);
+  EXPECT_EQ(loader.candidates[0].name, "w0");
+  EXPECT_EQ(loader.candidates[0].offset, 0);
+  EXPECT_EQ(loader.candidates[0].length, 16u);
+  EXPECT_EQ(loader.candidates[0].path, data_file_path);
+  EXPECT_EQ(loader.candidates[1].name, "w1");
+  EXPECT_EQ(loader.candidates[1].offset, 16);
+  EXPECT_EQ(loader.candidates[1].length, 16u);
+  EXPECT_EQ(loader.candidates[1].path, data_file_path);
+
+  // Path traversal outside model directory must still be rejected and not cached.
+  const TensorProto bad = make_tensor("bad", "../escape.bin", 0, 16);
+  ASSERT_FALSE(utils::RegisterExternalDataLoadCandidateFromTensorProto(
+                   Env::Default(), model_path, bad, loader, &file_cache)
+                   .IsOK());
+  EXPECT_EQ(file_cache.validated_rel_paths.size(), 1u);
+  EXPECT_EQ(loader.candidates.size(), 2u);
+}
+#endif  // defined(ENABLE_D3D12_FILE_LOADING) && !defined(ORT_MINIMAL_BUILD)
 #endif  // !defined(__wasm__)
 
 }  // namespace test
