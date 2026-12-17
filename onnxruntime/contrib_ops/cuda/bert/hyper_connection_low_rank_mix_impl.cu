@@ -2518,7 +2518,7 @@ __global__ void __launch_bounds__(kThreads, 2)
   constexpr int kLen = kHidden / 2;
   constexpr int kKIters = kLen / 128;  // 128 K rows (8 warps x 16) per MMA step
   constexpr int kInjectIters = kLen / kThreads;
-  constexpr int kColBlock = 32;            // 32 rank columns per CTA (4 cols/lane -> 32B full sector/row)
+  constexpr int kColBlock = 32;                  // 32 rank columns per CTA (4 cols/lane -> 32B full sector/row)
   constexpr int kColBlocks = kRank / kColBlock;  // blockIdx.x == kColBlocks is the inject CTA
   constexpr int kDownPre = 2;
   constexpr int64_t K = static_cast<int64_t>(kBranches) * kHidden;
@@ -4009,12 +4009,12 @@ __global__ void __launch_bounds__(256, 3)
   __shared__ float sInj[kBM][4];
 
   const int tid = static_cast<int>(threadIdx.x);
-  const int warp = tid >> 5;      // 0..7
-  const int lane = tid & 31;      // 0..31
-  const int warp_m = warp >> 1;   // 0..3 (16 rows each -> 64 rows)
-  const int warp_n = warp & 1;    // 0..1 (32 cols each = 4 x n8)
-  const int g = lane >> 2;        // 0..7
-  const int t = lane & 3;         // 0..3
+  const int warp = tid >> 5;     // 0..7
+  const int lane = tid & 31;     // 0..31
+  const int warp_m = warp >> 1;  // 0..3 (16 rows each -> 64 rows)
+  const int warp_n = warp & 1;   // 0..1 (32 cols each = 4 x n8)
+  const int g = lane >> 2;       // 0..7
+  const int t = lane & 3;        // 0..3
 
   const int h0 = static_cast<int>(blockIdx.x) * kBH;
   const int64_t row0 = static_cast<int64_t>(blockIdx.y) * kBM;
@@ -4045,10 +4045,10 @@ __global__ void __launch_bounds__(256, 3)
   const int num_groups = rank >> 5;
 
   // Coalesced 4x4 byte-perm loader for TWO consecutive k=32 x 64-col weight tiles into sW[buf][0..1].
-  const int sub_g = tid >> 7;        // 0 or 1 (which of the two k=32 groups)
-  const int local_tid = tid & 127;   // 0..127
-  const int rg = local_tid >> 4;     // 0..7 (4 consecutive k rows)
-  const int cg = local_tid & 15;     // 0..15 (4 consecutive cols)
+  const int sub_g = tid >> 7;       // 0 or 1 (which of the two k=32 groups)
+  const int local_tid = tid & 127;  // 0..127
+  const int rg = local_tid >> 4;    // 0..7 (4 consecutive k rows)
+  const int cg = local_tid & 15;    // 0..15 (4 consecutive cols)
   auto load_w_pair = [&](int buf, int64_t col0, int grp_pair) {
     const int grp = grp_pair * 2 + sub_g;
     if (grp < num_groups) {
@@ -4254,9 +4254,9 @@ __global__ void FinalizePostGateKernel(const float* __restrict__ gate_accum, T* 
 size_t HyperConnectionLowRankMixFusedHc8UpScratchBytes(const HyperConnectionLowRankMixConfig& config) {
   const size_t rows = static_cast<size_t>(config.rows);
   const size_t R = static_cast<size_t>(config.rank);
-  return Align256(rows * R) +                       // down_i8
-         Align256(rows * sizeof(float)) +           // down_scale
-         Align256(rows * 4 * sizeof(float));        // gate_accum
+  return Align256(rows * R) +                 // down_i8
+         Align256(rows * sizeof(float)) +     // down_scale
+         Align256(rows * 4 * sizeof(float));  // gate_accum
 }
 
 template <typename T>

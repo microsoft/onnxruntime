@@ -858,10 +858,7 @@ TEST(KvCacheLayoutTransformerTest, Int8PerChannelGraphTransformsToOtherFormatsAn
     auto model = build_int8_per_channel_model();
     Graph& g = model->MainGraph();
     bool modified = false;
-    ASSERT_STATUS_OK(ApplyKvLayout(g, {{kOrtSessionOptionsKvCacheFormatK, "int8"},
-                                       {kOrtSessionOptionsKvCacheFormatV, "int8"},
-                                       {kOrtSessionOptionsKvCacheGranularityK, "per_channel"},
-                                       {kOrtSessionOptionsKvCacheGranularityV, "per_channel"}},
+    ASSERT_STATUS_OK(ApplyKvLayout(g, {{kOrtSessionOptionsKvCacheFormatK, "int8"}, {kOrtSessionOptionsKvCacheFormatV, "int8"}, {kOrtSessionOptionsKvCacheGranularityK, "per_channel"}, {kOrtSessionOptionsKvCacheGranularityV, "per_channel"}},
                                    modified));
     ASSERT_TRUE(modified);
     const Node* pa = FindOp(g, "PagedAttention");
@@ -877,10 +874,7 @@ TEST(KvCacheLayoutTransformerTest, Int8PerChannelGraphTransformsToOtherFormatsAn
     auto model = build_int8_per_channel_model();
     Graph& g = model->MainGraph();
     bool modified = false;
-    const Status st = ApplyKvLayout(g, {{kOrtSessionOptionsKvCacheFormatK, "fp8_e4m3"},
-                                        {kOrtSessionOptionsKvCacheFormatV, "fp8_e4m3"},
-                                        {kOrtSessionOptionsKvCacheGranularityK, "per_channel"},
-                                        {kOrtSessionOptionsKvCacheGranularityV, "per_channel"}},
+    const Status st = ApplyKvLayout(g, {{kOrtSessionOptionsKvCacheFormatK, "fp8_e4m3"}, {kOrtSessionOptionsKvCacheFormatV, "fp8_e4m3"}, {kOrtSessionOptionsKvCacheGranularityK, "per_channel"}, {kOrtSessionOptionsKvCacheGranularityV, "per_channel"}},
                                     modified);
     EXPECT_EQ(st.Code(), common::INVALID_ARGUMENT) << st.ErrorMessage();
     EXPECT_FALSE(modified);
@@ -891,9 +885,7 @@ TEST(KvCacheLayoutTransformerTest, Int8PerChannelGraphTransformsToOtherFormatsAn
     auto model = BuildPagedAttentionTestModel(ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16, 8, 2, 128);
     Graph& g = model->MainGraph();
     bool modified = false;
-    const Status st = ApplyKvLayout(g, {{kOrtSessionOptionsKvCacheFormatK, "fp16"},
-                                        {kOrtSessionOptionsKvCacheFormatV, "int8"},
-                                        {kOrtSessionOptionsKvCacheGranularityV, "per_channel"}},
+    const Status st = ApplyKvLayout(g, {{kOrtSessionOptionsKvCacheFormatK, "fp16"}, {kOrtSessionOptionsKvCacheFormatV, "int8"}, {kOrtSessionOptionsKvCacheGranularityV, "per_channel"}},
                                     modified);
     EXPECT_EQ(st.Code(), common::INVALID_ARGUMENT) << st.ErrorMessage();
     EXPECT_FALSE(modified);

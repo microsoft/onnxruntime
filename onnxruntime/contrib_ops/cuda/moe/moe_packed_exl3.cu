@@ -775,8 +775,8 @@ template <int B>
 struct Exl3PrefillPipePlan {
   static constexpr int kTileWords = trellis::RateTraits<B>::kTileWords;
   static constexpr int kCodeWords = 8 * 8 * kTileWords;
-  static constexpr int kActWords = 8 * 512;   // 64 routes x 128 halfs = 16384 B = 4096 u32
-  static constexpr int kScaleWords = 64;      // 64 floats
+  static constexpr int kActWords = 8 * 512;  // 64 routes x 128 halfs = 16384 B = 4096 u32
+  static constexpr int kScaleWords = 64;     // 64 floats
   static constexpr int kStageWords = kCodeWords + kActWords + kScaleWords;
   static constexpr int kStageBytes = kStageWords * 4;
   static constexpr int kStages = 2;
@@ -872,19 +872,18 @@ __global__ __launch_bounds__(kExl3PrefillThreads, 2) void PrepareMoEPackedExl3Pr
 
 // kMode: 0 = fc1 gate -> fc1_out, 1 = fc1 up + SwiGLU -> fc1_out, 2 = fc2 down -> fc2_out
 template <typename CudaT, int B, int kMode>
-__global__ __launch_bounds__(kExl3PrefillThreads, Exl3PrefillPipePlan<B>::kBlocksPerSm) void
-    MoEPackedExl3PrefillPipeKernel(
-        const half* __restrict__ packed_acts,
-        const float* __restrict__ act_scales,
-        const uint8_t* __restrict__ weight_bank,
-        const uint8_t* const* __restrict__ weight_ptrs,
-        const int* __restrict__ sorted_routes,
-        const MoEPackedTile* __restrict__ tiles,
-        const int* __restrict__ d_num_tiles,
-        int tile_offset,
-        int batch_tiles,
-        MoEPackedParams p,
-        CudaT* __restrict__ out) {
+__global__ __launch_bounds__(kExl3PrefillThreads, Exl3PrefillPipePlan<B>::kBlocksPerSm) void MoEPackedExl3PrefillPipeKernel(
+    const half* __restrict__ packed_acts,
+    const float* __restrict__ act_scales,
+    const uint8_t* __restrict__ weight_bank,
+    const uint8_t* const* __restrict__ weight_ptrs,
+    const int* __restrict__ sorted_routes,
+    const MoEPackedTile* __restrict__ tiles,
+    const int* __restrict__ d_num_tiles,
+    int tile_offset,
+    int batch_tiles,
+    MoEPackedParams p,
+    CudaT* __restrict__ out) {
   int ch_blk = static_cast<int>(blockIdx.x);
   int local_tile = static_cast<int>(blockIdx.y);
   if ((gridDim.y & 3u) == 0u && gridDim.y >= 16u) {
