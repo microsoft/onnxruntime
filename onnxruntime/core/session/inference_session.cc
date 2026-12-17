@@ -3154,11 +3154,13 @@ common::Status InferenceSession::Initialize() {
         "strict workspace verification.");
 #endif
 
+#if !defined(ORT_MINIMAL_BUILD) || defined(ORT_EXTENDED_MINIMAL_BUILD) || defined(USE_CUDA) || defined(USE_WEBGPU)
     // The KV cache format / streaming graph rewrite runs only when an ONNX model is transformed, so these options
     // would be silently ignored for an ORT format model. Models saved in ORT format with these options already
     // carry the rewritten graph and load without them.
     ORT_RETURN_IF(loading_ort_format && HasKvCacheLayoutConfig(session_options_.config_options),
                   "KV cache graph rewrite options are not supported for ORT format models.");
+#endif
 
     if (!loading_ort_format) {
 #if !defined(ORT_MINIMAL_BUILD)

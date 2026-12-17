@@ -40,6 +40,12 @@ Status ConfigOptions::AddConfigEntry(const char* config_key, const char* config_
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
                            "Config value is longer than maximum length: ", kMaxValueLength);
 
+#if defined(ORT_MINIMAL_BUILD) && !defined(ORT_EXTENDED_MINIMAL_BUILD) && !defined(USE_CUDA) && !defined(USE_WEBGPU)
+  if (!val.empty() && key.starts_with("session.kv_cache.")) {
+    return Status(common::ONNXRUNTIME, common::NOT_IMPLEMENTED, "KV cache options are not supported in this build.");
+  }
+#endif
+
   auto iter = configurations.find(config_key);
   if (iter != configurations.cend()) {
     LOGS_DEFAULT(WARNING) << "Config with key [" << key << "] already exists with value ["
