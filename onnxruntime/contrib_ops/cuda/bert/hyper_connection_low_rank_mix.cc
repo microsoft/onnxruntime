@@ -67,10 +67,14 @@ HyperConnectionLowRankMix<T>::HyperConnectionLowRankMix(const OpKernelInfo& info
           ? onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_HC8_FUSED_UP_PREFILL", 0) != 0
           : fused_up_cfg == "1";
   const std::string w8a8_cfg = info.GetConfigOptions().GetConfigOrDefault(kOrtSessionOptionsCudaHc8W8A8DownPrefill, "");
-  ORT_ENFORCE(w8a8_cfg.empty() || w8a8_cfg == "0" || w8a8_cfg == "1",
-              kOrtSessionOptionsCudaHc8W8A8DownPrefill, " must be \"0\" or \"1\", got \"", w8a8_cfg, "\"");
-  enable_hc8_w8a8_down_prefill_ =
-      w8a8_cfg.empty() ? ParseEnvironmentVariableWithDefault<int>("ORT_HC8_W8A8_DOWN_PREFILL", 0) != 0 : w8a8_cfg == "1";
+  ORT_ENFORCE(w8a8_cfg.empty() || w8a8_cfg == "0" || w8a8_cfg == "1" || w8a8_cfg == "2",
+              kOrtSessionOptionsCudaHc8W8A8DownPrefill, " must be \"0\", \"1\", or \"2\", got \"", w8a8_cfg, "\"");
+  if (w8a8_cfg.empty()) {
+    const int env_mode = ParseEnvironmentVariableWithDefault<int>("ORT_HC8_W8A8_DOWN_PREFILL", 0);
+    hc8_w8a8_down_prefill_mode_ = env_mode >= 2 ? 2 : (env_mode == 1 ? 1 : 0);
+  } else {
+    hc8_w8a8_down_prefill_mode_ = w8a8_cfg == "2" ? 2 : (w8a8_cfg == "1" ? 1 : 0);
+  }
 }
 
 template <typename T>
@@ -123,9 +127,13 @@ Status HyperConnectionLowRankMix<T>::PrePack(const Tensor& tensor, int input_idx
     CUDA_RETURN_IF_ERROR(cudaStreamSynchronize(cudaStreamLegacy));
 
     if (input_idx == 2) {
-      if (enable_hc8_w8a8_down_prefill_ && GetDeviceProp().major >= 12) {
+      if (hc8_w8a8_down_prefill_mode_ > 0 && GetDeviceProp().major >= 12) {
+        bool usable = false;
         ORT_RETURN_IF_ERROR(CheckQ8PrefillWeightRange(dst_scale, static_cast<size_t>(rows / 32),
-                                                      static_cast<size_t>(cols), enable_hc8_w8a8_down_prefill_));
+                                                      static_cast<size_t>(cols), usable));
+        if (!usable) {
+          hc8_w8a8_down_prefill_mode_ = 0;
+        }
       }
       down_hc8_buf_ = std::move(packed_buf);
       down_q8_ = dst_q8;
@@ -319,14 +327,15 @@ Status HyperConnectionLowRankMix<T>::ComputeInternal(OpKernelContext* context) c
                              tensors.up_q8 != nullptr && aligned && pre_output_aligned &&
                              HyperConnectionFusedHc8UpKernelImageReady();
     if (can_fuse_up) {
-      const bool can_w8a8_down = enable_hc8_w8a8_down_prefill_ && device_prop.major >= 12 &&
+      const bool can_w8a8_down = hc8_w8a8_down_prefill_mode_ > 0 && device_prop.major >= 12 &&
                                  rows >= 256 && tensors.down_q8 != nullptr && (features % 32) == 0 &&
                                  (rank % 32) == 0;
       if (can_w8a8_down) {
-        const size_t w8a8_bytes = HyperConnectionLowRankMixFusedHc8W8A8ScratchBytes(config);
+        const bool epilogue_hn_int8 = hc8_w8a8_down_prefill_mode_ >= 2;
+        const size_t w8a8_bytes = HyperConnectionLowRankMixFusedHc8W8A8ScratchBytes(config, epilogue_hn_int8);
         auto w8a8_scratch = GetScratchBuffer<uint8_t>(w8a8_bytes, GetComputeStream(context));
         return LaunchHyperConnectionLowRankMixFusedHc8W8A8<CudaT>(
-            GetCublasHandle(context), Stream(context), config, tensors, w8a8_scratch.get());
+            GetCublasHandle(context), Stream(context), config, tensors, w8a8_scratch.get(), epilogue_hn_int8);
       }
       auto hn = GetScratchBuffer<T>(rows * static_cast<size_t>(features), GetComputeStream(context));
       auto down = GetScratchBuffer<T>(rows * static_cast<size_t>(rank), GetComputeStream(context));

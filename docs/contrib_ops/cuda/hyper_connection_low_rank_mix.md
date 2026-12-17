@@ -34,16 +34,21 @@ packed in INT8 with one scale per 32 inputs. Set
 `ep.cuda.hyper_connection_hc8_fused_up=1` to also quantize the down projection's
 output for the fused up kernel, which is eligible starting at 64 rows.
 
-On SM 12.0+ with at least 256 rows, `ep.cuda.hyper_connection_hc8_w8a8_down_prefill=1`
+On SM 12.0+ with at least 256 rows, `ep.cuda.hyper_connection_hc8_w8a8_down_prefill`
 allows that fused prefill path to also quantize the normalized stream activations
-and requantize the down weights with per-column scales. This trades accuracy for
-speed in the down projection. The pre-output mix and inject-gate calculation
-still use the rounded 16-bit streams. Nonfinite normalized rows use the original
-grouped weights; weights with widely differing group scales keep the grouped
-path for the entire projection. The additional W8A8 path is off by default.
-It processes rows in chunks of 4,096 and reuses one chunk-sized scratch
-allocation, so its scratch does not grow with prompt length.
-This session option accepts `0` or `1` and overrides `ORT_HC8_W8A8_DOWN_PREFILL`.
+and requantize the down weights with per-column scales (keeping the grouped path
+whenever group scales differ too widely). Rows are processed in bounded chunks so
+scratch memory does not grow with prompt length:
+
+* `0` (default): off.
+* `1`: W8A8 down projection while keeping the rounded 16-bit normalized streams for
+  pre-output mix, inject-gate, and nonfinite row fallback (4,096-row chunks).
+* `2`: fastest mode; omits the 16-bit normalized stream buffer and reuses the
+  quantized INT8 streams in pre-output mix and inject-gate (8,192-row chunks). This
+  avoids the extra 16-bit stream DRAM traffic and reduces peak scratch, trading
+  accuracy when a single normalized channel outlier dominates a row's INT8 scale.
+
+This session option accepts `0`, `1`, or `2` and overrides `ORT_HC8_W8A8_DOWN_PREFILL`.
 
 ## Environment variables
 
