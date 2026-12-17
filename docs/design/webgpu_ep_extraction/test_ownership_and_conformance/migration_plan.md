@@ -1,7 +1,7 @@
 # EP Op Conformance Migration Plan
 
 Status: In progress. Lane readiness is mostly done (see [Lane readiness](#lane-readiness)), and the first tests are
-migrated (see [Migrated tests](#migrated-tests)).
+migrated (see [Order](#order)).
 
 Part of the [test ownership and conformance workstream](test_ownership_and_conformance_workstream.md), which tracks
 overall status. See the [EP op conformance design](ep_operator_conformance_design.md) for execution, comparison, and CI
@@ -241,9 +241,23 @@ applicability from where the nodes actually ran, not from a passing test, which 
 CPU only, with the node optimized away, skipped, or failing, doesn't count. Keep case IDs stable when tests are
 reordered or added.
 
+`OpTester` runs a test that passes no EP exclusions on every EP in the build, and silently skips an EP or falls back to
+CPU where the EP doesn't take a node. Check each EP's kernel registrations or op builders first, then confirm in CI. An
+EP that doesn't support a case skips it in its profile, with a reason. The
+[Windows x64 CPU workflow](../../../../.github/workflows/windows_x64_release_build_x64_release.yml) also runs the C++
+tests on the example plugin EP, which the `onnxruntime_provider_test` conformance host doesn't run. Cases for tests that
+ran there are added to the example plugin step of the
+[infrastructure workflow](../../../../.github/workflows/windows-ep-op-conformance-infrastructure.yml), which runs them
+through the runner.
+
+Each case records the C++ test it came from in `migrated_from`, and the migration pull request records the per-EP
+evidence.
+
 ### Order
 
-1. **The pilot and early migrations.** Done; see [Migrated tests](#migrated-tests).
+1. **The pilot and early migrations.** Done: the pilot (R5), and the float32 variants of `MathOpTest.Mul_float` and
+   `MathOpTest.Add_Broadcast_Axis`. Their float16 and bfloat16 checks remain in C++, in `Mul_float16`, `Mul_bfloat16`,
+   `Add_Broadcast_Axis_float16`, and `Add_Broadcast_Axis_bfloat16`, because the exporter doesn't support those types.
 2. **WebGPU-applicable tests.** Migrate every generic test that applies to WebGPU, to meet the workstream's
    [WebGPU parity gate](test_ownership_and_conformance_workstream.md#webgpu-parity-gate) before extraction.
    Legitimate support exclusions stay explicit and reviewed; they cannot remove existing WebGPU coverage.
@@ -252,40 +266,6 @@ reordered or added.
 
 Tests that the suite can't represent yet, such as those with other data types, expected errors, or custom checks, wait
 until the suite is extended for them.
-
-### Migrated tests
-
-These tests are migrated: their cases run in every lane where the C++ tests ran, and the C++ tests are deleted.
-
-- The pilot (R5): `SoftmaxOperator.Simple`, `SoftmaxOperator.ThreeAndFourDimsLastAxis`, and `TransposeOpTest.TwoDim`.
-- The float32 variants of `MathOpTest.Mul_float` and `MathOpTest.Add_Broadcast_Axis`. Their float16 and bfloat16
-  checks remain in C++, in `Mul_float16`, `Mul_bfloat16`, `Add_Broadcast_Axis_float16`, and
-  `Add_Broadcast_Axis_bfloat16`, because the exporter doesn't support those types.
-
-The C++ tests passed no EP exclusions in their float32 runs, so `OpTester` ran them on every EP in the build, and
-silently fell back to CPU for nodes an EP did not take. Support was first checked against each EP's kernel
-registrations or op builders, then confirmed in CI. EPs that don't run a case skip it in their built-in profile:
-XNNPACK skips Transpose, Add, and Mul, and CoreML skips Transpose.
-
-| EP | Softmax-7 (3 cases) | Transpose-7 and -21 | Add-7 and Mul-7 | Lanes running the C++ tests | Host and skips |
-| --- | --- | --- | --- | --- | --- |
-| CPU | Kernel | Kernels | Kernels | Windows x64 Release, Debug, ASan; Linux; macOS; Android emulator; iOS simulator; Wasm | `onnxruntime_provider_test` |
-| CUDA | Kernel | Kernels | Kernels | [Windows](../../../../.github/workflows/windows_cuda.yml), [Linux](../../../../.github/workflows/linux_cuda_ci.yml), no-cuDNN variants, and CUDA plugin lanes ([Windows](../../../../.github/workflows/windows_cuda_plugin.yml), [Linux](../../../../.github/workflows/linux_cuda_plugin_ci.yml)) | `onnxruntime_provider_test` for built-in lanes; plugin lanes need the runner with a plugin profile |
-| DirectML | Kernel | Kernels | Kernels | [Windows GPU](../../../../.github/workflows/windows_dml.yml) | `onnxruntime_provider_test` |
-| WebGPU | Kernel | Kernels | Kernels | [Windows built-in and plugin](../../../../.github/workflows/windows_webgpu.yml), macOS | `onnxruntime_provider_test` for built-in lanes; runner for the plugin lane; the browser needs a JS host |
-| XNNPACK | Kernel, last axis only (all three cases) | Not supported | Not supported | [Windows x64](../../../../.github/workflows/windows_x64_release_xnnpack.yml), macOS arm64 Debug, iOS simulator | `onnxruntime_provider_test`; skips Transpose, Add, and Mul |
-| QNN | Op builder; opset below 13 reshapes to 2D | Op builder | Op builder | None: QNN workflows no longer run in CI | Not in scope |
-| CoreML | Op builder; opset below 13 reshapes to 2D | Op builder, but partitions of only trivial ops such as Transpose are left to CPU | Op builder | macOS (NeuralNetwork and ML Program formats) | `onnxruntime_provider_test`, both formats; skips Transpose; iOS lane not required |
-| NNAPI | Op builder; opset below 13 reshapes to 2D | Op builder, rank 1 to 4 | Op builder | [Android emulator full build](../../../../.github/workflows/android.yml) | `onnxruntime_provider_test`; minimal-build lane not required |
-| TensorRT | ONNX parser | ONNX parser | ONNX parser | [Windows](../../../../.github/workflows/windows_tensorrt.yml), [Linux](../../../../.github/workflows/linux_tensorrt_ci.yml) (TensorRT-only `OpTester` runs) | `onnxruntime_provider_test` |
-| OpenVINO | Supported op | Supported op | Supported ops | [Windows](../../../../.github/workflows/windows_openvino.yml), [Linux](../../../../.github/workflows/linux_openvino_ci.yml), CPU device | `onnxruntime_provider_test` |
-
-The [Windows x64 CPU workflow](../../../../.github/workflows/windows_x64_release_build_x64_release.yml) also ran the
-C++ tests on the example plugin EP, through `onnxruntime_provider_test`'s dynamic plugin EP support. The example plugin
-claims only equal-shape float32 Mul, so of the migrated tests it ran only `MathOpTest.Mul_float`'s float32 runs. The
-`onnxruntime_provider_test` conformance host doesn't run plugin EPs. Instead, the
-[infrastructure workflow](../../../../.github/workflows/windows-ep-op-conformance-infrastructure.yml), which the same
-workflow calls, runs `ai.onnx.Mul.opset7.float32_3x3` on the example plugin through the runner.
 
 ## Risks
 
