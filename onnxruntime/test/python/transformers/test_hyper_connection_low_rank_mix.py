@@ -83,8 +83,10 @@ def hc8_session(model, fused_up, w8a8_down, *, deterministic=False):
 def hc8_fused_up_dispatches():
     """Whether the fused hc8 up kernel (and so the W8A8 down path built on it) runs in the loaded CUDA provider.
 
-    Besides compute capability 8.0+, the provider must carry an SM80+ kernel image: a device running pre-SM80 PTX
-    keeps the cuBLAS path. An outlier channel makes the INT8 up activations differ visibly from that path.
+    The fused path needs compute capability 8.0+ and an SM80+ kernel image in the provider (a device running pre-SM80
+    PTX keeps the cuBLAS path). Comparing with the cuBLAS path detects both, so only ORT's CUDA provider is required;
+    the inputs are CPU tensors and PyTorch may be CPU-only. An outlier channel makes the INT8 up activations differ
+    visibly from that path.
     """
     if not has_cuda():
         return False
@@ -654,7 +656,8 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
             weights = {k: weights[k] for k in weight_names}
             model = build_model(io_elem, C, H, R, False, ATTRS, weights=weights).SerializeToString()
             unfused_session = hc8_session(model, "0", "0")
-            w8a8_modes = ("0", "1", "2") if use_w8a8 else ("0",)
+            # Fused up alone, and on SM120+ also with the W8A8 down path.
+            w8a8_modes = ("0", "1") if use_w8a8 else ("0",)
             rows = 257 if use_w8a8 else 64
             streams = make_inputs(dtype, rows, C, H, R, False, seed=50)["streams"].numpy()
             streams[5, 0] = np.nan  # The row's norm, and so its whole down activation row, become NaN.
@@ -669,8 +672,9 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
                     self.assertTrue(np.isnan(gate[5]).all())
                     np.testing.assert_allclose(pre, unfused[0], rtol=5e-2, atol=3e-2)
                     rtol, atol = tolerances(io_elem)
-                    if w8a8_mode == "2":
-                        np.testing.assert_allclose(gate, unfused[1], rtol=5e-2, atol=3e-2)
+                    if w8a8_mode == "1":
+                        # The injection reads the INT8 normalized streams.
+                        np.testing.assert_allclose(gate, unfused[1], rtol=3e-2, atol=2e-2)
                     else:
                         np.testing.assert_allclose(gate, unfused[1], rtol=rtol, atol=atol)
                     np.testing.assert_allclose(streams_out, unfused[2], rtol=rtol, atol=atol)
@@ -691,21 +695,19 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
         # Only row 5 has a small enough RMS to overflow the first two FP16 down outputs.
         weights["down_weight"][:512, :2] = 72.0
         for second_weight in (-0.5, 0.5):
-            with self.subTest(second_weight=second_weight):
-                weights["up_weight"][1] = second_weight
-                model = build_model(TP.FLOAT16, C, H, R, False, ATTRS, weights=weights).SerializeToString()
-                unfused = hc8_session(model, "0", "0").run(None, {"streams": streams})
-                modes = ("0", "1", "2") if use_w8a8 else ("0",)
-                for w8a8_mode in modes:
-                    with self.subTest(second_weight=second_weight, w8a8_mode=w8a8_mode):
-                        fused = hc8_session(model, "1", w8a8_mode).run(None, {"streams": streams})
-                        if second_weight < 0:
-                            self.assertTrue(np.isnan(unfused[0][5]).all())
-                            self.assertTrue(np.isfinite(np.delete(fused[0], 5, axis=0)).all())
-                        else:
-                            self.assertTrue(np.isfinite(unfused[0]).all())
-                        np.testing.assert_allclose(fused[0], unfused[0], rtol=5e-2, atol=3e-2, equal_nan=True)
-                        np.testing.assert_allclose(fused[1], unfused[1], rtol=5e-2, atol=3e-2, equal_nan=True)
+            weights["up_weight"][1] = second_weight
+            model = build_model(TP.FLOAT16, C, H, R, False, ATTRS, weights=weights).SerializeToString()
+            unfused = hc8_session(model, "0", "0").run(None, {"streams": streams})
+            if second_weight < 0:
+                self.assertTrue(np.isnan(unfused[0][5]).all())
+            else:
+                self.assertTrue(np.isfinite(unfused[0]).all())
+            for w8a8_mode in ("0", "1") if use_w8a8 else ("0",):
+                with self.subTest(second_weight=second_weight, w8a8_mode=w8a8_mode):
+                    fused = hc8_session(model, "1", w8a8_mode).run(None, {"streams": streams})
+                    self.assertTrue(np.isfinite(np.delete(fused[0], 5, axis=0)).all())
+                    np.testing.assert_allclose(fused[0], unfused[0], rtol=5e-2, atol=3e-2, equal_nan=True)
+                    np.testing.assert_allclose(fused[1], unfused[1], rtol=5e-2, atol=3e-2, equal_nan=True)
 
     def test_hc8_w8a8_down_prefill(self):
         if not has_w8a8_support():
@@ -726,52 +728,55 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
                 with mock.patch.dict(os.environ):
                     os.environ.pop("ORT_HC8_W8A8_DOWN_PREFILL", None)
                     fallback = hc8_session(model, "1", None, deterministic=True)
-                for w8a8_mode in ("1", "2"):
-                    w8a8 = hc8_session(model, "1", w8a8_mode, deterministic=True)
-                    for rows in (256, 257):
-                        with self.subTest(io_elem=io_elem, prologue=prologue, w8a8_mode=w8a8_mode, rows=rows):
-                            inputs = make_inputs(dtype, rows, C, H, R, prologue, seed=rows)
-                            feeds = {k: v.numpy() for k, v in inputs.items() if k not in weight_names}
-                            expected = fallback.run(None, feeds)
-                            actual = w8a8.run(None, feeds)
-                            if hc8_fused_up_dispatches():
-                                self.assertFalse(np.array_equal(actual[0], expected[0]), "W8A8 down did not dispatch")
-                            else:
-                                np.testing.assert_array_equal(actual[0], expected[0])
-                            np.testing.assert_allclose(actual[0], expected[0], rtol=5e-2, atol=3e-2)
-                            np.testing.assert_allclose(actual[1], expected[1], rtol=3e-2, atol=2e-2)
-                            np.testing.assert_array_equal(actual[2], expected[2])
-                            for result, first in zip(w8a8.run(None, feeds), actual, strict=True):
-                                np.testing.assert_array_equal(result, first)
-        for bad in ("yes", "3"):
+                w8a8 = hc8_session(model, "1", "1", deterministic=True)
+                for rows in (256, 257):
+                    with self.subTest(io_elem=io_elem, prologue=prologue, rows=rows):
+                        inputs = make_inputs(dtype, rows, C, H, R, prologue, seed=rows)
+                        feeds = {k: v.numpy() for k, v in inputs.items() if k not in weight_names}
+                        expected = fallback.run(None, feeds)
+                        actual = w8a8.run(None, feeds)
+                        if hc8_fused_up_dispatches():
+                            self.assertFalse(np.array_equal(actual[0], expected[0]), "W8A8 down did not dispatch")
+                        else:
+                            np.testing.assert_array_equal(actual[0], expected[0])
+                        np.testing.assert_allclose(actual[0], expected[0], rtol=5e-2, atol=3e-2)
+                        np.testing.assert_allclose(actual[1], expected[1], rtol=3e-2, atol=2e-2)
+                        np.testing.assert_array_equal(actual[2], expected[2])
+                        for result, first in zip(w8a8.run(None, feeds), actual, strict=True):
+                            np.testing.assert_array_equal(result, first)
+        for bad in ("yes", "2"):
             with self.assertRaisesRegex(Exception, HC8_W8A8_OPTION):
                 hc8_session(model, "1", bad)
 
     def test_hc8_w8a8_down_prefill_row_chunks(self):
-        """Rows beyond one scratch chunk give the same per-row results as separate shorter runs."""
+        """Rows beyond one 8192-row scratch chunk give the same per-row results as separate shorter runs."""
         if not has_w8a8_support():
             self.skipTest("W8A8 down prefill needs CUDA SM120+")
         C, H, R = 4, 2560, 256
+        chunk_rows = 8192
+        rows = chunk_rows + 257
         weight_names = ("norm_scale", "down_weight", "up_weight", "inject_weight")
-        for w8a8_mode, chunk_rows in (("1", 4096), ("2", 8192)):
-            with self.subTest(w8a8_mode=w8a8_mode, chunk_rows=chunk_rows):
-                rows = chunk_rows + 257
-                inputs = make_inputs(torch.float16, rows, C, H, R, True, seed=31)
-                weights = {k: inputs[k] for k in weight_names}
-                model = build_model(TP.FLOAT16, C, H, R, True, ATTRS, weights=weights).SerializeToString()
-                session = hc8_session(model, "1", w8a8_mode, deterministic=True)
-                feeds = {k: v.numpy() for k, v in inputs.items() if k not in weight_names}
-                full = session.run(None, feeds)
-                for start, stop in ((0, chunk_rows), (chunk_rows, rows)):
-                    part = session.run(None, {k: v[start:stop] for k, v in feeds.items()})
-                    for actual, expected in zip(full, part, strict=True):
-                        np.testing.assert_array_equal(actual[start:stop], expected)
-                fallback = hc8_session(model, "1", "0", deterministic=True).run(None, feeds)
-                np.testing.assert_allclose(full[0], fallback[0], rtol=5e-2, atol=3e-2)
-                np.testing.assert_allclose(full[1], fallback[1], rtol=3e-2, atol=2e-2)
-                np.testing.assert_array_equal(full[2], fallback[2])
+        inputs = make_inputs(torch.float16, rows, C, H, R, True, seed=31)
+        weights = {k: inputs[k] for k in weight_names}
+        model = build_model(TP.FLOAT16, C, H, R, True, ATTRS, weights=weights).SerializeToString()
+        session = hc8_session(model, "1", "1", deterministic=True)
+        feeds = {k: v.numpy() for k, v in inputs.items() if k not in weight_names}
+        full = session.run(None, feeds)
+        for start, stop in ((0, chunk_rows), (chunk_rows, rows)):
+            part = session.run(None, {k: v[start:stop] for k, v in feeds.items()})
+            for actual, expected in zip(full, part, strict=True):
+                np.testing.assert_array_equal(actual[start:stop], expected)
+        fallback = hc8_session(model, "1", "0", deterministic=True).run(None, feeds)
+        np.testing.assert_allclose(full[0], fallback[0], rtol=5e-2, atol=3e-2)
+        np.testing.assert_allclose(full[1], fallback[1], rtol=3e-2, atol=2e-2)
+        np.testing.assert_array_equal(full[2], fallback[2])
 
     def test_hc8_w8a8_normalized_outlier(self):
+        """A row whose FP16 normalized streams overflow is recomputed exactly, including signed infinities.
+
+        The other rows show the trade-off of the INT8 normalized streams: the 2000x norm weight of channel 0 sets the
+        row scale, so the much smaller channels lose precision (W8A8 still dispatches for them).
+        """
         if not has_w8a8_support():
             self.skipTest("W8A8 down prefill needs CUDA SM120+")
         C, H, R = 4, 2048, 256
@@ -792,16 +797,14 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
         model = build_model(TP.FLOAT16, C, H, R, False, ATTRS, weights=weights).SerializeToString()
         feeds = {"streams": streams}
         expected = hc8_session(model, "1", "0").run(None, feeds)
+        actual = hc8_session(model, "1", "1").run(None, feeds)
+        if hc8_fused_up_dispatches():
+            self.assertFalse(np.array_equal(actual[0][:-1], expected[0][:-1]), "W8A8 down did not dispatch")
         self.assertTrue(np.isposinf(expected[0][-1, 0]))
         np.testing.assert_array_equal(expected[1][-1], np.full(C, 2.0))
-        for w8a8_mode in ("1", "2"):
-            with self.subTest(w8a8_mode=w8a8_mode):
-                actual = hc8_session(model, "1", w8a8_mode).run(None, feeds)
-                if hc8_fused_up_dispatches():
-                    self.assertFalse(np.array_equal(actual[0][:-1], expected[0][:-1]), "W8A8 down did not dispatch")
-                np.testing.assert_allclose(actual[0][:-1, 1:], expected[0][:-1, 1:], rtol=0.05, atol=0.03)
-                np.testing.assert_array_equal(actual[1], expected[1])
-                np.testing.assert_array_equal(actual[0][-1], expected[0][-1])
+        np.testing.assert_array_equal(actual[0][-1], expected[0][-1])
+        np.testing.assert_array_equal(actual[1][-1], expected[1][-1])
+        np.testing.assert_array_equal(actual[2], expected[2])
 
     def test_hc8_w8a8_preserves_small_weight_groups(self):
         if not has_w8a8_support():
@@ -843,35 +846,67 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
                 if exponent == -120:
                     attrs["reduction_scale"] = 2.0**127
                 model = build_model(TP.BFLOAT16, C, H, R, False, attrs, weights=weights).SerializeToString()
-                for w8a8_mode in ("1", "2"):
-                    with self.subTest(w8a8_mode=w8a8_mode):
-                        pre, gate, _ = hc8_session(model, "1", w8a8_mode).run(None, {"streams": streams})
-                        np.testing.assert_allclose(
-                            pre, 2.0 ** (exponent + 1) * attrs["reduction_scale"], rtol=1e-2, atol=0
-                        )
-                        np.testing.assert_allclose(
-                            gate, 1.0 if wide_down else 2.0 / (1.0 + np.exp(-1.0)), rtol=1e-2, atol=0
-                        )
+                pre, gate, _ = hc8_session(model, "1", "1").run(None, {"streams": streams})
+                np.testing.assert_allclose(pre, 2.0 ** (exponent + 1) * attrs["reduction_scale"], rtol=1e-2, atol=0)
+                np.testing.assert_allclose(gate, 1.0 if wide_down else 2.0 / (1.0 + np.exp(-1.0)), rtol=1e-2, atol=0)
 
-    def test_hc8_w8a8_mode2_wide_pre_scale_zero_gate(self):
+    def test_hc8_w8a8_wide_pre_scale(self):
+        """hn_amax * reduction_scale / 127 exceeds FP32 while the PreMix output does not; the scale stays double."""
         if not has_w8a8_support():
             self.skipTest("W8A8 down prefill needs CUDA SM120+")
         C, H, R = 4, 2048, 256
         K = C * H
-        weights = {
-            "norm_scale": torch.full((K,), 2.0**20),
-            "down_weight": torch.zeros(K, R),
-            "up_weight": torch.full((R, K), 1.0 / 256),
-            "inject_weight": torch.zeros(K, C),
-        }
-        weights["down_weight"][0] = -(2.0**-16)
-        attrs = {**ATTRS, "reduction_scale": 2.0**120}
-        model = build_model(TP.BFLOAT16, C, H, R, False, attrs, weights=weights).SerializeToString()
         feeds = {"streams": np.ones((256, K), dtype=np.float32)}
-        pre = hc8_session(model, "1", "2").run(["pre_output"], feeds)[0]
-        expected = 4 * (2.0**20) * (2.0**120) / (1 + np.exp(16))
-        self.assertTrue(np.isfinite(pre).all())
-        np.testing.assert_allclose(pre, expected, rtol=1e-2, atol=0)
+        # (norm_scale, down, up, reduction_scale). In the first case the up logits are about -2^132, so every gate and
+        # the PreMix output are 0. In the second the normalized streams are 2^20 and the down outputs -16, so the
+        # ScaledSiLU outputs are about -0.072 and the up logits about -16: the PreMix output is about
+        # 2^120 * 4 * 2^20 * sigmoid(-16), or 6e35, though the INT8 scale 2^140 / 127 is not a float.
+        sparse_down = torch.zeros(K, R)
+        sparse_down[0] = -(2.0**-16)
+        cases = (
+            (2.0**120, torch.full((K, R), 1.0 / 128), -1.0, 2.0**20),
+            (2.0**20, sparse_down, 0.875, 2.0**120),
+        )
+        for norm, down, up, reduction_scale in cases:
+            weights = {
+                "norm_scale": torch.full((K,), norm),
+                "down_weight": down,
+                "up_weight": torch.full((R, K), up),
+                "inject_weight": torch.zeros(K, C),
+            }
+            attrs = {**ATTRS, "reduction_scale": reduction_scale}
+            model = build_model(TP.BFLOAT16, C, H, R, False, attrs, weights=weights).SerializeToString()
+            expected = hc8_session(model, "0", "0").run(["pre_output"], feeds)[0]
+            if norm > 2.0**64:
+                np.testing.assert_array_equal(expected, np.zeros_like(expected))
+            else:
+                self.assertTrue(((expected > 1e35) & (expected < 1e36)).all())
+            for w8a8 in ("0", "1"):
+                with self.subTest(norm=norm, w8a8=w8a8):
+                    pre = hc8_session(model, "1", w8a8).run(["pre_output"], feeds)[0]
+                    np.testing.assert_allclose(pre, expected, rtol=5e-2, atol=0)
+
+    def test_hc8_w8a8_fp16_decode_overflow_falls_back(self):
+        """W8A8 keeps the grouped weights when an FP16 group decode q * scale overflows (NaN from 0 * Inf)."""
+        if not has_w8a8_support():
+            self.skipTest("W8A8 down prefill needs CUDA SM120+")
+        C, H, R = 4, 2048, 256
+        K = C * H
+        feeds = {"streams": np.zeros((256, K), dtype=np.float32)}
+        # 65504 packs as q = 127 with scale 516, whose product rounds to +Inf; 65000 decodes to 64992.
+        for value, overflows in ((65504.0, True), (65000.0, False)):
+            weights = {
+                "norm_scale": torch.ones(K),
+                "down_weight": torch.full((K, R), value),
+                "up_weight": torch.ones(R, K),
+                "inject_weight": torch.zeros(K, C),
+            }
+            model = build_model(TP.FLOAT16, C, H, R, False, ATTRS, weights=weights).SerializeToString()
+            expected = hc8_session(model, "1", "0").run(["pre_output"], feeds)[0]
+            with self.subTest(value=value):
+                self.assertEqual(bool(np.isnan(expected).all()), overflows)
+                actual = hc8_session(model, "1", "1").run(["pre_output"], feeds)[0]
+                np.testing.assert_array_equal(actual, expected)
 
     def test_hc8_w8a8_nonfinite_weight_scale(self):
         if not has_w8a8_support():
@@ -890,25 +925,6 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
         actual = hc8_session(model, "1", "1").run(["pre_output"], feeds)[0]
         self.assertTrue(np.isnan(expected).all())
         np.testing.assert_array_equal(actual, expected)
-
-    def test_hc8_w8a8_fp16_decode_overflow_falls_back(self):
-        if not has_w8a8_support():
-            self.skipTest("W8A8 down prefill needs CUDA SM120+")
-        C, H, R = 4, 2048, 256
-        K = C * H
-        weights = {
-            "norm_scale": torch.ones(K),
-            "down_weight": torch.zeros(K, R),
-            "up_weight": torch.ones(R, K),
-            "inject_weight": torch.zeros(K, C),
-        }
-        weights["down_weight"][0, 0] = 65504.0
-        model = build_model(TP.FLOAT16, C, H, R, False, ATTRS, weights=weights).SerializeToString()
-        feeds = {"streams": np.zeros((256, K), dtype=np.float32)}
-        expected = hc8_session(model, "1", "0").run(["pre_output"], feeds)[0]
-        actual = hc8_session(model, "1", "1").run(["pre_output"], feeds)[0]
-        self.assertTrue(np.isnan(expected).any())
-        np.testing.assert_array_equal(actual, expected, equal_nan=True)
 
     def test_zero_rows(self):
         C, H, R = 4, 64, 16

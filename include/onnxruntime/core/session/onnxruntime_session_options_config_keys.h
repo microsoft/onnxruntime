@@ -592,14 +592,11 @@ static const char* const kOrtSessionOptionsCudaMatMulPackedQ8W8A8Prefill =
 static const char* const kOrtSessionOptionsCudaRouterGateUpW8A8Prefill = "ep.cuda.router_gate_up_w8a8_prefill";
 
 /// Opt-in to SM 12.0+ HyperConnectionLowRankMix HC8 W8A8 down prefill (at least 256 rows).
-/// Requires HC8 weights and fused HC8 up prefill. Requantizes the down weights with per-column scales and
-/// quantizes the down projection's normalized activations; keeps grouped weights if the group scales differ too widely.
-/// "0" (default): off.
-/// "1": W8A8 down projection while keeping 16-bit normalized streams for pre-output mix and inject-gate (bounded
-///      4096-row chunks).
-/// "2": fastest mode; omits the 16-bit normalized stream scratch buffer and reuses the quantized INT8 streams in
-///      pre-output mix and inject-gate (bounded 8192-row chunks; trades accuracy on extreme channel outliers for speed).
-/// Overrides ORT_HC8_W8A8_DOWN_PREFILL.
+/// Requires HC8 weights and fused HC8 up prefill. Quantizes the normalized streams to INT8 with one scale per row and
+/// requantizes the down weights with per-column scales. The INT8 streams feed the down GEMM, the pre-output mix, and
+/// the inject gate, so a large normalized value lowers the precision of the smaller values in its row; rows whose
+/// normalized streams are not finite are recomputed in 16 bits. Keeps the grouped weights if the group scales differ
+/// too widely. Rows run in bounded 8192-row chunks. "0" (default) or "1"; overrides ORT_HC8_W8A8_DOWN_PREFILL.
 static const char* const kOrtSessionOptionsCudaHc8W8A8DownPrefill = "ep.cuda.hyper_connection_hc8_w8a8_down_prefill";
 
 /// Enables per-shape GEMM kernel auto-tuning for CUDA fp16/bf16 MatMul: "1" enables, "0" (default) disables.

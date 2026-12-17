@@ -258,26 +258,29 @@ class TestRouterGateUpProjShexpQ8(unittest.TestCase):
                 self.assertTrue(np.isnan(session.run(["act"], feeds)[0]).all())
 
     def test_q8_w8a8_fp16_decode_overflow_falls_back(self):
+        """W8A8 keeps the grouped weights when an FP16 group decode q * scale overflows (NaN from 0 * Inf)."""
         if torch.cuda.get_device_capability()[0] < 12:
             self.skipTest("W8A8 prefill needs CUDA SM120+")
-        weight = torch.zeros(K, N)
-        weight[0, ROUTER] = 65504.0
-        model = build_model(TensorProto.FLOAT16, weight, torch.float16)
-        feeds = {"x": np.zeros((256, K), dtype=np.float32)}
-        if not q8_packs_weights(model, feeds["x"][:16]):
+        probe = (torch.randn(K, N, generator=torch.Generator().manual_seed(3)) * K**-0.5).to(torch.float16).float()
+        if not q8_packs_weights(build_model(TensorProto.FLOAT16, probe, torch.float16), np.ones((16, K), np.float32)):
             self.skipTest("CUDA provider image does not pack shared-expert Q8 weights")
-
-        def run(w8a8):
-            so = ort.SessionOptions()
-            so.add_session_config_entry(Q8_OPTION, "1")
-            so.add_session_config_entry(W8A8_OPTION, w8a8)
-            session = ort.InferenceSession(model, so, providers=["CUDAExecutionProvider"])
-            return session.run(["act"], feeds)[0]
-
-        expected = run("0")
-        actual = run("1")
-        self.assertTrue(np.isnan(expected).any())
-        np.testing.assert_array_equal(actual, expected, equal_nan=True)
+        feeds = {"x": np.zeros((256, K), dtype=np.float32)}
+        # 65504 packs as q = 127 with scale 516, whose product rounds to +Inf; 65000 decodes to 64992.
+        for value, overflows in ((65504.0, True), (65000.0, False)):
+            weight = torch.zeros(K, N)
+            weight[:, ROUTER:] = value
+            model = build_model(TensorProto.FLOAT16, weight, torch.float16)
+            for w8a8 in ("0", "1"):
+                with self.subTest(value=value, w8a8=w8a8):
+                    so = ort.SessionOptions()
+                    so.add_session_config_entry(Q8_OPTION, "1")
+                    so.add_session_config_entry(W8A8_OPTION, w8a8)
+                    session = ort.InferenceSession(model, so, providers=["CUDAExecutionProvider"])
+                    act = session.run(["act"], feeds)[0]
+                    if overflows:
+                        self.assertTrue(np.isnan(act).all())
+                    else:
+                        np.testing.assert_array_equal(act, np.zeros_like(act))
 
     def test_invalid_option(self):
         model = build_model(TensorProto.FLOAT16, torch.zeros(K, N), torch.float16)

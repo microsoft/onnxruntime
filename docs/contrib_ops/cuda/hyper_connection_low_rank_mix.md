@@ -32,24 +32,25 @@ accumulation semantics are identical for both.
 With `ep.cuda.hyper_connection_hc8=1`, eligible constant down and up weights are
 packed in INT8 with one scale per 32 inputs. Set
 `ep.cuda.hyper_connection_hc8_fused_up=1` to also quantize the down projection's
-output for the fused up kernel, which is eligible starting at 64 rows.
+output (one scale per row) for the fused INT8 up kernel, which is eligible
+starting at 64 rows.
 
-On SM 12.0+ with at least 256 rows, `ep.cuda.hyper_connection_hc8_w8a8_down_prefill`
-allows that fused prefill path to also quantize the normalized stream activations
-and requantize the down weights with per-column scales (keeping the grouped path
-whenever group scales differ too widely). Rows are processed in bounded chunks so
-scratch memory does not grow with prompt length:
-
-* `0` (default): off.
-* `1`: W8A8 down projection while keeping the rounded 16-bit normalized streams for
-  pre-output mix, inject-gate, and nonfinite row fallback (4,096-row chunks).
-* `2`: uses the quantized INT8 streams in pre-output mix and inject-gate
-  (8,192-row chunks). A 16-bit fallback preserves rows containing non-finite
-  normalized values; ordinary rows use the INT8 representation. This avoids
-  16-bit stream traffic for ordinary rows, trading accuracy when a single
-  normalized channel outlier dominates a row's INT8 scale.
-
-This session option accepts `0`, `1`, or `2` and overrides `ORT_HC8_W8A8_DOWN_PREFILL`.
+On SM 12.0+ with at least 256 rows, `ep.cuda.hyper_connection_hc8_w8a8_down_prefill=1`
+additionally quantizes the normalized streams to INT8 with one scale per row and
+requantizes the down weights with one scale per column. The INT8 streams feed the
+down GEMM, the pre-output mix, and the injection gate, and no 16-bit copy of the
+normalized streams is written: that halved stream traffic is where the time is
+saved. (An INT8 down GEMM that kept the 16-bit streams for the pre-output mix and
+the injection measured no faster than the fused up path alone.) The trade-off is
+that a large normalized value lowers the precision of the smaller values in its
+row. Rows whose normalized streams are not finite are recomputed from the inputs
+in 16 bits, so signed infinities and NaN propagate as they do without the option.
+The projection keeps the grouped weights (the fused up path) when a group scale
+is not finite, when the group scales of a column differ by more than 127x, or, for
+float16, when a grouped weight decodes beyond the float16 range. Rows run in chunks
+of 8,192, which bounds the scratch (about 84 MiB for C = 4, H = 2048, R = 256).
+The option is off by default, accepts `0` or `1`, and overrides
+`ORT_HC8_W8A8_DOWN_PREFILL`.
 
 ## Environment variables
 
