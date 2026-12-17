@@ -197,6 +197,39 @@ __device__ __forceinline__ float Dot16Elements8b(uint4 q, uint8_t zp, const uint
   return acc;
 }
 
+// Issues the loads of kSteps warp steps starting at k0 before consuming any of them.
+template <int block_size, bool has_zero_point, int kCols, int kSteps>
+__device__ __forceinline__ void AccumulateWideSteps8b(float (&acc)[kCols], int k0, int lane, int64_t col0,
+                                                      const half* a_data, const uint8_t* b_data_quant,
+                                                      const half* scales_data, const uint8_t* zero_points, int k,
+                                                      int blocks_per_K) {
+  uint4 q[kSteps][kCols];
+  half scale[kSteps][kCols];
+  uint8_t zp[kSteps][kCols];
+  uint4 a0[kSteps], a1[kSteps];
+#pragma unroll
+  for (int u = 0; u < kSteps; ++u) {
+    const int kk = k0 + u * kWide8bStep + lane * kWide8bLaneBytes;
+    const int block = kk / block_size;
+#pragma unroll
+    for (int c = 0; c < kCols; ++c) {
+      const int64_t col = col0 + c;
+      q[u][c] = __ldg(reinterpret_cast<const uint4*>(b_data_quant + col * k + kk));
+      scale[u][c] = scales_data[col * blocks_per_K + block];
+      zp[u][c] = has_zero_point ? zero_points[col * blocks_per_K + block] : kM1DefaultZeroPoint8Bits;
+    }
+    a0[u] = __ldg(reinterpret_cast<const uint4*>(a_data + kk));
+    a1[u] = __ldg(reinterpret_cast<const uint4*>(a_data + kk + 8));
+  }
+#pragma unroll
+  for (int u = 0; u < kSteps; ++u) {
+#pragma unroll
+    for (int c = 0; c < kCols; ++c) {
+      acc[c] = fmaf(Dot16Elements8b(q[u][c], zp[u][c], a0[u], a1[u]), __half2float(scale[u][c]), acc[c]);
+    }
+  }
+}
+
 template <int block_size, bool has_zero_point, int kCols, int kUnroll>
 __global__ void __launch_bounds__(kM1WarpSize8Bits) MatMulFloat8bKernelM1Wide(
     half* output, const half* a_data, const uint8_t* b_data_quant, const half* scales_data,
@@ -208,32 +241,15 @@ __global__ void __launch_bounds__(kM1WarpSize8Bits) MatMulFloat8bKernelM1Wide(
 #pragma unroll
   for (int c = 0; c < kCols; ++c) acc[c] = 0.f;
 
-  for (int k0 = 0; k0 < k; k0 += kWide8bStep * kUnroll) {
-    uint4 q[kUnroll][kCols];
-    half scale[kUnroll][kCols];
-    uint8_t zp[kUnroll][kCols];
-    uint4 a0[kUnroll], a1[kUnroll];
-#pragma unroll
-    for (int u = 0; u < kUnroll; ++u) {
-      const int kk = k0 + u * kWide8bStep + lane * kWide8bLaneBytes;
-      const int block = kk / block_size;
-#pragma unroll
-      for (int c = 0; c < kCols; ++c) {
-        const int64_t col = col0 + c;
-        q[u][c] = __ldg(reinterpret_cast<const uint4*>(b_data_quant + col * k + kk));
-        scale[u][c] = scales_data[col * blocks_per_K + block];
-        zp[u][c] = has_zero_point ? zero_points[col * blocks_per_K + block] : kM1DefaultZeroPoint8Bits;
-      }
-      a0[u] = __ldg(reinterpret_cast<const uint4*>(a_data + kk));
-      a1[u] = __ldg(reinterpret_cast<const uint4*>(a_data + kk + 8));
-    }
-#pragma unroll
-    for (int u = 0; u < kUnroll; ++u) {
-#pragma unroll
-      for (int c = 0; c < kCols; ++c) {
-        acc[c] = fmaf(Dot16Elements8b(q[u][c], zp[u][c], a0[u], a1[u]), __half2float(scale[u][c]), acc[c]);
-      }
-    }
+  int k0 = 0;
+  for (; k0 + kWide8bStep * kUnroll <= k; k0 += kWide8bStep * kUnroll) {
+    AccumulateWideSteps8b<block_size, has_zero_point, kCols, kUnroll>(acc, k0, lane, col0, a_data, b_data_quant,
+                                                                      scales_data, zero_points, k, blocks_per_K);
+  }
+  // K is a multiple of kWide8bStep but not necessarily of kWide8bStep * kUnroll.
+  for (; k0 < k; k0 += kWide8bStep) {
+    AccumulateWideSteps8b<block_size, has_zero_point, kCols, 1>(acc, k0, lane, col0, a_data, b_data_quant,
+                                                                scales_data, zero_points, k, blocks_per_K);
   }
 
 #pragma unroll
@@ -245,8 +261,9 @@ __global__ void __launch_bounds__(kM1WarpSize8Bits) MatMulFloat8bKernelM1Wide(
   }
 }
 
+// Returns false, launching nothing, for a block_size without an instantiation.
 template <int kCols, int kUnroll>
-void LaunchMatMulFloat8bKernelM1Wide(half* output, const half* a_data, const uint8_t* b_data_quant,
+bool LaunchMatMulFloat8bKernelM1Wide(half* output, const half* a_data, const uint8_t* b_data_quant,
                                      const half* scales_data, const uint8_t* zero_points, int n, int k,
                                      int block_size, cudaStream_t stream) {
   const int blocks_per_K = k / block_size;
@@ -275,8 +292,11 @@ void LaunchMatMulFloat8bKernelM1Wide(half* output, const half* a_data, const uin
     case 256:
       MATMUL_FLOAT8B_M1_WIDE_DISPATCH(256)
       break;
+    default:
+      return false;
   }
 #undef MATMUL_FLOAT8B_M1_WIDE_DISPATCH
+  return true;
 }
 
 // Returns false (and launches nothing) when the shape is not covered; the caller then falls back.
@@ -296,28 +316,13 @@ inline bool TryMatMul8BitsM1Wide(half* output, const half* a_data, const uint8_t
   // Long K: one column per warp already keeps enough bytes in flight. Short K: two columns per warp
   // share each A load. Chosen from A100 measurements at N=2048/K=4096 and N=5120/K=2048.
   if (k >= 4096) {
-    if (k % (kWide8bStep * 4) == 0) {
-      LaunchMatMulFloat8bKernelM1Wide<1, 4>(output, a_data, b_data_quant, scales_data, zero_points, n, k,
-                                            block_size, stream);
-    } else {
-      LaunchMatMulFloat8bKernelM1Wide<1, 1>(output, a_data, b_data_quant, scales_data, zero_points, n, k,
-                                            block_size, stream);
-    }
-    return true;
+    return LaunchMatMulFloat8bKernelM1Wide<1, 4>(output, a_data, b_data_quant, scales_data, zero_points, n, k,
+                                                 block_size, stream);
   }
   // Defensive only: TryMatMul8Bits already requires N % 8 == 0.
   if (n % 2 != 0) return false;
-  if (k % (kWide8bStep * 4) == 0) {
-    LaunchMatMulFloat8bKernelM1Wide<2, 4>(output, a_data, b_data_quant, scales_data, zero_points, n, k, block_size,
-                                          stream);
-  } else if (k % (kWide8bStep * 2) == 0) {
-    LaunchMatMulFloat8bKernelM1Wide<2, 2>(output, a_data, b_data_quant, scales_data, zero_points, n, k, block_size,
-                                          stream);
-  } else {
-    LaunchMatMulFloat8bKernelM1Wide<2, 1>(output, a_data, b_data_quant, scales_data, zero_points, n, k, block_size,
-                                          stream);
-  }
-  return true;
+  return LaunchMatMulFloat8bKernelM1Wide<2, 4>(output, a_data, b_data_quant, scales_data, zero_points, n, k,
+                                               block_size, stream);
 }
 
 template <class T>

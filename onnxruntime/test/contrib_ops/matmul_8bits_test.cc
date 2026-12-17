@@ -567,16 +567,19 @@ TEST(MatMulNBits, Fp16_Int8_Cuda) {
 TEST(MatMulNBits, Fp16_8b_M1_Cuda) {
   constexpr float abs_error = 0.02f;
   constexpr float rel_error = 0.005f;
-  // K >= 4096: one column per warp, unroll 4 (K % 2048 == 0) or 1.
+  // The kernel unrolls 4 steps of 512 elements of K, then runs the remaining 0 to 3 steps one at a time.
+  // K >= 4096: one column per warp.
   TestMatMul8BitsTyped<MLFloat16, 1, 64, 4096, 32>(abs_error, rel_error);
   TestMatMul8BitsTyped<MLFloat16, 1, 8, 8192, 128>(abs_error, rel_error);
   TestMatMul8BitsTyped<MLFloat16, 1, 40, 4608, 256>(abs_error, rel_error);
-  // K < 4096: two columns per warp, unroll 4, 2 or 1.
+  TestMatMul8BitsTyped<MLFloat16, 1, 16, 5120, 64>(abs_error, rel_error);
+  // K < 4096: two columns per warp.
   TestMatMul8BitsTyped<MLFloat16, 1, 128, 2048, 16>(abs_error, rel_error);
   TestMatMul8BitsTyped<MLFloat16, 1, 96, 1024, 64>(abs_error, rel_error);
   TestMatMul8BitsTyped<MLFloat16, 1, 64, 1536, 128>(abs_error, rel_error);
   TestMatMul8BitsTyped<MLFloat16, 1, 8, 512, 32>(abs_error, rel_error);
   TestMatMul8BitsTyped<MLFloat16, 1, 24, 1024, 32>(abs_error, rel_error);
+  TestMatMul8BitsTyped<MLFloat16, 1, 32, 3584, 128>(abs_error, rel_error);
 }
 
 TEST(MatMulNBits, BFloat16_8bits) {
