@@ -297,6 +297,7 @@ Status MatMulPacked<T>::ComputeInternal(OpKernelContext* context) const {
       scratch_w = GetScratchBuffer<uint8_t>(workspace_bytes, GetComputeStream(context));
     }
     return LaunchMatMulPackedTrellisCuda(
+        GetCublasHandle(context),
         Stream(context),
         is_bf16,
         a_data,
@@ -594,6 +595,7 @@ Status MatMulPackedGroup<T>::ComputeInternal(OpKernelContext* context) const {
 
   constexpr bool is_bf16 = std::is_same_v<T, BFloat16>;
   return LaunchMatMulPackedGroupCuda(
+      GetCublasHandle(context),
       Stream(context),
       is_bf16,
       a_data,

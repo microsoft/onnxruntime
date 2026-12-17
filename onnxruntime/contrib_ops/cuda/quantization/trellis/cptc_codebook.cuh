@@ -137,6 +137,13 @@ __device__ __forceinline__ void InitCptcInt8Lut(uint32_t (&lut)[128]) {
   }
 }
 
+// Compact 128-byte uint8_t LUT: packs 4 consecutive entries per SMEM bank, reducing bank conflicts vs uint32_t[128].
+__device__ __forceinline__ void InitCptcInt8LutU8(uint8_t (&lut)[128]) {
+  for (int i = static_cast<int>(threadIdx.x); i < 128; i += static_cast<int>(blockDim.x)) {
+    lut[i] = static_cast<uint8_t>(CptcTableValueDev(i));
+  }
+}
+
 __device__ __forceinline__ uint32_t CptcIndex(uint32_t state) {
   return ((state * kCptcA0Shift16) >> 26) + ((state * kCptcA1Shift16) >> 26);
 }
@@ -149,6 +156,17 @@ __device__ __forceinline__ uint32_t DecodeCptcHalf4xPair(uint32_t s_lo, uint32_t
 
 __device__ __forceinline__ uint32_t PackCptcInt8Quad(uint32_t s0, uint32_t s1, uint32_t s2, uint32_t s3,
                                                      const uint32_t* lut_u8) {
+  const uint32_t b0 = lut_u8[CptcIndex(s0)];
+  const uint32_t b1 = lut_u8[CptcIndex(s1)];
+  const uint32_t b2 = lut_u8[CptcIndex(s2)];
+  const uint32_t b3 = lut_u8[CptcIndex(s3)];
+  const uint32_t p01 = __byte_perm(b0, b1, 0x0040u);
+  const uint32_t p23 = __byte_perm(b2, b3, 0x0040u);
+  return __byte_perm(p01, p23, 0x5410u);
+}
+
+__device__ __forceinline__ uint32_t PackCptcInt8QuadU8(uint32_t s0, uint32_t s1, uint32_t s2, uint32_t s3,
+                                                       const uint8_t* lut_u8) {
   const uint32_t b0 = lut_u8[CptcIndex(s0)];
   const uint32_t b1 = lut_u8[CptcIndex(s1)];
   const uint32_t b2 = lut_u8[CptcIndex(s2)];
@@ -189,6 +207,16 @@ __device__ __forceinline__ void DecodeCptcInt8HalfFromWords(const uint32_t (&wor
   ExtractTileStates<kRateCode>(words, meta, s0, s1, s2, s3, s4, s5, s6, s7);
   a_lo = PackCptcInt8Quad(s0, s1, s2, s3, lut_u8);
   a_hi = PackCptcInt8Quad(s4, s5, s6, s7, lut_u8);
+}
+
+template <int kRateCode>
+__device__ __forceinline__ void DecodeCptcInt8HalfFromWordsU8(
+    const uint32_t (&words)[LaneBitMeta<kRateCode>::kLoadWords], const LaneBitMeta<kRateCode>& meta,
+    const uint8_t* lut_u8, uint32_t& a_lo, uint32_t& a_hi) {
+  uint32_t s0, s1, s2, s3, s4, s5, s6, s7;
+  ExtractTileStates<kRateCode>(words, meta, s0, s1, s2, s3, s4, s5, s6, s7);
+  a_lo = PackCptcInt8QuadU8(s0, s1, s2, s3, lut_u8);
+  a_hi = PackCptcInt8QuadU8(s4, s5, s6, s7, lut_u8);
 }
 
 template <int kRateCode>

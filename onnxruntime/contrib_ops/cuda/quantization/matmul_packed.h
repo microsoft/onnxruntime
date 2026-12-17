@@ -91,6 +91,7 @@ Status LaunchMatMulPackedCuda(
 
 #ifdef USE_TRELLIS
 Status LaunchMatMulPackedTrellisCuda(
+    cublasHandle_t cublas,
     cudaStream_t stream,
     bool is_bf16,
     const void* a,
@@ -155,6 +156,7 @@ Status GetMatMulPackedGroupWorkspaceBytes(
     const MatMulPackedGroupParams& params, int64_t m, size_t& workspace_bytes);
 
 Status LaunchMatMulPackedGroupCuda(
+    cublasHandle_t cublas,
     cudaStream_t stream,
     bool is_bf16,
     const void* a,
