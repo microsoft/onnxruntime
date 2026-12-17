@@ -12,6 +12,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <type_traits>
 #include <vector>
 
 #if defined(USE_CUDA)
@@ -149,27 +150,28 @@ void AttachNodeInput(Graph& g, std::string_view op_type, size_t idx, const std::
   ORT_ENFORCE(g.Resolve().IsOK());
 }
 
-// One DynamicSparseAttention layer (H=2 x D=256 by default) with a [1, kv_heads, capacity, D] BNSH cache.
+// One DynamicSparseAttention layer with a [batch_size, kv_heads, capacity, head_dim] BNSH cache.
 std::unique_ptr<Model> BuildDynamicSparseAttentionTestModel(int64_t heads = 16, int64_t kv_heads = 2,
                                                             int64_t head_dim = 256, int64_t capacity = 64,
                                                             int64_t max_selected = 8, bool present_outputs = true,
                                                             bool head_sink = false,
-                                                            const std::string& attention_mode = "") {
+                                                            const std::string& attention_mode = "",
+                                                            int64_t batch_size = 1,
+                                                            int32_t act_type = ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16) {
   std::unordered_map<std::string, int> domain_to_version = {{kOnnxDomain, 19}, {kMSDomain, 1}};
   auto model = std::make_unique<Model>("dsa_kv_layout_test", false, ModelMetaData(), PathString(),
                                        IOnnxRuntimeOpSchemaRegistryList(), domain_to_version,
                                        std::vector<ONNX_NAMESPACE::FunctionProto>(),
                                        logging::LoggingManager::DefaultLogger());
   Graph& g = model->MainGraph();
-  const int32_t bf16 = ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16;
   const int32_t i32 = ONNX_NAMESPACE::TensorProto_DataType_INT32;
-  auto q_tp = MakeTp(bf16, {1, -1, heads * head_dim}, {"", "seq", ""});
-  auto kv_tp = MakeTp(bf16, {1, -1, kv_heads * head_dim}, {"", "seq", ""});
-  auto cache_tp = MakeTp(bf16, {1, kv_heads, capacity, head_dim});
+  auto q_tp = MakeTp(act_type, {batch_size, -1, heads * head_dim}, {"", "seq", ""});
+  auto kv_tp = MakeTp(act_type, {batch_size, -1, kv_heads * head_dim}, {"", "seq", ""});
+  auto cache_tp = MakeTp(act_type, {batch_size, kv_heads, capacity, head_dim});
   auto sel_tp = MakeTp(i32, {-1, max_selected}, {"rows", ""});
   auto cnt_tp = MakeTp(i32, {-1}, {"rows"});
   auto one_tp = MakeTp(i32, {1});
-  auto sink_tp = MakeTp(bf16, {heads});
+  auto sink_tp = MakeTp(act_type, {heads});
 
   auto& q = g.GetOrCreateNodeArg("q", &q_tp);
   auto& k = g.GetOrCreateNodeArg("k", &kv_tp);
@@ -178,7 +180,8 @@ std::unique_ptr<Model> BuildDynamicSparseAttentionTestModel(int64_t heads = 16, 
   auto& vc = g.GetOrCreateNodeArg("past_key_values.0.value", &cache_tp);
   auto& sel = g.GetOrCreateNodeArg("selected_indices", &sel_tp);
   auto& cnt = g.GetOrCreateNodeArg("selected_counts", &cnt_tp);
-  auto& seqlens = g.GetOrCreateNodeArg("seqlens_k", &one_tp);
+  const auto lengths_tp = MakeTp(i32, {batch_size});
+  auto& seqlens = g.GetOrCreateNodeArg("seqlens_k", &lengths_tp);
   auto& total = g.GetOrCreateNodeArg("total_sequence_length", &one_tp);
   auto& empty = g.GetOrCreateNodeArg("", nullptr);
   auto& out = g.GetOrCreateNodeArg("out", &q_tp);
@@ -3554,6 +3557,179 @@ TEST(DynamicSparseAttentionKvFormatCudaTest, SealKvCptcK4v4K4v2AndK2v2PrefillDec
     EXPECT_LT(cpu_error(tc_dec, (kPreSeq + kDecSeq) * kHeads * kHeadDim), v_row == 64 ? 0.15 : 0.06);
   }
 }
+
+namespace {
+
+struct DsaCptcSparseBatchStep {
+  static constexpr int kBatch = 2, kHeads = 2, kKvHeads = 1, kCapacity = 512, kMaxSelected = 5;
+  std::vector<int32_t> lengths, selected, counts;
+  std::vector<float> q, k, v, expected;
+};
+
+DsaCptcSparseBatchStep MakeDsaCptcSparseBatchStep(int d, int seq, std::array<int32_t, 2> past) {
+  using Step = DsaCptcSparseBatchStep;
+  const int rows = Step::kBatch * seq;
+  DsaCptcSparseBatchStep step;
+  step.lengths = {past[0] + seq - 1, past[1] + seq - 1};
+  step.selected.assign(rows * Step::kMaxSelected, -1);
+  step.counts.resize(rows);
+  step.q.resize(rows * Step::kHeads * d);
+  step.k.resize(rows * d);
+  step.v.resize(rows * d);
+  step.expected.resize(step.q.size());
+  for (int b = 0; b < Step::kBatch; ++b) {
+    const auto key = [b](int pos) { return 0.5f * (1 + (pos / 16 + b) % 4); };
+    const auto value = [b](int pos, int dim) {
+      return (b == 0 ? 0.25f : -0.25f) * (1 + (pos / 16) % 5) + 0.125f * (dim & 1);
+    };
+    for (int s = 0; s < seq; ++s) {
+      const int row = b * seq + s;
+      const int pos = past[b] + s;
+      const float replacement = seq == 1 ? 0.75f : 0.0f;
+      step.k[row * d] = key(pos);
+      for (int dim = 0; dim < d; ++dim) step.v[row * d + dim] = value(pos, dim) + replacement;
+
+      // These picks read the sink, a sealed sub-block, the ring, and the newly appended token on decode.
+      int32_t* picks = step.selected.data() + row * Step::kMaxSelected;
+      int count = 0;
+      for (int pick : {7 + 5 * b, 145 + 23 * b, 210, 249 + 135 * b}) {
+        if (pick < pos) picks[count++] = pick;
+      }
+      picks[count++] = pos;
+      step.counts[row] = count;
+      for (int h = 0; h < Step::kHeads; ++h) {
+        const int offset = (row * Step::kHeads + h) * d;
+        const float q = 1.0f + b + 0.5f * h;
+        step.q[offset] = q;
+        float weight_sum = 0.0f;
+        for (int i = 0; i < count; ++i) {
+          const float w = std::exp(q * key(picks[i]) / std::sqrt(static_cast<float>(d)));
+          weight_sum += w;
+          for (int dim = 0; dim < d; ++dim) {
+            step.expected[offset + dim] += w * (value(picks[i], dim) + (picks[i] == pos ? replacement : 0.0f));
+          }
+        }
+        for (int dim = 0; dim < d; ++dim) step.expected[offset + dim] /= weight_sum;
+      }
+    }
+  }
+  return step;
+}
+
+template <typename T>
+void CheckDsaCptcSparseBatch(int d, int32_t act_type, const char* preset) {
+  using Step = DsaCptcSparseBatchStep;
+  auto model = BuildDynamicSparseAttentionTestModel(Step::kHeads, Step::kKvHeads, d, Step::kCapacity,
+                                                    Step::kMaxSelected, true, false, "", Step::kBatch, act_type);
+  std::string bytes;
+  ASSERT_TRUE(model->ToProto().SerializeToString(&bytes));
+  SessionOptions so;
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsKvCachePreset, preset));
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsKvCacheStrict, "1"));
+  InferenceSessionWrapper sess{so, GetEnvironment()};
+  ASSERT_STATUS_OK(sess.RegisterExecutionProvider(DefaultCudaExecutionProvider()));
+  ASSERT_STATUS_OK(sess.Load(bytes.data(), static_cast<int>(bytes.size())));
+  ASSERT_STATUS_OK(sess.Initialize());
+
+  KvCacheFormatPair pair;
+  ASSERT_TRUE(ResolveKvPreset(preset, pair));
+  const auto kl = pair.k.Layout(d, act_type), vl = pair.v.Layout(d, act_type);
+  const auto cache_buffer = [&](int64_t extent) {
+    return UploadToDevice(std::vector<uint8_t>(Step::kBatch * Step::kKvHeads * Step::kCapacity * extent, 0));
+  };
+  void* pk_d = cache_buffer(kl.data_extent);
+  void* pv_d = cache_buffer(vl.data_extent);
+  void* ks_d = cache_buffer(kl.side_extent);
+  void* vs_d = cache_buffer(vl.side_extent);
+  const auto free_cache = gsl::finally([&]() {
+    for (void* p : {pk_d, pv_d, ks_d, vs_d}) cudaFree(p);
+  });
+  const auto cache_value = [](void* data, int64_t extent) {
+    return MakeGpuOrtValue({Step::kBatch, Step::kKvHeads, Step::kCapacity, extent},
+                           DataTypeImpl::GetType<uint8_t>(), data);
+  };
+  auto pk = cache_value(pk_d, kl.data_extent), pv = cache_value(pv_d, vl.data_extent);
+  auto ks = cache_value(ks_d, kl.side_extent), vs = cache_value(vs_d, vl.side_extent);
+  const auto act = DataTypeImpl::GetType<T>();
+  const auto i32 = DataTypeImpl::GetType<int32_t>();
+  const auto run = [&](int seq, std::array<int32_t, 2> past) -> Status {
+    const auto step = MakeDsaCptcSparseBatchStep(d, seq, past);
+    const auto upload = [](const std::vector<float>& src) {
+      return UploadToDevice(std::vector<T>(src.begin(), src.end()));
+    };
+    void* q_d = upload(step.q);
+    void* k_d = upload(step.k);
+    void* v_d = upload(step.v);
+    void* out_d = UploadToDevice(std::vector<T>(step.q.size(), T(0.0f)));
+    void* lens_d = UploadToDevice(step.lengths);
+    void* picks_d = UploadToDevice(step.selected);
+    void* counts_d = UploadToDevice(step.counts);
+    const auto release = gsl::finally([&]() {
+      for (void* p : {q_d, k_d, v_d, out_d, lens_d, picks_d, counts_d}) cudaFree(p);
+    });
+    int32_t total = std::max(past[0], past[1]) + seq;
+    std::unique_ptr<IOBinding> io;
+    ORT_RETURN_IF_ERROR(sess.NewIOBinding(&io));
+    ORT_RETURN_IF_ERROR(io->BindInput("q", MakeGpuOrtValue({Step::kBatch, seq, Step::kHeads * d}, act, q_d)));
+    ORT_RETURN_IF_ERROR(io->BindInput("k", MakeGpuOrtValue({Step::kBatch, seq, Step::kKvHeads * d}, act, k_d)));
+    ORT_RETURN_IF_ERROR(io->BindInput("v", MakeGpuOrtValue({Step::kBatch, seq, Step::kKvHeads * d}, act, v_d)));
+    ORT_RETURN_IF_ERROR(io->BindInput("past_key_values.0.key", pk));
+    ORT_RETURN_IF_ERROR(io->BindInput("past_key_values.0.value", pv));
+    ORT_RETURN_IF_ERROR(io->BindInput("past_key_values.0.key_side", ks));
+    ORT_RETURN_IF_ERROR(io->BindInput("past_key_values.0.value_side", vs));
+    ORT_RETURN_IF_ERROR(io->BindInput("seqlens_k", MakeGpuOrtValue({Step::kBatch}, i32, lens_d)));
+    ORT_RETURN_IF_ERROR(io->BindInput("total_sequence_length", MakeCpuOrtValue({1}, i32, &total)));
+    ORT_RETURN_IF_ERROR(io->BindInput("selected_indices",
+                                      MakeGpuOrtValue({Step::kBatch * seq, Step::kMaxSelected}, i32, picks_d)));
+    ORT_RETURN_IF_ERROR(io->BindInput("selected_counts", MakeGpuOrtValue({Step::kBatch * seq}, i32, counts_d)));
+    ORT_RETURN_IF_ERROR(io->BindOutput("out", MakeGpuOrtValue({Step::kBatch, seq, Step::kHeads * d}, act, out_d)));
+    ORT_RETURN_IF_ERROR(io->BindOutput("present.0.key", pk));
+    ORT_RETURN_IF_ERROR(io->BindOutput("present.0.value", pv));
+    ORT_RETURN_IF_ERROR(io->BindOutput("present.0.key_side", ks));
+    ORT_RETURN_IF_ERROR(io->BindOutput("present.0.value_side", vs));
+    ORT_RETURN_IF_ERROR(sess.Run(*io));
+    ORT_RETURN_IF_NOT(cudaDeviceSynchronize() == cudaSuccess, "cudaDeviceSynchronize failed");
+    const auto actual = DownloadFromDevice<T>(out_d, step.expected.size());
+    for (size_t i = 0; i < actual.size(); ++i) {
+      float value;
+      if constexpr (std::is_same_v<T, float>) {
+        value = actual[i];
+      } else {
+        value = actual[i].ToFloat();
+      }
+      const float tolerance = seq > 1 ? 0.01f : pair.v.bits_per_value == 2 ? 0.04f
+                                                                           : 0.015f;
+      EXPECT_NEAR(value, step.expected[i], tolerance) << "seq=" << seq << " output index=" << i;
+    }
+    return Status::OK();
+  };
+  ASSERT_STATUS_OK(run(447, {0, 0}));
+  // Only the first row seals a new block. The second rolls back within its retained ring.
+  ASSERT_STATUS_OK(run(1, {447, 431}));
+}
+
+}  // namespace
+
+class DsaCptcSparseBatchTest : public testing::TestWithParam<std::tuple<int, int32_t, const char*>> {};
+
+TEST_P(DsaCptcSparseBatchTest, MatchesSparseReference) {
+  if (DefaultCudaExecutionProvider() == nullptr) {
+    GTEST_SKIP() << "CUDA EP unavailable";
+  }
+  const auto [d, type, preset] = GetParam();
+  if (type == kDataTypeFloat16) {
+    CheckDsaCptcSparseBatch<MLFloat16>(d, type, preset);
+  } else if (type == kDataTypeFloat) {
+    CheckDsaCptcSparseBatch<float>(d, type, preset);
+  } else {
+    CheckDsaCptcSparseBatch<BFloat16>(d, type, preset);
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(SmallerHeads, DsaCptcSparseBatchTest,
+                         testing::Values(std::make_tuple(32, kDataTypeFloat16, "k4v4_cptc"),
+                                         std::make_tuple(64, kDataTypeFloat, "k4v2_cptc"),
+                                         std::make_tuple(128, kDataTypeBFloat16, "k2v2_cptc")));
 
 class PagedAttentionCptcTest : public testing::TestWithParam<std::tuple<int64_t, int64_t>> {};
 
