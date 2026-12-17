@@ -457,7 +457,7 @@ common::Status SaveInitializedTensors(
     if (tensor_creator != nullptr) {
       ORT_RETURN_IF_ERROR(
           utils::RegisterExternalDataLoadCandidateFromTensorProto(
-              env, graph_loc, *entry.second, *tensor_creator));
+              env, graph_loc, *entry.second, *tensor_creator, &external_file_cache));
     }
   }
 
