@@ -1376,6 +1376,23 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
       st.kv_heads = parameters.kv_num_heads;
       st.binding = binding;
     }
+    const size_t sink_row_bytes = SafeInt<size_t>(parameters.kv_num_heads) * kDsaCptcSinkTokens *
+                                  parameters.head_size * sizeof(BFloat16);
+    const size_t ring_row_bytes = SafeInt<size_t>(parameters.kv_num_heads) * kDsaCptcRingTokens *
+                                  parameters.head_size * sizeof(BFloat16);
+    for (int b = 0; b < parameters.batch_size; ++b) {
+      if (cptc_lengths[b] != parameters.sequence_length) continue;
+      const size_t sink_offset = static_cast<size_t>(b) * sink_row_bytes;
+      const size_t ring_offset = static_cast<size_t>(b) * ring_row_bytes;
+      CUDA_RETURN_IF_ERROR(cudaMemsetAsync(static_cast<uint8_t*>(st.cache.sink_key) + sink_offset, 0,
+                                           sink_row_bytes, stream));
+      CUDA_RETURN_IF_ERROR(cudaMemsetAsync(static_cast<uint8_t*>(st.cache.sink_value) + sink_offset, 0,
+                                           sink_row_bytes, stream));
+      CUDA_RETURN_IF_ERROR(cudaMemsetAsync(static_cast<uint8_t*>(st.cache.ring_key) + ring_offset, 0,
+                                           ring_row_bytes, stream));
+      CUDA_RETURN_IF_ERROR(cudaMemsetAsync(static_cast<uint8_t*>(st.cache.ring_value) + ring_offset, 0,
+                                           ring_row_bytes, stream));
+    }
     data.cptc_dense_cache = &st.cache;
   }
 

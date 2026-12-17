@@ -4144,6 +4144,8 @@ TEST_P(PagedAttentionCptcTest, PresetsMatchReference) {
     constexpr int kUnchanged = 129;  // Prefix ends one token into a sub-block that will seal.
     auto changed = v_f32;
     std::fill(changed.begin() + kUnchanged * kKvHeads * kHeadDim, changed.end(), 1.0e6f);
+    // This is a new prompt reusing the same physical pages.
+    ++generation;
     ASSERT_STATUS_OK(run_step(0, kPreSeq, changed, out));
     for (size_t i = 0; i < static_cast<size_t>(kUnchanged * kNumHeads * kHeadDim); ++i) {
       ASSERT_EQ(prefill[i].val, out[i].val) << i;

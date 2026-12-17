@@ -463,6 +463,8 @@ __device__ __forceinline__ bool PagedCptcTryReadWindow(const PagedCptcRecentCach
   if (pool_slots <= 0) return false;
   const int sub_blk = slot_in_block >> 4;
   const int slot_in_sub = slot_in_block & 15;
+  const int64_t slot_base = static_cast<int64_t>(block_id) * block_size + 16LL * sub_blk;
+  if (slot_base < 0 || slot_base > 0x7fffffffLL) return false;
   const int idx = PagedCptcPoolSlot(w, is_sink, block_id, sub_blk);
   const uint64_t* tags = is_sink ? w.sink_tags : w.ring_tags;
   const uint32_t* masks = is_sink ? w.sink_valid_mask : w.ring_valid_mask;
