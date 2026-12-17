@@ -16,6 +16,7 @@
 #if defined(USE_CUDA)
 #include <cuda_runtime.h>
 #include <thread>
+#include "core/providers/cuda/cuda_provider_options.h"
 #include "core/session/IOBinding.h"
 #include "test/util/include/default_providers.h"
 #include "test/util/include/inference_session_wrapper.h"
@@ -3763,8 +3764,14 @@ TEST(KvCacheLayoutTransformerCudaTest, PagedSealKvCptcFp16RotationAndConstantRes
     ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsKvCachePreset, preset));
     ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsKvCacheStrict, "1"));
     ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsKvCacheCptcWindowBytes, "0"));
+    OrtCUDAProviderOptionsV2 provider_options{};
+    provider_options.do_copy_in_default_stream = true;
+    provider_options.enable_cuda_graph = true;
+    auto cuda_ep = CudaExecutionProviderWithOptions(&provider_options);
+    ASSERT_NE(cuda_ep, nullptr);
+    const auto* ep = cuda_ep.get();
     InferenceSessionWrapper sess{so, GetEnvironment()};
-    ASSERT_STATUS_OK(sess.RegisterExecutionProvider(DefaultCudaExecutionProvider()));
+    ASSERT_STATUS_OK(sess.RegisterExecutionProvider(std::move(cuda_ep)));
     ASSERT_STATUS_OK(sess.Load(model_bytes.data(), static_cast<int>(model_bytes.size())));
     ASSERT_STATUS_OK(sess.Initialize());
 
@@ -3786,7 +3793,8 @@ TEST(KvCacheLayoutTransformerCudaTest, PagedSealKvCptcFp16RotationAndConstantRes
     const auto ks = MakeGpuOrtValue({kPages, kPageSize, 1, layout.side_extent}, u8, ks_d);
     const auto vs = MakeGpuOrtValue({kPages, kPageSize, 1, layout.side_extent}, u8, vs_d);
 
-    auto run_step = [&](int32_t past, const std::vector<MLFloat16>& values, std::vector<MLFloat16>& out) -> Status {
+    auto run_step = [&](int32_t past, const std::vector<MLFloat16>& values, std::vector<MLFloat16>& out,
+                        const int32_t* replay_past = nullptr) -> Status {
       const auto count = static_cast<int32_t>(values.size() / kHeadDim);
       void* zeros_d = UploadToDevice(std::vector<MLFloat16>(values.size(), MLFloat16(0.0f)));
       void* v_d = UploadToDevice(values);
@@ -3814,7 +3822,17 @@ TEST(KvCacheLayoutTransformerCudaTest, PagedSealKvCptcFp16RotationAndConstantRes
       ORT_RETURN_IF_ERROR(io->BindOutput("present.0.value", pv));
       ORT_RETURN_IF_ERROR(io->BindOutput("present.0.key_side", ks));
       ORT_RETURN_IF_ERROR(io->BindOutput("present.0.value_side", vs));
-      ORT_RETURN_IF_ERROR(sess.Run(*io));
+      RunOptions run_options;
+      ORT_RETURN_IF_ERROR(run_options.config_options.AddConfigEntry("gpu_graph_id", replay_past ? "1" : "-1"));
+      if (replay_past) {
+        for (int i = 0; i < 4; ++i) {
+          ORT_RETURN_IF_ERROR(sess.Run(run_options, *io));
+        }
+        ORT_RETURN_IF_NOT(ep->IsGraphCaptured(1), "SealKV budget-zero CUDA graph was not captured");
+        ORT_RETURN_IF_NOT(cudaMemcpy(past_d, replay_past, sizeof(*replay_past), cudaMemcpyHostToDevice) == cudaSuccess,
+                          "Failed to update device past length before replay");
+      }
+      ORT_RETURN_IF_ERROR(sess.Run(run_options, *io));
       ORT_RETURN_IF_NOT(cudaDeviceSynchronize() == cudaSuccess, "cudaDeviceSynchronize failed");
       out = DownloadFromDevice<MLFloat16>(out_d, values.size());
       return Status::OK();
@@ -3840,6 +3858,7 @@ TEST(KvCacheLayoutTransformerCudaTest, PagedSealKvCptcFp16RotationAndConstantRes
     ASSERT_STATUS_OK(run_step(16, zero, out));
     EXPECT_NEAR(out.front().ToFloat(), 240.0f / 17, 4.0f);
     for (auto v : out) EXPECT_TRUE(std::isfinite(v.ToFloat()));
+    const auto eager = out;
 
     // Completing a block from one prefill chunk seals it, even with no BF16 window.
     // The first row must not be reconstructed from a mean that includes discarded suffix rows.
@@ -3860,6 +3879,12 @@ TEST(KvCacheLayoutTransformerCudaTest, PagedSealKvCptcFp16RotationAndConstantRes
     // An aligned continuation remains valid, including after a rejected invocation.
     ASSERT_STATUS_OK(run_step(16, zero, out));
     for (auto v : out) EXPECT_TRUE(std::isfinite(v.ToFloat()));
+
+    ASSERT_STATUS_OK(run_step(0, prefix, out));
+    const int32_t replay_past = 16;
+    ASSERT_STATUS_OK(run_step(15, zero, out, &replay_past));
+    ASSERT_EQ(out.size(), eager.size());
+    for (size_t i = 0; i < eager.size(); ++i) EXPECT_EQ(out[i].val, eager[i].val) << i;
   }
 }
 #endif  // defined(USE_INT4_KV_CACHE)
