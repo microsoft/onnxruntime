@@ -1373,6 +1373,30 @@ TEST(GatedDeltaNetWebGpuTest, ChunkwiseQwenPrefillPackedAndUniform) {
                       /*omit_final_state=*/true);
 }
 
+// The chunkwise scan works on groups of 64 value rows and splits each row over two threads if dk is a multiple of 8.
+// A dk that is not a multiple of 4 stays recurrent.
+TEST(GatedDeltaNetWebGpuTest, ChunkwiseQwenPrefillRowGroups) {
+  if (NeedSkipGatedDeltaNetWebGpuTest()) {
+    GTEST_SKIP() << "WebGPU execution provider is not available";
+  }
+  Options options;
+  options.chunk_size = 16;
+  options.gate_activation = "softplus";
+  options.beta_activation = "sigmoid";
+  options.qk_l2_norm = 1;
+  for (int dk : {10, 12, 16}) {
+    for (int dv : {64, 70}) {
+      SCOPED_TRACE("dk " + std::to_string(dk) + " dv " + std::to_string(dv));
+      const Geometry geometry{66, 2, 1, 2, dk, dv};
+      RunTypedCase<float>(geometry, options, MakeInputs(geometry, 236), 5e-4f, 5e-4f,
+                          /*rank4=*/false, /*fetches=*/nullptr, /*use_webgpu=*/true,
+                          /*omit_final_state=*/false, /*webgpu_config=*/nullptr,
+                          /*test_max_storage_buffer_binding_size=*/0, /*packed_qkv=*/false,
+                          /*expect_chunkwise_on_apple=*/dk % 4 == 0);
+    }
+  }
+}
+
 TEST(GatedDeltaNetWebGpuTest, CompactStateUpdates) {
   if (NeedSkipGatedDeltaNetWebGpuTest()) {
     GTEST_SKIP() << "WebGPU execution provider is not available";

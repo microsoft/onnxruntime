@@ -189,6 +189,7 @@ Status GatedDeltaNetChunkScanProgram::GenerateShaderCode(ShaderHelper& shader) c
                              WGSL_TEMPLATE_PARAMETER(has_cu_seqlens, has_cu_seqlens_),
                              WGSL_TEMPLATE_PARAMETER(has_initial_state, has_initial_state_),
                              WGSL_TEMPLATE_PARAMETER(head_size, head_size_),
+                             WGSL_TEMPLATE_PARAMETER(lanes, lanes_),
                              WGSL_TEMPLATE_PARAMETER(output_final_state, output_final_state_),
                              WGSL_TEMPLATE_PARAMETER(state_alias, state_alias_),
                              WGSL_TEMPLATE_VARIABLE(cu_seqlens, *cu_seqlens),
@@ -673,11 +674,9 @@ Status GatedDeltaNet::ComputeInternal(onnxruntime::webgpu::ComputeContext& conte
   const uint64_t normalized_elements = 2ull * total_tokens * hq * dk;
   const uint64_t delta_workspace_bytes = (delta_prepared_elements + normalized_elements) * sizeof(float) +
                                          packed_params_size_in_bytes;
+  // ChunkScan has the larger tiles with three of chunk x 128 and one of chunk x chunk.
   const uint64_t delta_workgroup_bytes =
-      (2ull * kDeltaPrefillChunkSize * 128 +
-       2ull * kDeltaPrefillChunkSize * kDeltaPrefillChunkSize +
-       2ull * kDeltaPrefillChunkSize) *
-      sizeof(float);
+      (3ull * kDeltaPrefillChunkSize * 128 + kDeltaPrefillChunkSize * kDeltaPrefillChunkSize) * sizeof(float);
   const auto fits_single_binding = [&context](uint64_t bytes) {
     return bytes <= context.DeviceLimits().maxStorageBufferBindingSize && bytes <= context.DeviceLimits().maxBufferSize;
   };
@@ -685,7 +684,7 @@ Status GatedDeltaNet::ComputeInternal(onnxruntime::webgpu::ComputeContext& conte
                                      context.AdapterInfo().vendor == std::string_view{"apple"} &&
                                      update_rule_ == GatedDeltaNetUpdateRule::GatedDelta &&
                                      qwen_gate_ && sigmoid_beta_ && qk_l2_norm_ && !capture_state_updates &&
-                                     total_tokens / batch >= 32 && dk > 0 && dv > 0 && dk <= 128 && dv <= 128 &&
+                                     total_tokens / batch >= 32 && dk > 0 && dv > 0 && dk <= 128 && dv <= 128 && dk % 4 == 0 &&
                                      delta_workspace_bytes <= delta_workspace_cap && max_storage_buffers >= 5 &&
                                      delta_workgroup_bytes <= context.DeviceLimits().maxComputeWorkgroupStorageSize &&
                                      fits_single_binding(delta_prepared_elements * sizeof(float)) &&
@@ -753,8 +752,16 @@ Status GatedDeltaNet::ComputeInternal(onnxruntime::webgpu::ComputeContext& conte
         .CacheHint(cu_seqlens != nullptr)
         .AddUniformVariables({{onnxruntime::narrow<uint32_t>(total_tokens)}, {onnxruntime::narrow<uint32_t>(batch)}, {onnxruntime::narrow<uint32_t>(hq)}, {onnxruntime::narrow<uint32_t>(hv)}, {onnxruntime::narrow<uint32_t>(dk)}, {onnxruntime::narrow<uint32_t>(dv)}, {onnxruntime::narrow<uint32_t>(delta_chunks)}, {onnxruntime::narrow<uint32_t>(delta_chunk_elements)}});
     ORT_RETURN_IF_ERROR(context.RunProgram(prepare_program));
+    // Two threads share each value row when they are in one subgroup.
+    constexpr uint32_t kScanRows = 64;
+    const uint32_t scan_lanes = dk % 8 == 0 && context.HasFeature(wgpu::FeatureName::Subgroups) &&
+                                        context.HasWGSLLanguageFeature(wgpu::WGSLLanguageFeatureName::SubgroupId) &&
+                                        context.AdapterInfo().subgroupMinSize >= 2 &&
+                                        context.AdapterInfo().subgroupMaxSize <= 2 * kScanRows
+                                    ? 2
+                                    : 1;
     GatedDeltaNetChunkScanProgram scan_program{onnxruntime::narrow<uint32_t>(dk), cu_seqlens != nullptr,
-                                               initial_state != nullptr, state_alias, final_state != nullptr};
+                                               initial_state != nullptr, state_alias, final_state != nullptr, scan_lanes};
     scan_program.AddInput({&prepared, ProgramTensorMetadataDependency::None});
     if (cu_seqlens != nullptr) scan_program.AddInput({cu_seqlens, ProgramTensorMetadataDependency::None});
     if (initial_state != nullptr && !state_alias) {
@@ -762,9 +769,10 @@ Status GatedDeltaNet::ComputeInternal(onnxruntime::webgpu::ComputeContext& conte
     }
     scan_program.AddOutput({output, ProgramTensorMetadataDependency::Type});
     if (final_state != nullptr) scan_program.AddOutput({final_state, ProgramTensorMetadataDependency::None});
-    scan_program.SetWorkgroupSize(128)
-        .SetDispatchGroupSize(onnxruntime::narrow<uint32_t>(static_cast<uint64_t>(batch) * hv))
-        .CacheHint(dk, cu_seqlens != nullptr, initial_state != nullptr, state_alias, final_state != nullptr)
+    scan_program.SetUseSubgroupId(scan_lanes > 1)
+        .SetWorkgroupSize(kScanRows * scan_lanes)
+        .SetDispatchGroupSize(onnxruntime::narrow<uint32_t>(static_cast<uint64_t>(batch) * hv * ((dv + kScanRows - 1) / kScanRows)))
+        .CacheHint(dk, cu_seqlens != nullptr, initial_state != nullptr, state_alias, final_state != nullptr, scan_lanes)
         .AddUniformVariables({{onnxruntime::narrow<uint32_t>(total_tokens)}, {onnxruntime::narrow<uint32_t>(batch)}, {onnxruntime::narrow<uint32_t>(hv)}, {onnxruntime::narrow<uint32_t>(dk)}, {onnxruntime::narrow<uint32_t>(dv)}, {onnxruntime::narrow<uint32_t>(delta_chunks)}, {onnxruntime::narrow<uint32_t>(delta_chunk_elements)}, {scale}});
     return context.RunProgram(scan_program);
   }
