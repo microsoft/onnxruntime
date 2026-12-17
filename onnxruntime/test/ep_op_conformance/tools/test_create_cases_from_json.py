@@ -175,6 +175,20 @@ class GenerationTest(unittest.TestCase):
             [(entry.domain, entry.version) for entry in model.opset_import], [("com.example", 3), ("", 21)]
         )
 
+    def test_ir_version_covers_opset(self):
+        document = json.loads(self.definitions.read_text())
+        base = document["cases"][0]
+        cases = []
+        for opset in (14, 23):
+            case = dict(base, opset=opset, id=f"ai.onnx.{base['operator']}.opset{opset}.ir_version")
+            cases.append(case)
+        self.definitions.write_text(json.dumps({"cases": cases}))
+        generate(self.definitions, self.destination)
+        ir_versions = [
+            onnx.load(self.destination / case_directory_name(case["id"]) / "model.onnx").ir_version for case in cases
+        ]
+        self.assertEqual(ir_versions, [10, 11])
+
     def test_explicit_onnx_domains_preserve_existing_artifacts(self):
         document = json.loads(self.definitions.read_text())
         generate(self.definitions, self.destination)

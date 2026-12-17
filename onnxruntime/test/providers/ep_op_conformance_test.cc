@@ -321,6 +321,8 @@ void PrintTo(const CaseParam& param, std::ostream* stream) {
   *stream << BuiltinEps()[*param.ep].label << " " << GetCorpus().cases[*param.test_case].Id();
 }
 
+// TODO: Test registration loads every case, including its model and datasets, even when a filter selects none of them.
+// As the corpus grows, consider reading only case IDs here and loading the rest when a test runs.
 std::vector<CaseParam> CaseParams() {
   const auto& corpus = GetCorpus();
   if (!corpus.status.IsOK() || corpus.cases.empty()) {

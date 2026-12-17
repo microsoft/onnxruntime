@@ -202,7 +202,10 @@ def write_cases(cases: list[Any], definitions: Path, destination: Path, identiti
         opset_imports = [onnx.helper.make_opsetid(domain, case["opset"])]
         if domain:
             opset_imports.append(onnx.helper.make_opsetid("", ONNX_OPSET_FOR_OTHER_DOMAINS))
-        model = onnx.helper.make_model(graph, opset_imports=opset_imports, ir_version=10)
+        # IR version 10 at least, since below version 4 initializers must also be graph inputs, and higher if an opset
+        # requires it.
+        ir_version = max(10, onnx.helper.find_min_ir_version_for(opset_imports, ignore_unknown=True))
+        model = onnx.helper.make_model(graph, opset_imports=opset_imports, ir_version=ir_version)
         # The full check includes shape and type inference, so that, for example, a wrong output type is rejected here
         # rather than when a host loads the case.
         onnx.checker.check_model(model, full_check=True)
