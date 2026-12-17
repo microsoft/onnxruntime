@@ -27,7 +27,7 @@ Source files:
 2. [Weight Format](#2-weight-format)
 3. [Dispatch Chain](#3-dispatch-chain)
 4. [Fast Path — Fused GEMV](#4-fast-path--fused-gemv)
-   - [4.1 Generic 4-bit GEMV kernel](#41-generic-4-bit-gemv-kernel)
+   - [4.1 Generic 4-bit GEMV kernel](#41-generic-4-bit-m1-gemv-kernel)
   - [4.2 Small-M batched GEMV](#42-small-m-batched-gemv)
   - [4.3 Router GEMV specialization](#43-router-gemv-specialization)
   - [4.4 2-bit fused kernels](#44-2-bit-fused-kernels)
