@@ -426,7 +426,9 @@ int CheckSubgraphLoadingMemory(int depth) {
 }
 #endif
 
-void SetSparseTestData(ONNX_NAMESPACE::SparseTensorProto& sparse, bool external_indices) {
+void SetSparseTestData(ONNX_NAMESPACE::SparseTensorProto& sparse,
+                       bool external_indices,
+                       bool undefined_external_dtype = false) {
   sparse.add_dims(1);
   auto* values = sparse.mutable_values();
   values->set_name("X");
@@ -438,9 +440,15 @@ void SetSparseTestData(ONNX_NAMESPACE::SparseTensorProto& sparse, bool external_
   if (external_indices) {
     values->add_float_data(1.0f);
     SetExternalFile(*indices, "testdata/Pads.bin");
+    if (undefined_external_dtype) {
+      indices->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_UNDEFINED);
+    }
   } else {
     indices->add_int64_data(0);
     SetExternalFile(*values, "testdata/Pads.bin");
+    if (undefined_external_dtype) {
+      values->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_UNDEFINED);
+    }
   }
 }
 }  // namespace
@@ -724,36 +732,40 @@ TEST_F(FileSourcesSessionOptionsTest, FileSourcesNeverFallBackToModelPaths) {
 
 TEST_F(FileSourcesSessionOptionsTest, FileSourcesRejectExternalSparseDataBeforeGraphConstruction) {
   Ort::Env env{ORT_LOGGING_LEVEL_WARNING, "sparse-file-sources"};
-  for (bool external_indices : {false, true}) {
-    for (int location : {0, 1, 2, 3}) {
-      SCOPED_TRACE(::testing::Message() << "indices=" << external_indices << ", location=" << location);
-      auto model = MakeFileSourceTestModel();
-      auto* graph = model.mutable_graph();
-      if (location == 0) {
-        graph->clear_input();
-        SetSparseTestData(*graph->add_sparse_initializer(), external_indices);
-      } else {
-        auto* attribute = graph->mutable_node(0)->add_attribute();
-        attribute->set_name("sparse_value");
-        if (location == 1) {
-          attribute->set_type(ONNX_NAMESPACE::AttributeProto_AttributeType_SPARSE_TENSOR);
-          SetSparseTestData(*attribute->mutable_sparse_tensor(), external_indices);
-        } else if (location == 2) {
-          attribute->set_type(ONNX_NAMESPACE::AttributeProto_AttributeType_SPARSE_TENSORS);
-          SetSparseTestData(*attribute->add_sparse_tensors(), external_indices);
+  for (bool undefined_external_dtype : {false, true}) {
+    for (bool external_indices : {false, true}) {
+      for (int location : {0, 1, 2, 3}) {
+        SCOPED_TRACE(::testing::Message()
+                     << "undefined_dtype=" << undefined_external_dtype
+                     << ", indices=" << external_indices << ", location=" << location);
+        auto model = MakeFileSourceTestModel();
+        auto* graph = model.mutable_graph();
+        if (location == 0) {
+          graph->clear_input();
+          SetSparseTestData(*graph->add_sparse_initializer(), external_indices, undefined_external_dtype);
         } else {
-          attribute->set_type(ONNX_NAMESPACE::AttributeProto_AttributeType_GRAPH);
-          auto* nested = attribute->mutable_g();
-          nested->set_name("nested-sparse");
-          SetSparseTestData(*nested->add_sparse_initializer(), external_indices);
+          auto* attribute = graph->mutable_node(0)->add_attribute();
+          attribute->set_name("sparse_value");
+          if (location == 1) {
+            attribute->set_type(ONNX_NAMESPACE::AttributeProto_AttributeType_SPARSE_TENSOR);
+            SetSparseTestData(*attribute->mutable_sparse_tensor(), external_indices, undefined_external_dtype);
+          } else if (location == 2) {
+            attribute->set_type(ONNX_NAMESPACE::AttributeProto_AttributeType_SPARSE_TENSORS);
+            SetSparseTestData(*attribute->add_sparse_tensors(), external_indices, undefined_external_dtype);
+          } else {
+            attribute->set_type(ONNX_NAMESPACE::AttributeProto_AttributeType_GRAPH);
+            auto* nested = attribute->mutable_g();
+            nested->set_name("nested-sparse");
+            SetSparseTestData(*nested->add_sparse_initializer(), external_indices, undefined_external_dtype);
+          }
         }
+        Ort::SessionOptions options;
+        Ort::ThrowOnError(api_->SessionOptionsSetExternalInitializerFileHandles(options, nullptr, nullptr, 0));
+        const auto bytes = model.SerializeAsString();
+        const auto status = TryCreateSessionFromArray(api_, env, bytes.data(), bytes.size(), options);
+        ASSERT_FALSE(status.IsOK()) << "External sparse data must be rejected before graph construction";
+        EXPECT_NE(status.GetErrorMessage().find("does not support external sparse tensors"), std::string::npos);
       }
-      Ort::SessionOptions options;
-      Ort::ThrowOnError(api_->SessionOptionsSetExternalInitializerFileHandles(options, nullptr, nullptr, 0));
-      const auto bytes = model.SerializeAsString();
-      const auto status = TryCreateSessionFromArray(api_, env, bytes.data(), bytes.size(), options);
-      ASSERT_FALSE(status.IsOK()) << "External sparse data must be rejected before graph construction";
-      EXPECT_NE(status.GetErrorMessage().find("does not support external sparse tensors"), std::string::npos);
     }
   }
 }

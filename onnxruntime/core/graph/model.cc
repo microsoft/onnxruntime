@@ -71,8 +71,11 @@ static Status ValidateFileSourceModel(const ModelProto& model) {
       }
     }
   };
-  const auto has_external_sparse_data = [](const SparseTensorProto& tensor) {
-    return utils::HasExternalData(tensor.values()) || utils::HasExternalData(tensor.indices());
+  const auto has_external_location = [](const TensorProto& tensor) {
+    return tensor.data_location() == TensorProto_DataLocation_EXTERNAL;
+  };
+  const auto has_external_sparse_data = [&](const SparseTensorProto& tensor) {
+    return has_external_location(tensor.values()) || has_external_location(tensor.indices());
   };
   for (const auto& function : model.functions()) {
     add_nodes(function.node(), true, false);
@@ -88,9 +91,11 @@ static Status ValidateFileSourceModel(const ModelProto& model) {
       for (const auto& tensor : graph->initializer()) {
         ORT_RETURN_IF(!initializer_names.insert(tensor.name()).second,
                       "File-source loading does not support duplicate initializer names: ", tensor.name());
-        ORT_RETURN_IF(in_function && utils::HasExternalData(tensor),
+        ORT_RETURN_IF(has_external_location(tensor) && !utils::HasDataType(tensor),
+                      "External initializer must specify a valid data_type: ", tensor.name());
+        ORT_RETURN_IF(in_function && has_external_location(tensor),
                       "File-source loading does not support external data in model-local functions.");
-        ORT_RETURN_IF(in_graph_list && utils::HasExternalData(tensor),
+        ORT_RETURN_IF(in_graph_list && has_external_location(tensor),
                       "File-source loading does not support external data in graph-list attributes.");
       }
       for (const auto& tensor : graph->sparse_initializer()) {
@@ -112,10 +117,10 @@ static Status ValidateFileSourceModel(const ModelProto& model) {
     }
     const auto [attribute, in_function, in_graph_list] = attributes.back();
     attributes.pop_back();
-    ORT_RETURN_IF(attribute->has_t() && utils::HasExternalData(attribute->t()),
+    ORT_RETURN_IF(attribute->has_t() && has_external_location(attribute->t()),
                   "File-source loading does not support external tensor attributes.");
     for (const auto& tensor : attribute->tensors()) {
-      ORT_RETURN_IF(utils::HasExternalData(tensor),
+      ORT_RETURN_IF(has_external_location(tensor),
                     "File-source loading does not support external tensor attributes.");
     }
     ORT_RETURN_IF(attribute->has_sparse_tensor() && has_external_sparse_data(attribute->sparse_tensor()),
