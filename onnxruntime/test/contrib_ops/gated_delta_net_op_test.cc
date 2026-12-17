@@ -1196,8 +1196,8 @@ TEST(GatedDeltaNetWebGpuTest, ChunkwiseQwenPrefillPartialChunk) {
   }
 }
 
-// The default chunk_size, given explicitly or omitted, takes the chunkwise route on supported Apple GPUs, and an
-// explicit 32 stays recurrent. Every value matches the reference.
+// chunk_size 1 stays recurrent, and any larger value, given or omitted, takes the chunkwise route on supported Apple
+// GPUs. Every value matches the reference.
 TEST(GatedDeltaNetWebGpuTest, ChunkwiseQwenPrefillDefaultChunkSize) {
   if (NeedSkipGatedDeltaNetWebGpuTest()) {
     GTEST_SKIP() << "WebGPU execution provider is not available";
@@ -1207,7 +1207,7 @@ TEST(GatedDeltaNetWebGpuTest, ChunkwiseQwenPrefillDefaultChunkSize) {
   options.gate_activation = "softplus";
   options.beta_activation = "sigmoid";
   options.qk_l2_norm = 1;
-  for (int chunk_size : {64, 0, 32}) {  // 0 omits the attribute
+  for (int chunk_size : {64, 0, 32, 1}) {  // 0 omits the attribute
     SCOPED_TRACE(chunk_size == 0 ? "chunk_size omitted" : "chunk_size " + std::to_string(chunk_size));
     options.chunk_size = chunk_size;
     Inputs inputs = MakeInputs(geometry, 236);
@@ -1216,7 +1216,7 @@ TEST(GatedDeltaNetWebGpuTest, ChunkwiseQwenPrefillDefaultChunkSize) {
                             /*rank4=*/false, /*fetches=*/nullptr, /*use_webgpu=*/true,
                             /*omit_final_state=*/false, /*webgpu_config=*/nullptr,
                             /*test_max_storage_buffer_binding_size=*/0, /*packed_qkv=*/false,
-                            /*expect_chunkwise_on_apple=*/chunk_size != 32);
+                            /*expect_chunkwise_on_apple=*/chunk_size != 1);
   }
 }
 
@@ -1240,6 +1240,37 @@ TEST(GatedDeltaNetWebGpuTest, ChunkwiseQwenPrefillTokenBoundary) {
                         /*omit_final_state=*/false, /*webgpu_config=*/nullptr,
                         /*test_max_storage_buffer_binding_size=*/0, /*packed_qkv=*/false,
                         /*expect_chunkwise_on_apple=*/tokens >= 32);
+  }
+}
+
+// chunk_size must be positive and fit in int32, as on CPU and CUDA.
+TEST(GatedDeltaNetWebGpuTest, RejectsInvalidChunkSize) {
+  if (NeedSkipGatedDeltaNetWebGpuTest()) {
+    GTEST_SKIP() << "WebGPU execution provider is not available";
+  }
+  const Geometry g{2, 1, 1, 1, 4, 4};
+  const int packed_size = 2 * g.hq * g.dk + g.hv * g.dv;
+  for (int64_t chunk_size : {int64_t{0}, int64_t{-1}, int64_t{std::numeric_limits<int32_t>::max()} + 1}) {
+    SCOPED_TRACE(chunk_size);
+    OpTester test("GatedDeltaNet", 1, onnxruntime::kMSDomain);
+    Options o;
+    o.update_rule = "linear";
+    AddCommonAttrs(test, o);
+    test.AddAttribute("chunk_size", chunk_size);
+    test.AddInput<float>("query", {g.total_tokens, packed_size},
+                         std::vector<float>(static_cast<size_t>(g.total_tokens) * packed_size, 0.0f));
+    test.AddOptionalInputEdge<float>();
+    test.AddOptionalInputEdge<float>();
+    test.AddOptionalInputEdge<int32_t>();
+    test.AddOptionalInputEdge<float>();
+    test.AddOptionalInputEdge<float>();
+    test.AddInput<float>("initial_state", {g.batch, g.hv, g.dv, g.dk},
+                         std::vector<float>(static_cast<size_t>(g.batch) * g.hv * g.dv * g.dk, 0.0f));
+    test.AddOutput<float>("output", {g.total_tokens, g.hv, g.dv},
+                          std::vector<float>(static_cast<size_t>(g.total_tokens) * g.hv * g.dv, 0.0f));
+    std::vector<std::unique_ptr<IExecutionProvider>> eps;
+    eps.push_back(DefaultWebGpuExecutionProvider());
+    test.Run(OpTester::ExpectResult::kExpectFailure, "chunk_size must be positive", {}, nullptr, &eps);
   }
 }
 
