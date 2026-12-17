@@ -8,6 +8,7 @@ if (typeof window !== 'undefined') {
   if (!BUILD_DEFS.DISABLE_JSEP) {
     require('./backends/webgpu/test-group-query-attention');
   }
+  require('./backends/webgpu/test-graph-capture-io-binding');
   require('./backends/webgpu/test-view-op-registrations');
   require('./backends/webnn/test-webnn-session');
   require('./backends/webgl/test-glsl-function-inliner');
