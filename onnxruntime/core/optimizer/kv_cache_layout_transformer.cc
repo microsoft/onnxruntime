@@ -1095,11 +1095,11 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
         host_shape.mutable_dim(0)->set_dim_param("num_host_blocks");
       }
       const auto tp = MakeTensorTypeProto(GetElementType(dev_arg), host_shape);
-      // Keep a host input the node already has (an earlier rewrite or the model author wired it).
-      const std::string preferred =
-          HasInput(node, host_idx) ? node.InputDefs()[host_idx]->Name() : dev_arg->Name() + "_host";
-      NodeArg& host_arg = derived_arg(node, host_idx, /*is_output=*/false, "host:" + dev_arg->Name(), preferred, tp,
-                                      &host_changed);
+      // Different nodes can use distinct host pools with the same device cache.
+      NodeArg& host_arg = HasInput(node, host_idx)
+                              ? ensure_arg(node.InputDefs()[host_idx]->Name(), tp, &host_changed)
+                              : derived_arg(node, host_idx, /*is_output=*/false, "host:" + dev_arg->Name(),
+                                            dev_arg->Name() + "_host", tp, &host_changed);
       add_graph_input(host_arg);
       set_input(node, host_idx, host_arg);
     };
@@ -1233,11 +1233,18 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
           if (arg != nullptr && arg->Exists()) produced.insert(arg->Name());
         }
       }
+      const auto is_passthrough_output = [&](const NodeArg* arg) {
+        return arg != nullptr && (known_inputs.count(arg->Name()) > 0 || graph.IsInitializedTensor(arg->Name()));
+      };
+      for (const auto* arg : new_graph_outputs) {
+        if (is_passthrough_output(arg)) consumed.insert(arg->Name());
+      }
       auto unused_input = [&](const NodeArg* arg) {
         return arg != nullptr && detached.count(arg->Name()) > 0 && consumed.count(arg->Name()) == 0;
       };
       auto unused_output = [&](const NodeArg* arg) {
-        return arg != nullptr && detached.count(arg->Name()) > 0 && produced.count(arg->Name()) == 0;
+        return arg != nullptr && detached.count(arg->Name()) > 0 && produced.count(arg->Name()) == 0 &&
+               !is_passthrough_output(arg);
       };
       new_graph_inputs.erase(std::remove_if(new_graph_inputs.begin(), new_graph_inputs.end(), unused_input),
                              new_graph_inputs.end());

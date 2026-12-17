@@ -1150,6 +1150,37 @@ TEST(KvCacheLayoutTransformerTest, Fp8TensorPreservesGraphInputScales) {
             ONNX_NAMESPACE::TensorProto_DataType_FLOAT8E4M3FN);
 }
 
+TEST(KvCacheLayoutTransformerTest, NativeRewritePreservesPassthroughScaleOutputs) {
+  auto model = BuildPagedAttentionTestModel(ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16, 8, 2, 128);
+  Graph& graph = model->MainGraph();
+  bool modified = false;
+  ASSERT_STATUS_OK(ApplyKvLayout(graph, {{kOrtSessionOptionsKvCachePreset, "fp8_tensor"}}, modified));
+  const Node* attention = FindOp(graph, "PagedAttention");
+  ASSERT_NE(attention, nullptr);
+  const auto* key_scale = attention->InputDefs()[14];
+  const auto* value_scale = attention->InputDefs()[15];
+  ASSERT_TRUE(graph.IsInitializedTensor(key_scale->Name()));
+  ASSERT_TRUE(graph.IsInitializedTensor(value_scale->Name()));
+
+  graph.RemoveInitializedTensor(key_scale->Name());
+  auto inputs = graph.GetInputsIncludingInitializers();
+  inputs.push_back(key_scale);
+  graph.SetInputs(inputs);
+  auto outputs = graph.GetOutputs();
+  outputs.insert(outputs.end(), {key_scale, value_scale});
+  graph.SetOutputs(outputs);
+  graph.SetGraphResolveNeeded();
+  ASSERT_STATUS_OK(graph.Resolve());
+
+  ASSERT_STATUS_OK(ApplyKvLayout(graph, {{kOrtSessionOptionsKvCachePreset, "fp16"}}, modified));
+  ASSERT_TRUE(modified);
+  EXPECT_FALSE(attention->InputDefs()[14]->Exists());
+  EXPECT_FALSE(attention->InputDefs()[15]->Exists());
+  EXPECT_EQ(graph.GetOutputs(), outputs);
+  EXPECT_NE(std::find(graph.GetInputs().begin(), graph.GetInputs().end(), key_scale), graph.GetInputs().end());
+  EXPECT_TRUE(graph.IsInitializedTensor(value_scale->Name()));
+}
+
 // A value that merely shares the "<cache>_side" name is never reused (and retyped) as the side plane.
 TEST(KvCacheLayoutTransformerTest, SidePlaneNameDoesNotReuseUnrelatedValue) {
   auto model = BuildPagedAttentionTestModel(ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16, 8, 2, 128);
@@ -1257,6 +1288,34 @@ TEST(KvCacheLayoutTransformerTest, SharedHostCacheRewriteNeedsCompatibleConsumer
     EXPECT_TRUE(modified);
     EXPECT_EQ(shared_host->TypeAsProto()->tensor_type().elem_type(), side_plane ? kDataTypeFloat16 : kDataTypeInt8);
   }
+}
+
+TEST(KvCacheLayoutTransformerTest, SharedDeviceCachePreservesDistinctHostBindings) {
+  auto model = BuildMultiLayerPagedAttentionModel(2, /*shared_block_table=*/false);
+  auto& graph = model->MainGraph();
+  bool modified = false;
+  ASSERT_STATUS_OK(ApplyKvLayout(graph,
+                                 {{kOrtSessionOptionsKvCacheStreamedInputs,
+                                   "past_key_values.0.key,past_key_values.1.key"},
+                                  {kOrtSessionOptionsKvCachePreset, "int8_token_head"}},
+                                 modified));
+  Node* second = nullptr;
+  for (auto& node : graph.Nodes()) {
+    if (node.Name() == "attn_1") second = &node;
+  }
+  ASSERT_NE(second, nullptr);
+  second->MutableInputDefs()[3] = graph.GetNodeArg("past_key_values.0.key");
+  second->MutableInputDefs()[14] = graph.GetNodeArg("past_key_values.0.key_side");
+  const auto* host = second->InputDefs()[24];
+  const auto* host_side = second->InputDefs()[26];
+  graph.SetGraphResolveNeeded();
+  ASSERT_STATUS_OK(graph.Resolve());
+
+  ASSERT_STATUS_OK(ApplyKvLayout(graph, {{kOrtSessionOptionsKvCachePreset, "int8_g64"}}, modified));
+  ASSERT_TRUE(modified);
+  EXPECT_EQ(second->InputDefs()[24], host);
+  EXPECT_EQ(second->InputDefs()[26], host_side);
+  EXPECT_EQ(host_side->TypeAsProto()->tensor_type().elem_type(), kDataTypeFloat16);
 }
 
 // Retyping a cache input changes it for every consumer, so a rewrite is dropped when another consumer of the same cache

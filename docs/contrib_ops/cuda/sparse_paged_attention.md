@@ -18,6 +18,10 @@ unmapped selected positions are ignored.
 `selected_counts` has shape `[token_count]`. Indices are request-local and unused
 entries are `-1`.
 
+An explicit `slot_mapping` controls the append destination, not candidate
+visibility. A current token whose logical block is unmapped stays masked even
+when its K/V is written to a device slot.
+
 The contiguous auxiliary cache has shape
 `[batch_size, auxiliary_capacity, kv_heads_or_one, head_dim]`, with
 `auxiliary_lengths[batch_size]` defining request boundaries. When

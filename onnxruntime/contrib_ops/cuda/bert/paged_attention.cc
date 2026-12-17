@@ -2078,10 +2078,12 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
   auto check_scale = [&](const Tensor* scale, const KvFormatSideRuntime& rt, const char* scale_name,
                          const char* quant_name) -> Status {
     if (rt.side_extent > 0) {
-      ORT_RETURN_IF_NOT(scale != nullptr && scale->GetElementType() == rt.side_elem_type &&
-                            scale->Shape().NumDimensions() >= 3 && scale->Shape()[0] == num_device_blocks &&
-                            scale->Shape().Size() == static_cast<int64_t>(num_device_blocks) * block_size *
-                                                         kv_num_heads_ * rt.side_extent,
+      ORT_RETURN_IF_NOT(scale != nullptr && scale->GetElementType() == rt.side_elem_type,
+                        "PagedAttention: ", scale_name, " does not match the cache format's side-plane type.");
+      const auto& dims = scale->Shape().GetDims();
+      const size_t rank = dims.size();
+      ORT_RETURN_IF_NOT(((rank == 3 && rt.side_extent == 1) || (rank == 4 && dims[3] == rt.side_extent)) &&
+                            dims[0] == num_device_blocks && dims[1] == block_size && dims[2] == kv_num_heads_,
                         "PagedAttention: ", scale_name, " does not match the cache format's side-plane layout.");
       return Status::OK();
     }

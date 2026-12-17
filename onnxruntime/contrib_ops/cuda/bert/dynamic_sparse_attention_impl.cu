@@ -12,6 +12,7 @@
 #include <cfloat>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <type_traits>
 
 #include "contrib_ops/cuda/bert/dynamic_sparse_attention_dynamic_kv.cuh"
@@ -3196,14 +3197,20 @@ Status LaunchDynamicSparseAttention(
 
     if constexpr (std::is_same_v<T, __nv_bfloat16>) {
       if (tc_eligible) {
-        auto launch_tc = [&](auto mode_tag) -> Status {
+        auto try_launch_tc = [&](auto mode_tag) -> std::optional<Status> {
           constexpr DsaDynamicKvMode kM = decltype(mode_tag)::value;
           const bool use_split_k =
               parameters.sequence_length <= 8 && data.attention_workspace != nullptr &&
               IsAligned(data.attention_workspace, 16);
+          const auto tc_kernel = use_split_k
+                                     ? dsa_dynamic_kv::DynamicSparseAttentionDynamicKvTcKernel<kM, true>
+                                     : dsa_dynamic_kv::DynamicSparseAttentionDynamicKvTcKernel<kM, false>;
+          cudaFuncAttributes attributes{};
+          CUDA_RETURN_IF_ERROR(cudaFuncGetAttributes(&attributes, tc_kernel));
+          if (attributes.ptxVersion < 80) return std::nullopt;
+
           if (use_split_k) {
             constexpr size_t kSmem = dsa_dynamic_kv::DynamicKvTcSharedBytes<kM, true>();
-            auto tc_kernel = dsa_dynamic_kv::DynamicSparseAttentionDynamicKvTcKernel<kM, true>;
             CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(
                 tc_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmem)));
             int blocks_per_sm = 0;
@@ -3269,7 +3276,6 @@ Status LaunchDynamicSparseAttention(
             return CUDA_CALL(cudaGetLastError());
           } else {
             constexpr size_t kSmem = dsa_dynamic_kv::DynamicKvTcSharedBytes<kM, false>();
-            auto tc_kernel = dsa_dynamic_kv::DynamicSparseAttentionDynamicKvTcKernel<kM, false>;
             CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(
                 tc_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmem)));
             const dim3 grid(static_cast<unsigned int>(total_rows),
@@ -3285,15 +3291,14 @@ Status LaunchDynamicSparseAttention(
             return CUDA_CALL(cudaGetLastError());
           }
         };
-        if (data.dynamic_kv_mode == DsaDynamicKvMode::kK8V4) {
-          return launch_tc(std::integral_constant<DsaDynamicKvMode, DsaDynamicKvMode::kK8V4>{});
-        } else {
-          return launch_tc(std::integral_constant<DsaDynamicKvMode, DsaDynamicKvMode::kNvfp4G16>{});
-        }
+        auto status = data.dynamic_kv_mode == DsaDynamicKvMode::kK8V4
+                          ? try_launch_tc(std::integral_constant<DsaDynamicKvMode, DsaDynamicKvMode::kK8V4>{})
+                          : try_launch_tc(std::integral_constant<DsaDynamicKvMode, DsaDynamicKvMode::kNvfp4G16>{});
+        if (status.has_value()) return std::move(*status);
       }
     }
 
-    // Reference FP32 fallback (for float/fp16 activations, non-256 head_dim, head_sink, or ORT_DSA_DYNAMIC_KV_REF=1).
+    // Reference FP32 fallback when the tensor-core path is ineligible or was compiled below SM80.
     constexpr int kRefWarps = 4;
     const int ref_blocks = static_cast<int>((query_blocks + kRefWarps - 1) / kRefWarps);
     auto launch_ref = [&](auto mode_tag, auto hd_tag) {

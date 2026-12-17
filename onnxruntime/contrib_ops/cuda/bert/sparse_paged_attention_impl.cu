@@ -199,16 +199,14 @@ __global__ void SparsePagedAttentionSplitKernel(
                                            ? block_table[static_cast<int64_t>(batch_id) * max_num_blocks_per_seq +
                                                          logical_block]
                                            : -1;
-            const int64_t cache_capacity = static_cast<int64_t>(num_blocks) * block_size;
-            const int64_t mapped_slot = physical_block >= 0
-                                            ? static_cast<int64_t>(physical_block) * block_size +
-                                                  logical_position % block_size
-                                            : -1;
-            const int64_t slot = slot_mapping == nullptr ? mapped_slot : slot_mapping[current_token];
-            if (slot >= 0) {
-              // The append kernels write only device slots, so an explicit slot is valid whenever it is in
-              // device capacity, even if this token's logical block is currently on the host tier.
-              if (slot < cache_capacity) {
+            if (physical_block >= 0 && physical_block < total_blocks) {
+              const int64_t mapped_slot =
+                  static_cast<int64_t>(physical_block) * block_size + logical_position % block_size;
+              const int64_t slot = slot_mapping == nullptr ? mapped_slot : slot_mapping[current_token];
+              if (slot < 0) {
+                // A suppressed write can denote a prefix-cache hit in either tier.
+                candidate_ref = mapped_slot;
+              } else if (slot < static_cast<int64_t>(num_blocks) * block_size) {
                 if constexpr (std::is_same<TCACHE, int8_t>::value) {
                   // Read back the quantized row so current and past tokens have identical semantics.
                   candidate_ref = slot;
@@ -216,10 +214,6 @@ __global__ void SparsePagedAttentionSplitKernel(
                   candidate_ref = kSparsePagedAttentionDirectCandidate + current_token;
                 }
               }
-            } else if (physical_block >= 0 && physical_block < total_blocks) {
-              // A suppressed write can denote a prefix-cache hit; read its logical cache row from whichever tier
-              // holds the mapped block (the write target and the read page are resolved independently).
-              candidate_ref = mapped_slot;
             }
           } else {
             const int logical_block = logical_position / block_size;
