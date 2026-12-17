@@ -263,9 +263,9 @@ class QDQConv(QDQOperatorBase):
             node.input[1], default_axis=default_axis
         )
         if is_weight_per_channel:
-            self.quantizer.quantize_weight_tensor_per_channel(node.input[1], weight_axis, node.name)
+            self.quantizer.quantize_weight_tensor_per_channel(node.input[1], weight_axis, node)
         else:
             self.quantizer.quantize_weight_tensor(node.input[1])
 
         if len(node.input) == 3:
-            self.quantizer.quantize_bias_tensor(node.name, node.input[2], node.input[0], node.input[1])
+            self.quantizer.quantize_bias_tensor(node, node.input[2], node.input[0], node.input[1])

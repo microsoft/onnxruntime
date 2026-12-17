@@ -32,7 +32,7 @@ class QDQNormalization(QDQOperatorBase):
 
         # Bias
         if len(node.input) > 2 and node.input[2]:
-            self.quantizer.quantize_bias_tensor(node.name, node.input[2], node.input[0], node.input[1])
+            self.quantizer.quantize_bias_tensor(node, node.input[2], node.input[0], node.input[1])
 
         # Output
         if not self.disable_qdq_for_node_output:

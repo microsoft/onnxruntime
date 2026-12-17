@@ -345,13 +345,13 @@ class QDQQuantizer(BaseQuantizer):
         """
         return self.__quantize_tensor(tensor_name, None, QDQQuantTensorType.WEIGHT)
 
-    def quantize_weight_tensor_per_channel(self, tensor_name, axis, node_name=None):
+    def quantize_weight_tensor_per_channel(self, tensor_name, axis, node=None):
         weight = find_by_name(tensor_name, self.model.initializer())
         if weight:
             if weight.data_type in (onnx_proto.TensorProto.FLOAT, onnx_proto.TensorProto.FLOAT16):
                 existing_info = self.tensors_to_quantize.get(tensor_name)
                 if (
-                    node_name is not None
+                    node is not None
                     and existing_info is not None
                     and existing_info.axis is not None
                     and existing_info.axis != axis
@@ -362,10 +362,12 @@ class QDQQuantizer(BaseQuantizer):
                     # the copy along this node's axis. This mirrors how
                     # quantize_bias_tensor handles biases shared by multiple nodes.
                     new_weight = self._dup_initializer(weight)
-                    self.model.replace_input_of_nodes(tensor_name, new_weight.name, {node_name})
+                    # Retarget only this node object: matching by name would also
+                    # rewire other unnamed consumers (node.name == "").
+                    self.model.replace_node_input(node, tensor_name, new_weight.name)
                     logging.info(
                         f"Duplicated shared weight '{tensor_name}' as '{new_weight.name}' for node "
-                        f"'{node_name}': per-channel axis {axis} conflicts with the previously "
+                        f"'{node.name}': per-channel axis {axis} conflicts with the previously "
                         f"registered axis {existing_info.axis}."
                     )
                     tensor_name = new_weight.name
@@ -387,14 +389,14 @@ class QDQQuantizer(BaseQuantizer):
         self.model.add_initializer(new_initializer)
         return new_initializer
 
-    def quantize_bias_tensor(self, node_name, bias_name, input_name, weight_name, beta=1.0):
+    def quantize_bias_tensor(self, node, bias_name, input_name, weight_name, beta=1.0):
         """
         Adds a bias tensor to the list of bias tensors to quantize. Called by op quantizers that
         want to quantize a bias with bias_zero_point = 0 and bias_scale = input_scale * weight_scale * beta.
         TODO: Explain the reasoning for using this formula.
 
         Args:
-            node_name: name of the node that consumes the bias, input, and weight tensors.
+            node: node that consumes the bias, input, and weight tensors.
             bias_name: name of the bias tensor to quantize.
             input_name: name of the input tensor whose scale is used to compute the bias's scale.
             weight_name: name of the weight tensor whose scale is used to compute the bias's scale.
@@ -429,12 +431,13 @@ class QDQQuantizer(BaseQuantizer):
             new_bias_initializer = self._dup_initializer(bias_initializer)
             actual_bias_name = new_bias_initializer.name
 
-            # Replace this node's bias input
-            self.model.replace_input_of_nodes(bias_name, actual_bias_name, {node_name})
+            # Replace only this node's bias input. Matching by name would also
+            # rewire other unnamed consumers (node.name == "").
+            self.model.replace_node_input(node, bias_name, actual_bias_name)
             logging.info(f"Created a copy of bias input '{bias_name}' called '{actual_bias_name}'")
 
         # Add this to our list of biases to quantize.
-        self.bias_to_quantize[actual_bias_name] = QDQBiasQuantInfo(node_name, input_name, weight_name, beta)
+        self.bias_to_quantize[actual_bias_name] = QDQBiasQuantInfo(node.name, input_name, weight_name, beta)
 
     def _adjust_weight_scale_for_int32_bias(
         self,

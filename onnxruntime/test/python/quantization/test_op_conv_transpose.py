@@ -319,6 +319,92 @@ class TestOpConvTranspose(unittest.TestCase):
             for result, expect in zip(results, expected, strict=True):
                 np.testing.assert_allclose(result, expect, rtol=0.05, atol=0.05)
 
+    def test_quantize_shared_weight_conflicting_axes_unnamed_nodes(self):
+        # Same shared-weight model as above, but both consumers are unnamed.
+        # Duplicating the weight for the second consumer must retarget only
+        # that node: matching consumers by name ({""}) rewires both of them
+        # to the duplicate, so one consumer ends up quantized along the
+        # other consumer's axis. Check both consumer orders: whichever node
+        # registers second, the group=1 node must keep axis 1 and the
+        # depthwise group=4 node must keep axis 0.
+        weights = np.array([[[[0.5]]], [[[-1.0]]], [[[2.0]]], [[[0.25]]]], dtype=np.float32)
+        bias_group1 = np.array([0.1], dtype=np.float32)
+        bias_depthwise = np.array([0.1, -0.2, 0.3, -0.4], dtype=np.float32)
+        inputs = {
+            "input1": (np.arange(16, dtype=np.float32).reshape(1, 4, 2, 2) - 8) / 16,
+            "input2": (np.arange(16, dtype=np.float32).reshape(1, 4, 2, 2)[::-1] - 8) / 16,
+        }
+        for order in [(1, 4), (4, 1)]:
+            with self.subTest(order=order), tempfile.TemporaryDirectory() as directory:
+                nodes = {
+                    1: helper.make_node(
+                        "ConvTranspose",
+                        ["input1", "weight", "bias_group1"],
+                        ["output1"],
+                        group=1,
+                        kernel_shape=[1, 1],
+                    ),
+                    4: helper.make_node(
+                        "ConvTranspose",
+                        ["input2", "weight", "bias_depthwise"],
+                        ["output2"],
+                        group=4,
+                        kernel_shape=[1, 1],
+                    ),
+                }
+                model = helper.make_model(
+                    helper.make_graph(
+                        [nodes[group] for group in order],
+                        "unnamed_shared_weight_conv_transpose",
+                        [
+                            helper.make_tensor_value_info("input1", TensorProto.FLOAT, [1, 4, 2, 2]),
+                            helper.make_tensor_value_info("input2", TensorProto.FLOAT, [1, 4, 2, 2]),
+                        ],
+                        [
+                            helper.make_tensor_value_info("output1", TensorProto.FLOAT, [1, 1, 2, 2]),
+                            helper.make_tensor_value_info("output2", TensorProto.FLOAT, [1, 4, 2, 2]),
+                        ],
+                        [
+                            onnx.numpy_helper.from_array(weights, "weight"),
+                            onnx.numpy_helper.from_array(bias_group1, "bias_group1"),
+                            onnx.numpy_helper.from_array(bias_depthwise, "bias_depthwise"),
+                        ],
+                    ),
+                    opset_imports=[helper.make_opsetid("", 19)],
+                    ir_version=9,
+                )
+                output_path = Path(directory) / "quantized.onnx"
+                quantize_static(
+                    model,
+                    output_path,
+                    TestDataFeeds([inputs]),
+                    quant_format=QuantFormat.QDQ,
+                    activation_type=QuantType.QUInt8,
+                    weight_type=QuantType.QInt8,
+                    per_channel=True,
+                )
+                quantized = onnx.load(output_path)
+                onnx.checker.check_model(quantized)
+
+                dq_axis_by_output = {
+                    node.output[0]: next((attr.i for attr in node.attribute if attr.name == "axis"), None)
+                    for node in quantized.graph.node
+                    if node.op_type == "DequantizeLinear"
+                }
+                axis_by_group = {
+                    next(attr.i for attr in node.attribute if attr.name == "group"): dq_axis_by_output[node.input[1]]
+                    for node in quantized.graph.node
+                    if node.op_type == "ConvTranspose"
+                }
+                self.assertEqual(axis_by_group, {1: 1, 4: 0})
+
+                results = InferenceSession(str(output_path), providers=["CPUExecutionProvider"]).run(None, inputs)
+                expected = InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"]).run(
+                    None, inputs
+                )
+                for result, expect in zip(results, expected, strict=True):
+                    np.testing.assert_allclose(result, expect, rtol=0.05, atol=0.05)
+
 
 if __name__ == "__main__":
     unittest.main()
