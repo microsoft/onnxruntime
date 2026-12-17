@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <type_traits>
 #include <vector>
 
@@ -35,9 +36,9 @@ void RunHardSwishTest() {
   } else {
     test.AddInput<T>("X", kDims, FloatsToMLFloat16s(input_values));
     test.AddOutput<T>("Y", kDims, FloatsToMLFloat16s(expected_values));
-    test.SetOutputAbsErr("Y", 0.01f);
-    test.SetOutputRelErr("Y", 0.01f);
   }
+  test.SetOutputAbsErr("Y", 0.0f);
+  test.SetOutputRelErr("Y", std::is_same_v<T, float> ? 2 * std::numeric_limits<float>::epsilon() : 2.0f / 1024.0f);
 
   test.ConfigEp(std::move(webgpu_ep)).RunWithConfig();
 }

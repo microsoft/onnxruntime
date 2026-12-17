@@ -37,6 +37,39 @@ constexpr size_t kPBytes = kMaxGroup * kPStride * sizeof(__nv_bfloat16);
 // sQ is only used to load qf[][] into registers before the tile loop and aliases sK thereafter.
 constexpr size_t kSharedBytes = 2 * kKBytes + kSBytes + kPBytes + 2 * kMaxGroup * sizeof(float);
 
+// Split plan of the split-K decode kernels for a grid of at most kMaxPlanRows query rows: splits[a] is the number of
+// splits per (row, KV head) when the first a rows are active (DynamicSparseAttentionData::active_rows). The kernels map
+// their linear CTA index over the active rows only, so a window with fewer active rows gets more, shorter splits from
+// the same captured grid; the merge kernel reads the same entry.
+constexpr int kMaxPlanRows = 8;
+constexpr int kMaxPlanSplits = 64;
+struct DecodeSplitPlan {
+  int enabled = 0;
+  int splits[kMaxPlanRows + 1] = {};
+};
+
+__device__ __forceinline__ int ActiveRows(const int64_t* active_rows, int rows) {
+  if (active_rows == nullptr) return rows;
+  const int64_t active = *active_rows;
+  return active > 0 && active < rows ? static_cast<int>(active) : rows;
+}
+
+__device__ __forceinline__ float SigmoidGate(float g) {
+  return 1.0f / (1.0f + expf(-g));
+}
+
+struct InlineQPrepParams {
+  const void* q_norm_weight = nullptr;
+  const void* cos_cache = nullptr;
+  const void* sin_cache = nullptr;
+  const int64_t* position_ids = nullptr;
+  int rotary_dim = 0;
+  int rotary_max_position = 0;
+  float qk_norm_epsilon = 1e-6f;
+  bool norm_fp32 = false;
+  bool rotary_fp32 = false;
+};
+
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ uint32_t SmemAddr(const void* p) {
   return static_cast<uint32_t>(__cvta_generic_to_shared(p));
@@ -140,7 +173,8 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionPrefillKern
     int max_selected,
     float scale,
     const float* __restrict__ key_scale = nullptr,
-    const float* __restrict__ value_scale = nullptr) {
+    const float* __restrict__ value_scale = nullptr,
+    const __nv_bfloat16* __restrict__ output_gate = nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   using MmaT = std::conditional_t<kFp16Cache, __half, __nv_bfloat16>;
   extern __shared__ __align__(16) unsigned char smem_raw[];
@@ -394,15 +428,30 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionPrefillKern
   for (int n = 0; n < 8; ++n) {
     const int dim = warp * 64 + n * 8 + (lane & 3) * 2;
     if (r0 < group) {
-      __nv_bfloat16* dst = output + (static_cast<int64_t>(row) * num_heads + kv_head * group + r0) * kHeadDim + dim;
-      *reinterpret_cast<__nv_bfloat162*>(dst) = __floats2bfloat162_rn(acc_o[n][0] * inv0, acc_o[n][1] * inv0);
+      const int64_t out_off = (static_cast<int64_t>(row) * num_heads + kv_head * group + r0) * kHeadDim + dim;
+      float v0 = acc_o[n][0] * inv0;
+      float v1 = acc_o[n][1] * inv0;
+      if (output_gate != nullptr) {
+        const float2 g = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(output_gate + out_off));
+        v0 *= SigmoidGate(g.x);
+        v1 *= SigmoidGate(g.y);
+      }
+      *reinterpret_cast<__nv_bfloat162*>(output + out_off) = __floats2bfloat162_rn(v0, v1);
     }
     if (r0 + 8 < group) {
-      __nv_bfloat16* dst = output + (static_cast<int64_t>(row) * num_heads + kv_head * group + r0 + 8) * kHeadDim + dim;
-      *reinterpret_cast<__nv_bfloat162*>(dst) = __floats2bfloat162_rn(acc_o[n][2] * inv1, acc_o[n][3] * inv1);
+      const int64_t out_off = (static_cast<int64_t>(row) * num_heads + kv_head * group + r0 + 8) * kHeadDim + dim;
+      float v0 = acc_o[n][2] * inv1;
+      float v1 = acc_o[n][3] * inv1;
+      if (output_gate != nullptr) {
+        const float2 g = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(output_gate + out_off));
+        v0 *= SigmoidGate(g.x);
+        v1 *= SigmoidGate(g.y);
+      }
+      *reinterpret_cast<__nv_bfloat162*>(output + out_off) = __floats2bfloat162_rn(v0, v1);
     }
   }
 #else
+  (void)output_gate;
   (void)query;
   (void)key;
   (void)value;
@@ -457,7 +506,14 @@ __global__ void __launch_bounds__(kThreads, 2) DynamicSparseAttentionFp16TcKerne
     int kv_num_heads,
     int capacity,
     int max_selected,
-    float scale) {
+    float scale,
+    const int64_t* __restrict__ active_rows = nullptr,
+    DecodeSplitPlan plan = {},
+    const int32_t* __restrict__ page_table = nullptr,
+    int kv_stride_capacity = 0,
+    const __half* __restrict__ fallback_key = nullptr,
+    const __half* __restrict__ fallback_value = nullptr,
+    const __nv_bfloat16* __restrict__ output_gate = nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   static_assert(kCandTile == 32 || kCandTile == 64, "kCandTile must be 32 or 64");
   constexpr int kCandPStride = kCandTile + 8;
@@ -479,7 +535,19 @@ __global__ void __launch_bounds__(kThreads, 2) DynamicSparseAttentionFp16TcKerne
   const int warp = tid >> 5;
   const int r0 = lane >> 2;
   const int t = lane & 3;
-  const int row = blockIdx.x;
+  int row = blockIdx.x;
+  int split = static_cast<int>(blockIdx.z);
+  if constexpr (kSplitK) {
+    if (plan.enabled) {
+      // Spread the grid's CTAs of this KV head over the active rows: plan.splits[active] splits per row.
+      const int active = ActiveRows(active_rows, static_cast<int>(gridDim.x));
+      split_count = plan.splits[active];
+      const int linear = static_cast<int>(blockIdx.x * gridDim.z + blockIdx.z);
+      row = linear / split_count;
+      split = linear - row * split_count;
+      if (row >= active) return;
+    }
+  }
   const int kv_head = blockIdx.y;
   const int batch = row / sequence_length;
   const int s = row - batch * sequence_length;
@@ -491,14 +559,17 @@ __global__ void __launch_bounds__(kThreads, 2) DynamicSparseAttentionFp16TcKerne
   const int total = valid_length ? static_cast<int>(total_length) : 0;
   const int count = valid_length ? max(0, min(selected_counts[row], max_selected)) : 0;
   const int32_t* row_indices = selected_indices + static_cast<int64_t>(row) * max_selected;
-  const int64_t kv_head_offset = (static_cast<int64_t>(batch) * kv_num_heads + kv_head) * capacity * kHeadDim;
+  const int stride_cap = kv_stride_capacity > 0 ? kv_stride_capacity : capacity;
+  const int64_t kv_head_offset = (static_cast<int64_t>(batch) * kv_num_heads + kv_head) * stride_cap * kHeadDim;
   const __half* key_base = key + kv_head_offset;
   const __half* value_base = value + kv_head_offset;
+  const int64_t fallback_kv_head_offset = (static_cast<int64_t>(batch) * kv_num_heads + kv_head) * capacity * kHeadDim;
+  const __half* fallback_key_base = fallback_key != nullptr ? fallback_key + fallback_kv_head_offset : nullptr;
+  const __half* fallback_value_base = fallback_value != nullptr ? fallback_value + fallback_kv_head_offset : nullptr;
 
   int tile_begin = 0;
   int tiles = (count + kCandTile - 1) / kCandTile;
   if constexpr (kSplitK) {
-    const int split = static_cast<int>(blockIdx.z);
     const int tiles_per_split = (tiles + split_count - 1) / split_count;
     const int first = min(tiles, split * tiles_per_split);
     tiles = min(tiles, first + tiles_per_split) - first;
@@ -533,8 +604,13 @@ __global__ void __launch_bounds__(kThreads, 2) DynamicSparseAttentionFp16TcKerne
   }
   __syncthreads();
 
+  // Encodings in sIdx: >= 0 physical hot-cache row; -1 invalid/masked; <= -2 overflow fallback row (-2 - raw).
   auto resolve_index = [&](int raw) -> int {
-    return (raw >= 0 && raw < total && raw <= query_position && raw < capacity) ? raw : -1;
+    if (raw < 0 || raw >= total || raw > query_position || raw >= capacity) return -1;
+    if (page_table == nullptr) return raw;
+    const int sl = page_table[raw >> 2];
+    if (sl >= 0) return (sl << 2) | (raw & 3);
+    return fallback_key_base != nullptr ? (-2 - raw) : -1;
   };
 
   const int first_candidate = tile_begin * kCandTile;
@@ -549,20 +625,23 @@ __global__ void __launch_bounds__(kThreads, 2) DynamicSparseAttentionFp16TcKerne
   const uint32_t k_smem_base = SmemAddr(sK);
   const uint32_t v_smem_base = SmemAddr(sV);
 
-  auto issue_tile_half = [&](uint32_t smem_base, const __half* base, int idx_buf) {
+  auto issue_tile_half = [&](uint32_t smem_base, const __half* base, const __half* fb_base, int idx_buf) {
 #pragma unroll
     for (int it = 0; it < kCandTile / 4; ++it) {
       const int cand = it * 4 + warp;
       const int index = sIdx[idx_buf * kCandTile + cand];
-      const bool valid = index >= 0;
-      const int64_t source = static_cast<int64_t>(valid ? index : 0) * kHeadDim + lane * 8;
+      const bool is_fb = index <= -2;
+      const bool valid = index >= 0 || is_fb;
+      const int row_idx = is_fb ? (-2 - index) : (index >= 0 ? index : 0);
+      const __half* src_base = is_fb ? fb_base : base;
+      const int64_t source = static_cast<int64_t>(row_idx) * kHeadDim + lane * 8;
       const uint32_t offset = static_cast<uint32_t>(cand * kRowStride + lane * 8) * sizeof(__half);
-      CpAsync16Fp16Zfill(smem_base + offset, base + source, valid);
+      CpAsync16Fp16Zfill(smem_base + offset, src_base + source, valid);
     }
   };
 
   if (tiles > 0) {
-    issue_tile_half(k_smem_base, key_base, 0);
+    issue_tile_half(k_smem_base, key_base, fallback_key_base, 0);
   }
   CpAsyncCommit();
 
@@ -583,7 +662,7 @@ __global__ void __launch_bounds__(kThreads, 2) DynamicSparseAttentionFp16TcKerne
     CpAsyncWait<0>();
     __syncthreads();
 
-    issue_tile_half(v_smem_base, value_base, idx_cur);
+    issue_tile_half(v_smem_base, value_base, fallback_value_base, idx_cur);
     CpAsyncCommit();
 
     int raw_next2 = -1;
@@ -604,8 +683,8 @@ __global__ void __launch_bounds__(kThreads, 2) DynamicSparseAttentionFp16TcKerne
 
       const int cbase = warp * 8 + 2 * t;
       const int2 ia = *reinterpret_cast<const int2*>(sIdx + idx_cur * kCandTile + cbase);
-      const bool va0 = ia.x >= 0;
-      const bool va1 = ia.y >= 0;
+      const bool va0 = ia.x != -1;
+      const bool va1 = ia.y != -1;
       const float s00 = va0 ? acc_s[0] * scale : -FLT_MAX;
       const float s01 = va1 ? acc_s[1] * scale : -FLT_MAX;
       const float s10 = va0 ? acc_s[2] * scale : -FLT_MAX;
@@ -659,7 +738,7 @@ __global__ void __launch_bounds__(kThreads, 2) DynamicSparseAttentionFp16TcKerne
       CpAsyncWait<0>();
       __syncthreads();
       if (tile + 1 < tiles) {
-        issue_tile_half(k_smem_base, key_base, idx_next);
+        issue_tile_half(k_smem_base, key_base, fallback_key_base, idx_next);
       }
       CpAsyncCommit();
 
@@ -689,10 +768,10 @@ __global__ void __launch_bounds__(kThreads, 2) DynamicSparseAttentionFp16TcKerne
       const int cbase = warp * 16 + 2 * t;
       const int2 ia = *reinterpret_cast<const int2*>(sIdx + idx_cur * kCandTile + cbase);
       const int2 ib = *reinterpret_cast<const int2*>(sIdx + idx_cur * kCandTile + cbase + 8);
-      const bool va0 = ia.x >= 0;
-      const bool va1 = ia.y >= 0;
-      const bool vb0 = ib.x >= 0;
-      const bool vb1 = ib.y >= 0;
+      const bool va0 = ia.x != -1;
+      const bool va1 = ia.y != -1;
+      const bool vb0 = ib.x != -1;
+      const bool vb1 = ib.y != -1;
       const float s00 = va0 ? acc_s[0][0] * scale : -FLT_MAX;
       const float s01 = va1 ? acc_s[0][1] * scale : -FLT_MAX;
       const float s02 = vb0 ? acc_s[1][0] * scale : -FLT_MAX;
@@ -766,7 +845,7 @@ __global__ void __launch_bounds__(kThreads, 2) DynamicSparseAttentionFp16TcKerne
       CpAsyncWait<0>();
       __syncthreads();
       if (tile + 1 < tiles) {
-        issue_tile_half(k_smem_base, key_base, idx_next);
+        issue_tile_half(k_smem_base, key_base, fallback_key_base, idx_next);
       }
       CpAsyncCommit();
 
@@ -829,7 +908,6 @@ __global__ void __launch_bounds__(kThreads, 2) DynamicSparseAttentionFp16TcKerne
   const float sum1 = (ls1.x + ls1.y) + (ls1.z + ls1.w);
 
   if constexpr (kSplitK) {
-    const int split = static_cast<int>(blockIdx.z);
     const int partial_block0 = (row * num_heads + kv_head * group + r0) * split_count + split;
     const int partial_block1 = partial_block0 + 8 * split_count;
     if (warp == 0 && t == 0) {
@@ -861,16 +939,31 @@ __global__ void __launch_bounds__(kThreads, 2) DynamicSparseAttentionFp16TcKerne
     for (int n = 0; n < 8; ++n) {
       const int dim = warp * 64 + n * 8 + t * 2;
       if (r0 < group) {
-        __nv_bfloat16* dst = output + (static_cast<int64_t>(row) * num_heads + kv_head * group + r0) * kHeadDim + dim;
-        *reinterpret_cast<__nv_bfloat162*>(dst) = __floats2bfloat162_rn(acc_o[n][0] * inv0, acc_o[n][1] * inv0);
+        const int64_t out_off = (static_cast<int64_t>(row) * num_heads + kv_head * group + r0) * kHeadDim + dim;
+        float v0 = acc_o[n][0] * inv0;
+        float v1 = acc_o[n][1] * inv0;
+        if (output_gate != nullptr) {
+          const float2 g = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(output_gate + out_off));
+          v0 *= SigmoidGate(g.x);
+          v1 *= SigmoidGate(g.y);
+        }
+        *reinterpret_cast<__nv_bfloat162*>(output + out_off) = __floats2bfloat162_rn(v0, v1);
       }
       if (r0 + 8 < group) {
-        __nv_bfloat16* dst = output + (static_cast<int64_t>(row) * num_heads + kv_head * group + r0 + 8) * kHeadDim + dim;
-        *reinterpret_cast<__nv_bfloat162*>(dst) = __floats2bfloat162_rn(acc_o[n][2] * inv1, acc_o[n][3] * inv1);
+        const int64_t out_off = (static_cast<int64_t>(row) * num_heads + kv_head * group + r0 + 8) * kHeadDim + dim;
+        float v0 = acc_o[n][2] * inv1;
+        float v1 = acc_o[n][3] * inv1;
+        if (output_gate != nullptr) {
+          const float2 g = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(output_gate + out_off));
+          v0 *= SigmoidGate(g.x);
+          v1 *= SigmoidGate(g.y);
+        }
+        *reinterpret_cast<__nv_bfloat162*>(output + out_off) = __floats2bfloat162_rn(v0, v1);
       }
     }
   }
 #else
+  (void)output_gate;
   (void)query;
   (void)key;
   (void)value;
@@ -888,6 +981,12 @@ __global__ void __launch_bounds__(kThreads, 2) DynamicSparseAttentionFp16TcKerne
   (void)capacity;
   (void)max_selected;
   (void)scale;
+  (void)active_rows;
+  (void)plan;
+  (void)page_table;
+  (void)kv_stride_capacity;
+  (void)fallback_key;
+  (void)fallback_value;
 #endif
 }
 

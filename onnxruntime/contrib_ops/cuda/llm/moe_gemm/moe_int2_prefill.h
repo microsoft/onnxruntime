@@ -39,6 +39,7 @@ struct Int2MoePrefillParams {
   float beta = 0.0f;
   float limit = 0.0f;
   bool swiglu_limit_after_activation = false;
+  bool is_situ = false;
   cudaStream_t stream = nullptr;
 };
 

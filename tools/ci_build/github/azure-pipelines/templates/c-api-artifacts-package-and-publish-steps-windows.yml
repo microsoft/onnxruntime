@@ -223,10 +223,6 @@ steps:
             echo "WebGPU dxcompiler.dll present"
             copy "%RAWBUILD%\dxcompiler.dll" "%ARTIFACT%\lib"
           )
-          if exist "%RAWBUILD%\dxil.dll" (
-            echo "WebGPU dxil.dll present"
-            copy "%RAWBUILD%\dxil.dll" "%ARTIFACT%\lib"
-          )
 
           REM Optional- QNN dependencies (staged into build output, not installed by CMake)
           REM Gate checks raw build output, NOT installed\bin, because the QNN provider DLL

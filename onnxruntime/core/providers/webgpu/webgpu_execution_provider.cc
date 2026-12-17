@@ -576,6 +576,8 @@ std::unique_ptr<KernelRegistry> RegisterKernels(bool enable_graph_capture, bool 
 #ifndef DISABLE_CONTRIB_OPS
   Status status = ::onnxruntime::contrib::webgpu::RegisterWebGpuContribKernels(*kernel_registry, enable_graph_capture);
   ORT_ENFORCE(status.IsOK(), "Failed to register WebGPU contrib kernels: " + status.ErrorMessage());
+#else
+  ORT_UNUSED_PARAMETER(enable_graph_capture);
 #endif
 
   return kernel_registry;
@@ -718,10 +720,9 @@ WebGpuExecutionProvider::WebGpuExecutionProvider(int context_id,
 }
 
 bool WebGpuExecutionProvider::DeviceHasFeature(wgpu::FeatureName feature) const {
-  constexpr auto index = static_cast<size_t>(WebGpuFeature::SubgroupMatrix);
   return context_.DeviceHasFeature(feature) &&
          (feature != wgpu::FeatureName::ChromiumExperimentalSubgroupMatrix ||
-          feature_requests_[index].value_or(kWebGpuFeatures[index].enabled_by_default));
+          IsWebGpuFeatureEnabled(feature_requests_, WebGpuFeature::SubgroupMatrix));
 }
 
 std::vector<AllocatorPtr> WebGpuExecutionProvider::CreatePreferredAllocators() {
@@ -877,7 +878,8 @@ std::unique_ptr<onnxruntime::IExternalDataLoader> WebGpuExecutionProvider::GetEx
 
   return std::make_unique<webgpu::D3D12AcceleratedExternalDataLoader>(
       context_, context_id_, accelerated_initializer_state_,
-      weight_load_acceleration_mode_);
+      weight_load_acceleration_mode_,
+      IsWebGpuFeatureEnabled(feature_requests_, WebGpuFeature::WeightLoadUma));
 }
 #endif
 

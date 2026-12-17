@@ -52,6 +52,7 @@
 #include "core/optimizer/gemm_sum_fusion.h"
 #include "core/optimizer/gemm_transpose_fusion.h"
 #include "core/optimizer/group_query_attention_fusion.h"
+#include "core/optimizer/hard_swish_fusion.h"
 #include "core/optimizer/identical_children_consolidation.h"
 #include "core/optimizer/identity_elimination.h"
 #include "core/optimizer/label_encoder_fusion.h"
@@ -63,6 +64,7 @@
 #include "core/optimizer/matmul_nbits_qkv_fusion.h"
 #include "core/optimizer/matmul_nbits_mlp_fusion.h"
 #include "core/optimizer/matmul_nbits_qlora_fusion.h"
+#include "core/optimizer/matmul_packed_group_fusion.h"
 #include "core/optimizer/matmul_bn_fusion.h"
 #include "core/optimizer/matmul_integer_to_float.h"
 #include "core/optimizer/matmul_scale_fusion.h"
@@ -82,6 +84,7 @@
 #include "core/optimizer/qdq_transformer/ensure_unique_dq_for_node_unit.h"
 #include "core/optimizer/qdq_transformer/qdq_propagation.h"
 #include "core/optimizer/qdq_transformer/qdq_s8_to_u8.h"
+#include "core/optimizer/qdq_transformer/quantize_dequantize_linear_fusion.h"
 #include "core/optimizer/qdq_transformer/relu_quantizelinear.h"
 #include "core/optimizer/quick_gelu_fusion.h"
 #include "core/optimizer/relu_clip_fusion.h"
@@ -353,6 +356,8 @@ InlinedVector<std::unique_ptr<GraphTransformer>> GenerateTransformers(
 
       const bool enable_quant_qdq_cleanup =
           session_options.config_options.GetConfigOrDefault(kOrtSessionOptionsEnableQuantQDQCleanup, "0") == "1";
+      transformers.emplace_back(std::make_unique<HardSwishFusion>(
+          InlinedHashSet<std::string_view>{onnxruntime::kWebGpuExecutionProvider}));
 #if !defined(DISABLE_CONTRIB_OPS)
       const bool qdq_is_int8_allowed =
           session_options.config_options.GetConfigOrDefault(kOrtSessionOptionsQDQIsInt8Allowed,
@@ -505,6 +510,28 @@ InlinedVector<std::unique_ptr<GraphTransformer>> GenerateTransformers(
             InlinedHashSet<std::string_view>{onnxruntime::kWebGpuExecutionProvider},
             has_matmul_nbits_qlora_qkv_kernel));
       }
+      bool has_matmul_packed_trellis_group_kernel = false;
+      if (execution_providers != nullptr) {
+        const auto* cuda_ep = execution_providers->Get(onnxruntime::kCudaExecutionProvider);
+        if (cuda_ep != nullptr) {
+          auto cuda_registry = cuda_ep->GetKernelRegistry();
+          if (cuda_registry != nullptr) {
+            has_matmul_packed_trellis_group_kernel =
+                cuda_registry
+                    ->TryFindKernel(onnxruntime::kCudaExecutionProvider,
+                                    "MatMulPackedGroup",
+                                    kMSDomain,
+                                    1,
+                                    KernelRegistry::TypeConstraintMap{},
+                                    logger,
+                                    nullptr)
+                    .IsOK();
+          }
+        }
+      }
+      if (has_matmul_packed_trellis_group_kernel) {
+        transformers.emplace_back(std::make_unique<MatMulPackedTrellisGroupFusion>(cuda_eps));
+      }
 
 #endif  // !defined(DISABLE_CONTRIB_OPS)
       // The QDQFinalCleanupTransformer must run AFTER other transformers that fuse Q/DQ nodes. Otherwise, their
@@ -533,6 +560,11 @@ InlinedVector<std::unique_ptr<GraphTransformer>> GenerateTransformers(
       // PR #6351 implemented similar fusion-pattern for CUDA only, and can only fuse conv-add-relu,
       // while we can fuse more activation.
       transformers.emplace_back(std::make_unique<ConvAddActivationFusion>(cpu_ep));
+
+      // Runs after the Level2 Q/DQ node-unit fusions have converged, so it cannot hide a Q/DQ they could still use.
+      if (!disable_quant_qdq) {
+        transformers.emplace_back(std::make_unique<QuantizeDequantizeLinearFusion>(cpu_ep));
+      }
 #else
       ORT_UNUSED_PARAMETER(logger);
 #endif

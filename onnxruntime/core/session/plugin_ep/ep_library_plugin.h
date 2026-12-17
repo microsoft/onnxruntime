@@ -17,9 +17,13 @@ namespace onnxruntime {
 /// </summary>
 class EpLibraryPlugin : public EpLibrary {
  public:
-  EpLibraryPlugin(const std::string& registration_name, std::filesystem::path library_path)
+  // A borrowed handle must remain valid until Unload() completes.
+  EpLibraryPlugin(const std::string& registration_name, std::filesystem::path library_path,
+                  void* handle = nullptr, bool owns_handle = true)
       : registration_name_{registration_name},
-        library_path_{std::move(library_path)} {
+        library_path_{std::move(library_path)},
+        handle_{handle},
+        owns_handle_{owns_handle} {
   }
 
   const char* RegistrationName() const override {
@@ -49,6 +53,7 @@ class EpLibraryPlugin : public EpLibrary {
   const std::string registration_name_;
   const std::filesystem::path library_path_;
   void* handle_{};
+  bool owns_handle_;
   std::vector<ep_library_plugin_utils::OrtEpFactoryUniquePtr> factories_{};
   CreateEpApiFactoriesFn create_fn_{nullptr};
   ReleaseEpApiFactoryFn release_fn_{nullptr};
