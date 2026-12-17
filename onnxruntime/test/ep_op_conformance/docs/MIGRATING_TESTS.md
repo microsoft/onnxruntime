@@ -2,7 +2,7 @@
 
 Migrating a generic C++ `OpTester` test moves it to a case definition and deletes the C++ test in the same pull
 request. The case must preserve the test's execution and assertions on every EP and in every CI lane where the test
-runs. Keeping the C++ test, or a copy of it, means the test is not migrated.
+runs.
 
 ## Exporting a test
 
@@ -97,12 +97,7 @@ have bypassed the EP. `OpTester` runs a test that passes no EP exclusions on eve
 an EP or falls back to CPU where the EP doesn't take a node. Check each EP's kernel registrations or op builders
 first, then confirm in CI. A run on CPU only, or with the node optimized away, skipped, or failing, doesn't count.
 
-An EP that doesn't support a case skips it in its profile, with a reason. The
-[Windows x64 CPU workflow](../../../../.github/workflows/windows_x64_release_build_x64_release.yml) also runs the C++
-tests on the example plugin EP, which the `onnxruntime_provider_test` conformance host doesn't run. Add cases for
-tests that ran there to the example plugin step of the
-[infrastructure workflow](../../../../.github/workflows/windows-ep-op-conformance-infrastructure.yml), which runs them
-through the runner.
+An EP that doesn't support a case skips it in its profile, with a reason.
 
 ## Reviewing a migration
 
