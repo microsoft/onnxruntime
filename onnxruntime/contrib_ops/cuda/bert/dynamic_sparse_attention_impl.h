@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <functional>
+
 #include <cuda_runtime.h>
 
 #include "contrib_ops/cpu/bert/dynamic_sparse_attention_parameters.h"
@@ -90,8 +92,6 @@ struct DynamicSparseAttentionData {
   T* present_value = nullptr;
   T* output = nullptr;
   float* attention_workspace = nullptr;
-  void* union_workspace = nullptr;
-  size_t union_workspace_bytes = 0;
   bool quantized_cache = false;
   bool fp16_cache = false;
   bool query_fp16 = false;
@@ -150,7 +150,8 @@ Status LaunchDynamicSparseAttention(
     const DynamicSparseAttentionData<T>& data,
     bool initialize_key_cache,
     bool initialize_value_cache,
-    const cudaDeviceProp& device_prop);
+    const cudaDeviceProp& device_prop,
+    const std::function<void*(size_t)>& allocate_union_workspace);
 
 }  // namespace cuda
 }  // namespace contrib

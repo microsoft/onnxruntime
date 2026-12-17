@@ -1029,24 +1029,17 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
   IAllocatorUniquePtr<uint8_t> union_workspace;
   static const bool enable_int8_union =
       ParseEnvironmentVariableWithDefault<int>("ORT_DSA_INT8_UNION_PREFILL", 1) != 0;
-  if (enable_int8_union && prefill_kernel_ && prefill_int8_tc_ && quantized_cache &&
-      std::is_same_v<CudaT, __nv_bfloat16> && parameters.head_size == 256 && parameters.kv_num_heads > 0 &&
-      parameters.num_heads / parameters.kv_num_heads == 8 && parameters.sequence_length >= 16 &&
-      parameters.attention_mode == DynamicSparseAttentionMode::kSelectedOnly &&
-      parameters.selected_kv_source == DynamicSparseAttentionKvSource::kMain && !parameters.use_smooth_softmax) {
-    // Match dsa_prefill::UnionTile size: 8 + 2048 * 8 = 16,392 bytes, rounded to 16-byte alignment = 16,400 bytes.
-    constexpr size_t kUnionTileBytes = ((8u + 2048u * 8u) + 15u) & ~size_t{15u};
-    const size_t tiles_per_batch = static_cast<size_t>((parameters.sequence_length + 7) / 8);
-    const size_t req_bytes = static_cast<size_t>(parameters.batch_size) * tiles_per_batch * kUnionTileBytes;
-    if (req_bytes > 0 && req_bytes <= (64u << 20)) {
-      union_workspace = GetScratchBuffer<uint8_t>(req_bytes, GetComputeStream(context));
-      data.union_workspace = union_workspace.get();
-      data.union_workspace_bytes = req_bytes;
-    }
+  std::function<void*(size_t)> allocate_union_workspace;
+  if (enable_int8_union) {
+    allocate_union_workspace = [&](size_t bytes) {
+      union_workspace = GetScratchBuffer<uint8_t>(bytes, GetComputeStream(context));
+      return union_workspace.get();
+    };
   }
 
   Status launch_status = LaunchDynamicSparseAttention<CudaT>(
-      stream, parameters, data, initialize_key_cache, initialize_value_cache, GetDeviceProp());
+      stream, parameters, data, initialize_key_cache, initialize_value_cache, GetDeviceProp(),
+      allocate_union_workspace);
   if (locked_stage_entry != nullptr) {
     if (cudaEventRecord(locked_stage_entry->ready_event, stream) != cudaSuccess) {
       static_cast<void>(cudaGetLastError());

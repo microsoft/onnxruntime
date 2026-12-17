@@ -620,9 +620,32 @@ __global__ void __launch_bounds__((kDV / 8 + 1) * 32) GatedDeltaNetReg16ScanKern
       MmaBf16(hist_acc, qa[0], qa[1], qa[2], qa[3], b0, b1);
     }
 
-    if (__any_sync(0xffffffffu, loses_range && head_decay != 0.0f)) {
-      // One shared exponent cannot preserve this state's range. Accumulate without packing and apply the decay
-      // before narrowing, since the undecayed products may exceed FP32 even when the decayed result fits.
+    const float2 v0p = __bfloat1622float2(
+        *reinterpret_cast<const __nv_bfloat162*>(sg.value + ValueIndex<kDV>(g, col)));
+    const float2 v1p = __bfloat1622float2(
+        *reinterpret_cast<const __nv_bfloat162*>(sg.value + ValueIndex<kDV>(g + 8, col)));
+    const float values[4] = {v0p.x, v0p.y, v1p.x, v1p.y};
+    float r[4];
+    bool needs_wide = loses_range && head_decay != 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float prefix = ctl.prefix[g + (j >= 2 ? 8 : 0)];
+      const float p_scaled = prefix * pred[j];
+      const float h_scaled = prefix * hist_acc[j];
+      // A large restoration exponent can make a flushed MMA result significant. Also catch underflow in the
+      // separate prefix multiply, even when the normalized MMA result itself was normal.
+      needs_wide |= prefix != 0.0f && head_decay != 0.0f &&
+                    ((unpack_exp > 32 && (fabsf(pred[j]) < 0x1p-126f || fabsf(hist_acc[j]) < 0x1p-126f)) ||
+                     (unpack_exp > 0 && ((pred[j] != 0.0f && fabsf(p_scaled) < 0x1p-126f) ||
+                                         (hist_acc[j] != 0.0f && fabsf(h_scaled) < 0x1p-126f))));
+      r[j] = values[j] - unpack(p_scaled);
+      hist_acc[j] = unpack(h_scaled);
+      needs_wide |= !isfinite(r[j]);
+    }
+
+    float d[4] = {};
+    if (__any_sync(0xffffffffu, needs_wide)) {
+      // Keep K*S and the residual wide until the beta-weighted solve has brought them back into range.
       double q_sum[4] = {};
       double k_sum[4] = {};
 #pragma unroll
@@ -649,19 +672,32 @@ __global__ void __launch_bounds__((kDV / 8 + 1) * 32) GatedDeltaNetReg16ScanKern
           k_sum[3] += k1 * s1;
         }
       }
+      double residual[4];
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         const double decay = static_cast<double>(head_decay) * ctl.prefix[g + (j >= 2 ? 8 : 0)];
-        pred[j] = static_cast<float>(k_sum[j] * decay);
+        residual[j] = values[j] - k_sum[j] * decay;
         hist_acc[j] = static_cast<float>(q_sum[j] * decay);
       }
-    } else {
+      double delta[4] = {};
+#pragma unroll 1
+      for (int row = 0; row < kCK; ++row) {
+        const int src_lane = (row & 7) * 4 + t;
+        const double r0 = __shfl_sync(0xffffffffu, row < 8 ? residual[0] : residual[2], src_lane);
+        const double r1 = __shfl_sync(0xffffffffu, row < 8 ? residual[1] : residual[3], src_lane);
+        const double a0 = ctl.solve[FragmentIndex(g, row)];
+        const double a1 = ctl.solve[FragmentIndex(g + 8, row)];
+        delta[0] += a0 * r0;
+        delta[1] += a0 * r1;
+        delta[2] += a1 * r0;
+        delta[3] += a1 * r1;
+      }
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
-        const float prefix = ctl.prefix[g + (j >= 2 ? 8 : 0)];
-        pred[j] = unpack(prefix * pred[j]);
-        hist_acc[j] = unpack(prefix * hist_acc[j]);
+        d[j] = static_cast<float>(delta[j]);
       }
+    } else {
+      MatrixX(d, ctl.solve, r, lane);
     }
 
 #pragma unroll
@@ -672,22 +708,6 @@ __global__ void __launch_bounds__((kDV / 8 + 1) * 32) GatedDeltaNetReg16ScanKern
       st[m][2] *= head_decay;
       st[m][3] *= head_decay;
     }
-
-    const float2 v0p = __bfloat1622float2(
-        *reinterpret_cast<const __nv_bfloat162*>(sg.value + ValueIndex<kDV>(g, col)));
-    const float2 v1p = __bfloat1622float2(
-        *reinterpret_cast<const __nv_bfloat162*>(sg.value + ValueIndex<kDV>(g + 8, col)));
-
-    const float r[4] = {
-        v0p.x - pred[0],
-        v0p.y - pred[1],
-        v1p.x - pred[2],
-        v1p.y - pred[3],
-    };
-
-    // Delta = solve * R (exact TF32 MMA in registers).
-    float d[4] = {};
-    MatrixX(d, ctl.solve, r, lane);
 
     // Output = scale * (diag(prefix) * Q S + mqk * Delta).
     MatrixX(hist_acc, ctl.mqk, d, lane);

@@ -3036,7 +3036,8 @@ Status LaunchDynamicSparseAttention(
     const DynamicSparseAttentionData<T>& data,
     bool initialize_key_cache,
     bool initialize_value_cache,
-    const cudaDeviceProp& device_prop) {
+    const cudaDeviceProp& device_prop,
+    const std::function<void*(size_t)>& allocate_union_workspace) {
   const int max_threads_per_block = device_prop.maxThreadsPerBlock;
   const size_t max_shared_memory_per_block = device_prop.sharedMemPerBlock;
   const int threads = GetThreadsPerBlock(parameters.head_size);
@@ -3711,13 +3712,13 @@ Status LaunchDynamicSparseAttention(
       const dim3 grid(static_cast<unsigned>(parameters.batch_size * parameters.sequence_length),
                       static_cast<unsigned>(parameters.kv_num_heads));
       if (use_int8_tc_prefill) {
+        const size_t union_bytes =
+            dsa_prefill::GetInt8UnionWorkspaceBytes(parameters.batch_size, parameters.sequence_length);
         const bool can_use_int8_union =
-            data.union_workspace != nullptr &&
+            allocate_union_workspace && union_bytes > 0 && union_bytes <= (64u << 20) &&
             parameters.kv_num_heads > 0 &&
             (parameters.num_heads / parameters.kv_num_heads) == dsa_prefill::kUnionHeads &&
             parameters.sequence_length >= 16 &&
-            data.union_workspace_bytes >=
-                dsa_prefill::GetInt8UnionWorkspaceBytes(parameters.batch_size, parameters.sequence_length) &&
             device_prop.sharedMemPerBlockOptin >= dsa_prefill::kUnionSharedBytes;
         bool use_int8_union = false;
         if (can_use_int8_union) {
@@ -3735,7 +3736,7 @@ Status LaunchDynamicSparseAttention(
           static_assert(sizeof(dsa_prefill::UnionTile) % sizeof(int32_t) == 0, "UnionTile must be 4-byte aligned");
           const int tiles_per_batch = (parameters.sequence_length + dsa_prefill::kUnionQ - 1) / dsa_prefill::kUnionQ;
           const int total_tiles = parameters.batch_size * tiles_per_batch;
-          auto* union_tiles = reinterpret_cast<dsa_prefill::UnionTile*>(data.union_workspace);
+          auto* union_tiles = static_cast<dsa_prefill::UnionTile*>(allocate_union_workspace(union_bytes));
           dsa_prefill::DynamicSparseAttentionBuildUnionKernel<<<static_cast<unsigned>(total_tiles),
                                                                 dsa_prefill::kUnionThreads, 0, stream>>>(
               data.selected_indices, data.selected_counts, data.seqlens_k, parameters.sequence_length,
@@ -3963,13 +3964,16 @@ Status LaunchDynamicSparseAttention(
 
 template Status LaunchDynamicSparseAttention<float>(
     cudaStream_t, const DynamicSparseAttentionParameters&,
-    const DynamicSparseAttentionData<float>&, bool, bool, const cudaDeviceProp&);
+    const DynamicSparseAttentionData<float>&, bool, bool, const cudaDeviceProp&,
+    const std::function<void*(size_t)>&);
 template Status LaunchDynamicSparseAttention<half>(
     cudaStream_t, const DynamicSparseAttentionParameters&,
-    const DynamicSparseAttentionData<half>&, bool, bool, const cudaDeviceProp&);
+    const DynamicSparseAttentionData<half>&, bool, bool, const cudaDeviceProp&,
+    const std::function<void*(size_t)>&);
 template Status LaunchDynamicSparseAttention<__nv_bfloat16>(
     cudaStream_t, const DynamicSparseAttentionParameters&,
-    const DynamicSparseAttentionData<__nv_bfloat16>&, bool, bool, const cudaDeviceProp&);
+    const DynamicSparseAttentionData<__nv_bfloat16>&, bool, bool, const cudaDeviceProp&,
+    const std::function<void*(size_t)>&);
 
 }  // namespace cuda
 }  // namespace contrib

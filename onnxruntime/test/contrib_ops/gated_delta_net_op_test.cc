@@ -1842,6 +1842,58 @@ TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16PreservesMixedMagnitudeState) 
   }
 }
 
+TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16KeepsWideResidualUntilSolve) {
+  if (NeedSkipGatedDeltaNetSplitTest()) return;
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}}};
+
+  Geometry g{64, 1, 1, 1, kDim, kDim};
+  for (const bool overflow_prediction : {true, false}) {
+    SCOPED_TRACE(overflow_prediction);
+    Inputs in;
+    in.q.assign(g.total_tokens * g.dk, 0.0f);
+    in.k.assign(g.total_tokens * g.dk, overflow_prediction ? 1.0f : 0.0f);
+    in.v.assign(g.total_tokens * g.dv, 0.0f);
+    in.decay.assign(g.total_tokens, 0.0f);
+    in.beta.assign(g.total_tokens, 0.0f);
+    in.state0.assign(g.dv * g.dk, 0x1p126f);
+    if (!overflow_prediction) {
+      in.k[0] = 2.0f;
+      in.v[0] = -0x1p127f;
+      in.beta[0] = 0x1p-8f;
+    }
+    std::vector<OrtValue> fetches;
+    RunTypedCase<BFloat16>(g, Options{}, in, 3e-2f, 3e-2f, false, &fetches);
+    ASSERT_EQ(fetches.size(), 3u);
+    EXPECT_EQ(fetches[0].Get<Tensor>().Data<BFloat16>()[0].ToFloat(), 0.0f);
+    EXPECT_NEAR(fetches[1].Get<Tensor>().Data<float>()[0] / 0x1p126f,
+                overflow_prediction ? 1.0f : 0.96875f, 1e-4f);
+  }
+}
+
+TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16RestoresTinyHistoryAfterPrefix) {
+  if (NeedSkipGatedDeltaNetSplitTest()) return;
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}}};
+
+  Geometry g{64, 1, 1, 1, kDim, kDim};
+  Inputs in;
+  in.q.assign(g.total_tokens * g.dk, 0.0f);
+  in.q[g.dk] = 0x1p-90f;
+  in.k.assign(g.total_tokens * g.dk, 0.0f);
+  in.v.assign(g.total_tokens * g.dv, 0.0f);
+  in.decay.assign(g.total_tokens, 0.0f);
+  in.decay[1] = -80.0f;
+  in.beta.assign(g.total_tokens, 0.0f);
+  in.state0.assign(g.dv * g.dk, 0.0f);
+  in.state0[0] = 0x1p126f;
+  std::vector<OrtValue> fetches;
+  RunTypedCase<BFloat16>(g, Options{}, in, 3e-2f, 3e-2f, false, &fetches);
+  ASSERT_EQ(fetches.size(), 3u);
+  const double expected = 0x1p36 * std::exp(-80.0) / std::sqrt(static_cast<double>(g.dk));
+  EXPECT_NEAR(fetches[0].Get<Tensor>().Data<BFloat16>()[g.dv].ToFloat() / expected, 1.0, 0.01);
+}
+
 // A large state with no decay on token 0 and a strong decay afterwards: scaling the state by the first-token decay
 // alone leaves it at 1e37, so the later rows' undecayed products overflow unless the BF16 copy is range-normalized.
 TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16VaryingDecayLargeState) {

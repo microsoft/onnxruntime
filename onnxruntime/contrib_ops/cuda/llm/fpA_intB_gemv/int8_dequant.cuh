@@ -263,7 +263,8 @@ __global__ void __launch_bounds__(256)
   const int vec_k = k >> 3;  // 8 elements (16 bytes) per vector load
   const uint4* a_row = reinterpret_cast<const uint4*>(a + static_cast<int64_t>(row) * k);
 
-  float local_max = 0.0f;
+  // Unsigned magnitudes order NaNs above infinity, so one reduction also flags NaN rows.
+  uint32_t local_max = 0;
   for (int v = tid; v < vec_k; v += 256) {
     const uint4 raw = a_row[v];
     const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
@@ -271,30 +272,29 @@ __global__ void __launch_bounds__(256)
     for (int i = 0; i < 4; ++i) {
       const float lo = Convert<T>::ToFloat(static_cast<uint16_t>(words[i] & 0xFFFFu));
       const float hi = Convert<T>::ToFloat(static_cast<uint16_t>(words[i] >> 16));
-      local_max = fmaxf(local_max, fmaxf(fabsf(lo), fabsf(hi)));
+      local_max = max(local_max, max(__float_as_uint(lo) & 0x7fffffffu, __float_as_uint(hi) & 0x7fffffffu));
     }
   }
   for (int off = 16; off > 0; off >>= 1) {
-    local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, off));
+    local_max = max(local_max, __shfl_xor_sync(0xffffffffu, local_max, off));
   }
-  __shared__ float sm[8];
+  __shared__ uint32_t sm[8];
   const int warp = tid >> 5;
   const int lane = tid & 31;
   if (lane == 0) sm[warp] = local_max;
   __syncthreads();
-  float row_max = 0.0f;
   if (warp == 0) {
-    row_max = lane < 8 ? sm[lane] : 0.0f;
+    uint32_t row_max = lane < 8 ? sm[lane] : 0u;
     for (int off = 4; off > 0; off >>= 1) {
-      row_max = fmaxf(row_max, __shfl_xor_sync(0xffffffffu, row_max, off));
+      row_max = max(row_max, __shfl_xor_sync(0xffffffffu, row_max, off));
     }
     if (lane == 0) {
       sm[0] = row_max;
-      a_scales[row] = row_max * (1.0f / 127.0f);
+      a_scales[row] = __uint_as_float(row_max) * (1.0f / 127.0f);
     }
   }
   __syncthreads();
-  row_max = sm[0];
+  const float row_max = __uint_as_float(sm[0]);
   const float inv = row_max > 0.0f ? (127.0f / row_max) : 0.0f;
 
   uint2* out_row = reinterpret_cast<uint2*>(a_i8 + static_cast<int64_t>(row) * k);
