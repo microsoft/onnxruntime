@@ -50,21 +50,19 @@ uint32_t BitCeil(uint32_t value) {
 }
 
 Im2ColMatMulProgram::Config SelectTileConfig(uint32_t m, uint32_t k, uint32_t n) {
-  // Output channels per workgroup: 64, or 32 for narrow N so threads are not spent on padding.
   const uint32_t tile_n = n > 32 ? 64 : 32;
   // Threads grow with the real output channels (N = 16 -> 64 threads, N >= 64 -> 256).
   const uint32_t workgroup_size = std::clamp(4 * BitCeil(std::min(n, 64u)), 32u, 256u);
   const uint32_t row_lanes = workgroup_size / (tile_n / 4);
-  // Fewer rows per thread on small outputs, so enough workgroups are launched to fill the GPU.
-  // The accumulators live in registers, so keep this small (at most 4 vec4 per thread).
-  const uint32_t rows_per_thread = m >= 1024 ? 4 : (m >= 256 ? 2 : 1);
+  const uint32_t rows_per_thread =
+      (m >= 65536 && n >= 128) ? 8 : ((m >= 1024 || k >= 2048) ? 4 : (m >= 256 ? 2 : 1));
 
   Im2ColMatMulProgram::Config config{};
   config.workgroup_size = workgroup_size;
   config.tile_m = row_lanes * rows_per_thread;
   config.tile_n = tile_n;
   // K elements staged per iteration.
-  config.chunk_k = std::min(k > 2048 ? 64u : 32u, std::max(BitCeil(k), 4u));
+  config.chunk_k = std::min(16u, std::max(BitCeil(k), 4u));
   return config;
 }
 
