@@ -33,7 +33,7 @@ The contiguous auxiliary cache has shape
 | Auxiliary cache | Contiguous FP16/BF16, same type as activation |
 | Auxiliary K=V | Supported |
 | Paged auxiliary cache | Not supported |
-| Main cache writes and `slot_mapping` | Same behavior as `PagedAttention` |
+| Main cache writes and `slot_mapping` | Same behavior as `PagedAttention`; writes target device slots only |
 | QK-Norm and RoPE | Same prologue as `PagedAttention` |
 | Attention sink | Supported in the joint softmax |
 | CUDA Graphs | Fixed-capacity, device-resident counts; no host synchronization |

@@ -992,7 +992,8 @@ static const char* const kOrtSessionOptionsKvCacheGranularityV = "session.kv_cac
 // spec as for session.kv_cache.preset. The override replaces the whole global pair for that layer, so producers
 // should emit both sides ("k=<canonical>|v=<canonical>").
 static const char* const kOrtSessionOptionsKvCacheLayerFormatPrefix = "session.kv_cache.layer_format.";
-// "1" (default): fail session creation on unsupported format pair; "0": leave node unchanged and warn.
+// "1" (default): fail session creation on unsupported format pairs or incompatible consumers of a shared cache;
+// "0": leave the affected nodes unchanged and warn.
 static const char* const kOrtSessionOptionsKvCacheStrict = "session.kv_cache.strict";
 // Comma-separated key-cache graph input names that should be wired for host-tiered streaming (Mode B).
 static const char* const kOrtSessionOptionsKvCacheStreamedInputs = "session.kv_cache.streamed_inputs";

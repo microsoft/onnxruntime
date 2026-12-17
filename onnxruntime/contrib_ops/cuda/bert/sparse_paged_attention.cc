@@ -420,9 +420,9 @@ Status SparsePagedAttention<T, TCACHE>::ComputeInternal(
 
   auto ort_stream = GetOrtStream(context);
   const int num_host_blocks = key_cache_host != nullptr ? static_cast<int>(key_cache_host->Shape().GetDims()[0]) : 0;
-  // Zero elements yield a null buffer; the flag is only needed when the append cannot follow slot_mapping.
+  // Both explicit and block-table-derived append slots must be device resident.
   auto host_write_err_flag = GetScratchBuffer<int32_t>(
-      key_cache_host != nullptr && slot_mapping == nullptr ? 1 : 0, GetComputeStream(context));
+      key_cache_host != nullptr ? 1 : 0, GetComputeStream(context));
   if (key_cache_host != nullptr) {
     if (auto store = GetKvBlockStore(); store != nullptr) {
       store->RecordSelectiveCall();

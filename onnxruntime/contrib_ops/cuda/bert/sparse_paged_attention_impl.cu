@@ -47,11 +47,18 @@ __host__ __device__ __forceinline__ int SparsePagedAttentionChannelGroups(const 
 // Flags any current token whose block_table entry names a host block (id >= num_blocks), which would otherwise be
 // silently dropped from the cache and from attention.
 __global__ void SparsePagedAttentionCheckDeviceWritesKernel(const int* cumulative_seqlens_q, const int* past_seqlens,
-                                                            const int* block_table, int batch_size, int token_count,
+                                                            const int* block_table, const int* slot_mapping,
+                                                            int batch_size, int token_count,
                                                             int max_num_blocks_per_seq, int block_size,
                                                             int num_blocks, int32_t* err_flag) {
   const int token = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (token >= token_count) return;
+  if (slot_mapping != nullptr) {
+    if (slot_mapping[token] >= static_cast<int64_t>(num_blocks) * block_size) {
+      atomicExch(err_flag, 1);
+    }
+    return;
+  }
   int lo = 0;
   int hi = batch_size - 1;
   while (lo < hi) {
@@ -536,16 +543,16 @@ Status SparseQkvToContext(
 
   const dim3 grid(static_cast<unsigned int>(token_head_count), num_splits);
   const cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream->GetHandle());
-  const bool check_host_writes = key_cache_host != nullptr && data.slot_mapping == nullptr;
+  const bool check_host_writes = key_cache_host != nullptr;
   if (check_host_writes) {
     ORT_RETURN_IF(host_write_err_flag == nullptr,
-                  "SparsePagedAttention: host-tier caches without slot_mapping need an error-flag buffer.");
+                  "SparsePagedAttention: host-tier caches need an error-flag buffer.");
     ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemsetAsync(host_write_err_flag, 0, sizeof(int32_t), cuda_stream)));
     if (parameters.token_count > 0) {
       constexpr int kThreads = 256;
       const int blocks = (parameters.token_count + kThreads - 1) / kThreads;
       SparsePagedAttentionCheckDeviceWritesKernel<<<blocks, kThreads, 0, cuda_stream>>>(
-          data.cumulative_seqlens_q, data.past_seqlens, data.block_table, parameters.batch_size,
+          data.cumulative_seqlens_q, data.past_seqlens, data.block_table, data.slot_mapping, parameters.batch_size,
           parameters.token_count, parameters.max_num_blocks_per_seq, parameters.block_size, parameters.num_blocks,
           host_write_err_flag);
       ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));

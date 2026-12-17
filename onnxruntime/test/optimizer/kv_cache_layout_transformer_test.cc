@@ -1189,18 +1189,21 @@ TEST(KvCacheLayoutTransformerTest, SidePlaneNameDoesNotReuseUnrelatedValue) {
 }
 
 TEST(KvCacheLayoutTransformerTest, PreservesCacheUsedOutsideAttention) {
-  for (const bool side_plane : {false, true}) {
-    SCOPED_TRACE(side_plane);
+  for (const auto& [input, index, initial, target] :
+       {std::tuple{true, 3, "", "k8v4"},
+        std::tuple{false, 3, "k8v4", "fp16"},
+        std::tuple{false, 1, "int8_token_head", "int8_g64"}}) {
+    SCOPED_TRACE(target);
     auto model = BuildPagedAttentionTestModel(ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16, 8, 2, 128);
     auto& graph = model->MainGraph();
     bool modified = false;
-    if (side_plane) {
-      ASSERT_STATUS_OK(ApplyKvLayout(graph, {{kOrtSessionOptionsKvCachePreset, "k8v4"}}, modified));
+    if (*initial != '\0') {
+      ASSERT_STATUS_OK(ApplyKvLayout(graph, {{kOrtSessionOptionsKvCachePreset, initial}}, modified));
       ASSERT_TRUE(modified);
     }
     const auto* attention = FindOp(graph, "PagedAttention");
     ASSERT_NE(attention, nullptr);
-    auto* used = graph.GetNodeArg((side_plane ? attention->OutputDefs()[3] : attention->InputDefs()[3])->Name());
+    auto* used = graph.GetNodeArg((input ? attention->InputDefs()[index] : attention->OutputDefs()[index])->Name());
     auto& copied = graph.GetOrCreateNodeArg("retained_cache_copy", used->TypeAsProto());
     graph.AddNode("copy_cache", "Identity", "", {used}, {&copied});
     std::vector<const NodeArg*> outputs(graph.GetOutputs().begin(), graph.GetOutputs().end());
@@ -1212,12 +1215,47 @@ TEST(KvCacheLayoutTransformerTest, PreservesCacheUsedOutsideAttention) {
     for (const bool strict : {true, false}) {
       modified = false;
       const auto status = ApplyKvLayout(
-          graph, {{kOrtSessionOptionsKvCachePreset, side_plane ? "fp16" : "k8v4"}, {kOrtSessionOptionsKvCacheStrict, strict ? "1" : "0"}},
+          graph, {{kOrtSessionOptionsKvCachePreset, target}, {kOrtSessionOptionsKvCacheStrict, strict ? "1" : "0"}},
           modified);
       EXPECT_EQ(status.IsOK(), !strict) << status.ErrorMessage();
       EXPECT_FALSE(modified);
       EXPECT_EQ(used->TypeAsProto()->SerializeAsString(), type_before);
     }
+  }
+}
+
+TEST(KvCacheLayoutTransformerTest, SharedHostCacheRewriteNeedsCompatibleConsumers) {
+  const std::string first_layer = std::string(kOrtSessionOptionsKvCacheLayerFormatPrefix) + "past_key_values.0.key";
+  for (const bool side_plane : {false, true}) {
+    SCOPED_TRACE(side_plane);
+    auto model = BuildMultiLayerPagedAttentionModel(2, /*shared_block_table=*/true);
+    auto& graph = model->MainGraph();
+    bool modified = false;
+    ASSERT_STATUS_OK(ApplyKvLayout(
+        graph, {{kOrtSessionOptionsKvCacheStreamedInputs, "past_key_values.0.key,past_key_values.1.key"}, {kOrtSessionOptionsKvCachePreset, side_plane ? "int8_token_head" : "auto"}},
+        modified));
+    ASSERT_TRUE(modified);
+    auto* shared_host = graph.GetNodeArg(side_plane ? "past_key_values.0.key_side_host" : "past_key_values.0.key_host");
+    ASSERT_NE(shared_host, nullptr);
+    for (auto& node : graph.Nodes()) {
+      if (node.Name() == "attn_1") node.MutableInputDefs()[side_plane ? 26 : 24] = shared_host;
+    }
+    graph.SetGraphResolveNeeded();
+    ASSERT_STATUS_OK(graph.Resolve());
+    const auto type_before = shared_host->TypeAsProto()->SerializeAsString();
+    for (const bool strict : {true, false}) {
+      modified = false;
+      const auto status = ApplyKvLayout(
+          graph, {{first_layer.c_str(), "int8_g64"}, {kOrtSessionOptionsKvCacheStrict, strict ? "1" : "0"}},
+          modified);
+      EXPECT_EQ(status.IsOK(), !strict) << status.ErrorMessage();
+      if (strict) EXPECT_NE(status.ErrorMessage().find(shared_host->Name()), std::string::npos);
+      EXPECT_FALSE(modified);
+      EXPECT_EQ(shared_host->TypeAsProto()->SerializeAsString(), type_before);
+    }
+    ASSERT_STATUS_OK(ApplyKvLayout(graph, {{kOrtSessionOptionsKvCachePreset, "int8_g64"}}, modified));
+    EXPECT_TRUE(modified);
+    EXPECT_EQ(shared_host->TypeAsProto()->tensor_type().elem_type(), side_plane ? kDataTypeFloat16 : kDataTypeInt8);
   }
 }
 
