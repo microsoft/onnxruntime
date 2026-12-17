@@ -1,7 +1,9 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <algorithm>
 #include <cmath>
+#include <limits>
 
 #include "core/framework/session_options.h"
 #include "core/platform/env_var_utils.h"
