@@ -25,6 +25,7 @@
 #include <wrl/client.h>
 #include <wrl/implements.h>
 #include <wil/wrl.h>
+#include <wil/resource.h>
 #include <wil/result.h>
 #include <gsl/gsl>
 #include "directx/d3d12.h"
@@ -47,19 +48,60 @@ namespace {
 // The size of the smallest bucket in Dml::BucketizedBufferAllocator's pool.
 constexpr size_t kMinBucketSize = size_t{1} << 16;
 
-// Returns nullptr if no DirectML device is available. Each EP instance creates its own buffer allocator, whose pool
+// DMLProviderFactoryCreator::CreateFromDeviceOptions throws, rather than returning null, when DXCore is unavailable
+// or no adapter matches its default GPU filter. This repeats that discovery so tests can skip on such machines;
+// unexpected failures still throw.
+bool IsDmlGpuAvailable() {
+  wil::unique_hmodule dxcore_lib{LoadLibraryExW(L"dxcore.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)};
+  if (!dxcore_lib) {
+    return false;
+  }
+
+  using DXCoreCreateAdapterFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
+  const auto dxcore_create_adapter_factory = reinterpret_cast<DXCoreCreateAdapterFactoryFn>(
+      GetProcAddress(dxcore_lib.get(), "DXCoreCreateAdapterFactory"));
+  ORT_ENFORCE(dxcore_create_adapter_factory != nullptr, "Failed to get DXCoreCreateAdapterFactory function address.");
+
+  ComPtr<IDXCoreAdapterFactory> adapter_factory;
+  if (FAILED(dxcore_create_adapter_factory(IID_PPV_ARGS(&adapter_factory)))) {
+    return false;
+  }
+
+  ComPtr<IDXCoreAdapterList> adapter_list;
+  ORT_THROW_IF_FAILED(adapter_factory->CreateAdapterList(1, &DXCORE_ADAPTER_ATTRIBUTE_D3D12_GENERIC_ML,
+                                                         adapter_list.ReleaseAndGetAddressOf()));
+  if (adapter_list->GetAdapterCount() == 0) {
+    ORT_THROW_IF_FAILED(adapter_factory->CreateAdapterList(1, &DXCORE_ADAPTER_ATTRIBUTE_D3D12_CORE_COMPUTE,
+                                                           adapter_list.ReleaseAndGetAddressOf()));
+  }
+
+  for (uint32_t i = 0; i < adapter_list->GetAdapterCount(); ++i) {
+    ComPtr<IDXCoreAdapter> adapter;
+    ORT_THROW_IF_FAILED(adapter_list->GetAdapter(i, adapter.ReleaseAndGetAddressOf()));
+
+    bool is_hardware = false;
+    ORT_THROW_IF_FAILED(adapter->GetProperty(DXCoreAdapterProperty::IsHardware, &is_hardware));
+    if (is_hardware && adapter->IsAttributeSupported(DXCORE_ADAPTER_ATTRIBUTE_D3D12_GRAPHICS)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// Returns nullptr if no DirectML GPU is available. Each EP instance creates its own buffer allocator, whose pool
 // starts out empty.
 std::unique_ptr<IExecutionProvider> CreateDmlExecutionProvider(bool disable_memory_arena) {
+  if (!IsDmlGpuAvailable()) {
+    return nullptr;
+  }
+
   ConfigOptions config_options{};
   if (disable_memory_arena) {
     ORT_THROW_IF_ERROR(config_options.AddConfigEntry(kOrtSessionOptionsConfigDisableMemoryArena, "1"));
   }
 
-  if (auto factory = DMLProviderFactoryCreator::CreateFromDeviceOptions(config_options, nullptr, false, false)) {
-    return factory->CreateProvider();
-  }
-
-  return nullptr;
+  return DMLProviderFactoryCreator::CreateFromDeviceOptions(config_options, nullptr, false, false)->CreateProvider();
 }
 
 Dml::BucketizedBufferAllocator& GetBufferAllocator(const AllocatorPtr& allocator) {
