@@ -22,41 +22,27 @@ build.
 
 ## How it works
 
-Use the same models, inputs, authored expected outputs, and comparison policies across providers. Your target profile
-selects the plugin, its device and options, and any case exclusions, each with its reason.
+- **Cases** (`cases/`): each test case is an ONNX model with one or more datasets of inputs and expected outputs, and a
+  comparison policy for each output. Every EP runs the same cases; they're generated from definitions in the ORT
+  repository for each ORT version.
+- **Target profile**: your EP-specific configuration, such as the EP and device to select, its options, and case
+  exclusions with their reasons.
+- **Runner**: runs the cases with the ORT runtime and plugin library you supply. It's built from `src/`.
+- **Report**: JSON results for each case. The runner's exit code gives the overall result.
 
-```text
-cases + plugin target profile
-                  |
-                  v
-native runner + ORT runtime + your plugin
-                  |
-                  v
-assignment and output checks -> JSON report
-```
+The runner:
 
-Each test case packages an ONNX model with one or more datasets of inputs and authored expected outputs.
-The model describes the computation, including constant inputs (initializers); each dataset supplies the remaining
-inputs and the expected results. Comparison policies define the permitted numerical differences for each output.
-
-A case passes when its required nodes are assigned to the selected EP and every dataset produces outputs that
-meet the comparison policies. Each dataset represents one execution of the model. Graph optimizations are disabled
-to keep the test focused on the supplied graph, and your plugin cannot pass by falling back to CPU. Assignment
-checks establish ORT provider dispatch, not the plugin's internal hardware execution.
-
-The cases are generated from JSON definitions in the ORT repository, and distributed with the runner's sources in a
-kit for each ORT version. Running them needs the runner, the ORT runtime, your plugin library, the cases, and a target
-profile, but neither Python nor an ORT source checkout. Building the runner needs a Python interpreter, as described
-in [building the runner](docs/BUILDING.md).
+1. Loads the ORT runtime (`--runtime`) and registers your plugin library (`--ep-library`) with it.
+2. Selects your EP's device, as the profile specifies.
+3. For each case in `--cases` that the profile doesn't skip, runs the case on your EP.
+4. Writes the JSON report if `--report` is given, and exits with code 0 if the run passed (see
+   [results](#results-and-automation)).
 
 ## Quick start
 
 You need an ORT runtime that meets the kit's [compatibility](#compatibility) requirements and is compatible with your
-plugin. Match the host architecture and make the plugin's runtime, driver, and library
-dependencies available.
-
-Run the commands below from the kit root. They work in any shell; replace the placeholders in angle brackets with
-your paths.
+plugin. Match the host architecture and make the plugin's runtime, driver, and library dependencies available.
+Running the cases needs the runner, the ORT runtime, your plugin library, the cases, and a target profile.
 
 ### Build or obtain the runner
 
@@ -94,8 +80,11 @@ substituting CPU. See the [profile contract](docs/TEST_CONTRACTS.md#target-profi
 
 ### Run the cases
 
+Run the commands below from the kit root, replacing the placeholders in angle brackets with your paths. Quote paths
+that contain spaces as your shell requires.
+
 ```shell
-<runner> --runtime <ORT runtime library> --ep-library <plugin EP library> --profile profile.json --cases cases --report report.json
+<runner> --runtime <ORT runtime library> --ep-library <plugin EP library> --profile <plugin EP profile> --cases cases --report report.json
 ```
 
 Pass the paths of the libraries themselves. The ORT runtime library is named:
@@ -105,6 +94,12 @@ Pass the paths of the libraries themselves. The ORT runtime library is named:
 | Windows | `onnxruntime.dll` |
 | Linux | `libonnxruntime.so` |
 | macOS | `libonnxruntime.dylib` |
+
+For example, on Windows, with a runner built using the Visual Studio generator in Release configuration:
+
+```powershell
+build/runner/Release/ep_op_conformance_test_runner.exe --runtime path/to/onnxruntime.dll --ep-library path/to/my_ep.dll --profile path/to/my_ep_profile.json --cases cases --report report.json
+```
 
 The run passed if the runner exits with code 0; otherwise, check stderr and any report it wrote (see
 [results](#results-and-automation)). Run the runner with `--help` for a description of its options and exit codes.
@@ -126,6 +121,18 @@ you run a subset, has no effect and is listed in the report's
 Exclusions do not modify comparisons or allow fallback. Keep exclusions explicit and review them as your provider's
 coverage changes.
 
+## How cases run
+
+Each case runs in its own session on your EP, with:
+
+- CPU fallback disabled, so a node that your EP doesn't take fails the case instead of running on CPU.
+- Graph optimizations disabled, so your EP receives the case's graph as supplied.
+- Strict shape and type inference.
+
+A case passes when its required nodes are assigned to your EP and every dataset's outputs meet the case's comparison
+policies. The assignment check shows that ORT dispatched the nodes to your EP, not how your EP executes them
+internally. See [execution and comparison](docs/TEST_CONTRACTS.md#execution-and-comparison).
+
 ## Results and automation
 
 The runner writes a JSON report to the `--report` file, or to stdout if `--report` is omitted; diagnostics and a
@@ -143,11 +150,3 @@ Exit `2` prints a plain-text diagnostic to stderr, and a valid report is not gua
 and retain the report with the tested plugin build identity, case version, and profile. The same native invocation can
 be used on a test host without Python or an ORT checkout. See the
 [result contract](docs/TEST_CONTRACTS.md#cli-and-results).
-
-## Supported cases
-
-Cases currently use dense float32 tensors, and every case is expected to run successfully; there are no
-expected-failure cases. The runtime must provide the operator schemas for each case's domain, and your EP must support
-the operators it does not skip. Profiles do not currently
-configure custom-op library registration. See [supported models and tensors](docs/TEST_CONTRACTS.md#models-and-tensors)
-for the exact format limits.

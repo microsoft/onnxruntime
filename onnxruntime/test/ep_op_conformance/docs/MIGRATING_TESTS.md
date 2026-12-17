@@ -11,11 +11,11 @@ developer tool: export locally, review the JSON, and check it in. CI never runs 
 cases only from checked-in definitions.
 
 Enable export for one tester by calling `ConfigEpOpConformanceExport(json_path, id)` before running it, for example in
-`MathOpTest.Sub_float`:
+`MathOpTest.Pow_Float`:
 
 ```c++
-OpTester test("Sub");  // ONNX opset 7, OpTester's default
-test.ConfigEpOpConformanceExport("sub_float.json", "ai.onnx.Sub.opset7.float32_3x3");
+OpTester test("Pow");  // ONNX opset 7, OpTester's default
+test.ConfigEpOpConformanceExport("pow_float.json", "ai.onnx.Pow.opset7.float32_2x2");
 ```
 
 The exporter writes a definition file with one case, with the stable case `id`, to a new file at `json_path`, recording
@@ -71,12 +71,12 @@ added; it is not excluded from migration.
    (see [Checking EP coverage](#checking-ep-coverage)), and record that evidence in the pull request. A test that runs
    in a lane that doesn't run the cases yet can't be migrated.
 
-For example, with the export call above added to `MathOpTest.Sub_float`, rebuild and run the test to export it:
+For example, with the export call above added to `MathOpTest.Pow_Float`, rebuild and run the test to export it:
 
 ```shell
 python tools/ci_build/build.py --config Release --build_dir build --build --parallel --targets onnxruntime_provider_test
 # From the directory with ORT's binaries:
-./onnxruntime_provider_test '--gtest_filter=MathOpTest.Sub_float'
+./onnxruntime_provider_test '--gtest_filter=MathOpTest.Pow_Float'
 ```
 
 After adding the exported case to its definition file, rebuild to regenerate the cases, then run the case:
@@ -84,7 +84,7 @@ After adding the exported case to its definition file, rebuild to regenerate the
 ```shell
 python tools/ci_build/build.py --config Release --build_dir build --build --parallel --targets onnxruntime_provider_test
 # From the directory with ORT's binaries:
-./onnxruntime_provider_test '--gtest_filter=EpOpConformanceTest.*ai_onnx_Sub_opset7_float32_3x3'
+./onnxruntime_provider_test '--gtest_filter=EpOpConformanceTest.*ai_onnx_Pow_opset7_float32_2x2'
 ```
 
 Exported data does not capture arbitrary follow-up C++ assertions. The
@@ -97,6 +97,10 @@ Decide which EPs and lanes a test applies to from where its nodes actually ran, 
 have bypassed the EP. `OpTester` runs a test that passes no EP exclusions on every EP in the build, and silently skips
 an EP or falls back to CPU where the EP doesn't take a node. Check each EP's kernel registrations or op builders
 first, then confirm in CI. A run on CPU only, or with the node optimized away, skipped, or failing, doesn't count.
+
+To see where the C++ test's nodes ran, run it with `ORT_UNIT_TEST_MAIN_LOG_LEVEL=0`, which logs node placements. The
+replacement ran on an EP in a lane if its test, `EpOpConformanceTest.Run/<EP label>_<case ID>`, passed there; the
+conformance host fails a case whose node isn't assigned to the EP. A skipped test doesn't count.
 
 An EP that doesn't support a case skips it in its profile, with a reason.
 

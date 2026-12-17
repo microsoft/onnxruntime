@@ -155,11 +155,11 @@ whenever a definition or the generator changes, so the existing test-data delive
 ./onnxruntime_provider_test '--gtest_filter=EpOpConformanceTest.*'
 ```
 
-There is one test per built-in EP in the build and case, named `<EP label>_<case ID>` with non-alphanumeric
-characters replaced by `_`. The EP label is the EP name, or `CUDANHWCExecutionProvider` and
-`CoreMLExecutionProvider_MLProgram` for those `OpTester` variants. In TensorRT builds, as with `OpTester`, only the
-TensorRT EP runs. A build without generated cases reports a single skipped test; a build that generated them fails
-if they are missing at run time. An EP whose factory returns no provider in the current environment is skipped.
+There is one test per [supported built-in EP](../providers/ep_op_conformance_test.cc) in the build and case, named
+`<EP label>_<case ID>` with non-alphanumeric characters replaced by `_`. The EP label is the EP name, or
+`CUDANHWCExecutionProvider` and `CoreMLExecutionProvider_MLProgram` for those `OpTester` variants. A build without
+generated cases reports a single skipped test; a build that generated them fails if they are missing at run time. An EP
+whose factory returns no provider in the current environment is skipped.
 
 Exclusions for built-in EPs live in [built-in profiles](docs/TEST_CONTRACTS.md#built-in-profiles) in
 [`profiles/`](profiles/README.md). Plugin EPs are tested with the standalone runner and
