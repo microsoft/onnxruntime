@@ -3464,6 +3464,18 @@ TEST(WebGpuContextTest, CanMapDeviceLocalMemory) {
 }
 #endif  // !defined(__wasm__)
 
+TEST(WebGpuContextTest, DefaultValidationModeMatchesPlatformAndBuildType) {
+  webgpu::WebGpuContextConfig config{};
+#ifndef NDEBUG
+  EXPECT_EQ(config.validation_mode, webgpu::ValidationMode::Full);
+#elif defined(__wasm__)
+  EXPECT_EQ(config.validation_mode, webgpu::ValidationMode::Disabled);
+#else
+  EXPECT_EQ(config.validation_mode, webgpu::ValidationMode::Basic);
+#endif
+  EXPECT_FALSE(config.validation_mode_explicitly_set);
+}
+
 }  // namespace
 }  // namespace test
 }  // namespace onnxruntime

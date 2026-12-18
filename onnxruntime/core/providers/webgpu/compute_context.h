@@ -149,6 +149,15 @@ class ComputeContextBase {
     return webgpu_context_.Run(*this, program);
   }
 
+  //
+  // Copy data from a tensor to another tensor.
+  //
+  // This method assumes that both tensors have the same data size.
+  //
+  inline Status CopyTensor(const Tensor& src, Tensor& dst) {
+    return op_kernel_.Info().GetDataTransferManager().CopyTensor(src, dst);
+  }
+
   inline Status FlushAndWaitChecked() {
     return webgpu_context_.FlushAndWaitChecked(ep_.BufferManager(), ep_.Recording());
   }
@@ -235,15 +244,6 @@ class ComputeContext final : public ComputeContextBase {
   // not an Env shared allocator or a new allocator created for each tensor.
   //
   Tensor CreateGPUTensor(MLDataType data_type, const TensorShape& shape);
-
-  //
-  // Copy data from a tensor to another tensor.
-  //
-  // This method assumes that both tensors have the same data size.
-  //
-  inline Status CopyTensor(const Tensor& src, Tensor& dst) {
-    return op_kernel_.Info().GetDataTransferManager().CopyTensor(src, dst);
-  }
 
   //
   // Fill a GPU tensor with zeros.
