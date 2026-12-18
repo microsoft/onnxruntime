@@ -113,6 +113,12 @@ common::Status GraphTransformerManager::ApplyTransformers(Graph& graph, Transfor
 
       bool modified = false;
       const bool defer_resolve = transformer->CanDeferGraphResolve();
+#if !defined(ORT_MINIMAL_BUILD)
+      if (resolve_pending && !defer_resolve) {
+        ORT_RETURN_IF_ERROR(graph.Resolve());
+        resolve_pending = false;
+      }
+#endif
       LOGS(logger, VERBOSE) << "Applying graph transformer " << transformer->Name()
                             << " on step " << (step + 1) << ".";
       ORT_RETURN_IF_ERROR(transformer->Apply(graph, modified, logger, defer_resolve));

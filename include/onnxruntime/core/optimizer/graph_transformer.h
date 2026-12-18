@@ -45,17 +45,20 @@ class GraphTransformer {
 
   virtual bool ShouldOnlyApplyOnce() const { return false; }
 
-  /** Returns true if Graph::Resolve() can be deferred to the end of the current GraphTransformerManager step
-      after this transformer modifies the graph.
+  /** Returns true if Graph::Resolve() can be deferred across this transformer in GraphTransformerManager.
 
-      A transformer should only return true when ALL of the following hold:
+      GraphTransformerManager flushes any pending deferred Graph::Resolve() before running a transformer
+      that returns false, and at the end of the step. A transformer should only return true when ALL of
+      the following hold:
       1. It leaves all graph edges, topological connectivity, and producer/consumer NodeArg lookups
          (via AddConsumerNode/RemoveConsumerNode/UpdateProducerNode) valid, unlike transformers that
          rely on Graph::Resolve() to rebuild connections or lookups.
       2. It preserves valid types and shapes on all modified/output NodeArgs (e.g., by reusing existing
          NodeArgs rather than introducing untyped/unshaped ones).
-      3. No subsequent transformer in the same step depends on OpSchema / SinceVersion() being bound on
-         any newly added nodes before the end-of-step Graph::Resolve() runs. */
+      3. It binds OpSchemas on any newly added nodes (via SetOpSchemaFromRegistryForNode) so later
+         same-step transformers never observe null Op() pointers.
+      4. It can safely run when an immediately preceding defer-capable transformer left a pending resolve
+         (i.e., it does not require !graph.GraphResolveNeeded()). */
   virtual bool CanDeferGraphResolve() const { return false; }
 
   /** Returns operator types such that at least one must be present in the graph (or its subgraphs)
