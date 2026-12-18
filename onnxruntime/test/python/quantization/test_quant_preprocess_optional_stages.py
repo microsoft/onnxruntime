@@ -2,6 +2,8 @@
 # Licensed under the MIT License.
 
 import itertools
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -27,6 +29,36 @@ class TestQuantPreprocessOptionalStages(unittest.TestCase):
             [onnx.numpy_helper.from_array(np.array([[1, 2, 3, 4]], dtype=np.float32), "bias")],
         )
         return onnx.helper.make_model(graph, opset_imports=[onnx.helper.make_opsetid("", 13)], ir_version=9)
+
+    def test_cli_accepts_explicit_false_for_each_stage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            model = root / "input.onnx"
+            onnx.save_model(self.make_model(), model)
+            flags = ["--skip_optimization", "--skip_onnx_shape", "--skip_symbolic_shape"]
+            for active_stage in flags:
+                with self.subTest(active_stage=active_stage):
+                    output = root / f"{active_stage}.onnx"
+                    args = [arg for flag in flags for arg in (flag, "False" if flag == active_stage else "True")]
+                    subprocess.run(
+                        [
+                            sys.executable,
+                            "-m",
+                            "onnxruntime.quantization.preprocess",
+                            "--input",
+                            str(model),
+                            "--output",
+                            str(output),
+                            *args,
+                        ],
+                        check=True,
+                    )
+                    processed = onnx.load_model(output)
+                    onnx.checker.check_model(processed)
+                    self.assertEqual(
+                        [node.op_type for node in processed.graph.node],
+                        ["Add"] if active_stage == "--skip_optimization" else ["Identity", "Add"],
+                    )
 
     def test_optional_stages_preserve_optimization_and_output(self):
         for skip_symbolic_shape, skip_onnx_shape, skip_optimization, use_model_proto in itertools.product(
