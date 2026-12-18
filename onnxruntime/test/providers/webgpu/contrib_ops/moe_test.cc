@@ -944,11 +944,13 @@ TEST(MoETest, QMoETest_WebGPU_Int4Block32SmallMExpertOffsets) {
   const auto log = testing::internal::GetCapturedStderr();
   logging::LoggingManager::SetDefaultLoggerSeverity(severity);
 
-  EXPECT_NE(log.find("Starting program \""), std::string::npos) << "No shader dispatch was observed.";
 #if !defined(__ANDROID__)
+  // ORT logs to logcat rather than stderr on Android, so the dispatch
+  // assertions are desktop-only; the numeric check above runs everywhere.
   // Prefix match: the logged name includes the cache hint. WideTile cannot
   // claim this shape (num_rows < kMinMForTileOptimization), so the
   // MatMulNBits-family program observed here is the generic kernel.
+  EXPECT_NE(log.find("Starting program \""), std::string::npos) << "No shader dispatch was observed.";
   EXPECT_NE(log.find("Starting program \"MatMulNBits"), std::string::npos)
       << "QMoE projections did not route through the MatMulNBits program.";
 #endif
