@@ -18,8 +18,10 @@ bool MoEPackedExl3PrefillPipeEnabled();
 #if defined(__CUDACC__)
 __device__ __forceinline__ float ScaleMoEPackedTrellisOutput(float value, float channel_scale, float expert_scale) {
   const float scaled = value * channel_scale;
-  if (isinf(scaled) && fabsf(expert_scale) < 1.0f) {
-    // A small expert scale can bring an overflowing intermediate back into range.
+  const float abs_expert_scale = fabsf(expert_scale);
+  // The expert scale can bring an intermediate that overflowed or underflowed back into range.
+  if ((isinf(scaled) && abs_expert_scale < 1.0f) ||
+      (abs_expert_scale > 1.0f && fabsf(scaled) < 1.17549435e-38f && value != 0.0f && channel_scale != 0.0f)) {
     return static_cast<float>(static_cast<double>(value) * channel_scale * expert_scale);
   }
   return scaled * expert_scale;

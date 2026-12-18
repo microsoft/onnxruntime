@@ -1438,20 +1438,23 @@ class TestGgufPackedOps(unittest.TestCase):
         # (192 routes) take 32-route tiles with 512-element K chunks, and 520 rows (2080 routes) take 64-route tiles
         # with 256-element K chunks, so later chunks start past the first superblock. Every warp spans eight gate/up
         # rows: Q6_K rows are 4-byte aligned at hidden=512 but alternate at 768, as Q8_0 rows do at 800 but not at 768.
-        # Scales keep the weight spread near 0.04-0.08 for every type.
+        # Scales keep the weight spread near 0.04-0.08 for every type. The Q4_K/Q5_K case also covers the Q5_K
+        # down-projection decoder in 32- and 64-route FC2 tiles.
+        q4_k, q5_k = (12, 256, 144), (13, 256, 176)
         cases = (
-            ((14, 256, 210), 2**-14, 512),
-            ((14, 256, 210), 2**-14, 768),
-            ((8, 32, 34), 2**-11, 768),
-            ((8, 32, 34), 2**-11, 800),
-            ((12, 256, 144), 2**-13, 768),
-            ((11, 256, 110), 2**-10, 768),
-            ((21, 256, 110), 2**-11, 768),
+            (((14, 256, 210),) * 3, 2**-14, 512),
+            (((14, 256, 210),) * 3, 2**-14, 768),
+            (((8, 32, 34),) * 3, 2**-11, 768),
+            (((8, 32, 34),) * 3, 2**-11, 800),
+            ((q4_k,) * 3, 2**-13, 768),
+            ((q4_k, q4_k, q5_k), 2**-13, 768),
+            (((11, 256, 110),) * 3, 2**-10, 768),
+            (((21, 256, 110),) * 3, 2**-11, 768),
         )
-        for fmt, quant_scale, hidden in cases:
-            with self.subTest(gtype=fmt[0], hidden=hidden):
+        for formats, quant_scale, hidden in cases:
+            with self.subTest(formats=formats, hidden=hidden):
                 self._check_moe(
-                    16, hidden, 256, TensorProto.BFLOAT16, (fmt,) * 3, (48, 520), True, quant_scale=quant_scale
+                    16, hidden, 256, TensorProto.BFLOAT16, formats, (48, 520), True, quant_scale=quant_scale
                 )
 
     def test_moe_packed_sm90_wgmma_prefill(self):
@@ -4445,7 +4448,7 @@ class TestGgufPackedOps(unittest.TestCase):
         if output_path is None:
             disabled, enabled = _run_cuda_mode_subprocesses(
                 f"{type(self).__name__}.{self._testMethodName}",
-                ("ORT_MOE_PACKED_DECODE_PIPE", "ORT_MOE_PACKED_SM120A_DECODE_PIPE"),
+                ("ORT_MOE_PACKED_DECODE_PIPE", "ORT_MOE_PACKED_SM120A_DECODE_PIPE", "ORT_MOE_PACKED_ALLGPU_PIPE"),
             )
             self.assertEqual(disabled.keys(), enabled.keys())
             for case in disabled:

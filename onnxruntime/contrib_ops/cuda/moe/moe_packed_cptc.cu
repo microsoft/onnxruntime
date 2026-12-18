@@ -727,10 +727,12 @@ __global__ __launch_bounds__(kCptcPrefillThreads, 2) void PrepareMoEPackedCptcPr
     const int* __restrict__ sorted_routes,
     const MoEPackedTile* __restrict__ tiles,
     const int* __restrict__ d_num_tiles,
+    int tile_offset,
     MoEPackedParams p,
     int8_t* __restrict__ packed_acts,
     float* __restrict__ act_scales) {
-  const int tile_idx = static_cast<int>(blockIdx.y);
+  const int local_tile = static_cast<int>(blockIdx.y);
+  const int tile_idx = tile_offset + local_tile;
   if (tile_idx >= *d_num_tiles) return;
   const int b = static_cast<int>(blockIdx.x);
 
@@ -787,7 +789,7 @@ __global__ __launch_bounds__(kCptcPrefillThreads, 2) void PrepareMoEPackedCptcPr
   }
   __syncthreads();
 
-  const size_t blk_idx = static_cast<size_t>(tile_idx) * nblk + b;
+  const size_t blk_idx = static_cast<size_t>(local_tile) * nblk + b;
   uint4* dst_b = reinterpret_cast<uint4*>(packed_acts + blk_idx * (kRoutes * 128));
   const uint4* src_b = reinterpret_cast<const uint4*>(sm_b);
   dst_b[tid] = src_b[tid];
@@ -807,19 +809,22 @@ __global__ __launch_bounds__(kCptcPrefillThreads, 2) void MoEPackedCptcPrefillPi
     const int* __restrict__ sorted_routes,
     const MoEPackedTile* __restrict__ tiles,
     const int* __restrict__ d_num_tiles,
+    int tile_offset,
+    int batch_tiles,
     MoEPackedParams p,
     CudaT* __restrict__ out) {
   int ch_blk = static_cast<int>(blockIdx.x);
-  int tile_idx = static_cast<int>(blockIdx.y);
+  int local_tile = static_cast<int>(blockIdx.y);
   if ((gridDim.y & 3u) == 0u && gridDim.y >= 16u) {
     const uint32_t cta_lin = blockIdx.y * gridDim.x + blockIdx.x;
     const uint32_t span = gridDim.x * 4u;
     const uint32_t tgrp = cta_lin / span;
     const uint32_t rem = cta_lin - tgrp * span;
     ch_blk = static_cast<int>(rem >> 2);
-    tile_idx = static_cast<int>((tgrp << 2) + (rem & 3u));
+    local_tile = static_cast<int>((tgrp << 2) + (rem & 3u));
   }
-  if (tile_idx >= *d_num_tiles) return;
+  const int tile_idx = tile_offset + local_tile;
+  if (local_tile >= batch_tiles || tile_idx >= *d_num_tiles) return;
 
   using Plan = CptcPrefillPipePlan<B>;
   constexpr int kRoutes = 64;
@@ -875,8 +880,8 @@ __global__ __launch_bounds__(kCptcPrefillThreads, 2) void MoEPackedCptcPrefillPi
   const uint32_t smem_base = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
   const int64_t stage_code_step = static_cast<int64_t>(8) * n_tiles * kTileWords;
   const uint32_t* act_base =
-      reinterpret_cast<const uint32_t*>(packed_acts + static_cast<size_t>(tile_idx) * nblk * (kRoutes * 128));
-  const float* sc_base = act_scales + static_cast<size_t>(tile_idx) * nblk * kRoutes;
+      reinterpret_cast<const uint32_t*>(packed_acts + static_cast<size_t>(local_tile) * nblk * (kRoutes * 128));
+  const float* sc_base = act_scales + static_cast<size_t>(local_tile) * nblk * kRoutes;
 
   const uint32_t* code_src[kCodeCopies];
   uint32_t code_dst[kCodeCopies];
@@ -1545,32 +1550,39 @@ Status LaunchCptcFc1(cudaStream_t stream, const CudaT* input, const uint8_t* gat
                                    ? p.up_exp_stride_bytes
                                    : static_cast<int64_t>(p.inter_size) * p.up_row_bytes;
       const size_t nblk = static_cast<size_t>(p.hidden_size >> 7);
-      const size_t acts_bytes = ((static_cast<size_t>(launch_tiles) * 64 * p.hidden_size) + 255u) & ~size_t{255u};
-      const size_t scales_bytes =
-          ((static_cast<size_t>(launch_tiles) * nblk * 64 * sizeof(float)) + 255u) & ~size_t{255u};
+      // INT8 activations plus one FP32 scale per route and 128-wide block; 512 bytes cover both 256-byte roundings.
+      const size_t per_tile_bytes =
+          static_cast<size_t>(64) * static_cast<size_t>(p.hidden_size) + nblk * 64 * sizeof(float);
       const bool aligned = gate_ptrs == nullptr && up_ptrs == nullptr && p.borrowed_weights == nullptr &&
                            (reinterpret_cast<uintptr_t>(gate_bank) & 15u) == 0 &&
                            (reinterpret_cast<uintptr_t>(up_bank) & 15u) == 0 &&
                            (g_stride & 15) == 0 && (u_stride & 15) == 0;
       if (use_prefill_64 && !use_prefill_128 && MoEPackedCptcPrefillPipeEnabled() && aligned && up_scratch != nullptr &&
-          acts_bytes + scales_bytes <= fc2_out_bytes) {
-        int8_t* packed_acts = reinterpret_cast<int8_t*>(up_scratch);
-        float* act_scales = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(up_scratch) + acts_bytes);
-        const dim3 prep_grid(static_cast<unsigned int>(nblk), static_cast<unsigned int>(launch_tiles));
-        const int launch_tiles_aligned = (launch_tiles >= 16) ? ((launch_tiles + 3) & ~3) : launch_tiles;
-        const dim3 gemm_grid(static_cast<unsigned int>(p.inter_size / 128),
-                             static_cast<unsigned int>(launch_tiles_aligned));
+          fc2_out_bytes >= per_tile_bytes + 512) {
+        const int max_batch_tiles = std::max(1, static_cast<int>((fc2_out_bytes - 512) / per_tile_bytes));
         constexpr size_t kSmem = static_cast<size_t>(CptcPrefillPipePlan<B>::kSmemBytes);
         ORT_RETURN_IF_ERROR((CptcPrepareKernel<&MoEPackedCptcPrefillPipeKernel<CudaT, B, 0>>(kSmem)));
         ORT_RETURN_IF_ERROR((CptcPrepareKernel<&MoEPackedCptcPrefillPipeKernel<CudaT, B, 1>>(kSmem)));
-        PrepareMoEPackedCptcPrefillActsKernel<CudaT, B, 0><<<prep_grid, kCptcPrefillThreads, 0, stream>>>(
-            input, gate_bank, gate_ptrs, sorted_routes, tiles, d_num_tiles, p, packed_acts, act_scales);
-        MoEPackedCptcPrefillPipeKernel<CudaT, B, 0><<<gemm_grid, kCptcPrefillThreads, kSmem, stream>>>(
-            packed_acts, act_scales, gate_bank, gate_ptrs, sorted_routes, tiles, d_num_tiles, p, fc1_out);
-        PrepareMoEPackedCptcPrefillActsKernel<CudaT, B, 1><<<prep_grid, kCptcPrefillThreads, 0, stream>>>(
-            input, up_bank, up_ptrs, sorted_routes, tiles, d_num_tiles, p, packed_acts, act_scales);
-        MoEPackedCptcPrefillPipeKernel<CudaT, B, 1><<<gemm_grid, kCptcPrefillThreads, kSmem, stream>>>(
-            packed_acts, act_scales, up_bank, up_ptrs, sorted_routes, tiles, d_num_tiles, p, fc1_out);
+        for (int t0 = 0; t0 < launch_tiles; t0 += max_batch_tiles) {
+          const int cur_tiles = std::min(max_batch_tiles, launch_tiles - t0);
+          const size_t acts_bytes = ((static_cast<size_t>(cur_tiles) * 64 * p.hidden_size) + 255u) & ~size_t{255u};
+          int8_t* packed_acts = reinterpret_cast<int8_t*>(up_scratch);
+          float* act_scales = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(up_scratch) + acts_bytes);
+          const dim3 prep_grid(static_cast<unsigned int>(nblk), static_cast<unsigned int>(cur_tiles));
+          const int cur_tiles_aligned = (cur_tiles >= 16) ? ((cur_tiles + 3) & ~3) : cur_tiles;
+          const dim3 gemm_grid(static_cast<unsigned int>(p.inter_size / 128),
+                               static_cast<unsigned int>(cur_tiles_aligned));
+          PrepareMoEPackedCptcPrefillActsKernel<CudaT, B, 0><<<prep_grid, kCptcPrefillThreads, 0, stream>>>(
+              input, gate_bank, gate_ptrs, sorted_routes, tiles, d_num_tiles, t0, p, packed_acts, act_scales);
+          MoEPackedCptcPrefillPipeKernel<CudaT, B, 0><<<gemm_grid, kCptcPrefillThreads, kSmem, stream>>>(
+              packed_acts, act_scales, gate_bank, gate_ptrs, sorted_routes, tiles, d_num_tiles, t0, cur_tiles, p,
+              fc1_out);
+          PrepareMoEPackedCptcPrefillActsKernel<CudaT, B, 1><<<prep_grid, kCptcPrefillThreads, 0, stream>>>(
+              input, up_bank, up_ptrs, sorted_routes, tiles, d_num_tiles, t0, p, packed_acts, act_scales);
+          MoEPackedCptcPrefillPipeKernel<CudaT, B, 1><<<gemm_grid, kCptcPrefillThreads, kSmem, stream>>>(
+              packed_acts, act_scales, up_bank, up_ptrs, sorted_routes, tiles, d_num_tiles, t0, cur_tiles, p,
+              fc1_out);
+        }
         return CUDA_CALL(cudaGetLastError());
       }
     }
@@ -1699,9 +1711,10 @@ Status LaunchCptcFc2(cudaStream_t stream, const CudaT* fc1_out, const uint8_t* d
         constexpr size_t kSmem = static_cast<size_t>(CptcPrefillPipePlan<B>::kSmemBytes);
         ORT_RETURN_IF_ERROR((CptcPrepareKernel<&MoEPackedCptcPrefillPipeKernel<CudaT, B, 2>>(kSmem)));
         PrepareMoEPackedCptcPrefillActsKernel<CudaT, B, 2><<<prep_grid, kCptcPrefillThreads, 0, stream>>>(
-            fc1_out, down_bank, down_ptrs, sorted_routes, tiles, d_num_tiles, p, packed_acts, act_scales);
+            fc1_out, down_bank, down_ptrs, sorted_routes, tiles, d_num_tiles, 0, p, packed_acts, act_scales);
         MoEPackedCptcPrefillPipeKernel<CudaT, B, 2><<<gemm_grid, kCptcPrefillThreads, kSmem, stream>>>(
-            packed_acts, act_scales, down_bank, down_ptrs, sorted_routes, tiles, d_num_tiles, p, fc2_out);
+            packed_acts, act_scales, down_bank, down_ptrs, sorted_routes, tiles, d_num_tiles, 0, launch_tiles, p,
+            fc2_out);
         return CUDA_CALL(cudaGetLastError());
       }
     }

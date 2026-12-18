@@ -68,6 +68,29 @@ def _create_session(model, provider: str, allow_unrounded_gemv=None):
     return ort.InferenceSession(model.SerializeToString(), sess_options=so, providers=[provider])
 
 
+_SUBPROCESS_TEST_RUNNER = """
+import os
+import runpy
+import sys
+try:
+    import torch  # Load PyTorch's bundled CUDA DLLs before importing the test module on Windows.
+except ImportError:
+    pass
+test_file = sys.argv.pop(1)
+sys.path.insert(0, os.path.dirname(test_file))
+runpy.run_path(test_file, run_name="__main__")
+"""
+
+
+def _run_trellis_tests_in_subprocess(test_names, env_overrides):
+    """Runs tests in a fresh process so CUDA dispatch switches, which are cached at first use, take effect."""
+    subprocess.run(
+        [sys.executable, "-c", _SUBPROCESS_TEST_RUNNER, __file__, *test_names],
+        env={**os.environ, **env_overrides},
+        check=True,
+    )
+
+
 def _decode_exl3_reference(codes: np.ndarray, rate: float, k: int, n: int) -> np.ndarray:
     """Bit-by-bit ring reference, including the native fp16 mul1 rounding."""
     words = np.ascontiguousarray(codes).ravel().view(np.uint32).reshape(-1, int(8 * rate))
@@ -1478,30 +1501,20 @@ class TestExl3MoEPacked(unittest.TestCase):
                     got = sess.run(None, {"X_f32": x, "R_f32": logits})[0]
                     self._check(got, _exl3_moe_reference(x, logits, gate_w, up_w, down_w, 8, dtype))
 
-    def test_exl3_moe_prefill_128_route_tiles_without_pipe(self):
-        # The dispatch switches are cached at first use, so test the non-pipelined tiles in a fresh process.
-        runner = """
-import os
-import runpy
-import sys
-try:
-    import torch  # Load PyTorch's bundled CUDA DLLs before importing the test module on Windows.
-except ImportError:
-    pass
-test_file = sys.argv.pop(1)
-sys.path.insert(0, os.path.dirname(test_file))
-runpy.run_path(test_file, run_name="__main__")
-"""
-        env = {
-            **os.environ,
-            "ORT_MOE_EXL3_PREFILL_PIPE": "0",
-            "ORT_MOE_PACKED_PREFILL_TILE64_MIN_ROUTES": "2048",
-            "ORT_MOE_TRELLIS_PREFILL_128_MIN_ROUTES": "2048",
-        }
-        subprocess.run(
-            [sys.executable, "-c", runner, __file__, "TestExl3MoEPacked.test_exl3_moe_prefill_64_route_tiles_parity"],
-            env=env,
-            check=True,
+    def test_trellis_moe_prefill_128_route_tiles_without_pipe(self):
+        # The dispatch switches are cached at first use, so test the non-pipelined tiles in a fresh process. The CPTC
+        # test covers full and partial 128-route tiles with fractional rates, SwiGLU and SiTU.
+        _run_trellis_tests_in_subprocess(
+            (
+                "TestExl3MoEPacked.test_exl3_moe_prefill_64_route_tiles_parity",
+                "TestCptcPackedOps.test_cptc_moe_decode_and_prefill_swiglu_and_situ",
+            ),
+            {
+                "ORT_MOE_EXL3_PREFILL_PIPE": "0",
+                "ORT_MOE_CPTC_PREFILL_PIPE": "0",
+                "ORT_MOE_PACKED_PREFILL_TILE64_MIN_ROUTES": "2048",
+                "ORT_MOE_TRELLIS_PREFILL_128_MIN_ROUTES": "2048",
+            },
         )
 
     def test_rel_paged_attention_fp16_kv_cp_async_parity(self):
@@ -2527,6 +2540,63 @@ for out in outputs:
                             rel_rms = float(np.sqrt(np.mean((got - ref) ** 2) / (np.mean(ref**2) + 1e-12)))
                             self.assertLess(rel_rms, 2e-2)
 
+    def test_cptc_moe_split_fc1_decode_parity(self):
+        """hidden >= inter selects split FC1 decode kernels; compare them with the fused FC1 kernel."""
+        output_path = os.environ.get("_ORT_TRELLIS_TEST_OUTPUT")
+        if output_path is None:
+            results = {}
+            with tempfile.TemporaryDirectory() as work_dir:
+                for value in ("0", "1"):
+                    path = os.path.join(work_dir, f"{value}.npz")
+                    _run_trellis_tests_in_subprocess(
+                        (f"{type(self).__name__}.{self._testMethodName}",),
+                        {"ORT_MOE_TRELLIS_SPLIT_FC1": value, "_ORT_TRELLIS_TEST_OUTPUT": path},
+                    )
+                    with np.load(path) as outputs:
+                        results[value] = {key: outputs[key] for key in outputs.files}
+            fused, split = results["0"], results["1"]
+            self.assertEqual(fused.keys(), split.keys())
+            for case in fused:
+                with self.subTest(case=case):
+                    np.testing.assert_allclose(split[case], fused[case], rtol=1e-2, atol=1e-3)
+            return
+
+        rng = np.random.default_rng(5160)
+        hidden, inter = 512, 256
+        results = {}
+        for rate_idx, rates in enumerate(self.rates):
+            gate, gate_w = _make_cptc_moe_bank(rng, self.num_experts, rates[0], hidden, inter)
+            up, up_w = _make_cptc_moe_bank(rng, self.num_experts, rates[0], hidden, inter)
+            down, down_w = _make_cptc_moe_bank(rng, self.num_experts, rates[1], inter, hidden)
+            types = (_cptc_type(rates[0]), _cptc_type(rates[1]))
+            for act in ("swiglu", "situ"):
+                top_k = 8 if act == "situ" else self.top_k
+                for dtype in (TensorProto.FLOAT16, TensorProto.BFLOAT16):
+                    model = _cptc_moe_model(
+                        self.num_experts,
+                        hidden,
+                        inter,
+                        top_k,
+                        dtype,
+                        types,
+                        (gate.shape[2], down.shape[2]),
+                        activation_type=act,
+                    )
+                    sess = _create_session(model, "CUDAExecutionProvider")
+                    # Fewer than 256 routes stay on the decode kernels; these row counts leave partial route tiles.
+                    for rows in (1, 3, 17):
+                        with self.subTest(rates=rates, act=act, dtype=dtype, rows=rows):
+                            x = rng.normal(0, 0.3, (rows, hidden)).astype(np.float32)
+                            logits = rng.normal(0, 1, (rows, self.num_experts)).astype(np.float32)
+                            got = sess.run(None, {"X_f32": x, "R_f32": logits, "G": gate, "U": up, "D": down})[0]
+                            ref = _cptc_moe_reference(
+                                x, logits, gate_w, up_w, down_w, top_k, dtype, activation_type=act
+                            )
+                            rel_rms = float(np.sqrt(np.mean((got - ref) ** 2) / (np.mean(ref**2) + 1e-12)))
+                            self.assertLess(rel_rms, 2e-2)
+                            results[f"r{rate_idx}_{act}_{dtype}_{rows}"] = got
+        np.savez(output_path, **results)
+
     def test_trellis_moe_prefill_extreme_channel_and_expert_scales(self):
         rng = np.random.default_rng(5159)
         experts, hidden, inter, rate = 8, 128, 1024, 3
@@ -2589,6 +2659,15 @@ for out in outputs:
                 # Moving the same power of two between the two down scales must not change the finite result.
                 expected = run(sess, x, gate, up, with_svh(down, 1.0), 2.0**55, 2.0**-100)
                 got = run(sess, x, gate, up, down_large, 2.0**55, 2.0**-115)
+                self.assertTrue(np.isfinite(expected).all())
+                self.assertTrue(np.any(expected != 0))
+                np.testing.assert_array_equal(got, expected)
+
+                # Tiny activations make the gate/up projections underflow if the smallest fp16 svh is applied before
+                # an amplifying expert scale. Moving the same power of two into GUScale must not change the result.
+                x_tiny = np.full_like(x, 2.0**-122)
+                expected = run(sess, x_tiny, with_svh(gate, 1.0), with_svh(up, 1.0), down, 2.0**100, 1.0)
+                got = run(sess, x_tiny, with_svh(gate, 2.0**-24), with_svh(up, 2.0**-24), down, 2.0**124, 1.0)
                 self.assertTrue(np.isfinite(expected).all())
                 self.assertTrue(np.any(expected != 0))
                 np.testing.assert_array_equal(got, expected)
