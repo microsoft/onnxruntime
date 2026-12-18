@@ -632,13 +632,29 @@ TEST(TransposeOptimizerTests, TestResizeSizeRoi) {
 }
 
 TEST(TransposeOptimizerTests, TestResizeRoiScalesZeroRank0) {
+  bool overridable = false;
   auto build_test_case_1 = [&](ModelTestBuilder& builder) {
     auto* input = builder.MakeInput<uint8_t>({1, 512, 512, 3},
                                              std::numeric_limits<uint8_t>::min(),
                                              std::numeric_limits<uint8_t>::max());
-    auto* resize_in_roi = builder.MakeInitializer<float>({0}, {});
-    auto* resize_in_scales = builder.MakeInitializer<float>({0}, {});
+    NodeArg* resize_in_roi;
+    NodeArg* resize_in_scales;
+    if (overridable) {
+      resize_in_roi = builder.MakeInput<float>({0}, {});
+      resize_in_scales = builder.MakeInput<float>({0}, {});
+      for (auto* input : {resize_in_roi, resize_in_scales}) {
+        ONNX_NAMESPACE::TensorProto tensor_proto;
+        tensor_proto.set_name(input->Name());
+        tensor_proto.set_data_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+        tensor_proto.add_dims(0);
+        builder.graph_.AddInitializedTensor(tensor_proto);
+      }
+    } else {
+      resize_in_roi = builder.MakeInitializer<float>({0}, {});
+      resize_in_scales = builder.MakeInitializer<float>({0}, {});
+    }
     auto* resize_in_sizes = builder.MakeInitializer<int64_t>({4}, {1, 256, 32, 32});
+    if (overridable) builder.graph_.SetInputs({input, resize_in_roi, resize_in_scales});
 
     auto* transpose1_out_transposed = builder.MakeIntermediate();
     auto* resize_out_Y = builder.MakeIntermediate();
@@ -656,6 +672,7 @@ TEST(TransposeOptimizerTests, TestResizeRoiScalesZeroRank0) {
   auto check_optimized_graph_1 = [&](InferenceSessionWrapper& session) {
     int transpose_cost = EstimateTransposeCost(session.GetGraph());
     EXPECT_EQ(transpose_cost, 0);
+    EXPECT_EQ(CountOpsInGraph(session.GetGraph())["Gather"], 0);
   };
 
   TransformerTester(build_test_case_1,
@@ -665,6 +682,13 @@ TEST(TransposeOptimizerTests, TestResizeRoiScalesZeroRank0) {
                     // assigned to the CPU EP first
                     TransformerLevel::Level2,
                     {12, 18});
+
+  overridable = true;
+  TransformerTester(build_test_case_1,
+                    check_optimized_graph_1,
+                    TransformerLevel::Default,
+                    TransformerLevel::Level2,
+                    11);
 }
 
 TEST(TransposeOptimizerTests, TestResizeNonconst) {
