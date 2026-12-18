@@ -103,7 +103,44 @@ void TestQuantizedMatMulScale(const std::vector<int64_t>& a_dims, const std::vec
     }
   }
 }
+
+void TestDeferredScaleWithBias(bool dynamic, OpTester::ExpectResult expected_result, const char* expected_error) {
+  OpTester test(dynamic ? "DynamicQuantizeMatMul" : "MatMulIntegerToFloat", 1, kMSDomain);
+  if (dynamic) {
+    test.AddInput<float>("A", {2, 2}, {1.f, 1.f, 1.f, 1.f});
+  } else {
+    test.AddInput<uint8_t>("A", {2, 2}, {1, 1, 1, 1});
+  }
+  test.AddInput<int8_t>("B", {2, 3}, {1, 1, 1, 1, 1, 1}, true);
+  if (!dynamic) {
+    test.AddInput<float>("a_scale", {}, {1.f}, true);
+  }
+  test.AddInput<float>("b_scale", {2, 1}, {0.5f, 1.5f}, true);
+  if (!dynamic) {
+    test.AddOptionalInputEdge<uint8_t>();
+  }
+  test.AddOptionalInputEdge<int8_t>();
+  test.AddInput<float>("bias", {3}, {1.f, 1.f, 1.f}, true);
+  test.AddOutput<float>("Y", {2, 3}, {2.f, 2.f, 2.f, 4.f, 4.f, 4.f});
+  test.ConfigEp(DefaultCpuExecutionProvider()).Config(expected_result, expected_error).RunWithConfig();
+}
 }  // namespace
+
+TEST(QuantizedMatMulScaleTest, RejectDeferredScaleWithBias) {
+  for (bool dynamic : {false, true}) {
+    SCOPED_TRACE(dynamic);
+    TestDeferredScaleWithBias(dynamic, OpTester::ExpectResult::kExpectFailure,
+                              "Bias with deferred scaling is not supported");
+  }
+}
+
+// Re-enable when https://github.com/microsoft/onnxruntime/issues/34695 is fixed.
+TEST(QuantizedMatMulScaleTest, DISABLED_ApplyBiasAfterDeferredScale) {
+  for (bool dynamic : {false, true}) {
+    SCOPED_TRACE(dynamic);
+    TestDeferredScaleWithBias(dynamic, OpTester::ExpectResult::kExpectSuccess, "");
+  }
+}
 
 TEST(QuantizedMatMulScaleTest, RejectOutputExpansion) {
   constexpr const char* error = "must not expand the output shape";

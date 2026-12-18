@@ -72,7 +72,8 @@ class MatMulIntegerToFloatBase : public MatMulIntegerBase {
                        const Tensor* b_tensor,
                        const Tensor* b_scale,
                        const Tensor* b_zp,
-                       const Tensor* bias_tensor) const;
+                       const Tensor* bias_tensor,
+                       bool has_deferred_scale) const;
 };
 
 Status MatMulIntegerToFloatBase::ComputeCommon(OpKernelContext* ctx,
@@ -84,7 +85,8 @@ Status MatMulIntegerToFloatBase::ComputeCommon(OpKernelContext* ctx,
                                                const Tensor* b_tensor,
                                                const Tensor* b_scale_tensor,
                                                const Tensor* b_zp_constant_tensor,
-                                               const Tensor* bias_tensor) const {
+                                               const Tensor* bias_tensor,
+                                               bool has_deferred_scale) const {
   MatMulComputeHelper helper;
   ORT_RETURN_IF_ERROR(helper.Compute(a_shape,
                                      b_tensor ? b_tensor->Shape() : b_shape_,
@@ -97,6 +99,8 @@ Status MatMulIntegerToFloatBase::ComputeCommon(OpKernelContext* ctx,
     return Status::OK();
 
   if (bias_tensor != nullptr) {
+    // Bias must be added after all scaling; see https://github.com/microsoft/onnxruntime/issues/34695.
+    ORT_RETURN_IF(has_deferred_scale, "Bias with deferred scaling is not supported");
     ORT_RETURN_IF_NOT(bias_tensor->Shape().Size() == static_cast<int64_t>(helper.N()),
                       "bias tensor's element count must equal B's last dimension (",
                       helper.N(), "), but got ", bias_tensor->Shape().Size());
@@ -280,7 +284,8 @@ Status DynamicQuantizeMatMul::Compute(OpKernelContext* ctx) const {
         b,
         is_b_scale_supported ? b_scale_tensor : nullptr,
         b_zp_constant_tensor,
-        ctx->Input<Tensor>(IN_BIAS)));
+        ctx->Input<Tensor>(IN_BIAS),
+        !is_b_scale_supported));
 
     if (!is_b_scale_supported) {
       ORT_RETURN_IF_ERROR(ScaleOutput(*b_scale_tensor, *ctx->Output<Tensor>(0)));
@@ -398,7 +403,8 @@ Status MatMulIntegerToFloat::Compute(OpKernelContext* ctx) const {
       b,
       is_b_scale_supported ? b_scale_tensor : nullptr,
       b_zp_constant_tensor,
-      ctx->Input<Tensor>(IN_BIAS)));
+      ctx->Input<Tensor>(IN_BIAS),
+      !is_a_scale_scalar || !is_b_scale_supported));
 
   if (!is_a_scale_scalar) {
     ORT_RETURN_IF_ERROR(ScaleOutput(*a_scale_tensor, *ctx->Output<Tensor>(0)));
