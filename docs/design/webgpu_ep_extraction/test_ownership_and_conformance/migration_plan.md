@@ -68,13 +68,13 @@ Host column, `onnxruntime_provider_test` means the `onnxruntime_provider_test` c
 | --- | --- | --- | --- |
 | CPU | Windows, Linux, macOS, Android emulator, iOS simulator, Wasm | `onnxruntime_provider_test` | No-exception lanes (R4) |
 | CUDA | Windows; Linux (build/test split); no-cuDNN variants; Windows and Linux CUDA plugin lanes | `onnxruntime_provider_test` for built-in lanes; runner for plugin lanes. The CUDA plugin shares the built-in CUDA EP's kernels, which the built-in lanes test | A runner step with a CUDA plugin profile in the plugin lanes |
-| TensorRT | Windows; Linux (build/test split) | `onnxruntime_provider_test` | None. TensorRT builds restrict `OpTester` and the host to TensorRT only. |
+| TensorRT | Windows; Linux (build/test split) | `onnxruntime_provider_test` | None |
 | OpenVINO | Windows and Linux, CPU device | `onnxruntime_provider_test` | None |
 | DirectML | Windows GPU | `onnxruntime_provider_test` | None |
 | WebGPU | Windows (built-in and plugin), macOS arm64, browser | `onnxruntime_provider_test` for built-in lanes; runner for the plugin lane. The static plugin build does not run the cases on WebGPU: it shares the plugin's kernels, which the plugin lane tests | The Linux test job is disabled (build-only); decide whether to re-enable it. The browser needs R4. |
 | XNNPACK | Windows x64, macOS arm64 Debug, iOS simulator | `onnxruntime_provider_test` | None |
-| CoreML | macOS, iOS simulator | `onnxruntime_provider_test` | Both model formats, as `OpTester` runs them. The macOS desktop lanes provide CoreML coverage; the iOS simulator lane is not required. |
-| NNAPI | Android x86_64 emulator (full and minimal builds) | `onnxruntime_provider_test` | The NNAPI minimal-build lane is not required. |
+| CoreML | macOS, both model formats (NeuralNetwork and ML Program); iOS simulator | `onnxruntime_provider_test` | None |
+| NNAPI | Android x86_64 emulator | `onnxruntime_provider_test` | None |
 
 Not in scope: QNN (its workflow and build definitions no longer run in CI), Vitis AI and Azure (built or smoke-tested
 only), and DNNL, CANN, MIGraphX, RKNPU, SNPE, and VSINPU (no CI lane found). `base_tester.cc` still tries some of
