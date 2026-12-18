@@ -8,6 +8,7 @@
 #include <limits>
 #include <mutex>
 #include <unordered_map>
+#include <gsl/util>
 
 #include "contrib_ops/cuda/math/router_gate_up_proj_kernel.cuh"
 
@@ -614,6 +615,21 @@ Status LaunchRouterGateUpProjShexpW8A8(cublasHandle_t cublas, cudaStream_t strea
   PackShexpColInt8QuantKernel<<<pack_grid, 256, 0, stream>>>(
       w_shexp_q8, static_cast<const __half*>(s_shexp_f16), col_max_part, w_col_i8, w_col_sc, ki, rest);
   ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
+
+  // The router logits select the experts: keep their split-K reduction in FP32, since FP32 compute alone still lets
+  // cuBLAS reduce split-K partials in BF16/FP16 (as it does on SM 8.9 for prefill shapes).
+  cublasMath_t previous_math_mode = CUBLAS_DEFAULT_MATH;
+  CUBLAS_RETURN_IF_ERROR(cublasGetMathMode(cublas, &previous_math_mode));
+  const auto math_mode =
+      static_cast<cublasMath_t>(previous_math_mode | CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION);
+  if (math_mode != previous_math_mode) {
+    CUBLAS_RETURN_IF_ERROR(cublasSetMathMode(cublas, math_mode));
+  }
+  auto restore_math_mode = gsl::finally([cublas, math_mode, previous_math_mode]() {
+    if (math_mode != previous_math_mode) {
+      ORT_IGNORE_RETURN_VALUE(CUBLAS_CALL(cublasSetMathMode(cublas, previous_math_mode)));
+    }
+  });
 
   for (int64_t start = 0; start < rows; start += kShexpPrefillChunkRows) {
     const int count = static_cast<int>(std::min(rows - start, kShexpPrefillChunkRows));
