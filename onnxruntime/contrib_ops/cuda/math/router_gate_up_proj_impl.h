@@ -27,7 +27,8 @@ Status UnpackRouterGateUpShexpQ8(cudaStream_t stream, bool is_bf16, const void* 
 Status LaunchRouterGateUpProjFused(cudaStream_t stream, bool use_pdl, bool is_bf16, const void* x, const void* w,
                                    void* router_out, void* act_out, int64_t rows, int64_t k, int64_t n,
                                    int64_t router, int64_t inter, float limit, float alpha, float beta,
-                                   const int8_t* w_shexp_q8 = nullptr, const void* s_shexp_f16 = nullptr);
+                                   const int8_t* w_shexp_q8 = nullptr, const void* s_shexp_f16 = nullptr,
+                                   float* sm80_partials = nullptr, unsigned int* sm80_counters = nullptr);
 
 // Generic path: y = x * w into `scratch` ([rows, n]) with cuBLAS, then a split + activation kernel. For k == 0 the
 // projection is all zeros, as in MatMul, and only the activation runs.

@@ -90,10 +90,14 @@ Status RouterGateUpProj<T>::PrePack(const Tensor& tensor, int input_idx, Allocat
   const size_t q8_bytes = static_cast<size_t>(k * rest);
   const size_t q8_aligned = (q8_bytes + 255u) & ~size_t{255u};
   const size_t scale_bytes = static_cast<size_t>((k / 32) * rest) * sizeof(uint16_t);
-  auto buf = IAllocator::MakeUniquePtr<uint8_t>(alloc, router_aligned + q8_aligned + scale_bytes, false, nullptr);
+  const size_t scale_aligned = (scale_bytes + 255u) & ~size_t{255u};
+  constexpr size_t kSm80CounterBytes = 256u;  // up to 64 uint32_t self-resetting split-K counters
+  auto buf = IAllocator::MakeUniquePtr<uint8_t>(alloc, router_aligned + q8_aligned + scale_aligned + kSm80CounterBytes,
+                                                false, nullptr);
   void* dst_router = buf.get();
   int8_t* dst_q8 = reinterpret_cast<int8_t*>(buf.get() + router_aligned);
   void* dst_scale = buf.get() + router_aligned + q8_aligned;
+  unsigned int* dst_counters = reinterpret_cast<unsigned int*>(buf.get() + router_aligned + q8_aligned + scale_aligned);
 
   IAllocatorUniquePtr<uint8_t> d_src_tmp;
   const void* d_src = nullptr;
@@ -108,8 +112,10 @@ Status RouterGateUpProj<T>::PrePack(const Tensor& tensor, int input_idx, Allocat
   constexpr bool is_bf16 = std::is_same_v<T, BFloat16>;
   ORT_RETURN_IF_ERROR(PackRouterGateUpShexpQ8(
       cudaStreamLegacy, is_bf16, d_src, k, n, router_size_, dst_router, dst_q8, dst_scale));
+  CUDA_RETURN_IF_ERROR(cudaMemsetAsync(dst_counters, 0, kSm80CounterBytes, cudaStreamLegacy));
   CUDA_RETURN_IF_ERROR(cudaStreamSynchronize(cudaStreamLegacy));
-  if (enable_shexp_w8a8_prefill_ && GetDeviceProp().major >= 12) {
+  if (enable_shexp_w8a8_prefill_ && (GetDeviceProp().major >= 12 ||
+                                     (GetDeviceProp().major == 8 && GetDeviceProp().minor == 9))) {
     ORT_RETURN_IF_ERROR(CheckQ8PrefillWeightRange<T>(dst_scale, static_cast<size_t>(k / 32),
                                                      static_cast<size_t>(rest), enable_shexp_w8a8_prefill_));
   }
@@ -118,6 +124,7 @@ Status RouterGateUpProj<T>::PrePack(const Tensor& tensor, int input_idx, Allocat
   w_router_ = dst_router;
   w_shexp_q8_ = dst_q8;
   s_shexp_f16_ = dst_scale;
+  sm80_counters_ = dst_counters;
   packed_k_ = k;
   packed_n_ = n;
   is_packed = true;
@@ -175,13 +182,24 @@ Status RouterGateUpProj<T>::ComputeInternal(OpKernelContext* context) const {
                                       w_ptr)) {
     static const bool pdl_enabled =
         onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_ROUTER_GATE_UP_PDL", 1) != 0;
+    IAllocatorUniquePtr<float> sm80_partials;
+    if (GetDeviceProp().major == 8 && w_shexp_q8_ != nullptr && sm80_counters_ != nullptr &&
+        (router_size_ & 31) == 0 && (inter & 31) == 0 && (k % 1024) == 0) {
+      const size_t units32 = static_cast<size_t>((router_size_ >> 5) + (inter >> 5));
+      if (units32 <= 64u) {
+        sm80_partials = GetScratchBuffer<float>(units32 * 8u * 2u * static_cast<size_t>(rows) * 32u,
+                                                GetComputeStream(context));
+      }
+    }
     return LaunchRouterGateUpProjFused(Stream(context), weight_is_constant_ && pdl_enabled, is_bf16, x->DataRaw(),
                                        w_ptr, router->MutableDataRaw(), act->MutableDataRaw(), rows, k, n,
-                                       router_size_, inter, limit_, alpha_, beta_, w_shexp_q8_, s_shexp_f16_);
+                                       router_size_, inter, limit_, alpha_, beta_, w_shexp_q8_, s_shexp_f16_,
+                                       sm80_partials.get(), sm80_counters_);
   }
 
-  if (enable_shexp_w8a8_prefill_ && w_shexp_q8_ != nullptr && GetDeviceProp().major >= 12 && rows >= 256 && k > 0 &&
-      (k % 32) == 0 && (inter % 16) == 0 && (reinterpret_cast<uintptr_t>(x->DataRaw()) & 15u) == 0 &&
+  if (enable_shexp_w8a8_prefill_ && w_shexp_q8_ != nullptr &&
+      (GetDeviceProp().major >= 12 || (GetDeviceProp().major == 8 && GetDeviceProp().minor == 9)) && rows >= 256 &&
+      k > 0 && (k % 32) == 0 && (inter % 16) == 0 && (reinterpret_cast<uintptr_t>(x->DataRaw()) & 15u) == 0 &&
       (reinterpret_cast<uintptr_t>(act->MutableDataRaw()) & 7u) == 0) {
     const size_t w8a8_bytes = RouterGateUpProjShexpW8A8ScratchBytes(rows, k, inter);
     auto w8a8_scratch = GetScratchBuffer<uint8_t>(w8a8_bytes, GetComputeStream(context));

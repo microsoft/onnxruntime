@@ -128,6 +128,27 @@ bool FusedKernelImageIsSm90() {
   return it->second;
 }
 
+bool FusedKernelImageIsSm80() {
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  static std::mutex mutex;
+  static std::unordered_map<int, bool> cache;
+  std::lock_guard<std::mutex> lock(mutex);
+  auto it = cache.find(device);
+  if (it == cache.end()) {
+    cudaFuncAttributes attributes{};
+    const bool ok = cudaFuncGetAttributes(&attributes, router_gate_up::RouterGateUpProjSm80Kernel<true>) ==
+                        cudaSuccess &&
+                    attributes.ptxVersion >= 80;
+    (void)cudaGetLastError();
+    it = cache.emplace(device, ok).first;
+  }
+  return it->second;
+}
+
 template <typename V>
 __global__ void PackRouterColsKernel(const V* __restrict__ w_src, int64_t k, int64_t n, int64_t router,
                                      V* __restrict__ w_router_dst) {
@@ -232,19 +253,28 @@ Status UnpackRouterGateUpShexpQ8(cudaStream_t stream, bool is_bf16, const void* 
 bool RouterGateUpProjUsesFusedKernel(int sm_major, int64_t rows, int64_t k, int64_t router, int64_t inter,
                                      const void* x, const void* w) {
   constexpr int64_t kMaxDim = std::numeric_limits<int>::max() / 2;
-  // The kernel loads W as uint4 and X as uint32_t; every offset it adds is a multiple of that width.
+  // The kernel loads W as uint4/uint32_t and X as uint32_t; every offset it adds is a multiple of that width.
   const bool aligned = (reinterpret_cast<uintptr_t>(x) % 4 == 0) && (reinterpret_cast<uintptr_t>(w) % 16 == 0);
-  return sm_major >= 9 && rows >= 1 && rows <= router_gate_up::kMaxRows && k <= kMaxDim && router <= kMaxDim &&
-         inter <= kMaxDim &&
-         router_gate_up::Supports(static_cast<int>(rows), static_cast<int>(k), static_cast<int>(router),
-                                  static_cast<int>(inter)) &&
-         aligned && FusedKernelImageIsSm90();
+  if (!aligned || rows < 1 || rows > router_gate_up::kMaxRows || k > kMaxDim || router > kMaxDim || inter > kMaxDim) {
+    return false;
+  }
+  if (sm_major >= 9 &&
+      router_gate_up::Supports(static_cast<int>(rows), static_cast<int>(k), static_cast<int>(router),
+                               static_cast<int>(inter)) &&
+      FusedKernelImageIsSm90()) {
+    return true;
+  }
+  return sm_major >= 8 &&
+         router_gate_up::SupportsSm80(static_cast<int>(rows), static_cast<int>(k), static_cast<int>(router),
+                                      static_cast<int>(inter)) &&
+         FusedKernelImageIsSm80();
 }
 
 Status LaunchRouterGateUpProjFused(cudaStream_t stream, bool use_pdl, bool is_bf16, const void* x, const void* w,
                                    void* router_out, void* act_out, int64_t rows, int64_t k, int64_t n,
                                    int64_t router, int64_t inter, float limit, float alpha, float beta,
-                                   const int8_t* w_shexp_q8, const void* s_shexp_f16) {
+                                   const int8_t* w_shexp_q8, const void* s_shexp_f16,
+                                   float* sm80_partials, unsigned int* sm80_counters) {
   router_gate_up::Params params{};
   params.x = static_cast<const uint16_t*>(x);
   params.w = static_cast<const uint16_t*>(w);
@@ -260,11 +290,16 @@ Status LaunchRouterGateUpProjFused(cudaStream_t stream, bool use_pdl, bool is_bf
   params.limit = limit;
   params.alpha = alpha;
   params.beta = beta;
-  // Each CTA sums its warps before the cross-CTA reduction, and the weights of two K iterations are loaded into
-  // registers before the PDL wait, which keeps the kernel within 128 registers (see RouterGateUpProjKernel).
-  params.pre_reduce = true;
-  constexpr int kPreloadIters = 2;
-  CUDA_RETURN_IF_ERROR(router_gate_up::Launch(params, stream, use_pdl, is_bf16, kPreloadIters));
+  if (FusedKernelImageIsSm90() &&
+      router_gate_up::Supports(params.rows, params.k, params.router, params.inter)) {
+    // Each CTA sums its warps before the cross-CTA reduction, and the weights of two K iterations are loaded into
+    // registers before the PDL wait, which keeps the kernel within 128 registers (see RouterGateUpProjKernel).
+    params.pre_reduce = true;
+    constexpr int kPreloadIters = 2;
+    CUDA_RETURN_IF_ERROR(router_gate_up::Launch(params, stream, use_pdl, is_bf16, kPreloadIters));
+    return Status::OK();
+  }
+  CUDA_RETURN_IF_ERROR(router_gate_up::LaunchSm80(params, stream, is_bf16, sm80_partials, sm80_counters));
   return Status::OK();
 }
 

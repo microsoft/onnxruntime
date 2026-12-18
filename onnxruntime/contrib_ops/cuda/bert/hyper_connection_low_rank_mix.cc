@@ -126,7 +126,8 @@ Status HyperConnectionLowRankMix<T>::PrePack(const Tensor& tensor, int input_idx
     CUDA_RETURN_IF_ERROR(cudaStreamSynchronize(cudaStreamLegacy));
 
     if (input_idx == 2) {
-      if (enable_hc8_w8a8_down_prefill_ && GetDeviceProp().major >= 12) {
+      if (enable_hc8_w8a8_down_prefill_ && (GetDeviceProp().major >= 12 ||
+                                            (GetDeviceProp().major == 8 && GetDeviceProp().minor == 9))) {
         ORT_RETURN_IF_ERROR(CheckQ8PrefillWeightRange<T>(dst_scale, static_cast<size_t>(rows / 32),
                                                          static_cast<size_t>(cols), enable_hc8_w8a8_down_prefill_));
       }
@@ -322,7 +323,8 @@ Status HyperConnectionLowRankMix<T>::ComputeInternal(OpKernelContext* context) c
                              tensors.up_q8 != nullptr && aligned && pre_output_aligned &&
                              HyperConnectionFusedHc8UpKernelImageReady();
     if (can_fuse_up) {
-      const bool can_w8a8_down = enable_hc8_w8a8_down_prefill_ && device_prop.major >= 12 &&
+      const bool can_w8a8_down = enable_hc8_w8a8_down_prefill_ &&
+                                 (device_prop.major >= 12 || (device_prop.major == 8 && device_prop.minor == 9)) &&
                                  rows >= 256 && tensors.down_q8 != nullptr && (features % 32) == 0 &&
                                  (rank % 32) == 0;
       if (can_w8a8_down) {

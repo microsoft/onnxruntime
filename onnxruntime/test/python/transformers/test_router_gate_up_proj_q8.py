@@ -4,7 +4,7 @@
 
 PrePack keeps the router columns of a constant W in 16 bits and quantizes the shared-expert gate/up columns to INT8
 with one FP16 scale (amax / 127) per 32 rows of a column. Up to 8 rows run the fused kernel on the packed columns;
-larger inputs normally dequantize them for the cuBLAS path. On SM120+, ep.cuda.router_gate_up_w8a8_prefill
+larger inputs normally dequantize them for the cuBLAS path. On SM120+ and SM 8.9, ep.cuda.router_gate_up_w8a8_prefill
 opts prefill at 256 rows or more into W8A8 for the shared expert, retaining 16-bit router weights and activations.
 """
 
@@ -33,13 +33,18 @@ TOLERANCES = {TensorProto.FLOAT16: (4e-3, 2e-3), TensorProto.BFLOAT16: (3e-2, 8e
 
 
 def has_fused_kernel_device():
-    # The packing only applies where the fused kernel runs, which needs compute capability 9.0+.
+    # The packing only applies where a fused kernel runs: the cluster kernel on SM90+, the SM80 kernels on SM 8.x.
     return (
         torch is not None
         and torch.cuda.is_available()
-        and torch.cuda.get_device_capability()[0] >= 9
+        and torch.cuda.get_device_capability()[0] >= 8
         and "CUDAExecutionProvider" in ort.get_available_providers()
     )
+
+
+def has_w8a8_prefill_device():
+    capability = torch.cuda.get_device_capability()
+    return capability[0] >= 12 or capability == (8, 9)
 
 
 def build_model(io_elem, weight, dtype, router=ROUTER, **attrs):
@@ -73,12 +78,13 @@ def build_model(io_elem, weight, dtype, router=ROUTER, **attrs):
 
 def q8_dequantized(weight):
     """INT8 per group of 32 rows of a column with the FP16 scale amax / 127, as the packing rounds it."""
-    groups = weight.reshape(K // 32, 32, -1)
+    k = weight.shape[0]
+    groups = weight.reshape(k // 32, 32, -1)
     scale = (groups.abs().amax(1, keepdim=True) / 127.0).half().float()
     inv_scale = torch.where(scale > 0, 1.0 / scale, torch.zeros_like(scale))
     # torch.round rounds half to even, like the kernel's __float2int_rn.
     q = torch.round((groups * inv_scale).clamp(-127.0, 127.0))
-    return (q * scale).reshape(K, -1)
+    return (q * scale).reshape(k, -1)
 
 
 def reference(x, weight, dtype, router=ROUTER):
@@ -107,7 +113,7 @@ def q8_packs_weights(model, x):
     return not np.array_equal(short_act("1"), short_act("0"), equal_nan=True)
 
 
-@unittest.skipIf(not has_fused_kernel_device(), reason="the shared-expert Q8 packing needs CUDA sm_90+ and torch")
+@unittest.skipIf(not has_fused_kernel_device(), reason="the shared-expert Q8 packing needs CUDA sm_80+ and torch")
 class TestRouterGateUpProjShexpQ8(unittest.TestCase):
     def test_q8_packed_weight(self):
         g = torch.Generator().manual_seed(7)
@@ -140,6 +146,31 @@ class TestRouterGateUpProjShexpQ8(unittest.TestCase):
                         np.testing.assert_allclose(unpacked_router, exp_router.numpy(), rtol=rtol, atol=atol)
                         np.testing.assert_allclose(act, exp_act.numpy(), rtol=rtol, atol=atol)
 
+    def test_q8_fused_decode_k2048(self):
+        # K = 2048 also takes the split-K SM80 kernel (K % 1024 == 0) and its cross-CTA reduction on SM 8.x.
+        k = 2048
+        g = torch.Generator().manual_seed(13)
+        for io_elem, dtype_name in DTYPES.items():
+            dtype = getattr(torch, dtype_name)
+            weight = (torch.randn(k, N, generator=g) * k**-0.5).to(dtype).float()
+            model = build_model(io_elem, weight, dtype)
+            if not q8_packs_weights(model, torch.randn(1, k, generator=g).to(dtype).float().numpy()):
+                self.skipTest("CUDA provider image does not pack shared-expert Q8 weights")
+            w = torch.cat([weight[:, :ROUTER], q8_dequantized(weight[:, ROUTER:])], dim=1).to(dtype).float()
+            so = ort.SessionOptions()
+            so.log_severity_level = 3
+            so.add_session_config_entry(Q8_OPTION, "1")
+            session = ort.InferenceSession(model, so, providers=["CUDAExecutionProvider"])
+            rtol, atol = TOLERANCES[io_elem]
+            # Repeating a row count reuses the self-resetting reduction counters of the previous run.
+            for rows in (1, 3, 8, 3):
+                with self.subTest(dtype=dtype_name, rows=rows):
+                    x = torch.randn(rows, k, generator=g).to(dtype).float()
+                    router, act = session.run(None, {"x": x.numpy()})
+                    exp_router, exp_act = reference(x, w, dtype)
+                    np.testing.assert_allclose(router, exp_router.numpy(), rtol=rtol, atol=atol)
+                    np.testing.assert_allclose(act, exp_act.numpy(), rtol=rtol, atol=atol)
+
     def test_q8_disabled_uses_unquantized_weights(self):
         g = torch.Generator().manual_seed(11)
         for io_elem, dtype_name in DTYPES.items():
@@ -157,8 +188,8 @@ class TestRouterGateUpProjShexpQ8(unittest.TestCase):
             np.testing.assert_allclose(act, exp_act.numpy(), rtol=rtol, atol=atol)
 
     def test_q8_w8a8_prefill_rows(self):
-        if torch.cuda.get_device_capability()[0] < 12:
-            self.skipTest("W8A8 prefill needs CUDA SM120+")
+        if not has_w8a8_prefill_device():
+            self.skipTest("W8A8 prefill needs CUDA SM120+ or SM 8.9")
         g = torch.Generator().manual_seed(23)
         for io_elem, dtype_name in DTYPES.items():
             dtype = getattr(torch, dtype_name)
@@ -203,8 +234,8 @@ class TestRouterGateUpProjShexpQ8(unittest.TestCase):
             np.testing.assert_array_equal(long_act[-2:], exact[-2:])
 
     def test_q8_w8a8_preserves_small_weight_groups(self):
-        if torch.cuda.get_device_capability()[0] < 12:
-            self.skipTest("W8A8 prefill needs CUDA SM120+")
+        if not has_w8a8_prefill_device():
+            self.skipTest("W8A8 prefill needs CUDA SM120+ or SM 8.9")
         weight = torch.zeros(K, N)
         weight[:, ROUTER:] = 0.001
         weight[:32, ROUTER:] = 1.0
@@ -225,8 +256,8 @@ class TestRouterGateUpProjShexpQ8(unittest.TestCase):
         np.testing.assert_array_equal(actual, expected)
 
     def test_q8_w8a8_prefill_bf16_range(self):
-        if torch.cuda.get_device_capability()[0] < 12:
-            self.skipTest("W8A8 prefill needs CUDA SM120+")
+        if not has_w8a8_prefill_device():
+            self.skipTest("W8A8 prefill needs CUDA SM120+ or SM 8.9")
         so = ort.SessionOptions()
         so.add_session_config_entry(Q8_OPTION, "1")
         so.add_session_config_entry(W8A8_OPTION, "1")
@@ -241,8 +272,8 @@ class TestRouterGateUpProjShexpQ8(unittest.TestCase):
                 np.testing.assert_allclose(act, expected, rtol=0.02, atol=0)
 
     def test_q8_w8a8_nonfinite_weight_scale(self):
-        if torch.cuda.get_device_capability()[0] < 12:
-            self.skipTest("W8A8 prefill needs CUDA SM120+")
+        if not has_w8a8_prefill_device():
+            self.skipTest("W8A8 prefill needs CUDA SM120+ or SM 8.9")
         weight = torch.zeros(K, N)
         weight[:, ROUTER:] = 2.0**30
         model = build_model(TensorProto.BFLOAT16, weight, torch.bfloat16)
@@ -259,8 +290,8 @@ class TestRouterGateUpProjShexpQ8(unittest.TestCase):
 
     def test_q8_w8a8_fp16_decode_overflow_falls_back(self):
         """W8A8 keeps the grouped weights when an FP16 group decode q * scale overflows (NaN from 0 * Inf)."""
-        if torch.cuda.get_device_capability()[0] < 12:
-            self.skipTest("W8A8 prefill needs CUDA SM120+")
+        if not has_w8a8_prefill_device():
+            self.skipTest("W8A8 prefill needs CUDA SM120+ or SM 8.9")
         probe = (torch.randn(K, N, generator=torch.Generator().manual_seed(3)) * K**-0.5).to(torch.float16).float()
         if not q8_packs_weights(build_model(TensorProto.FLOAT16, probe, torch.float16), np.ones((16, K), np.float32)):
             self.skipTest("CUDA provider image does not pack shared-expert Q8 weights")

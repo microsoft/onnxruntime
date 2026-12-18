@@ -60,7 +60,10 @@ def has_bf16_support():
 
 
 def has_w8a8_support():
-    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 12
+    if not torch.cuda.is_available():
+        return False
+    capability = torch.cuda.get_device_capability()
+    return capability[0] >= 12 or capability == (8, 9)
 
 
 HALF_TYPES = (TP.FLOAT16, TP.BFLOAT16) if has_bf16_support() else (TP.FLOAT16,)
@@ -656,7 +659,7 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
             weights = {k: weights[k] for k in weight_names}
             model = build_model(io_elem, C, H, R, False, ATTRS, weights=weights).SerializeToString()
             unfused_session = hc8_session(model, "0", "0")
-            # Fused up alone, and on SM120+ also with the W8A8 down path.
+            # Fused up alone, and on SM120+ and SM 8.9 also with the W8A8 down path.
             w8a8_modes = ("0", "1") if use_w8a8 else ("0",)
             rows = 257 if use_w8a8 else 64
             streams = make_inputs(dtype, rows, C, H, R, False, seed=50)["streams"].numpy()
@@ -711,7 +714,7 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
 
     def test_hc8_w8a8_down_prefill(self):
         if not has_w8a8_support():
-            self.skipTest("W8A8 down prefill needs CUDA SM120+")
+            self.skipTest("W8A8 down prefill needs CUDA SM120+ or SM 8.9")
         for hidden in (2048, 2560):
             with self.subTest(hidden=hidden):
                 self._check_hc8_w8a8_down_prefill(hidden)
@@ -762,7 +765,7 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
     def test_hc8_w8a8_down_prefill_row_chunks(self):
         """Rows beyond one 8192-row scratch chunk give the same per-row results as separate shorter runs."""
         if not has_w8a8_support():
-            self.skipTest("W8A8 down prefill needs CUDA SM120+")
+            self.skipTest("W8A8 down prefill needs CUDA SM120+ or SM 8.9")
         C, H, R = 4, 2560, 256
         chunk_rows = 8192
         rows = chunk_rows + 257
@@ -789,7 +792,7 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
         row scale, so the much smaller channels lose precision (W8A8 still dispatches for them).
         """
         if not has_w8a8_support():
-            self.skipTest("W8A8 down prefill needs CUDA SM120+")
+            self.skipTest("W8A8 down prefill needs CUDA SM120+ or SM 8.9")
         C, H, R = 4, 2048, 256
         K = C * H
         weights = {
@@ -819,7 +822,7 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
 
     def test_hc8_w8a8_preserves_small_weight_groups(self):
         if not has_w8a8_support():
-            self.skipTest("W8A8 down prefill needs CUDA SM120+")
+            self.skipTest("W8A8 down prefill needs CUDA SM120+ or SM 8.9")
         C, H, R = 4, 2048, 256
         K = C * H
         weights = {
@@ -840,7 +843,7 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
 
     def test_hc8_w8a8_bf16_range(self):
         if not has_w8a8_support():
-            self.skipTest("W8A8 down prefill needs CUDA SM120+")
+            self.skipTest("W8A8 down prefill needs CUDA SM120+ or SM 8.9")
         C, H, R = 4, 2048, 256
         streams = np.ones((256, C * H), dtype=np.float32)
         for exponent in (-125, -120, -110, 120):
@@ -864,7 +867,7 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
     def test_hc8_w8a8_wide_pre_scale(self):
         """hn_amax * reduction_scale / 127 exceeds FP32 while the PreMix output does not; the scale stays double."""
         if not has_w8a8_support():
-            self.skipTest("W8A8 down prefill needs CUDA SM120+")
+            self.skipTest("W8A8 down prefill needs CUDA SM120+ or SM 8.9")
         C, H, R = 4, 2048, 256
         K = C * H
         feeds = {"streams": np.ones((256, K), dtype=np.float32)}
@@ -900,7 +903,7 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
     def test_hc8_w8a8_fp16_decode_overflow_falls_back(self):
         """W8A8 keeps the grouped weights when an FP16 group decode q * scale overflows (NaN from 0 * Inf)."""
         if not has_w8a8_support():
-            self.skipTest("W8A8 down prefill needs CUDA SM120+")
+            self.skipTest("W8A8 down prefill needs CUDA SM120+ or SM 8.9")
         C, H, R = 4, 2048, 256
         K = C * H
         feeds = {"streams": np.zeros((256, K), dtype=np.float32)}
@@ -921,7 +924,7 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
 
     def test_hc8_w8a8_nonfinite_weight_scale(self):
         if not has_w8a8_support():
-            self.skipTest("W8A8 down prefill needs CUDA SM120+")
+            self.skipTest("W8A8 down prefill needs CUDA SM120+ or SM 8.9")
         C, H, R = 4, 2048, 256
         K = C * H
         weights = {

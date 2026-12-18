@@ -3107,7 +3107,8 @@ void CutlassMoeFCRunner<T, WeightType, OutputType, InputType, ScaleBiasType, Ena
       const bool fc2_pg = (w4a8_pg_mode != 0);
       const int sm_ver = onnxruntime::llm::common::getSMVersion();
       const int configured_min_rows = (w4a8_min_rows_env >= 0) ? w4a8_min_rows_env : quant_params.w4a8_prefill_min_rows;
-      const int w4a8_min_rows = (configured_min_rows >= 0) ? configured_min_rows : (sm_ver == 120 ? 128 : 0);
+      const int w4a8_min_rows =
+          (configured_min_rows >= 0) ? configured_min_rows : ((sm_ver == 120 || sm_ver == 89) ? 128 : 0);
       // The GEMM bodies are compiled only for SM80+; an image built for older architectures (SASS or JIT of older
       // PTX) has empty stubs, so the device type alone does not show that the INT8 MMA code is there.
       static onnxruntime::cuda::CudaPerDeviceFlag w4a8_kernel_images;

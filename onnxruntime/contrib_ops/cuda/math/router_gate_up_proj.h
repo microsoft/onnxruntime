@@ -36,6 +36,7 @@ class RouterGateUpProj final : public CudaKernel {
   const void* w_router_ = nullptr;
   const int8_t* w_shexp_q8_ = nullptr;
   const void* s_shexp_f16_ = nullptr;
+  unsigned int* sm80_counters_ = nullptr;
   int64_t packed_k_ = 0;
   int64_t packed_n_ = 0;
 };

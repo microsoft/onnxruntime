@@ -1591,8 +1591,8 @@ inline size_t Align256MatMulPacked(size_t v) { return (v + 255u) & ~size_t{255u}
 
 inline bool CanUseQ8_0W8A8Prefill(const MatMulPackedParams& params, int64_t m) {
   constexpr int kW8A8MaxK = static_cast<int>(std::numeric_limits<int32_t>::max() / (127 * 127));
-  return params.q8_w8a8_prefill && !params.is_capturing && params.sm_arch == 120 && params.is_bf16 &&
-         params.ggml_type == gguf_quant::kGgmlTypeQ8_0 && !params.fp32_prefill &&
+  return params.q8_w8a8_prefill && !params.is_capturing && (params.sm_arch == 120 || params.sm_arch == 89) &&
+         params.is_bf16 && params.ggml_type == gguf_quant::kGgmlTypeQ8_0 && !params.fp32_prefill &&
          !params.output_float && !params.deterministic && params.global_scale == nullptr &&
          params.activation_type == 0 && m >= 512 && params.n % 16 == 0 && params.k % 64 == 0 &&
          params.k <= kW8A8MaxK && params.row_bytes == static_cast<int64_t>(params.k / 32) * 34 &&
