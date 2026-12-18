@@ -48,7 +48,7 @@ class FlashAttentionTemplateTest(unittest.TestCase):
 #define MainFunctionStart() { ss << "// MAIN\\n";
 #define MainFunctionEnd() }
 int main(int argc, char** argv) {
-  if (argc != 5) return 2;
+  if (argc != 6) return 2;
   std::ostringstream ss;
 """
                     + params
@@ -60,6 +60,7 @@ int main(int argc, char** argv) {
   __param_use_shm_path = std::atoi(argv[2]);
   __param_unroll_shm_inner = std::atoi(argv[3]);
   __param_max_k_step_param = std::atoi(argv[4]);
+  __param_defer_shm_norm = std::atoi(argv[5]);
   __param_qkv_num_heads = 2;
 """
                     + result.code
@@ -83,44 +84,79 @@ int main(int argc, char** argv) {
                     for use_shm, is_nvidia in ((True, True), (True, False), (False, True)):
                         for max_k_step in (16, 32):
                             expand = is_nvidia and use_shm and head_size // 4 <= 32
-                            with self.subTest(
-                                mode=mode, head_size=head_size, shm=use_shm, nvidia=is_nvidia, max_k_step=max_k_step
-                            ):
-                                shader = subprocess.run(
-                                    [str(exe), str(head_size), str(int(use_shm)), str(int(expand)), str(max_k_step)],
-                                    check=True,
-                                    capture_output=True,
-                                    text=True,
-                                ).stdout
-                                self.assertIn("alias qk_precision = f32;", shader)
-                                self.assertNotRegex(shader, r"\bloop\s*\(")
-                                self.assertNotIn("flash_qk_unrolled", shader)
-                                self.assertNotIn("flash_pv_unrolled", shader)
-                                if not expand:
-                                    self.assertNotIn("fn flash_qk_unrolled", shader)
-                                    self.assertNotIn("fn flash_pv_unrolled", shader)
+                            for defer_norm in (False, True) if expand else (False,):
+                                with self.subTest(
+                                    mode=mode,
+                                    head_size=head_size,
+                                    shm=use_shm,
+                                    nvidia=is_nvidia,
+                                    max_k_step=max_k_step,
+                                    defer_norm=defer_norm,
+                                ):
+                                    shader = subprocess.run(
+                                        [
+                                            str(exe),
+                                            str(head_size),
+                                            str(int(use_shm)),
+                                            str(int(expand)),
+                                            str(max_k_step),
+                                            str(int(defer_norm)),
+                                        ],
+                                        check=True,
+                                        capture_output=True,
+                                        text=True,
+                                    ).stdout
+                                    self.assertIn("alias qk_precision = f32;", shader)
+                                    self.assertNotRegex(shader, r"\bloop\s*\(")
+                                    self.assertNotIn("flash_qk_unrolled", shader)
+                                    self.assertNotIn("flash_pv_unrolled", shader)
+                                    self.assertNotIn("flash_loadq_unrolled", shader)
+                                    self.assertNotIn("flash_writeo_unrolled", shader)
                                     if use_shm:
-                                        self.assertIn("for (var i = 0u; i < head_size_vec; i++)", shader)
-                                        self.assertIn("for (var k = 0u; k < max_k_step; k++)", shader)
-                                    continue
-                                main = shader.split("// MAIN\n", 1)[1]
-                                qk = main.split("var score = qk_precision(0);", 1)[1].split("qk_scores[k] =", 1)[0]
-                                pv = main.split("var acc = q_value_t(0);", 1)[1].split("o_tile[i] =", 1)[0]
-                                self.assertNotRegex(qk, r"[{}]")
-                                self.assertNotRegex(pv, r"[{}]")
-                                # Compare every accumulation with the ordered formulas emitted by #33395.
-                                qk_statements = re.findall(r"score \+= ([^;]+);", qk)
-                                pv_statements = re.findall(r"acc \+= ([^;]+);", pv)
-                                self.assertEqual(
-                                    qk_statements,
-                                    [
-                                        f"dot(vec4<qk_precision>(q_tile[({i})]), vec4<qk_precision>(k_tile[k][({i})]))"
-                                        for i in range(head_size // 4)
-                                    ],
-                                )
-                                self.assertEqual(
-                                    pv_statements,
-                                    [f"v_tile[({k})][i] * q_element_t(qk_scores[({k})])" for k in range(max_k_step)],
-                                )
-                                self.assertIn("var score = qk_precision(0);", main)
-                                self.assertIn("var acc = q_value_t(0);", main)
+                                        self.assertIn(
+                                            "fn writeo(batch_idx : u32, o_idx_global : u32, head_idx : u32, inv_denom : q_element_t) {",
+                                            shader,
+                                        )
+                                        self.assertIn("writeo(batch_idx, q_idx_global, head_idx, inv_denom);", shader)
+                                    else:
+                                        self.assertIn(
+                                            "fn writeo(batch_idx : u32, o_idx_global : u32, head_idx : u32) {",
+                                            shader,
+                                        )
+                                        self.assertIn("writeo(batch_idx, q_idx_global, head_idx);", shader)
+                                    if not expand:
+                                        if use_shm:
+                                            self.assertIn("for (var i = 0u; i < head_size_vec; i++)", shader)
+                                            self.assertIn("for (var k = 0u; k < max_k_step; k++)", shader)
+                                        continue
+                                    main = shader.split("// MAIN\n", 1)[1]
+                                    qk_statements = re.findall(
+                                        r"qk_scores\[\((\d+)\)\] \+= dot\(qi, vec4<qk_precision>\(k_tile\[\((\d+)\)\]\[\((\d+)\)\]\)\);",
+                                        main,
+                                    )
+                                    self.assertEqual(
+                                        qk_statements,
+                                        [
+                                            (str(k), str(k), str(i))
+                                            for i in range(head_size // 4)
+                                            for k in range(max_k_step)
+                                        ],
+                                    )
+                                    pv_statements = re.findall(
+                                        r"acc = fma\(v_tile\[\((\d+)\)\]\[\((\d+)\)\], q_value_t\(q_element_t\(qk_scores\[\((\d+)\)\]\)\), acc\);",
+                                        main,
+                                    )
+                                    self.assertEqual(
+                                        pv_statements,
+                                        [
+                                            (str(k), str(i), str(k))
+                                            for i in range(head_size // 4)
+                                            for k in range(max_k_step)
+                                        ],
+                                    )
+                                    if defer_norm:
+                                        self.assertIn("let o_ratio = exp_scale;", main)
+                                        self.assertIn("* inv_denom;", shader)
+                                    else:
+                                        self.assertIn("let o_ratio = dleft * inv_d;", main)
+                                        self.assertIn("vec4<qk_precision>(o_ratio), vec4<qk_precision>(acc)", main)
