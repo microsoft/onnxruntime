@@ -234,7 +234,8 @@ static const char* const kOrtSessionOptionsConfigAllowIntraOpSpinning = "session
 // the spin duration is forced to 0 regardless of this setting.
 // By default (when this option is not set), the thread pool uses an iteration-count-based spin loop
 // whose wall-clock duration varies by CPU architecture and pause instruction latency. This provides
-// the best throughput but may result in high CPU utilization.
+// the best throughput but may result in high CPU utilization. When the spin loop uses TPAUSE, the
+// iteration count is scaled to match the duration of the PAUSE-based loop.
 // Setting a positive value switches to calibrated iteration-based spinning that targets
 // the specified duration. The actual spin time is a best-effort approximation based on a
 // one-time measurement of the pause instruction latency; it may vary with CPU frequency
