@@ -539,6 +539,118 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
         with self.assertRaisesRegex(Exception, "ep.cuda.hyper_connection_hc8"):
             ort.InferenceSession(model.SerializeToString(), so, providers=["CUDAExecutionProvider"])
 
+    def test_hc8_fused_up_prefill(self):
+        """ep.cuda.hyper_connection_hc8_fused_up opts prefill rows (>= 64) into the fused hc8 up kernel.
+
+        The fused kernel quantizes the down activations to INT8, so it is off by default: without the option the
+        result matches the cuBLAS path over the dequantized weights; with it the result stays close to that path.
+        Both prologue modes are covered, and the last row of the partial 65-row case carries an outlier activation.
+        """
+        C, H, R = 4, 2048, 256
+        weight_names = ("norm_scale", "down_weight", "up_weight", "inject_weight")
+        for io_elem in HALF_TYPES:
+            dtype = DTYPES[io_elem]
+            rtol, atol = tolerances(io_elem)
+            weights = make_inputs(dtype, 1, C, H, R, False, seed=29)
+            weights = {k: weights[k] for k in weight_names}
+            ref_weights = dict(weights)
+            for name in ("down_weight", "up_weight"):
+                ref_weights[name] = hc8_dequantized(weights[name]).to(dtype).float()
+            for prologue in (False, True):
+                model = build_model(io_elem, C, H, R, prologue, ATTRS, weights=weights).SerializeToString()
+                sessions = {}
+                for fused_up in (None, "0", "1"):
+                    so = ort.SessionOptions()
+                    so.log_severity_level = 3
+                    so.add_session_config_entry("ep.cuda.hyper_connection_hc8", "1")
+                    if fused_up is not None:
+                        so.add_session_config_entry("ep.cuda.hyper_connection_hc8_fused_up", fused_up)
+                    sessions[fused_up] = ort.InferenceSession(model, so, providers=["CUDAExecutionProvider"])
+                for rows in (64, 65):
+                    with self.subTest(io_elem=io_elem, prologue=prologue, rows=rows):
+                        inputs = {**make_inputs(dtype, rows, C, H, R, prologue, seed=40 + rows), **weights}
+                        if rows == 65:
+                            # One large channel widens that row's activation range, coarsening its INT8 steps.
+                            inputs["streams"][-1, 3] = 32.0
+                        feeds = {k: v.numpy() for k, v in inputs.items() if k not in weight_names}
+                        exp_pre, exp_gate, exp_streams = reference({**inputs, **ref_weights}, dtype, C, H, ATTRS)
+                        default = sessions[None].run(None, feeds)
+                        np.testing.assert_allclose(default[0], exp_pre.numpy(), rtol=rtol, atol=atol)
+                        np.testing.assert_allclose(default[1], exp_gate.numpy(), rtol=rtol, atol=atol)
+                        np.testing.assert_allclose(default[2], exp_streams.numpy(), rtol=rtol, atol=atol)
+                        for actual, expected in zip(sessions["0"].run(None, feeds), default, strict=True):
+                            np.testing.assert_array_equal(actual, expected)
+
+                        pre, gate, streams_out = sessions["1"].run(None, feeds)
+                        # INT8 activations perturb only the up projection, which feeds pre_output through a sigmoid.
+                        np.testing.assert_allclose(pre, exp_pre.numpy(), rtol=5e-2, atol=3e-2)
+                        np.testing.assert_allclose(gate, exp_gate.numpy(), rtol=rtol, atol=atol)
+                        np.testing.assert_allclose(streams_out, exp_streams.numpy(), rtol=rtol, atol=atol)
+
+        so = ort.SessionOptions()
+        so.add_session_config_entry("ep.cuda.hyper_connection_hc8", "1")
+        so.add_session_config_entry("ep.cuda.hyper_connection_hc8_fused_up", "yes")
+        with self.assertRaisesRegex(Exception, "ep.cuda.hyper_connection_hc8_fused_up"):
+            ort.InferenceSession(model, so, providers=["CUDAExecutionProvider"])
+
+    def test_hc8_fused_up_propagates_nan(self):
+        """A NaN activation row stays NaN through the fused hc8 up kernel's INT8 quantization, as on the cuBLAS path."""
+        C, H, R = 4, 2048, 256
+        weight_names = ("norm_scale", "down_weight", "up_weight", "inject_weight")
+        for io_elem in HALF_TYPES:
+            dtype = DTYPES[io_elem]
+            weights = make_inputs(dtype, 1, C, H, R, False, seed=29)
+            weights = {k: weights[k] for k in weight_names}
+            model = build_model(io_elem, C, H, R, False, ATTRS, weights=weights).SerializeToString()
+            sessions = {}
+            for fused_up in ("0", "1"):
+                so = ort.SessionOptions()
+                so.log_severity_level = 3
+                so.add_session_config_entry("ep.cuda.hyper_connection_hc8", "1")
+                so.add_session_config_entry("ep.cuda.hyper_connection_hc8_fused_up", fused_up)
+                sessions[fused_up] = ort.InferenceSession(model, so, providers=["CUDAExecutionProvider"])
+            with self.subTest(io_elem=io_elem):
+                streams = make_inputs(dtype, 64, C, H, R, False, seed=50)["streams"].numpy()
+                streams[5, 0] = np.nan  # The row's norm, and so its whole down activation row, become NaN.
+                unfused = sessions["0"].run(None, {"streams": streams})
+                pre, gate, streams_out = sessions["1"].run(None, {"streams": streams})
+                self.assertTrue(np.isnan(unfused[0][5]).all())
+                self.assertTrue(np.isnan(pre[5]).all())
+                self.assertTrue(np.isfinite(np.delete(pre, 5, axis=0)).all())
+                np.testing.assert_allclose(pre, unfused[0], rtol=5e-2, atol=3e-2)
+                rtol, atol = tolerances(io_elem)
+                np.testing.assert_allclose(gate, unfused[1], rtol=rtol, atol=atol)
+                np.testing.assert_allclose(streams_out, unfused[2], rtol=rtol, atol=atol)
+
+    def test_hc8_fused_up_preserves_opposite_infinities(self):
+        C, H, R = 4, 2048, 32
+        streams = np.ones((64, C * H), dtype=np.float32)
+        streams[5] = 0.0
+        streams[5, :512] = 1.0
+        weights = {
+            "norm_scale": torch.ones(C * H),
+            "down_weight": torch.zeros(C * H, R),
+            "up_weight": torch.ones(R, C * H),
+            "inject_weight": torch.zeros(C * H, C),
+        }
+        # Only row 5 has a small enough RMS to overflow the first two FP16 down outputs.
+        weights["down_weight"][:512, :2] = 72.0
+        weights["up_weight"][1] = -0.5
+        model = build_model(TP.FLOAT16, C, H, R, False, ATTRS, weights=weights).SerializeToString()
+        outputs = []
+        for fused_up in ("0", "1"):
+            so = ort.SessionOptions()
+            so.add_session_config_entry("ep.cuda.hyper_connection_hc8", "1")
+            so.add_session_config_entry("ep.cuda.hyper_connection_hc8_fused_up", fused_up)
+            session = ort.InferenceSession(model, so, providers=["CUDAExecutionProvider"])
+            outputs.append(session.run(["pre_output"], {"streams": streams})[0])
+
+        unfused, fused = outputs
+        self.assertTrue(np.isnan(unfused[5]).all())
+        self.assertTrue(np.isnan(fused[5]).all())
+        self.assertTrue(np.isfinite(np.delete(fused, 5, axis=0)).all())
+        np.testing.assert_allclose(fused, unfused, rtol=5e-2, atol=3e-2, equal_nan=True)
+
     def test_zero_rows(self):
         C, H, R = 4, 64, 16
         inputs = make_inputs(torch.float16, 0, C, H, R, False, seed=7)

@@ -62,7 +62,12 @@ GatedDeltaNet::GatedDeltaNet(const OpKernelInfo& info) : WebGpuKernel(info) {
               "beta_activation must be one of: none, sigmoid");
   sigmoid_beta_ = beta_activation == "sigmoid";
   qk_l2_norm_ = info.GetAttrOrDefault<int64_t>("qk_l2_norm", 0) != 0;
-  chunkwise_prefill_ = info.GetAttrOrDefault<int64_t>("chunk_size", 64) == kDeltaPrefillChunkSize;
+  // chunk_size 1 keeps the recurrent route. Any larger value takes the chunkwise prefill route, whose shaders always
+  // use chunks of kDeltaPrefillChunkSize.
+  const int64_t chunk_size = info.GetAttrOrDefault<int64_t>("chunk_size", 64);
+  ORT_ENFORCE(chunk_size > 0 && chunk_size <= std::numeric_limits<int>::max(),
+              "chunk_size must be positive and fit in int32, got ", chunk_size);
+  chunkwise_prefill_ = chunk_size > 1;
   scale_ = info.GetAttrOrDefault<float>("scale", 0.0f);
   const auto state_update_capacity = info.GetAttrOrDefault<int64_t>("state_update_capacity", 0);
   ORT_ENFORCE(state_update_capacity >= 0 && state_update_capacity <= 8,

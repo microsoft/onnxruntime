@@ -358,7 +358,11 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionInt8TcKerne
     const int8_t* __restrict__ fallback_key = nullptr,
     const int8_t* __restrict__ fallback_value = nullptr,
     const __nv_bfloat16* __restrict__ output_gate = nullptr,
-    InlineQPrepParams q_prep = {}) {
+    InlineQPrepParams q_prep = {},
+    const int64_t* __restrict__ active_rows = nullptr,
+    const int32_t* __restrict__ union_tile_counts = nullptr,
+    int union_tile_stride_ints = 0,
+    int union_tiles_per_batch = 0) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   extern __shared__ __align__(16) unsigned char smem_raw[];
   constexpr int kKVStages = kTwoBufferSmem ? 1 : 2;
@@ -377,9 +381,30 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionInt8TcKerne
   const int r0 = lane >> 2;  // MMA row of the C / A fragments (and row + 8)
   const int t = lane & 3;
   const int row = blockIdx.x;
+  if constexpr (kSplitK) {
+    if (row >= ActiveRows(active_rows, static_cast<int>(gridDim.x))) {
+      // Publish empty partials without reading inactive inputs.
+      const int group = num_heads / kv_num_heads;
+      if (tid < group) {
+        const int partial_block =
+            (row * num_heads + static_cast<int>(blockIdx.y) * group + tid) * split_count + static_cast<int>(blockIdx.z);
+        partial_max[partial_block] = -FLT_MAX;
+        partial_sum[partial_block] = 0.0f;
+      }
+      return;
+    }
+  }
   const int kv_head = blockIdx.y;
   const int batch = row / sequence_length;
   const int s = row - batch * sequence_length;
+  if constexpr (!kSplitK) {
+    if (union_tile_counts != nullptr) {
+      const int tile_idx = batch * union_tiles_per_batch + (s >> 3);
+      if (union_tile_counts[static_cast<size_t>(tile_idx) * union_tile_stride_ints] != -1) {
+        return;
+      }
+    }
+  }
   const int group = num_heads / kv_num_heads;
 
   const int64_t total_length = static_cast<int64_t>(seqlens_k[batch]) + 1;
