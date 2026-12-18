@@ -674,9 +674,15 @@ Status GatedDeltaNet::ComputeInternal(onnxruntime::webgpu::ComputeContext& conte
   const uint64_t normalized_elements = 2ull * total_tokens * hq * dk;
   const uint64_t delta_workspace_bytes = (delta_prepared_elements + normalized_elements) * sizeof(float) +
                                          packed_params_size_in_bytes;
-  // ChunkScan has the larger tiles with three of chunk x 128 and one of chunk x chunk.
-  const uint64_t delta_workgroup_bytes =
-      (3ull * kDeltaPrefillChunkSize * 128 + kDeltaPrefillChunkSize * kDeltaPrefillChunkSize) * sizeof(float);
+  // ChunkPrepare keeps its tiles for 128 key columns and ChunkScan keeps three tiles of the actual key size.
+  const uint64_t chunk_prepare_bytes = (2ull * kDeltaPrefillChunkSize * 128 +
+                                        2ull * kDeltaPrefillChunkSize * kDeltaPrefillChunkSize +
+                                        2ull * kDeltaPrefillChunkSize) *
+                                       sizeof(float);
+  const uint64_t chunk_scan_bytes =
+      (3ull * kDeltaPrefillChunkSize * static_cast<uint64_t>(dk) + kDeltaPrefillChunkSize * kDeltaPrefillChunkSize) *
+      sizeof(float);
+  const uint64_t delta_workgroup_bytes = std::max(chunk_prepare_bytes, chunk_scan_bytes);
   const auto fits_single_binding = [&context](uint64_t bytes) {
     return bytes <= context.DeviceLimits().maxStorageBufferBindingSize && bytes <= context.DeviceLimits().maxBufferSize;
   };
