@@ -1,5 +1,6 @@
 #include "gtest/gtest.h"
 #include "test/providers/provider_test_utils.h"
+#include "test/util/include/default_providers.h"
 
 namespace onnxruntime {
 namespace test {
@@ -24,6 +25,21 @@ TEST(ShapeOpTest, ShapeTestUint16) { TestShape<uint16_t>({1, 2, 3, 4, 5, 6, 7, 8
 TEST(ShapeOpTest, ShapeTestUint32) { TestShape<uint32_t>({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}, {12, 1}); }
 TEST(ShapeOpTest, ShapeTestUint64) { TestShape<uint64_t>({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}, {1, 12}); }
 TEST(ShapeOpTest, ShapeTestString) { TestShape<std::string>({"1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"}, {1, 12}); }
+
+template <typename T>
+void TestShapeInt4() {
+  for (int opset : {21, 23, 24, 25}) {
+    SCOPED_TRACE(opset);
+    OpTester test("Shape", opset);
+    test.AddShapeToTensorData(false);  // Keep Shape from being constant folded.
+    test.AddInput<T>("data", {1, 3}, {T(1, 2), T(3, 0)});
+    test.AddOutput<int64_t>("output", {2}, {1, 3});
+    test.ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+  }
+}
+
+TEST(ShapeOpTest, Int4) { TestShapeInt4<Int4x2>(); }
+TEST(ShapeOpTest, UInt4) { TestShapeInt4<UInt4x2>(); }
 
 TEST(ShapeOpTest, ShapeOpset15_Default) {
   OpTester test("Shape", 15);

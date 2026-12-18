@@ -3,6 +3,7 @@
 
 #include "gtest/gtest.h"
 #include "test/providers/provider_test_utils.h"
+#include "test/util/include/default_providers.h"
 
 namespace onnxruntime {
 namespace test {
@@ -50,6 +51,21 @@ TEST(SizeOpTest, Int3x3Test) {
 TEST(SizeOpTest, IntScalarTest) {
   TestSizeOp<int>({});
 }
+
+template <typename T>
+void TestSizeInt4() {
+  for (int opset : {21, 23, 24, 25}) {
+    SCOPED_TRACE(opset);
+    OpTester test("Size", opset);
+    test.AddShapeToTensorData(false);
+    test.AddInput<T>("A", {1, 3}, {T(1, 2), T(3, 0)});
+    test.AddOutput<int64_t>("B", {}, {3});
+    test.ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+  }
+}
+
+TEST(SizeOpTest, Int4) { TestSizeInt4<Int4x2>(); }
+TEST(SizeOpTest, UInt4) { TestSizeInt4<UInt4x2>(); }
 
 }  // namespace test
 }  // namespace onnxruntime
