@@ -362,11 +362,11 @@ __device__ __forceinline__ __nv_bfloat16 ApplyW4A8Swiglu(float gate, float linea
   }
   linear += swiglu_beta;
   const float sig = 1.0f / (1.0f + expf(-swiglu_alpha * gate));
-  float act = gate * sig;
+  // SiLU's limit is zero where exp(-alpha * gate) overflows, as on the BF16 path.
+  const bool silu_limit_is_zero =
+      (swiglu_alpha > 0.0f && gate == -CUDART_INF_F) || (swiglu_alpha < 0.0f && gate == CUDART_INF_F);
+  float act = silu_limit_is_zero ? 0.0f : gate * sig;
   if (swiglu_limit_after_activation) {
-    if ((swiglu_alpha > 0.0f && gate == -CUDART_INF_F) || (swiglu_alpha < 0.0f && gate == CUDART_INF_F)) {
-      act = 0.0f;
-    }
     act = fminf(act, swiglu_limit);
   }
   return __float2bfloat16_rn(act * linear);

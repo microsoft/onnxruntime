@@ -2108,8 +2108,9 @@ class TestSwigluQMoEBf16(unittest.TestCase):
         moe = SwigluMoEBlock(
             config, batch_size=1, sequence_length=rows, quant_bits=4, onnx_dtype=TensorProto.BFLOAT16, block_size=32
         )
-        # Positive FC1 weights on the poisoned input make every gate/up projection of a +Inf token +Inf, which the
-        # clipped SwiGLU turns into finite values; a NaN projection would clip the linear term to -limit instead.
+        # Positive FC1 weights on the poisoned input give every gate/up projection of an infinite token the token's
+        # sign. The clipped SwiGLU keeps +Inf finite and maps a -Inf gate to zero; NaN projections would clip the
+        # linear term to -limit instead.
         with torch.no_grad():
             for expert in moe.experts:
                 expert.w1.weight[:, 7] = 0.05
@@ -2168,9 +2169,7 @@ class TestSwigluQMoEBf16(unittest.TestCase):
                     self.assertTrue(torch.isnan(off[bad_row]).all())
                     self.assertTrue(torch.isnan(on[bad_row]).all())
                 else:
-                    if bad_value > 0:
-                        # The clipped SwiGLU keeps a +Inf token finite.
-                        self.assertTrue(torch.isfinite(off[bad_row]).all())
+                    self.assertTrue(torch.isfinite(off[bad_row]).all())
                     torch.testing.assert_close(on[bad_row], off[bad_row], rtol=5e-2, atol=5e-2, equal_nan=True)
                 self.assertTrue(torch.isfinite(on[finite_rows]).all())
                 # INT8 activations add about 1% of each row's range.
