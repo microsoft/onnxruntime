@@ -1253,6 +1253,17 @@ constexpr uint32_t kDecodeMatrixWorkgroupSize = 256u;
 constexpr uint32_t kDecodeMatrixSubgroupSize = 32u;
 constexpr uint32_t kDecodeMatrixSplitLength = 256u;
 
+bool FlashAttentionDecodeMatrixFitsDeviceLimits(uint32_t valid_rows, const wgpu::Limits& limits) {
+  // Scores, row max, sum and scale of the valid rows plus a spare row, and the QK staging tile.
+  const size_t storage =
+      ((static_cast<size_t>(valid_rows) + 1u) * (kDecodeMatrixKeyTile + 3u) +
+       8u * kDecodeMatrixKeyTile) *
+      sizeof(float);
+  return limits.maxComputeWorkgroupStorageSize >= storage &&
+         limits.maxComputeInvocationsPerWorkgroup >= kDecodeMatrixWorkgroupSize &&
+         limits.maxComputeWorkgroupSizeX >= kDecodeMatrixWorkgroupSize;
+}
+
 Status PrepareDenseDecodeMatrixDispatchProgram::GenerateShaderCode(ShaderHelper& shader) const {
   shader.AddInput("seqlens_k", ShaderUsage::None);
   shader.AddOutput("indirect_buffer", ShaderUsage::None);
@@ -1469,15 +1480,8 @@ bool CanApplyDecodeMatrixShape(onnxruntime::webgpu::ComputeContext& context, con
                                                                  8, 8, 8, kDecodeMatrixSubgroupSize, false}})) {
     return false;
   }
-  // Scores, row max, sum and scale of the valid rows plus a spare row, and the QK staging tile.
   const auto& limits = context.DeviceLimits();
-  const size_t storage =
-      ((static_cast<size_t>(valid_rows) + 1u) * (kDecodeMatrixKeyTile + 3u) +
-       8u * kDecodeMatrixKeyTile) *
-      sizeof(float);
-  return limits.maxComputeWorkgroupStorageSize >= storage &&
-         limits.maxComputeInvocationsPerWorkgroup >= kDecodeMatrixWorkgroupSize &&
-         limits.maxComputeWorkgroupSizeX >= kDecodeMatrixWorkgroupSize &&
+  return FlashAttentionDecodeMatrixFitsDeviceLimits(valid_rows, limits) &&
          Q->SizeInBytes() <= limits.maxStorageBufferBindingSize &&
          key_cache->SizeInBytes() <= limits.maxStorageBufferBindingSize &&
          value_cache->SizeInBytes() <= limits.maxStorageBufferBindingSize;

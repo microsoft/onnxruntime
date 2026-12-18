@@ -645,6 +645,8 @@ bool CanApplyFlashAttentionPagedPrefill(onnxruntime::webgpu::ComputeContext& con
 
 bool CanApplyFlashAttention(const WebgpuAttentionParameters& parameters, onnxruntime::webgpu::ComputeContext& context);
 
+bool FlashAttentionDecodeMatrixFitsDeviceLimits(uint32_t valid_rows, const wgpu::Limits& limits);
+
 // Shape and adapter gate of FlashAttentionPagedDecodeMatrixProgram. PagedAttention also uses it to decide
 // whether a call with a local window can skip the K/V gather.
 bool CanApplyPagedDecodeMatrixShape(onnxruntime::webgpu::ComputeContext& context, const Tensor* Q,

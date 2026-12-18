@@ -50,6 +50,18 @@ namespace onnxruntime {
 namespace test {
 
 #ifdef USE_WEBGPU
+#if !defined(ORT_USE_EP_API_ADAPTERS)
+TEST(GroupQueryAttentionTest, WebGpu_DenseMatrixDecode_WorkgroupStorageLimits) {
+  wgpu::Limits limits{};
+  limits.maxComputeInvocationsPerWorkgroup = 256;
+  limits.maxComputeWorkgroupSizeX = 256;
+  limits.maxComputeWorkgroupStorageSize = 16 * 1024;
+  EXPECT_TRUE(contrib::webgpu::FlashAttentionDecodeMatrixFitsDeviceLimits(4, limits));
+  limits.maxComputeWorkgroupStorageSize = 3387;
+  EXPECT_FALSE(contrib::webgpu::FlashAttentionDecodeMatrixFitsDeviceLimits(4, limits));
+}
+#endif
+
 TEST(GroupQueryAttentionTest, WebGpu_DenseMatrixDecode_WindowCoverage) {
   constexpr int heads = 8, kv_heads = 2, head_size = 128, capacity = 320, window = 258;
   for (const int total : {window, window + 1}) {
@@ -98,10 +110,7 @@ TEST(GroupQueryAttentionTest, WebGpu_DenseMatrixDecode_WindowCoverage) {
     bool expect_matrix = false;
 #if !defined(ORT_USE_EP_API_ADAPTERS)
     const auto& context = GetWebGpuTestContext(*ep);
-    const webgpu::SubgroupMatrixConfig config{kPrefillF16, kPrefillF32, 8, 8, 8, 32, false};
-    expect_matrix = total == window &&
-                    context.Instance().HasWGSLLanguageFeature(wgpu::WGSLLanguageFeatureName::SubgroupId) &&
-                    GetPrefillMatrixTestConfig(context, config).has_value();
+    expect_matrix = total == window && SupportsMixedPrecisionDecodeMatrix(context, heads / kv_heads);
 #endif
     test.ConfigEp(std::move(ep)).Config(trace.Options()).RunWithConfig();
     if (expect_matrix) {
@@ -6638,9 +6647,7 @@ static void RunDenseMatrixDecodeGraphCaptureReplayTest(bool shared_kv) {
     if (!context.DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
       GTEST_SKIP() << "WebGPU adapter does not support FP16";
     }
-    const webgpu::SubgroupMatrixConfig config{kPrefillF16, kPrefillF32, 8, 8, 8, 32, false};
-    expect_matrix = context.Instance().HasWGSLLanguageFeature(wgpu::WGSLLanguageFeatureName::SubgroupId) &&
-                    GetPrefillMatrixTestConfig(context, config).has_value();
+    expect_matrix = SupportsMixedPrecisionDecodeMatrix(context, heads / kv_heads);
 #endif
     const FlashAttentionProgramTrace trace{*provider, capture && expect_matrix};
     SessionOptions options;
