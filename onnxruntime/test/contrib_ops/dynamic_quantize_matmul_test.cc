@@ -4,6 +4,7 @@
 #include "core/common/span_utils.h"
 #include "core/framework/tensor.h"
 #include "core/session/inference_session.h"
+#include "core/session/onnxruntime_session_options_config_keys.h"
 #include "test/common/tensor_op_test_utils.h"
 #include "test/unittest_util/framework_test_utils.h"
 #include "test/providers/provider_test_utils.h"
@@ -337,6 +338,38 @@ TEST(DynamicQuantizeMatMul, KleidiRejectsExpandingScaleOnVectorOutput) {
   test.ConfigEp(DefaultCpuExecutionProvider())
       .Config(OpTester::ExpectResult::kExpectFailure, "must not expand the output shape")
       .RunWithConfig();
+}
+
+TEST(DynamicQuantizeMatMul, KleidiPreservesPerColumnScaleOnVectorOutput) {
+  if (!MlasIsDynamicQGemmAvailable(nullptr)) GTEST_SKIP();
+
+  const size_t kleidi_pack_size = MlasDynamicQgemmPackBSize(3, 2, nullptr);
+  ASSERT_NE(kleidi_pack_size, 0u);
+
+  std::vector<int8_t> b{1, 2, 3, 4, 5, 6};
+  OrtValue shared_b;
+  Tensor::InitOrtValue(DataTypeImpl::GetType<int8_t>(), TensorShape({2, 3}), b.data(),
+                       OrtMemoryInfo(CPU, OrtAllocatorType::OrtDeviceAllocator), shared_b);
+
+  for (bool disable_kleidi : {false, true}) {
+    SCOPED_TRACE(disable_kleidi);
+    SessionOptions options;
+    ASSERT_STATUS_OK(options.AddInitializer("B", &shared_b));
+    ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsMlasDisableKleidiAi,
+                                                           disable_kleidi ? "1" : "0"));
+
+    OpTester test("DynamicQuantizeMatMul", 1, kMSDomain);
+    test.AddInput<float>("A", {2}, {1.f, 1.f});
+    test.AddInput<int8_t>("B", {2, 3}, b, true);
+    test.AddInput<float>("b_scale", {1, 3}, {0.5f, 0.25f, 0.125f}, true);
+    test.AddOutput<float>("Y", {3}, {2.5f, 1.75f, 1.125f});
+    test.SetOutputAbsErr("Y", 0.01f);
+    test.EnableSharingOfPrePackedWeightsAcrossSessions();
+    test.Config(options).ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+    if (!disable_kleidi) {
+      EXPECT_EQ(test.GetSinglePrePackedWeightBufferSize(), kleidi_pack_size);
+    }
+  }
 }
 
 TEST(DynamicQuantizeMatMul, KleidiFallsBackForVectorWeights) {

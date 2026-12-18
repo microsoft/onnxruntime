@@ -301,7 +301,11 @@ Status DynamicQuantizeMatMul::Compute(OpKernelContext* ctx) const {
                                        // deleted during session init post prepacking
                                        nullptr,
                                        nullptr));
-    ORT_RETURN_IF_ERROR(ValidateScaleOutputShape(ctx->Input<Tensor>(IN_B_SCALE)->Shape(), helper.OutputShape()));
+    const auto& scale_shape = ctx->Input<Tensor>(IN_B_SCALE)->Shape();
+    // Weight quantization parameters describe B's columns, not the squeezed output.
+    if (!IsBQuantParamSupported(scale_shape, b_shape_)) {
+      ORT_RETURN_IF_ERROR(ValidateScaleOutputShape(scale_shape, helper.OutputShape()));
+    }
 
     // allocate the kernel’s output tensor from the execution context
     Tensor* y = ctx->Output(OUT_Y, helper.OutputShape());
