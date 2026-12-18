@@ -471,6 +471,10 @@ namespace Microsoft.ML.OnnxRuntime
                                                 (UIntPtr)outputNames.Count,
                                                 outputValuesArray /* pointers to Pre-allocated OrtValue instances */
                                                 ));
+            // The native call reads these through their handles: keep them alive until it returns.
+            GC.KeepAlive(options);
+            GC.KeepAlive(inputValues);
+            GC.KeepAlive(outputValues);
         }
 
         /// <summary>
@@ -524,6 +528,8 @@ namespace Microsoft.ML.OnnxRuntime
                                                         (UIntPtr)outputs.Count,
                                                         outputValuesArray /* pointers to Pre-allocated OrtValue instances */
                                                         ));
+                    // The native call reads these through their handles: keep them alive until it returns.
+                    GC.KeepAlive(options);
                 }
                 finally
                 {
@@ -591,6 +597,9 @@ namespace Microsoft.ML.OnnxRuntime
                                                     (UIntPtr)outputNames.Count,
                                                     outputValuesArray /* pointers to Pre-allocated OrtValue instances */
                                                     ));
+                // The native call reads these through their handles: keep them alive until it returns.
+                GC.KeepAlive(options);
+                GC.KeepAlive(outputValues);
             }
             finally
             {
@@ -657,6 +666,9 @@ namespace Microsoft.ML.OnnxRuntime
                                                     (UIntPtr)outputs.Count,
                                                     outputValuesArray /* pointers to Pre-allocated OrtValue instances */
                                                     ));
+                // The native call reads these through their handles: keep them alive until it returns.
+                GC.KeepAlive(options);
+                GC.KeepAlive(inputValues);
             }
             finally
             {
@@ -689,6 +701,8 @@ namespace Microsoft.ML.OnnxRuntime
             var outputNamesArray = LookupUtf8Names(outputNames, n => n, LookupOutputMetadata);
 
             var disposableHandles = RunImpl(runOptions, inputNamesArray, inputHandlesArray, outputNamesArray);
+            // The native call reads these through their handles: keep them alive until it returns.
+            GC.KeepAlive(inputValues);
             try
             {
                 return CreateDisposableResult(disposableHandles);
@@ -724,6 +738,8 @@ namespace Microsoft.ML.OnnxRuntime
 
             var outputNamesArray = LookupUtf8Names(outputNames, n => n, LookupOutputMetadata);
             var disposableHandles = RunImpl(runOptions, inputNamesArray, inputHandlesArray, outputNamesArray);
+            // The native call reads these through their handles: keep them alive until it returns.
+            GC.KeepAlive(inputs);
             try
             {
                 return CreateDisposableResult(disposableHandles);
@@ -807,6 +823,10 @@ namespace Microsoft.ML.OnnxRuntime
                                                 (UIntPtr)outputNames.Count,
                                                 outputHandlesArray /* pointers to Pre-allocated OrtValue instances */
                                                 ));
+            // The native call reads these through their handles: keep them alive until it returns.
+            GC.KeepAlive(runOptions);
+            GC.KeepAlive(inputValues);
+            GC.KeepAlive(outputValues);
         }
 
         /// <summary>
@@ -832,6 +852,9 @@ namespace Microsoft.ML.OnnxRuntime
         public void RunWithBinding(RunOptions runOptions, OrtIoBinding ioBinding)
         {
             NativeApiStatus.VerifySuccess(NativeMethods.OrtRunWithBinding(Handle, runOptions.Handle, ioBinding.Handle));
+            // The native call reads these through their handles: keep them alive until it returns.
+            GC.KeepAlive(runOptions);
+            GC.KeepAlive(ioBinding);
         }
 
         /// <summary>
@@ -846,6 +869,9 @@ namespace Microsoft.ML.OnnxRuntime
         public IDisposableReadOnlyCollection<OrtValue> RunWithBoundResults(RunOptions runOptions, OrtIoBinding ioBinding)
         {
             NativeApiStatus.VerifySuccess(NativeMethods.OrtRunWithBinding(Handle, runOptions.Handle, ioBinding.Handle));
+            // The native call reads these through their handles: keep them alive until it returns.
+            GC.KeepAlive(runOptions);
+            GC.KeepAlive(ioBinding);
             return ioBinding.GetOutputValues();
         }
 
@@ -873,6 +899,9 @@ namespace Microsoft.ML.OnnxRuntime
             }
 
             NativeApiStatus.VerifySuccess(NativeMethods.OrtRunWithBinding(Handle, runOptions.Handle, ioBinding.Handle));
+            // The native call reads these through their handles: keep them alive until it returns.
+            GC.KeepAlive(runOptions);
+            GC.KeepAlive(ioBinding);
             var ortValues = ioBinding.GetOutputOrtValues();
             var dispValues = new DisposableArray<OrtValue>(ortValues);
             try
@@ -1066,6 +1095,8 @@ namespace Microsoft.ML.OnnxRuntime
                                                 (UIntPtr)outputNames.Length,
                                                 outputValuesArray /* Empty array is passed in to receive output OrtValue pointers */
                                                 ));
+            // The native call reads these through their handles: keep them alive until it returns.
+            GC.KeepAlive(options);
             return new DisposableOrtValueHandleArray(outputValuesArray);
         }
 
