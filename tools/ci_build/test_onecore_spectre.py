@@ -350,7 +350,7 @@ class RealVisualStudioClangClTest(unittest.TestCase):
             version_file = self.aux_build_dir / name
             if version_file.is_file():
                 return version_file.read_text(encoding="utf-8").strip()
-        self.skipTest("Visual Studio instance has no default MSVC tools version file")
+        raise unittest.SkipTest("Visual Studio instance has no default MSVC tools version file")
 
     def _resolve_tools_root(self, *cmake_args: str) -> Path:
         repo_root = Path(__file__).resolve().parents[2]

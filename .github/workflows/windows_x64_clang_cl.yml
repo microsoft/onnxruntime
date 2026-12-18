@@ -1,7 +1,6 @@
-# Builds and tests ONNX Runtime on Windows x64 with the LLVM clang-cl compiler (Visual Studio 'ClangCL' platform
-# toolset, selected by build.py --use_clang_cl) using the Windows ML configuration (DirectML EP, WCOS, static CRT).
-# It runs on a CPU runner: DirectML is compiled but cannot run without a GPU, so test failures caused only by the
-# missing DirectML device are ignored.
+# Builds ONNX Runtime on Windows x64 with the LLVM clang-cl compiler (Visual Studio 'ClangCL' platform toolset,
+# selected by build.py --use_clang_cl) using the Windows ML configuration (DirectML EP, WCOS, static CRT). The build
+# runs on a CPU runner and the tests run on a GPU runner, following windows_dml.yml.
 name: windows_x64_clang_cl
 
 on:
@@ -20,10 +19,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build_and_test:
-    name: Windows x64 clang-cl DML Release
+  build:
+    name: Windows x64 clang-cl DML Release Build
     runs-on: [ort-github-win-16-amd-scus-ss]
-    timeout-minutes: 240
+    timeout-minutes: 180
     env:
       ALLOW_RELEASED_ONNX_OPSET_ONLY: '0'
 
@@ -39,13 +38,55 @@ jobs:
           python-version: '3.12'
           architecture: x64
 
+      # The 'ClangCL' toolset is an optional Visual Studio component that the runner image does not include yet. Add
+      # it to the Visual Studio 2022 instance when it is missing; this is a no-op on an image that provides it.
+      - name: Install Visual Studio 2022 ClangCL toolset
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $components = @(
+            'Microsoft.VisualStudio.Component.VC.Llvm.Clang'         # C++ Clang Compiler for Windows
+            'Microsoft.VisualStudio.Component.VC.Llvm.ClangToolset'  # MSBuild support for LLVM (clang-cl) toolset
+          )
+          $existing = & $vswhere -products * -version '[17.0,18.0)' -requires $components -property installationPath |
+            Select-Object -First 1
+          if ($existing) {
+            Write-Host "Visual Studio 2022 at '$existing' already has the clang-cl components."
+          } else {
+            $vsPath = & $vswhere -products * -version '[17.0,18.0)' -requires 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64' -property installationPath |
+              Select-Object -First 1
+            if (-not $vsPath) { throw 'No Visual Studio 2022 instance with the x64 C++ tools was found.' }
+            $principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+            if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+              throw ('Adding the clang-cl components requires an elevated runner. Add these Visual Studio components ' +
+                "to the runner image instead: $($components -join ', ').")
+            }
+
+            $installer = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\setup.exe'
+            $installArgs = @('modify', '--installPath', "`"$vsPath`"", '--quiet', '--norestart', '--nocache')
+            $installArgs += $components | ForEach-Object { '--add', $_ }
+            Write-Host "Adding $($components -join ', ') to Visual Studio 2022 at '$vsPath'"
+            $process = Start-Process -FilePath $installer -ArgumentList $installArgs -Wait -PassThru
+            # 3010: installed, restart required. The new toolset is usable without a restart.
+            if ($process.ExitCode -notin 0, 3010) {
+              $log = Get-ChildItem -Path $env:TEMP -Filter 'dd_setup_*.log' -ErrorAction SilentlyContinue |
+                Sort-Object LastWriteTime | Select-Object -Last 1
+              if ($log) {
+                Write-Host "::group::$($log.Name)"
+                Get-Content -LiteralPath $log.FullName -Tail 100
+                Write-Host '::endgroup::'
+              }
+              throw "The Visual Studio installer failed with exit code $($process.ExitCode)."
+            }
+          }
+
       - name: Locate vcvarsall and Setup Env
         uses: ./.github/actions/locate-vcvarsall-and-setup-env
         with:
           architecture: x64
 
-      # The 'ClangCL' toolset is an optional Visual Studio component. Fail early with an actionable message instead
-      # of an obscure CMake/MSBuild toolset error if the runner image does not include it.
       - name: Verify Visual Studio 2022 ClangCL toolset
         shell: pwsh
         run: |
@@ -65,8 +106,8 @@ jobs:
             Write-Host '::group::Installed Visual Studio instances'
             & $vswhere -all -products * -format text
             Write-Host '::endgroup::'
-            throw ("No Visual Studio 2022 instance with the clang-cl components was found. The runner image must " +
-              "include these Visual Studio components: $($requiredComponents -join ', ').")
+            throw ("No Visual Studio 2022 instance with the clang-cl components was found after the install step. " +
+              "Expected these Visual Studio components: $($requiredComponents -join ', ').")
           }
 
           $clangCl = Join-Path $vsPath 'VC\Tools\Llvm\x64\bin\clang-cl.exe'
@@ -162,44 +203,77 @@ jobs:
             throw "onnxruntime.dll did not link the OneCore CRT at $expectedCrt."
           }
 
-      - name: Test
+      - name: Stage DirectML test artifacts
         shell: pwsh
         run: |
-          $ErrorActionPreference = 'Stop'
+          python "${{ github.workspace }}\tools\ci_build\github\windows\dml_test_artifacts.py" stage `
+            --config Release `
+            --without-python `
+            --build-dir "${{ runner.temp }}\build\Release" `
+            --output "${{ runner.temp }}\dml-test-artifacts"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          $binDir = Join-Path $env:RUNNER_TEMP 'build\Release\Release'
-          $noDeviceMessage = 'No devices detected that match the filter criteria'
+      - name: Upload DirectML test artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-clang-cl-dml-tests
+          path: ${{ runner.temp }}\dml-test-artifacts
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 1
 
-          # Runs a gtest binary and fails on any test failure other than the DirectML EP failing to find a device.
-          function Invoke-GTest([string] $name) {
-            $xml = Join-Path $env:RUNNER_TEMP "$name.xml"
-            Push-Location $binDir
-            try {
-              & (Join-Path $binDir "$name.exe") --gtest_brief=1 "--gtest_output=xml:$xml"
-              $exitCode = $LASTEXITCODE
-            } finally {
-              Pop-Location
-            }
-            if ($exitCode -eq 0) { return }
-            if (-not (Test-Path -LiteralPath $xml)) { throw "$name exited with $exitCode without writing $xml." }
+  test:
+    name: Windows x64 clang-cl DML Release Test
+    needs: build
+    runs-on: [ort-github-win-6-a10-scus-ss]
+    timeout-minutes: 210
+    env:
+      ALLOW_RELEASED_ONNX_OPSET_ONLY: '0'
+      ONNXRUNTIME_TEST_GPU_DEVICE_ID: '0'
 
-            [xml] $report = Get-Content -LiteralPath $xml -Raw
-            $deviceOnly = @()
-            $otherFailures = @()
-            foreach ($case in $report.SelectNodes('//testcase[failure]')) {
-              $id = "$($case.classname).$($case.name)"
-              $messages = @($case.SelectNodes('failure') | ForEach-Object { "$($_.message) $($_.InnerText)" })
-              if (@($messages | Where-Object { -not $_.Contains($noDeviceMessage) }).Count -gt 0) {
-                $otherFailures += $id
-              } else {
-                $deviceOnly += $id
-              }
-            }
-            if ($otherFailures) { throw "$name failed: $($otherFailures -join ', ')" }
-            if (-not $deviceOnly) { throw "$name exited with $exitCode but reported no failed tests." }
-            Write-Host "::notice::$name`: ignored $($deviceOnly.Count) tests that failed only because no DirectML device is available."
-          }
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: false
 
-          Invoke-GTest 'onnxruntime_mlas_test'
-          Invoke-GTest 'onnxruntime_test_all'
-          Invoke-GTest 'onnxruntime_provider_test'
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+          architecture: x64
+
+      - name: Install python modules
+        shell: cmd
+        run: python -m pip install -r "${{ github.workspace }}\tools\ci_build\github\windows\python\requirements.txt"
+
+      - name: Download DirectML test artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-clang-cl-dml-tests
+          path: ${{ runner.temp }}\build\Release
+
+      - name: Relocate DirectML test artifacts
+        shell: pwsh
+        run: |
+          python "${{ github.workspace }}\tools\ci_build\github\windows\dml_test_artifacts.py" prepare `
+            --config Release `
+            --without-python `
+            --build-dir "${{ runner.temp }}\build\Release"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # The test binaries link the CRT statically, so this runner needs neither the clang-cl toolset nor the VC++
+      # runtime. Only test-execution options are passed; the build options describe the CPU build runner.
+      - name: Run tests
+        shell: pwsh
+        run: |
+          python "${{ github.workspace }}\tools\ci_build\build.py" `
+            --test `
+            --config Release `
+            --build_dir "${{ runner.temp }}\build" `
+            --skip_submodule_sync `
+            --parallel `
+            --cmake_generator "Visual Studio 17 2022" `
+            --build_shared_lib `
+            --skip_onnx_tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
