@@ -207,6 +207,13 @@ const BROWSER_TEST_CASES = [
     'ort.webgpu.min.js',
     ['jspi_case=concurrent_blob_session_create'],
   ],
+  [
+    true,
+    false,
+    './browser-test-webgpu-jspi-errors.js',
+    'ort.webgpu.min.js',
+    ['jspi_case=frozen_globals_degrade_gracefully', 'num_threads=2', 'port=9876'],
+  ],
   [true, false, './browser-test-webgpu-jspi-errors.js', 'ort.jspi.min.js', ['jspi_case=strict_unsupported']],
   [true, false, './browser-test-webgpu-jspi-errors.js', 'ort.jspi.bundle.min.mjs', ['jspi_case=strict_unsupported']],
   [true, false, './browser-test-webgpu-jspi-errors.js', 'ort.jspi.min.js', ['jspi_case=deprecated_jspi_warning']],

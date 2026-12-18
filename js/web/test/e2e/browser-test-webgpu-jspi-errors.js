@@ -311,6 +311,40 @@ it('Browser E2E testing - WebGPU JSPI error handling, overrides, and deprecation
       });
       assert(fetchesB.c instanceof ort.Tensor);
       assert(fetchesB.c.data[0] === 700 && fetchesB.c.data[8] === 3300);
+    } else if (mode === 'frozen_globals_degrade_gracefully') {
+      // In hardened environments (e.g., SES/LavaMoat) where globalThis.Worker and WebAssembly.instantiate* are
+      // non-writable, initialization with multi-threading and custom wasmPaths overrides must still succeed instead of
+      // throwing a TypeError on global assignment.
+      const base = `http://localhost:${__ort_arg_port || '9876'}/`;
+      ort.env.wasm.wasmPaths = {
+        mjs: new URL('./test-wasm-path-override/ort-wasm-simd-threaded.jspi.mjs', base).href,
+        wasm: new URL('./test-wasm-path-override/ort-wasm-simd-threaded.jspi.wasm', base).href,
+      };
+      const origWorkerDesc = Object.getOwnPropertyDescriptor(globalThis, 'Worker');
+      const origInstDesc = Object.getOwnPropertyDescriptor(WebAssembly, 'instantiate');
+      const origInstStreamDesc = Object.getOwnPropertyDescriptor(WebAssembly, 'instantiateStreaming');
+      try {
+        if (origWorkerDesc && origWorkerDesc.configurable) {
+          Object.defineProperty(globalThis, 'Worker', { ...origWorkerDesc, writable: false });
+        }
+        if (origInstDesc && origInstDesc.configurable) {
+          Object.defineProperty(WebAssembly, 'instantiate', { ...origInstDesc, writable: false });
+        }
+        if (origInstStreamDesc && origInstStreamDesc.configurable) {
+          Object.defineProperty(WebAssembly, 'instantiateStreaming', { ...origInstStreamDesc, writable: false });
+        }
+        await testFunction(ort, { executionProviders: ['webgpu'] });
+      } finally {
+        if (origWorkerDesc && origWorkerDesc.configurable) {
+          Object.defineProperty(globalThis, 'Worker', origWorkerDesc);
+        }
+        if (origInstDesc && origInstDesc.configurable) {
+          Object.defineProperty(WebAssembly, 'instantiate', origInstDesc);
+        }
+        if (origInstStreamDesc && origInstStreamDesc.configurable) {
+          Object.defineProperty(WebAssembly, 'instantiateStreaming', origInstStreamDesc);
+        }
+      }
     } else {
       throw new Error(`Unknown jspi_case: ${mode}`);
     }

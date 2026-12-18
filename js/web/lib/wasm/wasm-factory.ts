@@ -542,12 +542,21 @@ export const initializeWebAssembly = async (
             },
           });
           const globalObj = globalThis as unknown as Record<string, unknown>;
-          globalObj.Worker = trackingWorker;
-          restoreWorker = () => {
-            if (globalObj.Worker === trackingWorker) {
-              globalObj.Worker = originalWorker;
-            }
-          };
+          try {
+            globalObj.Worker = trackingWorker;
+            restoreWorker = () => {
+              try {
+                if (globalObj.Worker === trackingWorker) {
+                  globalObj.Worker = originalWorker;
+                }
+              } catch {
+                // ignore if globals are frozen/locked down
+              }
+            };
+          } catch {
+            // Degrade gracefully in hardened environments (e.g., SES/LavaMoat or frozen globals) where
+            // globalThis.Worker is non-writable.
+          }
         }
 
         const terminateSpawnedWorkers = () => {
@@ -663,18 +672,39 @@ export const initializeWebAssembly = async (
                     args[1] as WebAssembly.Imports | undefined,
                   )) as typeof WebAssembly.instantiateStreaming)
               : undefined;
-          WebAssembly.instantiate = wrappedInstantiate;
-          if (wrappedInstantiateStreaming) {
-            WebAssembly.instantiateStreaming = wrappedInstantiateStreaming;
+          let wrappedAny = false;
+          try {
+            WebAssembly.instantiate = wrappedInstantiate;
+            wrappedAny = true;
+          } catch {
+            // Degrade gracefully if WebAssembly.instantiate is non-writable (e.g., frozen globals / SES).
           }
-          restoreWebAssembly = () => {
-            if (WebAssembly.instantiate === wrappedInstantiate) {
-              WebAssembly.instantiate = originalInstantiate;
+          if (wrappedInstantiateStreaming) {
+            try {
+              WebAssembly.instantiateStreaming = wrappedInstantiateStreaming;
+              wrappedAny = true;
+            } catch {
+              // Degrade gracefully if WebAssembly.instantiateStreaming is non-writable.
             }
-            if (wrappedInstantiateStreaming && WebAssembly.instantiateStreaming === wrappedInstantiateStreaming) {
-              WebAssembly.instantiateStreaming = originalInstantiateStreaming;
-            }
-          };
+          }
+          if (wrappedAny) {
+            restoreWebAssembly = () => {
+              try {
+                if (WebAssembly.instantiate === wrappedInstantiate) {
+                  WebAssembly.instantiate = originalInstantiate;
+                }
+              } catch {
+                // ignore restoration error on locked-down globals
+              }
+              try {
+                if (wrappedInstantiateStreaming && WebAssembly.instantiateStreaming === wrappedInstantiateStreaming) {
+                  WebAssembly.instantiateStreaming = originalInstantiateStreaming;
+                }
+              } catch {
+                // ignore restoration error on locked-down globals
+              }
+            };
+          }
         }
 
         // promise for module initialization
