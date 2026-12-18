@@ -1281,6 +1281,46 @@ TEST_F(NhwcTransformerTestsFp16, ConvAveragePoolFp16) {
                     TransformerLevel::Level3);
 }
 
+// The node NhwcTransformer creates resolves to the latest internal NHWC schema that is not newer than the
+// model's ONNX opset, so the fp16 NHWC kernels have to cover every such schema version. With kernels for
+// only MaxPool 12 and AveragePool 11, session creation failed with "Failed to find kernel for
+// com.ms.internal.nhwc.AveragePool(19)" from opset 19, and likewise for MaxPool up to opset 11.
+TEST_F(NhwcTransformerTestsFp16, PoolFp16AcrossOpsets) {
+  auto test_case = [&](const std::string& op_type, const std::vector<int>& opset_versions) {
+    auto build_test_case = [&](ModelTestBuilder& builder) {
+      auto* input_arg = MakeInputARangeFP16(builder, {1, 8, 13, 13}, MLFloat16(-1.5f), MLFloat16(1.5f));
+      auto* output_arg = builder.MakeOutput();
+
+      Node& pool_node = builder.AddNode(op_type, {input_arg}, {output_arg});
+      if (op_type != "GlobalAveragePool") {
+        pool_node.AddAttribute("kernel_shape", std::vector<int64_t>{3, 3});
+        pool_node.AddAttribute("pads", std::vector<int64_t>{1, 1, 1, 1});
+      }
+    };
+
+    auto check_nhwc_graph = [&](InferenceSessionWrapper& session) {
+      auto op_to_count = CountOpsInGraph(session.GetGraph());
+      EXPECT_EQ(op_to_count["com.ms.internal.nhwc." + op_type], 1);
+      EXPECT_EQ(op_to_count["Transpose"], 2);
+    };
+
+    for (int opset_version : opset_versions) {
+      SCOPED_TRACE(op_type + " at opset " + std::to_string(opset_version));
+      TransformerTester(build_test_case,
+                        check_nhwc_graph,
+                        TransformerLevel::Level2,
+                        TransformerLevel::Level3,
+                        opset_version);
+    }
+  };
+
+  // Each opset below is the first or the last one that an ONNX version of the operator applies to,
+  // starting from the first version that has an fp16 kernel.
+  test_case("MaxPool", {8, 9, 10, 11, 12, 21, 22});
+  test_case("AveragePool", {11, 18, 19, 21, 22});
+  test_case("GlobalAveragePool", {11, 21, 22});
+}
+
 #endif  // MLAS_F16VEC_INTRINSICS_SUPPORTED
 
 #endif  // DISABLE_CONTRIB_OPS
