@@ -411,6 +411,10 @@ struct Float16_t : onnxruntime_float16::Float16Impl<Float16_t> {
   /// User defined conversion operator. Converts Float16_t to float.
   /// </summary>
   explicit operator float() const noexcept { return ToFloat(); }
+
+  using Base::operator==;
+  using Base::operator!=;
+  using Base::operator<;
 };
 
 static_assert(sizeof(Float16_t) == sizeof(uint16_t), "Sizes must match");

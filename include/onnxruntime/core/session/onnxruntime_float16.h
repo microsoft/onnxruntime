@@ -187,33 +187,37 @@ struct Float16Impl {
     return static_cast<uint16_t>((lhs.val | rhs.val) & ~kSignMask) == 0;
   }
 
-  // Comparisons are symmetric hidden friends on Derived rather than members taking Float16Impl, which C++20's
-  // reversed operator== candidates would make ambiguous when comparing two Derived values.
-  friend bool operator==(const Derived& lhs, const Derived& rhs) noexcept {
-    if (lhs.IsNaN() || rhs.IsNaN()) {
+  bool operator==(const Float16Impl& rhs) const noexcept {
+    if (IsNaN() || rhs.IsNaN()) {
       // IEEE defines that NaN is not equal to anything, including itself.
       return false;
     }
-    return lhs.val == rhs.val;
+    return val == rhs.val;
   }
 
-  friend bool operator!=(const Derived& lhs, const Derived& rhs) noexcept { return !(lhs == rhs); }
+  bool operator!=(const Float16Impl& rhs) const noexcept { return !(*this == rhs); }
 
-  friend bool operator<(const Derived& lhs, const Derived& rhs) noexcept {
-    if (lhs.IsNaN() || rhs.IsNaN()) {
+  bool operator<(const Float16Impl& rhs) const noexcept {
+    if (IsNaN() || rhs.IsNaN()) {
       // IEEE defines that NaN is unordered with respect to everything, including itself.
       return false;
     }
 
-    const bool left_is_negative = lhs.IsNegative();
+    const bool left_is_negative = IsNegative();
     if (left_is_negative != rhs.IsNegative()) {
       // When the signs of left and right differ, we know that left is less than right if it is
       // the negative value. The exception to this is if both values are zero, in which case IEEE
       // says they should be equal, even if the signs differ.
-      return left_is_negative && !AreZero(lhs, rhs);
+      return left_is_negative && !AreZero(*this, rhs);
     }
-    return (lhs.val != rhs.val) && ((lhs.val < rhs.val) ^ left_is_negative);
+    return (val != rhs.val) && ((val < rhs.val) ^ left_is_negative);
   }
+
+  // Hidden friends give comparisons of two Derived values an exact match, preferred over the members above and over
+  // C++20's reversed operator== candidates. The members remain for callers that name them explicitly.
+  friend bool operator==(const Derived& lhs, const Derived& rhs) noexcept { return lhs.Float16Impl::operator==(rhs); }
+  friend bool operator!=(const Derived& lhs, const Derived& rhs) noexcept { return lhs.Float16Impl::operator!=(rhs); }
+  friend bool operator<(const Derived& lhs, const Derived& rhs) noexcept { return lhs.Float16Impl::operator<(rhs); }
 };
 
 // The following Float16_t conversions are based on the code from

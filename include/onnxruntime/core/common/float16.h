@@ -78,6 +78,10 @@ struct MLFloat16 : onnxruntime_float16::Float16Impl<MLFloat16> {
   using Base::Negate;
 
   operator float() const noexcept { return ToFloat(); }
+
+  using Base::operator==;
+  using Base::operator!=;
+  using Base::operator<;
 };
 
 // BFloat16

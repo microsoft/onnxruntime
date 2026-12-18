@@ -3106,6 +3106,15 @@ TEST(CApiTest, Float16ComparisonOperators) {
   EXPECT_TRUE(nan != nan);
   EXPECT_FALSE(nan < one);
   EXPECT_FALSE(one < nan);
+
+  // The inherited member operators stay available for explicit calls and comparisons through the base class.
+  const onnxruntime_float16::Float16Impl<Ort::Float16_t>& one_base = one;
+  EXPECT_TRUE(one.operator==(Ort::Float16_t(1.f)));
+  EXPECT_TRUE(one.operator!=(two));
+  EXPECT_TRUE(one.operator<(two));
+  EXPECT_TRUE(one_base == one);
+  EXPECT_TRUE(one_base != two);
+  EXPECT_TRUE(one_base < two);
 }
 
 TEST(CApiTest, create_tensor_with_data_bfloat16) {
