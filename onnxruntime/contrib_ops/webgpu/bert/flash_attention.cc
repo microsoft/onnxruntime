@@ -2242,8 +2242,9 @@ Status ApplyFlashAttention(const Tensor* Q, const Tensor* K, const Tensor* V, co
       (!use_paged_kv_cache && attention_key != nullptr) ? static_cast<uint32_t>(attention_key->Shape()[2])
                                                         : present_sequence_length;
   const bool use_gqa_decode = CanApplyGroupQueryAttentionDecode(
-      parameters, context, use_paged_kv_cache, gqa_decode_capacity, seqlen_k, seqlens_q,
-      indirect_buffer_ptr, local_window_size);
+      parameters, context, use_paged_kv_cache, gqa_decode_capacity, Q, attention_key, attention_value,
+      attention_bias, seqlen_k, seqlens_q, head_sink, total_seqlen, indirect_buffer_ptr, output,
+      local_window_size);
 
   // Q4 stores Hadamard-rotated K/V, so rotate Q into the same basis. Q8 is vanilla INT8.
   if (use_q4_turbo_quant && !use_gqa_decode) {

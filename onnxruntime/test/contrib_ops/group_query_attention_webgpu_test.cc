@@ -799,6 +799,392 @@ TEST(GroupQueryAttentionTest, WebGPU_GqaDecodePartialBufferLimitGate) {
   // Overflow-safe rejection on huge dimensions.
   EXPECT_FALSE(contrib::webgpu::GroupQueryAttentionDecodeFitsBufferLimit(
       uint64_t{1} << 20, uint64_t{1} << 20, 128, 1024, 1024, -1, false, k512MiB));
+
+  // Storage-buffer binding budget: direct + device_length + bias + sink is 8 bindings pre-segmentation.
+  constexpr uint64_t k16KiB = 16ull * 1024;
+  EXPECT_TRUE(contrib::webgpu::GroupQueryAttentionDecodeFitsBindingBudget(
+      1024, k16KiB, k16KiB, 16, 4, k16KiB, 16, 1024, 0,
+      /*direct=*/true, /*device_length=*/true, /*has_bias=*/true, /*has_sink=*/true, k16KiB, 8u));
+  // Segmenting key (2 segments) pushes decode to 9 bindings > 8.
+  EXPECT_FALSE(contrib::webgpu::GroupQueryAttentionDecodeFitsBindingBudget(
+      1024, k16KiB + 4, k16KiB, 16, 4, k16KiB, 16, 1024, 0,
+      /*direct=*/true, /*device_length=*/true, /*has_bias=*/true, /*has_sink=*/true, k16KiB, 8u));
+  // Higher maxStorageBuffersPerShaderStage accepts the segmented buffers.
+  EXPECT_TRUE(contrib::webgpu::GroupQueryAttentionDecodeFitsBindingBudget(
+      1024, k16KiB + 4, k16KiB + 4, 16, 4, k16KiB, 16, 1024, 0,
+      /*direct=*/true, /*device_length=*/true, /*has_bias=*/true, /*has_sink=*/true, k16KiB, 10u));
+  // Split-merge: partial spanning 4 segments + 6 other decode bindings = 10 > 8.
+  EXPECT_FALSE(contrib::webgpu::GroupQueryAttentionDecodeFitsBindingBudget(
+      1024, k16KiB, k16KiB, 16, 4, k16KiB, 16, 1024, 4 * k16KiB,
+      /*direct=*/false, /*device_length=*/true, /*has_bias=*/true, /*has_sink=*/true, k16KiB, 8u));
+  // Merge stage alone can also exceed budget if partial segments heavily (5 + 4 = 9 > 8).
+  EXPECT_FALSE(contrib::webgpu::GroupQueryAttentionDecodeFitsBindingBudget(
+      1024, k16KiB, k16KiB, 16, 4, 0, 16, 1024, 5 * k16KiB,
+      /*direct=*/false, /*device_length=*/true, /*has_bias=*/false, /*has_sink=*/true, k16KiB, 8u));
+}
+
+TEST(GroupQueryAttentionTest, WebGPU_BatchedDecode_NonZeroQ_DistinctSeqlens) {
+  constexpr int batch = 3, heads = 4, kv_heads = 2, reps = heads / kv_heads, dim = 64;
+  constexpr float scale = 0.125f;
+
+  struct BatchCase {
+    int capacity;
+    std::array<int32_t, batch> seqlens;
+  };
+  const BatchCase cases[] = {
+      {64, {7, 31, 63}},     // Direct single-tile mode (<= 64).
+      {140, {19, 64, 139}},  // Split/merge mode (> 64) with empty and partial tiles across batches.
+  };
+
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.capacity);
+    std::vector<float> q(batch * heads * dim);
+    std::vector<float> past_k(batch * kv_heads * c.capacity * dim);
+    std::vector<float> past_v(batch * kv_heads * c.capacity * dim);
+    for (int b = 0; b < batch; ++b) {
+      for (int h = 0; h < heads; ++h) {
+        for (int d = 0; d < dim; ++d) {
+          q[(b * heads + h) * dim + d] = 0.1f * static_cast<float>(((b * 7 + h * 3 + d) % 11) - 5);
+        }
+      }
+      for (int kvh = 0; kvh < kv_heads; ++kvh) {
+        for (int t = 0; t < c.capacity; ++t) {
+          for (int d = 0; d < dim; ++d) {
+            const size_t idx = ((static_cast<size_t>(b * kv_heads + kvh) * c.capacity + t) * dim) + d;
+            // Put large sentinel values past each batch's active length to catch out-of-range reads.
+            const bool active = t <= c.seqlens[b];
+            past_k[idx] = active ? 0.15f * static_cast<float>(((b * 5 + kvh * 13 + t * 3 + d) % 9) - 4) : 1e4f;
+            past_v[idx] = active ? 0.25f * static_cast<float>(((b * 11 + kvh * 7 + t * 5 + d) % 13) - 6) : -1e4f;
+          }
+        }
+      }
+    }
+
+    std::vector<float> expected(batch * heads * dim, 0.0f);
+    for (int b = 0; b < batch; ++b) {
+      const int len = c.seqlens[b] + 1;
+      for (int h = 0; h < heads; ++h) {
+        const int kvh = h / reps;
+        std::vector<double> scores(len);
+        double mx = -std::numeric_limits<double>::infinity();
+        for (int t = 0; t < len; ++t) {
+          double dot = 0.0;
+          for (int d = 0; d < dim; ++d) {
+            dot += static_cast<double>(q[(b * heads + h) * dim + d]) *
+                   static_cast<double>(past_k[((b * kv_heads + kvh) * c.capacity + t) * dim + d]);
+          }
+          scores[t] = dot * scale;
+          mx = std::max(mx, scores[t]);
+        }
+        double denom = 0.0;
+        for (double& s : scores) {
+          s = std::exp(s - mx);
+          denom += s;
+        }
+        for (int d = 0; d < dim; ++d) {
+          double acc = 0.0;
+          for (int t = 0; t < len; ++t) {
+            acc += (scores[t] / denom) * past_v[((b * kv_heads + kvh) * c.capacity + t) * dim + d];
+          }
+          expected[(b * heads + h) * dim + d] = static_cast<float>(acc);
+        }
+      }
+    }
+
+    OpTester test("GroupQueryAttention", 1, kMSDomain);
+    test.AddAttribute<int64_t>("num_heads", heads);
+    test.AddAttribute<int64_t>("kv_num_heads", kv_heads);
+    test.AddAttribute<float>("scale", scale);
+    test.AddInput<float>("query", {batch, 1, heads * dim}, q);
+    test.AddInput<float>("key", {batch, 0, kv_heads * dim}, {});
+    test.AddInput<float>("value", {batch, 0, kv_heads * dim}, {});
+    test.AddInput<float>("past_key", {batch, kv_heads, c.capacity, dim}, past_k);
+    test.AddInput<float>("past_value", {batch, kv_heads, c.capacity, dim}, past_v);
+    test.AddInput<int32_t>("seqlens_k", {batch}, std::vector<int32_t>(c.seqlens.begin(), c.seqlens.end()));
+    test.AddInput<int32_t>("total_sequence_length", {1}, {c.capacity}, true);
+    test.AddOutput<float>("output", {batch, 1, heads * dim}, expected);
+    test.SetOutputAbsErr("output", 1e-4f);
+    SessionOptions options;
+    ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+    test.Config(options).ConfigEp(DefaultWebGpuExecutionProvider()).RunWithConfig();
+  }
+}
+
+TEST(GroupQueryAttentionTest, WebGPU_Fp16Decode_UnboundedScale_NonPow2HeadSize) {
+  auto check_ep = DefaultWebGpuExecutionProvider();
+  ASSERT_NE(check_ep, nullptr);
+  if (!webgpu::WebGpuContextFactory::GetContext(check_ep->GetDeviceId())
+           .DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
+    GTEST_SKIP() << "Requires shader-f16";
+  }
+  check_ep.reset();
+
+  // head_size=96 (head_vec=24, non-power-of-two) and scale=0.5 (bounded_fp16 == false).
+  constexpr int heads = 4, kv_heads = 2, reps = heads / kv_heads, dim = 96;
+  constexpr int q8_words = 1 + dim / 4;
+  constexpr float scale = 0.5f;
+
+  for (const int bits : {0, 8}) {
+    for (const int length : {32, 130}) {
+      SCOPED_TRACE(bits);
+      SCOPED_TRACE(length);
+      ConfigOptions config;
+      if (bits != 0) {
+        ASSERT_STATUS_OK(config.AddConfigEntry(webgpu::options::kKvCacheQuantizationBits, "8"));
+      }
+      auto ep = WebGpuExecutionProviderWithOptions(config);
+      ASSERT_NE(ep, nullptr);
+
+      std::vector<float> q(heads * dim);
+      for (int h = 0; h < heads; ++h) {
+        for (int d = 0; d < dim; ++d) {
+          q[h * dim + d] = MLFloat16(0.125f * static_cast<float>(((h * 5 + d * 3) % 9) - 4)).ToFloat();
+        }
+      }
+
+      std::vector<float> k_ref(kv_heads * length * dim);
+      std::vector<float> v_ref(kv_heads * length * dim);
+      std::vector<uint32_t> q8_k, q8_v;
+      if (bits == 8) {
+        q8_k.resize(static_cast<size_t>(kv_heads) * length * q8_words);
+        q8_v.resize(q8_k.size());
+      }
+      for (int kvh = 0; kvh < kv_heads; ++kvh) {
+        for (int t = 0; t < length; ++t) {
+          const float ks = 0.0625f * static_cast<float>(1 + (kvh + t) % 4);
+          const float vs = 0.125f * static_cast<float>(1 + (kvh * 2 + t) % 3);
+          if (bits == 8) {
+            const size_t base = (static_cast<size_t>(kvh) * length + t) * q8_words;
+            q8_k[base] = std::bit_cast<uint32_t>(ks);
+            q8_v[base] = std::bit_cast<uint32_t>(vs);
+            for (int w = 0; w < dim / 4; ++w) {
+              uint32_t kw = 0, vw = 0;
+              for (int j = 0; j < 4; ++j) {
+                const int d = w * 4 + j;
+                const int kc = ((kvh * 7 + t * 3 + d) % 9) - 4;
+                const int vc = ((kvh * 11 + t * 5 + d) % 11) - 5;
+                kw |= static_cast<uint32_t>(kc + 128) << (8 * j);
+                vw |= static_cast<uint32_t>(vc + 128) << (8 * j);
+                k_ref[(kvh * length + t) * dim + d] = static_cast<float>(kc) * ks;
+                v_ref[(kvh * length + t) * dim + d] = static_cast<float>(vc) * vs;
+              }
+              q8_k[base + 1 + w] = kw;
+              q8_v[base + 1 + w] = vw;
+            }
+          } else {
+            for (int d = 0; d < dim; ++d) {
+              k_ref[(kvh * length + t) * dim + d] =
+                  MLFloat16(0.1f * static_cast<float>(((kvh * 7 + t * 3 + d) % 9) - 4)).ToFloat();
+              v_ref[(kvh * length + t) * dim + d] =
+                  MLFloat16(0.2f * static_cast<float>(((kvh * 11 + t * 5 + d) % 11) - 5)).ToFloat();
+            }
+          }
+        }
+      }
+
+      std::vector<float> expected(heads * dim, 0.0f);
+      for (int h = 0; h < heads; ++h) {
+        const int kvh = h / reps;
+        std::vector<double> scores(length);
+        double mx = -std::numeric_limits<double>::infinity();
+        for (int t = 0; t < length; ++t) {
+          double dot = 0.0;
+          for (int d = 0; d < dim; ++d) {
+            dot += static_cast<double>(q[h * dim + d]) * static_cast<double>(k_ref[(kvh * length + t) * dim + d]);
+          }
+          scores[t] = dot * scale;
+          mx = std::max(mx, scores[t]);
+        }
+        double denom = 0.0;
+        for (double& s : scores) {
+          s = std::exp(s - mx);
+          denom += s;
+        }
+        for (int d = 0; d < dim; ++d) {
+          double acc = 0.0;
+          for (int t = 0; t < length; ++t) {
+            acc += (scores[t] / denom) * v_ref[(kvh * length + t) * dim + d];
+          }
+          expected[h * dim + d] = static_cast<float>(acc);
+        }
+      }
+
+      OpTester test("GroupQueryAttention", 1, kMSDomain);
+      test.AddAttribute<int64_t>("num_heads", heads);
+      test.AddAttribute<int64_t>("kv_num_heads", kv_heads);
+      test.AddAttribute<float>("scale", scale);
+      test.AddInput<MLFloat16>("query", {1, 1, heads * dim}, ToFloat16(q));
+      test.AddInput<MLFloat16>("key", {1, 0, kv_heads * dim}, {});
+      test.AddInput<MLFloat16>("value", {1, 0, kv_heads * dim}, {});
+      if (bits == 8) {
+        auto pack_f16 = [](const std::vector<uint32_t>& words) {
+          std::vector<MLFloat16> out;
+          out.reserve(words.size() * 2);
+          for (uint32_t w : words) {
+            const auto halves = std::bit_cast<std::array<MLFloat16, 2>>(w);
+            out.insert(out.end(), halves.begin(), halves.end());
+          }
+          return out;
+        };
+        test.AddInput<MLFloat16>("past_key", {1, kv_heads, length, 2 * q8_words}, pack_f16(q8_k));
+        test.AddInput<MLFloat16>("past_value", {1, kv_heads, length, 2 * q8_words}, pack_f16(q8_v));
+      } else {
+        test.AddInput<MLFloat16>("past_key", {1, kv_heads, length, dim}, ToFloat16(k_ref));
+        test.AddInput<MLFloat16>("past_value", {1, kv_heads, length, dim}, ToFloat16(v_ref));
+      }
+      test.AddInput<int32_t>("seqlens_k", {1}, {length - 1});
+      test.AddInput<int32_t>("total_sequence_length", {1}, {length}, true);
+      test.AddOutput<MLFloat16>("output", {1, 1, heads * dim}, ToFloat16(expected));
+      test.SetOutputAbsErr("output", 5e-3f);
+      SessionOptions options;
+      ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+      test.Config(options).ConfigEp(std::move(ep)).RunWithConfig();
+    }
+  }
+}
+
+TEST(GroupQueryAttentionTest, WebGPU_Q4Decode_SplitMerge_WindowSinkBiasSoftcap) {
+  // Split-merge Q4 decode combining local_window_size + head_sink + attention_bias + softcap,
+  // exercising pre-window scale/slot guards and deferred inverse Hadamard in GqaDecodeMergeProgram.
+  constexpr int heads = 4, kv_heads = 2, reps = heads / kv_heads, dim = 64;
+  constexpr int length = 140, window = 80, start = length - window;  // start=60 spans tiles 0, 1, 2
+  constexpr int words = 1 + dim / 8;
+  constexpr float scale = 0.5f, softcap = 1.5f;
+  constexpr std::array<double, 16> kCentroids = {
+      -0.2377, -0.1809, -0.1419, -0.1104, -0.0829, -0.0578, -0.0342, -0.0113,
+      0.0113, 0.0342, 0.0578, 0.0829, 0.1104, 0.1419, 0.1809, 0.2377};
+
+  auto wht = [](std::vector<double>& x) {
+    for (size_t stride = 1; stride < x.size(); stride *= 2) {
+      for (size_t i = 0; i < x.size(); i += 2 * stride) {
+        for (size_t j = 0; j < stride; ++j) {
+          const double a = x[i + j], b = x[i + j + stride];
+          x[i + j] = a + b;
+          x[i + j + stride] = a - b;
+        }
+      }
+    }
+    const double inv_sqrt = 1.0 / std::sqrt(static_cast<double>(x.size()));
+    for (double& val : x) val *= inv_sqrt;
+  };
+
+  std::vector<float> q(heads * dim);
+  for (int h = 0; h < heads; ++h) {
+    for (int d = 0; d < dim; ++d) {
+      q[h * dim + d] = 0.25f * static_cast<float>(((h * 7 + d * 3) % 9) - 4);
+    }
+  }
+
+  std::vector<float> past_k(kv_heads * (length - 1) * words, 0.0f);
+  std::vector<float> past_v(kv_heads * (length - 1) * words, 0.0f);
+  std::vector<float> new_k(kv_heads * dim, 0.0f);
+  std::vector<float> new_v(kv_heads * dim, 0.0f);
+  std::vector<double> k_rot(kv_heads * length * dim, 0.0);
+  std::vector<double> v_rot(kv_heads * length * dim, 0.0);
+  for (int kvh = 0; kvh < kv_heads; ++kvh) {
+    for (int t = 0; t < length - 1; ++t) {
+      const size_t base = (static_cast<size_t>(kvh) * (length - 1) + t) * words;
+      // Pre-window slots carry huge sentinel scales to verify they are neither read nor accumulated.
+      const float ks = t < start ? 1e20f : 0.5f * static_cast<float>(1 + (kvh + t) % 4);
+      const float vs = t < start ? 1e20f : 0.75f * static_cast<float>(1 + (kvh * 3 + t) % 3);
+      past_k[base] = ks;
+      past_v[base] = vs;
+      for (int w = 0; w < dim / 8; ++w) {
+        uint32_t kw = 0, vw = 0;
+        for (int n = 0; n < 8; ++n) {
+          const int d = w * 8 + n;
+          const uint32_t ki = static_cast<uint32_t>((kvh * 5 + t * 3 + d) & 0xF);
+          const uint32_t vi = static_cast<uint32_t>((kvh * 9 + t * 7 + d * 3) & 0xF);
+          kw |= ki << (4 * n);
+          vw |= vi << (4 * n);
+          k_rot[(kvh * length + t) * dim + d] = static_cast<double>(ks) * kCentroids[ki];
+          v_rot[(kvh * length + t) * dim + d] = static_cast<double>(vs) * kCentroids[vi];
+        }
+        past_k[base + 1 + w] = std::bit_cast<float>(kw);
+        past_v[base + 1 + w] = std::bit_cast<float>(vw);
+      }
+    }
+    // Single new token (impulse along coord 0): WHT gives uniform +1/sqrt(64)=0.125 -> centroid index 12 (0.1419).
+    const float k_amp = 1.0f + 0.5f * static_cast<float>(kvh);
+    const float v_amp = 0.75f + 0.25f * static_cast<float>(kvh);
+    new_k[kvh * dim] = k_amp;
+    new_v[kvh * dim] = v_amp;
+    for (int d = 0; d < dim; ++d) {
+      k_rot[(kvh * length + (length - 1)) * dim + d] = static_cast<double>(k_amp) * kCentroids[12];
+      v_rot[(kvh * length + (length - 1)) * dim + d] = static_cast<double>(v_amp) * kCentroids[12];
+    }
+  }
+
+  std::vector<float> bias(heads * length);
+  for (int h = 0; h < heads; ++h) {
+    for (int t = 0; t < length; ++t) {
+      bias[h * length + t] = 0.2f * static_cast<float>(((h * 3 + t) % 7) - 3);
+    }
+  }
+  const std::vector<float> sink = {0.5f, 1.5f, -0.5f, 2.5f};
+
+  std::vector<float> expected(heads * dim, 0.0f);
+  for (int h = 0; h < heads; ++h) {
+    const int kvh = h / reps;
+    std::vector<double> q_rot(dim);
+    for (int d = 0; d < dim; ++d) q_rot[d] = q[h * dim + d];
+    wht(q_rot);
+    for (double& val : q_rot) val *= scale;
+
+    std::vector<double> scores(window);
+    double mx = sink[h];
+    for (int t = start; t < length; ++t) {
+      double dot = 0.0;
+      for (int d = 0; d < dim; ++d) {
+        dot += q_rot[d] * k_rot[(kvh * length + t) * dim + d];
+      }
+      const double capped = static_cast<double>(softcap) * std::tanh(dot / softcap);
+      scores[t - start] = capped + bias[h * length + t];
+      mx = std::max(mx, scores[t - start]);
+    }
+    double denom = std::exp(static_cast<double>(sink[h]) - mx);
+    for (double& s : scores) {
+      s = std::exp(s - mx);
+      denom += s;
+    }
+    std::vector<double> acc_rot(dim, 0.0);
+    for (int t = start; t < length; ++t) {
+      const double prob = scores[t - start] / denom;
+      for (int d = 0; d < dim; ++d) {
+        acc_rot[d] += prob * v_rot[(kvh * length + t) * dim + d];
+      }
+    }
+    wht(acc_rot);
+    for (int d = 0; d < dim; ++d) {
+      expected[h * dim + d] = static_cast<float>(acc_rot[d]);
+    }
+  }
+
+  ConfigOptions config;
+  ASSERT_STATUS_OK(config.AddConfigEntry(webgpu::options::kKvCacheQuantizationBits, "4"));
+  OpTester test("GroupQueryAttention", 1, kMSDomain);
+  test.AddAttribute<int64_t>("num_heads", heads);
+  test.AddAttribute<int64_t>("kv_num_heads", kv_heads);
+  test.AddAttribute<int64_t>("local_window_size", window);
+  test.AddAttribute<float>("scale", scale);
+  test.AddAttribute<float>("softcap", softcap);
+  test.AddInput<float>("query", {1, 1, heads * dim}, q);
+  test.AddInput<float>("key", {1, 1, kv_heads * dim}, new_k);
+  test.AddInput<float>("value", {1, 1, kv_heads * dim}, new_v);
+  test.AddInput<float>("past_key", {1, kv_heads, length - 1, words}, past_k);
+  test.AddInput<float>("past_value", {1, kv_heads, length - 1, words}, past_v);
+  test.AddInput<int32_t>("seqlens_k", {1}, {length - 1});
+  test.AddInput<int32_t>("total_sequence_length", {1}, {length}, true);
+  test.AddOptionalInputEdge<float>();
+  test.AddOptionalInputEdge<float>();
+  test.AddOptionalInputEdge<int64_t>();
+  test.AddInput<float>("attention_bias", {1, heads, 1, length}, bias);
+  test.AddInput<float>("head_sink", {heads}, sink);
+  test.AddOutput<float>("output", {1, 1, heads * dim}, expected);
+  test.SetOutputAbsErr("output", 1e-4f);
+  SessionOptions options;
+  ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  test.Config(options).ConfigEp(WebGpuExecutionProviderWithOptions(config)).RunWithConfig();
 }
 
 TEST(GroupQueryAttentionTest, WebGPU_DirectDecodeSinkPreservesSubnormalProduct) {

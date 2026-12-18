@@ -108,9 +108,9 @@ fn loadq(batch_idx : u32, q_idx_global : u32, head_idx : u32) {
 #endif
 }
 
+#if kv_cache_quantization
 fn load_kv(start: u32, batch_head_idx: u32, local_idx: u32, step: u32, total_seq: u32) {
   let head_base = (batch_head_idx / uniforms.n_reps) * uniforms.present_sequence_length;
-#if kv_cache_quantization
   let threads_per_slot = max(1u, workgroup_size_x / step);
   let slot_stride = workgroup_size_x / threads_per_slot;
   let lane = local_idx % threads_per_slot;
@@ -150,25 +150,31 @@ fn load_kv(start: u32, batch_head_idx: u32, local_idx: u32, step: u32, total_seq
       }
     }
   }
-#else
-  let offset = (head_base + start) * head_size_vec;
-  let valid_size = min(step, total_seq - min(start, total_seq)) * head_size_vec;
-  for (var idx = local_idx; idx < valid_size; idx += workgroup_size_x) {
-    let slot = idx / head_size_vec;
-    k_tile[slot][idx % head_size_vec] = present_key.getByOffset(offset + idx);
-    v_tile[slot][idx % head_size_vec] = present_value.getByOffset(offset + idx);
-  }
-  for (var idx = valid_size + local_idx; idx < head_size_vec * step; idx += workgroup_size_x) {
-    let slot = idx / head_size_vec;
-    k_tile[slot][idx % head_size_vec] = q_value_t(0);
-    v_tile[slot][idx % head_size_vec] = q_value_t(0);
-  }
-#endif
 }
+#endif
 
 #if use_shm_path
 
 var<private> qk_scores : array<qk_precision, max_k_step>;
+#if !kv_cache_quantization
+fn loadk(k_start : u32, batch_head_idx : u32, local_idx : u32, total_seq : u32) {
+  let offset = batch_head_idx / uniforms.n_reps * uniforms.present_sequence_length * head_size_vec +
+               k_start * head_size_vec;
+  for (var idx : u32 = local_idx; idx < head_size_vec * max_k_step; idx += workgroup_size_x) {
+    let slot = u32(idx / head_size_vec);
+    k_tile[slot][idx % head_size_vec] = select(q_value_t(0), present_key.getByOffset(offset + idx), k_start + slot < total_seq);
+  }
+}
+
+fn loadv(v_start : u32, batch_head_idx : u32, local_idx : u32, total_seq : u32) {
+  let offset = batch_head_idx / uniforms.n_reps * uniforms.present_sequence_length * head_size_vec +
+               v_start * head_size_vec;
+  for (var idx : u32 = local_idx; idx < head_size_vec * max_k_step; idx += workgroup_size_x) {
+    let slot = u32(idx / head_size_vec);
+    v_tile[slot][idx % head_size_vec] = select(q_value_t(0), present_value.getByOffset(offset + idx), v_start + slot < total_seq);
+  }
+}
+#endif
 var<private> o_tile : array<q_value_t, head_size_vec>;
 fn writeo(batch_idx : u32, o_idx_global : u32, head_idx : u32, inv_denom : q_element_t) {
   let offset = batch_idx * uniforms.new_sequence_length * num_heads * head_size_vec +
@@ -208,6 +214,27 @@ fn loadAttentionBias(batch_idx : u32, q_idx_global : u32, k_idx_global : u32, he
 #else
 // For max performance max_k_step should be the same as sg_size, however we might run out of registers
 // for qk_1, qk_2 .. qk_(sg_size). So we cap it at max_k_step (16).
+#if !kv_cache_quantization
+fn loadk(k_start : u32, batch_head_idx : u32, local_idx : u32, k_step : u32, total_seq : u32) {
+  let offset = batch_head_idx / uniforms.n_reps * uniforms.present_sequence_length * head_size_vec +
+               k_start * head_size_vec;
+  for (var idx : u32 = local_idx; idx < head_size_vec * k_step; idx += workgroup_size_x) {
+    let slot = u32(idx / head_size_vec);
+    let val = select(q_value_t(0), present_key.getByOffset(offset + idx), k_start + slot < total_seq);
+    k_tile[slot][idx % head_size_vec] = val;
+  }
+}
+
+fn loadv(v_start : u32, batch_head_idx : u32, local_idx : u32, v_step : u32, total_seq : u32) {
+  let offset = batch_head_idx / uniforms.n_reps * uniforms.present_sequence_length * head_size_vec +
+               v_start * head_size_vec;
+  for (var idx : u32 = local_idx; idx < head_size_vec * v_step; idx += workgroup_size_x) {
+    let slot = u32(idx / head_size_vec);
+    let val = select(q_value_t(0), present_value.getByOffset(offset + idx), v_start + slot < total_seq);
+    v_tile[slot][idx % head_size_vec] = val;
+  }
+}
+#endif
 
  #if is_qualcomm
 const half_head_size_vec = head_size_vec / 2u;
@@ -347,7 +374,12 @@ $MAIN {
   let aligned_window_start = (first_query_window_start / max_k_step) * max_k_step;
   for (var k_start = aligned_window_start; k_start < loop_bound; k_start += max_k_step) {
     workgroupBarrier();
+#if kv_cache_quantization
     load_kv(k_start, batch_head_idx, local_idx, max_k_step, total_sequence_length);
+#else
+    loadk(k_start, batch_head_idx, local_idx, total_sequence_length);
+    loadv(k_start, batch_head_idx, local_idx, total_sequence_length);
+#endif
     workgroupBarrier();
 
 #if unroll_shm_inner
@@ -506,7 +538,12 @@ $MAIN {
   let aligned_window_start = (first_query_window_start / capped_sg_size) * capped_sg_size;
   for (var k_start = aligned_window_start; k_start < loop_bound; k_start += capped_sg_size) {
     workgroupBarrier();
+#if kv_cache_quantization
     load_kv(k_start, batch_head_idx, local_idx, capped_sg_size, total_sequence_length);
+#else
+    loadk(k_start, batch_head_idx, local_idx, capped_sg_size, total_sequence_length);
+    loadv(k_start, batch_head_idx, local_idx, capped_sg_size, total_sequence_length);
+#endif
     workgroupBarrier();
 
     // Compute QKt

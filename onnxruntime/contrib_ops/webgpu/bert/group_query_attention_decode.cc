@@ -131,19 +131,87 @@ bool GroupQueryAttentionDecodeFitsBufferLimit(uint64_t batch_size, uint64_t num_
          batch_heads <= std::numeric_limits<uint32_t>::max() / tiles;
 }
 
+bool GroupQueryAttentionDecodeFitsBindingBudget(uint64_t q_bytes, uint64_t key_bytes, uint64_t value_bytes,
+                                                uint64_t seqlens_bytes, uint64_t total_bytes, uint64_t bias_bytes,
+                                                uint64_t sink_bytes, uint64_t output_bytes, uint64_t partial_bytes,
+                                                bool direct, bool device_length, bool has_bias, bool has_sink,
+                                                uint64_t max_binding_size, uint32_t max_storage_buffers) {
+  if (max_binding_size == 0 || max_storage_buffers == 0) {
+    return false;
+  }
+  auto segs = [max_binding_size](uint64_t bytes) -> uint64_t {
+    return GetStorageBufferSegmentCount(bytes, max_binding_size);
+  };
+  const uint64_t decode_bindings = segs(q_bytes) + segs(key_bytes) + segs(value_bytes) + segs(seqlens_bytes) +
+                                   (device_length ? segs(total_bytes) : 0u) +
+                                   (has_bias ? segs(bias_bytes) : 0u) +
+                                   (direct && has_sink ? segs(sink_bytes) : 0u) +
+                                   segs(direct ? output_bytes : partial_bytes);
+  if (decode_bindings > max_storage_buffers) {
+    return false;
+  }
+  if (!direct) {
+    const uint64_t merge_bindings = segs(partial_bytes) + segs(seqlens_bytes) +
+                                    (device_length ? segs(total_bytes) : 0u) +
+                                    (has_sink ? segs(sink_bytes) : 0u) +
+                                    segs(output_bytes);
+    if (merge_bindings > max_storage_buffers) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool CanApplyGroupQueryAttentionDecode(const WebgpuAttentionParameters& p,
                                        const onnxruntime::webgpu::ComputeContext& context,
-                                       bool use_paged_kv_cache, uint32_t capacity, const Tensor* seqlens_k,
-                                       const Tensor* seqlens_q, const Tensor* indirect_buffer, int local_window_size) {
+                                       bool use_paged_kv_cache, uint32_t capacity, const Tensor* q,
+                                       const Tensor* key, const Tensor* value, const Tensor* bias,
+                                       const Tensor* seqlens_k, const Tensor* seqlens_q, const Tensor* sink,
+                                       const Tensor* total, const Tensor* indirect_buffer, const Tensor* output,
+                                       int local_window_size) {
   if (use_paged_kv_cache || !p.is_gqa_ || p.sequence_length_ != 1 || p.head_size_ <= 0 || p.head_size_ > 256 ||
+      p.head_size_ % 4 != 0 || q == nullptr || key == nullptr || value == nullptr || output == nullptr ||
       seqlens_k == nullptr || seqlens_q != nullptr || p.batch_size_ <= 0 || p.num_heads_ <= 0 ||
       p.total_sequence_length_ < 0) {
     return false;
   }
-  return GroupQueryAttentionDecodeFitsBufferLimit(
-      static_cast<uint64_t>(p.batch_size_), static_cast<uint64_t>(p.num_heads_),
-      static_cast<uint64_t>(p.head_size_), capacity, static_cast<uint64_t>(p.total_sequence_length_),
-      local_window_size, indirect_buffer != nullptr, context.DeviceLimits().maxBufferSize);
+  const bool device_length = indirect_buffer != nullptr;
+  if (device_length && total == nullptr) {
+    return false;
+  }
+  const uint32_t bits = context.KvCacheQuantizationBits();
+  const uint32_t head_vec = static_cast<uint32_t>(p.head_size_ / 4);
+  if (bits == 4u && (head_vec & (head_vec - 1u)) != 0u) {
+    return false;
+  }
+  const uint64_t max_length =
+      device_length ? static_cast<uint64_t>(capacity)
+                    : std::min<uint64_t>(capacity, static_cast<uint64_t>(p.total_sequence_length_));
+  const uint64_t window = local_window_size > 0 ? static_cast<uint64_t>(local_window_size) : 0u;
+  const bool direct = max_length <= kAttentionDecodeTile || (window != 0 && window <= kAttentionDecodeTile);
+  // On NVIDIA, FlashAttentionDecodeQKV's 128-thread tile_size_k_vec=32 layout matches D=128 with
+  // higher occupancy and FP16 partials until longer contexts (c >= 8192) make sibling-head KV reuse
+  // dominate. Keep direct single-tile and Q4 (folded Hadamard) on GqaDecodeProgram.
+  const bool is_nvidia = context.AdapterInfo().vendor == std::string_view{"nvidia"};
+  if (is_nvidia && !direct && bits != 4u && p.head_size_ == 128 && max_length < 8192u) {
+    return false;
+  }
+  const auto& limits = context.DeviceLimits();
+  if (!GroupQueryAttentionDecodeFitsBufferLimit(
+          static_cast<uint64_t>(p.batch_size_), static_cast<uint64_t>(p.num_heads_),
+          static_cast<uint64_t>(p.head_size_), capacity, static_cast<uint64_t>(p.total_sequence_length_),
+          local_window_size, device_length, limits.maxBufferSize)) {
+    return false;
+  }
+  const uint64_t batch_heads = static_cast<uint64_t>(p.batch_size_) * static_cast<uint64_t>(p.num_heads_);
+  const uint64_t tiles = direct ? 1u : (max_length + kAttentionDecodeTile - 1u) / kAttentionDecodeTile;
+  const uint64_t partial_bytes = direct ? 0u : batch_heads * tiles * (static_cast<uint64_t>(head_vec) + 1u) * 4u * sizeof(float);
+  return GroupQueryAttentionDecodeFitsBindingBudget(
+      q->SizeInBytes(), key->SizeInBytes(), value->SizeInBytes(), seqlens_k->SizeInBytes(),
+      total != nullptr ? total->SizeInBytes() : 0u, bias != nullptr ? bias->SizeInBytes() : 0u,
+      sink != nullptr ? sink->SizeInBytes() : 0u, output->SizeInBytes(), partial_bytes, direct,
+      device_length, bias != nullptr, sink != nullptr, limits.maxStorageBufferBindingSize,
+      limits.maxStorageBuffersPerShaderStage);
 }
 
 Status ApplyGroupQueryAttentionDecode(onnxruntime::webgpu::ComputeContext& context, const WebgpuAttentionParameters& p,
