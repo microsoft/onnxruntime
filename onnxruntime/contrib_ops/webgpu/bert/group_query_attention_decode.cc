@@ -189,11 +189,13 @@ bool CanApplyGroupQueryAttentionDecode(const WebgpuAttentionParameters& p,
                     : std::min<uint64_t>(capacity, static_cast<uint64_t>(p.total_sequence_length_));
   const uint64_t window = local_window_size > 0 ? static_cast<uint64_t>(local_window_size) : 0u;
   const bool direct = max_length <= kAttentionDecodeTile || (window != 0 && window <= kAttentionDecodeTile);
-  // On NVIDIA, FlashAttentionDecodeQKV's 128-thread tile_size_k_vec=32 layout matches D=128 with
-  // higher occupancy and FP16 partials until longer contexts (c >= 8192) make sibling-head KV reuse
-  // dominate. Keep direct single-tile and Q4 (folded Hadamard) on GqaDecodeProgram.
-  const bool is_nvidia = context.AdapterInfo().vendor == std::string_view{"nvidia"};
-  if (is_nvidia && !direct && bits != 4u && p.head_size_ == 128 && max_length < 8192u) {
+  // On NVIDIA D3D12, FlashAttentionDecodeQKV's 128-thread tile_size_k_vec=32 layout matches D=128
+  // with higher occupancy and FP16 partials until longer contexts (c >= 8192) make sibling-head KV
+  // reuse dominate. Keep direct single-tile, Q4 (folded Hadamard), and Vulkan on GqaDecodeProgram.
+  const auto& adapter_info = context.AdapterInfo();
+  const bool is_nvidia_d3d12 = adapter_info.vendor == std::string_view{"nvidia"} &&
+                               adapter_info.backendType == wgpu::BackendType::D3D12;
+  if (is_nvidia_d3d12 && !direct && bits != 4u && p.head_size_ == 128 && max_length < 8192u) {
     return false;
   }
   const auto& limits = context.DeviceLimits();
