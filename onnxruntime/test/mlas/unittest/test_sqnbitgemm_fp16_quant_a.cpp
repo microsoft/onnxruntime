@@ -132,7 +132,7 @@ class MlasQNBitGemmFp16QuantATest : public MlasTestBase {
       params.C = C;
       params.CFp16 = Cfp16;
       params.ldc = N;
-#ifdef MLAS_TARGET_AMD64_IX86
+#if defined(MLAS_TARGET_AMD64_IX86) || defined(MLAS_TARGET_LARCH64)
       params.QuantBDataWorkspace = PackedQuantBDataWorkspace;
 #endif
       params.PackedQuantBData = static_cast<const std::byte*>(PackedQuantBDataWorkspace);
