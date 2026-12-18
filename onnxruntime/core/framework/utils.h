@@ -64,6 +64,11 @@ bool IsMemcpyNode(const Node& node);
 // DEFAULT -> HOST_ACCESSIBLE is NOT valid (CPU cannot read device-only memory).
 bool CanSourceSatisfyTarget(const OrtDevice& src, const OrtDevice& tgt);
 
+// Populate device_fetches for the output-copy path.
+void PopulateDeviceFetches(gsl::span<const MLValueCopyInfo> fetch_copy_info,
+                           const std::vector<OrtValue>& fetches,
+                           std::vector<OrtValue>& device_fetches);
+
 common::Status NormalizePreallocatedOutputShape(const TensorShape& source_shape, Tensor& destination);
 
 common::Status CopyOneInputAcrossDevices(const SessionState& session_state, const std::string& input_name,
@@ -77,6 +82,10 @@ const OrtDevice& FindDeviceForValue(const SessionState& session_state, std::stri
 // and the device that each graph output that will be fetched will be created on.
 common::Status InitializeFeedFetchCopyInfo(const SessionState& session_state,
                                            FeedsFetchesManager& feeds_fetches_manager);
+
+// Fill in the target device in fetch copy info, and determine whether any copies will be needed for fetches.
+bool FinalizeCopyInfoForFetches(gsl::span<const OrtDevice* const>& fetch_alloc_info,
+                                std::vector<MLValueCopyInfo>& copy_info);
 
 // Finalize the feed and fetch copy info using session_state and the device and location information from the feeds
 // and fetches that will be used in graph execution.

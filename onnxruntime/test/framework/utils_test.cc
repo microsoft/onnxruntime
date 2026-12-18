@@ -125,5 +125,100 @@ TEST(CanSourceSatisfyTargetTest, HostAccessibleToDefaultDifferentVendor) {
       HostAccessible(kTestVendor1, 0), Default(kTestVendor2, 0)));
 }
 
+TEST(FinalizeCopyInfoForFetchesTest, DefaultToUnallocated) {
+  // If the user has not allocated an output tensor, the pointer in fetch_alloc_info should remain
+  // as a nullptr, the fetch_copy_info target_device will remain default-constructed (i.e. CPU),
+  // and a copy should be requested.
+  std::vector<MLValueCopyInfo> fetch_copy_info = {{Default(kTestVendor1, 0), {}}};
+  std::vector<const OrtDevice*> fetch_alloc_info_vector = {nullptr};
+  gsl::span<const OrtDevice* const> fetch_alloc_info(fetch_alloc_info_vector);
+
+  EXPECT_TRUE(utils::FinalizeCopyInfoForFetches(fetch_alloc_info, fetch_copy_info));
+
+  std::vector<OrtValue> fetches = {OrtValue()};
+
+  std::vector<OrtValue> device_fetches;
+  utils::PopulateDeviceFetches(fetch_copy_info, fetches, device_fetches);
+
+  ASSERT_EQ(device_fetches.size(), 1);
+  EXPECT_FALSE(device_fetches[0].IsAllocated());
+}
+
+TEST(FinalizeCopyInfoForFetchesTest, DefaultToCPU) {
+  // If the user has provided a CPU output tensor, the pointer in fetch_alloc_info
+  // should point to a CPU device, and a copy should be requested.
+  const auto device = Cpu();
+  std::vector<MLValueCopyInfo> fetch_copy_info = {{Default(kTestVendor1, 0), {}}};
+  std::vector<const OrtDevice*> fetch_alloc_info_vector = {&device};
+  gsl::span<const OrtDevice* const> fetch_alloc_info(fetch_alloc_info_vector);
+
+  EXPECT_TRUE(utils::FinalizeCopyInfoForFetches(fetch_alloc_info, fetch_copy_info));
+
+  // Allocate a dummy output tensor.
+  std::vector<OrtValue> fetches = {OrtValue()};
+  AllocatorPtr allocator = CPUAllocator::DefaultInstance();
+  Tensor::InitOrtValue(DataTypeImpl::GetType<float>(), TensorShape({2, 2}), allocator, fetches[0]);
+
+  std::vector<OrtValue> device_fetches;
+  utils::PopulateDeviceFetches(fetch_copy_info, fetches, device_fetches);
+
+  ASSERT_EQ(device_fetches.size(), 1);
+  EXPECT_FALSE(device_fetches[0].IsAllocated());
+}
+
+TEST(FinalizeCopyInfoForFetchesTest, DefaultToHostAccessible) {
+  // If the user has provided a HOST_ACCESSIBLE output tensor, the pointer in fetch_alloc_info
+  // should point to a HOST_ACCESSIBLE device, and a copy should be requested, but elided by
+  // PopulateDeviceFetches.
+  const auto device = HostAccessible(kTestVendor1, 0);
+  std::vector<MLValueCopyInfo> fetch_copy_info = {{Default(kTestVendor1, 0), {}}};
+  std::vector<const OrtDevice*> fetch_alloc_info_vector = {&device};
+  gsl::span<const OrtDevice* const> fetch_alloc_info(fetch_alloc_info_vector);
+
+  EXPECT_TRUE(utils::FinalizeCopyInfoForFetches(fetch_alloc_info, fetch_copy_info));
+
+  // Allocate a dummy output tensor. Note that this does not actually match the device info, but for
+  // this test that should not matter.
+  std::vector<OrtValue> fetches = {OrtValue()};
+  AllocatorPtr allocator = CPUAllocator::DefaultInstance();
+  Tensor::InitOrtValue(DataTypeImpl::GetType<float>(), TensorShape({2, 2}), allocator, fetches[0]);
+
+  std::vector<OrtValue> device_fetches;
+  utils::PopulateDeviceFetches(fetch_copy_info, fetches, device_fetches);
+
+  ASSERT_EQ(device_fetches.size(), 1);
+  EXPECT_TRUE(device_fetches[0].IsAllocated());
+  EXPECT_EQ(device_fetches[0], fetches[0]);
+}
+
+TEST(FinalizeCopyInfoForFetchesTest, DefaultToMixed) {
+  // If the user has provided mixed devices for multiple outputs, there could be an overall copy
+  // required, but some copies may still be elided.
+  const auto cpu_device = Cpu();
+  const auto host_accessible_device = HostAccessible(kTestVendor1, 0);
+  std::vector<MLValueCopyInfo> fetch_copy_info = {{Default(kTestVendor1, 0), {}},
+                                                  {Default(kTestVendor1, 0), {}}};
+  std::vector<const OrtDevice*> fetch_alloc_info_vector = {&cpu_device, &host_accessible_device};
+  gsl::span<const OrtDevice* const> fetch_alloc_info(fetch_alloc_info_vector);
+
+  EXPECT_TRUE(utils::FinalizeCopyInfoForFetches(fetch_alloc_info, fetch_copy_info));
+
+  // Allocate dummy output tensor. Note that these do not actually match both device infos, but for
+  // this test that should not matter.
+  std::vector<OrtValue> fetches = {OrtValue(), OrtValue()};
+  AllocatorPtr allocator = CPUAllocator::DefaultInstance();
+  Tensor::InitOrtValue(DataTypeImpl::GetType<float>(), TensorShape({2, 2}), allocator, fetches[0]);
+  Tensor::InitOrtValue(DataTypeImpl::GetType<float>(), TensorShape({3, 4}), allocator, fetches[1]);
+
+  std::vector<OrtValue> device_fetches;
+  utils::PopulateDeviceFetches(fetch_copy_info, fetches, device_fetches);
+
+  ASSERT_EQ(device_fetches.size(), 2);
+  EXPECT_FALSE(device_fetches[0].IsAllocated());
+  EXPECT_NE(device_fetches[0], fetches[0]);
+  EXPECT_TRUE(device_fetches[1].IsAllocated());
+  EXPECT_EQ(device_fetches[1], fetches[1]);
+}
+
 }  // namespace test
 }  // namespace onnxruntime
