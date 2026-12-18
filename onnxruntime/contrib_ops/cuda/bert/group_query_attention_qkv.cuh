@@ -95,10 +95,11 @@ __global__ void UnpackRoPEAppend(
 
   // Determine grid coordinates:
   // - s: current sequence index (within the new tokens batch)
-  // - head_idx: global head index (0 to num_heads + 2*kv_num_heads - 1)
+  // - head_idx: global head index (0 to num_heads + 2*kv_num_heads - 1);
+  //   when unpacked_q == nullptr, query blocks are omitted and blockIdx.y covers K and V only.
   // - b: batch index
   const int s = blockIdx.x;
-  const int head_idx = blockIdx.y;
+  const int head_idx = (unpacked_q == nullptr ? num_heads : 0) + blockIdx.y;
   const int b = blockIdx.z;
   // Each block owns one token/head. Return uniformly before any input, weight, position or scale
   // loads, and before all QK-Norm/RoPE barriers. Never write query padding into the resident cache.
@@ -464,20 +465,21 @@ Status LaunchUnpackRoPEAppend(
 
   const int total_heads = num_heads + 2 * kv_num_heads;
   const int d = total_heads * head_size;
+  const int launch_heads = (unpacked_q == nullptr) ? (2 * kv_num_heads) : total_heads;
 
   const int threads_per_block = (head_size + elements_per_vector - 1) / elements_per_vector;
   if (threads_per_block > max_threads_per_block) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Head size too large for current block configuration.");
   }
 
-  if (total_heads > 65535) {
-    return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Total heads (", total_heads, ") exceeds CUDA grid limit (65535).");
+  if (launch_heads > 65535) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Total heads (", launch_heads, ") exceeds CUDA grid limit (65535).");
   }
   if (batch_size > 65535) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "batch_size (", batch_size, ") exceeds CUDA grid limit (65535).");
   }
 
-  const dim3 grid(sequence_length, total_heads, batch_size);
+  const dim3 grid(sequence_length, launch_heads, batch_size);
   const dim3 block(threads_per_block);
 
   const bool k_per_channel = (k_quant_type == KVQuantizationType::PER_CHANNEL);
