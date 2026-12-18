@@ -10,10 +10,12 @@
 #include "core/providers/cuda/cuda_common.h"
 #include "core/platform/env_var_utils.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
+#include "contrib_ops/cuda/cuda_session_options.h"
 #include "contrib_ops/cpu/utils/dump_tensor.h"
 #include "contrib_ops/cuda/utils/dump_cuda_tensor.h"
 #include "contrib_ops/cuda/bert/paged_attention_impl.h"
 #include "contrib_ops/cuda/bert/paged_attention.h"
+#include "contrib_ops/cuda/bert/tree_parent_ids_cuda_helper.h"
 #include "contrib_ops/cpu/bert/paged_attention_helper.h"
 #include "contrib_ops/cuda/bert/flash_attention/flash_api.h"
 #include "contrib_ops/cuda/bert/cutlass_fmha/memory_efficient_attention.h"
@@ -30,6 +32,9 @@ namespace contrib {
 namespace cuda {
 
 constexpr int kFlashSplitKvMinSequenceLength = 512;
+// The split-KV kernel's row block: a single-sequence step with more query tokens than this would
+// already launch several row blocks per head.
+constexpr int kFlashSplitKvMaxQueryLength = 64;
 
 #define REGISTER_KERNEL_TYPED(T, TCACHE)                                      \
   ONNX_OPERATOR_TYPED_KERNEL_EX(                                              \
@@ -42,12 +47,15 @@ constexpr int kFlashSplitKvMinSequenceLength = 512;
           .TypeConstraint("T", DataTypeImpl::GetTensorType<T>())              \
           .TypeConstraint("T_CACHE", DataTypeImpl::GetTensorType<TCACHE>())   \
           .TypeConstraint("T_KV_SCALE", DataTypeImpl::GetTensorType<float>()) \
+          .TypeConstraint("T_PARAM", DataTypeImpl::GetTensorType<float>())    \
           .TypeConstraint("S", DataTypeImpl::GetTensorType<int32_t>())        \
+          .TypeConstraint("TI64", DataTypeImpl::GetTensorType<int64_t>())     \
           .InputMemoryType(OrtMemTypeCPUInput, 16),                           \
       PagedAttention<T, TCACHE>);
 
 REGISTER_KERNEL_TYPED(MLFloat16, MLFloat16)
 REGISTER_KERNEL_TYPED(BFloat16, BFloat16)
+REGISTER_KERNEL_TYPED(BFloat16, MLFloat16)
 REGISTER_KERNEL_TYPED(MLFloat16, int8_t)
 REGISTER_KERNEL_TYPED(BFloat16, int8_t)
 #ifdef USE_INT4_KV_CACHE
@@ -145,6 +153,25 @@ PagedAttention<T, TCACHE>::PagedAttention(const OpKernelInfo& info)
   ORT_ENFORCE(v_head_size_ >= 0, "'v_head_size' must be non-negative, got ", v_head_size_);
   rotary_offset_ = static_cast<int>(info.GetAttrOrDefault<int64_t>("rotary_offset", 0));
   ORT_ENFORCE(rotary_offset_ >= 0, "'rotary_offset' must be non-negative, got ", rotary_offset_);
+  qk_clip_ = info.GetAttrOrDefault<float>("qk_clip", 0.0f);
+  ORT_ENFORCE(std::isfinite(qk_clip_) && qk_clip_ >= 0.0f,
+              "'qk_clip' must be finite and non-negative (0 disables clipping), got ", qk_clip_);
+  rel_clip_ = info.GetAttrOrDefault<float>("rel_clip", 0.0f);
+  ORT_ENFORCE(std::isfinite(rel_clip_) && rel_clip_ >= 0.0f,
+              "'rel_clip' must be finite and non-negative (0 disables clipping), got ", rel_clip_);
+  v_rms_norm_ = info.GetAttrOrDefault<int64_t>("v_rms_norm", 0) != 0;
+  v_rms_norm_epsilon_ = info.GetAttrOrDefault<float>("v_rms_norm_epsilon", 1e-6f);
+  ORT_ENFORCE(std::isfinite(v_rms_norm_epsilon_) && v_rms_norm_epsilon_ > 0.0f,
+              "'v_rms_norm_epsilon' must be finite and positive, got ", v_rms_norm_epsilon_);
+  log_scale_floor_ = info.GetAttrOrDefault<float>("log_scale_floor", 0.0f);
+  log_scale_alpha_ = info.GetAttrOrDefault<float>("log_scale_alpha", 0.0f);
+  ORT_ENFORCE(std::isfinite(log_scale_alpha_) && log_scale_alpha_ >= 0.0f,
+              "'log_scale_alpha' must be finite and non-negative (0 disables log-temperature scaling), got ",
+              log_scale_alpha_);
+  ORT_ENFORCE(std::isfinite(log_scale_floor_) && log_scale_floor_ >= 0.0f &&
+                  (log_scale_alpha_ == 0.0f || log_scale_floor_ > 0.0f),
+              "'log_scale_floor' must be finite and non-negative, and positive when 'log_scale_alpha' > 0, got ",
+              log_scale_floor_);
 
   kernel_options_ = this->GetAttentionKernelOptions();
   disable_flash_attention_ = sizeof(T) != 2 || !kernel_options_->UseFlashAttention();
@@ -152,9 +179,20 @@ PagedAttention<T, TCACHE>::PagedAttention(const OpKernelInfo& info)
   disable_paged_decode_ = sizeof(T) != 2 || !kernel_options_->UseDecoderAttention();
   // Quantized-cache XQA defaults on, matching GroupQueryAttention. Native-cache XQA is opt-in
   // because it has not shown a consistent advantage over FlashAttention.
-  enable_xqa_ = sizeof(T) == 2 && (ParseEnvironmentVariableWithDefault<int>("ORT_ENABLE_XQA", 1) != 0);
-  enable_native_xqa_ =
-      enable_xqa_ && (ParseEnvironmentVariableWithDefault<int>("ORT_ENABLE_XQA_NATIVE_KV", 0) != 0);
+  const auto configured_xqa = info.GetConfigOptions().GetConfigEntry(kOrtSessionOptionsCudaPagedAttentionEnableXqa);
+  const bool enable_xqa = configured_xqa.has_value()
+                              ? ResolveCudaSessionSwitch(configured_xqa, kOrtSessionOptionsCudaPagedAttentionEnableXqa,
+                                                         "ORT_ENABLE_XQA", true)
+                              : ParseEnvironmentVariableWithDefault<int>("ORT_ENABLE_XQA", 1) != 0;
+  const auto configured_native_xqa =
+      info.GetConfigOptions().GetConfigEntry(kOrtSessionOptionsCudaPagedAttentionEnableXqaNativeKv);
+  const bool enable_native_xqa =
+      configured_native_xqa.has_value()
+          ? ResolveCudaSessionSwitch(configured_native_xqa, kOrtSessionOptionsCudaPagedAttentionEnableXqaNativeKv,
+                                     "ORT_ENABLE_XQA_NATIVE_KV", false)
+          : ParseEnvironmentVariableWithDefault<int>("ORT_ENABLE_XQA_NATIVE_KV", 0) != 0;
+  enable_xqa_ = sizeof(T) == 2 && enable_xqa;
+  enable_native_xqa_ = enable_xqa_ && enable_native_xqa;
   // The PER_CHANNEL K fold covers every calibrated scale table we have measured. The opt-out exists
   // for tables whose channel scales span more than the fold can hold; see paged_attention.md §18.7.
   enable_per_channel_xqa_ =
@@ -174,7 +212,87 @@ PagedAttention<T, TCACHE>::PagedAttention(const OpKernelInfo& info)
       skip_sanitizer_cfg == "1" ||
       (skip_sanitizer_cfg.empty() &&
        ParseEnvironmentVariableWithDefault<int>("ORT_PAGED_ATTENTION_SKIP_SANITIZER", 0) != 0);
+  if (std::is_same_v<T, BFloat16> && GetDeviceProp().major >= 8) {
+    ORT_THROW_IF_ERROR(GetPagedAttentionBf16TcSupport(info.GetExecutionProvider()->GetDeviceId(), bf16_tc_supported_));
+  }
 }
+
+namespace {
+
+// The relative-position attention CUDA kernels in paged_attention_impl.cu are specialized for these dimensions.
+constexpr int64_t kRelNumHeads = 24;
+constexpr int64_t kRelKvNumHeads = 8;
+constexpr int64_t kRelHeadSize = 128;
+constexpr int64_t kRelDRel = 16;
+constexpr int64_t kRelExtent = 1024;
+
+// The tree-capable backends size their launches by the batch's largest query length, so the 32-token tree limit
+// applies to every sequence of a batch that carries tree_parent_ids, including linear (-2) rows beside tree rows.
+// Under CUDA graph capture the tree rows cannot be inspected, so even an all-linear batch counts.
+Status MixedTreeBatchTooLongError(int max_query_len) {
+  return ORT_MAKE_STATUS(
+      ONNXRUNTIME, INVALID_ARGUMENT,
+      "PagedAttention: tree_parent_ids supports at most 32 query tokens per sequence, and the limit applies to every "
+      "sequence of the batch, including linear rows (tree_parent_ids == -2) beside tree rows; got max_query_len ",
+      max_query_len,
+      ". Run longer linear sequences in a separate call without tree_parent_ids. An all-linear tree_parent_ids input "
+      "is treated as absent in eager runs, but not while capturing a CUDA graph.");
+}
+
+// Shared validation and clamping for optional host-side 'attention_metadata'
+// ([max_query_len_bound, max_kv_len_bound] or [max_query_len_bound, max_kv_len_bound, max_kv_len_lower_bound]).
+Status ParseAttentionMetadataBounds(const Tensor* attention_metadata,
+                                    int default_max_query_len,
+                                    int default_max_kv_len,
+                                    int& max_query_len_bound,
+                                    int& max_kv_len_bound,
+                                    int& max_kv_len_lower_bound,
+                                    bool allow_kv_append_only_sentinel = false,
+                                    bool* out_kv_append_only = nullptr) {
+  max_query_len_bound = default_max_query_len;
+  max_kv_len_bound = default_max_kv_len;
+  max_kv_len_lower_bound = 0;
+  if (out_kv_append_only != nullptr) *out_kv_append_only = false;
+  if (attention_metadata == nullptr) {
+    return Status::OK();
+  }
+  const auto& metadata_dims = attention_metadata->Shape().GetDims();
+  if (metadata_dims.size() != 1 || (metadata_dims[0] != 2 && metadata_dims[0] != 3)) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                           "Input 'attention_metadata' must have shape (2) or (3), got ",
+                           attention_metadata->Shape().ToString());
+  }
+  const int32_t* metadata = attention_metadata->Data<int32_t>();
+  const int metadata_query_bound = metadata[0];
+  const int metadata_kv_bound = metadata[1];
+  int metadata_kv_lower_bound = metadata_dims[0] == 3 ? metadata[2] : 0;
+  if (allow_kv_append_only_sentinel && metadata_kv_lower_bound == -2) {
+    if (out_kv_append_only != nullptr) *out_kv_append_only = true;
+    metadata_kv_lower_bound = 0;
+  }
+  if (metadata_query_bound < 0 || metadata_kv_bound < 0 || metadata_kv_lower_bound < 0) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                           "PagedAttention: 'attention_metadata' entries must be non-negative, got [",
+                           metadata_query_bound, ", ", metadata_kv_bound, ", ",
+                           metadata_kv_lower_bound, "]. Use 0 for 'unknown'.");
+  }
+  if (metadata_query_bound > 0 && metadata_query_bound < max_query_len_bound) {
+    max_query_len_bound = metadata_query_bound;
+  }
+  if (metadata_kv_bound > 0 && metadata_kv_bound < max_kv_len_bound) {
+    max_kv_len_bound = metadata_kv_bound;
+  }
+  if (metadata_kv_lower_bound > max_kv_len_bound) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                           "PagedAttention: attention_metadata max_kv_len_lower_bound (",
+                           metadata_kv_lower_bound, ") must not exceed max_kv_len_bound (",
+                           max_kv_len_bound, ").");
+  }
+  max_kv_len_lower_bound = metadata_kv_lower_bound;
+  return Status::OK();
+}
+
+}  // namespace
 
 template <typename T, typename TCACHE>
 Status PagedAttention<T, TCACHE>::ComputeInternal(OpKernelContext* context) const {
@@ -199,6 +317,330 @@ Status PagedAttention<T, TCACHE>::ComputeInternal(OpKernelContext* context) cons
   const Tensor* v_scale = context->Input<Tensor>(15);
   // Resident in CPU memory (see the kernel def's InputMemoryType above).
   const Tensor* attention_metadata = context->Input<Tensor>(16);
+  const Tensor* rel_query = context->InputCount() > 17 ? context->Input<Tensor>(17) : nullptr;
+  const Tensor* rel_pos_table = context->InputCount() > 18 ? context->Input<Tensor>(18) : nullptr;
+  const Tensor* output_gate = context->InputCount() > 19 ? context->Input<Tensor>(19) : nullptr;
+  const Tensor* q_clip_scale = context->InputCount() > 20 ? context->Input<Tensor>(20) : nullptr;
+  const Tensor* r_clip_scale = context->InputCount() > 21 ? context->Input<Tensor>(21) : nullptr;
+  const Tensor* position_ids = context->InputCount() > 22 ? context->Input<Tensor>(22) : nullptr;
+  const Tensor* tree_parent_ids = context->InputCount() > 23 ? context->Input<Tensor>(23) : nullptr;
+
+  auto& device_prop = GetDeviceProp();
+
+  if (rel_query != nullptr) {
+    if (key == nullptr) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
+                             "PagedAttention relative-position attention does not support packed QKV; provide 'key'.");
+    }
+    if (tree_parent_ids != nullptr) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
+                             "PagedAttention relative-position attention does not support 'tree_parent_ids'.");
+    }
+    // Contract of relative-position attention. d_rel and rel_extent come from the input shapes.
+    if (rel_pos_table == nullptr) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "PagedAttention: 'rel_query' requires 'rel_pos_table'.");
+    }
+    const auto& query_shape = query->Shape();
+    if (query_shape.NumDimensions() != 2 || query_shape[1] % num_heads_ != 0) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "PagedAttention: 'query' must have shape (num_tokens, num_heads * head_size), got ",
+                             query_shape.ToString());
+    }
+    const int64_t num_tokens = query_shape[0];
+    const int64_t q_dim = query_shape[1];
+    const int64_t head_dim = q_dim / num_heads_;
+    const auto& rel_query_shape = rel_query->Shape();
+    if (rel_query_shape.NumDimensions() != 2 || rel_query_shape[0] != num_tokens || rel_query_shape[1] <= 0 ||
+        rel_query_shape[1] % num_heads_ != 0) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "PagedAttention: 'rel_query' must have shape (num_tokens, num_heads * d_rel), got ",
+                             rel_query_shape.ToString());
+    }
+    const int64_t d_rel = rel_query_shape[1] / num_heads_;
+    const auto& rel_pos_table_shape = rel_pos_table->Shape();
+    if (rel_pos_table_shape.NumDimensions() != 2 || rel_pos_table_shape[0] != d_rel || rel_pos_table_shape[1] <= 0) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "PagedAttention: 'rel_pos_table' must have shape (d_rel, rel_extent) with d_rel = ", d_rel,
+                             " from 'rel_query', got ", rel_pos_table_shape.ToString());
+    }
+    const int64_t rel_extent = rel_pos_table_shape[1];
+    if (output_gate != nullptr && output_gate->Shape() != TensorShape({num_tokens, q_dim})) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "PagedAttention: 'output_gate' must have shape (num_tokens, num_heads * head_size) = ",
+                             TensorShape({num_tokens, q_dim}).ToString(), ", got ", output_gate->Shape().ToString());
+    }
+    if (q_clip_scale != nullptr && q_clip_scale->Shape() != TensorShape({num_heads_, head_dim})) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "PagedAttention: 'q_clip_scale' must have shape (num_heads, head_size) = ",
+                             TensorShape({num_heads_, head_dim}).ToString(), ", got ",
+                             q_clip_scale->Shape().ToString());
+    }
+    if (r_clip_scale != nullptr && r_clip_scale->Shape() != TensorShape({num_heads_, d_rel})) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "PagedAttention: 'r_clip_scale' must have shape (num_heads, d_rel) = ",
+                             TensorShape({num_heads_, d_rel}).ToString(), ", got ", r_clip_scale->Shape().ToString());
+    }
+    if (log_scale_alpha_ > 0.0f && (position_ids == nullptr || position_ids->Shape() != TensorShape({num_tokens}))) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "PagedAttention: 'log_scale_alpha' > 0 requires 'position_ids' with shape (num_tokens).");
+    }
+    bool sink_per_token = false;
+    if (head_sink != nullptr) {
+      const auto& sink_shape = head_sink->Shape();
+      if (sink_shape != TensorShape({num_heads_}) && sink_shape != TensorShape({num_tokens, num_heads_})) {
+        return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                               "PagedAttention: 'head_sink' must have shape (num_heads) or (num_tokens, num_heads), got ",
+                               sink_shape.ToString());
+      }
+      sink_per_token = sink_shape.NumDimensions() == 2;
+    }
+
+    // Limits of the specialized CUDA implementation.
+    constexpr bool kRelSupportedTypes =
+        std::is_same_v<T, BFloat16> &&
+        (std::is_same_v<TCACHE, BFloat16> || std::is_same_v<TCACHE, MLFloat16> || std::is_same_v<TCACHE, int8_t>);
+    if constexpr (!kRelSupportedTypes) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
+                             "PagedAttention relative-position attention requires BFloat16 activations and a "
+                             "BFloat16, Float16 or int8 KV cache.");
+    }
+    if (device_prop.major < 8 || !bf16_tc_supported_) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
+                             "PagedAttention relative-position attention requires SM80+ BF16 Tensor Core support.");
+    }
+    if (do_rotary_ || softcap_ != 0.0f || !is_causal_ || is_latent_kv_ || cos_cache != nullptr ||
+        sin_cache != nullptr || slot_mapping != nullptr || q_norm_weight != nullptr || k_norm_weight != nullptr) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
+                             "PagedAttention relative-position attention does not support rotary embedding, softcap, "
+                             "non-causal attention, latent KV cache, 'slot_mapping', or Q/K norm weights.");
+    }
+    if (num_heads_ != kRelNumHeads || kv_num_heads_ != kRelKvNumHeads || head_dim != kRelHeadSize ||
+        d_rel != kRelDRel || rel_extent != kRelExtent) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
+                             "PagedAttention relative-position attention supports only num_heads=", kRelNumHeads,
+                             ", kv_num_heads=", kRelKvNumHeads, ", head_size=", kRelHeadSize, ", d_rel=", kRelDRel,
+                             " and rel_extent=", kRelExtent, ", got num_heads=", num_heads_,
+                             ", kv_num_heads=", kv_num_heads_, ", head_size=", head_dim, ", d_rel=", d_rel,
+                             " and rel_extent=", rel_extent, ".");
+    }
+    if (value_cache == nullptr) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "PagedAttention: 'value_cache' is required unless 'kv_cache_layout' is 'LATENT'.");
+    }
+    ORT_RETURN_IF_NOT(num_tokens <= (std::numeric_limits<int>::max() / kRelNumHeads),
+                      "PagedAttention relative-position attention token count out of range");
+    const int64_t kv_dim = static_cast<int64_t>(kv_num_heads_) * head_dim;
+    const bool packed_kv = (value == nullptr);
+    if (packed_kv) {
+      ORT_RETURN_IF_NOT(key->Shape() == TensorShape({num_tokens, 2 * kv_dim}),
+                        "PagedAttention packed KV requires key shape [T, 2 * kv_dim]");
+    } else {
+      ORT_RETURN_IF_NOT(key->Shape() == TensorShape({num_tokens, kv_dim}) &&
+                            value->Shape() == TensorShape({num_tokens, kv_dim}),
+                        "PagedAttention unpacked KV shape mismatch");
+    }
+
+    constexpr KVCacheDataType kStorageType = CacheStorageDataType<TCACHE>();
+    ORT_RETURN_IF_NOT(
+        (k_cache_dtype_ == KVCacheDataType::DEFAULT || k_cache_dtype_ == kStorageType) &&
+            (v_cache_dtype_ == KVCacheDataType::DEFAULT || v_cache_dtype_ == kStorageType),
+        "PagedAttention relative-position attention k_cache_dtype/v_cache_dtype must be empty or match the cache "
+        "storage dtype");
+    constexpr bool kRelInt8 = std::is_same_v<TCACHE, int8_t>;
+    if (kRelInt8) {
+      ORT_RETURN_IF_NOT(k_quant_type_ == KVQuantizationType::PER_CHANNEL &&
+                            v_quant_type_ == KVQuantizationType::PER_CHANNEL &&
+                            k_scale && v_scale &&
+                            k_scale->Shape().Size() == kv_dim && v_scale->Shape().Size() == kv_dim,
+                        "PagedAttention relative-position attention INT8 cache requires PER_CHANNEL k_scale and "
+                        "v_scale");
+    } else {
+      ORT_RETURN_IF_NOT(k_quant_type_ == KVQuantizationType::NONE &&
+                            v_quant_type_ == KVQuantizationType::NONE &&
+                            k_scale == nullptr && v_scale == nullptr,
+                        "PagedAttention relative-position attention FP16/BF16 cache does not support quantization "
+                        "attributes or scales");
+    }
+
+    const auto& kc_shape = key_cache->Shape();
+    ORT_RETURN_IF_NOT(kc_shape.NumDimensions() == 4 && value_cache->Shape() == kc_shape &&
+                          kc_shape[0] > 0 && kc_shape[0] <= std::numeric_limits<int>::max() &&
+                          kc_shape[1] >= 16 && kc_shape[1] <= std::numeric_limits<int>::max() &&
+                          kc_shape[2] == kv_num_heads_ && kc_shape[3] == head_dim,
+                      "PagedAttention key_cache/value_cache shape mismatch");
+    ORT_RETURN_IF_NOT(cumulative_seqlens_q->Shape().NumDimensions() == 1 &&
+                          cumulative_seqlens_q->Shape()[0] >= 2,
+                      "PagedAttention cumulative_sequence_lengths must be 1D with length >= 2");
+    const int64_t batch_size = cumulative_seqlens_q->Shape()[0] - 1;
+    ORT_RETURN_IF_NOT(batch_size >= 1 && batch_size <= 65535 &&
+                          past_seqlens->Shape() == TensorShape({batch_size}) &&
+                          block_table->Shape().NumDimensions() == 2 && block_table->Shape()[0] == batch_size &&
+                          block_table->Shape()[1] > 0 && block_table->Shape()[1] <= std::numeric_limits<int>::max(),
+                      "PagedAttention batch/block_table shape mismatch");
+
+    Tensor* output = context->Output(0, TensorShape({num_tokens, q_dim}));
+    Tensor* kc_out = context->Output(1, kc_shape);
+    Tensor* vc_out = context->Output(2, kc_shape);
+    ORT_RETURN_IF_NOT((kc_out == nullptr || kc_out->MutableDataRaw() == key_cache->DataRaw()) &&
+                          (vc_out == nullptr || vc_out->MutableDataRaw() == value_cache->DataRaw()),
+                      "PagedAttention requires key_cache_out/value_cache_out to alias key_cache/value_cache");
+    if (num_tokens == 0) return Status::OK();
+
+    int max_q_bound = static_cast<int>(num_tokens);
+    const SafeInt<int64_t> safe_max_kv_cap(block_table->Shape()[1]);
+    const int64_t max_kv_cap64 =
+        static_cast<int64_t>(std::min<uint64_t>(static_cast<uint64_t>(block_table->Shape()[1]) *
+                                                    static_cast<uint64_t>(kc_shape[1]),
+                                                static_cast<uint64_t>(std::numeric_limits<int>::max())));
+    int max_kv_bound = static_cast<int>(max_kv_cap64);
+    int max_kv_lower_bound = 0;
+    ORT_RETURN_IF_ERROR(ParseAttentionMetadataBounds(
+        attention_metadata, static_cast<int>(num_tokens), static_cast<int>(max_kv_cap64),
+        max_q_bound, max_kv_bound, max_kv_lower_bound));
+    ORT_UNUSED_PARAMETER(max_kv_lower_bound);
+
+    const SafeInt<size_t> safe_batch(batch_size);
+    const size_t block_table_elems = safe_batch * SafeInt<size_t>(block_table->Shape()[1]);
+    ORT_RETURN_IF_NOT(block_table_elems <= static_cast<size_t>(std::numeric_limits<int32_t>::max()),
+                      "block_table element count exceeds the CUDA kernel indexing limit.");
+    ORT_RETURN_IF_NOT(safe_max_kv_cap * kc_shape[1] <= std::numeric_limits<int32_t>::max(),
+                      "block_table sequence capacity exceeds the CUDA int32 indexing limit.");
+
+    const int* active_block_table = block_table->Data<int32_t>();
+    const int* active_cumulative_seqlens_q = cumulative_seqlens_q->Data<int32_t>();
+    const int* active_past_seqlens = past_seqlens->Data<int32_t>();
+    IAllocatorUniquePtr<int> sanitized_block_table;
+    IAllocatorUniquePtr<int> sanitized_sequence_lengths;
+    IAllocatorUniquePtr<int> sequence_validity;
+    IAllocatorUniquePtr<void> cumulative_seqlens_kv_buffer;
+    IAllocatorUniquePtr<void> sequence_sanitizer_workspace;
+    if (!skip_input_sanitizer_) {
+      sanitized_block_table = GetScratchBuffer<int>(block_table_elems, GetComputeStream(context));
+      ORT_RETURN_IF_ERROR(LaunchSanitizeBlockTable(
+          active_block_table, sanitized_block_table.get(), block_table_elems,
+          static_cast<int>(kc_shape[0]), cuda_stream));
+      active_block_table = sanitized_block_table.get();
+
+      const size_t cu_len_count = safe_batch + 1;
+      const size_t san_seq_count = SafeInt<size_t>(2) * safe_batch + 1;
+      sanitized_sequence_lengths = GetScratchBuffer<int>(san_seq_count, GetComputeStream(context));
+      int* san_cu_q = sanitized_sequence_lengths.get();
+      int* san_past = san_cu_q + cu_len_count;
+      sequence_validity = GetScratchBuffer<int>(static_cast<size_t>(batch_size), GetComputeStream(context));
+      cumulative_seqlens_kv_buffer =
+          GetScratchBuffer<void>(SafeInt<size_t>(sizeof(int)) * cu_len_count, GetComputeStream(context));
+      size_t seq_ws_bytes = 0;
+      ORT_RETURN_IF_ERROR(
+          GetSanitizeSequenceLengthsWorkspaceSize(static_cast<int>(batch_size), seq_ws_bytes, cuda_stream));
+      sequence_sanitizer_workspace = GetScratchBuffer<void>(seq_ws_bytes, GetComputeStream(context));
+      ORT_RETURN_IF_ERROR(LaunchSanitizeSequenceLengths(
+          san_cu_q, san_past, sequence_validity.get(),
+          reinterpret_cast<int*>(cumulative_seqlens_kv_buffer.get()),
+          cumulative_seqlens_q->Data<int32_t>(), past_seqlens->Data<int32_t>(),
+          sequence_sanitizer_workspace.get(), seq_ws_bytes,
+          static_cast<int>(batch_size), static_cast<int>(block_table->Shape()[1]),
+          static_cast<int>(kc_shape[1]), static_cast<int>(num_tokens), cuda_stream));
+      active_cumulative_seqlens_q = san_cu_q;
+      active_past_seqlens = san_past;
+    }
+
+    RelPagedAttentionParams rp{};
+    rp.batch_size = static_cast<int>(batch_size);
+    rp.num_tokens = static_cast<int>(num_tokens);
+    rp.num_heads = num_heads_;
+    rp.kv_num_heads = kv_num_heads_;
+    rp.head_dim = static_cast<int>(head_dim);
+    rp.d_rel = static_cast<int>(d_rel);
+    rp.rel_extent = static_cast<int>(rel_extent);
+    rp.kv_row_stride = static_cast<int>(packed_kv ? (2 * kv_dim) : kv_dim);
+    rp.num_blocks = static_cast<int>(kc_shape[0]);
+    rp.block_size = static_cast<int>(kc_shape[1]);
+    rp.max_blocks_per_seq = static_cast<int>(block_table->Shape()[1]);
+    rp.local_window_size = local_window_size_;
+    rp.max_query_len_bound = max_q_bound;
+    rp.max_kv_len_bound = max_kv_bound;
+    rp.scale = has_explicit_scale_ ? scale_ : (1.0f / std::sqrt(static_cast<float>(head_dim)));
+    rp.qk_clip = qk_clip_;
+    rp.rel_clip = rel_clip_;
+    rp.v_rms_norm_eps = v_rms_norm_epsilon_;
+    rp.log_scale_floor = log_scale_floor_;
+    rp.log_scale_alpha = log_scale_alpha_;
+    rp.sm_count = device_prop.multiProcessorCount;
+    rp.v_rms_norm = v_rms_norm_;
+    rp.sink_per_token = sink_per_token;
+    rp.kv_type = std::is_same_v<TCACHE, int8_t>
+                     ? RelKvType::kInt8
+                     : (std::is_same_v<TCACHE, MLFloat16> ? RelKvType::kFp16 : RelKvType::kBf16);
+
+    const size_t rel_ws_bytes = GetRelPagedAttentionWorkspaceBytes(rp);
+    auto rel_ws = GetScratchBuffer<uint8_t>(rel_ws_bytes, GetComputeStream(context));
+    const uint8_t* k_bytes = static_cast<const uint8_t*>(key->DataRaw());
+    const void* v_ptr = packed_kv ? static_cast<const void*>(k_bytes + kv_dim * sizeof(T)) : value->DataRaw();
+
+    return LaunchRelPagedAttentionCuda(
+        cuda_stream,
+        query->DataRaw(),
+        key->DataRaw(),
+        v_ptr,
+        rel_query->DataRaw(),
+        output_gate ? output_gate->DataRaw() : nullptr,
+        head_sink ? head_sink->DataRaw() : nullptr,
+        q_clip_scale ? q_clip_scale->Data<float>() : nullptr,
+        r_clip_scale ? r_clip_scale->Data<float>() : nullptr,
+        rel_pos_table->Data<float>(),
+        position_ids ? position_ids->Data<int64_t>() : nullptr,
+        const_cast<void*>(key_cache->DataRaw()),
+        const_cast<void*>(value_cache->DataRaw()),
+        k_scale ? k_scale->Data<float>() : nullptr,
+        v_scale ? v_scale->Data<float>() : nullptr,
+        active_cumulative_seqlens_q,
+        active_past_seqlens,
+        sequence_validity ? sequence_validity.get() : nullptr,
+        active_block_table,
+        rp,
+        rel_ws.get(),
+        output->MutableDataRaw());
+  }
+
+  // BFloat16 activations with a Float16 cache are only implemented by the relative-position kernels, so
+  // the standard path is not instantiated for that combination.
+  if constexpr (std::is_same_v<T, BFloat16> && std::is_same_v<TCACHE, MLFloat16>) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                           "PagedAttention with BFloat16 activations and Float16 KV cache requires rel_query.");
+  } else {
+    return ComputeStandard(context);
+  }
+}
+
+template <typename T, typename TCACHE>
+Status PagedAttention<T, TCACHE>::ComputeStandard(OpKernelContext* context) const {
+  auto ort_stream = GetOrtStream(context);
+  cudaStream_t cuda_stream = static_cast<cudaStream_t>(ort_stream.get()->GetHandle());
+
+  const Tensor* query = context->Input<Tensor>(0);
+  const Tensor* key = context->Input<Tensor>(1);
+  const Tensor* value = context->Input<Tensor>(2);
+  const Tensor* key_cache = context->Input<Tensor>(3);
+  const Tensor* value_cache = context->Input<Tensor>(4);
+  const Tensor* cumulative_seqlens_q = context->Input<Tensor>(5);
+  const Tensor* past_seqlens = context->Input<Tensor>(6);
+  const Tensor* block_table = context->Input<Tensor>(7);
+  const Tensor* cos_cache = context->Input<Tensor>(8);
+  const Tensor* sin_cache = context->Input<Tensor>(9);
+  const Tensor* slot_mapping = context->Input<Tensor>(10);
+  const Tensor* head_sink = context->Input<Tensor>(11);
+  const Tensor* q_norm_weight = context->Input<Tensor>(12);
+  const Tensor* k_norm_weight = context->Input<Tensor>(13);
+  const Tensor* k_scale = context->Input<Tensor>(14);
+  const Tensor* v_scale = context->Input<Tensor>(15);
+  // Resident in CPU memory (see the kernel def's InputMemoryType above).
+  const Tensor* attention_metadata = context->Input<Tensor>(16);
+  const Tensor* rel_pos_table = context->InputCount() > 18 ? context->Input<Tensor>(18) : nullptr;
+  const Tensor* output_gate = context->InputCount() > 19 ? context->Input<Tensor>(19) : nullptr;
+  const Tensor* q_clip_scale = context->InputCount() > 20 ? context->Input<Tensor>(20) : nullptr;
+  const Tensor* r_clip_scale = context->InputCount() > 21 ? context->Input<Tensor>(21) : nullptr;
+  const Tensor* position_ids = context->InputCount() > 22 ? context->Input<Tensor>(22) : nullptr;
+  const Tensor* tree_parent_ids = context->InputCount() > 23 ? context->Input<Tensor>(23) : nullptr;
 
   auto& device_prop = GetDeviceProp();
   PagedAttentionParameters parameters;
@@ -206,6 +648,17 @@ Status PagedAttention<T, TCACHE>::ComputeInternal(OpKernelContext* context) cons
   typedef typename ToCudaType<TCACHE>::MappedType CudaTCache;
   constexpr bool kIsQuantizedCache = IsQuantizedCacheType<TCACHE>();
   PagedAttentionData<CudaT, CudaTCache> data;
+
+  if (rel_pos_table != nullptr) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "PagedAttention: 'rel_pos_table' requires 'rel_query'.");
+  }
+  if (output_gate != nullptr || q_clip_scale != nullptr || r_clip_scale != nullptr || position_ids != nullptr ||
+      qk_clip_ != 0.0f || rel_clip_ != 0.0f || v_rms_norm_ || log_scale_alpha_ != 0.0f) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
+                           "PagedAttention: 'output_gate', 'q_clip_scale', 'r_clip_scale', 'position_ids', 'qk_clip', "
+                           "'rel_clip', 'v_rms_norm' and 'log_scale_alpha' are currently supported only with "
+                           "'rel_query'.");
+  }
 
   // Check shapes of inputs to op and set parameters
   ORT_RETURN_IF_ERROR(paged_attention_helper::CheckInputs(query,
@@ -270,6 +723,21 @@ Status PagedAttention<T, TCACHE>::ComputeInternal(OpKernelContext* context) cons
   if (do_rotary_ && (cos_cache == nullptr || sin_cache == nullptr)) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
                            "cos_cache and sin_cache must be passed to PagedAttention when do_rotary = 1");
+  }
+  if (tree_parent_ids != nullptr) {
+    ORT_RETURN_IF_NOT(tree_parent_ids->Shape() == TensorShape({parameters.token_count}),
+                      "PagedAttention: tree_parent_ids must have shape [num_tokens]");
+    bool has_tree_rows = true;
+    ORT_RETURN_IF_ERROR(ValidateTreeParentIdsCuda(
+        cuda_stream, "PagedAttention", tree_parent_ids->Data<int32_t>(),
+        reinterpret_cast<const int32_t*>(cumulative_seqlens_q->Data<int>()),
+        parameters.batch_size, parameters.token_count, /*uniform_seq_len=*/0, &has_tree_rows));
+    // An all-sentinel (-2) input is plain linear causal attention, e.g. a long prefill through a
+    // tree-capable graph. Treat it as absent so the linear backends (including FlashAttention)
+    // stay eligible instead of being rejected by the tree-only dispatch restrictions.
+    if (!has_tree_rows) {
+      tree_parent_ids = nullptr;
+    }
   }
 
   // Set output tensor shapes. In LATENT mode the output head width is v_head_size, so it is
@@ -484,6 +952,16 @@ Status PagedAttention<T, TCACHE>::ComputeInternal(OpKernelContext* context) cons
         parameters.batch_size,
         cuda_stream));
   }
+  // The host check above rejects a malformed tree in eager runs, but a replayed CUDA graph skips it and replays
+  // every speculative step with a new draft tree. Classify each sequence on device so that a malformed one stores
+  // no K/V and returns NaN output rows instead of corrupting the cache.
+  IAllocatorUniquePtr<int> tree_row_invalid;
+  if (tree_parent_ids != nullptr) {
+    tree_row_invalid = GetScratchBuffer<int>(parameters.batch_size, GetComputeStream(context));
+    ORT_RETURN_IF_ERROR(LaunchClassifyTreeRows(
+        tree_parent_ids->Data<int32_t>(), active_cumulative_seqlens_q, tree_row_invalid.get(),
+        parameters.batch_size, parameters.token_count, cuda_stream));
+  }
   int total_kv_tokens = 0;
   int max_query_len = 0;
   int max_kv_len = 0;
@@ -503,37 +981,16 @@ Status PagedAttention<T, TCACHE>::ComputeInternal(OpKernelContext* context) cons
   // block_table.shape[1] * block_size cached tokens. Those are valid but loose, so they cost some
   // empty thread blocks rather than correctness.
   const bool has_metadata_bounds = attention_metadata != nullptr;
+  bool kv_append_only = false;
   int max_query_len_bound = parameters.token_count;
   int max_kv_len_bound = max_kv_len_capacity;
   int max_kv_len_lower_bound = 0;
-  if (has_metadata_bounds) {
-    const int* metadata = attention_metadata->Data<int>();
-    const int metadata_query_bound = metadata[0];
-    const int metadata_kv_bound = metadata[1];
-    const int metadata_kv_lower_bound =
-        attention_metadata->Shape().Size() == 3 ? metadata[2] : 0;
-    if (metadata_query_bound < 0 || metadata_kv_bound < 0 || metadata_kv_lower_bound < 0) {
-      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
-                             "PagedAttention: 'attention_metadata' entries must be non-negative, got [",
-                             metadata_query_bound, ", ", metadata_kv_bound, ", ",
-                             metadata_kv_lower_bound, "]. Use 0 for 'unknown'.");
-    }
-    // Clamp each bound to the static limit it can never exceed, so an over-large (or unknown)
-    // bound degrades to the same sizing we would use with no metadata at all.
-    if (metadata_query_bound > 0 && metadata_query_bound < max_query_len_bound) {
-      max_query_len_bound = metadata_query_bound;
-    }
-    if (metadata_kv_bound > 0 && metadata_kv_bound < max_kv_len_bound) {
-      max_kv_len_bound = metadata_kv_bound;
-    }
-    if (metadata_kv_lower_bound > max_kv_len_bound) {
-      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
-                             "PagedAttention: attention_metadata max_kv_len_lower_bound (",
-                             metadata_kv_lower_bound, ") must not exceed max_kv_len_bound (",
-                             max_kv_len_bound, ").");
-    }
-    max_kv_len_lower_bound = metadata_kv_lower_bound;
-  }
+  // max_kv_len_lower_bound == -2 selects append-only. It is read on the host like the other bounds, so a captured CUDA
+  // graph keeps the choice made at capture: switching to or from append-only needs a separate graph or a new capture.
+  ORT_RETURN_IF_ERROR(ParseAttentionMetadataBounds(
+      attention_metadata, parameters.token_count, max_kv_len_capacity,
+      max_query_len_bound, max_kv_len_bound, max_kv_len_lower_bound,
+      /*allow_kv_append_only_sentinel=*/true, &kv_append_only));
 
   // Backend selection from static shapes alone.
   //
@@ -558,15 +1015,17 @@ Status PagedAttention<T, TCACHE>::ComputeInternal(OpKernelContext* context) cons
       enable_native_xqa_ && has_metadata_bounds && kIsFp16Cache && device_prop.major >= 8 &&
       parameters.softcap == 0.0f && parameters.head_size == 256 && group_size == 6 &&
       (parameters.block_size % kXqaTokensPerPage) == 0;
+  // Tree verification prefers native-cache XQA whenever XQA is enabled, even without the native-cache opt-in.
+  // Disabling XQA selects the portable decode kernel instead.
   const bool native_spec_xqa_eligible =
-      enable_native_xqa_ && has_metadata_bounds && kIsNativeSpecXqaCache && device_prop.major >= 8 &&
-      parameters.softcap == 0.0f && parameters.head_size == 256 && group_size == 6 &&
-      (parameters.block_size % kXqaTokensPerPage) == 0;
+      (enable_native_xqa_ || (enable_xqa_ && tree_parent_ids != nullptr)) && has_metadata_bounds &&
+      kIsNativeSpecXqaCache && device_prop.major >= 8 && parameters.softcap == 0.0f && parameters.head_size == 256 &&
+      group_size == 6 && (parameters.block_size % kXqaTokensPerPage) == 0;
   const bool is_fp8_cache = IsFp8CacheType<TCACHE>();
   const auto is_supported_quant_type = [](KVQuantizationType t) {
     return t == KVQuantizationType::PER_TENSOR || t == KVQuantizationType::PER_CHANNEL;
   };
-  // A PER_CHANNEL K scale reaches XQA by being folded into the fp16 query, which only the
+  // A PER_CHANNEL K scale reaches XQA by being folded into the fp16/bf16 query, which only the
   // enable_per_channel_xqa_ switch turns on; everything else keeps the portable FP32 kernel.
   const bool per_channel_k = k_quant_type_ == KVQuantizationType::PER_CHANNEL;
   const bool per_channel_k_on_xqa = !per_channel_k || enable_per_channel_xqa_;
@@ -574,8 +1033,9 @@ Status PagedAttention<T, TCACHE>::ComputeInternal(OpKernelContext* context) cons
   // INT4 XQA reads the packed cache at unit scale, so it exists only for folded PER_CHANNEL scales.
   const bool int4_xqa_eligible =
       enable_xqa_ && enable_per_channel_xqa_ && std::is_same_v<TCACHE, uint8_t> &&
-      std::is_same_v<T, MLFloat16> &&
-      device_prop.major >= 8 && parameters.softcap == 0.0f && parameters.head_size == 256 && group_size == 6 &&
+      ((std::is_same_v<T, MLFloat16> && parameters.head_size == 256) ||
+       (std::is_same_v<T, BFloat16> && parameters.head_size == 128)) &&
+      device_prop.major >= 8 && parameters.softcap == 0.0f && group_size == 6 &&
       (parameters.block_size % kXqaTokensPerPage) == 0 &&
       k_quant_type_ == KVQuantizationType::PER_CHANNEL && v_quant_type_ == KVQuantizationType::PER_CHANNEL;
 #else
@@ -590,7 +1050,7 @@ Status PagedAttention<T, TCACHE>::ComputeInternal(OpKernelContext* context) cons
                             is_supported_quant_type(k_quant_type_) && is_supported_quant_type(v_quant_type_) &&
                             (!is_fp8_cache || device_prop.major >= 9 || (device_prop.major == 8 && device_prop.minor == 9)));
   // Speculative verification steps (2..8 new tokens per sequence) run on a compiled paged XQA
-  // specialization (H256, plus causal FP16-query/INT8-cache H128) with a packed mask built by
+  // specialization (H256, plus causal H128 INT8 and BF16/INT4) with a packed mask built by
   // PagedXqaSpecDecMaskKernel. The gate is the
   // metadata query bound, not the aggregate token count: a zero-heavy ragged step can have
   // token_count <= batch_size while still carrying a multi-token sequence. Local windows and
@@ -598,19 +1058,30 @@ Status PagedAttention<T, TCACHE>::ComputeInternal(OpKernelContext* context) cons
   // so it derives the window from each row's own query position and the sink from its own head.
   const bool bf16_int8_spec_xqa_eligible =
       quantized_xqa_eligible && std::is_same<T, BFloat16>::value && kIsInt8Cache &&
-      parameters.head_size == 256 && (group_size == 6 || group_size == 16);
+      ((parameters.head_size == 256 && (group_size == 6 || group_size == 16)) ||
+       (parameters.head_size == 128 && group_size == 6));
+  const bool bf16_int4_spec_xqa_eligible =
+      int4_xqa_eligible && std::is_same_v<T, BFloat16> && parameters.head_size == 128;
+  const int xqa_spec_dec_max_query_len = (tree_parent_ids != nullptr) ? 32 : 8;
+  const int portable_spec_dec_max_query_len = (tree_parent_ids != nullptr) ? 32 : 16;
+  const bool tree_spec_dec_window =
+      tree_parent_ids != nullptr &&
+      (has_metadata_bounds ? (max_query_len_bound > 1 && max_query_len_bound <= 32) : true);
   const bool xqa_spec_dec_candidate =
       decode_eligible && has_metadata_bounds && per_channel_k_on_xqa &&
+      (tree_parent_ids == nullptr || parameters.local_window_size <= 0) &&
       ((quantized_xqa_eligible && std::is_same<T, MLFloat16>::value && group_size == 6) ||
-       bf16_int8_spec_xqa_eligible ||
+       bf16_int8_spec_xqa_eligible || bf16_int4_spec_xqa_eligible ||
        (native_spec_xqa_eligible && group_size == 6)) &&
       ((parameters.head_size == 256) ||
        (parameters.head_size == 128 && parameters.is_causal &&
-        kIsInt8Cache && std::is_same<T, MLFloat16>::value)) &&
-      max_query_len_bound > 1 && max_query_len_bound <= 8;
+        (kIsInt8Cache || bf16_int4_spec_xqa_eligible))) &&
+      max_query_len_bound > 1 && max_query_len_bound <= xqa_spec_dec_max_query_len;
   const bool portable_spec_dec_candidate =
-      has_metadata_bounds && max_query_len_bound > 1 && max_query_len_bound <= 8 &&
-      (std::is_same_v<TCACHE, uint8_t> || (kIsQuantizedCache && per_channel_k && !enable_per_channel_xqa_));
+      (has_metadata_bounds ? (max_query_len_bound > 1 && max_query_len_bound <= portable_spec_dec_max_query_len)
+                           : (tree_parent_ids != nullptr)) &&
+      (std::is_same_v<TCACHE, uint8_t> || (kIsQuantizedCache && !xqa_spec_dec_candidate) ||
+       (tree_spec_dec_window && !xqa_spec_dec_candidate));
   const bool cudnn_paged_enabled =
       enable_cudnn_paged_ || (auto_enable_cudnn_paged_ && device_prop.major >= 9);
   const bool cudnn_paged_eligible =
@@ -654,13 +1125,27 @@ Status PagedAttention<T, TCACHE>::ComputeInternal(OpKernelContext* context) cons
       ((decode_shaped && (kIsQuantizedCache || fp16_xqa_eligible || !flash_eligible)) ||
        xqa_spec_dec_candidate || portable_spec_dec_candidate);
   bool use_flash_attention = flash_eligible && !use_paged_decode && !use_cudnn_paged;
-  const bool use_memory_efficient_attention =
+  bool use_memory_efficient_attention =
       mea_eligible && !use_paged_decode && !use_cudnn_paged;
+
+  const bool use_int8_paged_prefill =
+      use_flash_attention && kIsInt8Cache &&
+      parameters.is_causal && has_metadata_bounds && max_query_len_bound > 8 &&
+      parameters.local_window_size > 0 && parameters.batch_size <= 65535;
+
+  const bool use_int8_direct_tc_prefill =
+      use_flash_attention && std::is_same_v<T, BFloat16> && kIsInt8Cache &&
+      !parameters.is_causal && !parameters.use_smooth_softmax &&
+      parameters.head_size == 128 && group_size >= 1 && group_size <= 4 &&
+      parameters.batch_size <= 65535 &&
+      device_prop.major >= 8 && bf16_tc_supported_ &&
+      reinterpret_cast<uintptr_t>(key_cache->DataRaw()) % 8 == 0 &&
+      reinterpret_cast<uintptr_t>(value_cache->DataRaw()) % 8 == 0;
 
   // Quantized Flash and CUTLASS need dense staging. Native Flash reads the paged cache directly;
   // its page loader masks the documented -1 sentinel without materializing capacity-sized K/V.
   const bool needs_dense_kv =
-      use_memory_efficient_attention || (use_flash_attention && kIsQuantizedCache);
+      use_memory_efficient_attention || (use_flash_attention && kIsQuantizedCache && !use_int8_direct_tc_prefill);
   // The dense buffer keeps the grouped layout for FlashAttention (it does GQA internally) and is
   // GQA-expanded for the CUTLASS kernel.
   const int gathered_num_heads = use_memory_efficient_attention ? parameters.num_heads : parameters.kv_num_heads;
@@ -698,7 +1183,8 @@ Status PagedAttention<T, TCACHE>::ComputeInternal(OpKernelContext* context) cons
   //
   // During graph capture, static capacity bounds replace an otherwise-required readback. Optional
   // attention_metadata can tighten those bounds, but correctness and capture never require it.
-  const bool needs_readback = !has_metadata_bounds && (needs_dense_kv || xqa_candidate);
+  const bool needs_readback =
+      !has_metadata_bounds && (needs_dense_kv || xqa_candidate || tree_parent_ids != nullptr);
   const bool perform_readback =
       needs_readback && !onnxruntime::llm::common::isCapturing(cuda_stream);
 
@@ -761,6 +1247,9 @@ Status PagedAttention<T, TCACHE>::ComputeInternal(OpKernelContext* context) cons
       return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
                              "PagedAttention: total_kv_tokens is not positive (", total_kv_tokens,
                              ") for non-empty input.");
+    }
+    if (tree_parent_ids != nullptr && max_query_len > 32) {
+      return MixedTreeBatchTooLongError(max_query_len);
     }
   }
 
@@ -826,18 +1315,38 @@ Status PagedAttention<T, TCACHE>::ComputeInternal(OpKernelContext* context) cons
   // native XQA is opted in on a bf16 cache with head_size=256 / group_size=6 and max_query_len=1
   // (native_spec_xqa_eligible is a shape gate and stays true regardless of query length).
   if (!use_xqa_decode && !use_cudnn_paged && (fp16_xqa_eligible || native_spec_xqa_eligible) &&
-      !kIsQuantizedCache && flash_eligible) {
+      !tree_spec_dec_window && !kIsQuantizedCache && flash_eligible) {
     use_paged_decode = false;
     use_flash_attention = true;
   }
-  DUMP_STRING("Backend = ", use_latent_attention  ? "latent"
-                            : use_xqa_decode      ? "paged decode (XQA)"
-                            : use_cudnn_paged     ? "cuDNN paged SDPA"
-                            : use_paged_decode    ? "paged decode"
-                            : use_flash_attention ? "flash attention"
-                                                  : "memory efficient attention");
+  if (tree_parent_ids != nullptr && !kv_append_only && max_query_len > 1 &&
+      !use_paged_decode && !use_xqa_decode && !use_xqa_spec_dec) {
+    if (max_query_len > 32) {
+      return MixedTreeBatchTooLongError(max_query_len);
+    }
+    return ORT_MAKE_STATUS(
+        ONNXRUNTIME, INVALID_ARGUMENT,
+        "PagedAttention: tree_parent_ids with max_query_len > 1 requires PagedXqaSpecDec or the paged decode backend "
+        "(max_query_len <= 32).");
+  }
+  if (kv_append_only) {
+    use_cudnn_paged = false;
+    use_paged_decode = false;
+    use_xqa_decode = false;
+    use_xqa_spec_dec = false;
+    use_flash_attention = false;
+    use_memory_efficient_attention = false;
+  }
+  DUMP_STRING("Backend = ", kv_append_only         ? "kv append only"
+                            : use_latent_attention ? "latent"
+                            : use_xqa_decode       ? "paged decode (XQA)"
+                            : use_cudnn_paged      ? "cuDNN paged SDPA"
+                            : use_paged_decode     ? "paged decode"
+                            : use_flash_attention  ? "flash attention"
+                                                   : "memory efficient attention");
 
-  if (!use_latent_attention && !use_paged_decode && !use_flash_attention && !use_memory_efficient_attention && !use_cudnn_paged) {
+  if (!kv_append_only && !use_latent_attention && !use_paged_decode && !use_flash_attention &&
+      !use_memory_efficient_attention && !use_cudnn_paged) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
                            "PagedAttention requires FlashAttention (sm>=80, fp16/bf16, block_size a multiple of ",
                            flash_min_block_size, " for head_size ", parameters.head_size,
@@ -867,7 +1376,7 @@ Status PagedAttention<T, TCACHE>::ComputeInternal(OpKernelContext* context) cons
 
   size_t softmax_lse_bytes = 0;
 #if USE_FLASH_ATTENTION
-  if (use_flash_attention) {
+  if (use_flash_attention && !use_int8_direct_tc_prefill) {
     softmax_lse_bytes = onnxruntime::flash::get_softmax_lse_size(parameters.token_count,
                                                                  parameters.num_heads);
   }
@@ -878,20 +1387,29 @@ Status PagedAttention<T, TCACHE>::ComputeInternal(OpKernelContext* context) cons
   IAllocatorUniquePtr<void> flash_softmax_lse_accum_buffer;
   IAllocatorUniquePtr<void> flash_out_accum_buffer;
 #if USE_FLASH_ATTENTION
+  // A single sequence's speculative or block-drafting step carries a few query tokens, one row
+  // block per head, which leaves most SMs idle unless the keys are split as well.
+  const bool flash_single_sequence_split_kv =
+      parameters.batch_size == 1 && max_query_len > 1 && max_query_len <= kFlashSplitKvMaxQueryLength;
   const bool use_flash_split_kv =
       use_flash_attention &&
-      parameters.token_count == parameters.batch_size &&
-      max_query_len == 1 &&
       !parameters.use_smooth_softmax &&
-      parameters.local_window_size <= 0;
+      ((parameters.token_count == parameters.batch_size && max_query_len == 1 &&
+        parameters.local_window_size <= 0) ||
+       flash_single_sequence_split_kv);
   if (use_flash_split_kv) {
     // The combine kernel costs more than it saves for short decode contexts, even when a high
     // query-head count makes the occupancy heuristic select two splits. The upper bound sizes the
     // workspaces, while the replay-wide lower bound proves splitting is worthwhile on every replay.
-    if (max_kv_len_lower_bound > kFlashSplitKvMinSequenceLength) {
+    // A local window caps the keys the step reads, however long the cached sequence is.
+    const int window_kv_cap = parameters.local_window_size > 0
+                                  ? parameters.local_window_size + max_query_len
+                                  : std::numeric_limits<int>::max();
+    const int split_kv_len = std::min(max_kv_len, window_kv_cap);
+    if (std::min(max_kv_len_lower_bound, window_kv_cap) > kFlashSplitKvMinSequenceLength) {
       const auto [num_splits, softmax_lse_accum_bytes, out_accum_bytes] =
           onnxruntime::flash::get_num_splits_and_buffer_sizes(
-              parameters.batch_size, 1, max_kv_len, parameters.num_heads,
+              parameters.batch_size, max_query_len, split_kv_len, parameters.num_heads,
               parameters.head_size, device_prop.multiProcessorCount);
       flash_num_splits = static_cast<int>(num_splits);
       flash_softmax_lse_accum_buffer =
@@ -904,7 +1422,7 @@ Status PagedAttention<T, TCACHE>::ComputeInternal(OpKernelContext* context) cons
   ORT_UNUSED_PARAMETER(max_kv_len_lower_bound);
 #endif
 
-  if (needs_dense_kv) {
+  if (!kv_append_only && needs_dense_kv) {
     const size_t gather_elems = static_cast<size_t>(total_kv_tokens) *
                                 gathered_num_heads * parameters.head_size;
     gathered_key_buffer = GetScratchBuffer<void>(sizeof(T) * gather_elems, GetComputeStream(context));
@@ -918,8 +1436,33 @@ Status PagedAttention<T, TCACHE>::ComputeInternal(OpKernelContext* context) cons
   IAllocatorUniquePtr<void> decode_partial_max_buffer;
   IAllocatorUniquePtr<void> decode_partial_sum_buffer;
   if (use_paged_decode && !use_xqa_decode) {
-    num_splits = ComputePagedDecodeSplits(parameters.token_count, parameters.num_heads, max_kv_len,
-                                          device_prop.multiProcessorCount);
+    const bool use_grouped_tc_int8_decode =
+        std::is_same_v<T, BFloat16> && std::is_same_v<TCACHE, int8_t> &&
+        parameters.head_size == 128 && group_size >= 1 && group_size <= 4 &&
+        device_prop.major >= 8 && bf16_tc_supported_ &&
+        reinterpret_cast<uintptr_t>(key_cache->DataRaw()) % 8 == 0 &&
+        reinterpret_cast<uintptr_t>(value_cache->DataRaw()) % 8 == 0;
+    data.bf16_tc_supported = bf16_tc_supported_;
+    const int eff_kv_len = parameters.local_window_size > 0
+                               ? std::min(max_kv_len, parameters.local_window_size + max_query_len)
+                               : max_kv_len;
+    if (use_grouped_tc_int8_decode) {
+      const int base_ctas = std::max(1, parameters.batch_size * parameters.kv_num_heads);
+      const int splits_per_wave = std::max(1, device_prop.multiProcessorCount / base_ctas);
+      const int max_by_len = (eff_kv_len + 127) / 128;
+      int raw = std::clamp(std::min(splits_per_wave * 3, max_by_len), 1, 48);
+      if (raw > splits_per_wave) {
+        const int waves = raw / splits_per_wave;
+        const int rem = raw - waves * splits_per_wave;
+        if (rem > 0 && rem < (splits_per_wave + 1) / 2) {
+          raw = waves * splits_per_wave;
+        }
+      }
+      num_splits = raw;
+    } else {
+      num_splits = ComputePagedDecodeSplits(parameters.token_count, parameters.num_heads, eff_kv_len,
+                                            device_prop.multiProcessorCount);
+    }
     const size_t rows = static_cast<size_t>(num_splits) * parameters.token_count * parameters.num_heads;
     decode_partial_out_buffer =
         GetScratchBuffer<void>(sizeof(float) * rows * parameters.head_size, GetComputeStream(context));
@@ -979,7 +1522,7 @@ Status PagedAttention<T, TCACHE>::ComputeInternal(OpKernelContext* context) cons
   }
 
 #if USE_MEMORY_EFFICIENT_ATTENTION
-  if (use_memory_efficient_attention) {
+  if (!kv_append_only && use_memory_efficient_attention) {
     if (MemoryEfficientAttentionParams::need_workspace(parameters.head_size, sizeof(T) == sizeof(float))) {
       // MEA output accumulator is float32 regardless of input dtype (see GQA pattern at
       // group_query_attention.cc:482); use sizeof(float), not sizeof(T).
@@ -1031,7 +1574,8 @@ Status PagedAttention<T, TCACHE>::ComputeInternal(OpKernelContext* context) cons
     debug_info.Print("PagedAttention",
                      this->Node().Name(),
                      std::is_same<T, MLFloat16>::value,
-                     std::is_same<T, BFloat16>::value);
+                     std::is_same<T, BFloat16>::value,
+                     use_int8_paged_prefill);
   }
 
   // Set up data struct for kernel launch
@@ -1058,6 +1602,16 @@ Status PagedAttention<T, TCACHE>::ComputeInternal(OpKernelContext* context) cons
   data.k_norm_weight = k_norm_weight == nullptr ? nullptr : reinterpret_cast<const CudaT*>(k_norm_weight->Data<T>());
   data.output = reinterpret_cast<CudaT*>(output->MutableData<T>());
   data.use_flash_attention = use_flash_attention;
+  data.use_int8_paged_prefill = use_int8_paged_prefill;
+  data.use_int8_vectorized_gather =
+      use_flash_attention && kIsInt8Cache && parameters.head_size % 8 == 0 &&
+      max_query_len > 8 && parameters.batch_size <= 65535;
+  data.use_int8_tiled_prefill =
+      data.use_int8_vectorized_gather && flash_num_splits <= 1 && parameters.head_size == 128 &&
+      parameters.kv_num_heads == 8 && group_size == 6 && parameters.is_causal &&
+      UseInt8PrefillTile64ForDevice(device_prop.major * 10 + device_prop.minor) &&
+      parameters.softcap == 0.0f &&
+      k_quant_type_ == KVQuantizationType::PER_CHANNEL && v_quant_type_ == KVQuantizationType::PER_CHANNEL;
   data.use_memory_efficient_attention = use_memory_efficient_attention;
   data.use_paged_decode = use_paged_decode;
   data.use_xqa_decode = use_xqa_decode;
@@ -1077,6 +1631,7 @@ Status PagedAttention<T, TCACHE>::ComputeInternal(OpKernelContext* context) cons
   if (parameters.do_rotary) {
     data.cos_cache = reinterpret_cast<const CudaT*>(cos_cache->Data<T>());
     data.sin_cache = reinterpret_cast<const CudaT*>(sin_cache->Data<T>());
+    data.rotary_cache_length = static_cast<int>(cos_cache->Shape()[0]);
   }
   data.max_query_len = max_query_len;  // consumed by all backends
   if (needs_dense_kv) {
@@ -1099,16 +1654,37 @@ Status PagedAttention<T, TCACHE>::ComputeInternal(OpKernelContext* context) cons
     data.xqa_k_scale_norm = reinterpret_cast<float*>(xqa_k_scale_norm_buffer.get());
     data.xqa_spec_dec_mask = reinterpret_cast<uint32_t*>(xqa_spec_dec_mask_buffer.get());
   }
+  data.tree_parent_ids = tree_parent_ids == nullptr ? nullptr : tree_parent_ids->Data<int32_t>();
+  data.tree_row_invalid = tree_row_invalid.get();
   if (use_memory_efficient_attention && fmha_buffer != nullptr) {
     data.fmha_buffer = reinterpret_cast<CudaT*>(fmha_buffer.get());
   }
 
   if (use_cudnn_paged) {
-    ORT_RETURN_IF_ERROR(context->GetTempSpaceAllocator(&data.cudnn_allocator));
+    data.cudnn_allocator = Info().GetAllocator(OrtMemType::OrtMemTypeDefault);
+    if (!data.cudnn_allocator) {
+      ORT_RETURN_IF_ERROR(context->GetTempSpaceAllocator(&data.cudnn_allocator));
+    }
     data.cudnn_handle = static_cast<void*>(GetCudnnHandle(context));
     data.cudnn_scale = cudnn_scale;
     data.cudnn_debug_info = kernel_options_->AllowDebugInfo();
     data.cudnn_seqlens_kv = reinterpret_cast<int*>(cudnn_seqlens_kv_buffer.get());
+  }
+
+  if (kv_append_only) {
+    CudaT* unused_q = nullptr;
+    ORT_RETURN_IF_ERROR((PreparePagedAttentionQueryAndCache<CudaT, CudaTCache>(
+        device_prop, ort_stream.get(), parameters, data,
+        &unused_q, nullptr, nullptr, nullptr, nullptr)));
+    if (output->SizeInBytes() > 0) {
+      CUDA_RETURN_IF_ERROR(cudaMemsetAsync(output->MutableDataRaw(), 0, output->SizeInBytes(), cuda_stream));
+      if (data.tree_row_invalid != nullptr) {
+        ORT_RETURN_IF_ERROR(LaunchMaskInvalidTreeRowOutputs<CudaT>(
+            data.output, data.tree_row_invalid, data.cumulative_seqlens_q,
+            parameters.batch_size, parameters.v_hidden_size, cuda_stream));
+      }
+    }
+    return Status::OK();
   }
 
   cublasHandle_t cublas = GetCublasHandle(context);

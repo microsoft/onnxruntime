@@ -358,7 +358,8 @@ common::Status LoadPrepackedWeightsFromExternalData(const Env& env, const std::f
 common::Status RegisterExternalDataLoadCandidateFromTensorProto(
     const Env& env, const std::filesystem::path& model_path,
     const ONNX_NAMESPACE::TensorProto& tensor_proto,
-    const IExternalDataLoader& ext_data_loader);
+    const IExternalDataLoader& ext_data_loader,
+    ExternalDataFileCache* file_cache = nullptr);
 #endif
 
 // Convert the AttributeProto from a Constant node into a TensorProto that can be used as an initializer
@@ -395,7 +396,7 @@ void NormalizeBoolTensorIfNeeded(Tensor& tensor);
 #if !defined(DISABLE_SPARSE_TENSORS)
 /// <summary>
 // The function supports only COO format with 1D or 2D indices. Values shape is expected to be 1D.
-// The function does not support sparse tensors of other formats like CSR/CSC.
+// The function does not support sub-byte values or sparse tensors of other formats like CSR/CSC.
 /// </summary>
 /// <param name="sparse"></param>
 /// <param name="model_path">model path is only used if there are references to external data.</param>
@@ -684,7 +685,9 @@ Status TensorProtoWithExternalDataToTensorProto(
 /// must be contained under `kOrtSessionOptionsModelExternalInitializersFileFolderPath`.
 ///
 /// If the model itself is a symlink, this function checks against both the directory containing the symlink
-/// and the real/canonical directory of the model after resolving all symlinks.
+/// and the real/canonical directory of the model after resolving all symlinks. In non-minimal builds, if the
+/// symlinked model is in a Hugging Face Hub cache snapshot, external data contained within the model directory
+/// that resolves into the cache's repo-local or shared blob stores is also accepted.
 ///
 /// On WASM builds, this function skips most validation (except checks for non-empty/non-absolute path) if we are
 /// unable to query the current working directory, as this indicates that the WASM environment does not have

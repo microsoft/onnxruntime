@@ -1,0 +1,147 @@
+name: Summarize ORT Test Results
+description: Adds a summary of GoogleTest result XML files to the GitHub job summary.
+inputs:
+  results_dir:
+    description: Directory containing GoogleTest *.results.xml files.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Generate test result summary
+      shell: python3 {0}
+      env:
+        RESULTS_DIR: ${{ inputs.results_dir }}
+      run: |
+        import math
+        import os
+        import xml.etree.ElementTree as ET
+        from pathlib import Path
+
+
+        def escape(text):
+            return text.replace("\\", "\\\\").replace("|", "\\|")
+
+
+        def number(attrs, *names, default=0.0):
+            for name in names:
+                if name in attrs:
+                    try:
+                        return float(attrs[name])
+                    except ValueError:
+                        return math.nan
+            return default
+
+
+        def fmt(value):
+            return str(int(value)) if float(value).is_integer() else str(value)
+
+
+        base_dir = Path(os.environ["RESULTS_DIR"])
+        print("::group::Generate Test Result Summary")
+        if not base_dir.is_dir():
+            print(f"Test result base directory {base_dir} not found. Skipping summary generation.")
+            print("::endgroup::")
+            raise SystemExit(0)
+
+        totals = {"tests": 0.0, "failures": 0.0, "errors": 0.0, "skipped": 0.0}
+        failed_files, processed_files, test_cases = [], [], []
+        for file in sorted(base_dir.rglob("*.results.xml")):
+            name = file.relative_to(base_dir).as_posix()
+            processed_files.append(name)
+            try:
+                root = ET.parse(file).getroot()
+            except ET.ParseError as e:
+                print(f"::warning::Invalid XML syntax in {name}: {e}")
+                failed_files.append(f"{name} (syntax error)")
+                continue
+            except OSError as e:
+                print(f"::warning::Error processing file {name}: {e}")
+                failed_files.append(f"{name} (processing error)")
+                continue
+
+            file_totals = dict.fromkeys(totals, 0.0)
+            incomplete = False
+            if root.tag == "testsuites":
+                suites = root.findall("testsuite") or [root]
+            elif root.tag == "testsuite":
+                suites = [root]
+            else:
+                print(f"::warning::Unexpected root tag <{root.tag}> found in {name}. Skipping counts.")
+                failed_files.append(f"{name} (unexpected root tag)")
+                continue
+
+            for suite in suites:
+                suite_name = suite.get("name") or "UnknownSuite"
+                counts = (number(suite.attrib, "tests", default=math.nan), number(suite.attrib, "failures"),
+                          number(suite.attrib, "errors"), number(suite.attrib, "skipped", "disabled"))
+                for key, count in zip(totals, counts, strict=True):
+                    if not math.isfinite(count) or count < 0 or not count.is_integer():
+                        incomplete = True
+                        print(f'::warning::Invalid {key} count in suite "{suite_name}" in {name}.')
+                    else:
+                        file_totals[key] += count
+                for case in suite.findall("testcase"):
+                    try:
+                        case_time = float(case.get("time", ""))
+                    except ValueError:
+                        continue
+                    if case.get("name") and not math.isnan(case_time):
+                        test_cases.append((case_time, suite_name, case.get("name")))
+
+            if incomplete:
+                failed_files.append(f"{name} (invalid counts)")
+            for key in totals:
+                totals[key] += file_totals[key]
+
+        if not processed_files:
+            print("No test result XML files found.")
+            print("::endgroup::")
+            raise SystemExit(0)
+
+        print(f"Processed {len(processed_files)} test result XML file(s).")
+        failures, errors = totals["failures"], totals["errors"]
+        if failures or errors:
+            overall = "❌ Failed"
+        elif failed_files:
+            overall = "⚠️ Incomplete"
+        else:
+            overall = "✅ Passed"
+        lines = [
+            "## Test Results Summary",
+            "",
+            f"Processed **{len(processed_files)}** `*.results.xml` file(s) from `{base_dir.name}`.",
+            "",
+            "| Metric        | Count |",
+            "| ------------- | ----: |",
+            f"| Total Tests   | {fmt(totals['tests'])} |",
+            f"| Failures      | {f'**{fmt(failures)}** ❌' if failures > 0 else fmt(failures)} |",
+            f"| Errors        | {f'**{fmt(errors)}** ❌' if errors > 0 else fmt(errors)} |",
+            f"| Skipped       | {fmt(totals['skipped'])} |",
+            f"| **Overall** | **{overall}** |",
+            "",
+        ]
+        if test_cases:
+            slowest = sorted(test_cases, key=lambda case: case[0], reverse=True)[:10]
+            lines += [
+                f"### Top {len(slowest)} Slowest Tests",
+                "",
+                "| Rank | Time (s) | Suite Name      | Test Case Name  |",
+                "| ---- | -------- | --------------- | --------------- |",
+            ]
+            for rank, (case_time, suite_name, case_name) in enumerate(slowest, 1):
+                lines.append(f"| {rank} | {case_time:.3f} | {escape(suite_name)} | {escape(case_name)} |")
+            lines.append("")
+        else:
+            lines += ["No individual test case times found to determine slowest tests.", ""]
+        if failed_files:
+            lines.append("⚠️ **Issues processing some files:**")
+            lines += [f"- `{f}`" for f in failed_files]
+            lines.append("")
+        lines += [f"<details><summary>Processed Files ({len(processed_files)})</summary>", ""]
+        lines += [f"- `{f}`" for f in processed_files]
+        lines.append("</details>")
+
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+            summary.write("\n".join(lines) + "\n")
+        print("Test result summary added to GitHub Job Summary.")
+        print("::endgroup::")

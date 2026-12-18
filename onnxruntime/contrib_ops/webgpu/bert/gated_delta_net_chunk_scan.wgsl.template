@@ -14,6 +14,9 @@ var<workgroup> tile_w: array<f32, chunk_size * 128>;
 var<workgroup> tile_qg: array<f32, chunk_size * 128>;
 
 $MAIN {
+  if (workgroup_idx >= uniforms.batch_size * uniforms.num_heads_v) {
+    return;
+  }
   let value_head = workgroup_idx % uniforms.num_heads_v;
   let batch = workgroup_idx / uniforms.num_heads_v;
   let value_index = local_idx;

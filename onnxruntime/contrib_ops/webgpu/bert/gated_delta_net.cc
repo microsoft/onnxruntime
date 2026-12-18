@@ -62,7 +62,12 @@ GatedDeltaNet::GatedDeltaNet(const OpKernelInfo& info) : WebGpuKernel(info) {
               "beta_activation must be one of: none, sigmoid");
   sigmoid_beta_ = beta_activation == "sigmoid";
   qk_l2_norm_ = info.GetAttrOrDefault<int64_t>("qk_l2_norm", 0) != 0;
-  chunkwise_prefill_ = info.GetAttrOrDefault<int64_t>("chunk_size", 64) == kDeltaPrefillChunkSize;
+  // chunk_size 1 keeps the recurrent route. Any larger value takes the chunkwise prefill route, whose shaders always
+  // use chunks of kDeltaPrefillChunkSize.
+  const int64_t chunk_size = info.GetAttrOrDefault<int64_t>("chunk_size", 64);
+  ORT_ENFORCE(chunk_size > 0 && chunk_size <= std::numeric_limits<int>::max(),
+              "chunk_size must be positive and fit in int32, got ", chunk_size);
+  chunkwise_prefill_ = chunk_size > 1;
   scale_ = info.GetAttrOrDefault<float>("scale", 0.0f);
   const auto state_update_capacity = info.GetAttrOrDefault<int64_t>("state_update_capacity", 0);
   ORT_ENFORCE(state_update_capacity >= 0 && state_update_capacity <= 8,
@@ -280,16 +285,16 @@ Status GatedDeltaNetParamsProgram::GenerateShaderCode(ShaderHelper& shader) cons
 }
 
 Status GatedDeltaNetCopyProgram::GenerateShaderCode(ShaderHelper& shader) const {
-  const auto& src = shader.AddInput("src");
-  const auto& dst = shader.AddOutput("dst");
+  const auto& src = shader.AddInput("src", ShaderUsage::None);
+  const auto& dst = shader.AddOutput("dst", ShaderUsage::None);
   shader.MainFunctionBody() << shader.GuardAgainstOutOfBoundsWorkgroupSizes("uniforms.element_count")
                             << "  " << dst.SetByOffset("global_idx", src.GetByOffset("global_idx")) << "\n";
   return Status::OK();
 }
 
 Status GatedDeltaNetUnpackQkvProgram::GenerateShaderCode(ShaderHelper& shader) const {
-  const auto& packed_qkv = shader.AddInput("packed_qkv");
-  const auto& unpacked_qkv = shader.AddOutput("unpacked_qkv");
+  const auto& packed_qkv = shader.AddInput("packed_qkv", ShaderUsage::None);
+  const auto& unpacked_qkv = shader.AddOutput("unpacked_qkv", ShaderUsage::None);
   shader.MainFunctionBody()
       << shader.GuardAgainstOutOfBoundsWorkgroupSizes(
              "uniforms.total_tokens * (2u * uniforms.query_size + uniforms.value_size)")
@@ -326,6 +331,10 @@ Status GatedDeltaNet::ComputeInternal(onnxruntime::webgpu::ComputeContext& conte
   const auto* dt_bias = context.Input(8);
   const auto* capture_count = context.Input(9);
   const auto* state_update_active = context.Input(10);
+  ORT_RETURN_IF(context.InputCount() > 11 && (context.Input(11) != nullptr || context.Input(12) != nullptr),
+                "GatedDeltaNet: pending_state_update is not implemented on WebGPU");
+  ORT_RETURN_IF(context.InputCount() > 13 && context.Input(13) != nullptr,
+                "GatedDeltaNet: tree_parent_ids is not implemented on WebGPU");
 
   const bool needs_decay = update_rule_ == GatedDeltaNetUpdateRule::Gated ||
                            update_rule_ == GatedDeltaNetUpdateRule::GatedDelta;

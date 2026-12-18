@@ -494,8 +494,18 @@ __device__ __forceinline__ void swiglu_epilogue(void* out, void* tile_acc, void*
       gate += static_cast<float>(reinterpret_cast<TypeA*>(bias)[gate_idx]);
       linear += static_cast<float>(reinterpret_cast<TypeA*>(bias)[linear_idx]);
     }
+    if (activation_params.is_situ) {
+      const float bg = activation_params.alpha;
+      const float bu = activation_params.beta;
+      const float act_g = (bg * tanhf(gate / bg)) * (1.0f / (1.0f + expf(-gate)));
+      const float act_u = (bu > 0.0f) ? (bu * tanhf(linear / bu)) : linear;
+      reinterpret_cast<TypeA*>(out)[pair] = static_cast<TypeA>(act_g * act_u);
+      continue;
+    }
     if (isfinite(activation_params.limit)) {
-      gate = fminf(gate, activation_params.limit);
+      if (!activation_params.swiglu_limit_after_activation) {
+        gate = fminf(gate, activation_params.limit);
+      }
       linear = fminf(fmaxf(linear, -activation_params.limit), activation_params.limit);
     }
     linear += activation_params.beta;
@@ -503,7 +513,11 @@ __device__ __forceinline__ void swiglu_epilogue(void* out, void* tile_acc, void*
     // SiLU's limit is zero where exp(-alpha * gate) overflows.
     const bool silu_limit_is_zero = (activation_params.alpha > 0.0f && gate == -CUDART_INF_F) ||
                                     (activation_params.alpha < 0.0f && gate == CUDART_INF_F);
-    reinterpret_cast<TypeA*>(out)[pair] = static_cast<TypeA>((silu_limit_is_zero ? 0.0f : gate * sigmoid) * linear);
+    float activated = silu_limit_is_zero ? 0.0f : gate * sigmoid;
+    if (activation_params.swiglu_limit_after_activation) {
+      activated = fminf(activated, activation_params.limit);
+    }
+    reinterpret_cast<TypeA*>(out)[pair] = static_cast<TypeA>(activated * linear);
   }
 }
 
@@ -706,15 +720,27 @@ __global__ void moe_gemv_splitk_reduce_swiglu_kernel(
     gate += static_cast<float>(bias[gate_idx]);
     linear += static_cast<float>(bias[linear_idx]);
   }
+  if (activation_params.is_situ) {
+    const float act_g = (act_alpha * tanhf(gate / act_alpha)) * (1.0f / (1.0f + expf(-gate)));
+    const float act_u = (act_beta > 0.0f) ? (act_beta * tanhf(linear / act_beta)) : linear;
+    out[static_cast<int64_t>(row) * inter_size + col] = static_cast<TypeA>(act_g * act_u);
+    return;
+  }
   if (isfinite(act_limit)) {
-    gate = fminf(gate, act_limit);
+    if (!activation_params.swiglu_limit_after_activation) {
+      gate = fminf(gate, act_limit);
+    }
     linear = fminf(fmaxf(linear, -act_limit), act_limit);
   }
   linear += act_beta;
   const float sigmoid = 1.0f / (1.0f + expf(-act_alpha * gate));
   const bool silu_limit_is_zero = (act_alpha > 0.0f && gate == -CUDART_INF_F) ||
                                   (act_alpha < 0.0f && gate == CUDART_INF_F);
-  out[static_cast<int64_t>(row) * inter_size + col] = static_cast<TypeA>((silu_limit_is_zero ? 0.0f : gate * sigmoid) * linear);
+  float activated = silu_limit_is_zero ? 0.0f : gate * sigmoid;
+  if (activation_params.swiglu_limit_after_activation) {
+    activated = fminf(activated, act_limit);
+  }
+  out[static_cast<int64_t>(row) * inter_size + col] = static_cast<TypeA>(activated * linear);
 #endif
 }
 
@@ -1293,6 +1319,9 @@ bool launch_moe_gemv_int_symmetric(const T* act, const WeightType* weight, const
     }
   }
 #endif
+  if (reinterpret_cast<uintptr_t>(expert_first_token_offset) == 1u) {
+    expert_first_token_offset = nullptr;
+  }
   using Details = typename DetailsForTAndWeight<T, WeightType>::Details;
   using TypeA = typename DetailsForTAndWeight<T, WeightType>::TypeA;
   // Accumulate fp16 activations in fp16 by default. ORT_MOE_GEMV_FP32_ACCUM=1
@@ -1362,12 +1391,14 @@ bool launch_moe_gemv_int_symmetric_interleaved_swiglu(
             expert_first_token_offset, permuted_row_to_expert, num_experts, expanded_num_rows, inter_size * 2, k,
             group_size, activation_params.swiglu_alpha, activation_params.swiglu_beta,
             activation_params.swiglu_limit, activation_params.alpha, activation_params.beta,
-            activation_params.limit, permuted_row_to_source_row, num_rows, stream, tensor_core_min_rows)) {
+            activation_params.limit, permuted_row_to_source_row, num_rows, stream, tensor_core_min_rows,
+            activation_params.swiglu_limit_after_activation, activation_params.is_situ)) {
       return true;
     }
   }
   if constexpr (std::is_same_v<T, __nv_bfloat16> && std::is_same_v<WeightType, cutlass::uint2b_t>) {
-    if (fiv::moe_tc::TryLaunchInt2Bf16(
+    if (!activation_params.is_situ &&
+        fiv::moe_tc::TryLaunchInt2Bf16(
             /*swiglu=*/true, act, reinterpret_cast<const uint8_t*>(weight), scales, bias, out,
             expert_first_token_offset, permuted_row_to_expert, num_experts, expanded_num_rows, inter_size * 2, k,
             group_size, activation_params.swiglu_alpha, activation_params.swiglu_beta,
@@ -1378,6 +1409,9 @@ bool launch_moe_gemv_int_symmetric_interleaved_swiglu(
     }
   }
 #endif
+  if (reinterpret_cast<uintptr_t>(expert_first_token_offset) == 1u) {
+    expert_first_token_offset = nullptr;
+  }
   using Details = typename DetailsForTAndWeight<T, WeightType>::Details;
   using TypeA = typename DetailsForTAndWeight<T, WeightType>::TypeA;
   // Accumulation policy matches launch_moe_gemv_int_symmetric.

@@ -66,6 +66,10 @@ ONNX_OPERATOR_KERNEL_EX(
     kWebGpuExecutionProvider,
     (*KernelDefBuilder::Create())
         .TypeConstraint("T", WebGpuSupportedFloatTypes())
+        .TypeConstraint("TRotary", WebGpuSupportedFloatTypes())
+        .TypeConstraint("TNorm", WebGpuSupportedFloatTypes())
+        .TypeConstraint("TQuery", WebGpuSupportedFloatTypes())
+        .TypeConstraint("TValue", WebGpuSupportedFloatTypes())
         .TypeConstraint("TCache", WebGpuSupportedFloatTypes())
         .TypeConstraint("M", DataTypeImpl::GetTensorType<int32_t>())
         .MayInplace(3, 1)
@@ -567,6 +571,8 @@ Status DynamicSparseAttention::ComputeInternal(onnxruntime::webgpu::ComputeConte
   ORT_RETURN_IF_NOT((context.InputCount() <= 18 || context.Input<Tensor>(18) == nullptr) &&
                         (context.InputCount() <= 19 || context.Input<Tensor>(19) == nullptr),
                     "DynamicSparseAttention: INT8 cache scales are only supported by CUDA.");
+  ORT_RETURN_IF(context.InputCount() > 20 && context.Input<Tensor>(20) != nullptr,
+                "DynamicSparseAttention: output_gate is only supported by CUDA.");
   const Tensor* auxiliary_key = context.Input<Tensor>(5);
   const Tensor* auxiliary_value = context.Input<Tensor>(6);
   const Tensor* selected_indices = context.Input<Tensor>(7);
@@ -579,6 +585,13 @@ Status DynamicSparseAttention::ComputeInternal(onnxruntime::webgpu::ComputeConte
   const Tensor* q_norm_weight = context.Input<Tensor>(14);
   const Tensor* k_norm_weight = context.Input<Tensor>(15);
   const Tensor* head_sink = context.Input<Tensor>(16);
+
+  const Tensor* floating_inputs[] = {
+      key, value, auxiliary_key, auxiliary_value, cos_cache, sin_cache, q_norm_weight, k_norm_weight, head_sink};
+  for (const Tensor* input : floating_inputs) {
+    ORT_RETURN_IF_NOT(input == nullptr || input->GetElementType() == query->GetElementType(),
+                      "DynamicSparseAttention: WebGPU floating-point input types must match the query.");
+  }
 
   DynamicSparseAttentionParameters parameters;
   ORT_RETURN_IF_ERROR(dynamic_sparse_attention_helper::CheckInputs(

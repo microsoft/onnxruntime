@@ -51,6 +51,15 @@
 
 namespace onnxruntime::moe_offload {
 
+inline constexpr size_t kMaxParallelMoeDevices = 8;
+inline constexpr size_t kMaxPeerMoeDevices = kMaxParallelMoeDevices - 1;  // 1 primary + up to 7 peer GPUs
+
+inline constexpr int32_t kPeerSlotBits = 20;
+inline constexpr int32_t kPeerSlotMask = (1 << kPeerSlotBits) - 1;
+inline constexpr int32_t PackPeerDeviceSlot(int32_t peer_idx, int32_t peer_slot) noexcept {
+  return (peer_idx << kPeerSlotBits) | (peer_slot & kPeerSlotMask);
+}
+
 enum class OffloadMode : uint8_t {
   kDisabled = 0,
   kAuto = 1,
@@ -76,6 +85,7 @@ struct BudgetSpec {
 struct NodeOverrideSpec {
   std::string graph_scope{"main"};
   std::string node_name;
+  std::string op_type;  // Optional operator-type filter (empty = match any operator type)
   std::optional<uint64_t> device_expert_bytes;
   std::optional<int32_t> max_resident_slots;
 };
@@ -88,6 +98,7 @@ struct MoeExternalInitializerInfo {
 
 struct MoeOffloadSessionPolicy {
   OffloadMode mode{OffloadMode::kDisabled};
+  bool mode_inferred_from_moe_packed_only{false};
   CpuExecutionMode cpu_execution{CpuExecutionMode::kAuto};
   PlacementPolicy placement{PlacementPolicy::kAdaptive};
 
@@ -95,12 +106,23 @@ struct MoeOffloadSessionPolicy {
   BudgetSpec host_expert_bytes{true, 0};
   uint64_t device_working_bytes{256ULL << 20};  // Default 256 MiB transient GPU workspace cap
   bool device_working_bytes_explicit{false};
-  uint64_t host_working_bytes{64ULL << 20};  // Default 64 MiB transient host workspace cap
-  uint64_t pinned_bytes{64ULL << 20};        // Default 64 MiB unique pinned/registered host cap
-  bool pinned_bytes_explicit{false};         // True when session.moe.offload.pinned_bytes was explicitly set
-  uint64_t reserve_device_bytes{0};          // External KV/state/capture/child-session reserve
-  std::string budget_group{};                // Optional cross-session budget group name (empty = per-session)
-  uint64_t gpu_device_mem_limit{0};          // Per-session cap on CUDA device allocations, in bytes (0 = no limit)
+  uint64_t host_working_bytes{64ULL << 20};   // Default 64 MiB transient host workspace cap
+  uint64_t pinned_bytes{64ULL << 20};         // Default 64 MiB unique pinned/registered host cap
+  bool pinned_bytes_explicit{false};          // True when session.moe.offload.pinned_bytes was explicitly set
+  uint64_t reserve_device_bytes{0};           // External KV/state/capture/child-session reserve
+  bool reserve_device_bytes_explicit{false};  // True when session.moe.offload.reserve_device_bytes was explicitly set
+  uint64_t elastic_reclaim_bytes{0};          // Optional VMM elastic expert tail budget reclaimable as KV grows
+  bool peer_devices_auto{false};              // True when peer_device_ids == "auto" (discovers up to 7 peer GPUs)
+  std::vector<int32_t> peer_device_ids;       // Explicit distinct peer GPU ordinals (up to kMaxPeerMoeDevices = 7)
+  BudgetSpec peer_device_expert_bytes{true, 0};
+  uint64_t peer_reserve_device_bytes{256ULL << 20};
+  bool peer_reserve_device_bytes_explicit{false};
+
+  bool HasPeerDevicesConfigured() const noexcept {
+    return peer_devices_auto || !peer_device_ids.empty();
+  }
+  std::string budget_group{};        // Optional cross-session budget group name (empty = per-session)
+  uint64_t gpu_device_mem_limit{0};  // Per-session cap on CUDA device allocations, in bytes (0 = no limit)
 
   bool allow_file_backing{true};
   bool popularity_file_explicit{false};
@@ -194,6 +216,38 @@ struct MoeOffloadSessionPolicy {
     return true;
   }
 
+  static bool TryParsePeerDeviceList(std::string_view raw, bool& out_auto, std::vector<int32_t>& out_ids) {
+    out_auto = false;
+    out_ids.clear();
+    const std::string v = ToLowerAscii(TrimAscii(raw));
+    if (v.empty() || v == "disabled" || v == "off" || v == "none" || v == "-1") {
+      return true;
+    }
+    if (v == "auto") {
+      out_auto = true;
+      return true;
+    }
+    size_t pos = 0;
+    while (pos < v.size()) {
+      const size_t comma = v.find(',', pos);
+      const std::string_view tok = TrimAscii(std::string_view(v).substr(pos, comma - pos));
+      if (tok.empty()) return false;
+      int32_t parsed = -1;
+      if (!TryParseInt32(tok, parsed) || parsed < 0) return false;
+      if (std::find(out_ids.begin(), out_ids.end(), parsed) != out_ids.end()) {
+        return false;  // duplicate peer GPU ordinal
+      }
+      out_ids.push_back(parsed);
+      if (out_ids.size() > kMaxPeerMoeDevices) {
+        return false;  // exceeds max 7 peer GPUs (8 GPUs total including primary)
+      }
+      if (comma == std::string_view::npos) break;
+      pos = comma + 1;
+      if (pos == v.size()) return false;
+    }
+    return true;
+  }
+
   static bool TryParseNodeOverrides(std::string_view raw, std::vector<NodeOverrideSpec>& out_overrides) {
     out_overrides.clear();
     std::string_view trimmed = TrimAscii(raw);
@@ -272,6 +326,8 @@ struct MoeOffloadSessionPolicy {
     }
 
     const auto& kv_map = config_options.GetConfigOptionsMap();
+    bool mode_explicit = false;
+    bool has_device_expert_bytes = false;
     for (const auto& [key, val] : kv_map) {
       if (key.rfind("moe.cpu_offload.", 0) == 0) {
         return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
@@ -282,6 +338,7 @@ struct MoeOffloadSessionPolicy {
         continue;
       }
       if (key == kOrtSessionOptionsMoeOffloadMode) {
+        mode_explicit = true;
         const std::string v = ToLowerAscii(val);
         if (v == "disabled" || v == "0" || v == "off") {
           out.mode = OffloadMode::kDisabled;
@@ -318,12 +375,23 @@ struct MoeOffloadSessionPolicy {
                                  "Invalid ", kOrtSessionOptionsMoeOffloadPlacement, " value '", val,
                                  "'; expected 'static' or 'adaptive' (prototype 'basic'/'layered' are not supported).");
         }
-      } else if (key == kOrtSessionOptionsMoeOffloadDeviceExpertBytes) {
-        if (!TryParseBudgetSpec(val, out.device_expert_bytes)) {
+      } else if (key == kOrtSessionOptionsMoeOffloadDeviceExpertBytes ||
+                 key == "session.moe.offload.gpu_budget_bytes") {
+        BudgetSpec parsed_budget{};
+        if (!TryParseBudgetSpec(val, parsed_budget)) {
           return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
-                                 "Invalid ", kOrtSessionOptionsMoeOffloadDeviceExpertBytes, " value '", val,
+                                 "Invalid ", key, " value '", val,
                                  "'; expected 'auto' or non-negative integer bytes.");
         }
+        if (has_device_expert_bytes &&
+            (out.device_expert_bytes.is_auto != parsed_budget.is_auto ||
+             out.device_expert_bytes.bytes != parsed_budget.bytes)) {
+          return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                                 "Conflicting values for ", kOrtSessionOptionsMoeOffloadDeviceExpertBytes,
+                                 " and session.moe.offload.gpu_budget_bytes.");
+        }
+        has_device_expert_bytes = true;
+        out.device_expert_bytes = parsed_budget;
       } else if (key == kOrtSessionOptionsMoeOffloadHostExpertBytes) {
         if (!TryParseBudgetSpec(val, out.host_expert_bytes)) {
           return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
@@ -357,10 +425,42 @@ struct MoeOffloadSessionPolicy {
       } else if (key == kOrtSessionOptionsMoeOffloadReserveDeviceBytes) {
         if (ToLowerAscii(val) == "auto") {
           out.reserve_device_bytes = 0;
+          out.reserve_device_bytes_explicit = false;
         } else if (!TryParseUint64(val, out.reserve_device_bytes)) {
           return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
                                  "Invalid ", kOrtSessionOptionsMoeOffloadReserveDeviceBytes, " value '", val,
                                  "'; expected 'auto' or non-negative integer bytes.");
+        } else {
+          out.reserve_device_bytes_explicit = true;
+        }
+      } else if (key == "session.moe.offload.elastic_reclaim_bytes") {
+        if (!TryParseUint64(val, out.elastic_reclaim_bytes)) {
+          return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                                 "Invalid ", key, " value '", val,
+                                 "'; expected non-negative integer bytes.");
+        }
+      } else if (key == kOrtSessionOptionsMoeOffloadPeerDeviceIds) {
+        if (!TryParsePeerDeviceList(val, out.peer_devices_auto, out.peer_device_ids)) {
+          return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                                 "Invalid ", key, " value '", val,
+                                 "'; expected 'auto', 'disabled', '-1', or 1..7 distinct non-negative GPU ordinals (e.g. '1,2,3').");
+        }
+      } else if (key == kOrtSessionOptionsMoeOffloadPeerDeviceExpertBytes) {
+        if (!TryParseBudgetSpec(TrimAscii(val), out.peer_device_expert_bytes)) {
+          return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                                 "Invalid ", key, " value '", val,
+                                 "'; expected 'auto' or non-negative integer bytes.");
+        }
+      } else if (key == kOrtSessionOptionsMoeOffloadPeerReserveDeviceBytes) {
+        if (ToLowerAscii(TrimAscii(val)) == "auto") {
+          out.peer_reserve_device_bytes = 256ULL << 20;
+          out.peer_reserve_device_bytes_explicit = false;
+        } else if (!TryParseUint64(TrimAscii(val), out.peer_reserve_device_bytes)) {
+          return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                                 "Invalid ", key, " value '", val,
+                                 "'; expected 'auto' or non-negative integer bytes.");
+        } else {
+          out.peer_reserve_device_bytes_explicit = true;
         }
       } else if (key == kOrtSessionOptionsMoeOffloadBudgetGroup) {
         out.budget_group = std::string(TrimAscii(val));
@@ -459,6 +559,24 @@ struct MoeOffloadSessionPolicy {
                              "Invalid ", kOrtSessionOptionsMoeOffloadTailSubstitutionMinRank,
                              " value '", min_rank, "'; expected a non-negative integer less than k when enabled.");
     }
+    const auto gpu_exp_raw = config_or_env("ep.cuda.moe_packed_gpu_experts", "ORT_MOE_PACKED_GPU_EXPERTS", "");
+    if (!gpu_exp_raw.empty()) {
+      int32_t gpu_exp_val = -1;
+      if (!TryParseInt32(TrimAscii(gpu_exp_raw), gpu_exp_val) || gpu_exp_val < 0) {
+        return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                               "Invalid ep.cuda.moe_packed_gpu_experts / ORT_MOE_PACKED_GPU_EXPERTS value '",
+                               gpu_exp_raw, "'; expected a non-negative 32-bit integer.");
+      }
+      if (!mode_explicit && out.mode == OffloadMode::kDisabled) {
+        out.mode = OffloadMode::kAuto;
+        out.mode_inferred_from_moe_packed_only = true;
+      }
+      NodeOverrideSpec wildcard{};
+      wildcard.node_name = "*";
+      wildcard.op_type = "MoEPacked";
+      wildcard.max_resident_slots = gpu_exp_val;
+      out.node_overrides.insert(out.node_overrides.begin(), std::move(wildcard));
+    }
 
     const auto min_w_raw = config_or_env(kOrtSessionOptionsMoeOffloadMinExpertWeight,
                                          "ORT_QMOE_MIN_EXPERT_WEIGHT", "0");
@@ -476,6 +594,27 @@ struct MoeOffloadSessionPolicy {
                              " value '", cold_only, "'; expected '0' or '1'.");
     }
     out.skip_tail_cold_only = (cold_only == "1");
+
+    if (kv_map.find(kOrtSessionOptionsMoeOffloadPeerDeviceIds) == kv_map.end()) {
+      const std::string peer_env = config_or_env(kOrtSessionOptionsMoeOffloadPeerDeviceIds,
+                                                 "ORT_MOE_OFFLOAD_PEER_DEVICES", "");
+      if (!peer_env.empty()) {
+        if (!TryParsePeerDeviceList(peer_env, out.peer_devices_auto, out.peer_device_ids)) {
+          return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                                 "Invalid ORT_MOE_OFFLOAD_PEER_DEVICES value '", peer_env,
+                                 "'; expected 'auto', 'disabled', '-1', or 1..7 distinct non-negative GPU ordinals.");
+        }
+      }
+    }
+    if (kv_map.find(kOrtSessionOptionsMoeOffloadPeerDeviceExpertBytes) == kv_map.end()) {
+      const auto peer_bytes_env = config_or_env(kOrtSessionOptionsMoeOffloadPeerDeviceExpertBytes,
+                                                "ORT_MOE_OFFLOAD_PEER_EXPERT_BYTES", "");
+      if (!peer_bytes_env.empty() && !TryParseBudgetSpec(TrimAscii(peer_bytes_env), out.peer_device_expert_bytes)) {
+        return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                               "Invalid ORT_MOE_OFFLOAD_PEER_EXPERT_BYTES value '", peer_bytes_env,
+                               "'; expected 'auto' or non-negative integer bytes.");
+      }
+    }
 
     if (out.source_root.empty() && !base_dir.empty()) {
       out.source_root = base_dir;
@@ -750,8 +889,11 @@ struct MoeBackendCapabilities {
 
 struct MoeNodeExecutionPlan {
   int32_t layer_index{0};
+  int32_t shared_weight_primary_layer{-1};
+  bool part_of_shared_weight_group{false};
   int32_t num_experts{0};
   int32_t resident_slots{0};
+  int32_t core_resident_slots{0};
   int32_t spare_slots{0};
   int32_t dummy_slots{0};
   int32_t host_cache_slots{0};
@@ -764,6 +906,26 @@ struct MoeNodeExecutionPlan {
   uint64_t admitted_host_expert_bytes{0};
   std::vector<int32_t> initial_resident_experts;
   std::vector<int32_t> ranked_experts;
+
+  struct PeerDevicePlan {
+    int32_t device_id{-1};
+    int32_t resident_slots{0};
+    int32_t spare_slots{0};
+    uint64_t admitted_gpu_expert_bytes{0};
+    std::vector<int32_t> initial_resident_experts;
+  };
+  std::vector<PeerDevicePlan> peers;  // Up to kMaxPeerMoeDevices (7 peer GPUs = 8 GPUs total)
+
+  int32_t TotalPeerResidentSlots() const noexcept {
+    int32_t sum = 0;
+    for (const auto& p : peers) sum += p.resident_slots;
+    return sum;
+  }
+  uint64_t TotalAdmittedPeerBytes() const noexcept {
+    uint64_t sum = 0;
+    for (const auto& p : peers) sum += p.admitted_gpu_expert_bytes;
+    return sum;
+  }
 };
 
 // Whether an offload-aware MoE/QMoE kernel backend exists. Expert initializers are only relocated to host memory
@@ -777,6 +939,37 @@ class IMoeOffloadNode {
   virtual const MoeBackendCapabilities& GetBackendCapabilities() const noexcept = 0;
   virtual common::Status InitializeAdmittedPlan(const MoeOffloadSessionPolicy& policy,
                                                 const MoeNodeExecutionPlan& plan) = 0;
+  virtual bool HasElasticSlab() const noexcept { return false; }
+  virtual common::Status TryEvictElasticBytes(size_t target_bytes_to_free, size_t& out_freed) noexcept {
+    out_freed = EvictElasticBytes(target_bytes_to_free);
+    return common::Status::OK();
+  }
+  virtual common::Status TryRestoreElasticBytes(size_t& out_restored) noexcept {
+    out_restored = RestoreElasticBytes();
+    return common::Status::OK();
+  }
+  virtual int NumPeerDevices() const noexcept { return 0; }
+  virtual bool HasPeerDecode() const noexcept { return NumPeerDevices() > 0; }
+  virtual int PeerDeviceId(int peer_idx = 0) const noexcept {
+    (void)peer_idx;
+    return -1;
+  }
+  // peer_idx is node-local (see PeerDeviceId). cancel_flag is a mapped host word; when it becomes non-zero, a peer
+  // wait kernel still waiting for the primary's doorbell exits without doing work or advancing its sequence.
+  virtual common::Status RecordPeerDecodeStep(int peer_idx, void* peer_stream, int num_rows,
+                                              const volatile int32_t* cancel_flag) {
+    (void)peer_idx;
+    (void)peer_stream;
+    (void)num_rows;
+    (void)cancel_flag;
+    return common::Status::OK();
+  }
+  virtual size_t EvictElasticBytes(size_t target_bytes_to_free) noexcept {
+    (void)target_bytes_to_free;
+    return 0;
+  }
+  virtual size_t RestoreElasticBytes() noexcept { return 0; }
+  virtual size_t CurrentElasticEvictedBytes() const noexcept { return 0; }
 };
 
 }  // namespace onnxruntime::moe_offload

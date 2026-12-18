@@ -18,10 +18,10 @@ namespace {
 CostCheckResult PostLayoutTransformCostCheck(const api::GraphRef& graph, const api::NodeRef& node,
                                              const std::vector<int64_t>& perm,
                                              const std::unordered_set<std::string>& outputs_leading_to_transpose) {
-  // we aggressively push the layout transpose nodes.
-  // Exception: pushing through a Concat can result in Transpose nodes being added to multiple other inputs which
-  // can potentially be worse for performance. Use the cost check in that case.
-  if (node.OpType() != "Concat" &&
+  // Use the default cost check for Concat and WebGPU Resize. Pushing a transpose through an upsampling
+  // Resize can move it onto a larger tensor if it cannot cancel with a downstream transpose.
+  const bool webgpu_resize = node.GetExecutionProviderType() == kWebGpuExecutionProvider && node.IsOp("Resize");
+  if (node.OpType() != "Concat" && !webgpu_resize &&
       (perm == ChannelFirstToLastPerm(perm.size()) || perm == ChannelLastToFirstPerm(perm.size()))) {
     return CostCheckResult::kPushTranspose;
   }

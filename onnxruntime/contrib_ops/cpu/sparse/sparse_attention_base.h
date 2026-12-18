@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <limits>
+
 #include "contrib_ops/cpu/bert/attention_helper.h"
 #include "contrib_ops/cpu/bert/attention_common.h"
 #include "contrib_ops/cpu/bert/attention_parameters.h"
@@ -21,10 +23,15 @@ class SparseAttentionBase {
   SparseAttentionBase(const OpKernelInfo& info) {
     int64_t num_heads = 0;
     ORT_ENFORCE(info.GetAttr("num_heads", &num_heads).IsOK() && num_heads > 0);
+    ORT_ENFORCE(num_heads <= std::numeric_limits<int>::max(), "num_heads must fit in int32");
     num_heads_ = static_cast<int>(num_heads);
 
     int64_t kv_num_heads = 0;
     ORT_ENFORCE(info.GetAttr("kv_num_heads", &kv_num_heads).IsOK() && kv_num_heads > 0);
+    ORT_ENFORCE(kv_num_heads <= num_heads && num_heads % kv_num_heads == 0,
+                "num_heads must be divisible by kv_num_heads");
+    ORT_ENFORCE(num_heads + 2 * kv_num_heads <= std::numeric_limits<int>::max(),
+                "num_heads + 2 * kv_num_heads must fit in int32");
     kv_num_heads_ = static_cast<int>(kv_num_heads);
 
     scale_ = info.GetAttrOrDefault<float>("scale", 0.0f);
@@ -34,6 +41,9 @@ class SparseAttentionBase {
 
     int64_t sparse_block_size = 0;
     ORT_ENFORCE(info.GetAttr("sparse_block_size", &sparse_block_size).IsOK());
+    ORT_ENFORCE(sparse_block_size == 16 || sparse_block_size == 32 ||
+                    sparse_block_size == 64 || sparse_block_size == 128,
+                "sparse_block_size must be 16, 32, 64, or 128");
     sparse_block_size_ = static_cast<int>(sparse_block_size);
 
     SetupMlasBackendKernelSelectorFromConfigOptions(mlas_backend_kernel_selector_config_, info.GetConfigOptions());
@@ -164,7 +174,7 @@ class SparseAttentionBase {
     unit_cost.compute_cycles =
         static_cast<double>(SafeInt<ptrdiff_t>(2) * sequence_length * head_size * total_sequence_length);
     unit_cost.bytes_loaded =
-        static_cast<double>((sequence_length + total_sequence_length) * head_size * sizeof(T));
+        static_cast<double>(SafeInt<ptrdiff_t>(sequence_length + total_sequence_length) * head_size * sizeof(T));
     unit_cost.bytes_stored = static_cast<double>(probs_matrix_bytes);
 
     unit_cost.bytes_loaded += static_cast<double>(probs_matrix_bytes);
@@ -183,7 +193,8 @@ class SparseAttentionBase {
     std::vector<bool> layout_has_sparse(parameters.num_sparse_layout);
     for (int layout_index = 0; layout_index < parameters.num_sparse_layout; layout_index++) {
       int nonzero_elements = block_row_indices[(layout_index + 1) * parameters.stride_row_indices - 1];
-      int dense_nonzero = (parameters.stride_row_indices * (parameters.stride_row_indices - 1)) / 2;
+      int64_t dense_nonzero =
+          (static_cast<int64_t>(parameters.stride_row_indices) * (parameters.stride_row_indices - 1)) / 2;
       layout_has_sparse[layout_index] = nonzero_elements < dense_nonzero;
       DUMP_CPU_STRING("layout_has_sparse[", layout_index, "]=", layout_has_sparse[layout_index]);
     }
@@ -307,7 +318,8 @@ class SparseAttentionBase {
 
               // Expand attention mask for current row of q_id
               if (has_sparse) {
-                int block_aligned_length = q_abs_position / parameters.sparse_block_size * parameters.sparse_block_size + parameters.sparse_block_size;
+                const int block_aligned_length =
+                    (q_abs_position / parameters.sparse_block_size + 1) * parameters.sparse_block_size;
                 DUMP_CPU_STRING("block_aligned_length=", block_aligned_length);
 
                 std::fill_n(mask.begin(), block_aligned_length, 0);
@@ -438,7 +450,7 @@ class SparseAttentionBase {
             DUMP_CPU_TENSOR("present_value", v, total_seq_len, head_size);
 
             T* output_current = output + (batch_index * sequence_length * num_heads_ + head_index) * head_size;
-            ptrdiff_t attention_probs_offset = SafeInt<ptrdiff_t>(sequence_length) * total_seq_len * i;
+            ptrdiff_t attention_probs_offset = SafeInt<ptrdiff_t>(sequence_length) * total_sequence_length * i;
 
             DUMP_CPU_TENSOR("attention_probs", attention_probs + attention_probs_offset, sequence_length, total_seq_len);
 
