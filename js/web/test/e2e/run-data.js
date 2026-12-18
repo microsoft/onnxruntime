@@ -11,7 +11,7 @@ const NODEJS_TEST_CASES = [
   './node-test-wasm-path-override-prefix.js',
 ];
 
-// [test_for_same_origin, test_for_cross_origin, main_js, ort_main_js, [test_args]]
+// [test_for_same_origin, test_for_cross_origin, main_js, ort_main_js, [test_args], require_shared_array_buffer?]
 const BROWSER_TEST_CASES = [
   // IIFE
   [true, true, './browser-test-webgl.js', 'ort.all.min.js'], // webgl
@@ -169,6 +169,7 @@ const BROWSER_TEST_CASES = [
     './browser-test-webgpu-jspi-errors.js',
     'ort.webgpu.min.js',
     ['jspi_case=init_timeout_during_import', 'num_threads=2'],
+    true,
   ],
   [
     true,
@@ -176,6 +177,7 @@ const BROWSER_TEST_CASES = [
     './browser-test-webgpu-jspi-errors.js',
     'ort.webgpu.min.js',
     ['jspi_case=non_retryable_500_no_fallback', 'num_threads=2'],
+    true,
   ],
   [
     true,

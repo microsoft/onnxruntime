@@ -208,17 +208,49 @@ it('Browser E2E testing - WebGPU JSPI error handling, overrides, and deprecation
       assert(depWarnings.length === 1);
     } else if (mode === 'plain_cpu_override_blob_external_data') {
       // Overriding both mjs and wasm with the plain CPU build (which lacks both asyncInit and the JSPI async Blob
-      // loader) must NOT set jspiEnabled = true; Blob external data must be materialized via loadFile() and succeed.
+      // loader) must NOT set jspiEnabled = true — even if an unrelated JSPI Wasm module is instantiated concurrently
+      // while ORT is initializing; Blob external data must be materialized via loadFile() and succeed.
       const base = `http://localhost:${__ort_arg_port || '9876'}/`;
       ort.env.wasm.wasmPaths = {
         mjs: new URL('./test-wasm-path-override/ort-wasm-simd-threaded.mjs', base).href,
         wasm: new URL('./test-wasm-path-override/ort-wasm-simd-threaded.wasm', base).href,
       };
       const blob = await (await fetch('./model_with_orig_ext_data.bin')).blob();
-      const session = await ort.InferenceSession.create('./model_with_orig_ext_data.onnx', {
-        executionProviders: ['wasm'],
-        externalData: [{ data: blob, path: 'model_with_orig_ext_data.bin' }],
-      });
+      // Minimal valid Wasm module importing `env.f : () -> ()` and `env.m : memory 1` (instantiated with a
+      // WebAssembly.Suspending import and its own WebAssembly.Memory to simulate an unrelated JSPI library running
+      // concurrently during ORT's plain-CPU initialization).
+      const unrelatedJspiWasm = new Uint8Array([
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60, 0x00, 0x00, 0x02, 0x12, 0x02, 0x03,
+        0x65, 0x6e, 0x76, 0x01, 0x66, 0x00, 0x00, 0x03, 0x65, 0x6e, 0x76, 0x01, 0x6d, 0x02, 0x00, 0x01,
+      ]);
+      const unrelatedImports = {
+        env: {
+          f: typeof WebAssembly.Suspending === 'function' ? new WebAssembly.Suspending(async () => {}) : () => {},
+          m: new WebAssembly.Memory({ initial: 1 }),
+        },
+      };
+      // Trigger the unrelated JSPI instantiation when ORT fetches its custom `.wasm` binary so it is guaranteed to run
+      // while the scoped WebAssembly.instantiate* wrappers are installed.
+      const originalFetch = window.fetch;
+      let unrelatedPromise;
+      window.fetch = (input, init) => {
+        const url = typeof input === 'string' ? input : input && input.url ? input.url : '';
+        if (!unrelatedPromise && url.includes('ort-wasm-simd-threaded.wasm')) {
+          unrelatedPromise = WebAssembly.instantiate(unrelatedJspiWasm, unrelatedImports);
+        }
+        return originalFetch.call(window, input, init);
+      };
+      let session;
+      try {
+        session = await ort.InferenceSession.create('./model_with_orig_ext_data.onnx', {
+          executionProviders: ['wasm'],
+          externalData: [{ data: blob, path: 'model_with_orig_ext_data.bin' }],
+        });
+        assert(!!unrelatedPromise);
+        await unrelatedPromise;
+      } finally {
+        window.fetch = originalFetch;
+      }
       const fetches = await session.run({ X: new ort.Tensor('float32', [1, 1], [1, 2]) });
       const Y = fetches.Y;
       assert(Y instanceof ort.Tensor);

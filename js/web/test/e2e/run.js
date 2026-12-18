@@ -195,13 +195,24 @@ async function testAllNodejsCases() {
 }
 
 async function testAllBrowserCases({ hostInKarma }) {
-  for (const [testForSameOrigin, testForCrossOrigin, main, ortMain, args] of BROWSER_TEST_CASES) {
+  for (const [
+    testForSameOrigin,
+    testForCrossOrigin,
+    main,
+    ortMain,
+    args,
+    requireSharedArrayBuffer = false,
+  ] of BROWSER_TEST_CASES) {
     if (hostInKarma && testForSameOrigin) {
-      await runKarma({ hostInKarma, main, ortMain, args });
+      if (!requireSharedArrayBuffer) {
+        await runKarma({ hostInKarma, main, ortMain, args });
+      }
       await runKarma({ hostInKarma, main, ortMain, args, enableSharedArrayBuffer: true });
     }
     if (!hostInKarma && testForCrossOrigin) {
-      await runKarma({ hostInKarma, main, ortMain, args });
+      if (!requireSharedArrayBuffer) {
+        await runKarma({ hostInKarma, main, ortMain, args });
+      }
       await runKarma({ hostInKarma, main, ortMain, args, enableSharedArrayBuffer: true });
     }
   }

@@ -562,57 +562,106 @@ export const initializeWebAssembly = async (
         };
 
         // When JSPI is selected with custom mjs/wasm/wasmBinary overrides, wrap `WebAssembly.instantiate` /
-        // `WebAssembly.instantiateStreaming` during this initialization to detect whether the loaded module includes
-        // the JSPI Blob-streaming import (`__asyncjs__OrtLoadWebAssemblyExternalDataAsync`, which Emscripten wraps in a
-        // non-callable `WebAssembly.Suspending` object and may place under a minified import namespace) when the
-        // explicit `module.hasJspiBlobExternalData` flag is absent on older/custom loaders.
+        // `WebAssembly.instantiateStreaming` during this initialization to detect whether the loaded ORT module
+        // includes the JSPI Blob-streaming import (`__asyncjs__OrtLoadWebAssemblyExternalDataAsync`, which Emscripten
+        // wraps in a non-callable `WebAssembly.Suspending` object and may place under a minified import namespace)
+        // when the explicit `module.hasJspiBlobExternalData` flag is absent on older/custom loaders.
+        //
+        // Scope each observed `imports` object to the ORT module being initialized by matching its `WebAssembly.Memory`
+        // buffer (`module.HEAPU8.buffer`) — using `WebAssembly.Memory` objects directly so even non-shared memory
+        // growth (which replaces `.buffer`) still matches the final `module.HEAPU8.buffer` — so concurrent unrelated
+        // Wasm instantiations cannot pollute the check.
         const needPositiveBlobCapabilityCheck =
           activeUseJspi && (!!mjsPathOverride || !!wasmPathOverride || !!wasmBinaryOverride);
-        hasNativeBlobStreamingImport = false;
-        if (needPositiveBlobCapabilityCheck && typeof WebAssembly !== 'undefined') {
-          const originalInstantiate = WebAssembly.instantiate;
-          const originalInstantiateStreaming = WebAssembly.instantiateStreaming;
+        const observedBlobStreamingMemories = new Set<WebAssembly.Memory>();
+        const hasBlobStreamingImport = (imports?: WebAssembly.Imports): boolean => {
+          if (!imports || typeof imports !== 'object') {
+            return false;
+          }
           const suspendingProp = 'Suspending';
           const suspendingCtor = (WebAssembly as unknown as Record<string, unknown>)[suspendingProp] as
             | (new (...a: unknown[]) => unknown)
             | undefined;
           const isSuspendingOrFunc = (val: unknown): boolean =>
             typeof val === 'function' || (typeof suspendingCtor === 'function' && val instanceof suspendingCtor);
-          const recordImports = (imports?: WebAssembly.Imports) => {
-            if (!imports || typeof imports !== 'object') {
-              return;
+          // Search all import namespaces because optimized Emscripten builds may minify `env` (e.g. to `a`).
+          for (const ns of Object.values(imports)) {
+            if (!ns || typeof ns !== 'object') {
+              continue;
             }
-            // Search all import namespaces because optimized Emscripten builds may minify `env` (e.g. to `a`).
-            for (const ns of Object.values(imports)) {
-              if (!ns || typeof ns !== 'object') {
-                continue;
-              }
-              const nsRecord = ns as Record<string, unknown>;
-              if (isSuspendingOrFunc(nsRecord[blobLoaderImportName])) {
-                hasNativeBlobStreamingImport = true;
-                return;
-              }
-              // Fallback for heavily minified import names: JSPI builds wrap suspending imports in
-              // `WebAssembly.Suspending`, whereas Asyncify and plain CPU builds do not.
-              if (
-                typeof suspendingCtor === 'function' &&
-                Object.values(nsRecord).some((v) => v instanceof suspendingCtor)
-              ) {
-                hasNativeBlobStreamingImport = true;
-                return;
+            const nsRecord = ns as Record<string, unknown>;
+            if (isSuspendingOrFunc(nsRecord[blobLoaderImportName])) {
+              return true;
+            }
+            // Fallback for heavily minified import names: JSPI builds wrap suspending imports in
+            // `WebAssembly.Suspending`, whereas Asyncify and plain CPU builds do not.
+            if (
+              typeof suspendingCtor === 'function' &&
+              Object.values(nsRecord).some((v) => v instanceof suspendingCtor)
+            ) {
+              return true;
+            }
+          }
+          return false;
+        };
+        const getImportedMemories = (imports?: WebAssembly.Imports): WebAssembly.Memory[] => {
+          const memories: WebAssembly.Memory[] = [];
+          if (!imports || typeof imports !== 'object' || typeof WebAssembly === 'undefined') {
+            return memories;
+          }
+          for (const ns of Object.values(imports)) {
+            if (!ns || typeof ns !== 'object') {
+              continue;
+            }
+            for (const val of Object.values(ns as Record<string, unknown>)) {
+              if (val instanceof WebAssembly.Memory) {
+                memories.push(val);
               }
             }
+          }
+          return memories;
+        };
+        hasNativeBlobStreamingImport = false;
+        if (needPositiveBlobCapabilityCheck && typeof WebAssembly !== 'undefined') {
+          const originalInstantiate = WebAssembly.instantiate;
+          const originalInstantiateStreaming = WebAssembly.instantiateStreaming;
+          const recordInstantiation = (result: unknown, imports?: WebAssembly.Imports) => {
+            if (!hasBlobStreamingImport(imports)) {
+              return result;
+            }
+            for (const mem of getImportedMemories(imports)) {
+              observedBlobStreamingMemories.add(mem);
+            }
+            if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
+              return (result as Promise<unknown>).then((resolved) => {
+                const inst =
+                  resolved && typeof resolved === 'object' && 'instance' in resolved
+                    ? (resolved as WebAssembly.WebAssemblyInstantiatedSource).instance
+                    : resolved;
+                if (inst instanceof WebAssembly.Instance) {
+                  for (const exp of Object.values(inst.exports)) {
+                    if (exp instanceof WebAssembly.Memory) {
+                      observedBlobStreamingMemories.add(exp);
+                    }
+                  }
+                }
+                return resolved;
+              });
+            }
+            return result;
           };
-          const wrappedInstantiate = ((...args: unknown[]) => {
-            recordImports(args[1] as WebAssembly.Imports | undefined);
-            return (originalInstantiate as (...a: unknown[]) => unknown).apply(WebAssembly, args);
-          }) as typeof WebAssembly.instantiate;
+          const wrappedInstantiate = ((...args: unknown[]) =>
+            recordInstantiation(
+              (originalInstantiate as (...a: unknown[]) => unknown).apply(WebAssembly, args),
+              args[1] as WebAssembly.Imports | undefined,
+            )) as typeof WebAssembly.instantiate;
           const wrappedInstantiateStreaming =
             typeof originalInstantiateStreaming === 'function'
-              ? (((...args: unknown[]) => {
-                  recordImports(args[1] as WebAssembly.Imports | undefined);
-                  return (originalInstantiateStreaming as (...a: unknown[]) => unknown).apply(WebAssembly, args);
-                }) as typeof WebAssembly.instantiateStreaming)
+              ? (((...args: unknown[]) =>
+                  recordInstantiation(
+                    (originalInstantiateStreaming as (...a: unknown[]) => unknown).apply(WebAssembly, args),
+                    args[1] as WebAssembly.Imports | undefined,
+                  )) as typeof WebAssembly.instantiateStreaming)
               : undefined;
           WebAssembly.instantiate = wrappedInstantiate;
           if (wrappedInstantiateStreaming) {
@@ -677,6 +726,12 @@ export const initializeWebAssembly = async (
 
             factoryPromise.then(
               (module) => {
+                if (needPositiveBlobCapabilityCheck) {
+                  const moduleBuffer = module.HEAPU8?.buffer;
+                  hasNativeBlobStreamingImport =
+                    !!moduleBuffer &&
+                    Array.from(observedBlobStreamingMemories).some((mem) => mem.buffer === moduleBuffer);
+                }
                 revokeObjectUrl();
                 resolve(module);
               },
