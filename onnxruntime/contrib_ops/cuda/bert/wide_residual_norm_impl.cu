@@ -93,6 +93,16 @@ __global__ __launch_bounds__(kThreads) void WideResidualNormKernel(
     rt[c] = update_dtype != 0 ? __ldg(retain + c) : 1.0f;
     wr[c] = update_dtype != 0 ? __ldg(write + c) : 0.0f;
   }
+  // The norm weights do not depend on the reduction: load them first so that their latency overlaps it.
+  float4 nw[R][kMaxVec];
+#pragma unroll
+  for (int r = 0; r < R; ++r) {
+#pragma unroll
+    for (int v = 0; v < kMaxVec; ++v) {
+      const int i = static_cast<int>(threadIdx.x) + v * kThreads;
+      nw[r][v] = i < vecs ? Load4(norm_weights + r * hidden + 4 * i) : make_float4(0.f, 0.f, 0.f, 0.f);
+    }
+  }
 
   float4 z[R][kMaxVec];
   float ss[R];
@@ -169,7 +179,7 @@ __global__ __launch_bounds__(kThreads) void WideResidualNormKernel(
     for (int v = 0; v < kMaxVec; ++v) {
       const int i = static_cast<int>(threadIdx.x) + v * kThreads;
       if (i < vecs) {
-        const float4 w = Load4(norm_weights + r * hidden + 4 * i);
+        const float4 w = nw[r][v];
         const float4 a = z[r][v];
         Store4(out + 4 * i, make_float4(a.x * inv * w.x, a.y * inv * w.y, a.z * inv * w.z, a.w * inv * w.w));
       }
