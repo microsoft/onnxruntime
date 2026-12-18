@@ -4744,7 +4744,7 @@ bool HyperConnectionFusedHc8UpKernelImageReady() {
 namespace {
 
 // W8A8 prefill runs in row chunks so its scratch is bounded by the chunk instead of the prompt length
-// (about 86 MiB at 8192 rows for C = 4, H = 2048, R = 256).
+// (84 MiB at 8192 rows for C = 4, H = 2048, R = 256; 102 MiB for H = 2560).
 constexpr int64_t kHc8W8A8ChunkRows = 8192;
 static_assert(kHc8W8A8ChunkRows % 64 == 0, "chunks must align to the fused up kernel's 64-row tiles");
 
