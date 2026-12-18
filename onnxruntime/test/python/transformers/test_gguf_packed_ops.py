@@ -4,6 +4,7 @@
 import contextlib
 import ctypes
 import gc
+import json
 import os
 import re
 import struct
@@ -12,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import numpy as np
@@ -87,6 +89,66 @@ def _cuda_compute_capability():
 
 def _cuda_bf16_supported():
     return _cuda_compute_capability()[0] >= 8
+
+
+def _cuda_provider_has_sm90_wgmma():
+    if sys.platform == "win32":
+        return False
+    paths = set()
+    try:
+        with open("/proc/self/maps", encoding="utf-8") as maps_file:
+            for line in maps_file:
+                parts = line.split()
+                if len(parts) >= 6 and parts[-1].endswith(".so") and "onnxruntime" in parts[-1]:
+                    paths.add(parts[-1])
+    except OSError:
+        return False
+    required_symbols = (
+        b"MatMulPackedBf16Sm90WgmmaKernel",
+        b"MoEPackedFc1SwiGLUSm90WgmmaKernel",
+        b"MoEPackedFc2Sm90WgmmaKernel",
+    )
+    for path in paths:
+        try:
+            with open(path, "rb") as binary:
+                data = binary.read()
+        except OSError:
+            continue
+        if all(sym in data for sym in required_symbols):
+            try:
+                res = subprocess.run(
+                    ["cuobjdump", "--list-elf", path],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=10,
+                )
+                if res.returncode == 0:
+                    return "sm_90a" in res.stdout
+            except (OSError, subprocess.TimeoutExpired):
+                # Fall back to symbol check when cuobjdump is absent or slow.
+                return True
+            return True
+    return False
+
+
+def _profile_cuda_kernels(model, feeds, allow_unrounded_gemv=None):
+    with tempfile.TemporaryDirectory() as directory:
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = 1
+        options.enable_profiling = True
+        options.profile_file_prefix = str(Path(directory) / "packed_prof")
+        options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+        if allow_unrounded_gemv is not None:
+            options.add_session_config_entry("ep.cuda.matmul_packed_allow_unrounded_gemv", allow_unrounded_gemv)
+        session = ort.InferenceSession(
+            model.SerializeToString(), sess_options=options, providers=["CUDAExecutionProvider"]
+        )
+        session.disable_fallback()
+        out = session.run(None, feeds)[0]
+        events = json.loads(Path(session.end_profiling()).read_text(encoding="utf-8"))
+        names = [event["name"] for event in events if "block_x" in event.get("args", {})]
+        return out, names
 
 
 class _CuMemLocation(ctypes.Structure):
@@ -226,7 +288,7 @@ class _CudaDriverBuffer:
             self.ptr.value = 0
 
 
-def _run_cuda_bound(session, inputs, output_shape, output_dtype, output_offset=2):
+def _run_cuda_bound(session, inputs, output_shape, output_dtype, output_offset=2, *, output_name="Y"):
     binding = session.io_binding()
     owners = []
     item_size = 4 if output_dtype == TensorProto.FLOAT else 2
@@ -240,7 +302,9 @@ def _run_cuda_bound(session, inputs, output_shape, output_dtype, output_offset=2
             owners.append(owner)
             binding.bind_input(name, "cuda", 0, dtype, values.shape, owner.data_ptr() + offset)
         output_storage = ort.OrtValue.ortvalue_from_numpy(np.zeros(output_nbytes, dtype=np.uint8), "cuda", 0)
-        binding.bind_output("Y", "cuda", 0, output_dtype, output_shape, output_storage.data_ptr() + output_offset)
+        binding.bind_output(
+            output_name, "cuda", 0, output_dtype, output_shape, output_storage.data_ptr() + output_offset
+        )
         binding.synchronize_inputs()
         session.run_with_iobinding(binding)
         binding.synchronize_outputs()
@@ -258,7 +322,9 @@ def _run_cuda_bound(session, inputs, output_shape, output_dtype, output_offset=2
             binding.bind_input(name, "cuda", dev_id, dtype, values.shape, owner.data_ptr() + offset)
         output_storage = _CudaDriverBuffer(output_nbytes, dev_id)
         output_storage.copy_from_numpy(np.zeros(output_nbytes, dtype=np.uint8))
-        binding.bind_output("Y", "cuda", dev_id, output_dtype, output_shape, output_storage.data_ptr() + output_offset)
+        binding.bind_output(
+            output_name, "cuda", dev_id, output_dtype, output_shape, output_storage.data_ptr() + output_offset
+        )
         _CudaDriverBuffer.sync()
         session.run_with_iobinding(binding)
         _CudaDriverBuffer.sync()
@@ -364,7 +430,7 @@ def _dequantize_weights(raw, k, gtype):
     return result.reshape(*raw.shape[:-1], k)
 
 
-def _matmul_model(k, n, row_bytes, gtype, dtype=TensorProto.BFLOAT16):
+def _matmul_model(k, n, row_bytes, gtype, dtype=TensorProto.BFLOAT16, *, activation="none"):
     return _model(
         [
             helper.make_node("Cast", ["A_f32"], ["A_typed"], to=int(dtype)),
@@ -376,6 +442,7 @@ def _matmul_model(k, n, row_bytes, gtype, dtype=TensorProto.BFLOAT16):
                 K=k,
                 N=n,
                 packed_type=gtype,
+                activation_type=activation,
             ),
             helper.make_node("Cast", ["Y_typed"], ["Y_f32"], to=int(TensorProto.FLOAT)),
         ],
@@ -1033,6 +1100,62 @@ class TestGgufPackedOps(unittest.TestCase):
                         ref = _round_to_dtype(a @ target.T, dtype)
                         np.testing.assert_allclose(got, ref, rtol=1e-2, atol=1e-2)
 
+    def test_matmul_packed_sm90_wgmma(self):
+        if sys.platform == "win32" or _cuda_compute_capability() != (9, 0):
+            self.skipTest("Requires a CUDA build with Hopper SM90a kernels")
+        rng = np.random.default_rng(20261116)
+        dtype = TensorProto.BFLOAT16
+        # Ensure CUDA provider is loaded before inspecting loaded binary for SM90a WGMMA kernels.
+        probe_raw = _make_synthetic_gguf_rows(rng, 256, 256, 8, 32, 34, quant_scale=2**-8)
+        _session(_matmul_model(256, 256, probe_raw.shape[1], 8, dtype), "CUDAExecutionProvider", "0")
+        if not _cuda_provider_has_sm90_wgmma():
+            self.skipTest("CUDA provider was built without Hopper SM90a WGMMA kernels")
+
+        for gtype, block_elems, block_bytes, k, n, row_counts in (
+            (14, 256, 210, 2560, 6144, (9, 17)),  # Q6_K split-K, 4-byte-aligned rows
+            (14, 256, 210, 2304, 6144, (17,)),  # Q6_K split-K, 1890-byte rows
+            (8, 32, 34, 4096, 2561, (9, 17, 33, 64)),  # Q8_0 split-K (M<=32 intentional fallback, M>32 WGMMA)
+            (8, 32, 34, 256, 32768, (9, 17, 33, 64)),  # Q8_0 direct write
+            (14, 256, 210, 256, 16640, (9, 17, 33)),  # Q6_K direct write across kMaxM=16,32,64
+        ):
+            raw = _make_synthetic_gguf_rows(rng, n, k, gtype, block_elems, block_bytes, quant_scale=2**-8)
+            weights = _round_to_dtype(_dequantize_weights(raw, k, gtype), dtype)
+            activations = ("none", "relu2", "silu") if gtype == 8 else ("none",)
+            models = {act: _matmul_model(k, n, raw.shape[1], gtype, dtype, activation=act) for act in activations}
+            sessions = {act: _session(model, "CUDAExecutionProvider", "0") for act, model in models.items()}
+            for m in row_counts:
+                a = _round_to_dtype(rng.standard_normal((m, k), dtype=np.float32) * 0.2, dtype)
+                product = _round_to_dtype(a @ weights.T, dtype)
+                for act, session in sessions.items():
+                    with self.subTest(gtype=gtype, k=k, n=n, m=m, activation=act):
+                        ref = product
+                        if act == "relu2":
+                            ref = np.maximum(product, 0) ** 2
+                        elif act == "silu":
+                            ref = product / (1.0 + np.exp(-product))
+                        got = session.run(None, {"A_f32": a, "B": raw})[0]
+                        # Squaring in relu2 doubles a 1-ULP BF16 matmul rounding difference (~0.78% -> ~1.6-2.0%),
+                        # and silu's >1 slope can amplify a 1-ULP BF16 product difference slightly above 1%.
+                        rtol = 2.5e-2 if act == "relu2" else (1.5e-2 if act == "silu" else 1e-2)
+                        np.testing.assert_allclose(got, _round_to_dtype(ref, dtype), rtol=rtol, atol=2e-3)
+
+        # Verify unaligned B storage (1-byte offset) exercises LoadQ8_0Half128Stage<false> on WGMMA paths.
+        for k, n, m in ((256, 16640, 17), (4096, 2561, 33)):
+            with self.subTest(unaligned_q8_0=True, k=k, n=n, m=m):
+                raw = _make_synthetic_gguf_rows(rng, n, k, 8, 32, 34, quant_scale=2**-8)
+                weights = _round_to_dtype(_dequantize_weights(raw, k, 8), dtype)
+                model = _bound_matmul_model(k, n, raw.shape[1], 8, dtype)
+                session = _session(model, "CUDAExecutionProvider", "0")
+                a = _round_to_dtype(rng.standard_normal((m, k), dtype=np.float32) * 0.2, dtype)
+                got = _run_cuda_bound(
+                    session,
+                    {"A": (dtype, _activation_storage(a, dtype), 0), "B": (TensorProto.UINT8, raw, 1)},
+                    (m, n),
+                    dtype,
+                )
+                ref = _round_to_dtype(a @ weights.T, dtype)
+                np.testing.assert_allclose(got, ref, rtol=1e-2, atol=2e-3)
+
     def test_matmul_packed_weight_rounding_across_dispatch(self):
         k = 32
         for dtype in self.activation_dtypes:
@@ -1206,7 +1329,18 @@ class TestGgufPackedOps(unittest.TestCase):
             session.run(None, inputs)
 
     def _check_moe(
-        self, num_experts, hidden_size, inter_size, dtype, formats, row_counts, normalize, quant_scale=2**-7, top_k=4
+        self,
+        num_experts,
+        hidden_size,
+        inter_size,
+        dtype,
+        formats,
+        row_counts,
+        normalize,
+        quant_scale=2**-7,
+        top_k=4,
+        *,
+        weight_offset=0,
     ):
         rng = np.random.default_rng(999)
         top_k = min(top_k, num_experts)
@@ -1239,9 +1373,19 @@ class TestGgufPackedOps(unittest.TestCase):
                 # High expert IDs check compact tile indexing and fill BF16 prefill subtiles.
                 logits[:, -8:] += 4.0
                 logits[0] = 0.0  # Exercise tie-breaking in both routing kernels.
-                got = session.run(
-                    None, {"X_f32": x, "R_f32": logits, "G": raw_weights[0], "U": raw_weights[1], "D": raw_weights[2]}
-                )[0]
+                inputs = {"X_f32": x, "R_f32": logits, "G": raw_weights[0], "U": raw_weights[1], "D": raw_weights[2]}
+                if weight_offset:
+                    bound_inputs = {
+                        name: (TensorProto.UINT8, value, weight_offset)
+                        if value.dtype == np.uint8
+                        else (TensorProto.FLOAT, value, 0)
+                        for name, value in inputs.items()
+                    }
+                    got = _run_cuda_bound(
+                        session, bound_inputs, (m, hidden_size), TensorProto.FLOAT, output_offset=0, output_name="Y_f32"
+                    )
+                else:
+                    got = session.run(None, inputs)[0]
                 ref = _moe_reference(x, logits, *weights, top_k, dtype, normalize)
                 self.assertEqual(got.shape, (m, hidden_size))
                 self.assertTrue(np.all(np.isfinite(got)))
@@ -1309,6 +1453,161 @@ class TestGgufPackedOps(unittest.TestCase):
                 self._check_moe(
                     16, hidden, 256, TensorProto.BFLOAT16, (fmt,) * 3, (48, 520), True, quant_scale=quant_scale
                 )
+
+    def test_moe_packed_sm90_wgmma_prefill(self):
+        if sys.platform == "win32" or _cuda_compute_capability() != (9, 0):
+            self.skipTest("Requires a CUDA build with Hopper SM90a kernels")
+        f16 = (1, 1, 2)
+        q5_0 = (6, 32, 22)
+        q3_k = (11, 256, 110)
+        q4_k = (12, 256, 144)
+        q5_k = (13, 256, 176)
+        q6_k = (14, 256, 210)
+        iq2_xxs = (16, 256, 66)
+        iq2_xs = (17, 256, 74)
+        iq3_xxs = (18, 256, 98)
+        iq4_nl = (20, 32, 18)
+        iq2_s = (22, 256, 82)
+        iq4_xs = (23, 256, 136)
+        q2_0 = (42, 64, 18)
+        # Ensure CUDA provider is loaded before checking SM90a WGMMA build support.
+        self._check_moe(8, 512, 256, TensorProto.BFLOAT16, (q4_k, q4_k, q5_k), (161,), True, quant_scale=2**-12)
+        if not _cuda_provider_has_sm90_wgmma():
+            self.skipTest("CUDA provider was built without Hopper SM90a WGMMA kernels")
+
+        # 161 * 4 routes crosses both the >640 and >= num_experts*48 WGMMA thresholds; K=512 runs beyond
+        # the first quantization block in both stages. A byte offset selects unaligned loads.
+        for formats, inter_size, row_counts, offsets, quant_scale in (
+            ((q4_k, q4_k, q5_k), 512, (161,), (0, 1), 2**-12),
+            ((q5_k, q5_k, q6_k), 512, (161,), (0, 1), 2**-13),
+            ((q2_0, q2_0, q5_0), 512, (161,), (0,), 2**-5),
+            ((iq2_xxs, iq2_xxs, iq2_xxs), 512, (161,), (0, 1), 2**-10),
+            ((iq2_xs, iq2_xs, f16), 512, (161,), (0,), 2**-10),  # IQ2_XS FC1 + runtime-type (-1) FC2 via F16
+            ((iq2_xs, iq2_xs, q3_k), 512, (161,), (0,), 2**-10),  # Non-WGMMA Q3_K fallback parity
+            ((iq3_xxs, iq3_xxs, iq4_nl), 256, (161, 257), (0, 1), 2**-10),
+            ((iq2_s, iq2_s, iq3_xxs), 512, (161,), (0, 1), 2**-10),
+            ((iq4_xs, iq4_xs, iq2_s), 512, (161,), (0, 1), 2**-12),
+            ((iq2_s, iq4_xs, iq4_xs), 512, (161,), (1,), 2**-12),
+        ):
+            for offset in offsets:
+                with self.subTest(formats=formats, weight_offset=offset):
+                    self._check_moe(
+                        8,
+                        512,
+                        inter_size,
+                        TensorProto.BFLOAT16,
+                        formats,
+                        row_counts,
+                        True,
+                        quant_scale=quant_scale,
+                        weight_offset=offset,
+                    )
+
+    def test_sm90_wgmma_kernel_selection(self):
+        if sys.platform == "win32" or _cuda_compute_capability() != (9, 0):
+            self.skipTest("Requires Hopper SM90 CUDA device")
+        if os.environ.get("CUDA_FORCE_PTX_JIT") == "1":
+            self.skipTest("SM90a WGMMA kernels are intentionally disabled under CUDA_FORCE_PTX_JIT=1")
+        rng = np.random.default_rng(20261217)
+        dtype = TensorProto.BFLOAT16
+        probe_raw = _make_synthetic_gguf_rows(rng, 16640, 256, 14, 256, 210, quant_scale=2**-8)
+        probe_a = _round_to_dtype(rng.standard_normal((33, 256), dtype=np.float32) * 0.2, dtype)
+        _, probe_kernels = _profile_cuda_kernels(
+            _matmul_model(256, 16640, probe_raw.shape[1], 14, dtype), {"A_f32": probe_a, "B": probe_raw}, "0"
+        )
+        if not _cuda_provider_has_sm90_wgmma():
+            self.skipTest("CUDA provider was built without Hopper SM90a WGMMA kernels")
+        if not probe_kernels:
+            self.skipTest("CUDA kernel profiling events are unavailable in this build/environment")
+
+        self.assertTrue(
+            any("MatMulPackedBf16Sm90WgmmaKernel" in name for name in probe_kernels),
+            f"Expected SM90 WGMMA kernel for Q6_K direct write, observed: {probe_kernels}",
+        )
+        for k, n, m, expect_wgmma in (
+            (4096, 2561, 17, False),  # Q8_0 split-K intentional M<=32 fallback
+            (4096, 2561, 33, True),  # Q8_0 split-K WGMMA
+            (256, 32768, 17, True),  # Q8_0 direct write WGMMA
+        ):
+            raw = _make_synthetic_gguf_rows(rng, n, k, 8, 32, 34, quant_scale=2**-8)
+            a = _round_to_dtype(rng.standard_normal((m, k), dtype=np.float32) * 0.2, dtype)
+            _, kernel_names = _profile_cuda_kernels(
+                _matmul_model(k, n, raw.shape[1], 8, dtype), {"A_f32": a, "B": raw}, "0"
+            )
+            used_wgmma = any("MatMulPackedBf16Sm90WgmmaKernel" in name for name in kernel_names)
+            self.assertEqual(
+                used_wgmma,
+                expect_wgmma,
+                f"Unexpected WGMMA selection for Q8_0 k={k} n={n} m={m}: {kernel_names}",
+            )
+
+        q4_k = (12, 256, 144)
+        q5_k = (13, 256, 176)
+        formats = (q4_k, q4_k, q5_k)
+        raw_weights = [
+            _make_synthetic_gguf_rows(rng, 8 * out_sz, k_sz, gtype, bel, bbytes, 2**-12).reshape(8, out_sz, -1)
+            for out_sz, k_sz, (gtype, bel, bbytes) in zip((512, 512, 512), (512, 512, 512), formats, strict=True)
+        ]
+        model = _moe_model(8, 512, 512, 4, dtype, [f[0] for f in formats], [w.shape[-1] for w in raw_weights], True)
+        x = rng.standard_normal((161, 512), dtype=np.float32) * 0.2
+        logits = rng.standard_normal((161, 8), dtype=np.float32)
+        _, moe_kernels = _profile_cuda_kernels(
+            model, {"X_f32": x, "R_f32": logits, "G": raw_weights[0], "U": raw_weights[1], "D": raw_weights[2]}
+        )
+        self.assertTrue(
+            any("MoEPackedFc1SwiGLUSm90WgmmaKernel" in name for name in moe_kernels),
+            f"Expected SM90 WGMMA FC1 kernel, observed: {moe_kernels}",
+        )
+        self.assertTrue(
+            any("MoEPackedFc2Sm90WgmmaKernel" in name for name in moe_kernels),
+            f"Expected SM90 WGMMA FC2 kernel, observed: {moe_kernels}",
+        )
+
+    def test_sm90_wgmma_ptx_jit_fallback(self):
+        if sys.platform == "win32" or _cuda_compute_capability() != (9, 0):
+            self.skipTest("Requires Hopper SM90 CUDA device")
+        # Run in an isolated subprocess with CUDA_FORCE_PTX_JIT=1 to confirm both MatMulPacked and MoEPacked
+        # gracefully fall back to the generic BF16 path when 90a-real cubin images have no PTX.
+        if os.environ.get("_ORT_TEST_SM90_PTX_JIT_CHILD") != "1":
+            env = os.environ.copy()
+            env["CUDA_FORCE_PTX_JIT"] = "1"
+            env["_ORT_TEST_SM90_PTX_JIT_CHILD"] = "1"
+            subprocess.run(
+                [sys.executable, __file__, "TestGgufPackedOps.test_sm90_wgmma_ptx_jit_fallback"],
+                env=env,
+                check=True,
+            )
+            return
+
+        rng = np.random.default_rng(20261216)
+        dtype = TensorProto.BFLOAT16
+        # Verify the CUDA provider actually includes PTX for the generic BF16 path; cubin-only local builds
+        # (e.g. CMAKE_CUDA_ARCHITECTURES="90" without virtual PTX) cannot run any kernel under CUDA_FORCE_PTX_JIT=1.
+        tiny_raw = _make_synthetic_gguf_rows(rng, 32, 256, 8, 32, 34, quant_scale=2**-8)
+        try:
+            _session(_matmul_model(256, 32, tiny_raw.shape[1], 8, dtype), "CUDAExecutionProvider", "0")
+        except Exception as exc:
+            if "no kernel image is available" in str(exc).lower():
+                self.skipTest("CUDA provider was built without PTX for generic BF16 kernels")
+            raise
+
+        # Eligible MatMulPacked WGMMA shape (Q8_0 direct write)
+        k, n, m = 256, 16640, 17
+        raw = _make_synthetic_gguf_rows(rng, n, k, 8, 32, 34, quant_scale=2**-8)
+        weights = _round_to_dtype(_dequantize_weights(raw, k, 8), dtype)
+        a = _round_to_dtype(rng.standard_normal((m, k), dtype=np.float32) * 0.2, dtype)
+        got, mm_kernels = _profile_cuda_kernels(
+            _matmul_model(k, n, raw.shape[1], 8, dtype), {"A_f32": a, "B": raw}, "0"
+        )
+        np.testing.assert_allclose(got, _round_to_dtype(a @ weights.T, dtype), rtol=1e-2, atol=2e-3)
+        if mm_kernels:
+            self.assertFalse(
+                any("Sm90Wgmma" in name for name in mm_kernels), f"Unexpected SM90 kernel under PTX JIT: {mm_kernels}"
+            )
+
+        # Decode + prefill WGMMA-eligible MoEPacked shapes
+        q4_k = (12, 256, 144)
+        self._check_moe(8, 512, 512, dtype, (q4_k, q4_k, q4_k), (1, 161), True, quant_scale=2**-12)
 
     def test_gather_packed_unaligned_weights(self):
         rng = np.random.default_rng(44)
