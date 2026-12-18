@@ -4,6 +4,7 @@
 #include "core/providers/cpu/tensor/pad.h"
 
 #include "core/framework/op_kernel_type_control_utils.h"
+#include "core/platform/threadpool.h"
 #include "core/providers/common.h"
 #include "core/providers/cpu/tensor/utils.h"
 #include "core/providers/op_kernel_type_control.h"
@@ -422,6 +423,79 @@ static void PadAxisConstant(OutputSink<T>& sink, T* output, T constant, size_t s
   }
 }
 
+// True when nothing is cropped, only the last two axes (or the only axis) are padded, and the last axis is padded.
+// Every output row is then [pre-pad][one input row][post-pad], so rows can be written independently. Without
+// padding on the last axis the existing path merges whole rows into larger block copies, which per-row copies
+// would only slow down.
+static bool PadsOnlyInnerTwoAxes(gsl::span<const int64_t> dims, const PadsVector& pads, const PadsVector& slices) {
+  const size_t rank = dims.size();
+  for (size_t i = 0; i < 2 * rank; ++i) {
+    if (slices[i] != 0 || pads[i] < 0) {
+      return false;
+    }
+    if (i % rank + 2 < rank && pads[i] != 0) {
+      return false;
+    }
+  }
+  return pads[rank - 1] != 0 || pads[2 * rank - 1] != 0;
+}
+
+// Maps an index on an axis of length 'extent' to the input index that supplies it in a non-constant mode.
+// Reflect pads have already been validated to be at most extent - 1.
+static int64_t PadSourceIndex(int64_t index, int64_t extent, Mode mode) {
+  if (index >= 0 && index < extent) {
+    return index;
+  }
+  switch (mode) {
+    case Mode::Edge:
+      return index < 0 ? 0 : extent - 1;
+    case Mode::Reflect:
+      return index < 0 ? -index : 2 * (extent - 1) - index;
+    default: {
+      const int64_t wrapped = index % extent;
+      return wrapped < 0 ? wrapped + extent : wrapped;
+    }
+  }
+}
+
+template <typename T>
+static void PadInnerAxesByRows(concurrency::ThreadPool* thread_pool, const T* input, T* output, int64_t outer,
+                               int64_t height, int64_t width, int64_t pad_top, int64_t pad_bottom,
+                               int64_t pad_left, int64_t pad_right, Mode mode, T value) {
+  const int64_t out_height = height + pad_top + pad_bottom;
+  const int64_t out_width = width + pad_left + pad_right;
+  const double row_bytes = static_cast<double>(out_width) * sizeof(T);
+
+  concurrency::ThreadPool::TryParallelFor(
+      thread_pool, static_cast<std::ptrdiff_t>(outer * out_height),
+      TensorOpCost{row_bytes, row_bytes, static_cast<double>(out_width)},
+      [&](std::ptrdiff_t first, std::ptrdiff_t last) {
+        for (std::ptrdiff_t row = first; row < last; ++row) {
+          const int64_t plane = row / out_height;
+          const int64_t in_row = row % out_height - pad_top;
+          T* dst = output + row * out_width;
+          if (mode == Mode::Constant) {
+            if (in_row < 0 || in_row >= height) {
+              std::fill_n(dst, out_width, value);
+              continue;
+            }
+            std::fill_n(dst, pad_left, value);
+            std::fill_n(dst + pad_left + width, pad_right, value);
+            memcpy(dst + pad_left, input + (plane * height + in_row) * width, width * sizeof(T));
+            continue;
+          }
+          const T* src = input + (plane * height + PadSourceIndex(in_row, height, mode)) * width;
+          for (int64_t k = 0; k < pad_left; ++k) {
+            dst[k] = src[PadSourceIndex(k - pad_left, width, mode)];
+          }
+          memcpy(dst + pad_left, src, width * sizeof(T));
+          for (int64_t k = 0; k < pad_right; ++k) {
+            dst[pad_left + width + k] = src[PadSourceIndex(width + k, width, mode)];
+          }
+        }
+      });
+}
+
 template <typename T>
 static Status PadImpl(OpKernelContext* ctx,
                       const PadsVector& pads,
@@ -561,6 +635,21 @@ static Status PadImpl(OpKernelContext* ctx,
   const size_t postpad_elems = SafeInt<size_t>(total_output_elems) - prepad_elems - copy_elems;
   ORT_RETURN_IF_ERROR(PadBase::ValidateTotalElementsCoverage(
       total_output_elems, prepad_elems, copy_elems, postpad_elems));
+
+  const auto orig_dims = orig_input_shape.GetDims();
+  // The existing constant-mode loop already copies whole rows, so the row path only pays off for it when threaded.
+  concurrency::ThreadPool* thread_pool = ctx->GetOperatorThreadPool();
+  if (PadsOnlyInnerTwoAxes(orig_dims, pads, slices) &&
+      (mode != Mode::Constant || concurrency::ThreadPool::DegreeOfParallelism(thread_pool) > 1)) {
+    const bool has_height = data_rank >= 2;
+    const int64_t height = has_height ? orig_dims[data_rank - 2] : 1;
+    const int64_t width = orig_dims[data_rank - 1];
+    PadInnerAxesByRows<T>(thread_pool, reinterpret_cast<const T*>(input_tensor.DataRaw()), output,
+                          orig_input_shape.Size() / (height * width), height, width,
+                          has_height ? pads[data_rank - 2] : 0, has_height ? pads[2 * data_rank - 2] : 0,
+                          pads[data_rank - 1], pads[2 * data_rank - 1], mode, value);
+    return Status::OK();
+  }
 
   TensorShape input_shape(reshaped_input_dims);
   SliceIterator<T> input(input_tensor, input_shape, input_starts, effective_input_extents, {});
