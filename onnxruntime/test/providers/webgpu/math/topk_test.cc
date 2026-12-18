@@ -27,7 +27,8 @@ namespace test {
 // for bit, including the sign of zero.
 template <typename T>
 static void RunWebGpuTopKCase(const std::vector<int64_t>& dims, int64_t axis, int64_t k, int64_t largest,
-                              const std::vector<float>& input_float) {
+                              const std::vector<float>& input_float,
+                              const WebGpuExecutionProviderTestOptions* test_options = nullptr) {
   const int64_t rank = static_cast<int64_t>(dims.size());
   const int64_t ax = axis < 0 ? axis + rank : axis;
   int64_t outer = 1;
@@ -105,7 +106,9 @@ static void RunWebGpuTopKCase(const std::vector<int64_t>& dims, int64_t axis, in
   });
   SessionOptions session_options;
   ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
-  test.Config(session_options).ConfigEp(DefaultWebGpuExecutionProvider()).RunWithConfig();
+  test.Config(session_options)
+      .ConfigEp(test_options ? WebGpuExecutionProviderWithTestOptions(*test_options) : DefaultWebGpuExecutionProvider())
+      .RunWithConfig();
 }
 
 // The data is deterministic, and levels > 0 gives integers in [-levels, levels), so there are many ties.
@@ -130,6 +133,17 @@ TEST(TopKOperator, WebGpuChunkedDraftShape) {
   std::vector<float> rep = WebGpuTopKData(2 * 248320, 3, 50);
   for (size_t i = 100; i < rep.size(); i += 2047) rep[i] = 1000.0f;
   RunWebGpuTopKCase<float>({2, 248320}, -1, 16, 1, rep);
+}
+
+// Lower limits spread the dispatch over more dimensions and split the input into storage buffer segments.
+TEST(TopKOperator, WebGpuChunkedSegmentsAndLargeDispatch) {
+  if (!DefaultWebGpuExecutionProvider()) GTEST_SKIP() << "WebGPU unavailable.";
+  WebGpuExecutionProviderTestOptions options;
+  options.max_storage_buffer_binding_size = 1 << 20;
+  options.max_compute_workgroups_per_dimension = 256;
+  for (int64_t k : {1, 16}) {
+    RunWebGpuTopKCase<float>({300, 2049}, -1, k, 1, WebGpuTopKData(300 * 2049, 22, 0), &options);
+  }
 }
 
 TEST(TopKOperator, WebGpuChunkedTies) {

@@ -8,6 +8,7 @@
 #include "core/providers/common.h"
 #include "core/providers/webgpu/shader_helper.h"
 #include "core/providers/webgpu/webgpu_supported_types.h"
+#include "core/providers/webgpu/webgpu_utils.h"
 #include "core/providers/webgpu/tensor/transpose.h"
 #include "core/providers/cpu/tensor/utils.h"
 
@@ -404,19 +405,41 @@ static uint32_t NextPowerOf2(uint32_t v) {
   return v;
 }
 
-// The chunked path needs 16 KiB of workgroup storage and four storage buffers. Its workgroups have kWorkgroup threads
-// and the input must fit in one binding.
+// The chunked path needs 16 KiB of workgroup storage and workgroups of kWorkgroup threads. Each level binds its inputs
+// and outputs. A tensor larger than maxStorageBufferBindingSize takes one binding per segment so every level must fit
+// its segments in maxStorageBuffersPerShaderStage.
 static bool UseChunkedTopK(ComputeContext& context, int64_t rows, int64_t cols, int64_t k, size_t element_size) {
   if (k < 1 || k > TopKChunkProgram::kMaxK || cols >= std::numeric_limits<int32_t>::max() ||
       rows > std::numeric_limits<uint32_t>::max() / cols) {
     return false;
   }
   const auto& limits = context.DeviceLimits();
-  return limits.maxComputeWorkgroupStorageSize >= 2 * TopKChunkProgram::kChunk * sizeof(uint32_t) &&
-         limits.maxComputeWorkgroupSizeX >= TopKChunkProgram::kWorkgroup &&
-         limits.maxComputeInvocationsPerWorkgroup >= TopKChunkProgram::kWorkgroup &&
-         limits.maxStorageBuffersPerShaderStage >= 4 &&
-         static_cast<uint64_t>(rows) * static_cast<uint64_t>(cols) * element_size <= limits.maxStorageBufferBindingSize;
+  if (limits.maxComputeWorkgroupStorageSize < 2 * TopKChunkProgram::kChunk * sizeof(uint32_t) ||
+      limits.maxComputeWorkgroupSizeX < TopKChunkProgram::kWorkgroup ||
+      limits.maxComputeInvocationsPerWorkgroup < TopKChunkProgram::kWorkgroup) {
+    return false;
+  }
+  const auto segments = [&limits](uint64_t bytes) {
+    return GetStorageBufferSegmentCount(bytes, limits.maxStorageBufferBindingSize);
+  };
+  const uint64_t kp = std::max(2u, NextPowerOf2(static_cast<uint32_t>(k)));
+  uint64_t in_len = static_cast<uint64_t>(cols);
+  for (bool first = true;; first = false) {
+    const uint64_t num_chunks = (in_len + TopKChunkProgram::kChunk - 1) / TopKChunkProgram::kChunk;
+    const bool last = num_chunks == 1;
+    const uint64_t out_len = last ? static_cast<uint64_t>(k) : num_chunks * kp;
+    const uint64_t bindings = segments(rows * in_len * element_size) +
+                              (first ? 0 : segments(rows * in_len * sizeof(int32_t))) +
+                              segments(rows * out_len * element_size) +
+                              segments(rows * out_len * (last ? sizeof(int64_t) : sizeof(int32_t)));
+    if (bindings > limits.maxStorageBuffersPerShaderStage) {
+      return false;
+    }
+    if (last) {
+      return true;
+    }
+    in_len = num_chunks * kp;
+  }
 }
 
 Status TopK::ComputeInternal(ComputeContext& context) const {
