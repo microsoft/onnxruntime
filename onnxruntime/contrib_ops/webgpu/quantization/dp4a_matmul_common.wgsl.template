@@ -4,6 +4,7 @@
 #param acc_f32
 #param n_bits
 #param has_zero_points
+#param has_qlora_down
 
 #include "quantization/matmul_nbits_zero_pt.wgsl.template"
 
@@ -607,12 +608,12 @@
 
 // Keep the factors separate until widening. Two normal f16 scales can have a
 // product that rounds to zero even when the scaled integer dot product fits.
-fn ScaleDot(sum: i32, scale_a: output_element_t, scale_b: output_element_t) -> acc_element_t
+fn ScaleDot(sum: i32, scale_a: scales_a_element_t, scale_b: output_element_t) -> acc_element_t
 {
-#if n_bits == 8
+#if n_bits == 8 || has_qlora_down
     let scale = mul_precision(scale_a) * mul_precision(scale_b);
 #else
-    let scale = mul_precision(scale_a * scale_b);
+    let scale = mul_precision(output_element_t(scale_a) * scale_b);
 #endif
     return acc_element_t(mul_precision(sum) * scale);
 }
@@ -623,7 +624,7 @@ fn ScaleDot(sum: i32, scale_a: output_element_t, scale_b: output_element_t) -> a
     // dp4a's result of a and b to subtract dot(vec4<i32>(unpack4xI8(a)), vec4<i32>(zero - 128)) to get the correct result.
     // Scaled dot product of 8 packed unsigned integers.
     fn SDP8AI(a1: vec4<u32>, b1: vec4<u32>, a2: vec4<u32>, b2: vec4<u32>,
-              scale_a: output_element_t, scale_b: output_element_t, zero: i32) -> acc_element_t
+              scale_a: scales_a_element_t, scale_b: output_element_t, zero: i32) -> acc_element_t
     {
         let bias_zero = zero - 128;
         var local_sum = dot4I8Packed(a1[0], b1[0]);
@@ -648,7 +649,7 @@ fn ScaleDot(sum: i32, scale_a: output_element_t, scale_b: output_element_t) -> a
 #else
     // Scaled dot product of 8 packed unsigned integers.
     fn SDP8AI(a1: vec4<u32>, b1: vec4<u32>, a2: vec4<u32>, b2: vec4<u32>,
-              scale_a: output_element_t, scale_b: output_element_t) -> acc_element_t
+              scale_a: scales_a_element_t, scale_b: output_element_t) -> acc_element_t
     {
         var local_sum = dot4I8Packed(a1[0], b1[0]);
         local_sum += dot4I8Packed(a1[1], b1[1]);
