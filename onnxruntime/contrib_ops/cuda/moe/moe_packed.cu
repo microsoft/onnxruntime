@@ -5268,7 +5268,9 @@ Status DispatchMoEPackedCuda(
       use_allgpu_pipe && use_tensor_cores && params.num_experts >= 128 &&
       CanLaunchMoEPackedAllGpuPipe(params, input, gate_weights, up_weights, down_weights);
   const int decode_max_routes = allgpu_pipe_eligible ? std::max(128, allgpu_pipe_max_routes) : 128;
-  const bool use_prefill_tiles = use_tensor_cores && (total_routes > decode_max_routes);
+  // Sparse speculative batches still benefit from 8-route tiles, independently of pipeline eligibility.
+  const int decode_tile_max_routes = params.num_experts >= 256 ? std::max(1023, decode_max_routes) : decode_max_routes;
+  const bool use_prefill_tiles = use_tensor_cores && (total_routes > decode_tile_max_routes);
   // 32/64-route chunked-K EXL3 prefill kernel pays off once average routes per expert approaches a full 8-route tile.
   const bool use_exl3_prefill_tiles = is_exl3 && (total_routes >= std::max(256, params.num_experts * 6));
   static const int prefill_tile64_min_routes =

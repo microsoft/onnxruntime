@@ -359,7 +359,7 @@ def _model(nodes, inputs, outputs):
     )
 
 
-def _mamba2_verify_model(heads, groups, slots):
+def _mamba2_verify_model(heads, groups, slots, include_readout=False):
     di = heads * 64
     channels = di + 2 * groups * 128
     stride = di + channels + heads
@@ -372,7 +372,7 @@ def _mamba2_verify_model(heads, groups, slots):
             helper.make_node(
                 "Mamba2Verify",
                 ["proj", "conv_in", "ssm_in", "cw", "cb", "dt_bias", "A_neg", "D", "norm_w", "state_row"],
-                ["Y_bf16", "conv_out_bf16", "ssm_out"],
+                ["Y_bf16", "conv_out_bf16", "ssm_out"] + (["", "readout"] if include_readout else []),
                 domain="com.microsoft",
                 heads=heads,
                 n_groups=groups,
@@ -397,6 +397,67 @@ def _mamba2_verify_model(heads, groups, slots):
             helper.make_tensor_value_info("Y", TensorProto.FLOAT, ["R", di]),
             helper.make_tensor_value_info("conv_out", TensorProto.FLOAT, [slots, channels, 3]),
             helper.make_tensor_value_info("ssm_out", TensorProto.FLOAT, [slots, heads, 128, 64]),
+        ]
+        + ([helper.make_tensor_value_info("readout", TensorProto.FLOAT, ["R", di])] if include_readout else []),
+    )
+
+
+def _mamba2_verify_batched_model(heads, groups, slots):
+    di = heads * 64
+    channels = di + 2 * groups * 128
+    stride = di + channels + heads
+    return _model(
+        [
+            helper.make_node("Cast", ["proj_f"], ["proj"], to=int(TensorProto.BFLOAT16)),
+            helper.make_node("Cast", ["conv_in_f"], ["conv_in"], to=int(TensorProto.BFLOAT16)),
+            helper.make_node("Cast", ["cw_f"], ["cw"], to=int(TensorProto.BFLOAT16)),
+            helper.make_node("Cast", ["cb_f"], ["cb"], to=int(TensorProto.BFLOAT16)),
+            helper.make_node(
+                "Mamba2Verify",
+                [
+                    "proj",
+                    "conv_in",
+                    "ssm_in",
+                    "cw",
+                    "cb",
+                    "dt_bias",
+                    "A_neg",
+                    "D",
+                    "norm_w",
+                    "state_row",
+                    "cu_seqlens",
+                    "state_slots",
+                ],
+                ["Y_bf16", "conv_out_bf16", "ssm_out", "xbc_bf16", "readout"],
+                domain="com.microsoft",
+                heads=heads,
+                n_groups=groups,
+                time_step_min=0.001,
+            ),
+            helper.make_node("Cast", ["Y_bf16"], ["Y"], to=int(TensorProto.FLOAT)),
+            helper.make_node("Cast", ["conv_out_bf16"], ["conv_out"], to=int(TensorProto.FLOAT)),
+            helper.make_node("Cast", ["xbc_bf16"], ["xbc"], to=int(TensorProto.FLOAT)),
+        ],
+        [
+            helper.make_tensor_value_info("proj_f", TensorProto.FLOAT, ["R", stride]),
+            helper.make_tensor_value_info("conv_in_f", TensorProto.FLOAT, ["num_banks", slots, channels, 3]),
+            helper.make_tensor_value_info("ssm_in", TensorProto.FLOAT, ["num_banks", slots, heads, 128, 64]),
+            helper.make_tensor_value_info("cw_f", TensorProto.FLOAT, [channels, 4]),
+            helper.make_tensor_value_info("cb_f", TensorProto.FLOAT, [channels]),
+            helper.make_tensor_value_info("dt_bias", TensorProto.FLOAT, [heads]),
+            helper.make_tensor_value_info("A_neg", TensorProto.FLOAT, [heads]),
+            helper.make_tensor_value_info("D", TensorProto.FLOAT, [heads]),
+            helper.make_tensor_value_info("norm_w", TensorProto.FLOAT, [di]),
+            helper.make_tensor_value_info("state_row", TensorProto.INT32, ["B"]),
+            helper.make_tensor_value_info("cu_seqlens", TensorProto.INT32, ["B_plus_1"]),
+            helper.make_tensor_value_info("state_slots", TensorProto.INT32, ["B"]),
+        ],
+        [
+            helper.make_tensor_value_info("Y", TensorProto.FLOAT, ["R", di]),
+            helper.make_tensor_value_info("conv_out", TensorProto.FLOAT, ["num_banks", slots, channels, 3]),
+            helper.make_tensor_value_info("ssm_out", TensorProto.FLOAT, ["num_banks", slots, heads, 128, 64]),
+            helper.make_tensor_value_info("xbc", TensorProto.FLOAT, ["R", channels]),
+            helper.make_tensor_value_info("readout", TensorProto.FLOAT, ["R", di]),
         ],
     )
 
@@ -1092,7 +1153,7 @@ class TestGgufPackedOps(unittest.TestCase):
             weights = _dequantize_weights(raw, k, gtype)
             for dtype in self.activation_dtypes:
                 session = _session(_matmul_model(k, n, raw.shape[1], gtype, dtype), "CUDAExecutionProvider")
-                for m in (1, 3, 7, 8, 9, 32):
+                for m in (1, 3, 7, 8, 9, 16, 17, 31, 32):
                     with self.subTest(gtype=gtype, dtype=dtype, m=m):
                         a = _round_to_dtype(rng.standard_normal((m, k), dtype=np.float32) * 0.2, dtype)
                         got = session.run(None, {"A_f32": a, "B": raw})[0]
@@ -1401,7 +1462,7 @@ class TestGgufPackedOps(unittest.TestCase):
 
     def test_moe_packed_sparse_experts_at_prefill_boundary(self):
         for dtype in self.activation_dtypes:
-            self._check_moe(512, 64, 64, dtype, ((1, 1, 2),) * 3, (16, 17, 48), True, top_k=8)
+            self._check_moe(512, 64, 64, dtype, ((1, 1, 2),) * 3, (16, 17, 48, 64, 127, 128), True, top_k=8)
 
     def test_moe_packed_fp16_large_activations(self):
         formats = ((1, 1, 2),) * 3
@@ -3509,7 +3570,7 @@ class TestGgufPackedOps(unittest.TestCase):
                 ],
             )
             session = _session(model, "CUDAExecutionProvider")
-            for m in (1, 3, 8, 9, 65):
+            for m in (1, 3, 8, 9, 16, 24, 32, 64, 65):
                 with self.subTest(dtype=dtype, m=m):
                     x = _round_to_dtype(rng.uniform(-0.125, 0.125, (m, width)).astype(np.float32), dtype)
                     w = _round_to_dtype(rng.uniform(-0.125, 0.125, (experts, width)).astype(np.float32), dtype)
@@ -4916,6 +4977,118 @@ class TestPtq1AndFastWalshHadamard(unittest.TestCase):
                     # Only test all dtypes/modes thoroughly on block_size=1024; sample float16/float32 on others for speed.
                     if block_size != 1024 and dtype == TensorProto.FLOAT16:
                         break
+
+
+@unittest.skipIf("CUDAExecutionProvider" not in ort.get_available_providers(), "CUDAExecutionProvider is required")
+class TestMamba2VerifyBatched(unittest.TestCase):
+    def test_mamba2_verify_batched_continuous_batching_parity(self):
+        self._mamba2_verify_batched_parity(
+            8,
+            (
+                ([8, 8, 8], [2, 0, 4], [3, 7, 1]),
+                ([8, 53, 5], [4, 1, 2], [6, 0, 2]),
+            ),
+        )
+
+    def test_mamba2_verify_batched_single_slot_parity(self):
+        self._mamba2_verify_batched_parity(
+            1,
+            tuple((rows, [2, 0], [0, 0]) for rows in ([1, 5], [1, 2], [2, 0], [0, 2], [1, 1])),
+        )
+
+    def test_mamba2_verify_batched_prefill_invalid_selector_parity(self):
+        # 25 rows exceed the 8 * batch_size decode cutoff without changing the prefix-sum contract.
+        self._mamba2_verify_batched_parity(8, (([8, 8, 9], [1, -1, 3], [2, 0, 9]),))
+
+    def _mamba2_verify_batched_parity(self, slots, cases):
+        if not _cuda_bf16_supported():
+            self.skipTest("Requires CUDA SM80+")
+        rng = np.random.default_rng(2036)
+        heads, groups, num_banks = 4, 2, 5
+        di = heads * 64
+        channels = di + 2 * groups * 128
+        stride = di + channels + heads
+        single_sess = _session(
+            _mamba2_verify_model(heads, groups, slots, include_readout=True), "CUDAExecutionProvider"
+        )
+        batched_sess = _session(_mamba2_verify_batched_model(heads, groups, slots), "CUDAExecutionProvider")
+
+        cw = rng.standard_normal((channels, 4), dtype=np.float32) * 0.2
+        cb = rng.standard_normal((channels,), dtype=np.float32) * 0.1
+        dt_b = rng.standard_normal((heads,), dtype=np.float32) * 0.1
+        a_neg = -np.abs(rng.uniform(0.05, 0.5, size=(heads,)).astype(np.float32))
+        d_skip = rng.uniform(0.1, 0.5, size=(heads,)).astype(np.float32)
+        norm_w = rng.uniform(0.5, 1.5, size=(di,)).astype(np.float32)
+
+        for seq_rows, active_slots, sel_rows in cases:
+            with self.subTest(slots=slots, seq_rows=seq_rows):
+                cu = np.array([0, *np.cumsum(seq_rows)], dtype=np.int32)
+                total_rows = int(cu[-1])
+                proj = rng.standard_normal((total_rows, stride), dtype=np.float32) * 0.25
+                conv_banks = _round_to_dtype(
+                    rng.standard_normal((num_banks, slots, channels, 3), dtype=np.float32) * 0.1,
+                    TensorProto.BFLOAT16,
+                )
+                ssm_banks = rng.standard_normal((num_banks, slots, heads, 128, 64), dtype=np.float32) * 0.05
+
+                y_b, conv_b, ssm_b, xbc_b, readout_b = batched_sess.run(
+                    None,
+                    {
+                        "proj_f": proj,
+                        "conv_in_f": conv_banks,
+                        "ssm_in": ssm_banks,
+                        "cw_f": cw,
+                        "cb_f": cb,
+                        "dt_bias": dt_b,
+                        "A_neg": a_neg,
+                        "D": d_skip,
+                        "norm_w": norm_w,
+                        "state_row": np.array(sel_rows, dtype=np.int32),
+                        "cu_seqlens": cu,
+                        "state_slots": np.array(active_slots, dtype=np.int32),
+                    },
+                )
+
+                ref_conv = conv_banks.copy()
+                ref_ssm = ssm_banks.copy()
+                ref_y = []
+                ref_readout = []
+                for idx, (slot, sel) in enumerate(zip(active_slots, sel_rows, strict=True)):
+                    if seq_rows[idx] == 0:
+                        continue
+                    seq = slice(cu[idx], cu[idx + 1])
+                    valid_bank = 0 <= slot < num_banks
+                    if not valid_bank or not 0 <= sel < slots:
+                        self.assertTrue(np.isnan(xbc_b[seq]).all())
+                    if not valid_bank:
+                        rejected = np.full((seq_rows[idx], di), np.nan, dtype=np.float32)
+                        ref_y.append(rejected)
+                        ref_readout.append(rejected)
+                        continue
+                    yi, ci, si, ri = single_sess.run(
+                        None,
+                        {
+                            "proj_f": proj[seq],
+                            "conv_in_f": conv_banks[slot],
+                            "ssm_in": ssm_banks[slot],
+                            "cw_f": cw,
+                            "cb_f": cb,
+                            "dt_bias": dt_b,
+                            "A_neg": a_neg,
+                            "D": d_skip,
+                            "norm_w": norm_w,
+                            "state_row": np.array([sel], dtype=np.int32),
+                        },
+                    )
+                    ref_y.append(yi)
+                    ref_readout.append(ri)
+                    ref_conv[slot] = ci
+                    ref_ssm[slot] = si
+
+                np.testing.assert_array_equal(y_b, np.concatenate(ref_y, axis=0))
+                np.testing.assert_array_equal(conv_b, ref_conv)
+                np.testing.assert_array_equal(ssm_b, ref_ssm)
+                np.testing.assert_array_equal(readout_b, np.concatenate(ref_readout, axis=0))
 
 
 if __name__ == "__main__":
