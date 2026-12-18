@@ -84,7 +84,8 @@ $MAIN {
     let curr = t % 2;
 
     // Prefetch the next B tile into registers. mm_readB returns zero past dim_inner, so the prefetch in the last
-    // iteration is harmless.
+    // iteration is harmless. Skipping it (and the write-back and barrier below) on the last tile was measured 4-5%
+    // slower on Arc A770, so the loop body stays unconditional.
     var next_b: array<array<b_value_t, b_col_loads>, b_rows_per_invocation>;
     loop(b_row_i, 0, b_rows_per_invocation) {
       loop(b_col_i, 0, b_col_loads) {

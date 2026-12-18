@@ -28,7 +28,8 @@ static_assert(kAVec4LanesPerRow <= 8, "the lanes loading one row of A must fit i
 
 }  // namespace
 
-bool CanApplySubgroup(ComputeContext& context, int64_t M, int64_t N, int64_t K, bool transA, bool transB) {
+bool CanApplySubgroup(ComputeContext& context, int64_t M, int64_t N, int64_t K, bool transA, bool transB,
+                      bool packed_can_split_k) {
   if (context.AdapterInfo().vendor != std::string_view{"intel"} ||
       !context.HasFeature(wgpu::FeatureName::Subgroups) ||
       M < 64 || N < 512 || K < 32 || transA || transB) {
@@ -39,7 +40,11 @@ bool CanApplySubgroup(ComputeContext& context, int64_t M, int64_t N, int64_t K, 
       !UseMatMulSubgroup16Kernel(context.AdapterInfo().architecture, *subgroup_size)) {
     return true;
   }
-  // Split-K beats the subgroup-16 kernel for small outputs with a long K. Mirror the packed Gemm's decision.
+  // Split-K beats the subgroup-16 kernel for small outputs with a long K, so those products are left to the packed
+  // Gemm. This must agree with when ApplyGemmPacked uses Split-K, which it does only for floating point data.
+  if (!packed_can_split_k) {
+    return true;
+  }
   const bool is_vec4 = K % 4 == 0 && N % 4 == 0;
   return context.KernelContext().GetUseDeterministicCompute() ||
          !context.GetSplitKConfig().UseSplitK(is_vec4, ActivationKind::None, /*batch_size*/ 1,
@@ -92,7 +97,8 @@ Status MakeMatMulSubgroupSource(ShaderHelper& shader,
                                 bool transpose_a,
                                 bool transpose_b,
                                 float alpha,
-                                bool need_handle_matmul) {
+                                bool need_handle_matmul,
+                                bool use_separate_accumulators) {
   ORT_UNUSED_PARAMETER(transpose_a);
   ORT_UNUSED_PARAMETER(transpose_b);
 
@@ -101,6 +107,8 @@ Status MakeMatMulSubgroupSource(ShaderHelper& shader,
   ORT_RETURN_IF_NOT(elements_per_thread_x == 4 && elements_per_thread_y >= 1,
                     "Unsupported elements_per_thread for the subgroup MatMul: ", elements_per_thread_x, "x",
                     elements_per_thread_y);
+  ORT_RETURN_IF_NOT(!use_separate_accumulators || (!is_vec4 && !a_vec4 && elements_per_thread_y == 8),
+                    "Separate accumulators require scalar A/B loads and eight rows per invocation.");
 
   // The vec4 cooperative-load path distributes the rows evenly across the lane groups of every supported subgroup
   // size (up to 32 / 8 groups), so it requires rows to be a positive multiple of that. This holds today because
@@ -148,6 +156,7 @@ Status MakeMatMulSubgroupSource(ShaderHelper& shader,
                              WGSL_TEMPLATE_PARAMETER(rows_per_invocation, elements_per_thread_y),
                              WGSL_TEMPLATE_PARAMETER(tile_k, kTileK),
                              WGSL_TEMPLATE_PARAMETER(use_f32_accumulation, use_f32_accumulation),
+                             WGSL_TEMPLATE_PARAMETER(use_separate_accumulators, use_separate_accumulators),
                              WGSL_TEMPLATE_PARAMETER(workgroup_cols, kSubgroupLogicalWorkGroupSizeX),
                              WGSL_TEMPLATE_PARAMETER(workgroup_rows, kSubgroupLogicalWorkGroupSizeY));
 }
