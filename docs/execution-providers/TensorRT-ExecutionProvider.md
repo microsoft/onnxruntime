@@ -191,6 +191,9 @@ Ort::ThrowOnError(api.GetTensorRTProviderOptionsAsString(tensorrt_options,      
 | Set path to store cached TensorRT engines          | [trt_engine_cache_path](./TensorRT-ExecutionProvider.md#trt_engine_cache_path)             | string |
 | Set prefix for cached engine files                 | [trt_engine_cache_prefix](./TensorRT-ExecutionProvider.md#trt_engine_cache_prefix)         | string |
 | Maximize engine compatibility across Ampere+ GPUs  | [trt_engine_hw_compatible](./TensorRT-ExecutionProvider.md#trt_engine_hw_compatible)       | bool   |
+| Write an EP context (embedded engine) model        | [trt_dump_ep_context_model](./TensorRT-ExecutionProvider.md#trt_dump_ep_context_model)     | bool   |
+| Set file or folder for the EP context model        | [trt_ep_context_file_path](./TensorRT-ExecutionProvider.md#trt_ep_context_file_path)       | string |
+| Store engine path or engine data in the model      | [trt_ep_context_embed_mode](./TensorRT-ExecutionProvider.md#trt_ep_context_embed_mode)     | int    |
 |                                                    |                                                                                            |        |
 | **Precision and Performance**                      |                                                                                            |        |
 | Set TensorRT EP GPU memory usage limit             | [trt_max_workspace_size](./TensorRT-ExecutionProvider.md#trt_max_workspace_size)           | int    |
@@ -359,12 +362,39 @@ TensorRT configurations can be set by execution provider options. It's useful wh
 
 
 * Description: specify path for TensorRT engine and profile files if `trt_engine_cache_enable` is `True`, or path for INT8 calibration table file if `trt_int8_enable` is `True`.
+  * Default value: empty, which means the current working directory. A relative path is relative to the current working directory, not to the model file.
+  * If `trt_dump_ep_context_model` is `True` and the engine cache is on, this path must be relative and is relative to the folder of the EP context model instead. See [Where cache files are stored](#where-cache-files-are-stored).
 
 ##### trt_engine_cache_prefix 
 
 
 * Description: customize engine cache prefix when `trt_engine_cache_enable` is `True`.
   * ORT-TRT will only reuse existing engine cache with customized prefix if the same prefix is assigned in `trt_engine_cache_prefix`. If this option is empty, new engine cache with default prefix will be generated.
+  * Default value: empty. The default file name starts with `TensorrtExecutionProvider_TRTKernel_graph_<graph name>`. A custom prefix replaces this part. The hash that follows it is kept. See [Where cache files are stored](#where-cache-files-are-stored).
+  * The prefix is only used for `.engine` and `.profile` files. It is not used for the timing cache or for the EP context model file name.
+
+##### trt_dump_ep_context_model
+
+
+* Description: when `True`, write an EP context model (the "embedded engine" model, `*_ctx.onnx`). It holds the built engine, or the path of the engine file. Default value: `False`.
+  * With `trt_ep_context_embed_mode` 0, the engine cache is turned on automatically, so you do not need to set `trt_engine_cache_enable`.
+  * Check [TensorRT EP Caches](#tensorrt-ep-caches) for details.
+
+##### trt_ep_context_file_path
+
+
+* Description: file or folder for the EP context model when `trt_dump_ep_context_model` is `True`. Default value: empty.
+  * Empty: the file is `<model file name without extension>_ctx.onnx` in the current working directory.
+  * An existing folder, or a value without a file extension: the file is `<model file name without extension>_ctx.onnx` in that folder. ORT creates the folder if it does not exist.
+  * Anything else is used as the file path.
+  * If the session was created from bytes, there is no model file name and the default file name is just `_ctx.onnx`. Set a full file path in this case.
+
+##### trt_ep_context_embed_mode
+
+
+* Description: how the engine is stored in the EP context model. Only used when `trt_dump_ep_context_model` is `True`. Default value: 0.
+  * 0: the model stores the path of the engine file, relative to the folder of the EP context model.
+  * 1: the model stores the engine itself.
 
 ##### trt_dump_subgraphs
 
@@ -397,7 +427,8 @@ TensorRT configurations can be set by execution provider options. It's useful wh
 
 
 * Description: specify path for TensorRT timing cache if `trt_timing_cache_enable` is `True`.
-  * Not specifying a `trt_timing_cache_path` will result in using the working directory  
+  * Default value: empty, which means the value of `trt_engine_cache_path` is used. If both are empty, the current working directory is used. A relative path is relative to the current working directory.
+  * The file name is `TensorrtExecutionProvider_cache_sm<compute capability>.timing`.
 
 ##### trt_force_timing_cache
 
@@ -621,18 +652,16 @@ Following numbers are measured from initializing session with TRT EP for SD UNet
   - `trt_engine_cache_path = .\trt_engines`
 * Use Embed Engine (_ctx.onnx):
   - Get the embed engine model via warmup run with the original model
-  - `trt_engine_cache_enable = true`
   - `trt_dump_ep_context_model = true`
-  - `trt_ep_context_file_path = .\`
+  - `trt_ep_context_file_path = .\` (optional, see below)
+  - `trt_engine_cache_enable = true` (with `trt_ep_context_embed_mode = 0`, the default, it is turned on for you)
+  - `trt_engine_cache_path` is optional. Here it is a folder inside the folder of the embed engine model, not inside the working directory.
   - Will be generated with inputs/outputs identical to original model
-  - Run the embed engine model as the original model !
+  - Run the embed engine model as the original model ! The cache options above are not needed for this run.
 
-The folder structure of the caches:
+The exact rules for folders and file names are in [Where cache files are stored](#where-cache-files-are-stored).
 
-![image](https://github.com/microsoft/onnxruntime/assets/54722500/5be4a087-79c8-4d34-af8b-75138642079c)
-
-
-With the following command, the embedded engine model (`model_ctx.onnx`) will be generated along with the engine cache in the same directory.
+With the following command, the embedded engine model (`model_ctx.onnx`) will be generated along with the engine cache in the current working directory. The commands below assume they are run from `/model_database/transformer_model`.
 
 Note: The example does not specify `trt_engine_cache_path` because `onnxruntime_perf_test` requires a specific folder structure to run the inference. However, we still recommend specifying `trt_engine_cache_path` to better organize the caches.
 ```bash
@@ -643,10 +672,74 @@ Once the inference is complete, the embedded engine model is saved to disk. User
 $./onnxruntime_perf_test -e tensorrt -r 1 /model_database/transformer_model/model_ctx.onnx
 ```
 
+### Where cache files are stored
+
+This section lists where the TensorRT EP reads and writes each file. "Model file" means the file the session was created from. If the session was created from bytes (for example `InferenceSession(model_bytes)` in Python, or the `Ort::Session` constructor that takes a buffer in C++), there is no model file name and no model folder. For the EP context model format in general, see [EP Context Design](./EP-Context-Design.md).
+
+**Engine cache** (`.engine` files, plus `.profile` files for dynamic input shapes)
+* Folder: `trt_engine_cache_path`. Empty means the current working directory. A relative path is relative to the current working directory, not to the model file. The EP context settings below change this.
+* File name: `<name>_sm<compute capability>.engine`, or `<name>_sm80+.engine` when `trt_engine_hw_compatible` is on.
+  * Default `<name>`: `TensorrtExecutionProvider_TRTKernel_graph_<graph name>_<hash>_<partition index>_<fused node id>`, followed by the precision (`_fp16`, `_int8`, ...) if one is enabled. The TensorRT EP numbers the TensorRT partitions of the graph from 0. ORT adds the fused node id, a counter that is unique in the whole model. A model that runs fully on TensorRT has one partition, and its name usually ends in `_0_0`. A model with several TensorRT partitions gets one engine file per partition, with different numbers. Partitions inside a control flow subgraph use `subgraph` instead of `graph`.
+  * With `trt_engine_cache_prefix`: `<prefix>_<hash>_<partition index>`, followed by the precision. The fused node id is left out.
+  * The hash is computed from the model file name, the names of the graph inputs and node outputs, the OS, and the ORT, CUDA and TensorRT versions. Weight values are not part of it. When the session is created from bytes, there is no file name to hash. Two models with the same graph and different weights then get the same engine file name. Give each of them its own `trt_engine_cache_path` or `trt_engine_cache_prefix`.
+
+**Timing cache**
+* Folder: `trt_timing_cache_path`. If it is empty, `trt_engine_cache_path` is used, and if that is also empty, the current working directory. Relative paths are relative to the current working directory, also when an EP context model is written.
+* File name: `TensorrtExecutionProvider_cache_sm<compute capability>.timing`. It does not depend on the model.
+
+**Writing an EP context model** (`trt_dump_ep_context_model = true`)
+* File: set by [trt_ep_context_file_path](#trt_ep_context_file_path). When the session is created from bytes, set it to a full file name, for example `trt_out/model_ctx.onnx`. `trt_engine_cache_prefix` is not used in this name.
+* Engine folder, when engine caching is on (it is always on with `trt_ep_context_embed_mode = 0`): `trt_engine_cache_path` is joined to the folder of the EP context model. With `trt_out/model_ctx.onnx` and `trt_engine_cache_path = engines`, the engines go to `trt_out/engines`. With an empty `trt_engine_cache_path`, they go to `trt_out`.
+* With `trt_ep_context_embed_mode = 0`, `trt_engine_cache_path` must be a relative path without `..`. Otherwise the EP context model is still written, but loading it fails, because the engine path stored in the model is outside the model folder.
+* With `trt_ep_context_embed_mode = 1`, the engine is stored inside the EP context model, and loading it does not read any engine file. You do not need engine caching or `trt_engine_cache_path` for this mode.
+* With `trt_ep_context_embed_mode = 0`, the EPContext node stores `<trt_engine_cache_path>/<engine file name>` in its `ep_cache_context` attribute. With `trt_ep_context_embed_mode = 1`, it stores the engine itself.
+* With dynamic input shapes, the engine is built during the first `Run()`, not when the session is created, unless you give explicit shape profiles (`trt_profile_min_shapes`, `trt_profile_max_shapes`, `trt_profile_opt_shapes`) that cover every dynamic input. With such profiles, the engine is built when the session is created. Without them, run inference once before you copy the files. With `trt_ep_context_embed_mode = 1`, the EP context model is only written after that first `Run()`.
+
+**Loading an EP context model**
+* The cache options are not needed.
+* With `embed_mode = 0`, the engine file is the folder of the EP context model file joined with `ep_cache_context`. The file must exist and must be inside that folder.
+* If the EP context model is loaded from bytes, there is no model folder, and the engine path is resolved against the current working directory. The TensorRT EP does not use the `ep.context_file_path` session option to find the engine.
+
+Example: write an EP context model from a model passed as bytes, then load it. The process runs in `/work`.
+
+```python
+import os
+import onnxruntime as ort
+
+os.makedirs("trt_out", exist_ok=True)
+with open("models/model.onnx", "rb") as f:
+    model_bytes = f.read()
+
+trt_options = {
+    "trt_dump_ep_context_model": True,
+    "trt_ep_context_file_path": "trt_out/model_ctx.onnx",  # relative to the working directory
+    "trt_engine_cache_path": "engines",                    # relative to trt_out/
+    "trt_timing_cache_enable": True,
+    "trt_timing_cache_path": "trt_timing",                 # relative to the working directory
+}
+sess = ort.InferenceSession(model_bytes, providers=[("TensorrtExecutionProvider", trt_options)])
+# For dynamic input shapes without explicit shape profiles, call sess.run(...) once here.
+
+# Later: load the EP context model from its file. The engine is found next to it.
+sess = ort.InferenceSession("trt_out/model_ctx.onnx", providers=["TensorrtExecutionProvider"])
+```
+
+On a GPU with compute capability 8.6, for a model that runs fully on TensorRT (one partition), this gives:
+
+```
+/work/
+├── trt_out/
+│   ├── model_ctx.onnx          # ep_cache_context = "engines/TensorrtExecutionProvider_..._sm86.engine"
+│   └── engines/
+│       └── TensorrtExecutionProvider_TRTKernel_graph_<graph name>_<hash>_0_0_sm86.engine
+└── trt_timing/
+    └── TensorrtExecutionProvider_cache_sm86.timing
+```
+
 ### More about Embedded engine model / EPContext model
 * One constraint is that the entire model needs to be TRT eligible
 * When running the embedded engine model, the default setting is `trt_ep_context_embed_mode=0`, where the engine cache path is embedded and TRT EP will look for the engine cache on the disk. Alternatively, users can set `trt_ep_context_embed_mode=1`, embedding the entire engine binary data as a string in the model. However, this mode increases initialization time due to ORT graph optimization hashing the long string. Therefore, we recommend using `trt_ep_context_embed_mode=0`.
-* The default name of an embedded engine model will have `_ctx.onnx` appended to the end. Users can specify `trt_ep_context_file_path=my_ep_context_model.onnx` to overwrite this default name.
+* The default name of an embedded engine model is the model file name without its extension, with `_ctx.onnx` appended (`model.onnx` gives `model_ctx.onnx`). Users can specify `trt_ep_context_file_path=my_ep_context_model.onnx` to overwrite this default name. If the session was created from bytes, the default name is only `_ctx.onnx`, so set `trt_ep_context_file_path` in that case.
 * If an embedded engine is used the library **`nvinfer_builder_resource` of TensorRT is not required**, which is by far the largest library. This enables the case of shipping a minimal set of libraries in the case that a fixed set of models is used which are packaged as precompield engine.
 * Besides everything that embedded engines enable to accelerate the load time, they also **enable packaging an externally compiled engine** using e.g. `trtexec`. A [python script](https://github.com/microsoft/onnxruntime/blob/main/onnxruntime/python/tools/tensorrt/gen_trt_engine_wrapper_onnx_model.py) that is capable of packaging such a precompiled engine into an ONNX file is included in the python tools.
 
