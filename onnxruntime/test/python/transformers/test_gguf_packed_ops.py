@@ -4543,7 +4543,10 @@ class TestGgufPackedOps(unittest.TestCase):
                 so.add_session_config_entry("ep.cuda.matmul_packed_q8_w8a8_prefill", w8a8_opt)
             so.use_deterministic_compute = deterministic
             prov = [("CUDAExecutionProvider", {"enable_cuda_graph": "1"})] if cuda_graph else ["CUDAExecutionProvider"]
-            return ort.InferenceSession(model.SerializeToString(), sess_options=so, providers=prov)
+            # The kernel falls back to ORT_MATMUL_PACKED_Q8_W8A8_PREFILL when the session option is absent; pin it off
+            # so the default sessions stay on the BF16 path.
+            with mock.patch.dict(os.environ, {"ORT_MATMUL_PACKED_Q8_W8A8_PREFILL": "0"}):
+                return ort.InferenceSession(model.SerializeToString(), sess_options=so, providers=prov)
 
         rng = np.random.default_rng(2052)
         n, k = 128, 128

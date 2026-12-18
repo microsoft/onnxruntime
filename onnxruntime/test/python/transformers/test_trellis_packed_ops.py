@@ -1502,6 +1502,76 @@ class TestExl3MoEPacked(unittest.TestCase):
                     got = sess.run(None, {"X_f32": x, "R_f32": logits})[0]
                     self._check(got, _exl3_moe_reference(x, logits, gate_w, up_w, down_w, 8, dtype))
 
+    def test_trellis_moe_prefill_fc2_pipe_single_tile_batches(self):
+        # A staging budget below one tile makes the FC2 prefill pipe run each 64-route tile in its own batch.
+        _run_trellis_tests_in_subprocess(
+            (
+                "TestExl3MoEPacked.test_exl3_moe_prefill_64_route_tiles_parity",
+                "TestCptcPackedOps.test_cptc_moe_decode_and_prefill_swiglu_and_situ",
+            ),
+            {"ORT_MOE_TRELLIS_PREFILL_STAGING_BYTES": "1"},
+        )
+
+    def test_exl3_moe_split_fc1_bf16_decode_parity(self):
+        """BF16 EXL3 decode with hidden >= inter selects the split FC1 kernels; compare them with the fused kernel."""
+        output_path = os.environ.get("_ORT_TRELLIS_TEST_OUTPUT")
+        if output_path is None:
+            results = {}
+            with tempfile.TemporaryDirectory() as work_dir:
+                for value in ("0", "1"):
+                    path = os.path.join(work_dir, f"{value}.npz")
+                    _run_trellis_tests_in_subprocess(
+                        (f"{type(self).__name__}.{self._testMethodName}",),
+                        {"ORT_MOE_TRELLIS_SPLIT_FC1": value, "_ORT_TRELLIS_TEST_OUTPUT": path},
+                    )
+                    with np.load(path) as outputs:
+                        results[value] = {key: outputs[key] for key in outputs.files}
+            fused, split = results["0"], results["1"]
+            self.assertEqual(fused.keys(), split.keys())
+            for case in fused:
+                with self.subTest(case=case):
+                    np.testing.assert_allclose(split[case], fused[case], rtol=1e-2, atol=1e-3)
+            return
+
+        rng = np.random.default_rng(202617)
+        hidden, inter, gu_scale = 512, 256, 0.5
+        results = {}
+        for rate_idx, rates in enumerate(((2.5, 4), (3, 2.5))):
+            gate, gate_w = _make_exl3_moe_bank(rng, self.num_experts, rates[0], hidden, inter)
+            up, up_w = _make_exl3_moe_bank(rng, self.num_experts, rates[0], hidden, inter)
+            down, down_w = _make_exl3_moe_bank(rng, self.num_experts, rates[1], inter, hidden)
+            model = _exl3_moe_model(
+                self.num_experts,
+                hidden,
+                inter,
+                self.top_k,
+                TensorProto.BFLOAT16,
+                (_exl3_type(rates[0]), _exl3_type(rates[1])),
+                (gate.shape[2], down.shape[2]),
+                initializers=(gate, up, down),
+            )
+            moe_node = next(node for node in model.graph.node if node.op_type == "MoEPacked")
+            moe_node.input.extend(["", "GUScale"])
+            model.graph.input.append(helper.make_tensor_value_info("GUScale", TensorProto.FLOAT, [self.num_experts]))
+            sess = _create_session(model, "CUDAExecutionProvider")
+            # Fewer than 256 routes stay on the decode kernels; these row counts leave partial route tiles.
+            for rows in (1, 3, 17):
+                with self.subTest(rates=rates, rows=rows):
+                    x = rng.normal(0.0, 0.3, size=(rows, hidden)).astype(np.float32)
+                    logits = rng.normal(0.0, 1.0, size=(rows, self.num_experts)).astype(np.float32)
+                    feeds = {
+                        "X_f32": x,
+                        "R_f32": logits,
+                        "GUScale": np.full(self.num_experts, gu_scale, dtype=np.float32),
+                    }
+                    got = sess.run(None, feeds)[0]
+                    ref = _exl3_moe_reference(
+                        x, logits, gate_w * gu_scale, up_w * gu_scale, down_w, self.top_k, TensorProto.BFLOAT16
+                    )
+                    self._check(got, ref)
+                    results[f"r{rate_idx}_{rows}"] = got
+        np.savez(output_path, **results)
+
     def test_trellis_moe_prefill_128_route_tiles_without_pipe(self):
         # The dispatch switches are cached at first use, so test the non-pipelined tiles in a fresh process. The CPTC
         # test covers full and partial 128-route tiles with fractional rates, SwiGLU and SiTU.

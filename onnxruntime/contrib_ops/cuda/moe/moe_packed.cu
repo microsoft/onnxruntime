@@ -5618,8 +5618,15 @@ size_t GetTrellisPrefillPipeWorkspaceBytes(const MoEPackedParams& params, int to
 
   const int tiles = std::min((total_routes + 63) / 64 + params.num_experts, total_routes);
   const size_t tile_rows = static_cast<size_t>(tiles) * 64;
-  return AlignUpWorkspace(tile_rows * params.inter_size, act_elem_bytes) +
-         AlignUpWorkspace(tile_rows * (params.inter_size / 128), sizeof(float));
+  const size_t full_bytes = AlignUpWorkspace(tile_rows * params.inter_size, act_elem_bytes) +
+                            AlignUpWorkspace(tile_rows * (params.inter_size / 128), sizeof(float));
+  // FC2 runs the pipelined tiles in batches that fit this staging buffer, so cap it to keep large prefills from
+  // reserving memory for every tile. 512 bytes cover the 256-byte alignment of both regions.
+  static const size_t staging_budget_bytes = static_cast<size_t>(std::max<int64_t>(
+      0, ParseEnvironmentVariableWithDefault<int64_t>("ORT_MOE_TRELLIS_PREFILL_STAGING_BYTES", int64_t{64} << 20)));
+  const size_t per_tile_bytes = size_t{64} * params.inter_size * act_elem_bytes +
+                                static_cast<size_t>(params.inter_size / 128) * 64 * sizeof(float);
+  return std::min(full_bytes, std::max(staging_budget_bytes, per_tile_bytes + 512));
 }
 
 template <typename CudaT>
