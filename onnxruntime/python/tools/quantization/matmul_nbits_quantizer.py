@@ -1323,6 +1323,12 @@ class DefaultWeightOnlyQuantizer:
             logger.info("Gather doesn't have const weight. Skip quantization.")
             return [node]  # only care about constant weight
 
+        # GatherBlockQuantized uses the original data type for both scales and output.
+        data_type = data_tensorproto.data_type
+        if data_type not in (TensorProto.FLOAT, TensorProto.FLOAT16, TensorProto.BFLOAT16):
+            logger.info("Skipping Gather quantization for %s data.", TensorProto.DataType.Name(data_type))
+            return [node]
+
         data_ndarray = onnx.numpy_helper.to_array(data_tensorproto)
         data_rank = len(data_ndarray.shape)
         quantize_axis = self.config.quant_axes.get("Gather", 1)
