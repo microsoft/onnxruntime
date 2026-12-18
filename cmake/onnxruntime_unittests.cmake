@@ -1709,6 +1709,7 @@ block()
     else()
       set(ep_op_conformance_output_dir ${CMAKE_CURRENT_BINARY_DIR})
     endif()
+
     set(ep_op_conformance_cases_dir ${ep_op_conformance_output_dir}/testdata/ep_op_conformance/cases)
     # The built-in profiles live in onnxruntime/test/ep_op_conformance/profiles rather than in onnxruntime/test/testdata,
     # because the general test data copy only adds and overwrites files and never deletes them. Copying the profiles
@@ -1723,6 +1724,7 @@ block()
     set(ep_op_conformance_input_list ${CMAKE_CURRENT_BINARY_DIR}/ep_op_conformance_inputs.txt)
     file(CONFIGURE OUTPUT ${ep_op_conformance_input_list}
          CONTENT "${ep_op_conformance_definitions}\n${ep_op_conformance_profiles}\n")
+
     add_custom_command(
       OUTPUT ${ep_op_conformance_cases_stamp}
       COMMAND ${CMAKE_COMMAND} -E rm -rf ${ep_op_conformance_cases_dir} ${ep_op_conformance_profiles_dir}
@@ -1734,9 +1736,11 @@ block()
               ${ep_op_conformance_input_list}
       COMMENT "Generating EP op conformance test cases and copying built-in profiles"
       VERBATIM)
+
     add_custom_target(onnxruntime_ep_op_conformance_test_cases DEPENDS ${ep_op_conformance_cases_stamp})
     set_target_properties(onnxruntime_ep_op_conformance_test_cases PROPERTIES FOLDER "ONNXRuntimeTest")
     add_dependencies(${onnxruntime_provider_test_target} onnxruntime_ep_op_conformance_test_cases)
+
     # Lets the EP op conformance host fail, rather than skip, when cases were expected but are missing at run time.
     # Set on that source file only, so toggling the option does not rebuild the whole test target.
     set_source_files_properties(${TEST_SRC_DIR}/providers/ep_op_conformance_test.cc PROPERTIES
@@ -1747,6 +1751,7 @@ block()
       set_property(TARGET ${onnxruntime_provider_test_target} APPEND PROPERTY
         LINK_DEPENDS ${ep_op_conformance_cases_stamp})
     endif()
+
     if (IOS)
       # Replace rather than merge, so cases and profiles removed from the source don't remain in the app.
       add_custom_command(
