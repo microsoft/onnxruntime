@@ -2612,7 +2612,7 @@ endif()
     set_target_properties(onnxruntime_mlas_test PROPERTIES FOLDER "ONNXRuntimeTest")
     if (onnxruntime_RUN_MLAS_TESTS)
       # The full suite is too slow for per-PR ARM64 CI, so focus on activation, FP16, and KleidiAI depthwise paths.
-      set(onnxruntime_mlas_test_args "--gtest_filter=*FP16*:*Fp16*:Exp.*:Softmax*:Activation*:MlasKleidiDepthwiseTest.*")
+      set(onnxruntime_mlas_test_args "--gtest_filter=*FP16*:*Fp16*:HalfAttn*:Exp.*:Softmax*:Activation*:MlasKleidiDepthwiseTest.*")
       if (onnxruntime_GENERATE_TEST_REPORTS)
         list(APPEND onnxruntime_mlas_test_args
           "--gtest_output=xml:$<SHELL_PATH:$<TARGET_FILE:onnxruntime_mlas_test>.$<CONFIG>.results.xml>")
