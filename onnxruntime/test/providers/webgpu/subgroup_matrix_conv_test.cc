@@ -294,9 +294,17 @@ void RunLargeConvCase(const LargeConvCase& c) {
               c.weight_is_initializer);
 }
 
-// Shapes the Xe3-LPG selector gives the shared-memory staged tiling: outputs of at least
-// 24 tiles of 128x64 (384 hardware subgroups / 16 per workgroup), K a multiple of 16 and
-// at least 64, Cin % 4 == 0 and, for HWIO, Cout % 4 == 0.
+#if !defined(DISABLE_CONTRIB_OPS)
+// Activation of the HWIO cases. The weight stays HWIO only when Im2ColMatMul does not take the
+// Conv (PrePackInternal packs OHWI otherwise), and that depends on the fused activation, see
+// IsActivationSupported in nn/im2col_matmul.cc. Keep this one Im2ColMatMul does not fuse, or
+// the HWIO cases silently run with an OHWI weight.
+constexpr const char* kHwioActivation = "Softplus";
+#endif
+
+// Shapes the Xe3-LPG selector gives the shared-memory staged tiling: at least 48 output
+// rows, outputs of at least 24 tiles of 128x64 (384 hardware subgroups / 16 per workgroup),
+// K a multiple of 16 and at least 64, Cin % 4 == 0 and, for HWIO, Cout % 4 == 0.
 std::vector<LargeConvCase> StagedConvCases() {
   std::vector<LargeConvCase> cases = {
       {"full tiles", 1, 16, 64, 64, 64, 3, 3, 1, 1, 1, false, "", true, false},
@@ -311,7 +319,7 @@ std::vector<LargeConvCase> StagedConvCases() {
   };
 #if !defined(DISABLE_CONTRIB_OPS)
   // HWIO weight, with a partial N tile and a bias.
-  cases.push_back({"HWIO weight, partial N tile, bias", 1, 16, 64, 64, 68, 3, 3, 1, 1, 1, true, "HardSwish", true, true});
+  cases.push_back({"HWIO weight, partial N tile, bias", 1, 16, 64, 64, 68, 3, 3, 1, 1, 1, true, kHwioActivation, true, true});
 #endif
   return cases;
 }
@@ -326,7 +334,7 @@ std::vector<LargeConvCase> DirectOnlyConvCases() {
   };
 #if !defined(DISABLE_CONTRIB_OPS)
   // HWIO with Cout % 4 != 0: the staged weight copy is vec4 along N.
-  cases.push_back({"HWIO, Cout % 4 != 0", 1, 16, 64, 64, 66, 3, 3, 1, 1, 1, true, "HardSwish", true, true});
+  cases.push_back({"HWIO, Cout % 4 != 0", 1, 16, 64, 64, 66, 3, 3, 1, 1, 1, true, kHwioActivation, true, true});
 #endif
   return cases;
 }
@@ -395,6 +403,13 @@ TEST(SubgroupMatrixConvStagedTiling, LeftToDirectTilingOtherwise) {
   EXPECT_TRUE(SelectConvStagedTiling(kXe3Lpg, min_tiles * 128, 64, 144, 1).has_value());
   EXPECT_FALSE(SelectConvStagedTiling(kXe3Lpg, (min_tiles - 1) * 128, 64, 144, 1).has_value());
   EXPECT_TRUE(SelectConvStagedTiling(kXe3Lpg, (min_tiles / 2) * 128, 64, 144, 2).has_value());
+
+  // Fewer than 48 rows per image stay direct even when N or batch fills the GPU: the 128 row M
+  // tile would be mostly zero padding and split-K lost. Every other gate passes in these shapes.
+  EXPECT_TRUE(SelectConvStagedTiling(kXe3Lpg, 48, min_tiles * 64, 144, 1).has_value());
+  EXPECT_FALSE(SelectConvStagedTiling(kXe3Lpg, 47, min_tiles * 64, 144, 1).has_value());
+  EXPECT_TRUE(SelectConvStagedTiling(kXe3Lpg, 48, 64, 64, min_tiles).has_value());
+  EXPECT_FALSE(SelectConvStagedTiling(kXe3Lpg, 1, 64, 64, min_tiles).has_value());  // 1x1 Conv, large batch
 }
 
 TEST(SubgroupMatrixConvStagedTiling, DeviceLimitGate) {
@@ -432,6 +447,9 @@ TEST(SubgroupMatrixConvStagedTiling, DeviceLimitGate) {
   EXPECT_FALSE(supported([](auto& t) { t.tile_m = 256; }));  // 4 subgroup matrices per subgroup along M
   EXPECT_FALSE(supported([](auto& t) { t.tile_n = 128; }));  // 4 along N
   EXPECT_FALSE(supported([](auto& t) { t.sg_grid_m = 0; }));
+  EXPECT_FALSE(supported([](auto& t) { t.sg_grid_n = 0; }));
+  EXPECT_FALSE(supported([](auto& t) { t.tile_m = 0; }));  // 0 is a multiple of the cell, spans 0 matrices
+  EXPECT_FALSE(supported([](auto& t) { t.tile_n = 0; }));
 }
 
 namespace {

@@ -67,7 +67,7 @@ bool IsConvStagedTilingSupported(const wgpu::Limits& limits, const SubgroupMatri
   const uint32_t cell_m = kM * t.sg_grid_m;
   const uint32_t cell_n = kN * t.sg_grid_n;
   if (t.split_k != 1 || t.tile_k == 0 || t.tile_k % kK != 0 || cell_m == 0 || cell_n == 0 ||
-      t.tile_m % cell_m != 0 || t.tile_n % cell_n != 0 ||
+      t.tile_m == 0 || t.tile_n == 0 || t.tile_m % cell_m != 0 || t.tile_n % cell_n != 0 ||
       t.tile_m / cell_m > 2 || t.tile_n / cell_n > 2) {
     return false;
   }

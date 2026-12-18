@@ -232,11 +232,15 @@ SubgroupMatrixTiling SelectConvTiling(uint32_t N, uint32_t K) {
 // 64x128 and 128x128 tiles and tile_k 16 / 64. Used only when its tile grid
 // fills the GPU; below that the direct tiling's split-K keeps more subgroups
 // busy. K < 64 would leave most of each 32 deep slice zero-filled and is left
-// to the direct tiling too.
+// to the direct tiling too, as are outputs of fewer than kMinM rows per image: a
+// big N or batch can still fill the GPU, but the 128 row M tile is then mostly
+// zero padding and split-K is lost. Measured on Xe3-LPG, Conv is slower with
+// staged at M <= 36 and faster from M = 49 (7x7).
 std::optional<SubgroupMatrixTiling> SelectConvStagedTiling(std::string_view arch, uint32_t M, uint32_t N, uint32_t K,
                                                            uint32_t batch) {
   constexpr uint32_t kTileM = 128, kTileN = 64, kGridM = 8, kGridN = 2;
-  if (arch != gpu_arch::kXe3Lpg || K % kSubgroupMatrixK != 0 || K < 64) {
+  constexpr uint32_t kMinM = 48;
+  if (arch != gpu_arch::kXe3Lpg || M < kMinM || K % kSubgroupMatrixK != 0 || K < 64) {
     return std::nullopt;
   }
   auto tile_count = [](uint32_t dim, uint32_t tile) { return uint64_t{(dim + tile - 1) / tile}; };
