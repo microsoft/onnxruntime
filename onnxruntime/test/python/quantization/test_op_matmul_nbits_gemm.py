@@ -10,13 +10,13 @@ import unittest
 
 import numpy as np
 import onnx
+
+import onnxruntime as ort
 from onnxruntime.quantization.matmul_nbits_quantizer import (
     DefaultWeightOnlyQuantConfig,
     MatMulNBitsQuantizer,
 )
 from onnxruntime.quantization.quant_utils import QuantFormat
-
-import onnxruntime as ort
 
 
 def _build_gemm_model(
