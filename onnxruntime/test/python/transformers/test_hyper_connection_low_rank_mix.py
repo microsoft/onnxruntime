@@ -744,6 +744,17 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
                         np.testing.assert_array_equal(actual[2], expected[2])
                         for result, first in zip(w8a8.run(None, feeds), actual, strict=True):
                             np.testing.assert_array_equal(result, first)
+                        if prologue:
+                            # A NaN from the post-mix makes the row's normalized streams non-finite, so W8A8
+                            # recomputes the row from the inputs after the post-mix.
+                            feeds["prev_block_output"][3, 0] = np.nan
+                            expected = fallback.run(None, feeds)
+                            actual = w8a8.run(None, feeds)
+                            self.assertTrue(np.isnan(actual[0][3]).all())
+                            self.assertTrue(np.isfinite(np.delete(actual[0], 3, axis=0)).all())
+                            np.testing.assert_allclose(actual[0], expected[0], rtol=5e-2, atol=3e-2, equal_nan=True)
+                            np.testing.assert_allclose(actual[1], expected[1], rtol=3e-2, atol=2e-2, equal_nan=True)
+                            np.testing.assert_array_equal(actual[2], expected[2])
         for bad in ("yes", "2"):
             with self.assertRaisesRegex(Exception, HC8_W8A8_OPTION):
                 hc8_session(model, "1", bad)

@@ -4311,9 +4311,13 @@ __global__ void FinalizePostGatePartialsKernel(const float* __restrict__ gate_pa
   gate_out[i] = from_float<T>(u * gate_mul);
 }
 
+// The exceptional-row recompute kernels interleave the rows of a row group over this many blocks (blockIdx.y), so a
+// group with many exceptional rows is not recomputed serially by one block.
+constexpr int kExceptionalRowSlices = 16;
+
 // Recomputes pre_out of the rows whose down activation is non-finite (scale +Inf) from the 16-bit hn and down rows,
-// so signed infinities and Inf * 0 reach the up projection as on the cuBLAS path. Each block checks 256 rows at once
-// and returns unless one of them is non-finite.
+// so signed infinities and Inf * 0 reach the up projection as on the cuBLAS path. Block (x, y) checks rows
+// 256 x + y + kExceptionalRowSlices j at once and returns unless one of them is non-finite.
 template <typename T, int kHidden>
 __global__ void __launch_bounds__(256)
     FixupNonfiniteHcUpRowsKernel(const float* __restrict__ down_scale, const T* __restrict__ down,
@@ -4323,11 +4327,13 @@ __global__ void __launch_bounds__(256)
   constexpr int64_t kK = 4 * kHidden;
   __shared__ bool s_nonfinite[256];
   const int tid = static_cast<int>(threadIdx.x);
+  const int slice = static_cast<int>(blockIdx.y);
   const int64_t row0 = static_cast<int64_t>(blockIdx.x) * 256;
-  const bool mine = row0 + tid < rows && !isfinite(__ldg(&down_scale[row0 + tid]));
+  const bool mine = tid % kExceptionalRowSlices == slice && row0 + tid < rows &&
+                    !isfinite(__ldg(&down_scale[row0 + tid]));
   s_nonfinite[tid] = mine;
   if (__syncthreads_or(mine) == 0) return;
-  for (int i = 0; i < 256; ++i) {
+  for (int i = slice; i < 256; i += kExceptionalRowSlices) {
     if (!s_nonfinite[i]) continue;
     const int64_t r = row0 + i;
     for (int h = tid * 2; h < kHidden; h += 256 * 2) {
@@ -4476,7 +4482,8 @@ __global__ void __launch_bounds__(kHidden / 8, 2)
 //   Inf * 0 therefore match the path without W8A8.
 // - A finite row whose down activation is non-finite (down_amax = +Inf) keeps its INT8 normalized streams; only its
 //   PreMix is recomputed from the exact 16-bit down row, as FixupNonfiniteHcUpRowsKernel does for the fused up path.
-// Each block checks kHidden / 8 rows at once and returns unless one of them is exceptional.
+// Block (x, y) checks rows kHidden / 8 x + y + kExceptionalRowSlices j at once and returns unless one of them is
+// exceptional.
 template <typename T, bool kPost, int kHidden>
 __global__ void __launch_bounds__(kHidden / 8)
     RecomputeExceptionalHc8W8A8RowsKernel(const float* __restrict__ hn_amax, const float* __restrict__ down_amax,
@@ -4497,19 +4504,21 @@ __global__ void __launch_bounds__(kHidden / 8)
   __shared__ float down_s[256];
   __shared__ float sm_red[kWarps];
   __shared__ float inj_s[kWarps][4];
+  static_assert(kBlock % kExceptionalRowSlices == 0, "row slices must divide the row group");
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
+  const int slice = static_cast<int>(blockIdx.y);
 
   const int64_t row0 = static_cast<int64_t>(blockIdx.x) * kBlock;
   unsigned char kind = 0;
-  if (row0 + tid < rows) {
+  if (tid % kExceptionalRowSlices == slice && row0 + tid < rows) {
     kind = !isfinite(__ldg(&hn_amax[row0 + tid])) ? 1 : (!isfinite(__ldg(&down_amax[row0 + tid])) ? 2 : 0);
   }
   s_kind[tid] = kind;
   if (__syncthreads_or(kind != 0) == 0) return;
 
-  for (int i = 0; i < kBlock; ++i) {
+  for (int i = slice; i < kBlock; i += kExceptionalRowSlices) {
     if (s_kind[i] == 0) continue;
     const int64_t row = row0 + i;
     const bool exact_row = s_kind[i] == 1;
@@ -4793,7 +4802,7 @@ Status LaunchHyperConnectionLowRankMixFusedHc8Up(cudaStream_t stream,
       ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
       FinalizePostGatePartialsKernel<T, kNumTiles><<<static_cast<int>(BlocksFor(gate_count)), kThreads, 0, stream>>>(
           gate_partials, tensors.post_gate, gate_count, config.gate_div, config.gate_mul);
-      FixupNonfiniteHcUpRowsKernel<T, kHidden><<<fixup_blocks, 256, 0, stream>>>(
+      FixupNonfiniteHcUpRowsKernel<T, kHidden><<<dim3(fixup_blocks, kExceptionalRowSlices), 256, 0, stream>>>(
           down_sc, down, tensors.up_q8, static_cast<const half*>(tensors.up_scale_f16), hn, tensors.pre_output, rows,
           rank, config.reduction_scale);
       return CUDA_CALL(cudaGetLastError());
@@ -4902,7 +4911,8 @@ Status LaunchHyperConnectionLowRankMixFusedHc8W8A8(cublasHandle_t cublas, cudaSt
 
         // 6. Exact recompute of the rows with non-finite normalized streams or down activations.
         RecomputeExceptionalHc8W8A8RowsKernel<T, kPost, kHidden>
-            <<<static_cast<unsigned>((rows + kHidden / 8 - 1) / (kHidden / 8)), kHidden / 8, 0, stream>>>(
+            <<<dim3(static_cast<unsigned>((rows + kHidden / 8 - 1) / (kHidden / 8)), kExceptionalRowSlices),
+               kHidden / 8, 0, stream>>>(
                 hn_amax, down_amax, streams, prev_out, prev_gate, tensors.norm_scale, hn_i8, nonfinite_down,
                 tensors.down_q8, down_scale, tensors.up_q8, up_scale, tensors.inject_weight, pre_output, post_gate, rows,
                 rank, config.epsilon, config.silu_alpha, config.reduction_scale, config.gate_div, config.gate_mul);
