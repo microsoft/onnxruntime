@@ -988,6 +988,41 @@ def transpose_packed_int4_matrix(packed, rows, cols):
 class DefaultWeightOnlyQuantizer:
     def __init__(self, config: DefaultWeightOnlyQuantConfig):
         self.config = config
+        self._graph_used_names: dict[int, tuple[set[str], int]] = {}
+        self._gemm_weight_cache: dict[tuple, tuple[str, str, str | None, int, int]] = {}
+        self._gemm_bias_cache: dict[tuple[int, str, float], str] = {}
+        self._gemm_beta_scalar_cache: dict[tuple[int, float, str], str] = {}
+
+    def _get_used_names(self, graph: GraphProto) -> set[str]:
+        gid = id(graph)
+        entry = self._graph_used_names.get(gid)
+        if entry is None:
+            used = {init.name for init in graph.initializer}
+            used.update(inp.name for inp in graph.input)
+            used.update(out.name for out in graph.output)
+            for n in graph.node:
+                used.update(n.input)
+                used.update(n.output)
+            self._graph_used_names[gid] = (used, len(graph.initializer))
+            return used
+        used, init_count = entry
+        cur_len = len(graph.initializer)
+        if cur_len > init_count:
+            for i in range(init_count, cur_len):
+                used.add(graph.initializer[i].name)
+            self._graph_used_names[gid] = (used, cur_len)
+        return used
+
+    def _make_unique_name(self, base: str, graph_stack: list[GraphProto], target_graph: GraphProto) -> str:
+        used_sets = [self._get_used_names(g) for g in graph_stack]
+        target_used = self._get_used_names(target_graph)
+        candidate = base
+        idx = 1
+        while any(candidate in s for s in used_sets):
+            candidate = f"{base}_{idx}"
+            idx += 1
+        target_used.add(candidate)
+        return candidate
 
     def qbits_block_quant(self, fp32weight: npt.ArrayLike) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """4b/8b quantize fp32 weight to int4 using C++ kernels."""
@@ -1415,30 +1450,7 @@ class DefaultWeightOnlyQuantizer:
 
         orig_dtype = b_ndarray.dtype
         is_bf16 = orig_dtype == "bfloat16"
-
-        if trans_b != 0:
-            b_ndarray = np.ascontiguousarray(b_ndarray.T)
-
-        if is_bf16:
-            b_ndarray = b_ndarray.astype(np.float32)
-            if alpha != 1.0:
-                b_ndarray = b_ndarray * alpha
-        elif alpha != 1.0:
-            b_ndarray = (b_ndarray.astype(np.float32) * alpha).astype(orig_dtype)
-
-        packed, scales, zero_points = self.qbits_block_quant(b_ndarray)
-        if is_bf16:
-            scales = scales.astype(ml_dtypes.bfloat16)
-
-        suffix = ("_T" if trans_b != 0 else "") + (f"_a{alpha:g}" if alpha != 1.0 else "")
-        base_name = b_tensor.name + suffix
-        existing_inits = {init.name for init in b_graph.initializer}
-
-        def add_init_once(tensor: TensorProto) -> str:
-            if tensor.name not in existing_inits:
-                b_graph.initializer.append(tensor)
-                existing_inits.add(tensor.name)
-            return tensor.name
+        current_graph = graph_stack[-1]
 
         qdq_opt_for_intel_npu_enabled = (
             self.config.quant_format == QuantFormat.QDQ
@@ -1446,37 +1458,85 @@ class DefaultWeightOnlyQuantizer:
             and self.config.is_symmetric
         )
 
-        if self.config.quant_format == QuantFormat.QOperator:
-            b_quant_name = add_init_once(ir.serde.serialize_tensor(ir.Tensor(packed, name=f"{base_name}_Q{bits}")))
-            scales_name = add_init_once(ir.serde.serialize_tensor(ir.Tensor(scales, name=f"{base_name}_scales")))
-        elif qdq_opt_for_intel_npu_enabled:
-            rows, cols = b_ndarray.shape
-            packed_t = transpose_packed_int4_matrix(packed, rows, cols)
-            scales_t = scales.reshape((cols, 1))
-            b_quant_name = add_init_once(
-                onnx.helper.make_tensor(f"{base_name}_DQ_Q{bits}", qtype, [cols, rows], packed_t.tobytes(), True)
-            )
-            scales_name = add_init_once(
-                ir.serde.serialize_tensor(ir.Tensor(scales_t, name=f"{base_name}_DQ_scales"))
-            )
+        weight_cache_key = (
+            id(b_graph),
+            b_tensor.name,
+            trans_b != 0,
+            float(alpha),
+            self.config.quant_format,
+            bits,
+            self.config.block_size,
+            self.config.is_symmetric,
+            self.config.channel_wised_quantize,
+            qdq_opt_for_intel_npu_enabled,
+        )
+        cached_weight = self._gemm_weight_cache.get(weight_cache_key)
+        if cached_weight is not None:
+            b_quant_name, scales_name, zp_name, rows, cols = cached_weight
         else:
-            b_quant_name = add_init_once(
-                onnx.helper.make_tensor(f"{base_name}_DQ_Q{bits}", qtype, list(b_ndarray.shape), packed.tobytes(), True)
-            )
-            scales_name = add_init_once(
-                ir.serde.serialize_tensor(ir.Tensor(scales, name=f"{base_name}_DQ_scales"))
-            )
+            if trans_b != 0:
+                b_ndarray = np.ascontiguousarray(b_ndarray.T)
+
+            if is_bf16:
+                b_ndarray = b_ndarray.astype(np.float32)
+                if alpha != 1.0:
+                    b_ndarray = b_ndarray * alpha
+            elif alpha != 1.0:
+                b_ndarray = (b_ndarray.astype(np.float32) * alpha).astype(orig_dtype)
+
+            packed, scales, zero_points = self.qbits_block_quant(b_ndarray)
+            if is_bf16:
+                scales = scales.astype(ml_dtypes.bfloat16)
+
+            rows, cols = b_ndarray.shape
+            suffix = ("_T" if trans_b != 0 else "") + (f"_a{alpha:g}" if alpha != 1.0 else "")
+            base_name = b_tensor.name + suffix
+            zp_name: str | None = None
+
+            if self.config.quant_format == QuantFormat.QOperator:
+                b_quant_name = self._make_unique_name(f"{base_name}_Q{bits}", graph_stack, b_graph)
+                scales_name = self._make_unique_name(f"{base_name}_scales", graph_stack, b_graph)
+                b_graph.initializer.append(ir.serde.serialize_tensor(ir.Tensor(packed, name=b_quant_name)))
+                b_graph.initializer.append(ir.serde.serialize_tensor(ir.Tensor(scales, name=scales_name)))
+                if not self.config.is_symmetric:
+                    zp_name = self._make_unique_name(f"{base_name}_zero_points", graph_stack, b_graph)
+                    b_graph.initializer.append(onnx.numpy_helper.from_array(zero_points, zp_name))
+            elif qdq_opt_for_intel_npu_enabled:
+                packed_t = transpose_packed_int4_matrix(packed, rows, cols)
+                scales_t = scales.reshape((cols, 1))
+                b_quant_name = self._make_unique_name(f"{base_name}_DQ_Q{bits}", graph_stack, b_graph)
+                scales_name = self._make_unique_name(f"{base_name}_DQ_scales", graph_stack, b_graph)
+                b_graph.initializer.append(
+                    onnx.helper.make_tensor(b_quant_name, qtype, [cols, rows], packed_t.tobytes(), True)
+                )
+                b_graph.initializer.append(ir.serde.serialize_tensor(ir.Tensor(scales_t, name=scales_name)))
+            else:
+                b_quant_name = self._make_unique_name(f"{base_name}_DQ_Q{bits}", graph_stack, b_graph)
+                scales_name = self._make_unique_name(f"{base_name}_DQ_scales", graph_stack, b_graph)
+                b_graph.initializer.append(
+                    onnx.helper.make_tensor(b_quant_name, qtype, list(b_ndarray.shape), packed.tobytes(), True)
+                )
+                b_graph.initializer.append(ir.serde.serialize_tensor(ir.Tensor(scales, name=scales_name)))
+                if not self.config.is_symmetric:
+                    zp_name = self._make_unique_name(f"{base_name}_DQ_zero_points", graph_stack, b_graph)
+                    b_graph.initializer.append(
+                        onnx.helper.make_tensor(zp_name, qtype, list(scales.shape), zero_points.tobytes(), True)
+                    )
+
+            self._gemm_weight_cache[weight_cache_key] = (b_quant_name, scales_name, zp_name, rows, cols)
 
         has_bias = len(node.input) >= 3 and node.input[2] != "" and beta != 0.0
-        matmul_out = f"{node.output[0]}_gemm_matmul" if has_bias else node.output[0]
-        rows, cols = b_ndarray.shape
+        matmul_out = (
+            self._make_unique_name(f"{node.output[0]}_gemm_matmul", graph_stack, current_graph)
+            if has_bias
+            else node.output[0]
+        )
         output_nodes: list[NodeProto] = []
 
         if self.config.quant_format == QuantFormat.QOperator:
             input_names = [node.input[0], b_quant_name, scales_name]
-            if not self.config.is_symmetric:
-                zp_tensor = onnx.numpy_helper.from_array(zero_points, f"{base_name}_zero_points")
-                input_names.append(add_init_once(zp_tensor))
+            if zp_name is not None:
+                input_names.append(zp_name)
             kwargs: dict = {
                 "K": rows,
                 "N": cols,
@@ -1498,13 +1558,10 @@ class DefaultWeightOnlyQuantizer:
             )
         else:
             dq_input_names = [b_quant_name, scales_name]
-            dq_output_names = [f"{node.name or base_name}_DQ_out"]
+            if zp_name is not None:
+                dq_input_names.append(zp_name)
+            dq_output_name = self._make_unique_name(f"{node.output[0]}_DQ_out", graph_stack, current_graph)
             matmul_input_names = [node.input[0]]
-            if not self.config.is_symmetric:
-                zp_tensor = onnx.helper.make_tensor(
-                    f"{base_name}_DQ_zero_points", qtype, list(scales.shape), zero_points.tobytes(), True
-                )
-                dq_input_names.append(add_init_once(zp_tensor))
 
             dq_kwargs = {
                 "axis": 1 if qdq_opt_for_intel_npu_enabled else 0,
@@ -1514,16 +1571,16 @@ class DefaultWeightOnlyQuantizer:
                 onnx.helper.make_node(
                     "DequantizeLinear",
                     inputs=dq_input_names,
-                    outputs=dq_output_names,
+                    outputs=[dq_output_name],
                     name=f"{node.name}_DQ_Q{bits}" if node.name else "",
                     **dq_kwargs,
                 )
             )
-            mm_b = dq_output_names[0]
+            mm_b = dq_output_name
             if qdq_opt_for_intel_npu_enabled:
-                mm_b = f"{dq_output_names[0]}_transposed"
+                mm_b = self._make_unique_name(f"{dq_output_name}_transposed", graph_stack, current_graph)
                 output_nodes.append(
-                    onnx.helper.make_node("Transpose", inputs=[dq_output_names[0]], outputs=[mm_b], perm=[1, 0])
+                    onnx.helper.make_node("Transpose", inputs=[dq_output_name], outputs=[mm_b], perm=[1, 0])
                 )
             matmul_input_names.append(mm_b)
             output_nodes.append(
@@ -1539,30 +1596,33 @@ class DefaultWeightOnlyQuantizer:
             bias_input = node.input[2]
             if beta != 1.0:
                 c_tensor, c_graph = get_initializer(bias_input, graph_stack)
-                if c_tensor is not None:
-                    c_arr = ir.from_proto(c_tensor).numpy()
-                    c_dtype = c_arr.dtype
-                    if c_dtype == "bfloat16":
-                        c_scaled = (c_arr.astype(np.float32) * beta).astype(ml_dtypes.bfloat16)
-                    else:
-                        c_scaled = (c_arr.astype(np.float32) * beta).astype(c_dtype)
-                    c_scaled_name = f"{bias_input}_beta{beta:g}"
-                    c_existing = {init.name for init in c_graph.initializer}
-                    if c_scaled_name not in c_existing:
-                        c_graph.initializer.append(
-                            ir.serde.serialize_tensor(ir.Tensor(c_scaled, name=c_scaled_name))
-                        )
+                c_is_graph_input = any(inp.name == bias_input for g in graph_stack for inp in g.input)
+                if c_tensor is not None and not c_is_graph_input:
+                    bias_cache_key = (id(c_graph), bias_input, float(beta))
+                    c_scaled_name = self._gemm_bias_cache.get(bias_cache_key)
+                    if c_scaled_name is None:
+                        c_arr = ir.from_proto(c_tensor).numpy()
+                        c_dtype = c_arr.dtype
+                        if c_dtype == "bfloat16":
+                            c_scaled = (c_arr.astype(np.float32) * beta).astype(ml_dtypes.bfloat16)
+                        else:
+                            c_scaled = (c_arr.astype(np.float32) * beta).astype(c_dtype)
+                        c_scaled_name = self._make_unique_name(f"{bias_input}_beta{beta:g}", graph_stack, c_graph)
+                        c_graph.initializer.append(ir.serde.serialize_tensor(ir.Tensor(c_scaled, name=c_scaled_name)))
+                        self._gemm_bias_cache[bias_cache_key] = c_scaled_name
                     bias_input = c_scaled_name
                 else:
-                    beta_val = np.array(
-                        beta, dtype=ml_dtypes.bfloat16 if is_bf16 else orig_dtype
+                    beta_dtype = ml_dtypes.bfloat16 if is_bf16 else orig_dtype
+                    beta_cache_key = (id(current_graph), float(beta), str(beta_dtype))
+                    beta_name = self._gemm_beta_scalar_cache.get(beta_cache_key)
+                    if beta_name is None:
+                        beta_val = np.array(beta, dtype=beta_dtype)
+                        beta_name = self._make_unique_name(f"{node.output[0]}_beta{beta:g}", graph_stack, current_graph)
+                        current_graph.initializer.append(ir.serde.serialize_tensor(ir.Tensor(beta_val, name=beta_name)))
+                        self._gemm_beta_scalar_cache[beta_cache_key] = beta_name
+                    scaled_c_out = self._make_unique_name(
+                        f"{node.output[0]}_gemm_bias_scaled", graph_stack, current_graph
                     )
-                    beta_name = add_init_once(
-                        ir.serde.serialize_tensor(
-                            ir.Tensor(beta_val, name=f"{node.name or 'gemm'}_beta{beta:g}")
-                        )
-                    )
-                    scaled_c_out = f"{node.output[0]}_gemm_bias_scaled"
                     output_nodes.append(
                         onnx.helper.make_node(
                             "Mul",
