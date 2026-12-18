@@ -184,7 +184,7 @@ class MatMulIntegerBase : public OpKernel {
 
     const auto& b_shape = tensor.Shape();
     const size_t b_rank = b_shape.NumDimensions();
-    if (b_rank < 2 ||
+    if (!tensor.IsDataType<int8_t>() || b_rank < 2 ||
         !std::all_of(b_shape.GetDims().begin(), b_shape.GetDims().begin() + (b_rank - 2), [](int64_t dim) { return dim == 1; })) {
       return false;
     }
