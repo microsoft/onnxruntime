@@ -15,20 +15,21 @@ namespace onnxruntime {
 namespace contrib {
 namespace cuda {
 
-#define REGISTER_SPARSE_KERNEL_TYPED(T, TCACHE)                                                \
-  ONNX_OPERATOR_TYPED_KERNEL_EX(                                                               \
-      SparsePagedAttention, kMSDomain, 1, T##_##TCACHE,                                        \
-      kCudaExecutionProvider,                                                                  \
-      (*KernelDefBuilder::Create())                                                            \
-          .TypeConstraint("T", DataTypeImpl::GetTensorType<T>())                               \
-          .TypeConstraint("T_CACHE_K", DataTypeImpl::GetTensorType<TCACHE>())                  \
-          .TypeConstraint("T_CACHE_V", DataTypeImpl::GetTensorType<TCACHE>())                  \
-          .TypeConstraint("T_K_SCALE", BuildKernelDefConstraints<float, MLFloat16, uint8_t>()) \
-          .TypeConstraint("T_V_SCALE", BuildKernelDefConstraints<float, MLFloat16, uint8_t>()) \
-          .TypeConstraint("S", DataTypeImpl::GetTensorType<int32_t>())                         \
-          .InputMemoryType(OrtMemTypeCPUInput, 21)                                             \
-          .Alias(3, 1)                                                                         \
-          .Alias(4, 2),                                                                        \
+// ComputeInternal reads k_scale and v_scale as float.
+#define REGISTER_SPARSE_KERNEL_TYPED(T, TCACHE)                               \
+  ONNX_OPERATOR_TYPED_KERNEL_EX(                                              \
+      SparsePagedAttention, kMSDomain, 1, T##_##TCACHE,                       \
+      kCudaExecutionProvider,                                                 \
+      (*KernelDefBuilder::Create())                                           \
+          .TypeConstraint("T", DataTypeImpl::GetTensorType<T>())              \
+          .TypeConstraint("T_CACHE_K", DataTypeImpl::GetTensorType<TCACHE>()) \
+          .TypeConstraint("T_CACHE_V", DataTypeImpl::GetTensorType<TCACHE>()) \
+          .TypeConstraint("T_K_SCALE", DataTypeImpl::GetTensorType<float>())  \
+          .TypeConstraint("T_V_SCALE", DataTypeImpl::GetTensorType<float>())  \
+          .TypeConstraint("S", DataTypeImpl::GetTensorType<int32_t>())        \
+          .InputMemoryType(OrtMemTypeCPUInput, 21)                            \
+          .Alias(3, 1)                                                        \
+          .Alias(4, 2),                                                       \
       SparsePagedAttention<T, TCACHE>);
 
 REGISTER_SPARSE_KERNEL_TYPED(MLFloat16, MLFloat16)

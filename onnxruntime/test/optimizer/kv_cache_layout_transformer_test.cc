@@ -3019,6 +3019,29 @@ TEST(DynamicSparseAttentionKvFormatCudaTest, K8v4WideRangeBf16QueryMatchesRefere
     EXPECT_LE(max_err, 0.05f) << "max_abs_err=" << max_err;
   }
 }
+
+// A small BF16 query must not flush to zero in FP16: one channel at 2^-22 rotates to +-2^-26 per lane, below the FP16
+// subnormal range, yet opposing keys at +-2^28 give reference logits of +-4 that the tensor-core path must reproduce.
+TEST(DynamicSparseAttentionKvFormatCudaTest, K8v4SmallBf16QueryMatchesReferencePath) {
+  if (DefaultCudaExecutionProvider() == nullptr) {
+    GTEST_SKIP() << "CUDA EP unavailable";
+  }
+  constexpr int kSeq = 4, kHeadDim = 256;
+  auto step = RandomDsaStep(/*past=*/0, kSeq, 1.0f, 13);
+  std::fill(step.q.begin(), step.q.end(), 0.0f);
+  std::fill(step.k.begin(), step.k.end(), 0.0f);
+  for (size_t h = 0; h < step.q.size() / kHeadDim; ++h) step.q[h * kHeadDim] = 0x1p-22f;
+  for (int s = 0; s < kSeq; ++s) step.k[static_cast<size_t>(s) * kHeadDim] = s % 2 == 0 ? 0x1p28f : -0x1p28f;
+  DsaDynamicKvRun tensor_core, reference;
+  ASSERT_STATUS_OK(RunDsaDynamicKv("k8v4", true, /*head_sink=*/false, {step}, tensor_core));
+  ASSERT_STATUS_OK(RunDsaDynamicKv("k8v4", true, /*head_sink=*/true, {step}, reference));
+  float max_err = 0.0f;
+  ASSERT_EQ(reference.output.size(), tensor_core.output.size());
+  for (size_t i = 0; i < reference.output.size(); ++i) {
+    max_err = MaxAbsErr(max_err, tensor_core.output[i].ToFloat(), reference.output[i].ToFloat());
+  }
+  EXPECT_LE(max_err, 0.05f) << "max_abs_err=" << max_err;
+}
 #endif  // !defined(DISABLE_FLOAT8_TYPES) && defined(USE_FP8_KV_CACHE)
 
 // nvfp4_g16 packs the rotated key into FP4 with FP8 G16 scales (unlike k8v4's FP8 key and FP16 scale). A prefill

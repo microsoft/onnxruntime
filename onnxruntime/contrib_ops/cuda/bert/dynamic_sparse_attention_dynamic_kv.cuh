@@ -421,9 +421,12 @@ __global__ void __launch_bounds__(kDynThreads, 2) DynamicSparseAttentionDynamicK
       for (int off = 16; off > 0; off >>= 1) {
         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
       }
+      // Normalize every finite nonzero row into [kDynQFp16Bound / 2, kDynQFp16Bound): large rows would overflow FP16
+      // and small rows would flush to zero. The lower clamp keeps both the scale and its inverse normal in FP32.
       int exponent = 0;
-      if (amax > kDynQFp16Bound && amax <= FLT_MAX) {
+      if (amax > 0.0f && amax <= FLT_MAX) {
         frexpf(amax / kDynQFp16Bound, &exponent);  // amax * 2^-exponent < kDynQFp16Bound
+        exponent = max(exponent, -126);
       }
       const float q_scale = ldexpf(1.0f, -exponent);
 #pragma unroll
@@ -623,9 +626,10 @@ __global__ void __launch_bounds__(kDynThreads, 2) DynamicSparseAttentionDynamicK
         sc0 *= ks_f[cb];
         sc1 *= ks_f[cb + 1];
       }
-      // Apply a shrinking scale before restoring the query magnitude, which can overflow on its own.
+      // Combine one growing and one shrinking factor first; applying either alone can overflow or underflow. When
+      // both move the same way, each intermediate lies between acc and the final score.
       const auto restore_score = [](float acc, float q_inv, float sc) {
-        return fabsf(sc) < 1.0f ? acc * (q_inv * sc) : (acc * q_inv) * sc;
+        return (q_inv < 1.0f) == (fabsf(sc) < 1.0f) ? (acc * q_inv) * sc : acc * (q_inv * sc);
       };
       s0[st * 2] = va[st * 2] ? restore_score(acc_s[st][0], q_inv_scale0, sc0) : -FLT_MAX;
       s0[st * 2 + 1] = va[st * 2 + 1] ? restore_score(acc_s[st][1], q_inv_scale0, sc1) : -FLT_MAX;
@@ -956,14 +960,15 @@ __global__ void DsaDynamicKvReferenceKernel(
     if (idx < 0 || idx >= total_length || idx > query_position || idx >= capacity) continue;
     float dot = 0.0f;
     if constexpr (kMode == DsaDynamicKvMode::kK8V4) {
+      // Dequantize each key before the query multiply: the raw FP8 code (up to 448) times a wide BF16 query can
+      // overflow even when the scaled product is finite.
       const float k_sc = __half2float(ks_fp16[idx]);
       const uint8_t* kr = k_base + static_cast<int64_t>(idx) * kHeadDim;
 #pragma unroll
       for (int r = 0; r < R; ++r) {
         const int d = lane + 32 * r;
-        dot += qv[r] * KvDecodeFp8E4M3(kr[d]);
+        dot += qv[r] * (KvDecodeFp8E4M3(kr[d]) * k_sc);
       }
-      dot *= k_sc;
     } else {
       const uint8_t* kr = k_base + static_cast<int64_t>(idx) * (kHeadDim / 2);
       const uint8_t* ksr = ks_nv4 + static_cast<int64_t>(idx) * kGroups;
