@@ -372,16 +372,6 @@ PluginExecutionProviderFactory::PluginExecutionProviderFactory(OrtEpFactory& ep_
   }
 }
 
-PluginExecutionProviderFactory::PluginExecutionProviderFactory(OrtEpFactory& ep_factory,
-                                                               gsl::span<const OrtEpDevice* const> ep_devices,
-                                                               gsl::span<const OrtHardwareDevice* const> hw_devices,
-                                                               gsl::span<const OrtKeyValuePairs* const> ep_metadata)
-    : ep_factory_{ep_factory},
-      devices_{ep_devices.begin(), ep_devices.end()},
-      hardware_devices_{hw_devices.begin(), hw_devices.end()},
-      ep_metadata_{ep_metadata.begin(), ep_metadata.end()} {
-}
-
 std::unique_ptr<IExecutionProvider>
 PluginExecutionProviderFactory::CreateProvider(const OrtSessionOptions& session_options,
                                                const OrtLogger& session_logger) {
