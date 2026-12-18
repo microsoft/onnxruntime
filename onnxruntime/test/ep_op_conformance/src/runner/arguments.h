@@ -5,17 +5,20 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace ort_ep_op_conformance {
 
 inline constexpr const char* kUsage =
     "Usage: ep_op_conformance_test_runner --runtime PATH --ep-library PATH --profile PATH --cases PATH "
-    "[--report PATH]";
+    "[--ep-device-indices N[,N...]] [--report PATH]\n"
+    "       ep_op_conformance_test_runner --runtime PATH --ep-library PATH --profile PATH --list-ep-devices";
 
 // An invalid command line.
 class UsageError : public std::runtime_error {
@@ -25,10 +28,12 @@ class UsageError : public std::runtime_error {
 
 struct Arguments {
   bool help{};
+  bool list_ep_devices{};  // List the EP's EP devices instead of running cases.
   std::filesystem::path runtime;
   std::filesystem::path ep_library;
   std::filesystem::path profile;
   std::filesystem::path cases;
+  std::optional<std::vector<size_t>> ep_device_indices;  // Unset to use all of the EP's EP devices.
   std::optional<std::filesystem::path> report;
 };
 

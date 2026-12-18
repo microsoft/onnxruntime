@@ -441,7 +441,7 @@ jobs:
       - name: Run EP op conformance tests
         shell: pwsh
         # The profile's options match those ORT's WebGPU op tests use (DefaultWebGpuExecutionProvider()), so that the
-        # cases cover the plugin as the migrated tests did.
+        # cases cover the plugin as the migrated tests did. The WebGPU EP runs on one device, so select the first.
         run: |
           $buildDir = "${{ github.workspace }}\RelWithDebInfo"
           $binDir = "$buildDir\RelWithDebInfo"
@@ -450,6 +450,7 @@ jobs:
             --ep-library "$binDir\onnxruntime_providers_webgpu.dll" `
             --profile "${{ github.workspace }}\plugin-ep-webgpu\test\ep_op_conformance_profile.json" `
             --cases "$binDir\testdata\ep_op_conformance\cases" `
+            --ep-device-indices 0 `
             --report "${{ runner.temp }}\webgpu_plugin_ep_op_conformance_report.json"
           exit $lastExitCode
 

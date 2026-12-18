@@ -3,8 +3,6 @@
 
 #include "ort_ep_op_conformance/profile.h"
 
-#include <cstdint>
-#include <limits>
 #include <set>
 #include <utility>
 
@@ -79,7 +77,7 @@ Result<Skips> ParseSkips(const Json& value) {
 Result<Profile> ParseProfile(const Json& json) {
   const std::set<std::string> common{"schema_version", "kind", "ep_name", "options", "skips"};
   std::set<std::string> all = common;
-  all.insert({"registration_name", "device_index"});
+  all.insert("registration_name");
   EP_OP_CONFORMANCE_RETURN_IF_ERROR(CheckFields(json, all));
 
   const auto* version = Field(json, "schema_version");
@@ -126,19 +124,6 @@ Result<Profile> ParseProfile(const Json& json) {
   }
   PluginEp plugin;
   plugin.registration_name = registration_name->get<std::string>();
-  if (const auto* device_index = Field(json, "device_index")) {
-    if (!device_index->is_number_integer() || device_index->get<int64_t>() < 0) {
-      return Status::Error("Invalid plugin device index");
-    }
-    // On 32-bit platforms, an index can exceed size_t; narrowing it would select a different device.
-    const auto index = device_index->get<uint64_t>();
-    if constexpr (sizeof(size_t) < sizeof(uint64_t)) {
-      if (index > std::numeric_limits<size_t>::max()) {
-        return Status::Error("Invalid plugin device index");
-      }
-    }
-    plugin.device_index = static_cast<size_t>(index);
-  }
   profile.plugin = std::move(plugin);
   return profile;
 }

@@ -14,7 +14,7 @@ if(NOT EXISTS "${EP_OP_CONFORMANCE_ORT_INCLUDE_DIR}/onnxruntime_cxx_api.h")
                       "conformance kit, or as part of ORT's build.")
 endif()
 
-add_executable(ep_op_conformance_test_runner arguments.cc arguments.h main.cc)
+add_executable(ep_op_conformance_test_runner arguments.cc arguments.h ep_library_registration.h main.cc)
 ep_op_conformance_configure(ep_op_conformance_test_runner)
 target_compile_definitions(ep_op_conformance_test_runner PRIVATE ORT_API_MANUAL_INIT)
 target_include_directories(ep_op_conformance_test_runner PRIVATE "${EP_OP_CONFORMANCE_ORT_INCLUDE_DIR}")

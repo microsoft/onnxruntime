@@ -45,6 +45,43 @@ TEST(ArgumentsTest, ParsesOptionsInAnyOrder) {
   EXPECT_EQ(*arguments.report, "out.json");
 }
 
+TEST(ArgumentsTest, ParsesEpDeviceIndices) {
+  const std::vector<std::string> required{"--runtime", "r", "--ep-library", "e", "--profile", "p", "--cases", "c"};
+  const auto with = [&required](const std::string& value) {
+    auto arguments = required;
+    arguments.insert(arguments.end(), {"--ep-device-indices", value});
+    return arguments;
+  };
+  EXPECT_FALSE(Parse(required).ep_device_indices);
+  EXPECT_EQ(Parse(with("1")).ep_device_indices, std::vector<size_t>{1});
+  EXPECT_EQ(Parse(with("2,0")).ep_device_indices, (std::vector<size_t>{2, 0}));
+  for (const auto* invalid : {"", ",", "1,", ",1", "a", "-1", "+1", " 1", "1 ", "1,1", "99999999999999999999999"}) {
+    EXPECT_EQ(UsageErrorMessage(with(invalid)), std::string("Invalid value for --ep-device-indices: ") + invalid)
+        << invalid;
+  }
+}
+
+TEST(ArgumentsTest, ParsesListEpDevices) {
+  const std::vector<std::string> base{"--runtime", "r", "--ep-library", "e", "--profile", "p", "--list-ep-devices"};
+  const auto arguments = Parse(base);
+  EXPECT_TRUE(arguments.list_ep_devices);
+  EXPECT_EQ(arguments.profile, "p");
+  EXPECT_FALSE(Parse({"--runtime", "r", "--ep-library", "e", "--profile", "p", "--cases", "c"}).list_ep_devices);
+
+  const auto with = [&base](std::vector<std::string> extra) {
+    auto arguments = base;
+    arguments.insert(arguments.end(), extra.begin(), extra.end());
+    return arguments;
+  };
+  EXPECT_EQ(UsageErrorMessage({"--runtime", "r", "--ep-library", "e", "--list-ep-devices"}),
+            "Missing required argument: --profile");
+  EXPECT_EQ(UsageErrorMessage(with({"--list-ep-devices"})), "Duplicate argument: --list-ep-devices");
+  EXPECT_EQ(UsageErrorMessage(with({"--cases", "c"})), "--list-ep-devices cannot be used with --cases");
+  EXPECT_EQ(UsageErrorMessage(with({"--ep-device-indices", "0"})),
+            "--list-ep-devices cannot be used with --ep-device-indices");
+  EXPECT_EQ(UsageErrorMessage(with({"--report", "r.json"})), "--list-ep-devices cannot be used with --report");
+}
+
 TEST(ArgumentsTest, PathsAreUtf8) {
   const auto arguments =
       Parse({"--runtime", "r", "--ep-library", "caf\xC3\xA9/\xE4\xB8\xAD.dll", "--profile", "p", "--cases", "c"});

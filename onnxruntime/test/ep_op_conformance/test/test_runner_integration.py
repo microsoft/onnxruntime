@@ -76,7 +76,9 @@ class RunnerIntegrationTest(unittest.TestCase):
             **changes,
         }
 
-    def run_runner(self, cases, profile, expected_code, report=True, ep_library=None, report_path=None):
+    def run_runner(
+        self, cases, profile, expected_code, report=True, ep_library=None, report_path=None, extra_arguments=()
+    ):
         """Runs the runner and returns its completed process and, if one was written, the report."""
         profile_path = self.root / "profile.json"
         profile_path.write_text(json.dumps(profile), encoding="utf-8")
@@ -84,7 +86,7 @@ class RunnerIntegrationTest(unittest.TestCase):
         report_path.unlink(missing_ok=True)
         command = [str(SETTINGS.runner), "--runtime", str(SETTINGS.runtime)]
         command += ["--ep-library", str(ep_library or SETTINGS.plugin_library), "--profile", str(profile_path)]
-        command += ["--cases", str(cases)]
+        command += ["--cases", str(cases), *extra_arguments]
         if report:
             command += ["--report", str(report_path)]
         result = subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace", check=False)
@@ -124,11 +126,39 @@ class RunnerIntegrationTest(unittest.TestCase):
         _, report = self.run_runner(self.cases(mul_case()), self.profile(), 0, ep_library=library)
         self.assertEqual(report["passed"], 1)
 
+    def test_ep_device_indices_select_devices(self):
+        # Registered under this name, the example plugin exposes two EP devices but runs on one at a time, like an EP
+        # that runs on one GPU on a machine with two.
+        name = "example_ep_duplicate_devices"
+        profile = self.profile(ep_name=name, registration_name=name)
+        cases = self.cases(mul_case())
+        _, report = self.run_runner(cases, profile, 1)
+        self.assertEqual(report["results"][0]["phase"], "session")
+        _, report = self.run_runner(cases, profile, 0, extra_arguments=["--ep-device-indices", "1"])
+        self.assertEqual(report["passed"], 1)
+        result, report = self.run_runner(cases, profile, 2, extra_arguments=["--ep-device-indices", "2"])
+        self.assertIsNone(report)
+        self.assertIn("EP device index 2 is out of range", result.stderr)
+
+    def test_list_ep_devices(self):
+        name = "example_ep_duplicate_devices"
+        profile_path = self.root / "profile.json"
+        profile_path.write_text(json.dumps(self.profile(ep_name=name, registration_name=name)), encoding="utf-8")
+        command = [str(SETTINGS.runner), "--runtime", str(SETTINGS.runtime)]
+        command += ["--ep-library", str(SETTINGS.plugin_library), "--profile", str(profile_path), "--list-ep-devices"]
+        result = subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace", check=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        ep_devices = json.loads(result.stdout)
+        self.assertEqual([ep_device["index"] for ep_device in ep_devices], [0, 1])
+        for index, ep_device in enumerate(ep_devices):
+            self.assertEqual(ep_device["ep_name"], name)
+            self.assertEqual(ep_device["device"]["type"], "CPU")
+            self.assertEqual(ep_device["device"]["device_id"], index)
+
     def test_setup_errors(self):
         builtin = {"schema_version": 1, "kind": "builtin", "ep_name": "CPUExecutionProvider"}
         for profile, message in (
-            (self.profile(device_index=100000), "Requested plugin device is unavailable"),
-            (self.profile(ep_name="CPUExecutionProvider"), "Requested plugin device is unavailable"),
+            (self.profile(ep_name="CPUExecutionProvider"), "No EP devices available for CPUExecutionProvider EP"),
             (builtin, "built-in EPs are tested by"),
         ):
             with self.subTest(message=message, profile=profile):

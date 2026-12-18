@@ -25,17 +25,16 @@ build.
 - **Cases** (`cases/`): each test case is an ONNX model with one or more datasets of inputs and expected outputs, and a
   comparison policy for each output. Every EP runs the same cases; they're generated from definitions in the ORT
   repository for each ORT version.
-- **Target profile**: your EP-specific configuration, such as the EP and device to select, its options, and case
-  exclusions with their reasons.
+- **Target profile**: your EP-specific configuration, such as the EP to select, its options, and case exclusions with
+  their reasons.
 - **Runner**: runs the cases with the ORT runtime and plugin library you supply. It's built from `src/`.
 - **Report**: JSON results for each case. The runner's exit code gives the overall result.
 
 The runner:
 
 1. Loads the ORT runtime (`--runtime`) and registers your plugin library (`--ep-library`) with it.
-2. Selects your EP's device, as the profile specifies.
-3. For each case in `--cases` that the profile doesn't skip, runs the case on your EP.
-4. Writes the JSON report if `--report` is given, and exits with code 0 if the run passed (see
+2. For each case in `--cases` that the profile doesn't skip, runs the case on your EP.
+3. Writes the JSON report if `--report` is given, and exits with code 0 if the run passed (see
    [results](#results-and-automation)).
 
 ## Quick start
@@ -58,7 +57,7 @@ model, tensor, and manifest files together.
 
 ### Configure your plugin
 
-A target profile such as `profile.json` identifies the EP your library exposes and how to select it:
+A target profile such as `profile.json` identifies the EP your library exposes and how to configure it:
 
 ```json
 {
@@ -66,17 +65,15 @@ A target profile such as `profile.json` identifies the EP your library exposes a
   "kind": "plugin",
   "ep_name": "YourExecutionProvider",
   "registration_name": "ep_op_conformance_plugin",
-  "device_index": 0,
   "options": {}
 }
 ```
 
 A profile contains nothing specific to a platform or machine, so one profile can be used everywhere; the library
 itself is given to the runner with `--ep-library`. `registration_name` is a name of your choice under which the runner
-registers the library with ORT; `ep_name` must match the name reported by the devices that your library exposes.
-`device_index` selects within the newly registered matching devices, defaulting to zero. `options` contains
-provider-specific string keys and values. Missing libraries, providers, or devices fail the run rather than
-substituting CPU. See the [profile contract](docs/TEST_CONTRACTS.md#target-profiles) for all fields.
+registers the library with ORT; `ep_name` must match the name of the EP that your library exposes. `options` contains
+provider-specific string keys and values. A missing library or EP fails the run rather than substituting CPU. See the
+[profile contract](docs/TEST_CONTRACTS.md#target-profiles) for all fields.
 
 ### Run the cases
 
@@ -100,6 +97,11 @@ For example, on Windows, with a runner built using the Visual Studio generator i
 ```powershell
 build/runner/Release/ep_op_conformance_test_runner.exe --runtime path/to/onnxruntime.dll --ep-library path/to/my_ep.dll --profile path/to/my_ep_profile.json --cases cases --report report.json
 ```
+
+For each hardware device that your EP supports, it exposes an EP device (`OrtEpDevice`), and the runner passes your EP
+all of its EP devices by default. On a machine with two GPUs, for example, a GPU EP may have two EP devices. To use
+only some of them, add `--ep-device-indices` with their indices, for example `--ep-device-indices 0`. To see your EP's
+EP devices and their indices, run the runner with `--list-ep-devices` instead of `--cases` and `--report`.
 
 The run passed if the runner exits with code 0; otherwise, check stderr and any report it wrote (see
 [results](#results-and-automation)). Run the runner with `--help` for a description of its options and exit codes.

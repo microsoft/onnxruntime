@@ -116,12 +116,12 @@ Plugin profiles require these additional fields; built-in profiles cannot contai
 | Field | Contract |
 | --- | --- |
 | `registration_name` | Library registration name passed to ORT; distinct from the provider's reported name |
-| `device_index` | Optional nonnegative integer, default `0` |
 
 Profiles contain nothing specific to a platform or machine; the plugin library's location is given to the runner
-with `--ep-library`. The runner registers the library and selects only newly exposed devices whose reported EP name
-matches `ep_name`. `device_index` indexes that matching list. An unavailable library, provider, or requested device
-fails the run; the runner does not substitute a preexisting provider or turn the selection into skips.
+with `--ep-library`. The runner registers the library and passes the EP the newly exposed EP devices (`OrtEpDevice`)
+whose EP name matches `ep_name`: all of them, or those that [`--ep-device-indices`](#cli-and-results) selects. An
+unavailable library or provider, or no such EP device, fails the run; the runner does not substitute a preexisting
+provider or turn the selection into skips.
 
 ### Skips
 
@@ -199,11 +199,24 @@ positive `FLT_MAX` versus infinity is not retained; review that difference when 
 ## CLI and Results
 
 ```text
-ep_op_conformance_test_runner --runtime PATH --ep-library PATH --profile PATH --cases PATH [--report PATH]
+ep_op_conformance_test_runner --runtime PATH --ep-library PATH --profile PATH --cases PATH
+    [--ep-device-indices N[,N...]] [--report PATH]
+ep_op_conformance_test_runner --runtime PATH --ep-library PATH --profile PATH --list-ep-devices
 ```
 
-`--runtime`, `--ep-library`, `--profile`, and `--cases` are required and `--report` is optional; each may be given
-once, in any order.
+`--runtime`, `--ep-library`, `--profile`, and `--cases` are required, and `--ep-device-indices` and `--report` are
+optional; each may be given once, in any order.
+
+`--ep-device-indices` selects the EP devices (`OrtEpDevice`) to use, by their indices among the EP's EP devices, in
+the order that ORT lists them. The indices are distinct nonnegative integers, separated by commas. Without it, the EP
+gets all of its EP devices. An index out of range is a setup error. EP device indices can differ between machines, so
+they are a runner argument rather than a profile field.
+
+`--list-ep-devices` registers the library as a run does, writes the EP's EP devices to stdout as a JSON array, and
+exits with code `0` without running cases. It cannot be combined with `--cases`, `--ep-device-indices`, or `--report`.
+Each entry contains `index`, the index that `--ep-device-indices` uses; `ep_name`, `ep_vendor`, and `ep_metadata`
+from the `OrtEpDevice`; and `device`, with `type` (`CPU`, `GPU`, or `NPU`), `vendor_id`, `device_id`, `vendor`, and
+`metadata` from its `OrtHardwareDevice`. Metadata are objects of string keys and values.
 `--help` (or `-h`) prints usage, the options, and the exit codes. Invalid arguments are reported with the usage line
 and exit code `2`.
 

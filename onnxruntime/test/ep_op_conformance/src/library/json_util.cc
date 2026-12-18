@@ -42,7 +42,7 @@ Status CheckFields(const Json& object, const std::set<std::string>& allowed) {
   }
   for (const auto& [key, value] : object.items()) {
     static_cast<void>(value);
-    if (!allowed.count(key)) {
+    if (!allowed.contains(key)) {
       return Status::Error("Unsupported field: " + key);
     }
   }

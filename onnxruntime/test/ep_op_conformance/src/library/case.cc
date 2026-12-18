@@ -175,12 +175,12 @@ Status ValidateDataset(const Dataset& dataset, const onnx::ModelProto& model) {
   std::set<std::string> graph_inputs;
   for (const auto& input : model.graph().input()) {
     graph_inputs.insert(input.name());
-    if (!fed.count(input.name()) && !initializers.count(input.name())) {
+    if (!fed.contains(input.name()) && !initializers.contains(input.name())) {
       return Status::Error("Missing model input: " + input.name());
     }
   }
   for (const auto& name : fed) {
-    if (!graph_inputs.count(name)) {
+    if (!graph_inputs.contains(name)) {
       return Status::Error("Input is not a model input: " + name);
     }
   }
@@ -193,7 +193,7 @@ Status ValidateDataset(const Dataset& dataset, const onnx::ModelProto& model) {
     output_names.insert(output.name);
   }
   for (const auto& output : model.graph().output()) {
-    if (!output_names.count(output.name())) {
+    if (!output_names.contains(output.name())) {
       return Status::Error("Missing expected output: " + output.name());
     }
   }
@@ -255,7 +255,7 @@ Result<Case> Case::Create(std::string id, std::string model, std::vector<std::st
     return model_nodes.GetStatus();
   }
   for (const auto& node : required) {
-    if (!model_nodes.Value().count(node)) {
+    if (!model_nodes.Value().contains(node)) {
       return Status::Error("Required node absent from model: " + node);
     }
   }
@@ -274,7 +274,7 @@ Result<Case> Case::Create(std::string id, std::string model, std::vector<std::st
       return Status::Error("Unexpected comparison entry");
     }
     for (const auto& output : dataset.outputs) {
-      if (!comparison.count(output.name)) {
+      if (!comparison.contains(output.name)) {
         return Status::Error("Missing comparison policy for output: " + output.name);
       }
     }

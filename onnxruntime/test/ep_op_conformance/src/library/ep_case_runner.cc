@@ -119,7 +119,7 @@ std::vector<std::string> EpCaseRunner::UnmatchedSkips(std::span<const Case> test
   }
   std::vector<std::string> unmatched;
   for (const auto& skip : skips_) {
-    if (!skip.case_id.empty() && !ids.count(skip.case_id)) {
+    if (!skip.case_id.empty() && !ids.contains(skip.case_id)) {
       unmatched.push_back(skip.case_id);
     }
   }

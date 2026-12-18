@@ -8,7 +8,6 @@
 
 #pragma once
 
-#include <cstddef>
 #include <filesystem>
 #include <map>
 #include <optional>
@@ -30,10 +29,9 @@ struct Skip {
 };
 using Skips = std::vector<Skip>;
 
-// How to register a plugin EP library and select its device. The library's location is supplied by the host.
+// How to register a plugin EP library. The library's location is supplied by the host.
 struct PluginEp {
   std::string registration_name;
-  size_t device_index{};
 };
 
 // How to test an EP: which EP, its options, and the cases to skip.

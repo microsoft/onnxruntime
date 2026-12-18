@@ -14,7 +14,6 @@ Json PluginProfile() {
 
 TEST(ProfileTest, PluginProfile) {
   auto json = PluginProfile();
-  json["device_index"] = 2;
   json["options"] = {{"key", "value"}};
   json["skips"] = Json::array({Json{{"case", "case.id"}, {"reason", "reason"}},
                                Json{{"domain", "ai.onnx"}, {"operator", "Mul"}, {"reason", "operator reason"}}});
@@ -23,7 +22,6 @@ TEST(ProfileTest, PluginProfile) {
   ASSERT_TRUE(profile.Value().plugin.has_value());
   EXPECT_EQ(profile.Value().ep_name, "ExampleEP");
   EXPECT_EQ(profile.Value().plugin->registration_name, "Example");
-  EXPECT_EQ(profile.Value().plugin->device_index, 2u);
   EXPECT_EQ(profile.Value().options.at("key"), "value");
   const auto& skips = profile.Value().skips;
   ASSERT_EQ(skips.size(), 2u);
@@ -64,7 +62,7 @@ TEST(ProfileTest, InvalidFieldsRejected) {
   EXPECT_TRUE(rejected("ep_name", ""));
   EXPECT_TRUE(rejected("kind", "cpu"));
   EXPECT_TRUE(rejected("registration_name", nullptr));
-  EXPECT_TRUE(rejected("device_index", -1));
+  EXPECT_TRUE(rejected("device_index", 0));
   EXPECT_TRUE(rejected("options", Json::array()));
   const auto skip_rejected = [&rejected](std::initializer_list<Json> entries) {
     Json skips = Json::array();
