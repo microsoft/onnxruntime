@@ -134,6 +134,8 @@ __device__ __forceinline__ uint32_t Pack4Int8(int8_t a, int8_t b, int8_t c, int8
 // Quantizes one 32-element BF16 activation group into the exact SM80-matched 32-byte permuted INT8 layout:
 //   bytes  0..15: for t=0..3 -> {2t, 16+2t, 2t+1, 16+2t+1}
 //   bytes 16..31: for t=0..3 -> {8+2t, 24+2t, 8+2t+1, 24+2t+1}
+// kPreScale multiplies each value by an exact 2^64 before applying inv_scale (see StorePermutedGroup32Safe).
+template <bool kPreScale = false>
 __device__ __forceinline__ void StorePermutedGroup32(const __nv_bfloat16* src, float inv_scale, int8_t* dst) {
   const uint4 v0 = *reinterpret_cast<const uint4*>(src);       // 0..7
   const uint4 v1 = *reinterpret_cast<const uint4*>(src + 8);   // 8..15
@@ -152,6 +154,12 @@ __device__ __forceinline__ void StorePermutedGroup32(const __nv_bfloat16* src, f
     float a0, a1, b0, b1;
     unpack_pair(r_lo, a0, a1);
     unpack_pair(r_hi, b0, b1);
+    if constexpr (kPreScale) {
+      a0 *= 0x1p64f;
+      a1 *= 0x1p64f;
+      b0 *= 0x1p64f;
+      b1 *= 0x1p64f;
+    }
     return Pack4Int8(QuantizeElemInt8(a0, inv_scale), QuantizeElemInt8(b0, inv_scale),
                      QuantizeElemInt8(a1, inv_scale), QuantizeElemInt8(b1, inv_scale));
   };
@@ -168,6 +176,25 @@ __device__ __forceinline__ void StorePermutedGroup32(const __nv_bfloat16* src, f
 
   *reinterpret_cast<uint4*>(dst) = out0;
   *reinterpret_cast<uint4*>(dst + 16) = out1;
+}
+
+// Quantizes a group with codes round(127 * v / max_abs). When 127 / max_abs overflows FP32 (max_abs below about
+// 3.7e-37, which BF16 can represent), the values and max_abs are first scaled by an exact 2^64. A non-finite
+// max_abs stores zero codes; its NaN scale makes the GEMM output non-finite.
+__device__ __forceinline__ void StorePermutedGroup32Safe(const __nv_bfloat16* src, float max_abs, int8_t* dst) {
+  const float inv_scale = (max_abs > 0.0f && isfinite(max_abs)) ? 127.0f / max_abs : 0.0f;
+  if (isfinite(inv_scale)) {
+    StorePermutedGroup32(src, inv_scale, dst);
+  } else {
+    StorePermutedGroup32<true>(src, 127.0f / (max_abs * 0x1p64f), dst);
+  }
+}
+
+// Scale stored for a group or row: NaN when it holds a non-finite value (fmaxf would drop a NaN from max_abs), so
+// the INT8 GEMM output stays non-finite as on the BF16 path.
+__device__ __forceinline__ float RowInt8Scale(float max_abs, bool nonfinite) {
+  if (nonfinite) return __int_as_float(0x7fffffff);
+  return (max_abs > 0.0f) ? (max_abs * (1.0f / 127.0f)) : 0.0f;
 }
 
 // Quantizes [num_rows, K] BF16 -> [num_rows, K] permuted INT8 + per-row FP32 scales [num_rows].
@@ -188,6 +215,7 @@ __global__ void QuantizeRowsInt8PermutedKernel(const __nv_bfloat16* __restrict__
     for (int g = static_cast<int>(threadIdx.x); g < num_groups; g += static_cast<int>(blockDim.x)) {
       const __nv_bfloat16* gp = srow + g * 32;
       float mx = 0.0f;
+      bool nonfinite = false;
 #pragma unroll
       for (int u = 0; u < 4; ++u) {
         const uint4 v = *reinterpret_cast<const uint4*>(gp + u * 8);
@@ -196,15 +224,15 @@ __global__ void QuantizeRowsInt8PermutedKernel(const __nv_bfloat16* __restrict__
         for (int j = 0; j < 4; ++j) {
           const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w[j]));
           mx = fmaxf(mx, fmaxf(fabsf(f.x), fabsf(f.y)));
+          nonfinite |= !isfinite(f.x) || !isfinite(f.y);
         }
       }
-      const float scale = (mx > 0.0f) ? (mx * (1.0f / 127.0f)) : 0.0f;
-      const float inv_scale = (mx > 0.0f) ? (127.0f / mx) : 0.0f;
-      sc_row[g] = scale;
-      StorePermutedGroup32(gp, inv_scale, drow + g * 32);
+      sc_row[g] = RowInt8Scale(mx, nonfinite);
+      StorePermutedGroup32Safe(gp, nonfinite ? 0.0f : mx, drow + g * 32);
     }
   } else {
     float mx = 0.0f;
+    bool nonfinite = false;
     for (int g = static_cast<int>(threadIdx.x); g < num_groups; g += static_cast<int>(blockDim.x)) {
       const __nv_bfloat16* gp = srow + g * 32;
 #pragma unroll
@@ -215,6 +243,7 @@ __global__ void QuantizeRowsInt8PermutedKernel(const __nv_bfloat16* __restrict__
         for (int j = 0; j < 4; ++j) {
           const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w[j]));
           mx = fmaxf(mx, fmaxf(fabsf(f.x), fabsf(f.y)));
+          nonfinite |= !isfinite(f.x) || !isfinite(f.y);
         }
       }
     }
@@ -227,7 +256,7 @@ __global__ void QuantizeRowsInt8PermutedKernel(const __nv_bfloat16* __restrict__
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int nwarps = static_cast<int>(blockDim.x) >> 5;
     if (lane == 0) smem_max[warp] = mx;
-    __syncthreads();
+    const bool row_nonfinite = __syncthreads_or(nonfinite) != 0;
     if (warp == 0) {
       float v = (lane < nwarps) ? smem_max[lane] : 0.0f;
 #pragma unroll
@@ -237,12 +266,10 @@ __global__ void QuantizeRowsInt8PermutedKernel(const __nv_bfloat16* __restrict__
       if (lane == 0) smem_max[0] = v;
     }
     __syncthreads();
-    const float row_max = smem_max[0];
-    const float scale = (row_max > 0.0f) ? (row_max * (1.0f / 127.0f)) : 0.0f;
-    const float inv_scale = (row_max > 0.0f) ? (127.0f / row_max) : 0.0f;
-    if (threadIdx.x == 0) scales[row] = scale;
+    const float row_max = row_nonfinite ? 0.0f : smem_max[0];
+    if (threadIdx.x == 0) scales[row] = RowInt8Scale(row_max, row_nonfinite);
     for (int g = static_cast<int>(threadIdx.x); g < num_groups; g += static_cast<int>(blockDim.x)) {
-      StorePermutedGroup32(srow + g * 32, inv_scale, drow + g * 32);
+      StorePermutedGroup32Safe(srow + g * 32, row_max, drow + g * 32);
     }
   }
 }

@@ -2093,6 +2093,68 @@ bf16_test_cases = [
 class TestSwigluQMoEBf16(unittest.TestCase):
     """BF16 QMoE tests for int4 and int8 quantization."""
 
+    def test_swiglu_qmoe_w4a8_prefill_nonfinite_row(self):
+        """INT4 block-32 prefill on the W4A8 INT8 path: a token with a NaN activation stays NaN as on the BF16 path."""
+        capability = torch.cuda.get_device_capability()
+        if not (capability[0] >= 12 or capability == (8, 9)):
+            self.skipTest("W4A8 prefill runs by default on CUDA SM120+ and SM 8.9")
+        torch.manual_seed(1601)
+        numpy.random.seed(1601)
+        rows, nan_row = 160, 5
+        # The W4A8 workspace reuses the expanded FC1 input buffer, so the intermediate size must not exceed hidden.
+        config = SwigluMoeConfig(hidden_size=256, intermediate_size=128, num_local_experts=4, num_experts_per_token=2)
+        moe = SwigluMoEBlock(
+            config, batch_size=1, sequence_length=rows, quant_bits=4, onnx_dtype=TensorProto.BFLOAT16, block_size=32
+        )
+        self.assertTrue(moe.recreate_onnx_model())
+        # A finite swiglu_limit clamps a NaN gate (fminf) on every path, so leave the activation unlimited.
+        model = load_model_from_string(moe.moe_onnx_graph)
+        for attr in model.graph.node[0].attribute:
+            if attr.name == "swiglu_limit":
+                attr.f = float("inf")
+        model_bytes = model.SerializeToString()
+
+        clean = torch.randn(rows, config.hidden_size).to(device).to(torch.bfloat16)
+        hidden = clean.clone()
+        hidden[nan_row, 7] = float("nan")
+        # Route with the clean activations so only the expert inputs carry the NaN.
+        router_logits = moe.gate(clean).detach()
+
+        def run(w4a8_prefill):
+            so = onnxruntime.SessionOptions()
+            so.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_DISABLE_ALL
+            so.add_session_config_entry("ep.cuda.qmoe_w4a8_prefill", w4a8_prefill)
+            sess = onnxruntime.InferenceSession(
+                model_bytes, so, providers=[resolve_cuda_plugin_ep("CUDAExecutionProvider")]
+            )
+            output = torch.zeros_like(hidden)
+            binding = sess.io_binding()
+            for name, tensor in (("input", hidden), ("router_probs", router_logits), ("output", output)):
+                bind = binding.bind_output if name == "output" else binding.bind_input
+                bind(
+                    name=name,
+                    device_type=tensor.device.type,
+                    device_id=tensor.device.index or 0,
+                    element_type=TensorProto.BFLOAT16,
+                    shape=tensor.shape,
+                    buffer_ptr=tensor.data_ptr(),
+                )
+            binding.synchronize_inputs()
+            sess.run_with_iobinding(binding)
+            binding.synchronize_outputs()
+            return output.float().cpu()
+
+        off = run("off")
+        on = run("on")
+        finite_rows = torch.arange(rows) != nan_row
+        if torch.equal(on[finite_rows], off[finite_rows]):
+            self.skipTest("W4A8 prefill did not dispatch")
+        self.assertTrue(torch.isnan(off[nan_row]).all())
+        self.assertTrue(torch.isnan(on[nan_row]).all())
+        self.assertTrue(torch.isfinite(on[finite_rows]).all())
+        # INT8 activations add about 1% of each row's range.
+        torch.testing.assert_close(on[finite_rows], off[finite_rows], rtol=5e-2, atol=5e-2)
+
     @parameterized.expand(bf16_test_cases)
     def test_swiglu_qmoe_bf16_parity(self, batch_size, sequence_length, quant_bits):
         """Test BF16 QMoE with symmetric quantization."""

@@ -10,6 +10,7 @@ opts prefill at 256 rows or more into W8A8 for the shared expert, retaining 16-b
 
 import os
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 import numpy as np
@@ -47,27 +48,39 @@ def has_w8a8_prefill_device():
     return capability[0] >= 12 or capability == (8, 9)
 
 
-def build_model(io_elem, weight, dtype, router=ROUTER, **attrs):
+def build_model(io_elem, weight, dtype, router=ROUTER, constant=True, **attrs):
+    """W is a constant initializer, or with constant=False an FP32 graph input "w" cast to the I/O type."""
     k, n = weight.shape
     inter = (n - router) // 2
     raw = weight.to(dtype).contiguous().view(torch.uint8).numpy().tobytes()
     nodes = [
         helper.make_node("Cast", ["x"], ["x_t"], to=io_elem),
         helper.make_node(
-            "RouterGateUpProj", ["x_t", "w"], ["router_t", "act_t"], domain="com.microsoft", router_size=router, **attrs
+            "RouterGateUpProj",
+            ["x_t", "w" if constant else "w_t"],
+            ["router_t", "act_t"],
+            domain="com.microsoft",
+            router_size=router,
+            **attrs,
         ),
         helper.make_node("Cast", ["router_t"], ["router"], to=TensorProto.FLOAT),
         helper.make_node("Cast", ["act_t"], ["act"], to=TensorProto.FLOAT),
     ]
+    inputs = [helper.make_tensor_value_info("x", TensorProto.FLOAT, ["rows", k])]
+    initializers = [helper.make_tensor("w", io_elem, [k, n], raw, raw=True)]
+    if not constant:
+        nodes.insert(0, helper.make_node("Cast", ["w"], ["w_t"], to=io_elem))
+        inputs.append(helper.make_tensor_value_info("w", TensorProto.FLOAT, [k, n]))
+        initializers = []
     graph = helper.make_graph(
         nodes,
         "router_gate_up_q8",
-        [helper.make_tensor_value_info("x", TensorProto.FLOAT, ["rows", k])],
+        inputs,
         [
             helper.make_tensor_value_info("router", TensorProto.FLOAT, ["rows", router]),
             helper.make_tensor_value_info("act", TensorProto.FLOAT, ["rows", inter]),
         ],
-        initializer=[helper.make_tensor("w", io_elem, [k, n], raw, raw=True)],
+        initializer=initializers,
     )
     model = helper.make_model(
         graph, opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid("com.microsoft", 1)]
@@ -170,6 +183,94 @@ class TestRouterGateUpProjShexpQ8(unittest.TestCase):
                     exp_router, exp_act = reference(x, w, dtype)
                     np.testing.assert_allclose(router, exp_router.numpy(), rtol=rtol, atol=atol)
                     np.testing.assert_allclose(act, exp_act.numpy(), rtol=rtol, atol=atol)
+
+    def test_fused_decode_small_and_fallback_shapes(self):
+        # The SM80 kernels admit K % 256 == 0, router % 16 == 0, and inter % 8 == 0, below the SM90 kernel's sizes.
+        # inter = 12 and K = 320 are nearby shapes that take the cuBLAS path.
+        g = torch.Generator().manual_seed(17)
+        shapes = ((256, 16, 8), (512, 48, 24), (256, 16, 12), (320, 16, 8))
+        for io_elem, dtype_name in DTYPES.items():
+            dtype = getattr(torch, dtype_name)
+            rtol, atol = TOLERANCES[io_elem]
+            for k, router, inter in shapes:
+                weight = (torch.randn(k, router + 2 * inter, generator=g) * k**-0.5).to(dtype).float()
+                for constant in (True, False):
+                    model = build_model(io_elem, weight, dtype, router, constant=constant)
+                    session = ort.InferenceSession(model, providers=["CUDAExecutionProvider"])
+                    for rows in (1, 5, 8):
+                        with self.subTest(
+                            dtype=dtype_name, k=k, router=router, inter=inter, constant=constant, rows=rows
+                        ):
+                            x = torch.randn(rows, k, generator=g).to(dtype).float()
+                            feeds = {"x": x.numpy()} if constant else {"x": x.numpy(), "w": weight.numpy()}
+                            router_out, act = session.run(None, feeds)
+                            exp_router, exp_act = reference(x, weight, dtype, router)
+                            np.testing.assert_allclose(router_out, exp_router.numpy(), rtol=rtol, atol=atol)
+                            np.testing.assert_allclose(act, exp_act.numpy(), rtol=rtol, atol=atol)
+
+    def _split_k_q8_case(self, seed):
+        """A bfloat16 model with packed Q8 weights at K = 2048 (the split-K shape on SM 8.x) and its reference W."""
+        k = 2048
+        g = torch.Generator().manual_seed(seed)
+        weight = (torch.randn(k, N, generator=g) * k**-0.5).to(torch.bfloat16).float()
+        model = build_model(TensorProto.BFLOAT16, weight, torch.bfloat16)
+        if not q8_packs_weights(model, torch.randn(1, k, generator=g).to(torch.bfloat16).float().numpy()):
+            self.skipTest("CUDA provider image does not pack shared-expert Q8 weights")
+        w = torch.cat([weight[:, :ROUTER], q8_dequantized(weight[:, ROUTER:])], dim=1).to(torch.bfloat16).float()
+        return model, w, g
+
+    def test_split_k_cuda_graph_replay(self):
+        # Fixed-address capture and replay with new inputs each step: replays reuse the captured partials buffer and
+        # the stream's self-resetting counters.
+        model, w, g = self._split_k_q8_case(19)
+        rows, k = 4, w.shape[0]
+        so = ort.SessionOptions()
+        so.log_severity_level = 3
+        so.add_session_config_entry(Q8_OPTION, "1")
+        try:
+            session = ort.InferenceSession(model, so, providers=[("CUDAExecutionProvider", {"enable_cuda_graph": "1"})])
+        except Exception as e:
+            self.skipTest(f"Could not create a CUDA-graph-enabled CUDA EP session: {e}")
+        # Fixed device buffers bound by address work with both the in-tree and the plugin CUDA EP.
+        x_dev = torch.zeros(rows, k, dtype=torch.float32, device="cuda")
+        router_dev = torch.zeros(rows, ROUTER, dtype=torch.float32, device="cuda")
+        act_dev = torch.zeros(rows, INTER, dtype=torch.float32, device="cuda")
+        binding = session.io_binding()
+        for name, tensor in (("x", x_dev), ("router", router_dev), ("act", act_dev)):
+            bind = binding.bind_input if name == "x" else binding.bind_output
+            bind(name, "cuda", 0, np.float32, list(tensor.shape), tensor.data_ptr())
+        rtol, atol = TOLERANCES[TensorProto.BFLOAT16]
+        for step in range(4):
+            with self.subTest(step=step):
+                x = torch.randn(rows, k, generator=g).to(torch.bfloat16).float()
+                x_dev.copy_(x)
+                torch.cuda.synchronize()
+                session.run_with_iobinding(binding)
+                torch.cuda.synchronize()
+                exp_router, exp_act = reference(x, w, torch.bfloat16)
+                np.testing.assert_allclose(router_dev.cpu().numpy(), exp_router.numpy(), rtol=rtol, atol=atol)
+                np.testing.assert_allclose(act_dev.cpu().numpy(), exp_act.numpy(), rtol=rtol, atol=atol)
+
+    def test_split_k_overlapping_runs(self):
+        # Runs of one session overlap from several threads: each run must reduce only its own split-K partials.
+        model, w, g = self._split_k_q8_case(29)
+        so = ort.SessionOptions()
+        so.log_severity_level = 3
+        so.add_session_config_entry(Q8_OPTION, "1")
+        session = ort.InferenceSession(model, so, providers=["CUDAExecutionProvider"])
+        inputs = [torch.randn(rows, w.shape[0], generator=g).to(torch.bfloat16).float() for rows in (1, 3, 8, 5)]
+        expected = [reference(x, w, torch.bfloat16) for x in inputs]
+        rtol, atol = TOLERANCES[TensorProto.BFLOAT16]
+
+        def worker(i):
+            for _ in range(25):
+                router_out, act = session.run(None, {"x": inputs[i].numpy()})
+                np.testing.assert_allclose(router_out, expected[i][0].numpy(), rtol=rtol, atol=atol)
+                np.testing.assert_allclose(act, expected[i][1].numpy(), rtol=rtol, atol=atol)
+
+        with ThreadPoolExecutor(max_workers=len(inputs)) as pool:
+            for future in [pool.submit(worker, i) for i in range(len(inputs))]:
+                future.result()
 
     def test_q8_disabled_uses_unquantized_weights(self):
         g = torch.Generator().manual_seed(11)

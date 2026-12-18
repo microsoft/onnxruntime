@@ -775,7 +775,7 @@ __global__ void __launch_bounds__(128, 4) RouterGateUpProjSm80Split32Kernel(
     if (is_router) {
       float s = 0.0f;
 #pragma unroll
-      for (int r = 0; r < kSplit; ++r) s += unit_base[r * rank_stride + idx];
+      for (int r = 0; r < kSplit; ++r) s += __ldcg(unit_base + r * rank_stride + idx);
       p.router_out[static_cast<size_t>(tok) * p.router + unit * kCols + c] = ToBits<kBf16>(s);
     } else {
       float gate = 0.0f;
@@ -783,8 +783,8 @@ __global__ void __launch_bounds__(128, 4) RouterGateUpProjSm80Split32Kernel(
 #pragma unroll
       for (int r = 0; r < kSplit; ++r) {
         const float* rp = unit_base + r * rank_stride;
-        gate += rp[idx];
-        up += rp[out_elems + idx];
+        gate += __ldcg(rp + idx);
+        up += __ldcg(rp + out_elems + idx);
       }
       const float val = SwiGluActivation(RoundToT<kBf16>(gate), RoundToT<kBf16>(up), p.limit, p.alpha, p.beta);
       p.act_out[static_cast<size_t>(tok) * p.inter + (unit - router_units) * kCols + c] = ToBits<kBf16>(val);

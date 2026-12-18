@@ -4507,10 +4507,10 @@ class TestGgufPackedOps(unittest.TestCase):
         np.savez(output_path, **results)
 
     def test_matmul_packed_q8_0_w8a8_prefill(self):
-        """Opt-in SM120 Q8_0 W8A8 INT8 TC prefill: opt-in gating, tolerance, chunking, NaN/tiny rows, fallbacks."""
+        """Opt-in SM120/SM89 Q8_0 W8A8 INT8 TC prefill: opt-in gating, tolerance, chunking, NaN/tiny rows, fallbacks."""
         cap = _cuda_compute_capability()
-        if cap != (12, 0) or TensorProto.BFLOAT16 not in self.activation_dtypes:
-            self.skipTest("Requires CUDA SM120 with BF16 support")
+        if cap not in ((12, 0), (8, 9)) or TensorProto.BFLOAT16 not in self.activation_dtypes:
+            self.skipTest("Requires CUDA SM120 or SM89 with BF16 support")
 
         def _make_q8_0_model(n, k, raw_b):
             graph = helper.make_graph(

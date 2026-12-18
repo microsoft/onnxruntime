@@ -644,8 +644,8 @@ TEST(MatMulNBits, BFloat16_Int8_LargeM_DequantGemm_Cuda) {
 // outlier lose their other elements when rounded to INT8, so a tight tolerance on them shows a run kept 16-bit
 // activations; the cases on the W8A8 side use ordinary activations and a looser tolerance.
 TEST(MatMulNBits, Fp16_Int8_W8A8Prefill_Cutoffs_Cuda) {
-  if (!HasCudaEnvironment(1200)) {
-    GTEST_SKIP() << "W8A8 prefill dispatch is tested on SM120+";
+  if (!HasCudaEnvironment(1200) && GetCudaArchitecture() != 890) {
+    GTEST_SKIP() << "W8A8 prefill dispatch is tested on SM120+ and SM 8.9";
   }
 
   ScopedEnvironmentVariables scoped_env_vars{
