@@ -5,7 +5,7 @@ Scope: `com.microsoft::PagedAttention`, CUDA Execution Provider
 Related: [gqa.md](gqa.md) (`com.microsoft::GroupQueryAttention`)
 
 > **Compatibility decision.** `PagedAttention` is already serialized as `com.microsoft::PagedAttention`
-> opset 1. [§4](#4-schema-the-compatible-contract) is the single normative contract for that opset and
+> opset 1. [§4](#4-schema--the-compatible-contract) is the single normative contract for that opset and
 > evolves it **additively only**. [§21](#21-deferred-breaking-contract) records the breaking
 > cache-layout ideas that were considered and rejected for opset 1; they are deferred to a separately
 > versioned schema and must not replace the shipped contract in place.
@@ -1147,7 +1147,7 @@ alternates full and sliding layers).
    `block_table` whose leading entries are stale or `-1`. Define `-1` in `block_table` as "block not
    mapped, treat as masked out", consistent with `slot_mapping`'s `-1`.
 4. **Composition with `head_sink`.** GPT-OSS uses sinks *and* sliding windows in the same layer. The
-   LSE epilogue in [§6](#6-feature-attention-sink-head_sink-and-smooth-softmax) composes trivially
+   LSE epilogue in [§6](#6-feature-attention-sink-head_sink) composes trivially
    because Flash's LSE already reflects the window mask.
 5. **Composition with `softcap`.** Both are already handled inside Flash varlen; add a combined test.
 
