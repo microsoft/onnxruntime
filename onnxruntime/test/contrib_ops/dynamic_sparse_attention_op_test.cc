@@ -471,14 +471,15 @@ TEST(DynamicSparseAttentionTest, Int8CacheRejectsMissingOrMalformedScales_CUDA) 
 DynamicSparseAttentionCase MakeGroupedCacheCase(int sequence_length, bool auxiliary,
                                                 bool floating_cache = false, int batch_size = 2,
                                                 int num_heads = 20, int kv_num_heads = 2,
-                                                bool varied_channels = false, int selected_count = 509) {
+                                                bool varied_channels = false, int selected_count = 509,
+                                                int cache_sequence_length = 520) {
   DynamicSparseAttentionCase c;
   c.batch_size = batch_size;
   c.sequence_length = sequence_length;
   c.num_heads = num_heads;
   c.kv_num_heads = kv_num_heads;
   c.head_size = 256;
-  c.cache_sequence_length = 520;
+  c.cache_sequence_length = cache_sequence_length;
   c.max_selected = 512;
   c.attention_mode = auxiliary ? "local_plus_selected" : "selected_only";
   c.local_window_size = auxiliary ? 16 : -1;
@@ -486,8 +487,8 @@ DynamicSparseAttentionCase MakeGroupedCacheCase(int sequence_length, bool auxili
   c.scale = 0.0625f;
   c.head_sink.assign(c.num_heads, 0.25f);
   c.seqlens_k.resize(batch_size);
-  for (int b = 0; b < batch_size; ++b) c.seqlens_k[b] = 519 - b % 2;
-  c.total_sequence_length = 520;
+  for (int b = 0; b < batch_size; ++b) c.seqlens_k[b] = cache_sequence_length - 1 - b % 2;
+  c.total_sequence_length = cache_sequence_length;
   const int channels = static_cast<int>(c.kv_num_heads * c.head_size);
   const int rows = static_cast<int>(c.batch_size * c.sequence_length);
   c.query.resize(rows * c.num_heads * c.head_size);
@@ -735,9 +736,11 @@ void ComputeSelectedOnlyPrefillExpectedOutput(DynamicSparseAttentionCase& c, boo
 }
 
 DynamicSparseAttentionCase MakeSelectedOnlyPrefillCase(bool int8_cache, int num_heads = 20, int selected_count = 509,
-                                                       bool invalid_entries = false, int sequence_length = 9) {
-  auto c = int8_cache ? MakeGroupedCacheCase(sequence_length, false, false, 2, num_heads, 2, true, selected_count)
-                      : MakeGroupedCacheCase(sequence_length, false, true, 2, num_heads, 2, false, selected_count);
+                                                       bool invalid_entries = false, int sequence_length = 9,
+                                                       int cache_sequence_length = 520, int batch_size = 2,
+                                                       int kv_num_heads = 2) {
+  auto c = MakeGroupedCacheCase(sequence_length, false, !int8_cache, batch_size, num_heads, kv_num_heads, int8_cache,
+                                selected_count, cache_sequence_length);
   c.head_sink.clear();
   c.smooth_softmax = 0;
   if (int8_cache) {
@@ -814,6 +817,120 @@ TEST(DynamicSparseAttentionTest, Int8CachePrefillTensorCoreKernel_CUDA) {
         if (::testing::Test::HasFailure()) return;
       }
     }
+  }
+}
+
+// The 8-query union path of the tensor-core INT8 prefill kernel (8 query heads per KV head, BF16, at least 16 rows).
+// 17 rows leave a partial last tile. Tiles whose union is empty, overlaps across queries or is disjoint are served by
+// the union kernel; a duplicate index within a query and a union above 2048 four-token blocks fall back to the
+// one-query kernel. Every case is checked against the reference.
+TEST(DynamicSparseAttentionTest, Int8PrefillUnionTiles_CUDA) {
+  if (!DefaultCudaExecutionProvider()) GTEST_SKIP() << "CUDA EP not available.";
+  if (!CudaHasBF16Support()) GTEST_SKIP() << "CUDA device does not support BFloat16.";
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{"ORT_DSA_PREFILL_KERNEL", "1"},
+                {"ORT_DSA_PREFILL_INT8_TC", "1"},
+                {"ORT_DYNAMIC_SPARSE_ATTENTION_STRICT_VALIDATION", std::nullopt}}};
+  constexpr int kNumHeads = 16;
+  constexpr int kSequenceLength = 17;
+  const auto set_selection = [](DynamicSparseAttentionCase& c, int row, const std::vector<int32_t>& indices) {
+    std::fill(c.selected_indices.begin() + row * c.max_selected,
+              c.selected_indices.begin() + (row + 1) * c.max_selected, -1);
+    std::copy(indices.begin(), indices.end(), c.selected_indices.begin() + row * c.max_selected);
+    c.selected_counts[row] = static_cast<int32_t>(indices.size());
+  };
+  {
+    SCOPED_TRACE("overlapping selections, partial tile");
+    const auto c = MakeSelectedOnlyPrefillCase(true, kNumHeads, 300, false, kSequenceLength);
+    RunDynamicSparseAttentionCase<BFloat16, int8_t>(c, DefaultCudaExecutionProvider());
+  }
+  {
+    SCOPED_TRACE("empty tile, empty rows and disjoint selections");
+    auto c = MakeSelectedOnlyPrefillCase(true, kNumHeads, 64, false, kSequenceLength);
+    for (int b = 0; b < c.batch_size; ++b) {
+      for (int s = 0; s < kSequenceLength; ++s) {
+        std::vector<int32_t> indices;
+        if (s < 8 && s != 5) {
+          // Disjoint, unaligned windows: each query covers its own four-token blocks.
+          for (int i = 0; i < 37; ++i) indices.push_back(s * 61 + i);
+        } else if (s == 16) {
+          indices = {0, 3, 4, 200, 499};
+        }
+        // Rows 8..15 form an empty tile.
+        set_selection(c, b * kSequenceLength + s, indices);
+      }
+    }
+    ComputeSelectedOnlyPrefillExpectedOutput(c, true);
+    RunDynamicSparseAttentionCase<BFloat16, int8_t>(c, DefaultCudaExecutionProvider());
+  }
+  {
+    SCOPED_TRACE("duplicate index within a query");
+    auto c = MakeSelectedOnlyPrefillCase(true, kNumHeads, 64, false, kSequenceLength);
+    for (int b = 0; b < c.batch_size; ++b) {
+      const int row = b * kSequenceLength + 3;
+      c.selected_indices[row * c.max_selected + 7] = c.selected_indices[row * c.max_selected + 6];
+      const int last_row = b * kSequenceLength + 16;
+      c.selected_indices[last_row * c.max_selected + 1] = c.selected_indices[last_row * c.max_selected];
+    }
+    ComputeSelectedOnlyPrefillExpectedOutput(c, true);
+    RunDynamicSparseAttentionCase<BFloat16, int8_t>(c, DefaultCudaExecutionProvider());
+  }
+  for (int union_blocks : {2048, 2049}) {
+    SCOPED_TRACE("union_blocks=" + std::to_string(union_blocks));
+    constexpr int kCacheLength = 8240;
+    constexpr int kBlocksPerQuery = 256;
+    auto c = MakeSelectedOnlyPrefillCase(true, kNumHeads, 1, false, kSequenceLength, kCacheLength);
+    c.max_selected = kBlocksPerQuery + 1;
+    c.selected_indices.assign(static_cast<size_t>(c.batch_size) * kSequenceLength * c.max_selected, -1);
+    for (int b = 0; b < c.batch_size; ++b) {
+      for (int s = 0; s < kSequenceLength; ++s) {
+        const int q = s % 8;
+        std::vector<int32_t> indices;
+        for (int j = 0; j < kBlocksPerQuery; ++j) indices.push_back((q * kBlocksPerQuery + j) * 4 + (q & 3));
+        if (union_blocks > 2048 && q == 0) indices.push_back(2048 * 4);
+        set_selection(c, b * kSequenceLength + s, indices);
+      }
+    }
+    ComputeSelectedOnlyPrefillExpectedOutput(c, true);
+    RunDynamicSparseAttentionCase<BFloat16, int8_t>(c, DefaultCudaExecutionProvider());
+  }
+  {
+    // One launch mixes tile outcomes: tile 0 (rows 0..7) unions 2049 blocks and overflows the union cap, tile 1
+    // (rows 8..15) stays small and overlapping and is served by the union kernel, and the partial tile 2 (row 16)
+    // has a duplicate index. Both fallback tiles go to the one-query kernel in the same launch as the union tile.
+    SCOPED_TRACE("union cap overflow, union and duplicate tiles in one launch");
+    constexpr int kCacheLength = 8240;
+    constexpr int kBlocksPerQuery = 256;
+    auto c = MakeSelectedOnlyPrefillCase(true, kNumHeads, 1, false, kSequenceLength, kCacheLength);
+    c.max_selected = kBlocksPerQuery + 1;
+    c.selected_indices.assign(static_cast<size_t>(c.batch_size) * kSequenceLength * c.max_selected, -1);
+    for (int b = 0; b < c.batch_size; ++b) {
+      for (int s = 0; s < kSequenceLength; ++s) {
+        std::vector<int32_t> indices;
+        if (s < 8) {
+          for (int j = 0; j < kBlocksPerQuery; ++j) indices.push_back((s * kBlocksPerQuery + j) * 4 + (s & 3));
+          if (s == 0) indices.push_back(2048 * 4);
+        } else if (s < 16) {
+          for (int j = 0; j < 24; ++j) indices.push_back((s - 8) * 40 + j * 7);
+        } else {
+          indices = {5, 9, 9, 1000, 4097};
+        }
+        set_selection(c, b * kSequenceLength + s, indices);
+      }
+    }
+    ComputeSelectedOnlyPrefillExpectedOutput(c, true);
+    RunDynamicSparseAttentionCase<BFloat16, int8_t>(c, DefaultCudaExecutionProvider());
+  }
+  {
+    // At depth 32769, the second tile ends at 32768 and stays on the union path. Only the partial third tile
+    // exceeds the cutoff. One KV head and one batch keep the deep-cache fixture small.
+    SCOPED_TRACE("32K cutoff with union and fallback tiles in one launch");
+    auto c = MakeSelectedOnlyPrefillCase(true, 8, 1, false, kSequenceLength, 32769, 1, 1);
+    for (int s = 0; s < kSequenceLength; ++s) {
+      set_selection(c, s, {5 + s, 1024 + s, 32769 - kSequenceLength + s});
+    }
+    ComputeSelectedOnlyPrefillExpectedOutput(c, true);
+    RunDynamicSparseAttentionCase<BFloat16, int8_t>(c, DefaultCudaExecutionProvider());
   }
 }
 

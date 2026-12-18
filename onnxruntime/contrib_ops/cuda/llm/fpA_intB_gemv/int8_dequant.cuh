@@ -43,6 +43,9 @@ struct Convert<__nv_bfloat16> {
   __device__ static __forceinline__ float ToFloat(uint16_t bits) {
     return __uint_as_float(static_cast<uint32_t>(bits) << 16);
   }
+  __device__ static __forceinline__ float Round(float x) {
+    return __bfloat162float(__float2bfloat16_rn(x));
+  }
   __device__ static __forceinline__ uint32_t Pack(float lo, float hi) {
     const __nv_bfloat162 v = __floats2bfloat162_rn(lo, hi);
     return *reinterpret_cast<const uint32_t*>(&v);
@@ -54,6 +57,9 @@ struct Convert<half> {
   using Pair = half2;
   __device__ static __forceinline__ float ToFloat(uint16_t bits) {
     return __half2float(__ushort_as_half(bits));
+  }
+  __device__ static __forceinline__ float Round(float x) {
+    return __half2float(__float2half_rn(x));
   }
   __device__ static __forceinline__ uint32_t Pack(float lo, float hi) {
     const half2 v = __floats2half2_rn(lo, hi);
@@ -175,8 +181,8 @@ __global__ void __launch_bounds__(128)
   float reg_s0[2], reg_s1[2];
   const bool use_reg_cache = chunks_per_row <= 256;
 
-  float local_max0 = 0.0f;
-  float local_max1 = 0.0f;
+  uint32_t local_max0 = 0;
+  uint32_t local_max1 = 0;
   int reg_idx = 0;
   for (int chunk = tid; chunk < chunks_per_row; chunk += 128) {
     const int tile = chunk >> 2;
@@ -199,15 +205,16 @@ __global__ void __launch_bounds__(128)
                        max(WordMaxAbsSigned(q0.z), WordMaxAbsSigned(q0.w)));
     const int m1 = max(max(WordMaxAbsSigned(q1.x), WordMaxAbsSigned(q1.y)),
                        max(WordMaxAbsSigned(q1.z), WordMaxAbsSigned(q1.w)));
-    local_max0 = fmaxf(local_max0, fabsf(s0) * static_cast<float>(m0));
-    local_max1 = fmaxf(local_max1, fabsf(s1) * static_cast<float>(m1));
+    // Reduce magnitude bits so a NaN scale (including Inf * 0) isn't discarded.
+    local_max0 = max(local_max0, __float_as_uint(fabsf(s0 * static_cast<float>(m0))));
+    local_max1 = max(local_max1, __float_as_uint(fabsf(s1 * static_cast<float>(m1))));
   }
 
   for (int off = 16; off > 0; off >>= 1) {
-    local_max0 = fmaxf(local_max0, __shfl_xor_sync(0xffffffffu, local_max0, off));
-    local_max1 = fmaxf(local_max1, __shfl_xor_sync(0xffffffffu, local_max1, off));
+    local_max0 = max(local_max0, __shfl_xor_sync(0xffffffffu, local_max0, off));
+    local_max1 = max(local_max1, __shfl_xor_sync(0xffffffffu, local_max1, off));
   }
-  __shared__ float sm0[4], sm1[4];
+  __shared__ uint32_t sm0[4], sm1[4];
   const int warp = tid >> 5;
   const int lane = tid & 31;
   if (lane == 0) {
@@ -215,14 +222,17 @@ __global__ void __launch_bounds__(128)
     sm1[warp] = local_max1;
   }
   __syncthreads();
-  float row_max0 = fmaxf(fmaxf(sm0[0], sm0[1]), fmaxf(sm0[2], sm0[3]));
-  float row_max1 = fmaxf(fmaxf(sm1[0], sm1[1]), fmaxf(sm1[2], sm1[3]));
+  const float row_max0 = __uint_as_float(max(max(sm0[0], sm0[1]), max(sm0[2], sm0[3])));
+  const float row_max1 = __uint_as_float(max(max(sm1[0], sm1[1]), max(sm1[2], sm1[3])));
   if (tid == 0) {
-    w_scales[2 * pair] = row_max0 * (1.0f / 127.0f);
-    w_scales[2 * pair + 1] = row_max1 * (1.0f / 127.0f);
+    // A finite group scale can also overflow when the dequantized weight is rounded back to T.
+    const float rounded0 = Convert<T>::Round(row_max0);
+    const float rounded1 = Convert<T>::Round(row_max1);
+    w_scales[2 * pair] = isfinite(rounded0) ? row_max0 * (1.0f / 127.0f) : rounded0;
+    w_scales[2 * pair + 1] = isfinite(rounded1) ? row_max1 * (1.0f / 127.0f) : rounded1;
   }
-  const float inv0 = row_max0 > 0.0f ? (127.0f / row_max0) : 0.0f;
-  const float inv1 = row_max1 > 0.0f ? (127.0f / row_max1) : 0.0f;
+  const float inv0 = row_max0 > 0.0f && isfinite(row_max0) ? (127.0f / row_max0) : 0.0f;
+  const float inv1 = row_max1 > 0.0f && isfinite(row_max1) ? (127.0f / row_max1) : 0.0f;
 
   int8_t* o0_base = w_i8 + static_cast<int64_t>(2 * pair) * k;
   int8_t* o1_base = o0_base + k;
@@ -247,8 +257,10 @@ __global__ void __launch_bounds__(128)
       s0 = Convert<T>::ToFloat(static_cast<uint16_t>(scale_pair & 0xFFFFu));
       s1 = Convert<T>::ToFloat(static_cast<uint16_t>(scale_pair >> 16));
     }
-    *reinterpret_cast<uint4*>(o0_base + static_cast<int64_t>(chunk) * kChunkK) = RequantChunkToInt8x16(q0, s0 * inv0);
-    *reinterpret_cast<uint4*>(o1_base + static_cast<int64_t>(chunk) * kChunkK) = RequantChunkToInt8x16(q1, s1 * inv1);
+    *reinterpret_cast<uint4*>(o0_base + static_cast<int64_t>(chunk) * kChunkK) =
+        RequantChunkToInt8x16(q0, inv0 != 0.0f ? s0 * inv0 : 0.0f);
+    *reinterpret_cast<uint4*>(o1_base + static_cast<int64_t>(chunk) * kChunkK) =
+        RequantChunkToInt8x16(q1, inv1 != 0.0f ? s1 * inv1 : 0.0f);
   }
 }
 
@@ -263,7 +275,8 @@ __global__ void __launch_bounds__(256)
   const int vec_k = k >> 3;  // 8 elements (16 bytes) per vector load
   const uint4* a_row = reinterpret_cast<const uint4*>(a + static_cast<int64_t>(row) * k);
 
-  float local_max = 0.0f;
+  // Unsigned magnitudes order NaNs above infinity, so one reduction also flags NaN rows.
+  uint32_t local_max = 0;
   for (int v = tid; v < vec_k; v += 256) {
     const uint4 raw = a_row[v];
     const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
@@ -271,33 +284,38 @@ __global__ void __launch_bounds__(256)
     for (int i = 0; i < 4; ++i) {
       const float lo = Convert<T>::ToFloat(static_cast<uint16_t>(words[i] & 0xFFFFu));
       const float hi = Convert<T>::ToFloat(static_cast<uint16_t>(words[i] >> 16));
-      local_max = fmaxf(local_max, fmaxf(fabsf(lo), fabsf(hi)));
+      local_max = max(local_max, max(__float_as_uint(lo) & 0x7fffffffu, __float_as_uint(hi) & 0x7fffffffu));
     }
   }
   for (int off = 16; off > 0; off >>= 1) {
-    local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, off));
+    local_max = max(local_max, __shfl_xor_sync(0xffffffffu, local_max, off));
   }
-  __shared__ float sm[8];
+  __shared__ uint32_t sm[8];
   const int warp = tid >> 5;
   const int lane = tid & 31;
   if (lane == 0) sm[warp] = local_max;
   __syncthreads();
-  float row_max = 0.0f;
   if (warp == 0) {
-    row_max = lane < 8 ? sm[lane] : 0.0f;
+    uint32_t row_max = lane < 8 ? sm[lane] : 0u;
     for (int off = 4; off > 0; off >>= 1) {
-      row_max = fmaxf(row_max, __shfl_xor_sync(0xffffffffu, row_max, off));
+      row_max = max(row_max, __shfl_xor_sync(0xffffffffu, row_max, off));
     }
     if (lane == 0) {
       sm[0] = row_max;
-      a_scales[row] = row_max * (1.0f / 127.0f);
+      a_scales[row] = __uint_as_float(row_max) * (1.0f / 127.0f);
     }
   }
   __syncthreads();
-  row_max = sm[0];
+  const float row_max = __uint_as_float(sm[0]);
   const float inv = row_max > 0.0f ? (127.0f / row_max) : 0.0f;
 
   uint2* out_row = reinterpret_cast<uint2*>(a_i8 + static_cast<int64_t>(row) * k);
+  if (!isfinite(row_max)) {
+    for (int v = tid; v < vec_k; v += 256) {
+      out_row[v] = make_uint2(0, 0);
+    }
+    return;
+  }
   for (int v = tid; v < vec_k; v += 256) {
     const uint4 raw = a_row[v];
     const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
@@ -314,11 +332,39 @@ __global__ void __launch_bounds__(256)
   }
 }
 
-// Vectorized epilogue: out[r, c] = T(c_i32[r, c] * a_scales[r] * w_scales[c]) (n % 4 == 0).
+template <typename T>
+__device__ __noinline__ float ProjectNonFinite(const T* a, const uint8_t* weight, const T* scales,
+                                               int col, int n, int k, int group_size) {
+  const auto* a_bits = reinterpret_cast<const uint16_t*>(a);
+  const auto* scale_bits = reinterpret_cast<const uint16_t*>(scales);
+  const uint8_t* column = weight + static_cast<int64_t>(col / 2) * 2 * k + (col & 1) * 64;
+  float acc = 0.0f;
+  for (int chunk = 0; chunk < k / kChunkK; ++chunk) {
+    const uint4 q = LoadWeights(column + static_cast<int64_t>(chunk >> 2) * 128 + (chunk & 3) * 16);
+    const uint32_t words[4] = {q.x, q.y, q.z, q.w};
+    const int base = chunk * kChunkK;
+    const float scale = Convert<T>::ToFloat(scale_bits[static_cast<int64_t>(base / group_size) * n + col]);
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+#pragma unroll
+      for (int byte = 0; byte < 4; ++byte) {
+        const int offset = 2 * w + (byte & 1) * 8 + (byte >> 1);
+        const int quant = static_cast<int>((words[w] >> (8 * byte)) & 0xFFu) - 128;
+        const float dequantized = Convert<T>::Round(static_cast<float>(quant) * scale);
+        acc = fmaf(Convert<T>::ToFloat(a_bits[base + offset]), dequantized, acc);
+      }
+    }
+  }
+  return acc;
+}
+
+// Vectorized epilogue for finite rows/columns, with a floating-point projection for exceptional outputs.
 template <typename T>
 __global__ void __launch_bounds__(256)
     DequantizeInt32GemmOutputKernel(const int32_t* __restrict__ c_i32, const float* __restrict__ a_scales,
-                                    const float* __restrict__ w_scales, T* __restrict__ out, int m, int n) {
+                                    const float* __restrict__ w_scales, const T* __restrict__ a,
+                                    const uint8_t* __restrict__ weight, const T* __restrict__ scales,
+                                    T* __restrict__ out, int m, int n, int k, int group_size) {
   const int n4 = n >> 2;
   const int64_t total = static_cast<int64_t>(m) * n4;
   const int64_t idx = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
@@ -328,10 +374,14 @@ __global__ void __launch_bounds__(256)
   const int4 acc = reinterpret_cast<const int4*>(c_i32)[idx];
   const float sa = __ldg(&a_scales[row]);
   const float4 sw = __ldg(reinterpret_cast<const float4*>(w_scales) + col4);
-  const uint32_t p0 = Convert<T>::Pack(static_cast<float>(acc.x) * sa * sw.x,
-                                       static_cast<float>(acc.y) * sa * sw.y);
-  const uint32_t p1 = Convert<T>::Pack(static_cast<float>(acc.z) * sa * sw.z,
-                                       static_cast<float>(acc.w) * sa * sw.w);
+  const auto project = [&](int lane, int32_t sum, float s) {
+    if (isfinite(sa) && isfinite(s)) return static_cast<float>(sum) * sa * s;
+    if (isnan(sa)) return sa;
+    if (isnan(s)) return s;
+    return ProjectNonFinite(a + static_cast<int64_t>(row) * k, weight, scales, 4 * col4 + lane, n, k, group_size);
+  };
+  const uint32_t p0 = Convert<T>::Pack(project(0, acc.x, sw.x), project(1, acc.y, sw.y));
+  const uint32_t p1 = Convert<T>::Pack(project(2, acc.z, sw.z), project(3, acc.w, sw.w));
   reinterpret_cast<uint2*>(out)[idx] = make_uint2(p0, p1);
 }
 

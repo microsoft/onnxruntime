@@ -53,6 +53,17 @@ HyperConnectionLowRankMix<T>::HyperConnectionLowRankMix(const OpKernelInfo& info
                     ? onnxruntime::ParseEnvironmentVariableWithDefault<bool>("ORT_HYPER_CONNECTION_HC8", false)
                     : hc8_cfg == "1";
   hc8_noncluster_ = onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_HC8_NONCLUSTER", 0) != 0;
+  // The fused hc8 up prefill path additionally quantizes the down activations to INT8 (one FP32 scale per row), so
+  // it is opt-in on top of hc8: session config ep.cuda.hyper_connection_hc8_fused_up ("0" or "1"), else
+  // ORT_HC8_FUSED_UP_PREFILL (default off).
+  const std::string fused_up_cfg =
+      info.GetConfigOptions().GetConfigOrDefault("ep.cuda.hyper_connection_hc8_fused_up", "");
+  ORT_ENFORCE(fused_up_cfg.empty() || fused_up_cfg == "0" || fused_up_cfg == "1",
+              "ep.cuda.hyper_connection_hc8_fused_up must be \"0\" or \"1\", got \"", fused_up_cfg, "\"");
+  enable_hc8_fused_up_ =
+      fused_up_cfg.empty()
+          ? onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_HC8_FUSED_UP_PREFILL", 0) != 0
+          : fused_up_cfg == "1";
 }
 
 template <typename T>
@@ -284,9 +295,7 @@ Status HyperConnectionLowRankMix<T>::ComputeInternal(OpKernelContext* context) c
   const size_t rows = static_cast<size_t>(params.rows);
   auto hn = GetScratchBuffer<T>(rows * static_cast<size_t>(features), GetComputeStream(context));
   auto down = GetScratchBuffer<T>(rows * static_cast<size_t>(rank), GetComputeStream(context));
-  auto up = GetScratchBuffer<T>(rows * static_cast<size_t>(features), GetComputeStream(context));
   IAllocatorUniquePtr<T> dequant_down;
-  IAllocatorUniquePtr<T> dequant_up;
   if (tensors.down_q8 != nullptr) {
     dequant_down = GetScratchBuffer<T>(static_cast<size_t>(features * rank), GetComputeStream(context));
     ORT_RETURN_IF_ERROR(DequantizeHyperConnectionHc8AlongRows<CudaT>(
@@ -294,6 +303,42 @@ Status HyperConnectionLowRankMix<T>::ComputeInternal(OpKernelContext* context) c
         reinterpret_cast<CudaT*>(dequant_down.get())));
     tensors.down_weight = reinterpret_cast<const CudaT*>(dequant_down.get());
   }
+
+  // Fused INT8 TC (m16n8k32) hc8 up + PreMix + InjectPostGate: avoids dequantizing up_q8 and eliminates
+  // the [rows, 4*H] up DRAM round-trip (~128 MiB per call at M=4096).
+  if constexpr (std::is_same_v<T, MLFloat16> || std::is_same_v<T, BFloat16>) {
+    // The fused kernel also stores pre_output through half2/bfloat162, so it needs 4-byte alignment.
+    const bool pre_output_aligned = reinterpret_cast<uintptr_t>(tensors.pre_output) % 4 == 0;
+    // Its grid has one y block per 32 rows, bounded by the device's grid-y limit.
+    const bool rows_fit_grid = (static_cast<int64_t>(rows) + 31) / 32 <= device_prop.maxGridSize[1];
+    // The fused up kernel reduces with atomics. The plugin EP adapter cannot report deterministic compute yet (it
+    // always returns false), so plugin builds never take the fused path.
+#ifdef BUILD_CUDA_EP_AS_PLUGIN
+    constexpr bool allow_nondeterministic = false;
+#else
+    const bool allow_nondeterministic = !context->GetUseDeterministicCompute();
+#endif
+    const bool can_fuse_up = enable_hc8_fused_up_ &&
+                             device_prop.major >= 8 &&
+                             rows >= 64 && rows_fit_grid && branches == 4 && (hidden == 2048 || hidden == 2560) &&
+                             rank > 0 && rank <= 256 && (rank % 32) == 0 &&
+                             tensors.up_q8 != nullptr && aligned && pre_output_aligned &&
+                             allow_nondeterministic && HyperConnectionFusedHc8UpKernelImageReady();
+    if (can_fuse_up) {
+      // Run Norm + Down GEMM + ScaledSilu via the unfused prefix (up == nullptr signals fused up path).
+      ORT_RETURN_IF_ERROR(LaunchHyperConnectionLowRankMixUnfused<CudaT>(
+          GetCublasHandle(context), Stream(context), config, tensors, reinterpret_cast<CudaT*>(hn.get()),
+          reinterpret_cast<CudaT*>(down.get()), nullptr));
+      const size_t fused_bytes = HyperConnectionLowRankMixFusedHc8UpScratchBytes(config);
+      auto fused_scratch = GetScratchBuffer<uint8_t>(fused_bytes, GetComputeStream(context));
+      return LaunchHyperConnectionLowRankMixFusedHc8Up<CudaT>(
+          Stream(context), config, tensors, reinterpret_cast<const CudaT*>(hn.get()),
+          reinterpret_cast<const CudaT*>(down.get()), fused_scratch.get());
+    }
+  }
+
+  auto up = GetScratchBuffer<T>(rows * static_cast<size_t>(features), GetComputeStream(context));
+  IAllocatorUniquePtr<T> dequant_up;
   if (tensors.up_q8 != nullptr) {
     dequant_up = GetScratchBuffer<T>(static_cast<size_t>(rank * features), GetComputeStream(context));
     ORT_RETURN_IF_ERROR(DequantizeHyperConnectionHc8AlongRows<CudaT>(

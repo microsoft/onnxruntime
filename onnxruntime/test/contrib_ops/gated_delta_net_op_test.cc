@@ -1719,6 +1719,242 @@ TEST(GatedDeltaNetTest, ChunkedSplit_FusedActivationsMatchReference) {
   RunCase(g, options, MakeInputs(g, 137), 3e-2f, 3e-2f);
 }
 
+// BFloat16 I/O with the chunked_split engine and BF16 precision "bf16" on head size 128 is the configuration that
+// dispatches to the Reg16 split prefill (16-token chunks, 4-stage scan ring) on SM80+. Covers GQA ratios 1-4, partial
+// last chunks, zero and nonzero initial state, enough chunks to wrap the ring (and its mbarrier parity) more than
+// once, and uniform and ragged batches.
+TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16PrecisionBf16MatchesReference) {
+  if (NeedSkipGatedDeltaNetSplitTest()) return;
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}}};
+
+  for (int ratio : {1, 2, 3, 4}) {
+    for (int total : {33, 64, 149}) {
+      for (bool with_state : {false, true}) {
+        SCOPED_TRACE("ratio=" + std::to_string(ratio) + " total=" + std::to_string(total) +
+                     " with_state=" + std::to_string(with_state));
+        Geometry g{total, 1, 1, ratio, kDim, kDim};
+        Inputs in = MakeInputs(g, static_cast<uint32_t>(1000 + 10 * ratio + total), with_state);
+        if (!with_state) in.cu_seqlens = {0, total};  // batch cannot be inferred from a missing state
+        RunTypedCase<BFloat16>(g, Options{}, in, 3e-2f, 3e-2f);
+      }
+    }
+  }
+
+  {
+    SCOPED_TRACE("uniform batch");
+    Geometry g{298, 2, 2, 8, kDim, kDim};
+    RunTypedCase<BFloat16>(g, Options{}, MakeInputs(g, 1201), 3e-2f, 3e-2f);
+  }
+  {
+    SCOPED_TRACE("ragged batch");
+    Geometry g{200, 3, 1, 3, kDim, kDim};
+    Inputs in = MakeInputs(g, 1202);
+    in.cu_seqlens = {0, 17, 150, 200};
+    RunTypedCase<BFloat16>(g, Options{}, in, 3e-2f, 3e-2f);
+  }
+}
+
+// Reg16 must decay a large state before the Q S and K S products: undecayed, 128 * 1e37 overflows FP32 even though
+// every decayed output is finite.
+TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16DecaysLargeStateBeforeProducts) {
+  if (NeedSkipGatedDeltaNetSplitTest()) return;
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}}};
+
+  constexpr float kDecay = -10.0f;
+  constexpr float kState = 1e37f;
+  Geometry g{64, 1, 1, 1, kDim, kDim};
+  Inputs in;
+  in.q.assign(static_cast<size_t>(g.total_tokens) * g.hq * g.dk, 1.0f);
+  in.k.assign(static_cast<size_t>(g.total_tokens) * g.hq * g.dk, 0.0f);
+  in.v.assign(static_cast<size_t>(g.total_tokens) * g.hv * g.dv, 0.0f);
+  in.decay.assign(static_cast<size_t>(g.total_tokens) * g.hv, kDecay);
+  in.beta.assign(static_cast<size_t>(g.total_tokens) * g.hv, 0.0f);
+  in.state0.assign(static_cast<size_t>(g.batch) * g.hv * g.dv * g.dk, kState);
+
+  std::vector<OrtValue> fetches;
+  RunTypedCase<BFloat16>(g, Options{}, in, 3e-2f, 3e-2f, false, &fetches);
+  ASSERT_EQ(fetches.size(), 3u);
+  const BFloat16* out = fetches[0].Get<Tensor>().Data<BFloat16>();
+  const double scale = 1.0 / std::sqrt(static_cast<double>(g.dk));
+  for (int t = 0; t < g.total_tokens; ++t) {
+    const double expected = scale * g.dk * static_cast<double>(kState) * std::exp(static_cast<double>(kDecay) * (t + 1));
+    for (int c = 0; c < g.dv; ++c) {
+      const float actual = out[static_cast<size_t>(t) * g.dv + c].ToFloat();
+      ASSERT_TRUE(std::isfinite(actual)) << "token " << t << " column " << c;
+      ASSERT_NEAR(actual, expected, 3e-2 * expected + 1e-4) << "token " << t << " column " << c;
+    }
+  }
+}
+
+// A small state decayed by exp(G_0) must not round to zero in BF16 before the Q S product: 2e-6 * exp(-80) is below
+// the BF16 range, yet a large query brings the output back to ~0.12.
+TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16KeepsSmallDecayedState) {
+  if (NeedSkipGatedDeltaNetSplitTest()) return;
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}}};
+
+  Geometry g{64, 1, 1, 1, kDim, kDim};
+  Inputs in;
+  in.q.assign(static_cast<size_t>(g.total_tokens) * g.hq * g.dk, 3e38f);
+  in.k.assign(static_cast<size_t>(g.total_tokens) * g.hq * g.dk, 0.0f);
+  in.v.assign(static_cast<size_t>(g.total_tokens) * g.hv * g.dv, 0.0f);
+  in.decay.assign(static_cast<size_t>(g.total_tokens) * g.hv, -80.0f);
+  in.beta.assign(static_cast<size_t>(g.total_tokens) * g.hv, 0.0f);
+  in.state0.assign(static_cast<size_t>(g.batch) * g.hv * g.dv * g.dk, 2e-6f);
+
+  std::vector<OrtValue> fetches;
+  RunTypedCase<BFloat16>(g, Options{}, in, 3e-2f, 3e-2f, false, &fetches);
+  ASSERT_EQ(fetches.size(), 3u);
+  const BFloat16* out = fetches[0].Get<Tensor>().Data<BFloat16>();
+  for (int c = 0; c < g.dv; ++c) {
+    ASSERT_NEAR(out[c].ToFloat(), 0.1225f, 4e-3f) << "column " << c;
+  }
+}
+
+TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16PreservesMixedMagnitudeState) {
+  if (NeedSkipGatedDeltaNetSplitTest()) return;
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}}};
+
+  Geometry g{64, 1, 1, 1, kDim, kDim};
+  Inputs in;
+  in.q.assign(g.total_tokens * g.dk, 0.0f);
+  for (int t = 0; t < g.total_tokens; ++t) {
+    in.q[t * g.dk + 1] = 1.0f;
+  }
+  in.k.assign(g.total_tokens * g.dk, 0.0f);
+  in.v.assign(g.total_tokens * g.dv, 0.0f);
+  in.decay.assign(g.total_tokens, 0.0f);
+  in.beta.assign(g.total_tokens, 0.0f);
+  in.state0.assign(g.dv * g.dk, 0.0f);
+  in.state0[0] = 0x1p126f;
+  in.state0[1] = 1.0f;
+
+  std::vector<OrtValue> fetches;
+  RunTypedCase<BFloat16>(g, Options{}, in, 3e-2f, 3e-2f, false, &fetches);
+  ASSERT_EQ(fetches.size(), 3u);
+  const BFloat16* out = fetches[0].Get<Tensor>().Data<BFloat16>();
+  const float expected = 1.0f / std::sqrt(static_cast<float>(g.dk));
+  for (int t = 0; t < g.total_tokens; ++t) {
+    EXPECT_NEAR(out[t * g.dv].ToFloat(), expected, 1e-3f) << "token " << t;
+  }
+}
+
+TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16KeepsWideResidualUntilSolve) {
+  if (NeedSkipGatedDeltaNetSplitTest()) return;
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}}};
+
+  Geometry g{64, 1, 1, 1, kDim, kDim};
+  for (const bool overflow_prediction : {true, false}) {
+    SCOPED_TRACE(overflow_prediction);
+    Inputs in;
+    in.q.assign(g.total_tokens * g.dk, 0.0f);
+    in.k.assign(g.total_tokens * g.dk, overflow_prediction ? 1.0f : 0.0f);
+    in.v.assign(g.total_tokens * g.dv, 0.0f);
+    in.decay.assign(g.total_tokens, 0.0f);
+    in.beta.assign(g.total_tokens, 0.0f);
+    in.state0.assign(g.dv * g.dk, 0x1p126f);
+    if (!overflow_prediction) {
+      in.k[0] = 2.0f;
+      in.v[0] = -0x1p127f;
+      in.beta[0] = 0x1p-8f;
+    }
+    std::vector<OrtValue> fetches;
+    RunTypedCase<BFloat16>(g, Options{}, in, 3e-2f, 3e-2f, false, &fetches);
+    ASSERT_EQ(fetches.size(), 3u);
+    EXPECT_EQ(fetches[0].Get<Tensor>().Data<BFloat16>()[0].ToFloat(), 0.0f);
+    EXPECT_NEAR(fetches[1].Get<Tensor>().Data<float>()[0] / 0x1p126f,
+                overflow_prediction ? 1.0f : 0.96875f, 1e-4f);
+  }
+}
+
+TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16RestoresTinyHistoryAfterPrefix) {
+  if (NeedSkipGatedDeltaNetSplitTest()) return;
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}}};
+
+  Geometry g{64, 1, 1, 1, kDim, kDim};
+  Inputs in;
+  in.q.assign(g.total_tokens * g.dk, 0.0f);
+  in.q[g.dk] = 0x1p-90f;
+  in.k.assign(g.total_tokens * g.dk, 0.0f);
+  in.v.assign(g.total_tokens * g.dv, 0.0f);
+  in.decay.assign(g.total_tokens, 0.0f);
+  in.decay[1] = -80.0f;
+  in.beta.assign(g.total_tokens, 0.0f);
+  in.state0.assign(g.dv * g.dk, 0.0f);
+  in.state0[0] = 0x1p126f;
+  std::vector<OrtValue> fetches;
+  RunTypedCase<BFloat16>(g, Options{}, in, 3e-2f, 3e-2f, false, &fetches);
+  ASSERT_EQ(fetches.size(), 3u);
+  const double expected = 0x1p36 * std::exp(-80.0) / std::sqrt(static_cast<double>(g.dk));
+  EXPECT_NEAR(fetches[0].Get<Tensor>().Data<BFloat16>()[g.dv].ToFloat() / expected, 1.0, 0.01);
+}
+
+TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16RestoresOverflowedHistoryAfterPrefix) {
+  if (NeedSkipGatedDeltaNetSplitTest()) return;
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}}};
+
+  Geometry g{64, 1, 1, 1, kDim, kDim};
+  Inputs in;
+  in.q.assign(g.total_tokens * g.dk, 0.0f);
+  in.q[g.dk] = 0x1p33f;
+  in.k.assign(g.total_tokens * g.dk, 0.0f);
+  for (int t = 0; t < g.total_tokens; ++t) {
+    in.k[t * g.dk + 1] = 1.0f;
+  }
+  in.v.assign(g.total_tokens * g.dv, 0.0f);
+  in.decay.assign(g.total_tokens, 0.0f);
+  in.decay[0] = -80.0f;
+  in.decay[1] = 80.0f;
+  in.beta.assign(g.total_tokens, 0.0f);
+  in.state0.assign(g.dv * g.dk, 0.0f);
+  in.state0[0] = 0x1p33f;
+
+  std::vector<OrtValue> fetches;
+  RunTypedCase<BFloat16>(g, Options{}, in, 3e-2f, 3e-2f, false, &fetches);
+  ASSERT_EQ(fetches.size(), 3u);
+  const double expected = 0x1p66 / std::sqrt(static_cast<double>(g.dk));
+  EXPECT_NEAR(fetches[0].Get<Tensor>().Data<BFloat16>()[g.dv].ToFloat() / expected, 1.0, 0.01);
+}
+
+// A large state with no decay on token 0 and a strong decay afterwards: scaling the state by the first-token decay
+// alone leaves it at 1e37, so the later rows' undecayed products overflow unless the BF16 copy is range-normalized.
+TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16VaryingDecayLargeState) {
+  if (NeedSkipGatedDeltaNetSplitTest()) return;
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}}};
+
+  Geometry g{64, 1, 1, 1, kDim, kDim};
+  Inputs in;
+  in.q.assign(static_cast<size_t>(g.total_tokens) * g.hq * g.dk, 1.0f);
+  std::fill(in.q.begin(), in.q.begin() + g.dk, 0.0f);
+  in.k.assign(static_cast<size_t>(g.total_tokens) * g.hq * g.dk, 0.0f);
+  in.v.assign(static_cast<size_t>(g.total_tokens) * g.hv * g.dv, 0.0f);
+  in.decay.assign(static_cast<size_t>(g.total_tokens) * g.hv, -10.0f);
+  in.decay[0] = 0.0f;
+  in.beta.assign(static_cast<size_t>(g.total_tokens) * g.hv, 0.0f);
+  in.state0.assign(static_cast<size_t>(g.batch) * g.hv * g.dv * g.dk, 1e37f);
+
+  std::vector<OrtValue> fetches;
+  RunTypedCase<BFloat16>(g, Options{}, in, 3e-2f, 3e-2f, false, &fetches);
+  ASSERT_EQ(fetches.size(), 3u);
+  const BFloat16* out = fetches[0].Get<Tensor>().Data<BFloat16>();
+  const double scale = 1.0 / std::sqrt(static_cast<double>(g.dk));
+  for (int t = 1; t < g.total_tokens; ++t) {
+    const double expected = scale * g.dk * 1e37 * std::exp(-10.0 * t);
+    for (int c = 0; c < g.dv; ++c) {
+      const float actual = out[static_cast<size_t>(t) * g.dv + c].ToFloat();
+      ASSERT_TRUE(std::isfinite(actual)) << "token " << t << " column " << c;
+      ASSERT_NEAR(actual, expected, 3e-2 * expected + 1e-4) << "token " << t << " column " << c;
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Recurrent engine (decode / MTP verify): T below the plan threshold.
 // ---------------------------------------------------------------------------
