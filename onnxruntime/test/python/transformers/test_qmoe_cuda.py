@@ -2175,6 +2175,70 @@ class TestSwigluQMoEBf16(unittest.TestCase):
                 # INT8 activations add about 1% of each row's range.
                 torch.testing.assert_close(on[finite_rows], off[finite_rows], rtol=5e-2, atol=5e-2)
 
+    def test_swiglu_qmoe_w4a8_prefill_tiny_rows(self):
+        """INT4 block-32 prefill on the W4A8 INT8 path with activations so small that 127 / max_abs overflows FP32.
+        With zero biases and larger FC1 weights, every intermediate stays in BF16's normal range, so the result shows
+        whether the per-row and per-group quantization keeps these rows instead of saturating or zeroing their codes."""
+        capability = torch.cuda.get_device_capability()
+        if not (capability[0] >= 12 or capability == (8, 9)):
+            self.skipTest("W4A8 prefill runs by default on CUDA SM120+ and SM 8.9")
+        if os.environ.get("ORT_QMOE_W4A8_PER_GROUP"):
+            self.skipTest("ORT_QMOE_W4A8_PER_GROUP overrides the activation quantization mode")
+        torch.manual_seed(1602)
+        numpy.random.seed(1602)
+        rows = 160
+        config = SwigluMoeConfig(hidden_size=256, intermediate_size=128, num_local_experts=4, num_experts_per_token=2)
+        moe = SwigluMoEBlock(
+            config, batch_size=1, sequence_length=rows, quant_bits=4, onnx_dtype=TensorProto.BFLOAT16, block_size=32
+        )
+        with torch.no_grad():
+            for expert in moe.experts:
+                expert.w1.weight.mul_(2.0**12)
+                expert.w1.bias.zero_()
+                expert.w2.bias.zero_()
+        self.assertTrue(moe.recreate_onnx_model())
+
+        clean = torch.randn(rows, config.hidden_size).to(device).to(torch.bfloat16)
+        router_logits = moe.gate(clean).detach()
+        # Every max_abs stays below about 2^-121, where 127 / max_abs overflows FP32.
+        hidden = (torch.randn(rows, config.hidden_size, device=device) * 2.0**-124).to(torch.bfloat16)
+        self.assertLess(float(hidden.float().abs().max()), 2.0**-121)
+
+        def run(w4a8_prefill):
+            so = onnxruntime.SessionOptions()
+            so.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_DISABLE_ALL
+            so.add_session_config_entry("ep.cuda.qmoe_w4a8_prefill", w4a8_prefill)
+            sess = onnxruntime.InferenceSession(
+                moe.moe_onnx_graph, so, providers=[resolve_cuda_plugin_ep("CUDAExecutionProvider")]
+            )
+            output = torch.zeros_like(hidden)
+            binding = sess.io_binding()
+            for name, tensor in (("input", hidden), ("router_probs", router_logits), ("output", output)):
+                bind = binding.bind_output if name == "output" else binding.bind_input
+                bind(
+                    name=name,
+                    device_type=tensor.device.type,
+                    device_id=tensor.device.index or 0,
+                    element_type=TensorProto.BFLOAT16,
+                    shape=tensor.shape,
+                    buffer_ptr=tensor.data_ptr(),
+                )
+            binding.synchronize_inputs()
+            sess.run_with_iobinding(binding)
+            binding.synchronize_outputs()
+            return output.float().cpu()
+
+        off = run("off")
+        self.assertTrue(torch.isfinite(off).all())
+        for mode in ("row", "group"):
+            with self.subTest(mode=mode):
+                on = run(mode)
+                if torch.equal(on, off):
+                    self.skipTest("W4A8 prefill did not dispatch")
+                self.assertTrue(torch.isfinite(on).all())
+                # INT8 activations add about 1% of each row's range.
+                torch.testing.assert_close(on, off, rtol=5e-2, atol=5e-2 * float(off.abs().max()))
+
     @parameterized.expand(bf16_test_cases)
     def test_swiglu_qmoe_bf16_parity(self, batch_size, sequence_length, quant_bits):
         """Test BF16 QMoE with symmetric quantization."""
