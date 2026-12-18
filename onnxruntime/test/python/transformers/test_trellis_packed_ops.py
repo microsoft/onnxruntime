@@ -72,10 +72,11 @@ _SUBPROCESS_TEST_RUNNER = """
 import os
 import runpy
 import sys
-try:
-    import torch  # Load PyTorch's bundled CUDA DLLs before importing the test module on Windows.
-except ImportError:
-    pass
+if sys.platform == "win32":
+    try:
+        import torch  # Load PyTorch's bundled CUDA DLLs before importing the test module on Windows.
+    except ImportError:
+        pass
 test_file = sys.argv.pop(1)
 sys.path.insert(0, os.path.dirname(test_file))
 runpy.run_path(test_file, run_name="__main__")
