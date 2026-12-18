@@ -6605,16 +6605,23 @@ static void RunDenseMatrixDecodeGraphCaptureReplayTest(bool shared_kv) {
   node.AddAttribute("local_window_size", int64_t{window});
   ASSERT_STATUS_OK(graph.Resolve());
 
-  const InlinedVector<MLFloat16> q(query_shape.Size(), MLFloat16(0.0f));
-  const InlinedVector<MLFloat16> k(kv_shape.Size(), MLFloat16(0.0f));
+  const auto key_element = [](int head, int pos, int channel) {
+    const float sign = (head + channel) % 2 == 0 ? 1.0f : -1.0f;
+    const float weight = pos % 64 == 0 ? 0.5f : 0.0625f * static_cast<float>(pos % 7 - 3);
+    return MLFloat16(sign * weight + 0.015625f * static_cast<float>((pos + channel / 2) % 5 - 2));
+  };
   const InlinedVector<MLFloat16> v(kv_shape.Size(), MLFloat16(0.25f));
-  const InlinedVector<MLFloat16> pk(cache_shape.Size(), MLFloat16(0.0f));
+  InlinedVector<MLFloat16> pk(cache_shape.Size());
   InlinedVector<MLFloat16> pv(cache_shape.Size());
   for (int h = 0; h < kv_heads; ++h) {
     for (int pos = 0; pos < capacity; ++pos) {
-      // Make dropping an old key observable even though every key has the same attention score.
-      const float value = pos % 64 == 0 ? 8.0f : 0.125f * static_cast<float>(h + pos % 7);
-      std::fill_n(pv.begin() + (h * capacity + pos) * head_size, head_size, MLFloat16(value));
+      // Give high-scoring positions distinct values so a wrong key address changes the output.
+      const auto offset = (h * capacity + pos) * head_size;
+      const float value = pos % 64 == 0 ? 4.0f : 0.125f * static_cast<float>(h + pos % 7);
+      std::fill_n(pv.begin() + offset, head_size, MLFloat16(value));
+      for (int d = 0; d < head_size; ++d) {
+        pk[offset + d] = key_element(h, pos, d);
+      }
     }
   }
 
@@ -6671,6 +6678,8 @@ static void RunDenseMatrixDecodeGraphCaptureReplayTest(bool shared_kv) {
     const auto* length_type = DataTypeImpl::GetType<int32_t>();
     auto pk_value = make_gpu_value(half_type, cache_shape, pk.data());
     auto pv_value = make_gpu_value(half_type, cache_shape, pv.data());
+    auto query = make_gpu_value(half_type, query_shape);
+    auto key = make_gpu_value(half_type, kv_shape);
     auto seqlens = make_gpu_value(length_type, length_shape);
     auto output = make_gpu_value(half_type, query_shape);
     OrtValue total_length;
@@ -6683,8 +6692,8 @@ static void RunDenseMatrixDecodeGraphCaptureReplayTest(bool shared_kv) {
 
     std::unique_ptr<IOBinding> binding;
     ASSERT_STATUS_OK(session.NewIOBinding(&binding));
-    ASSERT_STATUS_OK(binding->BindInput("query", make_gpu_value(half_type, query_shape, q.data())));
-    ASSERT_STATUS_OK(binding->BindInput("key", make_gpu_value(half_type, kv_shape, shared_kv ? nullptr : k.data())));
+    ASSERT_STATUS_OK(binding->BindInput("query", query));
+    ASSERT_STATUS_OK(binding->BindInput("key", key));
     ASSERT_STATUS_OK(binding->BindInput("value", make_gpu_value(half_type, kv_shape, shared_kv ? nullptr : v.data())));
     ASSERT_STATUS_OK(binding->BindInput("past_key", pk_value));
     ASSERT_STATUS_OK(binding->BindInput("past_value", pv_value));
@@ -6697,10 +6706,53 @@ static void RunDenseMatrixDecodeGraphCaptureReplayTest(bool shared_kv) {
     }
 
     Tensor cpu_output(half_type, query_shape, cpu_allocator);
+    InlinedVector<MLFloat16> q(query_shape.Size()), k(kv_shape.Size());
+    auto reference_key = pk;
+    auto reference_value = pv;
+    std::vector<float> q_fp32(q.size()), expected(q.size());
+    const auto to_float = [](MLFloat16 element) { return element.ToFloat(); };
     for (size_t step = 0; step < lengths.size(); ++step) {
       total = lengths[step];
       SCOPED_TRACE(total);
       const int32_t last = total - 1;
+      for (int h = 0; h < heads; ++h) {
+        for (int d = 0; d < head_size; ++d) {
+          const float sign = d % 2 == 0 ? 1.0f : -1.0f;
+          const float weight = 0.375f + 0.0625f * static_cast<float>((h + last + d / 2) % 7);
+          q[h * head_size + d] = MLFloat16(sign * weight);
+        }
+      }
+      copy_to_gpu(q.data(), *query.GetMutable<Tensor>());
+      if (!shared_kv) {
+        for (int h = 0; h < kv_heads; ++h) {
+          const auto offset = (h * capacity + last) * head_size;
+          for (int d = 0; d < head_size; ++d) {
+            const auto element = key_element(h, last + 17, d);
+            k[h * head_size + d] = element;
+            reference_key[offset + d] = element;
+          }
+          std::copy_n(v.data() + h * head_size, head_size, reference_value.begin() + offset);
+        }
+        copy_to_gpu(k.data(), *key.GetMutable<Tensor>());
+      }
+
+      // Compact the visible rows of each KV head for the CPU reference. Shared KV uses full attention.
+      const int visible = shared_kv ? total : std::min(total, window);
+      const int first = total - visible;
+      const int visible_elements = visible * head_size;
+      std::vector<float> keys(kv_heads * visible_elements), values(kv_heads * visible_elements);
+      for (int h = 0; h < kv_heads; ++h) {
+        const auto begin = (h * capacity + first) * head_size;
+        const auto end = begin + visible_elements;
+        std::transform(reference_key.begin() + begin, reference_key.begin() + end,
+                       keys.begin() + h * visible_elements, to_float);
+        std::transform(reference_value.begin() + begin, reference_value.begin() + end,
+                       values.begin() + h * visible_elements, to_float);
+      }
+      std::transform(q.begin(), q.end(), q_fp32.begin(), to_float);
+      ReferenceGQA(q_fp32.data(), keys.data(), values.data(), expected.data(), 1, heads, kv_heads,
+                   1, visible, head_size, /*causal=*/false);
+
       copy_to_gpu(&last, *seqlens.GetMutable<Tensor>());
       if (capture) {
         copy_to_gpu(&total, *total_length.GetMutable<Tensor>());
@@ -6708,13 +6760,17 @@ static void RunDenseMatrixDecodeGraphCaptureReplayTest(bool shared_kv) {
       ASSERT_STATUS_OK(session.Run(RunOptions{}, *binding));
       ASSERT_EQ(ep->IsGraphCaptured(0), capture);
       ASSERT_STATUS_OK(ep->GetDataTransfer()->CopyTensor(output.Get<Tensor>(), cpu_output));
-      const auto values = cpu_output.DataAsSpan<MLFloat16>();
+      const auto output_values = cpu_output.DataAsSpan<MLFloat16>();
+      constexpr float tolerance = 0.002f;
+      for (size_t i = 0; i < output_values.size(); ++i) {
+        EXPECT_NEAR(output_values[i].ToFloat(), expected[i], tolerance) << "capture=" << capture << ", element=" << i;
+      }
       if (capture) {
-        for (size_t i = 0; i < values.size(); ++i) {
-          EXPECT_NEAR(values[i].ToFloat(), eager_outputs[step][i].ToFloat(), 0.001f);
+        for (size_t i = 0; i < output_values.size(); ++i) {
+          EXPECT_NEAR(output_values[i].ToFloat(), eager_outputs[step][i].ToFloat(), tolerance) << "element=" << i;
         }
       } else {
-        eager_outputs[step].assign(values.begin(), values.end());
+        eager_outputs[step].assign(output_values.begin(), output_values.end());
       }
     }
     if (trace.Options()) {
