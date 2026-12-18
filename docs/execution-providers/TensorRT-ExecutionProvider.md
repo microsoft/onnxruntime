@@ -679,8 +679,8 @@ This section lists where the TensorRT EP reads and writes each file. "Model file
 **Engine cache** (`.engine` files, plus `.profile` files for dynamic input shapes)
 * Folder: `trt_engine_cache_path`. Empty means the current working directory. A relative path is relative to the current working directory, not to the model file. The EP context settings below change this.
 * File name: `<name>_sm<compute capability>.engine`, or `<name>_sm80+.engine` when `trt_engine_hw_compatible` is on.
-  * Default `<name>`: `TensorrtExecutionProvider_TRTKernel_graph_<graph name>_<hash>_0_0`, followed by the precision (`_fp16`, `_int8`, ...) if one is enabled.
-  * With `trt_engine_cache_prefix`: `<prefix>_<hash>_0`, followed by the precision.
+  * Default `<name>`: `TensorrtExecutionProvider_TRTKernel_graph_<graph name>_<hash>_<partition index>_<fused node id>`, followed by the precision (`_fp16`, `_int8`, ...) if one is enabled. The TensorRT EP numbers the TensorRT partitions of the graph from 0. ORT adds the fused node id, a counter that is unique in the whole model. A model that runs fully on TensorRT has one partition, and its name usually ends in `_0_0`. A model with several TensorRT partitions gets one engine file per partition, with different numbers. Partitions inside a control flow subgraph use `subgraph` instead of `graph`.
+  * With `trt_engine_cache_prefix`: `<prefix>_<hash>_<partition index>`, followed by the precision. The fused node id is left out.
   * The hash is computed from the model file name, the names of the graph inputs and node outputs, the OS, and the ORT, CUDA and TensorRT versions. Weight values are not part of it. When the session is created from bytes, there is no file name to hash. Two models with the same graph and different weights then get the same engine file name. Give each of them its own `trt_engine_cache_path` or `trt_engine_cache_prefix`.
 
 **Timing cache**
@@ -689,10 +689,11 @@ This section lists where the TensorRT EP reads and writes each file. "Model file
 
 **Writing an EP context model** (`trt_dump_ep_context_model = true`)
 * File: set by [trt_ep_context_file_path](#trt_ep_context_file_path). When the session is created from bytes, set it to a full file name, for example `trt_out/model_ctx.onnx`. `trt_engine_cache_prefix` is not used in this name.
-* Engine folder: `trt_engine_cache_path` is joined to the folder of the EP context model. With `trt_out/model_ctx.onnx` and `trt_engine_cache_path = engines`, the engines go to `trt_out/engines`. With an empty `trt_engine_cache_path`, they go to `trt_out`.
-* `trt_engine_cache_path` must be a relative path without `..`. Otherwise the EP context model is still written, but loading it fails.
+* Engine folder, when engine caching is on (it is always on with `trt_ep_context_embed_mode = 0`): `trt_engine_cache_path` is joined to the folder of the EP context model. With `trt_out/model_ctx.onnx` and `trt_engine_cache_path = engines`, the engines go to `trt_out/engines`. With an empty `trt_engine_cache_path`, they go to `trt_out`.
+* With `trt_ep_context_embed_mode = 0`, `trt_engine_cache_path` must be a relative path without `..`. Otherwise the EP context model is still written, but loading it fails, because the engine path stored in the model is outside the model folder.
+* With `trt_ep_context_embed_mode = 1`, the engine is stored inside the EP context model, and loading it does not read any engine file. You do not need engine caching or `trt_engine_cache_path` for this mode.
 * With `trt_ep_context_embed_mode = 0`, the EPContext node stores `<trt_engine_cache_path>/<engine file name>` in its `ep_cache_context` attribute. With `trt_ep_context_embed_mode = 1`, it stores the engine itself.
-* With dynamic input shapes, the engine is built during the first `Run()`, not when the session is created. Run inference once before you copy the files.
+* With dynamic input shapes, the engine is built during the first `Run()`, not when the session is created, unless you give explicit shape profiles (`trt_profile_min_shapes`, `trt_profile_max_shapes`, `trt_profile_opt_shapes`) that cover every dynamic input. With such profiles, the engine is built when the session is created. Without them, run inference once before you copy the files. With `trt_ep_context_embed_mode = 1`, the EP context model is only written after that first `Run()`.
 
 **Loading an EP context model**
 * The cache options are not needed.
@@ -717,13 +718,13 @@ trt_options = {
     "trt_timing_cache_path": "trt_timing",                 # relative to the working directory
 }
 sess = ort.InferenceSession(model_bytes, providers=[("TensorrtExecutionProvider", trt_options)])
-# For dynamic input shapes, call sess.run(...) once here.
+# For dynamic input shapes without explicit shape profiles, call sess.run(...) once here.
 
 # Later: load the EP context model from its file. The engine is found next to it.
 sess = ort.InferenceSession("trt_out/model_ctx.onnx", providers=["TensorrtExecutionProvider"])
 ```
 
-On a GPU with compute capability 8.6 this gives:
+On a GPU with compute capability 8.6, for a model that runs fully on TensorRT (one partition), this gives:
 
 ```
 /work/
