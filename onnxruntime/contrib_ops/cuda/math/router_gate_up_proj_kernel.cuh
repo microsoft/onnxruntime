@@ -110,6 +110,11 @@ __device__ __forceinline__ float S8ToFloat(const uint2& q, int c) {
   return __uint_as_float(__byte_perm(w, 0x4B000000u, 0x7540u | static_cast<uint32_t>(c & 3))) - 8388736.0f;
 }
 
+__device__ __forceinline__ float S8ToFloat4(uint32_t q, int c) {
+  const uint32_t w = q ^ 0x80808080u;
+  return __uint_as_float(__byte_perm(w, 0x4B000000u, 0x7540u | static_cast<uint32_t>(c & 3))) - 8388736.0f;
+}
+
 template <bool kBf16>
 __device__ __forceinline__ void Mma16816(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
   if constexpr (kBf16) {
@@ -132,6 +137,9 @@ __device__ __forceinline__ void Mma16816(float (&d)[4], const uint32_t (&a)[4], 
 // newer device, lands here, so the host launches this kernel only after checking the loaded image was built for sm_90+.
 template <int NI, bool kBf16, int kPre>
 __global__ void RouterGateUpProjKernel(Params) {}
+
+template <int NI, bool kBf16>
+__global__ void RouterGateUpProjKernel32(Params) {}
 #else
 // The weights of the first kPre K iterations are loaded into registers before griddepcontrol.wait and those of the
 // others are only prefetched into L2, then loaded right before their MMAs. With kPre < NI the kernel stays within 128
@@ -356,13 +364,192 @@ __global__ void __launch_bounds__(kThreads, kPre < NI ? 2 : 1) __cluster_dims__(
   // point, so the arrive needs no release fence (which would wait for the output stores just issued).
   asm volatile("barrier.cluster.arrive.relaxed.aligned;\n\tbarrier.cluster.wait.aligned;" ::: "memory");
 }
+
+// Half-tile (32-column) variant doubling CTA count (e.g. 80 -> 160 CTAs for router=256, inter=512 on 170-SM GPUs),
+// halving SMEM and register pressure so all NI iterations preload into registers at >=2 CTAs/SM.
+template <int NI, bool kBf16>
+__global__ void __launch_bounds__(kThreads, 2) __cluster_dims__(kKSplit, 1, 1)
+    RouterGateUpProjKernel32(Params p) {
+  constexpr int kHalfTileCols = 32;
+  constexpr int kHalfRouterUnit = kTilesPerCta * kHalfTileCols;  // 64
+  constexpr int kHalfGatedUnit = kHalfTileCols;                  // 32
+  namespace cg = cooperative_groups;
+  cg::cluster_group cluster = cg::this_cluster();
+  const int rank = static_cast<int>(cluster.block_rank());
+  const int unit = blockIdx.x / kKSplit;
+  const int router_units = p.router / kHalfRouterUnit;
+  const bool is_router = unit < router_units;
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int ti = warp / kWarpsPerTile;
+  const int wq = warp % kWarpsPerTile;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+
+  int tile_col;
+  if (is_router) {
+    tile_col = unit * kHalfRouterUnit + ti * kHalfTileCols;
+  } else {
+    tile_col = p.router + ti * p.inter + (unit - router_units) * kHalfGatedUnit;
+  }
+
+  const int kc = p.k / kKSplit;
+  const int k0 = rank * kc;
+  const int col0 = tile_col + g * 4;
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+
+  const bool dense_w = is_router || p.w_shexp_q8 == nullptr;
+  const int w_stride = (p.w_shexp_q8 != nullptr) ? p.router : p.n;
+  const int shexp_n = 2 * p.inter;
+  const int sc_col0 = ti * p.inter + (unit - router_units) * kHalfGatedUnit + g * 4;
+
+  uint2 wv[NI][4];
+#pragma unroll
+  for (int it = 0; it < NI; ++it) {
+    const int r0 = k0 + (it * kWarpsPerTile + wq) * 16 + 2 * t;
+    if (dense_w) {
+      const uint16_t* base = p.w + static_cast<size_t>(r0) * w_stride + col0;
+      wv[it][0] = __ldg(reinterpret_cast<const uint2*>(base));
+      wv[it][1] = __ldg(reinterpret_cast<const uint2*>(base + w_stride));
+      wv[it][2] = __ldg(reinterpret_cast<const uint2*>(base + 8 * static_cast<size_t>(w_stride)));
+      wv[it][3] = __ldg(reinterpret_cast<const uint2*>(base + 9 * static_cast<size_t>(w_stride)));
+    } else {
+      const int8_t* qbase = p.w_shexp_q8 + static_cast<size_t>(r0) * shexp_n + sc_col0;
+      const uint32_t q_rows[4] = {
+          __ldg(reinterpret_cast<const uint32_t*>(qbase)),
+          __ldg(reinterpret_cast<const uint32_t*>(qbase + shexp_n)),
+          __ldg(reinterpret_cast<const uint32_t*>(qbase + 8 * static_cast<size_t>(shexp_n))),
+          __ldg(reinterpret_cast<const uint32_t*>(qbase + 9 * static_cast<size_t>(shexp_n))),
+      };
+      const uint2 sc_u2 = __ldg(
+          reinterpret_cast<const uint2*>(p.s_shexp_f16 + static_cast<size_t>(r0 >> 5) * shexp_n + sc_col0));
+      const __half* sh = reinterpret_cast<const __half*>(&sc_u2);
+      float sf[4];
+#pragma unroll
+      for (int m = 0; m < 4; ++m) sf[m] = __half2float(sh[m]);
+#pragma unroll
+      for (int rr = 0; rr < 4; ++rr) {
+        const uint32_t p0 = ToBits2<kBf16>(S8ToFloat4(q_rows[rr], 0) * sf[0], S8ToFloat4(q_rows[rr], 1) * sf[1]);
+        const uint32_t p1 = ToBits2<kBf16>(S8ToFloat4(q_rows[rr], 2) * sf[2], S8ToFloat4(q_rows[rr], 3) * sf[3]);
+        wv[it][rr] = make_uint2(p0, p1);
+      }
+    }
+  }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+
+  uint32_t xb[NI][2];
+#pragma unroll
+  for (int it = 0; it < NI; ++it) {
+    const int kb = k0 + (it * kWarpsPerTile + wq) * 16 + 2 * t;
+    uint32_t b0 = 0, b1 = 0;
+    if (g < p.rows) {
+      const uint16_t* xr = p.x + static_cast<size_t>(g) * p.k + kb;
+      b0 = *reinterpret_cast<const uint32_t*>(xr);
+      b1 = *reinterpret_cast<const uint32_t*>(xr + 8);
+    }
+    xb[it][0] = b0;
+    xb[it][1] = b1;
+  }
+
+  float acc[2][4];
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+#pragma unroll
+    for (int c = 0; c < 4; ++c) acc[j][c] = 0.0f;
+  }
+
+#pragma unroll
+  for (int it = 0; it < NI; ++it) {
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      const uint32_t v0 = j == 0 ? wv[it][0].x : wv[it][0].y;
+      const uint32_t v1 = j == 0 ? wv[it][1].x : wv[it][1].y;
+      const uint32_t v2 = j == 0 ? wv[it][2].x : wv[it][2].y;
+      const uint32_t v3 = j == 0 ? wv[it][3].x : wv[it][3].y;
+      const uint32_t a[4] = {__byte_perm(v0, v1, 0x5410), __byte_perm(v0, v1, 0x7632), __byte_perm(v2, v3, 0x5410),
+                             __byte_perm(v2, v3, 0x7632)};
+      Mma16816<kBf16>(acc[j], a, xb[it][0], xb[it][1]);
+    }
+  }
+
+  __shared__ float red[kTilesPerCta][kWarpsPerTile][kMaxRows][kHalfTileCols];
+  __shared__ float red_cta[kMaxRows][kTilesPerCta][kHalfTileCols];
+
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    const int c = g * 4 + 2 * j;
+    red[ti][wq][2 * t][c] = acc[j][0];
+    red[ti][wq][2 * t + 1][c] = acc[j][1];
+    red[ti][wq][2 * t][c + 1] = acc[j][2];
+    red[ti][wq][2 * t + 1][c + 1] = acc[j][3];
+  }
+  if (p.pre_reduce) {
+    __syncthreads();
+    for (int idx = tid; idx < p.rows * kTilesPerCta * kHalfTileCols; idx += kThreads) {
+      const int token = idx / (kTilesPerCta * kHalfTileCols);
+      const int tile = (idx / kHalfTileCols) % kTilesPerCta;
+      const int c = idx % kHalfTileCols;
+      float s = 0.0f;
+#pragma unroll
+      for (int q = 0; q < kWarpsPerTile; ++q) s += red[tile][q][token][c];
+      red_cta[token][tile][c] = s;
+    }
+  }
+  cluster.sync();
+
+  const int tok = rank;
+  if (tok < p.rows) {
+    const float* parts[kKSplit];
+    const float* parts_cta[kKSplit];
+#pragma unroll
+    for (int r = 0; r < kKSplit; ++r) {
+      parts[r] = cluster.map_shared_rank(&red[0][0][0][0], r);
+      parts_cta[r] = cluster.map_shared_rank(&red_cta[0][0][0], r);
+    }
+    auto slice = [&](int tile, int c) {
+      float s = 0.0f;
+      if (p.pre_reduce) {
+#pragma unroll
+        for (int r = 0; r < kKSplit; ++r) s += parts_cta[r][(tok * kTilesPerCta + tile) * kHalfTileCols + c];
+        return s;
+      }
+#pragma unroll
+      for (int r = 0; r < kKSplit; ++r) {
+#pragma unroll
+        for (int q = 0; q < kWarpsPerTile; ++q) {
+          s += parts[r][((tile * kWarpsPerTile + q) * kMaxRows + tok) * kHalfTileCols + c];
+        }
+      }
+      return s;
+    };
+    if (is_router) {
+      if (tid < kHalfRouterUnit) {
+        const float s = slice(tid / kHalfTileCols, tid % kHalfTileCols);
+        p.router_out[static_cast<size_t>(tok) * p.router + unit * kHalfRouterUnit + tid] = ToBits<kBf16>(s);
+      }
+    } else if (tid < kHalfGatedUnit) {
+      const float gate = slice(0, tid);
+      const float up = slice(1, tid);
+      const float val =
+          SwiGluActivation(RoundToT<kBf16>(gate), RoundToT<kBf16>(up), p.limit, p.alpha, p.beta);
+      p.act_out[static_cast<size_t>(tok) * p.inter + (unit - router_units) * kHalfGatedUnit + tid] = ToBits<kBf16>(val);
+    }
+  }
+  asm volatile("barrier.cluster.arrive.relaxed.aligned;\n\tbarrier.cluster.wait.aligned;" ::: "memory");
+}
 #endif
 
 template <int NI, bool kBf16, int kPre>
 inline cudaError_t LaunchIters(const Params& p, cudaStream_t stream, bool use_pdl) {
   const int units = p.router / kRouterUnit + p.inter / kGatedUnit;
   cudaLaunchConfig_t config = {};
-  config.gridDim = dim3(units * kKSplit, 1, 1);
   config.blockDim = dim3(kThreads, 1, 1);
   config.dynamicSmemBytes = 0;
   config.stream = stream;
@@ -371,6 +558,11 @@ inline cudaError_t LaunchIters(const Params& p, cudaStream_t stream, bool use_pd
   attr[0].val.programmaticStreamSerializationAllowed = 1;
   config.attrs = attr;
   config.numAttrs = use_pdl ? 1 : 0;
+  if (units * kKSplit < 128) {
+    config.gridDim = dim3(units * 2 * kKSplit, 1, 1);
+    return cudaLaunchKernelEx(&config, RouterGateUpProjKernel32<NI, kBf16>, p);
+  }
+  config.gridDim = dim3(units * kKSplit, 1, 1);
   return cudaLaunchKernelEx(&config, RouterGateUpProjKernel<NI, kBf16, kPre>, p);
 }
 
