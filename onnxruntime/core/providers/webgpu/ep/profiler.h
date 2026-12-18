@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <atomic>
+#include <cstdint>
 #include <memory>
 
 #include "core/common/profiler_common.h"
@@ -11,7 +13,7 @@ namespace onnxruntime::webgpu::ep {
 
 class Profiler final : public OrtEpProfilerImpl {
  public:
-  Profiler(std::unique_ptr<profiling::EpProfiler> impl, bool& profiling_active);
+  Profiler(std::unique_ptr<profiling::EpProfiler> impl, std::atomic<uint32_t>& active_profilers);
   ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(Profiler);
 
  private:
@@ -22,7 +24,7 @@ class Profiler final : public OrtEpProfilerImpl {
       OrtEpProfilerImpl* this_ptr, OrtProfilingEventsContainer* events_container) noexcept;
 
   std::unique_ptr<profiling::EpProfiler> impl_;
-  bool& profiling_active_;
+  std::atomic<uint32_t>& active_profilers_;
   bool profiling_started_{false};
   TimePoint profiling_start_time_;
 };

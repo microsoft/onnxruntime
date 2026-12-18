@@ -119,8 +119,10 @@ See the user-facing package READMEs (bundled into the published packages) for fu
 
 On ORT 1.25 and later, session profiling includes GPU timestamp events when the selected device supports timestamp
 queries. Enable `SessionOptions.enable_profiling` in Python (or `SessionOptions::EnableProfiling` in C++) and finish
-with `session.end_profiling()` (`Session::EndProfilingAllocated` in C++). GPU shader events use the `Api` category;
-`Node` events describe CPU-side operator execution, even when their provider is `WebGpuExecutionProvider`.
+with `session.end_profiling()` (`Session::EndProfilingAllocated` in C++). WebGPU events use the `Api` category:
+GPU shader dispatch events include `cache_key` and `shapes`, while WebGPU CPU-side step events (such as
+`WebGPU::Encode`, `WebGPU::Submit`, and `WebGPU::Wait`) are tagged with `"execution_side": "cpu"`. `Node` events
+describe core CPU-side operator execution, even when their provider is `WebGpuExecutionProvider`.
 C++ run-level profiling via `RunOptions::EnableProfiling` is also supported; do not enable session and run profiling
 at the same time. ORT 1.24 hosts do not expose the plugin profiling API and only produce core CPU-side events.
 

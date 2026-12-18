@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <atomic>
+#include <cstdint>
 #include <gsl/span>
 #include <memory>
 #include <string>
@@ -93,7 +95,7 @@ class Ep : public onnxruntime::ep::adapter::Ep {
   Factory& factory_;
   const OrtLogger& logger_;
   Config config_{};
-  bool profiling_active_{false};
+  std::atomic<uint32_t> active_profilers_{0};
   // Copy of the device allocator's OrtMemoryInfo, created by ORT so it is safe to pass to ORT APIs.
   Ort::MemoryInfo device_memory_info_;
 };

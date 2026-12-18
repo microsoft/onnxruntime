@@ -121,6 +121,11 @@ static Model CreateMatMulReluMatMulModel() {
   return model;
 }
 
+bool IsWebGpuCpuApiEvent(const nlohmann::json& event) {
+  const auto& args = event.at("args");
+  return args.contains("execution_side") && args.at("execution_side") == "cpu";
+}
+
 void ExpectGpuProfilingEvents(const std::filesystem::path& path, size_t min_gpu_events) {
   std::ifstream input(path);
   ASSERT_TRUE(input.good()) << path;
@@ -140,6 +145,9 @@ void ExpectGpuProfilingEvents(const std::filesystem::path& path, size_t min_gpu_
   int64_t gpu_duration = 0;
   for (const auto& event : events) {
     if (event.at("cat") == "Api") {
+      if (IsWebGpuCpuApiEvent(event)) {
+        continue;
+      }
       ++gpu_events;
       EXPECT_GE(event.at("ts").get<int64_t>(), 0);
       EXPECT_GE(event.at("dur").get<int64_t>(), 0);
@@ -287,7 +295,7 @@ TEST(WebGpuProfilingTests, SessionProfilingIsIndependentAcrossSerialSessions) {
     std::ifstream input(profile_file.get());
     const auto events = nlohmann::json::parse(input);
     EXPECT_EQ(std::count_if(events.begin(), events.end(), [](const auto& event) {
-                return event.at("cat") == "Api";
+                return event.at("cat") == "Api" && !IsWebGpuCpuApiEvent(event);
               }),
               3 * (i + 1));
   }
@@ -354,7 +362,7 @@ TEST(WebGpuProfilingTests, RunProfilingUsesFreshProfilersAndExcludesUnprofiledRu
                 }),
                 3);
       EXPECT_EQ(std::count_if(events.begin(), events.end(), [](const auto& event) {
-                  return event.at("cat") == "Api";
+                  return event.at("cat") == "Api" && !IsWebGpuCpuApiEvent(event);
                 }),
                 3);
     }

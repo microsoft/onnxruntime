@@ -13,8 +13,8 @@ namespace onnxruntime::webgpu::ep {
 
 using onnxruntime::ep::Api;
 
-Profiler::Profiler(std::unique_ptr<profiling::EpProfiler> impl, bool& profiling_active)
-    : OrtEpProfilerImpl{}, impl_{std::move(impl)}, profiling_active_{profiling_active} {
+Profiler::Profiler(std::unique_ptr<profiling::EpProfiler> impl, std::atomic<uint32_t>& active_profilers)
+    : OrtEpProfilerImpl{}, impl_{std::move(impl)}, active_profilers_{active_profilers} {
   ort_version_supported = ORT_API_VERSION;
   Release = ReleaseImpl;
   StartProfiling = StartProfilingImpl;
@@ -25,7 +25,8 @@ void ORT_API_CALL Profiler::ReleaseImpl(OrtEpProfilerImpl* this_ptr) noexcept {
   auto* self = static_cast<Profiler*>(this_ptr);
   // Input validation can fail after StartProfiling without a matching EndProfiling.
   if (self->profiling_started_) {
-    self->profiling_active_ = false;
+    self->active_profilers_.fetch_sub(1, std::memory_order_acq_rel);
+    self->profiling_started_ = false;
   }
   delete self;
 }
@@ -42,8 +43,10 @@ OrtStatus* ORT_API_CALL Profiler::StartProfilingImpl(
   if (!status.IsOK()) {
     return Api().ort.CreateStatus(static_cast<OrtErrorCode>(status.Code()), status.ErrorMessage().c_str());
   }
-  self.profiling_active_ = true;
-  self.profiling_started_ = true;
+  if (!self.profiling_started_) {
+    self.active_profilers_.fetch_add(1, std::memory_order_acq_rel);
+    self.profiling_started_ = true;
+  }
   return nullptr;
   EXCEPTION_TO_RETURNED_STATUS_END
 }
@@ -53,8 +56,10 @@ OrtStatus* ORT_API_CALL Profiler::EndProfilingImpl(
   EXCEPTION_TO_RETURNED_STATUS_BEGIN
   auto& self = *static_cast<Profiler*>(this_ptr);
   auto stop_profiling = gsl::finally([&self] {
-    self.profiling_active_ = false;
-    self.profiling_started_ = false;
+    if (self.profiling_started_) {
+      self.active_profilers_.fetch_sub(1, std::memory_order_acq_rel);
+      self.profiling_started_ = false;
+    }
   });
   profiling::Events records;
   self.impl_->EndProfiling(self.profiling_start_time_, records);

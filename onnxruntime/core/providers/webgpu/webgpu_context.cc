@@ -1227,10 +1227,16 @@ void WebGpuContext::WriteTimestamp(CommandRecordingState& recording, uint32_t qu
   compute_pass_encoder.WriteTimestamp(query_set_, query_index);
 }
 
+void WebGpuContext::SetProfilingStartTime(TimePoint profiling_start_time) {
+  profiling_start_time_ = profiling_start_time;
+  if (query_type_ == TimestampQueryType::None) {
+    // Emit once per profiling session/run rather than on every OnRunStart/ReplayGraph.
+    LOGS_DEFAULT(WARNING) << "TimestampQuery is not supported in this device.";
+  }
+}
+
 void WebGpuContext::StartProfiling() {
   if (query_type_ == TimestampQueryType::None) {
-    // Session profilers can collect their own events without calling EndProfiling().
-    LOGS_DEFAULT(WARNING) << "TimestampQuery is not supported in this device.";
     return;
   }
 
