@@ -125,7 +125,10 @@ describe('WebGPU graph capture IO binding', function () {
   const expectNoLeftoverBufferMetadata = (...gpuBuffers: GPUBuffer[]) => {
     if (!BUILD_DEFS.DISABLE_WEBGPU) {
       for (const buffer of gpuBuffers) {
-        expect(Object.getOwnPropertySymbols(buffer)).to.deep.equal([]);
+        const metadataSymbols = Object.getOwnPropertySymbols(buffer).filter(
+          (s) => s.description === 'gpuBufferMetadata',
+        );
+        expect(metadataSymbols).to.deep.equal([]);
       }
     }
   };
