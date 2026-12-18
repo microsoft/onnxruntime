@@ -230,7 +230,7 @@ class TestRouterGateUpProjShexpQ8(unittest.TestCase):
         try:
             session = ort.InferenceSession(model, so, providers=[("CUDAExecutionProvider", {"enable_cuda_graph": "1"})])
         except Exception as e:
-            self.skipTest(f"Could not create a CUDA-graph-enabled CUDA EP session: {e}")
+            raise unittest.SkipTest(f"Could not create a CUDA-graph-enabled CUDA EP session: {e}") from e
         # Fixed device buffers bound by address work with both the in-tree and the plugin CUDA EP.
         x_dev = torch.zeros(rows, k, dtype=torch.float32, device="cuda")
         router_dev = torch.zeros(rows, ROUTER, dtype=torch.float32, device="cuda")

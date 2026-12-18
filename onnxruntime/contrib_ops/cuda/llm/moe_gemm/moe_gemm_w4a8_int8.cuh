@@ -180,7 +180,7 @@ __device__ __forceinline__ void StorePermutedGroup32(const __nv_bfloat16* src, f
 
 // Quantizes a group with codes round(127 * v / max_abs). When 127 / max_abs overflows FP32 (max_abs below about
 // 3.7e-37, which BF16 can represent), the values and max_abs are first scaled by an exact 2^64. A non-finite
-// max_abs stores zero codes; its NaN scale makes the GEMM output non-finite.
+// max_abs stores zero codes; its NaN scale marks the row for FixNonFiniteW4A8RowsKernel.
 __device__ __forceinline__ void StorePermutedGroup32Safe(const __nv_bfloat16* src, float max_abs, int8_t* dst) {
   const float inv_scale = (max_abs > 0.0f && isfinite(max_abs)) ? 127.0f / max_abs : 0.0f;
   if (isfinite(inv_scale)) {
@@ -190,8 +190,8 @@ __device__ __forceinline__ void StorePermutedGroup32Safe(const __nv_bfloat16* sr
   }
 }
 
-// Scale stored for a group or row: NaN when it holds a non-finite value (fmaxf would drop a NaN from max_abs), so
-// the INT8 GEMM output stays non-finite as on the BF16 path.
+// Scale stored for a group or row: NaN when it holds a non-finite value (fmaxf would drop a NaN from max_abs). The
+// INT8 GEMM output of such a row is non-finite, and FixNonFiniteW4A8RowsKernel recomputes it from the BF16 inputs.
 __device__ __forceinline__ float RowInt8Scale(float max_abs, bool nonfinite) {
   if (nonfinite) return __int_as_float(0x7fffffff);
   return (max_abs > 0.0f) ? (max_abs * (1.0f / 127.0f)) : 0.0f;
@@ -342,6 +342,120 @@ __global__ void BuildMoeTilesKernel(const int64_t* __restrict__ expert_first_tok
         const int rem = end - r0;
         tiles[base + t] = TileDesc{e, r0, rem < kBM ? rem : kBM};
       }
+    }
+  }
+}
+
+__device__ __forceinline__ __nv_bfloat16 ApplyW4A8Swiglu(float gate, float linear, float swiglu_alpha,
+                                                         float swiglu_beta, float swiglu_limit,
+                                                         bool swiglu_limit_after_activation, bool is_situ) {
+  if (is_situ) {
+    const float act_g = (swiglu_alpha * tanhf(gate / swiglu_alpha)) * (1.0f / (1.0f + expf(-gate)));
+    const float act_u = (swiglu_beta > 0.0f) ? (swiglu_beta * tanhf(linear / swiglu_beta)) : linear;
+    return __float2bfloat16_rn(act_g * act_u);
+  }
+  if (isfinite(swiglu_limit)) {
+    if (!swiglu_limit_after_activation) {
+      gate = fminf(gate, swiglu_limit);
+    }
+    linear = fminf(fmaxf(linear, -swiglu_limit), swiglu_limit);
+  }
+  linear += swiglu_beta;
+  const float sig = 1.0f / (1.0f + expf(-swiglu_alpha * gate));
+  float act = gate * sig;
+  if (swiglu_limit_after_activation) {
+    if ((swiglu_alpha > 0.0f && gate == -CUDART_INF_F) || (swiglu_alpha < 0.0f && gate == CUDART_INF_F)) {
+      act = 0.0f;
+    }
+    act = fminf(act, swiglu_limit);
+  }
+  return __float2bfloat16_rn(act * linear);
+}
+
+// Logical element of a 32-element activation group stored at permuted byte p (see StorePermutedGroup32).
+__device__ __forceinline__ int PermutedGroup32Element(int p) {
+  return ((p >> 4) << 3) + ((p & 1) << 4) + 2 * ((p & 15) >> 2) + ((p >> 1) & 1);
+}
+
+// Recomputes rows whose INT8 activations carry a NaN scale (a non-finite input) from their BF16 inputs with the
+// BF16 path's dequantized weights, so infinities keep their signs through the projections and the SwiGLU clamps
+// instead of becoming NaN. Rows with finite scales exit immediately; one CTA per expanded row.
+//   src rows are src_row_map[row] % num_src_rows when src_row_map is set, else the expanded row itself.
+template <bool kSwiglu, bool kPerGroupScale>
+__global__ void FixNonFiniteW4A8RowsKernel(const __nv_bfloat16* __restrict__ src,
+                                           const int* __restrict__ src_row_map,
+                                           int64_t num_src_rows,
+                                           const float* __restrict__ A_scales,
+                                           const int64_t* __restrict__ expert_first_token_offset,
+                                           int num_experts,
+                                           const uint8_t* __restrict__ W_u4,
+                                           const __nv_bfloat16* __restrict__ W_scales,
+                                           const __nv_bfloat16* __restrict__ bias,
+                                           __nv_bfloat16* __restrict__ out,
+                                           int64_t num_rows, int N, int K,
+                                           int64_t weight_expert_stride,
+                                           int64_t scale_expert_stride,
+                                           float swiglu_alpha, float swiglu_beta, float swiglu_limit,
+                                           bool swiglu_limit_after_activation, bool is_situ) {
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  if (row >= num_rows) return;
+  const int num_groups = K >> 5;
+  bool nonfinite = false;
+  if constexpr (kPerGroupScale) {
+    for (int g = static_cast<int>(threadIdx.x); g < num_groups; g += static_cast<int>(blockDim.x)) {
+      nonfinite |= isnan(A_scales[row * num_groups + g]);
+    }
+  } else {
+    nonfinite = isnan(A_scales[row]);
+  }
+  if (__syncthreads_or(nonfinite) == 0) return;
+
+  int lo = 0;
+  int hi = num_experts;
+  while (hi - lo > 1) {
+    const int mid = (lo + hi) >> 1;
+    if (expert_first_token_offset[mid] <= row) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  const int expert = lo;
+  const int64_t src_row = (src_row_map != nullptr) ? static_cast<int64_t>(src_row_map[row]) % num_src_rows : row;
+  const __nv_bfloat16* x = src + src_row * K;
+  const uint8_t* w_exp = W_u4 + static_cast<int64_t>(expert) * weight_expert_stride;
+  const __nv_bfloat16* sw_exp = W_scales + static_cast<int64_t>(expert) * scale_expert_stride;
+  const __nv_bfloat16* b_exp = (bias != nullptr) ? bias + static_cast<int64_t>(expert) * N : nullptr;
+  const int64_t row_bytes = 2 * static_cast<int64_t>(K);
+
+  auto project = [&](int n) -> float {
+    // SM80 layout: four interleaved columns per 2K-byte row; within each 64-element K tile, column n & 3 owns two
+    // 16-byte halves. Byte b of a half holds the low (k_mma = b) and high (k_mma = 16 + b) nibbles.
+    const uint8_t* w_col = w_exp + static_cast<int64_t>(n >> 2) * row_bytes + (n & 3) * 32;
+    float acc = 0.0f;
+    for (int g = 0; g < num_groups; ++g) {
+      const uint8_t* w_half = w_col + (g >> 1) * 128 + (g & 1) * 16;
+      const float scale = __bfloat162float(sw_exp[static_cast<int64_t>(g) * N + n]);
+      const __nv_bfloat16* xg = x + g * 32;
+#pragma unroll 4
+      for (int p = 0; p < 32; ++p) {
+        const uint8_t byte = w_half[p & 15];
+        const int q = static_cast<int>((p < 16) ? (byte & 0xF) : (byte >> 4)) - 8;
+        const float w = __bfloat162float(__float2bfloat16_rn(static_cast<float>(q) * scale));
+        acc = fmaf(w, __bfloat162float(xg[PermutedGroup32Element(p)]), acc);
+      }
+    }
+    return acc + ((b_exp != nullptr) ? __bfloat162float(b_exp[n]) : 0.0f);
+  };
+
+  if constexpr (kSwiglu) {
+    for (int c = static_cast<int>(threadIdx.x); c < N / 2; c += static_cast<int>(blockDim.x)) {
+      out[row * (N / 2) + c] = ApplyW4A8Swiglu(project(2 * c), project(2 * c + 1), swiglu_alpha, swiglu_beta,
+                                               swiglu_limit, swiglu_limit_after_activation, is_situ);
+    }
+  } else {
+    for (int n = static_cast<int>(threadIdx.x); n < N; n += static_cast<int>(blockDim.x)) {
+      out[row * N + n] = __float2bfloat16_rn(project(n));
     }
   }
 }
@@ -561,27 +675,8 @@ __global__ void __launch_bounds__(kThreads, 2) MoeGemmW4A8Int8Kernel(
   // Epilogue: apply per-row activation scale (if !kPerGroupScale), optional bias, optional fused SwiGLU.
   const __nv_bfloat16* b_exp = (bias != nullptr) ? (bias + static_cast<int64_t>(expert) * N + col0) : nullptr;
   auto apply_swiglu = [&](float gate, float linear) -> __nv_bfloat16 {
-    if (is_situ) {
-      const float act_g = (swiglu_alpha * tanhf(gate / swiglu_alpha)) * (1.0f / (1.0f + expf(-gate)));
-      const float act_u = (swiglu_beta > 0.0f) ? (swiglu_beta * tanhf(linear / swiglu_beta)) : linear;
-      return __float2bfloat16_rn(act_g * act_u);
-    }
-    if (isfinite(swiglu_limit)) {
-      if (!swiglu_limit_after_activation) {
-        gate = fminf(gate, swiglu_limit);
-      }
-      linear = fminf(fmaxf(linear, -swiglu_limit), swiglu_limit);
-    }
-    linear += swiglu_beta;
-    const float sig = 1.0f / (1.0f + expf(-swiglu_alpha * gate));
-    float act = gate * sig;
-    if (swiglu_limit_after_activation) {
-      if ((swiglu_alpha > 0.0f && gate == -CUDART_INF_F) || (swiglu_alpha < 0.0f && gate == CUDART_INF_F)) {
-        act = 0.0f;
-      }
-      act = fminf(act, swiglu_limit);
-    }
-    return __float2bfloat16_rn(act * linear);
+    return ApplyW4A8Swiglu(gate, linear, swiglu_alpha, swiglu_beta, swiglu_limit, swiglu_limit_after_activation,
+                           is_situ);
   };
 
 #pragma unroll
@@ -697,6 +792,11 @@ inline void LaunchW4A8PrefillPipeline(
       static_cast<__nv_bfloat16*>(fc1_result_ws), tiles, d_num_tiles,
       fc1_n, hidden_size, fc1_w_stride, fc1_s_stride,
       swiglu_alpha, swiglu_beta, swiglu_limit, swiglu_limit_after_activation, is_situ);
+  FixNonFiniteW4A8RowsKernel<true, kFc1PerGroup><<<static_cast<unsigned>(expanded_num_rows), 128, 0, stream>>>(
+      input_activations, permuted_row_to_unpermuted_row, num_rows, exp_a1_sc, expert_first_token_offset,
+      num_experts, fc1_weights, fc1_scales, fc1_bias, static_cast<__nv_bfloat16*>(fc1_result_ws),
+      expanded_num_rows, fc1_n, hidden_size, fc1_w_stride, fc1_s_stride,
+      swiglu_alpha, swiglu_beta, swiglu_limit, swiglu_limit_after_activation, is_situ);
 
   // 4. Quantize FC1 SwiGLU output [expanded_num_rows, inter_size] -> permuted INT8.
   const int q2_threads = (fc2_groups >= 32) ? 64 : 32;
@@ -711,6 +811,11 @@ inline void LaunchW4A8PrefillPipeline(
       exp_a2_i8, exp_a2_sc, fc2_weights, fc2_scales, nullptr,
       fc2_out, tiles, d_num_tiles,
       hidden_size, inter_size, fc2_w_stride, fc2_s_stride,
+      1.0f, 0.0f, std::numeric_limits<float>::infinity(), false, false);
+  FixNonFiniteW4A8RowsKernel<false, kFc2PerGroup><<<static_cast<unsigned>(expanded_num_rows), 128, 0, stream>>>(
+      static_cast<const __nv_bfloat16*>(fc1_result_ws), nullptr, expanded_num_rows, exp_a2_sc,
+      expert_first_token_offset, num_experts, fc2_weights, fc2_scales, nullptr, fc2_out,
+      expanded_num_rows, hidden_size, inter_size, fc2_w_stride, fc2_s_stride,
       1.0f, 0.0f, std::numeric_limits<float>::infinity(), false, false);
 }
 

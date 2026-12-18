@@ -343,10 +343,13 @@ W8A8_DEFAULT_MIN_M_CASES = (
 )
 
 
-def _has_w8a8_device():
+def _has_w8a8_device(default_min_m=False):
     if not torch.cuda.is_available():
         return False
     capability = torch.cuda.get_device_capability()
+    # Other SM 12.x devices run W8A8 only with an explicit ORT_FPA_INTB_W8A8_MIN_M.
+    if default_min_m:
+        return capability in ((12, 0), (8, 9))
     return capability[0] == 12 or capability == (8, 9)
 
 
@@ -392,9 +395,9 @@ def _create_w8a8_session(target, n, k, weights, scale_bits, accuracy_level, opti
     return ort.InferenceSession(model.SerializeToString(), so)
 
 
-def _w8a8_worker(cases):
+def _w8a8_worker(cases, default_min_m=False):
     target = _cuda_target()
-    if target is None or not _has_w8a8_device():
+    if target is None or not _has_w8a8_device(default_min_m):
         print("SKIP", flush=True)
         return
     rng = np.random.default_rng(20260707)
@@ -448,7 +451,7 @@ class TestMatMulNBitsW8A8Prefill(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stdout[-4000:] + result.stderr[-6000:])
         if "SKIP" in result.stdout.splitlines():
-            self.skipTest("requires a CUDA sm_12x or sm_89 device")
+            self.skipTest("requires a CUDA device that runs W8A8 prefill for this configuration")
         self.assertIn("DONE", result.stdout)
         self.assertIn("Invalid MatMulNBits W8A8 prefill option 'on'", result.stdout)
 
@@ -479,6 +482,6 @@ if __name__ == "__main__":
     elif sys.argv[1:] == ["--w8a8-worker"]:
         _w8a8_worker(W8A8_CASES)
     elif sys.argv[1:] == ["--w8a8-worker-default-min-m"]:
-        _w8a8_worker(W8A8_DEFAULT_MIN_M_CASES)
+        _w8a8_worker(W8A8_DEFAULT_MIN_M_CASES, default_min_m=True)
     else:
         unittest.main()

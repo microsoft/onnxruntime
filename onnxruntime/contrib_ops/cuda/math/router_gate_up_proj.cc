@@ -135,7 +135,8 @@ Status RouterGateUpProj<T>::PrePack(const Tensor& tensor, int input_idx, Allocat
 
 template <typename T>
 unsigned int* RouterGateUpProj<T>::Sm80CountersFor(cudaStream_t stream) const {
-  if (sm80_counters_ == nullptr) return nullptr;
+  // cudaStreamPerThread names a different stream in each host thread, so it cannot key a shared counter slot.
+  if (sm80_counters_ == nullptr || stream == cudaStreamPerThread) return nullptr;
   std::lock_guard<std::mutex> lock(sm80_slot_mutex_);
   for (int i = 0; i < sm80_slots_used_; ++i) {
     if (sm80_slot_streams_[i] == stream) return sm80_counters_ + i * (kSm80CounterSlotBytes / sizeof(unsigned int));
