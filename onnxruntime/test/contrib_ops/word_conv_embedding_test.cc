@@ -250,6 +250,16 @@ TEST(ContribOpTest, WordConvEmbedding_empty_output) {
   }
 }
 
+TEST(ContribOpTest, WordConvEmbedding_rejects_zero_char_embedding_width) {
+  OpTester test("WordConvEmbedding", 1, onnxruntime::kMSDomain);
+  test.AddInput<int>("Sequence", {1, 1}, {1});
+  test.AddInput<float>("W", {1, 1, 1, 0}, {});
+  test.AddInput<float>("B", {1}, {0.f});
+  test.AddInput<float>("C", {2, 0}, {});
+  test.AddOutput<float>("Y", {1, 1}, {0.f});
+  test.Run(OpTester::ExpectResult::kExpectFailure, "char embedding width must be positive");
+}
+
 TEST(ContribOpTest, WordConvEmbedding_rejects_zero_word_width) {
   OpTester test("WordConvEmbedding", 1, onnxruntime::kMSDomain);
   test.AddInput<int>("Sequence", {1, 0}, {});
