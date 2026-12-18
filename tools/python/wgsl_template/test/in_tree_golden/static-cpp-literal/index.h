@@ -164,3 +164,67 @@ struct TemplateParameter<"tensor/pad.wgsl.template"> {
 
 template <>
 Status ApplyTemplate<"tensor/pad.wgsl.template">(ShaderHelper& shader_helper, TemplateParameter<"tensor/pad.wgsl.template">::type params);
+
+//
+// Template: vendor/intel/math/gemm_subgroup.wgsl.template
+//
+
+template <>
+struct TemplateParameter<"vendor/intel/math/gemm_subgroup.wgsl.template"> {
+  using type = struct {
+    int param_a_lanes_per_row;
+    int param_a_vec4;
+    int param_b_buffer_count;
+    int param_b_col_loads;
+    int param_b_columns;
+    int param_chunks_16;
+    int param_chunks_32;
+    int param_chunks_8;
+    int param_double_buffer_b;
+    int param_has_alpha;
+    int param_has_batch_dims;
+    int param_is_vec4;
+    int param_need_handle_matmul;
+    int param_rows_per_group_16;
+    int param_rows_per_group_32;
+    int param_rows_per_group_8;
+    int param_rows_per_invocation;
+    int param_tile_k;
+    int param_use_f32_accumulation;
+    int param_use_separate_accumulators;
+    int param_workgroup_cols;
+    int param_workgroup_rows;
+  };
+};
+
+template <>
+Status ApplyTemplate<"vendor/intel/math/gemm_subgroup.wgsl.template">(ShaderHelper& shader_helper, TemplateParameter<"vendor/intel/math/gemm_subgroup.wgsl.template">::type params);
+
+//
+// Template: vendor/intel/math/gemm_subgroup16.wgsl.template
+//
+
+template <>
+struct TemplateParameter<"vendor/intel/math/gemm_subgroup16.wgsl.template"> {
+  using type = struct {
+    int param_a_register_count;
+    int param_a_vec4;
+    int param_b_col_loads;
+    int param_b_columns;
+    int param_b_rows_per_invocation;
+    int param_has_alpha;
+    int param_has_batch_dims;
+    int param_is_vec4;
+    int param_k_groups;
+    int param_k_steps_per_group;
+    int param_need_handle_matmul;
+    int param_rows_per_invocation;
+    int param_tile_k;
+    int param_use_f32_accumulation;
+    int param_workgroup_cols;
+    int param_workgroup_rows;
+  };
+};
+
+template <>
+Status ApplyTemplate<"vendor/intel/math/gemm_subgroup16.wgsl.template">(ShaderHelper& shader_helper, TemplateParameter<"vendor/intel/math/gemm_subgroup16.wgsl.template">::type params);
