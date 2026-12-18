@@ -10254,6 +10254,806 @@ TEST_F(GraphTransformationTests, MultiHeadAttentionFusionWebGpuKvCacheQuantizati
   ASSERT_NO_FATAL_FAILURE(RunVitAttentionOnWebGpu(config, "", 1, *logger_));
   ASSERT_NO_FATAL_FAILURE(RunVitAttentionOnWebGpu(config, webgpu::options::kKvCacheQuantizationBits_OFF, 1, *logger_));
 }
+
+// 4D BNSH SDPA (e.g., post-RoPE BS-RoFormer): Q/K/V are [B, N, S, H], K is transposed via (0,1,3,2),
+// Q is pre-scaled before MatMul, and the 4D BNSH output is consumed directly by an elementwise op (gating Mul).
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusion4DBnshSdpaWebGpuNumerics) {
+  if (!DefaultWebGpuExecutionProvider()) {
+    GTEST_SKIP() << "WebGPU execution provider is not available";
+  }
+
+  const int64_t batch = 2;
+  const int64_t num_heads = 8;
+  const int64_t seq_len = 137;
+  const int64_t head_size = 64;
+  const float scale = 1.0f / std::sqrt(static_cast<float>(head_size));
+
+  const std::unordered_map<std::string, int> domain_to_version{{kOnnxDomain, 17}, {kMSDomain, 1}};
+  Model model("BnshSdpaAttention", false, ModelMetaData(), PathString(), IOnnxRuntimeOpSchemaRegistryList(),
+              domain_to_version, {}, *logger_);
+  ModelTestBuilder builder(model.MainGraph());
+  auto* q = builder.MakeInput<float>({batch, num_heads, seq_len, head_size}, -1.0f, 1.0f);
+  auto* k = builder.MakeInput<float>({batch, num_heads, seq_len, head_size}, -1.0f, 1.0f);
+  auto* v = builder.MakeInput<float>({batch, num_heads, seq_len, head_size}, -1.0f, 1.0f);
+  auto* gate = builder.MakeInput<float>({batch, num_heads, seq_len, head_size}, 0.0f, 1.0f);
+  auto* scale_init = builder.MakeScalarInitializer<float>(scale);
+
+  auto* q_scaled = builder.MakeIntermediate();
+  auto* k_t = builder.MakeIntermediate();
+  auto* qk = builder.MakeIntermediate();
+  auto* probs = builder.MakeIntermediate();
+  auto* ctx = builder.MakeIntermediate();
+  auto* output = builder.MakeOutput();
+
+  builder.AddNode("Mul", {q, scale_init}, {q_scaled});
+  builder.AddNode("Transpose", {k}, {k_t}).AddAttribute("perm", std::vector<int64_t>{0, 1, 3, 2});
+  builder.AddNode("MatMul", {q_scaled, k_t}, {qk});
+  builder.AddNode("Softmax", {qk}, {probs}).AddAttribute("axis", static_cast<int64_t>(-1));
+  builder.AddNode("MatMul", {probs, v}, {ctx});
+  builder.AddNode("Mul", {ctx, gate}, {output});
+
+  builder.SetGraphOutputs();
+  ASSERT_STATUS_OK(model.MainGraph().Resolve());
+  std::string model_data;
+  model.ToProto().SerializeToString(&model_data);
+
+  auto run = [&](bool fuse, std::vector<OrtValue>& fetches) {
+    InferenceSessionWrapper session{SessionOptions{}, GetEnvironment()};
+    ASSERT_STATUS_OK(session.RegisterExecutionProvider(DefaultWebGpuExecutionProvider()));
+    std::istringstream model_istream(model_data);
+    ASSERT_STATUS_OK(session.Load(model_istream));
+    if (!fuse) {
+      ASSERT_STATUS_OK(session.FilterEnabledOptimizers({"MultiHeadAttentionFusion"}));
+    }
+    ASSERT_STATUS_OK(session.Initialize());
+    auto op_to_count = CountOpsInGraph(session.GetGraph());
+    EXPECT_EQ(op_to_count["com.microsoft.MultiHeadAttention"], fuse ? 1 : 0);
+    if (fuse) {
+      EXPECT_EQ(op_to_count["Softmax"], 0);
+    }
+    ASSERT_STATUS_OK(session.Run(RunOptions{}, builder.feeds_, builder.output_names_, &fetches));
+  };
+
+  std::vector<OrtValue> unfused, fused;
+  ASSERT_NO_FATAL_FAILURE(run(false, unfused));
+  ASSERT_NO_FATAL_FAILURE(run(true, fused));
+  ASSERT_EQ(fused.size(), 1u);
+  auto [result, message] = CompareOrtValue(fused[0], unfused[0], 1e-4, 1e-4, false);
+  EXPECT_EQ(result, COMPARE_RESULT::SUCCESS) << message;
+}
+
+// B=1 SBNH cross-attention with split Q/K pre-MatMul scaling (e.g., PyTorch nn.MultiheadAttention / HTDemucs6):
+// Q is [Sq, 1, N, H] -> Transpose(1,2,0,3) -> Mul(s), K is [Skv, 1, N, H] -> Transpose(1,2,3,0) -> Mul(s),
+// V is [Skv, 1, N, H] -> Transpose(1,2,0,3), output -> Transpose(2,0,1,3) -> Reshape([Sq, 1, N*H]).
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusionBatch1SbnhSplitScaleWebGpuNumerics) {
+  if (!DefaultWebGpuExecutionProvider()) {
+    GTEST_SKIP() << "WebGPU execution provider is not available";
+  }
+
+  const int64_t num_heads = 8;
+  const int64_t q_seq = 97;
+  const int64_t kv_seq = 113;
+  const int64_t head_size = 48;
+  const float half_scale = std::pow(static_cast<float>(head_size), -0.25f);
+
+  const std::unordered_map<std::string, int> domain_to_version{{kOnnxDomain, 17}, {kMSDomain, 1}};
+  Model model("SbnhSdpaAttention", false, ModelMetaData(), PathString(), IOnnxRuntimeOpSchemaRegistryList(),
+              domain_to_version, {}, *logger_);
+  ModelTestBuilder builder(model.MainGraph());
+  auto* q_sbnh = builder.MakeInput<float>({q_seq, 1, num_heads, head_size}, -1.0f, 1.0f);
+  auto* k_sbnh = builder.MakeInput<float>({kv_seq, 1, num_heads, head_size}, -1.0f, 1.0f);
+  auto* v_sbnh = builder.MakeInput<float>({kv_seq, 1, num_heads, head_size}, -1.0f, 1.0f);
+  auto* q_scale_init = builder.MakeScalarInitializer<float>(half_scale);
+  auto* k_scale_init = builder.MakeScalarInitializer<float>(half_scale);
+  auto* out_shape_init = builder.Make1DInitializer<int64_t>({q_seq, 1, num_heads * head_size});
+
+  auto* q_bnsh = builder.MakeIntermediate();
+  auto* q_scaled = builder.MakeIntermediate();
+  auto* k_bnhs = builder.MakeIntermediate();
+  auto* k_scaled = builder.MakeIntermediate();
+  auto* v_bnsh = builder.MakeIntermediate();
+  auto* qk = builder.MakeIntermediate();
+  auto* probs = builder.MakeIntermediate();
+  auto* ctx = builder.MakeIntermediate();
+  auto* ctx_sbnh = builder.MakeIntermediate();
+  auto* output = builder.MakeOutput();
+
+  builder.AddNode("Transpose", {q_sbnh}, {q_bnsh}).AddAttribute("perm", std::vector<int64_t>{1, 2, 0, 3});
+  builder.AddNode("Mul", {q_bnsh, q_scale_init}, {q_scaled});
+  builder.AddNode("Transpose", {k_sbnh}, {k_bnhs}).AddAttribute("perm", std::vector<int64_t>{1, 2, 3, 0});
+  builder.AddNode("Mul", {k_bnhs, k_scale_init}, {k_scaled});
+  builder.AddNode("Transpose", {v_sbnh}, {v_bnsh}).AddAttribute("perm", std::vector<int64_t>{1, 2, 0, 3});
+  builder.AddNode("MatMul", {q_scaled, k_scaled}, {qk});
+  builder.AddNode("Softmax", {qk}, {probs}).AddAttribute("axis", static_cast<int64_t>(-1));
+  builder.AddNode("MatMul", {probs, v_bnsh}, {ctx});
+  builder.AddNode("Transpose", {ctx}, {ctx_sbnh}).AddAttribute("perm", std::vector<int64_t>{2, 0, 1, 3});
+  builder.AddNode("Reshape", {ctx_sbnh, out_shape_init}, {output});
+
+  builder.SetGraphOutputs();
+  ASSERT_STATUS_OK(model.MainGraph().Resolve());
+  std::string model_data;
+  model.ToProto().SerializeToString(&model_data);
+
+  auto run = [&](bool fuse, std::vector<OrtValue>& fetches) {
+    InferenceSessionWrapper session{SessionOptions{}, GetEnvironment()};
+    ASSERT_STATUS_OK(session.RegisterExecutionProvider(DefaultWebGpuExecutionProvider()));
+    std::istringstream model_istream(model_data);
+    ASSERT_STATUS_OK(session.Load(model_istream));
+    if (!fuse) {
+      ASSERT_STATUS_OK(session.FilterEnabledOptimizers({"MultiHeadAttentionFusion"}));
+    }
+    ASSERT_STATUS_OK(session.Initialize());
+    auto op_to_count = CountOpsInGraph(session.GetGraph());
+    EXPECT_EQ(op_to_count["com.microsoft.MultiHeadAttention"], fuse ? 1 : 0);
+    if (fuse) {
+      EXPECT_EQ(op_to_count["Softmax"], 0);
+      EXPECT_EQ(op_to_count["Transpose"], 0);
+      EXPECT_EQ(op_to_count["Mul"], 0);
+    }
+    ASSERT_STATUS_OK(session.Run(RunOptions{}, builder.feeds_, builder.output_names_, &fetches));
+  };
+
+  std::vector<OrtValue> unfused, fused;
+  ASSERT_NO_FATAL_FAILURE(run(false, unfused));
+  ASSERT_NO_FATAL_FAILURE(run(true, fused));
+  ASSERT_EQ(fused.size(), 1u);
+  auto [result, message] = CompareOrtValue(fused[0], unfused[0], 1e-4, 1e-4, false);
+  EXPECT_EQ(result, COMPARE_RESULT::SUCCESS) << message;
+}
+
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusion4DSdpaGuardsNotFused) {
+  auto run_bnsh_case = [&](int64_t q_batch, int64_t kv_batch, int64_t q_heads, int64_t kv_heads, int64_t q_seq,
+                           int64_t kv_seq, int64_t head_size, float scale_val,
+                           const std::function<Status(Graph&)>& check) {
+    auto build = [&](ModelTestBuilder& builder) {
+      auto* q = builder.MakeInput<float>(std::optional<std::vector<int64_t>>{{q_batch, q_heads, q_seq, head_size}});
+      auto* k = builder.MakeInput<float>(std::optional<std::vector<int64_t>>{{kv_batch, kv_heads, kv_seq, head_size}});
+      auto* v = builder.MakeInput<float>(std::optional<std::vector<int64_t>>{{kv_batch, kv_heads, kv_seq, head_size}});
+      auto* scale_init = builder.MakeScalarInitializer<float>(scale_val);
+      auto* q_scaled = builder.MakeIntermediate();
+      auto* k_t = builder.MakeIntermediate();
+      auto* qk = builder.MakeIntermediate();
+      auto* probs = builder.MakeIntermediate();
+      auto* ctx = builder.MakeIntermediate();
+      auto* output = builder.MakeOutput();
+
+      builder.AddNode("Mul", {q, scale_init}, {q_scaled});
+      builder.AddNode("Transpose", {k}, {k_t}).AddAttribute("perm", std::vector<int64_t>{0, 1, 3, 2});
+      builder.AddNode("MatMul", {q_scaled, k_t}, {qk});
+      builder.AddNode("Softmax", {qk}, {probs}).AddAttribute("axis", static_cast<int64_t>(-1));
+      builder.AddNode("MatMul", {probs, v}, {ctx});
+      // Route pv_matmul through a downstream consumer so NodeProducesGraphOutput(pv_matmul) does not short-circuit.
+      builder.AddNode("Identity", {ctx}, {output});
+    };
+    ASSERT_STATUS_OK(TestGraphTransformer(
+        build, 17, *logger_,
+        std::make_unique<MultiHeadAttentionFusion>(InlinedHashSet<std::string_view>{kWebGpuExecutionProvider}),
+        TransformerLevel::Level2, 1, AssignVitAttentionWebGpuEp, check));
+  };
+
+  auto check_fused = [](Graph& graph) -> Status {
+    auto op_to_count = CountOpsInGraph(graph);
+    ORT_RETURN_IF_NOT(op_to_count["com.microsoft.MultiHeadAttention"] == 1, "expected one MultiHeadAttention");
+    ORT_RETURN_IF_NOT(op_to_count["Softmax"] == 0, "Softmax was not fused");
+    return Status::OK();
+  };
+
+  // Sanity check: the baseline valid shape fuses with this exact graph structure (pure 4D BNSH
+  // inserting both Q and output transposes requires static q_seq >= 128).
+  ASSERT_NO_FATAL_FAILURE(run_bnsh_case(1, 1, 8, 8, 128, 128, 64, 0.125f, check_fused));
+  // Pure 4D BNSH with 2 inserted transposes rejects q_seq < 128 (breaks even around S >= 128).
+  ASSERT_NO_FATAL_FAILURE(run_bnsh_case(1, 1, 8, 8, 64, 64, 64, 0.125f, CheckVitAttentionUnfused));
+  ASSERT_NO_FATAL_FAILURE(run_bnsh_case(1, 1, 8, 8, 127, 127, 64, 0.125f, CheckVitAttentionUnfused));
+  // Mismatched batch dims (broadcast).
+  ASSERT_NO_FATAL_FAILURE(run_bnsh_case(2, 1, 8, 8, 128, 128, 64, 0.125f, CheckVitAttentionUnfused));
+  // Mismatched head counts (MQA broadcast).
+  ASSERT_NO_FATAL_FAILURE(run_bnsh_case(1, 1, 8, 1, 128, 128, 64, 0.125f, CheckVitAttentionUnfused));
+  // Statically empty batch or KV sequence dims.
+  ASSERT_NO_FATAL_FAILURE(run_bnsh_case(0, 0, 8, 8, 128, 128, 64, 0.125f, CheckVitAttentionUnfused));
+  ASSERT_NO_FATAL_FAILURE(run_bnsh_case(1, 1, 8, 8, 128, 0, 64, 0.125f, CheckVitAttentionUnfused));
+  // Short query (< 32).
+  ASSERT_NO_FATAL_FAILURE(run_bnsh_case(1, 1, 8, 8, 16, 128, 64, 0.125f, CheckVitAttentionUnfused));
+  // Head size not multiple of 8.
+  ASSERT_NO_FATAL_FAILURE(run_bnsh_case(1, 1, 8, 8, 128, 128, 12, 0.125f, CheckVitAttentionUnfused));
+}
+
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusion4DSdpaFloat16ScaleUnderflowNotFused) {
+  // Two FLOAT16 scales (Q pre-scale 2^-13 and post-MatMul scale 2^-13) are individually representable,
+  // but their folded product (2^-26) rounds to zero in FLOAT16, which would zero all logits in
+  // FlashAttention. Must not fuse; meanwhile a normal Q-only FLOAT16 scale still fuses.
+  auto run_fp16_q_post_scale = [&](float q_scale_val, float post_scale_val,
+                                   const std::function<Status(Graph&)>& check) {
+    auto build = [&](ModelTestBuilder& builder) {
+      auto* q = builder.MakeInput<MLFloat16>(std::optional<std::vector<int64_t>>{{1, 4, 128, 8}});
+      auto* k = builder.MakeInput<MLFloat16>(std::optional<std::vector<int64_t>>{{1, 4, 128, 8}});
+      auto* v = builder.MakeInput<MLFloat16>(std::optional<std::vector<int64_t>>{{1, 4, 128, 8}});
+      auto* q_scale = builder.MakeScalarInitializer<MLFloat16>(MLFloat16(q_scale_val));
+      auto* post_scale = builder.MakeScalarInitializer<MLFloat16>(MLFloat16(post_scale_val));
+      auto* q_scaled = builder.MakeIntermediate();
+      auto* k_t = builder.MakeIntermediate();
+      auto* qk = builder.MakeIntermediate();
+      auto* qk_scaled = builder.MakeIntermediate();
+      auto* probs = builder.MakeIntermediate();
+      auto* ctx = builder.MakeIntermediate();
+      auto* output = builder.MakeOutput();
+
+      builder.AddNode("Mul", {q, q_scale}, {q_scaled});
+      builder.AddNode("Transpose", {k}, {k_t}).AddAttribute("perm", std::vector<int64_t>{0, 1, 3, 2});
+      builder.AddNode("MatMul", {q_scaled, k_t}, {qk});
+      builder.AddNode("Mul", {qk, post_scale}, {qk_scaled});
+      builder.AddNode("Softmax", {qk_scaled}, {probs}).AddAttribute("axis", static_cast<int64_t>(-1));
+      builder.AddNode("MatMul", {probs, v}, {ctx});
+      builder.AddNode("Identity", {ctx}, {output});
+    };
+    ASSERT_STATUS_OK(TestGraphTransformer(
+        build, 17, *logger_,
+        std::make_unique<MultiHeadAttentionFusion>(InlinedHashSet<std::string_view>{kWebGpuExecutionProvider}),
+        TransformerLevel::Level2, 1, AssignVitAttentionWebGpuEp, check));
+  };
+
+  auto check_fused = [](Graph& graph) -> Status {
+    auto op_to_count = CountOpsInGraph(graph);
+    ORT_RETURN_IF_NOT(op_to_count["com.microsoft.MultiHeadAttention"] == 1, "expected 1 MHA");
+    ORT_RETURN_IF_NOT(op_to_count["Softmax"] == 0, "expected Softmax fused");
+    return Status::OK();
+  };
+
+  ASSERT_NO_FATAL_FAILURE(run_fp16_q_post_scale(1.0f / 8192.0f, 1.0f / 8192.0f, CheckVitAttentionUnfused));
+  ASSERT_NO_FATAL_FAILURE(run_fp16_q_post_scale(0.5f, 0.5f, check_fused));
+}
+
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusion4DSdpaFloat16KScaleNotFused) {
+  // Moving a FLOAT16 pre-MatMul scale from K onto Q can underflow Q * scale to zero when Q is small
+  // (e.g. 2^-12) and K is large (±2^15) with K scale = 2^-14. Verify FLOAT16 K-scale folding is
+  // rejected and preserves non-uniform outputs on WebGPU.
+  constexpr int64_t kBatch = 1;
+  constexpr int64_t kHeads = 4;
+  constexpr int64_t kSeq = 128;
+  constexpr int64_t kHeadSize = 128;
+
+  const std::unordered_map<std::string, int> domain_to_version{{kOnnxDomain, 17}, {kMSDomain, 1}};
+  Model model("Fp16KScaleGuard", false, ModelMetaData(), PathString(), IOnnxRuntimeOpSchemaRegistryList(),
+              domain_to_version, {}, *logger_);
+  ModelTestBuilder builder(model.MainGraph());
+
+  std::vector<MLFloat16> q_data(static_cast<size_t>(kBatch * kHeads * kSeq * kHeadSize),
+                                MLFloat16(std::ldexp(1.0f, -12)));
+  std::vector<MLFloat16> k_data(static_cast<size_t>(kBatch * kHeads * kSeq * kHeadSize));
+  std::vector<MLFloat16> v_data(static_cast<size_t>(kBatch * kHeads * kSeq * kHeadSize));
+  for (int64_t h = 0; h < kHeads; ++h) {
+    for (int64_t s = 0; s < kSeq; ++s) {
+      const MLFloat16 k_val((s % 2 == 0) ? 32768.0f : -32768.0f);
+      const MLFloat16 v_val((s % 2 == 0) ? 1.0f : 0.0f);
+      for (int64_t d = 0; d < kHeadSize; ++d) {
+        const size_t idx = static_cast<size_t>((h * kSeq + s) * kHeadSize + d);
+        k_data[idx] = k_val;
+        v_data[idx] = v_val;
+      }
+    }
+  }
+
+  auto* q = builder.MakeInput<MLFloat16>({kBatch, kHeads, kSeq, kHeadSize}, q_data);
+  auto* k = builder.MakeInput<MLFloat16>({kBatch, kHeads, kSeq, kHeadSize}, k_data);
+  auto* v = builder.MakeInput<MLFloat16>({kBatch, kHeads, kSeq, kHeadSize}, v_data);
+  auto* k_scale = builder.MakeScalarInitializer<MLFloat16>(MLFloat16(std::ldexp(1.0f, -14)));
+  auto* k_t = builder.MakeIntermediate();
+  auto* k_scaled = builder.MakeIntermediate();
+  auto* qk = builder.MakeIntermediate();
+  auto* probs = builder.MakeIntermediate();
+  auto* ctx = builder.MakeIntermediate();
+  auto* output = builder.MakeOutput();
+
+  builder.AddNode("Transpose", {k}, {k_t}).AddAttribute("perm", std::vector<int64_t>{0, 1, 3, 2});
+  builder.AddNode("Mul", {k_t, k_scale}, {k_scaled});
+  builder.AddNode("MatMul", {q, k_scaled}, {qk});
+  builder.AddNode("Softmax", {qk}, {probs}).AddAttribute("axis", static_cast<int64_t>(-1));
+  builder.AddNode("MatMul", {probs, v}, {ctx});
+  builder.AddNode("Identity", {ctx}, {output});
+
+  builder.SetGraphOutputs();
+  ASSERT_STATUS_OK(model.MainGraph().Resolve());
+  std::string model_data;
+  model.ToProto().SerializeToString(&model_data);
+
+  // Graph-level check: must not fuse.
+  ASSERT_STATUS_OK(AssignVitAttentionWebGpuEp(model.MainGraph()));
+  MultiHeadAttentionFusion fusion(InlinedHashSet<std::string_view>{kWebGpuExecutionProvider});
+  bool modified = false;
+  ASSERT_STATUS_OK(fusion.Apply(model.MainGraph(), modified, *logger_));
+  EXPECT_FALSE(modified);
+  ASSERT_STATUS_OK(CheckVitAttentionUnfused(model.MainGraph()));
+
+  // Numerical regression on WebGPU when available: logits are ±0.0625, so output must be ~sigmoid(0.125)
+  // (~0.5312), not 0.5 (which would happen if Q * 2^-14 underflowed to zero).
+  if (DefaultWebGpuExecutionProvider()) {
+    InferenceSessionWrapper session{SessionOptions{}, GetEnvironment()};
+    ASSERT_STATUS_OK(session.RegisterExecutionProvider(DefaultWebGpuExecutionProvider()));
+    std::istringstream model_istream(model_data);
+    ASSERT_STATUS_OK(session.Load(model_istream));
+    ASSERT_STATUS_OK(session.Initialize());
+    auto op_to_count = CountOpsInGraph(session.GetGraph());
+    EXPECT_EQ(op_to_count["com.microsoft.MultiHeadAttention"], 0);
+    std::vector<OrtValue> fetches;
+    ASSERT_STATUS_OK(session.Run(RunOptions{}, builder.feeds_, builder.output_names_, &fetches));
+    ASSERT_EQ(fetches.size(), 1u);
+    const auto* out_data = fetches[0].Get<Tensor>().Data<MLFloat16>();
+    const float expected_val = 1.0f / (1.0f + std::exp(-0.125f));  // ~0.53121
+    EXPECT_NEAR(out_data[0].ToFloat(), expected_val, 5e-3f);
+  }
+}
+
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusion4DSdpaFloat32ScaleUnderflowNotFused) {
+  // Two normal FLOAT32 pre-scales of 2^-65 combine to 2^-130, which is subnormal in FLOAT32 and
+  // can be flushed to zero on the GPU, zeroing all logits. Must not fuse.
+  auto build = [](ModelTestBuilder& builder) {
+    auto* q = builder.MakeInput<float>(std::optional<std::vector<int64_t>>{{1, 4, 128, 8}});
+    auto* k = builder.MakeInput<float>(std::optional<std::vector<int64_t>>{{1, 4, 128, 8}});
+    auto* v = builder.MakeInput<float>(std::optional<std::vector<int64_t>>{{1, 4, 128, 8}});
+    const float tiny_scale = std::ldexp(1.0f, -65);
+    auto* q_scale = builder.MakeScalarInitializer<float>(tiny_scale);
+    auto* k_scale = builder.MakeScalarInitializer<float>(tiny_scale);
+    auto* q_scaled = builder.MakeIntermediate();
+    auto* k_t = builder.MakeIntermediate();
+    auto* k_scaled = builder.MakeIntermediate();
+    auto* qk = builder.MakeIntermediate();
+    auto* probs = builder.MakeIntermediate();
+    auto* ctx = builder.MakeIntermediate();
+    auto* output = builder.MakeOutput();
+
+    builder.AddNode("Mul", {q, q_scale}, {q_scaled});
+    builder.AddNode("Transpose", {k}, {k_t}).AddAttribute("perm", std::vector<int64_t>{0, 1, 3, 2});
+    builder.AddNode("Mul", {k_t, k_scale}, {k_scaled});
+    builder.AddNode("MatMul", {q_scaled, k_scaled}, {qk});
+    builder.AddNode("Softmax", {qk}, {probs}).AddAttribute("axis", static_cast<int64_t>(-1));
+    builder.AddNode("MatMul", {probs, v}, {ctx});
+    builder.AddNode("Identity", {ctx}, {output});
+  };
+  ASSERT_STATUS_OK(TestGraphTransformer(
+      build, 17, *logger_,
+      std::make_unique<MultiHeadAttentionFusion>(InlinedHashSet<std::string_view>{kWebGpuExecutionProvider}),
+      TransformerLevel::Level2, 1, AssignVitAttentionWebGpuEp, CheckVitAttentionUnfused));
+}
+
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusion4DSdpaQTransposeBypassAndOutputTransposeElimination) {
+  // 1) Upstream Q Transpose(0,2,1,3) bypass (q_bsnh_arg != nullptr): fuses at S=64 (<128 because Q
+  //    transpose is eliminated) with only 1 remaining Transpose (output), and rejects S=31.
+  auto run_q_bypass = [&](int64_t seq_len, const std::function<Status(Graph&)>& check) {
+    auto build = [&](ModelTestBuilder& builder) {
+      auto* q_bsnh = builder.MakeInput<float>(std::optional<std::vector<int64_t>>{{2, seq_len, 8, 64}});
+      auto* k = builder.MakeInput<float>(std::optional<std::vector<int64_t>>{{2, 8, seq_len, 64}});
+      auto* v = builder.MakeInput<float>(std::optional<std::vector<int64_t>>{{2, 8, seq_len, 64}});
+      auto* scale_init = builder.MakeScalarInitializer<float>(0.125f);
+      auto* q_bnsh = builder.MakeIntermediate();
+      auto* q_scaled = builder.MakeIntermediate();
+      auto* k_t = builder.MakeIntermediate();
+      auto* qk = builder.MakeIntermediate();
+      auto* probs = builder.MakeIntermediate();
+      auto* ctx = builder.MakeIntermediate();
+      auto* output = builder.MakeOutput();
+
+      builder.AddNode("Transpose", {q_bsnh}, {q_bnsh}).AddAttribute("perm", std::vector<int64_t>{0, 2, 1, 3});
+      builder.AddNode("Mul", {q_bnsh, scale_init}, {q_scaled});
+      builder.AddNode("Transpose", {k}, {k_t}).AddAttribute("perm", std::vector<int64_t>{0, 1, 3, 2});
+      builder.AddNode("MatMul", {q_scaled, k_t}, {qk});
+      builder.AddNode("Softmax", {qk}, {probs}).AddAttribute("axis", static_cast<int64_t>(-1));
+      builder.AddNode("MatMul", {probs, v}, {ctx});
+      builder.AddNode("Identity", {ctx}, {output});
+    };
+    ASSERT_STATUS_OK(TestGraphTransformer(
+        build, 17, *logger_,
+        std::make_unique<MultiHeadAttentionFusion>(InlinedHashSet<std::string_view>{kWebGpuExecutionProvider}),
+        TransformerLevel::Level2, 1, AssignVitAttentionWebGpuEp, check));
+  };
+
+  ASSERT_NO_FATAL_FAILURE(run_q_bypass(64, [](Graph& graph) -> Status {
+    auto op_to_count = CountOpsInGraph(graph);
+    ORT_RETURN_IF_NOT(op_to_count["com.microsoft.MultiHeadAttention"] == 1, "expected 1 MHA");
+    ORT_RETURN_IF_NOT(op_to_count["Softmax"] == 0, "expected Softmax fused");
+    ORT_RETURN_IF_NOT(op_to_count["Transpose"] == 1, "expected Q transpose bypassed and only output transpose left");
+    return Status::OK();
+  }));
+  ASSERT_NO_FATAL_FAILURE(run_q_bypass(31, CheckVitAttentionUnfused));
+
+  // 2) 4D BNSH with downstream Transpose(0,2,1,3) -> Reshape([0, 0, N*H]): fuses at S=64, bypasses
+  //    out_transpose so MHA feeds the existing Reshape directly, leaving only Q's Transpose.
+  {
+    auto build = [](ModelTestBuilder& builder) {
+      auto* q = builder.MakeInput<float>(std::optional<std::vector<int64_t>>{{2, 8, 64, 64}});
+      auto* k = builder.MakeInput<float>(std::optional<std::vector<int64_t>>{{2, 8, 64, 64}});
+      auto* v = builder.MakeInput<float>(std::optional<std::vector<int64_t>>{{2, 8, 64, 64}});
+      auto* scale_init = builder.MakeScalarInitializer<float>(0.125f);
+      auto* out_shape_init = builder.Make1DInitializer<int64_t>({0, 0, 512});
+      auto* q_scaled = builder.MakeIntermediate();
+      auto* k_t = builder.MakeIntermediate();
+      auto* qk = builder.MakeIntermediate();
+      auto* probs = builder.MakeIntermediate();
+      auto* ctx = builder.MakeIntermediate();
+      auto* ctx_bsnh = builder.MakeIntermediate();
+      auto* output = builder.MakeOutput();
+
+      builder.AddNode("Mul", {q, scale_init}, {q_scaled});
+      builder.AddNode("Transpose", {k}, {k_t}).AddAttribute("perm", std::vector<int64_t>{0, 1, 3, 2});
+      builder.AddNode("MatMul", {q_scaled, k_t}, {qk});
+      builder.AddNode("Softmax", {qk}, {probs}).AddAttribute("axis", static_cast<int64_t>(-1));
+      builder.AddNode("MatMul", {probs, v}, {ctx});
+      builder.AddNode("Transpose", {ctx}, {ctx_bsnh}).AddAttribute("perm", std::vector<int64_t>{0, 2, 1, 3});
+      builder.AddNode("Reshape", {ctx_bsnh, out_shape_init}, {output});
+    };
+    ASSERT_STATUS_OK(TestGraphTransformer(
+        build, 17, *logger_,
+        std::make_unique<MultiHeadAttentionFusion>(InlinedHashSet<std::string_view>{kWebGpuExecutionProvider}),
+        TransformerLevel::Level2, 1, AssignVitAttentionWebGpuEp, [](Graph& graph) -> Status {
+          auto op_to_count = CountOpsInGraph(graph);
+          ORT_RETURN_IF_NOT(op_to_count["com.microsoft.MultiHeadAttention"] == 1, "expected 1 MHA");
+          ORT_RETURN_IF_NOT(op_to_count["Transpose"] == 1, "expected only Q transpose (output transpose bypassed)");
+          for (const auto& node : graph.Nodes()) {
+            if (node.OpType() == "MultiHeadAttention") {
+              ORT_RETURN_IF_NOT(node.GetOutputEdgesCount() == 1 &&
+                                    node.OutputNodesBegin()->OpType() == "Reshape" &&
+                                    graph.NodeProducesGraphOutput(*node.OutputNodesBegin()),
+                                "expected MHA to feed the existing output Reshape directly");
+            }
+          }
+          return Status::OK();
+        }));
+  }
+
+  // 3) 4D BNSH with standalone Transpose(0,2,1,3) producing a graph output (no Reshape): replaced
+  //    directly with zero-copy Reshape([0, 0, N, H]), leaving only Q's Transpose (no canceling pair).
+  {
+    auto build = [](ModelTestBuilder& builder) {
+      auto* q = builder.MakeInput<float>(std::optional<std::vector<int64_t>>{{2, 8, 64, 64}});
+      auto* k = builder.MakeInput<float>(std::optional<std::vector<int64_t>>{{2, 8, 64, 64}});
+      auto* v = builder.MakeInput<float>(std::optional<std::vector<int64_t>>{{2, 8, 64, 64}});
+      auto* scale_init = builder.MakeScalarInitializer<float>(0.125f);
+      auto* q_scaled = builder.MakeIntermediate();
+      auto* k_t = builder.MakeIntermediate();
+      auto* qk = builder.MakeIntermediate();
+      auto* probs = builder.MakeIntermediate();
+      auto* ctx = builder.MakeIntermediate();
+      auto* output = builder.MakeOutput();
+
+      builder.AddNode("Mul", {q, scale_init}, {q_scaled});
+      builder.AddNode("Transpose", {k}, {k_t}).AddAttribute("perm", std::vector<int64_t>{0, 1, 3, 2});
+      builder.AddNode("MatMul", {q_scaled, k_t}, {qk});
+      builder.AddNode("Softmax", {qk}, {probs}).AddAttribute("axis", static_cast<int64_t>(-1));
+      builder.AddNode("MatMul", {probs, v}, {ctx});
+      builder.AddNode("Transpose", {ctx}, {output}).AddAttribute("perm", std::vector<int64_t>{0, 2, 1, 3});
+    };
+    ASSERT_STATUS_OK(TestGraphTransformer(
+        build, 17, *logger_,
+        std::make_unique<MultiHeadAttentionFusion>(InlinedHashSet<std::string_view>{kWebGpuExecutionProvider}),
+        TransformerLevel::Level2, 1, AssignVitAttentionWebGpuEp, [](Graph& graph) -> Status {
+          auto op_to_count = CountOpsInGraph(graph);
+          ORT_RETURN_IF_NOT(op_to_count["com.microsoft.MultiHeadAttention"] == 1, "expected 1 MHA");
+          ORT_RETURN_IF_NOT(op_to_count["Transpose"] == 1, "expected standalone output Transpose replaced by Reshape");
+          const auto* out_shape = graph.GetOutputs()[0]->Shape();
+          ORT_RETURN_IF_NOT(out_shape != nullptr && out_shape->dim_size() == 4 &&
+                                out_shape->dim(0).dim_value() == 2 && out_shape->dim(1).dim_value() == 64 &&
+                                out_shape->dim(2).dim_value() == 8 && out_shape->dim(3).dim_value() == 64,
+                            "expected [2, 64, 8, 64] graph output shape");
+          return Status::OK();
+        }));
+  }
+}
+
+// Standalone Transpose(0,2,1,3) -> Mul (no fusable Reshape) on 4D BNSH: verifies the output Transpose
+// is replaced by a zero-copy Reshape([0, 0, N, H]) (avoiding back-to-back canceling Transposes) and
+// matches unfused numerics on WebGPU.
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusion4DBnshStandaloneOutputTransposeWebGpuNumerics) {
+  if (!DefaultWebGpuExecutionProvider()) {
+    GTEST_SKIP() << "WebGPU execution provider is not available";
+  }
+
+  const int64_t batch = 2;
+  const int64_t num_heads = 8;
+  const int64_t seq_len = 64;
+  const int64_t head_size = 64;
+  const float scale = 1.0f / std::sqrt(static_cast<float>(head_size));
+
+  const std::unordered_map<std::string, int> domain_to_version{{kOnnxDomain, 17}, {kMSDomain, 1}};
+  Model model("BnshStandaloneOutTranspose", false, ModelMetaData(), PathString(), IOnnxRuntimeOpSchemaRegistryList(),
+              domain_to_version, {}, *logger_);
+  ModelTestBuilder builder(model.MainGraph());
+  auto* q = builder.MakeInput<float>({batch, num_heads, seq_len, head_size}, -1.0f, 1.0f);
+  auto* k = builder.MakeInput<float>({batch, num_heads, seq_len, head_size}, -1.0f, 1.0f);
+  auto* v = builder.MakeInput<float>({batch, num_heads, seq_len, head_size}, -1.0f, 1.0f);
+  auto* gate = builder.MakeInput<float>({batch, seq_len, num_heads, head_size}, 0.0f, 1.0f);
+  auto* scale_init = builder.MakeScalarInitializer<float>(scale);
+
+  auto* q_scaled = builder.MakeIntermediate();
+  auto* k_t = builder.MakeIntermediate();
+  auto* qk = builder.MakeIntermediate();
+  auto* probs = builder.MakeIntermediate();
+  auto* ctx = builder.MakeIntermediate();
+  auto* ctx_bsnh = builder.MakeIntermediate();
+  auto* output = builder.MakeOutput();
+
+  builder.AddNode("Mul", {q, scale_init}, {q_scaled});
+  builder.AddNode("Transpose", {k}, {k_t}).AddAttribute("perm", std::vector<int64_t>{0, 1, 3, 2});
+  builder.AddNode("MatMul", {q_scaled, k_t}, {qk});
+  builder.AddNode("Softmax", {qk}, {probs}).AddAttribute("axis", static_cast<int64_t>(-1));
+  builder.AddNode("MatMul", {probs, v}, {ctx});
+  builder.AddNode("Transpose", {ctx}, {ctx_bsnh}).AddAttribute("perm", std::vector<int64_t>{0, 2, 1, 3});
+  builder.AddNode("Mul", {ctx_bsnh, gate}, {output});
+
+  builder.SetGraphOutputs();
+  ASSERT_STATUS_OK(model.MainGraph().Resolve());
+  std::string model_data;
+  model.ToProto().SerializeToString(&model_data);
+
+  auto run = [&](bool fuse, std::vector<OrtValue>& fetches) {
+    InferenceSessionWrapper session{SessionOptions{}, GetEnvironment()};
+    ASSERT_STATUS_OK(session.RegisterExecutionProvider(DefaultWebGpuExecutionProvider()));
+    std::istringstream model_istream(model_data);
+    ASSERT_STATUS_OK(session.Load(model_istream));
+    if (!fuse) {
+      ASSERT_STATUS_OK(session.FilterEnabledOptimizers({"MultiHeadAttentionFusion"}));
+    }
+    ASSERT_STATUS_OK(session.Initialize());
+    auto op_to_count = CountOpsInGraph(session.GetGraph());
+    EXPECT_EQ(op_to_count["com.microsoft.MultiHeadAttention"], fuse ? 1 : 0);
+    if (fuse) {
+      EXPECT_EQ(op_to_count["Softmax"], 0);
+      EXPECT_EQ(op_to_count["Transpose"], 1);  // Only Q's BNSH->BSNH transpose; no canceling output pair.
+    }
+    ASSERT_STATUS_OK(session.Run(RunOptions{}, builder.feeds_, builder.output_names_, &fetches));
+  };
+
+  std::vector<OrtValue> unfused, fused;
+  ASSERT_NO_FATAL_FAILURE(run(false, unfused));
+  ASSERT_NO_FATAL_FAILURE(run(true, fused));
+  ASSERT_EQ(fused.size(), 1u);
+  auto [result, message] = CompareOrtValue(fused[0], unfused[0], 1e-4, 1e-4, false);
+  EXPECT_EQ(result, COMPARE_RESULT::SUCCESS) << message;
+}
+
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusionBatch1SbnhZeroDimReshapeDoesNotBypassTranspose) {
+  // On B==1 SBNH, Transpose(2,0,1,3) outputs [Sq, 1, N, H] whereas MHA outputs [1, Sq, N*H].
+  // When the downstream Reshape uses a 0 dim at index 0 or 1 (e.g. [0, 1, N*H] or [Sq, 0, N*H]),
+  // the zero_check_start = 0 guard must prevent wiring MHA directly into out_reshape; instead,
+  // Transpose(2,0,1,3) is replaced with Reshape([-1, 1, N, H]) so out_reshape still sees [Sq, 1, N, H].
+  const int64_t q_seq = 64;
+  const int64_t num_heads = 8;
+  const int64_t head_size = 48;
+  auto run_case = [&](std::vector<int64_t> out_shape) {
+    auto build = [&](ModelTestBuilder& builder) {
+      auto* q_sbnh = builder.MakeInput<float>(std::optional<std::vector<int64_t>>{{q_seq, 1, num_heads, head_size}});
+      auto* k_sbnh = builder.MakeInput<float>(std::optional<std::vector<int64_t>>{{q_seq, 1, num_heads, head_size}});
+      auto* v_sbnh = builder.MakeInput<float>(std::optional<std::vector<int64_t>>{{q_seq, 1, num_heads, head_size}});
+      auto* out_shape_init = builder.Make1DInitializer<int64_t>(out_shape);
+      auto* q_bnsh = builder.MakeIntermediate();
+      auto* k_bnhs = builder.MakeIntermediate();
+      auto* v_bnsh = builder.MakeIntermediate();
+      auto* qk = builder.MakeIntermediate();
+      auto* probs = builder.MakeIntermediate();
+      auto* ctx = builder.MakeIntermediate();
+      auto* ctx_sbnh = builder.MakeIntermediate();
+      auto* output = builder.MakeOutput();
+
+      builder.AddNode("Transpose", {q_sbnh}, {q_bnsh}).AddAttribute("perm", std::vector<int64_t>{1, 2, 0, 3});
+      builder.AddNode("Transpose", {k_sbnh}, {k_bnhs}).AddAttribute("perm", std::vector<int64_t>{1, 2, 3, 0});
+      builder.AddNode("Transpose", {v_sbnh}, {v_bnsh}).AddAttribute("perm", std::vector<int64_t>{1, 2, 0, 3});
+      builder.AddNode("MatMul", {q_bnsh, k_bnhs}, {qk});
+      builder.AddNode("Softmax", {qk}, {probs}).AddAttribute("axis", static_cast<int64_t>(-1));
+      builder.AddNode("MatMul", {probs, v_bnsh}, {ctx});
+      builder.AddNode("Transpose", {ctx}, {ctx_sbnh}).AddAttribute("perm", std::vector<int64_t>{2, 0, 1, 3});
+      builder.AddNode("Reshape", {ctx_sbnh, out_shape_init}, {output});
+    };
+    ASSERT_STATUS_OK(TestGraphTransformer(
+        build, 17, *logger_,
+        std::make_unique<MultiHeadAttentionFusion>(InlinedHashSet<std::string_view>{kWebGpuExecutionProvider}),
+        TransformerLevel::Level2, 1, AssignVitAttentionWebGpuEp, [&](Graph& graph) -> Status {
+          auto op_to_count = CountOpsInGraph(graph);
+          ORT_RETURN_IF_NOT(op_to_count["com.microsoft.MultiHeadAttention"] == 1, "expected 1 MHA");
+          ORT_RETURN_IF_NOT(op_to_count["Transpose"] == 0, "expected all 4 transposes eliminated");
+          for (const auto& node : graph.Nodes()) {
+            if (node.OpType() == "MultiHeadAttention") {
+              ORT_RETURN_IF_NOT(node.GetOutputEdgesCount() == 1, "expected single MHA output consumer");
+              const Node& consumer = *node.OutputNodesBegin();
+              ORT_RETURN_IF_NOT(consumer.OpType() == "Reshape" && !graph.NodeProducesGraphOutput(consumer),
+                                "expected intermediate Reshape([-1, 1, N, H]) instead of bypassing into out_reshape");
+            }
+          }
+          const auto* inferred_out = graph.GetOutputs()[0]->Shape();
+          ORT_RETURN_IF_NOT(inferred_out != nullptr && inferred_out->dim_size() == 3 &&
+                                inferred_out->dim(0).dim_value() == q_seq &&
+                                inferred_out->dim(1).dim_value() == 1 &&
+                                inferred_out->dim(2).dim_value() == num_heads * head_size,
+                            "expected preserved [Sq, 1, N*H] output shape");
+          return Status::OK();
+        }));
+  };
+
+  ASSERT_NO_FATAL_FAILURE(run_case({0, 1, 8 * 48}));
+  ASSERT_NO_FATAL_FAILURE(run_case({64, 0, 8 * 48}));
+}
+
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusion4DSdpaMixedEpAndGraphSafetyGuardsNotFused) {
+  // 1) Mixed-EP rejection on TryFuse4DSdpa nodes, including out_reshape when out_transpose is bypassed.
+  auto run_mixed_ep = [&](const std::string& cpu_node_role) {
+    auto build = [](ModelTestBuilder& builder) {
+      auto* q_bsnh = builder.MakeInput<float>(std::optional<std::vector<int64_t>>{{2, 128, 8, 64}});
+      auto* k = builder.MakeInput<float>(std::optional<std::vector<int64_t>>{{2, 8, 128, 64}});
+      auto* v = builder.MakeInput<float>(std::optional<std::vector<int64_t>>{{2, 8, 128, 64}});
+      auto* scale_init = builder.MakeScalarInitializer<float>(0.125f);
+      auto* out_shape_init = builder.Make1DInitializer<int64_t>({0, 0, 512});
+      auto* q_bnsh = builder.MakeIntermediate();
+      auto* q_scaled = builder.MakeIntermediate();
+      auto* k_t = builder.MakeIntermediate();
+      auto* qk = builder.MakeIntermediate();
+      auto* probs = builder.MakeIntermediate();
+      auto* ctx = builder.MakeIntermediate();
+      auto* ctx_bsnh = builder.MakeIntermediate();
+      auto* output = builder.MakeOutput();
+
+      builder.AddNode("Transpose", {q_bsnh}, {q_bnsh}).AddAttribute("perm", std::vector<int64_t>{0, 2, 1, 3});
+      builder.AddNode("Mul", {q_bnsh, scale_init}, {q_scaled});
+      builder.AddNode("Transpose", {k}, {k_t}).AddAttribute("perm", std::vector<int64_t>{0, 1, 3, 2});
+      builder.AddNode("MatMul", {q_scaled, k_t}, {qk});
+      builder.AddNode("Softmax", {qk}, {probs}).AddAttribute("axis", static_cast<int64_t>(-1));
+      builder.AddNode("MatMul", {probs, v}, {ctx});
+      builder.AddNode("Transpose", {ctx}, {ctx_bsnh}).AddAttribute("perm", std::vector<int64_t>{0, 2, 1, 3});
+      builder.AddNode("Reshape", {ctx_bsnh, out_shape_init}, {output});
+    };
+    auto assign_ep = [&](Graph& graph) -> Status {
+      ORT_RETURN_IF_ERROR(AssignVitAttentionEp(graph, kWebGpuExecutionProvider));
+      for (auto& node : graph.Nodes()) {
+        if (cpu_node_role == "out_reshape" && node.OpType() == "Reshape") {
+          node.SetExecutionProviderType(kCpuExecutionProvider);
+        } else if (cpu_node_role == "q_scale" && node.OpType() == "Mul") {
+          node.SetExecutionProviderType(kCpuExecutionProvider);
+        } else if (cpu_node_role == "k_transpose" && node.OpType() == "Transpose" &&
+                   optimizer_utils::IsAttributeWithExpectedValues(node, "perm", std::vector<int64_t>{0, 1, 3, 2})) {
+          node.SetExecutionProviderType(kCpuExecutionProvider);
+        } else if (cpu_node_role == "q_transpose" && node.OpType() == "Transpose" &&
+                   node.GetOutputEdgesCount() == 1 && node.OutputNodesBegin()->OpType() == "Mul") {
+          node.SetExecutionProviderType(kCpuExecutionProvider);
+        } else if (cpu_node_role == "out_transpose" && node.OpType() == "Transpose" &&
+                   node.GetOutputEdgesCount() == 1 && node.OutputNodesBegin()->OpType() == "Reshape") {
+          node.SetExecutionProviderType(kCpuExecutionProvider);
+        }
+      }
+      return Status::OK();
+    };
+    ASSERT_STATUS_OK(TestGraphTransformer(
+        build, 17, *logger_,
+        std::make_unique<MultiHeadAttentionFusion>(InlinedHashSet<std::string_view>{kWebGpuExecutionProvider}),
+        TransformerLevel::Level2, 1, assign_ep, CheckVitAttentionUnfused));
+  };
+
+  ASSERT_NO_FATAL_FAILURE(run_mixed_ep("out_reshape"));
+  ASSERT_NO_FATAL_FAILURE(run_mixed_ep("out_transpose"));
+  ASSERT_NO_FATAL_FAILURE(run_mixed_ep("q_transpose"));
+  ASSERT_NO_FATAL_FAILURE(run_mixed_ep("k_transpose"));
+  ASSERT_NO_FATAL_FAILURE(run_mixed_ep("q_scale"));
+
+  // 2) Dead pv_matmul (GetOutputEdgesCount() == 0, not a graph output) must not be rewritten.
+  {
+    auto build = [](ModelTestBuilder& builder) {
+      auto* q = builder.MakeInput<float>(std::optional<std::vector<int64_t>>{{1, 8, 128, 64}});
+      auto* k = builder.MakeInput<float>(std::optional<std::vector<int64_t>>{{1, 8, 128, 64}});
+      auto* v = builder.MakeInput<float>(std::optional<std::vector<int64_t>>{{1, 8, 128, 64}});
+      auto* scale_init = builder.MakeScalarInitializer<float>(0.125f);
+      auto* q_scaled = builder.MakeIntermediate();
+      auto* k_t = builder.MakeIntermediate();
+      auto* qk = builder.MakeIntermediate();
+      auto* probs = builder.MakeIntermediate();
+      auto* dead_ctx = builder.MakeIntermediate();
+      auto* output = builder.MakeOutput();
+
+      builder.AddNode("Mul", {q, scale_init}, {q_scaled});
+      builder.AddNode("Transpose", {k}, {k_t}).AddAttribute("perm", std::vector<int64_t>{0, 1, 3, 2});
+      builder.AddNode("MatMul", {q_scaled, k_t}, {qk});
+      builder.AddNode("Softmax", {qk}, {probs}).AddAttribute("axis", static_cast<int64_t>(-1));
+      builder.AddNode("MatMul", {probs, v}, {dead_ctx});
+      builder.AddNode("Identity", {v}, {output});
+    };
+    ASSERT_STATUS_OK(TestGraphTransformer(
+        build, 17, *logger_,
+        std::make_unique<MultiHeadAttentionFusion>(InlinedHashSet<std::string_view>{kWebGpuExecutionProvider}),
+        TransformerLevel::Level2, 1, AssignVitAttentionWebGpuEp, CheckVitAttentionUnfused));
+  }
+
+  // 3) pv_matmul feeding an implicit input of an If subgraph must not be fused.
+  {
+    const std::unordered_map<std::string, int> domain_to_version{{kOnnxDomain, 17}, {kMSDomain, 1}};
+    TypeProto tensor_4d_type;
+    tensor_4d_type.mutable_tensor_type()->set_elem_type(TensorProto_DataType_FLOAT);
+    for (int64_t d : {1, 8, 128, 64}) {
+      tensor_4d_type.mutable_tensor_type()->mutable_shape()->add_dim()->set_dim_value(d);
+    }
+
+    auto make_branch = [&](const std::string& name) {
+      Model sub_model(name, false, ModelMetaData(), PathString(), IOnnxRuntimeOpSchemaRegistryList(),
+                      domain_to_version, {}, *logger_);
+      auto& sg = sub_model.MainGraph();
+      auto& outer_ctx = sg.GetOrCreateNodeArg("pv_ctx", &tensor_4d_type);
+      sg.AddOuterScopeNodeArg("pv_ctx");
+      auto& branch_out = sg.GetOrCreateNodeArg("branch_out", &tensor_4d_type);
+      sg.AddNode("branch_id", "Identity", "", {&outer_ctx}, {&branch_out});
+      EXPECT_STATUS_OK(sg.Resolve());
+      return sg.ToGraphProto();
+    };
+
+    Model model("SdpaImplicitSubgraphInput", false, ModelMetaData(), PathString(), IOnnxRuntimeOpSchemaRegistryList(),
+                domain_to_version, {}, *logger_);
+    auto& graph = model.MainGraph();
+    auto& q = graph.GetOrCreateNodeArg("q", &tensor_4d_type);
+    auto& k = graph.GetOrCreateNodeArg("k", &tensor_4d_type);
+    auto& v = graph.GetOrCreateNodeArg("v", &tensor_4d_type);
+    TypeProto cond_type;
+    cond_type.mutable_tensor_type()->set_elem_type(TensorProto_DataType_BOOL);
+    cond_type.mutable_tensor_type()->mutable_shape()->add_dim()->set_dim_value(1);
+    auto& cond = graph.GetOrCreateNodeArg("cond", &cond_type);
+
+    auto& k_t = graph.GetOrCreateNodeArg("k_t", nullptr);
+    auto& qk = graph.GetOrCreateNodeArg("qk", nullptr);
+    auto& probs = graph.GetOrCreateNodeArg("probs", nullptr);
+    auto& pv_ctx = graph.GetOrCreateNodeArg("pv_ctx", nullptr);
+    auto& if_out = graph.GetOrCreateNodeArg("if_out", &tensor_4d_type);
+
+    auto& tr_node = graph.AddNode("k_tr", "Transpose", "", {&k}, {&k_t});
+    tr_node.AddAttribute("perm", std::vector<int64_t>{0, 1, 3, 2});
+    graph.AddNode("qk_mm", "MatMul", "", {&q, &k_t}, {&qk});
+    auto& sm_node = graph.AddNode("sm", "Softmax", "", {&qk}, {&probs});
+    sm_node.AddAttribute("axis", static_cast<int64_t>(-1));
+    graph.AddNode("pv_mm", "MatMul", "", {&probs, &v}, {&pv_ctx});
+    auto& if_node = graph.AddNode("if_node", "If", "", {&cond}, {&if_out});
+    if_node.AddAttribute("then_branch", make_branch("then_branch"));
+    if_node.AddAttribute("else_branch", make_branch("else_branch"));
+
+    ASSERT_STATUS_OK(graph.Resolve());
+    ASSERT_STATUS_OK(AssignVitAttentionWebGpuEp(graph));
+
+    MultiHeadAttentionFusion fusion(InlinedHashSet<std::string_view>{kWebGpuExecutionProvider});
+    bool modified = false;
+    ASSERT_STATUS_OK(fusion.Apply(graph, modified, *logger_));
+    EXPECT_FALSE(modified);
+    ASSERT_STATUS_OK(CheckVitAttentionUnfused(graph));
+  }
+}
+
+TEST_F(GraphTransformationTests, MultiHeadAttentionFusion4DSdpaReusesShapeInitializers) {
+  // Two identical 4D BNSH attention layers should share cached BSD and BSNH shape initializers.
+  auto build = [](ModelTestBuilder& builder) {
+    auto* x = builder.MakeInput<float>(std::optional<std::vector<int64_t>>{{2, 8, 128, 64}});
+    auto* scale_init = builder.MakeScalarInitializer<float>(0.125f);
+    NodeArg* cur = x;
+    for (int layer = 0; layer < 2; ++layer) {
+      auto* q_scaled = builder.MakeIntermediate();
+      auto* k_t = builder.MakeIntermediate();
+      auto* qk = builder.MakeIntermediate();
+      auto* probs = builder.MakeIntermediate();
+      auto* ctx = builder.MakeIntermediate();
+      auto* next = (layer == 1) ? builder.MakeOutput() : builder.MakeIntermediate();
+
+      builder.AddNode("Mul", {cur, scale_init}, {q_scaled});
+      builder.AddNode("Transpose", {cur}, {k_t}).AddAttribute("perm", std::vector<int64_t>{0, 1, 3, 2});
+      builder.AddNode("MatMul", {q_scaled, k_t}, {qk});
+      builder.AddNode("Softmax", {qk}, {probs}).AddAttribute("axis", static_cast<int64_t>(-1));
+      builder.AddNode("MatMul", {probs, cur}, {ctx});
+      builder.AddNode("Identity", {ctx}, {next});
+      cur = next;
+    }
+  };
+  ASSERT_STATUS_OK(TestGraphTransformer(
+      build, 17, *logger_,
+      std::make_unique<MultiHeadAttentionFusion>(InlinedHashSet<std::string_view>{kWebGpuExecutionProvider}),
+      TransformerLevel::Level2, 1, AssignVitAttentionWebGpuEp, [](Graph& graph) -> Status {
+        auto op_to_count = CountOpsInGraph(graph);
+        ORT_RETURN_IF_NOT(op_to_count["com.microsoft.MultiHeadAttention"] == 2, "expected 2 fused MHA layers");
+        int bsd_inits = 0;
+        int bsnh_inits = 0;
+        for (const auto& kv : graph.GetAllInitializedTensors()) {
+          if (kv.first.find("mha_fusion_bsd_shape") != std::string::npos) ++bsd_inits;
+          if (kv.first.find("mha_fusion_bsnh_shape") != std::string::npos) ++bsnh_inits;
+        }
+        ORT_RETURN_IF_NOT(bsd_inits == 1, "expected cached mha_fusion_bsd_shape initializer");
+        ORT_RETURN_IF_NOT(bsnh_inits == 1, "expected cached mha_fusion_bsnh_shape initializer");
+        return Status::OK();
+      }));
+}
 #endif  // !defined(DISABLE_CONTRIB_OPS)
 
 // Current-opset regression tests for fusion optimizers.

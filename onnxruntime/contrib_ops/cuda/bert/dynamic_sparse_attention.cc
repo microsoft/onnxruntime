@@ -1026,8 +1026,20 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
       GetScratchBuffer<float>(attention_workspace_elements, GetComputeStream(context));
   data.attention_workspace = attention_workspace.get();
 
+  IAllocatorUniquePtr<uint8_t> union_workspace;
+  static const bool enable_int8_union =
+      ParseEnvironmentVariableWithDefault<int>("ORT_DSA_INT8_UNION_PREFILL", 1) != 0;
+  std::function<void*(size_t)> allocate_union_workspace;
+  if (enable_int8_union) {
+    allocate_union_workspace = [&](size_t bytes) {
+      union_workspace = GetScratchBuffer<uint8_t>(bytes, GetComputeStream(context));
+      return union_workspace.get();
+    };
+  }
+
   Status launch_status = LaunchDynamicSparseAttention<CudaT>(
-      stream, parameters, data, initialize_key_cache, initialize_value_cache, GetDeviceProp());
+      stream, parameters, data, initialize_key_cache, initialize_value_cache, GetDeviceProp(),
+      allocate_union_workspace);
   if (locked_stage_entry != nullptr) {
     if (cudaEventRecord(locked_stage_entry->ready_event, stream) != cudaSuccess) {
       static_cast<void>(cudaGetLastError());

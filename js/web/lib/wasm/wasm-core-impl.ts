@@ -26,7 +26,7 @@ import {
   tensorDataTypeStringToEnum,
   tensorTypeToTypedArrayConstructor,
 } from './wasm-common';
-import { getInstance } from './wasm-factory';
+import { getInstance, isJspiEnabled } from './wasm-factory';
 import { allocWasmString, checkLastError } from './wasm-utils';
 import { loadFile } from './wasm-utils-load-file';
 
@@ -245,6 +245,16 @@ type SessionMetadata = [
 const activeSessions = new Map<number, SessionMetadata>();
 
 /**
+ * Tail of the promise chain serializing session creation.
+ *
+ * `createSession` uses module-wide state during session initialization (e.g., `Module.MountedFiles` via
+ * `mountExternalData`/`unmountExternalData`, `webgpuRegisterDevice`/`webgpuOnCreateSession`, and
+ * `wasm.currentContext`). When JSPI suspends `_OrtCreateSession` on async operations such as Blob external-data reads,
+ * overlapping `createSession` calls would otherwise race on or delete each other's mounted files.
+ */
+let sessionCreationChain: Promise<void> = Promise.resolve();
+
+/**
  * get the input/output count of the session.
  * @param sessionHandle the handle representing the session. should be non-zero.
  * @returns a tuple including 2 numbers, representing the input count and output count.
@@ -333,7 +343,7 @@ export const copyFromExternalBuffer = (model: Uint8Array): [number, number] => {
  * @param options an optional session options object.
  * @returns a 3-elements tuple containing [session handle, input names, output names]
  */
-export const createSession = async (
+const createSessionInternal = async (
   modelData: Uint8Array | SerializableInternalBuffer,
   options?: InferenceSession.SessionOptions,
 ): Promise<SerializableSessionMetadata> => {
@@ -366,7 +376,7 @@ export const createSession = async (
       for (const file of options.externalData) {
         const path = typeof file === 'string' ? file : file.path;
         const data = typeof file === 'string' ? file : file.data;
-        if (BUILD_DEFS.ENABLE_JSPI && data instanceof Blob) {
+        if (isJspiEnabled() && data instanceof Blob) {
           wasm.mountExternalData(path, data);
           continue;
         }
@@ -540,6 +550,32 @@ export const createSession = async (
 
     // unmount external data if necessary
     wasm.unmountExternalData?.();
+  }
+};
+
+/**
+ * create an inference session from a model data buffer.
+ *
+ * @param modelData - either a Uint8Array object representing the model data, or a 2-elements tuple containing the
+ *     pointer and size of the model data buffer.
+ * @param options an optional session options object.
+ * @returns a 3-elements tuple containing [session handle, input names, output names]
+ */
+export const createSession = async (
+  modelData: Uint8Array | SerializableInternalBuffer,
+  options?: InferenceSession.SessionOptions,
+): Promise<SerializableSessionMetadata> => {
+  const prevCreate = sessionCreationChain;
+  let releaseCreateLock!: () => void;
+  sessionCreationChain = new Promise<void>((resolve) => {
+    releaseCreateLock = resolve;
+  });
+
+  await prevCreate;
+  try {
+    return await createSessionInternal(modelData, options);
+  } finally {
+    releaseCreateLock();
   }
 };
 

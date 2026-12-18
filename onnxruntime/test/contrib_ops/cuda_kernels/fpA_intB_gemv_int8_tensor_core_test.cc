@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -185,6 +186,22 @@ class Int8TensorCoreGemvTest : public ::testing::Test {
     if (log != nullptr) {
       *log = testing::internal::GetCapturedStdout();
     }
+    return ReadOutput(p, rows);
+  }
+
+  std::vector<bf16> RunShortGemm(Problem& p, int rows) {
+    wo::Params params(p.d_act.data(), nullptr, p.d_weight.data(), p.d_scales.data(), nullptr, nullptr,
+                      p.d_out.data(), 1.f, rows, p.n, p.k, p.group_size, wo::KernelType::BF16Int8Groupwise);
+    params.device_sm = DeviceSm();
+    params.device_sm_count = prop_.multiProcessorCount;
+    CheckCuda(cudaMemsetAsync(p.d_out.data(), 0xFF, p.d_out.bytes(), stream_));
+    EXPECT_TRUE(wo::LaunchBf16Int8ShortGemm(params, stream_));
+    CheckCuda(cudaGetLastError());
+    CheckCuda(cudaStreamSynchronize(stream_));
+    return ReadOutput(p, rows);
+  }
+
+  static std::vector<bf16> ReadOutput(const Problem& p, int rows) {
     std::vector<bf16> out(static_cast<size_t>(rows) * p.n);
     CheckCuda(cudaMemcpy(out.data(), p.d_out.data(), out.size() * sizeof(bf16), cudaMemcpyDeviceToHost));
     return out;
@@ -239,23 +256,26 @@ class Int8TensorCoreGemvTest : public ::testing::Test {
     return std::memcmp(a.data(), b, a.size() * sizeof(bf16)) == 0;
   }
 
-  // One-hot activation rows at every K position (8 per launch): the tensor-core output has to equal the scalar
-  // kernel's under each of the launch configurations that the reported SM counts select for N = 480 (30 blocks).
+  // One-hot activation rows at every K position (8 per launch): compare each launch configuration to the scalar
+  // kernel. N = 480 covers the single-column-tile variants; N = 512 with one reported SM selects two column tiles.
   void ExpectOneHotMatchesScalarKernel(Problem& p) {
-    ASSERT_EQ(p.n, 480);
     struct Expected {
+      int n;
       int sm_count;
       const char* config;
     };
-    const Expected expected[] = {{16, "KWarps=8 Depth=4 BlocksPerSm=2"},
-                                 {11, "KWarps=8 Depth=2 BlocksPerSm=3"},
-                                 {8, "KWarps=8 Depth=2 BlocksPerSm=4"},
-                                 {5, "KWarps=4 Depth=2 BlocksPerSm=5"},
-                                 {2, "KWarps=4 Depth=2 BlocksPerSm=8"}};
+    const Expected expected[] = {{480, 16, "KWarps=8 Depth=4 BlocksPerSm=2"},
+                                 {480, 11, "KWarps=8 Depth=2 BlocksPerSm=3"},
+                                 {480, 8, "KWarps=8 Depth=2 BlocksPerSm=4"},
+                                 {480, 5, "KWarps=4 Depth=2 BlocksPerSm=7"},
+                                 {480, 2, "KWarps=4 Depth=2 BlocksPerSm=8"},
+                                 {512, 1, "KWarps=4 Depth=2 BlocksPerSm=5"}};
+    ASSERT_TRUE(p.n == 480 || p.n == 512);
     for (int first = 0; first < p.k; first += 8) {
       p.SetOneHotActivations(first);
       const std::vector<bf16> scalar = Run(p, 8, 0, false, prop_.multiProcessorCount);
       for (const Expected& e : expected) {
+        if (p.n != e.n) continue;
         // Capturing stdout is slow, so only the first launch of a configuration reports it.
         std::string log;
         const std::vector<bf16> tc = Run(p, 8, 0, true, e.sm_count, first == 0 ? &log : nullptr);
@@ -286,7 +306,7 @@ class Int8TensorCoreGemvTest : public ::testing::Test {
 // tensor-core kernel round (q - 128) * scale to bf16 once, so their outputs have to be equal as values (a zero result
 // may have either sign); probing every K position checks the weight layout (the K order inside a 64-wide tile, the
 // column pairs and the scale rows) of every launch configuration. N = 480 is 30 blocks, which the reported SM counts
-// 16 / 11 / 8 / 5 / 2 spread over five configurations.
+// 16 / 11 / 8 / 5 / 2 spread over five single-column-tile configurations. N = 512 covers the two-column-tile kernel.
 TEST_F(Int8TensorCoreGemvTest, OneHotActivationsMatchScalarKernel) {
   for (int group_size : GroupSizes()) {
     std::vector<int> ks = {128, 384, 640};
@@ -299,6 +319,8 @@ TEST_F(Int8TensorCoreGemvTest, OneHotActivationsMatchScalarKernel) {
       ASSERT_NO_FATAL_FAILURE(ExpectOneHotMatchesScalarKernel(p));
     }
   }
+  Problem two_col_tiles(8, 512, 640, 32, 1);
+  ASSERT_NO_FATAL_FAILURE(ExpectOneHotMatchesScalarKernel(two_col_tiles));
 }
 
 // The same probe with group scales over most of the bf16 range, so the products round in many different ways.
@@ -358,6 +380,41 @@ TEST_F(Int8TensorCoreGemvTest, ExtremeScalesMatchReferenceWeights) {
             }
           }
         }
+      }
+    }
+  }
+}
+
+TEST_F(Int8TensorCoreGemvTest, PrescalingOverflowMatchesReferenceWeights) {
+  constexpr float kScales[] = {0x1.fep120f, 0x1p121f, 0x1.fep127f, -0x1.fep120f, -0x1p121f, -0x1.fep127f};
+  Problem p(32, 512, 128, 32, 1);
+  p.SetOneHotActivations(16);
+  // Mix scales above and below the pre-scaling limit in the same warp.
+  for (size_t i = 0; i < p.scales.size(); ++i) {
+    p.scales[i] = __float2bfloat16(kScales[(i % p.n) % std::size(kScales)]);
+  }
+  p.d_scales.Upload(p.scales.data());
+
+  for (int code : {128, 129}) {
+    SCOPED_TRACE(testing::Message() << "code=" << code);
+    std::fill(p.weight.begin(), p.weight.end(), static_cast<uint8_t>(code));
+    p.d_weight.Upload(p.weight.data());
+    auto check = [&](const std::vector<bf16>& out) {
+      for (size_t i = 0; i < out.size(); ++i) {
+        const float expected = static_cast<float>(code - 128) * kScales[(i % p.n) % std::size(kScales)];
+        ASSERT_EQ(__bfloat162float(out[i]), expected) << "row=" << i / p.n << " column=" << i % p.n;
+      }
+    };
+    for (int rows : {1, 8, 9, 32}) {
+      SCOPED_TRACE(testing::Message() << "rows=" << rows);
+      if (rows <= 8) {
+        std::string log;
+        const auto out = Run(p, rows, 0, true, /*sm_count=*/1, &log);
+        ASSERT_NE(log.find("tensor_core=1"), std::string::npos) << log;
+        check(out);
+      } else {
+        const auto out = RunShortGemm(p, rows);
+        check(out);
       }
     }
   }
@@ -431,11 +488,35 @@ TEST_F(Int8TensorCoreGemvTest, LaunchConfigurationFollowsGridSize) {
     int n;
     const char* config;
   };
-  // 2 * 132 = 264, 3 * 132 = 396, 4 * 132 = 528, 7 * 132 = 924 and 8 * 132 = 1056 blocks. Past 4 * 132 blocks, an N that
-  // is a multiple of 32 takes the two-column-tile kernel while half the grid fits in one wave of 5 blocks per SM (up to
-  // 1320 blocks) or the grid has at least 32 * 132 = 4224 blocks. Other grids take the 7-block kernel up to 924 blocks
-  // and the 8-block kernel beyond.
-  const Case cases[] = {{2560, kD}, {4224, kD}, {4240, kC}, {6336, kC}, {6352, kC4}, {8448, kC4}, {8464, kB}, {8480, kE}, {13952, kE}, {14768, kB}, {14784, kE}, {14800, kA}, {16480, kE}, {16896, kE}, {16912, kA}, {20480, kE}, {21120, kE}, {21136, kA}, {25344, kA}, {33792, kA}, {67584, kE}};
+  // Single-column-tile cutoffs are 2, 3, 4 and 7 blocks/SM. Beyond that the two-column-tile kernel needs both
+  // N % 32 == 0 and at least 32 * 132 = 4224 blocks; all other launches use the 8-block/SM configuration.
+  const Case cases[] = {
+      {2560, kD}, {4224, kD},  // Up to 2 blocks/SM
+      {4240, kC},
+      {6336, kC},  // Up to 3
+      {6352, kC4},
+      {8448, kC4},  // Up to 4
+      {8464, kB},
+      {8480, kB},
+      {13952, kB},
+      {14768, kB},
+      {14784, kB},  // Up to 7
+      {14800, kA},
+      {14816, kA},
+      {16480, kA},
+      {16896, kA},
+      {16912, kA},  // Beyond 7
+      {20480, kA},
+      {21120, kA},
+      {21136, kA},
+      {25344, kA},
+      {33792, kA},
+      {67552, kA},
+      {67568, kA},
+      {67584, kE},
+      {67600, kA},
+      {67616, kE},  // Around 32
+  };
   for (const Case& c : cases) {
     Problem p(8, c.n, 64, 32, 4);
     std::string log;
