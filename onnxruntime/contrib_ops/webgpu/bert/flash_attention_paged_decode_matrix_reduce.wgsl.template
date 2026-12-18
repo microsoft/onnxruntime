@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-// Combines the splits of FlashAttentionPagedDecodeMatrix in f32, one workgroup per query head and token. The
+// Combines dense and paged matrix decode splits in f32, one workgroup per query head and token. The
 // order depends only on the split index, so the result does not depend on the number of splits.
 
 #param head_size_param
