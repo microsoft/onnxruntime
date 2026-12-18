@@ -1,6 +1,7 @@
 #use loop
 
 #param bit_width
+#param defer_shm_norm
 #param has_attention_bias
 #param has_head_sink
 #param has_local_window
@@ -84,9 +85,15 @@ fn loadq(batch_idx : u32, q_idx_global : u32, head_idx : u32, alpha : q_element_
                q_idx_global * head_size_vec * num_heads +
                head_idx * head_size_vec;
 #endif
+#if unroll_shm_inner
+  loop(head_vec_idx, 0, head_size_vec_param) {
+    q_tile[head_vec_idx] = q[offset + u32(head_vec_idx)] * alpha;
+  }
+#else
   for (var idx : u32 = 0; idx < head_size_vec; idx++) {
     q_tile[idx] = q[idx + offset] * alpha;
   }
+#endif
 }
 
 #if use_shm_path
@@ -151,12 +158,22 @@ fn loadv(v_start : u32, batch_head_idx : u32, local_idx : u32, total_seq : u32) 
 }
 
 var<private> o_tile : array<q_value_t, head_size_vec>;
-fn writeo(batch_idx : u32, o_idx_global : u32, head_idx : u32) {
+fn writeo(batch_idx : u32, o_idx_global : u32, head_idx : u32, inv_denom : q_element_t) {
   let offset = batch_idx * uniforms.new_sequence_length * num_heads * head_size_vec +
                o_idx_global * num_heads * head_size_vec + head_idx * head_size_vec;
+#if unroll_shm_inner
+  loop(head_vec_idx, 0, head_size_vec_param) {
+ #if defer_shm_norm
+    output[offset + u32(head_vec_idx)] = o_tile[head_vec_idx] * inv_denom;
+ #else
+    output[offset + u32(head_vec_idx)] = o_tile[head_vec_idx];
+ #endif
+  }
+#else
   for (var idx : u32 = 0; idx < head_size_vec; idx++) {
     output[offset + idx] = o_tile[idx];
   }
+#endif
 }
 
  #if has_attention_bias
@@ -390,21 +407,89 @@ $MAIN {
     loadv(k_start, batch_head_idx, local_idx, total_sequence_length);
     workgroupBarrier();
 
+#if unroll_shm_inner
+    loop(key_tile_idx, 0, max_k_step_param) {
+      qk_scores[key_tile_idx] = qk_precision(0);
+    }
+    loop(head_vec_idx, 0, head_size_vec_param) {
+      {
+        let qi = vec4<qk_precision>(q_tile[head_vec_idx]);
+        loop(key_tile_idx, 0, max_k_step_param) {
+          qk_scores[key_tile_idx] += dot(qi, vec4<qk_precision>(k_tile[key_tile_idx][head_vec_idx]));
+        }
+      }
+    }
+    var local_max = qk_min_value;
+    loop(key_tile_idx, 0, max_k_step_param) {
+      {
+ #if has_attention_bias
+        let s = qk_scores[key_tile_idx] +
+                loadAttentionBias(batch_idx, q_idx_global, k_start + u32(key_tile_idx), head_idx, total_sequence_length);
+ #else
+        let s = qk_scores[key_tile_idx];
+ #endif
+        let m = select(qk_min_value, s,
+                       is_key_visible(k_start + u32(key_tile_idx), local_window_start, seq_causal_length));
+        qk_scores[key_tile_idx] = m;
+        local_max = max(local_max, m);
+      }
+    }
+    let new_max = max(previous_max, local_max);
+
+    var sum = qk_precision(0);
+    loop(key_tile_idx, 0, max_k_step_param) {
+      {
+        let e = select(qk_precision(0), exp(qk_scores[key_tile_idx] - new_max),
+                       is_key_visible(k_start + u32(key_tile_idx), local_window_start, seq_causal_length));
+        qk_scores[key_tile_idx] = e;
+        sum += e;
+      }
+    }
+
+    let exp_scale = select(exp(previous_max - new_max), qk_precision(0), previous_denom == qk_precision(0));
+    let dleft = previous_denom * exp_scale;
+    let d = dleft + sum;
+    previous_max = new_max;
+    previous_denom = d;
+ #if defer_shm_norm
+    let o_ratio = exp_scale;
+ #else
+    let safe_d = select(d, qk_precision(1), d == 0);
+    let inv_d = qk_precision(1) / safe_d;
+    loop(key_tile_idx, 0, max_k_step_param) {
+      qk_scores[key_tile_idx] = qk_scores[key_tile_idx] * inv_d;
+    }
+    let o_ratio = dleft * inv_d;
+ #endif
+
+    // Accumulate each K-tile from zero before combining with the scaled running output so small
+    // per-key FP16 contributions do not round away against the running accumulator on long contexts.
+    loop(head_vec_idx, 0, head_size_vec_param) {
+      {
+        var acc = q_value_t(0);
+        loop(key_tile_idx, 0, max_k_step_param) {
+          acc = fma(v_tile[key_tile_idx][head_vec_idx], q_value_t(q_element_t(qk_scores[key_tile_idx])), acc);
+        }
+ #if defer_shm_norm
+        o_tile[head_vec_idx] = fma(o_tile[head_vec_idx], q_value_t(o_ratio), acc);
+ #else
+        // Combine the tile sum with the running output in f32 so o_ratio keeps full precision and
+        // backend fast-math cannot reassociate o_tile * o_ratio back into the fp16 K-loop.
+        o_tile[head_vec_idx] = q_value_t(fma(vec4<qk_precision>(o_tile[head_vec_idx]),
+                                             vec4<qk_precision>(o_ratio), vec4<qk_precision>(acc)));
+ #endif
+      }
+    }
+#else
     for (var k = 0u; k < max_k_step; k++) {
       var score = qk_precision(0);
-#if unroll_shm_inner
-      loop(head_vec_idx, 0, head_size_vec_param) {
-        score += dot(vec4<qk_precision>(q_tile[head_vec_idx]), vec4<qk_precision>(k_tile[k][head_vec_idx]));
-      }
-#else
       for (var i = 0u; i < head_size_vec; i++) {
         score += dot(vec4<qk_precision>(q_tile[i]), vec4<qk_precision>(k_tile[k][i]));
       }
-#endif
  #if has_attention_bias
       score += loadAttentionBias(batch_idx, q_idx_global, k_start + k, head_idx, total_sequence_length);
  #endif
-   qk_scores[k] = select(qk_min_value, score,
+      qk_scores[k] = select(qk_min_value, score,
              is_key_visible(k_start + k, local_window_start, seq_causal_length));
     }
 
@@ -426,31 +511,32 @@ $MAIN {
     let dleft = previous_denom * qk_precision(exp(qk_precision(previous_max) - qk_precision(new_max)));
     let d = dleft + sum;
     let safe_d = select(d, qk_precision(1), d == 0);
+    let inv_d = qk_precision(1) / safe_d;
 
     for (var k = 0u; k < max_k_step; k++) {
-      qk_scores[k] = qk_scores[k] / safe_d;
+      qk_scores[k] = qk_scores[k] * inv_d;
     }
     previous_max = new_max;
     previous_denom = d;
-    let o_ratio = q_element_t(dleft / safe_d);
+    let o_ratio = dleft * inv_d;
 
     for (var i : u32 = 0; i < head_size_vec; i++) {
       var acc = q_value_t(0);
-#if unroll_shm_inner
-      loop(key_tile_idx, 0, max_k_step_param) {
-        acc += v_tile[key_tile_idx][i] * q_element_t(qk_scores[key_tile_idx]);
-      }
-#else
       for (var k = 0u; k < max_k_step; k++) {
         acc += v_tile[k][i] * q_element_t(qk_scores[k]);
       }
-#endif
-      o_tile[i] = o_tile[i] * q_element_t(o_ratio) + acc;
+      o_tile[i] = q_value_t(fma(vec4<qk_precision>(o_tile[i]), vec4<qk_precision>(o_ratio), vec4<qk_precision>(acc)));
     }
+#endif
   }
 
   if (valid_q) {
-    writeo(batch_idx, q_idx_global, head_idx);
+#if defer_shm_norm
+    let inv_denom = q_element_t(select(qk_precision(1) / previous_denom, qk_precision(0), previous_denom == qk_precision(0)));
+#else
+    let inv_denom = q_element_t(1);
+#endif
+    writeo(batch_idx, q_idx_global, head_idx, inv_denom);
   }
 
 #else
@@ -589,7 +675,7 @@ $MAIN {
     }
     previous_max = new_max;
     previous_denom = d;
-    let o_ratio = q_element_t(dleft / safe_d);
+    let o_ratio = dleft / safe_d;
     let qk_1_value = q_value_t(qk_1);
     let qk_2_value = q_value_t(qk_2);
     let qk_3_value = q_value_t(qk_3);
@@ -618,7 +704,7 @@ $MAIN {
         sum += subgroupShuffle(val, 13) * qk_4_value[1];
         sum += subgroupShuffle(val, 14) * qk_4_value[2];
         sum += subgroupShuffle(val, 15) * qk_4_value[3];
-        o_tile[i] = o_tile[i] * o_ratio + sum;
+        o_tile[i] = q_value_t(fma(vec4<qk_precision>(o_tile[i]), vec4<qk_precision>(o_ratio), vec4<qk_precision>(sum)));
 
         if (sg_id < max_k_step) {
           val = v_tile[sg_id][half_head_size_vec + i];
@@ -639,7 +725,7 @@ $MAIN {
         sum += subgroupShuffle(val, 13) * qk_4_value[1];
         sum += subgroupShuffle(val, 14) * qk_4_value[2];
         sum += subgroupShuffle(val, 15) * qk_4_value[3];
-        o_tile_r[local_idx][i] = o_tile_r[local_idx][i] * o_ratio + sum;
+        o_tile_r[local_idx][i] = q_value_t(fma(vec4<qk_precision>(o_tile_r[local_idx][i]), vec4<qk_precision>(o_ratio), vec4<qk_precision>(sum)));
       }
     } else {
       for (var i : u32 = 0; i < half_head_size_vec; i++) {
@@ -652,7 +738,7 @@ $MAIN {
         sum += subgroupShuffle(val, 5) * qk_2_value[1];
         sum += subgroupShuffle(val, 6) * qk_2_value[2];
         sum += subgroupShuffle(val, 7) * qk_2_value[3];
-        o_tile[i] = o_tile[i] * o_ratio + sum;
+        o_tile[i] = q_value_t(fma(vec4<qk_precision>(o_tile[i]), vec4<qk_precision>(o_ratio), vec4<qk_precision>(sum)));
 
         val = v_tile[capped_sg_id][half_head_size_vec + i];
         sum = subgroupShuffle(val, 0) * qk_1_value[0];
@@ -663,7 +749,7 @@ $MAIN {
         sum += subgroupShuffle(val, 5) * qk_2_value[1];
         sum += subgroupShuffle(val, 6) * qk_2_value[2];
         sum += subgroupShuffle(val, 7) * qk_2_value[3];
-        o_tile_r[local_idx][i] = o_tile_r[local_idx][i] * o_ratio + sum;
+        o_tile_r[local_idx][i] = q_value_t(fma(vec4<qk_precision>(o_tile_r[local_idx][i]), vec4<qk_precision>(o_ratio), vec4<qk_precision>(sum)));
       }
     }
   }
@@ -695,7 +781,7 @@ $MAIN {
         sum += fetchVTile(13, i, val) * qk_4_value[1];
         sum += fetchVTile(14, i, val) * qk_4_value[2];
         sum += fetchVTile(15, i, val) * qk_4_value[3];
-        o_tile[i] = o_tile[i] * o_ratio + sum;
+        o_tile[i] = q_value_t(fma(vec4<qk_precision>(o_tile[i]), vec4<qk_precision>(o_ratio), vec4<qk_precision>(sum)));
       }
     } else {
       for (var i : u32 = 0; i < head_size_vec; i++) {
@@ -712,7 +798,7 @@ $MAIN {
         sum += fetchVTile(5, i, val) * qk_2_value[1];
         sum += fetchVTile(6, i, val) * qk_2_value[2];
         sum += fetchVTile(7, i, val) * qk_2_value[3];
-        o_tile[i] = o_tile[i] * o_ratio + sum;
+        o_tile[i] = q_value_t(fma(vec4<qk_precision>(o_tile[i]), vec4<qk_precision>(o_ratio), vec4<qk_precision>(sum)));
       }
     }
   }

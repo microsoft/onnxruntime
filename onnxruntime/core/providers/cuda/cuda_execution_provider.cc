@@ -4065,6 +4065,7 @@ CUDAExecutionProvider::GetCapability(const onnxruntime::GraphViewer& graph,
         const auto& profile_m = estimator_config.cuda_fpa_intb_profile_m;
         const auto& m_chunk_size = estimator_config.cuda_matmul_nbits_m_chunk_size;
         const auto& dequant_gemm_min_m = estimator_config.cuda_fpa_intb_dequant_gemm_min_m;
+        const auto& w8a8_prefill = estimator_config.cuda_matmul_nbits_w8a8_prefill;
         const auto& inferred_shapes = resource_accountant->GetMaxShapeInferenceResult();
         const auto& input_defs = node->InputDefs();
         const TensorShape* input_a_shape =
@@ -4084,6 +4085,9 @@ CUDAExecutionProvider::GetCapability(const onnxruntime::GraphViewer& graph,
                 : std::nullopt,
             dequant_gemm_min_m.has_value()
                 ? std::optional<std::string_view>{*dequant_gemm_min_m}
+                : std::nullopt,
+            w8a8_prefill.has_value()
+                ? std::optional<std::string_view>{*w8a8_prefill}
                 : std::nullopt};
         level1_memory_estimate =
             input_a_shape != nullptr

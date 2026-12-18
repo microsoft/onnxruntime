@@ -129,6 +129,7 @@ class FlashAttentionProgram final : public Program<FlashAttentionProgram> {
  private:
   bool has_attention_bias_;
   bool is_qualcomm_;
+  bool is_fp16_;
   int qkv_head_size_;
   int qkv_num_heads_;
   bool is_unidirectional_;
@@ -158,21 +159,36 @@ class FlashAttentionPagedPrefillProgram final : public Program<FlashAttentionPag
                                     int qkv_num_heads,
                                     bool is_unidirectional,
                                     bool q_varlen,
-                                    bool split_k)
+                                    uint32_t threads_per_row,
+                                    bool split_k,
+                                    bool output_f32,
+                                    bool short_v_loop)
       : Program{"FlashAttentionPagedPrefill"},
-        is_fp16_(is_fp16),
         qkv_head_size_(qkv_head_size),
         qkv_num_heads_(qkv_num_heads),
         is_unidirectional_(is_unidirectional),
         q_varlen_(q_varlen),
-        split_k_(split_k) {
+        threads_per_row_(threads_per_row),
+        split_k_(split_k),
+        output_f32_(output_f32),
+        short_v_loop_(short_v_loop) {
     // The shader is shared-memory only (no subgroup intrinsics). max_k_step
     // falls out of the workgroup shm budget: k_tile + v_tile = 2 *
     // element_size * head_size * max_k_step bytes.
+    max_k_step_ = MaxKStep(is_fp16, qkv_head_size);
+  }
+
+  static int MaxKStep(bool is_fp16, int qkv_head_size) {
     const int element_size = is_fp16 ? 2 : 4;
     constexpr int kMinWorkgroupStorageBudgetBytes = 16384;
     const int max_k_from_shm = kMinWorkgroupStorageBudgetBytes / (2 * element_size * qkv_head_size);
-    max_k_step_ = max_k_from_shm >= 32 ? 32 : 16;
+    return max_k_from_shm >= 32 ? 32 : 16;
+  }
+
+  // Workgroup storage in bytes when lanes share Q rows: the K and V tiles and one QK score per lane and key.
+  static uint32_t SharedRowStorage(bool is_fp16, int qkv_head_size, uint32_t lanes) {
+    const uint32_t max_k_step = static_cast<uint32_t>(MaxKStep(is_fp16, qkv_head_size));
+    return max_k_step * (2u * static_cast<uint32_t>(qkv_head_size) * (is_fp16 ? 2u : 4u) + lanes * 4u);
   }
 
   Status GenerateShaderCode(ShaderHelper& sh) const override;
@@ -191,13 +207,15 @@ class FlashAttentionPagedPrefillProgram final : public Program<FlashAttentionPag
                                           {"kv_chunk_size", ProgramUniformVariableDataType::Uint32});
 
  private:
-  bool is_fp16_;
   int qkv_head_size_;
   int qkv_num_heads_;
   bool is_unidirectional_;
   int max_k_step_;
   bool q_varlen_;
+  uint32_t threads_per_row_;
   bool split_k_;
+  bool output_f32_;
+  bool short_v_loop_;
 };
 
 bool FlashAttentionPrefillFitsDeviceLimits(const SubgroupMatrixConfig& config, const wgpu::Limits& limits);

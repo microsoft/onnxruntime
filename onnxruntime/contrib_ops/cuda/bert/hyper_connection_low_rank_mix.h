@@ -28,6 +28,8 @@ class HyperConnectionLowRankMix final : public onnxruntime::cuda::CudaKernel {
   // PrePack the down/up weights as hc8 (INT8 with an FP16 scale per 32 rows). Opt-in: it changes the results slightly.
   bool enable_hc8_{false};
   bool hc8_noncluster_{false};
+  // Prefill path that also quantizes the down activations to INT8 for an INT8 tensor-core hc8 up GEMM. Opt-in.
+  bool enable_hc8_fused_up_{false};
 
   IAllocatorUniquePtr<uint8_t> down_hc8_buf_;
   const int8_t* down_q8_ = nullptr;
