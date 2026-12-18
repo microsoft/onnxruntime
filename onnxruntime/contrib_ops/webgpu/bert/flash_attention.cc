@@ -1248,8 +1248,9 @@ Status FlashAttentionPagedDecodeVxReduceProgram::GenerateShaderCode(ShaderHelper
                              WGSL_TEMPLATE_VARIABLE(output, output));
 }
 
-constexpr uint32_t kPagedDecodeMatrixKeyTile = 64u;
-constexpr uint32_t kPagedDecodeMatrixWorkgroupSize = 256u;
+constexpr uint32_t kDecodeMatrixKeyTile = 64u;
+constexpr uint32_t kDecodeMatrixWorkgroupSize = 256u;
+constexpr uint32_t kDecodeMatrixSubgroupSize = 32u;
 constexpr uint32_t kDecodeMatrixSplitLength = 256u;
 
 Status PrepareDenseDecodeMatrixDispatchProgram::GenerateShaderCode(ShaderHelper& shader) const {
@@ -1291,7 +1292,7 @@ Status FlashAttentionDecodeMatrixProgram::GenerateShaderCode(ShaderHelper& shade
   }
   const auto& out_split_vx = shader.AddOutput("out_split_vx", ShaderUsage::UseValueTypeAlias);
   const auto& metadata = shader.AddOutput("metadata", ShaderUsage::None);
-  return WGSL_TEMPLATE_APPLY(shader, "bert/flash_attention_paged_decode_matrix.wgsl.template",
+  return WGSL_TEMPLATE_APPLY(shader, "bert/flash_attention_decode_matrix.wgsl.template",
                              WGSL_TEMPLATE_PARAMETER(has_local_window, local_window_),
                              WGSL_TEMPLATE_PARAMETER(head_size_param, head_size_),
                              WGSL_TEMPLATE_PARAMETER(indirect_split, indirect_split_),
@@ -1318,7 +1319,7 @@ Status FlashAttentionDecodeMatrixReduceProgram::GenerateShaderCode(ShaderHelper&
     shader.AddInput("split_range", ShaderUsage::None);
   }
   const auto& output = shader.AddOutput("output", ShaderUsage::UseValueTypeAlias);
-  return WGSL_TEMPLATE_APPLY(shader, "bert/flash_attention_paged_decode_matrix_reduce.wgsl.template",
+  return WGSL_TEMPLATE_APPLY(shader, "bert/flash_attention_decode_matrix_reduce.wgsl.template",
                              WGSL_TEMPLATE_PARAMETER(head_size_param, head_size_),
                              WGSL_TEMPLATE_PARAMETER(indirect_split, indirect_split_),
                              WGSL_TEMPLATE_PARAMETER(num_heads_param, num_heads_),
@@ -1419,7 +1420,7 @@ namespace {
 // The split length must not depend on the total length, or a row would round differently in a 1-row call
 // and in a multi-row call. A window covers few keys, so it gets one key tile per split.
 uint32_t PagedDecodeMatrixChunk(int local_window_size) {
-  return local_window_size > 0 ? kPagedDecodeMatrixKeyTile : 256u;
+  return local_window_size > 0 ? kDecodeMatrixKeyTile : kDecodeMatrixSplitLength;
 }
 
 uint32_t PagedDecodeMatrixNumSplits(uint32_t total_length, uint32_t q_tokens, int local_window_size) {
@@ -1456,27 +1457,27 @@ bool CanApplyDecodeMatrixShape(onnxruntime::webgpu::ComputeContext& context, con
   const uint32_t tokens = static_cast<uint32_t>(q_tokens);
   const uint32_t max_tokens = local_window_size > 0 ? 16u : 8u;
   const uint32_t valid_rows = tokens * static_cast<uint32_t>(n_reps);
-  const uint32_t row_groups = kPagedDecodeMatrixWorkgroupSize / static_cast<uint32_t>(head_size / 4);
+  const uint32_t row_groups = kDecodeMatrixWorkgroupSize / static_cast<uint32_t>(head_size / 4);
   const uint32_t rows_per_thread = (valid_rows + row_groups - 1u) / row_groups;
-  if (tokens > max_tokens || rows_per_thread > 12 || alignment % kPagedDecodeMatrixKeyTile != 0) {
+  if (tokens > max_tokens || rows_per_thread > 12 || alignment % kDecodeMatrixKeyTile != 0) {
     return false;
   }
   const auto component = is_fp16 ? wgpu::SubgroupMatrixComponentType::F16 : wgpu::SubgroupMatrixComponentType::F32;
   if (!context.HasFeature(wgpu::FeatureName::Subgroups) ||
       !context.HasWGSLLanguageFeature(wgpu::WGSLLanguageFeatureName::SubgroupId) ||
       !SelectSubgroupMatrixConfig(context, {SubgroupMatrixConfig{component, wgpu::SubgroupMatrixComponentType::F32,
-                                                                 8, 8, 8, 32, false}})) {
+                                                                 8, 8, 8, kDecodeMatrixSubgroupSize, false}})) {
     return false;
   }
   // Scores, row max, sum and scale of the valid rows plus a spare row, and the QK staging tile.
   const auto& limits = context.DeviceLimits();
   const size_t storage =
-      ((static_cast<size_t>(valid_rows) + 1u) * (kPagedDecodeMatrixKeyTile + 3u) +
-       8u * kPagedDecodeMatrixKeyTile) *
+      ((static_cast<size_t>(valid_rows) + 1u) * (kDecodeMatrixKeyTile + 3u) +
+       8u * kDecodeMatrixKeyTile) *
       sizeof(float);
   return limits.maxComputeWorkgroupStorageSize >= storage &&
-         limits.maxComputeInvocationsPerWorkgroup >= kPagedDecodeMatrixWorkgroupSize &&
-         limits.maxComputeWorkgroupSizeX >= kPagedDecodeMatrixWorkgroupSize &&
+         limits.maxComputeInvocationsPerWorkgroup >= kDecodeMatrixWorkgroupSize &&
+         limits.maxComputeWorkgroupSizeX >= kDecodeMatrixWorkgroupSize &&
          Q->SizeInBytes() <= limits.maxStorageBufferBindingSize &&
          key_cache->SizeInBytes() <= limits.maxStorageBufferBindingSize &&
          value_cache->SizeInBytes() <= limits.maxStorageBufferBindingSize;
@@ -1682,7 +1683,7 @@ Status ApplyDecodeMatrix(const Tensor* Q, const Tensor* present_key, const Tenso
   program.AddOutputs({{&out_split_vx, ProgramTensorMetadataDependency::TypeAndRank, 4},
                       {&metadata, ProgramTensorMetadataDependency::Rank, 2}});
   program.SetUseSubgroupId(true)
-      .SetWorkgroupSize(kPagedDecodeMatrixWorkgroupSize)
+      .SetWorkgroupSize(kDecodeMatrixWorkgroupSize)
       .CacheHint(parameters.head_size_, parameters.num_heads_, parameters.n_reps, parameters.sequence_length_,
                  parameters.is_unidirectional_, use_seqlen_k, use_seqlens_q, local_window, paged, indirect)
       .AddUniformVariables({{total_length},
@@ -1694,7 +1695,7 @@ Status ApplyDecodeMatrix(const Tensor* Q, const Tensor* present_key, const Tenso
                             {num_splits},
                             {static_cast<uint32_t>(std::max(0, local_window_size))}});
   if (context.HasFeature(wgpu::FeatureName::SubgroupSizeControl)) {
-    program.SetSubgroupSize(32);
+    program.SetSubgroupSize(kDecodeMatrixSubgroupSize);
   }
   ORT_RETURN_IF_ERROR(context.RunProgram(program));
   // Direct dispatch writes all allocated splits. Indirect dispatch writes only the live splits.
@@ -1705,7 +1706,7 @@ Status ApplyDecodeMatrix(const Tensor* Q, const Tensor* present_key, const Tenso
     reduce.AddInput({&split_range, ProgramTensorMetadataDependency::None});
   }
   reduce.AddOutput({attn_output, ProgramTensorMetadataDependency::TypeAndRank, 4})
-      .SetWorkgroupSize(kPagedDecodeMatrixWorkgroupSize)
+      .SetWorkgroupSize(kDecodeMatrixWorkgroupSize)
       .SetDispatchGroupSize(static_cast<uint32_t>(parameters.num_heads_ * parameters.sequence_length_))
       .CacheHint(parameters.head_size_, parameters.num_heads_, indirect)
       .AddUniformVariables({{num_splits}, {static_cast<uint32_t>(parameters.sequence_length_)}});
