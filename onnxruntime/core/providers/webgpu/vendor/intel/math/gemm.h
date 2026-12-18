@@ -15,7 +15,8 @@ class GemmSubgroupProgram final : public Program<GemmSubgroupProgram> {
  public:
   GemmSubgroupProgram(bool transA, bool transB, float alpha, bool need_handle_bias, bool need_handle_matmul,
                       bool c_is_scalar, bool is_vec4, bool a_vec4, bool b_is_fp16, bool use_f32_accumulation,
-                      bool use_subgroup16_kernel, const gsl::span<int64_t>& elements_per_thread)
+                      bool use_subgroup16_kernel, bool use_separate_accumulators,
+                      const gsl::span<int64_t>& elements_per_thread)
       : Program{"GemmSubgroup"},
         transA_{transA},
         transB_{transB},
@@ -28,6 +29,7 @@ class GemmSubgroupProgram final : public Program<GemmSubgroupProgram> {
         b_is_fp16_(b_is_fp16),
         use_f32_accumulation_(use_f32_accumulation),
         use_subgroup16_kernel_(use_subgroup16_kernel),
+        use_separate_accumulators_(use_separate_accumulators),
         elements_per_thread_(elements_per_thread.begin(), elements_per_thread.end()) {}
 
   Status GenerateShaderCode(ShaderHelper& sh) const override;
@@ -54,10 +56,12 @@ class GemmSubgroupProgram final : public Program<GemmSubgroupProgram> {
   bool b_is_fp16_ = false;
   bool use_f32_accumulation_ = false;
   bool use_subgroup16_kernel_ = false;
+  bool use_separate_accumulators_ = false;
   const InlinedVector<int64_t> elements_per_thread_;
 };
 
-bool CanApplyGemmIntel(ComputeContext& context, int64_t M, int64_t N, int64_t K, bool transA, bool transB);
+bool CanApplyGemmIntel(ComputeContext& context, int64_t M, int64_t N, int64_t K, bool transA, bool transB,
+                       bool packed_can_split_k);
 
 Status ApplyGemmIntel(const Tensor* a,
                       const Tensor* b,

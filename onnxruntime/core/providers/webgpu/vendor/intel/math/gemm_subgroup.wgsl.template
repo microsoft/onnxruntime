@@ -48,6 +48,7 @@
 #param a_vec4
 #param is_vec4
 #param use_f32_accumulation
+#param use_separate_accumulators
 #param has_alpha
 #param has_batch_dims
 #param need_handle_matmul
@@ -103,7 +104,18 @@ $MAIN {
   let localRow = i32(local_id.x / workgroup_cols);
   let globalRowStart = i32(workgroupIdY) * (workgroup_rows * rows_per_invocation) + tileRow;
   let globalColStart = i32(workgroupIdX) * b_columns + tileCol;
+#if use_separate_accumulators
+  var acc_0: vec4<acc_element_t>;
+  var acc_1: vec4<acc_element_t>;
+  var acc_2: vec4<acc_element_t>;
+  var acc_3: vec4<acc_element_t>;
+  var acc_4: vec4<acc_element_t>;
+  var acc_5: vec4<acc_element_t>;
+  var acc_6: vec4<acc_element_t>;
+  var acc_7: vec4<acc_element_t>;
+#else
   var acc: array<vec4<acc_element_t>, rows_per_invocation>;
+#endif
 
 #if need_handle_matmul
   let numTiles = (uniforms.dim_inner - 1) / tile_k + 1;
@@ -240,9 +252,20 @@ $MAIN {
         aCol += 8;
         loop(lane_i, 0, 8) {
           b_cache = load_b_cache(curr, chunk_i * 8 + lane_i, tileCol);
+#if use_separate_accumulators
+          acc_0 += acc_element_t(subgroupBroadcast(a_val[0], lane_i)) * vec4<acc_element_t>(b_cache);
+          acc_1 += acc_element_t(subgroupBroadcast(a_val[1], lane_i)) * vec4<acc_element_t>(b_cache);
+          acc_2 += acc_element_t(subgroupBroadcast(a_val[2], lane_i)) * vec4<acc_element_t>(b_cache);
+          acc_3 += acc_element_t(subgroupBroadcast(a_val[3], lane_i)) * vec4<acc_element_t>(b_cache);
+          acc_4 += acc_element_t(subgroupBroadcast(a_val[4], lane_i)) * vec4<acc_element_t>(b_cache);
+          acc_5 += acc_element_t(subgroupBroadcast(a_val[5], lane_i)) * vec4<acc_element_t>(b_cache);
+          acc_6 += acc_element_t(subgroupBroadcast(a_val[6], lane_i)) * vec4<acc_element_t>(b_cache);
+          acc_7 += acc_element_t(subgroupBroadcast(a_val[7], lane_i)) * vec4<acc_element_t>(b_cache);
+#else
           loop(acc_row_i, 0, rows_per_invocation) {
             acc[acc_row_i] += acc_element_t(subgroupBroadcast(a_val[acc_row_i], lane_i)) * vec4<acc_element_t>(b_cache);
           }
+#endif
         }
       }
     }
@@ -258,9 +281,20 @@ $MAIN {
         aCol += 16;
         loop(lane_i, 0, 16) {
           b_cache = load_b_cache(curr, chunk_i * 16 + lane_i, tileCol);
+#if use_separate_accumulators
+          acc_0 += acc_element_t(subgroupBroadcast(a_val[0], lane_i)) * vec4<acc_element_t>(b_cache);
+          acc_1 += acc_element_t(subgroupBroadcast(a_val[1], lane_i)) * vec4<acc_element_t>(b_cache);
+          acc_2 += acc_element_t(subgroupBroadcast(a_val[2], lane_i)) * vec4<acc_element_t>(b_cache);
+          acc_3 += acc_element_t(subgroupBroadcast(a_val[3], lane_i)) * vec4<acc_element_t>(b_cache);
+          acc_4 += acc_element_t(subgroupBroadcast(a_val[4], lane_i)) * vec4<acc_element_t>(b_cache);
+          acc_5 += acc_element_t(subgroupBroadcast(a_val[5], lane_i)) * vec4<acc_element_t>(b_cache);
+          acc_6 += acc_element_t(subgroupBroadcast(a_val[6], lane_i)) * vec4<acc_element_t>(b_cache);
+          acc_7 += acc_element_t(subgroupBroadcast(a_val[7], lane_i)) * vec4<acc_element_t>(b_cache);
+#else
           loop(acc_row_i, 0, rows_per_invocation) {
             acc[acc_row_i] += acc_element_t(subgroupBroadcast(a_val[acc_row_i], lane_i)) * vec4<acc_element_t>(b_cache);
           }
+#endif
         }
       }
     }
@@ -276,9 +310,20 @@ $MAIN {
         aCol += 32;
         loop(lane_i, 0, 32) {
           b_cache = load_b_cache(curr, chunk_i * 32 + lane_i, tileCol);
+#if use_separate_accumulators
+          acc_0 += acc_element_t(subgroupBroadcast(a_val[0], lane_i)) * vec4<acc_element_t>(b_cache);
+          acc_1 += acc_element_t(subgroupBroadcast(a_val[1], lane_i)) * vec4<acc_element_t>(b_cache);
+          acc_2 += acc_element_t(subgroupBroadcast(a_val[2], lane_i)) * vec4<acc_element_t>(b_cache);
+          acc_3 += acc_element_t(subgroupBroadcast(a_val[3], lane_i)) * vec4<acc_element_t>(b_cache);
+          acc_4 += acc_element_t(subgroupBroadcast(a_val[4], lane_i)) * vec4<acc_element_t>(b_cache);
+          acc_5 += acc_element_t(subgroupBroadcast(a_val[5], lane_i)) * vec4<acc_element_t>(b_cache);
+          acc_6 += acc_element_t(subgroupBroadcast(a_val[6], lane_i)) * vec4<acc_element_t>(b_cache);
+          acc_7 += acc_element_t(subgroupBroadcast(a_val[7], lane_i)) * vec4<acc_element_t>(b_cache);
+#else
           loop(acc_row_i, 0, rows_per_invocation) {
             acc[acc_row_i] += acc_element_t(subgroupBroadcast(a_val[acc_row_i], lane_i)) * vec4<acc_element_t>(b_cache);
           }
+#endif
         }
       }
     }
@@ -302,12 +347,49 @@ $MAIN {
   }
 
 #if has_alpha
+#if use_separate_accumulators
+  acc_0 *= acc_element_t(uniforms.alpha);
+  acc_1 *= acc_element_t(uniforms.alpha);
+  acc_2 *= acc_element_t(uniforms.alpha);
+  acc_3 *= acc_element_t(uniforms.alpha);
+  acc_4 *= acc_element_t(uniforms.alpha);
+  acc_5 *= acc_element_t(uniforms.alpha);
+  acc_6 *= acc_element_t(uniforms.alpha);
+  acc_7 *= acc_element_t(uniforms.alpha);
+#else
   loop(alpha_row_i, 0, rows_per_invocation) {
     acc[alpha_row_i] *= acc_element_t(uniforms.alpha);
   }
 #endif
 #endif
+#endif
 
+#if use_separate_accumulators
+  loop(out_col_i, 0, 4) {
+    mm_write(batch, globalRowStart, globalColStart + out_col_i * workgroup_cols, output_value_t(acc_0[out_col_i]));
+  }
+  loop(out_col_i, 0, 4) {
+    mm_write(batch, globalRowStart + 1, globalColStart + out_col_i * workgroup_cols, output_value_t(acc_1[out_col_i]));
+  }
+  loop(out_col_i, 0, 4) {
+    mm_write(batch, globalRowStart + 2, globalColStart + out_col_i * workgroup_cols, output_value_t(acc_2[out_col_i]));
+  }
+  loop(out_col_i, 0, 4) {
+    mm_write(batch, globalRowStart + 3, globalColStart + out_col_i * workgroup_cols, output_value_t(acc_3[out_col_i]));
+  }
+  loop(out_col_i, 0, 4) {
+    mm_write(batch, globalRowStart + 4, globalColStart + out_col_i * workgroup_cols, output_value_t(acc_4[out_col_i]));
+  }
+  loop(out_col_i, 0, 4) {
+    mm_write(batch, globalRowStart + 5, globalColStart + out_col_i * workgroup_cols, output_value_t(acc_5[out_col_i]));
+  }
+  loop(out_col_i, 0, 4) {
+    mm_write(batch, globalRowStart + 6, globalColStart + out_col_i * workgroup_cols, output_value_t(acc_6[out_col_i]));
+  }
+  loop(out_col_i, 0, 4) {
+    mm_write(batch, globalRowStart + 7, globalColStart + out_col_i * workgroup_cols, output_value_t(acc_7[out_col_i]));
+  }
+#else
   loop(out_row_i, 0, rows_per_invocation) {
 #if is_vec4
     mm_write(batch, globalRowStart + out_row_i, globalColStart, output_value_t(acc[out_row_i]));
@@ -318,4 +400,5 @@ $MAIN {
     }
 #endif
   }
+#endif
 }
