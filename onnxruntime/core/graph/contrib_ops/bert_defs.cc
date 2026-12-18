@@ -783,7 +783,7 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         .Output(3, "validation_status",
                 "Optional CUDA-only int32 status: 0 when valid, otherwise a validation code (1-8: selection, "
                 "sequence-length or rotary-position errors; 9: inconsistent committed_length cursor; "
-                "10: invalid INT8 cache scale).",
+                "10: invalid INT8 cache scale; 11: rejected SealKV CPTC row length, whose output is NaN).",
                 "M", OpSchema::Optional)
         .Output(4, "present_key_side",
                 "Updated key-cache side plane for dynamic per-token formats (k_cache_format k8v4 / nvfp4_g16), with "

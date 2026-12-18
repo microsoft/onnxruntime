@@ -39,6 +39,7 @@ except that a cursor error (9) is replaced by any selection/sequence/position/sc
 | 8 | `kDynamicSparseAttentionInvalidPosition` | Rotary position outside the rotary cache. |
 | 9 | `kDynamicSparseAttentionInvalidCommittedLength` | `committed_length` disagrees with `seqlens_k`, `sequence_length` or `cache_capacity`. |
 | 10 | `kDynamicSparseAttentionInvalidCacheScale` | INT8 scale is not positive and finite. |
+| 11 | `kDynamicSparseAttentionInvalidCptcLength` | A SealKV CPTC row neither starts at position zero nor continues its initialized window (unchanged bindings, no gap, no rollback into sealed rows). |
 
 With strict validation enabled every non-zero code, including 9, fails the kernel with an
 `INVALID_ARGUMENT` status even when `validation_status` is not connected. Without strict validation
@@ -357,7 +358,10 @@ and [kv_cache_codecs.cuh](../../../onnxruntime/contrib_ops/cuda/bert/kv_cache_co
    chunk before sealing it, so a shared block mean cannot expose future tokens. For now, the private window requires
    eager execution, both present-cache outputs, and in-place K/V and side-plane bindings. Start all rows at position
    zero when rebinding or resizing the cache; do not interleave logical caches or reorder live rows in place.
-   A rollback into sealed rows is rejected before updating the cache.
+   Row lifecycle checks run on the device (`DsaCptcPreflightKernel`) against a per-row committed length and
+   `sealed_end`, so a step never synchronizes with the host. A rejected row (for example a rollback into sealed rows)
+   leaves its cache and window unchanged, gets NaN output, and reports code 11 through `validation_status`; strict
+   validation turns it into an `INVALID_ARGUMENT` status before any row is updated.
 3. **Block-Mean Subtraction (BMS) + `L=10` Circular Viterbi Sealing:** Each 16-token block stores 16 FP16 residual scales
    (`32 B`), a shared per-channel INT4 offset-binary mean (`128 B` at `D = 256`), and an FP16 mean scale + flag (`4 B`),
    padded to `192 B` (`12 B/row`) so `cache_capacity % 4 == 0` keeps every block 16-byte aligned. Residuals are encoded

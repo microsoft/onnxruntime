@@ -2008,7 +2008,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>present_value</tt> (optional) : TCacheV</dt>
 <dd>Updated main value cache in BNSH layout.</dd>
 <dt><tt>validation_status</tt> (optional) : M</dt>
-<dd>Optional CUDA-only int32 status: 0 when valid, otherwise a validation code (1-8: selection, sequence-length or rotary-position errors; 9: inconsistent committed_length cursor; 10: invalid INT8 cache scale).</dd>
+<dd>Optional CUDA-only int32 status: 0 when valid, otherwise a validation code (1-8: selection, sequence-length or rotary-position errors; 9: inconsistent committed_length cursor; 10: invalid INT8 cache scale; 11: rejected SealKV CPTC row length, whose output is NaN).</dd>
 <dt><tt>present_key_side</tt> (optional) : SK</dt>
 <dd>Updated key-cache side plane for dynamic per-token formats (k_cache_format k8v4 / nvfp4_g16), with the shape and type of key_scale. May alias key_scale; otherwise key_scale is copied into it before the new tokens' scales are written. Requires key_scale.</dd>
 <dt><tt>present_value_side</tt> (optional) : SV</dt>

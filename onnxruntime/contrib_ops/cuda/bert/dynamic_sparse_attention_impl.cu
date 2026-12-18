@@ -2425,7 +2425,10 @@ Status ValidateDynamicSparseAttentionOnDevice(
   if (!copy_result_to_host) {
     return Status::OK();
   }
+  return ReadDynamicSparseAttentionValidationStatus(stream, error_flag);
+}
 
+Status ReadDynamicSparseAttentionValidationStatus(cudaStream_t stream, const int32_t* error_flag) {
   int32_t host_error = kDynamicSparseAttentionValidationOk;
   CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(
       &host_error, error_flag, sizeof(host_error), cudaMemcpyDeviceToHost, stream));
@@ -2465,6 +2468,11 @@ Status ValidateDynamicSparseAttentionOnDevice(
       break;
     case kDynamicSparseAttentionInvalidCacheScale:
       message = "INT8 cache scales must be positive and finite";
+      break;
+    case kDynamicSparseAttentionInvalidCptcLength:
+      message =
+          "SealKV CPTC requires a row to start at position zero or continue an initialized cache with unchanged "
+          "bindings, and cannot roll back into sealed rows";
       break;
     default:
       break;
@@ -3081,6 +3089,114 @@ DsaKvHotCacheCounters ReadDsaKvHotCacheCounters(const DsaKvHotCacheMap& map) {
   out.overflow = (host_ctl[3] != 0);
   return out;
 }
+
+namespace {
+
+__device__ __forceinline__ bool DsaCptcRowAccepted(const DsaCptcDenseCache& dense, const int32_t* seqlens_k,
+                                                   int batch, int sequence_length, int capacity) {
+  const int64_t total = static_cast<int64_t>(seqlens_k[batch]) + 1;
+  const int64_t start = total - sequence_length;
+  if (start < 0 || total > capacity) return false;
+  if (start == 0) return true;
+  const int committed = dense.committed_length[batch];
+  if (committed < 0 || start > committed) return false;
+  const int sealed = dense.sealed_end[batch];
+  return sealed == kDsaCptcSinkTokens || start >= sealed;
+}
+
+// Grid: (batch, kv_num_heads). Runs before any CPTC kernel of the step reads or writes the window.
+__global__ void DsaCptcPreflightKernel(DsaCptcDenseCache dense, const int32_t* __restrict__ seqlens_k,
+                                       int32_t* __restrict__ effective_seqlens_k, int32_t* error_flag,
+                                       int batch_size, int sequence_length, int kv_num_heads, int head_size,
+                                       int capacity, bool require_all_rows_valid) {
+  const int batch = static_cast<int>(blockIdx.x);
+  const int kv_head = static_cast<int>(blockIdx.y);
+  bool accepted = DsaCptcRowAccepted(dense, seqlens_k, batch, sequence_length, capacity);
+  if (accepted && require_all_rows_valid) {
+    for (int b = 0; b < batch_size && accepted; ++b) {
+      accepted = DsaCptcRowAccepted(dense, seqlens_k, b, sequence_length, capacity);
+    }
+  }
+  if (kv_head == 0 && threadIdx.x == 0) {
+    effective_seqlens_k[batch] = accepted ? seqlens_k[batch] : -1;
+    if (!accepted && error_flag != nullptr) {
+      atomicCAS(error_flag, kDynamicSparseAttentionValidationOk, kDynamicSparseAttentionInvalidCptcLength);
+    }
+  }
+  if (!accepted || seqlens_k[batch] + 1 != sequence_length) return;
+
+  // head_size is a multiple of 32, so every per-head plane is a whole number of 16-byte vectors.
+  const int64_t bh = static_cast<int64_t>(batch) * kv_num_heads + kv_head;
+  const int64_t sink_vectors = static_cast<int64_t>(kDsaCptcSinkTokens) * head_size / 8;
+  const int64_t ring_vectors = static_cast<int64_t>(kDsaCptcRingTokens) * head_size / 8;
+  const uint4 zero = make_uint4(0, 0, 0, 0);
+  uint4* sink_key = reinterpret_cast<uint4*>(dense.sink_key) + bh * sink_vectors;
+  uint4* sink_value = reinterpret_cast<uint4*>(dense.sink_value) + bh * sink_vectors;
+  uint4* ring_key = reinterpret_cast<uint4*>(dense.ring_key) + bh * ring_vectors;
+  uint4* ring_value = reinterpret_cast<uint4*>(dense.ring_value) + bh * ring_vectors;
+  for (int64_t i = threadIdx.x; i < sink_vectors; i += blockDim.x) {
+    sink_key[i] = zero;
+    sink_value[i] = zero;
+  }
+  for (int64_t i = threadIdx.x; i < ring_vectors; i += blockDim.x) {
+    ring_key[i] = zero;
+    ring_value[i] = zero;
+  }
+}
+
+// Grid: (x, batch). Runs after every CPTC kernel of the step.
+template <typename T>
+__global__ void DsaCptcCommitKernel(DsaCptcDenseCache dense, const int32_t* __restrict__ effective_seqlens_k,
+                                    T* __restrict__ output, int64_t output_elements_per_batch) {
+  const int batch = static_cast<int>(blockIdx.y);
+  const int32_t length = effective_seqlens_k[batch];
+  if (length >= 0) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) dense.committed_length[batch] = length + 1;
+    return;
+  }
+  const T nan_value = dsa_dynamic_kv::StoreFromFloat<T>(__int_as_float(0x7fc00000));
+  T* row_output = output + static_cast<int64_t>(batch) * output_elements_per_batch;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < output_elements_per_batch;
+       i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    row_output[i] = nan_value;
+  }
+}
+
+}  // namespace
+
+Status LaunchDsaCptcPreflight(cudaStream_t stream, const DsaCptcDenseCache& dense, const int32_t* seqlens_k,
+                              int32_t* effective_seqlens_k, int32_t* error_flag, int batch_size,
+                              int sequence_length, int kv_num_heads, int head_size, int capacity,
+                              bool require_all_rows_valid) {
+  ORT_RETURN_IF_NOT(dense.committed_length != nullptr && dense.sealed_end != nullptr && head_size % 8 == 0,
+                    "DynamicSparseAttention: SealKV CPTC preflight requires an initialized window.");
+  if (batch_size <= 0) return Status::OK();
+  const dim3 grid(static_cast<unsigned int>(batch_size), static_cast<unsigned int>(kv_num_heads));
+  DsaCptcPreflightKernel<<<grid, 256, 0, stream>>>(dense, seqlens_k, effective_seqlens_k, error_flag, batch_size,
+                                                   sequence_length, kv_num_heads, head_size, capacity,
+                                                   require_all_rows_valid);
+  return CUDA_CALL(cudaGetLastError());
+}
+
+template <typename T>
+Status LaunchDsaCptcCommit(cudaStream_t stream, const DsaCptcDenseCache& dense, const int32_t* effective_seqlens_k,
+                           T* output, int batch_size, int64_t output_elements_per_batch) {
+  if (batch_size <= 0) return Status::OK();
+  constexpr int kThreads = 256;
+  const int64_t blocks = std::min<int64_t>(
+      std::max<int64_t>((output_elements_per_batch + kThreads - 1) / kThreads, 1), 1024);
+  const dim3 grid(static_cast<unsigned int>(blocks), static_cast<unsigned int>(batch_size));
+  DsaCptcCommitKernel<T><<<grid, kThreads, 0, stream>>>(dense, effective_seqlens_k, output,
+                                                        output_elements_per_batch);
+  return CUDA_CALL(cudaGetLastError());
+}
+
+template Status LaunchDsaCptcCommit<float>(cudaStream_t, const DsaCptcDenseCache&, const int32_t*, float*, int,
+                                           int64_t);
+template Status LaunchDsaCptcCommit<half>(cudaStream_t, const DsaCptcDenseCache&, const int32_t*, half*, int,
+                                          int64_t);
+template Status LaunchDsaCptcCommit<__nv_bfloat16>(cudaStream_t, const DsaCptcDenseCache&, const int32_t*,
+                                                   __nv_bfloat16*, int, int64_t);
 
 template <typename T>
 Status LaunchDynamicSparseAttention(

@@ -2247,6 +2247,8 @@ void* UploadToDevice(const std::vector<T>& v) {
   void* d = nullptr;
   ORT_ENFORCE(cudaMalloc(&d, std::max<size_t>(v.size(), 1) * sizeof(T)) == cudaSuccess);
   if (!v.empty()) ORT_ENFORCE(cudaMemcpy(d, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice) == cudaSuccess);
+  // A pageable cudaMemcpy may return before its DMA lands, and the EP's non-blocking stream does not wait for it.
+  ORT_ENFORCE(cudaDeviceSynchronize() == cudaSuccess);
   return d;
 }
 
@@ -3586,9 +3588,26 @@ TEST(DynamicSparseAttentionKvFormatCudaTest, SealKvCptcK4v4K4v2AndK2v2PrefillDec
     ORT_RETURN_IF_ERROR(run_step(kDecSeq, kPreSeq + kDecSeq, q_dec, k_dec, v_dec, dec_out));
     ORT_RETURN_IF_ERROR(run_step(kDecSeq, kPreSeq + 2 * kDecSeq, q_dec, k_dec, v_dec, dec_out));
     std::vector<BFloat16> rejected;
-    const auto rollback = run_step(kDecSeq, 208, q_dec, k_dec, v_dec, rejected);
-    ORT_RETURN_IF_NOT(!rollback.IsOK() && rollback.ErrorMessage().find("cannot roll back into sealed rows") != std::string::npos,
-                      "SealKV CPTC must reject rollback into sealed rows");
+    const size_t cache_bytes[4] = {slots * static_cast<size_t>(k_bytes_row), slots * static_cast<size_t>(v_bytes_row),
+                                   slots * 12, slots * 12};
+    void* const cache_ptrs[4] = {pk_d, pv_d, ks_d, vs_d};
+    std::vector<uint8_t> cache_before[4];
+    for (int i = 0; i < 4; ++i) cache_before[i] = DownloadFromDevice<uint8_t>(cache_ptrs[i], cache_bytes[i]);
+    // A rollback into sealed rows is rejected on the device: the output is NaN and the cache is left unchanged.
+    ORT_RETURN_IF_ERROR(run_step(kDecSeq, 208, q_dec, k_dec, v_dec, rejected));
+    for (BFloat16 value : rejected) {
+      ORT_RETURN_IF_NOT(std::isnan(value.ToFloat()), "SealKV CPTC must poison the output of a rejected rollback");
+    }
+    for (int i = 0; i < 4; ++i) {
+      ORT_RETURN_IF_NOT(DownloadFromDevice<uint8_t>(cache_ptrs[i], cache_bytes[i]) == cache_before[i],
+                        "SealKV CPTC rejected rollback modified the cache");
+    }
+    // The window and cursor are intact, so replaying the last accepted decode step reproduces its output.
+    std::vector<BFloat16> replayed;
+    ORT_RETURN_IF_ERROR(run_step(kDecSeq, kPreSeq + 2 * kDecSeq, q_dec, k_dec, v_dec, replayed));
+    for (size_t i = 0; i < dec_out.size(); ++i) {
+      ORT_RETURN_IF_NOT(dec_out[i].val == replayed[i].val, "SealKV CPTC rejected rollback changed the window");
+    }
     // Re-running from write_pos=0 must cleanly reset sealed_end and reproduce identical prefill output.
     ORT_RETURN_IF_ERROR(run_step(kPreSeq, kPreSeq, q_pre, k_pre, v_pre, pre_out));
     for (size_t i = 0; i < pre_first.size(); ++i) {
@@ -3955,6 +3974,7 @@ TEST_P(PagedAttentionCptcTest, PresetsMatchReference) {
       ORT_RETURN_IF_ERROR(io->BindOutput("present.0.value", pv));
       ORT_RETURN_IF_ERROR(io->BindOutput("present.0.key_side", ks));
       ORT_RETURN_IF_ERROR(io->BindOutput("present.0.value_side", vs));
+      ORT_RETURN_IF_NOT(cudaDeviceSynchronize() == cudaSuccess, "cudaDeviceSynchronize failed");
       ORT_RETURN_IF_ERROR(runner.Run(*io));
       ORT_RETURN_IF_NOT(cudaDeviceSynchronize() == cudaSuccess, "cudaDeviceSynchronize failed");
       out_vec = DownloadFromDevice<BFloat16>(out_d, q.size());
@@ -4370,6 +4390,7 @@ TEST(KvCacheLayoutTransformerCudaTest, PagedSealKvCptcFp16RotationAndConstantRes
         ORT_RETURN_IF_NOT(ep->IsGraphCaptured(1), "SealKV budget-zero CUDA graph was not captured");
         ORT_RETURN_IF_NOT(cudaMemcpy(past_d, replay_past, sizeof(*replay_past), cudaMemcpyHostToDevice) == cudaSuccess,
                           "Failed to update device past length before replay");
+        ORT_RETURN_IF_NOT(cudaDeviceSynchronize() == cudaSuccess, "cudaDeviceSynchronize failed");
       }
       ORT_RETURN_IF_ERROR(sess.Run(run_options, *io));
       ORT_RETURN_IF_NOT(cudaDeviceSynchronize() == cudaSuccess, "cudaDeviceSynchronize failed");
