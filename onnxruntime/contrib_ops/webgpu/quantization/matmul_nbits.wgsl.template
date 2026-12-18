@@ -94,6 +94,12 @@ $MAIN {
   let zero = mm_read_zero(actual_weight_idx, 0, 0, uniforms.N, uniforms.zero_blocks_per_col);
 #endif
 
+  // Each thread owns the inter_results cells (local_row_offset + idy, idx) for
+  // a fixed local_row_offset / sub_tile_count lane, so the per-K-tile partial
+  // sums accumulate in registers and are written to shared memory once after
+  // the K loop instead of read-modify-writing shared memory on every tile.
+  var acc: array<acc_element_t, tile_size / sub_tile_count>;
+
   for (var kidx = 0u; kidx < uniforms.K; kidx += tile_size_k)
   {
     for (var id = local_idx; id < a_length_per_tile; id += workgroup_size_x)
@@ -243,11 +249,16 @@ $MAIN {
         // `sum` is already acc_element_t: the dot products above are widened at the
         // operands, so nothing here is a temporary that Dawn/D3D12 could re-demote to
         // f16 when 'enable f16;' is active.
-        inter_results[local_row_offset + idy][idx] += sum;
+        acc[local_row_offset / sub_tile_count] += sum;
       }
     }
     workgroupBarrier();
   }
+
+  for (var r = 0u; r < tile_size / sub_tile_count; r++) {
+    inter_results[r * sub_tile_count + idy][idx] = acc[r];
+  }
+  workgroupBarrier();
 
   if (batch >= uniforms.batch_count) {
     return;

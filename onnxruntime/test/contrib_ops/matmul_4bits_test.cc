@@ -5,7 +5,6 @@
 
 #include <optional>
 #include <sstream>
-#include <utility>
 
 #include "gtest/gtest.h"
 #include "gmock/gmock.h"
@@ -1272,17 +1271,12 @@ TEST(MatMulNBits, Float32_Large) {
 // f32 every partial sum is exact and Y is exactly 0; with f16 the midpoint saturates to +Inf and no
 // later subtraction recovers it, so Y comes back Inf or NaN even though the correct answer is 0.
 //
-// (M, block_size) selects the dispatch, and every accumulator path the option reaches from a
-// MatMulNBits node keeps a case below:
-//   M = 1, block_size 32 -> MatMulNBitsGEMV. Its accumulator is f32 by construction, so the case
-//             passes trivially; it stays as GEMV numeric coverage, not as a saturation probe.
-//   M = 1, block_size 64 -> matmul_nbits.wgsl.template. This is the generic kernel's saturation
-//             probe: block_size 64 keeps the GEMV gate (block 32 only) out of the way. K is split
-//             over tile_size_k_vec lanes and carried in inter_results, so a lane walks
-//             K/tile_size_k_vec = 256 elements and peaks at 128 * 8 * 112 = 114688. The block-local
-//             `sum` follows the same accumulator type, but it spans at most 32 products and peaks
-//             at 32 * 896 = 28672, inside the f16 range in either mode, so what this case actually
-//             isolates is the cross-K accumulator.
+// M selects the dispatch, and the two that the option reaches from a MatMulNBits node are both covered:
+//   M = 1  -> matmul_nbits.wgsl.template. K is split over tile_size_k_vec lanes and carried in
+//             inter_results, so a lane walks K/tile_size_k_vec = 256 elements and peaks at
+//             128 * 8 * 112 = 114688. The block-local `sum` follows the same accumulator type, but
+//             it spans at most 32 products and peaks at 32 * 896 = 28672, inside the f16 range in
+//             either mode, so what this case actually isolates is the cross-K accumulator.
 //   M = 8  -> matmul_nbits_wide_tile.wgsl.template. No cross-lane split of K here: results[m] carries
 //             the whole prefix and peaks at 4096 * 8 * 112 = 3670016, which is still exact in f32
 //             (under 2^24) and far outside f16.
@@ -1297,6 +1291,9 @@ TEST(MatMulNBits, Float32_Large) {
 TEST(MatMulNBits, Float16_LargeK_AccumulatorOverflow) {
   constexpr int64_t N = 8;
   constexpr int64_t K = 8192;
+  constexpr int64_t block_size = 32;
+  constexpr int64_t k_blocks = K / block_size;
+  constexpr int64_t blob_size = block_size / 2;  // 4 bits per element
   constexpr float scale = 16.0f;
   constexpr float a_value = 8.0f;
 
@@ -1311,30 +1308,26 @@ TEST(MatMulNBits, Float16_LargeK_AccumulatorOverflow) {
     GTEST_SKIP() << "WebGPU EP unavailable in this build.";
   }
 
-  for (const auto [M, block_size] :
-       {std::pair<int64_t, int64_t>{1, 32}, {8, 32}, {1, 64}}) {
-    SCOPED_TRACE("M:" + std::to_string(M) + " block_size:" + std::to_string(block_size));
+  // Quantized B, laid out as {N, k_blocks, blob_size}. Every nibble in a block is 15 (dequantizes to
+  // +112) for the first half of K and 1 (dequantizes to -112) for the second half.
+  std::vector<uint8_t> input1_vals(static_cast<size_t>(N * k_blocks * blob_size));
+  std::vector<float> scales(static_cast<size_t>(N * k_blocks), scale);
+  for (int64_t n = 0; n < N; ++n) {
+    for (int64_t kb = 0; kb < k_blocks; ++kb) {
+      const uint8_t packed = (kb * block_size < K / 2) ? 0xFF : 0x11;
+      auto* blob = input1_vals.data() + (n * k_blocks + kb) * blob_size;
+      for (int64_t i = 0; i < blob_size; ++i) {
+        blob[i] = packed;
+      }
+    }
+  }
 
-    const int64_t k_blocks = K / block_size;
-    const int64_t blob_size = block_size / 2;  // 4 bits per element
+  for (const int64_t M : {int64_t{1}, int64_t{8}}) {
+    SCOPED_TRACE("M:" + std::to_string(M));
 
     std::vector<float> input0_vals(static_cast<size_t>(M * K), a_value);
     // Exact result: the two halves of K cancel to zero for every output column.
     std::vector<float> expected_vals(static_cast<size_t>(M * N), 0.0f);
-
-    // Quantized B, laid out as {N, k_blocks, blob_size}. Every nibble in a block is 15 (dequantizes
-    // to +112) for the first half of K and 1 (dequantizes to -112) for the second half.
-    std::vector<uint8_t> input1_vals(static_cast<size_t>(N * k_blocks * blob_size));
-    std::vector<float> scales(static_cast<size_t>(N * k_blocks), scale);
-    for (int64_t n = 0; n < N; ++n) {
-      for (int64_t kb = 0; kb < k_blocks; ++kb) {
-        const uint8_t packed = (kb * block_size < K / 2) ? 0xFF : 0x11;
-        auto* blob = input1_vals.data() + (n * k_blocks + kb) * blob_size;
-        for (int64_t i = 0; i < blob_size; ++i) {
-          blob[i] = packed;
-        }
-      }
-    }
 
     OpTester test("MatMulNBits", 1, kMSDomain);
     test.AddAttribute<int64_t>("K", K);
@@ -1375,13 +1368,12 @@ TEST(MatMulNBits, Float16_LargeK_AccumulatorOverflow) {
 // not written one.
 //
 // The shapes below pick the dispatch:
-//   M = 1, block_size 64    -> matmul_nbits.wgsl.template (block 64 keeps the GEMV gate out)
+//   M = 1                   -> matmul_nbits.wgsl.template
 //   M = 8,  block_size 32   -> matmul_nbits_wide_tile.wgsl.template
 //   accuracy_level 4, M = 8 -> dp4a_matmul.wgsl.template (where the adapter supports it)
 // CanApplyDP4AMatrixMatMulNBits also needs subgroups, a non-Apple vendor and M >= 4
-// (kMinMForTileOptimization) for an fp16 output, so the M = 2 case below reaches
-// dp4a_matmul on an fp32-output or Qualcomm adapter (block_size 64 rules out both
-// the k_parallel variant and the GEMV gate); elsewhere it lands on the generic
+// (kMinMForTileOptimization) for an fp16 output, so the M = 2 case below only reaches
+// dp4a_matmul_k_parallel on an fp32-output or Qualcomm adapter; elsewhere it lands on the generic
 // kernel and is one more shape for it rather than dp4a coverage.
 // With the option on and an adapter that has subgroup matrices, the subgroup-matrix path declines
 // itself (its cooperative-matrix result type is f16 and cannot honour the request) and the dispatch
@@ -1400,12 +1392,12 @@ TEST(MatMulNBits, Float16_AccumulatorPrecisionOption_AllPaths) {
     bool has_bias;
   };
   constexpr Case cases[] = {
-      {1, 128, 1024, 64, 0, false},  // generic, decode shape (block 64: the GEMV gate takes block 32)
-      {1, 128, 1024, 64, 0, true},   // generic, with bias
+      {1, 128, 1024, 32, 0, false},  // generic, decode shape
+      {1, 128, 1024, 32, 0, true},   // generic, with bias
       {8, 128, 1024, 32, 0, false},  // wide tile, prefill shape
       {8, 128, 1024, 32, 0, true},   // wide tile, with bias
       {8, 128, 4096, 32, 4, false},  // dp4a where available, otherwise wide tile
-      {2, 128, 4096, 64, 4, false},  // dp4a small-M on fp32-output/Qualcomm, generic otherwise (block 64 keeps the GEMV gate out)
+      {2, 128, 4096, 32, 4, false},  // dp4a small-M only on fp32-output/Qualcomm, generic otherwise
   };
 
   for (const auto& c : cases) {

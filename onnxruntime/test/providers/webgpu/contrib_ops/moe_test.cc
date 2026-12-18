@@ -843,12 +843,12 @@ TEST(MoETest, QMoETest_WebGPU_WideTileExpertZeroPointsAndFC3) {
   RunWebGpuOnly(tester, std::move(webgpu_ep));
 }
 
-// QMoE with block_size 32 and two rows routes each top-1 expert through the
-// MatMulNBits GEMV kernel (flattened rows <= 3, weight_index = expert id).
-// Every expert gets distinct weights, scales, zero points and bias, and the
-// expected values separate cleanly so that mixing up any per-expert offset
-// changes the output instead of cancelling out.
-TEST(MoETest, QMoETest_WebGPU_Int4Block32ExpertOffsetsRouteThroughGEMV) {
+// QMoE with block_size 32 and two rows dispatches each top-1 expert through
+// the generic MatMulNBits program with a nonzero weight_index (the expert
+// id). Every expert gets distinct weights, scales, zero points and bias, and
+// the expected values separate cleanly so that mixing up any per-expert
+// offset changes the output instead of cancelling out.
+TEST(MoETest, QMoETest_WebGPU_Int4Block32SmallMExpertOffsets) {
   GET_WEBGPU_EP_OR_SKIP(webgpu_ep);
 
   constexpr int num_rows = 2;
@@ -865,16 +865,20 @@ TEST(MoETest, QMoETest_WebGPU_Int4Block32ExpertOffsetsRouteThroughGEMV) {
 
   // Expert 0: weight nibbles equal its zero points (8 - 8 = 0), so fc1 and
   // fc2 contribute nothing and its output is exactly the fc2 bias (1.0).
-  // Expert 1: weight nibble 9, zero point 7, scale 0.1, input 0.25 ->
-  // fc1 = 64 * 0.25 * (9 - 7) * 0.1 = 3.2 per element; fc2 weight 9, zero
-  // point 7 -> 9 - 7 = 2, so fc2 adds 64 * 2 * 0.1 * silu(3.2), plus the
+  // Expert 1: weight nibble 9, zero point 7, scale 0.125, input 0.25 ->
+  // fc1 = 64 * 0.25 * (9 - 7) * 0.125 = 4.0 per element; fc2 weight 9, zero
+  // point 7 -> 9 - 7 = 2, so fc2 adds 64 * 2 * 0.125 * silu(4.0), plus the
   // fc2 bias (2.0).
   std::vector<uint8_t> fc1_weights(num_experts * inter_size * hidden_size / pack_size, 0x88);
   std::vector<uint8_t> fc2_weights(num_experts * hidden_size * inter_size / pack_size, 0x88);
   std::fill(fc1_weights.begin() + inter_size * hidden_size / pack_size, fc1_weights.end(), 0x99);
   std::fill(fc2_weights.begin() + hidden_size * inter_size / pack_size, fc2_weights.end(), 0x99);
-  const std::vector<float> fc1_scales(num_experts * inter_size * 2, 0.1f);
-  const std::vector<float> fc2_scales(num_experts * hidden_size * 2, 0.1f);
+  // Scales differ between experts so a scale-offset mixup is observable;
+  // 0.25 and 0.125 are exactly representable in f16.
+  std::vector<float> fc1_scales(num_experts * inter_size * 2, 0.25f);
+  std::vector<float> fc2_scales(num_experts * hidden_size * 2, 0.25f);
+  std::fill(fc1_scales.begin() + inter_size * 2, fc1_scales.end(), 0.125f);
+  std::fill(fc2_scales.begin() + hidden_size * 2, fc2_scales.end(), 0.125f);
   std::vector<uint8_t> fc1_zero_points(num_experts * inter_size, 0x88);
   std::vector<uint8_t> fc2_zero_points(num_experts * hidden_size, 0x88);
   std::fill(fc1_zero_points.begin() + inter_size, fc1_zero_points.end(), 0x77);
@@ -886,8 +890,10 @@ TEST(MoETest, QMoETest_WebGPU_Int4Block32ExpertOffsetsRouteThroughGEMV) {
   }
 
   auto silu = [](float x) { return x / (1.0f + std::exp(-x)); };
-  const float fc1_e1 = static_cast<float>(hidden_size) * 0.25f * 2.0f * 0.1f;
-  const float expected_e1 = static_cast<float>(inter_size) * 2.0f * 0.1f * silu(fc1_e1) + 2.0f;
+  // Expert 1: fc1 = 64 * 0.25 * (9 - 7) * 0.125 = 4.0 per element; fc2 weight
+  // 9, zero point 7 -> 9 - 7 = 2, so fc2 adds 64 * 2 * 0.125 * silu(4.0).
+  const float fc1_e1 = static_cast<float>(hidden_size) * 0.25f * 2.0f * 0.125f;
+  const float expected_e1 = static_cast<float>(inter_size) * 2.0f * 0.125f * silu(fc1_e1) + 2.0f;
   std::vector<float> expected;
   expected.reserve(num_rows * hidden_size);
   expected.insert(expected.end(), hidden_size, 1.0f);        // row 0: expert 0 -> fc2 bias
@@ -915,10 +921,14 @@ TEST(MoETest, QMoETest_WebGPU_Int4Block32ExpertOffsetsRouteThroughGEMV) {
   tester.AddInput<uint8_t>("fc2_zero_points", {num_experts, hidden_size, 1}, fc2_zero_points);
   tester.AddOptionalInputEdge<MLFloat16>();
   tester.AddOutput<MLFloat16>("output", {num_rows, hidden_size}, ToFloat16(expected));
-  tester.SetOutputTolerance(0.05f);
+  // The expected magnitude is ~65 through two quantized GEMMs and an f16
+  // activation; 0.1 leaves room for f16 rounding of the intermediate silu.
+  tester.SetOutputTolerance(0.1f);
 
   // Raise logging so the dispatched program names appear on stderr, then pin
-  // the route: the expert projections must run through MatMulNBitsGEMV.
+  // the route: the expert projections must run through the generic MatMulNBits
+  // program. ORT logs to logcat instead of stderr on Android, so the route
+  // assertion is desktop-only; the numeric check above runs everywhere.
   const auto severity = logging::LoggingManager::DefaultLogger().GetSeverity();
   logging::LoggingManager::SetDefaultLoggerSeverity(logging::Severity::kINFO);
   SessionOptions session_options;
@@ -935,8 +945,13 @@ TEST(MoETest, QMoETest_WebGPU_Int4Block32ExpertOffsetsRouteThroughGEMV) {
   logging::LoggingManager::SetDefaultLoggerSeverity(severity);
 
   EXPECT_NE(log.find("Starting program \""), std::string::npos) << "No shader dispatch was observed.";
-  EXPECT_NE(log.find("Starting program \"MatMulNBitsGEMV"), std::string::npos)
-      << "QMoE projections did not route through the GEMV kernel.";
+#if !defined(__ANDROID__)
+  // Prefix match: the logged name includes the cache hint. WideTile cannot
+  // claim this shape (num_rows < kMinMForTileOptimization), so the
+  // MatMulNBits-family program observed here is the generic kernel.
+  EXPECT_NE(log.find("Starting program \"MatMulNBits"), std::string::npos)
+      << "QMoE projections did not route through the MatMulNBits program.";
+#endif
 }
 
 #if !defined(DISABLE_FLOAT8_TYPES)

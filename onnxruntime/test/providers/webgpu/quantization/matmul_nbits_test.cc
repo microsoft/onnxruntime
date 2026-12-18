@@ -8,12 +8,10 @@
 #include <string_view>
 #include <type_traits>
 #include <utility>
-#include <vector>
 
 #include "gtest/gtest.h"
 
 #include "core/common/inlined_containers.h"
-#include "core/common/logging/logging.h"
 #include "core/common/span_utils.h"
 #include "core/providers/webgpu/webgpu_context.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
@@ -358,160 +356,6 @@ TEST(WebGpuMatMulNBitsTest, DP4AQuantizationLargeSubgroups) {
     ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
     test.Config(options).ConfigEp(DefaultWebGpuExecutionProvider()).RunWithConfig();
   }
-}
-
-template <typename T = float>
-void RunMatMulNBitsGEMVTest(const std::vector<int64_t>& a_shape, int64_t N, bool expect_gemv,
-                            bool has_zero_points = false, bool has_bias = false, int64_t block_size = 32,
-                            int64_t bits = 4, bool random_values = false) {
-  const int64_t K = a_shape.back();
-  const int64_t rows = TensorShape(a_shape).Size() / K;
-  SCOPED_TRACE(testing::Message() << "A=" << TensorShape(a_shape) << ", N=" << N
-                                  << ", block_size=" << block_size << ", bits=" << bits
-                                  << ", type=" << DataTypeImpl::GetType<T>());
-  auto provider = DefaultWebGpuExecutionProvider();
-  if (!provider) {
-    GTEST_SKIP() << "WebGPU EP is unavailable";
-  }
-  if (std::is_same_v<T, MLFloat16>) {
-    const auto& context = webgpu::WebGpuContextFactory::GetContext(provider->GetDeviceId());
-    if (!context.DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
-      GTEST_SKIP() << "WebGPU adapter does not support shader-f16";
-    }
-  }
-
-  const int64_t blocks = (K + block_size - 1) / block_size;
-  const int64_t values_per_byte = 8 / bits;
-  const int64_t blob_size = block_size / values_per_byte;
-  const int64_t zero_bytes = (blocks + values_per_byte - 1) / values_per_byte;
-  const int default_zero = 1 << (bits - 1);
-  InlinedVector<T> a(rows * K);
-  InlinedVector<uint8_t> b(N * blocks * blob_size);
-  InlinedVector<T> scales(N * blocks);
-  InlinedVector<uint8_t> zeros(N * zero_bytes, 0);
-  InlinedVector<T> bias(N);
-  for (int64_t i = 0; i < rows * K; ++i) {
-    a[i] = T(static_cast<float>((i % 17) - 8) / 16.0f);
-  }
-  for (size_t i = 0; i < b.size(); ++i) {
-    b[i] = static_cast<uint8_t>((i * 29 + 7) % 256);
-  }
-  for (int64_t col = 0; col < N; ++col) {
-    bias[col] = T(static_cast<float>(col % 7 - 3) / 16.0f);
-    for (int64_t block = 0; block < blocks; ++block) {
-      scales[col * blocks + block] = T(static_cast<float>(1 + block % 3) / 128.0f);
-      const int zero = default_zero + static_cast<int>((col + block) % 3) - 1;
-      zeros[col * zero_bytes + block / values_per_byte] |=
-          static_cast<uint8_t>(zero << (bits * (block % values_per_byte)));
-    }
-  }
-  if (random_values) {
-    RandomValueGenerator random{4177};
-    const auto values = random.Gaussian<float>(AsSpan({rows, K}), 0.0f, 0.25f);
-    const auto scale_values = random.Uniform<float>(AsSpan({N, blocks}), 0.001f, 0.017f);
-    std::transform(values.begin(), values.end(), a.begin(), [](float v) { return T(v); });
-    std::transform(scale_values.begin(), scale_values.end(), scales.begin(), [](float v) { return T(v); });
-  }
-  // Independently decode and accumulate in FP64, then round to the output type.
-  InlinedVector<T> expected(rows * N);
-  for (int64_t row = 0; row < rows; ++row) {
-    if (!random_values && row >= 17) {
-      std::copy_n(expected.begin() + (row % 17) * N, N, expected.begin() + row * N);
-      continue;
-    }
-    for (int64_t col = 0; col < N; ++col) {
-      double sum = has_bias ? static_cast<float>(bias[col]) : 0.0;
-      for (int64_t inner = 0; inner < K; ++inner) {
-        const auto packed = b[(col * blocks + inner / block_size) * blob_size +
-                              (inner % block_size) / values_per_byte];
-        const int weight = (packed >> (bits * (inner % values_per_byte))) & ((1 << bits) - 1);
-        const int zero = has_zero_points
-                             ? (zeros[col * zero_bytes + (inner / block_size) / values_per_byte] >>
-                                (bits * ((inner / block_size) % values_per_byte))) &
-                                   ((1 << bits) - 1)
-                             : default_zero;
-        const T dequantized(static_cast<float>(weight - zero) *
-                            static_cast<float>(scales[col * blocks + inner / block_size]));
-        sum += static_cast<double>(static_cast<float>(a[row * K + inner])) * static_cast<float>(dequantized);
-      }
-      expected[row * N + col] = T(static_cast<float>(sum));
-    }
-  }
-
-  OpTester test("MatMulNBits", 1, kMSDomain);
-  test.AddAttribute<int64_t>("K", K);
-  test.AddAttribute<int64_t>("N", N);
-  test.AddAttribute<int64_t>("bits", bits);
-  test.AddAttribute<int64_t>("block_size", block_size);
-  test.AddAttribute<int64_t>("accuracy_level", 0);
-  test.AddInput<T>("A", a_shape, a.data(), a.size());
-  test.AddInput<uint8_t>("B", {N, blocks, blob_size}, b.data(), b.size(), true);
-  test.AddInput<T>("scales", {N, blocks}, scales.data(), scales.size(), true);
-  if (has_zero_points) {
-    test.AddInput<uint8_t>("zero_points", {N, zero_bytes}, zeros.data(), zeros.size(), true);
-  } else {
-    test.AddOptionalInputEdge<uint8_t>();
-  }
-  test.AddOptionalInputEdge<int32_t>();
-  if (has_bias) {
-    test.AddInput<T>("bias", {N}, bias.data(), bias.size(), true);
-  }
-  auto output_shape = a_shape;
-  output_shape.back() = N;
-  test.AddOutput<T>("Y", output_shape, expected.data(), expected.size());
-  const bool is_f16 = std::is_same_v<T, MLFloat16>;
-  test.SetOutputTolerance(is_f16 ? (random_values ? 0.002f : 0.001f) : 1e-4f, 0.0f);
-
-  const auto severity = logging::LoggingManager::DefaultLogger().GetSeverity();
-  logging::LoggingManager::SetDefaultLoggerSeverity(logging::Severity::kINFO);
-  auto restore_severity = gsl::finally([severity] {
-    logging::LoggingManager::SetDefaultLoggerSeverity(severity);
-  });
-  SessionOptions options;
-  options.session_log_severity_level = static_cast<int>(logging::Severity::kINFO);
-  ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
-  testing::internal::CaptureStderr();
-  test.Config(options).ConfigEp(std::move(provider)).RunWithConfig();
-  const auto log = testing::internal::GetCapturedStderr();
-  EXPECT_NE(log.find("Starting program \""), std::string::npos) << "No shader dispatch was observed.";
-  EXPECT_EQ(log.find("Starting program \"MatMulNBitsGEMV") != std::string::npos, expect_gemv) << log;
-}
-
-TEST(WebGpuMatMulNBitsTest, GEMVDecodeRows) {
-  for (int64_t M = 1; M <= 5; ++M) {
-    // accuracy_level = 0 keeps DP4A out of the dispatch decision, and N = 40
-    // keeps SmallMSimt (N >= 4096) out as well, isolating the GEMV dispatch.
-    // The GEMV cap is 3: M = 4 stays on WideTile (kMinMForTileOptimization).
-    RunMatMulNBitsGEMVTest({M, 512}, 40, M <= 3, M % 2 == 0, M % 3 == 0);
-  }
-}
-
-TEST(WebGpuMatMulNBitsTest, GEMVTailsAndOptionalInputs) {
-  RunMatMulNBitsGEMVTest({1, 514}, 41, true, true, true);   // K % 4 != 0 (scalar staging)
-  RunMatMulNBitsGEMVTest({2, 516}, 37, true, true, false);  // N % BN != 0 (partial N tile), no zero points
-  RunMatMulNBitsGEMVTest({1, 1024}, 33, true, false, true); // K == 2 * BK slab
-  RunMatMulNBitsGEMVTest({4, 1026}, 40, false, true, true, 32, 4, true);  // M = 4 stays on WideTile
-}
-
-TEST(WebGpuMatMulNBitsTest, GEMVBatchesFlattenIntoRows) {
-  // B is shared across the batch dimension, so eligibility and tiling count
-  // flattened rows: batch * shape[-2], not shape[-2] alone.
-  RunMatMulNBitsGEMVTest({2, 1, 512}, 40, true);    // flattened rows = 2
-  RunMatMulNBitsGEMVTest({2, 2, 512}, 40, false);   // flattened rows = 4 > GEMV cap -> generic tile kernel
-  RunMatMulNBitsGEMVTest({129, 2, 512}, 40, false); // flattened rows = 258 -> generic tile kernel
-}
-
-TEST(WebGpuMatMulNBitsTest, GEMVFloat16) {
-  auto provider = DefaultWebGpuExecutionProvider();
-  if (!provider) {
-    GTEST_SKIP() << "WebGPU EP is unavailable";
-  }
-  const auto& context = webgpu::WebGpuContextFactory::GetContext(provider->GetDeviceId());
-  if (!context.DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
-    GTEST_SKIP() << "WebGPU adapter does not support shader-f16";
-  }
-  RunMatMulNBitsGEMVTest<MLFloat16>({1, 512}, 40, true, true, true);
-  RunMatMulNBitsGEMVTest<MLFloat16>({3, 512}, 40, true, false, false, 32, 4, true);
 }
 
 }  // namespace test
