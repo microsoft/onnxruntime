@@ -164,6 +164,7 @@ Status SubgroupMatrixMatMulNBitsProgram::GenerateShaderCode(ShaderHelper& shader
   }
 
   if (config_.Is(8, 8, 8)) {
+    ORT_ENFORCE(config_.resultComponentType == wgpu::SubgroupMatrixComponentType::F32);
     return GenerateShaderCode8x8x8(shader, a, b, scales_b, output, nbits_, has_zero_points_, has_bias_,
                                    has_weight_idx_, has_weight_idx_indirect_, has_qlora_up_, lora_t);
   } else if (config_.Is(8, 16, 16)) {
@@ -449,7 +450,6 @@ Status ApplySubgroupMatrixMatMulNBitsQLoRA(
 }
 
 bool CanApplySubgroupMatrixMatMulNBits(onnxruntime::webgpu::ComputeContext& context,
-                                       uint64_t accuracy_level,
                                        uint32_t block_size,
                                        uint32_t batch_count,
                                        uint32_t N,
@@ -484,23 +484,14 @@ bool CanApplySubgroupMatrixMatMulNBits(onnxruntime::webgpu::ComputeContext& cont
     return false;
   }
 
-  // The FP16 configurations below accumulate the base projection in FP16. The separately
-  // selected FP32-accumulating QLoRA down tile does not support a general base projection.
-  // Fall back when FP32 accumulation is requested instead of ignoring the option.
-  if (is_fp16 && context.EnableMatmulFp32Accumulation()) {
-    return false;
-  }
-
-  // On Apple, this kernel is only validated for accuracy level 4. Higher accuracy requires
-  // a slower f32-compute variant.
-  if (context.AdapterInfo().vendor == std::string_view{"apple"} && accuracy_level != 4) {
-    return false;
-  }
-
   constexpr auto kF16 = wgpu::SubgroupMatrixComponentType::F16;
   constexpr auto kF32 = wgpu::SubgroupMatrixComponentType::F32;
+  constexpr SubgroupMatrixConfig kF16ToF32{kF16, kF32, 8, 8, 8, 32, false};
   if (!is_fp16) {
     config = SelectSubgroupMatrixConfig(context, {{kF32, kF32, 8, 8, 8, 32, false}});
+  } else if (context.EnableMatmulFp32Accumulation()) {
+    // The other tiles accumulate the base projection in FP16.
+    config = SelectSubgroupMatrixConfig(context, {kF16ToF32});
   } else if (context.AdapterInfo().vendor == std::string_view{"amd"} &&
              context.AdapterInfo().backendType == wgpu::BackendType::D3D12) {
     // The AMD D3D12 wave64 kernel is faster for most measured prefill shapes. Tile
@@ -509,13 +500,13 @@ bool CanApplySubgroupMatrixMatMulNBits(onnxruntime::webgpu::ComputeContext& cont
         context, {{kF16, kF16, 16, 16, 16, 64, true},
                   {kF16, kF16, 16, 16, 16, 32, true},
                   {kF16, kF16, 8, 16, 16, 32, true},
-                  {kF16, kF16, 8, 8, 8, 32, false}});
+                  kF16ToF32});
   } else {
     // Preserve the established preference for other adapters.
     config = SelectSubgroupMatrixConfig(
         context, {{kF16, kF16, 16, 16, 16, 32, true},
                   {kF16, kF16, 8, 16, 16, 32, true},
-                  {kF16, kF16, 8, 8, 8, 32, false}});
+                  kF16ToF32});
   }
   return config.has_value();
 }

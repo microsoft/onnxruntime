@@ -636,27 +636,25 @@ TEST(SubgroupMatrixConv, FusedActivationWithDeclaration) {
   }
 }
 
-// HardSwish isn't supported by Im2ColMatMul, so PrePackInternal falls through to the
-// general HWIO transpose, and Compute() must read that layout directly too. Odd Cout
-// (HWIO's row stride) must still produce the correct result: a constant weight pads
-// N up to N_b (EnsurePaddedWeight), a non-constant one can't be cached so Compute()
-// declines that unaligned load and falls back instead.
+// Im2ColMatMul declines Softplus, so PrePackInternal uses the general HWIO transpose
+// and SubgroupMatrixConv reads that layout directly. For odd Cout, the subgroup kernel
+// pads constant weights in EnsurePaddedWeight and falls back for unaligned runtime weights.
 TEST(SubgroupMatrixConv, SharedPrepackHWIO) {
   RunConvTest(/*N=*/1, /*Cin=*/16, /*H=*/10, /*W=*/10, /*Cout=*/32, /*kh=*/3, /*kw=*/3,
               /*stride=*/1, /*pad=*/1, /*dilation=*/1, /*has_bias=*/false,
-              /*activation=*/"HardSwish");
+              /*activation=*/"Softplus");
   for (int64_t channels_out : {17, 31, 33}) {
     RunConvTest(/*N=*/1, /*Cin=*/16, /*H=*/10, /*W=*/10, /*Cout=*/channels_out, /*kh=*/3, /*kw=*/3,
                 /*stride=*/1, /*pad=*/1, /*dilation=*/1, /*has_bias=*/false,
-                /*activation=*/"HardSwish");
+                /*activation=*/"Softplus");
   }
   // Padded HWIO weight together with a bias and batch > 1.
   RunConvTest(/*N=*/2, /*Cin=*/16, /*H=*/11, /*W=*/7, /*Cout=*/33, /*kh=*/3, /*kw=*/3,
               /*stride=*/1, /*pad=*/1, /*dilation=*/1, /*has_bias=*/true,
-              /*activation=*/"HardSwish");
+              /*activation=*/"Softplus");
   RunConvTest(/*N=*/1, /*Cin=*/16, /*H=*/10, /*W=*/10, /*Cout=*/17, /*kh=*/3, /*kw=*/3,
               /*stride=*/1, /*pad=*/1, /*dilation=*/1, /*has_bias=*/false,
-              /*activation=*/"HardSwish", /*activation_params=*/{},
+              /*activation=*/"Softplus", /*activation_params=*/{},
               /*abs_err=*/0.06f, /*rel_err=*/0.02f, /*weight_is_initializer=*/false);
 }
 

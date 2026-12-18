@@ -83,6 +83,7 @@ bool IsActivationSupported(const Activation& activation) {
     case ActivationKind::LeakyRelu:
     case ActivationKind::Tanh:
     case ActivationKind::QuickGelu:
+    case ActivationKind::HardSwish:
       return true;
     default:
       return false;
@@ -118,6 +119,7 @@ static_assert(static_cast<int>(ActivationKind::HardSigmoid) == 4, "im2col_matmul
 static_assert(static_cast<int>(ActivationKind::LeakyRelu) == 5, "im2col_matmul.wgsl.template mirrors ActivationKind");
 static_assert(static_cast<int>(ActivationKind::Tanh) == 6, "im2col_matmul.wgsl.template mirrors ActivationKind");
 static_assert(static_cast<int>(ActivationKind::QuickGelu) == 7, "im2col_matmul.wgsl.template mirrors ActivationKind");
+static_assert(static_cast<int>(ActivationKind::HardSwish) == 8, "im2col_matmul.wgsl.template mirrors ActivationKind");
 
 Status Im2ColMatMulProgram::GenerateShaderCode(ShaderHelper& shader) const {
   const auto& src = shader.AddInput("src", ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);

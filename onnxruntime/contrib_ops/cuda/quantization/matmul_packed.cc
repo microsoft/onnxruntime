@@ -125,7 +125,7 @@ MatMulPacked<T>::MatMulPacked(const OpKernelInfo& info) : CudaKernel(info) {
 #endif
   if constexpr (std::is_same_v<T, BFloat16>) {
     ORT_ENFORCE(GetDeviceProp().major >= 8, "MatMulPacked BF16 requires compute capability 8.0 or higher");
-    ORT_THROW_IF_ERROR(GetMatMulPackedBf16KernelSupport(GetDeviceId(), bf16_tc_supported_));
+    ORT_THROW_IF_ERROR(GetMatMulPackedBf16KernelSupport(GetDeviceId(), bf16_tc_supported_, &sm90_wgmma_supported_));
   } else if (GetDeviceProp().major >= 8) {
     // FP16 never takes the BF16-only paths; the flag also gates the SM80+ PTQ1_0 / Q4_0 fast paths.
     ORT_THROW_IF_ERROR(GetMatMulPackedBf16KernelSupport(GetDeviceId(), bf16_tc_supported_));
@@ -324,6 +324,7 @@ Status MatMulPacked<T>::ComputeInternal(OpKernelContext* context) const {
   params.softcap = softcap_;
   params.output_float = output_float;
   params.bf16_tc_supported = bf16_tc_supported_;
+  params.sm90_wgmma_supported = sm90_wgmma_supported_;
   params.fp32_prefill = !is_bf16 && ggml_type_ != gguf_quant::kGgmlTypeF16;
   params.is_bf16 = is_bf16;
 

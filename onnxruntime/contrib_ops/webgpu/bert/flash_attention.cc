@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <algorithm>
 #include <string>
 
 #include "contrib_ops/cpu/bert/multihead_attention_helper.h"
@@ -11,9 +12,9 @@
 #include "contrib_ops/webgpu/bert/turbo_quant_hadamard.h"
 #include "contrib_ops/webgpu/webgpu_contrib_kernels.h"
 
+#include "core/providers/webgpu/math/subgroup_matrix_config.h"
 #include "core/providers/webgpu/webgpu_supported_types.h"
 #include "core/providers/webgpu/webgpu_utils.h"
-#include "core/providers/webgpu/math/subgroup_matrix_config.h"
 
 using namespace onnxruntime::webgpu;
 using namespace ::onnxruntime::common;
@@ -58,8 +59,8 @@ fn populate_indirect_dispatch_buffer(x: u32, y: u32, z: u32) {
 }
 )";
 
-constexpr int SelectDensePrefillMaxKStep(bool use_shm_path, bool is_fp16, int head_size) {
-  if (!use_shm_path) {
+constexpr int SelectDensePrefillMaxKStep(bool use_shm_path, bool is_fp16, int head_size, bool is_nvidia = false) {
+  if (!use_shm_path || is_nvidia) {
     return 16;
   }
 
@@ -71,14 +72,31 @@ constexpr int SelectDensePrefillMaxKStep(bool use_shm_path, bool is_fp16, int he
   return max_k_from_shm >= 32 ? 32 : 16;
 }
 
+constexpr uint32_t SelectDensePrefillWorkgroupSize(bool is_apple,
+                                                   bool is_nvidia,
+                                                   bool is_fp16,
+                                                   int head_size,
+                                                   int sequence_length) {
+  constexpr uint32_t kDefaultTileSize = 64u;
+  // Apple GPUs use WG=128 to reduce barrier overhead.
+  // NVIDIA GPUs use WG=128 when there are enough query rows to fill it (> 64), except on FP16
+  // head_size > 128 where doubling threads per workgroup increases private-array pressure.
+  if (is_apple || (is_nvidia && sequence_length > static_cast<int>(kDefaultTileSize) &&
+                   (!is_fp16 || head_size <= 128))) {
+    return 128u;
+  }
+  return kDefaultTileSize;
+}
+
 constexpr size_t DensePrefillWorkgroupStorageBytes(bool use_shm_path,
                                                    bool is_fp16,
                                                    int head_size,
                                                    uint32_t kv_cache_quantization_bits,
                                                    bool is_qualcomm,
-                                                   uint32_t workgroup_size) {
+                                                   uint32_t workgroup_size,
+                                                   bool is_nvidia = false) {
   const size_t element_size = is_fp16 ? 2 : 4;
-  const size_t max_k_step = SelectDensePrefillMaxKStep(use_shm_path, is_fp16, head_size);
+  const size_t max_k_step = SelectDensePrefillMaxKStep(use_shm_path, is_fp16, head_size, is_nvidia);
   const size_t head_size_bytes = static_cast<size_t>(head_size) * element_size;
   const size_t kv_tiles = 2 * head_size_bytes * max_k_step;
   const size_t q4_lut = kv_cache_quantization_bits == 4 ? 16 * sizeof(float) : 0;
@@ -92,10 +110,11 @@ constexpr bool DensePrefillFitsWorkgroupStorage(bool use_shm_path,
                                                 uint32_t kv_cache_quantization_bits,
                                                 bool is_qualcomm,
                                                 uint32_t workgroup_size,
-                                                uint64_t max_workgroup_storage_size) {
+                                                uint64_t max_workgroup_storage_size,
+                                                bool is_nvidia = false) {
   return DensePrefillWorkgroupStorageBytes(use_shm_path, is_fp16, head_size,
                                            kv_cache_quantization_bits, is_qualcomm,
-                                           workgroup_size) <=
+                                           workgroup_size, is_nvidia) <=
          max_workgroup_storage_size;
 }
 
@@ -178,6 +197,15 @@ static_assert(!DensePrefillFitsWorkgroupStorage(true, false, 128, 4, false, 64, 
 static_assert(DensePrefillFitsWorkgroupStorage(true, true, 128, 0, false, 64, 16384));
 static_assert(DensePrefillFitsWorkgroupStorage(false, true, 128, 0, false, 64, 16384));
 static_assert(!DensePrefillFitsWorkgroupStorage(true, true, 128, 8, true, 64, 16384));
+static_assert(SelectDensePrefillMaxKStep(true, false, 64, /*is_nvidia=*/false) == 32);
+static_assert(SelectDensePrefillMaxKStep(true, false, 64, /*is_nvidia=*/true) == 16);
+static_assert(SelectDensePrefillMaxKStep(true, true, 128, /*is_nvidia=*/false) == 32);
+static_assert(SelectDensePrefillMaxKStep(true, true, 128, /*is_nvidia=*/true) == 16);
+static_assert(DensePrefillFitsWorkgroupStorage(true, false, 128, 0, false, 128, 16384, /*is_nvidia=*/true));
+static_assert(SelectDensePrefillWorkgroupSize(false, true, false, 256, 65) == 128u);
+static_assert(SelectDensePrefillWorkgroupSize(false, true, true, 256, 65) == 64u);
+static_assert(SelectDensePrefillWorkgroupSize(false, true, true, 128, 65) == 128u);
+static_assert(SelectDensePrefillWorkgroupSize(false, true, true, 128, 64) == 64u);
 
 constexpr size_t Q8QuantizationWorkgroupStorageBytes(int head_size) {
   return 2 * static_cast<size_t>(head_size) * sizeof(uint32_t) + 64 * sizeof(float);
@@ -252,6 +280,7 @@ FlashAttentionProgram::FlashAttentionProgram(const std::string& kernel_name,
     : Program{kernel_name},
       has_attention_bias_(has_attention_bias),
       is_qualcomm_(is_qualcomm),
+      is_fp16_(is_fp16),
       qkv_head_size_(qkv_head_size),
       qkv_num_heads_(qkv_num_heads),
       is_unidirectional_(is_unidirectional),
@@ -261,7 +290,7 @@ FlashAttentionProgram::FlashAttentionProgram(const std::string& kernel_name,
       use_seqlen_k_(use_seqlen_k),
       has_head_sink_(has_head_sink),
       has_local_window_(has_local_window),
-      max_k_step_(SelectDensePrefillMaxKStep(use_shm_path_, is_fp16, qkv_head_size)),
+      max_k_step_(SelectDensePrefillMaxKStep(use_shm_path_, is_fp16, qkv_head_size, is_nvidia)),
       kv_cache_quantization_(kv_cache_quantization_bits != 0),
       kv_cache_quantization_bits_(kv_cache_quantization_bits),
       compressed_head_size_u32_(compressed_head_size_u32),
@@ -495,14 +524,17 @@ Status FlashAttentionProgram::GenerateShaderCode(ShaderHelper& shader) const {
   }
   shader.AddOutput("output", ShaderUsage::UseUniform);
 
-  // Constant private-array indices improve NVIDIA's shared-memory path, but
-  // expanding larger heads can regress performance. The selection inputs
-  // already participate in the dense-prefill program cache hint.
+  // Constant private-array indices keep q_tile, o_tile and qk_scores in hardware registers
+  // on NVIDIA (avoiding DXC local-memory spills), and FP32 defers denominator normalization
+  // until write-out (FlashAttention-2) so the K-loop contains zero divisions. The selection
+  // inputs (including Q's element type) already participate in the dense-prefill cache key.
   const bool unroll_shm_inner = is_nvidia_ && use_shm_path_ && qkv_head_size_ / 4 <= 32;
+  const bool defer_shm_norm = unroll_shm_inner && !is_fp16_;
 
   return WGSL_TEMPLATE_APPLY(shader, "bert/flash_attention.wgsl.template",
                              WGSL_TEMPLATE_PARAMETER(bit_width, kv_cache_quantization_bits_),
                              WGSL_TEMPLATE_PARAMETER(compressed_head_size_u32, compressed_head_size_u32_),
+                             WGSL_TEMPLATE_PARAMETER(defer_shm_norm, defer_shm_norm),
                              WGSL_TEMPLATE_PARAMETER(has_attention_bias, has_attention_bias_),
                              WGSL_TEMPLATE_PARAMETER(has_head_sink, has_head_sink_),
                              WGSL_TEMPLATE_PARAMETER(has_local_window, has_local_window_),
@@ -544,13 +576,15 @@ Status FlashAttentionPagedPrefillProgram::GenerateShaderCode(ShaderHelper& shade
     shader.AddOutput("metadata", ShaderUsage::UseValueTypeAlias);
   }
   return WGSL_TEMPLATE_APPLY(shader, "bert/flash_attention_paged_prefill.wgsl.template",
-                             WGSL_TEMPLATE_PARAMETER(is_fp16, is_fp16_),
                              WGSL_TEMPLATE_PARAMETER(is_unidirectional, is_unidirectional_),
                              WGSL_TEMPLATE_PARAMETER(max_k_step_param, max_k_step_),
+                             WGSL_TEMPLATE_PARAMETER(output_f32, output_f32_),
                              WGSL_TEMPLATE_PARAMETER(q_varlen, q_varlen_),
                              WGSL_TEMPLATE_PARAMETER(qkv_head_size, qkv_head_size_),
                              WGSL_TEMPLATE_PARAMETER(qkv_num_heads, qkv_num_heads_),
+                             WGSL_TEMPLATE_PARAMETER(short_v_loop, short_v_loop_),
                              WGSL_TEMPLATE_PARAMETER(split_k, split_k_),
+                             WGSL_TEMPLATE_PARAMETER(threads_per_row_param, threads_per_row_),
                              WGSL_TEMPLATE_VARIABLE(block_table, block_table),
                              WGSL_TEMPLATE_VARIABLE(key_cache, key_cache),
                              WGSL_TEMPLATE_VARIABLE(output, output),
@@ -640,7 +674,9 @@ Status ApplyFlashAttentionPagedPrefill(onnxruntime::webgpu::ComputeContext& cont
   ORT_RETURN_IF(parameters.qkv_format_ != Q_K_V_BSNH,
                 "Paged prefill supports BSNH Q layout only.");
 
-  const bool is_apple = context.AdapterInfo().vendor == std::string_view{"apple"};
+  const auto& adapter_info = context.AdapterInfo();
+  const bool is_apple = adapter_info.vendor == std::string_view{"apple"};
+  const bool is_intel = adapter_info.vendor == std::string_view{"intel"};
   const bool is_fp16 = q->GetElementType() == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16;
   const bool q_varlen = cumulative_seqlens_q != nullptr;
   // Split only underoccupied launches; larger query blocks already supply enough parallelism.
@@ -717,19 +753,55 @@ Status ApplyFlashAttentionPagedPrefill(onnxruntime::webgpu::ComputeContext& cont
                                                     parameters.sequence_length_, num_kv_splits, 2});
     prefill_output = &partial_output;
   }
+
+  // Intel's default subgroup size spills the f32 values to scratch, and may not compile when lanes share a row.
+  constexpr uint32_t kIntelSubgroupSize = 16;
+  const bool use_intel_subgroup_size = is_intel && context.HasFeature(wgpu::FeatureName::Subgroups) &&
+                                       context.HasFeature(wgpu::FeatureName::SubgroupSizeControl) &&
+                                       adapter_info.subgroupMinSize <= kIntelSubgroupSize &&
+                                       kIntelSubgroupSize <= adapter_info.subgroupMaxSize;
+
+  // Lanes that share a Q row each hold a slice of its f32 output, which keeps it in registers. Intel has the fewest
+  // registers per lane, so more lanes share a row there. Measured on Intel GPUs, 8 lanes are fastest at every head size
+  // on Vulkan, while D3D12 is faster with fewer lanes up to head size 128.
+  const uint32_t head_size = static_cast<uint32_t>(parameters.head_size_);
+  const bool is_d3d12 = adapter_info.backendType == wgpu::BackendType::D3D12;
+  const uint32_t intel_threads_per_row = !is_d3d12 ? 8u : (head_size <= 64u ? 1u : (head_size <= 128u ? 4u : 8u));
+  uint32_t threads_per_row = is_intel ? (use_intel_subgroup_size ? intel_threads_per_row : 1u) : 2u;
+  while (threads_per_row > 1 && head_size % (4u * threads_per_row) != 0) {
+    threads_per_row /= 2u;
+  }
+  // Split-K uses 32 Q rows per workgroup to reduce register pressure.
+  const uint32_t shared_row_lanes = split_k ? 32u * threads_per_row : 128u;
+  if (FlashAttentionPagedPrefillProgram::SharedRowStorage(is_fp16, parameters.head_size_, shared_row_lanes) >
+      context.DeviceLimits().maxComputeWorkgroupStorageSize) {
+    threads_per_row = 1;
+  }
+  // A whole f32 output row only fits in registers at small head sizes.
+  const bool output_f32 = threads_per_row > 1 || head_size <= 64;
+
   FlashAttentionPagedPrefillProgram program{is_fp16,
                                             parameters.head_size_,
                                             parameters.num_heads_,
                                             parameters.is_unidirectional_,
                                             q_varlen,
-                                            split_k};
+                                            threads_per_row,
+                                            split_k,
+                                            output_f32,
+                                            /*short_v_loop=*/is_intel};
 
-  // Split-K uses narrower Q tiles to reduce per-workgroup register pressure.
-  const uint32_t prefill_tile_size = split_k ? 32u : (is_apple ? 128u : 64u);
+  // One workgroup serves prefill_tile_size contiguous Q rows of one (batch, head) pair.
+  const uint32_t unshared_lanes = split_k ? 32u : ((is_apple || is_intel) ? 128u : 64u);
+  const uint32_t workgroup_size = threads_per_row > 1 ? shared_row_lanes : unshared_lanes;
+  const uint32_t prefill_tile_size = workgroup_size / threads_per_row;
   const uint32_t num_seq_tile =
       (static_cast<uint32_t>(parameters.sequence_length_) + prefill_tile_size - 1u) / prefill_tile_size;
   const float alpha =
       parameters.scale_ == 0.0f ? 1.f / sqrt(static_cast<float>(parameters.head_size_)) : parameters.scale_;
+
+  if (use_intel_subgroup_size) {
+    program.SetSubgroupSize(kIntelSubgroupSize);
+  }
 
   constexpr int components = 4;
   program.AddInputs({{q, ProgramTensorMetadataDependency::TypeAndRank, components},
@@ -750,10 +822,10 @@ Status ApplyFlashAttentionPagedPrefill(onnxruntime::webgpu::ComputeContext& cont
       .SetDispatchGroupSize(static_cast<uint32_t>(parameters.batch_size_) *
                             static_cast<uint32_t>(parameters.num_heads_) *
                             num_seq_tile * num_kv_splits)
-      .SetWorkgroupSize(prefill_tile_size)
+      .SetWorkgroupSize(workgroup_size)
       .CacheHint(parameters.head_size_, parameters.num_heads_, parameters.is_unidirectional_,
                  parameters.kv_num_heads_, block_size, max_num_blocks_per_seq,
-                 program.max_k_step(), prefill_tile_size, is_fp16, q_varlen, split_k)
+                 program.max_k_step(), q_varlen, threads_per_row, split_k, output_f32, is_intel)
       .AddUniformVariables({{static_cast<uint32_t>(parameters.sequence_length_)},
                             {static_cast<uint32_t>(parameters.total_sequence_length_)},
                             {static_cast<uint32_t>(parameters.batch_size_)},
@@ -1247,6 +1319,54 @@ Status FlashAttentionPagedDecodeVxReduceProgram::GenerateShaderCode(ShaderHelper
                              WGSL_TEMPLATE_VARIABLE(output, output));
 }
 
+constexpr uint32_t kPagedDecodeMatrixKeyTile = 64u;
+constexpr uint32_t kPagedDecodeMatrixWorkgroupSize = 256u;
+
+Status FlashAttentionPagedDecodeMatrixProgram::GenerateShaderCode(ShaderHelper& shader) const {
+  shader.AddInput("q", ShaderUsage::None);
+  shader.AddInput("key_cache", ShaderUsage::None);
+  const auto& value_cache = shader.AddInput("value_cache", ShaderUsage::None);
+  const auto& block_table = shader.AddInput("block_table", ShaderUsage::None);
+  const ShaderVariableHelper* seqlens_k = nullptr;
+  if (use_seqlen_k_) {
+    seqlens_k = &shader.AddInput("seqlens_k", ShaderUsage::None);
+  }
+  const ShaderVariableHelper* seqlens_q = nullptr;
+  if (use_seqlens_q_) {
+    seqlens_q = &shader.AddInput("seqlens_q", ShaderUsage::None);
+  }
+  const auto& out_split_vx = shader.AddOutput("out_split_vx", ShaderUsage::UseValueTypeAlias);
+  const auto& metadata = shader.AddOutput("metadata", ShaderUsage::None);
+  return WGSL_TEMPLATE_APPLY(shader, "bert/flash_attention_paged_decode_matrix.wgsl.template",
+                             WGSL_TEMPLATE_PARAMETER(has_local_window, local_window_),
+                             WGSL_TEMPLATE_PARAMETER(head_size_param, head_size_),
+                             WGSL_TEMPLATE_PARAMETER(is_causal, causal_),
+                             WGSL_TEMPLATE_PARAMETER(is_fp16, is_fp16_),
+                             WGSL_TEMPLATE_PARAMETER(n_reps_param, n_reps_),
+                             WGSL_TEMPLATE_PARAMETER(num_heads_param, num_heads_),
+                             WGSL_TEMPLATE_PARAMETER(q_tokens_param, q_tokens_),
+                             WGSL_TEMPLATE_PARAMETER(use_seqlen_k, use_seqlen_k_),
+                             WGSL_TEMPLATE_PARAMETER(use_seqlens_q, use_seqlens_q_),
+                             WGSL_TEMPLATE_VARIABLE(block_table, block_table),
+                             WGSL_TEMPLATE_VARIABLE(metadata, metadata),
+                             WGSL_TEMPLATE_VARIABLE(out_split_vx, out_split_vx),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(seqlens_k, seqlens_k),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(seqlens_q, seqlens_q),
+                             WGSL_TEMPLATE_VARIABLE(value_cache, value_cache));
+}
+
+Status FlashAttentionPagedDecodeMatrixReduceProgram::GenerateShaderCode(ShaderHelper& shader) const {
+  const auto& out_split_vx = shader.AddInput("out_split_vx", ShaderUsage::None);
+  const auto& metadata = shader.AddInput("metadata", ShaderUsage::None);
+  const auto& output = shader.AddOutput("output", ShaderUsage::UseValueTypeAlias);
+  return WGSL_TEMPLATE_APPLY(shader, "bert/flash_attention_paged_decode_matrix_reduce.wgsl.template",
+                             WGSL_TEMPLATE_PARAMETER(head_size_param, head_size_),
+                             WGSL_TEMPLATE_PARAMETER(num_heads_param, num_heads_),
+                             WGSL_TEMPLATE_VARIABLE(metadata, metadata),
+                             WGSL_TEMPLATE_VARIABLE(out_split_vx, out_split_vx),
+                             WGSL_TEMPLATE_VARIABLE(output, output));
+}
+
 Status ComputeFlashAttentionDecodeVxReduce(onnxruntime::webgpu::ComputeContext& context,
                                            const Tensor* out_split_vx,
                                            const Tensor* metadata,
@@ -1336,6 +1456,90 @@ Status ComputeFlashAttentionPagedDecodeVxReduce(onnxruntime::webgpu::ComputeCont
 
 namespace {
 
+// The split length must not depend on the total length, or a row would round differently in a 1-row call
+// and in a multi-row call. A window covers few keys, so it gets one key tile per split.
+uint32_t PagedDecodeMatrixChunk(int local_window_size) {
+  return local_window_size > 0 ? kPagedDecodeMatrixKeyTile : 256u;
+}
+
+uint32_t PagedDecodeMatrixNumSplits(uint32_t total_length, uint32_t q_tokens, int local_window_size) {
+  const uint32_t chunk = PagedDecodeMatrixChunk(local_window_size);
+  const uint32_t num_splits = std::max(1u, (total_length + chunk - 1u) / chunk);
+  if (local_window_size <= 0) {
+    return num_splits;
+  }
+  // A call reads at most q_tokens + local_window_size - 1 keys.
+  const uint32_t span = q_tokens + static_cast<uint32_t>(local_window_size) - 1u;
+  return std::min(num_splits, (span + chunk - 1u) / chunk + 1u);
+}
+
+}  // namespace
+
+bool CanApplyPagedDecodeMatrixShape(onnxruntime::webgpu::ComputeContext& context, const Tensor* Q,
+                                    const Tensor* key_cache, const Tensor* value_cache, const Tensor* block_table,
+                                    int batch_size, int num_heads, int kv_num_heads, int head_size, int q_tokens,
+                                    uint32_t total_length, uint32_t block_size, int local_window_size) {
+  const int32_t elem_type = Q->GetElementType();
+  const bool is_fp16 = elem_type == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16;
+  if ((!is_fp16 && elem_type != ONNX_NAMESPACE::TensorProto_DataType_FLOAT) ||
+      key_cache->GetElementType() != elem_type || value_cache->GetElementType() != elem_type || batch_size != 1) {
+    return false;
+  }
+  if (head_size != 32 && head_size != 64 && head_size != 128 && head_size != 256) {
+    return false;
+  }
+  if (num_heads < 8 || kv_num_heads <= 0 || num_heads % kv_num_heads != 0) {
+    return false;
+  }
+  const int n_reps = num_heads / kv_num_heads;
+  if (n_reps > 8 || q_tokens < 1) {
+    return false;
+  }
+  // Up to 8 tokens, or 16 with a local window if the score tile fits in workgroup storage.
+  const uint32_t tokens = static_cast<uint32_t>(q_tokens);
+  const uint32_t max_tokens = local_window_size > 0 ? 16u : 8u;
+  const uint32_t valid_rows = tokens * static_cast<uint32_t>(n_reps);
+  const uint32_t row_groups = kPagedDecodeMatrixWorkgroupSize / static_cast<uint32_t>(head_size / 4);
+  const uint32_t rows_per_thread = (valid_rows + row_groups - 1u) / row_groups;
+  if (tokens > max_tokens || rows_per_thread > 12 || block_size % kPagedDecodeMatrixKeyTile != 0) {
+    return false;
+  }
+  const auto component = is_fp16 ? wgpu::SubgroupMatrixComponentType::F16 : wgpu::SubgroupMatrixComponentType::F32;
+  if (!context.HasFeature(wgpu::FeatureName::Subgroups) ||
+      !context.HasWGSLLanguageFeature(wgpu::WGSLLanguageFeatureName::SubgroupId) ||
+      !SelectSubgroupMatrixConfig(context, {SubgroupMatrixConfig{component, wgpu::SubgroupMatrixComponentType::F32,
+                                                                 8, 8, 8, 32, false}})) {
+    return false;
+  }
+  // Scores, row max, sum and scale of the valid rows plus a spare row, and the QK staging tile.
+  const auto& limits = context.DeviceLimits();
+  const size_t storage =
+      ((static_cast<size_t>(valid_rows) + 1u) * (kPagedDecodeMatrixKeyTile + 3u) +
+       8u * kPagedDecodeMatrixKeyTile) *
+      sizeof(float);
+  // Q, K, V and the two length inputs take one binding each, and the block table and the split outputs take as many
+  // as their sizes need. A call that needs more bindings than the device allows falls back.
+  const uint64_t max_binding_size = limits.maxStorageBufferBindingSize;
+  const uint64_t split_rows = static_cast<uint64_t>(num_heads) * tokens *
+                              PagedDecodeMatrixNumSplits(total_length, tokens, local_window_size);
+  const uint64_t out_split_bytes = split_rows * static_cast<uint64_t>(head_size) * (is_fp16 ? 2u : 4u);
+  const uint64_t metadata_bytes = split_rows * 2u * sizeof(float);
+  const uint32_t bindings = 5u + GetStorageBufferSegmentCount(block_table->SizeInBytes(), max_binding_size) +
+                            GetStorageBufferSegmentCount(out_split_bytes, max_binding_size) +
+                            GetStorageBufferSegmentCount(metadata_bytes, max_binding_size);
+  return bindings <= limits.maxStorageBuffersPerShaderStage &&
+         out_split_bytes <= limits.maxBufferSize &&
+         metadata_bytes <= limits.maxBufferSize &&
+         limits.maxComputeWorkgroupStorageSize >= storage &&
+         limits.maxComputeInvocationsPerWorkgroup >= kPagedDecodeMatrixWorkgroupSize &&
+         limits.maxComputeWorkgroupSizeX >= kPagedDecodeMatrixWorkgroupSize &&
+         Q->SizeInBytes() <= limits.maxStorageBufferBindingSize &&
+         key_cache->SizeInBytes() <= limits.maxStorageBufferBindingSize &&
+         value_cache->SizeInBytes() <= limits.maxStorageBufferBindingSize;
+}
+
+namespace {
+
 bool CanApplyDensePrefill(const Tensor* Q, const WebgpuAttentionParameters& parameters,
                           onnxruntime::webgpu::ComputeContext& context,
                           const Tensor* block_table, uint32_t kv_cache_quantization_bits) {
@@ -1344,11 +1548,16 @@ bool CanApplyDensePrefill(const Tensor* Q, const WebgpuAttentionParameters& para
   }
   const auto vendor = context.AdapterInfo().vendor;
   const bool is_apple = vendor == std::string_view{"apple"};
+  const bool is_nvidia = vendor == std::string_view{"nvidia"};
+  const bool is_fp16 = Q->GetElementType() == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16;
+  const uint32_t workgroup_size =
+      SelectDensePrefillWorkgroupSize(is_apple, is_nvidia, is_fp16, parameters.head_size_, parameters.sequence_length_);
   return DensePrefillFitsWorkgroupStorage(
-      is_apple || vendor == std::string_view{"nvidia"} || !context.HasFeature(wgpu::FeatureName::Subgroups),
-      Q->GetElementType() == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16,
+      is_apple || is_nvidia || !context.HasFeature(wgpu::FeatureName::Subgroups),
+      is_fp16,
       parameters.head_size_, kv_cache_quantization_bits, vendor == std::string_view{"qualcomm"},
-      is_apple ? 128u : 64u, context.DeviceLimits().maxComputeWorkgroupStorageSize);
+      workgroup_size, context.DeviceLimits().maxComputeWorkgroupStorageSize,
+      is_nvidia);
 }
 
 bool CanApplyFusedPagedPrefill(const Tensor* Q, const WebgpuAttentionParameters& parameters,
@@ -1377,6 +1586,92 @@ bool CanApplyPagedDecode(const Tensor* block_table, uint32_t kv_cache_quantizati
   return block_table != nullptr && kv_cache_quantization_bits == 0;
 }
 
+bool CanApplyPagedDecodeMatrix(const Tensor* Q, const Tensor* present_key, const Tensor* present_value,
+                               const Tensor* attention_bias, const Tensor* head_sink,
+                               const WebgpuAttentionParameters& parameters,
+                               onnxruntime::webgpu::ComputeContext& context, const Tensor* block_table,
+                               uint32_t block_size, uint32_t kv_cache_quantization_bits,
+                               int local_window_size, const Tensor* indirect_buffer_ptr) {
+  if (block_table == nullptr || kv_cache_quantization_bits != 0 || attention_bias != nullptr ||
+      head_sink != nullptr || indirect_buffer_ptr != nullptr || parameters.qkv_format_ != Q_K_V_BSNH ||
+      parameters.head_size_ != parameters.v_head_size_ || parameters.kv_num_heads_ <= 0 ||
+      parameters.n_reps != parameters.num_heads_ / parameters.kv_num_heads_) {
+    return false;
+  }
+  return CanApplyPagedDecodeMatrixShape(context, Q, present_key, present_value, block_table, parameters.batch_size_,
+                                        parameters.num_heads_, parameters.kv_num_heads_, parameters.head_size_,
+                                        parameters.sequence_length_,
+                                        static_cast<uint32_t>(parameters.total_sequence_length_), block_size,
+                                        local_window_size);
+}
+
+Status ApplyPagedDecodeMatrix(const Tensor* Q, const Tensor* present_key, const Tensor* present_value,
+                              Tensor* attn_output, const WebgpuAttentionParameters& parameters,
+                              onnxruntime::webgpu::ComputeContext& context, const Tensor* seqlen_k,
+                              const Tensor* seqlens_q, const Tensor* block_table, uint32_t block_size,
+                              int local_window_size) {
+  const uint32_t total_length = static_cast<uint32_t>(parameters.total_sequence_length_);
+  const bool local_window = local_window_size > 0;
+  const uint32_t chunk = PagedDecodeMatrixChunk(local_window_size);
+  const uint32_t num_splits = PagedDecodeMatrixNumSplits(
+      total_length, static_cast<uint32_t>(parameters.sequence_length_), local_window_size);
+
+  Tensor metadata = context.CreateGPUTensor(
+      DataTypeImpl::GetType<float>(),
+      TensorShape({parameters.batch_size_, parameters.num_heads_, parameters.sequence_length_, num_splits, 2}));
+  Tensor out_split_vx = context.CreateGPUTensor(
+      Q->DataType(),
+      TensorShape({parameters.batch_size_, parameters.num_heads_, parameters.sequence_length_, num_splits,
+                   parameters.head_size_}));
+
+  const bool use_seqlen_k = seqlen_k != nullptr;
+  const bool use_seqlens_q = seqlens_q != nullptr;
+  const float alpha = parameters.scale_ == 0.0f ? 1.f / sqrt(static_cast<float>(parameters.head_size_))
+                                                : parameters.scale_;
+  FlashAttentionPagedDecodeMatrixProgram program{parameters.head_size_, parameters.num_heads_, parameters.n_reps,
+                                                 parameters.sequence_length_, parameters.is_unidirectional_,
+                                                 Q->GetElementType() == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16,
+                                                 use_seqlen_k, use_seqlens_q, local_window};
+  program.AddInputs({{Q, ProgramTensorMetadataDependency::TypeAndRank, 1},
+                     {present_key, ProgramTensorMetadataDependency::TypeAndRank, 1},
+                     {present_value, ProgramTensorMetadataDependency::TypeAndRank, 4},
+                     {block_table, ProgramTensorMetadataDependency::TypeAndRank}});
+  if (use_seqlen_k) {
+    program.AddInput({seqlen_k, ProgramTensorMetadataDependency::None});
+  }
+  if (use_seqlens_q) {
+    program.AddInput({seqlens_q, ProgramTensorMetadataDependency::None});
+  }
+  program.AddOutputs({{&out_split_vx, ProgramTensorMetadataDependency::TypeAndRank, 4},
+                      {&metadata, ProgramTensorMetadataDependency::Rank, 2}});
+  program.SetUseSubgroupId(true)
+      .SetWorkgroupSize(kPagedDecodeMatrixWorkgroupSize)
+      .SetDispatchGroupSize(static_cast<uint32_t>(parameters.kv_num_heads_) * num_splits)
+      .CacheHint(parameters.head_size_, parameters.num_heads_, parameters.n_reps, parameters.sequence_length_,
+                 parameters.is_unidirectional_, use_seqlen_k, use_seqlens_q, local_window)
+      .AddUniformVariables({{total_length},
+                            {static_cast<uint32_t>(parameters.sequence_length_)},
+                            {alpha},
+                            {block_size},
+                            {chunk},
+                            {num_splits},
+                            {static_cast<uint32_t>(std::max(0, local_window_size))}});
+  if (context.HasFeature(wgpu::FeatureName::SubgroupSizeControl)) {
+    program.SetSubgroupSize(32);
+  }
+  ORT_RETURN_IF_ERROR(context.RunProgram(program));
+  // Splits past a sequence's end wrote zeros, so the reduce reads every split.
+  FlashAttentionPagedDecodeMatrixReduceProgram reduce{parameters.head_size_, parameters.num_heads_};
+  reduce.AddInputs({{&out_split_vx, ProgramTensorMetadataDependency::TypeAndRank, 4},
+                    {&metadata, ProgramTensorMetadataDependency::TypeAndRank, 2}});
+  reduce.AddOutput({attn_output, ProgramTensorMetadataDependency::TypeAndRank, 4})
+      .SetWorkgroupSize(kPagedDecodeMatrixWorkgroupSize)
+      .SetDispatchGroupSize(static_cast<uint32_t>(parameters.num_heads_ * parameters.sequence_length_))
+      .CacheHint(parameters.head_size_, parameters.num_heads_)
+      .AddUniformVariables({{num_splits}, {static_cast<uint32_t>(parameters.sequence_length_)}});
+  return context.RunProgram(reduce);
+}
+
 Status ApplyDensePrefill(const Tensor* Q, Tensor* present_key, Tensor* present_value,
                          const Tensor* attention_bias, Tensor* attn_output,
                          const WebgpuAttentionParameters& parameters,
@@ -1384,7 +1679,6 @@ Status ApplyDensePrefill(const Tensor* Q, Tensor* present_key, Tensor* present_v
                          const Tensor* seqlen_k, const Tensor* seqlens_q, const Tensor* head_sink,
                          uint32_t present_sequence_length, uint32_t kv_cache_quantization_bits,
                          int compressed_head_size_u32, int local_window_size) {
-  constexpr uint32_t tile_size = 64;
   const bool use_seqlen_k = seqlen_k != nullptr;
   const bool use_seqlens_q = seqlens_q != nullptr;
   const bool kv_cache_quantization_enabled = kv_cache_quantization_bits != 0;
@@ -1499,8 +1793,8 @@ Status ApplyDensePrefill(const Tensor* Q, Tensor* present_key, Tensor* present_v
   }
   program.AddOutputs({{attn_output, ProgramTensorMetadataDependency::TypeAndRank, 4}});
 
-  // On Apple GPUs, use a larger workgroup size to reduce barrier overhead.
-  const uint32_t prefill_tile_size = is_apple ? 128 : tile_size;
+  const uint32_t prefill_tile_size =
+      SelectDensePrefillWorkgroupSize(is_apple, is_nvidia, is_fp16, parameters.head_size_, parameters.sequence_length_);
   const uint32_t num_seq_tile = (parameters.sequence_length_ + prefill_tile_size - 1) / prefill_tile_size;
 
   program.SetDispatchGroupSize(parameters.batch_size_ * parameters.num_heads_ * num_seq_tile)
@@ -1535,6 +1829,17 @@ Status ApplySplitReduce(const Tensor* Q, Tensor* present_key, Tensor* present_va
                         uint32_t block_size, uint32_t max_num_blocks_per_seq,
                         Tensor* indirect_buffer_ptr, uint32_t m_tile,
                         const Tensor* total_seqlen) {
+  if (CanApplyPagedDecodeMatrix(Q, present_key, present_value, attention_bias, head_sink, parameters, context,
+                                block_table, block_size, kv_cache_quantization_bits, local_window_size,
+                                indirect_buffer_ptr)) {
+    return ApplyPagedDecodeMatrix(Q, present_key, present_value, attn_output, parameters, context, seqlen_k,
+                                  seqlens_q, block_table, block_size, local_window_size);
+  }
+  if (block_table != nullptr && local_window_size > 0) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
+                           "FlashAttention (WebGPU): paged decode with a local window needs "
+                           "FlashAttentionPagedDecodeMatrix, which rejected this call.");
+  }
   constexpr uint32_t tile_size = 64;
   const bool use_seqlen_k = seqlen_k != nullptr;
   const bool use_seqlens_q = seqlens_q != nullptr;
@@ -1649,11 +1954,30 @@ Status ApplyFlashAttention(const Tensor* Q, const Tensor* K, const Tensor* V, co
                                      Q->DataType()->Size())
           : parameters.head_size_;
   // Create present_key and present_value tensors if they are nullptr.
-  // Skip allocation for kv_empty — present will be aliased to past below.
+  // Skip allocation for kv_empty (present aliased to past) and when K/V are already in dense
+  // BNSH layout with no past/present KV cache, rotary, quantization, or indirect dispatch.
   Tensor internal_present_key;
   Tensor internal_present_value;
   const int present_kv_heads = parameters.is_gqa_ ? parameters.kv_num_heads_ : parameters.num_heads_;
   const bool kv_empty = (parameters.kv_sequence_length_ == 0);
+  const bool do_rotary = (cos_cache != nullptr && sin_cache != nullptr);
+  const bool use_indirect_dispatch = seqlen_k != nullptr &&
+                                     total_seqlen != nullptr &&
+                                     context.IsGraphCaptureEnabled();
+  const bool alias_bnsh_kv =
+      !kv_empty && !use_paged_kv_cache && !kv_cache_quantization_enabled && !do_rotary &&
+      !use_indirect_dispatch && past_key == nullptr && past_value == nullptr &&
+      present_key == nullptr && present_value == nullptr && K != nullptr && V != nullptr &&
+      (parameters.qkv_format_ == Q_K_V_BSNH_BNSH_BNSH || parameters.qkv_format_ == Q_K_V_BNSH) &&
+      K->DataType() == Q->DataType() && V->DataType() == Q->DataType() &&
+      K->Shape().NumDimensions() == 4 && V->Shape() == K->Shape() &&
+      K->Shape()[0] == parameters.batch_size_ && K->Shape()[1] == present_kv_heads &&
+      K->Shape()[2] == parameters.total_sequence_length_ && K->Shape()[3] == present_last_dim;
+  if (alias_bnsh_kv) {
+    // FlashAttention only reads present_key/present_value when CopyKVCache is skipped.
+    present_key = const_cast<Tensor*>(K);
+    present_value = const_cast<Tensor*>(V);
+  }
   if (!kv_empty && present_key == nullptr) {
     TensorShapeVector present_kv_shape({parameters.batch_size_, present_kv_heads,
                                         parameters.total_sequence_length_, present_last_dim});
@@ -1701,16 +2025,11 @@ Status ApplyFlashAttention(const Tensor* Q, const Tensor* K, const Tensor* V, co
   // seqlen_k), so the indirect buffer computes dispatch sizes on GPU.
   // Static KV cache (past_present_share_buffer_) is guaranteed by GQA's
   // ORT_ENFORCE when graph capture is enabled.
-  const bool use_indirect_dispatch = seqlen_k != nullptr &&
-                                     total_seqlen != nullptr &&
-                                     context.IsGraphCaptureEnabled();
   if (use_indirect_dispatch) {
     const TensorShape indirect_buffer_shape{3};  // 3 uint32 values for dispatch dimensions
     indirect_buffer = context.CreateGPUTensor(DataTypeImpl::GetType<uint32_t>(), indirect_buffer_shape);
     indirect_buffer_ptr = &indirect_buffer;
   }
-
-  const bool do_rotary = (cos_cache != nullptr && sin_cache != nullptr);
 
   // kv_empty (kv_sequence_length_ == 0) occurs in KV-shared / cross-layer KV reuse layers: the
   // layer computes its own Q but borrows another layer's already-populated KV cache instead of
@@ -1809,8 +2128,8 @@ Status ApplyFlashAttention(const Tensor* Q, const Tensor* K, const Tensor* V, co
     }
   }
 
-  // K/V copy is skipped for kv_empty (see the aliasing block above for why).
-  if (!kv_empty) {
+  // K/V copy is skipped for kv_empty and when K/V are already dense BNSH inputs (aliased above).
+  if (!kv_empty && !alias_bnsh_kv) {
     if (do_rotary) {
       ORT_ENFORCE(parameters.is_packed_qkv_, "Fused SplitPackedQKVWithRotaryEmbeddingAndCopyKV requires packed QKV input.");
       ORT_ENFORCE(parameters.past_present_share_buffer_, "Fused SplitPackedQKVWithRotaryEmbeddingAndCopyKV requires static KV cache.");

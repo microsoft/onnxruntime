@@ -30,6 +30,7 @@
 #if !defined(DISABLE_CONTRIB_OPS)
 #include "contrib_ops/webgpu/quantization/dp4a_matmul_nbits.h"
 #include "contrib_ops/webgpu/quantization/matmul_nbits.h"
+#include "contrib_ops/webgpu/quantization/subgroup_matrix_matmul_nbits.h"
 #include "test/providers/webgpu/flash_attention_test_utils.h"
 #endif
 
@@ -227,6 +228,55 @@ void CheckResultsAndPadding(gsl::span<const float> output_data, size_t output_si
 }
 
 #if !defined(DISABLE_CONTRIB_OPS)
+TEST_F(WebGpuDispatchExecutionTest, MatMulNBits8x8x8HandlesNormalizedDispatch) {
+  const auto& context = WebGpuContextFactory::GetContext(Ep().GetDeviceId());
+  const auto& adapter = context.AdapterInfo();
+  const auto& configs = context.SubgroupMatrixConfigs();
+  const bool can_set_subgroup_size = context.DeviceHasFeature(wgpu::FeatureName::SubgroupSizeControl);
+  constexpr auto kF32 = wgpu::SubgroupMatrixComponentType::F32;
+  const auto config = webgpu::detail::SelectSubgroupMatrixConfigFromAdapterConfigs(
+      {configs.configs, configs.configCount}, adapter.subgroupMinSize, adapter.subgroupMaxSize,
+      can_set_subgroup_size, {{kF32, kF32, 8, 8, 8, 32, false}});
+  if (!context.DeviceHasFeature(wgpu::FeatureName::ChromiumExperimentalSubgroupMatrix) || !config) {
+    GTEST_SKIP() << "Requires an 8x8x8 FP32 subgroup matrix.";
+  }
+
+  // A small logical grid normalizes from (2, 3, 1) to (2, 2, 2) with two extra workgroups.
+  constexpr uint32_t M = 65, N = 128, K = 32, tile_m = 32, tile_n = 64;
+  const uint32_t n_tiles = N / tile_n, m_tiles = CeilDiv(M, tile_m);
+  std::array<uint32_t, 3> physical{n_tiles, m_tiles, 1};
+  ASSERT_STATUS_OK(webgpu::detail::NormalizeDispatchGroupSize(physical[0], physical[1], physical[2], 2));
+  ASSERT_EQ(physical, (std::array<uint32_t, 3>{2, 2, 2}));
+
+  std::vector<float> a_data(M * K, 0.5f);
+  std::vector<uint8_t> b_data(N * K / 2, 0x99);
+  std::vector<float> scales_data(N, 0.25f);
+  std::vector<float> output_data((M + tile_m) * N, kOutputPaddingCanary);
+  auto a_buffer = CreateStorageBuffer(Ep(), a_data);
+  auto b_buffer = CreateStorageBuffer(Ep(), b_data);
+  auto scales_buffer = CreateStorageBuffer(Ep(), scales_data);
+  auto output_buffer = CreateStorageBuffer(Ep(), output_data);
+  const OrtMemoryInfo memory_info(WEBGPU_BUFFER, OrtDeviceAllocator, Ep().GetDevice(), OrtMemTypeDefault);
+  Tensor a(DataTypeImpl::GetType<float>(), {M, K}, a_buffer.Get(), memory_info);
+  Tensor b(DataTypeImpl::GetType<uint8_t>(), {N, 1, K / 2}, b_buffer.Get(), memory_info);
+  Tensor scales(DataTypeImpl::GetType<float>(), {N, 1}, scales_buffer.Get(), memory_info);
+  Tensor output(DataTypeImpl::GetType<float>(), {M + tile_m, N}, output_buffer.Get(), memory_info);
+  contrib::webgpu::SubgroupMatrixMatMulNBitsProgram program{
+      4, *config, tile_m, tile_n, K, false, false, false, false, false, false};
+  program.AddInputs({{&a, ProgramTensorMetadataDependency::TypeAndRank},
+                     {&b, ProgramTensorMetadataDependency::TypeAndRank, 4},
+                     {&scales, ProgramTensorMetadataDependency::TypeAndRank}})
+      .AddOutput({&output, ProgramTensorMetadataDependency::TypeAndRank})
+      .AddUniformVariables({{M}, {N}, {K}, {0u}, {n_tiles}, {m_tiles}, {0u}})
+      .SetWorkgroupSize(128)
+      .SetDispatchGroupSize(physical[0], physical[1], physical[2]);
+  if (can_set_subgroup_size) {
+    program.SetSubgroupSize(config->subgroupSize);
+  }
+  ASSERT_NO_FATAL_FAILURE(RunAndReadProgram(Ep(), program, output_buffer.Get(), output_data));
+  CheckResultsAndPadding(output_data, M * N, 4.0f);
+}
+
 template <typename T>
 void CheckFlashAttentionMatrixPadding(WebGpuExecutionProvider& ep, const SubgroupMatrixConfig& config,
                                       uint32_t head_size, bool paged, bool q_bnsh, uint32_t window, bool pad_query) {

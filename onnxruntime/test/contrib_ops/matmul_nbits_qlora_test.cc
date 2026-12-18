@@ -179,7 +179,7 @@ TEST(MatMulNBitsQLoRA, PrefillSubgroupMatrixCancellation) {
       gpu.DeviceHasFeature(wgpu::FeatureName::SubgroupSizeControl),
       {{kF16, kF16, 16, 16, 16, 32, true},
        {kF16, kF16, 8, 16, 16, 32, true},
-       {kF16, kF16, 8, 8, 8, 32, false}});
+       {kF16, wgpu::SubgroupMatrixComponentType::F32, 8, 8, 8, 32, false}});
   if (!gpu.DeviceHasFeature(wgpu::FeatureName::ChromiumExperimentalSubgroupMatrix) || !config.has_value()) {
     GTEST_SKIP() << "Requires a compatible FP16 subgroup-matrix configuration.";
   }
@@ -304,6 +304,7 @@ void RunFp32Numerics(const ConfigOptions& provider_options = {}) {
       {2, 2048, 129, 2},
       {37, 2176, 127, 2},
       {37, 2176, 64, 2},
+      {65, 2048, 128, 1},  // Includes partial rows in the FP32 subgroup-matrix tile.
   };
   for (const auto& shape : shapes) {
     const auto [m, k, n, batch] = shape;

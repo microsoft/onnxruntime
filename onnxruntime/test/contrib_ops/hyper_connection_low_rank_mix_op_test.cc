@@ -240,7 +240,7 @@ TEST(HyperConnectionLowRankMixTest, FusedBFloat16DecodeShapeRank256) {
   if (!CudaHasBF16Support()) {
     GTEST_SKIP() << "The BFloat16 TC8 kernels require CUDA compute capability 8.0 or higher";
   }
-  ScopedEnvironmentVariables env_vars({{"ORT_TEST_ONLY_HC_REQUIRE_TC8", "1"}});
+  ScopedEnvironmentVariables env_vars(EnvVarMap{{"ORT_TEST_ONLY_HC_REQUIRE_TC8", "1"}});
   if (auto cuda = DefaultCudaExecutionProvider()) {
     const Attrs a;
     const Problem p7 = MakeProblem<BFloat16>(7, 4, 2048, 256, false, 57u);

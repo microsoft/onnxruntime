@@ -13,6 +13,7 @@
 #include <numeric>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
@@ -34,6 +35,11 @@
 #include "test/util/include/scoped_env_vars.h"
 #include "test/util/include/test_environment.h"
 
+#if defined(USE_WEBGPU) && !defined(ORT_USE_EP_API_ADAPTERS)
+#include "core/providers/webgpu/math/subgroup_matrix_config.h"
+#include "core/providers/webgpu/webgpu_context.h"
+#include "core/providers/webgpu/webgpu_provider_options.h"
+#endif
 #ifdef USE_WEBGPU
 #include "test/providers/webgpu/flash_attention_test_utils.h"
 #endif
@@ -3482,6 +3488,24 @@ TEST(PagedAttention, EndToEnd_Prefill_MultiBatch_Varlen_Fused) {
   RunEndToEndCaseOnAvailableProviders(c);
 }
 
+// The same at larger head sizes, where several lanes share each packed Q row. 144 does not divide by 32.
+TEST(PagedAttention, EndToEnd_Prefill_MultiBatch_Varlen_SharedRows) {
+  for (const int head_size : {144, 256}) {
+    SCOPED_TRACE(head_size);
+    EndToEndCase c{};
+    c.batch_size = 2;
+    c.token_count = 130;  // seq 0: 80 tokens, seq 1: 50 tokens
+    c.num_heads = 4;
+    c.kv_num_heads = 2;
+    c.head_size = head_size;
+    c.num_blocks = 3;
+    c.cumulative_seqlens_q = {0, 80, 130};
+    c.past_seqlens = {0, 0};
+    c.block_table = {0, 2};
+    RunEndToEndCaseOnAvailableProviders(c);
+  }
+}
+
 // Fused paged prefill across a block boundary. block_size == max_k_step (32
 // for fp16 head_size <= 128) is the tightest configuration
 // CanApplyFlashAttentionPagedPrefill accepts. token_count = 64 spans two paged
@@ -3720,6 +3744,399 @@ TEST(PagedAttention, WebGpu_Prefill_AlignedChunk_Gqa_WithPast) {
 }
 #endif
 
+namespace {
+
+// Whether the adapter can run FlashAttentionPagedDecodeMatrix.
+bool SupportsPagedDecodeMatrix() {
+#if defined(USE_WEBGPU) && !defined(ORT_USE_EP_API_ADAPTERS)
+  auto ep = DefaultWebGpuExecutionProvider();
+  const auto& gpu = webgpu::WebGpuContextFactory::GetContext(ep->GetDeviceId());
+  const auto& adapter = gpu.AdapterInfo();
+  const auto& configs = gpu.SubgroupMatrixConfigs();
+  return gpu.DeviceHasFeature(wgpu::FeatureName::Subgroups) &&
+         gpu.DeviceHasFeature(wgpu::FeatureName::ChromiumExperimentalSubgroupMatrix) &&
+         gpu.Instance().HasWGSLLanguageFeature(wgpu::WGSLLanguageFeatureName::SubgroupId) &&
+         webgpu::detail::SelectSubgroupMatrixConfigFromAdapterConfigs(
+             {configs.configs, configs.configCount}, adapter.subgroupMinSize, adapter.subgroupMaxSize,
+             gpu.DeviceHasFeature(wgpu::FeatureName::SubgroupSizeControl),
+             {{wgpu::SubgroupMatrixComponentType::F16, wgpu::SubgroupMatrixComponentType::F32, 8, 8, 8, 32, false}})
+             .has_value();
+#else
+  return false;
+#endif
+}
+
+// Paged decode calls with up to 16 new tokens. On GPUs with 8x8x8 subgroup matrices these take
+// FlashAttentionPagedDecodeMatrix.
+struct DecodeCase {
+  int num_heads = 24;
+  int kv_num_heads = 4;
+  int head_size = 256;
+  int block_size = 256;
+  int past = 0;
+  int tokens = 1;
+  int local_window_size = -1;
+  bool is_causal = true;
+  bool large_qk = false;   // Q.K terms that overflow f16 when summed but cancel in f32
+  int logical_blocks = 0;  // 0: just enough for this call
+  // A nonzero value replaces maxStorageBufferBindingSize for this call, which then also checks which kernel ran.
+  uint64_t max_binding_size = 0;
+  bool eight_bindings = false;  // with max_binding_size, also limits the call to 8 storage bindings
+};
+
+// Deterministic value in [-1, 1).
+float HashUnit(int a, int b, int c, int stream) {
+  uint32_t h = 0x9E3779B9u * static_cast<uint32_t>(stream + 1);
+  for (const int i : {a, b, c}) {
+    h ^= static_cast<uint32_t>(i) + 0x7F4A7C15u + (h << 6) + (h >> 2);
+    h *= 0x85EBCA6Bu;
+    h ^= h >> 13;
+  }
+  h *= 0xC2B2AE35u;
+  h ^= h >> 16;
+  return static_cast<float>(h >> 8) * (2.0f / 16777216.0f) - 1.0f;
+}
+
+int DecodeCapacity(const DecodeCase& c) {
+  const int blocks = c.logical_blocks > 0 ? c.logical_blocks : (c.past + c.tokens + c.block_size - 1) / c.block_size;
+  return blocks * c.block_size;
+}
+
+// Strong keys next to each row's first and last key and at split and page edges, so a key taken or dropped
+// there moves the output well past the tolerance.
+std::vector<bool> DecodeProbes(const DecodeCase& c) {
+  const int capacity = DecodeCapacity(c);
+  std::vector<bool> probe(capacity, false);
+  const auto mark = [&](int center) {
+    for (int p = std::max(0, center - 2); p <= std::min(capacity - 1, center + 2); ++p) {
+      probe[p] = true;
+    }
+  };
+  for (int t = 0; t < c.tokens; ++t) {
+    mark(c.past + t);
+    if (c.local_window_size > 0) {
+      mark(c.past + t + 1 - c.local_window_size);
+    }
+  }
+  for (int p = 64; p < capacity; p += 64) {
+    probe[p - 1] = true;
+    probe[p] = true;
+  }
+  return probe;
+}
+
+// Runs one call on the WebGPU EP and checks it against an f64 reference. Unused cache slots hold keys that
+// would win the softmax, so a key read past a row's range fails the check.
+void RunDecodeCase(const DecodeCase& c, const std::vector<bool>& probe, std::vector<MLFloat16>* out = nullptr) {
+  SCOPED_TRACE(MakeString("heads=", c.num_heads, "/", c.kv_num_heads, " head_size=", c.head_size, " block=",
+                          c.block_size, " past=", c.past, " tokens=", c.tokens, " window=", c.local_window_size,
+                          " causal=", c.is_causal));
+  const int n_reps = c.num_heads / c.kv_num_heads;
+  const int hs = c.head_size;
+  const int hidden = c.num_heads * hs;
+  const int kv_hidden = c.kv_num_heads * hs;
+  const int total = c.past + c.tokens;
+  const int logical_blocks = DecodeCapacity(c) / c.block_size;
+  // Logical block i lives in physical block num_blocks - 1 - i. Physical block 0 is never used.
+  const int num_blocks = logical_blocks + 1;
+  std::vector<int32_t> block_table(logical_blocks);
+  for (int i = 0; i < logical_blocks; ++i) {
+    block_table[i] = num_blocks - 1 - i;
+  }
+  const auto slot = [&](int pos, int kv, int d) {
+    return CacheIndex(block_table[pos / c.block_size], pos % c.block_size, kv, d, c.block_size, c.kv_num_heads, hs);
+  };
+
+  // Probe keys score about 5 and the rest about 0. Poison keys score about 100.
+  const float beta = 5.0f / std::sqrt(static_cast<float>(hs));
+  const auto to_half = [](float v) { return MLFloat16(v).ToFloat(); };
+  const auto dir = [](int kv, int d) { return HashUnit(kv, d, 0, 1) >= 0.0f ? 1.0f : -1.0f; };
+  const auto key_at = [&](int pos, int kv, int d) {
+    if (c.large_qk && d < 32) {
+      return d < 16 ? 128.0f : -128.0f;
+    }
+    const float noise = HashUnit(pos, kv, d, 3);
+    return to_half(probe[pos] ? beta * dir(kv, d) + 0.05f * noise : beta * noise);
+  };
+  const auto value_at = [&](int pos, int kv, int d) { return to_half(HashUnit(pos, kv, d, 4)); };
+
+  std::vector<float> key_cache(static_cast<size_t>(num_blocks) * c.block_size * kv_hidden);
+  std::vector<float> value_cache(key_cache.size(), 50.0f);
+  for (size_t i = 0; i < key_cache.size(); ++i) {
+    key_cache[i] = 20.0f * beta * dir(static_cast<int>(i / hs % c.kv_num_heads), static_cast<int>(i % hs));
+  }
+  std::vector<float> query(static_cast<size_t>(c.tokens) * hidden);
+  std::vector<float> key(static_cast<size_t>(c.tokens) * kv_hidden);
+  std::vector<float> value(key.size());
+  for (int t = 0; t < c.tokens; ++t) {
+    for (int h = 0; h < c.num_heads; ++h) {
+      for (int d = 0; d < hs; ++d) {
+        query[(t * c.num_heads + h) * hs + d] =
+            c.large_qk && d < 32 ? 128.0f : to_half(dir(h / n_reps, d) + HashUnit(c.past + t, h, d, 2));
+      }
+    }
+    for (int kv = 0; kv < c.kv_num_heads; ++kv) {
+      for (int d = 0; d < hs; ++d) {
+        key[(t * c.kv_num_heads + kv) * hs + d] = key_at(c.past + t, kv, d);
+        value[(t * c.kv_num_heads + kv) * hs + d] = value_at(c.past + t, kv, d);
+      }
+    }
+  }
+  for (int pos = 0; pos < c.past; ++pos) {
+    for (int kv = 0; kv < c.kv_num_heads; ++kv) {
+      for (int d = 0; d < hs; ++d) {
+        key_cache[slot(pos, kv, d)] = key_at(pos, kv, d);
+        value_cache[slot(pos, kv, d)] = value_at(pos, kv, d);
+      }
+    }
+  }
+
+  const double scale = 1.0 / std::sqrt(static_cast<double>(hs));
+  std::vector<float> expected(query.size());
+  for (int t = 0; t < c.tokens; ++t) {
+    const int last = c.is_causal ? c.past + t : total - 1;
+    const int first = c.local_window_size > 0 ? std::max(0, c.past + t + 1 - c.local_window_size) : 0;
+    for (int h = 0; h < c.num_heads; ++h) {
+      const int kv = h / n_reps;
+      std::vector<double> p(last + 1 - first);
+      double max_score = -std::numeric_limits<double>::infinity();
+      for (int pos = first; pos <= last; ++pos) {
+        double dot = 0.0;
+        for (int d = 0; d < hs; ++d) {
+          dot += static_cast<double>(query[(t * c.num_heads + h) * hs + d]) * key_at(pos, kv, d);
+        }
+        p[pos - first] = dot * scale;
+        max_score = std::max(max_score, p[pos - first]);
+      }
+      double sum = 0.0;
+      for (auto& v : p) {
+        v = std::exp(v - max_score);
+        sum += v;
+      }
+      for (int d = 0; d < hs; ++d) {
+        double acc = 0.0;
+        for (int pos = first; pos <= last; ++pos) {
+          acc += p[pos - first] * value_at(pos, kv, d);
+        }
+        expected[(t * c.num_heads + h) * hs + d] = static_cast<float>(acc / sum);
+      }
+    }
+  }
+
+  OpTester test("PagedAttention", 1, kMSDomain);
+  test.AddAttribute<int64_t>("num_heads", c.num_heads);
+  test.AddAttribute<int64_t>("kv_num_heads", c.kv_num_heads);
+  test.AddAttribute<int64_t>("is_causal", c.is_causal ? 1 : 0);
+  if (c.local_window_size > 0) {
+    test.AddAttribute<int64_t>("local_window_size", c.local_window_size);
+  }
+  test.AddInput<MLFloat16>("query", {c.tokens, hidden}, FloatsToMLFloat16s(query));
+  test.AddInput<MLFloat16>("key", {c.tokens, kv_hidden}, FloatsToMLFloat16s(key));
+  test.AddInput<MLFloat16>("value", {c.tokens, kv_hidden}, FloatsToMLFloat16s(value));
+  const std::vector<int64_t> cache_shape = {num_blocks, c.block_size, c.kv_num_heads, hs};
+  test.AddInput<MLFloat16>("key_cache", cache_shape, FloatsToMLFloat16s(key_cache));
+  test.AddInput<MLFloat16>("value_cache", cache_shape, FloatsToMLFloat16s(value_cache));
+  test.AddInput<int32_t>("cumulative_sequence_length", {2}, {0, c.tokens});
+  test.AddInput<int32_t>("past_seqlens", {1}, {c.past});
+  test.AddInput<int32_t>("block_table", {1, logical_blocks}, block_table);
+  test.AddOutput<MLFloat16>("output", {c.tokens, hidden}, FloatsToMLFloat16s(expected));
+  test.SetCustomOutputVerifier([&](const std::vector<OrtValue>& fetches, const std::string& /*provider*/) {
+    const auto values = fetches[0].Get<Tensor>().DataAsSpan<MLFloat16>();
+    if (out != nullptr) {
+      out->assign(values.begin(), values.end());
+    }
+    float max_error = 0.0f;
+    for (size_t i = 0; i < expected.size(); ++i) {
+      const float actual = values[i].ToFloat();
+      ASSERT_TRUE(std::isfinite(actual)) << "element " << i;
+      max_error = std::max(max_error, std::abs(actual - expected[i]));
+    }
+    EXPECT_LE(max_error, 3e-3f);
+  });
+  SessionOptions session_options;
+  ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  if (c.max_binding_size == 0) {
+    test.Config(session_options).ConfigEp(DefaultWebGpuExecutionProvider()).RunWithConfig();
+    return;
+  }
+#if defined(USE_WEBGPU) && !defined(ORT_USE_EP_API_ADAPTERS)
+  WebGpuExecutionProviderTestOptions test_options{};
+  test_options.max_storage_buffer_binding_size = c.max_binding_size;
+  ConfigOptions config_options;
+  if (c.eight_bindings) {
+    ASSERT_STATUS_OK(config_options.AddConfigEntry(webgpu::options::kMaxStorageBuffersPerShaderStage, "8"));
+  }
+  auto ep = WebGpuExecutionProviderWithTestOptions(config_options, test_options);
+  const auto limits = GetWebGpuTestContext(*ep).DeviceLimits();
+  ASSERT_EQ(limits.maxStorageBufferBindingSize, c.max_binding_size);
+  const FlashAttentionProgramTrace trace{*ep};
+  test.Config(session_options).Config(trace.Options()).ConfigEp(std::move(ep)).RunWithConfig();
+  // The split scratch needs a ninth binding.
+  if (limits.maxStorageBuffersPerShaderStage >= 9) {
+    trace.Check({"FlashAttentionPagedDecodeMatrix"});
+  } else {
+    trace.Check({}, "FlashAttentionPagedDecodeMatrix");
+  }
+#endif
+}
+
+}  // namespace
+
+// Target model shape: 24 query heads, 4 KV heads, head size 256, causal.
+TEST(PagedAttention, WebGpu_Decode_TargetShape) {
+  if (DefaultWebGpuExecutionProvider() == nullptr) {
+    GTEST_SKIP() << "WebGPU EP not available.";
+  }
+  struct Call {
+    int tokens, past, block_size;
+    bool causal;
+    bool large_qk = false;
+  };
+  const Call calls[] = {
+      {1, 20, 256, true},         // inside one split
+      {1, 255, 256, true},        // last key fills the first split and page
+      {1, 256, 256, true},        // last key starts a new split and page
+      {2, 63, 256, true},         // rows on both sides of a key tile
+      {5, 254, 256, true},        // rows on both sides of a split and page
+      {5, 1000, 256, true},       // several splits
+      {8, 254, 256, true},        // most tokens, rows on both sides of a split and page
+      {8, 1000, 256, true},       // most tokens, several splits
+      {9, 254, 256, true},        // too many tokens, falls back
+      {5, 254, 256, false},       // non-causal
+      {3, 1022, 64, true},        // four pages per split
+      {5, 254, 256, true, true},  // Q.K overflows f16
+  };
+  for (const auto& call : calls) {
+    DecodeCase c;
+    c.tokens = call.tokens;
+    c.past = call.past;
+    c.block_size = call.block_size;
+    c.is_causal = call.causal;
+    c.large_qk = call.large_qk;
+    RunDecodeCase(c, DecodeProbes(c));
+  }
+}
+
+// Draft model shape: 32 query heads, 8 KV heads, head size 128, local window.
+TEST(PagedAttention, WebGpu_Decode_DraftShape) {
+  if (DefaultWebGpuExecutionProvider() == nullptr) {
+    GTEST_SKIP() << "WebGPU EP not available.";
+  }
+  struct Call {
+    int tokens, past, window;
+    bool causal = false;
+  };
+  const Call calls[] = {
+      {10, 300, 2048},   // window longer than the past
+      {10, 2108, 2048},  // window starts cross a key tile
+      {8, 2043, 2048},   // window start clamps at 0 for the first rows
+      {2, 2303, 2048},   // window starts at a split and page edge
+      {1, 4000, 2048},
+      {10, 1054, 100},        // short window, starts cross a key tile
+      {16, 2100, 2048},       // most tokens with a window
+      {17, 2100, 2048},       // too many tokens, falls back
+      {10, 1084, 126, true},  // causal, both ends of the window cross a key tile
+  };
+  for (const auto& call : calls) {
+    DecodeCase c;
+    c.num_heads = 32;
+    c.kv_num_heads = 8;
+    c.head_size = 128;
+    c.tokens = call.tokens;
+    c.past = call.past;
+    c.local_window_size = call.window;
+    c.is_causal = call.causal;
+    RunDecodeCase(c, DecodeProbes(c));
+  }
+}
+
+// A long window makes the split-K scratch larger than the K/V cache. With the binding limit between the two, only
+// the scratch is split over two bindings, and both must be read and written. With 8 bindings the call falls back.
+TEST(PagedAttention, WebGpu_Decode_SplitScratch) {
+  if (DefaultWebGpuExecutionProvider() == nullptr) {
+    GTEST_SKIP() << "WebGPU EP not available.";
+  }
+  if (!SupportsPagedDecodeMatrix()) {
+    GTEST_SKIP() << "Only FlashAttentionPagedDecodeMatrix uses this scratch.";
+  }
+  DecodeCase c;
+  c.head_size = 128;
+  c.tokens = 16;
+  c.past = 2100;
+  c.local_window_size = 2048;
+  c.is_causal = false;
+  // The caches take 2.5 MiB (10 blocks of 256 KiB) and the scratch 3.2 MiB (24 heads x 16 tokens x 34 splits x 256 B).
+  c.max_binding_size = 3u * 1024u * 1024u;
+  RunDecodeCase(c, DecodeProbes(c));
+  c.eight_bindings = true;
+  RunDecodeCase(c, DecodeProbes(c));
+}
+
+// With attention_metadata, a replayed call can have no active token. Its output must be zeros and not NaN.
+TEST(PagedAttention, WebGpu_Decode_ZeroActiveTokens) {
+  if (DefaultWebGpuExecutionProvider() == nullptr) {
+    GTEST_SKIP() << "WebGPU EP not available.";
+  }
+  const DecodeCase c;
+  constexpr int tokens = 4;
+  const int hidden = c.num_heads * c.head_size;
+  const int kv_hidden = c.kv_num_heads * c.head_size;
+  const std::vector<int64_t> cache_shape = {2, c.block_size, c.kv_num_heads, c.head_size};
+  const std::vector<float> kv(tokens * kv_hidden, 0.5f);
+  const std::vector<float> cache(2 * c.block_size * kv_hidden, 0.25f);
+
+  OpTester test("PagedAttention", 1, kMSDomain);
+  test.AddAttribute<int64_t>("num_heads", c.num_heads);
+  test.AddAttribute<int64_t>("kv_num_heads", c.kv_num_heads);
+  test.AddInput<MLFloat16>("query", {tokens, hidden}, FloatsToMLFloat16s(std::vector<float>(tokens * hidden, 0.5f)));
+  test.AddInput<MLFloat16>("key", {tokens, kv_hidden}, FloatsToMLFloat16s(kv));
+  test.AddInput<MLFloat16>("value", {tokens, kv_hidden}, FloatsToMLFloat16s(kv));
+  test.AddInput<MLFloat16>("key_cache", cache_shape, FloatsToMLFloat16s(cache));
+  test.AddInput<MLFloat16>("value_cache", cache_shape, FloatsToMLFloat16s(cache));
+  test.AddInput<int32_t>("cumulative_sequence_length", {2}, {0, 0});
+  test.AddInput<int32_t>("past_seqlens", {1}, {0});
+  test.AddInput<int32_t>("block_table", {1, 1}, {0});
+  for (int i = 8; i < 16; ++i) {
+    test.AddOptionalInputEdge<MLFloat16>();
+  }
+  test.AddInput<int32_t>("attention_metadata", {2}, {tokens, c.block_size}, /*is_initializer=*/true);
+  test.AddOutput<MLFloat16>("output", {tokens, hidden}, std::vector<MLFloat16>(tokens * hidden));
+  SessionOptions session_options;
+  ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  test.Config(session_options).ConfigEp(DefaultWebGpuExecutionProvider()).RunWithConfig();
+}
+
+// Without a window, row t of a multi-token call (speculative verify) must equal a 1-token call at past + t
+// (plain decode) bit for bit.
+TEST(PagedAttention, WebGpu_Decode_RowsMatchSingleTokenCalls) {
+  if (DefaultWebGpuExecutionProvider() == nullptr) {
+    GTEST_SKIP() << "WebGPU EP not available.";
+  }
+  if (!SupportsPagedDecodeMatrix()) {
+    GTEST_SKIP() << "Only FlashAttentionPagedDecodeMatrix keeps rows identical across row counts.";
+  }
+  DecodeCase multi;
+  multi.tokens = 8;
+  multi.past = 253;
+  multi.logical_blocks = 2;
+  const auto probe = DecodeProbes(multi);
+  std::vector<MLFloat16> multi_out;
+  RunDecodeCase(multi, probe, &multi_out);
+  const size_t row = static_cast<size_t>(multi.num_heads) * multi.head_size;
+  ASSERT_EQ(multi_out.size(), row * multi.tokens);
+  for (int t = 0; t < multi.tokens; ++t) {
+    DecodeCase single = multi;
+    single.tokens = 1;
+    single.past = multi.past + t;
+    std::vector<MLFloat16> single_out;
+    RunDecodeCase(single, probe, &single_out);
+    ASSERT_EQ(single_out.size(), row);
+    for (size_t i = 0; i < row; ++i) {
+      ASSERT_EQ(multi_out[t * row + i].val, single_out[i].val) << "row " << t << ", element " << i;
+    }
+  }
+}
+
 TEST(PagedAttention, WebGpu_NonCausal_DirectPagedDecode) {
   EndToEndCase c{};
   c.token_count = 4;
@@ -3771,6 +4188,147 @@ TEST(PagedAttention, WebGpu_NonCausal_RaggedSequences) {
   c.past_seqlens = {2, 4};
   c.block_table = {0, 2};
   RunEndToEndCaseOnAvailableProviders(c);
+}
+
+namespace {
+
+// RMS error limit of paged prefill. GPUs that cannot share Q rows sum the output in f16 at head sizes above 64.
+double PrefillRmsErrorLimit([[maybe_unused]] const IExecutionProvider& ep, int head_size) {
+  bool shares_rows = false;
+#if defined(USE_WEBGPU) && !defined(ORT_USE_EP_API_ADAPTERS)
+  const auto& gpu = GetWebGpuTestContext(ep);
+  const auto& adapter = gpu.AdapterInfo();
+  const bool has_16_wide_subgroups = gpu.DeviceHasFeature(wgpu::FeatureName::Subgroups) &&
+                                     gpu.DeviceHasFeature(wgpu::FeatureName::SubgroupSizeControl) &&
+                                     adapter.subgroupMinSize <= 16 && 16 <= adapter.subgroupMaxSize;
+  // NVIDIA takes split-K here, which uses 64 lanes.
+  const uint32_t lanes = adapter.vendor == std::string_view{"nvidia"} ? 64u : 128u;
+  const uint32_t storage = contrib::webgpu::FlashAttentionPagedPrefillProgram::SharedRowStorage(true, head_size, lanes);
+  shares_rows = gpu.DeviceLimits().maxComputeWorkgroupStorageSize >= storage &&
+                (adapter.vendor != std::string_view{"intel"} || has_16_wide_subgroups);
+#endif
+  return shares_rows || head_size <= 64 ? 0.005 : 0.05;
+}
+
+// 64 new tokens after 32,256 past tokens, checked against an f64 reference built from the same fp16 inputs.
+void RunLongContextPrefillAccuracyCase(int head_size, float query_std) {
+  auto webgpu_ep = DefaultWebGpuExecutionProvider();
+  if (!webgpu_ep) {
+    GTEST_SKIP() << "WebGPU execution provider is not available.";
+  }
+
+  const double error_limit = PrefillRmsErrorLimit(*webgpu_ep, head_size);
+  constexpr int kPast = 32256;
+  constexpr int kTokens = 64;
+  constexpr int kBlockSize = 256;
+  constexpr int kTotal = kPast + kTokens;
+  constexpr int kNumBlocks = (kTotal + kBlockSize - 1) / kBlockSize;
+  const int cache_elems = kNumBlocks * kBlockSize * head_size;
+
+  // Fixed LCG, so the inputs are the same on every platform.
+  uint32_t state = 12345u;
+  auto uniform = [&state](float std_dev) {
+    state = state * 1664525u + 1013904223u;
+    const float u = static_cast<float>(state >> 8) / static_cast<float>(1u << 24);
+    return (2.0f * u - 1.0f) * std_dev * std::sqrt(3.0f);
+  };
+  auto round_fp16 = [](std::vector<float>& v) {
+    for (float& x : v) x = MLFloat16(x).ToFloat();
+  };
+
+  std::vector<float> query(kTokens * head_size), key(kTokens * head_size), value(kTokens * head_size);
+  std::vector<float> key_cache(cache_elems, 0.0f), value_cache(cache_elems, 0.0f);
+  for (float& x : query) x = uniform(query_std);
+  for (int i = 0; i < kPast * head_size; ++i) {
+    key_cache[i] = uniform(1.0f);
+    value_cache[i] = uniform(1.0f);
+  }
+  for (int i = 0; i < kTokens * head_size; ++i) {
+    key[i] = uniform(1.0f);
+    value[i] = uniform(1.0f);
+  }
+  round_fp16(query);
+  round_fp16(key);
+  round_fp16(value);
+  round_fp16(key_cache);
+  round_fp16(value_cache);
+
+  std::vector<int32_t> block_table(kNumBlocks);
+  std::iota(block_table.begin(), block_table.end(), 0);
+  std::vector<float> all_k(key_cache.begin(), key_cache.begin() + kPast * head_size);
+  std::vector<float> all_v(value_cache.begin(), value_cache.begin() + kPast * head_size);
+  all_k.insert(all_k.end(), key.begin(), key.end());
+  all_v.insert(all_v.end(), value.begin(), value.end());
+
+  const double scale = 1.0 / std::sqrt(static_cast<double>(head_size));
+  std::vector<float> expected(kTokens * head_size);
+  std::vector<double> scores(kTotal);
+  for (int t = 0; t < kTokens; ++t) {
+    const int visible = kPast + t + 1;
+    double max_score = -std::numeric_limits<double>::infinity();
+    for (int s = 0; s < visible; ++s) {
+      double dot = 0.0;
+      for (int d = 0; d < head_size; ++d) {
+        dot += static_cast<double>(query[t * head_size + d]) * all_k[s * head_size + d];
+      }
+      scores[s] = dot * scale;
+      max_score = std::max(max_score, scores[s]);
+    }
+    double sum = 0.0;
+    for (int s = 0; s < visible; ++s) {
+      scores[s] = std::exp(scores[s] - max_score);
+      sum += scores[s];
+    }
+    for (int d = 0; d < head_size; ++d) {
+      double acc = 0.0;
+      for (int s = 0; s < visible; ++s) acc += scores[s] * all_v[s * head_size + d];
+      expected[t * head_size + d] = static_cast<float>(acc / sum);
+    }
+  }
+
+  OpTester test("PagedAttention", 1, kMSDomain);
+  test.AddAttribute<int64_t>("num_heads", 1);
+  test.AddAttribute<int64_t>("kv_num_heads", 1);
+  test.AddAttribute<float>("scale", 0.0f);
+  test.AddAttribute<int64_t>("is_causal", 1);
+  test.AddAttribute<int64_t>("do_rotary", 0);
+  test.AddInput<MLFloat16>("query", {kTokens, head_size}, FloatsToMLFloat16s(query));
+  test.AddInput<MLFloat16>("key", {kTokens, head_size}, FloatsToMLFloat16s(key));
+  test.AddInput<MLFloat16>("value", {kTokens, head_size}, FloatsToMLFloat16s(value));
+  test.AddInput<MLFloat16>("key_cache", {kNumBlocks, kBlockSize, 1, head_size}, FloatsToMLFloat16s(key_cache));
+  test.AddInput<MLFloat16>("value_cache", {kNumBlocks, kBlockSize, 1, head_size}, FloatsToMLFloat16s(value_cache));
+  test.AddInput<int32_t>("cumulative_sequence_length", {2}, {0, kTokens});
+  test.AddInput<int32_t>("past_seqlens", {1}, {kPast});
+  test.AddInput<int32_t>("block_table", {1, kNumBlocks}, block_table);
+  test.AddOptionalInputEdge<MLFloat16>();  // cos_cache
+  test.AddOptionalInputEdge<MLFloat16>();  // sin_cache
+  test.AddOutput<MLFloat16>("output", {kTokens, head_size}, FloatsToMLFloat16s(expected));
+
+  // RMS error relative to the RMS of the reference. The max error is dominated by outputs near zero.
+  test.SetCustomOutputVerifier([&](const std::vector<OrtValue>& fetches, const std::string& /*provider*/) {
+    const auto* out = fetches[0].Get<Tensor>().Data<MLFloat16>();
+    double err2 = 0.0, ref2 = 0.0;
+    for (size_t i = 0; i < expected.size(); ++i) {
+      const double got = out[i].ToFloat();
+      ASSERT_TRUE(std::isfinite(got)) << "non-finite output at " << i;
+      err2 += (got - expected[i]) * (got - expected[i]);
+      ref2 += static_cast<double>(expected[i]) * expected[i];
+    }
+    const double rms_error = std::sqrt(err2 / ref2);
+    EXPECT_LT(rms_error, error_limit) << "head size " << head_size << ", query std " << query_std << ": RMS error "
+                                      << 100.0 * rms_error << "%";
+  });
+  test.ConfigEp(std::move(webgpu_ep)).RunWithConfig();
+}
+
+}  // namespace
+
+// The error must not grow with the context length, for attention concentrated on a few keys and spread over many.
+TEST(PagedAttention, WebGpu_Prefill_LongContextAccuracy) {
+  for (int head_size : {64, 128, 256}) {
+    RunLongContextPrefillAccuracyCase(head_size, 4.0f);
+    RunLongContextPrefillAccuracyCase(head_size, 0.5f);
+  }
 }
 
 namespace {

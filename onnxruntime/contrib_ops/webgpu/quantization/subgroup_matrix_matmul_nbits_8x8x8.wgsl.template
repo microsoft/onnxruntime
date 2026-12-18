@@ -25,7 +25,7 @@ alias compute_precision = output_element_t;
 
 var<workgroup> tile_A: array<compute_precision, tile_rows * tile_k>;       // 32 x 32 - RxC
 var<workgroup> tile_B: array<compute_precision, tile_cols * tile_k>;       // 64 x 32 - RxC
-var<workgroup> scratch: array<array<array<compute_precision, 64>, 4>, 4>;  // 64 * 4 * 4
+var<workgroup> scratch: array<array<array<f32, 64>, 4>, 4>;  // 64 * 4 * 4
 
 fn loadSHMA(tile_base: u32, k_idx: u32, row: u32, c_idx:u32) {
     let a_global = tile_base + row;
@@ -136,15 +136,15 @@ fn storeOutput(offset:u32, row: u32, col:u32, src_slot:u32, row_limit:i32) {
     let col_base = offset % uniforms.N + uniforms.weight_idx * uniforms.N;
 #endif
 
-    output.setByOffset(offset + row * uniforms.N + col, output_element_t(scratch[src_slot][0][row * 8 + col]) + bias[col_base + col]);
-    output.setByOffset(offset + row * uniforms.N + col + 8, output_element_t(scratch[src_slot][1][row * 8 + col]) + bias[col_base + col + 8]);
-    output.setByOffset(offset + row * uniforms.N + col + 16, output_element_t(scratch[src_slot][2][row * 8 + col]) + bias[col_base + col + 16]);
-    output.setByOffset(offset + row * uniforms.N + col + 24, output_element_t(scratch[src_slot][3][row * 8 + col]) + bias[col_base + col + 24]);
+    output.setByOffset(offset + row * uniforms.N + col, output_element_t(scratch[src_slot][0][row * 8 + col] + f32(bias[col_base + col])));
+    output.setByOffset(offset + row * uniforms.N + col + 8, output_element_t(scratch[src_slot][1][row * 8 + col] + f32(bias[col_base + col + 8])));
+    output.setByOffset(offset + row * uniforms.N + col + 16, output_element_t(scratch[src_slot][2][row * 8 + col] + f32(bias[col_base + col + 16])));
+    output.setByOffset(offset + row * uniforms.N + col + 24, output_element_t(scratch[src_slot][3][row * 8 + col] + f32(bias[col_base + col + 24])));
 
-    output.setByOffset(offset + row * uniforms.N + col2, output_element_t(scratch[src_slot][0][row * 8 + col2]) + bias[col_base + col2]);
-    output.setByOffset(offset + row * uniforms.N + col2 + 8, output_element_t(scratch[src_slot][1][row * 8 + col2]) + bias[col_base + col2 + 8]);
-    output.setByOffset(offset + row * uniforms.N + col2 + 16, output_element_t(scratch[src_slot][2][row * 8 + col2]) + bias[col_base + col2 + 16]);
-    output.setByOffset(offset + row * uniforms.N + col2 + 24, output_element_t(scratch[src_slot][3][row * 8 + col2]) + bias[col_base + col2 + 24]);
+    output.setByOffset(offset + row * uniforms.N + col2, output_element_t(scratch[src_slot][0][row * 8 + col2] + f32(bias[col_base + col2])));
+    output.setByOffset(offset + row * uniforms.N + col2 + 8, output_element_t(scratch[src_slot][1][row * 8 + col2] + f32(bias[col_base + col2 + 8])));
+    output.setByOffset(offset + row * uniforms.N + col2 + 16, output_element_t(scratch[src_slot][2][row * 8 + col2] + f32(bias[col_base + col2 + 16])));
+    output.setByOffset(offset + row * uniforms.N + col2 + 24, output_element_t(scratch[src_slot][3][row * 8 + col2] + f32(bias[col_base + col2 + 24])));
 #else
     output.setByOffset(offset + row * uniforms.N + col, output_element_t(scratch[src_slot][0][row * 8 + col]));
     output.setByOffset(offset + row * uniforms.N + col + 8, output_element_t(scratch[src_slot][1][row * 8 + col]));
@@ -159,18 +159,10 @@ fn storeOutput(offset:u32, row: u32, col:u32, src_slot:u32, row_limit:i32) {
 }
 
 #if has_qlora_up
-alias QLoRAElement = compute_precision;
-const kQLoRAMatM = 8u;
-const kQLoRAMatN = 8u;
 const kQLoRAAddCount = 4u;
-const kQLoRABaseCapacity = tile_cols * tile_k;
-const kQLoRADeltaCapacity = tile_rows * tile_k;
-const kQLoRASubgroups = 4u;
-#include "quantization/subgroup_matrix_qlora_add.wgsl.template"
+alias QLoRAMatGroup = array<subgroup_matrix_result<f32, 8, 8>, kQLoRAAddCount>;
 
-fn qlora_up(base: QLoRAMatGroup, a_offset: u32, b_offset: u32,
-            a_global_base: u32, b_global_base: u32, local_idx: u32,
-            subgroup: u32, lane: u32, lanes: u32) -> QLoRAMatGroup {
+fn load_qlora_tiles(a_global_base: u32, b_global_base: u32, local_idx: u32) {
   for (var idx = local_idx; idx < tile_rows * tile_k; idx += workgroup_size_x) {
     let row = idx / tile_k;
     let col = idx % tile_k;
@@ -191,26 +183,30 @@ fn qlora_up(base: QLoRAMatGroup, a_offset: u32, b_offset: u32,
       tile_B[idx] = compute_precision(0);
     }
   }
-  workgroupBarrier();
+}
 
-
-  var delta: QLoRAMatGroup;
+fn qlora_up(base: QLoRAMatGroup, a_offset: u32, b_offset: u32) -> QLoRAMatGroup {
+  // Accumulate the up projection into the FP32 base.
+  var accum = base;
   for (var k = 0u; k < tile_k; k += 8u) {
     let a = subgroupMatrixLoad<subgroup_matrix_left<compute_precision, 8, 8>, row_major>(
         &tile_A, a_offset + k, tile_k);
     for (var n = 0u; n < kQLoRAAddCount; n++) {
       let b = subgroupMatrixLoad<subgroup_matrix_right<compute_precision, 8, 8>, col_major>(
           &tile_B, b_offset + n * 8u * tile_k + k, tile_k);
-      delta[n] = subgroupMatrixMultiplyAccumulate(a, b, delta[n]);
+      accum[n] = subgroupMatrixMultiplyAccumulate(a, b, accum[n]);
     }
   }
-  return qlora_add(base, delta, &tile_B, &tile_A, subgroup, lane, lanes);
+  return accum;
 }
 #endif
 
 $MAIN {
-  let a_global_base = workgroup_id.y * tile_rows;
-  let b_global_base = workgroup_id.x * tile_cols;
+  let m_tile = workgroup_idx / uniforms.num_N_tile;
+  if (m_tile >= uniforms.num_M_tile) { return; }
+  let n_tile = workgroup_idx % uniforms.num_N_tile;
+  let a_global_base = m_tile * tile_rows;
+  let b_global_base = n_tile * tile_cols;
 
   let subtile_id =  u32(local_idx / sg_size);
   let subtile_idx = u32(subtile_id / 2);
@@ -218,14 +214,14 @@ $MAIN {
   let base_A = subtile_idy * subtile_rows;
   let base_B = subtile_idx * subtile_cols;
 
-  var matC00: subgroup_matrix_result<compute_precision, 8, 8>;
-  var matC01: subgroup_matrix_result<compute_precision, 8, 8>;
-  var matC02: subgroup_matrix_result<compute_precision, 8, 8>;
-  var matC03: subgroup_matrix_result<compute_precision, 8, 8>;
-  var matC10: subgroup_matrix_result<compute_precision, 8, 8>;
-  var matC11: subgroup_matrix_result<compute_precision, 8, 8>;
-  var matC12: subgroup_matrix_result<compute_precision, 8, 8>;
-  var matC13: subgroup_matrix_result<compute_precision, 8, 8>;
+  var matC00: subgroup_matrix_result<f32, 8, 8>;
+  var matC01: subgroup_matrix_result<f32, 8, 8>;
+  var matC02: subgroup_matrix_result<f32, 8, 8>;
+  var matC03: subgroup_matrix_result<f32, 8, 8>;
+  var matC10: subgroup_matrix_result<f32, 8, 8>;
+  var matC11: subgroup_matrix_result<f32, 8, 8>;
+  var matC12: subgroup_matrix_result<f32, 8, 8>;
+  var matC13: subgroup_matrix_result<f32, 8, 8>;
   for (var kidx: u32 = 0; kidx < uniforms.K; kidx += tile_k) {
       // Load Phase
       loadSHMA(a_global_base, kidx, local_idx/4, local_idx%4);
@@ -263,16 +259,15 @@ $MAIN {
   }
 
 #if has_qlora_up
-  let row0 = qlora_up(QLoRAMatGroup(matC00, matC01, matC02, matC03),
-                       (subtile_idy * subtile_rows + 0u) * tile_k, subtile_idx * subtile_cols * tile_k,
-                       a_global_base, b_global_base, local_idx, subtile_id, sg_id, sg_size);
+  // Both row groups read the same adapter tiles, and output stores use separate scratch.
+  load_qlora_tiles(a_global_base, b_global_base, local_idx);
+  workgroupBarrier();
+  let row0 = qlora_up(QLoRAMatGroup(matC00, matC01, matC02, matC03), base_A * tile_k, base_B * tile_k);
   matC00 = row0[0];
   matC01 = row0[1];
   matC02 = row0[2];
   matC03 = row0[3];
-  let row1 = qlora_up(QLoRAMatGroup(matC10, matC11, matC12, matC13),
-                       (subtile_idy * subtile_rows + 8u) * tile_k, subtile_idx * subtile_cols * tile_k,
-                       a_global_base, b_global_base, local_idx, subtile_id, sg_id, sg_size);
+  let row1 = qlora_up(QLoRAMatGroup(matC10, matC11, matC12, matC13), (base_A + 8u) * tile_k, base_B * tile_k);
   matC10 = row1[0];
   matC11 = row1[1];
   matC12 = row1[2];
