@@ -2561,6 +2561,8 @@ TEST(CApiTest, basic_cuda_graph) {
 
 #if defined(USE_CUDA) || defined(USE_TENSORRT)
   ASSERT_EQ(cudaSuccess, cudaMemcpy(input_data.get(), x_values.data(), sizeof(float) * x_values.size(), cudaMemcpyHostToDevice));
+  // Pageable uploads may still be pending on the default stream when the EP's nonblocking stream starts.
+  ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(nullptr));
 #elif defined(USE_DML)
   ComPtr<ID3D12Resource> input_resource;
   Ort::ThrowOnError(ort_dml_api->GetD3D12ResourceFromAllocation(allocator, input_data.get(), &input_resource));
@@ -2626,6 +2628,7 @@ TEST(CApiTest, basic_cuda_graph) {
 
 #if defined(USE_CUDA) || defined(USE_TENSORRT)
   ASSERT_EQ(cudaSuccess, cudaMemcpy(input_data.get(), x_values.data(), sizeof(float) * x_values.size(), cudaMemcpyHostToDevice));
+  ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(nullptr));
 #elif defined(USE_DML)
   UploadDataToDml(dml_objects, input_resource.Get(), gsl::make_span(reinterpret_cast<const std::byte*>(x_values.data()), sizeof(float) * x_values.size()));
 #endif
