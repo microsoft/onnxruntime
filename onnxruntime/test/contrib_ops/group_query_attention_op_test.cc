@@ -6610,7 +6610,8 @@ static void RunDenseMatrixDecodeGraphCaptureReplayTest(bool shared_kv) {
     const float weight = pos % 64 == 0 ? 0.5f : 0.0625f * static_cast<float>(pos % 7 - 3);
     return MLFloat16(sign * weight + 0.015625f * static_cast<float>((pos + channel / 2) % 5 - 2));
   };
-  const InlinedVector<MLFloat16> v(kv_shape.Size(), MLFloat16(0.25f));
+  const MLFloat16 new_value(0.25f);
+  const InlinedVector<MLFloat16> v(kv_shape.Size(), new_value);
   InlinedVector<MLFloat16> pk(cache_shape.Size());
   InlinedVector<MLFloat16> pv(cache_shape.Size());
   for (int h = 0; h < kv_heads; ++h) {
@@ -6731,7 +6732,7 @@ static void RunDenseMatrixDecodeGraphCaptureReplayTest(bool shared_kv) {
             k[h * head_size + d] = element;
             reference_key[offset + d] = element;
           }
-          std::copy_n(v.data() + h * head_size, head_size, reference_value.begin() + offset);
+          std::fill_n(reference_value.begin() + offset, head_size, new_value);
         }
         copy_to_gpu(k.data(), *key.GetMutable<Tensor>());
       }
