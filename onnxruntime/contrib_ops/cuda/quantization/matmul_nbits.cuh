@@ -18,6 +18,7 @@ constexpr bool IsSupportedSingleRowGemvShape(bool has_zero_points, int m, int n,
 
 inline constexpr int kMatMul8BitsDefaultMaxRows = 5;
 inline constexpr int kMatMul8BitsSm121Fp16MaxRows = 8;
+inline constexpr int kMatMul8BitsFp32MaxRows = 32;
 
 constexpr bool IsMatMul8BitsSmallM(
     int m,

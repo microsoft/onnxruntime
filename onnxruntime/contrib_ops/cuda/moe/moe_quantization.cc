@@ -28,6 +28,7 @@
 #include "contrib_ops/cuda/llm/fpA_intB_gemm_preprocessors.h"
 #include "contrib_ops/cuda/llm/moe_gemm/moe_gemv.h"
 #include "contrib_ops/cuda/llm/moe_gemm/moe_gemv_fp4.h"
+#include "contrib_ops/cuda/bert/wide_residual_norm_impl.h"
 #include "contrib_ops/cuda/llm/moe_gemm/moe_int2_prefill.h"
 #include "contrib_ops/cuda/llm/moe_gemm/moe_util_kernels.h"
 #include "contrib_ops/cuda/quantization/dequantize_blockwise.cuh"
@@ -39,6 +40,7 @@
 #include "contrib_ops/cpu/utils/debug_macros.h"
 
 #include <algorithm>
+#include <cmath>
 #include <optional>
 #include <array>
 #include <cstring>
@@ -1773,6 +1775,10 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
   // GEGLU shares gated shapes, not the SwiGLU-only GEMV/prefill implementations.
   const bool is_fused_gated = is_fused_swiglu ||
                               activation_type_ == onnxruntime::llm::kernels::cutlass_kernels::ActivationType::Geglu;
+  // Squared ReLU (optionally soft-clamped by swiglu_limit) is not gated: the FP4 decode GEMV runs FC1 with N =
+  // inter_size and applies the activation in a separate elementwise pass.
+  const bool is_relu2_gemv =
+      activation_type_ == onnxruntime::llm::kernels::cutlass_kernels::ActivationType::Relu2;
   MoEParameters moe_params;
   // Prefer the cached shapes when PrePack consumed the source initializer.
   const TensorShape& fc1_shape = weights_consumed_by_prepack ? fc1_weights_shape_ : fc1_experts_weights->Shape();
@@ -2108,11 +2114,11 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
       (k_ == 1 || k_ == 2 || k_ == 4 || k_ == 6 || k_ == 8 || k_ == 10) &&
       moe_params.num_experts <= 1022;
   if (!use_fp4_deep_gemm && (offload_backend_ == nullptr || has_offload_full_view) && is_fp4_family &&
-      fp4_decode_regime && enable_fp4_gemv_ && is_fused_swiglu && fp4_gemv_buffers_ready &&
+      fp4_decode_regime && enable_fp4_gemv_ && (is_fused_swiglu || is_relu2_gemv) && fp4_gemv_buffers_ready &&
       fp4_gemv_prologue_supported) {
     namespace gemv = onnxruntime::llm::kernels::moe_gemv;
     const int64_t expanded = moe_params.num_rows * static_cast<int64_t>(k_);
-    const int64_t fc1_n = moe_params.inter_size * 2;
+    const int64_t fc1_n = is_relu2_gemv ? moe_params.inter_size : moe_params.inter_size * 2;
     const int gemv_group_size = is_nvfp4 ? 16 : 32;
     const int64_t max_gemv_rows =
         (use_raw_nvfp4_gemv && nvfp4_weights_row_major_ && !is_fp16_ && sm_ >= 89) ? int64_t{4096} : int64_t{256};
@@ -3286,7 +3292,7 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
     const int64_t expanded = num_rows * static_cast<int64_t>(k_);
     const int64_t hidden = moe_params.hidden_size;
     const int64_t inter = moe_params.inter_size;
-    const int64_t fc1_n = inter * 2;
+    const int64_t fc1_n = is_relu2_gemv ? inter : inter * 2;
     // MXFP4 uses block size 32 (e2m1 + e8m0); NVFP4 uses block size 16 (e2m1 + e4m3).
     const int gemv_group_size = is_nvfp4 ? 16 : 32;
     // When the SM80 grouped-GEMM prefill repurposes gemv_fp4_fc*_weights_ for its pair-
@@ -3481,7 +3487,8 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
         fp4_gemv_pdl && use_raw_nvfp4_gemv && nvfp4_weights_row_major_ && sm_ >= 90;
     auto run_fused = [&](auto* t_ptr) {
       using T = std::remove_pointer_t<decltype(t_ptr)>;
-      const bool skip_expand = fp4_gemv_skip_expand_;
+      // The plain (non-SwiGLU) FC1 GEMV reads permuted rows, so relu2 always expands the input first.
+      const bool skip_expand = fp4_gemv_skip_expand_ && !is_relu2_gemv;
       if (!skip_expand) {
         ck::expandInputRowsKernelLauncher<T, T>(
             static_cast<const T*>(input->DataRaw()), static_cast<T*>(p_act_buf.get()),
@@ -3490,6 +3497,19 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
       }
 
       auto launch_fc1 = [&](MoeGemvConfig cfg, bool pdl = false) {
+        if (is_relu2_gemv) {
+          gemv::launch_moe_gemv_fp4_symmetric<T>(
+              static_cast<const T*>(p_act_buf.get()), gemv_fc1_weight,
+              static_cast<const T*>(gemv_fp4_fc1_scales_.get()), gemv_fc1_raw_block_scales,
+              gemv_fc1_raw_global_scales, static_cast<const T*>(fc1_bias), static_cast<T*>(p_fc1_buf.get()),
+              p_efto, p_exp, num_experts, expanded, inter, hidden, gemv_group_size, sm_, cfg,
+              fc1_gemv_sm80_layout, use_raw_nvfp4_gemv, stream, nvfp4_weights_row_major_,
+              nvfp4_fc1_decode_scale_eligible_, &fc1_used_decode, pdl);
+          const float clamp = std::isfinite(swiglu_limit_) && swiglu_limit_ > 0.0f ? swiglu_limit_ : 0.0f;
+          ORT_THROW_IF_ERROR(LaunchSquaredRelu<T>(stream, static_cast<const T*>(p_fc1_buf.get()),
+                                                  static_cast<T*>(p_fc1_buf.get()), expanded * inter, clamp));
+          return;
+        }
         gemv::launch_moe_gemv_fp4_symmetric_interleaved_swiglu<T>(
             skip_expand ? static_cast<const T*>(input->DataRaw()) : static_cast<const T*>(p_act_buf.get()),
             gemv_fc1_weight,

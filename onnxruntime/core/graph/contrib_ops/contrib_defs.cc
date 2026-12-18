@@ -2483,7 +2483,9 @@ static OpSchema QMoESchema() {
                           AttributeProto::INT,
                           static_cast<int64_t>(0))
                     .Attr("swiglu_limit",
-                          "The limit used to clamp inputs in SwiGLU. It is infinite when limit is not provided. Does not affect GEGLU.",
+                          "The limit used to clamp inputs in SwiGLU. It is infinite when limit is not provided. Does not affect GEGLU. "
+                          "With activation_type='relu2' on CUDA, a finite positive value c selects the soft-clamped squared ReLU "
+                          "relu(c * tanh(x / c))^2.",
                           AttributeProto::FLOAT,
                           OPTIONAL_VALUE)
                     .Attr("swiglu_limit_after_activation",

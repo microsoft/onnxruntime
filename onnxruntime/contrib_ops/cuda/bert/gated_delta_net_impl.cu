@@ -2143,13 +2143,19 @@ static Status LaunchGatedDeltaNetTypedGates(const Descriptor& desc, const Plan& 
       p.short_row_tail_pass = plan.short_row_tail_pass;
       const int dvb = plan.v_block == 32 ? 32 : kDVB;
       const dim3 grid(desc.batch, desc.num_heads_v, desc.head_size_v / dvb);
-      auto launch_chunked = [&]<int BT, Bf16Precision kPrec, int DVB>() -> Status {
+      auto launch_chunked_dv = [&]<int DV, int BT, Bf16Precision kPrec, int DVB>() -> Status {
         static DynamicSmemConfig smem_config;
         ORT_RETURN_IF_ERROR(SetMaxDynamicSmem(
-            GatedDeltaNetChunkedKernel<T, 128, 128, BT, InputTypeGates, kPrec, DVB>, plan.smem_bytes, smem_config));
-        GatedDeltaNetChunkedKernel<T, 128, 128, BT, InputTypeGates, kPrec, DVB>
+            GatedDeltaNetChunkedKernel<T, 128, DV, BT, InputTypeGates, kPrec, DVB>, plan.smem_bytes, smem_config));
+        GatedDeltaNetChunkedKernel<T, 128, DV, BT, InputTypeGates, kPrec, DVB>
             <<<grid, kChunkedThreads, plan.smem_bytes, stream>>>(pack, p);
         return CUDA_CALL(cudaGetLastError());
+      };
+      auto launch_chunked = [&]<int BT, Bf16Precision kPrec, int DVB>() -> Status {
+        if (desc.head_size_v == 64) {
+          return launch_chunked_dv.template operator()<64, BT, kPrec, DVB>();
+        }
+        return launch_chunked_dv.template operator()<128, BT, kPrec, DVB>();
       };
       auto dispatch_prec = [&]<int BT, int DVB>() -> Status {
         if constexpr (std::is_same_v<T, __nv_bfloat16>) {
@@ -2179,8 +2185,6 @@ static Status LaunchGatedDeltaNetTypedGates(const Descriptor& desc, const Plan& 
 
       // The rows the pass above skipped are emitted by the recurrent engine. Same stream, and
       // the two row sets are disjoint, so the merged result is deterministic.
-      // The chunked engine only accepts head_size_qk == head_size_v == 128, so the warp
-      // kernel is always the right shape here.
       return LaunchRecurrent<T, InputTypeGates>(desc, /*warp_specialized=*/true, pack, p,
                                                 max_shared_memory_per_block, stream);
     }
