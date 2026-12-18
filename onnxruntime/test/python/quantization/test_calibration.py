@@ -605,6 +605,30 @@ class TestCalibrationCache(unittest.TestCase):
         np.testing.assert_array_almost_equal(loaded["y"].hist, hist)
         np.testing.assert_array_almost_equal(loaded["y"].hist_edges, hist_edges)
 
+    def test_percentile_cache_preserves_histogram(self):
+        model_path = Path(self._tmp_dir.name) / "percentile.onnx"
+        self._make_simple_model(str(model_path))
+        data_reader = TestDataReader()
+        values = np.arange(-4, 5, dtype=np.float32).reshape(1, 3, 1, 3)
+        data_reader.input_data_list = [values]
+
+        for symmetric in (False, True):
+            with self.subTest(symmetric=symmetric):
+                data_reader.rewind()
+                calibrator = create_calibrator(
+                    model_path,
+                    augmented_model_path=Path(self._tmp_dir.name) / "augmented.onnx",
+                    calibrate_method=CalibrationMethod.Percentile,
+                    extra_options={"num_bins": 4, "symmetric": symmetric},
+                )
+                calibrator.collect_data(data_reader)
+                cache_path = Path(self._tmp_dir.name) / "percentile.json"
+                save_tensors_data(calibrator.compute_data(), cache_path)
+                cached = load_tensors_data(cache_path)["input"]
+                counts, edges = np.histogram(np.abs(values) if symmetric else values, bins=4)
+                np.testing.assert_array_equal(cached.hist, counts)
+                np.testing.assert_array_equal(cached.bins, edges)
+
     def test_load_tensors_data_invalid_path(self):
         bogus = Path(self._tmp_dir.name) / "does_not_exist.json"
         with self.assertRaises(FileNotFoundError):
