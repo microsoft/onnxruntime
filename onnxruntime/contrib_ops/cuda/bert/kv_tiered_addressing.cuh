@@ -8,9 +8,6 @@
 
 #include <cuda_runtime.h>
 #include <cstdint>
-#ifdef __CUDACC__
-#include "core/providers/cuda/cu_inc/cub.cuh"
-#endif
 
 namespace onnxruntime {
 namespace contrib {
@@ -37,6 +34,15 @@ struct KvTieredSet {
   KvTieredPools v_side;
 };
 
+// Size of the staging plan's page-dedup table: a power of two at least twice the live host-page bound.
+inline int32_t KvStageHashCapacity(int64_t live_page_bound) {
+  int64_t capacity = 32;
+  while (capacity < 2 * live_page_bound && capacity < (int64_t{1} << 30)) {
+    capacity <<= 1;
+  }
+  return static_cast<int32_t>(capacity);
+}
+
 #ifdef __CUDACC__
 
 __device__ __forceinline__ const uint8_t* ResolveBlock(const KvTieredPools& p, int32_t entry) {
@@ -62,34 +68,51 @@ __global__ void SanitizeTieredBlockTableKernel(const int32_t* __restrict__ block
 }
 
 // Phase 1 of device-side capturable staging gather (single CTA). Preserves device ids (< dev_blocks) and -1, and
-// gives every DISTINCT live host page one stage slot, so sequences sharing a prefix share its slot. Slots are assigned
-// in host-id order; pages beyond max_stage_blocks are not staged and are rewritten to
-// dev_blocks + max_stage_blocks + host_id, which ResolveBlock reads directly from the host pool.
-// host_slot_map is scratch of host_blocks ints. host_id_list[slot] = host id of the page staged in `slot`.
-// ctl[0] = staged pages; ctl[1] = distinct live host pages.
+// gives every DISTINCT live host page one stage slot, so sequences sharing a prefix share its slot. Pages are
+// deduplicated through an open-addressing table sized from the live-page bound (see KvStageHashCapacity), so planning
+// cost and scratch scale with the active context rather than with the host pool. Pages beyond max_stage_blocks, or
+// pages that find no table entry, are not staged and are rewritten to dev_blocks + max_stage_blocks + host_id, which
+// ResolveBlock reads directly from the host pool.
+// hash_table holds 2 * hash_capacity ints (host ids, then stage slots). host_id_list[slot] = host id staged in `slot`.
+// ctl[0] = staged pages; ctl[1] = distinct live host pages that were assigned a table entry.
 constexpr int kKvStagePlanThreads = 256;
+
+// Full 32-bit avalanche (murmur3 fmix32) before masking: a plain multiplicative hash keeps host ids that differ by a
+// multiple of the power-of-two capacity (e.g. per-sequence page regions) on the same start slot.
+__device__ __forceinline__ uint32_t KvStageHashSlot(int32_t host_id, int32_t hash_capacity) {
+  uint32_t h = static_cast<uint32_t>(host_id);
+  h ^= h >> 16;
+  h *= 0x85ebca6bu;
+  h ^= h >> 13;
+  h *= 0xc2b2ae35u;
+  h ^= h >> 16;
+  return h & static_cast<uint32_t>(hash_capacity - 1);
+}
 
 __global__ void KvStageBuildPlanKernel(const int32_t* __restrict__ block_table,
                                        const int32_t* __restrict__ cumulative_seqlens_kv,
                                        int32_t* __restrict__ rewritten_block_table,
                                        int32_t* __restrict__ host_id_list,
-                                       int32_t* __restrict__ host_slot_map,
+                                       int32_t* __restrict__ hash_table,
                                        int32_t* __restrict__ ctl,
+                                       int32_t hash_capacity,
                                        int32_t batch_size,
                                        int32_t max_num_blocks_per_seq,
                                        int32_t block_size,
                                        int32_t dev_blocks,
                                        int32_t host_blocks,
                                        int32_t max_stage_blocks) {
-  using BlockScan = cub::BlockScan<int32_t, kKvStagePlanThreads>;
-  __shared__ typename BlockScan::TempStorage scan_storage;
-
-  for (int32_t h = threadIdx.x; h < host_blocks; h += kKvStagePlanThreads) {
-    host_slot_map[h] = 0;
+  __shared__ int32_t distinct_pages;
+  int32_t* keys = hash_table;
+  int32_t* slots = hash_table + hash_capacity;
+  for (int32_t h = threadIdx.x; h < hash_capacity; h += kKvStagePlanThreads) {
+    keys[h] = -1;
   }
+  if (threadIdx.x == 0) distinct_pages = 0;
   __syncthreads();
 
-  // Mark live host pages; device ids, -1, and out-of-range host ids are final already.
+  // Insert each distinct live host page once; its inserter assigns the next stage slot. Device ids, -1, and
+  // out-of-range host ids are final already.
   const int64_t total = static_cast<int64_t>(batch_size) * max_num_blocks_per_seq;
   for (int64_t idx = threadIdx.x; idx < total; idx += kKvStagePlanThreads) {
     const int32_t b = static_cast<int32_t>(idx / max_num_blocks_per_seq);
@@ -99,34 +122,27 @@ __global__ void KvStageBuildPlanKernel(const int32_t* __restrict__ block_table,
     const int32_t id = block_table[idx];
     if (j >= live_blocks || id < dev_blocks) {
       rewritten_block_table[idx] = id;
-    } else if (id - dev_blocks >= host_blocks) {
+      continue;
+    }
+    const int32_t host_id = id - dev_blocks;
+    if (host_id >= host_blocks) {
       rewritten_block_table[idx] = -1;
-    } else {
-      atomicExch(&host_slot_map[id - dev_blocks], 1);
+      continue;
+    }
+    uint32_t pos = KvStageHashSlot(host_id, hash_capacity);
+    for (int32_t probe = 0; probe < hash_capacity; ++probe) {
+      const int32_t prev = atomicCAS(&keys[pos], -1, host_id);
+      if (prev == -1) {
+        const int32_t slot = atomicAdd(&distinct_pages, 1);
+        slots[pos] = slot < max_stage_blocks ? slot : -1;
+        if (slot < max_stage_blocks) host_id_list[slot] = host_id;
+        break;
+      }
+      if (prev == host_id) break;
+      pos = (pos + 1) & static_cast<uint32_t>(hash_capacity - 1);
     }
   }
   __syncthreads();
-
-  // Compact the marked pages into stage slots (or -1 = read from the host pool).
-  int32_t running = 0;
-  for (int32_t base = 0; base < host_blocks; base += kKvStagePlanThreads) {
-    const int32_t h = base + static_cast<int32_t>(threadIdx.x);
-    const int32_t used = h < host_blocks ? host_slot_map[h] : 0;
-    int32_t offset = 0;
-    int32_t tile_total = 0;
-    BlockScan(scan_storage).ExclusiveSum(used, offset, tile_total);
-    if (used) {
-      const int32_t slot = running + offset;
-      if (slot < max_stage_blocks) {
-        host_id_list[slot] = h;
-        host_slot_map[h] = slot;
-      } else {
-        host_slot_map[h] = -1;
-      }
-    }
-    running += tile_total;
-    __syncthreads();  // scan_storage reuse
-  }
 
   for (int64_t idx = threadIdx.x; idx < total; idx += kKvStagePlanThreads) {
     const int32_t b = static_cast<int32_t>(idx / max_num_blocks_per_seq);
@@ -136,13 +152,23 @@ __global__ void KvStageBuildPlanKernel(const int32_t* __restrict__ block_table,
     const int32_t id = block_table[idx];
     if (j < live_blocks && id >= dev_blocks && id - dev_blocks < host_blocks) {
       const int32_t host_id = id - dev_blocks;
-      const int32_t slot = host_slot_map[host_id];
+      int32_t slot = -1;
+      uint32_t pos = KvStageHashSlot(host_id, hash_capacity);
+      for (int32_t probe = 0; probe < hash_capacity; ++probe) {
+        const int32_t key = keys[pos];
+        if (key == host_id) {
+          slot = slots[pos];
+          break;
+        }
+        if (key == -1) break;
+        pos = (pos + 1) & static_cast<uint32_t>(hash_capacity - 1);
+      }
       rewritten_block_table[idx] = slot >= 0 ? dev_blocks + slot : dev_blocks + max_stage_blocks + host_id;
     }
   }
   if (threadIdx.x == 0) {
-    ctl[0] = min(running, max_stage_blocks);
-    ctl[1] = running;
+    ctl[0] = min(distinct_pages, max_stage_blocks);
+    ctl[1] = distinct_pages;
   }
 }
 

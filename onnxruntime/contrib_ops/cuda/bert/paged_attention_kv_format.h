@@ -81,12 +81,14 @@ inline size_t KvStageBytes(const KvTieredSet& pools, int32_t stage_blocks) {
 // Copies the distinct live host pages of `block_table` (up to stage_blocks of them) into `stage_base`, which must hold
 // KvStageBytes(host_pools, stage_blocks) bytes, and writes the matching tier-aware table into rewritten_block_table.
 // Pages that do not fit are read directly from the host pools, so the result never depends on the stage size.
-// host_id_list needs stage_blocks ints, host_slot_map host_blocks ints, and ctl 2 ints.
+// host_id_list needs stage_blocks ints, hash_table 2 * hash_capacity ints (KvStageHashCapacity of the live host-page
+// bound), and ctl 2 ints.
 Status LaunchKvStageGather(const int32_t* block_table,
                            const int32_t* cumulative_seqlens_kv,
                            int32_t* rewritten_block_table,
                            int32_t* host_id_list,
-                           int32_t* host_slot_map,
+                           int32_t* hash_table,
+                           int32_t hash_capacity,
                            int32_t* ctl,
                            const KvTieredSet& host_pools,
                            uint8_t* stage_base,

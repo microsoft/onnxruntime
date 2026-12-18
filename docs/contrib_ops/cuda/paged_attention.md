@@ -46,7 +46,7 @@ Binding the host pointer as ordinary CPU memory makes ORT copy the entire host t
 each run, so the staging budget below no longer bounds device memory. `attention_metadata[2] == -2`
 (append only) appends the new tokens and returns zeros on
 these paths too. Dense host-tiered attention stages the distinct live host pages of each call into
-per-call device scratch capped by `session.kv_cache.stage_bytes` (default 256 MiB) and reads any pages
+per-call device scratch capped by `ep.cuda.kv_stream_stage_bytes` (default 256 MiB) and reads any pages
 beyond the cap directly from host memory.
 `test_paged_attention_rel_fp16kv.py` covers the six presets against native BF16 for both
 full and sliding-window attention across prefill, verification, and decode, including
@@ -1169,6 +1169,11 @@ Invalid values fail session initialization rather than silently selecting a diff
 | `ep.cuda.paged_attention_enable_xqa` | `ORT_ENABLE_XQA` | `"1"` |
 | `ep.cuda.paged_attention_enable_xqa_native_kv` | `ORT_ENABLE_XQA_NATIVE_KV` | `"0"` |
 
+Host-tiered KV streaming (`session.kv_cache.streamed_inputs`) has three tuning entries without environment
+fallbacks: `ep.cuda.kv_stream_dense_mode` (`"staged"`, the default, or `"zero_copy"` for decode reads straight from
+host memory), `ep.cuda.kv_stream_zero_copy_max_query_tokens` (largest query length that uses zero-copy, default
+`"8"`), and `ep.cuda.kv_stream_stage_bytes` (per-call device staging budget, default 256 MiB). Set
+`ORT_KV_STORE_LOG=1` to print streaming telemetry when the session ends.
 For GenAI, merge these entries directly into `model.decoder.session_options` in `genai_config.json`,
 and into `model.dflash2.session_options` for an explicitly configured draft session, not into
 `provider_options`. No GenAI-specific parser change is required. Window-aware gather,

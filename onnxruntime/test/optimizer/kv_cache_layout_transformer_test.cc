@@ -467,6 +467,49 @@ TEST(KvCacheLayoutTransformerTest, PackedWithoutPastShapeInfersPhysicalPresentWi
   EXPECT_EQ(value->dim(3).dim_value(), 128);
 }
 
+// Without cache shape annotations, DynamicSparseAttention side planes follow its contiguous
+// [batch, kv_heads, capacity, side] layout rather than the paged [blocks, block_size, kv_heads, side] layout.
+TEST(KvCacheLayoutTransformerTest, UnannotatedDynamicSparseAttentionCacheUsesContiguousSideShape) {
+  auto model = BuildDynamicSparseAttentionTestModel(/*heads=*/16, /*kv_heads=*/2, /*head_dim=*/256);
+  Graph& graph = model->MainGraph();
+  for (const char* name : {"past_key_values.0.key", "past_key_values.0.value", "present.0.key", "present.0.value"}) {
+    graph.GetNodeArg(name)->ClearShape();
+  }
+  bool modified = false;
+  ASSERT_STATUS_OK(ApplyKvLayout(graph, {{kOrtSessionOptionsKvCachePreset, "nvfp4_g16"}}, modified));
+  ASSERT_TRUE(modified);
+  for (const char* name : {"past_key_values.0.key_side", "past_key_values.0.value_side"}) {
+    SCOPED_TRACE(name);
+    const NodeArg* side = graph.GetNodeArg(name);
+    ASSERT_NE(side, nullptr);
+    ASSERT_NE(side->Shape(), nullptr);
+    ASSERT_EQ(side->Shape()->dim_size(), 4);
+    EXPECT_EQ(side->Shape()->dim(0).dim_param(), "batch_size");
+    EXPECT_EQ(side->Shape()->dim(1).dim_value(), 2);
+    EXPECT_EQ(side->Shape()->dim(2).dim_param(), "cache_capacity");
+    EXPECT_EQ(side->Shape()->dim(3).dim_value(), 256 / 16);
+  }
+}
+
+// A tiered block table derived from a block table without a shape annotation keeps an unknown rank instead of
+// declaring a scalar, while host caches still mirror their device caches' shapes.
+TEST(KvCacheLayoutTransformerTest, TieringUnannotatedShapesLeaveHostShapesUnset) {
+  auto model = BuildPagedAttentionTestModel(ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16, 8, 2, 128);
+  Graph& graph = model->MainGraph();
+  graph.GetNodeArg("block_table")->ClearShape();
+  bool modified = false;
+  ASSERT_STATUS_OK(
+      ApplyKvLayout(graph, {{kOrtSessionOptionsKvCacheStreamedInputs, "past_key_values.0.key"}}, modified));
+  ASSERT_TRUE(modified);
+  const NodeArg* tiered = graph.GetNodeArg("block_table_tiered");
+  ASSERT_NE(tiered, nullptr);
+  EXPECT_EQ(tiered->Shape(), nullptr);
+  const NodeArg* host = graph.GetNodeArg("past_key_values.0.key_host");
+  ASSERT_NE(host, nullptr);
+  ASSERT_NE(host->Shape(), nullptr);
+  EXPECT_EQ(host->Shape()->dim(0).dim_param(), "num_host_blocks");
+}
+
 TEST(KvCacheLayoutTransformerTest, LegacyConstraintRejectsTieredAndAsymmetricPagedAttention) {
   for (const bool tiered : {false, true}) {
     SCOPED_TRACE(tiered);
@@ -727,25 +770,40 @@ TEST(KvCacheFormatTest, ShorthandWordsMeanTheSameEverywhere) {
   EXPECT_FALSE(ResolveKvPreset("fp8", unused));
   EXPECT_FALSE(ResolveKvPreset("nvfp4", unused));
 
-  // A granularity override selects the scale dtype of the implemented codec.
+  // A canonical spec that omits st= selects the scale dtype of the implemented codec.
   KvFormat f;
-  ASSERT_TRUE(ParseKvFormat("fp8", f, err, "per_token_head")) << err;
+  ASSERT_TRUE(ParseKvFormat("linear;elem=fp8;scale=token_head", f, err)) << err;
   EXPECT_EQ(ClassifyKvSideCodec(f, kDataTypeBFloat16).kind, KvSideCodecKind::kFp8PerTokenHeadFp16);
-  ASSERT_TRUE(ParseKvFormat("int8", f, err, "per_group:64")) << err;
+  ASSERT_TRUE(ParseKvFormat("linear;elem=int8;scale=g64", f, err)) << err;
   EXPECT_EQ(ClassifyKvSideCodec(f, kDataTypeBFloat16).kind, KvSideCodecKind::kInt8G64Fp16);
 
-  // The same holds when the shorthand comes from the preset key and only a granularity key is set.
-  for (const auto& [preset, granularity, kind] :
-       {std::tuple{"fp8", "per_token_head", KvSideCodecKind::kFp8PerTokenHeadFp16},
-        std::tuple{"int8", "per_group:64", KvSideCodecKind::kInt8G64Fp16},
-        std::tuple{"int8_g64", "per_token_head", KvSideCodecKind::kInt8PerTokenHeadFp32}}) {
-    SCOPED_TRACE(std::string(preset) + " + " + granularity);
+  // The same spec selects the same codec as one side of a preset pair.
+  for (const auto& [preset, kind] :
+       {std::tuple{"k=linear;elem=fp8;scale=token_head|v=fp8", KvSideCodecKind::kFp8PerTokenHeadFp16},
+        std::tuple{"k=linear;elem=int8;scale=g64|v=int8", KvSideCodecKind::kInt8G64Fp16},
+        std::tuple{"k=linear;elem=int8;scale=token_head|v=int8", KvSideCodecKind::kInt8PerTokenHeadFp32}}) {
+    SCOPED_TRACE(preset);
     ConfigOptions opts;
     ASSERT_STATUS_OK(opts.AddConfigEntry(kOrtSessionOptionsKvCachePreset, preset));
-    ASSERT_STATUS_OK(opts.AddConfigEntry(kOrtSessionOptionsKvCacheGranularityK, granularity));
     KvCacheLayoutConfig cfg;
     ASSERT_STATUS_OK(ParseKvCacheLayoutConfig(opts, cfg));
     EXPECT_EQ(ClassifyKvSideCodec(cfg.global_pair.k, kDataTypeBFloat16).kind, kind);
+  }
+}
+
+TEST(KvCacheFormatTest, GlobalScaleFlagRequiresExplicitBoolean) {
+  std::string err;
+  for (const auto& [value, expected] : {std::pair{"1", true}, std::pair{"true", true}, std::pair{"TRUE", true},
+                                        std::pair{"0", false}, std::pair{"false", false}}) {
+    SCOPED_TRACE(value);
+    KvFormat f;
+    ASSERT_TRUE(ParseKvFormat(std::string("linear;elem=nvfp4;scale=g16;st=fp8e4m3;gs=") + value, f, err)) << err;
+    EXPECT_EQ(f.scale.global_scale, expected);
+  }
+  for (const char* value : {"2", "treu", "", "yes"}) {
+    SCOPED_TRACE(value);
+    KvFormat f;
+    EXPECT_FALSE(ParseKvFormat(std::string("linear;elem=nvfp4;scale=g16;st=fp8e4m3;gs=") + value, f, err));
   }
 }
 
@@ -779,9 +837,27 @@ TEST(KvCacheFormatTest, RemovedEncodingsAndWindowsAreRejected) {
     EXPECT_FALSE(ParseKvFormat(spec, f, err));
   }
   KvFormat f;
-  EXPECT_FALSE(ParseKvFormat("int8", f, err, "per_token"));  // renamed to per_token_head
+  EXPECT_FALSE(ParseKvFormat("linear;elem=int8;scale=per_token", f, err));  // renamed to per_token_head
   KvCacheFormatPair pair;
   EXPECT_FALSE(ParseKvFormatPair("k=fp16|v=fp16|window=64,1024,768,kv,int8", pair, err));
+}
+
+// Unknown or removed session.kv_cache.* keys fail instead of being silently ignored.
+TEST(KvCacheFormatTest, UnknownKvCacheSessionOptionIsRejected) {
+  for (const char* key : {"session.kv_cache.format_k", "session.kv_cache.granularity_v", "session.kv_cache.log",
+                          "session.kv_cache.stage_bytes", "session.kv_cache.presett"}) {
+    SCOPED_TRACE(key);
+    ConfigOptions opts;
+    ASSERT_STATUS_OK(opts.AddConfigEntry(key, "1"));
+    EXPECT_TRUE(HasKvCacheLayoutConfig(opts));
+    KvCacheLayoutConfig cfg;
+    const Status st = ParseKvCacheLayoutConfig(opts, cfg);
+    ASSERT_FALSE(st.IsOK());
+    EXPECT_NE(st.ErrorMessage().find("Unknown KV cache session option"), std::string::npos) << st.ErrorMessage();
+  }
+  ConfigOptions strict_only;
+  ASSERT_STATUS_OK(strict_only.AddConfigEntry(kOrtSessionOptionsKvCacheStrict, "0"));
+  EXPECT_FALSE(HasKvCacheLayoutConfig(strict_only));
 }
 
 #if !defined(DISABLE_CONTRIB_OPS)
@@ -1016,7 +1092,7 @@ TEST(KvCacheLayoutTransformerTest, Int8PerChannelGraphTransformsToOtherFormatsAn
     auto model = build_int8_per_channel_model();
     Graph& g = model->MainGraph();
     bool modified = false;
-    ASSERT_STATUS_OK(ApplyKvLayout(g, {{kOrtSessionOptionsKvCacheFormatK, "int8"}, {kOrtSessionOptionsKvCacheFormatV, "int8"}, {kOrtSessionOptionsKvCacheGranularityK, "per_channel"}, {kOrtSessionOptionsKvCacheGranularityV, "per_channel"}},
+    ASSERT_STATUS_OK(ApplyKvLayout(g, {{kOrtSessionOptionsKvCachePreset, "linear;elem=int8;scale=channel"}},
                                    modified));
     ASSERT_TRUE(modified);
     const Node* pa = FindOp(g, "PagedAttention");
@@ -1032,7 +1108,7 @@ TEST(KvCacheLayoutTransformerTest, Int8PerChannelGraphTransformsToOtherFormatsAn
     auto model = build_int8_per_channel_model();
     Graph& g = model->MainGraph();
     bool modified = false;
-    const Status st = ApplyKvLayout(g, {{kOrtSessionOptionsKvCacheFormatK, "fp8_e4m3"}, {kOrtSessionOptionsKvCacheFormatV, "fp8_e4m3"}, {kOrtSessionOptionsKvCacheGranularityK, "per_channel"}, {kOrtSessionOptionsKvCacheGranularityV, "per_channel"}},
+    const Status st = ApplyKvLayout(g, {{kOrtSessionOptionsKvCachePreset, "linear;elem=fp8_e4m3;scale=channel"}},
                                     modified);
     EXPECT_EQ(st.Code(), common::INVALID_ARGUMENT) << st.ErrorMessage();
     EXPECT_FALSE(modified);
@@ -1043,7 +1119,7 @@ TEST(KvCacheLayoutTransformerTest, Int8PerChannelGraphTransformsToOtherFormatsAn
     auto model = BuildPagedAttentionTestModel(ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16, 8, 2, 128);
     Graph& g = model->MainGraph();
     bool modified = false;
-    const Status st = ApplyKvLayout(g, {{kOrtSessionOptionsKvCacheStrict, strict ? "1" : "0"}, {kOrtSessionOptionsKvCacheFormatK, "int8"}, {kOrtSessionOptionsKvCacheFormatV, "int8"}, {kOrtSessionOptionsKvCacheGranularityK, "per_channel"}, {kOrtSessionOptionsKvCacheGranularityV, "per_channel"}},
+    const Status st = ApplyKvLayout(g, {{kOrtSessionOptionsKvCacheStrict, strict ? "1" : "0"}, {kOrtSessionOptionsKvCachePreset, "linear;elem=int8;scale=channel"}},
                                     modified);
     if (strict) {
       EXPECT_EQ(st.Code(), common::INVALID_ARGUMENT) << st.ErrorMessage();
@@ -1083,7 +1159,7 @@ TEST(KvCacheLayoutTransformerTest, Int8PerChannelGraphTransformsToOtherFormatsAn
     Graph& g = model->MainGraph();
     bool modified = false;
     const Status st = ApplyKvLayout(
-        g, {{kOrtSessionOptionsKvCacheStrict, strict ? "1" : "0"}, {kOrtSessionOptionsKvCacheFormatV, "fp16"}},
+        g, {{kOrtSessionOptionsKvCacheStrict, strict ? "1" : "0"}, {kOrtSessionOptionsKvCachePreset, "k=auto|v=fp16"}},
         modified);
     if (strict) {
       EXPECT_EQ(st.Code(), common::NOT_IMPLEMENTED) << st.ErrorMessage();
@@ -1134,7 +1210,7 @@ TEST(KvCacheLayoutTransformerTest, DynamicSparseAttentionRequiresFlatPerChannelR
     ASSERT_STATUS_OK(g.Resolve());
 
     bool modified = false;
-    const Status st = ApplyKvLayout(g, {{kOrtSessionOptionsKvCacheStrict, "1"}, {kOrtSessionOptionsKvCacheFormatK, "int8"}, {kOrtSessionOptionsKvCacheFormatV, "int8"}, {kOrtSessionOptionsKvCacheGranularityK, "per_channel"}, {kOrtSessionOptionsKvCacheGranularityV, "per_channel"}},
+    const Status st = ApplyKvLayout(g, {{kOrtSessionOptionsKvCacheStrict, "1"}, {kOrtSessionOptionsKvCachePreset, "linear;elem=int8;scale=channel"}},
                                     modified);
     if (flat) {
       ASSERT_STATUS_OK(st);
@@ -2175,7 +2251,7 @@ TEST(PagedAttentionKvFormatCudaTest, TieredDenseStreamingStagedAndZeroCopyMatchA
     SessionOptions so;
     ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsKvCachePreset, "bf16k_fp16v"));
     ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsKvCacheStreamedInputs, "past_key_values.0.key"));
-    ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsKvCacheDenseMode, dense_mode));
+    ASSERT_STATUS_OK(so.config_options.AddConfigEntry("ep.cuda.kv_stream_dense_mode", dense_mode));
     InferenceSessionWrapper sess{so, GetEnvironment()};
     ASSERT_STATUS_OK(sess.RegisterExecutionProvider(DefaultCudaExecutionProvider()));
     ASSERT_STATUS_OK(sess.Load(model_bytes.data(), static_cast<int>(model_bytes.size())));
@@ -2413,11 +2489,11 @@ TEST(PagedAttentionKvFormatCudaTest, TieredQuantizedStreamingStageBudgetAndShare
       SessionOptions so;
       ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsKvCachePreset, preset));
       ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsKvCacheStreamedInputs, "past_key_values.0.key"));
-      ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsKvCacheDenseMode,
+      ASSERT_STATUS_OK(so.config_options.AddConfigEntry("ep.cuda.kv_stream_dense_mode",
                                                         m == "zero_copy" ? "zero_copy" : "staged"));
       if (m == "partial_stage" || m == "shared_prefix") {
         const size_t stage_bytes = (m == "partial_stage" ? 1 : 2) * one_block;
-        ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsKvCacheStageBytes,
+        ASSERT_STATUS_OK(so.config_options.AddConfigEntry("ep.cuda.kv_stream_stage_bytes",
                                                           std::to_string(stage_bytes).c_str()));
       }
       InferenceSessionWrapper sess{so, GetEnvironment()};
@@ -2717,7 +2793,7 @@ TEST(PagedAttentionKvFormatCudaTest, TieredStagingIsPerRunUnderConcurrentRuns) {
   SessionOptions so;
   ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsKvCachePreset, "bf16k_fp16v"));
   ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsKvCacheStreamedInputs, "past_key_values.0.key"));
-  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsKvCacheDenseMode, "staged"));
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry("ep.cuda.kv_stream_dense_mode", "staged"));
   InferenceSessionWrapper sess{so, GetEnvironment()};
   ASSERT_STATUS_OK(sess.RegisterExecutionProvider(DefaultCudaExecutionProvider()));
   ASSERT_STATUS_OK(sess.Load(model_bytes.data(), static_cast<int>(model_bytes.size())));

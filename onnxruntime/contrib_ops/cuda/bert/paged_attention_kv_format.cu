@@ -558,10 +558,16 @@ Status ResolveKvSideRuntime(const KvFormat& fmt,
     effective = KvFormat{};
     switch (storage_elem_type) {
       case kDataTypeFloat16:
-        effective.element = KvLogicalType::kFloat16;
-        break;
       case kDataTypeBFloat16:
-        effective.element = KvLogicalType::kBFloat16;
+        // Matches the standard path, which rejects quantization of a native cache rather than ignoring it.
+        if (legacy_quant != KVQuantizationType::NONE) {
+          return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                                 "PagedAttention (CUDA): a quantization type requires an INT8, FP8, or INT4 KV cache, "
+                                 "but the cache element type is ",
+                                 storage_elem_type);
+        }
+        effective.element =
+            storage_elem_type == kDataTypeFloat16 ? KvLogicalType::kFloat16 : KvLogicalType::kBFloat16;
         break;
       case kDataTypeInt8:
       case kDataTypeFloat8E4M3FN:
@@ -627,7 +633,8 @@ Status LaunchKvStageGather(const int32_t* block_table,
                            const int32_t* cumulative_seqlens_kv,
                            int32_t* rewritten_block_table,
                            int32_t* host_id_list,
-                           int32_t* host_slot_map,
+                           int32_t* hash_table,
+                           int32_t hash_capacity,
                            int32_t* ctl,
                            const KvTieredSet& host_pools,
                            uint8_t* stage_base,
@@ -641,8 +648,10 @@ Status LaunchKvStageGather(const int32_t* block_table,
                            cudaStream_t stream) {
   ORT_RETURN_IF(stage_blocks <= 0 || host_blocks <= 0 || stage_base == nullptr,
                 "LaunchKvStageGather requires a non-empty stage and host pool.");
+  ORT_RETURN_IF(hash_capacity <= 0 || (hash_capacity & (hash_capacity - 1)) != 0 || hash_table == nullptr,
+                "LaunchKvStageGather requires a power-of-two page table.");
   KvStageBuildPlanKernel<<<1, kKvStagePlanThreads, 0, stream>>>(
-      block_table, cumulative_seqlens_kv, rewritten_block_table, host_id_list, host_slot_map, ctl,
+      block_table, cumulative_seqlens_kv, rewritten_block_table, host_id_list, hash_table, ctl, hash_capacity,
       batch_size, max_num_blocks_per_seq, block_size, dev_blocks, host_blocks, stage_blocks);
   CUDA_RETURN_IF_ERROR(cudaGetLastError());
 

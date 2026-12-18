@@ -25,25 +25,15 @@
 
 namespace onnxruntime {
 
-// Returns true when any session.kv_cache.* graph-rewriting option is present.
+// Returns true when any nonempty session.kv_cache.* option other than strict is present. Unknown keys under that
+// prefix also count, so ParseKvCacheLayoutConfig can reject them instead of silently ignoring a misspelled or removed
+// option.
 inline bool HasKvCacheLayoutConfig(const ConfigOptions& config_options) {
-  const std::string_view keys[] = {
-      kOrtSessionOptionsKvCachePreset,
-      kOrtSessionOptionsKvCacheFormatK,
-      kOrtSessionOptionsKvCacheFormatV,
-      kOrtSessionOptionsKvCacheGranularityK,
-      kOrtSessionOptionsKvCacheGranularityV,
-      kOrtSessionOptionsKvCacheStreamedInputs,
-  };
-  const std::string_view prefix = kOrtSessionOptionsKvCacheLayerFormatPrefix;
+  constexpr std::string_view prefix = "session.kv_cache.";
   for (const auto& [key, val] : config_options.GetConfigOptionsMap()) {
-    if (val.empty()) continue;
     const std::string_view name{key};
-    if (name.size() > prefix.size() && name.starts_with(prefix)) {
+    if (!val.empty() && name.starts_with(prefix) && name != kOrtSessionOptionsKvCacheStrict) {
       return true;
-    }
-    for (const auto option : keys) {
-      if (name == option) return true;
     }
   }
   return false;

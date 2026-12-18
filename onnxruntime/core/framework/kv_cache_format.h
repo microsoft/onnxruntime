@@ -450,9 +450,7 @@ inline std::string KvFormatToString(const KvFormat& f) {
 }
 
 // Parse one-side canonical spec OR shorthand dtype ("auto", "fp16", "bf16", "fp8_e4m3", "int8", "int4", "nvfp4").
-// Optional granularity_override applies when parsing shorthand dtypes (e.g. "per_token_head", "per_group:64").
-inline bool ParseKvFormat(std::string_view spec, KvFormat& out, std::string& err,
-                          std::string_view granularity_override = {}) {
+inline bool ParseKvFormat(std::string_view spec, KvFormat& out, std::string& err) {
   out = KvFormat{};
   spec = detail::TrimSv(spec);
   if (spec.empty()) {
@@ -535,7 +533,6 @@ inline bool ParseKvFormat(std::string_view spec, KvFormat& out, std::string& err
           out.scale.type = kDataTypeFloat8E4M3FN;
         }
       }
-      if (!apply_granularity(granularity_override, out)) return false;
       detail::UseImplementedScaleType(out);
       return true;
     }
@@ -555,6 +552,7 @@ inline bool ParseKvFormat(std::string_view spec, KvFormat& out, std::string& err
   }
 
   bool explicit_bits = false;
+  bool explicit_scale_type = false;
   for (size_t i = 1; i < parts.size(); ++i) {
     const auto kv = detail::TrimSv(parts[i]);
     if (kv.empty()) continue;
@@ -584,8 +582,17 @@ inline bool ParseKvFormat(std::string_view spec, KvFormat& out, std::string& err
         err = "Unknown KV scale dtype: '" + std::string(val) + "'";
         return false;
       }
+      explicit_scale_type = true;
     } else if (key == "gs") {
-      out.scale.global_scale = (val == "1" || detail::ToLowerCopy(val) == "true");
+      const std::string gl = detail::ToLowerCopy(val);
+      if (gl == "1" || gl == "true") {
+        out.scale.global_scale = true;
+      } else if (gl == "0" || gl == "false") {
+        out.scale.global_scale = false;
+      } else {
+        err = "Invalid global scale flag (expected 0, 1, true, or false): '" + std::string(val) + "'";
+        return false;
+      }
     } else if (key == "rot") {
       const std::string rl = detail::ToLowerCopy(val);
       if (rl == "none") {
@@ -627,18 +634,9 @@ inline bool ParseKvFormat(std::string_view spec, KvFormat& out, std::string& err
     return false;
   }
   out.bits_per_value = element_bits;
-  return apply_granularity(granularity_override, out);
-}
-
-// Applies a granularity override (e.g. from session.kv_cache.granularity_k) to an already-resolved side, choosing
-// the scale dtype exactly as the same override on the equivalent shorthand dtype would, so "fp8" + "per_token_head"
-// means fp8_token_head whether "fp8" came from a preset or from format_k.
-inline bool ApplyKvGranularityOverride(KvFormat& f, std::string_view granularity, std::string& err) {
-  KvFormat updated;
-  if (!ParseKvFormat(KvFormatToString(f), updated, err, granularity)) return false;
-  const std::string g = detail::ToLowerCopy(detail::TrimSv(granularity));
-  if (!g.empty() && g != "auto") detail::UseImplementedScaleType(updated);
-  f = updated;
+  if (!explicit_scale_type && out.scale.granularity != KvQuantGranularity::kNone) {
+    detail::UseImplementedScaleType(out);
+  }
   return true;
 }
 

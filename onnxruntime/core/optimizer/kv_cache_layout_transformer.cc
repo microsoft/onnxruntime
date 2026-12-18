@@ -304,11 +304,14 @@ void EnsureNodeOutputSize(Graph& graph, Node& node, size_t required_size) {
   }
 }
 
-ONNX_NAMESPACE::TypeProto MakeTensorTypeProto(int32_t elem_type, const ONNX_NAMESPACE::TensorShapeProto& shape) {
+// A null shape leaves the type's shape unset (unknown rank); an empty TensorShapeProto would declare a scalar.
+ONNX_NAMESPACE::TypeProto MakeTensorTypeProto(int32_t elem_type, const ONNX_NAMESPACE::TensorShapeProto* shape) {
   ONNX_NAMESPACE::TypeProto tp;
   auto* tt = tp.mutable_tensor_type();
   tt->set_elem_type(elem_type);
-  *tt->mutable_shape() = shape;
+  if (shape != nullptr) {
+    *tt->mutable_shape() = *shape;
+  }
   return tp;
 }
 
@@ -482,6 +485,20 @@ Status ParseKvCacheLayoutConfig(const ConfigOptions& config_options, KvCacheLayo
   out = KvCacheLayoutConfig{};
   std::string err;
 
+  const std::string_view layer_prefix = kOrtSessionOptionsKvCacheLayerFormatPrefix;
+  for (const auto& [key, value] : config_options.GetConfigOptionsMap()) {
+    const std::string_view name{key};
+    if (value.empty() || !name.starts_with("session.kv_cache.") || name == kOrtSessionOptionsKvCachePreset ||
+        name == kOrtSessionOptionsKvCacheStrict || name == kOrtSessionOptionsKvCacheStreamedInputs ||
+        (name.size() > layer_prefix.size() && name.starts_with(layer_prefix))) {
+      continue;
+    }
+    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "Unknown KV cache session option '", key,
+                           "'. Supported options are ", kOrtSessionOptionsKvCachePreset, ", ", layer_prefix,
+                           "<key_input_name>, ", kOrtSessionOptionsKvCacheStrict, ", and ",
+                           kOrtSessionOptionsKvCacheStreamedInputs, ".");
+  }
+
   std::string preset;
   if (config_options.TryGetConfigEntry(kOrtSessionOptionsKvCachePreset, preset) && !preset.empty()) {
     ORT_RETURN_IF_NOT(ParseKvFormatPair(preset, out.global_pair, err),
@@ -489,31 +506,6 @@ Status ParseKvCacheLayoutConfig(const ConfigOptions& config_options, KvCacheLayo
     out.has_any_setting = true;
   }
 
-  std::string fmt_k, fmt_v, gran_k, gran_v;
-  const bool has_k = config_options.TryGetConfigEntry(kOrtSessionOptionsKvCacheFormatK, fmt_k) && !fmt_k.empty();
-  const bool has_v = config_options.TryGetConfigEntry(kOrtSessionOptionsKvCacheFormatV, fmt_v) && !fmt_v.empty();
-  config_options.TryGetConfigEntry(kOrtSessionOptionsKvCacheGranularityK, gran_k);
-  config_options.TryGetConfigEntry(kOrtSessionOptionsKvCacheGranularityV, gran_v);
-  if (has_k) {
-    ORT_RETURN_IF_NOT(ParseKvFormat(fmt_k, out.global_pair.k, err, gran_k),
-                      "Invalid '", kOrtSessionOptionsKvCacheFormatK, "': ", err);
-    out.has_any_setting = true;
-  } else if (!gran_k.empty()) {
-    ORT_RETURN_IF_NOT(ApplyKvGranularityOverride(out.global_pair.k, gran_k, err),
-                      "Invalid '", kOrtSessionOptionsKvCacheGranularityK, "': ", err);
-    out.has_any_setting = true;
-  }
-  if (has_v) {
-    ORT_RETURN_IF_NOT(ParseKvFormat(fmt_v, out.global_pair.v, err, gran_v),
-                      "Invalid '", kOrtSessionOptionsKvCacheFormatV, "': ", err);
-    out.has_any_setting = true;
-  } else if (!gran_v.empty()) {
-    ORT_RETURN_IF_NOT(ApplyKvGranularityOverride(out.global_pair.v, gran_v, err),
-                      "Invalid '", kOrtSessionOptionsKvCacheGranularityV, "': ", err);
-    out.has_any_setting = true;
-  }
-
-  const std::string_view layer_prefix = kOrtSessionOptionsKvCacheLayerFormatPrefix;
   for (const auto& [key, spec] : config_options.GetConfigOptionsMap()) {
     if (spec.empty() || key.size() <= layer_prefix.size() || key.compare(0, layer_prefix.size(), layer_prefix) != 0) {
       continue;
@@ -1039,23 +1031,32 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
         }
 
         if (layout.HasSidePlane() && scale_in_idx >= 0) {
-          // Dynamic per-row / per-group / side-record plane: [num_blocks, block_size, kv_heads, side_extent].
+          // Dynamic per-row / per-group / side-record plane with the cache's leading dims: paged caches are
+          // [num_blocks, block_size, kv_heads, side_extent] and contiguous (DynamicSparseAttention) caches are
+          // [batch, kv_heads, capacity, side_extent].
           ONNX_NAMESPACE::TensorShapeProto side_shape;
-          if (cache_in->Shape() != nullptr && cache_in->Shape()->dim_size() == 4) {
-            *side_shape.add_dim() = cache_in->Shape()->dim(0);
-            *side_shape.add_dim() = cache_in->Shape()->dim(1);
-            *side_shape.add_dim() = cache_in->Shape()->dim(2);
-          } else {
-            side_shape.add_dim()->set_dim_param("num_blocks");
-            side_shape.add_dim()->set_dim_param("block_size");
+          auto add_kv_heads_dim = [&]() {
             if (geom.kv_heads > 0) {
               side_shape.add_dim()->set_dim_value(geom.kv_heads);
             } else {
               side_shape.add_dim()->set_dim_param("kv_num_heads");
             }
+          };
+          if (cache_in->Shape() != nullptr && cache_in->Shape()->dim_size() == 4) {
+            *side_shape.add_dim() = cache_in->Shape()->dim(0);
+            *side_shape.add_dim() = cache_in->Shape()->dim(1);
+            *side_shape.add_dim() = cache_in->Shape()->dim(2);
+          } else if (desc->block_table_idx < 0) {
+            side_shape.add_dim()->set_dim_param("batch_size");
+            add_kv_heads_dim();
+            side_shape.add_dim()->set_dim_param("cache_capacity");
+          } else {
+            side_shape.add_dim()->set_dim_param("num_blocks");
+            side_shape.add_dim()->set_dim_param("block_size");
+            add_kv_heads_dim();
           }
           side_shape.add_dim()->set_dim_value(layout.side_extent);
-          const auto side_tp = MakeTensorTypeProto(layout.side_type, side_shape);
+          const auto side_tp = MakeTensorTypeProto(layout.side_type, &side_shape);
           NodeArg& side_in = side_arg(node, scale_in_idx, /*is_output=*/false, cache_in->Name(), side_tp);
           set_input(node, scale_in_idx, side_in);
           add_graph_input(side_in);
@@ -1077,7 +1078,7 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
             AddFloatInitializer(graph, init_name, scale_dims, scale_vals);
             ONNX_NAMESPACE::TensorShapeProto sp;
             sp.add_dim()->set_dim_value(1);
-            const auto tp = MakeTensorTypeProto(kDataTypeFloat, sp);
+            const auto tp = MakeTensorTypeProto(kDataTypeFloat, &sp);
             set_input(node, scale_in_idx, ensure_arg(init_name, tp, nullptr));
           }
           detach_output(node, side_out_idx);
@@ -1111,13 +1112,15 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
       if (HasInput(node, host_idx) && !IsNonInitializerGraphInput(graph, node.InputDefs()[host_idx])) {
         return;  // Any change to an internal host cache would already have been rejected during planning.
       }
+      // A source without shape information leaves the host input's shape unset rather than declaring a scalar.
       ONNX_NAMESPACE::TensorShapeProto host_shape;
-      if (dev_arg->Shape() != nullptr && dev_arg->Shape()->dim_size() >= 1) {
+      const bool has_host_shape = dev_arg->Shape() != nullptr && dev_arg->Shape()->dim_size() >= 1;
+      if (has_host_shape) {
         host_shape = *dev_arg->Shape();
         host_shape.mutable_dim(0)->Clear();
         host_shape.mutable_dim(0)->set_dim_param("num_host_blocks");
       }
-      const auto tp = MakeTensorTypeProto(GetElementType(dev_arg), host_shape);
+      const auto tp = MakeTensorTypeProto(GetElementType(dev_arg), has_host_shape ? &host_shape : nullptr);
       // Different nodes can use distinct host pools with the same device cache.
       NodeArg& host_arg = HasInput(node, host_idx)
                               ? ensure_arg(node.InputDefs()[host_idx]->Name(), tp, &host_changed)
@@ -1160,9 +1163,7 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
         const NodeArg* orig_bt = node.InputDefs()[desc->block_table_idx];
         NodeArg*& tiered_bt = tiered_block_tables[orig_bt->Name()];
         if (tiered_bt == nullptr) {
-          ONNX_NAMESPACE::TensorShapeProto bt_shape;
-          if (orig_bt->Shape() != nullptr) bt_shape = *orig_bt->Shape();
-          const auto tp = MakeTensorTypeProto(ONNX_NAMESPACE::TensorProto_DataType_INT32, bt_shape);
+          const auto tp = MakeTensorTypeProto(ONNX_NAMESPACE::TensorProto_DataType_INT32, orig_bt->Shape());
           std::string tiered_name = orig_bt->Name() + "_tiered";
           if (name_in_use(tiered_name)) tiered_name = graph.GenerateNodeArgName(tiered_name);
           tiered_bt = &graph.GetOrCreateNodeArg(tiered_name, &tp);

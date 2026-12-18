@@ -32,7 +32,7 @@ namespace contrib {
 namespace cuda {
 
 constexpr int kFlashSplitKvMinSequenceLength = 512;
-// Default per-call device staging budget for dense host-tiered PagedAttention (session.kv_cache.stage_bytes unset).
+// Default per-call device staging budget for dense host-tiered PagedAttention (ep.cuda.kv_stream_stage_bytes unset).
 constexpr uint64_t kDefaultKvStageBudgetBytes = uint64_t{256} << 20;
 // The split-KV kernel's row block: a single-sequence step with more query tokens than this would
 // already launch several row blocks per head.
@@ -2380,7 +2380,7 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
 
   // Dense tiered streaming: staged (default, always for prefill) vs opt-in zero-copy decode. The stage is per-call
   // scratch, so concurrent runs never share it, and it is sized by the live pages this call can address, capped by
-  // session.kv_cache.stage_bytes (default kDefaultKvStageBudgetBytes) rather than by the host pool. Distinct live host
+  // ep.cuda.kv_stream_stage_bytes (default kDefaultKvStageBudgetBytes) rather than by the host pool. Distinct live host
   // pages beyond that budget are read directly from the host pool.
   const int32_t* attn_bt = active_bt;
   KvTieredSet attn_pools = pools;
@@ -2401,20 +2401,36 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
     while (stage_blocks > 0 && KvStageBytes(pools, stage_blocks) > stage_budget) {
       --stage_blocks;
     }
+    const int32_t hash_capacity = KvStageHashCapacity(live_page_bound);
     if (use_staged && stage_blocks > 0) {
-      stage_data = GetScratchBuffer<uint8_t>(KvStageBytes(pools, stage_blocks), GetComputeStream(context));
-      // [rewritten block table | host id per stage slot | stage slot per host page | ctl[2]]
-      stage_index = GetScratchBuffer<int32_t>(
-          bt_elems + static_cast<size_t>(stage_blocks) + static_cast<size_t>(num_host_blocks) + 2,
-          GetComputeStream(context));
+      // The stage only accelerates host reads, so if it cannot be allocated, read the host pages directly instead.
+      ORT_TRY {
+        stage_data = GetScratchBuffer<uint8_t>(KvStageBytes(pools, stage_blocks), GetComputeStream(context));
+        // [rewritten block table | host id per stage slot | hash keys | hash slots | ctl[2]]
+        stage_index = GetScratchBuffer<int32_t>(
+            bt_elems + static_cast<size_t>(stage_blocks) + 2 * static_cast<size_t>(hash_capacity) + 2,
+            GetComputeStream(context));
+      }
+      ORT_CATCH(const std::exception& ex) { std::fprintf(stderr, "DBG catch %s\n", ex.what()); std::fflush(stderr);
+        ORT_HANDLE_EXCEPTION([&]() {
+          LOGS_DEFAULT(WARNING) << "PagedAttention: host KV staging buffers unavailable (" << ex.what()
+                                << "); reading host pages directly.";
+          stage_data.reset();
+          stage_index.reset();
+        });
+      }
+    }
+    std::fprintf(stderr, "DBG alloc done data=%p idx=%p cap=%d sb=%d\n", (void*)stage_data.get(), (void*)stage_index.get(), hash_capacity, stage_blocks); std::fflush(stderr);
+    if (stage_data != nullptr && stage_index != nullptr) {
       int32_t* rewritten_bt = stage_index.get();
       int32_t* host_id_list = rewritten_bt + bt_elems;
-      int32_t* host_slot_map = host_id_list + stage_blocks;
-      int32_t* stage_ctl = host_slot_map + num_host_blocks;
+      int32_t* hash_table = host_id_list + stage_blocks;
+      int32_t* stage_ctl = hash_table + 2 * static_cast<size_t>(hash_capacity);
       ORT_RETURN_IF_ERROR(LaunchKvStageGather(
-          active_bt, cu_kv_buf.get(), rewritten_bt, host_id_list, host_slot_map, stage_ctl, pools, stage_data.get(),
-          stage_blocks, batch_size, max_num_blocks_per_seq, block_size, num_device_blocks, num_host_blocks,
-          attn_pools, cuda_stream));
+          active_bt, cu_kv_buf.get(), rewritten_bt, host_id_list, hash_table, hash_capacity, stage_ctl, pools,
+          stage_data.get(), stage_blocks, batch_size, max_num_blocks_per_seq, block_size, num_device_blocks,
+          num_host_blocks, attn_pools, cuda_stream));
+      std::fprintf(stderr, "DBG launched\n"); std::fflush(stderr);
       attn_bt = rewritten_bt;
       if (store != nullptr) store->RecordDenseStaged(static_cast<uint64_t>(stage_blocks) * block_total_bytes);
     } else if (store != nullptr) {

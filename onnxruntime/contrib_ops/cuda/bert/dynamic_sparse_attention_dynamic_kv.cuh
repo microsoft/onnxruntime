@@ -135,10 +135,11 @@ __global__ void DsaAppendDynamicKvKernel(
   const int kv_head = static_cast<int>(blockIdx.y);
   const int batch = row / sequence_length;
   const int s = row - batch * sequence_length;
-  const int total_length = seqlens_k[batch] + 1;
-  if (total_length < sequence_length || total_length > capacity) {
+  const int64_t total_length64 = static_cast<int64_t>(seqlens_k[batch]) + 1;
+  if (total_length64 < sequence_length || total_length64 > capacity) {
     return;
   }
+  const int total_length = static_cast<int>(total_length64);
   const int write_pos = total_length - sequence_length + s;
   if (write_pos < 0 || write_pos >= capacity) {
     return;
@@ -919,7 +920,7 @@ __global__ void DsaDynamicKvReferenceKernel(
     return;
   }
 
-  const int total_length = seqlens_k[batch] + 1;
+  const int64_t total_length = static_cast<int64_t>(seqlens_k[batch]) + 1;
   if (total_length < sequence_length || total_length > capacity) {
 #pragma unroll
     for (int r = 0; r < R; ++r) {
@@ -927,7 +928,7 @@ __global__ void DsaDynamicKvReferenceKernel(
     }
     return;
   }
-  const int query_position = total_length - sequence_length + s;
+  const int query_position = static_cast<int>(total_length) - sequence_length + s;
   const int count = max(0, min(selected_counts[row], max_selected));
   const int32_t* row_indices = selected_indices + static_cast<int64_t>(row) * max_selected;
   const int kv_head = head / (num_heads / kv_num_heads);
