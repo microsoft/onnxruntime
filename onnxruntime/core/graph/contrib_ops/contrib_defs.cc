@@ -1327,6 +1327,9 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         .Attr("routing_type",
               "Expert routing mode: 'softmax' or 'sigmoid'.",
               AttributeProto::STRING, std::string("softmax"))
+        .Attr("relu2_softcap",
+              "When > 0, relu2 uses the soft-clamped relu(c * tanh(x / c))^2 with c = relu2_softcap.",
+              AttributeProto::FLOAT, 0.0f)
         .Attr("situ_beta",
               "Gate softcap beta for situ activation.",
               AttributeProto::FLOAT, 4.0f)

@@ -533,10 +533,15 @@ __device__ __forceinline__ float2 MqaUnpack(uint32_t bits) {
   }
 }
 
-template <typename T, int kHeadSize>
+// An int8 cache (PER_TENSOR / PER_CHANNEL scales) is read back for current tokens too, as in the split kernel. Its
+// key scale is folded into the query fragments and its value scale applied to O, so the int8 tiles convert exactly to
+// the 16-bit operands of the same mma path.
+template <typename T, typename TCACHE, int kHeadSize>
 __global__ void __launch_bounds__(kMqaThreads) SparsePagedAttentionMqaKernel(
     const T* __restrict__ query, const T* __restrict__ current_key, const T* __restrict__ current_value,
-    const T* __restrict__ key_cache, const T* __restrict__ value_cache, const int* __restrict__ cumulative_seqlens_q,
+    const TCACHE* __restrict__ key_cache, const TCACHE* __restrict__ value_cache, const float* __restrict__ k_scale,
+    const float* __restrict__ v_scale, bool k_per_channel, bool v_per_channel,
+    const int* __restrict__ cumulative_seqlens_q,
     const int* __restrict__ past_seqlens, const int* __restrict__ block_table, const int* __restrict__ slot_mapping,
     const int* __restrict__ selected_indices, const int* __restrict__ selected_counts,
     float* __restrict__ partial_out, float* __restrict__ partial_max, float* __restrict__ partial_sum,
@@ -545,6 +550,8 @@ __global__ void __launch_bounds__(kMqaThreads) SparsePagedAttentionMqaKernel(
     int current_value_stride, float scale, bool is_causal, int num_splits) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr bool kBf16 = !std::is_same<T, half>::value;
+  constexpr bool kInt8 = std::is_same<TCACHE, int8_t>::value;
+  constexpr int kRowBytes = kHeadSize * static_cast<int>(sizeof(TCACHE));
   constexpr int kKSteps = kHeadSize / 16;
   constexpr int kWarpCols = kHeadSize / kMqaWarps;
   constexpr int kNTiles = kWarpCols / 8;
@@ -560,8 +567,8 @@ __global__ void __launch_bounds__(kMqaThreads) SparsePagedAttentionMqaKernel(
   uint16_t* p_tile = v_tile + kMqaTileKeys * kRowStride;
   float* red_max = reinterpret_cast<float*>(p_tile + kMqaGroupHeads * kPStride);
   float* red_sum = red_max + kMqaWarps * kMqaGroupHeads;
-  const uint16_t** k_rows = reinterpret_cast<const uint16_t**>(red_sum + kMqaWarps * kMqaGroupHeads);
-  const uint16_t** v_rows = k_rows + kMqaTileKeys;
+  const unsigned char** k_rows = reinterpret_cast<const unsigned char**>(red_sum + kMqaWarps * kMqaGroupHeads);
+  const unsigned char** v_rows = k_rows + kMqaTileKeys;
 
   const int token_id = static_cast<int>(blockIdx.x);
   const int split_id = static_cast<int>(blockIdx.y);
@@ -616,6 +623,18 @@ __global__ void __launch_bounds__(kMqaThreads) SparsePagedAttentionMqaKernel(
     qa[ks][1] = *reinterpret_cast<const uint32_t*>(q + (g + 8) * kHeadSize + c);
     qa[ks][2] = *reinterpret_cast<const uint32_t*>(q + g * kHeadSize + c + 8);
     qa[ks][3] = *reinterpret_cast<const uint32_t*>(q + (g + 8) * kHeadSize + c + 8);
+    if constexpr (kInt8) {
+      const float* ksc = k_scale + (k_per_channel ? kv_head_id * kHeadSize : 0);
+      const float s0 = ksc[k_per_channel ? c : 0];
+      const float s1 = ksc[k_per_channel ? c + 1 : 0];
+      const float s8 = ksc[k_per_channel ? c + 8 : 0];
+      const float s9 = ksc[k_per_channel ? c + 9 : 0];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const float2 v = MqaUnpack<kBf16>(qa[ks][i]);
+        qa[ks][i] = i < 2 ? MqaPack<kBf16>(v.x * s0, v.y * s1) : MqaPack<kBf16>(v.x * s8, v.y * s9);
+      }
+    }
   }
 
   float o[kNTiles][4];
@@ -628,8 +647,8 @@ __global__ void __launch_bounds__(kMqaThreads) SparsePagedAttentionMqaKernel(
   float l_lo = 0.0f;
   float l_hi = 0.0f;
   const int64_t cache_capacity = static_cast<int64_t>(num_blocks) * block_size;
-  const uint16_t* key_cache16 = reinterpret_cast<const uint16_t*>(key_cache);
-  const uint16_t* value_cache16 = reinterpret_cast<const uint16_t*>(value_cache);
+  const unsigned char* key_cache8 = reinterpret_cast<const unsigned char*>(key_cache);
+  const unsigned char* value_cache8 = reinterpret_cast<const unsigned char*>(value_cache);
   const uint16_t* current_key16 = reinterpret_cast<const uint16_t*>(current_key);
   const uint16_t* current_value16 = reinterpret_cast<const uint16_t*>(current_value);
 
@@ -637,8 +656,8 @@ __global__ void __launch_bounds__(kMqaThreads) SparsePagedAttentionMqaKernel(
     const int tile_length = min(kMqaTileKeys, end - tile);
     if (tid < kMqaTileKeys) {
       // Same candidate resolution as SparsePagedAttentionSplitKernel for selected-only main-cache rows.
-      const uint16_t* key_row = nullptr;
-      const uint16_t* value_row = nullptr;
+      const unsigned char* key_row = nullptr;
+      const unsigned char* value_row = nullptr;
       if (tid < tile_length) {
         const int logical = selected_indices[static_cast<int64_t>(token_id) * max_selected_entries + tile + tid];
         if (logical >= 0 && logical < main_length && (!is_causal || logical <= query_position)) {
@@ -654,10 +673,16 @@ __global__ void __launch_bounds__(kMqaThreads) SparsePagedAttentionMqaKernel(
               const int current_token = cumulative_seqlens_q[batch_id] + logical - past;
               const int64_t slot = slot_mapping == nullptr ? mapped_slot : slot_mapping[current_token];
               if (slot >= 0 && slot < cache_capacity) {
-                key_row = current_key16 + static_cast<int64_t>(current_token) * current_key_stride +
-                          kv_head_id * kHeadSize;
-                value_row = current_value16 + static_cast<int64_t>(current_token) * current_value_stride +
-                            kv_head_id * kHeadSize;
+                if constexpr (kInt8) {
+                  cache_row = slot;  // the quantized row the cache write just stored
+                } else {
+                  key_row = reinterpret_cast<const unsigned char*>(
+                      current_key16 + static_cast<int64_t>(current_token) * current_key_stride +
+                      kv_head_id * kHeadSize);
+                  value_row = reinterpret_cast<const unsigned char*>(
+                      current_value16 + static_cast<int64_t>(current_token) * current_value_stride +
+                      kv_head_id * kHeadSize);
+                }
               } else if (slot < 0 && mapped_slot < cache_capacity) {
                 // A suppressed write can denote a prefix-cache hit; read its logical cache row.
                 cache_row = mapped_slot;
@@ -667,8 +692,8 @@ __global__ void __launch_bounds__(kMqaThreads) SparsePagedAttentionMqaKernel(
             }
           }
           if (cache_row >= 0) {
-            key_row = key_cache16 + (cache_row * kv_num_heads + kv_head_id) * kHeadSize;
-            value_row = value_cache16 + (cache_row * kv_num_heads + kv_head_id) * kHeadSize;
+            key_row = key_cache8 + (cache_row * kv_num_heads + kv_head_id) * kRowBytes;
+            value_row = value_cache8 + (cache_row * kv_num_heads + kv_head_id) * kRowBytes;
           }
         }
       }
@@ -677,15 +702,45 @@ __global__ void __launch_bounds__(kMqaThreads) SparsePagedAttentionMqaKernel(
     }
     __syncthreads();
 
-    for (int i = tid; i < kMqaTileKeys * kChunks; i += kMqaThreads) {
-      const int r = i / kChunks;
-      const int c = (i - r * kChunks) * 8;
-      const uint16_t* key_row = k_rows[r];
-      const bool valid = key_row != nullptr;
-      MqaCpAsync16(k_tile + r * kRowStride + c, valid ? key_row + c : key_cache16, valid);
-      MqaCpAsync16(v_tile + r * kRowStride + c, valid ? v_rows[r] + c : value_cache16, valid);
+    if constexpr (kInt8) {
+      // 16 int8 values per load, converted exactly to the 16-bit tile (scales are applied outside the mma).
+      constexpr int kChunks8 = kHeadSize / 16;
+      for (int i = tid; i < kMqaTileKeys * kChunks8; i += kMqaThreads) {
+        const int r = i / kChunks8;
+        const int c = (i - r * kChunks8) * 16;
+        const bool valid = k_rows[r] != nullptr;
+        const int4 kq = valid ? __ldg(reinterpret_cast<const int4*>(k_rows[r] + c)) : make_int4(0, 0, 0, 0);
+        const int4 vq = valid ? __ldg(reinterpret_cast<const int4*>(v_rows[r] + c)) : make_int4(0, 0, 0, 0);
+        const int8_t* k8 = reinterpret_cast<const int8_t*>(&kq);
+        const int8_t* v8 = reinterpret_cast<const int8_t*>(&vq);
+        uint32_t kw[8];
+        uint32_t vw[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          kw[j] = MqaPack<kBf16>(static_cast<float>(k8[2 * j]), static_cast<float>(k8[2 * j + 1]));
+          vw[j] = MqaPack<kBf16>(static_cast<float>(v8[2 * j]), static_cast<float>(v8[2 * j + 1]));
+        }
+        uint4* kd = reinterpret_cast<uint4*>(k_tile + r * kRowStride + c);
+        uint4* vd = reinterpret_cast<uint4*>(v_tile + r * kRowStride + c);
+        kd[0] = make_uint4(kw[0], kw[1], kw[2], kw[3]);
+        kd[1] = make_uint4(kw[4], kw[5], kw[6], kw[7]);
+        vd[0] = make_uint4(vw[0], vw[1], vw[2], vw[3]);
+        vd[1] = make_uint4(vw[4], vw[5], vw[6], vw[7]);
+      }
+    } else {
+      const uint16_t* key_cache16 = reinterpret_cast<const uint16_t*>(key_cache);
+      const uint16_t* value_cache16 = reinterpret_cast<const uint16_t*>(value_cache);
+      for (int i = tid; i < kMqaTileKeys * kChunks; i += kMqaThreads) {
+        const int r = i / kChunks;
+        const int c = (i - r * kChunks) * 8;
+        const uint16_t* key_row = reinterpret_cast<const uint16_t*>(k_rows[r]);
+        const bool valid = key_row != nullptr;
+        MqaCpAsync16(k_tile + r * kRowStride + c, valid ? key_row + c : key_cache16, valid);
+        MqaCpAsync16(v_tile + r * kRowStride + c,
+                     valid ? reinterpret_cast<const uint16_t*>(v_rows[r]) + c : value_cache16, valid);
+      }
+      MqaCpAsyncWaitAll();
     }
-    MqaCpAsyncWaitAll();
     __syncthreads();
 
     // Scores of this warp's 8 keys for all 16 heads.
@@ -779,6 +834,21 @@ __global__ void __launch_bounds__(kMqaThreads) SparsePagedAttentionMqaKernel(
       }
     }
     __syncthreads();
+  }
+
+  if constexpr (kInt8) {
+    // O is linear in V, so the value scale applies to the (partial) outputs.
+    const float* vsc = v_scale + (v_per_channel ? kv_head_id * kHeadSize : 0);
+#pragma unroll
+    for (int nt = 0; nt < kNTiles; ++nt) {
+      const int c = warp * kWarpCols + nt * 8 + 2 * t4;
+      const float s0 = vsc[v_per_channel ? c : 0];
+      const float s1 = vsc[v_per_channel ? c + 1 : 0];
+      o[nt][0] *= s0;
+      o[nt][1] *= s1;
+      o[nt][2] *= s0;
+      o[nt][3] *= s1;
+    }
   }
 
   if (num_splits == 1) {
@@ -888,18 +958,24 @@ Status SparseQkvToContext(
   const float attention_scale =
       parameters.scale == 0.0f ? 1.0f / sqrtf(static_cast<float>(parameters.head_size))
                                : parameters.scale;
-  if constexpr (std::is_same<T, TCACHE>::value) {
+  if constexpr (std::is_same<T, TCACHE>::value || std::is_same<TCACHE, int8_t>::value) {
+    constexpr bool kInt8Cache = std::is_same<TCACHE, int8_t>::value;
     const auto aligned16 = [](const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15) == 0; };
-    if (CanUseSparsePagedAttentionMqa(parameters, attention_mode, selected_kv_source, data.head_sink != nullptr,
+    const bool scales_ok = !kInt8Cache || (data.k_scale != nullptr && data.v_scale != nullptr);
+    if (scales_ok &&
+        CanUseSparsePagedAttentionMqa(parameters, attention_mode, selected_kv_source, data.head_sink != nullptr,
                                       true, device_prop.major * 10 + device_prop.minor) &&
         aligned16(prepared_query) && aligned16(prepared_key) && aligned16(prepared_value) &&
         aligned16(data.key_cache) && aligned16(data.value_cache) && prepared_key_stride % 8 == 0 &&
         prepared_value_stride % 8 == 0) {
       const dim3 mqa_grid(static_cast<unsigned int>(parameters.token_count), num_splits,
                           static_cast<unsigned int>(parameters.kv_num_heads));
-      SparsePagedAttentionMqaKernel<T, kMqaHeadSize><<<mqa_grid, kMqaThreads, SparseMqaSharedBytes<kMqaHeadSize>(),
-                                                      static_cast<cudaStream_t>(stream->GetHandle())>>>(
-          prepared_query, prepared_key, prepared_value, data.key_cache, data.value_cache, data.cumulative_seqlens_q,
+      SparsePagedAttentionMqaKernel<T, TCACHE, kMqaHeadSize><<<mqa_grid, kMqaThreads,
+                                                               SparseMqaSharedBytes<kMqaHeadSize>(),
+                                                               static_cast<cudaStream_t>(stream->GetHandle())>>>(
+          prepared_query, prepared_key, prepared_value, data.key_cache, data.value_cache, data.k_scale, data.v_scale,
+          parameters.k_quant_type == KVQuantizationType::PER_CHANNEL,
+          parameters.v_quant_type == KVQuantizationType::PER_CHANNEL, data.cumulative_seqlens_q,
           data.past_seqlens, data.block_table, data.slot_mapping, selected_indices, selected_counts, partial_out,
           partial_max, partial_sum, data.output, parameters.batch_size, parameters.token_count, parameters.num_heads,
           parameters.kv_num_heads, parameters.block_size, parameters.num_blocks, parameters.max_num_blocks_per_seq,
@@ -908,8 +984,8 @@ Status SparseQkvToContext(
       ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
       if (num_splits > 1) {
         const dim3 reduce_grid(static_cast<unsigned int>(token_head_count),
-                           static_cast<unsigned int>((parameters.head_size + kSparsePagedAttentionThreads - 1) /
-                                                     kSparsePagedAttentionThreads));
+                               static_cast<unsigned int>((parameters.head_size + kSparsePagedAttentionThreads - 1) /
+                                                         kSparsePagedAttentionThreads));
         SparsePagedAttentionReduceKernel<T><<<reduce_grid, kSparsePagedAttentionThreads, 0,
                                               static_cast<cudaStream_t>(stream->GetHandle())>>>(
             data.output, partial_out, partial_max, partial_sum, data.head_sink,

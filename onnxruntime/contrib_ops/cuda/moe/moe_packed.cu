@@ -459,7 +459,8 @@ __device__ __forceinline__ CudaT EvalMoEPackedFc1Activation(
   const float g_val = gguf_cuda::CudaTypeToFloat<CudaT>(gguf_cuda::FloatToCudaType<CudaT>(g_raw));
   const float u_val = gguf_cuda::CudaTypeToFloat<CudaT>(gguf_cuda::FloatToCudaType<CudaT>(u_raw));
   if (p.relu_squared) {
-    const float pos = g_val < 0.0f ? 0.0f : g_val;
+    const float clamped = p.relu2_softcap > 0.0f ? p.relu2_softcap * tanhf(g_val / p.relu2_softcap) : g_val;
+    const float pos = clamped < 0.0f ? 0.0f : clamped;
     return gguf_cuda::FloatToCudaType<CudaT>(pos * pos);
   }
   if (p.situ_activation) {

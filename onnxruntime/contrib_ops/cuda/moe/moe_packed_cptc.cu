@@ -96,6 +96,16 @@ __device__ __forceinline__ CudaT CptcEvalGatedFromRoundedG(float g_val, float u_
   return CptcFromF32<CudaT>(u_val * (g_val / (1.0f + expf(-g_val))));
 }
 
+// relu2 experts have a single FC1 projection: the projection rounded to the activation type, optionally
+// soft-clamped as c * tanh(x / c), then relu(.)^2 (matches EvalMoEPackedFc1Activation).
+template <typename CudaT>
+__device__ __forceinline__ CudaT CptcRelu2FromScaled(float g_scaled, const MoEPackedParams& p) {
+  float g = CptcRoundTrip<CudaT>(g_scaled);
+  if (p.relu2_softcap > 0.0f) g = p.relu2_softcap * tanhf(g / p.relu2_softcap);
+  g = fmaxf(g, 0.0f);
+  return CptcFromF32<CudaT>(g * g);
+}
+
 template <typename CudaT>
 __device__ __forceinline__ CudaT CptcFc1Activation(float g_raw, float u_raw, int expert, const MoEPackedParams& p) {
   if (p.gate_up_scales != nullptr) {
@@ -103,6 +113,7 @@ __device__ __forceinline__ CudaT CptcFc1Activation(float g_raw, float u_raw, int
     g_raw *= sc;
     u_raw *= sc;
   }
+  if (p.relu_squared) return CptcRelu2FromScaled<CudaT>(g_raw, p);
   return CptcEvalGatedFromRoundedG<CudaT>(CptcRoundTrip<CudaT>(g_raw), u_raw, p);
 }
 
@@ -671,8 +682,9 @@ __global__ __launch_bounds__(kCptcDecodeThreads, 2) void MoEPackedCptcFc1Kernel(
     __syncthreads();
     if constexpr (B == 0) {
       // Share one copy of Stage/Accumulate/Store/Finish across gate & up to keep SASS compact inside L1 icache.
+      const int num_proj = p.relu_squared ? 1 : 2;
 #pragma unroll 1
-      for (int gu = 0; gu < 2; ++gu) {
+      for (int gu = 0; gu < num_proj; ++gu) {
         const uint8_t* slab = gu == 0 ? g_slab : u_slab;
         const uint8_t* suh = gu == 0 ? g_suh : u_suh;
         const uint8_t* svh = gu == 0 ? g_svh : u_svh;
@@ -687,7 +699,10 @@ __global__ __launch_bounds__(kCptcDecodeThreads, 2) void MoEPackedCptcFc1Kernel(
           float v[4];
           CptcDecodeFinish(s_red, warp, svh, v);
           CudaT* dst = fc1_out + static_cast<int64_t>(s_route[warp]) * n + o0;
-          if (gu == 0) {
+          if (p.relu_squared) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) dst[lane + 32 * j] = CptcRelu2FromScaled<CudaT>(v[j] * gu_sc, p);
+          } else if (gu == 0) {
 #pragma unroll
             for (int j = 0; j < 4; ++j) dst[lane + 32 * j] = CptcFromF32<CudaT>(v[j] * gu_sc);
           } else {
@@ -712,10 +727,16 @@ __global__ __launch_bounds__(kCptcDecodeThreads, 2) void MoEPackedCptcFc1Kernel(
         float gv[4];
         CptcDecodeFinish(s_red, warp, g_svh, gv);
         CudaT* dst = fc1_out + static_cast<int64_t>(s_route[warp]) * n + o0;
+        if (p.relu_squared) {
 #pragma unroll
-        for (int j = 0; j < 4; ++j) dst[lane + 32 * j] = CptcFromF32<CudaT>(gv[j] * gu_sc);
+          for (int j = 0; j < 4; ++j) dst[lane + 32 * j] = CptcRelu2FromScaled<CudaT>(gv[j] * gu_sc, p);
+        } else {
+#pragma unroll
+          for (int j = 0; j < 4; ++j) dst[lane + 32 * j] = CptcFromF32<CudaT>(gv[j] * gu_sc);
+        }
       }
       __syncthreads();
+      if (p.relu_squared) continue;
       CptcDecodeStageInt8<CudaT>(input, s_row, cnt, k, u_suh, s_b, s_inv);
       __syncthreads();
       CptcDecodeAccumulateInt8MaybeVar<B>(bits, u_slab, k, n, ntg, cptc_lut, s_b, s_inv, acc);
@@ -1037,13 +1058,15 @@ __global__ void __launch_bounds__(256, 4) __cluster_dims__(4, 1, 1) MoEPackedCpt
     s_part[(t0 + 1) * 128 + o_local + 8] = acc[3];
     __syncthreads();
 
-    CptcDecodeStageInt8Slice8W<CudaT>(input, s_row, cnt, k, b_begin, nblk_slice, u_suh, s_b, s_inv);
-    __syncthreads();
-    CptcDecodeAccumSlice8W<B>(u_slab, n, ntg, b_begin, nblk_slice, cptc_lut, s_b, s_inv, acc);
-    s_part[1024 + t0 * 128 + o_local] = acc[0];
-    s_part[1024 + (t0 + 1) * 128 + o_local] = acc[1];
-    s_part[1024 + t0 * 128 + o_local + 8] = acc[2];
-    s_part[1024 + (t0 + 1) * 128 + o_local + 8] = acc[3];
+    if (!p.relu_squared) {
+      CptcDecodeStageInt8Slice8W<CudaT>(input, s_row, cnt, k, b_begin, nblk_slice, u_suh, s_b, s_inv);
+      __syncthreads();
+      CptcDecodeAccumSlice8W<B>(u_slab, n, ntg, b_begin, nblk_slice, cptc_lut, s_b, s_inv, acc);
+      s_part[1024 + t0 * 128 + o_local] = acc[0];
+      s_part[1024 + (t0 + 1) * 128 + o_local] = acc[1];
+      s_part[1024 + t0 * 128 + o_local + 8] = acc[2];
+      s_part[1024 + (t0 + 1) * 128 + o_local + 8] = acc[3];
+    }
 
     cluster.sync();
 
@@ -1059,19 +1082,24 @@ __global__ void __launch_bounds__(256, 4) __cluster_dims__(4, 1, 1) MoEPackedCpt
           for (int j = 0; j < 4; ++j) {
             const int o = lane + 32 * j;
             gv[j] += rem[m * 128 + o];
-            uv[j] += rem[1024 + m * 128 + o];
+            if (!p.relu_squared) uv[j] += rem[1024 + m * 128 + o];
           }
         }
         trellis::Hadamard128Warp(gv, lane);
-        trellis::Hadamard128Warp(uv, lane);
+        if (!p.relu_squared) trellis::Hadamard128Warp(uv, lane);
         CudaT* dst = fc1_out + static_cast<int64_t>(s_route[m]) * n + o0;
         const float sc = trellis::kCptcInvScale * kInvSqrt128 * gu_sc;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
           const int col = lane + 32 * j;
-          const float g_val = CptcRoundTrip<CudaT>(gv[j] * sc * gguf_cuda::Fp16ToFloatDev(gguf_cuda::ReadU16Dev(g_svh + 2 * col)));
-          const float u_scaled = uv[j] * sc * gguf_cuda::Fp16ToFloatDev(gguf_cuda::ReadU16Dev(u_svh + 2 * col));
-          dst[col] = CptcEvalGatedFromRoundedG<CudaT>(g_val, u_scaled, p);
+          const float g_scaled = gv[j] * sc * gguf_cuda::Fp16ToFloatDev(gguf_cuda::ReadU16Dev(g_svh + 2 * col));
+          if (p.relu_squared) {
+            dst[col] = CptcRelu2FromScaled<CudaT>(g_scaled, p);
+          } else {
+            const float g_val = CptcRoundTrip<CudaT>(g_scaled);
+            const float u_scaled = uv[j] * sc * gguf_cuda::Fp16ToFloatDev(gguf_cuda::ReadU16Dev(u_svh + 2 * col));
+            dst[col] = CptcEvalGatedFromRoundedG<CudaT>(g_val, u_scaled, p);
+          }
         }
       }
     }
@@ -1420,7 +1448,8 @@ __global__ __launch_bounds__(kCptcPrefillThreads, 2) void MoEPackedCptcFc1Prefil
     }
     __syncthreads();
 
-    for (int proj = 0; proj < 2; ++proj) {
+    const int num_proj = p.relu_squared ? 1 : 2;
+    for (int proj = 0; proj < num_proj; ++proj) {
       const uint8_t* slab = (proj == 0) ? g_slab : u_slab;
       const uint8_t* suh = (proj == 0) ? g_suh : u_suh;
       float acc[kGroups][4];
@@ -1477,7 +1506,12 @@ __global__ __launch_bounds__(kCptcPrefillThreads, 2) void MoEPackedCptcFc1Prefil
             for (int j = 0; j < 4; ++j) v[j] = sm.red[lm * kCptcPrefillRedStride + lane + 32 * j];
             trellis::Hadamard128Warp(v, lane);
             CudaT* dst = fc1_out + static_cast<int64_t>(s_route[m]) * n + o0;
-            if (proj == 0) {
+            if (p.relu_squared) {
+#pragma unroll
+              for (int j = 0; j < 4; ++j) {
+                dst[lane + 32 * j] = CptcRelu2FromScaled<CudaT>((v[j] * g_post[j]) * gu_sc, p);
+              }
+            } else if (proj == 0) {
 #pragma unroll
               for (int j = 0; j < 4; ++j) {
                 dst[lane + 32 * j] = CptcFromF32<CudaT>((v[j] * g_post[j]) * gu_sc);
@@ -1596,17 +1630,19 @@ __global__ __launch_bounds__(kCptcPrefillThreads, 2) void MoEPackedCptcFc1Prefil
             vu[j] = xv * us[j];
           }
           CptcRotateAndPackBlock128Int8<kCptcPrefillGroups>(vg, m, sm.st.bg, sm.st.inv_g);
-          CptcRotateAndPackBlock128Int8<kCptcPrefillGroups>(vu, m, sm.st.bu, sm.st.inv_u);
+          if (!p.relu_squared) CptcRotateAndPackBlock128Int8<kCptcPrefillGroups>(vu, m, sm.st.bu, sm.st.inv_u);
         } else if (m < active_groups * 8) {
           CptcZeroBlock128Int8<kCptcPrefillGroups>(m, sm.st.bg, sm.st.inv_g);
-          CptcZeroBlock128Int8<kCptcPrefillGroups>(m, sm.st.bu, sm.st.inv_u);
+          if (!p.relu_squared) CptcZeroBlock128Int8<kCptcPrefillGroups>(m, sm.st.bu, sm.st.inv_u);
         }
       }
       __syncthreads();
       CptcAccumBlockInt8MaybeVar<B, kCptcPrefillGroups>(bits, g_slab, b, n_tiles, ntg, cptc_lut, sm.st.bg, sm.st.inv_g,
                                                         active_groups, acc_g);
-      CptcAccumBlockInt8MaybeVar<B, kCptcPrefillGroups>(bits, u_slab, b, n_tiles, ntg, cptc_lut, sm.st.bu, sm.st.inv_u,
-                                                        active_groups, acc_u);
+      if (!p.relu_squared) {
+        CptcAccumBlockInt8MaybeVar<B, kCptcPrefillGroups>(bits, u_slab, b, n_tiles, ntg, cptc_lut, sm.st.bu,
+                                                          sm.st.inv_u, active_groups, acc_u);
+      }
       __syncthreads();
     }
 
@@ -1842,35 +1878,38 @@ Status LaunchCptcFc1(cudaStream_t stream, const CudaT* input, const uint8_t* gat
         input, gate_bank, up_bank, gate_ptrs, up_ptrs, sorted_routes, tiles, d_num_tiles, p, fc1_out);
     return CUDA_CALL(cudaGetLastError());
   }
-  static const bool use_sm90_cluster =
-      ParseEnvironmentVariableWithDefault<int>("ORT_MOE_TRELLIS_SM90_CLUSTER_DECODE", 1) != 0;
-  static onnxruntime::cuda::CudaPerDeviceFlag sm90_cluster_ok;
-  if (use_sm90_cluster && (p.hidden_size % 512) == 0 &&
-      sm90_cluster_ok.Get([](int device) {
-        return onnxruntime::cuda::DeviceRunsSm90Kernels(device, MoEPackedCptcFc1Cluster4Kernel<CudaT, B>);
-      })) {
-    const dim3 cgrid(static_cast<unsigned int>((p.inter_size / 128) * 4), static_cast<unsigned int>(launch_tiles));
-    const int nblk_slice = (p.hidden_size >> 7) >> 2;
-    const size_t csmem =
-        static_cast<size_t>(nblk_slice) * 128 * kCptcDecodeRoutes +
-        static_cast<size_t>(kCptcDecodeRoutes) * static_cast<size_t>(nblk_slice) * sizeof(float);
-    const auto ckernel = MoEPackedCptcFc1Cluster4Kernel<CudaT, B>;
-    ORT_RETURN_IF_ERROR((CptcPrepareKernel<&MoEPackedCptcFc1Cluster4Kernel<CudaT, B>>(csmem)));
-    cudaLaunchConfig_t cfg = {};
-    cfg.gridDim = cgrid;
-    cfg.blockDim = dim3(256);
-    cfg.dynamicSmemBytes = csmem;
-    cfg.stream = stream;
-    cudaLaunchAttribute attr[1];
-    attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-    attr[0].val.programmaticStreamSerializationAllowed = 1;
-    cfg.attrs = attr;
-    cfg.numAttrs = 1;
-    if (cudaLaunchKernelEx(&cfg, ckernel, input, gate_bank, up_bank, gate_ptrs, up_ptrs, sorted_routes, tiles,
-                           d_num_tiles, p, fc1_out) == cudaSuccess) {
-      return Status::OK();
+  // The cluster decode kernel decodes one fixed rate; CPTC_INT8_VAR (B == 0) uses the generic decode kernel.
+  if constexpr (B != 0) {
+    static const bool use_sm90_cluster =
+        ParseEnvironmentVariableWithDefault<int>("ORT_MOE_TRELLIS_SM90_CLUSTER_DECODE", 1) != 0;
+    static onnxruntime::cuda::CudaPerDeviceFlag sm90_cluster_ok;
+    if (use_sm90_cluster && (p.hidden_size % 512) == 0 &&
+        sm90_cluster_ok.Get([](int device) {
+          return onnxruntime::cuda::DeviceRunsSm90Kernels(device, MoEPackedCptcFc1Cluster4Kernel<CudaT, B>);
+        })) {
+      const dim3 cgrid(static_cast<unsigned int>((p.inter_size / 128) * 4), static_cast<unsigned int>(launch_tiles));
+      const int nblk_slice = (p.hidden_size >> 7) >> 2;
+      const size_t csmem =
+          static_cast<size_t>(nblk_slice) * 128 * kCptcDecodeRoutes +
+          static_cast<size_t>(kCptcDecodeRoutes) * static_cast<size_t>(nblk_slice) * sizeof(float);
+      const auto ckernel = MoEPackedCptcFc1Cluster4Kernel<CudaT, B>;
+      ORT_RETURN_IF_ERROR((CptcPrepareKernel<&MoEPackedCptcFc1Cluster4Kernel<CudaT, B>>(csmem)));
+      cudaLaunchConfig_t cfg = {};
+      cfg.gridDim = cgrid;
+      cfg.blockDim = dim3(256);
+      cfg.dynamicSmemBytes = csmem;
+      cfg.stream = stream;
+      cudaLaunchAttribute attr[1];
+      attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+      attr[0].val.programmaticStreamSerializationAllowed = 1;
+      cfg.attrs = attr;
+      cfg.numAttrs = 1;
+      if (cudaLaunchKernelEx(&cfg, ckernel, input, gate_bank, up_bank, gate_ptrs, up_ptrs, sorted_routes, tiles,
+                             d_num_tiles, p, fc1_out) == cudaSuccess) {
+        return Status::OK();
+      }
+      static_cast<void>(cudaGetLastError());
     }
-    static_cast<void>(cudaGetLastError());
   }
   const dim3 grid(static_cast<unsigned int>(p.inter_size / 128), static_cast<unsigned int>(launch_tiles));
   const size_t smem = CptcDecodeStageBytes(p.hidden_size);
@@ -1922,34 +1961,37 @@ Status LaunchCptcFc2(cudaStream_t stream, const CudaT* fc1_out, const uint8_t* d
     return CUDA_CALL(cudaGetLastError());
   }
   const dim3 grid(static_cast<unsigned int>(p.hidden_size / 128), static_cast<unsigned int>(launch_tiles));
-  static const bool use_sm90_fast_fc2 =
-      ParseEnvironmentVariableWithDefault<int>("ORT_MOE_TRELLIS_SM90_CLUSTER_DECODE", 1) != 0;
-  static onnxruntime::cuda::CudaPerDeviceFlag sm90_fc2_ok;
-  if (use_sm90_fast_fc2 && p.inter_size <= 1024 &&
-      sm90_fc2_ok.Get([](int device) {
-        return onnxruntime::cuda::DeviceRunsSm90Kernels(device, MoEPackedCptcFc2FastKernel<CudaT, B>);
-      })) {
-    const size_t st_b = static_cast<size_t>(p.inter_size) * kCptcDecodeRoutes +
-                        static_cast<size_t>(kCptcDecodeRoutes) * (p.inter_size / 128) * sizeof(float);
-    const size_t rd_b = static_cast<size_t>(kCptcDecodeRoutes) * 128 * sizeof(float);
-    const size_t fsmem = st_b > rd_b ? st_b : rd_b;
-    const auto fkernel = MoEPackedCptcFc2FastKernel<CudaT, B>;
-    ORT_RETURN_IF_ERROR((CptcPrepareKernel<&MoEPackedCptcFc2FastKernel<CudaT, B>>(fsmem)));
-    cudaLaunchConfig_t cfg = {};
-    cfg.gridDim = grid;
-    cfg.blockDim = dim3(256);
-    cfg.dynamicSmemBytes = fsmem;
-    cfg.stream = stream;
-    cudaLaunchAttribute attr[1];
-    attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-    attr[0].val.programmaticStreamSerializationAllowed = 1;
-    cfg.attrs = attr;
-    cfg.numAttrs = 1;
-    if (cudaLaunchKernelEx(&cfg, fkernel, fc1_out, down_bank, down_ptrs, sorted_routes, tiles, d_num_tiles, p,
-                           fc2_out) == cudaSuccess) {
-      return Status::OK();
+  // The fast decode kernel decodes one fixed rate; CPTC_INT8_VAR (B == 0) uses the generic decode kernel.
+  if constexpr (B != 0) {
+    static const bool use_sm90_fast_fc2 =
+        ParseEnvironmentVariableWithDefault<int>("ORT_MOE_TRELLIS_SM90_CLUSTER_DECODE", 1) != 0;
+    static onnxruntime::cuda::CudaPerDeviceFlag sm90_fc2_ok;
+    if (use_sm90_fast_fc2 && p.inter_size <= 1024 &&
+        sm90_fc2_ok.Get([](int device) {
+          return onnxruntime::cuda::DeviceRunsSm90Kernels(device, MoEPackedCptcFc2FastKernel<CudaT, B>);
+        })) {
+      const size_t st_b = static_cast<size_t>(p.inter_size) * kCptcDecodeRoutes +
+                          static_cast<size_t>(kCptcDecodeRoutes) * (p.inter_size / 128) * sizeof(float);
+      const size_t rd_b = static_cast<size_t>(kCptcDecodeRoutes) * 128 * sizeof(float);
+      const size_t fsmem = st_b > rd_b ? st_b : rd_b;
+      const auto fkernel = MoEPackedCptcFc2FastKernel<CudaT, B>;
+      ORT_RETURN_IF_ERROR((CptcPrepareKernel<&MoEPackedCptcFc2FastKernel<CudaT, B>>(fsmem)));
+      cudaLaunchConfig_t cfg = {};
+      cfg.gridDim = grid;
+      cfg.blockDim = dim3(256);
+      cfg.dynamicSmemBytes = fsmem;
+      cfg.stream = stream;
+      cudaLaunchAttribute attr[1];
+      attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+      attr[0].val.programmaticStreamSerializationAllowed = 1;
+      cfg.attrs = attr;
+      cfg.numAttrs = 1;
+      if (cudaLaunchKernelEx(&cfg, fkernel, fc1_out, down_bank, down_ptrs, sorted_routes, tiles, d_num_tiles, p,
+                             fc2_out) == cudaSuccess) {
+        return Status::OK();
+      }
+      static_cast<void>(cudaGetLastError());
     }
-    static_cast<void>(cudaGetLastError());
   }
   const size_t smem = CptcDecodeStageBytes(p.inter_size);
   const auto kernel = MoEPackedCptcFc2Kernel<CudaT, B>;
@@ -2031,7 +2073,7 @@ bool MoEPackedCptcSupported(const MoEPackedParams& params) {
   const bool var_ok = gguf_quant::IsCptcVarType(params.gate_type) && gguf_quant::IsCptcVarType(params.up_type) &&
                       gguf_quant::IsCptcVarType(params.down_type) && params.var_gate_bits != nullptr &&
                       params.var_down_bits != nullptr;
-  return (fixed_ok || var_ok) && !params.relu_squared &&
+  return (fixed_ok || var_ok) &&
          params.hidden_size % 128 == 0 && params.inter_size % 128 == 0 &&
          params.hidden_size <= kMoEPackedMaxHiddenSize && params.inter_size <= kMoEPackedMaxHiddenSize;
 }
