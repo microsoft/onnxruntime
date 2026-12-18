@@ -754,6 +754,7 @@ Status GatedDeltaNet::ComputeInternal(onnxruntime::webgpu::ComputeContext& conte
     ORT_RETURN_IF_ERROR(context.RunProgram(prepare_program));
     // Two threads share each value row when they are in one subgroup.
     constexpr uint32_t kScanRows = 64;
+    static_assert((2 * kScanRows & (2 * kScanRows - 1)) == 0, "subgroups of any power of two size must tile the rows");
     const uint32_t scan_lanes = dk % 8 == 0 && context.HasFeature(wgpu::FeatureName::Subgroups) &&
                                         context.HasWGSLLanguageFeature(wgpu::WGSLLanguageFeatureName::SubgroupId) &&
                                         context.AdapterInfo().subgroupMinSize >= 2 &&

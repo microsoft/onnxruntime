@@ -76,11 +76,18 @@ $MAIN {
     let base = ((chunk_offset + chunk_index) * uniforms.num_heads_v + value_head) * uniforms.chunk_elements;
     // ChunkPrepare does not write the tokens past length so they are zero here and every loop has a fixed size.
     for (var i = local_idx; i < CHUNK * ROW_VECS; i += workgroup_size_x) {
-      let is_valid_token = i / ROW_VECS < length;
-      let offset = base + i * 4u;
-      tile_w[i] = select(vec4<f32>(0.0), load_prepared(offset), is_valid_token);
-      tile_q[i] = select(vec4<f32>(0.0), load_prepared(offset + query_base), is_valid_token);
-      tile_carry[i] = select(vec4<f32>(0.0), load_prepared(offset + carry_base), is_valid_token);
+      var w = vec4<f32>(0.0);
+      var q = vec4<f32>(0.0);
+      var carry = vec4<f32>(0.0);
+      if (i / ROW_VECS < length) {
+        let offset = base + i * 4u;
+        w = load_prepared(offset);
+        q = load_prepared(offset + query_base);
+        carry = load_prepared(offset + carry_base);
+      }
+      tile_w[i] = w;
+      tile_q[i] = q;
+      tile_carry[i] = carry;
     }
     for (var i = local_idx; i < CHUNK * CHUNK; i += workgroup_size_x) {
       tile_m[i] = prepared.getByOffset(base + matrix_base + i);

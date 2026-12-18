@@ -1395,6 +1395,15 @@ TEST(GatedDeltaNetWebGpuTest, ChunkwiseQwenPrefillRowGroups) {
                           /*expect_chunkwise_on_apple=*/dk % 4 == 0);
     }
   }
+  // A partly filled second row group with partial chunks and an empty sequence.
+  const Geometry ragged{130, 3, 1, 2, 16, 70};
+  Inputs inputs = MakeInputs(ragged, 237);
+  inputs.cu_seqlens = {0, 33, 33, 130};
+  RunTypedCase<float>(ragged, options, inputs, 5e-4f, 5e-4f,
+                      /*rank4=*/false, /*fetches=*/nullptr, /*use_webgpu=*/true,
+                      /*omit_final_state=*/false, /*webgpu_config=*/nullptr,
+                      /*test_max_storage_buffer_binding_size=*/0, /*packed_qkv=*/false,
+                      /*expect_chunkwise_on_apple=*/true);
 }
 
 TEST(GatedDeltaNetWebGpuTest, CompactStateUpdates) {
