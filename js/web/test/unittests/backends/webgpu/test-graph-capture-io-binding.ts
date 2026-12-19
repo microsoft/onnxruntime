@@ -109,7 +109,7 @@ describe('WebGPU graph capture IO binding', function () {
     }
   };
 
-  const runOptions = (graphId?: string, tag?: string): InferenceSession.RunOptions => ({
+  const runOptions = (graphId?: string | number, tag?: string): InferenceSession.RunOptions => ({
     ...(tag !== undefined ? { tag } : {}),
     ...(graphId !== undefined ? { extra: { gpu_graph_id: graphId } } : {}),
   });
@@ -219,12 +219,9 @@ describe('WebGPU graph capture IO binding', function () {
 
   it('replays repeatedly with mixed pre-allocated and ORT-allocated outputs', async () => {
     const session = await createSession({}, 4);
-    const [x, y] = [createBuffer(4), createBuffer(4)];
+    const [x, y, otherY] = [createBuffer(4), createBuffer(4), createBuffer(4)];
 
-    for (let step = 0; step < 3; step++) {
-      if (step === 1) {
-        await createSession({ enableGraphCapture: false }, 4);
-      }
+    const runStep = async (step: number) => {
       const values = writeInput(x, step, 4);
       const yTensor = gpuTensor(y, 4);
       const res = await session.run({ x: gpuTensor(x, 4) }, { y: yTensor, z: null });
@@ -236,7 +233,20 @@ describe('WebGPU graph capture IO binding', function () {
       } finally {
         res.z.dispose();
       }
+    };
+
+    for (let step = 0; step < 3; step++) {
+      if (step === 1) {
+        await createSession({ enableGraphCapture: false }, 4);
+      }
+      await runStep(step);
     }
+
+    // A different buffer for the pre-allocated output is rejected; the ORT-allocated output does not matter.
+    const msg = await expectRejection(session.run({ x: gpuTensor(x, 4) }, { y: gpuTensor(otherY, 4), z: null }));
+    expect(msg).to.contain('"y"').and.contain('same GPUBuffer');
+    expectNoLeftoverBufferMetadata(x, otherY);
+    await runStep(3);
   });
 
   it('rejects changing output set or allocation mode while keeping the captured graph working', async () => {
@@ -278,9 +288,125 @@ describe('WebGPU graph capture IO binding', function () {
     }
   });
 
+  it('rejects a different pre-allocated output GPUBuffer for a captured graph and keeps the graph working', async () => {
+    const session = await createSession({}, 4);
+    const [x, y, z, otherY, otherZ] = Array.from({ length: 5 }, () => createBuffer(4));
+
+    const runAndCheck = async (step: number, options?: InferenceSession.RunOptions) => {
+      const values = writeInput(x, step, 4);
+      await session.run({ x: gpuTensor(x, 4) }, { y: gpuTensor(y, 4), z: gpuTensor(z, 4) }, options);
+      expectNoLeftoverBufferMetadata(x, y, z);
+      expectY(values, await readBuffer(y, 4));
+      expectZ(values, await readBuffer(z, 4));
+    };
+
+    // Run 1 captures the graph (any warm-up runs ORT needs happen internally) and run 2 replays it.
+    await runAndCheck(0);
+    await runAndCheck(1);
+
+    // Same output name, allocation mode, shape and type, but a different GPUBuffer: the captured graph keeps writing to
+    // `y` and `z`, so returning the other buffer would hand back a buffer that is never written. `gpu_graph_id`
+    // defaults to 0.
+    const swaps: Array<{ name: string; y: GPUBuffer; z: GPUBuffer }> = [
+      { name: 'y', y: otherY, z },
+      { name: 'z', y, z: otherZ },
+    ];
+    for (const options of [undefined, runOptions('0')]) {
+      for (const swap of swaps) {
+        // With a new input, executing or replaying the graph would change `y` and `z`.
+        writeInput(x, 2, 4);
+        const [yBefore, zBefore] = [await readBuffer(y, 4), await readBuffer(z, 4)];
+
+        const msg = await expectRejection(
+          session.run({ x: gpuTensor(x, 4) }, { y: gpuTensor(swap.y, 4), z: gpuTensor(swap.z, 4) }, options),
+        );
+        expect(msg).to.contain(`"${swap.name}"`).and.contain('same GPUBuffer');
+        expectNoLeftoverBufferMetadata(x, swap.y, swap.z);
+
+        // Nothing ran: the captured outputs are untouched and the other buffers were never written.
+        expect(await readBuffer(y, 4)).to.deep.equal(yBefore);
+        expect(await readBuffer(z, 4)).to.deep.equal(zBefore);
+        expect(await readBuffer(otherY, 4)).to.deep.equal([0, 0, 0, 0]);
+        expect(await readBuffer(otherZ, 4)).to.deep.equal([0, 0, 0, 0]);
+      }
+    }
+
+    // The captured graph still replays into the original buffers after the rejections.
+    await runAndCheck(3);
+    await runAndCheck(4, runOptions('0'));
+  });
+
+  it('does not pin pre-allocated output buffers when graph capture is disabled', async () => {
+    const session = await createSession({ enableGraphCapture: false, preferredOutputLocation: 'gpu-buffer' }, 4);
+    const [x, y1, z1, y2, z2] = Array.from({ length: 5 }, () => createBuffer(4));
+
+    const steps: Array<[y: GPUBuffer, z: GPUBuffer]> = [
+      [y1, z1],
+      [y2, z2],
+      [y1, z2],
+    ];
+    for (const [step, [y, z]] of steps.entries()) {
+      const values = writeInput(x, step, 4);
+      await session.run({ x: gpuTensor(x, 4) }, { y: gpuTensor(y, 4), z: gpuTensor(z, 4) });
+      expectNoLeftoverBufferMetadata(x, y, z);
+      expectY(values, await readBuffer(y, 4));
+      expectZ(values, await readBuffer(z, 4));
+    }
+  });
+
+  if (!BUILD_DEFS.DISABLE_WEBGPU) {
+    it('pins output buffers per graph ID but not for other graph IDs or uncaptured runs', async () => {
+      const session = await createSession({}, 4);
+      const [x, y1, z1, y2, z2, y3, z3] = Array.from({ length: 7 }, () => createBuffer(4));
+      const snapshotOutputs = async () =>
+        Promise.all([y1, z1, y2, z2, y3, z3].map(async (buffer) => readBuffer(buffer, 4)));
+
+      const run = async (step: number, graphId: string, y: GPUBuffer, z: GPUBuffer) => {
+        const values = writeInput(x, step, 4);
+        await session.run({ x: gpuTensor(x, 4) }, { y: gpuTensor(y, 4), z: gpuTensor(z, 4) }, runOptions(graphId));
+        expectNoLeftoverBufferMetadata(x, y, z);
+        expectY(values, await readBuffer(y, 4));
+        expectZ(values, await readBuffer(z, 4));
+      };
+
+      await run(0, '1', y1, z1); // captures graph 1 against (y1, z1)
+      await run(1, '2', y2, z2); // captures graph 2 against different buffers
+      await run(2, '-1', y3, z3); // uncaptured runs may use any buffers
+      await run(3, '-1', y1, z2);
+      await run(4, '1', y1, z1); // replays
+      await run(5, '2', y2, z2);
+
+      // Each captured graph is bound to its own buffers. "01" and 1 are other spellings of graph ID 1.
+      const cases: Array<[graphId: string | number, y: GPUBuffer, z: GPUBuffer]> = [
+        ['1', y2, z1],
+        ['1', y1, z3],
+        ['01', y3, z1],
+        [1, y3, z1],
+        ['2', y2, z1],
+      ];
+      for (const [graphId, y, z] of cases) {
+        // With a new input, executing or replaying any graph would change some of the outputs.
+        writeInput(x, 100, 4);
+        const before = await snapshotOutputs();
+
+        const msg = await expectRejection(
+          session.run({ x: gpuTensor(x, 4) }, { y: gpuTensor(y, 4), z: gpuTensor(z, 4) }, runOptions(graphId)),
+        );
+        expect(msg).to.contain('same GPUBuffer');
+        expectNoLeftoverBufferMetadata(x, y, z);
+        expect(await snapshotOutputs()).to.deep.equal(before);
+      }
+
+      // Both graphs and uncaptured runs keep working after the rejections.
+      await run(6, '1', y1, z1);
+      await run(7, '2', y2, z2);
+      await run(8, '-1', y3, z3);
+    });
+  }
+
   it('recovers cleanly when the first run fails before capturing', async () => {
     const session = await createSession({}, 4);
-    const [x, y, z] = [createBuffer(4), createBuffer(4), createBuffer(4)];
+    const [x, y, z, freshZ] = [createBuffer(4), createBuffer(4), createBuffer(4), createBuffer(4)];
 
     // Fail during prepareInputOutputTensor (CPU input with pre-allocated GPU outputs):
     // must surface the real error rather than masking it with "Buffer is not registered".
@@ -299,13 +425,14 @@ describe('WebGPU graph capture IO binding', function () {
     expect(shapeMsg).to.not.contain('Buffer is not registered');
     expectNoLeftoverBufferMetadata(wrongShapeBuf);
 
-    // Subsequent valid run requesting a disjoint pre-allocated output { z } must succeed:
-    // proves the failed first run cleared its bound output ('y') and did not lock graphCaptureOutputs.
+    // Subsequent valid run requesting a disjoint pre-allocated output { z } must succeed: proves the failed first run
+    // cleared its bound output ('y'), did not lock graphCaptureOutputs, and did not pin the failed attempt's buffers
+    // (`z`) to the graph, so a different buffer (`freshZ`) is accepted for the run that captures it.
     for (let step = 0; step < 2; step++) {
       const values = writeInput(x, step, 4);
-      await session.run({ x: gpuTensor(x, 4) }, { z: gpuTensor(z, 4) });
-      expectNoLeftoverBufferMetadata(x, z);
-      expectZ(values, await readBuffer(z, 4));
+      await session.run({ x: gpuTensor(x, 4) }, { z: gpuTensor(freshZ, 4) });
+      expectNoLeftoverBufferMetadata(x, freshZ);
+      expectZ(values, await readBuffer(freshZ, 4));
     }
   });
 

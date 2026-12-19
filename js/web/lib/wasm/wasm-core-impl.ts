@@ -249,6 +249,16 @@ type IOBindingState = {
    * output back to its fixed position in OrtIoBinding's output array regardless of fetch order.
    */
   graphCaptureOutputs?: ReadonlyMap<number, GraphCaptureOutputBinding>;
+
+  /**
+   * when graph capture is enabled: the pre-allocated output GPUBuffers of the run that captured each graph, keyed by
+   * `getGraphCaptureKey()` and then by model output index.
+   *
+   * A captured graph keeps writing to these buffers, so later runs of the same graph must pass the same buffers. Only
+   * outputs are validated: a replay also keeps reading the input GPUBuffers it was captured with, so inputs must be
+   * updated in place.
+   */
+  readonly capturedGraphOutputBuffers: Map<string, ReadonlyMap<number, GPUBuffer>>;
 };
 
 /**
@@ -522,6 +532,7 @@ export const createSession = async (
           // 'ml-tensor-cpu-output' is treated as 'ml-tensor' for the purpose of IO binding.
           .map((l) => (l === 'ml-tensor-cpu-output' ? 'ml-tensor' : l))
           .map((l) => dataLocationStringToEnum(l)),
+        capturedGraphOutputBuffers: new Map(),
       };
     }
 
@@ -778,6 +789,26 @@ export const prepareInputOutputTensor = async (
 };
 
 /**
+ * Get the key of the graph that a graph-capture run captures or replays, or `undefined` if the run is never captured.
+ *
+ * The WebGPU EP keeps one graph per `gpu_graph_id` run option (default 0) and never captures `-1`. It parses the id as a
+ * decimal integer, so "1" and "01" are the same graph. The JSEP ignores `gpu_graph_id` and keeps a single graph.
+ *
+ * The first successful run of a graph captures it: ORT performs any warm-up runs internally within that same `run()`.
+ * The exception is a JSEP run with `gpu_graph_id` -1, which has no internal retry, so the JSEP captures one run later;
+ * pinning the buffers of that first run is conservative.
+ */
+const getGraphCaptureKey = (options: InferenceSession.RunOptions): string | undefined => {
+  if (BUILD_DEFS.DISABLE_WEBGPU) {
+    return '0';
+  }
+  const value = options?.extra?.gpu_graph_id;
+  const id = typeof value === 'string' || typeof value === 'number' ? String(value) : value === true ? '1' : '0';
+  const key = /^-?\d+$/.test(id) ? String(Number(id)) : id;
+  return key === '-1' ? undefined : key;
+};
+
+/**
  * perform inference run
  */
 export const run = async (
@@ -833,6 +864,8 @@ export const run = async (
   const registeredGpuBuffers: GPUBuffer[] = [];
   let clearBoundOutputsOnFailure = false;
   let requestedGraphCaptureOutputs: Map<number, GraphCaptureOutputBinding> | undefined;
+  let graphCaptureKey: string | undefined;
+  const preAllocatedOutputBuffers = new Map<number, GPUBuffer>();
 
   const beforeRunStack = wasm.stackSave();
   const inputValuesOffset = wasm.stackAlloc(inputCount * ptrSize);
@@ -870,6 +903,29 @@ export const run = async (
             `first run (${describe(boundOutputs)}); got ${describe(requestedGraphCaptureOutputs)}. Use a separate ` +
             'session for a different output configuration.',
         );
+      }
+
+      // A captured graph keeps writing to the pre-allocated output buffers it was captured with. Reject a different
+      // buffer before anything is registered or bound, rather than returning a buffer that is never written.
+      outputTensors.forEach((tensor, i) => {
+        if (tensor?.[3] === 'gpu-buffer') {
+          preAllocatedOutputBuffers.set(outputIndices[i], tensor[2].gpuBuffer);
+        }
+      });
+      graphCaptureKey = getGraphCaptureKey(options);
+      const capturedBuffers =
+        graphCaptureKey === undefined ? undefined : ioBindingState.capturedGraphOutputBuffers.get(graphCaptureKey);
+      if (capturedBuffers) {
+        for (const [index, gpuBuffer] of preAllocatedOutputBuffers) {
+          if (capturedBuffers.get(index) !== gpuBuffer) {
+            throw new Error(
+              `With graph capture enabled, pre-allocated output "${wasm.UTF8ToString(outputNamesUTF8Encoded[index])}" ` +
+                'must use the same GPUBuffer as the run that captured the graph, because the captured graph keeps ' +
+                'writing to that buffer. Use a separate session (or, with the WebGPU EP, a different gpu_graph_id) to ' +
+                'write to a different buffer.',
+            );
+          }
+        }
       }
     }
 
@@ -1021,6 +1077,13 @@ export const run = async (
         enableGraphCapture,
         true,
       ]);
+    }
+
+    if ((!BUILD_DEFS.DISABLE_JSEP || !BUILD_DEFS.DISABLE_WEBGPU) && ioBindingState && graphCaptureKey !== undefined) {
+      // The first successful run of a graph captured it. Remember its output buffers to validate later runs.
+      if (!ioBindingState.capturedGraphOutputBuffers.has(graphCaptureKey)) {
+        ioBindingState.capturedGraphOutputBuffers.set(graphCaptureKey, preAllocatedOutputBuffers);
+      }
     }
 
     const output: TensorMetadata[] = [];
