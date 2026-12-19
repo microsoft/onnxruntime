@@ -31,7 +31,7 @@ namespace moe_w4a8 {
 constexpr int kBM = 64;
 constexpr int kBN = 128;
 constexpr int kBK = 64;  // two K=32 weight scale groups per pipeline stage
-constexpr int kStages = 4;
+constexpr int kStages = 3;
 constexpr int kThreads = 256;  // 8 warps: 2 along M (WM=32) x 4 along N (WN=32)
 
 struct TileDesc {
@@ -100,18 +100,23 @@ __device__ __forceinline__ void MmaM16N8K32S8(int32_t (&d)[4], const uint32_t (&
 }
 
 // Unpacks 8 unsigned 4-bit nibbles (in [0..15]) from SM80 weight word `w` into two packed int8x4
-// MMA B registers (in [-8..+7]) with zero carry across byte lanes and zero FP/BF16 instructions.
+// MMA B registers (in [-8..+7]) using fused lop3.b32 (5 ALU ops, zero carry across byte lanes).
 __device__ __forceinline__ void UnpackInt4WordToInt8Pair(uint32_t w, uint32_t& b0, uint32_t& b1) {
-  const uint32_t e = ((w & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u;
-  b0 = e ^ 0x80808080u;
-  const uint32_t o = (((w >> 4) & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u;
-  b1 = o ^ 0x80808080u;
+  uint32_t e, o;
+  asm("lop3.b32 %0, %1, %2, %3, 0xEA;\n" : "=r"(e) : "r"(w), "n"(0x0F0F0F0Fu), "n"(0x80808080u));
+  b0 = (e - 0x08080808u) ^ 0x80808080u;
+  const uint32_t wh = w >> 4;
+  asm("lop3.b32 %0, %1, %2, %3, 0xEA;\n" : "=r"(o) : "r"(wh), "n"(0x0F0F0F0Fu), "n"(0x80808080u));
+  b1 = (o - 0x08080808u) ^ 0x80808080u;
 }
 
-// Exact int32 -> float conversion for |c| <= 32512 < 2^22 via IEEE-754 magic bias (1.5 * 2^23).
-// Runs on full-rate INT32 + FP32 pipes, avoiding the lower-throughput XU I2F pipe.
+// On SM120, I2F runs on the XU pipe in parallel with FMA/INT32 pipes; on older arches use exact magic-bias add.
 __device__ __forceinline__ float FastSmallIntToFloat(int32_t c) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+  return static_cast<float>(c);
+#else
   return __uint_as_float(static_cast<uint32_t>(c) + 0x4B400000u) - 12582912.0f;
+#endif
 }
 
 __device__ __forceinline__ int8_t QuantizeElemInt8(float v, float inv_scale) {

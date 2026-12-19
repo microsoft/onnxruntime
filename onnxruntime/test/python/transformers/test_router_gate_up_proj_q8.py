@@ -4,11 +4,13 @@
 
 PrePack keeps the router columns of a constant W in 16 bits and quantizes the shared-expert gate/up columns to INT8
 with one FP16 scale (amax / 127) per 32 rows of a column. Up to 8 rows run the fused kernel on the packed columns;
-more rows dequantize them to the activation type (W's initializer is released by then) for the cuBLAS path. Both
-must equal MatMul + Split + SwiGLU on the dequantized weight, up to the rounding of the 16-bit outputs.
+larger inputs normally dequantize them for the cuBLAS path. On SM120+, ep.cuda.router_gate_up_w8a8_prefill
+opts prefill at 256 rows or more into W8A8 for the shared expert, retaining 16-bit router weights and activations.
 """
 
+import os
 import unittest
+from unittest import mock
 
 import numpy as np
 from onnx import TensorProto, helper
@@ -21,6 +23,7 @@ except ImportError:
     torch = None
 
 Q8_OPTION = "ep.cuda.router_gate_up_shexp_q8"
+W8A8_OPTION = "ep.cuda.router_gate_up_w8a8_prefill"
 # A shape the fused kernel supports (K % 512 == 0 and K <= 2560, router % 128 == 0, inter % 64 == 0).
 K, ROUTER, INTER = 2560, 256, 512
 N = ROUTER + 2 * INTER
@@ -39,14 +42,14 @@ def has_fused_kernel_device():
     )
 
 
-def build_model(io_elem, weight, dtype, router=ROUTER):
+def build_model(io_elem, weight, dtype, router=ROUTER, **attrs):
     k, n = weight.shape
     inter = (n - router) // 2
     raw = weight.to(dtype).contiguous().view(torch.uint8).numpy().tobytes()
     nodes = [
         helper.make_node("Cast", ["x"], ["x_t"], to=io_elem),
         helper.make_node(
-            "RouterGateUpProj", ["x_t", "w"], ["router_t", "act_t"], domain="com.microsoft", router_size=router
+            "RouterGateUpProj", ["x_t", "w"], ["router_t", "act_t"], domain="com.microsoft", router_size=router, **attrs
         ),
         helper.make_node("Cast", ["router_t"], ["router"], to=TensorProto.FLOAT),
         helper.make_node("Cast", ["act_t"], ["act"], to=TensorProto.FLOAT),
@@ -89,6 +92,19 @@ def reference(x, weight, dtype, router=ROUTER):
     # SwiGLU with the default attributes: gate * sigmoid(gate) * up.
     act = rd(gate * torch.sigmoid(gate.double()).float() * up)
     return rd(y[:, :router]), act
+
+
+def q8_packs_weights(model, x):
+    """Whether PrePack packs W: a provider with a pre-SM90 kernel image leaves it unpacked and falls back cleanly."""
+
+    def short_act(q8):
+        so = ort.SessionOptions()
+        so.log_severity_level = 3
+        so.add_session_config_entry(Q8_OPTION, q8)
+        session = ort.InferenceSession(model, so, providers=["CUDAExecutionProvider"])
+        return session.run(["act"], {"x": x})[0]
+
+    return not np.array_equal(short_act("1"), short_act("0"), equal_nan=True)
 
 
 @unittest.skipIf(not has_fused_kernel_device(), reason="the shared-expert Q8 packing needs CUDA sm_90+ and torch")
@@ -140,12 +156,139 @@ class TestRouterGateUpProjShexpQ8(unittest.TestCase):
             np.testing.assert_allclose(router, exp_router.numpy(), rtol=rtol, atol=atol)
             np.testing.assert_allclose(act, exp_act.numpy(), rtol=rtol, atol=atol)
 
-    def test_invalid_option(self):
+    def test_q8_w8a8_prefill_rows(self):
+        if torch.cuda.get_device_capability()[0] < 12:
+            self.skipTest("W8A8 prefill needs CUDA SM120+")
+        g = torch.Generator().manual_seed(23)
+        for io_elem, dtype_name in DTYPES.items():
+            dtype = getattr(torch, dtype_name)
+            weight = (torch.randn(K, N, generator=g) * K**-0.5).to(dtype).float()
+            model = build_model(io_elem, weight, dtype)
+            so = ort.SessionOptions()
+            so.log_severity_level = 3
+            so.add_session_config_entry(Q8_OPTION, "1")
+            with mock.patch.dict(os.environ):
+                os.environ.pop("ORT_ROUTER_GATE_UP_W8A8_PREFILL", None)
+                exact_session = ort.InferenceSession(model, so, providers=["CUDAExecutionProvider"])
+            so.add_session_config_entry(W8A8_OPTION, "1")
+            session = ort.InferenceSession(model, so, providers=["CUDAExecutionProvider"])
+            rtol, atol = TOLERANCES[io_elem]
+            x = torch.randn(300, K, generator=g).to(dtype).float()
+            if not q8_packs_weights(model, x[:16].numpy()):
+                self.skipTest("CUDA provider image does not pack shared-expert Q8 weights")
+            router, act = session.run(None, {"x": x.numpy()})
+            exp_router, exp_act = reference(x, weight, dtype)
+            # Router logits stay exact BF16/FP16 on the hybrid prefill path.
+            np.testing.assert_allclose(router, exp_router.numpy(), rtol=rtol, atol=atol)
+            a0 = exp_act.numpy().ravel()
+            a1 = act.ravel()
+            cos = float(np.dot(a0, a1) / (np.linalg.norm(a0) * np.linalg.norm(a1) + 1e-12))
+            self.assertGreater(cos, 0.998)
+            self.assertLess(float(np.mean(np.abs(a0 - a1))), 0.01)
+
+            # Compare at the same shape: a silent fallback must not satisfy the accuracy checks above.
+            _, exact = exact_session.run(None, {"x": x.numpy()})
+            self.assertGreater(float(np.max(np.abs(act - exact))), 0.02)
+
+            repeated = x.repeat(7, 1)[:-1]
+            repeated[-2, 3] = float("nan")
+            repeated[-1, 7] = float("inf")
+            long_router, long_act = session.run(None, {"x": repeated.numpy()})
+            # The 51-row tail exercises both GEMM destinations and the exceptional row offsets. The router logits
+            # are checked against the reference: another row count may change the GEMM's accumulation order.
+            np.testing.assert_allclose(long_router[:-2], np.tile(exp_router.numpy(), (7, 1))[:-3], rtol=rtol, atol=atol)
+            np.testing.assert_allclose(long_act[:-2], np.tile(act, (7, 1))[:-3], rtol=rtol, atol=atol)
+            _, exact = exact_session.run(None, {"x": repeated[-16:].numpy()})
+            self.assertTrue(np.isnan(exact[-2]).all())
+            np.testing.assert_array_equal(long_act[-2:], exact[-2:])
+
+    def test_q8_w8a8_preserves_small_weight_groups(self):
+        if torch.cuda.get_device_capability()[0] < 12:
+            self.skipTest("W8A8 prefill needs CUDA SM120+")
+        weight = torch.zeros(K, N)
+        weight[:, ROUTER:] = 0.001
+        weight[:32, ROUTER:] = 1.0
+        streams = np.ones((256, K), dtype=np.float32)
+        streams[:, :32] = 0.0
+        model = build_model(TensorProto.FLOAT16, weight, torch.float16)
+
+        def run(w8a8):
+            so = ort.SessionOptions()
+            so.add_session_config_entry(Q8_OPTION, "1")
+            so.add_session_config_entry(W8A8_OPTION, w8a8)
+            session = ort.InferenceSession(model, so, providers=["CUDAExecutionProvider"])
+            return session.run(["act"], {"x": streams})[0]
+
+        expected = run("0")
+        actual = run("1")
+        self.assertGreater(float(expected[0, 0]), 5.0)
+        np.testing.assert_array_equal(actual, expected)
+
+    def test_q8_w8a8_prefill_bf16_range(self):
+        if torch.cuda.get_device_capability()[0] < 12:
+            self.skipTest("W8A8 prefill needs CUDA SM120+")
         so = ort.SessionOptions()
-        so.add_session_config_entry(Q8_OPTION, "on")
+        so.add_session_config_entry(Q8_OPTION, "1")
+        so.add_session_config_entry(W8A8_OPTION, "1")
+        weight = torch.zeros(K, N)
+        weight[:, ROUTER : ROUTER + INTER] = 1.0 / 128
+        for value, beta in ((2.0**-125, 2.0**30), (2.0**120, 0.0)):
+            with self.subTest(value=value):
+                model = build_model(TensorProto.BFLOAT16, weight, torch.bfloat16, activation_beta=beta)
+                session = ort.InferenceSession(model, so, providers=["CUDAExecutionProvider"])
+                _, act = session.run(None, {"x": np.full((256, K), value, dtype=np.float32)})
+                expected = K * value * beta / 256
+                np.testing.assert_allclose(act, expected, rtol=0.02, atol=0)
+
+    def test_q8_w8a8_nonfinite_weight_scale(self):
+        if torch.cuda.get_device_capability()[0] < 12:
+            self.skipTest("W8A8 prefill needs CUDA SM120+")
+        weight = torch.zeros(K, N)
+        weight[:, ROUTER:] = 2.0**30
+        model = build_model(TensorProto.BFLOAT16, weight, torch.bfloat16)
+        feeds = {"x": np.ones((256, K), dtype=np.float32)}
+        if not q8_packs_weights(model, feeds["x"][:16]):
+            self.skipTest("CUDA provider image does not pack shared-expert Q8 weights")
+        for w8a8 in ("0", "1"):
+            with self.subTest(w8a8=w8a8):
+                so = ort.SessionOptions()
+                so.add_session_config_entry(Q8_OPTION, "1")
+                so.add_session_config_entry(W8A8_OPTION, w8a8)
+                session = ort.InferenceSession(model, so, providers=["CUDAExecutionProvider"])
+                self.assertTrue(np.isnan(session.run(["act"], feeds)[0]).all())
+
+    def test_q8_w8a8_fp16_decode_overflow_falls_back(self):
+        """W8A8 keeps the grouped weights when an FP16 group decode q * scale overflows (NaN from 0 * Inf)."""
+        if torch.cuda.get_device_capability()[0] < 12:
+            self.skipTest("W8A8 prefill needs CUDA SM120+")
+        probe = (torch.randn(K, N, generator=torch.Generator().manual_seed(3)) * K**-0.5).to(torch.float16).float()
+        if not q8_packs_weights(build_model(TensorProto.FLOAT16, probe, torch.float16), np.ones((16, K), np.float32)):
+            self.skipTest("CUDA provider image does not pack shared-expert Q8 weights")
+        feeds = {"x": np.zeros((256, K), dtype=np.float32)}
+        # 65504 packs as q = 127 with scale 516, whose product rounds to +Inf; 65000 decodes to 64992.
+        for value, overflows in ((65504.0, True), (65000.0, False)):
+            weight = torch.zeros(K, N)
+            weight[:, ROUTER:] = value
+            model = build_model(TensorProto.FLOAT16, weight, torch.float16)
+            for w8a8 in ("0", "1"):
+                with self.subTest(value=value, w8a8=w8a8):
+                    so = ort.SessionOptions()
+                    so.add_session_config_entry(Q8_OPTION, "1")
+                    so.add_session_config_entry(W8A8_OPTION, w8a8)
+                    session = ort.InferenceSession(model, so, providers=["CUDAExecutionProvider"])
+                    act = session.run(["act"], feeds)[0]
+                    if overflows:
+                        self.assertTrue(np.isnan(act).all())
+                    else:
+                        np.testing.assert_array_equal(act, np.zeros_like(act))
+
+    def test_invalid_option(self):
         model = build_model(TensorProto.FLOAT16, torch.zeros(K, N), torch.float16)
-        with self.assertRaisesRegex(Exception, Q8_OPTION):
-            ort.InferenceSession(model, so, providers=["CUDAExecutionProvider"])
+        for option in (Q8_OPTION, W8A8_OPTION):
+            so = ort.SessionOptions()
+            so.add_session_config_entry(option, "on")
+            with self.assertRaisesRegex(Exception, option):
+                ort.InferenceSession(model, so, providers=["CUDAExecutionProvider"])
 
 
 if __name__ == "__main__":

@@ -6,11 +6,13 @@
 #include <type_traits>
 
 #include "contrib_ops/cuda/math/router_gate_up_proj_impl.h"
+#include "contrib_ops/cuda/quantization/q8_prefill_weight_range.h"
 #include "contrib_ops/cuda/moe/decode_l2_prefetch.h"
 #include "core/providers/cuda/cuda_common.h"
 
 // Include env_var_utils.h after cuda_common.h (see hyper_connection_low_rank_mix_impl.cu).
 #include "core/platform/env_var_utils.h"
+#include "core/session/onnxruntime_session_options_config_keys.h"
 
 using namespace onnxruntime::cuda;
 
@@ -55,6 +57,12 @@ RouterGateUpProj<T>::RouterGateUpProj(const OpKernelInfo& info) : CudaKernel(inf
   enable_shexp_q8_ = q8_cfg.empty()
                          ? onnxruntime::ParseEnvironmentVariableWithDefault<bool>("ORT_ROUTER_GATE_UP_SHEXP_Q8", false)
                          : q8_cfg == "1";
+  const std::string w8a8_cfg = info.GetConfigOptions().GetConfigOrDefault(kOrtSessionOptionsCudaRouterGateUpW8A8Prefill, "");
+  ORT_ENFORCE(w8a8_cfg.empty() || w8a8_cfg == "0" || w8a8_cfg == "1",
+              kOrtSessionOptionsCudaRouterGateUpW8A8Prefill, " must be \"0\" or \"1\", got \"", w8a8_cfg, "\"");
+  enable_shexp_w8a8_prefill_ = w8a8_cfg.empty()
+                                   ? ParseEnvironmentVariableWithDefault<int>("ORT_ROUTER_GATE_UP_W8A8_PREFILL", 0) != 0
+                                   : w8a8_cfg == "1";
 }
 
 template <typename T>
@@ -101,6 +109,10 @@ Status RouterGateUpProj<T>::PrePack(const Tensor& tensor, int input_idx, Allocat
   ORT_RETURN_IF_ERROR(PackRouterGateUpShexpQ8(
       cudaStreamLegacy, is_bf16, d_src, k, n, router_size_, dst_router, dst_q8, dst_scale));
   CUDA_RETURN_IF_ERROR(cudaStreamSynchronize(cudaStreamLegacy));
+  if (enable_shexp_w8a8_prefill_ && GetDeviceProp().major >= 12) {
+    ORT_RETURN_IF_ERROR(CheckQ8PrefillWeightRange<T>(dst_scale, static_cast<size_t>(k / 32),
+                                                     static_cast<size_t>(rest), enable_shexp_w8a8_prefill_));
+  }
 
   packed_buf_ = std::move(buf);
   w_router_ = dst_router;
@@ -166,6 +178,16 @@ Status RouterGateUpProj<T>::ComputeInternal(OpKernelContext* context) const {
     return LaunchRouterGateUpProjFused(Stream(context), weight_is_constant_ && pdl_enabled, is_bf16, x->DataRaw(),
                                        w_ptr, router->MutableDataRaw(), act->MutableDataRaw(), rows, k, n,
                                        router_size_, inter, limit_, alpha_, beta_, w_shexp_q8_, s_shexp_f16_);
+  }
+
+  if (enable_shexp_w8a8_prefill_ && w_shexp_q8_ != nullptr && GetDeviceProp().major >= 12 && rows >= 256 && k > 0 &&
+      (k % 32) == 0 && (inter % 16) == 0 && (reinterpret_cast<uintptr_t>(x->DataRaw()) & 15u) == 0 &&
+      (reinterpret_cast<uintptr_t>(act->MutableDataRaw()) & 7u) == 0) {
+    const size_t w8a8_bytes = RouterGateUpProjShexpW8A8ScratchBytes(rows, k, inter);
+    auto w8a8_scratch = GetScratchBuffer<uint8_t>(w8a8_bytes, GetComputeStream(context));
+    return LaunchRouterGateUpProjShexpW8A8(GetCublasHandle(context), Stream(context), is_bf16, x->DataRaw(), w_router_,
+                                           w_shexp_q8_, s_shexp_f16_, w8a8_scratch.get(), router->MutableDataRaw(),
+                                           act->MutableDataRaw(), rows, k, router_size_, inter, limit_, alpha_, beta_);
   }
 
   IAllocatorUniquePtr<T> w_unpacked;
