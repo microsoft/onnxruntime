@@ -625,7 +625,7 @@ TEST(KvCacheFormatCapsTest, QualityTiersPerOperator) {
     const auto r = QueryCaps("PagedAttention", spec);
     ASSERT_TRUE(r.supported) << r.reason;
     EXPECT_EQ(r.quality, KvFormatQuality::kExperimental);
-    EXPECT_FALSE(QueryCaps("PagedAttention", spec, false, kDataTypeBFloat16, 96).supported);
+    EXPECT_FALSE(QueryCaps("PagedAttention", spec, kDataTypeBFloat16, 96).supported);
     EXPECT_FALSE(QueryCaps("SparsePagedAttention", spec).supported);
   }
   for (const char* spec : {"int8", "linear;elem=int8;scale=tensor;st=f32", "fp8", "int8_g64"}) {
