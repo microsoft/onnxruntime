@@ -4,6 +4,7 @@
 #include "core/common/narrow.h"
 #include "core/common/safeint.h"
 #include "core/mlas/inc/mlas.h"
+#include "core/providers/common.h"
 #include "core/providers/cpu/math/element_wise_ops.h"
 #include "core/providers/cpu/math/matmul_helper.h"
 #include "core/providers/cpu/quantization/matmul_integer_base.h"
@@ -18,7 +19,21 @@ namespace onnxruntime {
 namespace contrib {
 
 namespace {
-void ScaleOutput(const Tensor& scale, Tensor& output) {
+Status ValidateScaleOutputShape(const TensorShape& scale_shape, const TensorShape& output_shape) {
+  TensorShape broadcast_shape;
+  ORT_RETURN_IF_ERROR(ComputeBroadcastOutputShape("ScaleOutput", scale_shape, output_shape, broadcast_shape));
+  ORT_RETURN_IF_NOT(broadcast_shape == output_shape,
+                    "ScaleOutput: scale shape ", scale_shape.ToString(),
+                    " must not expand the output shape ", output_shape.ToString());
+  return Status::OK();
+}
+
+Status ScaleOutput(const Tensor& scale, Tensor& output) {
+  ORT_RETURN_IF_ERROR(ValidateScaleOutputShape(scale.Shape(), output.Shape()));
+  if (output.Shape().Size() == 0) {
+    return Status::OK();
+  }
+
   ProcessBroadcastSpanFuncs funcs{
       [](BroadcastHelper& per_iter_bh) {
         per_iter_bh.OutputEigen<float>() = per_iter_bh.ScalarInput0<float>() * per_iter_bh.EigenInput1<float>().array();
@@ -36,6 +51,7 @@ void ScaleOutput(const Tensor& scale, Tensor& output) {
   BroadcastHelper broadcast_helper(input_broadcaster, output_broadcaster);
 
   BroadcastLooper(broadcast_helper, funcs);
+  return Status::OK();
 }
 }  // namespace
 
@@ -56,7 +72,8 @@ class MatMulIntegerToFloatBase : public MatMulIntegerBase {
                        const Tensor* b_tensor,
                        const Tensor* b_scale,
                        const Tensor* b_zp,
-                       const Tensor* bias_tensor) const;
+                       const Tensor* bias_tensor,
+                       bool has_deferred_scale) const;
 };
 
 Status MatMulIntegerToFloatBase::ComputeCommon(OpKernelContext* ctx,
@@ -68,7 +85,8 @@ Status MatMulIntegerToFloatBase::ComputeCommon(OpKernelContext* ctx,
                                                const Tensor* b_tensor,
                                                const Tensor* b_scale_tensor,
                                                const Tensor* b_zp_constant_tensor,
-                                               const Tensor* bias_tensor) const {
+                                               const Tensor* bias_tensor,
+                                               bool has_deferred_scale) const {
   MatMulComputeHelper helper;
   ORT_RETURN_IF_ERROR(helper.Compute(a_shape,
                                      b_tensor ? b_tensor->Shape() : b_shape_,
@@ -81,6 +99,8 @@ Status MatMulIntegerToFloatBase::ComputeCommon(OpKernelContext* ctx,
     return Status::OK();
 
   if (bias_tensor != nullptr) {
+    // Bias must be added after all scaling; see https://github.com/microsoft/onnxruntime/issues/34695.
+    ORT_RETURN_IF(has_deferred_scale, "Bias with deferred scaling is not supported");
     ORT_RETURN_IF_NOT(bias_tensor->Shape().Size() == static_cast<int64_t>(helper.N()),
                       "bias tensor's element count must equal B's last dimension (",
                       helper.N(), "), but got ", bias_tensor->Shape().Size());
@@ -264,10 +284,11 @@ Status DynamicQuantizeMatMul::Compute(OpKernelContext* ctx) const {
         b,
         is_b_scale_supported ? b_scale_tensor : nullptr,
         b_zp_constant_tensor,
-        ctx->Input<Tensor>(IN_BIAS)));
+        ctx->Input<Tensor>(IN_BIAS),
+        !is_b_scale_supported));
 
     if (!is_b_scale_supported) {
-      ScaleOutput(*b_scale_tensor, *ctx->Output<Tensor>(0));
+      ORT_RETURN_IF_ERROR(ScaleOutput(*b_scale_tensor, *ctx->Output<Tensor>(0)));
     }
   }
   // Guard against KleidiAI functions being called in non-Kleidi builds
@@ -280,6 +301,12 @@ Status DynamicQuantizeMatMul::Compute(OpKernelContext* ctx) const {
                                        // deleted during session init post prepacking
                                        nullptr,
                                        nullptr));
+    const auto& scale_shape = ctx->Input<Tensor>(IN_B_SCALE)->Shape();
+    // Weight quantization parameters describe B's columns, not the squeezed output.
+    if (!IsBQuantParamSupported(scale_shape, b_shape_)) {
+      ORT_RETURN_IF_ERROR(ValidateScaleOutputShape(scale_shape, helper.OutputShape()));
+    }
+
     // allocate the kernel’s output tensor from the execution context
     Tensor* y = ctx->Output(OUT_Y, helper.OutputShape());
 
@@ -380,13 +407,14 @@ Status MatMulIntegerToFloat::Compute(OpKernelContext* ctx) const {
       b,
       is_b_scale_supported ? b_scale_tensor : nullptr,
       b_zp_constant_tensor,
-      ctx->Input<Tensor>(IN_BIAS)));
+      ctx->Input<Tensor>(IN_BIAS),
+      !is_a_scale_scalar || !is_b_scale_supported));
 
   if (!is_a_scale_scalar) {
-    ScaleOutput(*a_scale_tensor, *ctx->Output<Tensor>(0));
+    ORT_RETURN_IF_ERROR(ScaleOutput(*a_scale_tensor, *ctx->Output<Tensor>(0)));
   }
   if (!is_b_scale_supported) {
-    ScaleOutput(*b_scale_tensor, *ctx->Output<Tensor>(0));
+    ORT_RETURN_IF_ERROR(ScaleOutput(*b_scale_tensor, *ctx->Output<Tensor>(0)));
   }
 
   return Status::OK();

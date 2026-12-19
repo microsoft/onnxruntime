@@ -6,6 +6,9 @@ from onnx import TensorProto, helper, numpy_helper
 def generate_model(
     model_name, sign_i, sign_w, output_type_fp16, has_zp=True, bias=False, bias_initializer=False, bias_flip=False
 ):
+    # Match the column count of the constant bias so neither Mul nor Add expands the MatMul output.
+    output_columns = 4 if bias_initializer else "N"
+    weight_scale_columns = output_columns if bias_initializer else "C"
     nodes = [  # subgraph
         helper.make_node(
             "MatMulInteger",
@@ -31,9 +34,11 @@ def generate_model(
 
     inputs = [  # inputs
         helper.make_tensor_value_info("A", TensorProto.INT8 if sign_i else TensorProto.UINT8, ["M", "K"]),
-        helper.make_tensor_value_info("B", TensorProto.INT8 if sign_w else TensorProto.UINT8, ["K", "N"]),
+        helper.make_tensor_value_info("B", TensorProto.INT8 if sign_w else TensorProto.UINT8, ["K", output_columns]),
         helper.make_tensor_value_info("a_scale", TensorProto.FLOAT16 if output_type_fp16 else TensorProto.FLOAT, [1]),
-        helper.make_tensor_value_info("b_scale", TensorProto.FLOAT16 if output_type_fp16 else TensorProto.FLOAT, ["C"]),
+        helper.make_tensor_value_info(
+            "b_scale", TensorProto.FLOAT16 if output_type_fp16 else TensorProto.FLOAT, [weight_scale_columns]
+        ),
     ]
 
     if has_zp:
@@ -47,7 +52,7 @@ def generate_model(
                 helper.make_tensor_value_info(
                     "b_zero_point",
                     TensorProto.INT8 if sign_w else TensorProto.UINT8,
-                    ["C"],
+                    [weight_scale_columns],
                 ),
             ]
         )
@@ -76,7 +81,7 @@ def generate_model(
         inputs,
         [  # outputs
             helper.make_tensor_value_info(
-                "Y", TensorProto.FLOAT16 if output_type_fp16 else TensorProto.FLOAT, ["M", "N"]
+                "Y", TensorProto.FLOAT16 if output_type_fp16 else TensorProto.FLOAT, ["M", output_columns]
             ),
         ],
         initializer=initializers,

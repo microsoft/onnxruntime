@@ -4,6 +4,7 @@
 #include "core/common/span_utils.h"
 #include "core/framework/tensor.h"
 #include "core/session/inference_session.h"
+#include "core/session/onnxruntime_session_options_config_keys.h"
 #include "test/common/tensor_op_test_utils.h"
 #include "test/unittest_util/framework_test_utils.h"
 #include "test/providers/provider_test_utils.h"
@@ -307,7 +308,8 @@ TEST(DynamicQuantizeMatMul, KleidiSingleRowUsesDefaultMlas) {
     OpTester test("DynamicQuantizeMatMul", 1, kMSDomain);
     test.AddInput<float>("A", {M, K}, a);
     test.AddInput<int8_t>("B", {K, N}, b, true);
-    test.AddInput<float>("b_scale", {1}, {0.001f}, true);
+    const std::vector<int64_t> scale_shape = M == 1 ? std::vector<int64_t>{1} : std::vector<int64_t>{1, 1};
+    test.AddInput<float>("b_scale", scale_shape, {0.001f}, true);
     test.AddOptionalInputEdge<int8_t>();
     test.AddInput<float>("bias", {N}, bias, true);
     test.AddOutput<float>("Y", {M, N}, expected);
@@ -323,6 +325,64 @@ TEST(DynamicQuantizeMatMul, KleidiSingleRowUsesDefaultMlas) {
     // KleidiAI packs scales and bias with B, so its buffer size differs from MLAS's.
     EXPECT_EQ(test.GetSinglePrePackedWeightBufferSize(), M == 1 ? mlas_pack_size : kleidi_pack_size);
   }
+}
+
+TEST(DynamicQuantizeMatMul, KleidiRejectsExpandingScaleOnVectorOutput) {
+  if (!HasArmSME()) GTEST_SKIP();
+
+  OpTester test("DynamicQuantizeMatMul", 1, kMSDomain);
+  test.AddInput<float>("A", {2}, {1.f, 1.f});
+  test.AddInput<int8_t>("B", {2, 3}, {1, 2, 3, 4, 5, 6}, true);
+  test.AddInput<float>("b_scale", {1, 1}, {0.5f}, true);
+  test.AddOutput<float>("Y", {3}, {0.f, 0.f, 0.f});
+  test.ConfigEp(DefaultCpuExecutionProvider())
+      .Config(OpTester::ExpectResult::kExpectFailure, "must not expand the output shape")
+      .RunWithConfig();
+}
+
+TEST(DynamicQuantizeMatMul, KleidiPreservesPerColumnScaleOnVectorOutput) {
+  if (!MlasIsDynamicQGemmAvailable(nullptr)) GTEST_SKIP();
+
+  const size_t kleidi_pack_size = MlasDynamicQgemmPackBSize(3, 2, nullptr);
+  ASSERT_NE(kleidi_pack_size, 0u);
+
+  std::vector<int8_t> b{1, 2, 3, 4, 5, 6};
+  OrtValue shared_b;
+  Tensor::InitOrtValue(DataTypeImpl::GetType<int8_t>(), TensorShape({2, 3}), b.data(),
+                       OrtMemoryInfo(CPU, OrtAllocatorType::OrtDeviceAllocator), shared_b);
+
+  for (bool disable_kleidi : {false, true}) {
+    SCOPED_TRACE(disable_kleidi);
+    SessionOptions options;
+    ASSERT_STATUS_OK(options.AddInitializer("B", &shared_b));
+    ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsMlasDisableKleidiAi,
+                                                           disable_kleidi ? "1" : "0"));
+
+    OpTester test("DynamicQuantizeMatMul", 1, kMSDomain);
+    test.AddInput<float>("A", {2}, {1.f, 1.f});
+    test.AddInput<int8_t>("B", {2, 3}, b, true);
+    test.AddInput<float>("b_scale", {1, 3}, {0.5f, 0.25f, 0.125f}, true);
+    test.AddOutput<float>("Y", {3}, {2.5f, 1.75f, 1.125f});
+    test.SetOutputAbsErr("Y", 0.01f);
+    test.EnableSharingOfPrePackedWeightsAcrossSessions();
+    test.Config(options).ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+    if (!disable_kleidi) {
+      EXPECT_EQ(test.GetSinglePrePackedWeightBufferSize(), kleidi_pack_size);
+    }
+  }
+}
+
+TEST(DynamicQuantizeMatMul, KleidiFallsBackForVectorWeights) {
+  if (!HasArmSME()) GTEST_SKIP();
+
+  OpTester test("DynamicQuantizeMatMul", 1, kMSDomain);
+  test.AddInput<float>("A", {2, 2}, {1.f, 1.f, 1.f, 1.f});
+  test.AddInput<int8_t>("B", {2}, {2, 3}, true);
+  test.AddInput<float>("b_scale", {}, {0.5f}, true);
+  test.AddOptionalInputEdge<int8_t>();
+  test.AddOptionalInputEdge<float>();
+  test.AddOutput<float>("Y", {2}, {2.5f, 2.5f});
+  test.Run();
 }
 
 // Helper to build a tiny 2x3×4 case we reuse.
@@ -386,6 +446,49 @@ TEST(DynamicQuantizeMatMul, KleidiBiasInitializer) {
   test.AddOutput<float>("Y", {data.M, data.N}, expected);
   test.SetOutputAbsErr("Y", 0.03f);
   test.Run();
+}
+
+TEST(DynamicQuantizeMatMul, KleidiSingletonBatchUsesTrailingWeightDimensions) {
+  if (!HasArmSME()) GTEST_SKIP();
+  KleidiDynMatMulData data;
+  const std::vector<int64_t> b_shape{1, data.K, data.N};
+
+  OpTester test("DynamicQuantizeMatMul", 1, kMSDomain);
+  test.AddInput<float>("A", {data.M, data.K}, data.a);
+  test.AddInput<int8_t>("B", b_shape, data.b, true);
+  test.AddInput<float>("b_scale", {1, 1, data.N}, data.b_scale, true);
+  test.AddOutput<float>("Y", {1, data.M, data.N}, data.Reference3D(0.f, 0.f, 0.f));
+  test.SetOutputAbsErr("Y", 0.03f);
+
+  OrtValue shared_b;
+  Tensor::InitOrtValue(DataTypeImpl::GetType<int8_t>(), TensorShape(b_shape), data.b.data(),
+                       OrtMemoryInfo(CPU, OrtAllocatorType::OrtDeviceAllocator), shared_b);
+  SessionOptions options;
+  ASSERT_STATUS_OK(options.AddInitializer("B", &shared_b));
+  test.EnableSharingOfPrePackedWeightsAcrossSessions();
+  test.Config(options).ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+  EXPECT_EQ(test.GetSinglePrePackedWeightBufferSize(), MlasDynamicQgemmPackBSize(data.N, data.K, nullptr));
+}
+
+TEST(DynamicQuantizeMatMul, KleidiFallsBackForRowDependentScale) {
+  if (!HasArmSME()) {
+    GTEST_SKIP();
+  }
+  KleidiDynMatMulData data;
+  auto expected = data.Reference(0.f, 0.f, 0.f);
+  auto scales = data.b_scale;
+  for (size_t n = 0; n < data.b_scale.size(); ++n) {
+    scales.push_back(2.f * data.b_scale[n]);
+    expected[data.b_scale.size() + n] *= 2.f;
+  }
+
+  OpTester test("DynamicQuantizeMatMul", 1, kMSDomain);
+  test.AddInput<float>("A", {data.M, data.K}, data.a);
+  test.AddInput<int8_t>("B", {data.K, data.N}, data.b, true);
+  test.AddInput<float>("b_scale", {data.M, data.N}, scales, true);
+  test.AddOutput<float>("Y", {data.M, data.N}, expected);
+  test.SetOutputAbsErr("Y", 0.06f);
+  test.ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
 }
 
 // 2. Bias as runtime tensor -> exercise deferred bias add branch.
