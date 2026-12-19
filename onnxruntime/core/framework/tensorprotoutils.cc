@@ -406,12 +406,29 @@ static bool HasPathComponentPrefix(const std::filesystem::path& prefix, const st
   return prefix_end == prefix.end();
 }
 
+#if defined(ORT_MINIMAL_BUILD)
+static bool IsInHuggingFaceSharedShard(const std::filesystem::path& real_model_dir_canonical,
+                                       const std::filesystem::path& model_canonical,
+                                       const std::filesystem::path& data_canonical) {
+  const auto shard_name = real_model_dir_canonical.filename().native();
+  if (shard_name.size() != 2 ||
+      real_model_dir_canonical.parent_path().filename() != ORT_TSTR("blobs")) {
+    return false;
+  }
+
+  return HasPathComponentPrefix(real_model_dir_canonical, model_canonical) &&
+         HasPathComponentPrefix(real_model_dir_canonical, data_canonical);
+}
+#endif
+
+#if !defined(ORT_MINIMAL_BUILD)
 // Checks whether `path` is strictly inside `prefix` (has `prefix` as a path-component prefix and at least one
 // non-empty descendant component).
 static bool HasStrictPathComponentPrefix(const std::filesystem::path& prefix, const std::filesystem::path& path) {
   auto [prefix_end, path_it] = std::mismatch(prefix.begin(), prefix.end(), path.begin(), path.end());
   return prefix_end == prefix.end() && path_it != path.end() && !path_it->empty();
 }
+#endif
 
 #if !defined(ORT_MINIMAL_BUILD)
 static bool IsRegularFile(const std::filesystem::path& path) {
@@ -477,6 +494,7 @@ static Status IsExternalDataContainedInModelDir(const std::filesystem::path& mod
 }
 #endif  // !defined(ORT_MINIMAL_BUILD)
 
+#if !defined(ORT_MINIMAL_BUILD)
 // huggingface_hub names a cached repo folder "<repo type>s--<repo id with '/' replaced by '--'>",
 // e.g. "models--org--name".
 static bool IsHuggingFaceCacheRepoFolderName(const std::filesystem::path& folder_name) {
@@ -485,6 +503,8 @@ static bool IsHuggingFaceCacheRepoFolderName(const std::filesystem::path& folder
   return separator != std::filesystem::path::string_type::npos && separator > 0 && separator + 2 < name.size();
 }
 
+#endif  // !defined(ORT_MINIMAL_BUILD)
+#if !defined(ORT_MINIMAL_BUILD)
 // Checks whether `model_dir_canonical` is in a snapshot of a Hugging Face Hub cache repo, and both
 // `model_canonical` and `data_canonical` are in the blob stores of that cache. All paths must be canonical.
 //
@@ -530,6 +550,7 @@ static bool IsInHuggingFaceCacheBlobStores(const std::filesystem::path& model_di
   return false;
 }
 
+#endif  // !defined(ORT_MINIMAL_BUILD)
 #if !defined(ORT_MINIMAL_BUILD)
 // Checks that a file in a Hugging Face snapshot is a symlink whose first-hop target is in that repository's
 // repo-local blobs/ directory and whose resolved target is the supplied file.
@@ -788,8 +809,13 @@ Status ValidateExternalDataPath(const std::filesystem::path& model_path,
   std::filesystem::path model_dir_canonical;
   ORT_RETURN_IF_ERROR(WeaklyCanonicalPath(model_dir, model_dir_canonical));
 
+#if defined(ORT_MINIMAL_BUILD)
+  const bool is_hugging_face_cache =
+      IsInHuggingFaceSharedShard(real_model_dir_canonical, real_model_path, external_data_canonical);
+#else
   const bool is_hugging_face_cache =
       IsInHuggingFaceCacheBlobStores(model_dir_canonical, real_model_path, external_data_canonical);
+#endif
 
   // Shared blob shards are not trustworthy as an ownership boundary: a model and another repository's data
   // can reside in the same shard. Hugging Face cache access must be validated through Pass 3 instead.
@@ -843,8 +869,13 @@ Status ValidateExternalDataPath(const std::filesystem::path& model_path,
     ORT_RETURN_IF_ERROR(WeaklyCanonicalPath(model_path, real_model_path));
     std::filesystem::path real_model_dir_canonical;
     ORT_RETURN_IF_ERROR(WeaklyCanonicalPath(real_model_path.parent_path(), real_model_dir_canonical));
+ #if defined(ORT_MINIMAL_BUILD)
+    const bool in_hugging_face_cache =
+        IsInHuggingFaceSharedShard(real_model_dir_canonical, real_model_path, opened_path);
+#else
     const bool in_hugging_face_cache =
         IsInHuggingFaceCacheBlobStores(model_dir_canonical, real_model_path, opened_path);
+#endif
     if (!in_hugging_face_cache && HasPathComponentPrefix(real_model_dir_canonical, opened_path)) {
       return Status::OK();
     }
