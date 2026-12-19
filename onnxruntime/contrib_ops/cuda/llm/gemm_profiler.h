@@ -288,6 +288,11 @@ class GemmPluginProfiler {
     mMaxProfileM = std::min(max_m, kMaxProfileM);
   }
 
+  // 0 disables. See kOrtSessionOptionsCudaFpAIntBLargeMReuseMinM.
+  void setLargeMReuseMinM(int min_m) {
+    mLargeMReuseMinM = std::max(0, min_m);
+  }
+
  protected:
   // An untimed launch checks the runner's problem-specific constraints and compiled kernel support.
   // This is used only during construction, before a disk tactic can enter the shared profile map.
@@ -409,6 +414,8 @@ class GemmPluginProfiler {
   bool mSkip{false};
 
   int mMaxProfileM{kMaxProfileM};
+
+  int mLargeMReuseMinM{0};
 
   // Remembered from the initial profileTactics call so lazy single-bucket profiling can
   // reproduce the same tactic candidate set and cache key.
@@ -640,6 +647,22 @@ std::optional<Config> GemmPluginProfiler<Config, RunnerPtr, GemmIdType, GemmIdHa
       }
       if (mProfileMap->count(target) > 0) {
         return mProfileMap->at(target);
+      }
+      // Large-M reuse of the largest profiled bucket. The reused tactic is returned without being recorded,
+      // so it never enters the persistent cache as a tuned row.
+      if (mLargeMReuseMinM > 0 && mDims.isInitialized()) {
+        int largest_m = 0;
+        std::optional<Config> const* largest_config = nullptr;
+        for (auto const& [bucket_m, config] : *mProfileMap) {
+          if (bucket_m > largest_m && config.has_value()) {
+            largest_m = bucket_m;
+            largest_config = &config;
+          }
+        }
+        if (largest_config != nullptr && largest_m >= mLargeMReuseMinM && largest_m < target &&
+            checkTactic(target, static_cast<int>(mDims.n), static_cast<int>(mDims.k), **largest_config)) {
+          return *largest_config;
+        }
       }
     }
   }

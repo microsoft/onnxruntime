@@ -454,6 +454,16 @@ class MatMulNBits final : public CudaKernel {
             ResolveFpAIntBConfigOrEnv(info, kOrtSessionOptionsCudaFpAIntBProfileM,
                                       onnxruntime::llm::kernels::weight_only::kEnvProfileM));
         gemmProfiler_->setProfileMOverride(profile_m);
+        {
+          const std::string reuse = onnxruntime::utils::TrimString(ResolveFpAIntBConfigOrEnv(
+              info, kOrtSessionOptionsCudaFpAIntBLargeMReuseMinM,
+              onnxruntime::llm::kernels::weight_only::kEnvLargeMReuseMinM));
+          int reuse_min_m = 0;
+          ORT_ENFORCE(reuse.empty() || (TryParseStringWithClassicLocale(reuse, reuse_min_m) && reuse_min_m >= 0),
+                      "Invalid ", kOrtSessionOptionsCudaFpAIntBLargeMReuseMinM, " value '", reuse,
+                      "': expected a non-negative integer.");
+          gemmProfiler_->setLargeMReuseMinM(reuse_min_m);
+        }
 
         int max_m = profile_m.empty() ? onnxruntime::llm::kernels::weight_only::kDefaultProfileMaxM
                                       : profile_m.back();
