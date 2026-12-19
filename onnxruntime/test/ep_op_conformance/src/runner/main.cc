@@ -9,6 +9,7 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -27,6 +28,7 @@
 #include "ort_ep_op_conformance/report.h"
 
 #include "runner/arguments.h"
+#include "runner/ep_library_registration.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -191,40 +193,73 @@ Result<SessionOrSkip> CreateOrtSession(Ort::Env& env, const Case& test_case, con
   }
 }
 
-// A plugin EP, loaded from the profile's library.
+std::vector<Ort::ConstEpDevice> SelectEpDevices(std::vector<Ort::ConstEpDevice> ep_devices, const std::string& ep_name,
+                                                const std::optional<std::vector<size_t>>& indices) {
+  if (!indices) {
+    return ep_devices;
+  }
+  std::vector<Ort::ConstEpDevice> selected;
+  for (const auto index : *indices) {
+    if (index >= ep_devices.size()) {
+      throw std::runtime_error("EP device index " + std::to_string(index) + " is out of range: " + ep_name + " has " +
+                               std::to_string(ep_devices.size()) + " EP device(s)");
+    }
+    selected.push_back(ep_devices[index]);
+  }
+  return selected;
+}
+
+Json KeyValuePairsToJson(Ort::ConstKeyValuePairs pairs) {
+  Json json = Json::object();
+  for (const auto& [key, value] : pairs.GetKeyValuePairs()) {
+    json[key] = value;
+  }
+  return json;
+}
+
+Json EpDevicesToJson(const std::vector<Ort::ConstEpDevice>& ep_devices) {
+  Json json = Json::array();
+  for (size_t index = 0; index < ep_devices.size(); ++index) {
+    const auto& ep_device = ep_devices[index];
+    const auto device = ep_device.Device();
+    const char* type = "unknown";
+    switch (device.Type()) {
+      case OrtHardwareDeviceType_CPU:
+        type = "CPU";
+        break;
+      case OrtHardwareDeviceType_GPU:
+        type = "GPU";
+        break;
+      case OrtHardwareDeviceType_NPU:
+        type = "NPU";
+        break;
+    }
+    json.push_back({{"index", index},
+                    {"ep_name", ep_device.EpName()},
+                    {"ep_vendor", ep_device.EpVendor()},
+                    {"ep_metadata", KeyValuePairsToJson(ep_device.EpMetadata())},
+                    {"device",
+                     {{"type", type},
+                      {"vendor_id", device.VendorId()},
+                      {"device_id", device.DeviceId()},
+                      {"vendor", device.Vendor()},
+                      {"metadata", KeyValuePairsToJson(device.Metadata())}}}});
+  }
+  return json;
+}
+
+// Serializes JSON as indented text, replacing invalid UTF-8, which EP-supplied strings and OS error messages may
+// contain, rather than throwing.
+std::string DumpJson(const Json& json) { return json.dump(2, ' ', false, Json::error_handler_t::replace); }
+
+// A plugin EP, on EP devices of a registered plugin library.
 class PluginEpCaseRunner : public EpCaseRunner {
  public:
-  PluginEpCaseRunner(Ort::Env& env, const Profile& profile, const fs::path& library)
+  PluginEpCaseRunner(Ort::Env& env, const Profile& profile, std::vector<Ort::ConstEpDevice> devices)
       : EpCaseRunner(profile.ep_name, profile.skips),
         env_(env),
-        registration_name_(profile.plugin->registration_name),
-        options_(profile.options.begin(), profile.options.end()) {
-    const auto& plugin = *profile.plugin;
-    std::set<const OrtEpDevice*> existing_devices;
-    for (const auto& device : env.GetEpDevices()) {
-      existing_devices.insert(device);
-    }
-
-    env.RegisterExecutionProviderLibrary(plugin.registration_name.c_str(), fs::absolute(library).c_str());
-    std::vector<Ort::ConstEpDevice> matching;
-    for (const auto& device : env.GetEpDevices()) {
-      if (!existing_devices.count(device) && profile.ep_name == device.EpName()) {
-        matching.push_back(device);
-      }
-    }
-
-    if (plugin.device_index >= matching.size()) {
-      throw std::runtime_error("Requested plugin device is unavailable");
-    }
-    devices_.push_back(matching[plugin.device_index]);
-  }
-
-  // Unregisters the plugin library, so that an error from releasing its EP factories is reported. When the environment
-  // is destroyed instead, such errors are ignored.
-  void Unregister() {
-    devices_.clear();
-    env_.UnregisterExecutionProviderLibrary(registration_name_.c_str());
-  }
+        options_(profile.options.begin(), profile.options.end()),
+        devices_(std::move(devices)) {}
 
  private:
   Result<SessionOrSkip> CreateSession(const Case& test_case, const SessionSettings& settings) override {
@@ -232,17 +267,16 @@ class PluginEpCaseRunner : public EpCaseRunner {
   }
 
   Ort::Env& env_;
-  std::string registration_name_;
   std::unordered_map<std::string, std::string> options_;
   std::vector<Ort::ConstEpDevice> devices_;
 };
 
-// Writes the report and checks that it was written, since the report is the run's result.
-void WriteReport(std::ostream& stream, std::string_view text, std::string_view destination) {
+// Writes the output and checks that it was written, since it is the run's result.
+void WriteOutput(std::ostream& stream, std::string_view text, std::string_view description) {
   stream << text << '\n'
          << std::flush;
   if (!stream) {
-    throw std::runtime_error("Cannot write the report to " + std::string(destination));
+    throw std::runtime_error("Cannot write " + std::string(description));
   }
 }
 
@@ -255,37 +289,72 @@ int Main(int argc, char** argv) try {
 
   Runtime runtime(arguments.runtime);
   Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "ep_op_conformance");
+
   auto profile = LoadProfile(arguments.profile);
   ThrowIfError(profile);
   if (!profile.Value().plugin) {
     throw std::runtime_error("The runner tests plugin EPs; built-in EPs are tested by ONNX Runtime's own tests");
   }
-  PluginEpCaseRunner runner(env, profile.Value(), arguments.ep_library);
 
-  auto cases = LoadCases(arguments.cases);
-  ThrowIfError(cases);
-  const auto report = runner.RunAll(cases.Value());
+  std::set<const OrtEpDevice*> ep_devices_before_registration;
+  for (const auto& device : env.GetEpDevices()) {
+    ep_devices_before_registration.insert(device);
+  }
 
-  // A run that executed no case, because every selected case was skipped, tested nothing and does not pass.
-  const bool passed = report.IsOK() && report.passed > 0;
+  EpLibraryRegistration plugin_registration(env, profile.Value().plugin->registration_name,
+                                            fs::absolute(arguments.ep_library).c_str());
 
+  // The EP's EP devices that the library adds, in the order that --ep-device-indices and --list-ep-devices use.
+  std::vector<Ort::ConstEpDevice> ep_devices;
+  for (const auto& device : env.GetEpDevices()) {
+    if (!ep_devices_before_registration.contains(device) && profile.Value().ep_name == device.EpName()) {
+      ep_devices.push_back(device);
+    }
+  }
+
+  if (ep_devices.empty()) {
+    throw std::runtime_error("No EP devices available for " + profile.Value().ep_name + " EP");
+  }
+
+  if (arguments.list_ep_devices) {
+    WriteOutput(std::cout, DumpJson(EpDevicesToJson(ep_devices)), "the EP device list to stdout");
+    ep_devices.clear();
+    plugin_registration.Unregister();
+    return 0;
+  }
+
+  bool passed = false;
   {
+    // Scoped so that the runner and its EP devices are gone before the library is unregistered.
+    PluginEpCaseRunner runner(env, profile.Value(),
+                              SelectEpDevices(std::move(ep_devices), profile.Value().ep_name,
+                                              arguments.ep_device_indices));
+
+    auto cases = LoadCases(arguments.cases);
+    ThrowIfError(cases);
+    const auto report = runner.RunAll(cases.Value());
+
+    // A run that executed no case, because every selected case was skipped, tested nothing and does not pass.
+    passed = report.IsOK() && report.passed > 0;
+
     auto json = ToJson(report);
     json["status"] = passed ? "PASS" : "FAIL";
     json["runtime_version"] = runtime.version;
     json["profile"] = profile.Value().json;
-    const auto text = json.dump(2);
+    const auto text = DumpJson(json);
+
     if (arguments.report) {
       std::ofstream file(*arguments.report, std::ios::binary | std::ios::trunc);
-      WriteReport(file, text, PathToUtf8(*arguments.report));
+      WriteOutput(file, text, "the report to " + PathToUtf8(*arguments.report));
     } else {
-      WriteReport(std::cout, text, "stdout");
+      WriteOutput(std::cout, text, "the report to stdout");
     }
+
+    std::cerr << (passed ? "PASS" : "FAIL") << ": " << report.passed << " passed, " << report.failed << " failed, "
+              << report.skipped << " skipped, " << report.unmatched_skips.size() << " unmatched skips" << std::endl;
   }
 
-  std::cerr << (passed ? "PASS" : "FAIL") << ": " << report.passed << " passed, " << report.failed << " failed, "
-            << report.skipped << " skipped, " << report.unmatched_skips.size() << " unmatched skips" << std::endl;
-  runner.Unregister();
+  plugin_registration.Unregister();
   return passed ? 0 : 1;
 } catch (const ort_ep_op_conformance::UsageError& error) {
   std::cerr << error.what() << '\n'

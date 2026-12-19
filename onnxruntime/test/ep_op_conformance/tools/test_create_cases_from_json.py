@@ -175,6 +175,20 @@ class GenerationTest(unittest.TestCase):
             [(entry.domain, entry.version) for entry in model.opset_import], [("com.example", 3), ("", 21)]
         )
 
+    def test_ir_version_covers_opset(self):
+        document = json.loads(self.definitions.read_text())
+        base = document["cases"][0]
+        cases = []
+        for opset in (14, 23):
+            case = dict(base, opset=opset, id=f"ai.onnx.{base['operator']}.opset{opset}.ir_version")
+            cases.append(case)
+        self.definitions.write_text(json.dumps({"cases": cases}))
+        generate(self.definitions, self.destination)
+        ir_versions = [
+            onnx.load(self.destination / case_directory_name(case["id"]) / "model.onnx").ir_version for case in cases
+        ]
+        self.assertEqual(ir_versions, [10, 11])
+
     def test_explicit_onnx_domains_preserve_existing_artifacts(self):
         document = json.loads(self.definitions.read_text())
         generate(self.definitions, self.destination)
@@ -236,14 +250,18 @@ class GenerationTest(unittest.TestCase):
 
     def test_opset_newer_than_onnx_rejected(self):
         document = json.loads(self.definitions.read_text())
-        opset = onnx.defs.onnx_opset_version() + 1
-        case = document["cases"][0]
-        case["opset"] = opset
-        case["id"] = f"ai.onnx.{case['operator']}.opset{opset}.newer"
-        self.definitions.write_text(json.dumps({"cases": [case]}))
-        with self.assertRaisesRegex(ValueError, f"supports only up to {opset - 1}"):
-            generate(self.definitions, self.destination)
-        self.assertFalse(self.destination.exists())
+        latest_opsets = {"": onnx.defs.onnx_opset_version(), "ai.onnx.ml": onnx.defs.onnx_ml_opset_version()}
+        for domain, operator in (("", document["cases"][0]["operator"]), ("ai.onnx.ml", "Binarizer")):
+            with self.subTest(domain=domain):
+                latest = latest_opsets[domain]
+                case = dict(document["cases"][0], operator=operator, opset=latest + 1)
+                if domain:
+                    case["domain"] = domain
+                case["id"] = f"{domain or 'ai.onnx'}.{operator}.opset{latest + 1}.newer"
+                self.definitions.write_text(json.dumps({"cases": [case]}))
+                with self.assertRaisesRegex(ValueError, f"supports only up to {latest}"):
+                    generate(self.definitions, self.destination)
+                self.assertFalse(self.destination.exists())
 
     def test_cases_written_before_next_case_is_built(self):
         document = json.loads(self.definitions.read_text())

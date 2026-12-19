@@ -92,6 +92,12 @@ ONNX_OPSET_FOR_OTHER_DOMAINS = 21
 DEFAULT_COMPARISON: dict[str, float | bool] = {"atol": 1e-5, "rtol": 1e-4, "nan_equal": True}
 
 
+def latest_known_opset(domain: str) -> int | None:
+    """Returns the newest opset of a domain that the installed onnx knows, or None for a domain it doesn't know."""
+    versions = [version for known_domain, version in onnx.helper.OP_SET_ID_VERSION_MAP if known_domain == domain]
+    return max(versions, default=None)
+
+
 def comparison_policy(case: dict[str, Any]) -> dict[str, float | bool]:
     comparison = case.get("comparison", {})
     validate_fields(comparison, (), ("atol", "rtol", "nan_equal"))
@@ -158,11 +164,12 @@ def write_cases(cases: list[Any], definitions: Path, destination: Path, identiti
             or case["opset"] <= 0
         ):
             raise ValueError("Invalid operator or opset")
-        if not domain and case["opset"] > onnx.defs.onnx_opset_version():
+        latest_opset = latest_known_opset(domain or "ai.onnx")
+        if latest_opset is not None and case["opset"] > latest_opset:
             # The checker would validate the node against older operator versions without failing.
             raise ValueError(
-                f"Case {identity} uses ai.onnx opset {case['opset']}, but onnx {onnx.__version__} supports only up to "
-                f"{onnx.defs.onnx_opset_version()}. Install onnxruntime/test/ep_op_conformance/tools/requirements.txt."
+                f"Case {identity} uses {domain or 'ai.onnx'} opset {case['opset']}, but onnx {onnx.__version__} supports "
+                f"only up to {latest_opset}. Install onnxruntime/test/ep_op_conformance/tools/requirements.txt."
             )
         prefix = f"{domain or 'ai.onnx'}.{case['operator']}.opset{case['opset']}."
         if not identity.startswith(prefix):
@@ -202,7 +209,10 @@ def write_cases(cases: list[Any], definitions: Path, destination: Path, identiti
         opset_imports = [onnx.helper.make_opsetid(domain, case["opset"])]
         if domain:
             opset_imports.append(onnx.helper.make_opsetid("", ONNX_OPSET_FOR_OTHER_DOMAINS))
-        model = onnx.helper.make_model(graph, opset_imports=opset_imports, ir_version=10)
+        # IR version 10 at least, since below version 4 initializers must also be graph inputs, and higher if an opset
+        # requires it.
+        ir_version = max(10, onnx.helper.find_min_ir_version_for(opset_imports, ignore_unknown=True))
+        model = onnx.helper.make_model(graph, opset_imports=opset_imports, ir_version=ir_version)
         # The full check includes shape and type inference, so that, for example, a wrong output type is rejected here
         # rather than when a host loads the case.
         onnx.checker.check_model(model, full_check=True)

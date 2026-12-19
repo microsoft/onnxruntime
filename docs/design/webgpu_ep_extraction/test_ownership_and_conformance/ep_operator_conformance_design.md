@@ -80,7 +80,7 @@ The design separates case authorship, case distribution, and execution:
      EP factories, in every lane and build variant that runs that test binary.
 
    See the [migration plan](migration_plan.md#conformance-hosts).
-4. **Provider profiles** supply an EP's setup, options, and reviewed exclusions. They cannot supply alternate models,
+4. **EP profiles** supply an EP's setup, options, and reviewed exclusions. They cannot supply alternate models,
    inputs, expected values, or checks.
 5. **EP op conformance kits** supply the runner source, generated cases, contracts, and provenance for external use.
    Prebuilt runners are optional conveniences for tested platforms.
@@ -136,12 +136,12 @@ new case ---------------------------------------------------------> JSON definit
 JSON definition
   -> generator
   -> model.onnx + tensors + case.json
-  -> conformance host + provider profile
+  -> conformance host + EP profile
   -> report
 ```
 
 Both paths reach runnable cases only through the generator; CI never runs the exporter. See
-[Converting existing C++ tests](../../../../onnxruntime/test/ep_op_conformance/README.md#converting-existing-c-tests).
+[Migrating C++ tests](../../../../onnxruntime/test/ep_op_conformance/docs/MIGRATING_TESTS.md).
 
 ### Definition format
 
@@ -184,12 +184,13 @@ passes. The test then continues as before, including its later assertions.
 
 The exporter accepts a test only if the generator would rebuild exactly the same model from the definition, and
 rejects anything else rather than approximating it. The README's
-[supported subset](../../../../onnxruntime/test/ep_op_conformance/README.md#supported-subset) lists what it accepts.
+[supported subset](../../../../onnxruntime/test/ep_op_conformance/docs/MIGRATING_TESTS.md#supported-subset) lists what it accepts.
 EPs that the test excludes or restricts are reported, so the migration can record them as profile skips.
 
 These checks stop a supported export from silently weakening the test. They cannot find assertions made after
 `Run()` or `GetFetches()`, or EP-dependent guards in the test source; the migration review must check those. The
-[migration plan](migration_plan.md#migrating-a-test) describes how a test is migrated.
+[migration guide](../../../../onnxruntime/test/ep_op_conformance/docs/MIGRATING_TESTS.md)
+describes how a test is migrated.
 
 ## Execution semantics
 
@@ -231,7 +232,7 @@ imply one universal runtime package.
 
 Each selected case passes, fails, or is skipped, and two principles apply:
 
-- **Skips are declared.** A case is skipped only when the provider profile excludes it, with a reason. If the profile
+- **Skips are declared.** A case is skipped only when the EP profile excludes it, with a reason. If the profile
   doesn't skip a case and the EP won't run it, the case fails. Wildcard skips are not supported, because they hide
   coverage loss.
 - **A run can't pass without testing anything.** Setup errors, invalid cases or profiles, an empty selection, and a
@@ -256,29 +257,29 @@ each step. The design choices behind it:
 - Type-specific rules, ordering rules for operators with several valid output orders, and custom checks are added
   when a migration needs them.
 
-A provider might eventually need a narrow tolerance override where its precision requires it. Such an override would
-need a reason, appear in the report, and be reviewed against the migration gates. Provider-wide tolerance inflation
-is not acceptable. The pilot has no overrides.
+An EP may need a looser tolerance for some cases where its precision requires it. Such overrides go in its EP
+profile, per case, with a reason; they appear in the report and are reviewed like skips. Provider-wide tolerance
+inflation is not acceptable. The override format is defined when the first migration needs it.
 
-## Provider profiles
+## EP profiles
 
 A profile selects an EP's setup and declares its reviewed exclusions. It never supplies alternate models, expected
 values, or checks, and it must not become a second implementation of the EP's `GetCapability()`. The
-[target profile](../../../../onnxruntime/test/ep_op_conformance/docs/TEST_CONTRACTS.md#target-profiles) contract is
+[EP profile](../../../../onnxruntime/test/ep_op_conformance/docs/TEST_CONTRACTS.md#ep-profiles) contract is
 the single definition of the format.
 
 Profiles contain nothing specific to a platform or machine, so one profile serves an EP on every platform. The plugin
 library's location differs by platform and installation, so it is a runner argument (`--ep-library`), like the
 runtime's. There are two kinds of profile:
 
-- **Plugin profiles**, read by the standalone runner. The runner registers the library, enumerates `GetEpDevices()`,
+- **Plugin EP profiles**, read by the standalone runner. The runner registers the library, enumerates `GetEpDevices()`,
   keeps the devices whose EP name matches the profile's `ep_name`, and appends the selected one with
   `AppendExecutionProvider_V2`. No matching device is an error, never a CPU substitution or a skip.
-- **Built-in profiles**, read by the `onnxruntime_provider_test` conformance host. It creates EPs with `OpTester`'s
-  factories and uses built-in profiles only for their skips. Built-in profiles cannot contain plugin fields.
+- **Built-in EP profiles**, read by the `onnxruntime_provider_test` conformance host. It creates EPs with `OpTester`'s
+  factories and uses built-in EP profiles only for their skips. Built-in EP profiles cannot contain plugin fields.
 
-Capability declarations, tags, and tolerance overrides would need future explicit contracts; profiles don't accept
-them.
+Profiles don't accept tolerance overrides yet (see [Comparison semantics](#comparison-semantics)). Capability
+declarations and tags would need future explicit contracts.
 
 ## Distribution
 
@@ -299,7 +300,7 @@ dependency acquisition is not required yet.
 
 The runner and the cases are supported only as a pair from the same commit. Definitions and case manifests therefore
 need no format versioning; the manifests' `schema_version` is planned for removal, and unknown fields stay rejected.
-Provider profiles and reports do cross kit versions, because EP implementers keep profiles in their own repositories
+EP profiles and reports do cross kit versions, because EP implementers keep profiles in their own repositories
 and external tools parse reports. They keep `schema_version`, and they are the formats that need a compatibility
 policy.
 
@@ -425,7 +426,7 @@ migrated and verified, and in what order.
   equivalence against them.
 - Add the data types and checks that concrete migrations need, expected-error stages, and explicit rules for partial
   assignment.
-- Define the compatibility policy for provider profiles and reports, and finalize provenance and deterministic
+- Define the compatibility policy for EP profiles and reports, and finalize provenance and deterministic
   generation checks.
 - Remove `schema_version` from case manifests. Definitions don't have it.
 - Define release artifacts, dependency packaging, large-data distribution, and later hosts separately.

@@ -4,9 +4,9 @@ Each file here lists the EP op conformance cases that one built-in execution pro
 each. The `onnxruntime_provider_test` conformance host reads them when it runs the cases on built-in EPs; see
 [built-in EP integration](../README.md#built-in-ep-integration).
 
-Name a profile after the EP's label in the test names, for example `XnnpackExecutionProvider.json`. An EP
-without a profile skips no cases. The [built-in profile contract](../docs/TEST_CONTRACTS.md#built-in-profiles) defines
-the format.
+Name a profile after the EP's label in the test names, for example `XnnpackExecutionProvider.json`. An EP without a
+profile skips no cases. The [built-in EP profile contract](../docs/TEST_CONTRACTS.md#built-in-ep-profiles) defines the
+format.
 
 The build replaces its copy of this directory whenever a profile changes, so removing a skip takes effect in the next
 build. Skip a whole operator only when the reason applies to all of its cases, such as an operator the EP does not

@@ -48,11 +48,6 @@ the sections below define requirements.
 | [5. WebGPU parity gate](#5-webgpu-parity-gate) | Planned | |
 | [6. Broader migration and kit publication](#6-broader-migration-and-kit-publication) | Planned | Kit publication and release ownership are not yet established. |
 
-In this pull request's CI, the cases pass on the built-in EPs in every lane that runs `onnxruntime_provider_test`,
-including DirectML, TensorRT, and WebGPU on GPUs, and on the WebGPU plugin through the runner. The infrastructure
-workflow builds the kit outside the checkout and runs its tests. Assignment checks prove that ORT dispatched each
-required node to the EP, not how the EP used its hardware.
-
 ## Terminology
 
 | Term | Meaning |
@@ -62,7 +57,7 @@ required node to the EP, not how the EP used its hardware.
 | Generated case | A case directory generated from a definition: an ONNX model, tensor data, and a manifest. Never edited by hand |
 | Conformance host | A program that runs the cases through the EP op conformance library: the `onnxruntime_provider_test` conformance host for built-in EPs, and the standalone runner for plugin EPs |
 | EP op conformance kit | A distribution containing the generated cases, the runner and library sources with ORT's public headers, build files, and documentation. It supports the ORT version it is packaged from and later versions |
-| Provider profile | An EP's setup options and its reviewed case exclusions. It cannot change expected outputs or comparison tolerances |
+| EP profile | An EP's setup options and its reviewed case exclusions. It cannot change expected outputs |
 | Migration target set | The generic C++ operator tests to migrate, with their variants and assertions, including tests added or changed during migration |
 | Preserved coverage | Execution and assertions equivalent to the original C++ test, in every applicable EP lane where it ran |
 
@@ -127,28 +122,10 @@ removal rather than this extraction.
 
 ## Migrating a test
 
-The [migration procedure](../../../../onnxruntime/test/ep_op_conformance/README.md#migration-procedure) in the EP op
-conformance README describes how to migrate a generic C++ test using the
-[exporter](../../../../onnxruntime/test/ep_op_conformance/README.md#converting-existing-c-tests). A migration pull
-request adds the JSON definitions and deletes the C++ test in the same change.
-
-When reviewing a migration, check:
-
-- Every parameter and loop variant of the C++ test has a corresponding case.
-- Every assertion is preserved, including checks made after `Run()` or `GetFetches()` that the exporter does not
-  capture.
-- Session and run settings, data types, shapes, attributes, and initializer roles match.
-- Expected errors and lifecycle behavior are preserved. The suite doesn't support them yet, so tests that check them
-  can't be migrated until it does.
-- The case runs, blocking, in every lane and on every EP where the C++ test ran, with its nodes assigned to that EP.
-  A pass on CPU only, or with the node optimized away, skipped, or run on another EP, does not count.
-- Provider-specific or host-specific assertions have a recorded owner.
-
-To reproduce a C++ test's applicability and execution, record its source revision, build configuration, test filter,
-random seed, runtime, device, and CI lane.
-
-A required assertion that the suite cannot represent blocks the migration. Extend the suite instead of weakening or
-skipping the check.
+The EP op conformance
+[migration guide](../../../../onnxruntime/test/ep_op_conformance/docs/MIGRATING_TESTS.md)
+describes how to migrate a generic C++ test and what a reviewer checks. A migration pull request adds the JSON definitions and
+deletes the C++ test in the same change, under the [coverage continuity rules](#coverage-continuity-rules).
 
 ## Coverage continuity rules
 
@@ -165,43 +142,6 @@ skipping the check.
   edited independently of their definitions.
 - Compilation-only and non-blocking lanes are not evidence of runtime coverage. Browser, package, and
   implementation-specific lanes keep their coverage; results from native lanes do not justify reducing them.
-
-## Current implementation
-
-The pilot established the infrastructure, not migration coverage. Its contract:
-
-- **Hosts.** The standalone runner is a C++20 program that uses only ORT's public headers, ONNX protobuf, and
-  nlohmann JSON. It loads an ORT runtime dynamically and runs plugin EPs through `RegisterExecutionProviderLibrary`,
-  `GetEpDevices`, and `AppendExecutionProvider_V2`, and fails if the requested EP or device is unavailable. The
-  `onnxruntime_provider_test` conformance host runs built-in EPs, using the same EP factories as `OpTester`. Python is
-  used only to generate and test data.
-- **Cases.** Inputs and outputs are inline, dense float32 tensors. Every case expects success, in a domain the runtime
-  supports. Outputs must match the expected type and shape exactly, and values must be within an absolute-plus-relative
-  tolerance, with explicit rules for NaN and infinity. Each dataset runs once.
-- **Assignment.** Every required node must be assigned to the EP under test, and EPs other than CPU run with CPU
-  fallback disabled.
-- **Profiles.** A profile has one of two kinds: `builtin`, read by the `onnxruntime_provider_test` conformance host,
-  or `plugin`, read by the runner. Each names its EP by its canonical `ep_name`.
-- **Export.** `ConfigEpOpConformanceExport(json_path, id)` on an `OpTester` writes one JSON definition if the test
-  passes; the test still runs as before. The exporter rejects custom verifiers, expected failures, unsupported
-  settings, more than one `Run()` call, and models the generator cannot rebuild.
-
-Add, Mul, Softmax, and Transpose definitions exist, each migrated from an existing C++ test, and the exporter's tests
-cover Mul, Split, and contrib Gelu fixtures. All cases use one loader and comparator.
-
-CI runs the suite in three places:
-
-- Every lane that runs `onnxruntime_provider_test` runs the cases on its built-in EPs.
-- The [Windows WebGPU plugin lane](../../../../.github/workflows/windows_webgpu.yml) runs them on the WebGPU plugin
-  through the runner.
-- The [Windows x64 CPU workflow](../../../../.github/workflows/windows_x64_release_build_x64_release.yml) builds the
-  runner, the runtime, and the example plugin, and passes them to the
-  [infrastructure workflow](../../../../.github/workflows/windows-ep-op-conformance-infrastructure.yml). That workflow
-  tests the generator, kit packaging, and the runner, including assignment checks, fallback rejection, failure phases,
-  the all-skipped verdict, and setup errors. It then builds the kit packaged by the main build outside the checkout,
-  runs the kit's unit tests, and reruns the runner tests with the kit's runner. It does not run the C++ exporter.
-
-Windows system libraries and the MSVC redistributable are prerequisites on the machine that runs the runner.
 
 ## Work packages
 
@@ -239,7 +179,7 @@ behaves correctly. It does not prove release publication or WebGPU parity.
 
 **Deliverables:** run the suite on every supported built-in EP in its existing runtime lanes. Lanes that already run
 `onnxruntime_provider_test` need only the generated cases and, for EPs that don't support a case, a skip with a reason
-in the EP's built-in profile. Plugin lanes run the standalone runner with a plugin profile. The
+in the EP's built-in EP profile. Plugin lanes run the standalone runner with a plugin EP profile. The
 [migration plan](migration_plan.md) lists the lanes and hosts, and the work for each.
 
 **Dependencies:** package 1's build and generation. Adoption need not wait for package 2. For each EP, establish its
@@ -327,6 +267,6 @@ existing coverage blocks extraction.
 
 - Which CI checks best expose tests added to or changed in the migration target set?
 - Which upcoming migrations need more data types, bounded validators, expected-error stages, or partial assignment?
-- What compatibility policy should provider profiles and run reports follow across kit versions? Definitions and
+- What compatibility policy should EP profiles and run reports follow across kit versions? Definitions and
   generated cases need none, because the runner and cases ship together.
 - Which later hosts, such as the browser, can reuse the portable cases without changing their meaning?

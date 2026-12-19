@@ -18,6 +18,7 @@
 #include "nlohmann/json.hpp"
 #include "core/providers/get_execution_providers.h"
 #include "test/unittest_util/op_tester.h"
+#include "test/unittest_util/test_dynamic_plugin_ep.h"
 #include "test/util/include/default_providers.h"
 
 namespace onnxruntime::test {
@@ -615,6 +616,8 @@ TEST_F(EpOpConformanceExportTest, RejectsExpectedFailure) {
 TEST_F(EpOpConformanceExportTest, RequiresAnEpToVerifyOutputs) {
   // The CPU EP has no Add kernel before opset 7. OpTester's default run skips an EP that can't take every node with
   // only a warning, so with the other EPs excluded, the run passes without any EP running the test.
+  // TODO: OpTester could instead skip a test that no EP ran, including in TensorRT builds, which also allow a run in
+  // which no EP ran. Then the exporter would no longer need this check, and this test could be removed.
   OpTester tester("Add", 6);
   tester.AddInput<float>("A", {2}, {1, 2});
   tester.AddInput<float>("B", {2}, {3, 4});
@@ -622,6 +625,9 @@ TEST_F(EpOpConformanceExportTest, RequiresAnEpToVerifyOutputs) {
   Configure(tester, "ai.onnx.Add.opset6.unverified");
   std::unordered_set<std::string> excluded(GetAllExecutionProviderNames().begin(), GetAllExecutionProviderNames().end());
   excluded.erase(kCpuExecutionProvider);
+  if (const auto plugin_ep = dynamic_plugin_ep_infra::GetEpName()) {
+    excluded.insert(*plugin_ep);
+  }
   EXPECT_NONFATAL_FAILURE(tester.Run(BaseTester::ExpectResult::kExpectSuccess, "", excluded),
                           "no EP ran the test and verified its outputs");
   ExpectNoExport();

@@ -292,7 +292,7 @@ std::string BaseTester::CreateEpOpConformanceDefinition(const Model& model,
     ORT_ENFORCE(input_data_[index].def.Exists() && !name.empty() && node.input(static_cast<int>(index)) == name,
                 "EP op conformance export requires node inputs to match the authored inputs in order; "
                 "missing optional inputs are not supported");
-    if (initializer_indexes.count(index)) {
+    if (initializer_indexes.contains(index)) {
       initializer_names.insert(name);
     } else {
       feed_names.push_back(name);
@@ -311,11 +311,11 @@ std::string BaseTester::CreateEpOpConformanceDefinition(const Model& model,
               "EP op conformance export requires graph inputs to be exactly the authored non-initializer inputs");
   for (size_t index = 0; index < feed_names.size(); ++index) {
     const auto& declared = graph.input(static_cast<int>(index));
-    ORT_ENFORCE(declared.name() == feed_names[index] && feeds.count(feed_names[index]) == 1,
+    ORT_ENFORCE(declared.name() == feed_names[index] && feeds.contains(feed_names[index]),
                 "EP op conformance export requires graph inputs in authored order; initializers must not be inputs");
   }
   for (const auto& input : input_data_) {
-    if (!initializer_names.count(input.def.Name())) {
+    if (!initializer_names.contains(input.def.Name())) {
       for (const auto& declared : graph.input()) {
         if (declared.name() == input.def.Name()) {
           CheckDeclaredTensor(declared, input.data);
@@ -362,7 +362,7 @@ std::string BaseTester::CreateEpOpConformanceDefinition(const Model& model,
   std::string inputs;
   for (size_t index = 0; index < input_data_.size(); ++index) {
     inputs += std::string(index == 0 ? "" : ",\n") + "        " +
-              FormatTensor(input_data_[index].def.Name(), input_data_[index].data, initializer_indexes.count(index));
+              FormatTensor(input_data_[index].def.Name(), input_data_[index].data, initializer_indexes.contains(index));
   }
   std::string outputs;
   for (size_t index = 0; index < output_data_.size(); ++index) {

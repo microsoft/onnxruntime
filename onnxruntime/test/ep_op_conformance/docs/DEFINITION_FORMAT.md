@@ -2,7 +2,7 @@
 
 Shared operator cases are authored as JSON definitions in `definitions/`, from which
 `tools/create_cases_from_json.py` generates the runnable cases. This document defines the definition format. The
-generated cases, target profiles, and execution rules are defined in the [test contracts](TEST_CONTRACTS.md), and
+generated cases, EP profiles, and execution rules are defined in the [test contracts](TEST_CONTRACTS.md), and
 authoring and migrating cases is described in the [README](../README.md).
 
 Unknown fields are rejected. Definitions have no version field: only the generator in the same source tree reads them.
@@ -50,7 +50,8 @@ conversion to float32. Tensor names must be unique across the authored inputs an
 An initializer is stored in the ONNX graph and omitted from dataset feeds. Other inputs become graph inputs and
 dataset tensors. Expected outputs are supplied by the author; generation checks the ONNX model but does not run
 inference to establish correctness. For custom domains, generation does not establish operator-specific validity;
-the target runtime must validate the operator schema. The generator emits ONNX IR version 10.
+the target runtime must validate the operator schema. The generator emits ONNX IR version 10, or the minimum version
+that the case's opsets require if that is higher.
 
 ## Case IDs
 
