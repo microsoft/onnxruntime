@@ -299,6 +299,7 @@ PagedAttention<T, TK, TV>::PagedAttention(const OpKernelInfo& info)
   v_head_size_ = static_cast<int>(info.GetAttrOrDefault<int64_t>("v_head_size", 0));
   ORT_ENFORCE(v_head_size_ >= 0, "'v_head_size' must be non-negative, got ", v_head_size_);
   rotary_offset_ = static_cast<int>(info.GetAttrOrDefault<int64_t>("rotary_offset", 0));
+  output_gate_packed_ = info.GetAttrOrDefault<int64_t>("output_gate_packed", 0) != 0;
   ORT_ENFORCE(rotary_offset_ >= 0, "'rotary_offset' must be non-negative, got ", rotary_offset_);
   qk_clip_ = info.GetAttrOrDefault<float>("qk_clip", 0.0f);
   ORT_ENFORCE(std::isfinite(qk_clip_) && qk_clip_ >= 0.0f,
@@ -824,10 +825,10 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
     if (rel_pos_table != nullptr) {
       return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "PagedAttention: 'rel_pos_table' requires 'rel_query'.");
     }
-    if (output_gate != nullptr || q_clip_scale != nullptr || r_clip_scale != nullptr || position_ids != nullptr ||
+    if (q_clip_scale != nullptr || r_clip_scale != nullptr || position_ids != nullptr ||
         qk_clip_ != 0.0f || rel_clip_ != 0.0f || v_rms_norm_ || log_scale_alpha_ != 0.0f) {
       return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
-                             "PagedAttention: 'output_gate', 'q_clip_scale', 'r_clip_scale', 'position_ids', 'qk_clip', "
+                             "PagedAttention: 'q_clip_scale', 'r_clip_scale', 'position_ids', 'qk_clip', "
                              "'rel_clip', 'v_rms_norm' and 'log_scale_alpha' are currently supported only with "
                              "'rel_query'.");
     }
@@ -865,7 +866,12 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
                                                             v_head_size_,
                                                             rotary_offset_,
                                                             has_explicit_scale_,
-                                                            device_prop.maxThreadsPerBlock));
+                                                            device_prop.maxThreadsPerBlock,
+                                                            output_gate_packed_));
+    if (output_gate_packed_ && output_gate != nullptr) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "PagedAttention: 'output_gate' must be absent when 'output_gate_packed' is set.");
+    }
     parameters.local_window_size = local_window_size_;
     parameters.is_causal = is_causal_;
     parameters.do_rotary = do_rotary_;
@@ -918,6 +924,12 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
     TensorShapeVector output_shape(2);
     output_shape[0] = static_cast<int64_t>(parameters.token_count);
     output_shape[1] = static_cast<int64_t>(parameters.v_hidden_size);
+    if (output_gate != nullptr &&
+        (parameters.is_latent_kv || output_gate->Shape() != TensorShape(output_shape))) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "PagedAttention: 'output_gate' must have shape (num_tokens, num_heads * head_size) "
+                             "and requires kv_cache_layout 'SEPARATE'.");
+    }
     Tensor* output = context->Output(0, output_shape);
 
     TensorShapeVector key_cache_out_shape(4);
@@ -1116,14 +1128,18 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
           parameters.block_size,
           parameters.token_count,
           cuda_stream));
-    } else {
-      ORT_RETURN_IF_ERROR(LaunchGetCumulativeSeqlensKV(
-          cumulative_seqlens_kv_ptr,
-          active_cumulative_seqlens_q,
-          active_past_seqlens,
-          parameters.batch_size,
-          cuda_stream));
     }
+    // Without the sanitizer, cumulative_seqlens_kv is computed only once a backend that reads it is selected: the
+    // single-token XQA decode path does not, and skipping it saves a launch per layer per decode step.
+    bool cumulative_seqlens_kv_pending = skip_input_sanitizer_;
+    const auto ensure_cumulative_seqlens_kv = [&]() -> Status {
+      if (cumulative_seqlens_kv_pending) {
+        cumulative_seqlens_kv_pending = false;
+        return LaunchGetCumulativeSeqlensKV(cumulative_seqlens_kv_ptr, active_cumulative_seqlens_q,
+                                            active_past_seqlens, parameters.batch_size, cuda_stream);
+      }
+      return Status::OK();
+    };
     // The host check above rejects a malformed tree in eager runs, but a replayed CUDA graph skips it and replays
     // every speculative step with a new draft tree. Classify each sequence on device so that a malformed one stores
     // no K/V and returns NaN output rows instead of corrupting the cache.
@@ -1370,6 +1386,7 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
           std::numeric_limits<int>::max(),
           static_cast<int64_t>(parameters.batch_size) * max_kv_len_bound));
     } else {
+      ORT_RETURN_IF_ERROR(ensure_cumulative_seqlens_kv());
       const int kCumulativeCount = parameters.batch_size + 1;
       auto cum_q_pinned = this->AllocateBufferOnCPUPinned<int>(kCumulativeCount);
       auto cum_kv_pinned = this->AllocateBufferOnCPUPinned<int>(kCumulativeCount);
@@ -1508,6 +1525,9 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
       use_xqa_spec_dec = false;
       use_flash_attention = false;
       use_memory_efficient_attention = false;
+    }
+    if (!(use_xqa_decode && !use_xqa_spec_dec && tree_parent_ids == nullptr)) {
+      ORT_RETURN_IF_ERROR(ensure_cumulative_seqlens_kv());
     }
     DUMP_STRING("Backend = ", kv_append_only         ? "kv append only"
                               : use_latent_attention ? "latent"
@@ -1773,6 +1793,13 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
     data.q_norm_weight = q_norm_weight == nullptr ? nullptr : reinterpret_cast<const CudaT*>(q_norm_weight->Data<T>());
     data.k_norm_weight = k_norm_weight == nullptr ? nullptr : reinterpret_cast<const CudaT*>(k_norm_weight->Data<T>());
     data.output = reinterpret_cast<CudaT*>(output->MutableData<T>());
+    data.output_gate = output_gate == nullptr ? nullptr : reinterpret_cast<const CudaT*>(output_gate->Data<T>());
+    if (output_gate_packed_) {
+      // The gate occupies the trailing num_heads * head_size channels of every packed query row.
+      data.output_gate = reinterpret_cast<const CudaT*>(query->Data<T>()) +
+                         static_cast<size_t>(parameters.num_heads + 2 * parameters.kv_num_heads) * parameters.head_size;
+      data.output_gate_stride = parameters.packed_qkv_stride;
+    }
     data.use_flash_attention = use_flash_attention;
     data.use_int8_paged_prefill = use_int8_paged_prefill;
     data.use_int8_vectorized_gather =
@@ -1861,8 +1888,14 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
 
     cublasHandle_t cublas = GetCublasHandle(context);
 
-    return QkvToContext<CudaT, CudaTCache>(
-        device_prop, cublas, ort_stream.get(), parameters, data);
+    ORT_RETURN_IF_ERROR((QkvToContext<CudaT, CudaTCache>(
+        device_prop, cublas, ort_stream.get(), parameters, data)));
+    if (data.output_gate != nullptr && !data.output_gate_applied) {
+      ORT_RETURN_IF_ERROR(LaunchSigmoidOutputGate<CudaT>(
+          data.output, data.output_gate, output->Shape().Size(), parameters.v_hidden_size,
+          data.output_gate_stride > 0 ? data.output_gate_stride : parameters.v_hidden_size, cuda_stream));
+    }
+    return Status::OK();
   }  // end if constexpr (std::is_same_v<TK, TV>)
 }
 

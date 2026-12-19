@@ -58,6 +58,7 @@ class PagedAttention final : public CudaKernel {
   bool is_latent_kv_;
   int v_head_size_;
   int rotary_offset_;
+  bool output_gate_packed_ = false;  // the output gate is the tail of the packed QKV query rows
   float qk_clip_{0.0f};
   float rel_clip_{0.0f};
   bool v_rms_norm_{false};

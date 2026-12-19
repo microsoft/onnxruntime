@@ -314,6 +314,17 @@ struct PagedAttentionData {
   // tree_parent_ids row, whose K/V is not stored and whose output rows are NaN. nullptr without tree_parent_ids.
   const int* tree_row_invalid = nullptr;
 
+  // Optional sigmoid output gate (num_tokens, num_heads * head_size). A backend that applies it itself (the XQA
+  // PER_CHANNEL V epilogue) sets output_gate_applied so the operator does not apply it again.
+  const T* output_gate = nullptr;
+  int output_gate_stride = 0;  // row stride of output_gate; 0 means num_heads * head_size
+  bool output_gate_applied = false;
+  // Set by the XQA decode path for the shared prologue: write Q (with the PER_CHANNEL k_scale folded in) to
+  // prologue_q_out and publish the fold's power-of-two normalizer to prologue_q_scale_norm.
+  T* prologue_q_out = nullptr;
+  float* prologue_q_scale_norm = nullptr;
+  float prologue_attention_scale = 1.0f;
+
   // Output Tensors
   T* output = nullptr;
 
