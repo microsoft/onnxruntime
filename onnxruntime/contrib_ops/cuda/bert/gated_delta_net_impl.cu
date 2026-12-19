@@ -907,17 +907,40 @@ __global__ __launch_bounds__(32 * kWarps) void GatedDeltaNetDecodeWarpKernel(
     }
   }
 
+  // The inputs of token t + 1 do not depend on the recurrence, so they are loaded before token t is computed: their
+  // global-memory latency then overlaps token t's dependent shuffle chain instead of stalling every token. Long rows
+  // run here whenever the chunked engine cannot serve the head geometry (for example 64-wide value heads in prefill).
+  // Only the load order changes; the arithmetic is the same.
+  const bool scalar_decay = needs_decay && !decay_per_key_dim;
+  float kv_next[kRegs], qv_next[kRegs];
+  float gate_next = 0.0f, beta_next = 0.0f, v_next = 0.0f;
+  auto load_token = [&](int64_t tok) {
+    const int64_t gi = tok * p.num_heads_v + hv;
+#pragma unroll
+    for (int i = 0; i < kRegs; ++i) {
+      const int k = lane + i * 32;
+      kv_next[i] = static_cast<float>(pack.key[tok * k_stride + hk * DK + k]);
+      qv_next[i] = static_cast<float>(pack.query[tok * q_stride + hq * DK + k]);
+    }
+    if (scalar_decay) gate_next = LoadGate<T>(pack.decay, gi, InputTypeGates);
+    if (pack.beta != nullptr) beta_next = LoadGate<T>(pack.beta, gi, InputTypeGates);
+    v_next = static_cast<float>(pack.value[tok * v_input_stride + hv * d_v + col]);
+  };
+  if (seq_len > 0) load_token(tok_base);
+
   for (int t = 0; t < seq_len; ++t) {
     const int64_t tok = tok_base + t;
-    const int64_t gi = tok * p.num_heads_v + hv;
 
     float kv[kRegs], qv[kRegs];
 #pragma unroll
     for (int i = 0; i < kRegs; ++i) {
-      const int k = lane + i * 32;
-      kv[i] = static_cast<float>(pack.key[tok * k_stride + hk * DK + k]);
-      qv[i] = static_cast<float>(pack.query[tok * q_stride + hq * DK + k]);
+      kv[i] = kv_next[i];
+      qv[i] = qv_next[i];
     }
+    const float gate_raw = gate_next;
+    const float beta_raw = beta_next;
+    const float vv = v_next;
+    if (t + 1 < seq_len) load_token(tok + 1);
 
     if (p.qk_l2_norm) {
       float nq = 0.0f, nk = 0.0f;
@@ -937,8 +960,8 @@ __global__ __launch_bounds__(32 * kWarps) void GatedDeltaNetDecodeWarpKernel(
     }
 
     float decay_scalar = 1.0f;
-    if (needs_decay && !decay_per_key_dim) {
-      decay_scalar = __expf(EffectiveDecay(LoadGate<T>(pack.decay, gi, InputTypeGates), pack.a_log, pack.dt_bias, hv,
+    if (scalar_decay) {
+      decay_scalar = __expf(EffectiveDecay(gate_raw, pack.a_log, pack.dt_bias, hv,
                                            p.gate_activation, p.gate_lower_bound));
     }
     float g_regs[kRegs];
@@ -964,9 +987,7 @@ __global__ __launch_bounds__(32 * kWarps) void GatedDeltaNetDecodeWarpKernel(
       r = WarpReduceK<DK>(r);
     }
 
-    const float beta_t =
-        pack.beta != nullptr ? EffectiveBeta(LoadGate<T>(pack.beta, gi, InputTypeGates), p.beta_activation) : 1.0f;
-    const float vv = static_cast<float>(pack.value[tok * v_input_stride + hv * d_v + col]);
+    const float beta_t = pack.beta != nullptr ? EffectiveBeta(beta_raw, p.beta_activation) : 1.0f;
     const float delta = beta_t * (vv - r);
 
     if (t < capture_count) {
