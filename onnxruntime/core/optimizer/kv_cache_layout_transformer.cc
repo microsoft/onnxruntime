@@ -768,14 +768,14 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
                            kSkipped,
                            kRewrite };
   struct NodePlan {
-    Node* node;
+    Node* node = nullptr;
     bool rewrite_k = false;
     bool rewrite_v = false;
     bool preserve_k_scale = false;
     bool preserve_v_scale = false;
     // Derived before any node changes: a rewrite of a shared cache must not change another node's geometry.
     int32_t io_type = kDataTypeUndefined;
-    DerivedGeometry geom;
+    DerivedGeometry geom{};
 
     bool RetypesCache() const { return rewrite_k || rewrite_v; }
   };
@@ -1121,7 +1121,8 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
   };
   for (auto& node : graph.Nodes()) {
     NodeOutcome outcome = NodeOutcome::kUnchanged;
-    NodePlan plan{&node};
+    NodePlan plan;
+    plan.node = &node;
     ORT_RETURN_IF_ERROR(process_node(plan, /*dry_run=*/true, outcome));
     if (outcome == NodeOutcome::kRewrite) {
       planned.push_back(plan);
