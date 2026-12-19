@@ -2,6 +2,9 @@
 // Licensed under the MIT License.
 
 #include "core/providers/webgpu/program_cache_key.h"
+#include <cmath>
+#include <cstring>
+#include "core/platform/env.h"
 
 #include "core/providers/webgpu/string_macros.h"
 
@@ -54,6 +57,30 @@ void AppendTensorInfo(OStringStream& ss,
   }
 }
 }  // namespace
+
+bool ShouldSpecializeUniforms(const ProgramBase& program) {
+  static const auto mode = Env::Default().GetEnvironmentVar("ORT_WEBGPU_STATIC_UNIFORMS");
+  if (!(program.SpecializeUniforms() || mode == "3" || (mode == "1" && program.Name() == "Conv2dMM") ||
+        (mode == "2" && (program.Name() == "Conv2dMM" || program.Name() == "GroupedConv")))) return false;
+  for (const auto& uniform : program.UniformVariables()) {
+    if (uniform.data_type == ProgramUniformVariableDataType::Float32) {
+      if (uniform.data.size() % sizeof(float) != 0) return false;
+      for (size_t offset = 0; offset < uniform.data.size(); offset += sizeof(float)) {
+        float value;
+        std::memcpy(&value, uniform.data.data() + offset, sizeof(value));
+        if (!std::isfinite(value) || std::fpclassify(value) == FP_SUBNORMAL) return false;
+      }
+    } else if (uniform.data_type == ProgramUniformVariableDataType::Float16) {
+      if (uniform.data.size() % sizeof(uint16_t) != 0) return false;
+      for (size_t offset = 0; offset < uniform.data.size(); offset += sizeof(uint16_t)) {
+        uint16_t bits;
+        std::memcpy(&bits, uniform.data.data() + offset, sizeof(bits));
+        if ((bits & 0x7c00u) == 0x7c00u || ((bits & 0x7c00u) == 0 && (bits & 0x03ffu) != 0)) return false;
+      }
+    }
+  }
+  return true;
+}
 
 std::string CalculateProgramCacheKey(const ProgramBase& program,
                                      std::span<uint32_t> inputs_segments,
@@ -157,6 +184,26 @@ std::string CalculateProgramCacheKey(const ProgramBase& program,
     }
   }
 
+  if (ShouldSpecializeUniforms(program)) {
+    ss << ":StaticUniforms:";
+    constexpr char hex[] = "0123456789abcdef";
+    for (const auto& uniform : program.UniformVariables()) {
+      ss << static_cast<int>(uniform.data_type) << ',' << uniform.length << '=';
+      for (uint8_t byte : uniform.data) ss << hex[byte >> 4] << hex[byte & 15];
+      ss << ';';
+    }
+    for (const auto& input : program.Inputs()) {
+      ss << (input.use_override_shape ? input.override_shape : input.tensor->Shape()).ToString()
+         << '@' << input.buffer_offset_in_elements << ';';
+    }
+    ss << ':';
+    for (const auto& output : program.Outputs()) {
+      ss << (output.use_override_shape ? output.override_shape : output.tensor->Shape()).ToString()
+         << '@' << output.buffer_offset_in_elements << ';';
+    }
+    ss << ':';
+    for (const auto& indices : program.Indices()) ss << indices.ToString() << ';';
+  }
   return SS_GET(ss);
 }
 
