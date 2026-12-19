@@ -774,7 +774,8 @@ __global__ __launch_bounds__(kCptcDecodeThreads, 2) void MoEPackedCptcFc1SplitKe
                 : (p.up_exp_stride_bytes > 0 ? p.up_exp_stride_bytes : static_cast<int64_t>(n) * p.up_row_bytes);
   const uint8_t* slab = proj == 0 ? CptcSlab<&MoEPackedSlotWeights::gate>(p, gate_bank, gate_ptrs, expert, stride)
                                   : CptcSlab<&MoEPackedSlotWeights::up>(p, up_bank, up_ptrs, expert, stride);
-  const int64_t tile_bytes = CptcTileBytes<B>(k, n);
+  const int bits = (B == 0) ? static_cast<int>(__ldg(p.var_gate_bits + expert)) : B;
+  const int64_t tile_bytes = (B == 0) ? CptcTileBytesForBits(bits, k, n) : CptcTileBytes<B>(k, n);
   const uint8_t* suh = slab + tile_bytes;
   const int o0 = static_cast<int>(blockIdx.x) * 128;
   const uint8_t* svh = suh + 2 * (k + o0);
@@ -795,7 +796,7 @@ __global__ __launch_bounds__(kCptcDecodeThreads, 2) void MoEPackedCptcFc1SplitKe
     float acc[4];
     CptcDecodeStageInt8<CudaT>(input, s_row, cnt, k, suh, s_b, s_inv);
     __syncthreads();
-    CptcDecodeAccumulateInt8<B>(slab, k, n, ntg, cptc_lut, s_b, s_inv, acc);
+    CptcDecodeAccumulateInt8MaybeVar<B>(bits, slab, k, n, ntg, cptc_lut, s_b, s_inv, acc);
     __syncthreads();
     CptcDecodeStorePartial(s_red, acc);
     __syncthreads();

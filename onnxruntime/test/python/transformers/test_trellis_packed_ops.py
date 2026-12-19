@@ -2163,7 +2163,9 @@ def _cptc_var_promotion_run(seed: int):
         _CudaDriverBuffer.sync()
         got = y_dev.to_numpy_u8().view(np.float32).reshape(m, hidden)
         ref = _cptc_moe_reference(x, logits, *dense, top_k, dtype)
-        worst = max(worst, float(np.sqrt(np.mean((got - ref) ** 2) / (np.mean(ref**2) + 1e-12))))
+        err = float(np.sqrt(np.mean((got - ref) ** 2) / (np.mean(ref**2) + 1e-12)))
+        # max() keeps the previous value when given NaN, so record non-finite errors as inf to fail the parent check.
+        worst = max(worst, err if np.isfinite(err) else float("inf"))
     del binding, sess
     print(f"CPTC_VAR_PROMO {worst}", flush=True)
 

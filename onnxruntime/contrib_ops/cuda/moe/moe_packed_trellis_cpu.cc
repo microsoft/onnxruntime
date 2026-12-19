@@ -206,7 +206,7 @@ const PosTable& Positions(int bits) {
   return tables[bits];
 }
 
-void Fwht128(float* v) {
+[[maybe_unused]] void Fwht128(float* v) {
   for (int h = 1; h < 128; h <<= 1) {
     for (int i = 0; i < 128; i += 2 * h) {
       for (int j = i; j < i + h; ++j) {
@@ -323,7 +323,7 @@ namespace {
 
 // Portable form of QuantizeBlock128Avx2 with the same codes: nearbyint rounds to nearest even, as cvtps does under the
 // default MXCSR.
-float QuantizeBlock128Scalar(const float* x, int8_t* q, int* isum) {
+[[maybe_unused]] float QuantizeBlock128Scalar(const float* x, int8_t* q, int* isum) {
   float amax = 0.0f;
   bool nonfinite = false;
   for (int i = 0; i < 128; ++i) {
