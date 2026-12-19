@@ -1,11 +1,11 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-#include "core/providers/cuda/cu_inc/pdl.cuh"
 #include "contrib_ops/cuda/math/swiglu_impl.h"
 
 #include "contrib_ops/cuda/math/swiglu_activation.cuh"
 #include "core/providers/cuda/cu_inc/common.cuh"
+#include "core/providers/cuda/cu_inc/pdl.cuh"
 
 using namespace onnxruntime::cuda;
 

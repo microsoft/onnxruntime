@@ -16,9 +16,9 @@
 
 #include <cuda_runtime.h>
 
+#include <cstdlib>
 #include <utility>
 
-#include "core/platform/env_var_utils.h"
 #include "core/providers/cuda/cuda_per_device_flag.h"
 
 namespace onnxruntime {
@@ -36,8 +36,13 @@ __device__ __forceinline__ void PdlLaunchDependents() {
 #endif
 }
 
+// Read with std::getenv rather than env_var_utils.h: this header is included by translation units on both sides of the
+// shared-provider boundary, and env_var_utils.h would pull in the core logging types ahead of provider_api.h.
 inline bool DensePdlEnabled() {
-  static const bool enabled = ParseEnvironmentVariableWithDefault<int>("ORT_DENSE_PDL", 1) != 0;
+  static const bool enabled = [] {
+    const char* value = std::getenv("ORT_DENSE_PDL");
+    return value == nullptr || std::atoi(value) != 0;
+  }();
   return enabled;
 }
 

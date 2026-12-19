@@ -486,7 +486,7 @@ bool launch_dequantize_interleaved(const void* weight, const void* scales, void*
   return cudaGetLastError() == cudaSuccess;
 }
 
-#define INSTANTIATE_DEQUANTIZE_INTERLEAVED(A, B, Layout, ConverterInterleave, KTile)                      \
+#define INSTANTIATE_DEQUANTIZE_INTERLEAVED(A, B, Layout, ConverterInterleave, KTile)                    \
   template bool launch_dequantize_interleaved<KernelDetails<A, B, Layout, ConverterInterleave, KTile>>( \
       const void*, const void*, void*, int, int, int, int, cudaStream_t);
 

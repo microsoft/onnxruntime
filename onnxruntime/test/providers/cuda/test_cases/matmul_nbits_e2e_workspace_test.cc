@@ -844,8 +844,10 @@ TEST(MatMulNBitsWorkspace, Level1DequantGemmScratch) {
   EXPECT_EQ(workspace(4096, 8, 8, "512"), std::optional<size_t>{kScratchBytes});
   EXPECT_EQ(workspace(4096, 8, 8, "8192"), std::optional<size_t>{kCutlass4096});
 
-  // The route is INT8 only.
-  EXPECT_EQ(workspace(512, 4, 9, "512"), std::optional<size_t>{kCutlass512});
+  // Symmetric INT4 in the SM80 layout (block 32 / 64 / 128) takes the route too; its scratch is the dequantized
+  // [N, K] slice, which covers all 256 columns here.
+  EXPECT_EQ(workspace(512, 4, 9, "512"), std::optional<size_t>{kScratchBytes});
+  EXPECT_EQ(workspace(511, 4, 9, "512"), std::optional<size_t>{kCutlass512});
 
   // The dequantized copy serves every row, so it also replaces the chunked workspace, whether or not M is known.
   {
@@ -1341,6 +1343,9 @@ TEST(MatMulNBitsWorkspace, MChunkSizeGateRoundsDownAtProfilerBoundary) {
   ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBGemm, "1"));
   ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBProfileM, "1"));
   ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaMatMulNBitsMChunkSize, "4096"));
+  // Keep the CUTLASS route: on SM 9.0 the dequantize + cuBLAS route would otherwise take this INT4 node from 512 rows
+  // and declare its weight scratch instead of the chunked GEMM workspace checked here.
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBDequantGemmMinM, "0"));
 
   InferenceSessionWrapper session(so, GetEnvironment());
   CUDAExecutionProviderInfo cuda_info{};

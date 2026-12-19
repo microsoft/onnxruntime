@@ -13,10 +13,10 @@ namespace onnxruntime::contrib::cuda {
 
 using namespace onnxruntime::cuda;
 
-#define REGISTER_SANDWICH_NORM_CUDA_KERNEL(T)                                                   \
-  ONNX_OPERATOR_TYPED_KERNEL_EX(                                                                \
-      SandwichNorm, kMSDomain, 1, T, kCudaExecutionProvider,                                    \
-      (*KernelDefBuilder::Create()).TypeConstraint("T", DataTypeImpl::GetTensorType<T>()),      \
+#define REGISTER_SANDWICH_NORM_CUDA_KERNEL(T)                                              \
+  ONNX_OPERATOR_TYPED_KERNEL_EX(                                                           \
+      SandwichNorm, kMSDomain, 1, T, kCudaExecutionProvider,                               \
+      (*KernelDefBuilder::Create()).TypeConstraint("T", DataTypeImpl::GetTensorType<T>()), \
       SandwichNorm<T>);
 
 REGISTER_SANDWICH_NORM_CUDA_KERNEL(float)
