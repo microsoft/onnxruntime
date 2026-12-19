@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <limits>
 
 #include "core/common/common.h"
 #include "core/providers/common.h"
@@ -41,6 +42,13 @@ Status Check_Q_K_V(const T* query, const T* key, const T* value, const int num_h
   batch_size = static_cast<int>(query_dims[0]);
   sequence_length = static_cast<int>(query_dims[1]);
   q_hidden_size = static_cast<int>(query_dims[2]);
+  // query_seqlens uses a manual copy path that does not reshape-check the hidden size; truncating
+  // the per-head width would make its strides inconsistent with the query buffer and can write past scratch.
+  if (q_hidden_size % num_heads != 0) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                           "query hidden size must be divisible by num_heads. Got query hidden size % num_heads == ",
+                           q_hidden_size % num_heads);
+  }
   head_size = static_cast<int>(q_hidden_size) / num_heads;
   if (head_size % 8 != 0) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
@@ -96,7 +104,12 @@ Status Check_QKV(const T* packed_qkv, const T* value, const int num_heads, const
   }
   batch_size = static_cast<int>(packed_dims[0]);
   sequence_length = static_cast<int>(packed_dims[1]);
-  head_size = static_cast<int>(static_cast<int>(packed_dims[2])) / (num_heads + 2 * kv_num_heads);
+  const int64_t packed_head_count = static_cast<int64_t>(num_heads) + 2LL * kv_num_heads;
+  if (packed_dims[2] > std::numeric_limits<int>::max() || packed_dims[2] % packed_head_count != 0) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                           "Packed QKV width must fit in int and be divisible by the packed head count.");
+  }
+  head_size = static_cast<int>(packed_dims[2] / packed_head_count);
   // Check packed qkv
   if (head_size % 8 != 0) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
