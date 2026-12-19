@@ -421,24 +421,24 @@ class Session:
 
         :param output_names: name of the outputs
         :param input_feed: dictionary ``{ input_name: input_value }``
-        :param callback: python function that accept array of results, and a status string on error.
+        :param callback: python function called with ``(results, user_data, err)``. The results are a list of
+            output values, and ``err`` is an empty string on success or an error message on failure.
             The callback will be invoked by a cxx thread from ort intra-op threadpool.
+        :param user_data: python object passed unchanged to the callback.
         :param run_options: See :class:`onnxruntime.RunOptions`.
 
         ::
-            class MyData:
-                def __init__(self):
-                    # ...
-                def save_results(self, results):
-                    # ...
 
-            def callback(results: np.ndarray, user_data: MyData, err: str) -> None:
-              if err:
-                 print (err)
-              else:
-                # save results to user_data
+            import threading
 
-            sess.run_async([output_name], {input_name: x}, callback)
+            def callback(results, user_data, err):
+                user_data["results"] = results
+                user_data["error"] = err
+                user_data["done"].set()
+
+            user_data = {"done": threading.Event()}
+            sess.run_async([output_name], {input_name: x}, callback, user_data)
+            user_data["done"].wait()
         """
         self._validate_graph_capture_run_api(run_options)
         self._validate_input(list(input_feed.keys()))
