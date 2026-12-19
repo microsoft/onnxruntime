@@ -345,17 +345,31 @@ Return Value:
 --*/
 
         FUNCTION_ENTRY MlasConv\KernelType\()FloatKernel\Isa\()
+        CFI_STARTPROC
 
         push    rbp
+        CFI_DEF_CFA_OFFSET 16
+        CFI_OFFSET rbp, -16
         push    rbx
+        CFI_DEF_CFA_OFFSET 24
+        CFI_OFFSET rbx, -24
         push    r15
+        CFI_DEF_CFA_OFFSET 32
+        CFI_OFFSET r15, -32
         push    r14
+        CFI_DEF_CFA_OFFSET 40
+        CFI_OFFSET r14, -40
         push    r13
+        CFI_DEF_CFA_OFFSET 48
+        CFI_OFFSET r13, -48
         push    r12
+        CFI_DEF_CFA_OFFSET 56
+        CFI_OFFSET r12, -56
 .ifeqs "\BiasFilter\()","BiasFilter"
         add_immed rsi,4*8*4
 .endif
         push    rsi
+        CFI_DEF_CFA_OFFSET 64
         mov     rsi,.LSconvKernelFrame_FilterStride[rsp]
         mov     r15,.LSconvKernelFrame_InputStride[rsp]
         mov     rbp,r8                      # shuffle to Win64 register usage
@@ -395,13 +409,27 @@ Return Value:
         vzeroupper
 .endif
         pop     rsi                         # clear Filter local
+        CFI_DEF_CFA_OFFSET 56
         pop     r12
+        CFI_DEF_CFA_OFFSET 48
+        CFI_RESTORE r12
         pop     r13
+        CFI_DEF_CFA_OFFSET 40
+        CFI_RESTORE r13
         pop     r14
+        CFI_DEF_CFA_OFFSET 32
+        CFI_RESTORE r14
         pop     r15
+        CFI_DEF_CFA_OFFSET 24
+        CFI_RESTORE r15
         pop     rbx
+        CFI_DEF_CFA_OFFSET 16
+        CFI_RESTORE rbx
         pop     rbp
+        CFI_DEF_CFA_OFFSET 8
+        CFI_RESTORE rbp
         ret
+        CFI_ENDPROC
 
 .ifnes "\Isa\()","Sse"
 
@@ -412,11 +440,13 @@ Return Value:
         .irp FilterCount, 1, 2, 3, 4
 
 MlasConv\KernelType\()FloatSingle\Isa\()Filter\FilterCount\():
+        CFI_STARTPROC
         ProcessOutputCountN \Isa\(), .LSconvKernelSingleFrame, \KernelType\(), \BlockSize\(), \FilterCount\(), 1
         add     rdi,r9                      # advance input by 1 element
         dec     r10                         # decrement output count remaining
         jnz     MlasConv\KernelType\()FloatSingle\Isa\()Filter\FilterCount\()
         ret
+        CFI_ENDPROC
 
         .endr
 
@@ -511,13 +541,26 @@ Return Value:
 --*/
 
         FUNCTION_ENTRY MlasConvDepthwiseFloatKernel\Isa\()
+        CFI_STARTPROC
 
         push    rbp
+        CFI_DEF_CFA_OFFSET 16
+        CFI_OFFSET rbp, -16
         push    rbx
+        CFI_DEF_CFA_OFFSET 24
+        CFI_OFFSET rbx, -24
         push    r15
+        CFI_DEF_CFA_OFFSET 32
+        CFI_OFFSET r15, -32
         push    r14
+        CFI_DEF_CFA_OFFSET 40
+        CFI_OFFSET r14, -40
         push    r13
+        CFI_DEF_CFA_OFFSET 48
+        CFI_OFFSET r13, -48
         push    r12
+        CFI_DEF_CFA_OFFSET 56
+        CFI_OFFSET r12, -56
         mov     rbp,r8                      # shuffle to Win64 register usage
         mov     r15,r9
         mov     r8,rdx
@@ -538,12 +581,25 @@ Return Value:
         vzeroupper
 .endif
         pop     r12
+        CFI_DEF_CFA_OFFSET 48
+        CFI_RESTORE r12
         pop     r13
+        CFI_DEF_CFA_OFFSET 40
+        CFI_RESTORE r13
         pop     r14
+        CFI_DEF_CFA_OFFSET 32
+        CFI_RESTORE r14
         pop     r15
+        CFI_DEF_CFA_OFFSET 24
+        CFI_RESTORE r15
         pop     rbx
+        CFI_DEF_CFA_OFFSET 16
+        CFI_RESTORE rbx
         pop     rbp
+        CFI_DEF_CFA_OFFSET 8
+        CFI_RESTORE rbp
         ret
+        CFI_ENDPROC
 
 .ifnes "\Isa\()","Sse"
 
@@ -552,11 +608,13 @@ Return Value:
 //
 
 MlasConvDepthwiseFloatSingle\Isa\()Filter1:
+        CFI_STARTPROC
         ProcessOutputCountN \Isa\(), .LSconvKernelDepthwiseSingleFrame, Depthwise, \BlockSize\(), 1, 1
         add     rdi,r9                      # advance input by 1 element
         dec     r10                         # decrement output count remaining
         jnz     MlasConvDepthwiseFloatSingle\Isa\()Filter1
         ret
+        CFI_ENDPROC
 
 .endif
 
@@ -706,12 +764,22 @@ Return Value:
 --*/
 
         FUNCTION_ENTRY MlasConvPointwiseFloatKernel\Isa\()
+        CFI_STARTPROC
 
         push    rbp
+        CFI_DEF_CFA_OFFSET 16
+        CFI_OFFSET rbp, -16
         push    rbx
+        CFI_DEF_CFA_OFFSET 24
+        CFI_OFFSET rbx, -24
         push    r14
+        CFI_DEF_CFA_OFFSET 32
+        CFI_OFFSET r14, -32
         push    r12
+        CFI_DEF_CFA_OFFSET 40
+        CFI_OFFSET r12, -40
         push    r8
+        CFI_DEF_CFA_OFFSET 48
 .ifeqs "\BiasFilter\()","BiasFilter"
         lea     r12,[rsi+4*8*4]
 .else
@@ -756,10 +824,20 @@ Return Value:
         vzeroupper
 .endif
         pop     r8                          # clear InputChannels local
+        CFI_DEF_CFA_OFFSET 40
         pop     r12
+        CFI_DEF_CFA_OFFSET 32
+        CFI_RESTORE r12
         pop     r14
+        CFI_DEF_CFA_OFFSET 24
+        CFI_RESTORE r14
         pop     rbx
+        CFI_DEF_CFA_OFFSET 16
+        CFI_RESTORE rbx
         pop     rbp
+        CFI_DEF_CFA_OFFSET 8
+        CFI_RESTORE rbp
         ret
+        CFI_ENDPROC
 
         .endm
