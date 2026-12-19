@@ -40,7 +40,7 @@ provider into its WebAssembly module.
 | Plugin EP API | The public ORT API used to implement a plugin EP: `OrtApi`, `OrtEpApi`, `OrtEpFactory`, and `OrtEp` |
 | Built-in EP | The WebGPU EP compiled into the ORT binary as an internal execution provider |
 | Plugin EP | The WebGPU EP built on the plugin EP API, either as a shared library loaded at runtime or statically linked into the host |
-| EP API adapter | Headers under `include/onnxruntime/ep/adapter/` that let the existing WebGPU kernels, written against ORT's internal kernel-authoring types, build as a plugin EP. Code isolation retires it |
+| EP API adapter | Headers under `include/onnxruntime/ep/adapter/` that let kernels written against ORT's internal kernel-authoring types build as a plugin EP. Code isolation removes WebGPU's dependence on it |
 | Staging root | `plugin-ep-webgpu/`, the in-tree directory the provider is consolidated into before the move |
 
 The WebGPU build modes are:
@@ -62,29 +62,11 @@ The effort is divided into four workstreams:
 | `test-conformance` | [Test ownership and operator conformance](test_ownership_and_conformance/test_ownership_and_conformance_workstream.md) | Generic operator tests move to a portable EP op conformance suite that protects the external provider, without losing existing coverage |
 | `builtin-ep-consumer-migration` | [Built-in EP consumer migration](builtin_ep_consumer_migration/builtin_ep_consumer_migration_workstream.md) | Every package other than `onnxruntime-web` that ships the built-in EP moves to a separate plugin package or drops WebGPU by explicit decision, without regressing current users |
 
-The detailed static plugin EP registration design is in
-[Static Plugin EP Registration](plugin_boundary_and_web_integration/static_plugin_ep_registration_design.md).
-
-The detailed reusable conformance-suite design is in
-[Execution Provider Operator Conformance Suite](test_ownership_and_conformance/ep_operator_conformance_design.md).
-
 ## Related work
 
-Two adjacent efforts target `onnxruntime-web` and are independent of this one:
-
-- [ORT Web JSEP to WebGPU EP migration](../onnxruntime_web_jsep_to_webgpu_ep_migration.md), with the user-facing
-  [JSEP deprecation notice](../../JSEP_Deprecation.md), replaces the deprecated JSEP TypeScript compute path with the
-  native WebGPU EP.
-- [ORT Web WebGL backend removal](../onnxruntime_web_remove_webgl_backend.md) retires the WebGL backend.
-
-Neither effort gates this extraction, and this extraction does not gate them. `onnxruntime-web` includes the WebGPU
-EP in some form regardless of when JSEP is removed, and both implementations register under the same `webgpu` backend
-key, so changing which one a bundle ships requires no consumer source change.
-
-The efforts interact in one place: while both implementations coexist, the browser CI lanes are
-implementation-specific even though the tests are not, so a passing default-bundle lane says nothing about the
-provider being extracted. This is handled in
-[Test ownership and operator conformance](test_ownership_and_conformance/test_ownership_and_conformance_workstream.md).
+The [ORT Web JSEP to WebGPU EP migration](../onnxruntime_web_jsep_to_webgpu_ep_migration.md) replaces the deprecated
+JSEP compute path in `onnxruntime-web` with the native WebGPU EP. The two efforts do not gate each other, but that
+migration determines which `onnxruntime-web` bundles use the provider being extracted.
 
 ## Consumer dispositions
 
@@ -110,18 +92,18 @@ Most work proceeds concurrently, but one sequence determines the end date:
 graph LR
     A[plugin-boundary:<br/>ORT Web on static plugin registration] --> B[provider-isolation:<br/>code isolation and standalone build]
     N[builtin-ep-consumer-migration:<br/>other consumers off the built-in EP] --> B
-    M[provider-isolation:<br/>staging-root move] --> B
     B --> C[provider-isolation:<br/>source transfer]
     D[test-conformance:<br/>WebGPU parity gate] --> C
     T[provider-isolation:<br/>provider-specific tests] --> C
     E[provider-isolation:<br/>repository and CI scaffold] --> C
 ```
 
-Code isolation replaces the internal kernel-authoring types the provider is written against, which retires the EP API
-adapter. After that, the provider can be built only as a plugin EP, and the built-in EP build goes away. Every
-consumer must already be off the built-in EP by then: `onnxruntime-web` through static plugin registration, and the
-other consumers through separate plugin packages. Moving the sources into the staging root is not blocked by either;
-removing the adapter is. Source transfer then waits on the staging root being independently buildable.
+Code isolation replaces the internal kernel-authoring types the provider is written against, so the WebGPU EP no longer
+depends on the EP API adapter. After that, the provider can be built only as a plugin EP, and the built-in EP build
+goes away. Every consumer must already be off the built-in EP by then: `onnxruntime-web` through static plugin
+registration, and the other consumers through separate plugin packages. Moving the sources into the staging root is
+not blocked by either; removing the adapter dependence is. Source transfer then waits on the staging root being
+independently buildable.
 
 The other convergence points between workstreams:
 

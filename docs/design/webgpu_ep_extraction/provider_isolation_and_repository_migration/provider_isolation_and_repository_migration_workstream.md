@@ -102,7 +102,8 @@ different dispositions:
   `get_capability_utils.h`. ORT offers these for plugin EP implementations to use, and they depend only on the public
   C API, gsl, and the standard library. They are not shipped in the released package, so they are not public API and
   the provider copies them like anything else in this section. The adapter headers under
-  `include/onnxruntime/ep/adapter/` are a separate tier that the extraction retires rather than copies.
+  `include/onnxruntime/ep/adapter/` are a separate tier that the provider stops depending on rather than copies. The
+  adapter itself stays in ORT while other plugin EPs, such as the CUDA plugin EP, use it.
 
 Create a machine-reviewable inventory of:
 
@@ -340,9 +341,9 @@ Sequencing:
 
 - Dependency inventory, staging-root design, and repository and CI scaffold can start immediately and proceed in
   parallel.
-- The staging-root move depends on staging-root design. It is not on the critical path, because relocating files does
-  not change which base classes the provider uses and the existing built-in EP build keeps working from the new
-  location.
+- The staging-root move depends on staging-root design. Code isolation waits on it, but the move is short and can
+  start as soon as the layout is defined, so it is not expected to determine the end date. Relocating files does not
+  change which base classes the provider uses, and the existing built-in EP build keeps working from the new location.
 - Code isolation and standalone build depends on the dependency inventory and the staging-root move. Because it
   removes the built-in EP build, it also depends on every consumer having moved off the built-in EP:
   `onnxruntime-web` through static plugin registration in the `plugin-boundary` workstream, and the other consumers
