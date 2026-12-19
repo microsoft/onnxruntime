@@ -93,6 +93,15 @@ Status ApplyKvLayout(Graph& g, const KvLayoutRequest& request, bool& modified,
   modified = false;
   return xf.Apply(g, modified, logging::LoggingManager::DefaultLogger());
 }
+
+// Makes the last dimension of `name` symbolic, as in a model exported with dynamic hidden sizes.
+void MakeLastDimSymbolic(Graph& g, const std::string& name) {
+  NodeArg* arg = g.GetNodeArg(name);
+  ORT_ENFORCE(arg != nullptr && arg->Shape() != nullptr, name);
+  ONNX_NAMESPACE::TensorShapeProto shape = *arg->Shape();
+  shape.mutable_dim(shape.dim_size() - 1)->set_dim_param(name + "_width");
+  arg->SetShape(shape);
+}
 #endif  // !defined(DISABLE_CONTRIB_OPS)
 
 }  // namespace
@@ -941,7 +950,8 @@ TEST(KvCacheLayoutTransformerTest, RejectsNodeInputsTheSelectedKernelCannotRun) 
 
 // Grouped scales and packed 4-bit data are sized by the logical head width, so it must be known.
 TEST(KvCacheLayoutTransformerTest, HeadWidthDependentFormatsRequireKnownHeadWidth) {
-  for (const char* preset : {"int8_g64", "nvfp4_g16", "k8v4", "int4"}) {
+  // The experimental kernels also implement only some head widths, so formats that run on them need a known width.
+  for (const char* preset : {"int8_g64", "nvfp4_g16", "k8v4", "int4", "int8", "k=bf16|v=fp16"}) {
     SCOPED_TRACE(preset);
     auto model = BuildPagedAttentionTestModel(ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16, 8, 2, /*head_dim=*/-1);
     bool modified = false;
@@ -955,6 +965,143 @@ TEST(KvCacheLayoutTransformerTest, HeadWidthDependentFormatsRequireKnownHeadWidt
   bool modified = false;
   ASSERT_STATUS_OK(ApplyKvLayout(model->MainGraph(), {"fp8"}, modified));
   EXPECT_TRUE(modified);
+}
+
+// With symbolic query/key widths, the last dimension of a cache that stores one element per value is the head width.
+TEST(KvCacheLayoutTransformerTest, HeadWidthComesFromAnUnpackedCache) {
+  for (const bool dsa : {false, true}) {
+    SCOPED_TRACE(dsa ? "DynamicSparseAttention" : "PagedAttention");
+    auto model = dsa ? BuildDynamicSparseAttentionTestModel(/*heads=*/16, /*kv_heads=*/2, /*head_dim=*/256)
+                     : BuildPagedAttentionTestModel(ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16, 8, 2, 256);
+    Graph& g = model->MainGraph();
+    for (const char* name : {"q", "k", "v"}) MakeLastDimSymbolic(g, name);
+    g.SetGraphResolveNeeded();
+    ASSERT_STATUS_OK(g.Resolve());
+    bool modified = false;
+    ASSERT_STATUS_OK(ApplyKvLayout(g, {"k8v4"}, modified));
+    ASSERT_TRUE(modified);
+    EXPECT_EQ(g.GetNodeArg("past_key_values.0.key")->Shape()->dim(3).dim_value(), 256);
+    EXPECT_EQ(g.GetNodeArg("past_key_values.0.value")->Shape()->dim(3).dim_value(), 128);
+    EXPECT_EQ(g.GetNodeArg("past_key_values.0.value_side")->Shape()->dim(3).dim_value(), 256 / 16);
+  }
+}
+
+// A packed cache does not tell its head width, so with symbolic query/key widths it cannot be given another width.
+TEST(KvCacheLayoutTransformerTest, UnknownHeadWidthDoesNotRepackACache) {
+  auto model = BuildPagedAttentionTestModel(ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16, 8, 2, 128);
+  Graph& g = model->MainGraph();
+  ASSERT_STATUS_OK(SetKvCacheFormat(g, "nvfp4_g16"));
+  for (const char* name : {"q", "k", "v"}) MakeLastDimSymbolic(g, name);
+  g.SetGraphResolveNeeded();
+  ASSERT_STATUS_OK(g.Resolve());
+  for (const bool strict : {true, false}) {
+    SCOPED_TRACE(strict ? "strict" : "strict=0");
+    bool modified = false;
+    const auto st = ApplyKvLayout(g, {"bf16", {}, strict}, modified);
+    if (strict) {
+      ASSERT_FALSE(st.IsOK());
+      EXPECT_EQ(st.Code(), common::NOT_IMPLEMENTED) << st.ErrorMessage();
+      EXPECT_NE(st.ErrorMessage().find("head width"), std::string::npos) << st.ErrorMessage();
+    } else {
+      ASSERT_STATUS_OK(st);
+    }
+    EXPECT_FALSE(modified);
+    EXPECT_EQ(g.GetNodeArg("past_key_values.0.key")->Shape()->dim(3).dim_value(), 64);
+  }
+}
+
+// A node whose cache is not a graph input fails a strict rewrite instead of leaving the model partly converted.
+TEST(KvCacheLayoutTransformerTest, StrictRewriteRequiresCacheGraphInputs) {
+  for (const bool strict : {true, false}) {
+    SCOPED_TRACE(strict ? "strict" : "strict=0");
+    auto model = BuildPagedAttentionTestModel(ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16, 8, 2, 128);
+    Graph& g = model->MainGraph();
+    NodeArg* cache = g.GetNodeArg("past_key_values.0.key");
+    NodeArg& source = g.GetOrCreateNodeArg("key_cache_source", cache->TypeAsProto());
+    g.AddNode("copy_key_cache", "Identity", "", {&source}, {cache});
+    std::vector<const NodeArg*> inputs;
+    for (const auto* in : g.GetInputs()) inputs.push_back(in == cache ? &source : in);
+    g.SetInputs(inputs);
+    g.SetGraphResolveNeeded();
+    ASSERT_STATUS_OK(g.Resolve());
+
+    bool modified = false;
+    const auto st = ApplyKvLayout(g, {"k8v4", {}, strict}, modified);
+    if (strict) {
+      ASSERT_FALSE(st.IsOK());
+      EXPECT_NE(st.ErrorMessage().find("not a graph input"), std::string::npos) << st.ErrorMessage();
+    } else {
+      ASSERT_STATUS_OK(st);
+    }
+    EXPECT_FALSE(modified);
+    EXPECT_EQ(cache->TypeAsProto()->tensor_type().elem_type(), ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16);
+  }
+}
+
+// Nodes sharing a cache are planned on the model as it was, so a later node does not take the width an earlier node's
+// rewrite packed the shared cache to as its head width.
+TEST(KvCacheLayoutTransformerTest, SharedCacheRewriteKeepsEachNodesGeometry) {
+  auto model = BuildDynamicSparseAttentionTestModel(/*heads=*/16, /*kv_heads=*/2, /*head_dim=*/256);
+  Graph& g = model->MainGraph();
+  for (const char* name : {"q", "k", "v"}) MakeLastDimSymbolic(g, name);
+  g.SetGraphResolveNeeded();
+  ASSERT_STATUS_OK(g.Resolve());
+  Node& first = *g.GetNode(FindOp(g, "DynamicSparseAttention")->Index());
+  std::vector<NodeArg*> outputs;
+  std::vector<const NodeArg*> graph_outputs(g.GetOutputs().begin(), g.GetOutputs().end());
+  for (const auto* out : first.OutputDefs()) {
+    NodeArg& copy = g.GetOrCreateNodeArg(out->Name() + ".second", out->TypeAsProto());
+    outputs.push_back(&copy);
+    graph_outputs.push_back(&copy);
+  }
+  Node& second = g.AddNode("dsa_1", "DynamicSparseAttention", "", first.MutableInputDefs(), outputs, nullptr,
+                           kMSDomain);
+  second.AddAttribute("num_heads", int64_t{16});
+  second.AddAttribute("kv_num_heads", int64_t{2});
+  g.SetOutputs(graph_outputs);
+  g.SetGraphResolveNeeded();
+  ASSERT_STATUS_OK(g.Resolve());
+
+  bool modified = false;
+  ASSERT_STATUS_OK(ApplyKvLayout(g, {"nvfp4_g16"}, modified));
+  ASSERT_TRUE(modified);
+  for (const auto& node : g.Nodes()) {
+    SCOPED_TRACE(node.Name());
+    ASSERT_GE(node.OutputDefs().size(), 6u);
+    for (const size_t i : {1, 2}) EXPECT_EQ(node.OutputDefs()[i]->Shape()->dim(3).dim_value(), 128);
+    for (const size_t i : {4, 5}) EXPECT_EQ(node.OutputDefs()[i]->Shape()->dim(3).dim_value(), 256 / 16);
+  }
+}
+
+// A rewrite keeps the scale plane a node already reads, whatever its name, so nodes sharing a cache keep reading one
+// plane (here the runtime per-token scales of a pre-quantized INT8 model).
+TEST(KvCacheLayoutTransformerTest, RewriteKeepsTheScalePlaneTheNodeReads) {
+  auto model = BuildPagedAttentionTestModel(ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16, 8, 2, 128);
+  Graph& g = model->MainGraph();
+  for (const char* name : {"past_key_values.0.key", "past_key_values.0.value", "present.0.key", "present.0.value"}) {
+    NodeArg* arg = g.GetNodeArg(name);
+    ONNX_NAMESPACE::TypeProto tp = *arg->TypeAsProto();
+    tp.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_INT8);
+    ASSERT_STATUS_OK(arg->UpdateTypeAndShape(tp, /*strict=*/false, /*override_types=*/true,
+                                             logging::LoggingManager::DefaultLogger()));
+  }
+  Node& attention = *g.GetNode(FindOp(g, "PagedAttention")->Index());
+  attention.AddAttribute("k_quant_type", std::string("PER_TOKEN_HEAD"));
+  attention.AddAttribute("v_quant_type", std::string("PER_TOKEN_HEAD"));
+  const auto scale_tp =
+      MakeKvTestType(ONNX_NAMESPACE::TensorProto_DataType_FLOAT, {-1, 16, 2, 1}, {"num_blocks", "", "", ""});
+  AttachNodeInput(g, "PagedAttention", 14, "key_scales", scale_tp);
+  AttachNodeInput(g, "PagedAttention", 15, "value_scales", scale_tp);
+
+  bool modified = false;
+  ASSERT_STATUS_OK(ApplyKvLayout(g, {"int8"}, modified));
+  ASSERT_TRUE(modified);
+  const Node* pa = FindOp(g, "PagedAttention");
+  EXPECT_EQ(pa->InputDefs()[14]->Name(), "key_scales");
+  EXPECT_EQ(pa->InputDefs()[15]->Name(), "value_scales");
+  for (const auto* input : g.GetInputs()) {
+    EXPECT_EQ(input->Name().find("_side"), std::string::npos) << input->Name();
+  }
 }
 
 // Retyping a cache input changes it for every consumer, so layers sharing a cache must agree on its format.

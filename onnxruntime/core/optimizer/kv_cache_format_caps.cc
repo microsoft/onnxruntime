@@ -130,11 +130,13 @@ KvFormatCapsResult CheckCudaPagedAttention(const KvFormatCapsQuery& q) {
   }
 
   // Experimental reference path: warp-per-row append kernel.
-  if (q.head_dim > 0 && q.head_dim != 32 && q.head_dim != 64 && q.head_dim != 128 && q.head_dim != 256) {
-    return Unsupported(
-        "the experimental KvFormat PagedAttention kernels require head_dim in {32, 64, 128, 256}, got " +
-            std::to_string(q.head_dim),
-        kPagedSummary);
+  if (q.head_dim != 32 && q.head_dim != 64 && q.head_dim != 128 && q.head_dim != 256) {
+    const std::string required =
+        q.head_dim > 0 ? "head_dim in {32, 64, 128, 256}, got " + std::to_string(q.head_dim)
+                       : std::string(
+                             "a known head width in {32, 64, 128, 256}, which could not be derived from the "
+                             "node's attributes, query/key shapes, or cache shape");
+    return Unsupported("the experimental KvFormat PagedAttention kernels require " + required, kPagedSummary);
   }
   const bool k8v4 = k.kind == KvSideCodecKind::kFp8PerTokenHeadFp16 && v.kind == KvSideCodecKind::kNvfp4G16Fp8;
   const bool int8_g64 = k.kind == KvSideCodecKind::kInt8G64Fp16 && v.kind == KvSideCodecKind::kInt8G64Fp16;

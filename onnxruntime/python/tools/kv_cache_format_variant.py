@@ -35,6 +35,7 @@ def make_kv_cache_format_variant(
     layer_formats: dict[str, str] | None = None,
     strict: bool = True,
     target_providers: list[str] | None = None,
+    model_path: str | os.PathLike | None = None,
 ) -> bytes | None:
     """Write KV cache formats into a serialized model.
 
@@ -46,6 +47,8 @@ def make_kv_cache_format_variant(
             `kv_format` for those layers.
         strict: Fail when a format cannot be applied to a node. Otherwise leave that node unchanged.
         target_providers: The execution providers the variant runs on, in registration order. Defaults to CUDA.
+        model_path: Path of the source model. Resolving the graph reads any small external initializer it needs (such
+            as a constant Gather index) relative to it.
 
     Returns:
         The serialized variant, or None when the formats leave the model unchanged.
@@ -54,7 +57,9 @@ def make_kv_cache_format_variant(
     if not kv_format and not layer_formats:
         raise ValueError("Specify a KV cache format or at least one layer format.")
     providers = list(target_providers) if target_providers else ["CUDAExecutionProvider"]
-    return C.apply_kv_cache_layout(model, kv_format or "", layer_formats, strict, providers)
+    return C.apply_kv_cache_layout(
+        model, kv_format or "", layer_formats, strict, providers, os.fspath(model_path) if model_path else ""
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -62,7 +67,9 @@ def main(argv: list[str] | None = None) -> int:
         description=__doc__.split("\n\n", 1)[0], formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("--input", required=True, help="Source ONNX model.")
-    parser.add_argument("--output", required=True, help="Variant to write, in the directory of the source model.")
+    parser.add_argument(
+        "--output", required=True, help="New file to write the variant to, in the directory of the source model."
+    )
     parser.add_argument(
         "--kv-format",
         help="K/V format of every layer: a preset name such as k8v4 or nvfp4_g16, or a pair 'k=<side>|v=<side>'.",
@@ -97,23 +104,33 @@ def main(argv: list[str] | None = None) -> int:
     if not args.kv_format and not layer_formats:
         parser.error("Specify --kv-format or at least one --layer-format.")
 
-    source = os.path.realpath(args.input)
-    output = os.path.realpath(args.output)
-    if os.path.normcase(source) == os.path.normcase(output):
-        parser.error("--output must not overwrite --input.")
-    if os.path.normcase(os.path.dirname(source)) != os.path.normcase(os.path.dirname(output)):
+    # External data references resolve against the directory the model is opened from, so symlinks in that directory's
+    # path are resolved but a symlinked model file (e.g. in a Hugging Face snapshot) is not followed.
+    source = os.path.abspath(args.input)
+    output = os.path.abspath(args.output)
+    source_dir = os.path.normcase(os.path.realpath(os.path.dirname(source)))
+    if source_dir != os.path.normcase(os.path.realpath(os.path.dirname(output))):
         parser.error("--output must be in the directory of --input, where the external data references resolve.")
 
     with open(source, "rb") as f:
         model = f.read()
     variant = make_kv_cache_format_variant(
-        model, args.kv_format, layer_formats, strict=not args.no_strict, target_providers=args.target_providers
+        model,
+        args.kv_format,
+        layer_formats,
+        strict=not args.no_strict,
+        target_providers=args.target_providers,
+        model_path=source,
     )
     if variant is None:
         print("The KV cache formats leave the model unchanged; no variant written.", file=sys.stderr)
         return 1
-    with open(output, "wb") as f:
-        f.write(variant)
+    # Never replace an existing file: it may be the source model, a hard link to it, or a weights file it references.
+    try:
+        with open(output, "xb") as f:
+            f.write(variant)
+    except FileExistsError:
+        parser.error(f"--output '{args.output}' already exists; choose a new file name.")
     return 0
 
 

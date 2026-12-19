@@ -142,61 +142,13 @@ const char* GranularityToOpQuantAttr(KvQuantGranularity g) {
   return "NONE";
 }
 
-// Derive logical head_size / kv_heads from attributes and query/key shapes — NEVER from the
-// current cache last dimension, so rewriting an already-packed int4/fp4 graph is idempotent.
+// Logical head_size / kv_heads of a node (DeriveNodeGeometry, below). A cache's last dimension counts only when its
+// stored format keeps one element per value, so rewriting an already-packed int4/fp4 graph is idempotent.
 struct DerivedGeometry {
   int64_t kv_heads = 0;
   int64_t head_size = 0;
   int64_t v_head_size = 0;
 };
-
-DerivedGeometry DeriveNodeGeometry(const Node& node) {
-  DerivedGeometry g;
-  const int64_t num_heads = GetIntAttr(node, "num_heads", 0);
-  g.kv_heads = GetIntAttr(node, "kv_num_heads", 0);
-  const int64_t v_hs_attr = GetIntAttr(node, "v_head_size", 0);
-
-  if (HasInput(node, 1)) {
-    const auto* k_shape = node.InputDefs()[1]->Shape();
-    if (k_shape != nullptr && k_shape->dim_size() >= 2 && g.kv_heads > 0) {
-      const auto& last = k_shape->dim(k_shape->dim_size() - 1);
-      if (last.has_dim_value() && last.dim_value() > 0 && (last.dim_value() % g.kv_heads) == 0) {
-        const bool packed_kv = node.OpType() == "PagedAttention" && HasInput(node, 17) && !HasInput(node, 2);
-        g.head_size = last.dim_value() / (g.kv_heads * (packed_kv ? 2 : 1));
-      }
-    }
-  }
-  if (g.head_size == 0 && HasInput(node, 0)) {
-    const auto* q_shape = node.InputDefs()[0]->Shape();
-    if (q_shape != nullptr && q_shape->dim_size() >= 2 && num_heads > 0) {
-      const auto& last = q_shape->dim(q_shape->dim_size() - 1);
-      if (last.has_dim_value() && last.dim_value() > 0) {
-        if (HasInput(node, 1) || HasInput(node, 2)) {
-          if (last.dim_value() % num_heads == 0) {
-            g.head_size = last.dim_value() / num_heads;
-          }
-        } else if (g.kv_heads > 0) {
-          const int64_t total_heads = num_heads + 2 * g.kv_heads;
-          if (last.dim_value() % total_heads == 0) {
-            g.head_size = last.dim_value() / total_heads;
-          }
-        }
-      }
-    }
-  }
-  if (g.head_size == 0 && node.OpType() == "DynamicSparseAttention" &&
-      GetStringAttr(node, "k_cache_format").empty() && HasInput(node, 3)) {
-    const auto* pk_shape = node.InputDefs()[3]->Shape();
-    if (pk_shape != nullptr && pk_shape->dim_size() == 4) {
-      const auto& last = pk_shape->dim(3);
-      if (last.has_dim_value() && last.dim_value() > 0) {
-        g.head_size = last.dim_value();
-      }
-    }
-  }
-  g.v_head_size = v_hs_attr > 0 ? v_hs_attr : g.head_size;
-  return g;
-}
 
 KvCacheFormatPair RequestedPair(const KvCacheLayoutConfig& config, const std::string& key_cache_name) {
   const auto it = config.layer_overrides.find(key_cache_name);
@@ -430,6 +382,75 @@ bool SameStoredFormat(const KvFormat& a, int32_t a_io_type, const KvFormat& b, i
   return a == b;
 }
 
+// Whether a format stores one element per value, so a cache row is as wide as the head. 128 is a width every format
+// implements; packed (4-bit) and CPTC rows are narrower.
+bool StoresOneElementPerValue(const KvFormat& f, int32_t io_type) {
+  constexpr int64_t kProbeWidth = 128;
+  return f.Layout(kProbeWidth, io_type).data_extent == kProbeWidth;
+}
+
+// The head width a 4D cache input stores, when its format keeps one element per value: the cache's last dimension
+// (head_size for paged [num_blocks, block_size, kv_heads, head_size] and contiguous [batch, kv_heads, capacity,
+// head_size] caches). 0 when unknown or packed.
+int64_t UnpackedCacheWidth(const Node& node, const KvRewriteDescriptor& desc, const NodeArg* cache, int32_t io_type,
+                           bool is_key) {
+  if (cache == nullptr || cache->Shape() == nullptr || cache->Shape()->dim_size() != 4) return 0;
+  const auto& last = cache->Shape()->dim(3);
+  if (!last.has_dim_value() || last.dim_value() <= 0) return 0;
+  const std::string spec = GetStringAttr(node, is_key ? "k_cache_format" : "v_cache_format");
+  std::string err;
+  KvFormat stored;
+  if (!spec.empty() && !ParseKvFormat(spec, stored, err)) return 0;
+  if (spec.empty()) stored = ExistingSideFormat(node, desc, cache, io_type, is_key);
+  return StoresOneElementPerValue(stored, io_type) ? last.dim_value() : 0;
+}
+
+// Derives the logical head_size / kv_heads from attributes and the query/key shapes, or else from an unpacked cache.
+DerivedGeometry DeriveNodeGeometry(const Node& node, const KvRewriteDescriptor& desc, int32_t io_type) {
+  DerivedGeometry g;
+  const int64_t num_heads = GetIntAttr(node, "num_heads", 0);
+  g.kv_heads = GetIntAttr(node, "kv_num_heads", 0);
+  const int64_t v_hs_attr = GetIntAttr(node, "v_head_size", 0);
+
+  if (HasInput(node, 1)) {
+    const auto* k_shape = node.InputDefs()[1]->Shape();
+    if (k_shape != nullptr && k_shape->dim_size() >= 2 && g.kv_heads > 0) {
+      const auto& last = k_shape->dim(k_shape->dim_size() - 1);
+      if (last.has_dim_value() && last.dim_value() > 0 && (last.dim_value() % g.kv_heads) == 0) {
+        const bool packed_kv = node.OpType() == "PagedAttention" && HasInput(node, 17) && !HasInput(node, 2);
+        g.head_size = last.dim_value() / (g.kv_heads * (packed_kv ? 2 : 1));
+      }
+    }
+  }
+  if (g.head_size == 0 && HasInput(node, 0)) {
+    const auto* q_shape = node.InputDefs()[0]->Shape();
+    if (q_shape != nullptr && q_shape->dim_size() >= 2 && num_heads > 0) {
+      const auto& last = q_shape->dim(q_shape->dim_size() - 1);
+      if (last.has_dim_value() && last.dim_value() > 0) {
+        if (HasInput(node, 1) || HasInput(node, 2)) {
+          if (last.dim_value() % num_heads == 0) {
+            g.head_size = last.dim_value() / num_heads;
+          }
+        } else if (g.kv_heads > 0) {
+          const int64_t total_heads = num_heads + 2 * g.kv_heads;
+          if (last.dim_value() % total_heads == 0) {
+            g.head_size = last.dim_value() / total_heads;
+          }
+        }
+      }
+    }
+  }
+  if (g.head_size == 0 && HasInput(node, desc.k_idx)) {
+    g.head_size = UnpackedCacheWidth(node, desc, node.InputDefs()[desc.k_idx], io_type, /*is_key=*/true);
+  }
+  g.v_head_size = v_hs_attr > 0 ? v_hs_attr : g.head_size;
+  if (g.v_head_size == 0 && HasInput(node, desc.v_idx) &&
+      GetStringAttr(node, "kv_cache_layout", "SEPARATE") != "LATENT") {
+    g.v_head_size = UnpackedCacheWidth(node, desc, node.InputDefs()[desc.v_idx], io_type, /*is_key=*/false);
+  }
+  return g;
+}
+
 // Checks the node's other inputs and attributes against the kernel path the rewrite selects, so a rewrite never
 // produces a node that only fails at execution. `runtime_path` is true when the format runs on the experimental
 // KvFormat kernels. Returns an empty string when compatible.
@@ -635,9 +656,22 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
     }
     const auto& defs = is_output ? node.OutputDefs() : node.InputDefs();
     const NodeArg* wired = idx >= 0 && static_cast<size_t>(idx) < defs.size() ? defs[idx] : nullptr;
+    // An input the node already reads as this cache's plane is kept whatever its name: another node sharing the cache
+    // may read it too (e.g. the runtime scales of a pre-quantized per-token cache).
+    const auto same_plane = [&tp](const NodeArg& arg) {
+      const auto* shape = arg.Shape();
+      const auto& want = tp.tensor_type().shape();
+      return GetElementType(&arg) == tp.tensor_type().elem_type() && shape != nullptr &&
+             shape->dim_size() == want.dim_size() && want.dim_size() > 0 &&
+             shape->dim(shape->dim_size() - 1).has_dim_value() &&
+             shape->dim(shape->dim_size() - 1).dim_value() == want.dim(want.dim_size() - 1).dim_value();
+    };
+    if (!is_output && wired != nullptr && wired->Exists() && IsNonInitializerGraphInput(graph, wired) &&
+        same_plane(*wired)) {
+      name = wired->Name();
+    }
     const bool reusable = wired != nullptr && wired->Exists() && wired->Name() == name &&
-                          (is_output || (IsNonInitializerGraphInput(graph, wired) && wired->TypeAsProto() != nullptr &&
-                                         wired->TypeAsProto()->SerializeAsString() == tp.SerializeAsString()));
+                          (is_output || (IsNonInitializerGraphInput(graph, wired) && same_plane(*wired)));
     if (!reusable && name_in_use(name)) {
       name = graph.GenerateNodeArgName(name);
     }
@@ -720,6 +754,9 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
     bool rewrite_v = false;
     bool preserve_k_scale = false;
     bool preserve_v_scale = false;
+    // Derived before any node changes: a rewrite of a shared cache must not change another node's geometry.
+    int32_t io_type = kDataTypeUndefined;
+    DerivedGeometry geom;
 
     bool RetypesCache() const { return rewrite_k || rewrite_v; }
   };
@@ -734,9 +771,30 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
     const KvRewriteDescriptor* desc = FindDescriptor(node.OpType());
     if (desc == nullptr) return Status::OK();
 
-    if (!HasInput(node, desc->k_idx)) return Status::OK();
+    // A node that cannot take a requested format fails the rewrite under strict, so a variant is never only partly
+    // converted; without strict it is left unchanged.
+    auto cannot_convert = [&](const std::string& reason) -> Status {
+      if (config_.strict) {
+        return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "KvCacheLayoutTransformer: cannot apply the KV cache ",
+                               "format to node '", node.Name(), "': ", reason, ".");
+      }
+      LOGS(logger, WARNING) << "KvCacheLayoutTransformer (strict=0): leaving node '" << node.Name()
+                            << "' unchanged: " << reason << ".";
+      return skip();
+    };
+
+    if (!HasInput(node, desc->k_idx)) {
+      if (config_.global_pair.IsAuto() || !HasOutput(node, desc->k_out_idx)) return Status::OK();
+      return cannot_convert("it returns a key cache but takes none, so the cache it returns cannot store the format");
+    }
     NodeArg* kin = node.MutableInputDefs()[desc->k_idx];
     NodeArg* vin = HasInput(node, desc->v_idx) ? node.MutableInputDefs()[desc->v_idx] : nullptr;
+
+    // Resolve format pair for this layer.
+    const auto pair = RequestedPair(config_, kin->Name());
+    if (pair.IsAuto()) {
+      return Status::OK();
+    }
 
     if (conflicting_caches.count(kin) > 0 || (vin != nullptr && conflicting_caches.count(vin) > 0)) {
       LOGS(logger, WARNING) << "KvCacheLayoutTransformer (strict=0): leaving node '" << node.Name()
@@ -744,27 +802,21 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
       return skip();
     }
 
-    if (!IsNonInitializerGraphInput(graph, kin)) {
-      LOGS(logger, WARNING) << "KvCacheLayoutTransformer: skipping node '" << node.Name()
-                            << "' because key cache input '" << kin->Name() << "' is not a graph input.";
-      return skip();
+    if (!pair.k.IsAuto() && !IsNonInitializerGraphInput(graph, kin)) {
+      return cannot_convert("its key cache '" + kin->Name() + "' is not a graph input");
     }
 
     const bool is_latent = GetStringAttr(node, "kv_cache_layout", "SEPARATE") == "LATENT";
-    if (!is_latent && vin != nullptr && !IsNonInitializerGraphInput(graph, vin)) {
-      LOGS(logger, WARNING) << "KvCacheLayoutTransformer: skipping node '" << node.Name()
-                            << "' because value cache input '" << vin->Name() << "' is not a graph input.";
-      return skip();
+    if (!is_latent && !pair.v.IsAuto() && vin != nullptr && !IsNonInitializerGraphInput(graph, vin)) {
+      return cannot_convert("its value cache '" + vin->Name() + "' is not a graph input");
     }
 
-    // Resolve format pair for this layer.
-    const auto pair = RequestedPair(config_, kin->Name());
-
-    const int32_t io_type = HasInput(node, 0) ? GetElementType(node.InputDefs()[0]) : GetElementType(kin);
-    const DerivedGeometry geom = DeriveNodeGeometry(node);
-    if (pair.IsAuto()) {
-      return Status::OK();
+    if (dry_run) {
+      plan.io_type = HasInput(node, 0) ? GetElementType(node.InputDefs()[0]) : GetElementType(kin);
+      plan.geom = DeriveNodeGeometry(node, *desc, plan.io_type);
     }
+    const int32_t io_type = plan.io_type;
+    const DerivedGeometry& geom = plan.geom;
 
     if (dry_run) {
       const NodeArg* k_scale_cur = HasInput(node, desc->k_scale_idx) ? node.InputDefs()[desc->k_scale_idx] : nullptr;
@@ -820,6 +872,12 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
         preserve_existing = false;
         const auto layout = fmt.Layout(side_head_dim, io_type);
         const auto existing = ExistingSideFormat(node, *desc, cache_in, io_type, is_key);
+        if (side_head_dim <= 0 &&
+            (!StoresOneElementPerValue(fmt, io_type) || !StoresOneElementPerValue(existing, io_type))) {
+          return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED, "KvCacheLayoutTransformer: the head width of '",
+                                 cache_in->Name(), "', which a packed format needs to size the cache, could not be ",
+                                 "derived from the node's attributes, query/key shapes, or an unpacked cache shape.");
+        }
         const bool changes_encoding = !same_encoding(existing, fmt);
         const auto retypes = [&](const NodeArg& arg) {
           const auto* shape = arg.Shape();
@@ -1127,10 +1185,11 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
 }
 
 Status ApplyKvCacheLayoutToModel(ONNX_NAMESPACE::ModelProto& model_proto, const KvCacheLayoutConfig& config,
-                                 std::vector<std::string> target_eps, bool& modified, const logging::Logger& logger) {
+                                 std::vector<std::string> target_eps, bool& modified, const logging::Logger& logger,
+                                 const PathString& model_path) {
   modified = false;
   std::shared_ptr<Model> model;
-  ORT_RETURN_IF_ERROR(Model::Load(model_proto, model, nullptr, logger));
+  ORT_RETURN_IF_ERROR(Model::Load(model_proto, model_path, model, nullptr, logger));
   const KvCacheLayoutTransformer transformer(config, std::move(target_eps));
   ORT_RETURN_IF_ERROR(transformer.Apply(model->MainGraph(), modified, logger));
   if (modified) {

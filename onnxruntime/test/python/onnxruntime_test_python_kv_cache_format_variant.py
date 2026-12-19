@@ -6,8 +6,15 @@ import tempfile
 import unittest
 
 import numpy as np
-import onnx
-from onnx import TensorProto, helper, numpy_helper
+from onnx import (
+    AttributeProto,
+    TensorProto,
+    helper,
+    load_model,
+    load_model_from_string,
+    numpy_helper,
+    save_model,
+)
 
 from onnxruntime.capi import _pybind_state as C
 from onnxruntime.tools import kv_cache_format_variant as variant_tool
@@ -57,7 +64,7 @@ class TestKvCacheFormatVariant(unittest.TestCase):
         self._dir = tempfile.TemporaryDirectory()
         self.model_path = os.path.join(self._dir.name, "model.onnx")
         self.data_path = os.path.join(self._dir.name, "model.onnx.data")
-        onnx.save_model(
+        save_model(
             _paged_attention_model(),
             self.model_path,
             save_as_external_data=True,
@@ -76,11 +83,11 @@ class TestKvCacheFormatVariant(unittest.TestCase):
             return f.read()
 
     def test_variant_rewrites_only_the_graph(self):
-        variant = onnx.load_model_from_string(
+        variant = load_model_from_string(
             variant_tool.make_kv_cache_format_variant(self._read_model(), kv_format="k8v4")
         )
         node = next(n for n in variant.graph.node if n.op_type == "PagedAttention")
-        attrs = {a.name: a.s.decode() for a in node.attribute if a.type == onnx.AttributeProto.STRING}
+        attrs = {a.name: a.s.decode() for a in node.attribute if a.type == AttributeProto.STRING}
         self.assertIn("k_cache_format", attrs)
         self.assertIn("v_cache_format", attrs)
         self.assertNotEqual(attrs["k_cache_format"], attrs["v_cache_format"])
@@ -101,12 +108,12 @@ class TestKvCacheFormatVariant(unittest.TestCase):
         self.assertEqual(variant_tool.main(["--input", self.model_path, "--output", output, "--kv-format", "k8v4"]), 0)
         with open(self.data_path, "rb") as f:
             self.assertEqual(f.read(), self.data)
-        loaded = onnx.load_model(output)
+        loaded = load_model(output)
         weight = next(t for t in loaded.graph.initializer if t.name == "weight")
         np.testing.assert_array_equal(numpy_helper.to_array(weight), np.arange(1024, dtype=np.float32))
 
     def test_layer_format_overrides_global_pair(self):
-        variant = onnx.load_model_from_string(
+        variant = load_model_from_string(
             variant_tool.make_kv_cache_format_variant(
                 self._read_model(), kv_format="k8v4", layer_formats={"past_key_values.0.key": "nvfp4_g16"}
             )
@@ -128,6 +135,79 @@ class TestKvCacheFormatVariant(unittest.TestCase):
             variant_tool.main(
                 ["--input", self.model_path, "--output", os.path.join(other, "model.onnx"), "--kv-format", "k8v4"]
             )
+
+    def test_cli_never_overwrites_an_existing_file(self):
+        existing = os.path.join(self._dir.name, "model_k8v4.onnx")
+        with open(existing, "wb") as f:
+            f.write(b"existing")
+        for output in (self.data_path, existing, self.model_path):
+            with self.subTest(output=os.path.basename(output)), self.assertRaises(SystemExit):
+                variant_tool.main(["--input", self.model_path, "--output", output, "--kv-format", "k8v4"])
+        with open(self.data_path, "rb") as f:
+            self.assertEqual(f.read(), self.data)
+        with open(existing, "rb") as f:
+            self.assertEqual(f.read(), b"existing")
+
+    def test_cli_writes_beside_a_symlinked_model(self):
+        # A Hugging Face snapshot links model.onnx to a blob; its external data resolves next to the link.
+        blobs = os.path.join(self._dir.name, "blobs")
+        snapshot = os.path.join(self._dir.name, "snapshot")
+        os.makedirs(blobs)
+        os.makedirs(snapshot)
+        blob = os.path.join(blobs, "model_blob")
+        os.replace(self.model_path, blob)
+        link = os.path.join(snapshot, "model.onnx")
+        try:
+            os.symlink(blob, link)
+        except (OSError, NotImplementedError) as e:
+            self.skipTest(f"cannot create a symlink: {e}")
+        os.replace(self.data_path, os.path.join(snapshot, "model.onnx.data"))
+
+        output = os.path.join(snapshot, "model_k8v4.onnx")
+        self.assertEqual(variant_tool.main(["--input", link, "--output", output, "--kv-format", "k8v4"]), 0)
+        weight = next(t for t in load_model(output).graph.initializer if t.name == "weight")
+        np.testing.assert_array_equal(numpy_helper.to_array(weight), np.arange(1024, dtype=np.float32))
+        with self.assertRaises(SystemExit):
+            variant_tool.main(
+                ["--input", link, "--output", os.path.join(blobs, "model_k8v4.onnx"), "--kv-format", "k8v4"]
+            )
+
+    def test_resolution_reads_external_data_next_to_the_model(self):
+        # Resolving the graph propagates shape values through Gather, which reads its constant index; that index is
+        # stored externally here, so it must be found next to the source model, not in the working directory.
+        model = _paged_attention_model()
+        model.graph.node.extend(
+            [
+                helper.make_node("Shape", ["weight"], ["weight_shape"]),
+                helper.make_node("Gather", ["weight_shape", "index"], ["weight_rows"], axis=0),
+                helper.make_node("Reshape", ["weight", "weight_rows"], ["weight_flat"]),
+            ]
+        )
+        model.graph.initializer.append(numpy_helper.from_array(np.array([0], dtype=np.int64), "index"))
+        model.graph.output.append(helper.make_tensor_value_info("weight_flat", TensorProto.FLOAT, None))
+        save_model(
+            model,
+            self.model_path,
+            save_as_external_data=True,
+            all_tensors_to_one_file=True,
+            location="model.onnx.data",
+            size_threshold=0,
+        )
+        output = os.path.join(self._dir.name, "model_k8v4.onnx")
+        cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as elsewhere:
+            os.chdir(elsewhere)
+            try:
+                self.assertIsNotNone(
+                    variant_tool.make_kv_cache_format_variant(
+                        self._read_model(), kv_format="k8v4", model_path=self.model_path
+                    )
+                )
+                self.assertEqual(
+                    variant_tool.main(["--input", self.model_path, "--output", output, "--kv-format", "k8v4"]), 0
+                )
+            finally:
+                os.chdir(cwd)
 
     def test_cli_requires_a_format(self):
         with self.assertRaises(SystemExit):
