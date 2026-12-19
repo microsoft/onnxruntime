@@ -14,10 +14,7 @@ namespace onnxruntime {
 namespace contrib {
 namespace cuda {
 
-constexpr size_t GetGroupNormWorkspaceSizeInBytes(size_t batch_size, size_t num_groups) {
-  // Two buffers for sum and squared sum
-  return (sizeof(float) * 2) * batch_size * num_groups;
-}
+size_t GetGroupNormWorkspaceSizeInBytes(size_t batch_size, size_t num_groups, size_t hw);
 
 int GetChannelsPerBlock(int num_channels, int num_groups);
 
