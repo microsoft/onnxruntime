@@ -1,0 +1,30 @@
+{
+  "cases": [
+    {
+      "id": "ai.onnx.Transpose.opset7.perm_1_0",
+      "operator": "Transpose",
+      "opset": 7,
+      "attributes": {"perm": {"type": "ints", "value": [1, 0]}},
+      "inputs": [
+        {"name": "X", "shape": [2, 3], "values": [1, 2, 3, 4, 5, 6]}
+      ],
+      "outputs": [
+        {"name": "Y", "shape": [3, 2], "values": [1, 4, 2, 5, 3, 6]}
+      ],
+      "migrated_from": {"suite": "TransposeOpTest", "test": "TwoDim"}
+    },
+    {
+      "id": "ai.onnx.Transpose.opset21.perm_1_0",
+      "operator": "Transpose",
+      "opset": 21,
+      "attributes": {"perm": {"type": "ints", "value": [1, 0]}},
+      "inputs": [
+        {"name": "X", "shape": [2, 3], "values": [1, 2, 3, 4, 5, 6]}
+      ],
+      "outputs": [
+        {"name": "Y", "shape": [3, 2], "values": [1, 4, 2, 5, 3, 6]}
+      ],
+      "migrated_from": {"suite": "TransposeOpTest", "test": "TwoDim"}
+    }
+  ]
+}

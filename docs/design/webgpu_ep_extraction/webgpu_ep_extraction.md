@@ -47,8 +47,8 @@ The effort is divided into four workstreams:
 | Identifier | Workstream | Primary outcome |
 | --- | --- | --- |
 | `plugin-boundary` | [Plugin boundary and Web/Wasm integration](plugin_boundary_and_web_integration/plugin_boundary_and_web_integration_workstream.md) | Static and dynamic builds use the same public plugin EP boundary, including the ORT Web browser bridge |
-| `provider-isolation` | [Provider isolation and repository migration](provider_isolation_and_repository_migration/provider_isolation_and_repository_migration_workstream.md) | WebGPU-owned code, dependencies, tests, and the Python and NuGet plugin packaging are consolidated under `plugin-ep-webgpu/` and then move to an independent repository |
-| `test-conformance` | [Test ownership and operator conformance](test_ownership_and_conformance/test_ownership_and_conformance_workstream.md) | Existing coverage is preserved, every test has an owner, and portable conformance coverage protects the external provider |
+| `provider-isolation` | [Provider isolation and repository migration](provider_isolation_and_repository_migration/provider_isolation_and_repository_migration_workstream.md) | WebGPU-owned code, dependencies, tests, and the Python and NuGet plugin packaging are consolidated under `plugin-ep-webgpu/` and then move to an independent repository; every provider-specific test has an owner and keeps its coverage |
+| `test-conformance` | [Test ownership and operator conformance](test_ownership_and_conformance/test_ownership_and_conformance_workstream.md) | Generic operator tests move to a portable EP op conformance suite that protects the external provider, without losing existing coverage |
 | `node-migration` | [Node plugin migration](node_plugin_migration/node_plugin_migration_workstream.md) | Existing bundled Node WebGPU support is replaced by an explicitly consumable plugin without regressing current users |
 
 The detailed static plugin EP registration design is in
@@ -106,7 +106,8 @@ graph LR
     A[plugin-boundary:<br/>static plugin registration] --> B[provider-isolation:<br/>code isolation and standalone build]
     M[provider-isolation:<br/>staging-root move] --> B
     B --> C[provider-isolation:<br/>source transfer]
-    D[test-conformance:<br/>classification and conformance MVP] --> C
+    D[test-conformance:<br/>WebGPU parity gate] --> C
+    T[provider-isolation:<br/>provider-specific tests] --> C
     E[provider-isolation:<br/>repository and CI scaffold] --> C
     B -. native artifacts .-> G[node-migration:<br/>Node WebGPU package]
 ```

@@ -316,22 +316,17 @@ TEST(MathOpTest, Add_double) {
   test.Run();
 }
 
-TEST(MathOpTest, Add_Broadcast_Axis) {
-  OpTester test("Add");
-
+// The float32 variant is the EP op conformance case ai.onnx.Add.opset7.float32_broadcast_axis, and the float16
+// variant is Add_Broadcast_Axis_float16.
+#if defined(USE_DNNL)
+TEST(MathOpTest, Add_Broadcast_Axis_bfloat16) {
   std::vector<int64_t> dims{3, 3};
   std::initializer_list<float> lhs_values{1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f, 9.0f};
   std::initializer_list<float> rhs_values{3.0f, 2.0f, 1.0f};
   std::initializer_list<float> out_values{4.0f, 5.0f, 6.0f, 6.0f, 7.0f, 8.0f, 8.0f, 9.0f, 10.0f};
-  test.AddInput<float>("A", dims, lhs_values);
-  test.AddInput<float>("B", {3, 1}, rhs_values);
-  test.AddOutput<float>("C", dims, out_values);
-  test.Run(OpTester::ExpectResult::kExpectSuccess, "");
-
-#if defined(USE_DNNL)
   TestBFloat16("Add", dims, lhs_values, {3, 1}, rhs_values, dims, out_values);
-#endif  // USE_DNNL
 }
+#endif  // USE_DNNL
 
 TEST(MathOpTest, Add_Broadcast_Axis_float16) {
 #if defined(USE_CUDA) || defined(USE_COREML)
@@ -875,22 +870,17 @@ TEST(MathOpTest, Mul_uint64) {
   test.Run();
 }
 
-TEST(MathOpTest, Mul_float) {
-  OpTester test("Mul");
+// The float32 variant is the EP op conformance case ai.onnx.Mul.opset7.float32_3x3, and the float16 variant is
+// Mul_float16.
+#if defined(USE_DNNL)
+TEST(MathOpTest, Mul_bfloat16) {
   std::vector<int64_t> dims{3, 3};
   std::initializer_list<float> lhs_values{1.0f, 2.0f, -1.0f, 0.0f, 1.5f, -100.0f, -5.0f, 9.3f, -10000.0f};
   std::initializer_list<float> rhs_values{-1.0f, 4.4f, 432.3f, 0.0f, 3.5f, 64.0f, -5.4f, 9.0f, 10000.0f};
   std::initializer_list<float> out_values{-1.0f, 8.8f, -432.3f, 0.0f, 5.25f, -6400.0f, 27.0f, 83.7f, -100000000.0f};
-  test.AddInput<float>("A", dims, lhs_values);
-  test.AddInput<float>("B", dims, rhs_values);
-  test.AddOutput<float>("C", dims, out_values);
-
-  test.Run();
-
-#if defined(USE_DNNL)
   TestBFloat16("Mul", dims, lhs_values, dims, rhs_values, dims, out_values);
-#endif
 }
+#endif  // USE_DNNL
 
 TEST(MathOpTest, Mul_float16) {
 #if defined(USE_CUDA) || defined(USE_COREML)
