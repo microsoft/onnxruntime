@@ -120,6 +120,8 @@ class ONNXQuantizer(BaseQuantizer):
 
         # Map of all original value names to quantized value names
         self.quantized_value_map = {}
+        # Float bias name -> [(bias scale, quantized bias name)], one entry per distinct bias scale
+        self.quantized_bias_copies = {}
         # some output from nodes will be quantized, yet itself should be treat as existing so
         # no dequantized will be applied when needed later
         self.generated_value_names = self.model.get_non_initializer_inputs()
@@ -788,8 +790,9 @@ class ONNXQuantizer(BaseQuantizer):
         Quantized the bias. Zero Point == 0 and Scale == Input_Scale * Weight_Scale
         """
 
-        # Handle case where bias already in quantization map
-        if bias_name in self.quantized_value_map:
+        is_later_consumer = bias_name in self.quantized_value_map
+        if is_later_consumer and (beta not in (0, 1) or self.weight_qType == onnx_proto.TensorProto.FLOAT8E4M3FN):
+            # QGemm has no beta, so a copy would not be right either. A float 8 model keeps a float bias without a scale.
             return self.quantized_value_map[bias_name].q_name
 
         # get scale for weight
@@ -813,8 +816,10 @@ class ONNXQuantizer(BaseQuantizer):
         weight_zp_init = find_by_name(weight_zp_name, self.model.initializer())
         weight_zero_point = onnx.numpy_helper.to_array(weight_zp_init) if weight_zp_init is not None else None
         is_per_channel = self.per_channel
+        # A bias already quantized for another consumer must not change the weight scale that consumer relies on.
         if (
-            weight_zero_point is not None
+            not is_later_consumer
+            and weight_zero_point is not None
             and weight_zero_point.size
             and not weight_zero_point.any()
             and self.weight_qType in (onnx_proto.TensorProto.INT8,)
@@ -831,6 +836,30 @@ class ONNXQuantizer(BaseQuantizer):
                 self._requantize_weight(weight_name, new_weight_scale)
                 weight_scale = new_weight_scale
 
+        bias_scale = input_scale * weight_scale * beta
+        copies = self.quantized_bias_copies.setdefault(bias_name, [])
+        for copy_scale, copy_name in copies:
+            if np.array_equal(copy_scale, bias_scale):
+                return copy_name
+
+        q_name = None
+        if is_later_consumer:
+            # Keep the existing bias if a copy would need another shape than the float bias or would overflow int32.
+            bias_data = tensor_proto_to_array(find_by_name(bias_name, self.model.initializer()))
+            if np.broadcast(bias_data, bias_scale).size != bias_data.size:
+                return self.quantized_value_map[bias_name].q_name
+            if beta != 0:
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    int32_bias = bias_data.astype(np.float64) / bias_scale.astype(np.float64)
+                # Same margin as in _adjust_weight_scale_for_int32_bias.
+                if not np.all(np.abs(int32_bias) * 1.0001 <= np.iinfo(np.int32).max):
+                    return self.quantized_value_map[bias_name].q_name
+            index = len(copies)
+            q_name = f"{bias_name}{TENSOR_NAME_QUANT_SUFFIX}_{index}"
+            while q_name in self.tensor_names or find_by_name(q_name, self.model.initializer()) is not None:
+                index += 1
+                q_name = f"{bias_name}{TENSOR_NAME_QUANT_SUFFIX}_{index}"
+
         (
             quantized_bias_name,
             quantized_bias_scale_name,
@@ -838,9 +867,11 @@ class ONNXQuantizer(BaseQuantizer):
             bias_scale_data,
             node_type,
             node_qtype,
-        ) = self.quantize_bias_static_impl(bias_name, input_scale, weight_scale, beta)
+        ) = self.quantize_bias_static_impl(bias_name, input_scale, weight_scale, beta, quantized_bias_name=q_name)
+        copies.append((bias_scale, quantized_bias_name))
+        if is_later_consumer:
+            return quantized_bias_name
 
-        assert bias_name not in self.quantized_value_map
         quantized_value = QuantizedValue(
             bias_name,
             quantized_bias_name,

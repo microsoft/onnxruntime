@@ -189,7 +189,9 @@ class BaseQuantizer:
 
         return True
 
-    def quantize_bias_static_impl(self, bias_name, input_scale, weight_scale, beta=1.0, bias_scale_dtype=None):
+    def quantize_bias_static_impl(
+        self, bias_name, input_scale, weight_scale, beta=1.0, bias_scale_dtype=None, quantized_bias_name=None
+    ):
         """
         Quantized the bias. Zero Point == 0 and Scale == Input_Scale * Weight_Scale
         """
@@ -200,7 +202,8 @@ class BaseQuantizer:
         if beta == 0:
             bias_data = np.zeros_like(bias_data)
             beta = 1.0
-        quantized_bias_name = bias_name + TENSOR_NAME_QUANT_SUFFIX
+        if quantized_bias_name is None:
+            quantized_bias_name = bias_name + TENSOR_NAME_QUANT_SUFFIX
 
         # quantize bias
         if self.weight_qType == onnx.TensorProto.FLOAT8E4M3FN:
