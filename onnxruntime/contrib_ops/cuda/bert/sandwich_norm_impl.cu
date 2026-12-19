@@ -163,15 +163,15 @@ template <typename T, int ILP, int kThreads>
 Status LaunchWithVpt(cudaStream_t stream, int vpt, const T* residual, const T* update, const float* scale,
                      const float* post_scale, T* output, T* residual_out, int rows, int hidden, float epsilon,
                      float post_epsilon, bool allow_pdl) {
-#define SANDWICH_NORM_LAUNCH(V)                                                                         \
-  if (allow_pdl) {                                                                                      \
-    static onnxruntime::cuda::CudaPerDeviceFlag image_flag;                                             \
-    CUDA_RETURN_IF_ERROR(onnxruntime::cuda::LaunchKernelPdl(                                            \
-        image_flag, SandwichNormKernel<T, ILP, V, kThreads>, dim3(rows), dim3(kThreads), 0, stream,     \
-        residual, update, scale, post_scale, output, residual_out, hidden, epsilon, post_epsilon));     \
-  } else {                                                                                              \
-    SandwichNormKernel<T, ILP, V, kThreads><<<rows, kThreads, 0, stream>>>(                             \
-        residual, update, scale, post_scale, output, residual_out, hidden, epsilon, post_epsilon);      \
+#define SANDWICH_NORM_LAUNCH(V)                                                                     \
+  if (allow_pdl) {                                                                                  \
+    static onnxruntime::cuda::CudaPerDeviceFlag image_flag;                                         \
+    CUDA_RETURN_IF_ERROR(onnxruntime::cuda::LaunchKernelPdl(                                        \
+        image_flag, SandwichNormKernel<T, ILP, V, kThreads>, dim3(rows), dim3(kThreads), 0, stream, \
+        residual, update, scale, post_scale, output, residual_out, hidden, epsilon, post_epsilon)); \
+  } else {                                                                                          \
+    SandwichNormKernel<T, ILP, V, kThreads><<<rows, kThreads, 0, stream>>>(                         \
+        residual, update, scale, post_scale, output, residual_out, hidden, epsilon, post_epsilon);  \
   }
   if (vpt <= 1) {
     SANDWICH_NORM_LAUNCH(1)
@@ -228,7 +228,7 @@ Status LaunchSandwichNorm(cudaStream_t stream, const T* residual, const T* updat
                              static_cast<int>(rows), hidden, epsilon, post_epsilon, allow_pdl);
 }
 
-#define INSTANTIATE(T)                                                                                 \
+#define INSTANTIATE(T)                                                                                \
   template Status LaunchSandwichNorm<T>(cudaStream_t, const T*, const T*, const float*, const float*, \
                                         T*, T*, int64_t, int, float, float, bool);
 

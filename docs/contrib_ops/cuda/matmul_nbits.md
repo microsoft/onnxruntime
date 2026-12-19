@@ -923,6 +923,7 @@ accumulation) and the 1-8 activation rows the B operand, so all activation rows 
   (`-25.1% / -25.6% / -23.5%`) on `top16`, and `14.42 / 14.51 / 14.92 ms` to
   `10.71 / 10.87 / 11.23 ms` (`-25.7% / -25.1% / -24.7%`) on `top08`.
 
+
 ### 6.6 Large-M INT8 and INT4: dequantize once + cuBLAS (SM 9.0 default)
 
 The CUTLASS mixed-input GEMM converts every weight again for each row chunk
@@ -1038,6 +1039,38 @@ chunks; the CUTLASS INT4 GEMMs had reached about 360 TFLOPS, the BF16 cuBLAS GEM
 model against its BF16 reference is unchanged (0.01518 vs. 0.01529).
 
 ---
+
+### 6.7 Tensor-core INT4 GEMV for 2-16 rows (SM 9.x)
+
+From `M = 2` on, the scalar INT4 GEMV is issue bound for the same reason as INT8
+(every weight is converted and multiplied once per activation row), and the
+profiled CUTLASS tactics use 16-row tiles at a fraction of the DRAM bandwidth.
+For BF16 activations and symmetric group-32 INT4 weights in the SM80
+interleaved layout, `LaunchBf16Int4TcGemv`
+([dispatcher_bf16_int4.cu](../../../onnxruntime/contrib_ops/cuda/llm/fpA_intB_gemv/dispatcher_bf16_int4.cu))
+serves `2 <= M <= 16` rows on SM 9.x when `Params::tensor_core` is set; the
+dispatcher calls it ahead of the scalar kernel, so the tactic profiler (§6.3)
+compares it with CUTLASS for the `M` buckets below 16. Single-row decode keeps
+the scalar kernel's tuned variants.
+
+- **Mapping.** The weights are the A operand of `mma.sync.m16n8k16` (BF16,
+  FP32 accumulation) and one or two 8-row tiles of activations the B operand,
+  with the lane mapping and dequantization of the SM 12.x short GEMM in the same
+  file (`(c - 8) * scale` rounded to BF16 once, as the scalar kernel does).
+- **Pipelining.** Each block covers two 16-column tiles (one when `N % 32 != 0`)
+  with eight warps that split K into 128-wide steps; each warp keeps two steps
+  of weight and scale loads in flight, while the activations (L2 resident) are
+  loaded just before use so they take no pipeline registers. Partial sums are
+  reduced through shared memory in a fixed order, so a row's result does not
+  depend on `M`.
+- **Programmatic dependent launch.** The first weight stages load before
+  `griddepcontrol.wait`; activations are read and the output written after it.
+- **Effect.** On H200 with the Muse Glimmer projections at `M = 8` (an 8-row
+  speculative verification step): q/k/v/gate (N 8704, K 6656) 33 -> 21 us,
+  o (6656 x 4096) 21 -> 10 us, gate/up (39936 x 6656) 71 -> 55 us and down
+  (6656 x 19968) 59 -> 33 us, against the previously selected scalar or CUTLASS
+  kernels. The tactic selection version was bumped to 6 so cached tactics are
+  re-profiled.
 
 ## 7. Bias Handling
 
@@ -1167,6 +1200,14 @@ present. `ComputeInternal` then:
   not depend on the row count, the launch configuration must follow the grid
   size, and launches outside the gate must use the scalar kernel. The tests skip
   on devices other than SM 9.0.
+- fpA_intB tensor-core INT4 GEMV (§6.7), in
+  [onnxruntime/test/contrib_ops/cuda_kernels/fpA_intB_gemv_int4_tensor_core_test.cc](../../../onnxruntime/test/contrib_ops/cuda_kernels/fpA_intB_gemv_int4_tensor_core_test.cc)
+  (`Int4TensorCoreGemvTest.*`): one-hot activations at every K position must
+  match the scalar kernel for one and two row tiles and both column-tile widths,
+  random activations for 2-16 rows are compared with a double-precision
+  reference, a row's result must not depend on the row count, and single-row,
+  non-SM-9.x or `tensor_core = false` launches must use the scalar kernel. The
+  tests report SM 9.0 to the dispatcher, so they run on any SM 8.0+ device.
 - GEMV profiling baselines and methodology are recorded in
   [qmoe_gemv_experiments.md](qmoe_gemv_experiments.md) and, for small-`M`
   MatMulNBits GEMV, in

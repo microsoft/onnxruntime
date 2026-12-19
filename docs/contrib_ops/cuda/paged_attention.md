@@ -964,7 +964,8 @@ when reusing a directory configured with the feature disabled. INT8 kernels are 
 >   FP16/BF16 query and cache types, FP16 query/output with an INT8/FP8 cache, or FP16 query/output
 >   with a `PER_CHANNEL` INT4 cache, plus BF16 query/output with an INT8 cache at
 >   `group_size ∈ {6, 16}`; causal H128 supports FP16/BF16 query/output with an INT8 cache and
->   BF16 query/output with a `PER_CHANNEL` INT4 cache at `group_size = 6`.
+>   BF16 query/output with a `PER_CHANNEL` INT4 cache at `group_size = 6`, plus BF16 query/output
+>   with an INT8 cache at `group_size = 16`.
 >   Quantized `PER_CHANNEL` K scales reach XQA when scale folding is enabled. INT4 with `PER_TENSOR`
 >   scales, unsupported BF16-query INT4 head sizes, and disabled per-channel folding use portable paged decode for
 >   metadata-bounded speculative steps. Non-causal H128 multi-token steps use a portable or gathered
@@ -1011,7 +1012,8 @@ when reusing a directory configured with the feature disabled. INT8 kernels are 
 > query/output with an INT8 cache at `head_size = 256, group_size ∈ {6, 16}` when
 > `attention_metadata` bounds the longest query to 2–8 tokens. Additional causal H128 specializations
 > cover FP16/BF16 query/output with an INT8 cache and BF16 query/output with a `PER_CHANNEL` INT4
-> cache at `group_size = 6`. BF16 H128 INT4 also has a single-token decode specialization. These kernels
+> cache at `group_size = 6`, and BF16 query/output with an INT8 cache at `group_size = 16` (32 query /
+> 2 KV heads, e.g. Muse Glimmer). BF16 H128 INT4 also has a single-token decode specialization. These kernels
 > write packed token-major output and support ragged batches. A
 > native FP16-cache specialization additionally covers `head_size = 256, group_size = 6`, the
 > Qwen3.8 full-attention geometry, when `attention_metadata` proves one-token-per-sequence decode
@@ -1072,7 +1074,8 @@ when reusing a directory configured with the feature disabled. INT8 kernels are 
 >   full prefill) and a wrong heuristic only costs speed. That is what removes the D→H sync.
 > - **Multi-token XQA gating.** The speculative H256 XQA specializations (`group_size = 6`, plus
 >   `group_size ∈ {6, 16}` for BF16-query/INT8-cache), as well as the causal
->   FP16/BF16-query INT8-cache and BF16-query INT4-cache H128/group-6 specializations, are gated on the `attention_metadata` query
+>   FP16/BF16-query INT8-cache and BF16-query INT4-cache H128/group-6 specializations and the BF16-query INT8-cache
+>   H128/group-16 specialization, are gated on the `attention_metadata` query
 >   bound being in `[2, 8]`, *not* on `token_count <= batch_size`: a zero-heavy ragged step can
 >   satisfy the aggregate test while still carrying a multi-token
 >   sequence, and a step with more tokens than sequences is equally valid. Nothing about the gate is
