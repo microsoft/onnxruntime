@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include "core/providers/cuda/cu_inc/pdl.cuh"
 #include "contrib_ops/cuda/math/swiglu_impl.h"
 
 #include "contrib_ops/cuda/math/swiglu_activation.cuh"
@@ -52,6 +53,8 @@ __global__ void SwiGLUVec128Kernel(int64_t vec_count, int64_t vec_cols, float li
   const auto* gate_vec = reinterpret_cast<const VecPack*>(gate);
   const auto* up_vec = reinterpret_cast<const VecPack*>(up);
   auto* out_vec = reinterpret_cast<VecPack*>(output);
+  onnxruntime::cuda::PdlWait();
+  onnxruntime::cuda::PdlLaunchDependents();
 
   const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
   for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < vec_count;
@@ -100,12 +103,15 @@ Status LaunchSwiGLU(cudaStream_t stream, int64_t count, int64_t cols, float limi
     const int64_t vec_count = count / kVec;
     const int64_t want = (vec_count + kThreads - 1) / kThreads;
     const int blocks = static_cast<int>(want < kMaxGridBlocks ? (want > 0 ? want : 1) : kMaxGridBlocks);
+    static onnxruntime::cuda::CudaPerDeviceFlag image_flag;
     if (cols > 0) {
-      SwiGLUVec128Kernel<CudaT, true><<<blocks, kThreads, 0, stream>>>(
-          vec_count, cols / kVec, limit, alpha, beta, round_activation, g, u, o);
+      CUDA_RETURN_IF_ERROR(onnxruntime::cuda::LaunchKernelPdl(
+          image_flag, SwiGLUVec128Kernel<CudaT, true>, dim3(blocks), dim3(kThreads), 0, stream, vec_count,
+          cols / kVec, limit, alpha, beta, round_activation, g, u, o));
     } else {
-      SwiGLUVec128Kernel<CudaT, false><<<blocks, kThreads, 0, stream>>>(
-          vec_count, 0, limit, alpha, beta, round_activation, g, u, o);
+      CUDA_RETURN_IF_ERROR(onnxruntime::cuda::LaunchKernelPdl(
+          image_flag, SwiGLUVec128Kernel<CudaT, false>, dim3(blocks), dim3(kThreads), 0, stream, vec_count,
+          int64_t{0}, limit, alpha, beta, round_activation, g, u, o));
     }
   } else {
     const int64_t want = (count + kThreads - 1) / kThreads;

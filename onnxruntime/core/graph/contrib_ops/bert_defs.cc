@@ -2082,8 +2082,9 @@ element-wise by sigmoid(output_gate).
 
 Conditional requirements:
   - 'rel_query' and 'rel_pos_table' must be provided together.
-  - 'output_gate', 'q_clip_scale', 'r_clip_scale', 'position_ids', 'qk_clip', 'rel_clip', 'v_rms_norm' and
-    'log_scale_alpha' currently require 'rel_query'. Without it, they must be omitted or keep their defaults.
+  - 'q_clip_scale', 'r_clip_scale', 'position_ids', 'qk_clip', 'rel_clip', 'v_rms_norm' and 'log_scale_alpha'
+    currently require 'rel_query'. Without it, they must be omitted or keep their defaults. 'output_gate' is
+    supported with and without 'rel_query'; without it the gate is applied as T(output * T(sigmoid(output_gate))).
   - 'log_scale_alpha' > 0 requires 'position_ids' and 'log_scale_floor' > 0.
 
 The CUDA implementation of relative-position attention is specialized. It requires bfloat16 activations on
@@ -2186,12 +2187,15 @@ void PagedAttentionTypeAndShapeInference(ONNX_NAMESPACE::InferenceContext& ctx) 
       int64_t num_heads = getAttribute(ctx, "num_heads", 0);
       int64_t kv_num_heads = getAttribute(ctx, "kv_num_heads", 0);
       int64_t hidden_size = query_dims[1].dim_value();
+      // A packed output gate adds num_heads heads after V.
+      const int64_t packed_heads =
+          num_heads + 2 * kv_num_heads + (getAttribute(ctx, "output_gate_packed", 0) != 0 ? num_heads : 0);
       if (hidden_size <= 0 || num_heads <= 0 || kv_num_heads < 0) {
         fail_shape_inference("Invalid hidden size or number of heads. Hidden size, num_heads and kv_num_heads must be positive integers.");
-      } else if (hidden_size % (num_heads + 2 * kv_num_heads) != 0) {
-        fail_shape_inference("Hidden size must be divisible by (num_heads + 2 * kv_num_heads).");
+      } else if (hidden_size % packed_heads != 0) {
+        fail_shape_inference("Hidden size must be divisible by (num_heads + 2 * kv_num_heads), plus num_heads with a packed output gate.");
       }
-      int64_t head_size = hidden_size / (num_heads + 2 * kv_num_heads);
+      int64_t head_size = hidden_size / packed_heads;
       output_shape.add_dim()->set_dim_value(head_size * num_heads);
       updateOutputShape(ctx, 0, output_shape);
     }
@@ -2317,6 +2321,13 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
               "[rotary_offset, rotary_offset + rotary_dim) and channels outside that range are copied "
               "through. Must be a multiple of 8. MLA sets this to kv_lora_rank so that RoPE only touches the "
               "positional suffix of the latent row. Default value is 0.",
+              AttributeProto::INT,
+              OPTIONAL_VALUE)
+        .Attr("output_gate_packed",
+              "When 1, the packed QKV 'query' carries the output gate after V: its rows are "
+              "(num_heads + 2 * kv_num_heads + num_heads) * head_size wide, and the trailing num_heads * head_size "
+              "channels act as 'output_gate' (which must then be absent), so a single projection can produce Q, K, "
+              "V and the gate. Requires packed QKV and kv_cache_layout 'SEPARATE'. Default value is 0.",
               AttributeProto::INT,
               OPTIONAL_VALUE)
         .Attr("qk_clip",
@@ -2495,7 +2506,7 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         .Input(19,
                "output_gate",
                "Output gate with shape (num_tokens, num_heads * head_size). The attention output is multiplied "
-               "element-wise by sigmoid(output_gate). Currently requires 'rel_query'.",
+               "element-wise by sigmoid(output_gate).",
                "T",
                OpSchema::Optional)
         .Input(20,
@@ -7155,6 +7166,45 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
           propagateElemTypeFromInputToOutput(ctx, 0, 0);
           propagateShapeFromInputToOutput(ctx, 0, 0);
+        }));
+
+constexpr const char* SandwichNorm_ver1_doc = R"DOC(
+Sandwich RMS normalization: the post-sublayer norm of a block output, the residual add and the pre-sublayer norm
+of the next block, as in models that normalize both sides of each sublayer (Gemma 2/3 and Muse Glimmer). Along
+the last axis of size H:
+
+  r = residual                                                             (update absent)
+  r = T(residual + T(update / sqrt(mean(update^2) + post_epsilon) * post_scale))   (update present)
+  Y = T(r / sqrt(mean(r^2) + epsilon) * scale)
+
+All arithmetic is in float and T(.) marks a rounding to the activation type, which matches a reference that
+normalizes in float and stores activations in T. The scales are float, so offset-parameterized norm weights
+(1 + w) keep full precision. residual_out returns r.
+)DOC";
+
+ONNX_MS_OPERATOR_SET_SCHEMA(
+    SandwichNorm, 1,
+    OpSchema()
+        .SetDoc(SandwichNorm_ver1_doc)
+        .Attr("epsilon", "Epsilon of the norm that produces Y.", AttributeProto::FLOAT, 1e-5f)
+        .Attr("post_epsilon", "Epsilon of the norm applied to update.", AttributeProto::FLOAT, 1e-6f)
+        .Input(0, "residual", "Residual stream with shape (..., H).", "T")
+        .Input(1, "update", "Optional sublayer output with the residual's shape, normalized and added to it.", "T",
+               OpSchema::Optional)
+        .Input(2, "scale", "Scale of the norm that produces Y, with shape (H).", "tensor(float)")
+        .Input(3, "post_scale", "Scale of the norm applied to update, with shape (H). Required with update.",
+               "tensor(float)", OpSchema::Optional)
+        .Output(0, "Y", "Normalized updated residual with the residual's shape.", "T")
+        .Output(1, "residual_out", "Updated residual r with the residual's shape.", "T", OpSchema::Optional)
+        .TypeConstraint("T", {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"},
+                        "Constrain the activations to floating-point tensors.")
+        .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
+          propagateElemTypeFromInputToOutput(ctx, 0, 0);
+          propagateShapeFromInputToOutput(ctx, 0, 0);
+          if (ctx.getNumOutputs() > 1) {
+            propagateElemTypeFromInputToOutput(ctx, 0, 1);
+            propagateShapeFromInputToOutput(ctx, 0, 1);
+          }
         }));
 
 constexpr const char* ScaledSiLU_ver1_doc = R"DOC(

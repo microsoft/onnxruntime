@@ -731,7 +731,9 @@ static std::optional<Level1MemoryEstimate> EstimateMatMulNBitsMemoryImpl(
           sm, N, K, nbits, block_size, has_zero_points, has_bias, element_size);
       if (dequant_gemm_min_m > 0 && (!m.has_value() || *m >= dequant_gemm_min_m)) {
         estimate->runtime_workspace_bytes = std::max<size_t>(
-            *estimate->runtime_workspace_bytes, static_cast<size_t>(SafeInt<size_t>(N) * K * element_size));
+            *estimate->runtime_workspace_bytes,
+            static_cast<size_t>(SafeInt<size_t>(FpAIntBDequantGemmSliceColumns(N, K, element_size)) * K *
+                                element_size));
       }
 
       // The W8A8 INT8 prefill route comes first in ComputeInternal and keeps its own scratch. Resolve its opt-in as
@@ -1532,20 +1534,47 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
         profile_capture_fallback();
         const size_t scratch_bytes = DequantGemmScratchBytes();
         auto dequant_buffer = this->template GetScratchBuffer<void>(scratch_bytes, this->GetComputeStream(ctx));
-        if (onnxruntime::llm::kernels::fpA_intB_gemv::dequantize_int8_interleaved(
-                cuda_kernel_type, fpA_intB_weight, fpA_intB_scale_buffer_.get(), dequant_buffer.get(), n, k,
-                static_cast<int>(block_size_), stream)) {
+        const CudaT alpha = onnxruntime::cuda::OrtToCudaType<T>::FromFloat(1.f);
+        const CudaT zero = onnxruntime::cuda::OrtToCudaType<T>::FromFloat(0.f);
+        bool dequantized = false;
+        if (nbits_ == 8) {
+          dequantized = onnxruntime::llm::kernels::fpA_intB_gemv::dequantize_int8_interleaved(
+              cuda_kernel_type, fpA_intB_weight, fpA_intB_scale_buffer_.get(), dequant_buffer.get(), n, k,
+              static_cast<int>(block_size_), stream);
+          if (dequantized) {
+            CUBLAS_RETURN_IF_ERROR(cublasGemmHelper(
+                GetCublasHandle(ctx), CUBLAS_OP_T, CUBLAS_OP_N, n, m, k, &alpha,
+                reinterpret_cast<const CudaT*>(dequant_buffer.get()), k, reinterpret_cast<const CudaT*>(a_data), k,
+                &zero, out_data, n, GetDeviceProp(), UseTF32()));
+          }
+        } else if (nbits_ == 4 &&
+                   n % onnxruntime::llm::kernels::fpA_intB_gemv::dequantize_int4_slice_columns() == 0) {
+          // Column slices: dequantize one into the scratch matrix, then write its output columns with one GEMM. The
+          // next slice reuses the scratch in stream order. The prepacked rows of a slice are contiguous.
+          const int slice = static_cast<int>(FpAIntBDequantGemmSliceColumns(n, k, sizeof(T)));
+          dequantized = true;
+          for (int c0 = 0; c0 < n && dequantized; c0 += slice) {
+            const int cols = std::min(slice, n - c0);
+            const auto* w = static_cast<const uint8_t*>(fpA_intB_weight) + static_cast<size_t>(c0) * k / 2;
+            const auto* sc = reinterpret_cast<const CudaT*>(fpA_intB_scale_buffer_.get()) + c0;
+            dequantized = onnxruntime::llm::kernels::fpA_intB_gemv::dequantize_int4_interleaved(
+                cuda_kernel_type, w, sc, dequant_buffer.get(), cols, k, static_cast<int>(block_size_), n, stream);
+            if (dequantized) {
+              CUBLAS_RETURN_IF_ERROR(cublasGemmHelper(
+                  GetCublasHandle(ctx), CUBLAS_OP_T, CUBLAS_OP_N, cols, m, k, &alpha,
+                  reinterpret_cast<const CudaT*>(dequant_buffer.get()), k, reinterpret_cast<const CudaT*>(a_data),
+                  k, &zero, out_data + c0, n, GetDeviceProp(), UseTF32()));
+            }
+          }
+          // Only the first slice can be rejected (all slices share the arguments that are checked), so a failure
+          // leaves no partial output behind.
+        }
+        if (dequantized) {
           last_compute_workspace_bytes_.store(scratch_bytes, std::memory_order_relaxed);
           if (fpA_intB_debug) {
             std::cout << "[fpA_intB_debug] M=" << m << " N=" << n << " K=" << k << " nbits=" << nbits_
                       << " block_size=" << block_size_ << " kernel=dequant+cuBLAS" << std::endl;
           }
-          const CudaT alpha = onnxruntime::cuda::OrtToCudaType<T>::FromFloat(1.f);
-          const CudaT zero = onnxruntime::cuda::OrtToCudaType<T>::FromFloat(0.f);
-          CUBLAS_RETURN_IF_ERROR(cublasGemmHelper(
-              GetCublasHandle(ctx), CUBLAS_OP_T, CUBLAS_OP_N, n, m, k, &alpha,
-              reinterpret_cast<const CudaT*>(dequant_buffer.get()), k, reinterpret_cast<const CudaT*>(a_data), k,
-              &zero, out_data, n, GetDeviceProp(), UseTF32()));
           return Status::OK();
         }
       }

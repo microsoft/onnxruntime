@@ -274,6 +274,13 @@ bool LaunchBf16Int8ShortGemm(const Params& params, cudaStream_t stream);
 bool dequantize_int8_interleaved(KernelType type, const void* weight, const void* scales, void* out, int n, int k,
                                  int group_size, cudaStream_t stream);
 
+// INT4 counterpart of dequantize_int8_interleaved for the SM80 interleaved layout, over a slice of n_cols columns
+// (a multiple of dequantize_int4_slice_columns()) whose weights and scales start at the given pointers; scales keep
+// the full matrix's row stride scale_stride. Returns false when the arguments are unsupported.
+bool dequantize_int4_interleaved(KernelType type, const void* weight, const void* scales, void* out, int n_cols,
+                                 int k, int group_size, int scale_stride, cudaStream_t stream);
+int dequantize_int4_slice_columns();
+
 bool dequantize_int8_interleaved_to_row_int8(KernelType type, const void* weight, const void* scales,
                                              int8_t* w_i8, float* w_scales, int n, int k, int group_size,
                                              cudaStream_t stream);

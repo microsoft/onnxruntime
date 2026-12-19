@@ -923,7 +923,7 @@ accumulation) and the 1-8 activation rows the B operand, so all activation rows 
   (`-25.1% / -25.6% / -23.5%`) on `top16`, and `14.42 / 14.51 / 14.92 ms` to
   `10.71 / 10.87 / 11.23 ms` (`-25.7% / -25.1% / -24.7%`) on `top08`.
 
-### 6.6 Large-M INT8: dequantize once + cuBLAS (SM 9.0 default)
+### 6.6 Large-M INT8 and INT4: dequantize once + cuBLAS (SM 9.0 default)
 
 The CUTLASS mixed-input GEMM converts every weight again for each row chunk
 (§6.2) and reaches about 300 TFLOPS on H200, where a BF16 cuBLAS GEMM on the same
@@ -1022,6 +1022,20 @@ and run one cuBLAS GEMM instead of the CUTLASS launches.
   `2850.7 → 2544.0 ms` at 32768) on `top08` (and `-10.7% / -11.2% / -10.9%` at
   8192, `-11.5% / -11.2% / -10.7%` at 32768 against the baseline provider built
   without #33689); prompts under 512 tokens are unchanged.
+
+#### INT4 weights
+
+Symmetric INT4 nodes in the SM80 interleaved layout (`block_size` 32, 64 or 128, `N % 64 == 0`) take the same route.
+`dequantize_kernel` in [dispatcher.h](../../../onnxruntime/contrib_ops/cuda/llm/fpA_intB_gemv/dispatcher.h) reuses the
+GEMV kernel's indexing, interleaved converter and layout mapper, so `out[c][j]` is exactly the weight the GEMV
+multiplies with activation `j` of column `c`, rounded the same way (converter output times the scale in the activation
+type). An INT4 matrix expands 4x, so the route works in column slices: each slice is the largest multiple of 64 columns
+whose `[cols, K]` copy fits the 256 MiB scratch cap (`FpAIntBDequantGemmSliceColumns`); a slice is dequantized and its
+output columns written by one cuBLAS GEMM (`ldc = N`), and the next slice reuses the scratch in stream order. The
+estimators charge one slice. Muse Glimmer 1.5 (H200, BF16, `gate_up` `39936 x 6656` in two slices, `down`
+`6656 x 19968` in one): 32K-token prefill went from 6475 to 9432 tok/s at 4096-row chunks and 10020 tok/s at 8192-row
+chunks; the CUTLASS INT4 GEMMs had reached about 360 TFLOPS, the BF16 cuBLAS GEMMs reach 650-770. The KLD of the full
+model against its BF16 reference is unchanged (0.01518 vs. 0.01529).
 
 ---
 

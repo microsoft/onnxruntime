@@ -17,6 +17,7 @@
 #include "contrib_ops/cuda/llm/fpA_intB_gemv/fpA_intB_gemv.h"
 #include "contrib_ops/cuda/llm/fpA_intB_gemv/details.h"
 #include "contrib_ops/cuda/llm/fpA_intB_gemv/int8_tc_gemv.cuh"
+#include "core/providers/cuda/cu_inc/pdl.cuh"
 #include "core/common/common.h"
 #include "core/providers/cuda/shared_inc/cuda_utils.h"
 
@@ -291,6 +292,22 @@ __global__ void kernel(TypeA* act, TypeA* act_scale, uint8_t* weight, TypeA* sca
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750))
+  // Under programmatic dependent launch, pull this block's first weight tile toward L2 while the producer of the
+  // activations finishes, then wait for it (a no-op for a plain launch).
+#if (__CUDA_ARCH__ >= 900)
+  {
+    constexpr int kPrefetchBytes = Details::kStepK * Threads / Details::kElemsPerByteW;
+    const int64_t first = static_cast<int64_t>(blockIdx.y) * CtaN * k * Details::kInterleave / Details::kElemsPerByteW;
+    const int64_t row_bytes = static_cast<int64_t>(k) * Details::kInterleave / Details::kElemsPerByteW;
+    for (int i = 0; i < CtaN; ++i) {
+      const int64_t off = first + i * row_bytes + static_cast<int64_t>(threadIdx.x) * 128;
+      if (threadIdx.x * 128 < kPrefetchBytes) {
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(weight + off));
+      }
+    }
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+  }
+#endif
   // ArgType          ArgName          DataType           Shape                 Layout
   // input            act              fp16/bf16          [m, k]                RowMajor
   // input            act_scale        fp16/bf16          [1, k]                RowMajor
@@ -378,6 +395,100 @@ __global__ void kernel(TypeA* act, TypeA* act_scale, uint8_t* weight, TypeA* sca
   epilogue<Details, CtaM, CtaN, Threads, EnableBias, ApplyAlphaInAdvance>(out, n, tile_acc, bias, alpha);
 #endif
 }
+
+// Dequantizes scale-only groupwise weights in the interleaved layout of Details into a row-major [n_cols, k] matrix of
+// the activation type, so that a large-M product can run as one cuBLAS GEMM. The indexing mirrors `kernel` above, so
+// out[c][j] is exactly the weight that the GEMV multiplies with activation j of output column c, and the value is
+// rounded the same way (converter output times the scale in the activation type). `weight` and `scales` point at the
+// first column of a slice of whole blocks (CtaN * kInterleave columns); `scales` keeps the row stride scale_stride.
+template <typename Details, int CtaN, int Threads, int GroupSize, typename TypeA = typename Details::TypeDetailsA::Type>
+__global__ void __launch_bounds__(Threads)
+    dequantize_kernel(const uint8_t* __restrict__ weight, const TypeA* __restrict__ scales, TypeA* __restrict__ out,
+                      int scale_stride, int k) {
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800))
+  using AccessTypeW = typename Details::AccessTypeW;
+  static constexpr int StepK = Details::kStepK;
+  static constexpr int CtaK = StepK * Threads;
+  static constexpr int kBytesW = StepK / Details::kElemsPerByteW;
+  static constexpr int kTile = Details::LayoutDetails::kTileSize;
+  static_assert((CtaK / Details::kInterleave) % GroupSize == 0 && GroupSize % StepK == 0);
+  static_assert(kBytesW % sizeof(AccessTypeW) == 0 && (StepK * sizeof(TypeA)) % 16 == 0);
+  typename Details::LayoutDetails::Mapper mapper;
+  const int interleaved_k = k * Details::kInterleave;
+  const int tid = threadIdx.x;
+  const int interleaved_offset_n = blockIdx.x * CtaN;
+  const int real_offset_n = interleaved_offset_n * Details::kInterleave + ((tid * StepK / kTile) % Details::kInterleave);
+  const int real_offset_k = (tid * StepK / (Details::kInterleave * kTile)) * kTile + ((tid * StepK) % kTile);
+  for (int idx_k = tid * StepK, iter = 0; idx_k < interleaved_k; idx_k += CtaK, ++iter) {
+    const int k0 = real_offset_k + iter * (CtaK / Details::kInterleave);
+#pragma unroll
+    for (int i = 0; i < CtaN; ++i) {
+      const int col = real_offset_n + i * Details::kInterleave;
+      alignas(16) uint8_t quantized[kBytesW];
+      const AccessTypeW* src = reinterpret_cast<const AccessTypeW*>(
+          weight + (static_cast<int64_t>(interleaved_offset_n + i) * interleaved_k + idx_k) / Details::kElemsPerByteW);
+#pragma unroll
+      for (int a = 0; a < static_cast<int>(kBytesW / sizeof(AccessTypeW)); ++a) {
+        reinterpret_cast<AccessTypeW*>(quantized)[a] = src[a];
+      }
+      TypeA scale = scales[static_cast<int64_t>(k0 / GroupSize) * scale_stride + col];
+      TypeA w[StepK];
+      dequantize<Details, 1, StepK, false, false>(w, quantized, &scale, nullptr, 1.f);
+      alignas(16) TypeA ordered[StepK];
+#pragma unroll
+      for (int j = 0; j < StepK; ++j) {
+        ordered[j] = w[mapper(j)];
+      }
+      uint4* dst = reinterpret_cast<uint4*>(out + static_cast<int64_t>(col) * k + k0);
+#pragma unroll
+      for (int v = 0; v < static_cast<int>(StepK * sizeof(TypeA) / 16); ++v) {
+        dst[v] = reinterpret_cast<const uint4*>(ordered)[v];
+      }
+    }
+  }
+#endif
+}
+
+// Columns per block of dequantize_kernel launches (a slice must hold whole blocks).
+template <typename Details>
+constexpr int dequantize_block_columns() {
+  return 4 * Details::kInterleave;
+}
+
+template <typename Details>
+bool launch_dequantize_interleaved(const void* weight, const void* scales, void* out, int n_cols, int k,
+                                   int group_size, int scale_stride, cudaStream_t s) {
+  using T = typename Details::TypeDetailsA::Type;
+  constexpr int kCtaN = 4;
+  constexpr int kThreads = 128;
+  constexpr int kColumns = dequantize_block_columns<Details>();
+  static_assert(kColumns == kCtaN * Details::kInterleave);
+  if (n_cols <= 0 || n_cols % kColumns != 0 || k <= 0 || k % Details::LayoutDetails::kTileSize != 0) {
+    return false;
+  }
+  const dim3 grid(n_cols / kColumns);
+  const auto* w = static_cast<const uint8_t*>(weight);
+  const auto* sc = static_cast<const T*>(scales);
+  auto* o = static_cast<T*>(out);
+  switch (group_size) {
+    case 32:
+      dequantize_kernel<Details, kCtaN, kThreads, 32><<<grid, kThreads, 0, s>>>(w, sc, o, scale_stride, k);
+      break;
+    case 64:
+      dequantize_kernel<Details, kCtaN, kThreads, 64><<<grid, kThreads, 0, s>>>(w, sc, o, scale_stride, k);
+      break;
+    case 128:
+      dequantize_kernel<Details, kCtaN, kThreads, 128><<<grid, kThreads, 0, s>>>(w, sc, o, scale_stride, k);
+      break;
+    default:
+      return false;
+  }
+  return cudaGetLastError() == cudaSuccess;
+}
+
+#define INSTANTIATE_DEQUANTIZE_INTERLEAVED(A, B, Layout, ConverterInterleave, KTile)                      \
+  template bool launch_dequantize_interleaved<KernelDetails<A, B, Layout, ConverterInterleave, KTile>>( \
+      const void*, const void*, void*, int, int, int, int, cudaStream_t);
 
 // Physical half2 index, in the converter's output order, of the activation half2 pair `q` (logical K
 // elements 2q and 2q + 1). The layout mapper keeps element pairs adjacent (group size is even).
@@ -534,7 +645,11 @@ void exec_kernel(Params& params, cudaStream_t s) {
   }
   dim3 grid(params.m / CtaM, params.n / (CtaN * Details::kInterleave));
   dim3 block(Threads);
-  kernel<Details, CtaM, CtaN, Threads, GroupSize, EnableActScale, EnableZero, EnableBias, ApplyAlphaInAdvance><<<grid, block, 0, s>>>(
+  static onnxruntime::cuda::CudaPerDeviceFlag image_flag;
+  const cudaError_t launch_status = (onnxruntime::cuda::LaunchKernelPdl(
+      image_flag,
+      kernel<Details, CtaM, CtaN, Threads, GroupSize, EnableActScale, EnableZero, EnableBias, ApplyAlphaInAdvance>,
+      grid, block, 0, s,
       reinterpret_cast<T*>(params.act),
       reinterpret_cast<T*>(params.act_scale),
       reinterpret_cast<uint8_t*>(params.weight),
@@ -543,7 +658,10 @@ void exec_kernel(Params& params, cudaStream_t s) {
       reinterpret_cast<T*>(params.bias),
       reinterpret_cast<T*>(params.out),
       params.alpha,
-      params.m, params.n, params.k);
+      params.m, params.n, params.k));
+  if (launch_status != cudaSuccess) {
+    ORT_THROW("fpA_intB GEMV launch failed: ", cudaGetErrorString(launch_status));
+  }
   if (params.debug) {
     std::printf("[fpA_intB_debug] GEMV launch: paired_k=0 M=%d CtaN=%d\n", params.m, CtaN);
     std::fflush(stdout);

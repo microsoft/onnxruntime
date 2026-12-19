@@ -265,6 +265,13 @@ ops without translation.
 | `rotary_offset` | INT | `0` | **new — §12.5** |
 | `kv_cache_layout` | STRING | `"SEPARATE"` | **new — §12**; `SEPARATE` \| `LATENT` |
 | `qk_output` | INT | `0` | **new — §11**; `0` none, `1` pre-softmax, `2` post-softmax |
+| `output_gate_packed` | INT | `0` | **new**; `1`: the packed QKV `query` carries the `output_gate` after V (below) |
+
+`output_gate_packed = 1` lets one projection produce Q, K, V and the sigmoid output gate (Muse Glimmer's
+`attn * sigmoid(gate_proj(x))`): each packed `query` row is `(num_heads + 2 * kv_num_heads + num_heads) * head_size`
+wide and its last `num_heads * head_size` channels are the gate, read in place with the row stride (the `output_gate`
+input must then be absent). At decode this saves one GEMV launch per layer and lets the merged GEMV fill the GPU
+better. Packed QKV and `SEPARATE` only.
 
 `k_cache_dtype` and `v_cache_dtype` name the *logical* element type of each cache. Every value is
 spelled as the ONNX element type it denotes. `""` — the default — means the cache tensor's own
@@ -756,6 +763,11 @@ Packed INT4 selects `ReshapeAndCacheHeads` instead: one block per `(token, kv_he
 tensor, so a whole head is resident when its channel pairs are packed into nibbles. The original
 elementwise path remains for native, INT8, and FP8 caches. Both paths reuse the explicit/derived
 slot resolvers and skip negative or out-of-range write slots.
+
+When the fused QK-Norm / RoPE prologue runs (§7) with derived slots (no `slot_mapping`) and a native or INT8
+cache, the prologue stores K and V itself: its K-head blocks quantize the normalized, rotated values they already
+hold, and extra V-head blocks copy V, with the same slot rules and rounding as `ReshapeAndCache`, which is then
+skipped (one launch per layer instead of two). `ORT_PAGED_FUSED_KV_STORE=0` restores the separate kernel.
 
 ### 8.5 Read path
 
