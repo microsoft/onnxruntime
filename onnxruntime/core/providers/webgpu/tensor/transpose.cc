@@ -5,6 +5,7 @@
 #include "core/common/inlined_containers.h"
 #include "core/providers/cpu/tensor/utils.h"
 #include "core/providers/webgpu/tensor/transpose.h"
+#include "core/platform/env.h"
 #include "core/providers/webgpu/shader_variable.h"
 #include "core/providers/webgpu/shader_helper.h"
 #include "core/providers/webgpu/webgpu_supported_types.h"
@@ -137,6 +138,30 @@ Status TransposeProgram::GenerateShaderCode(ShaderHelper& shader) const {
   return Status::OK();
 }
 
+class NchwToNhwc3Program final : public Program<NchwToNhwc3Program> {
+ public:
+  NchwToNhwc3Program() : Program{"NchwToNhwc3"} {}
+  Status GenerateShaderCode(ShaderHelper& shader) const override {
+    const auto& input = shader.AddInput("input", ShaderUsage::None);
+    const auto& output = shader.AddOutput("output", ShaderUsage::UseValueTypeAlias);
+    auto& body = shader.MainFunctionBody();
+    body << shader.GuardAgainstOutOfBoundsWorkgroupSizes("uniforms.blocks")
+         << "let block = global_idx % uniforms.blocks_per_batch;\n"
+         << "let batch = global_idx / uniforms.blocks_per_batch;\n"
+         << "let base = batch * uniforms.blocks_per_batch * 3u;\n"
+         << "let r = " << input.GetByOffset("base + block") << ";\n"
+         << "let g = " << input.GetByOffset("base + uniforms.blocks_per_batch + block") << ";\n"
+         << "let b = " << input.GetByOffset("base + 2u * uniforms.blocks_per_batch + block") << ";\n"
+         << "let out_offset = base + block * 3u;\n"
+         << output.SetByOffset("out_offset", "output_value_t(r.x, g.x, b.x, r.y)") << "\n"
+         << output.SetByOffset("out_offset + 1u", "output_value_t(g.y, b.y, r.z, g.z)") << "\n"
+         << output.SetByOffset("out_offset + 2u", "output_value_t(b.z, r.w, g.w, b.w)") << "\n";
+    return Status::OK();
+  }
+  WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES({"blocks", ProgramUniformVariableDataType::Uint32},
+                                          {"blocks_per_batch", ProgramUniformVariableDataType::Uint32});
+};
+
 Status Transpose::DoTranspose(onnxruntime::webgpu::ComputeContextBase& context,
                               gsl::span<const size_t> permutations,
                               const Tensor& input, Tensor& output) {
@@ -152,6 +177,22 @@ Status Transpose::DoTranspose(onnxruntime::webgpu::ComputeContextBase& context,
 
   if (input_shape.Size() == 0) {
     return Status::OK();
+  }
+  const auto rgb_mode = Env::Default().GetEnvironmentVar("ORT_WEBGPU_TRANSPOSE_RGB");
+  if ((rgb_mode == "1" || rgb_mode == "2" || rgb_mode == "3") && rank == 4 && input_shape[1] == 3 &&
+      input_shape.SizeFromDimension(2) % 4 == 0 && (input.IsDataType<float>() || input.IsDataType<MLFloat16>()) &&
+      AreSpansEqual(permutations, AsSpan<const size_t>({0, 2, 3, 1}))) {
+    const uint32_t blocks = narrow<uint32_t>(input_shape.Size() / 12);
+    const uint32_t blocks_per_batch = narrow<uint32_t>(input_shape.SizeFromDimension(2) / 4);
+    const uint32_t workgroup = rgb_mode == "2" ? 128u : rgb_mode == "3" ? 256u
+                                                                        : 64u;
+    NchwToNhwc3Program program;
+    program.AddInput({&input, ProgramTensorMetadataDependency::Type, ProgramInput::Flatten, 4})
+        .AddOutput({&output, ProgramTensorMetadataDependency::Type, ProgramOutput::Flatten, 4})
+        .SetWorkgroupSize(workgroup)
+        .SetDispatchGroupSize(CeilDiv(blocks, workgroup))
+        .AddUniformVariables({blocks, blocks_per_batch});
+    return context.RunProgram(program);
   }
 
   // Check if `OIHW2OHWIProgram` can be applied.
