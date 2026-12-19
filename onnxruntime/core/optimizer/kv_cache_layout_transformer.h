@@ -24,16 +24,22 @@
 
 namespace onnxruntime {
 
+// Whether `name` is a session.kv_cache.* option that ParseKvCacheLayoutConfig accepts.
+inline bool IsKnownKvCacheLayoutOption(std::string_view name) {
+  const std::string_view layer_prefix = kOrtSessionOptionsKvCacheLayerFormatPrefix;
+  return name == kOrtSessionOptionsKvCachePreset || name == kOrtSessionOptionsKvCacheStrict ||
+         (name.size() > layer_prefix.size() && name.starts_with(layer_prefix));
+}
+
 // Returns true when any nonempty session.kv_cache.* option other than strict is present. Unknown keys under that
-// prefix also count, so ParseKvCacheLayoutConfig can reject them instead of silently ignoring a misspelled or removed
-// option.
+// prefix count even when empty, so ParseKvCacheLayoutConfig can reject them instead of silently ignoring a misspelled
+// or removed option.
 inline bool HasKvCacheLayoutConfig(const ConfigOptions& config_options) {
   constexpr std::string_view prefix = "session.kv_cache.";
   for (const auto& [key, val] : config_options.GetConfigOptionsMap()) {
     const std::string_view name{key};
-    if (!val.empty() && name.starts_with(prefix) && name != kOrtSessionOptionsKvCacheStrict) {
-      return true;
-    }
+    if (!name.starts_with(prefix) || name == kOrtSessionOptionsKvCacheStrict) continue;
+    if (!val.empty() || !IsKnownKvCacheLayoutOption(name)) return true;
   }
   return false;
 }

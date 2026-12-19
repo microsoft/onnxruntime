@@ -72,6 +72,10 @@ inline bool ReadCudaSessionSwitch(const OpKernelInfo& info, const char* key, con
 }
 
 inline int ConfigureKvBlockStore(const OpKernelInfo& info, onnxruntime::cuda::KvBlockStore* store) {
+  // An explicitly empty setting is malformed rather than unset, so it must not fall back to the environment.
+  const auto hot_cache_tokens = info.GetConfigOptions().GetConfigEntry(onnxruntime::cuda::kKvStreamHotCacheTokensKey);
+  ORT_ENFORCE(!hot_cache_tokens.has_value() || !hot_cache_tokens->empty(),
+              onnxruntime::cuda::kKvStreamHotCacheTokensKey, " must not be empty.");
   if (store != nullptr && store->IsConfigured()) {
     return static_cast<int>(store->Config().hot_cache_tokens);
   }

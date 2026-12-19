@@ -514,9 +514,7 @@ Status ParseKvCacheLayoutConfig(const ConfigOptions& config_options, KvCacheLayo
   const std::string_view layer_prefix = kOrtSessionOptionsKvCacheLayerFormatPrefix;
   for (const auto& [key, value] : config_options.GetConfigOptionsMap()) {
     const std::string_view name{key};
-    if (value.empty() || !name.starts_with("session.kv_cache.") || name == kOrtSessionOptionsKvCachePreset ||
-        name == kOrtSessionOptionsKvCacheStrict ||
-        (name.size() > layer_prefix.size() && name.starts_with(layer_prefix))) {
+    if (!name.starts_with("session.kv_cache.") || IsKnownKvCacheLayoutOption(name)) {
       continue;
     }
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "Unknown KV cache session option '", key,

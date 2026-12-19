@@ -1400,7 +1400,7 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
   const size_t attention_workspace_elements =
       GetDynamicSparseAttentionWorkspaceSize(
           parameters, sizeof(CudaT), GetDeviceProp().sharedMemPerBlock, quantized_cache, fp16_cache,
-          data.use_hot_cache_decode, dynamic_kv_mode_);
+          data.use_hot_cache_decode, dynamic_kv_mode_, std::is_same_v<T, BFloat16>, data.head_sink != nullptr);
   auto attention_workspace =
       GetScratchBuffer<float>(attention_workspace_elements, GetComputeStream(context));
   data.attention_workspace = attention_workspace.get();
