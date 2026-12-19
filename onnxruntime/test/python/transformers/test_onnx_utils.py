@@ -7,6 +7,7 @@ import unittest
 import numpy
 from onnx import ModelProto, TensorProto, helper, numpy_helper
 from onnx.external_data_helper import set_external_data
+
 from onnxruntime.transformers.fusion_utils import FusionUtils
 from onnxruntime.transformers.onnx_model import OnnxModel
 from onnxruntime.transformers.onnx_utils import extract_raw_data_from_model, has_external_data
