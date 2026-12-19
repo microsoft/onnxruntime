@@ -421,6 +421,7 @@ static bool IsRegularFile(const std::filesystem::path& path) {
 }
 #endif
 
+#if !defined(ORT_MINIMAL_BUILD)
 // Verifies that `external_data_path` stays inside `model_dir_canonical` before resolving the leaf file symlink:
 //   1. It is a non-empty relative path whose leaf name is a valid entry name (not empty, ".", or "..").
 //   2. Every directory traversal step before the leaf stays at non-negative lexical depth relative to `model_dir`
@@ -474,6 +475,7 @@ static Status IsExternalDataContainedInModelDir(const std::filesystem::path& mod
   is_contained = true;
   return Status::OK();
 }
+#endif  // !defined(ORT_MINIMAL_BUILD)
 
 // huggingface_hub names a cached repo folder "<repo type>s--<repo id with '/' replaced by '--'>",
 // e.g. "models--org--name".
@@ -528,6 +530,7 @@ static bool IsInHuggingFaceCacheBlobStores(const std::filesystem::path& model_di
   return false;
 }
 
+#if !defined(ORT_MINIMAL_BUILD)
 // Checks that a file in a Hugging Face snapshot is a symlink whose first-hop target is in that repository's
 // repo-local blobs/ directory and whose resolved target is the supplied file.
 static Status IsHuggingFaceSnapshotFileBoundToRepoBlob(const std::filesystem::path& model_dir_canonical,
@@ -583,6 +586,7 @@ static Status IsHuggingFaceSnapshotFileBoundToRepoBlob(const std::filesystem::pa
   return Status::OK();
 }
 
+#endif  // !defined(ORT_MINIMAL_BUILD)
 #if !defined(ORT_MINIMAL_BUILD)
 // Validates Hugging Face Hub shared/repo-local blob store access for both pre-open and opened-file validation:
 //   1. `model_dir_canonical` is inside a cache repo snapshot and both resolved targets are in that cache's blob stores.
