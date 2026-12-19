@@ -94,6 +94,7 @@ class WebGpuExecutionProvider : public IExecutionProvider {
   std::shared_ptr<KernelRegistry> GetKernelRegistry() const override {
     return GetKernelRegistryImpl();
   }
+  Status Sync() const override;
 #endif
   std::unique_ptr<onnxruntime::IDataTransfer> GetDataTransfer() const override;
 #if defined(__wasm__) || (defined(_WIN32) && defined(ENABLE_D3D12_FILE_LOADING))

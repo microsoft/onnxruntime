@@ -10,6 +10,7 @@
 #include <vector>
 
 #include <gsl/util>
+#include "core/platform/env.h"
 
 #if defined(_WIN32) && defined(ENABLE_D3D12_FILE_LOADING)
 #include <d3d12.h>
@@ -41,7 +42,6 @@
 
 #include "core/common/common.h"
 #include "core/common/path_string.h"
-#include "core/platform/env.h"
 
 #include "core/providers/webgpu/compute_context.h"
 #include "core/providers/webgpu/webgpu_context.h"
@@ -587,7 +587,18 @@ ID3D12Device* WebGpuContext::WeightLoadingD3D12Device() const {
 
 Status WebGpuContext::Wait(wgpu::Future f) {
   const auto profile_start = StartCpuProfileEvent();
-  auto status = instance_.WaitAny(f, UINT64_MAX);
+  static const bool busy_wait = Env::Default().GetEnvironmentVar("ORT_WEBGPU_BUSY_WAIT") == "1";
+  auto status = wgpu::WaitStatus::TimedOut;
+  if (busy_wait) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
+    do {
+      status = instance_.WaitAny(f, 0);
+      if (status != wgpu::WaitStatus::TimedOut) break;
+    } while (std::chrono::steady_clock::now() < deadline);
+  }
+  if (status == wgpu::WaitStatus::TimedOut) {
+    status = instance_.WaitAny(f, UINT64_MAX);
+  }
   RecordCpuProfileEvent("WebGPU::Wait", profile_start);
   if (status == wgpu::WaitStatus::Success) {
     return Status::OK();
