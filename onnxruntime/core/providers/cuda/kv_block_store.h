@@ -32,27 +32,37 @@ struct KvBlockStoreConfig {
   uint64_t host_pinned_bytes = 0;  // declared pinned host KV bytes -> QMoESessionController
 };
 
-// `get(key)` returns the session config value or "" when unset. `env_hot_cache_tokens` is the caller's read of
-// kKvStreamHotCacheTokensEnv. Returns false and sets `err` on a malformed value.
+namespace detail {
+inline bool ParseKvStreamU64(const char* key, const std::string& value, uint64_t& out, std::string& err) {
+  if (value.empty()) return true;
+  uint64_t r = 0;
+  for (char c : value) {
+    if (c < '0' || c > '9' || r > (UINT64_MAX - static_cast<uint64_t>(c - '0')) / 10) {
+      err = std::string("invalid non-negative integer for '") + key + "': '" + value + "'";
+      return false;
+    }
+    r = r * 10 + static_cast<uint64_t>(c - '0');
+  }
+  out = r;
+  return true;
+}
+}  // namespace detail
+
+// The declared pinned host KV bytes, the only setting QMoE needs. `get(key)` returns the session config value or ""
+// when unset. Returns false and sets `err` on a malformed value.
+inline bool ParseKvStreamHostPinnedBytes(const std::function<std::string(const char*)>& get, uint64_t& out,
+                                         std::string& err) {
+  out = 0;
+  return detail::ParseKvStreamU64(kKvStreamHostPinnedBytesKey, get(kKvStreamHostPinnedBytesKey), out, err);
+}
+
+// Both settings. `env_hot_cache_tokens` is the caller's read of kKvStreamHotCacheTokensEnv, which applies when
+// kKvStreamHotCacheTokensKey is unset. Returns false and sets `err` on a malformed value.
 inline bool ParseKvBlockStoreConfig(const std::function<std::string(const char*)>& get,
                                     KvBlockStoreConfig& out, std::string& err,
                                     const std::string& env_hot_cache_tokens) {
   out = KvBlockStoreConfig{};
-  auto parse_u64_value = [&](const char* key, const std::string& v, uint64_t& dst) {
-    if (v.empty()) return true;
-    uint64_t r = 0;
-    for (char c : v) {
-      if (c < '0' || c > '9' || r > (UINT64_MAX - static_cast<uint64_t>(c - '0')) / 10) {
-        err = std::string("invalid non-negative integer for '") + key + "': '" + v + "'";
-        return false;
-      }
-      r = r * 10 + static_cast<uint64_t>(c - '0');
-    }
-    dst = r;
-    return true;
-  };
-
-  if (!parse_u64_value(kKvStreamHostPinnedBytesKey, get(kKvStreamHostPinnedBytesKey), out.host_pinned_bytes)) {
+  if (!ParseKvStreamHostPinnedBytes(get, out.host_pinned_bytes, err)) {
     return false;
   }
 
@@ -63,7 +73,7 @@ inline bool ParseKvBlockStoreConfig(const std::function<std::string(const char*)
     hot_value = env_hot_cache_tokens;
   }
   uint64_t u = 0;
-  if (!parse_u64_value(hot_key, hot_value, u)) return false;
+  if (!detail::ParseKvStreamU64(hot_key, hot_value, u, err)) return false;
   if (u > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
     err = std::string(hot_key) + " is out of range";
     return false;
@@ -80,16 +90,22 @@ class KvBlockStore {
   KvBlockStore(const KvBlockStore&) = delete;
   KvBlockStore& operator=(const KvBlockStore&) = delete;
 
+  // Records both settings once. The pinned bytes keep an earlier ConfigureHostPinnedBytes value.
   void Configure(const KvBlockStoreConfig& cfg) {
     std::lock_guard<std::mutex> lock(mu_);
     if (configured_) return;
-    cfg_ = cfg;
+    cfg_.hot_cache_tokens = cfg.hot_cache_tokens;
     configured_ = true;
-    if (qmoe_) {
-      qmoe_->SetStreamedHostKvBytes(cfg_.host_pinned_bytes);
-    }
+    SetHostPinnedBytesLocked(cfg.host_pinned_bytes);
   }
 
+  // Records only the declared pinned host KV bytes, once, and forwards them to QMoESessionController.
+  void ConfigureHostPinnedBytes(uint64_t bytes) {
+    std::lock_guard<std::mutex> lock(mu_);
+    SetHostPinnedBytesLocked(bytes);
+  }
+
+  // Whether Configure has recorded both settings.
   bool IsConfigured() const noexcept {
     std::lock_guard<std::mutex> lock(mu_);
     return configured_;
@@ -103,10 +119,20 @@ class KvBlockStore {
   int DeviceId() const noexcept { return device_id_; }
 
  private:
+  void SetHostPinnedBytesLocked(uint64_t bytes) {
+    if (pinned_bytes_configured_) return;
+    cfg_.host_pinned_bytes = bytes;
+    pinned_bytes_configured_ = true;
+    if (qmoe_) {
+      qmoe_->SetStreamedHostKvBytes(bytes);
+    }
+  }
+
   int device_id_ = 0;
   mutable std::mutex mu_;
   KvBlockStoreConfig cfg_;
   bool configured_ = false;
+  bool pinned_bytes_configured_ = false;
   std::shared_ptr<QMoESessionController> qmoe_;
 };
 

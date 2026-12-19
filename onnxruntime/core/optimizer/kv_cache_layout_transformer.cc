@@ -9,6 +9,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -416,6 +417,16 @@ KvFormat ExistingSideFormat(const Node& node, const KvRewriteDescriptor& desc, c
   return f;
 }
 
+// Whether two side formats store a cache the same way. Unrotated native formats with equal scales differ only in their
+// storage type, which an auto element takes from the activations.
+bool SameStoredFormat(const KvFormat& a, int32_t a_io_type, const KvFormat& b, int32_t b_io_type) {
+  if (a.IsNative() && b.IsNative() && a.rotation == KvRotation::kNone && b.rotation == KvRotation::kNone &&
+      a.scale == b.scale) {
+    return a.StorageDataType(a_io_type) == b.StorageDataType(b_io_type);
+  }
+  return a == b;
+}
+
 // Checks the node's other inputs and attributes against the kernel path the rewrite selects, so a rewrite never
 // produces a node that only fails at execution. `runtime_path` is true when the format runs on the experimental
 // KvFormat kernels. Returns an empty string when compatible.
@@ -681,12 +692,14 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
                        nullptr);
   };
 
-  // A cache input shared by several rewritable nodes is retyped for every consumer, so all of them must request the
-  // same format for it; otherwise a later rewrite would leave an earlier node's attributes and outputs inconsistent.
+  // A cache input shared by several rewritable nodes is retyped for every consumer, so all of them must leave it in the
+  // same format; otherwise a later rewrite would leave an earlier node's attributes and outputs inconsistent. An auto
+  // side keeps the format the cache already stores.
   std::unordered_set<const NodeArg*> conflicting_caches;
   {
     struct CacheRequest {
       KvFormat format;
+      int32_t io_type;
       std::string node_name;
     };
     std::unordered_map<const NodeArg*, CacheRequest> requests;
@@ -697,11 +710,13 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
       const NodeArg* kin = node.InputDefs()[desc->k_idx];
       const auto pair = RequestedPair(config_, kin->Name());
       const bool is_latent = GetStringAttr(node, "kv_cache_layout", "SEPARATE") == "LATENT";
-      std::vector<std::pair<const NodeArg*, KvFormat>> sides = {{kin, pair.k}};
-      if (!is_latent && HasInput(node, desc->v_idx)) sides.emplace_back(node.InputDefs()[desc->v_idx], pair.v);
-      for (const auto& [arg, fmt] : sides) {
-        auto [it, inserted] = requests.emplace(arg, CacheRequest{fmt, node.Name()});
-        if (inserted || it->second.format == fmt) continue;
+      const int32_t io_type = HasInput(node, 0) ? GetElementType(node.InputDefs()[0]) : GetElementType(kin);
+      std::vector<std::tuple<const NodeArg*, KvFormat, bool>> sides = {{kin, pair.k, true}};
+      if (!is_latent && HasInput(node, desc->v_idx)) sides.emplace_back(node.InputDefs()[desc->v_idx], pair.v, false);
+      for (const auto& [arg, requested, is_key] : sides) {
+        const KvFormat fmt = requested.IsAuto() ? ExistingSideFormat(node, *desc, arg, io_type, is_key) : requested;
+        auto [it, inserted] = requests.emplace(arg, CacheRequest{fmt, io_type, node.Name()});
+        if (inserted || SameStoredFormat(it->second.format, it->second.io_type, fmt, io_type)) continue;
         if (config_.strict) {
           return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "KvCacheLayoutTransformer: cache input '",
                                  arg->Name(), "' is shared by nodes '", it->second.node_name, "' and '", node.Name(),

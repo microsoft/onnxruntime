@@ -1834,6 +1834,11 @@ common::Status InferenceSession::TransformGraph(onnxruntime::Graph& graph, bool 
     KvCacheLayoutTransformer kv_layout_transformer(std::move(kv_layout_cfg), std::move(kv_layout_eps),
                                                    kv_cache::DefaultKvFormatBuildFeatures(), kv_plugin_features);
     ORT_RETURN_IF_ERROR_SESSIONID_(apply_transformer_once(kv_layout_transformer, *session_logger_, graph));
+  } else if (const auto strict = session_options_.config_options.GetConfigEntry(kOrtSessionOptionsKvCacheStrict);
+             strict.has_value() && !strict->empty()) {
+    // strict alone requests no rewrite, but a malformed value must still fail.
+    KvCacheLayoutConfig kv_layout_cfg;
+    ORT_RETURN_IF_ERROR_SESSIONID_(ParseKvCacheLayoutConfig(session_options_.config_options, kv_layout_cfg));
   }
 #endif
 

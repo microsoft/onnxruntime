@@ -1130,37 +1130,60 @@ inline std::string KvFormatPairToString(const KvCacheFormatPair& pair) {
   return os.str();
 }
 
-// Parses a named preset, "k=<spec>|v=<spec>[|window=...]", or "<k_spec>/<v_spec>".
+// Parses a named preset, "k=<spec>|v=<spec>[|window=...]", "<k_spec>/<v_spec>", or one spec applied to both sides.
+// A pair names each side exactly once and nonempty ("auto" keeps a side) and the window at most once, so a typo
+// such as "k=fp16|k=bf16" or "fp16/" fails instead of leaving a side on auto.
 inline bool ParseKvFormatPair(std::string_view spec, KvCacheFormatPair& out, std::string& err) {
   out = KvCacheFormatPair{};
   spec = detail::TrimSv(spec);
   if (spec.empty()) return true;
 
+  const auto parse_side = [&](std::string_view side_spec, const char* side, KvFormat& dst) {
+    side_spec = detail::TrimSv(side_spec);
+    if (side_spec.empty()) {
+      err = std::string("Empty ") + side + " format in KV pair '" + std::string(spec) + "'; use 'auto' to keep it";
+      return false;
+    }
+    return ParseKvFormat(side_spec, dst, err);
+  };
+
   if (spec.find('|') != std::string_view::npos) {
-    const auto parts = detail::SplitSv(spec, '|');
-    for (const auto raw : parts) {
+    bool has_k = false;
+    bool has_v = false;
+    for (const auto raw : detail::SplitSv(spec, '|')) {
       const auto p = detail::TrimSv(raw);
-      if (p.empty()) continue;
-      if (p.rfind("k=", 0) == 0) {
-        if (!ParseKvFormat(p.substr(2), out.k, err)) return false;
-      } else if (p.rfind("v=", 0) == 0) {
-        if (!ParseKvFormat(p.substr(2), out.v, err)) return false;
-      } else if (p.rfind("window=", 0) == 0) {
+      if (p.rfind("window=", 0) == 0) {
+        if (out.window.has_value()) {
+          err = "Duplicate 'window=' in KV pair '" + std::string(spec) + "'";
+          return false;
+        }
         KvRecentWindow w;
         if (!ParseKvWindow(p.substr(7), w, err)) return false;
         out.window = std::move(w);
-      } else {
+        continue;
+      }
+      const bool is_k = p.rfind("k=", 0) == 0;
+      if (!is_k && p.rfind("v=", 0) != 0) {
         err = "Unknown KV pair segment: '" + std::string(p) + "'";
         return false;
       }
+      bool& seen = is_k ? has_k : has_v;
+      if (seen) {
+        err = std::string("Duplicate '") + (is_k ? "k" : "v") + "=' in KV pair '" + std::string(spec) + "'";
+        return false;
+      }
+      seen = true;
+      if (!parse_side(p.substr(2), is_k ? "key" : "value", is_k ? out.k : out.v)) return false;
+    }
+    if (!has_k || !has_v) {
+      err = "KV pair '" + std::string(spec) + "' must give both 'k=' and 'v='; use 'auto' to keep a side";
+      return false;
     }
     return true;
   }
 
   if (const size_t slash = spec.find('/'); slash != std::string_view::npos) {
-    if (!ParseKvFormat(spec.substr(0, slash), out.k, err)) return false;
-    if (!ParseKvFormat(spec.substr(slash + 1), out.v, err)) return false;
-    return true;
+    return parse_side(spec.substr(0, slash), "key", out.k) && parse_side(spec.substr(slash + 1), "value", out.v);
   }
 
   if (ResolveKvPreset(spec, out)) {
