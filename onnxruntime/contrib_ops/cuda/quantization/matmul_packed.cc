@@ -17,6 +17,7 @@
 #include "contrib_ops/cuda/quantization/matmul_packed_ptq1.h"
 #include "core/common/safeint.h"
 #include "core/framework/allocator.h"
+#include "core/platform/env_var_utils.h"
 #include "core/providers/cuda/cuda_common.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
 
@@ -135,6 +136,17 @@ MatMulPacked<T>::MatMulPacked(const OpKernelInfo& info) : CudaKernel(info) {
   ORT_ENFORCE(policy == "0" || policy == "1",
               kOrtSessionOptionsCudaMatMulPackedAllowUnroundedGemv, " must be 0 or 1");
   allow_unrounded_gemv_ = policy == "1";
+  const auto q8_w8a8_cfg =
+      info.GetConfigOptions().GetConfigEntry(kOrtSessionOptionsCudaMatMulPackedQ8W8A8Prefill);
+  const std::string q8_w8a8_opt =
+      q8_w8a8_cfg.has_value()
+          ? *q8_w8a8_cfg
+          : ParseEnvironmentVariableWithDefault<std::string>("ORT_MATMUL_PACKED_Q8_W8A8_PREFILL", "");
+  ORT_ENFORCE(q8_w8a8_opt.empty() || q8_w8a8_opt == "0" || q8_w8a8_opt == "1",
+              kOrtSessionOptionsCudaMatMulPackedQ8W8A8Prefill, " must be 0 or 1");
+#ifndef BUILD_CUDA_EP_AS_PLUGIN
+  q8_w8a8_prefill_ = q8_w8a8_opt == "1" && !info.GetExecutionProvider()->IsGraphCaptureEnabled();
+#endif
   const Tensor* constant_b = nullptr;
   b_is_constant_ = info.TryGetConstantInput(1, &constant_b);
   softcap_ = info.GetAttrOrDefault<float>("softcap", 0.0f);
@@ -321,6 +333,16 @@ Status MatMulPacked<T>::ComputeInternal(OpKernelContext* context) const {
   params.ggml_type = static_cast<int>(ggml_type_);
   params.activation_type = activation_type_;
   params.l2_cache_bytes = GetDeviceProp().l2CacheSize;
+  params.sm_arch = GetDeviceProp().major * 10 + GetDeviceProp().minor;
+  params.deterministic = context->GetUseDeterministicCompute();
+#ifndef BUILD_CUDA_EP_AS_PLUGIN
+  params.q8_w8a8_prefill = q8_w8a8_prefill_;
+  if (params.q8_w8a8_prefill && !params.deterministic) {
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    CUDA_RETURN_IF_ERROR(cudaStreamIsCapturing(Stream(context), &cap_status));
+    params.is_capturing = cap_status != cudaStreamCaptureStatusNone;
+  }
+#endif  // The CUDA plugin's kernel context cannot report deterministic mode yet.
   params.softcap = softcap_;
   params.output_float = output_float;
   params.bf16_tc_supported = bf16_tc_supported_;

@@ -566,7 +566,7 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
                     if fused_up is not None:
                         so.add_session_config_entry("ep.cuda.hyper_connection_hc8_fused_up", fused_up)
                     sessions[fused_up] = ort.InferenceSession(model, so, providers=["CUDAExecutionProvider"])
-                for rows in (64, 65):
+                for rows in (64, 65, 129):
                     with self.subTest(io_elem=io_elem, prologue=prologue, rows=rows):
                         inputs = {**make_inputs(dtype, rows, C, H, R, prologue, seed=40 + rows), **weights}
                         if rows == 65:
