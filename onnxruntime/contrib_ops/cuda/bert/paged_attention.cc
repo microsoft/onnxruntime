@@ -190,6 +190,13 @@ PagedAttention<T, TK, TV>::PagedAttention(const OpKernelInfo& info)
     ORT_ENFORCE(kv_cache::ParseKvFormat(v_fmt_str, v_format_, err),
                 "PagedAttention: invalid v_cache_format '", v_fmt_str, "': ", err);
   }
+  // An explicit INT4 format states the logical type of its packed uint8 cache, so *_cache_dtype may be omitted.
+  // Legacy nodes without a format still need the explicit dtype.
+  for (auto [format, dtype] : {std::pair{&k_format_, &k_cache_dtype_}, std::pair{&v_format_, &v_cache_dtype_}}) {
+    if (*dtype == KVCacheDataType::DEFAULT && !format->IsAuto() && format->element == kv_cache::KvLogicalType::kInt4) {
+      *dtype = KVCacheDataType::INT4;
+    }
+  }
   constexpr int32_t kIoType = std::is_same_v<T, BFloat16> ? kv_cache::kDataTypeBFloat16 : kv_cache::kDataTypeFloat16;
   auto cache_type_code = [](auto* tag) constexpr -> int32_t {
     using TC = std::remove_pointer_t<decltype(tag)>;

@@ -554,11 +554,17 @@ DynamicSparseAttention::DynamicSparseAttention(const OpKernelInfo& info) : WebGp
       ParseAttentionMode(info.GetAttrOrDefault<std::string>("attention_mode", "selected_only"));
   selected_kv_source_ =
       ParseKvSource(info.GetAttrOrDefault<std::string>("selected_kv_source", "main"));
-  for (const char* attr : {"k_cache_format", "v_cache_format"}) {
+  for (auto [attr, format_type] :
+       {std::pair{"k_cache_format", &k_cache_format_type_}, std::pair{"v_cache_format", &v_cache_format_type_}}) {
+    const std::string spec = info.GetAttrOrDefault<std::string>(attr, "");
     std::string reason;
-    if (!kv_cache::IsNativeKvFormatSpec(info.GetAttrOrDefault<std::string>(attr, ""), reason)) {
+    if (!kv_cache::IsNativeKvFormatSpec(spec, reason)) {
       ORT_NOT_IMPLEMENTED("DynamicSparseAttention (WebGPU): runtime KV cache format ", attr,
                           " is not implemented: ", reason);
+    }
+    kv_cache::KvFormat format;
+    if (kv_cache::ParseKvFormat(spec, format, reason) && !format.IsAuto()) {
+      *format_type = format.StorageDataType(kv_cache::kDataTypeUndefined);
     }
   }
 }
@@ -581,6 +587,12 @@ Status DynamicSparseAttention::ComputeInternal(onnxruntime::webgpu::ComputeConte
   ORT_RETURN_IF_NOT((past_key == nullptr || past_key->GetElementType() == query->GetElementType()) &&
                         (past_value == nullptr || past_value->GetElementType() == query->GetElementType()),
                     "DynamicSparseAttention: WebGPU cache types must match the query.");
+  ORT_RETURN_IF((k_cache_format_type_ != 0 && past_key != nullptr &&
+                 past_key->GetElementType() != k_cache_format_type_) ||
+                    (v_cache_format_type_ != 0 && past_value != nullptr &&
+                     past_value->GetElementType() != v_cache_format_type_),
+                "DynamicSparseAttention (WebGPU): k_cache_format / v_cache_format do not match the cache element "
+                "types.");
   ORT_RETURN_IF_NOT((context.InputCount() <= 18 || context.Input<Tensor>(18) == nullptr) &&
                         (context.InputCount() <= 19 || context.Input<Tensor>(19) == nullptr),
                     "DynamicSparseAttention: INT8 cache scales are only supported by CUDA.");

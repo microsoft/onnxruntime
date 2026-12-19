@@ -101,6 +101,7 @@ struct DynamicSparseAttentionCase {
   bool norm_fp32 = false;
   std::optional<int32_t> committed_length;
   std::optional<int32_t> expected_validation_status;
+  std::string k_cache_format;
 
   std::vector<float> expected_output;
   std::vector<float> expected_present_key;
@@ -169,6 +170,9 @@ void RunDynamicSparseAttentionCase(
   tester.AddAttribute<float>("qk_norm_epsilon", c.qk_norm_epsilon);
   tester.AddAttribute<int64_t>("smooth_softmax", c.smooth_softmax);
   tester.AddAttribute<int64_t>("auxiliary_kv_shared", c.auxiliary_kv_shared);
+  if (!c.k_cache_format.empty()) {
+    tester.AddAttribute<std::string>("k_cache_format", c.k_cache_format);
+  }
   if constexpr (std::is_same_v<T, BFloat16> && !std::is_same_v<ValueT, BFloat16>) {
     tester.AddAttribute<int64_t>("output_bf16", 1);
   }
@@ -4320,6 +4324,16 @@ TEST(DynamicSparseAttentionTest, RejectsCudaValidationOptions_WebGPU) {
         c, std::move(webgpu_ep), OpTester::ExpectResult::kExpectFailure,
         committed ? "committed_length is only supported by CUDA" : "validation_status is only supported by CUDA");
   }
+}
+
+// An explicit native k_cache_format must describe the bound cache tensors; WebGPU does not convert them.
+TEST(DynamicSparseAttentionTest, RejectsNativeCacheFormatOfAnotherType_WebGPU) {
+  auto webgpu_ep = DefaultWebGpuExecutionProvider();
+  if (!webgpu_ep) GTEST_SKIP() << "WebGPU EP not available.";
+  auto c = MakeSingleTokenSelectedOnlyCase();
+  c.k_cache_format = "fp16";
+  RunDynamicSparseAttentionCase<float>(c, std::move(webgpu_ep), OpTester::ExpectResult::kExpectFailure,
+                                       "k_cache_format / v_cache_format do not match the cache element types");
 }
 
 TEST(DynamicSparseAttentionTest, TokenDecodeWithAliasedCache_WebGPU) {
