@@ -2614,26 +2614,6 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                "rows and its K/V is not written to the cache.",
                "S",
                OpSchema::Optional)
-        .Input(24,
-               "key_cache_host",
-               "Optional host-tier key cache (device-mapped pinned memory) addressed by tiered block_table ids >= num_device_blocks.",
-               "T_CACHE_K",
-               OpSchema::Optional)
-        .Input(25,
-               "value_cache_host",
-               "Optional host-tier value cache (device-mapped pinned memory) addressed by tiered block_table ids >= num_device_blocks.",
-               "T_CACHE_V",
-               OpSchema::Optional)
-        .Input(26,
-               "k_scale_host",
-               "Optional host-tier key side-plane cache addressed by tiered block_table ids >= num_device_blocks.",
-               "T_K_SCALE",
-               OpSchema::Optional)
-        .Input(27,
-               "v_scale_host",
-               "Optional host-tier value side-plane cache addressed by tiered block_table ids >= num_device_blocks.",
-               "T_V_SCALE",
-               OpSchema::Optional)
         .Output(0,
                 "output",
                 "2D output tensor with shape (num_tokens, num_heads * v_head_size), which is "
@@ -2836,8 +2816,6 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                "CPU tensor [max_query_len, max_local_main_len, max_selected_entries, max_auxiliary_len, "
                "max_combined_attention_len].",
                "S", OpSchema::Optional)
-        .Input(22, "key_cache_host", "Optional host-tier key cache (mapped pinned memory).", "T_CACHE_K", OpSchema::Optional)
-        .Input(23, "value_cache_host", "Optional host-tier value cache (mapped pinned memory).", "T_CACHE_V", OpSchema::Optional)
         .Output(0, "output", "Shape (token_count, num_heads * head_size).", "T")
         .Output(1, "key_cache_out", "In-place alias of key_cache.", "T_CACHE_K", OpSchema::Optional)
         .Output(2, "value_cache_out", "In-place alias of value_cache.", "T_CACHE_V", OpSchema::Optional)

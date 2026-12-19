@@ -18,7 +18,6 @@
 #include "core/common/float8.h"
 #include "core/providers/cuda/cuda_common.h"
 #include "contrib_ops/cuda/bert/kv_cache_codecs.cuh"
-#include "contrib_ops/cuda/bert/kv_tiered_addressing.cuh"
 
 namespace onnxruntime {
 namespace contrib {
@@ -31,6 +30,10 @@ namespace {
 
 constexpr int kInt4MinVal = -8;
 constexpr int kInt4MaxVal = 7;
+
+__device__ __forceinline__ const uint8_t* ResolveBlock(const KvPool& p, int32_t entry) {
+  return p.dev + static_cast<size_t>(entry) * p.block_stride;
+}
 
 __device__ __forceinline__ int KvFindBatch(int token_id, const int32_t* cu_q, int batch_size) {
   if (token_id < 0 || token_id >= cu_q[batch_size]) return -1;
@@ -106,7 +109,7 @@ __global__ void KvFormatAppendSideWarpKernel(const T* __restrict__ src,
   slot = __shfl_sync(0xffffffffu, slot, 0);
   if (slot < 0) return;
   if (slot >= dev_num_slots) {
-    // New tokens must land in device blocks; a host destination is an invariant violation.
+    // A write slot past the device cache (e.g. an out-of-range slot_mapping entry) is an invariant violation.
     if (lane == 0 && err_flag != nullptr) atomicExch(err_flag, 1);
     return;
   }
@@ -299,12 +302,12 @@ __device__ __forceinline__ float KvReadDecodedChannel(const uint8_t* data_block,
   return 0.0f;
 }
 
-// General split-KV flash-decoding kernel supporting independent K/V codecs AND tiered pools.
+// General split-KV flash-decoding kernel supporting independent K/V codecs.
 // One CTA (128 threads = 4 warps) owns one (head_id, token_id, split_id).
 // Each warp holds up to 8 channels per lane (supports head_size <= 256).
 template <typename T>
 __global__ void KvFormatPagedDecodeSplitKernel(const T* __restrict__ query,
-                                               KvTieredSet pools,
+                                               KvPoolSet pools,
                                                const float* __restrict__ k_static_scale,
                                                const float* __restrict__ v_static_scale,
                                                const int32_t* __restrict__ block_table,
@@ -616,63 +619,6 @@ Status ResolveKvSideRuntime(const KvFormat& fmt,
   return Status::OK();
 }
 
-Status LaunchSanitizeTieredBlockTable(const int32_t* block_table,
-                                      int32_t* sanitized_block_table,
-                                      size_t element_count,
-                                      int32_t total_blocks,
-                                      cudaStream_t stream) {
-  if (element_count == 0) return Status::OK();
-  constexpr int kThreads = 256;
-  const int blocks = static_cast<int>((element_count + kThreads - 1) / kThreads);
-  SanitizeTieredBlockTableKernel<<<blocks, kThreads, 0, stream>>>(
-      block_table, sanitized_block_table, element_count, total_blocks);
-  return CUDA_CALL(cudaGetLastError());
-}
-
-Status LaunchKvStageGather(const int32_t* block_table,
-                           const int32_t* cumulative_seqlens_kv,
-                           int32_t* rewritten_block_table,
-                           int32_t* host_id_list,
-                           int32_t* hash_table,
-                           int32_t hash_capacity,
-                           int32_t* ctl,
-                           const KvTieredSet& host_pools,
-                           uint8_t* stage_base,
-                           int32_t stage_blocks,
-                           int32_t batch_size,
-                           int32_t max_num_blocks_per_seq,
-                           int32_t block_size,
-                           int32_t dev_blocks,
-                           int32_t host_blocks,
-                           KvTieredSet& out_staged_pools,
-                           cudaStream_t stream) {
-  ORT_RETURN_IF(stage_blocks <= 0 || host_blocks <= 0 || stage_base == nullptr,
-                "LaunchKvStageGather requires a non-empty stage and host pool.");
-  ORT_RETURN_IF(hash_capacity <= 0 || (hash_capacity & (hash_capacity - 1)) != 0 || hash_table == nullptr,
-                "LaunchKvStageGather requires a power-of-two page table.");
-  KvStageBuildPlanKernel<<<1, kKvStagePlanThreads, 0, stream>>>(
-      block_table, cumulative_seqlens_kv, rewritten_block_table, host_id_list, hash_table, ctl, hash_capacity,
-      batch_size, max_num_blocks_per_seq, block_size, dev_blocks, host_blocks, stage_blocks);
-  CUDA_RETURN_IF_ERROR(cudaGetLastError());
-
-  // Partition stage_base into per-tensor slabs laid out exactly as KvStageBytes() sizes them.
-  out_staged_pools = host_pools;
-  const int copy_grid = std::min(stage_blocks, 256);
-  constexpr int kCopyThreads = 256;
-  size_t off = 0;
-  for (KvTieredPools* t : {&out_staged_pools.k, &out_staged_pools.v, &out_staged_pools.k_side,
-                           &out_staged_pools.v_side}) {
-    if (t->host == nullptr || t->block_stride == 0) continue;
-    uint8_t* slab = stage_base + off;
-    off += (static_cast<size_t>(stage_blocks) * t->block_stride + 15U) & ~size_t{15U};
-    KvStageCopyBlocksKernel<<<copy_grid, kCopyThreads, 0, stream>>>(
-        host_id_list, ctl, t->host, slab, t->block_stride, stage_blocks);
-    t->stage = slab;
-    t->stage_blocks = stage_blocks;
-  }
-  return CUDA_CALL(cudaGetLastError());
-}
-
 template <typename T>
 Status LaunchKvFormatAppendOneSide(const T* src,
                                    void* cache_dev,
@@ -835,7 +781,7 @@ Status LaunchKvFormatOutputGate(bool is_bf16, void* output, const void* gate,
 
 template <typename T>
 Status LaunchKvFormatPagedDecodeTyped(const T* query,
-                                      const KvTieredSet& pools,
+                                      const KvPoolSet& pools,
                                       const float* k_static_scale,
                                       const float* v_static_scale,
                                       const T* head_sink,
@@ -871,7 +817,7 @@ Status LaunchKvFormatPagedDecodeTyped(const T* query,
 
 Status LaunchKvFormatPagedDecode(bool is_bf16,
                                  const void* query,
-                                 const KvTieredSet& pools,
+                                 const KvPoolSet& pools,
                                  const float* k_static_scale,
                                  const float* v_static_scale,
                                  const void* head_sink,

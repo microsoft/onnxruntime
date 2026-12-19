@@ -77,12 +77,9 @@ inline int ConfigureKvBlockStore(const OpKernelInfo& info, onnxruntime::cuda::Kv
   }
   onnxruntime::cuda::KvBlockStoreConfig config;
   std::string error;
-  // The log switch is debug-only, so any value other than "1" leaves it off rather than failing session creation.
-  const bool env_log =
-      ParseEnvironmentVariable<std::string>(onnxruntime::cuda::kKvStoreLogEnv).value_or(std::string{}) == "1";
   ORT_ENFORCE(onnxruntime::cuda::ParseKvBlockStoreConfig(
                   [&](const char* key) { return info.GetConfigOptions().GetConfigOrDefault(key, ""); },
-                  config, error, env_log,
+                  config, error,
                   ParseEnvironmentVariableWithDefault<std::string>(onnxruntime::cuda::kKvStreamHotCacheTokensEnv,
                                                                    "")),
               error);

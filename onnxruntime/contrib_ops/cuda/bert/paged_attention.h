@@ -26,10 +26,10 @@ class PagedAttention final : public CudaKernel {
   Status ComputeInternal(OpKernelContext* context) const override;
 
  private:
-  // Standard symmetric non-tiered path (only instantiated when TK == TV).
+  // Standard symmetric path (only instantiated when TK == TV).
   Status ComputeStandard(OpKernelContext* context) const;
-  // Format-aware (independent K/V codecs, rotation, per-(token, head)/PER_GROUP) and host-tiered path.
-  Status ComputeKvFormatOrTiered(OpKernelContext* context) const;
+  // Format-aware path (independent K/V codecs, rotation, per-(token, head)/PER_GROUP).
+  Status ComputeKvFormat(OpKernelContext* context) const;
 
  protected:
   int num_heads_;     // number of attention heads
