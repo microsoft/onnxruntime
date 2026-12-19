@@ -6,18 +6,21 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <map>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "core/common/logging/logging.h"
 #include "core/graph/graph_utils.h"
+#include "core/graph/model.h"
 #include "core/graph/onnx_protobuf.h"
-#include "core/session/onnxruntime_session_options_config_keys.h"
+#include "core/optimizer/kv_cache_format_caps.h"
 
 namespace onnxruntime {
 
@@ -507,47 +510,24 @@ std::string CheckKernelRequirements(const Node& node, const DerivedGeometry& geo
 
 }  // namespace
 
-Status ParseKvCacheLayoutConfig(const ConfigOptions& config_options, KvCacheLayoutConfig& out) {
+Status ParseKvCacheLayoutConfig(std::string_view global_spec, const std::map<std::string, std::string>& layer_specs,
+                                bool strict, KvCacheLayoutConfig& out) {
   out = KvCacheLayoutConfig{};
+  out.strict = strict;
   std::string err;
-
-  const std::string_view layer_prefix = kOrtSessionOptionsKvCacheLayerFormatPrefix;
-  for (const auto& [key, value] : config_options.GetConfigOptionsMap()) {
-    const std::string_view name{key};
-    if (!name.starts_with("session.kv_cache.") || IsKnownKvCacheLayoutOption(name)) {
-      continue;
-    }
-    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "Unknown KV cache session option '", key,
-                           "'. Supported options are ", kOrtSessionOptionsKvCachePreset, ", ", layer_prefix,
-                           "<key_input_name>, and ", kOrtSessionOptionsKvCacheStrict, ".");
-  }
-
-  std::string preset;
-  if (config_options.TryGetConfigEntry(kOrtSessionOptionsKvCachePreset, preset) && !preset.empty()) {
-    ORT_RETURN_IF_NOT(ParseKvFormatPair(preset, out.global_pair, err),
-                      "Invalid '", kOrtSessionOptionsKvCachePreset, "': '", preset, "': ", err);
+  if (!global_spec.empty()) {
+    ORT_RETURN_IF_NOT(ParseKvFormatPair(global_spec, out.global_pair, err),
+                      "Invalid KV cache format '", global_spec, "': ", err);
     out.has_any_setting = true;
   }
-
-  for (const auto& [key, spec] : config_options.GetConfigOptionsMap()) {
-    if (spec.empty() || key.size() <= layer_prefix.size() || key.compare(0, layer_prefix.size(), layer_prefix) != 0) {
-      continue;
-    }
-    const std::string key_name = key.substr(layer_prefix.size());
+  for (const auto& [key_name, spec] : layer_specs) {
+    ORT_RETURN_IF(key_name.empty(), "A layer's KV cache format needs the name of its key-cache input.");
     KvCacheFormatPair pair;
     ORT_RETURN_IF_NOT(ParseKvFormatPair(spec, pair, err),
-                      "Invalid layer format for '", key_name, "' ('", key, "'): ", err);
+                      "Invalid KV cache format '", spec, "' for layer '", key_name, "': ", err);
     out.layer_overrides[key_name] = std::move(pair);
     out.has_any_setting = true;
   }
-
-  std::string strict_str;
-  if (config_options.TryGetConfigEntry(kOrtSessionOptionsKvCacheStrict, strict_str) && !strict_str.empty()) {
-    ORT_RETURN_IF(strict_str != "0" && strict_str != "1",
-                  "Invalid '", kOrtSessionOptionsKvCacheStrict, "': expected '0' or '1', got '", strict_str, "'");
-    out.strict = (strict_str == "1");
-  }
-
   return Status::OK();
 }
 
@@ -557,16 +537,16 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
     return Status::OK();
   }
 
-  // A per-layer override that names no key cache here is either a typo or a layer that another session of the same
-  // model owns: partitioned models (e.g. decoder pipelines) share one set of session options across sessions. The
-  // session cannot tell the two apart, so it warns instead of failing.
+  // A layer format that names no key cache here is either a typo or a layer of another graph of the same model: the
+  // graphs of a partitioned model (e.g. the stages of a decoder pipeline) take one set of layer formats. The rewrite
+  // cannot tell the two apart, so it warns instead of failing.
   if (!config_.layer_overrides.empty()) {
     std::unordered_set<std::string> key_caches;
     CollectKeyCacheInputs(graph, key_caches);
     for (const auto& override_entry : config_.layer_overrides) {
       const std::string& name = override_entry.first;
       if (key_caches.count(name) == 0) {
-        LOGS(logger, WARNING) << "KvCacheLayoutTransformer: '" << kOrtSessionOptionsKvCacheLayerFormatPrefix << name
+        LOGS(logger, WARNING) << "KvCacheLayoutTransformer: the layer format for '" << name
                               << "' names no key-cache input of a PagedAttention, SparsePagedAttention, or "
                                  "DynamicSparseAttention node in this model.";
       }
@@ -576,8 +556,8 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
   const size_t sub_count = CountTargetedNodesInSubgraphs(graph, config_);
   if (sub_count > 0) {
     if (config_.strict) {
-      return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
-                             "session.kv_cache.* options cannot rewrite ", sub_count,
+      return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "KvCacheLayoutTransformer: cannot apply KV cache formats to ",
+                             sub_count,
                              " attention node(s) inside a subgraph; KV cache boundaries must reside in the main graph.");
     }
     LOGS(logger, WARNING) << "KvCacheLayoutTransformer (strict=0): leaving " << sub_count
@@ -824,7 +804,7 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
     if (dry_run) {
       KvFormatCapsQuery caps_q;
       caps_q.op_type = node.OpType();
-      caps_q.registered_eps = registered_eps_;
+      caps_q.target_eps = target_eps_;
       caps_q.activation_type = io_type;
       caps_q.head_dim = geom.head_size;
       caps_q.pair = pair;
@@ -834,8 +814,6 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
       if (caps_q.pair.v.IsAuto() && !is_latent && vin != nullptr) {
         caps_q.pair.v = ExistingSideFormat(node, *desc, vin, io_type, /*is_key=*/false);
       }
-      caps_q.features = build_features_;
-      caps_q.plugin_features = plugin_features_;
       const KvFormatCapsResult caps = CheckKvFormatCapabilities(caps_q);
       std::string reason = caps.supported ? std::string() : caps.reason;
       if (reason.empty()) {
@@ -1168,6 +1146,19 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
     ORT_RETURN_IF_ERROR(graph.Resolve());
   }
 
+  return Status::OK();
+}
+
+Status ApplyKvCacheLayoutToModel(ONNX_NAMESPACE::ModelProto& model_proto, const KvCacheLayoutConfig& config,
+                                 std::vector<std::string> target_eps, bool& modified, const logging::Logger& logger) {
+  modified = false;
+  std::shared_ptr<Model> model;
+  ORT_RETURN_IF_ERROR(Model::Load(model_proto, model, nullptr, logger));
+  const KvCacheLayoutTransformer transformer(config, std::move(target_eps));
+  ORT_RETURN_IF_ERROR(transformer.Apply(model->MainGraph(), modified, logger));
+  if (modified) {
+    model_proto = model->ToProto();
+  }
   return Status::OK();
 }
 

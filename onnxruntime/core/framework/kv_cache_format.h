@@ -1,9 +1,10 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 //
-// Core KV cache format descriptor shared across the graph optimizer, CUDA EP (built-in and
-// plugin), and operator kernels. Deliberately header-only and free of protobuf dependencies so
-// plugin EPs and core libraries share the exact same layout and spec parsing contract.
+// Core KV cache format descriptor shared by the operator kernels (built-in and plugin CUDA EP) and by the tools and
+// runtimes that write or allocate KV caches, such as onnxruntime-genai, which vendors this header. Deliberately
+// header-only and free of protobuf dependencies so every consumer shares the exact same layout and spec parsing
+// contract.
 
 #pragma once
 

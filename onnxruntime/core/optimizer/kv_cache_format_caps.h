@@ -1,9 +1,10 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 //
-// Core-owned capability query for runtime KV cache formats. Keyed by
-// (op_type, ep_type, activation_type, KvCacheFormatPair) plus geometry predicates.
-// Lives in onnxruntime_optimizer so it does not cross the separately built CUDA provider boundary.
+// Which KV cache formats the operator kernels implement, keyed by (op_type, target EPs, activation_type,
+// KvCacheFormatPair) plus geometry predicates. The KV cache format rewrite (kv_cache_layout_transformer.h) checks a
+// request against it. The rewrite targets a build with every optional KV cache kernel (FP8 and packed 4-bit caches); a
+// build without them rejects such formats when it creates the session.
 
 #pragma once
 
@@ -15,25 +16,14 @@
 #include "core/framework/kv_cache_format.h"
 
 namespace onnxruntime {
-class KernelRegistry;
-
 namespace kv_cache {
 
-struct KvFormatBuildFeatures {
-  bool cuda_fp8_kv = true;
-  bool cuda_int4_kv = true;
-  bool runtime_kv_formats = true;  // false for a CUDA plugin EP built before runtime KV formats
-  bool plugin_has_cptc = false;
-};
-
 struct KvFormatCapsQuery {
-  std::string_view op_type;  // "PagedAttention", "SparsePagedAttention", "DynamicSparseAttention"
-  std::vector<std::string> registered_eps;
+  std::string_view op_type;                      // "PagedAttention", "SparsePagedAttention", "DynamicSparseAttention"
+  std::vector<std::string> target_eps;           // the execution providers the model runs on, in registration order
   int32_t activation_type = kDataTypeUndefined;  // TensorProto_DataType of query (e.g. FP16/BF16)
   int64_t head_dim = 0;                          // logical head_size (> 0 if known)
   KvCacheFormatPair pair;
-  KvFormatBuildFeatures features;         // in-tree CUDA EP (this core binary's build flags)
-  KvFormatBuildFeatures plugin_features;  // CUDA plugin EP, from its kernel registry
 };
 
 // Quality tier of a supported combination.
@@ -54,15 +44,8 @@ struct KvFormatCapsResult {
   std::string supported_summary;
 };
 
-// Evaluates whether at least one registered EP supports (op_type, activation_type, head_dim, pair).
+// Evaluates whether the target EP that would be assigned the node supports (op_type, activation_type, head_dim, pair).
 KvFormatCapsResult CheckKvFormatCapabilities(const KvFormatCapsQuery& query);
-
-// Build-time default feature flags for this ORT binary.
-KvFormatBuildFeatures DefaultKvFormatBuildFeatures() noexcept;
-
-// Feature flags of a separately built EP, read from its PagedAttention kernel registrations.
-// CPTC requires a positive signal even if the registry has no PagedAttention kernel to inspect.
-KvFormatBuildFeatures KvFormatBuildFeaturesFromKernelRegistry(const KernelRegistry& registry);
 
 }  // namespace kv_cache
 }  // namespace onnxruntime

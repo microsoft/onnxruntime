@@ -36,10 +36,13 @@ Relative attention on the runtime-format path does not support rotary, non-causa
 attention, external Q/K normalization, or softcap.
 Speculative tree verification (`tree_parent_ids`, input 23) with real tree rows is `NOT_IMPLEMENTED`
 on any runtime-format path; an all-linear (`-2`) `tree_parent_ids` input is treated as
-absent, as on the standard path (outside CUDA graph capture, where it cannot be inspected). The
-`session.kv_cache.*` graph rewrite rejects nodes with `tree_parent_ids` or other inputs the selected kernel
-cannot run, before changing them. `attention_metadata[2] == -2` (append only) appends the new tokens and
-returns zeros on these paths too.
+absent, as on the standard path (outside CUDA graph capture, where it cannot be inspected).
+`attention_metadata[2] == -2` (append only) appends the new tokens and returns zeros on these paths too.
+To give an exported model another KV cache format, write a graph-only variant:
+`python -m onnxruntime.tools.kv_cache_format_variant --input model.onnx --output model_k8v4.onnx --kv-format k8v4`.
+The tool writes the format attributes, cache types, and side planes, and refuses formats the kernels do not implement
+or node inputs they cannot run with. It keeps references to the source model's external data files, so the variant is
+written to the source model's directory.
 `test_paged_attention_rel_fp16kv.py` covers the six presets against native BF16 for both
 full and sliding-window attention across prefill, verification, and decode, including
 multiple cache blocks and distances beyond the 1024-token relative-bias table.
@@ -97,15 +100,13 @@ which differs between formats. Both runtime formats are within about 0–2.6% of
 
 ### Experimental SealKV CPTC runtime formats (`k4v4_cptc`, `k4v2_cptc`, `k2v2_cptc`)
 
-`PagedAttention` on CUDA supports the three SealKV CPTC presets (`k4v4_cptc`, `k4v2_cptc`, `k2v2_cptc`) via
-`KvCacheLayoutTransformer` (`session.kv_cache.preset`) for
+`PagedAttention` on CUDA supports the three SealKV CPTC presets (`k4v4_cptc`, `k4v2_cptc`, `k2v2_cptc`) for
 `FP16` and `BF16` activations, `head_size in {32, 64, 128, 256}`, `block_size >= 16` (`block_size % 16 == 0`),
 and `block_table + past_seqlens` addressing (`slot_mapping`, `kv_cache_layout=LATENT`, and `tree_parent_ids`
 are rejected).
 
-Both PagedAttention and DynamicSparseAttention require a CUDA plugin built with SealKV CPTC support when using
-these presets through the plugin EP. An older plugin is left unmodified in non-strict mode. The recent-token window
-is part of the pair spec (`k=<spec>|v=<spec>|window=<sink>,<ring>,<read>,<k|v|kv>,<copy_spec>`); the CPTC presets
+A CUDA plugin EP built without SealKV CPTC support rejects these formats when it creates the session. The recent-token
+window is part of the pair spec (`k=<spec>|v=<spec>|window=<sink>,<ring>,<read>,<k|v|kv>,<copy_spec>`); the CPTC presets
 carry the default `128,256,224,kv,bf16` window.
 
 - **Paged 16-token BMS side plane:** Each 16-token sub-block within a physical page `[num_blocks, block_size,

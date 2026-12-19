@@ -1955,6 +1955,15 @@ def run_onnxruntime_tests(args, source_dir, ctest_path, build_dir, configs):
             )
 
             if not args.disable_contrib_ops:
+                log.info("Testing KV cache format graph variants")
+                run_subprocess(
+                    [sys.executable, "onnxruntime_test_python_kv_cache_format_variant.py"],
+                    cwd=cwd,
+                    dll_path=dll_path,
+                    python_path=python_path,
+                )
+
+            if not args.disable_contrib_ops:
                 log.info("Testing QMoE expert distribution analysis")
                 run_subprocess(
                     [

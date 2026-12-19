@@ -50,6 +50,7 @@
 
 #if !defined(ORT_MINIMAL_BUILD)
 #include "core/graph/abi_graph_types.h"
+#include "core/optimizer/kv_cache_layout_transformer.h"
 #include "core/session/abi_devices.h"
 #include "core/session/plugin_ep/ep_factory_internal.h"
 #include "core/session/provider_policy_context.h"
@@ -1982,6 +1983,39 @@ Note:
 #endif
       },
       R"pbdoc(Unregister an execution provider library from ONNX Runtime.)pbdoc");
+  m.def(
+      "apply_kv_cache_layout",
+      [](const py::bytes& model, const std::string& kv_format, const std::map<std::string, std::string>& layer_formats,
+         bool strict, const std::vector<std::string>& target_providers) -> py::object {
+#if !defined(ORT_MINIMAL_BUILD)
+        // GetEnv() registers the contrib op schemas that loading the attention nodes needs.
+        const auto& logger = GetEnv().GetLoggingManager()->DefaultLogger();
+        ONNX_NAMESPACE::ModelProto model_proto;
+        ORT_ENFORCE(model_proto.ParseFromString(std::string(model)), "apply_kv_cache_layout: cannot parse the model.");
+        KvCacheLayoutConfig config;
+        OrtPybindThrowIfError(ParseKvCacheLayoutConfig(kv_format, layer_formats, strict, config));
+        bool modified = false;
+        OrtPybindThrowIfError(ApplyKvCacheLayoutToModel(model_proto, config, target_providers, modified, logger));
+        if (!modified) {
+          return py::none();
+        }
+        std::string serialized;
+        ORT_ENFORCE(model_proto.SerializeToString(&serialized), "apply_kv_cache_layout: cannot serialize the model.");
+        return py::bytes(serialized);
+#else
+        ORT_UNUSED_PARAMETER(model);
+        ORT_UNUSED_PARAMETER(kv_format);
+        ORT_UNUSED_PARAMETER(layer_formats);
+        ORT_UNUSED_PARAMETER(strict);
+        ORT_UNUSED_PARAMETER(target_providers);
+        ORT_THROW("KV cache format rewrites are not supported in this build.");
+#endif
+      },
+      py::arg("model"), py::arg("kv_format"), py::arg("layer_formats"), py::arg("strict"), py::arg("target_providers"),
+      R"pbdoc(Write KV cache formats into a serialized model that runs on `target_providers`: `kv_format` for every
+layer (empty for none) and `layer_formats` for individual layers, keyed by the name of their key-cache input. With
+`strict`, a format that cannot be applied fails; otherwise the node is left unchanged. Initializers stored in external
+data files are neither read nor copied. Returns the rewritten model, or None when the formats leave it unchanged.)pbdoc");
   m.def(
       "get_ep_devices",
       []() -> const std::vector<const OrtEpDevice*>& {

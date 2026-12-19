@@ -331,10 +331,10 @@ automatically bypass the streaming path with zero memory or launch overhead, all
 
 ## Runtime dynamic KV formats (`k8v4`, `nvfp4_g16`, `k4v4_cptc`, `k4v2_cptc`, `k2v2_cptc`)
 
-`KvCacheLayoutTransformer` rewrites `DynamicSparseAttention` nodes on CUDA (`attention_mode="selected_only"`,
-`selected_kv_source="main"`, `head_size in {32, 64, 128, 256}`) when configured via `session.kv_cache.preset`
-or a per-layer `session.kv_cache.layer_format.*` pair. Dynamic KV formats require device-resident caches
-(host-mapped KV streaming is not used).
+`DynamicSparseAttention` on CUDA (`attention_mode="selected_only"`, `selected_kv_source="main"`,
+`head_size in {32, 64, 128, 256}`) runs these formats when its `k_cache_format` / `v_cache_format` attributes, cache
+types, and side planes carry them; `python -m onnxruntime.tools.kv_cache_format_variant --kv-format <preset>` writes
+them into an exported model. Dynamic KV formats require device-resident caches (host-mapped KV streaming is not used).
 
 | Preset (alias) | Key storage (`D = 256`) | Value storage (`D = 256`) | Side plane (`D = 256`) | Recent window | Bytes / token (`10L, Hkv=2`) |
 | :--- | :--- | :--- | :--- | :--- | ---: |

@@ -60,7 +60,6 @@
 #if defined(ORT_ENABLE_GQA_VALUE_LAYOUT)
 #include "core/optimizer/gqa_value_layout_transformer.h"
 #endif
-#include "core/optimizer/kv_cache_layout_transformer.h"
 #include "core/optimizer/layout_transformation/layout_transformation.h"
 #include "core/optimizer/insert_cast_transformer.h"
 #include "core/optimizer/qdq_transformer/ensure_unique_dq_for_node_unit.h"
@@ -1811,37 +1810,6 @@ common::Status InferenceSession::TransformGraph(onnxruntime::Graph& graph, bool 
   }
 #endif
 
-#if !defined(ORT_MINIMAL_BUILD)
-  if (HasKvCacheLayoutConfig(session_options_.config_options)) {
-    KvCacheLayoutConfig kv_layout_cfg;
-    ORT_RETURN_IF_ERROR_SESSIONID_(ParseKvCacheLayoutConfig(session_options_.config_options, kv_layout_cfg));
-    // The CUDA plugin EP reports kCudaExecutionProvider as its type; name it separately so the capability check uses
-    // the cache types the plugin's kernels register instead of this core binary's in-tree CUDA build features.
-    std::vector<std::string> kv_layout_eps;
-    kv_layout_eps.reserve(execution_providers_.NumProviders());
-    kv_cache::KvFormatBuildFeatures kv_plugin_features;
-    bool kv_plugin_seen = false;
-    for (const auto& ep : execution_providers_) {
-      const bool is_cuda_plugin = ep->Type() == kCudaExecutionProvider && ep->GetOrtEp() != nullptr;
-      kv_layout_eps.push_back(is_cuda_plugin ? std::string("CudaPluginExecutionProvider") : ep->Type());
-      if (is_cuda_plugin && !kv_plugin_seen) {
-        kv_plugin_seen = true;
-        if (const auto registry = ep->GetKernelRegistry(); registry != nullptr) {
-          kv_plugin_features = kv_cache::KvFormatBuildFeaturesFromKernelRegistry(*registry);
-        }
-      }
-    }
-    KvCacheLayoutTransformer kv_layout_transformer(std::move(kv_layout_cfg), std::move(kv_layout_eps),
-                                                   kv_cache::DefaultKvFormatBuildFeatures(), kv_plugin_features);
-    ORT_RETURN_IF_ERROR_SESSIONID_(apply_transformer_once(kv_layout_transformer, *session_logger_, graph));
-  } else if (const auto strict = session_options_.config_options.GetConfigEntry(kOrtSessionOptionsKvCacheStrict);
-             strict.has_value() && !strict->empty()) {
-    // strict alone requests no rewrite, but a malformed value must still fail.
-    KvCacheLayoutConfig kv_layout_cfg;
-    ORT_RETURN_IF_ERROR_SESSIONID_(ParseKvCacheLayoutConfig(session_options_.config_options, kv_layout_cfg));
-  }
-#endif
-
   // if saving model to ORT format we only assign nodes a custom EP can handle and don't compile them.
   // we do this to preserve the original nodes in the model but prevent optimizers from changing them.
   // at runtime, the ORT format model will re-do the partitioning/compilation of these nodes, which may change
@@ -3157,14 +3125,6 @@ common::Status InferenceSession::Initialize() {
         "session.strict_workspace_verification is not supported when loading an ORT format model because "
         "partition-time workspace reservations are not serialized in the model. Load the ONNX model to use "
         "strict workspace verification.");
-#endif
-
-#if !defined(ORT_MINIMAL_BUILD) || defined(ORT_EXTENDED_MINIMAL_BUILD) || defined(USE_CUDA) || defined(USE_WEBGPU)
-    // The KV cache format graph rewrite runs only when an ONNX model is transformed, so these options
-    // would be silently ignored for an ORT format model. Models saved in ORT format with these options already
-    // carry the rewritten graph and load without them.
-    ORT_RETURN_IF(loading_ort_format && HasKvCacheLayoutConfig(session_options_.config_options),
-                  "KV cache graph rewrite options are not supported for ORT format models.");
 #endif
 
     if (!loading_ort_format) {

@@ -1907,8 +1907,8 @@ This version of the operator has been available since version 1 of the 'com.micr
   
   CUDA also supports two dynamic-scale cache formats, selected by the k_cache_format and v_cache_format attributes.
   Those attributes hold canonical per-side specifications, for example
-  "linear;elem=fp8e4m3;bits=8;scale=token_head;st=f16;rot=hd"; the names k8v4 and nvfp4_g16 below are the
-  session.kv_cache.preset values that write them. Both formats require
+  "linear;elem=fp8e4m3;bits=8;scale=token_head;st=f16;rot=hd"; k8v4 and nvfp4_g16 below are the names of the format
+  pairs they spell. Both formats require
   attention_mode="selected_only", selected_kv_source="main", head_size in {32, 64, 128, 256}, past_key, past_value,
   key_scale, and value_scale. key_scale and value_scale then hold per-row side planes in the cache's BNSH geometry:
   
