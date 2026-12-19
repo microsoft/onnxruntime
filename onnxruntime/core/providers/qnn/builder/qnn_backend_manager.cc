@@ -1248,44 +1248,32 @@ Status QnnBackendManager::ReleaseContext() {
   return Status::OK();
 }
 
-std::unique_ptr<unsigned char[]> QnnBackendManager::GetContextBinaryBuffer(uint64_t& written_buffer_size) {
-  if (nullptr == qnn_interface_.contextGetBinarySize ||
-      nullptr == qnn_interface_.contextGetBinary) {
-    LOGS(*logger_, ERROR) << "Failed to get valid function pointer.";
-    return nullptr;
-  }
-  ORT_ENFORCE(contexts_.size() > 0, "No valid QNN context!");
-  uint64_t required_buffer_size(0);
+Status QnnBackendManager::GetContextBinaryBuffer(std::unique_ptr<unsigned char[]>& buffer,
+                                                 uint64_t& written_buffer_size) {
+  ORT_RETURN_IF(qnn_interface_.contextGetBinarySize == nullptr || qnn_interface_.contextGetBinary == nullptr,
+                "QNN backend does not provide context binary serialization functions.");
+  ORT_RETURN_IF(contexts_.empty(), "No valid QNN context to serialize.");
+
+  uint64_t required_buffer_size = 0;
   // Generate all graphs in one single context
   Qnn_ErrorHandle_t rt = qnn_interface_.contextGetBinarySize(contexts_[0], &required_buffer_size);
-  if (QNN_CONTEXT_NO_ERROR != rt) {
-    LOGS(*logger_, ERROR) << "Failed to get QNN context binary size. Error: " << QnnErrorHandleToString(rt);
-    return nullptr;
-  }
+  ORT_RETURN_IF(rt != QNN_CONTEXT_NO_ERROR,
+                "Failed to get QNN context binary size. Error: ", QnnErrorHandleToString(rt), ", Code: ", rt);
+  ORT_RETURN_IF(required_buffer_size == 0, "QNN context binary size is zero.");
 
-  std::unique_ptr<unsigned char[]> context_buffer = std::make_unique<unsigned char[]>(required_buffer_size);
-  if (nullptr == context_buffer) {
-    LOGS(*logger_, ERROR) << "Failed to allocate buffer for context cache.";
-    return nullptr;
-  }
+  auto context_buffer = std::make_unique<unsigned char[]>(required_buffer_size);
+  uint64_t bytes_written = 0;
+  rt = qnn_interface_.contextGetBinary(contexts_[0], context_buffer.get(), required_buffer_size, &bytes_written);
+  ORT_RETURN_IF(rt != QNN_CONTEXT_NO_ERROR,
+                "Failed to get QNN context binary. Error: ", QnnErrorHandleToString(rt), ", Code: ", rt);
+  ORT_RETURN_IF(bytes_written == 0, "QNN context serialization returned an empty payload.");
+  ORT_RETURN_IF(bytes_written > required_buffer_size, "QNN context written buffer size: ", bytes_written,
+                " exceeds allocated buffer size: ", required_buffer_size);
 
-  rt = qnn_interface_.contextGetBinary(contexts_[0],
-                                       reinterpret_cast<void*>(context_buffer.get()),
-                                       required_buffer_size,
-                                       &written_buffer_size);
-  if (QNN_CONTEXT_NO_ERROR != rt) {
-    LOGS(*logger_, ERROR) << "Failed to get context binary. Error: " << QnnErrorHandleToString(rt);
-    return nullptr;
-  }
-
-  if (required_buffer_size < written_buffer_size) {
-    LOGS(*logger_, ERROR) << "Context written buffer size: " << written_buffer_size
-                          << " exceeds allocated buffer size: " << required_buffer_size;
-    return nullptr;
-  }
-
+  buffer = std::move(context_buffer);
+  written_buffer_size = bytes_written;
   LOGS(*logger_, VERBOSE) << "Get context binary buffer succeed.";
-  return context_buffer;
+  return Status::OK();
 }
 
 Status QnnBackendManager::GetMaxSpillFillBufferSize(unsigned char* buffer,

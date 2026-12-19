@@ -3,9 +3,12 @@
 
 #include <filesystem>
 #include <algorithm>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <vector>
+
+#include <gsl/util>
 
 #include "core/session/onnxruntime_cxx_api.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
@@ -563,10 +566,31 @@ TEST_F(QnnHTPBackendTests, CompileApi_FromSessionOptions_OutputModelBuffer) {
   allocator.Free(output_model_buffer);
 }
 
-// Test using the CompileModel() API with settings:
-//   - input model from buffer
-//   - save output model to buffer
-//   - test enabling AND disabling embed mode for context binary in EPContext node attributes
+static void CompareCompiledContextOutput(const std::string& model_data, Ort::Session& compiled_session) {
+  Ort::Session reference_session(*ort_env, model_data.data(), model_data.size(), Ort::SessionOptions{});
+  Ort::AllocatorWithDefaultOptions allocator;
+  const auto input_name = reference_session.GetInputNameAllocated(0, allocator);
+  const auto output_name = reference_session.GetOutputNameAllocated(0, allocator);
+  const char* input_names[] = {input_name.get()};
+  const char* output_names[] = {output_name.get()};
+  const int64_t input_shape[] = {3, 4};
+  std::vector<float> input_data(12, 1.0f);
+  const auto input = Ort::Value::CreateTensor(Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault),
+                                              input_data.data(), input_data.size(), input_shape, std::size(input_shape));
+
+  const auto expected = reference_session.Run(Ort::RunOptions{}, input_names, &input, 1, output_names, 1);
+  const auto actual = compiled_session.Run(Ort::RunOptions{}, input_names, &input, 1, output_names, 1);
+  const auto expected_info = expected[0].GetTensorTypeAndShapeInfo();
+  ASSERT_EQ(actual[0].GetTensorTypeAndShapeInfo().GetShape(), expected_info.GetShape());
+  const auto* expected_data = expected[0].GetTensorData<float>();
+  const auto* actual_data = actual[0].GetTensorData<float>();
+  const size_t element_count = expected_info.GetElementCount();
+  for (size_t i = 0; i < element_count; ++i) {
+    EXPECT_NEAR(actual_data[i], expected_data[i], 1e-5f) << "Output element " << i;
+  }
+}
+
+// Compile an in-memory model to an in-memory model with embedded or callback-backed context data.
 TEST_F(QnnHTPBackendTests, CompileApi_FromSessionOptions_InputAndOutputModelsInBuffers) {
   // Create a test model and serialize it to a buffer.
   TestModel test_model;
@@ -638,6 +662,8 @@ TEST_F(QnnHTPBackendTests, CompileApi_FromSessionOptions_InputAndOutputModelsInB
 
     // Compile the model.
     Ort::Status status = Ort::CompileModel(*ort_env, compile_options);
+    std::unique_ptr<void, Ort::detail::AllocatedFree> output_guard{output_model_buffer,
+                                                                   Ort::detail::AllocatedFree{allocator}};
     ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
 
     // Make sure the compiled model was saved to the buffer.
@@ -726,16 +752,97 @@ TEST_F(QnnHTPBackendTests, CompileApi_FromSessionOptions_InputAndOutputModelsInB
 
     callback_state.fail_read = false;
     callback_state.read_called = false;
-    // Should be able to create a session with the compiled model and the original session options.
-    EXPECT_NO_THROW((Ort::Session(*ort_env, output_model_buffer, output_model_buffer_size, session_options)));
+    Ort::Session session(*ort_env, output_model_buffer, output_model_buffer_size, session_options);
+    CompareCompiledContextOutput(model_data, session);
 
     EXPECT_TRUE(callback_state.read_called);
     EXPECT_EQ(callback_state.read_count, 5u);
     EXPECT_EQ(callback_state.allocation_count, 1u);
     EXPECT_EQ(callback_state.read_name, callback_state.write_name);
     EXPECT_FALSE(std::filesystem::exists(target_dir + bin_file_name));
-    allocator.Free(output_model_buffer);
+    session_options.ClearEpContextDataReadFunc();
   }
+}
+
+TEST_F(QnnHTPBackendTests, CompileApi_InputAndOutputModelsInBuffers_FileBackedContext) {
+  TestModel test_model;
+  CreateTestModel(BuildGraphWithQAndNonQ(false), 21, logging::Severity::kERROR, test_model);
+  const std::string model_data = test_model.Serialize();
+
+  Ort::SessionOptions session_options;
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+  session_options.AppendExecutionProvider("QNN", provider_options);
+
+  const std::string target_dir = "./testdata/";
+  const std::string model_name = "test_model_file_backed.onnx";
+  const std::string bin_path = target_dir + "test_model_file_backed_qnn.bin";
+  std::filesystem::remove(bin_path);
+  const auto cleanup = gsl::finally([&]() { std::remove(bin_path.c_str()); });
+
+  Ort::AllocatorWithDefaultOptions allocator;
+  void* output_model_buffer = nullptr;
+  size_t output_model_buffer_size = 0;
+  Ort::ModelCompilationOptions compile_options(*ort_env, session_options);
+  compile_options.SetInputModelFromBuffer(model_data.data(), model_data.size());
+  compile_options.SetOutputModelBuffer(allocator, &output_model_buffer, &output_model_buffer_size);
+  compile_options.SetEpContextBinaryInformation(ToWideString(target_dir).c_str(), ToWideString(model_name).c_str());
+  compile_options.SetEpContextEmbedMode(false);
+  compile_options.SetGraphOptimizationLevel(ORT_ENABLE_BASIC);
+
+  Ort::Status status = Ort::CompileModel(*ort_env, compile_options);
+  std::unique_ptr<void, Ort::detail::AllocatedFree> output_guard{output_model_buffer,
+                                                                 Ort::detail::AllocatedFree{allocator}};
+  ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+  ASSERT_NE(output_model_buffer, nullptr);
+  ASSERT_GT(output_model_buffer_size, 0u);
+  ASSERT_TRUE(std::filesystem::exists(bin_path));
+  CheckEpContextNodeCounts(output_model_buffer, output_model_buffer_size, 2, 2);
+
+  const std::string ctx_model = target_dir + model_name;
+  session_options.AddConfigEntry(kOrtSessionOptionEpContextFilePath, ctx_model.c_str());
+  Ort::Session session(*ort_env, output_model_buffer, output_model_buffer_size, session_options);
+  CompareCompiledContextOutput(model_data, session);
+}
+
+TEST_F(QnnHTPBackendTests, CompileApi_EpContextSerializationFailureDoesNotCallWriter) {
+  TestModel test_model;
+  CreateTestModel(BuildGraphWithQAndNonQ(false), 21, logging::Severity::kERROR, test_model);
+  const std::string model_data = test_model.Serialize();
+
+  Ort::SessionOptions session_options;
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+  provider_options["enable_htp_spill_fill_buffer"] = "0";
+  // Saver records context serialization calls but returns a dummy error instead of a binary.
+#ifdef _WIN32
+  provider_options["qnn_saver_path"] = "QnnSaver.dll";
+#else
+  provider_options["qnn_saver_path"] = "libQnnSaver.so";
+#endif
+  session_options.AppendExecutionProvider("QNN", provider_options);
+
+  Ort::AllocatorWithDefaultOptions allocator;
+  void* output_model_buffer = nullptr;
+  size_t output_model_buffer_size = 0;
+  QnnEpContextCallbackState callback_state;
+  Ort::ModelCompilationOptions compile_options(*ort_env, session_options);
+  compile_options.SetInputModelFromBuffer(model_data.data(), model_data.size());
+  compile_options.SetOutputModelBuffer(allocator, &output_model_buffer, &output_model_buffer_size);
+  compile_options.SetEpContextEmbedMode(false);
+  compile_options.SetGraphOptimizationLevel(ORT_ENABLE_BASIC);
+  compile_options.SetEpContextDataWriteFunc(StoreQnnEpContextData, &callback_state);
+
+  Ort::Status status = Ort::CompileModel(*ort_env, compile_options);
+  std::unique_ptr<void, Ort::detail::AllocatedFree> output_guard{output_model_buffer,
+                                                                 Ort::detail::AllocatedFree{allocator}};
+  EXPECT_EQ(status.GetErrorCode(), ORT_FAIL);
+  EXPECT_THAT(status.GetErrorMessage(), testing::HasSubstr("Failed to get QNN context binary size."));
+  EXPECT_EQ(callback_state.write_count, 0u);
+  EXPECT_EQ(output_model_buffer, nullptr);
+  EXPECT_EQ(output_model_buffer_size, 0u);
 }
 
 TEST_F(QnnHTPBackendTests, CompileApi_EpContextWriteCallbackErrorDoesNotFallbackToDisk) {
