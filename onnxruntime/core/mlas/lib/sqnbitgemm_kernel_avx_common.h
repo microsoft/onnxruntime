@@ -86,7 +86,10 @@ QNBitGemmPackQuantBDataSize(
         constexpr size_t BlkSumAlignment = MlasQNBitQuantBBlkSumAlignment();
         BlkSumSize += SafeInt<size_t>(BlkSumAlignment) - 1;
 
-        return static_cast<size_t>(PackedQuantBDataSize + ScaleSize + BlkSumSize);
+        // Trailing 1-byte symmetric flag for 4-bit CompInt8 (see PackedQuantBDataStruct).
+        const SafeInt<size_t> MetaSize = (BlkBitWidth == 4) ? sizeof(uint8_t) : 0;
+
+        return static_cast<size_t>(PackedQuantBDataSize + ScaleSize + BlkSumSize + MetaSize);
     } else {
         return static_cast<size_t>(BlockCount * BlkDataSize);
     }
@@ -563,12 +566,21 @@ PackQuantBDataAndBlkSum(
 )
 {
     if (QuantBDataBegin) {
+        if (PackedQuantB.PackedQuantBSymmetricFlag != nullptr) {
+            *PackedQuantB.PackedQuantBSymmetricFlag = 0;
+        }
         PackQuantB(QuantBDataBegin, PackedQuantB.PackedQuantBData, ThreadPool, N, BlockCountK, BlkLen, SubBlkLen);
     }
 
     if ((QuantBScaleBegin && !HasZeroPoint) || QuantBZPBegin) {
+        if (PackedQuantB.PackedQuantBSymmetricFlag != nullptr) {
+            *PackedQuantB.PackedQuantBSymmetricFlag = (QuantBZPBegin == nullptr && !HasZeroPoint) ? 1 : 0;
+        }
         ComputePackBlkSum(BlkLen, SubBlkLen, N, QuantBScaleBegin, PackedQuantB.PackedQuantBScale, QuantBZPBegin, PackedQuantB.QuantBBlkSum, ThreadPool, BlockCountK);
     } else if (QuantBScaleBegin) {
+        if (PackedQuantB.PackedQuantBSymmetricFlag != nullptr && HasZeroPoint) {
+            *PackedQuantB.PackedQuantBSymmetricFlag = 0;
+        }
         std::copy(QuantBScaleBegin, QuantBScaleBegin + N * BlockCountK, PackedQuantB.PackedQuantBScale);
     }
 }

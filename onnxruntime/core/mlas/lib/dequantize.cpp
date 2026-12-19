@@ -184,6 +184,67 @@ MlasDequantizeLinearU8Kernel(
     MlasDequantizeLinearRefImpl(Input, Output, N, Scale, ZeroPoint);
 }
 
+void
+MLASCALL
+MlasDequantizeLinearS16Kernel(
+    const int16_t* Input,
+    float* Output,
+    size_t N,
+    float Scale,
+    int16_t ZeroPoint
+    )
+{
+    const __m128 ScaleVector = MlasBroadcastFloat32x4(Scale);
+    const __m128i ZeroPointS32Vector = _mm_set1_epi32(static_cast<int32_t>(ZeroPoint));
+    const __m128i Zeros = _mm_setzero_si128();
+
+    while (N >= 8) {
+        __m128i VectorS16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(Input));
+        __m128i SignMask = _mm_cmpgt_epi16(Zeros, VectorS16);
+        __m128i VectorS32_0 = _mm_sub_epi32(_mm_unpacklo_epi16(VectorS16, SignMask), ZeroPointS32Vector);
+        __m128i VectorS32_1 = _mm_sub_epi32(_mm_unpackhi_epi16(VectorS16, SignMask), ZeroPointS32Vector);
+
+        _mm_storeu_ps(Output + 0, _mm_mul_ps(_mm_cvtepi32_ps(VectorS32_0), ScaleVector));
+        _mm_storeu_ps(Output + 4, _mm_mul_ps(_mm_cvtepi32_ps(VectorS32_1), ScaleVector));
+
+        Input += 8;
+        Output += 8;
+        N -= 8;
+    }
+
+    MlasDequantizeLinearRefImpl(Input, Output, N, Scale, ZeroPoint);
+}
+
+void
+MLASCALL
+MlasDequantizeLinearU16Kernel(
+    const uint16_t* Input,
+    float* Output,
+    size_t N,
+    float Scale,
+    uint16_t ZeroPoint
+    )
+{
+    const __m128 ScaleVector = MlasBroadcastFloat32x4(Scale);
+    const __m128i ZeroPointS32Vector = _mm_set1_epi32(static_cast<int32_t>(ZeroPoint));
+    const __m128i Zeros = _mm_setzero_si128();
+
+    while (N >= 8) {
+        __m128i VectorU16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(Input));
+        __m128i VectorS32_0 = _mm_sub_epi32(_mm_unpacklo_epi16(VectorU16, Zeros), ZeroPointS32Vector);
+        __m128i VectorS32_1 = _mm_sub_epi32(_mm_unpackhi_epi16(VectorU16, Zeros), ZeroPointS32Vector);
+
+        _mm_storeu_ps(Output + 0, _mm_mul_ps(_mm_cvtepi32_ps(VectorS32_0), ScaleVector));
+        _mm_storeu_ps(Output + 4, _mm_mul_ps(_mm_cvtepi32_ps(VectorS32_1), ScaleVector));
+
+        Input += 8;
+        Output += 8;
+        N -= 8;
+    }
+
+    MlasDequantizeLinearRefImpl(Input, Output, N, Scale, ZeroPoint);
+}
+
 template<>
 void
 MLASCALL
@@ -218,6 +279,44 @@ MlasDequantizeLinear<uint8_t>(
     GetMlasPlatform().DequantizeLinearU8Kernel(
 #else
     MlasDequantizeLinearU8Kernel(
+#endif
+        Input, Output, N, Scale, ZeroPoint);
+}
+
+template<>
+void
+MLASCALL
+MlasDequantizeLinear<int16_t>(
+    const int16_t* Input,
+    float* Output,
+    size_t N,
+    float Scale,
+    int16_t ZeroPoint
+    )
+{
+#if defined(MLAS_TARGET_AMD64)
+    GetMlasPlatform().DequantizeLinearS16Kernel(
+#else
+    MlasDequantizeLinearS16Kernel(
+#endif
+        Input, Output, N, Scale, ZeroPoint);
+}
+
+template<>
+void
+MLASCALL
+MlasDequantizeLinear<uint16_t>(
+    const uint16_t* Input,
+    float* Output,
+    size_t N,
+    float Scale,
+    uint16_t ZeroPoint
+    )
+{
+#if defined(MLAS_TARGET_AMD64)
+    GetMlasPlatform().DequantizeLinearU16Kernel(
+#else
+    MlasDequantizeLinearU16Kernel(
 #endif
         Input, Output, N, Scale, ZeroPoint);
 }
@@ -353,6 +452,34 @@ MlasDequantizeLinear<uint8_t>(
 {
     MlasDequantizeLinearU8Kernel(Input, Output, N, Scale, ZeroPoint);
 }
+
+template<>
+void
+MLASCALL
+MlasDequantizeLinear<int16_t>(
+    const int16_t* Input,
+    float* Output,
+    size_t N,
+    float Scale,
+    int16_t ZeroPoint
+    )
+{
+    MlasDequantizeLinearRefImpl(Input, Output, N, Scale, ZeroPoint);
+}
+
+template<>
+void
+MLASCALL
+MlasDequantizeLinear<uint16_t>(
+    const uint16_t* Input,
+    float* Output,
+    size_t N,
+    float Scale,
+    uint16_t ZeroPoint
+    )
+{
+    MlasDequantizeLinearRefImpl(Input, Output, N, Scale, ZeroPoint);
+}
 #else
 // Implementation that uses the scalar reference implementation.
 
@@ -392,4 +519,110 @@ MlasDequantizeLinear<uint8_t>(
     uint8_t ZeroPoint
     );
 
+template
+void
+MLASCALL
+MlasDequantizeLinear<int16_t>(
+    const int16_t* Input,
+    float* Output,
+    size_t N,
+    float Scale,
+    int16_t ZeroPoint
+    );
+
+template
+void
+MLASCALL
+MlasDequantizeLinear<uint16_t>(
+    const uint16_t* Input,
+    float* Output,
+    size_t N,
+    float Scale,
+    uint16_t ZeroPoint
+    );
+
 #endif
+
+void
+MLASCALL
+MlasDequantizeLinearS4Kernel(
+    const uint8_t* Input,
+    float* Output,
+    size_t N,
+    float Scale,
+    int8_t ZeroPoint
+    )
+{
+    const int32_t zp = static_cast<int32_t>(ZeroPoint);
+    size_t pairs = N >> 1;
+    for (size_t i = 0; i < pairs; ++i) {
+        const uint8_t byte = Input[i];
+        const int32_t lo = static_cast<int32_t>(static_cast<int8_t>(byte << 4) >> 4);
+        const int32_t hi = static_cast<int32_t>(static_cast<int8_t>(byte) >> 4);
+        Output[2 * i] = static_cast<float>(lo - zp) * Scale;
+        Output[2 * i + 1] = static_cast<float>(hi - zp) * Scale;
+    }
+    if (N & 1) {
+        const int32_t lo = static_cast<int32_t>(static_cast<int8_t>(Input[pairs] << 4) >> 4);
+        Output[N - 1] = static_cast<float>(lo - zp) * Scale;
+    }
+}
+
+void
+MLASCALL
+MlasDequantizeLinearU4Kernel(
+    const uint8_t* Input,
+    float* Output,
+    size_t N,
+    float Scale,
+    uint8_t ZeroPoint
+    )
+{
+    const int32_t zp = static_cast<int32_t>(ZeroPoint);
+    size_t pairs = N >> 1;
+    for (size_t i = 0; i < pairs; ++i) {
+        const uint8_t byte = Input[i];
+        const int32_t lo = static_cast<int32_t>(byte & 0x0Fu);
+        const int32_t hi = static_cast<int32_t>(byte >> 4);
+        Output[2 * i] = static_cast<float>(lo - zp) * Scale;
+        Output[2 * i + 1] = static_cast<float>(hi - zp) * Scale;
+    }
+    if (N & 1) {
+        const int32_t lo = static_cast<int32_t>(Input[pairs] & 0x0Fu);
+        Output[N - 1] = static_cast<float>(lo - zp) * Scale;
+    }
+}
+
+void
+MLASCALL
+MlasDequantizeLinearS4(
+    const uint8_t* Input,
+    float* Output,
+    size_t N,
+    float Scale,
+    int8_t ZeroPoint
+    )
+{
+#if defined(MLAS_TARGET_AMD64)
+    GetMlasPlatform().DequantizeLinearS4Kernel(Input, Output, N, Scale, ZeroPoint);
+#else
+    MlasDequantizeLinearS4Kernel(Input, Output, N, Scale, ZeroPoint);
+#endif
+}
+
+void
+MLASCALL
+MlasDequantizeLinearU4(
+    const uint8_t* Input,
+    float* Output,
+    size_t N,
+    float Scale,
+    uint8_t ZeroPoint
+    )
+{
+#if defined(MLAS_TARGET_AMD64)
+    GetMlasPlatform().DequantizeLinearU4Kernel(Input, Output, N, Scale, ZeroPoint);
+#else
+    MlasDequantizeLinearU4Kernel(Input, Output, N, Scale, ZeroPoint);
+#endif
+}

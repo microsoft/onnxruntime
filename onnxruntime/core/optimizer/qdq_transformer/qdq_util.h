@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <filesystem>
@@ -38,6 +39,37 @@ constexpr bool IsValidCpuLargeMatMulNBitsBlockSize(int64_t block_size, int64_t b
   return block_size > kMatMulNBitsMaxBlockSize &&
          (block_size & (block_size - 1)) == 0 &&
          (bits == 4 || bits == 8);
+}
+
+// Compute the effective block_size for per-tensor/per-channel DQ nodes that lack a block_size attribute.
+// session_block_size: 0 = default (32), positive = explicit, -1 = min-padding heuristic.
+inline int64_t ComputeMatMulNBitsEffectiveBlockSize(int64_t session_block_size, int64_t K) {
+  if (session_block_size > 0) {
+    return session_block_size;
+  }
+
+  if (session_block_size == -1) {
+    // Heuristic: largest supported power-of-two that minimizes padding.
+    // We want ceil(K / B) * B - K to be minimized (least wasted padding).
+    int64_t best_bs = kMatMulNBitsMinBlockSize;
+    int64_t best_padding = (((K + (kMatMulNBitsMinBlockSize - 1)) /
+                             kMatMulNBitsMinBlockSize) *
+                            kMatMulNBitsMinBlockSize) -
+                           K;
+    for (int64_t bs = kMatMulNBitsMinBlockSize * 2;
+         bs <= std::min(K, kMatMulNBitsMaxBlockSize);
+         bs *= 2) {
+      int64_t padding = (((K + bs - 1) / bs) * bs) - K;
+      if (padding <= best_padding) {
+        best_padding = padding;
+        best_bs = bs;
+      }
+    }
+    return best_bs;
+  }
+
+  // Default (session_block_size == 0): use 32.
+  return 32;
 }
 
 enum InputIndex : int {
