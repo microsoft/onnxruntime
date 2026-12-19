@@ -49,6 +49,12 @@ void AttachNodeInput(Graph& g, std::string_view op_type, size_t idx, const std::
 // per-tensor scale becomes a 1.0 initializer; other static scales need calibrated inputs and are rejected.
 Status SetKvCacheFormat(Graph& graph, std::string_view pair_spec);
 
+// Gives every PagedAttention and SparsePagedAttention node of a model built above host-tier caches, as an exporter
+// would for host-tiered KV streaming: a "<cache>_host" graph input for each cache input, and for each dynamic side
+// plane graph input (PagedAttention only), typed like its device tensor with "num_host_blocks" leading blocks.
+// Call it after SetKvCacheFormat.
+Status AddKvCacheHostTier(Graph& graph);
+
 }  // namespace test
 }  // namespace onnxruntime
 

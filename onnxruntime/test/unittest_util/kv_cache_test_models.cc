@@ -339,6 +339,53 @@ Status SetKvCacheFormat(Graph& graph, std::string_view pair_spec) {
   return graph.Resolve();
 }
 
+Status AddKvCacheHostTier(Graph& graph) {
+  // Host-tier slots of the contrib op schemas (bert_defs.cc): {device input, host input}.
+  struct HostSlot {
+    int device_idx;
+    int host_idx;
+  };
+  const std::vector<HostSlot> paged_slots = {{3, 24}, {4, 25}, {14, 26}, {15, 27}};
+  const std::vector<HostSlot> sparse_paged_slots = {{3, 22}, {4, 23}};
+  std::vector<const NodeArg*> graph_inputs(graph.GetInputs().begin(), graph.GetInputs().end());
+  NodeArg& empty = graph.GetOrCreateNodeArg("", nullptr);
+  for (Node& node : graph.Nodes()) {
+    if (node.Domain() != kMSDomain) continue;
+    const std::vector<HostSlot>* slots = nullptr;
+    if (node.OpType() == "PagedAttention") {
+      slots = &paged_slots;
+    } else if (node.OpType() == "SparsePagedAttention") {
+      slots = &sparse_paged_slots;
+    } else {
+      continue;
+    }
+    for (const HostSlot& slot : *slots) {
+      auto& inputs = node.MutableInputDefs();
+      const size_t device_idx = static_cast<size_t>(slot.device_idx);
+      if (device_idx >= inputs.size() || !inputs[device_idx]->Exists()) continue;
+      const NodeArg& device_arg = *inputs[device_idx];
+      // A static scale (an initializer) is shared by both tiers, so only graph-input side planes get a host tier.
+      if (graph.IsInitializedTensor(device_arg.Name())) continue;
+      ONNX_NAMESPACE::TypeProto host_tp = *device_arg.TypeAsProto();
+      auto* host_shape = host_tp.mutable_tensor_type()->mutable_shape();
+      ORT_RETURN_IF(host_shape->dim_size() < 1, "input '", device_arg.Name(), "' needs a shape");
+      host_shape->mutable_dim(0)->Clear();
+      host_shape->mutable_dim(0)->set_dim_param("num_host_blocks");
+      NodeArg& host_arg = graph.GetOrCreateNodeArg(device_arg.Name() + "_host", &host_tp);
+      auto& counts = node.MutableInputArgsCount();
+      while (inputs.size() <= static_cast<size_t>(slot.host_idx)) {
+        inputs.push_back(&empty);
+        counts.push_back(1);
+      }
+      inputs[slot.host_idx] = &host_arg;
+      graph_inputs.push_back(&host_arg);
+    }
+  }
+  graph.SetInputs(graph_inputs);
+  graph.SetGraphResolveNeeded();
+  return graph.Resolve();
+}
+
 }  // namespace test
 }  // namespace onnxruntime
 

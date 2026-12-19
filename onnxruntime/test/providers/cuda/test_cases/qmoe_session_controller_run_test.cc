@@ -526,12 +526,12 @@ TEST(KvBlockStoreConfigTest, ParsesBothSettings) {
   std::string err;
   ASSERT_TRUE(ParseKvBlockStoreConfig(KvConfigGetter({{kKvStreamHostPinnedBytesKey, "18446744073709551615"},
                                                       {kKvStreamHotCacheTokensKey, "2147483647"}}),
-                                      cfg, err, /*env_hot_cache_tokens=*/""))
+                                      cfg, err, /*env_log=*/false, /*env_hot_cache_tokens=*/""))
       << err;
   EXPECT_EQ(cfg.host_pinned_bytes, UINT64_MAX);
   EXPECT_EQ(cfg.hot_cache_tokens, 2147483647);
 
-  ASSERT_TRUE(ParseKvBlockStoreConfig(KvConfigGetter({}), cfg, err, ""));
+  ASSERT_TRUE(ParseKvBlockStoreConfig(KvConfigGetter({}), cfg, err, false, ""));
   EXPECT_EQ(cfg.host_pinned_bytes, 0u);
   EXPECT_EQ(cfg.hot_cache_tokens, 0);
 }
@@ -541,10 +541,10 @@ TEST(KvBlockStoreConfigTest, RejectsMalformedAndOverflowingIntegers) {
     SCOPED_TRACE(bad);
     KvBlockStoreConfig cfg;
     std::string err;
-    EXPECT_FALSE(ParseKvBlockStoreConfig(KvConfigGetter({{kKvStreamHostPinnedBytesKey, bad}}), cfg, err, ""));
+    EXPECT_FALSE(ParseKvBlockStoreConfig(KvConfigGetter({{kKvStreamHostPinnedBytesKey, bad}}), cfg, err, false, ""));
     EXPECT_NE(err.find(kKvStreamHostPinnedBytesKey), std::string::npos) << err;
     err.clear();
-    EXPECT_FALSE(ParseKvBlockStoreConfig(KvConfigGetter({{kKvStreamHotCacheTokensKey, bad}}), cfg, err, ""));
+    EXPECT_FALSE(ParseKvBlockStoreConfig(KvConfigGetter({{kKvStreamHotCacheTokensKey, bad}}), cfg, err, false, ""));
     EXPECT_NE(err.find(kKvStreamHotCacheTokensKey), std::string::npos) << err;
   }
 }
@@ -552,22 +552,22 @@ TEST(KvBlockStoreConfigTest, RejectsMalformedAndOverflowingIntegers) {
 TEST(KvBlockStoreConfigTest, HotCacheTokensMustFitInInt) {
   KvBlockStoreConfig cfg;
   std::string err;
-  EXPECT_FALSE(ParseKvBlockStoreConfig(KvConfigGetter({{kKvStreamHotCacheTokensKey, "2147483648"}}), cfg, err, ""));
+  EXPECT_FALSE(ParseKvBlockStoreConfig(KvConfigGetter({{kKvStreamHotCacheTokensKey, "2147483648"}}), cfg, err, false, ""));
   EXPECT_NE(err.find("out of range"), std::string::npos) << err;
   err.clear();
-  EXPECT_FALSE(ParseKvBlockStoreConfig(KvConfigGetter({}), cfg, err, "2147483648"));
+  EXPECT_FALSE(ParseKvBlockStoreConfig(KvConfigGetter({}), cfg, err, false, "2147483648"));
   EXPECT_NE(err.find(kKvStreamHotCacheTokensEnv), std::string::npos) << err;
 }
 
 TEST(KvBlockStoreConfigTest, SessionConfigTakesPrecedenceOverEnvironment) {
   KvBlockStoreConfig cfg;
   std::string err;
-  ASSERT_TRUE(ParseKvBlockStoreConfig(KvConfigGetter({{kKvStreamHotCacheTokensKey, "64"}}), cfg, err, "128")) << err;
+  ASSERT_TRUE(ParseKvBlockStoreConfig(KvConfigGetter({{kKvStreamHotCacheTokensKey, "64"}}), cfg, err, false, "128")) << err;
   EXPECT_EQ(cfg.hot_cache_tokens, 64);
   // A valid session value wins even when the environment value is malformed.
-  ASSERT_TRUE(ParseKvBlockStoreConfig(KvConfigGetter({{kKvStreamHotCacheTokensKey, "32"}}), cfg, err, "bad")) << err;
+  ASSERT_TRUE(ParseKvBlockStoreConfig(KvConfigGetter({{kKvStreamHotCacheTokensKey, "32"}}), cfg, err, false, "bad")) << err;
   EXPECT_EQ(cfg.hot_cache_tokens, 32);
-  ASSERT_TRUE(ParseKvBlockStoreConfig(KvConfigGetter({}), cfg, err, "128")) << err;
+  ASSERT_TRUE(ParseKvBlockStoreConfig(KvConfigGetter({}), cfg, err, false, "128")) << err;
   EXPECT_EQ(cfg.hot_cache_tokens, 128);
 }
 
@@ -576,7 +576,7 @@ TEST(KvBlockStoreTest, ForwardsPinnedBytesOnceInEitherOrder) {
   {
     auto qmoe = std::make_shared<QMoESessionController>(/*device_id=*/0);
     KvBlockStore store(/*device_id=*/0, qmoe);
-    store.Configure(KvBlockStoreConfig{/*hot_cache_tokens=*/16, /*host_pinned_bytes=*/1024});
+    store.Configure(MakeKvBlockStoreConfig(16, 1024));
     store.ConfigureHostPinnedBytes(2048);
     EXPECT_TRUE(store.IsConfigured());
     EXPECT_EQ(store.Config().hot_cache_tokens, 16);
@@ -589,8 +589,8 @@ TEST(KvBlockStoreTest, ForwardsPinnedBytesOnceInEitherOrder) {
     store.ConfigureHostPinnedBytes(2048);
     EXPECT_FALSE(store.IsConfigured());
     EXPECT_EQ(qmoe->StreamedHostKvBytes(), 2048u);
-    store.Configure(KvBlockStoreConfig{/*hot_cache_tokens=*/16, /*host_pinned_bytes=*/1024});
-    store.Configure(KvBlockStoreConfig{/*hot_cache_tokens=*/32, /*host_pinned_bytes=*/4096});
+    store.Configure(MakeKvBlockStoreConfig(16, 1024));
+    store.Configure(MakeKvBlockStoreConfig(32, 4096));
     EXPECT_TRUE(store.IsConfigured());
     EXPECT_EQ(store.Config().hot_cache_tokens, 16);
     EXPECT_EQ(store.Config().host_pinned_bytes, 2048u);
