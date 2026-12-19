@@ -22,7 +22,7 @@ namespace onnxruntime {
 namespace cuda {
 
 // CUDA EP session configuration keys for DSA host KV streaming. They are EP tuning settings, not public session
-// options; graph-level KV settings live under session.kv_cache.* in onnxruntime_session_options_config_keys.h.
+// options; the KV cache format itself is part of the model (the k_cache_format / v_cache_format node attributes).
 inline constexpr const char* kKvStreamHostPinnedBytesKey = "ep.cuda.dsa_streamed_host_kv_bytes";
 inline constexpr const char* kKvStreamHotCacheTokensKey = "ep.cuda.dsa_kv_hot_cache_tokens";
 inline constexpr const char* kKvStreamHotCacheTokensEnv = "ORT_DSA_KV_HOT_CACHE_TOKENS";

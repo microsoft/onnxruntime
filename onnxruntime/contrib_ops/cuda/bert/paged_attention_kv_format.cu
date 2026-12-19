@@ -597,8 +597,8 @@ Status ResolveKvSideRuntime(const KvFormat& fmt,
     return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED, "PagedAttention (CUDA): KV cache format '",
                            KvFormatToString(effective), "' is not implemented: ", info.reason);
   }
-  // A node can carry format attributes that never went through the transformer's capability check, so the kernels'
-  // group and rotation geometry is enforced here too (e.g. int8_g64 at head_dim 32 would encode nothing).
+  // Format attributes come from the model as written, so the kernels' group and rotation geometry is enforced here
+  // (e.g. int8_g64 at head_dim 32 would encode nothing).
   {
     std::string geometry_reason;
     if (!CheckKvSideCodecGeometry(info, head_size, geometry_reason)) {

@@ -52,21 +52,6 @@ TEST(CApiTest, session_options_get_execution_mode) {
   ASSERT_EQ(options.GetExecutionMode(), ORT_SEQUENTIAL);
 }
 
-#if defined(ORT_MINIMAL_BUILD) && !defined(ORT_EXTENDED_MINIMAL_BUILD) && !defined(USE_CUDA) && !defined(USE_WEBGPU)
-TEST(CApiTest, minimal_session_options_reject_kv_cache_config) {
-  Ort::SessionOptions options;
-  const OrtApi& api = Ort::GetApi();
-  Ort::Status status{api.AddSessionConfigEntry(options, kOrtSessionOptionsKvCachePreset, "k8v4")};
-  ASSERT_EQ(status.GetErrorCode(), ORT_NOT_IMPLEMENTED);
-  ASSERT_EQ(status.GetErrorMessage(), kOrtSessionOptionsKvCachePreset);
-  ASSERT_FALSE(options.HasConfigEntry(kOrtSessionOptionsKvCachePreset));
-  options.AddConfigEntry(kOrtSessionOptionsKvCachePreset, "");
-  options.AddConfigEntry("session.kv_cache_other", "1");
-  Ort::Status invalid{api.AddSessionConfigEntry(options, nullptr, "k8v4")};
-  EXPECT_EQ(invalid.GetErrorCode(), ORT_INVALID_ARGUMENT);
-}
-#endif
-
 #if !defined(ORT_MINIMAL_BUILD) && !defined(ORT_EXTENDED_MINIMAL_BUILD) && !defined(ORT_NO_EXCEPTIONS)
 
 TEST(CApiTest, session_options_oversized_affinity_string) {

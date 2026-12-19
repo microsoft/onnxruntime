@@ -965,33 +965,6 @@ static const char* const kOrtSessionOptionEpEnableWeightlessEpContextNodes = "ep
 // changes the layout the session expects at its inputs and outputs rather than optimizing the graph.
 static const char* const kOrtSessionOptionsGqaValueLayout = "session.gqa_value_layout";
 
-// KV cache runtime format session options.
-//
-// Format strings. Shorthand dtype words mean the same thing everywhere (preset, per-layer):
-//   "auto", "fp16", "bf16", "int8" (per_token_head fp32), "fp8" / "fp8_e4m3" (per_tensor fp32),
-//   "int4" (per_token_head fp32), "nvfp4" (unrotated PER_GROUP(16, fp8e4m3)),
-//   or a canonical spec "<encoding>[;key=value]*", e.g. "linear;elem=int8;scale=channel" for per-channel int8.
-// Named presets (never collide with shorthand words): "int8_g64", "fp8_token_head", "nvfp4_g16", "k8v4",
-//   "fp8_tensor". Unsupported combinations fail session creation
-//   with NOT_IMPLEMENTED (strict) or leave the node unchanged with a warning (strict=0).
-//
-// The preset and layer_format options rewrite the graph when an ONNX model is loaded.
-// They are rejected for ORT format models, which skip that rewrite; save the ORT format model with the options set
-// instead, and load it without them.
-//
-// Global K/V pair: a preset, a symmetric shorthand/spec, or "k=<spec>|v=<spec>" for different K and V formats. The
-// pair names each side exactly once; use "auto" to keep a side unchanged.
-// In basic CPU-only minimal builds, AddSessionConfigEntry rejects nonempty session.kv_cache.* settings.
-static const char* const kOrtSessionOptionsKvCachePreset = "session.kv_cache.preset";
-// Per-layer override: one entry per key-cache graph input, "session.kv_cache.layer_format.<key_input_name>" = a pair
-// spec as for session.kv_cache.preset. The override replaces the whole global pair for that layer, so a one-format
-// spec applies to both sides. An entry that names no key-cache input of the model is logged and ignored, because the
-// sessions of a partitioned model may share one set of options.
-static const char* const kOrtSessionOptionsKvCacheLayerFormatPrefix = "session.kv_cache.layer_format.";
-// "1" (default): fail session creation on unsupported format pairs or incompatible consumers of a shared cache;
-// "0": warn and leave affected nodes (including attention inside subgraphs) unchanged.
-static const char* const kOrtSessionOptionsKvCacheStrict = "session.kv_cache.strict";
-
 // Enable weightless mode for all initializers (internal and external).
 //
 // When enabled, ONNX Runtime requests that the execution provider operate without embedding or copying

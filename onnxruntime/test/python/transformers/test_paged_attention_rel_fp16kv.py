@@ -7,6 +7,7 @@ import math
 import os
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from typing import NamedTuple
 
 import numpy
 import torch
@@ -29,6 +30,65 @@ if _cuda_plugin_path and os.path.isfile(_cuda_plugin_path):
             raise
 
 
+class _KvSide(NamedTuple):
+    """One side of a KV cache format, as an exporter writes it on PagedAttention for head_size 128."""
+
+    spec: str  # k_cache_format / v_cache_format
+    cache_type: int
+    cache_width: int
+    side_type: int | None  # element type of the "<cache>_side" plane, None without one
+    side_width: int
+    dtype: str  # k_cache_dtype / v_cache_dtype
+    quant: str  # k_quant_type / v_quant_type
+    group_size: int = 0  # k_quant_group_size / v_quant_group_size for PER_GROUP
+
+
+_NATIVE_BF16 = _KvSide("native;elem=bf16", TensorProto.BFLOAT16, 128, None, 0, "bfloat16", "NONE")
+_NATIVE_FP16 = _KvSide("native;elem=fp16", TensorProto.FLOAT16, 128, None, 0, "float16", "NONE")
+_INT8_G64 = _KvSide(
+    "linear;elem=int8;bits=8;scale=g64;st=f16", TensorProto.INT8, 128, TensorProto.FLOAT16, 2, "int8", "PER_GROUP", 64
+)
+_INT8_G64_ROTATED = _INT8_G64._replace(spec=_INT8_G64.spec + ";rot=hd")
+_FP8_TOKEN_HEAD = _KvSide(
+    "linear;elem=fp8e4m3;bits=8;scale=token_head;st=f16",
+    TensorProto.FLOAT8E4M3FN,
+    128,
+    TensorProto.FLOAT16,
+    1,
+    "float8e4m3fn",
+    "PER_TOKEN_HEAD",
+)
+_FP8_TOKEN_HEAD_ROTATED = _FP8_TOKEN_HEAD._replace(spec=_FP8_TOKEN_HEAD.spec + ";rot=hd")
+_INT8_TOKEN_HEAD = _KvSide(
+    "linear;elem=int8;bits=8;scale=token_head;st=f32",
+    TensorProto.INT8,
+    128,
+    TensorProto.FLOAT,
+    1,
+    "int8",
+    "PER_TOKEN_HEAD",
+)
+_NVFP4_G16 = _KvSide(
+    "linear;elem=fp4e2m1;bits=4;scale=g16;st=fp8e4m3;rot=hd",
+    TensorProto.UINT8,
+    64,
+    TensorProto.UINT8,
+    8,
+    "float4e2m1",
+    "PER_GROUP",
+    16,
+)
+# The (K, V) sides of the named format pairs in onnxruntime/core/framework/kv_cache_format.h.
+_KV_FORMATS = {
+    "k=bf16|v=fp16": (_NATIVE_BF16, _NATIVE_FP16),
+    "int8_g64": (_INT8_G64_ROTATED, _INT8_G64),
+    "fp8_token_head": (_FP8_TOKEN_HEAD_ROTATED, _FP8_TOKEN_HEAD),
+    "int8": (_INT8_TOKEN_HEAD, _INT8_TOKEN_HEAD),
+    "nvfp4_g16": (_NVFP4_G16, _NVFP4_G16),
+    "k8v4": (_FP8_TOKEN_HEAD_ROTATED, _NVFP4_G16),
+}
+
+
 def _has_sm80_cuda() -> bool:
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8:
         return False
@@ -44,10 +104,8 @@ class TestPagedAttentionRelBiasFp16Kv(unittest.TestCase):
     """Covers BFloat16 activations with Float16 KV cache on the relative-position PagedAttention CUDA path."""
 
     @staticmethod
-    def _create_session(model_bytes: bytes, preset: str = "") -> InferenceSession:
+    def _create_session(model_bytes: bytes, kv_format: str = "") -> InferenceSession:
         options = SessionOptions()
-        if preset:
-            options.add_session_config_entry("session.kv_cache.preset", preset)
         ep_devices = [d for d in get_ep_devices() if d.ep_name == "CUDAExecutionProvider"]
         try:
             if ep_devices:
@@ -55,9 +113,14 @@ class TestPagedAttentionRelBiasFp16Kv(unittest.TestCase):
                 return InferenceSession(model_bytes, sess_options=options)
             return InferenceSession(model_bytes, sess_options=options, providers=["CUDAExecutionProvider"])
         except Exception as exc:
-            # FP8 and packed 4-bit KV caches are optional CUDA build features.
-            if preset and "not enabled in this build" in str(exc):
-                raise unittest.SkipTest(f"KV cache preset '{preset}' is not enabled in this build") from exc
+            # FP8 and packed 4-bit KV caches are optional CUDA build features without registered kernels.
+            optional_types = (TensorProto.FLOAT8E4M3FN, TensorProto.UINT8)
+            if (
+                kv_format
+                and any(side.cache_type in optional_types for side in _KV_FORMATS[kv_format])
+                and "Could not find an implementation" in str(exc)
+            ):
+                raise unittest.SkipTest(f"KV cache format '{kv_format}' is not enabled in this build") from exc
             raise
 
     @staticmethod
@@ -68,12 +131,20 @@ class TestPagedAttentionRelBiasFp16Kv(unittest.TestCase):
         clip_kv: bool = True,
         log_floor: float = 8192.0,
         block_size: int = 256,
+        kv_format: str = "",
     ) -> bytes:
+        k_side, v_side = _KV_FORMATS[kv_format] if kv_format else (None, None)
+
+        def cache_info(name, side):
+            return helper.make_tensor_value_info(
+                name, side.cache_type if side else kv_type, ["B", block_size, 8, side.cache_width if side else 128]
+            )
+
         inputs = [
             helper.make_tensor_value_info("q", TensorProto.BFLOAT16, ["T", 3072]),
             helper.make_tensor_value_info("kv", TensorProto.BFLOAT16, ["T", 2048]),
-            helper.make_tensor_value_info("kc", kv_type, ["B", block_size, 8, 128]),
-            helper.make_tensor_value_info("vc", kv_type, ["B", block_size, 8, 128]),
+            cache_info("kc", k_side),
+            cache_info("vc", v_side),
             helper.make_tensor_value_info("cu", TensorProto.INT32, ["bs1"]),
             helper.make_tensor_value_info("past", TensorProto.INT32, ["bs"]),
             helper.make_tensor_value_info("bt", TensorProto.INT32, ["bs", "mb"]),
@@ -114,13 +185,31 @@ class TestPagedAttentionRelBiasFp16Kv(unittest.TestCase):
             node_in.append("pos")
         outputs = [
             helper.make_tensor_value_info("out", TensorProto.BFLOAT16, ["T", 3072]),
-            helper.make_tensor_value_info("kc_out", kv_type, ["B", block_size, 8, 128]),
-            helper.make_tensor_value_info("vc_out", kv_type, ["B", block_size, 8, 128]),
+            cache_info("kc_out", k_side),
+            cache_info("vc_out", v_side),
         ]
+        node_out = ["out", "kc_out", "vc_out", "", ""]
+        format_attrs = {"k_quant_type": "NONE", "v_quant_type": "NONE"}
+        for prefix, cache, side, scale_input, side_output in (("k", "kc", k_side, 14, 3), ("v", "vc", v_side, 15, 4)):
+            if side is None:
+                continue
+            format_attrs[f"{prefix}_cache_format"] = side.spec
+            format_attrs[f"{prefix}_cache_dtype"] = side.dtype
+            format_attrs[f"{prefix}_quant_type"] = side.quant
+            if side.group_size:
+                format_attrs[f"{prefix}_quant_group_size"] = side.group_size
+            if side.side_width:
+                side_shape = ["B", block_size, 8, side.side_width]
+                inputs.append(helper.make_tensor_value_info(f"{cache}_side", side.side_type, side_shape))
+                outputs.append(helper.make_tensor_value_info(f"{cache}_out_side", side.side_type, side_shape))
+                node_in[scale_input] = f"{cache}_side"
+                node_out[side_output] = f"{cache}_out_side"
+        while node_out[-1] == "":
+            node_out.pop()
         node = helper.make_node(
             "PagedAttention",
             node_in,
-            ["out", "kc_out", "vc_out"],
+            node_out,
             domain="com.microsoft",
             num_heads=24,
             kv_num_heads=8,
@@ -128,13 +217,12 @@ class TestPagedAttentionRelBiasFp16Kv(unittest.TestCase):
             is_causal=1,
             do_rotary=0,
             v_rms_norm_epsilon=1e-6,
-            k_quant_type="NONE",
-            v_quant_type="NONE",
             qk_clip=22.6274 if clip_kv else 0.0,
             rel_clip=8.0,
             v_rms_norm=1 if clip_kv else 0,
             log_scale_floor=log_floor if log_alpha > 0 else 0.0,
             log_scale_alpha=log_alpha,
+            **format_attrs,
         )
         graph = helper.make_graph([node], "rel_pa_fp16kv", inputs, outputs)
         model = helper.make_model(
@@ -151,14 +239,15 @@ class TestPagedAttentionRelBiasFp16Kv(unittest.TestCase):
         chunks: list[int],
         clip_kv: bool = True,
         kv_magnitude: float = 0.5,
-        preset: str = "",
+        kv_format: str = "",
         log_floor: float = 8192.0,
         block_size: int = 256,
         pos_offset: int = 0,
         return_caches: bool = False,
     ):
         sess = self._create_session(
-            self._build_rel_model(kv_type, local_window, log_alpha, clip_kv, log_floor, block_size), preset
+            self._build_rel_model(kv_type, local_window, log_alpha, clip_kv, log_floor, block_size, kv_format),
+            kv_format,
         )
         torch.manual_seed(42)
         total_tokens = sum(chunks)
@@ -232,7 +321,7 @@ class TestPagedAttentionRelBiasFp16Kv(unittest.TestCase):
         for window, alpha in [(-1, 0.1), (32, 0.0)]:
             chunks = [1200, 8, 1]
             reference = self._run_sequence(TensorProto.BFLOAT16, torch.bfloat16, window, alpha, chunks, log_floor=16.0)
-            for preset, tolerance in [
+            for kv_format, tolerance in [
                 ("k=bf16|v=fp16", 0.01),
                 ("int8_g64", 0.025),
                 ("fp8_token_head", 0.06),
@@ -240,9 +329,9 @@ class TestPagedAttentionRelBiasFp16Kv(unittest.TestCase):
                 ("nvfp4_g16", 0.25),
                 ("k8v4", 0.2),
             ]:
-                with self.subTest(preset=preset, window=window):
+                with self.subTest(kv_format=kv_format, window=window):
                     actual = self._run_sequence(
-                        TensorProto.BFLOAT16, torch.bfloat16, window, alpha, chunks, preset=preset, log_floor=16.0
+                        TensorProto.BFLOAT16, torch.bfloat16, window, alpha, chunks, kv_format=kv_format, log_floor=16.0
                     )
                     self.assertTrue(torch.isfinite(actual).all().item())
                     relative_error = float(((actual - reference).norm() / reference.norm()).item())
@@ -251,8 +340,8 @@ class TestPagedAttentionRelBiasFp16Kv(unittest.TestCase):
     def test_dynamic_kv_optimized_matches_reference(self):
         for window, alpha in [(-1, 0.1), (1024, 0.0)]:
             for chunks in ([31, 33, 8, 1], [1200, 8, 1], [16400, 8, 1]):
-                for preset in ("k8v4", "int8_g64", "fp8_token_head", "int8", "nvfp4_g16"):
-                    with self.subTest(window=window, chunks=chunks, preset=preset):
+                for kv_format in ("k8v4", "int8_g64", "fp8_token_head", "int8", "nvfp4_g16"):
+                    with self.subTest(window=window, chunks=chunks, kv_format=kv_format):
                         outputs = [
                             self._run_sequence(
                                 TensorProto.BFLOAT16,
@@ -260,7 +349,7 @@ class TestPagedAttentionRelBiasFp16Kv(unittest.TestCase):
                                 window,
                                 alpha,
                                 chunks,
-                                preset=preset,
+                                kv_format=kv_format,
                                 log_floor=16.0,
                                 block_size=block_size,
                                 return_caches=True,

@@ -36,10 +36,8 @@ Relative attention on the runtime-format path does not support rotary, non-causa
 attention, external Q/K normalization, or softcap.
 Speculative tree verification (`tree_parent_ids`, input 23) with real tree rows is `NOT_IMPLEMENTED`
 on any runtime-format path; an all-linear (`-2`) `tree_parent_ids` input is treated as
-absent, as on the standard path (outside CUDA graph capture, where it cannot be inspected). The
-`session.kv_cache.*` graph rewrite rejects nodes with `tree_parent_ids` or other inputs the selected kernel
-cannot run, before changing them. `attention_metadata[2] == -2` (append only) appends the new tokens and
-returns zeros on these paths too.
+absent, as on the standard path (outside CUDA graph capture, where it cannot be inspected).
+`attention_metadata[2] == -2` (append only) appends the new tokens and returns zeros on these paths too.
 `test_paged_attention_rel_fp16kv.py` covers the six presets against native BF16 for both
 full and sliding-window attention across prefill, verification, and decode, including
 multiple cache blocks and distances beyond the 1024-token relative-bias table.
