@@ -598,6 +598,62 @@ class MlasSQNBitGemmTest : public MlasTestBase {
   }
 };
 
+class SQNBitGemmBiasTest : public testing::TestWithParam<size_t> {};
+
+TEST_P(SQNBitGemmBiasTest, PreservesBiasForZeroWeights) {
+  constexpr size_t M = 3, N = 131, K = 256, BlkLen = 32, ldc = N + 4;
+  const size_t bits = GetParam();
+  constexpr auto compute = SQNBIT_CompInt8;
+  if (!MlasIsQNBitGemmAvailable(bits, BlkLen, compute)) {
+    GTEST_SKIP() << "CompInt8 unavailable for " << bits << "-bit weights";
+  }
+
+  // Every weight is its implicit zero point. The full raw dot product is at least
+  // 65,024, where adding these biases before zero-point correction loses them.
+  float a[M * K], scales[N * (K / BlkLen)], bias[N], c[M * ldc]{};
+  std::fill_n(a, M * K, 127.0f);
+  std::fill_n(scales, N * (K / BlkLen), 1.0f);
+  for (size_t n = 0; n < N; ++n) {
+    bias[n] = (static_cast<int>(n % 7) - 3) / 4096.0f;
+  }
+
+  const size_t bytes = N * K * bits / 8;
+  auto b = std::make_unique<uint8_t[]>(bytes);
+  const uint8_t packed_zero = bits == 2 ? 0xaa : (bits == 4 ? 0x88 : 0x80);
+  std::fill_n(b.get(), bytes, packed_zero);
+  const size_t packed_size = MlasQNBitGemmPackQuantBDataSize(N, K, bits, BlkLen, false, compute, nullptr);
+  ASSERT_GT(packed_size, 0u);
+  auto packed = std::make_unique<std::byte[]>(packed_size);
+  // Pack scales separately for W2 and W8. NEON W8 ignores scales when packing the weights.
+  MlasQNBitGemmPackQuantBData(N, K, bits, BlkLen, compute, b.get(), packed.get(), bits == 4 ? scales : nullptr,
+                              false, nullptr, nullptr, nullptr);
+  if (bits != 4) {
+    MlasQNBitGemmPackQuantBData(N, K, bits, BlkLen, compute, nullptr, packed.get(), scales,
+                                false, nullptr, nullptr, nullptr);
+  }
+
+  MLAS_QNBIT_GEMM_DATA_PARAMS<float> params{};
+  params.A = a;
+  params.lda = K;
+  params.Bias = bias;
+  params.QuantBDataWorkspace = packed.get();
+  params.PackedQuantBData = packed.get();
+  params.QuantBScale = scales;
+  params.C = c;
+  params.ldc = ldc;
+  auto workspace = std::make_unique<std::byte[]>(
+      MlasQNBitGemmBatchWorkspaceSize(M, N, K, 1, bits, BlkLen, false, compute, nullptr));
+  MlasQNBitGemmBatch(M, N, K, 1, bits, BlkLen, compute, &params, workspace.get(), nullptr, nullptr);
+
+  for (size_t m = 0; m < M; ++m) {
+    for (size_t n = 0; n < ldc; ++n) {
+      ASSERT_EQ(c[m * ldc + n], n < N ? bias[n] : 0.0f) << "row " << m << ", column " << n;
+    }
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(CompInt8, SQNBitGemmBiasTest, testing::Values(2, 4, 8));
+
 TEST(SQNBitGemmKleidiAIValidation, ZeroKRejectsKleidiAIOverride) {
 #if defined(MLAS_TARGET_ARM64) && defined(USE_KLEIDIAI)
   constexpr size_t BlkBitWidth = 4;
