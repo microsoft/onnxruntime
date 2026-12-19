@@ -365,6 +365,7 @@ Arguments:
         .hidden MlasConvPostProcessFloatAvx512FFilter\FilterCount\()Output\OutputCount\()
 #endif
 MlasConvPostProcessFloatAvx512FFilter\FilterCount\()Output\OutputCount\():
+        CFI_STARTPROC
 
 .if \FilterCount\() > 2
         lea     rbx,[r8+rax*2]              # compute output plus 2 rows
@@ -512,6 +513,7 @@ MlasConvPostProcessFloatAvx512FFilter\FilterCount\()Output\OutputCount\():
         EmitIfCount2GE \FilterCount\(), 4, \OutputCount\(), 6, "vmovups ZMMWORD PTR [rbx+rax+80*4],zmm23"
         add_immed r8,\OutputCount\()*16*4   # advance output by N nchw16c blocks
         ret
+        CFI_ENDPROC
 
         .endm
 
