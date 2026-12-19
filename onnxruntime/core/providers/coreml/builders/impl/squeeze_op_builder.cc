@@ -1,7 +1,6 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-#include "core/common/safeint.h"
 #include "core/framework/tensorprotoutils.h"
 #include "core/providers/common.h"
 #include "core/providers/coreml/builders/impl/base_op_builder.h"
@@ -43,10 +42,9 @@ void GetAxes(ModelBuilder& model_builder, const Node& node, TensorShapeVector& a
       const auto& axes_tensor = *model_builder.GetConstantInitializer(node.InputDefs()[1]->Name());
       const Initializer unpacked_tensor(model_builder.GetGraphViewer().GetGraph(), axes_tensor,
                                         model_builder.GetGraphViewer().ModelPath());
+      // 'axes' may be 0-D (a single axis), so take the element count from the data, not dims()[0].
       auto raw_axes = unpacked_tensor.DataAsSpan<int64_t>();
-      const auto size = SafeInt<size_t>(axes_tensor.dims()[0]);
-      axes.reserve(size);
-      axes.insert(axes.end(), raw_axes.begin(), raw_axes.end());
+      axes.assign(raw_axes.begin(), raw_axes.end());
     }
   } else {
     NodeAttrHelper helper(node);
@@ -143,7 +141,9 @@ bool SqueezeOpBuilder::IsOpSupportedImpl(const Node& node, const OpBuilderInputP
 
     int64_t num_of_new_dims = 0;
     if (node.SinceVersion() > 12) {
-      num_of_new_dims = node.InputDefs()[1]->Shape()->dim(0).dim_value();
+      // A 0-D 'axes' initializer holds one axis. torch.onnx emits it for the repeat_kv Unsqueeze in GQA attention.
+      const auto* axes_tensor = input_params.graph_viewer.GetConstantInitializer(input_defs[1]->Name());
+      num_of_new_dims = axes_tensor->dims_size() == 0 ? 1 : axes_tensor->dims(0);
     } else {
       NodeAttrHelper helper(node);
       auto axes = helper.Get("axes", std::vector<int64_t>());
