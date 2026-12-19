@@ -139,6 +139,20 @@ class CUDA_MS_OP_TYPED_CLASS_NAME(1, MLFloat16_MLFloat16, SparsePagedAttention);
 class CUDA_MS_OP_TYPED_CLASS_NAME(1, BFloat16_BFloat16, SparsePagedAttention);
 class CUDA_MS_OP_TYPED_CLASS_NAME(1, MLFloat16_int8_t, SparsePagedAttention);
 class CUDA_MS_OP_TYPED_CLASS_NAME(1, BFloat16_int8_t, SparsePagedAttention);
+class CUDA_MS_OP_TYPED_CLASS_NAME(1, MLFloat16, PackedDsaIndexer);
+class CUDA_MS_OP_TYPED_CLASS_NAME(1, BFloat16, PackedDsaIndexer);
+class CUDA_MS_OP_TYPED_CLASS_NAME(1, float, Fp8BlockRoundTrip);
+class CUDA_MS_OP_TYPED_CLASS_NAME(1, MLFloat16, Fp8BlockRoundTrip);
+class CUDA_MS_OP_TYPED_CLASS_NAME(1, BFloat16, Fp8BlockRoundTrip);
+class CUDA_MS_OP_TYPED_CLASS_NAME(1, float, WideResidualNorm);
+class CUDA_MS_OP_TYPED_CLASS_NAME(1, MLFloat16, WideResidualNorm);
+class CUDA_MS_OP_TYPED_CLASS_NAME(1, BFloat16, WideResidualNorm);
+class CUDA_MS_OP_TYPED_CLASS_NAME(1, float, SquaredRelu);
+class CUDA_MS_OP_TYPED_CLASS_NAME(1, MLFloat16, SquaredRelu);
+class CUDA_MS_OP_TYPED_CLASS_NAME(1, BFloat16, SquaredRelu);
+class CUDA_MS_OP_TYPED_CLASS_NAME(1, float, GatedGroupRMSNorm);
+class CUDA_MS_OP_TYPED_CLASS_NAME(1, MLFloat16, GatedGroupRMSNorm);
+class CUDA_MS_OP_TYPED_CLASS_NAME(1, BFloat16, GatedGroupRMSNorm);
 class CUDA_MS_OP_TYPED_CLASS_NAME(1, float, DecoderAttention);
 class CUDA_MS_OP_TYPED_CLASS_NAME(1, MLFloat16, DecoderAttention);
 class CUDA_ONNX_OP_TYPED_CLASS_NAME(1, int32_t, DynamicSlice);
@@ -542,6 +556,20 @@ Status RegisterCudaContribKernels(KernelRegistry& kernel_registry) {
       BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, BFloat16_BFloat16, SparsePagedAttention)>,
       BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, MLFloat16_int8_t, SparsePagedAttention)>,
       BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, BFloat16_int8_t, SparsePagedAttention)>,
+      BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, MLFloat16, PackedDsaIndexer)>,
+      BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, BFloat16, PackedDsaIndexer)>,
+      BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, float, Fp8BlockRoundTrip)>,
+      BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, MLFloat16, Fp8BlockRoundTrip)>,
+      BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, BFloat16, Fp8BlockRoundTrip)>,
+      BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, float, WideResidualNorm)>,
+      BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, MLFloat16, WideResidualNorm)>,
+      BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, BFloat16, WideResidualNorm)>,
+      BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, float, SquaredRelu)>,
+      BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, MLFloat16, SquaredRelu)>,
+      BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, BFloat16, SquaredRelu)>,
+      BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, float, GatedGroupRMSNorm)>,
+      BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, MLFloat16, GatedGroupRMSNorm)>,
+      BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, BFloat16, GatedGroupRMSNorm)>,
       BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, float, DecoderAttention)>,
       BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, MLFloat16, DecoderAttention)>,
       BuildKernelCreateInfo<CUDA_ONNX_OP_TYPED_CLASS_NAME(1, int32_t, DynamicSlice)>,

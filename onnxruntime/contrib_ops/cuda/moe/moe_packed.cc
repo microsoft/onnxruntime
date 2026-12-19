@@ -7304,6 +7304,8 @@ MoEPacked<T>::MoEPacked(const OpKernelInfo& info) : CudaKernel(info) {
   routing_type_ = info.GetAttrOrDefault<std::string>("routing_type", "softmax");
   ORT_ENFORCE(routing_type_ == "softmax" || routing_type_ == "sigmoid",
               "MoEPacked supports routing_type='softmax' or 'sigmoid'");
+  relu2_softcap_ = info.GetAttrOrDefault<float>("relu2_softcap", 0.0f);
+  ORT_ENFORCE(std::isfinite(relu2_softcap_) && relu2_softcap_ >= 0.0f, "MoEPacked relu2_softcap must be finite and >= 0");
   situ_beta_ = info.GetAttrOrDefault<float>("situ_beta", 4.0f);
   situ_linear_beta_ = info.GetAttrOrDefault<float>("situ_linear_beta", 25.0f);
   ORT_ENFORCE(std::isfinite(situ_beta_) && situ_beta_ > 0.0f &&
@@ -7341,9 +7343,11 @@ MoEPacked<T>::MoEPacked(const OpKernelInfo& info) : CudaKernel(info) {
                   gate_cptc == gguf_quant::IsCptcMoEAnyType(down_type_) &&
                   gate_cptc_var == gguf_quant::IsCptcVarType(down_type_) &&
                   (activation_type_ == "relu2" || !gguf_quant::IsTrellisMoEAnyType(up_type_) || gate_trellis) &&
-                  (!gate_trellis || (activation_type_ != "relu2" && up_type_ == gate_type_)),
+                  (!gate_trellis || (activation_type_ != "relu2" && up_type_ == gate_type_) ||
+                   (activation_type_ == "relu2" && gate_cptc)),
               "MoEPacked ", trellis_label,
-              " experts require matching gate, up and down weights, the same gate and up type, and swiglu or situ");
+              " experts require matching gate, up and down weights, the same gate and up type, and swiglu or situ "
+              "(CPTC also supports relu2 with omitted up weights)");
   ORT_ENFORCE(!gate_trellis || GetDeviceProp().major >= 8,
               "MoEPacked EXL3/CPTC experts require compute capability 8.0 or higher");
   if (gate_exl3) {
@@ -7357,9 +7361,9 @@ MoEPacked<T>::MoEPacked(const OpKernelInfo& info) : CudaKernel(info) {
     ORT_ENFORCE(cptc_kernels_supported,
                 "MoEPacked CPTC experts require kernels compiled for compute capability 8.0 or higher");
   }
-  ORT_ENFORCE(activation_type_ != "relu2" ||
+  ORT_ENFORCE(activation_type_ != "relu2" || gate_cptc ||
                   (gate_type_ == gguf_quant::kGgmlTypeIQ2_XXS && down_type_ == gguf_quant::kGgmlTypeIQ2_XXS),
-              "MoEPacked relu2 currently requires IQ2_XXS gate and down weights");
+              "MoEPacked relu2 currently requires IQ2_XXS or CPTC gate and down weights");
   if constexpr (std::is_same_v<T, BFloat16>) {
     ORT_ENFORCE(GetDeviceProp().major >= 8, "MoEPacked BF16 requires compute capability 8.0 or higher");
     ORT_THROW_IF_ERROR(GetMoEPackedBf16KernelSupport(GetDeviceId(), bf16_tc_supported_, &sm90_wgmma_supported_));
@@ -7399,7 +7403,10 @@ MoEPacked<T>::MoEPacked(const OpKernelInfo& info) : CudaKernel(info) {
   const bool has_const_up = info.TryGetConstantInput(3, &up_w) && up_w != nullptr;
   const bool has_const_weights =
       info.TryGetConstantInput(2, &gate_w) && gate_w && info.TryGetConstantInput(4, &down_w) && down_w;
-  const bool var_shape_ok = has_const_weights && gate_cptc_var && has_const_up &&
+  // relu2 experts have no up projection; the gate container stands in for it so the tables stay complete.
+  const bool var_relu2 = gate_cptc_var && activation_type_ == "relu2" && !has_const_up;
+  if (var_relu2 && has_const_weights) up_w = gate_w;
+  const bool var_shape_ok = has_const_weights && gate_cptc_var && (has_const_up || var_relu2) &&
                             gate_w->Shape().NumDimensions() == 1 &&
                             up_w->Shape().NumDimensions() == 1 && down_w->Shape().NumDimensions() == 1;
   const bool fixed_shape_ok = has_const_weights && !gate_cptc_var && gate_w->Shape().NumDimensions() == 3 &&
@@ -8642,6 +8649,7 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
   const uint8_t* active_var_d_bits = nullptr;
 
   if (is_var_cptc) {
+    if (relu_squared && up_w == nullptr) up_w = gate_w;  // single FC1 projection; see the constructor
     ORT_RETURN_IF_NOT(up_w != nullptr && gw_shape.NumDimensions() == 1 &&
                           up_w->Shape().NumDimensions() == 1 && dw_shape.NumDimensions() == 1,
                       "MoEPacked CPTC_INT8_VAR requires separate 1D uint8 gate, up, and down weight containers");
@@ -8760,8 +8768,9 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
                           (hidden_size % 32) == 0 && (inter_size % 32) == 0,
                       "MoEPacked requires hidden_size and inter_size to be multiples of 32");
 
-    ORT_RETURN_IF_NOT(!is_exl3 || (up_w != nullptr && (hidden_size % 128) == 0 && (inter_size % 128) == 0 &&
-                                   hidden_size <= kMoEPackedMaxHiddenSize && inter_size <= kMoEPackedMaxHiddenSize),
+    ORT_RETURN_IF_NOT(!is_exl3 || ((up_w != nullptr || relu_squared) && (hidden_size % 128) == 0 &&
+                                   (inter_size % 128) == 0 && hidden_size <= kMoEPackedMaxHiddenSize &&
+                                   inter_size <= kMoEPackedMaxHiddenSize),
                       "MoEPacked EXL3 experts require separate gate and up weights and hidden_size and inter_size that "
                       "are multiples of 128 up to ",
                       kMoEPackedMaxHiddenSize);
@@ -8769,8 +8778,9 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
         is_exl3 ? moe_packed_trellis_cpu::SlabRowBytes(static_cast<int>(gate_type_), hidden_size, inter_size)
                 : gguf_quant::GgmlRowBytes(static_cast<int>(gate_type_), hidden_size);
     exp_up_rb =
-        is_exl3 ? moe_packed_trellis_cpu::SlabRowBytes(static_cast<int>(up_type_), hidden_size, inter_size)
-                : (relu_squared ? exp_gate_rb : gguf_quant::GgmlRowBytes(static_cast<int>(up_type_), hidden_size));
+        relu_squared ? exp_gate_rb
+        : is_exl3    ? moe_packed_trellis_cpu::SlabRowBytes(static_cast<int>(up_type_), hidden_size, inter_size)
+                     : gguf_quant::GgmlRowBytes(static_cast<int>(up_type_), hidden_size);
     exp_down_rb =
         is_exl3 ? moe_packed_trellis_cpu::SlabRowBytes(static_cast<int>(down_type_), inter_size, hidden_size)
                 : gguf_quant::GgmlRowBytes(static_cast<int>(down_type_), inter_size);
@@ -10874,6 +10884,7 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
   max_params.bf16_tc_supported = bf16_tc_supported_;
   max_params.sm90_wgmma_supported = sm90_wgmma_supported_;
   max_params.relu_squared = relu_squared;
+  max_params.relu2_softcap = relu2_softcap_;
   max_params.situ_activation = situ_activation;
   max_params.situ_beta = situ_beta_;
   max_params.situ_linear_beta = situ_linear_beta_;

@@ -2718,6 +2718,202 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
           PagedAttentionTypeAndShapeInference(ctx);
         }));
 
+constexpr const char* PackedDsaIndexer_ver1_doc = R"DOC(
+Token-level DeepSeek-style sparse attention (DSA) indexer for packed, continuous-batching inputs.
+
+For request b, the rows [cumulative_sequence_lengths[b], cumulative_sequence_lengths[b + 1]) of query, key and
+head_weights are its new tokens at request-local positions past_sequence_lengths[b] + i. Each new token's key is
+written to key_state[b, position] (positions at or beyond state_capacity are not written). A query at position p sees
+the p + 1 keys [0, p]. When p + 1 <= index_topk it selects all of them; otherwise it selects the index_topk positions
+with the highest score
+
+  score(p, j) = scale * sum_h head_weights[h] * max(0, dot(query_h, key_state[b, j]))
+
+where equal scores prefer the smaller position. selected_indices holds the request-local positions in ascending
+order (directly consumable by SparsePagedAttention with attention_mode='selected_only' and selected_kv_source='main'),
+padded with -1; selected_counts holds the number of used entries.
+
+When fp8_round=1, each query head vector and each key is first rounded to float8 E4M3 with one shared power-of-two
+scale per head_size values, the smallest power of two s with max(|x|) / s <= 448, and kept in the activation type.
+Scores accumulate in float32.
+
+past_kv_buffer and past_state_lengths only carry an Engine-managed fixed indexer state contract. present_kv_buffer
+is a copy of past_kv_buffer, and present_state_lengths[b] = [past_sequence_lengths[b] + new_tokens, 0].
+key_state inputs and outputs may alias.
+)DOC";
+
+ONNX_MS_OPERATOR_SET_SCHEMA(
+    PackedDsaIndexer, 1,
+    OpSchema()
+        .SetDoc(PackedDsaIndexer_ver1_doc)
+        .Attr("index_topk", "Number of key positions selected per query when more are visible.", AttributeProto::INT)
+        .Attr("state_capacity", "Capacity (positions) of key_state per request.", AttributeProto::INT)
+        .Attr("fp8_round", "Round queries and keys to E4M3 with a power-of-two scale per head before use.",
+              AttributeProto::INT, static_cast<int64_t>(0))
+        .Attr("scale", "Score multiplier.", AttributeProto::FLOAT, 1.0f)
+        .Attr("state_update_capacity",
+              "Keys captured per request for a partial-acceptance replay (0 disables state_update).",
+              AttributeProto::INT, static_cast<int64_t>(0))
+        .Input(0, "query", "Packed queries (total_tokens, num_heads * head_size).", "T")
+        .Input(1, "key", "Packed keys of the new tokens (total_tokens, head_size).", "T")
+        .Input(2, "head_weights", "Per-head score weights (total_tokens, num_heads).", "T")
+        .Input(3, "cumulative_sequence_lengths", "Packed request offsets (batch_size + 1).", "M")
+        .Input(4, "past_sequence_lengths", "Tokens already processed per request (batch_size).", "M")
+        .Input(5, "past_key_state", "Key state (batch_size, state_capacity, head_size).", "T")
+        .Input(6, "past_kv_buffer", "Opaque carried state (batch_size, n, head_size).", "T", OpSchema::Optional)
+        .Input(7, "past_state_lengths", "Opaque carried lengths (batch_size, 2).", "M", OpSchema::Optional)
+        .Input(8, "attention_metadata",
+               "Optional CPU bounds [max_query_len, 0, max_total_len, 0, max_total_len] used to size the launch.",
+               "M", OpSchema::Optional)
+        .Input(9, "capture_count",
+               "Device (batch_size) int32; required when state_update_capacity > 0. Request b captures its first "
+               "min(capture_count[b], state_update_capacity, sequence_length) stored keys.",
+               "M", OpSchema::Optional)
+        .Output(0, "selected_indices", "Selected request-local positions (total_tokens, index_topk).", "M")
+        .Output(1, "selected_counts", "Number of selected positions (total_tokens).", "M")
+        .Output(2, "present_key_state", "Updated key state, same shape as past_key_state.", "T")
+        .Output(3, "present_kv_buffer", "Copy of past_kv_buffer.", "T", OpSchema::Optional)
+        .Output(4, "present_state_lengths", "Updated lengths (batch_size, 2).", "M", OpSchema::Optional)
+        .Output(5, "state_update",
+                "(batch_size, state_update_capacity, head_size): the captured keys exactly as appended to "
+                "present_key_state (after FP8 rounding), zero beyond each request's capture count.",
+                "T",
+                OpSchema::Optional)
+        .TypeConstraint("T", {"tensor(float16)", "tensor(bfloat16)"}, "Activation and key-state type.")
+        .TypeConstraint("M", {"tensor(int32)"}, "Index and length type.")
+        .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
+          ONNX_NAMESPACE::updateOutputElemType(ctx, 0, ONNX_NAMESPACE::TensorProto::INT32);
+          ONNX_NAMESPACE::updateOutputElemType(ctx, 1, ONNX_NAMESPACE::TensorProto::INT32);
+          propagateElemTypeFromInputToOutput(ctx, 5, 2);
+          if (ctx.getNumOutputs() > 3) propagateElemTypeFromInputToOutput(ctx, 5, 3);
+          if (ctx.getNumOutputs() > 4) ONNX_NAMESPACE::updateOutputElemType(ctx, 4, ONNX_NAMESPACE::TensorProto::INT32);
+          if (ctx.getNumOutputs() > 5) propagateElemTypeFromInputToOutput(ctx, 5, 5);
+          const auto* topk = ctx.getAttribute("index_topk");
+          if (hasInputShape(ctx, 0) && topk != nullptr) {
+            const auto& q = getInputShape(ctx, 0);
+            if (q.dim_size() != 2) fail_shape_inference("query must have rank 2");
+            auto* sel = getOutputShape(ctx, 0);
+            *sel->add_dim() = q.dim(0);
+            sel->add_dim()->set_dim_value(topk->i());
+            *getOutputShape(ctx, 1)->add_dim() = q.dim(0);
+          }
+          propagateShapeFromInputToOutput(ctx, 5, 2);
+          if (ctx.getNumOutputs() > 3 && hasInputShape(ctx, 6)) propagateShapeFromInputToOutput(ctx, 6, 3);
+          if (ctx.getNumOutputs() > 4 && hasInputShape(ctx, 7)) propagateShapeFromInputToOutput(ctx, 7, 4);
+        }));
+
+constexpr const char* Fp8BlockRoundTrip_ver1_doc = R"DOC(
+Rounds each contiguous block of block_size values along the last axis to float8 E4M3 and back.
+
+Each block uses one shared power-of-two scale s, the smallest power of two with max(|x|) / s <= 448 (an E8M0 / UE8M0
+scale); Y = E4M3(X / s) * s with round-to-nearest-even, in the input type. A block of zeros stays zero. This emulates
+FP8 caches and activations that keep the rounded values in a wider type.
+)DOC";
+
+ONNX_MS_OPERATOR_SET_SCHEMA(
+    Fp8BlockRoundTrip, 1,
+    OpSchema()
+        .SetDoc(Fp8BlockRoundTrip_ver1_doc)
+        .Attr("block_size", "Values per scale block along the last axis; a multiple of 32.", AttributeProto::INT,
+              static_cast<int64_t>(128))
+        .Input(0, "X", "Input with a last dimension divisible by block_size.", "T")
+        .Output(0, "Y", "Rounded values, same shape and type as X.", "T")
+        .TypeConstraint("T", {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"}, "Float tensors.")
+        .TypeAndShapeInferenceFunction(ONNX_NAMESPACE::propagateShapeAndTypeFromFirstInput));
+
+constexpr const char* WideResidualNorm_ver1_doc = R"DOC(
+Fused update and normalized reads of a wide (multi-stream) residual. C residual streams of width H are kept as one
+float32 tensor S of shape (N, C, H). The operator optionally writes a branch output into every stream and then
+produces R normalized reads of the updated streams (R = number of rows of read_weights, 1 or 2):
+
+  S'[n, c, h] = retain[c] * S[n, c, h] + write[c] * (update[n, h] + update_1[n, h])   (S' = S without update)
+  Z_r[n, h]  = sum_c read_weights[r, c] * S'[n, c, h]
+  Y_r[n, h]  = Z_r[n, h] / sqrt(mean_h(Z_r[n, :]^2) + epsilon) * norm_weights[r, h]
+
+update_1 is optional (zero when absent). All arithmetic is float32; each Y_r is rounded once to the type of
+norm_weights. streams_out (S') may be omitted when it is not consumed.
+)DOC";
+
+ONNX_MS_OPERATOR_SET_SCHEMA(
+    WideResidualNorm, 1,
+    OpSchema()
+        .SetDoc(WideResidualNorm_ver1_doc)
+        .Attr("epsilon", "Epsilon of the RMS normalization.", AttributeProto::FLOAT, 1e-5f)
+        .Input(0, "streams", "Residual streams (N, C, H).", "tensor(float)")
+        .Input(1, "read_weights", "Stream read weights (R, C).", "tensor(float)")
+        .Input(2, "norm_weights", "RMS norm weights (R, H); their type is the type of the reads.", "T")
+        .Input(3, "update", "Optional branch output (N, H) written into every stream.", "U", OpSchema::Optional)
+        .Input(4, "retain", "Per-stream retention factors (C); required with update.", "tensor(float)",
+               OpSchema::Optional)
+        .Input(5, "write", "Per-stream write factors (C); required with update.", "tensor(float)",
+               OpSchema::Optional)
+        .Input(6, "update_1", "Optional second branch output (N, H) added to update in float32.", "U",
+               OpSchema::Optional)
+        .Output(0, "streams_out", "Updated streams (N, C, H).", "tensor(float)", OpSchema::Optional)
+        .Output(1, "output_0", "First normalized read (N, H).", "T")
+        .Output(2, "output_1", "Second normalized read (N, H) when R = 2.", "T", OpSchema::Optional)
+        .TypeConstraint("T", {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"}, "Type of the reads.")
+        .TypeConstraint("U", {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"}, "Type of the update.")
+        .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
+          if (ctx.getNumOutputs() > 0 && ctx.getOutputType(0) != nullptr) {
+            updateOutputElemType(ctx, 0, ONNX_NAMESPACE::TensorProto::FLOAT);
+            if (hasInputShape(ctx, 0)) propagateShapeFromInputToOutput(ctx, 0, 0);
+          }
+          for (size_t o = 1; o < ctx.getNumOutputs(); ++o) {
+            propagateElemTypeFromInputToOutput(ctx, 2, o);
+            if (hasInputShape(ctx, 0)) {
+              const auto& s = getInputShape(ctx, 0);
+              if (s.dim_size() == 3) {
+                ONNX_NAMESPACE::TensorShapeProto out;
+                *out.add_dim() = s.dim(0);
+                *out.add_dim() = s.dim(2);
+                updateOutputShape(ctx, o, out);
+              }
+            }
+          }
+        }));
+
+constexpr const char* GatedGroupRMSNorm_ver1_doc = R"DOC(
+RMS normalization of a SiLU-gated input over contiguous groups of the last axis (normalization after the gate):
+
+  T[..., i] = X[..., i] * Z[..., i] * sigmoid(Z[..., i])
+  Y[..., i] = T[..., i] / sqrt(mean_{j in group(i)} T[..., j]^2 + epsilon) * scale[i]
+
+group_size must divide the last dimension, which must equal the length of scale. All arithmetic is float32; Y is
+rounded once to T.
+)DOC";
+
+ONNX_MS_OPERATOR_SET_SCHEMA(
+    GatedGroupRMSNorm, 1,
+    OpSchema()
+        .SetDoc(GatedGroupRMSNorm_ver1_doc)
+        .Attr("group_size", "Elements per normalization group (a multiple of 32, at most 256).", AttributeProto::INT,
+              static_cast<int64_t>(64))
+        .Attr("epsilon", "Epsilon of the RMS normalization.", AttributeProto::FLOAT, 1e-5f)
+        .Input(0, "X", "Input (..., D).", "T")
+        .Input(1, "Z", "Gate input with the shape of X.", "T")
+        .Input(2, "scale", "Per-channel weight (D).", "T")
+        .Output(0, "Y", "Output with the shape of X.", "T")
+        .TypeConstraint("T", {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"}, "Float tensors.")
+        .TypeAndShapeInferenceFunction(ONNX_NAMESPACE::propagateShapeAndTypeFromFirstInput));
+
+constexpr const char* SquaredRelu_ver1_doc = R"DOC(
+Squared ReLU with an optional smooth clamp, evaluated in float32 and rounded once to T:
+
+  Y = relu(clamp * tanh(X / clamp))^2   when clamp > 0
+  Y = relu(X)^2                         otherwise
+)DOC";
+
+ONNX_MS_OPERATOR_SET_SCHEMA(
+    SquaredRelu, 1,
+    OpSchema()
+        .SetDoc(SquaredRelu_ver1_doc)
+        .Attr("clamp", "Soft clamp limit c (0 disables the clamp).", AttributeProto::FLOAT, 0.0f)
+        .Input(0, "X", "Input tensor.", "T")
+        .Output(0, "Y", "Output tensor, same shape and type as X.", "T")
+        .TypeConstraint("T", {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"}, "Float tensors.")
+        .TypeAndShapeInferenceFunction(ONNX_NAMESPACE::propagateShapeAndTypeFromFirstInput));
+
 constexpr const char* SparseAttention_ver1_doc = R"DOC(
 Block Sparse Attention used in Phi-3-small (https://arxiv.org/pdf/2404.14219).
 
