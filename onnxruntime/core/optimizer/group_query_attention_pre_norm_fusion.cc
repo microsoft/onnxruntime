@@ -256,11 +256,6 @@ Status GroupQueryAttentionPreNormFusion::ApplyImpl(Graph& graph,
         past_key_arg->Shape()->dim_size() < 4) {
       continue;
     }
-    const auto& head_size_dim = past_key_arg->Shape()->dim(3);
-    if (!head_size_dim.has_dim_value()) {
-      continue;
-    }
-    const int64_t head_size = head_size_dim.dim_value();
 
     auto num_heads_it = gqa_attrs.find("num_heads");
     auto kv_num_heads_it = gqa_attrs.find("kv_num_heads");
@@ -269,6 +264,40 @@ Status GroupQueryAttentionPreNormFusion::ApplyImpl(Graph& graph,
     }
     const int64_t num_heads = num_heads_it->second.i();
     const int64_t kv_num_heads = kv_num_heads_it->second.i();
+    if (num_heads <= 0 || kv_num_heads <= 0) {
+      continue;
+    }
+
+    int64_t head_size = 0;
+    const auto& head_size_dim = past_key_arg->Shape()->dim(3);
+    if (head_size_dim.has_dim_value()) {
+      head_size = head_size_dim.dim_value();
+    } else {
+      // Some exports leave past_key's head_size symbolic (e.g. `kv_cache_head_size`)
+      // while query/key hidden dims are static. Derive head_size when both Q and K
+      // agree on the same positive per-head dimension.
+      const auto* q_shape = node.InputDefs()[0]->Shape();
+      const auto* k_shape = node.InputDefs()[1]->Shape();
+      if (q_shape == nullptr || q_shape->dim_size() != 3 || k_shape == nullptr || k_shape->dim_size() != 3) {
+        continue;
+      }
+      const auto& q_last = q_shape->dim(q_shape->dim_size() - 1);
+      const auto& k_last = k_shape->dim(k_shape->dim_size() - 1);
+      if (!q_last.has_dim_value() || !k_last.has_dim_value() ||
+          q_last.dim_value() <= 0 || k_last.dim_value() <= 0 ||
+          q_last.dim_value() % num_heads != 0 || k_last.dim_value() % kv_num_heads != 0) {
+        continue;
+      }
+      const int64_t q_head_size = q_last.dim_value() / num_heads;
+      const int64_t k_head_size = k_last.dim_value() / kv_num_heads;
+      if (q_head_size != k_head_size) {
+        continue;
+      }
+      head_size = q_head_size;
+    }
+    if (head_size <= 0) {
+      continue;
+    }
     const int64_t q_hidden_size = num_heads * head_size;
     const int64_t kv_hidden_size = kv_num_heads * head_size;
 

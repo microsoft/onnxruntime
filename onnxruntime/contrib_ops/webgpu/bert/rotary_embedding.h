@@ -26,11 +26,11 @@ class FusedQKRotaryEmbeddingProgram final : public Program<FusedQKRotaryEmbeddin
 
   // q_* describes query rotation domain (same definition as existing program)
   // k_* describes key rotation domain.
-  // When has_qk_norm_ is true, the program also fuses a per-head RMS normalization
-  // with separate Q/K epsilons and weights over the head_size channels of Q and K
+  // When has_qk_norm_ is true, the program uses one workgroup per head to fuse a
+  // shared per-head RMS normalization (with separate Q/K epsilons and weights)
   // before the rotary rotation. head_size, q_norm_epsilon and k_norm_epsilon
-  // are required uniforms when has_qk_norm_ is true; they are
-  // ignored otherwise but must still be supplied (callers pass placeholder values).
+  // are required uniforms when has_qk_norm_ is true; they are ignored otherwise
+  // but must still be supplied (callers pass placeholder values).
   WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES(
       {"scale", ProgramUniformVariableDataType::Float32},
       {"q_global_shape", ProgramUniformVariableDataType::Uint32},

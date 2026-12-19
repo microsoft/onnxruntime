@@ -56,6 +56,7 @@ std::shared_ptr<KernelRegistry> GetKernelRegistry(bool enable_graph_capture, boo
 struct WebGpuExecutionProviderConfig {
   DataLayout data_layout{DataLayout::NHWC};  // preferred layout is NHWC by default
   bool enable_graph_capture{false};          // graph capture feature is disabled by default
+  uint32_t graph_replay_dispatches{0};
   webgpu::WeightLoadAccelerationMode weight_load_acceleration_mode{
       webgpu::WeightLoadAccelerationMode::Off};
   bool enable_pix_capture{false};                // PIX capture is disabled by default
@@ -135,6 +136,7 @@ class WebGpuExecutionProvider : public IExecutionProvider {
   AllocatorPtr PrepackAllocator() const { return prepack_allocator_; }
   std::span<const std::string> GetForceCpuNodeNames() const { return force_cpu_node_names_; }
   uint32_t MultiRotaryCacheConcatOffset() const { return multi_rotary_cache_concat_offset_; }
+  uint32_t GraphReplayDispatches() const { return graph_replay_dispatches_; }
   uint32_t KvCacheQuantizationBits() const { return kv_cache_quantization_bits_; }
   bool KvCacheQuantizationEnabled() const { return kv_cache_quantization_bits_ != 0; }
   bool EnableMatmulFp32Accumulation() const { return enable_matmul_fp32_accumulation_; }
@@ -156,6 +158,7 @@ class WebGpuExecutionProvider : public IExecutionProvider {
   DataLayout preferred_data_layout_;
   std::vector<std::string> force_cpu_node_names_;
   bool enable_graph_capture_ = false;
+  uint32_t graph_replay_dispatches_ = 0;
   bool graph_buffer_mgr_active_ = false;
   std::atomic<bool> run_active_{false};
   bool enable_int64_ = false;

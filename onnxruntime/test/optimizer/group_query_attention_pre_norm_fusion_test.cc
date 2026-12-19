@@ -686,6 +686,159 @@ TEST_F(GraphTransformationTests, GroupQueryAttentionPreNormFusionPreservesQueryS
       TransformerLevel::Level2, /*steps=*/1, pre_check, post_check));
 }
 
+TEST_F(GraphTransformationTests, GroupQueryAttentionPreNormFusionDerivesHeadSizeWhenPastKeySymbolic) {
+  auto build = [](ModelTestBuilder& builder) {
+    BuildQwenQkPostNormPattern(builder, BuildOptions{});
+    for (auto& node : builder.graph_.Nodes()) {
+      if (node.OpType() != "GroupQueryAttention") continue;
+      auto* past_key = node.MutableInputDefs()[3];
+      auto shape = *past_key->Shape();
+      shape.mutable_dim(3)->set_dim_param("kv_cache_head_size");
+      past_key->SetShape(shape);
+    }
+  };
+  ASSERT_STATUS_OK(TestGraphTransformer(
+      build, /*opset_version=*/21, *logger_, MakeCudaWebGpuTransformer(),
+      TransformerLevel::Level2, /*steps=*/1, nullptr, CheckFusedGraph));
+}
+
+TEST_F(GraphTransformationTests, GroupQueryAttentionPreNormFusionSkipsSymbolicPastKeyWhenQKHeadSizeMismatches) {
+  auto build = [](ModelTestBuilder& builder) {
+    BuildQwenQkPostNormPattern(builder, BuildOptions{});
+    for (auto& node : builder.graph_.Nodes()) {
+      if (node.OpType() != "GroupQueryAttention") continue;
+      auto* past_key = node.MutableInputDefs()[3];
+      auto past_shape = *past_key->Shape();
+      past_shape.mutable_dim(3)->set_dim_param("kv_cache_head_size");
+      past_key->SetShape(past_shape);
+      // Corrupt K's hidden dimension so Q and K disagree on derived head_size.
+      auto* k_arg = node.MutableInputDefs()[1];
+      auto k_shape = *k_arg->Shape();
+      k_shape.mutable_dim(2)->set_dim_value(kKvHidden + 8);
+      k_arg->SetShape(k_shape);
+    }
+  };
+  ASSERT_STATUS_OK(TestGraphTransformer(
+      build, /*opset_version=*/21, *logger_, MakeCudaWebGpuTransformer(),
+      TransformerLevel::Level2, /*steps=*/1, nullptr, CheckUnfusedGraph));
+}
+
+#if defined(USE_WEBGPU)
+TEST_F(GraphTransformationTests, GroupQueryAttentionPreNormFusionWebGpuLargeHeadPartialRotaryInterleaved) {
+  if (!DefaultWebGpuExecutionProvider()) {
+    GTEST_SKIP() << "WebGPU execution provider is not available.";
+  }
+  // Exercises workgroup-per-head FusedQKRotaryEmbedding with head_size > workgroup_size_x (128 > 64),
+  // non-uniform GQA head counts (4 Q, 2 KV), partial rotary (rotary_dim=64), interleaved=1,
+  // distinct Q/K epsilons, and prefill seq_len=3.
+  constexpr int64_t batch = 2, seq = 3, num_heads = 4, kv_heads = 2, head_size = 128, max_seq = 8;
+  constexpr int64_t half_rotary = 32;  // partial rotary: 64 of 128 dims rotated, 64 passthrough
+  for (bool interleaved : {false, true}) {
+    SCOPED_TRACE(MakeString("interleaved=", interleaved));
+    auto build_and_run = [&](bool fuse) -> std::vector<OrtValue> {
+      Model model("gqa_qk_norm_wg", false, ModelMetaData(), PathString(), IOnnxRuntimeOpSchemaRegistryList(),
+                  {{kOnnxDomain, 21}, {kMSDomain, 1}}, {}, *logger_);
+      auto& graph = model.MainGraph();
+      ModelTestBuilder builder(graph);
+      const int64_t q_hid = num_heads * head_size;
+      const int64_t kv_hid = kv_heads * head_size;
+      auto make_vals = [](int64_t count, float scale, int seed) {
+        std::vector<MLFloat16> v(static_cast<size_t>(count));
+        for (int64_t i = 0; i < count; ++i) {
+          v[static_cast<size_t>(i)] = MLFloat16(scale * static_cast<float>(((i * 17 + seed) % 23) - 11));
+        }
+        return v;
+      };
+      auto* q_proj = builder.MakeInput<MLFloat16>({batch, seq, q_hid}, make_vals(batch * seq * q_hid, 0.1f, 3));
+      auto* k_proj = builder.MakeInput<MLFloat16>({batch, seq, kv_hid}, make_vals(batch * seq * kv_hid, 0.1f, 7));
+      auto* v_proj = builder.MakeInput<MLFloat16>({batch, seq, kv_hid}, make_vals(batch * seq * kv_hid, 0.05f, 11));
+      auto* past_k = builder.MakeInput<MLFloat16>({batch, kv_heads, max_seq, head_size},
+                                                  std::vector<MLFloat16>(batch * kv_heads * max_seq * head_size, MLFloat16(0.0f)));
+      auto* past_v = builder.MakeInput<MLFloat16>({batch, kv_heads, max_seq, head_size},
+                                                  std::vector<MLFloat16>(batch * kv_heads * max_seq * head_size, MLFloat16(0.0f)));
+      auto* seqlens_k = builder.MakeInput<int32_t>({batch}, std::vector<int32_t>{static_cast<int32_t>(seq - 1),
+                                                                                 static_cast<int32_t>(seq - 1)});
+      auto* total_seq = builder.MakeInput<int32_t>({1}, std::vector<int32_t>{static_cast<int32_t>(seq)});
+      std::vector<MLFloat16> cos_data(max_seq * half_rotary), sin_data(max_seq * half_rotary);
+      for (int64_t p = 0; p < max_seq; ++p) {
+        for (int64_t c = 0; c < half_rotary; ++c) {
+          const float angle = static_cast<float>(p) * 0.1f + static_cast<float>(c) * 0.05f;
+          cos_data[p * half_rotary + c] = MLFloat16(std::cos(angle));
+          sin_data[p * half_rotary + c] = MLFloat16(std::sin(angle));
+        }
+      }
+      auto* cos_cache = builder.MakeInput<MLFloat16>({max_seq, half_rotary}, cos_data);
+      auto* sin_cache = builder.MakeInput<MLFloat16>({max_seq, half_rotary}, sin_data);
+      auto* q_w = builder.MakeInitializer<MLFloat16>({head_size}, make_vals(head_size, 0.15f, 19));
+      auto* k_w = builder.MakeInitializer<MLFloat16>({head_size}, make_vals(head_size, 0.12f, 29));
+      auto* rq_in = builder.MakeInitializer<int64_t>({4}, {batch, seq, num_heads, head_size});
+      auto* rk_in = builder.MakeInitializer<int64_t>({4}, {batch, seq, kv_heads, head_size});
+      auto* rq_out = builder.MakeInitializer<int64_t>({3}, {batch, seq, q_hid});
+      auto* rk_out = builder.MakeInitializer<int64_t>({3}, {batch, seq, kv_hid});
+
+      auto* q4 = builder.MakeIntermediate<MLFloat16>(std::vector<int64_t>{batch, seq, num_heads, head_size});
+      auto* qn = builder.MakeIntermediate<MLFloat16>(std::vector<int64_t>{batch, seq, num_heads, head_size});
+      auto* q3 = builder.MakeIntermediate<MLFloat16>(std::vector<int64_t>{batch, seq, q_hid});
+      builder.AddNode("Reshape", {q_proj, rq_in}, {q4}).SetExecutionProviderType(kWebGpuExecutionProvider);
+      auto& q_sln = builder.AddNode("SimplifiedLayerNormalization", {q4, q_w}, {qn});
+      q_sln.AddAttribute("axis", int64_t{-1});
+      q_sln.AddAttribute("epsilon", 1e-5f);
+      q_sln.SetExecutionProviderType(kWebGpuExecutionProvider);
+      builder.AddNode("Reshape", {qn, rq_out}, {q3}).SetExecutionProviderType(kWebGpuExecutionProvider);
+
+      auto* k4 = builder.MakeIntermediate<MLFloat16>(std::vector<int64_t>{batch, seq, kv_heads, head_size});
+      auto* kn = builder.MakeIntermediate<MLFloat16>(std::vector<int64_t>{batch, seq, kv_heads, head_size});
+      auto* k3 = builder.MakeIntermediate<MLFloat16>(std::vector<int64_t>{batch, seq, kv_hid});
+      builder.AddNode("Reshape", {k_proj, rk_in}, {k4}).SetExecutionProviderType(kWebGpuExecutionProvider);
+      auto& k_sln = builder.AddNode("SimplifiedLayerNormalization", {k4, k_w}, {kn});
+      k_sln.AddAttribute("axis", int64_t{-1});
+      k_sln.AddAttribute("epsilon", 1e-4f);
+      k_sln.SetExecutionProviderType(kWebGpuExecutionProvider);
+      builder.AddNode("Reshape", {kn, rk_out}, {k3}).SetExecutionProviderType(kWebGpuExecutionProvider);
+
+      auto* out = builder.MakeOutput<MLFloat16>(std::vector<int64_t>{batch, seq, q_hid});
+      auto* pk = builder.MakeOutput<MLFloat16>(std::vector<int64_t>{batch, kv_heads, max_seq, head_size});
+      auto* pv = builder.MakeOutput<MLFloat16>(std::vector<int64_t>{batch, kv_heads, max_seq, head_size});
+      auto& gqa = builder.AddNode("GroupQueryAttention",
+                                  {q3, k3, v_proj, past_k, past_v, seqlens_k, total_seq, cos_cache, sin_cache},
+                                  {out, pk, pv}, kMSDomain);
+      gqa.AddAttribute("num_heads", num_heads);
+      gqa.AddAttribute("kv_num_heads", kv_heads);
+      gqa.AddAttribute("do_rotary", int64_t{1});
+      gqa.AddAttribute("rotary_interleaved", int64_t{interleaved ? 1 : 0});
+      gqa.SetExecutionProviderType(kWebGpuExecutionProvider);
+      builder.SetGraphOutputs();
+      ORT_THROW_IF_ERROR(graph.Resolve());
+
+      const std::string data = model.ToProto().SerializeAsString();
+      SessionOptions options;
+      options.graph_optimization_level = TransformerLevel::Level2;
+      if (!fuse) {
+        ORT_THROW_IF_ERROR(options.config_options.AddConfigEntry(
+            kOrtSessionOptionsDisableSpecifiedOptimizers, "GroupQueryAttentionPreNormFusion"));
+      }
+      InferenceSessionWrapper session(options, GetEnvironment());
+      ORT_THROW_IF_ERROR(session.RegisterExecutionProvider(DefaultWebGpuExecutionProvider()));
+      ORT_THROW_IF_ERROR(session.Load(data.data(), static_cast<int>(data.size())));
+      ORT_THROW_IF_ERROR(session.Initialize());
+      if (fuse) {
+        ORT_THROW_IF_ERROR(CheckFusedGraphWithEpsilons(session.GetGraph(), 1e-5f, 1e-4f));
+      }
+      std::vector<OrtValue> outputs;
+      ORT_THROW_IF_ERROR(session.Run(RunOptions{}, builder.feeds_, builder.output_names_, &outputs));
+      return outputs;
+    };
+    const auto unfused = build_and_run(false);
+    const auto fused = build_and_run(true);
+    ASSERT_EQ(fused.size(), unfused.size());
+    for (size_t i = 0; i < fused.size(); ++i) {
+      const auto cmp = CompareOrtValue(fused[i], unfused[i], 1e-2, 1e-2, false);
+      EXPECT_EQ(cmp.first, COMPARE_RESULT::SUCCESS) << "output " << i << ": " << cmp.second;
+    }
+  }
+}
+#endif  // defined(USE_WEBGPU)
+
 #endif  // !defined(DISABLE_CONTRIB_OPS)
 
 }  // namespace test
