@@ -27,8 +27,9 @@ foreach(ONNXRUNTIME_DEP IN LISTS ONNXRUNTIME_DEPS_LIST)
 
       # CMake 3.31 rejects extensionless local archives before its content-aware extractor runs.
       # TODO Remove this .zip suffix handling and its addition in
-      # plugin-ep-webgpu/tools/packaging/tasks/binaries.py (and tools/ci_build/github/windows/stage_dawn_agility_sdk.py)
-      # once the minimum supported CMake accepts extensionless local archives, as CMake 4.4.2 does.
+      # plugin-ep-webgpu/tools/packaging/tasks/_binaries_windows.py (and
+      # tools/ci_build/github/windows/stage_dawn_agility_sdk.py) once the minimum supported CMake accepts extensionless
+      # local archives, as CMake 4.4.2 does.
       if(NOT EXISTS "${LOCAL_URL}" AND EXISTS "${LOCAL_URL}.zip")
         string(APPEND LOCAL_URL ".zip")
       endif()
@@ -944,6 +945,15 @@ if (onnxruntime_USE_WEBGPU)
           #      -> emdawnwebgpu_headers_gen dependency chain.
           #
           ${Patch_EXECUTABLE} --binary --ignore-whitespace -p1 < ${PROJECT_SOURCE_DIR}/patches/dawn/dawn_parallel_build_fix.patch &&
+
+          # The dawn_agility_sdk_target_arch.patch contains the following changes:
+          #
+          # - (private) Select the Agility SDK DLLs for the target architecture
+          #   Dawn picks the Agility SDK DLL architecture from CMAKE_SYSTEM_PROCESSOR. With Visual Studio generators,
+          #   that is the host processor even when cross-compiling with -A ARM64 on an x64 host, so the x64 DLLs
+          #   would be copied into an ARM64 build. This patch uses CMAKE_CXX_COMPILER_ARCHITECTURE_ID when it is set.
+          #
+          ${Patch_EXECUTABLE} --binary --ignore-whitespace -p1 < ${PROJECT_SOURCE_DIR}/patches/dawn/dawn_agility_sdk_target_arch.patch &&
 
           # Remove the test folder to speed up potential file scan operations (70k+ files not needed for build).
           # Using <SOURCE_DIR> token ensures the correct absolute path regardless of working directory.

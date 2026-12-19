@@ -25,7 +25,7 @@ from build_info import (
     create_build_info,
     write_build_info,
 )
-from tasks.binaries import build_binaries
+from tasks.binaries import CROSS_COMPILE_PLATFORMS, build_binaries
 from tasks.foundry_local import package_foundry_local_zips
 from tasks.nuget import build_nuget_assembly, package_nuget, test_nuget
 from tasks.wheel import package_wheel, test_wheel
@@ -73,6 +73,15 @@ def _add_platforms_arg(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_target_platform_arg(parser: argparse.ArgumentParser, help_text: str) -> None:
+    parser.add_argument(
+        "--target-platform",
+        choices=SUPPORTED_PLATFORMS,
+        metavar="PLATFORM",
+        help=f"{help_text} (default: the host platform)",
+    )
+
+
 def _add_task(subparsers, name: str, summary: str, description: str) -> argparse.ArgumentParser:
     return subparsers.add_parser(
         name, help=summary, description=description, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -84,8 +93,9 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         description=__doc__,
         epilog=(
             f"Platform IDs: {', '.join(SUPPORTED_PLATFORMS)}.\n"
-            "Tasks that build or package for one platform use the host platform, so run them on a native host (or, for\n"
-            "Linux, in the build container) with a native Python.\n"
+            "Tasks that build or package for one platform use the host platform by default, so run them on a native\n"
+            "host (or, for Linux, in the build container) with a native Python. build-binaries and package-wheel can\n"
+            "target some other platforms with --target-platform.\n"
             "\n"
             "Task dependencies:\n"
             "  create-build-info\n"
@@ -121,10 +131,10 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     p = _add_task(
         subparsers,
         "build-binaries",
-        summary="Build the plugin EP for the host platform and collect the native binaries.",
+        summary="Build the plugin EP for a platform and collect the native binaries.",
         description=(
-            "Builds the plugin EP for the host platform with tools/ci_build/build.py and collects its files in the\n"
-            "<host platform> subdirectory of the output binaries directory:\n"
+            "Builds the plugin EP for the target platform with tools/ci_build/build.py and collects its files in the\n"
+            "<target platform> subdirectory of the output binaries directory:\n"
             f"  {BUILD_INFO_FILENAME:<19}the build info, plus the platform\n"
             "  bin/               the native binaries that ship: onnxruntime_providers_webgpu.dll, dxcompiler.dll and\n"
             "                     D3D12/ (the Agility SDK runtime) on Windows, libonnxruntime_providers_webgpu.so on\n"
@@ -138,8 +148,12 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
             "e.g. options that depend on the CI environment. The task's own options, such as the config and the plugin\n"
             "EP version, take precedence over them.\n"
             "\n"
+            "The target platform defaults to the host platform. Cross-compiling is supported for:\n"
+            + "".join(f"  {target} on {host}\n" for host, target in CROSS_COMPILE_PLATFORMS)
+            + "A Windows arm64 cross build also builds DXC's tablegen tools for the host in <build-dir>/<config>/host_tools.\n"
+            "\n"
             "On Windows, the task first gets the pinned Dawn Agility SDK package through the NuGet sources, so\n"
-            "nuget.exe must be on PATH. The task checks that each binary matches the host architecture."
+            "nuget.exe must be on PATH. The task checks that each binary matches the target architecture."
         ),
     )
     _add_input_dir_arg(p, "build-info", "create-build-info", f"Directory containing {BUILD_INFO_FILENAME}.")
@@ -148,8 +162,9 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         "--output-binaries-dir",
         required=True,
         type=_path,
-        help="Directory to collect the binaries in. Its <host platform> subdirectory must be empty or not exist.",
+        help="Directory to collect the binaries in. Its <target platform> subdirectory must be empty or not exist.",
     )
+    _add_target_platform_arg(p, "Platform to build the binaries for.")
     _add_ort_source_dir_arg(p)
     _add_nuget_config_arg(p)
     p.add_argument("build_py_args", nargs="*", metavar="-- BUILD_PY_ARGS", help="Extra build.py arguments.")
@@ -157,14 +172,16 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     p = _add_task(
         subparsers,
         "package-wheel",
-        summary="Package the host platform binaries into a Python wheel.",
+        summary="Package a platform's binaries into a Python wheel.",
         description=(
-            "Packages the host platform's binaries from build-binaries into an onnxruntime-ep-webgpu wheel. The host\n"
-            "platform determines the wheel's platform tag."
+            "Packages the target platform's binaries from build-binaries into an onnxruntime-ep-webgpu wheel with the\n"
+            "target platform's tag. The target platform defaults to the host platform. On a Windows host, the target\n"
+            "platform can be another Windows platform."
         ),
     )
-    _add_input_dir_arg(p, "binaries", "build-binaries", "Directory containing the binaries of the host platform.")
+    _add_input_dir_arg(p, "binaries", "build-binaries", "Directory containing the binaries of the target platform.")
     _add_output_dir_arg(p, "wheel", "Directory to write the wheel to.")
+    _add_target_platform_arg(p, "Platform of the wheel.")
 
     p = _add_task(
         subparsers,
@@ -265,9 +282,10 @@ def _run_task(args: argparse.Namespace) -> None:
             args.ort_source_dir,
             args.build_py_args,
             args.nuget_config,
+            args.target_platform,
         )
     elif args.task == "package-wheel":
-        package_wheel(args.input_binaries_dir, args.output_wheel_dir)
+        package_wheel(args.input_binaries_dir, args.output_wheel_dir, args.target_platform)
     elif args.task == "test-wheel":
         test_wheel(args.input_wheel_dir)
     elif args.task == "build-nuget-assembly":
