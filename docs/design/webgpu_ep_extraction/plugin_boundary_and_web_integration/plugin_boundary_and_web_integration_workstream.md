@@ -33,64 +33,51 @@ does not own WebGPU kernels, Dawn, shader tooling, or the provider's standalone 
 - Native hosts can load WebGPU as an optional plugin without core ORT packages depending on it.
 - The built-in WebGPU EP is removed after parity is demonstrated.
 
-## Generic static plugin registration
+## Static plugin registration
 
-The static plugin facility accepts linked factory entry points and reuses the existing dynamic plugin path after
-library loading and symbol lookup.
+ORT core can register a statically linked plugin EP through the same factory lifecycle as a shared plugin library,
+skipping only library loading and symbol lookup. This is implemented in PR #32395: ORT core keeps a build-time list of
+linked factory entry points and registers them during `OrtEnv` creation. WebGPU is built this way with
+`--use_webgpu static_plugin`.
 
-The design must address:
+Static registration exists only because `onnxruntime-web` cannot load EP libraries dynamically. If it gains that
+ability, it would load the WebGPU plugin like other hosts do, and static registration would no longer be needed.
+Scenarios that `onnxruntime-web` cannot reach are therefore unsupported, even where native static-plugin builds, which
+are used for testing, can reach them:
 
-- Unique internal entry-point names when multiple static plugins are linked.
-- Factory, device, allocator, data-transfer, and process-global lifetimes.
-- Registration timing relative to environment creation.
-- Cleanup when there is no dynamic-library unload event.
-- Reduced and extended-minimal builds.
-- Dead-code elimination for statically linked providers.
-- Diagnostics for incompatible or duplicate registrations.
+- **Environment recreation:** `onnxruntime-web` creates its environment once and never releases it.
+- **Unregistration:** `onnxruntime-web` does not expose the API to register or unregister EP libraries.
+- **Multiple static plugin EPs in one binary:** `onnxruntime-web` links only the WebGPU EP. Plugins built on the EP
+  API adapter would also share header-defined globals, such as the adapter's default logger.
 
-The facility must be generic. Validation with a non-WebGPU test plugin is deferred: WebGPU is currently the only
-statically linked plugin EP, so this is tracked as a test gap rather than a completed criterion.
-
-The detailed design and validation summary are in
-[Static Plugin EP Registration](static_plugin_ep_registration_design.md).
+Minimal builds are rejected at configure time, since they exclude the plugin EP infrastructure. The design decisions,
+limitations, and validation results are in [Static Plugin EP Registration](static_plugin_ep_registration_design.md).
 
 ## Process-global ownership and teardown
 
-Static registration removes the dynamic-library unload boundary. In the shared plugin, `ReleaseEpFactory` cleans up
+Static linking removes the dynamic-library unload boundary. In the shared plugin, `ReleaseEpFactory` cleans up
 process-global state: it clears the global WebGPU contexts and kernel-registry caches, destroys the global logger
-wrapper, and shuts down protobuf. In a statically linked process, state the host owns must survive that call.
+wrapper, and shuts down protobuf. In a statically linked process, state the host owns must survive that call, so
+`ReleaseEpFactory` must release only state the factory owns. A prototype that executes correctly but retains unsafe
+dynamic cleanup behavior does not satisfy static parity.
 
-Before static WebGPU parity is considered complete, classify every process-global subsystem as:
+There is one WebGPU factory per environment. Because `onnxruntime-web` never releases its environment, its factory is
+never released or replaced.
 
-- Factory-owned and released with the factory.
-- Host-owned and never finalized by the provider.
+Current state of each subsystem:
 
-Current state:
+- **Protobuf** is host-owned. Its shutdown is compiled out of static builds.
+- **The logger** is host-owned. The provider keeps only a non-owning wrapper around the `OrtLogger` that ORT passes to
+  `CreateEpFactories`, and destroys the wrapper in `ReleaseEpFactory` without affecting the host logger.
+- **The kernel-registry caches** are factory-owned. The built-in EP is compiled out of the static build, so only the
+  plugin uses them.
+- **The WebGPU contexts** are not yet settled. `ReleaseEpFactory` releases them, but `onnxruntime-web` also reads them
+  through a private call, `OrtGetWebGpuDevice`. That is safe today only because the factory is never released. Their
+  ownership depends on the [browser bridge](#browserwasm-bridge) replacing that call.
 
-- Protobuf is host-owned. Its shutdown is compiled out of static builds, as decided in D3 of
-  [Static Plugin EP Registration](static_plugin_ep_registration_design.md).
-- The WebGPU contexts, kernel-registry caches, and logger wrapper are released by `ReleaseEpFactory` in both linkage
-  modes. Confirm that they are factory-owned in the static build, meaning that nothing outside the provider uses them.
-
-Static registration creates one WebGPU factory per environment, during `OrtEnv` creation. Teardown must still handle a
-factory being released and later replaced:
-
-- **Environment recreation:** after the environment is released, a new environment creates a new factory, which must
-  reinitialize everything the previous release cleared. This is untested.
-- **Unregistration:** `UnregisterExecutionProviderLibrary` accepts the static registration and releases the factory
-  while the environment, and possibly sessions using the provider, stay alive. The provider cannot be registered again
-  until the environment is recreated. The intended behavior is undecided.
-- **Partial initialization failure:** state created before a failure must be released without affecting a later
-  attempt.
-- **Browser worker and process exit:** teardown must be safe when a worker or the process ends.
-- **Logging:** releasing the provider's logger wrapper must not invalidate the host logger.
-
-Multiple statically linked plugin EPs in one binary are a known limitation and are not supported. Plugins built on the
-EP API adapter would share header-defined globals such as the adapter's default logger, so releasing one plugin's
-factory would destroy state the other uses.
-
-`ReleaseEpFactory` must release only state whose ownership and last-user condition are established. A prototype that
-executes correctly but retains unsafe dynamic cleanup behavior does not satisfy static parity.
+Partial initialization failure must also be handled: state the provider creates before a failure must be released
+without affecting a later attempt. On the ORT side, failed static registration already rolls back and unpublishes the
+environment.
 
 ## WebGPU plugin-path parity
 
@@ -123,7 +110,10 @@ not be moved into ORT's public API merely to simplify extraction.
 
 Likely investigation areas include:
 
-- External-data loading in WebAssembly.
+- External-data loading in WebAssembly. This is a confirmed gap: the static plugin cannot expose the built-in EP's
+  direct external-initializer loading through the current EP ABI, so GPU-targeted external weights are staged
+  through the WebAssembly heap. #33937 proposed an optional `OrtEp::CreateExternalDataLoader` callback for this and
+  was closed without merging.
 - Graph and model information needed during capability discovery or compilation.
 - Device tensors and externally owned buffers.
 - Reduced-operator configuration.
@@ -152,23 +142,28 @@ The provider repository should own WebGPU-specific behavior. The boundary must d
 
 The bridge should not expose unrelated ORT private implementation details.
 
+Today `onnxruntime-web` crosses this boundary through a private interface: `OrtGetWebGpuDevice` in
+`onnxruntime/wasm/api.cc` calls the provider-internal `onnxruntime::webgpu::GetDevice()`, and `post-webgpu.js` uses it
+to obtain the `GPUDevice` for a session and for external buffer uploads. The bridge must replace that call.
+
 ## Work packages
 
 1. **Size and latency baselines — In progress:** measure `onnxruntime-web` WebAssembly size and inference latency,
    and native inference latency, on the built-in EP while it still exists. Cover each native WebGPU WebAssembly
-   build: the reduced Asyncify build (`/webgpu`), the JSPI build (`/jspi`), and the full Asyncify build planned as the
-   default bundle in the
-   [JSEP to WebGPU EP migration](../../onnxruntime_web_jsep_to_webgpu_ep_migration.md).
+   build: the reduced Asyncify build, the JSPI build, and the full Asyncify build planned for the default bundle in the
+   [JSEP to WebGPU EP migration](../../onnxruntime_web_jsep_to_webgpu_ep_migration.md). That plan's build
+   configuration section records sizes of the built-in reduced and full Asyncify builds on a pinned toolchain; no
+   JSPI size, latency, or plugin comparison has been recorded.
 2. **Static registration core — Implemented in PR #32395:** contract-test generic static factory registration.
-   Multiple static plugins in one binary are unsupported; see
-   [Process-global ownership and teardown](#process-global-ownership-and-teardown).
+   Multiple static plugins in one binary are unsupported; see [Static plugin registration](#static-plugin-registration).
 3. **Global lifetime contract — In progress:** inventory process-global state and implement safe ownership and
    teardown rules.
 4. **Emscripten prototype — Done:** compile the plugin path statically and run it in a browser. Production ORT Web
    migration remains separate work.
 5. **Gap inventory triage — Not started:** convert private-dependency findings into public API or provider-owned
-   actions.
-6. **Browser bridge — Not started:** specify and prototype object and lifetime exchange.
+   actions. Known inputs include Wasm external-data loading and the `OrtGetWebGpuDevice` host call.
+6. **Browser bridge — Not started:** specify and prototype object and lifetime exchange, replacing
+   `OrtGetWebGpuDevice`.
 7. **Parity and retirement — In progress:** run the existing suite through the plugin path and remove the built-in
    EP from `onnxruntime-web` after ORT Web parity is demonstrated. Removing the built-in EP from other consumers is
    owned by the
@@ -199,7 +194,6 @@ the numbers can no longer be captured.
 
 - Static and dynamic WebGPU builds use the same provider implementation and public API boundary.
 - Factory release and environment teardown do not release process-global state owned or used by ORT.
-- An environment using static WebGPU can be torn down, recreated, and used again in the same process.
 - Static WebGPU does not shut down host-owned protobuf or logging state.
 - A WebGPU model executes through static registration in `onnxruntime-web`.
 - Existing plugin-path tests are blocking and detect fallback.
@@ -211,13 +205,7 @@ the numbers can no longer be captured.
   the native shared-library plugin.
 - The built-in WebGPU EP is removed from `onnxruntime-web`.
 
-## Resolved decisions
-
-- Should static factories be registered before environment creation, or through environment construction options?
-  Neither. ORT core registers them during `OrtEnv` creation, after the environment is constructed and published.
-  See [Static Plugin EP Registration](static_plugin_ep_registration_design.md).
-
 ## Open questions
 - Which private-dependency findings require a public plugin EP API addition rather than a provider-owned replacement?
-- What should unregistering a statically linked plugin EP do: be rejected, be documented as unsupported, or be
-  supported until the environment is recreated?
+- Should Wasm external-data loading be restored through a new plugin EP API, as #33937 proposed, or through a
+  provider-owned mechanism?

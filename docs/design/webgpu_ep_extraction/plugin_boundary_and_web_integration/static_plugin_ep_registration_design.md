@@ -93,8 +93,8 @@ shared module owns the state it initializes; a static plugin shares that state w
 The existing WebGPU cleanup in `ort_env.cc` remains for the built-in EP build. It already compiles out for the static
 plugin configuration because that configuration defines `ORT_USE_EP_API_ADAPTERS`.
 
-Static linking has no library unload, so process-global state survives unregistration. A complete regression test
-must register, run, tear down the environment, recreate it, and run again.
+Static linking has no library unload, so process-global state survives unregistration. Environment recreation and
+unregistration are unsupported for static plugins; see [Limitations and follow-ups](#limitations-and-follow-ups).
 
 ### D4: One new durable build option
 
@@ -189,11 +189,15 @@ The macro is generic rather than WebGPU-specific because `ep/api.h` is shared wi
 
 ## Limitations and follow-ups
 
+Static linking is intended only for `onnxruntime-web`. Scenarios that `onnxruntime-web` cannot reach are unsupported,
+even where native static-plugin test builds can reach them.
+
 | Item | State |
 | --- | --- |
-| Environment recreation | Untested. Existing unit-test binaries retain the process-singleton `OrtEnv`; a dedicated process is needed to exercise register, run, tear down, recreate, and run again. |
-| Unregistering a static plugin EP | Not rejected. `UnregisterExecutionProviderLibrary` accepts the static registration name and releases the factory, but the provider cannot be registered again until the environment is recreated. The intended behavior is undecided. |
-| Multiple static plugin EPs | Unsupported; static linking is intended only for `onnxruntime-web`. WebGPU is the only registry entry, so prefix uniqueness and registration ordering are untested. Plugins built on the EP API adapter would also share header-defined globals such as the adapter's default logger, so releasing one factory would affect the other. |
+| Environment recreation | Unsupported; `onnxruntime-web` never releases its environment. A recreated environment registers the static plugin again automatically, but this is untested. |
+| Unregistering a static plugin EP | Unsupported; `onnxruntime-web` does not expose EP library registration. `UnregisterExecutionProviderLibrary` accepts the static registration name and releases the factory, and the provider cannot be registered again through the API, because registration takes a library path. |
+| Multiple static plugin EPs | Unsupported. WebGPU is the only registry entry, so prefix uniqueness and registration ordering are untested. Plugins built on the EP API adapter would also share header-defined globals such as the adapter's default logger, so releasing one factory would affect the other. |
+| WebGPU context ownership in `onnxruntime-web` | Unsettled. `ReleaseEpFactory` releases the WebGPU contexts, but `OrtGetWebGpuDevice` in `onnxruntime/wasm/api.cc` reads them through the provider-internal `onnxruntime::webgpu::GetDevice()`. This is safe only because `onnxruntime-web` never releases the factory, and the private call is to be replaced by the browser bridge. |
 | Minimal builds | Unsupported and rejected at configure time because they exclude plugin EP infrastructure. |
 | ORT Web production migration | Deferred. The shipping Wasm configuration still uses the built-in EP. |
 | Dawn shared-library mode | Remains incompatible with the EP API adapter configuration. |
