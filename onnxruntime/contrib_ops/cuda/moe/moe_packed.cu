@@ -186,15 +186,32 @@ __global__ __launch_bounds__(kWarpsPerBlock * 32) void SigmoidBiasRoutingKernel(
   if (row >= rows) return;
   uint32_t choices[16];
   float probs[16];
+  // Issue every load before any math so that a lane's 32 global reads overlap instead of serializing.
+  const T* row_logits = logits + static_cast<int64_t>(row) * experts;
+  float x[16];
+  float b[16];
+#pragma unroll
+  for (int slot = 0; slot < 16; ++slot) {
+    const int expert = lane + 32 * slot;
+    x[slot] = expert < experts ? gguf_cuda::CudaTypeToFloat<T>(__ldg(row_logits + expert)) : 0.0f;
+  }
+  if (bias != nullptr) {
+#pragma unroll
+    for (int slot = 0; slot < 16; ++slot) {
+      const int expert = lane + 32 * slot;
+      b[slot] = expert < experts ? __ldg(bias + expert) : 0.0f;
+    }
+  } else {
+#pragma unroll
+    for (int slot = 0; slot < 16; ++slot) b[slot] = 0.0f;
+  }
 #pragma unroll
   for (int slot = 0; slot < 16; ++slot) {
     const int expert = lane + 32 * slot;
     if (expert < experts) {
-      const float x = gguf_cuda::CudaTypeToFloat<T>(logits[static_cast<int64_t>(row) * experts + expert]);
-      const float p = 1.0f / (1.0f + expf(-x));
-      const float sel = p + (bias ? __ldg(bias + expert) : 0.0f);
+      const float p = 1.0f / (1.0f + expf(-x[slot]));
       probs[slot] = p;
-      choices[slot] = FullScoreRank(sel);
+      choices[slot] = FullScoreRank(p + b[slot]);
     } else {
       probs[slot] = 0.0f;
       choices[slot] = 0u;
@@ -203,30 +220,57 @@ __global__ __launch_bounds__(kWarpsPerBlock * 32) void SigmoidBiasRoutingKernel(
   int selected = 0;
   float selected_weight = 0.0f;
   float sum = 0.0f;
+  // Lane-local argmax as a pairwise tree over static slots (a dynamically indexed register array would live in local
+  // memory); the right operand wins only on a strictly larger key, so ties keep the smaller expert.
+  const auto lane_best = [&](uint32_t& best_key, int& best_slot) {
+    uint32_t k_tree[16];
+    int s_tree[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      k_tree[i] = choices[i];
+      s_tree[i] = i;
+    }
+#pragma unroll
+    for (int width = 1; width < 16; width <<= 1) {
+#pragma unroll
+      for (int i = 0; i + width < 16; i += 2 * width) {
+        const bool right = k_tree[i + width] > k_tree[i];
+        k_tree[i] = right ? k_tree[i + width] : k_tree[i];
+        s_tree[i] = right ? s_tree[i + width] : s_tree[i];
+      }
+    }
+    best_key = k_tree[0];
+    best_slot = s_tree[0];
+  };
+  uint32_t lane_key;
+  int lane_slot;
+  lane_best(lane_key, lane_slot);
   for (int rank = 0; rank < k; ++rank) {
-    uint32_t best = 0u;
-    int expert = 512;
+    // The largest key, then the smallest expert holding it (valid scores rank above the 0 of taken/absent slots).
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t best = __reduce_max_sync(0xffffffffu, lane_key);
+    const int expert = static_cast<int>(
+        __reduce_min_sync(0xffffffffu, lane_key == best ? static_cast<uint32_t>(lane + 32 * lane_slot) : 0xffffffffu));
+#else
+    uint32_t best = lane_key;
 #pragma unroll
-    for (int slot = 0; slot < 16; ++slot) {
-      if (choices[slot] > best) {
-        best = choices[slot];
-        expert = lane + 32 * slot;
-      }
-    }
+    for (int offset = 16; offset > 0; offset >>= 1) best = max(best, __shfl_xor_sync(0xffffffffu, best, offset));
+    uint32_t win = lane_key == best ? static_cast<uint32_t>(lane + 32 * lane_slot) : 0xffffffffu;
 #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-      const uint32_t other = __shfl_xor_sync(0xffffffffu, best, offset);
-      const int other_expert = __shfl_xor_sync(0xffffffffu, expert, offset);
-      if (other > best || (other == best && other_expert < expert)) {
-        best = other;
-        expert = other_expert;
-      }
-    }
+    for (int offset = 16; offset > 0; offset >>= 1) win = min(win, __shfl_xor_sync(0xffffffffu, win, offset));
+    const int expert = static_cast<int>(win);
+#endif
     float weight = 0.0f;
     if ((expert & 31) == lane) {
       const int slot = expert >> 5;
-      weight = probs[slot];
-      choices[slot] = 0u;
+#pragma unroll
+      for (int i = 0; i < 16; ++i) {
+        if (i == slot) {
+          weight = probs[i];
+          choices[i] = 0u;
+        }
+      }
+      lane_best(lane_key, lane_slot);
     }
     weight = __shfl_sync(0xffffffffu, weight, expert & 31);
     sum += weight;
@@ -472,7 +516,8 @@ __device__ __forceinline__ CudaT EvalMoEPackedFc1Activation(
   const float g_val = gguf_cuda::CudaTypeToFloat<CudaT>(gguf_cuda::FloatToCudaType<CudaT>(g_raw));
   const float u_val = gguf_cuda::CudaTypeToFloat<CudaT>(gguf_cuda::FloatToCudaType<CudaT>(u_raw));
   if (p.relu_squared) {
-    const float pos = g_val < 0.0f ? 0.0f : g_val;
+    const float clamped = p.relu2_softcap > 0.0f ? p.relu2_softcap * tanhf(g_val / p.relu2_softcap) : g_val;
+    const float pos = clamped < 0.0f ? 0.0f : clamped;
     return gguf_cuda::FloatToCudaType<CudaT>(pos * pos);
   }
   if (p.situ_activation) {

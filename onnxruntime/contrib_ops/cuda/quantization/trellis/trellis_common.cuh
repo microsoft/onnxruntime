@@ -319,6 +319,66 @@ __device__ __forceinline__ void LoadLaneWordsUnaligned(const uint8_t* tile_bytes
       meta, [tile_bytes](uint32_t idx) { return gguf_cuda::ReadU32Dev(tile_bytes + 4u * idx); }, words);
 }
 
+template <int kRateCode>
+__device__ __forceinline__ void ExtractWordsFromSingleReg(uint32_t reg, const LaneBitMeta<kRateCode>& meta,
+                                                          uint32_t (&words)[LaneBitMeta<kRateCode>::kLoadWords]) {
+  static_assert(RateTraits<kRateCode>::kTileWords <= 32, "ExtractWordsFromSingleReg requires kTileWords <= 32");
+  LoadLaneWordsImpl<kRateCode>(
+      meta, [reg](uint32_t idx) { return __shfl_sync(0xffffffffu, reg, static_cast<int>(idx)); }, words);
+}
+
+// Coalesced warp-level tile load from global memory: loads each unique 32-bit word once across the 32 lanes and
+// distributes per-lane words via __shfl_sync (4x fewer L1/TEX requests at 3.5 bpw, zero alignment branches).
+template <int kRateCode>
+__device__ __forceinline__ void LoadLaneWordsCoalesced(const uint8_t* tile_bytes, const LaneBitMeta<kRateCode>& meta,
+                                                       int lane,
+                                                       uint32_t (&words)[LaneBitMeta<kRateCode>::kLoadWords]) {
+  constexpr int kTileWords = RateTraits<kRateCode>::kTileWords;
+  if ((reinterpret_cast<uintptr_t>(tile_bytes) & 3u) == 0u) {
+    const uint32_t* tw = reinterpret_cast<const uint32_t*>(tile_bytes);
+    if constexpr (kTileWords <= 32) {
+      const uint32_t reg = (lane < kTileWords) ? __ldg(tw + lane) : 0u;
+      ExtractWordsFromSingleReg<kRateCode>(reg, meta, words);
+    } else {
+      const uint32_t r0 = __ldg(tw + lane);
+      const uint32_t r1 = (lane + 32 < kTileWords) ? __ldg(tw + lane + 32) : 0u;
+      LoadLaneWordsImpl<kRateCode>(
+          meta,
+          [r0, r1](uint32_t idx) {
+            const uint32_t v0 = __shfl_sync(0xffffffffu, r0, static_cast<int>(idx & 31u));
+            const uint32_t v1 = __shfl_sync(0xffffffffu, r1, static_cast<int>(idx & 31u));
+            return idx < 32u ? v0 : v1;
+          },
+          words);
+    }
+    return;
+  }
+  LoadLaneWordsUnaligned<kRateCode>(tile_bytes, meta, words);
+}
+
+// Bank-conflict-free warp-level tile load from SMEM via coalesced LDS + __shfl_sync.
+template <int kRateCode>
+__device__ __forceinline__ void LoadLaneWordsSmemCoalesced(const uint32_t* tile_words,
+                                                           const LaneBitMeta<kRateCode>& meta, int lane,
+                                                           uint32_t (&words)[LaneBitMeta<kRateCode>::kLoadWords]) {
+  constexpr int kTileWords = RateTraits<kRateCode>::kTileWords;
+  if constexpr (kTileWords <= 32) {
+    const uint32_t reg = (lane < kTileWords) ? tile_words[lane] : 0u;
+    ExtractWordsFromSingleReg<kRateCode>(reg, meta, words);
+  } else {
+    const uint32_t r0 = tile_words[lane];
+    const uint32_t r1 = (lane + 32 < kTileWords) ? tile_words[lane + 32] : 0u;
+    LoadLaneWordsImpl<kRateCode>(
+        meta,
+        [r0, r1](uint32_t idx) {
+          const uint32_t v0 = __shfl_sync(0xffffffffu, r0, static_cast<int>(idx & 31u));
+          const uint32_t v1 = __shfl_sync(0xffffffffu, r1, static_cast<int>(idx & 31u));
+          return idx < 32u ? v0 : v1;
+        },
+        words);
+  }
+}
+
 // Extracts the 8 16-bit trellis states for this lane (ring positions 8*lane..8*lane+7) from pre-loaded tile words.
 template <int kRateCode>
 __device__ __forceinline__ void ExtractTileStates(const uint32_t (&words)[LaneBitMeta<kRateCode>::kLoadWords],
