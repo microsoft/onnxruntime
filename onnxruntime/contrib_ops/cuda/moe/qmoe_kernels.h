@@ -118,6 +118,10 @@ cudaError_t LaunchQMoEOffloadScatter(
 cudaError_t LaunchQMoEOffloadMetadata(
     float* unit_scales, int* identity_permutation, int route_count, cudaStream_t stream);
 
+// rebased[i] = ids[i] - base, used to address a contiguous slot group as experts [0, group_size).
+cudaError_t LaunchQMoEOffloadRebaseIds(
+    const int* ids, int* rebased, int count, int base, cudaStream_t stream);
+
 cudaError_t LaunchQMoEOffloadSourceRows(
     int* source_rows, int route_count, int k, cudaStream_t stream);
 

@@ -254,6 +254,15 @@ class QMoEOffload final : public onnxruntime::cuda::CudaKernel, public MoEBase {
   std::array<uint64_t, 6> v4_bank_offsets_{};
   bool nvfp4_mode_ = false;
   bool mxfp4_mode_ = false;
+  // MXFP4 relu2 (GPU-only): FC1 width is I instead of 2*I and the activation is relu2 instead of fused SwiGLU.
+  bool relu2_mode_ = false;
+  // MXFP4 relu2 prefill: slot groups of up to relu2_dense_group_ experts are dequantized to T and run through a dense
+  // grouped GEMM once a wave carries at least relu2_dense_min_routes_ routes. 0 disables the dense path.
+  int relu2_dense_group_ = 0;
+  int relu2_dense_min_routes_ = 256;
+  int fc1_mult_ = 2;
+  // FP4 banks are K-packed row-major ([E, N, K/2]) unless the MXFP4 relu2 schema N-packed layout is used.
+  bool fp4_row_major_ = true;
   bool int4_bank_mode_ = false;
   bool int3_bank_mode_ = false;
   bool int2_bank_mode_ = false;
@@ -506,6 +515,7 @@ class QMoEOffload final : public onnxruntime::cuda::CudaKernel, public MoEBase {
   mutable InlinedVector<int> expert_to_slot_;
   mutable InlinedVector<int> wave_experts_;
   std::unique_ptr<onnxruntime::llm::kernels::cutlass_kernels::CutlassMoeFCRunnerInterface> runner_;
+  std::unique_ptr<onnxruntime::llm::kernels::cutlass_kernels::CutlassMoeFCRunnerInterface> relu2_dense_runner_;
   mutable std::mutex mutex_;
   mutable bool stream_failed_ = false;
 
