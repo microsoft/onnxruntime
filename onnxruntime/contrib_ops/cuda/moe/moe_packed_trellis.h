@@ -59,7 +59,8 @@ Status LaunchMoEPackedExl3Tiles(
     bool use_prefill_64 = false,
     bool use_prefill_128 = false,
     void* prefill_act_ws = nullptr,
-    size_t prefill_act_ws_bytes = 0);
+    size_t prefill_act_ws_bytes = 0,
+    bool fc2_out_scratch = true);
 
 template <typename CudaT>
 Status LaunchMoEPackedCptcTiles(
@@ -82,7 +83,8 @@ Status LaunchMoEPackedCptcTiles(
     bool use_prefill_64 = false,
     bool use_prefill_128 = false,
     void* prefill_act_ws = nullptr,
-    size_t prefill_act_ws_bytes = 0);
+    size_t prefill_act_ws_bytes = 0,
+    bool fc2_out_scratch = true);
 #else
 inline bool MoEPackedExl3Supported(const MoEPackedParams&) { return false; }
 inline bool MoEPackedCptcSupported(const MoEPackedParams&) { return false; }
@@ -99,7 +101,7 @@ inline Status LaunchMoEPackedExl3Tiles(
     cudaStream_t, const CudaT*, const uint8_t*, const uint8_t*, const uint8_t*, const int*, const MoEPackedTile*,
     const int*, int, const MoEPackedParams&, CudaT*, CudaT*, const uint8_t* const* = nullptr,
     const uint8_t* const* = nullptr, const uint8_t* const* = nullptr, bool = false, bool = false,
-    bool = false, void* = nullptr, size_t = 0) {
+    bool = false, void* = nullptr, size_t = 0, bool = true) {
   return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED, "MoEPacked trellis experts require onnxruntime_USE_TRELLIS=ON");
 }
 template <typename CudaT>
@@ -107,7 +109,7 @@ inline Status LaunchMoEPackedCptcTiles(
     cudaStream_t, const CudaT*, const uint8_t*, const uint8_t*, const uint8_t*, const int*, const MoEPackedTile*,
     const int*, int, const MoEPackedParams&, CudaT*, CudaT*, const uint8_t* const* = nullptr,
     const uint8_t* const* = nullptr, const uint8_t* const* = nullptr, bool = false, bool = false,
-    bool = false, void* = nullptr, size_t = 0) {
+    bool = false, void* = nullptr, size_t = 0, bool = true) {
   return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED, "MoEPacked CPTC experts require onnxruntime_USE_TRELLIS=ON");
 }
 #endif

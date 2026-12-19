@@ -1173,9 +1173,10 @@ class TestDynamicSparseAttentionKvStreaming(unittest.TestCase):
             # differ by ~1 BF16 ULP on some GPUs; stale hot-cache blocks would produce much larger errors.
             torch.testing.assert_close(dut_out.float(), ref_out.float(), atol=1e-2, rtol=1e-2)
 
-        # 1. Warmup + capture on this thread, after the PyTorch-created inputs are ready.
+        # 1. Warmup + capture on this thread, after the PyTorch-created inputs are ready. The CUDA EP runs two regular
+        # warmup runs before it captures, so the third run captures the graph before the eager update below.
         torch.cuda.synchronize()
-        for _ in range(2):
+        for _ in range(3):
             ref_sess.run_with_iobinding(b_ref)
             dut_sess.run_with_iobinding(b_dut)
         torch.cuda.synchronize()
