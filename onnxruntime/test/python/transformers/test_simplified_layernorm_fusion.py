@@ -209,6 +209,52 @@ class TestSimplifiedLayerNormFusion(unittest.TestCase):
         os.remove(expected_model_filename)
         os.remove(original_model_filename)
 
+    def test_reduction_axes_and_square(self):
+        for opset in (17, 18):
+            for axes, square, should_fuse in (
+                ([-1], "Pow", True),
+                ([2], "Pow", True),
+                ([1], "Pow", False),
+                ([-2], "Pow", False),
+                ([1, 2], "Pow", False),
+                ([-1], "Mul", True),
+                ([-1], "product", False),
+            ):
+                with self.subTest(opset=opset, axes=axes, square=square):
+                    model = self.create_test_model("GraphInput", 0, self.create_initializers())
+                    model.opset_import.append(helper.make_opsetid("", opset))
+                    power, mean = model.graph.node[:2]
+                    if square != "Pow":
+                        power.op_type = "Mul"
+                        power.input[1] = "D" if square == "Mul" else "scale"
+                    mean.attribute.append(helper.make_attribute("keepdims", 1))
+                    if opset < 18:
+                        mean.attribute.append(helper.make_attribute("axes", axes))
+                    else:
+                        model.graph.initializer.append(helper.make_tensor("axes", TensorProto.INT64, [len(axes)], axes))
+                        mean.input.append("axes")
+
+                    onnx.checker.check_model(model)
+                    optimized = optimize_model(model, model_type="bert", opt_level=0)
+                    self.assertEqual(
+                        len(optimized.get_nodes_by_op_type("SimplifiedLayerNormalization")), int(should_fuse)
+                    )
+                    self.assertEqual(len(optimized.get_nodes_by_op_type("ReduceMean")), int(not should_fuse))
+
+    def test_overridable_reduction_axis(self):
+        model = self.create_test_model("GraphInput", 0, self.create_initializers())
+        model.opset_import.append(helper.make_opsetid("", 18))
+        mean = model.graph.node[1]
+        mean.attribute.append(helper.make_attribute("keepdims", 1))
+        mean.input.append("axes")
+        model.graph.initializer.append(helper.make_tensor("axes", TensorProto.INT64, [1], [-1]))
+        model.graph.input.append(helper.make_tensor_value_info("axes", TensorProto.INT64, [1]))
+        onnx.checker.check_model(model)
+
+        optimized = optimize_model(model, model_type="bert", opt_level=0)
+        self.assertEqual(len(optimized.get_nodes_by_op_type("SimplifiedLayerNormalization")), 0)
+        self.assertEqual(len(optimized.get_nodes_by_op_type("ReduceMean")), 1)
+
     # sim_ln_nodes_1
     def test_simplified_layernorm_add_idx1(self):
         start_node_type = "Add"
