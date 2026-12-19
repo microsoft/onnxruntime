@@ -216,9 +216,12 @@ __device__ __forceinline__ void KvEncodeInt8PerTokenHeadRowWarp(
   const float amax = KvWarpMax(local_max);
   const float s = amax > 0.0f ? (amax / 127.0f) : 0.0f;
   const float inv = s > 0.0f ? (1.0f / s) : 0.0f;
+  // A tiny scale can be finite while its reciprocal overflows, so 0 * inv would be NaN: divide by the scale instead.
+  const bool divide = !isfinite(inv);
 #pragma unroll
   for (int r = 0; r < R; ++r) {
-    const int q = inv == 0.0f ? 0 : __float2int_rn(fmaxf(-127.0f, fminf(127.0f, v[r] * inv)));
+    const float scaled = divide ? v[r] / s : v[r] * inv;
+    const int q = inv == 0.0f ? 0 : __float2int_rn(fmaxf(-127.0f, fminf(127.0f, scaled)));
     dst[lane + 32 * r] = static_cast<int8_t>(q);
   }
   if (lane == 0) s_dst[0] = s;

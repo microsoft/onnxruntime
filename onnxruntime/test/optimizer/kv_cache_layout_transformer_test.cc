@@ -777,7 +777,9 @@ TEST(KvCacheFormatTest, RemovedEncodingsAndWindowsAreRejected) {
                            "linear;elem=fp8e4m3;scale=row;st=f16",
                            // Grammar v1 accepts only what a kernel implements.
                            "fp8e5m2", "linear;elem=fp8e5m2;scale=tensor;st=f32",
-                           "linear;elem=int8;scale=g64;st=f16;rot=hb64", "linear;elem=int8;scale=g64;st=f16;rot=mat"}) {
+                           "linear;elem=int8;scale=g64;st=f16;rot=hb64", "linear;elem=int8;scale=g64;st=f16;rot=mat",
+                           "linear;elem=int8;scale=token_head;rot=rh42", "native;elem=int8", "native;elem=fp8e4m3",
+                           "native;elem=fp16;gs=true", "linear;elem=int8;gs=1"}) {
     SCOPED_TRACE(spec);
     KvFormat f;
     EXPECT_FALSE(ParseKvFormat(spec, f, err));
@@ -822,6 +824,20 @@ TEST(KvCacheFormatTest, UnknownKvCacheSessionOptionIsRejected) {
   ConfigOptions strict_only;
   ASSERT_STATUS_OK(strict_only.AddConfigEntry(kOrtSessionOptionsKvCacheStrict, "0"));
   EXPECT_FALSE(HasKvCacheLayoutConfig(strict_only));
+
+  // An unknown key fails even with an empty value; an empty known key stays unset.
+  ConfigOptions empty_unknown;
+  ASSERT_STATUS_OK(empty_unknown.AddConfigEntry("session.kv_cache.streamed_inputs", ""));
+  ASSERT_STATUS_OK(empty_unknown.AddConfigEntry(kOrtSessionOptionsKvCachePreset, "k8v4"));
+  EXPECT_TRUE(HasKvCacheLayoutConfig(empty_unknown));
+  KvCacheLayoutConfig cfg;
+  EXPECT_FALSE(ParseKvCacheLayoutConfig(empty_unknown, cfg).IsOK());
+  ConfigOptions empty_known;
+  ASSERT_STATUS_OK(empty_known.AddConfigEntry(kOrtSessionOptionsKvCachePreset, ""));
+  EXPECT_FALSE(HasKvCacheLayoutConfig(empty_known));
+  ConfigOptions only_empty_unknown;
+  ASSERT_STATUS_OK(only_empty_unknown.AddConfigEntry("session.kv_cache.log", ""));
+  EXPECT_TRUE(HasKvCacheLayoutConfig(only_empty_unknown));
 }
 
 #if !defined(DISABLE_CONTRIB_OPS)
@@ -2292,6 +2308,116 @@ TEST(PagedAttentionKvFormatCudaTest, ConstantDynamicSidePlaneNeedsItsOutput) {
   }
 }
 
+// An explicitly empty DSA hot-cache setting is malformed, so it must not fall back to ORT_DSA_KV_HOT_CACHE_TOKENS.
+TEST(DynamicSparseAttentionKvFormatCudaTest, EmptyHotCacheTokensSettingFails) {
+  if (DefaultCudaExecutionProvider() == nullptr) {
+    GTEST_SKIP() << "CUDA EP unavailable";
+  }
+  auto model = BuildDynamicSparseAttentionTestModel(/*heads=*/4, /*kv_heads=*/2, /*head_dim=*/128);
+  std::string model_bytes;
+  ASSERT_TRUE(model->ToProto().SerializeToString(&model_bytes));
+  SessionOptions so;
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry("ep.cuda.dsa_kv_hot_cache_tokens", ""));
+  InferenceSessionWrapper sess{so, GetEnvironment()};
+  ASSERT_STATUS_OK(sess.RegisterExecutionProvider(DefaultCudaExecutionProvider()));
+  ASSERT_STATUS_OK(sess.Load(model_bytes.data(), static_cast<int>(model_bytes.size())));
+  const Status st = sess.Initialize();
+  ASSERT_FALSE(st.IsOK());
+  EXPECT_NE(st.ErrorMessage().find("ep.cuda.dsa_kv_hot_cache_tokens must not be empty"), std::string::npos)
+      << st.ErrorMessage();
+}
+
+// A row whose largest value is the smallest normal BF16 (2^-126) gets a finite FP32 scale whose reciprocal overflows.
+// Its zero channels must still encode to zero rather than to the largest code.
+TEST(PagedAttentionKvFormatCudaTest, TinyRowsEncodeZeroChannelsAsZero) {
+  if (DefaultCudaExecutionProvider() == nullptr) {
+    GTEST_SKIP() << "CUDA EP unavailable";
+  }
+  constexpr int64_t kNumHeads = 4, kKvHeads = 2, kHeadDim = 128, kBlockSize = 16;
+  const int64_t q_width = kNumHeads * kHeadDim;
+  const int64_t kv_width = kKvHeads * kHeadDim;
+  auto model = BuildPagedAttentionTestModel(ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16, kNumHeads, kKvHeads,
+                                            kHeadDim, kBlockSize);
+  std::string model_bytes;
+  ASSERT_TRUE(model->ToProto().SerializeToString(&model_bytes));
+  std::vector<float> row(static_cast<size_t>(kv_width), 0.0f);
+  for (int64_t h = 0; h < kKvHeads; ++h) row[static_cast<size_t>(h * kHeadDim)] = 0x1p-126f;
+
+  for (const char* preset : {"int8", "int4"}) {
+    SCOPED_TRACE(preset);
+    if (!CudaBuildSupportsKvFormat(preset, kHeadDim)) {
+      continue;
+    }
+    SessionOptions so;
+    ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsKvCachePreset, preset));
+    InferenceSessionWrapper sess{so, GetEnvironment()};
+    ASSERT_STATUS_OK(sess.RegisterExecutionProvider(DefaultCudaExecutionProvider()));
+    ASSERT_STATUS_OK(sess.Load(model_bytes.data(), static_cast<int>(model_bytes.size())));
+    ASSERT_STATUS_OK(sess.Initialize());
+
+    KvCacheFormatPair pair;
+    std::string err;
+    ASSERT_TRUE(ParseKvFormatPair(preset, pair, err)) << err;
+    const auto layout = pair.k.Layout(kHeadDim, kDataTypeBFloat16);
+    const bool int4 = std::string_view(preset) == "int4";
+    auto cache_type = int4 ? DataTypeImpl::GetType<uint8_t>() : DataTypeImpl::GetType<int8_t>();
+    const size_t slots = static_cast<size_t>(kBlockSize * kKvHeads);
+    const size_t cache_bytes = slots * static_cast<size_t>(layout.data_extent);
+    void* kc_d = UploadToDevice(std::vector<uint8_t>(cache_bytes, 0xAB));
+    void* vc_d = UploadToDevice(std::vector<uint8_t>(cache_bytes, 0xAB));
+    void* ks_d = UploadToDevice(std::vector<float>(slots * static_cast<size_t>(layout.side_extent), 0.0f));
+    void* vs_d = UploadToDevice(std::vector<float>(slots * static_cast<size_t>(layout.side_extent), 0.0f));
+    void* q_d = UploadToDevice(std::vector<BFloat16>(static_cast<size_t>(q_width), BFloat16(0.0f)));
+    void* k_d = UploadToDevice(ToBf16(row, 0, row.size()));
+    void* v_d = UploadToDevice(ToBf16(row, 0, row.size()));
+    void* cu_d = UploadToDevice(std::vector<int32_t>{0, 1});
+    void* past_d = UploadToDevice(std::vector<int32_t>{0});
+    void* bt_d = UploadToDevice(std::vector<int32_t>{0});
+    void* out_d = UploadToDevice(std::vector<BFloat16>(static_cast<size_t>(q_width), BFloat16(0.0f)));
+    auto bf16 = DataTypeImpl::GetType<BFloat16>();
+    auto i32 = DataTypeImpl::GetType<int32_t>();
+    auto f32 = DataTypeImpl::GetType<float>();
+    std::unique_ptr<IOBinding> io;
+    ASSERT_STATUS_OK(sess.NewIOBinding(&io));
+    ASSERT_STATUS_OK(io->BindInput("q", MakeGpuOrtValue({1, q_width}, bf16, q_d)));
+    ASSERT_STATUS_OK(io->BindInput("k", MakeGpuOrtValue({1, kv_width}, bf16, k_d)));
+    ASSERT_STATUS_OK(io->BindInput("v", MakeGpuOrtValue({1, kv_width}, bf16, v_d)));
+    auto kc = MakeGpuOrtValue({1, kBlockSize, kKvHeads, layout.data_extent}, cache_type, kc_d);
+    auto vc = MakeGpuOrtValue({1, kBlockSize, kKvHeads, layout.data_extent}, cache_type, vc_d);
+    auto ks = MakeGpuOrtValue({1, kBlockSize, kKvHeads, layout.side_extent}, f32, ks_d);
+    auto vs = MakeGpuOrtValue({1, kBlockSize, kKvHeads, layout.side_extent}, f32, vs_d);
+    ASSERT_STATUS_OK(io->BindInput("past_key_values.0.key", kc));
+    ASSERT_STATUS_OK(io->BindInput("past_key_values.0.value", vc));
+    ASSERT_STATUS_OK(io->BindInput("past_key_values.0.key_side", ks));
+    ASSERT_STATUS_OK(io->BindInput("past_key_values.0.value_side", vs));
+    ASSERT_STATUS_OK(io->BindOutput("present.0.key", kc));
+    ASSERT_STATUS_OK(io->BindOutput("present.0.value", vc));
+    ASSERT_STATUS_OK(io->BindOutput("present.0.key_side", ks));
+    ASSERT_STATUS_OK(io->BindOutput("present.0.value_side", vs));
+    ASSERT_STATUS_OK(io->BindInput("cumulative_seqlens_q", MakeGpuOrtValue({2}, i32, cu_d)));
+    ASSERT_STATUS_OK(io->BindInput("past_seqlens", MakeGpuOrtValue({1}, i32, past_d)));
+    ASSERT_STATUS_OK(io->BindInput("block_table", MakeGpuOrtValue({1, 1}, i32, bt_d)));
+    ASSERT_STATUS_OK(io->BindOutput("out", MakeGpuOrtValue({1, q_width}, bf16, out_d)));
+    ASSERT_STATUS_OK(sess.Run(*io));
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    // Token 0 of both heads: channel 0 takes the largest code, every other channel encodes zero. INT4 packs two
+    // channels per byte with a bias of 8.
+    const uint8_t first = int4 ? 0x8F : 0x7F;
+    const uint8_t zero = int4 ? 0x88 : 0x00;
+    for (void* cache : {kc_d, vc_d}) {
+      const auto bytes = DownloadFromDevice<uint8_t>(cache, static_cast<size_t>(kKvHeads * layout.data_extent));
+      for (int64_t h = 0; h < kKvHeads; ++h) {
+        for (int64_t b = 0; b < layout.data_extent; ++b) {
+          ASSERT_EQ(bytes[static_cast<size_t>(h * layout.data_extent + b)], b == 0 ? first : zero)
+              << "head " << h << " byte " << b;
+        }
+      }
+    }
+    for (void* p : {kc_d, vc_d, ks_d, vs_d, q_d, k_d, v_d, cu_d, past_d, bt_d, out_d}) cudaFree(p);
+  }
+}
+
 #if defined(USE_INT4_KV_CACHE)
 // An explicit static INT4 format names the logical type of its packed uint8 caches, so a node may omit
 // k_cache_dtype / v_cache_dtype and still run exactly as with them.
@@ -2436,10 +2562,12 @@ struct DsaDynamicKvStep {
 
 // Runs the steps in order in one session, starting from zero payloads and recognizable side planes. Present outputs
 // are aliased with the past inputs, or with `separate_present` bound to a second set of caches and side planes that
-// the next step reads as its past. Only k8v4 and nvfp4_g16 are supported.
+// the next step reads as its past. With `head_sink`, every head's sink logit is `sink_value`. Only k8v4 and nvfp4_g16
+// are supported.
 Status RunDsaDynamicKv(const std::string& preset, bool present_outputs, bool head_sink,
                        const std::vector<DsaDynamicKvStep>& steps, DsaDynamicKvRun& run,
-                       int64_t capacity = 16, int64_t max_selected = 4, bool separate_present = false) {
+                       int64_t capacity = 16, int64_t max_selected = 4, bool separate_present = false,
+                       float sink_value = -1e30f) {
   constexpr int64_t kHeads = 2, kKvHeads = 1, kHeadDim = 256;
   const int64_t kCapacity = capacity, kMaxSelected = max_selected;
   const bool k8v4 = preset == "k8v4";
@@ -2476,7 +2604,7 @@ Status RunDsaDynamicKv(const std::string& preset, bool present_outputs, bool hea
   };
   std::array<void*, 4> past_planes = make_planes();
   std::array<void*, 4> present_planes = separate_present ? make_planes() : past_planes;
-  void* sink_d = UploadToDevice(std::vector<BFloat16>(kHeads, BFloat16(-1e30f)));
+  void* sink_d = UploadToDevice(std::vector<BFloat16>(kHeads, BFloat16(sink_value)));
   auto bf16 = DataTypeImpl::GetType<BFloat16>();
   auto i32 = DataTypeImpl::GetType<int32_t>();
   auto u8 = DataTypeImpl::GetType<uint8_t>();
@@ -2776,6 +2904,35 @@ TEST(DynamicSparseAttentionKvFormatCudaTest, SeparatePresentBuffersCarryPastForw
     for (size_t i = 0; i < separate_run.output.size(); ++i) {
       ASSERT_EQ(separate_run.output[i].val, aliased_run.output[i].val) << i;
     }
+  }
+}
+
+// The attention sink takes part in the softmax for the dynamic KV formats: a sink logit far above the scores absorbs
+// nearly all of the probability mass, so the output is close to zero. (The tensor-core kernel has no sink, so a node
+// with one runs on the reference kernel.)
+TEST(DynamicSparseAttentionKvFormatCudaTest, HeadSinkTakesPartInTheSoftmax) {
+  if (DefaultCudaExecutionProvider() == nullptr) {
+    GTEST_SKIP() << "CUDA EP unavailable";
+  }
+  const std::vector<DsaDynamicKvStep> steps = {RandomDsaStep(/*past=*/0, /*seq=*/4, 0.5f, 81)};
+  std::vector<std::string> presets = {"nvfp4_g16"};
+#if !defined(DISABLE_FLOAT8_TYPES) && defined(USE_FP8_KV_CACHE)
+  presets.push_back("k8v4");
+#endif
+  auto max_abs = [](const std::vector<BFloat16>& values) {
+    float m = 0.0f;
+    for (const auto& x : values) m = std::max(m, std::abs(x.ToFloat()));
+    return m;
+  };
+  for (const auto& preset : presets) {
+    SCOPED_TRACE(preset);
+    DsaDynamicKvRun no_sink, large_sink;
+    ASSERT_STATUS_OK(RunDsaDynamicKv(preset, /*present_outputs=*/true, /*head_sink=*/false, steps, no_sink));
+    ASSERT_STATUS_OK(RunDsaDynamicKv(preset, /*present_outputs=*/true, /*head_sink=*/true, steps, large_sink,
+                                     /*capacity=*/16, /*max_selected=*/4, /*separate_present=*/false,
+                                     /*sink_value=*/30.0f));
+    EXPECT_GT(max_abs(no_sink.output), 0.01f);
+    EXPECT_LT(max_abs(large_sink.output), 1e-4f);
   }
 }
 #endif  // defined(USE_INT4_KV_CACHE)

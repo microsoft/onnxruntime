@@ -2288,6 +2288,15 @@ size_t GetDynamicSparseAttentionValidationWorkspaceSize(
   return SafeInt<size_t>(row_count) * GetValidationHashEntries(parameters);
 }
 
+bool DynamicKvTensorCoreEligible(const DynamicSparseAttentionParameters& parameters, bool bf16_activations,
+                                 bool has_head_sink) {
+  return bf16_activations && !has_head_sink && parameters.head_size == dsa_dynamic_kv::kDynHeadDim &&
+         parameters.attention_mode == DynamicSparseAttentionMode::kSelectedOnly &&
+         parameters.selected_kv_source == DynamicSparseAttentionKvSource::kMain &&
+         !parameters.use_smooth_softmax && parameters.max_selected > 0 &&
+         parameters.num_heads / parameters.kv_num_heads <= dsa_dynamic_kv::kDynMaxGroup;
+}
+
 size_t GetDynamicSparseAttentionWorkspaceSize(
     const DynamicSparseAttentionParameters& parameters,
     size_t element_size,
@@ -2295,9 +2304,12 @@ size_t GetDynamicSparseAttentionWorkspaceSize(
     bool quantized_cache,
     bool fp16_cache,
     bool hot_cache_decode,
-    DsaDynamicKvMode dynamic_kv_mode) {
+    DsaDynamicKvMode dynamic_kv_mode,
+    bool bf16_activations,
+    bool has_head_sink) {
   if (dynamic_kv_mode != DsaDynamicKvMode::kNone) {
-    if (parameters.sequence_length > 8 || parameters.max_selected <= 0) {
+    // Only the tensor-core kernel's split-K decode uses this workspace; the reference kernel never reads it.
+    if (parameters.sequence_length > 8 || !DynamicKvTensorCoreEligible(parameters, bf16_activations, has_head_sink)) {
       return 0;
     }
     const size_t query_blocks =
@@ -3185,12 +3197,8 @@ Status LaunchDynamicSparseAttention(
 
     static const bool force_dyn_ref = ParseEnvironmentVariableWithDefault<int>("ORT_DSA_DYNAMIC_KV_REF", 0) != 0;
     const bool tc_eligible =
-        !force_dyn_ref && std::is_same_v<T, __nv_bfloat16> && device_prop.major >= 8 &&
-        parameters.head_size == dsa_dynamic_kv::kDynHeadDim &&
-        parameters.attention_mode == DynamicSparseAttentionMode::kSelectedOnly &&
-        parameters.selected_kv_source == DynamicSparseAttentionKvSource::kMain &&
-        !parameters.use_smooth_softmax && parameters.max_selected > 0 &&
-        parameters.num_heads / parameters.kv_num_heads <= dsa_dynamic_kv::kDynMaxGroup &&
+        !force_dyn_ref && device_prop.major >= 8 &&
+        DynamicKvTensorCoreEligible(parameters, std::is_same_v<T, __nv_bfloat16>, data.head_sink != nullptr) &&
         IsAligned(data.present_key, 16) && IsAligned(data.present_value, 16) &&
         IsAligned(data.value_side, 16) &&
         (data.dynamic_kv_mode == DsaDynamicKvMode::kK8V4 || IsAligned(data.key_side, 16));

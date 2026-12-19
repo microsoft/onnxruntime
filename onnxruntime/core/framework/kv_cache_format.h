@@ -587,11 +587,8 @@ inline bool ParseKvFormat(std::string_view spec, KvFormat& out, std::string& err
       } else if (rl == "hd") {
         out.rotation = KvRotation::kHadamardHeadDim;
       } else if (rl.rfind("rh", 0) == 0) {
-        out.rotation = KvRotation::kRandomizedHadamard;
-        if (!detail::ParseUint64(std::string_view(rl).substr(2), out.rotation_seed)) {
-          err = "Invalid randomized Hadamard seed: '" + std::string(val) + "'";
-          return false;
-        }
+        err = "Randomized Hadamard rotation is not implemented by any KV cache codec: 'rot=" + std::string(val) + "'";
+        return false;
       } else {
         err = "Unknown KV rotation: '" + std::string(val) + "'";
         return false;
@@ -600,6 +597,16 @@ inline bool ParseKvFormat(std::string_view spec, KvFormat& out, std::string& err
       err = "Unknown KV format key: '" + key + "'";
       return false;
     }
+  }
+
+  if (out.encoding == KvEncoding::kNative && out.element != KvLogicalType::kDefault &&
+      out.element != KvLogicalType::kFloat16 && out.element != KvLogicalType::kBFloat16) {
+    err = "A native KV format stores auto, fp16, or bf16: '" + std::string(spec) + "'";
+    return false;
+  }
+  if (out.scale.global_scale && out.scale.granularity == KvQuantGranularity::kNone) {
+    err = "A KV global scale (gs) needs a scale granularity: '" + std::string(spec) + "'";
+    return false;
   }
 
   const int32_t element_bits =

@@ -134,7 +134,14 @@ size_t GetDynamicSparseAttentionWorkspaceSize(
     bool quantized_cache = false,
     bool fp16_cache = false,
     bool hot_cache_decode = false,
-    DsaDynamicKvMode dynamic_kv_mode = DsaDynamicKvMode::kNone);
+    DsaDynamicKvMode dynamic_kv_mode = DsaDynamicKvMode::kNone,
+    bool bf16_activations = false,
+    bool has_head_sink = false);
+
+// Whether the dynamic-KV tensor-core attention kernel can serve these parameters; it has no attention sink. Its launch
+// also needs an SM80+ device and aligned caches. Workspace sizing and dispatch share this check.
+bool DynamicKvTensorCoreEligible(const DynamicSparseAttentionParameters& parameters, bool bf16_activations,
+                                 bool has_head_sink);
 
 Status ValidateDynamicSparseAttentionOnDevice(
     cudaStream_t stream,

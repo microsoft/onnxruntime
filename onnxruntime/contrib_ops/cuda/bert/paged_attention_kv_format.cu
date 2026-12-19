@@ -180,12 +180,16 @@ __global__ void KvFormatAppendSideWarpKernel(const T* __restrict__ src,
       const float amax = KvWarpMax(local_max);
       const float s = amax > 0.0f ? (amax / 7.0f) : 0.0f;
       const float inv = s > 0.0f ? (1.0f / s) : 0.0f;
+      // A tiny scale can be finite while its reciprocal overflows, so 0 * inv would be NaN: divide by the scale.
+      const bool divide = !isfinite(inv);
       __syncwarp();
       auto* dst = reinterpret_cast<uint8_t*>(cache_dev) + data_base;
       auto* s_dst = reinterpret_cast<float*>(side_dev) + side_base;
       for (int p = lane; p < HeadDim / 2; p += 32) {
-        const int q0 = inv == 0.0f ? 0 : __float2int_rn(fmaxf(kInt4MinVal, fminf(kInt4MaxVal, row_s[2 * p] * inv)));
-        const int q1 = inv == 0.0f ? 0 : __float2int_rn(fmaxf(kInt4MinVal, fminf(kInt4MaxVal, row_s[2 * p + 1] * inv)));
+        const float x0 = divide ? row_s[2 * p] / s : row_s[2 * p] * inv;
+        const float x1 = divide ? row_s[2 * p + 1] / s : row_s[2 * p + 1] * inv;
+        const int q0 = inv == 0.0f ? 0 : __float2int_rn(fmaxf(kInt4MinVal, fminf(kInt4MaxVal, x0)));
+        const int q1 = inv == 0.0f ? 0 : __float2int_rn(fmaxf(kInt4MinVal, fminf(kInt4MaxVal, x1)));
         dst[p] = static_cast<uint8_t>((q0 - kInt4MinVal) | ((q1 - kInt4MinVal) << 4));
       }
       if (lane == 0) s_dst[0] = s;
