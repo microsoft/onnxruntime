@@ -156,7 +156,8 @@ The build should support:
 
 Browser-hosted provider tests are an exception to the no-source-checkout rule. Static linkage requires building ORT
 Web with the provider, so the WebGPU repository builds ORT Web from a pinned ORT source revision using the
-adjacent-checkout override. That revision is selected by the cross-repository version policy below. ORT separately
+adjacent-checkout override. That revision is selected by the
+[cross-repository version policy](#cross-repository-version-policy). ORT separately
 validates its pinned WebGPU revision as part of ORT Web release gating.
 
 ## Pipeline and packaging migration
