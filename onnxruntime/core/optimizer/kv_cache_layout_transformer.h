@@ -1,8 +1,9 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 //
-// Pre-partition graph contract transformer for runtime KV cache format switching. Applied explicitly in
-// InferenceSession::TransformGraph (regardless of graph_optimization_level), following GqaValueLayoutTransformer.
+// Pre-partition graph contract transformer for runtime KV cache format switching (P0) and
+// host-tiered streaming I/O wiring (P1). Applied explicitly in InferenceSession::TransformGraph
+// (regardless of graph_optimization_level), following GqaValueLayoutTransformer.
 
 #pragma once
 
@@ -42,6 +43,7 @@ inline bool HasKvCacheLayoutConfig(const ConfigOptions& config_options) {
 struct KvCacheLayoutConfig {
   kv_cache::KvCacheFormatPair global_pair;
   std::unordered_map<std::string, kv_cache::KvCacheFormatPair> layer_overrides;  // keyed by key-cache input name
+  std::unordered_set<std::string> streamed_inputs;                               // key-cache input names for P1 tiering
   bool strict = true;
   bool has_any_setting = false;
 };

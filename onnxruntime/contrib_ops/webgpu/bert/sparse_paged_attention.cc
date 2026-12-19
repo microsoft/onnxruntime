@@ -535,6 +535,12 @@ SparsePagedAttention::SparsePagedAttention(const OpKernelInfo& info) : WebGpuKer
 }
 
 Status SparsePagedAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext& context) const {
+  for (int idx = 22; idx <= 26; ++idx) {
+    if (context.InputCount() > idx && context.Input<Tensor>(idx) != nullptr) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
+                             "SparsePagedAttention (WebGPU): host-tiered KV caches are not implemented (CUDA only).");
+    }
+  }
   const Tensor* query = context.Input<Tensor>(0);
   const Tensor* key = context.Input<Tensor>(1);
   const Tensor* value = context.Input<Tensor>(2);
