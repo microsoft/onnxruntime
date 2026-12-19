@@ -212,12 +212,6 @@ struct Float16Impl {
     }
     return (val != rhs.val) && ((val < rhs.val) ^ left_is_negative);
   }
-
-  // Hidden friends give comparisons of two Derived values an exact match, preferred over the members above and over
-  // C++20's reversed operator== candidates. The members remain for callers that name them explicitly.
-  friend bool operator==(const Derived& lhs, const Derived& rhs) noexcept { return lhs.Float16Impl::operator==(rhs); }
-  friend bool operator!=(const Derived& lhs, const Derived& rhs) noexcept { return lhs.Float16Impl::operator!=(rhs); }
-  friend bool operator<(const Derived& lhs, const Derived& rhs) noexcept { return lhs.Float16Impl::operator<(rhs); }
 };
 
 // The following Float16_t conversions are based on the code from

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <concepts>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -3084,6 +3085,9 @@ TEST(CApiTest, create_tensor_with_data_float16) {
     ASSERT_NEAR(values[i], output_values[i], 1e-3);
   }
 }
+
+// clang rejects this if Float16_t == Float16_t is ambiguous in C++20, even where the warning for it is disabled.
+static_assert(std::equality_comparable<Ort::Float16_t>);
 
 TEST(CApiTest, Float16ComparisonOperators) {
   const Ort::Float16_t one(1.f);
