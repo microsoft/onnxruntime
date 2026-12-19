@@ -8,19 +8,23 @@
 #include <type_traits>
 
 #include "contrib_ops/cpu/bert/paged_attention_helper.h"
+#include "core/framework/kv_cache_format.h"
 
 namespace onnxruntime {
 namespace contrib {
 namespace cuda {
 
+// ComputeInternal reads k_scale and v_scale as float.
 #define REGISTER_SPARSE_KERNEL_TYPED(T, TCACHE)                               \
   ONNX_OPERATOR_TYPED_KERNEL_EX(                                              \
       SparsePagedAttention, kMSDomain, 1, T##_##TCACHE,                       \
       kCudaExecutionProvider,                                                 \
       (*KernelDefBuilder::Create())                                           \
           .TypeConstraint("T", DataTypeImpl::GetTensorType<T>())              \
-          .TypeConstraint("T_CACHE", DataTypeImpl::GetTensorType<TCACHE>())   \
-          .TypeConstraint("T_KV_SCALE", DataTypeImpl::GetTensorType<float>()) \
+          .TypeConstraint("T_CACHE_K", DataTypeImpl::GetTensorType<TCACHE>()) \
+          .TypeConstraint("T_CACHE_V", DataTypeImpl::GetTensorType<TCACHE>()) \
+          .TypeConstraint("T_K_SCALE", DataTypeImpl::GetTensorType<float>())  \
+          .TypeConstraint("T_V_SCALE", DataTypeImpl::GetTensorType<float>())  \
           .TypeConstraint("S", DataTypeImpl::GetTensorType<int32_t>())        \
           .InputMemoryType(OrtMemTypeCPUInput, 21)                            \
           .Alias(3, 1)                                                        \
@@ -85,6 +89,50 @@ SparsePagedAttention<T, TCACHE>::SparsePagedAttention(const OpKernelInfo& info)
       info.GetAttrOrDefault<std::string>("k_quant_type", "NONE"));
   v_quant_type_ = StringToKVQuantizationType(
       info.GetAttrOrDefault<std::string>("v_quant_type", "NONE"));
+  if (!IsStaticScaleKVQuantizationType(k_quant_type_) || !IsStaticScaleKVQuantizationType(v_quant_type_)) {
+    ORT_NOT_IMPLEMENTED(
+        "SparsePagedAttention (CUDA): k_quant_type / v_quant_type must be NONE, PER_TENSOR or "
+        "PER_CHANNEL.");
+  }
+  {
+    // Runtime KV formats: only the native activation type and static-scale int8 are implemented here.
+    constexpr int32_t kIoType =
+        std::is_same_v<T, BFloat16> ? kv_cache::kDataTypeBFloat16 : kv_cache::kDataTypeFloat16;
+    constexpr int32_t kBoundCacheType = std::is_same_v<TCACHE, MLFloat16>  ? kv_cache::kDataTypeFloat16
+                                        : std::is_same_v<TCACHE, BFloat16> ? kv_cache::kDataTypeBFloat16
+                                        : std::is_same_v<TCACHE, int8_t>   ? kv_cache::kDataTypeInt8
+                                                                           : kv_cache::kDataTypeUndefined;
+    auto check_side_format = [&](const char* attr, KVQuantizationType quant) {
+      const std::string spec = info.GetAttrOrDefault<std::string>(attr, "");
+      if (spec.empty()) return;
+      kv_cache::KvFormat fmt;
+      std::string err;
+      ORT_ENFORCE(kv_cache::ParseKvFormat(spec, fmt, err), "SparsePagedAttention: invalid ", attr, " '", spec,
+                  "': ", err);
+      if (fmt.IsAuto()) return;
+      const auto codec = kv_cache::ClassifyKvSideCodec(fmt, kIoType);
+      const bool ok = !codec.rotate_hadamard &&
+                      (codec.kind == kv_cache::KvSideCodecKind::kInt8StaticFp32 ||
+                       kv_cache::KvSideCodecStorageType(codec.kind) == kIoType);
+      if (!ok) {
+        ORT_NOT_IMPLEMENTED("SparsePagedAttention (CUDA): ", attr, " '", spec,
+                            "' is not implemented; supported formats are the native activation type and int8 "
+                            "with fp32 PER_TENSOR / PER_CHANNEL scales.");
+      }
+      ORT_ENFORCE(kv_cache::KvSideCodecStorageType(codec.kind) == kBoundCacheType,
+                  "SparsePagedAttention (CUDA): ", attr, " '", spec,
+                  "' does not match the bound cache tensor element type.");
+      const KVQuantizationType expected_quant =
+          (codec.kind == kv_cache::KvSideCodecKind::kInt8StaticFp32)
+              ? (codec.static_per_channel ? KVQuantizationType::PER_CHANNEL : KVQuantizationType::PER_TENSOR)
+              : KVQuantizationType::NONE;
+      ORT_ENFORCE(quant == expected_quant,
+                  "SparsePagedAttention (CUDA): ", attr, " '", spec,
+                  "' does not match its quantization granularity attribute.");
+    };
+    check_side_format("k_cache_format", k_quant_type_);
+    check_side_format("v_cache_format", v_quant_type_);
+  }
 
   const std::string attention_mode =
       info.GetAttrOrDefault<std::string>("attention_mode", "selected_only");

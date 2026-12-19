@@ -226,6 +226,8 @@ CudaEp::CudaEp(CudaEpFactory& factory, const Config& config, const OrtLogger& lo
   if (config_.budget_account) {
     adapter_config.qmoe_controller->SetBudgetAccount(config_.budget_account);
   }
+  adapter_config.kv_block_store = std::make_shared<onnxruntime::cuda::KvBlockStore>(
+      config_.device_id, adapter_config.qmoe_controller);
   onnxruntime::cuda::SetCudaKernelAdapterRuntimeConfigForProvider(
       static_cast<const void*>(EpImpl()), adapter_config);
 

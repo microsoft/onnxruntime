@@ -12,6 +12,7 @@
 #include "contrib_ops/webgpu/bert/flash_attention.h"
 #include "contrib_ops/webgpu/webgpu_contrib_kernels.h"
 #include "core/common/logging/logging.h"
+#include "core/framework/kv_cache_format.h"
 #include "core/framework/tensorprotoutils.h"
 #include "core/providers/webgpu/nn/layer_norm.h"
 #include "core/providers/webgpu/webgpu_utils.h"
@@ -36,8 +37,10 @@ ONNX_OPERATOR_KERNEL_EX(
     kWebGpuExecutionProvider,
     (*KernelDefBuilder::Create())
         .TypeConstraint("T", DataTypeImpl::GetTensorType<MLFloat16>())
-        .TypeConstraint("T_CACHE", DataTypeImpl::GetTensorType<MLFloat16>())
-        .TypeConstraint("T_KV_SCALE", DataTypeImpl::GetTensorType<float>())
+        .TypeConstraint("T_CACHE_K", DataTypeImpl::GetTensorType<MLFloat16>())
+        .TypeConstraint("T_CACHE_V", DataTypeImpl::GetTensorType<MLFloat16>())
+        .TypeConstraint("T_K_SCALE", DataTypeImpl::GetTensorType<float>())
+        .TypeConstraint("T_V_SCALE", DataTypeImpl::GetTensorType<float>())
         .TypeConstraint("T_PARAM", DataTypeImpl::GetTensorType<float>())
         .TypeConstraint("S", DataTypeImpl::GetTensorType<int32_t>())
         .TypeConstraint("TI64", DataTypeImpl::GetTensorType<int64_t>())
@@ -491,9 +494,26 @@ PagedAttention::PagedAttention(const OpKernelInfo& info) : WebGpuKernel(info) {
                   info.GetAttrOrDefault<float>("log_scale_alpha", 0.0f) == 0.0f,
               "WebGPU PagedAttention does not support relative-position attention / QK-clip / V-RMSNorm / "
               "log-temperature extensions (CUDA only).");
+  for (auto [attr, format_type] :
+       {std::pair{"k_cache_format", &k_cache_format_type_}, std::pair{"v_cache_format", &v_cache_format_type_}}) {
+    const std::string spec = info.GetAttrOrDefault<std::string>(attr, "");
+    std::string reason;
+    if (!kv_cache::IsNativeKvFormatSpec(spec, reason)) {
+      ORT_NOT_IMPLEMENTED("PagedAttention (WebGPU): runtime KV cache format ", attr, " is not implemented: ",
+                          reason);
+    }
+    kv_cache::KvFormat format;
+    if (kv_cache::ParseKvFormat(spec, format, reason) && !format.IsAuto()) {
+      *format_type = format.StorageDataType(kv_cache::kDataTypeUndefined);
+    }
+  }
 }
 
 Status PagedAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext& context) const {
+  for (int idx = 3; idx <= 4 && context.OutputCount() > idx; ++idx) {
+    ORT_RETURN_IF(context.Output(idx, TensorShape({0})) != nullptr,
+                  "PagedAttention (WebGPU): KV side-plane outputs are only supported by CUDA.");
+  }
   for (int idx = 17; idx <= 23; ++idx) {
     ORT_RETURN_IF(context.InputCount() > idx && context.Input<Tensor>(idx) != nullptr,
                   "WebGPU PagedAttention does not support extended input ", idx, " (CUDA only).");
@@ -516,10 +536,20 @@ Status PagedAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext& cont
   const Tensor* k_scale = context.InputCount() > 14 ? context.Input<Tensor>(14) : nullptr;
   const Tensor* v_scale = context.InputCount() > 15 ? context.Input<Tensor>(15) : nullptr;
   const Tensor* attention_metadata = context.InputCount() > 16 ? context.Input<Tensor>(16) : nullptr;
+  ORT_RETURN_IF((k_cache_format_type_ != 0 && key_cache != nullptr &&
+                 key_cache->GetElementType() != k_cache_format_type_) ||
+                    (v_cache_format_type_ != 0 && value_cache != nullptr &&
+                     value_cache->GetElementType() != v_cache_format_type_),
+                "PagedAttention (WebGPU): k_cache_format / v_cache_format do not match the cache element types.");
 
   PagedAttentionParameters parameters{};
   const KVQuantizationType k_quant_type = StringToKVQuantizationType(k_quant_type_);
   const KVQuantizationType v_quant_type = StringToKVQuantizationType(v_quant_type_);
+  if (!IsStaticScaleKVQuantizationType(k_quant_type) || !IsStaticScaleKVQuantizationType(v_quant_type)) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
+                           "PagedAttention (WebGPU): k_quant_type / v_quant_type must be NONE, PER_TENSOR or "
+                           "PER_CHANNEL.");
+  }
   const KVCacheDataType k_cache_dtype = StringToKVCacheDataType(k_cache_dtype_);
   const KVCacheDataType v_cache_dtype = StringToKVCacheDataType(v_cache_dtype_);
   const bool is_latent_kv = (kv_cache_layout_ == "LATENT");

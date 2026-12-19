@@ -12,6 +12,7 @@
 #include "contrib_ops/webgpu/webgpu_contrib_kernels.h"
 #include "core/common/narrow.h"
 #include "core/common/safeint.h"
+#include "core/framework/kv_cache_format.h"
 #include "core/providers/webgpu/shader_helper.h"
 #include "core/providers/webgpu/webgpu_supported_types.h"
 
@@ -70,7 +71,8 @@ ONNX_OPERATOR_KERNEL_EX(
         .TypeConstraint("TNorm", WebGpuSupportedFloatTypes())
         .TypeConstraint("TQuery", WebGpuSupportedFloatTypes())
         .TypeConstraint("TValue", WebGpuSupportedFloatTypes())
-        .TypeConstraint("TCache", WebGpuSupportedFloatTypes())
+        .TypeConstraint("TCacheK", WebGpuSupportedFloatTypes())
+        .TypeConstraint("TCacheV", WebGpuSupportedFloatTypes())
         .TypeConstraint("M", DataTypeImpl::GetTensorType<int32_t>())
         .MayInplace(3, 1)
         .MayInplace(4, 2)
@@ -552,6 +554,19 @@ DynamicSparseAttention::DynamicSparseAttention(const OpKernelInfo& info) : WebGp
       ParseAttentionMode(info.GetAttrOrDefault<std::string>("attention_mode", "selected_only"));
   selected_kv_source_ =
       ParseKvSource(info.GetAttrOrDefault<std::string>("selected_kv_source", "main"));
+  for (auto [attr, format_type] :
+       {std::pair{"k_cache_format", &k_cache_format_type_}, std::pair{"v_cache_format", &v_cache_format_type_}}) {
+    const std::string spec = info.GetAttrOrDefault<std::string>(attr, "");
+    std::string reason;
+    if (!kv_cache::IsNativeKvFormatSpec(spec, reason)) {
+      ORT_NOT_IMPLEMENTED("DynamicSparseAttention (WebGPU): runtime KV cache format ", attr,
+                          " is not implemented: ", reason);
+    }
+    kv_cache::KvFormat format;
+    if (kv_cache::ParseKvFormat(spec, format, reason) && !format.IsAuto()) {
+      *format_type = format.StorageDataType(kv_cache::kDataTypeUndefined);
+    }
+  }
 }
 
 Status DynamicSparseAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext& context) const {
@@ -560,6 +575,10 @@ Status DynamicSparseAttention::ComputeInternal(onnxruntime::webgpu::ComputeConte
   Tensor* validation_status = context.OutputCount() > 3 ? context.Output(3, TensorShape({0})) : nullptr;
   ORT_RETURN_IF(validation_status != nullptr,
                 "DynamicSparseAttention: validation_status is only supported by CUDA.");
+  Tensor* present_key_side = context.OutputCount() > 4 ? context.Output(4, TensorShape({0})) : nullptr;
+  Tensor* present_value_side = context.OutputCount() > 5 ? context.Output(5, TensorShape({0})) : nullptr;
+  ORT_RETURN_IF(present_key_side != nullptr || present_value_side != nullptr,
+                "DynamicSparseAttention: dynamic KV side-plane outputs are only supported by CUDA.");
   const Tensor* query = context.Input<Tensor>(0);
   const Tensor* key = context.Input<Tensor>(1);
   const Tensor* value = context.Input<Tensor>(2);
@@ -568,6 +587,12 @@ Status DynamicSparseAttention::ComputeInternal(onnxruntime::webgpu::ComputeConte
   ORT_RETURN_IF_NOT((past_key == nullptr || past_key->GetElementType() == query->GetElementType()) &&
                         (past_value == nullptr || past_value->GetElementType() == query->GetElementType()),
                     "DynamicSparseAttention: WebGPU cache types must match the query.");
+  ORT_RETURN_IF((k_cache_format_type_ != 0 && past_key != nullptr &&
+                 past_key->GetElementType() != k_cache_format_type_) ||
+                    (v_cache_format_type_ != 0 && past_value != nullptr &&
+                     past_value->GetElementType() != v_cache_format_type_),
+                "DynamicSparseAttention (WebGPU): k_cache_format / v_cache_format do not match the cache element "
+                "types.");
   ORT_RETURN_IF_NOT((context.InputCount() <= 18 || context.Input<Tensor>(18) == nullptr) &&
                         (context.InputCount() <= 19 || context.Input<Tensor>(19) == nullptr),
                     "DynamicSparseAttention: INT8 cache scales are only supported by CUDA.");
