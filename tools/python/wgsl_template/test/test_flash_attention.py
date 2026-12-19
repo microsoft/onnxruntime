@@ -39,19 +39,42 @@ class FlashAttentionTemplateTest(unittest.TestCase):
                     for value, index in (cg.string_table or {}).items()
                 )
                 params = "\n".join(f"int __param_{name} = 0;" for name in result.params)
+                variables = "\n".join(
+                    f'StubVar __var_storage_{name}{{"{name}"}}; auto* __var_{name} = &__var_storage_{name};'
+                    for name in result.variables
+                )
                 source = (
                     """#include <cstdint>
 #include <cstdlib>
 #include <iostream>
 #include <sstream>
+#include <string>
+#include <utility>
 #define ORT_RETURN_IF_NOT(cond, message) if (!(cond)) return 1;
 #define MainFunctionStart() { ss << "// MAIN\\n";
 #define MainFunctionEnd() }
+namespace absl {
+template <typename... T>
+std::string StrCat(T&&... values) {
+  std::ostringstream ss;
+  (ss << ... << std::forward<T>(values));
+  return ss.str();
+}
+}  // namespace absl
+struct StubVar {
+  const char* name;
+  std::string GetByOffset(const std::string& offset) const { return std::string(name) + "[" + offset + "]"; }
+  std::string SetByOffset(const std::string& offset, const std::string& value) const {
+    return std::string(name) + "[" + offset + "] = " + value + ";";
+  }
+};
 int main(int argc, char** argv) {
   if (argc != 6) return 2;
   std::ostringstream ss;
 """
                     + params
+                    + "\n"
+                    + variables
                     + "\n"
                     + strings
                     + """

@@ -11,7 +11,23 @@ namespace onnxruntime {
 namespace contrib {
 namespace cuda {
 
+bool MoEPackedCptcPrefillPipeEnabled();
+bool MoEPackedExl3PrefillPipeEnabled();
+
 #if defined(USE_TRELLIS)
+#if defined(__CUDACC__)
+__device__ __forceinline__ float ScaleMoEPackedTrellisOutput(float value, float channel_scale, float expert_scale) {
+  const float scaled = value * channel_scale;
+  const float abs_expert_scale = fabsf(expert_scale);
+  // The expert scale can bring an intermediate that overflowed or underflowed back into range.
+  if ((isinf(scaled) && abs_expert_scale < 1.0f) ||
+      (abs_expert_scale > 1.0f && fabsf(scaled) < 1.17549435e-38f && value != 0.0f && channel_scale != 0.0f)) {
+    return static_cast<float>(static_cast<double>(value) * channel_scale * expert_scale);
+  }
+  return scaled * expert_scale;
+}
+#endif
+
 // Native EXL3 and INT8-table CPTC experts. Each expert matrix [N outputs, K inputs] is one slab of N * row_bytes
 // bytes: the trellis tiles ((K/16) * (N/16) tiles, k-tile major), then suh (fp16[K]), svh (fp16[N]) and zero
 // padding. A matrix computes y = svh * H128(W^T H128(suh * x)) with normalized 128-point Hadamards; K and N are
@@ -40,7 +56,10 @@ Status LaunchMoEPackedExl3Tiles(
     const uint8_t* const* up_ptrs = nullptr,
     const uint8_t* const* down_ptrs = nullptr,
     bool use_prefill_tiles = false,
-    bool use_prefill_64 = false);
+    bool use_prefill_64 = false,
+    bool use_prefill_128 = false,
+    void* prefill_act_ws = nullptr,
+    size_t prefill_act_ws_bytes = 0);
 
 template <typename CudaT>
 Status LaunchMoEPackedCptcTiles(
@@ -60,7 +79,10 @@ Status LaunchMoEPackedCptcTiles(
     const uint8_t* const* up_ptrs = nullptr,
     const uint8_t* const* down_ptrs = nullptr,
     bool use_prefill_tiles = false,
-    bool use_prefill_64 = false);
+    bool use_prefill_64 = false,
+    bool use_prefill_128 = false,
+    void* prefill_act_ws = nullptr,
+    size_t prefill_act_ws_bytes = 0);
 #else
 inline bool MoEPackedExl3Supported(const MoEPackedParams&) { return false; }
 inline bool MoEPackedCptcSupported(const MoEPackedParams&) { return false; }
@@ -76,14 +98,16 @@ template <typename CudaT>
 inline Status LaunchMoEPackedExl3Tiles(
     cudaStream_t, const CudaT*, const uint8_t*, const uint8_t*, const uint8_t*, const int*, const MoEPackedTile*,
     const int*, int, const MoEPackedParams&, CudaT*, CudaT*, const uint8_t* const* = nullptr,
-    const uint8_t* const* = nullptr, const uint8_t* const* = nullptr, bool = false, bool = false) {
+    const uint8_t* const* = nullptr, const uint8_t* const* = nullptr, bool = false, bool = false,
+    bool = false, void* = nullptr, size_t = 0) {
   return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED, "MoEPacked trellis experts require onnxruntime_USE_TRELLIS=ON");
 }
 template <typename CudaT>
 inline Status LaunchMoEPackedCptcTiles(
     cudaStream_t, const CudaT*, const uint8_t*, const uint8_t*, const uint8_t*, const int*, const MoEPackedTile*,
     const int*, int, const MoEPackedParams&, CudaT*, CudaT*, const uint8_t* const* = nullptr,
-    const uint8_t* const* = nullptr, const uint8_t* const* = nullptr, bool = false, bool = false) {
+    const uint8_t* const* = nullptr, const uint8_t* const* = nullptr, bool = false, bool = false,
+    bool = false, void* = nullptr, size_t = 0) {
   return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED, "MoEPacked CPTC experts require onnxruntime_USE_TRELLIS=ON");
 }
 #endif

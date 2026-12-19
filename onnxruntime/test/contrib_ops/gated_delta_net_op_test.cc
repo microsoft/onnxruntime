@@ -4194,6 +4194,27 @@ TEST(GatedDeltaNetPlanTest, SplitEngineIsTwoCtasPerSmAndBoundedWorkspace) {
   EXPECT_EQ(sm121_auto.chunk_size, 32);
   EXPECT_EQ(sm121_auto.v_block, 64);
 
+  // Ada (SM 8.9, the same 99 KB opt-in limit) auto-selects the split engine from 1024 tokens per row; shorter rows
+  // and Ampere (SM 8.6) stay on the fused SMEM kChunked engine.
+  d_auto.sm_major = 8;
+  d_auto.sm_minor = 9;
+  const gdn::Plan sm89_auto = gdn::SelectPlan(d_auto, 101376);
+  EXPECT_EQ(sm89_auto.engine, gdn::Engine::kChunkedSplit);
+  EXPECT_EQ(sm89_auto.chunk_size, 32);
+  EXPECT_EQ(sm89_auto.v_block, 32);
+  EXPECT_LE(sm89_auto.smem_bytes, 101376u);
+  EXPECT_LE(sm89_auto.smem_bytes_prepare, 101376u);
+  d_auto.total_tokens = 1023;
+  const gdn::Plan sm89_short = gdn::SelectPlan(d_auto, 101376);
+  EXPECT_EQ(sm89_short.engine, gdn::Engine::kChunked);
+  EXPECT_EQ(sm89_short.chunk_size, 32);
+  d_auto.total_tokens = 1024;
+  d_auto.sm_minor = 6;
+  const gdn::Plan sm86_auto = gdn::SelectPlan(d_auto, 101376);
+  EXPECT_EQ(sm86_auto.engine, gdn::Engine::kChunked);
+  EXPECT_EQ(sm86_auto.chunk_size, 32);
+  EXPECT_EQ(sm86_auto.v_block, 64);
+
   // Where neither split chunk fits, the request degrades rather than failing.
   const gdn::Plan tiny = gdn::SelectPlan(d, 48 * 1024);
   EXPECT_TRUE(tiny.supported);
