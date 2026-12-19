@@ -3144,14 +3144,19 @@ __global__ void DsaCptcPreflightKernel(DsaCptcDenseCache dense, const int32_t* _
   }
 }
 
-// Grid: (x, batch). Runs after every CPTC kernel of the step.
+// Grid: (x, batch). Runs after every CPTC kernel of the step. A captured batch-1 verify window may process only its
+// first active rows, so the committed length ends after them: a later step cannot start past the written rows.
 template <typename T>
 __global__ void DsaCptcCommitKernel(DsaCptcDenseCache dense, const int32_t* __restrict__ effective_seqlens_k,
-                                    T* __restrict__ output, int64_t output_elements_per_batch) {
+                                    T* __restrict__ output, int64_t output_elements_per_batch,
+                                    const int64_t* __restrict__ active_rows, int sequence_length) {
   const int batch = static_cast<int>(blockIdx.y);
   const int32_t length = effective_seqlens_k[batch];
   if (length >= 0) {
-    if (blockIdx.x == 0 && threadIdx.x == 0) dense.committed_length[batch] = length + 1;
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+      const int skipped = sequence_length - dsa_prefill::ActiveRows(active_rows, sequence_length);
+      dense.committed_length[batch] = length + 1 - skipped;
+    }
     return;
   }
   const T nan_value = dsa_dynamic_kv::StoreFromFloat<T>(__int_as_float(0x7fc00000));
@@ -3180,23 +3185,26 @@ Status LaunchDsaCptcPreflight(cudaStream_t stream, const DsaCptcDenseCache& dens
 
 template <typename T>
 Status LaunchDsaCptcCommit(cudaStream_t stream, const DsaCptcDenseCache& dense, const int32_t* effective_seqlens_k,
-                           T* output, int batch_size, int64_t output_elements_per_batch) {
+                           T* output, int batch_size, int64_t output_elements_per_batch, const int64_t* active_rows,
+                           int sequence_length) {
   if (batch_size <= 0) return Status::OK();
+  ORT_RETURN_IF(active_rows != nullptr && batch_size != 1,
+                "DynamicSparseAttention: SealKV CPTC active rows require a single batch row.");
   constexpr int kThreads = 256;
   const int64_t blocks = std::min<int64_t>(
       std::max<int64_t>((output_elements_per_batch + kThreads - 1) / kThreads, 1), 1024);
   const dim3 grid(static_cast<unsigned int>(blocks), static_cast<unsigned int>(batch_size));
   DsaCptcCommitKernel<T><<<grid, kThreads, 0, stream>>>(dense, effective_seqlens_k, output,
-                                                        output_elements_per_batch);
+                                                        output_elements_per_batch, active_rows, sequence_length);
   return CUDA_CALL(cudaGetLastError());
 }
 
 template Status LaunchDsaCptcCommit<float>(cudaStream_t, const DsaCptcDenseCache&, const int32_t*, float*, int,
-                                           int64_t);
+                                           int64_t, const int64_t*, int);
 template Status LaunchDsaCptcCommit<half>(cudaStream_t, const DsaCptcDenseCache&, const int32_t*, half*, int,
-                                          int64_t);
+                                          int64_t, const int64_t*, int);
 template Status LaunchDsaCptcCommit<__nv_bfloat16>(cudaStream_t, const DsaCptcDenseCache&, const int32_t*,
-                                                   __nv_bfloat16*, int, int64_t);
+                                                   __nv_bfloat16*, int, int64_t, const int64_t*, int);
 
 template <typename T>
 Status LaunchDynamicSparseAttention(

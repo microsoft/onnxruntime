@@ -964,7 +964,9 @@ __global__ void DsaCptcAppendRingSinkKernel(
   if (write_pos < 0 || write_pos >= capacity) return;
 
   if (s == 0 && kv_head == 0 && threadIdx.x == 0) {
-    const int seal_target = SealKvSealTarget(total_length);
+    // A captured batch-1 verify window may skip its inactive suffix: seal against the rows the step writes.
+    const int processed_end = total_length - (total_rows - dsa_prefill::ActiveRows(active_rows, total_rows));
+    const int seal_target = SealKvSealTarget(processed_end);
     dense.sealed_end[batch] = (write_pos == 0) ? kDsaCptcSinkTokens : max(dense.sealed_end[batch], seal_target);
   }
 
@@ -1084,7 +1086,8 @@ __global__ void __launch_bounds__(kCptcThreads, 2) DynamicSparseAttentionCptcTcK
   constexpr int kBlockSideBytes = SealKvBlockSideBytes(kCptcHeadDim);  // 192
   constexpr int kLutRep = 4;
 
-  // 4x bank-replicated zero-extended 32-bit BF16 codebook (16 KiB) for low-conflict lookups and IMAD pack16.
+  // 4x bank-replicated zero-extended 32-bit BF16 codebook (16 KiB) for low-conflict lookups and IMAD pack16. Every
+  // warp reads it only after the block-wide barrier that follows the Q staging below.
   __shared__ uint32_t sLut[1024][kLutRep];
   for (int w = static_cast<int>(threadIdx.x); w < 1024; w += kCptcThreads) {
     const __nv_bfloat16 bf = __float2bfloat16_rn(KvSealKvCptcL10Value(static_cast<uint32_t>(w)));

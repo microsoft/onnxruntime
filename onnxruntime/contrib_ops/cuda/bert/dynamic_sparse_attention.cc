@@ -601,7 +601,8 @@ DynamicSparseAttention<T>::DynamicSparseAttention(const OpKernelInfo& info)
         if ((!k_fmt.IsAuto() && !side_ok(k_codec)) || (!v_fmt.IsAuto() && !side_ok(v_codec))) {
           ORT_NOT_IMPLEMENTED("DynamicSparseAttention (CUDA): k_cache_format='", k_spec, "' v_cache_format='", v_spec,
                               "' is not implemented; supported formats are native (activation type or fp16), "
-                              "int8 with fp32 PER_CHANNEL scales, k8v4, nvfp4_g16, k4v4_cptc, and k4v2_cptc.");
+                              "int8 with fp32 PER_CHANNEL scales, k8v4, nvfp4_g16, k4v4_cptc, k4v2_cptc, ",
+                              "and k2v2_cptc.");
         }
         if (!k_fmt.IsAuto()) expected_k_storage_type_ = kv_cache::KvSideCodecStorageType(k_codec.kind);
         if (!v_fmt.IsAuto()) expected_v_storage_type_ = kv_cache::KvSideCodecStorageType(v_codec.kind);
@@ -622,7 +623,7 @@ DynamicSparseAttention<T>::DynamicSparseAttention(const OpKernelInfo& info)
     };
     ORT_ENFORCE(!has_output(4) && !has_output(5),
                 "DynamicSparseAttention: present_key_side / present_value_side are produced only by the dynamic KV "
-                "formats (k8v4, nvfp4_g16).");
+                "formats (k8v4, nvfp4_g16, k4v4_cptc, k4v2_cptc, k2v2_cptc).");
   }
   kv_stream_log_ =
       ParseEnvironmentVariableWithDefault<int>("ORT_DSA_KV_STREAM_LOG", 0) != 0 ||
@@ -735,7 +736,8 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
     } else {
       ORT_RETURN_IF_NOT(past_key->IsDataType<uint8_t>() && past_value->IsDataType<uint8_t>() &&
                             key_scale->IsDataType<uint8_t>() && value_scale->IsDataType<uint8_t>(),
-                        "DynamicSparseAttention: nvfp4_g16 / k4v4_cptc / k4v2_cptc require uint8 past_key, past_value, key_side, value_side.");
+                        "DynamicSparseAttention: nvfp4_g16 and the CPTC formats require uint8 past_key, past_value, ",
+                        "key_side, value_side.");
     }
     ORT_RETURN_IF_NOT((query->IsDataType<T>() || query_fp16) &&
                           (key == nullptr || key->IsDataType<T>() || key_fp16) &&
@@ -1423,7 +1425,8 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
     if (launch_status.IsOK()) {
       commit_status = LaunchDsaCptcCommit<CudaT>(
           stream, st.cache, cptc_effective_seqlens.get(), data.output, parameters.batch_size,
-          SafeInt<int64_t>(parameters.sequence_length) * parameters.query_hidden_size);
+          SafeInt<int64_t>(parameters.sequence_length) * parameters.query_hidden_size, data.active_rows,
+          parameters.sequence_length);
     }
     if (!launch_status.IsOK() || !commit_status.IsOK()) {
       // A partially enqueued step leaves the window undefined; require the next step to restart at position zero.

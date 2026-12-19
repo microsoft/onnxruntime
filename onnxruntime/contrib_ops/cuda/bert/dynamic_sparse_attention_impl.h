@@ -105,10 +105,12 @@ Status LaunchDsaCptcPreflight(cudaStream_t stream, const DsaCptcDenseCache& dens
                               int sequence_length, int kv_num_heads, int head_size, int capacity,
                               bool require_all_rows_valid);
 
-// Advances `committed_length` for accepted rows and fills the outputs of rejected rows with NaN.
+// Advances `committed_length` for accepted rows and fills the outputs of rejected rows with NaN. With `active_rows`
+// (a captured batch-1 verify window), the committed length ends after the rows the step processed.
 template <typename T>
 Status LaunchDsaCptcCommit(cudaStream_t stream, const DsaCptcDenseCache& dense, const int32_t* effective_seqlens_k,
-                           T* output, int batch_size, int64_t output_elements_per_batch);
+                           T* output, int batch_size, int64_t output_elements_per_batch, const int64_t* active_rows,
+                           int sequence_length);
 
 // Copies a device validation error word to the host (synchronizing `stream`) and converts it to a Status.
 Status ReadDynamicSparseAttentionValidationStatus(cudaStream_t stream, const int32_t* error_flag);
