@@ -106,7 +106,6 @@ bool IAllocator::CalcMemSizeForArrayWithAlignment(size_t nmemb, size_t size, siz
 #ifdef USE_MIMALLOC
 void* AllocatorDefaultAllocAligned(size_t size, size_t alignment) {
   if (size <= 0) return nullptr;
-  size = SafeInt<size_t>(size) + MLAS_SYMM_QGEMM_BUF_OVERRUN;
   void* p;
 #if defined(_MSC_VER)
   p = mi_malloc_aligned(size, alignment);
@@ -145,8 +144,6 @@ void AllocatorDefaultFreeAligned(void* p, size_t alignment) {
 
 void* AllocatorDefaultAllocAligned(size_t size, size_t alignment) {
   if (size == 0) return nullptr;
-
-  size = SafeInt<size_t>(size) + MLAS_SYMM_QGEMM_BUF_OVERRUN;
 
   return ::operator new(size, std::align_val_t{alignment});
 }

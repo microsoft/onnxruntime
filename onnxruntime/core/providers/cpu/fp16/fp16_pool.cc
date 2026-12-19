@@ -161,7 +161,7 @@ Status PoolFp16::Compute(OpKernelContext* context) const {
   BufferUniquePtr transpose_input_buffer;
   BufferUniquePtr transpose_output_buffer;
   if (!channels_last_) {
-    auto* transpose_input = alloc->Alloc(SafeInt<size_t>(sizeof(MLFloat16)) * C * input_image_size + MLAS_SYMM_QGEMM_BUF_OVERRUN);
+    auto* transpose_input = alloc->Alloc(SafeInt<size_t>(sizeof(MLFloat16)) * C * input_image_size);
     transpose_input_buffer = BufferUniquePtr(transpose_input, BufferDeleter(alloc));
     auto* transpose_output = alloc->Alloc(SafeInt<size_t>(sizeof(MLFloat16)) * C * output_image_size);
     transpose_output_buffer = BufferUniquePtr(transpose_output, BufferDeleter(alloc));
