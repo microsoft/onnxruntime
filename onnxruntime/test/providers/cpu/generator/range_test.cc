@@ -4,6 +4,7 @@
 #include <cstring>
 #include <limits>
 
+#include "core/framework/tensorprotoutils.h"
 #include "core/graph/constants.h"
 #include "core/session/inference_session.h"
 #include "core/util/range_helper.h"
@@ -274,7 +275,7 @@ void AddInitializer(ONNX_NAMESPACE::GraphProto* graph, const std::string& name, 
       initializer->add_int32_data(value);
     }
   } else {
-    initializer->set_raw_data(spec.raw_data);
+    onnxruntime::utils::SetRawDataInTensorProto(*initializer, spec.raw_data.data(), spec.raw_data.size());
   }
 }
 
