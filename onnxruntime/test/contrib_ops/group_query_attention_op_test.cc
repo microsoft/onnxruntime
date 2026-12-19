@@ -6555,6 +6555,7 @@ struct IndirectDispatchGraphCaptureTestOptions {
 enum class IndirectDispatchGraphCaptureVerification {
   kOutput,
   kCompletionOnly,
+  kQuantizedDecodeImpulse,
 };
 
 static void RunIndirectDispatchGraphCaptureTestImpl(
@@ -6676,6 +6677,24 @@ static void RunIndirectDispatchGraphCaptureTestImpl(
                                  0.001f, 19);
   auto past_value_data = make_data(batch_size * kv_num_heads * cache_sequence_length * cache_head_size,
                                    0.002f, 17);
+  const bool decode_impulse = verification == IndirectDispatchGraphCaptureVerification::kQuantizedDecodeImpulse;
+  if (decode_impulse) {
+    ASSERT_EQ(sequence_length, 1);
+    ASSERT_TRUE(enable_graph_capture);
+    ASSERT_TRUE(kv_cache_quant_bits == 4 || kv_cache_quant_bits == 8);
+    std::fill(query_data.begin(), query_data.end(), 0.0f);
+    std::fill(key_data.begin(), key_data.end(), 0.0f);
+    std::fill(value_data.begin(), value_data.end(), 0.0f);
+    std::fill(past_key_data.begin(), past_key_data.end(), 0.0f);
+    std::fill(past_value_data.begin(), past_value_data.end(), 0.0f);
+    for (int b = 0; b < batch_size; ++b) {
+      if (do_rotary) {
+        query_data[b * packed_hidden_size + hidden_size + kv_hidden_size] = static_cast<float>(b + 1);
+      } else {
+        value_data[b * kv_hidden_size] = static_cast<float>(b + 1);
+      }
+    }
+  }
   auto query_data_swapped = swap_batches(query_data);
   auto key_data_swapped = swap_batches(key_data);
   auto value_data_swapped = swap_batches(value_data);
@@ -6723,10 +6742,12 @@ static void RunIndirectDispatchGraphCaptureTestImpl(
   auto value_value = make_gpu_value(value_data.data(), DataTypeImpl::GetType<float>(), kv_shape);
   auto past_key_value = make_gpu_value(past_key_data.data(), DataTypeImpl::GetType<float>(), cache_shape);
   auto past_value_value = make_gpu_value(past_value_data.data(), DataTypeImpl::GetType<float>(), cache_shape);
-  std::vector<int32_t> seqlens_data{short_total_sequence_length - 1, cache_sequence_length - 1};
+  // Capture one KV tile and replay three without recapturing or rebinding buffers.
+  const int first_long_length = decode_impulse ? 64 : cache_sequence_length;
+  std::vector<int32_t> seqlens_data{short_total_sequence_length - 1, first_long_length - 1};
   auto seqlens_value = make_gpu_value(seqlens_data.data(), DataTypeImpl::GetType<int32_t>(), seqlens_shape);
   std::vector<int32_t> total_sequence_length_data{
-      device_total_sequence_length.value_or(cache_sequence_length)};
+      device_total_sequence_length.value_or(first_long_length)};
   OrtValue total_sequence_length_value;
   if (enable_graph_capture) {
     total_sequence_length_value = make_gpu_value(total_sequence_length_data.data(),
@@ -6827,7 +6848,7 @@ static void RunIndirectDispatchGraphCaptureTestImpl(
                            initial_bytes + padding_offset))
         << cache_name << " padded static-cache slots were overwritten";
   };
-  if (kv_cache_quant_bits != 0) {
+  if (kv_cache_quant_bits != 0 && sequence_length > short_total_sequence_length) {
     expect_padding_unchanged(read_gpu_bytes(past_key_value), past_key_data, "key");
     expect_padding_unchanged(read_gpu_bytes(past_value_value), past_value_data, "value");
   }
@@ -6885,8 +6906,29 @@ static void RunIndirectDispatchGraphCaptureTestImpl(
   update_gpu_value(past_value_value, past_value_data_swapped.data(), DataTypeImpl::GetType<float>(), cache_shape);
   seqlens_data = {cache_sequence_length - 1, short_total_sequence_length - 1};
   update_gpu_value(seqlens_value, seqlens_data.data(), DataTypeImpl::GetType<int32_t>(), seqlens_shape);
+  if (decode_impulse) {
+    total_sequence_length_data[0] = cache_sequence_length;
+    update_gpu_value(total_sequence_length_value, total_sequence_length_data.data(),
+                     DataTypeImpl::GetType<int32_t>(), total_sequence_length_shape);
+  }
   ORT_THROW_IF_ERROR(session.Run(run_options, *io_binding));
   auto second_output = read_output();
+  if (decode_impulse) {
+    // Q=0 gives equal weights, so only the newly appended impulse contributes.
+    // Q8 represents it exactly. Q4 maps its uniform Hadamard coordinates
+    // (1/sqrt(128)) to the nearest centroid, then applies the inverse transform.
+    const float gain = kv_cache_quant_bits == 8 ? 1.0f : std::sqrt(static_cast<float>(head_size)) * 0.0829f;
+    for (int b = 0; b < batch_size; ++b) {
+      for (int i = 0; i < hidden_size; ++i) {
+        const float amplitude = i % head_size == 0 ? gain * static_cast<float>(b + 1) : 0.0f;
+        EXPECT_NEAR(first_output[b * hidden_size + i],
+                    amplitude / (b == 0 ? short_total_sequence_length : first_long_length), 1e-5f);
+        EXPECT_NEAR(second_output[(batch_size - 1 - b) * hidden_size + i],
+                    amplitude / (b == 0 ? short_total_sequence_length : cache_sequence_length), 1e-5f);
+      }
+    }
+    return;
+  }
   if (replay_output != nullptr) {
     *replay_output = second_output;
   }
@@ -6952,6 +6994,14 @@ TEST(GroupQueryAttentionTest, WebGPU_BlockQuantInt8_IndirectDispatch_Interleaved
 
 TEST(GroupQueryAttentionTest, WebGPU_BlockQuantInt8_IndirectDispatch_NoRotary) {
   RunIndirectDispatchGraphCaptureTest({.do_rotary = false, .kv_cache_quant_bits = 8});
+}
+
+TEST(GroupQueryAttentionTest, WebGPU_QuantizedDecode_ReplayAcrossTiles) {
+  for (uint32_t bits : {4u, 8u}) {
+    SCOPED_TRACE(bits);
+    RunIndirectDispatchGraphCaptureTestImpl({.do_rotary = bits == 4, .kv_cache_quant_bits = bits, .sequence_length = 1},
+                                            IndirectDispatchGraphCaptureVerification::kQuantizedDecodeImpulse);
+  }
 }
 
 TEST(GroupQueryAttentionTest, WebGPU_GraphCapture_IndirectDispatch_NegativeDeviceTotal) {

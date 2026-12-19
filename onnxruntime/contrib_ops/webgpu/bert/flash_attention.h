@@ -18,6 +18,9 @@ namespace webgpu {
 
 using namespace onnxruntime::webgpu;
 
+// Token tile shared by the split decode shaders and the cache writers that size their indirect grid.
+inline constexpr uint32_t kAttentionDecodeTile = 64;
+
 class SplitPackedQKVWithRotaryEmbeddingAndCopyKVProgram final : public Program<SplitPackedQKVWithRotaryEmbeddingAndCopyKVProgram> {
  public:
   SplitPackedQKVWithRotaryEmbeddingAndCopyKVProgram(bool interleaved, bool prepare_indirect_dispatch, uint32_t multi_rotary_cache_concat_offset)
@@ -609,6 +612,30 @@ class FlashAttentionPagedDecodeMatrixReduceProgram final
   int head_size_;
   int num_heads_;
 };
+
+bool GroupQueryAttentionDecodeFitsBufferLimit(uint64_t batch_size, uint64_t num_heads, uint64_t head_size,
+                                              uint64_t capacity, uint64_t total_sequence_length,
+                                              int local_window_size, bool device_length, uint64_t max_buffer_size);
+
+bool GroupQueryAttentionDecodeFitsBindingBudget(uint64_t q_bytes, uint64_t key_bytes, uint64_t value_bytes,
+                                                uint64_t seqlens_bytes, uint64_t total_bytes, uint64_t bias_bytes,
+                                                uint64_t sink_bytes, uint64_t output_bytes, uint64_t partial_bytes,
+                                                bool direct, bool device_length, bool has_bias, bool has_sink,
+                                                uint64_t max_binding_size, uint32_t max_storage_buffers);
+
+bool CanApplyGroupQueryAttentionDecode(const WebgpuAttentionParameters& p,
+                                       const onnxruntime::webgpu::ComputeContext& context,
+                                       bool use_paged_kv_cache, uint32_t capacity, const Tensor* q,
+                                       const Tensor* key, const Tensor* value, const Tensor* bias,
+                                       const Tensor* seqlens_k, const Tensor* seqlens_q, const Tensor* sink,
+                                       const Tensor* total, const Tensor* indirect_buffer, const Tensor* output,
+                                       int local_window_size);
+
+Status ApplyGroupQueryAttentionDecode(onnxruntime::webgpu::ComputeContext& context,
+                                      const WebgpuAttentionParameters& p,
+                                      const Tensor* q, const Tensor* key, const Tensor* value, const Tensor* bias,
+                                      const Tensor* seqlens, const Tensor* sink, const Tensor* total,
+                                      const Tensor* indirect_buffer, Tensor* output, int local_window_size);
 
 // seqlens_q (optional): int32[batch_size] of per-batch new-Q lengths. Enables
 // LEFT-aligned variable-q_len callers (e.g. PagedAttention). Uniform-q_len
