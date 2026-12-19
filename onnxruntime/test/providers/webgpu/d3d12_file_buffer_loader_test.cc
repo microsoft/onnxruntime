@@ -87,8 +87,54 @@ class D3D12FileBufferLoaderTest : public ::testing::Test {
            properties.MemoryPoolPreference == D3D12_MEMORY_POOL_L0;
   }
 
-  void CheckReadback(const Loader::BufferCollection& batch, const std::vector<Loader::BufferSource>& ranges) {
+  ComPtr<ID3D12Device> CreateUmaCapableDevice() {
+    if (architecture_.UMA) {
+      return device_;
+    }
+    ComPtr<IDXGIFactory6> factory;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
+      return nullptr;
+    }
+    const auto is_uma_writeback = [](ID3D12Device* candidate) {
+      D3D12_FEATURE_DATA_ARCHITECTURE arch{};
+      if (FAILED(candidate->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, &arch, sizeof(arch))) || !arch.UMA) {
+        return false;
+      }
+      const auto props = candidate->GetCustomHeapProperties(0, D3D12_HEAP_TYPE_READBACK);
+      return props.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK &&
+             props.MemoryPoolPreference == D3D12_MEMORY_POOL_L0;
+    };
+    ComPtr<IDXGIAdapter1> adapter;
+    for (UINT index = 0; SUCCEEDED(factory->EnumAdapterByGpuPreference(
+             index, DXGI_GPU_PREFERENCE_MINIMUM_POWER, IID_PPV_ARGS(&adapter)));
+         ++index) {
+      ComPtr<ID3D12Device> candidate;
+      if (SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&candidate))) &&
+          is_uma_writeback(candidate.Get())) {
+        return candidate;
+      }
+      adapter.Reset();
+    }
+    ComPtr<IDXGIAdapter> warp;
+    if (SUCCEEDED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp)))) {
+      ComPtr<ID3D12Device> candidate;
+      if (SUCCEEDED(D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&candidate))) &&
+          is_uma_writeback(candidate.Get())) {
+        return candidate;
+      }
+    }
+    return nullptr;
+  }
+
+  void CheckReadback(const Loader::BufferCollection& batch,
+                     const std::vector<Loader::BufferSource>& ranges,
+                     const std::vector<std::wstring>* backing_paths = nullptr,
+                     ID3D12Device* target_device = nullptr) {
+    ID3D12Device* const dev = target_device != nullptr ? target_device : device_.Get();
     ASSERT_EQ(batch.buffers.size(), ranges.size());
+    if (backing_paths != nullptr) {
+      ASSERT_EQ(backing_paths->size(), ranges.size());
+    }
     uint64_t total = 0;
     for (const auto& resource : batch.buffers) {
       total += resource->GetDesc().Width;
@@ -96,11 +142,11 @@ class D3D12FileBufferLoaderTest : public ::testing::Test {
     ComPtr<ID3D12CommandQueue> queue;
     D3D12_COMMAND_QUEUE_DESC queue_desc{};
     queue_desc.Type = D3D12_COMMAND_LIST_TYPE_COPY;
-    ASSERT_TRUE(SUCCEEDED(device_->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&queue))));
+    ASSERT_TRUE(SUCCEEDED(dev->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&queue))));
     ComPtr<ID3D12CommandAllocator> allocator;
-    ASSERT_TRUE(SUCCEEDED(device_->CreateCommandAllocator(queue_desc.Type, IID_PPV_ARGS(&allocator))));
+    ASSERT_TRUE(SUCCEEDED(dev->CreateCommandAllocator(queue_desc.Type, IID_PPV_ARGS(&allocator))));
     ComPtr<ID3D12GraphicsCommandList> list;
-    ASSERT_TRUE(SUCCEEDED(device_->CreateCommandList(0, queue_desc.Type, allocator.Get(), nullptr, IID_PPV_ARGS(&list))));
+    ASSERT_TRUE(SUCCEEDED(dev->CreateCommandList(0, queue_desc.Type, allocator.Get(), nullptr, IID_PPV_ARGS(&list))));
     D3D12_HEAP_PROPERTIES heap{};
     heap.Type = D3D12_HEAP_TYPE_READBACK;
     D3D12_RESOURCE_DESC description{};
@@ -112,7 +158,7 @@ class D3D12FileBufferLoaderTest : public ::testing::Test {
     description.SampleDesc.Count = 1;
     description.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     ComPtr<ID3D12Resource> readback;
-    ASSERT_TRUE(SUCCEEDED(device_->CreateCommittedResource(
+    ASSERT_TRUE(SUCCEEDED(dev->CreateCommittedResource(
         &heap, D3D12_HEAP_FLAG_NONE, &description, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback))));
     uint64_t offset = 0;
     for (const auto& resource : batch.buffers) {
@@ -123,7 +169,7 @@ class D3D12FileBufferLoaderTest : public ::testing::Test {
     ID3D12CommandList* lists[]{list.Get()};
     queue->ExecuteCommandLists(1, lists);
     ComPtr<ID3D12Fence> fence;
-    ASSERT_TRUE(SUCCEEDED(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))));
+    ASSERT_TRUE(SUCCEEDED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))));
     wil::unique_handle event(CreateEventW(nullptr, FALSE, FALSE, nullptr));
     ASSERT_TRUE(event);
     ASSERT_TRUE(SUCCEEDED(queue->Signal(fence.Get(), 1)));
@@ -139,8 +185,10 @@ class D3D12FileBufferLoaderTest : public ::testing::Test {
     offset = 0;
     for (size_t index = 0; index < ranges.size(); ++index) {
       const auto& range = ranges[index];
+      const std::wstring& expected_path =
+          backing_paths != nullptr ? (*backing_paths)[index] : range.path;
       InlinedVector<uint8_t> expected(static_cast<size_t>(range.length));
-      std::ifstream stream{std::filesystem::path{range.path}, std::ios::binary};
+      std::ifstream stream{std::filesystem::path{expected_path}, std::ios::binary};
       stream.seekg(static_cast<std::streamoff>(range.offset));
       stream.read(reinterpret_cast<char*>(expected.data()), static_cast<std::streamsize>(expected.size()));
       ASSERT_TRUE(stream.good());
@@ -184,6 +232,58 @@ TEST_F(D3D12FileBufferLoaderTest, UmaReadsUnalignedOverlappingAndMultipleFileRan
   status = loader->Load(ranges, batch);
   ASSERT_TRUE(status.IsOK()) << status.ErrorMessage();
   CheckReadback(batch, ranges);
+}
+
+TEST_F(D3D12FileBufferLoaderTest, UmaReadsFromNativeHandlesWithoutOpeningLogicalOrDecoyPaths) {
+  const auto real_first = WriteFileData(128 * 1024 + 19, 0x11);
+  const auto real_second = WriteFileData(64 * 1024 + 9, 0x77);
+  const auto decoy_on_disk = WriteFileData(128 * 1024 + 19, 0xEE);
+
+  wil::unique_hfile first_handle{CreateFileW(
+      real_first.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
+  ASSERT_TRUE(first_handle.is_valid());
+  wil::unique_hfile second_handle{CreateFileW(
+      real_second.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
+  ASSERT_TRUE(second_handle.is_valid());
+
+  // Range 0 points `.path` at an existing decoy file with different contents while supplying `first_handle`.
+  // Ranges 1 and 2 share the same non-existent logical `.path` across two distinct handles (`first_handle`
+  // and `second_handle`) to verify handle-aware grouping, sorting, and ReOpenFile on both UMA and upload paths.
+  const std::wstring missing_logical_name = real_first + L".logical_only_missing";
+  const std::vector<Loader::BufferSource> ranges{
+      {decoy_on_disk, 11, 65537, first_handle.get()},
+      {missing_logical_name, 5, 31, first_handle.get()},
+      {missing_logical_name, 7, 32768, second_handle.get()},
+  };
+  const std::vector<std::wstring> backing_paths{real_first, real_first, real_second};
+
+  for (bool enable_uma : {false, true}) {
+    SCOPED_TRACE(enable_uma);
+    ComPtr<ID3D12Device> target_device = enable_uma ? CreateUmaCapableDevice() : device_;
+    if (enable_uma && !target_device) {
+      continue;
+    }
+    Loader::Config config;
+    config.enable_uma = enable_uma;
+    config.max_destination_heap_size = 64 * 1024;
+    config.uma_read_size = 4093;
+    std::unique_ptr<Loader> loader;
+    auto status = Loader::Create(target_device.Get(), loader, config);
+    ASSERT_TRUE(status.IsOK()) << status.ErrorMessage();
+    EXPECT_EQ(loader->UsesUMA(), enable_uma);
+    if (enable_uma && !loader->UsesUMA()) {
+      continue;
+    }
+    Loader::BufferCollection batch;
+    status = loader->Load(ranges, batch);
+    ASSERT_TRUE(status.IsOK()) << status.ErrorMessage();
+    if (enable_uma) {
+      EXPECT_TRUE(IsWriteBack(batch));
+    }
+    CheckReadback(batch, ranges, &backing_paths, target_device.Get());
+  }
 }
 
 TEST_F(D3D12FileBufferLoaderTest, DefaultDisablesUmaAndPreservesUploadPipeline) {
