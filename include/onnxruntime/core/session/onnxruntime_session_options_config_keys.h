@@ -965,7 +965,7 @@ static const char* const kOrtSessionOptionEpEnableWeightlessEpContextNodes = "ep
 // changes the layout the session expects at its inputs and outputs rather than optimizing the graph.
 static const char* const kOrtSessionOptionsGqaValueLayout = "session.gqa_value_layout";
 
-// KV cache runtime format session options.
+// KV cache runtime format and host-tiered streaming session options.
 //
 // Format strings. Shorthand dtype words mean the same thing everywhere (preset, per-layer):
 //   "auto", "fp16", "bf16", "int8" (per_token_head fp32), "fp8" / "fp8_e4m3" (per_tensor fp32),
@@ -975,7 +975,7 @@ static const char* const kOrtSessionOptionsGqaValueLayout = "session.gqa_value_l
 //   "fp8_tensor". Unsupported combinations fail session creation
 //   with NOT_IMPLEMENTED (strict) or leave the node unchanged with a warning (strict=0).
 //
-// The preset and layer_format options rewrite the graph when an ONNX model is loaded.
+// The preset, layer_format, and streamed_inputs options rewrite the graph when an ONNX model is loaded.
 // They are rejected for ORT format models, which skip that rewrite; save the ORT format model with the options set
 // instead, and load it without them.
 //
@@ -989,6 +989,9 @@ static const char* const kOrtSessionOptionsKvCacheLayerFormatPrefix = "session.k
 // "1" (default): fail session creation on unsupported format pairs or incompatible consumers of a shared cache;
 // "0": warn and leave affected nodes (including attention inside subgraphs) unchanged.
 static const char* const kOrtSessionOptionsKvCacheStrict = "session.kv_cache.strict";
+// Comma-separated key-cache graph input names that should be wired for host-tiered streaming (Mode B).
+// Concurrency: dense staging buffers are per call, so concurrent Run() calls may use streamed (host-tiered) layers.
+static const char* const kOrtSessionOptionsKvCacheStreamedInputs = "session.kv_cache.streamed_inputs";
 
 // Enable weightless mode for all initializers (internal and external).
 //
