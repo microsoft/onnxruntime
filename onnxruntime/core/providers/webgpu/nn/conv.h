@@ -24,8 +24,8 @@ namespace webgpu {
 // than inferred from which prepacked tensor happens to be present.
 enum class KernelLayout {
   OIHW,  // No prepacked tensor -- the kernel is read straight from input 1.
-  HWIO,  // Consumed by grouped conv, the 1x1/same_size MatMul path and Conv2dMM.
-  OHWI,  // Consumed by the Im2ColMatMul path only.
+  HWIO,  // Consumed by grouped conv, the 1x1/same_size MatMul path, Im2ColMatMul and Conv2dMM.
+  OHWI,  // No longer produced by PrePackInternal; still understood by the subgroup-matrix Conv.
 };
 
 template <bool is_channels_last, bool is_fused>
