@@ -287,7 +287,7 @@ TEST(KvCacheFormatTest, PresetsRoundTripAndExactLayoutD256) {
     size_t total_bytes;
   };
   const Expected cases[] = {
-      {"bf16k_fp16v", kDataTypeBFloat16, 256, kDataTypeUndefined, 0,
+      {"k=bf16|v=fp16", kDataTypeBFloat16, 256, kDataTypeUndefined, 0,
        kDataTypeFloat16, 256, kDataTypeUndefined, 0, 1024},
       {"int8_g64", kDataTypeInt8, 256, kDataTypeFloat16, 4,
        kDataTypeInt8, 256, kDataTypeFloat16, 4, 528},
@@ -302,10 +302,10 @@ TEST(KvCacheFormatTest, PresetsRoundTripAndExactLayoutD256) {
   for (const auto& c : cases) {
     SCOPED_TRACE(c.name);
     KvCacheFormatPair pair;
-    ASSERT_TRUE(ResolveKvPreset(c.name, pair));
+    std::string err;
+    ASSERT_TRUE(ParseKvFormatPair(c.name, pair, err)) << err;
     const std::string serialized = KvFormatPairToString(pair);
     KvCacheFormatPair parsed;
-    std::string err;
     ASSERT_TRUE(ParseKvFormatPair(serialized, parsed, err)) << err << " spec=" << serialized;
     EXPECT_EQ(parsed, pair);
 
@@ -341,7 +341,7 @@ TEST(KvCacheFormatCapsTest, FiveInitialPresetsSupported) {
   const std::vector<std::string> cuda_eps = {"CUDAExecutionProvider"};
   const KvFormatBuildFeatures feats{/*cuda_fp8_kv=*/true, /*cuda_int4_kv=*/true};
 
-  for (const char* preset : {"bf16k_fp16v", "int8_g64", "fp8_token_head", "nvfp4_g16", "k8v4"}) {
+  for (const char* preset : {"k=bf16|v=fp16", "int8_g64", "fp8_token_head", "nvfp4_g16", "k8v4"}) {
     SCOPED_TRACE(preset);
     KvFormatCapsQuery q;
     q.op_type = "PagedAttention";
@@ -349,7 +349,8 @@ TEST(KvCacheFormatCapsTest, FiveInitialPresetsSupported) {
     q.activation_type = kDataTypeBFloat16;
     q.head_dim = 256;
     q.features = feats;
-    ASSERT_TRUE(ResolveKvPreset(preset, q.pair));
+    std::string err;
+    ASSERT_TRUE(ParseKvFormatPair(preset, q.pair, err)) << err;
     const auto res = CheckKvFormatCapabilities(q);
     EXPECT_TRUE(res.supported) << res.reason;
   }
@@ -525,7 +526,7 @@ TEST(KvCacheLayoutTransformerTest, LegacyConstraintRejectsTieredAndAsymmetricPag
 
     bool modified = false;
     const auto option = tiered ? kOrtSessionOptionsKvCacheStreamedInputs : kOrtSessionOptionsKvCachePreset;
-    const auto value = tiered ? "past_key_values.0.key" : "bf16k_fp16v";
+    const auto value = tiered ? "past_key_values.0.key" : "k=bf16|v=fp16";
     ASSERT_STATUS_OK(ApplyKvLayout(graph, {{option, value}}, modified));
     ASSERT_TRUE(modified);
     EXPECT_FALSE(resolver.ResolveKernelTypeStr(*node, "T_CACHE", args).IsOK());
@@ -627,7 +628,7 @@ TEST(KvCacheFormatCapsTest, QualityTiersPerOperator) {
     EXPECT_EQ(r.quality, KvFormatQuality::kProduction);
   }
   // Experimental: reference kernels.
-  for (const char* spec : {"bf16k_fp16v", "int8_g64", "fp8_token_head", "nvfp4_g16", "k8v4", "int8", "int4"}) {
+  for (const char* spec : {"k=bf16|v=fp16", "int8_g64", "fp8_token_head", "nvfp4_g16", "k8v4", "int8", "int4"}) {
     SCOPED_TRACE(spec);
     const auto r = QueryCaps("PagedAttention", spec);
     ASSERT_TRUE(r.supported) << r.reason;
@@ -639,8 +640,7 @@ TEST(KvCacheFormatCapsTest, QualityTiersPerOperator) {
   EXPECT_EQ(QueryCaps("PagedAttention", "fp16", false, kDataTypeFloat16).quality, KvFormatQuality::kProduction);
 
   // Not implemented.
-  for (const char* spec : {"fp8e5m2",
-                           "linear;elem=int8;scale=token_head;st=f16",       // int8 token-head scales must be fp32
+  for (const char* spec : {"linear;elem=int8;scale=token_head;st=f16",       // int8 token-head scales must be fp32
                            "linear;elem=fp8e4m3;scale=token_head;st=f32",    // fp8 token-head scales must be fp16
                            "linear;elem=int8;scale=g32;st=f16",              // only g64
                            "linear;elem=int8;scale=tensor;st=f32;rot=hd",    // rotation needs dynamic scales
@@ -649,7 +649,7 @@ TEST(KvCacheFormatCapsTest, QualityTiersPerOperator) {
     EXPECT_FALSE(QueryCaps("PagedAttention", spec).supported);
   }
   // bf16 K / fp16 V is registered only for bf16 activations; the experimental kernels need power-of-2 head_dim.
-  EXPECT_FALSE(QueryCaps("PagedAttention", "bf16k_fp16v", false, kDataTypeFloat16).supported);
+  EXPECT_FALSE(QueryCaps("PagedAttention", "k=bf16|v=fp16", false, kDataTypeFloat16).supported);
   EXPECT_FALSE(QueryCaps("PagedAttention", "int8", false, kDataTypeBFloat16, 96).supported);
   EXPECT_TRUE(QueryCaps("PagedAttention", "fp8", false, kDataTypeBFloat16, 96).supported);
 
@@ -819,7 +819,7 @@ TEST(KvCacheFormatTest, PresetAliases) {
   for (const char* removed : {"bf16_bf16", "fp8keynvfp4value", "q4keyvq2value", "vq2", "k4v2",
                               "q4k_vq2v", "bf16p", "bf16packed", "fp8_row", "fp8e4m3row256",
                               "int8group64", "nvfp4group16", "fp8_token", "int8_token",
-                              "int4_token"}) {
+                              "int4_token", "bf16k_fp16v", "int8_token_head", "int4_token_head"}) {
     SCOPED_TRACE(removed);
     KvCacheFormatPair unused;
     EXPECT_FALSE(ResolveKvPreset(removed, unused));
@@ -831,7 +831,10 @@ TEST(KvCacheFormatTest, RemovedEncodingsAndWindowsAreRejected) {
   for (const char* spec : {"scalar_cb;cb=q4_lloyd_max_gauss16_v1", "vector;cb=vq2_d8_p512_sgn7_v1",
                            "codec;elem=bf16;bits=12;side=8",
                            "linear;elem=int8;scale=g64;st=f16;rule=absmax_div_qmax_fp16rne",
-                           "linear;elem=fp8e4m3;scale=row;st=f16"}) {
+                           "linear;elem=fp8e4m3;scale=row;st=f16",
+                           // Grammar v1 accepts only what a kernel implements.
+                           "fp8e5m2", "linear;elem=fp8e5m2;scale=tensor;st=f32",
+                           "linear;elem=int8;scale=g64;st=f16;rot=hb64", "linear;elem=int8;scale=g64;st=f16;rot=mat"}) {
     SCOPED_TRACE(spec);
     KvFormat f;
     EXPECT_FALSE(ParseKvFormat(spec, f, err));
@@ -864,7 +867,8 @@ TEST(KvCacheFormatTest, UnknownKvCacheSessionOptionIsRejected) {
 TEST(KvCacheLayoutTransformerTest, UnsupportedFormatFailsWithNotImplemented) {
   auto model = BuildPagedAttentionTestModel(ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16, 8, 2, 256);
   ConfigOptions opts;
-  ASSERT_STATUS_OK(opts.AddConfigEntry(kOrtSessionOptionsKvCachePreset, "fp8e5m2"));
+  // int8 with group-32 scales parses but has no kernel.
+  ASSERT_STATUS_OK(opts.AddConfigEntry(kOrtSessionOptionsKvCachePreset, "linear;elem=int8;scale=g32;st=f16"));
   KvCacheLayoutConfig cfg;
   ASSERT_STATUS_OK(ParseKvCacheLayoutConfig(opts, cfg));
   KvCacheLayoutTransformer xf(cfg, {"CUDAExecutionProvider"}, KvFormatBuildFeatures{true, true});
@@ -1366,7 +1370,7 @@ TEST(KvCacheLayoutTransformerTest, PreservesCacheUsedOutsideAttention) {
   for (const auto& [input, index, initial, target] :
        {std::tuple{true, 3, "", "k8v4"},
         std::tuple{false, 3, "k8v4", "fp16"},
-        std::tuple{false, 1, "int8_token_head", "int8_g64"}}) {
+        std::tuple{false, 1, "int8", "int8_g64"}}) {
     SCOPED_TRACE(target);
     auto model = BuildPagedAttentionTestModel(ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16, 8, 2, 128);
     auto& graph = model->MainGraph();
@@ -1406,7 +1410,7 @@ TEST(KvCacheLayoutTransformerTest, SharedHostCacheRewriteNeedsCompatibleConsumer
     auto& graph = model->MainGraph();
     bool modified = false;
     ASSERT_STATUS_OK(ApplyKvLayout(
-        graph, {{kOrtSessionOptionsKvCacheStreamedInputs, "past_key_values.0.key,past_key_values.1.key"}, {kOrtSessionOptionsKvCachePreset, side_plane ? "int8_token_head" : "auto"}},
+        graph, {{kOrtSessionOptionsKvCacheStreamedInputs, "past_key_values.0.key,past_key_values.1.key"}, {kOrtSessionOptionsKvCachePreset, side_plane ? "int8" : "auto"}},
         modified));
     ASSERT_TRUE(modified);
     auto* shared_host = graph.GetNodeArg(side_plane ? "past_key_values.0.key_side_host" : "past_key_values.0.key_host");
@@ -1440,7 +1444,7 @@ TEST(KvCacheLayoutTransformerTest, SharedDeviceCachePreservesDistinctHostBinding
   ASSERT_STATUS_OK(ApplyKvLayout(graph,
                                  {{kOrtSessionOptionsKvCacheStreamedInputs,
                                    "past_key_values.0.key,past_key_values.1.key"},
-                                  {kOrtSessionOptionsKvCachePreset, "int8_token_head"}},
+                                  {kOrtSessionOptionsKvCachePreset, "int8"}},
                                  modified));
   Node* second = nullptr;
   for (auto& node : graph.Nodes()) {
@@ -2050,7 +2054,7 @@ TEST(PagedAttentionKvFormatCudaTest, FivePresetsNoReExportMatchReference) {
     float max_abs_tol;
   };
   const PresetCase cases[] = {
-      {"bf16k_fp16v", 0.02f},
+      {"k=bf16|v=fp16", 0.02f},
       {"int8_g64", 0.04f},
       {"fp8_token_head", 0.06f},
       {"nvfp4_g16", 0.18f},
@@ -2249,7 +2253,7 @@ TEST(PagedAttentionKvFormatCudaTest, TieredDenseStreamingStagedAndZeroCopyMatchA
   for (const char* dense_mode : {"staged", "zero_copy"}) {
     SCOPED_TRACE(dense_mode);
     SessionOptions so;
-    ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsKvCachePreset, "bf16k_fp16v"));
+    ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsKvCachePreset, "k=bf16|v=fp16"));
     ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsKvCacheStreamedInputs, "past_key_values.0.key"));
     ASSERT_STATUS_OK(so.config_options.AddConfigEntry("ep.cuda.kv_stream_dense_mode", dense_mode));
     InferenceSessionWrapper sess{so, GetEnvironment()};
@@ -2590,7 +2594,7 @@ TEST(PagedAttentionKvFormatCudaTest, AppendOnlyMetadataAppendsAndReturnsZeros) {
   for (const bool host_tier : {false, true}) {
     SCOPED_TRACE(host_tier ? "host-tiered" : "device");
     SessionOptions so;
-    ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsKvCachePreset, "bf16k_fp16v"));
+    ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsKvCachePreset, "k=bf16|v=fp16"));
     if (host_tier) {
       ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsKvCacheStreamedInputs,
                                                         "past_key_values.0.key"));
@@ -2698,7 +2702,7 @@ TEST(PagedAttentionKvFormatCudaTest, AllLinearTreeParentIdsRunOnRuntimeFormatPat
   auto model = BuildPagedAttentionTestModel(ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16, kNumHeads, kKvHeads,
                                             kHeadDim, kBlockSize);
   bool modified = false;
-  ASSERT_STATUS_OK(ApplyKvLayout(model->MainGraph(), {{kOrtSessionOptionsKvCachePreset, "bf16k_fp16v"}}, modified));
+  ASSERT_STATUS_OK(ApplyKvLayout(model->MainGraph(), {{kOrtSessionOptionsKvCachePreset, "k=bf16|v=fp16"}}, modified));
   ASSERT_TRUE(modified);
   AttachNodeInput(model->MainGraph(), "PagedAttention", 23, "tree_parent_ids",
                   MakeTp(ONNX_NAMESPACE::TensorProto_DataType_INT32, {-1}, {"num_tokens"}));
@@ -2791,7 +2795,7 @@ TEST(PagedAttentionKvFormatCudaTest, TieredStagingIsPerRunUnderConcurrentRuns) {
   std::string model_bytes;
   ASSERT_TRUE(base_model->ToProto().SerializeToString(&model_bytes));
   SessionOptions so;
-  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsKvCachePreset, "bf16k_fp16v"));
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsKvCachePreset, "k=bf16|v=fp16"));
   ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsKvCacheStreamedInputs, "past_key_values.0.key"));
   ASSERT_STATUS_OK(so.config_options.AddConfigEntry("ep.cuda.kv_stream_dense_mode", "staged"));
   InferenceSessionWrapper sess{so, GetEnvironment()};

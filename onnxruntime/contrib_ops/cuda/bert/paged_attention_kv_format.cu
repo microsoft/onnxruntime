@@ -127,7 +127,7 @@ __global__ void KvFormatAppendSideWarpKernel(const T* __restrict__ src,
 
   switch (rt.codec) {
     case KvSideCodec::kFp16: {
-      // BF16/FP32 inputs can exceed the FP16 range (e.g. bf16k_fp16v without V normalization). Saturate so the
+      // BF16/FP32 inputs can exceed the FP16 range (e.g. BF16 K with an FP16 V cache, without V normalization). Saturate so the
       // cache never holds inf, matching the relative-attention FP16-cache path.
       constexpr float kFp16Max = 65504.0f;
       auto* dst = reinterpret_cast<__half*>(cache_dev) + data_base;

@@ -6,8 +6,8 @@ Related: [gqa.md](gqa.md) (`com.microsoft::GroupQueryAttention`)
 
 ### Experimental runtime formats with Inkling relative attention
 
-The CUDA runtime-format path accepts `bf16k_fp16v`, `int8_g64`, `fp8_token_head`, `int8_token_head`, `nvfp4_g16`,
-and `k8v4` for Inkling's BF16 `H=24, Hkv=8, D=128` relative-attention geometry.
+The CUDA runtime-format path accepts `k=bf16|v=fp16`, `int8_g64`, `fp8_token_head`, `int8` (per-(token, head)
+scales), `nvfp4_g16`, and `k8v4` for Inkling's BF16 `H=24, Hkv=8, D=128` relative-attention geometry.
 It reuses the native relative prologue for Q/K clipping, relative-query clipping,
 V RMS normalization, and position-dependent log scaling. Packed K/V input is supported.
 Relative logits and per-token sinks are applied before softmax normalization; the output

@@ -58,9 +58,7 @@ enum class KvEncoding : uint8_t {
 enum class KvRotation : uint8_t {
   kNone = 0,
   kHadamardHeadDim = 1,     // normalized Sylvester Hadamard over full head_dim
-  kHadamardBlock = 2,       // block-diagonal Hadamard of size rotation_block
   kRandomizedHadamard = 3,  // diag(+-1 from seed) then Hadamard
-  kMatrix = 4,              // explicit orthonormal matrix initializer
 };
 
 // Matches contrib::KVQuantizationType values.
@@ -122,7 +120,6 @@ struct KvFormat {
   KvLogicalType element = KvLogicalType::kDefault;  // kDefault == "auto" (model activation I/O dtype)
   int32_t bits_per_value = 16;                      // 16, 8, 4
   KvRotation rotation = KvRotation::kNone;
-  int32_t rotation_block = 0;  // kHadamardBlock
   uint64_t rotation_seed = 0;  // kRandomizedHadamard
   KvScaleSpec scale;
 
@@ -198,8 +195,7 @@ struct KvFormat {
 
   bool operator==(const KvFormat& o) const noexcept {
     return encoding == o.encoding && element == o.element && bits_per_value == o.bits_per_value &&
-           rotation == o.rotation && rotation_block == o.rotation_block && rotation_seed == o.rotation_seed &&
-           scale == o.scale;
+           rotation == o.rotation && rotation_seed == o.rotation_seed && scale == o.scale;
   }
   bool operator!=(const KvFormat& o) const noexcept { return !(*this == o); }
 };
@@ -371,10 +367,7 @@ inline bool ParseLogicalType(std::string_view s, KvLogicalType& out) {
     out = KvLogicalType::kFloat8E4M3FN;
     return true;
   }
-  if (l == "fp8e5m2" || l == "fp8_e5m2" || l == "float8e5m2") {
-    out = KvLogicalType::kFloat8E5M2;
-    return true;
-  }
+  // fp8e5m2 has no KV cache codec, so the spec grammar does not accept it.
   if (l == "int4" || l == "i4") {
     out = KvLogicalType::kInt4;
     return true;
@@ -436,14 +429,8 @@ inline std::string KvFormatToString(const KvFormat& f) {
     case KvRotation::kHadamardHeadDim:
       os << ";rot=hd";
       break;
-    case KvRotation::kHadamardBlock:
-      os << ";rot=hb" << f.rotation_block;
-      break;
     case KvRotation::kRandomizedHadamard:
       os << ";rot=rh" << f.rotation_seed;
-      break;
-    case KvRotation::kMatrix:
-      os << ";rot=mat";
       break;
   }
   return os.str();
@@ -599,20 +586,12 @@ inline bool ParseKvFormat(std::string_view spec, KvFormat& out, std::string& err
         out.rotation = KvRotation::kNone;
       } else if (rl == "hd") {
         out.rotation = KvRotation::kHadamardHeadDim;
-      } else if (rl.rfind("hb", 0) == 0) {
-        out.rotation = KvRotation::kHadamardBlock;
-        if (!detail::ParseInt32(std::string_view(rl).substr(2), out.rotation_block) || out.rotation_block <= 0) {
-          err = "Invalid block Hadamard size: '" + std::string(val) + "'";
-          return false;
-        }
       } else if (rl.rfind("rh", 0) == 0) {
         out.rotation = KvRotation::kRandomizedHadamard;
         if (!detail::ParseUint64(std::string_view(rl).substr(2), out.rotation_seed)) {
           err = "Invalid randomized Hadamard seed: '" + std::string(val) + "'";
           return false;
         }
-      } else if (rl == "mat") {
-        out.rotation = KvRotation::kMatrix;
       } else {
         err = "Unknown KV rotation: '" + std::string(val) + "'";
         return false;
@@ -846,16 +825,6 @@ inline bool ResolveKvPreset(std::string_view preset_name, KvCacheFormatPair& out
   if (p.empty() || p == "auto") {
     return true;
   }
-  if (p == "bf16k_fp16v") {
-    // bf16k_fp16v preset: K in BF16, V in FP16.
-    out.k.encoding = KvEncoding::kNative;
-    out.k.element = KvLogicalType::kBFloat16;
-    out.k.bits_per_value = 16;
-    out.v.encoding = KvEncoding::kNative;
-    out.v.element = KvLogicalType::kFloat16;
-    out.v.bits_per_value = 16;
-    return true;
-  }
   if (p == "bf16" || p == "bfloat16") {
     out.k.encoding = KvEncoding::kNative;
     out.k.element = KvLogicalType::kBFloat16;
@@ -922,24 +891,6 @@ inline bool ResolveKvPreset(std::string_view preset_name, KvCacheFormatPair& out
     out.k.element = KvLogicalType::kFloat8E4M3FN;
     out.k.bits_per_value = 8;
     out.k.scale.granularity = KvQuantGranularity::kPerTensor;
-    out.k.scale.type = kDataTypeFloat;
-    out.v = out.k;
-    return true;
-  }
-  if (p == "int8_token_head") {
-    out.k.encoding = KvEncoding::kScalarLinear;
-    out.k.element = KvLogicalType::kInt8;
-    out.k.bits_per_value = 8;
-    out.k.scale.granularity = KvQuantGranularity::kPerTokenHead;
-    out.k.scale.type = kDataTypeFloat;
-    out.v = out.k;
-    return true;
-  }
-  if (p == "int4_token_head") {
-    out.k.encoding = KvEncoding::kScalarLinear;
-    out.k.element = KvLogicalType::kInt4;
-    out.k.bits_per_value = 4;
-    out.k.scale.granularity = KvQuantGranularity::kPerTokenHead;
     out.k.scale.type = kDataTypeFloat;
     out.v = out.k;
     return true;

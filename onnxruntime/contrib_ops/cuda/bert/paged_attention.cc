@@ -69,7 +69,7 @@ constexpr int kFlashSplitKvMaxQueryLength = 64;
 REGISTER_KERNEL_TYPED(MLFloat16, MLFloat16)
 REGISTER_KERNEL_TYPED(BFloat16, BFloat16)
 REGISTER_KERNEL_TYPED(BFloat16, MLFloat16)
-// bf16k_fp16v preset: BF16 K, FP16 V
+// BF16 K with FP16 V ("k=bf16|v=fp16")
 REGISTER_KERNEL_TYPED_KV(BFloat16, BFloat16, MLFloat16)
 REGISTER_KERNEL_TYPED(MLFloat16, int8_t)
 REGISTER_KERNEL_TYPED(BFloat16, int8_t)
@@ -2411,7 +2411,7 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
             bt_elems + static_cast<size_t>(stage_blocks) + 2 * static_cast<size_t>(hash_capacity) + 2,
             GetComputeStream(context));
       }
-      ORT_CATCH(const std::exception& ex) { std::fprintf(stderr, "DBG catch %s\n", ex.what()); std::fflush(stderr);
+      ORT_CATCH(const std::exception& ex) {
         ORT_HANDLE_EXCEPTION([&]() {
           LOGS_DEFAULT(WARNING) << "PagedAttention: host KV staging buffers unavailable (" << ex.what()
                                 << "); reading host pages directly.";
@@ -2420,7 +2420,6 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
         });
       }
     }
-    std::fprintf(stderr, "DBG alloc done data=%p idx=%p cap=%d sb=%d\n", (void*)stage_data.get(), (void*)stage_index.get(), hash_capacity, stage_blocks); std::fflush(stderr);
     if (stage_data != nullptr && stage_index != nullptr) {
       int32_t* rewritten_bt = stage_index.get();
       int32_t* host_id_list = rewritten_bt + bt_elems;
@@ -2430,7 +2429,6 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormatOrTiered(OpKernelContext* conte
           active_bt, cu_kv_buf.get(), rewritten_bt, host_id_list, hash_table, hash_capacity, stage_ctl, pools,
           stage_data.get(), stage_blocks, batch_size, max_num_blocks_per_seq, block_size, num_device_blocks,
           num_host_blocks, attn_pools, cuda_stream));
-      std::fprintf(stderr, "DBG launched\n"); std::fflush(stderr);
       attn_bt = rewritten_bt;
       if (store != nullptr) store->RecordDenseStaged(static_cast<uint64_t>(stage_blocks) * block_total_bytes);
     } else if (store != nullptr) {

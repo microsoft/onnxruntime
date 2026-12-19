@@ -106,8 +106,8 @@ bool ClassifyPair(const KvFormatCapsQuery& q, KvSideCodecInfo& k, KvSideCodecInf
 constexpr const char* kPagedSummary =
     "CUDA PagedAttention. Production: native fp16/bf16 (symmetric; bf16 activations may also use an fp16 cache), "
     "int8 / fp8e4m3 / int4 with fp32 PER_TENSOR or PER_CHANNEL scales. Experimental (runtime-format kernels, "
-    "head_dim in {32,64,128,256}): presets bf16k_fp16v, int8_g64, fp8_token_head, nvfp4_g16, k8v4; int8/int4 PER_TOKEN_HEAD; "
-    "any host-tiered (streamed) layer. Not implemented: fp8e5m2, other K/V storage pairs.";
+    "head_dim in {32,64,128,256}): bf16 K with fp16 V, presets int8_g64, fp8_token_head, nvfp4_g16, k8v4; "
+    "int8/int4 PER_TOKEN_HEAD; any host-tiered (streamed) layer. Not implemented: other K/V storage pairs.";
 
 KvFormatCapsResult CheckCudaPagedAttention(const KvFormatCapsQuery& q) {
   if (!IsFp16OrBf16(q.activation_type)) {

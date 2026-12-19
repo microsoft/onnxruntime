@@ -233,10 +233,10 @@ class TestPagedAttentionRelBiasFp16Kv(unittest.TestCase):
             chunks = [1200, 8, 1]
             reference = self._run_sequence(TensorProto.BFLOAT16, torch.bfloat16, window, alpha, chunks, log_floor=16.0)
             for preset, tolerance in [
-                ("bf16k_fp16v", 0.01),
+                ("k=bf16|v=fp16", 0.01),
                 ("int8_g64", 0.025),
                 ("fp8_token_head", 0.06),
-                ("int8_token_head", 0.025),
+                ("int8", 0.025),
                 ("nvfp4_g16", 0.25),
                 ("k8v4", 0.2),
             ]:
@@ -251,7 +251,7 @@ class TestPagedAttentionRelBiasFp16Kv(unittest.TestCase):
     def test_dynamic_kv_optimized_matches_reference(self):
         for window, alpha in [(-1, 0.1), (1024, 0.0)]:
             for chunks in ([31, 33, 8, 1], [1200, 8, 1], [16400, 8, 1]):
-                for preset in ("k8v4", "int8_g64", "fp8_token_head", "int8_token_head", "nvfp4_g16"):
+                for preset in ("k8v4", "int8_g64", "fp8_token_head", "int8", "nvfp4_g16"):
                     with self.subTest(window=window, chunks=chunks, preset=preset):
                         outputs = [
                             self._run_sequence(
