@@ -7,7 +7,9 @@
 // Hadamard and svh. Routes go eight at a time, so tiles of any route count work.
 
 #include "contrib_ops/cuda/moe/moe_packed_trellis.h"
+#include "contrib_ops/cuda/moe/moe_packed_trellis_sm90_prefill.cuh"
 
+#include <cooperative_groups.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
@@ -552,6 +554,336 @@ __global__ __launch_bounds__(kExl3Threads) void MoEPackedExl3Fc2Kernel(
       CudaT* dst = fc2_out + static_cast<int64_t>(s_route[warp]) * n + o0;
 #pragma unroll
       for (int j = 0; j < 4; ++j) dst[lane + 32 * j] = Exl3FromF32<CudaT>(v[j] * down_sc);
+    }
+    __syncthreads();
+  }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.launch_dependents;\n");
+#endif
+}
+
+// ---- SM90 Fast Decode Kernels (8 warps / 256 threads, <= 64 regs -> 4 CTAs/SM, coalesced tile loads) ----
+
+template <typename T>
+__device__ __forceinline__ void Exl3StageSlice8W(const T* __restrict__ src, const int* s_row, int cnt, int k,
+                                                 int b_begin, int nblk_slice, const uint8_t* __restrict__ suh,
+                                                 half* s_b, float* s_inv) {
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int active_tasks = cnt * nblk_slice;
+  for (int task = warp; task < active_tasks; task += 8) {
+    const int m = task / nblk_slice;
+    const int lb = task - m * nblk_slice;
+    const int b = b_begin + lb;
+    const T* x = src + static_cast<int64_t>(s_row[m]) * k + b * 128;
+    float v[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int i = lane + 32 * j;
+      v[j] = Exl3ToF32<T>(x[i]) * gguf_cuda::Fp16ToFloatDev(gguf_cuda::ReadU16Dev(suh + 2 * (b * 128 + i)));
+    }
+    trellis::Hadamard128Warp(v, lane);
+    float mx = 0.f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      v[j] *= kInvSqrt128;
+      mx = fmaxf(mx, fabsf(v[j]));
+    }
+    mx = trellis::WarpMax(mx);
+    int e = 0;
+    if (mx > 0.f && isfinite(mx)) {
+      int ex = 0;
+      frexpf(mx, &ex);
+      e = min(max(15 - ex, -100), 100);
+    }
+    const float scale = ldexpf(1.f, e);
+    const float inv = ldexpf(1.f, -e);
+    if (lane == 0) s_inv[m * nblk_slice + lb] = inv;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int kk = lb * 128 + lane + 32 * j;
+      s_b[((kk >> 4) * kExl3Routes + m) * 16 + trellis::BFragmentHalfIndex(kk & 15)] = __float2half_rn(v[j] * scale);
+    }
+  }
+  const half hz = __ushort_as_half(0);
+  for (int task = active_tasks + warp; task < kExl3Routes * nblk_slice; task += 8) {
+    const int m = task / nblk_slice;
+    const int lb = task - m * nblk_slice;
+    if (lane == 0) s_inv[m * nblk_slice + lb] = 0.f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int kk = lb * 128 + lane + 32 * j;
+      s_b[((kk >> 4) * kExl3Routes + m) * 16 + trellis::BFragmentHalfIndex(kk & 15)] = hz;
+    }
+  }
+}
+
+template <int B>
+__device__ __forceinline__ void Exl3AccumSlice8W(const uint8_t* __restrict__ codes, int n, int ntg, int b_begin,
+                                                 int nblk_slice, const half* s_b, const float* s_inv,
+                                                 float (&acc)[4]) {
+  constexpr int kTileWords = trellis::RateTraits<B>::kTileWords;
+  constexpr int kTileBytes = kTileWords * 4;
+  constexpr int kLoadWords = trellis::RateTraits<B>::kLoadWords;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int q = lane & 3;
+  const int n_tiles = n >> 4;
+  const trellis::LaneBitMeta<B> meta(lane);
+  const uint2* xb = reinterpret_cast<const uint2*>(s_b);
+#pragma unroll
+  for (int e = 0; e < 4; ++e) acc[e] = 0.f;
+
+  const bool aligned4 = (reinterpret_cast<uintptr_t>(codes) & 3u) == 0u;
+  if constexpr (kTileWords <= 32) {
+    if (aligned4) {
+      const uint32_t* codes_u32 = reinterpret_cast<const uint32_t*>(codes);
+      uint32_t raw[8];
+      for (int lb = 0; lb < nblk_slice; ++lb) {
+        const int b = b_begin + lb;
+#pragma unroll
+        for (int d = 0; d < 8; ++d) {
+          const uint32_t* tw = codes_u32 + (static_cast<int64_t>(b * 8 + d) * n_tiles + ntg) * kTileWords;
+          raw[d] = (lane < kTileWords) ? __ldg(tw + lane) : 0u;
+        }
+        float g[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int d = 0; d < 8; ++d) {
+          uint32_t w[kLoadWords];
+          trellis::ExtractWordsFromSingleReg<B>(raw[d], meta, w);
+          uint32_t af[4];
+          trellis::DecodeMul1FromWords<B>(w, meta, af);
+          const uint2 bb = xb[(lb * 8 + d) * 32 + lane];
+          Exl3Mma(g, af, bb.x, bb.y);
+        }
+        const float s0 = s_inv[(2 * q) * nblk_slice + lb];
+        const float s1 = s_inv[(2 * q + 1) * nblk_slice + lb];
+        acc[0] = fmaf(g[0], s0, acc[0]);
+        acc[1] = fmaf(g[1], s1, acc[1]);
+        acc[2] = fmaf(g[2], s0, acc[2]);
+        acc[3] = fmaf(g[3], s1, acc[3]);
+      }
+      return;
+    }
+  }
+
+  for (int lb = 0; lb < nblk_slice; ++lb) {
+    const int b = b_begin + lb;
+    float g[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int d = 0; d < 8; ++d) {
+      const uint8_t* tw = codes + (static_cast<int64_t>(b * 8 + d) * n_tiles + ntg) * kTileBytes;
+      uint32_t w[kLoadWords];
+      if (aligned4) {
+        trellis::LoadLaneWordsAligned<B>(reinterpret_cast<const uint32_t*>(tw), meta, w);
+      } else {
+        trellis::LoadLaneWordsUnaligned<B>(tw, meta, w);
+      }
+      uint32_t af[4];
+      trellis::DecodeMul1FromWords<B>(w, meta, af);
+      const uint2 bb = xb[(lb * 8 + d) * 32 + lane];
+      Exl3Mma(g, af, bb.x, bb.y);
+    }
+    const float s0 = s_inv[(2 * q) * nblk_slice + lb];
+    const float s1 = s_inv[(2 * q + 1) * nblk_slice + lb];
+    acc[0] = fmaf(g[0], s0, acc[0]);
+    acc[1] = fmaf(g[1], s1, acc[1]);
+    acc[2] = fmaf(g[2], s0, acc[2]);
+    acc[3] = fmaf(g[3], s1, acc[3]);
+  }
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+template <typename CudaT, int B>
+__global__ void MoEPackedExl3Fc1Cluster4Kernel(const CudaT*, const uint8_t*, const uint8_t*, const uint8_t* const*,
+                                               const uint8_t* const*, const int*, const MoEPackedTile*, const int*,
+                                               MoEPackedParams, CudaT*) {}
+#else
+template <typename CudaT, int B>
+__global__ void __launch_bounds__(256, 4) __cluster_dims__(4, 1, 1) MoEPackedExl3Fc1Cluster4Kernel(
+    const CudaT* __restrict__ input,
+    const uint8_t* __restrict__ gate_bank,
+    const uint8_t* __restrict__ up_bank,
+    const uint8_t* const* __restrict__ gate_ptrs,
+    const uint8_t* const* __restrict__ up_ptrs,
+    const int* __restrict__ sorted_routes,
+    const MoEPackedTile* __restrict__ tiles,
+    const int* __restrict__ d_num_tiles,
+    MoEPackedParams p,
+    CudaT* __restrict__ fc1_out) {
+  asm volatile("griddepcontrol.wait;\n" ::: "memory");
+  const int tile_idx = static_cast<int>(blockIdx.y);
+  if (tile_idx >= *d_num_tiles) return;
+
+  namespace cg = cooperative_groups;
+  cg::cluster_group cluster = cg::this_cluster();
+  const int rank = static_cast<int>(cluster.block_rank());
+  const int ch_blk = static_cast<int>(blockIdx.x) >> 2;
+
+  extern __shared__ __align__(16) unsigned char dyn_smem[];
+  __shared__ int s_route[kExl3Routes];
+  __shared__ int s_row[kExl3Routes];
+  __shared__ float s_part[2 * kExl3Routes * 128];
+
+  const int k = p.hidden_size;
+  const int n = p.inter_size;
+  const int nblk_slice = (k >> 7) >> 2;
+  const int b_begin = rank * nblk_slice;
+  half* s_b = reinterpret_cast<half*>(dyn_smem);
+  float* s_inv = reinterpret_cast<float*>(dyn_smem + static_cast<size_t>(nblk_slice) * 128 * kExl3Routes * sizeof(half));
+
+  const MoEPackedTile tile = tiles[tile_idx];
+  const int expert = tile.expert;
+  const int64_t gate_stride =
+      p.gate_exp_stride_bytes > 0 ? p.gate_exp_stride_bytes : static_cast<int64_t>(n) * p.gate_row_bytes;
+  const int64_t up_stride =
+      p.up_exp_stride_bytes > 0 ? p.up_exp_stride_bytes : static_cast<int64_t>(n) * p.up_row_bytes;
+  const uint8_t* g_slab = Exl3Slab<&MoEPackedSlotWeights::gate>(p, gate_bank, gate_ptrs, expert, gate_stride);
+  const uint8_t* u_slab = Exl3Slab<&MoEPackedSlotWeights::up>(p, up_bank, up_ptrs, expert, up_stride);
+  const int64_t tile_bytes = Exl3TileBytes<B>(k, n);
+  const uint8_t* g_suh = g_slab + tile_bytes;
+  const uint8_t* u_suh = u_slab + tile_bytes;
+  const int o0 = ch_blk * 128;
+  const uint8_t* g_svh = g_suh + 2 * (k + o0);
+  const uint8_t* u_svh = u_suh + 2 * (k + o0);
+  const float gu_sc = p.gate_up_scales != nullptr ? __ldg(p.gate_up_scales + expert) : 1.0f;
+
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int ntg = ch_blk * 8 + warp;
+  const int o_local = warp * 16 + (lane >> 2);
+  const int t0 = 2 * (lane & 3);
+
+  for (int c0 = 0; c0 < tile.count; c0 += kExl3Routes) {
+    const int cnt = min(kExl3Routes, tile.count - c0);
+    if (threadIdx.x < kExl3Routes) {
+      const int r = static_cast<int>(threadIdx.x) < cnt ? sorted_routes[tile.start_route + c0 + threadIdx.x] : 0;
+      s_route[threadIdx.x] = r;
+      s_row[threadIdx.x] = r / p.k;
+    }
+    __syncthreads();
+
+    float acc[4];
+    Exl3StageSlice8W<CudaT>(input, s_row, cnt, k, b_begin, nblk_slice, g_suh, s_b, s_inv);
+    __syncthreads();
+    Exl3AccumSlice8W<B>(g_slab, n, ntg, b_begin, nblk_slice, s_b, s_inv, acc);
+    s_part[t0 * 128 + o_local] = acc[0];
+    s_part[(t0 + 1) * 128 + o_local] = acc[1];
+    s_part[t0 * 128 + o_local + 8] = acc[2];
+    s_part[(t0 + 1) * 128 + o_local + 8] = acc[3];
+    __syncthreads();
+
+    Exl3StageSlice8W<CudaT>(input, s_row, cnt, k, b_begin, nblk_slice, u_suh, s_b, s_inv);
+    __syncthreads();
+    Exl3AccumSlice8W<B>(u_slab, n, ntg, b_begin, nblk_slice, s_b, s_inv, acc);
+    s_part[1024 + t0 * 128 + o_local] = acc[0];
+    s_part[1024 + (t0 + 1) * 128 + o_local] = acc[1];
+    s_part[1024 + t0 * 128 + o_local + 8] = acc[2];
+    s_part[1024 + (t0 + 1) * 128 + o_local + 8] = acc[3];
+
+    cluster.sync();
+
+    if (warp < 2) {
+      const int m = rank + warp * 4;
+      if (m < cnt) {
+        float gv[4] = {0.f, 0.f, 0.f, 0.f};
+        float uv[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int rk = 0; rk < 4; ++rk) {
+          const float* rem = cluster.map_shared_rank(s_part, rk);
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            const int o = lane + 32 * j;
+            gv[j] += rem[m * 128 + o];
+            uv[j] += rem[1024 + m * 128 + o];
+          }
+        }
+        trellis::Hadamard128Warp(gv, lane);
+        trellis::Hadamard128Warp(uv, lane);
+        CudaT* dst = fc1_out + static_cast<int64_t>(s_route[m]) * n + o0;
+        const float sc = 0.25f * kInvSqrt128 * gu_sc;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const int col = lane + 32 * j;
+          const float g_val = Exl3RoundTrip<CudaT>(gv[j] * sc * gguf_cuda::Fp16ToFloatDev(gguf_cuda::ReadU16Dev(g_svh + 2 * col)));
+          const float u_scaled = uv[j] * sc * gguf_cuda::Fp16ToFloatDev(gguf_cuda::ReadU16Dev(u_svh + 2 * col));
+          dst[col] = Exl3EvalGatedFromRoundedG<CudaT>(g_val, u_scaled, p);
+        }
+      }
+    }
+    cluster.sync();
+  }
+  asm volatile("griddepcontrol.launch_dependents;\n");
+}
+#endif
+
+template <typename CudaT, int B>
+__global__ void __launch_bounds__(256, 4) MoEPackedExl3Fc2FastKernel(
+    const CudaT* __restrict__ fc1_out,
+    const uint8_t* __restrict__ down_bank,
+    const uint8_t* const* __restrict__ down_ptrs,
+    const int* __restrict__ sorted_routes,
+    const MoEPackedTile* __restrict__ tiles,
+    const int* __restrict__ d_num_tiles,
+    MoEPackedParams p,
+    CudaT* __restrict__ fc2_out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.wait;\n" ::: "memory");
+#endif
+  const int tile_idx = static_cast<int>(blockIdx.y);
+  if (tile_idx >= *d_num_tiles) return;
+  extern __shared__ __align__(16) unsigned char dyn_smem[];
+  __shared__ int s_route[kExl3Routes];
+
+  const int k = p.inter_size;
+  const int n = p.hidden_size;
+  const int nblk = k >> 7;
+  half* s_b = reinterpret_cast<half*>(dyn_smem);
+  float* s_inv = reinterpret_cast<float*>(dyn_smem + static_cast<size_t>(k) * kExl3Routes * sizeof(half));
+  float* s_red = reinterpret_cast<float*>(dyn_smem);
+
+  const MoEPackedTile tile = tiles[tile_idx];
+  const int expert = tile.expert;
+  const uint8_t* d_slab = Exl3Slab<&MoEPackedSlotWeights::down>(
+      p, down_bank, down_ptrs, expert, static_cast<int64_t>(n) * p.down_row_bytes);
+  const uint8_t* d_suh = d_slab + Exl3TileBytes<B>(k, n);
+  const int o0 = static_cast<int>(blockIdx.x) * 128;
+  const uint8_t* d_svh = d_suh + 2 * (k + o0);
+  const float down_sc = p.down_scales != nullptr ? __ldg(p.down_scales + expert) : 1.0f;
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int ntg = static_cast<int>(blockIdx.x) * 8 + warp;
+  const int o_local = warp * 16 + (lane >> 2);
+  const int t0 = 2 * (lane & 3);
+
+  for (int c0 = 0; c0 < tile.count; c0 += kExl3Routes) {
+    const int cnt = min(kExl3Routes, tile.count - c0);
+    if (threadIdx.x < kExl3Routes) {
+      s_route[threadIdx.x] =
+          static_cast<int>(threadIdx.x) < cnt ? sorted_routes[tile.start_route + c0 + threadIdx.x] : 0;
+    }
+    __syncthreads();
+    float acc[4];
+    Exl3StageSlice8W<CudaT>(fc1_out, s_route, cnt, k, 0, nblk, d_suh, s_b, s_inv);
+    __syncthreads();
+    Exl3AccumSlice8W<B>(d_slab, n, ntg, 0, nblk, s_b, s_inv, acc);
+    __syncthreads();
+    s_red[t0 * 128 + o_local] = acc[0];
+    s_red[(t0 + 1) * 128 + o_local] = acc[1];
+    s_red[t0 * 128 + o_local + 8] = acc[2];
+    s_red[(t0 + 1) * 128 + o_local + 8] = acc[3];
+    __syncthreads();
+    if (warp < cnt) {
+      float v[4];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) v[j] = s_red[warp * 128 + lane + 32 * j];
+      trellis::Hadamard128Warp(v, lane);
+      CudaT* dst = fc2_out + static_cast<int64_t>(s_route[warp]) * n + o0;
+      const float sc = 0.25f * kInvSqrt128 * down_sc;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const int col = lane + 32 * j;
+        dst[col] = Exl3FromF32<CudaT>(v[j] * sc * gguf_cuda::Fp16ToFloatDev(gguf_cuda::ReadU16Dev(d_svh + 2 * col)));
+      }
     }
     __syncthreads();
   }
@@ -1708,6 +2040,36 @@ Status LaunchExl3Fc1(cudaStream_t stream, const CudaT* input, const uint8_t* gat
         input, gate_bank, up_bank, gate_ptrs, up_ptrs, sorted_routes, tiles, d_num_tiles, p, fc1_out);
     return CUDA_CALL(cudaGetLastError());
   }
+  static const bool use_sm90_cluster =
+      ParseEnvironmentVariableWithDefault<int>("ORT_MOE_TRELLIS_SM90_CLUSTER_DECODE", 1) != 0;
+  static onnxruntime::cuda::CudaPerDeviceFlag sm90_cluster_ok;
+  if (use_sm90_cluster && (p.hidden_size % 512) == 0 &&
+      sm90_cluster_ok.Get([](int device) {
+        return onnxruntime::cuda::DeviceRunsSm90Kernels(device, MoEPackedExl3Fc1Cluster4Kernel<CudaT, B>);
+      })) {
+    const dim3 cgrid(static_cast<unsigned int>((p.inter_size / 128) * 4), static_cast<unsigned int>(launch_tiles));
+    const int nblk_slice = (p.hidden_size >> 7) >> 2;
+    const size_t csmem =
+        static_cast<size_t>(nblk_slice) * 128 * kExl3Routes * sizeof(half) +
+        static_cast<size_t>(kExl3Routes) * static_cast<size_t>(nblk_slice) * sizeof(float);
+    const auto ckernel = MoEPackedExl3Fc1Cluster4Kernel<CudaT, B>;
+    ORT_RETURN_IF_ERROR((Exl3PrepareKernel<&MoEPackedExl3Fc1Cluster4Kernel<CudaT, B>>(csmem)));
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = cgrid;
+    cfg.blockDim = dim3(256);
+    cfg.dynamicSmemBytes = csmem;
+    cfg.stream = stream;
+    cudaLaunchAttribute attr[1];
+    attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr[0].val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = attr;
+    cfg.numAttrs = 1;
+    if (cudaLaunchKernelEx(&cfg, ckernel, input, gate_bank, up_bank, gate_ptrs, up_ptrs, sorted_routes, tiles,
+                           d_num_tiles, p, fc1_out) == cudaSuccess) {
+      return Status::OK();
+    }
+    static_cast<void>(cudaGetLastError());
+  }
   static const bool split_fc1_enabled = []() {
     const char* v = std::getenv("ORT_MOE_TRELLIS_SPLIT_FC1");
     return v == nullptr || std::atoi(v) != 0;
@@ -1844,6 +2206,35 @@ Status LaunchExl3Fc2(cudaStream_t stream, const CudaT* fc1_out, const uint8_t* d
     return CUDA_CALL(cudaGetLastError());
   }
   const dim3 grid(static_cast<unsigned int>(p.hidden_size / 128), static_cast<unsigned int>(launch_tiles));
+  static const bool use_sm90_fast_fc2 =
+      ParseEnvironmentVariableWithDefault<int>("ORT_MOE_TRELLIS_SM90_CLUSTER_DECODE", 1) != 0;
+  static onnxruntime::cuda::CudaPerDeviceFlag sm90_fc2_ok;
+  if (use_sm90_fast_fc2 && p.inter_size <= 1024 &&
+      sm90_fc2_ok.Get([](int device) {
+        return onnxruntime::cuda::DeviceRunsSm90Kernels(device, MoEPackedExl3Fc2FastKernel<CudaT, B>);
+      })) {
+    const size_t st_b = static_cast<size_t>(p.inter_size) * kExl3Routes * sizeof(half) +
+                        static_cast<size_t>(kExl3Routes) * (p.inter_size / 128) * sizeof(float);
+    const size_t rd_b = static_cast<size_t>(kExl3Routes) * 128 * sizeof(float);
+    const size_t fsmem = st_b > rd_b ? st_b : rd_b;
+    const auto fkernel = MoEPackedExl3Fc2FastKernel<CudaT, B>;
+    ORT_RETURN_IF_ERROR((Exl3PrepareKernel<&MoEPackedExl3Fc2FastKernel<CudaT, B>>(fsmem)));
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = grid;
+    cfg.blockDim = dim3(256);
+    cfg.dynamicSmemBytes = fsmem;
+    cfg.stream = stream;
+    cudaLaunchAttribute attr[1];
+    attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr[0].val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = attr;
+    cfg.numAttrs = 1;
+    if (cudaLaunchKernelEx(&cfg, fkernel, fc1_out, down_bank, down_ptrs, sorted_routes, tiles, d_num_tiles, p,
+                           fc2_out) == cudaSuccess) {
+      return Status::OK();
+    }
+    static_cast<void>(cudaGetLastError());
+  }
   const size_t smem = Exl3StageBytes(p.inter_size);
   const auto kernel = MoEPackedExl3Fc2Kernel<CudaT, B>;
   ORT_RETURN_IF_ERROR((Exl3PrepareKernel<&MoEPackedExl3Fc2Kernel<CudaT, B>>(smem)));
@@ -1958,6 +2349,13 @@ Status LaunchMoEPackedExl3Tiles(
       fc2_out_scratch ? static_cast<size_t>(params.num_rows) * static_cast<size_t>(params.k) *
                             static_cast<size_t>(params.hidden_size) * sizeof(CudaT)
                       : 0;
+  if (use_prefill_tiles && use_prefill_64 && gate_ptrs == nullptr && up_ptrs == nullptr && down_ptrs == nullptr &&
+      params.borrowed_weights == nullptr) {
+    bool handled = false;
+    ORT_RETURN_IF_ERROR((moe_trellis_sm90::TryLaunchMoEPackedTrellisSm90GroupedPrefill<CudaT, false>(
+        stream, input, gate_bank, up_bank, down_bank, sorted_routes, tiles, d_num_tiles, params, fc2_out, handled)));
+    if (handled) return Status::OK();
+  }
   ORT_RETURN_IF_ERROR(Exl3DispatchBits(params.gate_type, [&](auto bits) {
     return LaunchExl3Fc1<CudaT, decltype(bits)::value>(stream, input, gate_bank, up_bank, gate_ptrs, up_ptrs,
                                                        sorted_routes, tiles, d_num_tiles, launch_tiles, params,
