@@ -89,4 +89,17 @@ inline int ConfigureKvBlockStore(const OpKernelInfo& info, onnxruntime::cuda::Kv
   return static_cast<int>(config.hot_cache_tokens);
 }
 
+// For QMoE, which needs only the declared pinned host KV bytes. DynamicSparseAttention reads and validates the DSA
+// hot-cache setting, so a model without it never depends on that setting.
+inline void ConfigureKvBlockStoreHostPinnedBytes(const OpKernelInfo& info, onnxruntime::cuda::KvBlockStore* store) {
+  uint64_t bytes = 0;
+  std::string error;
+  ORT_ENFORCE(onnxruntime::cuda::ParseKvStreamHostPinnedBytes(
+                  [&](const char* key) { return info.GetConfigOptions().GetConfigOrDefault(key, ""); }, bytes, error),
+              error);
+  if (store != nullptr) {
+    store->ConfigureHostPinnedBytes(bytes);
+  }
+}
+
 }  // namespace onnxruntime::contrib::cuda

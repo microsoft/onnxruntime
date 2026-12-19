@@ -3488,7 +3488,7 @@ QMoEOffload::QMoEOffload(const OpKernelInfo& info,
 
   session_controller_ = GetQMoESessionController();
   if (session_controller_) {
-    ConfigureKvBlockStore(info, GetKvBlockStore().get());
+    ConfigureKvBlockStoreHostPinnedBytes(info, GetKvBlockStore().get());
     device_id_ = session_controller_->DeviceId();
     int cur_dev = -1;
     if (cudaGetDevice(&cur_dev) == cudaSuccess && cur_dev != device_id_) {
@@ -3631,7 +3631,7 @@ QMoEOffload::QMoEOffload(const OpKernelInfo& info)
 
   session_controller_ = GetQMoESessionController();
   if (session_controller_) {
-    ConfigureKvBlockStore(info, GetKvBlockStore().get());
+    ConfigureKvBlockStoreHostPinnedBytes(info, GetKvBlockStore().get());
     device_id_ = session_controller_->DeviceId();
     int cur_dev = -1;
     if (cudaGetDevice(&cur_dev) == cudaSuccess && cur_dev != device_id_) {

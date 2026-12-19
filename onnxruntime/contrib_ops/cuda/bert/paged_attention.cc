@@ -270,6 +270,17 @@ PagedAttention<T, TK, TV>::PagedAttention(const OpKernelInfo& info)
               "PagedAttention: k_scale_out requires a dynamic key scale side plane.");
   ORT_ENFORCE(!has_output(4) || has_dynamic_scales(v_format_, v_quant_type_, CacheStorageDataType<TV>()),
               "PagedAttention: v_scale_out requires a dynamic value scale side plane.");
+  // Without its output, a dynamic side plane is updated in place. A constant initializer would then be overwritten,
+  // and shared, by every run.
+  for (const auto& [input_index, output_index, dynamic, name] :
+       {std::tuple{14, size_t{3}, has_dynamic_scales(k_format_, k_quant_type_, CacheStorageDataType<TK>()), "k_scale"},
+        std::tuple{15, size_t{4}, has_dynamic_scales(v_format_, v_quant_type_, CacheStorageDataType<TV>()),
+                   "v_scale"}}) {
+    const Tensor* constant_scale = nullptr;
+    ORT_ENFORCE(!dynamic || has_output(output_index) || !info.TryGetConstantInput(input_index, &constant_scale),
+                "PagedAttention: ", name, " is a dynamic scale side plane updated in place, so it cannot be a ",
+                "constant initializer unless its scale output is produced.");
+  }
   // BFloat16 activations with an FP16 cache are served by the standard backends only through the
   // relative-bias kernel (dispatched in ComputeInternal when rel_query != nullptr).
   use_kv_format_path_ = !std::is_same_v<TK, TV> || k_needs_new || v_needs_new ||
@@ -2206,8 +2217,10 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormat(OpKernelContext* context) cons
                                      : int8_token_head ? RelKvType::kInt8PerTokenHead
                                      : nvfp4_g16       ? RelKvType::kNvfp4G16
                                                        : RelKvType::kK8V4;
+  // The tiled relative prefill puts the batch in grid.z; larger batches take the reference path.
   const bool optimized_relative = rel_query && kIsBf16 && bf16_tc_supported_ && block_size >= 32 &&
                                   block_size % 32 == 0 && (k8v4 || int8_g64 || fp8_token_head || int8_token_head || nvfp4_g16) &&
+                                  (max_query_len_bound <= 16 || batch_size <= device_prop.maxGridSize[2]) &&
                                   reinterpret_cast<uintptr_t>(key_cache->DataRaw()) % alignof(uint32_t) == 0 &&
                                   reinterpret_cast<uintptr_t>(value_cache->DataRaw()) % alignof(uint32_t) == 0;
   // Fused prologue/epilogue: one kernel quantizes K/V into the cache and rotates Q; one finishes the output.

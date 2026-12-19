@@ -788,6 +788,23 @@ TEST(KvCacheFormatTest, RemovedEncodingsAndWindowsAreRejected) {
   EXPECT_FALSE(ParseKvFormatPair("k=fp16|v=fp16|window=64,1024,768,kv,int8", pair, err));
 }
 
+// A pair names each side exactly once and nonempty, so a typo fails instead of leaving a side on auto.
+TEST(KvCacheFormatTest, PairNamesEachSideExactlyOnce) {
+  std::string err;
+  KvCacheFormatPair pair;
+  for (const char* spec : {"k=fp16|k=bf16", "k=fp16|v=fp16|v=bf16", "k=fp16|", "|", "k=fp16||v=bf16", "k=|v=fp16",
+                           "k=fp16", "fp16/", "/fp16"}) {
+    SCOPED_TRACE(spec);
+    EXPECT_FALSE(ParseKvFormatPair(spec, pair, err));
+  }
+  ASSERT_TRUE(ParseKvFormatPair(" v=bf16 | k=auto ", pair, err)) << err;
+  EXPECT_TRUE(pair.k.IsAuto());
+  EXPECT_EQ(pair.v.element, KvLogicalType::kBFloat16);
+  ASSERT_TRUE(ParseKvFormatPair("fp16/bf16", pair, err)) << err;
+  EXPECT_EQ(pair.k.element, KvLogicalType::kFloat16);
+  EXPECT_EQ(pair.v.element, KvLogicalType::kBFloat16);
+}
+
 // Unknown or removed session.kv_cache.* keys fail instead of being silently ignored.
 TEST(KvCacheFormatTest, UnknownKvCacheSessionOptionIsRejected) {
   for (const char* key : {"session.kv_cache.format_k", "session.kv_cache.granularity_v", "session.kv_cache.log",
@@ -1515,6 +1532,15 @@ TEST(KvCacheLayoutTransformerTest, SharedCacheRejectsConflictingFormats) {
     EXPECT_EQ(model->MainGraph().GetNodeArg("past_key_values.0.value")->TypeAsProto()->tensor_type().elem_type(),
               ONNX_NAMESPACE::TensorProto_DataType_INT8);
   }
+  {
+    // An auto side keeps the cache's format, so it agrees with an explicit request for that format: layer 1 asks for
+    // bf16 on the shared BF16 value cache, which layer 0 leaves on auto.
+    auto model = build_shared_value_model();
+    bool modified = false;
+    ASSERT_STATUS_OK(ApplyKvLayout(model->MainGraph(), {{layer1_key.c_str(), "bf16"}}, modified));
+    EXPECT_EQ(model->MainGraph().GetNodeArg("past_key_values.0.value")->TypeAsProto()->tensor_type().elem_type(),
+              ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16);
+  }
 }
 
 // Partitioning assigns the node to the first registered EP with a matching kernel; WebGPU ahead of CUDA would take
@@ -1607,6 +1633,36 @@ TEST(KvCacheLayoutTransformerTest, OrtFormatModelRejectsKvCacheRewriteOptions) {
     EXPECT_NE(st.ErrorMessage().find("ORT format"), std::string::npos) << st.ErrorMessage();
   }
   std::filesystem::remove(ort_path);
+}
+
+// strict alone requests no rewrite of an ONNX model, but a malformed value still fails session creation.
+TEST(KvCacheLayoutTransformerTest, SessionValidatesStrictWithoutAFormat) {
+  std::unordered_map<std::string, int> domain_to_version = {{kOnnxDomain, 19}};
+  Model model("kv_layout_strict_only_test", false, ModelMetaData(), PathString(), IOnnxRuntimeOpSchemaRegistryList(),
+              domain_to_version, std::vector<ONNX_NAMESPACE::FunctionProto>(),
+              logging::LoggingManager::DefaultLogger());
+  Graph& g = model.MainGraph();
+  auto tp = MakeTp(ONNX_NAMESPACE::TensorProto_DataType_FLOAT, {2});
+  auto& x = g.GetOrCreateNodeArg("x", &tp);
+  auto& y = g.GetOrCreateNodeArg("y", &tp);
+  g.AddNode("identity", "Identity", "", {&x}, {&y});
+  ASSERT_STATUS_OK(g.Resolve());
+  std::string model_bytes;
+  ASSERT_TRUE(model.ToProto().SerializeToString(&model_bytes));
+  for (const std::string_view strict : {"0", "maybe"}) {
+    SCOPED_TRACE(strict);
+    SessionOptions so;
+    ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsKvCacheStrict, std::string(strict).c_str()));
+    InferenceSession sess{so, GetEnvironment()};
+    ASSERT_STATUS_OK(sess.Load(model_bytes.data(), static_cast<int>(model_bytes.size())));
+    const Status st = sess.Initialize();
+    if (strict == "0") {
+      ASSERT_STATUS_OK(st);
+    } else {
+      ASSERT_FALSE(st.IsOK());
+      EXPECT_NE(st.ErrorMessage().find(kOrtSessionOptionsKvCacheStrict), std::string::npos) << st.ErrorMessage();
+    }
+  }
 }
 
 // The CUDA plugin EP reports kCudaExecutionProvider as its type. The session must still identify it as the plugin so
@@ -2166,6 +2222,74 @@ TEST(DynamicSparseAttentionKvFormatCudaTest, StaticInt8CacheRejectsSideOutputs) 
   EXPECT_NE(st.ErrorMessage().find("present_key_side / present_value_side are produced only by the dynamic KV"),
             std::string::npos)
       << st.ErrorMessage();
+}
+
+// Without its scale output, a dynamic side plane is updated in place, so it cannot be a constant initializer that
+// every run would share.
+TEST(PagedAttentionKvFormatCudaTest, ConstantDynamicSidePlaneNeedsItsOutput) {
+  if (DefaultCudaExecutionProvider() == nullptr) {
+    GTEST_SKIP() << "CUDA EP unavailable";
+  }
+  for (const bool keep_output : {false, true}) {
+    SCOPED_TRACE(keep_output);
+    auto model = BuildPagedAttentionTestModel(ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16, 4, 2, 128);
+    Graph& g = model->MainGraph();
+    bool modified = false;
+    ASSERT_STATUS_OK(ApplyKvLayout(g, {{kOrtSessionOptionsKvCachePreset, "int8"}}, modified));
+    ASSERT_TRUE(modified);
+    Node* pa = nullptr;
+    for (auto& n : g.Nodes()) {
+      if (n.OpType() == "PagedAttention") pa = &n;
+    }
+    ASSERT_NE(pa, nullptr);
+    const NodeArg* side = pa->InputDefs()[14];
+    ASSERT_EQ(side->Name(), "past_key_values.0.key_side");
+
+    // Replace the key side-plane graph input with a constant initializer of the same type.
+    ONNX_NAMESPACE::TypeProto constant_tp = *side->TypeAsProto();
+    ONNX_NAMESPACE::TensorProto constant;
+    constant.set_name("constant_key_side");
+    constant.set_data_type(constant_tp.tensor_type().elem_type());
+    size_t count = 1;
+    for (auto& dim : *constant_tp.mutable_tensor_type()->mutable_shape()->mutable_dim()) {
+      if (!dim.has_dim_value()) dim.set_dim_value(4);
+      constant.add_dims(dim.dim_value());
+      count *= static_cast<size_t>(dim.dim_value());
+    }
+    constant.set_raw_data(std::string(count * KvTensorDataTypeSize(constant.data_type()), '\0'));
+    g.AddInitializedTensor(constant);
+    pa->MutableInputDefs()[14] = &g.GetOrCreateNodeArg("constant_key_side", &constant_tp);
+    std::vector<const NodeArg*> inputs;
+    for (const NodeArg* input : g.GetInputs()) {
+      if (input->Name() != "past_key_values.0.key_side") inputs.push_back(input);
+    }
+    g.SetInputs(inputs);
+    if (!keep_output) {
+      pa->MutableOutputDefs()[3] = &g.GetOrCreateNodeArg("", nullptr);
+      std::vector<const NodeArg*> outputs;
+      for (const NodeArg* output : g.GetOutputs()) {
+        if (output->Name() != "present.0.key_side") outputs.push_back(output);
+      }
+      g.SetOutputs(outputs);
+    }
+    g.SetGraphResolveNeeded();
+    ASSERT_STATUS_OK(g.Resolve());
+    std::string model_bytes;
+    ASSERT_TRUE(model->ToProto().SerializeToString(&model_bytes));
+
+    SessionOptions so;
+    InferenceSessionWrapper sess{so, GetEnvironment()};
+    ASSERT_STATUS_OK(sess.RegisterExecutionProvider(DefaultCudaExecutionProvider()));
+    ASSERT_STATUS_OK(sess.Load(model_bytes.data(), static_cast<int>(model_bytes.size())));
+    const Status st = sess.Initialize();
+    if (keep_output) {
+      ASSERT_STATUS_OK(st);
+    } else {
+      ASSERT_FALSE(st.IsOK());
+      EXPECT_NE(st.ErrorMessage().find("k_scale is a dynamic scale side plane"), std::string::npos)
+          << st.ErrorMessage();
+    }
+  }
 }
 
 #if defined(USE_INT4_KV_CACHE)

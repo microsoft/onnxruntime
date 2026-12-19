@@ -979,13 +979,14 @@ static const char* const kOrtSessionOptionsGqaValueLayout = "session.gqa_value_l
 // They are rejected for ORT format models, which skip that rewrite; save the ORT format model with the options set
 // instead, and load it without them.
 //
-// Global K/V pair: a preset, a symmetric shorthand/spec, or "k=<spec>|v=<spec>" for different K and V formats.
+// Global K/V pair: a preset, a symmetric shorthand/spec, or "k=<spec>|v=<spec>" for different K and V formats. The
+// pair names each side exactly once; use "auto" to keep a side unchanged.
 // In basic CPU-only minimal builds, AddSessionConfigEntry rejects nonempty session.kv_cache.* settings.
 static const char* const kOrtSessionOptionsKvCachePreset = "session.kv_cache.preset";
 // Per-layer override: one entry per key-cache graph input, "session.kv_cache.layer_format.<key_input_name>" = a pair
-// spec as for session.kv_cache.preset. The override replaces the whole global pair for that layer, so producers
-// should emit both sides ("k=<canonical>|v=<canonical>"). An entry that names no key-cache input of the model is
-// logged and ignored, because the sessions of a partitioned model may share one set of options.
+// spec as for session.kv_cache.preset. The override replaces the whole global pair for that layer, so a one-format
+// spec applies to both sides. An entry that names no key-cache input of the model is logged and ignored, because the
+// sessions of a partitioned model may share one set of options.
 static const char* const kOrtSessionOptionsKvCacheLayerFormatPrefix = "session.kv_cache.layer_format.";
 // "1" (default): fail session creation on unsupported format pairs or incompatible consumers of a shared cache;
 // "0": warn and leave affected nodes (including attention inside subgraphs) unchanged.
