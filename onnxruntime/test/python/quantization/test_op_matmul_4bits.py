@@ -340,6 +340,39 @@ class TestOpMatMul4Bits(unittest.TestCase):
         # cover rounding error
         self.quant_test(model_fp32_path, data_reader, 32, False, op_types_to_quantize=("Gather",), rtol=0.2, atol=0.5)
 
+    def test_quantize_gather_preserves_integer_id_remap(self):
+        from onnxruntime import InferenceSession  # noqa: PLC0415
+        from onnxruntime.quantization.matmul_nbits_quantizer import MatMulNBitsQuantizer  # noqa: PLC0415
+
+        # Each embedding row is exactly representable in one UINT4 block.
+        embeddings = np.outer([1, 2, 3], np.arange(16)).astype(np.float32)
+        ids = np.array([1, 0, 1], dtype=np.int64)
+        for remap in (np.array([2, 0], dtype=np.int64), np.array([[2, 0], [1, 2]], dtype=np.int64)):
+            with self.subTest(remap_shape=remap.shape):
+                expected = embeddings[remap[ids]]
+                graph = helper.make_graph(
+                    [
+                        helper.make_node("Gather", ["remap", "ids"], ["indices"]),
+                        helper.make_node("Gather", ["embeddings", "indices"], ["output"]),
+                    ],
+                    "remap_then_embed",
+                    [helper.make_tensor_value_info("ids", TensorProto.INT64, ids.shape)],
+                    [helper.make_tensor_value_info("output", TensorProto.FLOAT, expected.shape)],
+                    initializer=[
+                        onnx.numpy_helper.from_array(remap, "remap"),
+                        onnx.numpy_helper.from_array(embeddings, "embeddings"),
+                    ],
+                )
+                model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 21)], ir_version=10)
+                quant = MatMulNBitsQuantizer(model, block_size=16, op_types_to_quantize=("Gather",))
+                quant.process()
+
+                quantized = quant.model.model
+                self.assertEqual([node.op_type for node in quantized.graph.node], ["Gather", "GatherBlockQuantized"])
+                session = InferenceSession(quantized.SerializeToString(), providers=["CPUExecutionProvider"])
+                (output,) = session.run(None, {"ids": ids})
+                np.testing.assert_array_equal(output, expected)
+
     def test_quantize_gather_int4_updates_ir_version(self):
         # Opset 21 already, but an older IR version: the quantizer must still raise the IR version,
         # since the INT4/UINT4 weights it writes require IR version 10.
