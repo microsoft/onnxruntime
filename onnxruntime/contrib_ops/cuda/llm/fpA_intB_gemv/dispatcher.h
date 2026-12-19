@@ -729,6 +729,24 @@ void dispatcher(Params& params, cudaStream_t s) {
     }
   }
 
+  // Tensor-core kernel for BF16 activations with symmetric group-32 INT4 weights in the SM80-interleaved layout at
+  // 2..16 rows on SM 9.x (dispatcher_bf16_int4.cu). The scalar kernel converts and multiplies every weight once per
+  // row, so it is issue bound from M = 2 on, while the single-row decode keeps the scalar kernel's tuned variants.
+  if constexpr (std::is_same_v<typename Details::TypeDetailsA, BF16DetailsA> &&
+                std::is_same_v<typename Details::TypeDetailsW, Int4DetailsW> && Details::kInterleave == 4 &&
+                Details::kStepK == 32 && Details::kUseInterleavedConverter &&
+                Details::LayoutDetails::kTileSize == 64 && GroupSize == 32 && !EnableZero && !EnableBias &&
+                !EnableActScale && !ApplyAlphaInAdvance) {
+    if (params.tensor_core && params.m >= 2 && params.device_sm >= 90 && params.device_sm < 100 &&
+        LaunchBf16Int4TcGemv(params, s)) {
+      if (params.debug) {
+        std::printf("[fpA_intB_debug] GEMV launch: int4 tensor_core=1 M=%d\n", params.m);
+        std::fflush(stdout);
+      }
+      return;
+    }
+  }
+
   if (params.decode_variant != 0) {
     if constexpr (NarrowInt4Decode && Details::kStepK == 32 && Details::kInterleave == 4 &&
                   !EnableActScale && !EnableBias && !ApplyAlphaInAdvance) {
