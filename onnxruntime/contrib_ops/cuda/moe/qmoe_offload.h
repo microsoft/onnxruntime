@@ -254,6 +254,11 @@ class QMoEOffload final : public onnxruntime::cuda::CudaKernel, public MoEBase {
   std::array<uint64_t, 6> v4_bank_offsets_{};
   bool nvfp4_mode_ = false;
   bool mxfp4_mode_ = false;
+  // MXFP4 relu2 (GPU-only): FC1 width is I instead of 2*I and the activation is relu2 instead of fused SwiGLU.
+  bool relu2_mode_ = false;
+  int fc1_mult_ = 2;
+  // FP4 banks are K-packed row-major ([E, N, K/2]) unless the MXFP4 relu2 schema N-packed layout is used.
+  bool fp4_row_major_ = true;
   bool int4_bank_mode_ = false;
   bool int3_bank_mode_ = false;
   bool int2_bank_mode_ = false;
