@@ -252,7 +252,8 @@ bool WeightOnlyGroupwiseQuantGemmPluginProfiler::checkTactic(int m, int n, int k
     if (tactic.cudaKernelVariant == 1) {
       return mPairedGemvMode != 0 && paired_bucket;
     }
-    return tactic.cudaKernelVariant == 0 && m < 16 && !(mPairedGemvMode == 2 && paired_bucket);
+    return tactic.cudaKernelVariant == 0 && (m < 16 || canUseInt4TensorCoreGemv(m, n, k)) &&
+           !(mPairedGemvMode == 2 && paired_bucket);
   }
   if (mPairedGemvMode == 2 && m >= 5 && m <= 8) {
     return false;
@@ -284,7 +285,9 @@ float WeightOnlyGroupwiseQuantGemmPluginProfiler::getSelectionTime(int m, int n,
   // above 1x L2 (e.g. 24.1 MiB on a 24 MiB L2) mostly L2-resident, favoring CUTLASS over streaming GEMV.
   const size_t effective_l2 =
       (mTensorCoreGemv && mQuantBits == 8 && m <= 8 && mDeviceSm >= 89) ? (mL2CacheBytes * 2) : mL2CacheBytes;
-  return GetWeightOnlyGemmSelectionTime(m, weight_bytes, effective_l2, tactic.enableCudaKernel, time);
+  // M = 16 competes with the tensor-core GEMV when it applies, so it gets the same decode-streaming bias as M < 16.
+  const int gemv_m = (m == 16 && canUseInt4TensorCoreGemv(m, n, k)) ? 15 : m;
+  return GetWeightOnlyGemmSelectionTime(gemv_m, weight_bytes, effective_l2, tactic.enableCudaKernel, time);
 }
 
 std::vector<int> WeightOnlyGroupwiseQuantGemmPluginProfiler::ParseProfileMList(const std::string& value) {

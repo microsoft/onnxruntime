@@ -78,6 +78,10 @@ class PagedAttention final : public CudaKernel {
   // Defaults on; ORT_ENABLE_XQA_PER_CHANNEL_KV=0 routes those steps to the portable FP32 kernel,
   // which resolves scale tables whose dynamic range exceeds what the fold can represent.
   bool enable_per_channel_xqa_;
+  // Decode and causal speculative verification of a 16-row query group per KV head (GQA 8 / 16, BF16 query, INT8
+  // cache, head 128) run on the split-KV tensor-core kernel of paged_gqa_decode.cu instead of XQA. Defaults on;
+  // ORT_PAGED_GQA_DECODE=0 keeps XQA.
+  bool enable_gqa_decode_;
   // cuDNN paged SDPA (decode-only tier). Mirrors GroupQueryAttention: the standard sdpa_kernel bit
   // and ORT_ENABLE_CUDNN_FLASH_ATTENTION opt users in explicitly, and sm>=90 gets it automatically
   // via AllowCudnnFlashAttentionAuto(). ORT_ENABLE_CUDNN_FLASH_ATTENTION=0 is the shared kill switch

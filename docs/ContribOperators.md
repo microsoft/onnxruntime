@@ -4924,6 +4924,8 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Output feature dimension of the weight matrix.</dd>
 <dt><tt>accuracy_level</tt> : int</dt>
 <dd>The minimum accuracy level of input A, can be: 0(unset), 1(fp32), 2(fp16), 3(bf16), or 4(int8) (default unset). It is used to control how input A is quantized or downcast internally while doing computation, for example: 0 means input A will not be quantized or downcast while doing computation. 4 means input A can be quantized with the same block_size to int8 internally from type T1.</dd>
+<dt><tt>activation</tt> : string</dt>
+<dd>Optional activation fused into the output. Empty (default): none, Y has N columns. "swiglu": the N weight rows alternate blocks of 4 gate rows and 4 up rows (gate rows 4j..4j+3 are rows 8j..8j+3 and the matching up rows are 8j+4..8j+7), and Y = SiLU(gate) * up with N / 2 columns, each product rounded to T1 before the activation like a MatMulNBits followed by a default SwiGLU. Requires N to be a multiple of 8 and no bias; currently implemented by the CUDA execution provider only (INT4 weights, not prepacked or in the SM80 layout).</dd>
 <dt><tt>bits</tt> : int</dt>
 <dd>Bit-width used to quantize the weights (supported values: 2, 4, 8)</dd>
 <dt><tt>block_size</tt> : int (required)</dt>

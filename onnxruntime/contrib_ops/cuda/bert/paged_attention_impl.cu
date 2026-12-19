@@ -21,6 +21,7 @@
 #include "contrib_ops/cuda/bert/cutlass_fmha/memory_efficient_attention.h"
 #include "contrib_ops/cuda/bert/cudnn_fmha/cudnn_flash_attention.h"
 #include "contrib_ops/cuda/bert/paged_attention_impl.h"
+#include "contrib_ops/cuda/bert/paged_gqa_decode.h"
 #include "contrib_ops/cuda/bert/tree_parent_ids_device.cuh"
 #include "contrib_ops/cuda/bert/group_query_attention_qdq.cuh"
 #include "contrib_ops/cuda/bert/kv_cache_codecs.cuh"
@@ -3929,7 +3930,7 @@ Status PagedXqaDecodeAttention(
   const int pages_per_block = parameters.block_size / onnxruntime::contrib::cuda::kXqaTokensPerPage;
   const int max_pages_per_seq = parameters.max_num_blocks_per_seq * pages_per_block;
   const int* page_table = data.block_table;
-  if (pages_per_block > 1) {
+  if (pages_per_block > 1 && !data.use_gqa_decode) {
     ORT_RETURN_IF_NOT(data.xqa_page_table_scratch, "XQA page-table scratch was not allocated.");
     const int total_pages = batch_size * max_pages_per_seq;
     const int blocks = (total_pages + max_threads_per_block - 1) / max_threads_per_block;
@@ -3986,6 +3987,41 @@ Status PagedXqaDecodeAttention(
   // scale (one).
   const float* xqa_k_scale = k_per_channel ? data.xqa_k_scale_norm : data.k_scale;
   const float* xqa_v_scale = v_per_channel ? nullptr : data.v_scale;
+  if constexpr (std::is_same_v<T, BFloat16> && (std::is_same_v<TCACHE, int8_t> || kIsInt4Cache)) {
+    if (data.use_gqa_decode) {
+      PagedGqaDecodeParams gp;
+      gp.query = reinterpret_cast<const __nv_bfloat16*>(query);
+      gp.key_cache = data.key_cache;
+      gp.value_cache = data.value_cache;
+      gp.int4 = kIsInt4Cache;
+      gp.block_table = data.block_table;
+      gp.past_seqlens = data.past_seqlens;
+      gp.cumulative_seqlens_q = data.cumulative_seqlens_q;
+      gp.qk_scale_mult = xqa_k_scale;
+      gp.scale = scale;
+      gp.batch = batch_size;
+      gp.tokens = parameters.token_count;
+      gp.num_heads = num_heads;
+      gp.kv_heads = kv_num_heads;
+      gp.block_size = parameters.block_size;
+      gp.max_blocks_per_seq = parameters.max_num_blocks_per_seq;
+      gp.num_blocks = parameters.num_blocks;
+      gp.local_window = parameters.local_window_size;
+      gp.num_splits = data.gqa_decode_splits;
+      gp.partial_o = data.gqa_partial_o;
+      gp.partial_ml = data.gqa_partial_ml;
+      gp.output = reinterpret_cast<__nv_bfloat16*>(data.output);
+      gp.v_scale = v_per_channel ? data.v_scale : nullptr;
+      gp.gate = reinterpret_cast<const __nv_bfloat16*>(data.output_gate);
+      gp.gate_stride = data.output_gate_stride > 0 ? data.output_gate_stride : num_heads * head_size;
+      ORT_RETURN_IF_ERROR(LaunchPagedGqaDecode(gp, stream));
+      data.output_gate_applied = data.output_gate != nullptr;
+      DUMP_TENSOR_INIT();
+      DUMP_TENSOR("paged gqa decode attention output", data.output, parameters.token_count, parameters.num_heads,
+                  parameters.head_size);
+      return Status::OK();
+    }
+  }
   if (data.use_xqa_spec_dec) {
     ORT_RETURN_IF_NOT(data.xqa_spec_dec_mask, "Speculative XQA mask scratch was not allocated.");
     const int words_per_row = (data.max_query_len + 31) / 32;

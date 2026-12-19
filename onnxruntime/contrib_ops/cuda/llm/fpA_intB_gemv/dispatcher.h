@@ -17,6 +17,7 @@
 #include "contrib_ops/cuda/llm/fpA_intB_gemv/fpA_intB_gemv.h"
 #include "contrib_ops/cuda/llm/fpA_intB_gemv/details.h"
 #include "contrib_ops/cuda/llm/fpA_intB_gemv/int8_tc_gemv.cuh"
+#include "contrib_ops/cuda/math/swiglu_activation.cuh"
 #include "core/providers/cuda/cu_inc/pdl.cuh"
 #include "core/common/common.h"
 #include "core/providers/cuda/shared_inc/cuda_utils.h"
@@ -228,7 +229,8 @@ __device__ __forceinline__ T warp_reduce_sum(T& val) {
 template <typename Details, int CtaM, int CtaN, int Threads, bool EnableBias, bool ApplyAlphaInAdvance,
           typename AccT = typename MathWrapper<typename Details::TypeDetailsA>::Type,
           bool RoundInt2ProjectionBeforeBias = false>
-__device__ __forceinline__ void epilogue(void* out, int stride, void* tile_acc, void* bias, float alpha) {
+__device__ __forceinline__ void epilogue(void* out, int stride, void* tile_acc, void* bias, float alpha,
+                                         bool swiglu = false) {
   using Type = typename MathWrapper<typename Details::TypeDetailsA>::Type;
   static constexpr int Interleave = Details::kInterleave;
   static constexpr int ThreadsPerInterleavedTile = Details::kThreadsPerInterleavedTile;
@@ -250,6 +252,28 @@ __device__ __forceinline__ void epilogue(void* out, int stride, void* tile_acc, 
     }
   }
   __syncthreads();
+  if constexpr (!EnableBias && !RoundInt2ProjectionBeforeBias && (CtaN * Interleave) % 8 == 0) {
+    if (swiglu) {
+      // Blocks of 4 gate and 4 up columns: output column 4 j + i = SwiGLU(column 8 j + i, column 8 j + 4 + i), each
+      // rounded to the activation type first like a separate MatMulNBits + SwiGLU. `out` is the half-width row base.
+      constexpr int Half = CtaN * Interleave / 2;
+      for (int ii = tid; ii < CtaM * Half; ii += Threads) {
+        const int m = ii / Half, o = ii % Half;
+        const int gate = (o >> 2) * 8 + (o & 3);
+        float g = 0.f, u = 0.f;
+#pragma unroll
+        for (int jj = 0; jj < WarpNum; ++jj) {
+          g += shmem[jj * CtaM * CtaN * Interleave + m * CtaN * Interleave + gate];
+          u += shmem[jj * CtaM * CtaN * Interleave + m * CtaN * Interleave + gate + 4];
+        }
+        const float g_t = static_cast<float>(static_cast<Type>(ApplyAlphaInAdvance ? g : alpha * g));
+        const float u_t = static_cast<float>(static_cast<Type>(ApplyAlphaInAdvance ? u : alpha * u));
+        reinterpret_cast<Type*>(out)[m * stride + o] = static_cast<Type>(
+            onnxruntime::contrib::cuda::SwiGluActivation<Type>(g_t, u_t, 0.f, 1.f, 0.f));
+      }
+      return;
+    }
+  }
 #pragma unroll
   for (int ii = tid; ii < CtaM * CtaN * Interleave; ii += Threads) {
     int m = ii / (CtaN * Interleave), n = ii % (CtaN * Interleave);
@@ -285,7 +309,7 @@ __device__ __forceinline__ void fill(void* tile, T v) {
 template <typename Details, int CtaM, int CtaN, int Threads, int GroupSize, bool EnableActScale, bool EnableZero,
           bool EnableBias, bool ApplyAlphaInAdvance, typename TypeA = typename Details::TypeDetailsA::Type>
 __global__ void kernel(TypeA* act, TypeA* act_scale, uint8_t* weight, TypeA* scales, TypeA* zeros, TypeA* bias,
-                       TypeA* out, float alpha, int m, int n, int k) {
+                       TypeA* out, float alpha, int m, int n, int k, bool swiglu = false) {
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   // Lets a programmatic-dependent-launch successor (the hyper-connection down kernel) start and prefetch its constant
   // weights while this kernel runs; it reads our output only after griddepcontrol.wait. No-op for plain launches.
@@ -359,7 +383,11 @@ __global__ void kernel(TypeA* act, TypeA* act_scale, uint8_t* weight, TypeA* sca
       (GroupSize != 0 ? real_offset_k / GroupSize * n : 0) + real_offset_n,
       (GroupSize != 0 ? CtaK / Details::kInterleave / GroupSize * n : 0), Details::kInterleave);
 
-  out += offset_m * n + tile_id_n * CtaN * Details::kInterleave;
+  if (swiglu) {
+    out += offset_m * (n / 2) + tile_id_n * CtaN * Details::kInterleave / 2;
+  } else {
+    out += offset_m * n + tile_id_n * CtaN * Details::kInterleave;
+  }
   if constexpr (EnableBias) {
     bias += tile_id_n * CtaN * Details::kInterleave;
   }
@@ -392,7 +420,8 @@ __global__ void kernel(TypeA* act, TypeA* act_scale, uint8_t* weight, TypeA* sca
       mma<Details, 1, CtaN, StepK>(tile_acc + i * CtaN, tile_w_pack2, tile_a);
     }
   }
-  epilogue<Details, CtaM, CtaN, Threads, EnableBias, ApplyAlphaInAdvance>(out, n, tile_acc, bias, alpha);
+  epilogue<Details, CtaM, CtaN, Threads, EnableBias, ApplyAlphaInAdvance>(out, swiglu ? n / 2 : n, tile_acc, bias,
+                                                                          alpha, swiglu);
 #endif
 }
 
@@ -643,6 +672,10 @@ void exec_kernel(Params& params, cudaStream_t s) {
   if (params.m % CtaM || params.n % (CtaN * Details::kInterleave)) {
     ORT_THROW("launch failed");
   }
+  // The fused SwiGLU epilogue needs whole blocks of 4 gate + 4 up columns in every tile and no bias.
+  if (params.swiglu && (EnableBias || (CtaN * Details::kInterleave) % 8 != 0)) {
+    ORT_THROW("fpA_intB GEMV: fused SwiGLU is unsupported for this tile");
+  }
   dim3 grid(params.m / CtaM, params.n / (CtaN * Details::kInterleave));
   dim3 block(Threads);
   static onnxruntime::cuda::CudaPerDeviceFlag image_flag;
@@ -658,7 +691,7 @@ void exec_kernel(Params& params, cudaStream_t s) {
       reinterpret_cast<T*>(params.bias),
       reinterpret_cast<T*>(params.out),
       params.alpha,
-      params.m, params.n, params.k));
+      params.m, params.n, params.k, params.swiglu));
   if (launch_status != cudaSuccess) {
     ORT_THROW("fpA_intB GEMV launch failed: ", cudaGetErrorString(launch_status));
   }
@@ -693,7 +726,7 @@ void dispatcher(Params& params, cudaStream_t s) {
   if constexpr (Details::kStepK == 32 && Details::kInterleave == 4 && !EnableZero && !EnableBias &&
                 !EnableActScale && !ApplyAlphaInAdvance && CtaNLargeM == 4 &&
                 std::is_same_v<typename Details::TypeDetailsA, FP16DetailsA>) {
-    if (params.paired_k && params.m >= 5 && params.m <= 8) {
+    if (params.paired_k && !params.swiglu && params.m >= 5 && params.m <= 8) {
       if (params.m == 8) {
         exec_kernel_paired<Details, 8, CtaNLargeM, 128, GroupSize>(params, s);
       } else if (params.m == 7) {
@@ -724,7 +757,7 @@ void dispatcher(Params& params, cudaStream_t s) {
                 Details::kStepK == 16 && Details::kUseInterleavedConverter &&
                 Details::LayoutDetails::kTileSize == 64 && !EnableZero && !EnableBias && !EnableActScale &&
                 !ApplyAlphaInAdvance) {
-    if (CanUseInt8TensorCore(params, GroupSize) && exec_kernel_tc<GroupSize>(params, s)) {
+    if (!params.swiglu && CanUseInt8TensorCore(params, GroupSize) && exec_kernel_tc<GroupSize>(params, s)) {
       return;
     }
   }

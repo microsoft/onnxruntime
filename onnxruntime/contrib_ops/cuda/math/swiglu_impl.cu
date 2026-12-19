@@ -82,7 +82,70 @@ __global__ void SwiGLUVec128Kernel(int64_t vec_count, int64_t vec_cols, float li
   }
 }
 
+// One thread per block of 4 gate and 4 up values; with `Vec`, a 16-byte load and an 8-byte store of 16-bit values.
+template <typename CudaT, bool Vec>
+__global__ void SwiGLUBlock4Kernel(int64_t count, int64_t blocks_per_row, const CudaT* __restrict__ input,
+                                   int64_t input_stride, CudaT* __restrict__ output, int64_t output_stride) {
+  struct alignas(16) In {
+    CudaT v[8];
+  };
+  struct alignas(8) Out {
+    CudaT v[4];
+  };
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += stride) {
+    const int64_t row = i / blocks_per_row;
+    const int64_t block = i - row * blocks_per_row;
+    const CudaT* src = input + row * input_stride + 8 * block;
+    CudaT* dst = output + row * output_stride + 4 * block;
+    In in;
+    if constexpr (Vec) {
+      in = *reinterpret_cast<const In*>(src);
+    } else {
+#pragma unroll
+      for (int j = 0; j < 8; ++j) in.v[j] = src[j];
+    }
+    Out out;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      out.v[j] = static_cast<CudaT>(SwiGluActivation<CudaT>(static_cast<float>(in.v[j]),
+                                                            static_cast<float>(in.v[4 + j]), 0.0f, 1.0f, 0.0f));
+    }
+    if constexpr (Vec) {
+      *reinterpret_cast<Out*>(dst) = out;
+    } else {
+#pragma unroll
+      for (int j = 0; j < 4; ++j) dst[j] = out.v[j];
+    }
+  }
+}
+
 }  // namespace
+
+template <typename T>
+Status LaunchSwiGLUBlock4(cudaStream_t stream, int64_t rows, int64_t cols, const T* input, int64_t input_stride,
+                          T* output, int64_t output_stride) {
+  typedef typename ToCudaType<T>::MappedType CudaT;
+  ORT_RETURN_IF(cols % 8 != 0, "SwiGLU blocks of 4 need a multiple of 8 columns, got ", cols);
+  const int64_t blocks_per_row = cols / 8;
+  const int64_t count = rows * blocks_per_row;
+  if (count == 0) return Status::OK();
+  auto* in = reinterpret_cast<const CudaT*>(input);
+  auto* out = reinterpret_cast<CudaT*>(output);
+  const bool vec = sizeof(CudaT) == 2 && reinterpret_cast<uintptr_t>(in) % 16 == 0 && input_stride % 8 == 0 &&
+                   reinterpret_cast<uintptr_t>(out) % 8 == 0 && output_stride % 4 == 0;
+  const int64_t want = (count + kThreads - 1) / kThreads;
+  const int blocks = static_cast<int>(want < kMaxGridBlocks ? want : kMaxGridBlocks);
+  if (vec) {
+    SwiGLUBlock4Kernel<CudaT, true><<<blocks, kThreads, 0, stream>>>(count, blocks_per_row, in, input_stride, out,
+                                                                     output_stride);
+  } else {
+    SwiGLUBlock4Kernel<CudaT, false><<<blocks, kThreads, 0, stream>>>(count, blocks_per_row, in, input_stride, out,
+                                                                      output_stride);
+  }
+  CUDA_RETURN_IF_ERROR(cudaGetLastError());
+  return Status::OK();
+}
 
 template <typename T>
 Status LaunchSwiGLU(cudaStream_t stream, int64_t count, int64_t cols, float limit,
@@ -137,6 +200,11 @@ INSTANTIATE(MLFloat16);
 INSTANTIATE(BFloat16);
 
 #undef INSTANTIATE
+
+template Status LaunchSwiGLUBlock4<MLFloat16>(cudaStream_t, int64_t, int64_t, const MLFloat16*, int64_t, MLFloat16*,
+                                              int64_t);
+template Status LaunchSwiGLUBlock4<BFloat16>(cudaStream_t, int64_t, int64_t, const BFloat16*, int64_t, BFloat16*,
+                                             int64_t);
 
 }  // namespace cuda
 }  // namespace contrib

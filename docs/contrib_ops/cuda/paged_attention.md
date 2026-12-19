@@ -959,7 +959,8 @@ when reusing a directory configured with the feature disabled. INT8 kernels are 
 >
 > - **Both §8.5 read paths are implemented.** Multi-token steps normally use
 >   `GatherAndExpandPagedKVCache` to dequantize while gathering, and the Flash varlen path uses the
->   gathered grouped layout. A metadata-bounded speculative step of 2–8 query tokens uses paged XQA
+>   gathered grouped layout. A metadata-bounded speculative step of 2–8 query tokens (2–16 for the
+>   BF16-query / INT8-cache H128 group-16 specialization and the GQA kernel below) uses paged XQA
 >   directly: H256 supports causal and non-causal attention at `group_size = 6` with matching native
 >   FP16/BF16 query and cache types, FP16 query/output with an INT8/FP8 cache, or FP16 query/output
 >   with a `PER_CHANNEL` INT4 cache, plus BF16 query/output with an INT8 cache at
@@ -971,6 +972,20 @@ when reusing a directory configured with the feature disabled. INT8 kernels are 
 >   metadata-bounded speculative steps. Non-causal H128 multi-token steps use a portable or gathered
 >   backend. Single-token decode reads and
 >   dequantizes the cache in place through XQA when eligible or `PagedDecodeSplitKV` otherwise.
+> - **Split-KV tensor-core GQA kernel** (`paged_gqa_decode.cu`, debug name `GQA_TC_DECODE`): BF16
+>   query/output, an INT8 or packed `PER_CHANNEL` INT4 cache, head size 128, a 16-row query group per
+>   KV head (group 8 or 16), `PER_CHANNEL` K (folded into Q) and V scales, block sizes that are
+>   multiples of 32, no softcap, sinks or tree. It replaces XQA inside the XQA decode path for
+>   single-token decode and causal speculative verification of up to 16 query tokens, and also serves
+>   steps that have no XQA kernel (INT4 at group 16, INT8 blocks that are not a multiple of 128,
+>   group-8 verification). Grid (splits, KV heads, query tokens): each 4-warp CTA runs FP16
+>   `mma.sync` over exactly converted INT8 / INT4 keys (Q and K dimensions permuted so K fragments load
+>   straight from global memory) and values (converted into shared memory, read with
+>   `ldmatrix.trans`); the split count depends only on static shapes, so CUDA graphs replay it while
+>   the context grows, and a combine kernel applies the V scale and the output gate with the rounding
+>   of `PagedVScaleOutputGateKernel`. `ORT_PAGED_GQA_DECODE=0` keeps XQA. On H200 (Muse Glimmer 1.5,
+>   INT8 cache, 52 layers) single-stream decode goes from 150.5 to 160.8 tok/s against XQA, and from
+>   137.7 to 149.7 tok/s after a 32K-token prompt.
 > - **Tree speculative verification (`tree_parent_ids`) provider limits:** `tree_parent_ids` is
 >   supported on CUDA only (both `PagedXqaSpecDec` for eligible geometries when XQA is enabled and
 >   `PagedDecodeSplitKV` portable paged decode otherwise) up to 32 tokens per tree sequence; it is
