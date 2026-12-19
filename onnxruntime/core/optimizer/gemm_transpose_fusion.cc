@@ -3,6 +3,9 @@
 
 #include "core/optimizer/gemm_transpose_fusion.h"
 
+#include <algorithm>
+
+#include "core/common/inlined_containers.h"
 #include "core/graph/graph_utils.h"
 #include "core/optimizer/initializer.h"
 #include "core/optimizer/utils.h"
@@ -35,6 +38,17 @@ Status GemmTransposeFusion::Apply(Graph& graph, Node& node, RewriteRuleEffect& m
   std::vector<std::reference_wrapper<Node>> nodes_to_remove;
   auto new_gemm_input_defs = gemm_node.MutableInputDefs();
 
+  // Producers of the inputs the new Gemm may read, taken from live edges. The by-name producer lookup can be stale in
+  // the middle of a pass, e.g. after an earlier fusion replaced the node that produced a name.
+  InlinedHashMap<const NodeArg*, std::pair<NodeIndex, int>> input_producers;
+  auto add_input_producers = [&input_producers](const Node& consumer) {
+    for (auto it = consumer.InputEdgesBegin(), end = consumer.InputEdgesEnd(); it != end; ++it) {
+      input_producers.emplace(consumer.InputDefs()[it->GetDstArgIndex()],
+                              std::make_pair(it->GetNode().Index(), it->GetSrcArgIndex()));
+    }
+  };
+  add_input_producers(gemm_node);
+
   // check if input A is a Transpose
   if (A_node_ptr != nullptr && A_node_ptr->OpType() == "Transpose" && IsMatrixTranspose(*A_node_ptr) &&
       !graph.NodeProducesGraphOutput(*A_node_ptr)) {
@@ -42,6 +56,7 @@ Status GemmTransposeFusion::Apply(Graph& graph, Node& node, RewriteRuleEffect& m
     std::vector<const Node*> gemm_nodes = graph_utils::FindChildrenByType(*A_node_ptr, "Gemm");
     if (gemm_nodes.size() == A_node_ptr->GetOutputEdgesCount()) {
       Node& A_node = *graph.GetNode(A_node_ptr->Index());
+      add_input_producers(A_node);
       transA = !transA;
       if (A_node.GetOutputEdgesCount() > 1) {
         // remove only the edge between the Transpose and Gemm nodes, the Transpose won't be removed
@@ -61,6 +76,7 @@ Status GemmTransposeFusion::Apply(Graph& graph, Node& node, RewriteRuleEffect& m
     std::vector<const Node*> gemm_nodes = graph_utils::FindChildrenByType(*B_node_ptr, "Gemm");
     if (gemm_nodes.size() == B_node_ptr->GetOutputEdgesCount()) {
       Node& B_node = *graph.GetNode(B_node_ptr->Index());
+      add_input_producers(B_node);
       transB = !transB;
       if (B_node.GetOutputEdgesCount() > 1) {
         int output_idx = graph_utils::GetNodeOutputIndexFromOutputName(B_node, gemm_node.MutableInputDefs()[1]->Name());
@@ -102,6 +118,22 @@ Status GemmTransposeFusion::Apply(Graph& graph, Node& node, RewriteRuleEffect& m
   new_gemm_node.AddAttribute("beta", gemm_node.GetAttributes().at("beta").f());
 
   new_gemm_node.SetExecutionProviderType(gemm_node.GetExecutionProviderType());
+
+  // FinalizeNodeFusion only moves the input edges of nodes_to_remove[0]. Connect every other input to its producer,
+  // e.g. a Transpose that is kept because it has a non-Gemm consumer. Without the edge, later rewrites such as
+  // EliminateIdentity treat that consumer as the only one and may rename the producer's output.
+  for (int i = 0, end = static_cast<int>(new_gemm_input_defs.size()); i < end; ++i) {
+    const auto producer = input_producers.find(new_gemm_input_defs[i]);
+    if (producer == input_producers.end()) {
+      continue;
+    }
+    const auto [producer_index, src_idx] = producer->second;
+    if (std::any_of(nodes_to_remove.begin(), nodes_to_remove.end(),
+                    [producer_index](const Node& n) { return n.Index() == producer_index; })) {
+      continue;
+    }
+    graph.AddEdge(producer_index, new_gemm_node.Index(), src_idx, i);
+  }
 
   graph_utils::FinalizeNodeFusion(graph, nodes_to_remove, new_gemm_node);
 
