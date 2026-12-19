@@ -195,22 +195,22 @@ void AttachNodeInput(Graph& g, std::string_view op_type, size_t idx, const std::
 std::unique_ptr<Model> BuildDynamicSparseAttentionTestModel(int64_t heads, int64_t kv_heads, int64_t head_dim,
                                                             int64_t capacity, int64_t max_selected,
                                                             bool present_outputs, bool head_sink,
-                                                            const std::string& attention_mode) {
+                                                            const std::string& attention_mode, int64_t batch_size,
+                                                            int32_t act_type) {
   std::unordered_map<std::string, int> domain_to_version = {{kOnnxDomain, 19}, {kMSDomain, 1}};
   auto model = std::make_unique<Model>("dsa_kv_layout_test", false, ModelMetaData(), PathString(),
                                        IOnnxRuntimeOpSchemaRegistryList(), domain_to_version,
                                        std::vector<ONNX_NAMESPACE::FunctionProto>(),
                                        logging::LoggingManager::DefaultLogger());
   Graph& g = model->MainGraph();
-  const int32_t bf16 = ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16;
   const int32_t i32 = ONNX_NAMESPACE::TensorProto_DataType_INT32;
-  auto q_tp = MakeKvTestType(bf16, {1, -1, heads * head_dim}, {"", "seq", ""});
-  auto kv_tp = MakeKvTestType(bf16, {1, -1, kv_heads * head_dim}, {"", "seq", ""});
-  auto cache_tp = MakeKvTestType(bf16, {1, kv_heads, capacity, head_dim});
+  auto q_tp = MakeKvTestType(act_type, {batch_size, -1, heads * head_dim}, {"", "seq", ""});
+  auto kv_tp = MakeKvTestType(act_type, {batch_size, -1, kv_heads * head_dim}, {"", "seq", ""});
+  auto cache_tp = MakeKvTestType(act_type, {batch_size, kv_heads, capacity, head_dim});
   auto sel_tp = MakeKvTestType(i32, {-1, max_selected}, {"rows", ""});
   auto cnt_tp = MakeKvTestType(i32, {-1}, {"rows"});
   auto one_tp = MakeKvTestType(i32, {1});
-  auto sink_tp = MakeKvTestType(bf16, {heads});
+  auto sink_tp = MakeKvTestType(act_type, {heads});
 
   auto& q = g.GetOrCreateNodeArg("q", &q_tp);
   auto& k = g.GetOrCreateNodeArg("k", &kv_tp);
@@ -219,7 +219,8 @@ std::unique_ptr<Model> BuildDynamicSparseAttentionTestModel(int64_t heads, int64
   auto& vc = g.GetOrCreateNodeArg("past_key_values.0.value", &cache_tp);
   auto& sel = g.GetOrCreateNodeArg("selected_indices", &sel_tp);
   auto& cnt = g.GetOrCreateNodeArg("selected_counts", &cnt_tp);
-  auto& seqlens = g.GetOrCreateNodeArg("seqlens_k", &one_tp);
+  const auto lengths_tp = MakeKvTestType(i32, {batch_size});
+  auto& seqlens = g.GetOrCreateNodeArg("seqlens_k", &lengths_tp);
   auto& total = g.GetOrCreateNodeArg("total_sequence_length", &one_tp);
   auto& empty = g.GetOrCreateNodeArg("", nullptr);
   auto& out = g.GetOrCreateNodeArg("out", &q_tp);

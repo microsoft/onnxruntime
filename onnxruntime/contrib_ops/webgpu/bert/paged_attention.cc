@@ -514,7 +514,7 @@ Status PagedAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext& cont
     ORT_RETURN_IF(context.Output(idx, TensorShape({0})) != nullptr,
                   "PagedAttention (WebGPU): KV side-plane outputs are only supported by CUDA.");
   }
-  for (int idx = 17; idx <= 23; ++idx) {
+  for (int idx = 17; idx <= kv_cache::kPagedCptcCacheGenerationInput; ++idx) {
     ORT_RETURN_IF(context.InputCount() > idx && context.Input<Tensor>(idx) != nullptr,
                   "WebGPU PagedAttention does not support extended input ", idx, " (CUDA only).");
   }

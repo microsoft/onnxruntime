@@ -4,6 +4,8 @@
 #pragma once
 
 #include <atomic>
+#include <memory>
+#include <mutex>
 #include <string>
 #include "core/framework/kv_cache_format.h"
 #include "core/providers/cuda/cuda_kernel.h"
@@ -95,6 +97,11 @@ class PagedAttention final : public CudaKernel {
   // folds the capture-mode check internally, so a shape change or a second worker thread cannot
   // stale a global latch into a hard dispatch failure.
   const AttentionKernelOptions* kernel_options_;
+  // Per-node budget for the SealKV BF16 window kept while cptc_cache_generation is bound. Kernel-private until the
+  // window becomes explicit graph I/O.
+  static constexpr uint64_t kCptcWindowBudgetBytes = uint64_t{16} << 20;
+  mutable std::mutex cptc_window_mutex_;
+  mutable std::unique_ptr<PagedCptcWindowState> cptc_window_state_;
 };
 
 }  // namespace cuda

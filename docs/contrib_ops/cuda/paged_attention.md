@@ -98,6 +98,46 @@ first sweep excluded). Medians of the warm requests were:
 `step ms` is the DFlash2 decode-step latency. Decode tok/s also depends on draft acceptance,
 which differs between formats. Both runtime formats are within about 0–2.6% of calibrated INT8.
 
+### Experimental SealKV CPTC runtime formats (`k4v4_cptc`, `k4v2_cptc`, `k2v2_cptc`)
+
+`PagedAttention` on CUDA supports the three SealKV CPTC presets (`k4v4_cptc`, `k4v2_cptc`, `k2v2_cptc`) for
+`FP16` and `BF16` activations, `head_size in {32, 64, 128, 256}`, `block_size >= 16` (`block_size % 16 == 0`),
+and `block_table + past_seqlens` addressing (`slot_mapping`, `kv_cache_layout=LATENT`, and `tree_parent_ids`
+are rejected).
+
+A CUDA plugin EP built without SealKV CPTC support rejects these formats when it creates the session. The recent-token
+window is part of the pair spec (`k=<spec>|v=<spec>|window=<sink>,<ring>,<read>,<k|v|kv>,<copy_spec>`); the CPTC presets
+carry the default `128,256,224,kv,bf16` window.
+
+- **Paged 16-token BMS side plane:** Each 16-token sub-block within a physical page `[num_blocks, block_size,
+  kv_num_heads, side_extent]` (`side_extent = 4, 8, 8, 12` for `D = 32, 64, 128, 256`) stores per-slot FP16
+  residual scales (`a_t`) at bytes `[0..1]`, the shared per-channel INT4 offset-binary mean (`u_j`) strided
+  across the 16 rows at `D / 32` bytes per slot, and the FP16 mean scale (`m_h`) in row 0 (or split across rows
+  0 and 1 for `D = 32`). Every sub-block is self-contained inside its physical page, preserving compatibility with
+  paged block reuse.
+- **Physical-block-tagged BF16 Sink/Ring cache (`PagedCptcWindowState`):** Kernel-private device buffers cache the
+  leading 128 sink tokens and recent 256-token ring in rotated BF16, keyed by `(physical_block_id, sub_block)` and
+  logical `base_pos`. The window uses the CUDA provider allocator and is capped at 16 MiB per node, including packed
+  snapshots. Enable the window by supplying
+  `cptc_cache_generation`, a CPU int64 scalar (input 24). Keep it stable while continuing a cache and change it
+  before using any externally recycled or restored page, even when the addresses and packed bytes match.
+  Changing the generation or the bound cache buffers invalidates the window. Snapshots can detect additional
+  packed-byte changes but cannot identify which BF16 rows produced equal bytes. Without a generation input,
+  attention uses the packed cache only. Use packed-only mode for CUDA graph capture.
+- **Write-through sealing:** Full 16-token prefill sub-blocks contained in the step's input are sealed directly from
+  the input tensor; boundary and decode tokens stage into the tagged BF16 window and write a valid per-token CPTC
+  row until slot 15 completes and seals the full 16-token BMS block when the full window entry is available. Attention
+  reads the current chunk before appending or sealing, uses the tagged BF16 window on a hit for previous tokens, and
+  falls back to CPTC + BMS decoding otherwise. FP16 activations use FP32 rotated attention intermediates and narrow
+  the output only after the seed-0 inverse RHT. Residual scales use the row's RMS with finite FP16 saturation.
+  When rollback truncates a sub-block with a nonzero packed mean, all retained rows must still be in the BF16
+  window. Retained rows take priority over new sub-blocks that hash to the same window entry; those new
+  sub-blocks remain packed-only. If the retained rows are missing, the packed mean can depend on the discarded
+  suffix: the invocation leaves packed rows and
+  other sequences' live BF16 rows unchanged and emits NaNs via the device validation path. Aligned rollbacks and
+  rollbacks into zero-mean per-token sub-blocks do not require a window. An accepted rollback that leaves the sub-block partial re-encodes
+  its live rows with zero mean, so later continuations do not depend on retaining the BF16 window.
+
 > **Compatibility decision.** `PagedAttention` is already serialized as `com.microsoft::PagedAttention`
 > opset 1. [§4](#4-schema-the-compatible-contract) is the single normative contract for that opset and
 > evolves it **additively only**. [§21](#21-deferred-breaking-contract) records the breaking

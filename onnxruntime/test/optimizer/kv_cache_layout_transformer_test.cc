@@ -300,15 +300,24 @@ TEST(KvCacheFormatCapsTest, QualityTiersPerOperator) {
   }
 
   // DynamicSparseAttention: native (activation or fp16) and per-channel int8 are production; the rotated
-  // k8v4 / nvfp4_g16 presets run on the experimental dynamic-KV kernels; other quantized formats are rejected.
+  // k8v4 / nvfp4_g16 / k4v4_cptc / k4v2_cptc / k2v2_cptc presets run on the experimental dynamic-KV kernels;
+  // other quantized formats are rejected.
   EXPECT_TRUE(QueryCaps("DynamicSparseAttention", "fp16").supported);
   EXPECT_TRUE(QueryCaps("DynamicSparseAttention", "linear;elem=int8;scale=channel;st=f32").supported);
-  for (const char* spec : {"k8v4", "nvfp4_g16"}) {
+  for (const char* spec : {"k8v4", "nvfp4_g16", "k4v4_cptc", "k4v2_cptc", "k2v2_cptc"}) {
     SCOPED_TRACE(spec);
     const auto r = QueryCaps("DynamicSparseAttention", spec);
     ASSERT_TRUE(r.supported) << r.reason;
     EXPECT_EQ(r.quality, KvFormatQuality::kExperimental);
     EXPECT_FALSE(QueryCaps("DynamicSparseAttention", spec, kDataTypeFloat16, 96).supported);
+  }
+  for (const char* spec : {"k4v4_cptc", "k4v2_cptc", "k2v2_cptc"}) {
+    SCOPED_TRACE(spec);
+    const auto r = QueryCaps("PagedAttention", spec);
+    ASSERT_TRUE(r.supported) << r.reason;
+    EXPECT_EQ(r.quality, KvFormatQuality::kExperimental);
+    EXPECT_FALSE(QueryCaps("PagedAttention", spec, kDataTypeBFloat16, 96).supported);
+    EXPECT_FALSE(QueryCaps("SparsePagedAttention", spec).supported);
   }
   for (const char* spec : {"int8", "linear;elem=int8;scale=tensor;st=f32", "fp8", "int8_g64"}) {
     SCOPED_TRACE(spec);
@@ -324,7 +333,145 @@ TEST(KvCacheFormatCapsTest, QualityTiersPerOperator) {
   EXPECT_FALSE(CheckKvFormatCapabilities(q).supported);
 }
 
+// A recent-token window parses, but only the SealKV CPTC kernels implement one, with a native copy format.
+TEST(KvCacheFormatCapsTest, WindowsNeedCptcAndANativeCopyFormat) {
+  std::string err;
+  KvFormatCapsQuery q;
+  q.target_eps = {"CUDAExecutionProvider"};
+  q.activation_type = kDataTypeBFloat16;
+  q.head_dim = 256;
+  ASSERT_TRUE(ParseKvFormatPair("k=fp16|v=fp16|window=64,1024,768,kv,int8", q.pair, err)) << err;
+  for (const char* op : {"PagedAttention", "DynamicSparseAttention"}) {
+    SCOPED_TRACE(op);
+    q.op_type = op;
+    EXPECT_FALSE(CheckKvFormatCapabilities(q).supported);
+  }
+  // A rotated copy format is rejected even when sink, ring, and read distance match the SealKV defaults.
+  ASSERT_TRUE(ResolveKvPreset("k4v4_cptc", q.pair));
+  ASSERT_TRUE(ParseKvWindow("128,256,224,kv,native;elem=bf16;rot=hd", *q.pair.window, err)) << err;
+  for (const char* op : {"PagedAttention", "DynamicSparseAttention"}) {
+    SCOPED_TRACE(op);
+    q.op_type = op;
+    EXPECT_FALSE(CheckKvFormatCapabilities(q).supported);
+  }
+}
+
 #if !defined(DISABLE_CONTRIB_OPS)
+// A recent-token window is part of the pair spec; on a non-CPTC cache it is validated and rejected.
+TEST(KvCacheLayoutTransformerTest, WindowOnlyPairIsValidated) {
+  auto model = BuildDynamicSparseAttentionTestModel(16, 2, 256, 64, 8);
+  bool modified = false;
+  const auto st = ApplyKvLayout(model->MainGraph(), {"k=auto|v=auto|window=128,256,224,kv,bf16"}, modified);
+  ASSERT_FALSE(st.IsOK());
+  EXPECT_EQ(st.Code(), common::NOT_IMPLEMENTED) << st.ErrorMessage();
+  EXPECT_FALSE(modified);
+}
+
+TEST(KvCacheLayoutTransformerTest, RewritesDynamicSparseAttentionForSealKvCptc) {
+  for (const auto& [preset, expected_k_extent, expected_v_extent] :
+       std::vector<std::tuple<const char*, int64_t, int64_t>>{
+           {"k4v4_cptc", 128, 128}, {"k4v2_cptc", 128, 64}, {"k2v2_cptc", 64, 64}}) {
+    SCOPED_TRACE(preset);
+    auto model = BuildDynamicSparseAttentionTestModel(16, 2, 256, 64, 8);
+    Graph& g = model->MainGraph();
+    bool modified = false;
+    ASSERT_STATUS_OK(ApplyKvLayout(g, {preset}, modified));
+    ASSERT_TRUE(modified);
+
+    const Node* dsa = FindOp(g, "DynamicSparseAttention");
+    ASSERT_NE(dsa, nullptr);
+    ASSERT_GE(dsa->InputDefs().size(), 20U);
+    ASSERT_GE(dsa->OutputDefs().size(), 6U);
+    const NodeArg* pk = dsa->InputDefs()[3];
+    const NodeArg* pv = dsa->InputDefs()[4];
+    const NodeArg* ks = dsa->InputDefs()[18];
+    const NodeArg* vs = dsa->InputDefs()[19];
+    ASSERT_TRUE(pk->Exists() && pv->Exists() && ks->Exists() && vs->Exists());
+    EXPECT_EQ(pk->TypeAsProto()->tensor_type().elem_type(), ONNX_NAMESPACE::TensorProto_DataType_UINT8);
+    EXPECT_EQ(pv->TypeAsProto()->tensor_type().elem_type(), ONNX_NAMESPACE::TensorProto_DataType_UINT8);
+    EXPECT_EQ(ks->TypeAsProto()->tensor_type().elem_type(), ONNX_NAMESPACE::TensorProto_DataType_UINT8);
+    EXPECT_EQ(vs->TypeAsProto()->tensor_type().elem_type(), ONNX_NAMESPACE::TensorProto_DataType_UINT8);
+    EXPECT_EQ(pk->Shape()->dim(3).dim_value(), expected_k_extent);
+    EXPECT_EQ(pv->Shape()->dim(3).dim_value(), expected_v_extent);
+    EXPECT_EQ(ks->Shape()->dim(3).dim_value(), 12);
+    EXPECT_EQ(vs->Shape()->dim(3).dim_value(), 12);
+    EXPECT_TRUE(dsa->OutputDefs()[4]->Exists());
+    EXPECT_TRUE(dsa->OutputDefs()[5]->Exists());
+  }
+}
+
+TEST(KvCacheLayoutTransformerTest, SealKvDsaRequiresPresentCacheOutputs) {
+  for (const bool strict : {false, true}) {
+    SCOPED_TRACE(strict);
+    auto model = BuildDynamicSparseAttentionTestModel(16, 2, 256, 64, 8, /*present_outputs=*/false);
+    bool modified = false;
+    const auto status = ApplyKvLayout(model->MainGraph(), {"k4v4_cptc", {}, strict}, modified);
+    if (strict) {
+      EXPECT_EQ(status.Code(), common::NOT_IMPLEMENTED) << status.ErrorMessage();
+      EXPECT_NE(status.ErrorMessage().find("requires both present-cache outputs"), std::string::npos);
+    } else {
+      ASSERT_STATUS_OK(status);
+    }
+    EXPECT_FALSE(modified);
+    const Node* dsa = FindOp(model->MainGraph(), "DynamicSparseAttention");
+    ASSERT_NE(dsa, nullptr);
+    EXPECT_EQ(dsa->InputDefs()[3]->TypeAsProto()->tensor_type().elem_type(), kDataTypeBFloat16);
+  }
+}
+
+TEST(KvCacheLayoutTransformerTest, RewritesPagedAttentionForSealKvCptcAndValidatesConstraints) {
+  for (const auto& [preset, expected_k_extent, expected_v_extent] :
+       std::vector<std::tuple<const char*, int64_t, int64_t>>{
+           {"k4v4_cptc", 128, 128}, {"k4v2_cptc", 128, 64}, {"k2v2_cptc", 64, 64}}) {
+    SCOPED_TRACE(preset);
+    auto model = BuildPagedAttentionTestModel(ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16, 8, 2, 256, 16);
+    Graph& g = model->MainGraph();
+    bool modified = false;
+    ASSERT_STATUS_OK(ApplyKvLayout(g, {preset}, modified));
+    ASSERT_TRUE(modified);
+
+    const Node* pa = FindOp(g, "PagedAttention");
+    ASSERT_NE(pa, nullptr);
+    ASSERT_GE(pa->InputDefs().size(), 16U);
+    ASSERT_GE(pa->OutputDefs().size(), 5U);
+    const NodeArg* pk = pa->InputDefs()[3];
+    const NodeArg* pv = pa->InputDefs()[4];
+    const NodeArg* ks = pa->InputDefs()[14];
+    const NodeArg* vs = pa->InputDefs()[15];
+    ASSERT_TRUE(pk->Exists() && pv->Exists() && ks->Exists() && vs->Exists());
+    EXPECT_EQ(pk->TypeAsProto()->tensor_type().elem_type(), ONNX_NAMESPACE::TensorProto_DataType_UINT8);
+    EXPECT_EQ(pv->TypeAsProto()->tensor_type().elem_type(), ONNX_NAMESPACE::TensorProto_DataType_UINT8);
+    EXPECT_EQ(ks->TypeAsProto()->tensor_type().elem_type(), ONNX_NAMESPACE::TensorProto_DataType_UINT8);
+    EXPECT_EQ(vs->TypeAsProto()->tensor_type().elem_type(), ONNX_NAMESPACE::TensorProto_DataType_UINT8);
+    EXPECT_EQ(pk->Shape()->dim(3).dim_value(), expected_k_extent);
+    EXPECT_EQ(pv->Shape()->dim(3).dim_value(), expected_v_extent);
+    EXPECT_EQ(ks->Shape()->dim(3).dim_value(), 12);
+    EXPECT_EQ(vs->Shape()->dim(3).dim_value(), 12);
+    EXPECT_TRUE(pa->OutputDefs()[3]->Exists());
+    EXPECT_TRUE(pa->OutputDefs()[4]->Exists());
+  }
+
+  // Reject non-multiple-of-16 block_size and slot_mapping for PagedAttention CPTC.
+  {
+    auto model = BuildPagedAttentionTestModel(ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16, 8, 2, 128, /*block_size=*/8);
+    bool modified = false;
+    const auto st = ApplyKvLayout(model->MainGraph(), {"k4v4_cptc"}, modified);
+    ASSERT_FALSE(st.IsOK());
+    EXPECT_EQ(st.Code(), common::NOT_IMPLEMENTED) << st.ErrorMessage();
+    EXPECT_FALSE(modified);
+  }
+  {
+    auto model = BuildPagedAttentionTestModel(ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16, 8, 2, 128, 16);
+    AttachNodeInput(model->MainGraph(), "PagedAttention", 10, "slot_mapping",
+                    MakeKvTestType(ONNX_NAMESPACE::TensorProto_DataType_INT32, {-1}, {"num_tokens"}));
+    bool modified = false;
+    const auto st = ApplyKvLayout(model->MainGraph(), {"k2v2_cptc"}, modified);
+    ASSERT_FALSE(st.IsOK());
+    EXPECT_EQ(st.Code(), common::NOT_IMPLEMENTED) << st.ErrorMessage();
+    EXPECT_FALSE(modified);
+  }
+}
+
 TEST(KvCacheLayoutTransformerTest, UnsupportedFormatFailsWithNotImplemented) {
   auto model = BuildPagedAttentionTestModel(ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16, 8, 2, 256);
   bool modified = false;
@@ -1286,8 +1433,10 @@ TEST(KvCacheLayoutTransformerTest, VariantMatchesModelsThatCarryTheFormat) {
   using ModelBuilder = std::unique_ptr<Model> (*)();
   const std::pair<ModelBuilder, std::vector<const char*>> cases[] = {
       {[]() { return BuildPagedAttentionTestModel(ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16, 8, 2, 256); },
-       {"k=bf16|v=fp16", "int8_g64", "fp8_token_head", "int8", "int4", "nvfp4_g16", "k8v4", "fp8"}},
-      {[]() { return BuildDynamicSparseAttentionTestModel(); }, {"k8v4", "nvfp4_g16", "fp16"}},
+       {"k=bf16|v=fp16", "int8_g64", "fp8_token_head", "int8", "int4", "nvfp4_g16", "k8v4", "fp8", "k4v4_cptc",
+        "k4v2_cptc", "k2v2_cptc"}},
+      {[]() { return BuildDynamicSparseAttentionTestModel(); },
+       {"k8v4", "nvfp4_g16", "fp16", "k4v4_cptc", "k4v2_cptc", "k2v2_cptc"}},
   };
   for (const auto& [build, specs] : cases) {
     for (const char* spec : specs) {

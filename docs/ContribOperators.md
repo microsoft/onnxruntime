@@ -2022,7 +2022,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>present_value</tt> (optional) : TCacheV</dt>
 <dd>Updated main value cache in BNSH layout.</dd>
 <dt><tt>validation_status</tt> (optional) : M</dt>
-<dd>Optional CUDA-only int32 status: 0 when valid, otherwise a validation code (1-8: selection, sequence-length or rotary-position errors; 9: inconsistent committed_length cursor; 10: invalid INT8 cache scale).</dd>
+<dd>Optional CUDA-only int32 status: 0 when valid, otherwise a validation code (1-8: selection, sequence-length or rotary-position errors; 9: inconsistent committed_length cursor; 10: invalid INT8 cache scale; 11: rejected SealKV CPTC row length, whose output is NaN).</dd>
 <dt><tt>present_key_side</tt> (optional) : SK</dt>
 <dd>Updated key side plane of a dynamic-scale format (k8v4 or nvfp4_g16), with the shape and type of key_scale. Required exactly when present_key is produced for those formats. May alias key_scale; otherwise key_scale is copied into it before the new tokens' scales are written.</dd>
 <dt><tt>present_value_side</tt> (optional) : SV</dt>
@@ -7006,7 +7006,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Epsilon of the parameterless V RMSNorm enabled by 'v_rms_norm'. Must be finite and positive. Default value is 1e-6.</dd>
 </dl>
 
-#### Inputs (8 - 24)
+#### Inputs (8 - 25)
 
 <dl>
 <dt><tt>query</tt> : T</dt>
@@ -7057,6 +7057,8 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Absolute logical position of each query token with shape (num_tokens), normally past_seqlens plus the offset of the token within its sequence. Values must be non-negative. Only the log temperature reads it; relative distances come from KV-sequence positions. Required when 'log_scale_alpha' > 0.</dd>
 <dt><tt>tree_parent_ids</tt> (optional) : S</dt>
 <dd>Optional 1D int32 tensor [num_tokens] for speculative tree verification. For each non-empty sequence: if local index 0 equals -2, every token in that sequence must be -2 and standard linear masking is used; otherwise the sequence must have length <= 32 and every local index t must satisfy -1 <= tree_parent_ids[t] < t (strict topological order: -1 for root or an earlier ancestor). Supported on CUDA (XQA speculative decode and portable paged decode), but not with relative-position attention. The CUDA EP returns an error for invalid values in an eager run. CUDA graph replay skips that check and instead validates each sequence on device: a malformed sequence gets NaN in all of its output rows and its K/V is not written to the cache.</dd>
+<dt><tt>cptc_cache_generation</tt> (optional) : TI64</dt>
+<dd>Optional CPU int64 scalar identifying the contents of the bound SealKV CPTC page pool. Use the same generation for ordinary continuations and a new generation before reading externally recycled or restored pages, even if the addresses and packed contents are unchanged. Without this input, CPTC uses only the packed cache.</dd>
 </dl>
 
 #### Outputs (1 - 5)
@@ -7092,7 +7094,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>S</tt> : tensor(int32)</dt>
 <dd>Constrain Positional inputs to int tensor.</dd>
 <dt><tt>TI64</tt> : tensor(int64)</dt>
-<dd>Constrain optional position_ids to int64 tensor.</dd>
+<dd>Constrain position_ids and cptc_cache_generation to int64.</dd>
 </dl>
 
 
