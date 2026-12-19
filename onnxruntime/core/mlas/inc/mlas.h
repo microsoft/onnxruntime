@@ -762,16 +762,6 @@ bool
 MLASCALL
 MlasIsDynamicQGemmAvailable(const MLAS_BACKEND_KERNEL_SELECTOR_CONFIG* BackendKernelSelectorConfig);
 
-//
-// Symmetric QGEMM has limited buffer overrun.
-// Currently only supported in ARM64
-//
-#if defined(MLAS_TARGET_ARM64)
-constexpr size_t MLAS_SYMM_QGEMM_BUF_OVERRUN = 30;
-#else
-constexpr size_t MLAS_SYMM_QGEMM_BUF_OVERRUN = 0;
-#endif
-
 /**
  * @brief Supply data parameters for symmetric quantized GEMM.
  *        B matrix zero point must be zero, and it must be

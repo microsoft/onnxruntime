@@ -85,9 +85,7 @@ class MlasSymmQgemmTest<AType, int32_t, Threaded> : public MlasSymmQgemmTestBase
             size_t BatchSize,
             int32_t offa,
             MlasSymmQgemmForcedOperation ForcedOperation = nullptr) {
-    // Symmetric kernel will have limited buffer overrun when reading the input buffer
-    constexpr size_t OVERRUN = 15;
-    const uint8_t* A = BufferA.GetBuffer(K * M * BatchSize + OVERRUN);
+    const uint8_t* A = BufferA.GetBuffer(K * M * BatchSize);
     const int8_t* B = BufferB.GetBuffer(N * K * BatchSize);
     int32_t* C = BufferC.GetBuffer(N * M * BatchSize);
     int32_t* CReference = BufferCReference.GetBuffer(N * M * BatchSize);

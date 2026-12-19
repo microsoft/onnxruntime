@@ -789,8 +789,29 @@ MlasSymmQGemmPackedOperation(
     const int8_t* b = PackedB + RangeStartN * KernelType::PackedK * PackedCountK;
     int32_t* c = C;
 
+    //
+    // The kernels read PackedCountK * PackedK bytes from every row of A, which
+    // can extend past K. Rows whose read would run past the end of the last
+    // row of A are copied to a zero padded buffer. Bytes read past K for other
+    // rows belong to subsequent rows and are multiplied by the zero padding of
+    // packed B.
+    //
+
+    const size_t AlignedK = PackedCountK * KernelType::PackedK;
+    size_t RowsInPlace = RangeCountM;
+
+    if (AlignedK > K) {
+        const size_t OverrunBytes = AlignedK - K;
+        const size_t RowsAfterRange = Shape->M - RangeStartM - RangeCountM;
+        const size_t TrailingRowsNeeded = (lda == 0) ? RangeCountM + RowsAfterRange
+                                                     : (OverrunBytes + lda - 1) / lda;
+        if (RowsAfterRange < TrailingRowsNeeded) {
+            RowsInPlace -= std::min(RangeCountM, TrailingRowsNeeded - RowsAfterRange);
+        }
+    }
+
     auto pa = PanelA;
-    size_t RowsRemaining = RangeCountM;
+    size_t RowsRemaining = RowsInPlace;
 
     while (RowsRemaining > 0) {
         size_t RowsHandled = MlasSymmQGemmKernel<KernelType>(
@@ -799,6 +820,30 @@ MlasSymmQGemmPackedOperation(
         c += ldc * RowsHandled;
         pa += lda * RowsHandled;
         RowsRemaining -= RowsHandled;
+    }
+
+    RowsRemaining = RangeCountM - RowsInPlace;
+
+    if (RowsRemaining > 0) {
+        MlasThreadedBufAlloc(RowsRemaining * AlignedK);
+        int8_t* PaddedA = reinterpret_cast<int8_t*>(ThreadedBufHolder.get());
+
+        for (size_t m = 0; m < RowsRemaining; m++) {
+            int8_t* dst = PaddedA + m * AlignedK;
+            std::copy_n(pa + m * lda, K, dst);
+            std::fill_n(dst + K, AlignedK - K, int8_t(0));
+        }
+
+        pa = PaddedA;
+
+        while (RowsRemaining > 0) {
+            size_t RowsHandled = MlasSymmQGemmKernel<KernelType>(
+                pa, b, c, PackedCountK, RowsRemaining, RangeCountN, ldc, AlignedK, PackedColumnSumBuffer);
+
+            c += ldc * RowsHandled;
+            pa += AlignedK * RowsHandled;
+            RowsRemaining -= RowsHandled;
+        }
     }
 }
 
