@@ -8172,16 +8172,19 @@ Status LaunchMoEPackedGroupTilesCuda(
   if (max_tiles <= 0) return Status::OK();
   if (gguf_quant::IsTrellisMoEAnyType(params.gate_type)) {
     // The EXL3/CPTC kernels take tiles of any route count; prefill tiles dispatch the 64-route chunked-K path.
+    // Group launches accumulate into a shared fc2_out across resident and cold-expert passes, so it is not scratch.
     if (is_bf16) {
       return LaunchMoEPackedExl3Tiles<__nv_bfloat16>(
           stream, static_cast<const __nv_bfloat16*>(input), gate_bank, up_bank, down_bank, d_sorted_routes, d_tiles,
           d_num_tiles, max_tiles, params, static_cast<__nv_bfloat16*>(d_fc1_out),
-          static_cast<__nv_bfloat16*>(d_fc2_out), nullptr, nullptr, nullptr, use_prefill_tiles, use_prefill_tiles);
+          static_cast<__nv_bfloat16*>(d_fc2_out), nullptr, nullptr, nullptr, use_prefill_tiles, use_prefill_tiles,
+          false, nullptr, 0, /*fc2_out_scratch=*/false);
     }
     return LaunchMoEPackedExl3Tiles<half>(
         stream, static_cast<const half*>(input), gate_bank, up_bank, down_bank, d_sorted_routes, d_tiles,
         d_num_tiles, max_tiles, params, static_cast<half*>(d_fc1_out), static_cast<half*>(d_fc2_out),
-        nullptr, nullptr, nullptr, use_prefill_tiles, use_prefill_tiles);
+        nullptr, nullptr, nullptr, use_prefill_tiles, use_prefill_tiles,
+        false, nullptr, 0, /*fc2_out_scratch=*/false);
   }
   // 32-route prefill tiles exist only for the BF16 tensor-core kernels; SIMT kernels stage 8 routes per tile.
   ORT_RETURN_IF(use_prefill_tiles && !(is_bf16 && params.bf16_tc_supported),

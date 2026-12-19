@@ -2310,12 +2310,15 @@ Status LaunchMoEPackedCptcTiles(
     bool use_prefill_64,
     bool use_prefill_128,
     void* prefill_act_ws,
-    size_t prefill_act_ws_bytes) {
+    size_t prefill_act_ws_bytes,
+    bool fc2_out_scratch) {
   ORT_RETURN_IF_NOT(MoEPackedCptcSupported(params), "MoEPacked: unsupported CPTC expert configuration");
   if (launch_tiles <= 0) return Status::OK();
+  // The FC1 prefill pipe packs activations into fc2_out, so it is disabled when fc2_out holds earlier results.
   const size_t fc2_out_bytes =
-      static_cast<size_t>(params.num_rows) * static_cast<size_t>(params.k) *
-      static_cast<size_t>(params.hidden_size) * sizeof(CudaT);
+      fc2_out_scratch ? static_cast<size_t>(params.num_rows) * static_cast<size_t>(params.k) *
+                            static_cast<size_t>(params.hidden_size) * sizeof(CudaT)
+                      : 0;
   const uint8_t* const* eff_gate_ptrs = gate_ptrs != nullptr ? gate_ptrs : params.var_gate_ptrs;
   const uint8_t* const* eff_up_ptrs = up_ptrs != nullptr ? up_ptrs : params.var_up_ptrs;
   const uint8_t* const* eff_down_ptrs = down_ptrs != nullptr ? down_ptrs : params.var_down_ptrs;
@@ -2340,11 +2343,11 @@ Status LaunchMoEPackedCptcTiles(
 template Status LaunchMoEPackedCptcTiles<half>(
     cudaStream_t, const half*, const uint8_t*, const uint8_t*, const uint8_t*, const int*, const MoEPackedTile*,
     const int*, int, const MoEPackedParams&, half*, half*, const uint8_t* const*, const uint8_t* const*,
-    const uint8_t* const*, bool, bool, bool, void*, size_t);
+    const uint8_t* const*, bool, bool, bool, void*, size_t, bool);
 template Status LaunchMoEPackedCptcTiles<__nv_bfloat16>(
     cudaStream_t, const __nv_bfloat16*, const uint8_t*, const uint8_t*, const uint8_t*, const int*,
     const MoEPackedTile*, const int*, int, const MoEPackedParams&, __nv_bfloat16*, __nv_bfloat16*,
-    const uint8_t* const*, const uint8_t* const*, const uint8_t* const*, bool, bool, bool, void*, size_t);
+    const uint8_t* const*, const uint8_t* const*, const uint8_t* const*, bool, bool, bool, void*, size_t, bool);
 
 }  // namespace cuda
 }  // namespace contrib
