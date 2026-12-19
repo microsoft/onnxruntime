@@ -12,6 +12,7 @@
 #include "lora/adapter_format_utils.h"
 
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <variant>
 #include <vector>
@@ -107,6 +108,12 @@ class LoraAdapter {
     return params_values_.size();
   }
 
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+  const std::shared_ptr<const int>& CacheToken() const noexcept {
+    return cache_token_;
+  }
+#endif  // !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+
   /// <summary>
   /// Gets lora format version
   /// </summary>
@@ -180,6 +187,9 @@ class LoraAdapter {
   AllocatorPtr device_allocator_;
   const adapters::Adapter* adapter_{nullptr};
   std::unordered_map<std::string, Param> params_values_;
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+  std::shared_ptr<const int> cache_token_{std::make_shared<const int>(0)};
+#endif  // !defined(ORT_DISABLE_LORA_INPUT_CACHE)
 };
 
 }  // namespace lora
