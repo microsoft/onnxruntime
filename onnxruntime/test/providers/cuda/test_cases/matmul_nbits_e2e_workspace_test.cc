@@ -1494,8 +1494,9 @@ TEST(MatMulNBitsWorkspace, DequantGemmScratchAgreementAcrossLevels) {
 // SM 12.0 W8A8 INT8 prefill route (ep.cuda.matmul_nbits_w8a8_prefill): its INT8 weight copy plus one chunk of INT8
 // activations and INT32 output must be reserved by Level 1 and Level 2, matching the runtime request.
 TEST(MatMulNBitsWorkspace, W8A8ScratchAgreementAcrossLevels) {
-  if (CudaDeviceComputeCapabilityOrNegative() != 120) {
-    GTEST_SKIP() << "The MatMulNBits W8A8 prefill route is enabled by default only on SM 12.0";
+  const int compute_capability = CudaDeviceComputeCapabilityOrNegative();
+  if (compute_capability != 120 && compute_capability != 89) {
+    GTEST_SKIP() << "The MatMulNBits W8A8 prefill route is enabled by default only on SM 12.0 and SM 8.9";
   }
 
   constexpr int64_t kRows = 512;
