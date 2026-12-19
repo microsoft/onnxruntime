@@ -248,6 +248,10 @@ Json EpDevicesToJson(const std::vector<Ort::ConstEpDevice>& ep_devices) {
   return json;
 }
 
+// Serializes JSON as indented text, replacing invalid UTF-8, which EP-supplied strings and OS error messages may
+// contain, rather than throwing.
+std::string DumpJson(const Json& json) { return json.dump(2, ' ', false, Json::error_handler_t::replace); }
+
 // A plugin EP, on EP devices of a registered plugin library.
 class PluginEpCaseRunner : public EpCaseRunner {
  public:
@@ -313,7 +317,7 @@ int Main(int argc, char** argv) try {
   }
 
   if (arguments.list_ep_devices) {
-    WriteOutput(std::cout, EpDevicesToJson(ep_devices).dump(2), "the EP device list to stdout");
+    WriteOutput(std::cout, DumpJson(EpDevicesToJson(ep_devices)), "the EP device list to stdout");
     ep_devices.clear();
     plugin_registration.Unregister();
     return 0;
@@ -337,7 +341,7 @@ int Main(int argc, char** argv) try {
     json["status"] = passed ? "PASS" : "FAIL";
     json["runtime_version"] = runtime.version;
     json["profile"] = profile.Value().json;
-    const auto text = json.dump(2);
+    const auto text = DumpJson(json);
 
     if (arguments.report) {
       std::ofstream file(*arguments.report, std::ios::binary | std::ios::trunc);

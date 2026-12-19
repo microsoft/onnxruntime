@@ -25,7 +25,7 @@ build.
 - **Cases** (`cases/`): each test case is an ONNX model with one or more datasets of inputs and expected outputs, and a
   comparison policy for each output. Every EP runs the same cases; they're generated from definitions in the ORT
   repository for each ORT version.
-- **Target profile**: your EP-specific configuration, such as the EP to select, its options, and case exclusions with
+- **EP profile**: your EP-specific configuration, such as the EP to select, its options, and case exclusions with
   their reasons.
 - **Runner**: runs the cases with the ORT runtime and plugin library you supply. It's built from `src/`.
 - **Report**: JSON results for each case. The runner's exit code gives the overall result.
@@ -41,7 +41,7 @@ The runner:
 
 You need an ORT runtime that meets the kit's [compatibility](#compatibility) requirements and is compatible with your
 plugin. Match the host architecture and make the plugin's runtime, driver, and library dependencies available.
-Running the cases needs the runner, the ORT runtime, your plugin library, the cases, and a target profile.
+Running the cases needs the runner, the ORT runtime, your plugin library, the cases, and an EP profile.
 
 ### Build or obtain the runner
 
@@ -57,7 +57,7 @@ model, tensor, and manifest files together.
 
 ### Configure your plugin
 
-A target profile such as `profile.json` identifies the EP your library exposes and how to configure it:
+An EP profile such as `profile.json` identifies the EP your library exposes and how to configure it:
 
 ```json
 {
@@ -73,7 +73,7 @@ A profile contains nothing specific to a platform or machine, so one profile can
 itself is given to the runner with `--ep-library`. `registration_name` is a name of your choice under which the runner
 registers the library with ORT; `ep_name` must match the name of the EP that your library exposes. `options` contains
 provider-specific string keys and values. A missing library or EP fails the run rather than substituting CPU. See the
-[profile contract](docs/TEST_CONTRACTS.md#target-profiles) for all fields.
+[profile contract](docs/TEST_CONTRACTS.md#ep-profiles) for all fields.
 
 ### Run the cases
 
@@ -138,7 +138,7 @@ internally. See [execution and comparison](docs/TEST_CONTRACTS.md#execution-and-
 ## Results and automation
 
 The runner writes a JSON report to the `--report` file, or to stdout if `--report` is omitted; diagnostics and a
-one-line summary go to stderr. The report records the runtime version, target profile, and per-case results. Failed
+one-line summary go to stderr. The report records the runtime version, EP profile, and per-case results. Failed
 cases identify whether the problem occurred during session creation, assignment checking, or execution and output
 comparison; an assignment failure names every node that was not on your EP.
 

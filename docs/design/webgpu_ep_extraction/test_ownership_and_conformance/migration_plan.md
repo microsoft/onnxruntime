@@ -67,7 +67,7 @@ Host column, `onnxruntime_provider_test` means the `onnxruntime_provider_test` c
 | EP | Lanes executing tests today | Host | Remaining lane work |
 | --- | --- | --- | --- |
 | CPU | Windows, Linux, macOS, Android emulator, iOS simulator, Wasm | `onnxruntime_provider_test` | No-exception lanes (R4) |
-| CUDA | Windows; Linux (build/test split); no-cuDNN variants; Windows and Linux CUDA plugin lanes | `onnxruntime_provider_test` for built-in lanes; runner for plugin lanes. The CUDA plugin shares the built-in CUDA EP's kernels, which the built-in lanes test | A runner step with a CUDA plugin profile in the plugin lanes |
+| CUDA | Windows; Linux (build/test split); no-cuDNN variants; Windows and Linux CUDA plugin lanes | `onnxruntime_provider_test` for built-in lanes; runner for plugin lanes. The CUDA plugin shares the built-in CUDA EP's kernels, which the built-in lanes test | A runner step with a CUDA plugin EP profile in the plugin lanes |
 | TensorRT | Windows; Linux (build/test split) | `onnxruntime_provider_test` | None |
 | OpenVINO | Windows and Linux, CPU device | `onnxruntime_provider_test` | None |
 | DirectML | Windows GPU | `onnxruntime_provider_test` | None |
@@ -93,11 +93,11 @@ R0 comes first. R1 precedes R2 and R3. R4 and R5 may proceed in parallel.
   since every variant that runs `onnxruntime_provider_test` runs the cases. No-exception CPU lanes join once they run
   unit tests (R4). Dropping a variant needs explicit approval. Minimal builds are out of scope: they disable many
   operator tests.
-- EP-specific tolerances go in provider profiles, as per-case overrides with a reason, reported and reviewed like
+- EP-specific tolerances go in EP profiles, as per-case overrides with a reason, reported and reviewed like
   skips. Provider-wide tolerance inflation is not allowed. The format is defined when the first migration needs it;
   until then, tests whose tolerance varies by EP stay in C++.
 - Each skip has a reason and is reviewed in the pull request that adds it. The `onnxruntime_provider_test`
-  conformance host fails on a built-in profile skip that names no case.
+  conformance host fails on a built-in EP profile skip that names no case.
 
 **Exit:** inventory and decisions are recorded here and reviewed by the affected EP owners.
 
@@ -136,7 +136,7 @@ Done:
 - `onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES` controls generation. It fails configuration if Python lacks
   onnx or numpy, and generates the cases at build time into the test binary's `testdata/ep_op_conformance/cases`.
 - With the option off, the host reports one skipped test. With it on, missing cases fail.
-- Built-in profiles live under `onnxruntime/test/ep_op_conformance/profiles`. The build copies them next to the
+- Built-in EP profiles live under `onnxruntime/test/ep_op_conformance/profiles`. The build copies them next to the
   generated cases, replacing any earlier copy.
 - On Windows x64 Release CPU, the host and the runner both pass all cases.
 
@@ -146,7 +146,7 @@ Done:
 plugin lane runs them through the runner. The CUDA plugin lanes' runner step, the Azure packaging builds listed
 below, and the Linux WebGPU decision remain.
 
-Built-in lanes need only the generated cases and built-in profiles, since they already run
+Built-in lanes need only the generated cases and built-in EP profiles, since they already run
 `onnxruntime_provider_test`.
 
 `onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES` is on by default for builds with unit tests, because deleting a
@@ -154,9 +154,9 @@ migrated C++ test requires its cases in every lane that ran it. As a result:
 
 - Every lane that builds the unit tests installs onnx and numpy, listed in
   `onnxruntime/test/ep_op_conformance/tools/requirements.txt`, before configuring.
-- Lanes that build and test in separate jobs carry `testdata/ep_op_conformance` (the cases and built-in profiles) to
+- Lanes that build and test in separate jobs carry `testdata/ep_op_conformance` (the cases and built-in EP profiles) to
   the test job.
-- An EP that fails a case gets a skip, with its reason, in its built-in profile, rather than turning generation off.
+- An EP that fails a case gets a skip, with its reason, in its built-in EP profile, rather than turning generation off.
 
 Builds that don't run the unit tests have two options:
 
@@ -167,11 +167,12 @@ Builds that don't run the unit tests have two options:
 
 Some Azure packaging builds still build the unit tests without onnx installed, and need one of these changes (or the
 packages) once they run with this default: the Linux C API packaging (including `c-api-linux-cpu.yml`), Node.js
-packaging (including `nodejs-win-packaging-stage.yml`), the npm Wasm build (`linux-wasm-ci.yml`), and CUDA plugin
+packaging (including `nodejs-win-packaging-stage.yml`), the npm Wasm build (`linux-wasm-ci.yml`), the Linux Python
+packaging (`build_linux_python_package.sh`, whose free-threaded Python builds can't install onnx), and CUDA plugin
 packaging.
 
-Plugin lanes add a runner step with a plugin profile. They also build the shared ORT runtime that the runner loads, and
-set `onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER=ON`. The Windows WebGPU plugin lane
+Plugin lanes add a runner step with a plugin EP profile. They also build the shared ORT runtime that the runner loads,
+and set `onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER=ON`. The Windows WebGPU plugin lane
 ([windows_webgpu.yml](../../../../.github/workflows/windows_webgpu.yml)) is the first, with the profile
 [`plugin-ep-webgpu/test/ep_op_conformance_profile.json`](../../../../plugin-ep-webgpu/test/ep_op_conformance_profile.json).
 Its options match those ORT's WebGPU op tests use, for parity with the migrated tests, so the WebGPU EP's default

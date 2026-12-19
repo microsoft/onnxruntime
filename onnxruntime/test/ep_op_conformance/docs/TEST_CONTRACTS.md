@@ -1,7 +1,7 @@
 # EP Operator Test Contracts
 
-This document defines the formats and execution rules of EP operator conformance runs: case artifacts, target
-profiles, execution and comparison, and results. Unknown fields are rejected by each reader. Case manifests, target
+This document defines the formats and execution rules of EP operator conformance runs: case artifacts, EP
+profiles, execution and comparison, and results. Unknown fields are rejected by each reader. Case manifests, EP
 profiles, and reports use `schema_version: 1`, and unknown versions are rejected.
 
 ## Case IDs
@@ -96,32 +96,72 @@ host and exactly four bytes per element. External data, segments, and other tens
 TensorProto artifacts can represent NaNs and infinities, even though JSON definitions accept only finite float32
 values.
 
-## Target Profiles
+## EP Profiles
 
-Profiles select the provider without changing case artifacts. Common fields are:
+EP profiles select the EP under test without changing case artifacts. There are two kinds: plugin EP profiles, read by
+the standalone runner, and built-in EP profiles, read by the `onnxruntime_provider_test` conformance host, a GoogleTest
+suite in ORT's own test build. Common fields are:
 
 | Field | Contract |
 | --- | --- |
 | `schema_version` | Required integer `1` |
-| `kind` | Required `plugin`, or `builtin` for a built-in EP profile |
+| `kind` | Required `plugin` for a plugin EP or `builtin` for a built-in EP |
 | `ep_name` | Required nonempty canonical provider name, used for selection and assignment checks |
-| `options` | Optional map of string keys to string values; provider-specific |
 | `skips` | Optional array of [skip entries](#skips) |
 
-The standalone runner tests plugin EPs only. Built-in EPs are tested inside ORT's own test build, through the
-`onnxruntime_provider_test` conformance host, a GoogleTest suite that reads [built-in profiles](#built-in-profiles).
+### Plugin EP profiles
 
-Plugin profiles require these additional fields; built-in profiles cannot contain them:
+The standalone runner tests plugin EPs only. Plugin EP profiles also have these fields:
 
 | Field | Contract |
 | --- | --- |
-| `registration_name` | Library registration name passed to ORT; distinct from the provider's reported name |
+| `registration_name` | Required library registration name passed to ORT; distinct from the provider's reported name |
+| `options` | Optional map of string keys to string values; provider-specific |
 
 Profiles contain nothing specific to a platform or machine; the plugin library's location is given to the runner
-with `--ep-library`. The runner registers the library and passes the EP the newly exposed EP devices (`OrtEpDevice`)
-whose EP name matches `ep_name`: all of them, or those that [`--ep-device-indices`](#cli-and-results) selects. An
-unavailable library or provider, or no such EP device, fails the run; the runner does not substitute a preexisting
-provider or turn the selection into skips.
+with `--ep-library`. The runner registers the library and passes the EP only EP devices (`OrtEpDevice`) that the
+library adds for `ep_name`: all of them, or those that [`--ep-device-indices`](#cli-and-results) selects. If the
+library can't be registered, or it adds no EP devices for `ep_name`, the run fails with a setup error rather than
+skipping the cases.
+
+A case entry in `skips` that selects no selected case, such as one for a case outside a selected subset or for a
+renamed or removed case, has no effect and is listed in the report's `unmatched_skips`. It isn't an error, since plugin
+EP profiles are maintained separately from the cases. Operator entries are never listed, since they describe the EP
+rather than particular cases. A run in which every selected case is skipped executes nothing and is unsuccessful.
+
+```json
+{
+  "schema_version": 1,
+  "kind": "plugin",
+  "ep_name": "ExampleExecutionProvider",
+  "registration_name": "example_ep",
+  "options": {"example_option": "1"},
+  "skips": [
+    {"case": "ai.onnx.Softmax.opset7.axis2_3d", "reason": "Example EP supports Softmax only on 2D inputs"},
+    {"domain": "ai.onnx", "operator": "Transpose", "reason": "Example EP has no Transpose kernel"}
+  ]
+}
+```
+
+### Built-in EP profiles
+
+The `onnxruntime_provider_test` conformance host reads exclusions for a built-in EP from
+`onnxruntime/test/ep_op_conformance/profiles/<EP label>.json` in the ORT repository, which the build copies, together
+with the generated cases, to the test data next to the test binary. A missing file means no exclusions. A built-in EP
+profile contains only the common fields; the host creates built-in EPs with their default options. A case entry in
+`skips` that selects no case is an error: built-in EP profiles change together with the cases, and the host always runs
+every generated case. A built-in EP profile may skip every case; the host then reports each of them as a skipped test.
+
+```json
+{
+  "schema_version": 1,
+  "kind": "builtin",
+  "ep_name": "XnnpackExecutionProvider",
+  "skips": [
+    {"domain": "ai.onnx", "operator": "Transpose", "reason": "XNNPACK EP has no Transpose kernel"}
+  ]
+}
+```
 
 ### Skips
 
@@ -141,33 +181,9 @@ case of the operator, for example an operator the EP does not implement, and cas
 takes precedence over an operator entry for the same case. Two entries for the same case, or for the same operator,
 are an error.
 
-All cases are loaded and validated before exclusions are applied. A case entry that selects no selected case, such as
-one for a case outside a selected subset or a stale or mistyped case ID, has no effect and is listed in the report's
-`unmatched_skips`; the case a mistyped entry was meant for still runs, so it cannot hide a result. An operator entry
-describes the EP rather than particular cases, so it may select no case and is never listed. A skipped case has no
-session or execution, but its artifact validation is not bypassed. A run in which every selected case is skipped
-executes nothing and is unsuccessful.
-
-### Built-in profiles
-
-The `onnxruntime_provider_test` conformance host reads exclusions for a built-in EP from
-`onnxruntime/test/ep_op_conformance/profiles/<EP label>.json` in the ORT repository, which the build copies, together
-with the generated cases, to the test data next to the test binary. A missing file means no exclusions. A built-in
-profile contains only `schema_version` (`1`), `kind` (`builtin`), `ep_name` (the EP's canonical name), and `skips`,
-under the same skip rules, except that a case entry selecting no case is an error: built-in profiles change together
-with the cases, and the host always runs every generated case. A built-in profile may skip every case; the host
-then reports each of them as a skipped test.
-
-```json
-{
-  "schema_version": 1,
-  "kind": "builtin",
-  "ep_name": "XnnpackExecutionProvider",
-  "skips": [
-    {"domain": "ai.onnx", "operator": "Transpose", "reason": "XNNPACK EP has no Transpose kernel"}
-  ]
-}
-```
+All cases are loaded and validated before exclusions are applied. A skipped case has no session or execution, but its
+artifact validation is not bypassed. How skips that select no case are handled depends on the kind of profile; see
+[plugin EP profiles](#plugin-ep-profiles) and [built-in EP profiles](#built-in-ep-profiles).
 
 ## Execution and Comparison
 

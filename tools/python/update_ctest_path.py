@@ -15,6 +15,9 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import NoReturn
 
+# Printed after errors that can happen once some files were already updated.
+_RESTORE_HINT = "Some CTestTestfile.cmake files may already be updated; restore the build tree before running again."
+
 
 def replace_ctest_paths(text: str, replacements: Mapping[str, str]) -> str:
     """Replace CMake paths, including escaped backslashes, without cascading substitutions."""
@@ -83,8 +86,7 @@ def update_ctest_paths(file_path: Path, new_repo_dir: Path, new_build_dir: Path)
     replacements = {old_src_dir: new_src_posix, old_build_dir: new_build_posix}
 
     # Tests added in subdirectories (e.g., by add_subdirectory()) are listed in those subdirectories' files, which also
-    # contain the old paths. A run that fails partway leaves some files updated. Restore the build tree before running
-    # again: updated files would be rewritten again if a new path contains an old one.
+    # contain the old paths.
     for subdirectory_file_path in _find_subdirectory_files(file_path):
         _replace_paths(subdirectory_file_path, replacements)
     _replace_paths(file_path, replacements)
@@ -109,6 +111,7 @@ def _replace_paths(file_path: Path, replacements: Mapping[str, str]) -> None:
             outfile.write(replace_ctest_paths(infile.read(), replacements))
     except OSError as e:
         print(f"Error during file processing: {e}", file=sys.stderr)
+        print(_RESTORE_HINT, file=sys.stderr)
         sys.exit(1)
 
     # --- Step 4: Atomically replace the original file with the temp file ---
@@ -116,6 +119,7 @@ def _replace_paths(file_path: Path, replacements: Mapping[str, str]) -> None:
         os.replace(temp_file_path, file_path)
     except OSError as e:
         print(f"Error replacing file: {e}", file=sys.stderr)
+        print(_RESTORE_HINT, file=sys.stderr)
         # Clean up the temp file if replacement fails
         if temp_file_path.exists():
             os.remove(temp_file_path)
@@ -133,6 +137,8 @@ def main():
 
     parser = argparse.ArgumentParser(
         description="Update hardcoded paths in a CTestTestfile.cmake file for relocatable test execution.",
+        epilog="Run this script once on a build tree copied from the original build. Running it again can rewrite paths\n"
+        "that were already updated, so restore the build tree before rerunning, for example after a failed run.",
         formatter_class=argparse.RawTextHelpFormatter,
     )
     parser.add_argument("ctest_file", type=Path, help="Path to the CTestTestfile.cmake file to be updated.")
@@ -150,6 +156,7 @@ def main():
         update_ctest_paths(args.ctest_file, Path(REPO_DIR), args.new_build_dir)
     except Exception as e:
         print(f"An unexpected error occurred: {e}", file=sys.stderr)
+        print(_RESTORE_HINT, file=sys.stderr)
         sys.exit(1)
 
 

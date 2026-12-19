@@ -75,28 +75,31 @@ Result<Skips> ParseSkips(const Json& value) {
 }  // namespace
 
 Result<Profile> ParseProfile(const Json& json) {
-  const std::set<std::string> common{"schema_version", "kind", "ep_name", "options", "skips"};
-  std::set<std::string> all = common;
-  all.insert("registration_name");
-  EP_OP_CONFORMANCE_RETURN_IF_ERROR(CheckFields(json, all));
+  // The kind is explicit in the file so that a stray or missing plugin field is an error rather than a silent change
+  // of kind; in Profile, the presence of plugin represents it.
+  const auto* kind = Field(json, "kind");
+  const bool is_plugin = kind && *kind == "plugin";
+  if (!is_plugin && !(kind && *kind == "builtin")) {
+    return Status::Error("Unknown EP profile kind");
+  }
+
+  // The conformance host creates built-in EPs with default options and can't apply profile options yet, so built-in
+  // EP profiles can't have them.
+  const std::set<std::string> builtin_fields{"schema_version", "kind", "ep_name", "skips"};
+  const std::set<std::string> plugin_fields{"schema_version", "kind", "ep_name",
+                                            "skips", "options", "registration_name"};
+  EP_OP_CONFORMANCE_RETURN_IF_ERROR(CheckFields(json, is_plugin ? plugin_fields : builtin_fields));
 
   const auto* version = Field(json, "schema_version");
   const auto* ep_name = Field(json, "ep_name");
   if (!version || !version->is_number_integer() || *version != 1 || !ep_name || !ep_name->is_string() ||
       ep_name->get_ref<const std::string&>().empty() || HasNul(ep_name->get_ref<const std::string&>())) {
-    return Status::Error("Invalid target profile");
+    return Status::Error("Invalid EP profile");
   }
 
   Profile profile;
   profile.json = json;
   profile.ep_name = ep_name->get<std::string>();
-  if (const auto* options = Field(json, "options")) {
-    auto parsed = StringMap(*options, "Profile options");
-    if (!parsed.IsOK()) {
-      return parsed.GetStatus();
-    }
-    profile.options = std::move(parsed.Value());
-  }
   if (const auto* skips = Field(json, "skips")) {
     auto parsed = ParseSkips(*skips);
     if (!parsed.IsOK()) {
@@ -105,22 +108,22 @@ Result<Profile> ParseProfile(const Json& json) {
     profile.skips = std::move(parsed.Value());
   }
 
-  // The kind is explicit in the file so that a stray or missing plugin field is an error rather than a silent change
-  // of kind; in Profile, the presence of plugin represents it.
-  const auto* kind = Field(json, "kind");
-  if (kind && *kind == "builtin") {
-    EP_OP_CONFORMANCE_RETURN_IF_ERROR(CheckFields(json, common));
+  if (!is_plugin) {
     return profile;
-  }
-  if (!kind || *kind != "plugin") {
-    return Status::Error("Unknown target kind");
   }
 
   const auto* registration_name = Field(json, "registration_name");
   if (!registration_name || !registration_name->is_string() ||
       registration_name->get_ref<const std::string&>().empty() ||
       HasNul(registration_name->get_ref<const std::string&>())) {
-    return Status::Error("Plugin profiles require a registration_name");
+    return Status::Error("Plugin EP profiles require a registration_name");
+  }
+  if (const auto* options = Field(json, "options")) {
+    auto parsed = StringMap(*options, "Profile options");
+    if (!parsed.IsOK()) {
+      return parsed.GetStatus();
+    }
+    profile.options = std::move(parsed.Value());
   }
   PluginEp plugin;
   plugin.registration_name = registration_name->get<std::string>();

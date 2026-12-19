@@ -43,6 +43,9 @@ TEST(ProfileTest, BuiltinProfile) {
   auto with_registration = json;
   with_registration["registration_name"] = "Example";
   EXPECT_FALSE(ParseProfile(with_registration).IsOK());
+  auto with_options = json;
+  with_options["options"] = Json::object();
+  EXPECT_EQ(ParseProfile(with_options).GetStatus().Message(), "Unsupported field: options");
   auto plugin_without_registration = PluginProfile();
   plugin_without_registration.erase("registration_name");
   EXPECT_FALSE(ParseProfile(plugin_without_registration).IsOK());

@@ -44,7 +44,7 @@ constexpr bool kCasesGenerated = false;
 #endif
 
 // Relative to the working directory, like other test data. The build generates the cases there and copies the
-// built-in profiles from onnxruntime/test/ep_op_conformance/profiles.
+// built-in EP profiles from onnxruntime/test/ep_op_conformance/profiles.
 fs::path CasesDirectory() { return fs::path("testdata") / "ep_op_conformance" / "cases"; }
 fs::path ProfilesDirectory() { return fs::path("testdata") / "ep_op_conformance" / "profiles"; }
 
@@ -195,6 +195,8 @@ class BuiltinEpCaseRunner : public conformance::EpCaseRunner {
 
     SessionOptions options;
     options.session_logid = test_case.Id();
+    // As OpTester does, use the test environment's thread pools.
+    options.use_per_session_threads = false;
     if (settings.disable_graph_optimizations) {
       options.graph_optimization_level = TransformerLevel::Default;
     }
@@ -230,7 +232,7 @@ class BuiltinEpCaseRunner : public conformance::EpCaseRunner {
 
 fs::path ProfilePath(const BuiltinEp& ep) { return ProfilesDirectory() / (ep.label + ".json"); }
 
-// Reads the EP's skips from its built-in profile, if it has one.
+// Reads the EP's skips from its built-in EP profile, if it has one.
 conformance::Result<conformance::Skips> LoadSkips(const BuiltinEp& ep) {
   const auto path = ProfilePath(ep);
   std::error_code error;
@@ -288,7 +290,8 @@ Corpus LoadCorpus() {
       return result;
     }
     auto runner = std::make_unique<BuiltinEpCaseRunner>(ep, std::move(skips.Value()));
-    // Built-in profiles change with the cases they skip, so a skip that names no case is a stale or mistyped entry.
+    // Built-in EP profiles change with the cases they skip, so a case skip that names no case is a stale or
+    // mistyped entry.
     if (const auto unmatched = runner->UnmatchedSkips(result.cases); !unmatched.empty()) {
       std::string ids;
       for (const auto& id : unmatched) {
@@ -384,7 +387,8 @@ TEST_P(EpOpConformanceTest, Run) {
     GTEST_SKIP() << result.reason;
   }
   if (result.outcome == conformance::Outcome::kFail) {
-    FAIL() << conformance::ToJson(result).dump(2);
+    // Replace invalid UTF-8, which EP error messages may contain, rather than throwing.
+    FAIL() << conformance::ToJson(result).dump(2, ' ', false, conformance::Json::error_handler_t::replace);
   }
 }
 

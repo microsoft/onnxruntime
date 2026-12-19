@@ -23,8 +23,8 @@ definitions/*.json --create_cases_from_json.py--> cases --+--> onnxruntime_provi
   is one set of inputs and expected outputs for one run of the model.
 - **Required nodes:** the nodes of a case's model that must be assigned to the EP under test. **Assignment** is ORT's
   choice of EP for each node.
-- **Target profile:** JSON that selects the EP under test and its options, and lists cases to skip with reasons. The
-  runner takes a plugin profile; the `onnxruntime_provider_test` conformance host reads built-in profiles.
+- **EP profile:** JSON that selects the EP under test and its options, and lists cases to skip with reasons. The
+  runner takes a plugin EP profile; the `onnxruntime_provider_test` conformance host reads built-in EP profiles.
 - **Conformance host:** a program that runs the cases through the EP op conformance library. There are two:
   - The **`onnxruntime_provider_test` conformance host**, the GoogleTest suite `EpOpConformanceTest` in
     `onnxruntime_provider_test`, runs the cases on built-in EPs.
@@ -34,7 +34,7 @@ definitions/*.json --create_cases_from_json.py--> cases --+--> onnxruntime_provi
 ## References
 
 - [Case definition format](docs/DEFINITION_FORMAT.md): the JSON format in which cases are authored.
-- [Test contracts](docs/TEST_CONTRACTS.md): case formats, target profiles, execution rules, comparisons, and reports.
+- [Test contracts](docs/TEST_CONTRACTS.md): case formats, EP profiles, execution rules, comparisons, and reports.
 - [Building the runner](docs/BUILDING.md): build requirements, ORT headers, and dependency options.
 - [Migrating C++ tests](docs/MIGRATING_TESTS.md): exporting existing C++ tests, the migration procedure, and review.
 
@@ -62,7 +62,7 @@ already exists, so remove earlier output first.
 ## Authoring operator tests
 
 Keep models, inputs, authored expected outputs, and comparisons provider-neutral. Put EP-specific options and
-exclusions in target profiles, each with its reason, so that every provider runs the same cases.
+exclusions in EP profiles, each with its reason, so that every provider runs the same cases.
 
 Author cases as JSON definitions in `definitions/`, one file per operator, for example `definitions/ai.onnx.Mul.json`.
 It contains one case, an elementwise multiplication of two 3x3 tensors migrated from `MathOpTest.Mul_float`:
@@ -111,6 +111,9 @@ python tools/ci_build/build.py --config Release --build_dir build --build --para
 ./onnxruntime_provider_test '--gtest_filter=EpOpConformanceTest.*ai_onnx_Mul_opset7_float32_3x3'
 ```
 
+To move an existing generic C++ `OpTester` test to a case definition, export it and delete the C++ test in the same
+pull request; see [migrating C++ tests](docs/MIGRATING_TESTS.md).
+
 ## Building with ORT
 
 Configure and build ORT with the runner and the generated cases:
@@ -131,12 +134,6 @@ Building the runner also builds the shared runtime. The runner uses ORT's depend
 public headers. It requires a full (not minimal) shared-library build with C++ exceptions enabled, and is not supported
 when cross-compiling or for Android, iOS, or WebAssembly. To build the runner on its own, see
 [building the runner](docs/BUILDING.md).
-
-## Migrating C++ tests
-
-Migrating a generic C++ `OpTester` test moves it to a case definition and deletes the C++ test in the same pull
-request. [Migrating C++ tests](docs/MIGRATING_TESTS.md) describes how to export a test, the migration procedure, how
-to check EP coverage, and what a reviewer checks.
 
 ## Built-in EP integration
 
@@ -161,9 +158,9 @@ There is one test per [supported built-in EP](../providers/ep_op_conformance_tes
 generated cases reports a single skipped test; a build that generated them fails if they are missing at run time. An EP
 whose factory returns no provider in the current environment is skipped.
 
-Exclusions for built-in EPs live in [built-in profiles](docs/TEST_CONTRACTS.md#built-in-profiles) in
+Exclusions for built-in EPs live in [built-in EP profiles](docs/TEST_CONTRACTS.md#built-in-ep-profiles) in
 [`profiles/`](profiles/README.md). Plugin EPs are tested with the standalone runner and
-[plugin profiles](KIT_README.md#configure-your-plugin).
+[plugin EP profiles](KIT_README.md#configure-your-plugin).
 
 The runner and the `onnxruntime_provider_test` conformance host share the EP op conformance library under
 `src/library/`, in namespace `ort_ep_op_conformance`. Its public headers are in
@@ -261,7 +258,7 @@ so run the integration tests explicitly.
   `onnxruntime_provider_test` conformance host, since builds with unit tests generate them by default. Lanes install
   the packages in `tools/requirements.txt` before configuring, and lanes that build and test in separate jobs carry
   `testdata/ep_op_conformance` to the test job with the rest of the test data.
-- **Plugin EP lanes** also build the runner and the shared runtime, run the cases on the plugin with its target
+- **Plugin EP lanes** also build the runner and the shared runtime, run the cases on the plugin with its EP
   profile, and keep the report as an artifact. The Windows WebGPU plugin lane does this with
   [its profile](../../../plugin-ep-webgpu/test/ep_op_conformance_profile.json).
 - **The infrastructure** is tested by the
