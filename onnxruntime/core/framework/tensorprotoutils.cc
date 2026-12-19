@@ -413,11 +413,13 @@ static bool HasStrictPathComponentPrefix(const std::filesystem::path& prefix, co
   return prefix_end == prefix.end() && path_it != path.end() && !path_it->empty();
 }
 
+#if !defined(ORT_MINIMAL_BUILD)
 static bool IsRegularFile(const std::filesystem::path& path) {
   std::error_code ec;
   const bool is_reg = std::filesystem::is_regular_file(path, ec);
   return !ec && is_reg;
 }
+#endif
 
 // Verifies that `external_data_path` stays inside `model_dir_canonical` before resolving the leaf file symlink:
 //   1. It is a non-empty relative path whose leaf name is a valid entry name (not empty, ".", or "..").
@@ -581,6 +583,7 @@ static Status IsHuggingFaceSnapshotFileBoundToRepoBlob(const std::filesystem::pa
   return Status::OK();
 }
 
+#if !defined(ORT_MINIMAL_BUILD)
 // Validates Hugging Face Hub shared/repo-local blob store access for both pre-open and opened-file validation:
 //   1. `model_dir_canonical` is inside a cache repo snapshot and both resolved targets are in that cache's blob stores.
 //   2. `external_data_path` stays strictly inside `model_dir_canonical` before resolving the leaf symlink.
@@ -619,6 +622,7 @@ static Status IsAllowedHuggingFaceCacheExternalData(const std::filesystem::path&
                IsRegularFile(target_data_canonical);
   return Status::OK();
 }
+#endif  // !defined(ORT_MINIMAL_BUILD)
 
 /// Validates that `external_data_path` is a relative path contained within `model_dir` after symlink resolution,
 /// and that the resolved file exists. This is the core security check for EP context cache paths.
