@@ -684,6 +684,11 @@ static const char* const kOrtSessionOptionsCudaPagedAttentionEnableXqa = "ep.cud
 static const char* const kOrtSessionOptionsCudaPagedAttentionEnableXqaNativeKv =
     "ep.cuda.paged_attention_enable_xqa_native_kv";
 
+/// Maximum query (not KV) sequence length for CUDA GroupQueryAttention to use cuDNN SDPA.
+/// Default "0" means no limit; "1" restricts cuDNN to single-token queries. Applies to both automatic and explicit
+/// cuDNN selection. Above the limit another eligible backend must be available. Must be an integer in [0, INT_MAX].
+static const char* const kOrtSessionOptionsCudaGqaCudnnMaxQueryLength = "ep.cuda.gqa_cudnn_max_query_length";
+
 /// <summary>
 /// This is a setting that contains string annotations or annotation prefixes to be matched
 /// against individual nodes metadata entry 'layer_ann' to guide layer assignment during partitioning.
