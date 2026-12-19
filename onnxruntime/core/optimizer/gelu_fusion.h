@@ -32,6 +32,11 @@ class GeluFusion : public GraphTransformer {
   }
 
  public:
+  gsl::span<const std::string_view> GetRequiredOpTypes() const override {
+    static constexpr std::array<std::string_view, 1> kOps = {"Erf"};
+    return kOps;
+  }
+
   GeluFusion(const InlinedHashSet<std::string_view>& compatible_execution_providers = {},
              TransformerLevel level = TransformerLevel::Level1, bool allow_contrib_op_in_level_1 = false) noexcept
       : GraphTransformer(GetGeluFusionName(level), compatible_execution_providers),
