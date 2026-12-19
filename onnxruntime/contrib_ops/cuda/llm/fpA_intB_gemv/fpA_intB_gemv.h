@@ -226,8 +226,9 @@ struct Params {
   bool paired_k = false;
   bool wave_aware = false;
   bool debug = false;
-  // Allows the tensor-core INT8 kernel for BF16 activations with symmetric group-wise INT8 weights, M = 1..8, on
-  // SM 9.0 (device_sm and device_sm_count must be reported). Other launches ignore it.
+  // Allows the tensor-core kernels for BF16 activations with symmetric group-wise weights: INT8 at M = 1..8 on SM 8.9+
+  // and group-32 INT4 at M = 2..16 on SM 9.x (device_sm and device_sm_count must be reported). Other launches ignore
+  // it.
   bool tensor_core = false;
   int decode_variant = 0;
   // Device that runs the launch, reported by the caller (0 = unknown, which selects the device-independent
@@ -264,6 +265,9 @@ bool is_supported(int device_arch, int kernel_arch, KernelType kernel_type);
 // FP16/BF16 × symmetric INT4 with group size 32 and SM80-interleaved weights.
 bool LaunchFp16Int4ShortGemm(const Params& params, cudaStream_t stream, int max_m = 16);
 bool LaunchBf16Int4ShortGemm(const Params& params, cudaStream_t stream, int max_m = 16);
+// BF16 x symmetric INT4, group size 32, SM80-interleaved weights, 1..16 rows: tensor-core GEMV with deep load
+// pipelining (see dispatcher_bf16_int4.cu). Returns false without launching for unsupported launches.
+bool LaunchBf16Int4TcGemv(const Params& params, cudaStream_t stream);
 bool LaunchBf16Int8ShortGemm(const Params& params, cudaStream_t stream);
 
 // Dequantizes symmetric INT8 weights in the SM80-interleaved layout that kernel_launcher reads for packing arch 80
