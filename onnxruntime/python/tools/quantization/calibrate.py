@@ -9,6 +9,7 @@ import contextlib
 import copy
 import itertools
 import json
+import logging
 import os
 import tempfile
 import uuid
@@ -777,6 +778,22 @@ class EntropyCalibrater(HistogramCalibrater):
         :param num_bins: number of bins to create a new histogram for collecting tensor values.
         :param num_quantized_bins: number of quantized bins. Default 128.
         """
+        if num_bins // 2 < num_quantized_bins // 2:
+            logging.warning(
+                "Entropy calibration will fail with num_bins (%s) and num_quantized_bins (%s): the entropy "
+                "threshold search has no candidates when num_bins // 2 is less than num_quantized_bins // 2. "
+                "Consider using a larger num_bins (e.g. 2048).",
+                num_bins,
+                num_quantized_bins,
+            )
+        elif num_bins // 2 == num_quantized_bins // 2:
+            logging.warning(
+                "Entropy calibration with num_bins (%s) and num_quantized_bins (%s) leaves the entropy "
+                "threshold search a single candidate, so it degenerates and returns the MinMax range. "
+                "Consider using a larger num_bins (e.g. 2048).",
+                num_bins,
+                num_quantized_bins,
+            )
         super().__init__(
             model_path,
             op_types_to_calibrate,
