@@ -73,8 +73,9 @@ GQAWorkspaceStatus AppendAllocation(
   return CheckedGQAWorkspaceAdd(offset, bytes, cursor);
 }
 
+template <size_t N>
 GQAWorkspaceStatus ValidateAllocationRanges(
-    const std::array<std::array<size_t, 2>, 3>& ranges,
+    const std::array<std::array<size_t, 2>, N>& ranges,
     size_t total,
     const char* message) noexcept {
   size_t previous_end = 0;
@@ -145,6 +146,18 @@ GQAMemoryEfficientWorkspaceResult GetGQAMemoryEfficientWorkspaceRecipe(
     if (!result.status.IsOK()) return result;
   }
 
+  if (problem.aligned_bias_rows < 0) {
+    result.status = Invalid("MEA aligned bias row count must not be negative.");
+    return result;
+  }
+  result.status = MultiplyMany(
+      problem.qkv_element_size,
+      static_cast<size_t>(problem.aligned_bias_rows),
+      static_cast<size_t>(GetGQAAlignedBiasRowStride(effective_kv_cache_capacity)),
+      1,
+      recipe.aligned_bias_bytes);
+  if (!result.status.IsOK()) return result;
+
   size_t cursor = 0;
   result.status = AppendAllocation(
       recipe.expanded_key_bytes, cursor, recipe.expanded_key_offset_bytes);
@@ -154,6 +167,9 @@ GQAMemoryEfficientWorkspaceResult GetGQAMemoryEfficientWorkspaceRecipe(
   if (!result.status.IsOK()) return result;
   result.status = AppendAllocation(
       recipe.output_accumulator_bytes, cursor, recipe.output_accumulator_offset_bytes);
+  if (!result.status.IsOK()) return result;
+  result.status = AppendAllocation(
+      recipe.aligned_bias_bytes, cursor, recipe.aligned_bias_offset_bytes);
   if (!result.status.IsOK()) return result;
   recipe.total_backend_bytes = cursor;
 
@@ -273,10 +289,11 @@ GQAWorkspaceStatus ValidateGQAMemoryEfficientWorkspaceRecipe(
   if (recipe.expanded_key_bytes != recipe.expanded_value_bytes) {
     return Invalid("MEA expanded K and V allocation sizes differ.");
   }
-  return ValidateAllocationRanges(
+  return ValidateAllocationRanges<4>(
       {{{recipe.expanded_key_offset_bytes, recipe.expanded_key_bytes},
         {recipe.expanded_value_offset_bytes, recipe.expanded_value_bytes},
-        {recipe.output_accumulator_offset_bytes, recipe.output_accumulator_bytes}}},
+        {recipe.output_accumulator_offset_bytes, recipe.output_accumulator_bytes},
+        {recipe.aligned_bias_offset_bytes, recipe.aligned_bias_bytes}}},
       recipe.total_backend_bytes,
       "MEA allocation regions overlap, are misaligned, or exceed the backend root.");
 }

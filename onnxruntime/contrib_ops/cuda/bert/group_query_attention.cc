@@ -440,8 +440,8 @@ Status GroupQueryAttention<T, U>::ComputeInternal(OpKernelContext* context) cons
     }
   }
 
-  // attention_bias runs on the unfused fallback path (the fused kernels below have no bias input),
-  // so the feature combinations that path excludes stay NOT_IMPLEMENTED with the bias present.
+  // attention_bias runs on the memory-efficient or unfused path (the other kernels below have no bias
+  // input), so the feature combinations the unfused path excludes stay NOT_IMPLEMENTED with a bias.
   const bool has_attention_bias = attention_bias != nullptr;
   if (has_attention_bias) {
     if (!attention_bias->IsDataType<T>()) {
@@ -619,6 +619,7 @@ Status GroupQueryAttention<T, U>::ComputeInternal(OpKernelContext* context) cons
   IAllocatorUniquePtr<void> v_buffer;
   IAllocatorUniquePtr<void> rotary_buffer;
   IAllocatorUniquePtr<void> fmha_buffer;
+  IAllocatorUniquePtr<void> bias_buffer;
   IAllocatorUniquePtr<void> unpacked_qkv_buffer;
   IAllocatorUniquePtr<int> seq_lens_buffer;
 
@@ -1111,14 +1112,13 @@ Status GroupQueryAttention<T, U>::ComputeInternal(OpKernelContext* context) cons
   if (!data.use_xqa && !data.use_cudnn_sdpa && !data.use_flash_attention) {
     // Fall back to memory efficient attention.
     int sm = (device_prop.major * 10) + device_prop.minor;
-    // With attention_bias, MEA is skipped: the cutlass wrapper computes the bias row stride from
-    // kv_sequence_length, which GQA sets to the KV-cache capacity (seqlen_present_kv_cache), not
-    // the bias row length (total_sequence_length) — mismatched under past/present buffer sharing.
-    // Bias-carrying nodes take the unfused fallback below instead.
+    const bool is_bias_copy_needed =
+        has_attention_bias && IsGQABiasCopyNeeded(attention_bias->DataRaw(), parameters.total_sequence_length);
     bool use_memory_efficient_attention =
         IsGQABackendPermitted(execution_phase, GQAReachableBackend::MemoryEfficient) &&
         IsGQAMemoryEfficientEligible<T>(parameters, sm, disable_memory_efficient_attention_,
-                                        is_inputs_quantized, has_attention_bias, head_sink != nullptr);
+                                        is_inputs_quantized, has_attention_bias, head_sink != nullptr,
+                                        is_bias_copy_needed);
     data.use_memory_efficient_attention = use_memory_efficient_attention;
 
     // Head-expansion (K/V) and FP32 FMHA-accumulator scratch sizes come from the shared
@@ -1127,22 +1127,28 @@ Status GroupQueryAttention<T, U>::ComputeInternal(OpKernelContext* context) cons
     // inline gating (MemoryEfficientAttentionParams::need_workspace).
     size_t kv_buffer_bytes = 0;
     size_t fmha_buffer_bytes = 0;
+    size_t bias_buffer_bytes = 0;
     if (use_memory_efficient_attention) {
+      workspace_problem.aligned_bias_rows = is_bias_copy_needed ? attention_bias->Shape().SizeToDimension(3) : 0;
       const auto mea = GetGQAMemoryEfficientWorkspaceRecipe(
-          workspace_problem, parameters.seqlen_present_kv_cache);
+          workspace_problem,
+          has_attention_bias ? parameters.total_sequence_length : parameters.seqlen_present_kv_cache);
       ORT_RETURN_IF_NOT(mea.status.IsOK(),
                         "GQA memory-efficient attention workspace sizing failed: ", mea.status.message);
       kv_buffer_bytes = mea.recipe.expanded_key_bytes;
       fmha_buffer_bytes = mea.recipe.output_accumulator_bytes;
+      bias_buffer_bytes = mea.recipe.aligned_bias_bytes;
     }
 
     k_buffer = GetScratchBuffer<void>(kv_buffer_bytes, GetComputeStream(context));
     v_buffer = GetScratchBuffer<void>(kv_buffer_bytes, GetComputeStream(context));
     fmha_buffer = GetScratchBuffer<void>(fmha_buffer_bytes, GetComputeStream(context));
+    bias_buffer = GetScratchBuffer<void>(bias_buffer_bytes, GetComputeStream(context));
 
     data.k = reinterpret_cast<CudaT*>(k_buffer.get());
     data.v = reinterpret_cast<CudaT*>(v_buffer.get());
     data.fmha_buffer = reinterpret_cast<CudaT*>(fmha_buffer.get());
+    data.bias_buffer = reinterpret_cast<CudaT*>(bias_buffer.get());
   }
 #endif
 

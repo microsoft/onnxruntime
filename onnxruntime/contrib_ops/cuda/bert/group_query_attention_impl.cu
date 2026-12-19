@@ -1513,6 +1513,10 @@ Status EfficientAttention(
   const void* key;
   const void* value;
   const bool is_kv_bsnh = past_kv_format == AttentionQkvFormat::Q_K_V_BSNH;
+  // Bias rows hold total_sequence_length elements, which can be less than the KV cache capacity.
+  const int kv_sequence_length =
+      data.attention_bias != nullptr ? parameters.total_sequence_length : present_sequence_length;
+  int kv_stride_length = present_sequence_length;
   if (num_heads == kv_num_heads) {
     // Use present kv directly if not grouped
     key = reinterpret_cast<const void*>(data.present_key);
@@ -1527,7 +1531,8 @@ Status EfficientAttention(
     const int* valid_k_lens = data.query_seqlens == nullptr
                                   ? nullptr
                                   : (parameters.is_windowed_kv_cache ? data.cache_total_seq_lens : data.total_seq_lens);
-    ORT_RETURN_IF_ERROR(LaunchUngroup<T>(parameters, k_buff, v_buff, k_og, v_og, present_sequence_length,
+    kv_stride_length = kv_sequence_length;
+    ORT_RETURN_IF_ERROR(LaunchUngroup<T>(parameters, k_buff, v_buff, k_og, v_og, kv_stride_length,
                                          present_sequence_length, is_kv_bsnh, stream, max_threads_per_block,
                                          valid_k_lens, data.query_seqlens));
     key = reinterpret_cast<const void*>(data.k);
@@ -1541,8 +1546,8 @@ Status EfficientAttention(
   p.batch_size = batch_size;
   p.num_heads = num_heads;
   p.sequence_length = sequence_length;
-  p.kv_sequence_length = present_sequence_length;  // maybe remove
-  p.max_sequence_length = present_sequence_length;
+  p.kv_sequence_length = kv_sequence_length;
+  p.max_sequence_length = kv_stride_length;
   p.qk_head_size = head_size;
   p.v_head_size = head_size;
   p.causal = parameters.is_unidirectional;
@@ -1558,7 +1563,18 @@ Status EfficientAttention(
   p.query = query;
   p.key = key;
   p.value = value;
-  p.attn_bias = nullptr;
+  p.attn_bias = data.attention_bias;
+  if (data.bias_buffer != nullptr) {
+    const size_t rows = static_cast<size_t>(parameters.broadcast_attn_bias_dim_0 ? 1 : batch_size) *
+                        (parameters.broadcast_attn_bias_dim_1 ? 1 : num_heads) * sequence_length;
+    const size_t row_bytes = kv_sequence_length * sizeof(T);
+    p.attn_bias_row_stride = static_cast<int32_t>(GetGQAAlignedBiasRowStride(kv_sequence_length));
+    CUDA_RETURN_IF_ERROR(cudaMemcpy2DAsync(data.bias_buffer, p.attn_bias_row_stride * sizeof(T), data.attention_bias,
+                                           row_bytes, row_bytes, rows, cudaMemcpyDeviceToDevice, stream));
+    p.attn_bias = data.bias_buffer;
+  }
+  p.broadcast_attn_bias_dim_0 = parameters.broadcast_attn_bias_dim_0;
+  p.broadcast_attn_bias_dim_1 = parameters.broadcast_attn_bias_dim_1;
   p.is_kv_bsnh = is_kv_bsnh;
   p.output = data.output;
   p.workspace = MemoryEfficientAttentionParams::need_workspace(p.v_head_size, sizeof(T) == sizeof(float))
@@ -1588,8 +1604,8 @@ Status EfficientAttention(
 //   - Quantized KV cache (U != T): hit by the original NOT_IMPLEMENTED path.
 //   - Smooth softmax / head_sink: Flash-only feature.
 //
-// attention_bias (with dim-0/dim-1 broadcast) is supported here; this is the path
-// bias-carrying GQA nodes are dispatched to, since Flash/XQA/cuDNN don't take a bias.
+// attention_bias (with dim-0/dim-1 broadcast) is supported here. Bias-carrying GQA nodes use this
+// path when MEA is ineligible, since Flash/XQA/cuDNN don't take a bias.
 // ============================================================================
 template <typename T, bool QueryToBNSH>
 __global__ void TransposeUnfusedQueryRows(const T* input, T* output,
