@@ -166,6 +166,16 @@ class WeightOnlyGroupwiseQuantGemmPluginProfiler
             mCudaKernelType == KernelType::BF16Int4Groupwise);
   }
 
+  // The BF16 INT4 tensor-core GEMV (fpA_intB_gemv/dispatcher_bf16_int4.cu) also serves M = 16, the row count of a
+  // 16-token speculative verify step, which the scalar GEMV does not support. n is the profiler's packed width (16-bit
+  // elements of one packed weight row), so the output width is n * 16 / bits.
+  bool canUseInt4TensorCoreGemv(int m, int n, int k) const {
+    const int64_t out_n = static_cast<int64_t>(n) * (FP16_BITS / INT4_BITS);
+    return m >= 2 && m <= 16 && mTensorCoreGemv && mQuantBits == INT4_BITS && mGroupSize == 32 && !mHasBiases &&
+           !mHasZeros && mCudaKernelType == KernelType::BF16Int4Groupwise && mArch == 80 && mDeviceSm >= 90 &&
+           mDeviceSm < 100 && out_n % 16 == 0 && k >= 128 && k % 128 == 0;
+  }
+
   void runTactic(int m, int n, int k, Config const& tactic,
                  char* workspace, cudaStream_t const& stream) override;
 

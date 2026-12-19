@@ -119,16 +119,18 @@ class Int4TensorCoreGemvTest : public ::testing::Test {
     }
   }
 
-  // Launches rows [first_row, first_row + rows) and returns their [rows][n] output. `reported_sm` is what MatMulNBits
-  // reports to the dispatcher. A non-null `log` receives the debug line of the launch.
+  // Launches rows [first_row, first_row + rows) and returns their [rows][n] output ([rows][n / 2] with the fused
+  // SwiGLU). `reported_sm` is what MatMulNBits reports to the dispatcher. A non-null `log` receives the debug line of
+  // the launch.
   std::vector<bf16> Run(Problem& p, int rows, int first_row, bool tensor_core, int reported_sm = kTensorCoreSm,
-                        std::string* log = nullptr) {
+                        std::string* log = nullptr, bool swiglu = false) {
     wo::Params params(static_cast<const bf16*>(p.d_act.data()) + static_cast<size_t>(first_row) * p.k, nullptr,
                       p.d_weight.data(), p.d_scales.data(), nullptr, nullptr, p.d_out.data(), 1.f, rows, p.n, p.k,
                       kGroupSize, wo::KernelType::BF16Int4Groupwise);
     params.device_sm = reported_sm;
     params.device_sm_count = prop_.multiProcessorCount;
     params.tensor_core = tensor_core;
+    params.swiglu = swiglu;
     params.debug = log != nullptr;
     // Start from a NaN pattern so that an output that is never written cannot match by accident.
     CheckCuda(cudaMemsetAsync(p.d_out.data(), 0xFF, p.d_out.bytes(), stream_));
@@ -148,7 +150,7 @@ class Int4TensorCoreGemvTest : public ::testing::Test {
     if (log != nullptr) {
       *log = testing::internal::GetCapturedStdout();
     }
-    std::vector<bf16> out(static_cast<size_t>(rows) * p.n);
+    std::vector<bf16> out(static_cast<size_t>(rows) * (swiglu ? p.n / 2 : p.n));
     CheckCuda(cudaMemcpy(out.data(), p.d_out.data(), out.size() * sizeof(bf16), cudaMemcpyDeviceToHost));
     return out;
   }
@@ -267,8 +269,46 @@ TEST_F(Int4TensorCoreGemvTest, RandomActivationsMatchReference) {
   }
 }
 
-// A row's result does not depend on the other rows of the launch: every MMA output is contracted on its own, and the
-// one- and two-row-tile kernels add the warps' partial sums in the same order.
+// 9..16 rows pick the tile configuration by shape (wide N, deep K, mid K with a narrow N); each against the reference.
+TEST_F(Int4TensorCoreGemvTest, TwoRowTileShapeConfigurationsMatchReference) {
+  struct Shape {
+    int n, k;
+  };
+  for (const Shape& shape : {Shape{32832, 256}, Shape{512, 16384}, Shape{1024, 4224}}) {
+    SCOPED_TRACE(testing::Message() << "n=" << shape.n << " k=" << shape.k);
+    Problem p(16, shape.n, shape.k, 5);
+    const std::vector<float> w = ProbeWeights(p);
+    for (int rows : {9, 16}) {
+      std::string log;
+      const std::vector<bf16> out = Run(p, rows, 0, true, kTensorCoreSm, &log);
+      ASSERT_TRUE(UsedTensorCore(log)) << log;
+      int bad = 0;
+      for (int t = 0; t < rows; ++t) {
+        const bf16* a = &p.act[static_cast<size_t>(t) * p.k];
+        for (int c = 0; c < p.n; ++c) {
+          const float* wc = &w[static_cast<size_t>(c) * p.k];
+          double ref = 0.0;
+          double abs_sum = 0.0;
+          for (int i = 0; i < p.k; ++i) {
+            const double term = static_cast<double>(wc[i]) * static_cast<double>(__bfloat162float(a[i]));
+            ref += term;
+            abs_sum += std::abs(term);
+          }
+          const double got = static_cast<double>(__bfloat162float(out[static_cast<size_t>(t) * p.n + c]));
+          if (!(std::abs(got - ref) <= 0.0042 * std::abs(ref) + 1e-6 * abs_sum) && bad++ < 5) {
+            ADD_FAILURE() << "rows " << rows << ", row " << t << ", column " << c << ": got " << got
+                          << ", reference " << ref;
+          }
+        }
+      }
+      ASSERT_EQ(bad, 0) << "rows=" << rows;
+    }
+  }
+}
+
+// A row's result does not depend on the other rows of the launch: every MMA output is contracted on its own, and for
+// this shape the one- and two-row-tile kernels split K the same way and add the warps' partial sums in the same order.
+// (Shapes whose two-row-tile configuration splits K differently round the sum differently above eight rows.)
 TEST_F(Int4TensorCoreGemvTest, RowResultsDoNotDependOnRowCount) {
   Problem p(16, 2048, 2048, 3);
   const std::vector<bf16> all = Run(p, 16, 0, true);
@@ -281,6 +321,45 @@ TEST_F(Int4TensorCoreGemvTest, RowResultsDoNotDependOnRowCount) {
     EXPECT_EQ(std::memcmp(part.data(), all.data() + static_cast<size_t>(first_row) * p.n, part.size() * sizeof(bf16)),
               0)
         << "first_row=" << first_row;
+  }
+}
+
+// MatMulNBits activation="swiglu": columns alternate blocks of 4 gate and 4 up columns, and output column 4 j + i of a
+// row is SiLU(gate column 8 j + i) * (up column 8 j + 4 + i), from the same BF16-rounded sums as the unfused output.
+// Covers the scalar kernel's tiles (1, 5, 8 and 9 rows) and the tensor-core kernel (2..16 rows) with one (N = 480)
+// and two (N = 512) column tiles.
+TEST_F(Int4TensorCoreGemvTest, FusedSwiGluMatchesUnfusedOutputs) {
+  for (int n : {480, 512}) {
+    Problem p(16, n, 1024, 6);
+    for (bool tensor_core : {false, true}) {
+      for (int rows : {1, 2, 5, 8, 9, 15, 16}) {
+        if (!tensor_core && rows > 15) {
+          continue;  // the scalar kernel serves at most 15 rows
+        }
+        SCOPED_TRACE(testing::Message() << "n=" << n << " tensor_core=" << tensor_core << " rows=" << rows);
+        const std::vector<bf16> plain = Run(p, rows, 0, tensor_core);
+        std::string log;
+        const std::vector<bf16> fused = Run(p, rows, 0, tensor_core, kTensorCoreSm, &log, /*swiglu=*/true);
+        EXPECT_EQ(UsedTensorCore(log), tensor_core && rows >= 2) << log;
+        int bad = 0;
+        for (int t = 0; t < rows; ++t) {
+          for (int j = 0; j < n / 8; ++j) {
+            for (int i = 0; i < 4; ++i) {
+              const float gate = __bfloat162float(plain[static_cast<size_t>(t) * n + 8 * j + i]);
+              const float up = __bfloat162float(plain[static_cast<size_t>(t) * n + 8 * j + 4 + i]);
+              const float expected = __bfloat162float(__float2bfloat16(gate / (1.0f + std::exp(-gate)) * up));
+              const float got = __bfloat162float(fused[static_cast<size_t>(t) * (n / 2) + 4 * j + i]);
+              // One BF16 step for host / device expf.
+              if (!(std::abs(got - expected) <= 0.008f * std::abs(expected) + 1e-6f) && bad++ < 5) {
+                ADD_FAILURE() << "row " << t << ", output column " << 4 * j + i << ": got " << got << ", expected "
+                              << expected;
+              }
+            }
+          }
+        }
+        ASSERT_EQ(bad, 0);
+      }
+    }
   }
 }
 

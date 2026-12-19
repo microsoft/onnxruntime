@@ -146,7 +146,7 @@ struct Int4TcStage {
 template <int KWarps, int RowTiles, int ColTiles, int Depth, int MinBlocks>
 __global__ void __launch_bounds__(KWarps * 32, MinBlocks) Bf16Int4TcGemvKernel(
     const __nv_bfloat16* __restrict__ a, const uint8_t* __restrict__ w,
-    const __nv_bfloat16* __restrict__ scales, __nv_bfloat16* __restrict__ out, int m, int n, int k) {
+    const __nv_bfloat16* __restrict__ scales, __nv_bfloat16* __restrict__ out, int m, int n, int k, bool swiglu) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 #if __CUDA_ARCH__ >= 900
   // The successor reads our output only after its own griddepcontrol.wait.
@@ -243,6 +243,31 @@ __global__ void __launch_bounds__(KWarps * 32, MinBlocks) Bf16Int4TcGemvKernel(
     }
     const int col = column + 16 * (tile / RowTiles);
     const int row = (tile % RowTiles) * 8 + 2 * t;
+    if (swiglu) {
+      // Blocks of 4 gate and 4 up columns: lane g < 4 holds gate columns g and g + 8 of this 16-column tile, and lane
+      // g + 4 (16 lanes up) the matching up columns. Output columns 4 j + i are half-width rows of n / 2.
+      const float up_x = __shfl_xor_sync(0xffffffffu, sum.x, 16);
+      const float up_y = __shfl_xor_sync(0xffffffffu, sum.y, 16);
+      const float up_z = __shfl_xor_sync(0xffffffffu, sum.z, 16);
+      const float up_w = __shfl_xor_sync(0xffffffffu, sum.w, 16);
+      if (g < 4) {
+        const int half_n = n / 2;
+        const int ocol = (col - g) / 2 + g;
+        const auto act = [](float gate, float up) {
+          return __float2bfloat16_rn(onnxruntime::contrib::cuda::SwiGluActivation<__nv_bfloat16>(
+              __bfloat162float(__float2bfloat16_rn(gate)), __bfloat162float(__float2bfloat16_rn(up)), 0.f, 1.f, 0.f));
+        };
+        if (row < m) {
+          out[static_cast<int64_t>(row) * half_n + ocol] = act(sum.x, up_x);
+          out[static_cast<int64_t>(row) * half_n + ocol + 4] = act(sum.z, up_z);
+        }
+        if (row + 1 < m) {
+          out[static_cast<int64_t>(row + 1) * half_n + ocol] = act(sum.y, up_y);
+          out[static_cast<int64_t>(row + 1) * half_n + ocol + 4] = act(sum.w, up_w);
+        }
+      }
+      continue;
+    }
     if (row < m) {
       out[static_cast<int64_t>(row) * n + col] = __float2bfloat16_rn(sum.x);
       out[static_cast<int64_t>(row) * n + col + 8] = __float2bfloat16_rn(sum.z);
@@ -263,7 +288,7 @@ bool LaunchTcGemv(const Params& p, cudaStream_t stream) {
              image_flag, Bf16Int4TcGemvKernel<KWarps, RowTiles, ColTiles, Depth, MinBlocks>,
              dim3(p.n / (16 * ColTiles)), dim3(KWarps * 32), 0, stream, static_cast<const __nv_bfloat16*>(p.act),
              static_cast<const uint8_t*>(p.weight), static_cast<const __nv_bfloat16*>(p.scales),
-             static_cast<__nv_bfloat16*>(p.out), p.m, p.n, p.k) == cudaSuccess;
+             static_cast<__nv_bfloat16*>(p.out), p.m, p.n, p.k, p.swiglu) == cudaSuccess;
 }
 
 template <int RowTiles>
@@ -271,6 +296,16 @@ bool LaunchTcGemvRows(const Params& p, cudaStream_t stream) {
   // H200, Muse Glimmer projections (K = 4096 .. 19968, N = 6656 .. 39936), M = 2 .. 16: 8 warps, two column tiles and
   // two steps in flight were within a few percent of the best of 14 configurations on every shape, and 1.3 - 1.8x
   // faster than the scalar kernel or the profiled CUTLASS tactic at M = 8.
+  if constexpr (RowTiles == 2) {
+    // 9..16 rows (a 16-token speculative verify step) read twice the activations per weight byte, so the best shape
+    // depends on N and K (H200, 24 configurations on the Muse Glimmer projections at M = 16): a wide N (gate/up,
+    // N = 39936) prefers four K-split warps over 64 columns with three blocks per SM (61 vs. 73 us), a deep K (down,
+    // K = 19968) sixteen K-split warps (42.6 vs. 43.9 us), and a mid K with a narrow N (q/k/v/gate) four warps and
+    // four blocks per SM (24.5 vs. 25.8 us). o (K = 4096) keeps the default.
+    if (p.n >= 32768 && (p.n % 64) == 0) return LaunchTcGemv<4, RowTiles, 4, 1, 3>(p, stream);
+    if (p.k >= 16384 && (p.n % 32) == 0) return LaunchTcGemv<16, RowTiles, 2, 2, 1>(p, stream);
+    if (p.k > 4096 && p.n < 16384 && (p.n % 32) == 0) return LaunchTcGemv<4, RowTiles, 2, 2, 4>(p, stream);
+  }
   if ((p.n % 32) == 0) return LaunchTcGemv<8, RowTiles, 2, 2, 2>(p, stream);
   return LaunchTcGemv<8, RowTiles, 1, 4, 2>(p, stream);
 }

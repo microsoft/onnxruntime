@@ -343,6 +343,14 @@ struct PagedAttentionData {
   // use_paged_decode when set.
   bool use_xqa_decode = false;
   bool use_xqa_spec_dec = false;
+  // Decode and causal speculative verification (<= 16 query tokens per request) of a 16-row query group per KV head
+  // (GQA 8 / 16, INT8 cache, head 128) on the split-KV tensor-core kernel of paged_gqa_decode.cu instead of XQA,
+  // inside the XQA decode path (same query fold, fused V-scale and output-gate epilogue). gqa_partial_* hold the
+  // per-split partials when gqa_decode_splits > 1.
+  bool use_gqa_decode = false;
+  int gqa_decode_splits = 1;
+  float* gqa_partial_o = nullptr;
+  float* gqa_partial_ml = nullptr;
   // cuDNN paged SDPA decode kernel. Opt-in on H100+ for one-token-per-sequence decode when the
   // cache is unquantized and none of the fused options (softcap / head sink / sliding window /
   // bias) are requested. Takes precedence over use_flash_attention when set.

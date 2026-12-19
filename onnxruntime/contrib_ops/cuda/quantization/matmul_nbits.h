@@ -537,6 +537,20 @@ class MatMulNBits final : public CudaKernel {
     ORT_ENFORCE(weight_prepacked == 0,
                 "weight_prepacked requires an ONNX Runtime build with onnxruntime_USE_FPA_INTB_GEMM=ON");
 #endif
+    const std::string activation = info.GetAttrOrDefault<std::string>("activation", "");
+    ORT_ENFORCE(activation.empty() || activation == "swiglu", "MatMulNBits: unsupported activation '", activation, "'");
+    swiglu_ = activation == "swiglu";
+#if USE_FPA_INTB_GEMM
+    // The fused epilogue needs every GEMV tile to cover whole blocks of 4 gate + 4 up columns. The SM80 layout
+    // (interleave 4 for INT4) guarantees that for every tile; the SM90 layout (weight_prepacked=2, interleave 1) does not.
+    ORT_ENFORCE(!swiglu_ || (has_fpA_intB_gemm_ && nbits_ == 4 && !has_bias_ && N_ % 8 == 0 &&
+                             FpAIntBPackingSmForKernel() == 80),
+                "MatMulNBits activation='swiglu' needs the fpA_intB path with INT4 weights in the SM80 layout "
+                "(weight_prepacked 0 or 1), no bias and N a multiple of 8; got bits=",
+                nbits_, ", N=", N_, ", bias=", has_bias_, ", weight_prepacked=", weight_prepacked_);
+#else
+    ORT_ENFORCE(!swiglu_, "MatMulNBits activation='swiglu' needs a CUDA build with the fpA_intB GEMM");
+#endif
   }
 
   Status ComputeInternal(OpKernelContext* context) const override;
@@ -608,6 +622,8 @@ class MatMulNBits final : public CudaKernel {
   mutable std::atomic<bool> is_group_index_validated_{false};
   bool has_bias_{false};
   bool has_zero_points_{false};
+  // activation = "swiglu": the N columns alternate blocks of 4 gate and 4 up columns and the output is [M, N / 2].
+  bool swiglu_{false};
   bool is_zero_points_scale_same_type_{false};
   bool force_chunked_{false};
   int64_t chunk_target_rows_{kDefaultChunkTargetRows};

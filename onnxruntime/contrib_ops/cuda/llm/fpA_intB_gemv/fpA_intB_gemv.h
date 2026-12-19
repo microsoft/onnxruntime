@@ -237,6 +237,10 @@ struct Params {
   // CUDA runtime on every launch.
   int device_sm = 0;        // major * 10 + minor
   int device_sm_count = 0;  // multiProcessorCount
+  // Fused SwiGLU (MatMulNBits activation = "swiglu"): the n weight columns alternate blocks of 4 gate and 4 up columns,
+  // and `out` is [m, n / 2] = SwiGLU(gate, up) of the activation-type-rounded gate and up values. Served by the scalar
+  // GEMV and the BF16 INT4 tensor-core GEMV; the caller must not select another kernel.
+  bool swiglu = false;
 
   Params(ConstPointer _act, ConstPointer _act_scale, ConstPointer _weight, ConstPointer _scales, ConstPointer _zeros,
          ConstPointer _bias, Pointer _out, float _alpha, int _m, int _n, int _k, int _groupsize, KernelType _type,

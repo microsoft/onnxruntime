@@ -21,6 +21,7 @@
 #include "contrib_ops/cuda/bert/cutlass_fmha/memory_efficient_attention.h"
 #include "contrib_ops/cuda/bert/cudnn_fmha/cudnn_flash_attention.h"
 #include "contrib_ops/cuda/bert/xqa/xqa_paged_loader.h"
+#include "contrib_ops/cuda/bert/paged_gqa_decode.h"
 #include "contrib_ops/cuda/llm/common/cuda_runtime_utils.h"
 
 using namespace onnxruntime::cuda;
@@ -198,6 +199,7 @@ PagedAttention<T, TCACHE>::PagedAttention(const OpKernelInfo& info)
   // for tables whose channel scales span more than the fold can hold; see paged_attention.md §18.7.
   enable_per_channel_xqa_ =
       enable_xqa_ && (ParseEnvironmentVariableWithDefault<int>("ORT_ENABLE_XQA_PER_CHANNEL_KV", 1) != 0);
+  enable_gqa_decode_ = enable_xqa_ && (ParseEnvironmentVariableWithDefault<int>("ORT_PAGED_GQA_DECODE", 1) != 0);
   xqa_shared_memory_limit_for_test_ =
       ParseEnvironmentVariableWithDefault<int>("ORT_TEST_ONLY_PAGED_ATTENTION_XQA_SHARED_MEMORY_LIMIT", -1);
   // cuDNN paged SDPA follows the same opt-in / auto-on pattern as GroupQueryAttention's cuDNN tier.
@@ -216,6 +218,9 @@ PagedAttention<T, TCACHE>::PagedAttention(const OpKernelInfo& info)
   if (std::is_same_v<T, BFloat16> && GetDeviceProp().major >= 8) {
     ORT_THROW_IF_ERROR(GetPagedAttentionBf16TcSupport(info.GetExecutionProvider()->GetDeviceId(), bf16_tc_supported_));
   }
+  // The split-KV GQA decode kernel is BF16 tensor-core code compiled for SM80 and later only. Steps it would take
+  // without an XQA kernel skip the XQA image probe, so require an SM80+ image here (as the other BF16 TC routes do).
+  enable_gqa_decode_ = enable_gqa_decode_ && bf16_tc_supported_;
 }
 
 namespace {
@@ -1065,8 +1070,8 @@ Status PagedAttention<T, TCACHE>::ComputeStandard(OpKernelContext* context) cons
                             (parameters.block_size % kXqaTokensPerPage) == 0 &&
                             is_supported_quant_type(k_quant_type_) && is_supported_quant_type(v_quant_type_) &&
                             (!is_fp8_cache || device_prop.major >= 9 || (device_prop.major == 8 && device_prop.minor == 9)));
-  // Speculative verification steps (2..8 new tokens per sequence) run on a compiled paged XQA
-  // specialization (H256, plus causal H128 INT8 and BF16/INT4; BF16 INT8 also covers group 16)
+  // Speculative verification steps (2..8 new tokens per sequence, 2..16 for the wide_spec_chain shapes) run on a
+  // compiled paged XQA specialization (H256, plus causal H128 INT8 and BF16/INT4; BF16 INT8 also covers group 16)
   // with a packed mask built by PagedXqaSpecDecMaskKernel. The gate is the
   // metadata query bound, not the aggregate token count: a zero-heavy ragged step can have
   // token_count <= batch_size while still carrying a multi-token sequence. Local windows and
@@ -1077,7 +1082,27 @@ Status PagedAttention<T, TCACHE>::ComputeStandard(OpKernelContext* context) cons
       (parameters.head_size == 256 || parameters.head_size == 128) && (group_size == 6 || group_size == 16);
   const bool bf16_int4_spec_xqa_eligible =
       int4_xqa_eligible && std::is_same_v<T, BFloat16> && parameters.head_size == 128;
-  const int xqa_spec_dec_max_query_len = (tree_parent_ids != nullptr) ? 32 : 8;
+  // Steps the split-KV GQA kernel serves although XQA has no kernel for them, through the XQA decode path (PER_CHANNEL
+  // K scale folded into Q): decode and causal speculative verification of shapes without any XQA kernel (a packed INT4
+  // cache with a 16-row query group, an INT8 cache in blocks that are not a multiple of XQA's 128-token page), and the
+  // speculative verification of INT8 caches without a speculative XQA kernel (group 8).
+  const bool gqa_shape_eligible =
+      std::is_same_v<T, BFloat16> && enable_gqa_decode_ && enable_per_channel_xqa_ &&
+      k_quant_type_ == KVQuantizationType::PER_CHANNEL && v_quant_type_ == KVQuantizationType::PER_CHANNEL &&
+      parameters.softcap == 0.0f && !parameters.use_smooth_softmax && tree_parent_ids == nullptr &&
+      PagedGqaDecodeSupported(parameters.num_heads, parameters.kv_num_heads, parameters.head_size,
+                              parameters.block_size);
+  const bool gqa_without_xqa =
+      gqa_shape_eligible && ((std::is_same_v<TCACHE, uint8_t> && !int4_xqa_eligible) ||
+                             (kIsInt8Cache && !quantized_xqa_eligible));
+  const bool gqa_without_spec_xqa =
+      gqa_shape_eligible && kIsInt8Cache && quantized_xqa_eligible && !bf16_int8_spec_xqa_eligible;
+  // Chains of 9..16 tokens are validated for the group-16 BF16 / INT8 / H128 specialization (Muse Glimmer) and the
+  // GQA-only routes. The other specializations keep the 8-token bound; longer steps take the INT8 paged prefill or the
+  // portable kernels as before.
+  const bool wide_spec_chain = (bf16_int8_spec_xqa_eligible && parameters.head_size == 128 && group_size == 16) ||
+                               gqa_without_xqa || gqa_without_spec_xqa;
+  const int xqa_spec_dec_max_query_len = (tree_parent_ids != nullptr) ? 32 : (wide_spec_chain ? 16 : 8);
   const int portable_spec_dec_max_query_len = (tree_parent_ids != nullptr) ? 32 : 16;
   const bool tree_spec_dec_window =
       tree_parent_ids != nullptr &&
@@ -1086,11 +1111,11 @@ Status PagedAttention<T, TCACHE>::ComputeStandard(OpKernelContext* context) cons
       decode_eligible && has_metadata_bounds && per_channel_k_on_xqa &&
       (tree_parent_ids == nullptr || parameters.local_window_size <= 0) &&
       ((quantized_xqa_eligible && std::is_same<T, MLFloat16>::value && group_size == 6) ||
-       bf16_int8_spec_xqa_eligible || bf16_int4_spec_xqa_eligible ||
+       bf16_int8_spec_xqa_eligible || bf16_int4_spec_xqa_eligible || gqa_without_xqa || gqa_without_spec_xqa ||
        (native_spec_xqa_eligible && group_size == 6)) &&
       ((parameters.head_size == 256) ||
        (parameters.head_size == 128 && parameters.is_causal &&
-        (kIsInt8Cache || bf16_int4_spec_xqa_eligible))) &&
+        (kIsInt8Cache || bf16_int4_spec_xqa_eligible || gqa_without_xqa))) &&
       max_query_len_bound > 1 && max_query_len_bound <= xqa_spec_dec_max_query_len;
   const bool portable_spec_dec_candidate =
       (has_metadata_bounds ? (max_query_len_bound > 1 && max_query_len_bound <= portable_spec_dec_max_query_len)
@@ -1174,7 +1199,7 @@ Status PagedAttention<T, TCACHE>::ComputeStandard(OpKernelContext* context) cons
   bool xqa_candidate = false;
   if (use_paged_decode && enable_xqa_ && (kIsQuantizedCache || fp16_xqa_eligible) &&
       parameters.token_count == parameters.batch_size && per_channel_k_on_xqa) {
-    xqa_candidate = kIsQuantizedCache ? quantized_xqa_eligible : fp16_xqa_eligible;
+    xqa_candidate = kIsQuantizedCache ? (quantized_xqa_eligible || gqa_without_xqa) : fp16_xqa_eligible;
   }
   const XqaQuantType xqa_kv_quant_type =
       std::is_same_v<TCACHE, uint8_t> ? XqaQuantType::kInt4
@@ -1271,7 +1296,9 @@ Status PagedAttention<T, TCACHE>::ComputeStandard(OpKernelContext* context) cons
 
   bool use_xqa_spec_dec = xqa_spec_dec_candidate && max_query_len > 1;
   bool use_xqa_decode = (xqa_candidate && max_query_len == 1) || use_xqa_spec_dec;
-  if (use_xqa_decode) {
+  // A step only the GQA kernel serves launches no XQA kernel, so it has no XQA shared-memory requirement to probe.
+  const bool gqa_only_step = gqa_without_xqa || (gqa_without_spec_xqa && use_xqa_spec_dec);
+  if (use_xqa_decode && !gqa_only_step) {
     // The kernel's dynamic shared-memory request is fixed at compile time for its target SM and
     // can exceed the opt-in limit of the device actually running it (e.g. a kernel JIT-compiled
     // from sm_90 PTX onto consumer Blackwell). Query it once per node -- it depends only on
@@ -1304,6 +1331,29 @@ Status PagedAttention<T, TCACHE>::ComputeStandard(OpKernelContext* context) cons
     }
     use_xqa_decode = (xqa_smem_ok != 0);
     use_xqa_spec_dec = use_xqa_decode && use_xqa_spec_dec;
+  }
+  // Decode and causal speculative verification (up to 16 query tokens per request) with a 16-row query group per KV
+  // head: the split-KV tensor-core kernel replaces XQA (and its semaphore fill, speculative mask and V-scale / gate
+  // epilogue) inside the XQA decode path. The split count depends on static shapes only.
+  bool use_gqa_decode = false;
+  int gqa_decode_splits = 1;
+  if constexpr (std::is_same_v<T, BFloat16> && (kIsInt8Cache || std::is_same_v<TCACHE, uint8_t>)) {
+    use_gqa_decode = use_xqa_decode && enable_gqa_decode_ &&
+                     (use_xqa_spec_dec ? (parameters.is_causal && max_query_len_bound <= 16) : max_query_len == 1) &&
+                     tree_parent_ids == nullptr && parameters.softcap == 0.0f && !parameters.use_smooth_softmax &&
+                     v_quant_type_ == KVQuantizationType::PER_CHANNEL &&
+                     PagedGqaDecodeSupported(parameters.num_heads, parameters.kv_num_heads, parameters.head_size,
+                                             parameters.block_size);
+    if (use_gqa_decode) {
+      gqa_decode_splits = PagedGqaDecodeSplits(parameters.token_count, parameters.kv_num_heads,
+                                               parameters.max_num_blocks_per_seq * parameters.block_size,
+                                               parameters.local_window_size, device_prop.multiProcessorCount);
+    }
+  }
+  if (gqa_only_step && !use_gqa_decode) {
+    // No XQA kernel exists for this step: one the GQA kernel cannot take uses the portable paged kernels.
+    use_xqa_decode = false;
+    use_xqa_spec_dec = false;
   }
   if (fp16_xqa_eligible && cudnn_paged_eligible &&
       !use_cudnn_paged && !use_xqa_decode) {
@@ -1501,9 +1551,19 @@ Status PagedAttention<T, TCACHE>::ComputeStandard(OpKernelContext* context) cons
   size_t xqa_workspace_bytes = 0;
   int xqa_max_pages_per_seq = 0;
   bool xqa_page_table_expanded = false;
+  IAllocatorUniquePtr<void> gqa_partial_o_buffer;
+  IAllocatorUniquePtr<void> gqa_partial_ml_buffer;
+  if (use_gqa_decode && gqa_decode_splits > 1) {
+    gqa_partial_o_buffer = GetScratchBuffer<void>(
+        PagedGqaDecodePartialOutBytes(parameters.token_count, parameters.kv_num_heads, gqa_decode_splits),
+        GetComputeStream(context));
+    gqa_partial_ml_buffer = GetScratchBuffer<void>(
+        PagedGqaDecodePartialMlBytes(parameters.token_count, parameters.kv_num_heads, gqa_decode_splits),
+        GetComputeStream(context));
+  }
   if (use_xqa_decode) {
     const int pages_per_block = parameters.block_size / kXqaTokensPerPage;
-    xqa_page_table_expanded = pages_per_block > 1;
+    xqa_page_table_expanded = pages_per_block > 1 && !use_gqa_decode;
     xqa_max_pages_per_seq = parameters.max_num_blocks_per_seq * pages_per_block;
     xqa_workspace_bytes = use_xqa_spec_dec
                               ? GetXQAPagedSpecDecWorkspaceSize(
@@ -1517,6 +1577,9 @@ Status PagedAttention<T, TCACHE>::ComputeStandard(OpKernelContext* context) cons
                                     xqa_max_pages_per_seq * kXqaTokensPerPage,
                                     int4_xqa_eligible ? XqaQuantType::kNone : xqa_kv_quant_type,
                                     std::is_same<T, BFloat16>::value);
+    if (use_gqa_decode) {
+      xqa_workspace_bytes = 0;  // no XQA launch, semaphores or multi-block partials
+    }
     xqa_workspace_buffer = GetScratchBuffer<void>(xqa_workspace_bytes, GetComputeStream(context));
     if (xqa_page_table_expanded) {
       xqa_page_table_buffer = GetScratchBuffer<void>(
@@ -1534,7 +1597,7 @@ Status PagedAttention<T, TCACHE>::ComputeStandard(OpKernelContext* context) cons
       xqa_query_buffer = GetScratchBuffer<void>(sizeof(CudaT) * q_elements, GetComputeStream(context));
       xqa_k_scale_norm_buffer = GetScratchBuffer<void>(sizeof(float), GetComputeStream(context));
     }
-    if (use_xqa_spec_dec) {
+    if (use_xqa_spec_dec && !use_gqa_decode) {
       const size_t mask_words = static_cast<size_t>(parameters.token_count) * ((max_query_len + 31) / 32);
       xqa_spec_dec_mask_buffer = GetScratchBuffer<void>(sizeof(uint32_t) * mask_words, GetComputeStream(context));
     }
@@ -1573,7 +1636,8 @@ Status PagedAttention<T, TCACHE>::ComputeStandard(OpKernelContext* context) cons
   if (kernel_options_->AllowDebugInfo()) {
     AttentionKernelDebugInfo debug_info;
     debug_info.use_latent_attention = use_latent_attention;
-    debug_info.use_xqa = use_xqa_decode;
+    debug_info.use_xqa = use_xqa_decode && !use_gqa_decode;
+    debug_info.use_gqa_tc_decode = use_gqa_decode;
     debug_info.use_flash_attention = use_flash_attention;
     debug_info.use_efficient_attention = use_memory_efficient_attention;
     debug_info.use_decoder_attention = use_paged_decode && !use_xqa_decode;
@@ -1582,11 +1646,13 @@ Status PagedAttention<T, TCACHE>::ComputeStandard(OpKernelContext* context) cons
       debug_info.num_splits = std::max(1, flash_num_splits);
     } else if (use_paged_decode && !use_xqa_decode) {
       debug_info.num_splits = num_splits;
+    } else if (use_gqa_decode) {
+      debug_info.num_splits = gqa_decode_splits;
     }
     debug_info.gqa_group_size = parameters.num_heads / parameters.kv_num_heads;
     debug_info.effective_kv_length_bound =
         parameters.local_window_size > 0 ? std::min(max_kv_len, parameters.local_window_size) : max_kv_len;
-    if (use_xqa_decode) {
+    if (use_xqa_decode && !use_gqa_decode) {
       debug_info.xqa_page_table_expanded = xqa_page_table_expanded;
     }
 
@@ -1642,6 +1708,10 @@ Status PagedAttention<T, TCACHE>::ComputeStandard(OpKernelContext* context) cons
   data.use_paged_decode = use_paged_decode;
   data.use_xqa_decode = use_xqa_decode;
   data.use_xqa_spec_dec = use_xqa_spec_dec;
+  data.use_gqa_decode = use_gqa_decode;
+  data.gqa_decode_splits = gqa_decode_splits;
+  data.gqa_partial_o = reinterpret_cast<float*>(gqa_partial_o_buffer.get());
+  data.gqa_partial_ml = reinterpret_cast<float*>(gqa_partial_ml_buffer.get());
   data.use_cudnn_paged = use_cudnn_paged;
   if (softmax_lse_buffer != nullptr) {
     // FlashAttention always writes fp32 log-sum-exp, independent of T.

@@ -648,6 +648,24 @@ TEST(MatMulNBits, Float16_4b_Accuracy4) {
   TestMatMulNBitsTyped<MLFloat16, 369, 6144, 2048, 32, 4>(0.2f, 0.03f);
 }
 
+// activation="swiglu" halves the output (N / 2 columns); only the CUDA execution provider implements it, so the CPU
+// kernel must refuse the node instead of producing the unfused projection.
+TEST(MatMulNBits, ActivationRejectedByCpuKernel) {
+  OpTester test("MatMulNBits", 1, kMSDomain);
+  test.AddAttribute<int64_t>("K", 32);
+  test.AddAttribute<int64_t>("N", 8);
+  test.AddAttribute<int64_t>("bits", 4);
+  test.AddAttribute<int64_t>("block_size", 32);
+  test.AddAttribute<std::string>("activation", "swiglu");
+  test.AddInput<float>("A", {1, 32}, std::vector<float>(32, 1.0f));
+  test.AddInput<uint8_t>("B", {8, 1, 16}, std::vector<uint8_t>(128, 0x88), true);
+  test.AddInput<float>("scales", {8, 1}, std::vector<float>(8, 1.0f), true);
+  test.AddOutput<float>("Y", {1, 4}, std::vector<float>(4, 0.0f));
+  std::vector<std::unique_ptr<IExecutionProvider>> eps;
+  eps.push_back(DefaultCpuExecutionProvider());
+  test.Run(OpTester::ExpectResult::kExpectFailure, "only supported by the CUDA execution provider", {}, nullptr, &eps);
+}
+
 TEST(MatMulNBits, LegacyShape_4b) {
   constexpr bool legacy_shape = true;
   TestMatMulNBitsTyped<float, 4, 2, 16, 16, 4, legacy_shape>();

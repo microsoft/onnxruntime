@@ -1008,6 +1008,59 @@ class TestPagedAttentionInt4(unittest.TestCase):
                             cache_dtype=cache_dtype,
                         )
 
+    @unittest.skipUnless(has_sm80_cuda(), "The GQA decode kernel requires an SM80 or newer GPU")
+    def test_bf16_gqa_tc_decode(self):
+        # The split-KV tensor-core kernel serves BF16-query decode and causal speculative verification (up to 16
+        # tokens) over INT8 or packed INT4 caches with a 16-row query group per KV head (group 8 or 16, head size
+        # 128, PER_CHANNEL scales), including the INT4 group 16 shape that has no XQA kernel.
+        with patch.dict(os.environ, {"ORT_ENABLE_XQA": "1", "ORT_PAGED_GQA_DECODE": "1"}):
+            for cache_dtype in (np.uint8, np.int8):
+                for heads in (16, 32):
+                    for lengths in ((1, 1), (2, 1), (16, 3), (0, 16)):
+                        for window in (-1, 129):
+                            for block_size in (32, 128):
+                                with self.subTest(
+                                    cache_dtype=cache_dtype,
+                                    heads=heads,
+                                    lengths=lengths,
+                                    window=window,
+                                    block_size=block_size,
+                                ):
+                                    self.check_case(
+                                        expected_kernel="GQA_TC_DECODE",
+                                        width=128,
+                                        heads=heads,
+                                        kv_heads=2,
+                                        lengths=lengths,
+                                        past=(513, 138),
+                                        block_size=block_size,
+                                        window=window,
+                                        activation_dtype=ml_dtypes.bfloat16,
+                                        cache_dtype=cache_dtype,
+                                    )
+
+    @unittest.skipUnless(has_sm80_cuda(), "The GQA decode kernel requires an SM80 or newer GPU")
+    def test_bf16_int4_group16_without_gqa_kernel_falls_back(self):
+        # Attention sinks (or ORT_PAGED_GQA_DECODE=0) keep INT4 group 16 off the GQA kernel; with no XQA kernel for
+        # that shape, the portable paged kernel runs.
+        for environment, sink in (({"ORT_PAGED_GQA_DECODE": "1"}, True), ({"ORT_PAGED_GQA_DECODE": "0"}, False)):
+            with (
+                self.subTest(environment=environment, sink=sink),
+                patch.dict(os.environ, {"ORT_ENABLE_XQA": "1", **environment}),
+            ):
+                self.check_case(
+                    expected_kernel="DECODER_ATTENTION",
+                    width=128,
+                    heads=32,
+                    kv_heads=2,
+                    lengths=(1, 1),
+                    past=(513, 138),
+                    block_size=128,
+                    sink=sink,
+                    activation_dtype=ml_dtypes.bfloat16,
+                    cache_dtype=np.uint8,
+                )
+
     @unittest.skipUnless(has_sm80_cuda(), "XQA requires an SM80 or newer GPU")
     def test_bf16_quantized_rc14_xqa_ragged_local(self):
         with patch.dict(os.environ, {"ORT_ENABLE_XQA": "1"}):

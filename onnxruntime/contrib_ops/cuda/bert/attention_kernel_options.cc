@@ -161,6 +161,8 @@ void AttentionKernelDebugInfo::Print(const char* operator_name,
   sstream << " SdpaKernel=";
   if (use_latent_attention.has_value() && use_latent_attention.value()) {
     sstream << "LATENT_ATTENTION";
+  } else if (use_gqa_tc_decode.has_value() && use_gqa_tc_decode.value()) {
+    sstream << "GQA_TC_DECODE";
   } else if (use_xqa.has_value() && use_xqa.value()) {
     sstream << "XQA";
   } else if (use_flash_attention.has_value() && use_flash_attention.value()) {
