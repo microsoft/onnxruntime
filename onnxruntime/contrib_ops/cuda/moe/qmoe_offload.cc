@@ -4811,6 +4811,13 @@ void QMoEOffload::InitializeNvfp4Offload(const OpKernelInfo& info) {
     async_ = false;
     doorbell_enabled_ = false;
     stream_rows_ = std::max({token_tile_size_, max_sync_tile_tokens_, std::max(1, async_max_tokens_)});
+    if (relu2_mode_ && !is_int_bank) {
+      // Cold relu2 experts are dequantized into a grouped GEMM per wave, so a prefill-sized tile streams each cold
+      // expert once per chunk instead of once per token tile; FitStreamTileAndWave below shrinks it to the budget.
+      stream_rows_ = std::max(stream_rows_, std::clamp(ParseEnvironmentVariableWithDefault<int>(
+                                                           "ORT_QMOE_SHARED_STREAM_ROWS", 2048),
+                                                       1, 8192));
+    }
     stream_min_tokens_ = 1;
     stream_min_rows_ = 1;
     const int default_disabled_wave =
@@ -4991,6 +4998,44 @@ void QMoEOffload::InitializeNvfp4Offload(const OpKernelInfo& info) {
       runner_->setTactic(chosen, chosen);
     } else {
       runner_.reset();
+    }
+  }
+
+  relu2_dense_group_ = relu2_mode_ ? std::clamp(ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_RELU2_DENSE_GROUP", 16), 0, 256) : 0;
+  relu2_dense_min_routes_ = std::max(1, ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_RELU2_DENSE_MIN_ROUTES", 256));
+  if (relu2_dense_group_ > 0) {
+    if (is_bf16_) {
+      relu2_dense_runner_ = std::make_unique<ck::CutlassMoeFCRunner<__nv_bfloat16, __nv_bfloat16, __nv_bfloat16>>(
+          sm_, activation_type_, false, false);
+    } else {
+      relu2_dense_runner_ = std::make_unique<ck::CutlassMoeFCRunner<half, half, half>>(sm_, activation_type_, false, false);
+    }
+    using onnxruntime::llm::cutlass_extensions::CutlassGemmConfig;
+    using onnxruntime::llm::cutlass_extensions::CutlassTileConfig;
+    const auto tactics = relu2_dense_runner_->getTactics();
+    int device = 0;
+    int smem_optin = 0;
+    static_cast<void>(cudaGetDevice(&device));
+    static_cast<void>(cudaDeviceGetAttribute(&smem_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
+    std::optional<CutlassGemmConfig> chosen;
+    // 16-bit A/B tiles: (M + N) * K * 2 bytes per stage must fit the opt-in shared memory (99 KB on SM12x).
+    for (const auto& [tile, tile_mn] : {std::pair{CutlassTileConfig::CtaShape128x128x64_WarpShape64x32x64, 256},
+                                        std::pair{CutlassTileConfig::CtaShape64x128x64_WarpShape32x64x64, 192}}) {
+      for (const auto& t : tactics) {
+        const int stage_bytes = tile_mn * 64 * 2;
+        if (!t.is_tma_warp_specialized && t.sm_version < 90 && t.tile_config_sm80 == tile &&
+            (smem_optin <= 0 || t.stages * stage_bytes <= smem_optin) &&
+            (!chosen.has_value() || t.stages >= chosen->stages)) {
+          chosen = t;
+        }
+      }
+      if (chosen) break;
+    }
+    if (chosen) {
+      relu2_dense_runner_->setTactic(chosen, chosen);
+    } else {
+      relu2_dense_runner_.reset();
+      relu2_dense_group_ = 0;
     }
   }
 
@@ -10233,6 +10278,12 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
   size_t landing_bytes = 0;
   int stream_waves_max = 0;
   bool use_int4_runner = false;
+  bool use_relu2_dense = false;
+  int relu2_dense_capacity = 0;
+  size_t relu2_dense_perm_offset = 0;
+  size_t relu2_dense_ids_offset = 0;
+  size_t relu2_dense_ws_offset = 0;
+  size_t relu2_dense_w_offset = 0;
   size_t wave_stage_offset = 0;
   int stage_weight_banks = 0;
   bool stage_weights_pinned = false;
@@ -10327,6 +10378,31 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
       workspace_bytes = streaming ? stream_workspace_bytes_ : resident_workspace_bytes_;
     }
     workspace_offset = workspace_bytes > 0 ? AddSlab(workspace_bytes, gpu_bytes) : 0;
+    use_relu2_dense = false;
+    relu2_dense_capacity = 0;
+    if (relu2_dense_runner_ && (resident || streaming) && wave_route_slots >= relu2_dense_min_routes_) {
+      // The dense path dequantizes one slot group at a time, so its scratch is bounded by the group, not the wave.
+      const int group = relu2_dense_group_;
+      const ck::MOEParallelismConfig parallelism;
+      const size_t dense_ws = relu2_dense_runner_->getWorkspaceSize(
+          wave_route_slots, hidden_size_, inter_size_, group, 1, activation_type_, parallelism,
+          /*use_awq=*/false, swiglu_fusion_);
+      const size_t dense_weights = SafeInt<size_t>(group) * 2 * inter_size_ * hidden_size_ * elem_size;
+      size_t required_bytes = gpu_bytes;
+      const size_t perm_off = AddSlab(SafeInt<size_t>(wave_route_slots) * sizeof(int), required_bytes);
+      const size_t ids_off = AddSlab(SafeInt<size_t>(wave_route_slots) * sizeof(int), required_bytes);
+      const size_t ws_off = AddSlab(dense_ws, required_bytes);
+      const size_t w_off = AddSlab(dense_weights, required_bytes);
+      if (held_landing_bytes <= effective_gpu_limit && required_bytes <= effective_gpu_limit - held_landing_bytes) {
+        gpu_bytes = required_bytes;
+        use_relu2_dense = true;
+        relu2_dense_capacity = wave_route_slots;
+        relu2_dense_perm_offset = perm_off;
+        relu2_dense_ids_offset = ids_off;
+        relu2_dense_ws_offset = ws_off;
+        relu2_dense_w_offset = w_off;
+      }
+    }
 
     host_bytes = 0;
     host_index_offset = AddSlab(route_bytes, host_bytes);
@@ -10456,6 +10532,10 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
   auto* cpu_rows = base + cpu_rows_offset;
   auto* workspace = reinterpret_cast<char*>(base + workspace_offset);
   auto* int3_grouped_ws = int3_grouped_ws_bytes > 0 ? reinterpret_cast<int*>(base + int3_grouped_ws_offset) : nullptr;
+  auto* relu2_dense_perm = use_relu2_dense ? reinterpret_cast<int*>(base + relu2_dense_perm_offset) : nullptr;
+  auto* relu2_dense_ids = use_relu2_dense ? reinterpret_cast<int*>(base + relu2_dense_ids_offset) : nullptr;
+  auto* relu2_dense_ws = use_relu2_dense ? reinterpret_cast<char*>(base + relu2_dense_ws_offset) : nullptr;
+  auto* relu2_dense_w = use_relu2_dense ? base + relu2_dense_w_offset : nullptr;
 
   const ck::ActivationParams runner_activation = BuildRunnerActivationParams(
       activation_type_, activation_alpha_, activation_beta_, swiglu_limit_, swiglu_fusion_, is_situ_);
@@ -10492,7 +10572,7 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
                                     const void* fc1_bias_dev,
                                     const int* expert_map, const int* route_ids_dev,
                                     int num_exp, int num_r, void* out_buf,
-                                    bool streamed) -> Status {
+                                    bool streamed, const int* host_expert_map) -> Status {
     const uint8_t* fc1_w = w_base + bank_offs[0];
     const uint8_t* fc2_w = w_base + bank_offs[1];
     const uint8_t* fc1_s = w_base + bank_offs[2];
@@ -10666,13 +10746,79 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
     const float* fc2_g = reinterpret_cast<const float*>(w_base + bank_offs[5]);
     if (relu2_mode_) {
       const float clamp = std::isfinite(swiglu_limit_) && swiglu_limit_ > 0.0f ? swiglu_limit_ : 0.0f;
-      return is_bf16_
-                 ? LaunchMxfp4Relu2ExpertPair<__nv_bfloat16>(act_in, fc1_w, fc1_s, fc1_g, fc2_w, fc2_s, fc2_g,
-                                                             nvfp4_inter_buf, out_buf, expert_map, num_exp, num_r,
-                                                             inter_size_, hidden_size_, sm_, clamp, stream)
-                 : LaunchMxfp4Relu2ExpertPair<half>(act_in, fc1_w, fc1_s, fc1_g, fc2_w, fc2_s, fc2_g,
-                                                    nvfp4_inter_buf, out_buf, expert_map, num_exp, num_r,
-                                                    inter_size_, hidden_size_, sm_, clamp, stream);
+      const size_t row_bytes = SafeInt<size_t>(hidden_size_) * elem_size;
+      auto run_gemv = [&](int r0, int count) -> Status {
+        const void* act = static_cast<const uint8_t*>(act_in) + static_cast<size_t>(r0) * row_bytes;
+        void* out = static_cast<uint8_t*>(out_buf) + static_cast<size_t>(r0) * row_bytes;
+        return is_bf16_
+                   ? LaunchMxfp4Relu2ExpertPair<__nv_bfloat16>(act, fc1_w, fc1_s, fc1_g, fc2_w, fc2_s, fc2_g,
+                                                               nvfp4_inter_buf, out, expert_map + r0, num_exp, count,
+                                                               inter_size_, hidden_size_, sm_, clamp, stream)
+                   : LaunchMxfp4Relu2ExpertPair<half>(act, fc1_w, fc1_s, fc1_g, fc2_w, fc2_s, fc2_g,
+                                                      nvfp4_inter_buf, out, expert_map + r0, num_exp, count,
+                                                      inter_size_, hidden_size_, sm_, clamp, stream);
+      };
+      const bool dense_eligible =
+          use_relu2_dense && host_expert_map != nullptr && num_r >= relu2_dense_min_routes_ &&
+          num_r <= relu2_dense_capacity &&
+          std::all_of(host_expert_map, host_expert_map + num_r, [&](int s) { return s >= 0 && s < num_exp; });
+      if (!dense_eligible) return run_gemv(0, num_r);
+
+      // Routes arrive grouped by ascending slot. Each run of routes whose slots fit in a window of relu2_dense_group_
+      // slots is served by dequantizing that window to T and running the dense grouped GEMM (FC1 -> soft-clamped relu2
+      // -> FC2); sparse windows keep the FP4 GEMV, which avoids the dequantization traffic.
+      const int group = relu2_dense_group_;
+      const size_t w_elems = SafeInt<size_t>(inter_size_) * hidden_size_;
+      const size_t w_stride = w_elems / 2;
+      const size_t s_stride = w_elems / 32;
+      uint8_t* deq_fc1 = relu2_dense_w;
+      uint8_t* deq_fc2 = relu2_dense_w + static_cast<size_t>(group) * w_elems * elem_size;
+      int dense_routes = 0;
+      int dense_groups = 0;
+      int r0 = 0;
+      while (r0 < num_r) {
+        const int s0 = host_expert_map[r0];
+        int s_last = s0;
+        int r1 = r0 + 1;
+        while (r1 < num_r && host_expert_map[r1] >= s0 && host_expert_map[r1] < s0 + group) {
+          s_last = std::max(s_last, host_expert_map[r1]);
+          ++r1;
+        }
+        const int span = s_last - s0 + 1;
+        const int count = r1 - r0;
+        if (count < 4 * span) {
+          ORT_RETURN_IF_ERROR(run_gemv(r0, count));
+          r0 = r1;
+          continue;
+        }
+        if (is_bf16_) {
+          LaunchQMoEDequantizeFp4Weights(fc1_w + s0 * w_stride, fc1_s + s0 * s_stride, fc1_g + s0,
+                                         reinterpret_cast<__nv_bfloat16*>(deq_fc1), span, inter_size_, hidden_size_, stream);
+          LaunchQMoEDequantizeFp4Weights(fc2_w + s0 * w_stride, fc2_s + s0 * s_stride, fc2_g + s0,
+                                         reinterpret_cast<__nv_bfloat16*>(deq_fc2), span, hidden_size_, inter_size_, stream);
+        } else {
+          LaunchQMoEDequantizeFp4Weights(fc1_w + s0 * w_stride, fc1_s + s0 * s_stride, fc1_g + s0,
+                                         reinterpret_cast<half*>(deq_fc1), span, inter_size_, hidden_size_, stream);
+          LaunchQMoEDequantizeFp4Weights(fc2_w + s0 * w_stride, fc2_s + s0 * s_stride, fc2_g + s0,
+                                         reinterpret_cast<half*>(deq_fc2), span, hidden_size_, inter_size_, stream);
+        }
+        CUDA_RETURN_IF_ERROR(LaunchQMoEOffloadRebaseIds(expert_map + r0, relu2_dense_ids, count, s0, stream));
+        relu2_dense_runner_->runMoe(static_cast<const uint8_t*>(act_in) + static_cast<size_t>(r0) * row_bytes, nullptr,
+                                    relu2_dense_ids, unit_scales, deq_fc1, nullptr, activation_type_, deq_fc2, nullptr,
+                                    ck::QuantParams{}, count, hidden_size_, inter_size_, span, 1, relu2_dense_ws,
+                                    static_cast<uint8_t*>(out_buf) + static_cast<size_t>(r0) * row_bytes, relu2_dense_perm,
+                                    parallelism, runner_activation, {}, stream);
+        CUDA_RETURN_IF_ERROR(cudaGetLastError());
+        dense_routes += count;
+        ++dense_groups;
+        r0 = r1;
+      }
+      if (resident_log_) {
+        std::fprintf(stderr, "QMoEOffload MXFP4 relu2 dense layer=%lld source=%s routes=%d dense_routes=%d groups=%d\n",
+                     static_cast<long long>(layer_index_), streamed ? "streamed" : "resident", num_r, dense_routes,
+                     dense_groups);
+      }
+      return Status::OK();
     }
     const int fp4_group = mxfp4_mode_ ? 32 : 16;
     if (is_bf16_) {
@@ -10892,7 +11038,8 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
           ORT_RETURN_IF_ERROR(launch_nvfp4_gemv_pair(
               gathered, slab, eff_bank_offsets,
               EffectiveResidentFc1BiasPtr(),
-              hit_compact + h_off, hit_ids + h_off, eff_physical_slots, compute_rows, wave_output, false));
+              hit_compact + h_off, hit_ids + h_off, eff_physical_slots, compute_rows, wave_output, false,
+              host_hit_compact + h_off));
         } else {
           runner_->runMoe(reinterpret_cast<half*>(gathered), nullptr, hit_compact + h_off, unit_scales,
                           slab + eff_bank_offsets[0], reinterpret_cast<const void*>(slab + eff_bank_offsets[4]), activation_type_,
@@ -12198,7 +12345,8 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
             ORT_RETURN_IF_ERROR(launch_nvfp4_gemv_pair(
                 gathered, landing, offsets,
                 stream_fc1_bias_slab_[bank_idx] ? stream_fc1_bias_slab_[bank_idx].get() : nullptr,
-                stream_compact + meta_offset + w_off, stream_ids + meta_offset + w_off, count, compute_rows, wave_output, true));
+                stream_compact + meta_offset + w_off, stream_ids + meta_offset + w_off, count, compute_rows, wave_output, true,
+                host_stream_compact + meta_offset + w_off));
           } else {
             const auto wave_quantization = ck::QuantParams::GroupWise(32, landing + offsets[2], landing + offsets[3]);
             runner_->runMoe(reinterpret_cast<half*>(gathered), nullptr, stream_compact + meta_offset + w_off, unit_scales,
