@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <random>
@@ -573,6 +574,76 @@ TEST(MatMulNBitsFpAIntBLayoutTest, Bf16Int8ShortGemmParityAndFallbacks) {
       ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBGemm, "1"));
       ASSERT_STATUS_OK(so.config_options.AddConfigEntry("ep.cuda.fpa_intb_profile_m", "16,32"));
       tester.Run(so, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &eps);
+    }
+  }
+}
+
+// MatMulNBits activation="swiglu": the N weight rows alternate blocks of 4 gate and 4 up rows, and Y = SiLU(gate) * up
+// has N / 2 columns. Every route must equal the default SwiGLU of the unfused projection's BF16 output: the fused
+// epilogues of the scalar (M = 1) and tensor-core (M = 2..16) INT4 GEMVs, and the staging buffer of the CUTLASS GEMM
+// (M = 17, 64) and of the dequantize + cuBLAS route (M = 600).
+TEST(MatMulNBitsFpAIntBLayoutTest, Bf16Int4SwiGluActivationMatchesUnfusedProjection) {
+  if (!HasCudaEnvironment(800)) {
+    GTEST_SKIP() << "BF16 MatMulNBits requires CUDA SM80+.";
+  }
+  constexpr int64_t kSwiGluN = 512, kSwiGluK = 1024, kBlock = 32, kBlocks = kSwiGluK / kBlock;
+  std::mt19937 rng(20261219u);
+  std::vector<uint8_t> b(static_cast<size_t>(kSwiGluN * kBlocks * kBlock / 2));
+  for (auto& byte : b) byte = static_cast<uint8_t>(rng() & 0xFFu);
+  std::vector<BFloat16> scales(static_cast<size_t>(kSwiGluN * kBlocks));
+  for (auto& sc : scales) {
+    sc = BFloat16(((rng() & 1u) ? 1.0f : -1.0f) * (0.002f + 0.001f * static_cast<float>(rng() % 15)));
+  }
+
+  const auto run = [&](int64_t m, const std::vector<BFloat16>& a, bool swiglu, std::vector<BFloat16>& y) {
+    const int64_t n_out = swiglu ? kSwiGluN / 2 : kSwiGluN;
+    OpTester tester("MatMulNBits", 1, kMSDomain);
+    tester.AddAttribute<int64_t>("K", kSwiGluK);
+    tester.AddAttribute<int64_t>("N", kSwiGluN);
+    tester.AddAttribute<int64_t>("bits", 4);
+    tester.AddAttribute<int64_t>("block_size", kBlock);
+    if (swiglu) {
+      tester.AddAttribute<std::string>("activation", "swiglu");
+    }
+    tester.AddInput<BFloat16>("A", {m, kSwiGluK}, a);
+    tester.AddInput<uint8_t>("B", {kSwiGluN, kBlocks, kBlock / 2}, b, /*is_initializer=*/true);
+    tester.AddInput<BFloat16>("scales", {kSwiGluN, kBlocks}, scales, /*is_initializer=*/true);
+    tester.AddOutput<BFloat16>("Y", {m, n_out}, std::vector<BFloat16>(static_cast<size_t>(m * n_out)));
+    tester.SetCustomOutputVerifier([&](const std::vector<OrtValue>& fetches, const std::string&) {
+      const auto& out = fetches[0].Get<Tensor>();
+      ASSERT_EQ(out.Shape(), TensorShape({m, n_out}));
+      y.assign(out.Data<BFloat16>(), out.Data<BFloat16>() + m * n_out);
+    });
+    std::vector<std::unique_ptr<IExecutionProvider>> eps;
+    eps.push_back(DefaultCudaExecutionProvider());
+    SessionOptions so;
+    ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+    ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBGemm, "1"));
+    ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBDequantGemmMinM, "512"));
+    tester.Run(so, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &eps);
+  };
+
+  for (int64_t m : {1, 2, 8, 16, 17, 64, 600}) {
+    SCOPED_TRACE(MakeString("M=", m));
+    std::vector<BFloat16> a(static_cast<size_t>(m * kSwiGluK));
+    for (auto& v : a) v = BFloat16(static_cast<float>(static_cast<int>(rng() % 33) - 16) * 0.125f);
+    std::vector<BFloat16> projected, fused;
+    run(m, a, /*swiglu=*/false, projected);
+    run(m, a, /*swiglu=*/true, fused);
+    ASSERT_EQ(projected.size(), static_cast<size_t>(m * kSwiGluN));
+    ASSERT_EQ(fused.size(), static_cast<size_t>(m * kSwiGluN / 2));
+    for (int64_t row = 0; row < m; ++row) {
+      for (int64_t j = 0; j < kSwiGluN / 8; ++j) {
+        for (int64_t i = 0; i < 4; ++i) {
+          const float gate = projected[static_cast<size_t>(row * kSwiGluN + 8 * j + i)].ToFloat();
+          const float up = projected[static_cast<size_t>(row * kSwiGluN + 8 * j + 4 + i)].ToFloat();
+          const float expected = BFloat16(gate / (1.0f + std::exp(-gate)) * up).ToFloat();
+          const float actual = fused[static_cast<size_t>(row * kSwiGluN / 2 + 4 * j + i)].ToFloat();
+          // The kernels evaluate the same expression; allow one BF16 rounding step for host / device expf.
+          ASSERT_NEAR(actual, expected, 1e-6f + 8e-3f * std::abs(expected))
+              << "row " << row << " output column " << 4 * j + i;
+        }
+      }
     }
   }
 }

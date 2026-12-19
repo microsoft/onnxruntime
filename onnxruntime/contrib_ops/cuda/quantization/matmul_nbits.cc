@@ -34,6 +34,7 @@
 #if USE_FPA_INTB_GEMM
 #include "contrib_ops/cuda/llm/fpA_intB_gemm/fpA_intB_gemm.h"
 #include "contrib_ops/cuda/llm/fpA_intB_gemm_adaptor.h"
+#include "contrib_ops/cuda/math/swiglu_impl.h"
 #include "contrib_ops/cuda/llm/fpA_intB_gemm_preprocessors.h"
 #include "contrib_ops/cuda/llm/common/cuda_runtime_utils.h"
 #include "contrib_ops/cuda/quantization/matmul_nbits_sm90_validation.h"
@@ -478,6 +479,12 @@ static std::optional<Level1MemoryEstimate> EstimateMatMulNBitsMemoryImpl(
   if (nbits != 2 && nbits != 4 && nbits != 8) {
     return std::nullopt;
   }
+  bool swiglu = false;
+  for (const auto& attr : node.GetAttributes()) {
+    if (attr.first == "activation") {
+      swiglu = !attr.second.s().empty();
+    }
+  }
 
   constexpr int kInputIndexGroupIndex = 4;
   constexpr int kInputIndexZeroPoints = 3;
@@ -731,7 +738,9 @@ static std::optional<Level1MemoryEstimate> EstimateMatMulNBitsMemoryImpl(
           sm, N, K, nbits, block_size, has_zero_points, has_bias, element_size);
       if (dequant_gemm_min_m > 0 && (!m.has_value() || *m >= dequant_gemm_min_m)) {
         estimate->runtime_workspace_bytes = std::max<size_t>(
-            *estimate->runtime_workspace_bytes, static_cast<size_t>(SafeInt<size_t>(N) * K * element_size));
+            *estimate->runtime_workspace_bytes,
+            static_cast<size_t>(SafeInt<size_t>(FpAIntBDequantGemmSliceColumns(N, K, element_size)) * K *
+                                element_size));
       }
 
       // The W8A8 INT8 prefill route comes first in ComputeInternal and keeps its own scratch. Resolve its opt-in as
@@ -750,6 +759,15 @@ static std::optional<Level1MemoryEstimate> EstimateMatMulNBitsMemoryImpl(
         estimate->runtime_workspace_bytes = std::max(
             *estimate->runtime_workspace_bytes,
             MatMulNBitsW8A8ScratchBytes(m.value_or(std::numeric_limits<int64_t>::max()), N, K));
+      }
+
+      // activation="swiglu" stages up to [rows per launch, N] products next to the GEMM or dequantized weights.
+      if (swiglu && maximum_runtime_rows.has_value()) {
+        estimate->runtime_workspace_bytes = static_cast<size_t>(
+            SafeInt<size_t>(*estimate->runtime_workspace_bytes) +
+            SafeInt<size_t>(*maximum_runtime_rows) * N * element_size);
+      } else if (swiglu) {
+        estimate->runtime_workspace_bytes.reset();
       }
     }
 
@@ -1253,6 +1271,11 @@ Status MatMulNBits<T>::DeclareWorkspaceRequirements(
                                                       m.value_or(std::numeric_limits<int64_t>::max()), N_, K_));
       }
       requirements.push_back(WorkspaceRequirement{declared_bytes, /*slot_id=*/0, /*alignment_bytes=*/0});
+      if (swiglu_) {
+        // The activation="swiglu" staging buffer is live together with the GEMM workspace.
+        requirements.push_back(WorkspaceRequirement{
+            static_cast<size_t>(SafeInt<size_t>(workspace_m) * N_ * sizeof(T)), /*slot_id=*/1, /*alignment_bytes=*/0});
+      }
     }
     return Status::OK();
   }
@@ -1322,7 +1345,11 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
   TensorShape b_shape({N_, K_});
   ORT_RETURN_IF_ERROR(helper.Compute(a->Shape(), b_shape, transa, transb));
 
-  Tensor* Y = ctx->Output(0, helper.OutputShape());
+  TensorShape y_shape = helper.OutputShape();
+  if (swiglu_) {
+    y_shape[y_shape.NumDimensions() - 1] = N_ / 2;
+  }
+  Tensor* Y = ctx->Output(0, y_shape);
 
   // Empty input (M == 0) produces an empty output; nothing reads the weights or g_idx.
   if (Y->Shape().Size() == 0) {
@@ -1404,7 +1431,7 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
                        ? 33
                        : ((std::is_same_v<T, MLFloat16> && wave_aware_gemv_) ? 16 : 8));
         const bool want_auto_short = short_gemm_auto_ && m > auto_min_m && m <= 32;
-        if ((want_explicit_short || want_auto_short) && tensor_core_gemv_ && !bias_data &&
+        if ((want_explicit_short || want_auto_short) && tensor_core_gemv_ && !bias_data && !swiglu_ &&
             !ctx->GetUseDeterministicCompute()) {
           onnxruntime::llm::kernels::fpA_intB_gemv::Params params(
               a_data, nullptr, fpA_intB_weight, fpA_intB_scale_buffer_.get(), nullptr, nullptr, out_data,
@@ -1532,20 +1559,68 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
         profile_capture_fallback();
         const size_t scratch_bytes = DequantGemmScratchBytes();
         auto dequant_buffer = this->template GetScratchBuffer<void>(scratch_bytes, this->GetComputeStream(ctx));
-        if (onnxruntime::llm::kernels::fpA_intB_gemv::dequantize_int8_interleaved(
-                cuda_kernel_type, fpA_intB_weight, fpA_intB_scale_buffer_.get(), dequant_buffer.get(), n, k,
-                static_cast<int>(block_size_), stream)) {
-          last_compute_workspace_bytes_.store(scratch_bytes, std::memory_order_relaxed);
+        const CudaT alpha = onnxruntime::cuda::OrtToCudaType<T>::FromFloat(1.f);
+        const CudaT zero = onnxruntime::cuda::OrtToCudaType<T>::FromFloat(0.f);
+        size_t swiglu_staging_bytes = 0;
+        bool dequantized = false;
+        if (nbits_ == 8) {
+          dequantized = onnxruntime::llm::kernels::fpA_intB_gemv::dequantize_int8_interleaved(
+              cuda_kernel_type, fpA_intB_weight, fpA_intB_scale_buffer_.get(), dequant_buffer.get(), n, k,
+              static_cast<int>(block_size_), stream);
+          if (dequantized) {
+            CUBLAS_RETURN_IF_ERROR(cublasGemmHelper(
+                GetCublasHandle(ctx), CUBLAS_OP_T, CUBLAS_OP_N, n, m, k, &alpha,
+                reinterpret_cast<const CudaT*>(dequant_buffer.get()), k, reinterpret_cast<const CudaT*>(a_data), k,
+                &zero, out_data, n, GetDeviceProp(), UseTF32()));
+          }
+        } else if (nbits_ == 4 &&
+                   n % onnxruntime::llm::kernels::fpA_intB_gemv::dequantize_int4_slice_columns() == 0) {
+          // Column slices: dequantize one into the scratch matrix, then write its output columns with one GEMM. The
+          // next slice reuses the scratch in stream order. The prepacked rows of a slice are contiguous.
+          const int slice = static_cast<int>(FpAIntBDequantGemmSliceColumns(n, k, sizeof(T)));
+          // activation="swiglu" stages each slice's product for at most chunk_m rows, then activates it into its
+          // half-width columns of Y. Slices are multiples of 64 columns, so they hold whole blocks of 4 gate + 4 up.
+          IAllocatorUniquePtr<void> swiglu_staging;
+          if (swiglu_) {
+            swiglu_staging_bytes = static_cast<size_t>(std::min(chunk_m, m)) * std::min(slice, n) * sizeof(T);
+            swiglu_staging = this->template GetScratchBuffer<void>(swiglu_staging_bytes, this->GetComputeStream(ctx));
+          }
+          dequantized = true;
+          for (int c0 = 0; c0 < n && dequantized; c0 += slice) {
+            const int cols = std::min(slice, n - c0);
+            const auto* w = static_cast<const uint8_t*>(fpA_intB_weight) + static_cast<size_t>(c0) * k / 2;
+            const auto* sc = reinterpret_cast<const CudaT*>(fpA_intB_scale_buffer_.get()) + c0;
+            dequantized = onnxruntime::llm::kernels::fpA_intB_gemv::dequantize_int4_interleaved(
+                cuda_kernel_type, w, sc, dequant_buffer.get(), cols, k, static_cast<int>(block_size_), n, stream);
+            if (dequantized && !swiglu_) {
+              CUBLAS_RETURN_IF_ERROR(cublasGemmHelper(
+                  GetCublasHandle(ctx), CUBLAS_OP_T, CUBLAS_OP_N, cols, m, k, &alpha,
+                  reinterpret_cast<const CudaT*>(dequant_buffer.get()), k, reinterpret_cast<const CudaT*>(a_data),
+                  k, &zero, out_data + c0, n, GetDeviceProp(), UseTF32()));
+            } else if (dequantized) {
+              auto* staged = static_cast<CudaT*>(swiglu_staging.get());
+              for (int r0 = 0; r0 < m; r0 += chunk_m) {
+                const int rows = std::min(chunk_m, m - r0);
+                CUBLAS_RETURN_IF_ERROR(cublasGemmHelper(
+                    GetCublasHandle(ctx), CUBLAS_OP_T, CUBLAS_OP_N, cols, rows, k, &alpha,
+                    reinterpret_cast<const CudaT*>(dequant_buffer.get()), k,
+                    reinterpret_cast<const CudaT*>(a_data) + static_cast<int64_t>(r0) * k, k, &zero, staged, cols,
+                    GetDeviceProp(), UseTF32()));
+                ORT_RETURN_IF_ERROR(LaunchSwiGLUBlock4<T>(
+                    stream, rows, cols, reinterpret_cast<const T*>(staged), cols,
+                    reinterpret_cast<T*>(out_data + static_cast<int64_t>(r0) * (n / 2) + c0 / 2), n / 2));
+              }
+            }
+          }
+          // Only the first slice can be rejected (all slices share the arguments that are checked), so a failure
+          // leaves no partial output behind.
+        }
+        if (dequantized) {
+          last_compute_workspace_bytes_.store(scratch_bytes + swiglu_staging_bytes, std::memory_order_relaxed);
           if (fpA_intB_debug) {
             std::cout << "[fpA_intB_debug] M=" << m << " N=" << n << " K=" << k << " nbits=" << nbits_
                       << " block_size=" << block_size_ << " kernel=dequant+cuBLAS" << std::endl;
           }
-          const CudaT alpha = onnxruntime::cuda::OrtToCudaType<T>::FromFloat(1.f);
-          const CudaT zero = onnxruntime::cuda::OrtToCudaType<T>::FromFloat(0.f);
-          CUBLAS_RETURN_IF_ERROR(cublasGemmHelper(
-              GetCublasHandle(ctx), CUBLAS_OP_T, CUBLAS_OP_N, n, m, k, &alpha,
-              reinterpret_cast<const CudaT*>(dequant_buffer.get()), k, reinterpret_cast<const CudaT*>(a_data), k,
-              &zero, out_data, n, GetDeviceProp(), UseTF32()));
           return Status::OK();
         }
       }
@@ -1563,10 +1638,14 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
         CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(aligned_a.get(), a_data, a_bytes, cudaMemcpyDeviceToDevice, stream));
         gemm_a_data = static_cast<const T*>(aligned_a.get());
       }
-      if (reinterpret_cast<uintptr_t>(out_data) % 16 != 0) {
+      // With activation="swiglu" the GEMM writes an aligned staging buffer instead (below).
+      if (!swiglu_ && reinterpret_cast<uintptr_t>(out_data) % 16 != 0) {
         aligned_y = this->template GetScratchBuffer<void>(y_bytes, this->GetComputeStream(ctx));
         gemm_out_data = static_cast<CudaT*>(aligned_y.get());
       }
+      // activation="swiglu": the GEMV epilogue writes the activated half-width rows directly. A CUTLASS tactic writes
+      // the [rows, n] product into this staging buffer for LaunchSwiGLUBlock4.
+      IAllocatorUniquePtr<void> swiglu_staging;
 
       decltype(gemmProfiler_->getBestConfig(m, gemmId_)) bestTactic;
       int tactic_m = 0;
@@ -1617,6 +1696,19 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
 
         const T* chunk_a_data = gemm_a_data + static_cast<size_t>(row_start) * static_cast<size_t>(k);
         CudaT* chunk_out_data = gemm_out_data + static_cast<size_t>(row_start) * static_cast<size_t>(n);
+        const bool stage_swiglu = swiglu_ && !bestTactic->enableCudaKernel;
+        if (swiglu_) {
+          CudaT* chunk_y = out_data + static_cast<size_t>(row_start) * static_cast<size_t>(n / 2);
+          if (stage_swiglu) {
+            if (!swiglu_staging) {
+              swiglu_staging = this->template GetScratchBuffer<void>(
+                  static_cast<size_t>(chunk_m) * static_cast<size_t>(n) * sizeof(T), this->GetComputeStream(ctx));
+            }
+            chunk_out_data = static_cast<CudaT*>(swiglu_staging.get());
+          } else {
+            chunk_out_data = chunk_y;
+          }
+        }
 
         if (bestTactic->enableCudaKernel) {
           void const* pre_quant_scale_ptr = nullptr;
@@ -1629,6 +1721,7 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
               alpha, rows, n, k, static_cast<int>(block_size_), cuda_kernel_type, apply_alpha_in_advance);
           params.decode_variant = bestTactic->cudaKernelVariant >= 2 ? bestTactic->cudaKernelVariant : 0;
           params.paired_k = bestTactic->cudaKernelVariant == 1;
+          params.swiglu = swiglu_;
           params.wave_aware = wave_aware_gemv_;
           params.tensor_core = tensor_core_gemv_;
           const auto& device_prop = GetDeviceProp();
@@ -1653,7 +1746,9 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
             // TEST verification hook only. Relaxed ordering is sufficient: the pilot's single-threaded
             // tests only read this after the compute call has returned, so no cross-thread happens-before
             // relationship needs to be established here.
-            last_compute_workspace_bytes_.store(workspace_size, std::memory_order_relaxed);
+            last_compute_workspace_bytes_.store(
+                workspace_size + (swiglu_staging ? static_cast<size_t>(chunk_m) * n * sizeof(T) : 0),
+                std::memory_order_relaxed);
           }
 
           weightOnlyGemmRunner_->gemm(
@@ -1670,6 +1765,11 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
               reinterpret_cast<char*>(workspace_buffer.get()),
               workspace_size,
               stream);
+        }
+        if (stage_swiglu) {
+          ORT_RETURN_IF_ERROR(LaunchSwiGLUBlock4<T>(
+              stream, rows, n, reinterpret_cast<const T*>(chunk_out_data), n,
+              reinterpret_cast<T*>(out_data + static_cast<size_t>(row_start) * static_cast<size_t>(n / 2)), n / 2));
         }
       }
 

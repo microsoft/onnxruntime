@@ -265,6 +265,13 @@ ops without translation.
 | `rotary_offset` | INT | `0` | **new — §12.5** |
 | `kv_cache_layout` | STRING | `"SEPARATE"` | **new — §12**; `SEPARATE` \| `LATENT` |
 | `qk_output` | INT | `0` | **new — §11**; `0` none, `1` pre-softmax, `2` post-softmax |
+| `output_gate_packed` | INT | `0` | **new**; `1`: the packed QKV `query` carries the `output_gate` after V (below) |
+
+`output_gate_packed = 1` lets one projection produce Q, K, V and the sigmoid output gate (Muse Glimmer's
+`attn * sigmoid(gate_proj(x))`): each packed `query` row is `(num_heads + 2 * kv_num_heads + num_heads) * head_size`
+wide and its last `num_heads * head_size` channels are the gate, read in place with the row stride (the `output_gate`
+input must then be absent). At decode this saves one GEMV launch per layer and lets the merged GEMV fill the GPU
+better. Packed QKV and `SEPARATE` only.
 
 `k_cache_dtype` and `v_cache_dtype` name the *logical* element type of each cache. Every value is
 spelled as the ONNX element type it denotes. `""` — the default — means the cache tensor's own
@@ -757,6 +764,11 @@ tensor, so a whole head is resident when its channel pairs are packed into nibbl
 elementwise path remains for native, INT8, and FP8 caches. Both paths reuse the explicit/derived
 slot resolvers and skip negative or out-of-range write slots.
 
+When the fused QK-Norm / RoPE prologue runs (§7) with derived slots (no `slot_mapping`) and a native or INT8
+cache, the prologue stores K and V itself: its K-head blocks quantize the normalized, rotated values they already
+hold, and extra V-head blocks copy V, with the same slot rules and rounding as `ReshapeAndCache`, which is then
+skipped (one launch per layer instead of two). `ORT_PAGED_FUSED_KV_STORE=0` restores the separate kernel.
+
 ### 8.5 Read path
 
 Phase 2 (correctness first): **dequantize-on-gather**. The MEA fallback already materializes a
@@ -813,17 +825,33 @@ when reusing a directory configured with the feature disabled. INT8 kernels are 
 >
 > - **Both §8.5 read paths are implemented.** Multi-token steps normally use
 >   `GatherAndExpandPagedKVCache` to dequantize while gathering, and the Flash varlen path uses the
->   gathered grouped layout. A metadata-bounded speculative step of 2–8 query tokens uses paged XQA
+>   gathered grouped layout. A metadata-bounded speculative step of 2–8 query tokens (2–16 for the
+>   BF16-query / INT8-cache H128 group-16 specialization and the GQA kernel below) uses paged XQA
 >   directly: H256 supports causal and non-causal attention at `group_size = 6` with matching native
 >   FP16/BF16 query and cache types, FP16 query/output with an INT8/FP8 cache, or FP16 query/output
 >   with a `PER_CHANNEL` INT4 cache, plus BF16 query/output with an INT8 cache at
 >   `group_size ∈ {6, 16}`; causal H128 supports FP16/BF16 query/output with an INT8 cache and
->   BF16 query/output with a `PER_CHANNEL` INT4 cache at `group_size = 6`.
+>   BF16 query/output with a `PER_CHANNEL` INT4 cache at `group_size = 6`, plus BF16 query/output
+>   with an INT8 cache at `group_size = 16`.
 >   Quantized `PER_CHANNEL` K scales reach XQA when scale folding is enabled. INT4 with `PER_TENSOR`
 >   scales, unsupported BF16-query INT4 head sizes, and disabled per-channel folding use portable paged decode for
 >   metadata-bounded speculative steps. Non-causal H128 multi-token steps use a portable or gathered
 >   backend. Single-token decode reads and
 >   dequantizes the cache in place through XQA when eligible or `PagedDecodeSplitKV` otherwise.
+> - **Split-KV tensor-core GQA kernel** (`paged_gqa_decode.cu`, debug name `GQA_TC_DECODE`): BF16
+>   query/output, an INT8 or packed `PER_CHANNEL` INT4 cache, head size 128, a 16-row query group per
+>   KV head (group 8 or 16), `PER_CHANNEL` K (folded into Q) and V scales, block sizes that are
+>   multiples of 32, no softcap, sinks or tree. It replaces XQA inside the XQA decode path for
+>   single-token decode and causal speculative verification of up to 16 query tokens, and also serves
+>   steps that have no XQA kernel (INT4 at group 16, INT8 blocks that are not a multiple of 128,
+>   group-8 verification). Grid (splits, KV heads, query tokens): each 4-warp CTA runs FP16
+>   `mma.sync` over exactly converted INT8 / INT4 keys (Q and K dimensions permuted so K fragments load
+>   straight from global memory) and values (converted into shared memory, read with
+>   `ldmatrix.trans`); the split count depends only on static shapes, so CUDA graphs replay it while
+>   the context grows, and a combine kernel applies the V scale and the output gate with the rounding
+>   of `PagedVScaleOutputGateKernel`. `ORT_PAGED_GQA_DECODE=0` keeps XQA. On H200 (Muse Glimmer 1.5,
+>   INT8 cache, 52 layers) single-stream decode goes from 150.5 to 160.8 tok/s against XQA, and from
+>   137.7 to 149.7 tok/s after a 32K-token prompt.
 > - **Tree speculative verification (`tree_parent_ids`) provider limits:** `tree_parent_ids` is
 >   supported on CUDA only (both `PagedXqaSpecDec` for eligible geometries when XQA is enabled and
 >   `PagedDecodeSplitKV` portable paged decode otherwise) up to 32 tokens per tree sequence; it is
@@ -865,7 +893,8 @@ when reusing a directory configured with the feature disabled. INT8 kernels are 
 > query/output with an INT8 cache at `head_size = 256, group_size ∈ {6, 16}` when
 > `attention_metadata` bounds the longest query to 2–8 tokens. Additional causal H128 specializations
 > cover FP16/BF16 query/output with an INT8 cache and BF16 query/output with a `PER_CHANNEL` INT4
-> cache at `group_size = 6`. BF16 H128 INT4 also has a single-token decode specialization. These kernels
+> cache at `group_size = 6`, and BF16 query/output with an INT8 cache at `group_size = 16` (32 query /
+> 2 KV heads, e.g. Muse Glimmer). BF16 H128 INT4 also has a single-token decode specialization. These kernels
 > write packed token-major output and support ragged batches. A
 > native FP16-cache specialization additionally covers `head_size = 256, group_size = 6`, the
 > Qwen3.8 full-attention geometry, when `attention_metadata` proves one-token-per-sequence decode
@@ -926,7 +955,8 @@ when reusing a directory configured with the feature disabled. INT8 kernels are 
 >   full prefill) and a wrong heuristic only costs speed. That is what removes the D→H sync.
 > - **Multi-token XQA gating.** The speculative H256 XQA specializations (`group_size = 6`, plus
 >   `group_size ∈ {6, 16}` for BF16-query/INT8-cache), as well as the causal
->   FP16/BF16-query INT8-cache and BF16-query INT4-cache H128/group-6 specializations, are gated on the `attention_metadata` query
+>   FP16/BF16-query INT8-cache and BF16-query INT4-cache H128/group-6 specializations and the BF16-query INT8-cache
+>   H128/group-16 specialization, are gated on the `attention_metadata` query
 >   bound being in `[2, 8]`, *not* on `token_count <= batch_size`: a zero-heavy ragged step can
 >   satisfy the aggregate test while still carrying a multi-token
 >   sequence, and a step with more tokens than sequences is equally valid. Nothing about the gate is

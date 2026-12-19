@@ -48,6 +48,7 @@ Source files:
 | `bits` | Quantization bit width: `2`, `4`, or `8`. |
 | `block_size` | Power-of-two quantization group size along `K`, at least 16. Fast-path support varies by bit width. One scale (and optional zero point) per group. |
 | `accuracy_level` | Minimum accuracy level for internal handling of `A`; default `0` means unset. |
+| `activation` | Optional fused activation. `"swiglu"`: the `N` rows alternate blocks of 4 gate and 4 up rows and `Y = SiLU(gate) * up` has `N / 2` columns (CUDA only; INT4 fpA_intB path in the SM80 layout, no bias; §6.8). |
 | `weight_prepacked` | CUDA fpA_intB weight-layout selector. `0` (default): `B` is in standard MatMulNBits layout and may be runtime-prepacked. `1`: `B` is already prepacked in the CUDA SM80 fpA_intB layout. `2`: `B` is prepacked in the CUDA SM90 (Hopper) fpA_intB layout, consumed by the native SM90 kernel (requires an SM90 device and `block_size` in {64, 128}). The native SM90 kernel is not compiled on Windows/MSVC builds (CUDA 13 host stubs hit MSVC `C2719` with over-aligned TMA parameters — see [moe_qmoe.md §14.1](./moe_qmoe.md)); on those builds the default `0`/`1` layouts run the SM80 compatibility kernel on Hopper instead. |
 
 | Input | Index | Notes |
@@ -923,7 +924,8 @@ accumulation) and the 1-8 activation rows the B operand, so all activation rows 
   (`-25.1% / -25.6% / -23.5%`) on `top16`, and `14.42 / 14.51 / 14.92 ms` to
   `10.71 / 10.87 / 11.23 ms` (`-25.7% / -25.1% / -24.7%`) on `top08`.
 
-### 6.6 Large-M INT8: dequantize once + cuBLAS (SM 9.0 default)
+
+### 6.6 Large-M INT8 and INT4: dequantize once + cuBLAS (SM 9.0 default)
 
 The CUTLASS mixed-input GEMM converts every weight again for each row chunk
 (§6.2) and reaches about 300 TFLOPS on H200, where a BF16 cuBLAS GEMM on the same
@@ -1023,7 +1025,88 @@ and run one cuBLAS GEMM instead of the CUTLASS launches.
   8192, `-11.5% / -11.2% / -10.7%` at 32768 against the baseline provider built
   without #33689); prompts under 512 tokens are unchanged.
 
+#### INT4 weights
+
+Symmetric INT4 nodes in the SM80 interleaved layout (`block_size` 32, 64 or 128, `N % 64 == 0`) take the same route.
+`dequantize_kernel` in [dispatcher.h](../../../onnxruntime/contrib_ops/cuda/llm/fpA_intB_gemv/dispatcher.h) reuses the
+GEMV kernel's indexing, interleaved converter and layout mapper, so `out[c][j]` is exactly the weight the GEMV
+multiplies with activation `j` of column `c`, rounded the same way (converter output times the scale in the activation
+type). An INT4 matrix expands 4x, so the route works in column slices: each slice is the largest multiple of 64 columns
+whose `[cols, K]` copy fits the 256 MiB scratch cap (`FpAIntBDequantGemmSliceColumns`); a slice is dequantized and its
+output columns written by one cuBLAS GEMM (`ldc = N`), and the next slice reuses the scratch in stream order. The
+estimators charge one slice. Muse Glimmer 1.5 (H200, BF16, `gate_up` `39936 x 6656` in two slices, `down`
+`6656 x 19968` in one): 32K-token prefill went from 6475 to 9432 tok/s at 4096-row chunks and 10020 tok/s at 8192-row
+chunks; the CUTLASS INT4 GEMMs had reached about 360 TFLOPS, the BF16 cuBLAS GEMMs reach 650-770. The KLD of the full
+model against its BF16 reference is unchanged (0.01518 vs. 0.01529).
+
 ---
+
+### 6.7 Tensor-core INT4 GEMV for 2-16 rows (SM 9.x)
+
+From `M = 2` on, the scalar INT4 GEMV is issue bound for the same reason as INT8
+(every weight is converted and multiplied once per activation row), and the
+profiled CUTLASS tactics use 16-row tiles at a fraction of the DRAM bandwidth.
+For BF16 activations and symmetric group-32 INT4 weights in the SM80
+interleaved layout, `LaunchBf16Int4TcGemv`
+([dispatcher_bf16_int4.cu](../../../onnxruntime/contrib_ops/cuda/llm/fpA_intB_gemv/dispatcher_bf16_int4.cu))
+serves `2 <= M <= 16` rows on SM 9.x when `Params::tensor_core` is set; the
+dispatcher calls it ahead of the scalar kernel, so the tactic profiler (§6.3)
+compares it with CUTLASS for the `M` buckets up to 16 (the CUDA-kernel tactic serves
+`M = 16` only where this kernel applies, `canUseInt4TensorCoreGemv`). Single-row decode
+keeps the scalar kernel's tuned variants. With two row tiles (9-16 rows) the tile
+configuration follows the shape: wide `N` (at least 32768) uses 4 warps with 4 blocks
+per SM, deep `K` (at least 16384) one column tile per block, and mid-size `K` with
+`N < 16384` a 4-stage pipeline (H200, Muse Glimmer 16-row verification: 0.75 ms less
+per step than the default tile configuration).
+
+- **Mapping.** The weights are the A operand of `mma.sync.m16n8k16` (BF16,
+  FP32 accumulation) and one or two 8-row tiles of activations the B operand,
+  with the lane mapping and dequantization of the SM 12.x short GEMM in the same
+  file (`(c - 8) * scale` rounded to BF16 once, as the scalar kernel does).
+- **Pipelining.** Each block covers two 16-column tiles (one when `N % 32 != 0`)
+  with eight warps that split K into 128-wide steps; each warp keeps two steps
+  of weight and scale loads in flight, while the activations (L2 resident) are
+  loaded just before use so they take no pipeline registers. Partial sums are
+  reduced through shared memory in a fixed order, so a row's result does not
+  depend on `M`.
+- **Programmatic dependent launch.** The first weight stages load before
+  `griddepcontrol.wait`; activations are read and the output written after it.
+- **Effect.** On H200 with the Muse Glimmer projections at `M = 8` (an 8-row
+  speculative verification step): q/k/v/gate (N 8704, K 6656) 33 -> 21 us,
+  o (6656 x 4096) 21 -> 10 us, gate/up (39936 x 6656) 71 -> 55 us and down
+  (6656 x 19968) 59 -> 33 us, against the previously selected scalar or CUTLASS
+  kernels. The tactic selection version was bumped to 6 so cached tactics are
+  re-profiled, and to 7 when `M = 16` started to admit this kernel.
+
+### 6.8 Fused SwiGLU (`activation = "swiglu"`)
+
+A gate/up projection followed by the default `SwiGLU` can run as one MatMulNBits
+whose rows alternate blocks of 4 gate and 4 up rows (`[g0..g3, u0..u3, g4..g7,
+u4..u7, ...]`). Blocks of 4 match the SM80 interleaved layout, where each group of
+4 output columns is one contiguous chunk, so an offline builder can permute either
+the logical rows or the prepacked chunks.
+
+- **GEMV epilogues.** The scalar kernel reduces a tile of whole 8-column blocks and
+  writes `SwiGluActivation(bf16(gate), bf16(up))` to row stride `N / 2`; the INT4
+  tensor-core GEMV pairs lane `g < 4` (gate columns `g`, `g + 8` of its 16-column
+  tile) with lane `g + 4` (`__shfl_xor` 16). Both round the projections to the
+  activation type first, so the result is bit-identical to the unfused graph. The
+  paired-K and INT8 tensor-core GEMVs and the SM 12.x short GEMMs have no fused
+  epilogue and are skipped.
+- **Other routes.** A CUTLASS tactic writes the `[rows, N]` product of each launch
+  into a staging buffer, and the dequantize + cuBLAS route (§6.6) one column slice
+  (a multiple of 64 columns) of at most the rows per launch at a time; a vectorized
+  `LaunchSwiGLUBlock4` kernel then writes the activated half-width columns into `Y`.
+  The staging buffer is declared as a second workspace slot and counted in the
+  Level-1 estimate.
+- **Scope.** INT4 weights on the fpA_intB path in the SM80 layout (`weight_prepacked`
+  0 or 1; the SM90 layout's GEMV tiles cover fewer than 8 columns), `N % 8 == 0`, no
+  bias. The CPU, WebGPU and JS kernels reject the attribute, and the DML, QNN, WebNN,
+  OpenVINO and MIGraphX execution providers do not claim such nodes; the MatMulNBits
+  bias, MLP, QKV and QLoRA fusions leave them alone.
+- **Effect.** Muse Glimmer 1.5 30B on H200 (52 gate/up projections, N 39936):
+  single-stream decode +2.2% (156 -> 160 tok/s), 16-row speculative verification
+  +0.8%, with identical greedy tokens.
 
 ## 7. Bias Handling
 
@@ -1153,6 +1236,22 @@ present. `ComputeInternal` then:
   not depend on the row count, the launch configuration must follow the grid
   size, and launches outside the gate must use the scalar kernel. The tests skip
   on devices other than SM 9.0.
+- fpA_intB tensor-core INT4 GEMV (§6.7), in
+  [onnxruntime/test/contrib_ops/cuda_kernels/fpA_intB_gemv_int4_tensor_core_test.cc](../../../onnxruntime/test/contrib_ops/cuda_kernels/fpA_intB_gemv_int4_tensor_core_test.cc)
+  (`Int4TensorCoreGemvTest.*`): one-hot activations at every K position must
+  match the scalar kernel for one and two row tiles and both column-tile widths,
+  random activations for 2-16 rows are compared with a double-precision
+  reference (including each 9-16-row tile configuration), a row's result must not
+  depend on the row count, and single-row, non-SM-9.x or `tensor_core = false`
+  launches must use the scalar kernel. `FusedSwiGluMatchesUnfusedOutputs` checks
+  the fused SwiGLU epilogues of the scalar and tensor-core kernels against the
+  unfused outputs. The tests report SM 9.0 to the dispatcher, so they run on any
+  SM 8.0+ device.
+- Fused SwiGLU through the operator (§6.8), in
+  [matmul_nbits_fpa_intb_layout_test.cc](../../../onnxruntime/test/contrib_ops/matmul_nbits_fpa_intb_layout_test.cc)
+  (`MatMulNBitsFpAIntBLayoutTest.Bf16Int4SwiGluActivationMatchesUnfusedProjection`:
+  the GEMV, CUTLASS and dequantize + cuBLAS routes against the unfused projection)
+  and `MatMulNBits.ActivationRejectedByCpuKernel`.
 - GEMV profiling baselines and methodology are recorded in
   [qmoe_gemv_experiments.md](qmoe_gemv_experiments.md) and, for small-`M`
   MatMulNBits GEMV, in

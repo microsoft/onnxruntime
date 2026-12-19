@@ -17,6 +17,8 @@
 #include "contrib_ops/cuda/llm/fpA_intB_gemv/fpA_intB_gemv.h"
 #include "contrib_ops/cuda/llm/fpA_intB_gemv/details.h"
 #include "contrib_ops/cuda/llm/fpA_intB_gemv/int8_tc_gemv.cuh"
+#include "contrib_ops/cuda/math/swiglu_activation.cuh"
+#include "core/providers/cuda/cu_inc/pdl.cuh"
 #include "core/common/common.h"
 #include "core/providers/cuda/shared_inc/cuda_utils.h"
 
@@ -227,7 +229,8 @@ __device__ __forceinline__ T warp_reduce_sum(T& val) {
 template <typename Details, int CtaM, int CtaN, int Threads, bool EnableBias, bool ApplyAlphaInAdvance,
           typename AccT = typename MathWrapper<typename Details::TypeDetailsA>::Type,
           bool RoundInt2ProjectionBeforeBias = false>
-__device__ __forceinline__ void epilogue(void* out, int stride, void* tile_acc, void* bias, float alpha) {
+__device__ __forceinline__ void epilogue(void* out, int stride, void* tile_acc, void* bias, float alpha,
+                                         bool swiglu = false) {
   using Type = typename MathWrapper<typename Details::TypeDetailsA>::Type;
   static constexpr int Interleave = Details::kInterleave;
   static constexpr int ThreadsPerInterleavedTile = Details::kThreadsPerInterleavedTile;
@@ -249,6 +252,28 @@ __device__ __forceinline__ void epilogue(void* out, int stride, void* tile_acc, 
     }
   }
   __syncthreads();
+  if constexpr (!EnableBias && !RoundInt2ProjectionBeforeBias && (CtaN * Interleave) % 8 == 0) {
+    if (swiglu) {
+      // Blocks of 4 gate and 4 up columns: output column 4 j + i = SwiGLU(column 8 j + i, column 8 j + 4 + i), each
+      // rounded to the activation type first like a separate MatMulNBits + SwiGLU. `out` is the half-width row base.
+      constexpr int Half = CtaN * Interleave / 2;
+      for (int ii = tid; ii < CtaM * Half; ii += Threads) {
+        const int m = ii / Half, o = ii % Half;
+        const int gate = (o >> 2) * 8 + (o & 3);
+        float g = 0.f, u = 0.f;
+#pragma unroll
+        for (int jj = 0; jj < WarpNum; ++jj) {
+          g += shmem[jj * CtaM * CtaN * Interleave + m * CtaN * Interleave + gate];
+          u += shmem[jj * CtaM * CtaN * Interleave + m * CtaN * Interleave + gate + 4];
+        }
+        const float g_t = static_cast<float>(static_cast<Type>(ApplyAlphaInAdvance ? g : alpha * g));
+        const float u_t = static_cast<float>(static_cast<Type>(ApplyAlphaInAdvance ? u : alpha * u));
+        reinterpret_cast<Type*>(out)[m * stride + o] = static_cast<Type>(
+            onnxruntime::contrib::cuda::SwiGluActivation<Type>(g_t, u_t, 0.f, 1.f, 0.f));
+      }
+      return;
+    }
+  }
 #pragma unroll
   for (int ii = tid; ii < CtaM * CtaN * Interleave; ii += Threads) {
     int m = ii / (CtaN * Interleave), n = ii % (CtaN * Interleave);
@@ -284,13 +309,29 @@ __device__ __forceinline__ void fill(void* tile, T v) {
 template <typename Details, int CtaM, int CtaN, int Threads, int GroupSize, bool EnableActScale, bool EnableZero,
           bool EnableBias, bool ApplyAlphaInAdvance, typename TypeA = typename Details::TypeDetailsA::Type>
 __global__ void kernel(TypeA* act, TypeA* act_scale, uint8_t* weight, TypeA* scales, TypeA* zeros, TypeA* bias,
-                       TypeA* out, float alpha, int m, int n, int k) {
+                       TypeA* out, float alpha, int m, int n, int k, bool swiglu = false) {
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   // Lets a programmatic-dependent-launch successor (the hyper-connection down kernel) start and prefetch its constant
   // weights while this kernel runs; it reads our output only after griddepcontrol.wait. No-op for plain launches.
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750))
+  // Under programmatic dependent launch, pull this block's first weight tile toward L2 while the producer of the
+  // activations finishes, then wait for it (a no-op for a plain launch).
+#if (__CUDA_ARCH__ >= 900)
+  {
+    constexpr int kPrefetchBytes = Details::kStepK * Threads / Details::kElemsPerByteW;
+    const int64_t first = static_cast<int64_t>(blockIdx.y) * CtaN * k * Details::kInterleave / Details::kElemsPerByteW;
+    const int64_t row_bytes = static_cast<int64_t>(k) * Details::kInterleave / Details::kElemsPerByteW;
+    for (int i = 0; i < CtaN; ++i) {
+      const int64_t off = first + i * row_bytes + static_cast<int64_t>(threadIdx.x) * 128;
+      if (threadIdx.x * 128 < kPrefetchBytes) {
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(weight + off));
+      }
+    }
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+  }
+#endif
   // ArgType          ArgName          DataType           Shape                 Layout
   // input            act              fp16/bf16          [m, k]                RowMajor
   // input            act_scale        fp16/bf16          [1, k]                RowMajor
@@ -342,7 +383,11 @@ __global__ void kernel(TypeA* act, TypeA* act_scale, uint8_t* weight, TypeA* sca
       (GroupSize != 0 ? real_offset_k / GroupSize * n : 0) + real_offset_n,
       (GroupSize != 0 ? CtaK / Details::kInterleave / GroupSize * n : 0), Details::kInterleave);
 
-  out += offset_m * n + tile_id_n * CtaN * Details::kInterleave;
+  if (swiglu) {
+    out += offset_m * (n / 2) + tile_id_n * CtaN * Details::kInterleave / 2;
+  } else {
+    out += offset_m * n + tile_id_n * CtaN * Details::kInterleave;
+  }
   if constexpr (EnableBias) {
     bias += tile_id_n * CtaN * Details::kInterleave;
   }
@@ -375,9 +420,104 @@ __global__ void kernel(TypeA* act, TypeA* act_scale, uint8_t* weight, TypeA* sca
       mma<Details, 1, CtaN, StepK>(tile_acc + i * CtaN, tile_w_pack2, tile_a);
     }
   }
-  epilogue<Details, CtaM, CtaN, Threads, EnableBias, ApplyAlphaInAdvance>(out, n, tile_acc, bias, alpha);
+  epilogue<Details, CtaM, CtaN, Threads, EnableBias, ApplyAlphaInAdvance>(out, swiglu ? n / 2 : n, tile_acc, bias,
+                                                                          alpha, swiglu);
 #endif
 }
+
+// Dequantizes scale-only groupwise weights in the interleaved layout of Details into a row-major [n_cols, k] matrix of
+// the activation type, so that a large-M product can run as one cuBLAS GEMM. The indexing mirrors `kernel` above, so
+// out[c][j] is exactly the weight that the GEMV multiplies with activation j of output column c, and the value is
+// rounded the same way (converter output times the scale in the activation type). `weight` and `scales` point at the
+// first column of a slice of whole blocks (CtaN * kInterleave columns); `scales` keeps the row stride scale_stride.
+template <typename Details, int CtaN, int Threads, int GroupSize, typename TypeA = typename Details::TypeDetailsA::Type>
+__global__ void __launch_bounds__(Threads)
+    dequantize_kernel(const uint8_t* __restrict__ weight, const TypeA* __restrict__ scales, TypeA* __restrict__ out,
+                      int scale_stride, int k) {
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800))
+  using AccessTypeW = typename Details::AccessTypeW;
+  static constexpr int StepK = Details::kStepK;
+  static constexpr int CtaK = StepK * Threads;
+  static constexpr int kBytesW = StepK / Details::kElemsPerByteW;
+  static constexpr int kTile = Details::LayoutDetails::kTileSize;
+  static_assert((CtaK / Details::kInterleave) % GroupSize == 0 && GroupSize % StepK == 0);
+  static_assert(kBytesW % sizeof(AccessTypeW) == 0 && (StepK * sizeof(TypeA)) % 16 == 0);
+  typename Details::LayoutDetails::Mapper mapper;
+  const int interleaved_k = k * Details::kInterleave;
+  const int tid = threadIdx.x;
+  const int interleaved_offset_n = blockIdx.x * CtaN;
+  const int real_offset_n = interleaved_offset_n * Details::kInterleave + ((tid * StepK / kTile) % Details::kInterleave);
+  const int real_offset_k = (tid * StepK / (Details::kInterleave * kTile)) * kTile + ((tid * StepK) % kTile);
+  for (int idx_k = tid * StepK, iter = 0; idx_k < interleaved_k; idx_k += CtaK, ++iter) {
+    const int k0 = real_offset_k + iter * (CtaK / Details::kInterleave);
+#pragma unroll
+    for (int i = 0; i < CtaN; ++i) {
+      const int col = real_offset_n + i * Details::kInterleave;
+      alignas(16) uint8_t quantized[kBytesW];
+      const AccessTypeW* src = reinterpret_cast<const AccessTypeW*>(
+          weight + (static_cast<int64_t>(interleaved_offset_n + i) * interleaved_k + idx_k) / Details::kElemsPerByteW);
+#pragma unroll
+      for (int a = 0; a < static_cast<int>(kBytesW / sizeof(AccessTypeW)); ++a) {
+        reinterpret_cast<AccessTypeW*>(quantized)[a] = src[a];
+      }
+      TypeA scale = scales[static_cast<int64_t>(k0 / GroupSize) * scale_stride + col];
+      TypeA w[StepK];
+      dequantize<Details, 1, StepK, false, false>(w, quantized, &scale, nullptr, 1.f);
+      alignas(16) TypeA ordered[StepK];
+#pragma unroll
+      for (int j = 0; j < StepK; ++j) {
+        ordered[j] = w[mapper(j)];
+      }
+      uint4* dst = reinterpret_cast<uint4*>(out + static_cast<int64_t>(col) * k + k0);
+#pragma unroll
+      for (int v = 0; v < static_cast<int>(StepK * sizeof(TypeA) / 16); ++v) {
+        dst[v] = reinterpret_cast<const uint4*>(ordered)[v];
+      }
+    }
+  }
+#endif
+}
+
+// Columns per block of dequantize_kernel launches (a slice must hold whole blocks).
+template <typename Details>
+constexpr int dequantize_block_columns() {
+  return 4 * Details::kInterleave;
+}
+
+template <typename Details>
+bool launch_dequantize_interleaved(const void* weight, const void* scales, void* out, int n_cols, int k,
+                                   int group_size, int scale_stride, cudaStream_t s) {
+  using T = typename Details::TypeDetailsA::Type;
+  constexpr int kCtaN = 4;
+  constexpr int kThreads = 128;
+  constexpr int kColumns = dequantize_block_columns<Details>();
+  static_assert(kColumns == kCtaN * Details::kInterleave);
+  if (n_cols <= 0 || n_cols % kColumns != 0 || k <= 0 || k % Details::LayoutDetails::kTileSize != 0) {
+    return false;
+  }
+  const dim3 grid(n_cols / kColumns);
+  const auto* w = static_cast<const uint8_t*>(weight);
+  const auto* sc = static_cast<const T*>(scales);
+  auto* o = static_cast<T*>(out);
+  switch (group_size) {
+    case 32:
+      dequantize_kernel<Details, kCtaN, kThreads, 32><<<grid, kThreads, 0, s>>>(w, sc, o, scale_stride, k);
+      break;
+    case 64:
+      dequantize_kernel<Details, kCtaN, kThreads, 64><<<grid, kThreads, 0, s>>>(w, sc, o, scale_stride, k);
+      break;
+    case 128:
+      dequantize_kernel<Details, kCtaN, kThreads, 128><<<grid, kThreads, 0, s>>>(w, sc, o, scale_stride, k);
+      break;
+    default:
+      return false;
+  }
+  return cudaGetLastError() == cudaSuccess;
+}
+
+#define INSTANTIATE_DEQUANTIZE_INTERLEAVED(A, B, Layout, ConverterInterleave, KTile)                    \
+  template bool launch_dequantize_interleaved<KernelDetails<A, B, Layout, ConverterInterleave, KTile>>( \
+      const void*, const void*, void*, int, int, int, int, cudaStream_t);
 
 // Physical half2 index, in the converter's output order, of the activation half2 pair `q` (logical K
 // elements 2q and 2q + 1). The layout mapper keeps element pairs adjacent (group size is even).
@@ -532,9 +672,17 @@ void exec_kernel(Params& params, cudaStream_t s) {
   if (params.m % CtaM || params.n % (CtaN * Details::kInterleave)) {
     ORT_THROW("launch failed");
   }
+  // The fused SwiGLU epilogue needs whole blocks of 4 gate + 4 up columns in every tile and no bias.
+  if (params.swiglu && (EnableBias || (CtaN * Details::kInterleave) % 8 != 0)) {
+    ORT_THROW("fpA_intB GEMV: fused SwiGLU is unsupported for this tile");
+  }
   dim3 grid(params.m / CtaM, params.n / (CtaN * Details::kInterleave));
   dim3 block(Threads);
-  kernel<Details, CtaM, CtaN, Threads, GroupSize, EnableActScale, EnableZero, EnableBias, ApplyAlphaInAdvance><<<grid, block, 0, s>>>(
+  static onnxruntime::cuda::CudaPerDeviceFlag image_flag;
+  const cudaError_t launch_status = (onnxruntime::cuda::LaunchKernelPdl(
+      image_flag,
+      kernel<Details, CtaM, CtaN, Threads, GroupSize, EnableActScale, EnableZero, EnableBias, ApplyAlphaInAdvance>,
+      grid, block, 0, s,
       reinterpret_cast<T*>(params.act),
       reinterpret_cast<T*>(params.act_scale),
       reinterpret_cast<uint8_t*>(params.weight),
@@ -543,7 +691,10 @@ void exec_kernel(Params& params, cudaStream_t s) {
       reinterpret_cast<T*>(params.bias),
       reinterpret_cast<T*>(params.out),
       params.alpha,
-      params.m, params.n, params.k);
+      params.m, params.n, params.k, params.swiglu));
+  if (launch_status != cudaSuccess) {
+    ORT_THROW("fpA_intB GEMV launch failed: ", cudaGetErrorString(launch_status));
+  }
   if (params.debug) {
     std::printf("[fpA_intB_debug] GEMV launch: paired_k=0 M=%d CtaN=%d\n", params.m, CtaN);
     std::fflush(stdout);
@@ -575,7 +726,7 @@ void dispatcher(Params& params, cudaStream_t s) {
   if constexpr (Details::kStepK == 32 && Details::kInterleave == 4 && !EnableZero && !EnableBias &&
                 !EnableActScale && !ApplyAlphaInAdvance && CtaNLargeM == 4 &&
                 std::is_same_v<typename Details::TypeDetailsA, FP16DetailsA>) {
-    if (params.paired_k && params.m >= 5 && params.m <= 8) {
+    if (params.paired_k && !params.swiglu && params.m >= 5 && params.m <= 8) {
       if (params.m == 8) {
         exec_kernel_paired<Details, 8, CtaNLargeM, 128, GroupSize>(params, s);
       } else if (params.m == 7) {
@@ -606,7 +757,25 @@ void dispatcher(Params& params, cudaStream_t s) {
                 Details::kStepK == 16 && Details::kUseInterleavedConverter &&
                 Details::LayoutDetails::kTileSize == 64 && !EnableZero && !EnableBias && !EnableActScale &&
                 !ApplyAlphaInAdvance) {
-    if (CanUseInt8TensorCore(params, GroupSize) && exec_kernel_tc<GroupSize>(params, s)) {
+    if (!params.swiglu && CanUseInt8TensorCore(params, GroupSize) && exec_kernel_tc<GroupSize>(params, s)) {
+      return;
+    }
+  }
+
+  // Tensor-core kernel for BF16 activations with symmetric group-32 INT4 weights in the SM80-interleaved layout at
+  // 2..16 rows on SM 9.x (dispatcher_bf16_int4.cu). The scalar kernel converts and multiplies every weight once per
+  // row, so it is issue bound from M = 2 on, while the single-row decode keeps the scalar kernel's tuned variants.
+  if constexpr (std::is_same_v<typename Details::TypeDetailsA, BF16DetailsA> &&
+                std::is_same_v<typename Details::TypeDetailsW, Int4DetailsW> && Details::kInterleave == 4 &&
+                Details::kStepK == 32 && Details::kUseInterleavedConverter &&
+                Details::LayoutDetails::kTileSize == 64 && GroupSize == 32 && !EnableZero && !EnableBias &&
+                !EnableActScale && !ApplyAlphaInAdvance) {
+    if (params.tensor_core && params.m >= 2 && params.device_sm >= 90 && params.device_sm < 100 &&
+        LaunchBf16Int4TcGemv(params, s)) {
+      if (params.debug) {
+        std::printf("[fpA_intB_debug] GEMV launch: int4 tensor_core=1 M=%d\n", params.m);
+        std::fflush(stdout);
+      }
       return;
     }
   }

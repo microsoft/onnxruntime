@@ -1919,6 +1919,134 @@ INSTANTIATE_TEST_SUITE_P(
     PagedAttentionXqaSpecDecH256Bf16Int8Group16Test,
     ::testing::Values(2, 3, 4, 5, 6, 7, 8));
 
+// The H128 BF16-query / INT8-cache specialization also covers group size 16 (32 query / 2 KV heads, as in Muse
+// Glimmer), with per-channel K/V scales folded into the query and output.
+class PagedAttentionXqaSpecDecH128Bf16Int8Group16Test
+    : public ::testing::TestWithParam<int> {};
+
+TEST_P(PagedAttentionXqaSpecDecH128Bf16Int8Group16Test, FragmentedUnevenCausalLocalWindow) {
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{
+          {onnxruntime::contrib::attention::kDisableFlashAttention, "0"},
+          {onnxruntime::contrib::attention::kDisableMemoryEfficientAttention, "0"},
+          {onnxruntime::contrib::attention::kDisableDecoderAttention, "0"},
+          {onnxruntime::contrib::attention::kEnableAttentionKernelDebugInfo, "1"},
+          {"ORT_ENABLE_XQA", "1"},
+          // The split-KV GQA kernel would otherwise take this shape (see PagedAttentionGqaDecodeH128Bf16Int8Test).
+          {"ORT_PAGED_GQA_DECODE", "0"}}};
+
+  if (DefaultCudaExecutionProvider() == nullptr) {
+    GTEST_SKIP() << "CUDA EP not available.";
+  }
+  if (GetCudaArchitecture() < 800) {
+    GTEST_SKIP() << "Speculative XQA requires compute capability 8.0 or later.";
+  }
+
+  const int query_width = GetParam();
+  IoBindingCase c;
+  c.batch_size = 3;
+  c.token_count = query_width + 1;
+  c.cumulative_seqlens_q = {0, 0, query_width, query_width + 1};
+  c.num_heads = 32;
+  c.kv_num_heads = 2;
+  c.head_size = 128;
+  c.block_size = 128;
+  c.num_blocks = 16;
+  c.max_num_blocks_per_seq = 4;
+  c.past_seqlens = {125, 257, 381};
+  c.local_window_size = 64;
+  c.bf16_query = true;
+  c.int8_cache = true;
+  c.per_channel_scales = true;
+  c.irregular_layout = true;
+  c.discriminating_attention = true;
+  c.block_table = {7, 2, 11, 4,
+                   15, 0, 9, 6,
+                   3, 14, 1, 10};
+  c.attention_metadata = {query_width, 382, 382};
+
+  const bool xqa_runnable = IsSpecDecGroup6XqaRunnable(true, true, false, 128, 16);
+
+  testing::internal::CaptureStdout();
+  RunIoBindingCase(DefaultCudaExecutionProvider(), kCudaExecutionProvider, true, false, c);
+  const std::string debug_output = testing::internal::GetCapturedStdout();
+  if (!xqa_runnable) {
+    GTEST_SKIP() << "Speculative paged XQA H128/group16 (BF16 query, INT8 cache) is not runnable "
+                    "in this build/device configuration; fallback output parity was still checked.";
+  }
+  EXPECT_NE(debug_output.find("SdpaKernel=XQA"), std::string::npos) << debug_output;
+  EXPECT_NE(debug_output.find("GqaGroupSize=16"), std::string::npos) << debug_output;
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    QueryWidths2Through16,
+    PagedAttentionXqaSpecDecH128Bf16Int8Group16Test,
+    ::testing::Values(2, 3, 4, 5, 6, 7, 8, 9, 12, 15, 16));
+
+// The split-KV tensor-core GQA kernel (paged_gqa_decode.cu) serves BF16-query / INT8-cache decode and causal
+// speculative verification with a 16-row query group per KV head (group 8 or 16, head size 128, PER_CHANNEL scales).
+// Parameters: (query width of the multi-token request, query heads, local window). Width 1 is plain decode (one
+// token per request); the first request of every case contributes no token.
+class PagedAttentionGqaDecodeH128Bf16Int8Test
+    : public ::testing::TestWithParam<std::tuple<int, int, int>> {};
+
+TEST_P(PagedAttentionGqaDecodeH128Bf16Int8Test, FragmentedUnevenCausal) {
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{
+          {onnxruntime::contrib::attention::kDisableFlashAttention, "0"},
+          {onnxruntime::contrib::attention::kDisableMemoryEfficientAttention, "0"},
+          {onnxruntime::contrib::attention::kDisableDecoderAttention, "0"},
+          {onnxruntime::contrib::attention::kEnableAttentionKernelDebugInfo, "1"},
+          {"ORT_ENABLE_XQA", "1"},
+          {"ORT_PAGED_GQA_DECODE", "1"}}};
+
+  if (DefaultCudaExecutionProvider() == nullptr) {
+    GTEST_SKIP() << "CUDA EP not available.";
+  }
+  if (GetCudaArchitecture() < 800) {
+    GTEST_SKIP() << "The GQA decode kernel requires compute capability 8.0 or later.";
+  }
+
+  const auto [query_width, num_heads, local_window] = GetParam();
+  IoBindingCase c;
+  c.batch_size = 3;
+  if (query_width == 1) {
+    c.token_count = 3;
+    c.cumulative_seqlens_q = {0, 1, 2, 3};
+  } else {
+    c.token_count = query_width + 1;
+    c.cumulative_seqlens_q = {0, 0, query_width, query_width + 1};
+  }
+  c.num_heads = num_heads;
+  c.kv_num_heads = 2;
+  c.head_size = 128;
+  c.block_size = 128;
+  c.num_blocks = 16;
+  c.max_num_blocks_per_seq = 4;
+  c.past_seqlens = {125, 257, 381};
+  c.local_window_size = local_window;
+  c.bf16_query = true;
+  c.int8_cache = true;
+  c.per_channel_scales = true;
+  c.irregular_layout = true;
+  c.discriminating_attention = true;
+  c.block_table = {7, 2, 11, 4,
+                   15, 0, 9, 6,
+                   3, 14, 1, 10};
+  c.attention_metadata = {query_width, 382, 382};
+
+  testing::internal::CaptureStdout();
+  RunIoBindingCase(DefaultCudaExecutionProvider(), kCudaExecutionProvider, true, false, c);
+  const std::string debug_output = testing::internal::GetCapturedStdout();
+  EXPECT_NE(debug_output.find("SdpaKernel=GQA_TC_DECODE"), std::string::npos) << debug_output;
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    QueryWidths1Through16,
+    PagedAttentionGqaDecodeH128Bf16Int8Test,
+    ::testing::Combine(::testing::Values(1, 2, 3, 8, 9, 15, 16), ::testing::Values(16, 32),
+                       ::testing::Values(-1, 64)));
+
 TEST(PagedAttention, Cuda_XqaSpecDecBf16Int8CacheHeadSize256Group6) {
   ScopedEnvironmentVariables scoped_env_vars{
       EnvVarMap{

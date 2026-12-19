@@ -170,6 +170,31 @@ bool dequantize_int8_interleaved(KernelType type, const void* weight, const void
   return true;
 }
 
+template <typename Details>
+bool launch_dequantize_interleaved(const void* weight, const void* scales, void* out, int n_cols, int k,
+                                   int group_size, int scale_stride, cudaStream_t s);  // dispatcher.h
+
+bool dequantize_int4_interleaved(KernelType type, const void* weight, const void* scales, void* out, int n_cols,
+                                 int k, int group_size, int scale_stride, cudaStream_t stream) {
+  const auto aligned = [](const void* p, uintptr_t a) { return reinterpret_cast<uintptr_t>(p) % a == 0; };
+  if (!aligned(weight, 16) || !aligned(out, 16) || !aligned(scales, 2) || scale_stride < n_cols) {
+    return false;
+  }
+  if (type == KernelType::BF16Int4Groupwise) {
+    return launch_dequantize_interleaved<KernelDetails<BF16DetailsA, Int4DetailsW, ColumnMajorInterleaved, true, 64>>(
+        weight, scales, out, n_cols, k, group_size, scale_stride, stream);
+  }
+  if (type == KernelType::FP16Int4Groupwise) {
+    return launch_dequantize_interleaved<KernelDetails<FP16DetailsA, Int4DetailsW, ColumnMajorInterleaved, true, 64>>(
+        weight, scales, out, n_cols, k, group_size, scale_stride, stream);
+  }
+  return false;
+}
+
+int dequantize_int4_slice_columns() {
+  return 4 * KernelDetails<BF16DetailsA, Int4DetailsW, ColumnMajorInterleaved, true, 64>::kInterleave;
+}
+
 bool dequantize_int8_interleaved_to_row_int8(KernelType type, const void* weight, const void* scales,
                                              int8_t* w_i8, float* w_scales, int n, int k, int group_size,
                                              cudaStream_t stream) {

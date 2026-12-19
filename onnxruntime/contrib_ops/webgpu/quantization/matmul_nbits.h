@@ -111,6 +111,8 @@ class MatMulNBits final : public WebGpuKernel {
     accuracy_level_ = info.GetAttrOrDefault<int64_t>("accuracy_level", 4);
     ORT_ENFORCE(bits_ == 4 || bits_ == 8 || bits_ == 2,
                 "Only 4b/8b/2b quantization is supported for MatMulNBits op, additional bits support is planned.");
+    ORT_ENFORCE(info.GetAttrOrDefault<std::string>("activation", "").empty(),
+                "MatMulNBits: the activation attribute is not supported by the WebGPU execution provider.");
   }
 
   Status ComputeInternal(onnxruntime::webgpu::ComputeContext& context) const override;

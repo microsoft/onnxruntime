@@ -112,15 +112,33 @@ constexpr const char* kFpAIntBDequantGemmMinMEnvVar = "ORT_FPA_INTB_DEQUANT_GEMM
 constexpr int kFpAIntBDequantGemmDefaultMinM = 512;
 constexpr int64_t kFpAIntBDequantGemmMaxScratchBytes = 256 * 1024 * 1024;
 
+// INT4 weights take the same route in column slices of whole dequantization blocks (a multiple of this many columns),
+// each sized to stay within kFpAIntBDequantGemmMaxScratchBytes, so any N is eligible.
+constexpr int64_t kFpAIntBDequantInt4SliceAlign = 64;
+
+// Columns per dequantized slice: all of N when the whole [N, K] copy fits the scratch cap (always the case for an
+// eligible INT8 node), else the largest multiple of kFpAIntBDequantInt4SliceAlign that does.
+inline int64_t FpAIntBDequantGemmSliceColumns(int64_t n, int64_t k, size_t element_size) {
+  const int64_t row_bytes = k * static_cast<int64_t>(element_size);
+  if (n * row_bytes <= kFpAIntBDequantGemmMaxScratchBytes) {
+    return n;
+  }
+  const int64_t cols = kFpAIntBDequantGemmMaxScratchBytes / row_bytes / kFpAIntBDequantInt4SliceAlign *
+                       kFpAIntBDequantInt4SliceAlign;
+  return std::max<int64_t>(cols, kFpAIntBDequantInt4SliceAlign);
+}
+
 // Returns the configured minimum M for nodes that can use the path, else 0.
 inline int ComputeFpAIntBDequantGemmMinM(
     int configured_min_m, int packing_sm, int64_t n, int64_t k, int64_t nbits, int64_t block_size,
     bool has_zero_points, bool has_bias, size_t element_size) {
   const bool group_ok = block_size >= 16 && (block_size & (block_size - 1)) == 0 && k % block_size == 0;
-  const bool supported = nbits == 8 && !has_zero_points && !has_bias && packing_sm == 80 && n % 16 == 0 &&
-                         k % 64 == 0 && group_ok &&
-                         n * k * static_cast<int64_t>(element_size) <= kFpAIntBDequantGemmMaxScratchBytes;
-  return supported ? configured_min_m : 0;
+  const bool common = !has_zero_points && !has_bias && packing_sm == 80 && k % 64 == 0 && group_ok;
+  const bool int8_ok = nbits == 8 && n % 16 == 0 &&
+                       n * k * static_cast<int64_t>(element_size) <= kFpAIntBDequantGemmMaxScratchBytes;
+  const bool int4_ok = nbits == 4 && n % kFpAIntBDequantInt4SliceAlign == 0 &&
+                       (block_size == 32 || block_size == 64 || block_size == 128);
+  return common && (int8_ok || int4_ok) ? configured_min_m : 0;
 }
 
 // SM120/SM89 W8A8 INT8 Tensor Core prefill: quantize activation rows to INT8 and run an INT8 cuBLAS GEMM. The option
@@ -519,6 +537,20 @@ class MatMulNBits final : public CudaKernel {
     ORT_ENFORCE(weight_prepacked == 0,
                 "weight_prepacked requires an ONNX Runtime build with onnxruntime_USE_FPA_INTB_GEMM=ON");
 #endif
+    const std::string activation = info.GetAttrOrDefault<std::string>("activation", "");
+    ORT_ENFORCE(activation.empty() || activation == "swiglu", "MatMulNBits: unsupported activation '", activation, "'");
+    swiglu_ = activation == "swiglu";
+#if USE_FPA_INTB_GEMM
+    // The fused epilogue needs every GEMV tile to cover whole blocks of 4 gate + 4 up columns. The SM80 layout
+    // (interleave 4 for INT4) guarantees that for every tile; the SM90 layout (weight_prepacked=2, interleave 1) does not.
+    ORT_ENFORCE(!swiglu_ || (has_fpA_intB_gemm_ && nbits_ == 4 && !has_bias_ && N_ % 8 == 0 &&
+                             FpAIntBPackingSmForKernel() == 80),
+                "MatMulNBits activation='swiglu' needs the fpA_intB path with INT4 weights in the SM80 layout "
+                "(weight_prepacked 0 or 1), no bias and N a multiple of 8; got bits=",
+                nbits_, ", N=", N_, ", bias=", has_bias_, ", weight_prepacked=", weight_prepacked_);
+#else
+    ORT_ENFORCE(!swiglu_, "MatMulNBits activation='swiglu' needs a CUDA build with the fpA_intB GEMM");
+#endif
   }
 
   Status ComputeInternal(OpKernelContext* context) const override;
@@ -551,8 +583,11 @@ class MatMulNBits final : public CudaKernel {
   int FpAIntBPackingSmForKernel() const;
   int64_t RequiredWeightPrepackedFormat() const;
 
-  // Bytes of the dequantized [N, K] weight copy used by the large-M INT8 route.
-  size_t DequantGemmScratchBytes() const { return static_cast<size_t>(N_) * static_cast<size_t>(K_) * sizeof(T); }
+  // Bytes of the dequantized [N, K] weight copy (one column slice of it for INT4) used by the large-M route.
+  size_t DequantGemmScratchBytes() const {
+    return static_cast<size_t>(FpAIntBDequantGemmSliceColumns(N_, K_, sizeof(T))) * static_cast<size_t>(K_) *
+           sizeof(T);
+  }
 
   int64_t FpAIntBRowsPerLaunch(int64_t m) const {
     return MatMulNBitsFpAIntBRowsPerLaunch(
@@ -587,6 +622,8 @@ class MatMulNBits final : public CudaKernel {
   mutable std::atomic<bool> is_group_index_validated_{false};
   bool has_bias_{false};
   bool has_zero_points_{false};
+  // activation = "swiglu": the N columns alternate blocks of 4 gate and 4 up columns and the output is [M, N / 2].
+  bool swiglu_{false};
   bool is_zero_points_scale_same_type_{false};
   bool force_chunked_{false};
   int64_t chunk_target_rows_{kDefaultChunkTargetRows};

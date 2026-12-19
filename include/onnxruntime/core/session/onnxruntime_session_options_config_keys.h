@@ -656,9 +656,10 @@ static const char* const kOrtSessionOptionsCudaMoeGemvTcMinRows = "ep.cuda.moe_g
 /// the threshold holds for every decode launch. Overrides ORT_QMOE_INT3_TC_MIN_ROUTES.
 static const char* const kOrtSessionOptionsCudaQmoeInt3TcMinRoutes = "ep.cuda.qmoe_int3_tc_min_routes";
 
-/// Minimum number of rows M from which the INT8 MatMulNBits (fpA_intB path, no zero points, no bias) dequantizes the
-/// weight once and runs one cuBLAS GEMM instead of the row-chunked CUTLASS mixed-input GEMM. "0" disables. Default 512
-/// on SM 9.0 and 0 (disabled) on other architectures. Overrides ORT_FPA_INTB_DEQUANT_GEMM_MIN_M.
+/// Minimum number of rows M from which the INT8 or INT4 MatMulNBits (fpA_intB path, no zero points, no bias)
+/// dequantizes the weight once (INT4: in column slices) and runs cuBLAS GEMMs instead of the row-chunked CUTLASS
+/// mixed-input GEMM. "0" disables. Default 512 on SM 9.0 and 0 (disabled) on other architectures. Overrides
+/// ORT_FPA_INTB_DEQUANT_GEMM_MIN_M.
 static const char* const kOrtSessionOptionsCudaFpAIntBDequantGemmMinM = "ep.cuda.fpa_intb_dequant_gemm_min_m";
 
 /// "1" lets 8-bit MatMulNBits nodes with the default accuracy_level 0 take the SM 12.0 W8A8 INT8 Tensor Core prefill

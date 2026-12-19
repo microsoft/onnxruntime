@@ -81,6 +81,11 @@ template <typename T>
 Status LaunchMaskInvalidTreeRowOutputs(T* output, const int32_t* tree_row_invalid,
                                        const int32_t* cumulative_seqlens_q, int batch_size,
                                        int v_hidden_size, cudaStream_t stream);
+// output = T(output * T(sigmoid(gate))) elementwise over `count` elements: the 'output_gate' epilogue of the
+// standard (non-relative) path, rounded like a Sigmoid node followed by a Mul node in T.
+template <typename T>
+Status LaunchSigmoidOutputGate(T* output, const T* gate, int64_t count, int64_t row_size, int64_t gate_stride,
+                               cudaStream_t stream);
 // Paged decode backend sizing helpers, used by paged_attention.cc to test eligibility (the kernel
 // needs more dynamic shared memory than the device provides for very wide heads) and to size the
 // split-KV workspaces.

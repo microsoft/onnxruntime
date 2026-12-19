@@ -19,6 +19,8 @@ class MatMulNBits final : public JsKernel {
                                           block_size_{narrow<size_t>(info.GetAttr<int64_t>("block_size"))} {
     ORT_ENFORCE(nbits_ == 4 || nbits_ == 2,
                 "Only 2b and 4b quantization is supported for MatMulNBits op, additional bits support is planned.");
+    ORT_ENFORCE(info.GetAttrOrDefault<std::string>("activation", "").empty(),
+                "MatMulNBits: the activation attribute is not supported by the JS execution provider.");
     ORT_ENFORCE(block_size_ >= 16 && !(block_size_ & (block_size_ - 1)),
                 "Block size must be a power of 2 and greater than or equal to 16.");
     JSEP_INIT_KERNEL_ATTRIBUTE(MatMulNBits, ({

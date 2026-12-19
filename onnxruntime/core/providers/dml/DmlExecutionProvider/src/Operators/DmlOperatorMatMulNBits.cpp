@@ -195,6 +195,12 @@ void CALLBACK QueryMatMulNBits(IMLOperatorSupportQueryContextPrivate* context, /
         return;
     }
 
+    // A fused activation (activation="swiglu", CUDA only) halves the output width; DML computes the plain projection.
+    if (!attributes.GetOptionalAttribute<std::string>(AttrName::Activation, "").empty())
+    {
+        return;
+    }
+
     *isSupported = true;
 }
 

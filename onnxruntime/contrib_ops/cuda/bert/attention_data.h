@@ -314,6 +314,17 @@ struct PagedAttentionData {
   // tree_parent_ids row, whose K/V is not stored and whose output rows are NaN. nullptr without tree_parent_ids.
   const int* tree_row_invalid = nullptr;
 
+  // Optional sigmoid output gate (num_tokens, num_heads * head_size). A backend that applies it itself (the XQA
+  // PER_CHANNEL V epilogue) sets output_gate_applied so the operator does not apply it again.
+  const T* output_gate = nullptr;
+  int output_gate_stride = 0;  // row stride of output_gate; 0 means num_heads * head_size
+  bool output_gate_applied = false;
+  // Set by the XQA decode path for the shared prologue: write Q (with the PER_CHANNEL k_scale folded in) to
+  // prologue_q_out and publish the fold's power-of-two normalizer to prologue_q_scale_norm.
+  T* prologue_q_out = nullptr;
+  float* prologue_q_scale_norm = nullptr;
+  float prologue_attention_scale = 1.0f;
+
   // Output Tensors
   T* output = nullptr;
 
@@ -332,6 +343,14 @@ struct PagedAttentionData {
   // use_paged_decode when set.
   bool use_xqa_decode = false;
   bool use_xqa_spec_dec = false;
+  // Decode and causal speculative verification (<= 16 query tokens per request) of a 16-row query group per KV head
+  // (GQA 8 / 16, INT8 cache, head 128) on the split-KV tensor-core kernel of paged_gqa_decode.cu instead of XQA,
+  // inside the XQA decode path (same query fold, fused V-scale and output-gate epilogue). gqa_partial_* hold the
+  // per-split partials when gqa_decode_splits > 1.
+  bool use_gqa_decode = false;
+  int gqa_decode_splits = 1;
+  float* gqa_partial_o = nullptr;
+  float* gqa_partial_ml = nullptr;
   // cuDNN paged SDPA decode kernel. Opt-in on H100+ for one-token-per-sequence decode when the
   // cache is unquantized and none of the fused options (softcap / head sink / sliding window /
   // bias) are requested. Takes precedence over use_flash_attention when set.
