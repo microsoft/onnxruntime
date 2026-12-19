@@ -530,6 +530,38 @@ TEST(XnnpackEP, TestQDQSoftMax_axisLast) {  // error: Expected equality of these
                {ExpectedEPNodeAssignment::All});
 }
 
+TEST(XnnpackEP, TestSoftMax_Opset12_UnknownDim) {
+  onnxruntime::Model model(
+      "xnnpack_test_graph_softmax_opset12_unknown_dim", false, ModelMetaData(), PathString(),
+      IOnnxRuntimeOpSchemaRegistryList(), {{kOnnxDomain, 12}}, {}, DefaultLoggingManager().DefaultLogger());
+  Graph& graph = model.MainGraph();
+  ModelTestBuilder helper(graph);
+
+  const std::vector<int64_t> concrete_shape = {1, 2, 3, 5};
+  const std::optional<std::vector<int64_t>> symbolic_shape = std::vector<int64_t>{1, 2, -1, 5};
+  auto* input_arg = helper.MakeInput<float>(symbolic_shape);
+  auto* output_arg = helper.MakeOutput();
+
+  Node& softmax_node = helper.AddNode("Softmax", {input_arg}, {output_arg});
+  softmax_node.AddAttribute("axis", static_cast<int64_t>(1));
+  helper.SetGraphOutputs();
+  ASSERT_STATUS_OK(graph.Resolve());
+
+  RandomValueGenerator generator;
+  std::vector<float> input_data = generator.Uniform<float>(concrete_shape, -10.f, 10.f);
+  OrtValue ml_value;
+  CreateMLValue<float>(concrete_shape, input_data.data(), OrtMemoryInfo(), &ml_value);
+  NameMLValMap feeds;
+  feeds.insert(std::make_pair(input_arg->Name(), ml_value));
+
+  std::string model_data;
+  model.ToProto().SerializeToString(&model_data);
+  const auto model_data_span = AsByteSpan(model_data.data(), model_data.size());
+  RunAndVerifyOutputsWithEP(model_data_span, "XnnpackEP.TestSoftMax_Opset12_UnknownDim",
+                            DefaultXnnpackExecutionProvider(),
+                            feeds, {ExpectedEPNodeAssignment::None});
+}
+
 TEST(XnnpackEP, TestConvTranspose) {
   // Conv+ConvTranspose with attributes of Group and Dilation
   const ORTCHAR_T* ort_model_path = ORT_MODEL_FOLDER "test_conv_follow_convtrans.onnx";

@@ -99,7 +99,7 @@ bool Softmax::IsOnnxNodeSupported(const NodeUnit& node_unit,
     if (node_unit.SinceVersion() <= 12) {
       for (int axis_s = gsl::narrow_cast<int>(axis); axis_s < x_shape->dim_size(); ++axis_s) {
         if (!x_shape->dim(axis_s).has_dim_value()) {
-          break;
+          return false;
         }
       }
     } else {
