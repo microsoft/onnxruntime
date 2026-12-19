@@ -900,6 +900,8 @@ ONNX_OPERATOR_KERNEL_EX(
         .TypeConstraint("T", WebGpuSupportedFloatTypes())
         .TypeConstraint("T_ROUTER", WebGpuSupportedFloatTypes())
         .TypeConstraint("T1", QMoET1Constraint())
+        // WebGPU does not support float zero-points; limit TZ to the T1 types so such models are not matched here.
+        .TypeConstraint("TZ", QMoET1Constraint())
         .TypeConstraint("T2", WebGpuSupportedFloatTypes()),
     QMoE);
 
