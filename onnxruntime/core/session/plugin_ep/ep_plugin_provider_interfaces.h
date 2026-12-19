@@ -218,6 +218,7 @@ class PluginExecutionProvider : public IExecutionProvider {
   std::vector<std::unique_ptr<Node>> ep_context_nodes_;
   std::vector<std::unique_ptr<NodeArg>> ep_context_node_args_;
 
+  std::string context_node_name_prefix_;
   std::shared_ptr<KernelRegistry> kernel_registry_;
 };
 }  // namespace onnxruntime

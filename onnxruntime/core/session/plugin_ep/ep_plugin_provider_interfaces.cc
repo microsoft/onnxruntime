@@ -454,18 +454,26 @@ Status PluginExecutionProviderFactory::CreatePluginExecutionProvider(
 struct PluginEpMetaDefNameFunctor {
   explicit PluginEpMetaDefNameFunctor(const ModelMetadefIdGenerator& generator,
                                       const GraphViewer& graph_viewer,
-                                      const std::string& prefix)
-      : generator_(generator), graph_viewer_(graph_viewer), prefix_(prefix) {}
+                                      const std::string& prefix,
+                                      const std::string& context_node_name_prefix = "")
+      : generator_(generator),
+        graph_viewer_(graph_viewer),
+        prefix_(prefix),
+        context_node_name_prefix_(context_node_name_prefix) {}
 
   std::string operator()() {
     uint64_t model_hash = 0;
     int id = generator_.GenerateId(graph_viewer_, model_hash);
+    if (!context_node_name_prefix_.empty()) {
+      return MakeString(prefix_, "_", context_node_name_prefix_, "_", model_hash, "_", id);
+    }
     return MakeString(prefix_, "_", model_hash, "_", id);
   }
 
   const ModelMetadefIdGenerator& generator_;
   const GraphViewer& graph_viewer_;
   const std::string& prefix_;
+  const std::string& context_node_name_prefix_;
 };
 
 //
@@ -522,6 +530,8 @@ PluginExecutionProvider::PluginExecutionProvider(UniqueOrtEp ep, const OrtSessio
   weightless_mode_ = session_options.value.config_options.GetConfigEntry(kOrtSessionOptionEpEnableWeightlessMode);
   legacy_weightless_requested_ =
       session_options.value.config_options.GetConfigOrDefault(kOrtSessionOptionEpEnableWeightless, "0") != "0";
+  context_node_name_prefix_ =
+      session_options.value.config_options.GetConfigOrDefault(kOrtSessionOptionEpContextNodeNamePrefix, "");
 
   // Extract EP-scoped session config entries.
   // Arena options go to session_arena_options_; the rest go to provider_options_.
@@ -818,7 +828,8 @@ PluginExecutionProvider::GetCapability(const onnxruntime::GraphViewer& graph_vie
       // TODO(adrianlizarraga): Do not use the heavy-weight CreateSupportedPartitions just to check if the user
       // provided a single partition. Use utils::MakeCapability() and create a new helper to check that there are no
       // unsupported nodes in any path between supported nodes.
-      auto metadef_gen_functor = PluginEpMetaDefNameFunctor(metadef_id_generator_, graph_viewer, this->Type());
+      auto metadef_gen_functor =
+          PluginEpMetaDefNameFunctor(metadef_id_generator_, graph_viewer, this->Type(), context_node_name_prefix_);
       std::vector<std::unique_ptr<ComputeCapability>> capabilities = utils::CreateSupportedPartitions(
           graph_viewer, node_set, /*stop_ops*/ {}, std::move(metadef_gen_functor),
           this->Type(), this->Type(), /*node_unit_map*/ nullptr,
