@@ -1301,7 +1301,9 @@ TEST_F(HuggingFaceCachePathValidationTest, SharedBlobModelWithRepoBlobData) {
 
 TEST_F(HuggingFaceCachePathValidationTest, ModelInSnapshotRootOrNestedSnapshotsFolder) {
   const auto snapshot_root = repo_dir_ / "snapshots" / "rev";
-  for (const auto& dir : {snapshot_root, model_dir_ / "snapshots" / "encoder"}) {
+  for (const auto& dir : {snapshot_root,
+                          model_dir_ / "snapshots" / "encoder",
+                          snapshot_root / "export--v1" / "snapshots" / "encoder"}) {
     SCOPED_TRACE(ToUTF8String(dir.native()));
     std::filesystem::create_directories(dir);
     CreateSharedBlobFile(dir / "model.onnx", model_hash_, "model");
@@ -1335,6 +1337,36 @@ TEST_F(HuggingFaceCachePathValidationTest, ExternalDataOutsideModelDirectoryReje
   // Paths that climb out via ".." must be rejected even if they re-enter the model folder name ("onnx").
   for (const auto* external_data_path :
        {"../data.bin", "../onnx/model.onnx_data", "../../../snapshots/rev/onnx/model.onnx_data"}) {
+    SCOPED_TRACE(external_data_path);
+    Status status = utils::ValidateExternalDataPath(model_path_, external_data_path);
+    ASSERT_FALSE(status.IsOK());
+    EXPECT_THAT(status.ErrorMessage(), testing::HasSubstr("escapes model directory"));
+  }
+}
+
+TEST_F(HuggingFaceCachePathValidationTest, SharedShardFileFromAnotherRepoRejected) {
+  const std::string victim_hash = "28" + std::string(62, 'c');
+  const auto victim_blob = hub_dir_ / "blobs" / victim_hash.substr(0, 2) / victim_hash;
+  std::filesystem::create_directories(victim_blob.parent_path());
+  WriteFile(victim_blob, "VICTIM-PRIVATE-WEIGHTS");
+
+  const auto other_repo_dir = hub_dir_ / "models--other--repo";
+  std::filesystem::create_directories(other_repo_dir / "blobs");
+  const auto other_repo_blob = other_repo_dir / "blobs" / "other_repo_etag";
+  CreateRelativeSymlink(victim_blob, other_repo_blob);
+
+  // These leaf symlinks pass the snapshot containment and blob-store checks, but neither is bound to this
+  // repository's own blobs/ entry.
+  const auto direct_shared_link = model_dir_ / "direct_shared.bin";
+  const auto other_repo_link = model_dir_ / "other_repo.bin";
+  try {
+    CreateRelativeSymlink(victim_blob, direct_shared_link);
+    CreateRelativeSymlink(other_repo_blob, other_repo_link);
+  } catch (const std::exception& e) {
+    GTEST_SKIP() << "Skipping cross-repository symlink test: " << e.what();
+  }
+
+  for (const auto* external_data_path : {"direct_shared.bin", "other_repo.bin"}) {
     SCOPED_TRACE(external_data_path);
     Status status = utils::ValidateExternalDataPath(model_path_, external_data_path);
     ASSERT_FALSE(status.IsOK());
@@ -1555,6 +1587,17 @@ TEST_F(HuggingFaceCachePathValidationTest, SymlinkedSharedBlobStoreRejected) {
   std::filesystem::rename(hub_dir_ / "blobs", outside_dir_ / "blobs");
   try {
     std::filesystem::create_directory_symlink(outside_dir_ / "blobs", hub_dir_ / "blobs");
+  } catch (const std::exception& e) {
+    GTEST_SKIP() << "Skipping directory symlink test: " << e.what();
+  }
+  EXPECT_FALSE(utils::ValidateExternalDataPath(model_path_, "model.onnx_data").IsOK());
+}
+
+TEST_F(HuggingFaceCachePathValidationTest, SymlinkedRepoBlobStoreRejected) {
+  // A repository-local blobs/ directory must not be redirected to the shared store or another cache location.
+  std::filesystem::rename(repo_dir_ / "blobs", outside_dir_ / "repo_blobs");
+  try {
+    std::filesystem::create_directory_symlink(outside_dir_ / "repo_blobs", repo_dir_ / "blobs");
   } catch (const std::exception& e) {
     GTEST_SKIP() << "Skipping directory symlink test: " << e.what();
   }
