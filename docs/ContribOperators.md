@@ -1899,12 +1899,26 @@ This version of the operator has been available since version 1 of the 'com.micr
   WebGPU requires all floating-point inputs and caches to have the same type as query.
   
   Main caches may instead use INT8 with positive finite float32 key_scale and value_scale vectors, one scale per
-  KV-head channel. The cache is symmetric signed int8 without a zero point, like the 8-bit KV cache of GroupQueryAttention
-  and PagedAttention; tensor(uint8) is reserved for packed 4-bit caches in those operators and is not accepted here.
-  Newly appended keys (after optional normalization and RoPE) and values are divided by their scales,
-  rounded to nearest with ties to even, and saturated to [-128, 127]. Attention reads the quantized representation,
-  including newly appended rows. Auxiliary caches remain floating point. Invalid scale values produce validation_status=10
-  when validation is requested; CUDA strict validation also reports them as an error.
+  KV-head channel ([kv_num_heads * head_size]). The cache is symmetric signed int8 without a zero point, like the 8-bit
+  KV cache of GroupQueryAttention and PagedAttention. Newly appended keys (after optional normalization and RoPE) and
+  values are divided by their scales, rounded to nearest with ties to even, and saturated to [-128, 127]. Attention reads
+  the quantized representation, including newly appended rows. Auxiliary caches remain floating point. Invalid scale
+  values produce validation_status=10 when validation is requested; CUDA strict validation also reports them as an error.
+  
+  CUDA also supports two dynamic-scale cache formats, selected by the k_cache_format and v_cache_format attributes.
+  Those attributes hold canonical per-side specifications, for example
+  "linear;elem=fp8e4m3;bits=8;scale=token_head;st=f16;rot=hd"; the names k8v4 and nvfp4_g16 below are the
+  session.kv_cache.preset values that write them. Both formats require
+  attention_mode="selected_only", selected_kv_source="main", head_size in {32, 64, 128, 256}, past_key, past_value,
+  key_scale, and value_scale. key_scale and value_scale then hold per-row side planes in the cache's BNSH geometry:
+  
+  - k8v4: past_key is FP8 E4M3 [batch, kv_num_heads, capacity, head_size] with FP16 key_scale
+    [batch, kv_num_heads, capacity, 1]; past_value is packed FP4 as UINT8 [batch, kv_num_heads, capacity, head_size / 2].
+  - nvfp4_g16: past_key and past_value are packed FP4 as UINT8 [batch, kv_num_heads, capacity, head_size / 2].
+  
+  The NVFP4 sides store one FP8 E4M3 scale per 16 values as raw UINT8 bytes, [batch, kv_num_heads, capacity,
+  head_size / 16]. The updated side planes are returned in present_key_side and present_value_side, which must be
+  produced exactly when present_key and present_value are.
 
 #### Version
 
@@ -1991,9 +2005,9 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>committed_length</tt> (optional) : M</dt>
 <dd>Optional per-request committed token count ([1] or [batch]) for cursor validation. When supplied, validation_status is 9 if seqlens_k, sequence_length, or cache_capacity is inconsistent, and CUDA strict validation fails with a cursor-specific error. CUDA only.</dd>
 <dt><tt>key_scale</tt> (optional) : SK</dt>
-<dd>Key-cache quantization scales.</dd>
+<dd>Key-cache scales: FP32 [kv_num_heads * head_size] for an INT8 cache, or the key side plane of a dynamic-scale format (see the operator description).</dd>
 <dt><tt>value_scale</tt> (optional) : SV</dt>
-<dd>Value-cache quantization scales.</dd>
+<dd>Value-cache scales: FP32 [kv_num_heads * head_size] for an INT8 cache, or the value side plane of a dynamic-scale format (see the operator description).</dd>
 <dt><tt>output_gate</tt> (optional) : T</dt>
 <dd>Optional pre-sigmoid output gate [batch, sequence, num_heads * head_size]. When supplied, the attention output is multiplied elementwise by sigmoid(output_gate) in float32 before rounding to T. CUDA only.</dd>
 </dl>
@@ -2010,9 +2024,9 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>validation_status</tt> (optional) : M</dt>
 <dd>Optional CUDA-only int32 status: 0 when valid, otherwise a validation code (1-8: selection, sequence-length or rotary-position errors; 9: inconsistent committed_length cursor; 10: invalid INT8 cache scale; 11: rejected SealKV CPTC row length, whose output is NaN).</dd>
 <dt><tt>present_key_side</tt> (optional) : SK</dt>
-<dd>Updated key-cache side plane for dynamic per-token formats (k_cache_format k8v4 / nvfp4_g16), with the shape and type of key_scale. May alias key_scale; otherwise key_scale is copied into it before the new tokens' scales are written. Requires key_scale.</dd>
+<dd>Updated key side plane of a dynamic-scale format (k8v4 or nvfp4_g16), with the shape and type of key_scale. Required exactly when present_key is produced for those formats. May alias key_scale; otherwise key_scale is copied into it before the new tokens' scales are written.</dd>
 <dt><tt>present_value_side</tt> (optional) : SV</dt>
-<dd>Updated value-cache side plane for dynamic per-token formats, with the shape and type of value_scale. May alias value_scale. Requires value_scale.</dd>
+<dd>Updated value side plane of a dynamic-scale format, with the shape and type of value_scale. Required exactly when present_value is produced for those formats. May alias value_scale.</dd>
 </dl>
 
 #### Type Constraints
@@ -6992,7 +7006,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Epsilon of the parameterless V RMSNorm enabled by 'v_rms_norm'. Must be finite and positive. Default value is 1e-6.</dd>
 </dl>
 
-#### Inputs (8 - 29)
+#### Inputs (8 - 25)
 
 <dl>
 <dt><tt>query</tt> : T</dt>
@@ -7043,14 +7057,6 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Absolute logical position of each query token with shape (num_tokens), normally past_seqlens plus the offset of the token within its sequence. Values must be non-negative. Only the log temperature reads it; relative distances come from KV-sequence positions. Required when 'log_scale_alpha' > 0.</dd>
 <dt><tt>tree_parent_ids</tt> (optional) : S</dt>
 <dd>Optional 1D int32 tensor [num_tokens] for speculative tree verification. For each non-empty sequence: if local index 0 equals -2, every token in that sequence must be -2 and standard linear masking is used; otherwise the sequence must have length <= 32 and every local index t must satisfy -1 <= tree_parent_ids[t] < t (strict topological order: -1 for root or an earlier ancestor). Supported on CUDA (XQA speculative decode and portable paged decode), but not with relative-position attention. The CUDA EP returns an error for invalid values in an eager run. CUDA graph replay skips that check and instead validates each sequence on device: a malformed sequence gets NaN in all of its output rows and its K/V is not written to the cache.</dd>
-<dt><tt>key_cache_host</tt> (optional) : T_CACHE_K</dt>
-<dd>Optional host-tier key cache (device-mapped pinned memory) addressed by tiered block_table ids >= num_device_blocks.</dd>
-<dt><tt>value_cache_host</tt> (optional) : T_CACHE_V</dt>
-<dd>Optional host-tier value cache (device-mapped pinned memory) addressed by tiered block_table ids >= num_device_blocks.</dd>
-<dt><tt>k_scale_host</tt> (optional) : T_K_SCALE</dt>
-<dd>Optional host-tier key side-plane cache addressed by tiered block_table ids >= num_device_blocks.</dd>
-<dt><tt>v_scale_host</tt> (optional) : T_V_SCALE</dt>
-<dd>Optional host-tier value side-plane cache addressed by tiered block_table ids >= num_device_blocks.</dd>
 <dt><tt>cptc_cache_generation</tt> (optional) : TI64</dt>
 <dd>Optional CPU int64 scalar identifying the contents of the bound SealKV CPTC page pool. Use the same generation for ordinary continuations and a new generation before reading externally recycled or restored pages, even if the addresses and packed contents are unchanged. Without this input, CPTC uses only the packed cache.</dd>
 </dl>
@@ -9660,7 +9666,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Main value-cache quantization: NONE, PER_TENSOR, or PER_CHANNEL (PER_TOKEN_HEAD and PER_GROUP are reserved and not implemented).</dd>
 </dl>
 
-#### Inputs (11 - 24)
+#### Inputs (11 - 22)
 
 <dl>
 <dt><tt>query</tt> : T</dt>
@@ -9707,10 +9713,6 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Main value-cache quantization scale or side plane.</dd>
 <dt><tt>attention_metadata</tt> (optional) : S</dt>
 <dd>CPU tensor [max_query_len, max_local_main_len, max_selected_entries, max_auxiliary_len, max_combined_attention_len].</dd>
-<dt><tt>key_cache_host</tt> (optional) : T_CACHE_K</dt>
-<dd>Optional host-tier key cache (mapped pinned memory).</dd>
-<dt><tt>value_cache_host</tt> (optional) : T_CACHE_V</dt>
-<dd>Optional host-tier value cache (mapped pinned memory).</dd>
 </dl>
 
 #### Outputs (1 - 3)

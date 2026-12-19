@@ -333,16 +333,16 @@ automatically bypass the streaming path with zero memory or launch overhead, all
 
 `KvCacheLayoutTransformer` rewrites `DynamicSparseAttention` nodes on CUDA (`attention_mode="selected_only"`,
 `selected_kv_source="main"`, `head_size in {32, 64, 128, 256}`) when configured via `session.kv_cache.preset`
-(or explicit `session.kv_cache.format_k` / `format_v` / `window`). Dynamic KV formats require device-resident caches
+or a per-layer `session.kv_cache.layer_format.*` pair. Dynamic KV formats require device-resident caches
 (host-mapped KV streaming is not used).
 
 | Preset (alias) | Key storage (`D = 256`) | Value storage (`D = 256`) | Side plane (`D = 256`) | Recent window | Bytes / token (`10L, Hkv=2`) |
 | :--- | :--- | :--- | :--- | :--- | ---: |
 | `k8v4` (`fp8k_nvfp4v`) | `fp8e4m3 [..., 256]` + Hadamard | `uint8 [..., 128]` (NVFP4 E2M1) + Hadamard | K: `fp16 [..., 1]`, V: `uint8 [..., 16]` | none | `8,040 B` |
 | `nvfp4_g16` | `uint8 [..., 128]` (NVFP4 E2M1) + Hadamard | `uint8 [..., 128]` (NVFP4 E2M1) + Hadamard | K/V: `uint8 [..., 16]` (FP8 G16) | none | `5,760 B` |
-| `k4v4_cptc` (`sealkv_k4v4`) | `uint8 [..., 128]` (`L=10, b=4` CPTC) + RHT | `uint8 [..., 128]` (`L=10, b=4` CPTC) + RHT | K/V: `uint8 [..., 12]` (16-tok BMS) | `128,256,224,kv,bf16` | `5,600 B` |
-| `k4v2_cptc` (`sealkv_k4v2`) | `uint8 [..., 128]` (`L=10, b=4` CPTC) + RHT | `uint8 [..., 64]` (`L=10, b=2` CPTC) + RHT | K/V: `uint8 [..., 12]` (16-tok BMS) | `128,256,224,kv,bf16` | `4,320 B` |
-| `k2v2_cptc` (`sealkv_k2v2`) | `uint8 [..., 64]` (`L=10, b=2` CPTC) + RHT | `uint8 [..., 64]` (`L=10, b=2` CPTC) + RHT | K/V: `uint8 [..., 12]` (16-tok BMS) | `128,256,224,kv,bf16` | `3,040 B` |
+| `k4v4_cptc` | `uint8 [..., 128]` (`L=10, b=4` CPTC) + RHT | `uint8 [..., 128]` (`L=10, b=4` CPTC) + RHT | K/V: `uint8 [..., 12]` (16-tok BMS) | `128,256,224,kv,bf16` | `5,600 B` |
+| `k4v2_cptc` | `uint8 [..., 128]` (`L=10, b=4` CPTC) + RHT | `uint8 [..., 64]` (`L=10, b=2` CPTC) + RHT | K/V: `uint8 [..., 12]` (16-tok BMS) | `128,256,224,kv,bf16` | `4,320 B` |
+| `k2v2_cptc` | `uint8 [..., 64]` (`L=10, b=2` CPTC) + RHT | `uint8 [..., 64]` (`L=10, b=2` CPTC) + RHT | K/V: `uint8 [..., 12]` (16-tok BMS) | `128,256,224,kv,bf16` | `3,040 B` |
 
 ### SealKV CPTC (`k4v4_cptc` / `k4v2_cptc` / `k2v2_cptc`) pipeline
 
@@ -352,7 +352,7 @@ and [kv_cache_codecs.cuh](../../../onnxruntime/contrib_ops/cuda/bert/kv_cache_co
 
 1. **Seed-0 Randomized Hadamard Transform (RHT):** Balanced sign mask + normalized Sylvester Hadamard over `head_size`
    applied to K/V before sealing and to Q once per CTA; a single inverse RHT is applied to the attention output.
-2. **BF16 Recent Window (`session.kv_cache.window = "128,256,224,kv,native;elem=bf16"`):** Kernel-private device buffers
+2. **BF16 Recent Window (the pair's `|window=128,256,224,kv,bf16` segment, set by the CPTC presets):** Kernel-private device buffers
    (`DsaCptcDenseCacheState`) keep the first `128` sink tokens and a `256`-token ring buffer in rotated BF16. Blocks of
    `16` tokens are sealed once `total_length - 224` advances past a 16-token boundary. Prefill attends to the current
    chunk before sealing it, so a shared block mean cannot expose future tokens. For now, the private window requires

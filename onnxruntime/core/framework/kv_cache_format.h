@@ -20,7 +20,8 @@
 namespace onnxruntime {
 namespace kv_cache {
 
-inline constexpr int kPagedCptcCacheGenerationInput = 28;
+// PagedAttention input index of the optional CPU int64 cptc_cache_generation scalar (the input after tree_parent_ids).
+inline constexpr int kPagedCptcCacheGenerationInput = 24;
 
 // Mirrors ONNX_NAMESPACE::TensorProto_DataType integer values to avoid protobuf dependency here.
 enum KvTensorDataType : int32_t {
@@ -62,9 +63,7 @@ enum class KvEncoding : uint8_t {
 enum class KvRotation : uint8_t {
   kNone = 0,
   kHadamardHeadDim = 1,     // normalized Sylvester Hadamard over full head_dim
-  kHadamardBlock = 2,       // block-diagonal Hadamard of size rotation_block
   kRandomizedHadamard = 3,  // diag(+-1 from seed) then Hadamard
-  kMatrix = 4,              // explicit orthonormal matrix initializer
 };
 
 // Matches contrib::KVQuantizationType values.
@@ -126,7 +125,6 @@ struct KvFormat {
   KvLogicalType element = KvLogicalType::kDefault;  // kDefault == "auto" (model activation I/O dtype)
   int32_t bits_per_value = 16;                      // 16, 8, 4
   KvRotation rotation = KvRotation::kNone;
-  int32_t rotation_block = 0;   // kHadamardBlock
   uint64_t rotation_seed = 0;   // kRandomizedHadamard
   int32_t trellis_window = 0;   // kCptc: circular trellis window width L (e.g. 10)
   int32_t mean_block_size = 0;  // BMS: tokens per shared block mean B (0 = disabled, 16 = SealKV)
@@ -228,7 +226,7 @@ struct KvFormat {
 
   bool operator==(const KvFormat& o) const noexcept {
     return encoding == o.encoding && element == o.element && bits_per_value == o.bits_per_value &&
-           rotation == o.rotation && rotation_block == o.rotation_block && rotation_seed == o.rotation_seed &&
+           rotation == o.rotation && rotation_seed == o.rotation_seed &&
            trellis_window == o.trellis_window && mean_block_size == o.mean_block_size &&
            mean_bits == o.mean_bits && scale == o.scale;
   }
@@ -437,10 +435,7 @@ inline bool ParseLogicalType(std::string_view s, KvLogicalType& out) {
     out = KvLogicalType::kFloat8E4M3FN;
     return true;
   }
-  if (l == "fp8e5m2" || l == "fp8_e5m2" || l == "float8e5m2") {
-    out = KvLogicalType::kFloat8E5M2;
-    return true;
-  }
+  // fp8e5m2 has no KV cache codec, so the spec grammar does not accept it.
   if (l == "int4" || l == "i4") {
     out = KvLogicalType::kInt4;
     return true;
@@ -511,23 +506,15 @@ inline std::string KvFormatToString(const KvFormat& f) {
     case KvRotation::kHadamardHeadDim:
       os << ";rot=hd";
       break;
-    case KvRotation::kHadamardBlock:
-      os << ";rot=hb" << f.rotation_block;
-      break;
     case KvRotation::kRandomizedHadamard:
       os << ";rot=rh" << f.rotation_seed;
-      break;
-    case KvRotation::kMatrix:
-      os << ";rot=mat";
       break;
   }
   return os.str();
 }
 
 // Parse one-side canonical spec OR shorthand dtype ("auto", "fp16", "bf16", "fp8_e4m3", "int8", "int4", "nvfp4").
-// Optional granularity_override applies when parsing shorthand dtypes (e.g. "per_token_head", "per_group:64").
-inline bool ParseKvFormat(std::string_view spec, KvFormat& out, std::string& err,
-                          std::string_view granularity_override = {}) {
+inline bool ParseKvFormat(std::string_view spec, KvFormat& out, std::string& err) {
   out = KvFormat{};
   spec = detail::TrimSv(spec);
   if (spec.empty()) {
@@ -610,7 +597,6 @@ inline bool ParseKvFormat(std::string_view spec, KvFormat& out, std::string& err
           out.scale.type = kDataTypeFloat8E4M3FN;
         }
       }
-      if (!apply_granularity(granularity_override, out)) return false;
       detail::UseImplementedScaleType(out);
       return true;
     }
@@ -632,6 +618,7 @@ inline bool ParseKvFormat(std::string_view spec, KvFormat& out, std::string& err
   }
 
   bool explicit_bits = false;
+  bool explicit_scale_type = false;
   for (size_t i = 1; i < parts.size(); ++i) {
     const auto kv = detail::TrimSv(parts[i]);
     if (kv.empty()) continue;
@@ -676,28 +663,29 @@ inline bool ParseKvFormat(std::string_view spec, KvFormat& out, std::string& err
         err = "Unknown KV scale dtype: '" + std::string(val) + "'";
         return false;
       }
+      explicit_scale_type = true;
     } else if (key == "gs") {
-      out.scale.global_scale = (val == "1" || detail::ToLowerCopy(val) == "true");
+      const std::string gl = detail::ToLowerCopy(val);
+      if (gl == "1" || gl == "true") {
+        out.scale.global_scale = true;
+      } else if (gl == "0" || gl == "false") {
+        out.scale.global_scale = false;
+      } else {
+        err = "Invalid global scale flag (expected 0, 1, true, or false): '" + std::string(val) + "'";
+        return false;
+      }
     } else if (key == "rot") {
       const std::string rl = detail::ToLowerCopy(val);
       if (rl == "none") {
         out.rotation = KvRotation::kNone;
       } else if (rl == "hd") {
         out.rotation = KvRotation::kHadamardHeadDim;
-      } else if (rl.rfind("hb", 0) == 0) {
-        out.rotation = KvRotation::kHadamardBlock;
-        if (!detail::ParseInt32(std::string_view(rl).substr(2), out.rotation_block) || out.rotation_block <= 0) {
-          err = "Invalid block Hadamard size: '" + std::string(val) + "'";
-          return false;
-        }
       } else if (rl.rfind("rh", 0) == 0) {
         out.rotation = KvRotation::kRandomizedHadamard;
         if (!detail::ParseUint64(std::string_view(rl).substr(2), out.rotation_seed)) {
           err = "Invalid randomized Hadamard seed: '" + std::string(val) + "'";
           return false;
         }
-      } else if (rl == "mat") {
-        out.rotation = KvRotation::kMatrix;
       } else {
         err = "Unknown KV rotation: '" + std::string(val) + "'";
         return false;
@@ -716,26 +704,16 @@ inline bool ParseKvFormat(std::string_view spec, KvFormat& out, std::string& err
           : 16;
   // CPTC stores trellis codewords, so its encoded width is independent of the logical element width.
   // ClassifyKvSideCodec validates the supported CPTC bit rates.
-  if (out.encoding == KvEncoding::kCptc && explicit_bits) {
-    return apply_granularity(granularity_override, out);
+  if (out.encoding != KvEncoding::kCptc || !explicit_bits) {
+    if (explicit_bits && out.bits_per_value != element_bits) {
+      err = "KV format bits must match its logical element width.";
+      return false;
+    }
+    out.bits_per_value = element_bits;
   }
-  if (explicit_bits && out.bits_per_value != element_bits) {
-    err = "KV format bits must match its logical element width.";
-    return false;
+  if (!explicit_scale_type && out.scale.granularity != KvQuantGranularity::kNone) {
+    detail::UseImplementedScaleType(out);
   }
-  out.bits_per_value = element_bits;
-  return apply_granularity(granularity_override, out);
-}
-
-// Applies a granularity override (e.g. from session.kv_cache.granularity_k) to an already-resolved side, choosing
-// the scale dtype exactly as the same override on the equivalent shorthand dtype would, so "fp8" + "per_token_head"
-// means fp8_token_head whether "fp8" came from a preset or from format_k.
-inline bool ApplyKvGranularityOverride(KvFormat& f, std::string_view granularity, std::string& err) {
-  KvFormat updated;
-  if (!ParseKvFormat(KvFormatToString(f), updated, err, granularity)) return false;
-  const std::string g = detail::ToLowerCopy(detail::TrimSv(granularity));
-  if (!g.empty() && g != "auto") detail::UseImplementedScaleType(updated);
-  f = updated;
   return true;
 }
 
@@ -975,16 +953,6 @@ inline bool ResolveKvPreset(std::string_view preset_name, KvCacheFormatPair& out
   if (p.empty() || p == "auto") {
     return true;
   }
-  if (p == "bf16k_fp16v") {
-    // bf16k_fp16v preset: K in BF16, V in FP16.
-    out.k.encoding = KvEncoding::kNative;
-    out.k.element = KvLogicalType::kBFloat16;
-    out.k.bits_per_value = 16;
-    out.v.encoding = KvEncoding::kNative;
-    out.v.element = KvLogicalType::kFloat16;
-    out.v.bits_per_value = 16;
-    return true;
-  }
   if (p == "bf16" || p == "bfloat16") {
     out.k.encoding = KvEncoding::kNative;
     out.k.element = KvLogicalType::kBFloat16;
@@ -1046,12 +1014,11 @@ inline bool ResolveKvPreset(std::string_view preset_name, KvCacheFormatPair& out
     out.v = nvfp4_p.v;
     return true;
   }
-  if (p == "k4v4_cptc" || p == "sealkv_k4v4" || p == "k4v2_cptc" || p == "sealkv_k4v2" ||
-      p == "k2v2_cptc" || p == "sealkv_k2v2") {
+  if (p == "k4v4_cptc" || p == "k4v2_cptc" || p == "k2v2_cptc") {
     // SealKV CPTC: seed-0 RHT + 16-token INT4 BMS + L=10 CPTC (K=4/2-bit, V=4/2-bit) +
     // per-(token, head) FP16 scale with protected 128-token BF16 sink and 256-token BF16 ring (seal margin 224).
-    const bool k2 = (p == "k2v2_cptc" || p == "sealkv_k2v2");
-    const bool v2 = k2 || (p == "k4v2_cptc" || p == "sealkv_k4v2");
+    const bool k2 = p == "k2v2_cptc";
+    const bool v2 = k2 || p == "k4v2_cptc";
     out.k.encoding = KvEncoding::kCptc;
     out.k.element = k2 ? KvLogicalType::kDefault : KvLogicalType::kInt4;
     out.k.bits_per_value = k2 ? 2 : 4;
@@ -1086,24 +1053,6 @@ inline bool ResolveKvPreset(std::string_view preset_name, KvCacheFormatPair& out
     out.k.element = KvLogicalType::kFloat8E4M3FN;
     out.k.bits_per_value = 8;
     out.k.scale.granularity = KvQuantGranularity::kPerTensor;
-    out.k.scale.type = kDataTypeFloat;
-    out.v = out.k;
-    return true;
-  }
-  if (p == "int8_token_head") {
-    out.k.encoding = KvEncoding::kScalarLinear;
-    out.k.element = KvLogicalType::kInt8;
-    out.k.bits_per_value = 8;
-    out.k.scale.granularity = KvQuantGranularity::kPerTokenHead;
-    out.k.scale.type = kDataTypeFloat;
-    out.v = out.k;
-    return true;
-  }
-  if (p == "int4_token_head") {
-    out.k.encoding = KvEncoding::kScalarLinear;
-    out.k.element = KvLogicalType::kInt4;
-    out.k.bits_per_value = 4;
-    out.k.scale.granularity = KvQuantGranularity::kPerTokenHead;
     out.k.scale.type = kDataTypeFloat;
     out.v = out.k;
     return true;

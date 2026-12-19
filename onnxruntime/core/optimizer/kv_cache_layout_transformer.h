@@ -1,9 +1,8 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 //
-// Pre-partition graph contract transformer for runtime KV cache format switching (P0) and
-// host-tiered streaming I/O wiring (P1). Applied explicitly in InferenceSession::TransformGraph
-// (regardless of graph_optimization_level), following GqaValueLayoutTransformer.
+// Pre-partition graph contract transformer for runtime KV cache format switching. Applied explicitly in
+// InferenceSession::TransformGraph (regardless of graph_optimization_level), following GqaValueLayoutTransformer.
 
 #pragma once
 
@@ -25,26 +24,15 @@
 
 namespace onnxruntime {
 
-// Returns true when any session.kv_cache.* graph-rewriting option is present.
+// Returns true when any nonempty session.kv_cache.* option other than strict is present. Unknown keys under that
+// prefix also count, so ParseKvCacheLayoutConfig can reject them instead of silently ignoring a misspelled or removed
+// option.
 inline bool HasKvCacheLayoutConfig(const ConfigOptions& config_options) {
-  const std::string_view keys[] = {
-      kOrtSessionOptionsKvCachePreset,
-      kOrtSessionOptionsKvCacheFormatK,
-      kOrtSessionOptionsKvCacheFormatV,
-      kOrtSessionOptionsKvCacheGranularityK,
-      kOrtSessionOptionsKvCacheGranularityV,
-      kOrtSessionOptionsKvCacheWindow,
-      kOrtSessionOptionsKvCacheStreamedInputs,
-  };
-  const std::string_view prefix = kOrtSessionOptionsKvCacheLayerFormatPrefix;
+  constexpr std::string_view prefix = "session.kv_cache.";
   for (const auto& [key, val] : config_options.GetConfigOptionsMap()) {
-    if (val.empty()) continue;
     const std::string_view name{key};
-    if (name.size() > prefix.size() && name.starts_with(prefix)) {
+    if (!val.empty() && name.starts_with(prefix) && name != kOrtSessionOptionsKvCacheStrict) {
       return true;
-    }
-    for (const auto option : keys) {
-      if (name == option) return true;
     }
   }
   return false;
@@ -54,7 +42,6 @@ inline bool HasKvCacheLayoutConfig(const ConfigOptions& config_options) {
 struct KvCacheLayoutConfig {
   kv_cache::KvCacheFormatPair global_pair;
   std::unordered_map<std::string, kv_cache::KvCacheFormatPair> layer_overrides;  // keyed by key-cache input name
-  std::unordered_set<std::string> streamed_inputs;                               // key-cache input names for P1 tiering
   bool strict = true;
   bool has_any_setting = false;
 };

@@ -240,9 +240,6 @@ CudaEp::~CudaEp() {
   if (EpImpl() != nullptr) {
     auto runtime_cfg = onnxruntime::cuda::detail::GetCudaKernelAdapterRuntimeConfigForProvider(
         static_cast<const void*>(EpImpl()));
-    if (runtime_cfg && runtime_cfg->kv_block_store) {
-      runtime_cfg->kv_block_store->Shutdown();
-    }
     if (runtime_cfg && runtime_cfg->qmoe_controller) {
       runtime_cfg->qmoe_controller->Shutdown();
     }

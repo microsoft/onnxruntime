@@ -18,7 +18,6 @@
 #include "core/common/float8.h"
 #include "core/providers/cuda/cuda_common.h"
 #include "contrib_ops/cuda/bert/kv_cache_codecs.cuh"
-#include "contrib_ops/cuda/bert/kv_tiered_addressing.cuh"
 
 namespace onnxruntime {
 namespace contrib {
@@ -31,6 +30,10 @@ namespace {
 
 constexpr int kInt4MinVal = -8;
 constexpr int kInt4MaxVal = 7;
+
+__device__ __forceinline__ const uint8_t* ResolveBlock(const KvPool& p, int32_t entry) {
+  return p.dev + static_cast<size_t>(entry) * p.block_stride;
+}
 
 __device__ __forceinline__ int KvFindBatch(int token_id, const int32_t* cu_q, int batch_size) {
   if (token_id < 0 || token_id >= cu_q[batch_size]) return -1;
@@ -106,7 +109,7 @@ __global__ void KvFormatAppendSideWarpKernel(const T* __restrict__ src,
   slot = __shfl_sync(0xffffffffu, slot, 0);
   if (slot < 0) return;
   if (slot >= dev_num_slots) {
-    // New tokens must land in device blocks; a host destination is an invariant violation.
+    // A write slot past the device cache (e.g. an out-of-range slot_mapping entry) is an invariant violation.
     if (lane == 0 && err_flag != nullptr) atomicExch(err_flag, 1);
     return;
   }
@@ -127,7 +130,7 @@ __global__ void KvFormatAppendSideWarpKernel(const T* __restrict__ src,
 
   switch (rt.codec) {
     case KvSideCodec::kFp16: {
-      // BF16/FP32 inputs can exceed the FP16 range (e.g. bf16k_fp16v without V normalization). Saturate so the
+      // BF16/FP32 inputs can exceed the FP16 range (e.g. BF16 K with an FP16 V cache, without V normalization). Saturate so the
       // cache never holds inf, matching the relative-attention FP16-cache path.
       constexpr float kFp16Max = 65504.0f;
       auto* dst = reinterpret_cast<__half*>(cache_dev) + data_base;
@@ -276,7 +279,7 @@ __device__ __forceinline__ uint16_t PagedCptcMeanBits(const uint8_t* side0, int6
 }
 
 template <bool kSave>
-__global__ void PagedCptcSnapshotKernel(KvTieredSet pools, KvFormatPagedAttentionParams p) {
+__global__ void PagedCptcSnapshotKernel(KvPoolSet pools, KvFormatPagedAttentionParams p) {
   const bool is_sink = blockIdx.x < static_cast<unsigned>(p.cptc_window.sink_slots);
   const int idx = is_sink ? blockIdx.x : blockIdx.x - p.cptc_window.sink_slots;
   auto* tags = is_sink ? p.cptc_window.sink_tags : p.cptc_window.ring_tags;
@@ -296,7 +299,7 @@ __global__ void PagedCptcSnapshotKernel(KvTieredSet pools, KvFormatPagedAttentio
   const int sub_rows = 16 * p.kv_num_heads;
   const size_t extents[] = {static_cast<size_t>(p.k_rt.data_extent), static_cast<size_t>(p.v_rt.data_extent),
                             static_cast<size_t>(p.k_rt.side_extent), static_cast<size_t>(p.v_rt.side_extent)};
-  const KvTieredPools planes[] = {pools.k, pools.v, pools.k_side, pools.v_side};
+  const KvPool planes[] = {pools.k, pools.v, pools.k_side, pools.v_side};
   const size_t snapshot_bytes = sub_rows * (extents[0] + extents[1] + extents[2] + extents[3]);
   uint8_t* snapshot = (is_sink ? p.cptc_window.sink_packed : p.cptc_window.ring_packed) + idx * snapshot_bytes;
   bool equal = true;
@@ -1225,12 +1228,12 @@ __device__ __forceinline__ float KvReadDecodedChannel(const uint8_t* data_block,
   return 0.0f;
 }
 
-// General split-KV flash-decoding kernel supporting independent K/V codecs AND tiered pools.
+// General split-KV flash-decoding kernel supporting independent K/V codecs.
 // One CTA (128 threads = 4 warps) owns one (head_id, token_id, split_id).
 // Each warp holds up to 8 channels per lane (supports head_size <= 256).
 template <typename T>
 __global__ void KvFormatPagedDecodeSplitKernel(const T* __restrict__ query,
-                                               KvTieredSet pools,
+                                               KvPoolSet pools,
                                                const float* __restrict__ k_static_scale,
                                                const float* __restrict__ v_static_scale,
                                                const int32_t* __restrict__ block_table,
@@ -1504,10 +1507,16 @@ Status ResolveKvSideRuntime(const KvFormat& fmt,
     effective = KvFormat{};
     switch (storage_elem_type) {
       case kDataTypeFloat16:
-        effective.element = KvLogicalType::kFloat16;
-        break;
       case kDataTypeBFloat16:
-        effective.element = KvLogicalType::kBFloat16;
+        // Matches the standard path, which rejects quantization of a native cache rather than ignoring it.
+        if (legacy_quant != KVQuantizationType::NONE) {
+          return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                                 "PagedAttention (CUDA): a quantization type requires an INT8, FP8, or INT4 KV cache, "
+                                 "but the cache element type is ",
+                                 storage_elem_type);
+        }
+        effective.element =
+            storage_elem_type == kDataTypeFloat16 ? KvLogicalType::kFloat16 : KvLogicalType::kBFloat16;
         break;
       case kDataTypeInt8:
       case kDataTypeFloat8E4M3FN:
@@ -1555,60 +1564,6 @@ Status ResolveKvSideRuntime(const KvFormat& fmt,
   out.side_elem_bytes = layout.HasSidePlane() ? KvTensorDataTypeSize(layout.side_type) : 0;
   out.side_elem_type = layout.HasSidePlane() ? layout.side_type : 0;
   return Status::OK();
-}
-
-Status LaunchSanitizeTieredBlockTable(const int32_t* block_table,
-                                      int32_t* sanitized_block_table,
-                                      size_t element_count,
-                                      int32_t total_blocks,
-                                      cudaStream_t stream) {
-  if (element_count == 0) return Status::OK();
-  constexpr int kThreads = 256;
-  const int blocks = static_cast<int>((element_count + kThreads - 1) / kThreads);
-  SanitizeTieredBlockTableKernel<<<blocks, kThreads, 0, stream>>>(
-      block_table, sanitized_block_table, element_count, total_blocks);
-  return CUDA_CALL(cudaGetLastError());
-}
-
-Status LaunchKvStageGather(const int32_t* block_table,
-                           const int32_t* cumulative_seqlens_kv,
-                           int32_t* rewritten_block_table,
-                           int32_t* host_id_list,
-                           int32_t* host_slot_map,
-                           int32_t* ctl,
-                           const KvTieredSet& host_pools,
-                           uint8_t* stage_base,
-                           int32_t stage_blocks,
-                           int32_t batch_size,
-                           int32_t max_num_blocks_per_seq,
-                           int32_t block_size,
-                           int32_t dev_blocks,
-                           int32_t host_blocks,
-                           KvTieredSet& out_staged_pools,
-                           cudaStream_t stream) {
-  ORT_RETURN_IF(stage_blocks <= 0 || host_blocks <= 0 || stage_base == nullptr,
-                "LaunchKvStageGather requires a non-empty stage and host pool.");
-  KvStageBuildPlanKernel<<<1, kKvStagePlanThreads, 0, stream>>>(
-      block_table, cumulative_seqlens_kv, rewritten_block_table, host_id_list, host_slot_map, ctl,
-      batch_size, max_num_blocks_per_seq, block_size, dev_blocks, host_blocks, stage_blocks);
-  CUDA_RETURN_IF_ERROR(cudaGetLastError());
-
-  // Partition stage_base into per-tensor slabs laid out exactly as KvStageBytes() sizes them.
-  out_staged_pools = host_pools;
-  const int copy_grid = std::min(stage_blocks, 256);
-  constexpr int kCopyThreads = 256;
-  size_t off = 0;
-  for (KvTieredPools* t : {&out_staged_pools.k, &out_staged_pools.v, &out_staged_pools.k_side,
-                           &out_staged_pools.v_side}) {
-    if (t->host == nullptr || t->block_stride == 0) continue;
-    uint8_t* slab = stage_base + off;
-    off += (static_cast<size_t>(stage_blocks) * t->block_stride + 15U) & ~size_t{15U};
-    KvStageCopyBlocksKernel<<<copy_grid, kCopyThreads, 0, stream>>>(
-        host_id_list, ctl, t->host, slab, t->block_stride, stage_blocks);
-    t->stage = slab;
-    t->stage_blocks = stage_blocks;
-  }
-  return CUDA_CALL(cudaGetLastError());
 }
 
 template <typename T>
@@ -1858,7 +1813,7 @@ Status LaunchPagedCptcAppendPair(const T* key,
   return Status::OK();
 }
 
-Status LaunchPagedCptcValidateSnapshots(const KvTieredSet& pools, const KvFormatPagedAttentionParams& params,
+Status LaunchPagedCptcValidateSnapshots(const KvPoolSet& pools, const KvFormatPagedAttentionParams& params,
                                         cudaStream_t stream) {
   const int slots = params.cptc_window.sink_slots + params.cptc_window.ring_slots;
   if (slots == 0) return Status::OK();
@@ -1866,7 +1821,7 @@ Status LaunchPagedCptcValidateSnapshots(const KvTieredSet& pools, const KvFormat
   return CUDA_CALL(cudaGetLastError());
 }
 
-Status LaunchPagedCptcSaveSnapshots(const KvTieredSet& pools, const KvFormatPagedAttentionParams& params,
+Status LaunchPagedCptcSaveSnapshots(const KvPoolSet& pools, const KvFormatPagedAttentionParams& params,
                                     cudaStream_t stream) {
   const int slots = params.cptc_window.sink_slots + params.cptc_window.ring_slots;
   if (slots == 0) return Status::OK();
@@ -2107,7 +2062,7 @@ Status LaunchKvFormatOutputGate(bool is_bf16, void* output, const void* gate,
 
 template <typename T, typename SinkT = T>
 Status LaunchKvFormatPagedDecodeTyped(const T* query,
-                                      const KvTieredSet& pools,
+                                      const KvPoolSet& pools,
                                       const float* k_static_scale,
                                       const float* v_static_scale,
                                       const SinkT* head_sink,
@@ -2143,7 +2098,7 @@ Status LaunchKvFormatPagedDecodeTyped(const T* query,
 
 Status LaunchKvFormatPagedDecode(bool is_bf16,
                                  const void* query,
-                                 const KvTieredSet& pools,
+                                 const KvPoolSet& pools,
                                  const float* k_static_scale,
                                  const float* v_static_scale,
                                  const void* head_sink,

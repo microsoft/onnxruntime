@@ -684,12 +684,26 @@ the exporter's responsibility.
 WebGPU requires all floating-point inputs and caches to have the same type as query.
 
 Main caches may instead use INT8 with positive finite float32 key_scale and value_scale vectors, one scale per
-KV-head channel. The cache is symmetric signed int8 without a zero point, like the 8-bit KV cache of GroupQueryAttention
-and PagedAttention; tensor(uint8) is reserved for packed 4-bit caches in those operators and is not accepted here.
-Newly appended keys (after optional normalization and RoPE) and values are divided by their scales,
-rounded to nearest with ties to even, and saturated to [-128, 127]. Attention reads the quantized representation,
-including newly appended rows. Auxiliary caches remain floating point. Invalid scale values produce validation_status=10
-when validation is requested; CUDA strict validation also reports them as an error.
+KV-head channel ([kv_num_heads * head_size]). The cache is symmetric signed int8 without a zero point, like the 8-bit
+KV cache of GroupQueryAttention and PagedAttention. Newly appended keys (after optional normalization and RoPE) and
+values are divided by their scales, rounded to nearest with ties to even, and saturated to [-128, 127]. Attention reads
+the quantized representation, including newly appended rows. Auxiliary caches remain floating point. Invalid scale
+values produce validation_status=10 when validation is requested; CUDA strict validation also reports them as an error.
+
+CUDA also supports two dynamic-scale cache formats, selected by the k_cache_format and v_cache_format attributes.
+Those attributes hold canonical per-side specifications, for example
+"linear;elem=fp8e4m3;bits=8;scale=token_head;st=f16;rot=hd"; the names k8v4 and nvfp4_g16 below are the
+session.kv_cache.preset values that write them. Both formats require
+attention_mode="selected_only", selected_kv_source="main", head_size in {32, 64, 128, 256}, past_key, past_value,
+key_scale, and value_scale. key_scale and value_scale then hold per-row side planes in the cache's BNSH geometry:
+
+- k8v4: past_key is FP8 E4M3 [batch, kv_num_heads, capacity, head_size] with FP16 key_scale
+  [batch, kv_num_heads, capacity, 1]; past_value is packed FP4 as UINT8 [batch, kv_num_heads, capacity, head_size / 2].
+- nvfp4_g16: past_key and past_value are packed FP4 as UINT8 [batch, kv_num_heads, capacity, head_size / 2].
+
+The NVFP4 sides store one FP8 E4M3 scale per 16 values as raw UINT8 bytes, [batch, kv_num_heads, capacity,
+head_size / 16]. The updated side planes are returned in present_key_side and present_value_side, which must be
+produced exactly when present_key and present_value are.
 )DOC";
 
 ONNX_MS_OPERATOR_SET_SCHEMA(
@@ -768,9 +782,13 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                "validation_status is 9 if seqlens_k, sequence_length, or cache_capacity is inconsistent, and "
                "CUDA strict validation fails with a cursor-specific error. CUDA only.",
                "M", OpSchema::Optional)
-        .Input(18, "key_scale", "Key-cache quantization scales.",
+        .Input(18, "key_scale",
+               "Key-cache scales: FP32 [kv_num_heads * head_size] for an INT8 cache, or the key side plane of a "
+               "dynamic-scale format (see the operator description).",
                "SK", OpSchema::Optional)
-        .Input(19, "value_scale", "Value-cache quantization scales.",
+        .Input(19, "value_scale",
+               "Value-cache scales: FP32 [kv_num_heads * head_size] for an INT8 cache, or the value side plane of a "
+               "dynamic-scale format (see the operator description).",
                "SV", OpSchema::Optional)
         .Input(20, "output_gate",
                "Optional pre-sigmoid output gate [batch, sequence, num_heads * head_size]. When supplied, "
@@ -786,13 +804,13 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                 "10: invalid INT8 cache scale; 11: rejected SealKV CPTC row length, whose output is NaN).",
                 "M", OpSchema::Optional)
         .Output(4, "present_key_side",
-                "Updated key-cache side plane for dynamic per-token formats (k_cache_format k8v4 / nvfp4_g16), with "
-                "the shape and type of key_scale. May alias key_scale; otherwise key_scale is copied into it before "
-                "the new tokens' scales are written. Requires key_scale.",
+                "Updated key side plane of a dynamic-scale format (k8v4 or nvfp4_g16), with the shape and type of "
+                "key_scale. Required exactly when present_key is produced for those formats. May alias key_scale; "
+                "otherwise key_scale is copied into it before the new tokens' scales are written.",
                 "SK", OpSchema::Optional)
         .Output(5, "present_value_side",
-                "Updated value-cache side plane for dynamic per-token formats, with the shape and type of "
-                "value_scale. May alias value_scale. Requires value_scale.",
+                "Updated value side plane of a dynamic-scale format, with the shape and type of value_scale. Required "
+                "exactly when present_value is produced for those formats. May alias value_scale.",
                 "SV", OpSchema::Optional)
         .TypeConstraint("T", {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"},
                         "Constrain auxiliary, sink, output gate, and output tensors to one element type.")
@@ -2597,26 +2615,6 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                "rows and its K/V is not written to the cache.",
                "S",
                OpSchema::Optional)
-        .Input(24,
-               "key_cache_host",
-               "Optional host-tier key cache (device-mapped pinned memory) addressed by tiered block_table ids >= num_device_blocks.",
-               "T_CACHE_K",
-               OpSchema::Optional)
-        .Input(25,
-               "value_cache_host",
-               "Optional host-tier value cache (device-mapped pinned memory) addressed by tiered block_table ids >= num_device_blocks.",
-               "T_CACHE_V",
-               OpSchema::Optional)
-        .Input(26,
-               "k_scale_host",
-               "Optional host-tier key side-plane cache addressed by tiered block_table ids >= num_device_blocks.",
-               "T_K_SCALE",
-               OpSchema::Optional)
-        .Input(27,
-               "v_scale_host",
-               "Optional host-tier value side-plane cache addressed by tiered block_table ids >= num_device_blocks.",
-               "T_V_SCALE",
-               OpSchema::Optional)
         .Input(kv_cache::kPagedCptcCacheGenerationInput,
                "cptc_cache_generation",
                "Optional CPU int64 scalar identifying the contents of the bound SealKV CPTC page pool. Use the same "
@@ -2827,8 +2825,6 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                "CPU tensor [max_query_len, max_local_main_len, max_selected_entries, max_auxiliary_len, "
                "max_combined_attention_len].",
                "S", OpSchema::Optional)
-        .Input(22, "key_cache_host", "Optional host-tier key cache (mapped pinned memory).", "T_CACHE_K", OpSchema::Optional)
-        .Input(23, "value_cache_host", "Optional host-tier value cache (mapped pinned memory).", "T_CACHE_V", OpSchema::Optional)
         .Output(0, "output", "Shape (token_count, num_heads * head_size).", "T")
         .Output(1, "key_cache_out", "In-place alias of key_cache.", "T_CACHE_K", OpSchema::Optional)
         .Output(2, "value_cache_out", "In-place alias of value_cache.", "T_CACHE_V", OpSchema::Optional)

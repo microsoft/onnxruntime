@@ -6,8 +6,8 @@ Related: [gqa.md](gqa.md) (`com.microsoft::GroupQueryAttention`)
 
 ### Experimental runtime formats with Inkling relative attention
 
-The CUDA runtime-format path accepts `bf16k_fp16v`, `int8_g64`, `fp8_token_head`, `int8_token_head`, `nvfp4_g16`,
-and `k8v4` for Inkling's BF16 `H=24, Hkv=8, D=128` relative-attention geometry.
+The CUDA runtime-format path accepts `k=bf16|v=fp16`, `int8_g64`, `fp8_token_head`, `int8` (per-(token, head)
+scales), `nvfp4_g16`, and `k8v4` for Inkling's BF16 `H=24, Hkv=8, D=128` relative-attention geometry.
 It reuses the native relative prologue for Q/K clipping, relative-query clipping,
 V RMS normalization, and position-dependent log scaling. Packed K/V input is supported.
 Relative logits and per-token sinks are applied before softmax normalization; the output
@@ -32,22 +32,14 @@ For these dynamic-scale formats, when no `slot_mapping` input is used, one fused
 clipping, V normalization, optional Hadamard rotation, and K/V encoding plus cache append. One fused
 epilogue kernel does error poisoning, padding masking, inverse V rotation, and output gating. Together
 they replace about eight small launches per layer. The fused path is bit-exact with the unfused one.
-Relative attention with a host-tiered cache remains `NOT_IMPLEMENTED`; rotary, non-causal
-attention, external Q/K normalization, and softcap are not supported in this relative path.
+Relative attention on the runtime-format path does not support rotary, non-causal
+attention, external Q/K normalization, or softcap.
 Speculative tree verification (`tree_parent_ids`, input 23) with real tree rows is `NOT_IMPLEMENTED`
-on any runtime-format or host-tiered path; an all-linear (`-2`) `tree_parent_ids` input is treated as
+on any runtime-format path; an all-linear (`-2`) `tree_parent_ids` input is treated as
 absent, as on the standard path (outside CUDA graph capture, where it cannot be inspected). The
-`session.kv_cache.*` graph rewrite rejects nodes with `tree_parent_ids`, relative attention plus host
-tiering, or other inputs the selected kernel cannot run, before changing them. Host-tier caches occupy
-inputs 24-27. Allocate each host-tier tensor with `cudaHostAlloc(..., cudaHostAllocMapped |
-cudaHostAllocPortable)`, get its device alias with `cudaHostGetDevicePointer`, and bind that alias as a
-CUDA-device `OrtValue` (for example with `OrtMemoryInfo("Cuda", ..., device_id, OrtMemTypeDefault)`).
-Binding the host pointer as ordinary CPU memory makes ORT copy the entire host tier to the GPU before
-each run, so the staging budget below no longer bounds device memory. `attention_metadata[2] == -2`
-(append only) appends the new tokens and returns zeros on
-these paths too. Dense host-tiered attention stages the distinct live host pages of each call into
-per-call device scratch capped by `session.kv_cache.stage_bytes` (default 256 MiB) and reads any pages
-beyond the cap directly from host memory.
+`session.kv_cache.*` graph rewrite rejects nodes with `tree_parent_ids` or other inputs the selected kernel
+cannot run, before changing them. `attention_metadata[2] == -2` (append only) appends the new tokens and
+returns zeros on these paths too.
 `test_paged_attention_rel_fp16kv.py` covers the six presets against native BF16 for both
 full and sliding-window attention across prefill, verification, and decode, including
 multiple cache blocks and distances beyond the 1024-token relative-bias table.
@@ -105,32 +97,32 @@ which differs between formats. Both runtime formats are within about 0–2.6% of
 
 ### Experimental SealKV CPTC runtime formats (`k4v4_cptc`, `k4v2_cptc`, `k2v2_cptc`)
 
-`PagedAttention` on CUDA supports the three SealKV CPTC presets (`k4v4_cptc` / `sealkv_k4v4`, `k4v2_cptc` /
-`sealkv_k4v2`, `k2v2_cptc` / `sealkv_k2v2`) via `KvCacheLayoutTransformer` (`session.kv_cache.preset`) for
+`PagedAttention` on CUDA supports the three SealKV CPTC presets (`k4v4_cptc`, `k4v2_cptc`, `k2v2_cptc`) via
+`KvCacheLayoutTransformer` (`session.kv_cache.preset`) for
 `FP16` and `BF16` activations, `head_size in {32, 64, 128, 256}`, `block_size >= 16` (`block_size % 16 == 0`),
 and `block_table + past_seqlens` addressing (`slot_mapping`, `kv_cache_layout=LATENT`, and `tree_parent_ids`
 are rejected).
 
 Both PagedAttention and DynamicSparseAttention require a CUDA plugin built with SealKV CPTC support when using
-these presets through the plugin EP. An older plugin is left unmodified in non-strict mode. Overriding both
-formats away from CPTC drops the named preset's default window, but preserves an explicitly supplied window.
+these presets through the plugin EP. An older plugin is left unmodified in non-strict mode. The recent-token window
+is part of the pair spec (`k=<spec>|v=<spec>|window=<sink>,<ring>,<read>,<k|v|kv>,<copy_spec>`); the CPTC presets
+carry the default `128,256,224,kv,bf16` window.
 
 - **Paged 16-token BMS side plane:** Each 16-token sub-block within a physical page `[num_blocks, block_size,
   kv_num_heads, side_extent]` (`side_extent = 4, 8, 8, 12` for `D = 32, 64, 128, 256`) stores per-slot FP16
   residual scales (`a_t`) at bytes `[0..1]`, the shared per-channel INT4 offset-binary mean (`u_j`) strided
   across the 16 rows at `D / 32` bytes per slot, and the FP16 mean scale (`m_h`) in row 0 (or split across rows
   0 and 1 for `D = 32`). Every sub-block is self-contained inside its physical page, preserving compatibility with
-  paged block reuse and host-tiered staging (`KvStageGather`).
+  paged block reuse.
 - **Physical-block-tagged BF16 Sink/Ring cache (`PagedCptcWindowState`):** Kernel-private device buffers cache the
   leading 128 sink tokens and recent 256-token ring in rotated BF16, keyed by `(physical_block_id, sub_block)` and
-  logical `base_pos`. The window uses the CUDA provider allocator and is capped per node by
-  `session.kv_cache.cptc_window_bytes` (default 16 MiB), including packed snapshots. Enable the window by supplying
-  `cptc_cache_generation`, a CPU int64 scalar (input 28). Keep it stable while continuing a cache and change it
+  logical `base_pos`. The window uses the CUDA provider allocator and is capped at 16 MiB per node, including packed
+  snapshots. Enable the window by supplying
+  `cptc_cache_generation`, a CPU int64 scalar (input 24). Keep it stable while continuing a cache and change it
   before using any externally recycled or restored page, even when the addresses and packed bytes match.
   Changing the generation or the bound cache buffers invalidates the window. Snapshots can detect additional
-  packed-byte changes but cannot identify which BF16 rows produced equal bytes. Without a generation input, or
-  with a budget of `0`, attention uses the packed cache only. An explicit nonzero budget requires the generation
-  input. Use packed-only mode for CUDA graph capture.
+  packed-byte changes but cannot identify which BF16 rows produced equal bytes. Without a generation input,
+  attention uses the packed cache only. Use packed-only mode for CUDA graph capture.
 - **Write-through sealing:** Full 16-token prefill sub-blocks contained in the step's input are sealed directly from
   the input tensor; boundary and decode tokens stage into the tagged BF16 window and write a valid per-token CPTC
   row until slot 15 completes and seals the full 16-token BMS block when the full window entry is available. Attention

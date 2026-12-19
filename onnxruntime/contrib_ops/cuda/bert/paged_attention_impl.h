@@ -35,7 +35,7 @@ Status PreparePagedAttentionQueryAndCache(
     int* value_stride);
 
 // Unpack packed QKV + apply QK-RMSNorm + RoPE without writing into the cache (used by the
-// format-aware / tiered PagedAttention path).
+// format-aware PagedAttention path).
 Status PreparePagedAttentionQkvPrologue(
     bool is_bf16,
     const cudaDeviceProp& device_prop,

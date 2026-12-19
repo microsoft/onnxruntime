@@ -35,10 +35,6 @@ struct KvRewriteDescriptor {
   int v_out_idx = 2;
   int k_side_out_idx = -1;
   int v_side_out_idx = -1;
-  int k_host_idx = -1;
-  int v_host_idx = -1;
-  int k_side_host_idx = -1;
-  int v_side_host_idx = -1;
   bool has_quant_attrs = false;
   bool has_cache_dtype_attrs = false;
 };
@@ -50,24 +46,18 @@ const KvRewriteDescriptor* FindDescriptor(std::string_view op_type) {
        /*k_scale_idx=*/14, /*v_scale_idx=*/15,
        /*k_out_idx=*/1, /*v_out_idx=*/2,
        /*k_side_out_idx=*/3, /*v_side_out_idx=*/4,
-       /*k_host_idx=*/24, /*v_host_idx=*/25,
-       /*k_side_host_idx=*/26, /*v_side_host_idx=*/27,
        /*has_quant_attrs=*/true, /*has_cache_dtype_attrs=*/true},
       {"SparsePagedAttention",
        /*k_idx=*/3, /*v_idx=*/4, /*block_table_idx=*/7,
        /*k_scale_idx=*/19, /*v_scale_idx=*/20,
        /*k_out_idx=*/1, /*v_out_idx=*/2,
        /*k_side_out_idx=*/-1, /*v_side_out_idx=*/-1,  // no SparsePagedAttention format writes side planes
-       /*k_host_idx=*/22, /*v_host_idx=*/23,
-       /*k_side_host_idx=*/-1, /*v_side_host_idx=*/-1,
        /*has_quant_attrs=*/true, /*has_cache_dtype_attrs=*/true},
       {"DynamicSparseAttention",
        /*k_idx=*/3, /*v_idx=*/4, /*block_table_idx=*/-1,
        /*k_scale_idx=*/18, /*v_scale_idx=*/19,
        /*k_out_idx=*/1, /*v_out_idx=*/2,
        /*k_side_out_idx=*/4, /*v_side_out_idx=*/5,
-       /*k_host_idx=*/-1, /*v_host_idx=*/-1,
-       /*k_side_host_idx=*/-1, /*v_side_host_idx=*/-1,
        /*has_quant_attrs=*/false, /*has_cache_dtype_attrs=*/true},
   };
   for (const auto& d : kDescriptors) {
@@ -217,8 +207,7 @@ size_t CountTargetedNodesInSubgraphs(const Graph& graph, const KvCacheLayoutConf
         if (sub_node.Domain() != kMSDomain) continue;
         const auto* desc = FindDescriptor(sub_node.OpType());
         if (desc != nullptr && HasInput(sub_node, desc->k_idx)) {
-          const auto& name = sub_node.InputDefs()[desc->k_idx]->Name();
-          if (!RequestedPair(config, name).IsAuto() || config.streamed_inputs.count(name) != 0) {
+          if (!RequestedPair(config, sub_node.InputDefs()[desc->k_idx]->Name()).IsAuto()) {
             ++count;
           }
         }
@@ -304,11 +293,14 @@ void EnsureNodeOutputSize(Graph& graph, Node& node, size_t required_size) {
   }
 }
 
-ONNX_NAMESPACE::TypeProto MakeTensorTypeProto(int32_t elem_type, const ONNX_NAMESPACE::TensorShapeProto& shape) {
+// A null shape leaves the type's shape unset (unknown rank); an empty TensorShapeProto would declare a scalar.
+ONNX_NAMESPACE::TypeProto MakeTensorTypeProto(int32_t elem_type, const ONNX_NAMESPACE::TensorShapeProto* shape) {
   ONNX_NAMESPACE::TypeProto tp;
   auto* tt = tp.mutable_tensor_type();
   tt->set_elem_type(elem_type);
-  *tt->mutable_shape() = shape;
+  if (shape != nullptr) {
+    *tt->mutable_shape() = *shape;
+  }
   return tp;
 }
 
@@ -417,9 +409,9 @@ KvFormat ExistingSideFormat(const Node& node, const KvRewriteDescriptor& desc, c
 // produces a node that only fails at execution. `runtime_path` is true when the format runs on the experimental
 // KvFormat kernels. Returns an empty string when compatible.
 std::string CheckKernelRequirements(const Node& node, const DerivedGeometry& geom, const KvCacheFormatPair& pair,
-                                    int32_t io_type, bool tiered, bool runtime_path) {
+                                    int32_t io_type, bool runtime_path) {
   const std::string& op = node.OpType();
-  if (op == "PagedAttention" && HasInput(node, 17) && !tiered && !runtime_path) {
+  if (op == "PagedAttention" && HasInput(node, 17) && !runtime_path) {
     // The standard CUDA relative-position kernel stores matching BF16/FP16 caches or per-channel INT8 caches.
     auto rel_side_supported = [](const KvFormat& f) {
       if (f.rotation != KvRotation::kNone) return false;
@@ -431,12 +423,8 @@ std::string CheckKernelRequirements(const Node& node, const DerivedGeometry& geo
       return "relative-position attention requires matching BF16/FP16 or per-channel INT8 K/V caches";
     }
   }
-  if (op == "PagedAttention" && (tiered || runtime_path)) {
-    const std::string path = tiered ? "host-tiered caches" : "runtime KV formats";
+  if (op == "PagedAttention" && runtime_path) {
     if (HasInput(node, 17)) {
-      if (tiered) {
-        return "relative-position attention (rel_query) is not implemented with host-tiered caches";
-      }
       if (io_type != kDataTypeBFloat16 || GetIntAttr(node, "num_heads") != 24 || geom.kv_heads != 8 ||
           geom.head_size != 128) {
         return "relative-position attention with runtime KV formats requires BF16 activations, num_heads=24, "
@@ -451,7 +439,7 @@ std::string CheckKernelRequirements(const Node& node, const DerivedGeometry& geo
       }
     }
     if (HasInput(node, 23)) {
-      return "speculative tree verification (tree_parent_ids) is not implemented with " + path;
+      return "speculative tree verification (tree_parent_ids) is not implemented with runtime KV formats";
     }
     if (pair.k.encoding == KvEncoding::kCptc || pair.v.encoding == KvEncoding::kCptc) {
       if (HasInput(node, 10)) {
@@ -469,11 +457,11 @@ std::string CheckKernelRequirements(const Node& node, const DerivedGeometry& geo
       }
     }
     if (GetStringAttr(node, "kv_cache_layout", "SEPARATE") == "LATENT") {
-      return "kv_cache_layout=LATENT is not implemented with " + path;
+      return "kv_cache_layout=LATENT is not implemented with runtime KV formats";
     }
     const int64_t v_head_size = GetIntAttr(node, "v_head_size", 0);
     if (v_head_size > 0 && geom.head_size > 0 && v_head_size != geom.head_size) {
-      return "v_head_size != head_size is not implemented with " + path;
+      return "v_head_size != head_size is not implemented with runtime KV formats";
     }
   }
   if (op == "DynamicSparseAttention") {
@@ -501,55 +489,26 @@ Status ParseKvCacheLayoutConfig(const ConfigOptions& config_options, KvCacheLayo
   out = KvCacheLayoutConfig{};
   std::string err;
 
+  const std::string_view layer_prefix = kOrtSessionOptionsKvCacheLayerFormatPrefix;
+  for (const auto& [key, value] : config_options.GetConfigOptionsMap()) {
+    const std::string_view name{key};
+    if (value.empty() || !name.starts_with("session.kv_cache.") || name == kOrtSessionOptionsKvCachePreset ||
+        name == kOrtSessionOptionsKvCacheStrict ||
+        (name.size() > layer_prefix.size() && name.starts_with(layer_prefix))) {
+      continue;
+    }
+    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "Unknown KV cache session option '", key,
+                           "'. Supported options are ", kOrtSessionOptionsKvCachePreset, ", ", layer_prefix,
+                           "<key_input_name>, and ", kOrtSessionOptionsKvCacheStrict, ".");
+  }
+
   std::string preset;
   if (config_options.TryGetConfigEntry(kOrtSessionOptionsKvCachePreset, preset) && !preset.empty()) {
     ORT_RETURN_IF_NOT(ParseKvFormatPair(preset, out.global_pair, err),
                       "Invalid '", kOrtSessionOptionsKvCachePreset, "': '", preset, "': ", err);
     out.has_any_setting = true;
   }
-  const bool inherited_cptc_window = out.global_pair.window && preset.find('|') == std::string::npos &&
-                                     out.global_pair.k.encoding == KvEncoding::kCptc &&
-                                     out.global_pair.v.encoding == KvEncoding::kCptc;
 
-  std::string fmt_k, fmt_v, gran_k, gran_v;
-  const bool has_k = config_options.TryGetConfigEntry(kOrtSessionOptionsKvCacheFormatK, fmt_k) && !fmt_k.empty();
-  const bool has_v = config_options.TryGetConfigEntry(kOrtSessionOptionsKvCacheFormatV, fmt_v) && !fmt_v.empty();
-  config_options.TryGetConfigEntry(kOrtSessionOptionsKvCacheGranularityK, gran_k);
-  config_options.TryGetConfigEntry(kOrtSessionOptionsKvCacheGranularityV, gran_v);
-  if (has_k) {
-    ORT_RETURN_IF_NOT(ParseKvFormat(fmt_k, out.global_pair.k, err, gran_k),
-                      "Invalid '", kOrtSessionOptionsKvCacheFormatK, "': ", err);
-    out.has_any_setting = true;
-  } else if (!gran_k.empty()) {
-    ORT_RETURN_IF_NOT(ApplyKvGranularityOverride(out.global_pair.k, gran_k, err),
-                      "Invalid '", kOrtSessionOptionsKvCacheGranularityK, "': ", err);
-    out.has_any_setting = true;
-  }
-  if (has_v) {
-    ORT_RETURN_IF_NOT(ParseKvFormat(fmt_v, out.global_pair.v, err, gran_v),
-                      "Invalid '", kOrtSessionOptionsKvCacheFormatV, "': ", err);
-    out.has_any_setting = true;
-  } else if (!gran_v.empty()) {
-    ORT_RETURN_IF_NOT(ApplyKvGranularityOverride(out.global_pair.v, gran_v, err),
-                      "Invalid '", kOrtSessionOptionsKvCacheGranularityV, "': ", err);
-    out.has_any_setting = true;
-  }
-
-  if (inherited_cptc_window && has_k && has_v &&
-      out.global_pair.k.encoding != KvEncoding::kCptc && out.global_pair.v.encoding != KvEncoding::kCptc) {
-    out.global_pair.window.reset();
-  }
-
-  std::string window_str;
-  if (config_options.TryGetConfigEntry(kOrtSessionOptionsKvCacheWindow, window_str) && !window_str.empty()) {
-    KvRecentWindow w;
-    ORT_RETURN_IF_NOT(ParseKvWindow(window_str, w, err),
-                      "Invalid '", kOrtSessionOptionsKvCacheWindow, "': ", err);
-    out.global_pair.window = std::move(w);
-    out.has_any_setting = true;
-  }
-
-  const std::string_view layer_prefix = kOrtSessionOptionsKvCacheLayerFormatPrefix;
   for (const auto& [key, spec] : config_options.GetConfigOptionsMap()) {
     if (spec.empty() || key.size() <= layer_prefix.size() || key.compare(0, layer_prefix.size(), layer_prefix) != 0) {
       continue;
@@ -560,17 +519,6 @@ Status ParseKvCacheLayoutConfig(const ConfigOptions& config_options, KvCacheLayo
                       "Invalid layer format for '", key_name, "' ('", key, "'): ", err);
     out.layer_overrides[key_name] = std::move(pair);
     out.has_any_setting = true;
-  }
-
-  std::string streamed;
-  if (config_options.TryGetConfigEntry(kOrtSessionOptionsKvCacheStreamedInputs, streamed) && !streamed.empty()) {
-    out.has_any_setting = true;
-    for (const auto raw_name : kv_cache::detail::SplitSv(streamed, ',')) {
-      const auto name = kv_cache::detail::TrimSv(raw_name);
-      if (!name.empty()) {
-        out.streamed_inputs.insert(std::string(name));
-      }
-    }
   }
 
   std::string strict_str;
@@ -623,9 +571,6 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
     }
   };
 
-  // Tiered block tables are created per original block table, so layers that read different tables keep doing so.
-  std::unordered_map<std::string, NodeArg*> tiered_block_tables;
-  std::unordered_set<std::string> matched_streamed;
   // Args this pass disconnected from a node; removed from the graph inputs/outputs/initializers if nothing else uses
   // them afterwards.
   std::unordered_set<std::string> detached;
@@ -667,8 +612,8 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
       modified = true;
     }
   };
-  // Derived inputs/outputs (side planes "<cache>_side", host tiers "<cache>_host") are keyed by the value they derive
-  // from, so consumers of a shared cache share one derived value.
+  // Derived inputs/outputs (side planes "<cache>_side") are keyed by the value they derive from, so consumers of a
+  // shared cache share one derived value.
   std::unordered_map<std::string, NodeArg*> side_args;
   auto name_in_use = [&](const std::string& name) {
     const ONNX_NAMESPACE::TensorProto* init = nullptr;
@@ -741,13 +686,6 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
     }
   }
 
-  struct HostCacheRequest {
-    KvFormat format;
-    KvRowLayout layout;
-    int64_t kv_heads;
-    bool side_plane;
-  };
-  std::unordered_map<const NodeArg*, std::vector<HostCacheRequest>> host_requests;
   std::unordered_map<const NodeArg*, size_t> originally_consumed;
   std::unordered_set<const NodeArg*> non_cache_uses;
   const auto same_encoding = [](const KvFormat& a, const KvFormat& b) {
@@ -767,25 +705,6 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
     for (const auto* input : node.ImplicitInputDefs()) {
       ++originally_consumed[input];
       non_cache_uses.insert(input);
-    }
-    if (desc == nullptr || !HasInput(node, desc->k_idx) || !HasInput(node, desc->k_host_idx)) continue;
-    const auto pair = RequestedPair(config_, inputs[desc->k_idx]->Name());
-    const auto geom = DeriveNodeGeometry(node);
-    const int32_t io_type = HasInput(node, 0) ? GetElementType(inputs[0]) : GetElementType(inputs[desc->k_idx]);
-    const auto collect_host = [&](bool is_key, int cache_idx, int host_idx, int side_host_idx,
-                                  const KvFormat& requested, int64_t head_dim) {
-      if (!HasInput(node, cache_idx)) return;
-      const auto fmt = requested.IsAuto() ? ExistingSideFormat(node, *desc, inputs[cache_idx], io_type, is_key)
-                                          : requested;
-      const auto layout = fmt.Layout(head_dim, io_type);
-      if (HasInput(node, host_idx)) host_requests[inputs[host_idx]].push_back({fmt, layout, geom.kv_heads, false});
-      if (HasInput(node, side_host_idx)) {
-        host_requests[inputs[side_host_idx]].push_back({fmt, layout, geom.kv_heads, true});
-      }
-    };
-    collect_host(true, desc->k_idx, desc->k_host_idx, desc->k_side_host_idx, pair.k, geom.head_size);
-    if (GetStringAttr(node, "kv_cache_layout", "SEPARATE") != "LATENT") {
-      collect_host(false, desc->v_idx, desc->v_host_idx, desc->v_side_host_idx, pair.v, geom.v_head_size);
     }
   }
 
@@ -842,24 +761,11 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
 
     const int32_t io_type = HasInput(node, 0) ? GetElementType(node.InputDefs()[0]) : GetElementType(kin);
     const DerivedGeometry geom = DeriveNodeGeometry(node);
-    const bool wants_format = !pair.IsAuto();
-    const bool wants_stream = config_.streamed_inputs.count(kin->Name()) > 0;
-    if (!wants_format && !wants_stream) {
+    if (pair.IsAuto()) {
       return Status::OK();
     }
-    if (wants_stream) {
-      matched_streamed.insert(kin->Name());
-      if (desc->k_host_idx < 0 && dry_run) {
-        LOGS(logger, WARNING) << "KvCacheLayoutTransformer: '" << kin->Name() << "' is listed in "
-                              << kOrtSessionOptionsKvCacheStreamedInputs << " but " << node.OpType()
-                              << " has no tiered inputs; host placement is detected from the binding instead.";
-      }
-    }
-    const bool already_tiered = desc->k_host_idx >= 0 && HasInput(node, desc->k_host_idx);
-    const bool tier_requested = wants_stream && desc->k_host_idx >= 0;
-    const bool tiered = tier_requested || already_tiered;
 
-    if (dry_run && wants_format) {
+    if (dry_run) {
       const NodeArg* k_scale_cur = HasInput(node, desc->k_scale_idx) ? node.InputDefs()[desc->k_scale_idx] : nullptr;
       const NodeArg* v_scale_cur = HasInput(node, desc->v_scale_idx) ? node.InputDefs()[desc->v_scale_idx] : nullptr;
       const bool k_already = pair.k.IsAuto() ||
@@ -869,9 +775,8 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
       plan.rewrite_k = !k_already;
       plan.rewrite_v = !v_already;
     }
-    const bool format_rewrite = plan.RetypesCache();
-    const bool needs_window_check = wants_format && pair.window.has_value();
-    if (!format_rewrite && !needs_window_check && !(tier_requested && !already_tiered)) {
+    // A recent-token window is checked against the kernel even when the cache types already match the request.
+    if (!plan.RetypesCache() && !pair.window.has_value()) {
       return Status::OK();
     }
 
@@ -882,25 +787,20 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
       caps_q.registered_eps = registered_eps_;
       caps_q.activation_type = io_type;
       caps_q.head_dim = geom.head_size;
-      caps_q.pair = wants_format ? pair : KvCacheFormatPair{};
-      // An auto side keeps its cache unchanged (and a streaming-only request changes neither side), so check the
-      // format the side actually stores, including legacy quantized caches without *_cache_format attributes.
+      caps_q.pair = pair;
+      // An auto side keeps its cache unchanged, so check the format the side actually stores, including legacy
+      // quantized caches without *_cache_format attributes.
       if (caps_q.pair.k.IsAuto()) caps_q.pair.k = ExistingSideFormat(node, *desc, kin, io_type, /*is_key=*/true);
       if (caps_q.pair.v.IsAuto() && !is_latent && vin != nullptr) {
         caps_q.pair.v = ExistingSideFormat(node, *desc, vin, io_type, /*is_key=*/false);
       }
       caps_q.features = build_features_;
       caps_q.plugin_features = plugin_features_;
-      caps_q.tiered = tiered;
       const KvFormatCapsResult caps = CheckKvFormatCapabilities(caps_q);
       std::string reason = caps.supported ? std::string() : caps.reason;
       if (reason.empty()) {
-        reason = CheckKernelRequirements(node, geom, caps_q.pair, io_type, tiered,
+        reason = CheckKernelRequirements(node, geom, caps_q.pair, io_type,
                                          caps.quality == KvFormatQuality::kExperimental);
-      }
-      if (reason.empty() && tiered && desc->k_side_host_idx < 0 &&
-          (caps_q.pair.k.NeedsSidePlane() || caps_q.pair.v.NeedsSidePlane())) {
-        reason = "host-tier side planes are not supported by this operator";
       }
       if (!reason.empty()) {
         if (config_.strict) {
@@ -913,11 +813,11 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
         return skip();
       }
     }
-    if (!format_rewrite && !(tier_requested && !already_tiered)) {
+    if (!plan.RetypesCache()) {
       return Status::OK();
     }
 
-    if (dry_run && format_rewrite) {
+    if (dry_run) {
       // Pre-validate static scale requirements on both sides before mutating any graph types or attributes.
       auto validate_side = [&](bool is_key, const KvFormat& fmt, const NodeArg* cache_in, int out_idx,
                                int scale_in_idx, int side_out_idx, int64_t side_head_dim,
@@ -941,26 +841,6 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
         ORT_RETURN_IF(HasOutput(node, side_out_idx) && originally_consumed.count(node.OutputDefs()[side_out_idx]) != 0,
                       "KvCacheLayoutTransformer: cannot replace live side-plane output '",
                       node.OutputDefs()[side_out_idx]->Name(), "'.");
-        if (already_tiered && (changes_encoding || retypes(*cache_in))) {
-          const auto validate_host = [&](int idx, bool side_plane) -> Status {
-            if (!HasInput(node, idx)) return Status::OK();
-            const auto* arg = node.InputDefs()[idx];
-            ORT_RETURN_IF_NOT(IsNonInitializerGraphInput(graph, arg),
-                              "KvCacheLayoutTransformer: cannot retype internal host cache '", arg->Name(), "'.");
-            const auto& requests = host_requests.at(arg);
-            ORT_RETURN_IF(originally_consumed.at(arg) != requests.size() ||
-                              std::any_of(requests.begin(), requests.end(), [&](const HostCacheRequest& request) {
-                                return request.side_plane != side_plane || request.kv_heads != geom.kv_heads ||
-                                       !same_encoding(request.format, fmt) || request.layout != layout;
-                              }),
-                          "KvCacheLayoutTransformer: cannot rewrite host cache input '", arg->Name(), "' shared by incompatible consumers.");
-            return Status::OK();
-          };
-          ORT_RETURN_IF_ERROR(validate_host(is_key ? desc->k_host_idx : desc->v_host_idx, false));
-          if (layout.HasSidePlane()) {
-            ORT_RETURN_IF_ERROR(validate_host(is_key ? desc->k_side_host_idx : desc->v_side_host_idx, true));
-          }
-        }
         if (!fmt.NeedsStaticScale() || scale_in_idx < 0) {
           return Status::OK();
         }
@@ -1046,175 +926,108 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
     outcome = NodeOutcome::kRewrite;
     if (dry_run) return Status::OK();
 
-    if (format_rewrite) {
-      auto rewrite_side = [&](bool is_key, const KvFormat& fmt, NodeArg* cache_in, int out_idx,
-                              int scale_in_idx, int side_out_idx, int64_t side_head_dim,
-                              bool preserve_existing_scale) -> Status {
-        if (cache_in == nullptr || fmt.IsAuto()) return Status::OK();
-        const auto layout = fmt.Layout(side_head_dim, io_type);
-        ORT_RETURN_IF_ERROR(RetypeNodeArg(*cache_in, layout.data_type, layout.data_extent, logger));
-        if (HasOutput(node, out_idx)) {
-          ORT_RETURN_IF_ERROR(
-              RetypeNodeArg(*node.MutableOutputDefs()[out_idx], layout.data_type, layout.data_extent, logger));
-        }
+    auto rewrite_side = [&](bool is_key, const KvFormat& fmt, NodeArg* cache_in, int out_idx,
+                            int scale_in_idx, int side_out_idx, int64_t side_head_dim,
+                            bool preserve_existing_scale) -> Status {
+      if (cache_in == nullptr || fmt.IsAuto()) return Status::OK();
+      const auto layout = fmt.Layout(side_head_dim, io_type);
+      ORT_RETURN_IF_ERROR(RetypeNodeArg(*cache_in, layout.data_type, layout.data_extent, logger));
+      if (HasOutput(node, out_idx)) {
+        ORT_RETURN_IF_ERROR(
+            RetypeNodeArg(*node.MutableOutputDefs()[out_idx], layout.data_type, layout.data_extent, logger));
+      }
 
-        node.AddAttribute(is_key ? "k_cache_format" : "v_cache_format", KvFormatToString(fmt));
-        if (desc->has_cache_dtype_attrs) {
-          const char* logical_str = LogicalTypeToOpCacheDtypeAttr(fmt.element);
-          if (logical_str[0] != '\0') {
-            node.AddAttribute(is_key ? "k_cache_dtype" : "v_cache_dtype", std::string(logical_str));
-          } else {
-            node.ClearAttribute(is_key ? "k_cache_dtype" : "v_cache_dtype");
-          }
-        }
-        if (desc->has_quant_attrs) {
-          node.AddAttribute(is_key ? "k_quant_type" : "v_quant_type",
-                            std::string(GranularityToOpQuantAttr(fmt.scale.granularity)));
-          if (fmt.scale.granularity == KvQuantGranularity::kPerGroup) {
-            node.AddAttribute(is_key ? "k_quant_group_size" : "v_quant_group_size",
-                              static_cast<int64_t>(fmt.scale.group_size));
-          } else {
-            node.ClearAttribute(is_key ? "k_quant_group_size" : "v_quant_group_size");
-          }
-        }
-
-        if (layout.HasSidePlane() && scale_in_idx >= 0) {
-          // Dynamic per-row / per-group / side-record plane: [num_blocks, block_size, kv_heads, side_extent].
-          ONNX_NAMESPACE::TensorShapeProto side_shape;
-          if (cache_in->Shape() != nullptr && cache_in->Shape()->dim_size() == 4) {
-            *side_shape.add_dim() = cache_in->Shape()->dim(0);
-            *side_shape.add_dim() = cache_in->Shape()->dim(1);
-            *side_shape.add_dim() = cache_in->Shape()->dim(2);
-          } else {
-            side_shape.add_dim()->set_dim_param("num_blocks");
-            side_shape.add_dim()->set_dim_param("block_size");
-            if (geom.kv_heads > 0) {
-              side_shape.add_dim()->set_dim_value(geom.kv_heads);
-            } else {
-              side_shape.add_dim()->set_dim_param("kv_num_heads");
-            }
-          }
-          side_shape.add_dim()->set_dim_value(layout.side_extent);
-          const auto side_tp = MakeTensorTypeProto(layout.side_type, side_shape);
-          NodeArg& side_in = side_arg(node, scale_in_idx, /*is_output=*/false, cache_in->Name(), side_tp);
-          set_input(node, scale_in_idx, side_in);
-          add_graph_input(side_in);
-
-          if (side_out_idx >= 0 && HasOutput(node, out_idx)) {
-            NodeArg& side_out =
-                side_arg(node, side_out_idx, /*is_output=*/true, node.OutputDefs()[out_idx]->Name(), side_tp);
-            set_output(node, side_out_idx, side_out);
-            add_graph_output(side_out);
-          }
-        } else if (fmt.NeedsStaticScale() && scale_in_idx >= 0) {
-          if (!preserve_existing_scale) {
-            // Default FP8 PER_TENSOR scale to 1.0 when no calibrated in-graph scale is present.
-            LOGS(logger, WARNING) << "KvCacheLayoutTransformer: no static scale for '" << cache_in->Name()
-                                  << "'; defaulting FP8 PER_TENSOR scale to 1.0.";
-            const std::string init_name = graph.GenerateNodeArgName(cache_in->Name() + "_scale");
-            const std::vector<int64_t> scale_dims = {1};
-            const std::vector<float> scale_vals = {1.0f};
-            AddFloatInitializer(graph, init_name, scale_dims, scale_vals);
-            ONNX_NAMESPACE::TensorShapeProto sp;
-            sp.add_dim()->set_dim_value(1);
-            const auto tp = MakeTensorTypeProto(kDataTypeFloat, sp);
-            set_input(node, scale_in_idx, ensure_arg(init_name, tp, nullptr));
-          }
-          detach_output(node, side_out_idx);
+      node.AddAttribute(is_key ? "k_cache_format" : "v_cache_format", KvFormatToString(fmt));
+      if (desc->has_cache_dtype_attrs) {
+        const char* logical_str = LogicalTypeToOpCacheDtypeAttr(fmt.element);
+        if (logical_str[0] != '\0') {
+          node.AddAttribute(is_key ? "k_cache_dtype" : "v_cache_dtype", std::string(logical_str));
         } else {
-          // Native format uses neither a dynamic side plane nor a static scale initializer.
-          // Clear any stale scale input or side output left over from a pre-quantized model or an earlier rewrite.
-          detach_input(node, scale_in_idx);
-          detach_output(node, side_out_idx);
+          node.ClearAttribute(is_key ? "k_cache_dtype" : "v_cache_dtype");
         }
-        modified = true;
-        return Status::OK();
-      };
+      }
+      if (desc->has_quant_attrs) {
+        node.AddAttribute(is_key ? "k_quant_type" : "v_quant_type",
+                          std::string(GranularityToOpQuantAttr(fmt.scale.granularity)));
+        if (fmt.scale.granularity == KvQuantGranularity::kPerGroup) {
+          node.AddAttribute(is_key ? "k_quant_group_size" : "v_quant_group_size",
+                            static_cast<int64_t>(fmt.scale.group_size));
+        } else {
+          node.ClearAttribute(is_key ? "k_quant_group_size" : "v_quant_group_size");
+        }
+      }
 
-      if (plan.rewrite_k) {
-        ORT_RETURN_IF_ERROR(rewrite_side(/*is_key=*/true, pair.k, kin, desc->k_out_idx,
-                                         desc->k_scale_idx, desc->k_side_out_idx, geom.head_size, plan.preserve_k_scale));
-      }
-      if (plan.rewrite_v) {
-        ORT_RETURN_IF_ERROR(rewrite_side(/*is_key=*/false, pair.v, vin, desc->v_out_idx,
-                                         desc->v_scale_idx, desc->v_side_out_idx, geom.v_head_size, plan.preserve_v_scale));
-      }
-      ORT_RETURN_IF_ERROR(arg_status);
-    }
+      if (layout.HasSidePlane() && scale_in_idx >= 0) {
+        // Dynamic per-row / per-group / side-record plane with the cache's leading dims: paged caches are
+        // [num_blocks, block_size, kv_heads, side_extent] and contiguous (DynamicSparseAttention) caches are
+        // [batch, kv_heads, capacity, side_extent].
+        ONNX_NAMESPACE::TensorShapeProto side_shape;
+        auto add_kv_heads_dim = [&]() {
+          if (geom.kv_heads > 0) {
+            side_shape.add_dim()->set_dim_value(geom.kv_heads);
+          } else {
+            side_shape.add_dim()->set_dim_param("kv_num_heads");
+          }
+        };
+        if (cache_in->Shape() != nullptr && cache_in->Shape()->dim_size() == 4) {
+          *side_shape.add_dim() = cache_in->Shape()->dim(0);
+          *side_shape.add_dim() = cache_in->Shape()->dim(1);
+          *side_shape.add_dim() = cache_in->Shape()->dim(2);
+        } else if (desc->block_table_idx < 0) {
+          side_shape.add_dim()->set_dim_param("batch_size");
+          add_kv_heads_dim();
+          side_shape.add_dim()->set_dim_param("cache_capacity");
+        } else {
+          side_shape.add_dim()->set_dim_param("num_blocks");
+          side_shape.add_dim()->set_dim_param("block_size");
+          add_kv_heads_dim();
+        }
+        side_shape.add_dim()->set_dim_value(layout.side_extent);
+        const auto side_tp = MakeTensorTypeProto(layout.side_type, &side_shape);
+        NodeArg& side_in = side_arg(node, scale_in_idx, /*is_output=*/false, cache_in->Name(), side_tp);
+        set_input(node, scale_in_idx, side_in);
+        add_graph_input(side_in);
 
-    if (!tiered) return Status::OK();
-
-    // Host-tier inputs mirror the (possibly just rewritten) device tensors except for the block count. They are
-    // re-synchronized on every rewrite so an earlier rewrite of this graph cannot leave stale host types behind.
-    bool host_changed = false;
-    auto wire_host = [&](int host_idx, const NodeArg* dev_arg) {
-      if (HasInput(node, host_idx) && !IsNonInitializerGraphInput(graph, node.InputDefs()[host_idx])) {
-        return;  // Any change to an internal host cache would already have been rejected during planning.
-      }
-      ONNX_NAMESPACE::TensorShapeProto host_shape;
-      if (dev_arg->Shape() != nullptr && dev_arg->Shape()->dim_size() >= 1) {
-        host_shape = *dev_arg->Shape();
-        host_shape.mutable_dim(0)->Clear();
-        host_shape.mutable_dim(0)->set_dim_param("num_host_blocks");
-      }
-      const auto tp = MakeTensorTypeProto(GetElementType(dev_arg), host_shape);
-      // Different nodes can use distinct host pools with the same device cache.
-      NodeArg& host_arg = HasInput(node, host_idx)
-                              ? ensure_arg(node.InputDefs()[host_idx]->Name(), tp, &host_changed)
-                              : derived_arg(node, host_idx, /*is_output=*/false, "host:" + dev_arg->Name(),
-                                            dev_arg->Name() + "_host", tp, &host_changed);
-      add_graph_input(host_arg);
-      set_input(node, host_idx, host_arg);
-    };
-    EnsureNodeInputSize(graph, node, static_cast<size_t>(std::max(desc->v_host_idx, desc->v_side_host_idx)) + 1);
-    wire_host(desc->k_host_idx, kin);
-    if (!is_latent && vin != nullptr && desc->v_host_idx >= 0) {
-      wire_host(desc->v_host_idx, vin);
-    }
-    // Only dynamic side planes need a corresponding host binding, including planes with internal producers.
-    auto has_dynamic_side_plane = [&](int scale_idx, const NodeArg* cache_arg, bool is_key) {
-      const auto& requested = is_key ? pair.k : pair.v;
-      return HasInput(node, scale_idx) && (requested.IsAuto()
-                                               ? ExistingSideFormat(node, *desc, cache_arg, io_type, is_key)
-                                               : requested)
-                                              .NeedsSidePlane();
-    };
-    for (const bool is_key : {true, false}) {
-      const int scale_idx = is_key ? desc->k_scale_idx : desc->v_scale_idx;
-      const int side_host_idx = is_key ? desc->k_side_host_idx : desc->v_side_host_idx;
-      if (has_dynamic_side_plane(scale_idx, is_key ? kin : vin, is_key)) {
-        ORT_RETURN_IF(side_host_idx < 0, "KvCacheLayoutTransformer: ", node.OpType(),
-                      " has no host-tier input for dynamic side planes.");
-        wire_host(side_host_idx, node.InputDefs()[scale_idx]);
+        if (side_out_idx >= 0 && HasOutput(node, out_idx)) {
+          NodeArg& side_out =
+              side_arg(node, side_out_idx, /*is_output=*/true, node.OutputDefs()[out_idx]->Name(), side_tp);
+          set_output(node, side_out_idx, side_out);
+          add_graph_output(side_out);
+        }
+      } else if (fmt.NeedsStaticScale() && scale_in_idx >= 0) {
+        if (!preserve_existing_scale) {
+          // Default FP8 PER_TENSOR scale to 1.0 when no calibrated in-graph scale is present.
+          LOGS(logger, WARNING) << "KvCacheLayoutTransformer: no static scale for '" << cache_in->Name()
+                                << "'; defaulting FP8 PER_TENSOR scale to 1.0.";
+          const std::string init_name = graph.GenerateNodeArgName(cache_in->Name() + "_scale");
+          const std::vector<int64_t> scale_dims = {1};
+          const std::vector<float> scale_vals = {1.0f};
+          AddFloatInitializer(graph, init_name, scale_dims, scale_vals);
+          ONNX_NAMESPACE::TensorShapeProto sp;
+          sp.add_dim()->set_dim_value(1);
+          const auto tp = MakeTensorTypeProto(kDataTypeFloat, &sp);
+          set_input(node, scale_in_idx, ensure_arg(init_name, tp, nullptr));
+        }
+        detach_output(node, side_out_idx);
       } else {
-        detach_input(node, side_host_idx);
-      }
-    }
-    ORT_RETURN_IF_ERROR(arg_status);
-    if (host_changed) modified = true;
-
-    if (!already_tiered) {
-      // Replace block_table with a tiered block table. Nodes that shared one block table share its tiered
-      // replacement; nodes with distinct block tables get distinct tiered inputs.
-      if (desc->block_table_idx >= 0 && HasInput(node, desc->block_table_idx)) {
-        const NodeArg* orig_bt = node.InputDefs()[desc->block_table_idx];
-        NodeArg*& tiered_bt = tiered_block_tables[orig_bt->Name()];
-        if (tiered_bt == nullptr) {
-          ONNX_NAMESPACE::TensorShapeProto bt_shape;
-          if (orig_bt->Shape() != nullptr) bt_shape = *orig_bt->Shape();
-          const auto tp = MakeTensorTypeProto(ONNX_NAMESPACE::TensorProto_DataType_INT32, bt_shape);
-          std::string tiered_name = orig_bt->Name() + "_tiered";
-          if (name_in_use(tiered_name)) tiered_name = graph.GenerateNodeArgName(tiered_name);
-          tiered_bt = &graph.GetOrCreateNodeArg(tiered_name, &tp);
-          add_graph_input(*tiered_bt);
-        }
-        node.MutableInputDefs()[desc->block_table_idx] = tiered_bt;
-        if (std::find(new_graph_outputs.begin(), new_graph_outputs.end(), orig_bt) == new_graph_outputs.end()) {
-          detached.insert(orig_bt->Name());
-        }
+        // Native format uses neither a dynamic side plane nor a static scale initializer.
+        // Clear any stale scale input or side output left over from a pre-quantized model or an earlier rewrite.
+        detach_input(node, scale_in_idx);
+        detach_output(node, side_out_idx);
       }
       modified = true;
+      return Status::OK();
+    };
+
+    if (plan.rewrite_k) {
+      ORT_RETURN_IF_ERROR(rewrite_side(/*is_key=*/true, pair.k, kin, desc->k_out_idx,
+                                       desc->k_scale_idx, desc->k_side_out_idx, geom.head_size, plan.preserve_k_scale));
     }
+    if (plan.rewrite_v) {
+      ORT_RETURN_IF_ERROR(rewrite_side(/*is_key=*/false, pair.v, vin, desc->v_out_idx,
+                                       desc->v_scale_idx, desc->v_side_out_idx, geom.v_head_size, plan.preserve_v_scale));
+    }
+    ORT_RETURN_IF_ERROR(arg_status);
     return Status::OK();
   };
 
@@ -1227,9 +1040,6 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
     if (HasInput(node, desc->k_idx)) caches.push_back(node.InputDefs()[desc->k_idx]);
     if (GetStringAttr(node, "kv_cache_layout", "SEPARATE") != "LATENT" && HasInput(node, desc->v_idx)) {
       caches.push_back(node.InputDefs()[desc->v_idx]);
-    }
-    for (int idx : {desc->k_host_idx, desc->v_host_idx, desc->k_side_host_idx, desc->v_side_host_idx}) {
-      if (HasInput(node, idx)) caches.push_back(node.InputDefs()[idx]);
     }
     return caches;
   };
@@ -1270,14 +1080,6 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
   for (auto& plan : planned) {
     NodeOutcome outcome = NodeOutcome::kUnchanged;
     ORT_RETURN_IF_ERROR(process_node(plan, /*dry_run=*/false, outcome));
-  }
-
-  for (const auto& name : config_.streamed_inputs) {
-    if (matched_streamed.count(name) == 0) {
-      LOGS(logger, WARNING) << "KvCacheLayoutTransformer: '" << name << "' in "
-                            << kOrtSessionOptionsKvCacheStreamedInputs
-                            << " does not match the key-cache input of any rewritable attention node; ignored.";
-    }
   }
 
   if (modified) {

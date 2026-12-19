@@ -79,8 +79,9 @@ inline int ConfigureKvBlockStore(const OpKernelInfo& info, onnxruntime::cuda::Kv
   std::string error;
   ORT_ENFORCE(onnxruntime::cuda::ParseKvBlockStoreConfig(
                   [&](const char* key) { return info.GetConfigOptions().GetConfigOrDefault(key, ""); },
-                  config, error, ParseEnvironmentVariableWithDefault<int>("ORT_KV_STORE_LOG", 0) != 0,
-                  ParseEnvironmentVariableWithDefault<std::string>("ORT_DSA_KV_HOT_CACHE_TOKENS", "")),
+                  config, error,
+                  ParseEnvironmentVariableWithDefault<std::string>(onnxruntime::cuda::kKvStreamHotCacheTokensEnv,
+                                                                   "")),
               error);
   if (store != nullptr) {
     store->Configure(config);

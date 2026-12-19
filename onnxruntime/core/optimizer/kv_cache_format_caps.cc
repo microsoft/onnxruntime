@@ -106,9 +106,8 @@ bool ClassifyPair(const KvFormatCapsQuery& q, KvSideCodecInfo& k, KvSideCodecInf
 constexpr const char* kPagedSummary =
     "CUDA PagedAttention. Production: native fp16/bf16 (symmetric; bf16 activations may also use an fp16 cache), "
     "int8 / fp8e4m3 / int4 with fp32 PER_TENSOR or PER_CHANNEL scales. Experimental (runtime-format kernels, "
-    "head_dim in {32,64,128,256}): presets bf16k_fp16v, int8_g64, fp8_token_head, nvfp4_g16, k8v4, k4v4_cptc, "
-    "k4v2_cptc, k2v2_cptc; int8/int4 PER_TOKEN_HEAD; any host-tiered (streamed) layer. Not implemented: fp8e5m2, "
-    "other K/V storage pairs.";
+    "head_dim in {32,64,128,256}): bf16 K with fp16 V, presets int8_g64, fp8_token_head, nvfp4_g16, k8v4, k4v4_cptc, "
+    "k4v2_cptc, k2v2_cptc; int8/int4 PER_TOKEN_HEAD. Not implemented: other K/V storage pairs.";
 
 KvFormatCapsResult CheckCudaPagedAttention(const KvFormatCapsQuery& q) {
   if (!IsFp16OrBf16(q.activation_type)) {
@@ -174,15 +173,14 @@ KvFormatCapsResult CheckCudaPagedAttention(const KvFormatCapsQuery& q) {
 
   const bool standard_backend = ks == vs && IsStandardPagedKvSideCodec(k) && IsStandardPagedKvSideCodec(v) &&
                                 !(ks == kDataTypeFloat16 && act_bf16);  // bf16 act + fp16 cache: rel-bias kernel only
-  if (standard_backend && !q.tiered) {
+  if (standard_backend) {
     return Supported(KvFormatQuality::kProduction, "", kPagedSummary);
   }
 
   // Experimental reference path: warp-per-row append kernel.
   if (q.head_dim > 0 && q.head_dim != 32 && q.head_dim != 64 && q.head_dim != 128 && q.head_dim != 256) {
     return Unsupported(
-        "the experimental KvFormat / tiered PagedAttention kernels require head_dim in "
-        "{32, 64, 128, 256}, got " +
+        "the experimental KvFormat PagedAttention kernels require head_dim in {32, 64, 128, 256}, got " +
             std::to_string(q.head_dim),
         kPagedSummary);
   }
@@ -195,17 +193,15 @@ KvFormatCapsResult CheckCudaPagedAttention(const KvFormatCapsQuery& q) {
   const bool nvfp4_g16 = k.kind == KvSideCodecKind::kNvfp4G16Fp8 && v.kind == KvSideCodecKind::kNvfp4G16Fp8;
   return Supported(
       KvFormatQuality::kExperimental,
-      q.tiered ? "host-tiered streaming runs on the reference split-KV kernel"
-               : (k8v4 || int8_g64 || fp8_token_head || int8_token_head || nvfp4_g16
-                      ? "format uses optimized Inkling relative-attention kernels where eligible, "
-                        "reference kernels otherwise"
-                      : "format runs on the reference split-KV kernel"),
+      k8v4 || int8_g64 || fp8_token_head || int8_token_head || nvfp4_g16
+          ? "format uses optimized Inkling relative-attention kernels where eligible, reference kernels otherwise"
+          : "format runs on the reference split-KV kernel",
       kPagedSummary);
 }
 
 constexpr const char* kSparsePagedSummary =
     "CUDA SparsePagedAttention. Production: native (== activation type) and int8 with fp32 PER_TENSOR or "
-    "PER_CHANNEL scales. Experimental: host-tiered (streamed) layers (zero-copy reads, no hot cache). "
+    "PER_CHANNEL scales. "
     "Not implemented: every other format (fp8, int4, NVFP4, PER_TOKEN_HEAD / PER_GROUP scales, rotation, asymmetric K/V).";
 
 KvFormatCapsResult CheckCudaSparsePagedAttention(const KvFormatCapsQuery& q) {
@@ -228,10 +224,6 @@ KvFormatCapsResult CheckCudaSparsePagedAttention(const KvFormatCapsQuery& q) {
     return Unsupported("K/V format pair (" + KvFormatToString(q.pair.k) + " / " + KvFormatToString(q.pair.v) +
                            ") is not implemented by CUDA SparsePagedAttention",
                        kSparsePagedSummary);
-  }
-  if (q.tiered) {
-    return Supported(KvFormatQuality::kExperimental,
-                     "host-tiered streaming reads host blocks zero-copy (no hot cache)", kSparsePagedSummary);
   }
   return Supported(KvFormatQuality::kProduction, "", kSparsePagedSummary);
 }
@@ -343,7 +335,7 @@ KvFormatBuildFeatures KvFormatBuildFeaturesFromKernelRegistry(const KernelRegist
     // PagedAttention identifies this implementation even when the graph does not supply the optional input.
     f.plugin_has_cptc = f.plugin_has_cptc || def->IsInputOnCpu(kPagedCptcCacheGenerationInput);
     // T_CACHE_K / T_CACHE_V since runtime KV formats; only T_CACHE in older plugin builds, whose kernels ignore the
-    // format attributes and host-tier inputs the rewrite adds.
+    // format attributes the rewrite adds.
     for (const char* name : {"T_CACHE_K", "T_CACHE_V", "T_CACHE"}) {
       const auto it = constraints.find(name);
       if (it == constraints.end()) continue;
@@ -367,14 +359,14 @@ KvFormatCapsResult CheckKvFormatCapabilities(const KvFormatCapsQuery& query) {
   const bool has_cuda = HasEp(query.registered_eps, "CUDAExecutionProvider") ||
                         HasEp(query.registered_eps, "CudaPluginExecutionProvider");
   if (!has_cuda) {
-    return Unsupported("no registered execution provider implements runtime KV cache formats or host tiering for '" +
+    return Unsupported("no registered execution provider implements runtime KV cache formats for '" +
                            std::string(query.op_type) + "' (only the CUDA EP does; WebGPU and CPU support native caches only)",
                        "CUDAExecutionProvider / CudaPluginExecutionProvider");
   }
   // Partitioning gives the node to the first registered EP that has a matching kernel, so CUDA being registered is
   // not enough. WebGPU also implements these operators for native caches; ahead of CUDA it would take a node whose
-  // rewritten types still match its kernel, which then fails on host-tier inputs or silently ignores a format it does
-  // not implement. A rewrite that changes the cache types away from WebGPU's constraints falls through to CUDA.
+  // rewritten types still match its kernel and then silently ignore a format it does not implement. A rewrite that
+  // changes the cache types away from WebGPU's constraints falls through to CUDA.
   for (const auto& ep : query.registered_eps) {
     if (ep == "CUDAExecutionProvider" || ep == "CudaPluginExecutionProvider") break;
     if (ep != "WebGpuExecutionProvider" || !WebGpuKernelMatches(query)) continue;
@@ -382,11 +374,11 @@ KvFormatCapsResult CheckKvFormatCapabilities(const KvFormatCapsQuery& query) {
     // (e.g. FP16 caches for FP32 DynamicSparseAttention) would match its registration but fail at execution.
     const bool webgpu_cache_mismatch = query.pair.k.StorageDataType(query.activation_type) != query.activation_type ||
                                        query.pair.v.StorageDataType(query.activation_type) != query.activation_type;
-    if (query.tiered || webgpu_cache_mismatch || !IsNativeKvSide(query.pair.k) || !IsNativeKvSide(query.pair.v)) {
+    if (webgpu_cache_mismatch || !IsNativeKvSide(query.pair.k) || !IsNativeKvSide(query.pair.v)) {
       return Unsupported("WebGpuExecutionProvider is registered ahead of the CUDA EP and would be assigned '" +
                              std::string(query.op_type) +
-                             "'; it implements only native KV caches without host tiering. Register the CUDA EP "
-                             "first to use runtime KV formats or host tiering",
+                             "'; it implements only native KV caches. Register the CUDA EP first to use runtime KV "
+                             "formats",
                          "CUDAExecutionProvider / CudaPluginExecutionProvider registered ahead of other EPs that "
                          "implement the operator");
     }
@@ -401,7 +393,7 @@ KvFormatCapsResult CheckKvFormatCapabilities(const KvFormatCapsQuery& query) {
   if (*first_cuda == "CudaPluginExecutionProvider") {
     effective_query.features = query.plugin_features;
     if (!query.plugin_features.runtime_kv_formats) {
-      return Unsupported("the registered CUDA plugin EP predates runtime KV cache formats and host tiering (its '" +
+      return Unsupported("the registered CUDA plugin EP predates runtime KV cache formats (its '" +
                              std::string(query.op_type) + "' kernels use the legacy symmetric cache type constraint)",
                          "a CUDA plugin EP built with runtime KV cache format support");
     }

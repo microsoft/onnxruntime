@@ -28,10 +28,10 @@ class PagedAttention final : public CudaKernel {
   Status ComputeInternal(OpKernelContext* context) const override;
 
  private:
-  // Standard symmetric non-tiered path (only instantiated when TK == TV).
+  // Standard symmetric path (only instantiated when TK == TV).
   Status ComputeStandard(OpKernelContext* context) const;
-  // Format-aware (independent K/V codecs, rotation, per-(token, head)/PER_GROUP) and host-tiered path.
-  Status ComputeKvFormatOrTiered(OpKernelContext* context) const;
+  // Format-aware path (independent K/V codecs, rotation, per-(token, head)/PER_GROUP).
+  Status ComputeKvFormat(OpKernelContext* context) const;
 
  protected:
   int num_heads_;     // number of attention heads
@@ -97,9 +97,9 @@ class PagedAttention final : public CudaKernel {
   // folds the capture-mode check internally, so a shape change or a second worker thread cannot
   // stale a global latch into a hard dispatch failure.
   const AttentionKernelOptions* kernel_options_;
-  // session.kv_cache.cptc_window_bytes, parsed once at construction.
-  uint64_t cptc_window_bytes_{uint64_t{16} << 20};
-  bool cptc_window_bytes_configured_{false};
+  // Per-node budget for the SealKV BF16 window kept while cptc_cache_generation is bound. Kernel-private until the
+  // window becomes explicit graph I/O.
+  static constexpr uint64_t kCptcWindowBudgetBytes = uint64_t{16} << 20;
   mutable std::mutex cptc_window_mutex_;
   mutable std::unique_ptr<PagedCptcWindowState> cptc_window_state_;
 };
