@@ -7,6 +7,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <optional>
 #include <string_view>
 #include <type_traits>
 #include <utility>
@@ -22,6 +23,7 @@
 #include "core/session/onnxruntime_session_options_config_keys.h"
 #include "test/common/tensor_op_test_utils.h"
 #include "test/providers/provider_test_utils.h"
+#include "test/providers/webgpu/flash_attention_test_utils.h"
 #include "test/util/include/default_providers.h"
 
 namespace onnxruntime {
@@ -34,7 +36,8 @@ namespace {
 template <typename T = MLFloat16>
 void RunMatMulNBitsTileTest(int64_t bits, int64_t M, int64_t N, int64_t K,
                             bool has_zero_points, bool has_bias, int64_t batch_count = 1,
-                            int64_t block_size = 32, int64_t accuracy_level = 4, bool exact_activations = false) {
+                            int64_t block_size = 32, int64_t accuracy_level = 4, bool exact_activations = false,
+                            std::optional<bool> expect_small_m = std::nullopt) {
   SCOPED_TRACE(testing::Message() << "bits=" << bits << ", M=" << M << ", N=" << N << ", K=" << K
                                   << ", block_size=" << block_size << ", zero_points=" << has_zero_points
                                   << ", bias=" << has_bias);
@@ -178,7 +181,19 @@ void RunMatMulNBitsTileTest(int64_t bits, int64_t M, int64_t N, int64_t K,
 
   SessionOptions options;
   ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
-  test.Config(options).ConfigEp(std::move(provider)).RunWithConfig();
+  // The profile shows which program ran since every route matches the reference.
+  std::optional<FlashAttentionProgramTrace> trace;
+  if (expect_small_m.has_value()) {
+    trace.emplace(*provider);
+  }
+  test.Config(options).Config(trace ? trace->Options() : nullptr).ConfigEp(std::move(provider)).RunWithConfig();
+  if (trace) {
+    if (*expect_small_m) {
+      trace->Check({"MatMulNBitsSmallM"});
+    } else {
+      trace->Check({}, "MatMulNBitsSmallM");
+    }
+  }
 }
 
 void RunMatMulNBitsTileTests(int64_t bits) {
@@ -381,6 +396,96 @@ TEST(WebGpuMatMulNBitsTest, Float16_4Bits_PaddedFinalBlock) {
   // (total 512 elements, 128 padding elements per weight row).
   // Verifies correct handling when K is not evenly divisible by block_size.
   RunMatMulNBitsTileTest(4, 32, 64, 384, false, false, 1, 256);
+}
+
+// Two to eight rows of 4 bit weights with 32 element blocks take the small M program at any accuracy level.
+template <typename T>
+void RunMatMulNBitsSmallMTests() {
+  for (int64_t m = 2; m <= 8; ++m) {
+    RunMatMulNBitsTileTest<T>(4, m, 8, 32, false, false, 1, 32, 0, false, true);
+    RunMatMulNBitsTileTest<T>(4, m, 130, 512, true, true, 1, 32, 4, false, true);
+    RunMatMulNBitsTileTest<T>(4, m, 257, 1024, false, true, 1, 32, 4, false, true);
+    RunMatMulNBitsTileTest<T>(4, m, 256, 512, true, true, 1, 32, 4, false, true);
+  }
+}
+
+TEST(WebGpuMatMulNBitsTest, Float16_4Bits_SmallM) {
+  RunMatMulNBitsSmallMTests<MLFloat16>();
+}
+
+TEST(WebGpuMatMulNBitsTest, Float32_4Bits_SmallM) {
+  RunMatMulNBitsSmallMTests<float>();
+}
+
+// One row and nine rows and 8 bit weights keep the other programs.
+TEST(WebGpuMatMulNBitsTest, Float16_SmallMNotTaken) {
+  RunMatMulNBitsTileTest<MLFloat16>(4, 1, 130, 512, true, true, 1, 32, 0, false, false);
+  RunMatMulNBitsTileTest<MLFloat16>(4, 9, 130, 512, true, true, 1, 32, 0, false, false);
+  RunMatMulNBitsTileTest<MLFloat16>(8, 4, 130, 512, true, true, 1, 32, 0, false, false);
+}
+
+// Four rows where the subgroup matrix or DP4A program would run. Every block sums 32 products of 2032 or minus 2032
+// which f16 cannot hold exactly past 32768 so the result is exact only if the small M program sums in f32.
+TEST(WebGpuMatMulNBitsTest, Float16_SmallMExactWhereReplacing) {
+  constexpr int64_t M = 4, N = 64, K = 4096, block_size = 32, blocks = K / block_size, blob_size = block_size / 2;
+  auto provider = DefaultWebGpuExecutionProvider();
+  ASSERT_NE(provider, nullptr);
+  const auto& context = webgpu::WebGpuContextFactory::GetContext(provider->GetDeviceId());
+  if (!context.DeviceHasFeature(wgpu::FeatureName::ShaderF16) ||
+      !context.DeviceHasFeature(wgpu::FeatureName::Subgroups)) {
+    GTEST_SKIP() << "WebGPU adapter does not support shader-f16 and subgroups";
+  }
+  // Apple adapters never take DP4A so they need a subgroup matrix program for the small M program to sum in f32.
+  const auto& adapter = context.AdapterInfo();
+  const auto& configs = context.SubgroupMatrixConfigs();
+  constexpr auto kF16 = wgpu::SubgroupMatrixComponentType::F16;
+  constexpr auto kF32 = wgpu::SubgroupMatrixComponentType::F32;
+  if (adapter.vendor == std::string_view{"apple"} &&
+      (!context.DeviceHasFeature(wgpu::FeatureName::ChromiumExperimentalSubgroupMatrix) ||
+       !webgpu::detail::SelectSubgroupMatrixConfigFromAdapterConfigs(
+           {configs.configs, configs.configCount}, adapter.subgroupMinSize, adapter.subgroupMaxSize,
+           context.DeviceHasFeature(wgpu::FeatureName::SubgroupSizeControl),
+           {{kF16, kF16, 16, 16, 16, 32, true},
+            {kF16, kF16, 8, 16, 16, 32, true},
+            {kF16, kF32, 8, 8, 8, 32, false}}))) {
+    GTEST_SKIP() << "Apple adapter without a subgroup matrix program";
+  }
+
+  std::vector<MLFloat16> a(M * K);
+  std::vector<MLFloat16> expected(M * N);
+  for (int64_t m = 0; m < M; ++m) {
+    const float sign = m % 2 == 0 ? 1.0f : -1.0f;
+    std::fill_n(a.begin() + m * K, K, MLFloat16(sign * 127.0f));
+    std::fill_n(expected.begin() + m * N, N, MLFloat16(sign * 2032.0f));
+  }
+  // Weights are 1 for the first half of K and minus 1 for the second half except the last one which is 0.
+  std::vector<uint8_t> packed_weights(N * blocks * blob_size);
+  for (int64_t n = 0; n < N; ++n) {
+    for (int64_t k = 0; k < K; ++k) {
+      const int32_t weight = k == K - 1 ? 0 : (k < K / 2 ? 1 : -1);
+      packed_weights[(n * K + k) / 2] |= static_cast<uint8_t>((8 + weight) << ((k % 2) * 4));
+    }
+  }
+  const std::vector<MLFloat16> scales(N * blocks, MLFloat16(16.0f));
+
+  OpTester test("MatMulNBits", 1, kMSDomain);
+  test.AddAttribute<int64_t>("K", K);
+  test.AddAttribute<int64_t>("N", N);
+  test.AddAttribute<int64_t>("bits", 4);
+  test.AddAttribute<int64_t>("block_size", block_size);
+  test.AddAttribute<int64_t>("accuracy_level", 4);
+  test.AddInput<MLFloat16>("A", {M, K}, a);
+  test.AddInput<uint8_t>("B", {N, blocks, blob_size}, packed_weights, true);
+  test.AddInput<MLFloat16>("scales", {N, blocks}, scales, true);
+  test.AddOutput<MLFloat16>("Y", {M, N}, expected);
+  test.SetOutputAbsErr("Y", 0.0f);
+  test.SetOutputRelErr("Y", 0.0f);
+
+  SessionOptions options;
+  ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  FlashAttentionProgramTrace trace{*provider};
+  test.Config(options).Config(trace.Options()).ConfigEp(std::move(provider)).RunWithConfig();
+  trace.Check({"MatMulNBitsSmallM"});
 }
 
 TEST(WebGpuMatMulNBitsTest, DP4AQualcommWave128Tiles) {

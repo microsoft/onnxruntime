@@ -1,0 +1,177 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+// MatMulNBits for two to eight rows of A as in speculative verification.
+//
+// Every workgroup owns lane_cols * cols_per_lane output columns over the whole K and computes all tile_m rows
+// of A for them. Each 4 bit weight block is read from memory and dequantized once and then used for every row.
+// Lane l works on column group l % lane_cols and on every k_lanes th block of K starting at l / lane_cols. Here
+// k_lanes is the workgroup size divided by lane_cols. A lane handles cols_per_lane columns lane_cols apart and
+// loads each A value once for all of them. Rows of A are read straight from the storage buffer and the
+// lane_cols lanes of a k lane read the same address. The k_lanes partial sums of a column are added in workgroup
+// memory at the end.
+//
+// Only 4 bit weights with block size 32 are handled so that one block is one vec4<u32> of B.
+
+#param tile_m
+#param lane_cols
+#param cols_per_lane
+#param fast_dequant
+#param n_bits
+#param has_zero_points
+#param has_bias
+#param has_weight_idx
+#param acc_f32
+
+#use .getByOffset .setByOffset
+
+#include "quantization/matmul_nbits_zero_pt.wgsl.template"
+
+// The products of one 32 element block are summed in acc_element_t and accumulated along K in f32 either way so
+// a long K cannot overflow an f16 partial sum. acc_element_t is f32 when enableMatmulFp32Accumulation is on. In
+// f16 the weights are scaled before the products as in the other MatMulNBits programs so large activations do
+// not overflow the sum of one block either.
+#if acc_f32
+alias acc_element_t = f32;
+#else
+alias acc_element_t = output_element_t;
+#endif
+
+const kTileM : u32 = tile_m;
+const kLaneCols : u32 = lane_cols;
+const kColsPerLane : u32 = cols_per_lane;
+const kTileN : u32 = lane_cols * cols_per_lane;
+const kKLanes : u32 = workgroup_size_x / lane_cols;
+
+var<workgroup> partial : array<array<f32, workgroup_size_x>, tile_m * cols_per_lane>;
+
+// Eight weights of one u32 of B minus the zero point as elements 0 to 3 and 4 to 7.
+fn dequant8(w : u32, zero : output_element_t) -> array<vec4<acc_element_t>, 2> {
+#if fast_dequant
+  // f16 1024 + q is exact for q from 0 to 15. The nibble is ORed into the mantissa of 1024 and then 1024 + zero is
+  // subtracted. Pair j holds elements j and j + 4.
+  let off = vec2<f16>(f16(1024) + f16(zero));
+  let p0 = bitcast<vec2<f16>>((w & 0x000F000Fu) | 0x64006400u) - off;
+  let p1 = bitcast<vec2<f16>>(((w >> 4u) & 0x000F000Fu) | 0x64006400u) - off;
+  let p2 = bitcast<vec2<f16>>(((w >> 8u) & 0x000F000Fu) | 0x64006400u) - off;
+  let p3 = bitcast<vec2<f16>>(((w >> 12u) & 0x000F000Fu) | 0x64006400u) - off;
+  return array<vec4<acc_element_t>, 2>(vec4<acc_element_t>(vec4<f16>(p0.x, p1.x, p2.x, p3.x)),
+                                       vec4<acc_element_t>(vec4<f16>(p0.y, p1.y, p2.y, p3.y)));
+#else
+  let lo = vec4<output_element_t>(unpack4xU8(w & 0x0F0F0F0Fu)) - vec4<output_element_t>(zero);
+  let hi = vec4<output_element_t>(unpack4xU8((w >> 4u) & 0x0F0F0F0Fu)) - vec4<output_element_t>(zero);
+  return array<vec4<acc_element_t>, 2>(vec4<acc_element_t>(vec4<output_element_t>(lo[0], hi[0], lo[1], hi[1])),
+                                       vec4<acc_element_t>(vec4<output_element_t>(lo[2], hi[2], lo[3], hi[3])));
+#endif
+}
+
+$MAIN {
+  let n_tile = workgroup_idx % uniforms.num_N_tile;
+  let batch = workgroup_idx / uniforms.num_N_tile;
+  let col_local = local_idx % kLaneCols;
+  let k_lane = local_idx / kLaneCols;
+  let col0 = n_tile * kTileN + col_local;
+
+#if has_weight_idx
+  let b_base_offset = uniforms.weight_idx * uniforms.K_of_b * uniforms.N;
+  let b_scale_offset = uniforms.weight_idx * uniforms.N * uniforms.blocks_per_col;
+#else
+  const b_base_offset : u32 = 0;
+  const b_scale_offset : u32 = 0;
+#endif
+
+  var acc : array<f32, tile_m * cols_per_lane>;
+  for (var j = 0u; j < kColsPerLane; j++) {
+    for (var r = 0u; r < kTileM; r++) {
+      acc[j * kTileM + r] = 0.0;
+    }
+  }
+
+  let a_base = batch * uniforms.M * uniforms.K_of_a;
+  if (batch < uniforms.batch_count) {
+    for (var blk = k_lane; blk < uniforms.K_of_b; blk += kKLanes) {
+      // Words of B are kept in a flat array because a dynamic component index into an array of vec4 gave wrong
+      // results for the second column on an NVIDIA Vulkan driver.
+      var b_words : array<u32, cols_per_lane * 4>;
+      var scale : array<f32, cols_per_lane>;
+      var zero : array<f32, cols_per_lane>;
+      for (var j = 0u; j < kColsPerLane; j++) {
+        // Columns past N read the last column and are not written.
+        let col = min(col0 + j * kLaneCols, uniforms.N - 1u);
+        let b_value = b.getByOffset(b_base_offset + col * uniforms.K_of_b + blk);
+        b_words[j * 4u] = b_value.x;
+        b_words[j * 4u + 1u] = b_value.y;
+        b_words[j * 4u + 2u] = b_value.z;
+        b_words[j * 4u + 3u] = b_value.w;
+        scale[j] = f32(scales_b.getByOffset(b_scale_offset + col * uniforms.blocks_per_col + blk));
+#if has_zero_points
+        zero[j] = f32(mm_read_zero(uniforms.weight_idx, col, blk, uniforms.N, uniforms.zero_blocks_per_col));
+#else
+        zero[j] = 8.0;
+#endif
+      }
+      var block_sum : array<acc_element_t, tile_m * cols_per_lane>;
+      for (var j = 0u; j < kColsPerLane; j++) {
+        for (var r = 0u; r < kTileM; r++) {
+          block_sum[j * kTileM + r] = acc_element_t(0);
+        }
+      }
+      for (var i = 0u; i < 4u; i++) {
+        var w0 : array<vec4<acc_element_t>, cols_per_lane>;
+        var w1 : array<vec4<acc_element_t>, cols_per_lane>;
+        for (var j = 0u; j < kColsPerLane; j++) {
+          let wj = dequant8(b_words[j * 4u + i], output_element_t(zero[j]));
+#if acc_f32
+          w0[j] = wj[0];
+          w1[j] = wj[1];
+#else
+          w0[j] = wj[0] * acc_element_t(scale[j]);
+          w1[j] = wj[1] * acc_element_t(scale[j]);
+#endif
+        }
+        for (var r = 0u; r < kTileM; r++) {
+          let a_off = a_base + r * uniforms.K_of_a + blk * 8u + i * 2u;
+          let a0 = vec4<acc_element_t>(a.getByOffset(a_off));
+          let a1 = vec4<acc_element_t>(a.getByOffset(a_off + 1u));
+          for (var j = 0u; j < kColsPerLane; j++) {
+            block_sum[j * kTileM + r] += dot(a0, w0[j]) + dot(a1, w1[j]);
+          }
+        }
+      }
+      for (var j = 0u; j < kColsPerLane; j++) {
+        for (var r = 0u; r < kTileM; r++) {
+#if acc_f32
+          acc[j * kTileM + r] += block_sum[j * kTileM + r] * scale[j];
+#else
+          acc[j * kTileM + r] += f32(block_sum[j * kTileM + r]);
+#endif
+        }
+      }
+    }
+  }
+
+  // tile_m * lane_cols * cols_per_lane outputs that each add the k_lanes partial sums of their column.
+  for (var j = 0u; j < kColsPerLane; j++) {
+    for (var r = 0u; r < kTileM; r++) {
+      partial[j * kTileM + r][local_idx] = acc[j * kTileM + r];
+    }
+  }
+  workgroupBarrier();
+  for (var o = local_idx; o < kTileM * kTileN; o += workgroup_size_x) {
+    let jr = o / kLaneCols;
+    let c = o % kLaneCols;
+    let j = jr / kTileM;
+    let r = jr % kTileM;
+    var sum = 0.0;
+    for (var kl = 0u; kl < kKLanes; kl++) {
+      sum += partial[jr][kl * kLaneCols + c];
+    }
+    let out_col = n_tile * kTileN + j * kLaneCols + c;
+    if (out_col < uniforms.N && batch < uniforms.batch_count) {
+#if has_bias
+      sum += f32(bias[out_col + uniforms.weight_idx * uniforms.N]);
+#endif
+      output.setByOffset(batch * uniforms.M * uniforms.N + r * uniforms.N + out_col, output_element_t(sum));
+    }
+  }
+}  // MAIN
