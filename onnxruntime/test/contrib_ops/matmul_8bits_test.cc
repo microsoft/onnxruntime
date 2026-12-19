@@ -407,8 +407,8 @@ TEST(MatMulNBits, Float32_8b_AccuracyLevel1) {
   GTEST_SKIP() << "Skipping test on Android x86_64 (emulator).";
 #endif
 
-  // At the time of writing these tests, Fp32 activations + 8 bit weights + Accuracy level 1
-  // do not have MLAS optimized kernels on any platform and hence this will use the "unpacked"
+  // Fp32 activations + 8 bit weights + Accuracy level 1 only have MLAS optimized kernels on ARM64.
+  // Other platforms will use the "unpacked"
   // compute mode (i.e.) de-quantize the 8 bit weights to fp32 and invoke vanilla fp32 Gemm
   // in MLAS. This test helps keep that path tested.
   TestMatMul8BitsTyped<float, 1, 1, 16, 16, 1>();
@@ -446,6 +446,41 @@ TEST(MatMulNBits, Float32_8b_AccuracyLevel1) {
 
   // Test case where K (260) is divisible by 16 but not by the block size (32).
   TestMatMul8BitsTyped<float, 32, 64, 260, 32, 1>();
+}
+
+// The product of A and the unscaled B overflows float, but the result does not.
+TEST(MatMulNBits, Float32_8b_AccuracyLevel1_LargeInput) {
+  constexpr int64_t N = 5;  // covers the 4 column and the single column kernels
+  constexpr int64_t K = 16;
+  const float large_value = std::ldexp(1.0f, 122);
+
+  for (const int64_t M : {1, 2}) {
+    OpTester test("MatMulNBits", 1, kMSDomain);
+    test.AddAttribute<int64_t>("K", K);
+    test.AddAttribute<int64_t>("N", N);
+    test.AddAttribute<int64_t>("block_size", K);
+    test.AddAttribute<int64_t>("bits", QBits);
+    test.AddAttribute<int64_t>("accuracy_level", 1);
+
+    std::vector<float> a(M * K, 0.0f);
+    for (int64_t m = 0; m < M; ++m) {
+      a[m * K] = large_value;
+    }
+
+    std::vector<uint8_t> b(N * K, uint8_t{128});
+    for (int64_t n = 0; n < N; ++n) {
+      b[n * K] = 192;
+    }
+
+    test.AddInput<float>("A", {M, K}, a);
+    test.AddInput<uint8_t>("B", {N, 1, K}, b, true);
+    test.AddInput<float>("scales", {N}, std::vector<float>(N, 1.0f / 64.0f), true);
+    test.AddOutput<float>("Y", {M, N}, std::vector<float>(M * N, large_value));
+
+    std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+    execution_providers.push_back(DefaultCpuExecutionProvider());
+    test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+  }
 }
 
 #if defined(USE_WEBGPU)

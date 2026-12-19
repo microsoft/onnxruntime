@@ -503,6 +503,8 @@ GetMlasQNBitGemmDispatchNeon(
 
         d.SQ4BitGemmM1Kernel_CompFp32 = sqnbitgemm_neon::SQ4BitGemmM1Kernel_CompFp32;
         d.SQ4BitBlkDequantBForSgemm_CompFp32 = sqnbitgemm_neon::SQ4BitBlkDequantBForSgemm_CompFp32;
+        d.SQ8BitGemmM1Kernel_CompFp32 = sqnbitgemm_neon::SQ8BitGemmM1Kernel_CompFp32;
+        d.SQ8BitDequantB_CompFp32 = sqnbitgemm_neon::SQ8BitDequantB_CompFp32;
 
         if (InitializeWithDotSupport) {
             d.SQ4BitGemmKernel_CompInt8 = sqnbitgemm_neon::SQ4BitGemmKernel_CompInt8;
