@@ -525,11 +525,17 @@ SparsePagedAttention::SparsePagedAttention(const OpKernelInfo& info) : WebGpuKer
                   "contiguous",
               "Only auxiliary_cache_layout='contiguous' is supported.");
   auxiliary_kv_shared_ = get_boolean_attribute("auxiliary_kv_shared", 0);
-  for (const char* attr : {"k_cache_format", "v_cache_format"}) {
+  for (auto [attr, format_type] :
+       {std::pair{"k_cache_format", &k_cache_format_type_}, std::pair{"v_cache_format", &v_cache_format_type_}}) {
+    const std::string spec = info.GetAttrOrDefault<std::string>(attr, "");
     std::string reason;
-    if (!kv_cache::IsNativeKvFormatSpec(info.GetAttrOrDefault<std::string>(attr, ""), reason)) {
+    if (!kv_cache::IsNativeKvFormatSpec(spec, reason)) {
       ORT_NOT_IMPLEMENTED("SparsePagedAttention (WebGPU): runtime KV cache format ", attr,
                           " is not implemented: ", reason);
+    }
+    kv_cache::KvFormat format;
+    if (kv_cache::ParseKvFormat(spec, format, reason) && !format.IsAuto()) {
+      *format_type = format.StorageDataType(kv_cache::kDataTypeUndefined);
     }
   }
 }
@@ -540,6 +546,11 @@ Status SparsePagedAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext
   const Tensor* value = context.Input<Tensor>(2);
   const Tensor* key_cache = context.Input<Tensor>(3);
   const Tensor* value_cache = context.Input<Tensor>(4);
+  ORT_RETURN_IF((k_cache_format_type_ != 0 && key_cache != nullptr &&
+                 key_cache->GetElementType() != k_cache_format_type_) ||
+                    (v_cache_format_type_ != 0 && value_cache != nullptr &&
+                     value_cache->GetElementType() != v_cache_format_type_),
+                "SparsePagedAttention (WebGPU): k_cache_format / v_cache_format do not match the cache element types.");
   const Tensor* cumulative_seqlens_q = context.Input<Tensor>(5);
   const Tensor* past_seqlens = context.Input<Tensor>(6);
   const Tensor* block_table = context.Input<Tensor>(7);

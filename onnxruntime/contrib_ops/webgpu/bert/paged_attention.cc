@@ -494,11 +494,17 @@ PagedAttention::PagedAttention(const OpKernelInfo& info) : WebGpuKernel(info) {
                   info.GetAttrOrDefault<float>("log_scale_alpha", 0.0f) == 0.0f,
               "WebGPU PagedAttention does not support relative-position attention / QK-clip / V-RMSNorm / "
               "log-temperature extensions (CUDA only).");
-  for (const char* attr : {"k_cache_format", "v_cache_format"}) {
+  for (auto [attr, format_type] :
+       {std::pair{"k_cache_format", &k_cache_format_type_}, std::pair{"v_cache_format", &v_cache_format_type_}}) {
+    const std::string spec = info.GetAttrOrDefault<std::string>(attr, "");
     std::string reason;
-    if (!kv_cache::IsNativeKvFormatSpec(info.GetAttrOrDefault<std::string>(attr, ""), reason)) {
+    if (!kv_cache::IsNativeKvFormatSpec(spec, reason)) {
       ORT_NOT_IMPLEMENTED("PagedAttention (WebGPU): runtime KV cache format ", attr, " is not implemented: ",
                           reason);
+    }
+    kv_cache::KvFormat format;
+    if (kv_cache::ParseKvFormat(spec, format, reason) && !format.IsAuto()) {
+      *format_type = format.StorageDataType(kv_cache::kDataTypeUndefined);
     }
   }
 }
@@ -530,6 +536,11 @@ Status PagedAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext& cont
   const Tensor* k_scale = context.InputCount() > 14 ? context.Input<Tensor>(14) : nullptr;
   const Tensor* v_scale = context.InputCount() > 15 ? context.Input<Tensor>(15) : nullptr;
   const Tensor* attention_metadata = context.InputCount() > 16 ? context.Input<Tensor>(16) : nullptr;
+  ORT_RETURN_IF((k_cache_format_type_ != 0 && key_cache != nullptr &&
+                 key_cache->GetElementType() != k_cache_format_type_) ||
+                    (v_cache_format_type_ != 0 && value_cache != nullptr &&
+                     value_cache->GetElementType() != v_cache_format_type_),
+                "PagedAttention (WebGPU): k_cache_format / v_cache_format do not match the cache element types.");
 
   PagedAttentionParameters parameters{};
   const KVQuantizationType k_quant_type = StringToKVQuantizationType(k_quant_type_);

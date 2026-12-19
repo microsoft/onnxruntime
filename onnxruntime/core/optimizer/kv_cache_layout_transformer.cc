@@ -218,6 +218,17 @@ size_t CountTargetedNodesInSubgraphs(const Graph& graph, const KvCacheLayoutConf
   return count;
 }
 
+// Adds the key-cache input names of every attention node the transformer handles, in `graph` and its subgraphs.
+void CollectKeyCacheInputs(const Graph& graph, std::unordered_set<std::string>& names) {
+  for (const auto& node : graph.Nodes()) {
+    if (node.Domain() == kMSDomain) {
+      const auto* desc = FindDescriptor(node.OpType());
+      if (desc != nullptr && HasInput(node, desc->k_idx)) names.insert(node.InputDefs()[desc->k_idx]->Name());
+    }
+    for (const auto& subgraph : node.GetSubgraphs()) CollectKeyCacheInputs(*subgraph, names);
+  }
+}
+
 // Returns true if `node` already has a calibrated in-graph FP32 static scale initializer at `scale_in_idx`
 // compatible with `fmt` and the target cache element type.
 bool HasCompatibleInGraphStaticScale(const Graph& graph, const Node& node, int scale_in_idx,
@@ -535,6 +546,22 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
                                            const logging::Logger& logger) const {
   if (graph_level > 0 || !config_.has_any_setting) {
     return Status::OK();
+  }
+
+  // A per-layer override that names no key cache here is either a typo or a layer that another session of the same
+  // model owns: partitioned models (e.g. decoder pipelines) share one set of session options across sessions. The
+  // session cannot tell the two apart, so it warns instead of failing.
+  if (!config_.layer_overrides.empty()) {
+    std::unordered_set<std::string> key_caches;
+    CollectKeyCacheInputs(graph, key_caches);
+    for (const auto& override_entry : config_.layer_overrides) {
+      const std::string& name = override_entry.first;
+      if (key_caches.count(name) == 0) {
+        LOGS(logger, WARNING) << "KvCacheLayoutTransformer: '" << kOrtSessionOptionsKvCacheLayerFormatPrefix << name
+                              << "' names no key-cache input of a PagedAttention, SparsePagedAttention, or "
+                                 "DynamicSparseAttention node in this model.";
+      }
+    }
   }
 
   const size_t sub_count = CountTargetedNodesInSubgraphs(graph, config_);

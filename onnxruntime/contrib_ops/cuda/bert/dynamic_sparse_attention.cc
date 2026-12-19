@@ -608,6 +608,22 @@ DynamicSparseAttention<T>::DynamicSparseAttention(const OpKernelInfo& info)
       }
     }
   }
+  if (dynamic_kv_mode_ == DsaDynamicKvMode::kNone) {
+    // Only the dynamic KV formats update per-row scales. A static-scale cache would merely copy its calibration
+    // vectors into these outputs, so reject them as PagedAttention does.
+    const auto& node = this->Node();
+    const auto has_output = [&](size_t index) {
+#ifdef BUILD_CUDA_EP_AS_PLUGIN
+      return node.OutputExists(index);
+#else
+      const auto& outputs = node.OutputDefs();
+      return index < outputs.size() && outputs[index]->Exists();
+#endif
+    };
+    ORT_ENFORCE(!has_output(4) && !has_output(5),
+                "DynamicSparseAttention: present_key_side / present_value_side are produced only by the dynamic KV "
+                "formats (k8v4, nvfp4_g16).");
+  }
   kv_stream_log_ =
       ParseEnvironmentVariableWithDefault<int>("ORT_DSA_KV_STREAM_LOG", 0) != 0 ||
       ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_SHARED_RESIDENT_LOG", 0) != 0;
