@@ -97,6 +97,10 @@ ComputeTanhBy8Loop:
         vfmadd213ps ymm3,ymm1,ymm15             ; q = x2 * q + beta_0
         vmulps  ymm2,ymm0,ymm2                  ; p = x * p
         vdivps  ymm0,ymm2,ymm3                  ; tanh = p / q
+        vbroadcastss ymm1,TanhConstants.NegativeOne[rax]
+        vbroadcastss ymm3,TanhConstants.PositiveOne[rax]
+        vmaxps  ymm0,ymm1,ymm0                  ; clamp output >= -1.0f (NaN in src2 preserved)
+        vminps  ymm0,ymm3,ymm0                  ; clamp output <= +1.0f (NaN in src2 preserved)
         add     rcx,8*4                         ; advance input by 8 elements
         vmovups YMMWORD PTR [rdx],ymm0
         add     rdx,8*4                         ; advance output by 8 elements
@@ -125,6 +129,10 @@ ProcessRemainingCount:
         vfmadd213ps ymm3,ymm1,ymm15             ; q = x2 * q + beta_0
         vmulps  ymm7,ymm0,ymm7                  ; p = x * p
         vdivps  ymm0,ymm7,ymm3                  ; tanh = p / q
+        vbroadcastss ymm1,TanhConstants.NegativeOne[rax]
+        vbroadcastss ymm3,TanhConstants.PositiveOne[rax]
+        vmaxps  ymm0,ymm1,ymm0                  ; clamp output >= -1.0f (NaN in src2 preserved)
+        vminps  ymm0,ymm3,ymm0                  ; clamp output <= +1.0f (NaN in src2 preserved)
         vmaskmovps YMMWORD PTR [rdx],ymm2,ymm0
 
 ExitKernel:

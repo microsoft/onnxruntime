@@ -552,6 +552,8 @@ Return Value:
     const svfloat32_t Beta4 = svdup_n_f32(Constants->beta_4);
     const svfloat32_t Beta2 = svdup_n_f32(Constants->beta_2);
     const svfloat32_t Beta0 = svdup_n_f32(Constants->beta_0);
+    const svfloat32_t NegativeOne = svdup_n_f32(Constants->NegativeOne);
+    const svfloat32_t PositiveOne = svdup_n_f32(Constants->PositiveOne);
 
     for (size_t i = 0; i < N; i += svcntw()) {
 
@@ -575,7 +577,10 @@ Return Value:
         q = svmla_f32_x(pg, Beta2, q, ValueSquared);
         q = svmla_f32_x(pg, Beta0, q, ValueSquared);
 
-        svst1_f32(pg, Output + i, svdiv_f32_x(pg, p, q));
+        svfloat32_t Result = svdiv_f32_x(pg, p, q);
+        Result = svmax_f32_x(pg, NegativeOne, Result);
+        Result = svmin_f32_x(pg, PositiveOne, Result);
+        svst1_f32(pg, Output + i, Result);
     }
 }
 
