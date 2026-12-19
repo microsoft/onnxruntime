@@ -3170,7 +3170,8 @@ for out in outputs:
                         self.assertLess(rel_rms, 2e-2)
 
     def test_cptc_moe_var_relu2_full_gpu_and_offload(self):
-        """relu2 CPTC_INT8_VAR experts (no up container) match the reference resident and with GPU-streamed offload."""
+        """relu2 CPTC_INT8_VAR experts (no up container) match the reference resident, with hybrid CPU/GPU offload
+        (cold experts decoded on the CPU) and with GPU-streamed offload (CPU execution disabled)."""
         rng = np.random.default_rng(5160)
         fc1_rates = [2, 2.5, 3, 3.5, 4, 1, 5, 6]
         fc2_rates = [4, 3.5, 3, 2.5, 2, 3, 4, 2.5]
@@ -3182,17 +3183,19 @@ for out in outputs:
                 self.num_experts, self.hidden, self.top_k, dtype, (g_var, d_var), activation_type="relu2"
             )
             sessions = {"full_gpu": _create_session(model, "CUDAExecutionProvider")}
-            for resident in (0, 4):
-                so = ort.SessionOptions()
-                so.add_session_config_entry("session.moe.offload.mode", "required")
-                so.add_session_config_entry("session.moe.offload.placement", "adaptive")
-                so.add_session_config_entry("session.moe.offload.cpu_execution", "auto")
-                so.add_session_config_entry(
-                    "session.moe.offload.device_expert_bytes", str(resident * avg_slot_bytes + 4096)
-                )
-                sessions[f"offload_resident{resident}"] = ort.InferenceSession(
-                    model.SerializeToString(), sess_options=so, providers=["CUDAExecutionProvider"]
-                )
+            for cpu_execution in ("auto", "disabled"):
+                for resident in (0, 4):
+                    so = ort.SessionOptions()
+                    so.add_session_config_entry("session.moe.offload.mode", "required")
+                    so.add_session_config_entry("session.moe.offload.placement", "adaptive")
+                    so.add_session_config_entry("session.moe.offload.cpu_execution", cpu_execution)
+                    so.add_session_config_entry("session.moe.offload.async_max_tokens", "16")
+                    so.add_session_config_entry(
+                        "session.moe.offload.device_expert_bytes", str(resident * avg_slot_bytes + 4096)
+                    )
+                    sessions[f"offload_cpu_{cpu_execution}_resident{resident}"] = ort.InferenceSession(
+                        model.SerializeToString(), sess_options=so, providers=["CUDAExecutionProvider"]
+                    )
             for mode, sess in sessions.items():
                 for rows in (1, 3, 16, 160, 1100):
                     with self.subTest(mode=mode, dtype=dtype, rows=rows):

@@ -1340,8 +1340,14 @@ class MappedExpertWarmer {
       }
 #if defined(_WIN32)
       WIN32_MEMORY_RANGE_ENTRY entries[3];
-      for (int i = 0; i < 3; ++i) entries[i] = {const_cast<uint8_t*>(item[i].first), item[i].second};
-      static_cast<void>(PrefetchVirtualMemory(GetCurrentProcess(), 3, entries, 0));
+      ULONG_PTR n_entries = 0;
+      for (int i = 0; i < 3; ++i) {
+        // Zero-length entries (relu2 experts have no up bytes) would fail the whole call.
+        if (item[i].first != nullptr && item[i].second > 0) {
+          entries[n_entries++] = {const_cast<uint8_t*>(item[i].first), item[i].second};
+        }
+      }
+      if (n_entries > 0) static_cast<void>(PrefetchVirtualMemory(GetCurrentProcess(), n_entries, entries, 0));
 #endif
       for (const auto& [p, bytes] : item) ReadPagesIn(p, bytes);
     }
@@ -2426,6 +2432,9 @@ struct MoEPackedOffloadState {
   bool situ_activation{false};
   float situ_beta{4.0f};
   float situ_linear_beta{25.0f};
+  // relu2: non-gated FC1 (gate projection only); the up bank is empty and ColdUpPtr aliases the gate bank.
+  bool relu_squared{false};
+  float relu2_softcap{0.0f};
   bool sigmoid_routing{false};
   float routed_scaling_factor{1.0f};
   float routing_epsilon{0.0f};
@@ -5686,6 +5695,56 @@ void MoEPackedOffloadState::PrefetchColdWeights() {
 }
 #endif
 
+namespace {
+
+// Optional decode-routing histogram for building an expert popularity profile (expert-profile.bin):
+// ORT_MOE_PACKED_EXPERT_COUNTS=<path> counts how often each (layer, expert) is routed in offload decode steps and
+// rewrites <path> as "layer expert count" lines every kFlushEvery steps and at exit.
+class MoEPackedExpertCounts {
+ public:
+  static MoEPackedExpertCounts& Instance() {
+    static MoEPackedExpertCounts inst;
+    return inst;
+  }
+
+  bool Enabled() const noexcept { return !path_.empty(); }
+
+  void Add(int layer, const int32_t* experts, int count, int num_experts) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto& c = counts_[layer];
+    if (c.size() < static_cast<size_t>(num_experts)) c.resize(static_cast<size_t>(num_experts), 0);
+    for (int i = 0; i < count; ++i) {
+      const int e = experts[i];
+      if (e >= 0 && e < num_experts) ++c[static_cast<size_t>(e)];
+    }
+    if (++steps_ % kFlushEvery == 0) FlushLocked();
+  }
+
+  ~MoEPackedExpertCounts() {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!counts_.empty()) FlushLocked();
+  }
+
+ private:
+  static constexpr uint64_t kFlushEvery = 1u << 14;
+
+  MoEPackedExpertCounts() : path_(GetEnvironmentVar("ORT_MOE_PACKED_EXPERT_COUNTS")) {}
+
+  void FlushLocked() {
+    std::ofstream out(path_, std::ios::trunc);
+    for (const auto& [layer, c] : counts_) {
+      for (size_t e = 0; e < c.size(); ++e) out << layer << ' ' << e << ' ' << c[e] << '\n';
+    }
+  }
+
+  std::string path_;
+  std::mutex mu_;
+  std::map<int, std::vector<uint64_t>> counts_;
+  uint64_t steps_{0};
+};
+
+}  // namespace
+
 void MoEPackedOffloadState::RunColdDecodeStep() {
   const auto t0 = std::chrono::steady_clock::now();
   const int nrows = std::clamp<int>(h_decode_pinned->num_rows, 0, kMoEPackedMaxDecodeRows);
@@ -5696,6 +5755,10 @@ void MoEPackedOffloadState::RunColdDecodeStep() {
       std::memset(h_decode_pinned->host_cold_output, 0, static_cast<size_t>(nrows * hidden_size) * sizeof(float));
     }
     return;
+  }
+  if (MoEPackedExpertCounts::Instance().Enabled() && nrows > 0) {
+    MoEPackedExpertCounts::Instance().Add(layer_index, h_decode_pinned->all_topk_experts,
+                                          std::min(nrows * k, kMoEPackedMaxDecodeRoutes), num_experts);
   }
   decode_calls.fetch_add(1, std::memory_order_relaxed);
   decode_routes.fetch_add(static_cast<uint64_t>(nrows * k), std::memory_order_relaxed);
@@ -6465,7 +6528,12 @@ int64_t MoEPackedOffloadState::RunColdDecodeExl3(const MoEPackedColdGroup* group
   if (num_groups <= 0) return 0;
   const int fc1_blocks = inter_size / 128;
   const int fc2_blocks = hidden_size / 128;
-  const int fc1_items_per_group = 2 + 2 * fc1_blocks;
+  // relu2 experts have a single FC1 projection (gate); swiglu/situ experts have gate and up.
+  const int n_proj = relu_squared ? 1 : 2;
+  const int fc1_items_per_group = n_proj * (1 + fc1_blocks);
+#if ORT_MOE_PACKED_CPU_X86_64
+  const bool relu2_use_avx512 = relu_squared && UseAvx512VnniCpuKernels();
+#endif
   const int total_fc1_items = num_groups * fc1_items_per_group;
   const int total_fc2_items = num_groups * fc2_blocks;
   const int total_routes = group_route_base[num_groups - 1] + groups[num_groups - 1].count;
@@ -6532,7 +6600,7 @@ int64_t MoEPackedOffloadState::RunColdDecodeExl3(const MoEPackedColdGroup* group
   for (GroupState& s : state) {
     s.rotated[0].store(0, std::memory_order_relaxed);
     s.rotated[1].store(0, std::memory_order_relaxed);
-    s.fc1_left.store(2 * fc1_blocks, std::memory_order_relaxed);
+    s.fc1_left.store(n_proj * fc1_blocks, std::memory_order_relaxed);
   }
   std::vector<int> ready_group(static_cast<size_t>(num_groups));
   std::unique_ptr<std::atomic<int>[]> ready_flag(new std::atomic<int>[num_groups]);
@@ -6559,21 +6627,32 @@ int64_t MoEPackedOffloadState::RunColdDecodeExl3(const MoEPackedColdGroup* group
     for (int r = 0; r < R; ++r) {
       const size_t row = static_cast<size_t>(group_route_base[g] + r) * inter_size;
       float* dst = inter_buf.data() + row;
+      xs[r] = dst;
+#if ORT_MOE_PACKED_CPU_X86_64
+      if (relu2_use_avx512) {
+        moe_packed_cpu::Relu2SoftcapRoundActAvx512(gate_y + row, is_bf16, inter_size, relu2_softcap, dst);
+        continue;
+      }
+#endif
       for (int o = 0; o < inter_size; ++o) {
         const float gv = gate_y[row + o];
-        const float uv = up_y[row + o];
         float act;
-        if (situ_activation) {
+        if (relu_squared) {
+          // Matches CptcRelu2FromScaled: gate_y already holds the projection rounded to the activation type.
+          float gc = relu2_softcap > 0.0f ? relu2_softcap * std::tanh(gv / relu2_softcap) : gv;
+          gc = std::max(gc, 0.0f);
+          act = gc * gc;
+        } else if (situ_activation) {
+          const float uv = up_y[row + o];
           const float sig = 1.0f / (1.0f + std::exp(-gv));
           const float g_act = (situ_beta * std::tanh(gv / situ_beta)) * sig;
           const float u_act = (situ_linear_beta > 0.0f) ? (situ_linear_beta * std::tanh(uv / situ_linear_beta)) : uv;
           act = g_act * u_act;
         } else {
-          act = uv * (gv / (1.0f + std::exp(-gv)));
+          act = up_y[row + o] * (gv / (1.0f + std::exp(-gv)));
         }
         dst[o] = RoundToActivationType(act, is_bf16);
       }
-      xs[r] = dst;
     }
     const int exp = groups[g].expert;
     const int d_type = ExpertDownType(exp);
@@ -6587,14 +6666,14 @@ int64_t MoEPackedOffloadState::RunColdDecodeExl3(const MoEPackedColdGroup* group
   };
 
   const auto run_fc1_item = [&](int item) {
-    // Items [0, 2 * num_groups) rotate the gate and up inputs of each expert; the gate/up blocks follow, so a block
-    // claimed after them rarely waits for its rotation.
-    const int n_rot = 2 * num_groups;
-    const int g = item < n_rot ? item >> 1 : (item - n_rot) / (2 * fc1_blocks);
-    const int k = item < n_rot ? item & 1 : 2 + (item - n_rot) % (2 * fc1_blocks);
+    // Items [0, n_proj * num_groups) rotate the gate (and up) inputs of each expert; the gate/up blocks follow, so a
+    // block claimed after them rarely waits for its rotation.
+    const int n_rot = n_proj * num_groups;
+    const int g = item < n_rot ? item / n_proj : (item - n_rot) / (n_proj * fc1_blocks);
+    const int k = item < n_rot ? item % n_proj : n_proj + (item - n_rot) % (n_proj * fc1_blocks);
     const int exp = groups[g].expert;
     const int R = groups[g].count;
-    if (k < 2) {
+    if (k < n_proj) {
       const bool is_up = k == 1;
       const int p_type = is_up ? ExpertUpType(exp) : ExpertGateType(exp);
       const float* xs[kRows];
@@ -6610,8 +6689,9 @@ int64_t MoEPackedOffloadState::RunColdDecodeExl3(const MoEPackedColdGroup* group
       state[g].rotated[k].store(1, std::memory_order_release);
       return;
     }
-    const bool is_up = ((k - 2) & 1) != 0;
-    const int ob = (k - 2) >> 1;
+    const int blk = k - n_proj;
+    const bool is_up = n_proj == 2 && (blk & 1) != 0;
+    const int ob = blk / n_proj;
     const int p_type = is_up ? ExpertUpType(exp) : ExpertGateType(exp);
     while (state[g].rotated[is_up ? 1 : 0].load(std::memory_order_acquire) == 0) spin();
     float y[kRows * 128];
@@ -7601,8 +7681,7 @@ MoEPacked<T>::MoEPacked(const OpKernelInfo& info) : CudaKernel(info) {
               : ((gate_w->SizeInBytes() + (has_const_up ? up_w->SizeInBytes() : 0) + down_w->SizeInBytes()) /
                  static_cast<size_t>(num_e));
       offload_capabilities_.supports_full_gpu_resident = true;
-      // The CPU cold-expert kernels implement SwiGLU only; relu2 experts must stay on GPU (resident or streamed).
-      offload_capabilities_.supports_hybrid_doorbell_decode = !var_relu2;
+      offload_capabilities_.supports_hybrid_doorbell_decode = true;
       offload_capabilities_.supports_gpu_streaming_prefill = true;
       // When all expert banks are reloadable file mappings (e.g., GGUF), bounded host_expert_bytes caps are honored
       // via madvise(MADV_DONTNEED) on tail cold experts; in-memory initializers still reject caps below the cold complement.
@@ -7730,6 +7809,8 @@ Status MoEPacked<T>::InitializeAdmittedPlan(const onnxruntime::moe_offload::MoeO
   st->situ_activation = (activation_type_ == "situ");
   st->situ_beta = situ_beta_;
   st->situ_linear_beta = situ_linear_beta_;
+  st->relu_squared = var_relu2;
+  st->relu2_softcap = relu2_softcap_;
   st->sigmoid_routing = (routing_type_ == "sigmoid");
   st->routed_scaling_factor = routed_scaling_factor_;
   st->routing_epsilon = routing_epsilon_;
@@ -7766,8 +7847,7 @@ Status MoEPacked<T>::InitializeAdmittedPlan(const onnxruntime::moe_offload::MoeO
   const std::string det_env = GetEnvironmentVar("ORT_QMOE_DETERMINISTIC_REPLAY");
   const bool det_replay = !det_env.empty() && det_env != "0";
   st->is_adaptive = !det_replay && (policy.placement == onnxruntime::moe_offload::PlacementPolicy::kAdaptive);
-  st->cpu_execution_enabled =
-      !var_relu2 && (policy.cpu_execution != onnxruntime::moe_offload::CpuExecutionMode::kDisabled);
+  st->cpu_execution_enabled = (policy.cpu_execution != onnxruntime::moe_offload::CpuExecutionMode::kDisabled);
   st->cpu_q8_dot_mode = GetNodeCpuQ8Mode(this);
   st->cpu_threads = MoEPackedParallelPool::ResolveThreads(policy.cpu_threads);
   st->cpu_wide_rows = settings_.cpu_wide_rows;
@@ -8552,6 +8632,8 @@ Status MoEPacked<T>::RecordPeerDecodeStep(int peer_idx, void* peer_stream, int n
   p.situ_activation = st.situ_activation;
   p.situ_beta = st.situ_beta;
   p.situ_linear_beta = st.situ_linear_beta;
+  p.relu_squared = st.relu_squared;
+  p.relu2_softcap = st.relu2_softcap;
   p.gate_type = st.gate_type;
   p.up_type = st.up_type;
   p.down_type = st.down_type;
@@ -9331,7 +9413,7 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
       auto& cpu_split_runner = MoEPackedPrefillCpuSplitRunner::ForDevice(st.device_id);
       const bool can_cpu_split =
           enable_prefill_cpu_split && !in_warmup && chunk_rows >= 128 && owner.HasHostVmm() &&
-          !st.situ_activation && st.host_gate_up_scales.empty() && st.host_down_scales.empty() &&
+          !st.situ_activation && !st.relu_squared && st.host_gate_up_scales.empty() && st.host_down_scales.empty() &&
           st.cpu_execution_enabled && st.CpuQ8DotRequested() && st.cpu_threads >= 4 && is_bf16 &&
           (hidden_size % 32) == 0 && hidden_size <= kMoEPackedMaxHiddenSize &&
           (inter_size % 32) == 0 && inter_size <= MoEPackedPrefillCpuSplitRunner::kMaxInterQ8Blocks * 32 &&
