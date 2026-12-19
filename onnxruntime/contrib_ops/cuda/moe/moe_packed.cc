@@ -5593,8 +5593,10 @@ void MoEPackedOffloadState::PostMappedNonResidentPrefetch() const {
       const size_t idx = static_cast<size_t>(e);
       ranges.push_back({const_cast<uint8_t*>(owner->host_gate_w + owner->var_host_gate_off[idx]),
                         owner->var_expert_gate_bytes[idx]});
-      ranges.push_back({const_cast<uint8_t*>(owner->host_up_w + owner->var_host_up_off[idx]),
-                        owner->var_expert_up_bytes[idx]});
+      if (owner->var_expert_up_bytes[idx] > 0) {
+        ranges.push_back({const_cast<uint8_t*>(owner->host_up_w + owner->var_host_up_off[idx]),
+                          owner->var_expert_up_bytes[idx]});
+      }
       ranges.push_back({const_cast<uint8_t*>(owner->host_down_w + owner->var_host_down_off[idx]),
                         owner->var_expert_down_bytes[idx]});
     }
@@ -5903,7 +5905,9 @@ void MoEPackedOffloadState::RunColdDecodeStep() {
         } else {
           // Per-expert pointers and sizes also cover variable-rate CPTC (141) containers, which have no fixed stride.
           ranges.push_back({const_cast<uint8_t*>(owner->ColdGatePtr(exp)), owner->ExpertGateBytes(exp)});
-          ranges.push_back({const_cast<uint8_t*>(owner->ColdUpPtr(exp)), owner->ExpertUpBytes(exp)});
+          if (owner->ExpertUpBytes(exp) > 0) {
+            ranges.push_back({const_cast<uint8_t*>(owner->ColdUpPtr(exp)), owner->ExpertUpBytes(exp)});
+          }
           ranges.push_back({const_cast<uint8_t*>(owner->ColdDownPtr(exp)), owner->ExpertDownBytes(exp)});
         }
       }
@@ -7229,11 +7233,19 @@ Status ParseOneVarCptcTensor(const Tensor& t, trellis_quant::CptcVarHeader& out_
   return Status::OK();
 }
 
+// When |no_up| is set (relu2 experts without an up projection), the up table aliases the gate entries with zero
+// byte lengths so offload slots, copies, and slab totals never duplicate the gate bank.
 Status ParseVarCptcTriple(const Tensor& gate_w, const Tensor& up_w, const Tensor& down_w, ParsedVarCptcMeta& out,
-                          cudaStream_t stream = nullptr) {
+                          cudaStream_t stream = nullptr, bool no_up = false) {
   trellis_quant::CptcVarHeader gh{}, uh{}, dh{};
   ORT_RETURN_IF_ERROR(ParseOneVarCptcTensor(gate_w, gh, out.gate_entries, stream));
-  ORT_RETURN_IF_ERROR(ParseOneVarCptcTensor(up_w, uh, out.up_entries, stream));
+  if (no_up) {
+    uh = gh;
+    out.up_entries = out.gate_entries;
+    for (auto& ue : out.up_entries) ue.byte_length = 0;
+  } else {
+    ORT_RETURN_IF_ERROR(ParseOneVarCptcTensor(up_w, uh, out.up_entries, stream));
+  }
   ORT_RETURN_IF_ERROR(ParseOneVarCptcTensor(down_w, dh, out.down_entries, stream));
   ORT_RETURN_IF_NOT(gh.num_experts == uh.num_experts && gh.num_experts == dh.num_experts &&
                         gh.out_dim == uh.out_dim && gh.in_dim == uh.in_dim &&
@@ -7454,7 +7466,7 @@ MoEPacked<T>::MoEPacked(const OpKernelInfo& info) : CudaKernel(info) {
     var_cached_down_base_ = d_base;
   }
 
-  if ((activation_type_ == "swiglu" || activation_type_ == "situ") &&
+  if ((activation_type_ == "swiglu" || activation_type_ == "situ" || var_relu2) &&
       has_const_weights &&
       gate_w->Location().device.Type() == OrtDevice::CPU &&
       (!has_const_up || up_w->Location().device.Type() == OrtDevice::CPU) &&
@@ -7494,7 +7506,7 @@ MoEPacked<T>::MoEPacked(const OpKernelInfo& info) : CudaKernel(info) {
       int32_t hid = 0;
       ParsedVarCptcMeta var_meta{};
       if (gate_cptc_var) {
-        ORT_THROW_IF_ERROR(ParseVarCptcTriple(*gate_w, *up_w, *down_w, var_meta));
+        ORT_THROW_IF_ERROR(ParseVarCptcTriple(*gate_w, *up_w, *down_w, var_meta, nullptr, var_relu2));
         num_e = var_meta.num_experts;
         inter = var_meta.inter_size;
         hid = var_meta.hidden_size;
@@ -7589,7 +7601,8 @@ MoEPacked<T>::MoEPacked(const OpKernelInfo& info) : CudaKernel(info) {
               : ((gate_w->SizeInBytes() + (has_const_up ? up_w->SizeInBytes() : 0) + down_w->SizeInBytes()) /
                  static_cast<size_t>(num_e));
       offload_capabilities_.supports_full_gpu_resident = true;
-      offload_capabilities_.supports_hybrid_doorbell_decode = true;
+      // The CPU cold-expert kernels implement SwiGLU only; relu2 experts must stay on GPU (resident or streamed).
+      offload_capabilities_.supports_hybrid_doorbell_decode = !var_relu2;
       offload_capabilities_.supports_gpu_streaming_prefill = true;
       // When all expert banks are reloadable file mappings (e.g., GGUF), bounded host_expert_bytes caps are honored
       // via madvise(MADV_DONTNEED) on tail cold experts; in-memory initializers still reject caps below the cold complement.
@@ -7647,10 +7660,12 @@ Status MoEPacked<T>::InitializeAdmittedPlan(const onnxruntime::moe_offload::MoeO
   const Tensor* down_w = nullptr;
   const bool has_const_up = Info().TryGetConstantInput(3, &up_w) && up_w != nullptr;
   const bool is_var_cptc = gguf_quant::IsCptcVarType(gate_type_);
+  const bool var_relu2 = is_var_cptc && activation_type_ == "relu2" && !has_const_up;
   ORT_RETURN_IF_NOT(Info().TryGetConstantInput(2, &gate_w) && gate_w &&
                         Info().TryGetConstantInput(4, &down_w) && down_w &&
-                        (is_var_cptc ? has_const_up : (has_const_up || gate_w->Shape()[1] % 2 == 0)),
+                        (is_var_cptc ? (has_const_up || var_relu2) : (has_const_up || gate_w->Shape()[1] % 2 == 0)),
                     "MoEPacked InitializeAdmittedPlan requires constant expert weight inputs.");
+  if (var_relu2) up_w = gate_w;
 
   auto st = std::make_shared<MoEPackedOffloadState>();
   st->device_id = GetDeviceId();
@@ -7658,7 +7673,7 @@ Status MoEPacked<T>::InitializeAdmittedPlan(const onnxruntime::moe_offload::MoeO
   st->is_var_cptc = is_var_cptc;
   if (is_var_cptc) {
     ParsedVarCptcMeta meta{};
-    ORT_RETURN_IF_ERROR(ParseVarCptcTriple(*gate_w, *up_w, *down_w, meta));
+    ORT_RETURN_IF_ERROR(ParseVarCptcTriple(*gate_w, *up_w, *down_w, meta, nullptr, var_relu2));
     st->num_experts = meta.num_experts;
     st->inter_size = meta.inter_size;
     st->hidden_size = meta.hidden_size;
@@ -7719,7 +7734,7 @@ Status MoEPacked<T>::InitializeAdmittedPlan(const onnxruntime::moe_offload::MoeO
   st->routed_scaling_factor = routed_scaling_factor_;
   st->routing_epsilon = routing_epsilon_;
   st->gate_type = static_cast<int>(gate_type_);
-  st->up_type = static_cast<int>(up_type_);
+  st->up_type = static_cast<int>(var_relu2 ? gate_type_ : up_type_);
   st->down_type = static_cast<int>(down_type_);
 
   st->host_gate_w = static_cast<const uint8_t*>(gate_w->DataRaw());
@@ -7751,7 +7766,8 @@ Status MoEPacked<T>::InitializeAdmittedPlan(const onnxruntime::moe_offload::MoeO
   const std::string det_env = GetEnvironmentVar("ORT_QMOE_DETERMINISTIC_REPLAY");
   const bool det_replay = !det_env.empty() && det_env != "0";
   st->is_adaptive = !det_replay && (policy.placement == onnxruntime::moe_offload::PlacementPolicy::kAdaptive);
-  st->cpu_execution_enabled = (policy.cpu_execution != onnxruntime::moe_offload::CpuExecutionMode::kDisabled);
+  st->cpu_execution_enabled =
+      !var_relu2 && (policy.cpu_execution != onnxruntime::moe_offload::CpuExecutionMode::kDisabled);
   st->cpu_q8_dot_mode = GetNodeCpuQ8Mode(this);
   st->cpu_threads = MoEPackedParallelPool::ResolveThreads(policy.cpu_threads);
   st->cpu_wide_rows = settings_.cpu_wide_rows;
@@ -8613,11 +8629,13 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
                     "MoEPacked relu2 requires omitted up weights");
   ORT_RETURN_IF(!relu_squared && !fused_gate_up && !has_up_type_,
                 "MoEPacked swiglu requires up_type when separate up weights are provided");
-  ORT_RETURN_IF((relu_squared || router_weights || (offload_state_ == nullptr)) &&
+  ORT_RETURN_IF((router_weights || (offload_state_ == nullptr)) &&
                     (gate_w->Location().device.Type() == OrtDevice::CPU ||
                      (up_w && up_w->Location().device.Type() == OrtDevice::CPU) ||
                      down_w->Location().device.Type() == OrtDevice::CPU),
-                "MoEPacked CPU expert weights require an admitted MoE offload plan (relu2 and router_weights unsupported)");
+                "MoEPacked CPU expert weights require an admitted MoE offload plan (router_weights unsupported)");
+  ORT_RETURN_IF(relu_squared && offload_state_ != nullptr && !gguf_quant::IsCptcVarType(gate_type_),
+                "MoEPacked relu2 expert offload requires CPTC_INT8_VAR weights");
 
   const auto& in_shape = input->Shape();
   const auto& gw_shape = gate_w->Shape();
@@ -8835,13 +8853,15 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
       p.routing_epsilon = routing_epsilon_;
       p.bf16_tc_supported = bf16_tc_supported_;
       p.situ_activation = situ_activation;
+      p.relu_squared = relu_squared;
+      p.relu2_softcap = relu2_softcap_;
       p.situ_beta = situ_beta_;
       p.situ_linear_beta = situ_linear_beta_;
       p.sigmoid_routing = sigmoid_routing;
       p.router_is_float = router_is_f32;
       p.router_bias = d_router_bias;
       p.gate_type = static_cast<int>(gate_type_);
-      p.up_type = static_cast<int>(up_type_);
+      p.up_type = static_cast<int>(relu_squared ? gate_type_ : up_type_);
       p.down_type = static_cast<int>(down_type_);
       p.gate_row_bytes = exp_gate_rb;
       p.up_row_bytes = exp_up_rb;
@@ -10020,7 +10040,9 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
               } else {
                 // Per-expert pointers and sizes also cover variable-rate CPTC (141) containers (no fixed stride).
                 ranges.push_back({const_cast<uint8_t*>(owner.ColdGatePtr(ce)), owner.ExpertGateBytes(ce)});
-                ranges.push_back({const_cast<uint8_t*>(owner.ColdUpPtr(ce)), owner.ExpertUpBytes(ce)});
+                if (owner.ExpertUpBytes(ce) > 0) {
+                  ranges.push_back({const_cast<uint8_t*>(owner.ColdUpPtr(ce)), owner.ExpertUpBytes(ce)});
+                }
                 ranges.push_back({const_cast<uint8_t*>(owner.ColdDownPtr(ce)), owner.ExpertDownBytes(ce)});
               }
             }

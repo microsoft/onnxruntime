@@ -1996,6 +1996,8 @@ def _cptc_moe_reference(x, logits, gate, up, down, top_k, dtype, activation_type
                 g_act = (4.0 * np.tanh(g / 4.0)) * sig
                 u_act = 25.0 * np.tanh(u / 25.0)
                 act = _round_activation(g_act * u_act, dtype)
+            elif activation_type == "relu2":
+                act = _round_activation(np.maximum(g, 0.0) ** 2, dtype)
             else:
                 act = _round_activation(u * (g / (1.0 + np.exp(-g))), dtype)
             out[r] += scales[r, rank] * _round_activation(act @ down[e].T, dtype)
@@ -2093,30 +2095,33 @@ def _make_cptc_var_banks(rng, hidden: int, inter: int, fc1_rates, fc2_rates):
     return containers, tuple(np.stack(d) for d in dense)
 
 
-def _cptc_var_moe_model(num_experts, hidden, top_k, dtype, initializers=None):
+def _cptc_var_moe_model(num_experts, hidden, top_k, dtype, initializers=None, activation_type="swiglu"):
+    # relu2 experts have a single FC1 projection, so the up input is omitted.
+    names = "GD" if activation_type == "relu2" else "GUD"
     inputs = [
         helper.make_tensor_value_info("X_f32", TensorProto.FLOAT, [None, hidden]),
         helper.make_tensor_value_info("R_f32", TensorProto.FLOAT, [None, num_experts]),
     ]
     inits = []
     if initializers is not None:
-        inits = [onnx.numpy_helper.from_array(a, nm) for nm, a in zip("GUD", initializers, strict=True)]
+        inits = [onnx.numpy_helper.from_array(a, nm) for nm, a in zip(names, initializers, strict=True)]
     else:
-        inputs.extend(helper.make_tensor_value_info(nm, TensorProto.UINT8, [None]) for nm in "GUD")
+        inputs.extend(helper.make_tensor_value_info(nm, TensorProto.UINT8, [None]) for nm in names)
+    type_attrs = {"gate_type": 141, "down_type": 141}
+    if activation_type != "relu2":
+        type_attrs["up_type"] = 141
     nodes = [
         helper.make_node("Cast", ["X_f32"], ["X"], to=dtype),
         helper.make_node("Cast", ["R_f32"], ["R"], to=dtype),
         helper.make_node(
             "MoEPacked",
-            ["X", "R", "G", "U", "D"],
+            ["X", "R", "G", "U" if "U" in names else "", "D"],
             ["Y"],
             domain="com.microsoft",
             k=top_k,
             normalize_routing_weights=1,
-            activation_type="swiglu",
-            gate_type=141,
-            up_type=141,
-            down_type=141,
+            activation_type=activation_type,
+            **type_attrs,
         ),
         helper.make_node("Cast", ["Y"], ["Y_f32"], to=TensorProto.FLOAT),
     ]
@@ -3161,6 +3166,40 @@ for out in outputs:
                         logits = rng.normal(0, 1, (rows, self.num_experts)).astype(np.float32)
                         got = sess.run(None, {"X_f32": x, "R_f32": logits})[0]
                         ref = _cptc_moe_reference(x, logits, *dense, self.top_k, dtype)
+                        rel_rms = float(np.sqrt(np.mean((got - ref) ** 2) / (np.mean(ref**2) + 1e-12)))
+                        self.assertLess(rel_rms, 2e-2)
+
+    def test_cptc_moe_var_relu2_full_gpu_and_offload(self):
+        """relu2 CPTC_INT8_VAR experts (no up container) match the reference resident and with GPU-streamed offload."""
+        rng = np.random.default_rng(5160)
+        fc1_rates = [2, 2.5, 3, 3.5, 4, 1, 5, 6]
+        fc2_rates = [4, 3.5, 3, 2.5, 2, 3, 4, 2.5]
+        assert len(fc1_rates) == self.num_experts
+        (g_var, _, d_var), (gate, _, down) = _make_cptc_var_banks(rng, self.hidden, self.inter, fc1_rates, fc2_rates)
+        avg_slot_bytes = (g_var.size + d_var.size) // self.num_experts
+        for dtype in (TensorProto.FLOAT16, TensorProto.BFLOAT16):
+            model = _cptc_var_moe_model(
+                self.num_experts, self.hidden, self.top_k, dtype, (g_var, d_var), activation_type="relu2"
+            )
+            sessions = {"full_gpu": _create_session(model, "CUDAExecutionProvider")}
+            for resident in (0, 4):
+                so = ort.SessionOptions()
+                so.add_session_config_entry("session.moe.offload.mode", "required")
+                so.add_session_config_entry("session.moe.offload.placement", "adaptive")
+                so.add_session_config_entry("session.moe.offload.cpu_execution", "auto")
+                so.add_session_config_entry(
+                    "session.moe.offload.device_expert_bytes", str(resident * avg_slot_bytes + 4096)
+                )
+                sessions[f"offload_resident{resident}"] = ort.InferenceSession(
+                    model.SerializeToString(), sess_options=so, providers=["CUDAExecutionProvider"]
+                )
+            for mode, sess in sessions.items():
+                for rows in (1, 3, 16, 160, 1100):
+                    with self.subTest(mode=mode, dtype=dtype, rows=rows):
+                        x = rng.normal(0, 0.4, (rows, self.hidden)).astype(np.float32)
+                        logits = rng.normal(0, 1, (rows, self.num_experts)).astype(np.float32)
+                        got = sess.run(None, {"X_f32": x, "R_f32": logits})[0]
+                        ref = _cptc_moe_reference(x, logits, gate, gate, down, self.top_k, dtype, "relu2")
                         rel_rms = float(np.sqrt(np.mean((got - ref) ** 2) / (np.mean(ref**2) + 1e-12)))
                         self.assertLess(rel_rms, 2e-2)
 
