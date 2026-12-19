@@ -1763,10 +1763,12 @@ bool ValidateNodeForMoeOffload(const Node& node,
   };
 
   if (node.OpType() == "MoEPacked") {
-    const std::string act_type =
+    const std::string act_type_raw =
         moe_offload::MoeOffloadSessionPolicy::ToLowerAscii(get_str_attr("activation_type", "swiglu"));
-    if (act_type != "swiglu" && act_type != "situ") {
-      out_reason = "unsupported activation_type='" + act_type + "' for MoEPacked offload (expected 'swiglu' or 'situ')";
+    const std::string act_type = act_type_raw == "relu_squared" ? std::string("relu2") : act_type_raw;
+    if (act_type != "swiglu" && act_type != "situ" && act_type != "relu2") {
+      out_reason = "unsupported activation_type='" + act_type +
+                   "' for MoEPacked offload (expected 'swiglu', 'situ', or CPTC_INT8_VAR 'relu2')";
       return false;
     }
     const std::string routing_type =
@@ -1824,19 +1826,25 @@ bool ValidateNodeForMoeOffload(const Node& node,
       return false;
     }
     const int64_t gate_type = get_int_attr("gate_type", -1);
+    const bool is_relu2 = act_type == "relu2";
     const int64_t up_type = get_int_attr("up_type", gate_type);
     const int64_t down_type = get_int_attr("down_type", -1);
     constexpr int64_t kPackedTypeCptcInt8Var = 141;
     const bool is_var_cptc =
         (gate_type == kPackedTypeCptcInt8Var || up_type == kPackedTypeCptcInt8Var || down_type == kPackedTypeCptcInt8Var);
+    if (is_relu2 && (!is_var_cptc || has_separate_up)) {
+      out_reason = "MoEPacked relu2 offload requires CPTC_INT8_VAR (type 141) experts with omitted up weights";
+      return false;
+    }
     if (is_var_cptc) {
-      if (gate_type != kPackedTypeCptcInt8Var || up_type != kPackedTypeCptcInt8Var ||
-          down_type != kPackedTypeCptcInt8Var || !has_separate_up) {
+      // relu2 experts have a single FC1 projection, so the up container is omitted.
+      if (gate_type != kPackedTypeCptcInt8Var || (!is_relu2 && up_type != kPackedTypeCptcInt8Var) ||
+          down_type != kPackedTypeCptcInt8Var || (!is_relu2 && !has_separate_up)) {
         out_reason = "MoEPacked CPTC_INT8_VAR offload requires gate_type=up_type=down_type=141 and separate up weights";
         return false;
       }
-      if (gw_tp->dims_size() != 1 || uw_tp->dims_size() != 1 || dw_tp->dims_size() != 1 ||
-          gw_tp->dims(0) < 64 || uw_tp->dims(0) < 64 || dw_tp->dims(0) < 64) {
+      if (gw_tp->dims_size() != 1 || (uw_tp && uw_tp->dims_size() != 1) || dw_tp->dims_size() != 1 ||
+          gw_tp->dims(0) < 64 || (uw_tp && uw_tp->dims(0) < 64) || dw_tp->dims(0) < 64) {
         out_reason = "MoEPacked CPTC_INT8_VAR expert weight inputs must be 1D UINT8 container tensors";
         return false;
       }
