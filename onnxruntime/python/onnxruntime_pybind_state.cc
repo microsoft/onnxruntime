@@ -1986,7 +1986,7 @@ Note:
   m.def(
       "apply_kv_cache_layout",
       [](const py::bytes& model, const std::string& kv_format, const std::map<std::string, std::string>& layer_formats,
-         bool strict, const std::vector<std::string>& target_providers) -> py::object {
+         bool strict, const std::vector<std::string>& target_providers, const std::string& model_path) -> py::object {
 #if !defined(ORT_MINIMAL_BUILD)
         // GetEnv() registers the contrib op schemas that loading the attention nodes needs.
         const auto& logger = GetEnv().GetLoggingManager()->DefaultLogger();
@@ -1995,7 +1995,8 @@ Note:
         KvCacheLayoutConfig config;
         OrtPybindThrowIfError(ParseKvCacheLayoutConfig(kv_format, layer_formats, strict, config));
         bool modified = false;
-        OrtPybindThrowIfError(ApplyKvCacheLayoutToModel(model_proto, config, target_providers, modified, logger));
+        OrtPybindThrowIfError(ApplyKvCacheLayoutToModel(model_proto, config, target_providers, modified, logger,
+                                                        ToPathString(model_path)));
         if (!modified) {
           return py::none();
         }
@@ -2008,14 +2009,17 @@ Note:
         ORT_UNUSED_PARAMETER(layer_formats);
         ORT_UNUSED_PARAMETER(strict);
         ORT_UNUSED_PARAMETER(target_providers);
+        ORT_UNUSED_PARAMETER(model_path);
         ORT_THROW("KV cache format rewrites are not supported in this build.");
 #endif
       },
       py::arg("model"), py::arg("kv_format"), py::arg("layer_formats"), py::arg("strict"), py::arg("target_providers"),
+      py::arg("model_path") = std::string(),
       R"pbdoc(Write KV cache formats into a serialized model that runs on `target_providers`: `kv_format` for every
 layer (empty for none) and `layer_formats` for individual layers, keyed by the name of their key-cache input. With
 `strict`, a format that cannot be applied fails; otherwise the node is left unchanged. Initializers stored in external
-data files are neither read nor copied. Returns the rewritten model, or None when the formats leave it unchanged.)pbdoc");
+data files are neither read nor copied, except small ones that resolving the graph needs, which are read relative to
+`model_path` (the source model's path). Returns the rewritten model, or None when the formats leave it unchanged.)pbdoc");
   m.def(
       "get_ep_devices",
       []() -> const std::vector<const OrtEpDevice*>& {

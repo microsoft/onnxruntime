@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/common/path_string.h"
 #include "core/framework/kv_cache_format.h"
 #include "core/graph/onnx_protobuf.h"
 #include "core/optimizer/graph_transformer.h"
@@ -54,9 +55,12 @@ class KvCacheLayoutTransformer final : public GraphTransformer {
 // Applies `config` to `model_proto` for a model that runs on `target_eps` (in registration order), built with every
 // optional KV cache kernel; a build without them rejects the formats when it creates the session. Initializers that
 // reference external data files are neither read nor copied, so the result can be saved as a graph-only variant next
-// to the original weights. Sets `modified` to whether the graph changed.
+// to the original weights. `model_path` is the source model's path, empty when unknown: resolving the graph reads any
+// small external initializer it needs (such as a constant Gather index) relative to it. Sets `modified` to whether the
+// graph changed.
 Status ApplyKvCacheLayoutToModel(ONNX_NAMESPACE::ModelProto& model_proto, const KvCacheLayoutConfig& config,
-                                 std::vector<std::string> target_eps, bool& modified, const logging::Logger& logger);
+                                 std::vector<std::string> target_eps, bool& modified, const logging::Logger& logger,
+                                 const PathString& model_path = PathString());
 
 }  // namespace onnxruntime
 
