@@ -3,7 +3,7 @@
 
 import { expect } from 'chai';
 
-import { buildWebGpuEpOptions } from '../../lib/wasm/session-options';
+import { buildWebGpuEpOptions } from '../../lib/wasm/webgpu-ep-options';
 
 describe('WebGPU kvCacheQuantizationBits option', () => {
   it('forwards valid bit widths as strings', () => {
