@@ -225,6 +225,15 @@ const setExecutionProviders = async (
               );
             }
 
+            // set KV cache quantization bit width
+            const { kvCacheQuantizationBits } = webgpuOptions;
+            if (kvCacheQuantizationBits !== undefined) {
+              if (kvCacheQuantizationBits !== 0 && kvCacheQuantizationBits !== 4 && kvCacheQuantizationBits !== 8) {
+                throw new Error(`kvCacheQuantizationBits must be 0, 4, or 8: ${kvCacheQuantizationBits}`);
+              }
+              appendEpOption(epOptions, 'kvCacheQuantizationBits', kvCacheQuantizationBits.toString(), allocs);
+            }
+
             // set buffer cache modes
             for (const key of [
               'storageBufferCacheMode',

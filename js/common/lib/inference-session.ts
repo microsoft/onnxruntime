@@ -412,6 +412,23 @@ export declare namespace InferenceSession {
     enableMatmulFp32Accumulation?: boolean;
 
     /**
+     * Bit width for WebGPU KV cache quantization in GroupQueryAttention.
+     * - `0`: Disabled.
+     * - `4`: 4-bit TurboQuant KV cache (requires `head_size >= 8` and a power of 2).
+     * - `8`: 8-bit block-quantized KV cache (requires `head_size >= 4` and divisible by 4).
+     *
+     * Callers that preallocate `present_key`/`present_value` must use the quantized byte span
+     * (`(1 + head_size * bits / 32) * 4` bytes per head) rather than the uncompressed shape
+     * reported by shape inference.
+     *
+     * This option is currently forwarded by ONNX Runtime Web and read by the native WebGPU
+     * execution provider only. Builds using the JSEP WebGPU backend ignore it.
+     *
+     * @default 0
+     */
+    kvCacheQuantizationBits?: 0 | 4 | 8;
+
+    /**
      * Specify an optional WebGPU device to be used by the WebGPU execution provider.
      */
     device?: TryGetGlobalType<'GPUDevice'>;
