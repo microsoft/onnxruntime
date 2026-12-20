@@ -281,12 +281,13 @@ bool Conv2dDirectFitsIndexRange(int64_t batch, int64_t input_height, int64_t inp
 }
 
 Status Conv2dDirectProgram::GenerateShaderCode(ShaderHelper& shader) const {
-  shader.AddInput("x", ShaderUsage::UseValueTypeAlias);
-  shader.AddInput("w", ShaderUsage::UseValueTypeAlias);
+  const auto& x = shader.AddInput("x", ShaderUsage::UseValueTypeAlias);
+  const auto& w = shader.AddInput("w", ShaderUsage::UseValueTypeAlias);
+  const ShaderVariableHelper* bias = nullptr;
   if (has_bias_) {
-    shader.AddInput("bias", ShaderUsage::UseValueTypeAlias);
+    bias = &shader.AddInput("bias", ShaderUsage::UseValueTypeAlias);
   }
-  shader.AddOutput("result", ShaderUsage::UseValueTypeAlias);
+  const auto& result = shader.AddOutput("result", ShaderUsage::UseValueTypeAlias);
 
   constexpr uint32_t kTile = 8;
   constexpr uint32_t kInTile = kTile + 2;
@@ -325,7 +326,8 @@ Status Conv2dDirectProgram::GenerateShaderCode(ShaderHelper& shader) const {
        << "      let ix = gx * TILE + sx - i32(uniforms.pad_w);\n"
        << "      var v = vec4<f32>(0.0);\n"
        << "      if (iy >= 0 && iy < i32(uniforms.input_height) && ix >= 0 && ix < i32(uniforms.input_width) && c0 + cc < CINV) {\n"
-       << "        v = x[((i32(batch) * i32(uniforms.input_height) + iy) * i32(uniforms.input_width) + ix) * CINV + c0 + cc];\n"
+       << "        let x_offset = ((u32(batch) * uniforms.input_height + u32(iy)) * uniforms.input_width + u32(ix)) * " << cin_vec << "u + u32(c0 + cc);\n"
+       << "        v = " << x.GetByOffset("x_offset") << ";\n"
        << "      }\n"
        << "      conv_tile[i] = v;\n"
        << "    }\n"
@@ -337,12 +339,14 @@ Status Conv2dDirectProgram::GenerateShaderCode(ShaderHelper& shader) const {
        << "      for (var cc = 0; cc < CCHUNKS; cc++) {\n"
        << "        if (c0 + cc >= CINV) { continue; }\n"
        << "        let v = conv_tile[base + cc];\n";
+  const std::string w_base = "(u32(t) * " + std::to_string(input_channels_) + "u + u32(c0 + cc) * 4u) * " +
+                             std::to_string(output_channels_) + "u";
   for (uint32_t o = 0; o < output_channels_; ++o) {
     body << "        acc" << o << " = acc" << o
-         << " + v.x * w[(t * CIN + (c0 + cc) * 4 + 0) * COUT + " << o << "]"
-         << " + v.y * w[(t * CIN + (c0 + cc) * 4 + 1) * COUT + " << o << "]"
-         << " + v.z * w[(t * CIN + (c0 + cc) * 4 + 2) * COUT + " << o << "]"
-         << " + v.w * w[(t * CIN + (c0 + cc) * 4 + 3) * COUT + " << o << "];\n";
+         << " + v.x * " << w.GetByOffset(w_base + " + " + std::to_string(o) + "u")
+         << " + v.y * " << w.GetByOffset(w_base + " + " + std::to_string(output_channels_ + o) + "u")
+         << " + v.z * " << w.GetByOffset(w_base + " + " + std::to_string(2 * output_channels_ + o) + "u")
+         << " + v.w * " << w.GetByOffset(w_base + " + " + std::to_string(3 * output_channels_ + o) + "u") << ";\n";
   }
   body << "      }\n"
        << "    }\n"
@@ -351,10 +355,13 @@ Status Conv2dDirectProgram::GenerateShaderCode(ShaderHelper& shader) const {
        << "  let oy = gy * TILE + ly;\n"
        << "  let ox = gx * TILE + lx;\n"
        << "  if (oy < i32(uniforms.output_height) && ox < i32(uniforms.output_width)) {\n"
-       << "    let out_base = ((i32(batch) * i32(uniforms.output_height) + oy) * i32(uniforms.output_width) + ox) * COUT;\n";
+       << "    let out_base = ((u32(batch) * uniforms.output_height + u32(oy)) * uniforms.output_width + u32(ox)) * "
+       << output_channels_ << "u;\n";
   for (uint32_t o = 0; o < output_channels_; ++o) {
-    const std::string value = "acc" + std::to_string(o) + (has_bias_ ? " + bias[" + std::to_string(o) + "]" : "");
-    body << "    result[out_base + " << o << "] = " << (relu_ ? "max(" + value + ", 0.0)" : value) << ";\n";
+    const std::string value = "acc" + std::to_string(o) +
+                              (has_bias_ ? " + " + bias->GetByOffset(std::to_string(o) + "u") : "");
+    body << "    " << result.SetByOffset("out_base + " + std::to_string(o) + "u", relu_ ? "max(" + value + ", 0.0)" : value)
+         << "\n";
   }
   body << "  }\n";
   shader.MainFunctionBody() << body.str();

@@ -420,6 +420,24 @@ TEST_F(WebGpuDispatchExecutionTest, Conv2dDirectMatchesReference) {
   }
 }
 
+TEST(WebGpuConv2dDirectSegmentedBufferTest, InputWeightAndOutputSegments) {
+  // 512-byte bindings split the 576-byte input, weight and output buffers into two segments each.
+  WebGpuExecutionProviderTestOptions test_options{};
+  test_options.max_storage_buffer_binding_size = 512;
+  ConfigOptions provider_options;
+  auto provider = WebGpuProviderFactoryCreator::CreateForTesting(provider_options, test_options)->CreateProvider();
+  ASSERT_NE(provider, nullptr);
+  provider->SetLogger(&DefaultLoggingManager().DefaultLogger());
+  auto& ep = static_cast<WebGpuExecutionProvider&>(*provider);
+  const auto& context = WebGpuContextFactory::GetContext(ep.GetDeviceId());
+  if (context.DeviceLimits().maxStorageBuffersPerShaderStage < 6) {
+    GTEST_SKIP() << "Adapter has too few storage buffer bindings for the segmented direct conv test.";
+  }
+  ASSERT_LE(context.DeviceLimits().maxStorageBufferBindingSize, 512u);
+  const Conv2dDirectCase c{1, 6, 6, 4, 4, {1, 1, 1, 1}, false, false};
+  ASSERT_NO_FATAL_FAILURE(RunConv2dDirectCase(ep, c));
+}
+
 #if !defined(DISABLE_CONTRIB_OPS)
 TEST_F(WebGpuDispatchExecutionTest, MatMulNBits8x8x8HandlesNormalizedDispatch) {
   const auto& context = WebGpuContextFactory::GetContext(Ep().GetDeviceId());
