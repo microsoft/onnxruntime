@@ -468,7 +468,8 @@ Status FusedConvFp16::Compute(OpKernelContext* context) const {
 
   // Allocate temporary buffers for transposing to channels last format.
   if (!channels_last_) {
-    auto* transpose_input = alloc->Alloc(SafeInt<size_t>(sizeof(MLFloat16)) * X_offset);
+    auto* transpose_input = alloc->Alloc(
+        SafeInt<size_t>(sizeof(MLFloat16)) * X_offset + MLAS_ARM64_BUFFER_READ_PADDING);
     transpose_input_buffer = BufferUniquePtr(transpose_input, BufferDeleter(alloc));
     auto* transpose_output = alloc->Alloc(SafeInt<size_t>(sizeof(MLFloat16)) * Y_offset);
     transpose_output_buffer = BufferUniquePtr(transpose_output, BufferDeleter(alloc));
@@ -489,6 +490,7 @@ Status FusedConvFp16::Compute(OpKernelContext* context) const {
     // Pointwise convolutions can use the original input tensor in place,
     // otherwise a temporary buffer is required for the im2col transform.
     int64_t group_col_buffer_size = (kernel_rank > 2) ? group_count * col_buffer_size : col_buffer_size;
+    group_col_buffer_size += MLAS_ARM64_BUFFER_READ_PADDING;
     auto* col_data = alloc->Alloc(SafeInt<size_t>(sizeof(MLFloat16)) * group_col_buffer_size);
     col_buffer = BufferUniquePtr(col_data, BufferDeleter(alloc));
     memset(col_data, 0, SafeInt<size_t>(sizeof(MLFloat16)) * group_col_buffer_size);

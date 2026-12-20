@@ -33,7 +33,8 @@ class MlasSymmQgemmTestBase : public MlasTestBase {
                 size_t ldb,
                 int32_t* C,
                 size_t ldc,
-                MlasSymmQgemmForcedOperation ForcedOperation = nullptr) {
+                MlasSymmQgemmForcedOperation ForcedOperation,
+                size_t ForcedRowBlock) {
     MLAS_GEMM_QUANT_SHAPE_PARAMS GemmShape;
     GemmShape.M = M;
     GemmShape.N = N;
@@ -58,11 +59,12 @@ class MlasSymmQgemmTestBase : public MlasTestBase {
     }
 
     if (ForcedOperation != nullptr) {
-      // Call the requested kernel for the full M x N tile. This is the
-      // single-thread path of MlasSymmQgemmBatch without uarch dispatch, so
-      // Lit (Ld64) and Big (SDOT) can both be tested on any dotprod host.
+      // Bypass uarch dispatch so both SDOT kernels can be tested on any dotprod host.
+      const size_t row_block = ForcedRowBlock == 0 ? M : ForcedRowBlock;
       for (size_t gemm_i = 0; gemm_i < BatchSize; gemm_i++) {
-        ForcedOperation(&GemmShape, &GemmParameters[gemm_i], 0, M, 0, N);
+        for (size_t m = 0; m < M; m += row_block) {
+          ForcedOperation(&GemmShape, &GemmParameters[gemm_i], m, std::min(row_block, M - m), 0, N);
+        }
       }
     } else {
       MlasSymmQgemmBatch(GemmShape, GemmParameters.data(), BatchSize, threadpool_);
@@ -105,12 +107,13 @@ class MlasSymmQgemmTest<AType, int32_t, Threaded> : public MlasSymmQgemmTestBase
             int32_t* C,
             int32_t* CReference,
             size_t ldc,
-            MlasSymmQgemmForcedOperation ForcedOperation = nullptr) {
+            MlasSymmQgemmForcedOperation ForcedOperation = nullptr,
+            size_t ForcedRowBlock = 0) {
     std::fill_n(C, M * N * BatchSize, -1);
     std::fill_n(CReference, M * N * BatchSize, -1);
 
     this->TestGemm(M, N, K, BatchSize, A, lda, offa, std::is_signed<AType>::value, B, ldb, C, ldc,
-                   ForcedOperation);
+                   ForcedOperation, ForcedRowBlock);
     ReferenceQgemm(M, N, K, BatchSize, (const AType*)A, lda, (AType)offa, B, ldb, (const int8_t)0, CReference, ldc);
 
     for (size_t batch = 0, f = 0; batch < BatchSize; batch++) {

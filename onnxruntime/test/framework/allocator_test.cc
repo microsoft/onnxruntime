@@ -38,12 +38,12 @@ TEST(AllocatorTest, CPUAllocatorTest) {
 }
 
 TEST(AllocatorTest, CPUAllocatorRejectsOverrunPaddingOverflow) {
-  if (MLAS_SYMM_QGEMM_BUF_OVERRUN == 0) {
+  if (MLAS_ARM64_BUFFER_READ_PADDING == 0) {
     GTEST_SKIP() << "No allocation padding is used on this architecture";
   }
 
   CPUAllocator allocator;
-  const size_t size = std::numeric_limits<size_t>::max() - MLAS_SYMM_QGEMM_BUF_OVERRUN / 2;
+  const size_t size = std::numeric_limits<size_t>::max() - MLAS_ARM64_BUFFER_READ_PADDING / 2;
   EXPECT_THROW(allocator.Alloc(size), OnnxRuntimeException);
 }
 

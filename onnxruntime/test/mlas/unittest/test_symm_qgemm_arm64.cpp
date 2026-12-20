@@ -21,6 +21,23 @@ constexpr char kSkipReason[] = "ARM64 FEAT_DotProd is not available, so MLAS doe
 // the tests below instead of skipping or unregistering them.
 bool HasSdotSymmQgemmDispatch() { return MLAS_CPUIDINFO::GetCPUIDInfo().HasArmNeonDot(); }
 
+constexpr size_t kInputStrides[] = {0, 19};
+
+template <bool Threaded>
+void TestStridedInput(size_t lda, MlasSymmQgemmForcedOperation operation = nullptr, size_t row_block = 0) {
+  constexpr size_t M = 16, N = 17, K = 17;
+  MatrixGuardBuffer<int8_t> buffer_a;
+  MatrixGuardBuffer<int8_t> buffer_b;
+  MatrixGuardBuffer<int32_t> buffer_c;
+  MatrixGuardBuffer<int32_t> buffer_ref;
+  const auto* a = reinterpret_cast<const uint8_t*>(buffer_a.GetBuffer((M - 1) * lda + K));
+  const auto* b = buffer_b.GetBuffer(K * N);
+
+  MlasSymmQgemmTest<int8_t, int32_t, Threaded> tester;
+  tester.Test(M, N, K, 1, a, lda, -13, b, N, buffer_c.GetBuffer(M * N), buffer_ref.GetBuffer(M * N), N,
+              operation, row_block);
+}
+
 }  // namespace
 
 TEST(SymmQgemmArm64Dispatch, DistinctSdotLitAndBigKernels) {
@@ -34,6 +51,35 @@ TEST(SymmQgemmArm64Dispatch, DistinctSdotLitAndBigKernels) {
   ASSERT_NE(dispatch->LitOperation, nullptr);
   ASSERT_NE(dispatch->BigOperation, nullptr);
   ASSERT_NE(dispatch->LitOperation, dispatch->BigOperation);
+}
+
+TEST(SymmQgemmArm64Dispatch, StridedInputSdot) {
+  if (!HasSdotSymmQgemmDispatch()) {
+    GTEST_SKIP() << kSkipReason;
+  }
+  const auto* dispatch = GetMlasPlatform().SymmQgemmDispatch;
+  ASSERT_NE(dispatch, nullptr);
+  ASSERT_NE(dispatch->LitOperation, nullptr);
+  ASSERT_NE(dispatch->BigOperation, nullptr);
+  constexpr size_t row_blocks[] = {0, 7};
+  for (size_t lda : kInputStrides) {
+    SCOPED_TRACE(lda);
+    for (size_t row_block : row_blocks) {
+      SCOPED_TRACE(row_block);
+      TestStridedInput<false>(lda, dispatch->LitOperation, row_block);
+      TestStridedInput<false>(lda, dispatch->BigOperation, row_block);
+    }
+  }
+}
+
+TEST(SymmQgemmArm64Dispatch, StridedInputThreaded) {
+  if (GetMlasThreadPool() == nullptr) {
+    GTEST_SKIP() << "MLAS test thread pool is not available";
+  }
+  for (size_t lda : kInputStrides) {
+    SCOPED_TRACE(lda);
+    TestStridedInput<true>(lda);
+  }
 }
 
 class SymmQgemmArm64DispatchTest : public MlasTestFixture<MlasSymmQgemmTest<int8_t, int32_t, false>> {

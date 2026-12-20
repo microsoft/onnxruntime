@@ -3516,22 +3516,23 @@ void
 MlasThreadedBufAlloc(size_t size)
 {
     if (size > ThreadedBufSize) {
-#ifdef _MSC_VER
-        ThreadedBufHolder.reset(
-            reinterpret_cast<uint8_t*>(_aligned_malloc(size, ThreadedBufAlignment)));
-#elif (__STDC_VERSION__ >= 201112L) && !defined(__APPLE__)
-        ThreadedBufHolder.reset(
-            reinterpret_cast<uint8_t*>(aligned_alloc(ThreadedBufAlignment, size)));
-#else
-	// aligned_alloc unavailable macos 10.14 or earlier
         void* ptr;
-        int err = posix_memalign(&ptr, ThreadedBufAlignment, size);
-        if (err != 0) {
+#ifdef _MSC_VER
+        ptr = _aligned_malloc(size, ThreadedBufAlignment);
+#elif (__STDC_VERSION__ >= 201112L) && !defined(__APPLE__)
+        ptr = aligned_alloc(ThreadedBufAlignment, size);
+#else
+        // aligned_alloc unavailable macos 10.14 or earlier
+        if (posix_memalign(&ptr, ThreadedBufAlignment, size) != 0) {
             ptr = nullptr;
         }
-        ThreadedBufHolder.reset(reinterpret_cast<uint8_t*>(ptr));
 #endif
 
+        if (ptr == nullptr) {
+            MLAS_THROW_EX(std::runtime_error, "Failed to allocate MLAS thread-local scratch buffer.");
+        }
+
+        ThreadedBufHolder.reset(static_cast<uint8_t*>(ptr));
         ThreadedBufSize = size;
     }
 }

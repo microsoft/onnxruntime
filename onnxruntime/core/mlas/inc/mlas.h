@@ -762,6 +762,13 @@ bool
 MLASCALL
 MlasIsDynamicQGemmAvailable(const MLAS_BACKEND_KERNEL_SELECTOR_CONFIG* BackendKernelSelectorConfig);
 
+// Some ARM64 FP16 GEMM, depthwise convolution, and pooling kernels load a full vector at a tail.
+#if defined(MLAS_TARGET_ARM64)
+constexpr size_t MLAS_ARM64_BUFFER_READ_PADDING = 30;
+#else
+constexpr size_t MLAS_ARM64_BUFFER_READ_PADDING = 0;
+#endif
+
 /**
  * @brief Supply data parameters for symmetric quantized GEMM.
  *        B matrix zero point must be zero, and it must be
