@@ -9,6 +9,7 @@
 #include <limits>
 #include <map>
 #include <string>
+#include <tuple>
 #include <type_traits>
 #include <vector>
 
@@ -548,6 +549,18 @@ DynamicSparseAttention<T>::DynamicSparseAttention(const OpKernelInfo& info)
         if (!v_fmt.IsAuto()) expected_v_storage_type_ = kv_cache::KvSideCodecStorageType(v_codec.kind);
       }
     }
+    // k_cache_dtype / v_cache_dtype must agree with the format; without a format they constrain the bound cache.
+    for (auto [dtype_attr, format_spec, expected] :
+         {std::tuple{"k_cache_dtype", &k_spec, &expected_k_storage_type_},
+          std::tuple{"v_cache_dtype", &v_spec, &expected_v_storage_type_}}) {
+      int32_t dtype_storage = kv_cache::kDataTypeUndefined;
+      ORT_ENFORCE(kv_cache::ResolveKvCacheStorageType(info.GetAttrOrDefault<std::string>(dtype_attr, ""), *format_spec,
+                                                      dtype_storage, err),
+                  "DynamicSparseAttention: invalid ", dtype_attr, ": ", err);
+      if (*expected == kv_cache::kDataTypeUndefined && dynamic_kv_mode_ == DsaDynamicKvMode::kNone) {
+        *expected = dtype_storage;
+      }
+    }
   }
   if (dynamic_kv_mode_ == DsaDynamicKvMode::kNone) {
     // Only the dynamic KV formats update per-row scales. A static-scale cache would merely copy its calibration
@@ -697,9 +710,9 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
     const int32_t actual_k_type = past_key != nullptr ? past_key->GetElementType() : query->GetElementType();
     const int32_t actual_v_type = past_value != nullptr ? past_value->GetElementType() : query->GetElementType();
     ORT_RETURN_IF(expected_k_storage_type_ != 0 && actual_k_type != expected_k_storage_type_,
-                  "DynamicSparseAttention: k_cache_format does not match the key-cache element type.");
+                  "DynamicSparseAttention: k_cache_format / k_cache_dtype do not match the key-cache element type.");
     ORT_RETURN_IF(expected_v_storage_type_ != 0 && actual_v_type != expected_v_storage_type_,
-                  "DynamicSparseAttention: v_cache_format does not match the value-cache element type.");
+                  "DynamicSparseAttention: v_cache_format / v_cache_dtype do not match the value-cache element type.");
   }
 
   int expected_past_key_width = 0;
@@ -725,6 +738,8 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
   parameters.rotary_interleaved = rotary_interleaved_;
   parameters.use_smooth_softmax = use_smooth_softmax_ || head_sink != nullptr;
   if (quantized_cache) {
+    ORT_RETURN_IF_NOT(key_scale->IsDataType<float>() && value_scale->IsDataType<float>(),
+                      "DynamicSparseAttention: INT8 cache scales must be FP32.");
     ORT_RETURN_IF_NOT(past_value != nullptr &&
                           key_scale->Shape() == TensorShape({parameters.kv_num_heads * parameters.head_size}) &&
                           value_scale->Shape() == key_scale->Shape(),

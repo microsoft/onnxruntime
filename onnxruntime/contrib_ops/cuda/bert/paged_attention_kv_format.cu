@@ -72,7 +72,8 @@ __device__ __forceinline__ int64_t KvResolveWriteSlot(int token_id,
 }
 
 // Warp-level encode & write for one (token, kv_head) row on ONE side (K or V).
-// Works for power-of-2 HeadDim in {32, 64, 128, 256} (supports Hadamard rotation).
+// HeadDim is a multiple of 32 up to 256. Rotation needs a power of two and int8_g64 a multiple of 64;
+// CheckKvSideCodecGeometry rejects other combinations before launch.
 template <typename T, int HeadDim>
 __global__ void KvFormatAppendSideWarpKernel(const T* __restrict__ src,
                                              void* __restrict__ cache_dev,
@@ -120,8 +121,10 @@ __global__ void KvFormatAppendSideWarpKernel(const T* __restrict__ src,
   for (int r = 0; r < R; ++r) {
     vals[r] = static_cast<float>(row_src[lane + 32 * r]);
   }
-  if (rt.rotate_hadamard) {
-    KvNormalizedHadamardWarp<HeadDim>(vals, lane);
+  if constexpr ((HeadDim & (HeadDim - 1)) == 0) {
+    if (rt.rotate_hadamard) {
+      KvNormalizedHadamardWarp<HeadDim>(vals, lane);
+    }
   }
 
   const int64_t row_index = slot * kv_num_heads + kv_head;
@@ -306,6 +309,37 @@ __device__ __forceinline__ float KvReadDecodedChannel(const uint8_t* data_block,
   return 0.0f;
 }
 
+template <int HeadDim>
+__device__ __forceinline__ void KvRotateRegsWarpFixed(float (&v)[8], int lane) {
+  float t[HeadDim / 32];
+#pragma unroll
+  for (int r = 0; r < HeadDim / 32; ++r) t[r] = v[r];
+  KvNormalizedHadamardWarp<HeadDim>(t, lane);
+#pragma unroll
+  for (int r = 0; r < HeadDim / 32; ++r) v[r] = t[r];
+}
+
+// Rotates one head held as v[r] = row[lane + 32 * r] in FP32. Rotated formats require a power-of-two head_size in
+// [32, 256] (CheckKvSideCodecGeometry), and every lane of the warp must call this.
+__device__ __forceinline__ void KvRotateRegsWarp(float (&v)[8], int head_size, int lane) {
+  switch (head_size) {
+    case 32:
+      KvRotateRegsWarpFixed<32>(v, lane);
+      break;
+    case 64:
+      KvRotateRegsWarpFixed<64>(v, lane);
+      break;
+    case 128:
+      KvRotateRegsWarpFixed<128>(v, lane);
+      break;
+    case 256:
+      KvRotateRegsWarpFixed<256>(v, lane);
+      break;
+    default:
+      break;
+  }
+}
+
 // General split-KV flash-decoding kernel supporting independent K/V codecs.
 // One CTA (128 threads = 4 warps) owns one (head_id, token_id, split_id).
 // Each warp holds up to 8 channels per lane (supports head_size <= 256).
@@ -380,6 +414,10 @@ __global__ void KvFormatPagedDecodeSplitKernel(const T* __restrict__ query,
     const int c = lane + 32 * r;
     q_reg[r] = (c < head_size) ? static_cast<float>(q_ptr[c]) : 0.0f;
     v_acc[r] = 0.0f;
+  }
+  // K is stored rotated, so q.k = (Hq).(Hk); rotate Q here in FP32 rather than materializing it as T.
+  if (params.rotate_query) {
+    KvRotateRegsWarp(q_reg, head_size, lane);
   }
 
   const float softcap = params.softcap;
@@ -495,7 +533,9 @@ __global__ void KvFormatPagedDecodeMergeKernel(const float* __restrict__ partial
                                                int num_heads,
                                                int head_size,
                                                int num_splits,
-                                               bool sink_per_token) {
+                                               bool sink_per_token,
+                                               bool rotate_output) {
+  __shared__ float row[256];
   const int token_id = blockIdx.x;
   const int head_id = blockIdx.y;
   const int tid = threadIdx.x;
@@ -517,27 +557,16 @@ __global__ void KvFormatPagedDecodeMergeKernel(const float* __restrict__ partial
       l += ps * __expf(partial_max[idx] - m);
     }
   }
+  float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
   if (head_sink != nullptr && l > 0.0f) {
+    // The sink joins the softmax denominator only; rescale every split to the new running max.
     const float sink = static_cast<float>(head_sink[sink_per_token ? base_head : head_id]);
     const float m_new = fmaxf(m, sink);
     const float l_new = l * __expf(m - m_new) + __expf(sink - m_new);
-    // Rescale partial contributions by exp(m - m_new) via storing effective inv_l below.
-    const float inv_l = (l_new > 0.0f) ? (1.0f / l_new) : 0.0f;
-    T* out_row = output + base_head * head_size;
-    for (int c = tid; c < head_size; c += blockDim.x) {
-      float acc = 0.0f;
-      for (int s = 0; s < num_splits; ++s) {
-        const int64_t idx = static_cast<int64_t>(s) * th_stride + base_head;
-        if (partial_sum[idx] > 0.0f) {
-          acc += partial_out[idx * head_size + c] * __expf(partial_max[idx] - m_new);
-        }
-      }
-      out_row[c] = static_cast<T>(acc * inv_l);
-    }
-    return;
+    inv_l = (l_new > 0.0f) ? (1.0f / l_new) : 0.0f;
+    m = m_new;
   }
 
-  const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
   T* out_row = output + base_head * head_size;
   for (int c = tid; c < head_size; c += blockDim.x) {
     float acc = 0.0f;
@@ -547,7 +576,28 @@ __global__ void KvFormatPagedDecodeMergeKernel(const float* __restrict__ partial
         acc += partial_out[idx * head_size + c] * __expf(partial_max[idx] - m);
       }
     }
-    out_row[c] = static_cast<T>(acc * inv_l);
+    if (rotate_output) {
+      row[c] = acc * inv_l;
+    } else {
+      out_row[c] = static_cast<T>(acc * inv_l);
+    }
+  }
+  if (!rotate_output) return;
+  // V is stored rotated: apply the inverse rotation (H^T = H) before narrowing to T.
+  __syncthreads();
+  if (tid < 32) {
+    float v[8];
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+      const int c = tid + 32 * r;
+      v[r] = c < head_size ? row[c] : 0.0f;
+    }
+    KvRotateRegsWarp(v, head_size, tid);
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+      const int c = tid + 32 * r;
+      if (c < head_size) out_row[c] = static_cast<T>(v[r]);
+    }
   }
 }
 
@@ -664,15 +714,27 @@ Status LaunchKvFormatAppendOneSide(const T* src,
     case 64:
       launch(std::integral_constant<int, 64>{});
       break;
+    case 96:
+      launch(std::integral_constant<int, 96>{});
+      break;
     case 128:
       launch(std::integral_constant<int, 128>{});
+      break;
+    case 160:
+      launch(std::integral_constant<int, 160>{});
+      break;
+    case 192:
+      launch(std::integral_constant<int, 192>{});
+      break;
+    case 224:
+      launch(std::integral_constant<int, 224>{});
       break;
     case 256:
       launch(std::integral_constant<int, 256>{});
       break;
     default:
-      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
-                             "KvFormatAppend currently requires head_size in {32, 64, 128, 256}, got ", p.head_size);
+      return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
+                             "KvFormatAppend requires head_size to be a multiple of 32 up to 256, got ", p.head_size);
   }
   return CUDA_CALL(cudaGetLastError());
 }
@@ -815,7 +877,8 @@ Status LaunchKvFormatPagedDecodeTyped(const T* query,
   const int merge_threads = std::min(256, ((params.head_size + 31) / 32) * 32);
   KvFormatPagedDecodeMergeKernel<T><<<merge_grid, merge_threads, 0, stream>>>(
       partial_out, partial_max, partial_sum, head_sink, output,
-      params.token_count, params.num_heads, params.head_size, num_splits, params.sink_per_token);
+      params.token_count, params.num_heads, params.head_size, num_splits, params.sink_per_token,
+      params.rotate_output);
   return CUDA_CALL(cudaGetLastError());
 }
 
