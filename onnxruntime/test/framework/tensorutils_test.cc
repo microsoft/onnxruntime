@@ -1219,6 +1219,8 @@ class HuggingFaceCachePathValidationTest : public PathValidationTest {
     try {
       std::filesystem::create_directories(model_dir_);
       std::filesystem::create_directories(repo_dir_ / "blobs");
+      std::filesystem::create_directories(hub_dir_ / "blobs");
+      WriteFile(hub_dir_ / "blobs" / ".huggingface-shared-blobs", "1");
       CreateSharedBlobFile(model_path_, model_hash_, "model");
       CreateSharedBlobFile(model_dir_ / "model.onnx_data", data_hash_, std::string(data_.begin(), data_.end()));
     } catch (const std::exception& e) {
@@ -1314,6 +1316,31 @@ TEST_F(HuggingFaceCachePathValidationTest, ModelInSnapshotRootOrNestedSnapshotsF
   ASSERT_STATUS_OK(utils::ValidateExternalDataPath(snapshot_root / "model.onnx", "onnx/model.onnx_data"));
 }
 
+TEST_F(HuggingFaceCachePathValidationTest, NestedSnapshotForeignRepoBlobRejected) {
+  const auto nested_dir = repo_dir_ / "snapshots" / "rev" / "export--v1" / "snapshots" / "encoder";
+  std::filesystem::create_directories(nested_dir);
+  CreateSharedBlobFile(nested_dir / "model.onnx", model_hash_, "model");
+
+  const std::string foreign_hash = "28" + std::string(62, 'e');
+  const auto foreign_blob = hub_dir_ / "blobs" / foreign_hash.substr(0, 2) / foreign_hash;
+  std::filesystem::create_directories(foreign_blob.parent_path());
+  WriteFile(foreign_blob, "FOREIGN-WEIGHTS");
+
+  const auto nested_foreign_repo = nested_dir / "export--v1";
+  std::filesystem::create_directories(nested_foreign_repo / "blobs");
+  const auto foreign_repo_blob = nested_foreign_repo / "blobs" / "foreign_etag";
+  try {
+    CreateRelativeSymlink(foreign_blob, foreign_repo_blob);
+    CreateRelativeSymlink(foreign_repo_blob, nested_dir / "foreign.bin");
+  } catch (const std::exception& e) {
+    GTEST_SKIP() << "Skipping nested snapshot foreign blob test: " << e.what();
+  }
+
+  Status status = utils::ValidateExternalDataPath(nested_dir / "model.onnx", "foreign.bin");
+  ASSERT_FALSE(status.IsOK());
+  EXPECT_THAT(status.ErrorMessage(), testing::HasSubstr("escapes model directory"));
+}
+
 TEST_F(HuggingFaceCachePathValidationTest, DatasetsCacheRepoSupported) {
   const auto datasets_repo_dir = hub_dir_ / "datasets--org--name";
   std::filesystem::rename(repo_dir_, datasets_repo_dir);
@@ -1372,6 +1399,29 @@ TEST_F(HuggingFaceCachePathValidationTest, SharedShardFileFromAnotherRepoRejecte
     ASSERT_FALSE(status.IsOK());
     EXPECT_THAT(status.ErrorMessage(), testing::HasSubstr("escapes model directory"));
   }
+}
+
+TEST_F(HuggingFaceCachePathValidationTest, OutsideCacheFileSymlinkSharedShardRejected) {
+  const std::string victim_hash = "28" + std::string(62, 'd');
+  const auto victim_blob = hub_dir_ / "blobs" / victim_hash.substr(0, 2) / victim_hash;
+  std::filesystem::create_directories(victim_blob.parent_path());
+  WriteFile(victim_blob, "VICTIM-PRIVATE-WEIGHTS");
+
+  const auto outside_model_dir = base_dir_ / "outside-model";
+  std::filesystem::create_directories(outside_model_dir);
+  const auto outside_model_path = outside_model_dir / "model.onnx";
+  const auto outside_data_path = outside_model_dir / "victim.bin";
+  try {
+    CreateRelativeSymlink(hub_dir_ / "blobs" / model_hash_.substr(0, 2) / model_hash_,
+                          outside_model_path);
+    CreateRelativeSymlink(victim_blob, outside_data_path);
+  } catch (const std::exception& e) {
+    GTEST_SKIP() << "Skipping outside-cache file symlink test: " << e.what();
+  }
+
+  Status status = utils::ValidateExternalDataPath(outside_model_path, "victim.bin");
+  ASSERT_FALSE(status.IsOK());
+  EXPECT_THAT(status.ErrorMessage(), testing::HasSubstr("escapes model directory"));
 }
 
 TEST_F(HuggingFaceCachePathValidationTest, DanglingModelSymlinkRejected) {
@@ -1595,9 +1645,13 @@ TEST_F(HuggingFaceCachePathValidationTest, SymlinkedSharedBlobStoreRejected) {
 
 TEST_F(HuggingFaceCachePathValidationTest, SymlinkedRepoBlobStoreRejected) {
   // A repository-local blobs/ directory must not be redirected to the shared store or another cache location.
-  std::filesystem::rename(repo_dir_ / "blobs", outside_dir_ / "repo_blobs");
+  std::filesystem::remove_all(repo_dir_ / "blobs");
   try {
-    std::filesystem::create_directory_symlink(outside_dir_ / "repo_blobs", repo_dir_ / "blobs");
+    std::filesystem::create_directory_symlink(hub_dir_ / "blobs" / "28", repo_dir_ / "blobs");
+    std::filesystem::remove(model_path_);
+    std::filesystem::remove(model_dir_ / "model.onnx_data");
+    CreateRelativeSymlink(repo_dir_ / "blobs" / model_hash_, model_path_);
+    CreateRelativeSymlink(repo_dir_ / "blobs" / data_hash_, model_dir_ / "model.onnx_data");
   } catch (const std::exception& e) {
     GTEST_SKIP() << "Skipping directory symlink test: " << e.what();
   }

@@ -406,20 +406,39 @@ static bool HasPathComponentPrefix(const std::filesystem::path& prefix, const st
   return prefix_end == prefix.end();
 }
 
-#if defined(ORT_MINIMAL_BUILD)
+static bool IsHexShardName(const std::filesystem::path& shard_name) {
+  const auto& name = shard_name.native();
+  if (name.size() != 2) {
+    return false;
+  }
+  for (const auto ch : name) {
+    if (!((ch >= '0' && ch <= '9') ||
+          (ch >= 'a' && ch <= 'f') ||
+          (ch >= 'A' && ch <= 'F'))) {
+      return false;
+    }
+  }
+  return true;
+}
+
 static bool IsInHuggingFaceSharedShard(const std::filesystem::path& real_model_dir_canonical,
                                        const std::filesystem::path& model_canonical,
                                        const std::filesystem::path& data_canonical) {
-  const auto shard_name = real_model_dir_canonical.filename().native();
-  if (shard_name.size() != 2 ||
+  if (!IsHexShardName(real_model_dir_canonical.filename()) ||
       real_model_dir_canonical.parent_path().filename() != ORT_TSTR("blobs")) {
+    return false;
+  }
+
+  const auto shared_blobs_dir = real_model_dir_canonical.parent_path();
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(shared_blobs_dir / ORT_TSTR(".huggingface-shared-blobs"), ec) ||
+      ec) {
     return false;
   }
 
   return HasPathComponentPrefix(real_model_dir_canonical, model_canonical) &&
          HasPathComponentPrefix(real_model_dir_canonical, data_canonical);
 }
-#endif
 
 #if !defined(ORT_MINIMAL_BUILD)
 // Checks whether `path` is strictly inside `prefix` (has `prefix` as a path-component prefix and at least one
@@ -499,8 +518,9 @@ static Status IsExternalDataContainedInModelDir(const std::filesystem::path& mod
 // e.g. "models--org--name".
 static bool IsHuggingFaceCacheRepoFolderName(const std::filesystem::path& folder_name) {
   const auto& name = folder_name.native();
-  const auto separator = name.find(ORT_TSTR("--"));
-  return separator != std::filesystem::path::string_type::npos && separator > 0 && separator + 2 < name.size();
+  return name.rfind(ORT_TSTR("models--"), 0) == 0 ||
+         name.rfind(ORT_TSTR("datasets--"), 0) == 0 ||
+         name.rfind(ORT_TSTR("spaces--"), 0) == 0;
 }
 
 #endif  // !defined(ORT_MINIMAL_BUILD)
@@ -523,11 +543,10 @@ static bool IsInHuggingFaceCacheBlobStores(const std::filesystem::path& model_di
                                            const std::filesystem::path& data_canonical) {
   // The model can be in a subfolder of the snapshot, e.g. snapshots/<revision>/onnx/model.onnx.
   for (auto revision_dir = model_dir_canonical; revision_dir.has_relative_path();) {
-    if (!revision_dir.filename().empty()) {
-      const auto snapshots_dir = revision_dir.parent_path();
-      const auto repo_dir = snapshots_dir.parent_path();
-      if (snapshots_dir.filename() == ORT_TSTR("snapshots") &&
-          IsHuggingFaceCacheRepoFolderName(repo_dir.filename())) {
+    if (!revision_dir.filename().empty() &&
+        revision_dir.parent_path().filename() == ORT_TSTR("snapshots")) {
+      const auto repo_dir = revision_dir.parent_path().parent_path();
+      if (IsHuggingFaceCacheRepoFolderName(repo_dir.filename())) {
         const auto repo_blobs_dir = repo_dir / ORT_TSTR("blobs");
         const auto shared_blobs_dir = repo_dir.parent_path() / ORT_TSTR("blobs");
         const auto is_in_blob_store = [&](const std::filesystem::path& path) {
@@ -561,11 +580,11 @@ static Status IsHuggingFaceSnapshotFileBoundToRepoBlob(const std::filesystem::pa
   is_bound = false;
 
   for (auto revision_dir = model_dir_canonical; revision_dir.has_relative_path();) {
-    if (!revision_dir.filename().empty()) {
+    if (!revision_dir.filename().empty() &&
+        revision_dir.parent_path().filename() == ORT_TSTR("snapshots")) {
       const auto snapshots_dir = revision_dir.parent_path();
       const auto repo_dir = snapshots_dir.parent_path();
-      if (snapshots_dir.filename() == ORT_TSTR("snapshots") &&
-          IsHuggingFaceCacheRepoFolderName(repo_dir.filename())) {
+      if (IsHuggingFaceCacheRepoFolderName(repo_dir.filename())) {
         std::error_code ec;
         if (std::filesystem::is_symlink(snapshot_file_path, ec) && !ec) {
           const auto link_target = std::filesystem::read_symlink(snapshot_file_path, ec);
@@ -606,8 +625,8 @@ static Status IsHuggingFaceSnapshotFileBoundToRepoBlob(const std::filesystem::pa
 
   return Status::OK();
 }
+#endif
 
-#endif  // !defined(ORT_MINIMAL_BUILD)
 #if !defined(ORT_MINIMAL_BUILD)
 // Validates Hugging Face Hub shared/repo-local blob store access for both pre-open and opened-file validation:
 //   1. `model_dir_canonical` is inside a cache repo snapshot and both resolved targets are in that cache's blob stores.
@@ -814,6 +833,7 @@ Status ValidateExternalDataPath(const std::filesystem::path& model_path,
       IsInHuggingFaceSharedShard(real_model_dir_canonical, real_model_path, external_data_canonical);
 #else
   const bool is_hugging_face_cache =
+      IsInHuggingFaceSharedShard(real_model_dir_canonical, real_model_path, external_data_canonical) ||
       IsInHuggingFaceCacheBlobStores(model_dir_canonical, real_model_path, external_data_canonical);
 #endif
 
@@ -874,6 +894,7 @@ Status ValidateExternalDataPath(const std::filesystem::path& model_path,
         IsInHuggingFaceSharedShard(real_model_dir_canonical, real_model_path, opened_path);
 #else
     const bool in_hugging_face_cache =
+        IsInHuggingFaceSharedShard(real_model_dir_canonical, real_model_path, opened_path) ||
         IsInHuggingFaceCacheBlobStores(model_dir_canonical, real_model_path, opened_path);
 #endif
     if (!in_hugging_face_cache && HasPathComponentPrefix(real_model_dir_canonical, opened_path)) {
