@@ -4,10 +4,13 @@
 #if !defined(ORT_MINIMAL_BUILD) && !defined(DISABLE_CONTRIB_OPS)
 
 #include <algorithm>
+#include <bit>
+#include <cmath>
 #include <cstdint>
 #include <string_view>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "gtest/gtest.h"
 
@@ -25,10 +28,13 @@ namespace onnxruntime {
 namespace test {
 namespace {
 
+// exact_activations: A is q * 2^-e per row, |q| <= 127. Each 128-value block holds +-127, or only 0 and +-64
+// in every third block, so int8 quantization per 128 values is lossless while block scales differ.
+// Weights and zero points span their range; scales repeat every 13 columns.
 template <typename T = MLFloat16>
 void RunMatMulNBitsTileTest(int64_t bits, int64_t M, int64_t N, int64_t K,
                             bool has_zero_points, bool has_bias, int64_t batch_count = 1,
-                            int64_t block_size = 32, int64_t accuracy_level = 4) {
+                            int64_t block_size = 32, int64_t accuracy_level = 4, bool exact_activations = false) {
   SCOPED_TRACE(testing::Message() << "bits=" << bits << ", M=" << M << ", N=" << N << ", K=" << K
                                   << ", block_size=" << block_size << ", zero_points=" << has_zero_points
                                   << ", bias=" << has_bias);
@@ -63,8 +69,29 @@ void RunMatMulNBitsTileTest(int64_t bits, int64_t M, int64_t N, int64_t K,
       return value;
     }
   };
-  const auto a = to_tensor_values(random.Gaussian<float>(AsSpan({batch_count * M, K}), 0.0f, 0.25f));
-  const auto weights = random.Uniform<int32_t>(AsSpan({N, K}), 0, (1 << bits) - 1);
+  std::vector<float> a_values;
+  if (exact_activations) {
+    const auto q = random.Uniform<int32_t>(AsSpan({batch_count * M, K}), -127, 128);
+    a_values.resize(q.size());
+    for (int64_t m = 0; m < batch_count * M; ++m) {
+      const float step = std::ldexp(1.0f, -6 - static_cast<int>(m % 4));
+      for (int64_t k = 0; k < K; ++k) {
+        const int64_t block = k / 128;
+        const int32_t block_max = (m + block) % 3 == 2 ? 64 : 127;
+        int32_t value = q[m * K + k];
+        if (k % 128 == 0) {
+          value = (m + block) % 2 == 0 ? block_max : -block_max;
+        } else if (block_max != 127) {
+          value = value > 42 ? block_max : (value < -42 ? -block_max : 0);
+        }
+        a_values[m * K + k] = static_cast<float>(value) * step;
+      }
+    }
+  } else {
+    a_values = random.Gaussian<float>(AsSpan({batch_count * M, K}), 0.0f, 0.25f);
+  }
+  const auto a = to_tensor_values(a_values);
+  const auto weights = random.Uniform<int32_t>(AsSpan({N, K}), 0, (1 << bits) - (exact_activations ? 0 : 1));
   const auto bias = to_tensor_values(random.Uniform<float>(AsSpan({N}), -0.5f, 0.5f));
   InlinedVector<uint8_t> packed_weights(N * blocks * blob_size, 0);
   InlinedVector<uint8_t> packed_zero_points(N * zero_point_bytes, 0);
@@ -78,11 +105,16 @@ void RunMatMulNBitsTileTest(int64_t bits, int64_t M, int64_t N, int64_t K,
       const int64_t scale_index = n * blocks + block;
       // Scale divisor keeps dequantized weights small enough for the fp16 tolerance below.
       const float scale_divisor = bits == 2 ? 8.0f : (bits == 4 ? 128.0f : 2048.0f);
-      scales[scale_index] = T(static_cast<float>(1 + scale_index % 4) / scale_divisor);
-      const int32_t zero_point = has_zero_points
-                                     ? (bits == 2 ? static_cast<int32_t>(scale_index % 4)
-                                                  : default_zero_point + static_cast<int32_t>(scale_index % 5) - 2)
-                                     : default_zero_point;
+      scales[scale_index] = T(exact_activations ? static_cast<float>(1 + scale_index % 13) / (4.0f * scale_divisor)
+                                                : static_cast<float>(1 + scale_index % 4) / scale_divisor);
+      int32_t zero_point = default_zero_point;
+      if (has_zero_points && !exact_activations) {
+        zero_point = bits == 2 ? static_cast<int32_t>(scale_index % 4)
+                               : default_zero_point + static_cast<int32_t>(scale_index % 5) - 2;
+      } else if (has_zero_points) {
+        const int32_t levels = 1 << bits;
+        zero_point = scale_index % 4 == 1 ? levels - 1 : static_cast<int32_t>(scale_index * 37 % levels);
+      }
       packed_zero_points[n * zero_point_bytes + block / values_per_byte] |=
           static_cast<uint8_t>(zero_point << ((block % values_per_byte) * bits));
       for (int64_t k = block * block_size; k < std::min(K, (block + 1) * block_size); ++k) {
@@ -176,6 +208,15 @@ void RunMatMulNBitsTileTests(int64_t bits) {
       RunMatMulNBitsTileTest(bits, 33, 64, 32, has_zero_points, has_bias);
     }
   }
+}
+
+// block_size == K, or K padded up to the next power of two as the genai per-channel export emits. A has batch 2.
+template <typename T = MLFloat16>
+void RunPerChannelTileTest(int64_t bits, int64_t M, int64_t N, int64_t K, bool padded, bool has_zero_points,
+                           bool has_bias) {
+  const int64_t block_size = padded ? static_cast<int64_t>(std::bit_ceil(static_cast<uint64_t>(K))) : K;
+  RunMatMulNBitsTileTest<T>(bits, M, N, K, has_zero_points, has_bias, /*batch_count=*/2, block_size,
+                            /*accuracy_level=*/4, /*exact_activations=*/true);
 }
 
 }  // namespace
@@ -468,6 +509,58 @@ TEST(WebGpuMatMulNBitsTest, DP4AQuantizationLargeSubgroups) {
     ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
     test.Config(options).ConfigEp(DefaultWebGpuExecutionProvider()).RunWithConfig();
   }
+}
+
+// At least four rows select the per-channel DP4A kernel, except on Qualcomm. Partial M and N tiles; FP32 covers
+// padded blocks and bias.
+TEST(WebGpuMatMulNBitsTest, DP4APerChannel) {
+  for (int64_t bits : {4, 8}) {
+    for (bool has_zero_points : {false, true}) {
+      RunPerChannelTileTest(bits, 65, 80, 384, /*padded=*/false, has_zero_points, /*has_bias=*/false);
+    }
+  }
+}
+
+TEST(WebGpuMatMulNBitsTest, DP4APerChannelFloat32) {
+  for (int64_t bits : {4, 8}) {
+    for (bool padded : {false, true}) {
+      for (bool has_zero_points : {false, true}) {
+        RunPerChannelTileTest<float>(bits, 65, 80, 384, padded, has_zero_points, /*has_bias=*/true);
+      }
+    }
+  }
+}
+
+// Padded blocks take the generic kernels when the per-channel kernel does not apply: fewer than four rows,
+// narrow N with long K, or 2-bit weights.
+TEST(WebGpuMatMulNBitsTest, DP4APerChannelFallback) {
+  RunPerChannelTileTest<float>(8, 3, 80, 384, /*padded=*/true, /*has_zero_points=*/true, /*has_bias=*/true);
+  RunPerChannelTileTest<float>(4, 65, 32, 3072, /*padded=*/true, /*has_zero_points=*/false, /*has_bias=*/true);
+  RunPerChannelTileTest<float>(2, 65, 80, 384, /*padded=*/true, /*has_zero_points=*/true, /*has_bias=*/false);
+}
+
+// Weights equal to their zero point must give exactly 0, which requires correcting each 128-value block sum
+// before f32 accumulation rounds it.
+TEST(WebGpuMatMulNBitsTest, DP4APerChannelZeroPointCancellation) {
+  constexpr int64_t batch_count = 2, M = 4, N = 64, K = 8192;
+  std::vector<float> a(batch_count * M * K);
+  for (size_t k = 0; k < a.size(); ++k) {
+    a[k] = k % 128 == 0 ? 1.0f / 128.0f : 127.0f / 128.0f;
+  }
+  OpTester test("MatMulNBits", 1, kMSDomain);
+  test.AddAttribute<int64_t>("K", K);
+  test.AddAttribute<int64_t>("N", N);
+  test.AddAttribute<int64_t>("bits", 8);
+  test.AddAttribute<int64_t>("block_size", K);
+  test.AddAttribute<int64_t>("accuracy_level", 4);
+  test.AddInput<float>("A", {batch_count, M, K}, a);
+  test.AddInput<uint8_t>("B", {N, 1, K}, std::vector<uint8_t>(N * K, 255), true);
+  test.AddInput<float>("scales", {N, 1}, std::vector<float>(N, 0.125f), true);
+  test.AddInput<uint8_t>("zero_points", {N, 1}, std::vector<uint8_t>(N, 255), true);
+  test.AddOutput<float>("Y", {batch_count, M, N}, std::vector<float>(batch_count * M * N, 0.0f));
+  SessionOptions options;
+  ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  test.Config(options).ConfigEp(DefaultWebGpuExecutionProvider()).RunWithConfig();
 }
 
 }  // namespace test

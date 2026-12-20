@@ -7,6 +7,8 @@
 #include <memory>
 #include <string>
 
+// Parse Dawn's generated C++ header through ORT's diagnostic wrapper before DawnNative.h includes it.
+#include "core/providers/webgpu/webgpu_external_header.h"
 #include "dawn/native/DawnNative.h"
 #include "core/providers/webgpu/webgpu_context.h"
 #include "core/providers/webgpu/webgpu_execution_provider.h"

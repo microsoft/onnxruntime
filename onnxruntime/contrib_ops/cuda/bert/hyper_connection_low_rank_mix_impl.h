@@ -98,4 +98,16 @@ Status LaunchHyperConnectionLowRankMixFusedHc8Up(cudaStream_t stream,
                                                  const HyperConnectionLowRankMixTensors<T>& tensors,
                                                  const T* hn, const T* down, uint8_t* scratch);
 
+// Full W8A8 INT8 Tensor-Core hc8 prefill path: fused post-mix + RMSNorm + per-row INT8 quantization of the
+// normalized streams, W8A8 cuBLAS down GEMM, fused dequant + ScaledSiLU + INT8 quantization, and the deterministic
+// fused hc8 up + PreMix + InjectPostGate on the INT8 normalized streams. Rows run in bounded chunks; rows with
+// non-finite normalized streams are recomputed exactly from the inputs.
+size_t HyperConnectionLowRankMixFusedHc8W8A8ScratchBytes(const HyperConnectionLowRankMixConfig& config);
+
+template <typename T>
+Status LaunchHyperConnectionLowRankMixFusedHc8W8A8(cublasHandle_t cublas, cudaStream_t stream,
+                                                   const HyperConnectionLowRankMixConfig& config,
+                                                   const HyperConnectionLowRankMixTensors<T>& tensors,
+                                                   uint8_t* scratch);
+
 }  // namespace onnxruntime::contrib::cuda

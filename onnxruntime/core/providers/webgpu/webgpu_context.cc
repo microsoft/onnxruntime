@@ -1266,6 +1266,14 @@ void WebGpuContext::RecordCpuProfileEventImpl(const char* name, TimePoint start,
                            std::move(args));
 }
 
+void WebGpuContext::SetProfilingStartTime(TimePoint profiling_start_time) {
+  profiling_start_time_ = profiling_start_time;
+  if (query_type_ == TimestampQueryType::None) {
+    // Emit once per profiling session/run rather than on every OnRunStart/ReplayGraph.
+    LOGS_DEFAULT(WARNING) << "TimestampQuery is not supported in this device.";
+  }
+}
+
 void WebGpuContext::StartProfiling() {
   if (query_type_ == TimestampQueryType::None) {
     return;
@@ -1416,8 +1424,6 @@ void WebGpuContext::EndProfiling(TimePoint /* tp */, profiling::Events& events) 
                   std::make_move_iterator(events_.begin()),
                   std::make_move_iterator(events_.end()));
     events_.clear();
-  } else {
-    LOGS_DEFAULT(WARNING) << "TimestampQuery is not supported in this device.";
   }
 }
 

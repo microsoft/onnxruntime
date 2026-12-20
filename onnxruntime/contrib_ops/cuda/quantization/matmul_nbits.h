@@ -123,9 +123,9 @@ inline int ComputeFpAIntBDequantGemmMinM(
   return supported ? configured_min_m : 0;
 }
 
-// SM120 W8A8 INT8 Tensor Core prefill: quantize activation rows to INT8 and run an INT8 cuBLAS GEMM. The session option
+// SM120/SM89 W8A8 INT8 Tensor Core prefill: quantize activation rows to INT8 and run an INT8 cuBLAS GEMM. The option
 // kOrtSessionOptionsCudaMatMulNBitsW8A8Prefill (else this env var) opts accuracy_level 0 nodes in; accuracy_level 4
-// nodes are always eligible. kW8A8MinMEnvVar overrides the minimum M (512 on SM 12.0, else disabled).
+// nodes are always eligible. kW8A8MinMEnvVar overrides the minimum M (512 on SM 12.0 and SM 8.9, else disabled).
 constexpr const char* kW8A8PrefillEnvVar = "ORT_MATMUL_NBITS_W8A8_PREFILL";
 constexpr const char* kW8A8MinMEnvVar = "ORT_FPA_INTB_W8A8_MIN_M";
 constexpr int kW8A8DefaultMinM = 512;
@@ -136,7 +136,7 @@ constexpr int64_t kW8A8MaxCBytes = 128 * 1024 * 1024;
 inline int ComputeMatMulNBitsW8A8MinM(int min_m_env, int device_sm, int packing_sm, int64_t n, int64_t k,
                                       int64_t nbits, int64_t accuracy_level, bool w8a8_prefill,
                                       bool has_zero_points, bool has_bias) {
-  const int min_m = min_m_env >= 0 ? min_m_env : (device_sm == 120 ? kW8A8DefaultMinM : 0);
+  const int min_m = min_m_env >= 0 ? min_m_env : ((device_sm == 120 || device_sm == 89) ? kW8A8DefaultMinM : 0);
   // With |a|, |w| <= 127 the INT32 accumulator cannot overflow while K <= (2^31 - 1) / 127^2.
   constexpr int64_t kMaxK = std::numeric_limits<int32_t>::max() / (127 * 127);
   const bool accuracy_ok = accuracy_level == 4 || (w8a8_prefill && accuracy_level == 0);

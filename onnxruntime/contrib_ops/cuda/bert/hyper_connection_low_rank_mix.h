@@ -30,6 +30,8 @@ class HyperConnectionLowRankMix final : public onnxruntime::cuda::CudaKernel {
   bool hc8_noncluster_{false};
   // Prefill path that also quantizes the down activations to INT8 for an INT8 tensor-core hc8 up GEMM. Opt-in.
   bool enable_hc8_fused_up_{false};
+  // SM120+ prefill that also quantizes the normalized streams to INT8 (down GEMM, PreMix, injection). Opt-in.
+  bool enable_hc8_w8a8_down_prefill_{false};
 
   IAllocatorUniquePtr<uint8_t> down_hc8_buf_;
   const int8_t* down_q8_ = nullptr;
