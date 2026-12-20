@@ -169,8 +169,9 @@ namespace {
 
 // Shape of the small M program. Up to M = 4 a lane computes one column and 256 lanes split K 32 ways for 8
 // columns. From M = 5 the multiply adds dominate so a lane computes two columns that share every load of A with
-// 128 lanes in 8 groups of 2 columns and K split 16 ways. With FP32 accumulation a lane always computes one
-// column since two columns per lane need too many registers from M = 6. Measured on an Apple M5 Max.
+// 128 lanes in 8 groups of 2 columns and K split 16 ways. Two columns need more registers with FP32 accumulation so
+// Apple then keeps one column and so do FP16 inputs on every GPU but NVIDIA. Measured on an M5 Max and an RTX 5080
+// and an Arc B580.
 struct SmallMConfig {
   uint32_t workgroup_size;
   uint32_t lane_cols;
@@ -179,8 +180,8 @@ struct SmallMConfig {
 
 constexpr uint32_t kSmallMMaxM = 8;
 
-SmallMConfig GetSmallMConfig(uint32_t M, bool acc_f32) {
-  return M <= 4 || acc_f32 ? SmallMConfig{256, 8, 1} : SmallMConfig{128, 8, 2};
+SmallMConfig GetSmallMConfig(uint32_t M, bool one_column) {
+  return M <= 4 || one_column ? SmallMConfig{256, 8, 1} : SmallMConfig{128, 8, 2};
 }
 
 bool CanApplySmallMMatMulNBits(uint32_t M, uint32_t dispatch_M, uint32_t K, uint32_t block_size, int64_t nbits,
@@ -196,8 +197,10 @@ Status ApplySmallMMatMulNBits(const Tensor* a, const Tensor* b, const Tensor* sc
   const bool has_zero_points = zero_points != nullptr;
   const bool has_bias = bias != nullptr;
   const bool has_weight_idx = weight_index > 0;
-  const SmallMConfig c = GetSmallMConfig(M, acc_f32);
   const bool fast_dequant = a->DataType() == DataTypeImpl::GetType<MLFloat16>();
+  const auto vendor = std::string_view{context.AdapterInfo().vendor};
+  const bool one_column = acc_f32 && (vendor == "apple" || (fast_dequant && vendor != "nvidia"));
+  const SmallMConfig c = GetSmallMConfig(M, one_column);
   const uint32_t n_blocks = K / 32;
   const uint32_t num_N_tile = CeilDiv(N, c.lane_cols * c.cols_per_lane);
 
@@ -205,19 +208,19 @@ Status ApplySmallMMatMulNBits(const Tensor* a, const Tensor* b, const Tensor* sc
                                    has_zero_points, has_bias, has_weight_idx, acc_f32};
   program.SetWorkgroupSize(c.workgroup_size);
   program.SetDispatchGroupSize(num_N_tile * batch_count);
-  program.AddInputs({{a, ProgramTensorMetadataDependency::TypeAndRank, 4},
-                     {b, ProgramTensorMetadataDependency::TypeAndRank, 16},
-                     {scales, ProgramTensorMetadataDependency::TypeAndRank}});
+  program.AddInputs({{a, ProgramTensorMetadataDependency::Type, 4},
+                     {b, ProgramTensorMetadataDependency::Type, 16},
+                     {scales, ProgramTensorMetadataDependency::Type}});
   if (has_zero_points) {
     program.AddInput({zero_points, ProgramTensorMetadataDependency::None, {(zero_points->Shape().Size() + 3) / 4}, 4});
   }
   if (has_bias) {
     program.AddInput({bias, ProgramTensorMetadataDependency::None});
   }
-  program.AddOutput({y, ProgramTensorMetadataDependency::TypeAndRank});
+  program.AddOutput({y, ProgramTensorMetadataDependency::Type});
   program.AddUniformVariables(
-      {{M}, {N}, {K / 4}, {n_blocks}, {n_blocks}, {zero_blocks_per_col}, {num_N_tile}, {batch_count}, {weight_index}});
-  program.CacheHint(M, c.workgroup_size, c.lane_cols, c.cols_per_lane, fast_dequant, has_zero_points, has_bias,
+      {{M}, {N}, {K / 4}, {n_blocks}, {zero_blocks_per_col}, {num_N_tile}, {batch_count}, {weight_index}});
+  program.CacheHint(M, c.lane_cols, c.cols_per_lane, fast_dequant, has_zero_points, has_bias,
                     has_weight_idx, acc_f32);
   return context.RunProgram(program);
 }
@@ -456,13 +459,22 @@ Status ApplyMatMulNBits(const Tensor* a, const Tensor* b, const Tensor* scales, 
 
   // Two to eight rows take one pass over the weights for all rows in place of the subgroup matrix or DP4A or generic
   // programs. It was faster than DP4A on the NVIDIA and Intel GPUs measured and keeps A in floating point. It sums
-  // in f32 where it replaces the subgroup matrix or DP4A programs so that it is not less accurate than them.
-  if (CanApplySmallMMatMulNBits(M, dispatch_M, K, block_size, nbits, has_weight_idx_indirect,
+  // in f32 where it replaces DP4A or an f32 subgroup matrix program so that it is not less accurate than them. FP32
+  // inputs with two or three rows stay on DP4A on NVIDIA since two rows were slower than DP4A with D3D12.
+  const bool replaces_dp4a =
+      !use_subgroup_matrix &&
+      CanApplyDP4AMatrixMatMulNBits(context, accuracy_level, block_size, N, K, static_cast<uint32_t>(nbits),
+                                    components_a, M, has_weight_idx_indirect, y, single_weight_matrix);
+  const bool is_fp32 = y->IsDataType<float>();
+  const bool keep_dp4a = replaces_dp4a && is_fp32 && M < kMinMForTileOptimization &&
+                         context.AdapterInfo().vendor == std::string_view{"nvidia"};
+  if (!keep_dp4a &&
+      CanApplySmallMMatMulNBits(M, dispatch_M, K, block_size, nbits, has_weight_idx_indirect,
                                 has_qlora_down || has_qlora_up, single_scale_weights)) {
-    const bool acc_f32 = context.EnableMatmulFp32Accumulation() || use_subgroup_matrix ||
-                         CanApplyDP4AMatrixMatMulNBits(context, accuracy_level, block_size, N, K,
-                                                       static_cast<uint32_t>(nbits), components_a, M,
-                                                       has_weight_idx_indirect, y, single_weight_matrix);
+    const bool acc_f32 =
+        is_fp32 || context.EnableMatmulFp32Accumulation() || replaces_dp4a ||
+        (use_subgroup_matrix &&
+         subgroup_matrix_config->resultComponentType == wgpu::SubgroupMatrixComponentType::F32);
     return ApplySmallMMatMulNBits(a, b, scales, zero_points, bias, batch_count, M, N, K, zero_blocks_per_col, context,
                                   y, weight_index, acc_f32);
   }

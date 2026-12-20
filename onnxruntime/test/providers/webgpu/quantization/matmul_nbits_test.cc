@@ -403,9 +403,13 @@ template <typename T>
 void RunMatMulNBitsSmallMTests() {
   for (int64_t m = 2; m <= 8; ++m) {
     RunMatMulNBitsTileTest<T>(4, m, 8, 32, false, false, 1, 32, 0, false, true);
+    RunMatMulNBitsTileTest<T>(4, m, 130, 512, true, true, 1, 32, 0, false, true);
     RunMatMulNBitsTileTest<T>(4, m, 130, 512, true, true, 1, 32, 4, false, true);
     RunMatMulNBitsTileTest<T>(4, m, 257, 1024, false, true, 1, 32, 4, false, true);
-    RunMatMulNBitsTileTest<T>(4, m, 256, 512, true, true, 1, 32, 4, false, true);
+    // DP4A can take this shape and keeps two and three FP32 rows on NVIDIA.
+    if (m >= 4) {
+      RunMatMulNBitsTileTest<T>(4, m, 256, 512, true, true, 1, 32, 4, false, true);
+    }
   }
 }
 
@@ -424,10 +428,30 @@ TEST(WebGpuMatMulNBitsTest, Float16_SmallMNotTaken) {
   RunMatMulNBitsTileTest<MLFloat16>(8, 4, 130, 512, true, true, 1, 32, 0, false, false);
 }
 
-// Four rows where the subgroup matrix or DP4A program would run. Every block sums 32 products of 2032 or minus 2032
+TEST(WebGpuMatMulNBitsTest, Float32_SmallMKeepsDP4AOnNvidia) {
+#if defined(ORT_USE_EP_API_ADAPTERS)
+  GTEST_SKIP() << "Hardware-specific dispatch checks require direct adapter capability inspection.";
+#else
+  auto provider = DefaultWebGpuExecutionProvider();
+  ASSERT_NE(provider, nullptr);
+  const auto& context = webgpu::WebGpuContextFactory::GetContext(provider->GetDeviceId());
+  if (context.AdapterInfo().vendor != std::string_view{"nvidia"} ||
+      !context.DeviceHasFeature(wgpu::FeatureName::Subgroups)) {
+    GTEST_SKIP() << "Requires an NVIDIA adapter with subgroups";
+  }
+  for (int64_t m : {2, 3}) {
+    RunMatMulNBitsTileTest<float>(4, m, 256, 512, true, true, 1, 32, 4, /*exact_activations=*/true, false);
+  }
+#endif
+}
+
+// Four rows where an f32 subgroup matrix program or DP4A would run. Every block sums 32 products of 2032 or minus 2032
 // which f16 cannot hold exactly past 32768 so the result is exact only if the small M program sums in f32.
 TEST(WebGpuMatMulNBitsTest, Float16_SmallMExactWhereReplacing) {
-  constexpr int64_t M = 4, N = 64, K = 4096, block_size = 32, blocks = K / block_size, blob_size = block_size / 2;
+#if defined(ORT_USE_EP_API_ADAPTERS)
+  GTEST_SKIP() << "Hardware-specific dispatch checks require direct adapter capability inspection.";
+#else
+  constexpr int64_t M = 4, K = 4096, block_size = 32, blocks = K / block_size, blob_size = block_size / 2;
   auto provider = DefaultWebGpuExecutionProvider();
   ASSERT_NE(provider, nullptr);
   const auto& context = webgpu::WebGpuContextFactory::GetContext(provider->GetDeviceId());
@@ -435,20 +459,23 @@ TEST(WebGpuMatMulNBitsTest, Float16_SmallMExactWhereReplacing) {
       !context.DeviceHasFeature(wgpu::FeatureName::Subgroups)) {
     GTEST_SKIP() << "WebGPU adapter does not support shader-f16 and subgroups";
   }
-  // Apple adapters never take DP4A so they need a subgroup matrix program for the small M program to sum in f32.
+  // Apple adapters never take DP4A so they need an f32 subgroup matrix program for the small M program to sum in f32.
+  // Other adapters use an N that no subgroup matrix program takes so that DP4A would run.
   const auto& adapter = context.AdapterInfo();
+  const bool is_apple = adapter.vendor == std::string_view{"apple"};
+  const int64_t N = is_apple ? 64 : 80;
   const auto& configs = context.SubgroupMatrixConfigs();
   constexpr auto kF16 = wgpu::SubgroupMatrixComponentType::F16;
   constexpr auto kF32 = wgpu::SubgroupMatrixComponentType::F32;
-  if (adapter.vendor == std::string_view{"apple"} &&
-      (!context.DeviceHasFeature(wgpu::FeatureName::ChromiumExperimentalSubgroupMatrix) ||
-       !webgpu::detail::SelectSubgroupMatrixConfigFromAdapterConfigs(
-           {configs.configs, configs.configCount}, adapter.subgroupMinSize, adapter.subgroupMaxSize,
-           context.DeviceHasFeature(wgpu::FeatureName::SubgroupSizeControl),
-           {{kF16, kF16, 16, 16, 16, 32, true},
-            {kF16, kF16, 8, 16, 16, 32, true},
-            {kF16, kF32, 8, 8, 8, 32, false}}))) {
-    GTEST_SKIP() << "Apple adapter without a subgroup matrix program";
+  const auto select = [&](std::initializer_list<webgpu::SubgroupMatrixConfig> preferences) {
+    return webgpu::detail::SelectSubgroupMatrixConfigFromAdapterConfigs(
+        {configs.configs, configs.configCount}, adapter.subgroupMinSize, adapter.subgroupMaxSize,
+        context.DeviceHasFeature(wgpu::FeatureName::SubgroupSizeControl), preferences);
+  };
+  if (is_apple && (!context.DeviceHasFeature(wgpu::FeatureName::ChromiumExperimentalSubgroupMatrix) ||
+                   !select({{kF16, kF32, 8, 8, 8, 32, false}}) ||
+                   select({{kF16, kF16, 16, 16, 16, 32, true}, {kF16, kF16, 8, 16, 16, 32, true}}))) {
+    GTEST_SKIP() << "Apple adapter without an f32 subgroup matrix program";
   }
 
   std::vector<MLFloat16> a(M * K);
@@ -486,6 +513,7 @@ TEST(WebGpuMatMulNBitsTest, Float16_SmallMExactWhereReplacing) {
   FlashAttentionProgramTrace trace{*provider};
   test.Config(options).Config(trace.Options()).ConfigEp(std::move(provider)).RunWithConfig();
   trace.Check({"MatMulNBitsSmallM"});
+#endif
 }
 
 TEST(WebGpuMatMulNBitsTest, DP4AQualcommWave128Tiles) {

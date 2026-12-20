@@ -28,7 +28,7 @@
 #include "quantization/matmul_nbits_zero_pt.wgsl.template"
 
 // The products of one 32 element block are summed in acc_element_t and accumulated along K in f32 either way so
-// a long K cannot overflow an f16 partial sum. acc_element_t is f32 when enableMatmulFp32Accumulation is on. In
+// a long K cannot overflow an f16 partial sum. acc_element_t is f32 when acc_f32 is set. In
 // f16 the weights are scaled before the products as in the other MatMulNBits programs so large activations do
 // not overflow the sum of one block either.
 #if acc_f32
@@ -74,7 +74,7 @@ $MAIN {
 
 #if has_weight_idx
   let b_base_offset = uniforms.weight_idx * uniforms.K_of_b * uniforms.N;
-  let b_scale_offset = uniforms.weight_idx * uniforms.N * uniforms.blocks_per_col;
+  let b_scale_offset = uniforms.weight_idx * uniforms.N * uniforms.K_of_b;
 #else
   const b_base_offset : u32 = 0;
   const b_scale_offset : u32 = 0;
@@ -103,7 +103,7 @@ $MAIN {
         b_words[j * 4u + 1u] = b_value.y;
         b_words[j * 4u + 2u] = b_value.z;
         b_words[j * 4u + 3u] = b_value.w;
-        scale[j] = f32(scales_b.getByOffset(b_scale_offset + col * uniforms.blocks_per_col + blk));
+        scale[j] = f32(scales_b.getByOffset(b_scale_offset + col * uniforms.K_of_b + blk));
 #if has_zero_points
         zero[j] = f32(mm_read_zero(uniforms.weight_idx, col, blk, uniforms.N, uniforms.zero_blocks_per_col));
 #else
