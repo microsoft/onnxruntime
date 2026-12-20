@@ -4792,8 +4792,10 @@ void QMoEOffload::InitializeNvfp4Offload(const OpKernelInfo& info) {
     if (relu2_mode_ && !is_int_bank) {
       // Cold relu2 experts are dequantized into a grouped GEMM per wave, so a prefill-sized tile streams each cold
       // expert once per chunk instead of once per token tile; FitStreamTileAndWave below shrinks it to the budget.
+      // The default matches 4096-token prefill chunks (one streaming pass per chunk). Calls with fewer rows (smaller
+      // chunks, decode) tile by their own row count, so only the budget fit below sees the larger tile.
       stream_rows_ = std::max(stream_rows_, std::clamp(ParseEnvironmentVariableWithDefault<int>(
-                                                           "ORT_QMOE_SHARED_STREAM_ROWS", 2048),
+                                                           "ORT_QMOE_SHARED_STREAM_ROWS", 4096),
                                                        1, 8192));
     }
     stream_min_tokens_ = 1;
