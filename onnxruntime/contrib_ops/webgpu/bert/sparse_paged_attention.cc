@@ -8,6 +8,7 @@
 #include <initializer_list>
 #include <limits>
 #include <string>
+#include <tuple>
 
 #include "contrib_ops/cpu/bert/attention_parameters.h"
 #include "contrib_ops/cpu/bert/paged_attention_helper.h"
@@ -525,18 +526,18 @@ SparsePagedAttention::SparsePagedAttention(const OpKernelInfo& info) : WebGpuKer
                   "contiguous",
               "Only auxiliary_cache_layout='contiguous' is supported.");
   auxiliary_kv_shared_ = get_boolean_attribute("auxiliary_kv_shared", 0);
-  for (auto [attr, format_type] :
-       {std::pair{"k_cache_format", &k_cache_format_type_}, std::pair{"v_cache_format", &v_cache_format_type_}}) {
+  for (auto [attr, dtype_attr, format_type] :
+       {std::tuple{"k_cache_format", "k_cache_dtype", &k_cache_format_type_},
+        std::tuple{"v_cache_format", "v_cache_dtype", &v_cache_format_type_}}) {
     const std::string spec = info.GetAttrOrDefault<std::string>(attr, "");
     std::string reason;
     if (!kv_cache::IsNativeKvFormatSpec(spec, reason)) {
       ORT_NOT_IMPLEMENTED("SparsePagedAttention (WebGPU): runtime KV cache format ", attr,
                           " is not implemented: ", reason);
     }
-    kv_cache::KvFormat format;
-    if (kv_cache::ParseKvFormat(spec, format, reason) && !format.IsAuto()) {
-      *format_type = format.StorageDataType(kv_cache::kDataTypeUndefined);
-    }
+    ORT_ENFORCE(kv_cache::ResolveKvCacheStorageType(info.GetAttrOrDefault<std::string>(dtype_attr, ""), spec,
+                                                    *format_type, reason),
+                "SparsePagedAttention (WebGPU): invalid ", dtype_attr, ": ", reason);
   }
 }
 

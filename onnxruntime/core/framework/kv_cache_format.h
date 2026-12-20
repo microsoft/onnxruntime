@@ -381,12 +381,16 @@ inline bool ParseLogicalType(std::string_view s, KvLogicalType& out) {
 }
 
 // Scale dtype of the implemented codec for a quantized element type and granularity: fp8 per-(token, head) and
-// int8 per-group use fp16 scales (fp8_token_head, int8_g64); other non-group int8/int4/fp8 granularities use fp32.
+// int8 per-group use fp16 scales (fp8_token_head, int8_g64), fp4 per-16 groups use fp8 e4m3 scales (nvfp4_g16);
+// other non-group int8/int4/fp8 granularities use fp32.
 inline void UseImplementedScaleType(KvFormat& f) {
   const KvLogicalType lt = f.element;
   if ((lt == KvLogicalType::kFloat8E4M3FN && f.scale.granularity == KvQuantGranularity::kPerTokenHead) ||
       (lt == KvLogicalType::kInt8 && f.scale.granularity == KvQuantGranularity::kPerGroup)) {
     f.scale.type = kDataTypeFloat16;
+  } else if (lt == KvLogicalType::kFloat4E2M1 && f.scale.granularity == KvQuantGranularity::kPerGroup &&
+             f.scale.group_size == 16) {
+    f.scale.type = kDataTypeFloat8E4M3FN;
   } else if ((lt == KvLogicalType::kInt8 || lt == KvLogicalType::kInt4 || lt == KvLogicalType::kFloat8E4M3FN ||
               lt == KvLogicalType::kFloat8E5M2) &&
              f.scale.granularity != KvQuantGranularity::kPerGroup) {
@@ -572,13 +576,15 @@ inline bool ParseKvFormat(std::string_view spec, KvFormat& out, std::string& err
       }
       explicit_scale_type = true;
     } else if (key == "gs") {
+      // Two-level (global) scales are not implemented by any codec, so only an explicit "off" is accepted.
       const std::string gl = detail::ToLowerCopy(val);
       if (gl == "1" || gl == "true") {
-        out.scale.global_scale = true;
+        err = "Two-level (global) KV scales are not implemented by any KV cache codec: 'gs=" + std::string(val) + "'";
+        return false;
       } else if (gl == "0" || gl == "false") {
         out.scale.global_scale = false;
       } else {
-        err = "Invalid global scale flag (expected 0, 1, true, or false): '" + std::string(val) + "'";
+        err = "Invalid global scale flag (expected 0 or false): '" + std::string(val) + "'";
         return false;
       }
     } else if (key == "rot") {
@@ -603,10 +609,6 @@ inline bool ParseKvFormat(std::string_view spec, KvFormat& out, std::string& err
   if (out.encoding == KvEncoding::kNative && out.element != KvLogicalType::kDefault &&
       out.element != KvLogicalType::kFloat16 && out.element != KvLogicalType::kBFloat16) {
     err = "A native KV format stores auto, fp16, or bf16: '" + std::string(spec) + "'";
-    return false;
-  }
-  if (out.scale.global_scale && out.scale.granularity == KvQuantGranularity::kNone) {
-    err = "A KV global scale (gs) needs a scale granularity: '" + std::string(spec) + "'";
     return false;
   }
 
@@ -818,6 +820,46 @@ inline bool IsNativeKvFormatSpec(std::string_view spec, std::string& reason) {
   }
   reason = "only native fp16/bf16 KV caches are implemented";
   return false;
+}
+
+// Resolves the cache storage element type that one side's k_cache_dtype / v_cache_dtype and k_cache_format /
+// v_cache_format attributes require (kDataTypeUndefined when both are empty or auto). Kernels compare it with the
+// bound cache tensor, so a dtype attribute that disagrees with the format or the cache fails instead of being
+// ignored. dtype uses the contrib KVCacheDataType spelling (float16, bfloat16, int8, float8e4m3fn, int4,
+// float4e2m1); a nonempty dtype must name the format's element type.
+inline bool ResolveKvCacheStorageType(std::string_view dtype, std::string_view format_spec, int32_t& storage_type,
+                                      std::string& err) {
+  storage_type = kDataTypeUndefined;
+  KvFormat fmt;
+  if (!detail::TrimSv(format_spec).empty() && !ParseKvFormat(format_spec, fmt, err)) return false;
+  if (!fmt.IsAuto()) storage_type = fmt.StorageDataType(kDataTypeUndefined);
+
+  const std::string d = detail::ToLowerCopy(detail::TrimSv(dtype));
+  if (d.empty()) return true;
+  static constexpr std::pair<std::string_view, KvLogicalType> kNames[] = {
+      {"float16", KvLogicalType::kFloat16}, {"bfloat16", KvLogicalType::kBFloat16}, {"int8", KvLogicalType::kInt8}, {"float8e4m3fn", KvLogicalType::kFloat8E4M3FN}, {"int4", KvLogicalType::kInt4}, {"float4e2m1", KvLogicalType::kFloat4E2M1}};
+  KvLogicalType logical = KvLogicalType::kDefault;
+  for (const auto& [name, type] : kNames) {
+    if (d == name) logical = type;
+  }
+  if (logical == KvLogicalType::kDefault) {
+    err = "unknown cache dtype '" + d + "'";
+    return false;
+  }
+  if (!fmt.IsAuto()) {
+    if (fmt.element != logical) {
+      err = "cache dtype '" + d + "' does not match cache format '" + KvFormatToString(fmt) + "'";
+      return false;
+    }
+    return true;
+  }
+  KvFormat implied;
+  implied.encoding = (logical == KvLogicalType::kFloat16 || logical == KvLogicalType::kBFloat16)
+                         ? KvEncoding::kNative
+                         : KvEncoding::kScalarLinear;
+  implied.element = logical;
+  storage_type = implied.StorageDataType(kDataTypeUndefined);
+  return true;
 }
 
 // ---- Named presets ------------------------------------------------------------

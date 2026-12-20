@@ -737,10 +737,16 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
               AttributeProto::INT, static_cast<int64_t>(0))
         .Attr("output_bf16", "Output in bfloat16 (1) when query, key, and value are float16.",
               AttributeProto::INT, static_cast<int64_t>(0))
-        .Attr("k_cache_dtype", "Logical key-cache element type when packed.", AttributeProto::STRING,
-              std::string(""))
-        .Attr("v_cache_dtype", "Logical value-cache element type when packed.", AttributeProto::STRING,
-              std::string(""))
+        .Attr("k_cache_dtype",
+              "Optional logical key-cache element type (float16, bfloat16, int8, float8e4m3fn, int4, "
+              "float4e2m1). When set it must name the element type of k_cache_format, or without a format the "
+              "key_cache element type.",
+              AttributeProto::STRING, std::string(""))
+        .Attr("v_cache_dtype",
+              "Optional logical value-cache element type (float16, bfloat16, int8, float8e4m3fn, int4, "
+              "float4e2m1). When set it must name the element type of v_cache_format, or without a format the "
+              "value_cache element type.",
+              AttributeProto::STRING, std::string(""))
         .Attr("k_cache_format", "Canonical key-cache KvFormat specification.", AttributeProto::STRING,
               std::string(""))
         .Attr("v_cache_format", "Canonical value-cache KvFormat specification.", AttributeProto::STRING,
@@ -2781,8 +2787,8 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
               AttributeProto::STRING, std::string("NONE"))
         .Attr("v_quant_type", "Main value-cache quantization: NONE, PER_TENSOR, or PER_CHANNEL (PER_TOKEN_HEAD and PER_GROUP are reserved and not implemented).",
               AttributeProto::STRING, std::string("NONE"))
-        .Attr("k_cache_dtype", "Logical key-cache element type when packed.", AttributeProto::STRING, std::string(""))
-        .Attr("v_cache_dtype", "Logical value-cache element type when packed.", AttributeProto::STRING, std::string(""))
+        .Attr("k_cache_dtype", "Optional logical key-cache element type (float16, bfloat16, int8, float8e4m3fn, int4, float4e2m1). When set it must name the element type of k_cache_format, or without a format the key_cache element type.", AttributeProto::STRING, std::string(""))
+        .Attr("v_cache_dtype", "Optional logical value-cache element type (float16, bfloat16, int8, float8e4m3fn, int4, float4e2m1). When set it must name the element type of v_cache_format, or without a format the value_cache element type.", AttributeProto::STRING, std::string(""))
         .Attr("k_cache_format", "Canonical per-side KvFormat specification for key_cache.", AttributeProto::STRING, std::string(""))
         .Attr("v_cache_format", "Canonical per-side KvFormat specification for value_cache.", AttributeProto::STRING, std::string(""))
         .Attr("k_quant_group_size", "Informational mirror of the PER_GROUP group size in k_cache_format.", AttributeProto::INT, static_cast<int64_t>(0))

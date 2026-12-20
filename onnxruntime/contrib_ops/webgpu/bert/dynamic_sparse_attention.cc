@@ -7,6 +7,7 @@
 #include <cmath>
 #include <limits>
 #include <string>
+#include <tuple>
 
 #include "contrib_ops/cpu/bert/dynamic_sparse_attention_helper.h"
 #include "contrib_ops/webgpu/webgpu_contrib_kernels.h"
@@ -554,18 +555,18 @@ DynamicSparseAttention::DynamicSparseAttention(const OpKernelInfo& info) : WebGp
       ParseAttentionMode(info.GetAttrOrDefault<std::string>("attention_mode", "selected_only"));
   selected_kv_source_ =
       ParseKvSource(info.GetAttrOrDefault<std::string>("selected_kv_source", "main"));
-  for (auto [attr, format_type] :
-       {std::pair{"k_cache_format", &k_cache_format_type_}, std::pair{"v_cache_format", &v_cache_format_type_}}) {
+  for (auto [attr, dtype_attr, format_type] :
+       {std::tuple{"k_cache_format", "k_cache_dtype", &k_cache_format_type_},
+        std::tuple{"v_cache_format", "v_cache_dtype", &v_cache_format_type_}}) {
     const std::string spec = info.GetAttrOrDefault<std::string>(attr, "");
     std::string reason;
     if (!kv_cache::IsNativeKvFormatSpec(spec, reason)) {
       ORT_NOT_IMPLEMENTED("DynamicSparseAttention (WebGPU): runtime KV cache format ", attr,
                           " is not implemented: ", reason);
     }
-    kv_cache::KvFormat format;
-    if (kv_cache::ParseKvFormat(spec, format, reason) && !format.IsAuto()) {
-      *format_type = format.StorageDataType(kv_cache::kDataTypeUndefined);
-    }
+    ORT_ENFORCE(kv_cache::ResolveKvCacheStorageType(info.GetAttrOrDefault<std::string>(dtype_attr, ""), spec,
+                                                    *format_type, reason),
+                "DynamicSparseAttention (WebGPU): invalid ", dtype_attr, ": ", reason);
   }
 }
 

@@ -132,6 +132,18 @@ SparsePagedAttention<T, TCACHE>::SparsePagedAttention(const OpKernelInfo& info)
     };
     check_side_format("k_cache_format", k_quant_type_);
     check_side_format("v_cache_format", v_quant_type_);
+    // k_cache_dtype / v_cache_dtype must agree with the format and, like it, name the bound cache type.
+    for (const char* side : {"k", "v"}) {
+      const std::string dtype_attr = std::string(side) + "_cache_dtype";
+      int32_t storage = kv_cache::kDataTypeUndefined;
+      std::string err;
+      ORT_ENFORCE(kv_cache::ResolveKvCacheStorageType(
+                      info.GetAttrOrDefault<std::string>(dtype_attr, ""),
+                      info.GetAttrOrDefault<std::string>(std::string(side) + "_cache_format", ""), storage, err),
+                  "SparsePagedAttention: invalid ", dtype_attr, ": ", err);
+      ORT_ENFORCE(storage == kv_cache::kDataTypeUndefined || storage == kBoundCacheType,
+                  "SparsePagedAttention (CUDA): ", dtype_attr, " does not match the bound cache tensor element type.");
+    }
   }
 
   const std::string attention_mode =
