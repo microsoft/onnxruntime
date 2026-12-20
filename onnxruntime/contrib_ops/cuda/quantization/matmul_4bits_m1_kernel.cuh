@@ -11,6 +11,7 @@ namespace onnxruntime {
 namespace contrib {
 namespace cuda {
 
+// See MatMulFloatInt4SingleRowKernel in matmul_4bits.cu for the related exact shape path with bias.
 template <class T, int block_size, bool has_zero_point, bool TailN = false,
           bool direct_scales = false, int max_unroll = 16>
 __global__ void __launch_bounds__(kWarpSize* kColsPerThreadBlock) MatMulFloat4BitsKernelM1(

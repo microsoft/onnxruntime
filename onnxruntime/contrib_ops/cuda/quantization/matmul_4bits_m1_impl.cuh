@@ -55,8 +55,17 @@ bool TryMatMul4BitsM1(
   dim3 blocks((n + kColsPerThreadBlock - 1) / kColsPerThreadBlock, 1);
   dim3 threads(onnxruntime::cuda::GPU_WARP_SIZE_HOST, kColsPerThreadBlock);
   if constexpr (std::is_same_v<T, half>) {
+    // Modes 0 = staged, 1 = direct with unroll 16, 2 = shape heuristic.
     // Cache the mode to keep launches consistent with captured graphs.
-    static const int experiment = ParseEnvironmentVariableWithDefault<int>("ORT_MATMUL4BITS_M1_EXPERIMENT", 0);
+    static const int experiment = [] {
+      const auto value = GetEnvironmentVar("ORT_MATMUL4BITS_M1_EXPERIMENT");
+      const auto mode = ParseMatMul4BitsM1Experiment(value);
+      if (!mode.has_value()) {
+        LOGS_DEFAULT(WARNING) << "Invalid ORT_MATMUL4BITS_M1_EXPERIMENT value \"" << value
+                              << "\". Expected 0, 1 or 2. Using mode 0.";
+      }
+      return mode.value_or(0);
+    }();
     const int direct_unroll = SelectMatMul4BitsM1DirectUnroll(experiment, n, k, block_size, zero_points != nullptr);
     if (direct_unroll == 4) {
       MatMulFloat4BitsKernelM1<T, 32, false, false, true, 4><<<blocks, threads, 0, stream>>>(

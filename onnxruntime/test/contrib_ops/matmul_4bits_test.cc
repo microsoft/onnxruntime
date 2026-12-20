@@ -1789,6 +1789,20 @@ TEST(MatMulNBits, Fp16_Int4_PrepackedSm90BlockSize32Rejected) {
 // (see the comment there for why that coverage lives in a separate translation unit).
 
 #if defined(USE_CUDA) && !defined(USE_CUDA_MINIMAL)
+TEST(MatMulNBits, DirectScaleExperimentParsing) {
+  using contrib::cuda::ParseMatMul4BitsM1Experiment;
+  EXPECT_EQ(ParseMatMul4BitsM1Experiment(""), 0);
+  EXPECT_EQ(ParseMatMul4BitsM1Experiment("0"), 0);
+  EXPECT_EQ(ParseMatMul4BitsM1Experiment("1"), 1);
+  EXPECT_EQ(ParseMatMul4BitsM1Experiment("2"), 2);
+  EXPECT_EQ(ParseMatMul4BitsM1Experiment("01"), 1);
+  for (const char* value : {"3", "-1", "invalid", "1junk", "1.0", " 1", "1 ", "+1",
+                            "2147483648", "-2147483649"}) {
+    SCOPED_TRACE(value);
+    EXPECT_FALSE(ParseMatMul4BitsM1Experiment(value).has_value());
+  }
+}
+
 TEST(MatMulNBits, DirectScaleExperimentSelection) {
   using contrib::cuda::SelectMatMul4BitsM1DirectUnroll;
   EXPECT_EQ(SelectMatMul4BitsM1DirectUnroll(0, 1024, 3072, 32, false), 0);
@@ -1818,7 +1832,9 @@ TEST(MatMulNBits, Fp16_Int4_DirectScaleExperiment) {
   ScopedEnvironmentVariables env{EnvVarMap{{"ORT_FPA_INTB_GEMM", "0"}}};
   const bool verify_dispatch =
       ParseEnvironmentVariableWithDefault<bool>("ORT_MATMUL4BITS_M1_LOG_DISPATCH", false);
-  const int mode = ParseEnvironmentVariableWithDefault<int>("ORT_MATMUL4BITS_M1_EXPERIMENT", 0);
+  const int mode = contrib::cuda::ParseMatMul4BitsM1Experiment(
+                       ParseEnvironmentVariableWithDefault<std::string>("ORT_MATMUL4BITS_M1_EXPERIMENT", ""))
+                       .value_or(0);
   for (auto k : {8, 24, 264, 1032, 3072, 4088, 4096, 8192}) {
     for (auto n : {8, 24, 256, 1024}) {
       TestOptions opts{};
