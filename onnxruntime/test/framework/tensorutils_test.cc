@@ -1650,12 +1650,47 @@ TEST_F(HuggingFaceCachePathValidationTest, SymlinkedRepoBlobStoreRejected) {
     std::filesystem::create_directory_symlink(hub_dir_ / "blobs" / "28", repo_dir_ / "blobs");
     std::filesystem::remove(model_path_);
     std::filesystem::remove(model_dir_ / "model.onnx_data");
+
+    const std::string data_hash = "28" + std::string(62, 'f');
+    const auto model_blob = hub_dir_ / "blobs" / "28" / model_hash_;
+    const auto data_blob = hub_dir_ / "blobs" / "28" / data_hash;
+    std::filesystem::create_directories(model_blob.parent_path());
+    if (!std::filesystem::exists(model_blob)) {
+      WriteFile(model_blob, "model");
+    }
+    WriteFile(data_blob, "data");
+
     CreateRelativeSymlink(repo_dir_ / "blobs" / model_hash_, model_path_);
-    CreateRelativeSymlink(repo_dir_ / "blobs" / data_hash_, model_dir_ / "model.onnx_data");
+    CreateRelativeSymlink(repo_dir_ / "blobs" / data_hash, model_dir_ / "model.onnx_data");
   } catch (const std::exception& e) {
     GTEST_SKIP() << "Skipping directory symlink test: " << e.what();
   }
+
+  ASSERT_TRUE(std::filesystem::is_regular_file(model_path_));
+  ASSERT_TRUE(std::filesystem::is_regular_file(model_dir_ / "model.onnx_data"));
   EXPECT_FALSE(utils::ValidateExternalDataPath(model_path_, "model.onnx_data").IsOK());
+}
+
+TEST_F(HuggingFaceCachePathValidationTest, OrdinaryBlobsV1SymlinksNotRejected) {
+  std::filesystem::remove(hub_dir_ / "blobs" / ".huggingface-shared-blobs");
+
+  const auto project_dir = base_dir_ / "project";
+  const auto project_model_dir = project_dir / "blobs" / "v1";
+  std::filesystem::create_directories(project_model_dir);
+  WriteFile(project_model_dir / "model.onnx", "model");
+  WriteFile(project_model_dir / "model.onnx_data", "data");
+
+  const auto snapshot_dir = project_dir / "snapshots" / "rev";
+  std::filesystem::create_directories(snapshot_dir);
+  try {
+    CreateRelativeSymlink(project_model_dir / "model.onnx", snapshot_dir / "model.onnx");
+    CreateRelativeSymlink(project_model_dir / "model.onnx_data", snapshot_dir / "model.onnx_data");
+  } catch (const std::exception& e) {
+    GTEST_SKIP() << "Skipping ordinary blobs/v1 symlink test: " << e.what();
+  }
+
+  ASSERT_STATUS_OK(
+      utils::ValidateExternalDataPath(snapshot_dir / "model.onnx", "model.onnx_data"));
 }
 
 TEST_F(HuggingFaceCachePathValidationTest, NotCacheRepoFolderRejected) {
