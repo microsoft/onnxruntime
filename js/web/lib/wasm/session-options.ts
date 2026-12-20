@@ -64,11 +64,81 @@ const appendSessionConfig = (sessionOptionsHandle: number, key: string, value: s
   }
 };
 
-export const formatKvCacheQuantizationBits = (value: unknown): '0' | '4' | '8' => {
-  if (value !== 0 && value !== 4 && value !== 8) {
-    throw new Error(`kvCacheQuantizationBits must be 0, 4, or 8: ${value}`);
+export const buildWebGpuEpOptions = (
+  webgpuOptions: InferenceSession.WebGpuExecutionProviderOption,
+  enableGraphCapture?: boolean,
+): Array<[string, string]> => {
+  const options: Array<[string, string]> = [];
+
+  // set graph capture option from session options
+  if (typeof enableGraphCapture === 'boolean' && enableGraphCapture) {
+    options.push(['enableGraphCapture', '1']);
   }
-  return value.toString() as '0' | '4' | '8';
+
+  // set layout option
+  if (typeof webgpuOptions.preferredLayout === 'string') {
+    options.push(['preferredLayout', webgpuOptions.preferredLayout]);
+  }
+
+  // set force CPU fallback nodes
+  if (webgpuOptions.forceCpuNodeNames) {
+    const names = Array.isArray(webgpuOptions.forceCpuNodeNames)
+      ? webgpuOptions.forceCpuNodeNames
+      : [webgpuOptions.forceCpuNodeNames];
+    options.push(['forceCpuNodeNames', names.join('\n')]);
+  }
+
+  // set validation mode
+  if (webgpuOptions.validationMode) {
+    options.push(['validationMode', webgpuOptions.validationMode]);
+  }
+
+  for (const key of ['enableFeatures', 'disableFeatures'] as const) {
+    const features = webgpuOptions[key];
+    if (features !== undefined) {
+      if (
+        !Array.isArray(features) ||
+        Array.from(features).some(
+          (name) => typeof name !== 'string' || name.length === 0 || name.includes(',') || name.includes('\0'),
+        )
+      ) {
+        throw new Error(`${key} must be an array of nonempty feature names without commas or null characters.`);
+      }
+      options.push([key, features.join(',')]);
+    }
+  }
+
+  // set f32 accumulation for the MatMulNBits kernels
+  if (typeof webgpuOptions.enableMatmulFp32Accumulation === 'boolean') {
+    options.push(['enableMatmulFp32Accumulation', webgpuOptions.enableMatmulFp32Accumulation ? '1' : '0']);
+  }
+
+  // set KV cache quantization bit width
+  const { kvCacheQuantizationBits } = webgpuOptions;
+  if (kvCacheQuantizationBits !== undefined) {
+    if (kvCacheQuantizationBits !== 0 && kvCacheQuantizationBits !== 4 && kvCacheQuantizationBits !== 8) {
+      throw new Error(`kvCacheQuantizationBits must be 0, 4, or 8: ${kvCacheQuantizationBits}`);
+    }
+    options.push(['kvCacheQuantizationBits', kvCacheQuantizationBits.toString()]);
+  }
+
+  // set buffer cache modes
+  for (const key of [
+    'storageBufferCacheMode',
+    'uniformBufferCacheMode',
+    'queryResolveBufferCacheMode',
+    'defaultBufferCacheMode',
+  ] as const) {
+    const mode = webgpuOptions[key];
+    if (mode) {
+      if (mode !== 'disabled' && mode !== 'lazyRelease' && mode !== 'simple' && mode !== 'bucket') {
+        throw new Error(`${key} must be one of 'disabled', 'lazyRelease', 'simple' or 'bucket': ${mode}`);
+      }
+      options.push([key, mode]);
+    }
+  }
+
+  return options;
 };
 
 const appendEpOption = (epOptions: Array<[number, number]>, key: string, value: string, allocs: number[]): void => {
@@ -179,84 +249,8 @@ const setExecutionProviders = async (
               }
             }
 
-            // set graph capture option from session options
-            const { enableGraphCapture } = sessionOptions;
-            if (typeof enableGraphCapture === 'boolean' && enableGraphCapture) {
-              appendEpOption(epOptions, 'enableGraphCapture', '1', allocs);
-            }
-
-            // set layout option
-            if (typeof webgpuOptions.preferredLayout === 'string') {
-              appendEpOption(epOptions, 'preferredLayout', webgpuOptions.preferredLayout, allocs);
-            }
-
-            // set force CPU fallback nodes
-            if (webgpuOptions.forceCpuNodeNames) {
-              const names = Array.isArray(webgpuOptions.forceCpuNodeNames)
-                ? webgpuOptions.forceCpuNodeNames
-                : [webgpuOptions.forceCpuNodeNames];
-
-              appendEpOption(epOptions, 'forceCpuNodeNames', names.join('\n'), allocs);
-            }
-
-            // set validation mode
-            if (webgpuOptions.validationMode) {
-              appendEpOption(epOptions, 'validationMode', webgpuOptions.validationMode, allocs);
-            }
-
-            for (const key of ['enableFeatures', 'disableFeatures'] as const) {
-              const features = webgpuOptions[key];
-              if (features !== undefined) {
-                if (
-                  !Array.isArray(features) ||
-                  Array.from(features).some(
-                    (name) =>
-                      typeof name !== 'string' || name.length === 0 || name.includes(',') || name.includes('\0'),
-                  )
-                ) {
-                  throw new Error(
-                    `${key} must be an array of nonempty feature names without commas or null characters.`,
-                  );
-                }
-                appendEpOption(epOptions, key, features.join(','), allocs);
-              }
-            }
-
-            // set f32 accumulation for the MatMulNBits kernels
-            if (typeof webgpuOptions.enableMatmulFp32Accumulation === 'boolean') {
-              appendEpOption(
-                epOptions,
-                'enableMatmulFp32Accumulation',
-                webgpuOptions.enableMatmulFp32Accumulation ? '1' : '0',
-                allocs,
-              );
-            }
-
-            // set KV cache quantization bit width
-            const { kvCacheQuantizationBits } = webgpuOptions;
-            if (kvCacheQuantizationBits !== undefined) {
-              appendEpOption(
-                epOptions,
-                'kvCacheQuantizationBits',
-                formatKvCacheQuantizationBits(kvCacheQuantizationBits),
-                allocs,
-              );
-            }
-
-            // set buffer cache modes
-            for (const key of [
-              'storageBufferCacheMode',
-              'uniformBufferCacheMode',
-              'queryResolveBufferCacheMode',
-              'defaultBufferCacheMode',
-            ] as const) {
-              const mode = webgpuOptions[key];
-              if (mode) {
-                if (mode !== 'disabled' && mode !== 'lazyRelease' && mode !== 'simple' && mode !== 'bucket') {
-                  throw new Error(`${key} must be one of 'disabled', 'lazyRelease', 'simple' or 'bucket': ${mode}`);
-                }
-                appendEpOption(epOptions, key, mode, allocs);
-              }
+            for (const [key, value] of buildWebGpuEpOptions(webgpuOptions, sessionOptions.enableGraphCapture)) {
+              appendEpOption(epOptions, key, value, allocs);
             }
           }
 

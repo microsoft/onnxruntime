@@ -100,6 +100,9 @@ void ParseExecutionProviders(const Napi::Array epList, Ort::SessionOptions& sess
                                         "Invalid argument: \"enableMatmulFp32Accumulation\" must be a boolean.");
             value = valueVar.As<Napi::Boolean>().Value() ? "1" : "0";
           } else if (name == "kvCacheQuantizationBits") {
+            if (valueVar.IsUndefined()) {
+              continue;
+            }
             ORT_NAPI_THROW_TYPEERROR_IF(!valueVar.IsNumber(), epList.Env(),
                                         "Invalid argument: \"kvCacheQuantizationBits\" must be a number.");
             double bits = valueVar.As<Napi::Number>().DoubleValue();

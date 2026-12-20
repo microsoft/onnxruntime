@@ -164,7 +164,16 @@ describe('API Tests - simple API tests', () => {
     }
     const model = path.join(TEST_DATA_ROOT, 'test_types_float.onnx');
 
-    for (const bits of [0, 4, 8] as const) {
+    let unavailableProviderError: string | undefined;
+    const baseline = new binding.InferenceSession();
+    try {
+      await baseline.loadModel(model, { executionProviders: [{ name: 'webgpu' }] });
+      baseline.dispose();
+    } catch (error) {
+      unavailableProviderError = String(error);
+    }
+
+    for (const bits of [undefined, 0, 4, 8] as const) {
       const session = new binding.InferenceSession();
       try {
         await session.loadModel(model, {
@@ -172,8 +181,14 @@ describe('API Tests - simple API tests', () => {
         });
         session.dispose();
       } catch (error) {
-        // A machine without a usable adapter can fail for unrelated reasons.
-        assert.doesNotMatch(String(error), /unrecognized option|must be a number|must be 0, 4, or 8/);
+        const message = String(error);
+        assert.doesNotMatch(
+          message,
+          /kvCacheQuantizationBits|unrecognized option|must be a number|must be 0, 4, or 8/i,
+        );
+        if (unavailableProviderError === undefined || message !== unavailableProviderError) {
+          throw error;
+        }
       }
     }
   });
@@ -184,11 +199,11 @@ describe('API Tests - simple API tests', () => {
     }
     const model = path.join(TEST_DATA_ROOT, 'test_types_float.onnx');
 
-    for (const value of ['8', true, 2, 16, -4, 4.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+    for (const value of ['8', true, null, 2, 16, -4, 4.5, Number.NaN, Number.POSITIVE_INFINITY]) {
       const session = new binding.InferenceSession();
       await assert.rejects(async () => {
         await session.loadModel(model, {
-          executionProviders: [{ name: 'webgpu', kvCacheQuantizationBits: value }],
+          executionProviders: [{ name: 'webgpu', kvCacheQuantizationBits: value as unknown as 0 | 4 | 8 }],
         });
         session.dispose();
       }, /must be a number|must be 0, 4, or 8/);
