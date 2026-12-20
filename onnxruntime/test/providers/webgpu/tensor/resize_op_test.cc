@@ -204,9 +204,9 @@ std::vector<float> ReferenceNearestResize(const std::vector<float>& x, const std
 template <typename T>
 void TestNearestResizeVsReference(const std::vector<int64_t>& x_dims, const std::vector<float>& scales,
                                   const std::string& coordinate_mode, const std::string& nearest_mode,
-                                  bool is_nhwc, const std::vector<float>& roi = {},
+                                  const std::vector<float>& roi = {},
                                   bool extrapolation_enabled = false, float extrapolation_value = 0.0f) {
-  auto webgpu_ep = DefaultWebGpuExecutionProvider(is_nhwc);
+  auto webgpu_ep = DefaultWebGpuExecutionProvider();
   if (!webgpu_ep) {
     GTEST_SKIP() << "WebGPU execution provider is not available.";
   }
@@ -239,40 +239,58 @@ void TestNearestResizeVsReference(const std::vector<int64_t>& x_dims, const std:
 }
 
 void TestNearestResizeFloat() {
-  const std::vector<int64_t> input_dims{1, 2, 3, 4};
-  const std::vector<float> scales{1.f, 1.f, 2.f, 2.f};
-  for (bool is_nhwc : {false, true}) {
-    SCOPED_TRACE(is_nhwc);
+  // NCHW scalar path (last axis width is resized).
+  const std::vector<int64_t> nchw_dims{1, 2, 3, 4};
+  const std::vector<float> nchw_scales{1.f, 1.f, 2.f, 2.f};
+  for (const std::string mode : {"round_prefer_floor", "round_prefer_ceil", "floor", "ceil"}) {
+    SCOPED_TRACE(mode);
+    TestNearestResizeVsReference<float>(nchw_dims, nchw_scales, "asymmetric", mode);
+  }
+  for (const std::string mode : {"round_prefer_floor", "round_prefer_ceil"}) {
+    SCOPED_TRACE(mode);
+    TestNearestResizeVsReference<float>({1, 2, 4, 4}, {1.f, 1.f, 1.5f, 1.5f}, "half_pixel", mode);
+  }
+  TestNearestResizeVsReference<float>(nchw_dims, nchw_scales, "align_corners", "round_prefer_floor");
+
+  // NHWC raw 4-D tensors: last axis is channels and stays unscaled, exercising vec2/vec4 packing.
+  for (const int64_t channels : {int64_t{2}, int64_t{4}, int64_t{3}}) {
+    SCOPED_TRACE(channels);
     for (const std::string mode : {"round_prefer_floor", "round_prefer_ceil", "floor", "ceil"}) {
       SCOPED_TRACE(mode);
-      TestNearestResizeVsReference<float>(input_dims, scales, "asymmetric", mode, is_nhwc);
+      TestNearestResizeVsReference<float>({1, 4, 5, channels}, {1.f, 2.f, 3.f, 1.f}, "asymmetric", mode);
     }
-    for (const std::string mode : {"round_prefer_floor", "round_prefer_ceil"}) {
-      SCOPED_TRACE(mode);
-      TestNearestResizeVsReference<float>({1, 2, 4, 4}, {1.f, 1.f, 1.5f, 1.5f}, "half_pixel", mode, is_nhwc);
-    }
-    TestNearestResizeVsReference<float>(input_dims, scales, "align_corners", "round_prefer_floor", is_nhwc);
-    // Channel dimension scaled on NCHW: the last (width) axis stays unscaled.
-    TestNearestResizeVsReference<float>({1, 2, 3, 8}, {1.f, 2.f, 1.f, 1.f}, "asymmetric", "round_prefer_floor", is_nhwc);
-    // Packed last-axis vec4 with extrapolation in tf_crop_and_resize.
-    TestNearestResizeVsReference<float>({1, 2, 3, 4}, {1.f, 1.f, 2.f, 1.f}, "tf_crop_and_resize", "floor",
-                                        is_nhwc, {0.f, 0.f, 0.f, 0.f, 1.f, 1.f, 2.f, 1.f}, true, 3.5f);
   }
+  TestNearestResizeVsReference<float>({1, 4, 4, 4}, {1.f, 1.5f, 1.5f, 1.f}, "half_pixel", "round_prefer_ceil");
+  TestNearestResizeVsReference<float>({1, 4, 5, 2}, {1.f, 2.f, 2.f, 1.f}, "align_corners", "round_prefer_floor");
+
+  // Channel dimension scaled on NCHW: the last (width) axis stays unscaled.
+  TestNearestResizeVsReference<float>({1, 2, 3, 8}, {1.f, 2.f, 1.f, 1.f}, "asymmetric", "round_prefer_floor");
+  // Packed last-axis vec4 with extrapolation in tf_crop_and_resize (NCHW and NHWC).
+  TestNearestResizeVsReference<float>({1, 2, 3, 4}, {1.f, 1.f, 2.f, 1.f}, "tf_crop_and_resize", "floor",
+                                      {0.f, 0.f, 0.f, 0.f, 1.f, 1.f, 2.f, 1.f}, true, 3.5f);
+  TestNearestResizeVsReference<float>({1, 3, 4, 2}, {1.f, 2.f, 2.f, 1.f}, "tf_crop_and_resize", "floor",
+                                      {0.f, 0.f, 0.f, 0.f, 1.f, 2.f, 2.f, 1.f}, true, 3.5f);
 }
 
 void TestNearestResizeFloat16() {
-  const std::vector<int64_t> input_dims{1, 2, 3, 4};
-  for (bool is_nhwc : {false, true}) {
-    SCOPED_TRACE(is_nhwc);
-    TestNearestResizeVsReference<MLFloat16>(input_dims, {1.f, 1.f, 2.f, 2.f}, "asymmetric",
-                                            "round_prefer_floor", is_nhwc);
-    TestNearestResizeVsReference<MLFloat16>({1, 2, 4, 4}, {1.f, 1.f, 1.5f, 1.5f}, "half_pixel",
-                                            "round_prefer_ceil", is_nhwc);
-    TestNearestResizeVsReference<MLFloat16>({1, 2, 3, 8}, {1.f, 2.f, 1.f, 1.f}, "asymmetric",
-                                            "round_prefer_ceil", is_nhwc);
-    TestNearestResizeVsReference<MLFloat16>({1, 2, 3, 4}, {1.f, 1.f, 2.f, 1.f}, "tf_crop_and_resize", "floor",
-                                            is_nhwc, {0.f, 0.f, 0.f, 0.f, 1.f, 1.f, 2.f, 1.f}, true, 3.5f);
+  // NCHW cases, including the channel dimension scaled with an unscaled last axis.
+  TestNearestResizeVsReference<MLFloat16>({1, 2, 4, 4}, {1.f, 1.f, 1.5f, 1.5f}, "half_pixel",
+                                          "round_prefer_ceil");
+  TestNearestResizeVsReference<MLFloat16>({1, 2, 3, 8}, {1.f, 2.f, 1.f, 1.f}, "asymmetric",
+                                          "round_prefer_ceil");
+
+  // NHWC packed paths for vec2, vec4 and scalar (odd channel count).
+  for (const int64_t channels : {int64_t{2}, int64_t{4}, int64_t{3}}) {
+    SCOPED_TRACE(channels);
+    TestNearestResizeVsReference<MLFloat16>({1, 4, 5, channels}, {1.f, 2.f, 3.f, 1.f}, "asymmetric",
+                                            "round_prefer_floor");
   }
+  TestNearestResizeVsReference<MLFloat16>({1, 4, 4, 4}, {1.f, 1.5f, 1.5f, 1.f}, "half_pixel",
+                                          "round_prefer_ceil");
+
+  // FP16 vec2 tf_crop_and_resize with an out-of-range ROI on both spatial axes: sampled and extrapolated outputs.
+  TestNearestResizeVsReference<MLFloat16>({1, 3, 4, 2}, {1.f, 2.f, 2.f, 1.f}, "tf_crop_and_resize", "floor",
+                                          {0.f, 0.f, 0.f, 0.f, 1.f, 2.f, 2.f, 1.f}, true, 3.5f);
 }
 
 // Channel counts the kernel packs into vec4 (4, 8) and vec2 (2), and an odd count that stays scalar (3).
