@@ -8,6 +8,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -49,15 +50,36 @@ TEST(WebGpuDispatchNormalizationTest, Conv2dDirectEligibilityAndIndexRange) {
   const auto fp16 = DataTypeImpl::GetType<MLFloat16>();
   EXPECT_TRUE(CanApplyConv2dDirect(true, 1, fp32, 3, 3, stride1, dilation1, 4, 1));
   EXPECT_TRUE(CanApplyConv2dDirect(true, 1, fp32, 3, 3, stride1, dilation1, 8, 16));
+  EXPECT_TRUE(CanApplyConv2dDirect(true, 1, fp32, 3, 3, stride1, dilation1, 8, 32));
+  EXPECT_TRUE(CanApplyConv2dDirect(true, 1, fp32, 3, 3, stride1, dilation1, 8, 64));
+  EXPECT_TRUE(CanApplyConv2dDirect(true, 1, fp16, 3, 3, stride1, dilation1, 4, 16));
   EXPECT_FALSE(CanApplyConv2dDirect(false, 1, fp32, 3, 3, stride1, dilation1, 4, 16));
   EXPECT_FALSE(CanApplyConv2dDirect(true, 2, fp32, 3, 3, stride1, dilation1, 4, 16));
-  EXPECT_FALSE(CanApplyConv2dDirect(true, 1, fp16, 3, 3, stride1, dilation1, 4, 16));
+  EXPECT_FALSE(CanApplyConv2dDirect(true, 1, DataTypeImpl::GetType<int32_t>(), 3, 3, stride1, dilation1, 4, 16));
   EXPECT_FALSE(CanApplyConv2dDirect(true, 1, fp32, 2, 3, stride1, dilation1, 4, 16));
   EXPECT_FALSE(CanApplyConv2dDirect(true, 1, fp32, 3, 3, stride2, dilation1, 4, 16));
   EXPECT_FALSE(CanApplyConv2dDirect(true, 1, fp32, 3, 3, stride1, dilation2, 4, 16));
   EXPECT_FALSE(CanApplyConv2dDirect(true, 1, fp32, 3, 3, stride1, dilation1, 6, 16));
-  EXPECT_FALSE(CanApplyConv2dDirect(true, 1, fp32, 3, 3, stride1, dilation1, 4, 17));
+  EXPECT_FALSE(CanApplyConv2dDirect(true, 1, fp32, 3, 3, stride1, dilation1, 4, 65));
   EXPECT_FALSE(CanApplyConv2dDirect(true, 1, fp32, 3, 3, stride1, dilation1, 4, 0));
+  EXPECT_TRUE(CanApplyConv2dDirect(true, 1, fp32, 3, 3, stride1, dilation1, 8, 16, 16));
+  EXPECT_FALSE(CanApplyConv2dDirect(true, 1, fp32, 3, 3, stride1, dilation1, 8, 17, 16));
+
+  const auto gen12lp = GetConv2dDirectPolicy("intel", "gen-12lp");
+  EXPECT_EQ(gen12lp.max_output_channels, 64u);
+  EXPECT_EQ(gen12lp.output_tile, 16u);
+  const auto xelpg = GetConv2dDirectPolicy("intel", "xe-lpg");
+  EXPECT_EQ(xelpg.max_output_channels, 64u);
+  EXPECT_EQ(xelpg.output_tile, 32u);
+  const auto blackwell = GetConv2dDirectPolicy("nvidia", "blackwell");
+  EXPECT_EQ(blackwell.max_output_channels, 64u);
+  EXPECT_EQ(blackwell.output_tile, 32u);
+  const auto fallback = GetConv2dDirectPolicy("nvidia", "ampere");
+  EXPECT_EQ(fallback.max_output_channels, 16u);
+  EXPECT_EQ(fallback.output_tile, 32u);
+  EXPECT_EQ(GetConv2dDirectPolicy("nvidia", "turing").max_output_channels, 16u);
+  EXPECT_EQ(GetConv2dDirectPolicy("intel", "gen-11").max_output_channels, 16u);
+  EXPECT_EQ(GetConv2dDirectPolicy("amd", "rdna-2").max_output_channels, 16u);
 
   constexpr int64_t max = std::numeric_limits<int64_t>::max();
   constexpr uint32_t max_pad = std::numeric_limits<uint32_t>::max();
@@ -65,6 +87,7 @@ TEST(WebGpuDispatchNormalizationTest, Conv2dDirectEligibilityAndIndexRange) {
   EXPECT_FALSE(Conv2dDirectFitsIndexRange(max / 2, 7, 9, 4, 7, 9, 16, 1, 1));
   EXPECT_FALSE(Conv2dDirectFitsIndexRange(1, max, 9, 4, 7, 9, 16, 1, 1));
   EXPECT_FALSE(Conv2dDirectFitsIndexRange(1, 7, 9, 4, 7, 9, 16, max_pad, 1));
+  EXPECT_FALSE(Conv2dDirectFitsIndexRange(1, 1, 1, 65536, 1, 1, 65536, 0, 0));
 }
 
 TEST(WebGpuDispatchNormalizationTest, Conv2dMMRejectsSpatialSizeOverflow) {
@@ -318,57 +341,67 @@ struct Conv2dDirectCase {
   std::vector<uint32_t> pads;
   bool has_bias;
   bool relu;
+  bool fp16 = false;
+  uint32_t output_tile = 32;
 };
 
-void RunConv2dDirectCase(WebGpuExecutionProvider& ep, const Conv2dDirectCase& c) {
+template <typename T>
+void RunConv2dDirectCaseTyped(WebGpuExecutionProvider& ep, const Conv2dDirectCase& c) {
   SCOPED_TRACE(::testing::Message() << "batch=" << c.batch << " in=" << c.in_h << "x" << c.in_w
                                     << " cin=" << c.cin << " cout=" << c.cout
-                                    << " bias=" << c.has_bias << " relu=" << c.relu);
+                                    << " bias=" << c.has_bias << " relu=" << c.relu << " fp16=" << c.fp16);
   const uint32_t out_h = (c.in_h + c.pads[0] + c.pads[2] - 3) + 1;
   const uint32_t out_w = (c.in_w + c.pads[1] + c.pads[3] - 3) + 1;
-  std::vector<float> input_data(static_cast<size_t>(c.batch) * c.in_h * c.in_w * c.cin);
+  std::vector<T> input_data(static_cast<size_t>(c.batch) * c.in_h * c.in_w * c.cin);
   for (size_t i = 0; i < input_data.size(); ++i) {
-    input_data[i] = static_cast<float>(static_cast<int>(i % 29) - 14) / 8.0f;
+    input_data[i] = T(static_cast<float>(static_cast<int>(i % 29) - 14) / 8.0f);
   }
-  std::vector<float> weight_data(static_cast<size_t>(3 * 3) * c.cin * c.cout);
+  std::vector<T> weight_data(static_cast<size_t>(3 * 3) * c.cin * c.cout);
   for (size_t i = 0; i < weight_data.size(); ++i) {
-    weight_data[i] = static_cast<float>(static_cast<int>(i % 17) - 8) / 16.0f;
+    weight_data[i] = T(static_cast<float>(static_cast<int>(i % 17) - 8) / 16.0f);
   }
-  std::vector<float> bias_data(c.cout);
+  std::vector<T> bias_data(c.cout);
   for (size_t i = 0; i < bias_data.size(); ++i) {
-    bias_data[i] = static_cast<float>(static_cast<int>(i % 7) - 3) * 0.25f;
+    bias_data[i] = T(static_cast<float>(static_cast<int>(i % 7) - 3) * 0.25f);
   }
-  std::vector<float> output_data(static_cast<size_t>(c.batch) * out_h * out_w * c.cout, kOutputPaddingCanary);
+  std::vector<T> output_data(static_cast<size_t>(c.batch) * out_h * out_w * c.cout, T(kOutputPaddingCanary));
 
   auto input_buffer = CreateStorageBuffer(ep, input_data);
   auto weight_buffer = CreateStorageBuffer(ep, weight_data);
   auto bias_buffer = CreateStorageBuffer(ep, bias_data);
   auto output_buffer = CreateStorageBuffer(ep, output_data);
   const OrtMemoryInfo memory_info(WEBGPU_BUFFER, OrtDeviceAllocator, webgpu::WebGpuDevice(0), OrtMemTypeDefault);
-  Tensor input(DataTypeImpl::GetType<float>(),
+  Tensor input(DataTypeImpl::GetType<T>(),
                TensorShape{static_cast<int64_t>(c.batch), static_cast<int64_t>(c.in_h),
                            static_cast<int64_t>(c.in_w), static_cast<int64_t>(c.cin)},
                input_buffer.Get(), memory_info);
-  Tensor weight(DataTypeImpl::GetType<float>(),
+  Tensor weight(DataTypeImpl::GetType<T>(),
                 TensorShape{3, 3, static_cast<int64_t>(c.cin), static_cast<int64_t>(c.cout)},
                 weight_buffer.Get(), memory_info);
-  Tensor bias(DataTypeImpl::GetType<float>(), {static_cast<int64_t>(c.cout)}, bias_buffer.Get(), memory_info);
-  Tensor output(DataTypeImpl::GetType<float>(),
+  Tensor bias(DataTypeImpl::GetType<T>(), {static_cast<int64_t>(c.cout)}, bias_buffer.Get(), memory_info);
+  Tensor output(DataTypeImpl::GetType<T>(),
                 TensorShape{static_cast<int64_t>(c.batch), static_cast<int64_t>(out_h),
                             static_cast<int64_t>(out_w), static_cast<int64_t>(c.cout)},
                 output_buffer.Get(), memory_info);
 
-  Conv2dDirectProgram program{c.has_bias, c.relu, c.cin, c.cout};
-  program.CacheHint(std::to_string(c.has_bias), std::to_string(c.relu),
-                    std::to_string(c.cin), std::to_string(c.cout))
+  const uint32_t out_tile = Conv2dDirectOutputTile(c.cout, c.output_tile);
+  const uint32_t out_components = Conv2dDirectOutputComponents(c.cout);
+  const uint32_t tiles_x = (out_w + 7) / 8;
+  const uint32_t tiles_y = (out_h + 7) / 8;
+  const uint32_t oc_tiles = (c.cout + out_tile - 1) / out_tile;
+  const uint32_t dispatch_z = c.batch * oc_tiles;
+  constexpr bool kIsFloat16 = std::is_same_v<T, MLFloat16>;
+  Conv2dDirectProgram program{c.has_bias, c.relu, kIsFloat16, c.cin, c.cout, c.output_tile};
+  program.CacheHint(std::to_string(c.has_bias), std::to_string(c.relu), std::to_string(kIsFloat16),
+                    std::to_string(c.cin), std::to_string(c.cout), std::to_string(c.output_tile))
       .AddInput({&input, ProgramTensorMetadataDependency::TypeAndRank, 4})
-      .AddInput({&weight, ProgramTensorMetadataDependency::TypeAndRank, 1})
-      .AddOutput({&output, ProgramTensorMetadataDependency::TypeAndRank, 1})
+      .AddInput({&weight, ProgramTensorMetadataDependency::TypeAndRank, static_cast<int>(out_components)})
+      .AddOutput({&output, ProgramTensorMetadataDependency::TypeAndRank, static_cast<int>(out_components)})
       .SetWorkgroupSize(8, 8, 1)
-      .SetDispatchGroupSize((out_w + 7) / 8, (out_h + 7) / 8, c.batch)
-      .AddUniformVariables({{out_h}, {out_w}, {c.batch}, {c.in_h}, {c.in_w}, {c.pads[0]}, {c.pads[1]}});
+      .SetDispatchGroupSize(tiles_x, tiles_y, dispatch_z)
+      .AddUniformVariables({{out_h}, {out_w}, {c.in_h}, {c.in_w}, {c.pads[0]}, {c.pads[1]}, {tiles_x}, {tiles_y}, {dispatch_z}});
   if (c.has_bias) {
-    program.AddInput({&bias, ProgramTensorMetadataDependency::TypeAndRank, 1});
+    program.AddInput({&bias, ProgramTensorMetadataDependency::TypeAndRank, static_cast<int>(out_components)});
   }
   ASSERT_NO_FATAL_FAILURE(RunAndReadProgram(ep, program, output_buffer.Get(), output_data));
 
@@ -376,7 +409,7 @@ void RunConv2dDirectCase(WebGpuExecutionProvider& ep, const Conv2dDirectCase& c)
     for (uint32_t oh = 0; oh < out_h; ++oh) {
       for (uint32_t ow = 0; ow < out_w; ++ow) {
         for (uint32_t oc = 0; oc < c.cout; ++oc) {
-          double sum = c.has_bias ? bias_data[oc] : 0.0;
+          double sum = c.has_bias ? static_cast<double>(static_cast<float>(bias_data[oc])) : 0.0;
           for (uint32_t ky = 0; ky < 3; ++ky) {
             const int64_t ih = static_cast<int64_t>(oh) + ky - c.pads[0];
             if (ih < 0 || ih >= static_cast<int64_t>(c.in_h)) {
@@ -393,7 +426,8 @@ void RunConv2dDirectCase(WebGpuExecutionProvider& ep, const Conv2dDirectCase& c)
                                            c.cin +
                                        ic;
                 const size_t w_index = ((static_cast<size_t>(ky) * 3 + kx) * c.cin + ic) * c.cout + oc;
-                sum += static_cast<double>(input_data[x_index]) * weight_data[w_index];
+                sum += static_cast<double>(static_cast<float>(input_data[x_index])) *
+                       static_cast<double>(static_cast<float>(weight_data[w_index]));
               }
             }
           }
@@ -401,11 +435,22 @@ void RunConv2dDirectCase(WebGpuExecutionProvider& ep, const Conv2dDirectCase& c)
             sum = 0.0;
           }
           const size_t out_index = ((static_cast<size_t>(n) * out_h + oh) * out_w + ow) * c.cout + oc;
-          EXPECT_NEAR(output_data[out_index], static_cast<float>(sum), 1e-4f)
+          const float actual = static_cast<float>(output_data[out_index]);
+          const float expected = static_cast<float>(sum);
+          const float tolerance = kIsFloat16 ? 0.08f + 0.002f * std::fabs(expected) : 1e-4f;
+          EXPECT_NEAR(actual, expected, tolerance)
               << "at output (" << n << ", " << oh << ", " << ow << ", " << oc << ")";
         }
       }
     }
+  }
+}
+
+void RunConv2dDirectCase(WebGpuExecutionProvider& ep, const Conv2dDirectCase& c) {
+  if (c.fp16) {
+    RunConv2dDirectCaseTyped<MLFloat16>(ep, c);
+  } else {
+    RunConv2dDirectCaseTyped<float>(ep, c);
   }
 }
 
@@ -414,14 +459,52 @@ TEST_F(WebGpuDispatchExecutionTest, Conv2dDirectMatchesReference) {
       {2, 7, 9, 4, 16, {1, 1, 1, 1}, true, false},
       {1, 5, 7, 8, 1, {0, 1, 1, 0}, false, true},
       {2, 6, 8, 12, 16, {1, 1, 1, 1}, false, true},
+      {1, 5, 7, 8, 4, {1, 1, 1, 1}, true, false},
+      {1, 5, 7, 12, 2, {1, 1, 1, 1}, true, true},
+      {1, 5, 7, 8, 17, {1, 1, 1, 1}, true, false},
+      {1, 5, 7, 8, 32, {1, 1, 1, 1}, true, false},
+      {1, 5, 7, 8, 40, {1, 1, 1, 1}, true, false},
+      {1, 5, 7, 8, 33, {1, 1, 1, 1}, false, true},
+      {1, 5, 7, 8, 64, {1, 1, 1, 1}, true, false},
+      {1, 5, 7, 8, 64, {1, 1, 1, 1}, true, false, false, 16},
   };
   for (const auto& c : cases) {
     ASSERT_NO_FATAL_FAILURE(RunConv2dDirectCase(Ep(), c));
   }
 }
 
+TEST_F(WebGpuDispatchExecutionTest, Conv2dDirectFloat16MatchesReference) {
+  const auto& context = WebGpuContextFactory::GetContext(Ep().GetDeviceId());
+  if (!context.DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
+    GTEST_SKIP() << "Adapter does not support ShaderF16.";
+  }
+  const std::vector<Conv2dDirectCase> cases = {
+      {1, 5, 7, 8, 4, {1, 1, 1, 1}, true, false, true},
+      {2, 5, 7, 12, 2, {1, 1, 1, 1}, true, true, true},
+      {1, 5, 7, 8, 33, {1, 1, 1, 1}, true, false, true},
+      {1, 5, 7, 8, 40, {1, 1, 1, 1}, false, false, true, 16},
+  };
+  for (const auto& c : cases) {
+    ASSERT_NO_FATAL_FAILURE(RunConv2dDirectCase(Ep(), c));
+  }
+}
+
+TEST(WebGpuConv2dDirectNormalizedDispatchTest, LogicalDispatchHandlesExcessWorkgroups) {
+  WebGpuExecutionProviderTestOptions test_options{};
+  test_options.max_compute_workgroups_per_dimension = 2;
+  ConfigOptions provider_options;
+  auto provider = WebGpuProviderFactoryCreator::CreateForTesting(provider_options, test_options)->CreateProvider();
+  ASSERT_NE(provider, nullptr);
+  provider->SetLogger(&DefaultLoggingManager().DefaultLogger());
+  auto& ep = static_cast<WebGpuExecutionProvider&>(*provider);
+  // A 17x9 output gives 2x3 tiles; dispatch normalization adds two extra physical workgroups.
+  const Conv2dDirectCase c{1, 17, 9, 4, 4, {1, 1, 1, 1}, true, false};
+  ASSERT_NO_FATAL_FAILURE(RunConv2dDirectCase(ep, c));
+}
+
 TEST(WebGpuConv2dDirectSegmentedBufferTest, InputWeightAndOutputSegments) {
-  // 512-byte bindings split the 576-byte input, weight and output buffers into two segments each.
+  // 512-byte bindings split the 576-byte input, weight and output buffers into two segments each;
+  // the 16-byte bias stays in a single binding.
   WebGpuExecutionProviderTestOptions test_options{};
   test_options.max_storage_buffer_binding_size = 512;
   ConfigOptions provider_options;
@@ -430,12 +513,17 @@ TEST(WebGpuConv2dDirectSegmentedBufferTest, InputWeightAndOutputSegments) {
   provider->SetLogger(&DefaultLoggingManager().DefaultLogger());
   auto& ep = static_cast<WebGpuExecutionProvider&>(*provider);
   const auto& context = WebGpuContextFactory::GetContext(ep.GetDeviceId());
-  if (context.DeviceLimits().maxStorageBuffersPerShaderStage < 6) {
+  if (context.DeviceLimits().maxStorageBuffersPerShaderStage < 7) {
     GTEST_SKIP() << "Adapter has too few storage buffer bindings for the segmented direct conv test.";
   }
   ASSERT_LE(context.DeviceLimits().maxStorageBufferBindingSize, 512u);
-  const Conv2dDirectCase c{1, 6, 6, 4, 4, {1, 1, 1, 1}, false, false};
-  ASSERT_NO_FATAL_FAILURE(RunConv2dDirectCase(ep, c));
+  const std::vector<Conv2dDirectCase> cases = {
+      {1, 6, 6, 4, 4, {1, 1, 1, 1}, true, false},
+      {1, 6, 6, 4, 6, {1, 1, 1, 1}, true, false},
+  };
+  for (const auto& c : cases) {
+    ASSERT_NO_FATAL_FAILURE(RunConv2dDirectCase(ep, c));
+  }
 }
 
 #if !defined(DISABLE_CONTRIB_OPS)

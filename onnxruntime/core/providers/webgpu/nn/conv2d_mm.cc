@@ -247,13 +247,16 @@ Conv2dMMProgram CreateConv2dMMProgram(const Activation& activation, const std::v
 bool CanApplyConv2dDirect(bool is_channels_last, int64_t group, MLDataType data_type,
                           uint32_t kernel_height, uint32_t kernel_width,
                           const std::vector<uint32_t>& strides, const std::vector<uint32_t>& dilations,
-                          uint32_t input_channels, uint32_t output_channels) {
-  return is_channels_last && group == 1 && data_type == DataTypeImpl::GetType<float>() &&
+                          uint32_t input_channels, uint32_t output_channels,
+                          uint32_t max_output_channels) {
+  const bool supported_type = data_type == DataTypeImpl::GetType<float>() ||
+                              data_type == DataTypeImpl::GetType<MLFloat16>();
+  return is_channels_last && group == 1 && supported_type &&
          kernel_height == 3 && kernel_width == 3 &&
          strides.size() == 2 && strides[0] == 1 && strides[1] == 1 &&
          dilations.size() == 2 && dilations[0] == 1 && dilations[1] == 1 &&
          input_channels % 4 == 0 && input_channels >= 4 &&
-         output_channels >= 1 && output_channels <= 16;
+         output_channels >= 1 && output_channels <= max_output_channels;
 }
 
 bool Conv2dDirectFitsIndexRange(int64_t batch, int64_t input_height, int64_t input_width,
@@ -277,7 +280,8 @@ bool Conv2dDirectFitsIndexRange(int64_t batch, int64_t input_height, int64_t inp
     return true;
   };
   return product_fits_int32({batch, input_height, input_width, input_channels / 4}) &&
-         product_fits_int32({batch, output_height, output_width, output_channels});
+         product_fits_int32({batch, output_height, output_width, output_channels}) &&
+         product_fits_int32({9, input_channels, output_channels});
 }
 
 Status Conv2dDirectProgram::GenerateShaderCode(ShaderHelper& shader) const {
@@ -291,77 +295,206 @@ Status Conv2dDirectProgram::GenerateShaderCode(ShaderHelper& shader) const {
 
   constexpr uint32_t kTile = 8;
   constexpr uint32_t kInTile = kTile + 2;
-  constexpr uint32_t kChunks = 2;  // vec4 per pixel staged per round (8 channels)
+  constexpr uint32_t kThreads = 64;
   const uint32_t cin_vec = input_channels_ / 4;
-  const uint32_t smem_size = kInTile * kInTile * kChunks;
+  // Choose a chunk count that divides cin_vec so the loading and compute loops have no tail branches.
+  const uint32_t chunks = (cin_vec % 2 == 0) ? 2u : 1u;
+  const uint32_t out_tile = Conv2dDirectOutputTile(output_channels_, output_tile_);
+  const uint32_t out_vec_tile = out_tile / 4;
+  const uint32_t output_components = Conv2dDirectOutputComponents(output_channels_);
+  const bool vector_output = output_components == 4;
+  const uint32_t oc_tiles = (output_channels_ + out_tile - 1) / out_tile;
+  const bool has_oc_tail = output_channels_ % out_tile != 0;
+  const uint32_t cout_vec = output_channels_ / 4;
+  const uint32_t input_tile_vecs = kInTile * kInTile * chunks;
+  const uint32_t shared_weight_count = vector_output
+                                           ? 9 * chunks * 4 * out_vec_tile
+                                           : 9 * chunks * 4 * out_tile;
+  const auto to_f32 = [this](const std::string& expression) {
+    return is_float16_ ? "f32(" + expression + ")" : expression;
+  };
+  const auto to_f32_vec4 = [this](const std::string& expression) {
+    return is_float16_ ? "vec4<f32>(" + expression + ")" : expression;
+  };
 
-  shader.AdditionalImplementation()
-      << "const TILE: i32 = " << kTile << ";\n"
-      << "const IN_TILE: i32 = " << kInTile << ";\n"
-      << "const CCHUNKS: i32 = " << kChunks << ";\n"
-      << "const CINV: i32 = " << cin_vec << ";\n"
-      << "const CIN: i32 = " << input_channels_ << ";\n"
-      << "const COUT: i32 = " << output_channels_ << ";\n"
-      << "var<workgroup> conv_tile: array<vec4<f32>, " << smem_size << ">;\n";
+  std::stringstream declarations;
+  declarations << "var<workgroup> conv_tile: array<vec4<f32>, " << input_tile_vecs << ">;\n";
+  if (vector_output) {
+    declarations << "var<workgroup> conv_weights: array<vec4<f32>, " << shared_weight_count << ">;\n";
+  } else {
+    declarations << "var<workgroup> conv_weights: array<f32, " << shared_weight_count << ">;\n";
+  }
+  shader.AdditionalImplementation() << declarations.str();
 
   std::stringstream body;
-  body << "  let lx = i32(local_id.x);\n"
+  body << "  let logical_x = workgroup_idx % uniforms.logical_dispatch_x;\n"
+       << "  let logical_yz = workgroup_idx / uniforms.logical_dispatch_x;\n"
+       << "  let logical_y = logical_yz % uniforms.logical_dispatch_y;\n"
+       << "  let logical_z = logical_yz / uniforms.logical_dispatch_y;\n"
+       << "  if (logical_z >= uniforms.logical_dispatch_z) { return; }\n"
+       << "  let batch = i32(logical_z / " << oc_tiles << "u);\n"
+       << "  let oc_tile = i32(logical_z % " << oc_tiles << "u);\n"
+       << "  let gx = i32(logical_x);\n"
+       << "  let gy = i32(logical_y);\n"
+       << "  let lx = i32(local_id.x);\n"
        << "  let ly = i32(local_id.y);\n"
-       << "  let tiles_x = (uniforms.output_width + 7u) / 8u;\n"
-       << "  let tiles_y = (uniforms.output_height + 7u) / 8u;\n"
-       << "  let batch = workgroup_idx / tiles_x / tiles_y;\n"
-       << "  if (batch >= uniforms.batch) { return; }\n"
-       << "  let gx = i32(workgroup_idx % tiles_x);\n"
-       << "  let gy = i32((workgroup_idx / tiles_x) % tiles_y);\n";
-  for (uint32_t o = 0; o < output_channels_; ++o) {
-    body << "  var acc" << o << " : f32 = 0.0;\n";
+       << "  let tid = i32(local_idx);\n";
+  if (vector_output) {
+    for (uint32_t g = 0; g < out_vec_tile; ++g) {
+      body << "  var acc" << g << " = vec4<f32>(0.0);\n";
+    }
+  } else {
+    for (uint32_t o = 0; o < out_tile; ++o) {
+      body << "  var acc" << o << " : f32 = 0.0;\n";
+    }
   }
-  body << "  for (var c0 = 0; c0 < CINV; c0 = c0 + CCHUNKS) {\n"
-       << "    for (var i = i32(local_idx); i < IN_TILE * IN_TILE * CCHUNKS; i = i + 64) {\n"
-       << "      let p = i / CCHUNKS;\n"
-       << "      let cc = i % CCHUNKS;\n"
-       << "      let sy = p / IN_TILE;\n"
-       << "      let sx = p % IN_TILE;\n"
-       << "      let iy = gy * TILE + sy - i32(uniforms.pad_h);\n"
-       << "      let ix = gx * TILE + sx - i32(uniforms.pad_w);\n"
+
+  body << "  for (var c0 = 0; c0 < " << cin_vec << "; c0 = c0 + " << chunks << ") {\n"
+       << "    for (var i = tid; i < " << input_tile_vecs << "; i = i + " << kThreads << ") {\n"
+       << "      let p = i / " << chunks << ";\n"
+       << "      let cc = i % " << chunks << ";\n"
+       << "      let sy = p / " << kInTile << ";\n"
+       << "      let sx = p % " << kInTile << ";\n"
+       << "      let iy = gy * " << kTile << " + sy - i32(uniforms.pad_h);\n"
+       << "      let ix = gx * " << kTile << " + sx - i32(uniforms.pad_w);\n"
        << "      var v = vec4<f32>(0.0);\n"
-       << "      if (iy >= 0 && iy < i32(uniforms.input_height) && ix >= 0 && ix < i32(uniforms.input_width) && c0 + cc < CINV) {\n"
-       << "        let x_offset = ((u32(batch) * uniforms.input_height + u32(iy)) * uniforms.input_width + u32(ix)) * " << cin_vec << "u + u32(c0 + cc);\n"
-       << "        v = " << x.GetByOffset("x_offset") << ";\n"
+       << "      if (iy >= 0 && iy < i32(uniforms.input_height) && ix >= 0 && ix < i32(uniforms.input_width)) {\n"
+       << "        let x_offset = ((u32(batch) * uniforms.input_height + u32(iy)) * uniforms.input_width + u32(ix)) * "
+       << cin_vec << "u + u32(c0 + cc);\n"
+       << "        v = " << to_f32_vec4(x.GetByOffset("x_offset")) << ";\n"
        << "      }\n"
        << "      conv_tile[i] = v;\n"
-       << "    }\n"
-       << "    workgroupBarrier();\n"
-       << "    for (var t = 0; t < 9; t++) {\n"
-       << "      let dy = t / 3;\n"
-       << "      let dx = t - dy * 3;\n"
-       << "      let base = ((ly + dy) * IN_TILE + (lx + dx)) * CCHUNKS;\n"
-       << "      for (var cc = 0; cc < CCHUNKS; cc++) {\n"
-       << "        if (c0 + cc >= CINV) { continue; }\n"
-       << "        let v = conv_tile[base + cc];\n";
-  const std::string w_base = "(u32(t) * " + std::to_string(input_channels_) + "u + u32(c0 + cc) * 4u) * " +
-                             std::to_string(output_channels_) + "u";
-  for (uint32_t o = 0; o < output_channels_; ++o) {
-    body << "        acc" << o << " = acc" << o
-         << " + v.x * " << w.GetByOffset(w_base + " + " + std::to_string(o) + "u")
-         << " + v.y * " << w.GetByOffset(w_base + " + " + std::to_string(output_channels_ + o) + "u")
-         << " + v.z * " << w.GetByOffset(w_base + " + " + std::to_string(2 * output_channels_ + o) + "u")
-         << " + v.w * " << w.GetByOffset(w_base + " + " + std::to_string(3 * output_channels_ + o) + "u") << ";\n";
+       << "    }\n";
+  if (vector_output) {
+    body << "    for (var i = tid; i < " << shared_weight_count << "; i = i + " << kThreads << ") {\n"
+         << "      let oc = i % " << out_vec_tile << ";\n"
+         << "      let q = i / " << out_vec_tile << ";\n"
+         << "      let lane = q % 4;\n"
+         << "      let qq = q / 4;\n"
+         << "      let ch = qq % " << chunks << ";\n"
+         << "      let tap = qq / " << chunks << ";\n"
+         << "      let global_oc = oc_tile * " << out_vec_tile << " + oc;\n";
+    if (has_oc_tail) {
+      body << "      var wv = vec4<f32>(0.0);\n"
+           << "      if (global_oc < " << cout_vec << ") {\n"
+           << "        let w_offset = ((u32(tap) * " << input_channels_
+           << "u + (u32(c0 + ch) * 4u + u32(lane))) * " << cout_vec << "u + u32(global_oc));\n"
+           << "        wv = " << to_f32_vec4(w.GetByOffset("w_offset")) << ";\n"
+           << "      }\n"
+           << "      conv_weights[i] = wv;\n";
+    } else {
+      body << "      let w_offset = ((u32(tap) * " << input_channels_
+           << "u + (u32(c0 + ch) * 4u + u32(lane))) * " << cout_vec << "u + u32(global_oc));\n"
+           << "      conv_weights[i] = " << to_f32_vec4(w.GetByOffset("w_offset")) << ";\n";
+    }
+    body << "    }\n";
+  } else {
+    body << "    for (var i = tid; i < " << shared_weight_count << "; i = i + " << kThreads << ") {\n"
+         << "      let o = i % " << out_tile << ";\n"
+         << "      let q = i / " << out_tile << ";\n"
+         << "      let lane = q % 4;\n"
+         << "      let qq = q / 4;\n"
+         << "      let ch = qq % " << chunks << ";\n"
+         << "      let tap = qq / " << chunks << ";\n"
+         << "      let global_oc = oc_tile * " << out_tile << " + o;\n";
+    if (has_oc_tail) {
+      body << "      var wv = 0.0;\n"
+           << "      if (global_oc < " << output_channels_ << ") {\n"
+           << "        let w_offset = (u32(tap) * " << input_channels_
+           << "u + (u32(c0 + ch) * 4u + u32(lane))) * " << output_channels_ << "u + u32(global_oc);\n"
+           << "        wv = " << to_f32(w.GetByOffset("w_offset")) << ";\n"
+           << "      }\n"
+           << "      conv_weights[i] = wv;\n";
+    } else {
+      body << "      let w_offset = (u32(tap) * " << input_channels_
+           << "u + (u32(c0 + ch) * 4u + u32(lane))) * " << output_channels_ << "u + u32(global_oc);\n"
+           << "      conv_weights[i] = " << to_f32(w.GetByOffset("w_offset")) << ";\n";
+    }
+    body << "    }\n";
   }
-  body << "      }\n"
-       << "    }\n"
-       << "    workgroupBarrier();\n"
+  body << "    workgroupBarrier();\n";
+
+  for (uint32_t tap = 0; tap < 9; ++tap) {
+    const uint32_t ky = tap / 3;
+    const uint32_t kx = tap % 3;
+    body << "    {\n"
+         << "      let ib = ((ly + " << ky << ") * " << kInTile << " + (lx + " << kx << ")) * " << chunks << ";\n";
+    for (uint32_t ch = 0; ch < chunks; ++ch) {
+      body << "      {\n"
+           << "        let v = conv_tile[ib + " << ch << "];\n";
+      if (vector_output) {
+        for (uint32_t g = 0; g < out_vec_tile; ++g) {
+          const uint32_t base = (tap * chunks + ch) * 4 * out_vec_tile + g;
+          body << "        acc" << g << " = acc" << g << " + v.x * conv_weights[" << base << "]"
+               << " + v.y * conv_weights[" << base + out_vec_tile << "]"
+               << " + v.z * conv_weights[" << base + 2 * out_vec_tile << "]"
+               << " + v.w * conv_weights[" << base + 3 * out_vec_tile << "];\n";
+        }
+      } else {
+        for (uint32_t o = 0; o < out_tile; ++o) {
+          const uint32_t base = (tap * chunks + ch) * 4 * out_tile + o;
+          body << "        acc" << o << " = acc" << o << " + v.x * conv_weights[" << base << "]"
+               << " + v.y * conv_weights[" << base + out_tile << "]"
+               << " + v.z * conv_weights[" << base + 2 * out_tile << "]"
+               << " + v.w * conv_weights[" << base + 3 * out_tile << "];\n";
+        }
+      }
+      body << "      }\n";
+    }
+    body << "    }\n";
+  }
+  body << "    workgroupBarrier();\n"
        << "  }\n"
-       << "  let oy = gy * TILE + ly;\n"
-       << "  let ox = gx * TILE + lx;\n"
-       << "  if (oy < i32(uniforms.output_height) && ox < i32(uniforms.output_width)) {\n"
-       << "    let out_base = ((u32(batch) * uniforms.output_height + u32(oy)) * uniforms.output_width + u32(ox)) * "
-       << output_channels_ << "u;\n";
-  for (uint32_t o = 0; o < output_channels_; ++o) {
-    const std::string value = "acc" + std::to_string(o) +
-                              (has_bias_ ? " + " + bias->GetByOffset(std::to_string(o) + "u") : "");
-    body << "    " << result.SetByOffset("out_base + " + std::to_string(o) + "u", relu_ ? "max(" + value + ", 0.0)" : value)
-         << "\n";
+       << "  let oy = gy * " << kTile << " + ly;\n"
+       << "  let ox = gx * " << kTile << " + lx;\n"
+       << "  if (oy < i32(uniforms.output_height) && ox < i32(uniforms.output_width)) {\n";
+
+  if (vector_output) {
+    body << "    let out_base = ((u32(batch) * uniforms.output_height + u32(oy)) * uniforms.output_width + u32(ox)) * "
+         << cout_vec << "u + u32(oc_tile) * " << out_vec_tile << "u;\n";
+    for (uint32_t g = 0; g < out_vec_tile; ++g) {
+      const std::string indent = has_oc_tail ? "      " : "    ";
+      if (has_oc_tail) {
+        body << "    if (oc_tile * " << out_vec_tile << " + " << g << " < " << cout_vec << ") {\n";
+      }
+      body << indent << "var v" << g << " = acc" << g << ";\n";
+      if (has_bias_) {
+        const std::string bias_offset = "u32(oc_tile) * " + std::to_string(out_vec_tile) + "u + " +
+                                        std::to_string(g) + "u";
+        body << indent << "v" << g << " = v" << g << " + " << to_f32_vec4(bias->GetByOffset(bias_offset)) << ";\n";
+      }
+      if (relu_) {
+        body << indent << "v" << g << " = max(v" << g << ", vec4<f32>(0.0));\n";
+      }
+      const std::string value = is_float16_ ? "vec4<f16>(v" + std::to_string(g) + ")" : "v" + std::to_string(g);
+      body << indent << result.SetByOffset("out_base + " + std::to_string(g) + "u", value) << "\n";
+      if (has_oc_tail) {
+        body << "    }\n";
+      }
+    }
+  } else {
+    body << "    let out_base = ((u32(batch) * uniforms.output_height + u32(oy)) * uniforms.output_width + u32(ox)) * "
+         << output_channels_ << "u + u32(oc_tile) * " << out_tile << "u;\n";
+    for (uint32_t o = 0; o < out_tile; ++o) {
+      const std::string indent = has_oc_tail ? "      " : "    ";
+      if (has_oc_tail) {
+        body << "    if (oc_tile * " << out_tile << " + " << o << " < " << output_channels_ << ") {\n";
+      }
+      body << indent << "var v" << o << " = acc" << o << ";\n";
+      if (has_bias_) {
+        const std::string bias_offset = "u32(oc_tile) * " + std::to_string(out_tile) + "u + " +
+                                        std::to_string(o) + "u";
+        body << indent << "v" << o << " = v" << o << " + " << to_f32(bias->GetByOffset(bias_offset)) << ";\n";
+      }
+      if (relu_) {
+        body << indent << "v" << o << " = max(v" << o << ", 0.0);\n";
+      }
+      const std::string value = is_float16_ ? "f16(v" + std::to_string(o) + ")" : "v" + std::to_string(o);
+      body << indent << result.SetByOffset("out_base + " + std::to_string(o) + "u", value) << "\n";
+      if (has_oc_tail) {
+        body << "    }\n";
+      }
+    }
   }
   body << "  }\n";
   shader.MainFunctionBody() << body.str();

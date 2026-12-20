@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 #pragma once
+#include <string_view>
 #include <vector>
 #include <string>
 #include "core/common/inlined_containers.h"
@@ -15,42 +16,80 @@
 
 namespace onnxruntime {
 namespace webgpu {
-// Direct NHWC convolution for 3x3 kernels with few channels. Each thread computes one output
-// pixel: the input tile for the workgroup is staged in shared memory once per channel chunk and
-// reused by all nine taps, so every input pixel is read once from global memory instead of nine
-// times as in the im2col path. Output channels are accumulated in registers, which keeps the
-// kernel efficient for the small channel counts (N = 2..16) where the tiled matmul wastes most
-// of its 32-wide output tile.
+// Direct NHWC convolution for 3x3 kernels with small/medium channel counts. Each thread computes
+// one output pixel for an output-channel tile: the input tile and the weights for each input-channel
+// chunk are staged in shared memory once per workgroup and reused across pixels and all nine taps.
+// Output channels are accumulated in registers and written as vec4 when the channel count allows it.
 class Conv2dDirectProgram final : public Program<Conv2dDirectProgram> {
  public:
-  Conv2dDirectProgram(bool has_bias, bool relu, uint32_t input_channels, uint32_t output_channels)
+  Conv2dDirectProgram(bool has_bias, bool relu, bool is_float16,
+                      uint32_t input_channels, uint32_t output_channels,
+                      uint32_t output_tile = 32)
       : Program{"Conv2dDirect"},
         has_bias_(has_bias),
         relu_(relu),
+        is_float16_(is_float16),
         input_channels_(input_channels),
-        output_channels_(output_channels) {}
+        output_channels_(output_channels),
+        output_tile_(output_tile) {}
 
   Status GenerateShaderCode(ShaderHelper& sh) const override;
 
   WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES({"output_height", ProgramUniformVariableDataType::Uint32},
                                           {"output_width", ProgramUniformVariableDataType::Uint32},
-                                          {"batch", ProgramUniformVariableDataType::Uint32},
                                           {"input_height", ProgramUniformVariableDataType::Uint32},
                                           {"input_width", ProgramUniformVariableDataType::Uint32},
                                           {"pad_h", ProgramUniformVariableDataType::Uint32},
-                                          {"pad_w", ProgramUniformVariableDataType::Uint32});
+                                          {"pad_w", ProgramUniformVariableDataType::Uint32},
+                                          {"logical_dispatch_x", ProgramUniformVariableDataType::Uint32},
+                                          {"logical_dispatch_y", ProgramUniformVariableDataType::Uint32},
+                                          {"logical_dispatch_z", ProgramUniformVariableDataType::Uint32});
 
  private:
   bool has_bias_;
   bool relu_;
+  bool is_float16_;
   uint32_t input_channels_;
   uint32_t output_channels_;
+  uint32_t output_tile_;
 };
+
+inline uint32_t Conv2dDirectOutputTile(uint32_t output_channels, uint32_t output_tile_cap = 32) {
+  return output_channels < output_tile_cap ? output_channels : output_tile_cap;
+}
+
+inline uint32_t Conv2dDirectOutputComponents(uint32_t output_channels) {
+  return output_channels % 4 == 0 ? 4 : 1;
+}
+
+struct Conv2dDirectPolicy {
+  uint32_t max_output_channels;
+  uint32_t output_tile;
+};
+
+// Measured per-architecture tuning: Intel gen-12lp (UHD 770 / Iris Xe) wins with 16-channel
+// output tiles; Intel xe-lpg (Arrow Lake-S) and NVIDIA Blackwell win with 32-channel tiles.
+// Ampere/Turing and unmeasured GPUs keep the bounded <=16-channel direct path.
+inline Conv2dDirectPolicy GetConv2dDirectPolicy(std::string_view vendor, std::string_view architecture) {
+  if (vendor == std::string_view("intel")) {
+    if (architecture == std::string_view("gen-12lp")) {
+      return {64, 16};
+    }
+    if (architecture == std::string_view("xe-lpg")) {
+      return {64, 32};
+    }
+  } else if (vendor == std::string_view("nvidia") &&
+             architecture == std::string_view("blackwell")) {
+    return {64, 32};
+  }
+  return {16, 32};
+}
 
 bool CanApplyConv2dDirect(bool is_channels_last, int64_t group, MLDataType data_type,
                           uint32_t kernel_height, uint32_t kernel_width,
                           const std::vector<uint32_t>& strides, const std::vector<uint32_t>& dilations,
-                          uint32_t input_channels, uint32_t output_channels);
+                          uint32_t input_channels, uint32_t output_channels,
+                          uint32_t max_output_channels = 64);
 
 bool Conv2dDirectFitsIndexRange(int64_t batch, int64_t input_height, int64_t input_width,
                                 uint32_t input_channels, int64_t output_height, int64_t output_width,
