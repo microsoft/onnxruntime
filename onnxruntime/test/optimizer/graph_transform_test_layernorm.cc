@@ -1487,10 +1487,7 @@ TEST_F(GraphTransformationTests, LayerNormFusionZeroNormalizedDimension) {
         SCOPED_TRACE(MakeString("opset=", opset, " axis=", axis, " shape=", shape[0], ",", shape[1]));
         const bool symbolic = shape[1] == -1;
         const bool should_fuse = shape[1] != 0;
-        auto build_test_case = [&](ModelTestBuilder& builder) {
-          auto* input = symbolic ? builder.MakeInput<float>(shape)
-                                 : builder.MakeInput<float>(shape, -1.0f, 1.0f);
-          const int64_t hidden_size = symbolic ? 4 : shape[1];
+        auto add_layer_norm = [&](ModelTestBuilder& builder, NodeArg* input, int64_t hidden_size) {
           auto* scale = builder.MakeInitializer<float>({hidden_size}, std::vector<float>(hidden_size, 1.0f));
           auto* bias = builder.MakeInitializer<float>({hidden_size}, std::vector<float>(hidden_size, 0.0f));
           auto* two = builder.MakeInitializer<float>({}, {2.0f});
@@ -1522,6 +1519,11 @@ TEST_F(GraphTransformationTests, LayerNormFusionZeroNormalizedDimension) {
           builder.AddNode("Mul", {scale, normalized}, {scaled});
           builder.AddNode("Add", {scaled, bias}, {output});
         };
+        auto build_test_case = [&](ModelTestBuilder& builder) {
+          auto* input = symbolic ? builder.MakeInput<float>(shape)
+                                 : builder.MakeInput<float>(shape, -1.0f, 1.0f);
+          add_layer_norm(builder, input, symbolic ? 4 : shape[1]);
+        };
         auto check_graph = [&](const Graph& graph) {
           auto counts = CountOpsInGraph(graph);
           TEST_RETURN_IF_NOT(counts["LayerNormalization"] == (should_fuse ? 1 : 0));
@@ -1530,14 +1532,28 @@ TEST_F(GraphTransformationTests, LayerNormFusionZeroNormalizedDimension) {
         };
         const auto level = opset >= 17 ? TransformerLevel::Level1 : TransformerLevel::Level2;
         const InlinedHashSet<std::string_view> compatible_eps = {};
+        auto check_session = [&](InferenceSessionWrapper& session) {
+          ASSERT_STATUS_OK(check_graph(session.GetGraph()));
+        };
         if (symbolic) {
           ASSERT_STATUS_OK(TestGraphTransformer(build_test_case, opset, *logger_,
                                                 std::make_unique<LayerNormFusion>(compatible_eps, level),
                                                 level, 1, nullptr, check_graph));
-        } else {
-          auto check_session = [&](InferenceSessionWrapper& session) {
-            ASSERT_STATUS_OK(check_graph(session.GetGraph()));
+#ifndef ENABLE_TRAINING_CORE
+          // Inference fusion only needs Y. Compare against the unfused graph when
+          // the symbolic dimension resolves to zero and Scale and B broadcast.
+          auto build_empty_feed = [&](ModelTestBuilder& builder) {
+            auto* input = builder.MakeInput<float>({2, 0}, std::vector<float>{});
+            TensorShapeProto input_shape;
+            input_shape.add_dim()->set_dim_value(2);
+            input_shape.add_dim()->set_dim_param("hidden");
+            input->SetShape(input_shape);
+            add_layer_norm(builder, input, 1);
           };
+          TransformerTester(build_empty_feed, check_session, TransformerLevel::Default, level, opset,
+                            1e-5, 1e-5, std::make_unique<LayerNormFusion>(compatible_eps, level));
+#endif
+        } else {
           TransformerTester(build_test_case, check_session, TransformerLevel::Default, level, opset,
                             1e-5, 1e-5, std::make_unique<LayerNormFusion>(compatible_eps, level));
         }
