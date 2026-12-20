@@ -444,7 +444,9 @@ class TestFloat16Conversion(unittest.TestCase):
 class TestFloat16ControlFlowConversion(unittest.TestCase):
     """Casts for blocked nodes in Loop/If bodies must be placed in the graph that owns the node."""
 
-    def _assert_converted_model_matches(self, model, cond=None, scales=None, use_onnx_model=False):
+    def _assert_converted_model_matches(
+        self, model, cond=None, scales=None, use_onnx_model=False, disable_shape_infer=False
+    ):
         feeds = {"x": np.random.default_rng(0).standard_normal((2, 6)).astype(np.float32)}
         if cond is not None:
             feeds["cond"] = np.array(cond)
@@ -458,9 +460,14 @@ class TestFloat16ControlFlowConversion(unittest.TestCase):
                     onnx_model.convert_float_to_float16(keep_io_types=keep_io_types)
                     converted = onnx_model.model
                 else:
-                    converted = convert_float_to_float16(copy.deepcopy(model), keep_io_types=keep_io_types)
+                    converted = convert_float_to_float16(
+                        copy.deepcopy(model), keep_io_types=keep_io_types, disable_shape_infer=disable_shape_infer
+                    )
                     onnx.checker.check_model(_sort_main_graph_casts(converted))
-                    self.assertEqual(_value_info_names_not_defined_in_own_graph(converted.graph), [])
+                    self.assertEqual(
+                        _value_info_names_not_defined_in_own_graph(converted.graph),
+                        _value_info_names_not_defined_in_own_graph(model.graph),
+                    )
                 converted_feeds = dict(feeds)
                 if not keep_io_types:
                     for name in ("x", "scales"):
@@ -662,6 +669,36 @@ class TestFloat16ControlFlowConversion(unittest.TestCase):
             cond_input=True,
         )
         self._assert_converted_model_matches(model, cond=True)
+
+    def test_convert_float_to_float16_casts_main_graph_scales_annotated_only_in_branch(self):
+        model = self._make_branch_resize_model([helper.make_node("Abs", ["scales"], ["s"])])
+        then_branch = next(
+            attribute.g for attribute in model.graph.node[-1].attribute if attribute.name == "then_branch"
+        )
+        then_branch.value_info.append(helper.make_tensor_value_info("s", TensorProto.FLOAT, [2]))
+        self._assert_converted_model_matches(model, cond=True, scales=[1, 2], disable_shape_infer=True)
+
+    def test_convert_float_to_float16_finds_value_info_written_in_another_graph_than_the_blocked_node(self):
+        # Only the else branch annotates the main graph values; a blocked Max reads or writes them in another graph.
+        cases = {
+            "main": ([helper.make_node("Max", ["s", "x"], ["m"])], [helper.make_node("Add", ["m", "x"], ["out"])]),
+            "then": ([], [helper.make_node("Max", ["s", "x"], ["out"])]),
+        }
+        for reader, (main_nodes, then_nodes) in cases.items():
+            with self.subTest(reader=reader):
+                else_branch = _make_branch("else", [helper.make_node("Neg", ["s"], ["out"])], "out")
+                else_branch.value_info.extend(
+                    helper.make_tensor_value_info(name, TensorProto.FLOAT, [2, 6])
+                    for name in ["s", *(node.output[0] for node in main_nodes)]
+                )
+                if_node = helper.make_node(
+                    "If", ["cond"], ["y"], then_branch=_make_branch("then", then_nodes, "out"), else_branch=else_branch
+                )
+                model = _make_control_flow_model(
+                    [helper.make_node("Abs", ["x"], ["s"]), *main_nodes, if_node], cond_input=True
+                )
+                for cond in (True, False):
+                    self._assert_converted_model_matches(model, cond=cond, disable_shape_infer=True)
 
 
 class TestFloat16ModelPathConversion(unittest.TestCase):
