@@ -21,9 +21,9 @@ namespace onnxruntime {
 namespace test {
 namespace {
 
-// N=32 excludes subgroup-matrix dispatch. At M=4, K >= 2048 selects the
+// N=32 excludes subgroup-matrix dispatch. At M=9, K >= 2048 selects the
 // K-parallel DP4A path and smaller K selects the tiled DP4A path.
-constexpr int64_t M = 4, N = 32, block_size = 32;
+constexpr int64_t M = 9, N = 32, block_size = 32;
 
 void RunFloat16DP4ATest(int64_t bits, int64_t K, const InlinedVector<MLFloat16>& a,
                         const InlinedVector<uint8_t>& packed_weights, const InlinedVector<MLFloat16>& scales,

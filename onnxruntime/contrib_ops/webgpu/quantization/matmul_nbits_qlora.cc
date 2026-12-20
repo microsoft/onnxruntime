@@ -290,9 +290,8 @@ class MatMulNBitsQLoRA final : public WebGpuKernel {
     const auto batch_count = narrow<uint32_t>(helper.OutputOffsets().size());
     const auto n_u32 = narrow<uint32_t>(n);
     const auto k_u32 = narrow<uint32_t>(k);
-    // Fuse the up projection only above the small-M threshold. Smaller M uses
-    // ApplyQLoRAOutput after computing the base projection and T.
-    const bool fuse_up = m > kMinMForTileOptimization;
+    // Count the flattened rows so small batches also use the small-M reductions.
+    const bool fuse_up = m > kSmallMMaxM;
     // The joint down shader must preserve the base projection's DP4A selection.
     const bool base_dp4a = CanApplyDP4AMatrixMatMulNBits(context, accuracy_level, 32, n_u32, k_u32, 4, GetMaxComponents(k_u32), m, false, y);
     std::optional<SubgroupMatrixConfig> base_subgroup_matrix_config;
@@ -314,7 +313,7 @@ class MatMulNBitsQLoRA final : public WebGpuKernel {
         }
       }
     }
-    const bool joint_down_shape = rank_a != 0 && m > 0 && m <= kMinMForTileOptimization &&
+    const bool joint_down_shape = rank_a != 0 && m > 0 && !fuse_up &&
                                   k >= 2048 && k <= 8192;
     const bool joint_dp4a_down = joint_down_shape && base_dp4a && (m > 1 || x->IsDataType<float>());
     if (joint_dp4a_down) {

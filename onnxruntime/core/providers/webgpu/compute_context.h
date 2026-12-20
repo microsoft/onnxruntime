@@ -123,8 +123,8 @@ class ComputeContextBase {
   //
   // Get whether MatMulNBits dot products accumulate in f32 rather than in the output element type.
   //
-  inline bool EnableMatmulFp32Accumulation(bool default_value = false) const {
-    return ep_.EnableMatmulFp32Accumulation(default_value);
+  inline bool EnableMatmulFp32Accumulation() const {
+    return ep_.EnableMatmulFp32Accumulation();
   }
 
   inline std::optional<MatMulAlgorithm> ForcedMatMulAlgorithm() const {

@@ -119,6 +119,28 @@ Status MatMulNBitsProgram::GenerateShaderCode(ShaderHelper& shader) const {
       WGSL_TEMPLATE_VARIABLE(scales_b, scales_b));
 }
 
+Status MatMulNBitsSmallMProgram::GenerateShaderCode(ShaderHelper& shader) const {
+  const auto& a = shader.AddInput("input_a", ShaderUsage::UseValueTypeAlias);
+  const auto& b = shader.AddInput("input_b");
+  const auto& scales_b = shader.AddInput("scales_b");
+  if (has_zero_points_) {
+    shader.AddInput("zero_points", ShaderUsage::UseUniform);
+  }
+  if (has_bias_) {
+    shader.AddInput("bias", ShaderUsage::UseUniform);
+  }
+  const auto& output = shader.AddOutput("output", ShaderUsage::UseElementTypeAlias);
+  ORT_RETURN_IF_NOT(WorkgroupSizeX() % lane_cols_ == 0, "workgroup size must be a multiple of lane_cols");
+  return WGSL_TEMPLATE_APPLY(
+      shader, "quantization/matmul_nbits_small_m.wgsl.template", WGSL_TEMPLATE_PARAMETER(acc_f32, acc_f32_),
+      WGSL_TEMPLATE_PARAMETER(cols_per_lane, cols_per_lane_), WGSL_TEMPLATE_PARAMETER(fast_dequant, fast_dequant_),
+      WGSL_TEMPLATE_PARAMETER(has_bias, has_bias_), WGSL_TEMPLATE_PARAMETER(has_weight_idx, has_weight_idx_),
+      WGSL_TEMPLATE_PARAMETER(has_zero_points, has_zero_points_), WGSL_TEMPLATE_PARAMETER(lane_cols, lane_cols_),
+      WGSL_TEMPLATE_PARAMETER(n_bits, 4), WGSL_TEMPLATE_PARAMETER(output_type_i32, false),
+      WGSL_TEMPLATE_PARAMETER(tile_m, tile_m_), WGSL_TEMPLATE_VARIABLE(a, a), WGSL_TEMPLATE_VARIABLE(b, b),
+      WGSL_TEMPLATE_VARIABLE(output, output), WGSL_TEMPLATE_VARIABLE(scales_b, scales_b));
+}
+
 bool CanApplyWideTileMatMulNBits(uint32_t M,
                                  uint32_t K,
                                  uint32_t block_size,
@@ -145,6 +167,62 @@ bool CanApplyWideTileMatMulNBits(uint32_t M,
 
 namespace {
 
+// Shape of the small M program. Up to M = 4 a lane computes one column and 256 lanes split K 32 ways for 8
+// columns. From M = 5 the multiply adds dominate so a lane computes two columns that share every load of A with
+// 128 lanes in 8 groups of 2 columns and K split 16 ways. Two columns need more registers with FP32 accumulation so
+// Apple then keeps one column and so do FP16 inputs on every GPU but NVIDIA. Measured on an M5 Max and an RTX 5080
+// and an Arc B580.
+struct SmallMConfig {
+  uint32_t workgroup_size;
+  uint32_t lane_cols;
+  uint32_t cols_per_lane;
+};
+
+SmallMConfig GetSmallMConfig(uint32_t M, bool one_column) {
+  return M <= 4 || one_column ? SmallMConfig{256, 8, 1} : SmallMConfig{128, 8, 2};
+}
+
+bool CanApplySmallMMatMulNBits(uint32_t M, uint32_t dispatch_M, uint32_t K, uint32_t block_size, int64_t nbits,
+                               bool has_weight_idx_indirect, bool has_qlora, bool single_scale_weights) {
+  return M >= 2 && M <= kSmallMMaxM && M == dispatch_M && nbits == 4 && block_size == 32 && K % 32 == 0 &&
+         !has_weight_idx_indirect && !has_qlora && !single_scale_weights;
+}
+
+Status ApplySmallMMatMulNBits(const Tensor* a, const Tensor* b, const Tensor* scales, const Tensor* zero_points,
+                              const Tensor* bias, uint32_t batch_count, uint32_t M, uint32_t N, uint32_t K,
+                              uint32_t zero_blocks_per_col, onnxruntime::webgpu::ComputeContext& context, Tensor* y,
+                              uint32_t weight_index, bool acc_f32) {
+  const bool has_zero_points = zero_points != nullptr;
+  const bool has_bias = bias != nullptr;
+  const bool has_weight_idx = weight_index > 0;
+  const bool fast_dequant = a->DataType() == DataTypeImpl::GetType<MLFloat16>();
+  const auto vendor = std::string_view{context.AdapterInfo().vendor};
+  const bool one_column = acc_f32 && (vendor == "apple" || (fast_dequant && vendor != "nvidia"));
+  const SmallMConfig c = GetSmallMConfig(M, one_column);
+  const uint32_t n_blocks = K / 32;
+  const uint32_t num_N_tile = CeilDiv(N, c.lane_cols * c.cols_per_lane);
+
+  MatMulNBitsSmallMProgram program{M, c.lane_cols, c.cols_per_lane, fast_dequant,
+                                   has_zero_points, has_bias, has_weight_idx, acc_f32};
+  program.SetWorkgroupSize(c.workgroup_size);
+  program.SetDispatchGroupSize(num_N_tile * batch_count);
+  program.AddInputs({{a, ProgramTensorMetadataDependency::Type, 4},
+                     {b, ProgramTensorMetadataDependency::Type, 16},
+                     {scales, ProgramTensorMetadataDependency::Type}});
+  if (has_zero_points) {
+    program.AddInput({zero_points, ProgramTensorMetadataDependency::None, {(zero_points->Shape().Size() + 3) / 4}, 4});
+  }
+  if (has_bias) {
+    program.AddInput({bias, ProgramTensorMetadataDependency::None});
+  }
+  program.AddOutput({y, ProgramTensorMetadataDependency::Type});
+  program.AddUniformVariables(
+      {{M}, {N}, {K / 4}, {n_blocks}, {zero_blocks_per_col}, {num_N_tile}, {batch_count}, {weight_index}});
+  program.CacheHint(M, c.lane_cols, c.cols_per_lane, fast_dequant, has_zero_points, has_bias,
+                    has_weight_idx, acc_f32);
+  return context.RunProgram(program);
+}
+
 Status ApplyWideTileMatMulNBits(const Tensor* a, const Tensor* b, const Tensor* scales,
                                 const Tensor* zero_points, const Tensor* bias,
                                 uint32_t batch_count, uint32_t dispatch_M, uint32_t N, uint32_t K,
@@ -157,9 +235,7 @@ Status ApplyWideTileMatMulNBits(const Tensor* a, const Tensor* b, const Tensor* 
   const bool has_weight_idx_indirect = weight_index_indirect != nullptr;
   const bool has_weight_idx = weight_index > 0 || has_weight_idx_indirect;
   const bool has_qlora_up = lora_t != nullptr;
-  // Long FP16 dot products in the fused Metal kernel can accumulate significant rounding error.
-  const bool default_acc_f32 = has_qlora_up && context.AdapterInfo().backendType == wgpu::BackendType::Metal;
-  const bool acc_f32 = context.EnableMatmulFp32Accumulation(default_acc_f32);
+  const bool acc_f32 = context.EnableMatmulFp32Accumulation();
   const uint32_t block_size_per_col = block_size == K * N ? K : block_size;
   const uint32_t n_blocks_per_col = CeilDiv(K, block_size_per_col);
   const uint32_t blob_size = (block_size_per_col / 8) * nbits;
@@ -372,19 +448,45 @@ Status ApplyMatMulNBits(const Tensor* a, const Tensor* b, const Tensor* scales, 
 
   // apple|intel - Experimental dawn support for subgroup matrix matmul.
   std::optional<SubgroupMatrixConfig> subgroup_matrix_config;
-  if (!has_qlora_down &&
+  const bool use_subgroup_matrix =
+      !has_qlora_down &&
       CanApplySubgroupMatrixMatMulNBits(context, block_size, batch_count, N, K,
                                         static_cast<uint32_t>(nbits),
                                         y->DataType() == DataTypeImpl::GetType<MLFloat16>(),
-                                        subgroup_matrix_config, M, has_weight_idx_indirect)) {
+                                        subgroup_matrix_config, M, has_weight_idx_indirect);
+
+  // Stacked QMoE expert weights hold the scales of several matrices.
+  const bool single_weight_matrix =
+      !has_weight_idx && scales->Shape().Size() == static_cast<int64_t>(N) * n_blocks_per_col;
+
+  // Two to eight rows take one pass over the weights for all rows in place of the subgroup matrix or DP4A or generic
+  // programs. It was faster than DP4A on the NVIDIA and Intel GPUs measured and keeps A in floating point. It sums
+  // in f32 where it replaces DP4A or an f32 subgroup matrix program so that it is not less accurate than them. FP32
+  // inputs with two or three rows stay on DP4A on NVIDIA since two rows were slower than DP4A with D3D12.
+  const bool replaces_dp4a =
+      !use_subgroup_matrix &&
+      CanApplyDP4AMatrixMatMulNBits(context, accuracy_level, block_size, N, K, static_cast<uint32_t>(nbits),
+                                    components_a, M, has_weight_idx_indirect, y, single_weight_matrix);
+  const bool is_fp32 = y->IsDataType<float>();
+  const bool keep_dp4a = replaces_dp4a && is_fp32 && M < kMinMForTileOptimization &&
+                         context.AdapterInfo().vendor == std::string_view{"nvidia"};
+  if (!keep_dp4a &&
+      CanApplySmallMMatMulNBits(M, dispatch_M, K, block_size, nbits, has_weight_idx_indirect,
+                                has_qlora_down || has_qlora_up, single_scale_weights)) {
+    const bool acc_f32 =
+        is_fp32 || context.EnableMatmulFp32Accumulation() || replaces_dp4a ||
+        (use_subgroup_matrix &&
+         subgroup_matrix_config->resultComponentType == wgpu::SubgroupMatrixComponentType::F32);
+    return ApplySmallMMatMulNBits(a, b, scales, zero_points, bias, batch_count, M, N, K, zero_blocks_per_col, context,
+                                  y, weight_index, acc_f32);
+  }
+
+  if (use_subgroup_matrix) {
     return ApplySubgroupMatrixMatMulNBits(a, b, scales, zero_points, bias, M, N, K, static_cast<uint32_t>(nbits),
                                           zero_blocks_per_col, *subgroup_matrix_config, context, y, weight_index,
                                           weight_index_indirect, nullptr, lora_t, lora_b, lora_b_scales);
   }
 
-  // Stacked QMoE expert weights hold the scales of several matrices.
-  const bool single_weight_matrix =
-      !has_weight_idx && scales->Shape().Size() == static_cast<int64_t>(N) * n_blocks_per_col;
   // On FP32 only GPUs and Qualcomm GPUs, integer math is faster than FP32 therefore always use DP4A independent of
   // length of M. DP4A Q2 path now supports custom zero points via a 1024-entry LUT (4 zero-point sections × 256 byte
   // values).

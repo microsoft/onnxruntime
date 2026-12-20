@@ -67,8 +67,9 @@ struct WebGpuExecutionProviderConfig {
   size_t session_buffer_pool_generations{1};
   uint32_t kv_cache_quantization_bits{0};  // KV cache quantization bits (0 = off, 4 = 4-bit)
   // Accumulate MatMul, Gemm and MatMulNBits dot products in f32 rather than in the output element type.
-  // When the provider option is absent, the kernel chooses its default.
-  std::optional<bool> enable_matmul_fp32_accumulation;
+  // This is the single line that decides the shipped default for the
+  // "enableMatmulFp32Accumulation" provider option.
+  bool enable_matmul_fp32_accumulation{false};
   webgpu::WebGpuFeatureRequests feature_requests{};
   std::optional<webgpu::MatMulAlgorithm> forced_matmul_algorithm;
   std::vector<std::string> force_cpu_node_names{};
@@ -136,9 +137,7 @@ class WebGpuExecutionProvider : public IExecutionProvider {
   uint32_t MultiRotaryCacheConcatOffset() const { return multi_rotary_cache_concat_offset_; }
   uint32_t KvCacheQuantizationBits() const { return kv_cache_quantization_bits_; }
   bool KvCacheQuantizationEnabled() const { return kv_cache_quantization_bits_ != 0; }
-  bool EnableMatmulFp32Accumulation(bool default_value = false) const {
-    return enable_matmul_fp32_accumulation_.value_or(default_value);
-  }
+  bool EnableMatmulFp32Accumulation() const { return enable_matmul_fp32_accumulation_; }
   bool DeviceHasFeature(wgpu::FeatureName feature) const;
   std::optional<webgpu::MatMulAlgorithm> ForcedMatMulAlgorithm() const { return forced_matmul_algorithm_; }
 
@@ -162,7 +161,7 @@ class WebGpuExecutionProvider : public IExecutionProvider {
   bool enable_int64_ = false;
   uint32_t multi_rotary_cache_concat_offset_ = 0;
   uint32_t kv_cache_quantization_bits_ = 0;
-  std::optional<bool> enable_matmul_fp32_accumulation_;
+  bool enable_matmul_fp32_accumulation_ = false;
   const webgpu::WebGpuFeatureRequests feature_requests_;
   std::optional<webgpu::MatMulAlgorithm> forced_matmul_algorithm_;
 #if defined(_WIN32) && defined(ENABLE_D3D12_FILE_LOADING)
