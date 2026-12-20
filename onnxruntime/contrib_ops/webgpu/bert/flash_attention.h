@@ -646,6 +646,11 @@ bool GroupQueryAttentionDecodeFitsBindingBudget(uint64_t q_bytes, uint64_t key_b
                                                 bool direct, bool device_length, bool has_bias, bool has_sink,
                                                 uint64_t max_binding_size, uint32_t max_storage_buffers);
 
+Status PrepareFlashAttentionIndirectDispatch(onnxruntime::webgpu::ComputeContext& context,
+                                             const Tensor& total_sequence_length, Tensor& indirect_buffer,
+                                             uint32_t capacity, uint32_t num_heads, uint32_t batch_size,
+                                             uint32_t num_q_tiles);
+
 bool CanApplyGroupQueryAttentionDecode(const WebgpuAttentionParameters& p,
                                        const onnxruntime::webgpu::ComputeContext& context,
                                        bool use_paged_kv_cache, uint32_t capacity, const Tensor* q,
@@ -658,7 +663,7 @@ Status ApplyGroupQueryAttentionDecode(onnxruntime::webgpu::ComputeContext& conte
                                       const WebgpuAttentionParameters& p,
                                       const Tensor* q, const Tensor* key, const Tensor* value, const Tensor* bias,
                                       const Tensor* seqlens, const Tensor* sink, const Tensor* total,
-                                      const Tensor* indirect_buffer, Tensor* output, int local_window_size);
+                                      Tensor* indirect_buffer, Tensor* output, int local_window_size);
 
 // seqlens_q (optional): int32[batch_size] of per-batch new-Q lengths. Enables
 // LEFT-aligned variable-q_len callers (e.g. PagedAttention). Uniform-q_len

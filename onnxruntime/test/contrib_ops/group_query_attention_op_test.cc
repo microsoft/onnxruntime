@@ -6330,6 +6330,7 @@ struct WebGpuEpForGqaOptions {
   bool enable_graph_capture = false;
   uint32_t kv_cache_quant_bits = 0;
   uint32_t multi_rotary_cache_concat_offset = 0;
+  uint32_t max_storage_buffers = 0;
 };
 
 static std::unique_ptr<IExecutionProvider> CreateWebGpuEpForGqa(const WebGpuEpForGqaOptions& options);
@@ -6556,7 +6557,7 @@ TEST(GroupQueryAttentionTest, NegativeSeqlensKBelowMinusOne_PackedRotary_WebGPU)
 }
 
 static std::unique_ptr<IExecutionProvider> CreateWebGpuEpForGqa(const WebGpuEpForGqaOptions& options) {
-  const auto& [enable_graph_capture, kv_cache_quant_bits, multi_rotary_cache_concat_offset] = options;
+  const auto& [enable_graph_capture, kv_cache_quant_bits, multi_rotary_cache_concat_offset, max_storage_buffers] = options;
   ORT_ENFORCE(kv_cache_quant_bits == 0 || kv_cache_quant_bits == 4 || kv_cache_quant_bits == 8,
               "KV cache quantization bit width must be 0, 4, or 8, got ", kv_cache_quant_bits);
   ConfigOptions config_options{};
@@ -6578,11 +6579,16 @@ static std::unique_ptr<IExecutionProvider> CreateWebGpuEpForGqa(const WebGpuEpFo
         webgpu::options::kMultiRotaryCacheConcatOffset,
         std::to_string(multi_rotary_cache_concat_offset).c_str()));
   }
+  if (max_storage_buffers > 0) {
+    ORT_THROW_IF_ERROR(config_options.AddConfigEntry(
+        webgpu::options::kMaxStorageBuffersPerShaderStage, std::to_string(max_storage_buffers).c_str()));
+  }
   return WebGpuExecutionProviderWithOptions(config_options);
 }
 
-static void RunDenseMatrixDecodeGraphCaptureReplayTest(bool shared_kv) {
-  constexpr int heads = 8, kv_heads = 2, head_size = 128, capacity = 384, window = 64;
+static void RunDenseMatrixDecodeGraphCaptureReplayTest(bool shared_kv, int head_size = 128,
+                                                       uint32_t max_storage_buffers = 0) {
+  constexpr int heads = 8, kv_heads = 2, capacity = 384, window = 64;
   const TensorShape query_shape{1, 1, heads * head_size};
   const TensorShape kv_shape{1, shared_kv ? 0 : 1, kv_heads * head_size};
   const TensorShape cache_shape{1, kv_heads, capacity, head_size};
@@ -6640,19 +6646,22 @@ static void RunDenseMatrixDecodeGraphCaptureReplayTest(bool shared_kv) {
 
   std::array<InlinedVector<MLFloat16>, lengths.size()> eager_outputs;
   for (bool capture : {false, true}) {
-    auto provider = CreateWebGpuEpForGqa({.enable_graph_capture = capture});
+    auto provider = CreateWebGpuEpForGqa({.enable_graph_capture = capture, .max_storage_buffers = max_storage_buffers});
     if (!provider) {
       GTEST_SKIP() << "WebGPU EP not available";
     }
     bool expect_matrix = false;
 #if !defined(ORT_USE_EP_API_ADAPTERS)
     const auto& context = GetWebGpuTestContext(*provider);
+    if (max_storage_buffers > 0) {
+      ASSERT_EQ(context.DeviceLimits().maxStorageBuffersPerShaderStage, max_storage_buffers);
+    }
     if (!context.DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
       GTEST_SKIP() << "WebGPU adapter does not support FP16";
     }
-    expect_matrix = SupportsMixedPrecisionDecodeMatrix(context, heads / kv_heads);
+    expect_matrix = head_size == 128 && SupportsMixedPrecisionDecodeMatrix(context, heads / kv_heads, capture);
 #endif
-    const FlashAttentionProgramTrace trace{*provider, capture && expect_matrix};
+    const FlashAttentionProgramTrace trace{*provider, capture};
     SessionOptions options;
     ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
     if (const auto* profile = trace.Options()) {
@@ -6724,7 +6733,7 @@ static void RunDenseMatrixDecodeGraphCaptureReplayTest(bool shared_kv) {
     const auto to_float = [](MLFloat16 element) { return element.ToFloat(); };
     for (size_t step = 0; step < lengths.size(); ++step) {
       total = lengths[step];
-      SCOPED_TRACE(total);
+      SCOPED_TRACE(testing::Message() << "capture=" << capture << ", total=" << total);
       const int32_t last = total - 1;
       for (int h = 0; h < heads; ++h) {
         for (int d = 0; d < head_size; ++d) {
@@ -6786,9 +6795,16 @@ static void RunDenseMatrixDecodeGraphCaptureReplayTest(bool shared_kv) {
     }
     if (trace.Options()) {
       static_cast<void>(session.EndProfiling());
-      trace.Check({"PrepareDenseDecodeMatrixDispatch", "FlashAttentionDenseDecodeMatrixReduce"}, "FlashAttentionDecodeQKV");
-      if (shared_kv) {
+      if (expect_matrix) {
+        trace.Check({"PrepareDenseDecodeMatrixDispatch", "FlashAttentionDenseDecodeMatrixReduce"}, "GroupQueryAttentionDecode");
+        if (shared_kv) {
+          trace.Check({}, "PrepareIndirectDispatch");
+        }
+      } else if (shared_kv && max_storage_buffers == 6) {
+        trace.Check({"GroupQueryAttentionDecodeMerge"}, "FlashAttentionDenseDecodeMatrix");
         trace.Check({}, "PrepareIndirectDispatch");
+      } else if (shared_kv && head_size == 96) {
+        trace.Check({"PrepareIndirectDispatch", "GroupQueryAttentionDecodeMerge"}, "FlashAttentionDenseDecodeMatrix");
       }
     }
   }
@@ -6800,6 +6816,14 @@ TEST(GroupQueryAttentionTest, WebGpu_DenseMatrixDecode_GraphCaptureReplay) {
 
 TEST(GroupQueryAttentionTest, WebGpu_DenseMatrixDecode_SharedKvGraphCaptureReplay) {
   RunDenseMatrixDecodeGraphCaptureReplayTest(true);
+}
+
+TEST(GroupQueryAttentionTest, WebGpu_DenseMatrixDecode_SharedKvFallbackGraphCaptureReplay) {
+  RunDenseMatrixDecodeGraphCaptureReplayTest(true, /*head_size=*/96);
+}
+
+TEST(GroupQueryAttentionTest, WebGpu_DenseMatrixDecode_SharedKvGraphCaptureSixBindings) {
+  RunDenseMatrixDecodeGraphCaptureReplayTest(true, /*head_size=*/128, /*max_storage_buffers=*/6);
 }
 
 static std::unique_ptr<IExecutionProvider> WebGpuEPWithKVCacheQuantization(

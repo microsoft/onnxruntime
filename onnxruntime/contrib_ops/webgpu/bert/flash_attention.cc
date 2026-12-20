@@ -429,6 +429,19 @@ Status PrepareIndirectDispatchProgram::GenerateShaderCode(ShaderHelper& shader) 
   return Status::OK();
 }
 
+Status PrepareFlashAttentionIndirectDispatch(onnxruntime::webgpu::ComputeContext& context,
+                                             const Tensor& total_sequence_length, Tensor& indirect_buffer,
+                                             uint32_t capacity, uint32_t num_heads, uint32_t batch_size,
+                                             uint32_t num_q_tiles) {
+  PrepareIndirectDispatchProgram program;
+  program.AddInput({&total_sequence_length, ProgramTensorMetadataDependency::None})
+      .AddOutput({&indirect_buffer, ProgramTensorMetadataDependency::None})
+      .SetDispatchGroupSize(1)
+      .SetWorkgroupSize(1)
+      .AddUniformVariables({{kAttentionDecodeTile}, {num_heads}, {num_q_tiles}, {batch_size}, {capacity}});
+  return context.RunProgram(program);
+}
+
 Status CopyKVCache(onnxruntime::webgpu::ComputeContext& context, const WebgpuAttentionParameters& parameters,
                    const Tensor* K, const Tensor* past_key, Tensor* present_key,
                    const Tensor* V, const Tensor* past_value, Tensor* present_value,
@@ -1733,8 +1746,8 @@ bool CanApplyDenseDecodeMatrix(const Tensor* Q, const Tensor* present_key, const
   const uint32_t allocation_length = indirect ? cache_capacity : parameters.total_sequence_length_;
   const uint64_t split_bytes = Q->SizeInBytes() * static_cast<uint64_t>(
                                                       DenseDecodeMatrixNumSplits(allocation_length, indirect ? local_window_size : -1));
-  // Q/K/V, seqlens_k or split_range, and the two split outputs.
-  return limits.maxStorageBuffersPerShaderStage >= 6u &&
+  // Q/K/V, seqlens_k or split_range, and two split outputs. ProgramManager also binds indirect dispatch.
+  return limits.maxStorageBuffersPerShaderStage >= (indirect ? 7u : 6u) &&
          split_bytes <= std::min(limits.maxBufferSize, limits.maxStorageBufferBindingSize);
 }
 
@@ -2018,17 +2031,9 @@ Status ApplySplitReduce(const Tensor* Q, Tensor* present_key, Tensor* present_va
     // Shared KV skips CopyKVCache, so the legacy decode path needs its own dispatch preparation.
     const uint32_t cache_capacity = use_paged_kv_cache ? block_size * max_num_blocks_per_seq : present_sequence_length;
     const uint32_t num_q_tiles = (static_cast<uint32_t>(parameters.sequence_length_) + m_tile - 1u) / m_tile;
-    PrepareIndirectDispatchProgram program;
-    program.AddInput({total_seqlen, ProgramTensorMetadataDependency::None})
-        .AddOutput({indirect_buffer_ptr, ProgramTensorMetadataDependency::None})
-        .SetDispatchGroupSize(1)
-        .SetWorkgroupSize(1)
-        .AddUniformVariables({{tile_size},
-                              {static_cast<uint32_t>(parameters.num_heads_)},
-                              {num_q_tiles},
-                              {static_cast<uint32_t>(parameters.batch_size_)},
-                              {cache_capacity}});
-    ORT_RETURN_IF_ERROR(context.RunProgram(program));
+    ORT_RETURN_IF_ERROR(PrepareFlashAttentionIndirectDispatch(
+        context, *total_seqlen, *indirect_buffer_ptr, cache_capacity, static_cast<uint32_t>(parameters.num_heads_),
+        static_cast<uint32_t>(parameters.batch_size_), num_q_tiles));
   }
   // Split-reduce path (fused QKV + VxReduce). Handles quantized and unquantized caches.
   const uint32_t num_total_seq_length_tile = (parameters.total_sequence_length_ + tile_size - 1) / tile_size;

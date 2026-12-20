@@ -195,10 +195,12 @@ bool CanApplyGroupQueryAttentionDecode(const WebgpuAttentionParameters& p,
   const auto& adapter_info = context.AdapterInfo();
   const bool is_nvidia_d3d12 = adapter_info.vendor == std::string_view{"nvidia"} &&
                                adapter_info.backendType == wgpu::BackendType::D3D12;
-  if (is_nvidia_d3d12 && !direct && bits != 4u && p.head_size_ == 128 && max_length < 8192u) {
+  const auto& limits = context.DeviceLimits();
+  // Captured legacy decode needs eight storage bindings before bias or variable-query inputs.
+  if (is_nvidia_d3d12 && !direct && bits != 4u && p.head_size_ == 128 && max_length < 8192u &&
+      (!device_length || limits.maxStorageBuffersPerShaderStage >= 8u)) {
     return false;
   }
-  const auto& limits = context.DeviceLimits();
   if (!GroupQueryAttentionDecodeFitsBufferLimit(
           static_cast<uint64_t>(p.batch_size_), static_cast<uint64_t>(p.num_heads_),
           static_cast<uint64_t>(p.head_size_), capacity, static_cast<uint64_t>(p.total_sequence_length_),
@@ -219,14 +221,13 @@ bool CanApplyGroupQueryAttentionDecode(const WebgpuAttentionParameters& p,
 Status ApplyGroupQueryAttentionDecode(onnxruntime::webgpu::ComputeContext& context, const WebgpuAttentionParameters& p,
                                       const Tensor* q, const Tensor* key, const Tensor* value, const Tensor* bias,
                                       const Tensor* seqlens, const Tensor* sink, const Tensor* total,
-                                      const Tensor* indirect_buffer, Tensor* output, int local_window_size) {
+                                      Tensor* indirect_buffer, Tensor* output, int local_window_size) {
   const uint32_t capacity = narrow<uint32_t>(key->Shape()[2]);
   // Captured graphs must allow the live length to grow without changing the scratch layout.
   const bool device_length = indirect_buffer != nullptr;
   const uint32_t max_length = device_length ? capacity : std::min(capacity, narrow<uint32_t>(p.total_sequence_length_));
   const uint32_t window = static_cast<uint32_t>(std::max(0, local_window_size));
   const bool direct = max_length <= kAttentionDecodeTile || (window != 0 && window <= kAttentionDecodeTile);
-  const bool indirect = !direct && device_length;
   const uint32_t tiles = direct ? 1u : CeilDiv(max_length, kAttentionDecodeTile);
   const uint32_t num_heads = narrow<uint32_t>(p.num_heads_);
   const uint32_t batch_heads = narrow<uint32_t>(static_cast<int64_t>(p.batch_size_) * p.num_heads_);
@@ -250,6 +251,20 @@ Status ApplyGroupQueryAttentionDecode(onnxruntime::webgpu::ComputeContext& conte
   if (!direct) {
     // Each tile carries (maximum, denominator) and a locally normalized FP32 value vector.
     partial = context.CreateGPUTensor(DataTypeImpl::GetType<float>(), TensorShape{batch_heads, tiles, head_vec + 1u, 4});
+  }
+  const auto& limits = context.DeviceLimits();
+  // A capacity-sized grid can still read live lengths when the indirect buffer would exceed the binding budget.
+  const bool indirect = !direct && device_length && limits.maxStorageBuffersPerShaderStage > 1u &&
+                        GroupQueryAttentionDecodeFitsBindingBudget(
+                            q->SizeInBytes(), key->SizeInBytes(), value->SizeInBytes(), seqlens->SizeInBytes(),
+                            total->SizeInBytes(), has_bias ? bias->SizeInBytes() : 0u,
+                            has_sink ? sink->SizeInBytes() : 0u, output->SizeInBytes(), partial.SizeInBytes(),
+                            direct, device_length, has_bias, has_sink, limits.maxStorageBufferBindingSize,
+                            limits.maxStorageBuffersPerShaderStage - 1u);
+  if (indirect && p.kv_sequence_length_ == 0) {
+    // Shared KV skips the cache copy that normally writes the dispatch grid.
+    ORT_RETURN_IF_ERROR(PrepareFlashAttentionIndirectDispatch(
+        context, *total, *indirect_buffer, capacity, num_heads, narrow<uint32_t>(p.batch_size_), /*num_q_tiles=*/1u));
   }
 
   constexpr auto type = ProgramTensorMetadataDependency::Type;
@@ -283,9 +298,9 @@ Status ApplyGroupQueryAttentionDecode(onnxruntime::webgpu::ComputeContext& conte
     return Status::OK();
   }
 
-  GqaDecodeMergeProgram merge(head_vec, has_sink, indirect, bits == 4);
+  GqaDecodeMergeProgram merge(head_vec, has_sink, device_length, bits == 4);
   merge.AddInputs({{&partial, type, 4}, {seqlens, type}});
-  if (indirect) {
+  if (device_length) {
     merge.AddInput({total, type});
   }
   if (has_sink) {

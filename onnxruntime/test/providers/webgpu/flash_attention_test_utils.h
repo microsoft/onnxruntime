@@ -63,13 +63,15 @@ inline std::optional<webgpu::SubgroupMatrixConfig> GetPrefillMatrixTestConfig(
   return GetSubgroupMatrixTestConfig(context, preference);
 }
 
-inline bool SupportsMixedPrecisionDecodeMatrix(const webgpu::WebGpuContext& context, uint32_t valid_rows) {
+inline bool SupportsMixedPrecisionDecodeMatrix(const webgpu::WebGpuContext& context, uint32_t valid_rows,
+                                               bool indirect_dispatch = false) {
   constexpr webgpu::SubgroupMatrixConfig config{kPrefillF16, kPrefillF32, 8, 8, 8, 32, false};
   const auto& limits = context.DeviceLimits();
   return context.DeviceHasFeature(wgpu::FeatureName::Subgroups) &&
          context.Instance().HasWGSLLanguageFeature(wgpu::WGSLLanguageFeatureName::SubgroupId) &&
          contrib::webgpu::FlashAttentionDecodeMatrixFitsDeviceLimits(valid_rows, limits) &&
-         limits.maxStorageBuffersPerShaderStage >= 6u && GetSubgroupMatrixTestConfig(context, config).has_value();
+         limits.maxStorageBuffersPerShaderStage >= (indirect_dispatch ? 7u : 6u) &&
+         GetSubgroupMatrixTestConfig(context, config).has_value();
 }
 #endif
 
