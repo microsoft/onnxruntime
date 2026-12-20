@@ -1279,7 +1279,7 @@ TEST(MatMulNBitsWorkspace, MChunkSizeGate) {
     SCOPED_TRACE(force ? "forced" : "size-gated");
     ScopedEnvironmentVariables scoped_env(
         EnvVarMap{{"ORT_FPA_INTB_GEMM", optional<std::string>{"1"}},
-                  {"ORT_MATMULNBITS_M_CHUNK_SIZE", optional<std::string>{"16"}},
+                  {"ORT_MATMULNBITS_M_CHUNK_SIZE", optional<std::string>{"32"}},
                   {"ORT_MATMULNBITS_FORCE_CHUNKED", optional<std::string>{force ? "1" : "0"}}});
 
     SessionOptions so;
@@ -1310,8 +1310,9 @@ TEST(MatMulNBitsWorkspace, MChunkSizeGate) {
     ASSERT_STATUS_OK(session.Run(feeds, output_names, &fetches));
     const size_t runtime = GetMatMulNBitsLastComputeWorkspaceBytes(op_kernel);
 
-    // SM80 formula ceil(M / 16) * ceil(N / 64) * 7 * 4: 256 rows -> 1792 bytes, one 16-row chunk -> 112.
-    const size_t expected = force ? 112u : 1792u;
+    // SM80 formula ceil(M / 16) * ceil(N / 64) * 7 * 4: 256 rows -> 1792 bytes, one 32-row chunk -> 224. (Chunks of
+    // up to 16 rows may take the tensor-core GEMV, which needs no workspace.)
+    const size_t expected = force ? 224u : 1792u;
     EXPECT_EQ(requirements[0].size_bytes, expected);
     EXPECT_EQ(runtime, expected);
   }
