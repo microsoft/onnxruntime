@@ -100,7 +100,7 @@ __global__ void CausalConvProjectionKernel(
     int kernel_size, int dilation, int input_width, int channel_offset,
     int state_length, CausalConvLayout state_layout, bool apply_silu,
     T* state_update = nullptr, int state_update_capacity = 0,
-    const int64_t* active_rows = nullptr) {
+    const int64_t* active_rows = nullptr, const int32_t* tree_parent_ids = nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   // The small-M MatMul after the decode convolution (alpha/beta gates) is launched with programmatic dependent launch
   // and loads its constant weight before it waits for this kernel, so let it start now.
@@ -121,8 +121,23 @@ __global__ void CausalConvProjectionKernel(
       state_update[(static_cast<int64_t>(b) * state_update_capacity + position) * channels + c] = cur_in;
     }
     float sum = bias == nullptr ? 0.0f : to_float(bias[c]);
+    // Speculative tree: a row's history is its ancestor chain, then past_state once the chain passes the root.
+    const int32_t* parents = tree_parent_ids == nullptr ? nullptr : tree_parent_ids + static_cast<int64_t>(b) * length;
+    const bool tree = parents != nullptr && parents[0] != -2;
     for (int tap = 0; tap < kernel_size; ++tap) {
-      const int source = position - pad + tap * dilation;
+      int source = position - pad + tap * dilation;
+      if (tree) {
+        const int distance = pad - tap * dilation;
+        int node = position;
+        int steps = 0;
+        while (steps < distance) {
+          const int parent = parents[node];
+          if (parent < 0 || parent >= node) break;  // a root (or an invalid parent, treated as one)
+          node = parent;
+          ++steps;
+        }
+        source = steps == distance ? node : -(distance - steps);
+      }
       const float value = source >= 0
                               ? (source == position
                                      ? to_float(cur_in)
@@ -555,7 +570,7 @@ Status LaunchCausalConvProjectionKernel(
     int kernel_size, int dilation, int input_width, int channel_offset,
     int state_length, bool state_channels_last, bool apply_silu,
     T* state_update, int state_update_capacity,
-    const int64_t* active_rows) {
+    const int64_t* active_rows, const int32_t* tree_parent_ids) {
   const dim3 grid((channels - 1) / 128 + 1, batch, length);
   if (state_update != nullptr && length < state_update_capacity) {
     // The kernels write only the first min(length, capacity) rows per batch; zero the rest so the
@@ -568,7 +583,8 @@ Status LaunchCausalConvProjectionKernel(
   }
   static const int specialize = ParseEnvironmentVariableWithDefault<int>("ORT_CAUSAL_CONV_S2_SPECIALIZE", 1);
   ORT_ENFORCE(specialize == 0 || specialize == 1, "ORT_CAUSAL_CONV_S2_SPECIALIZE must be 0 or 1.");
-  if (specialize && length >= 1 && kernel_size == 4 && dilation == 1 && state_length == 4) {
+  if (specialize && tree_parent_ids == nullptr && length >= 1 && kernel_size == 4 && dilation == 1 &&
+      state_length == 4) {
     if (length >= 16) {
       constexpr int kPosTile = 8;
       const dim3 tiled_grid((channels - 1) / 128 + 1, batch, (length + kPosTile - 1) / kPosTile);
@@ -590,14 +606,14 @@ Status LaunchCausalConvProjectionKernel(
       input, weight, bias, past, output, present, channels, length,
       kernel_size, dilation, input_width, channel_offset, state_length,
       MakeCausalConvLayout(state_channels_last, channels, state_length), apply_silu,
-      state_update, state_update_capacity, active_rows);
+      state_update, state_update_capacity, active_rows, tree_parent_ids);
   return CUDA_CALL(cudaGetLastError());
 }
 
 #define INSTANTIATE_PROJECTION(T)                                   \
   template Status LaunchCausalConvProjectionKernel<T>(              \
       cudaStream_t, const T*, const T*, const T*, const T*, T*, T*, \
-      int, int, int, int, int, int, int, int, bool, bool, T*, int, const int64_t*);
+      int, int, int, int, int, int, int, int, bool, bool, T*, int, const int64_t*, const int32_t*);
 INSTANTIATE_PROJECTION(float)
 INSTANTIATE_PROJECTION(half)
 INSTANTIATE_PROJECTION(__nv_bfloat16)

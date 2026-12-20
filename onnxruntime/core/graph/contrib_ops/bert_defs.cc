@@ -3404,9 +3404,15 @@ void PackedSparseAttentionIndexerTypeAndShapeInference(ONNX_NAMESPACE::Inference
                                   : " is required when policy_mode is 'csa'");
     }
   }
-  if (PackedSparseAttentionIndexerHasInput(ctx, psai::kPositionIds) == is_qsa) {
+  // A 'qsa' tree verification (tree_parent_ids) takes the rows' positions; otherwise 'qsa' derives them.
+  const bool has_tree_parent_ids = PackedSparseAttentionIndexerHasInput(ctx, psai::kTreeParentIds);
+  if (has_tree_parent_ids && !is_qsa) {
+    fail_shape_inference("PackedSparseAttentionIndexer: tree_parent_ids is only valid for policy_mode 'qsa'");
+  }
+  if (PackedSparseAttentionIndexerHasInput(ctx, psai::kPositionIds) != (!is_qsa || has_tree_parent_ids)) {
     fail_shape_inference("PackedSparseAttentionIndexer: input ", psai::kPositionIds,
-                         is_qsa ? " (position_ids) must be omitted when policy_mode is 'qsa'"
+                         is_qsa ? " (position_ids) is required with tree_parent_ids and must be omitted otherwise "
+                                  "when policy_mode is 'qsa'"
                                 : " (position_ids) is required when policy_mode is 'csa'");
   }
   const bool has_capture_count = PackedSparseAttentionIndexerHasInput(ctx, psai::kStateUpdateCaptureCount);
@@ -3917,6 +3923,14 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         .Input(19, "merged_indices", "Packed merged selection [N,max_output_entries].", "M", OpSchema::Optional)
         .Input(20, "merged_counts", "Merged counts [N].", "M", OpSchema::Optional)
         .Input(21, "merged_status", "Merged device status [N].", "M", OpSchema::Optional)
+        .Input(22, "tree_parent_ids",
+               "CUDA policy_mode 'qsa' only, optional [total_tokens] int32: speculative-tree verification. A request "
+               "whose first row is -2 is linear; otherwise row t's parent satisfies -1 <= parent < t (at most 32 rows "
+               "per request). Requires position_ids (the rows' positions, used to rotate their queries). Every row "
+               "selects as the linear sequence along its ancestor path: the committed blocks and the blocks the path "
+               "closes compete for the top-k, path tokens are emitted as cache rows past_sequence_length + row, and "
+               "state_update rows hold every row's raw key (the key state keeps the row order).",
+               "M", OpSchema::Optional)
         .Attr("max_output_entries", "Fixed padded output width for the optional IndexShare interface.",
               AttributeProto::INT, static_cast<int64_t>(0))
         .Attr("indexshare_state_policy", "Reuse state policy: default holds QSA and advances CSA; hold or advance overrides it.",
@@ -5314,6 +5328,19 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                "layout for the CUDA extended path. If not provided, padding is zero.",
                "T",
                OpSchema::Optional)
+        .Input(4,
+               "tree_parent_ids",
+               "Optional speculative-tree parents (CUDA extended path only), int32 with shape "
+               "(batch_size * sequence_length). For each request, local index 0 equal to -2 selects the "
+               "ordinary linear order for all of its rows; otherwise row t's parent must satisfy "
+               "-1 <= tree_parent_ids[t] < t (-1 marks a root, whose history is past_state), and tap j of "
+               "row t reads the row (k_1 - 1 - j) * dilation steps up its ancestor chain, continuing into "
+               "past_state once the chain passes the root. present_state and state_update keep the row "
+               "order (state_update row t is the projected input of row t), so a caller commits an "
+               "accepted root-to-leaf path by replaying its rows in path order. A tree has at most 32 rows: "
+               "when sequence_length exceeds 32 the input is ignored and every row is linear.",
+               "TI",
+               OpSchema::Optional)
         .Output(0,
                 "output",
                 "Convolution output with same shape as input, except the final dimension is "
@@ -5337,6 +5364,7 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         .TypeConstraint("T",
                         {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"},
                         "Constrain input and output types to float tensors.")
+        .TypeConstraint("TI", {"tensor(int32)"}, "Constrain tree_parent_ids to int32.")
         .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
           propagateElemTypeFromInputToOutput(ctx, 0, 0);
           propagateElemTypeFromInputToOutput(ctx, 0, 1);
@@ -6416,7 +6444,9 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                "unsupported on WebGPU. The CUDA EP returns an error for invalid values in an eager run. CUDA graph "
                "replay skips that check and instead validates each sequence on device: a malformed sequence gets NaN "
                "in all of its output rows, its final_state equals its initial_state (pending transitions are not "
-               "applied), and nothing is captured into state_update.",
+               "applied), and nothing is captured into state_update. When cu_seqlens is omitted and the sequence "
+               "length exceeds 32, no sequence can be a tree, so the CUDA EP ignores the input and runs the linear "
+               "engines; it does the same for an eager run whose sequences are all linear.",
                "TI", OpSchema::Optional)
         .Output(0, "output",
                 "Output, shape (total_tokens, max(num_heads_q, num_heads_v), head_size_v)", "T")

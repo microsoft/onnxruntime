@@ -2563,6 +2563,231 @@ __global__ void ValidatePackedReuseKernel(const int32_t* cumulative_lengths, int
     }
   }
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Speculative tree verification (QSA). A tree request (tree_parent_ids[first row] != -2) runs the ordinary selection
+// with every row placed at its root position (the committed length), so each selected row holds the top-k of the
+// committed blocks plus the root's trailing tail. QsaTreeFixupKernel then gives each row the selection of the linear
+// sequence along its own ancestor path: it pools the blocks that path closes beyond the root (with the arithmetic of
+// QsaUpdateStateKernel), merges them into the top-k by score, rewrites the trailing tail along the path and maps path
+// tokens to the cache rows the attention writes them to (committed length + row). Rows keep the key-state update of
+// the row order; compact capture rows hold every row's raw key, so a caller commits an accepted path by compacting the
+// capture rows into path order, replaying the trailing buffer and re-pooling the blocks the path closed.
+// ---------------------------------------------------------------------------------------------------------------------
+constexpr int kQsaTreeMaxRows = 32;
+constexpr int kQsaTreeMaxPathBlocks = (kQwenCompressRatio - 1 + kQsaTreeMaxRows) / kQwenCompressRatio + 1;
+
+__global__ void QsaTreeSelectionPositionsKernel(const int32_t* cumulative_sequence_lengths,
+                                                const int32_t* past_sequence_lengths, const int64_t* position_ids,
+                                                const int32_t* tree_parent_ids, int64_t* selection_positions,
+                                                PackedSparseAttentionIndexerParams params) {
+  for (int token = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x); token < params.total_tokens;
+       token += static_cast<int>(gridDim.x * blockDim.x)) {
+    const int batch = PackedBatchOfToken(cumulative_sequence_lengths, params.batch_size, token);
+    const bool tree = tree_parent_ids[cumulative_sequence_lengths[batch]] != -2;
+    selection_positions[token] =
+        tree ? static_cast<int64_t>(past_sequence_lengths[batch])
+             : (position_ids != nullptr
+                    ? position_ids[token]
+                    : static_cast<int64_t>(past_sequence_lengths[batch]) + (token - cumulative_sequence_lengths[batch]));
+  }
+}
+
+template <typename T, typename TState>
+__global__ void __launch_bounds__(kThreads) QsaTreeFixupKernel(
+    const T* key, const T* key_norm_weight, const T* cos_cache, const T* sin_cache,
+    const int32_t* cumulative_sequence_lengths, const int32_t* past_sequence_lengths, const T* past_kv_buffer,
+    const TState* present_key_state, const int32_t* present_state_lengths, const float* query_rotated,
+    const int32_t* tree_parent_ids, const int32_t* state_update_capture_count, bool state_update_active,
+    const int32_t* overflow_flags, int32_t* selected_indices, int32_t* selected_counts, T* state_update,
+    PackedSparseAttentionIndexerParams params) {
+  extern __shared__ float shared[];
+  float* reduction = shared;                                             // kThreads
+  float* pooled = reduction + kThreads;                                  // head_size
+  float* path_keys = pooled + params.head_size;                          // kQsaTreeMaxPathBlocks * head_size
+  float* scores = path_keys + kQsaTreeMaxPathBlocks * params.head_size;  // block_topk + kQsaTreeMaxPathBlocks
+  __shared__ int path[kQsaTreeMaxRows];
+  __shared__ int path_length;
+  __shared__ int evicted_slots[kQsaTreeMaxPathBlocks];
+  __shared__ int evicted_count;
+  __shared__ bool path_block_kept[kQsaTreeMaxPathBlocks];
+
+  const int token = static_cast<int>(blockIdx.x);
+  if (token >= params.total_tokens) return;
+  const int batch = PackedBatchOfToken(cumulative_sequence_lengths, params.batch_size, token);
+  const int request_start = cumulative_sequence_lengths[batch];
+  const int32_t* parents = tree_parent_ids + request_start;
+  if (parents[0] == -2 || overflow_flags[batch] != 0) return;
+  const int row = token - request_start;
+  const int cr = params.compress_ratio;
+  const int head_size = params.head_size;
+
+  if (threadIdx.x == 0) {
+    int reversed[kQsaTreeMaxRows];
+    int count = 0;
+    for (int node = row; node >= 0 && count < kQsaTreeMaxRows;) {
+      reversed[count++] = node;
+      const int parent = parents[node];
+      node = parent < node ? parent : -1;
+    }
+    for (int i = 0; i < count; ++i) path[i] = reversed[count - 1 - i];
+    path_length = count;
+  }
+  __syncthreads();
+
+  // The raw (unpooled) key and the cache row of virtual position v of the row's path sequence: the committed trailing
+  // buffer first, then the path rows (root first).
+  const int past_length = past_sequence_lengths[batch];
+  const int old_key_length = past_length / cr;
+  const int old_buffer_length = past_length % cr;
+  const auto raw_key = [&](int v, int d) -> float {
+    return v < old_buffer_length
+               ? to_float<T>(past_kv_buffer[(static_cast<int64_t>(batch) * params.buffer_capacity + v) * head_size + d])
+               : to_float<T>(key[(static_cast<int64_t>(request_start) + path[v - old_buffer_length]) *
+                                     params.key_row_stride +
+                                 d]);
+  };
+  const auto cache_row = [&](int v) -> int32_t {
+    return v < old_buffer_length ? old_key_length * cr + v : past_length + path[v - old_buffer_length];
+  };
+
+  // Compact capture rows hold raw keys in tree mode (the block closing rows of the row order are not the path's).
+  const int request_length = cumulative_sequence_lengths[batch + 1] - request_start;
+  const int capture_count =
+      (state_update != nullptr && state_update_capture_count != nullptr && state_update_active)
+          ? min(max(state_update_capture_count[batch], 0), min(request_length, params.state_update_capacity))
+          : 0;
+  if (row < capture_count) {
+    const int64_t capture_base = (static_cast<int64_t>(batch) * params.state_update_capacity + row) * head_size;
+    const int64_t key_base = (static_cast<int64_t>(request_start) + row) * params.key_row_stride;
+    for (int d = static_cast<int>(threadIdx.x); d < head_size; d += static_cast<int>(blockDim.x)) {
+      state_update[capture_base + d] = key[key_base + d];
+    }
+  }
+
+  const int virtual_length = old_buffer_length + path_length;  // path_length = depth + 1
+  const int closed_blocks = virtual_length / cr;
+  const int root_blocks = (old_buffer_length + 1) / cr;  // a block the root closes is common to every row
+  const int path_blocks = max(closed_blocks - root_blocks, 0);
+
+  // Pool, normalize and rotate the blocks the path closes beyond the root (QsaUpdateStateKernel's arithmetic).
+  for (int j = 0; j < path_blocks; ++j) {
+    const int k = root_blocks + j;
+    float sum_squares = 0.0f;
+    for (int d = static_cast<int>(threadIdx.x); d < head_size; d += static_cast<int>(blockDim.x)) {
+      float sum = 0.0f;
+      for (int t = 0; t < cr; ++t) sum += raw_key(k * cr + t, d);
+      const float p = sum / static_cast<float>(cr);
+      pooled[d] = p;
+      sum_squares += p * p;
+    }
+    sum_squares = SaiBlockSum(sum_squares, reduction);
+    const float inverse_rms = rsqrtf(sum_squares / static_cast<float>(head_size) + params.epsilon);
+    for (int d = static_cast<int>(threadIdx.x); d < head_size; d += static_cast<int>(blockDim.x)) {
+      pooled[d] = pooled[d] * inverse_rms * to_float<T>(key_norm_weight[d]);
+    }
+    __syncthreads();
+    const int entry = old_key_length + k;
+    const int rope_position =
+        SaiClampPosition(static_cast<int64_t>(entry) * cr, params.max_rotary_length);
+    const int64_t cache_offset =
+        (static_cast<int64_t>(params.cos_cache_batched ? batch : 0) * params.max_rotary_length + rope_position) *
+        params.rotary_width;
+    for (int d = static_cast<int>(threadIdx.x); d < head_size; d += static_cast<int>(blockDim.x)) {
+      const float rotated =
+          SaiLeadingRope<T>(pooled, params.rotary_width, cos_cache + cache_offset, sin_cache + cache_offset, d);
+      path_keys[j * head_size + d] = to_float<TState>(from_float<TState>(rotated));
+    }
+    __syncthreads();
+  }
+
+  // The selection the ordinary kernels produced at the root position: emitted blocks, then the root's tail.
+  int32_t* out_row = selected_indices + static_cast<int64_t>(token) * params.output_capacity;
+  const int old_count = selected_counts[token];
+  const int key_length_after = present_state_lengths[batch * 2 + psai::kKeyStateLength];
+  const int64_t root_threshold = SaiCausalThreshold(past_length, cr);
+  const int visible_root = static_cast<int>(root_threshold < key_length_after ? root_threshold : key_length_after);
+  const int root_tail = past_length >= visible_root * cr ? past_length - visible_root * cr + 1 : 0;
+  const int emitted = max(old_count - root_tail, 0) / cr;
+
+  // Keep the best block_topk of the emitted committed blocks and the path blocks.
+  const int excess = max(emitted + path_blocks - params.block_topk, 0);
+  if (threadIdx.x == 0) {
+    evicted_count = 0;
+    for (int j = 0; j < kQsaTreeMaxPathBlocks; ++j) path_block_kept[j] = j < path_blocks;
+  }
+  __syncthreads();
+  if (excess > 0) {
+    // The selection is emitted in decreasing score order, so only the last `excess` committed blocks can lose their
+    // place to a path block: score those and the path blocks (one warp per block, QsaBlockScoreKernel's formula).
+    const int first_candidate = emitted - excess;
+    const int candidates = excess + path_blocks;
+    const int lane = static_cast<int>(threadIdx.x) % kWarpSize;
+    const int warps = static_cast<int>(blockDim.x) / kWarpSize;
+    const float* query = query_rotated + static_cast<int64_t>(token) * params.num_heads * head_size;
+    for (int c = static_cast<int>(threadIdx.x) / kWarpSize; c < candidates; c += warps) {
+      const int i = first_candidate + c;
+      const TState* committed_key =
+          i < emitted ? present_key_state +
+                            (static_cast<int64_t>(batch) * params.state_capacity + out_row[i * cr] / cr) * head_size
+                      : nullptr;
+      const float* path_key = i < emitted ? nullptr : path_keys + (i - emitted) * head_size;
+      float score = 0.0f;
+      for (int head = 0; head < params.num_heads; ++head) {
+        float partial = 0.0f;
+        for (int d = lane; d < head_size; d += kWarpSize) {
+          partial += query[head * head_size + d] * (path_key != nullptr ? path_key[d] : to_float<TState>(committed_key[d]));
+        }
+        for (int offset = kWarpSize / 2; offset > 0; offset >>= 1) {
+          partial += __shfl_xor_sync(0xffffffffu, partial, offset);
+        }
+        score += fmaxf(partial, 0.0f);
+      }
+      if (lane == 0) scores[c] = score * params.scale;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      // Candidates are the lowest committed blocks (decreasing score, ties by smaller entry) and then the path blocks
+      // (larger entries): taking the last minimum keeps the op's rule that ties go to the smaller entry index.
+      for (int e = 0; e < excess; ++e) {
+        int worst = -1;
+        for (int c = 0; c < candidates; ++c) {
+          if (scores[c] == CUDART_INF_F) continue;
+          if (worst < 0 || scores[c] <= scores[worst]) worst = c;
+        }
+        scores[worst] = CUDART_INF_F;
+        if (first_candidate + worst < emitted) {
+          evicted_slots[evicted_count++] = first_candidate + worst;
+        } else {
+          path_block_kept[first_candidate + worst - emitted] = false;
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  // Kept path blocks fill the slots of evicted committed blocks first, then follow the committed blocks.
+  int block_slots = emitted;
+  for (int j = 0, hole = 0; j < path_blocks; ++j) {
+    if (!path_block_kept[j]) continue;
+    const int slot = hole < evicted_count ? evicted_slots[hole++] : block_slots++;
+    const int k = root_blocks + j;
+    for (int t = static_cast<int>(threadIdx.x); t < cr; t += static_cast<int>(blockDim.x)) {
+      out_row[slot * cr + t] = cache_row(k * cr + t);
+    }
+  }
+  // The trailing incomplete block along the path, capped by the row capacity like QsaSelectKernel.
+  const int tail_begin = closed_blocks * cr;
+  const int tail_count = min(virtual_length - tail_begin, max(params.capacity - block_slots * cr, 0));
+  for (int t = static_cast<int>(threadIdx.x); t < tail_count; t += static_cast<int>(blockDim.x)) {
+    out_row[block_slots * cr + t] = cache_row(tail_begin + t);
+  }
+  const int new_count = block_slots * cr + tail_count;
+  for (int p = new_count + static_cast<int>(threadIdx.x); p < old_count; p += static_cast<int>(blockDim.x)) {
+    out_row[p] = -1;
+  }
+  if (threadIdx.x == 0) selected_counts[token] = new_count;
+}
 }  // namespace
 
 Status LaunchValidatePackedIndexerReuse(cudaStream_t stream, const int32_t* cumulative_lengths,
@@ -2577,7 +2802,8 @@ Status LaunchValidatePackedIndexerReuse(cudaStream_t stream, const int32_t* cumu
   return CUDA_CALL(cudaGetLastError());
 }
 
-size_t GetQsaPackedWorkspaceFloatCount(const PackedSparseAttentionIndexerParams& params) {
+namespace {
+size_t GetQsaPackedSelectionWorkspaceFloatCount(const PackedSparseAttentionIndexerParams& params) {
   const size_t rows = static_cast<size_t>(params.total_tokens);
   const size_t query_count = rows * params.num_heads * params.head_size;
   if (UseHierarchicalQsaTopK(params)) {
@@ -2587,14 +2813,30 @@ size_t GetQsaPackedWorkspaceFloatCount(const PackedSparseAttentionIndexerParams&
   return query_count + rows * static_cast<size_t>(std::max(params.state_capacity, 1));
 }
 
+// Offset, in floats, of a tree call's int64 selection positions: after the selection workspace, which can hold an odd
+// number of floats (an odd row count times an odd state_capacity), rounded up to 8-byte alignment.
+size_t QsaTreeSelectionPositionsOffset(const PackedSparseAttentionIndexerParams& params) {
+  return (GetQsaPackedSelectionWorkspaceFloatCount(params) + 1) / 2 * 2;
+}
+}  // namespace
+
+size_t GetQsaPackedWorkspaceFloatCount(const PackedSparseAttentionIndexerParams& params) {
+  // A tree call also keeps one int64 selection position per row after the selection workspace.
+  return params.tree_verify ? QsaTreeSelectionPositionsOffset(params) + 2 * static_cast<size_t>(params.total_tokens)
+                            : GetQsaPackedSelectionWorkspaceFloatCount(params);
+}
+
 size_t GetCsaPackedWorkspaceFloatCount(const PackedSparseAttentionIndexerParams& params) {
   if (params.state_only) return 0;
   const size_t rows = static_cast<size_t>(params.total_tokens);
   return rows * params.num_heads * params.head_size + rows * static_cast<size_t>(std::max(params.state_capacity, 1));
 }
 
+namespace {
+// `params` / `position_ids` drive the selection (the root position of every row of a tree request) and
+// `rotate_params` / `rotate_positions` the query rotation (the rows' own positions).
 template <typename T, typename TState>
-Status LaunchQsaPackedSparseAttentionIndexer(
+Status LaunchQsaPackedSparseAttentionIndexerImpl(
     cudaStream_t stream, const PackedSparseAttentionIndexerParams& params, const T* query, const T* key,
     const T* query_norm_weight, const T* key_norm_weight, const T* cos_cache, const T* sin_cache,
     const int32_t* cumulative_sequence_lengths,
@@ -2602,7 +2844,8 @@ Status LaunchQsaPackedSparseAttentionIndexer(
     const T* past_kv_buffer, const int32_t* past_state_lengths, const int32_t* state_update_capture_count,
     bool state_update_active, int32_t* selected_indices,
     int32_t* selected_counts, TState* present_key_state, T* present_kv_buffer, int32_t* present_state_lengths,
-    T* state_update, float* float_workspace, int32_t* overflow_flags, const QsaSideLane* side_lane) {
+    T* state_update, float* float_workspace, int32_t* overflow_flags, const QsaSideLane* side_lane,
+    const PackedSparseAttentionIndexerParams& rotate_params, const int64_t* rotate_positions) {
   if (params.batch_size > 0) {
     const int64_t key_state_elems =
         static_cast<int64_t>(params.batch_size) * params.state_capacity * params.head_size;
@@ -2628,7 +2871,7 @@ Status LaunchQsaPackedSparseAttentionIndexer(
     PackedRotateQueryKernel<T, true>
         <<<rotate_blocks, kThreads, value_bytes + kThreads * sizeof(float), rotate_stream>>>(
             query, query_norm_weight, cos_cache, sin_cache, cumulative_sequence_lengths, past_sequence_lengths,
-            position_ids, query_rotated, params);
+            rotate_positions, query_rotated, rotate_params);
     return Status::OK();
   };
   // The query rotation reads only the query, so on the side lane it runs next to the key-state update. The fork is
@@ -2894,6 +3137,56 @@ Status LaunchQsaPackedSparseAttentionIndexer(
   return CUDA_CALL(cudaGetLastError());
 }
 
+}  // namespace
+
+template <typename T, typename TState>
+Status LaunchQsaPackedSparseAttentionIndexer(
+    cudaStream_t stream, const PackedSparseAttentionIndexerParams& params, const T* query, const T* key,
+    const T* query_norm_weight, const T* key_norm_weight, const T* cos_cache, const T* sin_cache,
+    const int32_t* cumulative_sequence_lengths,
+    const int32_t* past_sequence_lengths, const int64_t* position_ids, const TState* past_key_state,
+    const T* past_kv_buffer, const int32_t* past_state_lengths, const int32_t* state_update_capture_count,
+    bool state_update_active, int32_t* selected_indices,
+    int32_t* selected_counts, TState* present_key_state, T* present_kv_buffer, int32_t* present_state_lengths,
+    T* state_update, float* float_workspace, int32_t* overflow_flags, const QsaSideLane* side_lane,
+    const int32_t* tree_parent_ids) {
+  // Linear requests (-2) of a tree call select at their own positions and skip the fixup, so a long prefill chunk of a
+  // tree-capable graph selects exactly as a linear call.
+  if (tree_parent_ids == nullptr || !params.tree_verify || params.total_tokens == 0 || params.batch_size == 0) {
+    return LaunchQsaPackedSparseAttentionIndexerImpl<T, TState>(
+        stream, params, query, key, query_norm_weight, key_norm_weight, cos_cache, sin_cache,
+        cumulative_sequence_lengths, past_sequence_lengths, position_ids, past_key_state, past_kv_buffer,
+        past_state_lengths, state_update_capture_count, state_update_active, selected_indices, selected_counts,
+        present_key_state, present_kv_buffer, present_state_lengths, state_update, float_workspace, overflow_flags,
+        side_lane, params, position_ids);
+  }
+  ORT_RETURN_IF(params.head_size > 4 * kThreads || params.compress_ratio != kQwenCompressRatio ||
+                    params.block_topk > kBoundedTopKMax,
+                "PackedSparseAttentionIndexer: unsupported tree verification geometry");
+  int64_t* selection_positions = reinterpret_cast<int64_t*>(float_workspace + QsaTreeSelectionPositionsOffset(params));
+  QsaTreeSelectionPositionsKernel<<<SaiGridForElements(params.total_tokens, kThreads), kThreads, 0, stream>>>(
+      cumulative_sequence_lengths, past_sequence_lengths, position_ids, tree_parent_ids, selection_positions, params);
+  PackedSparseAttentionIndexerParams select_params = params;
+  select_params.has_position_ids = true;
+  ORT_RETURN_IF_ERROR((LaunchQsaPackedSparseAttentionIndexerImpl<T, TState>(
+      stream, select_params, query, key, query_norm_weight, key_norm_weight, cos_cache, sin_cache,
+      cumulative_sequence_lengths, past_sequence_lengths, selection_positions, past_key_state, past_kv_buffer,
+      past_state_lengths, state_update_capture_count, state_update_active, selected_indices, selected_counts,
+      present_key_state, present_kv_buffer, present_state_lengths, state_update, float_workspace, overflow_flags,
+      side_lane, params, position_ids)));
+  const size_t fixup_shared =
+      (kThreads + params.head_size * (1 + kQsaTreeMaxPathBlocks) + params.block_topk + kQsaTreeMaxPathBlocks) *
+      sizeof(float);
+  // About 8 KiB (head_size 128, block_topk 512): below the default dynamic shared-memory limit, so no opt-in.
+  ORT_RETURN_IF(fixup_shared > 48 * 1024, "PackedSparseAttentionIndexer: tree verification shared memory too large");
+  const float* query_rotated = float_workspace;
+  QsaTreeFixupKernel<T, TState><<<params.total_tokens, kThreads, fixup_shared, stream>>>(
+      key, key_norm_weight, cos_cache, sin_cache, cumulative_sequence_lengths, past_sequence_lengths, past_kv_buffer,
+      present_key_state, present_state_lengths, query_rotated, tree_parent_ids, state_update_capture_count,
+      state_update_active, overflow_flags, selected_indices, selected_counts, state_update, params);
+  return CUDA_CALL(cudaGetLastError());
+}
+
 template <typename T>
 Status LaunchCsaPackedSparseAttentionIndexer(
     cudaStream_t stream, const PackedSparseAttentionIndexerParams& params, const T* query, const T* key,
@@ -2979,7 +3272,7 @@ Status LaunchCsaPackedSparseAttentionIndexer(
       cudaStream_t, const PackedSparseAttentionIndexerParams&, const T*, const T*, const T*, const T*,       \
       const T*, const T*, const int32_t*, const int32_t*, const int64_t*, const TState*, const T*,           \
       const int32_t*, const int32_t*, bool, int32_t*, int32_t*, TState*, T*, int32_t*, T*, float*, int32_t*, \
-      const QsaSideLane*);
+      const QsaSideLane*, const int32_t*);
 
 #define INSTANTIATE_CSA(T)                                                                                        \
   template Status LaunchCsaPackedSparseAttentionIndexer<T>(                                                       \

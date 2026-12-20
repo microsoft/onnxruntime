@@ -225,9 +225,14 @@ Status PackedSparseAttentionIndexer<T, TState>::ComputeInternal(OpKernelContext*
   }
   const bool position_ids_provided =
       psai::kPositionIds < context->InputCount() && context->Input<Tensor>(psai::kPositionIds) != nullptr;
-  ORT_RETURN_IF(position_ids_provided == is_qsa,
-                "PackedSparseAttentionIndexer: position_ids is required for "
-                "policy_mode 'csa' and must be omitted for policy_mode 'qsa'");
+  const bool tree_parent_ids_provided =
+      psai::kTreeParentIds < context->InputCount() && context->Input<Tensor>(psai::kTreeParentIds) != nullptr;
+  ORT_RETURN_IF(tree_parent_ids_provided && (!is_qsa || reuse),
+                "PackedSparseAttentionIndexer: tree_parent_ids is only valid for policy_mode 'qsa' without index reuse");
+  // A QSA tree verification takes the rows' own positions (their depths) for the query rotation.
+  ORT_RETURN_IF(position_ids_provided != (!is_qsa || tree_parent_ids_provided),
+                "PackedSparseAttentionIndexer: position_ids is required for policy_mode 'csa' and for a 'qsa' tree "
+                "verification (tree_parent_ids), and must be omitted otherwise");
   const bool gate_buffer_provided =
       psai::kPastGateBuffer < context->InputCount() && context->Input<Tensor>(psai::kPastGateBuffer) != nullptr;
   ORT_RETURN_IF(gate_buffer_provided != !is_qsa, "PackedSparseAttentionIndexer: input ", psai::kPastGateBuffer,
@@ -398,7 +403,12 @@ Status PackedSparseAttentionIndexer<T, TState>::ComputeQsa(OpKernelContext* cont
   // A batch-1 verify window only needs the selections of the rows the MoE offload computes; DynamicSparseAttention
   // skips the same rows under the same switch (see PackedSparseAttentionIndexerParams::active_rows).
   static const bool use_active_rows = ParseEnvironmentVariableWithDefault<int>("ORT_QSA_ACTIVE_ROWS", 1) != 0;
-  if (use_active_rows && batch_size == 1 && total_tokens >= 2 && total_tokens <= 8) {
+  const Tensor* tree_parent_ids =
+      psai::kTreeParentIds < context->InputCount() ? context->Input<Tensor>(psai::kTreeParentIds) : nullptr;
+  if (tree_parent_ids != nullptr) {
+    ORT_RETURN_IF_ERROR(CheckShape(tree_parent_ids, "tree_parent_ids", {total_tokens}));
+    params.tree_verify = true;
+  } else if (use_active_rows && batch_size == 1 && total_tokens >= 2 && total_tokens <= 8) {
     params.active_rows = CapturedDecodeActiveRows(Stream(context));
   }
 
@@ -447,7 +457,8 @@ Status PackedSparseAttentionIndexer<T, TState>::ComputeQsa(OpKernelContext* cont
       state_update != nullptr ? reinterpret_cast<CudaT*>(state_update->MutableData<T>()) : nullptr,
       float_workspace.get(),
       overflow_flags,
-      side_lane);
+      side_lane,
+      tree_parent_ids != nullptr ? tree_parent_ids->Data<int32_t>() : nullptr);
 }
 
 template <typename T, typename TState>
