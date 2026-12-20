@@ -323,7 +323,7 @@ bool Conv2dMMProgram::UseRowTable() const {
   return row_table_size >= 8 && row_table_size <= 256 && (row_table_size & (row_table_size - 1)) == 0;
 }
 
-Conv2dMMProgram CreateConv2dMMProgram(const Activation& activation, const std::vector<const Tensor*>& inputs, const std::vector<uint32_t>& pads, const std::vector<uint32_t>& strides, const std::vector<uint32_t>& dilations, Tensor* output, uint32_t dim_a_outer, uint32_t dim_b_outer, uint32_t dim_inner, bool is_channels_last, const std::vector<TensorShape>& input_output_shapes, bool allow_nvidia_tuning, bool specialize) {
+Conv2dMMProgram CreateConv2dMMProgram(const Activation& activation, const std::vector<const Tensor*>& inputs, const std::vector<uint32_t>& pads, const std::vector<uint32_t>& strides, const std::vector<uint32_t>& dilations, Tensor* output, uint32_t dim_a_outer, uint32_t dim_b_outer, uint32_t dim_inner, bool is_channels_last, const std::vector<TensorShape>& input_output_shapes, bool allow_nvidia_tuning, bool allow_wide_workgroup_y, bool specialize) {
   const auto* input = inputs[0];
   const auto* weight = inputs[1];
   bool has_bias = inputs.size() > 2;
@@ -346,7 +346,7 @@ Conv2dMMProgram CreateConv2dMMProgram(const Activation& activation, const std::v
   // path. Other paths keep the 8x8 workgroup so tile_inner stays divisible by its height.
   const bool use_vec4_tile = is_channels_last && is_vec4 && in_channels % 4 == 0;
   const uint32_t workgroup_x = (allow_nvidia_tuning && use_vec4_tile && output_channels % 64 == 0) ? 16u : 8u;
-  const uint32_t workgroup_y = use_vec4_tile ? 16u : 8u;
+  const uint32_t workgroup_y = (allow_wide_workgroup_y && use_vec4_tile) ? 16u : 8u;
   std::vector<uint32_t> workgroup_size = {workgroup_x, workgroup_y, 1};
   InlinedVector<int64_t> elements_per_thread = {4, static_cast<int64_t>(dim_a_outer <= 8 ? 1 : 4), 1};
 

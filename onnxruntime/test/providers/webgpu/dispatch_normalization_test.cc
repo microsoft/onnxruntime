@@ -80,6 +80,13 @@ TEST(WebGpuDispatchNormalizationTest, Conv2dMMNvidiaTuningPolicy) {
   EXPECT_FALSE(IsConv2dMMNvidiaTunedTarget("nvidia", ""));
   EXPECT_FALSE(IsConv2dMMNvidiaTunedTarget("intel", "gen-12lp"));
   EXPECT_FALSE(IsConv2dMMNvidiaTunedTarget("amd", "rdna-2"));
+  EXPECT_TRUE(IsConv2dMMWideWorkgroupYTarget("nvidia", "turing"));
+  EXPECT_TRUE(IsConv2dMMWideWorkgroupYTarget("nvidia", "ampere"));
+  EXPECT_TRUE(IsConv2dMMWideWorkgroupYTarget("nvidia", "blackwell"));
+  EXPECT_TRUE(IsConv2dMMWideWorkgroupYTarget("intel", "gen-12lp"));
+  EXPECT_FALSE(IsConv2dMMWideWorkgroupYTarget("intel", "xe-lpg"));
+  EXPECT_FALSE(IsConv2dMMWideWorkgroupYTarget("intel", "gen-11"));
+  EXPECT_FALSE(IsConv2dMMWideWorkgroupYTarget("amd", "rdna-2"));
 }
 
 TEST(WebGpuDispatchNormalizationTest, Conv2dMMSpecializationCacheStopsAtBudget) {
@@ -115,7 +122,7 @@ TEST(WebGpuDispatchNormalizationTest, Conv2dMMSpecializationCacheHintVariesOnlyW
     const Conv2dMMProgram program = CreateConv2dMMProgram(
         activation, {&input, &weight}, {1, 1, 1, 1}, {stride, 1}, {dilation, 1}, &output,
         static_cast<uint32_t>(8 * width), 64, 144, true,
-        {input_shape, weight_shape, output_shape}, false, specialize);
+        {input_shape, weight_shape, output_shape}, false, false, specialize);
     return std::string(program.CacheHint());
   };
   EXPECT_EQ(cache_hint(8, false), cache_hint(16, false));
@@ -948,7 +955,7 @@ TEST_F(WebGpuDispatchExecutionTest, Conv2dMMNvidiaWideTileSwizzleMatchesReferenc
   auto program = CreateConv2dMMProgram(
       activation, {&x, &w}, {1, 1, 1, 1}, {1, 1}, {1, 1}, &output,
       H * W, Cout, 3 * 3 * Cin, true, {x.Shape(), w.Shape(), output.Shape()},
-      /*allow_nvidia_tuning=*/true, /*specialize=*/false);
+      /*allow_nvidia_tuning=*/true, /*allow_wide_workgroup_y=*/true, /*specialize=*/false);
   ASSERT_NO_FATAL_FAILURE(RunAndReadProgram(Ep(), program, output_buffer.Get(), output_data));
 
   for (uint32_t h = 0; h < H; ++h) {

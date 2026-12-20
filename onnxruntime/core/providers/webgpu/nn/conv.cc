@@ -374,8 +374,13 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
       dilations.size() > 0 ? dilations[0] : 1,
       dilations.size() > 1 ? dilations[1] : 1,
   }};
+  const bool allow_wide_workgroup_y =
+      allow_nvidia_tuning ||
+      (IsConv2dMMWideWorkgroupYTarget(adapter_info.vendor, adapter_info.architecture) &&
+       limits.maxComputeWorkgroupSizeY >= 16 && limits.maxComputeInvocationsPerWorkgroup >= 128 &&
+       limits.maxComputeWorkgroupStorageSize >= 16384u);
   const bool specialize = is_channels_last && conv2d_mm_shape_cache_.ShouldSpecialize(shape_key);
-  Conv2dMMProgram conv2d_mm_program = CreateConv2dMMProgram(activation_, inputs, pads, strides, dilations, output, dim_a_outer, dim_b_outer, dim_inner, is_channels_last, modified_input_output_shapes, allow_nvidia_tuning, specialize);
+  Conv2dMMProgram conv2d_mm_program = CreateConv2dMMProgram(activation_, inputs, pads, strides, dilations, output, dim_a_outer, dim_b_outer, dim_inner, is_channels_last, modified_input_output_shapes, allow_nvidia_tuning, allow_wide_workgroup_y, specialize);
   return context.RunProgram(conv2d_mm_program);
 }
 

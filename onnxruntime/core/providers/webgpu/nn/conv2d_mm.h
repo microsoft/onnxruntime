@@ -26,6 +26,13 @@ inline bool IsConv2dMMNvidiaTunedTarget(std::string_view vendor, std::string_vie
           architecture == std::string_view("blackwell"));
 }
 
+// 8x16 workgroup-Y tiling was measured beneficial on NVIDIA Turing/Ampere/Blackwell and
+// Intel gen-12lp (UHD 770 / Iris Xe). Intel xe-lpg (Arrow Lake-S) and unmeasured GPUs keep 8x8.
+inline bool IsConv2dMMWideWorkgroupYTarget(std::string_view vendor, std::string_view architecture) {
+  return IsConv2dMMNvidiaTunedTarget(vendor, architecture) ||
+         (vendor == std::string_view("intel") && architecture == std::string_view("gen-12lp"));
+}
+
 struct Conv2dMMStaticParams {
   uint32_t x_h = 0;
   uint32_t x_w = 0;
@@ -104,7 +111,7 @@ class Conv2dMMProgram final : public Program<Conv2dMMProgram> {
   bool nvidia_tuning_ = false;
 };
 
-Conv2dMMProgram CreateConv2dMMProgram(const Activation& activation, const std::vector<const Tensor*>& inputs, const std::vector<uint32_t>& pads, const std::vector<uint32_t>& strides, const std::vector<uint32_t>& dilations, Tensor* output, uint32_t dim_a_outer, uint32_t dim_b_outer, uint32_t dim_inner, bool is_channels_last, const std::vector<TensorShape>& modified_input_output_shapes, bool allow_nvidia_tuning, bool specialize = false);
+Conv2dMMProgram CreateConv2dMMProgram(const Activation& activation, const std::vector<const Tensor*>& inputs, const std::vector<uint32_t>& pads, const std::vector<uint32_t>& strides, const std::vector<uint32_t>& dilations, Tensor* output, uint32_t dim_a_outer, uint32_t dim_b_outer, uint32_t dim_inner, bool is_channels_last, const std::vector<TensorShape>& modified_input_output_shapes, bool allow_nvidia_tuning, bool allow_wide_workgroup_y = false, bool specialize = false);
 
 }  // namespace webgpu
 }  // namespace onnxruntime
