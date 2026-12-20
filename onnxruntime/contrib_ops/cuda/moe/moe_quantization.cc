@@ -319,6 +319,8 @@ namespace onnxruntime {
 namespace contrib {
 namespace cuda {
 
+// CUDA QMoE reads zero-points as packed uint8 only, so constrain TZ to uint8 to keep this kernel from
+// claiming float zero-point models.
 #define REGISTER_KERNEL_TYPED(T)                                                  \
   ONNX_OPERATOR_TYPED_KERNEL_EX(                                                  \
       QMoE,                                                                       \
@@ -331,6 +333,7 @@ namespace cuda {
           .TypeConstraint("T", DataTypeImpl::GetTensorType<T>())                  \
           .TypeConstraint("T1", {DataTypeImpl::GetTensorType<uint8_t>(),          \
                                  DataTypeImpl::GetTensorType<Float8E4M3FN>()})    \
+          .TypeConstraint("TZ", DataTypeImpl::GetTensorType<uint8_t>())           \
           .TypeConstraint("T2", {DataTypeImpl::GetTensorType<float>(),            \
                                  DataTypeImpl::GetTensorType<MLFloat16>(),        \
                                  DataTypeImpl::GetTensorType<BFloat16>(),         \
