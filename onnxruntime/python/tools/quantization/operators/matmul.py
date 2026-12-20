@@ -217,7 +217,7 @@ class QDQMatMul(QDQOperatorBase):
         for tensor_name in nodes_to_iterate:
             if find_by_name(tensor_name, self.quantizer.model.initializer()):
                 is_per_channel, channel_axis = self.quantizer.is_tensor_per_channel(
-                    tensor_name, default_axis=1, op_type=node.op_type
+                    tensor_name, default_axis=-1, op_type=node.op_type
                 )
                 if is_per_channel:
                     self.quantizer.quantize_weight_tensor_per_channel(tensor_name, channel_axis)

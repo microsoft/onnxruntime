@@ -13,13 +13,13 @@ import numpy as np
 import onnx
 from numpy.testing import assert_almost_equal
 from onnx import TensorProto, helper
-from op_test_utils import TestDataFeeds, check_model_correctness, check_op_type_count, check_qtype_by_node_type
-
-from onnxruntime import GraphOptimizationLevel, InferenceSession, SessionOptions
 from onnxruntime.capi.onnxruntime_pybind11_state import Fail
 from onnxruntime.capi.onnxruntime_pybind11_state import NotImplemented as OrtNotImplemented
 from onnxruntime.quantization import CalibrationMethod, QuantFormat, QuantType, quantize_dynamic, quantize_static
 from onnxruntime.quantization.calibrate import entropy
+from op_test_utils import TestDataFeeds, check_model_correctness, check_op_type_count, check_qtype_by_node_type
+
+from onnxruntime import GraphOptimizationLevel, InferenceSession, SessionOptions
 
 
 def skip_if_new_opset_exception_raised(func):
@@ -595,6 +595,82 @@ class TestOpMatMul(unittest.TestCase):
     @unittest.skip(reason="Too many bins for data range.")
     def test_quantize_matmul_e4m3fn_p3_f16(self):
         self.quantize_matmul_e4m3fn_p3(onnx.TensorProto.FLOAT16, 19, 9)
+
+    def test_quantize_matmul_nd_weight_per_channel_dq_axis(self):
+        # Regression test for issue #34512: for a MatMul weight of rank > 2 (e.g. [B, K, N]),
+        # per-channel weight quantization must default to the output-channel axis N (the last
+        # dimension) instead of axis 1, which is the reduction axis K for 3D weights.
+        # Note: running such a QDQ model through ORT fuses it into QLinearMatMul, whose kernel
+        # does not currently support 3D B tensors with per-channel scales (independent,
+        # pre-existing limitation on both the old and the new axis). This test checks the
+        # emitted graph only.
+        def weight_dq_axis(model_path, weight_name):
+            quantized_model = onnx.load(model_path)
+            weight_dq = next(
+                n for n in quantized_model.graph.node if n.op_type == "DequantizeLinear" and weight_name in n.input[0]
+            )
+            return next((attr.i for attr in weight_dq.attribute if attr.name == "axis"), None)
+
+        with tempfile.TemporaryDirectory() as directory:
+            # 3D weight [B=1, K=3, N=5]: K != N to catch axis mix-ups. Expected DQ axis = 2 (= N).
+            weight_3d = np.arange(1.0, 16.0, dtype=np.float32).reshape(1, 3, 5) / 15.0
+            model_3d = helper.make_model(
+                helper.make_graph(
+                    [helper.make_node("MatMul", ["input", "weight"], ["output"])],
+                    "matmul_3d_weight",
+                    [helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, 2, 3])],
+                    [helper.make_tensor_value_info("output", TensorProto.FLOAT, [1, 2, 5])],
+                    [onnx.numpy_helper.from_array(weight_3d, "weight")],
+                ),
+                opset_imports=[helper.make_opsetid("", 19)],
+                ir_version=9,
+            )
+            model_3d_fp32_path = str(Path(directory) / "model_3d.onnx")
+            model_3d_qdq_path = str(Path(directory) / "model_3d_qdq.onnx")
+            onnx.save(model_3d, model_3d_fp32_path)
+            quantize_static(
+                model_3d_fp32_path,
+                model_3d_qdq_path,
+                TestDataFeeds([{"input": np.ones((1, 2, 3), dtype=np.float32) * 0.5}]),
+                quant_format=QuantFormat.QDQ,
+                per_channel=True,
+                activation_type=QuantType.QUInt8,
+                weight_type=QuantType.QInt8,
+            )
+            self.assertEqual(weight_dq_axis(model_3d_qdq_path, "weight"), 2)
+            quantized_model = onnx.load(model_3d_qdq_path)
+            weight_scale = next(
+                onnx.numpy_helper.to_array(init)
+                for init in quantized_model.graph.initializer
+                if "weight" in init.name and init.name.endswith("scale")
+            )
+            self.assertEqual(weight_scale.size, 5)
+
+            # 2D weight [K=3, N=5] must keep axis=1 (backward compatibility).
+            model_2d = helper.make_model(
+                helper.make_graph(
+                    [helper.make_node("MatMul", ["input", "weight"], ["output"])],
+                    "matmul_2d_weight",
+                    [helper.make_tensor_value_info("input", TensorProto.FLOAT, [2, 3])],
+                    [helper.make_tensor_value_info("output", TensorProto.FLOAT, [2, 5])],
+                    [onnx.numpy_helper.from_array(weight_3d.reshape(3, 5), "weight")],
+                ),
+                opset_imports=[helper.make_opsetid("", 19)],
+                ir_version=9,
+            )
+            model_2d_fp32_path = str(Path(directory) / "model_2d.onnx")
+            model_2d_qdq_path = str(Path(directory) / "model_2d_qdq.onnx")
+            onnx.save(model_2d, model_2d_fp32_path)
+            quantize_static(
+                model_2d_fp32_path,
+                model_2d_qdq_path,
+                TestDataFeeds([{"input": np.ones((2, 3), dtype=np.float32) * 0.5}]),
+                quant_format=QuantFormat.QDQ,
+                per_channel=True,
+                activation_type=QuantType.QUInt8,
+                weight_type=QuantType.QInt8,
+            )
+            self.assertEqual(weight_dq_axis(model_2d_qdq_path, "weight"), 1)
 
 
 if __name__ == "__main__":

@@ -1287,13 +1287,21 @@ class QDQQuantizer(BaseQuantizer):
             bias_name, input_scale, weight_scale, bias_info.beta, bias_scale_dtype=bias_scale_dtype
         )
 
+        # Bias scale = input_scale * weight_scale broadcasts along the bias's last dimension
+        # (e.g. [N] scales for a 2D [M, N] Gemm bias), so the DQ axis must be the bias's last axis.
+        bias_axis = 0 if bias_scale_data.size > 1 else None
+        if bias_scale_data.size > 1:
+            bias_initializer = find_by_name(bias_name, self.model.initializer())
+            if bias_initializer is not None and len(bias_initializer.dims) > 1:
+                bias_axis = len(bias_initializer.dims) - 1
+
         quantized_value = QuantizedValue(
             bias_name,
             quantized_bias_name,
             quantized_bias_scale_name,
             quantized_bias_zp_name,
             QuantizedValueType.Initializer,
-            0 if bias_scale_data.size > 1 else None,
+            bias_axis,
             node_type=node_type,
             node_qtype=node_qtype,
         )
