@@ -18,6 +18,9 @@ namespace webgpu {
 
 using namespace onnxruntime::webgpu;
 
+inline constexpr uint32_t kQLoRASubgroupSplitKCount = 8;
+inline constexpr uint32_t kQLoRASubgroupSplitKAlignment = kQLoRASubgroupSplitKCount * 32;
+
 class SubgroupMatrixMatMulNBitsProgram final : public Program<SubgroupMatrixMatMulNBitsProgram> {
  public:
   SubgroupMatrixMatMulNBitsProgram(uint32_t nbits, SubgroupMatrixConfig config, uint32_t tile_m,

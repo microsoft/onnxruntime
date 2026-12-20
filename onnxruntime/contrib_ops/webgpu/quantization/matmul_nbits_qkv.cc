@@ -204,8 +204,8 @@ Status MatMulNBitsQkv::ComputeInternal(onnxruntime::webgpu::ComputeContext& cont
                                         M);
   const bool would_use_dp4a_unfused =
       !would_use_subgroup_unfused &&
-      CanApplyDP4AMatrixMatMulNBits(context, accuracy_level_, block_size, Nq, K, GetMaxComponents(K),
-                                    M, /*has_weight_idx_indirect=*/false, q_output);
+      CanApplyDP4AMatrixMatMulNBits(context, accuracy_level_, block_size, Nq, K, static_cast<uint32_t>(bits_),
+                                    GetMaxComponents(K), M, /*has_weight_idx_indirect=*/false, q_output);
   const bool would_use_wide_tile_unfused =
       !would_use_subgroup_unfused &&
       !would_use_dp4a_unfused &&
@@ -416,6 +416,7 @@ class MatMulNBitsQLoRAQkv final : public MatMulNBitsQkv {
     }
 
     const Tensor* a = context.Input<Tensor>(0);
+    ORT_RETURN_IF_NOT(a->Shape().NumDimensions() >= 2, "WebGPU MatMulNBitsQLoRAQkv requires A rank at least two.");
     const Tensor* skip = context.Input<Tensor>(1);
     const Tensor* norm_scale = context.Input<Tensor>(2);
     ORT_RETURN_IF_NOT(norm_scale != nullptr, "MatMulNBitsQLoRAQkv requires norm_scale.");
@@ -451,7 +452,7 @@ class MatMulNBitsQLoRAQkv final : public MatMulNBitsQkv {
     const int base_slots[] = {3, 6, 9};
     const int adapter_slots[] = {12, 16, 20};
     const auto& shape = normalized.Shape();
-    const auto m = narrow<uint32_t>(shape[shape.NumDimensions() - 2]);
+    const auto m = narrow<uint32_t>(helper.M());
     DP4AQuantizedInput quantized_input{true};
     std::optional<Tensor> packed_input;
     Tensor downs[3];
@@ -471,7 +472,7 @@ class MatMulNBitsQLoRAQkv final : public MatMulNBitsQkv {
       const bool aligned_outputs = Nq_ % 16 == 0 && Nkv_ % 16 == 0;
       const bool can_batch_dp4a = aligned_outputs && storage_buffers >= 8 &&
                                   CanApplyDP4AMatrixMatMulNBits(context, accuracy_level_, 32, 32, k_size,
-                                                                GetMaxComponents(k_size), m, false, q);
+                                                                8, GetMaxComponents(k_size), m, false, q);
       // Subgroup matrices use one fewer binding than DP4A, which also reads activation scales.
       const bool triple_subgroup = IsShortPrefillM(m) && down_config && storage_buffers >= 10;
       const bool triple_dp4a = can_batch_dp4a && storage_buffers >= 11;

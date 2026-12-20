@@ -86,11 +86,12 @@ $MAIN {
   if (row_base >= uniforms.rows) {
     return;
   }
+  let tile_rows = min(row_tile, uniforms.rows - row_base);
   let rank_local = local_idx / 32u;
   let lane = local_idx % 32u;
   var sums: array<array<f32, 8>, row_tile>;
   for (var start = 0u; start < uniforms.K32; start += 32u) {
-    for (var tile_row = 0u; tile_row < row_tile; tile_row++) {
+    for (var tile_row = 0u; tile_row < tile_rows; tile_row++) {
       let row = row_base + tile_row;
       if (local_idx < 64u && start * 2u + local_idx < uniforms.K16) {
         tile_a[tile_row][local_idx] = a.getByOffset(row * uniforms.K16 + start * 2u + local_idx);
@@ -108,7 +109,7 @@ $MAIN {
         let b0 = adapter_weight(projection, offset * 2u) ^ vec4<u32>(0x80808080u);
         let b1 = adapter_weight(projection, offset * 2u + 1u) ^ vec4<u32>(0x80808080u);
         let scale_b = adapter_scale(projection, offset);
-        for (var tile_row = 0u; tile_row < row_tile; tile_row++) {
+        for (var tile_row = 0u; tile_row < tile_rows; tile_row++) {
           let a0 = tile_a[tile_row][lane * 2u];
           let a1 = tile_a[tile_row][lane * 2u + 1u];
           let scale_a = tile_scale_a[tile_row][lane / 4u];
@@ -118,7 +119,7 @@ $MAIN {
     }
     workgroupBarrier();
   }
-  for (var tile_row = 0u; tile_row < row_tile; tile_row++) {
+  for (var tile_row = 0u; tile_row < tile_rows; tile_row++) {
     for (var rank_group = 0u; rank_group < 8u; rank_group++) {
       partials[rank_group * 4u + rank_local][lane] = sums[tile_row][rank_group];
     }

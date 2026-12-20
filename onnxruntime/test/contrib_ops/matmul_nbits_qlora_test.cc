@@ -218,9 +218,9 @@ TEST(MatMulNBitsQLoRA, BatchedDP4ADownSmallPrefill) {
   if (!contrib::webgpu::HasDP4ADeviceSupport(probe->GetDeviceId())) {
     GTEST_SKIP() << "Requires DP4A device support.";
   }
-  constexpr int64_t k = 2048, n = 16;
-  for (const auto& [batch, m] : {std::pair<int64_t, int64_t>{1, 5}, {2, 33}, {1, 128}, {1, 255}, {1, 256}}) {
-    SCOPED_TRACE(MakeString("batch=", batch, ", M=", m));
+  constexpr int64_t n = 16;
+  for (const auto& [batch, m, k] : {std::tuple<int64_t, int64_t, int64_t>{1, 5, 2048}, {2, 33, 2048}, {1, 128, 2048}, {1, 255, 3072}, {1, 256, 2048}}) {
+    SCOPED_TRACE(MakeString("batch=", batch, ", M=", m, ", K=", k));
     OpTester test("MatMulNBitsQLoRAMlp", 1, kMSDomain);
     test.AddAttribute<int64_t>("K", k);
     test.AddAttribute<int64_t>("N", n);
@@ -234,7 +234,7 @@ TEST(MatMulNBitsQLoRA, BatchedDP4ADownSmallPrefill) {
     for (int64_t row = 0; row < batch * m; ++row) {
       const float value = 1.0f + static_cast<float>(row % 3) * 0.25f;
       std::fill_n(x.begin() + row * k, k, MLFloat16(value));
-      std::fill_n(expected.begin() + row * n, n, MLFloat16(4096.0f * value * value));
+      std::fill_n(expected.begin() + row * n, n, MLFloat16(static_cast<float>(k * k) / 1024.0f * value * value));
     }
     test.AddInput<MLFloat16>("A", {batch, m, k}, x);
     test.AddOptionalInputEdge<MLFloat16>();  // skip
@@ -389,6 +389,57 @@ TEST(MatMulNBitsQLoRA, FusedEmptyAdaptersRejectMalformedBaseWeights) {
   }
 }
 
+TEST(MatMulNBitsQLoRA, FusedActiveAdaptersRejectRankOneInput) {
+  constexpr int64_t k = 32, n = 16;
+  for (const bool qkv : {false, true}) {
+    SCOPED_TRACE(qkv ? "QKV" : "MLP");
+    OpTester test(qkv ? "MatMulNBitsQLoRAQkv" : "MatMulNBitsQLoRAMlp", 1, kMSDomain);
+    test.AddAttribute<int64_t>("K", k);
+    if (qkv) {
+      test.AddAttribute<int64_t>("Nq", n);
+      test.AddAttribute<int64_t>("Nkv", n);
+    } else {
+      test.AddAttribute<int64_t>("N", n);
+      test.AddAttribute("activation", "silu");
+    }
+    test.AddAttribute<int64_t>("bits", 4);
+    test.AddAttribute<int64_t>("block_size", 32);
+    test.AddAttribute<int64_t>("lora_bits", 8);
+    test.AddAttribute<int64_t>("lora_block_size", 32);
+    test.AddInput<float>("A", {k}, std::vector<float>(k, 1.0f));
+    test.AddOptionalInputEdge<float>();
+    if (qkv) {
+      test.AddInput<float>("norm_scale", {k}, std::vector<float>(k, 1.0f));
+    } else {
+      test.AddOptionalInputEdge<float>();
+    }
+    const int projection_count = qkv ? 3 : 2;
+    for (int i = 0; i < projection_count; ++i) {
+      const auto suffix = std::to_string(i);
+      test.AddInput<uint8_t>(("weight_" + suffix).c_str(), {n, 1, 16}, std::vector<uint8_t>(n * 16, 0x99), true);
+      test.AddInput<float>(("scales_" + suffix).c_str(), {n, 1}, std::vector<float>(n, 0.03125f), true);
+      test.AddOptionalInputEdge<float>();
+    }
+    for (int i = 0; i < projection_count; ++i) {
+      const auto suffix = std::to_string(i);
+      test.AddInput<uint8_t>(("lora_A_" + suffix).c_str(), {32, 1, 32}, std::vector<uint8_t>(32 * k, 129));
+      test.AddInput<float>(("lora_A_scales_" + suffix).c_str(), {32, 1}, std::vector<float>(32, 0.03125f));
+      test.AddInput<uint8_t>(("lora_B_" + suffix).c_str(), {n, 1, 32}, std::vector<uint8_t>(n * 32, 129));
+      test.AddInput<float>(("lora_B_scales_" + suffix).c_str(), {n, 1}, std::vector<float>(n, 0.03125f));
+    }
+    if (qkv) {
+      for (const char* output : {"Q", "K", "V"}) {
+        test.AddOutput<float>(output, {n}, std::vector<float>(n));
+      }
+    } else {
+      test.AddOutput<float>("Y", {n}, std::vector<float>(n));
+    }
+    std::vector<std::unique_ptr<IExecutionProvider>> eps;
+    eps.push_back(DefaultWebGpuExecutionProvider());
+    test.Run(OpTester::ExpectResult::kExpectFailure, "requires A rank at least two", {}, nullptr, &eps);
+  }
+}
+
 #ifndef ORT_NO_EXCEPTIONS
 TEST(MatMulNBitsQLoRA, RejectsUnsupportedWebGpuConfigurations) {
   struct Config {
@@ -495,6 +546,66 @@ TEST(MatMulNBitsQLoRA, PrefillSubgroupMatrixCancellation) {
     const auto logs = testing::internal::GetCapturedStderr();
     EXPECT_NE(logs.find("SubgroupMatrixMatMulNBitsQLoRAUp"), std::string::npos) << logs;
   }
+#endif
+}
+
+TEST(MatMulNBitsQLoRA, PrefillSubgroupMatrixSplitKCancellation) {
+#if defined(ORT_USE_EP_API_ADAPTERS)
+  GTEST_SKIP() << "Requires direct adapter capability inspection.";
+#else
+  auto ep = DefaultWebGpuExecutionProvider();
+  ASSERT_NE(ep, nullptr);
+  const auto& gpu = webgpu::WebGpuContextFactory::GetContext(ep->GetDeviceId());
+  const auto& info = gpu.AdapterInfo();
+  const auto& configs = gpu.SubgroupMatrixConfigs();
+  constexpr auto kF16 = wgpu::SubgroupMatrixComponentType::F16;
+  constexpr auto kF32 = wgpu::SubgroupMatrixComponentType::F32;
+  using webgpu::detail::SelectSubgroupMatrixConfigFromAdapterConfigs;
+  if (!gpu.DeviceHasFeature(wgpu::FeatureName::ChromiumExperimentalSubgroupMatrix) ||
+      !SelectSubgroupMatrixConfigFromAdapterConfigs(
+          {configs.configs, configs.configCount}, info.subgroupMinSize, info.subgroupMaxSize,
+          gpu.DeviceHasFeature(wgpu::FeatureName::SubgroupSizeControl),
+          {{kF16, kF32, 8, 8, 8, 32, false}})) {
+    GTEST_SKIP() << "Requires an 8x8x8 FP16-input, FP32-result subgroup matrix.";
+  }
+
+  constexpr int64_t m = 33, n = 16, k = 4096;
+  constexpr int64_t split_size = k / 8;
+  std::vector<MLFloat16> a_scales(k, MLFloat16(0.0f));
+  std::vector<uint8_t> aq(32 * k, 128);
+  // Rank zero sums to 2048.5 in the first split and -2048 in the second.
+  // Storing either partial in FP16 before summing loses the expected 0.5.
+  aq[0] = aq[32] = 129;
+  aq[split_size] = 127;
+  a_scales[0] = a_scales[split_size / 32] = MLFloat16(2048.0f);
+  a_scales[1] = MLFloat16(0.5f);
+  std::vector<uint8_t> bq(n * 32, 128);
+  for (int64_t col = 0; col < n; ++col) {
+    bq[col * 32] = 129;
+  }
+
+  OpTester test("MatMulNBitsQLoRA", 1, kMSDomain);
+  test.AddAttribute<int64_t>("K", k);
+  test.AddAttribute<int64_t>("N", n);
+  test.AddAttribute<int64_t>("accuracy_level", 4);
+  test.AddInput<MLFloat16>("X", {1, m, k}, std::vector<MLFloat16>(m * k, MLFloat16(1.0f)));
+  test.AddInput<uint8_t>("W", {n, k / 32, 16}, std::vector<uint8_t>(n * k / 2, 0x88), true);
+  test.AddInput<MLFloat16>("S", {n, k / 32}, std::vector<MLFloat16>(n * k / 32, MLFloat16(1.0f)), true);
+  test.AddInput<uint8_t>("AQ", {32, k / 32, 32}, aq);
+  test.AddInput<MLFloat16>("AS", {32, k / 32}, a_scales);
+  test.AddInput<uint8_t>("BQ", {n, 1, 32}, bq);
+  test.AddInput<MLFloat16>("BS", {n, 1}, std::vector<MLFloat16>(n, MLFloat16(1.0f)));
+  test.AddOutput<MLFloat16>("Y", {1, m, n}, std::vector<MLFloat16>(m * n, MLFloat16(0.5f)));
+
+  SessionOptions session_options;
+  session_options.session_log_severity_level = static_cast<int>(logging::Severity::kINFO);
+  ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  std::vector<std::unique_ptr<IExecutionProvider>> eps;
+  eps.push_back(std::move(ep));
+  testing::internal::CaptureStderr();
+  test.Run(session_options, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &eps);
+  const auto logs = testing::internal::GetCapturedStderr();
+  EXPECT_NE(logs.find("SubgroupMatrixMatMulNBitsSplitK"), std::string::npos) << logs;
 #endif
 }
 

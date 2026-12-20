@@ -205,7 +205,9 @@ std::string BuildInt8MatMulNBitsModel(int64_t n, int64_t k, const std::vector<ui
 
 #if USE_FPA_INTB_GEMM
 TEST(MatMulNBitsFpAIntBLayout, W8A8PreservesNonFiniteProjection) {
-  if (GetCudaArchitecture() != 1200) GTEST_SKIP() << "W8A8 prefill requires SM 12.0";
+  if (GetCudaArchitecture() != 1200 && GetCudaArchitecture() != 890) {
+    GTEST_SKIP() << "W8A8 prefill requires SM 12.0 or SM 8.9";
+  }
   auto ep = DefaultCudaExecutionProvider();
   if (!ep) GTEST_SKIP() << "CUDA EP is unavailable";
 

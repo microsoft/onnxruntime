@@ -10,6 +10,7 @@
 #include "core/common/safeint.h"
 #include "core/providers/cpu/math/matmul_helper.h"
 #include "core/providers/webgpu/shader_helper.h"
+#include "core/providers/webgpu/vendor/intel/intel_device_info.h"
 #include "core/providers/webgpu/webgpu_supported_types.h"
 
 namespace onnxruntime::contrib::webgpu {
@@ -18,14 +19,14 @@ bool ShouldBatchQLoRADownForPrefill(onnxruntime::webgpu::ComputeContext& context
   if (IsShortPrefillM(m)) {
     return true;
   }
-  // On D3D12 wave32, batching also wins for long prefill on Lunar Lake and
+  // On D3D12 wave32, batching also helps long prefill on Intel Xe2/Xe3 LP and
   // on adapters using the 16x16x16 subgroup matrix path.
   if (m <= kMinMForTileOptimization || !x.IsDataType<MLFloat16>() ||
       context.EnableMatmulFp32Accumulation() || context.AdapterInfo().subgroupMaxSize != 32 ||
       context.AdapterInfo().backendType != wgpu::BackendType::D3D12) {
     return false;
   }
-  if (context.AdapterInfo().architecture == std::string_view{"xe-2lpg"}) {
+  if (onnxruntime::webgpu::intel::HwSubgroups(context.AdapterInfo().architecture) != 0) {
     return true;
   }
   constexpr auto kF16 = wgpu::SubgroupMatrixComponentType::F16;
@@ -143,6 +144,7 @@ Status ApplyMultiQLoRADown(onnxruntime::webgpu::ComputeContext& context,
                            uint32_t rows, uint32_t k) {
   ORT_RETURN_IF_NOT(quantized_x.values && quantized_x.scales,
                     "Batched QLoRA down requires quantized activation and scales.");
+  ORT_RETURN_IF_NOT(k != 0 && k % 128 == 0, "Batched QLoRA down requires complete DP4A blocks.");
   const bool triple = weights2 != nullptr;
   ORT_RETURN_IF_NOT(!triple || (scales2 != nullptr && output2 != nullptr),
                     "Invalid triple QLoRA down inputs.");
@@ -155,10 +157,10 @@ Status ApplyMultiQLoRADown(onnxruntime::webgpu::ComputeContext& context,
                         (!triple || (weights2->Shape() == weight_shape && scales2->Shape() == scale_shape &&
                                      output2->Shape().Size() == static_cast<int64_t>(rows) * 32)),
                     "Invalid batched QLoRA down shapes.");
-  const bool tiled_rows = rows >= 128 && rows % 4u == 0 && k == 2048;
+  const bool tiled_rows = rows >= 128 && k >= 2048;
   QLoRABatchedDownProgram program(tiled_rows, triple);
   program.SetWorkgroupSize(128);
-  program.SetDispatchGroupSize(rows / (tiled_rows ? 4u : 1u) * (triple ? 3u : 2u));
+  program.SetDispatchGroupSize(CeilDiv(rows, tiled_rows ? 4u : 1u) * (triple ? 3u : 2u));
   program.AddInputs({{&*quantized_x.values, ProgramTensorMetadataDependency::Type, 4},
                      {&*quantized_x.scales, ProgramTensorMetadataDependency::Type},
                      {weights0, ProgramTensorMetadataDependency::Type, 16},
@@ -271,12 +273,11 @@ class MatMulNBitsQLoRA final : public WebGpuKernel {
     const auto rank_a = aq->Shape()[0];
     const auto blocks_b = bq->Shape()[1];
     if (y->Shape().Size() == 0) return Status::OK();
-    DP4AQuantizedInput local_quantized_input{helper.M() > 1};
-    DP4AQuantizedInput* quantized_x = shared_quantized_x ? shared_quantized_x : &local_quantized_input;
     if (blocks_b == 0) {
-      return ApplyMatMulNBits(x, w, s, nullptr, nullptr, k, n, 32, accuracy_level, 4, context, y,
-                              0, nullptr, 0, quantized_x);
+      return ApplyMatMulNBits(x, w, s, nullptr, nullptr, k, n, 32, accuracy_level, 4, context, y);
     }
+    DP4AQuantizedInput local_quantized_input{helper.M() > 1 && rank_a != 0};
+    DP4AQuantizedInput* quantized_x = shared_quantized_x ? shared_quantized_x : &local_quantized_input;
     ORT_RETURN_IF_NOT((rank_a == 0 || as->Shape() == TensorShape({32, k / 32})) &&
                           bs->Shape() == TensorShape({n, 1}),
                       "Invalid adapter scales shape.");
@@ -293,7 +294,7 @@ class MatMulNBitsQLoRA final : public WebGpuKernel {
     // ApplyQLoRAOutput after computing the base projection and T.
     const bool fuse_up = m > kMinMForTileOptimization;
     // The joint down shader must preserve the base projection's DP4A selection.
-    const bool base_dp4a = CanApplyDP4AMatrixMatMulNBits(context, accuracy_level, 32, n_u32, k_u32, 4, m, false, y);
+    const bool base_dp4a = CanApplyDP4AMatrixMatMulNBits(context, accuracy_level, 32, n_u32, k_u32, 4, GetMaxComponents(k_u32), m, false, y);
     std::optional<SubgroupMatrixConfig> base_subgroup_matrix_config;
     if (rank_a != 0 && fuse_up &&
         CanApplySubgroupMatrixMatMulNBits(context, 32, batch_count, n_u32, k_u32, 4,
@@ -348,7 +349,7 @@ class MatMulNBitsQLoRA final : public WebGpuKernel {
       ORT_RETURN_IF_ERROR(ApplySubgroupMatrixMatMulNBits(
           x, aq, as, nullptr, nullptr, m, 32, k_u32, 8, k_u32 / 32,
           *down_config, context, &t, 0, nullptr, nullptr, nullptr, nullptr, nullptr, 32,
-          x->IsDataType<MLFloat16>() && (k == 8192 || k == 3072)));
+          x->IsDataType<MLFloat16>() && k >= 3072 && k % kQLoRASubgroupSplitKAlignment == 0));
     } else {
       ORT_RETURN_IF_ERROR(ApplyMatMulNBits(x, aq, as, nullptr, nullptr, k, 32, 32, down_accuracy, 8, context, &t, 0,
                                            nullptr, 0, quantized_x));

@@ -315,8 +315,8 @@ Status MatMulNBitsMlp::ComputeInternal(onnxruntime::webgpu::ComputeContext& cont
                                         subgroup_matrix_config,
                                         M);
   const bool would_use_dp4a_unfused =
-      CanApplyDP4AMatrixMatMulNBits(context, accuracy_level_, block_size, N, K, components_a,
-                                    M, /*has_weight_idx_indirect=*/false, y);
+      CanApplyDP4AMatrixMatMulNBits(context, accuracy_level_, block_size, N, K, static_cast<uint32_t>(bits_),
+                                    components_a, M, /*has_weight_idx_indirect=*/false, y);
   const bool would_use_wide_tile_unfused =
       CanApplyWideTileMatMulNBits(M,
                                   K,
@@ -567,6 +567,7 @@ class MatMulNBitsQLoRAMlp final : public MatMulNBitsMlp {
     }
 
     const Tensor* a = context.Input<Tensor>(0);
+    ORT_RETURN_IF_NOT(a->Shape().NumDimensions() >= 2, "WebGPU MatMulNBitsQLoRAMlp requires A rank at least two.");
     const Tensor* skip = context.Input<Tensor>(1);
     const Tensor* norm_scale = context.Input<Tensor>(2);
     ORT_RETURN_IF(skip != nullptr && norm_scale == nullptr,
@@ -601,7 +602,7 @@ class MatMulNBitsQLoRAMlp final : public MatMulNBitsMlp {
     Tensor gate = context.CreateGPUTensor(a->DataType(), helper.OutputShape());
     Tensor up = context.CreateGPUTensor(a->DataType(), helper.OutputShape());
     std::optional<Tensor> packed_subgroup_input;
-    const uint32_t m = narrow<uint32_t>(projection_input->Shape()[projection_input->Shape().NumDimensions() - 2]);
+    const auto m = narrow<uint32_t>(helper.M());
     DP4AQuantizedInput shared_quantized_x{true};
     bool down_projections_applied = false;
     // Keep decode-sized M on the default path; the batched subgroup path is slower there.
@@ -622,6 +623,12 @@ class MatMulNBitsQLoRAMlp final : public MatMulNBitsMlp {
           context, {{component_type, wgpu::SubgroupMatrixComponentType::F32, 8, 8, 8, 32, false}});
       // The batched shader needs seven storage buffers; WebGPU guarantees eight.
       if (down_config.has_value()) {
+        ORT_RETURN_IF_ERROR(ValidateQLoRABaseWeights(context.Input<Tensor>(3), context.Input<Tensor>(4), K_, N_));
+        ORT_RETURN_IF_ERROR(ValidateQLoRABaseWeights(context.Input<Tensor>(6), context.Input<Tensor>(7), K_, N_));
+        const TensorShape up_scale_shape{N_, 1};
+        ORT_RETURN_IF_NOT(context.Input<Tensor>(12)->Shape() == up_scale_shape &&
+                              context.Input<Tensor>(16)->Shape() == up_scale_shape,
+                          "Invalid adapter scales shape.");
         ORT_RETURN_IF_ERROR(ApplyBatchedSubgroupMatrixQLoRADown(
             projection_input,
             context.Input<Tensor>(9), context.Input<Tensor>(10), &t_gate,
@@ -638,7 +645,7 @@ class MatMulNBitsQLoRAMlp final : public MatMulNBitsMlp {
             &t_up, up_lora_b, nullptr, nullptr, context.Input<Tensor>(16)));
         down_projections_applied = true;
       } else if (CanApplyDP4AMatrixMatMulNBits(context, accuracy_level_, 32, 32, narrow<uint32_t>(K_),
-                                               GetMaxComponents(narrow<uint32_t>(K_)), m, false, &t_gate)) {
+                                               8, GetMaxComponents(narrow<uint32_t>(K_)), m, false, &t_gate)) {
         ORT_RETURN_IF_ERROR(EnsureDP4AQuantizedInput(projection_input, rows / m, m, narrow<uint32_t>(K_),
                                                      context, shared_quantized_x));
         ORT_RETURN_IF_ERROR(ApplyBatchedQLoRADown(

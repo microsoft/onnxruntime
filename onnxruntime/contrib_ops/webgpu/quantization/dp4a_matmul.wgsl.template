@@ -14,16 +14,17 @@
 #param qc_wave128
 #param has_weight_idx
 #param has_weight_idx_indirect
+#param per_channel
 
 #use .getByOffset .setByOffset
 
 #if !per_vec4_qlora_up
-fn write_qlora_outputs(offset: u32, value0: vec4<output_element_t>, value1: vec4<output_element_t>,
+fn write_qlora_outputs(offset: u32, tile_row: u32, value0: vec4<output_element_t>, value1: vec4<output_element_t>,
                        value2: vec4<output_element_t>, value3: vec4<output_element_t>) {
 #if has_qlora_up
   let row = (offset * 4u) / uniforms.N;
   let col = (offset * 4u) % uniforms.N;
-  let delta = qlora_delta16(row, col);
+  let delta = qlora_delta16(row, col, tile_row);
   output.setByOffset(offset, value0 + delta[0]);
   output.setByOffset(offset + 1u, value1 + delta[1]);
   output.setByOffset(offset + 2u, value2 + delta[2]);
@@ -75,6 +76,10 @@ fn write_qlora_output(offset: u32, value: vec4<output_element_t>) {
 // The medium size matmul is implemented using dot4I8Packed, so the inputs for
 // this shader require A to be int8 quantized with block size 128. B is regular
 // matmulnbits input with block size 32.
+//
+// per_channel: one quantization block per B column, possibly padded beyond K (B rows are
+// uniforms.b_k16 16-value units long). Each 128-value A block is summed in int32 and scaled
+// into f32 by its A scale; the B scales apply after the K loop.
 
 #if qc_wave128
 const tile_m = 128;
@@ -91,12 +96,19 @@ const tile_size_k_vec = 2;
 
 // Shared memory
 var<workgroup> tile_A : array<array<vec4<u32>, tile_m>, tile_size_k_vec>;                     // tile_m x 32
-var<workgroup> scale_A : array<scales_a_element_t, tile_m>;                                     // tile_m x 1
+var<workgroup> scale_A : array<dp4a_scale_a_t, tile_m>;                                     // tile_m x 1
 var<workgroup> tile_B : array<array<vec4<u32>, tile_n>, tile_size_k_vec>;                     // tile_n x 32
+#if !per_channel
 var<workgroup> scale_B : array<output_element_t, tile_n>;                                     // tile_n x 1
+#endif
 
-#if has_zero_points
+#if has_zero_points && !per_channel
     var<workgroup> zeroes : array<i32, tile_n>;
+#endif
+#if per_channel
+#if has_zero_points && n_bits == 8
+var<workgroup> zero_offsets : array<vec4<f32>, tile_n / 4>;
+#endif
 #endif
 
 fn loadSHMA(batch:u32, a_global_base:u32, kidx_v:u32, row: u32, col: u32)
@@ -110,7 +122,7 @@ fn loadSHMA(batch:u32, a_global_base:u32, kidx_v:u32, row: u32, col: u32)
     // A 128-value quantization block shares its scale across four 32-value K tiles.
     if (col == 0 && kidx_v % 8u == 0u)
     {
-        scale_A[row] = scales_a.getByOffset(batch*uniforms.M*(uniforms.K/128) + a_global*(uniforms.K/128) + kidx_v/8);
+        scale_A[row] = dp4a_scale_a_t(scales_a.getByOffset(batch*uniforms.M*(uniforms.K/128) + a_global*(uniforms.K/128) + kidx_v/8));
     }
 }
 
@@ -128,21 +140,27 @@ fn loadSHMA(batch:u32, a_global_base:u32, kidx_v:u32, row: u32, col: u32)
 #else
         let actual_weight_idx = uniforms.weight_idx;
 #endif
-        let b_weight_offset = actual_weight_idx * uniforms.N * uniforms.K16;
-        let b_value = b.getByOffset(b_weight_offset + b_global * uniforms.K16 + kidx_v + col);
+        let b_weight_offset = actual_weight_idx * uniforms.N * uniforms.b_k16;
+        let b_value = b.getByOffset(b_weight_offset + b_global * uniforms.b_k16 + kidx_v + col);
 #else
         const actual_weight_idx : u32 = 0;
-        let b_value = b.getByOffset(b_global * uniforms.K16+kidx_v + col);
+        let b_value = b.getByOffset(b_global * uniforms.b_k16+kidx_v + col);
 #endif
+#if per_channel
+        const block_idx = 0u;
+#else
         let block_idx = kidx_v/(block_size/16);
+#endif
         let zero = mm_read_zero(actual_weight_idx, b_global, block_idx, uniforms.N, uniforms.zero_blocks_per_col);
         tile_B[col][row] = DequantizedFrom4BitsTo8Bits(b_value, zero);
+#if !per_channel
         if (col == 0)
         {
             // kidx_v - each kidx_v covers 16 values of k
             let b_scale_offset = actual_weight_idx * uniforms.N * (uniforms.K/block_size);
             scale_B[row] = scales_b.getByOffset(b_scale_offset + b_global*(uniforms.K/block_size) + block_idx);
         }
+#endif
     }
 #endif
 
@@ -161,14 +179,15 @@ fn loadSHMA(batch:u32, a_global_base:u32, kidx_v:u32, row: u32, col: u32)
 #else
         let actual_weight_idx = uniforms.weight_idx;
 #endif
-        let b_weight_offset = actual_weight_idx * uniforms.N * uniforms.K16;
-        let b_value = b.getByOffset(b_weight_offset + b_global * uniforms.K16 + kidx_v + col);
+        let b_weight_offset = actual_weight_idx * uniforms.N * uniforms.b_k16;
+        let b_value = b.getByOffset(b_weight_offset + b_global * uniforms.b_k16 + kidx_v + col);
 #else
         const actual_weight_idx : u32 = 0;
         const b_weight_offset : u32 = 0;
-        let b_value = b.getByOffset(b_global * uniforms.K16 + kidx_v + col);
+        let b_value = b.getByOffset(b_global * uniforms.b_k16 + kidx_v + col);
 #endif
         tile_B[col][row] = AlignWithZeroPoint(b_value);
+#if !per_channel
         if (col == 0)
         {
             // kidx_v - each kidx_v covers 16 values of k
@@ -179,6 +198,7 @@ fn loadSHMA(batch:u32, a_global_base:u32, kidx_v:u32, row: u32, col: u32)
             zeroes[row] = mm_read_zero(actual_weight_idx, b_global, block_idx, uniforms.N, uniforms.zero_blocks_per_col);
 #endif
         }
+#endif
     }
 #endif
 
@@ -196,12 +216,12 @@ fn loadSHMA(batch:u32, a_global_base:u32, kidx_v:u32, row: u32, col: u32)
 #else
         let actual_weight_idx = uniforms.weight_idx;
 #endif
-        let b_weight_offset = actual_weight_idx * uniforms.N * uniforms.K16;
-        let b_value = b.getByOffset(b_weight_offset + b_global * uniforms.K16 + kidx_v + col);
+        let b_weight_offset = actual_weight_idx * uniforms.N * uniforms.b_k16;
+        let b_value = b.getByOffset(b_weight_offset + b_global * uniforms.b_k16 + kidx_v + col);
 #else
         const actual_weight_idx : u32 = 0;
         const b_weight_offset : u32 = 0;
-        let b_value = b.getByOffset(b_global * uniforms.K16 + kidx_v + col);
+        let b_value = b.getByOffset(b_global * uniforms.b_k16 + kidx_v + col);
 #endif
         let block_idx = kidx_v/(block_size/16);
 #if has_zero_points
@@ -213,6 +233,24 @@ fn loadSHMA(batch:u32, a_global_base:u32, kidx_v:u32, row: u32, col: u32)
         let b_scale_offset = actual_weight_idx * uniforms.N * (uniforms.K/block_size);
         scale_B[row] = scales_b.getByOffset(b_scale_offset + b_global*(uniforms.K/block_size) + block_idx);
     }
+#endif
+
+#if per_channel
+fn scales_b4(col: u32) -> vec4<f32>
+{
+    return vec4<f32>(f32(scales_b.getByOffset(col)), f32(scales_b.getByOffset(col + 1u)),
+                     f32(scales_b.getByOffset(col + 2u)), f32(scales_b.getByOffset(col + 3u)));
+}
+
+#if has_zero_points && n_bits == 8
+fn zero_point_offsets(col: u32) -> vec4<f32>
+{
+    return vec4<f32>(vec4<i32>(mm_read_zero(0u, col, 0u, uniforms.N, uniforms.zero_blocks_per_col),
+                               mm_read_zero(0u, col + 1u, 0u, uniforms.N, uniforms.zero_blocks_per_col),
+                               mm_read_zero(0u, col + 2u, 0u, uniforms.N, uniforms.zero_blocks_per_col),
+                               mm_read_zero(0u, col + 3u, 0u, uniforms.N, uniforms.zero_blocks_per_col)) - 128);
+}
+#endif
 #endif
 
 // Precision of the cross-tile accumulator, selected by the
@@ -248,7 +286,9 @@ $MAIN {
     let up_row = u32(local_idx / 4u);
     let up_a_rank4 = u32(local_idx % 4u) * 2u;
     let up_global_row = batch * uniforms.M + a_global_base + up_row;
-    stage_qlora_a(up_global_row, up_row, up_a_rank4);
+    if (a_global_base + up_row < uniforms.M) {
+        stage_qlora_a(up_global_row, up_row, up_a_rank4);
+    }
 #endif
     let up_col = u32(local_idx / 4u);
     let up_rank4 = u32(local_idx % 4u) * 2u;
@@ -286,10 +326,30 @@ $MAIN {
     }
     var lane_outputs: array<acc_element_t, 16>;
 #else
+#if per_channel
+    // int32 sums of the current 128-value A block, and the f32 total of the scaled blocks.
+    var lane_iacc1: vec4<i32>;
+    var lane_iacc2: vec4<i32>;
+    var lane_iacc3: vec4<i32>;
+    var lane_iacc4: vec4<i32>;
+    var lane_facc1: vec4<f32>;
+    var lane_facc2: vec4<f32>;
+    var lane_facc3: vec4<f32>;
+    var lane_facc4: vec4<f32>;
+#if has_zero_points && n_bits == 8
+    // B is offset by 128 rather than by its zero point. Each block sum is corrected with this lane's A sum
+    // before it is scaled; all terms are integers below 2^24, so the correction is exact in f32.
+    var lane_a_sum: i32;
+    if (local_idx < tile_n / 4) {
+        zero_offsets[local_idx] = zero_point_offsets(b_global_base + local_idx * 4);
+    }
+#endif
+#else
     var lane_output1: vec4<acc_element_t>;
     var lane_output2: vec4<acc_element_t>;
     var lane_output3: vec4<acc_element_t>;
     var lane_output4: vec4<acc_element_t>;
+#endif
 #endif
     // K's vectorization is 16 items per index. See input_a/input_b.
     // tile_size_k_vec - is the k tile size in vectorized space (1/16). That is
@@ -318,7 +378,80 @@ $MAIN {
         // Step 1: Load from shared memory into registers across entire subgroup.
         var own_a0: vec4<u32> = tile_A[0][base_A + a_idx];
         var own_a1: vec4<u32> = tile_A[1][base_A + a_idx];
-        var own_scale_a: scales_a_element_t = scale_A[base_A + a_idx];
+#if per_channel
+#if has_zero_points && n_bits == 8
+        lane_a_sum += DP8AI(own_a0, vec4<u32>(0x01010101u), own_a1, vec4<u32>(0x01010101u));
+#endif
+        if (sg_size == 16)
+        {
+            var own_b0: vec4<u32> = tile_B[0][base_B + sg_id];
+            var own_b1: vec4<u32> = tile_B[1][base_B + sg_id];
+            lane_iacc1[0] += DP8AI(own_a0, subgroupShuffle(own_b0, 0), own_a1, subgroupShuffle(own_b1, 0));
+            lane_iacc1[1] += DP8AI(own_a0, subgroupShuffle(own_b0, 1), own_a1, subgroupShuffle(own_b1, 1));
+            lane_iacc1[2] += DP8AI(own_a0, subgroupShuffle(own_b0, 2), own_a1, subgroupShuffle(own_b1, 2));
+            lane_iacc1[3] += DP8AI(own_a0, subgroupShuffle(own_b0, 3), own_a1, subgroupShuffle(own_b1, 3));
+
+            lane_iacc2[0] += DP8AI(own_a0, subgroupShuffle(own_b0, 4), own_a1, subgroupShuffle(own_b1, 4));
+            lane_iacc2[1] += DP8AI(own_a0, subgroupShuffle(own_b0, 5), own_a1, subgroupShuffle(own_b1, 5));
+            lane_iacc2[2] += DP8AI(own_a0, subgroupShuffle(own_b0, 6), own_a1, subgroupShuffle(own_b1, 6));
+            lane_iacc2[3] += DP8AI(own_a0, subgroupShuffle(own_b0, 7), own_a1, subgroupShuffle(own_b1, 7));
+
+            lane_iacc3[0] += DP8AI(own_a0, subgroupShuffle(own_b0, 8), own_a1, subgroupShuffle(own_b1, 8));
+            lane_iacc3[1] += DP8AI(own_a0, subgroupShuffle(own_b0, 9), own_a1, subgroupShuffle(own_b1, 9));
+            lane_iacc3[2] += DP8AI(own_a0, subgroupShuffle(own_b0, 10), own_a1, subgroupShuffle(own_b1, 10));
+            lane_iacc3[3] += DP8AI(own_a0, subgroupShuffle(own_b0, 11), own_a1, subgroupShuffle(own_b1, 11));
+
+            lane_iacc4[0] += DP8AI(own_a0, subgroupShuffle(own_b0, 12), own_a1, subgroupShuffle(own_b1, 12));
+            lane_iacc4[1] += DP8AI(own_a0, subgroupShuffle(own_b0, 13), own_a1, subgroupShuffle(own_b1, 13));
+            lane_iacc4[2] += DP8AI(own_a0, subgroupShuffle(own_b0, 14), own_a1, subgroupShuffle(own_b1, 14));
+            lane_iacc4[3] += DP8AI(own_a0, subgroupShuffle(own_b0, 15), own_a1, subgroupShuffle(own_b1, 15));
+        }
+        else
+        {
+            lane_iacc1[0] += DP8AI(own_a0, tile_B[0][base_B + 0], own_a1, tile_B[1][base_B + 0]);
+            lane_iacc1[1] += DP8AI(own_a0, tile_B[0][base_B + 1], own_a1, tile_B[1][base_B + 1]);
+            lane_iacc1[2] += DP8AI(own_a0, tile_B[0][base_B + 2], own_a1, tile_B[1][base_B + 2]);
+            lane_iacc1[3] += DP8AI(own_a0, tile_B[0][base_B + 3], own_a1, tile_B[1][base_B + 3]);
+
+            lane_iacc2[0] += DP8AI(own_a0, tile_B[0][base_B + 4], own_a1, tile_B[1][base_B + 4]);
+            lane_iacc2[1] += DP8AI(own_a0, tile_B[0][base_B + 5], own_a1, tile_B[1][base_B + 5]);
+            lane_iacc2[2] += DP8AI(own_a0, tile_B[0][base_B + 6], own_a1, tile_B[1][base_B + 6]);
+            lane_iacc2[3] += DP8AI(own_a0, tile_B[0][base_B + 7], own_a1, tile_B[1][base_B + 7]);
+
+            lane_iacc3[0] += DP8AI(own_a0, tile_B[0][base_B + 8], own_a1, tile_B[1][base_B + 8]);
+            lane_iacc3[1] += DP8AI(own_a0, tile_B[0][base_B + 9], own_a1, tile_B[1][base_B + 9]);
+            lane_iacc3[2] += DP8AI(own_a0, tile_B[0][base_B + 10], own_a1, tile_B[1][base_B + 10]);
+            lane_iacc3[3] += DP8AI(own_a0, tile_B[0][base_B + 11], own_a1, tile_B[1][base_B + 11]);
+
+            lane_iacc4[0] += DP8AI(own_a0, tile_B[0][base_B + 12], own_a1, tile_B[1][base_B + 12]);
+            lane_iacc4[1] += DP8AI(own_a0, tile_B[0][base_B + 13], own_a1, tile_B[1][base_B + 13]);
+            lane_iacc4[2] += DP8AI(own_a0, tile_B[0][base_B + 14], own_a1, tile_B[1][base_B + 14]);
+            lane_iacc4[3] += DP8AI(own_a0, tile_B[0][base_B + 15], own_a1, tile_B[1][base_B + 15]);
+        }
+        // After the last K tile of a 128-value A block, scale its sums and restart them.
+        if ((kidx_v + tile_size_k_vec) % 8u == 0u)
+        {
+            let block_scale_a = f32(scale_A[base_A + a_idx]);
+#if has_zero_points && n_bits == 8
+            let a_sum = f32(lane_a_sum);
+            lane_facc1 += (vec4<f32>(lane_iacc1) - zero_offsets[base_B / 4] * a_sum) * block_scale_a;
+            lane_facc2 += (vec4<f32>(lane_iacc2) - zero_offsets[base_B / 4 + 1] * a_sum) * block_scale_a;
+            lane_facc3 += (vec4<f32>(lane_iacc3) - zero_offsets[base_B / 4 + 2] * a_sum) * block_scale_a;
+            lane_facc4 += (vec4<f32>(lane_iacc4) - zero_offsets[base_B / 4 + 3] * a_sum) * block_scale_a;
+            lane_a_sum = 0;
+#else
+            lane_facc1 += vec4<f32>(lane_iacc1) * block_scale_a;
+            lane_facc2 += vec4<f32>(lane_iacc2) * block_scale_a;
+            lane_facc3 += vec4<f32>(lane_iacc3) * block_scale_a;
+            lane_facc4 += vec4<f32>(lane_iacc4) * block_scale_a;
+#endif
+            lane_iacc1 = vec4<i32>(0);
+            lane_iacc2 = vec4<i32>(0);
+            lane_iacc3 = vec4<i32>(0);
+            lane_iacc4 = vec4<i32>(0);
+        }
+#else
+        var own_scale_a: dp4a_scale_a_t = scale_A[base_A + a_idx];
 
 #if has_zero_points && n_bits == 8
  #if is_qualcomm
@@ -482,6 +615,7 @@ $MAIN {
         }
  #endif
 #endif
+#endif  // per_channel
         workgroupBarrier();
     }
 
@@ -503,6 +637,12 @@ $MAIN {
     // This creates a shader requirement that uniforms.N % 16 == 0
     if (a_global < uniforms.M && b_global < uniforms.N)
     {
+#if per_channel
+        let lane_output1 = vec4<acc_element_t>(lane_facc1 * scales_b4(b_global));
+        let lane_output2 = vec4<acc_element_t>(lane_facc2 * scales_b4(b_global + 4));
+        let lane_output3 = vec4<acc_element_t>(lane_facc3 * scales_b4(b_global + 8));
+        let lane_output4 = vec4<acc_element_t>(lane_facc4 * scales_b4(b_global + 12));
+#endif
 #if is_qualcomm
  #if has_bias
         // Bias is added in acc_element_t and only downcast to output_element_t at the store,
@@ -532,7 +672,7 @@ $MAIN {
             acc_element_t(bias[b_global + 15 + b_bias_offset])
         );
 #if !per_vec4_qlora_up
-        write_qlora_outputs(output_idx,
+        write_qlora_outputs(output_idx, base_A + a_idx,
                             vec4<output_element_t>(vec4<acc_element_t>(lane_outputs[0], lane_outputs[1], lane_outputs[2], lane_outputs[3]) + bias_vec1),
                             vec4<output_element_t>(vec4<acc_element_t>(lane_outputs[4], lane_outputs[5], lane_outputs[6], lane_outputs[7]) + bias_vec2),
                             vec4<output_element_t>(vec4<acc_element_t>(lane_outputs[8], lane_outputs[9], lane_outputs[10], lane_outputs[11]) + bias_vec3),
@@ -545,7 +685,7 @@ $MAIN {
 #endif
  #else
 #if !per_vec4_qlora_up
-        write_qlora_outputs(output_idx,
+        write_qlora_outputs(output_idx, base_A + a_idx,
                             vec4<output_element_t>(vec4<acc_element_t>(lane_outputs[0], lane_outputs[1], lane_outputs[2], lane_outputs[3])),
                             vec4<output_element_t>(vec4<acc_element_t>(lane_outputs[4], lane_outputs[5], lane_outputs[6], lane_outputs[7])),
                             vec4<output_element_t>(vec4<acc_element_t>(lane_outputs[8], lane_outputs[9], lane_outputs[10], lane_outputs[11])),
@@ -587,7 +727,7 @@ $MAIN {
             acc_element_t(bias[b_global + 15 + b_bias_offset])
         );
 #if !per_vec4_qlora_up
-        write_qlora_outputs(output_idx, vec4<output_element_t>(lane_output1 + bias_vec1),
+        write_qlora_outputs(output_idx, base_A + a_idx, vec4<output_element_t>(lane_output1 + bias_vec1),
                             vec4<output_element_t>(lane_output2 + bias_vec2),
                             vec4<output_element_t>(lane_output3 + bias_vec3),
                             vec4<output_element_t>(lane_output4 + bias_vec4));
@@ -599,7 +739,7 @@ $MAIN {
 #endif
  #else
 #if !per_vec4_qlora_up
-        write_qlora_outputs(output_idx, vec4<output_element_t>(lane_output1),
+        write_qlora_outputs(output_idx, base_A + a_idx, vec4<output_element_t>(lane_output1),
                             vec4<output_element_t>(lane_output2),
                             vec4<output_element_t>(lane_output3),
                             vec4<output_element_t>(lane_output4));

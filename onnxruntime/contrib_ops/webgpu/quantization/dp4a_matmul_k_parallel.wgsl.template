@@ -56,7 +56,7 @@ var<workgroup> inter_results: array<array<acc_element_t, tile_size_k_vec>, tile_
 var<workgroup> tile_A : array<vec4<u32>, double_tile_size_k_vec>;
 // double_tile_size_k_vec * 16 / 128
 const scale_a_size_in_tile_a = double_tile_size_k_vec / 8;
-var<workgroup> scale_A : array<scales_a_element_t, scale_a_size_in_tile_a>;
+var<workgroup> scale_A : array<dp4a_scale_a_t, scale_a_size_in_tile_a>;
 
 fn loadSHMA(batch: u32, a_global: u32, kidx_v: u32, col: u32)
 {
@@ -69,7 +69,7 @@ fn loadSHMA(batch: u32, a_global: u32, kidx_v: u32, col: u32)
     if (col < scale_a_size_in_tile_a && kidx_v/8 + col < uniforms.K16/8)
     {
     // kidx_v - covers 16 values of k in input_a
-    scale_A[col] = scales_a.getByOffset(batch*uniforms.M*(uniforms.K/128) + a_global*(uniforms.K/128) + kidx_v/8 + col);
+    scale_A[col] = dp4a_scale_a_t(scales_a.getByOffset(batch*uniforms.M*(uniforms.K/128) + a_global*(uniforms.K/128) + kidx_v/8 + col));
     }
 }
 

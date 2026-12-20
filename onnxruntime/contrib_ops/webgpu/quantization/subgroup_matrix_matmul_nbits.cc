@@ -150,7 +150,8 @@ Status GenerateShaderCode8x8x8(ShaderHelper& shader, const ShaderVariableHelper&
 }
 
 Status SubgroupMatrixMatMulNBitsProgram::GenerateShaderCode(ShaderHelper& shader) const {
-  const auto& a = shader.AddInput("input_a", ShaderUsage::UseUniform | ShaderUsage::UseIndicesTypeAlias | ShaderUsage::UseValueTypeAlias);
+  const auto& a = shader.AddInput("input_a", ShaderUsage::UseUniform | ShaderUsage::UseIndicesTypeAlias |
+                                                 ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
   const auto& b = shader.AddInput("input_b", ShaderUsage::UseUniform);
   const auto& scales_b = shader.AddInput("scales_b", ShaderUsage::UseUniform);
   if (has_zero_points_) {
@@ -251,8 +252,7 @@ class SubgroupMatrixMatMulNBitsBatchedDownProgram final
   explicit SubgroupMatrixMatMulNBitsBatchedDownProgram(uint32_t count)
       : Program{"SubgroupMatrixMatMulNBitsBatchedDown"}, count_{count} {}
   Status GenerateShaderCode(ShaderHelper& shader) const override {
-    const auto& a = shader.AddInput("input_a", ShaderUsage::UseUniform | ShaderUsage::UseIndicesTypeAlias |
-                                                   ShaderUsage::UseValueTypeAlias);
+    const auto& a = shader.AddInput("input_a", ShaderUsage::UseUniform | ShaderUsage::UseElementTypeAlias);
     const auto& b = shader.AddInput("input_b", ShaderUsage::UseUniform);
     const auto& scales_b = shader.AddInput("scales_b", ShaderUsage::UseUniform);
     const auto& b1 = shader.AddInput("input_b1", ShaderUsage::UseUniform);
@@ -436,10 +436,9 @@ Status ApplySubgroupMatrixMatMulNBits(const Tensor* a, const Tensor* b, const Te
     workgroup_size = tile_m / config.M * config.subgroupSize;
   }
   // The narrow Apple down projection otherwise launches too few workgroups for the long K dimension.
-  constexpr uint32_t kSplitK = 8;
   if (split_k) {
     ORT_ENFORCE(config.Is(8, 8, 8) && narrow_tile_m == 32 && nbits == 8 && N == 32 &&
-                K % (kSplitK * 32) == 0 && a->IsDataType<MLFloat16>() && y->IsDataType<MLFloat16>() &&
+                K % kQLoRASubgroupSplitKAlignment == 0 && a->IsDataType<MLFloat16>() && y->IsDataType<MLFloat16>() &&
                 !has_zero_points && !has_bias && !has_weight_idx && !has_qlora_up && !config.needsPrepack);
   }
   if (config.Is(8, 16, 16) && config.resultComponentType == wgpu::SubgroupMatrixComponentType::F32) {
@@ -468,8 +467,8 @@ Status ApplySubgroupMatrixMatMulNBits(const Tensor* a, const Tensor* b, const Te
   Tensor* matmul_output = y;
   TensorShape matmul_output_shape = y_shape;
   if (split_k) {
-    matmul_output_shape = TensorShape{kSplitK, M, N};
-    partials = context.CreateGPUTensor(y->DataType(), matmul_output_shape);
+    matmul_output_shape = TensorShape{kQLoRASubgroupSplitKCount, M, N};
+    partials = context.CreateGPUTensor(DataTypeImpl::GetType<float>(), matmul_output_shape);
     matmul_output = &partials;
   }
   // For the no-bias 8x16x16 path, a trailing partial M-tile is written via the same
@@ -492,7 +491,7 @@ Status ApplySubgroupMatrixMatMulNBits(const Tensor* a, const Tensor* b, const Te
 
   uint32_t num_N_tile = CeilDiv(N, tile_n);
   uint32_t num_M_tile = CeilDiv(M, tile_m);
-  matmul_program.SetDispatchGroupSize(num_N_tile, num_M_tile, split_k ? kSplitK : 1);
+  matmul_program.SetDispatchGroupSize(num_N_tile, num_M_tile, split_k ? kQLoRASubgroupSplitKCount : 1);
 
   const int input_b_components = static_cast<int>(nbits == 4 ? kU32Components : 2 * kU32Components);
   matmul_program.AddInputs({{a, ProgramTensorMetadataDependency::TypeAndRank, 1},
@@ -606,22 +605,24 @@ Status ApplyBatchedSubgroupMatrixQLoRADown(
   if (context.HasFeature(wgpu::FeatureName::SubgroupSizeControl)) {
     program.SetSubgroupSize(config.subgroupSize);
   }
-  program.SetDispatchGroupSize(CeilDiv(N, kTileN), CeilDiv(M, kTileM), count);
-  program.AddInputs({{a, ProgramTensorMetadataDependency::TypeAndRank, 1},
-                     {weights0, ProgramTensorMetadataDependency::TypeAndRank, 8},
-                     {scales0, ProgramTensorMetadataDependency::TypeAndRank, 1},
-                     {weights1, ProgramTensorMetadataDependency::TypeAndRank, 8},
-                     {scales1, ProgramTensorMetadataDependency::TypeAndRank, 1}});
+  const uint32_t num_n_tiles = CeilDiv(N, kTileN);
+  const uint32_t num_m_tiles = CeilDiv(M, kTileM);
+  program.SetDispatchGroupSize(num_n_tiles, num_m_tiles, count);
+  program.AddInputs({{a, ProgramTensorMetadataDependency::Type, 1},
+                     {weights0, ProgramTensorMetadataDependency::Type, 8},
+                     {scales0, ProgramTensorMetadataDependency::Type, 1},
+                     {weights1, ProgramTensorMetadataDependency::Type, 8},
+                     {scales1, ProgramTensorMetadataDependency::Type, 1}});
   if (count == 3) {
-    program.AddInputs({{weights2, ProgramTensorMetadataDependency::TypeAndRank, 8},
-                       {scales2, ProgramTensorMetadataDependency::TypeAndRank, 1}});
+    program.AddInputs({{weights2, ProgramTensorMetadataDependency::Type, 8},
+                       {scales2, ProgramTensorMetadataDependency::Type, 1}});
   }
-  program.AddOutputs({{output0, ProgramTensorMetadataDependency::TypeAndRank, output0->Shape(), 1},
-                      {output1, ProgramTensorMetadataDependency::TypeAndRank, output1->Shape(), 1}});
+  program.AddOutputs({{output0, ProgramTensorMetadataDependency::Type, ProgramOutput::Flatten, 1},
+                      {output1, ProgramTensorMetadataDependency::Type, ProgramOutput::Flatten, 1}});
   if (count == 3) {
-    program.AddOutput({output2, ProgramTensorMetadataDependency::TypeAndRank, output2->Shape(), 1});
+    program.AddOutput({output2, ProgramTensorMetadataDependency::Type, ProgramOutput::Flatten, 1});
   }
-  program.AddUniformVariables({{M}, {N}, {K}, {K / 32}, {1u}, {CeilDiv(M, kTileM)}, {0u}})
+  program.AddUniformVariables({{M}, {N}, {K}, {K / 32}, {num_n_tiles}, {num_m_tiles}, {0u}})
       .CacheHint(config.subgroupSize, count);
   return context.RunProgram(program);
 }

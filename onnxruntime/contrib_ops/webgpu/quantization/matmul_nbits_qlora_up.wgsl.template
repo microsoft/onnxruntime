@@ -117,7 +117,7 @@ fn stage_qlora_a(global_row: u32, tile_row: u32, rank4: u32) {
 }
 #endif
 
-fn qlora_delta16(row: u32, col: u32) -> array<vec4<output_element_t>, 4> {
+fn qlora_delta16(row: u32, col: u32, tile_row: u32) -> array<vec4<output_element_t>, 4> {
 #if shared_b_up
   let s0 = vec4<output_element_t>(0);
   let s1 = vec4<output_element_t>(0);
@@ -147,8 +147,8 @@ fn qlora_delta16(row: u32, col: u32) -> array<vec4<output_element_t>, 4> {
   var d3 = vec4<qlora_acc_t>(0);
   for (var r4 = 0u; r4 < 8u; r4 += 2u) {
 #if shared_a_up
-    let a0 = vec4<qlora_acc_t>(qlora_a_tile[r4 * 64u + row % 64u]);
-    let a1 = vec4<qlora_acc_t>(qlora_a_tile[(r4 + 1u) * 64u + row % 64u]);
+    let a0 = vec4<qlora_acc_t>(qlora_a_tile[r4 * 64u + tile_row]);
+    let a1 = vec4<qlora_acc_t>(qlora_a_tile[(r4 + 1u) * 64u + tile_row]);
 #else
     let a0 = vec4<qlora_acc_t>(lora_t.getByOffset(row * 8u + r4));
     let a1 = vec4<qlora_acc_t>(lora_t.getByOffset(row * 8u + r4 + 1u));
