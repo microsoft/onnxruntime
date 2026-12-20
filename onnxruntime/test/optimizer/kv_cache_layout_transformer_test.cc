@@ -102,6 +102,98 @@ void MakeLastDimSymbolic(Graph& g, const std::string& name) {
   shape.mutable_dim(shape.dim_size() - 1)->set_dim_param(name + "_width");
   arg->SetShape(shape);
 }
+
+// Adds an If node (both branches) or a Loop node (its body) running a PagedAttention layer on the outer-scope caches
+// "<cache>.key" / "<cache>.value" of a BuildMultiLayerPagedAttentionModel(.., shared_block_table=true) model; the
+// caches become graph inputs if they are not ones already.
+void AddSubgraphAttention(Graph& g, const std::string& control_op, const std::string& cache) {
+  const auto q_tp = MakeKvTestType(ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16, {-1, 8 * 128}, {"num_tokens", ""});
+  const auto cache_tp = MakeKvTestType(ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16, {-1, 16, 2, 128},
+                                       {"num_blocks", "", "", ""});
+  const auto cond_tp = MakeKvTestType(ONNX_NAMESPACE::TensorProto_DataType_BOOL, {});
+  const bool loop = control_op == "Loop";
+  auto body = [&](const std::string& prefix) {
+    ONNX_NAMESPACE::GraphProto graph;
+    graph.set_name(prefix);
+    if (loop) {
+      auto* iter = graph.add_input();
+      iter->set_name(prefix + "_iter");
+      *iter->mutable_type() = MakeKvTestType(ONNX_NAMESPACE::TensorProto_DataType_INT64, {});
+      auto* cond_in = graph.add_input();
+      cond_in->set_name(prefix + "_cond_in");
+      *cond_in->mutable_type() = cond_tp;
+      auto* identity = graph.add_node();
+      identity->set_op_type("Identity");
+      identity->add_input(prefix + "_cond_in");
+      identity->add_output(prefix + "_cond_out");
+      auto* cond_out = graph.add_output();
+      cond_out->set_name(prefix + "_cond_out");
+      *cond_out->mutable_type() = cond_tp;
+    }
+    auto* attention = graph.add_node();
+    attention->set_name(prefix + "_attn");
+    attention->set_op_type("PagedAttention");
+    attention->set_domain(kMSDomain);
+    for (const std::string& in : {std::string("q"), std::string("k"), std::string("v"), cache + ".key",
+                                  cache + ".value", std::string("cumulative_seqlens_q"), std::string("past_seqlens"),
+                                  std::string("block_table")}) {
+      attention->add_input(in);
+    }
+    for (const char* out : {"_out", "_present_key", "_present_value"}) attention->add_output(prefix + out);
+    auto add_int_attr = [attention](const char* attr_name, int64_t value) {
+      auto* attr = attention->add_attribute();
+      attr->set_name(attr_name);
+      attr->set_type(ONNX_NAMESPACE::AttributeProto_AttributeType_INT);
+      attr->set_i(value);
+    };
+    add_int_attr("num_heads", 8);
+    add_int_attr("kv_num_heads", 2);
+    auto* out = graph.add_output();
+    out->set_name(prefix + "_out");
+    *out->mutable_type() = q_tp;
+    return graph;
+  };
+
+  std::vector<const NodeArg*> inputs(g.GetInputs().begin(), g.GetInputs().end());
+  for (const std::string& name : {cache + ".key", cache + ".value"}) {
+    if (g.GetNodeArg(name) == nullptr) inputs.push_back(&g.GetOrCreateNodeArg(name, &cache_tp));
+  }
+  NodeArg& cond = g.GetOrCreateNodeArg("cond", &cond_tp);
+  inputs.push_back(&cond);
+  g.SetInputs(inputs);
+  NodeArg& result = g.GetOrCreateNodeArg(control_op + "_result", nullptr);
+  if (loop) {
+    NodeArg& empty = g.GetOrCreateNodeArg("", nullptr);
+    Node& node = g.AddNode("loop", "Loop", "", {&empty, &cond}, {&result});
+    node.AddAttribute("body", body("body"));
+  } else {
+    Node& node = g.AddNode("if", "If", "", {&cond}, {&result});
+    node.AddAttribute("then_branch", body("then"));
+    node.AddAttribute("else_branch", body("else"));
+  }
+  std::vector<const NodeArg*> outputs(g.GetOutputs().begin(), g.GetOutputs().end());
+  outputs.push_back(&result);
+  g.SetOutputs(outputs);
+  g.SetGraphResolveNeeded();
+  const Status status = g.Resolve();
+  ORT_ENFORCE(status.IsOK(), status.ErrorMessage());
+}
+
+// The key-cache element types of the PagedAttention nodes in the subgraphs of `g`'s If or Loop node.
+std::vector<int32_t> SubgraphKeyCacheTypes(const Graph& g) {
+  std::vector<int32_t> types;
+  for (const auto& node : g.Nodes()) {
+    for (const auto& subgraph : node.GetSubgraphs()) {
+      for (const auto& sub_node : subgraph->Nodes()) {
+        if (sub_node.OpType() != "PagedAttention") continue;
+        types.push_back(sub_node.InputDefs()[3]->TypeAsProto()->tensor_type().elem_type());
+        const auto fmt = sub_node.GetAttributes().find("k_cache_format");
+        EXPECT_TRUE(fmt == sub_node.GetAttributes().end() || fmt->second.s().empty()) << sub_node.Name();
+      }
+    }
+  }
+  return types;
+}
 #endif  // !defined(DISABLE_CONTRIB_OPS)
 
 }  // namespace
@@ -315,12 +407,16 @@ TEST(KvCacheFormatCapsTest, QualityTiersPerOperator) {
     EXPECT_FALSE(QueryCaps("DynamicSparseAttention", spec).supported);
   }
 
-  // Non-CUDA EPs implement native caches only.
+  // Non-CUDA EPs implement native caches only: WebGPU takes FP16 caches for FP16 activations.
   KvFormatCapsQuery q;
   q.op_type = "PagedAttention";
   q.target_eps = {"WebGpuExecutionProvider"};
   q.activation_type = kDataTypeFloat16;
   ASSERT_TRUE(ResolveKvPreset("int8_g64", q.pair));
+  EXPECT_FALSE(CheckKvFormatCapabilities(q).supported);
+  ASSERT_TRUE(ResolveKvPreset("fp16", q.pair));
+  EXPECT_TRUE(CheckKvFormatCapabilities(q).supported);
+  q.activation_type = kDataTypeBFloat16;
   EXPECT_FALSE(CheckKvFormatCapabilities(q).supported);
 }
 
@@ -948,6 +1044,36 @@ TEST(KvCacheLayoutTransformerTest, RejectsNodeInputsTheSelectedKernelCannotRun) 
   EXPECT_FALSE(modified);
 }
 
+// The CUDA DynamicSparseAttention kernel takes an FP16 query/key/value for other activation types only with FP16, INT8,
+// or dynamic-format caches, so the FP16 value input of a BF16 node rules out BF16 caches.
+TEST(KvCacheLayoutTransformerTest, DynamicSparseAttentionInputTypesMustSuitTheNewCaches) {
+  for (const bool strict : {true, false}) {
+    SCOPED_TRACE(strict ? "strict" : "strict=0");
+    auto model = BuildDynamicSparseAttentionTestModel();
+    Graph& g = model->MainGraph();
+    ASSERT_STATUS_OK(SetKvCacheFormat(g, "fp16"));
+    NodeArg* value = g.GetNodeArg("v");
+    auto tp = *value->TypeAsProto();
+    tp.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT16);
+    ASSERT_STATUS_OK(value->UpdateTypeAndShape(tp, false, true, logging::LoggingManager::DefaultLogger()));
+    g.SetGraphResolveNeeded();
+    ASSERT_STATUS_OK(g.Resolve());
+
+    bool modified = false;
+    const auto st = ApplyKvLayout(g, {"bf16", {}, strict}, modified);
+    if (strict) {
+      ASSERT_FALSE(st.IsOK());
+      EXPECT_EQ(st.Code(), common::NOT_IMPLEMENTED) << st.ErrorMessage();
+      EXPECT_NE(st.ErrorMessage().find("value"), std::string::npos) << st.ErrorMessage();
+    } else {
+      ASSERT_STATUS_OK(st);
+    }
+    EXPECT_FALSE(modified);
+    EXPECT_EQ(g.GetNodeArg("past_key_values.0.value")->TypeAsProto()->tensor_type().elem_type(),
+              ONNX_NAMESPACE::TensorProto_DataType_FLOAT16);
+  }
+}
+
 // Grouped scales and packed 4-bit data are sized by the logical head width, so it must be known.
 TEST(KvCacheLayoutTransformerTest, HeadWidthDependentFormatsRequireKnownHeadWidth) {
   // The experimental kernels also implement only some head widths, so formats that run on them need a known width.
@@ -1104,6 +1230,63 @@ TEST(KvCacheLayoutTransformerTest, RewriteKeepsTheScalePlaneTheNodeReads) {
   }
 }
 
+// PagedAttention also reads a one-value-per-row plane as rank 3 [num_blocks, block_size, kv_heads]. Nodes sharing a
+// cache and such a plane keep reading it, rather than one node switching to a new rank-4 copy that the shared cache's
+// other readers do not update.
+TEST(KvCacheLayoutTransformerTest, SharedCacheKeepsARankThreeScalePlane) {
+  auto model = BuildMultiLayerPagedAttentionModel(2, /*shared_block_table=*/true);
+  Graph& g = model->MainGraph();
+  const auto scale_tp = MakeKvTestType(kDataTypeFloat, {-1, 16, 2}, {"num_blocks", "", ""});
+  auto& key_scales = g.GetOrCreateNodeArg("key_scales", &scale_tp);
+  auto& value_scales = g.GetOrCreateNodeArg("value_scales", &scale_tp);
+  auto& empty = g.GetOrCreateNodeArg("", nullptr);
+  std::vector<const NodeArg*> inputs;
+  for (const auto* in : g.GetInputs()) {
+    if (in->Name().rfind("past_key_values.1.", 0) != 0) inputs.push_back(in);
+  }
+  inputs.push_back(&key_scales);
+  inputs.push_back(&value_scales);
+  g.SetInputs(inputs);
+  for (auto& node : g.Nodes()) {
+    node.MutableInputDefs()[3] = g.GetNodeArg("past_key_values.0.key");
+    node.MutableInputDefs()[4] = g.GetNodeArg("past_key_values.0.value");
+    for (NodeArg* arg : {node.MutableInputDefs()[3], node.MutableInputDefs()[4], node.MutableOutputDefs()[1],
+                         node.MutableOutputDefs()[2]}) {
+      auto tp = *arg->TypeAsProto();
+      tp.mutable_tensor_type()->set_elem_type(kDataTypeInt8);
+      ASSERT_STATUS_OK(arg->UpdateTypeAndShape(tp, false, true, logging::LoggingManager::DefaultLogger()));
+    }
+    while (node.MutableInputDefs().size() < 16) {
+      node.MutableInputDefs().push_back(&empty);
+      node.MutableInputArgsCount().push_back(1);
+    }
+    node.MutableInputDefs()[14] = &key_scales;
+    node.MutableInputDefs()[15] = &value_scales;
+    node.AddAttribute("k_quant_type", std::string("PER_TOKEN_HEAD"));
+    node.AddAttribute("v_quant_type", std::string("PER_TOKEN_HEAD"));
+  }
+  g.SetGraphResolveNeeded();
+  ASSERT_STATUS_OK(g.Resolve());
+
+  bool modified = false;
+  ASSERT_STATUS_OK(ApplyKvLayout(g, {"int8"}, modified));
+  ASSERT_TRUE(modified);
+  for (const auto& node : g.Nodes()) {
+    SCOPED_TRACE(node.Name());
+    EXPECT_EQ(node.InputDefs()[14]->Name(), "key_scales");
+    EXPECT_EQ(node.InputDefs()[15]->Name(), "value_scales");
+    EXPECT_EQ(node.InputDefs()[14]->Shape()->dim_size(), 3);
+    for (const size_t i : {3, 4}) {
+      if (node.OutputDefs().size() > i && node.OutputDefs()[i]->Exists()) {
+        EXPECT_EQ(node.OutputDefs()[i]->Shape()->dim_size(), 3);
+      }
+    }
+  }
+  for (const auto* input : g.GetInputs()) {
+    EXPECT_EQ(input->Name().find("_side"), std::string::npos) << input->Name();
+  }
+}
+
 // Retyping a cache input changes it for every consumer, so layers sharing a cache must agree on its format.
 TEST(KvCacheLayoutTransformerTest, SharedCacheRejectsConflictingFormats) {
   auto build_shared_value_model = []() {
@@ -1201,6 +1384,31 @@ TEST(KvCacheFormatCapsTest, EpRegistrationOrderDecidesAssignment) {
     bool modified = false;
     ASSERT_STATUS_OK(ApplyKvLayout(model->MainGraph(), {"int8_g64"}, modified, eps));
     EXPECT_TRUE(modified);
+  }
+}
+
+// Without the CUDA EP, a rewrite to a native format that stores the activation type targets WebGPU; quantized formats
+// and other native types still need CUDA.
+TEST(KvCacheLayoutTransformerTest, WebGpuTakesNativeCachesOfTheActivationType) {
+  const std::vector<std::string> webgpu = {"WebGpuExecutionProvider"};
+  auto model = BuildPagedAttentionTestModel(ONNX_NAMESPACE::TensorProto_DataType_FLOAT16, 8, 2, 128);
+  Graph& g = model->MainGraph();
+  ASSERT_STATUS_OK(SetKvCacheFormat(g, "int8"));
+  for (const char* spec : {"int8_g64", "bf16"}) {
+    SCOPED_TRACE(spec);
+    bool modified = false;
+    const auto st = ApplyKvLayout(g, {spec}, modified, webgpu);
+    ASSERT_FALSE(st.IsOK());
+    EXPECT_EQ(st.Code(), common::NOT_IMPLEMENTED) << st.ErrorMessage();
+    EXPECT_FALSE(modified);
+  }
+  bool modified = false;
+  ASSERT_STATUS_OK(ApplyKvLayout(g, {"fp16"}, modified, webgpu));
+  EXPECT_TRUE(modified);
+  for (const char* name : {"past_key_values.0.key", "past_key_values.0.value"}) {
+    SCOPED_TRACE(name);
+    EXPECT_EQ(g.GetNodeArg(name)->TypeAsProto()->tensor_type().elem_type(),
+              ONNX_NAMESPACE::TensorProto_DataType_FLOAT16);
   }
 }
 
@@ -1313,6 +1521,70 @@ TEST(KvCacheLayoutTransformerTest, VariantMatchesModelsThatCarryTheFormat) {
       EXPECT_TRUE(only_variant.empty() && only_expected.empty())
           << "only in the variant: " << ::testing::PrintToString(only_variant)
           << "\nonly in the expected model: " << ::testing::PrintToString(only_expected);
+    }
+  }
+}
+
+// KV cache boundaries must be in the main graph: a targeted attention node in an If or Loop subgraph fails a strict
+// rewrite before anything changes, and strict=0 leaves the subgraph, and the main-graph caches it captures, unchanged
+// while it rewrites the other layers.
+TEST(KvCacheLayoutTransformerTest, AttentionInSubgraphsIsLeftUnchanged) {
+  for (const char* control_op : {"If", "Loop"}) {
+    for (const bool strict : {true, false}) {
+      SCOPED_TRACE(std::string(control_op) + (strict ? " strict" : " strict=0"));
+      auto model = BuildMultiLayerPagedAttentionModel(2, /*shared_block_table=*/true);
+      Graph& g = model->MainGraph();
+      AddSubgraphAttention(g, control_op, "past_key_values.1");
+      bool modified = false;
+      const auto st = ApplyKvLayout(g, {"k8v4", {}, strict}, modified);
+      if (strict) {
+        ASSERT_FALSE(st.IsOK());
+        EXPECT_NE(st.ErrorMessage().find("inside a subgraph"), std::string::npos) << st.ErrorMessage();
+        EXPECT_FALSE(modified);
+      } else {
+        ASSERT_STATUS_OK(st);
+        EXPECT_TRUE(modified);
+      }
+      EXPECT_EQ(g.GetNodeArg("past_key_values.0.key")->TypeAsProto()->tensor_type().elem_type() ==
+                    ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16,
+                strict);
+      for (const char* name : {"past_key_values.1.key", "past_key_values.1.value"}) {
+        SCOPED_TRACE(name);
+        EXPECT_EQ(g.GetNodeArg(name)->TypeAsProto()->tensor_type().elem_type(),
+                  ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16);
+      }
+      for (const int32_t type : SubgraphKeyCacheTypes(g)) {
+        EXPECT_EQ(type, ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16);
+      }
+    }
+  }
+}
+
+// A layer format that names only a cache read inside a subgraph is not applied either.
+TEST(KvCacheLayoutTransformerTest, LayerFormatForASubgraphCacheIsNotApplied) {
+  for (const char* control_op : {"If", "Loop"}) {
+    for (const bool strict : {true, false}) {
+      SCOPED_TRACE(std::string(control_op) + (strict ? " strict" : " strict=0"));
+      auto model = BuildMultiLayerPagedAttentionModel(2, /*shared_block_table=*/true);
+      Graph& g = model->MainGraph();
+      AddSubgraphAttention(g, control_op, "subgraph_cache");
+      bool modified = false;
+      const auto st = ApplyKvLayout(g, {"", {{"subgraph_cache.key", "k8v4"}}, strict}, modified);
+      if (strict) {
+        ASSERT_FALSE(st.IsOK());
+        EXPECT_NE(st.ErrorMessage().find("inside a subgraph"), std::string::npos) << st.ErrorMessage();
+      } else {
+        ASSERT_STATUS_OK(st);
+      }
+      EXPECT_FALSE(modified);
+      for (const char* name : {"subgraph_cache.key", "past_key_values.0.key", "past_key_values.1.key"}) {
+        SCOPED_TRACE(name);
+        EXPECT_EQ(g.GetNodeArg(name)->TypeAsProto()->tensor_type().elem_type(),
+                  ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16);
+      }
+      const auto types = SubgraphKeyCacheTypes(g);
+      EXPECT_EQ(types.size(), std::string_view(control_op) == "If" ? 2u : 1u);
+      for (const int32_t type : types) EXPECT_EQ(type, ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16);
     }
   }
 }
