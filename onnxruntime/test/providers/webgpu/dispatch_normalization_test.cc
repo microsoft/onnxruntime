@@ -41,6 +41,18 @@ namespace {
 
 using namespace webgpu;
 
+TEST(WebGpuDispatchNormalizationTest, Conv2dMMHandlesZeroInputChannels) {
+  std::array<float, 1> data{};
+  const OrtMemoryInfo memory_info;
+  Tensor x(DataTypeImpl::GetType<float>(), {1, 5, 5, 0}, data.data(), memory_info);
+  Tensor w(DataTypeImpl::GetType<float>(), {3, 3, 0, 4}, data.data(), memory_info);
+  Tensor output(DataTypeImpl::GetType<float>(), {1, 5, 5, 4}, data.data(), memory_info);
+  const Activation activation;
+  EXPECT_NO_THROW(CreateConv2dMMProgram(
+      activation, {&x, &w}, {1, 1, 1, 1}, {1, 1}, {1, 1}, &output,
+      25, 4, 0, true, {x.Shape(), w.Shape(), output.Shape()}, /*allow_nvidia_tuning=*/false));
+}
+
 TEST(WebGpuDispatchNormalizationTest, Conv2dMMRejectsSpatialSizeOverflow) {
   std::array<float, 1> data{};
   const OrtMemoryInfo memory_info;

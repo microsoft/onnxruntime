@@ -417,14 +417,16 @@ Conv2dMMProgram CreateConv2dMMProgram(const Activation& activation, const std::v
     const uint64_t col_max64 = num_tiles * tile_inner;
     const uint32_t col_max = col_max64 > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(col_max64);
     const uint32_t in_ch = static_cast<uint32_t>(in_channels);
-    if (!FindMagicDivisor(in_ch, col_max, in_channels_mul, in_channels_shift)) {
-      in_channels_mul = in_channels_shift = 0;
-    }
-    const uint64_t k_outer_max64 = col_max64 / in_ch + 1;
-    const uint32_t k_outer_max = k_outer_max64 > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(k_outer_max64);
-    const uint32_t kernel_width = static_cast<uint32_t>(input_output_shapes[1][1]);
-    if (!FindMagicDivisor(kernel_width, k_outer_max, kernel_width_mul, kernel_width_shift)) {
-      kernel_width_mul = kernel_width_shift = 0;
+    if (in_ch != 0) {
+      if (!FindMagicDivisor(in_ch, col_max, in_channels_mul, in_channels_shift)) {
+        in_channels_mul = in_channels_shift = 0;
+      }
+      const uint64_t k_outer_max64 = col_max64 / in_ch + 1;
+      const uint32_t k_outer_max = k_outer_max64 > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(k_outer_max64);
+      const uint32_t kernel_width = static_cast<uint32_t>(input_output_shapes[1][1]);
+      if (!FindMagicDivisor(kernel_width, k_outer_max, kernel_width_mul, kernel_width_shift)) {
+        kernel_width_mul = kernel_width_shift = 0;
+      }
     }
   }
 
