@@ -38,6 +38,10 @@ _ALLOWED_RUN_CONFIG_KEYS = frozenset(
 )
 
 
+def _config_value_string(value):
+    return str(int(value)) if isinstance(value, bool) else str(value)
+
+
 def _validate_run_config(run_config):
     if not isinstance(run_config, dict):
         raise TypeError(f"run_config must be a dict mapping config keys to values, got {type(run_config).__name__}.")
@@ -52,7 +56,7 @@ def _validate_run_config(run_config):
             )
         if not isinstance(v, (str, int, float)):
             raise TypeError(f"run_config value for '{k}' must be a str, int, float, or bool, got {type(v).__name__}.")
-        validated[k] = str(v)
+        validated[k] = _config_value_string(v)
     return validated
 
 

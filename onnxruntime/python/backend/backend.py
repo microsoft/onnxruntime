@@ -47,7 +47,6 @@ _ALLOWED_SESSION_OPTIONS = frozenset(
 #   session.allow_released_opsets_only — managed by OnnxRuntimeBackend.allowReleasedOpsetsOnly
 _ALLOWED_SESSION_CONFIG_KEYS = frozenset(
     {
-        "ep.cuda.use_arena",
         "optimization.enable_cast_chain_elimination",
         "optimization.enable_gelu_approximation",
         "session.disable_aot_function_inlining",
@@ -55,28 +54,17 @@ _ALLOWED_SESSION_CONFIG_KEYS = frozenset(
         "session.disable_prepacking",
         "session.disable_quant_qdq",
         "session.dynamic_block_base",
-        "session.enable_cpu_mem_arena",
-        "session.enable_mem_pattern",
         "session.enable_quant_qdq_cleanup",
-        "session.execution_mode",
         "session.force_spinning_stop",
-        "session.graph_optimization_level",
         "session.inter_op.allow_spinning",
         "session.inter_op.spin_duration_us",
-        "session.inter_op_num_threads",
         "session.intra_op.allow_spinning",
         "session.intra_op.spin_duration_us",
-        "session.intra_op_num_threads",
-        "session.log_id",
-        "session.log_severity_level",
-        "session.log_verbosity_level",
         "session.prepack.enable_parallel",
         "session.qdqisint8allowed",
         "session.set_denormal_as_zero",
         "session.strict_shape_type_inference",
-        "session.use_deterministic_compute",
         "session.use_device_allocator_for_initializers",
-        "session.use_per_session_threads",
         "session.x64quantprecision",
     }
 )
@@ -87,7 +75,7 @@ _ALLOWED_SESSION_CONFIG_KEYS = frozenset(
 #   trt_engine_cache_path, trt_timing_cache_path, trt_ep_context_file_path, cache_dir (file/cache I/O)
 #   gpu_external_alloc, gpu_external_free, gpu_external_empty_cache, user_compute_stream (raw pointers)
 _ALLOWED_PROVIDER_OPTIONS = {
-    "CPUExecutionProvider": frozenset({"use_arena"}),
+    "CPUExecutionProvider": frozenset(),
     "CUDAExecutionProvider": frozenset(
         {
             "arena_extend_strategy",
@@ -156,8 +144,6 @@ _ALLOWED_PROVIDER_OPTIONS = {
         {
             "device_id",
             "disable_metacommands",
-            "enable_dynamic_graph_fusion",
-            "enable_graph_capture",
         }
     ),
     "OpenVINOExecutionProvider": frozenset(
@@ -180,6 +166,9 @@ _ALLOWED_PROVIDER_OPTIONS = {
         }
     ),
 }
+
+
+_COREML_BOOLEAN_OPTIONS = frozenset({"EnableOnSubgraphs", "RequireStaticInputShapes"})
 
 
 def _validate_provider_options(provider_options):
@@ -205,6 +194,11 @@ def _validate_provider_options(provider_options):
             if not isinstance(opt_key, str):
                 raise TypeError(f"Provider option key for '{ep_name}' must be a str, got {type(opt_key).__name__}.")
             if opt_key not in allowed_keys:
+                if ep_name == "CPUExecutionProvider" and opt_key == "use_arena":
+                    raise ValueError(
+                        "Provider option 'CPUExecutionProvider.use_arena' is not permitted via the backend API; "
+                        "use the 'enable_cpu_mem_arena' session option instead."
+                    )
                 raise ValueError(
                     f"Provider option '{opt_key}' is not permitted for '{ep_name}' via the backend API. "
                     f"Allowed options: {', '.join(sorted(allowed_keys))}"
@@ -214,9 +208,17 @@ def _validate_provider_options(provider_options):
                     f"Provider option value for '{ep_name}.{opt_key}' must be a str, int, float, or bool, "
                     f"got {type(opt_val).__name__}."
                 )
-            validated_ep_opts[opt_key] = opt_val
+            value = opt_val
+            if ep_name == "CoreMLExecutionProvider" and opt_key in _COREML_BOOLEAN_OPTIONS:
+                if isinstance(value, bool):
+                    value = str(int(value))
+            validated_ep_opts[opt_key] = value
         validated[ep_name] = validated_ep_opts
     return validated
+
+
+def _config_value_string(value):
+    return str(int(value)) if isinstance(value, bool) else str(value)
 
 
 def _validate_session_config(session_config):
@@ -237,7 +239,7 @@ def _validate_session_config(session_config):
             raise TypeError(
                 f"session_config value for '{k}' must be a str, int, float, or bool, got {type(v).__name__}."
             )
-        validated[k] = str(v)
+        validated[k] = _config_value_string(v)
     return validated
 
 
