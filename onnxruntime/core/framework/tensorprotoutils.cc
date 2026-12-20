@@ -869,7 +869,7 @@ Status ValidateExternalDataPath(const std::filesystem::path& model_path,
     ORT_RETURN_IF_ERROR(WeaklyCanonicalPath(model_path, real_model_path));
     std::filesystem::path real_model_dir_canonical;
     ORT_RETURN_IF_ERROR(WeaklyCanonicalPath(real_model_path.parent_path(), real_model_dir_canonical));
- #if defined(ORT_MINIMAL_BUILD)
+#if defined(ORT_MINIMAL_BUILD)
     const bool in_hugging_face_cache =
         IsInHuggingFaceSharedShard(real_model_dir_canonical, real_model_path, opened_path);
 #else
