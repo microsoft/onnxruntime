@@ -3,6 +3,7 @@
 
 #include "core/providers/webgpu/nn/conv.h"
 #include "core/providers/webgpu/nn/conv2d_mm.h"
+#include "core/providers/webgpu/nn/conv2d_spatial_tiled.h"
 #include "core/providers/webgpu/nn/conv3d_naive.h"
 #include "core/providers/webgpu/nn/im2col_matmul.h"
 #include "core/providers/webgpu/nn/subgroup_matrix_conv.h"
@@ -335,12 +336,70 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
     ORT_RETURN_IF_ERROR(TransposeKernel(context, kernel, kernel_shape, &transposed_kernel, perm));
     conv_kernel = &transposed_kernel;
   }
-  auto dim_a_outer = static_cast<uint32_t>(is_channels_last ? output_height * output_width : output_channels);
-  auto dim_b_outer = static_cast<uint32_t>(is_channels_last ? output_channels : output_height * output_width);
-  auto dim_inner = static_cast<uint32_t>(kernel_height * kernel_width * input_channels);
   inputs[1] = conv_kernel;
   TensorShape transposed_kernel_shape = conv_kernel->Shape();
   modified_input_output_shapes[1] = transposed_kernel_shape;
+  const auto& adapter_info = context.AdapterInfo();
+  // Spatial-tiled 3x3 path: reuse the input halo across all 9 taps in workgroup memory.
+  // Target only the measured architectures in IsConv2dSpatialTiledTarget; other GPUs keep Conv2dMM.
+  if (IsConv2dSpatialTiledTarget(adapter_info.vendor, adapter_info.architecture) &&
+      CanApplyConv2dSpatialTiled(is_channels_last, conv_attrs_.group, activation_.activation_kind_,
+                                 input->DataType() == DataTypeImpl::GetType<float>(),
+                                 static_cast<uint32_t>(kernel_height), static_cast<uint32_t>(kernel_width),
+                                 strides, dilations, static_cast<uint32_t>(input_channels),
+                                 static_cast<uint32_t>(output_channels), output_height, output_width) &&
+      Conv2dSpatialTiledFitsGeometry(batch, input_height, input_width, static_cast<uint32_t>(input_channels),
+                                     output_height, output_width, static_cast<uint32_t>(output_channels),
+                                     pads.size() > 0 ? pads[0] : 0, pads.size() > 1 ? pads[1] : 0)) {
+    const uint32_t stride = strides[0];
+    Conv2dSpatialTiledConfig spatial_config;
+    ORT_RETURN_IF_NOT(GetConv2dSpatialTiledConfig(static_cast<uint32_t>(output_channels), stride, spatial_config),
+                      "Spatial tiled eligibility and configuration disagree.");
+    const auto& device_limits = context.DeviceLimits();
+    if (Conv2dSpatialTiledFitsDeviceLimits(spatial_config,
+                                           device_limits.maxComputeWorkgroupSizeX,
+                                           device_limits.maxComputeWorkgroupSizeY,
+                                           device_limits.maxComputeInvocationsPerWorkgroup,
+                                           device_limits.maxComputeWorkgroupStorageSize)) {
+      const auto batch_size = static_cast<uint32_t>(batch);
+      const auto out_h = static_cast<uint32_t>(output_height);
+      const auto out_w = static_cast<uint32_t>(output_width);
+      const uint32_t dispatch_x = (out_w + kConv2dSpatialTiledTileWidth - 1) / kConv2dSpatialTiledTileWidth;
+      const uint32_t dispatch_y = (out_h + kConv2dSpatialTiledTileHeight - 1) / kConv2dSpatialTiledTileHeight;
+      const uint32_t oc_tiles = static_cast<uint32_t>(output_channels) / spatial_config.output_channels_tile;
+      const uint32_t dispatch_z = batch_size * oc_tiles;
+      auto reduced_input_shape = ReduceShapeByComponents(modified_input_output_shapes[0], 4);
+      auto reduced_weight_shape = ReduceShapeByComponents(modified_input_output_shapes[1], 4);
+      auto reduced_output_shape = ReduceShapeByComponents(modified_input_output_shapes[has_bias ? 3 : 2], 4);
+      Conv2dSpatialTiledProgram program(activation_, has_bias, static_cast<uint32_t>(input_channels),
+                                        static_cast<uint32_t>(output_channels), stride);
+      program.CacheHint(activation_.CacheKey(), std::to_string(static_cast<int>(has_bias)),
+                        std::to_string(input_channels), std::to_string(output_channels),
+                        std::to_string(stride))
+          .AddInput({input, ProgramTensorMetadataDependency::TypeAndRank, reduced_input_shape, 4})
+          .AddInput({conv_kernel, ProgramTensorMetadataDependency::TypeAndRank, reduced_weight_shape, 4});
+      if (has_bias) {
+        auto reduced_bias_shape = ReduceShapeByComponents(modified_input_output_shapes[2], 4);
+        program.AddInput({bias, ProgramTensorMetadataDependency::TypeAndRank, reduced_bias_shape, 4});
+      }
+      program.AddOutput({output, ProgramTensorMetadataDependency::TypeAndRank, reduced_output_shape, 4})
+          .AddUniformVariables({{static_cast<uint32_t>(input_height)},
+                                {static_cast<uint32_t>(input_width)},
+                                {out_h},
+                                {out_w},
+                                {pads},
+                                {dispatch_x},
+                                {dispatch_y},
+                                {dispatch_z}})
+          .SetWorkgroupSize(spatial_config.pixel_threads, spatial_config.output_vectors_tile, 1)
+          .SetDispatchGroupSize(dispatch_x, dispatch_y, dispatch_z);
+      return context.RunProgram(program);
+    }
+  }
+
+  auto dim_a_outer = static_cast<uint32_t>(is_channels_last ? output_height * output_width : output_channels);
+  auto dim_b_outer = static_cast<uint32_t>(is_channels_last ? output_channels : output_height * output_width);
+  auto dim_inner = static_cast<uint32_t>(kernel_height * kernel_width * input_channels);
   Conv2dMMProgram conv2d_mm_program = CreateConv2dMMProgram(activation_, inputs, pads, strides, dilations, output, dim_a_outer, dim_b_outer, dim_inner, is_channels_last, modified_input_output_shapes);
   return context.RunProgram(conv2d_mm_program);
 }
