@@ -92,7 +92,7 @@ Status MatMulNBitsProgram::GenerateShaderCode(ShaderHelper& shader) const {
     const auto& lora_a_scales = shader.AddInput("lora_a_scales");
     const auto& lora_down = shader.AddOutput("lora_down", ShaderUsage::UseElementTypeAlias);
     ORT_RETURN_IF_ERROR(GenerateQLoRADown(shader, a, lora_at, lora_a_scales, lora_down,
-                                          acc_f32_, qlora_down_subgroups_));
+                                          qlora_down_subgroups_));
   }
 
   const uint32_t components_a = a.NumComponents();
@@ -177,8 +177,6 @@ struct SmallMConfig {
   uint32_t lane_cols;
   uint32_t cols_per_lane;
 };
-
-constexpr uint32_t kSmallMMaxM = 8;
 
 SmallMConfig GetSmallMConfig(uint32_t M, bool one_column) {
   return M <= 4 || one_column ? SmallMConfig{256, 8, 1} : SmallMConfig{128, 8, 2};
@@ -407,9 +405,6 @@ Status ApplyMatMulNBits(const Tensor* a, const Tensor* b, const Tensor* scales, 
 
   const bool has_qlora_up = lora_t != nullptr;
   const bool has_qlora_down = lora_a_transposed != nullptr;
-  ORT_RETURN_IF_NOT(!has_qlora_down || (lora_a_output != nullptr && lora_a_scales != nullptr && !has_qlora_up &&
-                                        a->Shape().Size() == K_op && nbits == 4 && block_size_op == 32),
-                    "Unsupported joint QLoRA projection.");
   const bool has_bias = bias != nullptr;
   const bool has_weight_idx_indirect = weight_index_indirect != nullptr;
   const bool has_weight_idx = weight_index > 0 || has_weight_idx_indirect;
@@ -426,6 +421,13 @@ Status ApplyMatMulNBits(const Tensor* a, const Tensor* b, const Tensor* scales, 
   const uint32_t N = onnxruntime::narrow<uint32_t>(helper.N());
   const uint32_t K = onnxruntime::narrow<uint32_t>(helper.K());
   const uint32_t block_size = onnxruntime::narrow<uint32_t>(block_size_op);
+  ORT_RETURN_IF_NOT(!has_qlora_down ||
+                        (lora_a_output != nullptr && lora_a_scales != nullptr && !has_qlora_up &&
+                         M > 0 && dispatch_M == M &&
+                         a->Shape().Size() == static_cast<int64_t>(batch_count) * M * K &&
+                         lora_a_output->Shape().Size() == static_cast<int64_t>(batch_count) * M * 32 &&
+                         nbits == 4 && block_size == 32),
+                    "Unsupported joint QLoRA projection.");
 
   // Special case matrix used by bitnets where there is a single scale for the entire
   const bool single_scale_weights = (block_size == K * N);
@@ -545,7 +547,12 @@ Status ApplyMatMulNBits(const Tensor* a, const Tensor* b, const Tensor* scales, 
     program.SetSubgroupSize(32);
   }
   uint32_t num_N_tile = (N + tile_size - 1) / tile_size;
-  program.SetDispatchGroupSize(num_N_tile + (has_qlora_down ? 4 : 0), dispatch_M, batch_count);
+  if (has_qlora_down) {
+    // Keep base groups contiguous, followed by four down groups per input row.
+    program.SetDispatchGroupSize(batch_count * M * (num_N_tile + 4));
+  } else {
+    program.SetDispatchGroupSize(num_N_tile, dispatch_M, batch_count);
+  }
   program
       .AddInputs({{a, ProgramTensorMetadataDependency::TypeAndRank, static_cast<int>(components_a)},
                   {b, ProgramTensorMetadataDependency::TypeAndRank, static_cast<int>(components_b_with_u32)},

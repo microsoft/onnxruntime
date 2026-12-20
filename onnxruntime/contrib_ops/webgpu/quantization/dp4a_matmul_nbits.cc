@@ -38,14 +38,43 @@ Status DP4AMatMulQuantizeProgram::GenerateShaderCode(ShaderHelper& shader) const
                                                  ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
   const auto& output = shader.AddOutput("output", ShaderUsage::UseUniform);
   const auto& scales = shader.AddOutput("scales", ShaderUsage::UseUniform);
-  return WGSL_TEMPLATE_APPLY(shader, "quantization/dp4a_quantize.wgsl.template", WGSL_TEMPLATE_VARIABLE(a, a),
+  return WGSL_TEMPLATE_APPLY(shader, "quantization/dp4a_quantize.wgsl.template",
+                             WGSL_TEMPLATE_PARAMETER(fp32_scales, fp32_scales_),
+                             WGSL_TEMPLATE_VARIABLE(a, a),
                              WGSL_TEMPLATE_VARIABLE(output, output), WGSL_TEMPLATE_VARIABLE(scales, scales));
+}
+
+Status EnsureDP4AQuantizedInput(const Tensor* a, uint32_t batch_count, uint32_t M, uint32_t K,
+                                onnxruntime::webgpu::ComputeContext& context, DP4AQuantizedInput& input) {
+  if (input.values) return Status::OK();
+  constexpr uint32_t kVec4Components = 4;
+  constexpr uint32_t kU32Components = 4;
+  constexpr uint32_t kBlockSizeA = 128;
+  const auto scale_type = input.fp32_scales ? DataTypeImpl::GetType<float>() : a->DataType();
+  DP4AMatMulQuantizeProgram quantize_program{input.fp32_scales};
+  quantize_program.SetWorkgroupSize(64);
+  // Divide K first to keep the packed element count in range.
+  const uint32_t a_quant_size = batch_count * M * (K / kU32Components);
+  quantize_program.SetDispatchGroupSize(CeilDiv(a_quant_size, 64u));
+  TensorShape a_quant_shape{batch_count, M, K / kU32Components};
+  Tensor a_quant = context.CreateGPUTensor(DataTypeImpl::GetType<uint32_t>(), a_quant_shape);
+  TensorShapeVector a_scales_dims({batch_count, 1, M, K / kBlockSizeA});
+  Tensor a_scale = context.CreateGPUTensor(scale_type, a_scales_dims);
+  quantize_program.AddInputs({{a, ProgramTensorMetadataDependency::TypeAndRank, static_cast<int>(kVec4Components)}})
+      .AddOutputs({{&a_quant, ProgramTensorMetadataDependency::Rank, a_quant.Shape(), 1},
+                   {&a_scale, ProgramTensorMetadataDependency::TypeAndRank, 1}})
+      .AddUniformVariable({a_quant_size})
+      .CacheHint(input.fp32_scales);
+  ORT_RETURN_IF_ERROR(context.RunProgram(quantize_program));
+  input.values.emplace(std::move(a_quant));
+  input.scales.emplace(std::move(a_scale));
+  return Status::OK();
 }
 
 Status DP4AMatMulNBitsProgram::GenerateShaderCode(ShaderHelper& shader) const {
   const auto& a = shader.AddInput(
       "input_a", ShaderUsage::UseUniform | ShaderUsage::UseIndicesTypeAlias | ShaderUsage::UseValueTypeAlias);
-  const auto& scales_a = shader.AddInput("scales_a", ShaderUsage::UseUniform);
+  const auto& scales_a = shader.AddInput("scales_a", ShaderUsage::UseUniform | ShaderUsage::UseElementTypeAlias);
   const auto& b = shader.AddInput("input_b", ShaderUsage::UseUniform);
   const auto& scales_b = shader.AddInput("scales_b", ShaderUsage::UseUniform);
   if (has_zero_points_) {
@@ -61,17 +90,23 @@ Status DP4AMatMulNBitsProgram::GenerateShaderCode(ShaderHelper& shader) const {
     const auto& lora_t = shader.AddInput("lora_t", ShaderUsage::None);
     const auto& lora_b = shader.AddInput("lora_b");
     const auto& lora_b_scales = shader.AddInput("lora_b_scales");
-    ORT_RETURN_IF_ERROR(GenerateQLoRAUp(shader, lora_t, lora_b, lora_b_scales, acc_f32_, true));
+    ORT_RETURN_IF_ERROR(GenerateQLoRAUp(shader, lora_t, lora_b, lora_b_scales, acc_f32_, true,
+                                        !is_qualcomm_ && !per_vec4_qlora_up_, per_vec4_qlora_up_,
+                                        shared_a_qlora_up_));
   }
   const auto& output = shader.AddOutput("output", ShaderUsage::UseUniform | ShaderUsage::UseElementTypeAlias);
   return WGSL_TEMPLATE_APPLY(
       shader, "quantization/dp4a_matmul.wgsl.template", WGSL_TEMPLATE_PARAMETER(acc_f32, acc_f32_),
       WGSL_TEMPLATE_PARAMETER(block_size, block_size_), WGSL_TEMPLATE_PARAMETER(has_bias, has_bias_),
+      WGSL_TEMPLATE_PARAMETER(has_qlora_down, false),
       WGSL_TEMPLATE_PARAMETER(has_qlora_up, has_qlora_up_), WGSL_TEMPLATE_PARAMETER(has_weight_idx, has_weight_idx_),
       WGSL_TEMPLATE_PARAMETER(has_weight_idx_indirect, has_weight_idx_indirect_),
       WGSL_TEMPLATE_PARAMETER(has_zero_points, has_zero_points_), WGSL_TEMPLATE_PARAMETER(is_qualcomm, is_qualcomm_),
       WGSL_TEMPLATE_PARAMETER(n_bits, nbits_), WGSL_TEMPLATE_PARAMETER(output_type_i32, true),
-      WGSL_TEMPLATE_PARAMETER(per_channel, per_channel_), WGSL_TEMPLATE_PARAMETER(qc_wave128, SubgroupSize() == 128),
+      WGSL_TEMPLATE_PARAMETER(per_channel, per_channel_),
+      WGSL_TEMPLATE_PARAMETER(per_vec4_qlora_up, per_vec4_qlora_up_),
+      WGSL_TEMPLATE_PARAMETER(qc_wave128, SubgroupSize() == 128),
+      WGSL_TEMPLATE_PARAMETER(shared_a_qlora_up, shared_a_qlora_up_),
       WGSL_TEMPLATE_VARIABLE(a, a), WGSL_TEMPLATE_VARIABLE(b, b), WGSL_TEMPLATE_VARIABLE(output, output),
       WGSL_TEMPLATE_VARIABLE(scales_a, scales_a), WGSL_TEMPLATE_VARIABLE(scales_b, scales_b));
 }
@@ -79,7 +114,7 @@ Status DP4AMatMulNBitsProgram::GenerateShaderCode(ShaderHelper& shader) const {
 // scale_A components = 1, b components = 4, output components = 1
 Status DP4AMatMulNBitsKParallelProgram::GenerateShaderCode(ShaderHelper& shader) const {
   const auto& a = shader.AddInput("input_a", ShaderUsage::UseUniform);
-  const auto& scales_a = shader.AddInput("scales_a", ShaderUsage::UseUniform);
+  const auto& scales_a = shader.AddInput("scales_a", ShaderUsage::UseUniform | ShaderUsage::UseElementTypeAlias);
   const auto& b = shader.AddInput("input_b", ShaderUsage::UseUniform);
   const auto& scales_b = shader.AddInput("scales_b", ShaderUsage::UseUniform);
   if (has_zero_points_) {
@@ -142,10 +177,11 @@ Status ApplyDP4AMatrixMatMulNBits(const Tensor* a, const Tensor* b, const Tensor
                                   const Tensor* lora_at, Tensor* lora_down, const Tensor* lora_b_scales,
                                   const Tensor* lora_a_scales) {
   const bool has_qlora_down = lora_at != nullptr;
-  ORT_RETURN_IF_NOT(!has_qlora_down || (lora_a_scales && lora_down && a->IsDataType<float>() && nbits == 4 &&
-                                        block_size == 32 && M == 1 && dispatch_M == 1 &&
+  ORT_RETURN_IF_NOT(!has_qlora_down || (lora_a_scales && lora_down && nbits == 4 &&
+                                        block_size == 32 && M > 0 &&
+                                        dispatch_M == M && lora_down->Shape().Size() == static_cast<int64_t>(batch_count) * M * 32 &&
                                         !weight_index && !weight_index_indirect && !zero_points && !bias && !lora_t),
-                    "Unsupported joint DP4A QLoRA decode projection.");
+                    "Unsupported joint DP4A QLoRA small-M projection.");
   constexpr uint32_t kVec4Components = 4;
   constexpr uint32_t kVec2Components = 2;
   constexpr uint32_t kU32Components = 4;
@@ -164,46 +200,40 @@ Status ApplyDP4AMatrixMatMulNBits(const Tensor* a, const Tensor* b, const Tensor
 
   DP4AQuantizedInput local_input;
   auto& input = quantized_input ? *quantized_input : local_input;
-  if (!input.values) {
-    constexpr uint32_t kBlockSizeA = 128;
-    // Divide K first (exact, K % 128 == 0) to avoid overflowing uint32_t.
-    const uint32_t a_quant_size = batch_count * M * (K / kU32Components);
-    DP4AMatMulQuantizeProgram quantize_program;
-    quantize_program.SetWorkgroupSize(64);
-    quantize_program.SetDispatchGroupSize((a_quant_size + 63) / 64, 1, 1);
-    TensorShape a_quant_shape{batch_count, M, K / kU32Components};
-    Tensor a_quant = context.CreateGPUTensor(DataTypeImpl::GetType<uint32_t>(), a_quant_shape);
-    TensorShapeVector a_scales_dims({batch_count, 1, M, K / kBlockSizeA});
-    Tensor a_scale = context.CreateGPUTensor(a->DataType(), a_scales_dims);
-    quantize_program.AddInputs({{a, ProgramTensorMetadataDependency::TypeAndRank, static_cast<int>(kVec4Components)}})
-        .AddOutputs({{&a_quant, ProgramTensorMetadataDependency::Rank, a_quant.Shape(), 1},
-                     {&a_scale, ProgramTensorMetadataDependency::Rank, 1}})
-        .AddUniformVariable({a_quant_size});
-    ORT_RETURN_IF_ERROR(context.RunProgram(quantize_program));
-    input.values.emplace(std::move(a_quant));
-    input.scales.emplace(std::move(a_scale));
-  }
+  ORT_RETURN_IF_ERROR(EnsureDP4AQuantizedInput(a, batch_count, M, K, context, input));
   const auto& a_quant = *input.values;
   const auto& a_scale = *input.scales;
 
   const bool single_scale_weights = (block_size == K * N);
   const bool small_n = N <= 32;
-  if (UseDP4AKParallel(M, N, K, min_M_for_tile_optimization, has_weight_idx_indirect)) {
+  // Long narrow INT8 downs benefit from tiling on Intel. The same route slows
+  // the measured NVIDIA host, so keep the generic K-parallel fallback there.
+  const bool tiled_narrow_int8 = !has_weight_idx_indirect && input.fp32_scales && small_n && nbits == 8 && M >= kMinMForLongPrefill &&
+                                 context.AdapterInfo().vendor == std::string_view{"intel"};
+  if (has_qlora_down || (!tiled_narrow_int8 &&
+                         UseDP4AKParallel(M, N, K, min_M_for_tile_optimization, has_weight_idx_indirect))) {
     const uint32_t tile_size_k_vec = 32;
     // Keep more workgroups available when there are only a few input rows.
-    const uint32_t tile_size_n = small_n && M >= min_M_for_tile_optimization ? N : 4;
+    const bool split_narrow_int8_tile = input.fp32_scales && nbits == 8 && N == 32 && M >= 128 && M < kMinMForLongPrefill &&
+                                        y->IsDataType<MLFloat16>() &&
+                                        context.AdapterInfo().backendType == wgpu::BackendType::D3D12 &&
+                                        context.AdapterInfo().architecture == std::string_view{"xe-2lpg"};
+    const uint32_t tile_size_n = small_n && M >= min_M_for_tile_optimization
+                                     ? (split_narrow_int8_tile ? 8u : N)
+                                     : 4;
 
     const uint32_t b_components = (nbits == 2 ? kVec2Components : kVec4Components);
     const bool broadcast_a = dispatch_M > M;
     // The narrow projection changes the K reduction order. Keep partial sums
     // and the final reduction in FP32, then cast once when storing the output.
-    const bool acc_f32 = small_n || context.EnableMatmulFp32Accumulation();
+    const bool acc_f32 = small_n || has_qlora_down || context.EnableMatmulFp32Accumulation();
     DP4AMatMulNBitsKParallelProgram mul_program{
         tile_size_k_vec, tile_size_n, nbits, has_zero_points, has_bias, has_weight_idx,
         has_weight_idx_indirect, single_scale_weights, broadcast_a, acc_f32, has_qlora_up, has_qlora_down};
     uint32_t num_N_tile = (N + tile_size_n - 1) / tile_size_n;
     mul_program.SetWorkgroupSize(128);
-    mul_program.SetDispatchGroupSize(batch_count * dispatch_M * num_N_tile + (has_qlora_down ? batch_count * 8 : 0));
+    mul_program.SetDispatchGroupSize(batch_count * dispatch_M * num_N_tile +
+                                     (has_qlora_down ? batch_count * M * 8 : 0));
     mul_program
         .AddInputs({{&a_quant, ProgramTensorMetadataDependency::TypeAndRank, static_cast<int>(kVec4Components)},
                     {&a_scale, ProgramTensorMetadataDependency::TypeAndRank, 1},
@@ -250,9 +280,16 @@ Status ApplyDP4AMatrixMatMulNBits(const Tensor* a, const Tensor* b, const Tensor
   uint32_t num_N_tile = (N + tile_n - 1) / tile_n;
   bool is_qualcomm = context.AdapterInfo().vendor == std::string_view{"qualcomm"};
   const bool acc_f32 = context.EnableMatmulFp32Accumulation();
+  // Keep the four-column LoRA reduction for the 128-lane Qualcomm tile and 64-lane devices.
+  const bool per_vec4_qlora_up = has_qlora_up && (qc_wave128 || context.AdapterInfo().subgroupMaxSize == 64);
+  const bool shared_a_qlora_up = has_qlora_up && !per_vec4_qlora_up && nbits == 4 && M % 64 == 0 &&
+                                 y->IsDataType<MLFloat16>() &&
+                                 context.AdapterInfo().backendType == wgpu::BackendType::D3D12 &&
+                                 context.AdapterInfo().architecture == std::string_view{"xe-2lpg"};
   DP4AMatMulNBitsProgram mul_program{
       block_size, nbits, has_zero_points,
-      has_bias, has_weight_idx, has_weight_idx_indirect, is_qualcomm, acc_f32, per_channel, has_qlora_up};
+      has_bias, has_weight_idx, has_weight_idx_indirect, is_qualcomm, acc_f32, per_channel, has_qlora_up,
+      per_vec4_qlora_up, shared_a_qlora_up};
   mul_program.SetWorkgroupSize(256);
   if (qc_wave128) {
     mul_program.SetSubgroupSize(128);
@@ -278,7 +315,7 @@ Status ApplyDP4AMatrixMatMulNBits(const Tensor* a, const Tensor* b, const Tensor
       // The per-channel shader does not depend on block_size.
       .CacheHint(per_channel ? std::string{"PerChannel"} : "Block" + std::to_string(block_size), nbits,
                  has_zero_points, is_qualcomm, has_bias, has_weight_idx, has_weight_idx_indirect, acc_f32,
-                 has_qlora_up);
+                 has_qlora_up, per_vec4_qlora_up, shared_a_qlora_up);
   if (has_zero_points) {
     mul_program.AddInput(
         {zero_points, ProgramTensorMetadataDependency::None, {(zero_points->Shape().Size() + 3) / 4}, 4});
