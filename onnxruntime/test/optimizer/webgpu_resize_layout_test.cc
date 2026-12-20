@@ -56,7 +56,7 @@ const Node* ExpectResizeLayout(const Graph& graph, int expected_transposes) {
   return resize;
 }
 
-TEST(WebGpuResizeLayoutTest, OnlyEligibleBilinearScalesRemainNhwc) {
+TEST(WebGpuResizeLayoutTest, OnlyEligibleResizeScalesRemainNhwc) {
   enum Variant {
     kEligible,
     kUnchangedHeight,
@@ -133,7 +133,7 @@ TEST(WebGpuResizeLayoutTest, OnlyEligibleBilinearScalesRemainNhwc) {
     bool modified = false;
     ASSERT_STATUS_OK(layout_transformation::TransformLayoutForEP(graph, modified, webgpu_ep, cpu_allocator));
     ASSERT_STATUS_OK(graph.Resolve());
-    const bool expect_nhwc = variant == kEligible || variant == kEmptyRoi;
+    const bool expect_nhwc = variant == kEligible || variant == kEmptyRoi || variant == kNearest;
     const int transposes_before = variant == kGraphOutput ? 1 : 2;
     const int expected_transposes = expect_nhwc ? 0 : transposes_before;
     const auto* optimized_resize = ExpectResizeLayout(graph, expected_transposes);
@@ -170,56 +170,60 @@ TYPED_TEST(WebGpuResizeLayoutExecutionTest, RewrittenResizeMatchesNchw) {
   }
 #endif
 
-  Model model("WebGpuResizeLayoutExecution", false, ModelMetaData(), PathString(),
-              IOnnxRuntimeOpSchemaRegistryList(), {{kOnnxDomain, 18}}, {}, DefaultLoggingManager().DefaultLogger());
-  auto& graph = model.MainGraph();
-  ModelTestBuilder builder(graph);
-  std::vector<TypeParam> input_data;
-  for (int i = 0; i < 24; ++i) {
-    input_data.emplace_back(static_cast<float>((i * 7) % 23 - 11) * 0.25f);
+  for (const std::string mode : {"linear", "nearest"}) {
+    SCOPED_TRACE(mode);
+    Model model("WebGpuResizeLayoutExecution", false, ModelMetaData(), PathString(),
+                IOnnxRuntimeOpSchemaRegistryList(), {{kOnnxDomain, 18}}, {}, DefaultLoggingManager().DefaultLogger());
+    auto& graph = model.MainGraph();
+    ModelTestBuilder builder(graph);
+    std::vector<TypeParam> input_data;
+    for (int i = 0; i < 24; ++i) {
+      input_data.emplace_back(static_cast<float>((i * 7) % 23 - 11) * 0.25f);
+    }
+    auto* input = builder.MakeInput<TypeParam>({1, 2, 3, 4}, input_data);
+    auto* nchw = builder.MakeIntermediate();
+    auto* resized = builder.MakeIntermediate();
+    auto* output = builder.MakeOutput();
+    auto* empty = &graph.GetOrCreateNodeArg("", nullptr);
+    auto* scales = builder.MakeInitializer<float>({4}, {1.f, 1.f, 2.f, 3.f});
+    builder.AddNode("Transpose", {input}, {nchw}).AddAttribute("perm", std::vector<int64_t>{0, 3, 1, 2});
+    builder.AddNode("Resize", {nchw, empty, scales}, {resized}).AddAttribute("mode", mode);
+    builder.AddNode("Transpose", {resized}, {output}).AddAttribute("perm", std::vector<int64_t>{0, 2, 3, 1});
+    builder.SetGraphOutputs();
+    ASSERT_STATUS_OK(graph.Resolve());
+    const std::string model_bytes = model.ToProto().SerializeAsString();
+
+    SessionOptions session_options;
+    ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+    auto run = [&](std::unique_ptr<IExecutionProvider> ep, int expected_transposes,
+                   const std::vector<float>& expected_scales, std::vector<OrtValue>& outputs) {
+      ASSERT_NE(ep, nullptr);
+      InferenceSessionWrapper session(session_options, GetEnvironment());
+      ASSERT_STATUS_OK(session.RegisterExecutionProvider(std::move(ep)));
+      ASSERT_STATUS_OK(session.Load(model_bytes.data(), static_cast<int>(model_bytes.size())));
+      ASSERT_STATUS_OK(session.Initialize());
+      const auto* resize = ExpectResizeLayout(session.GetGraph(), expected_transposes);
+      ASSERT_NE(resize, nullptr);
+      const auto& state = session.GetSessionState();
+      int scales_index = -1;
+      ASSERT_STATUS_OK(state.GetOrtValueNameIdxMap().GetIdx(resize->InputDefs()[2]->Name(), scales_index));
+      const auto& initializers = state.GetInitializedTensors();
+      const auto scales_initializer = initializers.find(scales_index);
+      ASSERT_NE(scales_initializer, initializers.end());
+      EXPECT_THAT(scales_initializer->second.Get<Tensor>().DataAsSpan<float>(), testing::ElementsAreArray(expected_scales));
+      ASSERT_STATUS_OK(session.Run(builder.feeds_, builder.output_names_, &outputs));
+      ASSERT_EQ(outputs.size(), 1u);
+    };
+
+    std::vector<OrtValue> nchw_outputs;
+    ASSERT_NO_FATAL_FAILURE(run(DefaultWebGpuExecutionProvider(/*is_nhwc*/ false), 2, {1.f, 1.f, 2.f, 3.f}, nchw_outputs));
+    std::vector<OrtValue> nhwc_outputs;
+    ASSERT_NO_FATAL_FAILURE(run(std::move(nhwc_ep), 0, {1.f, 2.f, 3.f, 1.f}, nhwc_outputs));
+    constexpr double tolerance = std::is_same_v<TypeParam, MLFloat16> ? 1e-3 : 1e-5;
+    const auto [result, message] = CompareOrtValue(nhwc_outputs[0], nchw_outputs[0], tolerance, 0.0, false);
+    EXPECT_EQ(result, COMPARE_RESULT::SUCCESS) << message;
+    nhwc_ep = DefaultWebGpuExecutionProvider(/*is_nhwc*/ true);
   }
-  auto* input = builder.MakeInput<TypeParam>({1, 2, 3, 4}, input_data);
-  auto* nchw = builder.MakeIntermediate();
-  auto* resized = builder.MakeIntermediate();
-  auto* output = builder.MakeOutput();
-  auto* empty = &graph.GetOrCreateNodeArg("", nullptr);
-  auto* scales = builder.MakeInitializer<float>({4}, {1.f, 1.f, 2.f, 3.f});
-  builder.AddNode("Transpose", {input}, {nchw}).AddAttribute("perm", std::vector<int64_t>{0, 3, 1, 2});
-  builder.AddNode("Resize", {nchw, empty, scales}, {resized}).AddAttribute("mode", "linear");
-  builder.AddNode("Transpose", {resized}, {output}).AddAttribute("perm", std::vector<int64_t>{0, 2, 3, 1});
-  builder.SetGraphOutputs();
-  ASSERT_STATUS_OK(graph.Resolve());
-  const std::string model_bytes = model.ToProto().SerializeAsString();
-
-  SessionOptions session_options;
-  ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
-  auto run = [&](std::unique_ptr<IExecutionProvider> ep, int expected_transposes,
-                 const std::vector<float>& expected_scales, std::vector<OrtValue>& outputs) {
-    ASSERT_NE(ep, nullptr);
-    InferenceSessionWrapper session(session_options, GetEnvironment());
-    ASSERT_STATUS_OK(session.RegisterExecutionProvider(std::move(ep)));
-    ASSERT_STATUS_OK(session.Load(model_bytes.data(), static_cast<int>(model_bytes.size())));
-    ASSERT_STATUS_OK(session.Initialize());
-    const auto* resize = ExpectResizeLayout(session.GetGraph(), expected_transposes);
-    ASSERT_NE(resize, nullptr);
-    const auto& state = session.GetSessionState();
-    int scales_index = -1;
-    ASSERT_STATUS_OK(state.GetOrtValueNameIdxMap().GetIdx(resize->InputDefs()[2]->Name(), scales_index));
-    const auto& initializers = state.GetInitializedTensors();
-    const auto scales_initializer = initializers.find(scales_index);
-    ASSERT_NE(scales_initializer, initializers.end());
-    EXPECT_THAT(scales_initializer->second.Get<Tensor>().DataAsSpan<float>(), testing::ElementsAreArray(expected_scales));
-    ASSERT_STATUS_OK(session.Run(builder.feeds_, builder.output_names_, &outputs));
-    ASSERT_EQ(outputs.size(), 1u);
-  };
-
-  std::vector<OrtValue> nchw_outputs;
-  ASSERT_NO_FATAL_FAILURE(run(DefaultWebGpuExecutionProvider(/*is_nhwc*/ false), 2, {1.f, 1.f, 2.f, 3.f}, nchw_outputs));
-  std::vector<OrtValue> nhwc_outputs;
-  ASSERT_NO_FATAL_FAILURE(run(std::move(nhwc_ep), 0, {1.f, 2.f, 3.f, 1.f}, nhwc_outputs));
-  constexpr double tolerance = std::is_same_v<TypeParam, MLFloat16> ? 1e-3 : 1e-5;
-  const auto [result, message] = CompareOrtValue(nhwc_outputs[0], nchw_outputs[0], tolerance, 0.0, false);
-  EXPECT_EQ(result, COMPARE_RESULT::SUCCESS) << message;
 }
 
 }  // namespace

@@ -21,8 +21,9 @@ namespace onnxruntime {
 static bool EPAwareHandleResize(HandlerArgs& args) {
   // Only push a Transpose through an assigned Resize when its execution provider supports the new layout.
   const auto ep_type = args.node.GetExecutionProviderType();
+  const auto mode = args.node.GetAttributeString("mode").value_or("nearest");
   if (ep_type == kWebGpuExecutionProvider && args.perm == std::vector<int64_t>({0, 3, 1, 2}) &&
-      args.node.GetAttributeString("mode").value_or("nearest") == "linear" &&
+      (mode == "linear" || mode == "nearest") &&
       args.node.GetAttributeIntDefault("antialias", 0) == 0 && !args.node.GetAttributeInts("axes")) {
     const auto inputs = args.node.Inputs();
     if (args.ctx.opset >= 11 && inputs.size() > 2 && !inputs[2].empty() &&
@@ -35,7 +36,8 @@ static bool EPAwareHandleResize(HandlerArgs& args) {
         std::array<float, 4> values;
         if (data.size() == sizeof(values)) {
           std::memcpy(values.data(), data.data(), sizeof(values));
-          // The existing bilinear shader selects NHWC when its height scale differs from one.
+          // The shaders select NHWC when the height scale differs from one. The nearest shader is
+          // generic per axis, so it is layout agnostic once the scales are permuted.
           if (values[0] == 1.0f && values[1] == 1.0f &&
               std::isfinite(values[2]) && values[2] > 0.0f && values[2] != 1.0f &&
               std::isfinite(values[3]) && values[3] > 0.0f) {

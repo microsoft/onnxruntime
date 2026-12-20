@@ -182,8 +182,11 @@ Status ResizeNearestProgram::GenerateShaderCode(ShaderHelper& shader) const {
 
   std::stringstream extrapolation_ss;
   if (extrapolation_enabled_) {
+    // Packed nearest values need the same explicit shape conversion as the bilinear path.
+    const int components = input.NumComponents();
+    const std::string f32_value_type = components == 1 ? "f32" : MakeString("vec", components, "<f32>");
     extrapolation_ss << "      if ((input_coord < 0.0 || input_coord > f32(" << input_shape_index_str << " - 1))) {\n"
-                     << "        " << output.SetByOffset("global_idx", "input_value_t(uniforms.extrapolation_value)") << ";\n"
+                     << "        " << output.SetByOffset("global_idx", "input_value_t(" + f32_value_type + "(uniforms.extrapolation_value))") << ";\n"
                      << "        return;\n"
                      << "      }\n";
   }
@@ -226,15 +229,20 @@ Status ResizeNearestImpl(ComputeContext& context,
                          onnxruntime::ResizeNearestMode nearest_mode) {
   TensorShape output_shape(output_dims);
   auto* output_tensor = context.Output(0, output_shape);
-  uint32_t output_size = onnxruntime::narrow<uint32_t>(output_shape.Size());
+  // For 4-D tensors whose last axis is not resized, a thread can process several adjacent
+  // elements of that axis at once (the packed vec4 components share coordinates on other axes).
+  const bool channels_last = rank == 4 && scales[3] == 1.0f;
+  const int components = channels_last ? GetMaxComponents(output_dims[3]) : 1;
+  uint32_t output_size = onnxruntime::narrow<uint32_t>(output_shape.Size() / components);
 
   ResizeNearestProgram program{coordinate_transform_mode, nearest_mode, extrapolation_enabled, rank};
-  program.AddInput({input_tensor, ProgramTensorMetadataDependency::TypeAndRank})
-      .AddOutput({output_tensor, ProgramTensorMetadataDependency::Rank})
+  program.AddInput({input_tensor, ProgramTensorMetadataDependency::TypeAndRank, components})
+      .AddOutput({output_tensor, ProgramTensorMetadataDependency::Rank, components})
       .SetDispatchGroupSize((output_size + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE)
       .CacheHint(std::to_string(static_cast<int>(extrapolation_enabled)),
                  std::to_string(static_cast<int>(coordinate_transform_mode)),
-                 std::to_string(static_cast<int>(nearest_mode)))
+                 std::to_string(static_cast<int>(nearest_mode)),
+                 std::to_string(components))
       .AddUniformVariables({{roi}, {scales}, {output_size}, {extrapolation_value}});
 
   return context.RunProgram(program);
