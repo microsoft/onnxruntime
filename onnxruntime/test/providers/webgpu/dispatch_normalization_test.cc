@@ -40,6 +40,33 @@ namespace {
 
 using namespace webgpu;
 
+TEST(WebGpuDispatchNormalizationTest, Conv2dDirectEligibilityAndIndexRange) {
+  const std::vector<uint32_t> stride1{1, 1};
+  const std::vector<uint32_t> dilation1{1, 1};
+  const std::vector<uint32_t> stride2{2, 2};
+  const std::vector<uint32_t> dilation2{2, 1};
+  const auto fp32 = DataTypeImpl::GetType<float>();
+  const auto fp16 = DataTypeImpl::GetType<MLFloat16>();
+  EXPECT_TRUE(CanApplyConv2dDirect(true, 1, fp32, 3, 3, stride1, dilation1, 4, 1));
+  EXPECT_TRUE(CanApplyConv2dDirect(true, 1, fp32, 3, 3, stride1, dilation1, 8, 16));
+  EXPECT_FALSE(CanApplyConv2dDirect(false, 1, fp32, 3, 3, stride1, dilation1, 4, 16));
+  EXPECT_FALSE(CanApplyConv2dDirect(true, 2, fp32, 3, 3, stride1, dilation1, 4, 16));
+  EXPECT_FALSE(CanApplyConv2dDirect(true, 1, fp16, 3, 3, stride1, dilation1, 4, 16));
+  EXPECT_FALSE(CanApplyConv2dDirect(true, 1, fp32, 2, 3, stride1, dilation1, 4, 16));
+  EXPECT_FALSE(CanApplyConv2dDirect(true, 1, fp32, 3, 3, stride2, dilation1, 4, 16));
+  EXPECT_FALSE(CanApplyConv2dDirect(true, 1, fp32, 3, 3, stride1, dilation2, 4, 16));
+  EXPECT_FALSE(CanApplyConv2dDirect(true, 1, fp32, 3, 3, stride1, dilation1, 6, 16));
+  EXPECT_FALSE(CanApplyConv2dDirect(true, 1, fp32, 3, 3, stride1, dilation1, 4, 17));
+  EXPECT_FALSE(CanApplyConv2dDirect(true, 1, fp32, 3, 3, stride1, dilation1, 4, 0));
+
+  constexpr int64_t max = std::numeric_limits<int64_t>::max();
+  constexpr uint32_t max_pad = std::numeric_limits<uint32_t>::max();
+  EXPECT_TRUE(Conv2dDirectFitsIndexRange(2, 7, 9, 4, 7, 9, 16, 1, 1));
+  EXPECT_FALSE(Conv2dDirectFitsIndexRange(max / 2, 7, 9, 4, 7, 9, 16, 1, 1));
+  EXPECT_FALSE(Conv2dDirectFitsIndexRange(1, max, 9, 4, 7, 9, 16, 1, 1));
+  EXPECT_FALSE(Conv2dDirectFitsIndexRange(1, 7, 9, 4, 7, 9, 16, max_pad, 1));
+}
+
 TEST(WebGpuDispatchNormalizationTest, Conv2dMMRejectsSpatialSizeOverflow) {
   std::array<float, 1> data{};
   const OrtMemoryInfo memory_info;
@@ -136,6 +163,22 @@ void RunAndReadProgram(WebGpuExecutionProvider& ep, const ProgramBase& program,
                                                output_data.size() * sizeof(T)));
 }
 
+Status RunProgramForStatus(WebGpuExecutionProvider& ep, const ProgramBase& program) {
+  auto& context = WebGpuContextFactory::GetContext(ep.GetDeviceId());
+  ConfigOptions options;
+  Model model("dispatch_padding", false, DefaultLoggingManager().DefaultLogger());
+  auto& node = model.MainGraph().AddNode("unused", "Identity", "", {}, {});
+  auto kernel_def = KernelDefBuilder().SetName("Identity").Provider(kWebGpuExecutionProvider).SinceVersion(1).Build();
+  const std::unordered_map<int, OrtValue> initializers;
+  const OrtValueNameIdxMap values;
+  const DataTransferManager transfers;
+  const AllocatorMap allocators;
+  OpKernelInfo info(node, *kernel_def, ep, initializers, values, transfers, allocators, options);
+  DispatchTestKernel kernel(info);
+  ComputeContextBase compute_context(context, ep, kernel);
+  return compute_context.RunProgram(program);
+}
+
 template <typename T>
 wgpu::Buffer CreateStorageBuffer(WebGpuExecutionProvider& ep, std::vector<T>& data) {
   const size_t size = data.size() * sizeof(T);
@@ -192,13 +235,13 @@ TEST_F(WebGpuDispatchExecutionTest, PackedMatMulSupportsNonDefaultValidTuning) {
   const Activation activation;
   MatMulProgram program{activation, /*bias=*/false, /*is_vec4=*/true,
                         elements_per_thread, /*is_channels_last=*/true,
-                        /*split_dim_inner=*/1, /*tile_inner=*/64};
+                        /*split_dim_inner=*/1, /*tile_inner=*/32};
   program.AddInputs({{&a, ProgramTensorMetadataDependency::TypeAndRank, a_program_shape, 4},
                      {&b, ProgramTensorMetadataDependency::TypeAndRank, b_program_shape, 4}})
-      .AddUniformVariables({{M}, {N}, {K}, {uint32_t{1}}, {uint32_t{1}}, {uint32_t{1}}, {uint32_t{1}}})
+      .AddUniformVariables({{M}, {N}, {K}, {uint32_t{2}}, {uint32_t{1}}, {uint32_t{1}}, {uint32_t{1}}})
       .AddIndices(outer_dims)
-      .SetDispatchGroupSize(1, 1, 1)
-      .SetWorkgroupSize(16, 4, 1)
+      .SetDispatchGroupSize(2, 1, 1)
+      .SetWorkgroupSize(8, 4, 1)
       .AddOutput(ProgramOutput(&output, ProgramTensorMetadataDependency::Rank,
                                output_program_shape, 4));
   AppendActivationUniformsData(activation, program);
@@ -216,6 +259,45 @@ TEST_F(WebGpuDispatchExecutionTest, PackedMatMulSupportsNonDefaultValidTuning) {
   }
 }
 
+TEST_F(WebGpuDispatchExecutionTest, MatMulPackedRejectsInvalidConfiguration) {
+  constexpr uint32_t M = 4;
+  constexpr uint32_t N = 64;
+  constexpr uint32_t K = 32;
+  std::vector<float> a_data(M * K, 0.0f);
+  std::vector<float> b_data(K * N, 0.0f);
+  std::vector<float> output_data(M * N, 0.0f);
+  auto a_buffer = CreateStorageBuffer(Ep(), a_data);
+  auto b_buffer = CreateStorageBuffer(Ep(), b_data);
+  auto output_buffer = CreateStorageBuffer(Ep(), output_data);
+  const OrtMemoryInfo memory_info(WEBGPU_BUFFER, OrtDeviceAllocator, webgpu::WebGpuDevice(0), OrtMemTypeDefault);
+  Tensor a(DataTypeImpl::GetType<float>(), TensorShape{M, K}, a_buffer.Get(), memory_info);
+  Tensor b(DataTypeImpl::GetType<float>(), TensorShape{K, N}, b_buffer.Get(), memory_info);
+  Tensor output(DataTypeImpl::GetType<float>(), TensorShape{M, N}, output_buffer.Get(), memory_info);
+  const TensorShape outer_dims{};
+  const TensorShape a_program_shape = CreateMatMulIntermediateShape(outer_dims, M, K, 4);
+  const TensorShape b_program_shape = CreateMatMulIntermediateShape(outer_dims, K, N, 4);
+  const TensorShape output_program_shape{1, M, N / 4};
+  InlinedVector<int64_t> elements_per_thread{4, 2, 1};
+  const Activation activation;
+  // tile_inner=30 is not divisible by workgroup width 8, so the packed configuration is invalid.
+  MatMulProgram program{activation, /*bias=*/false, /*is_vec4=*/true,
+                        elements_per_thread, /*is_channels_last=*/true,
+                        /*split_dim_inner=*/1, /*tile_inner=*/30};
+  program.AddInputs({{&a, ProgramTensorMetadataDependency::TypeAndRank, a_program_shape, 4},
+                     {&b, ProgramTensorMetadataDependency::TypeAndRank, b_program_shape, 4}})
+      .AddUniformVariables({{M}, {N}, {K}, {uint32_t{1}}, {uint32_t{1}}, {uint32_t{1}}, {uint32_t{1}}})
+      .AddIndices(outer_dims)
+      .SetDispatchGroupSize(1, 1, 1)
+      .SetWorkgroupSize(8, 4, 1)
+      .AddOutput(ProgramOutput(&output, ProgramTensorMetadataDependency::Rank,
+                               output_program_shape, 4));
+  AppendActivationUniformsData(activation, program);
+  const auto status = RunProgramForStatus(Ep(), program);
+  EXPECT_FALSE(status.IsOK());
+  EXPECT_NE(status.ErrorMessage().find("Invalid matrix multiplication configuration"), std::string::npos)
+      << status.ErrorMessage();
+}
+
 constexpr float kOutputPaddingCanary = -12345.0f;
 
 void CheckResultsAndPadding(gsl::span<const float> output_data, size_t output_size, float expected) {
@@ -225,6 +307,117 @@ void CheckResultsAndPadding(gsl::span<const float> output_data, size_t output_si
   EXPECT_TRUE(std::all_of(output_data.begin() + output_size, output_data.end(),
                           [](float value) { return value == kOutputPaddingCanary; }))
       << "Normalization-added workgroups modified output padding.";
+}
+
+struct Conv2dDirectCase {
+  uint32_t batch;
+  uint32_t in_h;
+  uint32_t in_w;
+  uint32_t cin;
+  uint32_t cout;
+  std::vector<uint32_t> pads;
+  bool has_bias;
+  bool relu;
+};
+
+void RunConv2dDirectCase(WebGpuExecutionProvider& ep, const Conv2dDirectCase& c) {
+  SCOPED_TRACE(::testing::Message() << "batch=" << c.batch << " in=" << c.in_h << "x" << c.in_w
+                                    << " cin=" << c.cin << " cout=" << c.cout
+                                    << " bias=" << c.has_bias << " relu=" << c.relu);
+  const uint32_t out_h = (c.in_h + c.pads[0] + c.pads[2] - 3) + 1;
+  const uint32_t out_w = (c.in_w + c.pads[1] + c.pads[3] - 3) + 1;
+  std::vector<float> input_data(static_cast<size_t>(c.batch) * c.in_h * c.in_w * c.cin);
+  for (size_t i = 0; i < input_data.size(); ++i) {
+    input_data[i] = static_cast<float>(static_cast<int>(i % 29) - 14) / 8.0f;
+  }
+  std::vector<float> weight_data(static_cast<size_t>(3 * 3) * c.cin * c.cout);
+  for (size_t i = 0; i < weight_data.size(); ++i) {
+    weight_data[i] = static_cast<float>(static_cast<int>(i % 17) - 8) / 16.0f;
+  }
+  std::vector<float> bias_data(c.cout);
+  for (size_t i = 0; i < bias_data.size(); ++i) {
+    bias_data[i] = static_cast<float>(static_cast<int>(i % 7) - 3) * 0.25f;
+  }
+  std::vector<float> output_data(static_cast<size_t>(c.batch) * out_h * out_w * c.cout, kOutputPaddingCanary);
+
+  auto input_buffer = CreateStorageBuffer(ep, input_data);
+  auto weight_buffer = CreateStorageBuffer(ep, weight_data);
+  auto bias_buffer = CreateStorageBuffer(ep, bias_data);
+  auto output_buffer = CreateStorageBuffer(ep, output_data);
+  const OrtMemoryInfo memory_info(WEBGPU_BUFFER, OrtDeviceAllocator, webgpu::WebGpuDevice(0), OrtMemTypeDefault);
+  Tensor input(DataTypeImpl::GetType<float>(),
+               TensorShape{static_cast<int64_t>(c.batch), static_cast<int64_t>(c.in_h),
+                           static_cast<int64_t>(c.in_w), static_cast<int64_t>(c.cin)},
+               input_buffer.Get(), memory_info);
+  Tensor weight(DataTypeImpl::GetType<float>(),
+                TensorShape{3, 3, static_cast<int64_t>(c.cin), static_cast<int64_t>(c.cout)},
+                weight_buffer.Get(), memory_info);
+  Tensor bias(DataTypeImpl::GetType<float>(), {static_cast<int64_t>(c.cout)}, bias_buffer.Get(), memory_info);
+  Tensor output(DataTypeImpl::GetType<float>(),
+                TensorShape{static_cast<int64_t>(c.batch), static_cast<int64_t>(out_h),
+                            static_cast<int64_t>(out_w), static_cast<int64_t>(c.cout)},
+                output_buffer.Get(), memory_info);
+
+  Conv2dDirectProgram program{c.has_bias, c.relu, c.cin, c.cout};
+  program.CacheHint(std::to_string(c.has_bias), std::to_string(c.relu),
+                    std::to_string(c.cin), std::to_string(c.cout))
+      .AddInput({&input, ProgramTensorMetadataDependency::TypeAndRank, 4})
+      .AddInput({&weight, ProgramTensorMetadataDependency::TypeAndRank, 1})
+      .AddOutput({&output, ProgramTensorMetadataDependency::TypeAndRank, 1})
+      .SetWorkgroupSize(8, 8, 1)
+      .SetDispatchGroupSize((out_w + 7) / 8, (out_h + 7) / 8, c.batch)
+      .AddUniformVariables({{out_h}, {out_w}, {c.batch}, {c.in_h}, {c.in_w}, {c.pads[0]}, {c.pads[1]}});
+  if (c.has_bias) {
+    program.AddInput({&bias, ProgramTensorMetadataDependency::TypeAndRank, 1});
+  }
+  ASSERT_NO_FATAL_FAILURE(RunAndReadProgram(ep, program, output_buffer.Get(), output_data));
+
+  for (uint32_t n = 0; n < c.batch; ++n) {
+    for (uint32_t oh = 0; oh < out_h; ++oh) {
+      for (uint32_t ow = 0; ow < out_w; ++ow) {
+        for (uint32_t oc = 0; oc < c.cout; ++oc) {
+          double sum = c.has_bias ? bias_data[oc] : 0.0;
+          for (uint32_t ky = 0; ky < 3; ++ky) {
+            const int64_t ih = static_cast<int64_t>(oh) + ky - c.pads[0];
+            if (ih < 0 || ih >= static_cast<int64_t>(c.in_h)) {
+              continue;
+            }
+            for (uint32_t kx = 0; kx < 3; ++kx) {
+              const int64_t iw = static_cast<int64_t>(ow) + kx - c.pads[1];
+              if (iw < 0 || iw >= static_cast<int64_t>(c.in_w)) {
+                continue;
+              }
+              for (uint32_t ic = 0; ic < c.cin; ++ic) {
+                const size_t x_index = ((static_cast<size_t>(n) * c.in_h + static_cast<size_t>(ih)) * c.in_w +
+                                        static_cast<size_t>(iw)) *
+                                           c.cin +
+                                       ic;
+                const size_t w_index = ((static_cast<size_t>(ky) * 3 + kx) * c.cin + ic) * c.cout + oc;
+                sum += static_cast<double>(input_data[x_index]) * weight_data[w_index];
+              }
+            }
+          }
+          if (c.relu && sum < 0.0) {
+            sum = 0.0;
+          }
+          const size_t out_index = ((static_cast<size_t>(n) * out_h + oh) * out_w + ow) * c.cout + oc;
+          EXPECT_NEAR(output_data[out_index], static_cast<float>(sum), 1e-4f)
+              << "at output (" << n << ", " << oh << ", " << ow << ", " << oc << ")";
+        }
+      }
+    }
+  }
+}
+
+TEST_F(WebGpuDispatchExecutionTest, Conv2dDirectMatchesReference) {
+  const std::vector<Conv2dDirectCase> cases = {
+      {2, 7, 9, 4, 16, {1, 1, 1, 1}, true, false},
+      {1, 5, 7, 8, 1, {0, 1, 1, 0}, false, true},
+      {2, 6, 8, 12, 16, {1, 1, 1, 1}, false, true},
+  };
+  for (const auto& c : cases) {
+    ASSERT_NO_FATAL_FAILURE(RunConv2dDirectCase(Ep(), c));
+  }
 }
 
 #if !defined(DISABLE_CONTRIB_OPS)

@@ -239,6 +239,48 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
   // PrePackInternal already produced that layout.
   const bool kernel_needs_transpose = kernel_layout_ != KernelLayout::HWIO;
 
+  // Direct NHWC convolution for small-channel 3x3 kernels: every input pixel is read once into
+  // shared memory and all output channels stay in registers. The tiled matmul below wastes most
+  // of its 32-wide output tile when there are only 2 to 16 output channels.
+  if ((activation_.activation_kind_ == ActivationKind::None || activation_.activation_kind_ == ActivationKind::Relu) &&
+      CanApplyConv2dDirect(is_channels_last, conv_attrs_.group, input->DataType(),
+                           static_cast<uint32_t>(kernel_height), static_cast<uint32_t>(kernel_width),
+                           strides, dilations, static_cast<uint32_t>(input_channels),
+                           static_cast<uint32_t>(output_channels)) &&
+      Conv2dDirectFitsIndexRange(batch, input_height, input_width, static_cast<uint32_t>(input_channels),
+                                 output_height, output_width, static_cast<uint32_t>(output_channels),
+                                 updated_pads[0], updated_pads[1])) {
+    Tensor direct_transposed_kernel;
+    const Tensor* direct_kernel = kernel;
+    if (kernel_needs_transpose) {
+      ORT_RETURN_IF_ERROR(TransposeKernel(context, kernel, kernel_shape, &direct_transposed_kernel, perm));
+      direct_kernel = &direct_transposed_kernel;
+    }
+    const bool relu = activation_.activation_kind_ == ActivationKind::Relu;
+    Conv2dDirectProgram program{has_bias, relu, static_cast<uint32_t>(input_channels),
+                                static_cast<uint32_t>(output_channels)};
+    program
+        .CacheHint(std::to_string(has_bias), std::to_string(relu), std::to_string(input_channels),
+                   std::to_string(output_channels))
+        .AddInput({input, ProgramTensorMetadataDependency::TypeAndRank, 4})
+        .AddInput({direct_kernel, ProgramTensorMetadataDependency::TypeAndRank, 1})
+        .AddOutput({output, ProgramTensorMetadataDependency::TypeAndRank, 1})
+        .SetWorkgroupSize(8, 8, 1)
+        .SetDispatchGroupSize((static_cast<uint32_t>(output_width) + 7) / 8,
+                              (static_cast<uint32_t>(output_height) + 7) / 8, static_cast<uint32_t>(batch))
+        .AddUniformVariables({{static_cast<uint32_t>(output_height)},
+                              {static_cast<uint32_t>(output_width)},
+                              {static_cast<uint32_t>(batch)},
+                              {static_cast<uint32_t>(input_height)},
+                              {static_cast<uint32_t>(input_width)},
+                              {updated_pads[0]},
+                              {updated_pads[1]}});
+    if (has_bias) {
+      program.AddInput({bias, ProgramTensorMetadataDependency::TypeAndRank, 1});
+    }
+    return context.RunProgram(program);
+  }
+
   if (conv_attrs_.group > 1) {
     Tensor transposed_kernel;
     if (is_channels_last) {

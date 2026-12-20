@@ -15,6 +15,47 @@
 
 namespace onnxruntime {
 namespace webgpu {
+// Direct NHWC convolution for 3x3 kernels with few channels. Each thread computes one output
+// pixel: the input tile for the workgroup is staged in shared memory once per channel chunk and
+// reused by all nine taps, so every input pixel is read once from global memory instead of nine
+// times as in the im2col path. Output channels are accumulated in registers, which keeps the
+// kernel efficient for the small channel counts (N = 2..16) where the tiled matmul wastes most
+// of its 32-wide output tile.
+class Conv2dDirectProgram final : public Program<Conv2dDirectProgram> {
+ public:
+  Conv2dDirectProgram(bool has_bias, bool relu, uint32_t input_channels, uint32_t output_channels)
+      : Program{"Conv2dDirect"},
+        has_bias_(has_bias),
+        relu_(relu),
+        input_channels_(input_channels),
+        output_channels_(output_channels) {}
+
+  Status GenerateShaderCode(ShaderHelper& sh) const override;
+
+  WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES({"output_height", ProgramUniformVariableDataType::Uint32},
+                                          {"output_width", ProgramUniformVariableDataType::Uint32},
+                                          {"batch", ProgramUniformVariableDataType::Uint32},
+                                          {"input_height", ProgramUniformVariableDataType::Uint32},
+                                          {"input_width", ProgramUniformVariableDataType::Uint32},
+                                          {"pad_h", ProgramUniformVariableDataType::Uint32},
+                                          {"pad_w", ProgramUniformVariableDataType::Uint32});
+
+ private:
+  bool has_bias_;
+  bool relu_;
+  uint32_t input_channels_;
+  uint32_t output_channels_;
+};
+
+bool CanApplyConv2dDirect(bool is_channels_last, int64_t group, MLDataType data_type,
+                          uint32_t kernel_height, uint32_t kernel_width,
+                          const std::vector<uint32_t>& strides, const std::vector<uint32_t>& dilations,
+                          uint32_t input_channels, uint32_t output_channels);
+
+bool Conv2dDirectFitsIndexRange(int64_t batch, int64_t input_height, int64_t input_width,
+                                uint32_t input_channels, int64_t output_height, int64_t output_width,
+                                uint32_t output_channels, uint32_t pad_h, uint32_t pad_w);
+
 class Conv2dMMProgram final : public Program<Conv2dMMProgram> {
  public:
   Conv2dMMProgram(const Activation& activation, uint32_t tile_inner, bool fit_a_outer, bool fit_b_outer, bool fit_inner, bool is_channels_last, bool is_vec4, bool has_bias, std::vector<uint32_t>&& element_size, InlinedVector<int64_t>&& elements_per_thread) : Program("Conv2dMM"),

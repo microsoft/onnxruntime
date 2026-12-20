@@ -4,6 +4,8 @@
 #include <vector>
 #include <iterator>
 #include <algorithm>
+#include <initializer_list>
+#include <limits>
 #include "core/common/safeint.h"
 #include "core/providers/webgpu/nn/conv2d_mm.h"
 #include "core/providers/webgpu/shader_helper.h"
@@ -240,6 +242,124 @@ Conv2dMMProgram CreateConv2dMMProgram(const Activation& activation, const std::v
   AppendActivationUniformsData(activation, program);
 
   return program;
+}
+
+bool CanApplyConv2dDirect(bool is_channels_last, int64_t group, MLDataType data_type,
+                          uint32_t kernel_height, uint32_t kernel_width,
+                          const std::vector<uint32_t>& strides, const std::vector<uint32_t>& dilations,
+                          uint32_t input_channels, uint32_t output_channels) {
+  return is_channels_last && group == 1 && data_type == DataTypeImpl::GetType<float>() &&
+         kernel_height == 3 && kernel_width == 3 &&
+         strides.size() == 2 && strides[0] == 1 && strides[1] == 1 &&
+         dilations.size() == 2 && dilations[0] == 1 && dilations[1] == 1 &&
+         input_channels % 4 == 0 && input_channels >= 4 &&
+         output_channels >= 1 && output_channels <= 16;
+}
+
+bool Conv2dDirectFitsIndexRange(int64_t batch, int64_t input_height, int64_t input_width,
+                                uint32_t input_channels, int64_t output_height, int64_t output_width,
+                                uint32_t output_channels, uint32_t pad_h, uint32_t pad_w) {
+  constexpr int64_t kMaxInt32 = std::numeric_limits<int32_t>::max();
+  if (batch <= 0 || input_height <= 0 || input_width <= 0 || output_height <= 0 || output_width <= 0 ||
+      batch > kMaxInt32 || input_height > kMaxInt32 || input_width > kMaxInt32 ||
+      output_height > kMaxInt32 || output_width > kMaxInt32 ||
+      pad_h > static_cast<uint32_t>(kMaxInt32) || pad_w > static_cast<uint32_t>(kMaxInt32)) {
+    return false;
+  }
+  const auto product_fits_int32 = [kMaxInt32](std::initializer_list<int64_t> factors) {
+    uint64_t product = 1;
+    for (const int64_t factor : factors) {
+      if (factor <= 0 || product > static_cast<uint64_t>(kMaxInt32) / static_cast<uint64_t>(factor)) {
+        return false;
+      }
+      product *= static_cast<uint64_t>(factor);
+    }
+    return true;
+  };
+  return product_fits_int32({batch, input_height, input_width, input_channels / 4}) &&
+         product_fits_int32({batch, output_height, output_width, output_channels});
+}
+
+Status Conv2dDirectProgram::GenerateShaderCode(ShaderHelper& shader) const {
+  shader.AddInput("x", ShaderUsage::UseValueTypeAlias);
+  shader.AddInput("w", ShaderUsage::UseValueTypeAlias);
+  if (has_bias_) {
+    shader.AddInput("bias", ShaderUsage::UseValueTypeAlias);
+  }
+  shader.AddOutput("result", ShaderUsage::UseValueTypeAlias);
+
+  constexpr uint32_t kTile = 8;
+  constexpr uint32_t kInTile = kTile + 2;
+  constexpr uint32_t kChunks = 2;  // vec4 per pixel staged per round (8 channels)
+  const uint32_t cin_vec = input_channels_ / 4;
+  const uint32_t smem_size = kInTile * kInTile * kChunks;
+
+  shader.AdditionalImplementation()
+      << "const TILE: i32 = " << kTile << ";\n"
+      << "const IN_TILE: i32 = " << kInTile << ";\n"
+      << "const CCHUNKS: i32 = " << kChunks << ";\n"
+      << "const CINV: i32 = " << cin_vec << ";\n"
+      << "const CIN: i32 = " << input_channels_ << ";\n"
+      << "const COUT: i32 = " << output_channels_ << ";\n"
+      << "var<workgroup> conv_tile: array<vec4<f32>, " << smem_size << ">;\n";
+
+  std::stringstream body;
+  body << "  let lx = i32(local_id.x);\n"
+       << "  let ly = i32(local_id.y);\n"
+       << "  let tiles_x = (uniforms.output_width + 7u) / 8u;\n"
+       << "  let tiles_y = (uniforms.output_height + 7u) / 8u;\n"
+       << "  let batch = workgroup_idx / tiles_x / tiles_y;\n"
+       << "  if (batch >= uniforms.batch) { return; }\n"
+       << "  let gx = i32(workgroup_idx % tiles_x);\n"
+       << "  let gy = i32((workgroup_idx / tiles_x) % tiles_y);\n";
+  for (uint32_t o = 0; o < output_channels_; ++o) {
+    body << "  var acc" << o << " : f32 = 0.0;\n";
+  }
+  body << "  for (var c0 = 0; c0 < CINV; c0 = c0 + CCHUNKS) {\n"
+       << "    for (var i = i32(local_idx); i < IN_TILE * IN_TILE * CCHUNKS; i = i + 64) {\n"
+       << "      let p = i / CCHUNKS;\n"
+       << "      let cc = i % CCHUNKS;\n"
+       << "      let sy = p / IN_TILE;\n"
+       << "      let sx = p % IN_TILE;\n"
+       << "      let iy = gy * TILE + sy - i32(uniforms.pad_h);\n"
+       << "      let ix = gx * TILE + sx - i32(uniforms.pad_w);\n"
+       << "      var v = vec4<f32>(0.0);\n"
+       << "      if (iy >= 0 && iy < i32(uniforms.input_height) && ix >= 0 && ix < i32(uniforms.input_width) && c0 + cc < CINV) {\n"
+       << "        v = x[((i32(batch) * i32(uniforms.input_height) + iy) * i32(uniforms.input_width) + ix) * CINV + c0 + cc];\n"
+       << "      }\n"
+       << "      conv_tile[i] = v;\n"
+       << "    }\n"
+       << "    workgroupBarrier();\n"
+       << "    for (var t = 0; t < 9; t++) {\n"
+       << "      let dy = t / 3;\n"
+       << "      let dx = t - dy * 3;\n"
+       << "      let base = ((ly + dy) * IN_TILE + (lx + dx)) * CCHUNKS;\n"
+       << "      for (var cc = 0; cc < CCHUNKS; cc++) {\n"
+       << "        if (c0 + cc >= CINV) { continue; }\n"
+       << "        let v = conv_tile[base + cc];\n";
+  for (uint32_t o = 0; o < output_channels_; ++o) {
+    body << "        acc" << o << " = acc" << o
+         << " + v.x * w[(t * CIN + (c0 + cc) * 4 + 0) * COUT + " << o << "]"
+         << " + v.y * w[(t * CIN + (c0 + cc) * 4 + 1) * COUT + " << o << "]"
+         << " + v.z * w[(t * CIN + (c0 + cc) * 4 + 2) * COUT + " << o << "]"
+         << " + v.w * w[(t * CIN + (c0 + cc) * 4 + 3) * COUT + " << o << "];\n";
+  }
+  body << "      }\n"
+       << "    }\n"
+       << "    workgroupBarrier();\n"
+       << "  }\n"
+       << "  let oy = gy * TILE + ly;\n"
+       << "  let ox = gx * TILE + lx;\n"
+       << "  if (oy < i32(uniforms.output_height) && ox < i32(uniforms.output_width)) {\n"
+       << "    let out_base = ((i32(batch) * i32(uniforms.output_height) + oy) * i32(uniforms.output_width) + ox) * COUT;\n";
+  for (uint32_t o = 0; o < output_channels_; ++o) {
+    const std::string value = "acc" + std::to_string(o) + (has_bias_ ? " + bias[" + std::to_string(o) + "]" : "");
+    body << "    result[out_base + " << o << "] = " << (relu_ ? "max(" + value + ", 0.0)" : value) << ";\n";
+  }
+  body << "  }\n";
+  shader.MainFunctionBody() << body.str();
+
+  return Status::OK();
 }
 
 }  // namespace webgpu

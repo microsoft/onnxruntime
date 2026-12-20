@@ -253,11 +253,13 @@ Status MakeMatMulPackedVec4Source(ShaderHelper& shader,
   const auto inner_elements_size = tile_a_width / workgroup_size_x;
   const auto row_per_thread_b = tile_inner / workgroup_size_y;
 
-  if (!((transpose_a && inner_elements_size == 4 && elements_per_thread[1] == 4) ||
-        (!transpose_a && (inner_elements_size == 3 || inner_elements_size == 4))) &&
-      tile_a_width % workgroup_size_x == 0 &&
-      tile_inner % workgroup_size_y == 0 &&
-      elements_per_thread_x == 4) {
+  const bool valid_inner_elements_size =
+      (transpose_a && inner_elements_size == 4 && elements_per_thread[1] == 4) ||
+      (!transpose_a && (inner_elements_size == 3 || inner_elements_size == 4));
+  if (!valid_inner_elements_size ||
+      tile_a_width % workgroup_size_x != 0 ||
+      tile_inner % workgroup_size_y != 0 ||
+      elements_per_thread_x != 4) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
                            "Invalid matrix multiplication configuration inner_elements_size: ", inner_elements_size,
                            " must be 3 or 4. tile_a_width: ", tile_a_width, " must be divisible by WorkgroupSizeX: ",
