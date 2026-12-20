@@ -171,6 +171,7 @@ TEST(WebGpuMatMulNBitsTest, Float16_Int8_TiledDP4ASmallScales) {
   }
 }
 
+// The K-parallel kernel forces FP32 accumulation for N <= 32.
 TEST(WebGpuMatMulNBitsTest, Float16_Int2_KParallelDP4ASmallScales) {
   RunFloat16SmallScalesTest(2, 2048, /*fp32_accumulation=*/false);
 }
@@ -180,7 +181,6 @@ TEST(WebGpuMatMulNBitsTest, Float16_Int4_KParallelDP4ASmallScales) {
 }
 
 TEST(WebGpuMatMulNBitsTest, Float16_Int8_KParallelDP4ASmallScales) {
-  // The K-parallel kernel forces FP32 accumulation for N <= 32.
   RunFloat16SmallScalesTest(8, 2048, /*fp32_accumulation=*/false);
 }
 
