@@ -24,6 +24,22 @@ TEST(Dropout, Opset10) {
   test.Run();
 }
 
+TEST(Dropout, Opset22InferenceCuda) {
+  auto cuda_ep = DefaultCudaExecutionProvider();
+  if (!cuda_ep)
+    GTEST_SKIP() << "CUDA EP not available";
+
+  OpTester test("Dropout", 22, kOnnxDomain);
+  std::vector<int64_t> dims{2, 2};
+
+  test.AddInput<float>("X", dims, {1.0f, 2.0f, 3.0f, 4.0f});
+  test.AddOutput<float>("Y", dims, {1.0f, 2.0f, 3.0f, 4.0f});
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(std::move(cuda_ep));
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
+
 TEST(Dropout, WithOptionalOutputOpset10) {
   OpTester test("Dropout", 10, kOnnxDomain);
   std::vector<int64_t> dims{2, 2};
