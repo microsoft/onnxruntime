@@ -217,7 +217,17 @@ class QDQMatMul(QDQOperatorBase):
         for index, tensor_name in enumerate(nodes_to_iterate):
             initializer = find_by_name(tensor_name, self.quantizer.model.initializer())
             if initializer is not None:
-                default_axis = -1 if index == 1 and len(initializer.dims) > 1 else 1
+                default_axis = 1
+                # One quantized initializer is shared by all consumers.
+                if (
+                    index == 1
+                    and len(initializer.dims) > 2
+                    and all(
+                        consumer.op_type == "MatMul" and consumer.input[0] != tensor_name
+                        for consumer in self.quantizer.original_input_consumers[tensor_name]
+                    )
+                ):
+                    default_axis = -1
                 is_per_channel, channel_axis = self.quantizer.is_tensor_per_channel(
                     tensor_name, default_axis=default_axis, op_type=node.op_type
                 )
