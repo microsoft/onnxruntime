@@ -1046,37 +1046,67 @@ model against its BF16 reference is unchanged (0.01518 vs. 0.01529).
 From `M = 2` on, the scalar INT4 GEMV is issue bound for the same reason as INT8
 (every weight is converted and multiplied once per activation row), and the
 profiled CUTLASS tactics use 16-row tiles at a fraction of the DRAM bandwidth.
-For BF16 activations and symmetric group-32 INT4 weights in the SM80
-interleaved layout, `LaunchBf16Int4TcGemv`
-([dispatcher_bf16_int4.cu](../../../onnxruntime/contrib_ops/cuda/llm/fpA_intB_gemv/dispatcher_bf16_int4.cu))
-serves `2 <= M <= 16` rows on SM 9.x when `Params::tensor_core` is set; the
-dispatcher calls it ahead of the scalar kernel, so the tactic profiler (§6.3)
-compares it with CUTLASS for the `M` buckets up to 16 (the CUDA-kernel tactic serves
+For BF16 or FP16 activations and symmetric group-32 INT4 weights in the SM80
+interleaved layout, `LaunchBf16Int4TcGemv` / `LaunchFp16Int4TcGemv` (kernel in
+[int4_tc_gemv.cuh](../../../onnxruntime/contrib_ops/cuda/llm/fpA_intB_gemv/int4_tc_gemv.cuh))
+serve `2 <= M <= 16` rows on SM 9.x when `Params::tensor_core` is set; the
+dispatcher calls them ahead of the scalar kernel, so the tactic profiler (§6.3)
+compares them with CUTLASS for the `M` buckets up to 16 (the CUDA-kernel tactic serves
 `M = 16` only where this kernel applies, `canUseInt4TensorCoreGemv`). Single-row decode
-keeps the scalar kernel's tuned variants. With two row tiles (9-16 rows) the tile
-configuration follows the shape: wide `N` (at least 32768) uses 4 warps with 4 blocks
-per SM, deep `K` (at least 16384) one column tile per block, and mid-size `K` with
-`N < 16384` a 4-stage pipeline (H200, Muse Glimmer 16-row verification: 0.75 ms less
-per step than the default tile configuration).
+keeps the scalar kernel's tuned variants.
 
-- **Mapping.** The weights are the A operand of `mma.sync.m16n8k16` (BF16,
-  FP32 accumulation) and one or two 8-row tiles of activations the B operand,
-  with the lane mapping and dequantization of the SM 12.x short GEMM in the same
-  file (`(c - 8) * scale` rounded to BF16 once, as the scalar kernel does).
-- **Pipelining.** Each block covers two 16-column tiles (one when `N % 32 != 0`)
-  with eight warps that split K into 128-wide steps; each warp keeps two steps
-  of weight and scale loads in flight, while the activations (L2 resident) are
-  loaded just before use so they take no pipeline registers. Partial sums are
-  reduced through shared memory in a fixed order, so a row's result does not
-  depend on `M`.
+- **Mapping.** The weights are the A operand of `mma.sync.m16n8k16` (BF16 or
+  FP16, FP32 accumulation) and one or two 8-row tiles of activations the B
+  operand, with the lane mapping and dequantization of the short GEMM
+  (`(c - 8) * scale` rounded to the activation type once, as the scalar kernel
+  and the CUTLASS dequantizer do).
+- **Pipelining.** Each block covers one to four 16-column tiles with K-split
+  warps over 128-wide steps; each warp keeps one or two steps of weight and
+  scale loads in flight, while the activations (L2 resident) are loaded just
+  before use so they take no pipeline registers (or, for the 9..16-row down
+  configuration, with the step's weights). Partial sums are reduced
+  through shared memory in a fixed order, so a row's result does not depend on
+  `M` within one configuration (shapes whose 2..8-row and 9..16-row
+  configurations split K differently round differently above eight rows).
+- **Configurations** (`LaunchTcGemvRows`, tuned on the Muse Glimmer
+  projections and its 202048 x 6656 FP16 LM head by the effective time of each
+  node in the captured verify graphs):
+
+  | Rows | Shape | K-split warps x 16-column tiles, steps in flight, blocks per SM |
+  |---|---|---|
+  | 2..8 | N >= 65536 (LM head) | 4 x 4, 1, 3 |
+  | 2..8 | N >= 32768 (gate/up) | 4 x 2, 1, 6 |
+  | 2..8 | 4096 < K < 16384 (q/k/v/gate) | 8 x 2, 1, 3 |
+  | 9..16 | N >= 32768 | 4 x 4, 1, 3 |
+  | 9..16 | K >= 16384 (down) | 8 x 2, 1, 2, activations loaded with the weights |
+  | 9..16 | K > 4096, N < 16384 | 4 x 2, 2, 4 |
+  | other | | 8 x 2, 2, 2 (8 x 1, 4, 2 when `N % 32 != 0`) |
+
+  Isolated replays of one node are misleading for this tuning: they keep
+  matrices up to ~60 MB partly in L2, while a decode step streams them cold.
+  Judge a configuration by the whole captured graph, too: a kernel that holds
+  more registers or shared memory per SM leaves less room for its PDL successor
+  to start early, which can give back its own gain (a `cp.async` weight ring cut
+  q/k/v/gate from 22.9 to 20.3 us at 16 rows but delayed the QK norm kernel
+  after it by 1.7 us, and the 16-row verify graph got 70 us slower).
 - **Programmatic dependent launch.** The first weight stages load before
   `griddepcontrol.wait`; activations are read and the output written after it.
 - **Effect.** On H200 with the Muse Glimmer projections at `M = 8` (an 8-row
   speculative verification step): q/k/v/gate (N 8704, K 6656) 33 -> 21 us,
   o (6656 x 4096) 21 -> 10 us, gate/up (39936 x 6656) 71 -> 55 us and down
   (6656 x 19968) 59 -> 33 us, against the previously selected scalar or CUTLASS
-  kernels. The tactic selection version was bumped to 6 so cached tactics are
-  re-profiled, and to 7 when `M = 16` started to admit this kernel.
+  kernels. The 2..8-row configurations above then cut the effective time per
+  node in the 8-row verify graph from 56.6 to 46.2 us (gate/up) and from 17.2 to
+  14.3 us (q/k/v/gate), and the whole graph by 10.6% together with the FP16 LM
+  head (202048 x 6656). The head takes 193 us at 8 rows and 250 us at 16 rows
+  instead of 286 / 289 us for a CUTLASS split-K tactic, which also rounded about
+  a quarter of the logits differently from the correctly rounded FP32 sum (the
+  GEMV: under 1%). At 16 rows, down (6656 x 19968) with sixteen K-split warps
+  fit one block per SM, so its 208 blocks ran in two waves; eight warps with two
+  blocks per SM run in one: 39.6 -> 37.6 us, the 16-row verify graph -1.5%. The
+  tactic selection version was bumped to 6 for the BF16 kernel, to 7 when `M = 16`
+  started to admit it, and to 8 for the FP16 kernel and the 2..8-row
+  configurations, so cached tactics are re-profiled.
 
 ### 6.8 Fused SwiGLU (`activation = "swiglu"`)
 

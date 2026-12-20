@@ -1141,18 +1141,72 @@ inline __device__ void combine_attn_seqk_parallel(const Params& params) {
     return params.seqused_q == nullptr ||
            idx % params.seqlen_q < params.seqused_q[idx / (params.h * params.seqlen_q)];
   };
-  if (params.seqused_q != nullptr) {
-    bool has_queries = valid_row(row_offset_lse);
-    const index_t last_row = std::min(row_offset_lse + kBlockM, lse_size) - 1;
-    if (!has_queries && row_offset_lse / params.seqlen_q != last_row / params.seqlen_q) {
+  // Validity of the CTA's kBlockM rows, bit r for row row_offset_lse + r: the row checks below then cost no
+  // dependent loads of seqused_q.
+  uint32_t valid_rows = 0;
 #pragma unroll
-      for (int row = 1; row < kBlockM; ++row) {
-        has_queries |= valid_row(row_offset_lse + row);
+  for (int row = 0; row < kBlockM; ++row) {
+    valid_rows |= valid_row(row_offset_lse + row) ? (1u << row) : 0u;
+  }
+  const auto row_is_valid = [&](int row) { return ((valid_rows >> row) & 1u) != 0; };
+  // Uniform across the CTA: no split accumulators exist for these padded rows.
+  if (params.seqused_q != nullptr && valid_rows == 0) return;
+  const index_t row_offset_oaccum = bidx * kBlockM * params.d_rounded;
+  Tensor gOaccum = make_tensor(make_gmem_ptr(reinterpret_cast<ElementAccum*>(params.oaccum_ptr) + row_offset_oaccum),
+                               Shape<Int<kBlockM>, Int<kHeadDim>>{},
+                               Stride<Int<kHeadDim>, _1>{});
+  constexpr int kBlockN = kNThreads / kBlockM;
+  using GmemLayoutAtomOaccum = Layout<Shape<Int<kBlockM>, Int<kBlockN>>, Stride<Int<kBlockN>, _1>>;
+  using GmemTiledCopyOaccum = decltype(make_tiled_copy(Copy_Atom<AutoVectorizingCopyWithAssumedAlignment<128>, ElementAccum>{},
+                                                       GmemLayoutAtomOaccum{},
+                                                       Layout<Shape<_1, _4>>{}));  // Val layout, 4 vals per store
+  GmemTiledCopyOaccum gmem_tiled_copy_Oaccum;
+  auto gmem_thr_copy_Oaccum = gmem_tiled_copy_Oaccum.get_thread_slice(tidx);
+  Tensor tOgOaccum = gmem_thr_copy_Oaccum.partition_S(gOaccum);
+  Tensor tOrO = make_tensor<ElementAccum>(shape(tOgOaccum));
+  clear(tOrO);
+
+  // Predicates
+  Tensor cOaccum = make_identity_tensor(Shape<Int<kBlockM>, Int<kHeadDim>>{});
+  // Repeat the partitioning with identity layouts
+  Tensor tOcOaccum = gmem_thr_copy_Oaccum.partition_S(cOaccum);
+  Tensor tOpOaccum = make_tensor<bool>(make_shape(size<2>(tOgOaccum)));
+  if (!Is_even_K) {
+#pragma unroll
+    for (int k = 0; k < size(tOpOaccum); ++k) {
+      tOpOaccum(k) = get<1>(tOcOaccum(0, 0, k)) < params.d;
+    }
+  }
+  // Up to kSplitChunk splits of Oaccum are loaded at once (the loop below takes the rest).
+  constexpr int kSplitChunk = kMaxSplits < 8 ? kMaxSplits : 8;
+  using FragOaccum = decltype(make_tensor<ElementAccum>(shape(tOgOaccum)));
+  FragOaccum tOrOaccum[kSplitChunk];
+  const index_t split_stride = lse_size * params.d_rounded;
+  const auto load_split = [&](int split, FragOaccum& dst) {
+    Tensor src = make_tensor(tOgOaccum.data() + split * split_stride, tOgOaccum.layout());
+    if (params.seqused_q == nullptr) {
+      FLASH_NAMESPACE::copy</*Is_even_MN=*/false, Is_even_K>(
+          gmem_tiled_copy_Oaccum, src, dst, tOcOaccum, tOpOaccum, lse_size - bidx * kBlockM);
+    } else {
+      clear(dst);
+#pragma unroll
+      for (int m = 0; m < size<1>(dst); ++m) {
+        if (row_is_valid(get<0>(tOcOaccum(0, m, 0)))) {
+#pragma unroll
+          for (int k = 0; k < size<2>(dst); ++k) {
+            if (Is_even_K || tOpOaccum(k)) {
+              copy(src(_, m, k), dst(_, m, k));
+            }
+          }
+        }
       }
     }
-    // Uniform across the CTA: no split accumulators exist for these padded rows.
-    if (!has_queries) return;
+  };
+#pragma unroll
+  for (int j = 0; j < kSplitChunk; ++j) {
+    if (j < params.num_splits) load_split(j, tOrOaccum[j]);
   }
+
   Tensor gLSEaccum = make_tensor(make_gmem_ptr(reinterpret_cast<ElementAccum*>(params.softmax_lseaccum_ptr) + row_offset_lse),
                                  Shape<Int<kMaxSplits>, Int<kBlockM>>{},
                                  make_stride(lse_size, _1{}));
@@ -1179,7 +1233,7 @@ inline __device__ void combine_attn_seqk_parallel(const Params& params) {
   for (int l = 0; l < kNLsePerThread; ++l) {
     const int row = l * kRowsPerLoadLSE + tidx / kBlockM;
     const int col = tidx % kBlockM;
-    ElementAccum lse = (row < params.num_splits && valid_row(row_offset_lse + col)) ? gLSEaccum(row, col) : -kInfinity;
+    ElementAccum lse = (row < params.num_splits && row_is_valid(col)) ? gLSEaccum(row, col) : -kInfinity;
     if (row < kMaxSplits) {
       sLSE[row][col] = lse;
     }
@@ -1249,11 +1303,11 @@ inline __device__ void combine_attn_seqk_parallel(const Params& params) {
   if (tidx % kRowsPerLoadTranspose == 0 && tidx / kRowsPerLoadTranspose < kBlockM) {
     if (params.unpadded_lse) {
       const index_t lse_offset = row_offset_lse + tidx / kRowsPerLoadTranspose;
-      if (valid_row(lse_offset)) {
+      if (row_is_valid(tidx / kRowsPerLoadTranspose)) {
         gLSE_unpadded(lse_offset) = lse_logsum;
       }
     } else {
-      if (valid_row(row_offset_lse + tidx / kRowsPerLoadTranspose)) {
+      if (row_is_valid(tidx / kRowsPerLoadTranspose)) {
         gLSE(tidx / kRowsPerLoadTranspose) = lse_logsum;
       }
     }
@@ -1271,67 +1325,34 @@ inline __device__ void combine_attn_seqk_parallel(const Params& params) {
   }
   __syncthreads();
 
-  const index_t row_offset_oaccum = bidx * kBlockM * params.d_rounded;
-  Tensor gOaccum = make_tensor(make_gmem_ptr(reinterpret_cast<ElementAccum*>(params.oaccum_ptr) + row_offset_oaccum),
-                               Shape<Int<kBlockM>, Int<kHeadDim>>{},
-                               Stride<Int<kHeadDim>, _1>{});
-  constexpr int kBlockN = kNThreads / kBlockM;
-  using GmemLayoutAtomOaccum = Layout<Shape<Int<kBlockM>, Int<kBlockN>>, Stride<Int<kBlockN>, _1>>;
-  using GmemTiledCopyOaccum = decltype(make_tiled_copy(Copy_Atom<AutoVectorizingCopyWithAssumedAlignment<128>, ElementAccum>{},
-                                                       GmemLayoutAtomOaccum{},
-                                                       Layout<Shape<_1, _4>>{}));  // Val layout, 4 vals per store
-  GmemTiledCopyOaccum gmem_tiled_copy_Oaccum;
-  auto gmem_thr_copy_Oaccum = gmem_tiled_copy_Oaccum.get_thread_slice(tidx);
-  Tensor tOgOaccum = gmem_thr_copy_Oaccum.partition_S(gOaccum);
-  Tensor tOrO = make_tensor<ElementAccum>(shape(tOgOaccum));
-  Tensor tOrOaccum = make_tensor<ElementAccum>(shape(tOgOaccum));
-  clear(tOrO);
-
-  // Predicates
-  Tensor cOaccum = make_identity_tensor(Shape<Int<kBlockM>, Int<kHeadDim>>{});
-  // Repeat the partitioning with identity layouts
-  Tensor tOcOaccum = gmem_thr_copy_Oaccum.partition_S(cOaccum);
-  Tensor tOpOaccum = make_tensor<bool>(make_shape(size<2>(tOgOaccum)));
-  if (!Is_even_K) {
+  // Scale and accumulate Oaccum to O, kSplitChunk splits at a time: every load of a chunk is in flight at once, and
+  // the first chunk's loads were issued before the LSE reduction (they do not depend on it). The splits are still
+  // accumulated in order, so the result does not change.
+  for (int split0 = 0; split0 < params.num_splits; split0 += kSplitChunk) {
+    if (split0 > 0) {
 #pragma unroll
-    for (int k = 0; k < size(tOpOaccum); ++k) {
-      tOpOaccum(k) = get<1>(tOcOaccum(0, 0, k)) < params.d;
+      for (int j = 0; j < kSplitChunk; ++j) {
+        if (split0 + j < params.num_splits) load_split(split0 + j, tOrOaccum[j]);
+      }
     }
-  }
-  // Load Oaccum in then scale and accumulate to O
-  for (int split = 0; split < params.num_splits; ++split) {
-    if (params.seqused_q == nullptr) {
-      FLASH_NAMESPACE::copy</*Is_even_MN=*/false, Is_even_K>(
-          gmem_tiled_copy_Oaccum, tOgOaccum, tOrOaccum, tOcOaccum, tOpOaccum, params.b * params.h * params.seqlen_q - bidx * kBlockM);
-    } else {
-      clear(tOrOaccum);
 #pragma unroll
-      for (int m = 0; m < size<1>(tOrOaccum); ++m) {
-        if (valid_row(row_offset_lse + get<0>(tOcOaccum(0, m, 0)))) {
+    for (int j = 0; j < kSplitChunk; ++j) {
+      const int split = split0 + j;
+      if (split >= params.num_splits) break;
 #pragma unroll
-          for (int k = 0; k < size<2>(tOrOaccum); ++k) {
-            if (Is_even_K || tOpOaccum(k)) {
-              copy(tOgOaccum(_, m, k), tOrOaccum(_, m, k));
-            }
+      for (int m = 0; m < size<1>(tOrO); ++m) {
+        int row = get<0>(tOcOaccum(0, m, 0));
+        if (!row_is_valid(row)) continue;
+        ElementAccum lse_scale = sLSE[split][row];
+#pragma unroll
+        for (int k = 0; k < size<2>(tOrO); ++k) {
+#pragma unroll
+          for (int i = 0; i < size<0>(tOrO); ++i) {
+            tOrO(i, m, k) += lse_scale * tOrOaccum[j](i, m, k);
           }
         }
       }
     }
-#pragma unroll
-    for (int m = 0; m < size<1>(tOrOaccum); ++m) {
-      int row = get<0>(tOcOaccum(0, m, 0));
-      if (!valid_row(row_offset_lse + row)) continue;
-      ElementAccum lse_scale = sLSE[split][row];
-#pragma unroll
-      for (int k = 0; k < size<2>(tOrOaccum); ++k) {
-#pragma unroll
-        for (int i = 0; i < size<0>(tOrOaccum); ++i) {
-          tOrO(i, m, k) += lse_scale * tOrOaccum(i, m, k);
-        }
-      }
-      // if (cute::thread0()) { printf("lse_scale = %f, %f\n", sLSE[split][0], sLSE[split][1]); print(tOrOaccum); }
-    }
-    tOgOaccum.data() = tOgOaccum.data() + params.b * params.h * params.seqlen_q * params.d_rounded;
   }
   // if (cute::thread0()) { print_tensor(tOrO); }
 
@@ -1340,7 +1361,7 @@ inline __device__ void combine_attn_seqk_parallel(const Params& params) {
 #pragma unroll
   for (int m = 0; m < size<1>(rO); ++m) {
     const int idx = bidx * kBlockM + get<0>(tOcOaccum(0, m, 0));
-    if (valid_row(idx)) {
+    if (row_is_valid(get<0>(tOcOaccum(0, m, 0)))) {
       const int batch_idx = idx / (params.h * params.seqlen_q);
       const int head_idx = (idx - batch_idx * (params.h * params.seqlen_q)) / params.seqlen_q;
       // The index to the rows of Q

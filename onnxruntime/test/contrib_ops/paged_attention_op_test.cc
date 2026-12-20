@@ -9,6 +9,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <numeric>
 #include <sstream>
@@ -524,8 +525,6 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
                                       v_scale_arg,
                                       attention_metadata_arg};
   const bool has_tree = !c.replay_tree_parent_ids.empty();
-  // The reference below has no tree-aware sliding window.
-  ASSERT_TRUE(!has_tree || c.local_window_size <= 0);
   if (has_tree) {
     // Inputs 17 - 22 are the relative-position attention inputs.
     input_defs.insert(input_defs.end(), 6, &empty_optional_arg);
@@ -931,6 +930,23 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
       }
     }
 
+    // A BF16 or quantized cache has no FP16 reference copy, so a malformed run's cache is compared byte for byte with
+    // a snapshot taken before the run, outside the slots that the run's valid sequences store.
+    const auto copy_cache_bytes = [&](const OrtValue& value) {
+      const Tensor& device_cache = value.Get<Tensor>();
+      Tensor cpu_cache(device_cache.DataType(), device_cache.Shape(), cpu_alloc);
+      ORT_THROW_IF_ERROR(execution_provider_ptr->GetDataTransfer()->CopyTensor(device_cache, cpu_cache));
+      const auto* bytes = static_cast<const uint8_t*>(cpu_cache.DataRaw());
+      return std::vector<uint8_t>(bytes, bytes + cpu_cache.SizeInBytes());
+    };
+    const bool snapshot_cache = any_malformed_tree_row && (c.bf16_query || quantized_cache);
+    std::vector<uint8_t> key_cache_before;
+    std::vector<uint8_t> value_cache_before;
+    if (snapshot_cache) {
+      key_cache_before = copy_cache_bytes(key_cache_value);
+      value_cache_before = copy_cache_bytes(value_cache_value);
+    }
+
     const Status run_status = session.Run(run_options, *io_binding);
     if (!c.expected_error.empty()) {
       EXPECT_FALSE(run_status.IsOK());
@@ -1020,10 +1036,39 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
       }
     }
 
-    if (any_malformed_tree_row) {
+    if (snapshot_cache) {
+      std::vector<char> stored_slot(static_cast<size_t>(num_blocks) * block_size, 0);
+      for (int b = 0; b < batch_size; ++b) {
+        if (malformed_tree_row[b]) {
+          continue;
+        }
+        for (int position = past_seqlens_data[b];
+             position < past_seqlens_data[b] + cumulative_sequence_length_data[b + 1] -
+                            cumulative_sequence_length_data[b];
+             ++position) {
+          const int block_id = block_table_data[b * max_num_blocks_per_seq + position / block_size];
+          if (block_id >= 0) {
+            stored_slot[static_cast<size_t>(block_id) * block_size + position % block_size] = 1;
+          }
+        }
+      }
+      const auto expect_unchanged_outside_stored_slots = [&](const std::vector<uint8_t>& before,
+                                                             const std::vector<uint8_t>& after) {
+        ASSERT_EQ(after.size(), before.size());
+        const size_t slot_bytes = before.size() / stored_slot.size();
+        size_t changed_slots = 0;
+        for (size_t slot = 0; slot < stored_slot.size(); ++slot) {
+          if (!stored_slot[slot] &&
+              std::memcmp(before.data() + slot * slot_bytes, after.data() + slot * slot_bytes, slot_bytes) != 0) {
+            ++changed_slots;
+          }
+        }
+        EXPECT_EQ(changed_slots, 0u) << "run=" << run_index;
+      };
+      expect_unchanged_outside_stored_slots(key_cache_before, copy_cache_bytes(key_cache_value));
+      expect_unchanged_outside_stored_slots(value_cache_before, copy_cache_bytes(value_cache_value));
+    } else if (any_malformed_tree_row) {
       // A malformed tree must not store its K/V, so the device cache still equals the reference cache.
-      ASSERT_FALSE(c.bf16_query);
-      ASSERT_FALSE(quantized_cache);
       const TensorShape cache_shape({num_blocks, block_size, kv_num_heads, head_size});
       Tensor cpu_key_cache(DataTypeImpl::GetType<MLFloat16>(), cache_shape, cpu_alloc);
       Tensor cpu_value_cache(DataTypeImpl::GetType<MLFloat16>(), cache_shape, cpu_alloc);
@@ -1063,16 +1108,21 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
         const int local_token = token - cumulative_sequence_length_data[b];
         const int new_slot = past_seqlens_data[b] + local_token;
         // A tree token sees its ancestors among the new tokens. As in the kernels, a parent outside
-        // [0, cur) ends the walk, which makes it a root, and the walk stops after 32 steps.
+        // [0, cur) ends the walk, which makes it a root, and the walk stops after 32 steps. Its logical
+        // position, which ends its sliding window, is past + depth.
         std::vector<char> tree_visible;
+        int logical_slot = new_slot;
         if (is_tree_row) {
           tree_visible.assign(seq_len, 0);
           int cur = local_token;
+          int depth = -1;
           for (int step = 0; step < 32 && cur >= 0 && cur < seq_len; ++step) {
             tree_visible[cur] = 1;
+            ++depth;
             const int parent = tree_parent_ids_data[seq_start + cur];
             cur = (parent >= 0 && parent < cur) ? parent : -1;
           }
+          logical_slot = past_seqlens_data[b] + depth;
         }
         const auto is_visible = [&](int slot) {
           return tree_visible.empty() || slot < past_seqlens_data[b] || tree_visible[slot - past_seqlens_data[b]];
@@ -1083,7 +1133,7 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
                               cumulative_sequence_length_data[b + 1] -
                               cumulative_sequence_length_data[b] - 1;
         const int first_visible_slot =
-            c.local_window_size > 0 ? std::max(0, new_slot + 1 - c.local_window_size) : 0;
+            c.local_window_size > 0 ? std::max(0, logical_slot + 1 - c.local_window_size) : 0;
         for (int q_head = 0; q_head < num_heads; ++q_head) {
           const int kv_head = q_head / gqa_factor;
           std::vector<float> scores(last_visible_slot + 1);
@@ -2046,6 +2096,136 @@ INSTANTIATE_TEST_SUITE_P(
     PagedAttentionGqaDecodeH128Bf16Int8Test,
     ::testing::Combine(::testing::Values(1, 2, 3, 8, 9, 15, 16), ::testing::Values(16, 32),
                        ::testing::Values(-1, 64)));
+
+// Tree speculative verification on the split-KV GQA kernel: each token of the tree request attends to the cache, its
+// ancestors and itself, and a sliding window ends at its logical position past + depth. The single-token request is
+// linear (-2). Parameters: (tree width, query heads, local window, skip_input_sanitizer).
+class PagedAttentionGqaDecodeTreeH128Bf16Int8Test
+    : public ::testing::TestWithParam<std::tuple<int, int, int, bool>> {};
+
+// An irregular tree in topological order: the root's first child chain, siblings at several depths, and late branches
+// off shallow nodes, so slot order and depth order differ.
+static std::vector<int32_t> IrregularTreeParents(int width) {
+  static constexpr int32_t kParents[16] = {-1, 0, 1, 0, 2, 3, 1, 4, 4, 6, 0, 7, 9, 2, 11, 12};
+  return std::vector<int32_t>(kParents, kParents + width);
+}
+
+TEST_P(PagedAttentionGqaDecodeTreeH128Bf16Int8Test, FragmentedUnevenCausal) {
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{
+          {onnxruntime::contrib::attention::kDisableFlashAttention, "0"},
+          {onnxruntime::contrib::attention::kDisableMemoryEfficientAttention, "0"},
+          {onnxruntime::contrib::attention::kDisableDecoderAttention, "0"},
+          {onnxruntime::contrib::attention::kEnableAttentionKernelDebugInfo, "1"},
+          {"ORT_ENABLE_XQA", "1"},
+          {"ORT_PAGED_GQA_DECODE", "1"}}};
+
+  if (DefaultCudaExecutionProvider() == nullptr) {
+    GTEST_SKIP() << "CUDA EP not available.";
+  }
+  if (GetCudaArchitecture() < 800) {
+    GTEST_SKIP() << "The GQA decode kernel requires compute capability 8.0 or later.";
+  }
+
+  const auto [tree_width, num_heads, local_window, skip_sanitizer] = GetParam();
+  IoBindingCase c;
+  c.batch_size = 3;
+  c.token_count = tree_width + 1;
+  c.cumulative_seqlens_q = {0, 0, tree_width, tree_width + 1};
+  c.num_heads = num_heads;
+  c.kv_num_heads = 2;
+  c.head_size = 128;
+  c.block_size = 128;
+  c.num_blocks = 16;
+  c.max_num_blocks_per_seq = 4;
+  c.past_seqlens = {125, 257, 381};
+  c.local_window_size = local_window;
+  c.bf16_query = true;
+  c.int8_cache = true;
+  c.per_channel_scales = true;
+  c.irregular_layout = true;
+  c.discriminating_attention = true;
+  c.block_table = {7, 2, 11, 4,
+                   15, 0, 9, 6,
+                   3, 14, 1, 10};
+  c.attention_metadata = {tree_width, 382, 382};
+  std::vector<int32_t> parents = IrregularTreeParents(tree_width);
+  parents.push_back(-2);
+  c.replay_tree_parent_ids = {parents};
+  if (skip_sanitizer) {
+    c.skip_input_sanitizer = "1";
+  }
+
+  testing::internal::CaptureStdout();
+  RunIoBindingCase(DefaultCudaExecutionProvider(), kCudaExecutionProvider, true, false, c);
+  const std::string debug_output = testing::internal::GetCapturedStdout();
+  EXPECT_NE(debug_output.find("SdpaKernel=GQA_TC_DECODE"), std::string::npos) << debug_output;
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    TreeWidths2Through16,
+    PagedAttentionGqaDecodeTreeH128Bf16Int8Test,
+    ::testing::Combine(::testing::Values(2, 5, 8, 9, 16), ::testing::Values(16, 32), ::testing::Values(-1, 64),
+                       ::testing::Bool()));
+
+// A graph captured on one tree step replays every later step with a new tree, a chain, or a malformed tree (NaN rows,
+// no K/V stored) on the GQA kernel: the backend is chosen from the shapes, not from the parent values.
+TEST(PagedAttention, CudaGraphReplayFollowsTreeParentIdsOnGqaDecodeKernel) {
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{
+          {onnxruntime::contrib::attention::kDisableFlashAttention, "0"},
+          {onnxruntime::contrib::attention::kDisableMemoryEfficientAttention, "0"},
+          {onnxruntime::contrib::attention::kDisableDecoderAttention, "0"},
+          {onnxruntime::contrib::attention::kEnableAttentionKernelDebugInfo, "1"},
+          {"ORT_ENABLE_XQA", "1"},
+          {"ORT_PAGED_GQA_DECODE", "1"}}};
+
+  if (DefaultCudaExecutionProvider() == nullptr) {
+    GTEST_SKIP() << "CUDA EP not available.";
+  }
+  if (GetCudaArchitecture() < 800) {
+    GTEST_SKIP() << "The GQA decode kernel requires compute capability 8.0 or later.";
+  }
+
+  OrtCUDAProviderOptionsV2 provider_options{};
+  provider_options.enable_cuda_graph = true;
+
+  IoBindingCase c;
+  c.batch_size = 2;
+  c.token_count = 12;
+  c.cumulative_seqlens_q = {0, 11, 12};
+  c.num_heads = 32;
+  c.kv_num_heads = 2;
+  c.head_size = 128;
+  c.block_size = 128;
+  c.num_blocks = 8;
+  c.max_num_blocks_per_seq = 3;
+  c.local_window_size = 64;
+  c.bf16_query = true;
+  c.int8_cache = true;
+  c.per_channel_scales = true;
+  c.irregular_layout = true;
+  c.discriminating_attention = true;
+  c.block_table = {5, 1, 7,
+                   2, 6, 0};
+  c.enable_cuda_graph = true;
+  // The malformed run appends at a different offset, so any K/V it stored would change the cache.
+  c.replay_past_seqlens = {{200, 300}, {200, 300}, {200, 300}, {204, 300}, {200, 300}};
+  c.attention_metadata = {11, 301, 301};
+  c.replay_tree_parent_ids = {
+      {-1, 0, 0, 2, 3, 4, 1, 6, 7, 2, 9, -2},
+      {-1, 0, 1, 2, 0, 4, 5, 1, 7, 8, 4, -2},
+      {-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, -2},
+      // Self, forward, mid-sequence -2 and out-of-range parents, which an eager run rejects.
+      {-1, 1, 2, 3, 3, -2, 1, 40, 7, -7, 9, -2},
+      {-1, 0, 0, 2, 3, 4, 1, 6, 7, 2, 9, -2},
+  };
+
+  testing::internal::CaptureStdout();
+  RunIoBindingCase(CudaExecutionProviderWithOptions(&provider_options), kCudaExecutionProvider, true, false, c);
+  const std::string debug_output = testing::internal::GetCapturedStdout();
+  EXPECT_NE(debug_output.find("SdpaKernel=GQA_TC_DECODE"), std::string::npos) << debug_output;
+}
 
 TEST(PagedAttention, Cuda_XqaSpecDecBf16Int8CacheHeadSize256Group6) {
   ScopedEnvironmentVariables scoped_env_vars{

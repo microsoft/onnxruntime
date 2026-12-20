@@ -1,11 +1,12 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-// Tests of the tensor-core INT4 GEMV (LaunchBf16Int4TcGemv in fpA_intB_gemv/dispatcher_bf16_int4.cu) through
+// Tests of the tensor-core INT4 GEMV (fpA_intB_gemv/int4_tc_gemv.cuh, BF16 and FP16 activations) through
 // fpA_intB_gemv::kernel_launcher:
 //  ./onnxruntime_provider_test --gtest_filter=Int4TensorCoreGemvTest.*
 #if USE_FPA_INTB_GEMM
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
 
@@ -25,6 +26,25 @@ namespace wo = onnxruntime::llm::kernels::fpA_intB_gemv;
 namespace {
 
 using bf16 = __nv_bfloat16;
+using f16 = __half;
+
+// Host conversions and the kernel type of an activation type.
+template <typename T>
+struct Act;
+
+template <>
+struct Act<bf16> {
+  static float ToFloat(bf16 v) { return __bfloat162float(v); }
+  static bf16 FromFloat(float v) { return __float2bfloat16(v); }
+  static constexpr wo::KernelType kType = wo::KernelType::BF16Int4Groupwise;
+};
+
+template <>
+struct Act<f16> {
+  static float ToFloat(f16 v) { return __half2float(v); }
+  static f16 FromFloat(float v) { return __float2half(v); }
+  static constexpr wo::KernelType kType = wo::KernelType::FP16Int4Groupwise;
+};
 
 // MatMulNBits packs SM80-layout weights for SM 9.0 devices as well (the kernel arch passed to kernel_launcher).
 constexpr int kPackingArch = 80;
@@ -54,31 +74,33 @@ class DeviceBuffer {
   size_t bytes_;
 };
 
-// A BF16 x symmetric INT4 group-32 problem with up to 16 activation rows. The weight bytes are random: the scalar
-// kernel defines what a byte of the interleaved layout means, and the tensor-core kernel has to read the same weights.
-struct Problem {
-  Problem(int m_, int n_, int k_, uint32_t seed)
+// A BF16 / FP16 x symmetric INT4 group-32 problem with up to 16 activation rows. The weight bytes are random: the
+// scalar kernel defines what a byte of the interleaved layout means, and the tensor-core kernel has to read the same
+// weights.
+template <typename T>
+struct ProblemT {
+  ProblemT(int m_, int n_, int k_, uint32_t seed)
       : m(m_),
         n(n_),
         k(k_),
         act(static_cast<size_t>(m_) * k_),
         weight(static_cast<size_t>(n_) * k_ / 2),
         scales(static_cast<size_t>(k_ / kGroupSize) * n_),
-        d_act(act.size() * sizeof(bf16)),
+        d_act(act.size() * sizeof(T)),
         d_weight(weight.size()),
-        d_scales(scales.size() * sizeof(bf16)),
-        d_out(static_cast<size_t>(m_) * n_ * sizeof(bf16)) {
+        d_scales(scales.size() * sizeof(T)),
+        d_out(static_cast<size_t>(m_) * n_ * sizeof(T)) {
     std::mt19937 gen(seed);
     std::uniform_real_distribution<float> act_dist(-1.f, 1.f);
     std::uniform_real_distribution<float> scale_dist(0.05f, 1.5f);
-    for (bf16& v : act) {
-      v = __float2bfloat16(act_dist(gen));
+    for (T& v : act) {
+      v = Act<T>::FromFloat(act_dist(gen));
     }
     for (uint8_t& v : weight) {
       v = static_cast<uint8_t>(gen() & 0xFF);
     }
-    for (bf16& s : scales) {
-      s = __float2bfloat16(((gen() & 1) != 0 ? 1.f : -1.f) * scale_dist(gen));
+    for (T& s : scales) {
+      s = Act<T>::FromFloat(((gen() & 1) != 0 ? 1.f : -1.f) * scale_dist(gen));
     }
     d_weight.Upload(weight.data());
     d_scales.Upload(scales.data());
@@ -87,18 +109,24 @@ struct Problem {
 
   // Row t becomes 1 at K position first + t (zero elsewhere), for all rows.
   void SetOneHotActivations(int first) {
-    std::fill(act.begin(), act.end(), __float2bfloat16(0.f));
+    std::fill(act.begin(), act.end(), Act<T>::FromFloat(0.f));
     for (int t = 0; t < m; ++t) {
-      act[static_cast<size_t>(t) * k + first + t] = __float2bfloat16(1.f);
+      act[static_cast<size_t>(t) * k + first + t] = Act<T>::FromFloat(1.f);
     }
     d_act.Upload(act.data());
   }
 
   int m, n, k;
-  std::vector<bf16> act;        // [m][k]
+  std::vector<T> act;           // [m][k]
   std::vector<uint8_t> weight;  // interleaved, n * k / 2 bytes
-  std::vector<bf16> scales;     // [k / 32][n]
+  std::vector<T> scales;        // [k / 32][n]
   DeviceBuffer d_act, d_weight, d_scales, d_out;
+};
+
+using Problem = ProblemT<bf16>;
+
+struct Shape {
+  int n, k;
 };
 
 class Int4TensorCoreGemvTest : public ::testing::Test {
@@ -122,11 +150,12 @@ class Int4TensorCoreGemvTest : public ::testing::Test {
   // Launches rows [first_row, first_row + rows) and returns their [rows][n] output ([rows][n / 2] with the fused
   // SwiGLU). `reported_sm` is what MatMulNBits reports to the dispatcher. A non-null `log` receives the debug line of
   // the launch.
-  std::vector<bf16> Run(Problem& p, int rows, int first_row, bool tensor_core, int reported_sm = kTensorCoreSm,
-                        std::string* log = nullptr, bool swiglu = false) {
-    wo::Params params(static_cast<const bf16*>(p.d_act.data()) + static_cast<size_t>(first_row) * p.k, nullptr,
+  template <typename T>
+  std::vector<T> Run(ProblemT<T>& p, int rows, int first_row, bool tensor_core, int reported_sm = kTensorCoreSm,
+                     std::string* log = nullptr, bool swiglu = false) {
+    wo::Params params(static_cast<const T*>(p.d_act.data()) + static_cast<size_t>(first_row) * p.k, nullptr,
                       p.d_weight.data(), p.d_scales.data(), nullptr, nullptr, p.d_out.data(), 1.f, rows, p.n, p.k,
-                      kGroupSize, wo::KernelType::BF16Int4Groupwise);
+                      kGroupSize, Act<T>::kType);
     params.device_sm = reported_sm;
     params.device_sm_count = prop_.multiProcessorCount;
     params.tensor_core = tensor_core;
@@ -150,34 +179,36 @@ class Int4TensorCoreGemvTest : public ::testing::Test {
     if (log != nullptr) {
       *log = testing::internal::GetCapturedStdout();
     }
-    std::vector<bf16> out(static_cast<size_t>(rows) * (swiglu ? p.n / 2 : p.n));
-    CheckCuda(cudaMemcpy(out.data(), p.d_out.data(), out.size() * sizeof(bf16), cudaMemcpyDeviceToHost));
+    std::vector<T> out(static_cast<size_t>(rows) * (swiglu ? p.n / 2 : p.n));
+    CheckCuda(cudaMemcpy(out.data(), p.d_out.data(), out.size() * sizeof(T), cudaMemcpyDeviceToHost));
     return out;
   }
 
   static bool UsedTensorCore(const std::string& log) { return log.find("int4 tensor_core=1") != std::string::npos; }
 
   // The scalar kernel's output for rows [0, rows), launched eight rows at a time (it serves at most 15 rows).
-  std::vector<bf16> RunScalar(Problem& p, int rows) {
-    std::vector<bf16> out;
+  template <typename T>
+  std::vector<T> RunScalar(ProblemT<T>& p, int rows) {
+    std::vector<T> out;
     for (int first = 0; first < rows; first += 8) {
-      const std::vector<bf16> part = Run(p, std::min(8, rows - first), first, false);
+      const std::vector<T> part = Run(p, std::min(8, rows - first), first, false);
       out.insert(out.end(), part.begin(), part.end());
     }
     return out;
   }
 
   // The dequantized weights [n][k] as the scalar kernel reads the weight bytes: a one-hot activation row makes an
-  // output the single product bf16((q - 8) * scale), so probing every K position recovers the whole matrix.
-  std::vector<float> ProbeWeights(Problem& p) {
-    const std::vector<bf16> saved = p.act;
+  // output the single product T((q - 8) * scale), so probing every K position recovers the whole matrix.
+  template <typename T>
+  std::vector<float> ProbeWeights(ProblemT<T>& p) {
+    const std::vector<T> saved = p.act;
     std::vector<float> w(static_cast<size_t>(p.n) * p.k);
     for (int first = 0; first < p.k; first += p.m) {
       p.SetOneHotActivations(first);
-      const std::vector<bf16> out = RunScalar(p, p.m);
+      const std::vector<T> out = RunScalar(p, p.m);
       for (int t = 0; t < p.m; ++t) {
         for (int c = 0; c < p.n; ++c) {
-          w[static_cast<size_t>(c) * p.k + first + t] = __bfloat162float(out[static_cast<size_t>(t) * p.n + c]);
+          w[static_cast<size_t>(c) * p.k + first + t] = Act<T>::ToFloat(out[static_cast<size_t>(t) * p.n + c]);
         }
       }
     }
@@ -187,26 +218,56 @@ class Int4TensorCoreGemvTest : public ::testing::Test {
   }
 
   // One-hot activation rows at every K position (m per launch): the tensor-core output has to equal the scalar
-  // kernel's, since both round (q - 8) * scale to bf16 once and multiply it by one.
-  void ExpectOneHotMatchesScalarKernel(Problem& p) {
+  // kernel's, since both round (q - 8) * scale to the activation type once and multiply it by one.
+  template <typename T>
+  void ExpectOneHotMatchesScalarKernel(ProblemT<T>& p) {
     for (int first = 0; first < p.k; first += p.m) {
       p.SetOneHotActivations(first);
-      const std::vector<bf16> scalar = RunScalar(p, p.m);
+      const std::vector<T> scalar = RunScalar(p, p.m);
       std::string log;
-      const std::vector<bf16> tc = Run(p, p.m, 0, true, kTensorCoreSm, first == 0 ? &log : nullptr);
+      const std::vector<T> tc = Run(p, p.m, 0, true, kTensorCoreSm, first == 0 ? &log : nullptr);
       if (first == 0) {
         ASSERT_TRUE(UsedTensorCore(log)) << log;
       }
       int mismatches = 0;
       for (size_t i = 0; i < tc.size(); ++i) {
-        if (__bfloat162float(tc[i]) != __bfloat162float(scalar[i]) && mismatches++ < 3) {
+        if (Act<T>::ToFloat(tc[i]) != Act<T>::ToFloat(scalar[i]) && mismatches++ < 3) {
           ADD_FAILURE() << "K positions " << first << ".." << first + p.m - 1 << ", row " << i / p.n << ", column "
-                        << i % p.n << ": tensor core " << __bfloat162float(tc[i]) << ", scalar "
-                        << __bfloat162float(scalar[i]);
+                        << i % p.n << ": tensor core " << Act<T>::ToFloat(tc[i]) << ", scalar "
+                        << Act<T>::ToFloat(scalar[i]);
         }
       }
       ASSERT_EQ(mismatches, 0);
     }
+  }
+
+  // The tensor-core output of `rows` rows against a double-precision reference of the probed weights `w`.
+  template <typename T>
+  void ExpectMatchesReference(ProblemT<T>& p, const std::vector<float>& w, int rows) {
+    std::string log;
+    const std::vector<T> out = Run(p, rows, 0, true, kTensorCoreSm, &log);
+    ASSERT_TRUE(UsedTensorCore(log)) << log;
+    int bad = 0;
+    for (int t = 0; t < rows; ++t) {
+      const T* a = &p.act[static_cast<size_t>(t) * p.k];
+      for (int c = 0; c < p.n; ++c) {
+        const float* wc = &w[static_cast<size_t>(c) * p.k];
+        double ref = 0.0;
+        double abs_sum = 0.0;
+        for (int i = 0; i < p.k; ++i) {
+          const double term = static_cast<double>(wc[i]) * static_cast<double>(Act<T>::ToFloat(a[i]));
+          ref += term;
+          abs_sum += std::abs(term);
+        }
+        const double got = static_cast<double>(Act<T>::ToFloat(out[static_cast<size_t>(t) * p.n + c]));
+        // The bf16 / fp16 rounding of the output plus the fp32 accumulation error.
+        if (!(std::abs(got - ref) <= 0.0042 * std::abs(ref) + 1e-6 * abs_sum) && bad++ < 5) {
+          ADD_FAILURE() << "rows " << rows << ", row " << t << ", column " << c << ": got " << got << ", reference "
+                        << ref;
+        }
+      }
+    }
+    ASSERT_EQ(bad, 0) << "rows=" << rows;
   }
 
   cudaDeviceProp prop_{};
@@ -217,11 +278,11 @@ class Int4TensorCoreGemvTest : public ::testing::Test {
 
 // Probing every K position checks the weight layout (the K order inside a 128-wide step, the interleaved column
 // quads, the column pairs g / g + 8 and the scale rows) for one row tile (8 rows) and two (16 rows), for the
-// two-column-tile kernel (N % 32 == 0) and the single-column-tile kernel (N = 480), and for K shorter than the
+// two-column-tile kernel (N % 32 == 0) and the single-column-tile kernel (N = 496), and for K shorter than the
 // eight warps' K split (K = 128, 384).
 TEST_F(Int4TensorCoreGemvTest, OneHotActivationsMatchScalarKernel) {
   for (int rows : {8, 16}) {
-    for (int n : {480, 512}) {
+    for (int n : {496, 512}) {
       for (int k : {128, 384, 1152}) {
         SCOPED_TRACE(testing::Message() << "rows=" << rows << " n=" << n << " k=" << k);
         Problem p(rows, n, k, 1);
@@ -233,76 +294,62 @@ TEST_F(Int4TensorCoreGemvTest, OneHotActivationsMatchScalarKernel) {
 
 // Random activations against a double-precision reference of the probed weights, for every row count from 2 to 16.
 TEST_F(Int4TensorCoreGemvTest, RandomActivationsMatchReference) {
-  struct Shape {
-    int n, k;
-  };
-  for (const Shape& shape : {Shape{480, 640}, Shape{2048, 1024}, Shape{1024, 4096}}) {
+  for (const Shape& shape : {Shape{496, 640}, Shape{2048, 1024}, Shape{1024, 4096}}) {
     SCOPED_TRACE(testing::Message() << "n=" << shape.n << " k=" << shape.k);
     Problem p(16, shape.n, shape.k, 2);
     const std::vector<float> w = ProbeWeights(p);
     for (int rows = 2; rows <= 16; ++rows) {
-      std::string log;
-      const std::vector<bf16> out = Run(p, rows, 0, true, kTensorCoreSm, &log);
-      ASSERT_TRUE(UsedTensorCore(log)) << log;
-      int bad = 0;
-      for (int t = 0; t < rows; ++t) {
-        const bf16* a = &p.act[static_cast<size_t>(t) * p.k];
-        for (int c = 0; c < p.n; ++c) {
-          const float* wc = &w[static_cast<size_t>(c) * p.k];
-          double ref = 0.0;
-          double abs_sum = 0.0;
-          for (int i = 0; i < p.k; ++i) {
-            const double term = static_cast<double>(wc[i]) * static_cast<double>(__bfloat162float(a[i]));
-            ref += term;
-            abs_sum += std::abs(term);
-          }
-          const double got = static_cast<double>(__bfloat162float(out[static_cast<size_t>(t) * p.n + c]));
-          // The bf16 rounding of the output plus the fp32 accumulation error.
-          if (!(std::abs(got - ref) <= 0.0042 * std::abs(ref) + 1e-6 * abs_sum) && bad++ < 5) {
-            ADD_FAILURE() << "rows " << rows << ", row " << t << ", column " << c << ": got " << got
-                          << ", reference " << ref;
-          }
-        }
-      }
-      ASSERT_EQ(bad, 0) << "rows=" << rows;
+      ASSERT_NO_FATAL_FAILURE(ExpectMatchesReference(p, w, rows));
     }
   }
 }
 
-// 9..16 rows pick the tile configuration by shape (wide N, deep K, mid K with a narrow N); each against the reference.
+// 9..16 rows pick the tile configuration by shape (wide N, deep K, mid K with a narrow N); each against the reference,
+// for BF16 and FP16 activations.
 TEST_F(Int4TensorCoreGemvTest, TwoRowTileShapeConfigurationsMatchReference) {
-  struct Shape {
-    int n, k;
-  };
   for (const Shape& shape : {Shape{32832, 256}, Shape{512, 16384}, Shape{1024, 4224}}) {
     SCOPED_TRACE(testing::Message() << "n=" << shape.n << " k=" << shape.k);
     Problem p(16, shape.n, shape.k, 5);
     const std::vector<float> w = ProbeWeights(p);
+    ProblemT<f16> p16(16, shape.n, shape.k, 5);
+    const std::vector<float> w16 = ProbeWeights(p16);
     for (int rows : {9, 16}) {
-      std::string log;
-      const std::vector<bf16> out = Run(p, rows, 0, true, kTensorCoreSm, &log);
-      ASSERT_TRUE(UsedTensorCore(log)) << log;
-      int bad = 0;
-      for (int t = 0; t < rows; ++t) {
-        const bf16* a = &p.act[static_cast<size_t>(t) * p.k];
-        for (int c = 0; c < p.n; ++c) {
-          const float* wc = &w[static_cast<size_t>(c) * p.k];
-          double ref = 0.0;
-          double abs_sum = 0.0;
-          for (int i = 0; i < p.k; ++i) {
-            const double term = static_cast<double>(wc[i]) * static_cast<double>(__bfloat162float(a[i]));
-            ref += term;
-            abs_sum += std::abs(term);
-          }
-          const double got = static_cast<double>(__bfloat162float(out[static_cast<size_t>(t) * p.n + c]));
-          if (!(std::abs(got - ref) <= 0.0042 * std::abs(ref) + 1e-6 * abs_sum) && bad++ < 5) {
-            ADD_FAILURE() << "rows " << rows << ", row " << t << ", column " << c << ": got " << got
-                          << ", reference " << ref;
-          }
-        }
-      }
-      ASSERT_EQ(bad, 0) << "rows=" << rows;
+      ASSERT_NO_FATAL_FAILURE(ExpectMatchesReference(p, w, rows));
+      ASSERT_NO_FATAL_FAILURE(ExpectMatchesReference(p16, w16, rows));
     }
+  }
+}
+
+// 2..8 rows pick the tile configuration by shape too (N >= 65536 like an LM head, N >= 32768 like gate/up, and
+// 4096 < K < 16384); each against the reference, for BF16 and FP16 activations.
+TEST_F(Int4TensorCoreGemvTest, OneRowTileShapeConfigurationsMatchReference) {
+  for (const Shape& shape : {Shape{65536, 256}, Shape{32832, 256}, Shape{512, 4224}}) {
+    SCOPED_TRACE(testing::Message() << "n=" << shape.n << " k=" << shape.k);
+    Problem p(8, shape.n, shape.k, 7);
+    const std::vector<float> w = ProbeWeights(p);
+    ProblemT<f16> p16(8, shape.n, shape.k, 7);
+    const std::vector<float> w16 = ProbeWeights(p16);
+    for (int rows : {2, 8}) {
+      ASSERT_NO_FATAL_FAILURE(ExpectMatchesReference(p, w, rows));
+      ASSERT_NO_FATAL_FAILURE(ExpectMatchesReference(p16, w16, rows));
+    }
+  }
+}
+
+// FP16 activations (an FP16 LM head) take the same kernel with FP16 dequantization and MMA: the weight layout check
+// of OneHotActivationsMatchScalarKernel, and random activations against the reference at every row count.
+TEST_F(Int4TensorCoreGemvTest, Fp16ActivationsMatchScalarKernelAndReference) {
+  for (int rows : {8, 16}) {
+    for (int n : {496, 512}) {
+      SCOPED_TRACE(testing::Message() << "rows=" << rows << " n=" << n);
+      ProblemT<f16> p(rows, n, 384, 6);
+      ASSERT_NO_FATAL_FAILURE(ExpectOneHotMatchesScalarKernel(p));
+    }
+  }
+  ProblemT<f16> p(16, 1024, 1024, 8);
+  const std::vector<float> w = ProbeWeights(p);
+  for (int rows = 2; rows <= 16; ++rows) {
+    ASSERT_NO_FATAL_FAILURE(ExpectMatchesReference(p, w, rows));
   }
 }
 

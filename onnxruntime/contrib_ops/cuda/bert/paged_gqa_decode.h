@@ -51,6 +51,14 @@ struct PagedGqaDecodeParams {
   const float* v_scale = nullptr;       // per-channel [kv_heads * 128], or null for none
   const __nv_bfloat16* gate = nullptr;  // sigmoid output gate rows, or null
   int gate_stride = 0;                  // elements between consecutive tokens' gate rows
+  // The sequence metadata (cumulative_seqlens_q, past_seqlens) were written behind a kernel that waits for its
+  // predecessor before it lets its dependents launch (the fused QK prologue), so the split kernel may read them
+  // before its own PDL wait.
+  bool metadata_ready = false;
+  // Optional speculative tree ([tokens], PagedAttention's tree_parent_ids): a tree sequence's token sees the cache before
+  // the step and its own ancestors in the step, and its sliding window is measured from position past + depth.
+  // Sequences whose first entry is -2 stay linear (causal).
+  const int32_t* tree_parent_ids = nullptr;
 };
 
 bool PagedGqaDecodeSupported(int num_heads, int kv_heads, int head_size, int block_size);

@@ -324,6 +324,10 @@ struct PagedAttentionData {
   T* prologue_q_out = nullptr;
   float* prologue_q_scale_norm = nullptr;
   float prologue_attention_scale = 1.0f;
+  // Inputs that are constant initializers: the QK prologue reads them before waiting for the kernel that produces the
+  // query (programmatic dependent launch), overlapping that kernel's tail.
+  bool k_scale_constant = false;
+  bool qk_norm_weights_constant = false;
 
   // Output Tensors
   T* output = nullptr;

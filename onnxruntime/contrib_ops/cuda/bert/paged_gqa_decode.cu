@@ -115,15 +115,19 @@ struct RequestRange {
   int lo;
   int hi;
   int batch_index;
+  int step_begin;      // cache position of the step's first token (past_seqlens)
+  uint32_t step_mask;  // bit j: the token may attend to the step's token j (all ones unless a tree)
 };
 
 // Query token q belongs to the request whose cumulative range contains it; token w of a request of q_len tokens sees
-// the cache before the step and tokens 0..w of the step (causal), bounded below by the sliding window.
+// the cache before the step and tokens 0..w of the step (causal), bounded below by the sliding window. A tree token
+// sees only its ancestors among tokens 0..w, and its window ends at its logical position past + depth.
+// The loads bypass L1, since they may run before griddepcontrol.wait.
 __device__ __forceinline__ RequestRange GetRange(const PagedGqaDecodeParams& p, int q) {
   int lo_b = 0, hi_b = p.batch;
   while (lo_b < hi_b) {
     const int mid = (lo_b + hi_b) >> 1;
-    if (q < p.cumulative_seqlens_q[mid + 1]) {
+    if (q < __ldcg(p.cumulative_seqlens_q + mid + 1)) {
       hi_b = mid;
     } else {
       lo_b = mid + 1;
@@ -132,8 +136,33 @@ __device__ __forceinline__ RequestRange GetRange(const PagedGqaDecodeParams& p, 
   const int b = lo_b;
   RequestRange r;
   r.token = q;
-  r.hi = p.past_seqlens[b] + (q - p.cumulative_seqlens_q[b]) + 1;
-  r.lo = p.local_window > 0 ? max(0, r.hi - p.local_window) : 0;
+  const int seq_begin = __ldcg(p.cumulative_seqlens_q + b);
+  const int local = q - seq_begin;
+  r.step_begin = __ldcg(p.past_seqlens + b);
+  r.step_mask = ~0u;
+  r.hi = r.step_begin + local + 1;
+  int window_end = r.hi;  // one past the token's logical position
+  if (p.tree_parent_ids != nullptr) {
+    // Every lane loads one parent of the request's first 32 tokens, and the ancestor walk then shuffles instead of
+    // chaining global loads. The whole warp calls this with the same q, so cur is warp-uniform. Ancestors have smaller
+    // indices (tree_parent_ids[t] < t), so hi stays past + local + 1.
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int q_len = __ldcg(p.cumulative_seqlens_q + b + 1) - seq_begin;
+    const int my_parent = lane < q_len ? __ldcg(p.tree_parent_ids + seq_begin + lane) : -1;
+    if (__shfl_sync(0xffffffffu, my_parent, 0) != -2 && local < 32) {
+      uint32_t mask = 0u;
+      int depth = -1;
+      for (int cur = local, step = 0; step < 32 && cur >= 0; ++step) {
+        mask |= 1u << cur;
+        ++depth;
+        const int parent = __shfl_sync(0xffffffffu, my_parent, cur);
+        cur = (parent >= 0 && parent < cur) ? parent : -1;
+      }
+      r.step_mask = mask;
+      window_end = r.step_begin + depth + 1;
+    }
+  }
+  r.lo = p.local_window > 0 ? max(0, window_end - p.local_window) : 0;
   r.warp_tile_begin = r.lo / kWarpKeys;
   r.warp_tile_end = (r.hi + kWarpKeys - 1) / kWarpKeys;
   r.batch_index = b;
@@ -149,6 +178,14 @@ __device__ __forceinline__ void SplitRange(const RequestRange& r, int splits, in
   end = min(r.warp_tile_end, begin + per);
 }
 
+// Splits of a request range that hold at least one warp tile (SplitRange's begin < end): the CTAs that write a partial.
+__device__ __forceinline__ int NonEmptySplits(const RequestRange& r, int splits) {
+  const int total = r.warp_tile_end - r.warp_tile_begin;
+  int per = (total + splits - 1) / splits;
+  per = max(kWarps, (per + kWarps - 1) / kWarps * kWarps);
+  return min(splits, (total + per - 1) / per);
+}
+
 // out = T(T(T(o) * vs) * T(sigmoid(gate))), the rounding of the separate V-scale + gate epilogue.
 __device__ __forceinline__ __nv_bfloat16 Epilogue(float o, float vs, bool has_v_scale, const __nv_bfloat16* gate) {
   float x = __bfloat162float(__float2bfloat16_rn(o));
@@ -160,6 +197,85 @@ __device__ __forceinline__ __nv_bfloat16 Epilogue(float o, float vs, bool has_v_
     x *= s;
   }
   return __float2bfloat16_rn(x);
+}
+
+// Merges the non-empty splits of query token q, KV head hk, row r (r < group), dimensions [d0, d0 + kDims), and writes
+// the output with the epilogue. Every element is summed over the splits in split order. The non-empty splits are the
+// first NonEmptySplits ones, so the loops need no per-split test, and loads are issued in rounds of several splits: the
+// merge is a short chain of L2 round trips rather than one or two per split.
+template <int kDims>
+__device__ __forceinline__ void MergeSplits(const PagedGqaDecodeParams& p, const RequestRange& range, int q, int hk,
+                                            int r, int d0, int group) {
+  constexpr int kMaxRound = 8;  // split maxima loaded per round
+  constexpr int kAccRound = 4;  // splits' partials loaded per round
+  const int nz = NonEmptySplits(range, p.num_splits);
+  const int64_t base = (static_cast<int64_t>(q) * p.kv_heads + hk) * p.num_splits;
+  const int head = hk * group + r;
+  // The epilogue's inputs do not depend on the partials: load them first.
+  float vs[kDims];
+  float gate[kDims];
+  const __nv_bfloat16* gate_row =
+      p.gate != nullptr ? p.gate + static_cast<int64_t>(q) * p.gate_stride + head * kHead + d0 : nullptr;
+#pragma unroll
+  for (int j = 0; j < kDims; ++j) {
+    vs[j] = p.v_scale != nullptr ? p.v_scale[hk * kHead + d0 + j] : 1.0f;
+    gate[j] = gate_row != nullptr ? __bfloat162float(gate_row[j]) : 0.0f;
+  }
+  float m = -INFINITY;
+  for (int s0 = 0; s0 < nz; s0 += kMaxRound) {
+    float ms[kMaxRound];
+#pragma unroll
+    for (int j = 0; j < kMaxRound; ++j) {
+      ms[j] = s0 + j < nz ? __ldcg(p.partial_ml + ((base + s0 + j) * kRows + r) * 2) : -INFINITY;
+    }
+#pragma unroll
+    for (int j = 0; j < kMaxRound; ++j) m = fmaxf(m, ms[j]);
+  }
+  float acc[kDims];
+#pragma unroll
+  for (int j = 0; j < kDims; ++j) acc[j] = 0.0f;
+  float l = 0.0f;
+  for (int s0 = 0; s0 < nz; s0 += kAccRound) {
+    float2 ml[kAccRound];
+    float4 x[kAccRound][kDims / 4];
+#pragma unroll
+    for (int j = 0; j < kAccRound; ++j) {
+      if (s0 + j < nz) {
+        const int64_t part = (base + s0 + j) * kRows + r;
+        ml[j] = __ldcg(reinterpret_cast<const float2*>(p.partial_ml) + part);
+        const float4* src = reinterpret_cast<const float4*>(p.partial_o + part * kHead + d0);
+#pragma unroll
+        for (int i = 0; i < kDims / 4; ++i) x[j][i] = __ldcg(src + i);
+      }
+    }
+#pragma unroll
+    for (int j = 0; j < kAccRound; ++j) {
+      if (s0 + j < nz) {
+        const float f = ml[j].x == -INFINITY ? 0.0f : Exp2(ml[j].x - m);
+        l += f * ml[j].y;
+#pragma unroll
+        for (int i = 0; i < kDims / 4; ++i) {
+          acc[4 * i] += f * x[j][i].x;
+          acc[4 * i + 1] += f * x[j][i].y;
+          acc[4 * i + 2] += f * x[j][i].z;
+          acc[4 * i + 3] += f * x[j][i].w;
+        }
+      }
+    }
+  }
+  const float inv = l > 0.0f ? 1.0f / l : 0.0f;
+  const int64_t out_off = (static_cast<int64_t>(q) * p.num_heads + head) * kHead + d0;
+#pragma unroll
+  for (int j = 0; j < kDims; ++j) {
+    float o = __bfloat162float(__float2bfloat16_rn(acc[j] * inv));
+    if (p.v_scale != nullptr) {
+      o = __bfloat162float(__float2bfloat16_rn(o * vs[j]));
+    }
+    if (gate_row != nullptr) {
+      o *= __bfloat162float(__float2bfloat16_rn(1.0f / (1.0f + __expf(-gate[j]))));
+    }
+    p.output[out_off + j] = __float2bfloat16_rn(o);
+  }
 }
 
 template <bool kInt4>
@@ -178,11 +294,14 @@ __global__ void __launch_bounds__(kThreads, 2) PagedGqaDecodeKernel(const PagedG
   __shared__ __align__(16) unsigned char smem_raw[kWarps * kWarpKeys * kVStride * sizeof(half)];
   half* const v_smem = reinterpret_cast<half*>(smem_raw) + warp * kWarpKeys * kVStride;
 
-  onnxruntime::cuda::PdlWait();
+  // With metadata_ready, the range lookup overlaps the producer of Q and the cache. Every block still waits before it
+  // exits: blocks of empty splits that exited before the wait corrupted the decode (H200).
+  if (!p.metadata_ready) onnxruntime::cuda::PdlWait();
   const RequestRange range = GetRange(p, q);
   const int b = range.batch_index;
   int tile_begin, tile_end;
   SplitRange(range, p.num_splits, split, tile_begin, tile_end);
+  if (p.metadata_ready) onnxruntime::cuda::PdlWait();
   if (tile_begin >= tile_end && p.num_splits > 1) {
     return;  // the combine kernel skips empty splits
   }
@@ -309,7 +428,9 @@ __global__ void __launch_bounds__(kThreads, 2) PagedGqaDecodeKernel(const PagedG
 #pragma unroll
       for (int c = 0; c < 2; ++c) {
         const int pos = key0 + 8 * nt + 2 * t + c;
-        const bool ok = page_ok && pos >= range.lo && pos < range.hi;
+        const int rel = pos - range.step_begin;  // < 32 for every key of the step (hi <= past + 32)
+        const bool ok = page_ok && pos >= range.lo && pos < range.hi &&
+                        (rel < 0 || ((range.step_mask >> rel) & 1u) != 0);
         s[nt][c] = ok ? s[nt][c] * qk_scale : -INFINITY;
         s[nt][2 + c] = ok ? s[nt][2 + c] * qk_scale : -INFINITY;
         tile_max0 = fmaxf(tile_max0, s[nt][c]);
@@ -448,49 +569,16 @@ __global__ void __launch_bounds__(256) PagedGqaDecodeCombineKernel(const PagedGq
   const int r = static_cast<int>(threadIdx.x) >> 4;
   const int d0 = (static_cast<int>(threadIdx.x) & 15) * 8;
   const int group = p.num_heads / p.kv_heads;
+  // The split kernel waits for its predecessor before it lets this kernel launch, so the metadata are complete.
+  const RequestRange range = GetRange(p, q);
   onnxruntime::cuda::PdlWait();
+  // The successor (the o_proj projection) reads our output only after its own wait; letting it launch now overlaps
+  // its launch and first weight prefetch with this merge.
+  onnxruntime::cuda::PdlLaunchDependents();
   if (r >= group) {
     return;
   }
-  const RequestRange range = GetRange(p, q);
-  const int64_t base = (static_cast<int64_t>(q) * p.kv_heads + hk) * p.num_splits;
-  float m = -INFINITY;
-  for (int s = 0; s < p.num_splits; ++s) {
-    int begin, end;
-    SplitRange(range, p.num_splits, s, begin, end);
-    if (begin < end) m = fmaxf(m, p.partial_ml[((base + s) * kRows + r) * 2]);
-  }
-  float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-  float l = 0.0f;
-  for (int s = 0; s < p.num_splits; ++s) {
-    int begin, end;
-    SplitRange(range, p.num_splits, s, begin, end);
-    if (begin >= end) continue;
-    const int64_t part = (base + s) * kRows + r;
-    const float ms = p.partial_ml[part * 2];
-    const float f = ms == -INFINITY ? 0.0f : Exp2(ms - m);
-    l += f * p.partial_ml[part * 2 + 1];
-    const float4* src = reinterpret_cast<const float4*>(p.partial_o + part * kHead + d0);
-    const float4 x = src[0], y = src[1];
-    acc[0] += f * x.x;
-    acc[1] += f * x.y;
-    acc[2] += f * x.z;
-    acc[3] += f * x.w;
-    acc[4] += f * y.x;
-    acc[5] += f * y.y;
-    acc[6] += f * y.z;
-    acc[7] += f * y.w;
-  }
-  const float inv = l > 0.0f ? 1.0f / l : 0.0f;
-  const int head = hk * group + r;
-  const int64_t out_off = (static_cast<int64_t>(q) * p.num_heads + head) * kHead + d0;
-  const __nv_bfloat16* gate_row =
-      p.gate != nullptr ? p.gate + static_cast<int64_t>(q) * p.gate_stride + head * kHead + d0 : nullptr;
-#pragma unroll
-  for (int j = 0; j < 8; ++j) {
-    const float vs = p.v_scale != nullptr ? p.v_scale[hk * kHead + d0 + j] : 1.0f;
-    p.output[out_off + j] = Epilogue(acc[j] * inv, vs, p.v_scale != nullptr, gate_row != nullptr ? gate_row + j : nullptr);
-  }
+  MergeSplits<8>(p, range, q, hk, r, d0, group);
 #endif
 }
 

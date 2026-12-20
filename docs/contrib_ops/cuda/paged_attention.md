@@ -217,7 +217,7 @@ never populated or consumed), `head_sink` / smooth softmax, QK-Norm, quantized c
 
 Structural limits in the current implementation:
 
-- Sequence metadata is canonicalized with a single-CTA `cub::BlockScan` kernel (`FusedSanitizeSequenceLengthsSmallBatchKernel`, `workspace_bytes = 0`) for `batch_size < 256` and parallel device kernels with grid-wide CUB scans for `batch_size >= 256`, so this path has no fixed batch-size limit. Trusted runtimes that already validate `block_table`, `cumulative_sequence_length`, and `past_seqlens` can set `session.paged_attention.skip_input_sanitizer` (`"1"`) or `ORT_PAGED_ATTENTION_SKIP_SANITIZER=1` to bypass device-side sanitization and invalid-sequence output masking, using the single-kernel `LaunchGetCumulativeSeqlensKV` path.
+- Sequence metadata is canonicalized with a single-CTA `cub::BlockScan` kernel (`FusedSanitizeSequenceLengthsSmallBatchKernel`, `workspace_bytes = 0`) for `batch_size < 256` and parallel device kernels with grid-wide CUB scans for `batch_size >= 256`, so this path has no fixed batch-size limit. Trusted runtimes that already validate `block_table`, `cumulative_sequence_length`, and `past_seqlens` can set `session.paged_attention.skip_input_sanitizer` (`"1"`) or `ORT_PAGED_ATTENTION_SKIP_SANITIZER=1` to bypass device-side sanitization and invalid-sequence output masking (including the per-layer `tree_parent_ids` classification), using the single-kernel `LaunchGetCumulativeSeqlensKV` path. That kernel runs only for backends that read `cumulative_seqlens_kv`: XQA decode and the split-KV GQA decode / speculative-verify kernel read `past_seqlens` instead and skip it.
 - `block_size % 256 == 0` — see [§18](#18-known-defects-to-fix-first); this is almost certainly a bug.
   *(Partly true. It is a genuine FlashAttention tiling constraint, but a head-size-dependent one. See
   the implementation note in §18.1: validation now accepts any power-of-two `block_size >= 16` and
@@ -993,14 +993,26 @@ when reusing a directory configured with the feature disabled. INT8 kernels are 
 >   (`local_window_size > 0` falls back to portable paged decode), and whenever `max_query_len > 32`.
 >   For each non-empty sequence, local index 0 equal to `-2` selects standard linear masking (all
 >   entries in that sequence must be `-2`); otherwise every local index `t` must satisfy
->   `-1 <= tree_parent_ids[t] < t` (strict topological order). An eager run validates this on the host
->   and returns an error before writing the KV cache. CUDA graph replay skips that check because each
->   speculative step replays the captured graph with a new draft tree, so the kernels validate each
->   sequence on device instead: a malformed sequence gets NaN in its output rows and its K/V is not
->   written to the cache.
->   Outside CUDA graph capture, an input whose every sequence is `-2` is treated as if
->   `tree_parent_ids` were omitted, so a long linear prefill through a tree-capable graph keeps the
->   regular backends (including FlashAttention) and is not subject to the 32-token tree limit.
+>   `-1 <= tree_parent_ids[t] < t` (strict topological order). A tree row attends to its ancestors and
+>   takes the rotary position `past + depth`, but its K/V is stored at its row's slot `past + t`; the
+>   caller lays an accepted path out as a chain afterwards.
+>   The split-KV GQA decode kernel also serves tree steps of 2–16 tokens per sequence (BF16 query,
+>   INT8 or packed INT4 `PER_CHANNEL` cache, causal, with `attention_metadata`), sliding-window layers
+>   included: each CTA loads the request's parents once and walks the ancestors with warp shuffles.
+>   Which backends a step takes is decided from shapes alone, so a CUDA graph captured on a linear step
+>   serves tree steps too: with `attention_metadata`, a query bound of 1 treats `tree_parent_ids` as
+>   omitted (a lone token attends as a linear decode token), and a query bound of 2–32 keeps the
+>   tree-capable backends whatever the values (they serve `-2` rows too) without any host readback.
+>   Other steps (no metadata, or a larger query bound such as a prefill through a tree-capable graph)
+>   are validated on the host in eager runs, which return an error before writing the KV cache for a
+>   malformed tree; an input whose every sequence is `-2` is then treated as if `tree_parent_ids` were
+>   omitted, so the regular backends (including FlashAttention) stay eligible and the 32-token tree
+>   limit does not apply. CUDA graph replay skips the host check because each speculative step replays
+>   the captured graph with a new draft tree, so the kernels classify each sequence on device instead
+>   (one extra launch before the prologue and one after attention per layer): a malformed sequence gets
+>   NaN in its output rows and its K/V is not written to the cache. A session that sets
+>   `session.paged_attention.skip_input_sanitizer` vouches for `tree_parent_ids` too and skips that
+>   classification; the tree kernels bound every ancestor walk, so a malformed tree stays memory-safe.
 >   Non-tree speculative width limits remain separate: 2–8 for XQA speculative decode and 2–16 for
 >   portable speculative decode.
 > - Because a quantized cache never reaches Flash's *paged* kernel, the `block_size` tiling
@@ -1106,10 +1118,13 @@ when reusing a directory configured with the feature disabled. INT8 kernels are 
 >   bound. FlashAttention keeps the replay-wide split count and workspaces fixed while partitioning
 >   each varlen sequence from its live device length, so loose upper bounds do not concentrate useful
 >   tiles in the first split. It splits one-token-per-sequence decode steps and single-sequence steps
->   of up to 64 query tokens (one split-kernel row block, e.g. a speculative drafter block). With a
+>   of up to 64 query tokens (one split-kernel row block, e.g. a speculative drafter block). The split
+>   heuristic counts two split-kernel CTAs per SM, as upstream FlashAttention does (a 32-head drafter
+>   block takes 8 splits, not 4). With a
 >   local window, the split heuristic and lower-bound check use at most `local_window_size +
 >   max_query_len` keys, and the kernel partitions only the tiles from the window's left edge on.
 >   For a single sequence the combine kernel writes only its live query rows (`cumulative_seqlens_q[1]`).
+>   It computes each row's validity once and keeps up to 8 splits' partial outputs in flight.
 >   Empty splits publish `(max = -FLT_MAX, denom = 0)` and the reduce kernel
 >   skips them, so their accumulator slice is never read.
 > - The `FlashAttention` / `EfficientAttention` prologue (packed-QKV unpack, fused QK-Norm + rotary,

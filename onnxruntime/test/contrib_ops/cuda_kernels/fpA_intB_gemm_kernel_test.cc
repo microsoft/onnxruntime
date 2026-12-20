@@ -977,8 +977,8 @@ TEST(Int4DecodeTileTest, ProfilerEligibilityAndFallback) {
   }
 }
 
-// A 16-token speculative verify step runs MatMulNBits at M = 16, which the scalar GEMV does not support but the BF16
-// INT4 tensor-core GEMV does on SM 9.x, so the profiler admits the CUDA kernel tactic there only in that case.
+// A 16-token speculative verify step runs MatMulNBits at M = 16, which the scalar GEMV does not support but the BF16 /
+// FP16 INT4 tensor-core GEMV does on SM 9.x, so the profiler admits the CUDA kernel tactic there only in that case.
 TEST(Int4DecodeTileTest, ProfilerAdmitsTensorCoreGemvAtSixteenRows) {
   struct Profiler : wo_profile::WeightOnlyGroupwiseQuantGemmPluginProfiler {
     explicit Profiler(WeightOnlyGemmRunnerPtr runner) { mRunner = std::move(runner); }
@@ -1016,7 +1016,7 @@ TEST(Int4DecodeTileTest, ProfilerAdmitsTensorCoreGemvAtSixteenRows) {
   profiler.setCudaKernelType(wo::KernelType::BF16Int4Groupwise, 90);  // Hopper-native weight layout
   EXPECT_FALSE(profiler.checkTactic(16, kPackedN, kK, tactic));
   profiler.setCudaKernelType(wo::KernelType::FP16Int4Groupwise, 80);
-  EXPECT_FALSE(profiler.checkTactic(16, kPackedN, kK, tactic));
+  EXPECT_TRUE(profiler.checkTactic(16, kPackedN, kK, tactic));
   profiler.setCudaKernelType(wo::KernelType::BF16Int4Groupwise, 80);
   profiler.setGroupSize(64);
   EXPECT_FALSE(profiler.checkTactic(16, kPackedN, kK, tactic));

@@ -6026,14 +6026,18 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                   "have rank 1");
             }
             auto& cu_dim = cu_seqlen_shape.dim(0);
-            if (cu_dim.has_dim_value() && cu_dim.dim_value() < 2) {
+            if (cu_dim.has_dim_value() && cu_dim.dim_value() < 1) {
               fail_shape_inference(
-                  "VarlenCausalConvWithState: cumulative_sequence_length must have at least 2 elements");
+                  "VarlenCausalConvWithState: cumulative_sequence_length must have at least 1 element");
             }
             if (input_shape.dim(0).has_dim_value() && cu_dim.has_dim_value() &&
                 input_shape.dim(0).dim_value() < cu_dim.dim_value() - 1) {
               fail_shape_inference(
                   "VarlenCausalConvWithState: total_tokens must be at least batch_size");
+            }
+            if (input_shape.dim(0).has_dim_value() && cu_dim.has_dim_value() && cu_dim.dim_value() == 1 &&
+                input_shape.dim(0).dim_value() != 0) {
+              fail_shape_inference("VarlenCausalConvWithState: an empty batch must have no tokens");
             }
             if (hasInputShape(ctx, 5)) {
               auto& capture_count_shape = getInputShape(ctx, 5);

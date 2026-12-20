@@ -124,8 +124,8 @@ Status VarlenCausalConvWithState<T>::ComputeInternal(OpKernelContext* context) c
   ORT_RETURN_IF_NOT(cu_seqlens_shape.NumDimensions() == 1,
                     "cumulative_sequence_length must be rank 1 (batch_size + 1), got rank ",
                     cu_seqlens_shape.NumDimensions());
-  ORT_RETURN_IF_NOT(cu_seqlens_shape[0] >= 2,
-                    "cumulative_sequence_length must have at least 2 elements (batch_size >= 1), got ",
+  ORT_RETURN_IF_NOT(cu_seqlens_shape[0] >= 1,
+                    "cumulative_sequence_length must have at least 1 element (batch_size + 1), got ",
                     cu_seqlens_shape[0]);
   // batch_size = cu_seqlens.Shape()[0] - 1, never derived from total_tokens: a ragged batch has
   // no fixed relationship between the two beyond total_tokens >= batch_size.
@@ -148,6 +148,7 @@ Status VarlenCausalConvWithState<T>::ComputeInternal(OpKernelContext* context) c
                     "input dimensions are too large for the CUDA kernel");
   ORT_RETURN_IF_NOT(total_tokens_64 >= batch_size_64,
                     "total_tokens must be at least batch_size because every sequence must contain a token");
+  ORT_RETURN_IF_NOT(batch_size_64 > 0 || total_tokens_64 == 0, "an empty batch must have no tokens");
   ORT_RETURN_IF_NOT(channels_64 > 0, "input channel dimension must be positive");
   const int channels = static_cast<int>(channels_64);
 
@@ -269,6 +270,9 @@ Status VarlenCausalConvWithState<T>::ComputeInternal(OpKernelContext* context) c
   Tensor* output_tensor = context->Output(0, input_shape);
   Tensor* final_state_tensor = context->Output(1, final_state_shape);
   Tensor* state_update_tensor = context->Output(2, state_update_shape);
+  if (batch_size == 0) {
+    return Status::OK();  // An empty batch (e.g. a speculative drafter step without query blocks): empty outputs.
+  }
   if (pending_state_update_tensor != nullptr && state_update_tensor != nullptr) {
     // state_update is cleared before the pending values are read, so the two must not share memory.
     const auto* pending_begin = static_cast<const char*>(pending_state_update_tensor->DataRaw());

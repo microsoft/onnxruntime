@@ -163,6 +163,11 @@ PagedAttention<T, TK, TV>::PagedAttention(const OpKernelInfo& info)
   local_window_size_ = static_cast<int>(info.GetAttrOrDefault<int64_t>("local_window_size", -1));
   is_causal_ = info.GetAttrOrDefault<int64_t>("is_causal", 1) == 1;
   do_rotary_ = info.GetAttrOrDefault<int64_t>("do_rotary", 0) == 1;
+  {
+    const Tensor* constant = nullptr;
+    k_scale_constant_ = info.TryGetConstantInput(14, &constant);
+    qk_norm_weights_constant_ = info.TryGetConstantInput(12, &constant) && info.TryGetConstantInput(13, &constant);
+  }
   rotary_interleaved_ = info.GetAttrOrDefault<int64_t>("rotary_interleaved", 0) == 1;
   scale_ = info.GetAttrOrDefault<float>("scale", 0.0f);
   // scale == 0 selects the 1/sqrt(head_size) default. MLA derives its softmax scale from the
@@ -378,6 +383,8 @@ constexpr int64_t kRelKvNumHeads = 8;
 constexpr int64_t kRelHeadSize = 128;
 constexpr int64_t kRelDRel = 16;
 constexpr int64_t kRelExtent = 1024;
+
+constexpr int kMaxTreeQueryTokens = 32;
 
 // The tree-capable backends size their launches by the batch's largest query length, so the 32-token tree limit
 // applies to every sequence of a batch that carries tree_parent_ids, including linear (-2) rows beside tree rows.
@@ -910,16 +917,27 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
     if (tree_parent_ids != nullptr) {
       ORT_RETURN_IF_NOT(tree_parent_ids->Shape() == TensorShape({parameters.token_count}),
                         "PagedAttention: tree_parent_ids must have shape [num_tokens]");
-      bool has_tree_rows = true;
-      ORT_RETURN_IF_ERROR(ValidateTreeParentIdsCuda(
-          cuda_stream, "PagedAttention", tree_parent_ids->Data<int32_t>(),
-          reinterpret_cast<const int32_t*>(cumulative_seqlens_q->Data<int>()),
-          parameters.batch_size, parameters.token_count, /*uniform_seq_len=*/0, &has_tree_rows));
-      // An all-sentinel (-2) input is plain linear causal attention, e.g. a long prefill through a
-      // tree-capable graph. Treat it as absent so the linear backends (including FlashAttention)
-      // stay eligible instead of being rejected by the tree-only dispatch restrictions.
-      if (!has_tree_rows) {
+      // The host attention_metadata query bound decides from shapes alone, so a step and a CUDA graph captured for its
+      // shape take the same kernels (and scratch) whatever the parent values are. One token per sequence has no tree
+      // structure (a root attends exactly as a linear decode token). A verify-sized step keeps the tree-capable backends,
+      // which serve linear (-2) rows too; the device flags malformed rows (LaunchClassifyTreeRows). Larger steps, e.g.
+      // a prefill through a tree-capable graph, are validated on the host and run linear without tree rows.
+      const int query_bound = attention_metadata != nullptr && attention_metadata->Shape().Size() >= 1
+                                  ? attention_metadata->Data<int32_t>()[0]
+                                  : 0;
+      if (query_bound == 1) {
         tree_parent_ids = nullptr;
+      } else if (query_bound <= 1 || query_bound > kMaxTreeQueryTokens) {
+        bool has_tree_rows = true;
+        ORT_RETURN_IF_ERROR(ValidateTreeParentIdsCuda(
+            cuda_stream, "PagedAttention", tree_parent_ids->Data<int32_t>(),
+            reinterpret_cast<const int32_t*>(cumulative_seqlens_q->Data<int>()),
+            parameters.batch_size, parameters.token_count, /*uniform_seq_len=*/0, &has_tree_rows));
+        // An all-sentinel (-2) input is plain linear causal attention. Treat it as absent so the linear backends
+        // (including FlashAttention) stay eligible instead of being rejected by the tree-only dispatch restrictions.
+        if (!has_tree_rows) {
+          tree_parent_ids = nullptr;
+        }
       }
     }
 
@@ -1147,9 +1165,12 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
     };
     // The host check above rejects a malformed tree in eager runs, but a replayed CUDA graph skips it and replays
     // every speculative step with a new draft tree. Classify each sequence on device so that a malformed one stores
-    // no K/V and returns NaN output rows instead of corrupting the cache.
+    // no K/V and returns NaN output rows instead of corrupting the cache. A caller that skips the input sanitizer
+    // vouches for tree_parent_ids as well, and is spared the two extra launches per layer (which also break its
+    // programmatic-dependent-launch chain); the tree kernels bound every ancestor walk, so a malformed tree stays
+    // memory-safe there.
     IAllocatorUniquePtr<int> tree_row_invalid;
-    if (tree_parent_ids != nullptr) {
+    if (tree_parent_ids != nullptr && !skip_input_sanitizer_) {
       tree_row_invalid = GetScratchBuffer<int>(parameters.batch_size, GetComputeStream(context));
       ORT_RETURN_IF_ERROR(LaunchClassifyTreeRows(
           tree_parent_ids->Data<int32_t>(), active_cumulative_seqlens_q, tree_row_invalid.get(),
@@ -1258,12 +1279,19 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
     // K scale folded into Q): decode and causal speculative verification of shapes without any XQA kernel (a packed INT4
     // cache with a 16-row query group, an INT8 cache in blocks that are not a multiple of XQA's 128-token page), and the
     // speculative verification of INT8 caches without a speculative XQA kernel (group 8).
-    const bool gqa_shape_eligible =
+    const bool gqa_shape_or_tree_eligible =
         std::is_same_v<T, BFloat16> && enable_gqa_decode_ && enable_per_channel_xqa_ &&
         k_quant_type_ == KVQuantizationType::PER_CHANNEL && v_quant_type_ == KVQuantizationType::PER_CHANNEL &&
-        parameters.softcap == 0.0f && !parameters.use_smooth_softmax && tree_parent_ids == nullptr &&
+        parameters.softcap == 0.0f && !parameters.use_smooth_softmax &&
         PagedGqaDecodeSupported(parameters.num_heads, parameters.kv_num_heads, parameters.head_size,
                                 parameters.block_size);
+    const bool gqa_shape_eligible = gqa_shape_or_tree_eligible && tree_parent_ids == nullptr;
+    // Tree speculative verification of up to 16 tokens per sequence on the split-KV GQA kernel, which reads each
+    // token's ancestors and depth from tree_parent_ids, so sliding-window layers stay on it too (XQA declines a tree
+    // with a local window).
+    const bool gqa_tree_step = gqa_shape_or_tree_eligible && tree_parent_ids != nullptr && parameters.is_causal &&
+                               (kIsInt8Cache || std::is_same_v<TCACHE, uint8_t>) && has_metadata_bounds &&
+                               max_query_len_bound > 1 && max_query_len_bound <= 16;
     const bool gqa_without_xqa =
         gqa_shape_eligible && ((std::is_same_v<TCACHE, uint8_t> && !int4_xqa_eligible) ||
                                (kIsInt8Cache && !quantized_xqa_eligible));
@@ -1281,10 +1309,10 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
         (has_metadata_bounds ? (max_query_len_bound > 1 && max_query_len_bound <= 32) : true);
     const bool xqa_spec_dec_candidate =
         decode_eligible && has_metadata_bounds && per_channel_k_on_xqa &&
-        (tree_parent_ids == nullptr || parameters.local_window_size <= 0) &&
+        (tree_parent_ids == nullptr || parameters.local_window_size <= 0 || gqa_tree_step) &&
         ((quantized_xqa_eligible && std::is_same<T, MLFloat16>::value && group_size == 6) ||
          bf16_int8_spec_xqa_eligible || bf16_int4_spec_xqa_eligible || gqa_without_xqa || gqa_without_spec_xqa ||
-         (native_spec_xqa_eligible && group_size == 6)) &&
+         gqa_tree_step || (native_spec_xqa_eligible && group_size == 6)) &&
         ((parameters.head_size == 256) ||
          (parameters.head_size == 128 && parameters.is_causal &&
           (kIsInt8Cache || bf16_int4_spec_xqa_eligible || gqa_without_xqa))) &&
@@ -1469,7 +1497,8 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
     bool use_xqa_spec_dec = xqa_spec_dec_candidate && max_query_len > 1;
     bool use_xqa_decode = (xqa_candidate && max_query_len == 1) || use_xqa_spec_dec;
     // A step only the GQA kernel serves launches no XQA kernel, so it has no XQA shared-memory requirement to probe.
-    const bool gqa_only_step = gqa_without_xqa || (gqa_without_spec_xqa && use_xqa_spec_dec);
+    const bool gqa_only_step = gqa_without_xqa || (gqa_without_spec_xqa && use_xqa_spec_dec) ||
+                               (gqa_tree_step && use_xqa_spec_dec);
     if (use_xqa_decode && !gqa_only_step) {
       // The kernel's dynamic shared-memory request is fixed at compile time for its target SM and
       // can exceed the opt-in limit of the device actually running it (e.g. a kernel JIT-compiled
@@ -1512,7 +1541,8 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
     if constexpr (std::is_same_v<T, BFloat16> && (kIsInt8Cache || std::is_same_v<TCACHE, uint8_t>)) {
       use_gqa_decode = use_xqa_decode && enable_gqa_decode_ &&
                        (use_xqa_spec_dec ? (parameters.is_causal && max_query_len_bound <= 16) : max_query_len == 1) &&
-                       tree_parent_ids == nullptr && parameters.softcap == 0.0f && !parameters.use_smooth_softmax &&
+                       (tree_parent_ids == nullptr || gqa_tree_step) && parameters.softcap == 0.0f &&
+                       !parameters.use_smooth_softmax &&
                        v_quant_type_ == KVQuantizationType::PER_CHANNEL &&
                        PagedGqaDecodeSupported(parameters.num_heads, parameters.kv_num_heads, parameters.head_size,
                                                parameters.block_size);
@@ -1575,7 +1605,9 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
       use_flash_attention = false;
       use_memory_efficient_attention = false;
     }
-    if (!(use_xqa_decode && !use_xqa_spec_dec && tree_parent_ids == nullptr)) {
+    // XQA decode and the split-KV GQA kernel (decode and causal speculative verification) read each sequence's length
+    // from past_seqlens, so only the other backends need cumulative_seqlens_kv.
+    if (!(use_xqa_decode && (use_gqa_decode || (!use_xqa_spec_dec && tree_parent_ids == nullptr)))) {
       ORT_RETURN_IF_ERROR(ensure_cumulative_seqlens_kv());
     }
     DUMP_STRING("Backend = ", kv_append_only         ? "kv append only"
@@ -1648,10 +1680,13 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
                                     : std::numeric_limits<int>::max();
       const int split_kv_len = std::min(max_kv_len, window_kv_cap);
       if (std::min(max_kv_len_lower_bound, window_kv_cap) > kFlashSplitKvMinSequenceLength) {
+        // Two split-KV CTAs (128 threads each) fit on an SM, so the wave-efficiency heuristic counts two slots per SM,
+        // as upstream FlashAttention does: a 32-head drafter step over 1.4-1.8K keys then takes 8 splits instead of 4
+        // (H200: 13.2 instead of 21.6 us).
         const auto [num_splits, softmax_lse_accum_bytes, out_accum_bytes] =
             onnxruntime::flash::get_num_splits_and_buffer_sizes(
                 parameters.batch_size, max_query_len, split_kv_len, parameters.num_heads,
-                parameters.head_size, device_prop.multiProcessorCount);
+                parameters.head_size, 2 * static_cast<size_t>(device_prop.multiProcessorCount));
         flash_num_splits = static_cast<int>(num_splits);
         flash_softmax_lse_accum_buffer =
             GetScratchBuffer<void>(softmax_lse_accum_bytes, GetComputeStream(context));
@@ -1884,6 +1919,8 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
     data.gqa_decode_splits = gqa_decode_splits;
     data.gqa_partial_o = reinterpret_cast<float*>(gqa_partial_o_buffer.get());
     data.gqa_partial_ml = reinterpret_cast<float*>(gqa_partial_ml_buffer.get());
+    data.k_scale_constant = k_scale_constant_;
+    data.qk_norm_weights_constant = qk_norm_weights_constant_;
     data.use_cudnn_paged = use_cudnn_paged;
     if (softmax_lse_buffer != nullptr) {
       // FlashAttention always writes fp32 log-sum-exp, independent of T.

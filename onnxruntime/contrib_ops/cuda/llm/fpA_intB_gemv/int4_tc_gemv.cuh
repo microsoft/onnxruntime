@@ -1,0 +1,332 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+// Tensor-core GEMV for FP16 / BF16 activations x symmetric group-32 INT4 weights in the SM80-interleaved layout
+// (dispatcher_bf16_int4.cu and dispatcher_fp16_int4.cu instantiate it). Weights are dequantized like the CUTLASS
+// fpA_intB dequantizer of the activation type: (code - 8) * scale, rounded to the activation type.
+#pragma once
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <cstdint>
+
+#include "contrib_ops/cuda/llm/fpA_intB_gemv/fpA_intB_gemv.h"
+#include "contrib_ops/cuda/llm/fpA_intB_gemv/int8_tc_gemv.cuh"
+#include "contrib_ops/cuda/llm/moe_gemm/moe_gemv_tc.cuh"
+#include "contrib_ops/cuda/math/swiglu_activation.cuh"
+#include "core/providers/cuda/cu_inc/pdl.cuh"
+#include "core/providers/cuda/cuda_per_device_flag.h"
+
+namespace onnxruntime::llm::kernels::fpA_intB_gemv::int4_tc {
+
+#if defined(__CUDACC__)
+
+// Nibbles (Shift/4) and (Shift/4 + 4) of `w` become half2 {(c_lo - 8) * s, (c_hi - 8) * s}.
+template <int Shift>
+__device__ __forceinline__ uint32_t DequantPairFp16(uint32_t w, uint32_t scale2) {
+  uint32_t v;
+  const uint32_t x = (Shift == 0) ? w : (w >> Shift);
+  // (x & 0x000F000F) | 0x64006400 == half2 {1024 + c_lo, 1024 + c_hi}
+  asm("lop3.b32 %0, %1, %2, %3, %4;\n"
+      : "=r"(v)
+      : "r"(x), "n"(0x000F000F), "n"(0x64006400), "n"((0xf0 & 0xcc) | 0xaa));
+  uint32_t r;
+  // {-1032, -1032} in fp16: exact (c - 8).
+  asm("add.rn.f16x2 %0, %1, %2;\n" : "=r"(r) : "r"(v), "r"(0xE408E408u));
+  uint32_t d;
+  asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(d) : "r"(r), "r"(scale2));
+  return d;
+}
+
+__device__ __forceinline__ void MmaFp16(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                        uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+  asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
+      "{%0, %1, %2, %3};\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
+}
+
+// Dequantization, MMA and output rounding of one activation type.
+template <typename T>
+struct Ops;
+
+template <>
+struct Ops<__nv_bfloat16> {
+  template <int Shift>
+  static __device__ __forceinline__ uint32_t Dequant(uint32_t w, uint32_t scale2) {
+    return moe_tc::DequantPair<Shift>(w, scale2);
+  }
+  static __device__ __forceinline__ void Mma(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                             uint32_t b0, uint32_t b1) {
+    moe_tc::MmaBf16(d, a0, a1, a2, a3, b0, b1);
+  }
+  static __device__ __forceinline__ __nv_bfloat16 Out(float v) { return __float2bfloat16_rn(v); }
+  static __device__ __forceinline__ float Round(float v) { return __bfloat162float(__float2bfloat16_rn(v)); }
+};
+
+template <>
+struct Ops<half> {
+  template <int Shift>
+  static __device__ __forceinline__ uint32_t Dequant(uint32_t w, uint32_t scale2) {
+    return DequantPairFp16<Shift>(w, scale2);
+  }
+  static __device__ __forceinline__ void Mma(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                             uint32_t b0, uint32_t b1) {
+    MmaFp16(d, a0, a1, a2, a3, b0, b1);
+  }
+  static __device__ __forceinline__ half Out(float v) { return __float2half_rn(v); }
+  static __device__ __forceinline__ float Round(float v) { return __half2float(__float2half_rn(v)); }
+};
+
+// One 32-bit word (Word) of the even (lo) and odd (hi) column's 128-value K step against every eight-row tile.
+template <typename T, int Word, int RowTiles>
+__device__ __forceinline__ void StepMma(float (&acc)[RowTiles][4], uint4 lo, uint4 hi, uint32_t scale_lo,
+                                        uint32_t scale_hi, const uint4 (&x)[RowTiles][4]) {
+  const uint32_t w0 = moe_tc::Comp<Word>(lo);
+  const uint32_t w1 = moe_tc::Comp<Word>(hi);
+  const uint32_t a0 = Ops<T>::template Dequant<0>(w0, scale_lo);
+  const uint32_t a1 = Ops<T>::template Dequant<0>(w1, scale_hi);
+  const uint32_t a2 = Ops<T>::template Dequant<4>(w0, scale_lo);
+  const uint32_t a3 = Ops<T>::template Dequant<4>(w1, scale_hi);
+  const uint32_t a4 = Ops<T>::template Dequant<8>(w0, scale_lo);
+  const uint32_t a5 = Ops<T>::template Dequant<8>(w1, scale_hi);
+  const uint32_t a6 = Ops<T>::template Dequant<12>(w0, scale_lo);
+  const uint32_t a7 = Ops<T>::template Dequant<12>(w1, scale_hi);
+#pragma unroll
+  for (int row_tile = 0; row_tile < RowTiles; ++row_tile) {
+    Ops<T>::Mma(acc[row_tile], a0, a1, a2, a3, moe_tc::Comp<Word>(x[row_tile][0]), moe_tc::Comp<Word>(x[row_tile][1]));
+    Ops<T>::Mma(acc[row_tile], a4, a5, a6, a7, moe_tc::Comp<Word>(x[row_tile][2]), moe_tc::Comp<Word>(x[row_tile][3]));
+  }
+}
+
+// The short GEMM's lane mapping and dequantization, with Depth 128-wide K steps of weight and scale loads in flight
+// per warp (the activations are L2 resident and are loaded just before use, so they cost no pipeline registers,
+// unless ActInStage loads each step's activations with its weights, Depth steps ahead),
+// ColTiles 16-column tiles per block sharing those activations, and a programmatic-dependent-launch prologue. The
+// short GEMM keeps one step in flight, which leaves the DRAM-latency-bound 2..16-row projections at a third to half
+// of the H200 bandwidth.
+template <int ColTiles, int RowTiles, bool ActInStage>
+struct Stage {
+  uint4 lo[ColTiles];  // column g of every column tile
+  uint4 hi[ColTiles];  // column g + 8
+  uint32_t sl[ColTiles];
+  uint32_t sh[ColTiles];
+  uint4 x[ActInStage ? RowTiles : 1][ActInStage ? 4 : 1];  // the step's activations when ActInStage
+};
+
+template <typename T, int KWarps, int RowTiles, int ColTiles, int Depth, int MinBlocks, bool ActInStage = false>
+__global__ void __launch_bounds__(KWarps * 32, MinBlocks) Int4TcGemvKernel(
+    const T* __restrict__ a, const uint8_t* __restrict__ w, const T* __restrict__ scales, T* __restrict__ out, int m,
+    int n, int k, bool swiglu) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if __CUDA_ARCH__ >= 900
+  // The successor reads our output only after its own griddepcontrol.wait.
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  const int column = blockIdx.x * (16 * ColTiles) + g;
+  const int steps = k / 128;
+  const int iters = warp < steps ? (steps - warp + KWarps - 1) / KWarps : 0;
+  const int64_t row_bytes = 2LL * k;
+  // Column tile c starts 16 columns (four interleaved rows) after tile c - 1.
+  const uint8_t* w_base =
+      w + (column / 4) * row_bytes + (column % 4) * 32 + (t >> 1) * 128 + (t & 1) * 16 + 256LL * warp;
+  const T* s_base = scales + (4LL * warp + t) * n + column;
+  const T* a_base[RowTiles];
+#pragma unroll
+  for (int row_tile = 0; row_tile < RowTiles; ++row_tile) {
+    a_base[row_tile] = a + static_cast<int64_t>(min(m - 1, 8 * row_tile + g)) * k + 128 * warp + 32 * t;
+  }
+
+  using StageT = Stage<ColTiles, RowTiles, ActInStage>;
+  StageT st[Depth];
+  auto load_activations = [&](uint4 (&x)[RowTiles][4], int i) {
+#pragma unroll
+    for (int row_tile = 0; row_tile < RowTiles; ++row_tile) {
+      const T* ptr = a_base[row_tile] + static_cast<int64_t>(i) * (KWarps * 128);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) x[row_tile][j] = dense_tc::LoadActivations(ptr + 8 * j);
+    }
+  };
+  auto load_weights = [&](StageT& s, int i) {
+    const uint8_t* ptr = w_base + static_cast<int64_t>(i) * (KWarps * 256);
+    const T* sp = s_base + static_cast<int64_t>(i) * (KWarps * 4) * n;
+#pragma unroll
+    for (int c = 0; c < ColTiles; ++c) {
+      s.lo[c] = moe_tc::LoadWeightsStreaming(ptr + 4 * c * row_bytes);
+      s.hi[c] = moe_tc::LoadWeightsStreaming(ptr + (4 * c + 2) * row_bytes);
+      s.sl[c] = dense_tc::LoadScale(sp + 16 * c);
+      s.sh[c] = dense_tc::LoadScale(sp + 16 * c + 8);
+    }
+  };
+  auto load = [&](StageT& s, int i) {
+    load_weights(s, i);
+    if constexpr (ActInStage) load_activations(s.x, i);
+  };
+  float acc[ColTiles][RowTiles][4]{};
+  auto consume = [&](const StageT& s, int i) {
+    uint4 x_now[RowTiles][4];
+    if constexpr (!ActInStage) load_activations(x_now, i);
+    const auto& x = [&]() -> const uint4(&)[RowTiles][4] {
+      if constexpr (ActInStage) {
+        return s.x;
+      } else {
+        return x_now;
+      }
+    }();
+#pragma unroll
+    for (int c = 0; c < ColTiles; ++c) {
+      const uint32_t sl = __byte_perm(s.sl[c], 0, 0x1010);
+      const uint32_t sh = __byte_perm(s.sh[c], 0, 0x1010);
+      StepMma<T, 0>(acc[c], s.lo[c], s.hi[c], sl, sh, x);
+      StepMma<T, 1>(acc[c], s.lo[c], s.hi[c], sl, sh, x);
+      StepMma<T, 2>(acc[c], s.lo[c], s.hi[c], sl, sh, x);
+      StepMma<T, 3>(acc[c], s.lo[c], s.hi[c], sl, sh, x);
+    }
+  };
+
+  // Weights and scales are constants, so the first stages stream in while the producer of the activations finishes.
+#pragma unroll
+  for (int s = 0; s < Depth; ++s) {
+    if (s < iters) load_weights(st[s], s);
+  }
+#if __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+  if constexpr (ActInStage) {
+#pragma unroll
+    for (int s = 0; s < Depth; ++s) {
+      if (s < iters) load_activations(st[s].x, s);
+    }
+  }
+  for (int base = 0; base < iters; base += Depth) {
+#pragma unroll
+    for (int s = 0; s < Depth; ++s) {
+      const int i = base + s;
+      if (i < iters) {
+        consume(st[s], i);
+        if (i + Depth < iters) load(st[s], i + Depth);
+      }
+    }
+  }
+
+  __shared__ float4 partial[ColTiles * RowTiles][KWarps][32];
+#pragma unroll
+  for (int c = 0; c < ColTiles; ++c) {
+#pragma unroll
+    for (int row_tile = 0; row_tile < RowTiles; ++row_tile) {
+      const float* v = acc[c][row_tile];
+      partial[c * RowTiles + row_tile][warp][lane] = make_float4(v[0], v[1], v[2], v[3]);
+    }
+  }
+  __syncthreads();
+  for (int tile = warp; tile < ColTiles * RowTiles; tile += KWarps) {
+    float4 sum = partial[tile][0][lane];
+#pragma unroll
+    for (int i = 1; i < KWarps; ++i) {
+      const float4 p = partial[tile][i][lane];
+      sum.x += p.x;
+      sum.y += p.y;
+      sum.z += p.z;
+      sum.w += p.w;
+    }
+    const int col = column + 16 * (tile / RowTiles);
+    const int row = (tile % RowTiles) * 8 + 2 * t;
+    if (swiglu) {
+      // Blocks of 4 gate and 4 up columns: lane g < 4 holds gate columns g and g + 8 of this 16-column tile, and lane
+      // g + 4 (16 lanes up) the matching up columns. Output columns 4 j + i are half-width rows of n / 2.
+      const float up_x = __shfl_xor_sync(0xffffffffu, sum.x, 16);
+      const float up_y = __shfl_xor_sync(0xffffffffu, sum.y, 16);
+      const float up_z = __shfl_xor_sync(0xffffffffu, sum.z, 16);
+      const float up_w = __shfl_xor_sync(0xffffffffu, sum.w, 16);
+      if (g < 4) {
+        const int half_n = n / 2;
+        const int ocol = (col - g) / 2 + g;
+        const auto act = [](float gate, float up) {
+          return Ops<T>::Out(onnxruntime::contrib::cuda::SwiGluActivation<T>(Ops<T>::Round(gate), Ops<T>::Round(up),
+                                                                             0.f, 1.f, 0.f));
+        };
+        if (row < m) {
+          out[static_cast<int64_t>(row) * half_n + ocol] = act(sum.x, up_x);
+          out[static_cast<int64_t>(row) * half_n + ocol + 4] = act(sum.z, up_z);
+        }
+        if (row + 1 < m) {
+          out[static_cast<int64_t>(row + 1) * half_n + ocol] = act(sum.y, up_y);
+          out[static_cast<int64_t>(row + 1) * half_n + ocol + 4] = act(sum.w, up_w);
+        }
+      }
+      continue;
+    }
+    if (row < m) {
+      out[static_cast<int64_t>(row) * n + col] = Ops<T>::Out(sum.x);
+      out[static_cast<int64_t>(row) * n + col + 8] = Ops<T>::Out(sum.z);
+    }
+    if (row + 1 < m) {
+      out[static_cast<int64_t>(row + 1) * n + col] = Ops<T>::Out(sum.y);
+      out[static_cast<int64_t>(row + 1) * n + col + 8] = Ops<T>::Out(sum.w);
+    }
+  }
+#endif
+}
+
+template <typename T, int KWarps, int RowTiles, int ColTiles, int Depth, int MinBlocks, bool ActInStage = false>
+bool LaunchTcGemv(const Params& p, cudaStream_t stream) {
+  if (p.n % (16 * ColTiles)) return false;
+  static onnxruntime::cuda::CudaPerDeviceFlag image_flag;
+  return onnxruntime::cuda::LaunchKernelPdl(
+             image_flag, Int4TcGemvKernel<T, KWarps, RowTiles, ColTiles, Depth, MinBlocks, ActInStage>,
+             dim3(p.n / (16 * ColTiles)), dim3(KWarps * 32), 0, stream, static_cast<const T*>(p.act),
+             static_cast<const uint8_t*>(p.weight), static_cast<const T*>(p.scales), static_cast<T*>(p.out), p.m,
+             p.n, p.k, p.swiglu) == cudaSuccess;
+}
+
+template <typename T, int RowTiles>
+bool LaunchTcGemvRows(const Params& p, cudaStream_t stream) {
+  if constexpr (RowTiles == 1) {
+    // 2..8 rows (H200, effective time per node in the Muse Glimmer verify graphs at 4 and 8 rows, 16 configurations;
+    // weights stream cold from DRAM there, which an isolated replay keeps partly in L2): one step in flight per warp
+    // with more blocks per SM. At 8 rows: LM head 248 -> 193 us with four K-split warps over 64 columns, gate/up
+    // (N = 39936) 56.6 -> 46.2 us with 32 columns and six blocks per SM, q/k/v/gate (K = 6656) 17.2 -> 14.3 us with
+    // eight warps and three blocks per SM. o and down keep the default (no configuration more than 2% faster).
+    if (p.n >= 65536 && (p.n % 64) == 0) return LaunchTcGemv<T, 4, RowTiles, 4, 1, 3>(p, stream);
+    if (p.n >= 32768 && (p.n % 32) == 0) return LaunchTcGemv<T, 4, RowTiles, 2, 1, 6>(p, stream);
+    if (p.k > 4096 && p.k < 16384 && (p.n % 32) == 0) return LaunchTcGemv<T, 8, RowTiles, 2, 1, 3>(p, stream);
+  }
+  if constexpr (RowTiles == 2) {
+    // 9..16 rows (a 16-token speculative verify step) read twice the activations per weight byte, so the best shape
+    // depends on N and K (H200, 24 configurations on the Muse Glimmer projections at M = 16): a wide N (gate/up,
+    // N = 39936) prefers four K-split warps over 64 columns with three blocks per SM (61 vs. 73 us), and a mid K with
+    // a narrow N (q/k/v/gate) four warps and four blocks per SM (24.5 vs. 25.8 us). A deep K (down, K = 19968, and the
+    // drafter's fc) takes eight K-split warps with the step's activations loaded with its weights: two blocks fit an
+    // SM, so its 208 blocks run in one wave where sixteen warps (one block per SM) took two (39.6 -> 37.6 us; the
+    // 16-row verify graph -1.5%). o (K = 4096) keeps the default.
+    if (p.n >= 32768 && (p.n % 64) == 0) return LaunchTcGemv<T, 4, RowTiles, 4, 1, 3>(p, stream);
+    if (p.k >= 16384 && (p.n % 32) == 0) return LaunchTcGemv<T, 8, RowTiles, 2, 1, 2, true>(p, stream);
+    if (p.k > 4096 && p.n < 16384 && (p.n % 32) == 0) return LaunchTcGemv<T, 4, RowTiles, 2, 2, 4>(p, stream);
+  }
+  // Default (o and down at 2..8 rows, o at 9..16 rows): 8 warps, two column tiles, two steps in flight.
+  if ((p.n % 32) == 0) return LaunchTcGemv<T, 8, RowTiles, 2, 2, 2>(p, stream);
+  return LaunchTcGemv<T, 8, RowTiles, 1, 4, 2>(p, stream);
+}
+
+// 1..16 rows; false without launching when the shape or the parameters are unsupported.
+template <typename T>
+bool LaunchInt4TcGemv(const Params& p, KernelType type, cudaStream_t stream) {
+  if (p.type != type || p.device_sm < 80 || p.m < 1 || p.m > 16 || p.n < 16 || p.n % 16 || p.k < 128 ||
+      p.k % 128 || p.groupsize != 32 || p.zeros || p.bias || p.act_scale || p.apply_alpha_in_advance ||
+      p.alpha != 1.f || (reinterpret_cast<uintptr_t>(p.act) | reinterpret_cast<uintptr_t>(p.weight)) % 16 != 0) {
+    return false;
+  }
+  return p.m <= 8 ? LaunchTcGemvRows<T, 1>(p, stream) : LaunchTcGemvRows<T, 2>(p, stream);
+}
+
+#endif  // defined(__CUDACC__)
+
+}  // namespace onnxruntime::llm::kernels::fpA_intB_gemv::int4_tc

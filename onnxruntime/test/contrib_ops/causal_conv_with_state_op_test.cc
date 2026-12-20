@@ -2209,6 +2209,8 @@ TEST(ContribOpVarlenCausalConvWithStateTest, DynamicLongPrefillRoundedParity) {
     RunDynamicVarlenCase<BFloat16>({257, 1, 33}, 258, 2, delta_offset, 8);
   }
   RunDynamicVarlenCase<BFloat16>({257, 1, 33}, 16, 4, 0, 8, true);
+  // Empty rows keep their state on the long-sequence path too.
+  RunDynamicVarlenCase<BFloat16>({0, 257, 0, 33}, 258, 2, 0, 8);
 }
 
 TEST(ContribOpVarlenCausalConvWithStateTest, DynamicCapture) {
@@ -3315,9 +3317,36 @@ TEST(ContribOpVarlenCausalConvWithStateTest, CudaRejectsCuSeqlensRank2) {
                                   "cumulative_sequence_length must have rank 1");
 }
 
-TEST(ContribOpVarlenCausalConvWithStateTest, CudaRejectsCuSeqlensTooFewElements) {
+TEST(ContribOpVarlenCausalConvWithStateTest, CudaRejectsCuSeqlensWithoutElements) {
+  RunVarlenCausalConvShapeFailure({3, 4}, {4, 1, 2}, {0}, {}, {3, 4}, {1, 4, 1},
+                                  "at least 1 element");
+}
+
+TEST(ContribOpVarlenCausalConvWithStateTest, CudaRejectsTokensWithoutSequences) {
   RunVarlenCausalConvShapeFailure({3, 4}, {4, 1, 2}, {1}, {0}, {3, 4}, {1, 4, 1},
-                                  "at least 2 elements");
+                                  "an empty batch must have no tokens");
+}
+
+// A speculative drafter step without query blocks runs its convolutions on an empty batch: no sequences and no tokens
+// give empty outputs.
+TEST(ContribOpVarlenCausalConvWithStateTest, CudaEmptyBatchHasEmptyOutputs) {
+  auto ep = DefaultCudaExecutionProvider();
+  if (!ep) {
+    GTEST_SKIP() << "CUDA execution provider not available";
+  }
+  OpTester tester("VarlenCausalConvWithState", 1, onnxruntime::kMSDomain);
+  tester.AddAttribute<std::string>("activation", std::string("none"));
+  tester.AddInput<float>("input", {0, 4}, {});
+  tester.AddInput<float>("weight", {4, 1, 2}, std::vector<float>(8, 0.1f));
+  tester.AddInput<int32_t>("cumulative_sequence_length", {1}, {0});
+  tester.AddOptionalInputEdge<float>();  // bias
+  tester.AddInput<float>("initial_state", {0, 4, 1}, {});
+  tester.AddOutput<float>("output", {0, 4}, {});
+  tester.AddOutput<float>("final_state", {0, 4, 1}, {});
+  tester.AddOptionalOutputEdge<float>();
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(std::move(ep));
+  tester.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
 }
 
 TEST(ContribOpVarlenCausalConvWithStateTest, CudaRejectsWeightChannelMismatch) {

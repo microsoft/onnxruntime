@@ -446,6 +446,9 @@ struct QkPrologueExtra {
   int fold_group = 1;                 // query heads per kv head
   float fold_attention_scale = 1.0f;
   float* fold_norm_out = nullptr;
+  // fold_scale / the norm weights are constant initializers: read them before waiting for the query's producer.
+  bool fold_scale_constant = false;
+  bool norm_weight_constant = false;
   // Optional store of the second tensor (K) and of V into the paged cache, replacing ReshapeAndCache (derived slots
   // only). cache_kind: 0 = off, 1 = int8 quantization, 2 = copy into a cache of type T. Heads >= v_split_heads (after
   // the K heads) are V heads: they read value_input and are only stored.
@@ -510,6 +513,32 @@ __device__ __forceinline__ float PagedPow2Normalizer(const float m, const float 
   return m > 0.0f ? ldexpf(1.0f, exponent) : 1.0f;
 }
 
+// The per-channel K-scale fold factor of lane h of Q head n: scale / the power of two just above max|scale| (as
+// PagedScaleNormalizerKernel computes it); *norm receives that normalizer. Block-wide: every thread must call it.
+template <typename T>
+__device__ __forceinline__ float QkPrologueFold(const QkPrologueExtra<T>& extra, int n, int h, int head_size,
+                                                float* norm) {
+  __shared__ float fold_max[32];
+  float m = 0.0f;
+  for (int i = h; i < extra.fold_count; i += blockDim.x) {
+    const float v = fabsf(extra.fold_scale[i]);
+    m = fmaxf(m, isfinite(v) ? v : 0.0f);
+  }
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, offset));
+  }
+  if ((h & 31) == 0) {
+    fold_max[h >> 5] = m;
+  }
+  __syncthreads();
+  m = 0.0f;
+  for (int w = 0; w < static_cast<int>((blockDim.x + 31) >> 5); ++w) {
+    m = fmaxf(m, fold_max[w]);
+  }
+  *norm = PagedPow2Normalizer(m, extra.fold_attention_scale);
+  return h < head_size ? extra.fold_scale[(n / extra.fold_group) * head_size + h] / *norm : 1.0f;
+}
+
 template <typename T>
 __global__ void QkNormRotaryTNH(T* output,                            // TxNxH
                                 const T* input,                       // TxNxH
@@ -534,10 +563,35 @@ __global__ void QkNormRotaryTNH(T* output,                            // TxNxH
   const int t = blockIdx.x;  // index of the token in the unpadded input/output
   int n = blockIdx.y;
   const int h = threadIdx.x;
+  const bool v_head = n >= extra.v_split_heads;  // V head of a fused cache store: uniform across the block
+  // Heads >= extra.split_heads belong to the second tensor (K in a merged Q + K launch).
+  const bool second = !v_head && n >= extra.split_heads;
+  if (second) {
+    n -= extra.split_heads;
+    output = extra.output2;
+    input = extra.input2;
+    norm_weight = extra.norm_weight2;
+    in_strides = extra.in_strides2;
+    out_strides = extra.out_strides2;
+  }
+  const bool valid = h < head_size;
+  // Optional fold of a per-channel K scale into Q (first tensor only); block (0, 0) publishes the normalizer. Constant
+  // scales and norm weights are read before waiting for the producer of the input, so they overlap its tail; only the
+  // normalizer's store, to scratch memory, waits.
+  const bool fold_q = !v_head && !second && extra.fold_scale != nullptr;  // uniform across the block
+  float fold = 1.0f;
+  float fold_norm = 1.0f;
+  if (fold_q && extra.fold_scale_constant) {
+    fold = QkPrologueFold(extra, n, h, head_size, &fold_norm);
+  }
+  float weight = 1.0f;
+  if (!v_head && norm_weight != nullptr && extra.norm_weight_constant && valid) {
+    weight = static_cast<float>(norm_weight[h]);
+  }
   // Inputs come from the preceding projection (programmatic dependent launch); the successor may start its setup.
   onnxruntime::cuda::PdlWait();
   onnxruntime::cuda::PdlLaunchDependents();
-  if (n >= extra.v_split_heads) {  // V head of a fused cache store: uniform across the block
+  if (v_head) {
     n -= extra.v_split_heads;
     if (h >= head_size) {
       return;
@@ -564,42 +618,19 @@ __global__ void QkNormRotaryTNH(T* output,                            // TxNxH
     }
     return;
   }
-  // Heads >= extra.split_heads belong to the second tensor (K in a merged Q + K launch).
-  const bool second = n >= extra.split_heads;
-  if (second) {
-    n -= extra.split_heads;
-    output = extra.output2;
-    input = extra.input2;
-    norm_weight = extra.norm_weight2;
-    in_strides = extra.in_strides2;
-    out_strides = extra.out_strides2;
+  if (fold_q && !extra.fold_scale_constant) {
+    fold = QkPrologueFold(extra, n, h, head_size, &fold_norm);
   }
-  // Optional fold of a per-channel K scale into Q (first tensor only), normalized by the power of two just above
-  // max|scale| exactly as PagedScaleNormalizerKernel computes it; block (0, 0) publishes the normalizer.
-  float fold = 1.0f;
-  if (!second && extra.fold_scale != nullptr) {  // uniform across the block
-    __shared__ float fold_max[32];
-    float m = 0.0f;
-    for (int i = h; i < extra.fold_count; i += blockDim.x) {
-      const float v = fabsf(extra.fold_scale[i]);
-      m = fmaxf(m, isfinite(v) ? v : 0.0f);
-    }
-    for (int offset = 16; offset > 0; offset >>= 1) {
-      m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, offset));
-    }
-    if ((h & 31) == 0) {
-      fold_max[h >> 5] = m;
-    }
-    __syncthreads();
-    m = 0.0f;
-    for (int w = 0; w < static_cast<int>((blockDim.x + 31) >> 5); ++w) {
-      m = fmaxf(m, fold_max[w]);
-    }
-    const float norm = PagedPow2Normalizer(m, extra.fold_attention_scale);
-    fold = h < head_size ? extra.fold_scale[(n / extra.fold_group) * head_size + h] / norm : 1.0f;
-    if (blockIdx.x == 0 && blockIdx.y == 0 && h == 0) {
-      *extra.fold_norm_out = norm;
-    }
+  if (fold_q && blockIdx.x == 0 && blockIdx.y == 0 && h == 0) {
+    *extra.fold_norm_out = fold_norm;
+  }
+
+  // Every global load of the head is issued before the norm's reduction, so their round trips overlap.
+  const T* input_data = input + t * in_strides.x + n * in_strides.y;
+  T* output_data = output + t * out_strides.x + n * out_strides.y;
+  float value = valid ? static_cast<float>(input_data[h]) : 0.0f;
+  if (norm_weight != nullptr && !extra.norm_weight_constant && valid) {
+    weight = static_cast<float>(norm_weight[h]);
   }
 
   // cumulative_seqlens_q is non-decreasing, so this finds the first sequence whose exclusive end
@@ -622,18 +653,83 @@ __global__ void QkNormRotaryTNH(T* output,                            // TxNxH
   }
   const int s = t - cumulative_seqlens_q[b];  // position of the token within its own sequence
 
+  // Fused cache store of a K head (the second tensor), with the value written to output_data.
+  const int64_t k_slot =
+      (valid && second && extra.cache_kind != 0) ? PrologueCacheSlot(extra, past_seqlens, b, s) : -1;
+
+  // A channel outside [rotary_offset, rotary_offset + rotary_embedding_dim) is copied through.
+  // rotary_embedding_dim == 0 makes every lane take this branch, which is the pure
+  // normalize-and-copy (or plain unpack) path. past_seqlens / cos_cache / sin_cache are then
+  // never dereferenced and may be null.
+  const int hr = h - rotary_offset;
+  const bool rotary_lane = valid && hr >= 0 && hr < rotary_embedding_dim;
+  T cos_val = static_cast<T>(1.0f);
+  T sin_val = static_cast<T>(0.0f);
+  T sign = 0;
+  int j = 0;
+  if (rotary_lane) {
+    // Cache is (M, H/2)
+    const int half_rotary_embedding_dim = rotary_embedding_dim / 2;
+    int local_pos = s;
+    const int seq_start = cumulative_seqlens_q[b];
+    const int seq_len = cumulative_seqlens_q[b + 1] - seq_start;
+    if (tree_parent_ids != nullptr && seq_len > 0 && tree_parent_ids[seq_start] != -2) {
+      int cur = s;
+      int depth = -1;
+      for (int step = 0; step < 32 && cur >= 0 && cur < seq_len; ++step) {
+        ++depth;
+        const int next_p = tree_parent_ids[seq_start + cur];
+        cur = (next_p >= 0 && next_p < cur) ? next_p : -1;
+      }
+      local_pos = max(0, depth);
+    }
+    const int raw_pos = past_seqlens[b] + local_pos;
+    const int position_id = raw_pos < 0 ? 0 : raw_pos;
+
+    int cache_idx = 0;
+    if (interleaved) {
+      cache_idx = (hr / 2) % half_rotary_embedding_dim;
+      sign = (hr % 2 == 0) ? -1 : 1;
+      j = (hr % 2 == 0) ? hr + 1 : hr - 1;  // i - sign
+    } else {
+      cache_idx = hr % half_rotary_embedding_dim;
+      sign = (hr < half_rotary_embedding_dim) ? -1 : 1;
+      j = (hr + half_rotary_embedding_dim) % rotary_embedding_dim;
+    }
+
+    if (rotary_cache_length <= 0 || position_id < rotary_cache_length) {
+      const int64_t cache_offset = static_cast<int64_t>(position_id) * half_rotary_embedding_dim;
+      cos_val = cos_cache[cache_offset + cache_idx];
+      sin_val = sin_cache[cache_offset + cache_idx];
+    } else if (rotary_cache_length >= 2) {
+      // Exact trigonometric angle addition beyond the precomputed cache length M:
+      // position_id = q * (M - 1) + rem, keeping every cache load strictly in-bounds.
+      const int step = rotary_cache_length - 1;
+      const int q = position_id / step;
+      const int rem = position_id - q * step;
+      float c = static_cast<float>(cos_cache[static_cast<int64_t>(rem) * half_rotary_embedding_dim + cache_idx]);
+      float sv = static_cast<float>(sin_cache[static_cast<int64_t>(rem) * half_rotary_embedding_dim + cache_idx]);
+      const float cs =
+          static_cast<float>(cos_cache[static_cast<int64_t>(step) * half_rotary_embedding_dim + cache_idx]);
+      const float ss =
+          static_cast<float>(sin_cache[static_cast<int64_t>(step) * half_rotary_embedding_dim + cache_idx]);
+      for (int iter = 0; iter < q; ++iter) {
+        const float next_c = c * cs - sv * ss;
+        const float next_s = sv * cs + c * ss;
+        c = next_c;
+        sv = next_s;
+      }
+      cos_val = static_cast<T>(c);
+      sin_val = static_cast<T>(sv);
+    }
+  }
+
   // Layout: blockDim.x floats for the reduction tree, then head_size elements of T holding the
   // (optionally normalized) head so the rotary step can read its partner lane without a second
   // global load. The float array comes first to keep both regions naturally aligned.
   extern __shared__ char smem[];
   float* reduce_buffer = reinterpret_cast<float*>(smem);
   T* head_values = reinterpret_cast<T*>(reduce_buffer + blockDim.x);
-
-  const T* input_data = input + t * in_strides.x + n * in_strides.y;
-  T* output_data = output + t * out_strides.x + n * out_strides.y;
-
-  const bool valid = h < head_size;
-  float value = valid ? static_cast<float>(input_data[h]) : 0.0f;
 
   if (norm_weight != nullptr) {
     // RMSNorm across head_size, accumulated in fp32 regardless of T.
@@ -647,7 +743,7 @@ __global__ void QkNormRotaryTNH(T* output,                            // TxNxH
     }
     const float inv_rms = rsqrtf(reduce_buffer[0] / static_cast<float>(head_size) + epsilon);
     if (valid) {
-      value = value * inv_rms * static_cast<float>(norm_weight[h]);
+      value = value * inv_rms * weight;
     }
   }
 
@@ -660,12 +756,6 @@ __global__ void QkNormRotaryTNH(T* output,                            // TxNxH
     return;
   }
 
-  // A channel outside [rotary_offset, rotary_offset + rotary_embedding_dim) is copied through.
-  // rotary_embedding_dim == 0 makes every lane take this branch, which is the pure
-  // normalize-and-copy (or plain unpack) path. past_seqlens / cos_cache / sin_cache are then
-  // never dereferenced and may be null.
-  // Fused cache store of a K head (the second tensor), with the value written to output_data.
-  const int64_t k_slot = (second && extra.cache_kind != 0) ? PrologueCacheSlot(extra, past_seqlens, b, s) : -1;
   const auto store_k = [&](const T v) {
     if (k_slot >= 0) {
       const int channel = n * head_size + h;
@@ -673,71 +763,10 @@ __global__ void QkNormRotaryTNH(T* output,                            // TxNxH
                             extra.k_cache_scale, channel, extra.k_per_channel);
     }
   };
-  const int hr = h - rotary_offset;
-  if (hr < 0 || hr >= rotary_embedding_dim) {
+  if (!rotary_lane) {
     output_data[h] = fold == 1.0f ? head_values[h] : static_cast<T>(static_cast<float>(head_values[h]) * fold);
     store_k(head_values[h]);
     return;
-  }
-
-  // Cache is (M, H/2)
-  const int half_rotary_embedding_dim = rotary_embedding_dim / 2;
-  int local_pos = s;
-  const int seq_start = cumulative_seqlens_q[b];
-  const int seq_len = cumulative_seqlens_q[b + 1] - seq_start;
-  if (tree_parent_ids != nullptr && seq_len > 0 && tree_parent_ids[seq_start] != -2) {
-    int cur = s;
-    int depth = -1;
-    for (int step = 0; step < 32 && cur >= 0 && cur < seq_len; ++step) {
-      ++depth;
-      const int next_p = tree_parent_ids[seq_start + cur];
-      cur = (next_p >= 0 && next_p < cur) ? next_p : -1;
-    }
-    local_pos = max(0, depth);
-  }
-  const int raw_pos = past_seqlens[b] + local_pos;
-  const int position_id = raw_pos < 0 ? 0 : raw_pos;
-
-  int cache_idx = 0;
-  T sign = 0;
-  int j = 0;
-  if (interleaved) {
-    cache_idx = (hr / 2) % half_rotary_embedding_dim;
-    sign = (hr % 2 == 0) ? -1 : 1;
-    j = (hr % 2 == 0) ? hr + 1 : hr - 1;  // i - sign
-  } else {
-    cache_idx = hr % half_rotary_embedding_dim;
-    sign = (hr < half_rotary_embedding_dim) ? -1 : 1;
-    j = (hr + half_rotary_embedding_dim) % rotary_embedding_dim;
-  }
-
-  T cos_val;
-  T sin_val;
-  if (rotary_cache_length <= 0 || position_id < rotary_cache_length) {
-    const int64_t cache_offset = static_cast<int64_t>(position_id) * half_rotary_embedding_dim;
-    cos_val = cos_cache[cache_offset + cache_idx];
-    sin_val = sin_cache[cache_offset + cache_idx];
-  } else if (rotary_cache_length >= 2) {
-    // Exact trigonometric angle addition beyond the precomputed cache length M:
-    // position_id = q * (M - 1) + rem, keeping every cache load strictly in-bounds.
-    const int step = rotary_cache_length - 1;
-    const int q = position_id / step;
-    const int rem = position_id - q * step;
-    float c = static_cast<float>(cos_cache[static_cast<int64_t>(rem) * half_rotary_embedding_dim + cache_idx]);
-    float sv = static_cast<float>(sin_cache[static_cast<int64_t>(rem) * half_rotary_embedding_dim + cache_idx]);
-    const float cs = static_cast<float>(cos_cache[static_cast<int64_t>(step) * half_rotary_embedding_dim + cache_idx]);
-    const float ss = static_cast<float>(sin_cache[static_cast<int64_t>(step) * half_rotary_embedding_dim + cache_idx]);
-    for (int iter = 0; iter < q; ++iter) {
-      const float next_c = c * cs - sv * ss;
-      const float next_s = sv * cs + c * ss;
-      c = next_c;
-      sv = next_s;
-    }
-    cos_val = static_cast<T>(c);
-    sin_val = static_cast<T>(sv);
-  } else {
-    cos_val = static_cast<T>(1.0f);
-    sin_val = static_cast<T>(0.0f);
   }
   const T rotated = head_values[h] * cos_val + sign * head_values[rotary_offset + j] * sin_val;
   output_data[h] = fold == 1.0f ? rotated : static_cast<T>(static_cast<float>(rotated) * fold);
@@ -3539,8 +3568,10 @@ Status PrepareQueryAndCache(cudaStream_t stream, contrib::PagedAttentionParamete
     extra.output2 = k_buffer;
     extra.input2 = key;
     extra.norm_weight2 = data.k_norm_weight;
+    extra.norm_weight_constant = data.qk_norm_weights_constant;
     if (data.prologue_q_out != nullptr) {
       extra.fold_scale = data.k_scale;
+      extra.fold_scale_constant = data.k_scale_constant;
       extra.fold_count = kv_num_heads * head_size;
       extra.fold_group = num_heads / kv_num_heads;
       extra.fold_attention_scale = data.prologue_attention_scale;
@@ -4014,6 +4045,9 @@ Status PagedXqaDecodeAttention(
       gp.v_scale = v_per_channel ? data.v_scale : nullptr;
       gp.gate = reinterpret_cast<const __nv_bfloat16*>(data.output_gate);
       gp.gate_stride = data.output_gate_stride > 0 ? data.output_gate_stride : num_heads * head_size;
+      // The fused QK prologue (launched for rotary or QK-norm) waits for its predecessor before its dependents launch.
+      gp.metadata_ready = parameters.do_rotary || parameters.use_qk_norm;
+      gp.tree_parent_ids = data.tree_parent_ids;
       ORT_RETURN_IF_ERROR(LaunchPagedGqaDecode(gp, stream));
       data.output_gate_applied = data.output_gate != nullptr;
       DUMP_TENSOR_INIT();

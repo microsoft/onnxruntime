@@ -82,6 +82,9 @@ class PagedAttention final : public CudaKernel {
   // cache, head 128) run on the split-KV tensor-core kernel of paged_gqa_decode.cu instead of XQA. Defaults on;
   // ORT_PAGED_GQA_DECODE=0 keeps XQA.
   bool enable_gqa_decode_;
+  // Whether k_scale (input 14) and both QK-Norm weights (inputs 12, 13) are constant initializers.
+  bool k_scale_constant_ = false;
+  bool qk_norm_weights_constant_ = false;
   // cuDNN paged SDPA (decode-only tier). Mirrors GroupQueryAttention: the standard sdpa_kernel bit
   // and ORT_ENABLE_CUDNN_FLASH_ATTENTION opt users in explicitly, and sm>=90 gets it automatically
   // via AllowCudnnFlashAttentionAuto(). ORT_ENABLE_CUDNN_FLASH_ATTENTION=0 is the shared kill switch
