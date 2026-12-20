@@ -117,9 +117,9 @@ TEST(GroupQueryAttentionTest, WebGpu_DenseMatrixDecode_WindowCoverage) {
 #endif
     test.ConfigEp(std::move(ep)).Config(trace.Options()).RunWithConfig();
     if (expect_matrix) {
-      trace.Check({"FlashAttentionDenseDecodeMatrixReduce"}, "FlashAttentionDecodeQKV");
+      trace.Check({"FlashAttentionDenseDecodeMatrixReduce"}, "GroupQueryAttentionDecode");
     } else {
-      trace.Check({"FlashAttentionDecodeQKV"}, "FlashAttentionDenseDecodeMatrix");
+      trace.Check({}, "FlashAttentionDenseDecodeMatrix");
     }
   }
 }

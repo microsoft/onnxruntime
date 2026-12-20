@@ -1712,7 +1712,7 @@ bool CanApplyDenseDecodeMatrix(const Tensor* Q, const Tensor* present_key, const
                                uint32_t kv_cache_quantization_bits, int local_window_size,
                                const Tensor* indirect_buffer, uint32_t cache_capacity) {
   if (!parameters.is_gqa_ || !parameters.is_unidirectional_ || parameters.qkv_format_ != Q_K_V_BSNH ||
-      parameters.head_size_ != parameters.v_head_size_ || cache_capacity == 0u ||
+      parameters.head_size_ != parameters.v_head_size_ || parameters.softcap_ > 0.0f || cache_capacity == 0u ||
       Q->GetElementType() != ONNX_NAMESPACE::TensorProto_DataType_FLOAT16 ||
       kv_cache_quantization_bits != 0 || attention_bias != nullptr || head_sink != nullptr || seqlens_q != nullptr) {
     return false;
@@ -1998,19 +1998,11 @@ Status ApplySplitReduce(const Tensor* Q, Tensor* present_key, Tensor* present_va
                         uint32_t block_size, uint32_t max_num_blocks_per_seq,
                         Tensor* indirect_buffer_ptr, uint32_t m_tile,
                         const Tensor* total_seqlen) {
-  const bool use_decode_matrix =
-      block_table != nullptr
-          ? CanApplyPagedDecodeMatrix(Q, present_key, present_value, attention_bias, head_sink, parameters, context,
-                                      block_table, block_size, kv_cache_quantization_bits, local_window_size,
-                                      indirect_buffer_ptr)
-          : CanApplyDenseDecodeMatrix(Q, present_key, present_value, attention_bias, head_sink, parameters, context,
-                                      seqlens_q, kv_cache_quantization_bits, local_window_size,
-                                      indirect_buffer_ptr, present_sequence_length);
-  if (use_decode_matrix) {
-    const bool use_window = block_table != nullptr || indirect_buffer_ptr != nullptr;
+  if (CanApplyPagedDecodeMatrix(Q, present_key, present_value, attention_bias, head_sink, parameters, context,
+                                block_table, block_size, kv_cache_quantization_bits, local_window_size,
+                                indirect_buffer_ptr)) {
     return ApplyDecodeMatrix(Q, present_key, present_value, attn_output, parameters, context, seqlen_k,
-                             seqlens_q, block_table, block_size, use_window ? local_window_size : -1,
-                             indirect_buffer_ptr);
+                             seqlens_q, block_table, block_size, local_window_size, indirect_buffer_ptr);
   }
   if (block_table != nullptr && local_window_size > 0) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
@@ -2362,6 +2354,14 @@ Status ApplyFlashAttention(const Tensor* Q, const Tensor* K, const Tensor* V, co
 
   Tensor* attention_key = kv_cache_quantization_enabled ? quantized_present_key : present_key;
   Tensor* attention_value = kv_cache_quantization_enabled ? quantized_present_value : present_value;
+  if (!use_paged_kv_cache &&
+      CanApplyDenseDecodeMatrix(Q, attention_key, attention_value, attention_bias, head_sink, parameters, context,
+                                seqlens_q, kv_cache_quantization_bits, local_window_size, indirect_buffer_ptr,
+                                present_sequence_length)) {
+    return ApplyDecodeMatrix(Q, attention_key, attention_value, output, parameters, context, seqlen_k,
+                             seqlens_q, nullptr, 0, indirect_buffer_ptr != nullptr ? local_window_size : -1,
+                             indirect_buffer_ptr);
+  }
   const uint32_t gqa_decode_capacity =
       (!use_paged_kv_cache && attention_key != nullptr) ? static_cast<uint32_t>(attention_key->Shape()[2])
                                                         : present_sequence_length;
