@@ -59,8 +59,8 @@ fn populate_indirect_dispatch_buffer(x: u32, y: u32, z: u32) {
 }
 )";
 
-constexpr int SelectDensePrefillMaxKStep(bool use_shm_path, bool is_fp16, int head_size) {
-  if (!use_shm_path) {
+constexpr int SelectDensePrefillMaxKStep(bool use_shm_path, bool is_fp16, int head_size, bool is_nvidia = false) {
+  if (!use_shm_path || is_nvidia) {
     return 16;
   }
 
@@ -72,18 +72,35 @@ constexpr int SelectDensePrefillMaxKStep(bool use_shm_path, bool is_fp16, int he
   return max_k_from_shm >= 32 ? 32 : 16;
 }
 
+constexpr uint32_t SelectDensePrefillWorkgroupSize(bool is_apple,
+                                                   bool is_nvidia,
+                                                   bool is_fp16,
+                                                   int head_size,
+                                                   int sequence_length) {
+  constexpr uint32_t kDefaultTileSize = 64u;
+  // Apple GPUs use WG=128 to reduce barrier overhead.
+  // NVIDIA GPUs use WG=128 when there are enough query rows to fill it (> 64), except on FP16
+  // head_size > 128 where doubling threads per workgroup increases private-array pressure.
+  if (is_apple || (is_nvidia && sequence_length > static_cast<int>(kDefaultTileSize) &&
+                   (!is_fp16 || head_size <= 128))) {
+    return 128u;
+  }
+  return kDefaultTileSize;
+}
+
 constexpr size_t DensePrefillWorkgroupStorageBytes(bool use_shm_path,
                                                    bool is_fp16,
                                                    int head_size,
                                                    uint32_t kv_cache_quantization_bits,
                                                    bool is_qualcomm,
-                                                   uint32_t workgroup_size) {
+                                                   uint32_t workgroup_size,
+                                                   bool is_nvidia = false) {
   const size_t element_size = is_fp16 ? 2 : 4;
-  const size_t max_k_step = SelectDensePrefillMaxKStep(use_shm_path, is_fp16, head_size);
+  const size_t max_k_step = SelectDensePrefillMaxKStep(use_shm_path, is_fp16, head_size, is_nvidia);
   const size_t head_size_bytes = static_cast<size_t>(head_size) * element_size;
   const size_t kv_tiles = 2 * head_size_bytes * max_k_step;
   const size_t q4_lut = kv_cache_quantization_bits == 4 ? 16 * sizeof(float) : 0;
-  const size_t qualcomm_output_tile = is_qualcomm ? head_size_bytes * workgroup_size / 2 : 0;
+  const size_t qualcomm_output_tile = (is_qualcomm && !use_shm_path) ? head_size_bytes * workgroup_size / 2 : 0;
   return kv_tiles + q4_lut + qualcomm_output_tile;
 }
 
@@ -93,10 +110,11 @@ constexpr bool DensePrefillFitsWorkgroupStorage(bool use_shm_path,
                                                 uint32_t kv_cache_quantization_bits,
                                                 bool is_qualcomm,
                                                 uint32_t workgroup_size,
-                                                uint64_t max_workgroup_storage_size) {
+                                                uint64_t max_workgroup_storage_size,
+                                                bool is_nvidia = false) {
   return DensePrefillWorkgroupStorageBytes(use_shm_path, is_fp16, head_size,
                                            kv_cache_quantization_bits, is_qualcomm,
-                                           workgroup_size) <=
+                                           workgroup_size, is_nvidia) <=
          max_workgroup_storage_size;
 }
 
@@ -178,7 +196,20 @@ static_assert(DensePrefillFitsWorkgroupStorage(true, false, 256, 8, false, 64, 3
 static_assert(!DensePrefillFitsWorkgroupStorage(true, false, 128, 4, false, 64, 16384));
 static_assert(DensePrefillFitsWorkgroupStorage(true, true, 128, 0, false, 64, 16384));
 static_assert(DensePrefillFitsWorkgroupStorage(false, true, 128, 0, false, 64, 16384));
-static_assert(!DensePrefillFitsWorkgroupStorage(true, true, 128, 8, true, 64, 16384));
+static_assert(DensePrefillFitsWorkgroupStorage(true, true, 128, 8, true, 64, 16384));
+static_assert(DensePrefillFitsWorkgroupStorage(true, true, 128, 0, true, 64, 16384));
+static_assert(DensePrefillFitsWorkgroupStorage(false, true, 128, 0, true, 64, 16384));
+static_assert(!DensePrefillFitsWorkgroupStorage(false, true, 128, 4, true, 64, 16384));
+static_assert(!DensePrefillFitsWorkgroupStorage(false, false, 128, 0, true, 64, 16384));
+static_assert(SelectDensePrefillMaxKStep(true, false, 64, /*is_nvidia=*/false) == 32);
+static_assert(SelectDensePrefillMaxKStep(true, false, 64, /*is_nvidia=*/true) == 16);
+static_assert(SelectDensePrefillMaxKStep(true, true, 128, /*is_nvidia=*/false) == 32);
+static_assert(SelectDensePrefillMaxKStep(true, true, 128, /*is_nvidia=*/true) == 16);
+static_assert(DensePrefillFitsWorkgroupStorage(true, false, 128, 0, false, 128, 16384, /*is_nvidia=*/true));
+static_assert(SelectDensePrefillWorkgroupSize(false, true, false, 256, 65) == 128u);
+static_assert(SelectDensePrefillWorkgroupSize(false, true, true, 256, 65) == 64u);
+static_assert(SelectDensePrefillWorkgroupSize(false, true, true, 128, 65) == 128u);
+static_assert(SelectDensePrefillWorkgroupSize(false, true, true, 128, 64) == 64u);
 
 constexpr size_t Q8QuantizationWorkgroupStorageBytes(int head_size) {
   return 2 * static_cast<size_t>(head_size) * sizeof(uint32_t) + 64 * sizeof(float);
@@ -242,27 +273,30 @@ FlashAttentionProgram::FlashAttentionProgram(const std::string& kernel_name,
                                              bool is_unidirectional,
                                              bool is_nvidia,
                                              bool is_apple,
-                                             bool has_subgroups,
+                                             bool can_shuffle,
                                              bool q_BNSH,
                                              bool use_seqlen_k,
                                              bool has_head_sink,
                                              bool has_local_window,
                                              uint32_t kv_cache_quantization_bits,
                                              int compressed_head_size_u32,
-                                             bool use_seqlens_q)
+                                             bool use_seqlens_q,
+                                             bool has_softcap)
     : Program{kernel_name},
       has_attention_bias_(has_attention_bias),
       is_qualcomm_(is_qualcomm),
+      is_fp16_(is_fp16),
       qkv_head_size_(qkv_head_size),
       qkv_num_heads_(qkv_num_heads),
       is_unidirectional_(is_unidirectional),
       is_nvidia_(is_nvidia),
-      use_shm_path_(is_apple || is_nvidia || !has_subgroups),
+      use_shm_path_(is_apple || is_nvidia || !can_shuffle),
       q_BNSH_(q_BNSH),
       use_seqlen_k_(use_seqlen_k),
       has_head_sink_(has_head_sink),
       has_local_window_(has_local_window),
-      max_k_step_(SelectDensePrefillMaxKStep(use_shm_path_, is_fp16, qkv_head_size)),
+      has_softcap_(has_softcap),
+      max_k_step_(SelectDensePrefillMaxKStep(use_shm_path_, is_fp16, qkv_head_size, is_nvidia)),
       kv_cache_quantization_(kv_cache_quantization_bits != 0),
       kv_cache_quantization_bits_(kv_cache_quantization_bits),
       compressed_head_size_u32_(compressed_head_size_u32),
@@ -311,12 +345,13 @@ Status CopyKVCacheProgram::GenerateShaderCode(ShaderHelper& shader) const {
   //  KV cache is stored as BN(total_sequence_length)H
   //  Attention bias is in BN(total_sequence_length)
   const auto& key = shader.AddInput("key", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias | ShaderUsage::UseIndicesTypeAlias);
-  shader.AddInput("value", ShaderUsage::UseUniform);
+  const auto& value = shader.AddInput("value", ShaderUsage::UseUniform);
   const auto& present_key = shader.AddOutput("present_key", ShaderUsage::UseUniform | ShaderUsage::UseIndicesTypeAlias);
   const auto& present_value = shader.AddOutput("present_value", ShaderUsage::UseUniform);
   const auto& copy_kv_shape = shader.AddIndices("copy_kv_shape");
+  const ShaderVariableHelper* seqlen_k = nullptr;
   if (use_seqlen_k_) {
-    shader.AddInput("seqlen_k", ShaderUsage::None);
+    seqlen_k = &shader.AddInput("seqlen_k", ShaderUsage::None);
   }
   // If prepare_indirect_dispatch is enabled, add total_sequence_length_input
   // and indirect_buffer output. total_sequence_length_input is the global max
@@ -334,7 +369,7 @@ Status CopyKVCacheProgram::GenerateShaderCode(ShaderHelper& shader) const {
                                "  let num_head_id = output_indices[1];\n"
                                "  let batch = output_indices[0];\n";
   if (use_seqlen_k_) {
-    shader.MainFunctionBody() << "  let raw_total_seq_length = u32(max(seqlen_k[batch], 0)) + 1u;\n"
+    shader.MainFunctionBody() << "  let raw_total_seq_length = u32(max(" << seqlen_k->GetByOffset("batch") << ", 0)) + 1u;\n"
                               << "  let total_seq_length = min(raw_total_seq_length, uniforms.present_sequence_length);\n";
   } else {
     shader.MainFunctionBody() << "  let total_seq_length = uniforms.total_sequence_length;\n";
@@ -364,20 +399,20 @@ Status CopyKVCacheProgram::GenerateShaderCode(ShaderHelper& shader) const {
 
   if (has_past_) {
     const auto& past_key = shader.AddInput("past_key", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias | ShaderUsage::UseIndicesTypeAlias);
-    shader.AddInput("past_value", ShaderUsage::UseUniform);
+    const auto& past_value = shader.AddInput("past_value", ShaderUsage::UseUniform);
     shader.MainFunctionBody() << "if (sequence_id < past_sequence_length) {\n"
                               << "  let pastOffset = " << past_key.IndicesToOffset("past_key_indices_t(batch, num_head_id, sequence_id, head_size_id)") << ";\n"
-                              << "  " << present_key.SetByOffset("present_offset", "past_key[pastOffset]") << ";\n"
-                              << "  " << present_value.SetByOffset("present_offset", "past_value[pastOffset]") << ";\n"
+                              << "  " << present_key.SetByOffset("present_offset", past_key.GetByOffset("pastOffset")) << "\n"
+                              << "  " << present_value.SetByOffset("present_offset", past_value.GetByOffset("pastOffset")) << "\n"
                               << "} else {\n"
                               << "  let offset = " << key.IndicesToOffset(kv_BNSH_ ? "key_indices_t(batch, num_head_id, sequence_id - past_sequence_length, head_size_id)" : "key_indices_t(batch, sequence_id - past_sequence_length, num_head_id, head_size_id)") << ";\n"
-                              << "  " << present_key.SetByOffset("present_offset", "key[offset]") << ";\n"
-                              << "  " << present_value.SetByOffset("present_offset", "value[offset]") << ";\n"
+                              << "  " << present_key.SetByOffset("present_offset", key.GetByOffset("offset")) << "\n"
+                              << "  " << present_value.SetByOffset("present_offset", value.GetByOffset("offset")) << "\n"
                               << "}";
   } else {
     shader.MainFunctionBody() << "  let offset = " << key.IndicesToOffset(kv_BNSH_ ? "key_indices_t(batch, num_head_id, sequence_id, head_size_id)" : "key_indices_t(batch, sequence_id, num_head_id, head_size_id)") << ";\n"
-                              << "  " << present_key.SetByOffset("present_offset", "key[offset]") << ";\n"
-                              << "  " << present_value.SetByOffset("present_offset", "value[offset]") << ";\n";
+                              << "  " << present_key.SetByOffset("present_offset", key.GetByOffset("offset")) << "\n"
+                              << "  " << present_value.SetByOffset("present_offset", value.GetByOffset("offset")) << "\n";
   }
   return Status::OK();
 }
@@ -479,47 +514,63 @@ Status FlashAttentionProgram::GenerateShaderCode(ShaderHelper& shader) const {
   //  Expectation is that present_key, and present_value contain past key and values since
   //  we are out of storage buffers a shader can have and both past/present cant be passed.
   // The hidden size of each q head should be a multiple of 4 because shader uses vectorized loads.
-  shader.AddInput("q", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
-  shader.AddInput("present_key", ShaderUsage::UseUniform);
-  shader.AddInput("present_value", ShaderUsage::UseUniform);
+  const auto& q = shader.AddInput("q", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
+  const auto& present_key = shader.AddInput("present_key", ShaderUsage::UseUniform);
+  const auto& present_value = shader.AddInput("present_value", ShaderUsage::UseUniform);
+  const ShaderVariableHelper* attention_bias = nullptr;
   if (has_attention_bias_) {
-    shader.AddInput("attention_bias", ShaderUsage::UseUniform);
+    attention_bias = &shader.AddInput("attention_bias", ShaderUsage::UseUniform);
   }
+  const ShaderVariableHelper* seqlens_k = nullptr;
   if (use_seqlen_k_) {
-    shader.AddInput("seqlens_k", ShaderUsage::None);
+    seqlens_k = &shader.AddInput("seqlens_k", ShaderUsage::None);
   }
+  const ShaderVariableHelper* seqlens_q = nullptr;
   if (use_seqlens_q_) {
-    shader.AddInput("seqlens_q", ShaderUsage::None);
+    seqlens_q = &shader.AddInput("seqlens_q", ShaderUsage::None);
   }
+  const ShaderVariableHelper* head_sink = nullptr;
   if (has_head_sink_) {
-    shader.AddInput("head_sink", ShaderUsage::UseUniform);
+    head_sink = &shader.AddInput("head_sink", ShaderUsage::UseUniform);
   }
-  shader.AddOutput("output", ShaderUsage::UseUniform);
+  const auto& output = shader.AddOutput("output", ShaderUsage::UseUniform);
 
-  // Constant private-array indices improve NVIDIA's shared-memory path, but
-  // expanding larger heads can regress performance. The selection inputs
-  // already participate in the dense-prefill program cache hint.
+  // Constant private-array indices keep q_tile, o_tile and qk_scores in hardware registers
+  // on NVIDIA (avoiding DXC local-memory spills), and FP32 defers denominator normalization
+  // until write-out (FlashAttention-2) so the K-loop contains zero divisions. The selection
+  // inputs (including Q's element type) already participate in the dense-prefill cache key.
   const bool unroll_shm_inner = is_nvidia_ && use_shm_path_ && qkv_head_size_ / 4 <= 32;
+  const bool defer_shm_norm = unroll_shm_inner && !is_fp16_;
 
   return WGSL_TEMPLATE_APPLY(shader, "bert/flash_attention.wgsl.template",
                              WGSL_TEMPLATE_PARAMETER(bit_width, kv_cache_quantization_bits_),
                              WGSL_TEMPLATE_PARAMETER(compressed_head_size_u32, compressed_head_size_u32_),
+                             WGSL_TEMPLATE_PARAMETER(defer_shm_norm, defer_shm_norm),
                              WGSL_TEMPLATE_PARAMETER(has_attention_bias, has_attention_bias_),
                              WGSL_TEMPLATE_PARAMETER(has_head_sink, has_head_sink_),
                              WGSL_TEMPLATE_PARAMETER(has_local_window, has_local_window_),
+                             WGSL_TEMPLATE_PARAMETER(has_softcap, has_softcap_),
                              WGSL_TEMPLATE_PARAMETER(head_size_vec_param, qkv_head_size_ / 4),
+                             WGSL_TEMPLATE_PARAMETER(is_fp16, is_fp16_),
                              WGSL_TEMPLATE_PARAMETER(is_qualcomm, is_qualcomm_),
                              WGSL_TEMPLATE_PARAMETER(is_unidirectional, is_unidirectional_),
                              WGSL_TEMPLATE_PARAMETER(kv_cache_quantization, kv_cache_quantization_),
                              WGSL_TEMPLATE_PARAMETER(max_k_step_param, max_k_step_),
-                             WGSL_TEMPLATE_PARAMETER(prefer_subgroupshuffle, !is_nvidia_),
                              WGSL_TEMPLATE_PARAMETER(q_BNSH, q_BNSH_),
                              WGSL_TEMPLATE_PARAMETER(qkv_head_size, qkv_head_size_),
                              WGSL_TEMPLATE_PARAMETER(qkv_num_heads, qkv_num_heads_),
                              WGSL_TEMPLATE_PARAMETER(unroll_shm_inner, unroll_shm_inner),
                              WGSL_TEMPLATE_PARAMETER(use_seqlen_k, use_seqlen_k_),
                              WGSL_TEMPLATE_PARAMETER(use_seqlens_q, use_seqlens_q_),
-                             WGSL_TEMPLATE_PARAMETER(use_shm_path, use_shm_path_));
+                             WGSL_TEMPLATE_PARAMETER(use_shm_path, use_shm_path_),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(attention_bias, attention_bias),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(head_sink, head_sink),
+                             WGSL_TEMPLATE_VARIABLE(output, output),
+                             WGSL_TEMPLATE_VARIABLE(present_key, present_key),
+                             WGSL_TEMPLATE_VARIABLE(present_value, present_value),
+                             WGSL_TEMPLATE_VARIABLE(q, q),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(seqlens_k, seqlens_k),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(seqlens_q, seqlens_q));
 }
 
 Status FlashAttentionPagedPrefillProgram::GenerateShaderCode(ShaderHelper& shader) const {
@@ -545,13 +596,15 @@ Status FlashAttentionPagedPrefillProgram::GenerateShaderCode(ShaderHelper& shade
     shader.AddOutput("metadata", ShaderUsage::UseValueTypeAlias);
   }
   return WGSL_TEMPLATE_APPLY(shader, "bert/flash_attention_paged_prefill.wgsl.template",
-                             WGSL_TEMPLATE_PARAMETER(is_fp16, is_fp16_),
                              WGSL_TEMPLATE_PARAMETER(is_unidirectional, is_unidirectional_),
                              WGSL_TEMPLATE_PARAMETER(max_k_step_param, max_k_step_),
+                             WGSL_TEMPLATE_PARAMETER(output_f32, output_f32_),
                              WGSL_TEMPLATE_PARAMETER(q_varlen, q_varlen_),
                              WGSL_TEMPLATE_PARAMETER(qkv_head_size, qkv_head_size_),
                              WGSL_TEMPLATE_PARAMETER(qkv_num_heads, qkv_num_heads_),
+                             WGSL_TEMPLATE_PARAMETER(short_v_loop, short_v_loop_),
                              WGSL_TEMPLATE_PARAMETER(split_k, split_k_),
+                             WGSL_TEMPLATE_PARAMETER(threads_per_row_param, threads_per_row_),
                              WGSL_TEMPLATE_VARIABLE(block_table, block_table),
                              WGSL_TEMPLATE_VARIABLE(key_cache, key_cache),
                              WGSL_TEMPLATE_VARIABLE(output, output),
@@ -641,7 +694,9 @@ Status ApplyFlashAttentionPagedPrefill(onnxruntime::webgpu::ComputeContext& cont
   ORT_RETURN_IF(parameters.qkv_format_ != Q_K_V_BSNH,
                 "Paged prefill supports BSNH Q layout only.");
 
-  const bool is_apple = context.AdapterInfo().vendor == std::string_view{"apple"};
+  const auto& adapter_info = context.AdapterInfo();
+  const bool is_apple = adapter_info.vendor == std::string_view{"apple"};
+  const bool is_intel = adapter_info.vendor == std::string_view{"intel"};
   const bool is_fp16 = q->GetElementType() == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16;
   const bool q_varlen = cumulative_seqlens_q != nullptr;
   // Split only underoccupied launches; larger query blocks already supply enough parallelism.
@@ -718,19 +773,55 @@ Status ApplyFlashAttentionPagedPrefill(onnxruntime::webgpu::ComputeContext& cont
                                                     parameters.sequence_length_, num_kv_splits, 2});
     prefill_output = &partial_output;
   }
+
+  // Intel's default subgroup size spills the f32 values to scratch, and may not compile when lanes share a row.
+  constexpr uint32_t kIntelSubgroupSize = 16;
+  const bool use_intel_subgroup_size = is_intel && context.HasFeature(wgpu::FeatureName::Subgroups) &&
+                                       context.HasFeature(wgpu::FeatureName::SubgroupSizeControl) &&
+                                       adapter_info.subgroupMinSize <= kIntelSubgroupSize &&
+                                       kIntelSubgroupSize <= adapter_info.subgroupMaxSize;
+
+  // Lanes that share a Q row each hold a slice of its f32 output, which keeps it in registers. Intel has the fewest
+  // registers per lane, so more lanes share a row there. Measured on Intel GPUs, 8 lanes are fastest at every head size
+  // on Vulkan, while D3D12 is faster with fewer lanes up to head size 128.
+  const uint32_t head_size = static_cast<uint32_t>(parameters.head_size_);
+  const bool is_d3d12 = adapter_info.backendType == wgpu::BackendType::D3D12;
+  const uint32_t intel_threads_per_row = !is_d3d12 ? 8u : (head_size <= 64u ? 1u : (head_size <= 128u ? 4u : 8u));
+  uint32_t threads_per_row = is_intel ? (use_intel_subgroup_size ? intel_threads_per_row : 1u) : 2u;
+  while (threads_per_row > 1 && head_size % (4u * threads_per_row) != 0) {
+    threads_per_row /= 2u;
+  }
+  // Split-K uses 32 Q rows per workgroup to reduce register pressure.
+  const uint32_t shared_row_lanes = split_k ? 32u * threads_per_row : 128u;
+  if (FlashAttentionPagedPrefillProgram::SharedRowStorage(is_fp16, parameters.head_size_, shared_row_lanes) >
+      context.DeviceLimits().maxComputeWorkgroupStorageSize) {
+    threads_per_row = 1;
+  }
+  // A whole f32 output row only fits in registers at small head sizes.
+  const bool output_f32 = threads_per_row > 1 || head_size <= 64;
+
   FlashAttentionPagedPrefillProgram program{is_fp16,
                                             parameters.head_size_,
                                             parameters.num_heads_,
                                             parameters.is_unidirectional_,
                                             q_varlen,
-                                            split_k};
+                                            threads_per_row,
+                                            split_k,
+                                            output_f32,
+                                            /*short_v_loop=*/is_intel};
 
-  // Split-K uses narrower Q tiles to reduce per-workgroup register pressure.
-  const uint32_t prefill_tile_size = split_k ? 32u : (is_apple ? 128u : 64u);
+  // One workgroup serves prefill_tile_size contiguous Q rows of one (batch, head) pair.
+  const uint32_t unshared_lanes = split_k ? 32u : ((is_apple || is_intel) ? 128u : 64u);
+  const uint32_t workgroup_size = threads_per_row > 1 ? shared_row_lanes : unshared_lanes;
+  const uint32_t prefill_tile_size = workgroup_size / threads_per_row;
   const uint32_t num_seq_tile =
       (static_cast<uint32_t>(parameters.sequence_length_) + prefill_tile_size - 1u) / prefill_tile_size;
   const float alpha =
       parameters.scale_ == 0.0f ? 1.f / sqrt(static_cast<float>(parameters.head_size_)) : parameters.scale_;
+
+  if (use_intel_subgroup_size) {
+    program.SetSubgroupSize(kIntelSubgroupSize);
+  }
 
   constexpr int components = 4;
   program.AddInputs({{q, ProgramTensorMetadataDependency::TypeAndRank, components},
@@ -751,10 +842,10 @@ Status ApplyFlashAttentionPagedPrefill(onnxruntime::webgpu::ComputeContext& cont
       .SetDispatchGroupSize(static_cast<uint32_t>(parameters.batch_size_) *
                             static_cast<uint32_t>(parameters.num_heads_) *
                             num_seq_tile * num_kv_splits)
-      .SetWorkgroupSize(prefill_tile_size)
+      .SetWorkgroupSize(workgroup_size)
       .CacheHint(parameters.head_size_, parameters.num_heads_, parameters.is_unidirectional_,
                  parameters.kv_num_heads_, block_size, max_num_blocks_per_seq,
-                 program.max_k_step(), prefill_tile_size, is_fp16, q_varlen, split_k)
+                 program.max_k_step(), q_varlen, threads_per_row, split_k, output_f32, is_intel)
       .AddUniformVariables({{static_cast<uint32_t>(parameters.sequence_length_)},
                             {static_cast<uint32_t>(parameters.total_sequence_length_)},
                             {static_cast<uint32_t>(parameters.batch_size_)},
@@ -784,14 +875,17 @@ Status FlashAttentionPrefillProgram::GenerateShaderCode(ShaderHelper& shader) co
   if (has_attention_bias_) {
     attention_bias = &shader.AddInput("attention_bias", ShaderUsage::UseUniform);
   }
+  const ShaderVariableHelper* seqlens_k = nullptr;
   if (use_seqlen_k_) {
-    shader.AddInput("seqlens_k", ShaderUsage::None);
+    seqlens_k = &shader.AddInput("seqlens_k", ShaderUsage::None);
   }
+  const ShaderVariableHelper* seqlens_q = nullptr;
   if (use_seqlens_q_) {
-    shader.AddInput("seqlens_q", ShaderUsage::None);
+    seqlens_q = &shader.AddInput("seqlens_q", ShaderUsage::None);
   }
+  const ShaderVariableHelper* head_sink = nullptr;
   if (has_head_sink_) {
-    shader.AddInput("head_sink", ShaderUsage::UseUniform);
+    head_sink = &shader.AddInput("head_sink", ShaderUsage::UseUniform);
   }
   const auto& output = shader.AddOutput("output", ShaderUsage::UseUniform);
 
@@ -799,6 +893,7 @@ Status FlashAttentionPrefillProgram::GenerateShaderCode(ShaderHelper& shader) co
                              WGSL_TEMPLATE_PARAMETER(has_attention_bias, has_attention_bias_),
                              WGSL_TEMPLATE_PARAMETER(has_head_sink, has_head_sink_),
                              WGSL_TEMPLATE_PARAMETER(has_local_window, has_local_window_),
+                             WGSL_TEMPLATE_PARAMETER(has_softcap, has_softcap_),
                              WGSL_TEMPLATE_PARAMETER(is_unidirectional, is_unidirectional_),
                              WGSL_TEMPLATE_PARAMETER(kv_step_param, kv_step_),
                              WGSL_TEMPLATE_PARAMETER(q_BNSH, q_BNSH_),
@@ -809,10 +904,13 @@ Status FlashAttentionPrefillProgram::GenerateShaderCode(ShaderHelper& shader) co
                              WGSL_TEMPLATE_PARAMETER(use_seqlen_k, use_seqlen_k_),
                              WGSL_TEMPLATE_PARAMETER(use_seqlens_q, use_seqlens_q_),
                              WGSL_TEMPLATE_OPTIONAL_VARIABLE(attention_bias, attention_bias),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(head_sink, head_sink),
                              WGSL_TEMPLATE_VARIABLE(output, output),
                              WGSL_TEMPLATE_VARIABLE(present_key, present_key),
                              WGSL_TEMPLATE_VARIABLE(present_value, present_value),
-                             WGSL_TEMPLATE_VARIABLE(q, q));
+                             WGSL_TEMPLATE_VARIABLE(q, q),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(seqlens_k, seqlens_k),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(seqlens_q, seqlens_q));
 }
 
 bool CanApplyFlashAttentionPrefill(bool is_intel,
@@ -880,6 +978,7 @@ Status ApplyFlashAttentionPrefill(onnxruntime::webgpu::ComputeContext& context,
               "FlashAttentionPrefill requires more workgroup storage than the device supports.");
   // Values below 8 select direct shared-memory reads, including without subgroups.
   const uint32_t shuffle_chunk = std::min(kv_step, subgroup_min_size);
+  const bool has_softcap = parameters.is_gqa_ && parameters.softcap_ > 0.0f;
   const uint32_t num_seq_tile = CeilDiv(static_cast<uint32_t>(parameters.sequence_length_), workgroup_size);
   const uint32_t dispatch_size =
       parameters.batch_size_ * parameters.num_heads_ * num_seq_tile;
@@ -895,7 +994,8 @@ Status ApplyFlashAttentionPrefill(onnxruntime::webgpu::ComputeContext& context,
                                        has_local_window,
                                        use_seqlens_q,
                                        q_BNSH,
-                                       has_head_sink};
+                                       has_head_sink,
+                                       has_softcap};
   program.AddInputs({{Q, ProgramTensorMetadataDependency::TypeAndRank, 4},
                      {present_key, ProgramTensorMetadataDependency::TypeAndRank, 4},
                      {present_value, ProgramTensorMetadataDependency::TypeAndRank, 4}});
@@ -916,7 +1016,7 @@ Status ApplyFlashAttentionPrefill(onnxruntime::webgpu::ComputeContext& context,
   // An explicit subgroup size lets Tint use a constant lane clamp bound for subgroupShuffle, which keeps IGC from
   // falling back to indirect register addressing.
   constexpr uint32_t kIntelSubgroupSize = 32;
-  if ((is_intel_xe2 || is_intel_xe3) && context.HasFeature(wgpu::FeatureName::Subgroups) &&
+  if ((is_intel_xe2 || is_intel_xe3) && shuffle_chunk >= 8 &&
       context.HasFeature(wgpu::FeatureName::SubgroupSizeControl) &&
       adapter_info.subgroupMinSize <= kIntelSubgroupSize && kIntelSubgroupSize <= adapter_info.subgroupMaxSize &&
       workgroup_size % kIntelSubgroupSize == 0) {
@@ -927,7 +1027,7 @@ Status ApplyFlashAttentionPrefill(onnxruntime::webgpu::ComputeContext& context,
       .SetWorkgroupSize(workgroup_size)
       .CacheHint(has_attention_bias, parameters.head_size_, parameters.num_heads_, parameters.is_unidirectional_,
                  use_seqlen_k, workgroup_size, kv_step, shuffle_chunk,
-                 has_local_window, use_seqlens_q, q_BNSH, has_head_sink)
+                 has_local_window, use_seqlens_q, q_BNSH, has_head_sink, has_softcap)
       .AddUniformVariables({{static_cast<uint32_t>(parameters.sequence_length_)},
                             {static_cast<uint32_t>(parameters.total_sequence_length_)},
                             {static_cast<uint32_t>(present_sequence_length)},
@@ -938,7 +1038,8 @@ Status ApplyFlashAttentionPrefill(onnxruntime::webgpu::ComputeContext& context,
                             {attn_bias_dim0},
                             {attn_bias_dim1},
                             {attn_bias_dim3},
-                            {static_cast<uint32_t>(has_local_window ? local_window_size : 0)}});
+                            {static_cast<uint32_t>(has_local_window ? local_window_size : 0)},
+                            {has_softcap ? parameters.softcap_ : 0.0f}});
   return context.RunProgram(program);
 }
 
@@ -946,11 +1047,13 @@ Status FlashAttentionDecodeQKVProgram::GenerateShaderCode(ShaderHelper& shader) 
   const auto& q = shader.AddInput("q", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
   const auto& present_key = shader.AddInput("present_key", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
   const auto& present_value = shader.AddInput("present_value", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
+  const ShaderVariableHelper* seqlens_k = nullptr;
   if (use_seqlen_k_) {
-    shader.AddInput("seqlens_k", ShaderUsage::None);
+    seqlens_k = &shader.AddInput("seqlens_k", ShaderUsage::None);
   }
+  const ShaderVariableHelper* seqlens_q = nullptr;
   if (use_seqlens_q_) {
-    shader.AddInput("seqlens_q", ShaderUsage::None);
+    seqlens_q = &shader.AddInput("seqlens_q", ShaderUsage::None);
   }
   if (use_indirect_dispatch_) {
     // Global max total sequence length across batches (from GQA input #6).
@@ -958,8 +1061,9 @@ Status FlashAttentionDecodeQKVProgram::GenerateShaderCode(ShaderHelper& shader) 
     // batch 0's per-batch length cannot undersize the dispatch grid.
     shader.AddInput("total_sequence_length_input", ShaderUsage::None);
   }
+  const ShaderVariableHelper* attention_bias = nullptr;
   if (has_attention_bias_) {
-    shader.AddInput("attention_bias", ShaderUsage::UseUniform);
+    attention_bias = &shader.AddInput("attention_bias", ShaderUsage::UseUniform);
   }
   const auto& out_split_vx = shader.AddOutput("out_split_vx", ShaderUsage::UseUniform);
   const auto& metadata = shader.AddOutput("metadata", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
@@ -974,6 +1078,7 @@ Status FlashAttentionDecodeQKVProgram::GenerateShaderCode(ShaderHelper& shader) 
                              WGSL_TEMPLATE_PARAMETER(bit_width, kv_cache_quantization_bits_),
                              WGSL_TEMPLATE_PARAMETER(compressed_head_size_u32, compressed_head_size_u32_),
                              WGSL_TEMPLATE_PARAMETER(has_attention_bias, has_attention_bias_),
+                             WGSL_TEMPLATE_PARAMETER(has_softcap, has_softcap_),
                              WGSL_TEMPLATE_PARAMETER(is_unidirectional, is_unidirectional_),
                              WGSL_TEMPLATE_PARAMETER(kv_cache_quantization, kv_cache_quantization_),
                              WGSL_TEMPLATE_PARAMETER(m_tile, m_tile_),
@@ -985,11 +1090,14 @@ Status FlashAttentionDecodeQKVProgram::GenerateShaderCode(ShaderHelper& shader) 
                              WGSL_TEMPLATE_PARAMETER(use_seqlen_k, use_seqlen_k_),
                              WGSL_TEMPLATE_PARAMETER(use_seqlens_q, use_seqlens_q_),
                              WGSL_TEMPLATE_PARAMETER(v_head_size_vec, head_size_vec_),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(attention_bias, attention_bias),
                              WGSL_TEMPLATE_VARIABLE(metadata, metadata),
                              WGSL_TEMPLATE_VARIABLE(out_split_vx, out_split_vx),
                              WGSL_TEMPLATE_VARIABLE(present_key, present_key),
                              WGSL_TEMPLATE_VARIABLE(present_value, present_value),
-                             WGSL_TEMPLATE_VARIABLE(q, q));
+                             WGSL_TEMPLATE_VARIABLE(q, q),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(seqlens_k, seqlens_k),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(seqlens_q, seqlens_q));
 }
 
 Status FlashAttentionPagedDecodeQKVProgram::GenerateShaderCode(ShaderHelper& shader) const {
@@ -1057,10 +1165,11 @@ Status ComputeFlashAttentionDecodeQKV(onnxruntime::webgpu::ComputeContext& conte
 
   bool q_BNSH = parameters.qkv_format_ == Q_K_V_BNSH;
   bool is_unidirectional = parameters.is_unidirectional_;
+  const bool has_softcap = parameters.is_gqa_ && parameters.softcap_ > 0.0f;
   FlashAttentionDecodeQKVProgram program{
       "FlashAttentionDecodeQKV", has_attention_bias, tile_size, head_size_vec,
       use_indirect_dispatch, q_BNSH, is_unidirectional, m_tile, use_seqlen_k,
-      kv_cache_quantization_bits, compressed_head_size_u32, use_seqlens_q};
+      kv_cache_quantization_bits, compressed_head_size_u32, use_seqlens_q, has_softcap};
   program.AddInputs({{Q, ProgramTensorMetadataDependency::TypeAndRank, components},
                      {present_key, ProgramTensorMetadataDependency::TypeAndRank, kv_cache_components},
                      {present_value, ProgramTensorMetadataDependency::TypeAndRank, kv_cache_components}});
@@ -1103,7 +1212,7 @@ Status ComputeFlashAttentionDecodeQKV(onnxruntime::webgpu::ComputeContext& conte
   program.SetWorkgroupSize(workgroup_size)
       .CacheHint(tile_size, head_size_vec, has_attention_bias, use_indirect_dispatch, q_BNSH,
                  is_unidirectional, m_tile, use_seqlen_k, kv_cache_quantization_bits,
-                 compressed_head_size_u32, use_seqlens_q, local_window_size)
+                 compressed_head_size_u32, use_seqlens_q, local_window_size, has_softcap)
       .AddUniformVariables({{static_cast<uint32_t>(vectorized_head_size)},
                             {static_cast<uint32_t>(parameters.total_sequence_length_)},
                             {static_cast<float>(alpha)},
@@ -1116,7 +1225,8 @@ Status ComputeFlashAttentionDecodeQKV(onnxruntime::webgpu::ComputeContext& conte
                             {attn_bias_dim1},
                             {attn_bias_dim3},
                             {static_cast<uint32_t>(parameters.sequence_length_)},
-                            {static_cast<uint32_t>(std::max(local_window_size, 0))}});
+                            {static_cast<uint32_t>(std::max(local_window_size, 0))},
+                            {has_softcap ? parameters.softcap_ : 0.0f}});
 
   return context.RunProgram(program);
 }
@@ -1525,6 +1635,11 @@ bool CanApplyPagedDecodeMatrixShape(onnxruntime::webgpu::ComputeContext& context
 
 namespace {
 
+bool CanUseSubgroupShuffle(const onnxruntime::webgpu::ComputeContext& context) {
+  return context.HasFeature(wgpu::FeatureName::Subgroups) &&
+         context.AdapterInfo().subgroupMinSize >= 8u;
+}
+
 bool CanApplyDensePrefill(const Tensor* Q, const WebgpuAttentionParameters& parameters,
                           onnxruntime::webgpu::ComputeContext& context,
                           const Tensor* block_table, uint32_t kv_cache_quantization_bits) {
@@ -1533,11 +1648,16 @@ bool CanApplyDensePrefill(const Tensor* Q, const WebgpuAttentionParameters& para
   }
   const auto vendor = context.AdapterInfo().vendor;
   const bool is_apple = vendor == std::string_view{"apple"};
+  const bool is_nvidia = vendor == std::string_view{"nvidia"};
+  const bool is_fp16 = Q->GetElementType() == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16;
+  const uint32_t workgroup_size =
+      SelectDensePrefillWorkgroupSize(is_apple, is_nvidia, is_fp16, parameters.head_size_, parameters.sequence_length_);
   return DensePrefillFitsWorkgroupStorage(
-      is_apple || vendor == std::string_view{"nvidia"} || !context.HasFeature(wgpu::FeatureName::Subgroups),
-      Q->GetElementType() == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16,
+      is_apple || is_nvidia || !CanUseSubgroupShuffle(context),
+      is_fp16,
       parameters.head_size_, kv_cache_quantization_bits, vendor == std::string_view{"qualcomm"},
-      is_apple ? 128u : 64u, context.DeviceLimits().maxComputeWorkgroupStorageSize);
+      workgroup_size, context.DeviceLimits().maxComputeWorkgroupStorageSize,
+      is_nvidia);
 }
 
 bool CanApplyFusedPagedPrefill(const Tensor* Q, const WebgpuAttentionParameters& parameters,
@@ -1724,7 +1844,6 @@ Status ApplyDensePrefill(const Tensor* Q, Tensor* present_key, Tensor* present_v
                          const Tensor* seqlen_k, const Tensor* seqlens_q, const Tensor* head_sink,
                          uint32_t present_sequence_length, uint32_t kv_cache_quantization_bits,
                          int compressed_head_size_u32, int local_window_size) {
-  constexpr uint32_t tile_size = 64;
   const bool use_seqlen_k = seqlen_k != nullptr;
   const bool use_seqlens_q = seqlens_q != nullptr;
   const bool kv_cache_quantization_enabled = kv_cache_quantization_bits != 0;
@@ -1733,11 +1852,13 @@ Status ApplyDensePrefill(const Tensor* Q, Tensor* present_key, Tensor* present_v
   const bool is_apple = context.AdapterInfo().vendor == std::string_view{"apple"};
   const bool is_qualcomm = context.AdapterInfo().vendor == std::string_view{"qualcomm"};
   const bool has_subgroups = context.HasFeature(wgpu::FeatureName::Subgroups);
+  const bool can_shuffle = CanUseSubgroupShuffle(context);
   // Prefill path: FlashAttentionProgram (single kernel with subgroup shuffles)
   bool has_attention_bias = attention_bias != nullptr;
   bool is_fp16 = Q->GetElementType() == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16;
   bool q_BNSH = parameters.qkv_format_ == Q_K_V_BNSH;
   bool has_head_sink = head_sink != nullptr;
+  const bool has_softcap = parameters.is_gqa_ && parameters.softcap_ > 0.0f;
   const float alpha = parameters.scale_ == 0.0f ? 1.f / sqrt(static_cast<float>(parameters.head_size_))
                                                 : parameters.scale_;
 
@@ -1745,7 +1866,7 @@ Status ApplyDensePrefill(const Tensor* Q, Tensor* present_key, Tensor* present_v
   // Unsupported masks, cache formats and small queries retain the existing paths.
   const auto max_binding_size = context.DeviceLimits().maxStorageBufferBindingSize;
   const bool matrix_eligible = parameters.batch_size_ == 1 && parameters.sequence_length_ >= 256 &&
-                               !kv_cache_quantization_enabled && !has_attention_bias && !has_head_sink &&
+                               !kv_cache_quantization_enabled && !has_attention_bias && !has_head_sink && !has_softcap &&
                                present_sequence_length % 64u == 0 &&
                                Q->SizeInBytes() <= max_binding_size && present_key->SizeInBytes() <= max_binding_size &&
                                present_value->SizeInBytes() <= max_binding_size;
@@ -1812,14 +1933,15 @@ Status ApplyDensePrefill(const Tensor* Q, Tensor* present_key, Tensor* present_v
                                 parameters.is_unidirectional_,
                                 is_nvidia,
                                 is_apple,
-                                has_subgroups,
+                                can_shuffle,
                                 q_BNSH,
                                 use_seqlen_k,
                                 has_head_sink,
                                 has_local_window,
                                 kv_cache_quantization_bits,
                                 compressed_head_size_u32,
-                                use_seqlens_q};
+                                use_seqlens_q,
+                                has_softcap};
   program.AddInputs({{Q, ProgramTensorMetadataDependency::TypeAndRank, 4},
                      {present_key, ProgramTensorMetadataDependency::TypeAndRank,
                       kv_cache_quantization_enabled ? 1 : 4},
@@ -1839,17 +1961,17 @@ Status ApplyDensePrefill(const Tensor* Q, Tensor* present_key, Tensor* present_v
   }
   program.AddOutputs({{attn_output, ProgramTensorMetadataDependency::TypeAndRank, 4}});
 
-  // On Apple GPUs, use a larger workgroup size to reduce barrier overhead.
-  const uint32_t prefill_tile_size = is_apple ? 128 : tile_size;
+  const uint32_t prefill_tile_size =
+      SelectDensePrefillWorkgroupSize(is_apple, is_nvidia, is_fp16, parameters.head_size_, parameters.sequence_length_);
   const uint32_t num_seq_tile = (parameters.sequence_length_ + prefill_tile_size - 1) / prefill_tile_size;
 
   program.SetDispatchGroupSize(parameters.batch_size_ * parameters.num_heads_ * num_seq_tile)
       .SetWorkgroupSize(prefill_tile_size)
       .CacheHint(has_attention_bias, parameters.head_size_, parameters.num_heads_,
                  parameters.is_unidirectional_, is_qualcomm, is_nvidia, is_apple,
-                 has_subgroups, q_BNSH, use_seqlen_k, has_head_sink, has_local_window,
+                 can_shuffle, q_BNSH, use_seqlen_k, has_head_sink, has_local_window,
                  kv_cache_quantization_bits,
-                 compressed_head_size_u32, program.max_k_step(), use_seqlens_q)
+                 compressed_head_size_u32, program.max_k_step(), use_seqlens_q, has_softcap)
       .AddUniformVariables({{static_cast<uint32_t>(parameters.sequence_length_)},
                             {static_cast<uint32_t>(parameters.total_sequence_length_)},
                             {static_cast<uint32_t>(present_sequence_length)},
@@ -1860,7 +1982,8 @@ Status ApplyDensePrefill(const Tensor* Q, Tensor* present_key, Tensor* present_v
                             {attn_bias_dim0},
                             {attn_bias_dim1},
                             {attn_bias_dim3},
-                            {static_cast<uint32_t>(has_local_window ? local_window_size : 0)}});
+                            {static_cast<uint32_t>(has_local_window ? local_window_size : 0)},
+                            {has_softcap ? parameters.softcap_ : 0.0f}});
 
   return context.RunProgram(program);
 }
@@ -1894,7 +2017,7 @@ Status ApplySplitReduce(const Tensor* Q, Tensor* present_key, Tensor* present_va
                            "FlashAttention (WebGPU): paged decode with a local window needs "
                            "FlashAttentionPagedDecodeMatrix, which rejected this call.");
   }
-  constexpr uint32_t tile_size = 64;
+  constexpr uint32_t tile_size = kAttentionDecodeTile;
   const bool use_seqlen_k = seqlen_k != nullptr;
   const bool use_seqlens_q = seqlens_q != nullptr;
   const bool use_paged_kv_cache = block_table != nullptr;
@@ -1980,7 +2103,7 @@ Status ApplyFlashAttention(const Tensor* Q, const Tensor* K, const Tensor* V, co
                            const Tensor* total_seqlen, const Tensor* seqlens_q,
                            const Tensor* block_table, uint32_t block_size, uint32_t max_num_blocks_per_seq,
                            const Tensor* cumulative_seqlens_q, int local_window_size) {
-  constexpr uint32_t tile_size = 64;
+  constexpr uint32_t tile_size = kAttentionDecodeTile;
   const bool use_paged_kv_cache = block_table != nullptr;
 
   const uint32_t kv_cache_quantization_bits = context.KvCacheQuantizationBits();
@@ -2024,11 +2147,30 @@ Status ApplyFlashAttention(const Tensor* Q, const Tensor* K, const Tensor* V, co
                                      Q->DataType()->Size())
           : parameters.head_size_;
   // Create present_key and present_value tensors if they are nullptr.
-  // Skip allocation for kv_empty — present will be aliased to past below.
+  // Skip allocation for kv_empty (present aliased to past) and when K/V are already in dense
+  // BNSH layout with no past/present KV cache, rotary, quantization, or indirect dispatch.
   Tensor internal_present_key;
   Tensor internal_present_value;
   const int present_kv_heads = parameters.is_gqa_ ? parameters.kv_num_heads_ : parameters.num_heads_;
   const bool kv_empty = (parameters.kv_sequence_length_ == 0);
+  const bool do_rotary = (cos_cache != nullptr && sin_cache != nullptr);
+  const bool use_indirect_dispatch = seqlen_k != nullptr &&
+                                     total_seqlen != nullptr &&
+                                     context.IsGraphCaptureEnabled();
+  const bool alias_bnsh_kv =
+      !kv_empty && !use_paged_kv_cache && !kv_cache_quantization_enabled && !do_rotary &&
+      !use_indirect_dispatch && past_key == nullptr && past_value == nullptr &&
+      present_key == nullptr && present_value == nullptr && K != nullptr && V != nullptr &&
+      (parameters.qkv_format_ == Q_K_V_BSNH_BNSH_BNSH || parameters.qkv_format_ == Q_K_V_BNSH) &&
+      K->DataType() == Q->DataType() && V->DataType() == Q->DataType() &&
+      K->Shape().NumDimensions() == 4 && V->Shape() == K->Shape() &&
+      K->Shape()[0] == parameters.batch_size_ && K->Shape()[1] == present_kv_heads &&
+      K->Shape()[2] == parameters.total_sequence_length_ && K->Shape()[3] == present_last_dim;
+  if (alias_bnsh_kv) {
+    // FlashAttention only reads present_key/present_value when CopyKVCache is skipped.
+    present_key = const_cast<Tensor*>(K);
+    present_value = const_cast<Tensor*>(V);
+  }
   if (!kv_empty && present_key == nullptr) {
     TensorShapeVector present_kv_shape({parameters.batch_size_, present_kv_heads,
                                         parameters.total_sequence_length_, present_last_dim});
@@ -2076,16 +2218,11 @@ Status ApplyFlashAttention(const Tensor* Q, const Tensor* K, const Tensor* V, co
   // seqlen_k), so the indirect buffer computes dispatch sizes on GPU.
   // Static KV cache (past_present_share_buffer_) is guaranteed by GQA's
   // ORT_ENFORCE when graph capture is enabled.
-  const bool use_indirect_dispatch = seqlen_k != nullptr &&
-                                     total_seqlen != nullptr &&
-                                     context.IsGraphCaptureEnabled();
   if (use_indirect_dispatch) {
     const TensorShape indirect_buffer_shape{3};  // 3 uint32 values for dispatch dimensions
     indirect_buffer = context.CreateGPUTensor(DataTypeImpl::GetType<uint32_t>(), indirect_buffer_shape);
     indirect_buffer_ptr = &indirect_buffer;
   }
-
-  const bool do_rotary = (cos_cache != nullptr && sin_cache != nullptr);
 
   // kv_empty (kv_sequence_length_ == 0) occurs in KV-shared / cross-layer KV reuse layers: the
   // layer computes its own Q but borrows another layer's already-populated KV cache instead of
@@ -2163,8 +2300,8 @@ Status ApplyFlashAttention(const Tensor* Q, const Tensor* K, const Tensor* V, co
     }
   }
 
-  // K/V copy is skipped for kv_empty (see the aliasing block above for why).
-  if (!kv_empty) {
+  // K/V copy is skipped for kv_empty and when K/V are already dense BNSH inputs (aliased above).
+  if (!kv_empty && !alias_bnsh_kv) {
     if (do_rotary) {
       ORT_ENFORCE(parameters.is_packed_qkv_, "Fused SplitPackedQKVWithRotaryEmbeddingAndCopyKV requires packed QKV input.");
       ORT_ENFORCE(parameters.past_present_share_buffer_, "Fused SplitPackedQKVWithRotaryEmbeddingAndCopyKV requires static KV cache.");
@@ -2223,8 +2360,18 @@ Status ApplyFlashAttention(const Tensor* Q, const Tensor* K, const Tensor* V, co
                                                ? static_cast<uint32_t>(parameters.total_sequence_length_)
                                                : static_cast<uint32_t>(present_key->Shape()[2]);
 
+  Tensor* attention_key = kv_cache_quantization_enabled ? quantized_present_key : present_key;
+  Tensor* attention_value = kv_cache_quantization_enabled ? quantized_present_value : present_value;
+  const uint32_t gqa_decode_capacity =
+      (!use_paged_kv_cache && attention_key != nullptr) ? static_cast<uint32_t>(attention_key->Shape()[2])
+                                                        : present_sequence_length;
+  const bool use_gqa_decode = CanApplyGroupQueryAttentionDecode(
+      parameters, context, use_paged_kv_cache, gqa_decode_capacity, Q, attention_key, attention_value,
+      attention_bias, seqlen_k, seqlens_q, head_sink, total_seqlen, indirect_buffer_ptr, output,
+      local_window_size);
+
   // Q4 stores Hadamard-rotated K/V, so rotate Q into the same basis. Q8 is vanilla INT8.
-  if (use_q4_turbo_quant) {
+  if (use_q4_turbo_quant && !use_gqa_decode) {
     rotated_q = context.CreateGPUTensor(Q->DataType(), Q->Shape());
     ORT_RETURN_IF_ERROR(ApplyHadamardTransform(context, Q, &rotated_q, parameters.head_size_));
     Q = &rotated_q;
@@ -2233,16 +2380,17 @@ Status ApplyFlashAttention(const Tensor* Q, const Tensor* K, const Tensor* V, co
   // Q4 attention produces values in the Hadamard basis and needs an inverse transform.
   Tensor attn_output_temp;
   Tensor* attn_output = output;
-  if (use_q4_turbo_quant) {
+  if (use_q4_turbo_quant && !use_gqa_decode) {
     attn_output_temp = context.CreateGPUTensor(output->DataType(), output->Shape());
     attn_output = &attn_output_temp;
   }
 
-  Tensor* attention_key = kv_cache_quantization_enabled ? quantized_present_key : present_key;
-  Tensor* attention_value = kv_cache_quantization_enabled ? quantized_present_value : present_value;
-
-  if (CanApplyFusedPagedPrefill(Q, parameters, context, block_table, block_size,
-                                kv_cache_quantization_bits, attention_bias, head_sink, seqlen_k, seqlens_q)) {
+  if (use_gqa_decode) {
+    ORT_RETURN_IF_ERROR(ApplyGroupQueryAttentionDecode(
+        context, parameters, Q, attention_key, attention_value, attention_bias,
+        seqlen_k, head_sink, total_seqlen, indirect_buffer_ptr, attn_output, local_window_size));
+  } else if (CanApplyFusedPagedPrefill(Q, parameters, context, block_table, block_size,
+                                       kv_cache_quantization_bits, attention_bias, head_sink, seqlen_k, seqlens_q)) {
     ORT_RETURN_IF_ERROR(ApplyFlashAttentionPagedPrefill(context, Q, attention_key, attention_value,
                                                         block_table, attn_output, seqlen_k, seqlens_q,
                                                         parameters, block_size, max_num_blocks_per_seq,
@@ -2268,7 +2416,7 @@ Status ApplyFlashAttention(const Tensor* Q, const Tensor* K, const Tensor* V, co
   }
 
   // Apply the Q4 inverse Hadamard transform: attn_output_temp -> output.
-  if (use_q4_turbo_quant) {
+  if (use_q4_turbo_quant && !use_gqa_decode) {
     ORT_RETURN_IF_ERROR(ApplyHadamardTransform(context, attn_output, output, parameters.head_size_));
   }
 

@@ -7072,7 +7072,7 @@ MoEPacked<T>::MoEPacked(const OpKernelInfo& info) : CudaKernel(info) {
               "MoEPacked relu2 currently requires IQ2_XXS gate and down weights");
   if constexpr (std::is_same_v<T, BFloat16>) {
     ORT_ENFORCE(GetDeviceProp().major >= 8, "MoEPacked BF16 requires compute capability 8.0 or higher");
-    ORT_THROW_IF_ERROR(GetMoEPackedBf16KernelSupport(GetDeviceId(), bf16_tc_supported_));
+    ORT_THROW_IF_ERROR(GetMoEPackedBf16KernelSupport(GetDeviceId(), bf16_tc_supported_, &sm90_wgmma_supported_));
   }
 #ifdef BUILD_CUDA_EP_AS_PLUGIN
   if (info.GetKernelInfo().GetOutputCount() >= 1) {
@@ -8235,7 +8235,7 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
       size_t ws_bytes = 0;
       for (;;) {
         p.num_rows = static_cast<int>(full_chunk_cap);
-        ORT_RETURN_IF_ERROR(GetMoEPackedWorkspaceBytes(p, sizeof(T), ws_bytes));
+        ORT_RETURN_IF_ERROR(GetMoEPackedWorkspaceBytes(p, sizeof(T), MoEPackedWorkspaceMode::FullDispatch, ws_bytes));
         if (offload_policy_.device_working_bytes == 0 ||
             ws_bytes <= static_cast<size_t>(offload_policy_.device_working_bytes) || full_chunk_cap <= 1) {
           break;
@@ -8524,7 +8524,8 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
     size_t ws_bytes = 0;
     for (;;) {
       max_params.num_rows = static_cast<int>(max_chunk);
-      ORT_RETURN_IF_ERROR(GetMoEPackedWorkspaceBytes(max_params, sizeof(T), ws_bytes));
+      ORT_RETURN_IF_ERROR(
+          GetMoEPackedWorkspaceBytes(max_params, sizeof(T), MoEPackedWorkspaceMode::GroupTiles, ws_bytes));
       const size_t chunk_routes = static_cast<size_t>(max_chunk * k_);
       const size_t gpu_bank_bytes = needs_streaming ? 2 * static_cast<size_t>(wave_experts) * st.slot_bytes : 0;
       const size_t wave_meta_gpu_bytes =
@@ -9001,7 +9002,8 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
       std::array<std::unique_lock<std::mutex>, kMaxMoEPackedPeerDevices> peer_eng_lks{};
       if (use_peer_prefill) {
         size_t peer_ws_req = 0;
-        ORT_RETURN_IF_ERROR(GetMoEPackedWorkspaceBytes(chunk_params, sizeof(T), peer_ws_req));
+        ORT_RETURN_IF_ERROR(
+            GetMoEPackedWorkspaceBytes(chunk_params, sizeof(T), MoEPackedWorkspaceMode::GroupTiles, peer_ws_req));
         for (size_t p = 0; p < n_prefill_peers; ++p) {
           const int p_dev_id = owner.peer_devices[p].device_id;
           peer_engs[p] = &MoEPackedSharedPeerPrefillEngine::ForDevices(GetDeviceId(), p_dev_id);
@@ -9967,6 +9969,7 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
   max_params.routed_scaling_factor = routed_scaling_factor_;
   max_params.routing_epsilon = routing_epsilon_;
   max_params.bf16_tc_supported = bf16_tc_supported_;
+  max_params.sm90_wgmma_supported = sm90_wgmma_supported_;
   max_params.relu_squared = relu_squared;
   max_params.situ_activation = situ_activation;
   max_params.situ_beta = situ_beta_;
@@ -9986,7 +9989,7 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
   max_params.up_exp_stride_bytes = fused_gate_up ? max_params.gate_exp_stride_bytes : (inter_size * exp_up_rb);
 
   size_t ws_bytes = 0;
-  ORT_RETURN_IF_ERROR(GetMoEPackedWorkspaceBytes(max_params, sizeof(T), ws_bytes));
+  ORT_RETURN_IF_ERROR(GetMoEPackedWorkspaceBytes(max_params, sizeof(T), MoEPackedWorkspaceMode::FullDispatch, ws_bytes));
   Tensor* output = context->Output(0, in_shape);
   if (num_rows == 0) return Status::OK();
   auto workspace = GetScratchBuffer<uint8_t>(ws_bytes, GetComputeStream(context));

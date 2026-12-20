@@ -358,7 +358,8 @@ common::Status LoadPrepackedWeightsFromExternalData(const Env& env, const std::f
 common::Status RegisterExternalDataLoadCandidateFromTensorProto(
     const Env& env, const std::filesystem::path& model_path,
     const ONNX_NAMESPACE::TensorProto& tensor_proto,
-    const IExternalDataLoader& ext_data_loader);
+    const IExternalDataLoader& ext_data_loader,
+    ExternalDataFileCache* file_cache = nullptr);
 #endif
 
 // Convert the AttributeProto from a Constant node into a TensorProto that can be used as an initializer

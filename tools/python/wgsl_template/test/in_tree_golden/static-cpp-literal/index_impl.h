@@ -40,6 +40,7 @@ std::string_view pass_as_string(std::string_view sv) {
 #include "wgsl_template_gen/generated/nn/conv_transpose3d.h"  // 1d4758c416a863e99d7a7b09368c8ef8f90272fcbb271d5020b842a437aa7198
 #include "wgsl_template_gen/generated/nn/im2col_matmul.h"  // 2e8a44fd63eb32fc24572dceb1ae173db4d8d79c6926c7e3ee5551360e4e622d
 #include "wgsl_template_gen/generated/nn/subgroup_matrix_conv_8x16x16.h"  // b764e1c4821413b4edc39112d9dba8eb6cbfde8f9031110bb8feb2887c7ddb26
+#include "wgsl_template_gen/generated/nn/subgroup_matrix_conv_staged_8x16x16.h"  // 11bf36dd06b9b34b99028e6e3d4e09196e169761c8f209271064dfc684eb3a24
 #include "wgsl_template_gen/generated/tensor/oihw_to_ohwi.h"  // ea6d6ea3ad39540d34a2153b291792f6e419401941c9f1fcbc910a9d0880df54
 #include "wgsl_template_gen/generated/tensor/pad.h"  // 2c39520bb179cbd18964c7364065e3de93d7f99b6e3eacee1e662ec8c4b88c04
 

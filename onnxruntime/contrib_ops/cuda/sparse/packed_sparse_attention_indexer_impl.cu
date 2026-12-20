@@ -33,6 +33,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <type_traits>
 
 #include "contrib_ops/cpu/sparse/packed_sparse_attention_indexer_common.h"
 #include "contrib_ops/cuda/sparse/sparse_attention_indexer_device_math.cuh"
@@ -756,6 +757,204 @@ __global__ void QsaBlockScoreKernel(const TState* present_key_state, const float
     }
     __syncthreads();
   }
+}
+
+// BF16 Tensor-Core (m16n8k16) prefill block-score kernel for batch_size == 1 (16 tokens/CTA, 32 key blocks/tile).
+// Each warp owns 4 consecutive tokens x 4 heads = 16 rows (exact M=16 of m16n8k16), summing ReLU across the 4 heads
+// with just two warp shuffles (xor 4, xor 8) and writing coalesced block_scores.
+template <typename TState>
+__global__ void __launch_bounds__(128, 4)
+    QsaRaggedPrefillScoreTcKernel(const TState* __restrict__ present_key_state,
+                                  const float* __restrict__ query_rotated,
+                                  const int32_t* __restrict__ cumulative_sequence_lengths,
+                                  const int32_t* __restrict__ past_sequence_lengths,
+                                  const int64_t* __restrict__ position_ids,
+                                  const int32_t* __restrict__ present_state_lengths,
+                                  const int32_t* __restrict__ overflow_flags,
+                                  float* __restrict__ block_scores,
+                                  PackedSparseAttentionIndexerParams params) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  constexpr int kTokensPerCta = 16;
+  constexpr int kKTile = 32;
+  constexpr int kKStride = kQwenHeadSize + 8;  // 136 bf16 (272 B, conflict-free)
+  __shared__ __align__(16) __nv_bfloat16 sK[2][kKTile][kKStride];
+  __shared__ int s_block_counts[kTokensPerCta];
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;  // 0..3 (4 tokens per warp)
+  const int lane = tid & 31;  // 0..31
+  const int g = lane >> 2;    // 0..7
+  const int t = lane & 3;     // 0..3
+
+  const int key_len_after = present_state_lengths[psai::kKeyStateLength];
+  const int overflowed = overflow_flags[0];
+  const int past_len = past_sequence_lengths[0];
+  const int seq_start = cumulative_sequence_lengths[0];
+
+  for (int token_base = static_cast<int>(blockIdx.x) * kTokensPerCta; token_base < params.total_tokens;
+       token_base += static_cast<int>(gridDim.x) * kTokensPerCta) {
+    if (tid < kTokensPerCta) {
+      const int tok = token_base + tid;
+      if (tok < params.total_tokens && overflowed == 0) {
+        const int64_t abs_pos = params.has_position_ids
+                                    ? position_ids[tok]
+                                    : static_cast<int64_t>(past_len) + (tok - seq_start);
+        const int64_t causal = SaiCausalThreshold(abs_pos, kQwenCompressRatio);
+        const int64_t vis = causal < key_len_after ? causal : static_cast<int64_t>(key_len_after);
+        s_block_counts[tid] = static_cast<int>(vis < 0 ? 0 : vis);
+      } else {
+        s_block_counts[tid] = 0;
+      }
+    }
+    __syncthreads();
+
+    int max_bc = 0;
+#pragma unroll
+    for (int i = 0; i < kTokensPerCta; ++i) {
+      max_bc = max(max_bc, s_block_counts[i]);
+    }
+    if (max_bc <= 0) {
+      __syncthreads();
+      continue;
+    }
+
+    // Load warp's 16 query rows (4 tokens x 4 heads) x 128 dims into BF16 MMA A fragments qf[8][4].
+    const int tok_lo = token_base + warp * 4 + (g >> 2);
+    const int tok_hi = token_base + warp * 4 + 2 + (g >> 2);
+    const int q_head = g & 3;
+    const float* q_lo_ptr = (tok_lo < params.total_tokens)
+                                ? query_rotated + (static_cast<int64_t>(tok_lo) * kQwenNumHeads + q_head) * kQwenHeadSize
+                                : nullptr;
+    const float* q_hi_ptr = (tok_hi < params.total_tokens)
+                                ? query_rotated + (static_cast<int64_t>(tok_hi) * kQwenNumHeads + q_head) * kQwenHeadSize
+                                : nullptr;
+
+    uint32_t qf[8][4];
+#pragma unroll
+    for (int kk = 0; kk < 8; ++kk) {
+      const int d0 = kk * 16 + 2 * t;
+      const int d1 = d0 + 8;
+      if (q_lo_ptr != nullptr) {
+        const float2 v0 = *reinterpret_cast<const float2*>(q_lo_ptr + d0);
+        const float2 v1 = *reinterpret_cast<const float2*>(q_lo_ptr + d1);
+        const __nv_bfloat162 b0 = __floats2bfloat162_rn(v0.x, v0.y);
+        const __nv_bfloat162 b1 = __floats2bfloat162_rn(v1.x, v1.y);
+        qf[kk][0] = *reinterpret_cast<const uint32_t*>(&b0);
+        qf[kk][2] = *reinterpret_cast<const uint32_t*>(&b1);
+      } else {
+        qf[kk][0] = 0u;
+        qf[kk][2] = 0u;
+      }
+      if (q_hi_ptr != nullptr) {
+        const float2 v0 = *reinterpret_cast<const float2*>(q_hi_ptr + d0);
+        const float2 v1 = *reinterpret_cast<const float2*>(q_hi_ptr + d1);
+        const __nv_bfloat162 b0 = __floats2bfloat162_rn(v0.x, v0.y);
+        const __nv_bfloat162 b1 = __floats2bfloat162_rn(v1.x, v1.y);
+        qf[kk][1] = *reinterpret_cast<const uint32_t*>(&b0);
+        qf[kk][3] = *reinterpret_cast<const uint32_t*>(&b1);
+      } else {
+        qf[kk][1] = 0u;
+        qf[kk][3] = 0u;
+      }
+    }
+
+    auto load_k_tile = [&](int buf, int blk_base) {
+    // 32 key blocks x 128 dims = 1024 float4s across 128 threads -> 8 float4s per thread.
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const int vec_idx = i * 128 + tid;
+        const int kb = vec_idx >> 5;         // 0..31
+        const int d4 = (vec_idx & 31) << 2;  // 0, 4, ..., 124
+        const int blk = blk_base + kb;
+        uint2 packed = make_uint2(0u, 0u);
+        if (blk < max_bc) {
+          const float4 kv = LoadQsaVector4(present_key_state + static_cast<int64_t>(blk) * kQwenHeadSize + d4);
+          const __nv_bfloat162 h0 = __floats2bfloat162_rn(kv.x, kv.y);
+          const __nv_bfloat162 h1 = __floats2bfloat162_rn(kv.z, kv.w);
+          packed.x = *reinterpret_cast<const uint32_t*>(&h0);
+          packed.y = *reinterpret_cast<const uint32_t*>(&h1);
+        }
+        *reinterpret_cast<uint2*>(&sK[buf][kb][d4]) = packed;
+      }
+    };
+
+    const int bc_lo = s_block_counts[warp * 4 + (g >> 2)];
+    const int bc_hi = s_block_counts[warp * 4 + 2 + (g >> 2)];
+    const bool is_head0 = (g & 3) == 0;
+
+    load_k_tile(0, 0);
+    __syncthreads();
+
+    for (int blk_base = 0; blk_base < max_bc; blk_base += kKTile) {
+      const int cur = (blk_base >> 5) & 1;
+      if (blk_base + kKTile < max_bc) {
+        load_k_tile(cur ^ 1, blk_base + kKTile);
+      }
+
+      float acc[4][4] = {{0}};
+#pragma unroll
+      for (int kk = 0; kk < 8; ++kk) {
+        const int d0 = kk * 16 + 2 * t;
+        const int d1 = d0 + 8;
+#pragma unroll
+        for (int n = 0; n < 4; ++n) {
+          const int kb = n * 8 + g;
+          const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sK[cur][kb][d0]);
+          const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sK[cur][kb][d1]);
+          asm volatile(
+              "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+              "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+              : "+f"(acc[n][0]), "+f"(acc[n][1]), "+f"(acc[n][2]), "+f"(acc[n][3])
+              : "r"(qf[kk][0]), "r"(qf[kk][1]), "r"(qf[kk][2]), "r"(qf[kk][3]), "r"(b0), "r"(b1));
+        }
+      }
+
+      // Apply ReLU and reduce across the 4 query heads (lane bits 2 and 3).
+#pragma unroll
+      for (int n = 0; n < 4; ++n) {
+        const int b_col0 = blk_base + n * 8 + 2 * t;
+        const int b_col1 = b_col0 + 1;
+        float s0 = fmaxf(acc[n][0], 0.0f);
+        float s1 = fmaxf(acc[n][1], 0.0f);
+        float s2 = fmaxf(acc[n][2], 0.0f);
+        float s3 = fmaxf(acc[n][3], 0.0f);
+        s0 += __shfl_xor_sync(0xffffffffu, s0, 4);
+        s0 += __shfl_xor_sync(0xffffffffu, s0, 8);
+        s1 += __shfl_xor_sync(0xffffffffu, s1, 4);
+        s1 += __shfl_xor_sync(0xffffffffu, s1, 8);
+        s2 += __shfl_xor_sync(0xffffffffu, s2, 4);
+        s2 += __shfl_xor_sync(0xffffffffu, s2, 8);
+        s3 += __shfl_xor_sync(0xffffffffu, s3, 4);
+        s3 += __shfl_xor_sync(0xffffffffu, s3, 8);
+        if (is_head0) {
+          if (tok_lo < params.total_tokens) {
+            float* dst = block_scores + static_cast<int64_t>(tok_lo) * params.state_capacity;
+            if (b_col0 < bc_lo) {
+              const float v = s0 * params.scale;
+              dst[b_col0] = v == 0.0f ? 0.0f : v;
+            }
+            if (b_col1 < bc_lo) {
+              const float v = s1 * params.scale;
+              dst[b_col1] = v == 0.0f ? 0.0f : v;
+            }
+          }
+          if (tok_hi < params.total_tokens) {
+            float* dst = block_scores + static_cast<int64_t>(tok_hi) * params.state_capacity;
+            if (b_col0 < bc_hi) {
+              const float v = s2 * params.scale;
+              dst[b_col0] = v == 0.0f ? 0.0f : v;
+            }
+            if (b_col1 < bc_hi) {
+              const float v = s3 * params.scale;
+              dst[b_col1] = v == 0.0f ? 0.0f : v;
+            }
+          }
+        }
+      }
+      __syncthreads();
+    }
+  }
+#endif
 }
 
 // One CTA per packed query row. Eight state blocks are scored concurrently, with one warp per
@@ -2623,9 +2822,39 @@ Status LaunchQsaPackedSparseAttentionIndexer(
         merge_input, cumulative_sequence_lengths, past_sequence_lengths, position_ids, present_state_lengths,
         overflow_flags, key_stride, selected_indices, selected_counts, params);
   } else if (use_ragged_prefill) {
+    // The tensor-core scorer rounds query/key to BF16, which departs from the FP32 scoring contract of the op, so it
+    // is opt-in (ORT_PACKED_SPARSE_INDEXER_TC_SCORE=1, default off) and only used when both the query and the key
+    // state are already BF16; FP32/FP16 queries or key states always keep the exact scorer so their top-k selection
+    // is not perturbed by BF16 rounding.
+    static const bool tc_score =
+        ParseEnvironmentVariableWithDefault<bool>("ORT_PACKED_SPARSE_INDEXER_TC_SCORE", false);
     static const bool warp_heads =
         ParseEnvironmentVariableWithDefault<bool>("ORT_PACKED_SPARSE_INDEXER_WARP_HEADS", true);
-    if (warp_heads) {
+    constexpr bool bf16_compute =
+        std::is_same<T, __nv_bfloat16>::value && std::is_same<TState, __nv_bfloat16>::value;
+    if (bf16_compute && tc_score && params.batch_size == 1 && params.total_tokens >= 64) {
+      static onnxruntime::cuda::CudaPerDeviceFlag tc_sm80_image;
+      const bool tc_kernel_ready = tc_sm80_image.Get([](int /*device*/) {
+        return onnxruntime::cuda::KernelImagesAtLeast(80, QsaRaggedPrefillScoreTcKernel<TState>);
+      });
+      if (tc_kernel_ready) {
+        const int tc_blocks = static_cast<int>(std::min<int64_t>((params.total_tokens + 15) / 16, kSaiMaxGridDimX));
+        QsaRaggedPrefillScoreTcKernel<TState><<<tc_blocks, 128, 0, stream>>>(
+            present_key_state, query_rotated, cumulative_sequence_lengths, past_sequence_lengths, position_ids,
+            present_state_lengths, overflow_flags, block_scores, params);
+      } else if (warp_heads) {
+        const int token_tile_blocks =
+            static_cast<int>(std::min<int64_t>((params.total_tokens + 7) / 8, kSaiMaxGridDimX));
+        QsaRaggedPrefillScoreKernel<T, TState, true>
+            <<<token_tile_blocks, kHierarchicalTileBlocks * kWarpSize, 0, stream>>>(
+                present_key_state, query_rotated, cumulative_sequence_lengths, past_sequence_lengths, position_ids,
+                present_state_lengths, overflow_flags, block_scores, params);
+      } else {
+        QsaRaggedPrefillScoreKernel<T, TState><<<token_blocks, kHierarchicalScoreThreads, 0, stream>>>(
+            present_key_state, query_rotated, cumulative_sequence_lengths, past_sequence_lengths, position_ids,
+            present_state_lengths, overflow_flags, block_scores, params);
+      }
+    } else if (warp_heads) {
       const int token_tile_blocks =
           static_cast<int>(std::min<int64_t>((params.total_tokens + 7) / 8, kSaiMaxGridDimX));
       QsaRaggedPrefillScoreKernel<T, TState, true>
