@@ -64,6 +64,13 @@ const appendSessionConfig = (sessionOptionsHandle: number, key: string, value: s
   }
 };
 
+export const formatKvCacheQuantizationBits = (value: unknown): '0' | '4' | '8' => {
+  if (value !== 0 && value !== 4 && value !== 8) {
+    throw new Error(`kvCacheQuantizationBits must be 0, 4, or 8: ${value}`);
+  }
+  return value.toString() as '0' | '4' | '8';
+};
+
 const appendEpOption = (epOptions: Array<[number, number]>, key: string, value: string, allocs: number[]): void => {
   const keyDataOffset = allocWasmString(key, allocs);
   const valueDataOffset = allocWasmString(value, allocs);
@@ -228,10 +235,12 @@ const setExecutionProviders = async (
             // set KV cache quantization bit width
             const { kvCacheQuantizationBits } = webgpuOptions;
             if (kvCacheQuantizationBits !== undefined) {
-              if (kvCacheQuantizationBits !== 0 && kvCacheQuantizationBits !== 4 && kvCacheQuantizationBits !== 8) {
-                throw new Error(`kvCacheQuantizationBits must be 0, 4, or 8: ${kvCacheQuantizationBits}`);
-              }
-              appendEpOption(epOptions, 'kvCacheQuantizationBits', kvCacheQuantizationBits.toString(), allocs);
+              appendEpOption(
+                epOptions,
+                'kvCacheQuantizationBits',
+                formatKvCacheQuantizationBits(kvCacheQuantizationBits),
+                allocs,
+              );
             }
 
             // set buffer cache modes

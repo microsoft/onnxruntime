@@ -158,6 +158,43 @@ describe('API Tests - simple API tests', () => {
     }
   });
 
+  it('recognizes the WebGPU kvCacheQuantizationBits option', async function (this: Mocha.Context) {
+    if (!binding.listSupportedBackends().some((backend) => backend.name === 'webgpu' && backend.bundled)) {
+      this.skip();
+    }
+    const model = path.join(TEST_DATA_ROOT, 'test_types_float.onnx');
+
+    for (const bits of [0, 4, 8] as const) {
+      const session = new binding.InferenceSession();
+      try {
+        await session.loadModel(model, {
+          executionProviders: [{ name: 'webgpu', kvCacheQuantizationBits: bits }],
+        });
+        session.dispose();
+      } catch (error) {
+        // A machine without a usable adapter can fail for unrelated reasons.
+        assert.doesNotMatch(String(error), /unrecognized option|must be a number|must be 0, 4, or 8/);
+      }
+    }
+  });
+
+  it('rejects malformed WebGPU kvCacheQuantizationBits values', async function (this: Mocha.Context) {
+    if (!binding.listSupportedBackends().some((backend) => backend.name === 'webgpu' && backend.bundled)) {
+      this.skip();
+    }
+    const model = path.join(TEST_DATA_ROOT, 'test_types_float.onnx');
+
+    for (const value of ['8', true, 2, 16, -4, 4.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const session = new binding.InferenceSession();
+      await assert.rejects(async () => {
+        await session.loadModel(model, {
+          executionProviders: [{ name: 'webgpu', kvCacheQuantizationBits: value }],
+        });
+        session.dispose();
+      }, /must be a number|must be 0, 4, or 8/);
+    }
+  });
+
   MODEL_TEST_TYPES_CASES.forEach((testCase) => {
     it(`${testCase.model}`, async () => {
       const session = await InferenceSession.create(testCase.model);
