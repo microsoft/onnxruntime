@@ -56,7 +56,10 @@ Status MakeMatMulPackedVec4Source(ShaderHelper& shader,
                                   uint32_t tile_inner = 32,
                                   bool split_k = false,
                                   uint32_t split_dim_inner = 32,
-                                  bool use_f32_accumulation = false);
+                                  bool use_f32_accumulation = false,
+                                  const std::string& main_init = {},
+                                  int32_t static_dim_inner = 0,
+                                  bool swizzle_a = false);
 
 Status MakeMatMulPackedSource(ShaderHelper& shader,
                               const InlinedVector<int64_t>& elements_per_thread,

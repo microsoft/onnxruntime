@@ -335,13 +335,47 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
     ORT_RETURN_IF_ERROR(TransposeKernel(context, kernel, kernel_shape, &transposed_kernel, perm));
     conv_kernel = &transposed_kernel;
   }
-  auto dim_a_outer = static_cast<uint32_t>(is_channels_last ? output_height * output_width : output_channels);
-  auto dim_b_outer = static_cast<uint32_t>(is_channels_last ? output_channels : output_height * output_width);
-  auto dim_inner = static_cast<uint32_t>(kernel_height * kernel_width * input_channels);
   inputs[1] = conv_kernel;
   TensorShape transposed_kernel_shape = conv_kernel->Shape();
   modified_input_output_shapes[1] = transposed_kernel_shape;
-  Conv2dMMProgram conv2d_mm_program = CreateConv2dMMProgram(activation_, inputs, pads, strides, dilations, output, dim_a_outer, dim_b_outer, dim_inner, is_channels_last, modified_input_output_shapes);
+
+  const auto& adapter_info = context.AdapterInfo();
+  auto dim_a_outer = static_cast<uint32_t>(is_channels_last ? output_height * output_width : output_channels);
+  auto dim_b_outer = static_cast<uint32_t>(is_channels_last ? output_channels : output_height * output_width);
+  auto dim_inner = static_cast<uint32_t>(kernel_height * kernel_width * input_channels);
+  const auto& limits = context.DeviceLimits();
+  // The wide tile uses at most 2048 vec4s of workgroup storage.
+  const uint32_t wide_tile_storage = input->DataType() == DataTypeImpl::GetType<MLFloat16>() ? 16384u : 32768u;
+  const bool allow_nvidia_tuning = IsConv2dMMNvidiaTunedTarget(adapter_info.vendor, adapter_info.architecture) &&
+                                   limits.maxComputeWorkgroupSizeX >= 16 && limits.maxComputeWorkgroupSizeY >= 16 &&
+                                   limits.maxComputeWorkgroupSizeZ >= 1 &&
+                                   limits.maxComputeInvocationsPerWorkgroup >= 256 &&
+                                   limits.maxComputeWorkgroupStorageSize >= wide_tile_storage;
+  // Specialize up to a fixed number of distinct channels-last shapes per kernel; this bounds
+  // the program cache contribution from dynamic input sizes while keeping repeated shapes fast.
+  // NCHW does not bake shapes into the shader, so it must not consume the budget.
+  const Conv2dMMShapeCache::ShapeKey shape_key = {{
+      static_cast<uint32_t>(input_shape[is_channels_last ? 1 : 2]),
+      static_cast<uint32_t>(input_shape[is_channels_last ? 2 : 3]),
+      static_cast<uint32_t>(is_channels_last ? input_shape[3] : input_shape[1]),
+      static_cast<uint32_t>(kernel_shape[0]),
+      static_cast<uint32_t>(kernel_shape[1]),
+      static_cast<uint32_t>(kernel_shape[2]),
+      static_cast<uint32_t>(kernel_shape[3]),
+      static_cast<uint32_t>(output_shape_vector[is_channels_last ? 1 : 2]),
+      static_cast<uint32_t>(output_shape_vector[is_channels_last ? 2 : 3]),
+      static_cast<uint32_t>(is_channels_last ? output_shape_vector[3] : output_shape_vector[1]),
+      pads.size() > 0 ? pads[0] : 0,
+      pads.size() > 1 ? pads[1] : 0,
+      pads.size() > 2 ? pads[2] : 0,
+      pads.size() > 3 ? pads[3] : 0,
+      strides.size() > 0 ? strides[0] : 1,
+      strides.size() > 1 ? strides[1] : 1,
+      dilations.size() > 0 ? dilations[0] : 1,
+      dilations.size() > 1 ? dilations[1] : 1,
+  }};
+  const bool specialize = is_channels_last && conv2d_mm_shape_cache_.ShouldSpecialize(shape_key);
+  Conv2dMMProgram conv2d_mm_program = CreateConv2dMMProgram(activation_, inputs, pads, strides, dilations, output, dim_a_outer, dim_b_outer, dim_inner, is_channels_last, modified_input_output_shapes, allow_nvidia_tuning, specialize);
   return context.RunProgram(conv2d_mm_program);
 }
 

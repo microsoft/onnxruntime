@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <array>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -26,6 +27,32 @@ enum class KernelLayout {
   OIHW,  // No prepacked tensor -- the kernel is read straight from input 1.
   HWIO,  // Consumed by grouped conv, the 1x1/same_size MatMul path and Conv2dMM.
   OHWI,  // Consumed by the Im2ColMatMul path only.
+};
+
+// Keep at most two specialized Conv2dMM shaders per kernel: common dual-resolution workloads
+// (e.g. 320/512) stay specialized, while further dynamic sizes reuse the generic shader so the
+// process-wide program cache (which never evicts pipelines) cannot grow without bound.
+struct Conv2dMMShapeCache {
+  using ShapeKey = std::array<uint32_t, 18>;
+  static constexpr size_t kMaxShapes = 2;
+
+  bool ShouldSpecialize(const ShapeKey& shape) {
+    std::lock_guard<std::mutex> lock(mutex);
+    for (size_t i = 0; i < count; ++i) {
+      if (shapes[i] == shape) {
+        return true;
+      }
+    }
+    if (count < kMaxShapes) {
+      shapes[count++] = shape;
+      return true;
+    }
+    return false;
+  }
+
+  std::array<ShapeKey, kMaxShapes> shapes{};
+  size_t count = 0;
+  std::mutex mutex;
 };
 
 template <bool is_channels_last, bool is_fused>
@@ -82,6 +109,9 @@ class Conv : public WebGpuKernel {
   mutable MatMulComputeDispatcher matmul_compute_dispatcher_;
 
   bool w_is_constant_ = false;  // whether the weight input (index 1) is a constant initializer
+  // Bound the number of shape-specialized Conv2dMM shaders retained per kernel. Shapes seen
+  // before the budget is exhausted stay specialized; later shapes reuse the generic shader.
+  mutable Conv2dMMShapeCache conv2d_mm_shape_cache_;
 
  private:
   // Owns the optimized implementation, built lazily (needs a compute context) and

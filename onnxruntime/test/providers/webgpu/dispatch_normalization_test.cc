@@ -21,6 +21,7 @@
 #include "core/providers/webgpu/math/matmul.h"
 #include "core/providers/webgpu/math/matmul_packed.h"
 #include "core/providers/webgpu/math/matmul_utils.h"
+#include "core/providers/webgpu/nn/conv.h"
 #include "core/providers/webgpu/nn/conv2d_mm.h"
 #include "core/providers/webgpu/program_manager.h"
 #include "core/providers/webgpu/webgpu_provider_factory_creator.h"
@@ -53,9 +54,64 @@ TEST(WebGpuDispatchNormalizationTest, Conv2dMMRejectsSpatialSizeOverflow) {
     const TensorShape output_shape = channels_last ? TensorShape{1, max, 2, 1} : TensorShape{1, 1, max, 2};
     EXPECT_THROW(CreateConv2dMMProgram(
                      activation, {&x, &w}, {0, 0, 0, 0}, {1, 1}, {1, 1}, &output,
-                     1, 1, 1, channels_last, {x.Shape(), w.Shape(), output_shape}),
+                     1, 1, 1, channels_last, {x.Shape(), w.Shape(), output_shape}, false),
                  OnnxRuntimeException);
   }
+}
+
+TEST(WebGpuDispatchNormalizationTest, Conv2dMMNvidiaTuningPolicy) {
+  EXPECT_TRUE(IsConv2dMMNvidiaTunedTarget("nvidia", "turing"));
+  EXPECT_TRUE(IsConv2dMMNvidiaTunedTarget("nvidia", "ampere"));
+  EXPECT_TRUE(IsConv2dMMNvidiaTunedTarget("nvidia", "blackwell"));
+  EXPECT_FALSE(IsConv2dMMNvidiaTunedTarget("nvidia", "lovelace"));
+  EXPECT_FALSE(IsConv2dMMNvidiaTunedTarget("nvidia", "pascal"));
+  EXPECT_FALSE(IsConv2dMMNvidiaTunedTarget("nvidia", ""));
+  EXPECT_FALSE(IsConv2dMMNvidiaTunedTarget("intel", "gen-12lp"));
+  EXPECT_FALSE(IsConv2dMMNvidiaTunedTarget("amd", "rdna-2"));
+}
+
+TEST(WebGpuDispatchNormalizationTest, Conv2dMMSpecializationCacheStopsAtBudget) {
+  Conv2dMMShapeCache cache;
+  Conv2dMMShapeCache::ShapeKey first{};
+  first[0] = 1;
+  Conv2dMMShapeCache::ShapeKey second{};
+  second[0] = 2;
+  Conv2dMMShapeCache::ShapeKey third{};
+  third[0] = 3;
+  EXPECT_TRUE(cache.ShouldSpecialize(first));
+  EXPECT_TRUE(cache.ShouldSpecialize(first));
+  EXPECT_TRUE(cache.ShouldSpecialize(second));
+  EXPECT_FALSE(cache.ShouldSpecialize(third));
+  EXPECT_TRUE(cache.ShouldSpecialize(first));
+  EXPECT_TRUE(cache.ShouldSpecialize(second));
+  EXPECT_EQ(cache.count, Conv2dMMShapeCache::kMaxShapes);
+}
+
+TEST(WebGpuDispatchNormalizationTest, Conv2dMMSpecializationCacheHintVariesOnlyWhenSpecialized) {
+  const OrtMemoryInfo memory_info;
+  const Activation activation;
+  const TensorShape weight_shape{3, 3, 16, 64};
+  std::vector<float> weight_data(3 * 3 * 16 * 64, 0.0f);
+  Tensor weight(DataTypeImpl::GetType<float>(), weight_shape, weight_data.data(), memory_info);
+  auto cache_hint = [&](int64_t width, bool specialize, uint32_t stride = 1, uint32_t dilation = 1) {
+    const TensorShape input_shape{1, 8, width, 16};
+    const TensorShape output_shape{1, 8, width, 64};
+    std::vector<float> input_data(static_cast<size_t>(1 * 8 * width * 16), 0.0f);
+    std::vector<float> output_data(static_cast<size_t>(1 * 8 * width * 64), 0.0f);
+    Tensor input(DataTypeImpl::GetType<float>(), input_shape, input_data.data(), memory_info);
+    Tensor output(DataTypeImpl::GetType<float>(), output_shape, output_data.data(), memory_info);
+    const Conv2dMMProgram program = CreateConv2dMMProgram(
+        activation, {&input, &weight}, {1, 1, 1, 1}, {stride, 1}, {dilation, 1}, &output,
+        static_cast<uint32_t>(8 * width), 64, 144, true,
+        {input_shape, weight_shape, output_shape}, false, specialize);
+    return std::string(program.CacheHint());
+  };
+  EXPECT_EQ(cache_hint(8, false), cache_hint(16, false));
+  EXPECT_EQ(cache_hint(8, false), cache_hint(8, false, 2, 2));
+  EXPECT_NE(cache_hint(8, true), cache_hint(16, true));
+  EXPECT_NE(cache_hint(8, true), cache_hint(8, true, 2, 2));
+  EXPECT_EQ(cache_hint(8, true), cache_hint(8, true));
+  EXPECT_NE(cache_hint(8, false), cache_hint(8, true));
 }
 
 TEST(WebGpuDispatchNormalizationTest, PreservesValidGridsAndNormalizesOversizedAxes) {
@@ -136,6 +192,22 @@ void RunAndReadProgram(WebGpuExecutionProvider& ep, const ProgramBase& program,
                                                output_data.size() * sizeof(T)));
 }
 
+Status RunProgramForStatus(WebGpuExecutionProvider& ep, const ProgramBase& program) {
+  auto& context = WebGpuContextFactory::GetContext(ep.GetDeviceId());
+  ConfigOptions options;
+  Model model("dispatch_padding", false, DefaultLoggingManager().DefaultLogger());
+  auto& node = model.MainGraph().AddNode("unused", "Identity", "", {}, {});
+  auto kernel_def = KernelDefBuilder().SetName("Identity").Provider(kWebGpuExecutionProvider).SinceVersion(1).Build();
+  const std::unordered_map<int, OrtValue> initializers;
+  const OrtValueNameIdxMap values;
+  const DataTransferManager transfers;
+  const AllocatorMap allocators;
+  OpKernelInfo info(node, *kernel_def, ep, initializers, values, transfers, allocators, options);
+  DispatchTestKernel kernel(info);
+  ComputeContextBase compute_context(context, ep, kernel);
+  return compute_context.RunProgram(program);
+}
+
 template <typename T>
 wgpu::Buffer CreateStorageBuffer(WebGpuExecutionProvider& ep, std::vector<T>& data) {
   const size_t size = data.size() * sizeof(T);
@@ -192,13 +264,13 @@ TEST_F(WebGpuDispatchExecutionTest, PackedMatMulSupportsNonDefaultValidTuning) {
   const Activation activation;
   MatMulProgram program{activation, /*bias=*/false, /*is_vec4=*/true,
                         elements_per_thread, /*is_channels_last=*/true,
-                        /*split_dim_inner=*/1, /*tile_inner=*/64};
+                        /*split_dim_inner=*/1, /*tile_inner=*/32};
   program.AddInputs({{&a, ProgramTensorMetadataDependency::TypeAndRank, a_program_shape, 4},
                      {&b, ProgramTensorMetadataDependency::TypeAndRank, b_program_shape, 4}})
-      .AddUniformVariables({{M}, {N}, {K}, {uint32_t{1}}, {uint32_t{1}}, {uint32_t{1}}, {uint32_t{1}}})
+      .AddUniformVariables({{M}, {N}, {K}, {uint32_t{2}}, {uint32_t{1}}, {uint32_t{1}}, {uint32_t{1}}})
       .AddIndices(outer_dims)
-      .SetDispatchGroupSize(1, 1, 1)
-      .SetWorkgroupSize(16, 4, 1)
+      .SetDispatchGroupSize(2, 1, 1)
+      .SetWorkgroupSize(8, 4, 1)
       .AddOutput(ProgramOutput(&output, ProgramTensorMetadataDependency::Rank,
                                output_program_shape, 4));
   AppendActivationUniformsData(activation, program);
@@ -212,6 +284,62 @@ TEST_F(WebGpuDispatchExecutionTest, PackedMatMulSupportsNonDefaultValidTuning) {
       }
       EXPECT_NEAR(output_data[m * N + n], expected, 1e-5f)
           << "at output (" << m << ", " << n << ")";
+    }
+  }
+}
+
+TEST_F(WebGpuDispatchExecutionTest, MatMulPackedSplitKMatchesReference) {
+  constexpr uint32_t M = 4;
+  constexpr uint32_t N = 64;
+  constexpr uint32_t K = 128;
+  constexpr uint32_t split_k = 32;
+  constexpr uint32_t splits = 4;
+  std::vector<float> a_data(M * K);
+  std::vector<float> b_data(K * N);
+  std::vector<float> output_data(M * N, 0.0f);
+  for (size_t i = 0; i < a_data.size(); ++i) {
+    a_data[i] = static_cast<float>(static_cast<int>(i % 13) - 6) / 8.0f;
+  }
+  for (size_t i = 0; i < b_data.size(); ++i) {
+    b_data[i] = static_cast<float>(static_cast<int>(i % 11) - 5) / 16.0f;
+  }
+  auto a_buffer = CreateStorageBuffer(Ep(), a_data);
+  auto b_buffer = CreateStorageBuffer(Ep(), b_data);
+  auto output_buffer = CreateStorageBuffer(Ep(), output_data);
+  const OrtMemoryInfo memory_info(WEBGPU_BUFFER, OrtDeviceAllocator, webgpu::WebGpuDevice(0), OrtMemTypeDefault);
+  Tensor a(DataTypeImpl::GetType<float>(), TensorShape{M, K}, a_buffer.Get(), memory_info);
+  Tensor b(DataTypeImpl::GetType<float>(), TensorShape{K, N}, b_buffer.Get(), memory_info);
+  Tensor output(DataTypeImpl::GetType<float>(), TensorShape{M, N}, output_buffer.Get(), memory_info);
+
+  const TensorShape outer_dims{};
+  const TensorShape a_program_shape = CreateMatMulIntermediateShape(outer_dims, M, K, 4);
+  const TensorShape b_program_shape = CreateMatMulIntermediateShape(outer_dims, K, N, 4);
+  const TensorShape output_program_shape{1, M, N / 4};
+  InlinedVector<int64_t> elements_per_thread{4, 2, 1};
+  const Activation activation;
+  MatMulProgram program{activation, /*bias=*/false, /*is_vec4=*/true,
+                        elements_per_thread, /*is_channels_last=*/true,
+                        split_k, /*tile_inner=*/split_k, /*use_f32_accumulation=*/true};
+  ProgramOutput atomic_output(&output, ProgramTensorMetadataDependency::TypeAndRank,
+                              output_program_shape, 4);
+  atomic_output.is_atomic = true;
+  program.AddInputs({{&a, ProgramTensorMetadataDependency::TypeAndRank, a_program_shape, 4},
+                     {&b, ProgramTensorMetadataDependency::TypeAndRank, b_program_shape, 4}})
+      .AddUniformVariables({{M}, {N}, {K}, {uint32_t{2}}, {uint32_t{1}}, {splits}, {splits}})
+      .AddIndices(outer_dims)
+      .AddOutput(std::move(atomic_output))
+      .SetDispatchGroupSize(2, 1, splits)
+      .SetWorkgroupSize(8, 4, 1);
+  AppendActivationUniformsData(activation, program);
+  ASSERT_NO_FATAL_FAILURE(RunAndReadProgram(Ep(), program, output_buffer.Get(), output_data));
+
+  for (uint32_t m = 0; m < M; ++m) {
+    for (uint32_t n = 0; n < N; ++n) {
+      float expected = 0.0f;
+      for (uint32_t k = 0; k < K; ++k) {
+        expected += a_data[m * K + k] * b_data[k * N + n];
+      }
+      EXPECT_NEAR(output_data[m * N + n], expected, 1e-4f) << "at output (" << m << ", " << n << ")";
     }
   }
 }
@@ -694,6 +822,148 @@ TEST_F(WebGpuDispatchExecutionTest, CanaryDetectsExcessWorkgroups) {
   ASSERT_NO_FATAL_FAILURE(CheckLogicalDispatch(Ep(), {1, 1, 7}, 5, true));
 }
 
+class InvalidSwizzleMatMulProgram final : public Program<InvalidSwizzleMatMulProgram> {
+ public:
+  InvalidSwizzleMatMulProgram(bool transpose_a, uint32_t workgroup_x, uint32_t workgroup_y,
+                              uint32_t tile_inner, InlinedVector<int64_t> elements_per_thread)
+      : Program{"InvalidSwizzleMatMul"},
+        transpose_a_(transpose_a),
+        workgroup_x_(workgroup_x),
+        workgroup_y_(workgroup_y),
+        tile_inner_(tile_inner),
+        elements_per_thread_(std::move(elements_per_thread)) {}
+
+  Status GenerateShaderCode(ShaderHelper& shader) const override {
+    shader.AddInput("a", ShaderUsage::UseUniform | ShaderUsage::UseIndicesTypeAlias |
+                             ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
+    shader.AddInput("b", ShaderUsage::UseUniform | ShaderUsage::UseIndicesTypeAlias |
+                             ShaderUsage::UseValueTypeAlias);
+    shader.AddOutput("output", ShaderUsage::UseUniform | ShaderUsage::UseIndicesTypeAlias |
+                                   ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
+    return MakeMatMulPackedVec4Source(
+        shader, elements_per_thread_, workgroup_x_, workgroup_y_, "f32", nullptr,
+        transpose_a_, false, 1.0f, true, 4, tile_inner_, false, 0, true, {}, 0, true);
+  }
+
+  WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES(
+      {"dim_a_outer", ProgramUniformVariableDataType::Uint32},
+      {"dim_b_outer", ProgramUniformVariableDataType::Uint32},
+      {"dim_inner", ProgramUniformVariableDataType::Uint32},
+      {"logical_dispatch_x", ProgramUniformVariableDataType::Uint32},
+      {"logical_dispatch_y", ProgramUniformVariableDataType::Uint32},
+      {"logical_dispatch_z", ProgramUniformVariableDataType::Uint32},
+      {"splits_per_batch", ProgramUniformVariableDataType::Uint32});
+
+ private:
+  bool transpose_a_;
+  uint32_t workgroup_x_;
+  uint32_t workgroup_y_;
+  uint32_t tile_inner_;
+  InlinedVector<int64_t> elements_per_thread_;
+};
+
+TEST_F(WebGpuDispatchExecutionTest, MatMulPackedRejectsInvalidSwizzleConfigurations) {
+  constexpr uint32_t M = 4;
+  constexpr uint32_t N = 64;
+  constexpr uint32_t K = 64;
+  std::vector<float> a_data(M * K, 0.0f);
+  std::vector<float> b_data(K * N, 0.0f);
+  std::vector<float> output_data(M * N, 0.0f);
+  auto a_buffer = CreateStorageBuffer(Ep(), a_data);
+  auto b_buffer = CreateStorageBuffer(Ep(), b_data);
+  auto output_buffer = CreateStorageBuffer(Ep(), output_data);
+  const OrtMemoryInfo memory_info(WEBGPU_BUFFER, OrtDeviceAllocator, webgpu::WebGpuDevice(0), OrtMemTypeDefault);
+  Tensor a(DataTypeImpl::GetType<float>(), TensorShape{M, K}, a_buffer.Get(), memory_info);
+  Tensor b(DataTypeImpl::GetType<float>(), TensorShape{K, N}, b_buffer.Get(), memory_info);
+  Tensor output(DataTypeImpl::GetType<float>(), TensorShape{M, N}, output_buffer.Get(), memory_info);
+  const TensorShape outer_dims{};
+  const TensorShape a_program_shape = CreateMatMulIntermediateShape(outer_dims, M, K, 4);
+  const TensorShape b_program_shape = CreateMatMulIntermediateShape(outer_dims, K, N, 4);
+  const TensorShape output_program_shape{1, M, N / 4};
+
+  struct Case {
+    bool transpose_a;
+    uint32_t workgroup_x;
+    uint32_t workgroup_y;
+    uint32_t tile_inner;
+    InlinedVector<int64_t> elements_per_thread;
+  };
+  const std::vector<Case> cases = {
+      {true, 8, 8, 64, {4, 4, 1}},
+      {false, 4, 4, 16, {4, 2, 1}},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(::testing::Message() << "transpose_a=" << c.transpose_a << " workgroup_x=" << c.workgroup_x);
+    InvalidSwizzleMatMulProgram program{c.transpose_a, c.workgroup_x, c.workgroup_y,
+                                        c.tile_inner, c.elements_per_thread};
+    program.AddInputs({{&a, ProgramTensorMetadataDependency::TypeAndRank, a_program_shape, 4},
+                       {&b, ProgramTensorMetadataDependency::TypeAndRank, b_program_shape, 4}})
+        .AddOutput({&output, ProgramTensorMetadataDependency::TypeAndRank, output_program_shape, 4})
+        .AddUniformVariables({{M}, {N}, {K}, {uint32_t{1}}, {uint32_t{1}}, {uint32_t{1}}, {uint32_t{1}}})
+        .SetWorkgroupSize(c.workgroup_x, c.workgroup_y, 1)
+        .SetDispatchGroupSize(1, 1, 1);
+    const auto status = RunProgramForStatus(Ep(), program);
+    EXPECT_FALSE(status.IsOK());
+    EXPECT_NE(status.ErrorMessage().find("swizzle_a requires"), std::string::npos) << status.ErrorMessage();
+  }
+}
+
+TEST_F(WebGpuDispatchExecutionTest, Conv2dMMNvidiaWideTileSwizzleMatchesReference) {
+  const auto& context = WebGpuContextFactory::GetContext(Ep().GetDeviceId());
+  const auto& limits = context.DeviceLimits();
+  if (limits.maxComputeWorkgroupStorageSize < 32768 || limits.maxComputeWorkgroupSizeX < 16 ||
+      limits.maxComputeWorkgroupSizeY < 16 || limits.maxComputeInvocationsPerWorkgroup < 256) {
+    GTEST_SKIP() << "Adapter does not expose the wide-tile Conv2dMM limits.";
+  }
+  constexpr uint32_t N = 1, H = 7, W = 9, Cin = 4, Cout = 64;
+  std::vector<float> x_data(static_cast<size_t>(N * H * W * Cin));
+  std::vector<float> w_data(static_cast<size_t>(3 * 3 * Cin * Cout));
+  std::vector<float> output_data(static_cast<size_t>(N * H * W * Cout), 0.0f);
+  for (size_t i = 0; i < x_data.size(); ++i) {
+    x_data[i] = static_cast<float>(static_cast<int>(i % 17) - 8) / 8.0f;
+  }
+  for (size_t i = 0; i < w_data.size(); ++i) {
+    w_data[i] = static_cast<float>(static_cast<int>(i % 13) - 6) / 16.0f;
+  }
+  auto x_buffer = CreateStorageBuffer(Ep(), x_data);
+  auto w_buffer = CreateStorageBuffer(Ep(), w_data);
+  auto output_buffer = CreateStorageBuffer(Ep(), output_data);
+  const OrtMemoryInfo memory_info(WEBGPU_BUFFER, OrtDeviceAllocator, webgpu::WebGpuDevice(0), OrtMemTypeDefault);
+  Tensor x(DataTypeImpl::GetType<float>(), TensorShape{N, H, W, Cin}, x_buffer.Get(), memory_info);
+  Tensor w(DataTypeImpl::GetType<float>(), TensorShape{3, 3, Cin, Cout}, w_buffer.Get(), memory_info);
+  Tensor output(DataTypeImpl::GetType<float>(), TensorShape{N, H, W, Cout}, output_buffer.Get(), memory_info);
+  const Activation activation;
+  auto program = CreateConv2dMMProgram(
+      activation, {&x, &w}, {1, 1, 1, 1}, {1, 1}, {1, 1}, &output,
+      H * W, Cout, 3 * 3 * Cin, true, {x.Shape(), w.Shape(), output.Shape()},
+      /*allow_nvidia_tuning=*/true, /*specialize=*/false);
+  ASSERT_NO_FATAL_FAILURE(RunAndReadProgram(Ep(), program, output_buffer.Get(), output_data));
+
+  for (uint32_t h = 0; h < H; ++h) {
+    for (uint32_t width = 0; width < W; ++width) {
+      for (uint32_t oc = 0; oc < Cout; ++oc) {
+        double sum = 0.0;
+        for (uint32_t ky = 0; ky < 3; ++ky) {
+          const int64_t ih = static_cast<int64_t>(h) + ky - 1;
+          if (ih < 0 || ih >= static_cast<int64_t>(H)) continue;
+          for (uint32_t kx = 0; kx < 3; ++kx) {
+            const int64_t iw = static_cast<int64_t>(width) + kx - 1;
+            if (iw < 0 || iw >= static_cast<int64_t>(W)) continue;
+            for (uint32_t ic = 0; ic < Cin; ++ic) {
+              const size_t x_index = ((static_cast<size_t>(ih) * W + static_cast<size_t>(iw)) * Cin) + ic;
+              const size_t w_index = ((static_cast<size_t>(ky) * 3 + kx) * Cin + ic) * Cout + oc;
+              sum += static_cast<double>(x_data[x_index]) * w_data[w_index];
+            }
+          }
+        }
+        const size_t out_index = ((static_cast<size_t>(h) * W + width) * Cout) + oc;
+        EXPECT_NEAR(output_data[out_index], static_cast<float>(sum), 1e-4f)
+            << "at output (" << h << ", " << width << ", " << oc << ")";
+      }
+    }
+  }
+}
+
 TEST_F(WebGpuDispatchExecutionTest, Conv2dMMPreservesPaddingInBothLayouts) {
   const OrtMemoryInfo memory_info(WEBGPU_BUFFER, OrtDeviceAllocator, webgpu::WebGpuDevice(0), OrtMemTypeDefault);
   constexpr uint32_t batches = 7;
@@ -717,7 +987,7 @@ TEST_F(WebGpuDispatchExecutionTest, Conv2dMMPreservesPaddingInBothLayouts) {
     auto program = CreateConv2dMMProgram(
         activation, {&x, &w}, {0, 0, 0, 0}, {1, 1}, {1, 1}, &output,
         channels_last ? 4 : 8, channels_last ? 8 : 4, 32, channels_last,
-        {x_shape, w.Shape(), output_shape});
+        {x_shape, w.Shape(), output_shape}, false);
     program.SetDispatchGroupSize(physical[0], physical[1], physical[2]);
     ASSERT_NO_FATAL_FAILURE(RunAndReadProgram(Ep(), program, output_buffer.Get(), output_data));
     CheckResultsAndPadding(output_data, batches * 8 * 2 * 2, 32.0f);
