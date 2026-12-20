@@ -931,6 +931,7 @@ TEST_F(WebGpuDispatchExecutionTest, Conv2dSpatialTiledMatchesReference) {
       {1, 5, 7, 12, 64, 1, {1, 0, 1, 0}, false, false},
       {1, 5, 7, 4, 96, 1, {1, 1, 1, 1}, true, false},
       {2, 5, 7, 4, 256, 2, {1, 1, 1, 1}, true, false},
+      {1, 127, 129, 4, 32, 2, {1, 1, 1, 1}, true, false},
   };
   for (const auto& c : cases) {
     ASSERT_NO_FATAL_FAILURE(RunConv2dSpatialTiledCase(Ep(), c));
