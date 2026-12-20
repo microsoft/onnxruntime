@@ -161,6 +161,12 @@ const setExecutionProviders = async (
           }
           let customDevice: GPUDevice | undefined;
 
+          // set graph capture option from session options (applies whether EP is specified as 'webgpu' or { name: 'webgpu', ... })
+          const { enableGraphCapture } = sessionOptions;
+          if (typeof enableGraphCapture === 'boolean' && enableGraphCapture) {
+            appendEpOption(epOptions, 'enableGraphCapture', '1', allocs);
+          }
+
           if (typeof ep !== 'string') {
             const webgpuOptions = ep as InferenceSession.WebGpuExecutionProviderOption;
 
@@ -173,7 +179,7 @@ const setExecutionProviders = async (
               }
             }
 
-            for (const [key, value] of buildWebGpuEpOptions(webgpuOptions, sessionOptions.enableGraphCapture)) {
+            for (const [key, value] of buildWebGpuEpOptions(webgpuOptions)) {
               appendEpOption(epOptions, key, value, allocs);
             }
           }

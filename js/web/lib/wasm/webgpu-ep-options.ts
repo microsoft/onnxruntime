@@ -5,14 +5,8 @@ import type { InferenceSession } from 'onnxruntime-common';
 
 export const buildWebGpuEpOptions = (
   webgpuOptions: InferenceSession.WebGpuExecutionProviderOption,
-  enableGraphCapture?: boolean,
 ): Array<[string, string]> => {
   const options: Array<[string, string]> = [];
-
-  // set graph capture option from session options
-  if (typeof enableGraphCapture === 'boolean' && enableGraphCapture) {
-    options.push(['enableGraphCapture', '1']);
-  }
 
   // set layout option
   if (typeof webgpuOptions.preferredLayout === 'string') {
