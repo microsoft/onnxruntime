@@ -111,6 +111,10 @@ struct KvFormatPagedAttentionParams {
   float softcap = 0.0f;
   bool is_causal = true;
   bool sink_per_token = false;
+  // K/V stored Hadamard-rotated: the decode kernel rotates Q and the merge kernel inverse-rotates the output in FP32,
+  // since an FP16 row can overflow once one rotated channel carries the energy of the whole head.
+  bool rotate_query = false;
+  bool rotate_output = false;
   const float* relative_query = nullptr;  // prepared [T, H, 16]
   const float* relative_bias = nullptr;   // [16, 1024]
   int32_t key_stride = 0;

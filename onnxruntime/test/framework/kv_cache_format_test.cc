@@ -36,6 +36,8 @@ TEST(KvCacheFormatTest, PresetsRoundTripAndExactLayoutD256) {
        kDataTypeUint8, 128, kDataTypeUint8, 16, 288},
       {"k8v4", kDataTypeFloat8E4M3FN, 256, kDataTypeFloat16, 1,
        kDataTypeUint8, 128, kDataTypeUint8, 16, 402},
+      {"fp8_tensor", kDataTypeFloat8E4M3FN, 256, kDataTypeUndefined, 0,
+       kDataTypeFloat8E4M3FN, 256, kDataTypeUndefined, 0, 512},
   };
 
   for (const auto& c : cases) {
@@ -110,20 +112,50 @@ TEST(KvCacheFormatTest, ShorthandWordsMeanTheSameEverywhere) {
   }
 }
 
-TEST(KvCacheFormatTest, GlobalScaleFlagRequiresExplicitBoolean) {
+TEST(KvCacheFormatTest, GlobalScaleFlagAcceptsOnlyExplicitOff) {
   std::string err;
-  for (const auto& [value, expected] : {std::pair{"1", true}, std::pair{"true", true}, std::pair{"TRUE", true},
-                                        std::pair{"0", false}, std::pair{"false", false}}) {
+  for (const char* value : {"0", "false", "FALSE"}) {
     SCOPED_TRACE(value);
     KvFormat f;
     ASSERT_TRUE(ParseKvFormat(std::string("linear;elem=nvfp4;scale=g16;st=fp8e4m3;gs=") + value, f, err)) << err;
-    EXPECT_EQ(f.scale.global_scale, expected);
+    EXPECT_FALSE(f.scale.global_scale);
   }
-  for (const char* value : {"2", "treu", "", "yes"}) {
+  // No codec implements two-level scales, so enabling one is rejected rather than parsed into a canonical spec.
+  for (const char* value : {"1", "true", "TRUE", "2", "treu", "", "yes"}) {
     SCOPED_TRACE(value);
     KvFormat f;
     EXPECT_FALSE(ParseKvFormat(std::string("linear;elem=nvfp4;scale=g16;st=fp8e4m3;gs=") + value, f, err));
   }
+}
+
+TEST(KvCacheFormatTest, CacheDtypeAttributeMustMatchFormat) {
+  std::string err;
+  int32_t storage = -1;
+  ASSERT_TRUE(ResolveKvCacheStorageType("", "", storage, err)) << err;
+  EXPECT_EQ(storage, kDataTypeUndefined);
+  for (const auto& [dtype, format, expected] :
+       {std::tuple{"int8", "", kDataTypeInt8}, std::tuple{"BFloat16", "", kDataTypeBFloat16},
+        std::tuple{"int4", "", kDataTypeUint8}, std::tuple{"", "int8", kDataTypeInt8},
+        std::tuple{"float8e4m3fn", "linear;elem=fp8e4m3;scale=tensor;st=f32", kDataTypeFloat8E4M3FN},
+        std::tuple{"float16", "native;elem=fp16", kDataTypeFloat16}}) {
+    SCOPED_TRACE(std::string(dtype) + " / " + format);
+    ASSERT_TRUE(ResolveKvCacheStorageType(dtype, format, storage, err)) << err;
+    EXPECT_EQ(storage, expected);
+  }
+  for (const auto& [dtype, format] :
+       {std::pair{"int8", "native;elem=fp16"}, std::pair{"float16", "int8"}, std::pair{"uint8", ""},
+        std::pair{"int4", "linear;elem=nvfp4;scale=g16"}, std::pair{"", "linear;elem=bogus"}}) {
+    SCOPED_TRACE(std::string(dtype) + " / " + format);
+    EXPECT_FALSE(ResolveKvCacheStorageType(dtype, format, storage, err));
+  }
+}
+
+TEST(KvCacheFormatTest, Fp4Group16DefaultsToFp8Scales) {
+  std::string err;
+  KvFormat f;
+  ASSERT_TRUE(ParseKvFormat("linear;elem=nvfp4;scale=g16", f, err)) << err;
+  EXPECT_EQ(f.scale.type, kDataTypeFloat8E4M3FN);
+  EXPECT_EQ(ClassifyKvSideCodec(f, kDataTypeBFloat16).kind, KvSideCodecKind::kNvfp4G16Fp8);
 }
 
 TEST(KvCacheFormatTest, PresetAliases) {

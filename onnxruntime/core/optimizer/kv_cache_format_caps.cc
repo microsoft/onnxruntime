@@ -41,6 +41,10 @@ bool WebGpuKernelMatches(const KvFormatCapsQuery& q) noexcept {
   return q.activation_type == kDataTypeFloat16 && ks == kDataTypeFloat16 && vs == kDataTypeFloat16;
 }
 
+constexpr const char* kWebGpuSummary =
+    "WebGPU: native KV caches that store the activation type (PagedAttention and SparsePagedAttention: float16; "
+    "DynamicSparseAttention: float or float16). Runtime KV formats need the CUDA EP.";
+
 KvFormatCapsResult Unsupported(std::string reason, std::string summary) {
   KvFormatCapsResult r;
   r.supported = false;
@@ -281,15 +285,11 @@ KvFormatCapsResult CheckCudaDynamicSparseAttention(const KvFormatCapsQuery& q) {
 }  // namespace
 
 KvFormatCapsResult CheckKvFormatCapabilities(const KvFormatCapsQuery& query) {
-  if (!HasEp(query.target_eps, "CUDAExecutionProvider")) {
-    return Unsupported("no target execution provider implements runtime KV cache formats for '" +
-                           std::string(query.op_type) + "' (only the CUDA EP does; WebGPU and CPU support native caches only)",
-                       "CUDAExecutionProvider");
-  }
-  // Partitioning gives the node to the first registered EP that has a matching kernel, so CUDA being registered is
-  // not enough. WebGPU also implements these operators for native caches; ahead of CUDA it would take a node whose
-  // rewritten types still match its kernel and then silently ignore a format it does not implement. A rewrite that
-  // changes the cache types away from WebGPU's constraints falls through to CUDA.
+  // Partitioning gives the node to the first registered EP that has a matching kernel, so the EPs are checked in
+  // registration order. WebGPU implements these operators for native caches: it takes a node whose rewritten types
+  // match its kernel, and would then fail on (or silently ignore) a format it does not implement. A rewrite that
+  // changes the cache types away from WebGPU's constraints falls through to the next EP.
+  const bool has_cuda = HasEp(query.target_eps, "CUDAExecutionProvider");
   for (const auto& ep : query.target_eps) {
     if (ep == "CUDAExecutionProvider") break;
     if (ep != "WebGpuExecutionProvider" || !WebGpuKernelMatches(query)) continue;
@@ -297,13 +297,21 @@ KvFormatCapsResult CheckKvFormatCapabilities(const KvFormatCapsQuery& query) {
     // (e.g. FP16 caches for FP32 DynamicSparseAttention) would match its registration but fail at execution.
     const bool webgpu_cache_mismatch = query.pair.k.StorageDataType(query.activation_type) != query.activation_type ||
                                        query.pair.v.StorageDataType(query.activation_type) != query.activation_type;
-    if (webgpu_cache_mismatch || !IsNativeKvSide(query.pair.k) || !IsNativeKvSide(query.pair.v)) {
-      return Unsupported("WebGpuExecutionProvider is registered ahead of the CUDA EP and would be assigned '" +
-                             std::string(query.op_type) +
-                             "'; it implements only native KV caches. Register the CUDA EP first to use runtime KV "
-                             "formats",
-                         "CUDAExecutionProvider registered ahead of other EPs that implement the operator");
+    if (!webgpu_cache_mismatch && IsNativeKvSide(query.pair.k) && IsNativeKvSide(query.pair.v)) {
+      return Supported(KvFormatQuality::kProduction, "", kWebGpuSummary);
     }
+    return Unsupported("WebGpuExecutionProvider would be assigned '" + std::string(query.op_type) +
+                           "' and implements only native KV caches that store the activation type" +
+                           (has_cuda ? std::string(". Register the CUDA EP first to use runtime KV formats") : ""),
+                       has_cuda ? "CUDAExecutionProvider registered ahead of other EPs that implement the operator"
+                                : kWebGpuSummary);
+  }
+  if (!has_cuda) {
+    return Unsupported("no target execution provider implements this KV cache format for '" +
+                           std::string(query.op_type) +
+                           "' (runtime KV formats need the CUDA EP; WebGPU supports native caches of the activation "
+                           "type only)",
+                       "CUDAExecutionProvider");
   }
   if (query.op_type == "PagedAttention") return CheckCudaPagedAttention(query);
   if (query.op_type == "SparsePagedAttention") return CheckCudaSparsePagedAttention(query);

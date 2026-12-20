@@ -80,6 +80,8 @@ TEST(KvCacheFormatSchemaTest, LegacyConstraintRejectsAsymmetricPagedAttention) {
   EXPECT_STATUS_OK(resolver.ResolveKernelTypeStr(*node, "T_CACHE_V", args));
 }
 
+// The negative cases below fail through fail_shape_inference / ORT_ENFORCE, which abort in ORT_NO_EXCEPTIONS builds.
+#if !defined(ORT_NO_EXCEPTIONS)
 TEST(KvCacheFormatSchemaTest, PagedSideOutputRequiresScaleInput) {
   for (const bool key : {false, true}) {
     auto model = BuildPagedAttentionTestModel(kDataTypeBFloat16, 8, 2, 128);
@@ -101,6 +103,7 @@ TEST(KvCacheFormatSchemaTest, PagedSideOutputRequiresScaleInput) {
     EXPECT_NE(status.ErrorMessage().find(key ? "k_scale is required" : "v_scale is required"), std::string::npos);
   }
 }
+#endif  // !defined(ORT_NO_EXCEPTIONS)
 
 #if defined(USE_CUDA)
 
@@ -398,6 +401,13 @@ TEST(PagedAttentionKvFormatCudaTest, FivePresetsNoReExportMatchReference) {
     run_step(0, 19, prefill_out);
     run_step(19, 1, decode_out);
 
+    // The 19-token prefill runs the multi-token append and attention kernels; check it against the same reference.
+    float prefill_err = 0.0f;
+    for (size_t i = 0; i < prefill_out.size(); ++i) {
+      prefill_err = MaxAbsErr(prefill_err, prefill_out[i], ref[i]);
+    }
+    EXPECT_LE(prefill_err, c.max_abs_tol) << "Preset " << c.name << " prefill max_abs_err=" << prefill_err;
+
     float max_err = 0.0f;
     for (size_t i = 0; i < decode_out.size(); ++i) {
       const float expected = ref[static_cast<size_t>(19) * kNumHeads * kHeadDim + i];
@@ -582,6 +592,7 @@ TEST(PagedAttentionKvFormatCudaTest, AllLinearTreeParentIdsRunOnRuntimeFormatPat
   }
 }
 
+#if !defined(ORT_NO_EXCEPTIONS)
 // A static INT8 cache has no per-row scales to update, so the CUDA kernel rejects present_key_side /
 // present_value_side outputs instead of copying the calibration vectors into them.
 TEST(DynamicSparseAttentionKvFormatCudaTest, StaticInt8CacheRejectsSideOutputs) {
@@ -639,6 +650,7 @@ TEST(DynamicSparseAttentionKvFormatCudaTest, StaticInt8CacheRejectsSideOutputs) 
             std::string::npos)
       << st.ErrorMessage();
 }
+#endif  // !defined(ORT_NO_EXCEPTIONS)
 
 // Without its scale output, a dynamic side plane is updated in place, so it cannot be a constant initializer that
 // every run would share.
@@ -648,6 +660,10 @@ TEST(PagedAttentionKvFormatCudaTest, ConstantDynamicSidePlaneNeedsItsOutput) {
   }
   for (const bool keep_output : {false, true}) {
     SCOPED_TRACE(keep_output);
+#if defined(ORT_NO_EXCEPTIONS)
+    // The rejection is an ORT_ENFORCE in the kernel constructor, which aborts without exceptions.
+    if (!keep_output) continue;
+#endif
     auto model = BuildPagedAttentionTestModel(ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16, 4, 2, 128);
     Graph& g = model->MainGraph();
     ASSERT_STATUS_OK(SetKvCacheFormat(g, "int8"));
@@ -706,6 +722,7 @@ TEST(PagedAttentionKvFormatCudaTest, ConstantDynamicSidePlaneNeedsItsOutput) {
   }
 }
 
+#if !defined(ORT_NO_EXCEPTIONS)
 // An explicitly empty DSA hot-cache setting is malformed, so it must not fall back to ORT_DSA_KV_HOT_CACHE_TOKENS.
 TEST(DynamicSparseAttentionKvFormatCudaTest, EmptyHotCacheTokensSettingFails) {
   if (DefaultCudaExecutionProvider() == nullptr) {
@@ -724,6 +741,7 @@ TEST(DynamicSparseAttentionKvFormatCudaTest, EmptyHotCacheTokensSettingFails) {
   EXPECT_NE(st.ErrorMessage().find("ep.cuda.dsa_kv_hot_cache_tokens must not be empty"), std::string::npos)
       << st.ErrorMessage();
 }
+#endif  // !defined(ORT_NO_EXCEPTIONS)
 
 // A row whose largest value is the smallest normal BF16 (2^-126) gets a finite FP32 scale whose reciprocal overflows.
 // Its zero channels must still encode to zero rather than to the largest code.

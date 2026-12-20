@@ -525,6 +525,22 @@ std::string CheckKernelRequirements(const Node& node, const DerivedGeometry& geo
       return "dynamic KV formats (k8v4, nvfp4_g16, k4v4_cptc, k4v2_cptc, k2v2_cptc) support only "
              "attention_mode='selected_only' with selected_kv_source='main'";
     }
+    // The CUDA kernel takes query/key/value of its activation type T (the output type) or FP16; FP16 inputs for other
+    // activations need a dynamic format or FP16/INT8 caches.
+    const int32_t t = node.OutputDefs().empty() ? kDataTypeUndefined : GetElementType(node.OutputDefs()[0]);
+    const int32_t act = t != kDataTypeUndefined ? t : io_type;
+    const int32_t ks = pair.k.StorageDataType(io_type);
+    const bool fp16_inputs_ok =
+        is_dynamic(pair.k) || is_dynamic(pair.v) || ks == kDataTypeFloat16 || ks == kDataTypeInt8;
+    for (int idx = 0; idx < 3; ++idx) {
+      if (!HasInput(node, idx)) continue;
+      const int32_t in_type = GetElementType(node.InputDefs()[idx]);
+      if (in_type != kDataTypeUndefined && in_type != act && !(in_type == kDataTypeFloat16 && fp16_inputs_ok)) {
+        return std::string("DynamicSparseAttention ") + (idx == 0 ? "query" : idx == 1 ? "key"
+                                                                                       : "value") +
+               " must have the activation type, or FP16 with FP16, INT8 or dynamic-format caches";
+      }
+    }
   }
   return {};
 }
@@ -652,6 +668,8 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
   // Derived inputs/outputs (side planes "<cache>_side") are keyed by the value they derive from, so consumers of a
   // shared cache share one derived value.
   std::unordered_map<std::string, NodeArg*> side_args;
+  // Existing planes kept with their own (narrower) type, which a later consumer must not retype.
+  std::unordered_set<const NodeArg*> kept_planes;
   auto name_in_use = [&](const std::string& name) {
     const ONNX_NAMESPACE::TensorProto* init = nullptr;
     if (known_inputs.count(name) > 0 || known_outputs.count(name) > 0 || graph.GetInitializedTensor(name, init)) {
@@ -671,10 +689,42 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
   auto derived_arg = [&](const Node& node, int idx, bool is_output, const std::string& key, std::string name,
                          const ONNX_NAMESPACE::TypeProto& tp, bool* changed) -> NodeArg& {
     if (auto it = side_args.find(key); it != side_args.end()) {
+      if (kept_planes.count(it->second) > 0) {
+        if (node.OpType() != "PagedAttention" && arg_status.IsOK()) {
+          arg_status = ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "KvCacheLayoutTransformer: node '", node.Name(),
+                                       "' shares the rank-3 scale plane '", it->second->Name(),
+                                       "' of a PagedAttention node but needs a rank-4 plane.");
+        }
+        return *it->second;
+      }
       return ensure_arg(it->second->Name(), tp, changed);
     }
     const auto& defs = is_output ? node.OutputDefs() : node.InputDefs();
     const NodeArg* wired = idx >= 0 && static_cast<size_t>(idx) < defs.size() ? defs[idx] : nullptr;
+    // PagedAttention also takes a one-value-per-row plane as rank 3 [num_blocks, block_size, kv_heads]. Such a plane,
+    // which other nodes sharing the cache may read, is kept as is rather than replaced by a rank-4 copy.
+    const auto compatible_rank3_plane = [&tp](const NodeArg& arg) {
+      const auto* shape = arg.Shape();
+      const auto& want = tp.tensor_type().shape();
+      if (GetElementType(&arg) != tp.tensor_type().elem_type() || shape == nullptr || shape->dim_size() != 3 ||
+          want.dim_size() != 4 || !want.dim(3).has_dim_value() || want.dim(3).dim_value() != 1) {
+        return false;
+      }
+      for (int d = 0; d < 3; ++d) {
+        if (shape->dim(d).has_dim_value() && want.dim(d).has_dim_value() &&
+            shape->dim(d).dim_value() != want.dim(d).dim_value()) {
+          return false;
+        }
+      }
+      return true;
+    };
+    if (!is_output && node.OpType() == "PagedAttention" && wired != nullptr && wired->Exists() &&
+        IsNonInitializerGraphInput(graph, wired) && compatible_rank3_plane(*wired)) {
+      NodeArg* kept = graph.GetNodeArg(wired->Name());
+      kept_planes.insert(kept);
+      side_args.emplace(key, kept);
+      return *kept;
+    }
     // An input the node already reads as this cache's plane is kept whatever its name: another node sharing the cache
     // may read it too (e.g. the runtime scales of a pre-quantized per-token cache).
     const auto same_plane = [&tp](const NodeArg& arg) {
@@ -1065,8 +1115,11 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
         add_graph_input(side_in);
 
         if (side_out_idx >= 0 && HasOutput(node, out_idx)) {
+          // The output mirrors the input plane, which may be a kept rank-3 plane.
+          const ONNX_NAMESPACE::TypeProto side_out_tp =
+              side_in.TypeAsProto() != nullptr ? *side_in.TypeAsProto() : side_tp;
           NodeArg& side_out =
-              side_arg(node, side_out_idx, /*is_output=*/true, node.OutputDefs()[out_idx]->Name(), side_tp);
+              side_arg(node, side_out_idx, /*is_output=*/true, node.OutputDefs()[out_idx]->Name(), side_out_tp);
           set_output(node, side_out_idx, side_out);
           add_graph_output(side_out);
         }

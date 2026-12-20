@@ -476,6 +476,12 @@ Status PagedAttention<T, TK, TV>::ComputeInternal(OpKernelContext* context) cons
     const Tensor* k_norm_weight = context->Input<Tensor>(13);
     const Tensor* k_scale = context->Input<Tensor>(14);
     const Tensor* v_scale = context->Input<Tensor>(15);
+    // The scale type constraints also admit FP16/UINT8 side planes for runtime formats; this path reads FP32 only.
+    if ((k_scale != nullptr && !k_scale->IsDataType<float>()) || (v_scale != nullptr && !v_scale->IsDataType<float>())) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "PagedAttention: k_scale and v_scale must be FP32 unless k_cache_format / v_cache_format "
+                             "select a format with an FP16 or UINT8 scale side plane.");
+    }
     // Resident in CPU memory (see the kernel def's InputMemoryType above).
     const Tensor* attention_metadata = context->Input<Tensor>(16);
     const Tensor* rel_query = context->InputCount() > 17 ? context->Input<Tensor>(17) : nullptr;
@@ -2081,6 +2087,14 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormat(OpKernelContext* context) cons
   p.is_causal = is_causal_;
   p.sink_per_token = head_sink && head_sink->Shape().NumDimensions() == 2;
 
+  // The format-path append encodes one row per warp and the generic decode keeps 8 channels per lane.
+  if (head_size % 32 != 0 || head_size > 256) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
+                           "PagedAttention (CUDA): this KV cache format requires head_size to be a multiple of 32 "
+                           "up to 256, got ",
+                           head_size);
+  }
+
   ORT_RETURN_IF_ERROR(ResolveKvSideRuntime(
       k_format_, key_cache->GetElementType(), k_quant_type_, head_size, p.k_rt));
   ORT_RETURN_IF_ERROR(ResolveKvSideRuntime(
@@ -2428,9 +2442,14 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormat(OpKernelContext* context) cons
     p.cptc_current_value = cptc_value_buf.get();
   }
 
-  // Rotate Q if K is Hadamard- or RHT-rotated (exact because R is orthogonal); the fused prologue already did.
+  // Rotate Q if K is Hadamard- or RHT-rotated (exact because R is orthogonal). The fused prologue already did; the
+  // generic decode kernel applies a Hadamard rotation to Q in FP32 itself, so only RHT and the BF16 relative kernel
+  // need a rotated copy.
   IAllocatorUniquePtr<void> q_rot_buf;
-  if ((p.k_rt.rotate_hadamard || p.k_rt.rotate_rht) && !fused_dynamic) {
+  p.rotate_query = p.k_rt.rotate_hadamard && !optimized_relative;
+  // The relative epilogue applies the inverse Hadamard V rotation itself.
+  p.rotate_output = p.v_rt.rotate_hadamard && rel_query == nullptr;
+  if ((p.k_rt.rotate_rht || (p.k_rt.rotate_hadamard && optimized_relative)) && !fused_dynamic) {
     q_rot_buf = GetScratchBuffer<void>(rotated_element_bytes * static_cast<size_t>(token_count) * hidden_size,
                                        GetComputeStream(context));
     if (p.k_rt.rotate_rht) {
@@ -2508,15 +2527,11 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormat(OpKernelContext* context) cons
     return finish_window();
   }
 
-  // Inverse Hadamard / RHT rotation on output if V is rotated.
+  // The merge kernel already applied an inverse Hadamard V rotation (H^T = H) in FP32; undo an RHT rotation here.
   if (p.v_rt.rotate_rht) {
     ORT_RETURN_IF_ERROR(LaunchKvFormatRhtHeads(
         kIsBf16, rotated_output, output->MutableDataRaw(),
         static_cast<int64_t>(token_count) * num_heads_, head_size, /*inverse=*/true, cuda_stream));
-  } else if (p.v_rt.rotate_hadamard) {
-    ORT_RETURN_IF_ERROR(LaunchKvFormatRotateHeads(
-        kIsBf16, output->DataRaw(), output->MutableDataRaw(),
-        static_cast<int64_t>(token_count) * num_heads_, head_size, cuda_stream));
   }
   if (output_gate != nullptr) {
     ORT_RETURN_IF_ERROR(LaunchKvFormatOutputGate(

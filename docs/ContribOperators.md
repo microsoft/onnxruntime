@@ -1936,7 +1936,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>is_causal</tt> : int</dt>
 <dd>Must be 1. DynamicSparseAttention version 1 supports causal attention only.</dd>
 <dt><tt>k_cache_dtype</tt> : string</dt>
-<dd>Logical key-cache element type when packed.</dd>
+<dd>Optional logical key-cache element type (float16, bfloat16, int8, float8e4m3fn, int4, float4e2m1). When set it must name the element type of k_cache_format, or without a format the key_cache element type.</dd>
 <dt><tt>k_cache_format</tt> : string</dt>
 <dd>Canonical key-cache KvFormat specification.</dd>
 <dt><tt>kv_num_heads</tt> : int (required)</dt>
@@ -1960,7 +1960,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>smooth_softmax</tt> : int</dt>
 <dd>Add a zero-valued sink logit when no explicit head_sink is supplied.</dd>
 <dt><tt>v_cache_dtype</tt> : string</dt>
-<dd>Logical value-cache element type when packed.</dd>
+<dd>Optional logical value-cache element type (float16, bfloat16, int8, float8e4m3fn, int4, float4e2m1). When set it must name the element type of v_cache_format, or without a format the value_cache element type.</dd>
 <dt><tt>v_cache_format</tt> : string</dt>
 <dd>Canonical value-cache KvFormat specification.</dd>
 </dl>
@@ -9631,7 +9631,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>is_causal</tt> : int</dt>
 <dd>Apply causal filtering to main-cache reads.</dd>
 <dt><tt>k_cache_dtype</tt> : string</dt>
-<dd>Logical key-cache element type when packed.</dd>
+<dd>Optional logical key-cache element type (float16, bfloat16, int8, float8e4m3fn, int4, float4e2m1). When set it must name the element type of k_cache_format, or without a format the key_cache element type.</dd>
 <dt><tt>k_cache_format</tt> : string</dt>
 <dd>Canonical per-side KvFormat specification for key_cache.</dd>
 <dt><tt>k_quant_group_size</tt> : int</dt>
@@ -9657,7 +9657,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>softcap</tt> : float</dt>
 <dd>Optional tanh softcap for attention logits.</dd>
 <dt><tt>v_cache_dtype</tt> : string</dt>
-<dd>Logical value-cache element type when packed.</dd>
+<dd>Optional logical value-cache element type (float16, bfloat16, int8, float8e4m3fn, int4, float4e2m1). When set it must name the element type of v_cache_format, or without a format the value_cache element type.</dd>
 <dt><tt>v_cache_format</tt> : string</dt>
 <dd>Canonical per-side KvFormat specification for value_cache.</dd>
 <dt><tt>v_quant_group_size</tt> : int</dt>
