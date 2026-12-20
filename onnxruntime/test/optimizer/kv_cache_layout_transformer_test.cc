@@ -1044,14 +1044,16 @@ TEST(KvCacheLayoutTransformerTest, RejectsNodeInputsTheSelectedKernelCannotRun) 
   EXPECT_FALSE(modified);
 }
 
-// The CUDA DynamicSparseAttention kernel takes an FP16 query/key/value for other activation types only with FP16, INT8,
-// or dynamic-format caches, so the FP16 value input of a BF16 node rules out BF16 caches.
+// With BF16 output, the CUDA kernel accepts the FP16 value input with FP16 caches but not BF16 caches.
 TEST(KvCacheLayoutTransformerTest, DynamicSparseAttentionInputTypesMustSuitTheNewCaches) {
   for (const bool strict : {true, false}) {
     SCOPED_TRACE(strict ? "strict" : "strict=0");
     auto model = BuildDynamicSparseAttentionTestModel();
     Graph& g = model->MainGraph();
     ASSERT_STATUS_OK(SetKvCacheFormat(g, "fp16"));
+    Node* dsa = g.GetMutableProducerNode("out");
+    ASSERT_NE(dsa, nullptr);
+    dsa->AddAttribute("output_bf16", int64_t{1});
     NodeArg* value = g.GetNodeArg("v");
     auto tp = *value->TypeAsProto();
     tp.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT16);
@@ -1064,7 +1066,7 @@ TEST(KvCacheLayoutTransformerTest, DynamicSparseAttentionInputTypesMustSuitTheNe
     if (strict) {
       ASSERT_FALSE(st.IsOK());
       EXPECT_EQ(st.Code(), common::NOT_IMPLEMENTED) << st.ErrorMessage();
-      EXPECT_NE(st.ErrorMessage().find("value"), std::string::npos) << st.ErrorMessage();
+      EXPECT_NE(st.ErrorMessage().find("DynamicSparseAttention value"), std::string::npos) << st.ErrorMessage();
     } else {
       ASSERT_STATUS_OK(st);
     }
