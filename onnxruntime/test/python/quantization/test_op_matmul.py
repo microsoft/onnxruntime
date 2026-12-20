@@ -672,6 +672,56 @@ class TestOpMatMul(unittest.TestCase):
             )
             self.assertEqual(weight_dq_axis(model_2d_qdq_path, "weight"), 1)
 
+    def test_quantize_matmul_rank1_weight_keeps_per_tensor(self):
+        # Regression test for the review of issue #34512: a rank-1 MatMul weight B=[K] must keep
+        # the historical per-tensor default. The pre-fix default_axis=1 was out of bounds for
+        # rank 1 (silently falling back to per-tensor), while a per-channel default valid for
+        # rank 1 would emit K-element scales that the MatMulIntegerToFloat fusion rejects
+        # ("MatmulInteger : b zero point is not valid").
+        with tempfile.TemporaryDirectory() as directory:
+            weight_1d = np.array([0.25, -0.5, 1.0], dtype=np.float32)
+            model = helper.make_model(
+                helper.make_graph(
+                    [helper.make_node("MatMul", ["input", "weight"], ["output"])],
+                    "matmul_rank1_weight",
+                    [helper.make_tensor_value_info("input", TensorProto.FLOAT, [2, 3])],
+                    [helper.make_tensor_value_info("output", TensorProto.FLOAT, [2])],
+                    [onnx.numpy_helper.from_array(weight_1d, "weight")],
+                ),
+                opset_imports=[helper.make_opsetid("", 19)],
+                ir_version=9,
+            )
+            model_fp32_path = str(Path(directory) / "model.onnx")
+            model_qdq_path = str(Path(directory) / "model_qdq.onnx")
+            onnx.save(model, model_fp32_path)
+            quantize_static(
+                model_fp32_path,
+                model_qdq_path,
+                TestDataFeeds([{"input": np.eye(2, 3, dtype=np.float32) * 0.5}]),
+                quant_format=QuantFormat.QDQ,
+                per_channel=True,
+                activation_type=QuantType.QUInt8,
+                weight_type=QuantType.QInt8,
+                extra_options={"OpTypesToExcludeOutputQuantization": ["MatMul"]},
+            )
+
+            quantized_model = onnx.load(model_qdq_path)
+            weight_scale = next(
+                onnx.numpy_helper.to_array(init)
+                for init in quantized_model.graph.initializer
+                if "weight" in init.name and init.name.endswith("scale")
+            )
+            self.assertEqual(weight_scale.size, 1)
+
+            # Exercise the default-optimization path (MatMulIntegerToFloat fusion).
+            session = InferenceSession(model_qdq_path, providers=["CPUExecutionProvider"])
+            reference = InferenceSession(model_fp32_path, providers=["CPUExecutionProvider"])
+            feeds = [{"input": np.eye(2, 3, dtype=np.float32) * 0.5}]
+            for feed in feeds:
+                expected = reference.run(None, feed)[0]
+                actual = session.run(None, feed)[0]
+                assert_almost_equal(actual, expected, decimal=1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

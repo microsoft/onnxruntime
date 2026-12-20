@@ -232,6 +232,16 @@ class TestOpConvTranspose(unittest.TestCase):
             self.assertEqual(weight_scale.size, 4)
             self.assertTrue(np.all(bias_quantized != np.iinfo(np.int32).max))
 
+            # Verify the reconstructed weights/biases numerically: run the QDQ model against the
+            # FP32 reference (per review of #34512 - the metadata checks above cannot detect
+            # adjusted scales that reconstruct incorrect values).
+            check_model_correctness(
+                self,
+                depthwise_fp32_path,
+                depthwise_qdq_path,
+                {"input": np.full((1, 4, 2, 2), 1e-2, dtype=np.float32)},
+            )
+
             # Regular (group == 1) ConvTranspose must keep the per-channel axis 1.
             regular_model = helper.make_model(
                 helper.make_graph(
