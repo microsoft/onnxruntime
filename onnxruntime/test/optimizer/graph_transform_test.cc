@@ -4694,20 +4694,18 @@ ConvActivationBuilder SimpleActivation(const std::string& op_type,
   };
 }
 
-// Use fp16, group 1, NHWC, a non-1x1 kernel and at least 64 input / 128 output channels to select
-// Im2ColMatMulProgram. With expect_im2col false, verify that narrower convs fall back instead.
+// Use fp16, group 1, NHWC, a non-1x1 kernel and even input channels to select Im2ColMatMulProgram.
 void RunWebGpuIm2ColActivationParity(const ConvActivationBuilder& add_activation,
                                      const std::string& expected_activation,
                                      int opset_version,
-                                     int64_t input_channels = 68,
-                                     int64_t output_channels = 128,
+                                     int64_t input_channels = 4,
                                      bool expect_im2col = true) {
   if (!DefaultWebGpuExecutionProvider()) {
     GTEST_SKIP() << "WebGPU EP unavailable in this build.";
   }
 
   const std::vector<int64_t> input_shape{1, input_channels, 14, 14};
-  const std::vector<int64_t> weight_shape{output_channels, input_channels, 3, 3};
+  const std::vector<int64_t> weight_shape{8, input_channels, 3, 3};
 
   auto to_fp16 = [](const std::vector<float>& values) {
     std::vector<MLFloat16> converted;
@@ -4731,8 +4729,8 @@ void RunWebGpuIm2ColActivationParity(const ConvActivationBuilder& add_activation
     auto* input = builder.MakeInput<MLFloat16>(
         input_shape, to_fp16(ramp(static_cast<size_t>(input_channels * 14 * 14), -3.0f, 3.0f)));
     auto* weight = builder.MakeInitializer<MLFloat16>(
-        weight_shape, to_fp16(ramp(static_cast<size_t>(output_channels * input_channels * 3 * 3), -0.5f, 0.5f)));
-    auto* bias = builder.MakeInitializer<MLFloat16>({weight_shape[0]}, to_fp16(ramp(static_cast<size_t>(output_channels), -0.5f, 0.5f)));
+        weight_shape, to_fp16(ramp(static_cast<size_t>(8 * input_channels * 3 * 3), -0.5f, 0.5f)));
+    auto* bias = builder.MakeInitializer<MLFloat16>({weight_shape[0]}, to_fp16(ramp(8, -0.5f, 0.5f)));
     auto* conv_out = builder.MakeIntermediate();
     auto* output = builder.MakeOutput();
 
@@ -4795,7 +4793,7 @@ void RunWebGpuIm2ColActivationParity(const ConvActivationBuilder& add_activation
                                    session_options.profile_file_prefix = ORT_TSTR("webgpu_im2col_activation"); });
 
   if (!expect_im2col) {
-    EXPECT_FALSE(im2col_selected) << "Im2ColMatMul must not run below the channel thresholds. Conv dispatched to:"
+    EXPECT_FALSE(im2col_selected) << "Im2ColMatMul must not run with odd input channels. Conv dispatched to:"
                                   << observed_conv_programs;
     return;
   }
@@ -4908,22 +4906,13 @@ TEST_F(GraphTransformationTests, WebGpuIm2ColConvReluFusionMatchesUnfusedResults
   RunWebGpuIm2ColActivationParity(SimpleActivation("Relu"), "Relu", 17);
 }
 
-// Odd input channels give vec_size == 1, which takes the scalar path of the shader (including the
-// subgroup variant when subgroup-size control is available). 68 channels give vec_size == 4 and 66 give 2.
-TEST_F(GraphTransformationTests, WebGpuIm2ColConvOddInputChannelsMatchesUnfusedResults) {
-  RunWebGpuIm2ColActivationParity(SimpleActivation("Relu"), "Relu", 17, /*input_channels=*/65);
+// 4 input channels give vec_size == 4 and 2 give 2. Odd channels would be vec_size == 1, which Conv falls back from.
+TEST_F(GraphTransformationTests, WebGpuIm2ColConvOddInputChannelsFallsBack) {
+  RunWebGpuIm2ColActivationParity(SimpleActivation("Relu"), "Relu", 17, /*input_channels=*/3, /*expect_im2col=*/false);
 }
 
 TEST_F(GraphTransformationTests, WebGpuIm2ColConvTwoInputChannelsMatchesUnfusedResults) {
-  RunWebGpuIm2ColActivationParity(SimpleActivation("Relu"), "Relu", 17, /*input_channels=*/66);
-}
-
-// Below 64 input or 128 output channels, Conv falls back to Conv2dMM.
-TEST_F(GraphTransformationTests, WebGpuIm2ColConvNarrowChannelsFallsBack) {
-  RunWebGpuIm2ColActivationParity(SimpleActivation("Relu"), "Relu", 17, /*input_channels=*/3, /*output_channels=*/128,
-                                  /*expect_im2col=*/false);
-  RunWebGpuIm2ColActivationParity(SimpleActivation("Relu"), "Relu", 17, /*input_channels=*/64, /*output_channels=*/64,
-                                  /*expect_im2col=*/false);
+  RunWebGpuIm2ColActivationParity(SimpleActivation("Relu"), "Relu", 17, /*input_channels=*/2);
 }
 
 TEST_F(GraphTransformationTests, WebGpuIm2ColConvLeakyReluFusionMatchesUnfusedResults) {

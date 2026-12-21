@@ -366,7 +366,7 @@ TEST(HardSwishFusionTest, WebGpuConvBoundaryZerosAndReciprocals) {
   for (bool use_div : {false, true}) {
     CheckWebGpuBoundaries<float>(true, use_div, 0.0f);
     CheckWebGpuBoundaries<MLFloat16>(true, use_div, 0.0f);
-    // Eligible Intel GPUs can use Im2ColMatMul for this FP16 convolution.
+    // A 3x3 kernel takes the non-pointwise path. Cin is 1 (odd), so Im2ColMatMul is declined for this convolution.
     CheckWebGpuBoundaries<MLFloat16>(true, use_div, 0.0f, 3);
   }
 }
