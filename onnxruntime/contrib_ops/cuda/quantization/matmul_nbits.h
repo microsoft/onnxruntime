@@ -373,8 +373,6 @@ class MatMulNBits final : public CudaKernel {
     const Tensor* group_index_initializer = nullptr;
     group_index_is_initializer_ = has_g_idx_ &&
                                   info.TryGetConstantInput(kInputIndexGroupIndex, &group_index_initializer);
-    const Tensor* constant_b = nullptr;
-    b_is_constant_ = info.TryGetConstantInput(1, &constant_b);
     sm_ = this->GetDeviceProp().major * 10 + this->GetDeviceProp().minor;
 
     force_chunked_ = ParseEnvironmentVariableWithDefault<int>(kForceChunkedEnvVar, 0) != 0;
@@ -384,6 +382,8 @@ class MatMulNBits final : public CudaKernel {
     }
 
 #if USE_FPA_INTB_GEMM
+    const Tensor* constant_b = nullptr;
+    b_is_constant_ = info.TryGetConstantInput(1, &constant_b);
     weight_prepacked_ = info.GetAttrOrDefault<int64_t>("weight_prepacked", kMatMulNBitsWeightNotPrepacked);
     ORT_ENFORCE(weight_prepacked_ == kMatMulNBitsWeightNotPrepacked ||
                     weight_prepacked_ == kMatMulNBitsWeightPrepackedSm80 ||

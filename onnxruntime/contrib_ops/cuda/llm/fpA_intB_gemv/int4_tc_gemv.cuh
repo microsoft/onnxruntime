@@ -259,7 +259,7 @@ __global__ void __launch_bounds__(KWarps * 32, MinBlocks) Int4TcGemvKernel(
   }
 #endif
   for (int tile = warp; tile < ColTiles * RowTiles; tile += KWarps) {
-    float4 sum;
+    float4 sum = make_float4(0.f, 0.f, 0.f, 0.f);
     if constexpr (Splits > 1) {
 #if __CUDA_ARCH__ >= 900
       sum = partial[tile][0][lane];
