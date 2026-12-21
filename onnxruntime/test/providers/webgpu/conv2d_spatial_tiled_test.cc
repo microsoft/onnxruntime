@@ -12,6 +12,7 @@
 #include "gtest/gtest.h"
 
 #include "core/providers/webgpu/nn/fuse_utils.h"
+#include "core/providers/webgpu/webgpu_context.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
 #include "default_providers.h"
 #include "test/providers/provider_test_utils.h"
@@ -86,6 +87,14 @@ void RunConv2dSpatialTiledEndToEndTest(bool use_auto_pad, const std::string& aut
   if (!webgpu_ep) {
     GTEST_SKIP() << "WebGPU execution provider is not available.";
   }
+#if !defined(ORT_USE_EP_API_ADAPTERS)
+  if constexpr (std::is_same_v<T, MLFloat16>) {
+    const auto& context = webgpu::WebGpuContextFactory::GetContext(webgpu_ep->GetDeviceId());
+    if (!context.DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
+      GTEST_SKIP() << "WebGPU adapter does not support shader-f16.";
+    }
+  }
+#endif
   constexpr int64_t batch = 1;
   constexpr int64_t in_h = 9;
   constexpr int64_t in_w = 11;
