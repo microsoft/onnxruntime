@@ -1702,6 +1702,189 @@ TEST_F(GraphTransformationTests, SkipLayerNormFusion_3DGamma_NoFusion) {
                                         TransformerLevel::Level2, 1, nullptr, post_graph_checker));
 }
 
+// Layer-0 subgraph of the unoptimized graph that Chromium's WebNN ORT backend passes to the WebGPU EP for Phi-4-mini
+// (hidden size reduced from 3072). WebNN decomposes each RMSNorm into Pow/ReduceMean/Add/Sqrt/Div/Mul, with the fp16
+// Pow exponent and epsilon initializers shared by all norms.
+TEST_F(GraphTransformationTests, SimplifiedLayerNormFusionWebNNDecomposedRmsNorm) {
+  std::string embedding_name;
+  std::string residual_name;
+  auto build_test_case = [&](ModelTestBuilder& builder) {
+    constexpr int64_t hidden_size = 8;
+    auto* embedding = builder.MakeInput<MLFloat16>({{1, 4, hidden_size}});
+    auto* attn_out = builder.MakeInput<MLFloat16>({{1, 4, hidden_size}});
+    auto* pow_exponent = builder.MakeScalarInitializer<MLFloat16>(MLFloat16(2.0f));
+    auto* epsilon = builder.MakeScalarInitializer<MLFloat16>(MLFloat16(1e-5f));
+
+    auto add_decomposed_rms_norm = [&](NodeArg* input) {
+      auto* axes = builder.Make1DInitializer<int64_t>({2});
+      auto* scale = builder.MakeInitializer<MLFloat16>({hidden_size}, std::vector<MLFloat16>(hidden_size, MLFloat16(1.0f)));
+      auto* pow_out = builder.MakeIntermediate();
+      auto* reduce_mean_out = builder.MakeIntermediate();
+      auto* add_out = builder.MakeIntermediate();
+      auto* sqrt_out = builder.MakeIntermediate();
+      auto* div_out = builder.MakeIntermediate();
+      auto* output = builder.MakeOutput();
+
+      builder.AddNode("Pow", {input, pow_exponent}, {pow_out});
+      auto& reduce_mean = builder.AddNode("ReduceMean", {pow_out, axes}, {reduce_mean_out});
+      reduce_mean.AddAttribute("keepdims", static_cast<int64_t>(1));
+      reduce_mean.AddAttribute("noop_with_empty_axes", static_cast<int64_t>(1));
+      builder.AddNode("Add", {reduce_mean_out, epsilon}, {add_out});
+      builder.AddNode("Sqrt", {add_out}, {sqrt_out});
+      builder.AddNode("Div", {input, sqrt_out}, {div_out});
+      builder.AddNode("Mul", {scale, div_out}, {output});
+    };
+
+    // input_layernorm
+    add_decomposed_rms_norm(embedding);
+    // post_attention_layernorm
+    auto* residual = builder.MakeOutput();
+    builder.AddNode("Add", {embedding, attn_out}, {residual});
+    add_decomposed_rms_norm(residual);
+
+    embedding_name = embedding->Name();
+    residual_name = residual->Name();
+  };
+
+  auto pre_graph_checker = [](Graph& graph) {
+    for (Node& node : graph.Nodes()) {
+      node.SetExecutionProviderType(kWebGpuExecutionProvider);
+    }
+    return Status::OK();
+  };
+
+  auto post_graph_checker = [&](Graph& graph) {
+    auto op_to_count = CountOpsInGraph(graph);
+    TEST_RETURN_IF_NOT(op_to_count["SimplifiedLayerNormalization"] == 2);
+    TEST_RETURN_IF_NOT(op_to_count["Add"] == 1);
+    TEST_RETURN_IF_NOT(op_to_count["Pow"] == 0);
+    TEST_RETURN_IF_NOT(op_to_count["ReduceMean"] == 0);
+    TEST_RETURN_IF_NOT(op_to_count["Sqrt"] == 0);
+    TEST_RETURN_IF_NOT(op_to_count["Div"] == 0);
+    TEST_RETURN_IF_NOT(op_to_count["Mul"] == 0);
+
+    for (const Node& node : graph.Nodes()) {
+      if (node.OpType() == "SimplifiedLayerNormalization") {
+        TEST_RETURN_IF_NOT(node.GetExecutionProviderType() == kWebGpuExecutionProvider);
+        TEST_RETURN_IF_NOT(node.GetAttributes().at("epsilon").f() == static_cast<float>(MLFloat16(1e-5f)));
+        const std::string& input_name = node.InputDefs()[0]->Name();
+        TEST_RETURN_IF_NOT(input_name == embedding_name || input_name == residual_name);
+      }
+    }
+    return Status::OK();
+  };
+
+  ASSERT_STATUS_OK(TestGraphTransformer(
+      build_test_case, 21, *logger_,
+      std::make_unique<SimplifiedLayerNormFusion>(InlinedHashSet<std::string_view>{kWebGpuExecutionProvider}),
+      TransformerLevel::Level2, 1, pre_graph_checker, post_graph_checker));
+}
+
+TEST_F(GraphTransformationTests, SkipSimplifiedLayerNormFusionTest) {
+  // In pre-norm models the residual sum is also consumed by the next residual Add, except before the final norm.
+  for (const bool has_residual_consumer : {false, true}) {
+    std::string residual_name;
+    auto build_test_case = [&](ModelTestBuilder& builder) {
+      constexpr int64_t hidden_size = 8;
+      auto* input = builder.MakeInput<MLFloat16>({{1, 4, hidden_size}});
+      auto* skip = builder.MakeInput<MLFloat16>({{1, 4, hidden_size}});
+      auto* gamma = builder.MakeInitializer<MLFloat16>({hidden_size}, std::vector<MLFloat16>(hidden_size, MLFloat16(1.0f)));
+      auto* residual = builder.MakeIntermediate();
+      auto* output = builder.MakeOutput();
+
+      builder.AddNode("Add", {input, skip}, {residual});
+      auto& simplified_layer_norm = builder.AddNode("SimplifiedLayerNormalization", {residual, gamma}, {output});
+      simplified_layer_norm.AddAttribute("axis", static_cast<int64_t>(-1));
+      simplified_layer_norm.AddAttribute("epsilon", 1e-5f);
+      if (has_residual_consumer) {
+        auto* mlp_out = builder.MakeInput<MLFloat16>({{1, 4, hidden_size}});
+        auto* next_residual = builder.MakeOutput();
+        builder.AddNode("Add", {residual, mlp_out}, {next_residual});
+      }
+      residual_name = residual->Name();
+    };
+
+    auto post_graph_checker = [&](Graph& graph) {
+      auto op_to_count = CountOpsInGraph(graph);
+      TEST_RETURN_IF_NOT(op_to_count["com.microsoft.SkipSimplifiedLayerNormalization"] == 1);
+      TEST_RETURN_IF_NOT(op_to_count["SimplifiedLayerNormalization"] == 0);
+      TEST_RETURN_IF_NOT(op_to_count["Add"] == (has_residual_consumer ? 1 : 0));
+
+      for (const Node& node : graph.Nodes()) {
+        if (node.OpType() == "SkipSimplifiedLayerNormalization") {
+          TEST_RETURN_IF_NOT(node.InputDefs().size() == 3);
+          TEST_RETURN_IF_NOT(node.GetAttributes().at("epsilon").f() == 1e-5f);
+          if (has_residual_consumer) {
+            // The residual sum is produced by output 3 (input_skip_bias_sum).
+            TEST_RETURN_IF_NOT(node.OutputDefs().size() == 4);
+            TEST_RETURN_IF_NOT(node.OutputDefs()[3]->Name() == residual_name);
+            TEST_RETURN_IF_NOT(node.GetOutputEdgesCount() == 1);
+            TEST_RETURN_IF_NOT(node.OutputEdgesBegin()->GetSrcArgIndex() == 3);
+          } else {
+            TEST_RETURN_IF_NOT(node.OutputDefs().size() == 1);
+          }
+        }
+      }
+      return Status::OK();
+    };
+
+    ASSERT_STATUS_OK(TestGraphTransformer(build_test_case, 21, *logger_, std::make_unique<SkipLayerNormFusion>(),
+                                          TransformerLevel::Level2, 1, nullptr, post_graph_checker));
+  }
+}
+
+// An Add feeding two SimplifiedLayerNormalization nodes is fused with only one of them.
+TEST_F(GraphTransformationTests, SkipSimplifiedLayerNormFusionSharedAdd) {
+  auto build_test_case = [](ModelTestBuilder& builder) {
+    constexpr int64_t hidden_size = 8;
+    auto* input = builder.MakeInput<MLFloat16>({{1, 4, hidden_size}});
+    auto* skip = builder.MakeInput<MLFloat16>({{1, 4, hidden_size}});
+    auto* add_out = builder.MakeIntermediate();
+    builder.AddNode("Add", {input, skip}, {add_out});
+    for (int i = 0; i < 2; ++i) {
+      auto* gamma = builder.MakeInitializer<MLFloat16>({hidden_size}, std::vector<MLFloat16>(hidden_size, MLFloat16(1.0f)));
+      builder.AddNode("SimplifiedLayerNormalization", {add_out, gamma}, {builder.MakeOutput()})
+          .AddAttribute("axis", static_cast<int64_t>(-1));
+    }
+  };
+
+  auto post_graph_checker = [](Graph& graph) {
+    auto op_to_count = CountOpsInGraph(graph);
+    TEST_RETURN_IF_NOT(op_to_count["com.microsoft.SkipSimplifiedLayerNormalization"] == 1);
+    TEST_RETURN_IF_NOT(op_to_count["SimplifiedLayerNormalization"] == 1);
+    TEST_RETURN_IF_NOT(op_to_count["Add"] == 0);
+    return Status::OK();
+  };
+
+  ASSERT_STATUS_OK(TestGraphTransformer(build_test_case, 21, *logger_, std::make_unique<SkipLayerNormFusion>(),
+                                        TransformerLevel::Level2, 1, nullptr, post_graph_checker));
+}
+
+// SkipSimplifiedLayerNormalization requires the same type for input and output.
+TEST_F(GraphTransformationTests, SkipSimplifiedLayerNormFusionMixedTypesNoFusion) {
+  auto build_test_case = [](ModelTestBuilder& builder) {
+    constexpr int64_t hidden_size = 8;
+    auto* input = builder.MakeInput<MLFloat16>({{1, 4, hidden_size}});
+    auto* skip = builder.MakeInput<MLFloat16>({{1, 4, hidden_size}});
+    auto* gamma = builder.MakeInitializer<float>({hidden_size}, std::vector<float>(hidden_size, 1.0f));
+    auto* add_out = builder.MakeIntermediate();
+    builder.AddNode("Add", {input, skip}, {add_out});
+    builder.AddNode("SimplifiedLayerNormalization", {add_out, gamma}, {builder.MakeOutput()})
+        .AddAttribute("axis", static_cast<int64_t>(-1));
+  };
+
+  auto post_graph_checker = [](Graph& graph) {
+    auto op_to_count = CountOpsInGraph(graph);
+    TEST_RETURN_IF_NOT(op_to_count["com.microsoft.SkipSimplifiedLayerNormalization"] == 0);
+    TEST_RETURN_IF_NOT(op_to_count["SimplifiedLayerNormalization"] == 1);
+    TEST_RETURN_IF_NOT(op_to_count["Add"] == 1);
+    return Status::OK();
+  };
+
+  ASSERT_STATUS_OK(TestGraphTransformer(build_test_case, 21, *logger_, std::make_unique<SkipLayerNormFusion>(),
+                                        TransformerLevel::Level2, 1, nullptr, post_graph_checker));
+}
+
 TEST_F(GraphTransformationTests, GroupQueryAttentionFusionTest) {
   TestGQAFusion(
       MODEL_FOLDER "fusion/gqa_fusion_quantized_simple.onnx", 1, 0, logger_.get(),

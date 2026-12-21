@@ -10,7 +10,8 @@ namespace onnxruntime {
 /**
 @Class SkipLayerNormFusion
 
-Rewrite graph fusing Add + Layer Normalization subgraph to a single SkipLayerNormalization node.
+Rewrite graph fusing Add + [Simplified] Layer Normalization subgraph to a single Skip[Simplified]LayerNormalization
+node.
 
 */
 class SkipLayerNormFusion : public GraphTransformer {
