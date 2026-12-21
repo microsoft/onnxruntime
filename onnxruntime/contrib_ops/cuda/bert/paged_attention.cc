@@ -514,7 +514,8 @@ Status PagedAttention<T, TK, TV>::ComputeInternal(OpKernelContext* context) cons
       }
       if (output_gate_packed_) {
         return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
-                               "PagedAttention: 'output_gate_packed' requires a packed QKV 'query' (no 'key' / 'value').");
+                               "PagedAttention: 'output_gate_packed' requires a packed QKV 'query' "
+                               "(no 'key' / 'value').");
       }
       if (tree_parent_ids != nullptr) {
         return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
@@ -921,11 +922,12 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
     if (tree_parent_ids != nullptr) {
       ORT_RETURN_IF_NOT(tree_parent_ids->Shape() == TensorShape({parameters.token_count}),
                         "PagedAttention: tree_parent_ids must have shape [num_tokens]");
-      // The host attention_metadata query bound decides from shapes alone, so a step and a CUDA graph captured for its
-      // shape take the same kernels (and scratch) whatever the parent values are. One token per sequence has no tree
-      // structure (a root attends exactly as a linear decode token). A verify-sized step keeps the tree-capable backends,
-      // which serve linear (-2) rows too; the device flags malformed rows (LaunchClassifyTreeRows). Larger steps, e.g.
-      // a prefill through a tree-capable graph, are validated on the host and run linear without tree rows.
+      // The host attention_metadata query bound decides from shapes alone, so a step and a CUDA graph captured for
+      // its shape take the same kernels (and scratch) whatever the parent values are. One token per sequence has no
+      // tree structure (a root attends exactly as a linear decode token). A verify-sized step keeps the tree-capable
+      // backends, which serve linear (-2) rows too; the device flags malformed rows (LaunchClassifyTreeRows). Larger
+      // steps, e.g. a prefill through a tree-capable graph, are validated on the host and run linear without tree
+      // rows.
       const int query_bound = attention_metadata != nullptr && attention_metadata->Shape().Size() >= 1
                                   ? attention_metadata->Data<int32_t>()[0]
                                   : 0;
@@ -1288,10 +1290,10 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
         (parameters.head_size == 256 || parameters.head_size == 128) && (group_size == 6 || group_size == 16);
     const bool bf16_int4_spec_xqa_eligible =
         int4_xqa_eligible && std::is_same_v<T, BFloat16> && parameters.head_size == 128;
-    // Steps the split-KV GQA kernel serves although XQA has no kernel for them, through the XQA decode path (PER_CHANNEL
-    // K scale folded into Q): decode and causal speculative verification of shapes without any XQA kernel (a packed INT4
-    // cache with a 16-row query group, an INT8 cache in blocks that are not a multiple of XQA's 128-token page), and the
-    // speculative verification of INT8 caches without a speculative XQA kernel (group 8).
+    // Steps the split-KV GQA kernel serves although XQA has no kernel for them, through the XQA decode path
+    // (PER_CHANNEL K scale folded into Q): decode and causal speculative verification of shapes without any XQA
+    // kernel (a packed INT4 cache with a 16-row query group, an INT8 cache in blocks that are not a multiple of XQA's
+    // 128-token page), and the speculative verification of INT8 caches without a speculative XQA kernel (group 8).
     const bool gqa_shape_or_tree_eligible =
         std::is_same_v<T, BFloat16> && enable_gqa_decode_ && enable_per_channel_xqa_ &&
         k_quant_type_ == KVQuantizationType::PER_CHANNEL && v_quant_type_ == KVQuantizationType::PER_CHANNEL &&
@@ -1311,8 +1313,8 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
     const bool gqa_without_spec_xqa =
         gqa_shape_eligible && kIsInt8Cache && quantized_xqa_eligible && !bf16_int8_spec_xqa_eligible;
     // Chains of 9..16 tokens are validated for the group-16 BF16 / INT8 / H128 specialization (Muse Glimmer) and the
-    // GQA-only routes. The other specializations keep the 8-token bound; longer steps take the INT8 paged prefill or the
-    // portable kernels as before.
+    // GQA-only routes. The other specializations keep the 8-token bound; longer steps take the INT8 paged prefill or
+    // the portable kernels as before.
     const bool wide_spec_chain = (bf16_int8_spec_xqa_eligible && parameters.head_size == 128 && group_size == 16) ||
                                  gqa_without_xqa || gqa_without_spec_xqa;
     const int xqa_spec_dec_max_query_len = (tree_parent_ids != nullptr) ? 32 : (wide_spec_chain ? 16 : 8);
@@ -2071,6 +2073,10 @@ Status PagedAttention<T, TK, TV>::ComputeKvFormat(OpKernelContext* context) cons
   if (is_latent_kv_) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
                            "PagedAttention (CUDA): kv_cache_layout=LATENT is not implemented with runtime KV formats.");
+  }
+  if (output_gate_packed_) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
+                           "PagedAttention (CUDA): 'output_gate_packed' is not implemented with runtime KV formats.");
   }
   {
     auto opt_in = [&](int idx) { return context->InputCount() > idx && context->Input<Tensor>(idx) != nullptr; };

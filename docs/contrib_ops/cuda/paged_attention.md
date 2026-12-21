@@ -37,6 +37,8 @@ attention, external Q/K normalization, or softcap.
 Speculative tree verification (`tree_parent_ids`, input 23) with real tree rows is `NOT_IMPLEMENTED`
 on any runtime-format path; an all-linear (`-2`) `tree_parent_ids` input is treated as
 absent, as on the standard path (outside CUDA graph capture, where it cannot be inspected).
+Unlike the standard path, the runtime-format paths still require `rel_query` for `output_gate` (input 19), and
+`output_gate_packed = 1` is `NOT_IMPLEMENTED` on them.
 `attention_metadata[2] == -2` (append only) appends the new tokens and returns zeros on these paths too.
 To give an exported model another KV cache format, write a graph-only variant:
 `python -m onnxruntime.tools.kv_cache_format_variant --input model.onnx --output model_k8v4.onnx --kv-format k8v4`.
