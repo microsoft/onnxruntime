@@ -44,6 +44,8 @@ std::string_view pass_as_string(std::string_view sv) {
 #include "wgsl_template_gen/generated/nn/subgroup_matrix_conv_staged_8x16x16.h"  // 11bf36dd06b9b34b99028e6e3d4e09196e169761c8f209271064dfc684eb3a24
 #include "wgsl_template_gen/generated/tensor/oihw_to_ohwi.h"  // ea6d6ea3ad39540d34a2153b291792f6e419401941c9f1fcbc910a9d0880df54
 #include "wgsl_template_gen/generated/tensor/pad.h"  // 2c39520bb179cbd18964c7364065e3de93d7f99b6e3eacee1e662ec8c4b88c04
+#include "wgsl_template_gen/generated/vendor/intel/math/gemm_subgroup.h"  // de2a98f1a99d7d64049f9e3f51d2a7363103cdef20050c2011c0624819d63913
+#include "wgsl_template_gen/generated/vendor/intel/math/gemm_subgroup16.h"  // 4d26c43a8e78e14f97c3ca4c02ff9414b343942e70e0d3a82e85dfcd54635fe4
 
 #pragma pop_macro("MainFunctionStart")
 #pragma pop_macro("MainFunctionEnd")
