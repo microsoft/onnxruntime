@@ -159,6 +159,15 @@ WebGpuExecutionProviderConfig ParseEpConfig(
     }
   }
 
+  if (std::string replay_dispatches;
+      config_options.TryGetConfigEntry(kGraphReplayDispatches, replay_dispatches)) {
+    const char* end = replay_dispatches.data() + replay_dispatches.size();
+    const auto result = std::from_chars(replay_dispatches.data(), end, webgpu_ep_config.graph_replay_dispatches);
+    ORT_ENFORCE(result.ec == std::errc{} && result.ptr == end && webgpu_ep_config.graph_replay_dispatches <= 4096,
+                "Invalid graphReplayDispatches value: ", replay_dispatches, ". Must be between 0 and 4096.");
+    LOGS_DEFAULT(VERBOSE) << "WebGPU EP graph replay dispatches: " << webgpu_ep_config.graph_replay_dispatches;
+  }
+
   webgpu_ep_config.weight_load_acceleration_mode =
       weight_load_acceleration_mode;
 

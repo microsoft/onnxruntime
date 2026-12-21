@@ -1673,9 +1673,11 @@ wgpu::BindGroup WebGpuContext::CreateBindGroup(const std::vector<WGPUBuffer>& bi
 }
 
 void WebGpuContext::DispatchCommand(const webgpu::DispatchCommandInfo& command,
-                                    CommandRecordingState& recording) {
+                                    CommandRecordingState& recording,
+                                    uint32_t dispatch_limit) {
   ORT_ENFORCE(command.compute_pipeline.has_value());
   ORT_ENFORCE(command.bind_group != nullptr);
+  const uint32_t pass_dispatch_limit = dispatch_limit == 0 ? max_num_pending_dispatches_ : dispatch_limit;
   const auto& compute_pass_encoder = GetComputePassEncoder(recording);
   WriteTimestamp(recording, recording.num_pending_dispatches * 2);
   compute_pass_encoder.SetPipeline(*command.compute_pipeline);
@@ -1690,7 +1692,7 @@ void WebGpuContext::DispatchCommand(const webgpu::DispatchCommandInfo& command,
   }
   WriteTimestamp(recording, recording.num_pending_dispatches * 2 + 1);
   ++recording.num_pending_dispatches;
-  if (recording.num_pending_dispatches >= max_num_pending_dispatches_ ||
+  if (recording.num_pending_dispatches >= pass_dispatch_limit ||
       (is_profiling_ && query_type_ == TimestampQueryType::AtPasses)) {
     EndComputePass(recording);
   }
@@ -1738,10 +1740,14 @@ void WebGpuContext::CaptureBegin(std::vector<webgpu::CapturedCommand>* captured_
 
 void WebGpuContext::Replay(const std::vector<webgpu::CapturedCommand>& captured_commands,
                            const webgpu::BufferManager& buffer_manager,
-                           CommandRecordingState& recording) {
+                           CommandRecordingState& recording,
+                           uint32_t replay_dispatches) {
   LOGS_DEFAULT(VERBOSE) << "Replay with external storage";
   recording.graph_capture_state = GraphCaptureState::Replaying;
   auto profile_start = StartCpuProfileEvent();
+  const uint32_t dispatch_limit = replay_dispatches == 0 || is_profiling_
+                                      ? max_num_pending_dispatches_
+                                      : replay_dispatches;
   // Replay all captured commands from the provided vector
   const size_t command_count = captured_commands.size();
   for (size_t i = 0; i < command_count; ++i) {
@@ -1766,8 +1772,8 @@ void WebGpuContext::Replay(const std::vector<webgpu::CapturedCommand>& captured_
       recording.pending_kernels.emplace_back(*command.pending_kernel_info);
     }
 
-    DispatchCommand(command, recording);
-    if (recording.num_pending_dispatches >= max_num_pending_dispatches_) {
+    DispatchCommand(command, recording, dispatch_limit);
+    if (recording.num_pending_dispatches >= dispatch_limit) {
       RecordCpuProfileEvent("WebGPU::Encode", profile_start);
       ORT_THROW_IF_ERROR(Flush(buffer_manager, recording));
       profile_start = StartCpuProfileEvent();
