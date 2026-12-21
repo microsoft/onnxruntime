@@ -5,12 +5,13 @@
 // https://github.com/ggml-org/llama.cpp/blob/d04e7163c85a847bc61d58c22f2c503596db7aa8/ggml/src/ggml-metal/ggml-metal.metal#L6066
 
 #param n_bits
-#param fp32_accumulation
 #param has_zero_points
 #param has_bias
 #param has_qlora_up
 #param has_weight_idx
 #param has_weight_idx_indirect
+#param split_k
+#param down_projection_count
 
 #use .getByOffset .setByOffset
 
@@ -22,22 +23,19 @@ const tile_k = 32;
 const subtile_cols = 32;
 const subtile_rows = 16;
 const quantization_block_size = 32;
-alias compute_precision = output_element_t;
-#if fp32_accumulation
-alias accum_precision = f32;
-#else
-alias accum_precision = compute_precision;
-#endif
+alias compute_precision = input_a_element_t;
 
 var<workgroup> tile_A: array<compute_precision, tile_rows * tile_k>;       // 32 x 32 - RxC
 var<workgroup> tile_B: array<compute_precision, tile_cols * tile_k>;       // 64 x 32 - RxC
-var<workgroup> scratch: array<array<array<accum_precision, 64>, 4>, 4>;  // 64 * 4 * 4
+var<workgroup> scratch: array<array<array<f32, 64>, 4>, 4>;  // 64 * 4 * 4
 
 fn loadSHMA(tile_base: u32, k_idx: u32, row: u32, c_idx:u32) {
     let a_global = tile_base + row;
+#if down_projection_count == 1
     if (a_global >= uniforms.M) {
         return;
     }
+#endif
     // Each call loads 8 columns, starting at col.
     var col = c_idx * 8;
     // 128 threads need to load 32 x 32. 4 threads per row or 8 col per thread.
@@ -45,6 +43,19 @@ fn loadSHMA(tile_base: u32, k_idx: u32, row: u32, c_idx:u32) {
        tile_A[row * tile_k + col + col_offset] = compute_precision(a.getByOffset(a_global * uniforms.K + k_idx + col + col_offset));
     }
 }
+
+#if down_projection_count > 1
+fn loadSHMATail(tile_base: u32, k_idx: u32, row: u32, c_idx:u32) {
+    if (tile_base + row < uniforms.M) {
+        loadSHMA(tile_base, k_idx, row, c_idx);
+    } else {
+        let col = c_idx * 8;
+        for (var col_offset:u32 = 0; col_offset < 8; col_offset++) {
+            tile_A[row * tile_k + col + col_offset] = compute_precision(0);
+        }
+    }
+}
+#endif
 
 #if n_bits == 4
 fn loadSHMB(tile_base: u32, k_idx: u32, row: u32, c_idx: u32) {
@@ -71,7 +82,7 @@ fn loadSHMB(tile_base: u32, k_idx: u32, row: u32, c_idx: u32) {
 #endif
     let b_idx = u32((b_global*uniforms.K + k_idx + col)/8) + b_base_offset / 8;
     let scale = compute_precision(scales_b.getByOffset((b_global * uniforms.K + k_idx + col) / quantization_block_size + scale_offset));
-    let zero = mm_read_zero(actual_weight_idx, b_global, (k_idx + col) / quantization_block_size, uniforms.N, uniforms.zero_blocks_per_col);
+    let zero = compute_precision(mm_read_zero(actual_weight_idx, b_global, (k_idx + col) / quantization_block_size, uniforms.N, uniforms.zero_blocks_per_col));
     for (var step:u32 = 0; step < 2; step++) {
       var b_value = b.getByOffset(b_idx+step);
       var b_value_lower = (vec4<compute_precision>(unpack4xU8(b_value & 0x0F0F0F0Fu)) - vec4<compute_precision>(zero)) * scale;
@@ -90,7 +101,37 @@ fn loadSHMB(tile_base: u32, k_idx: u32, row: u32, c_idx: u32) {
 #endif
 
 #if n_bits == 8
-fn loadSHMB(tile_base: u32, k_idx: u32, row: u32, c_idx: u32) {
+#if down_projection_count > 1
+fn read_batched_scale(projection: u32, offset: u32) -> compute_precision {
+    if (projection == 0u) { return compute_precision(scales_b.getByOffset(offset)); }
+#if down_projection_count == 3
+    if (projection == 1u) { return compute_precision(scales_b1.getByOffset(offset)); }
+    return compute_precision(scales_b2.getByOffset(offset));
+#else
+    return compute_precision(scales_b1.getByOffset(offset));
+#endif
+}
+
+fn read_batched_weight(projection: u32, offset: u32) -> vec2<u32> {
+    if (projection == 0u) { return b.getByOffset(offset); }
+#if down_projection_count == 3
+    if (projection == 1u) { return b1.getByOffset(offset); }
+    return b2.getByOffset(offset);
+#else
+    return b1.getByOffset(offset);
+#endif
+}
+
+fn write_batched_output(projection: u32, offset: u32, value: output_element_t) {
+    if (projection == 0u) { output.setByOffset(offset, value); }
+    else if (projection == 1u) { output1.setByOffset(offset, value); }
+#if down_projection_count == 3
+    else { output2.setByOffset(offset, value); }
+#endif
+}
+#endif
+
+fn loadSHMB(tile_base: u32, k_idx: u32, row: u32, c_idx: u32, projection: u32) {
     let b_global = tile_base + row;
     if (b_global >= uniforms.N) {
         return;
@@ -113,10 +154,19 @@ fn loadSHMB(tile_base: u32, k_idx: u32, row: u32, c_idx: u32) {
     const scale_offset : u32 = 0;
 #endif
     let b_idx = u32((b_global*uniforms.K + k_idx + col)/8) + b_base_offset / 8;
-    let scale = compute_precision(scales_b.getByOffset((b_global * uniforms.K + k_idx + col) / quantization_block_size + scale_offset));
-    let zero = mm_read_zero(actual_weight_idx, b_global, (k_idx + col) / quantization_block_size, uniforms.N, uniforms.zero_blocks_per_col);
+    let scale_index = (b_global * uniforms.K + k_idx + col) / quantization_block_size + scale_offset;
+#if down_projection_count > 1
+    let scale = read_batched_scale(projection, scale_index);
+#else
+    let scale = compute_precision(scales_b.getByOffset(scale_index));
+#endif
+    let zero = compute_precision(mm_read_zero(actual_weight_idx, b_global, (k_idx + col) / quantization_block_size, uniforms.N, uniforms.zero_blocks_per_col));
     for (var step : u32 = 0; step < 2; step++) {
-      var b_value = b.getByOffset(b_idx+step);
+#if down_projection_count > 1
+      let b_value = read_batched_weight(projection, b_idx + step);
+#else
+      let b_value = b.getByOffset(b_idx + step);
+#endif
       var b_value0 = (vec4<compute_precision>(unpack4xU8(b_value[0])) - vec4<compute_precision>(zero)) * scale;
       var b_value1 = (vec4<compute_precision>(unpack4xU8(b_value[1])) - vec4<compute_precision>(zero)) * scale;
       let tile_b_base = row * tile_k + col + step * 8;
@@ -132,7 +182,7 @@ fn loadSHMB(tile_base: u32, k_idx: u32, row: u32, c_idx: u32) {
 }
 #endif
 
-fn storeOutput(offset:u32, row: u32, col:u32, src_slot:u32, row_limit:i32) {
+fn storeOutput(offset:u32, row: u32, col:u32, src_slot:u32, row_limit:i32, projection:u32) {
   if (row_limit > 0 && row < u32(row_limit)) {
     let col2 = col + 1;
 #if has_bias
@@ -142,15 +192,25 @@ fn storeOutput(offset:u32, row: u32, col:u32, src_slot:u32, row_limit:i32) {
     let col_base = offset % uniforms.N + uniforms.weight_idx * uniforms.N;
 #endif
 
-    output.setByOffset(offset + row * uniforms.N + col, output_element_t(scratch[src_slot][0][row * 8 + col]) + bias[col_base + col]);
-    output.setByOffset(offset + row * uniforms.N + col + 8, output_element_t(scratch[src_slot][1][row * 8 + col]) + bias[col_base + col + 8]);
-    output.setByOffset(offset + row * uniforms.N + col + 16, output_element_t(scratch[src_slot][2][row * 8 + col]) + bias[col_base + col + 16]);
-    output.setByOffset(offset + row * uniforms.N + col + 24, output_element_t(scratch[src_slot][3][row * 8 + col]) + bias[col_base + col + 24]);
+    output.setByOffset(offset + row * uniforms.N + col, output_element_t(scratch[src_slot][0][row * 8 + col] + f32(bias[col_base + col])));
+    output.setByOffset(offset + row * uniforms.N + col + 8, output_element_t(scratch[src_slot][1][row * 8 + col] + f32(bias[col_base + col + 8])));
+    output.setByOffset(offset + row * uniforms.N + col + 16, output_element_t(scratch[src_slot][2][row * 8 + col] + f32(bias[col_base + col + 16])));
+    output.setByOffset(offset + row * uniforms.N + col + 24, output_element_t(scratch[src_slot][3][row * 8 + col] + f32(bias[col_base + col + 24])));
 
-    output.setByOffset(offset + row * uniforms.N + col2, output_element_t(scratch[src_slot][0][row * 8 + col2]) + bias[col_base + col2]);
-    output.setByOffset(offset + row * uniforms.N + col2 + 8, output_element_t(scratch[src_slot][1][row * 8 + col2]) + bias[col_base + col2 + 8]);
-    output.setByOffset(offset + row * uniforms.N + col2 + 16, output_element_t(scratch[src_slot][2][row * 8 + col2]) + bias[col_base + col2 + 16]);
-    output.setByOffset(offset + row * uniforms.N + col2 + 24, output_element_t(scratch[src_slot][3][row * 8 + col2]) + bias[col_base + col2 + 24]);
+    output.setByOffset(offset + row * uniforms.N + col2, output_element_t(scratch[src_slot][0][row * 8 + col2] + f32(bias[col_base + col2])));
+    output.setByOffset(offset + row * uniforms.N + col2 + 8, output_element_t(scratch[src_slot][1][row * 8 + col2] + f32(bias[col_base + col2 + 8])));
+    output.setByOffset(offset + row * uniforms.N + col2 + 16, output_element_t(scratch[src_slot][2][row * 8 + col2] + f32(bias[col_base + col2 + 16])));
+    output.setByOffset(offset + row * uniforms.N + col2 + 24, output_element_t(scratch[src_slot][3][row * 8 + col2] + f32(bias[col_base + col2 + 24])));
+#else
+#if down_projection_count > 1
+    write_batched_output(projection, offset + row * uniforms.N + col, output_element_t(scratch[src_slot][0][row * 8 + col]));
+    write_batched_output(projection, offset + row * uniforms.N + col + 8, output_element_t(scratch[src_slot][1][row * 8 + col]));
+    write_batched_output(projection, offset + row * uniforms.N + col + 16, output_element_t(scratch[src_slot][2][row * 8 + col]));
+    write_batched_output(projection, offset + row * uniforms.N + col + 24, output_element_t(scratch[src_slot][3][row * 8 + col]));
+    write_batched_output(projection, offset + row * uniforms.N + col2, output_element_t(scratch[src_slot][0][row * 8 + col2]));
+    write_batched_output(projection, offset + row * uniforms.N + col2 + 8, output_element_t(scratch[src_slot][1][row * 8 + col2]));
+    write_batched_output(projection, offset + row * uniforms.N + col2 + 16, output_element_t(scratch[src_slot][2][row * 8 + col2]));
+    write_batched_output(projection, offset + row * uniforms.N + col2 + 24, output_element_t(scratch[src_slot][3][row * 8 + col2]));
 #else
     output.setByOffset(offset + row * uniforms.N + col, output_element_t(scratch[src_slot][0][row * 8 + col]));
     output.setByOffset(offset + row * uniforms.N + col + 8, output_element_t(scratch[src_slot][1][row * 8 + col]));
@@ -161,26 +221,15 @@ fn storeOutput(offset:u32, row: u32, col:u32, src_slot:u32, row_limit:i32) {
     output.setByOffset(offset + row * uniforms.N + col2 + 16, output_element_t(scratch[src_slot][2][row * 8 + col2]));
     output.setByOffset(offset + row * uniforms.N + col2 + 24, output_element_t(scratch[src_slot][3][row * 8 + col2]));
 #endif
+#endif
   }
 }
 
 #if has_qlora_up
 const kQLoRAAddCount = 4u;
-#if fp32_accumulation
 alias QLoRAMatGroup = array<subgroup_matrix_result<f32, 8, 8>, kQLoRAAddCount>;
-#else
-alias QLoRAElement = compute_precision;
-const kQLoRAMatM = 8u;
-const kQLoRAMatN = 8u;
-const kQLoRABaseCapacity = tile_cols * tile_k;
-const kQLoRADeltaCapacity = tile_rows * tile_k;
-const kQLoRASubgroups = 4u;
-#include "quantization/subgroup_matrix_qlora_add.wgsl.template"
-#endif
 
-fn qlora_up(base: QLoRAMatGroup, a_offset: u32, b_offset: u32,
-            a_global_base: u32, b_global_base: u32, local_idx: u32,
-            subgroup: u32, lane: u32, lanes: u32) -> QLoRAMatGroup {
+fn load_qlora_tiles(a_global_base: u32, b_global_base: u32, local_idx: u32) {
   for (var idx = local_idx; idx < tile_rows * tile_k; idx += workgroup_size_x) {
     let row = idx / tile_k;
     let col = idx % tile_k;
@@ -201,15 +250,11 @@ fn qlora_up(base: QLoRAMatGroup, a_offset: u32, b_offset: u32,
       tile_B[idx] = compute_precision(0);
     }
   }
-  workgroupBarrier();
+}
 
-
-#if fp32_accumulation
-  // Accumulate the up projection into the FP32 base before narrowing the output.
+fn qlora_up(base: QLoRAMatGroup, a_offset: u32, b_offset: u32) -> QLoRAMatGroup {
+  // Accumulate the up projection into the FP32 base.
   var accum = base;
-#else
-  var accum: QLoRAMatGroup;
-#endif
   for (var k = 0u; k < tile_k; k += 8u) {
     let a = subgroupMatrixLoad<subgroup_matrix_left<compute_precision, 8, 8>, row_major>(
         &tile_A, a_offset + k, tile_k);
@@ -219,19 +264,43 @@ fn qlora_up(base: QLoRAMatGroup, a_offset: u32, b_offset: u32,
       accum[n] = subgroupMatrixMultiplyAccumulate(a, b, accum[n]);
     }
   }
-#if fp32_accumulation
-  // All waves must finish loading the shared adapter inputs before reuse.
-  workgroupBarrier();
   return accum;
-#else
-  return qlora_add(base, accum, &tile_B, &tile_A, subgroup, lane, lanes);
-#endif
 }
 #endif
 
 $MAIN {
-  let a_global_base = workgroup_id.y * tile_rows;
-  let b_global_base = workgroup_id.x * tile_cols;
+  let tiles_per_projection = uniforms.num_N_tile * uniforms.num_M_tile;
+  let tile = workgroup_idx % tiles_per_projection;
+  let projection_index = workgroup_idx / tiles_per_projection;
+#if split_k
+  if (projection_index >= 8u) { return; }
+#elif down_projection_count == 3
+  if (projection_index >= 3u) { return; }
+#elif down_projection_count == 2
+  if (projection_index >= 2u) { return; }
+#else
+  if (projection_index != 0u) { return; }
+#endif
+  let a_global_base = (tile / uniforms.num_N_tile) * tile_rows;
+  let b_global_base = (tile % uniforms.num_N_tile) * tile_cols;
+#if down_projection_count > 1
+  let full_a_tile = a_global_base + tile_rows <= uniforms.M;
+#endif
+#if split_k
+  let projection = 0u;
+  let split_index = projection_index;
+  let k_begin = split_index * (uniforms.K / 8u);
+  let k_end = k_begin + uniforms.K / 8u;
+#else
+  let split_index = 0u;
+#if down_projection_count > 1
+  let projection = projection_index;
+#else
+  let projection = 0u;
+#endif
+  let k_begin = 0u;
+  let k_end = uniforms.K;
+#endif
 
   let subtile_id =  u32(local_idx / sg_size);
   let subtile_idx = u32(subtile_id / 2);
@@ -239,18 +308,30 @@ $MAIN {
   let base_A = subtile_idy * subtile_rows;
   let base_B = subtile_idx * subtile_cols;
 
-  var matC00: subgroup_matrix_result<accum_precision, 8, 8>;
-  var matC01: subgroup_matrix_result<accum_precision, 8, 8>;
-  var matC02: subgroup_matrix_result<accum_precision, 8, 8>;
-  var matC03: subgroup_matrix_result<accum_precision, 8, 8>;
-  var matC10: subgroup_matrix_result<accum_precision, 8, 8>;
-  var matC11: subgroup_matrix_result<accum_precision, 8, 8>;
-  var matC12: subgroup_matrix_result<accum_precision, 8, 8>;
-  var matC13: subgroup_matrix_result<accum_precision, 8, 8>;
-  for (var kidx: u32 = 0; kidx < uniforms.K; kidx += tile_k) {
+  var matC00: subgroup_matrix_result<f32, 8, 8>;
+  var matC01: subgroup_matrix_result<f32, 8, 8>;
+  var matC02: subgroup_matrix_result<f32, 8, 8>;
+  var matC03: subgroup_matrix_result<f32, 8, 8>;
+  var matC10: subgroup_matrix_result<f32, 8, 8>;
+  var matC11: subgroup_matrix_result<f32, 8, 8>;
+  var matC12: subgroup_matrix_result<f32, 8, 8>;
+  var matC13: subgroup_matrix_result<f32, 8, 8>;
+  for (var kidx: u32 = k_begin; kidx < k_end; kidx += tile_k) {
       // Load Phase
+#if down_projection_count > 1
+      if (full_a_tile) {
+          loadSHMA(a_global_base, kidx, local_idx/4, local_idx%4);
+      } else {
+          loadSHMATail(a_global_base, kidx, local_idx/4, local_idx%4);
+      }
+#else
       loadSHMA(a_global_base, kidx, local_idx/4, local_idx%4);
+#endif
+#if n_bits == 8
+      loadSHMB(b_global_base, kidx, local_idx/2, local_idx%2, projection);
+#else
       loadSHMB(b_global_base, kidx, local_idx/2, local_idx%2);
+#endif
       workgroupBarrier();
 
       for (var step: u32 = 0; step < tile_k; step+=8){
@@ -284,16 +365,15 @@ $MAIN {
   }
 
 #if has_qlora_up
-  let row0 = qlora_up(QLoRAMatGroup(matC00, matC01, matC02, matC03),
-                       (subtile_idy * subtile_rows + 0u) * tile_k, subtile_idx * subtile_cols * tile_k,
-                       a_global_base, b_global_base, local_idx, subtile_id, sg_id, sg_size);
+  // Both row groups read the same adapter tiles, and output stores use separate scratch.
+  load_qlora_tiles(a_global_base, b_global_base, local_idx);
+  workgroupBarrier();
+  let row0 = qlora_up(QLoRAMatGroup(matC00, matC01, matC02, matC03), base_A * tile_k, base_B * tile_k);
   matC00 = row0[0];
   matC01 = row0[1];
   matC02 = row0[2];
   matC03 = row0[3];
-  let row1 = qlora_up(QLoRAMatGroup(matC10, matC11, matC12, matC13),
-                       (subtile_idy * subtile_rows + 8u) * tile_k, subtile_idx * subtile_cols * tile_k,
-                       a_global_base, b_global_base, local_idx, subtile_id, sg_id, sg_size);
+  let row1 = qlora_up(QLoRAMatGroup(matC10, matC11, matC12, matC13), (base_A + 8u) * tile_k, base_B * tile_k);
   matC10 = row1[0];
   matC11 = row1[1];
   matC12 = row1[2];
@@ -309,9 +389,13 @@ $MAIN {
   workgroupBarrier();
   let row = u32(sg_id / 4);
   var col = u32(sg_id % 4) * 2;
-  var matrix_c_offset = (a_global_base+base_A) * uniforms.N + b_global_base + base_B;
+  var matrix_c_offset = split_index * uniforms.M * uniforms.N +
+                        (a_global_base+base_A) * uniforms.N + b_global_base + base_B;
   var row_limit:i32 = i32(uniforms.M) - i32(a_global_base + base_A);
-  storeOutput(matrix_c_offset, row, col, subtile_id, row_limit);
+  // A 32-column tail uses half of this 64-column tile.
+  if (b_global_base + base_B < uniforms.N) {
+    storeOutput(matrix_c_offset, row, col, subtile_id, row_limit, projection);
+  }
   workgroupBarrier();
 
   // Write out bottom block
@@ -322,5 +406,7 @@ $MAIN {
   workgroupBarrier();
   matrix_c_offset = matrix_c_offset + 8 * uniforms.N;
   row_limit = i32(uniforms.M) - i32(a_global_base + base_A + 8);
-  storeOutput(matrix_c_offset, row, col, subtile_id, row_limit);
+  if (b_global_base + base_B < uniforms.N) {
+    storeOutput(matrix_c_offset, row, col, subtile_id, row_limit, projection);
+  }
 }  // MAIN

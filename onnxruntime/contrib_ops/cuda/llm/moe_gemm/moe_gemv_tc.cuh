@@ -210,9 +210,9 @@ __global__ void __launch_bounds__(kThreads, MinCtasPerSm(kM)) MoeGemvTcInt4Kerne
   // `members`, one byte per route.
   uint64_t members = 0;
   if constexpr (kCompact80) {
-    const int e0 = p.permuted_row_to_expert[lane];
-    const int e1 = p.permuted_row_to_expert[32 + lane];
-    const int e2 = (64 + lane < 80) ? p.permuted_row_to_expert[64 + lane] : -1;
+    const int e0 = (lane < p.expanded_num_rows) ? p.permuted_row_to_expert[lane] : -1;
+    const int e1 = (32 + lane < p.expanded_num_rows) ? p.permuted_row_to_expert[32 + lane] : -1;
+    const int e2 = (64 + lane < p.expanded_num_rows) ? p.permuted_row_to_expert[64 + lane] : -1;
     const int p0 = __shfl_up_sync(0xffffffffu, e0, 1);
     const int e0_last = __shfl_sync(0xffffffffu, e0, 31);
     const int p1 = __shfl_up_sync(0xffffffffu, e1, 1);
@@ -525,7 +525,7 @@ inline bool DeviceSupportsBf16Mma() {
 
 // Compact leader scheduling finds the expert runs of the sorted routes, so it needs expert_first_token_offset.
 inline bool UsesCompact80(const Params& p, int64_t expanded_num_rows) {
-  return p.expert_first_token_offset != nullptr && expanded_num_rows == 80 &&
+  return p.expert_first_token_offset != nullptr && expanded_num_rows > 0 && expanded_num_rows <= 80 &&
          (p.num_rows == 0 || p.num_rows <= kMaxRoutes);
 }
 
@@ -533,7 +533,7 @@ template <bool kSwiglu, int kWarpsK, int kM>
 inline void Launch(const Params& p, int64_t expanded_num_rows, cudaStream_t stream) {
   constexpr int kTileN = (kWarps / kWarpsK) * kM * kMmaM;
   const unsigned n_tiles = static_cast<unsigned>(p.n / kTileN);
-  if constexpr (!kSwiglu && kM == 2 && kWarpsK == 1) {
+  if constexpr ((!kSwiglu && kM == 2 && kWarpsK == 1) || (kSwiglu && kM == 4 && kWarpsK == 4)) {
     if (UsesCompact80(p, expanded_num_rows)) {
       const dim3 grid(n_tiles, static_cast<unsigned>(expanded_num_rows));
       MoeGemvTcInt4Kernel<kSwiglu, kWarpsK, kM, true><<<grid, kThreads, 0, stream>>>(p);

@@ -522,10 +522,12 @@ Status SessionState::PrepackConstantInitializedTensors(
     auto kernel = GetMutableKernel(node.Index());
     if (kernel != nullptr) {
       kernel->SetOuterPrePackParallelism(outer_prepack_parallelism_enabled);
+      kernel->SetPrePackThreadPool(outer_prepack_parallelism_enabled ? nullptr : GetThreadPool());
     }
     auto reset_outer_prepack_parallelism = gsl::finally([kernel]() {
       if (kernel != nullptr) {
         kernel->SetOuterPrePackParallelism(false);
+        kernel->SetPrePackThreadPool(nullptr);
       }
     });
     int input_idx = 0;

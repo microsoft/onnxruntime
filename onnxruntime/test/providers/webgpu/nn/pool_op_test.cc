@@ -12,10 +12,20 @@
 #include <vector>
 
 #include "gtest/gtest.h"
+#include "core/providers/webgpu/nn/global_average_pool.h"
+#include "core/providers/webgpu/webgpu_provider_factory_creator.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
 #include "test/providers/provider_test_utils.h"
 #include "test/unittest_util/conversion.h"
 #include "test/util/include/default_providers.h"
+
+#if !defined(__wasm__) && !defined(ORT_USE_EP_API_ADAPTERS) && !defined(USE_EXTERNAL_DAWN)
+#include "core/framework/ort_value_name_idx_map.h"
+#include "core/graph/model.h"
+#include "core/providers/webgpu/allocator.h"
+#include "core/providers/webgpu/compute_context.h"
+#include "test/test_environment.h"
+#endif
 
 namespace onnxruntime {
 namespace test {
@@ -399,6 +409,195 @@ TEST(PoolTest, GlobalLpPool_ZeroBatch_WebGpu) {
   tc.x_dims = {0, 4, 5, 6};
   RunWebGpuLpPool2dTest<float>(tc, /*is_nhwc=*/false);
   RunWebGpuLpPool2dTest<MLFloat16>(tc, /*is_nhwc=*/false);
+}
+
+template <typename T>
+static void RunGlobalAveragePoolReductionTest(const std::vector<int64_t>& shape, bool large_values = false,
+                                              uint32_t dispatch_limit = 0) {
+  ConfigOptions provider_options;
+  ASSERT_STATUS_OK(provider_options.AddConfigEntry("ep.webgpuexecutionprovider.validationMode", "full"));
+  ASSERT_STATUS_OK(provider_options.AddConfigEntry("ep.webgpuexecutionprovider.preferredLayout", "NHWC"));
+  WebGpuExecutionProviderTestOptions test_options;
+  test_options.max_compute_workgroups_per_dimension = dispatch_limit;
+  auto ep = WebGpuExecutionProviderWithTestOptions(provider_options, test_options);
+  if (!ep) {
+    GTEST_SKIP() << "WebGPU EP is not available";
+  }
+#if !defined(__wasm__) && !defined(ORT_USE_EP_API_ADAPTERS) && !defined(USE_EXTERNAL_DAWN)
+  if constexpr (std::is_same_v<T, MLFloat16>) {
+    auto& webgpu_ep = static_cast<WebGpuExecutionProvider&>(*ep);
+    auto& context = webgpu::WebGpuContextFactory::GetContext(webgpu_ep.GetDeviceId());
+    if (!context.DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
+      GTEST_SKIP() << "WebGPU adapter does not support shader-f16";
+    }
+  }
+#endif
+  const auto spatial = TensorShape(shape).Size() / (shape[0] * shape[1]);
+  std::vector<T> input;
+  input.reserve(TensorShape(shape).Size());
+  for (int64_t i = 0; i < TensorShape(shape).Size(); ++i) {
+    input.emplace_back(large_values ? 60000.0f : static_cast<float>(i % 31 - 15) * 0.125f);
+  }
+  std::vector<T> expected;
+  expected.reserve(shape[0] * shape[1]);
+  for (int64_t nc = 0; nc < shape[0] * shape[1]; ++nc) {
+    double sum = 0;
+    for (int64_t s = 0; s < spatial; ++s) {
+      if constexpr (std::is_same_v<T, float>) {
+        sum += input[nc * spatial + s];
+      } else {
+        sum += input[nc * spatial + s].ToFloat();
+      }
+    }
+    expected.emplace_back(static_cast<float>(sum / spatial));
+  }
+  auto output_shape = shape;
+  std::fill(output_shape.begin() + 2, output_shape.end(), 1);
+  OpTester test("GlobalAveragePool", 13);
+  test.AddInput<T>("X", shape, input);
+  test.AddOutput<T>("Y", output_shape, expected, false, 1e-3f, 2e-6f);
+  SessionOptions options;
+  ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  test.Config(options).ConfigEp(std::move(ep)).RunWithConfig();
+}
+
+template <typename T>
+static void RunGlobalAveragePoolReductionTests() {
+  // Scalar, vec2 and vec4 channels; one-pass and tiled reductions; batch and spatial tails.
+  for (const auto& shape : std::vector<std::vector<int64_t>>{
+           {1, 3, 9, 16}, {1, 96, 9, 16}, {1, 16, 36, 64}, {1, 16, 72, 128}, {2, 6, 47, 45}, {1, 4, 1, 1}, {2, 8, 257}, {1, 4, 3, 9, 11}, {1, 1024, 2048}}) {
+    SCOPED_TRACE(TensorShape(shape).ToString());
+    RunGlobalAveragePoolReductionTest<T>(shape);
+  }
+}
+
+TEST(PoolTest, GlobalAveragePool_NhwcReduction_WebGpu) {
+  RunGlobalAveragePoolReductionTests<float>();
+}
+
+TEST(PoolTest, GlobalAveragePool_NhwcReduction_Float16_WebGpu) {
+  RunGlobalAveragePoolReductionTests<MLFloat16>();
+}
+
+TEST(PoolTest, GlobalAveragePool_NhwcReduction_Float16NoOverflow_WebGpu) {
+  // The average fits in FP16 although the sum does not.
+  RunGlobalAveragePoolReductionTest<MLFloat16>({1, 16, 36, 64}, true);
+}
+
+template <typename T>
+static void RunGlobalAveragePoolNormalizedDispatchTest() {
+  struct Case {
+    std::vector<int64_t> shape;
+    uint32_t limit;
+  };
+  // Seven one-pass workgroups become 3x3; 146 partial workgroups become 6x6x6.
+  const Case cases[] = {{{1, 7, 128}, 5}, {{1, 73, 2048}, 12}};
+  for (const auto& [shape, limit] : cases) {
+    SCOPED_TRACE(TensorShape(shape).ToString());
+    RunGlobalAveragePoolReductionTest<T>(shape, false, limit);
+  }
+}
+
+TEST(PoolTest, GlobalAveragePool_NhwcReduction_NormalizedDispatch_WebGpu) {
+  RunGlobalAveragePoolNormalizedDispatchTest<float>();
+}
+
+TEST(PoolTest, GlobalAveragePool_NhwcReduction_NormalizedDispatch_Float16_WebGpu) {
+  RunGlobalAveragePoolNormalizedDispatchTest<MLFloat16>();
+}
+
+#if !defined(__wasm__) && !defined(ORT_USE_EP_API_ADAPTERS) && !defined(USE_EXTERNAL_DAWN)
+namespace {
+class GlobalAveragePoolTestKernel final : public OpKernel {
+ public:
+  explicit GlobalAveragePoolTestKernel(const OpKernelInfo& info) : OpKernel(info) {}
+  Status Compute(OpKernelContext*) const override { return Status::OK(); }
+};
+
+class GlobalAveragePoolTestContext final : public OpKernelContext {
+ public:
+  GlobalAveragePoolTestContext() : OpKernelContext(nullptr, DefaultLoggingManager().DefaultLogger(), nullptr) {}
+};
+}  // namespace
+
+TEST(PoolTest, GlobalAveragePool_NhwcReduction_PreservesOutputPadding_WebGpu) {
+  ConfigOptions options;
+  ASSERT_STATUS_OK(options.AddConfigEntry("ep.webgpuexecutionprovider.validationMode", "full"));
+  WebGpuExecutionProviderTestOptions test_options;
+  test_options.max_compute_workgroups_per_dimension = 5;
+  auto ep = WebGpuExecutionProviderWithTestOptions(options, test_options);
+  if (!ep) {
+    GTEST_SKIP() << "WebGPU EP is not available";
+  }
+  auto& webgpu_ep = static_cast<WebGpuExecutionProvider&>(*ep);
+  webgpu_ep.SetLogger(&DefaultLoggingManager().DefaultLogger());
+  auto& context = webgpu::WebGpuContextFactory::GetContext(webgpu_ep.GetDeviceId());
+  ASSERT_EQ(context.DeviceLimits().maxComputeWorkgroupsPerDimension, 5u);
+  RecordProperty("gpu_vendor_id", static_cast<int>(context.AdapterInfo().vendorID));
+  auto& recording = webgpu_ep.Recording();
+  Model model("global_average_pool_padding", false, DefaultLoggingManager().DefaultLogger());
+  auto& node = model.MainGraph().AddNode("unused", "Identity", "", {}, {});
+  auto kernel_def = KernelDefBuilder().SetName("Identity").Provider(kWebGpuExecutionProvider).SinceVersion(1).Build();
+  const std::unordered_map<int, OrtValue> initializers;
+  const OrtValueNameIdxMap values;
+  const DataTransferManager transfers;
+  const AllocatorMap allocators;
+  OpKernelInfo info(node, *kernel_def, *ep, initializers, values, transfers, allocators, options);
+  GlobalAveragePoolTestKernel kernel(info);
+  GlobalAveragePoolTestContext kernel_context;
+  webgpu::ComputeContext compute_context(context, webgpu_ep, kernel, kernel_context);
+
+  constexpr uint32_t channels = 7;
+  constexpr uint32_t spatial = 128;
+  constexpr uint32_t padded_channels = 3 * 3;
+  constexpr float sentinel = -12345.0f;
+  // Extra backing storage makes stray accesses observable without relying on driver OOB behavior.
+  std::vector<float> input_data(2 * channels * spatial, 1.0f);
+  std::vector<float> output_data(padded_channels, sentinel);
+  auto create_buffer = [&](std::vector<float>& data) {
+    const size_t size = data.size() * sizeof(float);
+    auto buffer = wgpu::Buffer::Acquire(webgpu_ep.BufferManager().Create(
+        recording, size, wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopySrc | wgpu::BufferUsage::CopyDst));
+    webgpu_ep.BufferManager().Upload(recording, data.data(), buffer.Get(), size);
+    return buffer;
+  };
+  auto input_buffer = create_buffer(input_data);
+  auto output_buffer = create_buffer(output_data);
+  const OrtMemoryInfo memory_info(WEBGPU_BUFFER, OrtDeviceAllocator, webgpu::WebGpuDevice(webgpu_ep.GetDeviceId()),
+                                  OrtMemTypeDefault);
+  Tensor input(DataTypeImpl::GetType<float>(), TensorShape{1, spatial, channels}, input_buffer.Get(), memory_info);
+  Tensor output(DataTypeImpl::GetType<float>(), TensorShape{1, 1, channels}, output_buffer.Get(), memory_info);
+  ASSERT_STATUS_OK(webgpu::ComputeGlobalAveragePoolNhwc(compute_context, input, output));
+  ASSERT_STATUS_OK(webgpu_ep.BufferManager().Download(recording, output_buffer.Get(), output_data.data(),
+                                                      output_data.size() * sizeof(float)));
+  EXPECT_TRUE(std::all_of(output_data.begin(), output_data.begin() + channels, [](float v) { return v == 1.0f; }));
+  EXPECT_TRUE(std::all_of(output_data.begin() + channels, output_data.end(), [](float v) { return v == sentinel; }));
+}
+#endif
+
+TEST(PoolTest, GlobalAveragePool_NhwcReduction_PartitionLimits_WebGpu) {
+  using webgpu::detail::GetGlobalAveragePoolPartitions;
+  constexpr auto unlimited = std::numeric_limits<uint64_t>::max();
+  EXPECT_EQ(GetGlobalAveragePoolPartitions(2047, 6, 2, unlimited, unlimited), 1u);
+  EXPECT_EQ(GetGlobalAveragePoolPartitions(2048, 6, 2, unlimited, unlimited), 8u);
+  EXPECT_EQ(GetGlobalAveragePoolPartitions(2049, 6, 2, unlimited, unlimited), 9u);
+  // Eight partitions of six FP32 outputs need 192 bytes, including for FP16 inputs.
+  EXPECT_EQ(GetGlobalAveragePoolPartitions(8193, 6, 2, 192, unlimited), 8u);
+  EXPECT_EQ(GetGlobalAveragePoolPartitions(8193, 6, 2, 191, unlimited), 7u);
+  EXPECT_EQ(GetGlobalAveragePoolPartitions(8193, 6, 2, unlimited, 192), 8u);
+  EXPECT_EQ(GetGlobalAveragePoolPartitions(8193, 6, 2, unlimited, 191), 7u);
+  EXPECT_EQ(GetGlobalAveragePoolPartitions(8193, 6, 2, 47, unlimited), 1u);
+  EXPECT_EQ(GetGlobalAveragePoolPartitions(8193, 6, 2, unlimited, 47), 1u);
+  // Preserve the fine partitioning of small Selfie Segmentation dispatches.
+  EXPECT_EQ(GetGlobalAveragePoolPartitions(2304, 16, 4, unlimited, unlimited), 9u);
+  EXPECT_EQ(GetGlobalAveragePoolPartitions(9216, 16, 4, unlimited, unlimited), 36u);
+  // Occupancy counts packed workgroups; buffer limits count all scalar elements.
+  EXPECT_EQ(GetGlobalAveragePoolPartitions(65536, 32, 4, unlimited, unlimited), 32u);
+  EXPECT_EQ(GetGlobalAveragePoolPartitions(65536, 512, 4, unlimited, unlimited), 2u);
+  EXPECT_EQ(GetGlobalAveragePoolPartitions(65536, 1024, 4, unlimited, unlimited), 1u);
+  EXPECT_EQ(GetGlobalAveragePoolPartitions(65536, 2048, 4, unlimited, unlimited), 1u);
+  EXPECT_EQ(GetGlobalAveragePoolPartitions(std::numeric_limits<uint32_t>::max(), 1, 1, unlimited, unlimited), 256u);
+  EXPECT_EQ(GetGlobalAveragePoolPartitions(2048, unlimited, 1, unlimited, unlimited), 1u);
 }
 
 }  // namespace test

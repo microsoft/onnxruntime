@@ -5009,7 +5009,7 @@ void QMoEOffload::InitializeNvfp4Offload(const OpKernelInfo& info) {
                           is_registered(nvfp4_fc2_w_) && is_registered(nvfp4_fc2_s_));
   }
 
-  const int default_fc1_cols = is_int_bank ? 128 : 64;
+  const int default_fc1_cols = (int2_bank_mode_ || (is_int_bank && 2 * inter_size_ > 1024)) ? 128 : 64;
   const int default_fc2_cols = 128;
   fc1_cols_ = std::clamp(ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_SHARED_FC1_COLS", default_fc1_cols), 32, 1024) / 32 * 32;
   fc2_cols_ = std::clamp(ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_SHARED_FC2_COLS", default_fc2_cols), 32, 1024) / 32 * 32;
@@ -9331,12 +9331,7 @@ int QMoEOffload::RunColdExperts(CpuWork& work, int group_count, const ActT* host
 #endif
   static const bool fc_cols_explicit =
       std::getenv("ORT_QMOE_SHARED_FC1_COLS") != nullptr || std::getenv("ORT_QMOE_SHARED_FC2_COLS") != nullptr;
-  const bool widen_ram_tiles =
-      !use_ssd && !fc_cols_explicit && !deterministic_replay_ && calls.size() >= 6 && cpu_threads_ >= 8;
-  const int eff_fc1_cols = widen_ram_tiles ? std::max(fc1_cols_, 256) : fc1_cols_;
-  const int eff_fc2_cols = widen_ram_tiles ? std::max(fc2_cols_, 512) : fc2_cols_;
-  const int fc1_tasks = (2 * inter_size_ + eff_fc1_cols - 1) / eff_fc1_cols;
-  const int fc2_tasks = (hidden_size_ + eff_fc2_cols - 1) / eff_fc2_cols;
+  const int widened_fc1_tasks = (2 * inter_size_ + 255) / 256;
   const bool timed = cpu_timing_ && tile_rows <= std::max(4, async_max_tokens_);
   auto now = [] { return std::chrono::steady_clock::now(); };
   auto ns = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
@@ -9593,6 +9588,28 @@ int QMoEOffload::RunColdExperts(CpuWork& work, int group_count, const ActT* host
         }
       }
     }
+    const bool small_int_bank_inter = (int3_bank_mode_ || int4_bank_mode_) && !int2_bank_mode_ && (2 * inter_size_ <= 1024);
+    const int widened_fc2_cols = std::max(fc2_cols_, 512);
+    const int widened_fc2_tasks = (hidden_size_ + widened_fc2_cols - 1) / widened_fc2_cols;
+    const bool can_widen_ram_tiles = !use_ssd && !fc_cols_explicit && !deterministic_replay_ && cpu_threads_ >= 8;
+    const bool widen_fc1_tiles =
+        can_widen_ram_tiles &&
+        (small_int_bank_inter
+             ? (group_size >= 6 &&
+                static_cast<size_t>(group_size) * static_cast<size_t>(widened_fc1_tasks) >=
+                    static_cast<size_t>(cpu_threads_) * 2)
+             : (calls.size() >= 6));
+    const bool widen_fc2_tiles =
+        can_widen_ram_tiles &&
+        (small_int_bank_inter
+             ? (group_size >= 6 &&
+                static_cast<size_t>(group_size) * static_cast<size_t>(widened_fc2_tasks) >=
+                    static_cast<size_t>(cpu_threads_) * 2)
+             : (calls.size() >= 6));
+    const int eff_fc1_cols = widen_fc1_tiles ? std::max(fc1_cols_, 256) : fc1_cols_;
+    const int eff_fc2_cols = widen_fc2_tiles ? widened_fc2_cols : fc2_cols_;
+    const int fc1_tasks = (2 * inter_size_ + eff_fc1_cols - 1) / eff_fc1_cols;
+    const int fc2_tasks = (hidden_size_ + eff_fc2_cols - 1) / eff_fc2_cols;
     const auto t_fc1 = timed ? now() : std::chrono::steady_clock::time_point{};
     auto fc1_task_for_slot = [&](int slot, int col_tile) {
       const int begin = col_tile * eff_fc1_cols;

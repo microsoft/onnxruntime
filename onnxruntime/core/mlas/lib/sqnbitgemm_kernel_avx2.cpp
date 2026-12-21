@@ -1294,6 +1294,59 @@ QuantizeARow_CompInt8_avx2(
         _mm256_cmpeq_epi16(_mm256_castps_si256(signBit), _mm256_castps_si256(signBit)), 15);
     int8_t* blob = reinterpret_cast<int8_t*>(QuantA);
     float* scale_ptr = QuantAScale;
+
+    if (BlkLen == 32) {
+        size_t k = 0;
+        for (; k + 32 <= CountK; k += 32) {
+            const float* a_ptr = A + k;
+            const __m256 v0 = _mm256_loadu_ps(a_ptr);
+            const __m256 v1 = _mm256_loadu_ps(a_ptr + 8);
+            const __m256 v2 = _mm256_loadu_ps(a_ptr + 16);
+            const __m256 v3 = _mm256_loadu_ps(a_ptr + 24);
+
+            const __m256 max01 = _mm256_max_ps(_mm256_andnot_ps(signBit, v0), _mm256_andnot_ps(signBit, v1));
+            const __m256 max23 = _mm256_max_ps(_mm256_andnot_ps(signBit, v2), _mm256_andnot_ps(signBit, v3));
+            const __m256 maxAbs = _mm256_max_ps(max01, max23);
+
+            __m128 max4 = _mm_max_ps(_mm256_extractf128_ps(maxAbs, 1), _mm256_castps256_ps128(maxAbs));
+            max4 = _mm_max_ps(max4, _mm_movehl_ps(max4, max4));
+            max4 = _mm_max_ss(max4, _mm_shuffle_ps(max4, max4, 1));
+            const float maxScalar = _mm_cvtss_f32(max4);
+
+            const float scale = maxScalar / 127.f;
+            *scale_ptr++ = scale;
+
+            const float inverse_scale = (maxScalar != 0.0f) ? 127.f / maxScalar : 0.0f;
+            const __m256 mul = _mm256_set1_ps(inverse_scale);
+
+            const __m256i i0 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v0, mul), _MM_ROUND_NEAREST));
+            const __m256i i1 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v1, mul), _MM_ROUND_NEAREST));
+            const __m256i i2 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v2, mul), _MM_ROUND_NEAREST));
+            const __m256i i3 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v3, mul), _MM_ROUND_NEAREST));
+
+            const __m128i p0 = _mm_packs_epi32(_mm256_castsi256_si128(i0), _mm256_extractf128_si256(i0, 1));
+            const __m128i p1 = _mm_packs_epi32(_mm256_castsi256_si128(i1), _mm256_extractf128_si256(i1, 1));
+            const __m128i p2 = _mm_packs_epi32(_mm256_castsi256_si128(i2), _mm256_extractf128_si256(i2, 1));
+            const __m128i p3 = _mm_packs_epi32(_mm256_castsi256_si128(i3), _mm256_extractf128_si256(i3, 1));
+
+            const __m128i q0 = _mm_packs_epi16(p0, p1);
+            const __m128i q1 = _mm_packs_epi16(p2, p3);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(blob), q0);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(blob + 16), q1);
+
+            const __m256i sum_16_epi16 = _mm256_add_epi16(
+                _mm256_cvtepi8_epi16(q0), _mm256_cvtepi8_epi16(q1));
+            const __m256i sum_8_epi32 = _mm256_madd_epi16(one_16_epi16, sum_16_epi16);
+            *AScaledBlkSum++ = scale * hsum_8_epi32(sum_8_epi32);
+            blob += 32;
+        }
+        if (k == CountK) {
+            return;
+        }
+        A += k;
+        CountK -= k;
+    }
+
     for (size_t k = 0; k < CountK; k += BlkLen) {
         const size_t step = std::min(BlkLen, CountK - k);
 

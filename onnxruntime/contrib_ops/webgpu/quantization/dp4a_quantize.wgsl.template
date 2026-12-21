@@ -7,12 +7,24 @@
 
 #use .getByOffset .setByOffset
 #param combined_output
+#param fp32_scales
 
-fn store_scale(index: u32, scale: input_a_element_t) {
+fn quantize(values: input_a_value_t, scale: input_a_element_t) -> u32 {
+    // Keep the packed values identical to standalone DP4A when sharing the activation.
+    return pack4x8snorm(vec4<f32>(values / scale));
+}
+
+fn write_scale(index: u32, scale: input_a_element_t) {
 #if combined_output
-  output.setByOffset(uniforms.output_size + index, bitcast<u32>(f32(scale / 127)));
+    output.setByOffset(uniforms.output_size + index, bitcast<u32>(f32(scale / 127.0)));
+#elif fp32_scales
+    let wide_scale = f32(scale) / 127.0;
+    // Match standalone DP4A at normal FP16 magnitudes. Store a wider scale
+    // when the FP16 division would produce a subnormal or round to zero.
+    let min_normal_f16 = 0x1p-14f;
+    scales.setByOffset(index, select(wide_scale, f32(scale / 127.0), wide_scale >= min_normal_f16));
 #else
-  scales.setByOffset(index, scale / 127);
+    scales.setByOffset(index, scale / 127.0);
 #endif
 }
 
@@ -36,12 +48,11 @@ $MAIN {
     }
     let max_temp = max(max_val.xy, max_val.zw);
     let scale = max(max_temp[0], max_temp[1]);
-    let norm_a = local_a/scale;
-    output.setByOffset(global_idx, pack4x8snorm(vec4<f32>(norm_a)));
+    output.setByOffset(global_idx, quantize(local_a, scale));
     if (local_idx % 32 == 0)
     {
       // 127 is the max value of signed int8 [-127,127] used by pack4x8snorm for 1.0f.
-      store_scale(workgroup_idx * 2 + local_idx / 32, scale);
+      write_scale(workgroup_idx * 2 + local_idx / 32, scale);
     }
   } else if (sg_size > 32) {
     let local_a = readInput(global_idx);
@@ -57,10 +68,9 @@ $MAIN {
       return;
     }
     let scale = max_val;
-    let norm_a = local_a / scale;
-    output.setByOffset(global_idx, pack4x8snorm(vec4<f32>(norm_a)));
+    output.setByOffset(global_idx, quantize(local_a, scale));
     if (local_idx % 32 == 0) {
-      store_scale(workgroup_idx * 2 + local_idx / 32, scale);
+      write_scale(workgroup_idx * 2 + local_idx / 32, scale);
     }
   } else if (sg_size == 16) {
     let local_a = readInput(global_idx);
@@ -82,12 +92,11 @@ $MAIN {
     }
     let max_temp = max(max_val.xy, max_val.zw);
     let scale = max(max_temp[0], max_temp[1]);
-    let norm_a = local_a/scale;
-    output.setByOffset(global_idx, pack4x8snorm(vec4<f32>(norm_a)));
+    output.setByOffset(global_idx, quantize(local_a, scale));
     if (local_idx % 32 == 0)
     {
       // 127 is the max value of signed int8 [-127,127] used by pack4x8snorm for 1.0f.
-      store_scale(workgroup_idx * 2 + local_idx / 32, scale);
+      write_scale(workgroup_idx * 2 + local_idx / 32, scale);
     }
   } else {
     let local_row = local_idx / 32u;
@@ -107,12 +116,11 @@ $MAIN {
     }
     let max_temp = max(max_val.xy, max_val.zw);
     let scale = max(max_temp[0], max_temp[1]);
-    let norm_a = a_values[local_row][local_col]/scale;
-    output.setByOffset(global_idx, pack4x8snorm(vec4<f32>(norm_a)));
+    output.setByOffset(global_idx, quantize(a_values[local_row][local_col], scale));
     if (local_col == 0u)
     {
       // 127 is the max value of signed int8 [-127,127] used by pack4x8snorm for 1.0f.
-      store_scale(workgroup_idx * 2 + local_row, scale);
+      write_scale(workgroup_idx * 2 + local_row, scale);
     }
   }
 }

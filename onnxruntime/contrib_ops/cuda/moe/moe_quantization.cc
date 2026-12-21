@@ -17,6 +17,7 @@
 #include "core/common/float8.h"
 #include "cutlass/numeric_types.h"
 #include "core/common/safeint.h"
+#include "core/providers/cuda/decode_active_rows.h"
 #include "core/providers/cuda/math/unary_elementwise_ops_impl.h"
 #include "contrib_ops/cuda/moe/qmoe_kernels.h"
 #include "contrib_ops/cuda/moe/qmoe_offload_plan.h"
@@ -150,7 +151,7 @@ std::optional<onnxruntime::llm::cutlass_extensions::CutlassGemmConfig> PickPrefi
     }
     return std::nullopt;
   };
-  auto find_ampere = [&](CutlassTileConfig tile) -> std::optional<CutlassGemmConfig> {
+  auto find_ampere = [&](CutlassTileConfig tile, int exact_stages = 0) -> std::optional<CutlassGemmConfig> {
     // QMoE always dispatches with use_fused_moe=false (ENABLE_FUSED_GATED_ACTIVATION is false),
     // which uses DefaultGemmGrouped in moe_gemm_kernels_{fp16,bf16}.cu; under ORT_QUICK_BUILD
     // only stages==4 is instantiated for CtaShape{32,64}x128x64.
@@ -159,6 +160,7 @@ std::optional<onnxruntime::llm::cutlass_extensions::CutlassGemmConfig> PickPrefi
 #if defined(ORT_QUICK_BUILD)
       if (t.stages != 4) continue;
 #endif
+      if (exact_stages > 0 && t.stages != exact_stages) continue;
       if (!t.is_tma_warp_specialized && t.sm_version < 90 && t.tile_config_sm80 == tile &&
           (!best.has_value() || t.stages >= best->stages)) {
         best = t;
@@ -170,16 +172,25 @@ std::optional<onnxruntime::llm::cutlass_extensions::CutlassGemmConfig> PickPrefi
   // dispatcher rejects WarpShape32x64x64), so the lookup finds nothing and the caller keeps its default tactic.
   const CutlassTileConfig mid_tile = weight_only ? CutlassTileConfig::CtaShape64x128x64_WarpShape64x32x64
                                                  : CutlassTileConfig::CtaShape64x128x64_WarpShape32x64x64;
+  // For weight-only 64x128x64 on 99 KB smem GPUs (SM86/89/120), stages=3 achieves 2 CTAs/SM occupancy while keeping
+  // a 3-stage async pipeline, beating both stages=4 (1 CTA/SM) and stages=2.
+  const int preferred_wo_stages = weight_only ? 3 : 0;
   std::optional<CutlassGemmConfig> pick;
   if (rows_per_expert >= 100.0) {
     pick = is_fc2 ? find_tma(CutlassTileConfigSM90::CtaShape128x64x128B, ClusterShape::ClusterShape_2x1x1)
                   : find_tma(CutlassTileConfigSM90::CtaShape128x256x128B, ClusterShape::ClusterShape_2x1x1);
+    if (!pick.has_value() && preferred_wo_stages > 0) {
+      pick = find_ampere(mid_tile, preferred_wo_stages);
+    }
     if (!pick.has_value()) {
       pick = find_ampere(mid_tile);
     }
   } else if (rows_per_expert >= 24.0) {
     if (is_fc2) {
       pick = find_tma(CutlassTileConfigSM90::CtaShape128x64x128B, ClusterShape::ClusterShape_2x1x1);
+    }
+    if (!pick.has_value() && preferred_wo_stages > 0) {
+      pick = find_ampere(mid_tile, preferred_wo_stages);
     }
     if (!pick.has_value()) {
       pick = find_ampere(mid_tile);
@@ -411,6 +422,36 @@ QMoE::QMoE(const OpKernelInfo& op_kernel_info) : CudaKernel(op_kernel_info), MoE
   if (ReadCudaSessionOption(op_kernel_info, kOrtSessionOptionsCudaDisableMoeGemvTc,
                             "ORT_DISABLE_MOE_GEMV_TC", 0, 0, 1) != 0) {
     moe_tc_min_rows_ = 0;
+  }
+  if (const auto w4a8_cfg = op_kernel_info.GetConfigOptions().GetConfigEntry(kQMoEW4A8PrefillConfig);
+      w4a8_cfg.has_value() && !w4a8_cfg->empty()) {
+    std::string val = *w4a8_cfg;
+    std::transform(val.begin(), val.end(), val.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (val == "auto") {
+      w4a8_prefill_min_rows_ = -1;
+      w4a8_prefill_act_mode_ = 2;
+    } else if (val == "0" || val == "off" || val == "false" || val == "disabled") {
+      w4a8_prefill_min_rows_ = 0;
+    } else if (val == "1" || val == "on" || val == "true" || val == "hybrid") {
+      w4a8_prefill_min_rows_ = 128;
+      w4a8_prefill_act_mode_ = 2;
+    } else if (val == "row" || val == "per_row") {
+      w4a8_prefill_min_rows_ = 128;
+      w4a8_prefill_act_mode_ = 0;
+    } else if (val == "group" || val == "per_group") {
+      w4a8_prefill_min_rows_ = 128;
+      w4a8_prefill_act_mode_ = 1;
+    } else {
+      char* end = nullptr;
+      const long parsed = std::strtol(val.c_str(), &end, 10);
+      ORT_ENFORCE(end != val.c_str() && *end == '\0' && parsed >= 0 && parsed <= std::numeric_limits<int>::max(),
+                  kQMoEW4A8PrefillConfig,
+                  " must be 'auto', '0'/'off', '1'/'on'/'hybrid', 'row', 'group', or a non-negative integer, got '",
+                  *w4a8_cfg, "'.");
+      w4a8_prefill_min_rows_ = static_cast<int>(parsed);
+      w4a8_prefill_act_mode_ = 2;
+    }
   }
   const auto configured_disable_int3_tc_prefill =
       op_kernel_info.GetConfigOptions().GetConfigEntry(kQMoEDisableInt3TensorCorePrefillConfig);
@@ -3044,6 +3085,8 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
   }
 
   quant_params.tensor_core_min_rows = moe_tc_min_rows_;
+  quant_params.w4a8_prefill_min_rows = w4a8_prefill_min_rows_;
+  quant_params.w4a8_prefill_act_mode = w4a8_prefill_act_mode_;
   Tensor* output = context->Output(0, input->Shape());
 
   // ---------------------------------------------------------------------------
@@ -3338,6 +3381,7 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
 #else
     constexpr bool routing_snapshot_active = false;
 #endif
+    const int64_t* d_active_rows = (num_rows <= 8) ? onnxruntime::cuda::CapturedDecodeActiveRows(stream) : nullptr;
     if (!has_offload_full_view && routing_type_ == 0 && fp4_gemv_fused_route && use_raw_nvfp4_gemv &&
         nvfp4_weights_row_major_ && sm_ >= 90 &&
         !routing_snapshot_active && router_probs->DataType() == input->DataType() && (is_fp16 || is_bf16)) {
@@ -3345,12 +3389,12 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
         fused_route_launched = LaunchFusedRouteMaps(
             static_cast<const half*>(router_probs->DataRaw()), expert_scales, expert_indices, p_r2u,
             unpermuted_row_to_permuted_row, p_exp, p_efto, static_cast<int>(num_rows), num_experts,
-            static_cast<int>(k_), normalize_routing_weights_, fp4_gemv_pdl, stream);
+            static_cast<int>(k_), normalize_routing_weights_, fp4_gemv_pdl, stream, d_active_rows);
       } else {
         fused_route_launched = LaunchFusedRouteMaps(
             static_cast<const __nv_bfloat16*>(router_probs->DataRaw()), expert_scales, expert_indices, p_r2u,
             unpermuted_row_to_permuted_row, p_exp, p_efto, static_cast<int>(num_rows), num_experts,
-            static_cast<int>(k_), normalize_routing_weights_, fp4_gemv_pdl, stream);
+            static_cast<int>(k_), normalize_routing_weights_, fp4_gemv_pdl, stream, d_active_rows);
       }
     }
     IAllocatorUniquePtr<int> blocked_expert_counts;

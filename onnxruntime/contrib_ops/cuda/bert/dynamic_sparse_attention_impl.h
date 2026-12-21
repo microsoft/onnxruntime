@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <functional>
+
 #include <cuda_runtime.h>
 
 #include "contrib_ops/cpu/bert/dynamic_sparse_attention_parameters.h"
@@ -84,6 +86,7 @@ struct DynamicSparseAttentionData {
   const T* q_norm_weight = nullptr;
   const T* k_norm_weight = nullptr;
   const T* head_sink = nullptr;
+  const T* output_gate = nullptr;
   T* prepared_query = nullptr;
   T* present_key = nullptr;
   T* present_value = nullptr;
@@ -94,6 +97,8 @@ struct DynamicSparseAttentionData {
   bool query_fp16 = false;
   bool key_fp16 = false;
   bool value_fp16 = false;
+  bool rotary_fp32 = false;
+  bool norm_fp32 = false;
   bool prefill_kernel = true;
   bool prefill_int8_tc = false;
   bool decode_int8_tc = false;
@@ -145,7 +150,8 @@ Status LaunchDynamicSparseAttention(
     const DynamicSparseAttentionData<T>& data,
     bool initialize_key_cache,
     bool initialize_value_cache,
-    const cudaDeviceProp& device_prop);
+    const cudaDeviceProp& device_prop,
+    const std::function<void*(size_t)>& allocate_union_workspace);
 
 }  // namespace cuda
 }  // namespace contrib

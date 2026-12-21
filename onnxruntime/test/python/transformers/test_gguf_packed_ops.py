@@ -4,6 +4,7 @@
 import contextlib
 import ctypes
 import gc
+import json
 import os
 import re
 import struct
@@ -12,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import numpy as np
@@ -87,6 +89,66 @@ def _cuda_compute_capability():
 
 def _cuda_bf16_supported():
     return _cuda_compute_capability()[0] >= 8
+
+
+def _cuda_provider_has_sm90_wgmma():
+    if sys.platform == "win32":
+        return False
+    paths = set()
+    try:
+        with open("/proc/self/maps", encoding="utf-8") as maps_file:
+            for line in maps_file:
+                parts = line.split()
+                if len(parts) >= 6 and parts[-1].endswith(".so") and "onnxruntime" in parts[-1]:
+                    paths.add(parts[-1])
+    except OSError:
+        return False
+    required_symbols = (
+        b"MatMulPackedBf16Sm90WgmmaKernel",
+        b"MoEPackedFc1SwiGLUSm90WgmmaKernel",
+        b"MoEPackedFc2Sm90WgmmaKernel",
+    )
+    for path in paths:
+        try:
+            with open(path, "rb") as binary:
+                data = binary.read()
+        except OSError:
+            continue
+        if all(sym in data for sym in required_symbols):
+            try:
+                res = subprocess.run(
+                    ["cuobjdump", "--list-elf", path],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=10,
+                )
+                if res.returncode == 0:
+                    return "sm_90a" in res.stdout
+            except (OSError, subprocess.TimeoutExpired):
+                # Fall back to symbol check when cuobjdump is absent or slow.
+                return True
+            return True
+    return False
+
+
+def _profile_cuda_kernels(model, feeds, allow_unrounded_gemv=None):
+    with tempfile.TemporaryDirectory() as directory:
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = 1
+        options.enable_profiling = True
+        options.profile_file_prefix = str(Path(directory) / "packed_prof")
+        options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+        if allow_unrounded_gemv is not None:
+            options.add_session_config_entry("ep.cuda.matmul_packed_allow_unrounded_gemv", allow_unrounded_gemv)
+        session = ort.InferenceSession(
+            model.SerializeToString(), sess_options=options, providers=["CUDAExecutionProvider"]
+        )
+        session.disable_fallback()
+        out = session.run(None, feeds)[0]
+        events = json.loads(Path(session.end_profiling()).read_text(encoding="utf-8"))
+        names = [event["name"] for event in events if "block_x" in event.get("args", {})]
+        return out, names
 
 
 class _CuMemLocation(ctypes.Structure):
@@ -226,7 +288,7 @@ class _CudaDriverBuffer:
             self.ptr.value = 0
 
 
-def _run_cuda_bound(session, inputs, output_shape, output_dtype, output_offset=2):
+def _run_cuda_bound(session, inputs, output_shape, output_dtype, output_offset=2, *, output_name="Y"):
     binding = session.io_binding()
     owners = []
     item_size = 4 if output_dtype == TensorProto.FLOAT else 2
@@ -240,7 +302,9 @@ def _run_cuda_bound(session, inputs, output_shape, output_dtype, output_offset=2
             owners.append(owner)
             binding.bind_input(name, "cuda", 0, dtype, values.shape, owner.data_ptr() + offset)
         output_storage = ort.OrtValue.ortvalue_from_numpy(np.zeros(output_nbytes, dtype=np.uint8), "cuda", 0)
-        binding.bind_output("Y", "cuda", 0, output_dtype, output_shape, output_storage.data_ptr() + output_offset)
+        binding.bind_output(
+            output_name, "cuda", 0, output_dtype, output_shape, output_storage.data_ptr() + output_offset
+        )
         binding.synchronize_inputs()
         session.run_with_iobinding(binding)
         binding.synchronize_outputs()
@@ -258,7 +322,9 @@ def _run_cuda_bound(session, inputs, output_shape, output_dtype, output_offset=2
             binding.bind_input(name, "cuda", dev_id, dtype, values.shape, owner.data_ptr() + offset)
         output_storage = _CudaDriverBuffer(output_nbytes, dev_id)
         output_storage.copy_from_numpy(np.zeros(output_nbytes, dtype=np.uint8))
-        binding.bind_output("Y", "cuda", dev_id, output_dtype, output_shape, output_storage.data_ptr() + output_offset)
+        binding.bind_output(
+            output_name, "cuda", dev_id, output_dtype, output_shape, output_storage.data_ptr() + output_offset
+        )
         _CudaDriverBuffer.sync()
         session.run_with_iobinding(binding)
         _CudaDriverBuffer.sync()
@@ -364,7 +430,7 @@ def _dequantize_weights(raw, k, gtype):
     return result.reshape(*raw.shape[:-1], k)
 
 
-def _matmul_model(k, n, row_bytes, gtype, dtype=TensorProto.BFLOAT16):
+def _matmul_model(k, n, row_bytes, gtype, dtype=TensorProto.BFLOAT16, *, activation="none"):
     return _model(
         [
             helper.make_node("Cast", ["A_f32"], ["A_typed"], to=int(dtype)),
@@ -376,6 +442,7 @@ def _matmul_model(k, n, row_bytes, gtype, dtype=TensorProto.BFLOAT16):
                 K=k,
                 N=n,
                 packed_type=gtype,
+                activation_type=activation,
             ),
             helper.make_node("Cast", ["Y_typed"], ["Y_f32"], to=int(TensorProto.FLOAT)),
         ],
@@ -1033,6 +1100,62 @@ class TestGgufPackedOps(unittest.TestCase):
                         ref = _round_to_dtype(a @ target.T, dtype)
                         np.testing.assert_allclose(got, ref, rtol=1e-2, atol=1e-2)
 
+    def test_matmul_packed_sm90_wgmma(self):
+        if sys.platform == "win32" or _cuda_compute_capability() != (9, 0):
+            self.skipTest("Requires a CUDA build with Hopper SM90a kernels")
+        rng = np.random.default_rng(20261116)
+        dtype = TensorProto.BFLOAT16
+        # Ensure CUDA provider is loaded before inspecting loaded binary for SM90a WGMMA kernels.
+        probe_raw = _make_synthetic_gguf_rows(rng, 256, 256, 8, 32, 34, quant_scale=2**-8)
+        _session(_matmul_model(256, 256, probe_raw.shape[1], 8, dtype), "CUDAExecutionProvider", "0")
+        if not _cuda_provider_has_sm90_wgmma():
+            self.skipTest("CUDA provider was built without Hopper SM90a WGMMA kernels")
+
+        for gtype, block_elems, block_bytes, k, n, row_counts in (
+            (14, 256, 210, 2560, 6144, (9, 17)),  # Q6_K split-K, 4-byte-aligned rows
+            (14, 256, 210, 2304, 6144, (17,)),  # Q6_K split-K, 1890-byte rows
+            (8, 32, 34, 4096, 2561, (9, 17, 33, 64)),  # Q8_0 split-K (M<=32 intentional fallback, M>32 WGMMA)
+            (8, 32, 34, 256, 32768, (9, 17, 33, 64)),  # Q8_0 direct write
+            (14, 256, 210, 256, 16640, (9, 17, 33)),  # Q6_K direct write across kMaxM=16,32,64
+        ):
+            raw = _make_synthetic_gguf_rows(rng, n, k, gtype, block_elems, block_bytes, quant_scale=2**-8)
+            weights = _round_to_dtype(_dequantize_weights(raw, k, gtype), dtype)
+            activations = ("none", "relu2", "silu") if gtype == 8 else ("none",)
+            models = {act: _matmul_model(k, n, raw.shape[1], gtype, dtype, activation=act) for act in activations}
+            sessions = {act: _session(model, "CUDAExecutionProvider", "0") for act, model in models.items()}
+            for m in row_counts:
+                a = _round_to_dtype(rng.standard_normal((m, k), dtype=np.float32) * 0.2, dtype)
+                product = _round_to_dtype(a @ weights.T, dtype)
+                for act, session in sessions.items():
+                    with self.subTest(gtype=gtype, k=k, n=n, m=m, activation=act):
+                        ref = product
+                        if act == "relu2":
+                            ref = np.maximum(product, 0) ** 2
+                        elif act == "silu":
+                            ref = product / (1.0 + np.exp(-product))
+                        got = session.run(None, {"A_f32": a, "B": raw})[0]
+                        # Squaring in relu2 doubles a 1-ULP BF16 matmul rounding difference (~0.78% -> ~1.6-2.0%),
+                        # and silu's >1 slope can amplify a 1-ULP BF16 product difference slightly above 1%.
+                        rtol = 2.5e-2 if act == "relu2" else (1.5e-2 if act == "silu" else 1e-2)
+                        np.testing.assert_allclose(got, _round_to_dtype(ref, dtype), rtol=rtol, atol=2e-3)
+
+        # Verify unaligned B storage (1-byte offset) exercises LoadQ8_0Half128Stage<false> on WGMMA paths.
+        for k, n, m in ((256, 16640, 17), (4096, 2561, 33)):
+            with self.subTest(unaligned_q8_0=True, k=k, n=n, m=m):
+                raw = _make_synthetic_gguf_rows(rng, n, k, 8, 32, 34, quant_scale=2**-8)
+                weights = _round_to_dtype(_dequantize_weights(raw, k, 8), dtype)
+                model = _bound_matmul_model(k, n, raw.shape[1], 8, dtype)
+                session = _session(model, "CUDAExecutionProvider", "0")
+                a = _round_to_dtype(rng.standard_normal((m, k), dtype=np.float32) * 0.2, dtype)
+                got = _run_cuda_bound(
+                    session,
+                    {"A": (dtype, _activation_storage(a, dtype), 0), "B": (TensorProto.UINT8, raw, 1)},
+                    (m, n),
+                    dtype,
+                )
+                ref = _round_to_dtype(a @ weights.T, dtype)
+                np.testing.assert_allclose(got, ref, rtol=1e-2, atol=2e-3)
+
     def test_matmul_packed_weight_rounding_across_dispatch(self):
         k = 32
         for dtype in self.activation_dtypes:
@@ -1206,7 +1329,18 @@ class TestGgufPackedOps(unittest.TestCase):
             session.run(None, inputs)
 
     def _check_moe(
-        self, num_experts, hidden_size, inter_size, dtype, formats, row_counts, normalize, quant_scale=2**-7, top_k=4
+        self,
+        num_experts,
+        hidden_size,
+        inter_size,
+        dtype,
+        formats,
+        row_counts,
+        normalize,
+        quant_scale=2**-7,
+        top_k=4,
+        *,
+        weight_offset=0,
     ):
         rng = np.random.default_rng(999)
         top_k = min(top_k, num_experts)
@@ -1239,9 +1373,19 @@ class TestGgufPackedOps(unittest.TestCase):
                 # High expert IDs check compact tile indexing and fill BF16 prefill subtiles.
                 logits[:, -8:] += 4.0
                 logits[0] = 0.0  # Exercise tie-breaking in both routing kernels.
-                got = session.run(
-                    None, {"X_f32": x, "R_f32": logits, "G": raw_weights[0], "U": raw_weights[1], "D": raw_weights[2]}
-                )[0]
+                inputs = {"X_f32": x, "R_f32": logits, "G": raw_weights[0], "U": raw_weights[1], "D": raw_weights[2]}
+                if weight_offset:
+                    bound_inputs = {
+                        name: (TensorProto.UINT8, value, weight_offset)
+                        if value.dtype == np.uint8
+                        else (TensorProto.FLOAT, value, 0)
+                        for name, value in inputs.items()
+                    }
+                    got = _run_cuda_bound(
+                        session, bound_inputs, (m, hidden_size), TensorProto.FLOAT, output_offset=0, output_name="Y_f32"
+                    )
+                else:
+                    got = session.run(None, inputs)[0]
                 ref = _moe_reference(x, logits, *weights, top_k, dtype, normalize)
                 self.assertEqual(got.shape, (m, hidden_size))
                 self.assertTrue(np.all(np.isfinite(got)))
@@ -1294,21 +1438,179 @@ class TestGgufPackedOps(unittest.TestCase):
         # (192 routes) take 32-route tiles with 512-element K chunks, and 520 rows (2080 routes) take 64-route tiles
         # with 256-element K chunks, so later chunks start past the first superblock. Every warp spans eight gate/up
         # rows: Q6_K rows are 4-byte aligned at hidden=512 but alternate at 768, as Q8_0 rows do at 800 but not at 768.
-        # Scales keep the weight spread near 0.04-0.08 for every type.
+        # Scales keep the weight spread near 0.04-0.08 for every type. The Q4_K/Q5_K case also covers the Q5_K
+        # down-projection decoder in 32- and 64-route FC2 tiles.
+        q4_k, q5_k = (12, 256, 144), (13, 256, 176)
         cases = (
-            ((14, 256, 210), 2**-14, 512),
-            ((14, 256, 210), 2**-14, 768),
-            ((8, 32, 34), 2**-11, 768),
-            ((8, 32, 34), 2**-11, 800),
-            ((12, 256, 144), 2**-13, 768),
-            ((11, 256, 110), 2**-10, 768),
-            ((21, 256, 110), 2**-11, 768),
+            (((14, 256, 210),) * 3, 2**-14, 512),
+            (((14, 256, 210),) * 3, 2**-14, 768),
+            (((8, 32, 34),) * 3, 2**-11, 768),
+            (((8, 32, 34),) * 3, 2**-11, 800),
+            ((q4_k,) * 3, 2**-13, 768),
+            ((q4_k, q4_k, q5_k), 2**-13, 768),
+            (((11, 256, 110),) * 3, 2**-10, 768),
+            (((21, 256, 110),) * 3, 2**-11, 768),
         )
-        for fmt, quant_scale, hidden in cases:
-            with self.subTest(gtype=fmt[0], hidden=hidden):
+        for formats, quant_scale, hidden in cases:
+            with self.subTest(formats=formats, hidden=hidden):
                 self._check_moe(
-                    16, hidden, 256, TensorProto.BFLOAT16, (fmt,) * 3, (48, 520), True, quant_scale=quant_scale
+                    16, hidden, 256, TensorProto.BFLOAT16, formats, (48, 520), True, quant_scale=quant_scale
                 )
+
+    def test_moe_packed_sm90_wgmma_prefill(self):
+        if sys.platform == "win32" or _cuda_compute_capability() != (9, 0):
+            self.skipTest("Requires a CUDA build with Hopper SM90a kernels")
+        f16 = (1, 1, 2)
+        q5_0 = (6, 32, 22)
+        q3_k = (11, 256, 110)
+        q4_k = (12, 256, 144)
+        q5_k = (13, 256, 176)
+        q6_k = (14, 256, 210)
+        iq2_xxs = (16, 256, 66)
+        iq2_xs = (17, 256, 74)
+        iq3_xxs = (18, 256, 98)
+        iq4_nl = (20, 32, 18)
+        iq2_s = (22, 256, 82)
+        iq4_xs = (23, 256, 136)
+        q2_0 = (42, 64, 18)
+        # Ensure CUDA provider is loaded before checking SM90a WGMMA build support.
+        self._check_moe(8, 512, 256, TensorProto.BFLOAT16, (q4_k, q4_k, q5_k), (161,), True, quant_scale=2**-12)
+        if not _cuda_provider_has_sm90_wgmma():
+            self.skipTest("CUDA provider was built without Hopper SM90a WGMMA kernels")
+
+        # 161 * 4 routes crosses both the >640 and >= num_experts*48 WGMMA thresholds; K=512 runs beyond
+        # the first quantization block in both stages. A byte offset selects unaligned loads.
+        for formats, inter_size, row_counts, offsets, quant_scale in (
+            ((q4_k, q4_k, q5_k), 512, (161,), (0, 1), 2**-12),
+            ((q5_k, q5_k, q6_k), 512, (161,), (0, 1), 2**-13),
+            ((q2_0, q2_0, q5_0), 512, (161,), (0,), 2**-5),
+            ((iq2_xxs, iq2_xxs, iq2_xxs), 512, (161,), (0, 1), 2**-10),
+            ((iq2_xs, iq2_xs, f16), 512, (161,), (0,), 2**-10),  # IQ2_XS FC1 + runtime-type (-1) FC2 via F16
+            ((iq2_xs, iq2_xs, q3_k), 512, (161,), (0,), 2**-10),  # Non-WGMMA Q3_K fallback parity
+            ((iq3_xxs, iq3_xxs, iq4_nl), 256, (161, 257), (0, 1), 2**-10),
+            ((iq2_s, iq2_s, iq3_xxs), 512, (161,), (0, 1), 2**-10),
+            ((iq4_xs, iq4_xs, iq2_s), 512, (161,), (0, 1), 2**-12),
+            ((iq2_s, iq4_xs, iq4_xs), 512, (161,), (1,), 2**-12),
+        ):
+            for offset in offsets:
+                with self.subTest(formats=formats, weight_offset=offset):
+                    self._check_moe(
+                        8,
+                        512,
+                        inter_size,
+                        TensorProto.BFLOAT16,
+                        formats,
+                        row_counts,
+                        True,
+                        quant_scale=quant_scale,
+                        weight_offset=offset,
+                    )
+
+    def test_sm90_wgmma_kernel_selection(self):
+        if sys.platform == "win32" or _cuda_compute_capability() != (9, 0):
+            self.skipTest("Requires Hopper SM90 CUDA device")
+        if os.environ.get("CUDA_FORCE_PTX_JIT") == "1":
+            self.skipTest("SM90a WGMMA kernels are intentionally disabled under CUDA_FORCE_PTX_JIT=1")
+        rng = np.random.default_rng(20261217)
+        dtype = TensorProto.BFLOAT16
+        probe_raw = _make_synthetic_gguf_rows(rng, 16640, 256, 14, 256, 210, quant_scale=2**-8)
+        probe_a = _round_to_dtype(rng.standard_normal((33, 256), dtype=np.float32) * 0.2, dtype)
+        _, probe_kernels = _profile_cuda_kernels(
+            _matmul_model(256, 16640, probe_raw.shape[1], 14, dtype), {"A_f32": probe_a, "B": probe_raw}, "0"
+        )
+        if not _cuda_provider_has_sm90_wgmma():
+            self.skipTest("CUDA provider was built without Hopper SM90a WGMMA kernels")
+        if not probe_kernels:
+            self.skipTest("CUDA kernel profiling events are unavailable in this build/environment")
+
+        self.assertTrue(
+            any("MatMulPackedBf16Sm90WgmmaKernel" in name for name in probe_kernels),
+            f"Expected SM90 WGMMA kernel for Q6_K direct write, observed: {probe_kernels}",
+        )
+        for k, n, m, expect_wgmma in (
+            (4096, 2561, 17, False),  # Q8_0 split-K intentional M<=32 fallback
+            (4096, 2561, 33, True),  # Q8_0 split-K WGMMA
+            (256, 32768, 17, True),  # Q8_0 direct write WGMMA
+        ):
+            raw = _make_synthetic_gguf_rows(rng, n, k, 8, 32, 34, quant_scale=2**-8)
+            a = _round_to_dtype(rng.standard_normal((m, k), dtype=np.float32) * 0.2, dtype)
+            _, kernel_names = _profile_cuda_kernels(
+                _matmul_model(k, n, raw.shape[1], 8, dtype), {"A_f32": a, "B": raw}, "0"
+            )
+            used_wgmma = any("MatMulPackedBf16Sm90WgmmaKernel" in name for name in kernel_names)
+            self.assertEqual(
+                used_wgmma,
+                expect_wgmma,
+                f"Unexpected WGMMA selection for Q8_0 k={k} n={n} m={m}: {kernel_names}",
+            )
+
+        q4_k = (12, 256, 144)
+        q5_k = (13, 256, 176)
+        formats = (q4_k, q4_k, q5_k)
+        raw_weights = [
+            _make_synthetic_gguf_rows(rng, 8 * out_sz, k_sz, gtype, bel, bbytes, 2**-12).reshape(8, out_sz, -1)
+            for out_sz, k_sz, (gtype, bel, bbytes) in zip((512, 512, 512), (512, 512, 512), formats, strict=True)
+        ]
+        model = _moe_model(8, 512, 512, 4, dtype, [f[0] for f in formats], [w.shape[-1] for w in raw_weights], True)
+        x = rng.standard_normal((161, 512), dtype=np.float32) * 0.2
+        logits = rng.standard_normal((161, 8), dtype=np.float32)
+        _, moe_kernels = _profile_cuda_kernels(
+            model, {"X_f32": x, "R_f32": logits, "G": raw_weights[0], "U": raw_weights[1], "D": raw_weights[2]}
+        )
+        self.assertTrue(
+            any("MoEPackedFc1SwiGLUSm90WgmmaKernel" in name for name in moe_kernels),
+            f"Expected SM90 WGMMA FC1 kernel, observed: {moe_kernels}",
+        )
+        self.assertTrue(
+            any("MoEPackedFc2Sm90WgmmaKernel" in name for name in moe_kernels),
+            f"Expected SM90 WGMMA FC2 kernel, observed: {moe_kernels}",
+        )
+
+    def test_sm90_wgmma_ptx_jit_fallback(self):
+        if sys.platform == "win32" or _cuda_compute_capability() != (9, 0):
+            self.skipTest("Requires Hopper SM90 CUDA device")
+        # Run in an isolated subprocess with CUDA_FORCE_PTX_JIT=1 to confirm both MatMulPacked and MoEPacked
+        # gracefully fall back to the generic BF16 path when 90a-real cubin images have no PTX.
+        if os.environ.get("_ORT_TEST_SM90_PTX_JIT_CHILD") != "1":
+            env = os.environ.copy()
+            env["CUDA_FORCE_PTX_JIT"] = "1"
+            env["_ORT_TEST_SM90_PTX_JIT_CHILD"] = "1"
+            subprocess.run(
+                [sys.executable, __file__, "TestGgufPackedOps.test_sm90_wgmma_ptx_jit_fallback"],
+                env=env,
+                check=True,
+            )
+            return
+
+        rng = np.random.default_rng(20261216)
+        dtype = TensorProto.BFLOAT16
+        # Verify the CUDA provider actually includes PTX for the generic BF16 path; cubin-only local builds
+        # (e.g. CMAKE_CUDA_ARCHITECTURES="90" without virtual PTX) cannot run any kernel under CUDA_FORCE_PTX_JIT=1.
+        tiny_raw = _make_synthetic_gguf_rows(rng, 32, 256, 8, 32, 34, quant_scale=2**-8)
+        try:
+            _session(_matmul_model(256, 32, tiny_raw.shape[1], 8, dtype), "CUDAExecutionProvider", "0")
+        except Exception as exc:
+            if "no kernel image is available" in str(exc).lower():
+                self.skipTest("CUDA provider was built without PTX for generic BF16 kernels")
+            raise
+
+        # Eligible MatMulPacked WGMMA shape (Q8_0 direct write)
+        k, n, m = 256, 16640, 17
+        raw = _make_synthetic_gguf_rows(rng, n, k, 8, 32, 34, quant_scale=2**-8)
+        weights = _round_to_dtype(_dequantize_weights(raw, k, 8), dtype)
+        a = _round_to_dtype(rng.standard_normal((m, k), dtype=np.float32) * 0.2, dtype)
+        got, mm_kernels = _profile_cuda_kernels(
+            _matmul_model(k, n, raw.shape[1], 8, dtype), {"A_f32": a, "B": raw}, "0"
+        )
+        np.testing.assert_allclose(got, _round_to_dtype(a @ weights.T, dtype), rtol=1e-2, atol=2e-3)
+        if mm_kernels:
+            self.assertFalse(
+                any("Sm90Wgmma" in name for name in mm_kernels), f"Unexpected SM90 kernel under PTX JIT: {mm_kernels}"
+            )
+
+        # Decode + prefill WGMMA-eligible MoEPacked shapes
+        q4_k = (12, 256, 144)
+        self._check_moe(8, 512, 512, dtype, (q4_k, q4_k, q4_k), (1, 161), True, quant_scale=2**-12)
 
     def test_gather_packed_unaligned_weights(self):
         rng = np.random.default_rng(44)
@@ -1740,6 +2042,173 @@ class TestGgufPackedOps(unittest.TestCase):
                         got = _run_cuda_bound(session, inputs, (m, hidden_size), dtype)
                         ref = _moe_reference(x, logits, *weights, 2, dtype, True)
                         np.testing.assert_allclose(got, ref, rtol=2e-2, atol=2e-3)
+
+    def test_matmul_nbits_prefill_offset_bindings(self):
+        # Prefill (M = 512) MatMulNBits with the default dispatch options reaches the fpA_intB CUTLASS GEMM on most
+        # GPUs (including SM120, where W8A8 also starts at M = 512 but needs aligned rows). A and Y bound at an
+        # element offset must give the same result as aligned bindings instead of failing CUTLASS's alignment check.
+        rng = np.random.default_rng(1002)
+        m, n, k, block = 512, 256, 512, 32
+        for bits in (4, 8):
+            q = rng.integers(0, 1 << bits, size=(n, k), dtype=np.uint8)
+            if bits == 4:
+                packed = (q[:, 0::2] | (q[:, 1::2] << 4)).astype(np.uint8).reshape(n, k // block, block // 2)
+            else:
+                packed = q.reshape(n, k // block, block)
+            for dtype in self.activation_dtypes:
+                scales = _round_to_dtype(rng.uniform(0.001, 0.004, size=(n, k // block)).astype(np.float32), dtype)
+                deq = (q.astype(np.float32) - (1 << (bits - 1))) * np.repeat(scales, block, axis=1)
+                scale_init = (
+                    helper.make_tensor("S", dtype, list(scales.shape), _f32_to_bf16_u16(scales).tobytes(), raw=True)
+                    if dtype == TensorProto.BFLOAT16
+                    else numpy_helper.from_array(scales.astype(np.float16), "S")
+                )
+                graph = helper.make_graph(
+                    [
+                        helper.make_node(
+                            "MatMulNBits",
+                            ["A", "B", "S"],
+                            ["Y"],
+                            domain="com.microsoft",
+                            K=k,
+                            N=n,
+                            bits=bits,
+                            block_size=block,
+                        )
+                    ],
+                    "matmul_nbits_offsets",
+                    [helper.make_tensor_value_info("A", dtype, ["M", k])],
+                    [helper.make_tensor_value_info("Y", dtype, ["M", n])],
+                    [numpy_helper.from_array(packed, "B"), scale_init],
+                )
+                model = helper.make_model(
+                    graph, opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)]
+                )
+                options = ort.SessionOptions()
+                options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+                options.add_session_config_entry("ep.cuda.fpa_intb_gemm", "1")
+                session = ort.InferenceSession(
+                    model.SerializeToString(), sess_options=options, providers=["CUDAExecutionProvider"]
+                )
+                a = rng.standard_normal((m, k), dtype=np.float32) * 0.5
+                ref = _round_to_dtype(a, dtype) @ deq.T
+                for offset in (0, 2):
+                    with self.subTest(bits=bits, dtype=dtype, offset=offset):
+                        got = _run_cuda_bound(
+                            session, {"A": (dtype, _activation_storage(a, dtype), offset)}, (m, n), dtype, offset
+                        )
+                        np.testing.assert_allclose(got, ref, rtol=3e-2, atol=3e-2)
+
+    def test_moe_packed_graph_replay_active_rows_output_alignment(self):
+        # Replays of a captured decode read the active row count from ep.cuda.decode_active_rows_ptr, and the router
+        # fills only the active rows. The finalize must skip the other rows both when the output is 16-byte aligned
+        # (vectorized finalize) and when it is only element-aligned (scalar finalize).
+        rng = np.random.default_rng(1001)
+        num_experts, hidden_size, inter_size, top_k, rows = 256, 256, 256, 2, 8
+        gtype, block_elements, block_bytes = 8, 32, 34
+        raw_weights, weights = [], []
+        for out_size, k in ((inter_size, hidden_size), (inter_size, hidden_size), (hidden_size, inter_size)):
+            raw = _make_synthetic_gguf_rows(rng, num_experts * out_size, k, gtype, block_elements, block_bytes)
+            raw = raw.reshape(num_experts, out_size, -1)
+            raw_weights.append(raw)
+            weights.append(_dequantize_weights(raw, k, gtype))
+        output_bytes = rows * hidden_size * 2
+        sentinel = 7.0
+        for dtype in self.activation_dtypes:
+            model = _model(
+                [
+                    helper.make_node(
+                        "MoEPacked",
+                        ["X", "R", "G", "U", "D"],
+                        ["Y"],
+                        domain="com.microsoft",
+                        k=top_k,
+                        normalize_routing_weights=1,
+                        activation_type="swiglu",
+                        gate_type=gtype,
+                        up_type=gtype,
+                        down_type=gtype,
+                    )
+                ],
+                [
+                    helper.make_tensor_value_info("X", dtype, [rows, hidden_size]),
+                    helper.make_tensor_value_info("R", dtype, [rows, num_experts]),
+                    *[
+                        helper.make_tensor_value_info(name, TensorProto.UINT8, list(raw.shape))
+                        for name, raw in zip(("G", "U", "D"), raw_weights, strict=True)
+                    ],
+                ],
+                [helper.make_tensor_value_info("Y", dtype, [rows, hidden_size])],
+            )
+            x = rng.standard_normal((rows, hidden_size), dtype=np.float32) * 0.2
+            logits = rng.standard_normal((rows, num_experts), dtype=np.float32)
+            inputs = {
+                "X": (dtype, _activation_storage(x, dtype)),
+                "R": (dtype, _activation_storage(logits, dtype)),
+                **{name: (TensorProto.UINT8, raw) for name, raw in zip(("G", "U", "D"), raw_weights, strict=True)},
+            }
+            sentinel_bytes = (
+                _activation_storage(np.full((rows, hidden_size), sentinel, dtype=np.float32), dtype)
+                .view(np.uint8)
+                .ravel()
+            )
+            for output_offset in (0, 2):
+                with self.subTest(dtype=dtype, output_offset=output_offset):
+                    options = ort.SessionOptions()
+                    options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+                    session = ort.InferenceSession(
+                        model.SerializeToString(),
+                        sess_options=options,
+                        providers=[("CUDAExecutionProvider", {"enable_cuda_graph": "1"})],
+                    )
+                    # Driver-API buffers work with both the in-tree and the plugin CUDA EP.
+                    binding = session.io_binding()
+                    owners = {}
+                    for name, (elem_type, raw_values) in inputs.items():
+                        values = np.ascontiguousarray(raw_values)
+                        owners[name] = _CudaDriverBuffer(values.nbytes)
+                        owners[name].copy_from_numpy(values)
+                        binding.bind_input(name, "cuda", 0, elem_type, list(values.shape), owners[name].data_ptr())
+                    output_storage = _CudaDriverBuffer(output_bytes + 16)
+                    binding.bind_output(
+                        "Y", "cuda", 0, dtype, [rows, hidden_size], output_storage.data_ptr() + output_offset
+                    )
+                    word = _CudaDriverBuffer(8)
+                    run_options = ort.RunOptions()
+                    run_options.add_run_config_entry("ep.cuda.decode_active_rows_ptr", str(word.data_ptr()))
+
+                    def run(
+                        active_word,
+                        word=word,
+                        output_storage=output_storage,
+                        session=session,
+                        binding=binding,
+                        run_options=run_options,
+                        output_offset=output_offset,
+                        sentinel_bytes=sentinel_bytes,
+                        dtype=dtype,
+                    ):
+                        word.copy_from_numpy(np.array([active_word], dtype=np.int64))
+                        storage = np.zeros(output_bytes + 16, dtype=np.uint8)
+                        storage[output_offset : output_offset + output_bytes] = sentinel_bytes
+                        output_storage.copy_from_numpy(storage)
+                        _CudaDriverBuffer.sync()
+                        session.run_with_iobinding(binding, run_options)
+                        _CudaDriverBuffer.sync()
+                        raw = output_storage.to_numpy_u8()[output_offset : output_offset + output_bytes]
+                        if dtype == TensorProto.BFLOAT16:
+                            return _bf16_u16_to_f32(raw.view(np.uint16)).reshape(rows, hidden_size)
+                        return raw.view(np.float16).astype(np.float32).reshape(rows, hidden_size)
+
+                    # Warm-up runs and the capture compute every row.
+                    for _ in range(3):
+                        run(0)
+                    for active_word in (5, 2, 7, 0, 256 + 3, 1):
+                        active = active_word if 0 < active_word < rows else rows
+                        got = run(active_word)
+                        ref = _moe_reference(x[:active], logits[:active], *weights, top_k, dtype, True)
+                        np.testing.assert_allclose(got[:active], ref, rtol=2e-2, atol=2e-3, err_msg=f"{active_word=}")
+                        np.testing.assert_array_equal(got[active:], sentinel, err_msg=f"{active_word=}")
 
     def _require_moe_offload(self):
         # MoE offload requires SM80+, which is exactly when BF16 activations are enabled for this suite.
@@ -3969,6 +4438,718 @@ class TestGgufPackedOps(unittest.TestCase):
             self.assertTrue(np.isfinite(results[str(rows)]).all())
             self.assertGreater(float(np.max(np.abs(results[str(rows)]))), 0.0)
         np.savez(output_path, **results)
+
+    def test_moe_packed_bf16_kquant_fc2_pipe_parity(self):
+        """BF16 SM90+ MoEPacked FC2 TMA+PDL pipe dispatch across Q4_K (12), Q5_K (13), and Q6_K (14)."""
+        cap = _cuda_compute_capability()
+        if cap is None or cap[0] < 9 or TensorProto.BFLOAT16 not in self.activation_dtypes:
+            self.skipTest("Requires CUDA SM90+ with BF16 support")
+        output_path = os.environ.get("_ORT_PACKED_TEST_OUTPUT")
+        if output_path is None:
+            disabled, enabled = _run_cuda_mode_subprocesses(
+                f"{type(self).__name__}.{self._testMethodName}",
+                ("ORT_MOE_PACKED_DECODE_PIPE", "ORT_MOE_PACKED_SM120A_DECODE_PIPE", "ORT_MOE_PACKED_ALLGPU_PIPE"),
+            )
+            self.assertEqual(disabled.keys(), enabled.keys())
+            # GetMoEPackedPipeDevice() rejects the pipe when the build has no sm_90+ image for this device, so both
+            # subprocesses then run the same fallback and produce identical bits.
+            if all(np.array_equal(enabled[case], disabled[case]) for case in disabled):
+                self.skipTest("MoEPacked FC2 pipe did not dispatch (no compatible sm_90+ kernel image)")
+            for case in disabled:
+                with self.subTest(case=case):
+                    ref = disabled[case]
+                    got = enabled[case]
+                    rel_l2 = np.linalg.norm(got - ref) / np.linalg.norm(ref)
+                    self.assertLess(rel_l2, 0.005)
+                    np.testing.assert_allclose(got, ref, rtol=1e-2, atol=5e-3 + 0.002 * np.max(np.abs(ref)))
+            return
+
+        rng = np.random.default_rng(2051)
+        dtype = TensorProto.BFLOAT16
+        # >= 128 experts and inter_size % 256 == 0 enter MoEPackedFc2PipeKernel on SM90+.
+        num_experts, hidden_size, inter_size, top_k = 128, 512, 512, 8
+        results = {}
+        for g_fmt, d_fmt in (
+            ((12, 256, 144), (12, 256, 144)),  # Q4_K FC1 + Q4_K FC2 pipe
+            ((12, 256, 144), (13, 256, 176)),  # Q4_K FC1 + Q5_K FC2 pipe
+            ((12, 256, 144), (14, 256, 210)),  # Q4_K FC1 + Q6_K (PipeQ6KHalf) FC2 pipe
+        ):
+            g_raw = _make_synthetic_gguf_rows(
+                rng, num_experts * inter_size, hidden_size, *g_fmt, quant_scale=2**-9
+            ).reshape(num_experts, inter_size, -1)
+            u_raw = _make_synthetic_gguf_rows(
+                rng, num_experts * inter_size, hidden_size, *g_fmt, quant_scale=2**-9
+            ).reshape(num_experts, inter_size, -1)
+            d_raw = _make_synthetic_gguf_rows(
+                rng, num_experts * hidden_size, inter_size, *d_fmt, quant_scale=2**-9
+            ).reshape(num_experts, hidden_size, -1)
+            model = _moe_model(
+                num_experts,
+                hidden_size,
+                inter_size,
+                top_k,
+                dtype,
+                (g_fmt[0], g_fmt[0], d_fmt[0]),
+                (g_raw.shape[-1], u_raw.shape[-1], d_raw.shape[-1]),
+                True,
+            )
+            sess = _session(model, "CUDAExecutionProvider")
+            for m in (1, 8):
+                with self.subTest(down_type=d_fmt[0], m=m):
+                    x = _round_to_dtype(rng.standard_normal((m, hidden_size), dtype=np.float32) * 0.25, dtype)
+                    logits = rng.standard_normal((m, num_experts), dtype=np.float32)
+                    got = sess.run(None, {"X_f32": x, "R_f32": logits, "G": g_raw, "U": u_raw, "D": d_raw})[0]
+                    self.assertTrue(np.isfinite(got).all())
+                    self.assertGreater(float(np.max(np.abs(got))), 0.0)
+                    results[f"d{d_fmt[0]}_m{m}"] = got
+            del sess
+            gc.collect()
+        np.savez(output_path, **results)
+
+    def test_matmul_packed_q8_0_w8a8_prefill(self):
+        """Opt-in SM120/SM89 Q8_0 W8A8 INT8 TC prefill: opt-in gating, tolerance, chunking, NaN/tiny rows, fallbacks."""
+        cap = _cuda_compute_capability()
+        if cap not in ((12, 0), (8, 9)) or TensorProto.BFLOAT16 not in self.activation_dtypes:
+            self.skipTest("Requires CUDA SM120 or SM89 with BF16 support")
+
+        def _make_q8_0_model(n, k, raw_b):
+            graph = helper.make_graph(
+                [
+                    helper.make_node("Cast", ["A_f32"], ["A"], to=int(TensorProto.BFLOAT16)),
+                    helper.make_node(
+                        "MatMulPacked",
+                        ["A", "B"],
+                        ["Y"],
+                        domain="com.microsoft",
+                        K=k,
+                        N=n,
+                        packed_type=8,
+                    ),
+                    helper.make_node("Cast", ["Y"], ["Y_f32"], to=int(TensorProto.FLOAT)),
+                ],
+                "matmul_packed_q8_0_w8a8",
+                [helper.make_tensor_value_info("A_f32", TensorProto.FLOAT, ["M", k])],
+                [helper.make_tensor_value_info("Y_f32", TensorProto.FLOAT, ["M", n])],
+                [numpy_helper.from_array(raw_b, "B")],
+            )
+            return helper.make_model(
+                graph, opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)]
+            )
+
+        def _make_session(model, w8a8_opt=None, deterministic=False, cuda_graph=False):
+            so = ort.SessionOptions()
+            so.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+            if w8a8_opt is not None:
+                so.add_session_config_entry("ep.cuda.matmul_packed_q8_w8a8_prefill", w8a8_opt)
+            so.use_deterministic_compute = deterministic
+            prov = [("CUDAExecutionProvider", {"enable_cuda_graph": "1"})] if cuda_graph else ["CUDAExecutionProvider"]
+            # The kernel falls back to ORT_MATMUL_PACKED_Q8_W8A8_PREFILL when the session option is absent; pin it off
+            # so the default sessions stay on the BF16 path.
+            with mock.patch.dict(os.environ, {"ORT_MATMUL_PACKED_Q8_W8A8_PREFILL": "0"}):
+                return ort.InferenceSession(model.SerializeToString(), sess_options=so, providers=prov)
+
+        rng = np.random.default_rng(2052)
+        n, k = 128, 128
+        raw_b = _make_synthetic_gguf_rows(rng, n, k, 8, 32, 34, quant_scale=2**-7)
+        # Introduce varied per-block scales across columns (1e-4 to 1e-1).
+        b_blocks = raw_b.reshape(n, k // 32, 34).copy()
+        scales_f16 = rng.uniform(1e-4, 1e-1, size=(n, k // 32)).astype(np.float16)
+        b_blocks[:, :, :2] = scales_f16.view(np.uint8).reshape(n, k // 32, 2)
+        raw_b = b_blocks.reshape(n, -1)
+        w_ref = _round_to_dtype(_dequantize_weights(raw_b, k, 8), TensorProto.BFLOAT16)
+        model = _make_q8_0_model(n, k, raw_b)
+
+        # Invalid option value must fail session creation.
+        with self.assertRaisesRegex(Exception, "ep.cuda.matmul_packed_q8_w8a8_prefill"):
+            _make_session(model, w8a8_opt="yes")
+
+        sess_default = _make_session(model)
+        sess_w8a8 = _make_session(model, w8a8_opt="1")
+        sess_det = _make_session(model, w8a8_opt="1", deterministic=True)
+
+        # 1) Default (opt-out) and deterministic fallback preserve exact BF16-rounded numerics on high-dynamic-range rows.
+        a_hdr = np.zeros((512, k), dtype=np.float32)
+        a_hdr[:, 0] = 32768.0
+        a_hdr[:, 1] = 1.0
+        # Build unit Q8_0 weight selecting element 1 with scale 1.0 (element 0 = 0, element 1 = 1).
+        hdr_b = np.zeros((16, k // 32, 34), dtype=np.uint8)
+        hdr_b[:, :, :2] = np.array([1.0], dtype=np.float16).view(np.uint8)
+        hdr_b[:, 0, 2 + 1] = 1
+        hdr_model = _make_q8_0_model(16, k, hdr_b.reshape(16, -1))
+        out_def = _make_session(hdr_model).run(None, {"A_f32": a_hdr})[0]
+        out_opt_off = _make_session(hdr_model, w8a8_opt="0").run(None, {"A_f32": a_hdr})[0]
+        out_det = _make_session(hdr_model, w8a8_opt="1", deterministic=True).run(None, {"A_f32": a_hdr})[0]
+        out_w8a8 = _make_session(hdr_model, w8a8_opt="1").run(None, {"A_f32": a_hdr})[0]
+        np.testing.assert_allclose(out_def, 1.0, atol=0.0, rtol=0.0)
+        np.testing.assert_allclose(out_opt_off, 1.0, atol=0.0, rtol=0.0)
+        np.testing.assert_allclose(out_det, 1.0, atol=0.0, rtol=0.0)
+        if ", cuda-plugin-ep=" in ort.get_build_info() or any(
+            device.ep_name == "CUDAExecutionProvider" for device in ort.get_ep_devices()
+        ):
+            np.testing.assert_array_equal(out_w8a8, out_opt_off)
+            return
+        # W8A8 actually dispatched on opt-in (row-wise INT8 rounds 1.0 relative to 32768.0 to 0).
+        np.testing.assert_allclose(out_w8a8, 0.0, atol=0.0, rtol=0.0)
+
+        # 2) Dispatch boundary (M=511 BF16 vs M=512 W8A8) with varied block scales (W8A8 relative L2 tolerance < 3%).
+        for m in (511, 512):
+            with self.subTest(m=m):
+                a = _round_to_dtype(rng.standard_normal((m, k), dtype=np.float32) * 0.5, TensorProto.BFLOAT16)
+                ref = a @ w_ref.T
+                got = sess_w8a8.run(None, {"A_f32": a})[0]
+                got_def = sess_default.run(None, {"A_f32": a})[0]
+                rel_l2 = np.linalg.norm(got - ref) / np.linalg.norm(ref)
+                if m < 512:
+                    np.testing.assert_array_equal(got, got_def)
+                    self.assertLess(rel_l2, 0.01)
+                else:
+                    self.assertLess(rel_l2, 0.03)
+                    self.assertFalse(np.array_equal(got, got_def))
+
+        # 3) Exceptional inputs: tiny finite BF16 row (max = 2^-125 -> 127/max overflows FP32) and NaN activation row.
+        a_exc = _round_to_dtype(rng.standard_normal((512, k), dtype=np.float32) * 0.5, TensorProto.BFLOAT16)
+        a_exc[0, :] = np.float32(2.0**-125)
+        a_exc[1, 3] = np.nan
+        got_exc = sess_w8a8.run(None, {"A_f32": a_exc})[0]
+        self.assertTrue(np.isfinite(got_exc[0]).all())
+        self.assertGreater(float(np.max(np.abs(got_exc[0]))), 0.0)
+        self.assertTrue(np.isnan(got_exc[1]).all())
+        self.assertTrue(np.isfinite(got_exc[2:]).all())
+
+        # 4) NaN Q8_0 weight block scale propagates NaN into that output column.
+        nan_b = b_blocks.copy()
+        nan_b[0, 0, :2] = np.array([np.nan], dtype=np.float16).view(np.uint8)
+        sess_nan_w = _make_session(_make_q8_0_model(n, k, nan_b.reshape(n, -1)), w8a8_opt="1")
+        a_ok = _round_to_dtype(rng.standard_normal((512, k), dtype=np.float32) * 0.5, TensorProto.BFLOAT16)
+        got_nan_w = sess_nan_w.run(None, {"A_f32": a_ok})[0]
+        self.assertTrue(np.isnan(got_nan_w[:, 0]).all())
+        self.assertTrue(np.isfinite(got_nan_w[:, 1:]).all())
+
+        # BF16 fallback for exceptional rows/columns preserves signed infinity. The finite dot must not overflow
+        # while applying the W8A8 scales: 64 * 2^120 * 2^-7 = 2^119.
+        inf_b = np.ones((16, 2, 34), dtype=np.uint8)
+        inf_b[:, :, :2] = np.array([2**-7], dtype=np.float16).view(np.uint8)
+        inf_b[0, 0, :2] = np.array([np.inf], dtype=np.float16).view(np.uint8)
+        inf_model = _make_q8_0_model(16, 64, inf_b.reshape(16, -1))
+        a_inf = np.ones((512, 64), dtype=np.float32)
+        a_inf[0, 0] = np.inf
+        a_inf[1, 0] = -np.inf
+        a_inf[2, :] = 2**120
+        got_inf = _make_session(inf_model, w8a8_opt="1").run(None, {"A_f32": a_inf})[0]
+        ref_inf = _make_session(inf_model, w8a8_opt="0").run(None, {"A_f32": a_inf})[0]
+        np.testing.assert_array_equal(got_inf[:3], ref_inf[:3])
+        np.testing.assert_array_equal(got_inf[:, 0], ref_inf[:, 0])
+        self.assertTrue(np.isposinf(got_inf[0, 1]))
+        self.assertTrue(np.isneginf(got_inf[1, 1]))
+        self.assertTrue(np.isposinf(got_inf[3, 0]))
+        np.testing.assert_array_equal(got_inf[2, 1:], np.full(15, 2.0**119, dtype=np.float32))
+
+        # 5) Multi-chunk M: N=131072, K=64 caps C buffer at 128 MiB -> 256 rows/chunk (2 chunks at M=512).
+        big_n, small_k = 131072, 64
+        big_b = np.zeros((big_n, small_k // 32, 34), dtype=np.uint8)
+        big_b[:, :, :2] = np.array([0.0625], dtype=np.float16).view(np.uint8)
+        big_b[:, :, 2:] = np.int8(2).view(np.uint8)
+        sess_big = _make_session(_make_q8_0_model(big_n, small_k, big_b.reshape(big_n, -1)), w8a8_opt="1")
+        a_big = np.ones((512, small_k), dtype=np.float32)
+        got_big = sess_big.run(None, {"A_f32": a_big})[0]
+        np.testing.assert_allclose(got_big, 8.0, rtol=1e-2, atol=1e-2)
+
+        # 6) A graph-enabled session must use the BF16 path from the first warm-up through replay.
+        sess_cg = _make_session(hdr_model, w8a8_opt="1", cuda_graph=True)
+        in_buf = _CudaDriverBuffer(a_hdr.nbytes)
+        in_buf.copy_from_numpy(a_hdr)
+        out_buf = _CudaDriverBuffer(out_def.nbytes)
+        binding = sess_cg.io_binding()
+        binding.bind_input("A_f32", "cuda", 0, np.float32, list(a_hdr.shape), in_buf.data_ptr())
+        binding.bind_output("Y_f32", "cuda", 0, np.float32, list(out_def.shape), out_buf.data_ptr())
+        for phase in ("first warm-up", "second warm-up", "capture", "replay"):
+            with self.subTest(phase=phase):
+                sess_cg.run_with_iobinding(binding)
+                got_cg = out_buf.to_numpy_u8().view(np.float32).reshape(out_def.shape)
+                np.testing.assert_array_equal(got_cg, out_def)
+        del sess_default, sess_w8a8, sess_det, sess_nan_w, sess_big, sess_cg
+        gc.collect()
+
+
+def _dequantize_ptq1_0_ref(raw: np.ndarray, k: int) -> np.ndarray:
+    """Independent reference decoder matching PrismML ggml dequantize_row_ptq1_0."""
+    assert k % 128 == 0
+    rows = raw.shape[0]
+    nb = k // 128
+    assert raw.shape == (rows, nb * 28)
+    pow3 = (1, 3, 9, 27, 81)
+    out = np.empty((rows, k), dtype=np.float32)
+    for r in range(rows):
+        for b in range(nb):
+            blk = raw[r, b * 28 : (b + 1) * 28]
+            qs = blk[:24].astype(np.uint16)
+            qh = blk[24:26].astype(np.uint16)
+            d = float(blk[26:28].view("<f2")[0].astype(np.float32))
+            base = b * 128
+            for n, p3 in enumerate(pow3):
+                q = (qs[:16] * p3) & 0xFF
+                out[r, base + n * 16 : base + (n + 1) * 16] = (((q * 3) >> 8).astype(np.int32) - 1) * d
+            for n, p3 in enumerate(pow3):
+                q = (qs[16:24] * p3) & 0xFF
+                out[r, base + 80 + n * 8 : base + 80 + (n + 1) * 8] = (((q * 3) >> 8).astype(np.int32) - 1) * d
+            for n in range(4):
+                p3 = pow3[n]
+                q = (qh * p3) & 0xFF
+                out[r, base + 120 + n * 2 : base + 120 + (n + 1) * 2] = (((q * 3) >> 8).astype(np.int32) - 1) * d
+    return out
+
+
+def _sylvester_hadamard_ref(x: np.ndarray, block_size: int, pre=None, post=None) -> np.ndarray:
+    orig_shape = x.shape
+    k = orig_shape[-1]
+    assert k % block_size == 0
+    y = x.astype(np.float32).reshape(-1, k).copy()
+    if pre is not None:
+        y *= pre.astype(np.float32)[None, :]
+    y_blk = y.reshape(-1, block_size)
+    h = 1
+    while h < block_size:
+        y_view = y_blk.reshape(-1, block_size // (2 * h), 2, h)
+        a = y_view[:, :, 0, :].copy()
+        b = y_view[:, :, 1, :].copy()
+        y_view[:, :, 0, :] = a + b
+        y_view[:, :, 1, :] = a - b
+        h *= 2
+    y *= np.float32(block_size**-0.5)
+    if post is not None:
+        y *= post.astype(np.float32)[None, :]
+    return y.reshape(orig_shape)
+
+
+class TestPtq1AndFastWalshHadamard(unittest.TestCase):
+    def test_ptq1_gather_packed_cpu_and_cuda_match_reference(self):
+        rng = np.random.default_rng(20261130)
+        k, vocab = 256, 7
+        raw = _make_synthetic_gguf_rows(rng, vocab, k, 143, 128, 28, quant_scale=0.125)
+        # Ensure exhaustive byte coverage in block 0 across 0..255.
+        for r in range(vocab):
+            raw[r, :26] = np.arange(r * 37, r * 37 + 26, dtype=np.uint8)
+        ref_table = _dequantize_ptq1_0_ref(raw, k)
+        indices = np.array([3, 0, -1, vocab + 2, 6, 1], dtype=np.int64)
+        safe_idx = np.where((indices >= 0) & (indices < vocab), indices, 0)
+
+        providers = ["CPUExecutionProvider"]
+        if "CUDAExecutionProvider" in ort.get_available_providers():
+            providers.append("CUDAExecutionProvider")
+
+        for provider in providers:
+            for out_dt in (TensorProto.FLOAT, TensorProto.FLOAT16, TensorProto.BFLOAT16):
+                if (
+                    provider == "CUDAExecutionProvider"
+                    and out_dt == TensorProto.BFLOAT16
+                    and not _cuda_bf16_supported()
+                ):
+                    continue
+                model = _gather_model(vocab, k, raw.shape[1], 143, dtype=out_dt)
+                sess = _session(model, provider)
+                got = sess.run(None, {"W": raw, "I": indices})[0]
+                expected = ref_table[safe_idx]
+                if out_dt != TensorProto.FLOAT:
+                    expected = _round_to_dtype(expected, out_dt)
+                np.testing.assert_array_equal(got, expected)
+
+    def test_ptq1_matmul_packed_cuda_decode_and_prefill(self):
+        if "CUDAExecutionProvider" not in ort.get_available_providers():
+            self.skipTest("Requires CUDAExecutionProvider")
+        rng = np.random.default_rng(20261131)
+        k, n = 512, 37
+        raw = _make_synthetic_gguf_rows(rng, n, k, 143, 128, 28, quant_scale=2**-5)
+        ref_w = _dequantize_ptq1_0_ref(raw, k)
+        dtypes = [TensorProto.FLOAT16]
+        if _cuda_bf16_supported():
+            dtypes.append(TensorProto.BFLOAT16)
+
+        for dtype in dtypes:
+            w_typed = _round_to_dtype(ref_w, dtype)
+            for m in (1, 2, 3, 4, 8, 16, 48, 128, 160):
+                for act in ("none", "silu"):
+                    nodes = [
+                        helper.make_node("Cast", ["A_f32"], ["A_typed"], to=int(dtype)),
+                        helper.make_node(
+                            "MatMulPacked",
+                            ["A_typed", "B"],
+                            ["Y_typed"],
+                            domain="com.microsoft",
+                            K=k,
+                            N=n,
+                            packed_type=143,
+                            activation_type=act,
+                        ),
+                        helper.make_node("Cast", ["Y_typed"], ["Y"], to=int(TensorProto.FLOAT)),
+                    ]
+                    model = _model(
+                        nodes,
+                        [
+                            helper.make_tensor_value_info("A_f32", TensorProto.FLOAT, ["M", k]),
+                            helper.make_tensor_value_info("B", TensorProto.UINT8, [n, raw.shape[1]]),
+                        ],
+                        [helper.make_tensor_value_info("Y", TensorProto.FLOAT, ["M", n])],
+                    )
+                    sess = _session(model, "CUDAExecutionProvider")
+                    a = _round_to_dtype(rng.standard_normal((m, k), dtype=np.float32) * 0.25, dtype)
+                    got = sess.run(None, {"A_f32": a, "B": raw})[0]
+                    ref = a @ w_typed.T
+                    if act == "silu":
+                        v = _round_to_dtype(ref, dtype)
+                        ref = v / (1.0 + np.exp(-v))
+                    ref = _round_to_dtype(ref, dtype)
+                    atol = 2e-2 if dtype == TensorProto.BFLOAT16 else 4e-3
+                    np.testing.assert_allclose(got, ref, rtol=1e-2, atol=atol)
+
+            # Also verify output_dtype=FLOAT on both decode (M=3) and BM=128 prefill (M=128)
+            for m in (3, 128):
+                nodes = [
+                    helper.make_node("Cast", ["A_f32"], ["A_typed"], to=int(dtype)),
+                    helper.make_node(
+                        "MatMulPacked",
+                        ["A_typed", "B"],
+                        ["Y"],
+                        domain="com.microsoft",
+                        K=k,
+                        N=n,
+                        packed_type=143,
+                        output_dtype=int(TensorProto.FLOAT),
+                    ),
+                ]
+                model = _model(
+                    nodes,
+                    [
+                        helper.make_tensor_value_info("A_f32", TensorProto.FLOAT, ["M", k]),
+                        helper.make_tensor_value_info("B", TensorProto.UINT8, [n, raw.shape[1]]),
+                    ],
+                    [helper.make_tensor_value_info("Y", TensorProto.FLOAT, ["M", n])],
+                )
+                sess = _session(model, "CUDAExecutionProvider")
+                a = _round_to_dtype(rng.standard_normal((m, k), dtype=np.float32) * 0.25, dtype)
+                got = sess.run(None, {"A_f32": a, "B": raw})[0]
+                ref = a @ w_typed.T
+                atol = 2e-2 if dtype == TensorProto.BFLOAT16 else 4e-3
+                np.testing.assert_allclose(got, ref, rtol=1e-2, atol=atol)
+
+    def test_ptq1_matmul_packed_cuda_multi_cta_shapes(self):
+        if "CUDAExecutionProvider" not in ort.get_available_providers():
+            self.skipTest("Requires CUDAExecutionProvider")
+        rng = np.random.default_rng(20261133)
+        # K / 128 = 10 exercises the GEMV epilogue tail; N = 200 spans several partial GEMV/MMQ CTAs.
+        k, n = 1280, 200
+        raw = _make_synthetic_gguf_rows(rng, n, k, 143, 128, 28, quant_scale=2**-6)
+        ref_w = _dequantize_ptq1_0_ref(raw, k)
+        dtypes = [TensorProto.FLOAT16]
+        if _cuda_bf16_supported():
+            dtypes.append(TensorProto.BFLOAT16)
+        for dtype in dtypes:
+            session = _session(_matmul_model(k, n, raw.shape[1], 143, dtype), "CUDAExecutionProvider")
+            w_typed = _round_to_dtype(ref_w, dtype)
+            for m in (1, 5, 8, 9, 65, 300):
+                with self.subTest(dtype=dtype, m=m):
+                    a = _round_to_dtype(rng.standard_normal((m, k), dtype=np.float32) * 0.25, dtype)
+                    got = session.run(None, {"A_f32": a, "B": raw})[0]
+                    ref = _round_to_dtype(a @ w_typed.T, dtype)
+                    atol = 3e-2 if dtype == TensorProto.BFLOAT16 else 8e-3
+                    np.testing.assert_allclose(got, ref, rtol=1e-2, atol=atol)
+
+    def test_ptq1_matmul_packed_cuda_stream_k(self):
+        if "CUDAExecutionProvider" not in ort.get_available_providers():
+            self.skipTest("Requires CUDAExecutionProvider")
+        # The stream-K choice is cached per process; run both forced stream-K (2) and pure tiling fallback (0)
+        # in child processes, verify dispatch directly via PTQ1_MMQ_DISPATCH, and compare both against the
+        # same NumPy reference.
+        mode = os.environ.get("ORT_MATMUL_PACKED_PTQ1_STREAMK")
+        if mode not in ("0", "2"):
+            for req_mode in ("2", "0"):
+                env = os.environ.copy()
+                env["ORT_MATMUL_PACKED_PTQ1_STREAMK"] = req_mode
+                env["ORT_MATMUL_PACKED_PTQ1_STREAMK_LOG"] = "1"
+                proc = subprocess.run(
+                    [sys.executable, __file__, "TestPtq1AndFastWalshHadamard.test_ptq1_matmul_packed_cuda_stream_k"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                if _cuda_bf16_supported():
+                    if req_mode == "2":
+                        self.assertIn("PTQ1_MMQ_DISPATCH stream_k=1", proc.stderr)
+                    else:
+                        self.assertIn("PTQ1_MMQ_DISPATCH stream_k=0", proc.stderr)
+                        self.assertNotIn("PTQ1_MMQ_DISPATCH stream_k=1", proc.stderr)
+            return
+        rng = np.random.default_rng(20261137)
+        # Uneven K-block ranges split tiles across CTAs (slot 0/1 partials and fix-up), plus partial M/N edge tiles.
+        for k, n, ms in ((2560, 1000, (9, 130, 300)), (384, 2048, (17, 200))):
+            raw = _make_synthetic_gguf_rows(rng, n, k, 143, 128, 28, quant_scale=2**-6)
+            ref_w = _dequantize_ptq1_0_ref(raw, k)
+            dtypes = [TensorProto.FLOAT16]
+            if _cuda_bf16_supported():
+                dtypes.append(TensorProto.BFLOAT16)
+            for dtype in dtypes:
+                session = _session(_matmul_model(k, n, raw.shape[1], 143, dtype), "CUDAExecutionProvider")
+                w_typed = _round_to_dtype(ref_w, dtype)
+                for m in ms:
+                    with self.subTest(mode=mode, k=k, n=n, dtype=dtype, m=m):
+                        a = _round_to_dtype(rng.standard_normal((m, k), dtype=np.float32) * 0.25, dtype)
+                        feed = {"A_f32": a, "B": raw}
+                        got = session.run(None, feed)[0]
+                        np.testing.assert_array_equal(session.run(None, feed)[0], got)
+                        ref = _round_to_dtype(a @ w_typed.T, dtype)
+                        atol = 3e-2 if dtype == TensorProto.BFLOAT16 else 8e-3
+                        np.testing.assert_allclose(got, ref, rtol=1e-2, atol=atol)
+
+    def test_ptq1_matmul_packed_cuda_propagates_non_finite_activations(self):
+        if "CUDAExecutionProvider" not in ort.get_available_providers():
+            self.skipTest("Requires CUDAExecutionProvider")
+        rng = np.random.default_rng(20261134)
+        k, n = 256, 48
+        raw = _make_synthetic_gguf_rows(rng, n, k, 143, 128, 28, quant_scale=2**-5)
+        session = _session(_matmul_model(k, n, raw.shape[1], 143, TensorProto.FLOAT16), "CUDAExecutionProvider")
+        for m in (1, 4, 16):
+            for bad in (np.nan, np.inf):
+                with self.subTest(m=m, bad=bad):
+                    a = _round_to_dtype(rng.standard_normal((m, k), dtype=np.float32) * 0.25, TensorProto.FLOAT16)
+                    a[0, 37] = bad
+                    got = session.run(None, {"A_f32": a, "B": raw})[0]
+                    self.assertFalse(np.any(np.isfinite(got[0])))
+                    self.assertTrue(np.all(np.isfinite(got[1:])))
+
+    def test_ptq1_matmul_packed_cuda_tiny_bf16_activations_and_long_hadamard(self):
+        if "CUDAExecutionProvider" not in ort.get_available_providers() or not _cuda_bf16_supported():
+            self.skipTest("Requires CUDAExecutionProvider with BF16 support")
+        rng = np.random.default_rng(20261138)
+        k, n = 1024, 64
+        raw = _make_synthetic_gguf_rows(rng, n, k, 143, 128, 28, quant_scale=2**-2)
+        ref_w = _round_to_dtype(_dequantize_ptq1_0_ref(raw, k), TensorProto.BFLOAT16)
+        sess_plain = _session(_matmul_model(k, n, raw.shape[1], 143, TensorProto.BFLOAT16), "CUDAExecutionProvider")
+        fused_model = _model(
+            [
+                helper.make_node("Cast", ["A_f32"], ["A"], to=int(TensorProto.BFLOAT16)),
+                helper.make_node(
+                    "MatMulPacked",
+                    ["A", "B"],
+                    ["Y_t"],
+                    domain="com.microsoft",
+                    K=k,
+                    N=n,
+                    packed_type=143,
+                    input_hadamard_block_size=1024,
+                ),
+                helper.make_node("Cast", ["Y_t"], ["Y"], to=int(TensorProto.FLOAT)),
+            ],
+            [
+                helper.make_tensor_value_info("A_f32", TensorProto.FLOAT, ["M", k]),
+                helper.make_tensor_value_info("B", TensorProto.UINT8, [n, raw.shape[1]]),
+            ],
+            [helper.make_tensor_value_info("Y", TensorProto.FLOAT, ["M", n])],
+        )
+        sess_fused = _session(fused_model, "CUDAExecutionProvider")
+        for m in (2, 16):
+            a = np.zeros((m, k), dtype=np.float32)
+            a[0, 0] = np.ldexp(1.0, -122)
+            a[1, 33] = -np.ldexp(1.0, -122)
+            got_plain = sess_plain.run(None, {"A_f32": a, "B": raw})[0]
+            ref_plain = _round_to_dtype(a @ ref_w.T, TensorProto.BFLOAT16)
+            self.assertTrue(np.all(np.isfinite(got_plain)))
+            np.testing.assert_allclose(got_plain, ref_plain, rtol=2e-2, atol=1e-34)
+            got_fused = sess_fused.run(None, {"A_f32": a, "B": raw})[0]
+            self.assertTrue(np.all(np.isfinite(got_fused)))
+        # M=65536 exceeds grid.y=65535 for QuantizePtq1MmqFwhtKernel and must fall back cleanly to scratch Hadamard.
+        a_long = np.zeros((65536, k), dtype=np.float32)
+        a_long[0, 0] = 0.25
+        a_long[-1, -1] = -0.25
+        got_long = sess_fused.run(None, {"A_f32": a_long, "B": raw})[0]
+        self.assertEqual(got_long.shape, (65536, n))
+        self.assertTrue(np.all(np.isfinite(got_long)))
+
+    def test_q4_0_matmul_packed_cuda_tensor_core_gemv(self):
+        if "CUDAExecutionProvider" not in ort.get_available_providers():
+            self.skipTest("Requires CUDAExecutionProvider")
+        rng = np.random.default_rng(20261135)
+        dtypes = [TensorProto.FLOAT16]
+        if _cuda_bf16_supported():
+            dtypes.append(TensorProto.BFLOAT16)
+        # N >= 256 and K >= 256 select the Q4_0 tensor-core GEMV; N = 300 leaves a partial 16-row tile.
+        # N = 8200 with K = 512 selects the 8-warp variant; K % 1024 == 0 selects the shared-memory staged variants.
+        for k, n in ((256, 300), (512, 8200), (2048, 300), (3072, 8200)):
+            raw = _make_synthetic_gguf_rows(rng, n, k, 2, 32, 18, quant_scale=2**-6)
+            weights = _dequantize_weights(raw, k, 2)
+            for dtype in dtypes:
+                session = _session(_matmul_model(k, n, raw.shape[1], 2, dtype), "CUDAExecutionProvider")
+                target = _round_to_dtype(weights, dtype)
+                for m in (1, 3, 8):
+                    with self.subTest(k=k, n=n, dtype=dtype, m=m):
+                        a = _round_to_dtype(rng.standard_normal((m, k), dtype=np.float32) * 0.2, dtype)
+                        got = session.run(None, {"A_f32": a, "B": raw})[0]
+                        ref = _round_to_dtype(a @ target.T, dtype)
+                        np.testing.assert_allclose(got, ref, rtol=1e-2, atol=1e-2)
+
+    def test_matmul_packed_input_hadamard_matches_separate_node(self):
+        if "CUDAExecutionProvider" not in ort.get_available_providers():
+            self.skipTest("Requires CUDAExecutionProvider")
+        rng = np.random.default_rng(20261136)
+        k = 2048
+        signs = rng.choice(np.array([-1.0, 1.0], dtype=np.float32), size=(k,))
+        dtypes = [TensorProto.FLOAT16]
+        if _cuda_bf16_supported():
+            dtypes.append(TensorProto.BFLOAT16)
+        # PTQ1_0 fuses a 1024-block transform into its activation quantizer (decode and prefill); other block sizes and
+        # Q4_0 / F16 weights apply it into scratch first.
+        cases = ((143, 128, 28, 200, 1024), (143, 128, 28, 200, 128), (2, 32, 18, 300, 1024), (1, 1, 2, 48, 1024))
+        for gtype, bel, bbytes, n, block in cases:
+            raw = _make_synthetic_gguf_rows(rng, n, k, gtype, bel, bbytes, quant_scale=2**-6)
+            for dtype in dtypes:
+                for use_signs in (True, False):
+                    graph_inputs = [
+                        helper.make_tensor_value_info("A_f32", TensorProto.FLOAT, ["M", k]),
+                        helper.make_tensor_value_info("B", TensorProto.UINT8, [n, raw.shape[1]]),
+                    ]
+                    if use_signs:
+                        graph_inputs.append(helper.make_tensor_value_info("S", TensorProto.FLOAT, [k]))
+                    output = [helper.make_tensor_value_info("Y", TensorProto.FLOAT, ["M", n])]
+                    fwht_inputs = ["A", "S"] if use_signs else ["A"]
+                    separate = _model(
+                        [
+                            helper.make_node("Cast", ["A_f32"], ["A"], to=int(dtype)),
+                            helper.make_node(
+                                "FastWalshHadamard", fwht_inputs, ["H"], domain="com.microsoft", block_size=block
+                            ),
+                            helper.make_node(
+                                "MatMulPacked", ["H", "B"], ["Y_t"], domain="com.microsoft", K=k, N=n, packed_type=gtype
+                            ),
+                            helper.make_node("Cast", ["Y_t"], ["Y"], to=int(TensorProto.FLOAT)),
+                        ],
+                        graph_inputs,
+                        output,
+                    )
+                    fused_inputs = ["A", "B"] + ([""] * 3 + ["S"] if use_signs else [])
+                    fused = _model(
+                        [
+                            helper.make_node("Cast", ["A_f32"], ["A"], to=int(dtype)),
+                            helper.make_node(
+                                "MatMulPacked",
+                                fused_inputs,
+                                ["Y_t"],
+                                domain="com.microsoft",
+                                K=k,
+                                N=n,
+                                packed_type=gtype,
+                                input_hadamard_block_size=block,
+                            ),
+                            helper.make_node("Cast", ["Y_t"], ["Y"], to=int(TensorProto.FLOAT)),
+                        ],
+                        graph_inputs,
+                        output,
+                    )
+                    sess_separate = _session(separate, "CUDAExecutionProvider")
+                    sess_fused = _session(fused, "CUDAExecutionProvider")
+                    for m in (1, 3, 8, 9, 130):
+                        with self.subTest(gtype=gtype, block=block, dtype=dtype, signs=use_signs, m=m):
+                            a = rng.standard_normal((m, k), dtype=np.float32) * 0.25
+                            feed = {"A_f32": a, "B": raw}
+                            if use_signs:
+                                feed["S"] = signs
+                            np.testing.assert_array_equal(
+                                sess_fused.run(None, feed)[0], sess_separate.run(None, feed)[0]
+                            )
+
+    def test_ptq1_rejected_by_moe_packed(self):
+        if "CUDAExecutionProvider" not in ort.get_available_providers():
+            self.skipTest("Requires CUDAExecutionProvider")
+        dtype = TensorProto.BFLOAT16 if _cuda_bf16_supported() else TensorProto.FLOAT16
+        k, inter, experts = 128, 128, 4
+        rb = (k // 128) * 28
+        model = _model(
+            [
+                helper.make_node(
+                    "MoEPacked",
+                    ["X", "R", "G", "U", "D"],
+                    ["Y"],
+                    domain="com.microsoft",
+                    k=2,
+                    activation_type="swiglu",
+                    gate_type=143,
+                    up_type=143,
+                    down_type=143,
+                )
+            ],
+            [
+                helper.make_tensor_value_info("X", dtype, [2, k]),
+                helper.make_tensor_value_info("R", TensorProto.FLOAT, [2, experts]),
+                helper.make_tensor_value_info("G", TensorProto.UINT8, [experts, inter, rb]),
+                helper.make_tensor_value_info("U", TensorProto.UINT8, [experts, inter, rb]),
+                helper.make_tensor_value_info("D", TensorProto.UINT8, [experts, k, rb]),
+            ],
+            [helper.make_tensor_value_info("Y", dtype, [2, k])],
+        )
+        with self.assertRaisesRegex(Exception, "unsupported|gate_type"):
+            _session(model, "CUDAExecutionProvider")
+
+    def test_fast_walsh_hadamard_cpu_and_cuda(self):
+        rng = np.random.default_rng(20261132)
+        providers = ["CPUExecutionProvider"]
+        if "CUDAExecutionProvider" in ort.get_available_providers():
+            providers.append("CUDAExecutionProvider")
+
+        for block_size, k in ((16, 64), (128, 384), (1024, 5120), (4096, 4096)):
+            x = (rng.standard_normal((2, 3, k)) * 0.5).astype(np.float32)
+            pre = rng.choice(np.array([-1.0, 1.0], dtype=np.float32), size=(k,))
+            post = rng.choice(np.array([-1.0, 1.0], dtype=np.float32), size=(k,))
+            for use_pre, use_post in ((True, False), (False, True), (True, True), (False, False)):
+                for dtype in (TensorProto.FLOAT, TensorProto.FLOAT16, TensorProto.BFLOAT16):
+                    x_typed = x if dtype == TensorProto.FLOAT else _round_to_dtype(x, dtype)
+                    ref = _sylvester_hadamard_ref(
+                        x_typed, block_size, pre if use_pre else None, post if use_post else None
+                    )
+                    if dtype != TensorProto.FLOAT:
+                        ref = _round_to_dtype(ref, dtype)
+                    op_inputs = ["X_typed"]
+                    if use_pre or use_post:
+                        op_inputs.append("PRE" if use_pre else "")
+                    if use_post:
+                        op_inputs.append("POST")
+                    nodes = [
+                        helper.make_node("Cast", ["X"], ["X_typed"], to=int(dtype)),
+                        helper.make_node(
+                            "FastWalshHadamard",
+                            op_inputs,
+                            ["Y_typed"],
+                            domain="com.microsoft",
+                            block_size=block_size,
+                        ),
+                        helper.make_node("Cast", ["Y_typed"], ["Y"], to=int(TensorProto.FLOAT)),
+                    ]
+                    graph_inputs = [helper.make_tensor_value_info("X", TensorProto.FLOAT, ["B", "S", k])]
+                    if use_pre:
+                        graph_inputs.append(helper.make_tensor_value_info("PRE", TensorProto.FLOAT, [k]))
+                    if use_post:
+                        graph_inputs.append(helper.make_tensor_value_info("POST", TensorProto.FLOAT, [k]))
+                    model = _model(
+                        nodes,
+                        graph_inputs,
+                        [helper.make_tensor_value_info("Y", TensorProto.FLOAT, ["B", "S", k])],
+                    )
+                    feed = {"X": x_typed}
+                    if use_pre:
+                        feed["PRE"] = pre
+                    if use_post:
+                        feed["POST"] = post
+                    for provider in providers:
+                        if (
+                            provider == "CUDAExecutionProvider"
+                            and dtype == TensorProto.BFLOAT16
+                            and not _cuda_bf16_supported()
+                        ):
+                            continue
+                        sess = _session(model, provider)
+                        got = sess.run(None, feed)[0]
+                        atol = 1e-5 if dtype == TensorProto.FLOAT else (2e-2 if dtype == TensorProto.BFLOAT16 else 2e-3)
+                        np.testing.assert_allclose(got, ref, rtol=1e-3, atol=atol)
+                    # Only test all dtypes/modes thoroughly on block_size=1024; sample float16/float32 on others for speed.
+                    if block_size != 1024 and dtype == TensorProto.FLOAT16:
+                        break
 
 
 if __name__ == "__main__":

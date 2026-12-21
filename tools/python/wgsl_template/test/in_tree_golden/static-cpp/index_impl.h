@@ -17,21 +17,21 @@
 // Helper templates
 
 namespace wgsl_detail {
-template <typename T, typename = std::enable_if_t<std::is_integral_v<T>>>
+template <typename T>
 std::string pass_as_string(T&& v) {
-  return std::to_string(std::forward<T>(v));
+  if constexpr (std::is_integral_v<std::remove_reference_t<T>>) {
+    return std::to_string(std::forward<T>(v));
+  } else {
+    return std::string(std::forward<T>(v));
+  }
 }
 template <typename...>
 std::string_view pass_as_string(std::string_view sv) {
   return sv;
 }
-template <typename T>
-std::string pass_as_string(T&& v) {
-  return std::forward<T>(v);
-}
 }  // namespace wgsl_detail
 
-#include "wgsl_template_gen/string_table.h"  // f0a381776674df71572e12a3998a0be3180a94c88cee1c426960e2874cc58dbb
+#include "wgsl_template_gen/string_table.h"  // fd2765ec16b704754ee2594db0293b2d6a44f79d535dee6514d9345ddc594ee7
 
 // Include template implementations
 
@@ -39,10 +39,11 @@ std::string pass_as_string(T&& v) {
 #include "wgsl_template_gen/generated/math/subgroup_matrix_gemm_8x16x16.h"  // 4251accac15bcce4e64a1ec7582de07ee5626d6cfe05527a9187586ade097870
 #include "wgsl_template_gen/generated/math/subgroup_matrix_matmul.h"  // 5dcff381d5a7d9f19cad40b104960a96aeaee33f2495ea855156f0e5038d3f71
 #include "wgsl_template_gen/generated/nn/conv_transpose3d.h"  // 5c0d5a5048e20c6042d8df2a969b7c52e4a50ea469f84db8b50dc0fa7a191abd
-#include "wgsl_template_gen/generated/nn/im2col_matmul.h"  // 5114275515c4f3ceb31a0ab7f0e5a76e3d5823351b7a358ad3dd33e90a9441fe
-#include "wgsl_template_gen/generated/nn/subgroup_matrix_conv_8x16x16.h"  // 20e218adc808cb25df07b9028fddf7fc5af6ceb63e6264216bee262dfe1dd808
-#include "wgsl_template_gen/generated/tensor/oihw_to_ohwi.h"  // 35c0fdf6c6fad156a1cca57beaa319324ffbe2bbeb4809b03db113dc65033d20
-#include "wgsl_template_gen/generated/tensor/pad.h"  // ff18f8cb088efea730dbd70dbea70372d4518e0547fcb0850c979fafa3eac7e7
+#include "wgsl_template_gen/generated/nn/im2col_matmul.h"  // 38e5b457fc323dcb7d5d2d0583d765ac72e2fad58d847b567c0e9a1f4f5aebe8
+#include "wgsl_template_gen/generated/nn/subgroup_matrix_conv_8x16x16.h"  // 73151020174e1ef70d5d0a0d6e54e7b2ab29f505a01fce60f87ef191338294ff
+#include "wgsl_template_gen/generated/nn/subgroup_matrix_conv_staged_8x16x16.h"  // 0f3cd543994239dc3453db17a3a81a4686b7f415572dd02747b2a81e2feb8c9f
+#include "wgsl_template_gen/generated/tensor/oihw_to_ohwi.h"  // 6e26660f2277bc21f30801acd818ee94467b01d4a2dc3dce859153973634288d
+#include "wgsl_template_gen/generated/tensor/pad.h"  // c3f7cad6cfbe061220c0c3cd4e05df0ff4bdc3ce1c9e5ea7e15f84f2cf944726
 
 #pragma pop_macro("MainFunctionStart")
 #pragma pop_macro("MainFunctionEnd")

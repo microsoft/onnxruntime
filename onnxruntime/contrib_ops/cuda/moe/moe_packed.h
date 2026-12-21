@@ -82,6 +82,7 @@ struct MoEPackedParams {
   float routed_scaling_factor{1.0f};
   float routing_epsilon{0.0f};
   bool bf16_tc_supported{false};
+  bool sm90_wgmma_supported{false};
   bool relu_squared{false};
   bool situ_activation{false};
   float situ_beta{4.0f};
@@ -123,9 +124,14 @@ struct MoEPackedL2Prefetch {
   cudaEvent_t join{};
 };
 
-Status GetMoEPackedWorkspaceBytes(const MoEPackedParams& params, size_t elem_bytes, size_t& workspace_bytes);
+enum class MoEPackedWorkspaceMode {
+  FullDispatch,
+  GroupTiles,
+};
+Status GetMoEPackedWorkspaceBytes(const MoEPackedParams& params, size_t elem_bytes,
+                                  MoEPackedWorkspaceMode mode, size_t& workspace_bytes);
 
-Status GetMoEPackedBf16KernelSupport(int device_id, bool& supported);
+Status GetMoEPackedBf16KernelSupport(int device_id, bool& supported, bool* sm90_wgmma_supported = nullptr);
 
 #ifdef ORT_ENABLE_BLOCKQUANT_SM120
 bool IsMoEPackedMxf4Sm120Available();
@@ -199,7 +205,8 @@ Status LaunchMoEPackedCuda(
     const uint8_t* down_weights,
     const MoEPackedParams& params,
     void* workspace,
-    void* output);
+    void* output,
+    const int64_t* d_active_rows = nullptr);
 
 Status LaunchMoEPackedOffloadDecodeCuda(
     cudaStream_t stream,
@@ -396,6 +403,7 @@ struct MoEPackedSessionSettings {
   bool host_vmm_prefault{false};                 // ep.cuda.moe_packed_host_vmm_prefault
   int cpu_spin_us{kDefaultCpuSpinUs};            // ep.cuda.moe_packed_cpu_spin_us
   bool l2_prefetch{false};                       // ep.cuda.moe_packed_l2_prefetch
+  bool exl3_cpu_int8{false};                     // ep.cuda.moe_packed_exl3_cpu_int8
   // ep.cuda.moe_packed_cpu_thread_priority is "highest" (ORT_QMOE_CPU_THREAD_PRIORITY=highest raises the threads too).
   bool raise_cpu_thread_priority{false};
 };
@@ -443,6 +451,7 @@ class MoEPacked final : public CudaKernel, public onnxruntime::moe_offload::IMoe
   bool has_up_type_{false};
   int64_t down_type_{-1};
   bool bf16_tc_supported_{false};
+  bool sm90_wgmma_supported_{false};
 
   onnxruntime::moe_offload::MoeOffloadSessionPolicy offload_policy_{};
   onnxruntime::moe_offload::MoeExpertSourceDescriptor offload_source_desc_{};

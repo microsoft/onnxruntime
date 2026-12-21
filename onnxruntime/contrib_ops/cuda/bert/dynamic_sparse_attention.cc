@@ -34,6 +34,8 @@ using namespace onnxruntime::cuda;
       kCudaExecutionProvider,                                                  \
       (*KernelDefBuilder::Create())                                            \
           .TypeConstraint("T", DataTypeImpl::GetTensorType<T>())               \
+          .TypeConstraint("TRotary", BuildKernelDefConstraints<T, float>())    \
+          .TypeConstraint("TNorm", BuildKernelDefConstraints<T, float>())      \
           .TypeConstraint("TQuery", BuildKernelDefConstraints<T, MLFloat16>()) \
           .TypeConstraint("TValue", BuildKernelDefConstraints<T, MLFloat16>()) \
           .TypeConstraint("TCache", BuildKernelDefConstraints<__VA_ARGS__>())  \
@@ -530,6 +532,7 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
       context->InputCount() > 17 ? context->Input<Tensor>(17) : nullptr;
   const Tensor* key_scale = context->InputCount() > 18 ? context->Input<Tensor>(18) : nullptr;
   const Tensor* value_scale = context->InputCount() > 19 ? context->Input<Tensor>(19) : nullptr;
+  const Tensor* output_gate = context->InputCount() > 20 ? context->Input<Tensor>(20) : nullptr;
   const bool quantized_cache = past_key != nullptr && past_key->IsDataType<int8_t>();
   // Without past inputs, the schema infers the present cache type from query.
   const bool fp16_cache = !std::is_same_v<T, MLFloat16> &&
@@ -540,6 +543,22 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
                         key != nullptr && key->IsDataType<MLFloat16>();
   const bool value_fp16 = !std::is_same_v<T, MLFloat16> &&
                           value != nullptr && value->IsDataType<MLFloat16>();
+  const bool rotary_fp32 = !std::is_same_v<T, float> &&
+                           cos_cache != nullptr && cos_cache->IsDataType<float>();
+  const bool norm_fp32 = !std::is_same_v<T, float> &&
+                         q_norm_weight != nullptr && q_norm_weight->IsDataType<float>();
+  ORT_RETURN_IF_NOT(cos_cache == nullptr || sin_cache == nullptr ||
+                        cos_cache->GetElementType() == sin_cache->GetElementType(),
+                    "DynamicSparseAttention: cos_cache and sin_cache must have the same element type.");
+  ORT_RETURN_IF_NOT(cos_cache == nullptr || cos_cache->IsDataType<T>() || cos_cache->IsDataType<float>(),
+                    "DynamicSparseAttention: rotary caches must have type T or float32.");
+  ORT_RETURN_IF_NOT(q_norm_weight == nullptr || k_norm_weight == nullptr ||
+                        q_norm_weight->GetElementType() == k_norm_weight->GetElementType(),
+                    "DynamicSparseAttention: q_norm_weight and k_norm_weight must have the same element type.");
+  ORT_RETURN_IF_NOT(q_norm_weight == nullptr || q_norm_weight->IsDataType<T>() || q_norm_weight->IsDataType<float>(),
+                    "DynamicSparseAttention: Q/K RMSNorm weights must have type T or float32.");
+  ORT_RETURN_IF_NOT(output_gate == nullptr || output_gate->IsDataType<T>(),
+                    "DynamicSparseAttention: output_gate must have type T.");
   ORT_RETURN_IF_NOT((key_scale != nullptr) == (value_scale != nullptr),
                     "DynamicSparseAttention: key_scale and value_scale must be provided together.");
   ORT_RETURN_IF_NOT(quantized_cache == (key_scale != nullptr),
@@ -580,6 +599,10 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
 
   TensorShape output_shape({parameters.batch_size, parameters.sequence_length,
                             parameters.query_hidden_size});
+  if (output_gate != nullptr) {
+    ORT_RETURN_IF_NOT(output_gate->Shape() == output_shape,
+                      "DynamicSparseAttention: output_gate must have shape [B, S, num_heads * head_size].");
+  }
   Tensor* output = context->Output(0, output_shape);
   ORT_RETURN_IF_NOT(output != nullptr, "DynamicSparseAttention: output is required.");
 
@@ -628,6 +651,8 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
   data.query_fp16 = query_fp16;
   data.key_fp16 = key_fp16;
   data.value_fp16 = value_fp16;
+  data.rotary_fp32 = rotary_fp32;
+  data.norm_fp32 = norm_fp32;
   data.key_scale = key_scale == nullptr ? nullptr : key_scale->Data<float>();
   data.value_scale = value_scale == nullptr ? nullptr : value_scale->Data<float>();
   data.auxiliary_key =
@@ -638,14 +663,15 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
   data.selected_indices = selected_indices->Data<int32_t>();
   data.selected_counts = selected_counts->Data<int32_t>();
   data.seqlens_k = seqlens_k->Data<int32_t>();
-  data.cos_cache = cos_cache == nullptr ? nullptr : reinterpret_cast<const CudaT*>(cos_cache->Data<T>());
-  data.sin_cache = sin_cache == nullptr ? nullptr : reinterpret_cast<const CudaT*>(sin_cache->Data<T>());
+  data.cos_cache = cos_cache == nullptr ? nullptr : reinterpret_cast<const CudaT*>(cos_cache->DataRaw());
+  data.sin_cache = sin_cache == nullptr ? nullptr : reinterpret_cast<const CudaT*>(sin_cache->DataRaw());
   data.position_ids = position_ids == nullptr ? nullptr : position_ids->Data<int64_t>();
   data.q_norm_weight =
-      q_norm_weight == nullptr ? nullptr : reinterpret_cast<const CudaT*>(q_norm_weight->Data<T>());
+      q_norm_weight == nullptr ? nullptr : reinterpret_cast<const CudaT*>(q_norm_weight->DataRaw());
   data.k_norm_weight =
-      k_norm_weight == nullptr ? nullptr : reinterpret_cast<const CudaT*>(k_norm_weight->Data<T>());
+      k_norm_weight == nullptr ? nullptr : reinterpret_cast<const CudaT*>(k_norm_weight->DataRaw());
   data.head_sink = head_sink == nullptr ? nullptr : reinterpret_cast<const CudaT*>(head_sink->Data<T>());
+  data.output_gate = output_gate == nullptr ? nullptr : reinterpret_cast<const CudaT*>(output_gate->Data<T>());
   data.prepared_query = reinterpret_cast<CudaT*>(prepared_query.get());
   data.present_key = reinterpret_cast<CudaT*>(key_cache);
   data.present_value = reinterpret_cast<CudaT*>(value_cache);
@@ -784,7 +810,25 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
           hot_cache_state_->registered_with_stage_pool = true;
         }
 
-        // Locate a slot bound to the exact (present_key, present_value, geometry) and compatible stream.
+        // Each hot-cache map caches blocks of the KV buffers it is bound to, so a second map over the same buffer
+        // would keep serving blocks that this run overwrites. Keep at most one live map per KV buffer. A map owned
+        // by a CUDA graph captured on another stream cannot be invalidated in order with this run (ready_event only
+        // tracks eager submissions, not graph replays), so reject that conflicting use before writing any KV.
+        const auto aliases_binding = [&](const DsaKvHotCacheSlot& s) {
+          return (data.present_key != nullptr && s.bound_present_key == data.present_key) ||
+                 (data.present_value != nullptr && s.bound_present_value == data.present_value);
+        };
+        for (const auto& s : hot_cache_state_->slots) {
+          if (s && s->used_in_capture && s->captured_stream != stream && aliases_binding(*s)) {
+            return ORT_MAKE_STATUS(
+                ONNXRUNTIME, FAIL,
+                "DynamicSparseAttention: cannot use KV buffers whose hot cache is owned by a CUDA graph captured on "
+                "another stream (replays of that graph would keep reading stale hot-cache blocks).");
+          }
+        }
+
+        // Locate a slot bound to the exact (present_key, present_value, geometry). Any captured slot left here was
+        // captured on this stream.
         DsaKvHotCacheSlot* matched_slot = nullptr;
         DsaKvHotCacheSlot* reusable_eager_slot = nullptr;
         for (auto& s : hot_cache_state_->slots) {
@@ -795,32 +839,16 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
               (s->hot_key_buf != nullptr && s->allocated_blocks == n_blocks &&
                s->allocated_slots == n_slots && s->allocated_kv_bytes == hot_kv_bytes);
           if (same_binding && same_geom) {
-            // Never share a captured slot with work on another stream (eager or captured), because ready_event only
-            // tracks eager submissions and not CUDA graph replays.
-            if (!s->used_in_capture || s->captured_stream == stream) {
-              matched_slot = s.get();
-              break;
-            }
-          } else if (!s->used_in_capture && reusable_eager_slot == nullptr) {
+            matched_slot = s.get();
+            break;
+          }
+          if (!s->used_in_capture && reusable_eager_slot == nullptr) {
             reusable_eager_slot = s.get();
           }
         }
 
         if (matched_slot == nullptr) {
           if (stream_cap_status != cudaStreamCaptureStatusNone) {
-            // Check whether another stream already captured this exact binding+geometry so concurrent replays cannot
-            // race on shared hot-cache metadata.
-            for (const auto& s : hot_cache_state_->slots) {
-              if (s && s->used_in_capture && s->captured_stream != stream &&
-                  s->bound_present_key == data.present_key && s->bound_present_value == data.present_value &&
-                  s->allocated_blocks == n_blocks && s->allocated_slots == n_slots &&
-                  s->allocated_kv_bytes == hot_kv_bytes) {
-                return ORT_MAKE_STATUS(
-                    ONNXRUNTIME, FAIL,
-                    "DynamicSparseAttention: cannot capture hot-cache execution for the same KV buffers on "
-                    "multiple CUDA streams (concurrent graph replays would share mutable hot-cache metadata).");
-              }
-            }
             return ORT_MAKE_STATUS(
                 ONNXRUNTIME, FAIL,
                 "DynamicSparseAttention: cannot allocate or resize KV hot cache during CUDA graph capture.");
@@ -831,6 +859,37 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
             hot_cache_state_->slots.push_back(std::make_unique<DsaKvHotCacheSlot>());
             matched_slot = hot_cache_state_->slots.back().get();
           }
+        }
+
+        // Invalidate every other eager map over these KV buffers in stream order and unbind it so it can be reused.
+        // A captured map cannot coexist with a second map: its replays update only their own map and never run the
+        // host code that would invalidate the other one.
+        for (auto& s : hot_cache_state_->slots) {
+          if (!s || s.get() == matched_slot || s->map.ctl == nullptr || !aliases_binding(*s)) continue;
+          if (s->used_in_capture) {
+            return ORT_MAKE_STATUS(
+                ONNXRUNTIME, FAIL,
+                "DynamicSparseAttention: cannot create a second hot-cache map for KV buffers cached by a captured "
+                "CUDA graph (bind the same present_key/present_value pair and cache geometry as the capture).");
+          }
+          if (stream_cap_status != cudaStreamCaptureStatusNone) {
+            return ORT_MAKE_STATUS(
+                ONNXRUNTIME, FAIL,
+                "DynamicSparseAttention: cannot capture hot-cache execution while another hot-cache map caches "
+                "the same KV buffers.");
+          }
+          if (s->ready_event == nullptr) {
+            CUDA_RETURN_IF_ERROR(cudaEventCreateWithFlags(&s->ready_event, cudaEventDisableTiming));
+          }
+          if (s->has_last_stream && s->last_stream != stream) {
+            CUDA_RETURN_IF_ERROR(cudaStreamWaitEvent(stream, s->ready_event, 0));
+          }
+          ORT_RETURN_IF_ERROR(ResetDsaKvHotCacheMap(stream, s->map));
+          CUDA_RETURN_IF_ERROR(cudaEventRecord(s->ready_event, stream));
+          s->last_stream = stream;
+          s->has_last_stream = true;
+          s->bound_present_key = nullptr;
+          s->bound_present_value = nullptr;
         }
 
         const bool binding_changed =
@@ -967,8 +1026,20 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
       GetScratchBuffer<float>(attention_workspace_elements, GetComputeStream(context));
   data.attention_workspace = attention_workspace.get();
 
+  IAllocatorUniquePtr<uint8_t> union_workspace;
+  static const bool enable_int8_union =
+      ParseEnvironmentVariableWithDefault<int>("ORT_DSA_INT8_UNION_PREFILL", 1) != 0;
+  std::function<void*(size_t)> allocate_union_workspace;
+  if (enable_int8_union) {
+    allocate_union_workspace = [&](size_t bytes) {
+      union_workspace = GetScratchBuffer<uint8_t>(bytes, GetComputeStream(context));
+      return union_workspace.get();
+    };
+  }
+
   Status launch_status = LaunchDynamicSparseAttention<CudaT>(
-      stream, parameters, data, initialize_key_cache, initialize_value_cache, GetDeviceProp());
+      stream, parameters, data, initialize_key_cache, initialize_value_cache, GetDeviceProp(),
+      allocate_union_workspace);
   if (locked_stage_entry != nullptr) {
     if (cudaEventRecord(locked_stage_entry->ready_event, stream) != cudaSuccess) {
       static_cast<void>(cudaGetLastError());

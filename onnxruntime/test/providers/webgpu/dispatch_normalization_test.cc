@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -29,6 +30,8 @@
 #if !defined(DISABLE_CONTRIB_OPS)
 #include "contrib_ops/webgpu/quantization/dp4a_matmul_nbits.h"
 #include "contrib_ops/webgpu/quantization/matmul_nbits.h"
+#include "contrib_ops/webgpu/quantization/subgroup_matrix_matmul_nbits.h"
+#include "test/providers/webgpu/flash_attention_test_utils.h"
 #endif
 
 namespace onnxruntime {
@@ -116,7 +119,7 @@ class DispatchTestKernel final : public OpKernel {
 template <typename T>
 void RunAndReadProgram(WebGpuExecutionProvider& ep, const ProgramBase& program,
                        WGPUBuffer output_buffer, std::vector<T>& output_data) {
-  auto& context = WebGpuContextFactory::GetContext(0);
+  auto& context = WebGpuContextFactory::GetContext(ep.GetDeviceId());
   ConfigOptions options;
   Model model("dispatch_padding", false, DefaultLoggingManager().DefaultLogger());
   auto& node = model.MainGraph().AddNode("unused", "Identity", "", {}, {});
@@ -129,7 +132,8 @@ void RunAndReadProgram(WebGpuExecutionProvider& ep, const ProgramBase& program,
   DispatchTestKernel kernel(info);
   ComputeContextBase compute_context(context, ep, kernel);
   ASSERT_STATUS_OK(compute_context.RunProgram(program));
-  ep.BufferManager().Download(ep.Recording(), output_buffer, output_data.data(), output_data.size() * sizeof(T));
+  ASSERT_STATUS_OK(ep.BufferManager().Download(ep.Recording(), output_buffer, output_data.data(),
+                                               output_data.size() * sizeof(T)));
 }
 
 template <typename T>
@@ -224,6 +228,250 @@ void CheckResultsAndPadding(gsl::span<const float> output_data, size_t output_si
 }
 
 #if !defined(DISABLE_CONTRIB_OPS)
+TEST_F(WebGpuDispatchExecutionTest, MatMulNBits8x8x8HandlesNormalizedDispatch) {
+  const auto& context = WebGpuContextFactory::GetContext(Ep().GetDeviceId());
+  const auto& adapter = context.AdapterInfo();
+  const auto& configs = context.SubgroupMatrixConfigs();
+  const bool can_set_subgroup_size = context.DeviceHasFeature(wgpu::FeatureName::SubgroupSizeControl);
+  constexpr auto kF32 = wgpu::SubgroupMatrixComponentType::F32;
+  const auto config = webgpu::detail::SelectSubgroupMatrixConfigFromAdapterConfigs(
+      {configs.configs, configs.configCount}, adapter.subgroupMinSize, adapter.subgroupMaxSize,
+      can_set_subgroup_size, {{kF32, kF32, 8, 8, 8, 32, false}});
+  if (!context.DeviceHasFeature(wgpu::FeatureName::ChromiumExperimentalSubgroupMatrix) || !config) {
+    GTEST_SKIP() << "Requires an 8x8x8 FP32 subgroup matrix.";
+  }
+
+  // A small logical grid normalizes from (2, 3, 1) to (2, 2, 2) with two extra workgroups.
+  constexpr uint32_t M = 65, N = 128, K = 32, tile_m = 32, tile_n = 64;
+  const uint32_t n_tiles = N / tile_n, m_tiles = CeilDiv(M, tile_m);
+  std::array<uint32_t, 3> physical{n_tiles, m_tiles, 1};
+  ASSERT_STATUS_OK(webgpu::detail::NormalizeDispatchGroupSize(physical[0], physical[1], physical[2], 2));
+  ASSERT_EQ(physical, (std::array<uint32_t, 3>{2, 2, 2}));
+
+  std::vector<float> a_data(M * K, 0.5f);
+  std::vector<uint8_t> b_data(N * K / 2, 0x99);
+  std::vector<float> scales_data(N, 0.25f);
+  std::vector<float> output_data((M + tile_m) * N, kOutputPaddingCanary);
+  auto a_buffer = CreateStorageBuffer(Ep(), a_data);
+  auto b_buffer = CreateStorageBuffer(Ep(), b_data);
+  auto scales_buffer = CreateStorageBuffer(Ep(), scales_data);
+  auto output_buffer = CreateStorageBuffer(Ep(), output_data);
+  const OrtMemoryInfo memory_info(WEBGPU_BUFFER, OrtDeviceAllocator, Ep().GetDevice(), OrtMemTypeDefault);
+  Tensor a(DataTypeImpl::GetType<float>(), {M, K}, a_buffer.Get(), memory_info);
+  Tensor b(DataTypeImpl::GetType<uint8_t>(), {N, 1, K / 2}, b_buffer.Get(), memory_info);
+  Tensor scales(DataTypeImpl::GetType<float>(), {N, 1}, scales_buffer.Get(), memory_info);
+  Tensor output(DataTypeImpl::GetType<float>(), {M + tile_m, N}, output_buffer.Get(), memory_info);
+  contrib::webgpu::SubgroupMatrixMatMulNBitsProgram program{
+      4, *config, tile_m, tile_n, K, false, false, false, false, false, false};
+  program.AddInputs({{&a, ProgramTensorMetadataDependency::TypeAndRank},
+                     {&b, ProgramTensorMetadataDependency::TypeAndRank, 4},
+                     {&scales, ProgramTensorMetadataDependency::TypeAndRank}})
+      .AddOutput({&output, ProgramTensorMetadataDependency::TypeAndRank})
+      .AddUniformVariables({{M}, {N}, {K}, {0u}, {n_tiles}, {m_tiles}, {0u}})
+      .SetWorkgroupSize(128)
+      .SetDispatchGroupSize(physical[0], physical[1], physical[2]);
+  if (can_set_subgroup_size) {
+    program.SetSubgroupSize(config->subgroupSize);
+  }
+  ASSERT_NO_FATAL_FAILURE(RunAndReadProgram(Ep(), program, output_buffer.Get(), output_data));
+  CheckResultsAndPadding(output_data, M * N, 4.0f);
+}
+
+template <typename T>
+void CheckFlashAttentionMatrixPadding(WebGpuExecutionProvider& ep, const SubgroupMatrixConfig& config,
+                                      uint32_t head_size, bool paged, bool q_bnsh, uint32_t window, bool pad_query) {
+  SCOPED_TRACE(::testing::Message() << config.M << "x" << config.N << "x" << config.K
+                                    << ", subgroup size=" << config.subgroupSize
+                                    << ", head_size=" << head_size << ", paged=" << paged
+                                    << ", q_bnsh=" << q_bnsh << ", window=" << window << ", pad_query=" << pad_query);
+  constexpr uint32_t heads = 7, cache_length = 256, past_length = 129;
+  const bool matrix_8x8x8 = config.Is(8, 8, 8);
+  const uint32_t query_rows = matrix_8x8x8 ? 32u : 2u * config.M;
+  const uint32_t valid_queries = query_rows - static_cast<uint32_t>(pad_query);
+  const uint32_t total_length = past_length + valid_queries;
+  const uint32_t threads = 8u * config.subgroupSize;
+  std::array<uint32_t, 3> physical{heads, 1, 1};
+  ASSERT_STATUS_OK(webgpu::detail::NormalizeDispatchGroupSize(physical[0], physical[1], physical[2], 5));
+  const uint32_t padded_heads = physical[0] * physical[1] * physical[2];
+  ASSERT_GT(padded_heads, heads);
+  const size_t output_size = query_rows * heads * head_size;
+  const T canary(-123.0f);
+  // Keep surplus heads physically in bounds so robustness cannot hide their writes.
+  std::vector<T> q_data(query_rows * padded_heads * head_size, T(0.0f));
+  std::vector<T> k_data(cache_length * padded_heads * head_size, T(0.0f));
+  std::vector<T> v_data(k_data.size(), T(0.0f));
+  const auto sign = [](uint32_t index) { return index % 2 == 0 ? 1.0f : -1.0f; };
+  const auto key_value = [](uint32_t key) {
+    return static_cast<float>(key % 64) / 64.0f + 0.25f * static_cast<float>(key % 2);
+  };
+  for (uint32_t row = 0; row < query_rows; ++row) {
+    for (uint32_t head = 0; head < heads; ++head) {
+      const auto q_index = q_bnsh ? head * query_rows + row : row * heads + head;
+      q_data[q_index * head_size] = T(sign(row + head));
+    }
+  }
+  // An unwindowed FP16 PV tile at this scale would overflow an FP16 accumulator.
+  const float value_scale = window == 0 && head_size == 256 && config.componentType == kPrefillF16 ? 2048.0f : 1.0f;
+  for (uint32_t key = 0; key < cache_length; ++key) {
+    for (uint32_t head = 0; head < heads; ++head) {
+      const size_t offset = (paged ? key * heads + head : head * cache_length + key) * head_size;
+      k_data[offset] = T(sign(key));
+      for (uint32_t d = 0; d < head_size; ++d) {
+        v_data[offset + d] = T(value_scale * (key_value(key) + static_cast<float>(d) / 256.f));
+      }
+    }
+  }
+  std::vector<T> output_data(q_data.size(), canary);
+  std::vector<int32_t> block_data{0}, seqlen_k_data{static_cast<int32_t>(total_length - 1)},
+      seqlens_q_data{static_cast<int32_t>(valid_queries)};
+  auto q_buffer = CreateStorageBuffer(ep, q_data);
+  auto k_buffer = CreateStorageBuffer(ep, k_data);
+  auto v_buffer = CreateStorageBuffer(ep, v_data);
+  auto output_buffer = CreateStorageBuffer(ep, output_data);
+  auto block_buffer = CreateStorageBuffer(ep, block_data);
+  auto seqlen_k_buffer = CreateStorageBuffer(ep, seqlen_k_data);
+  auto seqlens_q_buffer = CreateStorageBuffer(ep, seqlens_q_data);
+  const OrtMemoryInfo memory_info(WEBGPU_BUFFER, OrtDeviceAllocator, ep.GetDevice(), OrtMemTypeDefault);
+  const auto dtype = DataTypeImpl::GetType<T>();
+  const TensorShape bsnh_shape{query_rows, padded_heads * head_size};
+  const TensorShape q_shape = q_bnsh ? TensorShape{1, padded_heads, query_rows, head_size} : bsnh_shape;
+  Tensor q(dtype, q_shape, q_buffer.Get(), memory_info);
+  Tensor k(dtype, {padded_heads, cache_length, head_size}, k_buffer.Get(), memory_info);
+  Tensor v(dtype, k.Shape(), v_buffer.Get(), memory_info);
+  Tensor output(dtype, bsnh_shape, output_buffer.Get(), memory_info);
+  Tensor blocks(DataTypeImpl::GetType<int32_t>(), {1, 1}, block_buffer.Get(), memory_info);
+  Tensor seqlen_k(DataTypeImpl::GetType<int32_t>(), {1}, seqlen_k_buffer.Get(), memory_info);
+  Tensor seqlens_q(DataTypeImpl::GetType<int32_t>(), {1}, seqlens_q_buffer.Get(), memory_info);
+  auto run = [&](auto& program) {
+    program.AddOutput({&output, ProgramTensorMetadataDependency::TypeAndRank, 4})
+        .SetWorkgroupSize(threads)
+        .SetDispatchGroupSize(physical[0], physical[1], physical[2])
+        .CacheHint(head_size, window != 0, q_bnsh, pad_query, config.M, config.N, config.K,
+                   static_cast<uint32_t>(config.componentType));
+    if (WebGpuContextFactory::GetContext(ep.GetDeviceId()).DeviceHasFeature(wgpu::FeatureName::SubgroupSizeControl)) {
+      program.SetSubgroupSize(config.subgroupSize);
+    }
+    RunAndReadProgram(ep, program, output_buffer.Get(), output_data);
+  };
+  if (paged) {
+    contrib::webgpu::FlashAttentionPagedPrefillSubgroupMatrixProgram program{
+        static_cast<int>(head_size), heads, window != 0, config, window != 0};
+    program.AddInputs({{&q, ProgramTensorMetadataDependency::TypeAndRank, 1},
+                       {&k, ProgramTensorMetadataDependency::TypeAndRank, 1},
+                       {&v, ProgramTensorMetadataDependency::TypeAndRank, 1},
+                       {&blocks, ProgramTensorMetadataDependency::Rank},
+                       {&seqlen_k, ProgramTensorMetadataDependency::None},
+                       {&seqlens_q, ProgramTensorMetadataDependency::None}})
+        .AddUniformVariables({{query_rows}, {1u}, {1.0f}, {1u}, {cache_length}, {heads}, {window}});
+    ASSERT_NO_FATAL_FAILURE(run(program));
+  } else {
+    contrib::webgpu::FlashAttentionPrefillSubgroupMatrixProgram program{
+        static_cast<int>(head_size), heads, window != 0, q_bnsh, false, pad_query, config, window != 0};
+    program.AddInputs({{&q, ProgramTensorMetadataDependency::TypeAndRank, 1},
+                       {&k, ProgramTensorMetadataDependency::TypeAndRank, 1},
+                       {&v, ProgramTensorMetadataDependency::TypeAndRank, 1}});
+    if (pad_query) {
+      program.AddInput({&seqlens_q, ProgramTensorMetadataDependency::None});
+    }
+    program.AddUniformVariables({{query_rows}, {1u}, {1.0f}, {1u}, {cache_length}, {total_length}, {window}});
+    ASSERT_NO_FATAL_FAILURE(run(program));
+  }
+  for (uint32_t row = 0; row < query_rows; ++row) {
+    const uint32_t query_end = past_length + row + 1;
+    const uint32_t key_end = window != 0 ? std::min(query_end, total_length) : total_length;
+    const uint32_t key_start = window != 0 ? query_end - window : 0u;
+    for (uint32_t head = 0; head < heads; ++head) {
+      float numerator = 0.0f;
+      float denominator = 0.0f;
+      for (uint32_t key = key_start; key < key_end; ++key) {
+        const float weight = std::exp(sign(row + head) * sign(key));
+        numerator += weight * key_value(key);
+        denominator += weight;
+      }
+      for (uint32_t d = 0; d < head_size; ++d) {
+        const float expected = denominator == 0.0f ? 0.0f
+                                                   : value_scale * (numerator / denominator + static_cast<float>(d) / 256.f);
+        const auto result = static_cast<float>(output_data[(row * heads + head) * head_size + d]);
+        ASSERT_NEAR(result, expected, value_scale * 0.001f)
+            << "at query row " << row << ", head " << head << ", channel " << d;
+      }
+    }
+  }
+  EXPECT_TRUE(std::all_of(output_data.begin() + output_size, output_data.end(),
+                          [canary](T value) { return value == canary; }))
+      << "Normalization-added workgroups modified output padding.";
+}
+
+void TestFlashAttentionMatrixPrefillPreservesPadding(const ConfigOptions& options) {
+  std::unique_ptr<IExecutionProvider> provider;
+  try {
+    provider = WebGpuProviderFactoryCreator::Create(options)->CreateProvider();
+  } catch (const OnnxRuntimeException& error) {
+    GTEST_SKIP() << "WebGPU matrix backend is unavailable: " << error.what();
+  }
+  auto& ep = static_cast<WebGpuExecutionProvider&>(*provider);
+  ep.SetLogger(&DefaultLoggingManager().DefaultLogger());
+  const auto& context = WebGpuContextFactory::GetContext(ep.GetDeviceId());
+  if (!context.DeviceHasFeature(wgpu::FeatureName::ChromiumExperimentalSubgroupMatrix)) {
+    GTEST_SKIP() << "Subgroup matrices are unavailable.";
+  }
+  struct Case {
+    uint32_t head_size;
+    bool paged;
+    bool q_bnsh;
+    uint32_t window;
+    bool pad_query = false;
+  };
+  constexpr std::array<Case, 6> cases_8x8x8{{
+      {64, false, false, 17},
+      {72, false, true, 0},
+      {128, true, false, 1},
+      {136, true, false, 17},
+      {256, false, false, 0},
+      {128, false, false, 1, true},
+  }};
+  constexpr std::array<Case, 5> cases_wide{{
+      {128, false, true, 0},
+      {128, true, false, 1},
+      {256, false, false, 17},
+      {256, true, false, 0},
+      {128, false, false, 1, true},
+  }};
+  bool tested = false;
+  for (const auto& preference : kPrefillMatrixTestConfigs) {
+    const auto config = GetPrefillMatrixTestConfig(context, preference);
+    if (!config) {
+      continue;
+    }
+    const auto cases = config->Is(8, 8, 8) ? gsl::span<const Case>{cases_8x8x8} : gsl::span<const Case>{cases_wide};
+    for (const auto& c : cases) {
+      if (config->componentType == kPrefillF16) {
+        ASSERT_NO_FATAL_FAILURE(CheckFlashAttentionMatrixPadding<MLFloat16>(
+            ep, *config, c.head_size, c.paged, c.q_bnsh, c.window, c.pad_query));
+      } else {
+        ASSERT_NO_FATAL_FAILURE(CheckFlashAttentionMatrixPadding<float>(
+            ep, *config, c.head_size, false, c.q_bnsh, c.window, c.pad_query));
+      }
+    }
+    tested = true;
+  }
+  if (!tested) {
+    GTEST_SKIP() << "No supported prefill matrix configuration.";
+  }
+}
+
+TEST(WebGpuDispatchNormalizationTest, FlashAttentionMatrixPrefillPreservesPadding) {
+  TestFlashAttentionMatrixPrefillPreservesPadding(ConfigOptions{});
+}
+
+#if defined(_WIN32) && defined(DAWN_ENABLE_VULKAN)
+TEST(WebGpuDispatchNormalizationTest, FlashAttentionMatrixPrefillPreservesPaddingVulkan) {
+  ConfigOptions options;
+  ASSERT_STATUS_OK(options.AddConfigEntry(webgpu::options::kDawnBackendType, webgpu::options::kDawnBackendType_Vulkan));
+  TestFlashAttentionMatrixPrefillPreservesPadding(options);
+}
+#endif
+
 void CheckQLoRADownPadding(WebGpuExecutionProvider& ep, bool dp4a, bool subgroups) {
   auto& context = WebGpuContextFactory::GetContext(0);
   const auto& adapter = context.AdapterInfo();
@@ -314,7 +562,8 @@ void CheckQLoRADownPadding(WebGpuExecutionProvider& ep, bool dp4a, bool subgroup
       }
       ASSERT_NO_FATAL_FAILURE(RunAndReadProgram(ep, program, output_buffer.Get(), output_data));
     }
-    ep.BufferManager().Download(ep.Recording(), down_buffer.Get(), down_data.data(), down_data.size() * sizeof(float));
+    ASSERT_STATUS_OK(ep.BufferManager().Download(ep.Recording(), down_buffer.Get(), down_data.data(),
+                                                 down_data.size() * sizeof(float)));
     CheckResultsAndPadding(output_data, batches * N, 8.0f);
     CheckResultsAndPadding(down_data, batches * rank, 16.0f);
   }

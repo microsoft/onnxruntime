@@ -83,7 +83,7 @@ declare global {
  * This file will be always compiling into ESM format.
  */
 
-import type { OrtWasmMessage, SerializableTensorMetadata } from '../proxy-messages.js';
+import type { MessageInitWasmOptions, OrtWasmMessage, SerializableTensorMetadata } from '../proxy-messages.js';
 import {
   createSession,
   copyFromExternalBuffer,
@@ -106,10 +106,13 @@ if (isProxyWorker) {
     const { type, in: message } = ev.data;
     try {
       switch (type) {
-        case 'init-wasm':
-          initializeWebAssembly(message!.wasm).then(
+        case 'init-wasm': {
+          const isWrappedInit = message != null && 'env' in message;
+          const initEnv = isWrappedInit ? (message as MessageInitWasmOptions).env : message!;
+          const rebasedWasmUrls = isWrappedInit ? (message as MessageInitWasmOptions).rebasedWasmUrls : undefined;
+          initializeWebAssembly(initEnv.wasm, rebasedWasmUrls ? { rebasedWasmUrls } : undefined).then(
             () => {
-              initRuntime(message!).then(
+              initRuntime(initEnv).then(
                 () => {
                   postMessage({ type });
                 },
@@ -123,6 +126,7 @@ if (isProxyWorker) {
             },
           );
           break;
+        }
         case 'init-ep': {
           const { epName, env } = message!;
           initEp(env, epName).then(

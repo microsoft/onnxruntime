@@ -642,9 +642,13 @@ Status MatMulNBits<T1>::PrePack(const Tensor& input_tensor, int input_idx, /*out
   ORT_RETURN_IF_ERROR(ToExecutionLayout(input_tensor, input_idx, alloc, exec_tensor_storage, exec_tensor));
   const Tensor& tensor = *exec_tensor;
 
+  // Reuse the session's intra-op threadpool for parallel weight prepacking when outer
+  // node-level prepack parallelism is not active. Fall back to a temporary threadpool
+  // only for LUT GEMM if no session threadpool was provided.
   std::unique_ptr<concurrency::ThreadPool> temp_threadpool;
-  concurrency::ThreadPool* threadpool_ptr = nullptr;
-  if (prefer_lut_gemm_ && input_idx == InputIndex::B && !IsOuterPrePackParallelismEnabled()) {
+  concurrency::ThreadPool* threadpool_ptr = IsOuterPrePackParallelismEnabled() ? nullptr : GetPrePackThreadPool();
+  if (prefer_lut_gemm_ && input_idx == InputIndex::B && threadpool_ptr == nullptr &&
+      !IsOuterPrePackParallelismEnabled()) {
     OrtThreadPoolParams tpo;
     tpo.thread_pool_size = Env::Default().GetNumPhysicalCpuCores();
     tpo.allow_spinning = false;
@@ -749,7 +753,7 @@ Status MatMulNBits<T1>::PrePack(const Tensor& input_tensor, int input_idx, /*out
         std::memset(packed_b_.get(), 0, packed_b_size_);
       }
       MlasQNBitGemmPackQuantBData(N_, K_, nbits_, block_size_, effective_compute_type, qptr, packed_b_.get(), scale_ptr,
-                                  has_zp_input_, zp_ptr, nullptr, &mlas_backend_kernel_selector_config_);
+                                  has_zp_input_, zp_ptr, threadpool_ptr, &mlas_backend_kernel_selector_config_);
 
       // Fold the scales and (constant) zero points into packed_b_ now, during the B PrePack, instead
       // of deferring them to the later scales/zero_points PrePack calls. Pre-packed weight sharing
@@ -758,10 +762,11 @@ Status MatMulNBits<T1>::PrePack(const Tensor& input_tensor, int input_idx, /*out
       // in for the hash to reflect them. Otherwise two initializers with identical B and scales but
       // different zero points would hash equal and the second would wrongly adopt the first's buffer
       // and silently compute wrong results. scales and zero_points are constant initializers, so they
-      // are available here. The B pack above only partially populates the buffer (on x64 the block sum
-      // is deferred; on ARM64 8-bit the scales are ignored during B packing), so issue one more pack
-      // call with QuantBData == nullptr to finalize it. This is byte-identical to the staged
-      // scales + zero_points packing it replaces.
+      // are available here. On x64 4-bit and 8-bit, the B pack call above already packs scales and
+      // computes block sums when scale_ptr is non-null; for x64 2-bit and ARM64 8-bit/KleidiAI, the
+      // B pack call only partially populates the buffer, so issue one more pack call with
+      // QuantBData == nullptr to finalize it. This is byte-identical to the staged scales +
+      // zero_points packing it replaces.
       bool finalize_scale_zp_into_packed_b = effective_compute_type == SQNBIT_CompInt8 && scale_ptr != nullptr;
 #if !defined(MLAS_TARGET_AMD64_IX86)
       // On ARM64 the scales/zero points are folded into B only for 8-bit, or for 4-bit when MLAS bakes
@@ -773,9 +778,19 @@ Status MatMulNBits<T1>::PrePack(const Tensor& input_tensor, int input_idx, /*out
                                                     has_zp_input_, &mlas_backend_kernel_selector_config_));
 #endif
       if (finalize_scale_zp_into_packed_b) {
+#if defined(MLAS_TARGET_AMD64_IX86)
+        // On x86-64, 4-bit and 8-bit PackQuantBDataAndBlkSum already packed scales and computed
+        // block sums during the B pack call above when scale_ptr != nullptr.
+        if (nbits_ == 2) {
+          MlasQNBitGemmPackQuantBData(N_, K_, nbits_, block_size_, effective_compute_type, nullptr /*QuantBData*/,
+                                      packed_b_.get(), scale_ptr, has_zp_input_, zp_ptr, threadpool_ptr,
+                                      &mlas_backend_kernel_selector_config_);
+        }
+#else
         MlasQNBitGemmPackQuantBData(N_, K_, nbits_, block_size_, effective_compute_type, nullptr /*QuantBData*/,
-                                    packed_b_.get(), scale_ptr, has_zp_input_, zp_ptr, nullptr,
+                                    packed_b_.get(), scale_ptr, has_zp_input_, zp_ptr, threadpool_ptr,
                                     &mlas_backend_kernel_selector_config_);
+#endif
         packed_b_finalized_ = true;
       }
     }
@@ -1072,16 +1087,18 @@ Status MatMulNBits<MLFloat16>::PrePack(const Tensor& input_tensor, int input_idx
     if (prepacked_weights != nullptr) {
       std::memset(packed_b_.get(), 0, packed_b_size_);
     }
+    concurrency::ThreadPool* threadpool_ptr = IsOuterPrePackParallelismEnabled() ? nullptr : GetPrePackThreadPool();
     MlasQNBitGemmPackQuantBData(N_, K_, nbits_, block_size_, effective_compute_type, qptr, packed_b_.get(),
-                                scales_fp32_.get(), has_zp_input_, zp_ptr, nullptr,
+                                scales_fp32_.get(), has_zp_input_, zp_ptr, threadpool_ptr,
                                 &mlas_backend_kernel_selector_config_);
 
     // Fold the scales and (constant) zero points into packed_b_ now (see the primary PrePack above):
     // the CompInt8 block sum and other packed metadata depend on the zero points, so they must be
     // folded in before the sharing content hash is taken. Otherwise two initializers with identical B
     // and scales but different zero points would hash equal and the second would wrongly adopt the
-    // first's buffer. The B pack above only partially populates the buffer, so issue one more pack
-    // call with QuantBData == nullptr to finalize it. This is byte-identical to the staged
+    // first's buffer. On x64 4-bit and 8-bit, the B pack call above already packs scales and computes
+    // block sums when scales_fp32_ is non-null; for x64 2-bit and ARM64 8-bit/KleidiAI, issue one
+    // more pack call with QuantBData == nullptr to finalize it. This is byte-identical to the staged
     // scales + zero_points packing it replaces.
     bool finalize_scale_zp_into_packed_b = effective_compute_type == SQNBIT_CompInt8 && scales_fp32_ != nullptr;
 #if !defined(MLAS_TARGET_AMD64_IX86)
@@ -1094,9 +1111,19 @@ Status MatMulNBits<MLFloat16>::PrePack(const Tensor& input_tensor, int input_idx
                                                   has_zp_input_, &mlas_backend_kernel_selector_config_));
 #endif
     if (finalize_scale_zp_into_packed_b) {
+#if defined(MLAS_TARGET_AMD64_IX86)
+      // On x86-64, 4-bit and 8-bit PackQuantBDataAndBlkSum already packed scales and computed
+      // block sums during the B pack call above when scales_fp32_ != nullptr.
+      if (nbits_ == 2) {
+        MlasQNBitGemmPackQuantBData(N_, K_, nbits_, block_size_, effective_compute_type, nullptr /*QuantBData*/,
+                                    packed_b_.get(), scales_fp32_.get(), has_zp_input_, zp_ptr, threadpool_ptr,
+                                    &mlas_backend_kernel_selector_config_);
+      }
+#else
       MlasQNBitGemmPackQuantBData(N_, K_, nbits_, block_size_, effective_compute_type, nullptr /*QuantBData*/,
-                                  packed_b_.get(), scales_fp32_.get(), has_zp_input_, zp_ptr, nullptr,
+                                  packed_b_.get(), scales_fp32_.get(), has_zp_input_, zp_ptr, threadpool_ptr,
                                   &mlas_backend_kernel_selector_config_);
+#endif
       packed_b_finalized_ = true;
     }
     is_packed = true;
