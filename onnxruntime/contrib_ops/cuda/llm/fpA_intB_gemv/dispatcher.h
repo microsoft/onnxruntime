@@ -16,6 +16,7 @@
 
 #include "contrib_ops/cuda/llm/fpA_intB_gemv/fpA_intB_gemv.h"
 #include "contrib_ops/cuda/llm/fpA_intB_gemv/details.h"
+#include "contrib_ops/cuda/llm/fpA_intB_gemv/fp8_prefill.cuh"
 #include "contrib_ops/cuda/llm/fpA_intB_gemv/int8_tc_gemv.cuh"
 #include "contrib_ops/cuda/math/swiglu_activation.cuh"
 #include "core/providers/cuda/cu_inc/pdl.cuh"
@@ -431,10 +432,13 @@ __global__ void kernel(TypeA* act, TypeA* act_scale, uint8_t* weight, TypeA* sca
 // out[c][j] is exactly the weight that the GEMV multiplies with activation j of output column c, and the value is
 // rounded the same way (converter output times the scale in the activation type). `weight` and `scales` point at the
 // first column of a slice of whole blocks (CtaN * kInterleave columns); `scales` keeps the row stride scale_stride.
-template <typename Details, int CtaN, int Threads, int GroupSize, typename TypeA = typename Details::TypeDetailsA::Type>
+// With Fp8Out, out is [n_cols, k] FP8 E4M3 bytes instead: each weight (rounded as above) times col_inv_scale[c], a
+// power of two, rounded to E4M3 (saturating).
+template <typename Details, int CtaN, int Threads, int GroupSize, bool Fp8Out = false,
+          typename TypeA = typename Details::TypeDetailsA::Type>
 __global__ void __launch_bounds__(Threads)
-    dequantize_kernel(const uint8_t* __restrict__ weight, const TypeA* __restrict__ scales, TypeA* __restrict__ out,
-                      int scale_stride, int k) {
+    dequantize_kernel(const uint8_t* __restrict__ weight, const TypeA* __restrict__ scales, void* __restrict__ out,
+                      const float* __restrict__ col_inv_scale, int scale_stride, int k) {
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800))
   using AccessTypeW = typename Details::AccessTypeW;
   static constexpr int StepK = Details::kStepK;
@@ -443,6 +447,7 @@ __global__ void __launch_bounds__(Threads)
   static constexpr int kTile = Details::LayoutDetails::kTileSize;
   static_assert((CtaK / Details::kInterleave) % GroupSize == 0 && GroupSize % StepK == 0);
   static_assert(kBytesW % sizeof(AccessTypeW) == 0 && (StepK * sizeof(TypeA)) % 16 == 0);
+  static_assert(!Fp8Out || StepK % 16 == 0);
   typename Details::LayoutDetails::Mapper mapper;
   const int interleaved_k = k * Details::kInterleave;
   const int tid = threadIdx.x;
@@ -469,10 +474,26 @@ __global__ void __launch_bounds__(Threads)
       for (int j = 0; j < StepK; ++j) {
         ordered[j] = w[mapper(j)];
       }
-      uint4* dst = reinterpret_cast<uint4*>(out + static_cast<int64_t>(col) * k + k0);
+      if constexpr (Fp8Out) {
+        const float inv = col_inv_scale[col];
+        alignas(16) uint32_t packed[StepK / 4];
 #pragma unroll
-      for (int v = 0; v < static_cast<int>(StepK * sizeof(TypeA) / 16); ++v) {
-        dst[v] = reinterpret_cast<const uint4*>(ordered)[v];
+        for (int j = 0; j < StepK / 4; ++j) {
+          packed[j] = fp8::PackE4M3x4(static_cast<float>(ordered[4 * j]), static_cast<float>(ordered[4 * j + 1]),
+                                      static_cast<float>(ordered[4 * j + 2]), static_cast<float>(ordered[4 * j + 3]),
+                                      inv);
+        }
+        uint4* dst = reinterpret_cast<uint4*>(static_cast<uint8_t*>(out) + static_cast<int64_t>(col) * k + k0);
+#pragma unroll
+        for (int v = 0; v < StepK / 16; ++v) {
+          dst[v] = reinterpret_cast<const uint4*>(packed)[v];
+        }
+      } else {
+        uint4* dst = reinterpret_cast<uint4*>(static_cast<TypeA*>(out) + static_cast<int64_t>(col) * k + k0);
+#pragma unroll
+        for (int v = 0; v < static_cast<int>(StepK * sizeof(TypeA) / 16); ++v) {
+          dst[v] = reinterpret_cast<const uint4*>(ordered)[v];
+        }
       }
     }
   }
@@ -485,9 +506,10 @@ constexpr int dequantize_block_columns() {
   return 4 * Details::kInterleave;
 }
 
+// With a non-null col_inv_scale, writes FP8 E4M3 (dequantize_kernel's Fp8Out) instead of the activation type.
 template <typename Details>
 bool launch_dequantize_interleaved(const void* weight, const void* scales, void* out, int n_cols, int k,
-                                   int group_size, int scale_stride, cudaStream_t s) {
+                                   int group_size, int scale_stride, cudaStream_t s, const float* col_inv_scale) {
   using T = typename Details::TypeDetailsA::Type;
   constexpr int kCtaN = 4;
   constexpr int kThreads = 128;
@@ -509,16 +531,25 @@ bool launch_dequantize_interleaved(const void* weight, const void* scales, void*
   const dim3 grid(n_cols / kColumns);
   const auto* w = static_cast<const uint8_t*>(weight);
   const auto* sc = static_cast<const T*>(scales);
-  auto* o = static_cast<T*>(out);
+  const auto launch = [&](auto group) {
+    constexpr int kGroup = decltype(group)::value;
+    if (col_inv_scale != nullptr) {
+      dequantize_kernel<Details, kCtaN, kThreads, kGroup, true>
+          <<<grid, kThreads, 0, s>>>(w, sc, out, col_inv_scale, scale_stride, k);
+    } else {
+      dequantize_kernel<Details, kCtaN, kThreads, kGroup, false>
+          <<<grid, kThreads, 0, s>>>(w, sc, out, nullptr, scale_stride, k);
+    }
+  };
   switch (group_size) {
     case 32:
-      dequantize_kernel<Details, kCtaN, kThreads, 32><<<grid, kThreads, 0, s>>>(w, sc, o, scale_stride, k);
+      launch(std::integral_constant<int, 32>{});
       break;
     case 64:
-      dequantize_kernel<Details, kCtaN, kThreads, 64><<<grid, kThreads, 0, s>>>(w, sc, o, scale_stride, k);
+      launch(std::integral_constant<int, 64>{});
       break;
     case 128:
-      dequantize_kernel<Details, kCtaN, kThreads, 128><<<grid, kThreads, 0, s>>>(w, sc, o, scale_stride, k);
+      launch(std::integral_constant<int, 128>{});
       break;
     default:
       return false;
@@ -528,7 +559,7 @@ bool launch_dequantize_interleaved(const void* weight, const void* scales, void*
 
 #define INSTANTIATE_DEQUANTIZE_INTERLEAVED(A, B, Layout, ConverterInterleave, KTile)                    \
   template bool launch_dequantize_interleaved<KernelDetails<A, B, Layout, ConverterInterleave, KTile>>( \
-      const void*, const void*, void*, int, int, int, int, cudaStream_t);
+      const void*, const void*, void*, int, int, int, int, cudaStream_t, const float*);
 
 // Physical half2 index, in the converter's output order, of the activation half2 pair `q` (logical K
 // elements 2q and 2q + 1). The layout mapper keeps element pairs adjacent (group size is even).

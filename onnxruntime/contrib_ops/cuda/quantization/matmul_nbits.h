@@ -179,6 +179,25 @@ inline size_t MatMulNBitsW8A8ScratchBytes(int64_t m, int64_t n, int64_t k) {
          align256(chunk_m * static_cast<size_t>(n) * sizeof(int32_t));
 }
 
+// Opt-in FP8 prefill for INT4 nodes on SM 9.0 (kOrtSessionOptionsCudaMatMulNBitsFp8Prefill, else this env var): the
+// rows that take the dequantize + cuBLAS route run as FP8 E4M3 cuBLASLt GEMMs instead, with power-of-two per-row
+// activation and per-column weight scales applied to the FP32 sums (outer-vector scaling).
+constexpr const char* kFp8PrefillEnvVar = "ORT_MATMUL_NBITS_FP8_PREFILL";
+// Activation rows quantized at a time.
+constexpr int64_t kFp8PrefillRowChunk = 8192;
+constexpr size_t kFp8PrefillLtWorkspaceBytes = size_t{4} << 20;
+
+// Scratch of the FP8 prefill route for M rows: one E4M3 column slice of the weights (the slice of the BF16/FP16 route)
+// with its column scales and their inverses, one chunk of E4M3 activation rows with their scales, and the cuBLASLt
+// workspace.
+inline size_t MatMulNBitsFp8PrefillScratchBytes(int64_t m, int64_t n, int64_t k, size_t element_size) {
+  const auto align256 = [](size_t v) -> size_t { return (v + 255u) & ~size_t{255u}; };
+  const size_t slice = static_cast<size_t>(FpAIntBDequantGemmSliceColumns(n, k, element_size));
+  const size_t rows = static_cast<size_t>(std::min(m, kFp8PrefillRowChunk));
+  return align256(slice * static_cast<size_t>(k)) + 2 * align256(slice * sizeof(float)) +
+         align256(rows * static_cast<size_t>(k)) + align256(rows * sizeof(float)) + kFp8PrefillLtWorkspaceBytes;
+}
+
 // Computes the prepack portion of the Level-1 estimate from model metadata only.
 // Persistent bytes describe newly allocated packed weight/scale/zero-point
 // destinations. An offline-prepacked weight is already a CUDA initializer and
@@ -398,6 +417,13 @@ class MatMulNBits final : public CudaKernel {
     w8a8_min_m_ = ComputeMatMulNBitsW8A8MinM(
         ParseEnvironmentVariableWithDefault<int>(kW8A8MinMEnvVar, -1), sm_, FpAIntBPackingSmForKernel(), N_, K_,
         nbits_, accuracy_level_, w8a8_prefill_, has_zero_points_, has_bias_);
+    const std::string fp8_prefill_opt =
+        ResolveFpAIntBConfigOrEnv(info, kOrtSessionOptionsCudaMatMulNBitsFp8Prefill, kFp8PrefillEnvVar);
+    ORT_ENFORCE(fp8_prefill_opt.empty() || fp8_prefill_opt == "0" || fp8_prefill_opt == "1",
+                "Invalid MatMulNBits FP8 prefill option '", fp8_prefill_opt, "': expected 0 or 1.");
+    // The route also needs the dequantize + cuBLAS route's conditions (dequant_gemm_min_m_ > 0), checked per call.
+    fp8_prefill_ = fp8_prefill_opt == "1" && sm_ == 90 && nbits_ == 4 &&
+                   (std::is_same_v<T, BFloat16> || std::is_same_v<T, MLFloat16>);
     m_chunk_size_ = ParseMatMulNBitsMChunkSize(ResolveFpAIntBConfigOrEnv(
         info, kOrtSessionOptionsCudaMatMulNBitsMChunkSize, kMChunkSizeEnvVar));
     m_chunk_size_ = static_cast<int>(FpAIntBProfileSafeMCap(m_chunk_size_));
@@ -601,6 +627,11 @@ class MatMulNBits final : public CudaKernel {
            sizeof(T);
   }
 
+  // The large-M route as FP8 E4M3 GEMMs (fp8_prefill_). Sets `done` when it wrote the output; leaves it unset, with
+  // nothing launched, when the arguments or cuBLASLt do not support it, so the caller takes the BF16/FP16 route.
+  Status ComputeFp8Prefill(OpKernelContext* ctx, const void* a_data, void* out_data, int m, int n, int k,
+                           const void* weight, int chunk_m, bool& done) const;
+
   int64_t FpAIntBRowsPerLaunch(int64_t m) const {
     return MatMulNBitsFpAIntBRowsPerLaunch(
         m, m_chunk_size_, m_chunk_min_rows_, force_chunked_);
@@ -625,6 +656,8 @@ class MatMulNBits final : public CudaKernel {
   bool w8a8_prefill_{false};
   // Minimum M for the W8A8 INT8 prefill path (see ComputeMatMulNBitsW8A8MinM); 0 = not used by this node.
   int w8a8_min_m_{0};
+  // ep.cuda.matmul_nbits_fp8_prefill resolved with the device and type conditions (see kFp8PrefillEnvVar).
+  bool fp8_prefill_{false};
   int sm_{0};
   bool column_wise_quant_blk_{true};
 

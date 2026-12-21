@@ -933,7 +933,9 @@ shapes reaches about 730 TFLOPS. For large `M` the dense INT8 layers therefore
 expand the weights once per call into a row-major `[N, K]` scratch matrix
 (`DequantizeInt8InterleavedKernel` in
 [int8_dequant.cuh](../../../onnxruntime/contrib_ops/cuda/llm/fpA_intB_gemv/int8_dequant.cuh))
-and run one cuBLAS GEMM instead of the CUTLASS launches.
+and run one cuBLAS GEMM instead of the CUTLASS launches. With
+`ep.cuda.matmul_nbits_fp8_prefill`, INT4 nodes run these products as FP8 GEMMs
+instead (§6.9).
 
 - **Gate** (`ComputeFpAIntBDequantGemmMinM` in
   [matmul_nbits.h](../../../onnxruntime/contrib_ops/cuda/quantization/matmul_nbits.h),
@@ -1157,6 +1159,43 @@ the logical rows or the prepacked chunks.
   single-stream decode +2.2% (156 -> 160 tok/s), 16-row speculative verification
   +0.8%, with identical greedy tokens.
 
+### 6.9 FP8 prefill (opt-in, SM 9.0)
+
+With `ep.cuda.matmul_nbits_fp8_prefill = "1"` (or `ORT_MATMUL_NBITS_FP8_PREFILL=1`),
+4-bit nodes with BF16 or FP16 activations run the rows that take the dequantize +
+cuBLAS route (§6.6, `M >= ep.cuda.fpa_intb_dequant_gemm_min_m`, 512 by default) as
+FP8 E4M3 GEMMs. Decode-sized products keep the exact paths, and so do CUDA graph
+capture and deterministic compute.
+
+- **Operands** ([fp8_prefill.cuh](../../../onnxruntime/contrib_ops/cuda/llm/fpA_intB_gemv/fp8_prefill.cuh)).
+  Each activation row is divided by the smallest power of two that brings its largest
+  `|value|` to at most 448, and each weight column of a slice by the power of two that
+  bounds `8 * max |group scale|` (`|q - 8| <= 8`). Both divisions are exact, so every
+  value is rounded once, to E4M3 (nearest even, saturating). The weight slice comes
+  from the same dequantization kernel as §6.6 (`dequantize_kernel<..., Fp8Out>`).
+- **GEMM.** cuBLASLt with outer-vector scaling (`CUBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F`
+  for both operands, cuBLAS 12.9+) multiplies the FP32 sums by the row and column scales
+  and writes the activation type directly. Activation rows are quantized 8192 at a time;
+  the column slices and the `activation = "swiglu"` staging are those of §6.6.
+  Heuristic results are cached by shape and pointer alignment. If cuBLASLt has no
+  algorithm (or rejects the scale mode), the node takes the BF16 / FP16 route.
+- **Scratch.** One E4M3 weight slice with its column scales, up to 8192 E4M3
+  activation rows with their scales, and 4 MiB of cuBLASLt workspace
+  (`MatMulNBitsFp8PrefillScratchBytes`). The Level-1 and Level-2 workspace estimates
+  include it from the route's threshold on.
+- **Speed** (H200, Muse Glimmer 1.5 30B). The projections at 8192 rows run 1.65-1.76x
+  faster than BF16 (1.4-1.5 vs. 0.8-0.9 PFLOPS). 32K-token prefill goes from 9,832 to
+  13,813 tok/s (TTFT 3.33 -> 2.37 s). On SPEED-Bench c1 with DFlash 2 tree drafting,
+  TTFT drops 24-33% in every cell and geomean output throughput goes from 318.5 to
+  349.4 tok/s (+9.7%).
+- **Accuracy.** KLD against the BF16 reference, with the prompt prefilled through this
+  route and the scored rows computed exactly (as decoding after an FP8 prompt):
+  0.01431 -> 0.01443, top-1 agreement 96.56% -> 96.49%. Logits computed by the FP8
+  GEMMs themselves (here, every scored row of a long prefill): 0.0161 -> 0.0212. In
+  practice that applies to the first generated token only. MMLU-Pro (200 questions):
+  170 -> 169. The 179 prompts below 512 tokens give identical outputs; 2 of the 21
+  longer ones change, and one of those changes its answer.
+
 ## 7. Bias Handling
 
 Only the router specialization (§4.3) fuses bias inside the GEMV. For every other
@@ -1188,6 +1227,7 @@ present. `ComputeInternal` then:
 | `ORT_MATMULNBITS_M_CHUNK_SIZE` | int, `0` | Max rows of `A` per fpA_intB launch (§6.2). `0` disables M chunking. Overridden by the `ep.cuda.matmul_nbits_m_chunk_size` session config entry. Also applies to the CUDA plugin EP. |
 | `ORT_FPA_INTB_DEQUANT_GEMM_MIN_M` | int in `[0, INT_MAX]`, `512` on SM 9.0 and `0` elsewhere | Minimum `M` for the dequantize-once + cuBLAS route of eligible symmetric INT8 nodes (§6.6). `0` disables it. Session option `ep.cuda.fpa_intb_dequant_gemm_min_m` takes precedence. Read once during kernel construction; an invalid value fails session initialization. |
 | `ORT_DISABLE_FPA_INTB_GEMV_TC` | `1` disables, unset | Use the scalar fpA_intB GEMV kernel instead of the SM 9.0 tensor-core INT8 GEMV (§6.5). Accepts `0` or `1` (default `0`); session option `ep.cuda.disable_fpa_intb_gemv_tc` takes precedence. Read once during kernel construction. |
+| `ORT_MATMUL_NBITS_FP8_PREFILL` | `0` or `1`, `0` | Run the large-`M` products of eligible INT4 nodes on SM 9.0 as FP8 E4M3 GEMMs (§6.9). Session option `ep.cuda.matmul_nbits_fp8_prefill` takes precedence. Read once during kernel construction; any other value fails session initialization. |
 
 > Environment variables are read with ORT's cross-platform
 > `ParseEnvironmentVariableWithDefault` helper (safe on Windows), not
@@ -1302,6 +1342,15 @@ present. `ComputeInternal` then:
   (`MatMulNBitsFpAIntBLayoutTest.Bf16Int4SwiGluActivationMatchesUnfusedProjection`:
   the GEMV, CUTLASS and dequantize + cuBLAS routes against the unfused projection)
   and `MatMulNBits.ActivationRejectedByCpuKernel`.
+- FP8 prefill (§6.9), in the same file:
+  `MatMulNBitsFpAIntBLayoutTest.Fp8PrefillRoundsLargeMProductsToE4M3` (SM 9.0) feeds
+  rows with one nonzero activation that E4M3 cannot represent, against weights with
+  power-of-two group scales that it can. At 8704 rows (two activation chunks) every
+  output must equal the E4M3-rounded product exactly, for FP16 and BF16, with and
+  without `activation = "swiglu"`. At 64 rows it must equal the exact product.
+  `Fp8PrefillOptionAcceptsOnlyZeroOrOne` checks the option validation, and
+  `MatMulNBitsWorkspace.Fp8PrefillScratchAgreementAcrossLevels` (CUDA EP internal tests)
+  that the Level-1 estimate, the Level-2 declaration and the runtime request agree.
 - GEMV profiling baselines and methodology are recorded in
   [qmoe_gemv_experiments.md](qmoe_gemv_experiments.md) and, for small-`M`
   MatMulNBits GEMV, in

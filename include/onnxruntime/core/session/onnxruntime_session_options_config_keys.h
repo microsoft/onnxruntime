@@ -674,6 +674,13 @@ static const char* const kOrtSessionOptionsCudaFpAIntBDequantGemmMinM = "ep.cuda
 /// ORT_MATMUL_NBITS_W8A8_PREFILL. CUDA graph capture uses the CUTLASS route instead.
 static const char* const kOrtSessionOptionsCudaMatMulNBitsW8A8Prefill = "ep.cuda.matmul_nbits_w8a8_prefill";
 
+/// "1" lets 4-bit MatMulNBits nodes (BF16 or FP16 activations, SM80 weight layout, no zero points, no bias) on SM 9.0
+/// run their large-M products (the rows that take the dequantize + cuBLAS route, see
+/// kOrtSessionOptionsCudaFpAIntBDequantGemmMinM) as FP8 E4M3 GEMMs: activation rows and weight columns are rounded to
+/// E4M3 with power-of-two scales. Decode-sized products keep the exact path. Default "0". Overrides
+/// ORT_MATMUL_NBITS_FP8_PREFILL. CUDA graph capture uses the CUTLASS route instead.
+static const char* const kOrtSessionOptionsCudaMatMulNBitsFp8Prefill = "ep.cuda.matmul_nbits_fp8_prefill";
+
 /// CUDA QMoE INT3 grouped-prefill controls. Resolved once when the kernel is created; session entries override the
 /// corresponding environment variables. Switches accept only "0" or "1"; invalid values fail initialization.
 /// Enable grouped INT3 prefill. Default "0". Overrides ORT_ENABLE_QMOE_INT3_GROUPED_PREFILL.

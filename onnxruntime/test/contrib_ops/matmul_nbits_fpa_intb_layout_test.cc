@@ -727,6 +727,150 @@ TEST(MatMulNBitsFpAIntBLayoutTest, Bf16Int4SwiGluActivationMatchesUnfusedProject
   }
 }
 
+#if USE_FPA_INTB_GEMM
+namespace {
+
+// MatMulNBits with ep.cuda.matmul_nbits_fp8_prefill on `rows` rows with one nonzero activation each. The activations
+// need more mantissa bits than E4M3 has (relative to their power-of-two row scale), while every weight (q - 8) * s with
+// power-of-two group scales s fits E4M3 exactly. From 512 rows (the large-M route, here two 8192-row activation chunks)
+// each output must equal E4M3(a / scale) * scale * w exactly, which differs from the exact a * w of the other routes,
+// so it pins down the FP8 route, its rounding, the weight layout and both scales; fewer rows must keep a * w. With
+// activation="swiglu" the products go through the SwiGLU staging (one rounding step for host / device expf).
+template <typename T>
+void ExpectFp8PrefillOneHotRows(int64_t rows, bool swiglu) {
+  constexpr int64_t kCols = 128, kDepth = 256, kBlock = 32, kGroups = kDepth / kBlock;
+  const bool fp8 = rows >= 512;
+  std::mt19937 rng(20261221u);
+  std::vector<int> code(static_cast<size_t>(kCols * kDepth));
+  std::vector<uint8_t> b(static_cast<size_t>(kCols * kDepth / 2), 0);
+  for (size_t i = 0; i < code.size(); ++i) {
+    code[i] = static_cast<int>(rng() % 16);
+    b[i / 2] |= static_cast<uint8_t>(code[i] << (4 * (i % 2)));
+  }
+  std::vector<float> group_scale(static_cast<size_t>(kCols * kGroups));
+  std::vector<T> scales(group_scale.size());
+  for (size_t i = 0; i < scales.size(); ++i) {
+    group_scale[i] = std::ldexp(1.0f, static_cast<int>(rng() % 3) - 1);  // 0.5, 1 or 2
+    scales[i] = T(group_scale[i]);
+  }
+  // The activation as the FP8 route rounds it: a / s to the nearest E4M3 value (ties to even), with s the smallest
+  // power of two that keeps |a| / s <= 448.
+  const auto e4m3 = [](float v) {
+    int e = 0;
+    std::frexp(std::abs(v) / 448.0f, &e);
+    const float s = std::ldexp(1.0f, e);
+    return Float8E4M3FN(v / s).ToFloat() * s;
+  };
+  std::vector<T> a(static_cast<size_t>(rows * kDepth), T(0.0f));
+  std::vector<float> a_used(static_cast<size_t>(rows));
+  std::vector<int64_t> a_col(static_cast<size_t>(rows));
+  int inexact = 0;
+  for (int64_t r = 0; r < rows; ++r) {
+    // +-(1 + j / 64) * 2^e: seven significant bits, exact in BF16 and FP16.
+    const float sign = (rng() & 1u) ? -1.0f : 1.0f;
+    const float v = sign * (1.0f + static_cast<float>(1 + rng() % 63) / 64.0f) *
+                    std::ldexp(1.0f, static_cast<int>(rng() % 5) - 2);
+    a_col[r] = static_cast<int64_t>(rng() % kDepth);
+    a[static_cast<size_t>(r * kDepth + a_col[r])] = T(v);
+    a_used[r] = fp8 ? e4m3(v) : v;
+    inexact += e4m3(v) != v;
+  }
+  ASSERT_GT(inexact, rows / 2);  // most rows tell E4M3 activations from exact ones
+  const auto weight = [&](int64_t n, int64_t k) {
+    return static_cast<float>(code[static_cast<size_t>(n * kDepth + k)] - 8) *
+           group_scale[static_cast<size_t>(n * kGroups + k / kBlock)];
+  };
+  const int64_t n_out = swiglu ? kCols / 2 : kCols;
+  std::vector<float> expected(static_cast<size_t>(rows * n_out));
+  for (int64_t r = 0; r < rows; ++r) {
+    // One product per output, rounded once to T.
+    const auto y = [&](int64_t n) { return T(a_used[r] * weight(n, a_col[r])).ToFloat(); };
+    for (int64_t c = 0; c < n_out; ++c) {
+      if (swiglu) {
+        const float gate = y(8 * (c / 4) + c % 4);
+        const float up = y(8 * (c / 4) + 4 + c % 4);
+        expected[static_cast<size_t>(r * n_out + c)] = T(gate / (1.0f + std::exp(-gate)) * up).ToFloat();
+      } else {
+        expected[static_cast<size_t>(r * n_out + c)] = y(c);
+      }
+    }
+  }
+
+  OpTester test("MatMulNBits", 1, kMSDomain);
+  test.AddAttribute<int64_t>("K", kDepth);
+  test.AddAttribute<int64_t>("N", kCols);
+  test.AddAttribute<int64_t>("bits", 4);
+  test.AddAttribute<int64_t>("block_size", kBlock);
+  if (swiglu) {
+    test.AddAttribute<std::string>("activation", "swiglu");
+  }
+  test.AddInput<T>("A", {rows, kDepth}, a);
+  test.AddInput<uint8_t>("B", {kCols, kGroups, kBlock / 2}, b, /*is_initializer=*/true);
+  test.AddInput<T>("scales", {kCols, kGroups}, scales, /*is_initializer=*/true);
+  test.AddOutput<T>("Y", {rows, n_out}, std::vector<T>(static_cast<size_t>(rows * n_out)));
+  test.SetCustomOutputVerifier([&](const std::vector<OrtValue>& fetches, const std::string&) {
+    const auto& out = fetches[0].Get<Tensor>();
+    ASSERT_EQ(out.Shape(), TensorShape({rows, n_out}));
+    const T* y = out.Data<T>();
+    int bad = 0;
+    for (int64_t i = 0; i < rows * n_out; ++i) {
+      const float got = y[i].ToFloat();
+      const float want = expected[static_cast<size_t>(i)];
+      const float tolerance = swiglu ? 1e-6f + 8e-3f * std::abs(want) : 0.0f;
+      if (!(std::abs(got - want) <= tolerance) && bad++ < 5) {
+        ADD_FAILURE() << "row " << i / n_out << ", column " << i % n_out << ": got " << got << ", expected " << want;
+      }
+    }
+    ASSERT_EQ(bad, 0);
+  });
+  std::vector<std::unique_ptr<IExecutionProvider>> eps;
+  eps.push_back(DefaultCudaExecutionProvider());
+  SessionOptions so;
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBGemm, "1"));
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBDequantGemmMinM, "512"));
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaMatMulNBitsFp8Prefill, "1"));
+  test.Run(so, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &eps);
+}
+
+}  // namespace
+
+TEST(MatMulNBitsFpAIntBLayoutTest, Fp8PrefillRoundsLargeMProductsToE4M3) {
+  if (GetCudaArchitecture() != 900) {
+    GTEST_SKIP() << "MatMulNBits FP8 prefill runs on SM 9.0";
+  }
+  for (int64_t rows : {64, 8704}) {
+    for (bool swiglu : {false, true}) {
+      SCOPED_TRACE(MakeString("rows=", rows, " swiglu=", swiglu));
+      ExpectFp8PrefillOneHotRows<MLFloat16>(rows, swiglu);
+      ExpectFp8PrefillOneHotRows<BFloat16>(rows, swiglu);
+    }
+  }
+}
+
+TEST(MatMulNBitsFpAIntBLayoutTest, Fp8PrefillOptionAcceptsOnlyZeroOrOne) {
+  if (!HasCudaEnvironment(800)) {
+    GTEST_SKIP() << "fpA_intB MatMulNBits requires CUDA SM80+.";
+  }
+  OpTester test("MatMulNBits", 1, kMSDomain);
+  test.AddAttribute<int64_t>("K", kK);
+  test.AddAttribute<int64_t>("N", kN);
+  test.AddAttribute<int64_t>("bits", 4);
+  test.AddAttribute<int64_t>("block_size", 32);
+  test.AddInput<MLFloat16>("A", {1, kK}, std::vector<MLFloat16>(kK, MLFloat16(0.0f)));
+  test.AddInput<uint8_t>("B", {kN, kK / 32, 16}, std::vector<uint8_t>(kN * kK / 2, 0x88), true);
+  test.AddInput<MLFloat16>("scales", {kN, kK / 32}, std::vector<MLFloat16>(kN * kK / 32, MLFloat16(1.0f)), true);
+  test.AddOutput<MLFloat16>("Y", {1, kN}, std::vector<MLFloat16>(kN, MLFloat16(0.0f)));
+  std::vector<std::unique_ptr<IExecutionProvider>> eps;
+  eps.push_back(DefaultCudaExecutionProvider());
+  SessionOptions so;
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBGemm, "1"));
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaMatMulNBitsFp8Prefill, "2"));
+  test.Run(so, OpTester::ExpectResult::kExpectFailure, "Invalid MatMulNBits FP8 prefill option", {}, nullptr, &eps);
+}
+#endif  // USE_FPA_INTB_GEMM
+
 }  // namespace test
 }  // namespace onnxruntime
 
