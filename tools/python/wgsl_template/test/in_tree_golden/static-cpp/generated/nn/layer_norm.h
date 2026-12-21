@@ -224,355 +224,363 @@ ss << __str_505;
 ss << __str_506;
 // 106 | #else
 } else {
-// 107 | var<workgroup> sum_squared_shared : array<f32, workgroup_size_x>;
+// 107 | #if split_norm_dim || threads_per_row > 1
+if (__param_split_norm_dim || __param_threads_per_row > 1) {
+// 108 | var<workgroup> sum_squared_shared : array<f32, workgroup_size_x>;
 ss << __str_507;
-// 108 | const kThreadsPerRow : u32 = threads_per_row;
+// 109 | #endif
+}
+// 110 | #if !split_norm_dim
+if (!__param_split_norm_dim) {
+// 111 | const kThreadsPerRow : u32 = threads_per_row;
 ss << __str_508;
 ss << __param_threads_per_row;
 ss << __str_29;
-// 109 | #endif
+// 112 | #endif
 }
-// 110 |
-// 111 | $MAIN {
+// 113 | #endif
+}
+// 114 |
+// 115 | $MAIN {
 MainFunctionStart();
 ss << __str_5;
-// 112 | #if !simplified
+// 116 | #if !simplified
 if (!__param_simplified) {
-// 113 | #if split_norm_dim
+// 117 | #if split_norm_dim
 if (__param_split_norm_dim) {
-// 114 |   let row = 0u;
+// 118 |   let row = 0u;
 ss << __str_509;
-// 115 | #else
+// 119 | #else
 } else {
-// 116 |   let row = workgroup_idx;
+// 120 |   let row = workgroup_idx;
 ss << __str_510;
-// 117 | #endif
+// 121 | #endif
 }
-// 118 |   // Dispatch normalization can add workgroups past the last row. The row is uniform, so returning is safe.
-// 119 |   if (row >= uniforms.norm_count) { return; }
+// 122 |   // Dispatch normalization can add workgroups past the last row. The row is uniform, so returning is safe.
+// 123 |   if (row >= uniforms.norm_count) { return; }
 ss << __str_511;
-// 120 |   let row_offset = row * uniforms.norm_size_vectorized;
+// 124 |   let row_offset = row * uniforms.norm_size_vectorized;
 ss << __str_512;
-// 121 |   let first = get_component(f32_val_t(x.getByOffset(row_offset)), 0u);
+// 125 |   let first = get_component(f32_val_t(x.getByOffset(row_offset)), 0u);
 ss << __str_513;
 ss << __var_x->GetByOffset(__str_455);
 ss << __str_514;
-// 122 |   var acc = vec2<f32>(0);
+// 126 |   var acc = vec2<f32>(0);
 ss << __str_515;
-// 123 |   var shifted_acc = vec2<f32>(0);
+// 127 |   var shifted_acc = vec2<f32>(0);
 ss << __str_516;
-// 124 |   var can_shift = true;
+// 128 |   var can_shift = true;
 ss << __str_517;
-// 125 |   for (var i = local_idx; i < uniforms.norm_size_vectorized; i += workgroup_size_x) {
+// 129 |   for (var i = local_idx; i < uniforms.norm_size_vectorized; i += workgroup_size_x) {
 ss << __str_518;
-// 126 |     let values = f32_val_t(x.getByOffset(row_offset + i));
+// 130 |     let values = f32_val_t(x.getByOffset(row_offset + i));
 ss << __str_519;
 ss << __var_x->GetByOffset(__str_456);
 ss << __str_17;
-// 127 |     for (var c = 0u; c < components; c++) {
+// 131 |     for (var c = 0u; c < components; c++) {
 ss << __str_520;
 ss << __param_components;
 ss << __str_521;
-// 128 |       let value = get_component(values, c);
+// 132 |       let value = get_component(values, c);
 ss << __str_522;
-// 129 |       acc = compensated_add(acc, value);
+// 133 |       acc = compensated_add(acc, value);
 ss << __str_523;
-// 130 |       // Sterbenz's lemma: same-sign values within a factor of two subtract exactly.
+// 134 |       // Sterbenz's lemma: same-sign values within a factor of two subtract exactly.
 ss << __str_5;
-// 131 |       // Compare halves rather than doubling to avoid overflowing large finite inputs.
-// 132 |       can_shift = can_shift && ((value < 0.0) == (first < 0.0)) &&
+// 135 |       // Compare halves rather than doubling to avoid overflowing large finite inputs.
+// 136 |       can_shift = can_shift && ((value < 0.0) == (first < 0.0)) &&
 ss << __str_524;
-// 133 |                   abs(value) >= 0.5 * abs(first) && 0.5 * abs(value) <= abs(first);
+// 137 |                   abs(value) >= 0.5 * abs(first) && 0.5 * abs(value) <= abs(first);
 ss << __str_525;
-// 134 |       if (can_shift) { shifted_acc = compensated_add(shifted_acc, value - first); }
+// 138 |       if (can_shift) { shifted_acc = compensated_add(shifted_acc, value - first); }
 ss << __str_526;
-// 135 |     }
+// 139 |     }
 ss << __str_20;
-// 136 |   }
+// 140 |   }
 ss << __str_11;
-// 137 |   sum_shared[local_idx] = acc;
+// 141 |   sum_shared[local_idx] = acc;
 ss << __str_527;
-// 138 |   shifted_sum_shared[local_idx] = shifted_acc;
+// 142 |   shifted_sum_shared[local_idx] = shifted_acc;
 ss << __str_528;
-// 139 |   shiftable_shared[local_idx] = u32(can_shift);
+// 143 |   shiftable_shared[local_idx] = u32(can_shift);
 ss << __str_529;
-// 140 |   workgroupBarrier();
+// 144 |   workgroupBarrier();
 ss << __str_22;
-// 141 |   var reduce_size = workgroup_size_x;
+// 145 |   var reduce_size = workgroup_size_x;
 ss << __str_530;
-// 142 |   for (var curr_size = reduce_size >> 1; curr_size > 0; curr_size = reduce_size >> 1) {
+// 146 |   for (var curr_size = reduce_size >> 1; curr_size > 0; curr_size = reduce_size >> 1) {
 ss << __str_531;
-// 143 |     reduce_size = curr_size + (reduce_size & 1);
+// 147 |     reduce_size = curr_size + (reduce_size & 1);
 ss << __str_532;
-// 144 |     if (local_idx < curr_size) {
+// 148 |     if (local_idx < curr_size) {
 ss << __str_533;
-// 145 |       let other = sum_shared[local_idx + reduce_size];
+// 149 |       let other = sum_shared[local_idx + reduce_size];
 ss << __str_534;
-// 146 |       sum_shared[local_idx] = compensated_add(compensated_add(sum_shared[local_idx], other.x), other.y);
+// 150 |       sum_shared[local_idx] = compensated_add(compensated_add(sum_shared[local_idx], other.x), other.y);
 ss << __str_535;
-// 147 |       let shifted_other = shifted_sum_shared[local_idx + reduce_size];
+// 151 |       let shifted_other = shifted_sum_shared[local_idx + reduce_size];
 ss << __str_536;
-// 148 |       shifted_sum_shared[local_idx] = compensated_add(compensated_add(shifted_sum_shared[local_idx],
+// 152 |       shifted_sum_shared[local_idx] = compensated_add(compensated_add(shifted_sum_shared[local_idx],
 ss << __str_537;
-// 149 |                                                                       shifted_other.x), shifted_other.y);
+// 153 |                                                                       shifted_other.x), shifted_other.y);
 ss << __str_538;
-// 150 |       shiftable_shared[local_idx] &= shiftable_shared[local_idx + reduce_size];
+// 154 |       shiftable_shared[local_idx] &= shiftable_shared[local_idx + reduce_size];
 ss << __str_539;
-// 151 |     }
+// 155 |     }
 ss << __str_20;
-// 152 |     workgroupBarrier();
+// 156 |     workgroupBarrier();
 ss << __str_26;
-// 153 |   }
+// 157 |   }
 ss << __str_11;
-// 154 |   let use_shift = shiftable_shared[0] != 0;
+// 158 |   let use_shift = shiftable_shared[0] != 0;
 ss << __str_540;
-// 155 |   let shift = select(0.0, first, use_shift);
+// 159 |   let shift = select(0.0, first, use_shift);
 ss << __str_541;
-// 156 |   let total = select(sum_shared[0], shifted_sum_shared[0], use_shift);
+// 160 |   let total = select(sum_shared[0], shifted_sum_shared[0], use_shift);
 ss << __str_542;
-// 157 |   // Keep the correction through division instead of rounding the sum back to one float first.
+// 161 |   // Keep the correction through division instead of rounding the sum back to one float first.
 ss << __str_5;
-// 158 |   let mean_parts = compensated_add(vec2<f32>(total.x / f32(uniforms.norm_size), 0),
+// 162 |   let mean_parts = compensated_add(vec2<f32>(total.x / f32(uniforms.norm_size), 0),
 ss << __str_543;
-// 159 |                                    total.y / f32(uniforms.norm_size));
+// 163 |                                    total.y / f32(uniforms.norm_size));
 ss << __str_544;
-// 160 |   let mean = mean_parts.x + mean_parts.y;
+// 164 |   let mean = mean_parts.x + mean_parts.y;
 ss << __str_545;
-// 161 |   var squares = f32_val_t(0);
+// 165 |   var squares = f32_val_t(0);
 ss << __str_546;
-// 162 |   for (var i = local_idx; i < uniforms.norm_size_vectorized; i += workgroup_size_x) {
+// 166 |   for (var i = local_idx; i < uniforms.norm_size_vectorized; i += workgroup_size_x) {
 ss << __str_518;
-// 163 |     let deviation = f32_val_t(x.getByOffset(row_offset + i)) - shift - mean;
+// 167 |     let deviation = f32_val_t(x.getByOffset(row_offset + i)) - shift - mean;
 ss << __str_547;
 ss << __var_x->GetByOffset(__str_456);
 ss << __str_548;
-// 164 |     squares += deviation * deviation;
+// 168 |     squares += deviation * deviation;
 ss << __str_549;
-// 165 |   }
+// 169 |   }
 ss << __str_11;
-// 166 |   variance_shared[local_idx] = sum_components(squares);
+// 170 |   variance_shared[local_idx] = sum_components(squares);
 ss << __str_550;
-// 167 |   workgroupBarrier();
+// 171 |   workgroupBarrier();
 ss << __str_22;
-// 168 |   reduce_size = workgroup_size_x;
+// 172 |   reduce_size = workgroup_size_x;
 ss << __str_551;
-// 169 |   for (var curr_size = reduce_size >> 1; curr_size > 0; curr_size = reduce_size >> 1) {
+// 173 |   for (var curr_size = reduce_size >> 1; curr_size > 0; curr_size = reduce_size >> 1) {
 ss << __str_531;
-// 170 |     reduce_size = curr_size + (reduce_size & 1);
+// 174 |     reduce_size = curr_size + (reduce_size & 1);
 ss << __str_532;
-// 171 |     if (local_idx < curr_size) {
+// 175 |     if (local_idx < curr_size) {
 ss << __str_533;
-// 172 |       variance_shared[local_idx] += variance_shared[local_idx + reduce_size];
+// 176 |       variance_shared[local_idx] += variance_shared[local_idx + reduce_size];
 ss << __str_552;
-// 173 |     }
+// 177 |     }
 ss << __str_20;
-// 174 |     workgroupBarrier();
+// 178 |     workgroupBarrier();
 ss << __str_26;
-// 175 |   }
+// 179 |   }
 ss << __str_11;
-// 176 |   let inv_std_dev = inverseSqrt(variance_shared[0] / f32(uniforms.norm_size) + uniforms.epsilon);
+// 180 |   let inv_std_dev = inverseSqrt(variance_shared[0] / f32(uniforms.norm_size) + uniforms.epsilon);
 ss << __str_553;
-// 177 | #if split_norm_dim
+// 181 | #if split_norm_dim
 if (__param_split_norm_dim) {
-// 178 |   let i = global_idx;
+// 182 |   let i = global_idx;
 ss << __str_554;
-// 179 |   y.setByOffset(i, normalize_output(x.getByOffset(i), i, shift, mean, inv_std_dev));
+// 183 |   y.setByOffset(i, normalize_output(x.getByOffset(i), i, shift, mean, inv_std_dev));
 ss << __str_310;
 ss << __var_y->SetByOffset(__str_454, absl::StrCat(__str_457, __var_x->GetByOffset(__str_454), __str_458));
 ss << __str_29;
-// 180 |   let writes_stats = local_idx == 0 && workgroup_idx == 0;
+// 184 |   let writes_stats = local_idx == 0 && workgroup_idx == 0;
 ss << __str_555;
-// 181 | #else
+// 185 | #else
 } else {
-// 182 |   for (var i = local_idx; i < uniforms.norm_size_vectorized; i += workgroup_size_x) {
+// 186 |   for (var i = local_idx; i < uniforms.norm_size_vectorized; i += workgroup_size_x) {
 ss << __str_518;
-// 183 |     y.setByOffset(row_offset + i, normalize_output(x.getByOffset(row_offset + i), i, shift, mean, inv_std_dev));
+// 187 |     y.setByOffset(row_offset + i, normalize_output(x.getByOffset(row_offset + i), i, shift, mean, inv_std_dev));
 ss << __str_28;
 ss << __var_y->SetByOffset(__str_456, absl::StrCat(__str_457, __var_x->GetByOffset(__str_456), __str_458));
 ss << __str_29;
-// 184 |   }
+// 188 |   }
 ss << __str_11;
-// 185 |   let writes_stats = local_idx == 0;
+// 189 |   let writes_stats = local_idx == 0;
 ss << __str_556;
-// 186 | #endif
+// 190 | #endif
 }
-// 187 | #if has_mean_output || has_inv_std_dev_output
+// 191 | #if has_mean_output || has_inv_std_dev_output
 if (__param_has_mean_output || __param_has_inv_std_dev_output) {
-// 188 |   if (writes_stats) {
+// 192 |   if (writes_stats) {
 ss << __str_557;
-// 189 | #if has_mean_output
+// 193 | #if has_mean_output
 if (__param_has_mean_output) {
-// 190 |     mean_output.setByOffset(row, mean + shift);
+// 194 |     mean_output.setByOffset(row, mean + shift);
 ss << __str_28;
 ss << __var_mean_output->SetByOffset(__str_459, __str_460);
 ss << __str_29;
-// 191 | #endif
+// 195 | #endif
 }
-// 192 | #if has_inv_std_dev_output
+// 196 | #if has_inv_std_dev_output
 if (__param_has_inv_std_dev_output) {
-// 193 |     inv_std_dev_output.setByOffset(row, inv_std_dev);
+// 197 |     inv_std_dev_output.setByOffset(row, inv_std_dev);
 ss << __str_28;
 ss << __var_inv_std_dev_output->SetByOffset(__str_459, __str_461);
 ss << __str_29;
-// 194 | #endif
+// 198 | #endif
 }
-// 195 |   }
+// 199 |   }
 ss << __str_11;
-// 196 | #endif
+// 200 | #endif
 }
-// 197 | #elif split_norm_dim
+// 201 | #elif split_norm_dim
 } else if (__param_split_norm_dim) {
-// 198 |   // Every workgroup reduces the whole row, and each thread then normalizes one vector. Requires 4 components.
-// 199 |   var sum_squared_vec4 = vec4<f32>(0);
+// 202 |   // Every workgroup reduces the whole row, and each thread then normalizes one vector. Requires 4 components.
+// 203 |   var sum_squared_vec4 = vec4<f32>(0);
 ss << __str_558;
-// 200 |   var cur_input = x_value_t(0);
+// 204 |   var cur_input = x_value_t(0);
 ss << __str_559;
-// 201 |   for (var i : u32 = 0; i < uniforms.norm_size / (workgroup_size_x * 4); i++) {
+// 205 |   for (var i : u32 = 0; i < uniforms.norm_size / (workgroup_size_x * 4); i++) {
 ss << __str_560;
-// 202 |     let input_offset = i * workgroup_size_x + local_idx;
+// 206 |     let input_offset = i * workgroup_size_x + local_idx;
 ss << __str_561;
-// 203 |     let input_value = x.getByOffset(input_offset);
+// 207 |     let input_value = x.getByOffset(input_offset);
 ss << __str_562;
 ss << __var_x->GetByOffset(__str_462);
 ss << __str_29;
-// 204 |     if (i == workgroup_idx) {
+// 208 |     if (i == workgroup_idx) {
 ss << __str_563;
-// 205 |       cur_input = input_value;
+// 209 |       cur_input = input_value;
 ss << __str_564;
-// 206 |     }
+// 210 |     }
 ss << __str_20;
-// 207 |     let f32_value = vec4<f32>(input_value);
+// 211 |     let f32_value = vec4<f32>(input_value);
 ss << __str_565;
-// 208 |     sum_squared_vec4 += f32_value * f32_value;
+// 212 |     sum_squared_vec4 += f32_value * f32_value;
 ss << __str_566;
-// 209 |   }
+// 213 |   }
 ss << __str_11;
-// 210 |   sum_squared_shared[local_idx] = sum_squared_vec4.x + sum_squared_vec4.y + sum_squared_vec4.z + sum_squared_vec4.w;
+// 214 |   sum_squared_shared[local_idx] = sum_squared_vec4.x + sum_squared_vec4.y + sum_squared_vec4.z + sum_squared_vec4.w;
 ss << __str_567;
-// 211 |   workgroupBarrier();
+// 215 |   workgroupBarrier();
 ss << __str_22;
-// 212 |   var reduce_size : u32 = workgroup_size_x;
+// 216 |   var reduce_size : u32 = workgroup_size_x;
 ss << __str_568;
-// 213 |   for (var curr_size = reduce_size >> 1; curr_size > 0; curr_size = reduce_size >> 1) {
+// 217 |   for (var curr_size = reduce_size >> 1; curr_size > 0; curr_size = reduce_size >> 1) {
 ss << __str_531;
-// 214 |     reduce_size = curr_size + (reduce_size & 1);
+// 218 |     reduce_size = curr_size + (reduce_size & 1);
 ss << __str_532;
-// 215 |     if (local_idx < curr_size) {
+// 219 |     if (local_idx < curr_size) {
 ss << __str_533;
-// 216 |       sum_squared_shared[local_idx] += sum_squared_shared[local_idx + reduce_size];
+// 220 |       sum_squared_shared[local_idx] += sum_squared_shared[local_idx + reduce_size];
 ss << __str_569;
-// 217 |     }
+// 221 |     }
 ss << __str_20;
-// 218 |     workgroupBarrier();
+// 222 |     workgroupBarrier();
 ss << __str_26;
-// 219 |   }
+// 223 |   }
 ss << __str_11;
-// 220 |   let inv_std_dev = inverseSqrt(sum_squared_shared[0] / f32(uniforms.norm_size) + uniforms.epsilon);
+// 224 |   let inv_std_dev = inverseSqrt(sum_squared_shared[0] / f32(uniforms.norm_size) + uniforms.epsilon);
 ss << __str_570;
-// 221 |   let offset = workgroup_idx * workgroup_size_x + local_idx;
+// 225 |   let offset = workgroup_idx * workgroup_size_x + local_idx;
 ss << __str_571;
-// 222 |   y.setByOffset(offset, normalize_output(cur_input, offset, 0.0, 0.0, inv_std_dev));
+// 226 |   y.setByOffset(offset, normalize_output(cur_input, offset, 0.0, 0.0, inv_std_dev));
 ss << __str_310;
 ss << __var_y->SetByOffset(__str_463, __str_464);
 ss << __str_29;
-// 223 | #if has_inv_std_dev_output
+// 227 | #if has_inv_std_dev_output
 if (__param_has_inv_std_dev_output) {
-// 224 |   if (local_idx == 0 && workgroup_idx == 0) {
+// 228 |   if (local_idx == 0 && workgroup_idx == 0) {
 ss << __str_572;
-// 225 |     inv_std_dev_output.setByOffset(global_idx / uniforms.norm_size, inv_std_dev);
+// 229 |     inv_std_dev_output.setByOffset(global_idx / uniforms.norm_size, inv_std_dev);
 ss << __str_28;
 ss << __var_inv_std_dev_output->SetByOffset(__str_465, __str_461);
 ss << __str_29;
-// 226 |   }
+// 230 |   }
 ss << __str_11;
-// 227 | #endif
+// 231 | #endif
 }
-// 228 | #else
+// 232 | #else
 } else {
-// 229 |   // Each thread strides through its row so that neighboring threads read neighboring vectors. Rows past
-// 230 |   // norm_count, from the last workgroup or dispatch normalization, skip memory accesses but not barriers.
-// 231 |   let thread_in_row = local_idx % kThreadsPerRow;
+// 233 |   // Each thread strides through its row so that neighboring threads read neighboring vectors. Rows past
+// 234 |   // norm_count, from the last workgroup or dispatch normalization, skip memory accesses but not barriers.
+// 235 |   let thread_in_row = local_idx % kThreadsPerRow;
 ss << __str_573;
-// 232 |   let row = workgroup_idx * (workgroup_size_x / kThreadsPerRow) + local_idx / kThreadsPerRow;
+// 236 |   let row = workgroup_idx * (workgroup_size_x / kThreadsPerRow) + local_idx / kThreadsPerRow;
 ss << __str_574;
-// 233 |   let row_valid = row < uniforms.norm_count;
+// 237 |   let row_valid = row < uniforms.norm_count;
 ss << __str_575;
-// 234 |   let row_offset = row * uniforms.norm_size_vectorized;
+// 238 |   let row_offset = row * uniforms.norm_size_vectorized;
 ss << __str_512;
-// 235 |   var sum_squared = f32_val_t(0);
+// 239 |   var sum_squared = f32_val_t(0);
 ss << __str_576;
-// 236 |   if (row_valid) {
+// 240 |   if (row_valid) {
 ss << __str_577;
-// 237 |     for (var i = thread_in_row; i < uniforms.norm_size_vectorized; i += kThreadsPerRow) {
+// 241 |     for (var i = thread_in_row; i < uniforms.norm_size_vectorized; i += kThreadsPerRow) {
 ss << __str_578;
-// 238 |       let f32_value = f32_val_t(x.getByOffset(row_offset + i));
+// 242 |       let f32_value = f32_val_t(x.getByOffset(row_offset + i));
 ss << __str_579;
 ss << __var_x->GetByOffset(__str_456);
 ss << __str_17;
-// 239 |       sum_squared += f32_value * f32_value;
+// 243 |       sum_squared += f32_value * f32_value;
 ss << __str_580;
-// 240 |     }
+// 244 |     }
 ss << __str_20;
-// 241 |   }
+// 245 |   }
 ss << __str_11;
-// 242 | #if threads_per_row > 1
+// 246 | #if threads_per_row > 1
 if (__param_threads_per_row > 1) {
-// 243 |   sum_squared_shared[local_idx] = sum_components(sum_squared);
+// 247 |   sum_squared_shared[local_idx] = sum_components(sum_squared);
 ss << __str_581;
-// 244 |   workgroupBarrier();
+// 248 |   workgroupBarrier();
 ss << __str_22;
-// 245 |   for (var reduce_size = kThreadsPerRow >> 1; reduce_size > 0; reduce_size >>= 1) {
+// 249 |   for (var reduce_size = kThreadsPerRow >> 1; reduce_size > 0; reduce_size >>= 1) {
 ss << __str_582;
-// 246 |     if (thread_in_row < reduce_size) {
+// 250 |     if (thread_in_row < reduce_size) {
 ss << __str_583;
-// 247 |       sum_squared_shared[local_idx] += sum_squared_shared[local_idx + reduce_size];
+// 251 |       sum_squared_shared[local_idx] += sum_squared_shared[local_idx + reduce_size];
 ss << __str_569;
-// 248 |     }
+// 252 |     }
 ss << __str_20;
-// 249 |     workgroupBarrier();
+// 253 |     workgroupBarrier();
 ss << __str_26;
-// 250 |   }
+// 254 |   }
 ss << __str_11;
-// 251 |   let row_sum_squared = sum_squared_shared[local_idx - thread_in_row];
+// 255 |   let row_sum_squared = sum_squared_shared[local_idx - thread_in_row];
 ss << __str_584;
-// 252 | #else
+// 256 | #else
 } else {
-// 253 |   let row_sum_squared = sum_components(sum_squared);
+// 257 |   let row_sum_squared = sum_components(sum_squared);
 ss << __str_585;
-// 254 | #endif
+// 258 | #endif
 }
-// 255 |   let inv_std_dev = inverseSqrt(row_sum_squared / f32(uniforms.norm_size) + uniforms.epsilon);
+// 259 |   let inv_std_dev = inverseSqrt(row_sum_squared / f32(uniforms.norm_size) + uniforms.epsilon);
 ss << __str_586;
-// 256 |   if (row_valid) {
+// 260 |   if (row_valid) {
 ss << __str_577;
-// 257 |     for (var i = thread_in_row; i < uniforms.norm_size_vectorized; i += kThreadsPerRow) {
+// 261 |     for (var i = thread_in_row; i < uniforms.norm_size_vectorized; i += kThreadsPerRow) {
 ss << __str_578;
-// 258 |       y.setByOffset(row_offset + i, normalize_output(x.getByOffset(row_offset + i), i, 0.0, 0.0, inv_std_dev));
+// 262 |       y.setByOffset(row_offset + i, normalize_output(x.getByOffset(row_offset + i), i, 0.0, 0.0, inv_std_dev));
 ss << __str_587;
 ss << __var_y->SetByOffset(__str_456, absl::StrCat(__str_457, __var_x->GetByOffset(__str_456), __str_466));
 ss << __str_29;
-// 259 |     }
+// 263 |     }
 ss << __str_20;
-// 260 | #if has_inv_std_dev_output
+// 264 | #if has_inv_std_dev_output
 if (__param_has_inv_std_dev_output) {
-// 261 |     if (thread_in_row == 0) {
+// 265 |     if (thread_in_row == 0) {
 ss << __str_588;
-// 262 |       inv_std_dev_output.setByOffset(row, inv_std_dev);
+// 266 |       inv_std_dev_output.setByOffset(row, inv_std_dev);
 ss << __str_587;
 ss << __var_inv_std_dev_output->SetByOffset(__str_459, __str_461);
 ss << __str_29;
-// 263 |     }
+// 267 |     }
 ss << __str_20;
-// 264 | #endif
+// 268 | #endif
 }
-// 265 |   }
+// 269 |   }
 ss << __str_11;
-// 266 | #endif
+// 270 | #endif
 }
-// 267 | }
+// 271 | }
 MainFunctionEnd();
 ss << __str_5;
-// 268 |
+// 272 |
 
 
   return Status::OK();

@@ -104,8 +104,12 @@ var<workgroup> shifted_sum_shared : array<vec2<f32>, workgroup_size_x>;
 var<workgroup> shiftable_shared : array<u32, workgroup_size_x>;
 var<workgroup> variance_shared : array<f32, workgroup_size_x>;
 #else
+#if split_norm_dim || threads_per_row > 1
 var<workgroup> sum_squared_shared : array<f32, workgroup_size_x>;
+#endif
+#if !split_norm_dim
 const kThreadsPerRow : u32 = threads_per_row;
+#endif
 #endif
 
 $MAIN {
