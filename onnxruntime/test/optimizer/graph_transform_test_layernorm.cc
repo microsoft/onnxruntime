@@ -1702,6 +1702,138 @@ TEST_F(GraphTransformationTests, SkipLayerNormFusion_3DGamma_NoFusion) {
                                         TransformerLevel::Level2, 1, nullptr, post_graph_checker));
 }
 
+// SkipLayerNorm fusion must not be applied when 1D gamma or beta is broadcastable (e.g. shape [1])
+// and does not match the input hidden dimension, because SkipLayerNormalization requires gamma/beta
+// to have shape [hidden_size].
+TEST_F(GraphTransformationTests, SkipLayerNormFusion_Broadcast1DGamma_NoFusion) {
+  auto build_test_case = [](ModelTestBuilder& builder) {
+    auto* input_a = builder.MakeInput<float>({2, 3, 4}, -1.0f, 1.0f);
+    auto* input_b = builder.MakeInput<float>({2, 3, 4}, -1.0f, 1.0f);
+    auto* gamma = builder.MakeInitializer<float>({1}, {1.5f});
+    auto* beta = builder.MakeInitializer<float>({4}, {0.1f, 0.2f, 0.3f, 0.4f});
+    auto* add_out = builder.MakeIntermediate();
+    auto* ln_out = builder.MakeOutput();
+
+    builder.AddNode("Add", {input_a, input_b}, {add_out});
+    builder.AddNode("LayerNormalization", {add_out, gamma, beta}, {ln_out})
+        .AddAttribute("axis", static_cast<int64_t>(-1));
+  };
+
+  auto check_session = [](InferenceSessionWrapper& session) {
+    auto op_to_count = CountOpsInGraph(session.GetGraph());
+    EXPECT_EQ(op_to_count["Add"], 1);
+    EXPECT_EQ(op_to_count["LayerNormalization"], 1);
+    EXPECT_EQ(op_to_count["com.microsoft.SkipLayerNormalization"], 0);
+  };
+
+  TransformerTester(build_test_case, check_session, TransformerLevel::Default, TransformerLevel::Level2, 17,
+                    1e-5, 1e-5, std::make_unique<SkipLayerNormFusion>());
+}
+
+TEST_F(GraphTransformationTests, SkipLayerNormFusion_Broadcast1DBeta_NoFusion) {
+  auto build_test_case = [](ModelTestBuilder& builder) {
+    auto* input_a = builder.MakeInput<float>({2, 3, 4}, -1.0f, 1.0f);
+    auto* input_b = builder.MakeInput<float>({2, 3, 4}, -1.0f, 1.0f);
+    auto* gamma = builder.MakeInitializer<float>({4}, {1.0f, 2.0f, 3.0f, 4.0f});
+    auto* beta = builder.MakeInitializer<float>({1}, {0.25f});
+    auto* add_out = builder.MakeIntermediate();
+    auto* ln_out = builder.MakeOutput();
+
+    builder.AddNode("Add", {input_a, input_b}, {add_out});
+    builder.AddNode("LayerNormalization", {add_out, gamma, beta}, {ln_out})
+        .AddAttribute("axis", static_cast<int64_t>(-1));
+  };
+
+  auto check_session = [](InferenceSessionWrapper& session) {
+    auto op_to_count = CountOpsInGraph(session.GetGraph());
+    EXPECT_EQ(op_to_count["Add"], 1);
+    EXPECT_EQ(op_to_count["LayerNormalization"], 1);
+    EXPECT_EQ(op_to_count["com.microsoft.SkipLayerNormalization"], 0);
+  };
+
+  TransformerTester(build_test_case, check_session, TransformerLevel::Default, TransformerLevel::Level2, 17,
+                    1e-5, 1e-5, std::make_unique<SkipLayerNormFusion>());
+}
+
+TEST_F(GraphTransformationTests, SkipLayerNormFusion_SymbolicHiddenWith1DGamma_NoFusion) {
+  auto build_test_case = [](ModelTestBuilder& builder) {
+    auto* input_a = builder.MakeSymbolicInput<float>({int64_t{2}, int64_t{3}, std::string("H")});
+    auto* input_b = builder.MakeSymbolicInput<float>({int64_t{2}, int64_t{3}, std::string("H")});
+    auto* gamma = builder.MakeInitializer<float>({1}, {1.5f});
+    auto* beta = builder.MakeInitializer<float>({1}, {0.25f});
+    auto* add_out = builder.MakeIntermediate();
+    auto* ln_out = builder.MakeOutput();
+
+    builder.AddNode("Add", {input_a, input_b}, {add_out});
+    builder.AddNode("LayerNormalization", {add_out, gamma, beta}, {ln_out})
+        .AddAttribute("axis", static_cast<int64_t>(-1));
+  };
+
+  auto post_graph_checker = [](Graph& graph) {
+    auto op_to_count = CountOpsInGraph(graph);
+    TEST_RETURN_IF_NOT(op_to_count["Add"] == 1);
+    TEST_RETURN_IF_NOT(op_to_count["LayerNormalization"] == 1);
+    TEST_RETURN_IF_NOT(op_to_count["com.microsoft.SkipLayerNormalization"] == 0);
+    return Status::OK();
+  };
+
+  ASSERT_STATUS_OK(TestGraphTransformer(build_test_case, 17, *logger_,
+                                        std::make_unique<SkipLayerNormFusion>(),
+                                        TransformerLevel::Level2, 1, nullptr, post_graph_checker));
+}
+
+TEST_F(GraphTransformationTests, SkipLayerNormFusion_MatchingHiddenSize1_Fuses) {
+  auto build_test_case = [](ModelTestBuilder& builder) {
+    auto* input_a = builder.MakeInput<float>({2, 3, 1}, -1.0f, 1.0f);
+    auto* input_b = builder.MakeInput<float>({2, 3, 1}, -1.0f, 1.0f);
+    auto* gamma = builder.MakeInitializer<float>({1}, {1.5f});
+    auto* beta = builder.MakeInitializer<float>({1}, {0.25f});
+    auto* add_out = builder.MakeIntermediate();
+    auto* ln_out = builder.MakeOutput();
+
+    builder.AddNode("Add", {input_a, input_b}, {add_out});
+    builder.AddNode("LayerNormalization", {add_out, gamma, beta}, {ln_out})
+        .AddAttribute("axis", static_cast<int64_t>(-1));
+  };
+
+  auto check_session = [](InferenceSessionWrapper& session) {
+    auto op_to_count = CountOpsInGraph(session.GetGraph());
+    EXPECT_EQ(op_to_count["Add"], 0);
+    EXPECT_EQ(op_to_count["LayerNormalization"], 0);
+    EXPECT_EQ(op_to_count["com.microsoft.SkipLayerNormalization"], 1);
+  };
+
+  TransformerTester(build_test_case, check_session, TransformerLevel::Default, TransformerLevel::Level2, 17,
+                    1e-5, 1e-5, std::make_unique<SkipLayerNormFusion>());
+}
+
+TEST_F(GraphTransformationTests, SkipLayerNormFusion_SymbolicHiddenMatching1DGamma_Fuses) {
+  auto build_test_case = [](ModelTestBuilder& builder) {
+    auto* input_a = builder.MakeSymbolicInput<float>({int64_t{2}, int64_t{3}, std::string("H")});
+    auto* input_b = builder.MakeSymbolicInput<float>({int64_t{2}, int64_t{3}, std::string("H")});
+    auto* gamma = builder.MakeSymbolicInput<float>({std::string("H")});
+    auto* beta = builder.MakeSymbolicInput<float>({std::string("H")});
+    auto* add_out = builder.MakeIntermediate();
+    auto* ln_out = builder.MakeOutput();
+
+    builder.AddNode("Add", {input_a, input_b}, {add_out});
+    builder.AddNode("LayerNormalization", {add_out, gamma, beta}, {ln_out})
+        .AddAttribute("axis", static_cast<int64_t>(-1));
+  };
+
+  auto post_graph_checker = [](Graph& graph) {
+    auto op_to_count = CountOpsInGraph(graph);
+    TEST_RETURN_IF_NOT(op_to_count["Add"] == 0);
+    TEST_RETURN_IF_NOT(op_to_count["LayerNormalization"] == 0);
+    TEST_RETURN_IF_NOT(op_to_count["com.microsoft.SkipLayerNormalization"] == 1);
+    return Status::OK();
+  };
+
+  ASSERT_STATUS_OK(TestGraphTransformer(build_test_case, 17, *logger_,
+                                        std::make_unique<SkipLayerNormFusion>(),
+                                        TransformerLevel::Level2, 1, nullptr, post_graph_checker));
+}
+
 TEST_F(GraphTransformationTests, GroupQueryAttentionFusionTest) {
   TestGQAFusion(
       MODEL_FOLDER "fusion/gqa_fusion_quantized_simple.onnx", 1, 0, logger_.get(),
