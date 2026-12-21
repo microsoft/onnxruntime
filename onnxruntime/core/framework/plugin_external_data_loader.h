@@ -29,7 +29,7 @@ class ExternalDataLoader final : public IExternalDataLoader {
  public:
   explicit ExternalDataLoader(OrtExternalDataLoaderImplUniquePtr impl) : impl_(std::move(impl)) {
     ORT_ENFORCE(impl_ != nullptr, "OrtExternalDataLoaderImpl must not be null.");
-    ORT_ENFORCE(impl_->ort_version_supported >= 32, "External data loader requires ORT API version 32.");
+    ORT_ENFORCE(impl_->ort_version_supported >= 33, "External data loader requires ORT API version 33.");
     ORT_ENFORCE(impl_->Release != nullptr, "External data loader must provide Release.");
     ORT_ENFORCE(impl_->CanLoad != nullptr, "External data loader must provide CanLoad.");
     ORT_ENFORCE(impl_->LoadTensor != nullptr, "External data loader must provide LoadTensor.");
@@ -98,7 +98,7 @@ class ExternalDataLoader final : public IExternalDataLoader {
 };
 
 inline std::unique_ptr<IExternalDataLoader> CreateExternalDataLoader(const OrtEp& ep) {
-  if (ep.ort_version_supported < 32 || ep.CreateExternalDataLoader == nullptr) {
+  if (ep.ort_version_supported < 33 || ep.CreateExternalDataLoader == nullptr) {
     return {};
   }
   OrtExternalDataLoaderImpl* loader = nullptr;

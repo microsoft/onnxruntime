@@ -24,7 +24,7 @@ To ensure both static library and dynamic library builds work, we need to make a
 
 ### External initializer loading
 
-On WebAssembly hosts providing the ORT 1.32 plugin interface, the EP adapter exposes
+On WebAssembly hosts providing the ORT 1.33 plugin interface, the EP adapter exposes
 `OrtEp::CreateExternalDataLoader`. The session creates a fresh loader for initialization and
 selects it by destination memory information and element type. WebGPU external weights are
 uploaded from the mounted JavaScript bytes to GPU staging buffers without first materializing

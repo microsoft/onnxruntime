@@ -123,7 +123,7 @@ struct TestEp : OrtEp {
 TEST(PluginExternalDataLoader, OptionalAndOlderEpFallback) {
   LoaderState state;
   TestEp ep{state};
-  ep.ort_version_supported = 31;
+  ep.ort_version_supported = 32;
   EXPECT_EQ(plugin_ep::CreateExternalDataLoader(ep), nullptr);
   EXPECT_EQ(state.created, 0);
   ep.ort_version_supported = ORT_API_VERSION;

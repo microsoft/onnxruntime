@@ -158,7 +158,7 @@ struct OrtDataTransferImpl {
  * All fields and the read context remain valid only during OrtExternalDataLoaderImpl::LoadTensor.
  * The destination tensor is allocated by ORT before the loader is called.
  *
- * \since Version 1.32.
+ * \since Version 1.33.
  */
 struct OrtExternalDataSource {
   uint32_t ort_version_supported;  ///< ORT API version used to construct this source.
@@ -182,7 +182,7 @@ struct OrtExternalDataSource {
    * \param[out] buffer Output buffer containing at least byte_size bytes.
    * \param[in] byte_size Number of bytes to read.
    * \snippet{doc} snippets.dox OrtStatus Return Value
-   * \since Version 1.32.
+   * \since Version 1.33.
    */
   ORT_API2_STATUS(Read, _In_ const OrtExternalDataSource* source, _In_ size_t relative_offset,
                   _Out_writes_bytes_all_(byte_size) void* buffer, _In_ size_t byte_size);
@@ -198,14 +198,14 @@ struct OrtExternalDataSource {
  * This interface does not transfer ownership of the tensor allocation or support replacing it.
  * Errors are propagated to session initialization, not silently retried through CPU loading.
  *
- * \since Version 1.32.
+ * \since Version 1.33.
  */
 struct OrtExternalDataLoaderImpl {
   uint32_t ort_version_supported;  ///< Must be initialized to ORT_API_VERSION.
 
   /** \brief Release this loader and its initialization-only resources. Required.
    * \param[in] this_ptr The loader instance.
-   * \since Version 1.32.
+   * \since Version 1.33.
    */
   ORT_API_T(void, Release, _In_ OrtExternalDataLoaderImpl* this_ptr);
 
@@ -214,7 +214,7 @@ struct OrtExternalDataLoaderImpl {
    * \param[in] memory_info Borrowed destination memory information.
    * \param[out] can_load Whether the loader supports this location.
    * \snippet{doc} snippets.dox OrtStatus Return Value
-   * \since Version 1.32.
+   * \since Version 1.33.
    */
   ORT_API2_STATUS(CanLoad, _In_ const OrtExternalDataLoaderImpl* this_ptr,
                   _In_ const OrtMemoryInfo* memory_info, _Out_ bool* can_load);
@@ -224,7 +224,7 @@ struct OrtExternalDataLoaderImpl {
    * \param[in] element_type Destination tensor element type.
    * \param[out] supported Whether the element type is supported.
    * \snippet{doc} snippets.dox OrtStatus Return Value
-   * \since Version 1.32.
+   * \since Version 1.33.
    */
   ORT_API2_STATUS(SupportsDataType, _In_ const OrtExternalDataLoaderImpl* this_ptr,
                   _In_ ONNXTensorElementDataType element_type, _Out_ bool* supported);
@@ -234,7 +234,7 @@ struct OrtExternalDataLoaderImpl {
    * \param[in] source Borrowed source descriptor.
    * \param[in,out] tensor Borrowed tensor wrapper. Do not release, replace, or retain it.
    * \snippet{doc} snippets.dox OrtStatus Return Value
-   * \since Version 1.32.
+   * \since Version 1.33.
    */
   ORT_API2_STATUS(LoadTensor, _In_ OrtExternalDataLoaderImpl* this_ptr,
                   _In_ const OrtExternalDataSource* source, _Inout_ OrtValue* tensor);
@@ -2912,7 +2912,7 @@ struct OrtEp {
    * \param[in] this_ptr The EP instance.
    * \param[out] loader Newly allocated loader, or NULL if this EP provides no custom loading.
    * \snippet{doc} snippets.dox OrtStatus Return Value
-   * \since Version 1.32.
+   * \since Version 1.33.
    */
   ORT_API2_STATUS(CreateExternalDataLoader, _In_ const OrtEp* this_ptr,
                   _Outptr_result_maybenull_ OrtExternalDataLoaderImpl** loader);
