@@ -8,6 +8,7 @@
 #include "contrib_ops/webgpu/quantization/matmul_nbits.h"
 #include "contrib_ops/webgpu/quantization/matmul_nbits_qlora.h"
 #include "contrib_ops/webgpu/quantization/matmul_nbits_common.h"
+#include "contrib_ops/webgpu/quantization/subgroup_matrix_int8_matmul_nbits.h"
 #include "contrib_ops/webgpu/quantization/subgroup_matrix_matmul_nbits.h"
 #include "contrib_ops/webgpu/quantization/dp4a_matmul_nbits.h"
 #include "contrib_ops/webgpu/webgpu_contrib_kernels.h"
@@ -446,6 +447,27 @@ Status ApplyMatMulNBits(const Tensor* a, const Tensor* b, const Tensor* scales, 
   uint32_t zero_blocks_per_col =
       (n_blocks_per_col + zp_elements_per_byte - 1) / zp_elements_per_byte * zp_elements_per_byte;
 
+  // Stacked QMoE expert weights hold the scales of several matrices.
+  const bool single_weight_matrix =
+      !has_weight_idx && scales->Shape().Size() == static_cast<int64_t>(N) * n_blocks_per_col;
+
+  // Experimental dawn support for int8 subgroup matrix matmul with per-channel weights. For N <= 32 and K >= 2048
+  // (where DP4A splits K), the int8 kernel runs too few workgroups and is slower than DP4A up to M = 128.
+  std::optional<SubgroupMatrixConfig> int8_subgroup_matrix_config;
+  const bool narrow_n_prefers_dp4a =
+      N <= 32 && K >= 2048 && M <= 128 &&
+      CanApplyDP4AMatrixMatMulNBits(context, accuracy_level, block_size, N, K, static_cast<uint32_t>(nbits),
+                                    components_a, M, has_weight_idx_indirect, y, single_weight_matrix);
+  if (!has_qlora_down && !has_qlora_up && !has_weight_idx && !narrow_n_prefers_dp4a &&
+      CanApplySubgroupMatrixInt8MatMulNBits(context, accuracy_level, block_size, batch_count, M, N, K,
+                                            static_cast<uint32_t>(nbits),
+                                            y->DataType() == DataTypeImpl::GetType<MLFloat16>(), b->Shape(),
+                                            int8_subgroup_matrix_config)) {
+    return ApplySubgroupMatrixInt8MatMulNBits(a, b, scales, zero_points, bias, M, N, K, block_size,
+                                              static_cast<uint32_t>(nbits), zero_blocks_per_col,
+                                              *int8_subgroup_matrix_config, context, y);
+  }
+
   // apple|intel - Experimental dawn support for subgroup matrix matmul.
   std::optional<SubgroupMatrixConfig> subgroup_matrix_config;
   const bool use_subgroup_matrix =
@@ -454,10 +476,6 @@ Status ApplyMatMulNBits(const Tensor* a, const Tensor* b, const Tensor* scales, 
                                         static_cast<uint32_t>(nbits),
                                         y->DataType() == DataTypeImpl::GetType<MLFloat16>(),
                                         subgroup_matrix_config, M, has_weight_idx_indirect);
-
-  // Stacked QMoE expert weights hold the scales of several matrices.
-  const bool single_weight_matrix =
-      !has_weight_idx && scales->Shape().Size() == static_cast<int64_t>(N) * n_blocks_per_col;
 
   // Two to eight rows take one pass over the weights for all rows in place of the subgroup matrix or DP4A or generic
   // programs. It was faster than DP4A on the NVIDIA and Intel GPUs measured and keeps A in floating point. It sums
