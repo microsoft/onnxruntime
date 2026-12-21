@@ -39,6 +39,7 @@ fn write_qlora_output(offset: u32, value: output_element_t) {
 
 
 
+alias dp4a_scale_a_t = scales_a_element_t;
 #include "quantization/dp4a_matmul_common.wgsl.template"
 
 const double_tile_size_k_vec = 2 * tile_size_k_vec;

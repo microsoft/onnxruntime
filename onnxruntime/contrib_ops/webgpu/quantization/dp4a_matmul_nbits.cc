@@ -61,7 +61,7 @@ Status ApplyDP4AQuantizeCombined(const Tensor* a, uint32_t batch_count, uint32_t
 }
 
 Status DP4AFusedDecodeProgram::GenerateShaderCode(ShaderHelper& shader) const {
-  const auto& packed_a = shader.AddInput("packed_a");
+  const auto& packed_a = shader.AddInput("packed_a", ShaderUsage::None);
   const auto& b0 = shader.AddInput("b0");
   const auto& scales0 = shader.AddInput("scales0");
   const auto& b1 = shader.AddInput("b1");
@@ -100,8 +100,10 @@ Status EnsureDP4AQuantizedInput(const Tensor* a, uint32_t batch_count, uint32_t 
   constexpr uint32_t kVec4Components = 4;
   constexpr uint32_t kU32Components = 4;
   constexpr uint32_t kBlockSizeA = 128;
-  const auto scale_type = input.fp32_scales ? DataTypeImpl::GetType<float>() : a->DataType();
-  DP4AMatMulQuantizeProgram quantize_program{input.fp32_scales};
+  // The K-parallel decode kernel can consume FP32 scales even for FP16 activations.
+  const bool fp32_scales = input.fp32_scales || (M < kMinMForTileOptimization && a->IsDataType<MLFloat16>());
+  const auto scale_type = fp32_scales ? DataTypeImpl::GetType<float>() : a->DataType();
+  DP4AMatMulQuantizeProgram quantize_program{fp32_scales};
   quantize_program.SetWorkgroupSize(64);
   // Divide K first to keep the packed element count in range.
   const uint32_t a_quant_size = batch_count * M * (K / kU32Components);
@@ -114,7 +116,7 @@ Status EnsureDP4AQuantizedInput(const Tensor* a, uint32_t batch_count, uint32_t 
       .AddOutputs({{&a_quant, ProgramTensorMetadataDependency::Rank, a_quant.Shape(), 1},
                    {&a_scale, ProgramTensorMetadataDependency::TypeAndRank, 1}})
       .AddUniformVariable({a_quant_size})
-      .CacheHint(input.fp32_scales, false);
+      .CacheHint(fp32_scales, false);
   ORT_RETURN_IF_ERROR(context.RunProgram(quantize_program));
   input.values.emplace(std::move(a_quant));
   input.scales.emplace(std::move(a_scale));
@@ -148,7 +150,6 @@ Status DP4AMatMulNBitsProgram::GenerateShaderCode(ShaderHelper& shader) const {
   return WGSL_TEMPLATE_APPLY(
       shader, "quantization/dp4a_matmul.wgsl.template", WGSL_TEMPLATE_PARAMETER(acc_f32, acc_f32_),
       WGSL_TEMPLATE_PARAMETER(block_size, block_size_), WGSL_TEMPLATE_PARAMETER(has_bias, has_bias_),
-      WGSL_TEMPLATE_PARAMETER(has_qlora_down, false),
       WGSL_TEMPLATE_PARAMETER(has_qlora_up, has_qlora_up_), WGSL_TEMPLATE_PARAMETER(has_weight_idx, has_weight_idx_),
       WGSL_TEMPLATE_PARAMETER(has_weight_idx_indirect, has_weight_idx_indirect_),
       WGSL_TEMPLATE_PARAMETER(has_zero_points, has_zero_points_), WGSL_TEMPLATE_PARAMETER(is_qualcomm, is_qualcomm_),

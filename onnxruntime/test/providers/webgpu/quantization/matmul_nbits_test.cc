@@ -536,6 +536,74 @@ TEST(WebGpuMatMulNBitsTest, DP4AQualcommWave128Tiles) {
   }
 }
 
+TEST(WebGpuMatMulNBitsTest, FP16DecodeDP4APreservesSmallActivationScale) {
+  auto provider = DefaultWebGpuExecutionProvider();
+  ASSERT_NE(provider, nullptr);
+  const auto& context = webgpu::WebGpuContextFactory::GetContext(provider->GetDeviceId());
+  const auto vendor = std::string_view{context.AdapterInfo().vendor};
+  if (!context.DeviceHasFeature(wgpu::FeatureName::ShaderF16) ||
+      !context.DeviceHasFeature(wgpu::FeatureName::Subgroups) || vendor == "apple" || vendor == "nvidia") {
+    GTEST_SKIP() << "Requires FP16 DP4A at M=1.";
+  }
+
+  constexpr int64_t n = 16, block_size = 32;
+  constexpr float activation = 0x1p-20f;
+  struct Case {
+    const char* op;
+    const char* dispatch;
+    int64_t k;
+    float weight_scale;
+  };
+  for (const auto& test_case : {Case{"MatMulNBits", "DP4AMatMulNBitsKParallelProgram", 128, 1024.0f},
+                                Case{"MatMulNBitsQLoRA", "DP4AMatMulNBitsQLoRADownKParallel", 2048, 128.0f},
+                                Case{"MatMulNBitsMlp", "DP4AFusedMlpDecode", 128, 512.0f}}) {
+    SCOPED_TRACE(test_case.op);
+    const auto k = test_case.k;
+    const auto blocks = k / block_size;
+    const auto op = std::string_view{test_case.op};
+    OpTester test(test_case.op, 1, kMSDomain);
+    test.AddAttribute<int64_t>("K", k);
+    test.AddAttribute<int64_t>("N", n);
+    test.AddAttribute<int64_t>("block_size", block_size);
+    test.AddAttribute<int64_t>("accuracy_level", 4);
+    test.AddInput<MLFloat16>("A", {1, 1, k}, InlinedVector<MLFloat16>(k, MLFloat16(activation)));
+    if (op == "MatMulNBitsMlp") {
+      test.AddAttribute<std::string>("activation", "silu");
+      test.AddOptionalInputEdge<MLFloat16>();  // Skip
+      test.AddOptionalInputEdge<MLFloat16>();  // Norm scale
+    }
+
+    const auto weights = InlinedVector<uint8_t>(n * k / 2, 0x99);
+    const auto scales = InlinedVector<MLFloat16>(n * blocks, MLFloat16(test_case.weight_scale));
+    test.AddInput<uint8_t>("B", {n, blocks, 16}, weights, true);
+    test.AddInput<MLFloat16>("scales", {n, blocks}, scales, true);
+    const float base = k * activation * test_case.weight_scale;
+    float expected = base;
+    if (op == "MatMulNBitsMlp") {
+      test.AddOptionalInputEdge<MLFloat16>();  // Gate bias
+      test.AddInput<uint8_t>("up_B", {n, blocks, 16}, weights, true);
+      test.AddInput<MLFloat16>("up_scales", {n, blocks}, scales, true);
+      expected = base * base / (1.0f + std::exp(-base));
+    } else if (op == "MatMulNBitsQLoRA") {
+      test.AddInput<uint8_t>("AQ", {32, blocks, 32}, InlinedVector<uint8_t>(32 * k, 129));
+      test.AddInput<MLFloat16>("AS", {32, blocks}, InlinedVector<MLFloat16>(32 * blocks, MLFloat16(128.0f)));
+      test.AddInput<uint8_t>("BQ", {n, 1, 32}, InlinedVector<uint8_t>(n * 32, 129));
+      test.AddInput<MLFloat16>("BS", {n, 1}, InlinedVector<MLFloat16>(n, MLFloat16(1.0f / 32)));
+      expected += base;
+    }
+    const InlinedVector<MLFloat16> output(n, MLFloat16(expected));
+    test.AddOutput<MLFloat16>("Y", {1, 1, n}, output.data(), output.size());
+    test.SetOutputAbsErr("Y", 1e-5f);
+    SessionOptions options;
+    options.session_log_severity_level = static_cast<int>(logging::Severity::kINFO);
+    ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+    testing::internal::CaptureStderr();
+    test.Config(options).ConfigEp(DefaultWebGpuExecutionProvider()).RunWithConfig();
+    const auto logs = testing::internal::GetCapturedStderr();
+    EXPECT_NE(logs.find(test_case.dispatch), std::string::npos) << logs;
+  }
+}
+
 TEST(WebGpuMatMulNBitsTest, FusedMlpDP4AWeightFormatsAndRows) {
   auto provider = DefaultWebGpuExecutionProvider();
   ASSERT_NE(provider, nullptr);
