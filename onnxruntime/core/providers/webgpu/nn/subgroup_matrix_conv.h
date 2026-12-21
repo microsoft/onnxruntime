@@ -95,7 +95,9 @@ bool CanApplySubgroupMatrixConv(ComputeContextBase& context,
                                 uint32_t group,
                                 MLDataType data_type);
 
-// Nullptr on devices with no vendor tiling policy; callers fall back to normal Conv.
+// Nullptr when the device reports no supported subgroup-matrix config; callers
+// fall back to the normal Conv paths. Intel uses its tuned tiling policy; other
+// vendors exposing the 8x16x16 F16 config use a generic heuristic tiling.
 template <bool is_channels_last, bool is_fused>
 std::unique_ptr<typename Conv<is_channels_last, is_fused>::ConvOptImpl> CreateSubgroupMatrixConvImpl(
     const Conv<is_channels_last, is_fused>& parent,

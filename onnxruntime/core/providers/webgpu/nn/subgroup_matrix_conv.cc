@@ -47,13 +47,45 @@ std::optional<SubgroupMatrixConfig> GetSupportedConfig(const ComputeContextBase&
   }
   // Adapters here may expose a 16-32 subgroup size range, but the kernel hard-codes
   // 32 (sg_index = local_idx / 32); pin it rather than risk a wasteful driver choice.
+  // Vendor-neutral: eligibility is the adapter-reported 8x16x16 F16 config plus
+  // subgroup-size control (SelectSubgroupMatrixConfig checks the 32-lane size fits).
   if (!context.HasFeature(wgpu::FeatureName::SubgroupSizeControl)) {
     return std::nullopt;
   }
-  if (context.AdapterInfo().vendor != std::string_view{"intel"}) {
-    return std::nullopt;
-  }
   return config;
+}
+
+// Generic direct-mode tiling for vendors without a tuned policy (Intel keeps its
+// selector): smallest tile_m, largest tile_n that fits Cout, split-K bounded by
+// scratch budget from device limits. Mirrors the Intel conv heuristic's shape.
+SubgroupMatrixTilingSelector MakeGenericSubgroupMatrixConvTilingSelector() {
+  return [](const ComputeContext& context, uint32_t /*M*/, uint32_t N,
+            uint32_t K, uint32_t /*batch*/) -> std::optional<SubgroupMatrixTiling> {
+    constexpr uint32_t kK = 16;
+    if (K % kK != 0 || N < 16) {
+      return std::nullopt;
+    }
+    uint32_t tile_n = 16;
+    for (const uint32_t candidate : {16u, 32u, 64u}) {
+      if (candidate <= N) {
+        tile_n = candidate;
+      }
+    }
+    tile_n = std::min(tile_n, (N / 16) * 16);
+    constexpr uint32_t tile_m = 8;
+    constexpr uint32_t kAScratchCols = 16;
+    const uint64_t scratch_budget_elems =
+        std::min<uint64_t>(context.DeviceLimits().maxComputeWorkgroupStorageSize / sizeof(MLFloat16), 16384);
+    const uint32_t k_blocks = K / kK;
+    uint32_t split_k = 1;
+    for (const uint32_t candidate : {1u, 2u, 4u, 8u}) {
+      if (k_blocks >= candidate * 2 &&
+          static_cast<uint64_t>(candidate) * tile_m * (tile_n + kAScratchCols) <= scratch_budget_elems) {
+        split_k = candidate;
+      }
+    }
+    return SubgroupMatrixTiling{tile_m, tile_n, split_k};
+  };
 }
 
 }  // namespace
@@ -489,7 +521,7 @@ bool CanApplySubgroupMatrixConv(ComputeContextBase& context,
   const std::optional<SubgroupMatrixConfig> config = GetSupportedConfig(context);
   if (!config) {
     LOGS_DEFAULT(VERBOSE) << "SubgroupMatrixConv rejected: device does not report the required 8x16x16 F16"
-                          << " subgroup-matrix config, lacks subgroup-size control, or vendor != intel."
+                          << " subgroup-matrix config or lacks subgroup-size control."
                           << " vendor=\"" << std::string_view{context.AdapterInfo().vendor}
                           << "\" architecture=\"" << std::string_view{context.AdapterInfo().architecture}
                           << "\" subgroup_size_control="
@@ -521,7 +553,8 @@ std::unique_ptr<typename Conv<is_channels_last, is_fused>::ConvOptImpl> CreateSu
     }
     SubgroupMatrixTilingSelector tiling_selector = intel::CreateSubgroupMatrixConvTilingSelector(context);
     if (!tiling_selector) {
-      return nullptr;
+      // No tuned Intel policy (non-Intel vendor): capability-gated generic heuristic.
+      tiling_selector = MakeGenericSubgroupMatrixConvTilingSelector();
     }
     return std::make_unique<SubgroupMatrixConvImpl<is_channels_last, is_fused>>(
         parent, *config, std::move(tiling_selector), intel::CreateSubgroupMatrixConvStagedTilingSelector(context));
