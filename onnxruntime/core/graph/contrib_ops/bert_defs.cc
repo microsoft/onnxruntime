@@ -3409,11 +3409,13 @@ void PackedSparseAttentionIndexerTypeAndShapeInference(ONNX_NAMESPACE::Inference
   if (has_tree_parent_ids && !is_qsa) {
     fail_shape_inference("PackedSparseAttentionIndexer: tree_parent_ids is only valid for policy_mode 'qsa'");
   }
-  if (PackedSparseAttentionIndexerHasInput(ctx, psai::kPositionIds) != (!is_qsa || has_tree_parent_ids)) {
+  const bool has_position_ids = PackedSparseAttentionIndexerHasInput(ctx, psai::kPositionIds);
+  if (has_position_ids != (!is_qsa || has_tree_parent_ids)) {
     fail_shape_inference("PackedSparseAttentionIndexer: input ", psai::kPositionIds,
-                         is_qsa ? " (position_ids) is required with tree_parent_ids and must be omitted otherwise "
-                                  "when policy_mode is 'qsa'"
-                                : " (position_ids) is required when policy_mode is 'csa'");
+                         !is_qsa            ? " (position_ids) is required when policy_mode is 'csa'"
+                         : has_position_ids ? " (position_ids) must be omitted when policy_mode is 'qsa' unless "
+                                              "tree_parent_ids is provided"
+                                            : " (position_ids) is required with tree_parent_ids");
   }
   const bool has_capture_count = PackedSparseAttentionIndexerHasInput(ctx, psai::kStateUpdateCaptureCount);
   const bool has_state_update_active = PackedSparseAttentionIndexerHasInput(ctx, psai::kStateUpdateActive);
@@ -3925,11 +3927,14 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         .Input(21, "merged_status", "Merged device status [N].", "M", OpSchema::Optional)
         .Input(22, "tree_parent_ids",
                "CUDA policy_mode 'qsa' only, optional [total_tokens] int32: speculative-tree verification. A request "
-               "whose first row is -2 is linear; otherwise row t's parent satisfies -1 <= parent < t (at most 32 rows "
-               "per request). Requires position_ids (the rows' positions, used to rotate their queries). Every row "
-               "selects as the linear sequence along its ancestor path: the committed blocks and the blocks the path "
-               "closes compete for the top-k, path tokens are emitted as cache rows past_sequence_length + row, and "
-               "state_update rows hold every row's raw key (the key state keeps the row order).",
+               "whose first row is -2 is linear (every row must be -2); otherwise row t's parent satisfies "
+               "-1 <= parent < t (-1 marks a root; a request may hold several roots) and the request has at most 32 "
+               "rows. Requires position_ids (the rows' positions, used to rotate their queries). Every row selects as "
+               "the linear sequence along its ancestor path: the committed blocks and the blocks the path closes "
+               "compete for the top-k in decreasing score order, path tokens are emitted as cache rows "
+               "past_sequence_length + row, and state_update rows hold every row's raw key (the key state keeps the "
+               "row order). An eager run returns an error for invalid values; CUDA graph replay skips that check and "
+               "gives every row of a malformed request an empty selection.",
                "M", OpSchema::Optional)
         .Attr("max_output_entries", "Fixed padded output width for the optional IndexShare interface.",
               AttributeProto::INT, static_cast<int64_t>(0))

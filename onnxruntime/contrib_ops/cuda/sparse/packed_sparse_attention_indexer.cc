@@ -9,6 +9,7 @@
 #include <string>
 #include <type_traits>
 
+#include "contrib_ops/cuda/bert/tree_parent_ids_cuda_helper.h"
 #include "contrib_ops/cuda/sparse/packed_sparse_attention_indexer_impl.h"
 #include "core/platform/env_var_utils.h"
 #include "core/providers/cuda/cuda_common.h"
@@ -407,7 +408,15 @@ Status PackedSparseAttentionIndexer<T, TState>::ComputeQsa(OpKernelContext* cont
       psai::kTreeParentIds < context->InputCount() ? context->Input<Tensor>(psai::kTreeParentIds) : nullptr;
   if (tree_parent_ids != nullptr) {
     ORT_RETURN_IF_ERROR(CheckShape(tree_parent_ids, "tree_parent_ids", {total_tokens}));
-    params.tree_verify = true;
+    // An eager run rejects a malformed tree (at most 32 rows per tree request, -1 <= parent < row); a replayed graph
+    // skips this check and the tree fixup gives a malformed request the empty selection. An eager call whose requests
+    // are all linear (-2) selects as a linear call at position_ids.
+    bool has_tree_rows = true;
+    ORT_RETURN_IF_ERROR(ValidateTreeParentIdsCuda(Stream(context), "PackedSparseAttentionIndexer",
+                                                  tree_parent_ids->Data<int32_t>(),
+                                                  cumulative_sequence_lengths->Data<int32_t>(), batch_size,
+                                                  total_tokens, 0, &has_tree_rows));
+    params.tree_verify = has_tree_rows;
   } else if (use_active_rows && batch_size == 1 && total_tokens >= 2 && total_tokens <= 8) {
     params.active_rows = CapturedDecodeActiveRows(Stream(context));
   }
@@ -458,7 +467,7 @@ Status PackedSparseAttentionIndexer<T, TState>::ComputeQsa(OpKernelContext* cont
       float_workspace.get(),
       overflow_flags,
       side_lane,
-      tree_parent_ids != nullptr ? tree_parent_ids->Data<int32_t>() : nullptr);
+      params.tree_verify ? tree_parent_ids->Data<int32_t>() : nullptr);
 }
 
 template <typename T, typename TState>

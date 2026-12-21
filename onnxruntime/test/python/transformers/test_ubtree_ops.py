@@ -392,16 +392,50 @@ _QSA_HEADS, _QSA_HEAD_SIZE, _QSA_RATIO = 4, 128, 4
 
 
 def _qsa_indexer_model(
-    state_capacity: int, token_budget: int, capacity: int, max_position: int, with_tree: bool
+    state_capacity: int,
+    token_budget: int,
+    capacity: int,
+    max_position: int,
+    with_tree: bool,
+    elem_type: int = TensorProto.FLOAT,
+    state_type: int = TensorProto.FLOAT,
 ) -> onnx.ModelProto:
-    """PackedSparseAttentionIndexer with policy_mode 'qsa'; a tree model also binds position_ids and tree_parent_ids."""
+    """PackedSparseAttentionIndexer with policy_mode 'qsa'; a tree model also binds position_ids and tree_parent_ids.
+
+    The graph keeps float32 inputs and outputs; Cast nodes feed the op elem_type (query, key, norms, rotary caches, KV
+    buffer and state_update) and state_type (key state) tensors."""
+    elem_inputs = ("query", "key", "qnorm", "knorm", "cos", "sin", "past_kv_buffer")
+    input_casts, output_casts = [], []
+
+    def cast_in(name: str) -> str:
+        to = state_type if name == "past_key_state" else elem_type if name in elem_inputs else TensorProto.FLOAT
+        if to == TensorProto.FLOAT:
+            return name
+        input_casts.append(helper.make_node("Cast", [name], [f"{name}_cast"], to=to))
+        return f"{name}_cast"
+
+    def cast_out(name: str, from_type: int) -> str:
+        if from_type == TensorProto.FLOAT:
+            return name
+        output_casts.append(helper.make_node("Cast", [f"{name}_raw"], [name], to=TensorProto.FLOAT))
+        return f"{name}_raw"
+
     inputs = ["query", "key", "qnorm", "knorm", "cos", "sin", "cu", "past", "", "", ""]
     inputs += ["position_ids" if with_tree else "", "past_key_state", "past_kv_buffer", "", "past_state_lengths"]
     inputs += ["capture_count"] + (["", "", "", "", "", "parents"] if with_tree else [])
+    node_outputs = [
+        "selected",
+        "counts",
+        cast_out("present_key_state", state_type),
+        cast_out("present_kv_buffer", elem_type),
+        "",
+        "present_lengths",
+        cast_out("update", elem_type),
+    ]
     node = helper.make_node(
         "PackedSparseAttentionIndexer",
-        inputs,
-        ["selected", "counts", "present_key_state", "present_kv_buffer", "", "present_lengths", "update"],
+        [cast_in(name) if name else name for name in inputs],
+        node_outputs,
         domain="com.microsoft",
         policy_mode="qsa",
         compress_ratio=_QSA_RATIO,
@@ -430,8 +464,8 @@ def _qsa_indexer_model(
         vis.append(helper.make_tensor_value_info("position_ids", TensorProto.INT64, ["T"]))
         vis.append(helper.make_tensor_value_info("parents", TensorProto.INT32, ["T"]))
     outputs = [
-        helper.make_tensor_value_info(name, elem_type, None)
-        for name, elem_type in (
+        helper.make_tensor_value_info(name, output_type, None)
+        for name, output_type in (
             ("selected", TensorProto.INT32),
             ("counts", TensorProto.INT32),
             ("present_key_state", TensorProto.FLOAT),
@@ -440,7 +474,7 @@ def _qsa_indexer_model(
             ("update", TensorProto.FLOAT),
         )
     ]
-    graph = helper.make_graph([node], "qsa_indexer_tree", vis, outputs)
+    graph = helper.make_graph([*input_casts, node, *output_casts], "qsa_indexer_tree", vis, outputs)
     return helper.make_model(
         graph, opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)]
     )
@@ -460,6 +494,15 @@ def _random_tree(rng: np.random.Generator, rows: int) -> np.ndarray:
     parents = np.full(rows, -1, dtype=np.int32)
     for row in range(1, rows):
         parents[row] = rng.integers(0, row)
+    return parents
+
+
+def _random_forest(rng: np.random.Generator, rows: int) -> np.ndarray:
+    """A request holding several roots (-1 parents) after row 0."""
+    parents = np.full(rows, -1, dtype=np.int32)
+    for row in range(1, rows):
+        parents[row] = rng.integers(-1, row)
+    parents[rows // 2] = -1
     return parents
 
 
@@ -2467,11 +2510,14 @@ class TestUBTreeCudaOps(unittest.TestCase):
         for name, value, ref in zip(("y", "present", "update"), got, linear_sess.run(None, feeds), strict=True):
             np.testing.assert_array_equal(value, ref, err_msg=f"L={L} {name}")
 
-    def _check_qsa_tree_request(self, linear_sess, shared, state, past_length, query, key, parents, selected, counts):
-        # Row r must select what the linear sequence along its root path selects: linear position past_length + i is
-        # tree row path[i], which the attention writes to cache row past_length + path[i].
+    def _check_qsa_tree_request(
+        self, linear_sess, shared, state, past_length, query, key, parents, selected, counts, cap=None
+    ):
+        # Row r must select what the linear sequence along its root path selects, in the same order (decreasing block
+        # score, then the trailing tail): linear position past_length + i is tree row path[i], which the attention
+        # writes to cache row past_length + path[i].
         key_state, kv_buffer, lengths = state
-        capacity = len(parents) - 1
+        capacity = len(parents) - 1 if cap is None else cap
         for r in range(len(parents)):
             path = _ancestors(parents.tolist(), r)
             ref_selected, ref_counts = linear_sess.run(
@@ -2488,12 +2534,28 @@ class TestUBTreeCudaOps(unittest.TestCase):
                     "capture_count": np.array([min(capacity, len(path))], dtype=np.int32),
                 },
             )
-            expected = {
+            expected = [
                 int(v) if v < past_length else past_length + path[v - past_length]
                 for v in ref_selected[-1][: ref_counts[-1]]
-            }
-            self.assertEqual({int(v) for v in selected[r][: counts[r]]}, expected, f"past={past_length} row={r}")
+            ]
+            self.assertEqual([int(v) for v in selected[r][: counts[r]]], expected, f"past={past_length} row={r}")
             self.assertTrue(np.all(selected[r][counts[r] :] == -1), f"past={past_length} row={r} padding")
+
+    def _qsa_tree_feeds(self, shared, state, past_length, query, key, parents, cap) -> dict:
+        depth = np.array([len(_ancestors(parents.tolist(), r)) - 1 for r in range(len(parents))])
+        return {
+            **shared,
+            "query": query,
+            "key": key,
+            "cu": np.array([0, len(parents)], dtype=np.int32),
+            "past": np.array([past_length], dtype=np.int32),
+            "past_key_state": state[0][None],
+            "past_kv_buffer": state[1][None],
+            "past_state_lengths": state[2][None],
+            "capture_count": np.array([cap], dtype=np.int32),
+            "position_ids": (past_length + depth).astype(np.int64),
+            "parents": parents,
+        }
 
     def _qsa_shared_inputs(self, rng: np.random.Generator, max_position: int) -> dict:
         angles = np.arange(max_position)[:, None] * (1e-2 / (1.0 + np.arange(32)[None, :]))
@@ -2531,8 +2593,15 @@ class TestUBTreeCudaOps(unittest.TestCase):
             shared = self._qsa_shared_inputs(rng, max_position)
             state = _qsa_request_state(rng, past_length, state_capacity)
             query, key = self._qsa_rows(rng, rows)
-            for trial in range(4):
-                parents = np.arange(-1, rows - 1, dtype=np.int32) if trial == 0 else _random_tree(rng, rows)
+            for trial in range(5):
+                # A chain, random trees and a forest (several roots, each starting from the committed state).
+                parents = (
+                    np.arange(-1, rows - 1, dtype=np.int32)
+                    if trial == 0
+                    else _random_forest(rng, rows)
+                    if trial == 4
+                    else _random_tree(rng, rows)
+                )
                 depth = np.array([len(_ancestors(parents.tolist(), r)) - 1 for r in range(rows)])
                 selected, counts, update = tree_sess.run(
                     ["selected", "counts", "update"],
@@ -2632,6 +2701,205 @@ class TestUBTreeCudaOps(unittest.TestCase):
             counts[linear_rows:],
         )
         np.testing.assert_array_equal(update[1], key[linear_rows : linear_rows + cap], err_msg="tree request capture")
+
+    def test_packed_sparse_attention_indexer_qsa_tree_half_precision(self):
+        # FP16/FP16, BF16/BF16 and BF16 with a float32 key state: the fixup pools path blocks from T keys and rounds
+        # them to the key-state type before scoring, like the key-state update. Inputs are pre-rounded to the op types.
+        rng = np.random.default_rng(20265)
+        rows = 8
+        cap = rows - 1
+
+        def round_fp16(x):
+            return x.astype(np.float16).astype(np.float32)
+
+        variants = [(TensorProto.FLOAT16, TensorProto.FLOAT16, round_fp16, round_fp16)]
+        capability = _cuda_compute_capability(self.ort)
+        if capability is not None and capability >= (8, 0):
+            variants.append((TensorProto.BFLOAT16, TensorProto.BFLOAT16, _round_to_bf16, _round_to_bf16))
+            variants.append((TensorProto.BFLOAT16, TensorProto.FLOAT, _round_to_bf16, lambda x: x))
+        for elem_type, state_type, round_elem, round_state in variants:
+            for past_length, token_budget, state_capacity in ((998, 2048, 8259), (203, 32, 128)):
+                max_position = past_length + 64
+                tree_sess = _make_cuda_session(
+                    self.ort,
+                    _qsa_indexer_model(
+                        state_capacity,
+                        token_budget,
+                        cap,
+                        max_position,
+                        True,
+                        elem_type=elem_type,
+                        state_type=state_type,
+                    ),
+                )
+                if tree_sess is None:
+                    self.skipTest("CUDA EP unavailable")
+                linear_sess = _make_cuda_session(
+                    self.ort,
+                    _qsa_indexer_model(
+                        state_capacity,
+                        token_budget,
+                        cap,
+                        max_position,
+                        False,
+                        elem_type=elem_type,
+                        state_type=state_type,
+                    ),
+                )
+                shared = {name: round_elem(value) for name, value in self._qsa_shared_inputs(rng, max_position).items()}
+                key_state, kv_buffer, lengths = _qsa_request_state(rng, past_length, state_capacity)
+                state = (round_state(key_state), round_elem(kv_buffer), lengths)
+                query, key = (round_elem(x) for x in self._qsa_rows(rng, rows))
+                for trial in range(3):
+                    parents = (
+                        np.arange(-1, rows - 1, dtype=np.int32)
+                        if trial == 0
+                        else _random_tree(rng, rows)
+                        if trial == 1
+                        else _random_forest(rng, rows)
+                    )
+                    selected, counts, update = tree_sess.run(
+                        ["selected", "counts", "update"],
+                        self._qsa_tree_feeds(shared, state, past_length, query, key, parents, cap),
+                    )
+                    self._check_qsa_tree_request(
+                        linear_sess, shared, state, past_length, query, key, parents, selected, counts
+                    )
+                    np.testing.assert_array_equal(
+                        update[0], key[:cap], err_msg=f"{elem_type}/{state_type} past={past_length} trial={trial}"
+                    )
+
+    def test_packed_sparse_attention_indexer_qsa_tree_deep_chain_small_budget(self):
+        # A 32-row chain closes up to 9 blocks while token_budget 4 or 8 keeps only 1 or 2 of them, so the path blocks
+        # can evict every committed block of the top-k and compete with each other for its places.
+        rng = np.random.default_rng(20266)
+        rows, cap, state_capacity = 32, 8, 64
+        for token_budget in (4, 8):
+            for past_length in (4, 6):
+                max_position = past_length + rows + 8
+                tree_sess = _make_cuda_session(
+                    self.ort, _qsa_indexer_model(state_capacity, token_budget, cap, max_position, with_tree=True)
+                )
+                if tree_sess is None:
+                    self.skipTest("CUDA EP unavailable")
+                linear_sess = _make_cuda_session(
+                    self.ort, _qsa_indexer_model(state_capacity, token_budget, cap, max_position, with_tree=False)
+                )
+                shared = self._qsa_shared_inputs(rng, max_position)
+                state = _qsa_request_state(rng, past_length, state_capacity)
+                query, key = self._qsa_rows(rng, rows)
+                for trial in range(2):
+                    parents = np.arange(-1, rows - 1, dtype=np.int32) if trial == 0 else _random_tree(rng, rows)
+                    selected, counts, update = tree_sess.run(
+                        ["selected", "counts", "update"],
+                        self._qsa_tree_feeds(shared, state, past_length, query, key, parents, cap),
+                    )
+                    self._check_qsa_tree_request(
+                        linear_sess, shared, state, past_length, query, key, parents, selected, counts, cap=cap
+                    )
+                    np.testing.assert_array_equal(update[0], key[:cap], err_msg=f"budget={token_budget} trial={trial}")
+
+    def test_packed_sparse_attention_indexer_qsa_tree_budget_above_bounded_topk(self):
+        # token_budget 2052 keeps 513 blocks, more than the 512-entry bounded top-k: a tree request still selects
+        # along its paths, and an eager call whose requests are all linear (-2) matches a call without tree_parent_ids.
+        rng = np.random.default_rng(20267)
+        rows = 8
+        cap = rows - 1
+        token_budget, state_capacity, past_length = 2052, 1024, 2302
+        max_position = past_length + 64
+        tree_sess = _make_cuda_session(
+            self.ort, _qsa_indexer_model(state_capacity, token_budget, cap, max_position, with_tree=True)
+        )
+        if tree_sess is None:
+            self.skipTest("CUDA EP unavailable")
+        linear_sess = _make_cuda_session(
+            self.ort, _qsa_indexer_model(state_capacity, token_budget, cap, max_position, with_tree=False)
+        )
+        shared = self._qsa_shared_inputs(rng, max_position)
+        state = _qsa_request_state(rng, past_length, state_capacity)
+        query, key = self._qsa_rows(rng, rows)
+        parents = _random_tree(rng, rows)
+        selected, counts = tree_sess.run(
+            ["selected", "counts"], self._qsa_tree_feeds(shared, state, past_length, query, key, parents, cap)
+        )
+        self._check_qsa_tree_request(linear_sess, shared, state, past_length, query, key, parents, selected, counts)
+
+        linear_feeds = self._qsa_tree_feeds(
+            shared, state, past_length, query, key, np.full(rows, -2, dtype=np.int32), cap
+        )
+        linear_feeds["position_ids"] = (past_length + np.arange(rows)).astype(np.int64)
+        got = tree_sess.run(None, linear_feeds)
+        del linear_feeds["position_ids"], linear_feeds["parents"]
+        ref = linear_sess.run(None, linear_feeds)
+        for name, value, expected in zip(
+            ("selected", "counts", "present_key_state", "present_kv_buffer", "present_lengths", "update"),
+            got,
+            ref,
+            strict=True,
+        ):
+            np.testing.assert_array_equal(value, expected, err_msg=f"all-linear {name}")
+
+    def test_packed_sparse_attention_indexer_qsa_tree_aliased_kv_buffer(self):
+        # One device buffer bound as both past_kv_buffer and present_kv_buffer: the key-state update rewrites the
+        # trailing buffer in place, so the tree fixup must pool the committed tail from before the update.
+        rng = np.random.default_rng(20268)
+        rows = 8
+        cap = rows - 1
+        token_budget, state_capacity = 32, 128
+        output_names = ["selected", "counts", "present_key_state", "present_kv_buffer", "present_lengths", "update"]
+        for past_length in (202, 203):
+            max_position = past_length + 64
+            sess = _make_cuda_session(
+                self.ort, _qsa_indexer_model(state_capacity, token_budget, cap, max_position, with_tree=True)
+            )
+            if sess is None:
+                self.skipTest("CUDA EP unavailable")
+            shared = self._qsa_shared_inputs(rng, max_position)
+            state = _qsa_request_state(rng, past_length, state_capacity)
+            query, key = self._qsa_rows(rng, rows)
+            parents = _random_tree(rng, rows)
+            feeds = self._qsa_tree_feeds(shared, state, past_length, query, key, parents, cap)
+            ref = dict(zip(output_names, sess.run(output_names, feeds), strict=True))
+
+            binding = sess.io_binding()
+            for name, value in feeds.items():
+                if name != "past_kv_buffer":
+                    binding.bind_cpu_input(name, np.ascontiguousarray(value))
+            kv_buffer = self.ort.OrtValue.ortvalue_from_numpy(np.ascontiguousarray(feeds["past_kv_buffer"]), "cuda", 0)
+            binding.bind_ortvalue_input("past_kv_buffer", kv_buffer)
+            binding.bind_ortvalue_output("present_kv_buffer", kv_buffer)
+            bound_names = [name for name in output_names if name != "present_kv_buffer"]
+            for name in bound_names:
+                binding.bind_output(name, "cuda")
+            sess.run_with_iobinding(binding)
+            got = dict(zip(["present_kv_buffer", *bound_names], binding.copy_outputs_to_cpu(), strict=True))
+            for name in output_names:
+                np.testing.assert_array_equal(got[name], ref[name], err_msg=f"past={past_length} aliased {name}")
+
+    def test_packed_sparse_attention_indexer_qsa_rejects_invalid_tree_parent_ids(self):
+        # An eager run validates tree_parent_ids: at most 32 rows per tree request and -1 <= parent < row.
+        rng = np.random.default_rng(20269)
+        cap, token_budget, state_capacity, past_length = 8, 32, 128, 8
+        max_position = past_length + 64
+        sess = _make_cuda_session(
+            self.ort, _qsa_indexer_model(state_capacity, token_budget, cap, max_position, with_tree=True)
+        )
+        if sess is None:
+            self.skipTest("CUDA EP unavailable")
+        shared = self._qsa_shared_inputs(rng, max_position)
+        state = _qsa_request_state(rng, past_length, state_capacity)
+        query, key = self._qsa_rows(rng, 33)
+        wide = np.arange(-1, 32, dtype=np.int32)
+        feeds = self._qsa_tree_feeds(shared, state, past_length, query, key, wide, cap)
+        with self.assertRaisesRegex(Exception, "exceeding the maximum supported tree width"):
+            sess.run(None, feeds)
+        bad = np.array([-1, 0, 1, 3, 2, 4, 5, 6], dtype=np.int32)
+        feeds = self._qsa_tree_feeds(
+            shared, state, past_length, query[:8], key[:8], np.arange(-1, 7, dtype=np.int32), cap
+        )
+        feeds["parents"] = bad
+        with self.assertRaisesRegex(Exception, "violates topological order"):
+            sess.run(None, feeds)
 
     def test_gated_delta_net_linear_steps_ignore_tree_parent_ids(self):
         # A tree-capable graph binds tree_parent_ids on prefill chunks too. Equal-length sequences longer than a tree

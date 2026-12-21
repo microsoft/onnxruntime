@@ -6702,7 +6702,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>merged_status</tt> (optional) : M</dt>
 <dd>Merged device status [N].</dd>
 <dt><tt>tree_parent_ids</tt> (optional) : M</dt>
-<dd>CUDA policy_mode 'qsa' only, optional [total_tokens] int32: speculative-tree verification. A request whose first row is -2 is linear; otherwise row t's parent satisfies -1 <= parent < t (at most 32 rows per request). Requires position_ids (the rows' positions, used to rotate their queries). Every row selects as the linear sequence along its ancestor path: the committed blocks and the blocks the path closes compete for the top-k, path tokens are emitted as cache rows past_sequence_length + row, and state_update rows hold every row's raw key (the key state keeps the row order).</dd>
+<dd>CUDA policy_mode 'qsa' only, optional [total_tokens] int32: speculative-tree verification. A request whose first row is -2 is linear (every row must be -2); otherwise row t's parent satisfies -1 <= parent < t (-1 marks a root; a request may hold several roots) and the request has at most 32 rows. Requires position_ids (the rows' positions, used to rotate their queries). Every row selects as the linear sequence along its ancestor path: the committed blocks and the blocks the path closes compete for the top-k in decreasing score order, path tokens are emitted as cache rows past_sequence_length + row, and state_update rows hold every row's raw key (the key state keeps the row order). An eager run returns an error for invalid values; CUDA graph replay skips that check and gives every row of a malformed request an empty selection.</dd>
 </dl>
 
 #### Outputs (6 - 9)

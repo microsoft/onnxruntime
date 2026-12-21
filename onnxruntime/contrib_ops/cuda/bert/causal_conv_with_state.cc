@@ -66,8 +66,8 @@ template <typename T>
 Status CausalConvWithState<T>::ComputeInternal(OpKernelContext* context) const {
   const Tensor* input_tensor = context->Input<Tensor>(0);
   const Tensor* weight_tensor = context->Input<Tensor>(1);
-  const Tensor* bias_tensor = context->Input<Tensor>(2);        // optional
-  const Tensor* past_state_tensor = context->Input<Tensor>(3);  // optional
+  const Tensor* bias_tensor = context->Input<Tensor>(2);                                            // optional
+  const Tensor* past_state_tensor = context->Input<Tensor>(3);                                      // optional
   const Tensor* tree_parent_ids = context->InputCount() > 4 ? context->Input<Tensor>(4) : nullptr;  // optional
 
   ORT_RETURN_IF_NOT(input_tensor != nullptr, "input is required");
