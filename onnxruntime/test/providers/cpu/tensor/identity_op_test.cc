@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 #include "gtest/gtest.h"
+#include "core/session/onnxruntime_session_options_config_keys.h"
 #include "test/providers/provider_test_utils.h"
 #include "test/util/include/default_providers.h"
 
@@ -23,6 +24,52 @@ TEST(Identity, StringType) {
   test.AddOutput<std::string>("Y", dims, {"a", "b", "x", "y"});
   test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider});  // TensorRT: unsupported data type
 }
+
+#if defined(USE_WEBGPU)
+// Runs Identity on a WebGPU-only session with CPU-EP fallback disabled. ORT implicitly adds a CPU
+// EP for fallback, so without this the node would silently run on CPU (and the test would still
+// pass) if the WebGPU kernel did not support the type. Opsets 13 and 14+ cover both type
+// constraint names ("T" and "V").
+template <typename T>
+static void RunWebGpuOnlyIdentityTest(const std::vector<int64_t>& dims, const std::vector<T>& data) {
+  for (int opset : {13, 21, 25}) {
+    SCOPED_TRACE(MakeString("opset: ", opset));
+    auto provider = DefaultWebGpuExecutionProvider();
+    if (provider == nullptr) {
+      GTEST_SKIP() << "WebGPU EP is not available";
+    }
+
+    OpTester test("Identity", opset, kOnnxDomain);
+    test.AddInput<T>("X", dims, data);
+    test.AddOutput<T>("Y", dims, data);
+
+    SessionOptions options;
+    ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+    test.Config(options)
+        .ConfigEp(std::move(provider))
+        .RunWithConfig();
+  }
+}
+
+// 6 bytes is not a multiple of the 4-byte copy granularity of WebGPU buffers.
+TEST(Identity, Uint8Type_WebGpu) {
+  RunWebGpuOnlyIdentityTest<uint8_t>({2, 3}, {0, 1, 10, 127, 128, 255});
+}
+
+TEST(Identity, Int8Type_WebGpu) {
+  RunWebGpuOnlyIdentityTest<int8_t>({2, 3}, {-128, -1, 0, 1, 64, 127});
+}
+
+// QDQFinalCleanupTransformer can replace a DequantizeLinear -> QuantizeLinear pair on a scalar
+// constant with an 8-bit Identity assigned to the WebGPU EP.
+TEST(Identity, Uint8Scalar_WebGpu) {
+  RunWebGpuOnlyIdentityTest<uint8_t>({}, {200});
+}
+
+TEST(Identity, Int8Scalar_WebGpu) {
+  RunWebGpuOnlyIdentityTest<int8_t>({}, {-100});
+}
+#endif  // defined(USE_WEBGPU)
 
 TEST(Identity, SequenceType) {
   OpTester test("Identity", 14, kOnnxDomain);
