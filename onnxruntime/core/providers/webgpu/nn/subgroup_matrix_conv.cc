@@ -61,30 +61,12 @@ std::optional<SubgroupMatrixConfig> GetSupportedConfig(const ComputeContextBase&
 SubgroupMatrixTilingSelector MakeGenericSubgroupMatrixConvTilingSelector() {
   return [](const ComputeContext& context, uint32_t /*M*/, uint32_t N,
             uint32_t K, uint32_t /*batch*/) -> std::optional<SubgroupMatrixTiling> {
-    constexpr uint32_t kK = 16;
-    if (K % kK != 0 || N < 16) {
+    SubgroupMatrixTiling tiling{};
+    if (!SelectGenericSubgroupMatrixConvTiling(context.DeviceLimits().maxComputeWorkgroupStorageSize,
+                                               N, K, tiling)) {
       return std::nullopt;
     }
-    uint32_t tile_n = 16;
-    for (const uint32_t candidate : {16u, 32u, 64u}) {
-      if (candidate <= N) {
-        tile_n = candidate;
-      }
-    }
-    tile_n = std::min(tile_n, (N / 16) * 16);
-    constexpr uint32_t tile_m = 8;
-    constexpr uint32_t kAScratchCols = 16;
-    const uint64_t scratch_budget_elems =
-        std::min<uint64_t>(context.DeviceLimits().maxComputeWorkgroupStorageSize / sizeof(MLFloat16), 16384);
-    const uint32_t k_blocks = K / kK;
-    uint32_t split_k = 1;
-    for (const uint32_t candidate : {1u, 2u, 4u, 8u}) {
-      if (k_blocks >= candidate * 2 &&
-          static_cast<uint64_t>(candidate) * tile_m * (tile_n + kAScratchCols) <= scratch_budget_elems) {
-        split_k = candidate;
-      }
-    }
-    return SubgroupMatrixTiling{tile_m, tile_n, split_k};
+    return tiling;
   };
 }
 
@@ -468,6 +450,33 @@ Status SubgroupMatrixConvProgram::GenerateShaderCode(ShaderHelper& shader) const
   }
   return Status(onnxruntime::common::ONNXRUNTIME, onnxruntime::common::NOT_IMPLEMENTED,
                 "Unsupported subgroup matrix config dimensions.");
+}
+
+bool SelectGenericSubgroupMatrixConvTiling(uint64_t max_workgroup_storage_bytes,
+                                           uint32_t N, uint32_t K,
+                                           SubgroupMatrixTiling& tiling) {
+  constexpr uint32_t kK = 16;
+  if (K % kK != 0 || N < 16) {
+    return false;
+  }
+  uint32_t tile_n = 64;
+  while (tile_n > N || tile_n > (N / 16) * 16) {
+    tile_n -= 16;
+  }
+  constexpr uint32_t tile_m = 8;
+  constexpr uint32_t kAScratchCols = 16;
+  const uint64_t scratch_budget_elems =
+      std::min<uint64_t>(max_workgroup_storage_bytes / sizeof(MLFloat16), 16384);
+  const uint32_t k_blocks = K / kK;
+  uint32_t split_k = 1;
+  for (const uint32_t candidate : {2u, 4u, 8u}) {
+    if (k_blocks >= candidate * 2 &&
+        static_cast<uint64_t>(candidate) * tile_m * (tile_n + kAScratchCols) <= scratch_budget_elems) {
+      split_k = candidate;
+    }
+  }
+  tiling = SubgroupMatrixTiling{tile_m, tile_n, split_k};
+  return true;
 }
 
 bool CanApplySubgroupMatrixConv(ComputeContextBase& context,

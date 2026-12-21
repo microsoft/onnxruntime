@@ -412,6 +412,34 @@ TEST(SubgroupMatrixConvStagedTiling, LeftToDirectTilingOtherwise) {
   EXPECT_FALSE(SelectConvStagedTiling(kXe3Lpg, 1, 64, 64, min_tiles).has_value());  // 1x1 Conv, large batch
 }
 
+TEST(SubgroupMatrixConvGenericTiling, ShapeAndStorageBudgetBoundaries) {
+  webgpu::SubgroupMatrixTiling t{};
+  // Eligibility boundaries.
+  EXPECT_FALSE(webgpu::SelectGenericSubgroupMatrixConvTiling(32768, 32, 24, t));  // K % 16 != 0
+  EXPECT_FALSE(webgpu::SelectGenericSubgroupMatrixConvTiling(32768, 12, 32, t));  // N < 16
+  // Tile-N is the largest of 16/32/64 fitting an aligned N.
+  const std::pair<uint32_t, uint32_t> tile_n_cases[] = {
+      {16, 16}, {24, 16}, {32, 32}, {33, 32}, {64, 64}, {100, 64}};
+  for (const auto& [n, expected_tile_n] : tile_n_cases) {
+    SCOPED_TRACE(n);
+    ASSERT_TRUE(webgpu::SelectGenericSubgroupMatrixConvTiling(32768, n, 16, t));
+    EXPECT_EQ(t.tile_m, 8u);
+    EXPECT_EQ(t.tile_n, expected_tile_n);
+    EXPECT_EQ(t.split_k, 1u);  // K=16 has a single K block
+  }
+  // With enough K blocks and a 32 KB budget, split-K grows to 8.
+  ASSERT_TRUE(webgpu::SelectGenericSubgroupMatrixConvTiling(32768, 64, 256, t));
+  EXPECT_EQ(t.split_k, 8u);
+  // A budget that fits split-K=2 (2 * 8 * (64 + 16) * 2 bytes = 2560) but not more.
+  ASSERT_TRUE(webgpu::SelectGenericSubgroupMatrixConvTiling(2560, 64, 256, t));
+  EXPECT_EQ(t.split_k, 2u);
+  ASSERT_TRUE(webgpu::SelectGenericSubgroupMatrixConvTiling(2559, 64, 256, t));
+  EXPECT_EQ(t.split_k, 1u);
+  // K=32 only has 2 K blocks, so split-K cannot exceed 1 (needs >= 2 blocks per split).
+  ASSERT_TRUE(webgpu::SelectGenericSubgroupMatrixConvTiling(32768, 64, 32, t));
+  EXPECT_EQ(t.split_k, 1u);
+}
+
 TEST(SubgroupMatrixConvStagedTiling, DeviceLimitGate) {
   const webgpu::SubgroupMatrixTiling staged{128, 64, /*split_k=*/1, /*sg_grid_m=*/8, /*sg_grid_n=*/2, /*tile_k=*/32};
   auto limits = [](uint32_t invocations, uint32_t size_x, uint32_t storage_bytes) {

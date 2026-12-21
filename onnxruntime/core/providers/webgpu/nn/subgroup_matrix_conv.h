@@ -4,6 +4,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "core/framework/tensor.h"
@@ -94,6 +95,14 @@ bool CanApplySubgroupMatrixConv(ComputeContextBase& context,
                                 const TensorShape& kernel_shape,
                                 uint32_t group,
                                 MLDataType data_type);
+
+// Capability-gated generic direct-mode tiling for vendors without a tuned policy:
+// tile_m=8, largest tile_n in {16,32,64} fitting Cout (capped to the aligned N), and
+// the largest split-K in {1,2,4,8} with >=2 K blocks per split and workgroup storage
+// within max_workgroup_storage_bytes. Returns nullopt when K%16!=0 or Cout<16.
+bool SelectGenericSubgroupMatrixConvTiling(uint64_t max_workgroup_storage_bytes,
+                                           uint32_t N, uint32_t K,
+                                           SubgroupMatrixTiling& tiling);
 
 // Nullptr when the device reports no supported subgroup-matrix config; callers
 // fall back to the normal Conv paths. Intel uses its tuned tiling policy; other
