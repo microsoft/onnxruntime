@@ -9,7 +9,9 @@
 
 #include <algorithm>
 #include <cub/cub.cuh>
+#include <type_traits>
 
+#include "core/platform/env_var_utils.h"
 #include "core/providers/cuda/cuda_common.h"
 #include "core/providers/cuda/shared_inc/cuda_call.h"
 
@@ -149,6 +151,196 @@ __global__ void __launch_bounds__(kScoreThreads)
   scores[static_cast<int64_t>(qi) * stride + j] = s * scale;
 }
 
+// Tensor-core scoring for multi-query (prefill) calls, the same scores as DsaScoreKernel up to float32 summation order.
+// The query heads form the M dimension (row r of a warp's m16 tile is head r % H of its query r / H), the keys N and
+// head_size = 128 the reduction. A CTA of kTcWarps warps owns kTcWarps * 16 / H queries and kTcKeysPerCta keys, which
+// it walks in tiles of kTcKeyTile keys staged in shared memory (cp.async, double buffered). Each n8 tile of keys runs 8
+// m16n8k16 MMAs per warp; the epilogue applies relu * head weight and sums the H heads of a query with lane shuffles.
+constexpr int kTcWarps = 4;
+constexpr int kTcKeyTile = 64;
+constexpr int kTcRowPad = 136;  // bf16/fp16 elements per staged key row: 272 B keep the B-fragment loads conflict free
+constexpr int kTcKeysPerCta = 4 * kTcKeyTile;
+
+__device__ __forceinline__ void DsaCpAsync16(void* smem, const void* gmem, bool pred) {
+  const unsigned s = static_cast<unsigned>(__cvta_generic_to_shared(smem));
+  const int bytes = pred ? 16 : 0;
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(s), "l"(gmem), "r"(bytes));
+}
+
+template <typename T>
+__device__ __forceinline__ void DsaMma16816(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+        "{%0,%1,%2,%3};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+  } else {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+        "{%0,%1,%2,%3};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+  }
+#endif
+}
+
+template <typename T, int H>
+__global__ void __launch_bounds__(kTcWarps * 32)
+    DsaScoreTcKernel(const T* query, const T* head_weights, const T* key_state, const int32_t* positions,
+                     const int32_t* requests, int q0, int nq, int topk, int64_t capacity, int stride, float scale,
+                     float* scores) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  constexpr int kQueriesPerWarp = 16 / H;
+  constexpr int kQueriesPerCta = kTcWarps * kQueriesPerWarp;
+  __shared__ __align__(16) T k_smem[2][kTcKeyTile * kTcRowPad];
+  __shared__ int s_req[kQueriesPerCta];
+  __shared__ int s_vis[kQueriesPerCta];
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int tq = lane & 3;
+  const int cta_q0 = blockIdx.x * kQueriesPerCta;  // first query of the CTA within this pass
+  if (tid < kQueriesPerCta) {
+    const int qi = cta_q0 + tid;
+    int vis = 0, req = -1;
+    if (qi < nq) {
+      const int t = q0 + qi;
+      vis = static_cast<int>(max(min(static_cast<int64_t>(positions[t]) + 1, capacity), int64_t{0}));
+      req = requests[t];
+      if (vis <= topk) vis = 0;  // DsaSelectKernel takes every visible position without scores
+    }
+    s_vis[tid] = vis;
+    s_req[tid] = req;
+  }
+  __syncthreads();
+  int max_vis = 0;
+#pragma unroll 1
+  for (int i = 0; i < kQueriesPerCta; ++i) max_vis = max(max_vis, s_vis[i]);
+  const int key_begin = blockIdx.y * kTcKeysPerCta;
+  if (key_begin >= max_vis) return;
+  const int key_end = min(max_vis, key_begin + kTcKeysPerCta);
+
+  // A fragments (16 rows x 128) and head weights of this warp's query heads; rows past nq are zero.
+  uint32_t a[8][4];
+  float w_lo = 0.0f, w_hi = 0.0f;
+  const int warp_q0 = cta_q0 + warp * kQueriesPerWarp;
+  {
+    const int r_lo = g, r_hi = g + 8;
+    const int ql = warp_q0 + r_lo / H, qh = warp_q0 + r_hi / H;
+    const bool vl = ql < nq, vh = qh < nq;
+    const uint32_t* q_lo = reinterpret_cast<const uint32_t*>(
+        query + (vl ? (static_cast<int64_t>(q0 + ql) * H + r_lo % H) * 128 : 0));
+    const uint32_t* q_hi = reinterpret_cast<const uint32_t*>(
+        query + (vh ? (static_cast<int64_t>(q0 + qh) * H + r_hi % H) * 128 : 0));
+#pragma unroll
+    for (int ks = 0; ks < 8; ++ks) {
+      const int c = ks * 8 + tq;  // 32-bit word of dims 2c and 2c + 1
+      a[ks][0] = vl ? q_lo[c] : 0u;
+      a[ks][1] = vh ? q_hi[c] : 0u;
+      a[ks][2] = vl ? q_lo[c + 4] : 0u;
+      a[ks][3] = vh ? q_hi[c + 4] : 0u;
+    }
+    if (vl) w_lo = ToFloat(head_weights[static_cast<int64_t>(q0 + ql) * H + r_lo % H]);
+    if (vh) w_hi = ToFloat(head_weights[static_cast<int64_t>(q0 + qh) * H + r_hi % H]);
+  }
+  const int lq_lo = warp * kQueriesPerWarp + g / H;
+  const int lq_hi = warp * kQueriesPerWarp + (g + 8) / H;
+
+  // A CTA's queries can belong to several requests of a packed batch; score one request's keys at a time.
+  uint64_t done_mask = 0;
+#pragma unroll 1
+  while (true) {
+    int req = -1;
+#pragma unroll 1
+    for (int i = 0; i < kQueriesPerCta; ++i) {
+      if (!((done_mask >> i) & 1u) && s_vis[i] > 0) {
+        req = s_req[i];
+        break;
+      }
+    }
+    if (req < 0) break;
+    uint64_t this_mask = 0;
+#pragma unroll 1
+    for (int i = 0; i < kQueriesPerCta; ++i) {
+      if (s_vis[i] > 0 && s_req[i] == req) this_mask |= uint64_t{1} << i;
+    }
+    done_mask |= this_mask;
+    const bool write_lo = (this_mask >> lq_lo) & 1u;
+    const bool write_hi = (this_mask >> lq_hi) & 1u;
+    const int vis_lo = s_vis[lq_lo], vis_hi = s_vis[lq_hi];
+    const T* kbase = key_state + static_cast<int64_t>(req) * capacity * 128;
+    const int num_tiles = (key_end - key_begin + kTcKeyTile - 1) / kTcKeyTile;
+    auto load_tile = [&](int tile, int buf) {
+      const int k0 = key_begin + tile * kTcKeyTile;
+      // 64 keys of 16 chunks of 16 B over the CTA's threads.
+#pragma unroll
+      for (int i = 0; i < kTcKeyTile * 16 / (kTcWarps * 32); ++i) {
+        const int chunk = tid + i * kTcWarps * 32;
+        const int key = chunk >> 4, part = chunk & 15;
+        const int j = k0 + key;
+        const bool ok = j < capacity;
+        DsaCpAsync16(&k_smem[buf][key * kTcRowPad + part * 8], kbase + static_cast<int64_t>(ok ? j : 0) * 128 + part * 8,
+                     ok);
+      }
+      asm volatile("cp.async.commit_group;\n" ::);
+    };
+    load_tile(0, 0);
+#pragma unroll 1
+    for (int tile = 0; tile < num_tiles; ++tile) {
+      const int buf = tile & 1;
+      if (tile + 1 < num_tiles) {
+        load_tile(tile + 1, buf ^ 1);
+        asm volatile("cp.async.wait_group 1;\n" ::);
+      } else {
+        asm volatile("cp.async.wait_group 0;\n" ::);
+      }
+      __syncthreads();
+      const int k0 = key_begin + tile * kTcKeyTile;
+#pragma unroll
+      for (int nt = 0; nt < kTcKeyTile / 8; ++nt) {
+        float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        const uint32_t* brow = reinterpret_cast<const uint32_t*>(&k_smem[buf][(nt * 8 + g) * kTcRowPad]);
+#pragma unroll
+        for (int ks = 0; ks < 8; ++ks) DsaMma16816<T>(c, a[ks], brow[ks * 8 + tq], brow[ks * 8 + tq + 4]);
+        float v0 = fmaxf(c[0], 0.0f) * w_lo, v1 = fmaxf(c[1], 0.0f) * w_lo;
+        float v2 = fmaxf(c[2], 0.0f) * w_hi, v3 = fmaxf(c[3], 0.0f) * w_hi;
+        // The H heads of a query are the rows (lanes) that differ in the low log2(H) bits of g.
+#pragma unroll
+        for (int off = 4; off < 4 * H; off <<= 1) {
+          v0 += __shfl_xor_sync(0xffffffffu, v0, off);
+          v1 += __shfl_xor_sync(0xffffffffu, v1, off);
+          v2 += __shfl_xor_sync(0xffffffffu, v2, off);
+          v3 += __shfl_xor_sync(0xffffffffu, v3, off);
+        }
+        if (g % H == 0) {
+          const int j = k0 + nt * 8 + 2 * tq;
+          if (write_lo && j < vis_lo) {
+            float* dst = scores + static_cast<int64_t>(cta_q0 + lq_lo) * stride + j;
+            if (j + 1 < vis_lo) {
+              *reinterpret_cast<float2*>(dst) = make_float2(v0 * scale, v1 * scale);
+            } else {
+              dst[0] = v0 * scale;
+            }
+          }
+          if (write_hi && j < vis_hi) {
+            float* dst = scores + static_cast<int64_t>(cta_q0 + lq_hi) * stride + j;
+            if (j + 1 < vis_hi) {
+              *reinterpret_cast<float2*>(dst) = make_float2(v2 * scale, v3 * scale);
+            } else {
+              dst[0] = v2 * scale;
+            }
+          }
+        }
+      }
+      __syncthreads();
+    }
+  }
+#endif
+}
+
 constexpr int kSelectThreads = 1024;
 
 // One block per query: every visible position up to topk, otherwise the exact top-k by radix selection with the
@@ -246,6 +438,17 @@ template <typename T, int kHeads>
 void LaunchScore(cudaStream_t stream, const PackedDsaIndexerParams& p, const T* query, const T* head_weights,
                  const T* key_state, const int32_t* positions, const int32_t* requests, int q0, int nq,
                  float* scores) {
+  // Passes of at least 16 queries (prefill, wide verify windows) score on the tensor cores; decode keeps one thread per
+  // key, which is bound by reading the keys either way. ORT_DSA_INDEXER_TC=0 keeps every pass on the scalar kernel.
+  static const bool use_tc = ParseEnvironmentVariableWithDefault<int>("ORT_DSA_INDEXER_TC", 1) != 0;
+  if (use_tc && nq >= 16) {
+    constexpr int kQueriesPerCta = kTcWarps * 16 / kHeads;
+    const dim3 grid((nq + kQueriesPerCta - 1) / kQueriesPerCta, (p.score_stride + kTcKeysPerCta - 1) / kTcKeysPerCta);
+    DsaScoreTcKernel<T, kHeads><<<grid, kTcWarps * 32, 0, stream>>>(
+        query, head_weights, key_state, positions, requests, q0, nq, p.index_topk, p.state_capacity, p.score_stride,
+        p.scale, scores);
+    return;
+  }
   const dim3 grid((p.score_stride + kScoreThreads - 1) / kScoreThreads, nq);
   DsaScoreKernel<T, kHeads, 128><<<grid, kScoreThreads, 0, stream>>>(
       query, head_weights, key_state, positions, requests, q0, p.index_topk, p.state_capacity, p.score_stride,
