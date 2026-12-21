@@ -36,10 +36,12 @@ static bool EPAwareHandleResize(HandlerArgs& args) {
         std::array<float, 4> values;
         if (data.size() == sizeof(values)) {
           std::memcpy(values.data(), data.data(), sizeof(values));
-          // The shaders select NHWC when the height scale differs from one. The nearest shader is
-          // generic per axis, so it is layout agnostic once the scales are permuted.
+          // The linear shader selects NHWC when its height scale differs from one. The nearest
+          // shader is generic per axis, so width-only NHWC nearest Resize is layout agnostic
+          // once the scales are permuted.
+          const bool height_scale_ok = mode == "nearest" || values[2] != 1.0f;
           if (values[0] == 1.0f && values[1] == 1.0f &&
-              std::isfinite(values[2]) && values[2] > 0.0f && values[2] != 1.0f &&
+              std::isfinite(values[2]) && values[2] > 0.0f && height_scale_ok &&
               std::isfinite(values[3]) && values[3] > 0.0f) {
             return HandleResize(args);
           }

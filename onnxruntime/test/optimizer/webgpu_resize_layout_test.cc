@@ -61,6 +61,7 @@ TEST(WebGpuResizeLayoutTest, OnlyEligibleResizeScalesRemainNhwc) {
     kEligible,
     kUnchangedHeight,
     kNearest,
+    kNearestUnchangedHeight,
     kAntialias,
     kAxes,
     kDynamicScales,
@@ -97,7 +98,7 @@ TEST(WebGpuResizeLayoutTest, OnlyEligibleResizeScalesRemainNhwc) {
       roi = builder.MakeInitializer<float>({8}, {0.f, 0.f, 0.f, 0.f, 1.f, 1.f, 1.f, 1.f});
     }
     const auto roi_name = roi->Name();
-    std::vector<float> scales{1.f, 1.f, variant == kUnchangedHeight ? 1.f : 2.f, 3.f};
+    std::vector<float> scales{1.f, 1.f, (variant == kUnchangedHeight || variant == kNearestUnchangedHeight) ? 1.f : 2.f, 3.f};
     if (variant == kAxes) {
       scales = {2.f, 3.f};
     } else if (variant == kInfiniteScale) {
@@ -118,7 +119,7 @@ TEST(WebGpuResizeLayoutTest, OnlyEligibleResizeScalesRemainNhwc) {
     auto& first = builder.AddNode("Transpose", {x}, {nchw});
     first.AddAttribute("perm", std::vector<int64_t>{0, 3, 1, 2});
     auto& resize = builder.AddNode("Resize", resize_inputs, {resized});
-    resize.AddAttribute("mode", variant == kNearest ? "nearest" : "linear");
+    resize.AddAttribute("mode", (variant == kNearest || variant == kNearestUnchangedHeight) ? "nearest" : "linear");
     if (variant == kAntialias) resize.AddAttribute("antialias", int64_t{1});
     if (variant == kAxes) resize.AddAttribute("axes", std::vector<int64_t>{2, 3});
     if (variant != kGraphOutput) {
@@ -133,7 +134,8 @@ TEST(WebGpuResizeLayoutTest, OnlyEligibleResizeScalesRemainNhwc) {
     bool modified = false;
     ASSERT_STATUS_OK(layout_transformation::TransformLayoutForEP(graph, modified, webgpu_ep, cpu_allocator));
     ASSERT_STATUS_OK(graph.Resolve());
-    const bool expect_nhwc = variant == kEligible || variant == kEmptyRoi || variant == kNearest;
+    const bool expect_nhwc = variant == kEligible || variant == kEmptyRoi || variant == kNearest ||
+                             variant == kNearestUnchangedHeight;
     const int transposes_before = variant == kGraphOutput ? 1 : 2;
     const int expected_transposes = expect_nhwc ? 0 : transposes_before;
     const auto* optimized_resize = ExpectResizeLayout(graph, expected_transposes);
@@ -144,7 +146,9 @@ TEST(WebGpuResizeLayoutTest, OnlyEligibleResizeScalesRemainNhwc) {
       const auto* scales_proto = graph.GetConstantInitializer(optimized_resize->InputDefs()[2]->Name(), false);
       ASSERT_NE(scales_proto, nullptr);
       const Initializer optimized_scales(graph, *scales_proto, graph.ModelPath());
-      const auto expected_scales = expect_nhwc ? std::vector<float>{1.f, 2.f, 3.f, 1.f} : scales;
+      const auto expected_scales = expect_nhwc
+                                       ? std::vector<float>{scales[0], scales[2], scales[3], scales[1]}
+                                       : scales;
       EXPECT_THAT(optimized_scales.DataAsSpan<float>(), testing::ElementsAreArray(expected_scales));
     }
   }
