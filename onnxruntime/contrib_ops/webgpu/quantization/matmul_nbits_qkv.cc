@@ -230,8 +230,12 @@ Status MatMulNBitsQkv::ComputeInternal(onnxruntime::webgpu::ComputeContext& cont
   // handles empty projections individually and keeps nonempty projections active.
   const bool has_empty_weights = q_b->Shape().Size() == 0 || k_b->Shape().Size() == 0 || v_b->Shape().Size() == 0;
   // Multirow projections use the same floating-point small-M kernel as standalone MatMulNBits.
+  const uint32_t row_count = batch_count * M;
+  const TensorShape packed_a_shape({row_count, K / 4 + K / 128});
   const bool use_fused_dp4a = M == 1 && !has_empty_weights && dp4a_supported && Nkv % 16 == 0 &&
-                              context.DeviceLimits().maxStorageBuffersPerShaderStage >= 10;
+                              FitsDP4AFusedDecodeBindings(context.DeviceLimits(), packed_a_shape,
+                                                          {q_b, q_scales, k_b, k_scales, v_b, v_scales,
+                                                           q_output, k_output, v_output});
   const bool would_use_dp4a_unfused = dp4a_supported && !use_fused_dp4a;
   const bool would_use_wide_tile_unfused =
       !would_use_subgroup_unfused && !dp4a_supported && CanApplyWideTileMatMulNBits(M, K, block_size, bits_);
@@ -249,9 +253,7 @@ Status MatMulNBitsQkv::ComputeInternal(onnxruntime::webgpu::ComputeContext& cont
           context, a, norm_scale, nullptr, epsilon_, norm_count, norm_size,
           true, &normalized_a, nullptr, nullptr));
     }
-    const uint32_t row_count = batch_count * M;
-    Tensor packed_a = context.CreateGPUTensor(DataTypeImpl::GetType<uint32_t>(),
-                                              TensorShape({row_count, K / 4 + K / 128}));
+    Tensor packed_a = context.CreateGPUTensor(DataTypeImpl::GetType<uint32_t>(), packed_a_shape);
     ORT_RETURN_IF_ERROR(ApplyDP4AQuantizeCombined(&normalized_a, row_count, K, context, &packed_a));
     const uint32_t num_tiles = CeilDiv(std::max(Nq, Nkv), 4u);
     DP4AFusedDecodeProgram program{false, K};

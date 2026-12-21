@@ -32,7 +32,7 @@
 #else
         let dot0 = dot_block_8(a0, a1, b0.getByOffset(weight_offset), b0.getByOffset(weight_offset + 1u));
 #endif
-        sum0 += f32(dot0) * a_scale * f32(scales0.getByOffset(scale_offset));
+        sum0 += scale_dot(dot0, a_scale, f32(scales0.getByOffset(scale_offset)));
         var dot1 = 0;
 #if n_bits == 2
         let weights1 = b1.getByOffset(weight_offset);
@@ -42,18 +42,18 @@
 #else
         dot1 = dot_block_8(a0, a1, b1.getByOffset(weight_offset), b1.getByOffset(weight_offset + 1u));
 #endif
-        sum1 += f32(dot1) * a_scale * f32(scales1.getByOffset(scale_offset));
+        sum1 += scale_dot(dot1, a_scale, f32(scales1.getByOffset(scale_offset)));
       }
 #else
       if (column < uniforms.N0) {
         let offset = column * k_blocks + block;
-        sum0 += f32(dot_block(a0, a1, b0.getByOffset(offset))) * a_scale * f32(scales0.getByOffset(offset));
+        sum0 += scale_dot(dot_block(a0, a1, b0.getByOffset(offset)), a_scale, f32(scales0.getByOffset(offset)));
       }
       if (column < uniforms.N1) {
         let offset = column * k_blocks + block;
-        sum1 += f32(dot_block(a0, a1, b1.getByOffset(offset))) * a_scale * f32(scales1.getByOffset(offset));
+        sum1 += scale_dot(dot_block(a0, a1, b1.getByOffset(offset)), a_scale, f32(scales1.getByOffset(offset)));
 #if !is_mlp
-        sum2 += f32(dot_block(a0, a1, b2.getByOffset(offset))) * a_scale * f32(scales2.getByOffset(offset));
+        sum2 += scale_dot(dot_block(a0, a1, b2.getByOffset(offset)), a_scale, f32(scales2.getByOffset(offset)));
 #endif
       }
 #endif

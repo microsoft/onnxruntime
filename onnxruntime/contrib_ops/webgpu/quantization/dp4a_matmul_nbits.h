@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <initializer_list>
 #include <limits>
 #include <optional>
 
@@ -34,6 +35,9 @@ constexpr uint32_t kDP4AFusedActivationTileK = 2048;
 constexpr uint32_t DP4AFusedActivationTileWords(uint32_t k) {
   return std::min(k, kDP4AFusedActivationTileK) / 4u;
 }
+
+bool FitsDP4AFusedDecodeBindings(const wgpu::Limits& limits, const TensorShape& packed_a_shape,
+                                 std::initializer_list<const Tensor*> tensors);
 
 class DP4AMatMulQuantizeProgram final : public Program<DP4AMatMulQuantizeProgram> {
  public:

@@ -19,6 +19,13 @@ var<workgroup> staged_a : array<u32, packed_a_words>;
 var<workgroup> partial2 : array<array<f32, 32>, 4>;
 #endif
 
+fn scale_dot(dot_product: i32, a_scale: f32, b_scale: f32) -> f32 {
+  // Prevent fast-math reassociation from overflowing dot_product * a_scale.
+  // K is a multiple of 128, so its low bit leaves the scale unchanged.
+  let scale = bitcast<f32>(bitcast<u32>(a_scale * b_scale) | (uniforms.K & 1u));
+  return f32(dot_product) * scale;
+}
+
 fn dot_weight_word(a0: u32, a1: u32, w: u32) -> i32 {
   let low = unpack4xU8(w & 0x0f0f0f0fu);
   let high = unpack4xU8((w >> 4u) & 0x0f0f0f0fu);

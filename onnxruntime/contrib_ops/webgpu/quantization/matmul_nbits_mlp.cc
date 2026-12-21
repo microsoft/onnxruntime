@@ -332,12 +332,14 @@ Status MatMulNBitsMlp::ComputeInternal(onnxruntime::webgpu::ComputeContext& cont
       bits_ != 4 || block_size != 32 || M == 1 ||
       (M < kMinMForTileOptimization && y->IsDataType<float>() &&
        context.AdapterInfo().vendor == std::string_view{"nvidia"});
+  const uint32_t row_count = batch_count * M;
+  const TensorShape packed_a_shape({row_count, K / 4 + K / 128});
   const bool use_fused_dp4a = M <= kMinMForTileOptimization &&
                               gate_b->Shape().Size() != 0 && up_b->Shape().Size() != 0 &&
                               block_size != 0 && K % block_size == 0 && dp4a_supported && standalone_keeps_dp4a &&
                               !would_use_subgroup_unfused &&
-                              context.DeviceLimits().maxStorageBuffersPerShaderStage >=
-                                  6u + (gate_bias != nullptr ? 1u : 0u) + (up_bias != nullptr ? 1u : 0u);
+                              FitsDP4AFusedDecodeBindings(context.DeviceLimits(), packed_a_shape,
+                                                          {gate_b, gate_scales, up_b, up_scales, gate_bias, up_bias, y});
   const bool would_use_dp4a_unfused = dp4a_supported && !use_fused_dp4a;
   if (use_fused_dp4a) {
     std::optional<Tensor> normalized;
@@ -358,9 +360,7 @@ Status MatMulNBitsMlp::ComputeInternal(onnxruntime::webgpu::ComputeContext& cont
       }
       projection_input = &*normalized;
     }
-    const uint32_t row_count = batch_count * M;
-    Tensor packed_a = context.CreateGPUTensor(DataTypeImpl::GetType<uint32_t>(),
-                                              TensorShape({row_count, K / 4 + K / 128}));
+    Tensor packed_a = context.CreateGPUTensor(DataTypeImpl::GetType<uint32_t>(), packed_a_shape);
     ORT_RETURN_IF_ERROR(ApplyDP4AQuantizeCombined(projection_input, row_count, K, context, &packed_a));
     const uint32_t num_tiles = CeilDiv(N, 4u);
     DP4AFusedDecodeProgram program{true, K, gate_bias != nullptr, up_bias != nullptr,

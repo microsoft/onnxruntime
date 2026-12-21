@@ -5,6 +5,7 @@
 #include "contrib_ops/webgpu/quantization/matmul_nbits_common.h"
 #include "contrib_ops/webgpu/quantization/matmul_nbits_qlora.h"
 #include "core/providers/webgpu/shader_helper.h"
+#include "core/providers/webgpu/webgpu_utils.h"
 
 namespace onnxruntime {
 namespace contrib {
@@ -58,6 +59,18 @@ Status ApplyDP4AQuantizeCombined(const Tensor* a, uint32_t batch_count, uint32_t
       .AddUniformVariable({batch_count * K / 4})
       .CacheHint(false, true);
   return context.RunProgram(program);
+}
+
+bool FitsDP4AFusedDecodeBindings(const wgpu::Limits& limits, const TensorShape& packed_a_shape,
+                                 std::initializer_list<const Tensor*> tensors) {
+  const uint64_t max_binding_size = limits.maxStorageBufferBindingSize;
+  uint64_t segments = GetStorageBufferSegmentCount(packed_a_shape.Size() * sizeof(uint32_t), max_binding_size);
+  for (const Tensor* tensor : tensors) {
+    if (tensor != nullptr) {
+      segments += GetStorageBufferSegmentCount(tensor->SizeInBytes(), max_binding_size);
+    }
+  }
+  return segments <= limits.maxStorageBuffersPerShaderStage;
 }
 
 Status DP4AFusedDecodeProgram::GenerateShaderCode(ShaderHelper& shader) const {
