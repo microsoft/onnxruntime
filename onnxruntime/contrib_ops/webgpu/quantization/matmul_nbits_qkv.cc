@@ -458,7 +458,16 @@ class MatMulNBitsQLoRAQkv final : public MatMulNBitsQkv {
     Tensor downs[3];
     size_t batched_count = 0;
     const auto storage_buffers = context.DeviceLimits().maxStorageBuffersPerShaderStage;
-    if (ShouldBatchQLoRADownForPrefill(context, normalized, m) && K_ % 32 == 0 && accuracy_level_ == 4 &&
+    const bool packed_qkv_scales_match =
+        !IsQLoRARawInt8Adapters(context.Input<Tensor>(12), context.Input<Tensor>(14)) &&
+        context.Input<Tensor>(13)->DataType() == a->DataType() &&
+        context.Input<Tensor>(15)->DataType() == a->DataType() &&
+        context.Input<Tensor>(17)->DataType() == a->DataType() &&
+        context.Input<Tensor>(19)->DataType() == a->DataType() &&
+        context.Input<Tensor>(21)->DataType() == a->DataType() &&
+        context.Input<Tensor>(23)->DataType() == a->DataType();
+    if (packed_qkv_scales_match && ShouldBatchQLoRADownForPrefill(context, normalized, m) && K_ % 32 == 0 &&
+        accuracy_level_ == 4 &&
         context.Input<Tensor>(12)->Shape()[0] == 32 && context.Input<Tensor>(14)->Shape().Size() != 0 &&
         context.Input<Tensor>(16)->Shape()[0] == 32 && context.Input<Tensor>(18)->Shape().Size() != 0 &&
         context.Input<Tensor>(20)->Shape()[0] == 32 && context.Input<Tensor>(22)->Shape().Size() != 0) {
@@ -527,7 +536,9 @@ ONNX_OPERATOR_KERNEL_EX(
     MatMulNBitsQLoRAQkv, kMSDomain, 1, kWebGpuExecutionProvider,
     (*KernelDefBuilder::Create())
         .TypeConstraint("T1", WebGpuSupportedFloatTypes())
-        .TypeConstraint("T2", DataTypeImpl::GetTensorType<uint8_t>()),
+        .TypeConstraint("T2", DataTypeImpl::GetTensorType<uint8_t>())
+        .TypeConstraint("TA", {DataTypeImpl::GetTensorType<uint8_t>(), DataTypeImpl::GetTensorType<int8_t>()})
+        .TypeConstraint("TS", WebGpuSupportedFloatTypes()),
     MatMulNBitsQLoRAQkv);
 
 }  // namespace webgpu

@@ -5070,14 +5070,14 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Packed base weights [N,ceil(K/block_size),block_size*bits/8].</dd>
 <dt><tt>scales</tt> : T</dt>
 <dd>Base block scales [N,ceil(K/block_size)]; may be flattened.</dd>
-<dt><tt>lora_A</tt> : TQ</dt>
-<dd>Packed down weights [R_A,ceil(K/lora_block_size),lora_block_size*lora_bits/8], R_A=R or 0.</dd>
-<dt><tt>lora_A_scales</tt> : T</dt>
-<dd>Down block scales [R,ceil(K/lora_block_size)]; retained when the adapter is empty.</dd>
-<dt><tt>lora_B</tt> : TQ</dt>
-<dd>Packed up weights [N,R_blocks,lora_block_size*lora_bits/8], R_blocks=ceil(R/lora_block_size) or 0.</dd>
-<dt><tt>lora_B_scales</tt> : T</dt>
-<dd>Up block scales [N,ceil(R/lora_block_size)]; retained when the adapter is empty.</dd>
+<dt><tt>lora_A</tt> : TA</dt>
+<dd>Packed down weights [R_A,ceil(K/lora_block_size),lora_block_size*lora_bits/8], R_A=R or 0, or raw signed INT8 weights [K,R_A] when adapter weights are tensor(int8).</dd>
+<dt><tt>lora_A_scales</tt> : TS</dt>
+<dd>Down block scales [R,ceil(K/lora_block_size)] for packed uint8 adapters or [ceil(K/lora_block_size),R_A] for raw int8 adapters.</dd>
+<dt><tt>lora_B</tt> : TA</dt>
+<dd>Packed up weights [N,R_blocks,lora_block_size*lora_bits/8], R_blocks=ceil(R/lora_block_size) or 0, or raw signed INT8 weights [R_B,N] when adapter weights are tensor(int8).</dd>
+<dt><tt>lora_B_scales</tt> : TS</dt>
+<dd>Up block scales [N,ceil(R/lora_block_size)] for packed uint8 adapters or [ceil(R_B/lora_block_size),N] for raw int8 adapters.</dd>
 </dl>
 
 #### Outputs
@@ -5091,9 +5091,13 @@ This version of the operator has been available since version 1 of the 'com.micr
 
 <dl>
 <dt><tt>T</tt> : tensor(float16), tensor(float)</dt>
-<dd>Activations and block scales share the same floating-point type (FP16 or FP32).</dd>
+<dd>Activations and base block scales share the same floating-point type (FP16 or FP32).</dd>
 <dt><tt>TQ</tt> : tensor(uint8)</dt>
-<dd>Packed quantized weights.</dd>
+<dd>Packed quantized base weights.</dd>
+<dt><tt>TA</tt> : tensor(uint8), tensor(int8)</dt>
+<dd>Packed uint8 adapter weights or raw signed int8 DequantizeLinear adapter weights.</dd>
+<dt><tt>TS</tt> : tensor(float16), tensor(float)</dt>
+<dd>Adapter block scale type (FP16 or FP32).</dd>
 </dl>
 
 
@@ -5149,21 +5153,21 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Up base scales.</dd>
 <dt><tt>up_bias</tt> (optional) : T1</dt>
 <dd>Optional up bias; omitted by automatic QLoRA fusion.</dd>
-<dt><tt>gate_lora_A</tt> : T2</dt>
-<dd>Packed gate down weights.</dd>
-<dt><tt>gate_lora_A_scales</tt> : T1</dt>
+<dt><tt>gate_lora_A</tt> : TA</dt>
+<dd>Packed or raw int8 gate down weights.</dd>
+<dt><tt>gate_lora_A_scales</tt> : TS</dt>
 <dd>Gate down scales.</dd>
-<dt><tt>gate_lora_B</tt> : T2</dt>
-<dd>Packed gate up weights or empty adapter.</dd>
-<dt><tt>gate_lora_B_scales</tt> : T1</dt>
+<dt><tt>gate_lora_B</tt> : TA</dt>
+<dd>Packed or raw int8 gate up weights or empty adapter.</dd>
+<dt><tt>gate_lora_B_scales</tt> : TS</dt>
 <dd>Gate up scales.</dd>
-<dt><tt>up_lora_A</tt> : T2</dt>
-<dd>Packed up down weights.</dd>
-<dt><tt>up_lora_A_scales</tt> : T1</dt>
+<dt><tt>up_lora_A</tt> : TA</dt>
+<dd>Packed or raw int8 up down weights.</dd>
+<dt><tt>up_lora_A_scales</tt> : TS</dt>
 <dd>Up down scales.</dd>
-<dt><tt>up_lora_B</tt> : T2</dt>
-<dd>Packed up up weights or empty adapter.</dd>
-<dt><tt>up_lora_B_scales</tt> : T1</dt>
+<dt><tt>up_lora_B</tt> : TA</dt>
+<dd>Packed or raw int8 up up weights or empty adapter.</dd>
+<dt><tt>up_lora_B_scales</tt> : TS</dt>
 <dd>Up up scales.</dd>
 </dl>
 
@@ -5180,9 +5184,13 @@ This version of the operator has been available since version 1 of the 'com.micr
 
 <dl>
 <dt><tt>T1</tt> : tensor(float), tensor(float16)</dt>
-<dd>Floating-point activation and scale type.</dd>
+<dd>Floating-point activation and base scale type.</dd>
 <dt><tt>T2</tt> : tensor(uint8)</dt>
-<dd>Packed quantized weight type.</dd>
+<dd>Packed quantized base weight type.</dd>
+<dt><tt>TA</tt> : tensor(uint8), tensor(int8)</dt>
+<dd>Adapter weight type (packed uint8 or raw int8).</dd>
+<dt><tt>TS</tt> : tensor(float), tensor(float16)</dt>
+<dd>Adapter scale type.</dd>
 </dl>
 
 
@@ -5244,29 +5252,29 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>V base scales.</dd>
 <dt><tt>v_bias</tt> (optional) : T1</dt>
 <dd>Reserved optional V bias.</dd>
-<dt><tt>q_lora_A</tt> : T2</dt>
-<dd>Packed Q down weights.</dd>
-<dt><tt>q_lora_A_scales</tt> : T1</dt>
+<dt><tt>q_lora_A</tt> : TA</dt>
+<dd>Packed or raw int8 Q down weights.</dd>
+<dt><tt>q_lora_A_scales</tt> : TS</dt>
 <dd>Q down scales.</dd>
-<dt><tt>q_lora_B</tt> : T2</dt>
-<dd>Packed Q up weights or empty adapter.</dd>
-<dt><tt>q_lora_B_scales</tt> : T1</dt>
+<dt><tt>q_lora_B</tt> : TA</dt>
+<dd>Packed or raw int8 Q up weights or empty adapter.</dd>
+<dt><tt>q_lora_B_scales</tt> : TS</dt>
 <dd>Q up scales.</dd>
-<dt><tt>k_lora_A</tt> : T2</dt>
-<dd>Packed K down weights.</dd>
-<dt><tt>k_lora_A_scales</tt> : T1</dt>
+<dt><tt>k_lora_A</tt> : TA</dt>
+<dd>Packed or raw int8 K down weights.</dd>
+<dt><tt>k_lora_A_scales</tt> : TS</dt>
 <dd>K down scales.</dd>
-<dt><tt>k_lora_B</tt> : T2</dt>
-<dd>Packed K up weights or empty adapter.</dd>
-<dt><tt>k_lora_B_scales</tt> : T1</dt>
+<dt><tt>k_lora_B</tt> : TA</dt>
+<dd>Packed or raw int8 K up weights or empty adapter.</dd>
+<dt><tt>k_lora_B_scales</tt> : TS</dt>
 <dd>K up scales.</dd>
-<dt><tt>v_lora_A</tt> : T2</dt>
-<dd>Packed V down weights.</dd>
-<dt><tt>v_lora_A_scales</tt> : T1</dt>
+<dt><tt>v_lora_A</tt> : TA</dt>
+<dd>Packed or raw int8 V down weights.</dd>
+<dt><tt>v_lora_A_scales</tt> : TS</dt>
 <dd>V down scales.</dd>
-<dt><tt>v_lora_B</tt> : T2</dt>
-<dd>Packed V up weights or empty adapter.</dd>
-<dt><tt>v_lora_B_scales</tt> : T1</dt>
+<dt><tt>v_lora_B</tt> : TA</dt>
+<dd>Packed or raw int8 V up weights or empty adapter.</dd>
+<dt><tt>v_lora_B_scales</tt> : TS</dt>
 <dd>V up scales.</dd>
 </dl>
 
@@ -5287,9 +5295,13 @@ This version of the operator has been available since version 1 of the 'com.micr
 
 <dl>
 <dt><tt>T1</tt> : tensor(float), tensor(float16)</dt>
-<dd>Floating-point activation and scale type.</dd>
+<dd>Floating-point activation and base scale type.</dd>
 <dt><tt>T2</tt> : tensor(uint8)</dt>
-<dd>Packed quantized weight type.</dd>
+<dd>Packed quantized base weight type.</dd>
+<dt><tt>TA</tt> : tensor(uint8), tensor(int8)</dt>
+<dd>Adapter weight type (packed uint8 or raw int8).</dd>
+<dt><tt>TS</tt> : tensor(float), tensor(float16)</dt>
+<dd>Adapter scale type.</dd>
 </dl>
 
 

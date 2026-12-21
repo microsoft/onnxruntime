@@ -4926,17 +4926,29 @@ Empty packed weights are currently supported by the CPU and WebGPU execution pro
       .Input(1, "W", "Packed base weights [N,ceil(K/block_size),block_size*bits/8].", "TQ")
       .Input(2, "scales", "Base block scales [N,ceil(K/block_size)]; may be flattened.", "T")
       .Input(3, "lora_A",
-             "Packed down weights [R_A,ceil(K/lora_block_size),lora_block_size*lora_bits/8], R_A=R or 0.", "TQ")
+             "Packed down weights [R_A,ceil(K/lora_block_size),lora_block_size*lora_bits/8], R_A=R or 0, "
+             "or raw signed INT8 weights [K,R_A] when adapter weights are tensor(int8).",
+             "TA")
       .Input(4, "lora_A_scales",
-             "Down block scales [R,ceil(K/lora_block_size)]; retained when the adapter is empty.", "T")
+             "Down block scales [R,ceil(K/lora_block_size)] for packed uint8 adapters or "
+             "[ceil(K/lora_block_size),R_A] for raw int8 adapters.",
+             "TS")
       .Input(5, "lora_B",
-             "Packed up weights [N,R_blocks,lora_block_size*lora_bits/8], R_blocks=ceil(R/lora_block_size) or 0.", "TQ")
+             "Packed up weights [N,R_blocks,lora_block_size*lora_bits/8], R_blocks=ceil(R/lora_block_size) or 0, "
+             "or raw signed INT8 weights [R_B,N] when adapter weights are tensor(int8).",
+             "TA")
       .Input(6, "lora_B_scales",
-             "Up block scales [N,ceil(R/lora_block_size)]; retained when the adapter is empty.", "T")
+             "Up block scales [N,ceil(R/lora_block_size)] for packed uint8 adapters or "
+             "[ceil(R_B/lora_block_size),N] for raw int8 adapters.",
+             "TS")
       .Output(0, "Y", "Input shape with the last dimension replaced by N.", "T")
       .TypeConstraint("T", {"tensor(float16)", "tensor(float)"},
-                      "Activations and block scales share the same floating-point type (FP16 or FP32).")
-      .TypeConstraint("TQ", {"tensor(uint8)"}, "Packed quantized weights.")
+                      "Activations and base block scales share the same floating-point type (FP16 or FP32).")
+      .TypeConstraint("TQ", {"tensor(uint8)"}, "Packed quantized base weights.")
+      .TypeConstraint("TA", {"tensor(uint8)", "tensor(int8)"},
+                      "Packed uint8 adapter weights or raw signed int8 DequantizeLinear adapter weights.")
+      .TypeConstraint("TS", {"tensor(float16)", "tensor(float)"},
+                      "Adapter block scale type (FP16 or FP32).")
       .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
         const auto k = getAttribute(ctx, "K", -1);
         const auto n = getAttribute(ctx, "N", -1);
@@ -4955,6 +4967,79 @@ Empty packed weights are currently supported by the CPU and WebGPU execution pro
         }
         propagateElemTypeFromInputToOutput(ctx, 0, 0);
         MatmulWithQuantWeightShapeInference(ctx, k, n, true);
+        const auto is_int8_input = [&](size_t index) {
+          return ctx.getInputType(index) != nullptr && ctx.getInputType(index)->has_tensor_type() &&
+                 ctx.getInputType(index)->tensor_type().elem_type() == ONNX_NAMESPACE::TensorProto::INT8;
+        };
+        const bool raw_int8_adapters = is_int8_input(3) || is_int8_input(5);
+        const auto k_blocks = k / lora_block_size + (k % lora_block_size != 0);
+        if (raw_int8_adapters) {
+          if (lora_bits != 8) {
+            fail_shape_inference("Raw int8 MatMulNBitsQLoRA adapters require lora_bits == 8.");
+          }
+          for (size_t index : {size_t{3}, size_t{4}, size_t{5}, size_t{6}}) {
+            if (!hasInputShape(ctx, index)) continue;
+            const auto& shape = getInputShape(ctx, index);
+            if (shape.dim_size() != 2) fail_shape_inference("Invalid raw int8 adapter rank.");
+          }
+          int64_t rank_a = -1;
+          int64_t rank_a_scales = -1;
+          int64_t rank_b = -1;
+          int64_t rank_b_scale_blocks = -1;
+          if (hasInputShape(ctx, 3)) {
+            const auto& shape = getInputShape(ctx, 3);
+            if (shape.dim(0).has_dim_value() && shape.dim(0).dim_value() != k) {
+              fail_shape_inference("Invalid raw int8 lora_A K dimension.");
+            }
+            if (shape.dim(1).has_dim_value()) {
+              rank_a = shape.dim(1).dim_value();
+              if (rank_a < 0) fail_shape_inference("Invalid raw int8 lora_A rank dimension.");
+            }
+          }
+          if (hasInputShape(ctx, 4)) {
+            const auto& shape = getInputShape(ctx, 4);
+            if (shape.dim(0).has_dim_value() && shape.dim(0).dim_value() != k_blocks) {
+              fail_shape_inference("Invalid raw int8 lora_A_scales K-block dimension.");
+            }
+            if (shape.dim(1).has_dim_value()) {
+              rank_a_scales = shape.dim(1).dim_value();
+              if (rank_a_scales < 0) fail_shape_inference("Invalid raw int8 lora_A_scales rank dimension.");
+            }
+          }
+          if (hasInputShape(ctx, 5)) {
+            const auto& shape = getInputShape(ctx, 5);
+            if (shape.dim(0).has_dim_value()) {
+              rank_b = shape.dim(0).dim_value();
+              if (rank_b < 0) fail_shape_inference("Invalid raw int8 lora_B rank dimension.");
+            }
+            if (shape.dim(1).has_dim_value() && shape.dim(1).dim_value() != n) {
+              fail_shape_inference("Invalid raw int8 lora_B N dimension.");
+            }
+          }
+          if (hasInputShape(ctx, 6)) {
+            const auto& shape = getInputShape(ctx, 6);
+            if (shape.dim(0).has_dim_value()) {
+              rank_b_scale_blocks = shape.dim(0).dim_value();
+              if (rank_b_scale_blocks < 0) fail_shape_inference("Invalid raw int8 lora_B_scales block dimension.");
+            }
+            if (shape.dim(1).has_dim_value() && shape.dim(1).dim_value() != n) {
+              fail_shape_inference("Invalid raw int8 lora_B_scales N dimension.");
+            }
+          }
+          if (rank_a > 0 && rank_a_scales >= 0 && rank_a != rank_a_scales) {
+            fail_shape_inference("Inconsistent raw int8 rank between lora_A and lora_A_scales.");
+          }
+          if (rank_a > 0 && rank_b > 0 && rank_a != rank_b) {
+            fail_shape_inference("Inconsistent raw int8 rank between lora_A and lora_B.");
+          }
+          if (rank_b > 0 && rank_b_scale_blocks >= 0) {
+            const auto expected_r_blocks = rank_b / lora_block_size + (rank_b % lora_block_size != 0);
+            if (rank_b_scale_blocks != expected_r_blocks) {
+              fail_shape_inference("Invalid raw int8 lora_B_scales block dimension.");
+            }
+          }
+          return;
+        }
         int64_t rank = -1;
         for (size_t index : {size_t{3}, size_t{4}, size_t{5}, size_t{6}}) {
           if (!hasInputShape(ctx, index)) continue;
@@ -4970,7 +5055,6 @@ Empty packed weights are currently supported by the CPU and WebGPU execution pro
             rank = value;
           }
         }
-        const auto k_blocks = k / lora_block_size + (k % lora_block_size != 0);
         const auto r_blocks = rank < 0 ? -1 : rank / lora_block_size + (rank % lora_block_size != 0);
         const auto blob_size = (lora_block_size / 8) * lora_bits;
         const int64_t dims[4][3] = {
@@ -5018,18 +5102,20 @@ Empty packed weights are currently supported by the CPU and WebGPU execution pro
       .Input(6, "up_W", "Packed up base weights.", "T2")
       .Input(7, "up_scales", "Up base scales.", "T1")
       .Input(8, "up_bias", "Optional up bias; omitted by automatic QLoRA fusion.", "T1", OpSchema::Optional)
-      .Input(9, "gate_lora_A", "Packed gate down weights.", "T2")
-      .Input(10, "gate_lora_A_scales", "Gate down scales.", "T1")
-      .Input(11, "gate_lora_B", "Packed gate up weights or empty adapter.", "T2")
-      .Input(12, "gate_lora_B_scales", "Gate up scales.", "T1")
-      .Input(13, "up_lora_A", "Packed up down weights.", "T2")
-      .Input(14, "up_lora_A_scales", "Up down scales.", "T1")
-      .Input(15, "up_lora_B", "Packed up up weights or empty adapter.", "T2")
-      .Input(16, "up_lora_B_scales", "Up up scales.", "T1")
+      .Input(9, "gate_lora_A", "Packed or raw int8 gate down weights.", "TA")
+      .Input(10, "gate_lora_A_scales", "Gate down scales.", "TS")
+      .Input(11, "gate_lora_B", "Packed or raw int8 gate up weights or empty adapter.", "TA")
+      .Input(12, "gate_lora_B_scales", "Gate up scales.", "TS")
+      .Input(13, "up_lora_A", "Packed or raw int8 up down weights.", "TA")
+      .Input(14, "up_lora_A_scales", "Up down scales.", "TS")
+      .Input(15, "up_lora_B", "Packed or raw int8 up up weights or empty adapter.", "TA")
+      .Input(16, "up_lora_B_scales", "Up up scales.", "TS")
       .Output(0, "Y", "SiLU(gate) multiplied by up.", "T1")
       .Output(1, "input_skip_bias_sum", "Optional residual sum.", "T1", OpSchema::Optional)
-      .TypeConstraint("T1", {"tensor(float)", "tensor(float16)"}, "Floating-point activation and scale type.")
-      .TypeConstraint("T2", {"tensor(uint8)"}, "Packed quantized weight type.")
+      .TypeConstraint("T1", {"tensor(float)", "tensor(float16)"}, "Floating-point activation and base scale type.")
+      .TypeConstraint("T2", {"tensor(uint8)"}, "Packed quantized base weight type.")
+      .TypeConstraint("TA", {"tensor(uint8)", "tensor(int8)"}, "Adapter weight type (packed uint8 or raw int8).")
+      .TypeConstraint("TS", {"tensor(float)", "tensor(float16)"}, "Adapter scale type.")
       .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
         propagateElemTypeFromInputToOutput(ctx, 0, 0);
         if (ctx.getNumOutputs() > 1) propagateElemTypeFromInputToOutput(ctx, 0, 1);
@@ -5307,24 +5393,26 @@ This operator is intended as a decode-oriented QKV fusion primitive.
       .Input(9, "v_W", "Packed V base weights.", "T2")
       .Input(10, "v_scales", "V base scales.", "T1")
       .Input(11, "v_bias", "Reserved optional V bias.", "T1", OpSchema::Optional)
-      .Input(12, "q_lora_A", "Packed Q down weights.", "T2")
-      .Input(13, "q_lora_A_scales", "Q down scales.", "T1")
-      .Input(14, "q_lora_B", "Packed Q up weights or empty adapter.", "T2")
-      .Input(15, "q_lora_B_scales", "Q up scales.", "T1")
-      .Input(16, "k_lora_A", "Packed K down weights.", "T2")
-      .Input(17, "k_lora_A_scales", "K down scales.", "T1")
-      .Input(18, "k_lora_B", "Packed K up weights or empty adapter.", "T2")
-      .Input(19, "k_lora_B_scales", "K up scales.", "T1")
-      .Input(20, "v_lora_A", "Packed V down weights.", "T2")
-      .Input(21, "v_lora_A_scales", "V down scales.", "T1")
-      .Input(22, "v_lora_B", "Packed V up weights or empty adapter.", "T2")
-      .Input(23, "v_lora_B_scales", "V up scales.", "T1")
+      .Input(12, "q_lora_A", "Packed or raw int8 Q down weights.", "TA")
+      .Input(13, "q_lora_A_scales", "Q down scales.", "TS")
+      .Input(14, "q_lora_B", "Packed or raw int8 Q up weights or empty adapter.", "TA")
+      .Input(15, "q_lora_B_scales", "Q up scales.", "TS")
+      .Input(16, "k_lora_A", "Packed or raw int8 K down weights.", "TA")
+      .Input(17, "k_lora_A_scales", "K down scales.", "TS")
+      .Input(18, "k_lora_B", "Packed or raw int8 K up weights or empty adapter.", "TA")
+      .Input(19, "k_lora_B_scales", "K up scales.", "TS")
+      .Input(20, "v_lora_A", "Packed or raw int8 V down weights.", "TA")
+      .Input(21, "v_lora_A_scales", "V down scales.", "TS")
+      .Input(22, "v_lora_B", "Packed or raw int8 V up weights or empty adapter.", "TA")
+      .Input(23, "v_lora_B_scales", "V up scales.", "TS")
       .Output(0, "Q", "Q projection.", "T1")
       .Output(1, "K_output", "K projection.", "T1")
       .Output(2, "V", "V projection.", "T1")
       .Output(3, "input_skip_bias_sum", "Optional residual sum.", "T1", OpSchema::Optional)
-      .TypeConstraint("T1", {"tensor(float)", "tensor(float16)"}, "Floating-point activation and scale type.")
-      .TypeConstraint("T2", {"tensor(uint8)"}, "Packed quantized weight type.")
+      .TypeConstraint("T1", {"tensor(float)", "tensor(float16)"}, "Floating-point activation and base scale type.")
+      .TypeConstraint("T2", {"tensor(uint8)"}, "Packed quantized base weight type.")
+      .TypeConstraint("TA", {"tensor(uint8)", "tensor(int8)"}, "Adapter weight type (packed uint8 or raw int8).")
+      .TypeConstraint("TS", {"tensor(float)", "tensor(float16)"}, "Adapter scale type.")
       .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
         for (size_t i = 0; i < ctx.getNumOutputs(); ++i) propagateElemTypeFromInputToOutput(ctx, 0, i);
         if (!hasInputShape(ctx, 0)) return;

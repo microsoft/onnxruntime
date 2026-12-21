@@ -47,12 +47,13 @@ Status ApplyQLoRAOutput(onnxruntime::webgpu::ComputeContext& context, const Tens
 // Match the packed base-weight contract checked by the standalone QLoRA kernel.
 Status ValidateQLoRABaseWeights(const Tensor* w, const Tensor* scales, int64_t k, int64_t n);
 
-// Validate packed adapter weights before either a fused or standalone kernel
-// takes its empty-up-weight shortcut. Unused adapter scales are checked only
-// when the corresponding up projection runs.
+// Validate packed uint8 or raw signed int8 adapter weights before either a fused
+// or standalone kernel takes its empty-up-weight shortcut. Unused adapter scales
+// are checked only when the corresponding up projection runs.
 Status ValidateQLoRAPackedAdapters(const Tensor* aq, const Tensor* bq, int64_t k, int64_t n);
 
 bool ShouldBatchQLoRADownForPrefill(onnxruntime::webgpu::ComputeContext& context, const Tensor& x, uint32_t m);
+bool IsQLoRARawInt8Adapters(const Tensor* aq, const Tensor* bq);
 
 Status ApplyMatMulNBitsQLoRA(const Tensor* x, const Tensor* w, const Tensor* s,
                              const Tensor* aq, const Tensor* as, const Tensor* bq, const Tensor* bs,
