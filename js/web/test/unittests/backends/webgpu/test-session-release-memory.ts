@@ -100,7 +100,7 @@ describe('WebGPU session release frees GPU memory', () => {
     executionProviders: [{ name: 'webgpu' }],
     extra: { session: { disable_cpu_ep_fallback: '1' } },
   };
-  // Bytes of every GPU buffer created after the resident session that has not been destroyed yet.
+  // Bytes of every GPU buffer created during the current test that has not been destroyed yet.
   const live = new Map<GPUBuffer, number>();
   const errors: string[] = [];
   const onError = (event: Event) => errors.push((event as GPUUncapturedErrorEvent).error.message);
@@ -157,6 +157,7 @@ describe('WebGPU session release frees GPU memory', () => {
   });
 
   beforeEach(() => {
+    live.clear();
     errors.length = 0;
   });
 
@@ -168,7 +169,10 @@ describe('WebGPU session release frees GPU memory', () => {
         try {
           const { y } = await session.run({ x: new Tensor('float32', x, testModel.inputDims) });
           expect((y.data as Float32Array)[0]).to.equal(testModel.expected);
-          expect(liveBytes(), 'live GPU bytes while the session is alive').to.be.at.least(WEIGHT_BYTES);
+          // One copy of the weights: Conv frees its original weight once it is prepacked.
+          expect(liveBytes(), 'live GPU bytes while the session is alive')
+            .to.be.at.least(WEIGHT_BYTES)
+            .and.below(2 * WEIGHT_BYTES);
         } finally {
           await session.release();
         }

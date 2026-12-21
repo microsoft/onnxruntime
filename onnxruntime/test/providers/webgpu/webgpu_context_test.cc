@@ -1762,6 +1762,10 @@ TEST(WebGpuContextTest, InitializerFlushRetiresSharedUniformBuffers) {
 }
 
 #if !defined(__wasm__) && !defined(USE_EXTERNAL_DAWN)
+uint64_t BuffersUsage(const webgpu::WebGpuContext& context) {
+  return dawn::native::ComputeEstimatedMemoryUsageInfo(context.Device().Get()).buffersUsage;
+}
+
 // https://github.com/microsoft/onnxruntime/issues/34237
 TEST(WebGpuContextTest, ReleasedProviderFreesInitializersWhileContextIsShared) {
   RunWithFreshDefaultContext([]() {
@@ -1769,11 +1773,8 @@ TEST(WebGpuContextTest, ReleasedProviderFreesInitializersWhileContextIsShared) {
     auto resident = WebGpuProviderFactoryCreator::Create(ConfigOptions{})->CreateProvider();
     ASSERT_NE(resident, nullptr);
     auto& context = webgpu::WebGpuContextFactory::GetContext(0);
-    const auto buffers_usage = [&context]() {
-      return dawn::native::ComputeEstimatedMemoryUsageInfo(context.Device().Get()).buffersUsage;
-    };
     constexpr size_t kInitializerBytes = size_t{4} << 20;
-    const auto baseline = buffers_usage();
+    const auto baseline = BuffersUsage(context);
     for (int cycle = 0; cycle < 2; ++cycle) {
       SCOPED_TRACE(cycle);
       auto provider = WebGpuProviderFactoryCreator::Create(ConfigOptions{})->CreateProvider();
@@ -1785,17 +1786,41 @@ TEST(WebGpuContextTest, ReleasedProviderFreesInitializersWhileContextIsShared) {
         ASSERT_EQ(allocator->Info().alloc_type, OrtReadOnlyAllocator);
         auto* initializer = static_cast<WGPUBuffer>(allocator->Alloc(kInitializerBytes));
         ASSERT_NE(initializer, nullptr);
-        EXPECT_GE(buffers_usage(), baseline + kInitializerBytes);
+        EXPECT_GE(BuffersUsage(context), baseline + kInitializerBytes);
         // UMA devices map initializers at creation; uploading them unmaps them.
         if (wgpuBufferGetMapState(initializer) == WGPUBufferMapState_Mapped) {
           wgpuBufferUnmap(initializer);
         }
-        // A session frees its initializers before its providers are destroyed.
+        // A session frees its initializers before its providers are destroyed. With no unsubmitted
+        // work, the buffer is released right away.
         allocator->Free(initializer);
+        EXPECT_LT(BuffersUsage(context), baseline + kInitializerBytes);
       }
       provider.reset();
-      EXPECT_LT(buffers_usage(), baseline + kInitializerBytes);
+      EXPECT_LT(BuffersUsage(context), baseline + kInitializerBytes);
     }
+  });
+}
+
+TEST(WebGpuContextTest, InitializerReleaseWaitsForUnsubmittedWork) {
+  RunWithFreshDefaultContext([]() {
+    auto ep = WebGpuProviderFactoryCreator::Create(ConfigOptions{})->CreateProvider();
+    ASSERT_NE(ep, nullptr);
+    auto& context = webgpu::WebGpuContextFactory::GetContext(0);
+    auto& manager = context.InitializerBufferManager();
+    constexpr size_t kBytes = size_t{4} << 20;
+    const auto baseline = BuffersUsage(context);
+    webgpu::CommandRecordingState recording;
+    auto buffer = manager.Create(recording, kBytes, wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst);
+    ASSERT_NE(buffer, nullptr);
+    // Unsubmitted work may still use the buffer, so its release waits for the submission.
+    recording.has_unsubmitted_work.store(true, std::memory_order_relaxed);
+    manager.Release(buffer, &recording);
+    EXPECT_GE(BuffersUsage(context), baseline + kBytes);
+    // Any flush of the recording retires it, not only a flush through the initializer manager.
+    ASSERT_STATUS_OK(context.Flush(context.BufferManager(), recording));
+    EXPECT_FALSE(recording.has_unsubmitted_work.load());
+    EXPECT_LT(BuffersUsage(context), baseline + kBytes);
   });
 }
 #endif

@@ -52,8 +52,6 @@ class IBufferCacheManager {
  public:
   virtual ~IBufferCacheManager() = default;
 
-  virtual bool SupportsBufferReuse() const { return true; }
-
   // calculate actual buffer size to allocate based on the requested size.
   virtual size_t CalculateBufferSize(size_t request_size) = 0;
 
@@ -68,9 +66,6 @@ class IBufferCacheManager {
 
   // when a stream refresh is requested
   virtual void OnRefresh(GraphCaptureState graph_capture_state) = 0;
-
-  // Release the buffers LazyRelease keeps until the next refresh. Other caches ignore it.
-  virtual void ReleaseDelayedBuffers() {}
 
   // Extract all cached buffers from this manager, transferring ownership to the
   // caller. The cache's internal containers are cleared (but bucket keys, if any,
@@ -115,9 +110,6 @@ class BufferManager {
   void RefreshPendingBuffers(CommandRecordingState& recording, GraphCaptureState graph_capture_state) const;
   // Drop retained references when a recording is abandoned instead of submitted.
   void DiscardPendingBuffers(CommandRecordingState& recording) const;
-  // Release LazyRelease buffers now instead of at the next refresh. Call it only when no recording
-  // that may still be submitted uses them.
-  void ReleaseDelayedBuffers() const;
 
   std::vector<std::pair<size_t, WGPUBuffer>> ExtractCachedBuffers(wgpu::BufferUsage usage);
   void AbsorbCachedBuffers(wgpu::BufferUsage usage,

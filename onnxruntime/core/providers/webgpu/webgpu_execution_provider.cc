@@ -937,11 +937,6 @@ WebGpuExecutionProvider::~WebGpuExecutionProvider() {
     // A failed Run may leave an unsubmitted recording in the context-shared pools.
     context_.BufferManager().DiscardPendingBuffers(*recording_);
     context_.InitializerBufferManager().DiscardPendingBuffers(*recording_);
-    // The session state is destroyed first, so its initializers already wait in the shared initializer
-    // manager, which only PrePack refreshes. Release them now, not when the last session is released.
-    // Its buffers are only used by their own session's recording, and frees with unsubmitted work only
-    // come from sessions whose recording will not be submitted.
-    context_.InitializerBufferManager().ReleaseDelayedBuffers();
   }
   recording_.reset();
 #if defined(ENABLE_PIX_FOR_WEBGPU_EP)
