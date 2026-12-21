@@ -1707,6 +1707,14 @@ Status LaunchApplyHeadSink(T* output, const float* softmax_lse, const T* head_si
   return CUDA_CALL(cudaGetLastError());
 }
 
+// A windowed gather starts at a multiple of this many keys, so that every key tile a prefill kernel reads at the
+// window's left edge is gathered: FlashAttention's kBlockN (flash::GetPagedKvGatherAlignment) and the 128-row key tiles
+// of cuDNN SDPA.
+constexpr int kPagedKvWindowGatherAlignment = 256;
+static_assert(kPagedKvWindowGatherAlignment % flash::GetPagedKvGatherAlignment(64) == 0 &&
+                  kPagedKvWindowGatherAlignment % flash::GetPagedKvGatherAlignment(128) == 0,
+              "the window gather alignment must cover FlashAttention's key tiles");
+
 // Gather paged KV into packed-varlen [total_kv_tokens, out_num_heads, head_size], dequantizing on
 // the fly when the cache is quantized. out_num_heads == num_heads expands GQA groups (what the
 // CUTLASS memory-efficient kernel needs); out_num_heads == kv_num_heads keeps the grouped layout
@@ -1746,7 +1754,7 @@ __global__ void GatherAndExpandPagedKVCache(const TCACHE* __restrict__ key_cache
   const int query_length = windowed ? cumulative_seqlens_q[window_batch + 1] -
                                           cumulative_seqlens_q[window_batch]
                                     : 0;
-  const int gather_alignment = flash::GetPagedKvGatherAlignment(head_size);
+  const int gather_alignment = kPagedKvWindowGatherAlignment;
   const int first_token = windowed ? max(0, window_length - query_length - (local_window_size - 1)) /
                                          gather_alignment * gather_alignment
                                    : 0;
@@ -1837,7 +1845,7 @@ __global__ void GatherInt8PagedKVCacheVectorized(
   const int kv_length = cumulative_seqlens_kv[batch_id + 1] - first_kv;
   const bool windowed = cumulative_seqlens_q != nullptr && local_window_size > 0;
   const int query_length = windowed ? cumulative_seqlens_q[batch_id + 1] - cumulative_seqlens_q[batch_id] : 0;
-  const int gather_alignment = flash::GetPagedKvGatherAlignment(effective_head_size);
+  const int gather_alignment = kPagedKvWindowGatherAlignment;
   const int first_token = windowed ? max(0, kv_length - query_length - (local_window_size - 1)) /
                                          gather_alignment * gather_alignment
                                    : 0;
@@ -1901,7 +1909,7 @@ Status LaunchGatherAndExpandPagedKVCache(const TCACHE* key_cache, const TCACHE* 
     return Status::OK();
   }
   const bool windowed = cumulative_seqlens_q != nullptr && local_window_size > 0;
-  const int gather_alignment = flash::GetPagedKvGatherAlignment(head_size);
+  const int gather_alignment = kPagedKvWindowGatherAlignment;
   const int64_t launch_tokens = windowed ? std::min<int64_t>(
                                                total_kv_tokens, static_cast<int64_t>(max_query_len) + local_window_size +
                                                                     gather_alignment - 1)
@@ -3927,7 +3935,10 @@ Status PrepareQueryAndCache(cudaStream_t stream, contrib::PagedAttentionParamete
     // Fused QK-Norm + rotary prologue. Also unpacks Q and K in case of packed_qkv.
     // One launch covers the Q heads and then the K heads. With prologue_q_out set (XQA PER_CHANNEL K), Q is written
     // there with the K scale folded in and the fold's normalizer is published, replacing two follow-up kernels.
-    auto q_buffer = data.prologue_q_out != nullptr ? data.prologue_q_out : data.workspace_buffer;
+    // The cuDNN prefill reads Q from its padded buffer, so the prologue writes it there directly.
+    auto q_buffer = data.prologue_q_out != nullptr    ? data.prologue_q_out
+                    : data.cudnn_prefill_q != nullptr ? data.cudnn_prefill_q
+                                                      : data.workspace_buffer;
     auto k_buffer = data.workspace_buffer + token_count * num_heads * head_size;
     const int packed_seq_stride = parameters.is_packed_qkv ? PackedQkvStride(parameters) : -1;
     const int rotary_dim = parameters.do_rotary ? parameters.rotary_dim : 0;
@@ -3977,7 +3988,7 @@ Status PrepareQueryAndCache(cudaStream_t stream, contrib::PagedAttentionParamete
     key = k_buffer;
   } else if (parameters.is_packed_qkv) {
     // Only unpack Q. K and V are unpacked by ReshapeAndCache.
-    auto q_buffer = data.workspace_buffer;
+    auto q_buffer = data.cudnn_prefill_q != nullptr ? data.cudnn_prefill_q : data.workspace_buffer;
     const int packed_seq_stride = PackedQkvStride(parameters);
     ORT_RETURN_IF_ERROR(LaunchUnpackCumulative<T>(
         query, q_buffer, token_count, q_hidden_size, packed_seq_stride, stream, max_threads_per_block));
@@ -4875,6 +4886,75 @@ Status PreparePagedAttentionQueryAndCache(
       device_prop.maxThreadsPerBlock, query, key, value, key_stride, value_stride);
 }
 
+// The actual {s_q, s_kv} of the single sequence of a cuDNN prefill (clamped to the graph's capacities), and zeros in
+// the staging rows [s_kv, round_up(s_kv, 256)) that cuDNN's 128-row key tiles read.
+template <typename T>
+__global__ void CudnnPrefillLengthsKernel(const int* __restrict__ cumulative_seqlens_q,
+                                          const int* __restrict__ cumulative_seqlens_kv, int* __restrict__ seq_lens,
+                                          T* __restrict__ key, T* __restrict__ value, const int kv_hidden_size,
+                                          const int q_capacity, const int kv_capacity, const int staging_rows) {
+  const int kv_length = min(max(cumulative_seqlens_kv[1] - cumulative_seqlens_kv[0], 0), min(kv_capacity, staging_rows));
+  if (blockIdx.x == 0 && threadIdx.x == 0) {
+    seq_lens[0] = min(max(cumulative_seqlens_q[1] - cumulative_seqlens_q[0], 0), q_capacity);
+    seq_lens[1] = kv_length;
+  }
+  const int tail_end = min((kv_length + 255) / 256 * 256, staging_rows);
+  const int64_t first = static_cast<int64_t>(kv_length) * kv_hidden_size;
+  const int64_t count = static_cast<int64_t>(tail_end - kv_length) * kv_hidden_size;
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += stride) {
+    key[first + i] = static_cast<T>(0.0f);
+    value[first + i] = static_cast<T>(0.0f);
+  }
+}
+
+// Causal prefill of one sequence on cuDNN SDPA (cudnn_sdpa::run_prefill): the quantized cache is dequantized into the
+// dense staging buffers as for FlashAttention, the prologue writes Q straight into the padded query buffer, and the
+// padded output is copied back.
+template <typename T, typename TCACHE>
+Status CudnnPrefillAttention(const cudaDeviceProp& device_prop, Stream* ort_stream,
+                             contrib::PagedAttentionParameters& parameters, PagedAttentionData<T, TCACHE>& data,
+                             float scale) {
+  if constexpr (!IsQuantizedCache<TCACHE>::value) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "PagedAttention: the cuDNN prefill expects a quantized KV cache.");
+  } else {
+    auto stream = static_cast<cudaStream_t>(ort_stream->GetHandle());
+    const int max_threads_per_block = device_prop.maxThreadsPerBlock;
+    T* query = nullptr;
+    ORT_RETURN_IF_ERROR((PrepareQueryAndCache<T, TCACHE>(stream, parameters, data, max_threads_per_block, &query)));
+    const size_t rows_bytes =
+        sizeof(T) * static_cast<size_t>(parameters.token_count) * parameters.num_heads * parameters.head_size;
+    if (query != data.cudnn_prefill_q) {
+      CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(data.cudnn_prefill_q, query, rows_bytes, cudaMemcpyDeviceToDevice, stream));
+    }
+    const bool k_per_channel = parameters.k_quant_type == KVQuantizationType::PER_CHANNEL;
+    const bool v_per_channel = parameters.v_quant_type == KVQuantizationType::PER_CHANNEL;
+    ORT_RETURN_IF_ERROR((LaunchGatherAndExpandPagedKVCache<T, TCACHE>(
+        data.key_cache, data.value_cache, data.gathered_key, data.gathered_value, data.k_scale, data.v_scale,
+        k_per_channel, v_per_channel, data.block_table, data.cumulative_seqlens_kv, parameters.batch_size,
+        /*num_heads*/ parameters.kv_num_heads, parameters.kv_num_heads, parameters.head_size, parameters.block_size,
+        parameters.max_num_blocks_per_seq, data.total_kv_tokens, stream, max_threads_per_block,
+        data.use_int8_paged_prefill ? data.cumulative_seqlens_q : nullptr, parameters.local_window_size,
+        data.max_query_len, data.use_int8_vectorized_gather, data.max_kv_len)));
+    CudnnPrefillLengthsKernel<T><<<32, 256, 0, stream>>>(
+        data.cumulative_seqlens_q, data.cumulative_seqlens_kv, data.cudnn_prefill_seq_lens, data.gathered_key,
+        data.gathered_value, parameters.kv_num_heads * parameters.head_size, data.cudnn_prefill_q_capacity,
+        data.cudnn_prefill_kv_capacity, data.cudnn_prefill_staging_rows);
+    CUDA_RETURN_IF_ERROR(cudaGetLastError());
+    onnxruntime::cudnn_sdpa::run_prefill(
+        data.cudnn_prefill_out, data.cudnn_prefill_q, data.gathered_key, data.gathered_value,
+        data.cudnn_prefill_seq_lens, parameters.num_heads, parameters.kv_num_heads, parameters.head_size,
+        data.cudnn_prefill_q_capacity, data.cudnn_prefill_kv_capacity, scale, std::max(parameters.local_window_size, 0),
+        std::is_same_v<T, BFloat16>, static_cast<cudnnHandle_t>(data.cudnn_handle), ort_stream, data.cudnn_allocator);
+    CUDA_RETURN_IF_ERROR(
+        cudaMemcpyAsync(data.output, data.cudnn_prefill_out, rows_bytes, cudaMemcpyDeviceToDevice, stream));
+    DUMP_TENSOR_INIT();
+    DUMP_TENSOR("cudnn prefill output", data.output, parameters.token_count, parameters.num_heads,
+                parameters.head_size);
+    return Status::OK();
+  }
+}
+
 template <typename T, typename TCACHE>
 Status QkvToContext(
     const cudaDeviceProp& device_prop,
@@ -4895,6 +4975,8 @@ Status QkvToContext(
     attention_status = PagedXqaDecodeAttention(device_prop, stream, parameters, data, scale);
   } else if (data.use_cudnn_paged) {
     attention_status = CudnnPagedAttention(device_prop, ort_stream, parameters, data);
+  } else if (data.use_cudnn_prefill) {
+    attention_status = CudnnPrefillAttention(device_prop, ort_stream, parameters, data, scale);
   } else if (data.use_paged_decode) {
     attention_status = PagedDecodeAttention(device_prop, stream, parameters, data, scale);
 #if USE_FLASH_ATTENTION

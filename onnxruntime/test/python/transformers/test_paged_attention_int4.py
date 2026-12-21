@@ -1098,6 +1098,43 @@ class TestPagedAttentionInt4(unittest.TestCase):
                             outputs[1][name].view(np.uint8), reference.view(np.uint8), err_msg=name
                         )
 
+    @unittest.skipUnless(
+        torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9,
+        "The cuDNN prefill runs on SM 9.x",
+    )
+    def test_bf16_cudnn_prefill(self):
+        # One sequence's causal prefill of at least 1024 tokens over an INT8 cache runs on cuDNN SDPA over the
+        # dequantized staging buffers, bottom-right aligned to the cached context, with or without a sliding window, and
+        # with key counts that are not multiples of its 128-row key tiles. ORT_PAGED_CUDNN_PREFILL=0 keeps
+        # FlashAttention; both match the FP32 reference.
+        for window in (-1, 2048):
+            for lengths, past in (((1100,), (1501,)), ((1024,), (0,)), ((1200,), (130,))):
+                with self.subTest(window=window, lengths=lengths, past=past):
+                    model, feeds, expected = make_case(
+                        width=128,
+                        heads=32,
+                        kv_heads=2,
+                        lengths=lengths,
+                        past=past,
+                        block_size=256,
+                        window=window,
+                        activation_dtype=ml_dtypes.bfloat16,
+                        cache_dtype=np.int8,
+                    )
+                    for enabled, kernel in (
+                        ("1", "CUDNN_FLASH_ATTENTION"),
+                        ("0", ("FLASH_ATTENTION", "FLASH_ATTENTION_PAGED_INT8")),
+                    ):
+                        with patch.dict(os.environ, {"ORT_PAGED_CUDNN_PREFILL": enabled}):
+                            actual = run_with_kernel(model, feeds, kernel)[0]
+                        np.testing.assert_allclose(
+                            actual["output"].astype(np.float32),
+                            expected["output"].astype(np.float32),
+                            atol=6e-3,
+                            rtol=5e-3,
+                            err_msg=f"ORT_PAGED_CUDNN_PREFILL={enabled}",
+                        )
+
     @unittest.skipUnless(has_sm80_cuda(), "The GQA decode kernel requires an SM80 or newer GPU")
     def test_bf16_int4_group16_without_gqa_kernel_falls_back(self):
         # Attention sinks (or ORT_PAGED_GQA_DECODE=0) keep INT4 group 16 off the GQA kernel; with no XQA kernel for

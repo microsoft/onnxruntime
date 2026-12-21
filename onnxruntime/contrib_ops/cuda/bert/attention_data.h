@@ -370,6 +370,18 @@ struct PagedAttentionData {
   float cudnn_scale = 0.0f;
   bool cudnn_debug_info = false;
   int* cudnn_seqlens_kv = nullptr;
+
+  // Causal prefill of one sequence on cuDNN SDPA over the dense staging buffers (see cudnn_sdpa::run_prefill). Q is
+  // written to cudnn_prefill_q and attention to cudnn_prefill_out, both [cudnn_prefill_q_capacity, num_heads,
+  // head_size]; the graph is padded to (cudnn_prefill_q_capacity, cudnn_prefill_kv_capacity) and
+  // cudnn_prefill_seq_lens (device int32 pair) carries the actual {s_q, s_kv}. Uses cudnn_handle / cudnn_allocator.
+  bool use_cudnn_prefill = false;
+  T* cudnn_prefill_q = nullptr;
+  T* cudnn_prefill_out = nullptr;
+  int* cudnn_prefill_seq_lens = nullptr;
+  int cudnn_prefill_q_capacity = 0;
+  int cudnn_prefill_kv_capacity = 0;
+  int cudnn_prefill_staging_rows = 0;  // rows of gathered_key / gathered_value
 };
 
 }  // namespace cuda

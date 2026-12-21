@@ -1180,9 +1180,9 @@ at most 65,535 sequences. It is selected automatically when eligible. Dispatch t
 it as `SdpaKernel=FLASH_ATTENTION_PAGED_INT8`.
 
 The first gathered position is the earliest key visible to any query in the sequence, rounded
-down to a conservative FlashAttention key-tile boundary: 64 tokens for H128 and 128 otherwise.
-A compile-time assertion ties this alignment to each regular FlashAttention kernel's `kBlockN`,
-so skipped scratch rows cannot be read as masked but uninitialized V values. The gather still writes to the original dense
+down to a multiple of 256 tokens, which covers every regular FlashAttention kernel's `kBlockN` (a
+compile-time assertion ties the two) and the 128-row key tiles of the cuDNN prefill (§8.13), so
+skipped scratch rows cannot be read as masked but uninitialized V values. The gather still writes to the original dense
 offsets and retains the original sequence lengths. FlashAttention indexing, masking, reduction
 order, cache writes, and the local-window attribute are unchanged. This is a gather-work
 optimization, not a fused quantized page loader: dense staging allocation is unchanged, and
@@ -1305,6 +1305,38 @@ MMA, and repair also has workspace-clear and fixed-grid launch costs even when n
 SM80/SM86/SM89/SM90/SM120/SM121 require separate device-level qualification; results on one do not
 establish the bound on another. The opt-in compact grouped-workspace policy does not widen legacy
 offload dispatch: default callers retain the previous FC2 float-workspace eligibility boundary.
+
+### 8.13 cuDNN SDPA prefill
+
+On SM 9.x, a causal prefill step of one sequence with at least 1024 query tokens over a quantized
+cache runs cuDNN SDPA over the dense staging buffers of §8.9 instead of FlashAttention (FP16/BF16,
+no softcap, attention sink or `tree_parent_ids`; cuDNN 9.6 or later, not 9.10.x). On H200 it is
+2.0-2.6x faster than FlashAttention in isolation, and it cut the attention of a 32K-token Muse
+Glimmer prefill (8K-token chunks, 13 global and 39 sliding-window layers) from 604 to 343 ms.
+Dispatch telemetry reports `SdpaKernel=CUDNN_FLASH_ATTENTION`. `ORT_PAGED_CUDNN_PREFILL=0`,
+`ORT_ENABLE_CUDNN_FLASH_ATTENTION=0` or an explicit `sdpa_kernel` selection keeps FlashAttention.
+
+Building a cuDNN graph takes about 30 ms per shape (about 0.4 s for the first of each kernel
+variant), so the graph is padded: the query count rounds up to a power of two and the key count
+to a power of two of at least 64K, and a device pair `{s_q, s_kv}` carries the actual lengths as
+padding masks. The causal mask aligns to the bottom-right of the actual lengths, and
+`local_window_size` maps to the band's left bound (each query keeps its last `local_window_size`
+keys, FlashAttention's `window_size_left = local_window_size - 1`). A thread-local cache keeps one
+graph per (query capacity, key capacity, window); a shape cuDNN cannot plan is remembered and runs
+FlashAttention, and a step captured into a CUDA graph takes the route only with a cached graph.
+
+Padding sets a memory contract. The prologue writes Q straight into a padded
+`[q_capacity, num_heads, head_size]` buffer, attention goes to a padded output buffer that is
+copied back, and the staging rows from `s_kv` up to the next multiple of 256 are zeroed: cuDNN
+reads whole 128-row key tiles, and a NaN in a masked row would still reach the output through a
+zero probability. The window-aware gather starts at a multiple of 256 keys for the same reason.
+Padding the queries costs the full-attention layers up to the padded fraction (a 1025-token chunk
+costs about as much as a 2048-token one) and the padding mask itself about 15%; the
+sliding-window layers are unaffected.
+
+`test_paged_attention_int4.py::test_bf16_cudnn_prefill` checks the dispatch and compares both
+backends with the FP32 reference for full and windowed attention, a first chunk without cached
+context, and key counts that are not multiples of the key tile.
 
 ## 9. Feature: Sliding Window Attention
 
@@ -1722,6 +1754,7 @@ Target dispatch order once all phases land, first eligible wins:
 | 0 | **MLA backend** (new, §12.7) | `kv_cache_layout == "LATENT"` — FlashMLA / FlashInfer MLA / TRT-LLM MLA where available, unfused MLA reference otherwise |
 | 1 | **Paged decode kernel** (new, Phase 4) | Decode-shaped batch per the static shape test in §4.7 (`token_count <= batch_size`); non-quantized or `PER_TENSOR`/`PER_CHANNEL` INT8/FP8; sliding window and `head_sink` supported |
 | 1.5 | **cuDNN paged SDPA** (new) | Decode-shaped (`max_query_len_bound == 1` **and** `token_count == batch_size`); FP16/BF16; non-quantized cache; `is_causal`; no softcap / sliding window / smooth softmax (QK-Norm rides the shared prologue — §7); `sm >= 90` and cuDNN `>= 9.5`; `is_supported_paged` shape gate accepts `(num_heads, kv_num_heads, head_size, block_size)`. Selected ahead of FlashAttention/MEA when eligible and XQA is not the winner. Reports `SdpaKernel=CUDNN_FLASH_ATTENTION`. Kill switch: `ORT_ENABLE_CUDNN_FLASH_ATTENTION=0` and the `sdpa_kernel` bit both disable it (they share the state with the CUDA EP's other cuDNN attention paths). Also gated by a per-Run buildability probe: `try_build_paged_graph` is called before each `Compute` with the same `PagedGraphParams` key `run_paged` uses, backed by a `thread_local` graph cache keyed on `(batch_size, num_heads, kv_num_heads, head_size, num_blocks, block_size, max_num_blocks_per_seq, scale, dtype, cudnnHandle_t)`. Steady state is one hash lookup; the first Run per unique shape on each thread pays the cuDNN planner build cost. A planner rejection (or a CUDA graph capture cache miss) suppresses cuDNN paged for that Run only — the cascade falls back to FlashAttention / MEA — and the same key is re-probed on the next Run without being memoized as a negative result. During CUDA graph capture the probe short-circuits to `false` before touching cuDNN, so run at least one warm-up `Compute` before capture to seed the cache. **Short-context regression**: the planner requires `max_seq_len_kv == max_num_blocks_per_seq * block_size`, so `run_paged` aligns the metadata bound up to a page multiple when the caller over-allocates the page table (e.g. `past+1` reported but reserving an extra page). |
+| 1.75 | **cuDNN SDPA prefill** (new, §8.13) | One sequence's causal prefill of at least 1024 query tokens over a quantized cache (dequant-gather staging); FP16/BF16; SM 9.x and cuDNN `>= 9.6`; no softcap / smooth softmax / `tree_parent_ids`. Selected over FlashAttention when eligible; reports `SdpaKernel=CUDNN_FLASH_ATTENTION`. `ORT_PAGED_CUDNN_PREFILL=0` keeps FlashAttention. |
 | 2 | **FlashAttention varlen** | FP16/BF16, SM80+, non-quantized cache (or quantized via dequant-gather); supports sliding window, softcap, packed QKV, `head_sink` via LSE epilogue |
 | 3 | **Memory-Efficient Attention (CUTLASS fMHA)** | Fallback for supported combinations and pre-SM80 |
 | 4 | **Unfused** | Last resort — arbitrary `head_size`, `attention_bias`, `output_qk` |
