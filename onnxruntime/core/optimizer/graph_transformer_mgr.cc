@@ -16,8 +16,8 @@ namespace onnxruntime {
 
 namespace {
 struct GraphOpEpSummary {
-  InlinedHashSet<std::string_view> present_eps;
-  InlinedHashSet<std::string_view> present_op_types;
+  InlinedHashSet<std::string> present_eps;
+  InlinedHashSet<std::string> present_op_types;
 
   void Clear() {
     present_eps.clear();
@@ -39,13 +39,13 @@ void CollectGraphOpEpSummary(const Graph& graph, GraphOpEpSummary& summary) {
   }
 }
 
-bool HasCompatibleEp(const InlinedHashSet<std::string_view>& present_eps,
+bool HasCompatibleEp(const InlinedHashSet<std::string>& present_eps,
                      const InlinedHashSet<std::string_view>& compatible_eps) {
-  if (compatible_eps.empty() || present_eps.contains("")) {
+  if (compatible_eps.empty() || present_eps.contains(std::string{})) {
     return true;
   }
   return std::any_of(compatible_eps.begin(), compatible_eps.end(),
-                     [&present_eps](std::string_view ep) { return present_eps.contains(ep); });
+                     [&present_eps](std::string_view ep) { return present_eps.contains(std::string(ep)); });
 }
 
 bool ShouldSkipTransformer(const GraphTransformer& transformer, const GraphOpEpSummary& summary) {
@@ -57,7 +57,7 @@ bool ShouldSkipTransformer(const GraphTransformer& transformer, const GraphOpEpS
     return false;
   }
   return std::none_of(required_ops.begin(), required_ops.end(),
-                      [&summary](std::string_view op) { return summary.present_op_types.contains(op); });
+                      [&summary](std::string_view op) { return summary.present_op_types.contains(std::string(op)); });
 }
 }  // namespace
 
