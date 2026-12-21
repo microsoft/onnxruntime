@@ -213,9 +213,11 @@ TEST(WebGpuDispatchNormalizationTest, Conv2dSpatialTiledEligibilityCoversFallbac
   EXPECT_FALSE(CanApplyConv2dSpatialTiled(true, 1, fp32, 3, 3,
                                           stride1, dil1, 4, max, 7, 9));
   EXPECT_FALSE(CanApplyConv2dSpatialTiled(true, 1, fp32, 3, 3,
-                                          stride2, dil1, 4, 32, 63, 64));
+                                          stride2, dil1, 4, 32, 31, 32));
   EXPECT_FALSE(CanApplyConv2dSpatialTiled(true, 1, fp32, 3, 3,
-                                          stride2, dil1, 4, 32, 64, 63));
+                                          stride2, dil1, 4, 32, 32, 31));
+  EXPECT_TRUE(CanApplyConv2dSpatialTiled(true, 1, fp32, 3, 3,
+                                         stride2, dil1, 4, 32, 32, 32));
   EXPECT_TRUE(CanApplyConv2dSpatialTiled(true, 1, fp32, 3, 3,
                                          stride2, dil1, 4, 32, 64, 64));
 }

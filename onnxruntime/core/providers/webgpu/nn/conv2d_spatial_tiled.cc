@@ -92,8 +92,8 @@ bool CanApplyConv2dSpatialTiled(bool is_channels_last, int64_t group, MLDataType
     return false;
   }
   // Tuning threshold from regression runs: stride-2 spatial tiles only pay off once both output
-  // dimensions reach 64; smaller outputs previously favored Conv2dMM.
-  if (strides[0] == 2 && (output_height < 64 || output_width < 64)) {
+  // dimensions reach 32; smaller outputs previously favored Conv2dMM.
+  if (strides[0] == 2 && (output_height < 32 || output_width < 32)) {
     return false;
   }
   Conv2dSpatialTiledConfig config;

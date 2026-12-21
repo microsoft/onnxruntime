@@ -30,7 +30,7 @@ struct Conv2dSpatialTiledConfig {
 };
 
 // Spatial-tiled 3x3 NHWC support: FP32/FP16, group=1, dilation=1, stride 1 or 2
-// (stride 2 only when both output spatial dimensions are >= 64), input channels a positive
+// (stride 2 only when both output spatial dimensions are >= 32), input channels a positive
 // multiple of 4 and any positive output channel count. Output channels multiple of 32 use
 // vec4 output tiles; other counts use scalar output tiles with tail guards.
 bool GetConv2dSpatialTiledConfig(uint32_t output_channels, uint32_t stride,
