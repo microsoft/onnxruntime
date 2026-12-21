@@ -826,13 +826,15 @@ TEST_F(WebGpuDispatchExecutionTest, CanaryDetectsExcessWorkgroups) {
 class InvalidSwizzleMatMulProgram final : public Program<InvalidSwizzleMatMulProgram> {
  public:
   InvalidSwizzleMatMulProgram(bool transpose_a, uint32_t workgroup_x, uint32_t workgroup_y,
-                              uint32_t tile_inner, InlinedVector<int64_t> elements_per_thread)
+                              uint32_t tile_inner, InlinedVector<int64_t> elements_per_thread,
+                              bool swizzle_a = true)
       : Program{"InvalidSwizzleMatMul"},
         transpose_a_(transpose_a),
         workgroup_x_(workgroup_x),
         workgroup_y_(workgroup_y),
         tile_inner_(tile_inner),
-        elements_per_thread_(std::move(elements_per_thread)) {}
+        elements_per_thread_(std::move(elements_per_thread)),
+        swizzle_a_(swizzle_a) {}
 
   Status GenerateShaderCode(ShaderHelper& shader) const override {
     shader.AddInput("a", ShaderUsage::UseUniform | ShaderUsage::UseIndicesTypeAlias |
@@ -843,7 +845,7 @@ class InvalidSwizzleMatMulProgram final : public Program<InvalidSwizzleMatMulPro
                                    ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
     return MakeMatMulPackedVec4Source(
         shader, elements_per_thread_, workgroup_x_, workgroup_y_, "f32", nullptr,
-        transpose_a_, false, 1.0f, true, 4, tile_inner_, false, 0, true, {}, 0, true);
+        transpose_a_, false, 1.0f, true, 4, tile_inner_, false, 0, true, {}, 0, swizzle_a_);
   }
 
   WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES(
@@ -861,6 +863,7 @@ class InvalidSwizzleMatMulProgram final : public Program<InvalidSwizzleMatMulPro
   uint32_t workgroup_y_;
   uint32_t tile_inner_;
   InlinedVector<int64_t> elements_per_thread_;
+  bool swizzle_a_;
 };
 
 TEST_F(WebGpuDispatchExecutionTest, MatMulPackedRejectsInvalidSwizzleConfigurations) {
@@ -906,6 +909,57 @@ TEST_F(WebGpuDispatchExecutionTest, MatMulPackedRejectsInvalidSwizzleConfigurati
     const auto status = RunProgramForStatus(Ep(), program);
     EXPECT_FALSE(status.IsOK());
     EXPECT_NE(status.ErrorMessage().find("swizzle_a requires"), std::string::npos) << status.ErrorMessage();
+  }
+}
+
+TEST_F(WebGpuDispatchExecutionTest, MatMulPackedRejectsInvalidConfigurations) {
+  constexpr uint32_t M = 4;
+  constexpr uint32_t N = 64;
+  constexpr uint32_t K = 64;
+  std::vector<float> a_data(M * K, 0.0f);
+  std::vector<float> b_data(K * N, 0.0f);
+  std::vector<float> output_data(M * N, 0.0f);
+  auto a_buffer = CreateStorageBuffer(Ep(), a_data);
+  auto b_buffer = CreateStorageBuffer(Ep(), b_data);
+  auto output_buffer = CreateStorageBuffer(Ep(), output_data);
+  const OrtMemoryInfo memory_info(WEBGPU_BUFFER, OrtDeviceAllocator, webgpu::WebGpuDevice(0), OrtMemTypeDefault);
+  Tensor a(DataTypeImpl::GetType<float>(), TensorShape{M, K}, a_buffer.Get(), memory_info);
+  Tensor b(DataTypeImpl::GetType<float>(), TensorShape{K, N}, b_buffer.Get(), memory_info);
+  Tensor output(DataTypeImpl::GetType<float>(), TensorShape{M, N}, output_buffer.Get(), memory_info);
+  const TensorShape outer_dims{};
+  const TensorShape a_program_shape = CreateMatMulIntermediateShape(outer_dims, M, K, 4);
+  const TensorShape b_program_shape = CreateMatMulIntermediateShape(outer_dims, K, N, 4);
+  const TensorShape output_program_shape{1, M, N / 4};
+
+  // With swizzle_a=false these configurations fail the base packed-config validation
+  // (tile_inner divisibility / elements_per_thread_x), independent of the swizzle guard.
+  struct Case {
+    uint32_t workgroup_x;
+    uint32_t workgroup_y;
+    uint32_t tile_inner;
+    InlinedVector<int64_t> elements_per_thread;
+  };
+  const std::vector<Case> cases = {
+      {8, 8, 33, {4, 2, 1}},
+      {8, 8, 32, {8, 2, 1}},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(::testing::Message() << "workgroup=" << c.workgroup_x << "x" << c.workgroup_y
+                                      << " tile_inner=" << c.tile_inner);
+    InvalidSwizzleMatMulProgram program{false, c.workgroup_x, c.workgroup_y,
+                                        c.tile_inner, c.elements_per_thread, /*swizzle_a=*/false};
+    program.AddInputs({{&a, ProgramTensorMetadataDependency::TypeAndRank, a_program_shape, 4},
+                       {&b, ProgramTensorMetadataDependency::TypeAndRank, b_program_shape, 4}})
+        .AddOutput({&output, ProgramTensorMetadataDependency::TypeAndRank, output_program_shape, 4})
+        .AddUniformVariables({{M}, {N}, {K}, {uint32_t{1}}, {uint32_t{1}}, {uint32_t{1}}, {uint32_t{1}}})
+        .SetWorkgroupSize(c.workgroup_x, c.workgroup_y, 1)
+        .SetDispatchGroupSize(1, 1, 1);
+    const auto status = RunProgramForStatus(Ep(), program);
+    ASSERT_FALSE(status.IsOK());
+    EXPECT_EQ(status.Code(), common::INVALID_ARGUMENT) << status.ErrorMessage();
+    EXPECT_NE(status.ErrorMessage().find("Invalid matrix multiplication configuration"), std::string::npos)
+        << status.ErrorMessage();
+    EXPECT_EQ(status.ErrorMessage().find("swizzle_a requires"), std::string::npos) << status.ErrorMessage();
   }
 }
 
