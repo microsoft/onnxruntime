@@ -71,6 +71,14 @@ const NodeUnit* ClipReluChecker(const NodeUnit& node_unit,
       break;
     }
 
+    // our MaxPool kernel ignores the fused min/max for int8/uint8, so fusing would silently drop the activation.
+    int32_t input_type = 0;
+    if (!GetType(*node.InputDefs()[0], input_type) ||
+        (input_type != ONNX_NAMESPACE::TensorProto_DataType_FLOAT &&
+         input_type != ONNX_NAMESPACE::TensorProto_DataType_FLOAT16)) {
+      break;
+    }
+
     // if Clip check the min/max are constant.
     if (node.OpType() == "Clip") {
       const auto& input_args = node.InputDefs();

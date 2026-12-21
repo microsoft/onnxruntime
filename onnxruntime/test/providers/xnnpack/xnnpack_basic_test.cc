@@ -329,6 +329,66 @@ TEST(XnnpackEP, TestPoolReluFusionRejectedWithSideConsumer) {
   RunModelTest(build_test_case, "xnnpack_pool_relu_fanout", params);
 }
 
+// Runs a 2x2 MaxPool followed by Clip (when `clip_bounds` is {min, max}) or Relu (when it is empty) and checks whether
+// the activation was fused into the XNNPACK MaxPool.
+template <typename T>
+static void RunMaxPoolActivationTest(const std::vector<T>& input, const std::vector<T>& clip_bounds,
+                                     bool expect_fused) {
+  const std::string activation = clip_bounds.empty() ? "Relu" : "Clip";
+
+  auto build_test_case = [&](ModelTestBuilder& builder) {
+    auto* input_arg = builder.MakeInput<T>({1, 1, 2, 4}, input);
+    auto* pool_output = builder.MakeIntermediate();
+    auto* output_arg = builder.MakeOutput();
+
+    Node& pool_node = builder.AddNode("MaxPool", {input_arg}, {pool_output});
+    pool_node.AddAttribute("kernel_shape", std::vector<int64_t>{2, 2});
+
+    std::vector<NodeArg*> activation_inputs{pool_output};
+    for (T bound : clip_bounds) {
+      activation_inputs.push_back(builder.MakeScalarInitializer<T>(bound));
+    }
+    builder.AddNode(activation, activation_inputs, {output_arg});
+  };
+
+  std::function<void(const Graph&)> verify = [&](const Graph& graph) {
+    int num_pools = 0;
+    int num_activations = 0;
+    for (const auto& node : graph.Nodes()) {
+      if (node.OpType() == "MaxPool") {
+        ++num_pools;
+        EXPECT_EQ(node.GetExecutionProviderType(), kXnnpackExecutionProvider);
+        EXPECT_EQ(node.GetAttributes().count("activation"), expect_fused ? 1u : 0u);
+      } else if (node.OpType() == activation) {
+        ++num_activations;
+        EXPECT_EQ(node.GetExecutionProviderType(), kCpuExecutionProvider);
+      }
+    }
+    EXPECT_EQ(num_pools, 1);
+    EXPECT_EQ(num_activations, expect_fused ? 0 : 1);
+  };
+
+  EPVerificationParams params;
+  params.graph_verifier = &verify;
+  RunModelTest(build_test_case, "xnnpack_maxpool_activation", params);
+}
+
+TEST(XnnpackEP, TestMaxPoolActivationFusion_float) {
+  const std::vector<float> input{-100.f, -90.f, 10.f, 20.f, -80.f, -70.f, 30.f, 120.f};
+  RunMaxPoolActivationTest<float>(input, {-50.f, 50.f}, /*expect_fused*/ true);
+  RunMaxPoolActivationTest<float>(input, {}, /*expect_fused*/ true);
+}
+
+TEST(XnnpackEP, TestMaxPoolActivationFusionRejected_u8) {
+  RunMaxPoolActivationTest<uint8_t>({10, 20, 30, 200, 11, 21, 31, 250}, {25, 100}, /*expect_fused*/ false);
+}
+
+TEST(XnnpackEP, TestMaxPoolActivationFusionRejected_s8) {
+  const std::vector<int8_t> input{-100, -90, 10, 20, -80, -70, 30, 120};
+  RunMaxPoolActivationTest<int8_t>(input, {-50, 50}, /*expect_fused*/ false);
+  RunMaxPoolActivationTest<int8_t>(input, {}, /*expect_fused*/ false);
+}
+
 static void RunModelTestWithPath(const ORTCHAR_T* ort_model_path, const char* graph_name,
                                  std::function<void(const Graph&)> graph_verifier = nullptr,
                                  float abs_err_tolerance = .2f) {
