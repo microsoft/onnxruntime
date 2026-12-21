@@ -50,7 +50,7 @@ TEST(WebGpuDispatchNormalizationTest, Conv2dMMHandlesZeroInputChannels) {
   const Activation activation;
   EXPECT_NO_THROW(CreateConv2dMMProgram(
       activation, {&x, &w}, {1, 1, 1, 1}, {1, 1}, {1, 1}, &output,
-      25, 4, 0, true, {x.Shape(), w.Shape(), output.Shape()}, /*allow_nvidia_tuning=*/false));
+      25, 4, 0, true, {x.Shape(), w.Shape(), output.Shape()}, /*allow_wide_tile=*/false));
 }
 
 TEST(WebGpuDispatchNormalizationTest, Conv2dMMRejectsSpatialSizeOverflow) {
@@ -69,24 +69,6 @@ TEST(WebGpuDispatchNormalizationTest, Conv2dMMRejectsSpatialSizeOverflow) {
                      1, 1, 1, channels_last, {x.Shape(), w.Shape(), output_shape}, false),
                  OnnxRuntimeException);
   }
-}
-
-TEST(WebGpuDispatchNormalizationTest, Conv2dMMNvidiaTuningPolicy) {
-  EXPECT_TRUE(IsConv2dMMNvidiaTunedTarget("nvidia", "turing"));
-  EXPECT_TRUE(IsConv2dMMNvidiaTunedTarget("nvidia", "ampere"));
-  EXPECT_TRUE(IsConv2dMMNvidiaTunedTarget("nvidia", "blackwell"));
-  EXPECT_FALSE(IsConv2dMMNvidiaTunedTarget("nvidia", "lovelace"));
-  EXPECT_FALSE(IsConv2dMMNvidiaTunedTarget("nvidia", "pascal"));
-  EXPECT_FALSE(IsConv2dMMNvidiaTunedTarget("nvidia", ""));
-  EXPECT_FALSE(IsConv2dMMNvidiaTunedTarget("intel", "gen-12lp"));
-  EXPECT_FALSE(IsConv2dMMNvidiaTunedTarget("amd", "rdna-2"));
-  EXPECT_TRUE(IsConv2dMMWideWorkgroupYTarget("nvidia", "turing"));
-  EXPECT_TRUE(IsConv2dMMWideWorkgroupYTarget("nvidia", "ampere"));
-  EXPECT_TRUE(IsConv2dMMWideWorkgroupYTarget("nvidia", "blackwell"));
-  EXPECT_TRUE(IsConv2dMMWideWorkgroupYTarget("intel", "gen-12lp"));
-  EXPECT_FALSE(IsConv2dMMWideWorkgroupYTarget("intel", "xe-lpg"));
-  EXPECT_FALSE(IsConv2dMMWideWorkgroupYTarget("intel", "gen-11"));
-  EXPECT_FALSE(IsConv2dMMWideWorkgroupYTarget("amd", "rdna-2"));
 }
 
 TEST(WebGpuDispatchNormalizationTest, Conv2dMMSpecializationCacheStopsAtBudget) {
@@ -112,7 +94,8 @@ TEST(WebGpuDispatchNormalizationTest, Conv2dMMSpecializationCacheHintVariesOnlyW
   const TensorShape weight_shape{3, 3, 16, 64};
   std::vector<float> weight_data(3 * 3 * 16 * 64, 0.0f);
   Tensor weight(DataTypeImpl::GetType<float>(), weight_shape, weight_data.data(), memory_info);
-  auto cache_hint = [&](int64_t width, bool specialize, uint32_t stride = 1, uint32_t dilation = 1) {
+  auto cache_hint = [&](int64_t width, bool specialize, uint32_t stride = 1, uint32_t dilation = 1,
+                        bool allow_wide_tile = false, bool allow_wide_workgroup_y = false) {
     const TensorShape input_shape{1, 8, width, 16};
     const TensorShape output_shape{1, 8, width, 64};
     std::vector<float> input_data(static_cast<size_t>(1 * 8 * width * 16), 0.0f);
@@ -122,11 +105,15 @@ TEST(WebGpuDispatchNormalizationTest, Conv2dMMSpecializationCacheHintVariesOnlyW
     const Conv2dMMProgram program = CreateConv2dMMProgram(
         activation, {&input, &weight}, {1, 1, 1, 1}, {stride, 1}, {dilation, 1}, &output,
         static_cast<uint32_t>(8 * width), 64, 144, true,
-        {input_shape, weight_shape, output_shape}, false, false, specialize);
+        {input_shape, weight_shape, output_shape}, allow_wide_tile, allow_wide_workgroup_y, specialize);
     return std::string(program.CacheHint());
   };
   EXPECT_EQ(cache_hint(8, false), cache_hint(16, false));
   EXPECT_EQ(cache_hint(8, false), cache_hint(8, false, 2, 2));
+  EXPECT_NE(cache_hint(8, false), cache_hint(8, false, 1, 1, /*allow_wide_tile=*/true));
+  EXPECT_NE(cache_hint(8, false),
+            cache_hint(8, false, 1, 1, /*allow_wide_tile=*/false, /*allow_wide_workgroup_y=*/true));
+  EXPECT_EQ(cache_hint(8, false, 1, 1, true, true), cache_hint(8, false, 1, 1, true, true));
   EXPECT_NE(cache_hint(8, true), cache_hint(16, true));
   EXPECT_NE(cache_hint(8, true), cache_hint(8, true, 2, 2));
   EXPECT_EQ(cache_hint(8, true), cache_hint(8, true));
@@ -927,7 +914,7 @@ TEST_F(WebGpuDispatchExecutionTest, MatMulPackedRejectsInvalidSwizzleConfigurati
   }
 }
 
-TEST_F(WebGpuDispatchExecutionTest, Conv2dMMNvidiaWideTileSwizzleMatchesReference) {
+TEST_F(WebGpuDispatchExecutionTest, Conv2dMMWideTileSwizzleMatchesReference) {
   const auto& context = WebGpuContextFactory::GetContext(Ep().GetDeviceId());
   const auto& limits = context.DeviceLimits();
   if (limits.maxComputeWorkgroupStorageSize < 32768 || limits.maxComputeWorkgroupSizeX < 16 ||
@@ -955,7 +942,7 @@ TEST_F(WebGpuDispatchExecutionTest, Conv2dMMNvidiaWideTileSwizzleMatchesReferenc
   auto program = CreateConv2dMMProgram(
       activation, {&x, &w}, {1, 1, 1, 1}, {1, 1}, {1, 1}, &output,
       H * W, Cout, 3 * 3 * Cin, true, {x.Shape(), w.Shape(), output.Shape()},
-      /*allow_nvidia_tuning=*/true, /*allow_wide_workgroup_y=*/true, /*specialize=*/false);
+      /*allow_wide_tile=*/true, /*allow_wide_workgroup_y=*/true, /*specialize=*/false);
   ASSERT_NO_FATAL_FAILURE(RunAndReadProgram(Ep(), program, output_buffer.Get(), output_data));
 
   for (uint32_t h = 0; h < H; ++h) {

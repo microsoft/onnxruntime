@@ -339,18 +339,17 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
   TensorShape transposed_kernel_shape = conv_kernel->Shape();
   modified_input_output_shapes[1] = transposed_kernel_shape;
 
-  const auto& adapter_info = context.AdapterInfo();
   auto dim_a_outer = static_cast<uint32_t>(is_channels_last ? output_height * output_width : output_channels);
   auto dim_b_outer = static_cast<uint32_t>(is_channels_last ? output_channels : output_height * output_width);
   auto dim_inner = static_cast<uint32_t>(kernel_height * kernel_width * input_channels);
   const auto& limits = context.DeviceLimits();
   // The wide tile uses at most 2048 vec4s of workgroup storage.
   const uint32_t wide_tile_storage = input->DataType() == DataTypeImpl::GetType<MLFloat16>() ? 16384u : 32768u;
-  const bool allow_nvidia_tuning = IsConv2dMMNvidiaTunedTarget(adapter_info.vendor, adapter_info.architecture) &&
-                                   limits.maxComputeWorkgroupSizeX >= 16 && limits.maxComputeWorkgroupSizeY >= 16 &&
-                                   limits.maxComputeWorkgroupSizeZ >= 1 &&
-                                   limits.maxComputeInvocationsPerWorkgroup >= 256 &&
-                                   limits.maxComputeWorkgroupStorageSize >= wide_tile_storage;
+  const bool allow_wide_tile =
+      limits.maxComputeWorkgroupSizeX >= 16 && limits.maxComputeWorkgroupSizeY >= 16 &&
+      limits.maxComputeWorkgroupSizeZ >= 1 &&
+      limits.maxComputeInvocationsPerWorkgroup >= 256 &&
+      limits.maxComputeWorkgroupStorageSize >= wide_tile_storage;
   // Specialize up to a fixed number of distinct channels-last shapes per kernel; this bounds
   // the program cache contribution from dynamic input sizes while keeping repeated shapes fast.
   // NCHW does not bake shapes into the shader, so it must not consume the budget.
@@ -375,12 +374,10 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
       dilations.size() > 1 ? dilations[1] : 1,
   }};
   const bool allow_wide_workgroup_y =
-      allow_nvidia_tuning ||
-      (IsConv2dMMWideWorkgroupYTarget(adapter_info.vendor, adapter_info.architecture) &&
-       limits.maxComputeWorkgroupSizeY >= 16 && limits.maxComputeInvocationsPerWorkgroup >= 128 &&
-       limits.maxComputeWorkgroupStorageSize >= 16384u);
+      limits.maxComputeWorkgroupSizeY >= 16 && limits.maxComputeInvocationsPerWorkgroup >= 128 &&
+      limits.maxComputeWorkgroupStorageSize >= 16384u;
   const bool specialize = is_channels_last && conv2d_mm_shape_cache_.ShouldSpecialize(shape_key);
-  Conv2dMMProgram conv2d_mm_program = CreateConv2dMMProgram(activation_, inputs, pads, strides, dilations, output, dim_a_outer, dim_b_outer, dim_inner, is_channels_last, modified_input_output_shapes, allow_nvidia_tuning, allow_wide_workgroup_y, specialize);
+  Conv2dMMProgram conv2d_mm_program = CreateConv2dMMProgram(activation_, inputs, pads, strides, dilations, output, dim_a_outer, dim_b_outer, dim_inner, is_channels_last, modified_input_output_shapes, allow_wide_tile, allow_wide_workgroup_y, specialize);
   return context.RunProgram(conv2d_mm_program);
 }
 

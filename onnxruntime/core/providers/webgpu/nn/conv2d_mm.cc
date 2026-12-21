@@ -307,7 +307,7 @@ Status Conv2dMMProgram::GenerateShaderCode(ShaderHelper& shader) const {
       << Conv2dCommonSnippet(x, w, activation_, "x_element_t", element_size_[0], element_size_[1], element_size_[2]);
   std::string data_type = "x_element_t";
 
-  return is_vec4_ ? MakeMatMulPackedVec4Source(shader, elements_per_thread_, WorkgroupSizeX(), WorkgroupSizeY(), data_type, /* batch_dims = */ nullptr, /* transpose_a = */ !is_channels_last_, /* transpose_b = */ false, 1.0f, true, 4, tile_inner_, false, 0, true, main_init, static_cast<int32_t>(static_params_.dim_inner), is_channels_last_ && nvidia_tuning_ && element_size_[0] == 4)
+  return is_vec4_ ? MakeMatMulPackedVec4Source(shader, elements_per_thread_, WorkgroupSizeX(), WorkgroupSizeY(), data_type, /* batch_dims = */ nullptr, /* transpose_a = */ !is_channels_last_, /* transpose_b = */ false, 1.0f, true, 4, tile_inner_, false, 0, true, main_init, static_cast<int32_t>(static_params_.dim_inner), is_channels_last_ && element_size_[0] == 4 && WorkgroupSizeX() >= 8 && WorkgroupSizeX() % 8 == 0)
                   : MakeMatMulPackedSource(shader, elements_per_thread_, WorkgroupSizeX(), WorkgroupSizeY(), data_type, /* batch_dims = */ nullptr, /*transpose_a = */ !is_channels_last_, /* transpose_b = */ false, 1.0f, true, tile_inner_, /* split_t = */ false, 0, true);
 }
 
@@ -323,7 +323,7 @@ bool Conv2dMMProgram::UseRowTable() const {
   return row_table_size >= 8 && row_table_size <= 256 && (row_table_size & (row_table_size - 1)) == 0;
 }
 
-Conv2dMMProgram CreateConv2dMMProgram(const Activation& activation, const std::vector<const Tensor*>& inputs, const std::vector<uint32_t>& pads, const std::vector<uint32_t>& strides, const std::vector<uint32_t>& dilations, Tensor* output, uint32_t dim_a_outer, uint32_t dim_b_outer, uint32_t dim_inner, bool is_channels_last, const std::vector<TensorShape>& input_output_shapes, bool allow_nvidia_tuning, bool allow_wide_workgroup_y, bool specialize) {
+Conv2dMMProgram CreateConv2dMMProgram(const Activation& activation, const std::vector<const Tensor*>& inputs, const std::vector<uint32_t>& pads, const std::vector<uint32_t>& strides, const std::vector<uint32_t>& dilations, Tensor* output, uint32_t dim_a_outer, uint32_t dim_b_outer, uint32_t dim_inner, bool is_channels_last, const std::vector<TensorShape>& input_output_shapes, bool allow_wide_tile, bool allow_wide_workgroup_y, bool specialize) {
   const auto* input = inputs[0];
   const auto* weight = inputs[1];
   bool has_bias = inputs.size() > 2;
@@ -345,7 +345,7 @@ Conv2dMMProgram CreateConv2dMMProgram(const Activation& activation, const std::v
   // The wide tile and K=64 packing only apply to the vec4 (4 input channels per load)
   // path. Other paths keep the 8x8 workgroup so tile_inner stays divisible by its height.
   const bool use_vec4_tile = is_channels_last && is_vec4 && in_channels % 4 == 0;
-  const uint32_t workgroup_x = (allow_nvidia_tuning && use_vec4_tile && output_channels % 64 == 0) ? 16u : 8u;
+  const uint32_t workgroup_x = (allow_wide_tile && use_vec4_tile && output_channels % 64 == 0) ? 16u : 8u;
   const uint32_t workgroup_y = (allow_wide_workgroup_y && use_vec4_tile) ? 16u : 8u;
   std::vector<uint32_t> workgroup_size = {workgroup_x, workgroup_y, 1};
   InlinedVector<int64_t> elements_per_thread = {4, static_cast<int64_t>(dim_a_outer <= 8 ? 1 : 4), 1};
@@ -393,7 +393,6 @@ Conv2dMMProgram CreateConv2dMMProgram(const Activation& activation, const std::v
     static_params.dil_w = dilations[1];
   }
   program.SetStaticParams(static_params);
-  program.SetNvidiaTuning(allow_nvidia_tuning);
   program.AddInputs({{input, ProgramTensorMetadataDependency::TypeAndRank, reduced_input_shape, input_components}, {weight, ProgramTensorMetadataDependency::TypeAndRank, reduced_weight_shape, components}});
   if (has_bias) {
     TensorShape reduced_bias_shape = ReduceShapeByComponents(input_output_shapes[2], components);
@@ -436,7 +435,7 @@ Conv2dMMProgram CreateConv2dMMProgram(const Activation& activation, const std::v
     return oss.str();
   };
 
-  program.CacheHint(activation.CacheKey(), is_channels_last, stringify({inner_element_size, static_cast<uint32_t>(is_vec4 ? 1 : 0), fit_a_outer, fit_b_outer, fit_inner, tile_a_outer, tile_b_outer, tile_inner, static_cast<uint32_t>(components), static_cast<uint32_t>(static_params.specialize), static_params.x_h, static_params.x_w, static_params.x_cvec, static_params.w_kw, static_params.w_cin, static_params.w_row_stride, static_params.dim_inner, static_params.out_w, static_params.pad_h, static_params.pad_w, static_params.specialize ? static_params.stride_h : 1, static_params.specialize ? static_params.stride_w : 1, static_params.specialize ? static_params.dil_h : 1, static_params.specialize ? static_params.dil_w : 1, static_cast<uint32_t>(allow_nvidia_tuning ? 2 : 0)}))
+  program.CacheHint(activation.CacheKey(), is_channels_last, stringify({inner_element_size, static_cast<uint32_t>(is_vec4 ? 1 : 0), fit_a_outer, fit_b_outer, fit_inner, tile_a_outer, tile_b_outer, tile_inner, workgroup_x, workgroup_y, static_cast<uint32_t>(components), static_cast<uint32_t>(static_params.specialize), static_params.x_h, static_params.x_w, static_params.x_cvec, static_params.w_kw, static_params.w_cin, static_params.w_row_stride, static_params.dim_inner, static_params.out_w, static_params.pad_h, static_params.pad_w, static_params.specialize ? static_params.stride_h : 1, static_params.specialize ? static_params.stride_w : 1, static_params.specialize ? static_params.dil_h : 1, static_params.specialize ? static_params.dil_w : 1}))
       .AddOutput({output, ProgramTensorMetadataDependency::TypeAndRank, reduced_output_shape, components})
       .SetDispatchGroupSize(dispatch[0], dispatch[1], dispatch[2])
       .SetWorkgroupSize(workgroup_size[0], workgroup_size[1], workgroup_size[2])

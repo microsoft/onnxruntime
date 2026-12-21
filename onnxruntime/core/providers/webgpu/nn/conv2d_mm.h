@@ -2,7 +2,6 @@
 // Licensed under the MIT License.
 
 #pragma once
-#include <string_view>
 #include <vector>
 #include <string>
 #include "core/common/inlined_containers.h"
@@ -16,23 +15,6 @@
 
 namespace onnxruntime {
 namespace webgpu {
-// NVIDIA Conv2dMM wide-tile/swizzle tuning was measured across Turing (RTX 2060 Mobile),
-// Ampere (RTX 3060) and Blackwell (RTX 5070/5080/5060). Other NVIDIA architectures keep
-// the generic Conv2dMM shader until measured.
-inline bool IsConv2dMMNvidiaTunedTarget(std::string_view vendor, std::string_view architecture) {
-  return vendor == std::string_view("nvidia") &&
-         (architecture == std::string_view("turing") ||
-          architecture == std::string_view("ampere") ||
-          architecture == std::string_view("blackwell"));
-}
-
-// 8x16 workgroup-Y tiling was measured beneficial on NVIDIA Turing/Ampere/Blackwell and
-// Intel gen-12lp (UHD 770 / Iris Xe). Intel xe-lpg (Arrow Lake-S) and unmeasured GPUs keep 8x8.
-inline bool IsConv2dMMWideWorkgroupYTarget(std::string_view vendor, std::string_view architecture) {
-  return IsConv2dMMNvidiaTunedTarget(vendor, architecture) ||
-         (vendor == std::string_view("intel") && architecture == std::string_view("gen-12lp"));
-}
-
 struct Conv2dMMStaticParams {
   uint32_t x_h = 0;
   uint32_t x_w = 0;
@@ -73,10 +55,6 @@ class Conv2dMMProgram final : public Program<Conv2dMMProgram> {
     static_params_ = params;
     return *this;
   }
-  Conv2dMMProgram& SetNvidiaTuning(bool enabled) {
-    nvidia_tuning_ = enabled;
-    return *this;
-  }
 
   WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES(
       {"dim_a_outer", ProgramUniformVariableDataType::Uint32},
@@ -108,10 +86,9 @@ class Conv2dMMProgram final : public Program<Conv2dMMProgram> {
   std::vector<uint32_t> element_size_;
   InlinedVector<int64_t> elements_per_thread_;
   Conv2dMMStaticParams static_params_;
-  bool nvidia_tuning_ = false;
 };
 
-Conv2dMMProgram CreateConv2dMMProgram(const Activation& activation, const std::vector<const Tensor*>& inputs, const std::vector<uint32_t>& pads, const std::vector<uint32_t>& strides, const std::vector<uint32_t>& dilations, Tensor* output, uint32_t dim_a_outer, uint32_t dim_b_outer, uint32_t dim_inner, bool is_channels_last, const std::vector<TensorShape>& modified_input_output_shapes, bool allow_nvidia_tuning, bool allow_wide_workgroup_y = false, bool specialize = false);
+Conv2dMMProgram CreateConv2dMMProgram(const Activation& activation, const std::vector<const Tensor*>& inputs, const std::vector<uint32_t>& pads, const std::vector<uint32_t>& strides, const std::vector<uint32_t>& dilations, Tensor* output, uint32_t dim_a_outer, uint32_t dim_b_outer, uint32_t dim_inner, bool is_channels_last, const std::vector<TensorShape>& modified_input_output_shapes, bool allow_wide_tile, bool allow_wide_workgroup_y = false, bool specialize = false);
 
 }  // namespace webgpu
 }  // namespace onnxruntime
