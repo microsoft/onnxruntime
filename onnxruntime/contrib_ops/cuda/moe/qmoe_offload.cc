@@ -10410,13 +10410,16 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
       stage_weight_banks = 0;
       if (streaming && (int4_bank_mode_ || int2_bank_mode_ || (int3_bank_mode_ && !expert_blocks_) || fp4_stage_eligible) &&
           !int_bank_uses_cache && !all_expert_banks_registered_) {
-        if (base_host_aligned + 2 * (one_wave_w_bytes + one_wave_s_bytes) <= pinned_avail) {
+        // Pinned FP4 staging also holds the double-buffered per-expert global scales (zero for other modes).
+        if (base_host_aligned + 2 * (one_wave_w_bytes + one_wave_s_bytes + one_wave_g_bytes) <= pinned_avail) {
           stage_weight_banks = 2;
         } else if (wave_experts > 16 &&
-                   base_host_aligned + 2 * ((one_wave_w_bytes + 1) / 2 + (one_wave_s_bytes + 1) / 2) <= pinned_avail) {
+                   base_host_aligned + 2 * ((one_wave_w_bytes + 1) / 2 + (one_wave_s_bytes + 1) / 2 +
+                                            (one_wave_g_bytes + 1) / 2) <=
+                       pinned_avail) {
           wave_experts = std::max(1, wave_experts / 2);
           continue;
-        } else if (base_host_aligned + one_wave_w_bytes + 2 * one_wave_s_bytes <= pinned_avail) {
+        } else if (base_host_aligned + one_wave_w_bytes + 2 * one_wave_s_bytes + 2 * one_wave_g_bytes <= pinned_avail) {
           stage_weight_banks = 1;
         }
       }

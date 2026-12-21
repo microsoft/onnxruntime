@@ -1996,8 +1996,6 @@ def _cptc_moe_reference(x, logits, gate, up, down, top_k, dtype, activation_type
                 g_act = (4.0 * np.tanh(g / 4.0)) * sig
                 u_act = 25.0 * np.tanh(u / 25.0)
                 act = _round_activation(g_act * u_act, dtype)
-            elif activation_type == "relu2":
-                act = _round_activation(np.maximum(g, 0.0) ** 2, dtype)
             else:
                 act = _round_activation(u * (g / (1.0 + np.exp(-g))), dtype)
             out[r] += scales[r, rank] * _round_activation(act @ down[e].T, dtype)

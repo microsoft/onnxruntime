@@ -2703,8 +2703,9 @@ struct MoEPackedOffloadState {
   MoEPackedSlotWeights NativeWeights(int slot) const noexcept {
     const size_t s = static_cast<size_t>(slot);
     if (is_var_cptc) {
-      return {gpu_gate_bank + var_slot_gate_off[s], gpu_up_bank + var_slot_up_off[s],
-              gpu_down_bank + var_slot_down_off[s]};
+      // relu2 experts have no up bytes; alias the gate slab so up pointers stay inside the expert's weights.
+      const uint8_t* gate = gpu_gate_bank + var_slot_gate_off[s];
+      return {gate, relu_squared ? gate : gpu_up_bank + var_slot_up_off[s], gpu_down_bank + var_slot_down_off[s]};
     }
     return {gpu_gate_bank + s * gate_exp_bytes, gpu_up_bank + s * up_exp_bytes, gpu_down_bank + s * down_exp_bytes};
   }
@@ -7992,7 +7993,7 @@ Status MoEPacked<T>::InitializeAdmittedPlan(const onnxruntime::moe_offload::MoeO
           uint8_t* du = st->gpu_up_bank + st->var_slot_up_off[s];
           uint8_t* dd = st->gpu_down_bank + st->var_slot_down_off[s];
           h_g_ptrs[s] = dg;
-          h_u_ptrs[s] = du;
+          h_u_ptrs[s] = st->relu_squared ? dg : du;
           h_d_ptrs[s] = dd;
           ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemcpy(
               dg, st->host_gate_w + st->var_host_gate_off[static_cast<size_t>(exp)],
@@ -9603,7 +9604,7 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
             for (int ls = 0; ls < w_cnt; ++ls) {
               const int exp = cold_experts[static_cast<size_t>(e_begin + ls)];
               h_meta->gate_ptrs[ls] = g_dst + g_off[static_cast<size_t>(ls)];
-              h_meta->up_ptrs[ls] = u_dst + u_off[static_cast<size_t>(ls)];
+              h_meta->up_ptrs[ls] = st.relu_squared ? h_meta->gate_ptrs[ls] : u_dst + u_off[static_cast<size_t>(ls)];
               h_meta->down_ptrs[ls] = d_dst + d_off[static_cast<size_t>(ls)];
               h_meta->gate_bits[ls] = st.var_expert_gate_bits[static_cast<size_t>(exp)];
               h_meta->down_bits[ls] = st.var_expert_down_bits[static_cast<size_t>(exp)];
@@ -10471,7 +10472,7 @@ Status MoEPacked<T>::ComputeInternal(OpKernelContext* context) const {
           for (int ls = 0; ls < w_cnt; ++ls) {
             const int exp = cold_experts[static_cast<size_t>(e_begin + ls)];
             h_meta->gate_ptrs[ls] = g_dst + g_off[static_cast<size_t>(ls)];
-            h_meta->up_ptrs[ls] = u_dst + u_off[static_cast<size_t>(ls)];
+            h_meta->up_ptrs[ls] = st.relu_squared ? h_meta->gate_ptrs[ls] : u_dst + u_off[static_cast<size_t>(ls)];
             h_meta->down_ptrs[ls] = d_dst + d_off[static_cast<size_t>(ls)];
             h_meta->gate_bits[ls] = st.var_expert_gate_bits[static_cast<size_t>(exp)];
             h_meta->down_bits[ls] = st.var_expert_down_bits[static_cast<size_t>(exp)];
