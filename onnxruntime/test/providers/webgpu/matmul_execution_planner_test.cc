@@ -12,6 +12,7 @@
 #include "core/providers/webgpu/math/matmul_algorithm.h"
 #include "core/providers/webgpu/math/matmul_execution_planner.h"
 #include "core/providers/webgpu/math/matmul_compute_dispatcher.h"
+#include "core/providers/webgpu/vendor/intel/math/gemm_subgroup.h"
 #include "core/providers/webgpu/vendor/intel/math/gemm_subgroup_utils.h"
 #include "core/providers/webgpu/vendor/intel/math/matmul_execution_planner.h"
 #include "core/providers/webgpu/vendor/intel/math/split_k_config.h"
@@ -940,6 +941,23 @@ TEST(MatMulSubgroup16Test, RowsPerThread) {
   EXPECT_EQ(intel::MatMulSubgroup16ElementsPerThreadY(64, 512, 40, false, true), 8);
   EXPECT_EQ(intel::MatMulSubgroup16ElementsPerThreadY(64, 512, 39, false, true), 4);
   EXPECT_EQ(intel::MatMulSubgroup16ElementsPerThreadY(64, 512, std::numeric_limits<uint64_t>::max(), false, true), 8);
+}
+
+TEST(IntelSubgroupAccumulatorTest, SeparateAccumulatorSelection) {
+  const auto use = [](std::string_view architecture, bool sg16, bool is_float, bool is_vec4, bool a_vec4,
+                      int64_t rows) {
+    return intel::UseSeparateAccumulators(architecture, sg16, is_float, is_vec4, a_vec4, rows);
+  };
+  EXPECT_TRUE(use(intel::gpu_arch::kXe2Lpg, false, true, false, false, 8));
+  // Each condition on its own switches it off.
+  EXPECT_FALSE(use(intel::gpu_arch::kXe2Lpg, true, true, false, false, 8));
+  EXPECT_FALSE(use(intel::gpu_arch::kXe2Lpg, false, false, false, false, 8));
+  EXPECT_FALSE(use(intel::gpu_arch::kXe2Lpg, false, true, true, false, 8));
+  EXPECT_FALSE(use(intel::gpu_arch::kXe2Lpg, false, true, false, true, 8));
+  EXPECT_FALSE(use(intel::gpu_arch::kXe2Lpg, false, true, false, false, 4));
+  for (const std::string_view architecture : {"gen-12lp", "gen-12hp", "xe-lpg", "xe-3lpg"}) {
+    EXPECT_FALSE(use(architecture, false, true, false, false, 8)) << architecture;
+  }
 }
 
 TEST(MatMulSubgroup16Test, SplitKReplacesTheSubgroup16KernelOnly) {

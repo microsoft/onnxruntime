@@ -21,6 +21,11 @@ bool CanApplySubgroup(ComputeContext& context, int64_t M, int64_t N, int64_t K, 
 
 int64_t ElementsPerThreadY(ComputeContext& context, uint32_t M);
 
+// Named scalar accumulators instead of an array avoid a codegen regression measured on Xe2-LPG for non-vec4 FP32
+// products with eight rows per invocation. Shared by Gemm and MatMul so that they select the same shader.
+bool UseSeparateAccumulators(std::string_view architecture, bool use_subgroup16_kernel, bool is_float, bool is_vec4,
+                             bool a_vec4, int64_t elements_per_thread_y);
+
 Status MakeMatMulSubgroupSource(ShaderHelper& shader,
                                 const InlinedVector<int64_t>& elements_per_thread,
                                 const ShaderIndicesHelper* batch_dims,

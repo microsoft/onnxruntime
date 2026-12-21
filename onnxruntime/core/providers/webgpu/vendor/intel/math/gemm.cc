@@ -117,10 +117,9 @@ Status ApplyGemmIntel(const Tensor* a,
     c_is_scalar = c_shape.Size() == 1;
   }
 
-  // Avoid the accumulator-array codegen regression measured on Xe2-LPG for non-vec4 FP32 Gemm.
-  const bool use_separate_accumulators = !use_subgroup16_kernel && !is_vec4 && !a_vec4 &&
-                                         elements_per_thread_y == 8 && a->IsDataType<float>() &&
-                                         context.AdapterInfo().architecture == gpu_arch::kXe2Lpg;
+  const bool use_separate_accumulators =
+      UseSeparateAccumulators(context.AdapterInfo().architecture, use_subgroup16_kernel, a->IsDataType<float>(),
+                              is_vec4, a_vec4, elements_per_thread_y);
   InlinedVector<int64_t> elements_per_thread = InlinedVector<int64_t>({4, elements_per_thread_y, 1});
   const uint32_t workgroup_size_x = use_subgroup16_kernel ? kSubgroup16WorkGroupSizeX : kSubgroupLogicalWorkGroupSizeX;
   const uint32_t workgroup_size_y = use_subgroup16_kernel ? kSubgroup16WorkGroupSizeY : kSubgroupLogicalWorkGroupSizeY;

@@ -43,9 +43,9 @@ Status MatMulSubgroupProgram::GenerateShaderCode(ShaderHelper& shader) const {
     return MakeMatMulSubgroup16Source(shader, elements_per_thread_, &batch_dims, is_vec4_, a_vec4_,
                                       use_f32_accumulation_);
   }
-  ORT_RETURN_IF_ERROR(MakeMatMulSubgroupSource(shader, elements_per_thread_, &batch_dims, is_vec4_, a_vec4_,
-                                               b_is_fp16_, use_f32_accumulation_));
-  return Status::OK();
+  return MakeMatMulSubgroupSource(shader, elements_per_thread_, &batch_dims, is_vec4_, a_vec4_, b_is_fp16_,
+                                  use_f32_accumulation_, /*transpose_a*/ false, /*transpose_b*/ false, /*alpha*/ 1.0f,
+                                  /*need_handle_matmul*/ true, use_separate_accumulators_);
 }
 
 std::optional<uint32_t> SelectMatMulSubgroupSize(uint32_t adapter_min_subgroup_size,
@@ -195,14 +195,19 @@ Status ApplyMatMulSubgroup(ComputeContext& context,
   const TensorShape b_shape_temp = CreateMatMulIntermediateShape(outer_dims_b, dim_inner, dim_b_outer, b_components);
   const TensorShape output_shape_temp = TensorShape({batch_size, dim_a_outer, dim_b_outer / components});
 
+  const bool use_separate_accumulators =
+      UseSeparateAccumulators(arch, use_subgroup16_kernel, a->IsDataType<float>(), is_vec4, a_vec4,
+                              elements_per_thread[1]);
   MatMulSubgroupProgram program{activation, has_bias, is_vec4, a_vec4, b_is_fp16, use_f32_accumulation,
-                                is_channels_last, use_subgroup16_kernel, elements_per_thread};
+                                is_channels_last, use_subgroup16_kernel, use_separate_accumulators,
+                                elements_per_thread};
   if (context.HasFeature(wgpu::FeatureName::SubgroupSizeControl)) {
     program.SetSubgroupSize(subgroup_size);
   }
   program
       .CacheHint(activation.CacheKey(), absl::StrJoin(elements_per_thread, "-"),
-                 a_vec4, b_is_fp16, use_f32_accumulation, is_channels_last, use_subgroup16_kernel)
+                 a_vec4, b_is_fp16, use_f32_accumulation, is_channels_last, use_subgroup16_kernel,
+                 use_separate_accumulators)
       .AddInputs({{a, ProgramTensorMetadataDependency::TypeAndRank, a_shape_temp, a_components},
                   {b, ProgramTensorMetadataDependency::TypeAndRank, b_shape_temp, b_components}})
       .AddOutputs({{output, ProgramTensorMetadataDependency::Rank, output_shape_temp, components}})

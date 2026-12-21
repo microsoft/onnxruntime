@@ -75,6 +75,12 @@ int64_t ElementsPerThreadY(ComputeContext& context, uint32_t M) {
   return MatMulSubgroupElementsPerThreadY(context.AdapterInfo().architecture, M);
 }
 
+bool UseSeparateAccumulators(std::string_view architecture, bool use_subgroup16_kernel, bool is_float, bool is_vec4,
+                             bool a_vec4, int64_t elements_per_thread_y) {
+  return !use_subgroup16_kernel && is_float && !is_vec4 && !a_vec4 && elements_per_thread_y == 8 &&
+         architecture == gpu_arch::kXe2Lpg;
+}
+
 bool CanUseAVec4CooperativeLoad(std::string_view architecture,
                                 uint32_t dim_inner,
                                 int64_t elements_per_thread_y) {
