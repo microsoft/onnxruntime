@@ -126,6 +126,10 @@ class CudaKernel : public OpKernel {
     return provider_ ? provider_->GetQMoESessionController() : nullptr;
   }
 
+  inline std::shared_ptr<onnxruntime::cuda::KvBlockStore> GetKvBlockStore() const {
+    return provider_ ? provider_->GetKvBlockStore() : nullptr;
+  }
+
   inline IAllocatorUniquePtr<uint8_t> AllocateReusableQMoEPinnedBuffer(
       size_t bytes, size_t limit, std::shared_ptr<bool> completed) const {
     auto controller = GetQMoESessionController();
