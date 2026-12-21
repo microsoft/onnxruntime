@@ -1742,5 +1742,183 @@ TEST(PadOpTest, Pad_Reflect_SlicedExtentExceeded) {
   test.RunWithConfig();
 }
 
+#if defined(USE_WEBGPU)
+// Runs Pad on a WebGPU-only session with CPU-EP fallback disabled, so that a missing WebGPU kernel
+// fails the test instead of silently running on the CPU EP. The WebGPU EP stores uint8 and int8
+// four elements per u32 word, so most cases below use rows that start in the middle of a word and
+// output sizes that are not a multiple of 4.
+template <typename T>
+static void RunWebGpuOnlyPadTest(int opset,
+                                 const std::vector<int64_t>& input_dims,
+                                 const std::vector<T>& input,
+                                 const std::vector<int64_t>& pads,
+                                 T value,
+                                 const std::vector<int64_t>& output_dims,
+                                 const std::vector<T>& output,
+                                 const std::string& mode = "constant") {
+  SCOPED_TRACE(MakeString("opset: ", opset, ", mode: ", mode));
+  auto provider = DefaultWebGpuExecutionProvider();
+  if (provider == nullptr) {
+    GTEST_SKIP() << "WebGPU EP is not available";
+  }
+
+  OpTester test("Pad", opset);
+  if (mode != "constant") {
+    test.AddAttribute("mode", mode);
+  }
+  test.AddInput<T>("data", input_dims, input);
+  test.AddInput<int64_t>("pads", {static_cast<int64_t>(pads.size())}, pads, true);
+  test.AddInput<T>("value", {}, {value}, true);
+  test.AddOutput<T>("output", output_dims, output);
+
+  SessionOptions so;
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  test.Config(so)
+      .ConfigEp(std::move(provider))
+      .RunWithConfig();
+}
+
+// One opset per WebGPU kernel registration from opset 11.
+TEST(PadOpTest, Pad_Constant_2D_Uint8_WebGpu) {
+  for (int opset : {11, 13, 18, 19, 21, 23}) {
+    RunWebGpuOnlyPadTest<uint8_t>(opset,
+                                  {2, 3},
+                                  {1, 2, 3,
+                                   250, 251, 252},
+                                  {0, 1, 0, 1},
+                                  uint8_t{7},
+                                  {2, 5},
+                                  {7, 1, 2, 3, 7,
+                                   7, 250, 251, 252, 7});
+  }
+}
+
+TEST(PadOpTest, Pad_Constant_1D_Uint8_WebGpu) {
+  RunWebGpuOnlyPadTest<uint8_t>(21,
+                                {5},
+                                {1, 2, 3, 4, 5},
+                                {2, 2},
+                                uint8_t{0},
+                                {9},
+                                {0, 0, 1, 2, 3, 4, 5, 0, 0});
+}
+
+// Negative pads crop the input. The constant value and data are negative to check that int8 bytes
+// keep their sign.
+TEST(PadOpTest, Pad_Constant_3D_NegativePads_Int8_WebGpu) {
+  RunWebGpuOnlyPadTest<int8_t>(21,
+                               {2, 2, 3},
+                               {-128, -1, 0,
+                                1, 2, 3,
+
+                                4, 5, 6,
+                                7, 8, 127},
+                               {1, 0, -1, 0, 1, 1},
+                               int8_t{-5},
+                               {3, 3, 3},
+                               {-5, -5, -5,
+                                -5, -5, -5,
+                                -5, -5, -5,
+
+                                -1, 0, -5,
+                                2, 3, -5,
+                                -5, -5, -5,
+
+                                5, 6, -5,
+                                8, 127, -5,
+                                -5, -5, -5});
+}
+
+// Rank 5 puts the pads and the input strides into array<vec4<...>> uniforms.
+TEST(PadOpTest, Pad_Constant_5D_Uint8_WebGpu) {
+  RunWebGpuOnlyPadTest<uint8_t>(21,
+                                {1, 1, 1, 2, 3},
+                                {1, 2, 3,
+                                 4, 5, 6},
+                                {1, 0, 0, 1, 0, 0, 0, 0, 0, 2},
+                                uint8_t{9},
+                                {2, 1, 1, 3, 5},
+                                {9, 9, 9, 9, 9,
+                                 9, 9, 9, 9, 9,
+                                 9, 9, 9, 9, 9,
+
+                                 9, 9, 9, 9, 9,
+                                 1, 2, 3, 9, 9,
+                                 4, 5, 6, 9, 9});
+}
+
+// 309 output elements need more than one workgroup of packed words.
+TEST(PadOpTest, Pad_Constant_MultipleWorkgroups_Uint8_WebGpu) {
+  constexpr int64_t rows = 3;
+  constexpr int64_t cols = 100;
+  std::vector<uint8_t> input(rows * cols);
+  for (size_t i = 0; i < input.size(); ++i) {
+    input[i] = static_cast<uint8_t>(i * 7);
+  }
+  std::vector<uint8_t> output;
+  for (int64_t r = 0; r < rows; ++r) {
+    output.push_back(255);
+    output.insert(output.end(), input.begin() + r * cols, input.begin() + (r + 1) * cols);
+    output.push_back(255);
+    output.push_back(255);
+  }
+  RunWebGpuOnlyPadTest<uint8_t>(21, {rows, cols}, input, {0, 1, 0, 2}, uint8_t{255}, {rows, cols + 3}, output);
+}
+
+// An input with a zero-sized dimension produces an output filled with the constant value.
+TEST(PadOpTest, Pad_Constant_DimWithZeroInput_Uint8_WebGpu) {
+  RunWebGpuOnlyPadTest<uint8_t>(21,
+                                {0, 3},
+                                {},
+                                {1, 0, 1, 0},
+                                uint8_t{200},
+                                {2, 3},
+                                {200, 200, 200,
+                                 200, 200, 200});
+}
+
+TEST(PadOpTest, Pad_Edge_2D_Uint8_WebGpu) {
+  RunWebGpuOnlyPadTest<uint8_t>(21,
+                                {2, 3},
+                                {1, 2, 3,
+                                 4, 5, 6},
+                                {1, 2, 0, 1},
+                                uint8_t{0},
+                                {3, 6},
+                                {1, 1, 1, 2, 3, 3,
+                                 1, 1, 1, 2, 3, 3,
+                                 4, 4, 4, 5, 6, 6},
+                                "edge");
+}
+
+TEST(PadOpTest, Pad_Reflect_2D_Uint8_WebGpu) {
+  RunWebGpuOnlyPadTest<uint8_t>(21,
+                                {2, 3},
+                                {10, 20, 30,
+                                 40, 50, 60},
+                                {0, 2, 1, 1},
+                                uint8_t{0},
+                                {3, 6},
+                                {30, 20, 10, 20, 30, 20,
+                                 60, 50, 40, 50, 60, 50,
+                                 30, 20, 10, 20, 30, 20},
+                                "reflect");
+}
+
+TEST(PadOpTest, Pad_Wrap_2D_Int8_WebGpu) {
+  RunWebGpuOnlyPadTest<int8_t>(21,
+                               {2, 3},
+                               {-1, -2, -3,
+                                4, 5, 6},
+                               {1, 1, 0, 1},
+                               int8_t{0},
+                               {3, 5},
+                               {6, 4, 5, 6, 4,
+                                -3, -1, -2, -3, -1,
+                                6, 4, 5, 6, 4},
+                               "wrap");
+}
+#endif  // defined(USE_WEBGPU)
+
 }  // namespace test
 }  // namespace onnxruntime
