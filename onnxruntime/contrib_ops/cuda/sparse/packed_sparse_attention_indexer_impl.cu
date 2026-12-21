@@ -3276,9 +3276,23 @@ Status LaunchQsaPackedSparseAttentionIndexer(
         present_key_state, present_kv_buffer, present_state_lengths, state_update, float_workspace, overflow_flags,
         side_lane, params, position_ids);
   }
+  // A few KiB for typical geometries (8 KiB for head_size 128 and block_topk 512). The kernel also uses static shared
+  // memory, so a larger request opts in to exactly the dynamic bytes it needs.
   const size_t fixup_shared = QsaTreeFixupSharedBytes(params);
-  ORT_RETURN_IF_ERROR(
-      ConfigureDynamicSharedMemory(QsaTreeFixupKernel<T, TState>, fixup_shared, "QsaTreeFixupKernel"));
+  if (fixup_shared > 48 * 1024) {
+    int device = 0;
+    int max_bytes = 0;
+    cudaFuncAttributes attributes{};
+    CUDA_RETURN_IF_ERROR(cudaGetDevice(&device));
+    CUDA_RETURN_IF_ERROR(cudaDeviceGetAttribute(&max_bytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
+    CUDA_RETURN_IF_ERROR(cudaFuncGetAttributes(&attributes, QsaTreeFixupKernel<T, TState>));
+    ORT_RETURN_IF_ERROR(psai::ValidateDynamicSharedMemory(
+        fixup_shared, static_cast<size_t>(max_bytes) - std::min(static_cast<size_t>(max_bytes), attributes.sharedSizeBytes),
+        "QsaTreeFixupKernel"));
+    CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(QsaTreeFixupKernel<T, TState>,
+                                              cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                              static_cast<int>(fixup_shared)));
+  }
   int64_t* selection_positions = reinterpret_cast<int64_t*>(float_workspace + QsaTreeSelectionPositionsOffset(params));
   QsaTreeSelectionPositionsKernel<<<SaiGridForElements(params.total_tokens, kThreads), kThreads, 0, stream>>>(
       cumulative_sequence_lengths, past_sequence_lengths, position_ids, tree_parent_ids, selection_positions, params);
