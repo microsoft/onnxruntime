@@ -6784,8 +6784,9 @@ static void RunDenseMatrixDecodeGraphCaptureReplayTest(bool shared_kv, int head_
       ReferenceGQA(q_fp32.data(), keys.data(), values.data(), expected.data(), 1, heads, kv_heads,
                    1, visible, head_size, /*causal=*/false);
 
-      // Borrowed caches can contain extra keys beyond the requested total length.
-      const int32_t seqlen_k = shared_kv ? last + 2 : last;
+      // Exercise the GPU total-length clamp when captured matrix decode reads a borrowed cache.
+      const bool test_length_clamp = shared_kv && capture && expect_matrix;
+      const int32_t seqlen_k = test_length_clamp ? last + 2 : last;
       copy_to_gpu(&seqlen_k, *seqlens.GetMutable<Tensor>());
       if (capture) {
         copy_to_gpu(&total, *total_length.GetMutable<Tensor>());
