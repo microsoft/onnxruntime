@@ -1317,7 +1317,9 @@ TEST_F(HuggingFaceCachePathValidationTest, ModelInSnapshotRootOrNestedSnapshotsF
 }
 
 TEST_F(HuggingFaceCachePathValidationTest, NestedSnapshotForeignRepoBlobRejected) {
-  const auto nested_dir = repo_dir_ / "snapshots" / "rev" / "export--v1" / "snapshots" / "encoder";
+  const auto nested_dir =
+      repo_dir_ / "snapshots" / "rev" / "export--v1" /
+      "models--nested--repo" / "snapshots" / "encoder";
   std::filesystem::create_directories(nested_dir);
   CreateSharedBlobFile(nested_dir / "model.onnx", model_hash_, "model");
 
@@ -1326,9 +1328,10 @@ TEST_F(HuggingFaceCachePathValidationTest, NestedSnapshotForeignRepoBlobRejected
   std::filesystem::create_directories(foreign_blob.parent_path());
   WriteFile(foreign_blob, "FOREIGN-WEIGHTS");
 
-  const auto nested_foreign_repo = nested_dir / "export--v1";
-  std::filesystem::create_directories(nested_foreign_repo / "blobs");
-  const auto foreign_repo_blob = nested_foreign_repo / "blobs" / "foreign_etag";
+  const auto nested_repo_dir =
+      repo_dir_ / "snapshots" / "rev" / "export--v1" / "models--nested--repo";
+  std::filesystem::create_directories(nested_repo_dir / "blobs");
+  const auto foreign_repo_blob = nested_repo_dir / "blobs" / "foreign_etag";
   try {
     CreateRelativeSymlink(foreign_blob, foreign_repo_blob);
     CreateRelativeSymlink(foreign_repo_blob, nested_dir / "foreign.bin");

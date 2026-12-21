@@ -525,6 +525,27 @@ static bool IsHuggingFaceCacheRepoFolderName(const std::filesystem::path& folder
 
 #endif  // !defined(ORT_MINIMAL_BUILD)
 #if !defined(ORT_MINIMAL_BUILD)
+static std::optional<std::filesystem::path> FindHuggingFaceCacheRepoDir(
+    const std::filesystem::path& model_dir_canonical) {
+  std::optional<std::filesystem::path> matched_repo;
+  for (auto revision_dir = model_dir_canonical; revision_dir.has_relative_path();) {
+    if (!revision_dir.filename().empty() &&
+        revision_dir.parent_path().filename() == ORT_TSTR("snapshots")) {
+      const auto repo_dir = revision_dir.parent_path().parent_path();
+      if (IsHuggingFaceCacheRepoFolderName(repo_dir.filename())) {
+        matched_repo = repo_dir;
+      }
+    }
+
+    const auto parent = revision_dir.parent_path();
+    if (parent == revision_dir) {
+      break;
+    }
+    revision_dir = parent;
+  }
+  return matched_repo;
+}
+
 // Checks whether `model_dir_canonical` is in a snapshot of a Hugging Face Hub cache repo, and both
 // `model_canonical` and `data_canonical` are in the blob stores of that cache. All paths must be canonical.
 //
@@ -541,32 +562,18 @@ static bool IsHuggingFaceCacheRepoFolderName(const std::filesystem::path& folder
 static bool IsInHuggingFaceCacheBlobStores(const std::filesystem::path& model_dir_canonical,
                                            const std::filesystem::path& model_canonical,
                                            const std::filesystem::path& data_canonical) {
-  // The model can be in a subfolder of the snapshot, e.g. snapshots/<revision>/onnx/model.onnx.
-  for (auto revision_dir = model_dir_canonical; revision_dir.has_relative_path();) {
-    if (!revision_dir.filename().empty() &&
-        revision_dir.parent_path().filename() == ORT_TSTR("snapshots")) {
-      const auto repo_dir = revision_dir.parent_path().parent_path();
-      if (IsHuggingFaceCacheRepoFolderName(repo_dir.filename())) {
-        const auto repo_blobs_dir = repo_dir / ORT_TSTR("blobs");
-        const auto shared_blobs_dir = repo_dir.parent_path() / ORT_TSTR("blobs");
-        const auto is_in_blob_store = [&](const std::filesystem::path& path) {
-          return HasStrictPathComponentPrefix(repo_blobs_dir, path) ||
-                 HasStrictPathComponentPrefix(shared_blobs_dir, path);
-        };
-        if (is_in_blob_store(model_canonical) && is_in_blob_store(data_canonical)) {
-          return true;
-        }
-      }
-    }
-
-    const auto parent = revision_dir.parent_path();
-    if (parent == revision_dir) {
-      break;
-    }
-    revision_dir = parent;
+  const auto matched_repo = FindHuggingFaceCacheRepoDir(model_dir_canonical);
+  if (!matched_repo.has_value()) {
+    return false;
   }
 
-  return false;
+  const auto repo_blobs_dir = *matched_repo / ORT_TSTR("blobs");
+  const auto shared_blobs_dir = matched_repo->parent_path() / ORT_TSTR("blobs");
+  const auto is_in_blob_store = [&](const std::filesystem::path& path) {
+    return HasStrictPathComponentPrefix(repo_blobs_dir, path) ||
+           HasStrictPathComponentPrefix(shared_blobs_dir, path);
+  };
+  return is_in_blob_store(model_canonical) && is_in_blob_store(data_canonical);
 }
 
 #endif  // !defined(ORT_MINIMAL_BUILD)
@@ -579,50 +586,40 @@ static Status IsHuggingFaceSnapshotFileBoundToRepoBlob(const std::filesystem::pa
                                                        bool& is_bound) {
   is_bound = false;
 
-  for (auto revision_dir = model_dir_canonical; revision_dir.has_relative_path();) {
-    if (!revision_dir.filename().empty() &&
-        revision_dir.parent_path().filename() == ORT_TSTR("snapshots")) {
-      const auto snapshots_dir = revision_dir.parent_path();
-      const auto repo_dir = snapshots_dir.parent_path();
-      if (IsHuggingFaceCacheRepoFolderName(repo_dir.filename())) {
-        std::error_code ec;
-        if (std::filesystem::is_symlink(snapshot_file_path, ec) && !ec) {
-          const auto link_target = std::filesystem::read_symlink(snapshot_file_path, ec);
-          if (!ec) {
-            std::filesystem::path repo_blobs_dir;
-            ORT_RETURN_IF_ERROR(WeaklyCanonicalPath(repo_dir / ORT_TSTR("blobs"), repo_blobs_dir));
-            const bool repo_blobs_is_symlink =
-                std::filesystem::is_symlink(repo_dir / ORT_TSTR("blobs"), ec);
-            if (!ec && !repo_blobs_is_symlink) {
-              std::filesystem::path snapshot_parent_canonical;
-              ORT_RETURN_IF_ERROR(
-                  WeaklyCanonicalPath(snapshot_file_path.parent_path(), snapshot_parent_canonical));
-              std::filesystem::path first_hop =
-                  link_target.is_absolute()
-                      ? link_target.lexically_normal()
-                      : (snapshot_parent_canonical / link_target).lexically_normal();
-
-              if (HasStrictPathComponentPrefix(repo_blobs_dir, first_hop)) {
-                std::filesystem::path first_hop_canonical;
-                ORT_RETURN_IF_ERROR(WeaklyCanonicalPath(first_hop, first_hop_canonical));
-                if (first_hop_canonical == target_canonical) {
-                  is_bound = true;
-                  return Status::OK();
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-
-    const auto parent = revision_dir.parent_path();
-    if (parent == revision_dir) {
-      break;
-    }
-    revision_dir = parent;
+  const auto matched_repo = FindHuggingFaceCacheRepoDir(model_dir_canonical);
+  if (!matched_repo.has_value()) {
+    return Status::OK();
   }
 
+  std::error_code ec;
+  if (!std::filesystem::is_symlink(snapshot_file_path, ec) || ec) {
+    return Status::OK();
+  }
+
+  const auto link_target = std::filesystem::read_symlink(snapshot_file_path, ec);
+  if (ec) {
+    return Status::OK();
+  }
+
+  std::filesystem::path repo_blobs_dir;
+  ORT_RETURN_IF_ERROR(WeaklyCanonicalPath(*matched_repo / ORT_TSTR("blobs"), repo_blobs_dir));
+  if (std::filesystem::is_symlink(*matched_repo / ORT_TSTR("blobs"), ec) || ec) {
+    return Status::OK();
+  }
+
+  std::filesystem::path snapshot_parent_canonical;
+  ORT_RETURN_IF_ERROR(WeaklyCanonicalPath(snapshot_file_path.parent_path(), snapshot_parent_canonical));
+  std::filesystem::path first_hop =
+      link_target.is_absolute()
+          ? link_target.lexically_normal()
+          : (snapshot_parent_canonical / link_target).lexically_normal();
+  if (!HasStrictPathComponentPrefix(repo_blobs_dir, first_hop)) {
+    return Status::OK();
+  }
+
+  std::filesystem::path first_hop_canonical;
+  ORT_RETURN_IF_ERROR(WeaklyCanonicalPath(first_hop, first_hop_canonical));
+  is_bound = first_hop_canonical == target_canonical;
   return Status::OK();
 }
 #endif
