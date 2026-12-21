@@ -224,6 +224,8 @@ SubgroupMatrixTiling SelectConvTiling(uint32_t N, uint32_t K) {
   return tiling;
 }
 
+}  // namespace
+
 // Staged (shared-memory) tiling: a 4x4 grid of subgroups (512 invocations) whose
 // global loads of each tile_k deep A and B slice are shared through workgroup
 // memory, instead of every subgroup re-reading its operands as in the direct
@@ -262,8 +264,6 @@ std::optional<SubgroupMatrixTiling> SelectStagedTiling(std::string_view arch, ui
   }
   return SubgroupMatrixTiling{64, 64, /*split_k=*/1, /*sg_grid_m=*/4, /*sg_grid_n=*/4, /*tile_k=*/64};
 }
-
-}  // namespace
 
 // Conv staged tiling: 128x64 output tiles on an 8x2 grid of subgroups (512
 // invocations, 2x2 subgroup matrices each) sharing each 32 deep im2col A slice
