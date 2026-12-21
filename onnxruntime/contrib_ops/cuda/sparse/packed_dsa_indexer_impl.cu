@@ -94,7 +94,7 @@ __global__ void DsaPrepareKernel(const T* query, const T* key, const int32_t* cu
   }
   float k = ToFloat(key[static_cast<int64_t>(t) * head_size + tid]);
   if (fp8_round) k = RoundE4M3(k, Pow2BlockScale(BlockMax(fabsf(k), red)));
-  if (pos < capacity) key_state[(static_cast<int64_t>(b) * capacity + pos) * head_size + tid] = FromFloat<T>(k);
+  if (pos >= 0 && pos < capacity) key_state[(static_cast<int64_t>(b) * capacity + pos) * head_size + tid] = FromFloat<T>(k);
   for (int h = 0; h < num_heads; ++h) {
     const int64_t offset = (static_cast<int64_t>(t) * num_heads + h) * head_size + tid;
     float q = ToFloat(query[offset]);
@@ -115,9 +115,9 @@ __global__ void __launch_bounds__(kScoreThreads)
   __shared__ float ws[kHeads];
   const int qi = blockIdx.y;
   const int t = q0 + qi;
-  const int64_t count = static_cast<int64_t>(positions[t]) + 1;
-  if (count <= topk) return;
-  const int visible = static_cast<int>(min(count, capacity));
+  // Must match DsaSelectKernel: only queries with more than topk visible keys need scores.
+  const int visible = static_cast<int>(max(min(static_cast<int64_t>(positions[t]) + 1, capacity), int64_t{0}));
+  if (visible <= topk) return;
   const int j0 = blockIdx.x * kScoreThreads;
   if (j0 >= visible) return;
   for (int i = threadIdx.x; i < kHeads * kHeadSize; i += kScoreThreads) {
@@ -163,7 +163,7 @@ __global__ void __launch_bounds__(kSelectThreads)
   __shared__ int s_remaining;
   const int qi = blockIdx.x;
   const int t = q0 + qi;
-  const int visible = static_cast<int>(min(static_cast<int64_t>(positions[t]) + 1, capacity));
+  const int visible = static_cast<int>(max(min(static_cast<int64_t>(positions[t]) + 1, capacity), int64_t{0}));
   int32_t* out = selected + static_cast<int64_t>(t) * topk;
   if (visible <= topk) {
     for (int i = threadIdx.x; i < topk; i += kSelectThreads) out[i] = i < visible ? i : -1;
@@ -326,7 +326,7 @@ __global__ void DsaCaptureKeysKernel(const int32_t* cu, const int32_t* past, con
   const int64_t pos = static_cast<int64_t>(past[b]) + slot;
   T* dst = state_update + (static_cast<int64_t>(b) * capacity + slot) * head_size;
   for (int i = threadIdx.x; i < head_size; i += blockDim.x) {
-    dst[i] = (slot < count && pos < state_capacity)
+    dst[i] = (slot < count && pos >= 0 && pos < state_capacity)
                  ? key_state[(static_cast<int64_t>(b) * state_capacity + pos) * head_size + i]
                  : FromFloat<T>(0.0f);
   }

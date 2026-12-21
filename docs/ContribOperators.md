@@ -39,6 +39,7 @@ Do not modify directly.*
   * <a href="#com.microsoft.ExpandDims">com.microsoft.ExpandDims</a>
   * <a href="#com.microsoft.FastGelu">com.microsoft.FastGelu</a>
   * <a href="#com.microsoft.FastWalshHadamard">com.microsoft.FastWalshHadamard</a>
+  * <a href="#com.microsoft.Fp8BlockRoundTrip">com.microsoft.Fp8BlockRoundTrip</a>
   * <a href="#com.microsoft.FusedConv">com.microsoft.FusedConv</a>
   * <a href="#com.microsoft.FusedGemm">com.microsoft.FusedGemm</a>
   * <a href="#com.microsoft.FusedMatMul">com.microsoft.FusedMatMul</a>
@@ -47,6 +48,7 @@ Do not modify directly.*
   * <a href="#com.microsoft.GatedDeltaNet">com.microsoft.GatedDeltaNet</a>
   * <a href="#com.microsoft.GatedDeltaNetMixer">com.microsoft.GatedDeltaNetMixer</a>
   * <a href="#com.microsoft.GatedDeltaNetStateReplay">com.microsoft.GatedDeltaNetStateReplay</a>
+  * <a href="#com.microsoft.GatedGroupRMSNorm">com.microsoft.GatedGroupRMSNorm</a>
   * <a href="#com.microsoft.GatedLowRankUpdate">com.microsoft.GatedLowRankUpdate</a>
   * <a href="#com.microsoft.GatedRMSNorm">com.microsoft.GatedRMSNorm</a>
   * <a href="#com.microsoft.GatedRelativePositionBias">com.microsoft.GatedRelativePositionBias</a>
@@ -100,6 +102,7 @@ Do not modify directly.*
   * <a href="#com.microsoft.NhwcMaxPool">com.microsoft.NhwcMaxPool</a>
   * <a href="#com.microsoft.PackedAttention">com.microsoft.PackedAttention</a>
   * <a href="#com.microsoft.PackedAttentionProjection">com.microsoft.PackedAttentionProjection</a>
+  * <a href="#com.microsoft.PackedDsaIndexer">com.microsoft.PackedDsaIndexer</a>
   * <a href="#com.microsoft.PackedMultiHeadAttention">com.microsoft.PackedMultiHeadAttention</a>
   * <a href="#com.microsoft.PackedSparseAttentionIndexer">com.microsoft.PackedSparseAttentionIndexer</a>
   * <a href="#com.microsoft.PackedSparseAttentionIndexerMerge">com.microsoft.PackedSparseAttentionIndexerMerge</a>
@@ -150,6 +153,7 @@ Do not modify directly.*
   * <a href="#com.microsoft.SparsePagedAttention">com.microsoft.SparsePagedAttention</a>
   * <a href="#com.microsoft.SparseToDenseMatMul">com.microsoft.SparseToDenseMatMul</a>
   * <a href="#com.microsoft.SpeculativePrefixCommit">com.microsoft.SpeculativePrefixCommit</a>
+  * <a href="#com.microsoft.SquaredRelu">com.microsoft.SquaredRelu</a>
   * <a href="#com.microsoft.SwiGLU">com.microsoft.SwiGLU</a>
   * <a href="#com.microsoft.Tokenizer">com.microsoft.Tokenizer</a>
   * <a href="#com.microsoft.TorchEmbedding">com.microsoft.TorchEmbedding</a>
@@ -160,6 +164,7 @@ Do not modify directly.*
   * <a href="#com.microsoft.VarlenCausalConvWithState">com.microsoft.VarlenCausalConvWithState</a>
   * <a href="#com.microsoft.VarlenNGramHashMapping">com.microsoft.VarlenNGramHashMapping</a>
   * <a href="#com.microsoft.WhisperBeamSearch">com.microsoft.WhisperBeamSearch</a>
+  * <a href="#com.microsoft.WideResidualNorm">com.microsoft.WideResidualNorm</a>
   * <a href="#com.microsoft.WordConvEmbedding">com.microsoft.WordConvEmbedding</a>
   * <sub>experimental</sub> <a href="#com.microsoft.IsAllFinite">com.microsoft.IsAllFinite</a>
   * <sub>experimental</sub> <a href="#com.microsoft.QEmbedLayerNormalization">com.microsoft.QEmbedLayerNormalization</a>
@@ -2385,6 +2390,47 @@ This version of the operator has been available since version 1 of the 'com.micr
 </dl>
 
 
+### <a name="com.microsoft.Fp8BlockRoundTrip"></a><a name="com.microsoft.fp8blockroundtrip">**com.microsoft.Fp8BlockRoundTrip**</a>
+
+  Rounds each contiguous block of block_size values along the last axis to float8 E4M3 and back.
+  
+  Each block uses one shared power-of-two scale s, the smallest power of two with max(|x|) / s <= 448 (an E8M0 / UE8M0
+  scale); Y = E4M3(X / s) * s with round-to-nearest-even, in the input type. A block of zeros stays zero. This emulates
+  FP8 caches and activations that keep the rounded values in a wider type.
+
+#### Version
+
+This version of the operator has been available since version 1 of the 'com.microsoft' operator set.
+
+#### Attributes
+
+<dl>
+<dt><tt>block_size</tt> : int</dt>
+<dd>Values per scale block along the last axis; a multiple of 32.</dd>
+</dl>
+
+#### Inputs
+
+<dl>
+<dt><tt>X</tt> : T</dt>
+<dd>Input with a last dimension divisible by block_size.</dd>
+</dl>
+
+#### Outputs
+
+<dl>
+<dt><tt>Y</tt> : T</dt>
+<dd>Rounded values, same shape and type as X.</dd>
+</dl>
+
+#### Type Constraints
+
+<dl>
+<dt><tt>T</tt> : tensor(float), tensor(float16), tensor(bfloat16)</dt>
+<dd>Float tensors.</dd>
+</dl>
+
+
 ### <a name="com.microsoft.FusedConv"></a><a name="com.microsoft.fusedconv">**com.microsoft.FusedConv**</a>
 
   The fused convolution operator schema is the same as Conv besides it includes an attribute
@@ -3042,6 +3088,55 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>State and capsule tensors are FP32.</dd>
 <dt><tt>TI</tt> : tensor(int64)</dt>
 <dd>CPU replay metadata is int64.</dd>
+</dl>
+
+
+### <a name="com.microsoft.GatedGroupRMSNorm"></a><a name="com.microsoft.gatedgrouprmsnorm">**com.microsoft.GatedGroupRMSNorm**</a>
+
+  RMS normalization of a SiLU-gated input over contiguous groups of the last axis (normalization after the gate):
+  
+    T[..., i] = X[..., i] * Z[..., i] * sigmoid(Z[..., i])
+    Y[..., i] = T[..., i] / sqrt(mean_{j in group(i)} T[..., j]^2 + epsilon) * scale[i]
+  
+  group_size must divide the last dimension, which must equal the length of scale. All arithmetic is float32; Y is
+  rounded once to T.
+
+#### Version
+
+This version of the operator has been available since version 1 of the 'com.microsoft' operator set.
+
+#### Attributes
+
+<dl>
+<dt><tt>epsilon</tt> : float</dt>
+<dd>Epsilon of the RMS normalization.</dd>
+<dt><tt>group_size</tt> : int</dt>
+<dd>Elements per normalization group (a multiple of 32, at most 256).</dd>
+</dl>
+
+#### Inputs
+
+<dl>
+<dt><tt>X</tt> : T</dt>
+<dd>Input (..., D).</dd>
+<dt><tt>Z</tt> : T</dt>
+<dd>Gate input with the shape of X.</dd>
+<dt><tt>scale</tt> : T</dt>
+<dd>Per-channel weight (D).</dd>
+</dl>
+
+#### Outputs
+
+<dl>
+<dt><tt>Y</tt> : T</dt>
+<dd>Output with the shape of X.</dd>
+</dl>
+
+#### Type Constraints
+
+<dl>
+<dt><tt>T</tt> : tensor(float), tensor(float16), tensor(bfloat16)</dt>
+<dd>Float tensors.</dd>
 </dl>
 
 
@@ -5775,6 +5870,8 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Number of selected experts per token: 1..16 for legacy softmax routing, 1..32 with full router_weights; at most num_experts. Full-score selection compares routing scores in FP32, with lower expert IDs for ties, and the order +infinity > finite > -infinity > NaN.</dd>
 <dt><tt>normalize_routing_weights</tt> : int</dt>
 <dd>Whether to renormalize selected mixing values (or legacy softmax probabilities). Full-score normalization uses selected-rank FP32 summation and multiplication by its reciprocal (division by the sum plus routing_epsilon when routing_epsilon > 0), or zero coefficients when that denominator is zero.</dd>
+<dt><tt>relu2_softcap</tt> : float</dt>
+<dd>When > 0, relu2 uses the soft-clamped relu(c * tanh(x / c))^2 with c = relu2_softcap.</dd>
 <dt><tt>routed_scaling_factor</tt> : float</dt>
 <dd>Post-normalization multiplier applied to selected FP32 routing weights before expert aggregation. Requires router_weights; legacy softmax routing only accepts the default 1.0.</dd>
 <dt><tt>routing_epsilon</tt> : float</dt>
@@ -6506,6 +6603,101 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Activation BF16 type.</dd>
 <dt><tt>TU8</tt> : tensor(uint8)</dt>
 <dd>Packed weight bytes in the ORT packed-weight format.</dd>
+</dl>
+
+
+### <a name="com.microsoft.PackedDsaIndexer"></a><a name="com.microsoft.packeddsaindexer">**com.microsoft.PackedDsaIndexer**</a>
+
+  Token-level DeepSeek-style sparse attention (DSA) indexer for packed, continuous-batching inputs.
+  
+  For request b, the rows [cumulative_sequence_lengths[b], cumulative_sequence_lengths[b + 1]) of query, key and
+  head_weights are its new tokens at request-local positions past_sequence_lengths[b] + i. Each new token's key is
+  written to key_state[b, position] (positions at or beyond state_capacity are not written). A query at position p sees
+  the p + 1 keys [0, p]. When p + 1 <= index_topk it selects all of them; otherwise it selects the index_topk positions
+  with the highest score
+  
+    score(p, j) = scale * sum_h head_weights[h] * max(0, dot(query_h, key_state[b, j]))
+  
+  where equal scores prefer the smaller position. selected_indices holds the request-local positions in ascending
+  order (directly consumable by SparsePagedAttention with attention_mode='selected_only' and selected_kv_source='main'),
+  padded with -1; selected_counts holds the number of used entries.
+  
+  When fp8_round=1, each query head vector and each key is first rounded to float8 E4M3 with one shared power-of-two
+  scale per head_size values, the smallest power of two s with max(|x|) / s <= 448, and kept in the activation type.
+  Scores accumulate in float32.
+  
+  past_kv_buffer and past_state_lengths only carry an Engine-managed fixed indexer state contract. present_kv_buffer
+  is a copy of past_kv_buffer, and present_state_lengths[b] = [past_sequence_lengths[b] + new_tokens, 0].
+  key_state inputs and outputs may alias.
+
+#### Version
+
+This version of the operator has been available since version 1 of the 'com.microsoft' operator set.
+
+#### Attributes
+
+<dl>
+<dt><tt>fp8_round</tt> : int</dt>
+<dd>Round queries and keys to E4M3 with a power-of-two scale per head before use.</dd>
+<dt><tt>index_topk</tt> : int (required)</dt>
+<dd>Number of key positions selected per query when more are visible.</dd>
+<dt><tt>scale</tt> : float</dt>
+<dd>Score multiplier.</dd>
+<dt><tt>state_capacity</tt> : int (required)</dt>
+<dd>Capacity (positions) of key_state per request.</dd>
+<dt><tt>state_update_capacity</tt> : int</dt>
+<dd>Keys captured per request for a partial-acceptance replay (0 disables state_update).</dd>
+</dl>
+
+#### Inputs (6 - 10)
+
+<dl>
+<dt><tt>query</tt> : T</dt>
+<dd>Packed queries (total_tokens, num_heads * head_size).</dd>
+<dt><tt>key</tt> : T</dt>
+<dd>Packed keys of the new tokens (total_tokens, head_size).</dd>
+<dt><tt>head_weights</tt> : T</dt>
+<dd>Per-head score weights (total_tokens, num_heads).</dd>
+<dt><tt>cumulative_sequence_lengths</tt> : M</dt>
+<dd>Packed request offsets (batch_size + 1).</dd>
+<dt><tt>past_sequence_lengths</tt> : M</dt>
+<dd>Tokens already processed per request (batch_size).</dd>
+<dt><tt>past_key_state</tt> : T</dt>
+<dd>Key state (batch_size, state_capacity, head_size).</dd>
+<dt><tt>past_kv_buffer</tt> (optional) : T</dt>
+<dd>Opaque carried state (batch_size, n, head_size).</dd>
+<dt><tt>past_state_lengths</tt> (optional) : M</dt>
+<dd>Opaque carried lengths (batch_size, 2).</dd>
+<dt><tt>attention_metadata</tt> (optional) : M</dt>
+<dd>Optional CPU bounds [max_query_len, 0, max_total_len, 0, max_total_len]; accepted for interface compatibility (the CUDA kernel sizes its score scratch from state_capacity).</dd>
+<dt><tt>capture_count</tt> (optional) : M</dt>
+<dd>Device (batch_size) int32; required when state_update_capacity > 0. Request b captures its first min(capture_count[b], state_update_capacity, sequence_length) stored keys.</dd>
+</dl>
+
+#### Outputs (3 - 6)
+
+<dl>
+<dt><tt>selected_indices</tt> : M</dt>
+<dd>Selected request-local positions (total_tokens, index_topk).</dd>
+<dt><tt>selected_counts</tt> : M</dt>
+<dd>Number of selected positions (total_tokens).</dd>
+<dt><tt>present_key_state</tt> : T</dt>
+<dd>Updated key state, same shape as past_key_state.</dd>
+<dt><tt>present_kv_buffer</tt> (optional) : T</dt>
+<dd>Copy of past_kv_buffer.</dd>
+<dt><tt>present_state_lengths</tt> (optional) : M</dt>
+<dd>Updated lengths (batch_size, 2).</dd>
+<dt><tt>state_update</tt> (optional) : T</dt>
+<dd>(batch_size, state_update_capacity, head_size): the captured keys exactly as appended to present_key_state (after FP8 rounding), zero beyond each request's capture count.</dd>
+</dl>
+
+#### Type Constraints
+
+<dl>
+<dt><tt>T</tt> : tensor(float16), tensor(bfloat16)</dt>
+<dd>Activation and key-state type.</dd>
+<dt><tt>M</tt> : tensor(int32)</dt>
+<dd>Index and length type.</dd>
 </dl>
 
 
@@ -7943,7 +8135,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>swiglu_fusion</tt> : int</dt>
 <dd>Gate/up layout for swiglu or geglu. 0: not fused (swiglu only), 1: fused and interleaved, 2: fused and not interleaved ([gate | up] for geglu).</dd>
 <dt><tt>swiglu_limit</tt> : float</dt>
-<dd>The limit used to clamp inputs in SwiGLU. It is infinite when limit is not provided. Does not affect GEGLU.</dd>
+<dd>The limit used to clamp inputs in SwiGLU. It is infinite when limit is not provided. Does not affect GEGLU. With activation_type='relu2' on CUDA, a finite positive value c selects the soft-clamped squared ReLU relu(c * tanh(x / c))^2.</dd>
 <dt><tt>swiglu_limit_after_activation</tt> : int</dt>
 <dd>When 1, clamp the activated gate instead of the gate input: min(gate * sigmoid(activation_alpha * gate), swiglu_limit) * (clamp(up, -swiglu_limit, swiglu_limit) + activation_beta). Requires activation_type='swiglu' and CUDA with INT4/INT8 or block-FP8 weights. Offload is unsupported. The default 0 preserves input clipping.</dd>
 <dt><tt>use_sparse_mixer</tt> : int</dt>
@@ -9850,6 +10042,46 @@ This version of the operator has been available since version 1 of the 'com.micr
 </dl>
 
 
+### <a name="com.microsoft.SquaredRelu"></a><a name="com.microsoft.squaredrelu">**com.microsoft.SquaredRelu**</a>
+
+  Squared ReLU with an optional smooth clamp, evaluated in float32 and rounded once to T:
+  
+    Y = relu(clamp * tanh(X / clamp))^2   when clamp > 0
+    Y = relu(X)^2                         otherwise
+
+#### Version
+
+This version of the operator has been available since version 1 of the 'com.microsoft' operator set.
+
+#### Attributes
+
+<dl>
+<dt><tt>clamp</tt> : float</dt>
+<dd>Soft clamp limit c (0 disables the clamp).</dd>
+</dl>
+
+#### Inputs
+
+<dl>
+<dt><tt>X</tt> : T</dt>
+<dd>Input tensor.</dd>
+</dl>
+
+#### Outputs
+
+<dl>
+<dt><tt>Y</tt> : T</dt>
+<dd>Output tensor, same shape and type as X.</dd>
+</dl>
+
+#### Type Constraints
+
+<dl>
+<dt><tt>T</tt> : tensor(float), tensor(float16), tensor(bfloat16)</dt>
+<dd>Float tensors.</dd>
+</dl>
+
+
 ### <a name="com.microsoft.SwiGLU"></a><a name="com.microsoft.swiglu">**com.microsoft.SwiGLU**</a>
 
   Clamped SwiGLU, the gated activation of a feed-forward or MoE expert block:
@@ -10570,6 +10802,70 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Constrain mask to integer types</dd>
 <dt><tt>V</tt> : tensor(float)</dt>
 <dd>Constrain cross_qk to float32 tensors.</dd>
+</dl>
+
+
+### <a name="com.microsoft.WideResidualNorm"></a><a name="com.microsoft.wideresidualnorm">**com.microsoft.WideResidualNorm**</a>
+
+  Fused update and normalized reads of a wide (multi-stream) residual. C residual streams of width H are kept as one
+  float32 tensor S of shape (N, C, H). The operator optionally writes a branch output into every stream and then
+  produces R normalized reads of the updated streams (R = number of rows of read_weights, 1 or 2):
+  
+    S'[n, c, h] = retain[c] * S[n, c, h] + write[c] * (update[n, h] + update_1[n, h])   (S' = S without update)
+    Z_r[n, h]  = sum_c read_weights[r, c] * S'[n, c, h]
+    Y_r[n, h]  = Z_r[n, h] / sqrt(mean_h(Z_r[n, :]^2) + epsilon) * norm_weights[r, h]
+  
+  update_1 is optional (zero when absent). All arithmetic is float32; each Y_r is rounded once to the type of
+  norm_weights. streams_out (S') may be omitted when it is not consumed.
+
+#### Version
+
+This version of the operator has been available since version 1 of the 'com.microsoft' operator set.
+
+#### Attributes
+
+<dl>
+<dt><tt>epsilon</tt> : float</dt>
+<dd>Epsilon of the RMS normalization.</dd>
+</dl>
+
+#### Inputs (3 - 7)
+
+<dl>
+<dt><tt>streams</tt> : tensor(float)</dt>
+<dd>Residual streams (N, C, H).</dd>
+<dt><tt>read_weights</tt> : tensor(float)</dt>
+<dd>Stream read weights (R, C).</dd>
+<dt><tt>norm_weights</tt> : T</dt>
+<dd>RMS norm weights (R, H); their type is the type of the reads.</dd>
+<dt><tt>update</tt> (optional) : U</dt>
+<dd>Optional branch output (N, H) written into every stream.</dd>
+<dt><tt>retain</tt> (optional) : tensor(float)</dt>
+<dd>Per-stream retention factors (C); required with update.</dd>
+<dt><tt>write</tt> (optional) : tensor(float)</dt>
+<dd>Per-stream write factors (C); required with update.</dd>
+<dt><tt>update_1</tt> (optional) : U</dt>
+<dd>Optional second branch output (N, H) added to update in float32.</dd>
+</dl>
+
+#### Outputs (1 - 3)
+
+<dl>
+<dt><tt>streams_out</tt> (optional) : tensor(float)</dt>
+<dd>Updated streams (N, C, H).</dd>
+<dt><tt>output_0</tt> : T</dt>
+<dd>First normalized read (N, H).</dd>
+<dt><tt>output_1</tt> (optional) : T</dt>
+<dd>Second normalized read (N, H) when R = 2.</dd>
+</dl>
+
+#### Type Constraints
+
+<dl>
+<dt><tt>T</tt> : tensor(float), tensor(float16), tensor(bfloat16)</dt>
+<dd>Type of the reads.</dd>
+<dt><tt>U</tt> : tensor(float), tensor(float16), tensor(bfloat16)</dt>
+<dd>Type of the update.</dd>
 </dl>
 
 

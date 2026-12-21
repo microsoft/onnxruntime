@@ -534,8 +534,9 @@ __device__ __forceinline__ float2 MqaUnpack(uint32_t bits) {
 }
 
 // An int8 cache (PER_TENSOR / PER_CHANNEL scales) is read back for current tokens too, as in the split kernel. Its
-// key scale is folded into the query fragments and its value scale applied to O, so the int8 tiles convert exactly to
-// the 16-bit operands of the same mma path.
+// key tiles are dequantized into the 16-bit operands (int8 * key scale stays within the range of the keys the cache
+// was quantized from, so the query is never rescaled and cannot overflow), and its value scale is applied to O in
+// FP32, so the int8 value tiles convert exactly to the 16-bit operands of the same mma path.
 template <typename T, typename TCACHE, int kHeadSize>
 __global__ void __launch_bounds__(kMqaThreads) SparsePagedAttentionMqaKernel(
     const T* __restrict__ query, const T* __restrict__ current_key, const T* __restrict__ current_value,
@@ -623,18 +624,6 @@ __global__ void __launch_bounds__(kMqaThreads) SparsePagedAttentionMqaKernel(
     qa[ks][1] = *reinterpret_cast<const uint32_t*>(q + (g + 8) * kHeadSize + c);
     qa[ks][2] = *reinterpret_cast<const uint32_t*>(q + g * kHeadSize + c + 8);
     qa[ks][3] = *reinterpret_cast<const uint32_t*>(q + (g + 8) * kHeadSize + c + 8);
-    if constexpr (kInt8) {
-      const float* ksc = k_scale + (k_per_channel ? kv_head_id * kHeadSize : 0);
-      const float s0 = ksc[k_per_channel ? c : 0];
-      const float s1 = ksc[k_per_channel ? c + 1 : 0];
-      const float s8 = ksc[k_per_channel ? c + 8 : 0];
-      const float s9 = ksc[k_per_channel ? c + 9 : 0];
-#pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const float2 v = MqaUnpack<kBf16>(qa[ks][i]);
-        qa[ks][i] = i < 2 ? MqaPack<kBf16>(v.x * s0, v.y * s1) : MqaPack<kBf16>(v.x * s8, v.y * s9);
-      }
-    }
   }
 
   float o[kNTiles][4];
@@ -703,8 +692,10 @@ __global__ void __launch_bounds__(kMqaThreads) SparsePagedAttentionMqaKernel(
     __syncthreads();
 
     if constexpr (kInt8) {
-      // 16 int8 values per load, converted exactly to the 16-bit tile (scales are applied outside the mma).
+      // 16 int8 values per load; keys are dequantized into the 16-bit tile, values converted exactly (their scale
+      // is applied to O).
       constexpr int kChunks8 = kHeadSize / 16;
+      const float* ksc = k_scale + (k_per_channel ? kv_head_id * kHeadSize : 0);
       for (int i = tid; i < kMqaTileKeys * kChunks8; i += kMqaThreads) {
         const int r = i / kChunks8;
         const int c = (i - r * kChunks8) * 16;
@@ -717,7 +708,9 @@ __global__ void __launch_bounds__(kMqaThreads) SparsePagedAttentionMqaKernel(
         uint32_t vw[8];
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-          kw[j] = MqaPack<kBf16>(static_cast<float>(k8[2 * j]), static_cast<float>(k8[2 * j + 1]));
+          const float ks0 = __ldg(ksc + (k_per_channel ? c + 2 * j : 0));
+          const float ks1 = __ldg(ksc + (k_per_channel ? c + 2 * j + 1 : 0));
+          kw[j] = MqaPack<kBf16>(static_cast<float>(k8[2 * j]) * ks0, static_cast<float>(k8[2 * j + 1]) * ks1);
           vw[j] = MqaPack<kBf16>(static_cast<float>(v8[2 * j]), static_cast<float>(v8[2 * j + 1]));
         }
         uint4* kd = reinterpret_cast<uint4*>(k_tile + r * kRowStride + c);
@@ -884,8 +877,8 @@ __global__ void __launch_bounds__(kMqaThreads) SparsePagedAttentionMqaKernel(
 
 bool CanUseSparsePagedAttentionMqa(const contrib::PagedAttentionParameters& parameters,
                                    SparseAttentionMode attention_mode, SelectedKvSource selected_kv_source,
-                                   bool has_head_sink, bool cache_matches_activation, int device_sm) {
-  return cache_matches_activation && device_sm >= 80 && attention_mode == SparseAttentionMode::kSelectedOnly &&
+                                   bool has_head_sink, bool cache_supported, int device_sm) {
+  return cache_supported && device_sm >= 80 && attention_mode == SparseAttentionMode::kSelectedOnly &&
          selected_kv_source == SelectedKvSource::kMain && !has_head_sink && parameters.softcap == 0.0f &&
          parameters.head_size == kMqaHeadSize && parameters.kv_num_heads > 0 &&
          parameters.num_heads == kMqaGroupHeads * parameters.kv_num_heads;

@@ -5179,7 +5179,9 @@ __global__ __launch_bounds__(KW * 32, (kAlignedRecordWindow ? (1024 / (KW * 32))
                : (p.down_scales ? __ldg(p.down_scales + tile.expert) : 1.0f);
       const auto rounded = __float2bfloat16_rn(sum * exp_scale);
       if constexpr (kFc1) {
-        const float value = __bfloat162float(rounded);
+        const float raw_value = __bfloat162float(rounded);
+        const float value =
+            p.relu2_softcap > 0.0f ? p.relu2_softcap * tanhf(raw_value / p.relu2_softcap) : raw_value;
         const float positive = value < 0.f ? 0.f : value;
         output[static_cast<int64_t>(routes[column]) * n + base + row] =
             __float2bfloat16_rn(positive * positive);
@@ -5327,7 +5329,9 @@ __global__ __launch_bounds__(256, 2) void MoEPackedReluIq2PrefillTcKernel(
             const auto write_elem = [&](int out_row, float sum) {
               const auto rounded = __float2bfloat16_rn(sum * exp_scale);
               if constexpr (kFc1) {
-                const float value = __bfloat162float(rounded);
+                const float raw_value = __bfloat162float(rounded);
+                const float value =
+                    p.relu2_softcap > 0.0f ? p.relu2_softcap * tanhf(raw_value / p.relu2_softcap) : raw_value;
                 const float positive = value < 0.f ? 0.f : value;
                 output[static_cast<int64_t>(route) * n + out_row] =
                     __float2bfloat16_rn(positive * positive);

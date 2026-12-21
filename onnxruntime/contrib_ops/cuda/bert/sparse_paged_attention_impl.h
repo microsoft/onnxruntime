@@ -28,15 +28,15 @@ int ComputeSparsePagedAttentionSplits(
     int max_candidate_count,
     int multi_processor_count);
 
-// Whether the tensor-core path for selected-only attention over 16-bit caches with 16 query heads per KV head
-// applies. It needs its own split count (ComputeSparsePagedAttentionMqaSplits) because one block serves a whole
+// Whether the tensor-core path for selected-only attention over 16-bit or INT8 caches with 16 query heads per KV
+// head applies. It needs its own split count (ComputeSparsePagedAttentionMqaSplits) because one block serves a whole
 // head group.
 bool CanUseSparsePagedAttentionMqa(
     const contrib::PagedAttentionParameters& parameters,
     SparseAttentionMode attention_mode,
     SelectedKvSource selected_kv_source,
     bool has_head_sink,
-    bool cache_matches_activation,
+    bool cache_supported,
     int device_sm);
 
 int ComputeSparsePagedAttentionMqaSplits(

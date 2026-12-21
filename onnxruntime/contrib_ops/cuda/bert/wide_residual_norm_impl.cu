@@ -345,14 +345,27 @@ Status LaunchGatedGroupRMSNorm(cudaStream_t stream, const T* input, const T* gat
     case 64:
       GGRN_LAUNCH(2);
       break;
+    case 96:
+      GGRN_LAUNCH(3);
+      break;
     case 128:
       GGRN_LAUNCH(4);
+      break;
+    case 160:
+      GGRN_LAUNCH(5);
+      break;
+    case 192:
+      GGRN_LAUNCH(6);
+      break;
+    case 224:
+      GGRN_LAUNCH(7);
       break;
     case 256:
       GGRN_LAUNCH(8);
       break;
     default:
-      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "GatedGroupRMSNorm: group_size must be 32, 64, 128 or 256.");
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "GatedGroupRMSNorm: group_size must be a multiple of 32 in [32, 256].");
   }
 #undef GGRN_LAUNCH
   return CUDA_CALL(cudaGetLastError());

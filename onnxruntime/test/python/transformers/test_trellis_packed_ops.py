@@ -1915,8 +1915,18 @@ def _make_cptc_moe_bank(rng, num_experts: int, rate: float, k: int, n: int):
 
 
 def _cptc_moe_model(
-    num_experts, hidden, inter, top_k, dtype, types, row_bytes, initializers=None, activation_type="swiglu"
+    num_experts,
+    hidden,
+    inter,
+    top_k,
+    dtype,
+    types,
+    row_bytes,
+    initializers=None,
+    activation_type="swiglu",
+    relu2_softcap=0.0,
 ):
+    relu2 = activation_type == "relu2"
     attrs = {
         "k": top_k,
         "normalize_routing_weights": 1,
@@ -1928,10 +1938,14 @@ def _cptc_moe_model(
     if activation_type == "situ":
         attrs["situ_beta"] = 4.0
         attrs["situ_linear_beta"] = 25.0
+    if relu2_softcap > 0.0:
+        attrs["relu2_softcap"] = relu2_softcap
     nodes = [
         helper.make_node("Cast", ["X_f32"], ["X"], to=dtype),
         helper.make_node("Cast", ["R_f32"], ["R"], to=dtype),
-        helper.make_node("MoEPacked", ["X", "R", "G", "U", "D"], ["Y"], domain="com.microsoft", **attrs),
+        helper.make_node(
+            "MoEPacked", ["X", "R", "G", "" if relu2 else "U", "D"], ["Y"], domain="com.microsoft", **attrs
+        ),
         helper.make_node("Cast", ["Y"], ["Y_f32"], to=TensorProto.FLOAT),
     ]
     inputs = [
@@ -1944,6 +1958,8 @@ def _cptc_moe_model(
             helper.make_tensor_value_info("U", TensorProto.UINT8, [num_experts, inter, row_bytes[0]]),
             helper.make_tensor_value_info("D", TensorProto.UINT8, [num_experts, hidden, row_bytes[1]]),
         ]
+        if relu2:
+            del inputs[3]
     graph = helper.make_graph(
         nodes, "cptc_moe_test", inputs, [helper.make_tensor_value_info("Y_f32", TensorProto.FLOAT, ["M", hidden])]
     )
@@ -1956,7 +1972,7 @@ def _cptc_moe_model(
     )
 
 
-def _cptc_moe_reference(x, logits, gate, up, down, top_k, dtype, activation_type="swiglu"):
+def _cptc_moe_reference(x, logits, gate, up, down, top_k, dtype, activation_type="swiglu", relu2_softcap=0.0):
     x = _round_activation(x, dtype)
     logits = _round_activation(logits, dtype)
     probs = np.exp(logits - logits.max(axis=1, keepdims=True))
@@ -1968,6 +1984,12 @@ def _cptc_moe_reference(x, logits, gate, up, down, top_k, dtype, activation_type
     for r in range(x.shape[0]):
         for rank, e in enumerate(experts[r]):
             g = _round_activation(x[r] @ gate[e].T, dtype)
+            if activation_type == "relu2":
+                if relu2_softcap > 0.0:
+                    g = relu2_softcap * np.tanh(g / relu2_softcap)
+                act = _round_activation(np.maximum(g, 0.0) ** 2, dtype)
+                out[r] += scales[r, rank] * _round_activation(act @ down[e].T, dtype)
+                continue
             u = _round_activation(x[r] @ up[e].T, dtype)
             if activation_type == "situ":
                 sig = 1.0 / (1.0 + np.exp(-g))
@@ -2759,6 +2781,43 @@ for out in outputs:
                             ref = _cptc_moe_reference(x, logits, *dense, top_k, dtype, activation_type=act)
                             rel_rms = float(np.sqrt(np.mean((got - ref) ** 2) / (np.mean(ref**2) + 1e-12)))
                             self.assertLess(rel_rms, 2e-2)
+
+    def test_cptc_moe_relu2_decode_and_prefill(self):
+        """CPTC relu2 experts omit the up projection; cover decode, tiled prefill, and relu2_softcap."""
+        rng = np.random.default_rng(5155)
+        for rates in self.rates:
+            raw, dense = self._banks(rng, rates)
+            types = (_cptc_type(rates[0]), _cptc_type(rates[1]))
+            for softcap in (0.0, 0.5):
+                for dtype in (TensorProto.FLOAT16, TensorProto.BFLOAT16):
+                    model = _cptc_moe_model(
+                        self.num_experts,
+                        self.hidden,
+                        self.inter,
+                        self.top_k,
+                        dtype,
+                        types,
+                        (raw[0].shape[2], raw[2].shape[2]),
+                        activation_type="relu2",
+                        relu2_softcap=softcap,
+                    )
+                    sess = _create_session(model, "CUDAExecutionProvider")
+                    for rows in (1, 5, 160):
+                        with self.subTest(rates=rates, softcap=softcap, dtype=dtype, rows=rows):
+                            x = rng.normal(0, 0.3, (rows, self.hidden)).astype(np.float32)
+                            logits = rng.normal(0, 1, (rows, self.num_experts)).astype(np.float32)
+                            got = sess.run(None, {"X_f32": x, "R_f32": logits, "G": raw[0], "D": raw[2]})[0]
+                            ref = _cptc_moe_reference(
+                                x,
+                                logits,
+                                *dense,
+                                self.top_k,
+                                dtype,
+                                activation_type="relu2",
+                                relu2_softcap=softcap,
+                            )
+                            rel_rms = float(np.sqrt(np.mean((got - ref) ** 2) / (np.mean(ref**2) + 1e-12)))
+                            self.assertLess(rel_rms, 3e-2)
 
     def test_cptc_moe_split_fc1_decode_parity(self):
         """hidden >= inter selects split FC1 decode kernels; compare them with the fused FC1 kernel."""

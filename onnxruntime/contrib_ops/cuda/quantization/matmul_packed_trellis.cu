@@ -48,19 +48,24 @@ bool CanUseSm90TrellisCublasPrefill(int sm_arch, int k, int n, int rows, int act
 constexpr int kDequant2DStride = 129;  // 128 + 1 float: gcd(129, 32) == 1 -> zero bank conflicts on rows & cols
 constexpr size_t kDequant2DSmemBytes = 128 * kDequant2DStride * sizeof(float);
 
+// MatMulPacked accepts code buffers at any byte offset, so tiles that are not 4-byte aligned use byte loads.
 template <int kRateCode>
-__device__ __forceinline__ void ExtractTileStatesForRate(const uint32_t* tw, int lane, uint32_t& s0, uint32_t& s1,
+__device__ __forceinline__ void ExtractTileStatesForRate(const uint8_t* tw, int lane, uint32_t& s0, uint32_t& s1,
                                                          uint32_t& s2, uint32_t& s3, uint32_t& s4, uint32_t& s5,
                                                          uint32_t& s6, uint32_t& s7) {
   const trellis::LaneBitMeta<kRateCode> meta(lane);
   uint32_t words[trellis::LaneBitMeta<kRateCode>::kLoadWords];
-  trellis::LoadLaneWordsAligned<kRateCode>(tw, meta, words);
+  if ((reinterpret_cast<uintptr_t>(tw) & 3u) == 0) {
+    trellis::LoadLaneWordsAligned<kRateCode>(reinterpret_cast<const uint32_t*>(tw), meta, words);
+  } else {
+    trellis::LoadLaneWordsUnaligned<kRateCode>(tw, meta, words);
+  }
   trellis::ExtractTileStates<kRateCode>(words, meta, s0, s1, s2, s3, s4, s5, s6, s7);
 }
 
 template <typename CudaT, bool kIsCptc>
 __global__ void __launch_bounds__(256, 3) DequantTrellis2DHadamardKernel(
-    const uint32_t* __restrict__ codes,
+    const uint8_t* __restrict__ codes,
     const float* __restrict__ pre,
     const float* __restrict__ post,
     bool had_in,
@@ -96,7 +101,7 @@ __global__ void __launch_bounds__(256, 3) DequantTrellis2DHadamardKernel(
 #pragma unroll 1
   for (int kt_l = 0; kt_l < 8; ++kt_l) {
     const int64_t tile_idx = static_cast<int64_t>(kb * 8 + kt_l) * n_tiles + nt;
-    const uint32_t* tw = codes + tile_idx * tile_words;
+    const uint8_t* tw = codes + tile_idx * tile_words * 4;
     uint32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0, s4 = 0, s5 = 0, s6 = 0, s7 = 0;
     switch (rate_code) {
       case 1:
@@ -268,7 +273,7 @@ Status LaunchDequant2DDispatch(cudaStream_t stream, int rate_code, const uint8_t
   ORT_RETURN_IF_ERROR(PrepareDequant2DSmem<kKernel>());
   const unsigned int grid = static_cast<unsigned int>((n / 128) * (k / 128));
   kKernel<<<grid, 256, kDequant2DSmemBytes, stream>>>(
-      reinterpret_cast<const uint32_t*>(codes), pre, post, had_in, had_out, rate_code, tile_words, k, n, w_out);
+      codes, pre, post, had_in, had_out, rate_code, tile_words, k, n, w_out);
   return CUDA_CALL(cudaGetLastError());
 }
 
@@ -334,10 +339,6 @@ trellis::MatrixView MakeGroupMemberView(const MatMulPackedGroupMember& m, int k)
 
 size_t ComputeChunkWorkspaceBytes(const MatMulPackedTrellisParams& p, int rows) {
   if (rows <= 0) return 0;
-  if (CanUseSm90TrellisCublasPrefill(p.sm_arch, p.k, p.n, rows, p.activation_type)) {
-    const size_t w_bytes = static_cast<size_t>(p.n) * static_cast<size_t>(p.k) * sizeof(uint16_t);
-    return AlignUp256(w_bytes) + size_t{256};
-  }
   const trellis::DeviceInfo dev = MakeDeviceInfo(p.sm_count, p.sm_arch);
   size_t raw = 0;
   if (rows <= trellis::kMaxGemvRows) {
@@ -346,6 +347,10 @@ size_t ComputeChunkWorkspaceBytes(const MatMulPackedTrellisParams& p, int rows) 
     raw = trellis::GetCptcGemmWorkspaceBytes(dev, p.k, p.n, rows);
   } else {
     raw = trellis::GetGemmWorkspaceBytes(dev, p.k, p.n, rows);
+  }
+  // The cuBLAS prefill only serves BF16 activations, so the workspace covers both it and the trellis kernels.
+  if (CanUseSm90TrellisCublasPrefill(p.sm_arch, p.k, p.n, rows, p.activation_type)) {
+    raw = std::max(raw, static_cast<size_t>(p.n) * static_cast<size_t>(p.k) * sizeof(uint16_t));
   }
   return raw > 0 ? (AlignUp256(raw) + size_t{256}) : size_t{0};
 }
@@ -363,12 +368,10 @@ size_t ComputeGroupChunkWorkspaceBytes(const MatMulPackedGroupParams& p, int row
   }
   size_t max_bytes = 0;
   for (int i = 0; i < p.count; ++i) {
-    size_t raw = 0;
+    size_t raw = p.members[i].is_cptc ? trellis::GetCptcGemmWorkspaceBytes(dev, p.k, p.members[i].n, rows)
+                                      : trellis::GetGemmWorkspaceBytes(dev, p.k, p.members[i].n, rows);
     if (CanUseSm90TrellisCublasPrefill(p.sm_arch, p.k, p.members[i].n, rows, p.members[i].activation_type)) {
-      raw = static_cast<size_t>(p.members[i].n) * static_cast<size_t>(p.k) * sizeof(uint16_t);
-    } else {
-      raw = p.members[i].is_cptc ? trellis::GetCptcGemmWorkspaceBytes(dev, p.k, p.members[i].n, rows)
-                                 : trellis::GetGemmWorkspaceBytes(dev, p.k, p.members[i].n, rows);
+      raw = std::max(raw, static_cast<size_t>(p.members[i].n) * static_cast<size_t>(p.k) * sizeof(uint16_t));
     }
     if (raw == 0) return 0;
     max_bytes = std::max(max_bytes, raw);
@@ -403,13 +406,17 @@ Status DispatchMatMulPackedExl3(
           ? trellis::ElementType::kFloat32
           : (std::is_same_v<OutT, __nv_bfloat16> ? trellis::ElementType::kBFloat16 : trellis::ElementType::kFloat16);
   const trellis::EpilogueParams epilogue{p.activation_type, p.softcap, kInType};
+  // The cuBLAS prefill folds the FP32 pre/post scales into a materialized 16-bit weight; only BF16 keeps FP32 range
+  // there, so FP16 activations use the trellis kernels, which apply the scales in FP32.
+  constexpr bool kCublasPrefillType = std::is_same_v<CudaT, __nv_bfloat16>;
 
   constexpr int64_t kMaxChunkRows = 65535;
   for (int64_t m0 = 0; m0 < m; m0 += kMaxChunkRows) {
     const int chunk = static_cast<int>(std::min<int64_t>(kMaxChunkRows, m - m0));
     const CudaT* a_chunk = a + m0 * static_cast<int64_t>(p.k);
     OutT* y_chunk = y + m0 * static_cast<int64_t>(p.n);
-    if (cublas != nullptr && CanUseSm90TrellisCublasPrefill(p.sm_arch, p.k, p.n, chunk, p.activation_type)) {
+    if (kCublasPrefillType && cublas != nullptr &&
+        CanUseSm90TrellisCublasPrefill(p.sm_arch, p.k, p.n, chunk, p.activation_type)) {
       ORT_RETURN_IF_ERROR((RunSm90CublasTrellisPrefill<CudaT, OutT>(
           cublas, stream, p.is_cptc, p.rate_code, p.codes, p.pre, p.post, p.had_in, p.had_out,
           p.k, p.n, chunk, a_chunk, y_chunk, p.n, ws_aligned)));
@@ -448,6 +455,8 @@ Status DispatchMatMulPackedExl3Group(
   const trellis::DeviceInfo dev = MakeDeviceInfo(p.sm_count, p.sm_arch);
   constexpr trellis::ElementType kType =
       std::is_same_v<CudaT, __nv_bfloat16> ? trellis::ElementType::kBFloat16 : trellis::ElementType::kFloat16;
+  // See DispatchMatMulPackedExl3: the cuBLAS prefill is range-safe only for BF16 weights.
+  constexpr bool kCublasPrefillType = std::is_same_v<CudaT, __nv_bfloat16>;
 
   trellis::MatrixView views[kMaxTrellisGroupMembers]{};
   trellis::EpilogueParams epilogues[kMaxTrellisGroupMembers]{};
@@ -476,7 +485,8 @@ Status DispatchMatMulPackedExl3Group(
     } else {
       for (int i = 0; i < p.count; ++i) {
         const auto& gm = p.members[i];
-        if (cublas != nullptr && CanUseSm90TrellisCublasPrefill(p.sm_arch, p.k, gm.n, chunk, gm.activation_type)) {
+        if (kCublasPrefillType && cublas != nullptr &&
+            CanUseSm90TrellisCublasPrefill(p.sm_arch, p.k, gm.n, chunk, gm.activation_type)) {
           ORT_RETURN_IF_ERROR((RunSm90CublasTrellisPrefill<CudaT, CudaT>(
               cublas, stream, gm.is_cptc, gm.rate_code, gm.codes, gm.pre, gm.post, gm.had_in, gm.had_out,
               p.k, gm.n, chunk, a_chunk, static_cast<CudaT*>(outs[i]), static_cast<int>(out_strides[i]), ws_aligned)));

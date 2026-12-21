@@ -296,6 +296,7 @@ inline Plan SelectPlan(const Descriptor& desc, size_t smem_per_block_optin) {
     // and cutting the scan's per-chunk serial dependency chain by >2x for long small-batch prefills.
     // Keep SM121 (integrated LPDDR5X) on the fused SMEM chunked path to avoid workspace traffic.
     // Ada (SM 8.9, 99 KB opt-in smem, 128 SMs) fits the same tiles and gains the same prepare parallelism.
+    // Hopper (SM 9.x, 227 KB opt-in smem, HBM3) also gains from the split for long, narrow (batch x heads <= 64) scans.
     const int64_t longest_seq = (desc.total_tokens + batch - 1) / batch;
     const bool is_sm120_discrete =
         (desc.sm_major == 12 && desc.sm_minor == 0) || (desc.sm_major == 8 && desc.sm_minor == 9);

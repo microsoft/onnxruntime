@@ -3186,7 +3186,7 @@ Status LaunchQsaPackedSparseAttentionIndexerImpl(
     // state are already BF16; FP32/FP16 queries or key states always keep the exact scorer so their top-k selection
     // is not perturbed by BF16 rounding.
     static const bool tc_score =
-        ParseEnvironmentVariableWithDefault<bool>("ORT_PACKED_SPARSE_INDEXER_TC_SCORE", true);
+        ParseEnvironmentVariableWithDefault<bool>("ORT_PACKED_SPARSE_INDEXER_TC_SCORE", false);
     static const bool warp_heads =
         ParseEnvironmentVariableWithDefault<bool>("ORT_PACKED_SPARSE_INDEXER_WARP_HEADS", true);
     constexpr bool bf16_compute =

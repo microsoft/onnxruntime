@@ -11,6 +11,7 @@
 #pragma once
 
 #include <cublas_v2.h>
+#include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -151,19 +152,20 @@ __global__ void __launch_bounds__(256) ExtractExpertRangesKernel(
   }
 }
 
-// Pure streaming trellis -> flat [E, N, K] BF16 (CPTC, scaled by 1/32) or FP16 (EXL3, 4x Mul1) for active experts.
+// Pure streaming trellis -> flat [num_active, N, K] BF16 (CPTC, scaled by 1/32) or FP16 (EXL3, 4x Mul1); slot i holds
+// expert active_experts[i].
 template <typename GemmT, bool kIsCptc>
 __global__ void __launch_bounds__(256, 4) DequantMoETrellisPureKernel(
     const uint8_t* __restrict__ bank,
     int64_t exp_stride_bytes,
-    const int* __restrict__ exp_count,
+    const int* __restrict__ active_experts,
     int rate_code,
     int tile_words,
     int n,
     int k,
     GemmT* __restrict__ w_out) {
-  const int e = static_cast<int>(blockIdx.y);
-  if (exp_count[e] <= 0) return;
+  const int slot = static_cast<int>(blockIdx.y);
+  const int e = active_experts[slot];
 
   __shared__ uint16_t cptc_lut16[kIsCptc ? 128 : 1];
   __shared__ GemmT tile_sm[8][16][16];  // 4 KB SMEM
@@ -247,7 +249,7 @@ __global__ void __launch_bounds__(256, 4) DequantMoETrellisPureKernel(
 
   const int r = lane >> 1;
   const int h8 = (lane & 1) * 8;
-  GemmT* out_ptr = w_out + (static_cast<int64_t>(e) * n + nt * 16 + r) * k + kt * 16 + h8;
+  GemmT* out_ptr = w_out + (static_cast<int64_t>(slot) * n + nt * 16 + r) * k + kt * 16 + h8;
   *reinterpret_cast<uint4*>(out_ptr) = *reinterpret_cast<const uint4*>(&sm[r][h8]);
 }
 
@@ -523,26 +525,52 @@ __global__ void __launch_bounds__(256) PostHadamardFc2Kernel(
   }
 }
 
+// cublasGemmGroupedBatchedEx is available from CUDA 12.5; older toolkits always fall back to the tile kernels.
+#if defined(CUDA_VERSION) && CUDA_VERSION >= 12050
+#define ORT_MOE_TRELLIS_SM90_HAS_GROUPED_GEMM 1
+#else
+#define ORT_MOE_TRELLIS_SM90_HAS_GROUPED_GEMM 0
+#endif
+
+// Per-device state shared by all sessions. Only the cuBLAS handle and the small pinned staging arrays persist; the
+// large scratch (dequantized weights of the active experts, activations, metadata) is allocated per call in stream
+// order and released before returning, and every call drains its stream before releasing the mutex, so no buffer is
+// reused while earlier work is still in flight.
 struct Sm90GroupedState {
   std::mutex mu;
   cublasHandle_t cublas{nullptr};
-  void* d_scratch{nullptr};
-  size_t scratch_bytes{0};
   int* h_meta{nullptr};    // pinned [2 * kMaxSm90Experts]: exp_start, exp_count
-  void** h_ptrs{nullptr};  // pinned [3 * kMaxSm90Experts]: A, B, C pointer arrays
-  int* d_meta{nullptr};    // [2 * kMaxSm90Experts]
-  void** d_ptrs{nullptr};  // [3 * kMaxSm90Experts]
-  bool sm90_checked{false};
-  bool is_sm90{false};
+  void** h_ptrs{nullptr};  // pinned [9 * kMaxSm90Experts]: A, B, C pointer arrays of the three GEMMs
+  bool initialized{false};
+  bool checked{false};
+  bool supported{false};
 
-  ~Sm90GroupedState() {
-    if (d_scratch) cudaFree(d_scratch);
-    if (d_meta) cudaFree(d_meta);
-    if (d_ptrs) cudaFree(d_ptrs);
+  void Release() {
     if (h_meta) cudaFreeHost(h_meta);
     if (h_ptrs) cudaFreeHost(h_ptrs);
     if (cublas) cublasDestroy(cublas);
+    h_meta = nullptr;
+    h_ptrs = nullptr;
+    cublas = nullptr;
+    initialized = false;
   }
+
+  // All-or-nothing: on any failure every partial allocation is released so the next call retries from scratch.
+  bool Initialize() {
+    if (initialized) return true;
+    if (cublasCreate(&cublas) != CUBLAS_STATUS_SUCCESS) cublas = nullptr;
+    if (cublas == nullptr ||
+        cudaMallocHost(&h_meta, 2 * kMaxSm90Experts * sizeof(int)) != cudaSuccess ||
+        cudaMallocHost(&h_ptrs, 9 * kMaxSm90Experts * sizeof(void*)) != cudaSuccess) {
+      static_cast<void>(cudaGetLastError());
+      Release();
+      return false;
+    }
+    initialized = true;
+    return true;
+  }
+
+  ~Sm90GroupedState() { Release(); }
 };
 
 inline Sm90GroupedState& GetState(int dev) {
@@ -554,6 +582,7 @@ inline size_t AlignUp256(size_t n) {
   return (n + size_t{255}) & ~size_t{255};
 }
 
+#if ORT_MOE_TRELLIS_SM90_HAS_GROUPED_GEMM
 template <typename CudaT, bool kIsCptc>
 Status TryLaunchMoEPackedTrellisSm90GroupedPrefill(
     cudaStream_t stream,
@@ -585,15 +614,17 @@ Status TryLaunchMoEPackedTrellisSm90GroupedPrefill(
   Sm90GroupedState& st = GetState(dev);
   std::lock_guard<std::mutex> lk(st.mu);
 
-  if (!st.sm90_checked) {
-    int major = 0, minor = 0;
+  if (!st.checked) {
+    int major = 0, minor = 0, pools = 0;
     if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
-      st.is_sm90 = (major == 9 && minor == 0);
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+        cudaDeviceGetAttribute(&pools, cudaDevAttrMemoryPoolsSupported, dev) == cudaSuccess) {
+      st.supported = (major == 9 && minor == 0) && pools != 0;
     }
-    st.sm90_checked = true;
+    static_cast<void>(cudaGetLastError());
+    st.checked = true;
   }
-  if (!st.is_sm90) return Status::OK();
+  if (!st.supported || !st.Initialize()) return Status::OK();
 
   const int gate_rate = gguf_quant::TrellisBits(p.gate_type);
   const int down_rate = gguf_quant::TrellisBits(p.down_type);
@@ -608,57 +639,46 @@ Status TryLaunchMoEPackedTrellisSm90GroupedPrefill(
   const int E = p.num_experts;
   const int H = p.hidden_size;
   const int I = p.inter_size;
-  const size_t w_bytes = AlignUp256(static_cast<size_t>(E) * static_cast<size_t>(H) * static_cast<size_t>(I) * sizeof(GemmT));
-  const size_t x_bytes = AlignUp256(static_cast<size_t>(total_routes) * static_cast<size_t>(std::max(H, I)) * sizeof(GemmT));
+
+  // Every exit after work is enqueued drains the stream (so the shared handle and pinned arrays can be reused by the
+  // next caller) and returns the per-call scratch to the stream-ordered pool.
+  void* d_buf = nullptr;
+  auto cleanup = gsl::finally([&]() {
+    if (d_buf != nullptr) {
+      static_cast<void>(cudaFreeAsync(d_buf, stream));
+      static_cast<void>(cudaStreamSynchronize(stream));
+    }
+  });
+
+  // Phase 1: route metadata. [exp_start | exp_count | active_experts] ints, then the route->expert map.
+  const size_t meta_bytes = AlignUp256(3 * kMaxSm90Experts * sizeof(int));
+  const size_t r2e_bytes = AlignUp256(static_cast<size_t>(total_routes) * sizeof(int));
+  const size_t ptr_bytes = AlignUp256(9 * kMaxSm90Experts * sizeof(void*));
+  const size_t unsh_bytes = kUseRowShift ? AlignUp256(static_cast<size_t>(total_routes) * 3 * sizeof(int)) : size_t{0};
+  const size_t x_bytes =
+      AlignUp256(static_cast<size_t>(total_routes) * static_cast<size_t>(std::max(H, I)) * sizeof(GemmT));
   const size_t yg_bytes = AlignUp256(static_cast<size_t>(total_routes) * static_cast<size_t>(I) * sizeof(GemmT));
   const size_t yu_bytes = yg_bytes;
-  const size_t r2e_bytes = AlignUp256(static_cast<size_t>(total_routes) * sizeof(int));
-  const size_t unsh_bytes = kUseRowShift ? AlignUp256(static_cast<size_t>(total_routes) * 3 * sizeof(int)) : size_t{0};
-  const size_t needed = w_bytes + x_bytes + yg_bytes + yu_bytes + r2e_bytes + unsh_bytes;
+  const size_t fixed_bytes = meta_bytes + r2e_bytes + ptr_bytes + unsh_bytes + x_bytes + yg_bytes + yu_bytes;
 
-  if (st.cublas == nullptr) {
-    if (cublasCreate(&st.cublas) != CUBLAS_STATUS_SUCCESS) return Status::OK();
-  }
-  if (st.d_meta == nullptr) {
-    if (cudaMalloc(&st.d_meta, 2 * kMaxSm90Experts * sizeof(int)) != cudaSuccess ||
-        cudaMalloc(&st.d_ptrs, 9 * kMaxSm90Experts * sizeof(void*)) != cudaSuccess ||
-        cudaMallocHost(&st.h_meta, 2 * kMaxSm90Experts * sizeof(int)) != cudaSuccess ||
-        cudaMallocHost(&st.h_ptrs, 9 * kMaxSm90Experts * sizeof(void*)) != cudaSuccess) {
-      static_cast<void>(cudaGetLastError());
-      return Status::OK();
-    }
-  }
-  if (needed > st.scratch_bytes) {
-    size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b + st.scratch_bytes < needed + (2ULL << 30)) {
-      return Status::OK();
-    }
-    if (st.d_scratch != nullptr) {
-      CUDA_RETURN_IF_ERROR(cudaStreamSynchronize(stream));
-      cudaFree(st.d_scratch);
-      st.d_scratch = nullptr;
-      st.scratch_bytes = 0;
-    }
-    if (cudaMalloc(&st.d_scratch, needed) != cudaSuccess) {
-      static_cast<void>(cudaGetLastError());
-      return Status::OK();
-    }
-    st.scratch_bytes = needed;
+  // Weights are only materialized for the active experts, which are not known yet; bail out before enqueuing any work
+  // when even the weight-free scratch would leave less than 2 GiB of headroom.
+  size_t free_b = 0, total_b = 0;
+  if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < fixed_bytes + (2ULL << 30)) {
+    static_cast<void>(cudaGetLastError());
+    return Status::OK();
   }
 
-  auto* base = static_cast<uint8_t*>(st.d_scratch);
-  auto* d_w = reinterpret_cast<GemmT*>(base);
-  auto* d_x = reinterpret_cast<GemmT*>(base + w_bytes);
-  auto* d_yg = reinterpret_cast<GemmT*>(base + w_bytes + x_bytes);
-  auto* d_yu = reinterpret_cast<GemmT*>(base + w_bytes + x_bytes + yg_bytes);
-  auto* d_r2e = reinterpret_cast<int*>(base + w_bytes + x_bytes + yg_bytes + yu_bytes);
-  auto* d_unsh = kUseRowShift ? reinterpret_cast<int*>(base + w_bytes + x_bytes + yg_bytes + yu_bytes + r2e_bytes) : nullptr;
-  int* d_gate_unsh = d_unsh;
-  int* d_up_unsh = kUseRowShift ? (d_unsh + total_routes) : nullptr;
-  int* d_fc2_unsh = kUseRowShift ? (d_unsh + 2 * total_routes) : nullptr;
-
-  int* d_exp_start = st.d_meta;
-  int* d_exp_count = st.d_meta + kMaxSm90Experts;
+  void* d_meta_buf = nullptr;
+  if (cudaMallocAsync(&d_meta_buf, meta_bytes + r2e_bytes, stream) != cudaSuccess) {
+    static_cast<void>(cudaGetLastError());
+    return Status::OK();
+  }
+  d_buf = d_meta_buf;
+  int* d_exp_start = static_cast<int*>(d_meta_buf);
+  int* d_exp_count = d_exp_start + kMaxSm90Experts;
+  int* d_active = d_exp_start + 2 * kMaxSm90Experts;
+  int* d_r2e = reinterpret_cast<int*>(static_cast<uint8_t*>(d_meta_buf) + meta_bytes);
 
   // 1. Extract per-expert route ranges and route->expert map, copy 2*E ints to pinned host.
   ExtractExpertRangesKernel<0><<<1, 256, 0, stream>>>(tiles, d_num_tiles, E, d_exp_start, d_exp_count, d_r2e);
@@ -673,21 +693,57 @@ Status TryLaunchMoEPackedTrellisSm90GroupedPrefill(
   const int* h_count = st.h_meta + kMaxSm90Experts;
 
   int num_active = 0;
+  int64_t covered_routes = 0;
   int active_e[kMaxSm90Experts];
   int active_start[kMaxSm90Experts];
   int active_count[kMaxSm90Experts];
   for (int e = 0; e < E; ++e) {
     if (h_count[e] > 0) {
+      if (h_start[e] < 0 || static_cast<int64_t>(h_start[e]) + h_count[e] > total_routes) return Status::OK();
       active_e[num_active] = e;
       active_start[num_active] = h_start[e];
       active_count[num_active] = h_count[e];
+      covered_routes += h_count[e];
       ++num_active;
     }
   }
-  if (num_active == 0) {
-    handled = true;
+  // The gather/scatter kernels below process all num_rows * k routes, so partial tile sets (e.g. offload waves that
+  // cover only some routes) must use the tile kernels instead.
+  if (num_active == 0 || covered_routes != total_routes) return Status::OK();
+
+  // Phase 2: per-call scratch sized for the active experts only.
+  const size_t w_bytes =
+      AlignUp256(static_cast<size_t>(num_active) * static_cast<size_t>(H) * static_cast<size_t>(I) * sizeof(GemmT));
+  const size_t work_bytes = ptr_bytes + unsh_bytes + x_bytes + yg_bytes + yu_bytes + w_bytes;
+  if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < work_bytes + (2ULL << 30)) {
+    static_cast<void>(cudaGetLastError());
     return Status::OK();
   }
+  void* d_work = nullptr;
+  if (cudaMallocAsync(&d_work, work_bytes, stream) != cudaSuccess) {
+    static_cast<void>(cudaGetLastError());
+    return Status::OK();
+  }
+  auto work_cleanup = gsl::finally([&]() { static_cast<void>(cudaFreeAsync(d_work, stream)); });
+
+  auto* base = static_cast<uint8_t*>(d_work);
+  void** d_ptrs = reinterpret_cast<void**>(base);
+  base += ptr_bytes;
+  auto* d_unsh = kUseRowShift ? reinterpret_cast<int*>(base) : nullptr;
+  base += unsh_bytes;
+  auto* d_x = reinterpret_cast<GemmT*>(base);
+  base += x_bytes;
+  auto* d_yg = reinterpret_cast<GemmT*>(base);
+  base += yg_bytes;
+  auto* d_yu = reinterpret_cast<GemmT*>(base);
+  base += yu_bytes;
+  auto* d_w = reinterpret_cast<GemmT*>(base);
+  int* d_gate_unsh = d_unsh;
+  int* d_up_unsh = kUseRowShift ? (d_unsh + total_routes) : nullptr;
+  int* d_fc2_unsh = kUseRowShift ? (d_unsh + 2 * total_routes) : nullptr;
+
+  CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(d_active, active_e, static_cast<size_t>(num_active) * sizeof(int),
+                                       cudaMemcpyHostToDevice, stream));
 
   CUBLAS_RETURN_IF_ERROR(cublasSetStream(st.cublas, stream));
 
@@ -706,7 +762,7 @@ Status TryLaunchMoEPackedTrellisSm90GroupedPrefill(
   const int64_t gate_tile_bytes = static_cast<int64_t>(H / 16) * (I / 16) * gate_tw * 4;
   const int64_t down_tile_bytes = static_cast<int64_t>(I / 16) * (H / 16) * down_tw * 4;
 
-  const dim3 deq_grid(static_cast<unsigned int>(((I / 16) * (H / 16) + 7) / 8), static_cast<unsigned int>(E));
+  const dim3 deq_grid(static_cast<unsigned int>(((I / 16) * (H / 16) + 7) / 8), static_cast<unsigned int>(num_active));
 
   auto run_grouped_gemm = [&](int slot, int M_dim, int K_dim, GemmT* B_buf, GemmT* C_buf) -> Status {
     const size_t base_off = static_cast<size_t>(slot) * 3 * kMaxSm90Experts;
@@ -714,7 +770,6 @@ Status TryLaunchMoEPackedTrellisSm90GroupedPrefill(
     const void** hB = const_cast<const void**>(st.h_ptrs + base_off + kMaxSm90Experts);
     void** hC = st.h_ptrs + base_off + 2 * kMaxSm90Experts;
     for (int i = 0; i < num_active; ++i) {
-      const int e = active_e[i];
       const int st_r = active_start[i];
       m_arr[i] = M_dim;
       n_arr[i] = active_count[i];
@@ -722,13 +777,13 @@ Status TryLaunchMoEPackedTrellisSm90GroupedPrefill(
       lda[i] = K_dim;
       ldb[i] = K_dim;
       ldc[i] = M_dim;
-      hA[i] = d_w + static_cast<int64_t>(e) * M_dim * K_dim;
+      hA[i] = d_w + static_cast<int64_t>(i) * M_dim * K_dim;
       hB[i] = B_buf + static_cast<int64_t>(st_r) * K_dim;
       hC[i] = C_buf + static_cast<int64_t>(st_r) * M_dim;
     }
-    const void** dA = const_cast<const void**>(st.d_ptrs + base_off);
-    const void** dB = const_cast<const void**>(st.d_ptrs + base_off + kMaxSm90Experts);
-    void** dC = st.d_ptrs + base_off + 2 * kMaxSm90Experts;
+    const void** dA = const_cast<const void**>(d_ptrs + base_off);
+    const void** dB = const_cast<const void**>(d_ptrs + base_off + kMaxSm90Experts);
+    void** dC = d_ptrs + base_off + 2 * kMaxSm90Experts;
     CUDA_RETURN_IF_ERROR(
         cudaMemcpyAsync(dA, hA, static_cast<size_t>(num_active) * sizeof(void*), cudaMemcpyHostToDevice, stream));
     CUDA_RETURN_IF_ERROR(
@@ -744,7 +799,7 @@ Status TryLaunchMoEPackedTrellisSm90GroupedPrefill(
 
   // 2. FC1 gate: Dequant gate -> Gather+Rotate X (g_suh) -> Grouped GEMM -> d_yg.
   DequantMoETrellisPureKernel<GemmT, kIsCptc><<<deq_grid, 256, 0, stream>>>(
-      gate_bank, gate_stride, d_exp_count, gate_rate, gate_tw, I, H, d_w);
+      gate_bank, gate_stride, d_active, gate_rate, gate_tw, I, H, d_w);
   CUDA_RETURN_IF_ERROR(cudaGetLastError());
   if constexpr (kIsCptc) {
     const unsigned int g_grid = static_cast<unsigned int>((total_routes * (H / 128) + 7) / 8);
@@ -760,7 +815,7 @@ Status TryLaunchMoEPackedTrellisSm90GroupedPrefill(
 
   // 3. FC1 up: Dequant up -> Gather+Rotate X (u_suh) -> Grouped GEMM -> d_yu.
   DequantMoETrellisPureKernel<GemmT, kIsCptc><<<deq_grid, 256, 0, stream>>>(
-      up_bank, up_stride, d_exp_count, gate_rate, gate_tw, I, H, d_w);
+      up_bank, up_stride, d_active, gate_rate, gate_tw, I, H, d_w);
   CUDA_RETURN_IF_ERROR(cudaGetLastError());
   if constexpr (kIsCptc) {
     const unsigned int g_grid = static_cast<unsigned int>((total_routes * (H / 128) + 7) / 8);
@@ -785,7 +840,7 @@ Status TryLaunchMoEPackedTrellisSm90GroupedPrefill(
 
   // 5. FC2 down: Dequant down -> Grouped GEMM (B=d_yg [total_routes, I], C=d_x [total_routes, H]) -> PostHadamardFc2.
   DequantMoETrellisPureKernel<GemmT, kIsCptc><<<deq_grid, 256, 0, stream>>>(
-      down_bank, down_stride, d_exp_count, down_rate, down_tw, H, I, d_w);
+      down_bank, down_stride, d_active, down_rate, down_tw, H, I, d_w);
   CUDA_RETURN_IF_ERROR(cudaGetLastError());
   ORT_RETURN_IF_ERROR(run_grouped_gemm(2, H, I, d_yg, d_x));
 
@@ -798,6 +853,24 @@ Status TryLaunchMoEPackedTrellisSm90GroupedPrefill(
   handled = true;
   return Status::OK();
 }
+#else
+template <typename CudaT, bool kIsCptc>
+Status TryLaunchMoEPackedTrellisSm90GroupedPrefill(
+    cudaStream_t /*stream*/,
+    const CudaT* /*input*/,
+    const uint8_t* /*gate_bank*/,
+    const uint8_t* /*up_bank*/,
+    const uint8_t* /*down_bank*/,
+    const int* /*sorted_routes*/,
+    const MoEPackedTile* /*tiles*/,
+    const int* /*d_num_tiles*/,
+    const MoEPackedParams& /*p*/,
+    CudaT* /*fc2_out*/,
+    bool& handled) {
+  handled = false;
+  return Status::OK();
+}
+#endif  // ORT_MOE_TRELLIS_SM90_HAS_GROUPED_GEMM
 
 }  // namespace moe_trellis_sm90
 }  // namespace cuda

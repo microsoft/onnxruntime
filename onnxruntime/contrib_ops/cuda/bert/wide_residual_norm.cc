@@ -131,9 +131,12 @@ Status GatedGroupRMSNorm<T>::ComputeInternal(OpKernelContext* context) const {
   ORT_RETURN_IF_NOT(shape.NumDimensions() >= 1 && z->Shape() == shape, "GatedGroupRMSNorm: Z must match X.");
   const int64_t width = shape[shape.NumDimensions() - 1];
   ORT_RETURN_IF_NOT(scale->Shape().Size() == width, "GatedGroupRMSNorm: scale must have the last dimension of X.");
-  ORT_RETURN_IF_NOT(group_size_ > 0 && width % group_size_ == 0 && width <= std::numeric_limits<int>::max(),
+  ORT_RETURN_IF_NOT(group_size_ > 0 && group_size_ % 32 == 0 && group_size_ <= 256,
+                    "GatedGroupRMSNorm: group_size must be a multiple of 32 in [32, 256].");
+  ORT_RETURN_IF_NOT(width % group_size_ == 0 && width <= std::numeric_limits<int>::max(),
                     "GatedGroupRMSNorm: group_size must divide the last dimension.");
   Tensor* y = context->Output(0, shape);
+  if (shape.Size() == 0) return Status::OK();
   return LaunchGatedGroupRMSNorm<CudaT>(Stream(context), reinterpret_cast<const CudaT*>(x->Data<T>()),
                                         reinterpret_cast<const CudaT*>(z->Data<T>()),
                                         reinterpret_cast<const CudaT*>(scale->Data<T>()),

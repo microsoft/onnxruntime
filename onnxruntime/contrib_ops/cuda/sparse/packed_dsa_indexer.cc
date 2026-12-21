@@ -75,7 +75,7 @@ Status PackedDsaIndexer<T>::ComputeInternal(OpKernelContext* context) const {
   const Tensor* key_state = context->Input<Tensor>(5);
   const Tensor* kv_buffer = context->Input<Tensor>(6);
   const Tensor* state_lengths = context->Input<Tensor>(7);
-  const Tensor* metadata = context->Input<Tensor>(8);
+  // Input 8 (attention_metadata) is accepted for interface compatibility only; see score_stride below.
   const Tensor* capture_count = context->Input<Tensor>(9);
 
   const auto& q_dims = query->Shape().GetDims();
@@ -107,7 +107,7 @@ Status PackedDsaIndexer<T>::ComputeInternal(OpKernelContext* context) const {
   Tensor* counts = context->Output(1, {total_tokens});
   Tensor* present_key_state = context->Output(2, key_state->Shape());
   Tensor* present_kv_buffer = kv_buffer != nullptr ? context->Output(3, kv_buffer->Shape()) : nullptr;
-  Tensor* present_lengths = state_lengths != nullptr ? context->Output(4, state_lengths->Shape()) : nullptr;
+  Tensor* present_lengths = context->Output(4, {batch_size, 2});
   Tensor* state_update = nullptr;
   if (state_update_capacity_ > 0) {
     ORT_RETURN_IF_NOT(capture_count != nullptr && capture_count->Shape().Size() == batch_size,
@@ -127,11 +127,9 @@ Status PackedDsaIndexer<T>::ComputeInternal(OpKernelContext* context) const {
                                          kv_buffer->SizeInBytes(), cudaMemcpyDeviceToDevice, stream));
   }
 
-  int64_t score_stride = state_capacity_;
-  if (metadata != nullptr && metadata->Shape().Size() >= 5) {
-    const int32_t bound = metadata->Data<int32_t>()[4];
-    if (bound > 0) score_stride = std::min<int64_t>(state_capacity_, bound);
-  }
+  // The device-computed visible key count can reach state_capacity regardless of the host-side attention_metadata
+  // bound, so the score rows are always sized for the full capacity.
+  const int64_t score_stride = state_capacity_;
 
   PackedDsaIndexerParams params;
   params.total_tokens = static_cast<int>(total_tokens);
@@ -142,6 +140,10 @@ Status PackedDsaIndexer<T>::ComputeInternal(OpKernelContext* context) const {
   params.index_topk = index_topk_;
   params.score_stride = static_cast<int>(std::max<int64_t>(score_stride, 1));
   params.query_chunk = static_cast<int>(std::min<int64_t>(query_chunk_, std::max<int64_t>(total_tokens, 1)));
+  // Bound the full-capacity score scratch (16M floats) by processing fewer queries per chunk for long states.
+  constexpr int64_t kMaxScoreFloats = int64_t{16} << 20;
+  params.query_chunk = static_cast<int>(
+      std::max<int64_t>(1, std::min<int64_t>(params.query_chunk, kMaxScoreFloats / params.score_stride)));
   params.fp8_round = fp8_round_;
   params.scale = scale_;
 

@@ -2893,7 +2893,8 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         .Input(6, "past_kv_buffer", "Opaque carried state (batch_size, n, head_size).", "T", OpSchema::Optional)
         .Input(7, "past_state_lengths", "Opaque carried lengths (batch_size, 2).", "M", OpSchema::Optional)
         .Input(8, "attention_metadata",
-               "Optional CPU bounds [max_query_len, 0, max_total_len, 0, max_total_len] used to size the launch.",
+               "Optional CPU bounds [max_query_len, 0, max_total_len, 0, max_total_len]; accepted for interface "
+               "compatibility (the CUDA kernel sizes its score scratch from state_capacity).",
                "M", OpSchema::Optional)
         .Input(9, "capture_count",
                "Device (batch_size) int32; required when state_update_capacity > 0. Request b captures its first "
