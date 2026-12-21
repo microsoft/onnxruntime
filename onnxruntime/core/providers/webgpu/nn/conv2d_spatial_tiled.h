@@ -21,6 +21,8 @@ struct Conv2dSpatialTiledConfig {
   uint32_t stride = 0;
   uint32_t tile_width = 0;
   uint32_t tile_height = 0;
+  uint32_t pixel_block_width = 0;
+  uint32_t pixel_block_height = 0;
   uint32_t patch_width = 0;
   uint32_t patch_height = 0;
   uint32_t pixel_threads = 0;
