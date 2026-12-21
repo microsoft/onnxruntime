@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -33,6 +34,60 @@ const onnxruntime::RunOptions run_options = []() {
 const constexpr auto run_with_tunable_op = &run_options;
 
 }  // namespace
+
+template <typename T>
+void RunMatMulPackedVec4ForcedPacked() {
+  constexpr int64_t M = 7;
+  constexpr int64_t K = 40;
+  constexpr int64_t N = 12;
+  ConfigOptions provider_options;
+  ASSERT_STATUS_OK(provider_options.AddConfigEntry(webgpu::options::kEnableMatmulFp32Accumulation, "1"));
+  WebGpuExecutionProviderTestOptions test_options;
+  test_options.forced_matmul_algorithm = webgpu::MatMulAlgorithm::Packed;
+  auto webgpu_ep = WebGpuExecutionProviderWithTestOptions(provider_options, test_options);
+  if (!webgpu_ep) {
+    GTEST_SKIP() << "WebGPU execution provider test options are not available.";
+  }
+  SessionOptions session_options;
+  ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  std::vector<float> a_f32(M * K);
+  std::vector<float> b_f32(K * N);
+  for (size_t i = 0; i < a_f32.size(); ++i) {
+    a_f32[i] = static_cast<float>(static_cast<int>(i % 17) - 8) / 8.0f;
+  }
+  for (size_t i = 0; i < b_f32.size(); ++i) {
+    b_f32[i] = static_cast<float>(static_cast<int>(i % 13) - 6) / 8.0f;
+  }
+  std::vector<T> a(a_f32.size());
+  std::vector<T> b(b_f32.size());
+  for (size_t i = 0; i < a_f32.size(); ++i) a[i] = T(a_f32[i]);
+  for (size_t i = 0; i < b_f32.size(); ++i) b[i] = T(b_f32[i]);
+  std::vector<T> expected(static_cast<size_t>(M * N));
+  for (int64_t m = 0; m < M; ++m) {
+    for (int64_t n = 0; n < N; ++n) {
+      double sum = 0.0;
+      for (int64_t k = 0; k < K; ++k) {
+        sum += static_cast<double>(a_f32[static_cast<size_t>(m * K + k)]) *
+               static_cast<double>(b_f32[static_cast<size_t>(k * N + n)]);
+      }
+      expected[static_cast<size_t>(m * N + n)] = T(static_cast<float>(sum));
+    }
+  }
+  OpTester test("MatMul", 14);
+  test.AddInput<T>("A", {M, K}, a);
+  test.AddInput<T>("B", {K, N}, b, true);
+  test.AddOutput<T>("Y", {M, N}, expected);
+  test.SetOutputAbsErr("Y", std::is_same_v<T, MLFloat16> ? 0.05f : 1e-4f);
+  test.Config(session_options).ConfigEp(std::move(webgpu_ep)).RunWithConfig();
+}
+
+TEST(MathOpTest, MatMulPackedVec4ForcedPackedFloat) {
+  RunMatMulPackedVec4ForcedPacked<float>();
+}
+
+TEST(MathOpTest, MatMulPackedVec4ForcedPackedFloat16) {
+  RunMatMulPackedVec4ForcedPacked<MLFloat16>();
+}
 
 TEST(MathOpTest, MatMulPackedFp16LongReductionUsesFloat32Accumulator) {
   ConfigOptions provider_options;
