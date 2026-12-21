@@ -49,7 +49,7 @@
 #param sg_grid_n
 #param tile_k
 
-#use .setByOffset
+#use .getByOffset .setByOffset
 
 const kSgMatM: u32 = u32(sg_mat_m);              // Subgroup matrix M dimension (rows)
 const kSgMatN: u32 = u32(sg_mat_n);              // Subgroup matrix N dimension (columns)
@@ -122,7 +122,7 @@ $MAIN {
             let c = (i % (kTileM / 4u)) * 4u;
             var v = vec4<f16>();
             if (k0 + r < uniforms.K && m_tile_start + c < uniforms.M) {
-                v = input_a[((k0 + r) * uniforms.M + m_tile_start + c) / 4u];
+                v = input_a.getByOffset(((k0 + r) * uniforms.M + m_tile_start + c) / 4u);
             }
             let s = r * kStrideA + c;
             scratch[s] = v.x;
@@ -137,7 +137,7 @@ $MAIN {
             let c = (i % (kTileK / 4u)) * 4u;
             var v = vec4<f16>();
             if (m_tile_start + r < uniforms.M && k0 + c < uniforms.K) {
-                v = input_a[((m_tile_start + r) * uniforms.K + k0 + c) / 4u];
+                v = input_a.getByOffset(((m_tile_start + r) * uniforms.K + k0 + c) / 4u);
             }
             let s = r * kStrideA + c;
             scratch[s] = v.x;
@@ -153,7 +153,7 @@ $MAIN {
             let c = (i % (kTileK / 4u)) * 4u;
             var v = vec4<f16>();
             if (n_tile_start + r < uniforms.N && k0 + c < uniforms.K) {
-                v = input_b[((n_tile_start + r) * uniforms.K + k0 + c) / 4u];
+                v = input_b.getByOffset(((n_tile_start + r) * uniforms.K + k0 + c) / 4u);
             }
             let s = kElemsA + r * kStrideB + c;
             scratch[s] = v.x;
@@ -168,7 +168,7 @@ $MAIN {
             let c = (i % (kTileN / 4u)) * 4u;
             var v = vec4<f16>();
             if (k0 + r < uniforms.K && n_tile_start + c < uniforms.N) {
-                v = input_b[((k0 + r) * uniforms.N + n_tile_start + c) / 4u];
+                v = input_b.getByOffset(((k0 + r) * uniforms.N + n_tile_start + c) / 4u);
             }
             let s = kElemsA + r * kStrideB + c;
             scratch[s] = v.x;
@@ -237,7 +237,7 @@ $MAIN {
             var val = output_element_t(scratch[i]) * output_element_t(uniforms.alpha);
 #if has_c
             val += output_element_t(uniforms.beta) *
-                   input_c[global_m * uniforms.c_stride_m + global_n * uniforms.c_stride_n];
+                   input_c.getByOffset(global_m * uniforms.c_stride_m + global_n * uniforms.c_stride_n);
 #endif
             output.setByOffset(global_m * uniforms.N + global_n, val);
         }

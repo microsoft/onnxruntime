@@ -238,9 +238,9 @@ SubgroupMatrixTiling SelectConvTiling(uint32_t N, uint32_t K) {
 // that cannot fill the GPU (16 subgroups per tile and no split-K, so the direct
 // tiling's split-K keeps more subgroups busy) unless K is short (<= 256, little
 // to split) and there are at least 8 tiles over at least two tile columns, and
-// for long K (> 2048) when the 64x64 grid either under-fills the GPU (< 48
-// workgroups, where direct split-K wins) or is large (> 512 workgroups, where
-// the direct 64x32 tile streams long K better).
+// for long K (> 2048) when the 64x64 grid under-fills the GPU (< 48 workgroups,
+// where direct split-K wins). Large long-K grids stay staged: over M 256-8192 it
+// ran 1.1x-2.6x faster than direct, which won only a few M 4096 shapes by <= 1.2x.
 // batch (independent tile grids, MatMul only) scales the tile counts.
 // nullopt leaves the problem to the direct-load table/heuristic.
 std::optional<SubgroupMatrixTiling> SelectStagedTiling(std::string_view arch, uint32_t M, uint32_t N, uint32_t K,
@@ -254,7 +254,7 @@ std::optional<SubgroupMatrixTiling> SelectStagedTiling(std::string_view arch, ui
   if (base_tiles * 16 < EffectiveHwSubgroups(arch) && (K > 256 || base_tiles < 8 || tile_count(N, 64) < 2)) {
     return std::nullopt;
   }
-  if (K > 2048 && (base_tiles < 48 || base_tiles > 512)) {
+  if (K > 2048 && base_tiles < 48) {
     return std::nullopt;
   }
   if (uint64_t{batch} * tile_count(M, 64) * tile_count(N, 128) >= 256) {

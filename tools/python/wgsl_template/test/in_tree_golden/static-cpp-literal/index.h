@@ -61,6 +61,9 @@ struct TemplateParameter<"math/subgroup_matrix_gemm_staged_8x16x16.wgsl.template
     int param_tile_k;
     int param_trans_a;
     int param_trans_b;
+    const ShaderVariableHelper* var_input_a;
+    const ShaderVariableHelper* var_input_b;
+    const ShaderVariableHelper* var_input_c;
     const ShaderVariableHelper* var_output;
   };
 };

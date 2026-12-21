@@ -106,29 +106,29 @@ ss << __str_36;
 ss << __param_sg_mat_count_n;
 ss << __str_17;
 //  67 | const kSgGridM: u32 = u32(sg_grid_m);            // Subgroups splitting the tile along M
-ss << __str_219;
+ss << __str_224;
 ss << __param_sg_grid_m;
 ss << __str_17;
 //  68 | const kSgGridN: u32 = u32(sg_grid_n);            // Subgroups splitting the tile along N
-ss << __str_220;
+ss << __str_225;
 ss << __param_sg_grid_n;
 ss << __str_17;
 //  69 | const kTileM: u32 = kSgMatM * kSgMatCountM * kSgGridM;  // Tile size along M (output rows per workgroup)
-ss << __str_221;
+ss << __str_226;
 //  70 | const kTileN: u32 = kSgMatN * kSgMatCountN * kSgGridN;  // Tile size along N (output columns per workgroup)
-ss << __str_222;
+ss << __str_227;
 //  71 | #if tile_k > 0
 if (__param_tile_k > 0) {
 //  72 | const kTileK: u32 = u32(tile_k);                 // K depth of A and B staged in shared memory per step
-ss << __str_223;
+ss << __str_228;
 ss << __param_tile_k;
 ss << __str_17;
 //  73 | const kWorkgroupSize: u32 = kSgGridM * kSgGridN * kSubgroupSize;  // Threads per workgroup since split_k is 1 here
-ss << __str_224;
+ss << __str_229;
 //  74 | const kStrideA: u32 = kTileK + 8u;               // Staged A row stride padded by 16 bytes to spread banks
-ss << __str_227;
+ss << __str_232;
 //  75 | const kStrideB: u32 = kTileN + 8u;               // Staged B row stride padded by 16 bytes to spread banks
-ss << __str_231;
+ss << __str_236;
 //  76 | #endif
 }
 //  77 | const kSplitK: u32 = u32(split_k);               // Number of subgroups cooperating along K
@@ -150,7 +150,7 @@ ss << __str_5;
 //  88 | #if tile_k > 0
 if (__param_tile_k > 0) {
 //  89 | var<workgroup> scratch: array<f16, max(kTileM * kStrideA + kTileK * kStrideB, kTileM * kTileN)>;
-ss << __str_295;
+ss << __str_297;
 //  90 | #else
 } else {
 //  91 | var<workgroup> scratch: array<f16, kTileM * kTileN * kSplitK>;
@@ -169,17 +169,17 @@ ss << __str_5;
 //  99 |     // used directly. workgroup_idx is the true linear index, invariant under
 // 100 |     // normalization; batch slices are contiguous blocks of tiles_per_slice tiles.
 // 101 |     let num_m_tile = (uniforms.M + kTileM - 1u) / kTileM;
-ss << __str_296;
-// 102 |     let tiles_per_slice = uniforms.num_n_tile * num_m_tile;
-ss << __str_297;
-// 103 |     let batch_id = workgroup_idx / tiles_per_slice;     // which batch slice (0 for a shared 2D weight)
 ss << __str_298;
-// 104 |     let slice_idx = workgroup_idx % tiles_per_slice;    // tile index within the slice
+// 102 |     let tiles_per_slice = uniforms.num_n_tile * num_m_tile;
 ss << __str_299;
-// 105 |     let n_tile = slice_idx % uniforms.num_n_tile;       // which kTileN-wide column tile
+// 103 |     let batch_id = workgroup_idx / tiles_per_slice;     // which batch slice (0 for a shared 2D weight)
 ss << __str_300;
-// 106 |     let m_tile = slice_idx / uniforms.num_n_tile;       // which kTileM-tall row tile
+// 104 |     let slice_idx = workgroup_idx % tiles_per_slice;    // tile index within the slice
 ss << __str_301;
+// 105 |     let n_tile = slice_idx % uniforms.num_n_tile;       // which kTileN-wide column tile
+ss << __str_302;
+// 106 |     let m_tile = slice_idx / uniforms.num_n_tile;       // which kTileM-tall row tile
+ss << __str_303;
 // 107 |     let n_tile_start = n_tile * kTileN;
 ss << __str_45;
 // 108 |     let m_tile_start = m_tile * kTileM;
@@ -187,19 +187,19 @@ ss << __str_46;
 // 109 | #if tile_k > 0
 if (__param_tile_k > 0) {
 // 110 |     let a_batch_offset = batch_id * uniforms.M * uniforms.K;
-ss << __str_302;
-// 111 |     let b_batch_offset = batch_id * uniforms.K * uniforms.N;
-ss << __str_303;
-// 112 |     let out_batch_offset = batch_id * uniforms.M * uniforms.N;
 ss << __str_304;
+// 111 |     let b_batch_offset = batch_id * uniforms.K * uniforms.N;
+ss << __str_305;
+// 112 |     let out_batch_offset = batch_id * uniforms.M * uniforms.N;
+ss << __str_306;
 // 113 |     let sg_index = local_idx / kSubgroupSize;
 ss << __str_50;
 // 114 |     let m_base = (sg_index % kSgGridM) * kSgMatM * kSgMatCountM;  // first tile row of this subgroup's cell
-ss << __str_234;
+ss << __str_239;
 // 115 |     let n_base = (sg_index / kSgGridM) * kSgMatN * kSgMatCountN;  // first tile column of this subgroup's cell
-ss << __str_235;
+ss << __str_240;
 // 116 |     let sg_scratch_base = m_base * kTileN + n_base;  // this subgroup's cell in the output tile
-ss << __str_305;
+ss << __str_307;
 // 117 | #else
 } else {
 // 118 |     // Shift a trailing partial tile back so its operand loads stay inside A and B.
@@ -208,18 +208,18 @@ ss << __str_305;
 // 121 |     // The max() only guards the u32 subtraction; the host guarantees
 // 122 |     // the tile fits.
 // 123 |     let global_base_n = min(n_tile_start, max(uniforms.N_b, kTileN) - kTileN);
-ss << __str_306;
+ss << __str_308;
 // 124 |     let m_base = min(m_tile_start, max(uniforms.M, kTileM) - kTileM);
 ss << __str_48;
 // 125 |     // Flat-element offsets into A/B/output for this batch slice, derived from
 ss << __str_5;
 // 126 |     // M/N/K. For a shared 2D weight batch_id is 0, so B collapses to its base.
 // 127 |     let a_batch_offset = batch_id * uniforms.M * uniforms.K;
-ss << __str_302;
-// 128 |     let b_batch_offset = batch_id * uniforms.K * uniforms.N_b;
-ss << __str_307;
-// 129 |     let out_batch_offset = batch_id * uniforms.M * uniforms.N;
 ss << __str_304;
+// 128 |     let b_batch_offset = batch_id * uniforms.K * uniforms.N_b;
+ss << __str_309;
+// 129 |     let out_batch_offset = batch_id * uniforms.M * uniforms.N;
+ss << __str_306;
 // 130 |     let k_blocks = uniforms.K / kSgMatK;
 ss << __str_49;
 // 131 |     let sg_index = local_idx / kSubgroupSize;          // which split-K subgroup (0..kSplitK-1)
@@ -552,140 +552,140 @@ ss << __str_55;
 // 232 | #if tile_k > 0
 if (__param_tile_k > 0) {
 // 233 |     for (var k0: u32 = 0u; k0 < uniforms.K; k0 = k0 + kTileK) {
-ss << __str_236;
+ss << __str_241;
 // 234 |         // k_start equals k0. Deriving it through a division made this loop up to 40%
 ss << __str_5;
 // 235 |         // faster on an RTX 5080.
 // 236 |         let k_start = (k0 / kSgMatK) * kSgMatK;
-ss << __str_308;
+ss << __str_310;
 // 237 |         // The barrier keeps the previous slice alive until every subgroup has read it.
 ss << __str_5;
 // 238 |         workgroupBarrier();
-ss << __str_237;
+ss << __str_242;
 // 239 |         for (var i: u32 = local_idx; i < kTileM * kTileK / 4u; i = i + kWorkgroupSize) {
-ss << __str_249;
+ss << __str_254;
 // 240 |             let r = i / (kTileK / 4u);
-ss << __str_250;
+ss << __str_255;
 // 241 |             let c = (i % (kTileK / 4u)) * 4u;
-ss << __str_251;
+ss << __str_256;
 // 242 |             var v = vec4<f16>();
-ss << __str_241;
+ss << __str_246;
 // 243 |             if (m_tile_start + r < uniforms.M && k_start + c < uniforms.K) {
-ss << __str_309;
+ss << __str_311;
 // 244 |                 v = input_a.getByOffset((a_batch_offset + (m_tile_start + r) * uniforms.K + k_start + c) / 4u);
-ss << __str_310;
-ss << __var_input_a->GetByOffset(__str_293);
+ss << __str_248;
+ss << __var_input_a->GetByOffset(__str_295);
 ss << __str_29;
 // 245 |             }
 ss << __str_202;
 // 246 |             let s = r * kStrideA + c;
-ss << __str_244;
+ss << __str_249;
 // 247 |             scratch[s] = v.x;
-ss << __str_245;
+ss << __str_250;
 // 248 |             scratch[s + 1u] = v.y;
-ss << __str_246;
+ss << __str_251;
 // 249 |             scratch[s + 2u] = v.z;
-ss << __str_247;
+ss << __str_252;
 // 250 |             scratch[s + 3u] = v.w;
-ss << __str_248;
+ss << __str_253;
 // 251 |         }
 ss << __str_204;
 // 252 |         for (var i: u32 = local_idx; i < kTileK * kTileN / 4u; i = i + kWorkgroupSize) {
-ss << __str_258;
+ss << __str_261;
 // 253 |             let r = i / (kTileN / 4u);
-ss << __str_259;
+ss << __str_262;
 // 254 |             let c = (i % (kTileN / 4u)) * 4u;
-ss << __str_260;
+ss << __str_263;
 // 255 |             var v = vec4<f16>();
-ss << __str_241;
+ss << __str_246;
 // 256 |             if (k_start + r < uniforms.K && n_tile_start + c < uniforms.N) {
-ss << __str_311;
+ss << __str_312;
 // 257 |                 v = input_b.getByOffset((b_batch_offset + (k_start + r) * uniforms.N + n_tile_start + c) / 4u);
-ss << __str_310;
-ss << __var_input_b->GetByOffset(__str_294);
+ss << __str_248;
+ss << __var_input_b->GetByOffset(__str_296);
 ss << __str_29;
 // 258 |             }
 ss << __str_202;
 // 259 |             let s = kTileM * kStrideA + r * kStrideB + c;
-ss << __str_312;
+ss << __str_313;
 // 260 |             scratch[s] = v.x;
-ss << __str_245;
+ss << __str_250;
 // 261 |             scratch[s + 1u] = v.y;
-ss << __str_246;
+ss << __str_251;
 // 262 |             scratch[s + 2u] = v.z;
-ss << __str_247;
+ss << __str_252;
 // 263 |             scratch[s + 3u] = v.w;
-ss << __str_248;
+ss << __str_253;
 // 264 |         }
 ss << __str_204;
 // 265 |         workgroupBarrier();
-ss << __str_237;
+ss << __str_242;
 // 266 |         for (var kk: u32 = 0u; kk < kTileK; kk = kk + kSgMatK) {
-ss << __str_263;
+ss << __str_265;
 // 267 |             let b_base = kTileM * kStrideA + kk * kStrideB + n_base;
-ss << __str_313;
-// 268 |             var sg_mat_b0: subgroup_matrix_right<f16, sg_mat_n, sg_mat_k> =
 ss << __str_314;
+// 268 |             var sg_mat_b0: subgroup_matrix_right<f16, sg_mat_n, sg_mat_k> =
+ss << __str_315;
 ss << __param_sg_mat_n;
 ss << __str_54;
 ss << __param_sg_mat_k;
 ss << __str_90;
 // 269 |                 subgroupMatrixLoad<subgroup_matrix_right<f16, sg_mat_n, sg_mat_k>, row_major>(
-ss << __str_315;
+ss << __str_316;
 ss << __param_sg_mat_n;
 ss << __str_54;
 ss << __param_sg_mat_k;
 ss << __str_101;
 // 270 |                     &scratch, b_base + 0 * kSgMatN, kStrideB);
-ss << __str_316;
+ss << __str_317;
 // 271 | #if sg_mat_count_n >= 2
 if (__param_sg_mat_count_n >= 2) {
 // 272 |             var sg_mat_b1: subgroup_matrix_right<f16, sg_mat_n, sg_mat_k> =
-ss << __str_317;
+ss << __str_318;
 ss << __param_sg_mat_n;
 ss << __str_54;
 ss << __param_sg_mat_k;
 ss << __str_90;
 // 273 |                 subgroupMatrixLoad<subgroup_matrix_right<f16, sg_mat_n, sg_mat_k>, row_major>(
-ss << __str_315;
+ss << __str_316;
 ss << __param_sg_mat_n;
 ss << __str_54;
 ss << __param_sg_mat_k;
 ss << __str_101;
 // 274 |                     &scratch, b_base + 1 * kSgMatN, kStrideB);
-ss << __str_318;
+ss << __str_319;
 // 275 | #endif
 }
 // 276 |             var sg_mat_a0: subgroup_matrix_left<f16, sg_mat_k, sg_mat_m> =
-ss << __str_319;
+ss << __str_320;
 ss << __param_sg_mat_k;
 ss << __str_54;
 ss << __param_sg_mat_m;
 ss << __str_90;
 // 277 |                 subgroupMatrixLoad<subgroup_matrix_left<f16, sg_mat_k, sg_mat_m>, row_major>(
-ss << __str_320;
+ss << __str_321;
 ss << __param_sg_mat_k;
 ss << __str_54;
 ss << __param_sg_mat_m;
 ss << __str_101;
 // 278 |                     &scratch, (m_base + 0 * kSgMatM) * kStrideA + kk, kStrideA);
-ss << __str_321;
+ss << __str_322;
 // 279 | #if sg_mat_count_m >= 2
 if (__param_sg_mat_count_m >= 2) {
 // 280 |             var sg_mat_a1: subgroup_matrix_left<f16, sg_mat_k, sg_mat_m> =
-ss << __str_322;
+ss << __str_323;
 ss << __param_sg_mat_k;
 ss << __str_54;
 ss << __param_sg_mat_m;
 ss << __str_90;
 // 281 |                 subgroupMatrixLoad<subgroup_matrix_left<f16, sg_mat_k, sg_mat_m>, row_major>(
-ss << __str_320;
+ss << __str_321;
 ss << __param_sg_mat_k;
 ss << __str_54;
 ss << __param_sg_mat_m;
 ss << __str_101;
 // 282 |                     &scratch, (m_base + 1 * kSgMatM) * kStrideA + kk, kStrideA);
-ss << __str_323;
+ss << __str_324;
 // 283 | #endif
 }
 // 284 | #else
@@ -695,7 +695,7 @@ ss << __str_87;
 // 286 |         // Load the B right tiles for this K block (KxN_b row-major, stride N_b).
 ss << __str_5;
 // 287 |         let b_base = b_batch_offset + kb * kSgMatK * uniforms.N_b + global_base_n;
-ss << __str_324;
+ss << __str_325;
 // 288 |         var sg_mat_b0: subgroup_matrix_right<f16, sg_mat_n, sg_mat_k> =
 ss << __str_89;
 ss << __param_sg_mat_n;
@@ -709,7 +709,7 @@ ss << __str_54;
 ss << __param_sg_mat_k;
 ss << __str_101;
 // 290 |                 &input_b, b_base + 0 * kSgMatN, uniforms.N_b);
-ss << __str_325;
+ss << __str_326;
 // 291 | #if sg_mat_count_n >= 2
 if (__param_sg_mat_count_n >= 2) {
 // 292 |         var sg_mat_b1: subgroup_matrix_right<f16, sg_mat_n, sg_mat_k> =
@@ -725,7 +725,7 @@ ss << __str_54;
 ss << __param_sg_mat_k;
 ss << __str_101;
 // 294 |                 &input_b, b_base + 1 * kSgMatN, uniforms.N_b);
-ss << __str_326;
+ss << __str_327;
 // 295 | #endif
 }
 // 296 | #if sg_mat_count_n >= 3
@@ -743,7 +743,7 @@ ss << __str_54;
 ss << __param_sg_mat_k;
 ss << __str_101;
 // 299 |                 &input_b, b_base + 2 * kSgMatN, uniforms.N_b);
-ss << __str_327;
+ss << __str_328;
 // 300 | #endif
 }
 // 301 | #if sg_mat_count_n >= 4
@@ -761,7 +761,7 @@ ss << __str_54;
 ss << __param_sg_mat_k;
 ss << __str_101;
 // 304 |                 &input_b, b_base + 3 * kSgMatN, uniforms.N_b);
-ss << __str_328;
+ss << __str_329;
 // 305 | #endif
 }
 // 306 | //
@@ -769,7 +769,7 @@ ss << __str_328;
 // 308 |         // a_batch_offset folds this z-slice's flat offset into the column term so
 // 309 |         // every A load below reads from the correct batch slice.
 // 310 |         let a_col = a_batch_offset + kb * kSgMatK;
-ss << __str_329;
+ss << __str_330;
 // 311 |         var sg_mat_a0: subgroup_matrix_left<f16, sg_mat_k, sg_mat_m> =
 ss << __str_107;
 ss << __param_sg_mat_k;
@@ -912,7 +912,7 @@ ss << __str_132;
 }
 // 349 |         // This block stands in for the staged inner loop so both paths close the same braces.
 // 350 |         {
-ss << __str_330;
+ss << __str_331;
 // 351 | #endif
 }
 // 352 | //
@@ -1316,17 +1316,17 @@ if (__param_tile_k > 0) {
 // 555 |     workgroupBarrier();
 ss << __str_26;
 // 556 |     for (var i: u32 = local_idx; i < kTileM * kTileN; i = i + kWorkgroupSize) {
-ss << __str_285;
-// 557 |         let global_m = m_tile_start + i / kTileN;
-ss << __str_286;
-// 558 |         let global_n = n_tile_start + i % kTileN;
 ss << __str_287;
-// 559 |         if (global_m < uniforms.M && global_n < uniforms.N) {
+// 557 |         let global_m = m_tile_start + i / kTileN;
 ss << __str_288;
+// 558 |         let global_n = n_tile_start + i % kTileN;
+ss << __str_289;
+// 559 |         if (global_m < uniforms.M && global_n < uniforms.N) {
+ss << __str_290;
 // 560 |             write_output(out_batch_offset + global_m * uniforms.N + global_n, global_n,
-ss << __str_331;
-// 561 |                          output_value_t(scratch[i]));
 ss << __str_332;
+// 561 |                          output_value_t(scratch[i]));
+ss << __str_333;
 // 562 |         }
 ss << __str_204;
 // 563 |     }
@@ -1390,13 +1390,13 @@ ss << __str_209;
 // 599 |             let scratch_base = r * kTileN;
 ss << __str_210;
 // 600 |             let out_base = out_batch_offset + global_m * uniforms.N + global_base_n;
-ss << __str_333;
+ss << __str_334;
 // 601 |             for (var i: u32 = sg_lane + n_skip; i < n_count; i = i + kSubgroupSize) {
 ss << __str_212;
 // 602 |                 write_output(out_base + i, global_base_n + i,
-ss << __str_334;
-// 603 |                              output_value_t(scratch[scratch_base + i]));
 ss << __str_335;
+// 603 |                              output_value_t(scratch[scratch_base + i]));
+ss << __str_336;
 // 604 |             }
 ss << __str_202;
 // 605 |         }

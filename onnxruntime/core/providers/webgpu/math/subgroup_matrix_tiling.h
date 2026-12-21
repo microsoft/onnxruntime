@@ -57,8 +57,8 @@ inline uint64_t StagedScratchElems(const SubgroupMatrixTiling& tiling, bool tran
 // Whether the shared-memory staged kernels (the subgroup-matrix MatMul and Gemm templates when
 // tile_k > 0) can run `tiling` for an M x N x K problem on a device with `limits`. trans_a is set when A
 // is stored [K, M] and trans_b when B is stored [N, K] (Gemm only; MatMul operands are [M, K] x [K, N]).
-//   - Tiling: split_k is 1, tile_k is a whole number of sg_mat_k blocks, tile_m and tile_n split evenly
-//     over the subgroup grid, and each subgroup owns at most 2x2 subgroup matrices.
+//   - Tiling: split_k is 1, tile_k is a whole number of sg_mat_k blocks, tile_m and tile_n are non-zero
+//     and split evenly over the subgroup grid, and each subgroup owns between 1x1 and 2x2 subgroup matrices.
 //   - Problem: K is a whole number of sg_mat_k blocks and the contiguous dimension of A (K, or M when
 //     trans_a) and of B (N, or K when trans_b) is a multiple of 4, because slices are staged as vec4.
 //   - Device: the workgroup size and StagedScratchElems() fit the device limits.
@@ -67,7 +67,9 @@ inline bool IsStagedTilingSupported(const wgpu::Limits& limits, const SubgroupMa
                                     bool trans_a = false, bool trans_b = false) {
   const uint32_t cell_m = config.M * tiling.sg_grid_m;
   const uint32_t cell_n = config.N * tiling.sg_grid_n;
+  // A zero tile_m / tile_n passes the divisibility checks but leaves the subgroups no matrices to own.
   if (config.K == 0 || cell_m == 0 || cell_n == 0 || tiling.split_k != 1 || tiling.tile_k == 0 ||
+      tiling.tile_m == 0 || tiling.tile_n == 0 ||
       tiling.tile_k % config.K != 0 || tiling.tile_m % cell_m != 0 || tiling.tile_n % cell_n != 0 ||
       tiling.tile_m / cell_m > 2 || tiling.tile_n / cell_n > 2) {
     return false;

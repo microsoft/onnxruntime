@@ -23,6 +23,9 @@ Status ApplyTemplate<"math/subgroup_matrix_gemm_staged_8x16x16.wgsl.template">(S
   auto& __param_trans_b = params.param_trans_b;
 
   // Extract variables
+  auto* __var_input_a = params.var_input_a;
+  auto* __var_input_b = params.var_input_b;
+  auto* __var_input_c = params.var_input_c;
   auto* __var_output = params.var_output;
 
 //   1 | // Copyright (c) Microsoft Corporation. All rights reserved.
@@ -76,7 +79,7 @@ Status ApplyTemplate<"math/subgroup_matrix_gemm_staged_8x16x16.wgsl.template">(S
 //  49 | #param sg_grid_n
 //  50 | #param tile_k
 //  51 |
-//  52 | #use .setByOffset
+//  52 | #use .getByOffset .setByOffset
 //  53 |
 //  54 | const kSgMatM: u32 = u32(sg_mat_m);              // Subgroup matrix M dimension (rows)
 ss << "const kSgMatM: u32 = u32(";
@@ -240,8 +243,10 @@ ss << "            let c = (i % (kTileM / 4u)) * 4u;\n";
 ss << "            var v = vec4<f16>();\n";
 // 124 |             if (k0 + r < uniforms.K && m_tile_start + c < uniforms.M) {
 ss << "            if (k0 + r < uniforms.K && m_tile_start + c < uniforms.M) {\n";
-// 125 |                 v = input_a[((k0 + r) * uniforms.M + m_tile_start + c) / 4u];
-ss << "                v = input_a[((k0 + r) * uniforms.M + m_tile_start + c) / 4u];\n";
+// 125 |                 v = input_a.getByOffset(((k0 + r) * uniforms.M + m_tile_start + c) / 4u);
+ss << "                v = ";
+ss << __var_input_a->GetByOffset("((k0 + r) * uniforms.M + m_tile_start + c) / 4u");
+ss << ";\n";
 // 126 |             }
 ss << "            }\n";
 // 127 |             let s = r * kStrideA + c;
@@ -269,8 +274,10 @@ ss << "            let c = (i % (kTileK / 4u)) * 4u;\n";
 ss << "            var v = vec4<f16>();\n";
 // 139 |             if (m_tile_start + r < uniforms.M && k0 + c < uniforms.K) {
 ss << "            if (m_tile_start + r < uniforms.M && k0 + c < uniforms.K) {\n";
-// 140 |                 v = input_a[((m_tile_start + r) * uniforms.K + k0 + c) / 4u];
-ss << "                v = input_a[((m_tile_start + r) * uniforms.K + k0 + c) / 4u];\n";
+// 140 |                 v = input_a.getByOffset(((m_tile_start + r) * uniforms.K + k0 + c) / 4u);
+ss << "                v = ";
+ss << __var_input_a->GetByOffset("((m_tile_start + r) * uniforms.K + k0 + c) / 4u");
+ss << ";\n";
 // 141 |             }
 ss << "            }\n";
 // 142 |             let s = r * kStrideA + c;
@@ -300,8 +307,10 @@ ss << "            let c = (i % (kTileK / 4u)) * 4u;\n";
 ss << "            var v = vec4<f16>();\n";
 // 155 |             if (n_tile_start + r < uniforms.N && k0 + c < uniforms.K) {
 ss << "            if (n_tile_start + r < uniforms.N && k0 + c < uniforms.K) {\n";
-// 156 |                 v = input_b[((n_tile_start + r) * uniforms.K + k0 + c) / 4u];
-ss << "                v = input_b[((n_tile_start + r) * uniforms.K + k0 + c) / 4u];\n";
+// 156 |                 v = input_b.getByOffset(((n_tile_start + r) * uniforms.K + k0 + c) / 4u);
+ss << "                v = ";
+ss << __var_input_b->GetByOffset("((n_tile_start + r) * uniforms.K + k0 + c) / 4u");
+ss << ";\n";
 // 157 |             }
 ss << "            }\n";
 // 158 |             let s = kElemsA + r * kStrideB + c;
@@ -329,8 +338,10 @@ ss << "            let c = (i % (kTileN / 4u)) * 4u;\n";
 ss << "            var v = vec4<f16>();\n";
 // 170 |             if (k0 + r < uniforms.K && n_tile_start + c < uniforms.N) {
 ss << "            if (k0 + r < uniforms.K && n_tile_start + c < uniforms.N) {\n";
-// 171 |                 v = input_b[((k0 + r) * uniforms.N + n_tile_start + c) / 4u];
-ss << "                v = input_b[((k0 + r) * uniforms.N + n_tile_start + c) / 4u];\n";
+// 171 |                 v = input_b.getByOffset(((k0 + r) * uniforms.N + n_tile_start + c) / 4u);
+ss << "                v = ";
+ss << __var_input_b->GetByOffset("((k0 + r) * uniforms.N + n_tile_start + c) / 4u");
+ss << ";\n";
 // 172 |             }
 ss << "            }\n";
 // 173 |             let s = kElemsA + r * kStrideB + c;
@@ -496,8 +507,10 @@ ss << "            var val = output_element_t(scratch[i]) * output_element_t(uni
 if (__param_has_c) {
 // 239 |             val += output_element_t(uniforms.beta) *
 ss << "            val += output_element_t(uniforms.beta) *\n";
-// 240 |                    input_c[global_m * uniforms.c_stride_m + global_n * uniforms.c_stride_n];
-ss << "                   input_c[global_m * uniforms.c_stride_m + global_n * uniforms.c_stride_n];\n";
+// 240 |                    input_c.getByOffset(global_m * uniforms.c_stride_m + global_n * uniforms.c_stride_n);
+ss << "                   ";
+ss << __var_input_c->GetByOffset("global_m * uniforms.c_stride_m + global_n * uniforms.c_stride_n");
+ss << ";\n";
 // 241 | #endif
 }
 // 242 |             output.setByOffset(global_m * uniforms.N + global_n, val);

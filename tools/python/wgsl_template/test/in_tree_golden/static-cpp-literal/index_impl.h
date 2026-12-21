@@ -36,7 +36,7 @@ std::string pass_as_string(T&& v) {
 
 #include "wgsl_template_gen/generated/math/matmul_gemv.h"  // ad945fab49f626209e741b76ac3900250cb43159d4ba8a3f66de12fad97f5c43
 #include "wgsl_template_gen/generated/math/subgroup_matrix_gemm_8x16x16.h"  // 1aaff98897bad5e6e46888a2948ca3ac245eda97bdbbe7463c7cec4b6da6d0a9
-#include "wgsl_template_gen/generated/math/subgroup_matrix_gemm_staged_8x16x16.h"  // e000d02eff425d2291d06fdd193b50fd35fab5bd1fa5a23f8e2068376b15896e
+#include "wgsl_template_gen/generated/math/subgroup_matrix_gemm_staged_8x16x16.h"  // e107fdfecaca43e9a091c211bea2299ff88feb791aee010f24feaa2cbbdcdb35
 #include "wgsl_template_gen/generated/math/subgroup_matrix_matmul.h"  // 2320bf402ec658a65e13b8585f772524371e73bb5bbacf00fa4eaa328d246b4e
 #include "wgsl_template_gen/generated/nn/conv_transpose3d.h"  // 1d4758c416a863e99d7a7b09368c8ef8f90272fcbb271d5020b842a437aa7198
 #include "wgsl_template_gen/generated/nn/im2col_matmul.h"  // 9842e2aba8c56fad8744906918b044a4a018ce7cfe5efe78d1d18742ac4d3b87

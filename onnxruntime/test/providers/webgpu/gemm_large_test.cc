@@ -202,5 +202,19 @@ TEST(Gemm_Large, DISABLED_SubgroupMatrixStaged) {
   RunBothTypes({256, 1024}, 0, {1024, 128}, 0, {128});
 }
 
+// Enabled counterpart of DISABLED_SubgroupMatrixStaged, small enough for every run. The default
+// WebGPU EP accumulates f16 in f16, which is what routes f16 Gemm to the subgroup-matrix kernel.
+// On Intel Xe3-LPG these shapes take the staged 64x64 tiling (8 tiles with K <= 256 pass the
+// occupancy check), and K = 80 leaves a partial final slice of the 64-deep tile_k. Devices without
+// the staged kernel run another Gemm path, which must match the same reference.
+TEST(GemmSubgroupMatrixTest, StagedFp16) {
+  RunTestTyped<MLFloat16>({128, 80}, 0, {80, 256}, 0, {256});
+  // Partial M and N tiles, and no C.
+  RunTestTyped<MLFloat16>({100, 80}, 0, {80, 196}, 0, {});
+  RunTestTyped<MLFloat16>({80, 100}, 1, {80, 196}, 0, {100, 1});
+  RunTestTyped<MLFloat16>({100, 80}, 0, {196, 80}, 1, {1, 196});
+  RunTestTyped<MLFloat16>({80, 100}, 1, {196, 80}, 1, {100, 196}, 1.5f, 1.3f);
+}
+
 }  // namespace test
 }  // namespace onnxruntime

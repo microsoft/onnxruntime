@@ -191,11 +191,16 @@ class SubgroupMatrixGemmImpl final : public Gemm::GemmOptImpl {
 
 // A tiling with tile_k > 0 runs the shared-memory staged kernel, which has its own template
 // (no split-K, a sg_grid_m x sg_grid_n subgroup grid); tile_k == 0 runs the direct-load kernel.
-Status GenerateShaderCode8x16x16(ShaderHelper& shader, const ShaderVariableHelper& output,
+// input_c is only read when has_c.
+Status GenerateShaderCode8x16x16(ShaderHelper& shader, const ShaderVariableHelper& input_a,
+                                 const ShaderVariableHelper& input_b, const ShaderVariableHelper& input_c,
+                                 const ShaderVariableHelper& output,
                                  bool has_c, bool trans_a, bool trans_b,
                                  uint32_t sg_mat_count_m, uint32_t sg_mat_count_n, uint32_t split_k,
                                  uint32_t sg_grid_m, uint32_t sg_grid_n, uint32_t tile_k) {
   if (tile_k > 0) {
+    // The staged kernel reads its operands with getByOffset, so operands split across several
+    // storage bindings (larger than maxStorageBufferBindingSize) are read from the right segment.
     return WGSL_TEMPLATE_APPLY(shader, "math/subgroup_matrix_gemm_staged_8x16x16.wgsl.template",
                                WGSL_TEMPLATE_PARAMETER(has_c, has_c),
                                WGSL_TEMPLATE_PARAMETER(sg_grid_m, sg_grid_m),
@@ -208,6 +213,9 @@ Status GenerateShaderCode8x16x16(ShaderHelper& shader, const ShaderVariableHelpe
                                WGSL_TEMPLATE_PARAMETER(tile_k, tile_k),
                                WGSL_TEMPLATE_PARAMETER(trans_a, trans_a),
                                WGSL_TEMPLATE_PARAMETER(trans_b, trans_b),
+                               WGSL_TEMPLATE_VARIABLE(input_a, input_a),
+                               WGSL_TEMPLATE_VARIABLE(input_b, input_b),
+                               WGSL_TEMPLATE_VARIABLE(input_c, input_c),
                                WGSL_TEMPLATE_VARIABLE(output, output));
   }
   return WGSL_TEMPLATE_APPLY(shader, "math/subgroup_matrix_gemm_8x16x16.wgsl.template",
@@ -235,15 +243,16 @@ SubgroupMatrixTilingSelector MakeDefaultTilingSelector() {
 }  // namespace
 
 Status SubgroupMatrixGemmProgram::GenerateShaderCode(ShaderHelper& shader) const {
-  shader.AddInput("input_a", ShaderUsage::UseUniform);
-  shader.AddInput("input_b", ShaderUsage::UseUniform);
+  const auto& input_a = shader.AddInput("input_a", ShaderUsage::UseUniform);
+  const auto& input_b = shader.AddInput("input_b", ShaderUsage::UseUniform);
+  const ShaderVariableHelper* input_c = &input_a;
   if (has_c_) {
-    shader.AddInput("input_c", ShaderUsage::UseUniform);
+    input_c = &shader.AddInput("input_c", ShaderUsage::UseUniform);
   }
   const auto& output = shader.AddOutput("output", ShaderUsage::UseUniform | ShaderUsage::UseElementTypeAlias);
 
   if (config_.Is(8, 16, 16)) {
-    return GenerateShaderCode8x16x16(shader, output, has_c_, trans_a_, trans_b_,
+    return GenerateShaderCode8x16x16(shader, input_a, input_b, *input_c, output, has_c_, trans_a_, trans_b_,
                                      sg_mat_count_m_, sg_mat_count_n_, split_k_,
                                      sg_grid_m_, sg_grid_n_, tile_k_);
   }
