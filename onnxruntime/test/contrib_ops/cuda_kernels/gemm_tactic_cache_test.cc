@@ -1289,10 +1289,11 @@ TEST(GemmTacticCacheTest, LargeMReuseSkipsLazyProfilingAboveThreshold) {
   using namespace onnxruntime::llm::kernels::weight_only;
   const auto dtype = onnxruntime::llm::nvinfer::DataType::kHALF;
   const GemmIdCore id(3072, 4096, dtype);
-  const GemmDims dims(1, 1, id.n, id.k);
+  // The initial profile range must reach M=64, otherwise GetInitialProfileMBuckets clamps the {64} override down.
+  const GemmDims dims(1, 64, id.n, id.k);
   const auto allocator = std::make_shared<CPUAllocator>();
 
-  // Returns the number of launches spent resolving M=4096 after the initial M=64 profile.
+  // Returns the number of launches spent resolving M=4096 after the initial {1, 64} profile.
   auto launches_for_large_m = [&](int reuse_min_m) {
     GemmPluginProfilerManager<CacheTestProfiler> manager;
     auto profiler = manager.createGemmPluginProfiler(false);
@@ -1306,7 +1307,15 @@ TEST(GemmTacticCacheTest, LargeMReuseSkipsLazyProfilingAboveThreshold) {
     EXPECT_TRUE(profiler->getBestConfig(64, id).has_value());
     const size_t launches_before = profiler->launches;
     EXPECT_TRUE(profiler->getBestConfigOrProfile(4096, id).has_value());
-    return profiler->launches - launches_before;
+    const size_t launches = profiler->launches - launches_before;
+    // CUDA graph capture uses getBestConfig after a warmup resolved M=4096, so the warmup's tactic must be found.
+    const auto warmup_config = profiler->getBestConfigOrProfile(4096, id);
+    const auto capture_config = profiler->getBestConfig(4096, id);
+    EXPECT_TRUE(capture_config.has_value());
+    if (warmup_config.has_value() && capture_config.has_value()) {
+      ExpectConfigEqual(*capture_config, *warmup_config);
+    }
+    return launches;
   };
 
   EXPECT_GT(launches_for_large_m(0), 0u);    // Default: lazy profiling of the new bucket.
