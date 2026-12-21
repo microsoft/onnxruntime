@@ -141,7 +141,21 @@ TEST(WebGpuDispatchNormalizationTest, Conv2dSpatialTiledConfigAndDeviceLimits) {
   EXPECT_EQ(config.stride, 2u);
   EXPECT_EQ(config.patch_width, 17u);
   EXPECT_EQ(config.patch_height, 17u);
-  EXPECT_FALSE(GetConv2dSpatialTiledConfig(16, 1, config));
+  ASSERT_TRUE(GetConv2dSpatialTiledConfig(16, 1, config));
+  EXPECT_EQ(config.output_channels_tile, 16u);
+  EXPECT_EQ(config.output_vectors_tile, 16u);
+  EXPECT_EQ(config.output_components, 1u);
+  EXPECT_EQ(config.thread_count, 256u);
+  ASSERT_TRUE(GetConv2dSpatialTiledConfig(2, 1, config));
+  EXPECT_EQ(config.output_channels_tile, 2u);
+  EXPECT_EQ(config.output_vectors_tile, 2u);
+  EXPECT_EQ(config.output_components, 1u);
+  EXPECT_EQ(config.thread_count, 32u);
+  ASSERT_TRUE(GetConv2dSpatialTiledConfig(33, 1, config));
+  EXPECT_EQ(config.output_channels_tile, 16u);
+  EXPECT_EQ(config.output_vectors_tile, 16u);
+  EXPECT_EQ(config.output_components, 1u);
+  EXPECT_FALSE(GetConv2dSpatialTiledConfig(0, 1, config));
   EXPECT_FALSE(GetConv2dSpatialTiledConfig(64, 3, config));
 
   const Conv2dSpatialTiledConfig config32 = [] {
@@ -184,8 +198,16 @@ TEST(WebGpuDispatchNormalizationTest, Conv2dSpatialTiledEligibilityCoversFallbac
                                           stride1, dil2, 4, 32, 7, 9));
   EXPECT_FALSE(CanApplyConv2dSpatialTiled(true, 1, fp32, 3, 3,
                                           stride1, dil1, 6, 32, 7, 9));
+  EXPECT_TRUE(CanApplyConv2dSpatialTiled(true, 1, fp32, 3, 3,
+                                         stride1, dil1, 4, 16, 7, 9));
+  EXPECT_TRUE(CanApplyConv2dSpatialTiled(true, 1, fp32, 3, 3,
+                                         stride1, dil1, 4, 1, 7, 9));
+  EXPECT_TRUE(CanApplyConv2dSpatialTiled(true, 1, fp32, 3, 3,
+                                         stride1, dil1, 4, 2, 7, 9));
+  EXPECT_TRUE(CanApplyConv2dSpatialTiled(true, 1, fp32, 3, 3,
+                                         stride1, dil1, 4, 33, 7, 9));
   EXPECT_FALSE(CanApplyConv2dSpatialTiled(true, 1, fp32, 3, 3,
-                                          stride1, dil1, 4, 16, 7, 9));
+                                          stride1, dil1, 4, 0, 7, 9));
   EXPECT_FALSE(CanApplyConv2dSpatialTiled(true, 1, fp32, 3, 3,
                                           stride1, dil1, max, 32, 7, 9));
   EXPECT_FALSE(CanApplyConv2dSpatialTiled(true, 1, fp32, 3, 3,
@@ -206,8 +228,9 @@ TEST(WebGpuDispatchNormalizationTest, Conv2dSpatialTiledRejectsGeometryOverflow)
   EXPECT_FALSE(Conv2dSpatialTiledFitsGeometry(1, 7, 9, 4, max, 9, 32, 1, 1, 1));
   EXPECT_FALSE(Conv2dSpatialTiledFitsGeometry(1, 7, 9, 4, 7, 9, 32, 1, max_pad, 1));
   EXPECT_FALSE(Conv2dSpatialTiledFitsGeometry(1, 7, 9, 4, 7, 9, 32, 1, 1, max_pad));
-  // 9 * input_channels * (output_channels / 4) must fit in u32.
+  // 9 * input_channels * output_elements_per_pixel must fit in u32 (vec4 and scalar paths).
   EXPECT_FALSE(Conv2dSpatialTiledFitsGeometry(1, 7, 9, 1u << 27, 7, 9, 32, 1, 1, 1));
+  EXPECT_FALSE(Conv2dSpatialTiledFitsGeometry(1, 7, 9, 1u << 28, 7, 9, 3, 1, 1, 1));
   // Tile coordinate plus pad must fit in signed i32.
   EXPECT_FALSE(Conv2dSpatialTiledFitsGeometry(1, 7, 9, 4, 7, 9, 32, 1, 1, 2147483640u));
 }
@@ -1433,9 +1456,11 @@ void RunConv2dSpatialTiledCase(WebGpuExecutionProvider& ep, const Conv2dSpatialC
 
   Conv2dSpatialTiledConfig config;
   ASSERT_TRUE(GetConv2dSpatialTiledConfig(c.cout, c.stride, config));
+  const uint32_t output_components = config.output_components;
+  const uint32_t cout_vec = output_components == 4 ? c.cout / 4 : c.cout;
   const uint32_t dispatch_x = (out_w + kConv2dSpatialTiledTileWidth - 1) / kConv2dSpatialTiledTileWidth;
   const uint32_t dispatch_y = (out_h + kConv2dSpatialTiledTileHeight - 1) / kConv2dSpatialTiledTileHeight;
-  const uint32_t oc_tiles = c.cout / config.output_channels_tile;
+  const uint32_t oc_tiles = (c.cout + config.output_channels_tile - 1) / config.output_channels_tile;
   const uint32_t dispatch_z = c.batch * oc_tiles;
   const uint32_t logical_dispatch_x = dispatch_x;
   const uint32_t logical_dispatch_y = dispatch_y;
@@ -1452,23 +1477,27 @@ void RunConv2dSpatialTiledCase(WebGpuExecutionProvider& ep, const Conv2dSpatialC
   activation.activation_kind_ = c.activation;
   activation.activation_params_.values_[0] = c.activation_alpha;
   activation.activation_params_.values_[1] = c.activation_beta;
-  Conv2dSpatialTiledProgram program(activation, c.has_bias, c.stride);
+  Conv2dSpatialTiledProgram program(activation, c.has_bias, c.stride, output_components);
   program.CacheHint(activation.CacheKey(), std::to_string(static_cast<int>(c.has_bias)),
-                    std::to_string(c.stride), std::to_string(config.output_channels_tile))
+                    std::to_string(c.stride), std::to_string(output_components),
+                    std::to_string(config.output_channels_tile))
       .AddInput({&input, ProgramTensorMetadataDependency::TypeAndRank, ReduceShapeByComponents(input.Shape(), 4), 4})
-      .AddInput({&weight, ProgramTensorMetadataDependency::TypeAndRank, ReduceShapeByComponents(weight.Shape(), 4), 4});
+      .AddInput({&weight, ProgramTensorMetadataDependency::TypeAndRank,
+                 ReduceShapeByComponents(weight.Shape(), output_components), static_cast<int>(output_components)});
   if (c.has_bias) {
-    program.AddInput({&bias, ProgramTensorMetadataDependency::TypeAndRank, ReduceShapeByComponents(bias.Shape(), 4), 4});
+    program.AddInput({&bias, ProgramTensorMetadataDependency::TypeAndRank,
+                      ReduceShapeByComponents(bias.Shape(), output_components), static_cast<int>(output_components)});
   }
   const std::vector<uint32_t> pads{c.pads[0], c.pads[1]};
-  program.AddOutput({&output, ProgramTensorMetadataDependency::TypeAndRank, ReduceShapeByComponents(output.Shape(), 4), 4})
+  program.AddOutput({&output, ProgramTensorMetadataDependency::TypeAndRank,
+                     ReduceShapeByComponents(output.Shape(), output_components), static_cast<int>(output_components)})
       .AddUniformVariables({{c.in_h},
                             {c.in_w},
                             {out_h},
                             {out_w},
                             {pads},
                             {c.cin / 4},
-                            {c.cout / 4},
+                            {cout_vec},
                             {oc_tiles},
                             {logical_dispatch_x},
                             {logical_dispatch_y},
@@ -1580,10 +1609,18 @@ TEST_F(WebGpuDispatchExecutionTest, Conv2dSpatialTiledMatchesReference) {
   RunConv2dSpatialTiledCase<float>(Ep(), {1, 7, 9, 4, 32, 1, {1, 1, 1, 1}, true, ActivationKind::Gelu});
   // Output 35x35 -> logical dispatch 5x5x1 normalized to 3x3x3 with two guarded extra workgroups.
   RunConv2dSpatialTiledCase<float>(Ep(), {1, 35, 35, 4, 32, 1, {1, 1, 1, 1}, false, ActivationKind::None, 0.0f, 0.0f, /*dispatch_limit=*/4});
+  RunConv2dSpatialTiledCase<float>(Ep(), {1, 7, 9, 4, 1, 1, {1, 1, 1, 1}, true, ActivationKind::Relu});
+  RunConv2dSpatialTiledCase<float>(Ep(), {1, 7, 9, 4, 2, 1, {1, 1, 1, 1}, true});
+  RunConv2dSpatialTiledCase<float>(Ep(), {1, 5, 7, 8, 3, 1, {1, 1, 1, 1}, false, ActivationKind::Sigmoid});
+  RunConv2dSpatialTiledCase<float>(Ep(), {1, 5, 7, 8, 16, 1, {1, 1, 1, 1}, true, ActivationKind::Gelu});
+  RunConv2dSpatialTiledCase<float>(Ep(), {1, 5, 7, 8, 17, 1, {1, 1, 1, 1}, true, ActivationKind::HardSwish});
+  RunConv2dSpatialTiledCase<float>(Ep(), {1, 5, 7, 8, 33, 1, {1, 1, 1, 1}, true, ActivationKind::Clip, -0.5f, 0.75f});
   if (supports_f16) {
     RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {1, 13, 15, 4, 32, 1, {1, 1, 1, 1}, true, ActivationKind::Relu});
     RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {2, 9, 11, 12, 64, 1, {1, 1, 1, 1}, true, ActivationKind::Gelu});
     RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {1, 7, 9, 8, 96, 1, {1, 0, 1, 0}, false, ActivationKind::Sigmoid});
+    RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {1, 7, 9, 4, 2, 1, {1, 1, 1, 1}, true, ActivationKind::Relu});
+    RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {1, 7, 9, 8, 17, 1, {1, 1, 1, 1}, false, ActivationKind::Gelu});
   }
 }
 

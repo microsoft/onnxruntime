@@ -20,6 +20,7 @@ inline constexpr uint32_t kConv2dSpatialTiledTileHeight = 8;
 struct Conv2dSpatialTiledConfig {
   uint32_t output_channels_tile = 0;
   uint32_t output_vectors_tile = 0;
+  uint32_t output_components = 0;
   uint32_t stride = 0;
   uint32_t patch_width = 0;
   uint32_t patch_height = 0;
@@ -30,7 +31,8 @@ struct Conv2dSpatialTiledConfig {
 
 // Spatial-tiled 3x3 NHWC support: FP32/FP16, group=1, dilation=1, stride 1 or 2
 // (stride 2 only when both output spatial dimensions are >= 64), input channels a positive
-// multiple of 4 and output channels a positive multiple of 32.
+// multiple of 4 and any positive output channel count. Output channels multiple of 32 use
+// vec4 output tiles; other counts use scalar output tiles with tail guards.
 bool GetConv2dSpatialTiledConfig(uint32_t output_channels, uint32_t stride,
                                  Conv2dSpatialTiledConfig& config);
 
@@ -53,11 +55,13 @@ bool Conv2dSpatialTiledFitsDeviceLimits(const Conv2dSpatialTiledConfig& config,
 
 class Conv2dSpatialTiledProgram final : public Program<Conv2dSpatialTiledProgram> {
  public:
-  Conv2dSpatialTiledProgram(const Activation& activation, bool has_bias, uint32_t stride)
+  Conv2dSpatialTiledProgram(const Activation& activation, bool has_bias, uint32_t stride,
+                            uint32_t output_components)
       : Program("Conv2dSpatialTiled"),
         activation_(activation),
         has_bias_(has_bias),
-        stride_(stride) {}
+        stride_(stride),
+        output_components_(output_components) {}
 
   Status GenerateShaderCode(ShaderHelper& shader) const override;
 
@@ -79,6 +83,7 @@ class Conv2dSpatialTiledProgram final : public Program<Conv2dSpatialTiledProgram
   const Activation& activation_;
   bool has_bias_;
   uint32_t stride_;
+  uint32_t output_components_;
 };
 
 }  // namespace webgpu

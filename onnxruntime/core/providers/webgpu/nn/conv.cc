@@ -366,23 +366,30 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
         const auto out_w = static_cast<uint32_t>(output_width);
         const uint32_t dispatch_x = (out_w + kConv2dSpatialTiledTileWidth - 1) / kConv2dSpatialTiledTileWidth;
         const uint32_t dispatch_y = (out_h + kConv2dSpatialTiledTileHeight - 1) / kConv2dSpatialTiledTileHeight;
-        const uint32_t oc_tiles = output_channels_u32 / spatial_config.output_channels_tile;
+        const uint32_t oc_tiles =
+            (output_channels_u32 + spatial_config.output_channels_tile - 1) / spatial_config.output_channels_tile;
         const uint32_t dispatch_z = static_cast<uint32_t>(batch) * oc_tiles;
         const uint32_t cin_vec = input_channels_u32 / 4;
-        const uint32_t cout_vec = output_channels_u32 / 4;
+        const uint32_t output_components = spatial_config.output_components;
+        const uint32_t cout_vec = output_components == 4 ? output_channels_u32 / 4 : output_channels_u32;
         auto reduced_input_shape = ReduceShapeByComponents(modified_input_output_shapes[0], 4);
-        auto reduced_weight_shape = ReduceShapeByComponents(modified_input_output_shapes[1], 4);
-        auto reduced_output_shape = ReduceShapeByComponents(modified_input_output_shapes[has_bias ? 3 : 2], 4);
-        Conv2dSpatialTiledProgram program(activation_, has_bias, stride);
+        auto reduced_weight_shape = ReduceShapeByComponents(modified_input_output_shapes[1], output_components);
+        auto reduced_output_shape =
+            ReduceShapeByComponents(modified_input_output_shapes[has_bias ? 3 : 2], output_components);
+        Conv2dSpatialTiledProgram program(activation_, has_bias, stride, output_components);
         program.CacheHint(activation_.CacheKey(), std::to_string(static_cast<int>(has_bias)),
-                          std::to_string(stride), std::to_string(spatial_config.output_channels_tile))
+                          std::to_string(stride), std::to_string(output_components),
+                          std::to_string(spatial_config.output_channels_tile))
             .AddInput({input, ProgramTensorMetadataDependency::TypeAndRank, reduced_input_shape, 4})
-            .AddInput({conv_kernel, ProgramTensorMetadataDependency::TypeAndRank, reduced_weight_shape, 4});
+            .AddInput({conv_kernel, ProgramTensorMetadataDependency::TypeAndRank, reduced_weight_shape,
+                       static_cast<int>(output_components)});
         if (has_bias) {
-          auto reduced_bias_shape = ReduceShapeByComponents(modified_input_output_shapes[2], 4);
-          program.AddInput({bias, ProgramTensorMetadataDependency::TypeAndRank, reduced_bias_shape, 4});
+          auto reduced_bias_shape = ReduceShapeByComponents(modified_input_output_shapes[2], output_components);
+          program.AddInput({bias, ProgramTensorMetadataDependency::TypeAndRank, reduced_bias_shape,
+                            static_cast<int>(output_components)});
         }
-        program.AddOutput({output, ProgramTensorMetadataDependency::TypeAndRank, reduced_output_shape, 4})
+        program.AddOutput({output, ProgramTensorMetadataDependency::TypeAndRank, reduced_output_shape,
+                           static_cast<int>(output_components)})
             .AddUniformVariables({{static_cast<uint32_t>(input_height)},
                                   {static_cast<uint32_t>(input_width)},
                                   {out_h},
