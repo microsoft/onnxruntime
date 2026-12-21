@@ -5,6 +5,7 @@ import type { InferenceSession } from 'onnxruntime-common';
 
 import { getInstance } from './wasm-factory';
 import { allocWasmString, checkLastError, iterateExtraOptions } from './wasm-utils';
+import { buildWebGpuEpOptions } from './webgpu-ep-options';
 
 const getGraphOptimzationLevel = (graphOptimizationLevel: string | unknown): number => {
   switch (graphOptimizationLevel) {
@@ -178,67 +179,8 @@ const setExecutionProviders = async (
               }
             }
 
-            // set layout option
-            if (typeof webgpuOptions.preferredLayout === 'string') {
-              appendEpOption(epOptions, 'preferredLayout', webgpuOptions.preferredLayout, allocs);
-            }
-
-            // set force CPU fallback nodes
-            if (webgpuOptions.forceCpuNodeNames) {
-              const names = Array.isArray(webgpuOptions.forceCpuNodeNames)
-                ? webgpuOptions.forceCpuNodeNames
-                : [webgpuOptions.forceCpuNodeNames];
-
-              appendEpOption(epOptions, 'forceCpuNodeNames', names.join('\n'), allocs);
-            }
-
-            // set validation mode
-            if (webgpuOptions.validationMode) {
-              appendEpOption(epOptions, 'validationMode', webgpuOptions.validationMode, allocs);
-            }
-
-            for (const key of ['enableFeatures', 'disableFeatures'] as const) {
-              const features = webgpuOptions[key];
-              if (features !== undefined) {
-                if (
-                  !Array.isArray(features) ||
-                  Array.from(features).some(
-                    (name) =>
-                      typeof name !== 'string' || name.length === 0 || name.includes(',') || name.includes('\0'),
-                  )
-                ) {
-                  throw new Error(
-                    `${key} must be an array of nonempty feature names without commas or null characters.`,
-                  );
-                }
-                appendEpOption(epOptions, key, features.join(','), allocs);
-              }
-            }
-
-            // set f32 accumulation for the MatMulNBits kernels
-            if (typeof webgpuOptions.enableMatmulFp32Accumulation === 'boolean') {
-              appendEpOption(
-                epOptions,
-                'enableMatmulFp32Accumulation',
-                webgpuOptions.enableMatmulFp32Accumulation ? '1' : '0',
-                allocs,
-              );
-            }
-
-            // set buffer cache modes
-            for (const key of [
-              'storageBufferCacheMode',
-              'uniformBufferCacheMode',
-              'queryResolveBufferCacheMode',
-              'defaultBufferCacheMode',
-            ] as const) {
-              const mode = webgpuOptions[key];
-              if (mode) {
-                if (mode !== 'disabled' && mode !== 'lazyRelease' && mode !== 'simple' && mode !== 'bucket') {
-                  throw new Error(`${key} must be one of 'disabled', 'lazyRelease', 'simple' or 'bucket': ${mode}`);
-                }
-                appendEpOption(epOptions, key, mode, allocs);
-              }
+            for (const [key, value] of buildWebGpuEpOptions(webgpuOptions)) {
+              appendEpOption(epOptions, key, value, allocs);
             }
           }
 

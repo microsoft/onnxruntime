@@ -24,6 +24,8 @@ require('./backends/wasm/test-operator-type-coverage');
 
 require('./ep-context-data-read');
 
+require('./kv-cache-quantization-bits');
+
 require('./pool-output-shape');
 
 require('./opset');
