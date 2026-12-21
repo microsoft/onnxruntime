@@ -17,22 +17,33 @@ using namespace onnxruntime::webgpu;
 
 // Invocation-local workspace, reusable only by projections of the same input tensor.
 struct DP4AQuantizedInput {
+  explicit DP4AQuantizedInput(bool fp32_scales = false) : fp32_scales(fp32_scales) {}
+  // Preserve small FP16 activation scales when dividing by 127, before the
+  // dot-product shader widens the scale product.
+  bool fp32_scales;
   std::optional<Tensor> values;
   std::optional<Tensor> scales;
 };
 
+Status EnsureDP4AQuantizedInput(const Tensor* a, uint32_t batch_count, uint32_t M, uint32_t K,
+                                onnxruntime::webgpu::ComputeContext& context, DP4AQuantizedInput& input);
+
 class DP4AMatMulQuantizeProgram final : public Program<DP4AMatMulQuantizeProgram> {
  public:
-  DP4AMatMulQuantizeProgram() : Program{"DP4AMatMulQuantize"} {}
+  explicit DP4AMatMulQuantizeProgram(bool fp32_scales)
+      : Program{"DP4AMatMulQuantize"}, fp32_scales_(fp32_scales) {}
   Status GenerateShaderCode(ShaderHelper& sh) const override;
   WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES({"output_size", ProgramUniformVariableDataType::Uint32});
+
+ private:
+  bool fp32_scales_;
 };
 
 class DP4AMatMulNBitsProgram final : public Program<DP4AMatMulNBitsProgram> {
  public:
   DP4AMatMulNBitsProgram(uint32_t block_size, uint32_t nbits, bool has_zero_points, bool has_bias, bool has_weight_idx,
-                         bool has_weight_idx_indirect, bool is_qualcomm, bool acc_f32, bool per_channel,
-                         bool has_qlora_up = false)
+                         bool has_weight_idx_indirect, bool is_qualcomm, bool acc_f32, bool per_channel, bool has_qlora_up,
+                         bool per_vec4_qlora_up, bool shared_a_qlora_up)
       : Program{has_qlora_up ? "DP4AMatMulNBitsQLoRAUp" : "DP4AMatMulNBits"},
         block_size_(block_size),
         nbits_(nbits),
@@ -43,7 +54,9 @@ class DP4AMatMulNBitsProgram final : public Program<DP4AMatMulNBitsProgram> {
         is_qualcomm_(is_qualcomm),
         acc_f32_(acc_f32),
         per_channel_(per_channel),
-        has_qlora_up_(has_qlora_up) {}
+        has_qlora_up_(has_qlora_up),
+        per_vec4_qlora_up_(per_vec4_qlora_up),
+        shared_a_qlora_up_(shared_a_qlora_up) {}
   Status GenerateShaderCode(ShaderHelper& sh) const override;
   WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES(
       {"batch_count", ProgramUniformVariableDataType::Uint32}, {"M", ProgramUniformVariableDataType::Uint32},
@@ -66,6 +79,8 @@ class DP4AMatMulNBitsProgram final : public Program<DP4AMatMulNBitsProgram> {
   bool acc_f32_;
   bool per_channel_;
   bool has_qlora_up_;
+  bool per_vec4_qlora_up_;
+  bool shared_a_qlora_up_;
 };
 
 class DP4AMatMulNBitsKParallelProgram final : public Program<DP4AMatMulNBitsKParallelProgram> {

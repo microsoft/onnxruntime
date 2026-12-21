@@ -31,7 +31,7 @@ std::string_view pass_as_string(std::string_view sv) {
 }
 }  // namespace wgsl_detail
 
-#include "wgsl_template_gen/string_table.h"  // 9695286b509309b8374c88875f6d8b652dde172b1bf27156a79495a70fb74240
+#include "wgsl_template_gen/string_table.h"  // be20be7990b4403da07df9b5f15da18f4b102af5bc5f29434aca8cbed326949e
 
 // Include template implementations
 
@@ -45,6 +45,8 @@ std::string_view pass_as_string(std::string_view sv) {
 #include "wgsl_template_gen/generated/nn/subgroup_matrix_conv_staged_8x16x16.h"  // 6b68d8dd597cbb98c75bcb24227517ab7a049564a3b70e879146c8a02b302242
 #include "wgsl_template_gen/generated/tensor/oihw_to_ohwi.h"  // cf4235b0124506a6c23a867cea52381bc697b955a727ff86274dfb7c59b2721c
 #include "wgsl_template_gen/generated/tensor/pad.h"  // c57a00fdd9662d166b2415bcf8ec565378fab68c1b3977c6538ae4daef8a2243
+#include "wgsl_template_gen/generated/vendor/intel/math/gemm_subgroup.h"  // 073a5c58dbd5f2c409946c318c29d56510a042c120b9c6ff23fdcf37ccde5546
+#include "wgsl_template_gen/generated/vendor/intel/math/gemm_subgroup16.h"  // c3dde4c3485e6da87fba00c879f5983e2f6c39f37f47dbccc7d008fd937826a1
 
 #pragma pop_macro("MainFunctionStart")
 #pragma pop_macro("MainFunctionEnd")

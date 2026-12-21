@@ -36,7 +36,8 @@ void RunWebGpuGemmScalarBiasTest() {
                                  {4, 12, 3},
                                  {12288, 1, 1},
                                  {64, 36, 512},
-                                 {64, 36, 513}}) {
+                                 {64, 36, 513},
+                                 {65, 35, 513}}) {
     const auto [rows, reduction_size, columns] = dimensions;
     const bool transpose_a = rows == 12288;
     const bool transpose_b = rows == 4 && reduction_size == 12 && columns == 3;

@@ -1,24 +1,11 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-#param acc_f32
 #param n_bits
 #param has_zero_points
+#param has_qlora_down
 
 #include "quantization/matmul_nbits_zero_pt.wgsl.template"
-
-// Precision in which the integer dot product is scaled, before the result reaches the
-// cross-K accumulator. For 8 bits this is f32 unconditionally: dot4I8Packed can return an
-// int32 that f16 cannot represent, whatever the accumulator is. For 4 and 2 bits it has to
-// follow acc_element_t, or the scaled tile result rounds (and can saturate) in f16 on its
-// way into an f32 accumulator, which would leave the main DP4A path ignoring the option.
-#if n_bits == 8
-    alias mul_precision = f32;
-#elif acc_f32
-    alias mul_precision = f32;
-#else
-    alias mul_precision = output_element_t;
-#endif
 
 #if n_bits == 4
     fn DequantizedFrom4BitsTo8Bits(in: vec2<u32>, zero: i32) -> vec4<u32>
@@ -605,16 +592,18 @@
 #endif
 #endif
 
+#if n_bits == 8 || has_qlora_down
+alias dp4a_scale_a_t = scales_a_element_t;
+#else
+alias dp4a_scale_a_t = output_element_t;
+#endif
+
 // Keep the factors separate until widening. Two normal f16 scales can have a
 // product that rounds to zero even when the scaled integer dot product fits.
-fn ScaleDot(sum: i32, scale_a: output_element_t, scale_b: output_element_t) -> acc_element_t
+fn ScaleDot(sum: i32, scale_a: dp4a_scale_a_t, scale_b: output_element_t) -> acc_element_t
 {
-#if n_bits == 8
-    let scale = mul_precision(scale_a) * mul_precision(scale_b);
-#else
-    let scale = mul_precision(scale_a * scale_b);
-#endif
-    return acc_element_t(mul_precision(sum) * scale);
+    let scale = f32(scale_a) * f32(scale_b);
+    return acc_element_t(f32(sum) * scale);
 }
 
 // Integer dot product of 8 packed unsigned integers (32 signed 8-bit lanes).
@@ -637,7 +626,7 @@ fn DP8AI(a1:vec4<u32>, b1:vec4<u32>, a2:vec4<u32>, b2:vec4<u32>) -> i32
     // dp4a's result of a and b to subtract dot(vec4<i32>(unpack4xI8(a)), vec4<i32>(zero - 128)) to get the correct result.
     // Scaled dot product of 8 packed unsigned integers.
     fn SDP8AI(a1: vec4<u32>, b1: vec4<u32>, a2: vec4<u32>, b2: vec4<u32>,
-              scale_a: output_element_t, scale_b: output_element_t, zero: i32) -> acc_element_t
+              scale_a: dp4a_scale_a_t, scale_b: output_element_t, zero: i32) -> acc_element_t
     {
         let bias_zero = zero - 128;
         var local_sum = dot4I8Packed(a1[0], b1[0]);
@@ -662,7 +651,7 @@ fn DP8AI(a1:vec4<u32>, b1:vec4<u32>, a2:vec4<u32>, b2:vec4<u32>) -> i32
 #else
     // Scaled dot product of 8 packed unsigned integers.
     fn SDP8AI(a1: vec4<u32>, b1: vec4<u32>, a2: vec4<u32>, b2: vec4<u32>,
-              scale_a: output_element_t, scale_b: output_element_t) -> acc_element_t
+              scale_a: dp4a_scale_a_t, scale_b: output_element_t) -> acc_element_t
     {
         return ScaleDot(DP8AI(a1, b1, a2, b2), scale_a, scale_b);
     }

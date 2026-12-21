@@ -1277,7 +1277,7 @@ TEST(MatMulNBits, Float32_Large) {
 //             128 * 8 * 112 = 114688. The block-local `sum` follows the same accumulator type, but
 //             it spans at most 32 products and peaks at 32 * 896 = 28672, inside the f16 range in
 //             either mode, so what this case actually isolates is the cross-K accumulator.
-//   M = 8  -> matmul_nbits_wide_tile.wgsl.template. No cross-lane split of K here: results[m] carries
+//   M = 16 -> matmul_nbits_wide_tile.wgsl.template. No cross-lane split of K here: results[m] carries
 //             the whole prefix and peaks at 4096 * 8 * 112 = 3670016, which is still exact in f32
 //             (under 2^24) and far outside f16.
 //
@@ -1322,7 +1322,7 @@ TEST(MatMulNBits, Float16_LargeK_AccumulatorOverflow) {
     }
   }
 
-  for (const int64_t M : {int64_t{1}, int64_t{8}}) {
+  for (const int64_t M : {int64_t{1}, int64_t{16}}) {
     SCOPED_TRACE("M:" + std::to_string(M));
 
     std::vector<float> input0_vals(static_cast<size_t>(M * K), a_value);
@@ -1369,10 +1369,10 @@ TEST(MatMulNBits, Float16_LargeK_AccumulatorOverflow) {
 //
 // The shapes below pick the dispatch:
 //   M = 1                   -> matmul_nbits.wgsl.template
-//   M = 8,  block_size 32   -> matmul_nbits_wide_tile.wgsl.template
-//   accuracy_level 4, M = 8 -> dp4a_matmul.wgsl.template (where the adapter supports it)
+//   M = 16, block_size 32   -> matmul_nbits_wide_tile.wgsl.template
+//   accuracy_level 4, M = 16 -> dp4a_matmul.wgsl.template (where the adapter supports it)
 // CanApplyDP4AMatrixMatMulNBits also needs subgroups, a non-Apple vendor and M >= 4
-// (kMinMForTileOptimization) for an fp16 output, so the M = 2 case below only reaches
+// (kMinMForTileOptimization) for an fp16 output, so the last case below only reaches
 // dp4a_matmul_k_parallel on an fp32-output or Qualcomm adapter; elsewhere it lands on the generic
 // kernel and is one more shape for it rather than dp4a coverage.
 // With the option on and an adapter that has subgroup matrices, the subgroup-matrix path declines
@@ -1392,12 +1392,12 @@ TEST(MatMulNBits, Float16_AccumulatorPrecisionOption_AllPaths) {
     bool has_bias;
   };
   constexpr Case cases[] = {
-      {1, 128, 1024, 32, 0, false},  // generic, decode shape
-      {1, 128, 1024, 32, 0, true},   // generic, with bias
-      {8, 128, 1024, 32, 0, false},  // wide tile, prefill shape
-      {8, 128, 1024, 32, 0, true},   // wide tile, with bias
-      {8, 128, 4096, 32, 4, false},  // dp4a where available, otherwise wide tile
-      {2, 128, 4096, 32, 4, false},  // dp4a small-M only on fp32-output/Qualcomm, generic otherwise
+      {1, 128, 1024, 32, 0, false},   // generic, decode shape
+      {1, 128, 1024, 32, 0, true},    // generic, with bias
+      {16, 128, 1024, 32, 0, false},  // wide tile, prefill shape
+      {16, 128, 1024, 32, 0, true},   // wide tile, with bias
+      {16, 128, 4096, 32, 4, false},  // dp4a where available, otherwise wide tile
+      {1, 128, 4096, 32, 4, false},   // dp4a small-M only on fp32-output/Qualcomm, generic otherwise
   };
 
   for (const auto& c : cases) {

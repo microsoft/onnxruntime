@@ -99,6 +99,16 @@ void ParseExecutionProviders(const Napi::Array epList, Ort::SessionOptions& sess
             ORT_NAPI_THROW_TYPEERROR_IF(!valueVar.IsBoolean(), epList.Env(),
                                         "Invalid argument: \"enableMatmulFp32Accumulation\" must be a boolean.");
             value = valueVar.As<Napi::Boolean>().Value() ? "1" : "0";
+          } else if (name == "kvCacheQuantizationBits") {
+            if (valueVar.IsUndefined()) {
+              continue;
+            }
+            ORT_NAPI_THROW_TYPEERROR_IF(!valueVar.IsNumber(), epList.Env(),
+                                        "Invalid argument: \"kvCacheQuantizationBits\" must be a number.");
+            double bits = valueVar.As<Napi::Number>().DoubleValue();
+            ORT_NAPI_THROW_TYPEERROR_IF(bits != 0 && bits != 4 && bits != 8, epList.Env(),
+                                        "Invalid argument: \"kvCacheQuantizationBits\" must be 0, 4, or 8.");
+            value = std::to_string(static_cast<int>(bits));
           } else if (name == "forceCpuNodeNames") {
             ORT_NAPI_THROW_TYPEERROR_IF(!valueVar.IsArray(), epList.Env(),
                                         "Invalid argument: \"forceCpuNodeNames\" must be a string array.");

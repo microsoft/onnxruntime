@@ -6,6 +6,9 @@
 #param n_bits
 #param has_bias
 #param has_qlora_up
+#param per_vec4_qlora_up
+#param shared_a_qlora_up
+#param has_qlora_down
 #param has_zero_points
 #param is_qualcomm
 #param qc_wave128
@@ -15,6 +18,26 @@
 
 #use .getByOffset .setByOffset
 
+#if !per_vec4_qlora_up
+fn write_qlora_outputs(offset: u32, tile_row: u32, value0: vec4<output_element_t>, value1: vec4<output_element_t>,
+                       value2: vec4<output_element_t>, value3: vec4<output_element_t>) {
+#if has_qlora_up
+  let row = (offset * 4u) / uniforms.N;
+  let col = (offset * 4u) % uniforms.N;
+  let delta = qlora_delta16(row, col, tile_row);
+  output.setByOffset(offset, value0 + delta[0]);
+  output.setByOffset(offset + 1u, value1 + delta[1]);
+  output.setByOffset(offset + 2u, value2 + delta[2]);
+  output.setByOffset(offset + 3u, value3 + delta[3]);
+#else
+  output.setByOffset(offset, value0);
+  output.setByOffset(offset + 1u, value1);
+  output.setByOffset(offset + 2u, value2);
+  output.setByOffset(offset + 3u, value3);
+#endif
+}
+#else
+// Keep stores independent on wave64 and wave128 to avoid slowing the up projection.
 fn write_qlora_output(offset: u32, value: vec4<output_element_t>) {
 #if has_qlora_up
   let row = (offset * 4u) / uniforms.N;
@@ -25,6 +48,7 @@ fn write_qlora_output(offset: u32, value: vec4<output_element_t>) {
   output.setByOffset(offset, value);
 #endif
 }
+#endif
 
 #include "quantization/dp4a_matmul_common.wgsl.template"
 
@@ -72,7 +96,7 @@ const tile_size_k_vec = 2;
 
 // Shared memory
 var<workgroup> tile_A : array<array<vec4<u32>, tile_m>, tile_size_k_vec>;                     // tile_m x 32
-var<workgroup> scale_A : array<output_element_t, tile_m>;                                     // tile_m x 1
+var<workgroup> scale_A : array<dp4a_scale_a_t, tile_m>;                                     // tile_m x 1
 var<workgroup> tile_B : array<array<vec4<u32>, tile_n>, tile_size_k_vec>;                     // tile_n x 32
 #if !per_channel
 var<workgroup> scale_B : array<output_element_t, tile_n>;                                     // tile_n x 1
@@ -98,7 +122,7 @@ fn loadSHMA(batch:u32, a_global_base:u32, kidx_v:u32, row: u32, col: u32)
     // A 128-value quantization block shares its scale across four 32-value K tiles.
     if (col == 0 && kidx_v % 8u == 0u)
     {
-        scale_A[row] = scales_a.getByOffset(batch*uniforms.M*(uniforms.K/128) + a_global*(uniforms.K/128) + kidx_v/8);
+        scale_A[row] = dp4a_scale_a_t(scales_a.getByOffset(batch*uniforms.M*(uniforms.K/128) + a_global*(uniforms.K/128) + kidx_v/8));
     }
 }
 
@@ -256,6 +280,25 @@ $MAIN {
     }
     let a_global_base = u32((workgroup_idx / uniforms.num_N_tile) % uniforms.num_M_tile) * tile_m;
     let b_global_base = (workgroup_idx % uniforms.num_N_tile) * tile_n;
+#if has_qlora_up
+#if !is_qualcomm && !per_vec4_qlora_up
+#if shared_a_qlora_up
+    let up_row = u32(local_idx / 4u);
+    let up_a_rank4 = u32(local_idx % 4u) * 2u;
+    let up_global_row = batch * uniforms.M + a_global_base + up_row;
+    if (a_global_base + up_row < uniforms.M) {
+        stage_qlora_a(up_global_row, up_row, up_a_rank4);
+    }
+#endif
+    let up_col = u32(local_idx / 4u);
+    let up_rank4 = u32(local_idx % 4u) * 2u;
+    if (b_global_base + up_col < uniforms.N) {
+        qlora_b_tile[up_col * 8u + up_rank4] = qlora_weight(b_global_base + up_col, up_rank4);
+        qlora_b_tile[up_col * 8u + up_rank4 + 1u] = qlora_weight(b_global_base + up_col, up_rank4 + 1u);
+    }
+    workgroupBarrier();
+#endif
+#endif
     let load_AorB = u32(local_idx/128);
     let load_row = u32((local_idx%128)/2);
     let load_col = u32(local_idx%2);
@@ -408,7 +451,7 @@ $MAIN {
             lane_iacc4 = vec4<i32>(0);
         }
 #else
-        var own_scale_a: output_element_t = scale_A[base_A + a_idx];
+        var own_scale_a: dp4a_scale_a_t = scale_A[base_A + a_idx];
 
 #if has_zero_points && n_bits == 8
  #if is_qualcomm
@@ -628,15 +671,31 @@ $MAIN {
             acc_element_t(bias[b_global + 14 + b_bias_offset]),
             acc_element_t(bias[b_global + 15 + b_bias_offset])
         );
+#if !per_vec4_qlora_up
+        write_qlora_outputs(output_idx, base_A + a_idx,
+                            vec4<output_element_t>(vec4<acc_element_t>(lane_outputs[0], lane_outputs[1], lane_outputs[2], lane_outputs[3]) + bias_vec1),
+                            vec4<output_element_t>(vec4<acc_element_t>(lane_outputs[4], lane_outputs[5], lane_outputs[6], lane_outputs[7]) + bias_vec2),
+                            vec4<output_element_t>(vec4<acc_element_t>(lane_outputs[8], lane_outputs[9], lane_outputs[10], lane_outputs[11]) + bias_vec3),
+                            vec4<output_element_t>(vec4<acc_element_t>(lane_outputs[12], lane_outputs[13], lane_outputs[14], lane_outputs[15]) + bias_vec4));
+#else
         write_qlora_output(output_idx, vec4<output_element_t>(vec4<acc_element_t>(lane_outputs[0], lane_outputs[1], lane_outputs[2], lane_outputs[3]) + bias_vec1));
         write_qlora_output(output_idx+1, vec4<output_element_t>(vec4<acc_element_t>(lane_outputs[4], lane_outputs[5], lane_outputs[6], lane_outputs[7]) + bias_vec2));
         write_qlora_output(output_idx+2, vec4<output_element_t>(vec4<acc_element_t>(lane_outputs[8], lane_outputs[9], lane_outputs[10], lane_outputs[11]) + bias_vec3));
         write_qlora_output(output_idx+3, vec4<output_element_t>(vec4<acc_element_t>(lane_outputs[12], lane_outputs[13], lane_outputs[14], lane_outputs[15]) + bias_vec4));
+#endif
  #else
+#if !per_vec4_qlora_up
+        write_qlora_outputs(output_idx, base_A + a_idx,
+                            vec4<output_element_t>(vec4<acc_element_t>(lane_outputs[0], lane_outputs[1], lane_outputs[2], lane_outputs[3])),
+                            vec4<output_element_t>(vec4<acc_element_t>(lane_outputs[4], lane_outputs[5], lane_outputs[6], lane_outputs[7])),
+                            vec4<output_element_t>(vec4<acc_element_t>(lane_outputs[8], lane_outputs[9], lane_outputs[10], lane_outputs[11])),
+                            vec4<output_element_t>(vec4<acc_element_t>(lane_outputs[12], lane_outputs[13], lane_outputs[14], lane_outputs[15])));
+#else
         write_qlora_output(output_idx, vec4<output_element_t>(vec4<acc_element_t>(lane_outputs[0], lane_outputs[1], lane_outputs[2], lane_outputs[3])));
         write_qlora_output(output_idx+1, vec4<output_element_t>(vec4<acc_element_t>(lane_outputs[4], lane_outputs[5], lane_outputs[6], lane_outputs[7])));
         write_qlora_output(output_idx+2, vec4<output_element_t>(vec4<acc_element_t>(lane_outputs[8], lane_outputs[9], lane_outputs[10], lane_outputs[11])));
         write_qlora_output(output_idx+3, vec4<output_element_t>(vec4<acc_element_t>(lane_outputs[12], lane_outputs[13], lane_outputs[14], lane_outputs[15])));
+#endif
  #endif
 #else
  #if has_bias
@@ -667,15 +726,29 @@ $MAIN {
             acc_element_t(bias[b_global + 14 + b_bias_offset]),
             acc_element_t(bias[b_global + 15 + b_bias_offset])
         );
+#if !per_vec4_qlora_up
+        write_qlora_outputs(output_idx, base_A + a_idx, vec4<output_element_t>(lane_output1 + bias_vec1),
+                            vec4<output_element_t>(lane_output2 + bias_vec2),
+                            vec4<output_element_t>(lane_output3 + bias_vec3),
+                            vec4<output_element_t>(lane_output4 + bias_vec4));
+#else
         write_qlora_output(output_idx, vec4<output_element_t>(lane_output1 + bias_vec1));
         write_qlora_output(output_idx+1, vec4<output_element_t>(lane_output2 + bias_vec2));
         write_qlora_output(output_idx+2, vec4<output_element_t>(lane_output3 + bias_vec3));
         write_qlora_output(output_idx+3, vec4<output_element_t>(lane_output4 + bias_vec4));
+#endif
  #else
+#if !per_vec4_qlora_up
+        write_qlora_outputs(output_idx, base_A + a_idx, vec4<output_element_t>(lane_output1),
+                            vec4<output_element_t>(lane_output2),
+                            vec4<output_element_t>(lane_output3),
+                            vec4<output_element_t>(lane_output4));
+#else
         write_qlora_output(output_idx, vec4<output_element_t>(lane_output1));
         write_qlora_output(output_idx+1, vec4<output_element_t>(lane_output2));
         write_qlora_output(output_idx+2, vec4<output_element_t>(lane_output3));
         write_qlora_output(output_idx+3, vec4<output_element_t>(lane_output4));
+#endif
  #endif
 #endif
     }
