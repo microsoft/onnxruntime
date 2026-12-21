@@ -29,6 +29,15 @@ public:
         m_inputTensorDescs[0] = CreateTensorDescFromInput(kernelInfo, 0, TensorAxis::DoNotCoerce, TensorAxis::W, TensorAxis::RightAligned, inputShape0);
         m_inputTensorDescs[1] = CreateTensorDescFromInput(kernelInfo, 1, TensorAxis::DoNotCoerce, TensorAxis::W, TensorAxis::RightAligned, inputShape1);
 
+        // MatMulShapeMapping pads a 1-D B to [n, 1]. Broadcast from that shape, or the n axis gets stride 0.
+        const std::vector<DimensionType> originalShape1 = kernelInfo.GetTensorShapeDescription().GetInputTensorShape(1);
+        if (originalShape1.size() == 1)
+        {
+            const std::vector<DimensionType> paddedShape1 = { originalShape1[0], 1u };
+            m_inputTensorDescs[1] = TensorDesc(kernelInfo.GetInputEdgeDescription(1).tensorDataType, inputShape1, paddedShape1,
+                TensorAxis::DoNotCoerce, TensorAxis::W, TensorAxis::RightAligned, NchwDimensionCount, 0);
+        }
+
         // Initialize the output description while overriding the shape
         m_outputTensorDescs[0] = CreateTensorDescFromOutput(kernelInfo, 0, TensorAxis::DoNotCoerce, TensorAxis::W, TensorAxis::RightAligned, outputShape);
 
