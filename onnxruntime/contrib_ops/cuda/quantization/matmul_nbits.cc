@@ -598,7 +598,7 @@ static std::optional<Level1MemoryEstimate> EstimateMatMulNBitsMemoryImpl(
   if (nbits != 2 && nbits != 4 && nbits != 8) {
     return std::nullopt;
   }
-  bool swiglu = false;
+  [[maybe_unused]] bool swiglu = false;
   for (const auto& attr : node.GetAttributes()) {
     if (attr.first == "activation") {
       swiglu = !attr.second.s().empty();
