@@ -13,6 +13,9 @@
 namespace onnxruntime {
 namespace webgpu {
 namespace {
+
+constexpr uint32_t kMinChannelInput = 64;
+constexpr uint32_t kMinChannelOutput = 128;
 // Chooses the optimal tile size (M, N) for the im2col operation.
 // This tile size is performance-tuned and varies depending on the target device.
 std::pair<uint32_t, uint32_t> ChooseTileSize(uint32_t im2col_m, uint32_t im2col_n) {
@@ -271,6 +274,13 @@ bool CanApplyIm2ColMatMulProgram(ComputeContextBase& context,
   const uint32_t kernel_height = onnxruntime::narrow<uint32_t>(weight_shape[2]);
   const uint32_t kernel_width = onnxruntime::narrow<uint32_t>(weight_shape[3]);
   if (kernel_height == 1 || kernel_width == 1) {
+    return false;
+  }
+
+  // Minimum input/output channels for Im2ColMatMul.
+  const uint32_t channel_output = onnxruntime::narrow<uint32_t>(weight_shape[0]);
+  const uint32_t channel_input = onnxruntime::narrow<uint32_t>(weight_shape[1]);
+  if (channel_input < kMinChannelInput || channel_output < kMinChannelOutput) {
     return false;
   }
 
