@@ -286,7 +286,7 @@ class CalibraterBase:
         :param augmented_model_path: save augmented model to this path.
         :param symmetric: make range of tensor symmetric (central point is 0).
         :param use_external_data_format: use external data format to store model which size is >= 2Gb.
-        :param per_channel: whether to compute ranges per each channel.
+        :param per_channel: whether to compute ranges per each channel, including when merging multiple collect_data calls.
         """
         if isinstance(model_path, str):
             self.model = load_model_with_shape_infer(Path(model_path))
@@ -555,8 +555,8 @@ class MinMaxCalibrater(CalibraterBase):
                 min_value = old_min + self.averaging_constant * (new_min - old_min)
                 max_value = old_max + self.averaging_constant * (new_max - old_max)
             else:
-                min_value = min(old_min, new_min)
-                max_value = max(old_max, new_max)
+                min_value = np.minimum(old_min, new_min)
+                max_value = np.maximum(old_max, new_max)
 
             # If structured as TensorData, wrap the result accordingly
             if isinstance(value, TensorData) or isinstance(new_range[key], TensorData):
