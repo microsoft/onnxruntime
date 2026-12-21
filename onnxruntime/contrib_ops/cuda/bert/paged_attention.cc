@@ -931,7 +931,16 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
                                   : 0;
       if (query_bound == 1) {
         tree_parent_ids = nullptr;
-      } else if (query_bound <= 1 || query_bound > kMaxTreeQueryTokens) {
+      } else if (query_bound > 1 && query_bound <= kMaxTreeQueryTokens) {
+        // Still reject a malformed tree in eager runs (the helper is a no-op during graph capture), but keep the
+        // tree-capable backends even for an all-linear input so the eager step and its captured graph match.
+        if (!skip_input_sanitizer_) {
+          ORT_RETURN_IF_ERROR(ValidateTreeParentIdsCuda(
+              cuda_stream, "PagedAttention", tree_parent_ids->Data<int32_t>(),
+              reinterpret_cast<const int32_t*>(cumulative_seqlens_q->Data<int>()),
+              parameters.batch_size, parameters.token_count, /*uniform_seq_len=*/0));
+        }
+      } else {
         bool has_tree_rows = true;
         ORT_RETURN_IF_ERROR(ValidateTreeParentIdsCuda(
             cuda_stream, "PagedAttention", tree_parent_ids->Data<int32_t>(),
