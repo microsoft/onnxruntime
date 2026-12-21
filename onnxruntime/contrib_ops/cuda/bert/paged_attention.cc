@@ -352,6 +352,7 @@ PagedAttention<T, TK, TV>::PagedAttention(const OpKernelInfo& info)
   enable_per_channel_xqa_ =
       enable_xqa_ && (ParseEnvironmentVariableWithDefault<int>("ORT_ENABLE_XQA_PER_CHANNEL_KV", 1) != 0);
   enable_gqa_decode_ = enable_xqa_ && (ParseEnvironmentVariableWithDefault<int>("ORT_PAGED_GQA_DECODE", 1) != 0);
+  enable_vectorized_qk_prologue_ = ParseEnvironmentVariableWithDefault<int>("ORT_PAGED_QK_PROLOGUE_VEC", 1) != 0;
   xqa_shared_memory_limit_for_test_ =
       ParseEnvironmentVariableWithDefault<int>("ORT_TEST_ONLY_PAGED_ATTENTION_XQA_SHARED_MEMORY_LIMIT", -1);
   // cuDNN paged SDPA follows the same opt-in / auto-on pattern as GroupQueryAttention's cuDNN tier.
@@ -1936,6 +1937,7 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
     data.gqa_partial_ml = reinterpret_cast<float*>(gqa_partial_ml_buffer.get());
     data.k_scale_constant = k_scale_constant_;
     data.qk_norm_weights_constant = qk_norm_weights_constant_;
+    data.vectorized_qk_prologue = enable_vectorized_qk_prologue_;
     data.use_cudnn_paged = use_cudnn_paged;
     if (softmax_lse_buffer != nullptr) {
       // FlashAttention always writes fp32 log-sum-exp, independent of T.

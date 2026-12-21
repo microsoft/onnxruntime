@@ -1040,6 +1040,65 @@ class TestPagedAttentionInt4(unittest.TestCase):
                                     )
 
     @unittest.skipUnless(has_sm80_cuda(), "The GQA decode kernel requires an SM80 or newer GPU")
+    def test_bf16_vectorized_qk_prologue_is_bitwise_identical(self):
+        # The vectorized QK-Norm / RoPE prologue (BFloat16, head size 128) reproduces the per-head kernel bit for bit:
+        # the attention output and the INT8 cache it stores (derived slots), for prefill-sized steps and for decode and
+        # speculative verification with the per-channel K fold and tree positions.
+        rng = np.random.default_rng(7)
+        cases = (
+            ((40, 0, 17), (0, 5, 300), False),
+            ((1, 1), (513, 138), False),
+            ((16,), (513,), True),
+            ((16, 9), (300, 1200), True),
+        )
+        for lengths, past, tree in cases:
+            for rotary in (True, False):
+                with self.subTest(lengths=lengths, past=past, tree=tree, rotary=rotary):
+                    model, feeds, _ = make_case(
+                        width=128,
+                        heads=32,
+                        kv_heads=2,
+                        lengths=lengths,
+                        past=past,
+                        block_size=128,
+                        packed=True,
+                        activation_dtype=ml_dtypes.bfloat16,
+                        cache_dtype=np.int8,
+                    )
+                    remove_input(model, feeds, "slot_mapping")
+                    node = model.graph.node[0]
+                    node.input.extend([""] * (24 - len(node.input)))
+                    positions = 2048
+                    angles = np.arange(positions)[:, None] * np.power(10000.0, -np.arange(64) / 64.0)[None, :]
+                    extra_inputs = {
+                        8: ("cos_cache", np.cos(angles).astype(ml_dtypes.bfloat16)),
+                        9: ("sin_cache", np.sin(angles).astype(ml_dtypes.bfloat16)),
+                        12: ("q_norm_weight", (1 + rng.normal(0, 0.3, 128)).astype(ml_dtypes.bfloat16)),
+                        13: ("k_norm_weight", (1 + rng.normal(0, 0.3, 128)).astype(ml_dtypes.bfloat16)),
+                    }
+                    if tree:
+                        parents = [
+                            -1 if offset == 0 else int(rng.integers(0, offset))
+                            for length in lengths
+                            for offset in range(length)
+                        ]
+                        extra_inputs[23] = ("tree_parent_ids", np.array(parents, dtype=np.int32))
+                    for index, (name, values) in extra_inputs.items():
+                        if name.endswith("_cache") and not rotary:
+                            continue
+                        node.input[index] = name
+                        replace_input(model, feeds, name, values)
+                    set_attribute(model, "do_rotary", int(rotary))
+                    outputs = []
+                    for vectorized in ("0", "1"):
+                        with patch.dict(os.environ, {"ORT_ENABLE_XQA": "1", "ORT_PAGED_QK_PROLOGUE_VEC": vectorized}):
+                            outputs.append(run_case(model, feeds)[0])
+                    for name, reference in outputs[0].items():
+                        np.testing.assert_array_equal(
+                            outputs[1][name].view(np.uint8), reference.view(np.uint8), err_msg=name
+                        )
+
+    @unittest.skipUnless(has_sm80_cuda(), "The GQA decode kernel requires an SM80 or newer GPU")
     def test_bf16_int4_group16_without_gqa_kernel_falls_back(self):
         # Attention sinks (or ORT_PAGED_GQA_DECODE=0) keep INT4 group 16 off the GQA kernel; with no XQA kernel for
         # that shape, the portable paged kernel runs.

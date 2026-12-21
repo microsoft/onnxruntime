@@ -328,6 +328,8 @@ struct PagedAttentionData {
   // query (programmatic dependent launch), overlapping that kernel's tail.
   bool k_scale_constant = false;
   bool qk_norm_weights_constant = false;
+  // The fused QK prologue may take its vectorized BFloat16 kernel (ORT_PAGED_QK_PROLOGUE_VEC, default on).
+  bool vectorized_qk_prologue = false;
 
   // Output Tensors
   T* output = nullptr;

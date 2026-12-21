@@ -905,6 +905,14 @@ cache, the prologue stores K and V itself: its K-head blocks quantize the normal
 hold, and extra V-head blocks copy V, with the same slot rules and rounding as `ReshapeAndCache`, which is then
 skipped (one launch per layer instead of two). `ORT_PAGED_FUSED_KV_STORE=0` restores the separate kernel.
 
+For BFloat16 heads of 128 channels with RoPE over the whole head (rotate-half) or none, the prologue runs a vectorized
+kernel: a group of threads handles one (token, head) with 16- or 8-byte accesses, and a block covers several heads
+instead of one block per (token, head). It computes every channel as the per-head kernel does, and its RMS norm follows
+the same reduction tree with warp shuffles, so its outputs and cache contents are bitwise identical. On H200 it runs a
+32K-token Muse Glimmer prefill layer (32 Q + 2 K + 2 V heads) in 0.39 ms instead of 1.84 ms. Steps with the Q fold or
+tree positions (decode and speculative verification) use 4 channels per thread, which keeps their latency at the
+per-head kernel's or better. `ORT_PAGED_QK_PROLOGUE_VEC=0` keeps the per-head kernel.
+
 ### 8.5 Read path
 
 Phase 2 (correctness first): **dequantize-on-gather**. The MEA fallback already materializes a
