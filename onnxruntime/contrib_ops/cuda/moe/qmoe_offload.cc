@@ -25,6 +25,10 @@
 #include <thread>
 #include <vector>
 
+#if defined(_M_AMD64) || defined(__x86_64__)
+#include <emmintrin.h>
+#endif
+
 #if defined(__linux__)
 #include <nvtx3/nvToolsExt.h>
 #include <sys/mman.h>
@@ -376,6 +380,32 @@ size_t AddSlab(size_t bytes, size_t& total) {
   const size_t offset = (SafeInt<size_t>(total) + 255) / 256 * 256;
   total = SafeInt<size_t>(offset) + bytes;
   return offset;
+}
+
+// Host copy of expert weights into the pinned staging that a DMA reads next. Prefill streaming is bound by this copy,
+// which shares DRAM with that DMA: non-temporal stores skip the read-for-ownership of every destination line, so a
+// staged byte costs three DRAM transfers instead of four, and keep the staging out of the caches.
+void CopyToPinnedStaging(uint8_t* dst, const uint8_t* src, size_t bytes) noexcept {
+#if defined(_M_AMD64) || defined(__x86_64__)
+  if ((reinterpret_cast<uintptr_t>(dst) & 15) == 0) {
+    size_t i = 0;
+    for (; i + 64 <= bytes; i += 64) {
+      const __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+      const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i + 16));
+      const __m128i c = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i + 32));
+      const __m128i d = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i + 48));
+      _mm_stream_si128(reinterpret_cast<__m128i*>(dst + i), a);
+      _mm_stream_si128(reinterpret_cast<__m128i*>(dst + i + 16), b);
+      _mm_stream_si128(reinterpret_cast<__m128i*>(dst + i + 32), c);
+      _mm_stream_si128(reinterpret_cast<__m128i*>(dst + i + 48), d);
+    }
+    if (i < bytes) std::memcpy(dst + i, src + i, bytes - i);
+    // Non-temporal stores are weakly ordered: drain them before the caller enqueues the DMA that reads them.
+    _mm_sfence();
+    return;
+  }
+#endif
+  std::memcpy(dst, src, bytes);
 }
 
 struct StreamScratchShape {
@@ -12338,13 +12368,13 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
                 if (sub < w1_slices) {
                   const size_t off = sub * kSliceBytes;
                   const size_t len = std::min(kSliceBytes, w1_bytes - off);
-                  std::memcpy(wave_w1_pinned + static_cast<size_t>(r) * w1_bytes + off,
-                              fc1_w_base + static_cast<size_t>(exp_id) * w1_bytes + off, len);
+                  CopyToPinnedStaging(wave_w1_pinned + static_cast<size_t>(r) * w1_bytes + off,
+                                      fc1_w_base + static_cast<size_t>(exp_id) * w1_bytes + off, len);
                 } else {
                   const size_t off = (sub - w1_slices) * kSliceBytes;
                   const size_t len = std::min(kSliceBytes, w2_bytes - off);
-                  std::memcpy(wave_w2_pinned + static_cast<size_t>(r) * w2_bytes + off,
-                              fc2_w_base + static_cast<size_t>(exp_id) * w2_bytes + off, len);
+                  CopyToPinnedStaging(wave_w2_pinned + static_cast<size_t>(r) * w2_bytes + off,
+                                      fc2_w_base + static_cast<size_t>(exp_id) * w2_bytes + off, len);
                 }
                 if (weight_rem[r].fetch_sub(1, std::memory_order_acq_rel) == 1) {
 #if defined(_WIN32)
@@ -12523,8 +12553,8 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
               const size_t bytes = resident_bank_bytes_[bank];
               const size_t off = (bank == 0 ? sub : sub - w1_slices) * kSliceBytes;
               const size_t len = std::min(kSliceBytes, bytes - off);
-              std::memcpy(staged[bank] + static_cast<size_t>(r) * bytes + off, bank_bases[bank] + exp_id * bytes + off,
-                          len);
+              CopyToPinnedStaging(staged[bank] + static_cast<size_t>(r) * bytes + off,
+                                  bank_bases[bank] + exp_id * bytes + off, len);
             } else {
               for (size_t bank = 2; bank < 6; ++bank) {
                 const size_t bytes = resident_bank_bytes_[bank];
