@@ -1135,7 +1135,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Number of trailing per-position carry states held by past_state and present_state. When 0 (default) the state tensors have no window axis and hold only the state after the last position, i.e. the backward-compatible (batch_size, channels, state_length) where state_length = (k_1 - 1) * dilation. When W > 0 both gain a LEADING axis of extent W, right-aligned: slot j is the state after position (seq_len - W + j), so slot W-1 is always the state after the last position (identical to the W = 0 tensor) and is the slot past_state is read from. The window axis leads the batch axis so that each slot is one contiguous (batch_size, channels, state_length) block. Slots below max(0, W - seq_len) hold no position from this call and are filled with zeros. A window lets a speculative decoder roll the state back to an accepted prefix without replaying the forward. Valid range is [0, 8].</dd>
 </dl>
 
-#### Inputs (2 - 4)
+#### Inputs (2 - 5)
 
 <dl>
 <dt><tt>input</tt> : T</dt>
@@ -1146,6 +1146,8 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Optional per-channel bias with shape (channels).</dd>
 <dt><tt>past_state</tt> (optional) : T</dt>
 <dd>Carry state from previous step. For ndim=1: (batch_size, channels, state_length), or (W, batch_size, channels, state_length) when state_window = W > 0, in which case only slot W-1 is read, where state_length = (k_1 - 1) * dilation. When channels_last = 1 each slot is (batch_size, state_length, d_1, ..., d_n) instead. The state_length and state_channels_last attributes may override the length and layout for the CUDA extended path. If not provided, padding is zero.</dd>
+<dt><tt>tree_parent_ids</tt> (optional) : TI</dt>
+<dd>Optional speculative-tree parents (CUDA extended path only), int32 with shape (batch_size * sequence_length). For each request, local index 0 equal to -2 selects the ordinary linear order for all of its rows; otherwise row t's parent must satisfy -1 <= tree_parent_ids[t] < t (-1 marks a root, whose history is past_state), and tap j of row t reads the row (k_1 - 1 - j) * dilation steps up its ancestor chain, continuing into past_state once the chain passes the root. present_state and state_update keep the row order (state_update row t is the projected input of row t), so a caller commits an accepted root-to-leaf path by replaying its rows in path order. A tree has at most 32 rows: when sequence_length exceeds 32 the input is ignored and every row is linear.</dd>
 </dl>
 
 #### Outputs (2 - 3)
@@ -1164,6 +1166,8 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dl>
 <dt><tt>T</tt> : tensor(float), tensor(float16), tensor(bfloat16)</dt>
 <dd>Constrain input and output types to float tensors.</dd>
+<dt><tt>TI</tt> : tensor(int32)</dt>
+<dd>Constrain tree_parent_ids to int32.</dd>
 </dl>
 
 
@@ -2814,7 +2818,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>pending_count</tt> (optional) : TI</dt>
 <dd>Number of leading pending transitions to fold into initial_state for each request, shape (batch_size). Clamped on device to [0, state_update_capacity].</dd>
 <dt><tt>tree_parent_ids</tt> (optional) : TI</dt>
-<dd>Optional 1D int32 tensor with shape (total_tokens) for speculative tree verification. For each non-empty sequence: if local index 0 equals -2, every token in that sequence must be -2 and standard linear order is used; otherwise the sequence must have length <= 32 and every local index t must satisfy -1 <= tree_parent_ids[t] < t (strict topological order), with state_update_capacity <= 32. Supported on CPU and CUDA (head_size_qk in {64, 128, 256}); unsupported on WebGPU. The CUDA EP returns an error for invalid values in an eager run. CUDA graph replay skips that check and instead validates each sequence on device: a malformed sequence gets NaN in all of its output rows, its final_state equals its initial_state (pending transitions are not applied), and nothing is captured into state_update.</dd>
+<dd>Optional 1D int32 tensor with shape (total_tokens) for speculative tree verification. For each non-empty sequence: if local index 0 equals -2, every token in that sequence must be -2 and standard linear order is used; otherwise the sequence must have length <= 32 and every local index t must satisfy -1 <= tree_parent_ids[t] < t (strict topological order), with state_update_capacity <= 32. Supported on CPU and CUDA (head_size_qk in {64, 128, 256}); unsupported on WebGPU. The CUDA EP returns an error for invalid values in an eager run. CUDA graph replay skips that check and instead validates each sequence on device: a malformed sequence gets NaN in all of its output rows, its final_state equals its initial_state (pending transitions are not applied), and nothing is captured into state_update. When cu_seqlens is omitted and the sequence length exceeds 32, no sequence can be a tree, so the CUDA EP ignores the input and runs the linear engines; it does the same for an eager run whose sequences are all linear.</dd>
 </dl>
 
 #### Outputs (1 - 3)
@@ -6680,7 +6684,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Only for policy_mode 'qsa': maximum number of tokens selected from complete blocks. Must be > 0 and divisible by compress_ratio. Must be omitted when policy_mode is 'csa'.</dd>
 </dl>
 
-#### Inputs (16 - 22)
+#### Inputs (16 - 23)
 
 <dl>
 <dt><tt>query</tt> : T</dt>
@@ -6727,6 +6731,8 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Merged counts [N].</dd>
 <dt><tt>merged_status</tt> (optional) : M</dt>
 <dd>Merged device status [N].</dd>
+<dt><tt>tree_parent_ids</tt> (optional) : M</dt>
+<dd>CUDA policy_mode 'qsa' only, optional [total_tokens] int32: speculative-tree verification. A request whose first row is -2 is linear (every row must be -2); otherwise row t's parent satisfies -1 <= parent < t (-1 marks a root; a request may hold several roots) and the request has at most 32 rows. Requires position_ids (the rows' positions, used to rotate their queries). Every row selects as the linear sequence along its ancestor path: the committed blocks and the blocks the path closes compete for the top-k in decreasing score order, path tokens are emitted as cache rows past_sequence_length + row, and state_update rows hold every row's raw key (the key state keeps the row order). An eager run returns an error for invalid values; CUDA graph replay skips that check and gives every row of a malformed request an empty selection.</dd>
 </dl>
 
 #### Outputs (6 - 9)
