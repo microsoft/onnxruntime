@@ -425,7 +425,7 @@ static bool IsInHuggingFaceSharedShard(const std::filesystem::path& real_model_d
                                        const std::filesystem::path& model_canonical,
                                        const std::filesystem::path& data_canonical) {
   if (!IsHexShardName(real_model_dir_canonical.filename()) ||
-      real_model_dir_canonical.parent_path().filename() != ORT_TSTR("blobs")) {
+      real_model_dir_canonical.parent_path().empty()) {
     return false;
   }
 

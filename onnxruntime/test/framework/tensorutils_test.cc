@@ -1633,13 +1633,28 @@ TEST_F(HuggingFaceCachePathValidationTest, ModelOutsideBlobStoresRejected) {
 }
 
 TEST_F(HuggingFaceCachePathValidationTest, SymlinkedSharedBlobStoreRejected) {
-  // huggingface_hub does not use a blobs/ folder that is a symlink as the shared blob store.
-  std::filesystem::rename(hub_dir_ / "blobs", outside_dir_ / "blobs");
+  // A hub blobs/ symlink may point to a live marked shared store outside the cache.
+  std::filesystem::rename(hub_dir_ / "blobs", outside_dir_ / "shared-store");
+  WriteFile(outside_dir_ / "shared-store" / ".huggingface-shared-blobs", "1");
+
+  const auto model_blob = outside_dir_ / "shared-store" / "28" / model_hash_;
+  const auto data_blob = outside_dir_ / "shared-store" / "28" / data_hash_;
+  std::filesystem::create_directories(model_blob.parent_path());
+  WriteFile(model_blob, "model");
+  WriteFile(data_blob, std::string(data_.begin(), data_.end()));
+
   try {
-    std::filesystem::create_directory_symlink(outside_dir_ / "blobs", hub_dir_ / "blobs");
+    std::filesystem::create_directory_symlink(outside_dir_ / "shared-store", hub_dir_ / "blobs");
+    std::filesystem::remove(model_path_);
+    std::filesystem::remove(model_dir_ / "model.onnx_data");
+    CreateRelativeSymlink(model_blob, model_path_);
+    CreateRelativeSymlink(data_blob, model_dir_ / "model.onnx_data");
   } catch (const std::exception& e) {
     GTEST_SKIP() << "Skipping directory symlink test: " << e.what();
   }
+
+  ASSERT_TRUE(std::filesystem::is_regular_file(model_path_));
+  ASSERT_TRUE(std::filesystem::is_regular_file(model_dir_ / "model.onnx_data"));
   EXPECT_FALSE(utils::ValidateExternalDataPath(model_path_, "model.onnx_data").IsOK());
 }
 
