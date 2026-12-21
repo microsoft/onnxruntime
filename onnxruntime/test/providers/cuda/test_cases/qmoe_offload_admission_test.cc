@@ -1192,6 +1192,37 @@ TEST(QMoEOffloadAdmissionTest, PeerDeviceAdmitsDisjointTier1ExpertsOnTwoGpus) {
   }
 }
 
+TEST(QMoEOffloadAdmissionTest, PeerBudgetExcludesNodesWithoutPeerResidency) {
+  int dev_count = 0;
+  if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count < 1) {
+    GTEST_SKIP() << "Requires at least 1 visible CUDA device.";
+  }
+  MockOffloadNode primary_only(0, 16);
+  primary_only.Capabilities().supports_peer_residency = false;
+  MockOffloadNode peer_capable(1, 16);
+  MoeOffloadSessionPolicy policy = StaticPolicy(2 * kFixedTableBytes + 8 * kDeviceSlotBytes);
+  policy.peer_devices_auto = true;
+  policy.peer_device_expert_bytes = BudgetSpec{false, kFixedTableBytes + 4 * kDeviceSlotBytes};
+
+  QMoESessionController controller(0);
+  QMoESessionController::PeerDeviceProbeInfo peer{};
+  peer.device_id = 1;
+  peer.compute_major = 8;
+  peer.usable_free_bytes = 8ULL << 30;
+  peer.total_vram_bytes = 16ULL << 30;
+  peer.mock_only = true;
+  controller.SetPeerTopologyForTesting({peer});
+  int32_t l0 = 0, l1 = 1;
+  controller.RegisterMoeOffloadNode(&primary_only, policy, l0);
+  controller.RegisterMoeOffloadNode(&peer_capable, policy, l1);
+
+  QMoESessionController::SessionPlanReport report;
+  ASSERT_TRUE(controller.PlanAndAdmitSession(report).IsOK());
+  EXPECT_TRUE(primary_only.Plan().peers.empty());
+  EXPECT_EQ(peer_capable.Plan().TotalPeerResidentSlots(), 4);
+  EXPECT_EQ(peer_capable.Plan().TotalAdmittedPeerBytes(), policy.peer_device_expert_bytes.bytes);
+}
+
 TEST(QMoEOffloadAdmissionTest, MultiPeerUpToEightGpusAdmitsGloballyDisjointExperts) {
   int dev_count = 0;
   if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count < 1) {
