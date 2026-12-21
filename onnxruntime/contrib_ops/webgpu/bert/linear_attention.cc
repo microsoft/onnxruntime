@@ -40,6 +40,21 @@ LinearAttentionUpdateRule ParseUpdateRule(const std::string& rule_str) {
 // - Reductions across dk (for S^T @ k and S^T @ q) use shared memory
 //
 
+Status LinearAttentionPrepareProgram::GenerateShaderCode(ShaderHelper& shader) const {
+  const auto& query = shader.AddInput("query", ShaderUsage::UseUniform);
+  const auto& key = shader.AddInput("key", ShaderUsage::UseUniform);
+  const auto& decay = shader.AddInput("decay", ShaderUsage::UseUniform);
+  const auto& prepared = shader.AddOutput("prepared", ShaderUsage::UseUniform);
+  return WGSL_TEMPLATE_APPLY(shader, "bert/linear_attention_prepare.wgsl.template",
+                             WGSL_TEMPLATE_PARAMETER(head_dim_k, head_dim_k_),
+                             WGSL_TEMPLATE_PARAMETER(use_subgroup_id, UseSubgroupId()),
+                             WGSL_TEMPLATE_PARAMETER(use_subgroups, use_subgroups_),
+                             WGSL_TEMPLATE_VARIABLE(decay, decay),
+                             WGSL_TEMPLATE_VARIABLE(key, key),
+                             WGSL_TEMPLATE_VARIABLE(prepared, prepared),
+                             WGSL_TEMPLATE_VARIABLE(query, query));
+}
+
 Status LinearAttentionProgram::GenerateShaderCode(ShaderHelper& shader) const {
   const bool use_vec4 = (components_ == 4);
 
@@ -62,23 +77,45 @@ Status LinearAttentionProgram::GenerateShaderCode(ShaderHelper& shader) const {
       return Status(common::ONNXRUNTIME, common::INVALID_ARGUMENT, "Invalid update rule");
   }
 
-  // Add inputs
-  shader.AddInput("query", ShaderUsage::UseUniform);
-  shader.AddInput("key", ShaderUsage::UseUniform);
-  shader.AddInput("value", ShaderUsage::UseUniform);
+  const auto& query = shader.AddInput("query", ShaderUsage::UseUniform);
+  const auto& key = shader.AddInput("key", ShaderUsage::UseUniform);
+  const auto& value = shader.AddInput("value", ShaderUsage::UseUniform);
+  const ShaderVariableHelper* initial_state = nullptr;
   if (has_initial_state_ && !initial_state_in_present_state_) {
-    shader.AddInput("initial_state", ShaderUsage::UseUniform);
+    initial_state = &shader.AddInput("initial_state", ShaderUsage::UseUniform);
   }
+  const ShaderVariableHelper* decay = nullptr;
   if (has_decay_) {
-    shader.AddInput("decay", ShaderUsage::UseUniform);
+    decay = &shader.AddInput("decay", ShaderUsage::UseUniform);
   }
+  const ShaderVariableHelper* beta = nullptr;
   if (has_beta_) {
-    shader.AddInput("beta", ShaderUsage::UseUniform);
+    beta = &shader.AddInput("beta", ShaderUsage::UseUniform);
   }
 
-  // Add outputs - UseValueTypeAlias for vec4 writes, UseElementTypeAlias for scalar writes
-  shader.AddOutput("output", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
-  shader.AddOutput("present_state", ShaderUsage::UseUniform);
+  const auto& output = shader.AddOutput("output", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
+  const auto& present_state = shader.AddOutput("present_state", ShaderUsage::UseUniform);
+
+  if (use_prefill_shader_) {
+    const auto apply_prefill = [&](bool subgroups) {
+      return WGSL_TEMPLATE_APPLY(shader, "bert/linear_attention_prefill.wgsl.template",
+                                 WGSL_TEMPLATE_PARAMETER(has_initial_state, has_initial_state_),
+                                 WGSL_TEMPLATE_PARAMETER(initial_state_in_present_state, initial_state_in_present_state_),
+                                 WGSL_TEMPLATE_PARAMETER(subgroups, subgroups),
+                                 WGSL_TEMPLATE_OPTIONAL_VARIABLE(beta, beta),
+                                 WGSL_TEMPLATE_OPTIONAL_VARIABLE(decay, decay),
+                                 WGSL_TEMPLATE_OPTIONAL_VARIABLE(initial_state, initial_state),
+                                 WGSL_TEMPLATE_VARIABLE(key, key),
+                                 WGSL_TEMPLATE_VARIABLE(output, output),
+                                 WGSL_TEMPLATE_VARIABLE(present_state, present_state),
+                                 WGSL_TEMPLATE_VARIABLE(query, query),
+                                 WGSL_TEMPLATE_VARIABLE(value, value));
+    };
+    ORT_RETURN_IF_ERROR(apply_prefill(false));
+    if (subgroup_min_size_ > 0) {
+      ORT_RETURN_IF_ERROR(apply_prefill(true));
+    }
+  }
 
   return WGSL_TEMPLATE_APPLY(shader, "bert/linear_attention.wgsl.template",
                              WGSL_TEMPLATE_PARAMETER(decay_broadcast_dk, decay_broadcast_dk_),
@@ -87,7 +124,17 @@ Status LinearAttentionProgram::GenerateShaderCode(ShaderHelper& shader) const {
                              WGSL_TEMPLATE_PARAMETER(subgroup_min_size, subgroup_min_size_),
                              WGSL_TEMPLATE_PARAMETER(tile_v, tile_v_),
                              WGSL_TEMPLATE_PARAMETER(update_rule, update_rule_int),
-                             WGSL_TEMPLATE_PARAMETER(use_vec4, use_vec4));
+                             WGSL_TEMPLATE_PARAMETER(use_prefill_shader, use_prefill_shader_),
+                             WGSL_TEMPLATE_PARAMETER(use_subgroup_id, UseSubgroupId()),
+                             WGSL_TEMPLATE_PARAMETER(use_vec4, use_vec4),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(beta, beta),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(decay, decay),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(initial_state, initial_state),
+                             WGSL_TEMPLATE_VARIABLE(key, key),
+                             WGSL_TEMPLATE_VARIABLE(output, output),
+                             WGSL_TEMPLATE_VARIABLE(present_state, present_state),
+                             WGSL_TEMPLATE_VARIABLE(query, query),
+                             WGSL_TEMPLATE_VARIABLE(value, value));
 }
 
 // =============================================================================
@@ -233,17 +280,35 @@ Status LinearAttention::ComputeInternal(ComputeContext& context) const {
   int tile_v = (components == 4) ? 1 : std::min(4, onnxruntime::narrow<int>(head_dim_v));
 
   // subgroup_min_size > 0 enables subgroup-based reduction; 0 falls back to barrier-tree.
-  int subgroup_min_size = context.HasFeature(wgpu::FeatureName::Subgroups)
-                              ? static_cast<int>(context.AdapterInfo().subgroupMinSize)
-                              : 0;
-  // When subgroup is enabled, use larger tile_v for better data reuse.
-  // Only expand for longer sequences (>=16) where the benefit outweighs the
-  // increased register pressure and shared memory usage.
-  if (subgroup_min_size > 0 && seq_length >= 16) {
-    // Ensure the vectorized dimension is wide enough to warrant a larger tile.
-    if (head_dim_v / components >= tile_v * 4) {
-      tile_v *= 4;
-    }
+  const auto& adapter = context.AdapterInfo();
+  const int subgroup_min_size = context.HasFeature(wgpu::FeatureName::Subgroups)
+                                    ? static_cast<int>(adapter.subgroupMinSize)
+                                    : 0;
+  const bool fixed_subgroup_32 = subgroup_min_size == 32 && adapter.subgroupMaxSize == 32;
+  const bool request_subgroup_32 = subgroup_min_size > 0 && adapter.subgroupMinSize <= 32 &&
+                                   adapter.subgroupMaxSize >= 32 &&
+                                   context.HasFeature(wgpu::FeatureName::SubgroupSizeControl);
+
+  const bool has_decay = decay != nullptr;
+  const bool decay_broadcast_dk = has_decay && decay->Shape().GetDims().back() == kv_num_heads_;
+  // The small tile improved throughput on discrete adapters with a 32-lane minimum and
+  // on the integrated adapter with an 8-32 lane range. Other integrated adapters benefit
+  // from the generic kernel's larger tile and better data reuse.
+  const bool prefer_prepared_prefill = (adapter.adapterType == wgpu::AdapterType::DiscreteGPU &&
+                                        subgroup_min_size == 32) ||
+                                       (subgroup_min_size == 8 && adapter.subgroupMaxSize == 32);
+  const bool use_prefill_shader = prefer_prepared_prefill && (fixed_subgroup_32 || request_subgroup_32) &&
+                                  update_rule_ == LinearAttentionUpdateRule::GatedDelta &&
+                                  head_dim_k % 32 == 0 && head_dim_v % 4 == 0 && head_dim_v <= 256 &&
+                                  seq_length >= 16 && q_num_heads_ <= kv_num_heads_ && decay_broadcast_dk;
+  const bool prefill_subgroup_id = use_prefill_shader &&
+                                   context.HasWGSLLanguageFeature(wgpu::WGSLLanguageFeatureName::SubgroupId);
+  if (use_prefill_shader) {
+    workgroup_size = static_cast<uint32_t>(head_dim_k);
+  }
+  // A larger generic tile improves reuse for long sequences.
+  if (!use_prefill_shader && subgroup_min_size > 0 && seq_length >= 16 && head_dim_v / components >= tile_v * 4) {
+    tile_v *= 4;
   }
   // Clamp to workgroup_size since the shader assigns one thread per tile_v
   // column (threads with dk_idx >= TILE_V are idle for output/state writes).
@@ -255,30 +320,50 @@ Status LinearAttention::ComputeInternal(ComputeContext& context) const {
 
   bool has_initial_state = past_state != nullptr;
   bool initial_state_in_present_state = has_initial_state && past_state->DataRaw() == present_state->DataRaw();
-  bool has_decay = decay != nullptr;
   bool has_beta = beta != nullptr;
 
-  // Detect whether decay is (B,T,H_kv) or (B,T,H_kv*dk)
-  bool decay_broadcast_dk = false;
-  if (has_decay) {
-    const auto& decay_shape = decay->Shape();
-    // (B, T, H_kv) = 3D with last dim == num_heads
-    int decay_last_dim = static_cast<int>(decay_shape[decay_shape.NumDimensions() - 1]);
-    if (decay_last_dim == kv_num_heads_) {
-      decay_broadcast_dk = true;
+  Tensor prepared;
+  if (use_prefill_shader) {
+    const uint32_t prepare_workgroups = onnxruntime::narrow<uint32_t>(batch_size * seq_length * kv_num_heads_);
+    prepared = context.CreateGPUTensor(DataTypeImpl::GetType<float>(),
+                                       TensorShape({batch_size, seq_length, kv_num_heads_ * 2}));
+    constexpr int prepare_components = 4;
+    LinearAttentionPrepareProgram prepare{static_cast<uint32_t>(head_dim_k), /*use_subgroups=*/true};
+    prepare.AddInputs({{query, ProgramTensorMetadataDependency::TypeAndRank, prepare_components},
+                       {key, ProgramTensorMetadataDependency::TypeAndRank, prepare_components},
+                       {decay, ProgramTensorMetadataDependency::TypeAndRank}})
+        .AddOutput({&prepared, ProgramTensorMetadataDependency::TypeAndRank, 2})
+        .CacheHint(head_dim_k)
+        .SetWorkgroupSize(32)
+        .SetUseSubgroupId(prefill_subgroup_id)
+        .SetDispatchGroupSize(prepare_workgroups)
+        .AddUniformVariables({{prepare_workgroups},
+                              {static_cast<uint32_t>(kv_num_heads_)},
+                              {static_cast<uint32_t>(q_num_heads_)},
+                              {static_cast<uint32_t>(n_k_heads)},
+                              {static_cast<uint32_t>(kv_per_k_head)}});
+    if (!fixed_subgroup_32) {
+      prepare.SetSubgroupSize(32);
     }
+    ORT_RETURN_IF_ERROR(context.RunProgram(prepare));
   }
 
   LinearAttentionProgram program{update_rule_, has_initial_state, initial_state_in_present_state,
-                                 has_decay, has_beta, decay_broadcast_dk, tile_v, components, subgroup_min_size};
+                                 has_decay, has_beta, decay_broadcast_dk, tile_v, components,
+                                 use_prefill_shader ? 32 : subgroup_min_size, use_prefill_shader};
 
+  if (use_prefill_shader && !fixed_subgroup_32) {
+    program.SetSubgroupSize(32);
+  }
   program.AddInputs({{query, ProgramTensorMetadataDependency::TypeAndRank},
                      {key, ProgramTensorMetadataDependency::TypeAndRank},
                      {value, ProgramTensorMetadataDependency::TypeAndRank, components}});
   if (has_initial_state && !initial_state_in_present_state) {
     program.AddInput({past_state, ProgramTensorMetadataDependency::TypeAndRank, components});
   }
-  if (has_decay) {
+  if (use_prefill_shader) {
+    program.AddInput({&prepared, ProgramTensorMetadataDependency::TypeAndRank, 2});
+  } else if (has_decay) {
     program.AddInput({decay, ProgramTensorMetadataDependency::TypeAndRank});
   }
   if (has_beta) {
@@ -288,11 +373,12 @@ Status LinearAttention::ComputeInternal(ComputeContext& context) const {
   program.AddOutputs({{output, ProgramTensorMetadataDependency::TypeAndRank, components},
                       {present_state, ProgramTensorMetadataDependency::TypeAndRank, components}});
 
-  program.SetDispatchGroupSize(num_workgroups)
+  program.SetUseSubgroupId(prefill_subgroup_id)
+      .SetDispatchGroupSize(num_workgroups)
       .SetWorkgroupSize(workgroup_size)
       .CacheHint(std::to_string(static_cast<int>(update_rule_)),
                  has_initial_state, initial_state_in_present_state, has_decay, has_beta,
-                 decay_broadcast_dk, tile_v, components, subgroup_min_size)
+                 decay_broadcast_dk, tile_v, components, subgroup_min_size, use_prefill_shader)
       .AddUniformVariables({{static_cast<uint32_t>(batch_size)},
                             {static_cast<uint32_t>(kv_num_heads_)},
                             {static_cast<uint32_t>(seq_length)},

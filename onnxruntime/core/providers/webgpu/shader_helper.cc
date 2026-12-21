@@ -93,7 +93,8 @@ Status ShaderHelper::Init() {
     body_ss_ << ",\n"
                 "        @builtin(subgroup_invocation_id) sg_id : u32,\n";
     if (program_.UseSubgroupId()) {
-      body_ss_ << "        @builtin(subgroup_id) subgroup_index : u32,\n";
+      body_ss_ << "        @builtin(subgroup_id) subgroup_index : u32,\n"
+                  "        @builtin(num_subgroups) subgroup_count : u32,\n";
     }
     body_ss_ << "        @builtin(subgroup_size) sg_size : u32";
   }

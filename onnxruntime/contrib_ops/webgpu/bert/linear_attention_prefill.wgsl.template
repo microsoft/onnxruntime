@@ -1,0 +1,102 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+#use .getByOffset .setByOffset
+#param has_initial_state
+#param initial_state_in_present_state
+#param subgroups
+
+#if subgroups
+fn prefill_state_subgroup(local_idx: u32, workgroup_idx: u32, slot: u32, leader: bool) {
+#else
+fn prefill_state_shared(local_idx: u32, workgroup_idx: u32) {
+#endif
+  let bh = workgroup_idx / uniforms.num_dv_tiles;
+  let dv_idx = (workgroup_idx % uniforms.num_dv_tiles) * TILE_V;
+  let batch_idx = bh / uniforms.num_heads;
+  let head_idx = bh % uniforms.num_heads;
+  let k_head_idx = head_idx / uniforms.kv_per_k_head;
+  let q_head_idx = head_idx * uniforms.q_num_heads / uniforms.num_heads;
+  let state_idx = (bh * uniforms.head_dim_k + local_idx) * uniforms.head_dim_v + dv_idx;
+  var state: array<vtype, TILE_V>;
+#if has_initial_state
+  for (var j = 0u; j < TILE_V; j++) {
+#if initial_state_in_present_state
+    state[j] = vtype(present_state.getByOffset(state_idx + j));
+#else
+    state[j] = vtype(initial_state.getByOffset(state_idx + j));
+#endif
+  }
+#endif
+  for (var t = 0u; t < uniforms.seq_length; t++) {
+    let bt = batch_idx * uniforms.seq_length + t;
+    let q_idx = (bt * uniforms.q_num_heads + q_head_idx) * uniforms.head_dim_k + local_idx;
+    let k_idx = (bt * uniforms.n_k_heads + k_head_idx) * uniforms.head_dim_k + local_idx;
+    let k = f32(key.getByOffset(k_idx));
+    let q = f32(query.getByOffset(q_idx));
+    let factors = decay.getByOffset(bt * uniforms.num_heads + head_idx);
+    let v_base = (bt * uniforms.num_heads + head_idx) * uniforms.head_dim_v + dv_idx;
+    let beta_val = f32(beta.getByOffset(bt * uniforms.num_heads + head_idx));
+    for (var j = 0u; j < TILE_V; j++) {
+      state[j] *= factors.x;
+#if subgroups
+      var retrieved = subgroupAdd(state[j] * k);
+      var preout = subgroupAdd(state[j] * q);
+      if (PREFILL_SG_COUNT > 1u) {
+        // Alternating slots let the next token's barrier protect previous reads.
+        let base = (t & 1u) * PREFILL_SG_COUNT * TILE_V + j;
+        if (leader) {
+          prefill_ret[base + slot * TILE_V] = retrieved;
+          prefill_out[base + slot * TILE_V] = preout;
+        }
+        workgroupBarrier();
+        retrieved = vtype(0.0);
+        preout = vtype(0.0);
+        if (PREFILL_SG_COUNT == 4u) {
+          // Keep the original four-subgroup arithmetic sequence.
+          retrieved += prefill_ret[base];
+          retrieved += prefill_ret[base + TILE_V];
+          retrieved += prefill_ret[base + 2u * TILE_V];
+          retrieved += prefill_ret[base + 3u * TILE_V];
+          preout += prefill_out[base];
+          preout += prefill_out[base + TILE_V];
+          preout += prefill_out[base + 2u * TILE_V];
+          preout += prefill_out[base + 3u * TILE_V];
+        } else {
+          for (var sg = 0u; sg < PREFILL_SG_COUNT; sg++) {
+            retrieved += prefill_ret[base + sg * TILE_V];
+            preout += prefill_out[base + sg * TILE_V];
+          }
+        }
+      }
+#else
+      prefill_ret[local_idx * TILE_V + j] = state[j] * k;
+      prefill_out[local_idx * TILE_V + j] = state[j] * q;
+      workgroupBarrier();
+      // Fold the longer half into the shorter one, also handling K=96/160/etc.
+      for (var remaining = workgroup_size_x; remaining > 1u; remaining = (remaining + 1u) / 2u) {
+        let half = (remaining + 1u) / 2u;
+        if (local_idx < remaining / 2u) {
+          prefill_ret[local_idx * TILE_V + j] += prefill_ret[(local_idx + half) * TILE_V + j];
+          prefill_out[local_idx * TILE_V + j] += prefill_out[(local_idx + half) * TILE_V + j];
+        }
+        workgroupBarrier();
+      }
+      let retrieved = prefill_ret[j];
+      let preout = prefill_out[j];
+#endif
+      let delta = beta_val * (vtype(value.getByOffset(v_base + j)) - retrieved);
+      state[j] += k * delta;
+      if (local_idx == 0u) {
+        output.setByOffset(v_base + j, otype((preout + delta * factors.y) * uniforms.scale));
+      }
+#if !subgroups
+      // Complete reads of row zero before the following token overwrites it.
+      workgroupBarrier();
+#endif
+    }
+  }
+  for (var j = 0u; j < TILE_V; j++) {
+    present_state.setByOffset(state_idx + j, otype(state[j]));
+  }
+}
