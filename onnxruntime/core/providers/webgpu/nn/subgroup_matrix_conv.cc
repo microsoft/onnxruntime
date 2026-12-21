@@ -40,19 +40,20 @@ constexpr uint32_t kMaxSgMatCountN = 4;
 // CanApplySubgroupMatrixConv and CreateSubgroupMatrixConvImpl call this.
 std::optional<SubgroupMatrixConfig> GetSupportedConfig(const ComputeContextBase& context) {
   constexpr auto kF16 = wgpu::SubgroupMatrixComponentType::F16;
-  const std::optional<SubgroupMatrixConfig> config =
-      SelectSubgroupMatrixConfig(context, {{kF16, kF16, 8, 16, 16, 32, false}});
-  if (!config || !config->Is(8, 16, 16)) {
+  const auto& adapter_info = context.AdapterInfo();
+  const auto& adapter_configs = context.SubgroupMatrixConfigs();
+  const SubgroupMatrixConvCapabilities capabilities{
+      std::string_view{adapter_info.vendor},
+      adapter_info.subgroupMinSize,
+      adapter_info.subgroupMaxSize,
+      context.HasFeature(wgpu::FeatureName::ChromiumExperimentalSubgroupMatrix),
+      context.HasFeature(wgpu::FeatureName::SubgroupSizeControl),
+      {adapter_configs.configs, adapter_configs.configCount},
+  };
+  if (!HasSubgroupMatrixConvSupport(capabilities)) {
     return std::nullopt;
   }
-  // Adapters here may expose a 16-32 subgroup size range, but the kernel hard-codes
-  // 32 (sg_index = local_idx / 32); pin it rather than risk a wasteful driver choice.
-  // Vendor-neutral: eligibility is the adapter-reported 8x16x16 F16 config plus
-  // subgroup-size control (SelectSubgroupMatrixConfig checks the 32-lane size fits).
-  if (!context.HasFeature(wgpu::FeatureName::SubgroupSizeControl)) {
-    return std::nullopt;
-  }
-  return config;
+  return SubgroupMatrixConfig{kF16, kF16, 8, 16, 16, 32, false};
 }
 
 // Generic direct-mode tiling for vendors without a tuned policy (Intel keeps its
@@ -452,6 +453,26 @@ Status SubgroupMatrixConvProgram::GenerateShaderCode(ShaderHelper& shader) const
                 "Unsupported subgroup matrix config dimensions.");
 }
 
+bool HasSubgroupMatrixConvSupport(const SubgroupMatrixConvCapabilities& capabilities) {
+  constexpr auto kF16 = wgpu::SubgroupMatrixComponentType::F16;
+  // The kernel hard-codes a 32-lane subgroup (sg_index = local_idx / 32), so require
+  // subgroup-size control to pin it even on adapters with a variable size range.
+  if (!capabilities.has_subgroup_matrix_feature || !capabilities.has_subgroup_size_control) {
+    return false;
+  }
+  const std::optional<SubgroupMatrixConfig> config =
+      detail::SelectSubgroupMatrixConfigFromAdapterConfigs(
+          capabilities.configs, capabilities.subgroup_min_size, capabilities.subgroup_max_size,
+          capabilities.has_subgroup_size_control, {{kF16, kF16, 8, 16, 16, 32, false}});
+  if (!config || !config->Is(8, 16, 16)) {
+    return false;
+  }
+  LOGS_DEFAULT(VERBOSE) << "SubgroupMatrixConv eligible: vendor=\"" << capabilities.vendor
+                        << "\" subgroup_size_range=[" << capabilities.subgroup_min_size << ","
+                        << capabilities.subgroup_max_size << "]";
+  return true;
+}
+
 bool SelectGenericSubgroupMatrixConvTiling(uint64_t max_workgroup_storage_bytes,
                                            uint32_t N, uint32_t K,
                                            SubgroupMatrixTiling& tiling) {
@@ -461,7 +482,7 @@ bool SelectGenericSubgroupMatrixConvTiling(uint64_t max_workgroup_storage_bytes,
   }
   uint32_t tile_n = 64;
   while (tile_n > N || tile_n > (N / 16) * 16) {
-    tile_n -= 16;
+    tile_n /= 2;
   }
   constexpr uint32_t tile_m = 8;
   constexpr uint32_t kAScratchCols = 16;

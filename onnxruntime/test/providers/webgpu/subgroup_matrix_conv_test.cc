@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <memory>
 #include <optional>
@@ -419,7 +420,7 @@ TEST(SubgroupMatrixConvGenericTiling, ShapeAndStorageBudgetBoundaries) {
   EXPECT_FALSE(webgpu::SelectGenericSubgroupMatrixConvTiling(32768, 12, 32, t));  // N < 16
   // Tile-N is the largest of 16/32/64 fitting an aligned N.
   const std::pair<uint32_t, uint32_t> tile_n_cases[] = {
-      {16, 16}, {24, 16}, {32, 32}, {33, 32}, {64, 64}, {100, 64}};
+      {16, 16}, {24, 16}, {32, 32}, {33, 32}, {47, 32}, {48, 32}, {63, 32}, {64, 64}, {100, 64}};
   for (const auto& [n, expected_tile_n] : tile_n_cases) {
     SCOPED_TRACE(n);
     ASSERT_TRUE(webgpu::SelectGenericSubgroupMatrixConvTiling(32768, n, 16, t));
@@ -438,6 +439,41 @@ TEST(SubgroupMatrixConvGenericTiling, ShapeAndStorageBudgetBoundaries) {
   // K=32 only has 2 K blocks, so split-K cannot exceed 1 (needs >= 2 blocks per split).
   ASSERT_TRUE(webgpu::SelectGenericSubgroupMatrixConvTiling(32768, 64, 32, t));
   EXPECT_EQ(t.split_k, 1u);
+}
+
+TEST(SubgroupMatrixConvGenericTiling, CapabilityEligibilityIsVendorNeutral) {
+  constexpr auto kF16 = wgpu::SubgroupMatrixComponentType::F16;
+  const std::array<wgpu::SubgroupMatrixConfig, 1> configs{{{kF16, kF16, 8, 16, 16, 32, 32}}};
+  auto caps = [&](std::string_view vendor) {
+    webgpu::SubgroupMatrixConvCapabilities c;
+    c.vendor = vendor;
+    c.subgroup_min_size = 16;
+    c.subgroup_max_size = 32;
+    c.has_subgroup_matrix_feature = true;
+    c.has_subgroup_size_control = true;
+    c.configs = configs;
+    return c;
+  };
+  // Any adapter exposing the 8x16x16 F16 config qualifies; restoring a vendor gate
+  // (e.g. vendor == "intel") fails these cases.
+  for (std::string_view vendor : {"intel", "nvidia", "amd", "apple", "qualcomm", ""}) {
+    SCOPED_TRACE(vendor);
+    EXPECT_TRUE(webgpu::HasSubgroupMatrixConvSupport(caps(vendor)));
+  }
+  auto missing_feature = caps("amd");
+  missing_feature.has_subgroup_matrix_feature = false;
+  EXPECT_FALSE(webgpu::HasSubgroupMatrixConvSupport(missing_feature));
+  auto missing_control = caps("amd");
+  missing_control.has_subgroup_size_control = false;
+  EXPECT_FALSE(webgpu::HasSubgroupMatrixConvSupport(missing_control));
+  auto bad_range = caps("amd");
+  bad_range.subgroup_min_size = 16;
+  bad_range.subgroup_max_size = 16;
+  EXPECT_FALSE(webgpu::HasSubgroupMatrixConvSupport(bad_range));
+  const std::array<wgpu::SubgroupMatrixConfig, 1> other_config{{{kF16, kF16, 8, 8, 8, 32, 32}}};
+  auto wrong_config = caps("amd");
+  wrong_config.configs = other_config;
+  EXPECT_FALSE(webgpu::HasSubgroupMatrixConvSupport(wrong_config));
 }
 
 TEST(SubgroupMatrixConvStagedTiling, DeviceLimitGate) {

@@ -3,9 +3,13 @@
 
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <optional>
+#include <string_view>
 #include <vector>
+
+#include <gsl/span>
 
 #include "core/framework/tensor.h"
 #include "core/framework/tensor_shape.h"
@@ -85,6 +89,20 @@ class SubgroupMatrixConvProgram final : public Program<SubgroupMatrixConvProgram
 // memory (scratch sized for an HWIO or OHWI weight slice) within the device limits.
 // Compute() falls back to the direct tiling when this is false. Exposed for tests.
 bool IsConvStagedTilingSupported(const wgpu::Limits& limits, const SubgroupMatrixTiling& tiling, bool b_is_hwio);
+
+// Adapter capability facts used by subgroup-matrix Conv eligibility. `vendor` is
+// diagnostic only: any adapter reporting the 8x16x16 F16 config plus subgroup-size
+// control qualifies, mirroring the MatMul/Gemm subgroup-matrix paths.
+struct SubgroupMatrixConvCapabilities {
+  std::string_view vendor;
+  uint32_t subgroup_min_size = 0;
+  uint32_t subgroup_max_size = 0;
+  bool has_subgroup_matrix_feature = false;
+  bool has_subgroup_size_control = false;
+  gsl::span<const wgpu::SubgroupMatrixConfig> configs;
+};
+
+bool HasSubgroupMatrixConvSupport(const SubgroupMatrixConvCapabilities& capabilities);
 
 // Eligibility: fp16, channels-last, group == 1, a 4D non-1x1 kernel, a device
 // reporting the 8x16x16 F16 subgroup-matrix config, and K = kernel_h * kernel_w *
