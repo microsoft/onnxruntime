@@ -305,7 +305,7 @@ TEST_F(Int4TensorCoreGemvTest, RandomActivationsMatchReference) {
 }
 
 // 9..16 rows pick the tile configuration by shape (wide N, deep K, mid K with a narrow N); each against the reference,
-// for BF16 and FP16 activations.
+// for BF16 and FP16 activations. The deep K (K = 16384) takes the two-way cluster split-K on SM 9.x.
 TEST_F(Int4TensorCoreGemvTest, TwoRowTileShapeConfigurationsMatchReference) {
   for (const Shape& shape : {Shape{32832, 256}, Shape{512, 16384}, Shape{1024, 4224}}) {
     SCOPED_TRACE(testing::Message() << "n=" << shape.n << " k=" << shape.k);
@@ -320,10 +320,11 @@ TEST_F(Int4TensorCoreGemvTest, TwoRowTileShapeConfigurationsMatchReference) {
   }
 }
 
-// 2..8 rows pick the tile configuration by shape too (N >= 65536 like an LM head, N >= 32768 like gate/up, and
-// 4096 < K < 16384); each against the reference, for BF16 and FP16 activations.
+// 2..8 rows pick the tile configuration by shape too (N >= 65536 like an LM head, N >= 32768 like gate/up,
+// 4096 < K < 16384, and K >= 16384 with the two-way cluster split-K on SM 9.x); each against the reference, for BF16
+// and FP16 activations.
 TEST_F(Int4TensorCoreGemvTest, OneRowTileShapeConfigurationsMatchReference) {
-  for (const Shape& shape : {Shape{65536, 256}, Shape{32832, 256}, Shape{512, 4224}}) {
+  for (const Shape& shape : {Shape{65536, 256}, Shape{32832, 256}, Shape{512, 4224}, Shape{512, 16384}}) {
     SCOPED_TRACE(testing::Message() << "n=" << shape.n << " k=" << shape.k);
     Problem p(8, shape.n, shape.k, 7);
     const std::vector<float> w = ProbeWeights(p);
@@ -354,20 +355,24 @@ TEST_F(Int4TensorCoreGemvTest, Fp16ActivationsMatchScalarKernelAndReference) {
 }
 
 // A row's result does not depend on the other rows of the launch: every MMA output is contracted on its own, and for
-// this shape the one- and two-row-tile kernels split K the same way and add the warps' partial sums in the same order.
-// (Shapes whose two-row-tile configuration splits K differently round the sum differently above eight rows.)
+// these shapes the one- and two-row-tile kernels split K the same way and add the partial sums in the same order
+// (including the two-way cluster split-K of K = 16384 on SM 9.x). (Shapes whose two-row-tile configuration splits K
+// differently round the sum differently above eight rows.)
 TEST_F(Int4TensorCoreGemvTest, RowResultsDoNotDependOnRowCount) {
-  Problem p(16, 2048, 2048, 3);
-  const std::vector<bf16> all = Run(p, 16, 0, true);
-  for (int rows : {2, 3, 7, 8, 9, 15}) {
-    const std::vector<bf16> part = Run(p, rows, 0, true);
-    EXPECT_EQ(std::memcmp(part.data(), all.data(), part.size() * sizeof(bf16)), 0) << "rows=" << rows;
-  }
-  for (int first_row : {1, 6, 8, 14}) {
-    const std::vector<bf16> part = Run(p, 2, first_row, true);
-    EXPECT_EQ(std::memcmp(part.data(), all.data() + static_cast<size_t>(first_row) * p.n, part.size() * sizeof(bf16)),
-              0)
-        << "first_row=" << first_row;
+  for (const Shape& shape : {Shape{2048, 2048}, Shape{512, 16384}}) {
+    SCOPED_TRACE(testing::Message() << "n=" << shape.n << " k=" << shape.k);
+    Problem p(16, shape.n, shape.k, 3);
+    const std::vector<bf16> all = Run(p, 16, 0, true);
+    for (int rows : {2, 3, 7, 8, 9, 15}) {
+      const std::vector<bf16> part = Run(p, rows, 0, true);
+      EXPECT_EQ(std::memcmp(part.data(), all.data(), part.size() * sizeof(bf16)), 0) << "rows=" << rows;
+    }
+    for (int first_row : {1, 6, 8, 14}) {
+      const std::vector<bf16> part = Run(p, 2, first_row, true);
+      EXPECT_EQ(
+          std::memcmp(part.data(), all.data() + static_cast<size_t>(first_row) * p.n, part.size() * sizeof(bf16)), 0)
+          << "first_row=" << first_row;
+    }
   }
 }
 

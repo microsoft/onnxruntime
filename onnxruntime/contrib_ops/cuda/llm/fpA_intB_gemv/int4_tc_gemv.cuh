@@ -6,6 +6,7 @@
 // fpA_intB dequantizer of the activation type: (code - 8) * scale, rounded to the activation type.
 #pragma once
 
+#include <cooperative_groups.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -108,7 +109,7 @@ __device__ __forceinline__ void StepMma(float (&acc)[RowTiles][4], uint4 lo, uin
 // unless ActInStage loads each step's activations with its weights, Depth steps ahead),
 // ColTiles 16-column tiles per block sharing those activations, and a programmatic-dependent-launch prologue. The
 // short GEMM keeps one step in flight, which leaves the DRAM-latency-bound 2..16-row projections at a third to half
-// of the H200 bandwidth.
+// of the H200 bandwidth. Splits > 1 splits K across a thread block cluster (LaunchTcGemvSplit).
 template <int ColTiles, int RowTiles, bool ActInStage>
 struct Stage {
   uint4 lo[ColTiles];  // column g of every column tile
@@ -118,7 +119,8 @@ struct Stage {
   uint4 x[ActInStage ? RowTiles : 1][ActInStage ? 4 : 1];  // the step's activations when ActInStage
 };
 
-template <typename T, int KWarps, int RowTiles, int ColTiles, int Depth, int MinBlocks, bool ActInStage = false>
+template <typename T, int KWarps, int RowTiles, int ColTiles, int Depth, int MinBlocks, bool ActInStage = false,
+          int Splits = 1>
 __global__ void __launch_bounds__(KWarps * 32, MinBlocks) Int4TcGemvKernel(
     const T* __restrict__ a, const uint8_t* __restrict__ w, const T* __restrict__ scales, T* __restrict__ out, int m,
     int n, int k, bool swiglu) {
@@ -132,17 +134,21 @@ __global__ void __launch_bounds__(KWarps * 32, MinBlocks) Int4TcGemvKernel(
   const int g = lane >> 2;
   const int t = lane & 3;
   const int column = blockIdx.x * (16 * ColTiles) + g;
-  const int steps = k / 128;
+  const int all_steps = k / 128;
+  const int split = Splits > 1 ? static_cast<int>(blockIdx.y) : 0;
+  const int step_begin = split * all_steps / Splits;
+  const int steps = (split + 1) * all_steps / Splits - step_begin;
   const int iters = warp < steps ? (steps - warp + KWarps - 1) / KWarps : 0;
   const int64_t row_bytes = 2LL * k;
   // Column tile c starts 16 columns (four interleaved rows) after tile c - 1.
-  const uint8_t* w_base =
-      w + (column / 4) * row_bytes + (column % 4) * 32 + (t >> 1) * 128 + (t & 1) * 16 + 256LL * warp;
-  const T* s_base = scales + (4LL * warp + t) * n + column;
+  const uint8_t* w_base = w + (column / 4) * row_bytes + (column % 4) * 32 + (t >> 1) * 128 + (t & 1) * 16 +
+                          256LL * (step_begin + warp);
+  const T* s_base = scales + (4LL * (step_begin + warp) + t) * n + column;
   const T* a_base[RowTiles];
 #pragma unroll
   for (int row_tile = 0; row_tile < RowTiles; ++row_tile) {
-    a_base[row_tile] = a + static_cast<int64_t>(min(m - 1, 8 * row_tile + g)) * k + 128 * warp + 32 * t;
+    a_base[row_tile] =
+        a + static_cast<int64_t>(min(m - 1, 8 * row_tile + g)) * k + 128 * (step_begin + warp) + 32 * t;
   }
 
   using StageT = Stage<ColTiles, RowTiles, ActInStage>;
@@ -227,7 +233,7 @@ __global__ void __launch_bounds__(KWarps * 32, MinBlocks) Int4TcGemvKernel(
     }
   }
   __syncthreads();
-  for (int tile = warp; tile < ColTiles * RowTiles; tile += KWarps) {
+  const auto block_sum = [&](int tile) {
     float4 sum = partial[tile][0][lane];
 #pragma unroll
     for (int i = 1; i < KWarps; ++i) {
@@ -236,6 +242,37 @@ __global__ void __launch_bounds__(KWarps * 32, MinBlocks) Int4TcGemvKernel(
       sum.y += p.y;
       sum.z += p.z;
       sum.w += p.w;
+    }
+    return sum;
+  };
+#if __CUDA_ARCH__ >= 900
+  if constexpr (Splits > 1) {
+    // Every rank publishes its block sums. Rank 0 reads them after the first cluster barrier; the other ranks wait at
+    // the second one, so their shared memory stays alive until rank 0 is done with it.
+    for (int tile = warp; tile < ColTiles * RowTiles; tile += KWarps) partial[tile][0][lane] = block_sum(tile);
+    cooperative_groups::this_cluster().sync();
+    if (cooperative_groups::this_cluster().block_rank() != 0) {
+      cooperative_groups::this_cluster().sync();
+      return;
+    }
+  }
+#endif
+  for (int tile = warp; tile < ColTiles * RowTiles; tile += KWarps) {
+    float4 sum;
+    if constexpr (Splits > 1) {
+#if __CUDA_ARCH__ >= 900
+      sum = partial[tile][0][lane];
+#pragma unroll
+      for (int r = 1; r < Splits; ++r) {
+        const float4 p = *cooperative_groups::this_cluster().map_shared_rank(&partial[tile][0][lane], r);
+        sum.x += p.x;
+        sum.y += p.y;
+        sum.z += p.z;
+        sum.w += p.w;
+      }
+#endif
+    } else {
+      sum = block_sum(tile);
     }
     const int col = column + 16 * (tile / RowTiles);
     const int row = (tile % RowTiles) * 8 + 2 * t;
@@ -273,6 +310,9 @@ __global__ void __launch_bounds__(KWarps * 32, MinBlocks) Int4TcGemvKernel(
       out[static_cast<int64_t>(row + 1) * n + col + 8] = Ops<T>::Out(sum.w);
     }
   }
+#if __CUDA_ARCH__ >= 900
+  if constexpr (Splits > 1) cooperative_groups::this_cluster().sync();
+#endif
 #endif
 }
 
@@ -287,14 +327,64 @@ bool LaunchTcGemv(const Params& p, cudaStream_t stream) {
              p.n, p.k, p.swiglu) == cudaSuccess;
 }
 
+// Split-K over clusters of Splits blocks along grid y (SM90): block rank r covers K steps
+// [r * steps / Splits, (r + 1) * steps / Splits) of its column tiles, and rank 0 adds the other ranks' block sums from
+// distributed shared memory in rank order (deterministic). False without launching when the device or the kernel
+// image cannot run it.
+template <typename T, int KWarps, int RowTiles, int ColTiles, int Depth, int MinBlocks, bool ActInStage, int Splits>
+bool LaunchTcGemvSplit(const Params& p, cudaStream_t stream) {
+  static_assert(Splits > 1);
+  auto* kernel = Int4TcGemvKernel<T, KWarps, RowTiles, ColTiles, Depth, MinBlocks, ActInStage, Splits>;
+  static onnxruntime::cuda::CudaPerDeviceFlag image_flag;
+  if (p.n % (16 * ColTiles) || p.device_sm < 90 ||
+      !image_flag.Get([kernel](int device) { return onnxruntime::cuda::DeviceRunsSm90Kernels(device, kernel); })) {
+    return false;
+  }
+  cudaLaunchConfig_t config = {};
+  config.gridDim = dim3(p.n / (16 * ColTiles), Splits);
+  config.blockDim = dim3(KWarps * 32);
+  config.stream = stream;
+  cudaLaunchAttribute attr[2];
+  attr[0].id = cudaLaunchAttributeClusterDimension;
+  attr[0].val.clusterDim.x = 1;
+  attr[0].val.clusterDim.y = Splits;
+  attr[0].val.clusterDim.z = 1;
+  attr[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr[1].val.programmaticStreamSerializationAllowed = 1;
+  config.attrs = attr;
+  config.numAttrs = onnxruntime::cuda::DensePdlEnabled() ? 2 : 1;
+  if (cudaLaunchKernelEx(&config, kernel, static_cast<const T*>(p.act), static_cast<const uint8_t*>(p.weight),
+                         static_cast<const T*>(p.scales), static_cast<T*>(p.out), p.m, p.n, p.k,
+                         p.swiglu) != cudaSuccess) {
+    static_cast<void>(cudaGetLastError());
+    return false;
+  }
+  return true;
+}
+
 template <typename T, int RowTiles>
 bool LaunchTcGemvRows(const Params& p, cudaStream_t stream) {
+  // A deep K (down, K = 19968) on SM90: two-way split-K over clusters of two blocks with four 16-column tiles each.
+  // Sharing every activation load across twice the columns halves the L2 activation reads per weight byte, and the
+  // grid stays at 208 blocks of 8 warps, two per SM, in one wave. Effective time per node in the Muse Glimmer verify
+  // graphs: 29.0 -> 27.1 us at 4 rows (graph -1.4%), 30.0 -> 27.2 us at 8 rows (graph -2.3%), and 37.7 -> 35.6 us at
+  // 16 rows with the step's activations loaded with its weights (graph -1.3%). Both configurations split K the same
+  // way and add the partial sums in the same order, so a row's result does not depend on the row count. The same split
+  // was slower for q/k/v/gate, o and gate/up, and splits that kept 32-column tiles were slower for every projection.
+  if (p.k >= 16384 && (p.n % 64) == 0) {
+    if constexpr (RowTiles == 1) {
+      if (LaunchTcGemvSplit<T, 8, RowTiles, 4, 1, 2, false, 2>(p, stream)) return true;
+    } else {
+      if (LaunchTcGemvSplit<T, 8, RowTiles, 4, 1, 2, true, 2>(p, stream)) return true;
+    }
+  }
   if constexpr (RowTiles == 1) {
     // 2..8 rows (H200, effective time per node in the Muse Glimmer verify graphs at 4 and 8 rows, 16 configurations;
     // weights stream cold from DRAM there, which an isolated replay keeps partly in L2): one step in flight per warp
     // with more blocks per SM. At 8 rows: LM head 248 -> 193 us with four K-split warps over 64 columns, gate/up
     // (N = 39936) 56.6 -> 46.2 us with 32 columns and six blocks per SM, q/k/v/gate (K = 6656) 17.2 -> 14.3 us with
-    // eight warps and three blocks per SM. o and down keep the default (no configuration more than 2% faster).
+    // eight warps and three blocks per SM. o keeps the default (no configuration more than 2% faster), and so does
+    // down without the split.
     if (p.n >= 65536 && (p.n % 64) == 0) return LaunchTcGemv<T, 4, RowTiles, 4, 1, 3>(p, stream);
     if (p.n >= 32768 && (p.n % 32) == 0) return LaunchTcGemv<T, 4, RowTiles, 2, 1, 6>(p, stream);
     if (p.k > 4096 && p.k < 16384 && (p.n % 32) == 0) return LaunchTcGemv<T, 8, RowTiles, 2, 1, 3>(p, stream);
@@ -303,10 +393,10 @@ bool LaunchTcGemvRows(const Params& p, cudaStream_t stream) {
     // 9..16 rows (a 16-token speculative verify step) read twice the activations per weight byte, so the best shape
     // depends on N and K (H200, 24 configurations on the Muse Glimmer projections at M = 16): a wide N (gate/up,
     // N = 39936) prefers four K-split warps over 64 columns with three blocks per SM (61 vs. 73 us), and a mid K with
-    // a narrow N (q/k/v/gate) four warps and four blocks per SM (24.5 vs. 25.8 us). A deep K (down, K = 19968, and the
-    // drafter's fc) takes eight K-split warps with the step's activations loaded with its weights: two blocks fit an
-    // SM, so its 208 blocks run in one wave where sixteen warps (one block per SM) took two (39.6 -> 37.6 us; the
-    // 16-row verify graph -1.5%). o (K = 4096) keeps the default.
+    // a narrow N (q/k/v/gate) four warps and four blocks per SM (24.5 vs. 25.8 us). Without the split, a deep K (down,
+    // K = 19968) takes eight K-split warps with the step's activations loaded with its weights: two blocks fit an SM,
+    // so its 208 blocks run in one wave where sixteen warps (one block per SM) took two (39.6 -> 37.6 us; the 16-row
+    // verify graph -1.5%). o (K = 4096) keeps the default.
     if (p.n >= 32768 && (p.n % 64) == 0) return LaunchTcGemv<T, 4, RowTiles, 4, 1, 3>(p, stream);
     if (p.k >= 16384 && (p.n % 32) == 0) return LaunchTcGemv<T, 8, RowTiles, 2, 1, 2, true>(p, stream);
     if (p.k > 4096 && p.n < 16384 && (p.n % 32) == 0) return LaunchTcGemv<T, 4, RowTiles, 2, 2, 4>(p, stream);

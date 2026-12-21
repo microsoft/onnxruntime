@@ -1068,17 +1068,30 @@ keeps the scalar kernel's tuned variants.
   through shared memory in a fixed order, so a row's result does not depend on
   `M` within one configuration (shapes whose 2..8-row and 9..16-row
   configurations split K differently round differently above eight rows).
+- **Cluster split-K** (`LaunchTcGemvSplit`, SM 9.x). A deep K (`K >= 16384`,
+  `N % 64 == 0`: down) splits its 128-wide steps between the two blocks of a
+  thread block cluster (grid `N / 64 x 2`, cluster `1 x 2`). Each block reduces
+  its warps' sums in shared memory, and rank 0 adds rank 1's from distributed
+  shared memory and writes the output, so the order of the sum is fixed. With
+  four 16-column tiles per block, one activation load serves twice the columns,
+  which halves the L2 activation reads per weight byte, and the grid keeps 208
+  blocks of 8 warps (two per SM, one wave). The 2..8-row and 9..16-row
+  configurations split K the same way, so a row's result does not depend on `M`.
+  The launcher declines (and the unsplit configuration runs) when the device or
+  the kernel image is below SM 9.0.
 - **Configurations** (`LaunchTcGemvRows`, tuned on the Muse Glimmer
   projections and its 202048 x 6656 FP16 LM head by the effective time of each
   node in the captured verify graphs):
 
   | Rows | Shape | K-split warps x 16-column tiles, steps in flight, blocks per SM |
   |---|---|---|
+  | 2..8 | K >= 16384, N % 64 == 0 (down), SM 9.x | cluster split-K x 2: 8 x 4, 1, 2 |
   | 2..8 | N >= 65536 (LM head) | 4 x 4, 1, 3 |
   | 2..8 | N >= 32768 (gate/up) | 4 x 2, 1, 6 |
   | 2..8 | 4096 < K < 16384 (q/k/v/gate) | 8 x 2, 1, 3 |
+  | 9..16 | K >= 16384, N % 64 == 0 (down), SM 9.x | cluster split-K x 2: 8 x 4, 1, 2, activations loaded with the weights |
   | 9..16 | N >= 32768 | 4 x 4, 1, 3 |
-  | 9..16 | K >= 16384 (down) | 8 x 2, 1, 2, activations loaded with the weights |
+  | 9..16 | K >= 16384 (down without the split) | 8 x 2, 1, 2, activations loaded with the weights |
   | 9..16 | K > 4096, N < 16384 | 4 x 2, 2, 4 |
   | other | | 8 x 2, 2, 2 (8 x 1, 4, 2 when `N % 32 != 0`) |
 
@@ -1104,9 +1117,15 @@ keeps the scalar kernel's tuned variants.
   GEMV: under 1%). At 16 rows, down (6656 x 19968) with sixteen K-split warps
   fit one block per SM, so its 208 blocks ran in two waves; eight warps with two
   blocks per SM run in one: 39.6 -> 37.6 us, the 16-row verify graph -1.5%. The
+  cluster split-K then takes down from 29.0 to 27.1 us at 4 rows, 30.0 to
+  27.2 us at 8 rows and 37.7 to 35.6 us at 16 rows (the verify graphs -1.4%,
+  -2.3% and -1.3%); the same split was slower for q/k/v/gate, o and gate/up, and
+  splits that kept 32-column tiles were slower for every projection. The
   tactic selection version was bumped to 6 for the BF16 kernel, to 7 when `M = 16`
   started to admit it, and to 8 for the FP16 kernel and the 2..8-row
-  configurations, so cached tactics are re-profiled.
+  configurations, so cached tactics are re-profiled. The split-K keeps version 8:
+  it only makes this kernel faster, and the Muse Glimmer caches already select it
+  for down at every `M` bucket up to 16.
 
 ### 6.8 Fused SwiGLU (`activation = "swiglu"`)
 
@@ -1271,12 +1290,13 @@ present. `ComputeInternal` then:
   (`Int4TensorCoreGemvTest.*`): one-hot activations at every K position must
   match the scalar kernel for one and two row tiles and both column-tile widths,
   random activations for 2-16 rows are compared with a double-precision
-  reference (including each 9-16-row tile configuration), a row's result must not
-  depend on the row count, and single-row, non-SM-9.x or `tensor_core = false`
+  reference (including each 2-8-row and 9-16-row tile configuration), a row's result must not
+  depend on the row count (also with the cluster split-K), and single-row, non-SM-9.x or `tensor_core = false`
   launches must use the scalar kernel. `FusedSwiGluMatchesUnfusedOutputs` checks
   the fused SwiGLU epilogues of the scalar and tensor-core kernels against the
   unfused outputs. The tests report SM 9.0 to the dispatcher, so they run on any
-  SM 8.0+ device.
+  SM 8.0+ device (the cluster split-K runs on SM 9.x devices only; elsewhere the
+  deep-K shapes take the unsplit configuration).
 - Fused SwiGLU through the operator (§6.8), in
   [matmul_nbits_fpa_intb_layout_test.cc](../../../onnxruntime/test/contrib_ops/matmul_nbits_fpa_intb_layout_test.cc)
   (`MatMulNBitsFpAIntBLayoutTest.Bf16Int4SwiGluActivationMatchesUnfusedProjection`:
