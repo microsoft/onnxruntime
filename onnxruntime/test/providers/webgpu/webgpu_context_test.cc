@@ -1761,6 +1761,45 @@ TEST(WebGpuContextTest, InitializerFlushRetiresSharedUniformBuffers) {
   });
 }
 
+#if !defined(__wasm__) && !defined(USE_EXTERNAL_DAWN)
+// https://github.com/microsoft/onnxruntime/issues/34237
+TEST(WebGpuContextTest, ReleasedProviderFreesInitializersWhileContextIsShared) {
+  RunWithFreshDefaultContext([]() {
+    // Another live session keeps the shared context alive.
+    auto resident = WebGpuProviderFactoryCreator::Create(ConfigOptions{})->CreateProvider();
+    ASSERT_NE(resident, nullptr);
+    auto& context = webgpu::WebGpuContextFactory::GetContext(0);
+    const auto buffers_usage = [&context]() {
+      return dawn::native::ComputeEstimatedMemoryUsageInfo(context.Device().Get()).buffersUsage;
+    };
+    constexpr size_t kInitializerBytes = size_t{4} << 20;
+    const auto baseline = buffers_usage();
+    for (int cycle = 0; cycle < 2; ++cycle) {
+      SCOPED_TRACE(cycle);
+      auto provider = WebGpuProviderFactoryCreator::Create(ConfigOptions{})->CreateProvider();
+      ASSERT_NE(provider, nullptr);
+      {
+        auto allocators = provider->CreatePreferredAllocators();
+        ASSERT_FALSE(allocators.empty());
+        auto& allocator = allocators.front();
+        ASSERT_EQ(allocator->Info().alloc_type, OrtReadOnlyAllocator);
+        auto* initializer = static_cast<WGPUBuffer>(allocator->Alloc(kInitializerBytes));
+        ASSERT_NE(initializer, nullptr);
+        EXPECT_GE(buffers_usage(), baseline + kInitializerBytes);
+        // UMA devices map initializers at creation; uploading them unmaps them.
+        if (wgpuBufferGetMapState(initializer) == WGPUBufferMapState_Mapped) {
+          wgpuBufferUnmap(initializer);
+        }
+        // A session frees its initializers before its providers are destroyed.
+        allocator->Free(initializer);
+      }
+      provider.reset();
+      EXPECT_LT(buffers_usage(), baseline + kInitializerBytes);
+    }
+  });
+}
+#endif
+
 TEST(WebGpuContextTest, FailedFlushDiscardsPendingBuffersFromBothManagers) {
   RunWithFreshDefaultContext([]() {
     ConfigOptions options;

@@ -78,6 +78,10 @@ class LazyReleaseCacheManager : public IBufferCacheManager {
   }
 
   void OnRefresh(GraphCaptureState /*graph_capture_state*/) override {
+    ReleaseDelayedBuffers();
+  }
+
+  void ReleaseDelayedBuffers() override {
     Release();
     pending_buffers_.clear();
   }
@@ -787,6 +791,14 @@ void BufferManager::DiscardPendingBuffers(CommandRecordingState& recording) cons
   std::lock_guard<std::mutex> lock{mutex_};
   recording.has_unsubmitted_work.store(false, std::memory_order_relaxed);
   pending_buffers_.erase(&recording);
+}
+
+void BufferManager::ReleaseDelayedBuffers() const {
+  std::lock_guard<std::mutex> lock{mutex_};
+  storage_cache_->ReleaseDelayedBuffers();
+  uniform_cache_->ReleaseDelayedBuffers();
+  query_resolve_cache_->ReleaseDelayedBuffers();
+  default_cache_->ReleaseDelayedBuffers();
 }
 
 std::vector<std::pair<size_t, WGPUBuffer>> BufferManager::ExtractCachedBuffers(wgpu::BufferUsage usage) {
