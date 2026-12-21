@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <tuple>
@@ -13,6 +14,10 @@
 #include "core/session/onnxruntime_session_options_config_keys.h"
 #include "test/providers/provider_test_utils.h"
 #include "test/util/include/default_providers.h"
+
+#if defined(USE_WEBGPU) && !defined(__wasm__) && !defined(ORT_USE_EP_API_ADAPTERS) && !defined(USE_EXTERNAL_DAWN)
+#include "core/providers/webgpu/webgpu_context.h"
+#endif
 
 namespace onnxruntime {
 namespace test {
@@ -123,6 +128,194 @@ void TestLinearResizeChannelsLastVsReference(const std::vector<int64_t>& x_dims,
   test.Config(options).ConfigEp(std::move(webgpu_ep)).RunWithConfig();
 }
 
+template <typename T>
+std::vector<T> ReferenceNearestResize(const std::vector<T>& x, const std::vector<int64_t>& x_dims,
+                                      const std::vector<float>& scales, const std::string& coordinate_mode,
+                                      const std::string& nearest_mode, std::vector<int64_t>& y_dims,
+                                      const std::vector<float>& roi = {}, bool extrapolation_enabled = false,
+                                      float extrapolation_value = 0.0f) {
+  y_dims = {1, 1, 1, 1};
+  for (size_t i = 0; i < 4; ++i) {
+    y_dims[i] = static_cast<int64_t>(std::floor(static_cast<double>(x_dims[i]) * scales[i]));
+  }
+  const auto sample_axis = [&](int64_t out, int64_t in_len, int64_t out_len, float scale,
+                               int axis, bool& extrapolated) {
+    if (scale == 1.0f) {
+      return std::clamp<int64_t>(out, 0, in_len - 1);
+    }
+    double coord = 0.0;
+    if (coordinate_mode == "asymmetric") {
+      coord = static_cast<double>(out) / scale;
+    } else if (coordinate_mode == "half_pixel") {
+      coord = (static_cast<double>(out) + 0.5) / scale - 0.5;
+    } else if (coordinate_mode == "tf_crop_and_resize") {
+      const double start = roi[static_cast<size_t>(axis)];
+      const double end = roi[static_cast<size_t>(axis + 4)];
+      coord = out_len > 1
+                  ? start * static_cast<double>(in_len - 1) +
+                        static_cast<double>(out) * (end - start) * static_cast<double>(in_len - 1) /
+                            static_cast<double>(out_len - 1)
+                  : 0.5 * (start + end) * static_cast<double>(in_len - 1);
+      if (extrapolation_enabled && (coord < 0.0 || coord > static_cast<double>(in_len - 1))) {
+        extrapolated = true;
+        return int64_t{0};
+      }
+    } else {  // align_corners
+      coord = out_len == 1 ? 0.0
+                           : static_cast<double>(out) * static_cast<double>(in_len - 1) /
+                                 static_cast<double>(out_len - 1);
+    }
+    const double floor_coord = std::floor(coord);
+    int64_t result = 0;
+    if (nearest_mode == "floor") {
+      result = static_cast<int64_t>(floor_coord);
+    } else if (nearest_mode == "ceil") {
+      result = static_cast<int64_t>(std::ceil(coord));
+    } else {
+      const bool tie = std::abs((coord - floor_coord) - 0.5) <= 1e-6;
+      if (tie) {
+        result = static_cast<int64_t>(floor_coord) + (nearest_mode == "round_prefer_ceil" ? 1 : 0);
+      } else {
+        result = static_cast<int64_t>(std::llround(coord));
+      }
+    }
+    return std::clamp<int64_t>(result, 0, in_len - 1);
+  };
+
+  std::vector<T> y(static_cast<size_t>(y_dims[0] * y_dims[1] * y_dims[2] * y_dims[3]));
+  for (int64_t n = 0; n < y_dims[0]; ++n) {
+    for (int64_t c = 0; c < y_dims[1]; ++c) {
+      for (int64_t oh = 0; oh < y_dims[2]; ++oh) {
+        for (int64_t ow = 0; ow < y_dims[3]; ++ow) {
+          bool extrapolated = false;
+          const int64_t in_n = sample_axis(n, x_dims[0], y_dims[0], scales[0], 0, extrapolated);
+          const int64_t in_c = sample_axis(c, x_dims[1], y_dims[1], scales[1], 1, extrapolated);
+          const int64_t ih = sample_axis(oh, x_dims[2], y_dims[2], scales[2], 2, extrapolated);
+          const int64_t iw = sample_axis(ow, x_dims[3], y_dims[3], scales[3], 3, extrapolated);
+          const size_t y_index = static_cast<size_t>(((n * y_dims[1] + c) * y_dims[2] + oh) * y_dims[3] + ow);
+          if (extrapolated) {
+            y[y_index] = static_cast<T>(extrapolation_value);
+          } else {
+            const size_t x_index = static_cast<size_t>(((in_n * x_dims[1] + in_c) * x_dims[2] + ih) * x_dims[3] + iw);
+            y[y_index] = x[x_index];
+          }
+        }
+      }
+    }
+  }
+  return y;
+}
+
+template <typename T>
+void TestNearestResizeVsReference(const std::vector<int64_t>& x_dims, const std::vector<float>& scales,
+                                  const std::string& coordinate_mode, const std::string& nearest_mode,
+                                  const std::vector<float>& roi = {},
+                                  bool extrapolation_enabled = false, float extrapolation_value = 0.0f) {
+  auto webgpu_ep = DefaultWebGpuExecutionProvider();
+  if (!webgpu_ep) {
+    GTEST_SKIP() << "WebGPU execution provider is not available.";
+  }
+#if defined(USE_WEBGPU) && !defined(__wasm__) && !defined(ORT_USE_EP_API_ADAPTERS) && !defined(USE_EXTERNAL_DAWN)
+  if constexpr (std::is_same_v<T, MLFloat16>) {
+    const auto& context = webgpu::WebGpuContextFactory::GetContext(webgpu_ep->GetDeviceId());
+    if (!context.DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
+      GTEST_SKIP() << "WebGPU adapter does not support shader-f16.";
+    }
+  }
+#endif
+  SessionOptions options;
+  ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  std::vector<T> x(static_cast<size_t>(x_dims[0] * x_dims[1] * x_dims[2] * x_dims[3]));
+  for (size_t i = 0; i < x.size(); ++i) {
+    x[i] = static_cast<T>(static_cast<float>(static_cast<int>(i % 23) - 11));
+  }
+  std::vector<int64_t> y_dims;
+  const std::vector<T> y = ReferenceNearestResize<T>(x, x_dims, scales, coordinate_mode, nearest_mode, y_dims,
+                                                     roi, extrapolation_enabled, extrapolation_value);
+  OpTester test("Resize", 19);
+  test.AddAttribute<std::string>("mode", "nearest");
+  test.AddAttribute<std::string>("coordinate_transformation_mode", coordinate_mode);
+  test.AddAttribute<std::string>("nearest_mode", nearest_mode);
+  if (extrapolation_enabled) {
+    test.AddAttribute("extrapolation_value", extrapolation_value);
+  }
+  test.AddInput<T>("X", x_dims, x);
+  if (roi.empty()) {
+    test.AddInput<float>("roi", {0}, {});
+  } else {
+    test.AddInput<float>("roi", {8}, roi, true);
+  }
+  test.AddInput<float>("scales", {4}, scales, true);
+  test.AddOutput<T>("Y", y_dims, y);
+  test.SetOutputAbsErr("Y", std::is_integral_v<T> ? 0.0f : 1e-4f);
+  test.Config(options).ConfigEp(std::move(webgpu_ep)).RunWithConfig();
+}
+
+void TestNearestResizeFloat() {
+  // NCHW scalar path (last axis width is resized).
+  const std::vector<int64_t> nchw_dims{1, 2, 3, 4};
+  const std::vector<float> nchw_scales{1.f, 1.f, 2.f, 2.f};
+  for (const std::string mode : {"round_prefer_floor", "round_prefer_ceil", "floor", "ceil"}) {
+    SCOPED_TRACE(mode);
+    TestNearestResizeVsReference<float>(nchw_dims, nchw_scales, "asymmetric", mode);
+  }
+  for (const std::string mode : {"round_prefer_floor", "round_prefer_ceil"}) {
+    SCOPED_TRACE(mode);
+    TestNearestResizeVsReference<float>({1, 2, 4, 4}, {1.f, 1.f, 1.5f, 1.5f}, "half_pixel", mode);
+  }
+  TestNearestResizeVsReference<float>(nchw_dims, nchw_scales, "align_corners", "round_prefer_floor");
+
+  // NHWC raw 4-D tensors: last axis is channels and stays unscaled, exercising vec2/vec4 packing.
+  for (const int64_t channels : {int64_t{2}, int64_t{4}, int64_t{3}}) {
+    SCOPED_TRACE(channels);
+    for (const std::string mode : {"round_prefer_floor", "round_prefer_ceil", "floor", "ceil"}) {
+      SCOPED_TRACE(mode);
+      TestNearestResizeVsReference<float>({1, 4, 5, channels}, {1.f, 2.f, 3.f, 1.f}, "asymmetric", mode);
+    }
+  }
+  TestNearestResizeVsReference<float>({1, 4, 4, 4}, {1.f, 1.5f, 1.5f, 1.f}, "half_pixel", "round_prefer_ceil");
+  TestNearestResizeVsReference<float>({1, 4, 5, 2}, {1.f, 2.f, 2.f, 1.f}, "align_corners", "round_prefer_floor");
+
+  // Channel dimension scaled on NCHW: the last (width) axis stays unscaled.
+  TestNearestResizeVsReference<float>({1, 2, 3, 8}, {1.f, 2.f, 1.f, 1.f}, "asymmetric", "round_prefer_floor");
+  // Packed last-axis vec4 with extrapolation in tf_crop_and_resize (NCHW and NHWC).
+  TestNearestResizeVsReference<float>({1, 2, 3, 4}, {1.f, 1.f, 2.f, 1.f}, "tf_crop_and_resize", "floor",
+                                      {0.f, 0.f, 0.f, 0.f, 1.f, 1.f, 2.f, 1.f}, true, 3.5f);
+  TestNearestResizeVsReference<float>({1, 3, 4, 2}, {1.f, 2.f, 2.f, 1.f}, "tf_crop_and_resize", "floor",
+                                      {0.f, 0.f, 0.f, 0.f, 1.f, 2.f, 2.f, 1.f}, true, 3.5f);
+}
+
+void TestNearestResizeFloat16() {
+  // NCHW cases, including the channel dimension scaled with an unscaled last axis.
+  TestNearestResizeVsReference<MLFloat16>({1, 2, 4, 4}, {1.f, 1.f, 1.5f, 1.5f}, "half_pixel",
+                                          "round_prefer_ceil");
+  TestNearestResizeVsReference<MLFloat16>({1, 2, 3, 8}, {1.f, 2.f, 1.f, 1.f}, "asymmetric",
+                                          "round_prefer_ceil");
+
+  // NHWC packed paths for vec2, vec4 and scalar (odd channel count).
+  for (const int64_t channels : {int64_t{2}, int64_t{4}, int64_t{3}}) {
+    SCOPED_TRACE(channels);
+    TestNearestResizeVsReference<MLFloat16>({1, 4, 5, channels}, {1.f, 2.f, 3.f, 1.f}, "asymmetric",
+                                            "round_prefer_floor");
+  }
+  TestNearestResizeVsReference<MLFloat16>({1, 4, 4, 4}, {1.f, 1.5f, 1.5f, 1.f}, "half_pixel",
+                                          "round_prefer_ceil");
+
+  // FP16 vec2 tf_crop_and_resize with an out-of-range ROI on both spatial axes: sampled and extrapolated outputs.
+  TestNearestResizeVsReference<MLFloat16>({1, 3, 4, 2}, {1.f, 2.f, 2.f, 1.f}, "tf_crop_and_resize", "floor",
+                                          {0.f, 0.f, 0.f, 0.f, 1.f, 2.f, 2.f, 1.f}, true, 3.5f);
+}
+
+void TestNearestResizeInt32() {
+  // Packed vec4, vec2 and scalar (odd channel count) NHWC inputs.
+  TestNearestResizeVsReference<int32_t>({1, 4, 5, 4}, {1.f, 2.f, 3.f, 1.f}, "asymmetric", "round_prefer_floor");
+  TestNearestResizeVsReference<int32_t>({1, 4, 5, 2}, {1.f, 1.5f, 1.5f, 1.f}, "half_pixel", "round_prefer_ceil");
+  TestNearestResizeVsReference<int32_t>({1, 4, 5, 3}, {1.f, 2.f, 3.f, 1.f}, "asymmetric", "ceil");
+  // Packed vec2 tf_crop_and_resize with extrapolation.
+  TestNearestResizeVsReference<int32_t>({1, 3, 4, 2}, {1.f, 2.f, 2.f, 1.f}, "tf_crop_and_resize", "floor",
+                                        {0.f, 0.f, 0.f, 0.f, 1.f, 2.f, 2.f, 1.f}, true, 7.0f);
+}
+
 // Channel counts the kernel packs into vec4 (4, 8) and vec2 (2), and an odd count that stays scalar (3).
 // Each runs an upsample with a batch of 2 and a downsample, both with non-integer scales.
 template <typename T>
@@ -150,6 +343,18 @@ TEST(ResizeOpTest, WebGpu_LinearChannelsLastMultiChannel_Float) {
 
 TEST(ResizeOpTest, WebGpu_LinearChannelsLastMultiChannel_Float16) {
   TestLinearResizeChannelsLastPacking<MLFloat16>();
+}
+
+TEST(ResizeOpTest, WebGpu_NearestModesAndLayouts_Float) {
+  TestNearestResizeFloat();
+}
+
+TEST(ResizeOpTest, WebGpu_NearestModesAndLayouts_Float16) {
+  TestNearestResizeFloat16();
+}
+
+TEST(ResizeOpTest, WebGpu_NearestModesAndLayouts_Int32) {
+  TestNearestResizeInt32();
 }
 
 }  // namespace test
