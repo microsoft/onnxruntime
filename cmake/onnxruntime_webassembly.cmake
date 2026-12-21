@@ -152,7 +152,7 @@ if (onnxruntime_BUILD_WEBASSEMBLY_STATIC_LIB)
         "-s ALLOW_MEMORY_GROWTH=1 -s \"EXPORTED_RUNTIME_METHODS=['FS']\" --preload-file ${CMAKE_CURRENT_BINARY_DIR}/testdata@/testdata -s EXIT_RUNTIME=1"
       )
       target_link_options(onnxruntime_webassembly_test PRIVATE --bind)
-      if(NOT onnxruntime_DISABLE_EXCEPTIONS)
+      if(NOT onnxruntime_DISABLE_EXCEPTIONS AND NOT onnxruntime_ENABLE_WEBASSEMBLY_JSPI)
         target_compile_options(onnxruntime_webassembly_test PRIVATE -sDISABLE_EXCEPTION_CATCHING=0)
         target_link_options(onnxruntime_webassembly_test PRIVATE -sDISABLE_EXCEPTION_CATCHING=0)
       endif()

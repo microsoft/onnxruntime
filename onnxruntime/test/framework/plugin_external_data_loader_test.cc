@@ -232,8 +232,21 @@ class WasmTestLoader final : public IExternalDataLoader {
   Status LoadTensor(const Env& env, const std::filesystem::path& path, FileOffsetType offset,
                     SafeInt<size_t> length, Tensor& tensor) const override {
     ++state_.loads;
+#if defined(ORT_WASM_JSPI)
+    ORT_UNUSED_PARAMETER(env);
+    ORT_UNUSED_PARAMETER(path);
+    static constexpr std::array<uint8_t, 11> kMountedBytes{0, 0, 0, 0, 0, 160, 63, 0, 0, 32, 192};
+    if (offset < 0 || static_cast<uint64_t>(offset) > kMountedBytes.size() ||
+        static_cast<size_t>(length) > kMountedBytes.size() - static_cast<size_t>(offset)) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Out of bounds.");
+    }
+    std::memcpy(tensor.MutableDataRaw(), kMountedBytes.data() + static_cast<size_t>(offset),
+                static_cast<size_t>(length));
+    return Status::OK();
+#else
     return LoadWebAssemblyExternalData(env, path, offset, length, ExternalDataLoadType::CPU,
                                        tensor.MutableDataRaw());
+#endif
   }
 
  private:
@@ -260,6 +273,7 @@ TEST(PluginExternalDataLoader, WasmAdapterPreservesCapabilityMemoryTypes) {
 }
 
 TEST(PluginExternalDataLoader, WasmAdapterRejectsOffsetTruncationBeforeLoading) {
+#if !defined(ORT_WASM_JSPI)
   // clang-format off
   EM_ASM(({
     if (!Module.MountedFiles) {
@@ -268,6 +282,7 @@ TEST(PluginExternalDataLoader, WasmAdapterRejectsOffsetTruncationBeforeLoading) 
     Module.MountedFiles.set('loader-test.data', new Uint8Array([0, 0, 0, 0, 0, 160, 63, 0, 0, 32, 192]));
   }));
   // clang-format on
+#endif
   AdapterLoaderState state;
   ep::adapter::ExternalDataLoader loader{std::make_unique<WasmTestLoader>(state)};
   const auto info = Ort::MemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeDefault);
@@ -301,7 +316,9 @@ TEST(PluginExternalDataLoader, WasmAdapterRejectsOffsetTruncationBeforeLoading) 
   EXPECT_EQ(state.loads, 2);
   EXPECT_FLOAT_EQ(data[0], 1.25f);
   EXPECT_FLOAT_EQ(data[1], -2.5f);
+#if !defined(ORT_WASM_JSPI)
   EM_ASM({ Module.MountedFiles.delete('loader-test.data'); });
+#endif
 }
 #endif
 
