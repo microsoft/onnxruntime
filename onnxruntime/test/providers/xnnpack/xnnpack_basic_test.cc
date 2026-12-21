@@ -8,6 +8,7 @@
 #include <mutex>
 #include <random>
 #include <string>
+#include <string_view>
 #include <thread>
 
 #include "core/common/logging/logging.h"
@@ -138,9 +139,8 @@ TEST(XnnpackEPDeathTest, ConcurrentAllocatorInitialization) {
 // xnnpack should be able to take all the Conv nodes, and fuse the Conv+Clip and Conv+Relu nodes.
 // That should also mean the Transpose nodes at the start and end of the model can be removed as xnnpack will be
 // handling all other nodes in the model, and the xnnpack nodes will have NHWC input and output.
-TEST(XnnpackEP, TestNhwcConvReluClipFusion) {
-  const ORTCHAR_T* ort_model_path = ORT_MODEL_FOLDER "nhwc_conv_clip_relu.onnx";
-
+namespace {
+void RunNhwcConvReluClipFusionTest(const ORTCHAR_T* model_path, std::string_view test_name) {
   RandomValueGenerator generator;
   TensorShape input_shape_x{1, 16, 16, 192};
   std::vector<float> input_x = generator.Uniform<float>(input_shape_x.GetDims(), -128, 128);
@@ -177,7 +177,20 @@ TEST(XnnpackEP, TestNhwcConvReluClipFusion) {
   params.graph_verifier = &verify;
 
   auto ep = DefaultXnnpackExecutionProvider();
-  RunAndVerifyOutputsWithEP(ort_model_path, "TestNhwcConvReluClipFusion", std::move(ep), feeds, params);
+  RunAndVerifyOutputsWithEP(model_path, test_name, std::move(ep), feeds, params);
+}
+}  // namespace
+
+TEST(XnnpackEP, TestNhwcConvReluClipFusion) {
+  RunNhwcConvReluClipFusionTest(ORT_MODEL_FOLDER "nhwc_conv_clip_relu.onnx", "TestNhwcConvReluClipFusion");
+}
+
+// Same model in ORT format with only basic optimizations applied, so XNNPACK claims Conv + activation groups at
+// runtime. The fused nodes use XNNPACK's static kernels, so partitioning must not require IExecutionProvider::Compile.
+// The model doesn't import the internal NHWC domain, so the fused nodes' schema lookup also requires that domain's
+// opset to be set when loading the ORT format model.
+TEST(XnnpackEP, TestNhwcConvReluClipFusionOrtFormat) {
+  RunNhwcConvReluClipFusionTest(ORT_MODEL_FOLDER "nhwc_conv_clip_relu.basic.ort", "TestNhwcConvReluClipFusionOrtFormat");
 }
 
 // test we can share the cpu ep allocator with the xnnpack EP

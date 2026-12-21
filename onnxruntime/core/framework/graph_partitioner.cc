@@ -2316,6 +2316,13 @@ static Status PartitionOrtFormatModelImpl(const PartitionParams& partition_param
         indexed_sub_graph.AccountForAllNodes(fused_node.GetContainingGraph(), fused_node.Index());
       }
 
+      // As in PartitionOnnxFormatModelImpl: an EP such as XNNPACK registers a static kernel for the fused node
+      // instead of implementing Compile, so the fusion only needs to be completed.
+      if (KernelRegistryManager::HasImplementationOf(kernel_registry_mgr, fused_node, type, logger)) {
+        graph.FinalizeFuseSubGraph(indexed_sub_graph, fused_node);
+        continue;
+      }
+
       // create filtered graph viewer for this set of nodes
       //
       // TODO: Could avoid the topological sort in the GraphViewer ctor by constructing from an existing

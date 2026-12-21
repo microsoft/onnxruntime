@@ -1155,6 +1155,15 @@ common::Status Model::LoadFromOrtFormat(const fbs::Model& fbs_model,
     opset_id_proto->set_version(version);
   }
 
+  // As for ONNX format models, special-case the internal NHWC domain as it must match the ONNX opset if not explicitly
+  // imported. Layout transformation moves nodes into it, and creating a fused node in it (e.g. an EP fusing
+  // Conv + activation) needs its schema, which is looked up using this opset.
+  if (domain_to_version.find(kMSInternalNHWCDomain) == domain_to_version.end()) {
+    if (auto onnx_version = domain_to_version.find(kOnnxDomain); onnx_version != domain_to_version.end()) {
+      domain_to_version[kMSInternalNHWCDomain] = onnx_version->second;
+    }
+  }
+
   ORT_RETURN_IF_ERROR(Graph::LoadFromOrtFormat(*fbs_graph, *model, domain_to_version, schema_registry,
                                                load_options, logger, model->graph_));
 #else
