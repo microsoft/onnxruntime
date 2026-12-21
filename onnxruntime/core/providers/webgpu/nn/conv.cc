@@ -364,8 +364,8 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
                                              device_limits.maxComputeWorkgroupStorageSize)) {
         const auto out_h = static_cast<uint32_t>(output_height);
         const auto out_w = static_cast<uint32_t>(output_width);
-        const uint32_t dispatch_x = (out_w + kConv2dSpatialTiledTileWidth - 1) / kConv2dSpatialTiledTileWidth;
-        const uint32_t dispatch_y = (out_h + kConv2dSpatialTiledTileHeight - 1) / kConv2dSpatialTiledTileHeight;
+        const uint32_t dispatch_x = (out_w + spatial_config.tile_width - 1) / spatial_config.tile_width;
+        const uint32_t dispatch_y = (out_h + spatial_config.tile_height - 1) / spatial_config.tile_height;
         const uint32_t oc_tiles =
             (output_channels_u32 + spatial_config.output_channels_tile - 1) / spatial_config.output_channels_tile;
         const uint32_t dispatch_z = static_cast<uint32_t>(batch) * oc_tiles;

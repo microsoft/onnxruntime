@@ -127,19 +127,23 @@ TEST(WebGpuDispatchNormalizationTest, Conv2dSpatialTiledConfigAndDeviceLimits) {
   ASSERT_TRUE(GetConv2dSpatialTiledConfig(32, 1, config));
   EXPECT_EQ(config.output_channels_tile, 32u);
   EXPECT_EQ(config.output_vectors_tile, 8u);
-  EXPECT_EQ(config.patch_width, 10u);
+  EXPECT_EQ(config.tile_width, 16u);
+  EXPECT_EQ(config.tile_height, 8u);
+  EXPECT_EQ(config.patch_width, 18u);
   EXPECT_EQ(config.patch_height, 10u);
-  EXPECT_EQ(config.pixel_threads, 16u);
-  EXPECT_EQ(config.thread_count, 128u);
+  EXPECT_EQ(config.pixel_threads, 32u);
+  EXPECT_EQ(config.thread_count, 256u);
   ASSERT_TRUE(GetConv2dSpatialTiledConfig(256, 1, config));
   EXPECT_EQ(config.output_channels_tile, 64u);
   EXPECT_EQ(config.output_vectors_tile, 16u);
+  EXPECT_EQ(config.tile_width, 8u);
+  EXPECT_EQ(config.tile_height, 8u);
   EXPECT_EQ(config.thread_count, 256u);
   ASSERT_TRUE(GetConv2dSpatialTiledConfig(96, 1, config));
   EXPECT_EQ(config.output_channels_tile, 32u);
   ASSERT_TRUE(GetConv2dSpatialTiledConfig(32, 2, config));
   EXPECT_EQ(config.stride, 2u);
-  EXPECT_EQ(config.patch_width, 17u);
+  EXPECT_EQ(config.patch_width, 33u);
   EXPECT_EQ(config.patch_height, 17u);
   ASSERT_TRUE(GetConv2dSpatialTiledConfig(16, 1, config));
   EXPECT_EQ(config.output_channels_tile, 16u);
@@ -150,7 +154,8 @@ TEST(WebGpuDispatchNormalizationTest, Conv2dSpatialTiledConfigAndDeviceLimits) {
   EXPECT_EQ(config.output_channels_tile, 2u);
   EXPECT_EQ(config.output_vectors_tile, 2u);
   EXPECT_EQ(config.output_components, 1u);
-  EXPECT_EQ(config.thread_count, 32u);
+  EXPECT_EQ(config.pixel_threads, 32u);
+  EXPECT_EQ(config.thread_count, 64u);
   ASSERT_TRUE(GetConv2dSpatialTiledConfig(33, 1, config));
   EXPECT_EQ(config.output_channels_tile, 16u);
   EXPECT_EQ(config.output_vectors_tile, 16u);
@@ -163,11 +168,11 @@ TEST(WebGpuDispatchNormalizationTest, Conv2dSpatialTiledConfigAndDeviceLimits) {
     EXPECT_TRUE(GetConv2dSpatialTiledConfig(32, 1, value));
     return value;
   }();
-  EXPECT_TRUE(Conv2dSpatialTiledFitsDeviceLimits(config32, 16, 8, 128, config32.workgroup_storage_bytes));
-  EXPECT_FALSE(Conv2dSpatialTiledFitsDeviceLimits(config32, 15, 8, 128, config32.workgroup_storage_bytes));
-  EXPECT_FALSE(Conv2dSpatialTiledFitsDeviceLimits(config32, 16, 7, 128, config32.workgroup_storage_bytes));
-  EXPECT_FALSE(Conv2dSpatialTiledFitsDeviceLimits(config32, 16, 8, 127, config32.workgroup_storage_bytes));
-  EXPECT_FALSE(Conv2dSpatialTiledFitsDeviceLimits(config32, 16, 8, 128, config32.workgroup_storage_bytes - 1));
+  EXPECT_TRUE(Conv2dSpatialTiledFitsDeviceLimits(config32, 32, 8, 256, config32.workgroup_storage_bytes));
+  EXPECT_FALSE(Conv2dSpatialTiledFitsDeviceLimits(config32, 31, 8, 256, config32.workgroup_storage_bytes));
+  EXPECT_FALSE(Conv2dSpatialTiledFitsDeviceLimits(config32, 32, 7, 256, config32.workgroup_storage_bytes));
+  EXPECT_FALSE(Conv2dSpatialTiledFitsDeviceLimits(config32, 32, 8, 255, config32.workgroup_storage_bytes));
+  EXPECT_FALSE(Conv2dSpatialTiledFitsDeviceLimits(config32, 32, 8, 256, config32.workgroup_storage_bytes - 1));
 }
 
 TEST(WebGpuDispatchNormalizationTest, Conv2dSpatialTiledEligibilityCoversFallbacks) {
@@ -1460,8 +1465,8 @@ void RunConv2dSpatialTiledCase(WebGpuExecutionProvider& ep, const Conv2dSpatialC
   ASSERT_TRUE(GetConv2dSpatialTiledConfig(c.cout, c.stride, config));
   const uint32_t output_components = config.output_components;
   const uint32_t cout_vec = output_components == 4 ? c.cout / 4 : c.cout;
-  const uint32_t dispatch_x = (out_w + kConv2dSpatialTiledTileWidth - 1) / kConv2dSpatialTiledTileWidth;
-  const uint32_t dispatch_y = (out_h + kConv2dSpatialTiledTileHeight - 1) / kConv2dSpatialTiledTileHeight;
+  const uint32_t dispatch_x = (out_w + config.tile_width - 1) / config.tile_width;
+  const uint32_t dispatch_y = (out_h + config.tile_height - 1) / config.tile_height;
   const uint32_t oc_tiles = (c.cout + config.output_channels_tile - 1) / config.output_channels_tile;
   const uint32_t dispatch_z = c.batch * oc_tiles;
   const uint32_t logical_dispatch_x = dispatch_x;

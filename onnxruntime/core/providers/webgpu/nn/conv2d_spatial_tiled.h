@@ -14,14 +14,13 @@
 namespace onnxruntime {
 namespace webgpu {
 
-inline constexpr uint32_t kConv2dSpatialTiledTileWidth = 8;
-inline constexpr uint32_t kConv2dSpatialTiledTileHeight = 8;
-
 struct Conv2dSpatialTiledConfig {
   uint32_t output_channels_tile = 0;
   uint32_t output_vectors_tile = 0;
   uint32_t output_components = 0;
   uint32_t stride = 0;
+  uint32_t tile_width = 0;
+  uint32_t tile_height = 0;
   uint32_t patch_width = 0;
   uint32_t patch_height = 0;
   uint32_t pixel_threads = 0;
