@@ -1389,11 +1389,13 @@ bool FlashAttentionDecodeMatrixFitsDeviceLimits(uint32_t valid_rows, const wgpu:
 
 Status PrepareDenseDecodeMatrixDispatchProgram::GenerateShaderCode(ShaderHelper& shader) const {
   shader.AddInput("seqlens_k", ShaderUsage::None);
+  shader.AddInput("total_seqlen", ShaderUsage::None);
   shader.AddOutput("indirect_buffer", ShaderUsage::None);
   shader.AddOutput("split_range", ShaderUsage::None);
   shader.AdditionalImplementation() << kPopulateIndirectDispatchBufferFn;
   shader.MainFunctionBody() << R"(
-    let length = min(u32(max(seqlens_k[0], 0)) + 1u, uniforms.cache_capacity);
+    let limit = min(u32(max(total_seqlen[0], 0)), uniforms.cache_capacity);
+    let length = min(u32(max(seqlens_k[0], 0)) + 1u, limit);
     let first_key = select(0u, length - min(length, uniforms.local_window_size), uniforms.local_window_size > 0u);
     let first_split = first_key / uniforms.chunk;
     let live_splits = (length + uniforms.chunk - 1u) / uniforms.chunk - first_split;
@@ -1610,14 +1612,15 @@ bool CanApplyDecodeMatrixShape(onnxruntime::webgpu::ComputeContext& context, con
          value_cache->SizeInBytes() <= limits.maxStorageBufferBindingSize;
 }
 
-uint32_t DenseDecodeMatrixNumSplits(uint32_t allocation_length, int local_window_size) {
+uint32_t DenseDecodeMatrixNumSplits(uint32_t allocation_length, uint32_t q_tokens, int local_window_size) {
   constexpr uint32_t chunk = kDecodeMatrixSplitLength;
   const uint32_t num_splits = (allocation_length + chunk - 1u) / chunk;
   if (local_window_size <= 0) {
     return num_splits;
   }
-  // The live window can straddle two aligned splits even if its length is a multiple of chunk.
-  return std::min(num_splits, (static_cast<uint32_t>(local_window_size) + chunk - 1u) / chunk + 1u);
+  // The first and last query rows can see different windows, and the span can start inside a split.
+  const uint32_t span = static_cast<uint32_t>(local_window_size) + q_tokens - 1u;
+  return std::min(num_splits, (span + chunk - 1u) / chunk + 1u);
 }
 
 }  // namespace
@@ -1727,14 +1730,14 @@ bool CanApplyDenseDecodeMatrix(const Tensor* Q, const Tensor* present_key, const
   if (!parameters.is_gqa_ || !parameters.is_unidirectional_ || parameters.qkv_format_ != Q_K_V_BSNH ||
       parameters.head_size_ != parameters.v_head_size_ || parameters.softcap_ > 0.0f || cache_capacity == 0u ||
       Q->GetElementType() != ONNX_NAMESPACE::TensorProto_DataType_FLOAT16 ||
-      kv_cache_quantization_bits != 0 || attention_bias != nullptr || head_sink != nullptr || seqlens_q != nullptr) {
+      kv_cache_quantization_bits != 0 || attention_bias != nullptr || head_sink != nullptr || seqlens_q != nullptr ||
+      parameters.kv_num_heads_ <= 0 || parameters.n_reps != parameters.num_heads_ / parameters.kv_num_heads_) {
     return false;
   }
   const bool indirect = indirect_buffer != nullptr;
   if (indirect ? parameters.sequence_length_ != 1
                : (parameters.total_sequence_length_ < parameters.sequence_length_ ||
-                  cache_capacity < static_cast<uint32_t>(parameters.total_sequence_length_) ||
-                  (local_window_size > 0 && parameters.total_sequence_length_ > local_window_size))) {
+                  cache_capacity < static_cast<uint32_t>(parameters.total_sequence_length_))) {
     return false;
   }
   if (!CanApplyDecodeMatrixShape(context, Q, present_key, present_value, parameters.batch_size_,
@@ -1745,7 +1748,7 @@ bool CanApplyDenseDecodeMatrix(const Tensor* Q, const Tensor* present_key, const
   const auto& limits = context.DeviceLimits();
   const uint32_t allocation_length = indirect ? cache_capacity : parameters.total_sequence_length_;
   const uint64_t split_bytes = Q->SizeInBytes() * static_cast<uint64_t>(
-                                                      DenseDecodeMatrixNumSplits(allocation_length, indirect ? local_window_size : -1));
+                                                      DenseDecodeMatrixNumSplits(allocation_length, parameters.sequence_length_, local_window_size));
   // Q/K/V, seqlens_k or split_range, and two split outputs. ProgramManager also binds indirect dispatch.
   return limits.maxStorageBuffersPerShaderStage >= (indirect ? 7u : 6u) &&
          split_bytes <= std::min(limits.maxBufferSize, limits.maxStorageBufferBindingSize);
@@ -1755,7 +1758,7 @@ Status ApplyDecodeMatrix(const Tensor* Q, const Tensor* present_key, const Tenso
                          Tensor* attn_output, const WebgpuAttentionParameters& parameters,
                          onnxruntime::webgpu::ComputeContext& context, const Tensor* seqlen_k,
                          const Tensor* seqlens_q, const Tensor* block_table, uint32_t block_size,
-                         int local_window_size, Tensor* indirect_buffer) {
+                         int local_window_size, Tensor* indirect_buffer, const Tensor* total_seqlen) {
   const bool paged = block_table != nullptr;
   const bool indirect = indirect_buffer != nullptr;
   const uint32_t cache_capacity = paged ? 0u : static_cast<uint32_t>(present_key->Shape()[2]);
@@ -1764,7 +1767,8 @@ Status ApplyDecodeMatrix(const Tensor* Q, const Tensor* present_key, const Tenso
   const uint32_t chunk = paged ? PagedDecodeMatrixChunk(local_window_size) : kDecodeMatrixSplitLength;
   const uint32_t num_splits = paged
                                   ? PagedDecodeMatrixNumSplits(total_length, parameters.sequence_length_, local_window_size)
-                                  : DenseDecodeMatrixNumSplits(indirect ? cache_capacity : total_length, local_window_size);
+                                  : DenseDecodeMatrixNumSplits(indirect ? cache_capacity : total_length,
+                                                               parameters.sequence_length_, local_window_size);
 
   Tensor metadata = context.CreateGPUTensor(
       DataTypeImpl::GetType<float>(),
@@ -1776,10 +1780,12 @@ Status ApplyDecodeMatrix(const Tensor* Q, const Tensor* present_key, const Tenso
 
   Tensor split_range;
   if (indirect) {
-    ORT_RETURN_IF_NOT(seqlen_k != nullptr, "Captured dense matrix decode requires seqlens_k.");
+    ORT_RETURN_IF_NOT(seqlen_k != nullptr && total_seqlen != nullptr,
+                      "Captured dense matrix decode requires seqlens_k and total_sequence_length.");
     split_range = context.CreateGPUTensor(DataTypeImpl::GetType<uint32_t>(), TensorShape{3});
     PrepareDenseDecodeMatrixDispatchProgram prepare;
-    prepare.AddInput({seqlen_k, ProgramTensorMetadataDependency::None})
+    prepare.AddInputs({{seqlen_k, ProgramTensorMetadataDependency::None},
+                       {total_seqlen, ProgramTensorMetadataDependency::None}})
         .AddOutputs({{indirect_buffer, ProgramTensorMetadataDependency::None},
                      {&split_range, ProgramTensorMetadataDependency::None}})
         .SetWorkgroupSize(1)
@@ -1822,7 +1828,7 @@ Status ApplyDecodeMatrix(const Tensor* Q, const Tensor* present_key, const Tenso
   program.SetUseSubgroupId(true)
       .SetWorkgroupSize(kDecodeMatrixWorkgroupSize)
       .CacheHint(parameters.head_size_, parameters.num_heads_, parameters.n_reps, parameters.sequence_length_,
-                 parameters.is_unidirectional_, use_seqlen_k, use_seqlens_q, local_window, paged, indirect)
+                 parameters.is_unidirectional_, use_seqlen_k, use_seqlens_q, local_window, indirect)
       .AddUniformVariables({{total_length},
                             {static_cast<uint32_t>(parameters.sequence_length_)},
                             {alpha},
@@ -2015,7 +2021,7 @@ Status ApplySplitReduce(const Tensor* Q, Tensor* present_key, Tensor* present_va
                                 block_table, block_size, kv_cache_quantization_bits, local_window_size,
                                 indirect_buffer_ptr)) {
     return ApplyDecodeMatrix(Q, present_key, present_value, attn_output, parameters, context, seqlen_k,
-                             seqlens_q, block_table, block_size, local_window_size, indirect_buffer_ptr);
+                             seqlens_q, block_table, block_size, local_window_size, indirect_buffer_ptr, total_seqlen);
   }
   if (block_table != nullptr && local_window_size > 0) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
@@ -2363,9 +2369,11 @@ Status ApplyFlashAttention(const Tensor* Q, const Tensor* K, const Tensor* V, co
       CanApplyDenseDecodeMatrix(Q, attention_key, attention_value, attention_bias, head_sink, parameters, context,
                                 seqlens_q, kv_cache_quantization_bits, local_window_size, indirect_buffer_ptr,
                                 present_sequence_length)) {
+    const int matrix_window = indirect_buffer_ptr != nullptr || parameters.total_sequence_length_ > local_window_size
+                                  ? local_window_size
+                                  : -1;
     return ApplyDecodeMatrix(Q, attention_key, attention_value, output, parameters, context, seqlen_k,
-                             seqlens_q, nullptr, 0, indirect_buffer_ptr != nullptr ? local_window_size : -1,
-                             indirect_buffer_ptr);
+                             seqlens_q, nullptr, 0, matrix_window, indirect_buffer_ptr, total_seqlen);
   }
   const uint32_t gqa_decode_capacity =
       (!use_paged_kv_cache && attention_key != nullptr) ? static_cast<uint32_t>(attention_key->Shape()[2])

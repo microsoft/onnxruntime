@@ -66,46 +66,57 @@ TEST(GroupQueryAttentionTest, WebGpu_DenseMatrixDecode_WorkgroupStorageLimits) {
 #endif
 
 TEST(GroupQueryAttentionTest, WebGpu_DenseMatrixDecode_WindowCoverage) {
-  constexpr int heads = 8, kv_heads = 2, head_size = 128, capacity = 320, window = 258;
-  for (const int total : {window, window + 1}) {
+  constexpr int heads = 8, kv_heads = 2, head_size = 128;
+  struct TestCase {
+    int total, window, q_tokens, capacity;
+  };
+  // The four-query case sees keys 510 through 768 across its rows, spanning three 256-key splits.
+  for (const auto& [total, window, q_tokens, capacity] :
+       {TestCase{258, 258, 1, 320}, TestCase{259, 258, 1, 320}, TestCase{769, 256, 4, 832}}) {
     SCOPED_TRACE(total);
     auto ep = DefaultWebGpuExecutionProvider();
     if (!ep) {
       GTEST_SKIP() << "WebGPU is not available";
     }
-    const InlinedVector<MLFloat16> q(heads * head_size, MLFloat16(0.0f));
-    const InlinedVector<MLFloat16> k(kv_heads * head_size, MLFloat16(0.0f));
-    const InlinedVector<MLFloat16> v(kv_heads * head_size, MLFloat16(0.25f));
+    const InlinedVector<MLFloat16> q(q_tokens * heads * head_size, MLFloat16(0.0f));
+    const InlinedVector<MLFloat16> k(q_tokens * kv_heads * head_size, MLFloat16(0.0f));
+    const MLFloat16 new_value(2.0f);
+    const InlinedVector<MLFloat16> v(k.size(), new_value);
     const InlinedVector<MLFloat16> pk(kv_heads * capacity * head_size, MLFloat16(0.0f));
     InlinedVector<MLFloat16> pv(pk), expected(q);
+    const int past = total - q_tokens;
     for (int h = 0; h < kv_heads; ++h) {
       const auto offset = h * capacity * head_size;
       const float value = h == 0 ? 0.125f : 0.5f;
-      std::fill_n(pv.begin() + offset, (total - 1) * head_size, MLFloat16(value));
+      std::fill_n(pv.begin() + offset, past * head_size, MLFloat16(value));
       std::fill_n(pv.begin() + offset, head_size, MLFloat16(1.0f));
-      const float sum = total == window ? 1.25f + (window - 2) * value : 0.25f + (window - 1) * value;
-      std::fill_n(expected.begin() + h * (heads / kv_heads) * head_size,
-                  (heads / kv_heads) * head_size, MLFloat16(sum / window));
+      for (int row = 0; row < q_tokens; ++row) {
+        const int end = past + row + 1;
+        const int visible = std::min(end, window);
+        const float sum = (row + 1) * new_value.ToFloat() + (visible - row - 1) * value +
+                          (end == visible ? 1.0f - value : 0.0f);
+        std::fill_n(expected.begin() + (row * heads + h * (heads / kv_heads)) * head_size,
+                    (heads / kv_heads) * head_size, MLFloat16(sum / visible));
+      }
     }
 
     auto expected_v = pv;
     for (int h = 0; h < kv_heads; ++h) {
-      std::fill_n(expected_v.begin() + (h * capacity + total - 1) * head_size,
-                  head_size, MLFloat16(0.25f));
+      std::fill_n(expected_v.begin() + (h * capacity + past) * head_size, q_tokens * head_size, new_value);
     }
 
     OpTester test("GroupQueryAttention", 1, kMSDomain);
     test.AddAttribute<int64_t>("num_heads", heads);
     test.AddAttribute<int64_t>("kv_num_heads", kv_heads);
     test.AddAttribute<int64_t>("local_window_size", window);
-    test.AddInput<MLFloat16>("query", {1, 1, heads * head_size}, q);
-    test.AddInput<MLFloat16>("key", {1, 1, kv_heads * head_size}, k);
-    test.AddInput<MLFloat16>("value", {1, 1, kv_heads * head_size}, v);
+    test.AddInput<MLFloat16>("query", {1, q_tokens, heads * head_size}, q);
+    test.AddInput<MLFloat16>("key", {1, q_tokens, kv_heads * head_size}, k);
+    test.AddInput<MLFloat16>("value", {1, q_tokens, kv_heads * head_size}, v);
     test.AddInput<MLFloat16>("past_key", {1, kv_heads, capacity, head_size}, pk);
     test.AddInput<MLFloat16>("past_value", {1, kv_heads, capacity, head_size}, pv);
     test.AddInput<int32_t>("seqlens_k", {1}, {total - 1});
     test.AddInput<int32_t>("total_sequence_length", {1}, {total}, true);
-    test.AddOutput<MLFloat16>("output", {1, 1, heads * head_size}, expected.data(), expected.size());
+    test.AddOutput<MLFloat16>("output", {1, q_tokens, heads * head_size}, expected.data(), expected.size());
     test.AddOutput<MLFloat16>("present_key", {1, kv_heads, capacity, head_size}, pk.data(), pk.size());
     test.AddOutput<MLFloat16>("present_value", {1, kv_heads, capacity, head_size}, expected_v.data(), expected_v.size());
     test.SetOutputTolerance(0.001f);
@@ -113,7 +124,7 @@ TEST(GroupQueryAttentionTest, WebGpu_DenseMatrixDecode_WindowCoverage) {
     bool expect_matrix = false;
 #if !defined(ORT_USE_EP_API_ADAPTERS)
     const auto& context = GetWebGpuTestContext(*ep);
-    expect_matrix = total == window && SupportsMixedPrecisionDecodeMatrix(context, heads / kv_heads);
+    expect_matrix = SupportsMixedPrecisionDecodeMatrix(context, q_tokens * (heads / kv_heads));
 #endif
     test.ConfigEp(std::move(ep)).Config(trace.Options()).RunWithConfig();
     if (expect_matrix) {
@@ -6773,7 +6784,9 @@ static void RunDenseMatrixDecodeGraphCaptureReplayTest(bool shared_kv, int head_
       ReferenceGQA(q_fp32.data(), keys.data(), values.data(), expected.data(), 1, heads, kv_heads,
                    1, visible, head_size, /*causal=*/false);
 
-      copy_to_gpu(&last, *seqlens.GetMutable<Tensor>());
+      // Borrowed caches can contain extra keys beyond the requested total length.
+      const int32_t seqlen_k = shared_kv ? last + 2 : last;
+      copy_to_gpu(&seqlen_k, *seqlens.GetMutable<Tensor>());
       if (capture) {
         copy_to_gpu(&total, *total_length.GetMutable<Tensor>());
       }
