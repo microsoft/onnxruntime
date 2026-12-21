@@ -8,6 +8,7 @@
 #include <type_traits>
 
 #include "contrib_ops/cpu/bert/paged_attention_helper.h"
+#include "contrib_ops/cuda/cuda_session_options.h"
 #include "core/framework/kv_cache_format.h"
 
 namespace onnxruntime {
@@ -52,6 +53,7 @@ constexpr KVCacheDataType SparseCacheStorageDataType() {
 template <typename T, typename TCACHE>
 SparsePagedAttention<T, TCACHE>::SparsePagedAttention(const OpKernelInfo& info)
     : CudaKernel(info) {
+  ConfigureKvBlockStore(info, GetKvBlockStore().get());
   int64_t num_heads = 0;
   int64_t kv_num_heads = 0;
   ORT_ENFORCE(info.GetAttr("num_heads", &num_heads).IsOK() && num_heads > 0);
@@ -196,6 +198,26 @@ Status SparsePagedAttention<T, TCACHE>::ComputeInternal(
   const Tensor* k_scale = context->Input<Tensor>(19);
   const Tensor* v_scale = context->Input<Tensor>(20);
   const Tensor* attention_metadata = context->Input<Tensor>(21);
+  const Tensor* key_cache_host = context->InputCount() > 22 ? context->Input<Tensor>(22) : nullptr;
+  const Tensor* value_cache_host = context->InputCount() > 23 ? context->Input<Tensor>(23) : nullptr;
+  ORT_RETURN_IF((key_cache_host == nullptr) != (value_cache_host == nullptr),
+                "SparsePagedAttention: key_cache_host and value_cache_host must be provided together.");
+  // Host blocks are addressed with the device cache's strides, so everything except the block count must match.
+  auto host_matches = [](const Tensor* host, const Tensor* device) {
+    if (host->Shape().NumDimensions() != 4 || device == nullptr || device->Shape().NumDimensions() != 4 ||
+        host->GetElementType() != device->GetElementType()) {
+      return false;
+    }
+    for (size_t d = 1; d < 4; ++d) {
+      if (host->Shape()[d] != device->Shape()[d]) return false;
+    }
+    return true;
+  };
+  ORT_RETURN_IF(key_cache_host != nullptr &&
+                    (!host_matches(key_cache_host, key_cache) || !host_matches(value_cache_host, value_cache) ||
+                     key_cache_host->Shape()[0] != value_cache_host->Shape()[0]),
+                "SparsePagedAttention: host-tier caches must match the device cache layout except for block count, "
+                "and key/value host caches must have the same number of blocks.");
 
   auto& device_prop = GetDeviceProp();
   PagedAttentionParameters parameters;
@@ -404,6 +426,15 @@ Status SparsePagedAttention<T, TCACHE>::ComputeInternal(
   data.output = reinterpret_cast<CudaT*>(output->MutableData<T>());
 
   auto ort_stream = GetOrtStream(context);
+  const int num_host_blocks = key_cache_host != nullptr ? static_cast<int>(key_cache_host->Shape().GetDims()[0]) : 0;
+  // Both explicit and block-table-derived append slots must be device resident.
+  auto host_write_err_flag = GetScratchBuffer<int32_t>(
+      key_cache_host != nullptr ? 1 : 0, GetComputeStream(context));
+  if (key_cache_host != nullptr) {
+    if (auto store = GetKvBlockStore(); store != nullptr) {
+      store->RecordSelectiveCall();
+    }
+  }
   return SparseQkvToContext<CudaT, CudaTCache>(
       device_prop, ort_stream.get(), parameters, data,
       selected_indices->Data<int32_t>(), selected_counts->Data<int32_t>(),
@@ -418,7 +449,10 @@ Status SparsePagedAttention<T, TCACHE>::ComputeInternal(
                                    : auxiliary_lengths->Data<int32_t>(),
       auxiliary_capacity, auxiliary_num_heads, attention_mode_,
       selected_kv_source_, auxiliary_kv_shared_, partial_out.get(),
-      partial_max.get(), partial_sum.get(), num_splits);
+      partial_max.get(), partial_sum.get(), num_splits,
+      key_cache_host == nullptr ? nullptr : reinterpret_cast<const CudaTCache*>(key_cache_host->Data<TCACHE>()),
+      value_cache_host == nullptr ? nullptr : reinterpret_cast<const CudaTCache*>(value_cache_host->Data<TCACHE>()),
+      num_host_blocks, host_write_err_flag.get());
 }
 
 }  // namespace cuda

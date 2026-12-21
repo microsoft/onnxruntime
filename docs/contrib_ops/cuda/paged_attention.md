@@ -32,12 +32,21 @@ For these dynamic-scale formats, when no `slot_mapping` input is used, one fused
 clipping, V normalization, optional Hadamard rotation, and K/V encoding plus cache append. One fused
 epilogue kernel does error poisoning, padding masking, inverse V rotation, and output gating. Together
 they replace about eight small launches per layer. The fused path is bit-exact with the unfused one.
-Relative attention on the runtime-format path does not support rotary, non-causal
-attention, external Q/K normalization, or softcap.
+Relative attention with a host-tiered cache remains `NOT_IMPLEMENTED`; rotary, non-causal
+attention, external Q/K normalization, and softcap are not supported in this relative path.
 Speculative tree verification (`tree_parent_ids`, input 23) with real tree rows is `NOT_IMPLEMENTED`
-on any runtime-format path; an all-linear (`-2`) `tree_parent_ids` input is treated as
+on any runtime-format or host-tiered path; an all-linear (`-2`) `tree_parent_ids` input is treated as
 absent, as on the standard path (outside CUDA graph capture, where it cannot be inspected).
 `attention_metadata[2] == -2` (append only) appends the new tokens and returns zeros on these paths too.
+Host-tier caches occupy inputs 24-27 (the key and value caches, then their dynamic side planes) and are
+addressed by `block_table` ids at or above the number of device blocks. Allocate each host-tier tensor with
+`cudaHostAlloc(..., cudaHostAllocMapped | cudaHostAllocPortable)`, get its device alias with
+`cudaHostGetDevicePointer`, and bind that alias as a CUDA-device `OrtValue` (for example with
+`OrtMemoryInfo("Cuda", ..., device_id, OrtMemTypeDefault)`). Binding the host pointer as ordinary CPU memory
+makes ORT copy the entire host tier to the GPU before each run, so the staging budget below no longer bounds
+device memory. Dense host-tiered attention stages the distinct live host pages of each call into per-call
+device scratch capped by `ep.cuda.kv_stream_stage_bytes` (default 256 MiB) and reads any pages beyond the cap
+directly from host memory.
 `test_paged_attention_rel_fp16kv.py` covers the six presets against native BF16 for both
 full and sliding-window attention across prefill, verification, and decode, including
 multiple cache blocks and distances beyond the 1024-token relative-bias table.
@@ -1159,6 +1168,11 @@ Invalid values fail session initialization rather than silently selecting a diff
 | `ep.cuda.paged_attention_enable_xqa` | `ORT_ENABLE_XQA` | `"1"` |
 | `ep.cuda.paged_attention_enable_xqa_native_kv` | `ORT_ENABLE_XQA_NATIVE_KV` | `"0"` |
 
+Host-tiered KV streaming (PagedAttention inputs 24-27, SparsePagedAttention inputs 22-23) has three tuning entries without environment
+fallbacks: `ep.cuda.kv_stream_dense_mode` (`"staged"`, the default, or `"zero_copy"` for decode reads straight from
+host memory), `ep.cuda.kv_stream_zero_copy_max_query_tokens` (largest query length that uses zero-copy, default
+`"8"`), and `ep.cuda.kv_stream_stage_bytes` (per-call device staging budget, default 256 MiB). Set
+`ORT_KV_STORE_LOG=1` to print streaming telemetry when the session ends.
 For GenAI, merge these entries directly into `model.decoder.session_options` in `genai_config.json`,
 and into `model.dflash2.session_options` for an explicitly configured draft session, not into
 `provider_options`. No GenAI-specific parser change is required. Window-aware gather,

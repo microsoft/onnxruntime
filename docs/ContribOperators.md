@@ -7006,7 +7006,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Epsilon of the parameterless V RMSNorm enabled by 'v_rms_norm'. Must be finite and positive. Default value is 1e-6.</dd>
 </dl>
 
-#### Inputs (8 - 24)
+#### Inputs (8 - 28)
 
 <dl>
 <dt><tt>query</tt> : T</dt>
@@ -7057,6 +7057,14 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Absolute logical position of each query token with shape (num_tokens), normally past_seqlens plus the offset of the token within its sequence. Values must be non-negative. Only the log temperature reads it; relative distances come from KV-sequence positions. Required when 'log_scale_alpha' > 0.</dd>
 <dt><tt>tree_parent_ids</tt> (optional) : S</dt>
 <dd>Optional 1D int32 tensor [num_tokens] for speculative tree verification. For each non-empty sequence: if local index 0 equals -2, every token in that sequence must be -2 and standard linear masking is used; otherwise the sequence must have length <= 32 and every local index t must satisfy -1 <= tree_parent_ids[t] < t (strict topological order: -1 for root or an earlier ancestor). Supported on CUDA (XQA speculative decode and portable paged decode), but not with relative-position attention. The CUDA EP returns an error for invalid values in an eager run. CUDA graph replay skips that check and instead validates each sequence on device: a malformed sequence gets NaN in all of its output rows and its K/V is not written to the cache.</dd>
+<dt><tt>key_cache_host</tt> (optional) : T_CACHE_K</dt>
+<dd>Optional host-tier key cache (device-mapped pinned memory) addressed by tiered block_table ids >= num_device_blocks.</dd>
+<dt><tt>value_cache_host</tt> (optional) : T_CACHE_V</dt>
+<dd>Optional host-tier value cache (device-mapped pinned memory) addressed by tiered block_table ids >= num_device_blocks.</dd>
+<dt><tt>k_scale_host</tt> (optional) : T_K_SCALE</dt>
+<dd>Optional host-tier key side-plane cache addressed by tiered block_table ids >= num_device_blocks.</dd>
+<dt><tt>v_scale_host</tt> (optional) : T_V_SCALE</dt>
+<dd>Optional host-tier value side-plane cache addressed by tiered block_table ids >= num_device_blocks.</dd>
 </dl>
 
 #### Outputs (1 - 5)
@@ -9664,7 +9672,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Main value-cache quantization: NONE, PER_TENSOR, or PER_CHANNEL (PER_TOKEN_HEAD and PER_GROUP are reserved and not implemented).</dd>
 </dl>
 
-#### Inputs (11 - 22)
+#### Inputs (11 - 24)
 
 <dl>
 <dt><tt>query</tt> : T</dt>
@@ -9711,6 +9719,10 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Main value-cache quantization scale or side plane.</dd>
 <dt><tt>attention_metadata</tt> (optional) : S</dt>
 <dd>CPU tensor [max_query_len, max_local_main_len, max_selected_entries, max_auxiliary_len, max_combined_attention_len].</dd>
+<dt><tt>key_cache_host</tt> (optional) : T_CACHE_K</dt>
+<dd>Optional host-tier key cache (mapped pinned memory).</dd>
+<dt><tt>value_cache_host</tt> (optional) : T_CACHE_V</dt>
+<dd>Optional host-tier value cache (mapped pinned memory).</dd>
 </dl>
 
 #### Outputs (1 - 3)

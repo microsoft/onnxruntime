@@ -15,6 +15,7 @@
 #include <random>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -124,11 +125,13 @@ bool CudaBuildSupportsKvFormat(const char* spec) {
 }
 
 // Serializes a PagedAttention test model that carries the KV cache format `spec`.
+// With `host_tier`, the model also takes host-tier caches (PagedAttention inputs 24-27).
 std::string PagedAttentionModelWithFormat(const char* spec, int64_t num_heads, int64_t kv_heads, int64_t head_dim,
-                                          int64_t block_size, bool with_metadata = false) {
+                                          int64_t block_size, bool with_metadata = false, bool host_tier = false) {
   auto model = BuildPagedAttentionTestModel(ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16, num_heads, kv_heads,
                                             head_dim, block_size, /*sparse_paged=*/false, with_metadata);
   ORT_THROW_IF_ERROR(SetKvCacheFormat(model->MainGraph(), spec));
+  if (host_tier) ORT_THROW_IF_ERROR(AddKvCacheHostTier(model->MainGraph()));
   std::string model_bytes;
   ORT_ENFORCE(model->ToProto().SerializeToString(&model_bytes));
   return model_bytes;
@@ -418,18 +421,356 @@ TEST(PagedAttentionKvFormatCudaTest, FivePresetsNoReExportMatchReference) {
   }
 }
 
-// attention_metadata[2] == -2 (append-only) on the runtime-format path appends the new tokens and returns zeros;
-// the next step then attends over the appended tokens.
+TEST(PagedAttentionKvFormatCudaTest, TieredDenseStreamingStagedAndZeroCopyMatchAllDevice) {
+  auto cuda_ep = DefaultCudaExecutionProvider();
+  if (cuda_ep == nullptr) {
+    GTEST_SKIP() << "CUDA EP unavailable";
+  }
+
+  constexpr int64_t kNumHeads = 4;
+  constexpr int64_t kKvHeads = 2;
+  constexpr int64_t kHeadDim = 256;
+  constexpr int64_t kBlockSize = 16;
+  constexpr int64_t kDevBlocks = 2;
+  constexpr int64_t kHostBlocks = 2;
+  constexpr int kSeqLen = 33;  // 2 host blocks (tokens 0..31) + 1 token in device block 0
+
+  const std::string model_bytes = PagedAttentionModelWithFormat("k=bf16|v=fp16", kNumHeads, kKvHeads, kHeadDim,
+                                                                kBlockSize, /*with_metadata=*/false,
+                                                                /*host_tier=*/true);
+
+  std::mt19937 rng(7);
+  std::normal_distribution<float> dist(0.0f, 0.5f);
+  std::vector<float> q_f32(kSeqLen * kNumHeads * kHeadDim);
+  std::vector<float> k_f32(kSeqLen * kKvHeads * kHeadDim);
+  std::vector<float> v_f32(kSeqLen * kKvHeads * kHeadDim);
+  for (auto& x : q_f32) x = BFloat16(dist(rng)).ToFloat();
+  for (auto& x : k_f32) x = BFloat16(dist(rng)).ToFloat();
+  for (auto& x : v_f32) x = BFloat16(dist(rng)).ToFloat();
+
+  const auto ref = CpuCausalSdpaRef(q_f32, k_f32, v_f32, kSeqLen, static_cast<int>(kNumHeads),
+                                    static_cast<int>(kKvHeads), static_cast<int>(kHeadDim));
+
+  for (const char* dense_mode : {"staged", "zero_copy"}) {
+    SCOPED_TRACE(dense_mode);
+    SessionOptions so;
+    ASSERT_STATUS_OK(so.config_options.AddConfigEntry("ep.cuda.kv_stream_dense_mode", dense_mode));
+    InferenceSessionWrapper sess{so, GetEnvironment()};
+    ASSERT_STATUS_OK(sess.RegisterExecutionProvider(DefaultCudaExecutionProvider()));
+    ASSERT_STATUS_OK(sess.Load(model_bytes.data(), static_cast<int>(model_bytes.size())));
+    ASSERT_STATUS_OK(sess.Initialize());
+
+    const size_t blk_elems = static_cast<size_t>(kBlockSize * kKvHeads * kHeadDim);
+    const size_t dev_bytes = kDevBlocks * blk_elems * 2;
+    const size_t host_bytes = kHostBlocks * blk_elems * 2;
+
+    void *k_dev = nullptr, *v_dev = nullptr;
+    void *k_host_h = nullptr, *k_host_d = nullptr, *v_host_h = nullptr, *v_host_d = nullptr;
+    ASSERT_EQ(cudaMalloc(&k_dev, dev_bytes), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&v_dev, dev_bytes), cudaSuccess);
+    ASSERT_EQ(cudaMemset(k_dev, 0, dev_bytes), cudaSuccess);
+    ASSERT_EQ(cudaMemset(v_dev, 0, dev_bytes), cudaSuccess);
+    ASSERT_EQ(cudaHostAlloc(&k_host_h, host_bytes, cudaHostAllocMapped | cudaHostAllocPortable), cudaSuccess);
+    ASSERT_EQ(cudaHostAlloc(&v_host_h, host_bytes, cudaHostAllocMapped | cudaHostAllocPortable), cudaSuccess);
+    ASSERT_EQ(cudaHostGetDevicePointer(&k_host_d, k_host_h, 0), cudaSuccess);
+    ASSERT_EQ(cudaHostGetDevicePointer(&v_host_d, v_host_h, 0), cudaSuccess);
+
+    auto* kh_bf = static_cast<BFloat16*>(k_host_h);
+    auto* vh_fp = static_cast<MLFloat16*>(v_host_h);
+    for (int t = 0; t < 32; ++t) {
+      for (int h = 0; h < kKvHeads; ++h) {
+        for (int d = 0; d < kHeadDim; ++d) {
+          const size_t idx = (static_cast<size_t>(t) * kKvHeads + h) * kHeadDim + d;
+          kh_bf[idx] = BFloat16(k_f32[idx]);
+          vh_fp[idx] = MLFloat16(v_f32[idx]);
+        }
+      }
+    }
+
+    std::vector<BFloat16> q_bf(kNumHeads * kHeadDim), k_bf(kKvHeads * kHeadDim), v_bf(kKvHeads * kHeadDim);
+    for (size_t i = 0; i < q_bf.size(); ++i) q_bf[i] = BFloat16(q_f32[32 * kNumHeads * kHeadDim + i]);
+    for (size_t i = 0; i < k_bf.size(); ++i) k_bf[i] = BFloat16(k_f32[32 * kKvHeads * kHeadDim + i]);
+    for (size_t i = 0; i < v_bf.size(); ++i) v_bf[i] = BFloat16(v_f32[32 * kKvHeads * kHeadDim + i]);
+    std::vector<int32_t> cu_q_h = {0, 1};
+    std::vector<int32_t> past_h = {32};
+    std::vector<int32_t> bt_h = {static_cast<int32_t>(kDevBlocks + 0), static_cast<int32_t>(kDevBlocks + 1), 0, -1};
+
+    void *q_d = nullptr, *k_d = nullptr, *v_d = nullptr, *cu_d = nullptr, *past_d = nullptr, *bt_d = nullptr, *out_d = nullptr;
+    ASSERT_EQ(cudaMalloc(&q_d, q_bf.size() * 2), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&k_d, k_bf.size() * 2), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&v_d, v_bf.size() * 2), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&cu_d, 8), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&past_d, 4), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&bt_d, 16), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&out_d, q_bf.size() * 2), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(q_d, q_bf.data(), q_bf.size() * 2, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(k_d, k_bf.data(), k_bf.size() * 2, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(v_d, v_bf.data(), v_bf.size() * 2, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(cu_d, cu_q_h.data(), 8, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(past_d, past_h.data(), 4, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(bt_d, bt_h.data(), 16, cudaMemcpyHostToDevice), cudaSuccess);
+
+    std::unique_ptr<IOBinding> io;
+    ASSERT_STATUS_OK(sess.NewIOBinding(&io));
+    ASSERT_STATUS_OK(io->BindInput("q", MakeGpuOrtValue({1, kNumHeads * kHeadDim}, DataTypeImpl::GetType<BFloat16>(), q_d)));
+    ASSERT_STATUS_OK(io->BindInput("k", MakeGpuOrtValue({1, kKvHeads * kHeadDim}, DataTypeImpl::GetType<BFloat16>(), k_d)));
+    ASSERT_STATUS_OK(io->BindInput("v", MakeGpuOrtValue({1, kKvHeads * kHeadDim}, DataTypeImpl::GetType<BFloat16>(), v_d)));
+    auto kc_ov = MakeGpuOrtValue({kDevBlocks, kBlockSize, kKvHeads, kHeadDim}, DataTypeImpl::GetType<BFloat16>(), k_dev);
+    auto vc_ov = MakeGpuOrtValue({kDevBlocks, kBlockSize, kKvHeads, kHeadDim}, DataTypeImpl::GetType<MLFloat16>(), v_dev);
+    ASSERT_STATUS_OK(io->BindInput("past_key_values.0.key", kc_ov));
+    ASSERT_STATUS_OK(io->BindInput("past_key_values.0.value", vc_ov));
+    ASSERT_STATUS_OK(io->BindInput("past_key_values.0.key_host", MakeGpuOrtValue({kHostBlocks, kBlockSize, kKvHeads, kHeadDim}, DataTypeImpl::GetType<BFloat16>(), k_host_d)));
+    ASSERT_STATUS_OK(io->BindInput("past_key_values.0.value_host", MakeGpuOrtValue({kHostBlocks, kBlockSize, kKvHeads, kHeadDim}, DataTypeImpl::GetType<MLFloat16>(), v_host_d)));
+    ASSERT_STATUS_OK(io->BindInput("cumulative_seqlens_q", MakeGpuOrtValue({2}, DataTypeImpl::GetType<int32_t>(), cu_d)));
+    ASSERT_STATUS_OK(io->BindInput("past_seqlens", MakeGpuOrtValue({1}, DataTypeImpl::GetType<int32_t>(), past_d)));
+    ASSERT_STATUS_OK(io->BindInput("block_table", MakeGpuOrtValue({1, 4}, DataTypeImpl::GetType<int32_t>(), bt_d)));
+    ASSERT_STATUS_OK(io->BindOutput("out", MakeGpuOrtValue({1, kNumHeads * kHeadDim}, DataTypeImpl::GetType<BFloat16>(), out_d)));
+    ASSERT_STATUS_OK(io->BindOutput("present.0.key", kc_ov));
+    ASSERT_STATUS_OK(io->BindOutput("present.0.value", vc_ov));
+
+    ASSERT_STATUS_OK(sess.Run(*io));
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    std::vector<BFloat16> out_bf(q_bf.size());
+    ASSERT_EQ(cudaMemcpy(out_bf.data(), out_d, out_bf.size() * 2, cudaMemcpyDeviceToHost), cudaSuccess);
+    float max_err = 0.0f;
+    for (size_t i = 0; i < out_bf.size(); ++i) {
+      max_err = MaxAbsErr(max_err, out_bf[i].ToFloat(), ref[32 * kNumHeads * kHeadDim + i]);
+    }
+    EXPECT_LE(max_err, 0.02f) << "Tiered dense_mode=" << dense_mode << " max_abs_err=" << max_err;
+
+    cudaFree(q_d);
+    cudaFree(k_d);
+    cudaFree(v_d);
+    cudaFree(cu_d);
+    cudaFree(past_d);
+    cudaFree(bt_d);
+    cudaFree(out_d);
+    cudaFree(k_dev);
+    cudaFree(v_dev);
+    cudaFreeHost(k_host_h);
+    cudaFreeHost(v_host_h);
+  }
+}
+
+// Quantized formats with side planes + host tiering (the side planes must be tiered too). The staged result must not
+// depend on the stage budget: pages beyond it are read from the host directly, and sequences that share a prefix
+// share its stage slots, so a stage sized to the distinct pages suffices.
+TEST(PagedAttentionKvFormatCudaTest, TieredQuantizedStreamingStageBudgetAndSharedPrefix) {
+  if (DefaultCudaExecutionProvider() == nullptr) {
+    GTEST_SKIP() << "CUDA EP unavailable";
+  }
+  constexpr int64_t kNumHeads = 4;
+  constexpr int64_t kKvHeads = 2;
+  constexpr int64_t kHeadDim = 256;
+  constexpr int64_t kBlockSize = 16;
+  constexpr int64_t kHostBlocks = 2;
+  constexpr int kSeqLen = 33;  // tokens 0..31 in two host blocks, token 32 appended to device block 0
+
+  std::mt19937 rng(11);
+  std::normal_distribution<float> dist(0.0f, 0.5f);
+  std::vector<float> q_f32(kSeqLen * kNumHeads * kHeadDim), k_f32(kSeqLen * kKvHeads * kHeadDim),
+      v_f32(kSeqLen * kKvHeads * kHeadDim);
+  for (auto& x : q_f32) x = BFloat16(dist(rng)).ToFloat();
+  for (auto& x : k_f32) x = BFloat16(dist(rng)).ToFloat();
+  for (auto& x : v_f32) x = BFloat16(dist(rng)).ToFloat();
+  const auto ref = CpuCausalSdpaRef(q_f32, k_f32, v_f32, kSeqLen, static_cast<int>(kNumHeads),
+                                    static_cast<int>(kKvHeads), static_cast<int>(kHeadDim));
+
+  auto ml_dt = [](int32_t dt) -> MLDataType {
+    switch (dt) {
+      case kDataTypeInt8:
+        return DataTypeImpl::GetType<int8_t>();
+      case kDataTypeUint8:
+        return DataTypeImpl::GetType<uint8_t>();
+#if !defined(DISABLE_FLOAT8_TYPES)
+      case kDataTypeFloat8E4M3FN:
+        return DataTypeImpl::GetType<Float8E4M3FN>();
+#endif
+      case kDataTypeFloat16:
+        return DataTypeImpl::GetType<MLFloat16>();
+      default:
+        return DataTypeImpl::GetType<BFloat16>();
+    }
+  };
+  auto upload = [](const std::vector<float>& src, size_t offset, size_t count) {
+    std::vector<BFloat16> tmp(count);
+    for (size_t i = 0; i < count; ++i) tmp[i] = BFloat16(src[offset + i]);
+    void* d = nullptr;
+    ORT_ENFORCE(cudaMalloc(&d, count * 2) == cudaSuccess);
+    ORT_ENFORCE(cudaMemcpy(d, tmp.data(), count * 2, cudaMemcpyHostToDevice) == cudaSuccess);
+    return d;
+  };
+  auto upload_i32 = [](const std::vector<int32_t>& v) {
+    void* d = nullptr;
+    ORT_ENFORCE(cudaMalloc(&d, v.size() * 4) == cudaSuccess);
+    ORT_ENFORCE(cudaMemcpy(d, v.data(), v.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess);
+    return d;
+  };
+
+  for (const char* preset : {"int8_g64", "k8v4"}) {
+    SCOPED_TRACE(preset);
+    if (!CudaBuildSupportsKvFormat(preset)) {
+      GTEST_LOG_(INFO) << "Skipping KV format '" << preset << "': not enabled in this CUDA build.";
+      continue;
+    }
+    KvCacheFormatPair pair;
+    ASSERT_TRUE(ResolveKvPreset(preset, pair));
+    // Per-tensor layout: K data, V data, K side, V side.
+    const KvRowLayout rows[4] = {pair.k.Layout(kHeadDim, kDataTypeBFloat16), pair.v.Layout(kHeadDim, kDataTypeBFloat16),
+                                 pair.k.Layout(kHeadDim, kDataTypeBFloat16), pair.v.Layout(kHeadDim, kDataTypeBFloat16)};
+    auto extent = [&](int t) { return t < 2 ? rows[t].data_extent : rows[t].side_extent; };
+    auto dtype = [&](int t) { return t < 2 ? rows[t].data_type : rows[t].side_type; };
+    auto block_bytes = [&](int t) {
+      return static_cast<size_t>(kBlockSize * kKvHeads * extent(t)) * KvTensorDataTypeSize(dtype(t));
+    };
+    const char* in_names[4] = {"past_key_values.0.key", "past_key_values.0.value", "past_key_values.0.key_side",
+                               "past_key_values.0.value_side"};
+    const char* out_names[4] = {"present.0.key", "present.0.value", "present.0.key_side", "present.0.value_side"};
+
+    const std::string device_model = PagedAttentionModelWithFormat(preset, kNumHeads, kKvHeads, kHeadDim, kBlockSize);
+    const std::string tiered_model = PagedAttentionModelWithFormat(preset, kNumHeads, kKvHeads, kHeadDim, kBlockSize,
+                                                                   /*with_metadata=*/false, /*host_tier=*/true);
+
+    // 1) Encode the 32-token prefix with a device-only session, then move blocks 0/1 to mapped host memory.
+    void* host_h[4] = {};
+    void* host_d[4] = {};
+    {
+      SessionOptions so;
+      InferenceSessionWrapper sess{so, GetEnvironment()};
+      ASSERT_STATUS_OK(sess.RegisterExecutionProvider(DefaultCudaExecutionProvider()));
+      ASSERT_STATUS_OK(sess.Load(device_model.data(), static_cast<int>(device_model.size())));
+      ASSERT_STATUS_OK(sess.Initialize());
+      constexpr int64_t kBlocks = 4;
+      void* dev[4] = {};
+      std::unique_ptr<IOBinding> io;
+      ASSERT_STATUS_OK(sess.NewIOBinding(&io));
+      for (int t = 0; t < 4; ++t) {
+        ASSERT_EQ(cudaMalloc(&dev[t], kBlocks * block_bytes(t)), cudaSuccess);
+        ASSERT_EQ(cudaMemset(dev[t], 0, kBlocks * block_bytes(t)), cudaSuccess);
+        auto ov = MakeGpuOrtValue({kBlocks, kBlockSize, kKvHeads, extent(t)}, ml_dt(dtype(t)), dev[t]);
+        ASSERT_STATUS_OK(io->BindInput(in_names[t], ov));
+        ASSERT_STATUS_OK(io->BindOutput(out_names[t], ov));
+      }
+      void* q_d = upload(q_f32, 0, 32 * kNumHeads * kHeadDim);
+      void* k_d = upload(k_f32, 0, 32 * kKvHeads * kHeadDim);
+      void* v_d = upload(v_f32, 0, 32 * kKvHeads * kHeadDim);
+      void* cu_d = upload_i32({0, 32});
+      void* past_d = upload_i32({0});
+      void* bt_d = upload_i32({0, 1, 2, 3});
+      void* out_d = nullptr;
+      ASSERT_EQ(cudaMalloc(&out_d, 32 * kNumHeads * kHeadDim * 2), cudaSuccess);
+      ASSERT_STATUS_OK(io->BindInput("q", MakeGpuOrtValue({32, kNumHeads * kHeadDim}, ml_dt(0), q_d)));
+      ASSERT_STATUS_OK(io->BindInput("k", MakeGpuOrtValue({32, kKvHeads * kHeadDim}, ml_dt(0), k_d)));
+      ASSERT_STATUS_OK(io->BindInput("v", MakeGpuOrtValue({32, kKvHeads * kHeadDim}, ml_dt(0), v_d)));
+      ASSERT_STATUS_OK(io->BindInput("cumulative_seqlens_q", MakeGpuOrtValue({2}, DataTypeImpl::GetType<int32_t>(), cu_d)));
+      ASSERT_STATUS_OK(io->BindInput("past_seqlens", MakeGpuOrtValue({1}, DataTypeImpl::GetType<int32_t>(), past_d)));
+      ASSERT_STATUS_OK(io->BindInput("block_table", MakeGpuOrtValue({1, 4}, DataTypeImpl::GetType<int32_t>(), bt_d)));
+      ASSERT_STATUS_OK(io->BindOutput("out", MakeGpuOrtValue({32, kNumHeads * kHeadDim}, ml_dt(0), out_d)));
+      ASSERT_STATUS_OK(sess.Run(*io));
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      for (int t = 0; t < 4; ++t) {
+        const size_t bytes = kHostBlocks * block_bytes(t);
+        ASSERT_EQ(cudaHostAlloc(&host_h[t], bytes, cudaHostAllocMapped | cudaHostAllocPortable), cudaSuccess);
+        ASSERT_EQ(cudaHostGetDevicePointer(&host_d[t], host_h[t], 0), cudaSuccess);
+        ASSERT_EQ(cudaMemcpy(host_h[t], dev[t], bytes, cudaMemcpyDeviceToHost), cudaSuccess);
+        cudaFree(dev[t]);
+      }
+      for (void* p : {q_d, k_d, v_d, cu_d, past_d, bt_d, out_d}) cudaFree(p);
+    }
+
+    // 2) Decode token 32 with the prefix on the host tier. "partial_stage" stages one of the two host pages and reads
+    // the other from the host; "shared_prefix" decodes two sequences that share both host pages with a stage that
+    // holds exactly the two distinct pages.
+    const size_t one_block = block_bytes(0) + block_bytes(1) + block_bytes(2) + block_bytes(3);
+    for (const char* mode : {"staged", "zero_copy", "partial_stage", "shared_prefix"}) {
+      SCOPED_TRACE(mode);
+      const std::string_view m = mode;
+      const int batch_rows = m == "shared_prefix" ? 2 : 1;
+      SessionOptions so;
+      ASSERT_STATUS_OK(so.config_options.AddConfigEntry("ep.cuda.kv_stream_dense_mode",
+                                                        m == "zero_copy" ? "zero_copy" : "staged"));
+      if (m == "partial_stage" || m == "shared_prefix") {
+        const size_t stage_bytes = (m == "partial_stage" ? 1 : 2) * one_block;
+        ASSERT_STATUS_OK(so.config_options.AddConfigEntry("ep.cuda.kv_stream_stage_bytes",
+                                                          std::to_string(stage_bytes).c_str()));
+      }
+      InferenceSessionWrapper sess{so, GetEnvironment()};
+      ASSERT_STATUS_OK(sess.RegisterExecutionProvider(DefaultCudaExecutionProvider()));
+      ASSERT_STATUS_OK(sess.Load(tiered_model.data(), static_cast<int>(tiered_model.size())));
+      ASSERT_STATUS_OK(sess.Initialize());
+
+      constexpr int64_t kDevBlocks = 2;
+      void* dev[4] = {};
+      std::unique_ptr<IOBinding> io;
+      ASSERT_STATUS_OK(sess.NewIOBinding(&io));
+      for (int t = 0; t < 4; ++t) {
+        ASSERT_EQ(cudaMalloc(&dev[t], kDevBlocks * block_bytes(t)), cudaSuccess);
+        ASSERT_EQ(cudaMemset(dev[t], 0, kDevBlocks * block_bytes(t)), cudaSuccess);
+        auto ov = MakeGpuOrtValue({kDevBlocks, kBlockSize, kKvHeads, extent(t)}, ml_dt(dtype(t)), dev[t]);
+        ASSERT_STATUS_OK(io->BindInput(in_names[t], ov));
+        ASSERT_STATUS_OK(io->BindOutput(out_names[t], ov));
+        ASSERT_STATUS_OK(io->BindInput(std::string(in_names[t]) + "_host",
+                                       MakeGpuOrtValue({kHostBlocks, kBlockSize, kKvHeads, extent(t)},
+                                                       ml_dt(dtype(t)), host_d[t])));
+      }
+      // Every row appends the same token 32 into its own device block after the shared host prefix.
+      std::vector<float> q_rows, k_rows, v_rows;
+      std::vector<int32_t> cu = {0}, past, bt;
+      for (int r = 0; r < batch_rows; ++r) {
+        q_rows.insert(q_rows.end(), q_f32.begin() + 32 * kNumHeads * kHeadDim, q_f32.begin() + 33 * kNumHeads * kHeadDim);
+        k_rows.insert(k_rows.end(), k_f32.begin() + 32 * kKvHeads * kHeadDim, k_f32.begin() + 33 * kKvHeads * kHeadDim);
+        v_rows.insert(v_rows.end(), v_f32.begin() + 32 * kKvHeads * kHeadDim, v_f32.begin() + 33 * kKvHeads * kHeadDim);
+        cu.push_back(r + 1);
+        past.push_back(32);
+        bt.insert(bt.end(), {static_cast<int32_t>(kDevBlocks), static_cast<int32_t>(kDevBlocks + 1), r, -1});
+      }
+      void* q_d = upload(q_rows, 0, q_rows.size());
+      void* k_d = upload(k_rows, 0, k_rows.size());
+      void* v_d = upload(v_rows, 0, v_rows.size());
+      void* cu_d = upload_i32(cu);
+      void* past_d = upload_i32(past);
+      void* bt_d = upload_i32(bt);
+      void* out_d = nullptr;
+      ASSERT_EQ(cudaMalloc(&out_d, batch_rows * kNumHeads * kHeadDim * 2), cudaSuccess);
+      ASSERT_STATUS_OK(io->BindInput("q", MakeGpuOrtValue({batch_rows, kNumHeads * kHeadDim}, ml_dt(0), q_d)));
+      ASSERT_STATUS_OK(io->BindInput("k", MakeGpuOrtValue({batch_rows, kKvHeads * kHeadDim}, ml_dt(0), k_d)));
+      ASSERT_STATUS_OK(io->BindInput("v", MakeGpuOrtValue({batch_rows, kKvHeads * kHeadDim}, ml_dt(0), v_d)));
+      ASSERT_STATUS_OK(io->BindInput("cumulative_seqlens_q", MakeGpuOrtValue({batch_rows + 1}, DataTypeImpl::GetType<int32_t>(), cu_d)));
+      ASSERT_STATUS_OK(io->BindInput("past_seqlens", MakeGpuOrtValue({batch_rows}, DataTypeImpl::GetType<int32_t>(), past_d)));
+      ASSERT_STATUS_OK(io->BindInput("block_table", MakeGpuOrtValue({batch_rows, 4}, DataTypeImpl::GetType<int32_t>(), bt_d)));
+      ASSERT_STATUS_OK(io->BindOutput("out", MakeGpuOrtValue({batch_rows, kNumHeads * kHeadDim}, ml_dt(0), out_d)));
+
+      // Run twice: a second step must not report an error left behind by the first.
+      for (int step = 0; step < 2; ++step) {
+        ASSERT_STATUS_OK(sess.Run(*io));
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        std::vector<BFloat16> out_bf(batch_rows * kNumHeads * kHeadDim);
+        ASSERT_EQ(cudaMemcpy(out_bf.data(), out_d, out_bf.size() * 2, cudaMemcpyDeviceToHost), cudaSuccess);
+        float max_err = 0.0f;
+        for (size_t i = 0; i < out_bf.size(); ++i) {
+          const float expected = ref[32 * kNumHeads * kHeadDim + i % (kNumHeads * kHeadDim)];
+          max_err = MaxAbsErr(max_err, out_bf[i].ToFloat(), expected);
+        }
+        EXPECT_LE(max_err, std::string_view(preset) == "k8v4" ? 0.16f : 0.04f) << "max_abs_err=" << max_err;
+      }
+      for (void* p : {q_d, k_d, v_d, cu_d, past_d, bt_d, out_d}) cudaFree(p);
+      for (void* p : dev) cudaFree(p);
+    }
+    for (void* p : host_h) cudaFreeHost(p);
+  }
+}
+
+// attention_metadata[2] == -2 (append-only) on the runtime-format path appends the new tokens and returns zeros,
+// with both device-only and host-tiered caches; the next step then attends over the appended tokens.
 TEST(PagedAttentionKvFormatCudaTest, AppendOnlyMetadataAppendsAndReturnsZeros) {
   if (DefaultCudaExecutionProvider() == nullptr) {
     GTEST_SKIP() << "CUDA EP unavailable";
   }
   constexpr int64_t kNumHeads = 4, kKvHeads = 2, kHeadDim = 256, kBlockSize = 16;
-  constexpr int kSeqLen = 21;  // append-only prefill of tokens 0..19, then decode token 20
+  constexpr int kSeqLen = 34;
   const int64_t q_width = kNumHeads * kHeadDim;
   const int64_t kv_width = kKvHeads * kHeadDim;
-  const std::string model_bytes = PagedAttentionModelWithFormat("k=bf16|v=fp16", kNumHeads, kKvHeads, kHeadDim,
-                                                                kBlockSize, /*with_metadata=*/true);
 
   std::mt19937 rng(5);
   std::normal_distribution<float> dist(0.0f, 0.5f);
@@ -441,66 +782,99 @@ TEST(PagedAttentionKvFormatCudaTest, AppendOnlyMetadataAppendsAndReturnsZeros) {
                                     static_cast<int>(kKvHeads), static_cast<int>(kHeadDim));
   const size_t blk_elems = static_cast<size_t>(kBlockSize * kv_width);
 
-  SessionOptions so;
-  InferenceSessionWrapper sess{so, GetEnvironment()};
-  ASSERT_STATUS_OK(sess.RegisterExecutionProvider(DefaultCudaExecutionProvider()));
-  ASSERT_STATUS_OK(sess.Load(model_bytes.data(), static_cast<int>(model_bytes.size())));
-  ASSERT_STATUS_OK(sess.Initialize());
+  for (const bool host_tier : {false, true}) {
+    SCOPED_TRACE(host_tier ? "host-tiered" : "device");
+    const std::string model_bytes = PagedAttentionModelWithFormat("k=bf16|v=fp16", kNumHeads, kKvHeads, kHeadDim,
+                                                                  kBlockSize, /*with_metadata=*/true, host_tier);
+    SessionOptions so;
+    InferenceSessionWrapper sess{so, GetEnvironment()};
+    ASSERT_STATUS_OK(sess.RegisterExecutionProvider(DefaultCudaExecutionProvider()));
+    ASSERT_STATUS_OK(sess.Load(model_bytes.data(), static_cast<int>(model_bytes.size())));
+    ASSERT_STATUS_OK(sess.Initialize());
 
-  constexpr int64_t kDevBlocks = 4;
-  constexpr int kAppendLen = 20;
-  constexpr int kDecodePos = kAppendLen;
-  const std::vector<int32_t> bt = {0, 1, 2, 3};
+    // Device-only: 4 device blocks, append-only prefill of tokens 0..19, then decode token 20.
+    // Host-tiered: tokens 0..31 in 2 host blocks, append-only token 32 into device block 0, then decode token 33.
+    const int64_t dev_blocks = host_tier ? 2 : 4;
+    const int64_t host_blocks = 2;
+    const int prefix = host_tier ? 32 : 0;
+    const int append_len = host_tier ? 1 : 20;
+    const int decode_pos = prefix + append_len;
+    const std::vector<int32_t> bt = host_tier ? std::vector<int32_t>{2, 3, 0, -1} : std::vector<int32_t>{0, 1, 2, 3};
 
-  void* k_dev = UploadToDevice(std::vector<BFloat16>(kDevBlocks * blk_elems, BFloat16(0.0f)));
-  void* v_dev = UploadToDevice(std::vector<MLFloat16>(kDevBlocks * blk_elems, MLFloat16(0.0f)));
+    void* k_dev = UploadToDevice(std::vector<BFloat16>(dev_blocks * blk_elems, BFloat16(0.0f)));
+    void* v_dev = UploadToDevice(std::vector<MLFloat16>(dev_blocks * blk_elems, MLFloat16(0.0f)));
+    void *k_host_h = nullptr, *v_host_h = nullptr, *k_host_d = nullptr, *v_host_d = nullptr;
+    if (host_tier) {
+      ASSERT_EQ(cudaHostAlloc(&k_host_h, host_blocks * blk_elems * 2, cudaHostAllocMapped | cudaHostAllocPortable),
+                cudaSuccess);
+      ASSERT_EQ(cudaHostAlloc(&v_host_h, host_blocks * blk_elems * 2, cudaHostAllocMapped | cudaHostAllocPortable),
+                cudaSuccess);
+      ASSERT_EQ(cudaHostGetDevicePointer(&k_host_d, k_host_h, 0), cudaSuccess);
+      ASSERT_EQ(cudaHostGetDevicePointer(&v_host_d, v_host_h, 0), cudaSuccess);
+      for (size_t i = 0; i < static_cast<size_t>(prefix) * kv_width; ++i) {
+        static_cast<BFloat16*>(k_host_h)[i] = BFloat16(k_f32[i]);
+        static_cast<MLFloat16*>(v_host_h)[i] = MLFloat16(v_f32[i]);
+      }
+    }
 
-  auto run_step = [&](int start, int count, bool append_only, std::vector<float>& out) {
-    void* q_d = UploadToDevice(ToBf16(q_f32, start * q_width, count * q_width));
-    void* k_d = UploadToDevice(ToBf16(k_f32, start * kv_width, count * kv_width));
-    void* v_d = UploadToDevice(ToBf16(v_f32, start * kv_width, count * kv_width));
-    void* cu_d = UploadToDevice(std::vector<int32_t>{0, count});
-    void* past_d = UploadToDevice(std::vector<int32_t>{start});
-    void* bt_d = UploadToDevice(bt);
-    void* out_d = UploadToDevice(std::vector<BFloat16>(count * q_width, BFloat16(1.0f)));
-    std::vector<int32_t> metadata = {count, start + count, append_only ? -2 : 0};
-    std::unique_ptr<IOBinding> io;
-    ASSERT_STATUS_OK(sess.NewIOBinding(&io));
-    ASSERT_STATUS_OK(io->BindInput("q", MakeGpuOrtValue({count, q_width}, DataTypeImpl::GetType<BFloat16>(), q_d)));
-    ASSERT_STATUS_OK(io->BindInput("k", MakeGpuOrtValue({count, kv_width}, DataTypeImpl::GetType<BFloat16>(), k_d)));
-    ASSERT_STATUS_OK(io->BindInput("v", MakeGpuOrtValue({count, kv_width}, DataTypeImpl::GetType<BFloat16>(), v_d)));
-    auto kc = MakeGpuOrtValue({kDevBlocks, kBlockSize, kKvHeads, kHeadDim}, DataTypeImpl::GetType<BFloat16>(), k_dev);
-    auto vc = MakeGpuOrtValue({kDevBlocks, kBlockSize, kKvHeads, kHeadDim}, DataTypeImpl::GetType<MLFloat16>(), v_dev);
-    ASSERT_STATUS_OK(io->BindInput("past_key_values.0.key", kc));
-    ASSERT_STATUS_OK(io->BindInput("past_key_values.0.value", vc));
-    ASSERT_STATUS_OK(io->BindOutput("present.0.key", kc));
-    ASSERT_STATUS_OK(io->BindOutput("present.0.value", vc));
-    ASSERT_STATUS_OK(io->BindInput("cumulative_seqlens_q", MakeGpuOrtValue({2}, DataTypeImpl::GetType<int32_t>(), cu_d)));
-    ASSERT_STATUS_OK(io->BindInput("past_seqlens", MakeGpuOrtValue({1}, DataTypeImpl::GetType<int32_t>(), past_d)));
-    ASSERT_STATUS_OK(io->BindInput("block_table", MakeGpuOrtValue({1, 4}, DataTypeImpl::GetType<int32_t>(), bt_d)));
-    ASSERT_STATUS_OK(io->BindInput("attention_metadata",
-                                   MakeCpuOrtValue({3}, DataTypeImpl::GetType<int32_t>(), metadata.data())));
-    ASSERT_STATUS_OK(io->BindOutput("out", MakeGpuOrtValue({count, q_width}, DataTypeImpl::GetType<BFloat16>(), out_d)));
-    ASSERT_STATUS_OK(sess.Run(*io));
-    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-    const auto out_bf = DownloadFromDevice<BFloat16>(out_d, static_cast<size_t>(count * q_width));
-    out.resize(out_bf.size());
-    for (size_t i = 0; i < out_bf.size(); ++i) out[i] = out_bf[i].ToFloat();
-    for (void* p : {q_d, k_d, v_d, cu_d, past_d, bt_d, out_d}) cudaFree(p);
-  };
+    auto run_step = [&](int start, int count, bool append_only, std::vector<float>& out) {
+      void* q_d = UploadToDevice(ToBf16(q_f32, start * q_width, count * q_width));
+      void* k_d = UploadToDevice(ToBf16(k_f32, start * kv_width, count * kv_width));
+      void* v_d = UploadToDevice(ToBf16(v_f32, start * kv_width, count * kv_width));
+      void* cu_d = UploadToDevice(std::vector<int32_t>{0, count});
+      void* past_d = UploadToDevice(std::vector<int32_t>{start});
+      void* bt_d = UploadToDevice(bt);
+      void* out_d = UploadToDevice(std::vector<BFloat16>(count * q_width, BFloat16(1.0f)));
+      std::vector<int32_t> metadata = {count, start + count, append_only ? -2 : 0};
+      std::unique_ptr<IOBinding> io;
+      ASSERT_STATUS_OK(sess.NewIOBinding(&io));
+      ASSERT_STATUS_OK(io->BindInput("q", MakeGpuOrtValue({count, q_width}, DataTypeImpl::GetType<BFloat16>(), q_d)));
+      ASSERT_STATUS_OK(io->BindInput("k", MakeGpuOrtValue({count, kv_width}, DataTypeImpl::GetType<BFloat16>(), k_d)));
+      ASSERT_STATUS_OK(io->BindInput("v", MakeGpuOrtValue({count, kv_width}, DataTypeImpl::GetType<BFloat16>(), v_d)));
+      auto kc = MakeGpuOrtValue({dev_blocks, kBlockSize, kKvHeads, kHeadDim}, DataTypeImpl::GetType<BFloat16>(), k_dev);
+      auto vc = MakeGpuOrtValue({dev_blocks, kBlockSize, kKvHeads, kHeadDim}, DataTypeImpl::GetType<MLFloat16>(), v_dev);
+      ASSERT_STATUS_OK(io->BindInput("past_key_values.0.key", kc));
+      ASSERT_STATUS_OK(io->BindInput("past_key_values.0.value", vc));
+      ASSERT_STATUS_OK(io->BindOutput("present.0.key", kc));
+      ASSERT_STATUS_OK(io->BindOutput("present.0.value", vc));
+      if (host_tier) {
+        ASSERT_STATUS_OK(io->BindInput("past_key_values.0.key_host",
+                                       MakeGpuOrtValue({host_blocks, kBlockSize, kKvHeads, kHeadDim},
+                                                       DataTypeImpl::GetType<BFloat16>(), k_host_d)));
+        ASSERT_STATUS_OK(io->BindInput("past_key_values.0.value_host",
+                                       MakeGpuOrtValue({host_blocks, kBlockSize, kKvHeads, kHeadDim},
+                                                       DataTypeImpl::GetType<MLFloat16>(), v_host_d)));
+      }
+      ASSERT_STATUS_OK(io->BindInput("cumulative_seqlens_q", MakeGpuOrtValue({2}, DataTypeImpl::GetType<int32_t>(), cu_d)));
+      ASSERT_STATUS_OK(io->BindInput("past_seqlens", MakeGpuOrtValue({1}, DataTypeImpl::GetType<int32_t>(), past_d)));
+      ASSERT_STATUS_OK(io->BindInput("block_table",
+                                     MakeGpuOrtValue({1, 4}, DataTypeImpl::GetType<int32_t>(), bt_d)));
+      ASSERT_STATUS_OK(io->BindInput("attention_metadata",
+                                     MakeCpuOrtValue({3}, DataTypeImpl::GetType<int32_t>(), metadata.data())));
+      ASSERT_STATUS_OK(io->BindOutput("out", MakeGpuOrtValue({count, q_width}, DataTypeImpl::GetType<BFloat16>(), out_d)));
+      ASSERT_STATUS_OK(sess.Run(*io));
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      const auto out_bf = DownloadFromDevice<BFloat16>(out_d, static_cast<size_t>(count * q_width));
+      out.resize(out_bf.size());
+      for (size_t i = 0; i < out_bf.size(); ++i) out[i] = out_bf[i].ToFloat();
+      for (void* p : {q_d, k_d, v_d, cu_d, past_d, bt_d, out_d}) cudaFree(p);
+    };
 
-  std::vector<float> append_out, decode_out;
-  run_step(0, kAppendLen, /*append_only=*/true, append_out);
-  for (float x : append_out) ASSERT_EQ(x, 0.0f);
-  run_step(kDecodePos, 1, /*append_only=*/false, decode_out);
-  float max_err = 0.0f;
-  for (size_t i = 0; i < decode_out.size(); ++i) {
-    max_err = MaxAbsErr(max_err, decode_out[i], ref[static_cast<size_t>(kDecodePos) * q_width + i]);
+    std::vector<float> append_out, decode_out;
+    run_step(prefix, append_len, /*append_only=*/true, append_out);
+    for (float x : append_out) ASSERT_EQ(x, 0.0f);
+    run_step(decode_pos, 1, /*append_only=*/false, decode_out);
+    float max_err = 0.0f;
+    for (size_t i = 0; i < decode_out.size(); ++i) {
+      max_err = MaxAbsErr(max_err, decode_out[i], ref[static_cast<size_t>(decode_pos) * q_width + i]);
+    }
+    EXPECT_LE(max_err, 0.02f) << "max_abs_err=" << max_err;
+
+    cudaFree(k_dev);
+    cudaFree(v_dev);
+    if (k_host_h != nullptr) cudaFreeHost(k_host_h);
+    if (v_host_h != nullptr) cudaFreeHost(v_host_h);
   }
-  EXPECT_LE(max_err, 0.02f) << "max_abs_err=" << max_err;
-
-  cudaFree(k_dev);
-  cudaFree(v_dev);
 }
 
 // An all-linear (-2) tree_parent_ids input is plain causal attention on the runtime-format path, as on the standard
@@ -585,6 +959,125 @@ TEST(PagedAttentionKvFormatCudaTest, AllLinearTreeParentIdsRunOnRuntimeFormatPat
       EXPECT_NE(st.ErrorMessage().find("tree_parent_ids"), std::string::npos) << st.ErrorMessage();
     }
     for (void* p : {k_dev, v_dev, q_d, k_d, v_d, cu_d, past_d, bt_d, tree_d, out_d}) cudaFree(p);
+  }
+}
+
+// Concurrent Run() calls on one session (each on its own stream) with different host-tier prefixes: the dense
+// staging buffer belongs to the call, so neither run can read the other's staged pages.
+TEST(PagedAttentionKvFormatCudaTest, TieredStagingIsPerRunUnderConcurrentRuns) {
+  if (DefaultCudaExecutionProvider() == nullptr) {
+    GTEST_SKIP() << "CUDA EP unavailable";
+  }
+  constexpr int64_t kNumHeads = 4, kKvHeads = 2, kHeadDim = 256, kBlockSize = 16, kDevBlocks = 2, kHostBlocks = 2;
+  constexpr int kSeqLen = 33;
+  constexpr int kThreads = 2;
+  constexpr int kIterations = 16;
+  const int64_t q_width = kNumHeads * kHeadDim;
+  const int64_t kv_width = kKvHeads * kHeadDim;
+  const size_t blk_elems = static_cast<size_t>(kBlockSize * kv_width);
+
+  const std::string model_bytes = PagedAttentionModelWithFormat("k=bf16|v=fp16", kNumHeads, kKvHeads, kHeadDim,
+                                                                kBlockSize, /*with_metadata=*/false,
+                                                                /*host_tier=*/true);
+  SessionOptions so;
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry("ep.cuda.kv_stream_dense_mode", "staged"));
+  InferenceSessionWrapper sess{so, GetEnvironment()};
+  ASSERT_STATUS_OK(sess.RegisterExecutionProvider(DefaultCudaExecutionProvider()));
+  ASSERT_STATUS_OK(sess.Load(model_bytes.data(), static_cast<int>(model_bytes.size())));
+  ASSERT_STATUS_OK(sess.Initialize());
+
+  struct Worker {
+    std::vector<float> ref;
+    std::unique_ptr<IOBinding> io;
+    std::vector<void*> device_buffers;
+    void* k_host_h = nullptr;
+    void* v_host_h = nullptr;
+    void* out_d = nullptr;
+    float max_err = 0.0f;
+    Status status;
+  };
+  Worker workers[kThreads];
+  for (int w = 0; w < kThreads; ++w) {
+    Worker& wk = workers[w];
+    std::mt19937 rng(100 + w);
+    std::normal_distribution<float> dist(0.0f, 0.5f);
+    std::vector<float> q_f32(kSeqLen * q_width), k_f32(kSeqLen * kv_width), v_f32(kSeqLen * kv_width);
+    for (auto* vec : {&q_f32, &k_f32, &v_f32}) {
+      for (auto& x : *vec) x = BFloat16(dist(rng)).ToFloat();
+    }
+    wk.ref = CpuCausalSdpaRef(q_f32, k_f32, v_f32, kSeqLen, static_cast<int>(kNumHeads), static_cast<int>(kKvHeads),
+                              static_cast<int>(kHeadDim));
+    void *k_host_d = nullptr, *v_host_d = nullptr;
+    ASSERT_EQ(cudaHostAlloc(&wk.k_host_h, kHostBlocks * blk_elems * 2, cudaHostAllocMapped | cudaHostAllocPortable),
+              cudaSuccess);
+    ASSERT_EQ(cudaHostAlloc(&wk.v_host_h, kHostBlocks * blk_elems * 2, cudaHostAllocMapped | cudaHostAllocPortable),
+              cudaSuccess);
+    ASSERT_EQ(cudaHostGetDevicePointer(&k_host_d, wk.k_host_h, 0), cudaSuccess);
+    ASSERT_EQ(cudaHostGetDevicePointer(&v_host_d, wk.v_host_h, 0), cudaSuccess);
+    for (size_t i = 0; i < 32 * static_cast<size_t>(kv_width); ++i) {
+      static_cast<BFloat16*>(wk.k_host_h)[i] = BFloat16(k_f32[i]);
+      static_cast<MLFloat16*>(wk.v_host_h)[i] = MLFloat16(v_f32[i]);
+    }
+    void* k_dev = UploadToDevice(std::vector<BFloat16>(kDevBlocks * blk_elems, BFloat16(0.0f)));
+    void* v_dev = UploadToDevice(std::vector<MLFloat16>(kDevBlocks * blk_elems, MLFloat16(0.0f)));
+    void* q_d = UploadToDevice(ToBf16(q_f32, 32 * q_width, q_width));
+    void* k_d = UploadToDevice(ToBf16(k_f32, 32 * kv_width, kv_width));
+    void* v_d = UploadToDevice(ToBf16(v_f32, 32 * kv_width, kv_width));
+    void* cu_d = UploadToDevice(std::vector<int32_t>{0, 1});
+    void* past_d = UploadToDevice(std::vector<int32_t>{32});
+    void* bt_d = UploadToDevice(std::vector<int32_t>{static_cast<int32_t>(kDevBlocks), static_cast<int32_t>(kDevBlocks + 1), 0, -1});
+    wk.out_d = UploadToDevice(std::vector<BFloat16>(q_width, BFloat16(0.0f)));
+    wk.device_buffers = {k_dev, v_dev, q_d, k_d, v_d, cu_d, past_d, bt_d, wk.out_d};
+
+    ASSERT_STATUS_OK(sess.NewIOBinding(&wk.io));
+    IOBinding& io = *wk.io;
+    ASSERT_STATUS_OK(io.BindInput("q", MakeGpuOrtValue({1, q_width}, DataTypeImpl::GetType<BFloat16>(), q_d)));
+    ASSERT_STATUS_OK(io.BindInput("k", MakeGpuOrtValue({1, kv_width}, DataTypeImpl::GetType<BFloat16>(), k_d)));
+    ASSERT_STATUS_OK(io.BindInput("v", MakeGpuOrtValue({1, kv_width}, DataTypeImpl::GetType<BFloat16>(), v_d)));
+    auto kc = MakeGpuOrtValue({kDevBlocks, kBlockSize, kKvHeads, kHeadDim}, DataTypeImpl::GetType<BFloat16>(), k_dev);
+    auto vc = MakeGpuOrtValue({kDevBlocks, kBlockSize, kKvHeads, kHeadDim}, DataTypeImpl::GetType<MLFloat16>(), v_dev);
+    ASSERT_STATUS_OK(io.BindInput("past_key_values.0.key", kc));
+    ASSERT_STATUS_OK(io.BindInput("past_key_values.0.value", vc));
+    ASSERT_STATUS_OK(io.BindOutput("present.0.key", kc));
+    ASSERT_STATUS_OK(io.BindOutput("present.0.value", vc));
+    ASSERT_STATUS_OK(io.BindInput("past_key_values.0.key_host",
+                                  MakeGpuOrtValue({kHostBlocks, kBlockSize, kKvHeads, kHeadDim},
+                                                  DataTypeImpl::GetType<BFloat16>(), k_host_d)));
+    ASSERT_STATUS_OK(io.BindInput("past_key_values.0.value_host",
+                                  MakeGpuOrtValue({kHostBlocks, kBlockSize, kKvHeads, kHeadDim},
+                                                  DataTypeImpl::GetType<MLFloat16>(), v_host_d)));
+    ASSERT_STATUS_OK(io.BindInput("cumulative_seqlens_q", MakeGpuOrtValue({2}, DataTypeImpl::GetType<int32_t>(), cu_d)));
+    ASSERT_STATUS_OK(io.BindInput("past_seqlens", MakeGpuOrtValue({1}, DataTypeImpl::GetType<int32_t>(), past_d)));
+    ASSERT_STATUS_OK(io.BindInput("block_table", MakeGpuOrtValue({1, 4}, DataTypeImpl::GetType<int32_t>(), bt_d)));
+    ASSERT_STATUS_OK(io.BindOutput("out", MakeGpuOrtValue({1, q_width}, DataTypeImpl::GetType<BFloat16>(), wk.out_d)));
+  }
+
+  std::vector<std::thread> threads;
+  for (int w = 0; w < kThreads; ++w) {
+    threads.emplace_back([&, w]() {
+      Worker& wk = workers[w];
+      for (int it = 0; it < kIterations && wk.status.IsOK(); ++it) {
+        wk.status = sess.Run(*wk.io);
+        if (!wk.status.IsOK()) break;
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+          wk.status = ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "cudaDeviceSynchronize failed");
+          break;
+        }
+        const auto out_bf = DownloadFromDevice<BFloat16>(wk.out_d, static_cast<size_t>(q_width));
+        for (size_t i = 0; i < out_bf.size(); ++i) {
+          wk.max_err = MaxAbsErr(wk.max_err, out_bf[i].ToFloat(), wk.ref[32 * static_cast<size_t>(q_width) + i]);
+        }
+      }
+    });
+  }
+  for (auto& t : threads) t.join();
+  for (int w = 0; w < kThreads; ++w) {
+    SCOPED_TRACE(w);
+    ASSERT_STATUS_OK(workers[w].status);
+    EXPECT_LE(workers[w].max_err, 0.02f) << "max_abs_err=" << workers[w].max_err;
+    for (void* p : workers[w].device_buffers) cudaFree(p);
+    cudaFreeHost(workers[w].k_host_h);
+    cudaFreeHost(workers[w].v_host_h);
   }
 }
 
