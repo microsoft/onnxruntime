@@ -53,7 +53,7 @@ class LinearAttentionProgram final : public Program<LinearAttentionProgram> {
  public:
   LinearAttentionProgram(LinearAttentionUpdateRule update_rule, bool has_initial_state,
                          bool initial_state_in_present_state,
-                         bool has_decay, bool has_beta, bool decay_broadcast_dk, int tile_v, int components,
+                         bool has_decay, bool has_beta, bool decay_broadcast_dk, bool beta_broadcast, int tile_v, int components,
                          int subgroup_min_size, bool use_prefill_shader)
       : Program{"LinearAttention"},
         update_rule_(update_rule),
@@ -62,6 +62,7 @@ class LinearAttentionProgram final : public Program<LinearAttentionProgram> {
         has_decay_(has_decay),
         has_beta_(has_beta),
         decay_broadcast_dk_(decay_broadcast_dk),
+        beta_broadcast_(beta_broadcast),
         tile_v_(tile_v),
         components_(components),
         subgroup_min_size_(subgroup_min_size),
@@ -89,6 +90,7 @@ class LinearAttentionProgram final : public Program<LinearAttentionProgram> {
   bool has_decay_;
   bool has_beta_;
   bool decay_broadcast_dk_;
+  bool beta_broadcast_;
   int tile_v_;
   int components_;
   int subgroup_min_size_;

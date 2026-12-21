@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 #use .getByOffset .setByOffset
+#param beta_broadcast
 #param has_initial_state
 #param initial_state_in_present_state
 #param subgroups
@@ -36,7 +37,12 @@ fn prefill_state_shared(local_idx: u32, workgroup_idx: u32) {
     let q = f32(query.getByOffset(q_idx));
     let factors = decay.getByOffset(bt * uniforms.num_heads + head_idx);
     let v_base = (bt * uniforms.num_heads + head_idx) * uniforms.head_dim_v + dv_idx;
-    let beta_val = f32(beta.getByOffset(bt * uniforms.num_heads + head_idx));
+#if beta_broadcast
+    let beta_base = bt;
+#else
+    let beta_base = bt * uniforms.num_heads + head_idx;
+#endif
+    let beta_val = f32(beta.getByOffset(beta_base));
     for (var j = 0u; j < TILE_V; j++) {
       state[j] *= factors.x;
 #if subgroups

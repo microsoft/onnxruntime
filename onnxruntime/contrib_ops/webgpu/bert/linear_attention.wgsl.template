@@ -21,6 +21,7 @@
 #param has_initial_state
 #param initial_state_in_present_state
 #param decay_broadcast_dk
+#param beta_broadcast
 #param tile_v
 #param subgroup_min_size // 0 = disable subgroup reduction
 #param use_prefill_shader
@@ -210,6 +211,11 @@ $MAIN {
     // Fused reduction: compute retrieved = S^T@k, pre_output = S^T@q_0,
     // and kq_dot = k^T@q_0.
     // Then: output_0 = scale * (pre_output + delta * kq_dot)
+#if beta_broadcast
+    let beta_base = bt_offset;
+#else
+    let beta_base = bt_offset * uniforms.num_heads + head_idx;
+#endif
 #if subgroup_min_size
     for (var j = 0u; j < TILE_V; j++) {
       let ret_j = subgroupAdd(state[j] * k_val);
@@ -227,7 +233,6 @@ $MAIN {
 
     // Threads 0..TILE_V-1 each handle one dv position independently.
     let v_base = bt_offset * packed_dv + head_idx * uniforms.head_dim_v + dv_start;
-    let beta_base = bt_offset * uniforms.num_heads + head_idx;
     if (dk_idx < TILE_V) {
       let j = dk_idx;
       var retrieved_sum = vtype(0.0);
@@ -269,7 +274,6 @@ $MAIN {
 
     // Thread 0: compute delta, broadcast it, and write output for out_head_0.
     let v_base = bt_offset * packed_dv + head_idx * uniforms.head_dim_v + dv_start;
-    let beta_base = bt_offset * uniforms.num_heads + head_idx;
     if (dk_idx == 0u) {
       let beta_val = f32(beta.getByOffset(beta_base));
       let kq_dot = red_kq[0];

@@ -9,6 +9,7 @@
 
 #include "gtest/gtest.h"
 #include "core/providers/webgpu/webgpu_context.h"
+#include "core/providers/webgpu/webgpu_provider_options.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
 #include "test/providers/provider_test_utils.h"
 #include "test/util/include/default_providers.h"
@@ -28,12 +29,12 @@ float AsFloat(T value) {
 
 template <typename T>
 void RunPrefill(int batch, int sequence, int q_heads, int v_heads, int k_heads,
-                int dk, int dv, bool with_initial_state) {
+                int dk, int dv, bool with_initial_state, bool beta_broadcast = false,
+                std::unique_ptr<IExecutionProvider> ep = DefaultWebGpuExecutionProvider()) {
   SCOPED_TRACE(::testing::Message() << "batch=" << batch << ", sequence=" << sequence
                                     << ", q_heads=" << q_heads << ", v_heads=" << v_heads
                                     << ", k_heads=" << k_heads << ", dk=" << dk << ", dv=" << dv
                                     << ", state=" << with_initial_state);
-  auto ep = DefaultWebGpuExecutionProvider();
   if (!ep) {
     GTEST_SKIP() << "WebGPU is unavailable";
   }
@@ -59,7 +60,8 @@ void RunPrefill(int batch, int sequence, int q_heads, int v_heads, int k_heads,
   auto v = values(batch * sequence * v_heads * dv, 0.5f, 0.0f, 0.191f);
   auto initial = values(batch * v_heads * dk * dv, 0.02f, 0.0f, 0.233f);
   auto decay = values(batch * sequence * v_heads, 0.1f, -0.12f, 0.311f);
-  auto beta = values(batch * sequence * v_heads, 0.4f, 0.5f, 0.373f);
+  const int beta_heads = beta_broadcast ? 1 : v_heads;
+  auto beta = values(batch * sequence * beta_heads, 0.4f, 0.5f, 0.373f);
   const float scale = 1.0f / std::sqrt(static_cast<float>(dk));
 
   // Scalar reference on the actual rounded inputs. Compute q^T*S after the
@@ -76,6 +78,7 @@ void RunPrefill(int batch, int sequence, int q_heads, int v_heads, int k_heads,
       for (int t = 0; t < sequence; ++t) {
         const int bt = b * sequence + t;
         const int gate = bt * v_heads + h;
+        const double beta_value = AsFloat(beta[beta_broadcast ? bt : gate]);
         const double factor = std::exp(static_cast<double>(AsFloat(decay[gate])));
         for (int col = 0; col < dv; ++col) {
           double retrieved = 0.0;
@@ -84,7 +87,7 @@ void RunPrefill(int batch, int sequence, int q_heads, int v_heads, int k_heads,
             s *= factor;
             retrieved += s * AsFloat(k[(bt * k_heads + kh) * dk + row]);
           }
-          const double delta = AsFloat(beta[gate]) * (AsFloat(v[gate * dv + col]) - retrieved);
+          const double delta = beta_value * (AsFloat(v[gate * dv + col]) - retrieved);
           double projected = 0.0;
           for (int row = 0; row < dk; ++row) {
             auto& s = state[((b * v_heads + h) * dk + row) * dv + col];
@@ -114,7 +117,7 @@ void RunPrefill(int batch, int sequence, int q_heads, int v_heads, int k_heads,
     test.AddOptionalInputEdge<T>();
   }
   test.AddInput<T>("decay", {batch, sequence, v_heads}, decay);
-  test.AddInput<T>("beta", {batch, sequence, v_heads}, beta);
+  test.AddInput<T>("beta", {batch, sequence, beta_heads}, beta);
   test.AddOutput<T>("output", {batch, sequence, v_heads * dv}, output, false, 0.0001f, 0.002f);
   test.AddOutput<T>("present_state", {batch, v_heads, dk, dv}, final_state, false, 0.0001f, 0.002f);
   SessionOptions options;
@@ -143,6 +146,30 @@ TEST(WebGpuLinearAttentionTest, PrefillFloat16Dimensions) {
 TEST(WebGpuLinearAttentionTest, PrefillFloat32InverseGQA) {
   RunPrefill<float>(1, 16, 2, 4, 1, 128, 128, true);
   RunPrefill<float>(1, 16, 1, 2, 1, 160, 132, true);
+}
+
+TEST(WebGpuLinearAttentionTest, BroadcastBetaAcrossPrefillThreshold) {
+  RunPrefill<float>(2, 15, 2, 4, 1, 128, 128, true, /*beta_broadcast=*/true);
+  RunPrefill<float>(2, 16, 2, 4, 1, 128, 128, true, /*beta_broadcast=*/true);
+  RunPrefill<float>(2, 16, 2, 4, 1, 128, 128, true, /*beta_broadcast=*/false);
+}
+
+TEST(WebGpuLinearAttentionTest, PrefillFallsBackWhenPreparedBufferNeedsSegmentation) {
+  const auto& context = webgpu::WebGpuContextFactory::DefaultContext();
+  const auto max_storage_bindings = context.DeviceLimits().maxStorageBuffersPerShaderStage;
+  webgpu::WebGpuContextFactory::ReleaseContext(0);
+  if (max_storage_bindings < 9) {
+    GTEST_SKIP() << "Requires nine storage bindings for the segmented generic kernel";
+  }
+
+  WebGpuExecutionProviderTestOptions test_options{};
+  test_options.max_storage_buffer_binding_size = 4096;
+  ConfigOptions config;
+  ASSERT_STATUS_OK(config.AddConfigEntry(webgpu::options::kMaxStorageBuffersPerShaderStage, "9"));
+  // V and output each use two bindings. The generic kernel uses nine in
+  // total, while splitting the 8 KiB prepared tensor would require ten.
+  RunPrefill<MLFloat16>(1, 64, 1, 16, 1, 32, 4, false, /*beta_broadcast=*/false,
+                        WebGpuExecutionProviderWithTestOptions(config, test_options));
 }
 
 TEST(WebGpuLinearAttentionTest, PrefillFloat16DimensionFallback) {

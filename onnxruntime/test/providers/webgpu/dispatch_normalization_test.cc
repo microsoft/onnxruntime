@@ -387,7 +387,8 @@ TEST_F(WebGpuDispatchExecutionTest, LinearAttentionUsesActualSubgroupLayout) {
     Tensor output(DataTypeImpl::GetType<float>(), {1, sequence, dv}, output_buffer.Get(), info);
     Tensor state(DataTypeImpl::GetType<float>(), {1, 1, dk, dv}, state_buffer.Get(), info);
     SubgroupLayoutTestProgram<contrib::webgpu::LinearAttentionProgram> program(
-        partial, contrib::webgpu::LinearAttentionUpdateRule::GatedDelta, true, false, true, true, true, 1, 4, subgroups ? 32 : 0, true);
+        partial, contrib::webgpu::LinearAttentionUpdateRule::GatedDelta, true, false, true, true, true,
+        /*beta_broadcast=*/false, 1, 4, subgroups ? 32 : 0, true);
     program.SetUseSubgroupId(ids).SetWorkgroupSize(dk).SetDispatchGroupSize(1).CacheHint("state", dk, partial, subgroups, ids);
     if (subgroups && context.DeviceHasFeature(wgpu::FeatureName::SubgroupSizeControl)) program.SetSubgroupSize(32);
     program.AddInputs({{&q, ProgramTensorMetadataDependency::TypeAndRank},
@@ -458,6 +459,7 @@ TEST_F(WebGpuDispatchExecutionTest, LinearAttentionPreservesPaddingAfterNormaliz
     Tensor state(DataTypeImpl::GetType<float>(), state_shape, state_buffer.Get(), memory_info);
     contrib::webgpu::LinearAttentionProgram program{
         contrib::webgpu::LinearAttentionUpdateRule::GatedDelta, true, false, true, true, true,
+        /*beta_broadcast=*/false,
         /*tile_v=*/1, /*components=*/4, use_subgroups ? (use_prefill_shader ? 32 : subgroup_min_size) : 0,
         use_prefill_shader};
     program.SetUseSubgroupId(variant == 2 && context.Instance().HasWGSLLanguageFeature(wgpu::WGSLLanguageFeatureName::SubgroupId));

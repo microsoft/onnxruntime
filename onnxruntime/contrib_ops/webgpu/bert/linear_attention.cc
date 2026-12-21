@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 #include <algorithm>
+#include <limits>
 
 #include "contrib_ops/webgpu/bert/linear_attention.h"
 
@@ -99,6 +100,7 @@ Status LinearAttentionProgram::GenerateShaderCode(ShaderHelper& shader) const {
   if (use_prefill_shader_) {
     const auto apply_prefill = [&](bool subgroups) {
       return WGSL_TEMPLATE_APPLY(shader, "bert/linear_attention_prefill.wgsl.template",
+                                 WGSL_TEMPLATE_PARAMETER(beta_broadcast, beta_broadcast_),
                                  WGSL_TEMPLATE_PARAMETER(has_initial_state, has_initial_state_),
                                  WGSL_TEMPLATE_PARAMETER(initial_state_in_present_state, initial_state_in_present_state_),
                                  WGSL_TEMPLATE_PARAMETER(subgroups, subgroups),
@@ -118,6 +120,7 @@ Status LinearAttentionProgram::GenerateShaderCode(ShaderHelper& shader) const {
   }
 
   return WGSL_TEMPLATE_APPLY(shader, "bert/linear_attention.wgsl.template",
+                             WGSL_TEMPLATE_PARAMETER(beta_broadcast, beta_broadcast_),
                              WGSL_TEMPLATE_PARAMETER(decay_broadcast_dk, decay_broadcast_dk_),
                              WGSL_TEMPLATE_PARAMETER(has_initial_state, has_initial_state_),
                              WGSL_TEMPLATE_PARAMETER(initial_state_in_present_state, initial_state_in_present_state_),
@@ -242,6 +245,14 @@ Status LinearAttention::ComputeInternal(ComputeContext& context) const {
                      update_rule_ == LinearAttentionUpdateRule::GatedDelta);
   ORT_RETURN_IF(needs_decay && decay == nullptr, "decay input required for gated/gated_delta update rules");
   ORT_RETURN_IF(needs_beta && beta == nullptr, "beta input required for delta/gated_delta update rules");
+  bool beta_broadcast = false;
+  if (needs_beta) {
+    const auto& beta_shape = beta->Shape();
+    ORT_RETURN_IF_NOT(beta_shape.NumDimensions() == 3 && beta_shape[0] == batch_size && beta_shape[1] == seq_length,
+                      "beta must have shape (B, T, H_kv) or (B, T, 1) with the same B and T as query");
+    ORT_RETURN_IF_NOT(beta_shape[2] == kv_num_heads_ || beta_shape[2] == 1, "beta last dim must be H_kv or 1");
+    beta_broadcast = beta_shape[2] != kv_num_heads_;
+  }
 
   // Compute scale: 0.0 means derive from d_k
   float scale = scale_;
@@ -291,19 +302,30 @@ Status LinearAttention::ComputeInternal(ComputeContext& context) const {
 
   const bool has_decay = decay != nullptr;
   const bool decay_broadcast_dk = has_decay && decay->Shape().GetDims().back() == kv_num_heads_;
-  // The small tile improved throughput with subgroup reduction on the measured
-  // discrete adapters with a 32-lane minimum and the adapter with an 8-32 lane range.
+  // The small tile improved throughput on RTX 5080, Radeon RX 9070 XT, and the
+  // Intel iGPU with 8-32 lane subgroups. Arc adapters with a 16-lane minimum
+  // (such as Arc 140V) retain the larger generic tile.
   const bool prefer_subgroup_prefill = (adapter.adapterType == wgpu::AdapterType::DiscreteGPU &&
                                         subgroup_min_size == 32) ||
                                        (subgroup_min_size == 8 && adapter.subgroupMaxSize == 32);
   const bool can_use_subgroup_prefill = prefer_subgroup_prefill && (fixed_subgroup_32 || request_subgroup_32);
-  // Preparation also speeds up the 128x128 shared-memory reduction on devices
-  // with the measured 64-128 lane range.
+  // The shared-memory path improved 128x128 prefill on Adreno X1-85 (64-128 lanes).
   const bool prefer_shared_prefill = subgroup_min_size == 64 && adapter.subgroupMaxSize == 128 &&
                                      head_dim_k == 128 && head_dim_v == 128;
+  // Derive B*T*H_kv from the validated V shape. Keep the temporary in one
+  // storage binding so preparation cannot add a binding to the recurrence.
+  const uint64_t prepare_items = static_cast<uint64_t>(v_shape.Size() / head_dim_v);
+  const auto& limits = context.DeviceLimits();
+  constexpr uint64_t kPreparedBytesPerItem = 2 * sizeof(float);
+  const uint64_t max_prepare_items = std::min<uint64_t>(
+      std::numeric_limits<uint32_t>::max(),
+      std::min(limits.maxBufferSize, limits.maxStorageBufferBindingSize) / kPreparedBytesPerItem);
+  // The 512-wide RTX 5080 probe regressed even with a larger prepared tile.
+  constexpr int64_t kMaxPreparedValueWidth = 256;
   const bool use_prefill_shader = (can_use_subgroup_prefill || prefer_shared_prefill) &&
                                   update_rule_ == LinearAttentionUpdateRule::GatedDelta &&
-                                  head_dim_k % 32 == 0 && head_dim_v % 4 == 0 && head_dim_v <= 256 &&
+                                  prepare_items > 0 && prepare_items <= max_prepare_items &&
+                                  head_dim_k % 32 == 0 && head_dim_v % 4 == 0 && head_dim_v <= kMaxPreparedValueWidth &&
                                   seq_length >= 16 && q_num_heads_ <= kv_num_heads_ && decay_broadcast_dk;
   const bool prefill_subgroups = use_prefill_shader && can_use_subgroup_prefill;
   const bool prefill_subgroup_id = prefill_subgroups &&
@@ -329,7 +351,7 @@ Status LinearAttention::ComputeInternal(ComputeContext& context) const {
 
   Tensor prepared;
   if (use_prefill_shader) {
-    const uint32_t prepare_workgroups = onnxruntime::narrow<uint32_t>(batch_size * seq_length * kv_num_heads_);
+    const auto prepare_workgroups = static_cast<uint32_t>(prepare_items);
     prepared = context.CreateGPUTensor(DataTypeImpl::GetType<float>(),
                                        TensorShape({batch_size, seq_length, kv_num_heads_ * 2}));
     constexpr int prepare_components = 4;
@@ -353,9 +375,10 @@ Status LinearAttention::ComputeInternal(ComputeContext& context) const {
     ORT_RETURN_IF_ERROR(context.RunProgram(prepare));
   }
 
+  const int program_subgroup_min_size = use_prefill_shader ? (prefill_subgroups ? 32 : 0) : subgroup_min_size;
   LinearAttentionProgram program{update_rule_, has_initial_state, initial_state_in_present_state,
-                                 has_decay, has_beta, decay_broadcast_dk, tile_v, components,
-                                 use_prefill_shader ? (prefill_subgroups ? 32 : 0) : subgroup_min_size, use_prefill_shader};
+                                 has_decay, has_beta, decay_broadcast_dk, beta_broadcast, tile_v, components,
+                                 program_subgroup_min_size, use_prefill_shader};
 
   if (prefill_subgroups && !fixed_subgroup_32) {
     program.SetSubgroupSize(32);
@@ -383,7 +406,7 @@ Status LinearAttention::ComputeInternal(ComputeContext& context) const {
       .SetWorkgroupSize(workgroup_size)
       .CacheHint(std::to_string(static_cast<int>(update_rule_)),
                  has_initial_state, initial_state_in_present_state, has_decay, has_beta,
-                 decay_broadcast_dk, tile_v, components, subgroup_min_size, use_prefill_shader, prefill_subgroups)
+                 decay_broadcast_dk, beta_broadcast, tile_v, components, program_subgroup_min_size, use_prefill_shader)
       .AddUniformVariables({{static_cast<uint32_t>(batch_size)},
                             {static_cast<uint32_t>(kv_num_heads_)},
                             {static_cast<uint32_t>(seq_length)},
