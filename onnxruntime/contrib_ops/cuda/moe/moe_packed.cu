@@ -5597,7 +5597,7 @@ int MoEPackedPrefillTile64MinRoutes() {
 }
 
 bool UseTrellisPrefillTiles(const MoEPackedParams& params, int total_routes) {
-  return gguf_quant::IsTrellisType(params.gate_type) && total_routes >= std::max(256, params.num_experts * 6);
+  return gguf_quant::IsTrellisMoEAnyType(params.gate_type) && total_routes >= std::max(256, params.num_experts * 6);
 }
 
 size_t GetTrellisPrefillPipeWorkspaceBytes(const MoEPackedParams& params, int total_routes) {
