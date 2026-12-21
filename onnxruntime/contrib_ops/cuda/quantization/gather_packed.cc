@@ -67,9 +67,12 @@ GatherPacked<T2, Tind>::GatherPacked(const OpKernelInfo& info) : CudaKernel(info
   if (is_trellis_) {
     ORT_ENFORCE((k_ % 16) == 0, "GatherPacked trellis requires K to be a multiple of 16");
     std::vector<int64_t> desc_attr;
-    if (info.GetAttrs<int64_t>("trellis_desc", desc_attr).IsOK()) {
-      raw_trellis_desc_ = std::move(desc_attr);
-    }
+    static_cast<void>(info.GetAttrs<int64_t>("trellis_desc", desc_attr));
+    trellis_quant::TrellisDesc desc;
+    ORT_ENFORCE(trellis_quant::ParseGatherTrellisDesc(desc_attr, k_, desc),
+                "GatherPacked: invalid trellis_desc for K=", k_,
+                "; rows_kind must be 0 and cols_kind 0 or 1 (block 128, 1 shard)");
+    trellis_had_in_ = desc.had_in;
   }
 #endif
 }
@@ -99,6 +102,16 @@ Status GatherPacked<T2, Tind>::ComputeInternal(OpKernelContext* context) const {
   if (!is_trellis_) {
     ORT_RETURN_IF_NOT(trellis_pre == nullptr && trellis_post == nullptr,
                       "GatherPacked trellis side inputs require a supported native EXL3 packed_type");
+  } else {
+    // Validate the format and scale shapes before the empty-request return, so a malformed model does not pass an
+    // empty request and then fail on the first nonempty one.
+    ORT_RETURN_IF_NOT((vocab_size % 16) == 0, "GatherPacked EXL3 requires vocab_size to be a multiple of 16");
+    ORT_RETURN_IF_NOT(trellis_pre == nullptr ||
+                          (trellis_pre->Shape().NumDimensions() == 1 && trellis_pre->Shape()[0] == k_),
+                      "GatherPacked trellis_pre must have shape [K]");
+    ORT_RETURN_IF_NOT(trellis_post == nullptr ||
+                          (trellis_post->Shape().NumDimensions() == 1 && trellis_post->Shape()[0] == vocab_size),
+                      "GatherPacked trellis_post must have shape [vocab_size]");
   }
 
   TensorShapeVector out_dims = indices_shape.AsShapeVector();
@@ -113,31 +126,17 @@ Status GatherPacked<T2, Tind>::ComputeInternal(OpKernelContext* context) const {
 
   if (is_trellis_) {
 #ifdef USE_TRELLIS
-    ORT_RETURN_IF_NOT((vocab_size % 16) == 0, "GatherPacked EXL3 requires vocab_size to be a multiple of 16");
-    trellis_quant::TrellisDesc desc;
-    ORT_RETURN_IF_NOT(trellis_quant::ParseTrellisDesc(raw_trellis_desc_, k_, vocab_size, desc),
-                      "GatherPacked: invalid trellis_desc for K=", k_, ", vocab_size=", vocab_size);
-    ORT_RETURN_IF_NOT(!desc.had_out, "GatherPacked EXL3 requires unrotated rows (rows_kind == 0)");
-
     GatherPackedTrellisParams params{};
     params.data = data->Data<uint8_t>();
     params.indices = indices->DataRaw();
     params.indices_are_int64 = is_int64;
-    if (trellis_pre != nullptr) {
-      ORT_RETURN_IF_NOT(trellis_pre->Shape().NumDimensions() == 1 && trellis_pre->Shape()[0] == k_,
-                        "GatherPacked trellis_pre must have shape [K]");
-      params.pre = trellis_pre->Data<float>();
-    }
-    if (trellis_post != nullptr) {
-      ORT_RETURN_IF_NOT(trellis_post->Shape().NumDimensions() == 1 && trellis_post->Shape()[0] == vocab_size,
-                        "GatherPacked trellis_post must have shape [vocab_size]");
-      params.post = trellis_post->Data<float>();
-    }
+    params.pre = trellis_pre != nullptr ? trellis_pre->Data<float>() : nullptr;
+    params.post = trellis_post != nullptr ? trellis_post->Data<float>() : nullptr;
     params.num_rows = num_rows;
     params.vocab_size = vocab_size;
     params.k = k_;
     params.rate_code = gguf_quant::TrellisBits(ggml_type_);
-    params.had_in = desc.had_in;
+    params.had_in = trellis_had_in_;
 
     return LaunchGatherPackedTrellisCuda(Stream(context), params, output->MutableDataRaw(), out_dtype);
 #else

@@ -19,40 +19,40 @@ Status ApplyTemplate<"tensor/oihw_to_ohwi.wgsl.template">(ShaderHelper& shader_h
 //  4 | #use .getByOffset .setByOffset
 //  5 |
 //  6 | fn load_src(co : u32, ci : u32, h_w : u32) -> src_element_t {
-ss << __str_601;
+ss << __str_644;
 //  7 |   if (co < uniforms.O && ci < uniforms.I && h_w < uniforms.H * uniforms.W) {
-ss << __str_602;
+ss << __str_645;
 //  8 |     let offset = co * uniforms.I * uniforms.H * uniforms.W +
-ss << __str_603;
+ss << __str_646;
 //  9 |                  ci * uniforms.H * uniforms.W +
-ss << __str_604;
+ss << __str_647;
 // 10 |                  h_w;
-ss << __str_605;
+ss << __str_648;
 // 11 |     return src.getByOffset(offset);
 ss << __str_444;
-ss << __var_src->GetByOffset(__str_600);
+ss << __var_src->GetByOffset(__str_643);
 ss << __str_29;
 // 12 |   }
 ss << __str_11;
 // 13 |   return src_element_t();
-ss << __str_606;
+ss << __str_649;
 // 14 | }
 ss << __str_438;
 // 15 |
 ss << __str_5;
 // 16 | fn write_output(co : u32, h_w : u32, ci : u32, value : output_element_t) {
-ss << __str_607;
+ss << __str_650;
 // 17 |   if (co < uniforms.O && ci < uniforms.I && h_w < uniforms.H * uniforms.W) {
-ss << __str_602;
+ss << __str_645;
 // 18 |     let offset = co * uniforms.H * uniforms.W * uniforms.I +
-ss << __str_608;
+ss << __str_651;
 // 19 |                  h_w * uniforms.I +
-ss << __str_609;
+ss << __str_652;
 // 20 |                  ci;
-ss << __str_610;
+ss << __str_653;
 // 21 |     output.setByOffset(offset, value);
 ss << __str_28;
-ss << __var_output->SetByOffset(__str_600, __str_415);
+ss << __var_output->SetByOffset(__str_643, __str_415);
 ss << __str_29;
 // 22 |   }
 ss << __str_11;
@@ -61,20 +61,20 @@ ss << __str_438;
 // 24 |
 ss << __str_5;
 // 25 | var<workgroup> data_cache : array<array<src_element_t, 64>, 4>;
-ss << __str_611;
+ss << __str_654;
 // 26 |
 ss << __str_5;
 // 27 | $MAIN {
 MainFunctionStart();
 ss << __str_5;
 // 28 |   let group_co : u32 = workgroup_idx / uniforms.Ci_tiles;
-ss << __str_612;
+ss << __str_655;
 // 29 |   let group_ci : u32 = (workgroup_idx % uniforms.Ci_tiles) * 64;
-ss << __str_613;
+ss << __str_656;
 // 30 |
 ss << __str_5;
 // 31 |   if (group_co >= uniforms.O || group_ci >= uniforms.I) {
-ss << __str_614;
+ss << __str_657;
 // 32 |     return;
 ss << __str_10;
 // 33 |   }
@@ -82,23 +82,23 @@ ss << __str_11;
 // 34 |
 ss << __str_5;
 // 35 |   for (var h_w_idx = 0u; h_w_idx < uniforms.H_W_tiles; h_w_idx++) {
-ss << __str_615;
+ss << __str_658;
 // 36 |     // load
 ss << __str_5;
 // 37 |     for (var ci_idx = 0u; ci_idx < 64u; ci_idx += 16u) {
-ss << __str_616;
+ss << __str_659;
 // 38 |       let load_ci_idx = ci_idx + local_idx / 4;
-ss << __str_617;
+ss << __str_660;
 // 39 |       let load_h_w_idx = local_idx % 4;
-ss << __str_618;
+ss << __str_661;
 // 40 |
 ss << __str_5;
 // 41 |       data_cache[load_h_w_idx][load_ci_idx] = load_src(group_co,
-ss << __str_619;
+ss << __str_662;
 // 42 |                                                        group_ci + load_ci_idx,
-ss << __str_620;
+ss << __str_663;
 // 43 |                                                        h_w_idx * 4 + load_h_w_idx);
-ss << __str_621;
+ss << __str_664;
 // 44 |     }
 ss << __str_20;
 // 45 |     workgroupBarrier();
@@ -107,11 +107,11 @@ ss << __str_26;
 ss << __str_5;
 // 47 |     // store
 // 48 |     for (var local_h_w_idx = 0u; local_h_w_idx < 4u; local_h_w_idx++) {
-ss << __str_622;
+ss << __str_665;
 // 49 |       let output_data = data_cache[local_h_w_idx][local_idx];
-ss << __str_623;
+ss << __str_666;
 // 50 |       write_output(group_co, h_w_idx * 4 + local_h_w_idx, group_ci + local_idx, output_data);
-ss << __str_624;
+ss << __str_667;
 // 51 |     }
 ss << __str_20;
 // 52 |     workgroupBarrier();

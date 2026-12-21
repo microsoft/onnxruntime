@@ -315,6 +315,163 @@ class TestMatMulNBitsShortGemm(unittest.TestCase):
         self._run_int8_subprocess(disabled=True)
 
 
+W8A8_OPTION = "ep.cuda.matmul_nbits_w8a8_prefill"
+W8A8_ENV = "ORT_MATMUL_NBITS_W8A8_PREFILL"
+W8A8_RECEIPT = "kernel=w8a8_int8_tc"
+W8A8_MIN_M = 64
+
+# (label, accuracy_level, session option or None, ORT_MATMUL_NBITS_W8A8_PREFILL or None, M, expects W8A8).
+# The W8A8 path rounds activations to INT8, so it runs only at accuracy_level 4 or when opted in at accuracy_level 0;
+# the session option takes precedence over the environment variable, and M below the threshold falls back.
+W8A8_CASES = (
+    ("default", 0, None, None, 128, False),
+    ("option_off", 0, "0", None, 128, False),
+    ("option_on", 0, "1", None, 128, True),
+    ("option_on_below_min_m", 0, "1", None, W8A8_MIN_M - 1, False),
+    ("accuracy_level4", 4, None, None, 128, True),
+    ("accuracy_level4_option_off", 4, "0", None, 128, True),
+    ("accuracy_level1_option_on", 1, "1", None, 128, False),
+    ("env_on", 0, None, "1", 128, True),
+    ("option_off_overrides_env_on", 0, "0", "1", 128, False),
+    ("option_on_overrides_env_off", 0, "1", "0", 128, True),
+)
+# Without ORT_FPA_INTB_W8A8_MIN_M, SM 12.0 and SM 8.9 take W8A8 from 512 rows.
+W8A8_DEFAULT_MIN_M = 512
+W8A8_DEFAULT_MIN_M_CASES = (
+    ("default_min_m_below", 4, None, None, W8A8_DEFAULT_MIN_M - 1, False),
+    ("default_min_m", 4, None, None, W8A8_DEFAULT_MIN_M, True),
+)
+
+
+def _has_w8a8_device(default_min_m=False):
+    if not torch.cuda.is_available():
+        return False
+    capability = torch.cuda.get_device_capability()
+    # Other SM 12.x devices run W8A8 only with an explicit ORT_FPA_INTB_W8A8_MIN_M.
+    if default_min_m:
+        return capability in ((12, 0), (8, 9))
+    return capability[0] == 12 or capability == (8, 9)
+
+
+def _create_w8a8_session(target, n, k, weights, scale_bits, accuracy_level, option):
+    node = helper.make_node(
+        "MatMulNBits",
+        ["A_bf16", "B", "scales"],
+        ["Y_bf16"],
+        domain="com.microsoft",
+        N=n,
+        K=k,
+        bits=8,
+        block_size=BLOCK_SIZE,
+        accuracy_level=accuracy_level,
+    )
+    graph = helper.make_graph(
+        [
+            helper.make_node("Cast", ["A"], ["A_bf16"], to=TensorProto.BFLOAT16),
+            node,
+            helper.make_node("Cast", ["Y_bf16"], ["Y"], to=TensorProto.FLOAT),
+        ],
+        "w8a8_prefill",
+        [helper.make_tensor_value_info("A", TensorProto.FLOAT, ["M", k])],
+        [helper.make_tensor_value_info("Y", TensorProto.FLOAT, ["M", n])],
+        [
+            helper.make_tensor("B", TensorProto.UINT8, list(weights.shape), weights.tobytes(), raw=True),
+            helper.make_tensor("scales", TensorProto.BFLOAT16, list(scale_bits.shape), scale_bits.tobytes(), raw=True),
+        ],
+    )
+    model = helper.make_model(
+        graph, opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid("com.microsoft", 1)]
+    )
+    model.ir_version = 10
+    so = ort.SessionOptions()
+    so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    so.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+    so.add_session_config_entry("ep.cuda.fpa_intb_gemm", "1")
+    if option is not None:
+        so.add_session_config_entry(W8A8_OPTION, option)
+    if isinstance(target, str):
+        return ort.InferenceSession(model.SerializeToString(), so, providers=[target])
+    so.add_provider_for_devices([target], {})
+    return ort.InferenceSession(model.SerializeToString(), so)
+
+
+def _w8a8_worker(cases, default_min_m=False):
+    target = _cuda_target()
+    if target is None or not _has_w8a8_device(default_min_m):
+        print("SKIP", flush=True)
+        return
+    rng = np.random.default_rng(20260707)
+    n, k = 256, 512
+    weights = rng.integers(0, 256, (n, k // BLOCK_SIZE, BLOCK_SIZE), dtype=np.uint8)
+    magnitudes = rng.uniform(0.002, 0.02, (n, k // BLOCK_SIZE)) * rng.choice((-1.0, 1.0), (n, k // BLOCK_SIZE))
+    scales, scale_bits = _bf16_values(magnitudes)
+    dequantized = (weights.astype(np.float64).reshape(n, k) - 128.0) * np.repeat(scales, BLOCK_SIZE, axis=1)
+    for label, accuracy_level, option, env_value, m, expects_w8a8 in cases:
+        # The kernel reads the environment variable when the session creates it.
+        if env_value is None:
+            os.environ.pop(W8A8_ENV, None)
+        else:
+            os.environ[W8A8_ENV] = env_value
+        session = _create_w8a8_session(target, n, k, weights, scale_bits, accuracy_level, option)
+        a, _ = _bf16_values(rng.standard_normal((m, k)))
+        print(f"CASE {label}", flush=True)
+        actual = session.run(None, {"A": a})[0]
+        expected = a.astype(np.float64) @ dequantized.T
+        # Per-row INT8 activations add about 1% of the output range; the BF16 paths round the output only.
+        tolerance = (3e-2 if expects_w8a8 else 1e-2) * np.abs(expected).max()
+        np.testing.assert_allclose(actual, expected, rtol=0, atol=tolerance, err_msg=label)
+        del session
+    os.environ.pop(W8A8_ENV, None)
+    print("DONE", flush=True)
+
+    try:
+        _create_w8a8_session(target, n, k, weights, scale_bits, 0, "on")
+    except Exception as e:
+        print(f"REJECTED {e}", flush=True)
+
+
+class TestMatMulNBitsW8A8Prefill(unittest.TestCase):
+    def _run_w8a8_subprocess(self, worker_arg, min_m, cases):
+        # Run in a subprocess so the dispatch receipts (ORT_FPA_INTB_DEBUG) written to stdout can be inspected.
+        env = os.environ.copy()
+        env["ORT_FPA_INTB_DEBUG"] = "1"
+        if min_m is None:
+            env.pop("ORT_FPA_INTB_W8A8_MIN_M", None)
+        else:
+            env["ORT_FPA_INTB_W8A8_MIN_M"] = str(min_m)
+        env.pop(W8A8_ENV, None)
+        package_root = str(Path(ort.__file__).resolve().parent.parent)
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, [package_root, env.get("PYTHONPATH")]))
+        result = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), worker_arg],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout[-4000:] + result.stderr[-6000:])
+        if "SKIP" in result.stdout.splitlines():
+            self.skipTest("requires a CUDA device that runs W8A8 prefill for this configuration")
+        self.assertIn("DONE", result.stdout)
+        self.assertIn("Invalid MatMulNBits W8A8 prefill option 'on'", result.stdout)
+
+        receipts = {}
+        case = None
+        for line in result.stdout.splitlines():
+            if line.startswith("CASE "):
+                case = line[len("CASE ") :]
+                receipts[case] = False
+            elif case is not None and W8A8_RECEIPT in line:
+                receipts[case] = True
+        self.assertEqual(receipts, {label: expects for label, *_, expects in cases})
+
+    def test_w8a8_prefill_option(self):
+        self._run_w8a8_subprocess("--w8a8-worker", W8A8_MIN_M, W8A8_CASES)
+
+    def test_w8a8_prefill_default_min_m(self):
+        self._run_w8a8_subprocess("--w8a8-worker-default-min-m", None, W8A8_DEFAULT_MIN_M_CASES)
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["--worker"]:
         _worker()
@@ -322,5 +479,9 @@ if __name__ == "__main__":
         _int8_worker(disabled=False)
     elif sys.argv[1:] == ["--int8-worker-disabled"]:
         _int8_worker(disabled=True)
+    elif sys.argv[1:] == ["--w8a8-worker"]:
+        _w8a8_worker(W8A8_CASES)
+    elif sys.argv[1:] == ["--w8a8-worker-default-min-m"]:
+        _w8a8_worker(W8A8_DEFAULT_MIN_M_CASES, default_min_m=True)
     else:
         unittest.main()

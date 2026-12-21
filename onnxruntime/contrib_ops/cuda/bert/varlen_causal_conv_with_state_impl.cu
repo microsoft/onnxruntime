@@ -65,22 +65,21 @@ __global__ void VarlenDynamicCausalConvKernel(
 
   const int32_t start = cu_seqlens[batch];
   const int32_t end = cu_seqlens[batch + 1];
+  // Empty rows are valid: they keep their state. total_tokens == batch_size (AllOnes) does not guarantee one token
+  // per row, so every row runs its own token count serially below.
   if (cu_seqlens[0] != 0 || cu_seqlens[batch_size] != total_tokens ||
-      start < 0 || start >= end || end > total_tokens) return;
-  if constexpr (AllOnes) {
-    if (start != batch || end != batch + 1) return;
-  }
+      start < 0 || start > end || end > total_tokens) return;
 
   const int64_t state_index = static_cast<int64_t>(batch) * channels + channel;
   T previous = initial_state[state_index];
   const float base_previous = to_float(weight[static_cast<int64_t>(channel) * 2]);
   const float base_current = to_float(weight[static_cast<int64_t>(channel) * 2 + 1]);
   const int group = channel / group_size;
-  const int local_length = AllOnes ? 1 : end - start;
+  const int local_length = end - start;
   const int captured = state_update == nullptr
                            ? 0
                            : max(0, min(min(capture_count[batch], state_update_capacity), local_length));
-  const int evaluated_length = PrefixOnly ? 1 : local_length;
+  const int evaluated_length = PrefixOnly ? min(1, local_length) : local_length;
   for (int position = 0; position < evaluated_length; ++position) {
     const int token = start + position;
     const int64_t input_index = static_cast<int64_t>(token) * channels + channel;
@@ -94,7 +93,8 @@ __global__ void VarlenDynamicCausalConvKernel(
     }
     previous = current;
   }
-  final_state[state_index] = PrefixOnly ? input[static_cast<int64_t>(end - 1) * channels + channel] : previous;
+  final_state[state_index] =
+      (PrefixOnly && local_length > 0) ? input[static_cast<int64_t>(end - 1) * channels + channel] : previous;
 }
 
 template <typename T>
@@ -143,9 +143,82 @@ __global__ void VarlenDynamicCausalConvBodyKernel(
   }
 }
 
-// The all-one path still reads and validates the exact row [b, b + 1]. This is
-// important when N == B but malformed offsets do not actually describe B
-// one-token sequences.
+// One (request, channel) of a row with any token count, serially in one thread. Every read of initial_state happens
+// before the final_state writes of the same (request, channel), so the two may alias.
+template <typename T>
+__device__ void VarlenCausalConvSerialRow(
+    const T* __restrict__ input, const T* __restrict__ weight, const T* __restrict__ bias, const T* initial_state,
+    T* __restrict__ output, T* final_state, T* state_update, const int32_t* __restrict__ capture_count, int b, int c,
+    int32_t start, int local_length, int channels, int kernel_size, int dilation, bool apply_silu,
+    int state_update_capacity, const int32_t* __restrict__ tree_parent_ids) {
+  const int pad = (kernel_size - 1) * dilation;
+  const int64_t state_offset = (static_cast<int64_t>(b) * channels + c) * pad;
+  const int64_t weight_offset = static_cast<int64_t>(c) * kernel_size;
+  const tree_verify_device::TreeRowKind row_kind =
+      tree_verify_device::TreeRowKindSerial(tree_parent_ids, start, local_length);
+  if (row_kind == tree_verify_device::TreeRowKind::kInvalid) {
+    for (int t = 0; t < local_length; ++t) {
+      output[(static_cast<int64_t>(start) + t) * channels + c] =
+          from_float<T>(tree_verify_device::InvalidTreeRowOutput());
+    }
+    if (final_state != initial_state) {
+      for (int k = 0; k < pad; ++k) final_state[state_offset + k] = initial_state[state_offset + k];
+    }
+    return;
+  }
+  // Local position p < 0 is state sample p + pad; p >= 0 is token p of the row.
+  auto sample = [&](int p) -> T {
+    return p < 0 ? initial_state[state_offset + p + pad] : input[(static_cast<int64_t>(start) + p) * channels + c];
+  };
+  // Tree rows (dilation 1, kernel_size <= 8) read their taps along the parent chain.
+  auto tree_taps = [&](int t, int count, T* taps) {
+    int cur = t;
+    int state_slot = pad - 1;
+    for (int k = count - 1; k >= 0; --k) {
+      if (cur >= 0) {
+        taps[k] = sample(cur);
+        const int next_parent = tree_parent_ids[start + cur];
+        cur = (next_parent >= 0 && next_parent < cur) ? next_parent : -1;
+      } else {
+        taps[k] = state_slot >= 0 ? sample(state_slot - pad) : from_float<T>(0.0f);
+        --state_slot;
+      }
+    }
+  };
+  const bool is_tree = row_kind == tree_verify_device::TreeRowKind::kTree && dilation == 1 && kernel_size <= 8;
+  const int captured =
+      state_update == nullptr ? 0 : max(0, min(min(capture_count[b], state_update_capacity), local_length));
+  const float bias_value = bias != nullptr ? to_float(bias[c]) : 0.0f;
+  for (int t = 0; t < local_length; ++t) {
+    float sum = bias_value;
+    if (is_tree) {
+      T taps[8];
+      tree_taps(t, kernel_size, taps);
+      for (int k = 0; k < kernel_size; ++k) sum += to_float(weight[weight_offset + k]) * to_float(taps[k]);
+    } else {
+      for (int k = 0; k < kernel_size; ++k) {
+        sum += to_float(weight[weight_offset + k]) * to_float(sample(t - pad + k * dilation));
+      }
+    }
+    if (apply_silu) sum = VarlenSilu(sum);
+    output[(static_cast<int64_t>(start) + t) * channels + c] = from_float<T>(sum);
+    if (t < captured) {
+      state_update[(static_cast<int64_t>(b) * state_update_capacity + t) * channels + c] = sample(t);
+    }
+  }
+  if (pad == 0) return;
+  if (is_tree) {
+    T final_taps[8];
+    tree_taps(local_length - 1, pad, final_taps);
+    for (int k = 0; k < pad; ++k) final_state[state_offset + k] = final_taps[k];
+  } else {
+    // Ascending order: final_state[k] reads state sample k + local_length >= k, which is not yet overwritten.
+    for (int k = 0; k < pad; ++k) final_state[state_offset + k] = sample(local_length - pad + k);
+  }
+}
+
+// The all-one path (total_tokens == batch_size) takes the one-token fast path only for an exact row [b, b + 1]; any
+// other valid row, including an empty one, runs serially, and malformed offsets do no work.
 template <typename T>
 __global__ void VarlenCausalConvDecodeKernel(
     const T* __restrict__ input,
@@ -177,7 +250,15 @@ __global__ void VarlenCausalConvDecodeKernel(
   const int32_t last = cu_seqlens[batch_size];
   const int32_t start = cu_seqlens[b];
   const int32_t end = cu_seqlens[b + 1];
-  if (first != 0 || last != total_tokens || start != b || end != b + 1) {
+  if (first != 0 || last != total_tokens || start < 0 || start > end || end > total_tokens) {
+    return;
+  }
+  if (start != b || end != b + 1) {
+    // total_tokens == batch_size does not guarantee one token per row: a batch can pair an empty row with a longer
+    // one. Such rows run their own token count here instead of being skipped.
+    VarlenCausalConvSerialRow(input, weight, bias, initial_state, output, final_state, state_update, capture_count,
+                              b, c, start, end - start, channels, kernel_size, dilation, apply_silu,
+                              state_update_capacity, tree_parent_ids);
     return;
   }
 
@@ -319,13 +400,14 @@ __global__ void VarlenCausalConvKernel(
   const int pad = (kernel_size - 1) * dilation;
 
   // These values are block-uniform. A malformed interval returns the complete
-  // block before any input, state, or output access.
+  // block before any input, state, or output access. An empty row is valid: it still shifts in its pending
+  // updates and writes final_state, as on CPU.
   const int32_t first = cu_seqlens[0];
   const int32_t last = cu_seqlens[batch_size];
   const int32_t start = cu_seqlens[b];
   const int32_t end = cu_seqlens[b + 1];
   if (first != 0 || last != total_tokens ||
-      start < 0 || start >= end || end > total_tokens) {
+      start < 0 || start > end || end > total_tokens) {
     return;
   }
   const int local_length = end - start;
@@ -420,7 +502,7 @@ __global__ void VarlenCausalConvKernel(
     if (pad == 0) {
       return;
     }
-    const bool deferred_row = pending.count != nullptr && state_update != nullptr &&
+    const bool deferred_row = pending.count != nullptr && state_update != nullptr && local_length > 0 &&
                               min(capture_count[b], state_update_capacity) == local_length;
     if (deferred_row) {
       for (int k = 0; k < pad; ++k) {
@@ -472,7 +554,7 @@ __global__ void VarlenCausalConvKernel(
   // which is required by the documented same-allocation contract.
   // A deferred row (every token captured) keeps the window it started from; the caller applies its
   // captured inputs as pending updates on the next step.
-  const bool deferred_row = pending.count != nullptr && state_update != nullptr &&
+  const bool deferred_row = pending.count != nullptr && state_update != nullptr && local_length > 0 &&
                             min(capture_count[b], state_update_capacity) == local_length;
   for (int k = 0; k < pad; ++k) {
     final_state[state_offset + k] =
@@ -523,8 +605,9 @@ __global__ void VarlenCausalConvPrefixAndStateKernel(
   const int32_t last = cu_seqlens[batch_size];
   const int32_t start = cu_seqlens[b];
   const int32_t end = cu_seqlens[b + 1];
+  // An empty row is valid: it still shifts in its pending updates and writes final_state.
   if (first != 0 || last != total_tokens ||
-      start < 0 || start >= end || end > total_tokens) {
+      start < 0 || start > end || end > total_tokens) {
     return;
   }
   const int local_length = end - start;
@@ -583,7 +666,7 @@ __global__ void VarlenCausalConvPrefixAndStateKernel(
 
   // A deferred row (every token captured) keeps the window it started from; the caller applies its
   // captured inputs as pending updates on the next step.
-  const bool deferred_row = pending.count != nullptr && state_update != nullptr &&
+  const bool deferred_row = pending.count != nullptr && state_update != nullptr && local_length > 0 &&
                             min(capture_count[b], state_update_capacity) == local_length;
   for (int k = 0; k < pad; ++k) {
     final_state[state_offset + k] =

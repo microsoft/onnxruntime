@@ -129,10 +129,9 @@ fn hard_sigmoid_v(v: vec4<x_element_t>) -> vec4<x_element_t> {
 
 constexpr const char HardSwishImpl[] = R"(
 fn hard_swish_v(v: vec4<x_element_t>) -> vec4<x_element_t> {
-  let alpha = x_element_t(1.0 / 6.0);
-  let beta_v = vec4<x_element_t>(x_element_t(0.5));
-  return v * max(vec4<x_element_t>(0.0),
-                 min(vec4<x_element_t>(1.0), alpha * v + beta_v));
+  let vf = vec4<f32>(v);
+  let clipped = clamp(vf + vec4<f32>(3.0), vec4<f32>(0.0), vec4<f32>(6.0));
+  return vec4<x_element_t>(select(vf * (clipped * (1.0 / 6.0)), vf, vf >= vec4<f32>(3.0)));
 }
 )";
 

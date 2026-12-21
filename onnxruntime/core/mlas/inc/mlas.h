@@ -917,9 +917,7 @@ enum MLAS_CONV_ALGORITHM {
     MlasConvAlgorithmExpandThenGemm,
     MlasConvAlgorithmExpandThenGemmSegmented,
     MlasConvAlgorithmDepthwiseMultiplierGreaterThan1,
-#if defined(MLAS_TARGET_WASM_SCALAR) || defined(MLAS_TARGET_ARM64) || defined(MLAS_TARGET_RISCV64)
     MlasConvAlgorithmDepthwise,
-#endif
 };
 
 struct MLAS_CONV_PARAMETERS {
@@ -1481,6 +1479,22 @@ MlasQuantizeLinear(
     size_t N,
     float Scale,
     OutputType ZeroPoint
+    );
+
+//
+// QuantizeLinear followed by DequantizeLinear with the same per-tensor parameters, for 16-bit QuantType.
+// Bitwise equal to MlasQuantizeLinear over the same range followed by (Quantized - ZeroPoint) * Scale.
+//
+
+template<typename QuantType>
+void
+MLASCALL
+MlasQuantizeDequantizeLinear(
+    const float* Input,
+    float* Output,
+    size_t N,
+    float Scale,
+    QuantType ZeroPoint
     );
 
 void

@@ -17,6 +17,7 @@
 #include "contrib_ops/cuda/quantization/matmul_packed_ptq1.h"
 #include "core/common/safeint.h"
 #include "core/framework/allocator.h"
+#include "core/platform/env_var_utils.h"
 #include "core/providers/cuda/cuda_common.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
 
@@ -125,7 +126,7 @@ MatMulPacked<T>::MatMulPacked(const OpKernelInfo& info) : CudaKernel(info) {
 #endif
   if constexpr (std::is_same_v<T, BFloat16>) {
     ORT_ENFORCE(GetDeviceProp().major >= 8, "MatMulPacked BF16 requires compute capability 8.0 or higher");
-    ORT_THROW_IF_ERROR(GetMatMulPackedBf16KernelSupport(GetDeviceId(), bf16_tc_supported_));
+    ORT_THROW_IF_ERROR(GetMatMulPackedBf16KernelSupport(GetDeviceId(), bf16_tc_supported_, &sm90_wgmma_supported_));
   } else if (GetDeviceProp().major >= 8) {
     // FP16 never takes the BF16-only paths; the flag also gates the SM80+ PTQ1_0 / Q4_0 fast paths.
     ORT_THROW_IF_ERROR(GetMatMulPackedBf16KernelSupport(GetDeviceId(), bf16_tc_supported_));
@@ -135,6 +136,17 @@ MatMulPacked<T>::MatMulPacked(const OpKernelInfo& info) : CudaKernel(info) {
   ORT_ENFORCE(policy == "0" || policy == "1",
               kOrtSessionOptionsCudaMatMulPackedAllowUnroundedGemv, " must be 0 or 1");
   allow_unrounded_gemv_ = policy == "1";
+  const auto q8_w8a8_cfg =
+      info.GetConfigOptions().GetConfigEntry(kOrtSessionOptionsCudaMatMulPackedQ8W8A8Prefill);
+  const std::string q8_w8a8_opt =
+      q8_w8a8_cfg.has_value()
+          ? *q8_w8a8_cfg
+          : ParseEnvironmentVariableWithDefault<std::string>("ORT_MATMUL_PACKED_Q8_W8A8_PREFILL", "");
+  ORT_ENFORCE(q8_w8a8_opt.empty() || q8_w8a8_opt == "0" || q8_w8a8_opt == "1",
+              kOrtSessionOptionsCudaMatMulPackedQ8W8A8Prefill, " must be 0 or 1");
+#ifndef BUILD_CUDA_EP_AS_PLUGIN
+  q8_w8a8_prefill_ = q8_w8a8_opt == "1" && !info.GetExecutionProvider()->IsGraphCaptureEnabled();
+#endif
   const Tensor* constant_b = nullptr;
   b_is_constant_ = info.TryGetConstantInput(1, &constant_b);
   softcap_ = info.GetAttrOrDefault<float>("softcap", 0.0f);
@@ -321,9 +333,20 @@ Status MatMulPacked<T>::ComputeInternal(OpKernelContext* context) const {
   params.ggml_type = static_cast<int>(ggml_type_);
   params.activation_type = activation_type_;
   params.l2_cache_bytes = GetDeviceProp().l2CacheSize;
+  params.sm_arch = GetDeviceProp().major * 10 + GetDeviceProp().minor;
+  params.deterministic = context->GetUseDeterministicCompute();
+#ifndef BUILD_CUDA_EP_AS_PLUGIN
+  params.q8_w8a8_prefill = q8_w8a8_prefill_;
+  if (params.q8_w8a8_prefill && !params.deterministic) {
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    CUDA_RETURN_IF_ERROR(cudaStreamIsCapturing(Stream(context), &cap_status));
+    params.is_capturing = cap_status != cudaStreamCaptureStatusNone;
+  }
+#endif  // The CUDA plugin's kernel context cannot report deterministic mode yet.
   params.softcap = softcap_;
   params.output_float = output_float;
   params.bf16_tc_supported = bf16_tc_supported_;
+  params.sm90_wgmma_supported = sm90_wgmma_supported_;
   params.fp32_prefill = !is_bf16 && ggml_type_ != gguf_quant::kGgmlTypeF16;
   params.is_bf16 = is_bf16;
 
@@ -495,6 +518,29 @@ Status MatMulPackedGroup<T>::ComputeInternal(OpKernelContext* context) const {
     out_ptrs[static_cast<size_t>(o)] = y->MutableDataRaw();
   }
 
+  // Validate every member's weight and scale shapes before the empty-batch return; only the copies and launches below
+  // need work to do.
+  for (int i = 0; i < count_; ++i) {
+    const MemberMeta& meta = members_[static_cast<size_t>(i)];
+    const Tensor* b = context->Input<Tensor>(meta.input_b);
+    ORT_RETURN_IF_NOT(b != nullptr, "MatMulPackedGroup missing B tensor at member ", i);
+    const auto& b_shape = b->Shape();
+    ORT_RETURN_IF_NOT(b_shape.NumDimensions() == 2 && b_shape[0] == meta.n && b_shape[1] == meta.expected_rb,
+                      "MatMulPackedGroup invalid B shape at member ", i);
+    ORT_RETURN_IF_NOT(PackedTensorBytesFit(meta.n, meta.expected_rb, 1),
+                      "MatMulPackedGroup B byte size exceeds supported range");
+    if (meta.input_pre >= 0) {
+      const Tensor* pre = context->Input<Tensor>(meta.input_pre);
+      ORT_RETURN_IF_NOT(pre != nullptr && pre->Shape().NumDimensions() == 1 && pre->Shape()[0] == k_,
+                        "MatMulPackedGroup pre must have shape [K] at member ", i);
+    }
+    if (meta.input_post >= 0) {
+      const Tensor* post = context->Input<Tensor>(meta.input_post);
+      ORT_RETURN_IF_NOT(post != nullptr && post->Shape().NumDimensions() == 1 && post->Shape()[0] == meta.n,
+                        "MatMulPackedGroup post must have shape [N] at member ", i);
+    }
+  }
+
   if (m == 0) return Status::OK();
 
   const void* a_data = a->DataRaw();
@@ -528,12 +574,6 @@ Status MatMulPackedGroup<T>::ComputeInternal(OpKernelContext* context) const {
   for (int i = 0; i < count_; ++i) {
     const MemberMeta& meta = members_[static_cast<size_t>(i)];
     const Tensor* b = context->Input<Tensor>(meta.input_b);
-    ORT_RETURN_IF_NOT(b != nullptr, "MatMulPackedGroup missing B tensor at member ", i);
-    const auto& b_shape = b->Shape();
-    ORT_RETURN_IF_NOT(b_shape.NumDimensions() == 2 && b_shape[0] == meta.n && b_shape[1] == meta.expected_rb,
-                      "MatMulPackedGroup invalid B shape at member ", i);
-    ORT_RETURN_IF_NOT(PackedTensorBytesFit(meta.n, meta.expected_rb, 1),
-                      "MatMulPackedGroup B byte size exceeds supported range");
 
     if (meta.b_is_constant && b->Location().device.Type() == OrtDevice::GPU) {
       decode_l2_prefetch::NoteWeights(GetSessionKey(), &meta, b->Data<uint8_t>(), b->SizeInBytes());
@@ -550,14 +590,10 @@ Status MatMulPackedGroup<T>::ComputeInternal(OpKernelContext* context) const {
 
     if (meta.input_pre >= 0) {
       const Tensor* pre = context->Input<Tensor>(meta.input_pre);
-      ORT_RETURN_IF_NOT(pre != nullptr && pre->Shape().NumDimensions() == 1 && pre->Shape()[0] == k_,
-                        "MatMulPackedGroup pre must have shape [K] at member ", i);
       gm.pre = pre->Data<float>();
     }
     if (meta.input_post >= 0) {
       const Tensor* post = context->Input<Tensor>(meta.input_post);
-      ORT_RETURN_IF_NOT(post != nullptr && post->Shape().NumDimensions() == 1 && post->Shape()[0] == meta.n,
-                        "MatMulPackedGroup post must have shape [N] at member ", i);
       gm.post = post->Data<float>();
     }
 

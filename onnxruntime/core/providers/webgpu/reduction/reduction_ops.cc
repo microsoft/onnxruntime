@@ -301,8 +301,9 @@ Status ReduceSharedProgram::GenerateShaderCode(ShaderHelper& shader) const {
   const bool is_log_sum_exp = reduce_op_type_ == ReduceOpType::LogSumExp;
   // f16 is accumulated in f32 so sums, sums of squares and products don't overflow f16's range.
   const bool accumulate_in_f32 = is_log_sum_exp || Outputs()[0].var_type == ProgramVariableDataType::Float16;
+  const char* acc_type = accumulate_in_f32 ? "f32" : "output_value_t";
   shader.AdditionalImplementation()
-      << "alias acc_t = " << (accumulate_in_f32 ? "f32" : "output_value_t") << ";\n"
+      << "alias acc_t = " << acc_type << ";\n"
       << "var<workgroup> aBestValues : array<acc_t, " << workgroup_size_ << ">;\n\n"
       << "fn DIV_CEIL(a : u32, b : u32) -> u32 {\n"
       << "  return ((a - 1u) / b + 1u);\n"
@@ -328,9 +329,28 @@ Status ReduceSharedProgram::GenerateShaderCode(ShaderHelper& shader) const {
                               << "}\n";
   };
 
-  shader.MainFunctionBody() << "let outputIndex = global_idx / " << workgroup_size_ << ";\n"
-                            << "let offset = outputIndex * uniforms.reduceSize;\n"
-                            << "let length = uniforms.reduceSize;\n";
+  shader.MainFunctionBody() << "if (workgroup_idx >= uniforms.totalWorkgroups) {\n"
+                            << "  return;\n"
+                            << "}\n";
+
+  if (stage_ == ReduceSharedStage::Partial) {
+    shader.MainFunctionBody() << "let outputIndex = workgroup_idx;\n"
+                              << "let unitIdx = workgroup_idx / uniforms.partsPerUnit;\n"
+                              << "let partIdx = workgroup_idx % uniforms.partsPerUnit;\n"
+                              << "let baseChunk = uniforms.reduceSize / uniforms.partsPerUnit;\n"
+                              << "let remainder = uniforms.reduceSize % uniforms.partsPerUnit;\n"
+                              << "let start = partIdx * baseChunk + min(partIdx, remainder);\n"
+                              << "let length = baseChunk + select(0u, 1u, partIdx < remainder);\n"
+                              << "let offset = unitIdx * uniforms.reduceSize + start;\n";
+  } else if (stage_ == ReduceSharedStage::Final) {
+    shader.MainFunctionBody() << "let outputIndex = workgroup_idx;\n"
+                              << "let length = uniforms.partsPerUnit;\n"
+                              << "let offset = outputIndex * uniforms.partsPerUnit;\n";
+  } else {
+    shader.MainFunctionBody() << "let outputIndex = workgroup_idx;\n"
+                              << "let offset = outputIndex * uniforms.reduceSize;\n"
+                              << "let length = uniforms.reduceSize;\n";
+  }
 
   if (is_log_sum_exp) {
     // max + log(sum(exp(x - max))) so exp() cannot overflow. Matches the CPU kernel: an infinite max
@@ -360,14 +380,24 @@ Status ReduceSharedProgram::GenerateShaderCode(ShaderHelper& shader) const {
     return Status::OK();
   }
 
-  shader.MainFunctionBody() << "var bestValue = acc_t(" << reduce_op_init_values_map[reduce_op_type_] << ");\n"
+  const std::string init_expr = (reduce_op_type_ == ReduceOpType::Max || reduce_op_type_ == ReduceOpType::Min)
+                                    ? input.GetByOffset("offset")
+                                    : reduce_op_init_values_map[reduce_op_type_];
+  const std::string& loop_combine = (stage_ == ReduceSharedStage::Final)
+                                        ? reduce_op_shared_code_map[reduce_op_type_]
+                                        : reduce_op_code_map[reduce_op_type_];
+  const std::string output_expr = (stage_ == ReduceSharedStage::Partial)
+                                      ? std::string("bestValue")
+                                      : reduce_op_output_values_map[reduce_op_type_];
+
+  shader.MainFunctionBody() << "var bestValue = acc_t(" << init_expr << ");\n"
                             << "for (var k = local_idx; k < length; k += " << workgroup_size_ << ") {\n"
                             << "  let candidate = acc_t(" << input.GetByOffset("offset + k") << ");\n"
-                            << "  bestValue = " << reduce_op_code_map[reduce_op_type_] << ";\n"
+                            << "  bestValue = " << loop_combine << ";\n"
                             << "}\n";
   reduce_across_workgroup(reduce_op_shared_code_map[reduce_op_type_]);
   shader.MainFunctionBody() << "if (local_idx == 0) {\n"
-                            << "  let outputValue = output_value_t(" << reduce_op_output_values_map[reduce_op_type_] << ");\n"
+                            << "  let outputValue = output_value_t(" << output_expr << ");\n"
                             << "  " << output.SetByOffset("outputIndex", "outputValue") << ";\n"
                             << "}\n";
   return Status::OK();
@@ -531,18 +561,75 @@ Status ReduceKernel<allow_multi_axes>::ComputeInternal(ComputeContext& context) 
       ORT_RETURN_IF_ERROR(context.RunProgram(transpose_program));
       input_tensor = &input_transpose;
     }
+    // Split large reductions across multiple workgroups when output_size alone cannot saturate
+    // the GPU. Restrict to associative or non-negative reductions (Max, Min, L1, L2, SumSquare)
+    // where contiguous partitioning cannot introduce signed cancellation or spurious intermediate
+    // overflow compared to the strided single-stage reduction.
+    constexpr size_t kTargetWorkgroups = 256;
+    constexpr size_t kMinElemsPerPart = 1024;
+    constexpr size_t kMaxPartsPerUnit = 256;
+    const bool supports_two_stage =
+        reduce_op_type == ReduceOpType::Max ||
+        reduce_op_type == ReduceOpType::Min ||
+        reduce_op_type == ReduceOpType::L1 ||
+        reduce_op_type == ReduceOpType::L2 ||
+        reduce_op_type == ReduceOpType::SumSquare;
+    size_t parts_per_unit = 1;
+    if (supports_two_stage &&
+        output_size > 0 && output_size < kTargetWorkgroups &&
+        reduce_size >= 2 * kMinElemsPerPart) {
+      const size_t desired_parts = (kTargetWorkgroups + output_size - 1) / output_size;
+      const size_t max_parts_by_work = reduce_size / kMinElemsPerPart;
+      parts_per_unit = std::min({desired_parts, max_parts_by_work, kMaxPartsPerUnit});
+    }
+
+    if (parts_per_unit > 1) {
+      constexpr uint32_t kStage1WorkgroupSize = 256;
+      const uint32_t stage2_workgroup_size = parts_per_unit <= 64 ? static_cast<uint32_t>(WORKGROUP_SIZE) : 256u;
+      // Keep intermediate partials in f32 when reducing f16 inputs so partial sums cannot overflow f16.
+      const MLDataType partial_dtype =
+          input_tensor->IsDataType<MLFloat16>() ? DataTypeImpl::GetType<float>() : input_tensor->DataType();
+      TensorShape partial_shape({static_cast<int64_t>(output_size), static_cast<int64_t>(parts_per_unit)});
+      Tensor partial_tensor = context.CreateGPUTensor(partial_dtype, partial_shape);
+
+      const uint32_t stage1_workgroups = static_cast<uint32_t>(output_size * parts_per_unit);
+      ReduceSharedProgram stage1(name_ + "Partial", reduce_op_type, kStage1WorkgroupSize,
+                                 ReduceSharedStage::Partial);
+      stage1.CacheHint(kStage1WorkgroupSize, static_cast<int>(ReduceSharedStage::Partial))
+          .AddInput({input_tensor, ProgramTensorMetadataDependency::TypeAndRank})
+          .AddOutput({&partial_tensor, ProgramTensorMetadataDependency::TypeAndRank})
+          .SetDispatchGroupSize(stage1_workgroups)
+          .SetWorkgroupSize(kStage1WorkgroupSize)
+          .AddUniformVariables({{static_cast<uint32_t>(reduce_size)},
+                                {static_cast<uint32_t>(parts_per_unit)},
+                                {stage1_workgroups}});
+      ORT_RETURN_IF_ERROR(context.RunProgram(stage1));
+
+      const uint32_t stage2_workgroups = static_cast<uint32_t>(output_size);
+      ReduceSharedProgram stage2(name_ + "Final", reduce_op_type, stage2_workgroup_size,
+                                 ReduceSharedStage::Final);
+      stage2.CacheHint(stage2_workgroup_size, static_cast<int>(ReduceSharedStage::Final))
+          .AddInput({&partial_tensor, ProgramTensorMetadataDependency::TypeAndRank})
+          .AddOutput({context.Output(0, output_shape), ProgramTensorMetadataDependency::TypeAndRank})
+          .SetDispatchGroupSize(stage2_workgroups)
+          .SetWorkgroupSize(stage2_workgroup_size)
+          .AddUniformVariables({{static_cast<uint32_t>(reduce_size)},
+                                {static_cast<uint32_t>(parts_per_unit)},
+                                {stage2_workgroups}});
+      return context.RunProgram(stage2);
+    }
+
     auto workgroup_size = output_size == 1 ? static_cast<uint32_t>(256) : static_cast<uint32_t>(WORKGROUP_SIZE);
-    ReduceSharedProgram program(name_, reduce_op_type, workgroup_size);
-    program.CacheHint(keepdims_,
-                      noop_with_empty_axes_,
-                      select_last_index_,
-                      workgroup_size,
-                      absl::StrJoin(input_axes, ","))
+    const uint32_t total_workgroups = static_cast<uint32_t>(output_size);
+    ReduceSharedProgram program(name_, reduce_op_type, workgroup_size, ReduceSharedStage::Single);
+    program.CacheHint(workgroup_size, static_cast<int>(ReduceSharedStage::Single))
         .AddInput({input_tensor, ProgramTensorMetadataDependency::TypeAndRank})
         .AddOutput({context.Output(0, output_shape), ProgramTensorMetadataDependency::TypeAndRank})
-        .SetDispatchGroupSize(static_cast<uint32_t>(output_size))
+        .SetDispatchGroupSize(total_workgroups)
         .SetWorkgroupSize(workgroup_size)
-        .AddUniformVariable({static_cast<uint32_t>(reduce_size)});
+        .AddUniformVariables({{static_cast<uint32_t>(reduce_size)},
+                              {1u},
+                              {total_workgroups}});
     return context.RunProgram(program);
   }
 }

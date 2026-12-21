@@ -269,6 +269,14 @@ Status VarlenCausalConvWithState<T>::ComputeInternal(OpKernelContext* context) c
   Tensor* output_tensor = context->Output(0, input_shape);
   Tensor* final_state_tensor = context->Output(1, final_state_shape);
   Tensor* state_update_tensor = context->Output(2, state_update_shape);
+  if (pending_state_update_tensor != nullptr && state_update_tensor != nullptr) {
+    // state_update is cleared before the pending values are read, so the two must not share memory.
+    const auto* pending_begin = static_cast<const char*>(pending_state_update_tensor->DataRaw());
+    const auto* update_begin = static_cast<const char*>(state_update_tensor->DataRaw());
+    ORT_RETURN_IF(pending_begin < update_begin + state_update_tensor->SizeInBytes() &&
+                      update_begin < pending_begin + pending_state_update_tensor->SizeInBytes(),
+                  "VarlenCausalConvWithState: pending_state_update must not share memory with state_update");
+  }
   if (!use_extended && state_update_capacity_ > 0 && state_update_tensor != nullptr) {
     const size_t count = SafeInt<size_t>(batch_size) * state_update_capacity_ * out_state_channels;
     // Cleared with a kernel: inside a CUDA graph a memset node adds several microseconds of

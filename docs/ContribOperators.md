@@ -125,6 +125,7 @@ Do not modify directly.*
   * <a href="#com.microsoft.QOrderedLongformerAttention">com.microsoft.QOrderedLongformerAttention</a>
   * <a href="#com.microsoft.QOrderedMatMul">com.microsoft.QOrderedMatMul</a>
   * <a href="#com.microsoft.QuantizeBFP">com.microsoft.QuantizeBFP</a>
+  * <a href="#com.microsoft.QuantizeDequantizeLinear">com.microsoft.QuantizeDequantizeLinear</a>
   * <a href="#com.microsoft.QuantizeLinear">com.microsoft.QuantizeLinear</a>
   * <a href="#com.microsoft.QuantizeWithOrder">com.microsoft.QuantizeWithOrder</a>
   * <a href="#com.microsoft.QuickGelu">com.microsoft.QuickGelu</a>
@@ -2688,10 +2689,12 @@ This version of the operator has been available since version 1 of the 'com.micr
   `state_update`) and `pending_count` (`[batch_size]` int32) must be given together and require
   `initial_state`, `final_state` and a positive C. Request b first folds its first
   `min(pending_count[b], C)` pending transitions into `initial_state` with the replay rule above, then
-  runs its tokens from that state. When capture is active and covers every token of request b
-  (`min(capture_count[b], C) == sequence_length > 0`), `final_state` holds the state after the pending
+  runs its tokens from that state. When `state_update` is produced and capture is active and covers every token of
+  request b (`min(capture_count[b], C) == sequence_length > 0`), `final_state` holds the state after the pending
   transitions but before the request's tokens; the caller commits a prefix of the tokens by passing
-  the captured `state_update` as the next call's `pending_state_update`. Other requests write the state
+  the captured `state_update` as the next call's `pending_state_update`, which must not share memory with `state_update`. Without the `state_update` output no request is
+  deferred. For a CUDA graph replay with an active row count (`ep.cuda.decode_active_rows_ptr`), sequence_length is
+  the number of active tokens. Other requests write the state
   after their last token as usual. This lets a speculative-decoding verifier keep any accepted prefix
   without a separate state replay pass.
   
@@ -2736,7 +2739,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>beta_activation</tt> : string</dt>
 <dd>'none' (default) treats `beta` as the effective update rate. 'sigmoid' applies a sigmoid.</dd>
 <dt><tt>chunk_size</tt> : int</dt>
-<dd>Tuning hint for the chunk-parallel prefill algorithm. On CUDA, 32 pins the narrow chunk and any other value lets the implementation select the widest chunk the device can hold. On WebGPU, 16 opts into the chunkwise prefill route on supported Apple silicon; default 64 retains recurrent execution. Default 64.</dd>
+<dd>Tuning hint for the chunk-parallel prefill algorithm. On CUDA, 32 pins the narrow chunk and any other value lets the implementation select the widest chunk the device can hold. On WebGPU, 1 keeps recurrent execution and any larger value uses the chunkwise prefill route on supported Apple silicon when its workspace fits in 64 MiB. Default 64.</dd>
 <dt><tt>gate_activation</tt> : string</dt>
 <dd>'none' (default) treats `decay` as the effective log-space decay. 'softplus' computes -exp(a_log) * Softplus(decay + dt_bias) in float32 ('qwen' is accepted as a legacy alias). 'sigmoid' (or 'kda') computes gate_lower_bound * Sigmoid(exp(a_log) * (decay + dt_bias)) in float32.</dd>
 <dt><tt>gate_lower_bound</tt> : float</dt>
@@ -3325,7 +3328,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>packed_type</tt> : int (required)</dt>
 <dd>Stable packed-format ID from the packed-weight format contract. Only listed IDs are supported.</dd>
 <dt><tt>trellis_desc</tt> : list of ints</dt>
-<dd>Optional trellis transform descriptor [rows_kind, rows_block, rows_shards, cols_kind, cols_block, cols_shards, 0] used for native EXL3 (111..118, 122, 123); each side is 0 (identity) or 1 with block=128, shards=1.</dd>
+<dd>Optional trellis transform descriptor [rows_kind, rows_block, rows_shards, cols_kind, cols_block, cols_shards, 0] used for native EXL3 (111..118, 122, 123). GatherPacked does not rotate gathered rows, so rows_kind must be 0; cols_kind is 0 (identity) or 1 with cols_block=128 and cols_shards=1.</dd>
 </dl>
 
 #### Inputs (2 - 4)
@@ -8357,6 +8360,46 @@ This version of the operator has been available since version 1 of the 'com.micr
 </dl>
 
 
+### <a name="com.microsoft.QuantizeDequantizeLinear"></a><a name="com.microsoft.quantizedequantizelinear">**com.microsoft.QuantizeDequantizeLinear**</a>
+
+  Computes DequantizeLinear(QuantizeLinear(x, y_scale, y_zero_point), y_scale, y_zero_point) with per-tensor
+  quantization parameters: y = (saturate(round(x / y_scale) + y_zero_point) - y_zero_point) * y_scale, where round is
+  round half to even and saturate clamps to the range of the zero point type. The quantized tensor is not materialized.
+  The CPU EP graph optimizer creates this operator from a QuantizeLinear whose output reaches only DequantizeLinear
+  nodes with the same scale and zero point, directly or through data-movement ops such as Transpose or Reshape.
+
+#### Version
+
+This version of the operator has been available since version 1 of the 'com.microsoft' operator set.
+
+#### Inputs
+
+<dl>
+<dt><tt>x</tt> : T1</dt>
+<dd>N-D full precision input tensor.</dd>
+<dt><tt>y_scale</tt> : T1</dt>
+<dd>Scalar quantization scale.</dd>
+<dt><tt>y_zero_point</tt> : T2</dt>
+<dd>Scalar quantization zero point. Its type is the quantized type.</dd>
+</dl>
+
+#### Outputs
+
+<dl>
+<dt><tt>y</tt> : T1</dt>
+<dd>N-D full precision output tensor with the same shape as 'x'.</dd>
+</dl>
+
+#### Type Constraints
+
+<dl>
+<dt><tt>T1</tt> : tensor(float)</dt>
+<dd>Constrain 'x', 'y_scale' and 'y' to float tensors.</dd>
+<dt><tt>T2</tt> : tensor(int16), tensor(uint16)</dt>
+<dd>Constrain 'y_zero_point' to 16-bit integer tensors.</dd>
+</dl>
+
+
 ### <a name="com.microsoft.QuantizeLinear"></a><a name="com.microsoft.quantizelinear">**com.microsoft.QuantizeLinear**</a>
 
   The linear quantization operator. It consumes a full precision data, a scale, a zero point to compute the low precision / quantized tensor.
@@ -10115,7 +10158,7 @@ This version of the operator has been available since version 1 of the 'com.micr
   
   For memory-safety containment, each GPU work item validates cumulative_sequence_length[0] == 0,
   cumulative_sequence_length[batch_size] == total_tokens, and its local range
-  0 <= start < end <= total_tokens before accessing input, state, or output.
+  0 <= start <= end <= total_tokens before accessing input, state, or output (an empty request is valid).
   Malformed offsets cause affected work to return without those accesses; outputs are unspecified.
   This device-side containment is not a synchronous validation or rejection mechanism.
   
@@ -10152,7 +10195,7 @@ This version of the operator has been available since version 1 of the 'com.micr
   initial_state window. When state_update is produced and clamp(capture_count[b], 0,
   state_update_capacity) equals the request's sequence length, final_state for that request holds
   this post-pending window, before the request's own tokens; the caller is expected to supply the
-  captured values as the next call's pending updates. Otherwise final_state is the state after the
+  captured values as the next call's pending updates. pending_state_update must not share memory with state_update. Empty requests still shift in their pending values. Otherwise final_state is the state after the
   request's final token. Pending updates require the basic (non-dynamic, unpacked) mode; the WebGPU
   implementation rejects them.
 

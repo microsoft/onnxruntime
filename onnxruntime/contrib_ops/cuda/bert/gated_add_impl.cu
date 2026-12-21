@@ -4,12 +4,12 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
-#include <cub/block/block_reduce.cuh>
 
 #include <cmath>
 #include <limits>
 
 #include "contrib_ops/cuda/bert/gated_add_impl.h"
+#include "core/providers/cuda/cu_inc/cub.cuh"
 #include "core/providers/cuda/cuda_common.h"
 #include "core/providers/cuda/cuda_per_device_flag.h"
 #include "core/providers/cuda/shared_inc/fast_divmod.h"

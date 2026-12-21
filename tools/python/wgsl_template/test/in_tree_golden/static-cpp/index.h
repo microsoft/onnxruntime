@@ -162,6 +162,29 @@ template <>
 Status ApplyTemplate<"nn/subgroup_matrix_conv_8x16x16.wgsl.template">(ShaderHelper& shader_helper, TemplateParameter<"nn/subgroup_matrix_conv_8x16x16.wgsl.template">::type params);
 
 //
+// Template: nn/subgroup_matrix_conv_staged_8x16x16.wgsl.template
+//
+
+template <>
+struct TemplateParameter<"nn/subgroup_matrix_conv_staged_8x16x16.wgsl.template"> {
+  using type = struct {
+    int param_b_is_hwio;
+    int param_sg_grid_m;
+    int param_sg_grid_n;
+    int param_sg_mat_count_m;
+    int param_sg_mat_count_n;
+    int param_sg_mat_k;
+    int param_sg_mat_m;
+    int param_sg_mat_n;
+    int param_tile_k;
+    const ShaderVariableHelper* var_input_src;
+  };
+};
+
+template <>
+Status ApplyTemplate<"nn/subgroup_matrix_conv_staged_8x16x16.wgsl.template">(ShaderHelper& shader_helper, TemplateParameter<"nn/subgroup_matrix_conv_staged_8x16x16.wgsl.template">::type params);
+
+//
 // Template: tensor/oihw_to_ohwi.wgsl.template
 //
 

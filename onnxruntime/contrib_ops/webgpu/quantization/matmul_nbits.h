@@ -101,6 +101,41 @@ class MatMulNBitsProgram final : public Program<MatMulNBitsProgram> {
   bool qlora_down_subgroups_;
 };
 
+// Two to eight rows of A as in speculative verification. Every workgroup computes all M rows for
+// lane_cols * cols_per_lane columns so each weight block is read and dequantized once for all rows.
+class MatMulNBitsSmallMProgram final : public Program<MatMulNBitsSmallMProgram> {
+ public:
+  MatMulNBitsSmallMProgram(uint32_t tile_m, uint32_t lane_cols, uint32_t cols_per_lane, bool fast_dequant,
+                           bool has_zero_points, bool has_bias, bool has_weight_idx, bool acc_f32)
+      : Program{"MatMulNBitsSmallM"},
+        tile_m_{tile_m},
+        lane_cols_{lane_cols},
+        cols_per_lane_{cols_per_lane},
+        fast_dequant_{fast_dequant},
+        has_zero_points_{has_zero_points},
+        has_bias_{has_bias},
+        has_weight_idx_{has_weight_idx},
+        acc_f32_{acc_f32} {}
+
+  Status GenerateShaderCode(ShaderHelper& sh) const override;
+  WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES(
+      {"M", ProgramUniformVariableDataType::Uint32}, {"N", ProgramUniformVariableDataType::Uint32},
+      {"K_of_a", ProgramUniformVariableDataType::Uint32}, {"K_of_b", ProgramUniformVariableDataType::Uint32},
+      {"zero_blocks_per_col", ProgramUniformVariableDataType::Uint32},
+      {"num_N_tile", ProgramUniformVariableDataType::Uint32}, {"batch_count", ProgramUniformVariableDataType::Uint32},
+      {"weight_idx", ProgramUniformVariableDataType::Uint32});
+
+ private:
+  uint32_t tile_m_;
+  uint32_t lane_cols_;
+  uint32_t cols_per_lane_;
+  bool fast_dequant_;
+  bool has_zero_points_;
+  bool has_bias_;
+  bool has_weight_idx_;
+  bool acc_f32_;
+};
+
 class MatMulNBits final : public WebGpuKernel {
  public:
   MatMulNBits(const OpKernelInfo& info) : WebGpuKernel(info) {

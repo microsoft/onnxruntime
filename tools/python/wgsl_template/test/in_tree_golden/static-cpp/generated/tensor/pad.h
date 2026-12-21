@@ -40,22 +40,22 @@ ss << __str_29;
 // 16 |
 ss << __str_5;
 // 17 |   let constant_value =
-ss << __str_630;
+ss << __str_673;
 // 18 | #if is_float16
 if (__param_is_float16) {
 // 19 |       bitcast<vec2<f16>>(uniforms.constant_value)[0];
-ss << __str_631;
+ss << __str_674;
 // 20 | #else
 } else {
 // 21 |       bitcast<output_value_t>(uniforms.constant_value);
-ss << __str_632;
+ss << __str_675;
 // 22 | #endif
 }
 // 23 |
 // 24 | #if dim_value_zero
 if (__param_dim_value_zero) {
 // 25 |   output[global_idx] = constant_value;
-ss << __str_633;
+ss << __str_676;
 // 26 | #else
 } else {
 // 27 |   let output_indices = output.offsetToIndices(global_idx);
@@ -63,83 +63,83 @@ ss << __str_358;
 ss << __var_output->OffsetToIndices(__str_338);
 ss << __str_29;
 // 28 |   var input_index = u32(0);
-ss << __str_634;
+ss << __str_677;
 // 29 |   var use_pad_value = false;
-ss << __str_635;
+ss << __str_678;
 // 30 |   var in_coord = i32(0);
-ss << __str_636;
+ss << __str_679;
 // 31 |
 ss << __str_5;
 // 32 |   for (var dim = 0; dim < output.rank && !use_pad_value; dim++) {
-ss << __str_637;
+ss << __str_680;
 ss << __var_output->Rank();
-ss << __str_638;
+ss << __str_681;
 // 33 |     let output_index = i32(getElementAt(output_indices, dim, output.rank));
-ss << __str_639;
-ss << GetElementAt(__str_339, __str_625, __var_output->Rank());
+ss << __str_682;
+ss << GetElementAt(__str_339, __str_668, __var_output->Rank());
 ss << __str_17;
 // 34 |     let lower_pads = getElementAt(uniforms.lower_pads, dim, output.rank);
-ss << __str_640;
-ss << GetElementAt(__str_626, __str_625, __var_output->Rank());
+ss << __str_683;
+ss << GetElementAt(__str_669, __str_668, __var_output->Rank());
 ss << __str_29;
 // 35 |     let data_shape = i32(getElementAt(uniforms.data_shape, dim, output.rank));
-ss << __str_641;
-ss << GetElementAt(__str_627, __str_625, __var_output->Rank());
+ss << __str_684;
+ss << GetElementAt(__str_670, __str_668, __var_output->Rank());
 ss << __str_17;
 // 36 | #if pad_mode == PAD_MODE_CONSTANT
 if (__param_pad_mode == 0) {
 // 37 |     if (output_index < lower_pads || output_index >= data_shape + lower_pads) {
-ss << __str_642;
+ss << __str_685;
 // 38 |         use_pad_value = true;
-ss << __str_643;
+ss << __str_686;
 // 39 | #elif pad_mode == PAD_MODE_EDGE
 } else if (__param_pad_mode == 2) {
 // 40 |     if (output_index < lower_pads) {
-ss << __str_644;
+ss << __str_687;
 // 41 |       in_coord = 0;
-ss << __str_645;
+ss << __str_688;
 // 42 |     } else if (output_index >= data_shape + lower_pads) {
-ss << __str_646;
+ss << __str_689;
 // 43 |       in_coord = data_shape - 1;
-ss << __str_647;
+ss << __str_690;
 // 44 | #elif pad_mode == PAD_MODE_REFLECT
 } else if (__param_pad_mode == 1) {
 // 45 |     if (output_index < lower_pads || output_index >= data_shape + lower_pads) {
-ss << __str_642;
+ss << __str_685;
 // 46 |       in_coord = output_index - lower_pads;
-ss << __str_648;
+ss << __str_691;
 // 47 |       if (in_coord < 0) {
-ss << __str_649;
+ss << __str_692;
 // 48 |         in_coord = -in_coord;
-ss << __str_650;
+ss << __str_693;
 // 49 |       }
 ss << __str_385;
 // 50 |       let _2n_1 = 2 * (data_shape - 1);
-ss << __str_651;
+ss << __str_694;
 // 51 |       in_coord = in_coord % _2n_1;
-ss << __str_652;
+ss << __str_695;
 // 52 |       if (in_coord >= data_shape) {
-ss << __str_653;
+ss << __str_696;
 // 53 |         in_coord = _2n_1 - in_coord;
-ss << __str_654;
+ss << __str_697;
 // 54 |       }
 ss << __str_385;
 // 55 | #else // PAD_MODE_WRAP
 } else {
 // 56 |     if (output_index < lower_pads) {
-ss << __str_644;
+ss << __str_687;
 // 57 |       in_coord = data_shape + output_index - lower_pads;
-ss << __str_655;
+ss << __str_698;
 // 58 |     } else if (output_index >= data_shape + lower_pads) {
-ss << __str_646;
+ss << __str_689;
 // 59 |       in_coord = output_index - data_shape - lower_pads;
-ss << __str_656;
+ss << __str_699;
 // 60 | #endif // pad_mode
 }
 // 61 |     } else {
-ss << __str_657;
+ss << __str_700;
 // 62 |         in_coord = output_index - lower_pads;
-ss << __str_658;
+ss << __str_701;
 // 63 |     }
 ss << __str_20;
 // 64 |
@@ -147,31 +147,31 @@ ss << __str_5;
 // 65 | #if pad_mode == PAD_MODE_WRAP
 if (__param_pad_mode == 3) {
 // 66 |     in_coord = ((in_coord % data_shape) + data_shape) % data_shape;
-ss << __str_659;
+ss << __str_702;
 // 67 | #endif
 }
 // 68 |
 // 69 |     input_index += select(u32(in_coord)
-ss << __str_660;
+ss << __str_703;
 // 70 | #if output.rank > 1
 if (__var_output->Rank() > 1) {
 // 71 |         * getElementAt(uniforms.data_stride, dim, output.rank - 1)
-ss << __str_661;
-ss << GetElementAt(__str_628, __str_625, __var_output->Rank() - 1);
+ss << __str_704;
+ss << GetElementAt(__str_671, __str_668, __var_output->Rank() - 1);
 ss << __str_5;
 // 72 | #endif
 }
 // 73 |         , u32(in_coord), dim == output.rank - 1);
-ss << __str_662;
+ss << __str_705;
 ss << __var_output->Rank();
-ss << __str_663;
+ss << __str_706;
 // 74 |   }
 ss << __str_11;
 // 75 |
 ss << __str_5;
 // 76 |   output.setByOffset(global_idx, select(data[input_index], constant_value, use_pad_value));
 ss << __str_357;
-ss << __var_output->SetByOffset(__str_338, __str_629);
+ss << __var_output->SetByOffset(__str_338, __str_672);
 ss << __str_29;
 // 77 | #endif
 }

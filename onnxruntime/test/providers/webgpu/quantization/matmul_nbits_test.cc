@@ -4,29 +4,40 @@
 #if !defined(ORT_MINIMAL_BUILD) && !defined(DISABLE_CONTRIB_OPS)
 
 #include <algorithm>
+#include <bit>
+#include <cmath>
 #include <cstdint>
+#include <optional>
 #include <string_view>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "gtest/gtest.h"
 
 #include "core/common/inlined_containers.h"
 #include "core/common/span_utils.h"
+#include "core/providers/webgpu/math/subgroup_matrix_config.h"
 #include "core/providers/webgpu/webgpu_context.h"
+#include "core/providers/webgpu/webgpu_provider_options.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
 #include "test/common/tensor_op_test_utils.h"
 #include "test/providers/provider_test_utils.h"
+#include "test/providers/webgpu/flash_attention_test_utils.h"
 #include "test/util/include/default_providers.h"
 
 namespace onnxruntime {
 namespace test {
 namespace {
 
+// exact_activations: A is q * 2^-e per row, |q| <= 127. Each 128-value block holds +-127, or only 0 and +-64
+// in every third block, so int8 quantization per 128 values is lossless while block scales differ.
+// Weights and zero points span their range; scales repeat every 13 columns.
 template <typename T = MLFloat16>
 void RunMatMulNBitsTileTest(int64_t bits, int64_t M, int64_t N, int64_t K,
                             bool has_zero_points, bool has_bias, int64_t batch_count = 1,
-                            int64_t block_size = 32, int64_t accuracy_level = 4) {
+                            int64_t block_size = 32, int64_t accuracy_level = 4, bool exact_activations = false,
+                            std::optional<bool> expect_small_m = std::nullopt) {
   SCOPED_TRACE(testing::Message() << "bits=" << bits << ", M=" << M << ", N=" << N << ", K=" << K
                                   << ", block_size=" << block_size << ", zero_points=" << has_zero_points
                                   << ", bias=" << has_bias);
@@ -61,8 +72,29 @@ void RunMatMulNBitsTileTest(int64_t bits, int64_t M, int64_t N, int64_t K,
       return value;
     }
   };
-  const auto a = to_tensor_values(random.Gaussian<float>(AsSpan({batch_count * M, K}), 0.0f, 0.25f));
-  const auto weights = random.Uniform<int32_t>(AsSpan({N, K}), 0, (1 << bits) - 1);
+  std::vector<float> a_values;
+  if (exact_activations) {
+    const auto q = random.Uniform<int32_t>(AsSpan({batch_count * M, K}), -127, 128);
+    a_values.resize(q.size());
+    for (int64_t m = 0; m < batch_count * M; ++m) {
+      const float step = std::ldexp(1.0f, -6 - static_cast<int>(m % 4));
+      for (int64_t k = 0; k < K; ++k) {
+        const int64_t block = k / 128;
+        const int32_t block_max = (m + block) % 3 == 2 ? 64 : 127;
+        int32_t value = q[m * K + k];
+        if (k % 128 == 0) {
+          value = (m + block) % 2 == 0 ? block_max : -block_max;
+        } else if (block_max != 127) {
+          value = value > 42 ? block_max : (value < -42 ? -block_max : 0);
+        }
+        a_values[m * K + k] = static_cast<float>(value) * step;
+      }
+    }
+  } else {
+    a_values = random.Gaussian<float>(AsSpan({batch_count * M, K}), 0.0f, 0.25f);
+  }
+  const auto a = to_tensor_values(a_values);
+  const auto weights = random.Uniform<int32_t>(AsSpan({N, K}), 0, (1 << bits) - (exact_activations ? 0 : 1));
   const auto bias = to_tensor_values(random.Uniform<float>(AsSpan({N}), -0.5f, 0.5f));
   InlinedVector<uint8_t> packed_weights(N * blocks * blob_size, 0);
   InlinedVector<uint8_t> packed_zero_points(N * zero_point_bytes, 0);
@@ -76,11 +108,16 @@ void RunMatMulNBitsTileTest(int64_t bits, int64_t M, int64_t N, int64_t K,
       const int64_t scale_index = n * blocks + block;
       // Scale divisor keeps dequantized weights small enough for the fp16 tolerance below.
       const float scale_divisor = bits == 2 ? 8.0f : (bits == 4 ? 128.0f : 2048.0f);
-      scales[scale_index] = T(static_cast<float>(1 + scale_index % 4) / scale_divisor);
-      const int32_t zero_point = has_zero_points
-                                     ? (bits == 2 ? static_cast<int32_t>(scale_index % 4)
-                                                  : default_zero_point + static_cast<int32_t>(scale_index % 5) - 2)
-                                     : default_zero_point;
+      scales[scale_index] = T(exact_activations ? static_cast<float>(1 + scale_index % 13) / (4.0f * scale_divisor)
+                                                : static_cast<float>(1 + scale_index % 4) / scale_divisor);
+      int32_t zero_point = default_zero_point;
+      if (has_zero_points && !exact_activations) {
+        zero_point = bits == 2 ? static_cast<int32_t>(scale_index % 4)
+                               : default_zero_point + static_cast<int32_t>(scale_index % 5) - 2;
+      } else if (has_zero_points) {
+        const int32_t levels = 1 << bits;
+        zero_point = scale_index % 4 == 1 ? levels - 1 : static_cast<int32_t>(scale_index * 37 % levels);
+      }
       packed_zero_points[n * zero_point_bytes + block / values_per_byte] |=
           static_cast<uint8_t>(zero_point << ((block % values_per_byte) * bits));
       for (int64_t k = block * block_size; k < std::min(K, (block + 1) * block_size); ++k) {
@@ -144,7 +181,19 @@ void RunMatMulNBitsTileTest(int64_t bits, int64_t M, int64_t N, int64_t K,
 
   SessionOptions options;
   ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
-  test.Config(options).ConfigEp(std::move(provider)).RunWithConfig();
+  // The profile shows which program ran since every route matches the reference.
+  std::optional<FlashAttentionProgramTrace> trace;
+  if (expect_small_m.has_value()) {
+    trace.emplace(*provider);
+  }
+  test.Config(options).Config(trace ? trace->Options() : nullptr).ConfigEp(std::move(provider)).RunWithConfig();
+  if (trace) {
+    if (*expect_small_m) {
+      trace->Check({"MatMulNBitsSmallM"});
+    } else {
+      trace->Check({}, "MatMulNBitsSmallM");
+    }
+  }
 }
 
 void RunMatMulNBitsTileTests(int64_t bits) {
@@ -174,6 +223,15 @@ void RunMatMulNBitsTileTests(int64_t bits) {
       RunMatMulNBitsTileTest(bits, 33, 64, 32, has_zero_points, has_bias);
     }
   }
+}
+
+// block_size == K, or K padded up to the next power of two as the genai per-channel export emits. A has batch 2.
+template <typename T = MLFloat16>
+void RunPerChannelTileTest(int64_t bits, int64_t M, int64_t N, int64_t K, bool padded, bool has_zero_points,
+                           bool has_bias) {
+  const int64_t block_size = padded ? static_cast<int64_t>(std::bit_ceil(static_cast<uint64_t>(K))) : K;
+  RunMatMulNBitsTileTest<T>(bits, M, N, K, has_zero_points, has_bias, /*batch_count=*/2, block_size,
+                            /*accuracy_level=*/4, /*exact_activations=*/true);
 }
 
 }  // namespace
@@ -215,6 +273,116 @@ TEST(WebGpuMatMulNBitsTest, Float16_2Bits_Generic_Block128) {
   }
 }
 
+constexpr int64_t kAccuracyLevels[] = {0, 1, 2, 3, 4};
+
+static void RunFloat16SubgroupMatrixFp32AccumulationTest(bool has_bias, bool force_fp32,
+                                                         gsl::span<const int64_t> accuracy_levels) {
+#if defined(ORT_USE_EP_API_ADAPTERS)
+  ORT_UNUSED_PARAMETER(has_bias);
+  ORT_UNUSED_PARAMETER(force_fp32);
+  ORT_UNUSED_PARAMETER(accuracy_levels);
+  GTEST_SKIP() << "Hardware-specific dispatch checks require direct adapter capability inspection.";
+#else
+  ConfigOptions options;
+  if (force_fp32) {
+    ASSERT_STATUS_OK(options.AddConfigEntry(webgpu::options::kEnableMatmulFp32Accumulation,
+                                            webgpu::options::kEnableMatmulFp32Accumulation_ON));
+  }
+  auto initial_ep = WebGpuExecutionProviderWithOptions(options);
+  ASSERT_NE(initial_ep, nullptr);
+  const auto& gpu = webgpu::WebGpuContextFactory::GetContext(initial_ep->GetDeviceId());
+  const auto& adapter = gpu.AdapterInfo();
+  const auto& configs = gpu.SubgroupMatrixConfigs();
+  constexpr auto kF16 = wgpu::SubgroupMatrixComponentType::F16;
+  constexpr auto kF32 = wgpu::SubgroupMatrixComponentType::F32;
+  if (!gpu.DeviceHasFeature(wgpu::FeatureName::ChromiumExperimentalSubgroupMatrix) ||
+      !webgpu::detail::SelectSubgroupMatrixConfigFromAdapterConfigs(
+          {configs.configs, configs.configCount}, adapter.subgroupMinSize, adapter.subgroupMaxSize,
+          gpu.DeviceHasFeature(wgpu::FeatureName::SubgroupSizeControl), {{kF16, kF32, 8, 8, 8, 32, false}})) {
+    GTEST_SKIP() << "Requires an 8x8x8 FP16-input, FP32-result subgroup matrix.";
+  }
+
+  // The default selector may prefer an FP16-result tile on other adapters.
+  if (!force_fp32 &&
+      (adapter.vendor != std::string_view{"apple"} ||
+       webgpu::detail::SelectSubgroupMatrixConfigFromAdapterConfigs(
+           {configs.configs, configs.configCount}, adapter.subgroupMinSize, adapter.subgroupMaxSize,
+           gpu.DeviceHasFeature(wgpu::FeatureName::SubgroupSizeControl),
+           {{kF16, kF16, 16, 16, 16, 32, true}, {kF16, kF16, 8, 16, 16, 32, true}}))) {
+    GTEST_SKIP() << "Requires an Apple adapter that selects 8x8x8 with default options.";
+  }
+
+  constexpr int64_t m = 33, n = 64, block_size = 32;
+  const int64_t k = has_bias ? 64 : 96;
+  std::vector<MLFloat16> a(m * k);
+  for (int64_t row = 0; row < m; ++row) {
+    auto row_start = a.begin() + row * k;
+    if (has_bias) {
+      // The dot product is 2048.5. Narrowing it before adding -2048 loses the residual.
+      std::fill_n(row_start, block_size, MLFloat16(64.0f));
+      std::fill_n(row_start + block_size, block_size, MLFloat16(1.0f / 64));
+    } else {
+      // The tiles contribute 1024, 0.5, and -1024. FP16 accumulation
+      // loses each 0.125 increment in the middle tile.
+      std::fill_n(row_start, block_size, MLFloat16(32.0f));
+      std::fill_n(row_start + block_size, block_size, MLFloat16(1.0f / 64));
+      std::fill_n(row_start + 2 * block_size, block_size, MLFloat16(-32.0f));
+    }
+  }
+
+  for (const int64_t accuracy_level : accuracy_levels) {
+    SCOPED_TRACE(accuracy_level);
+    OpTester test("MatMulNBits", 1, kMSDomain);
+    test.AddAttribute<int64_t>("K", k);
+    test.AddAttribute<int64_t>("N", n);
+    test.AddAttribute<int64_t>("bits", 4);
+    test.AddAttribute<int64_t>("block_size", block_size);
+    test.AddAttribute<int64_t>("accuracy_level", accuracy_level);
+    test.AddInput<MLFloat16>("A", {m, k}, a);
+    test.AddInput<uint8_t>("B", {n, k / block_size, block_size / 2}, std::vector<uint8_t>(n * k / 2, 0x99), true);
+    test.AddInput<MLFloat16>("scales", {n, k / block_size},
+                             std::vector<MLFloat16>(n * k / block_size, MLFloat16(1.0f)), true);
+    if (has_bias) {
+      test.AddOptionalInputEdge<uint8_t>();  // zero_points
+      test.AddOptionalInputEdge<int32_t>();  // g_idx
+      test.AddInput<MLFloat16>("bias", {n}, std::vector<MLFloat16>(n, MLFloat16(-2048.0f)), true);
+    }
+    test.AddOutput<MLFloat16>("Y", {m, n}, std::vector<MLFloat16>(m * n, MLFloat16(0.5f)));
+
+    SessionOptions session_options;
+    session_options.session_log_severity_level = static_cast<int>(logging::Severity::kINFO);
+    ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+    std::vector<std::unique_ptr<IExecutionProvider> > eps;
+    eps.push_back(WebGpuExecutionProviderWithOptions(options));
+    testing::internal::CaptureStderr();
+    test.Run(session_options, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &eps);
+    const auto logs = testing::internal::GetCapturedStderr();
+    constexpr std::string_view dispatch_prefix = "Starting program \"SubgroupMatrixMatMulNBits[";
+    const auto dispatch = logs.find(dispatch_prefix);
+    ASSERT_NE(dispatch, std::string::npos) << logs;
+    const auto end = logs.find('"', dispatch + dispatch_prefix.size());
+    const auto key = std::string_view(logs).substr(dispatch, end - dispatch);
+    // The program cache hint records operand/result types, tile dimensions, and subgroup size.
+    const std::string expected_hint = std::to_string(static_cast<uint32_t>(kF16)) + "|" +
+                                      std::to_string(static_cast<uint32_t>(kF32)) + "|8|8|8|32|";
+    EXPECT_NE(key.find(expected_hint), std::string_view::npos) << key;
+  }
+#endif
+}
+
+TEST(WebGpuMatMulNBitsTest, Float16_SubgroupMatrixFp32Accumulation) {
+  RunFloat16SubgroupMatrixFp32AccumulationTest(/*has_bias=*/false, /*force_fp32=*/true, kAccuracyLevels);
+}
+
+TEST(WebGpuMatMulNBitsTest, Float16_SubgroupMatrixFp32BiasCancellation) {
+  RunFloat16SubgroupMatrixFp32AccumulationTest(/*has_bias=*/true, /*force_fp32=*/true, kAccuracyLevels);
+}
+
+TEST(WebGpuMatMulNBitsTest, Float16_SubgroupMatrixFp32DefaultDispatch) {
+  constexpr int64_t accuracy_levels[] = {1};
+  RunFloat16SubgroupMatrixFp32AccumulationTest(/*has_bias=*/false, /*force_fp32=*/false, accuracy_levels);
+}
+
 TEST(WebGpuMatMulNBitsTest, Float16_4Bits_SubgroupMatrixTiles) {
   RunMatMulNBitsTileTests(4);
 }
@@ -228,6 +396,124 @@ TEST(WebGpuMatMulNBitsTest, Float16_4Bits_PaddedFinalBlock) {
   // (total 512 elements, 128 padding elements per weight row).
   // Verifies correct handling when K is not evenly divisible by block_size.
   RunMatMulNBitsTileTest(4, 32, 64, 384, false, false, 1, 256);
+}
+
+// Two to eight rows of 4 bit weights with 32 element blocks take the small M program at any accuracy level.
+template <typename T>
+void RunMatMulNBitsSmallMTests() {
+  for (int64_t m = 2; m <= 8; ++m) {
+    RunMatMulNBitsTileTest<T>(4, m, 8, 32, false, false, 1, 32, 0, false, true);
+    RunMatMulNBitsTileTest<T>(4, m, 130, 512, true, true, 1, 32, 0, false, true);
+    RunMatMulNBitsTileTest<T>(4, m, 130, 512, true, true, 1, 32, 4, false, true);
+    RunMatMulNBitsTileTest<T>(4, m, 257, 1024, false, true, 1, 32, 4, false, true);
+    // DP4A can take this shape and keeps two and three FP32 rows on NVIDIA.
+    if (m >= 4) {
+      RunMatMulNBitsTileTest<T>(4, m, 256, 512, true, true, 1, 32, 4, false, true);
+    }
+  }
+}
+
+TEST(WebGpuMatMulNBitsTest, Float16_4Bits_SmallM) {
+  RunMatMulNBitsSmallMTests<MLFloat16>();
+}
+
+TEST(WebGpuMatMulNBitsTest, Float32_4Bits_SmallM) {
+  RunMatMulNBitsSmallMTests<float>();
+}
+
+// One row and nine rows and 8 bit weights keep the other programs.
+TEST(WebGpuMatMulNBitsTest, Float16_SmallMNotTaken) {
+  RunMatMulNBitsTileTest<MLFloat16>(4, 1, 130, 512, true, true, 1, 32, 0, false, false);
+  RunMatMulNBitsTileTest<MLFloat16>(4, 9, 130, 512, true, true, 1, 32, 0, false, false);
+  RunMatMulNBitsTileTest<MLFloat16>(8, 4, 130, 512, true, true, 1, 32, 0, false, false);
+}
+
+TEST(WebGpuMatMulNBitsTest, Float32_SmallMKeepsDP4AOnNvidia) {
+#if defined(ORT_USE_EP_API_ADAPTERS)
+  GTEST_SKIP() << "Hardware-specific dispatch checks require direct adapter capability inspection.";
+#else
+  auto provider = DefaultWebGpuExecutionProvider();
+  ASSERT_NE(provider, nullptr);
+  const auto& context = webgpu::WebGpuContextFactory::GetContext(provider->GetDeviceId());
+  if (context.AdapterInfo().vendor != std::string_view{"nvidia"} ||
+      !context.DeviceHasFeature(wgpu::FeatureName::Subgroups)) {
+    GTEST_SKIP() << "Requires an NVIDIA adapter with subgroups";
+  }
+  for (int64_t m : {2, 3}) {
+    RunMatMulNBitsTileTest<float>(4, m, 256, 512, true, true, 1, 32, 4, /*exact_activations=*/true, false);
+  }
+#endif
+}
+
+// Four rows where an f32 subgroup matrix program or DP4A would run. Every block sums 32 products of 2032 or minus 2032
+// which f16 cannot hold exactly past 32768 so the result is exact only if the small M program sums in f32.
+TEST(WebGpuMatMulNBitsTest, Float16_SmallMExactWhereReplacing) {
+#if defined(ORT_USE_EP_API_ADAPTERS)
+  GTEST_SKIP() << "Hardware-specific dispatch checks require direct adapter capability inspection.";
+#else
+  constexpr int64_t M = 4, K = 4096, block_size = 32, blocks = K / block_size, blob_size = block_size / 2;
+  auto provider = DefaultWebGpuExecutionProvider();
+  ASSERT_NE(provider, nullptr);
+  const auto& context = webgpu::WebGpuContextFactory::GetContext(provider->GetDeviceId());
+  if (!context.DeviceHasFeature(wgpu::FeatureName::ShaderF16) ||
+      !context.DeviceHasFeature(wgpu::FeatureName::Subgroups)) {
+    GTEST_SKIP() << "WebGPU adapter does not support shader-f16 and subgroups";
+  }
+  // Apple adapters never take DP4A so they need an f32 subgroup matrix program for the small M program to sum in f32.
+  // Other adapters use an N that no subgroup matrix program takes so that DP4A would run.
+  const auto& adapter = context.AdapterInfo();
+  const bool is_apple = adapter.vendor == std::string_view{"apple"};
+  const int64_t N = is_apple ? 64 : 80;
+  const auto& configs = context.SubgroupMatrixConfigs();
+  constexpr auto kF16 = wgpu::SubgroupMatrixComponentType::F16;
+  constexpr auto kF32 = wgpu::SubgroupMatrixComponentType::F32;
+  const auto select = [&](std::initializer_list<webgpu::SubgroupMatrixConfig> preferences) {
+    return webgpu::detail::SelectSubgroupMatrixConfigFromAdapterConfigs(
+        {configs.configs, configs.configCount}, adapter.subgroupMinSize, adapter.subgroupMaxSize,
+        context.DeviceHasFeature(wgpu::FeatureName::SubgroupSizeControl), preferences);
+  };
+  if (is_apple && (!context.DeviceHasFeature(wgpu::FeatureName::ChromiumExperimentalSubgroupMatrix) ||
+                   !select({{kF16, kF32, 8, 8, 8, 32, false}}) ||
+                   select({{kF16, kF16, 16, 16, 16, 32, true}, {kF16, kF16, 8, 16, 16, 32, true}}))) {
+    GTEST_SKIP() << "Apple adapter without an f32 subgroup matrix program";
+  }
+
+  std::vector<MLFloat16> a(M * K);
+  std::vector<MLFloat16> expected(M * N);
+  for (int64_t m = 0; m < M; ++m) {
+    const float sign = m % 2 == 0 ? 1.0f : -1.0f;
+    std::fill_n(a.begin() + m * K, K, MLFloat16(sign * 127.0f));
+    std::fill_n(expected.begin() + m * N, N, MLFloat16(sign * 2032.0f));
+  }
+  // Weights are 1 for the first half of K and minus 1 for the second half except the last one which is 0.
+  std::vector<uint8_t> packed_weights(N * blocks * blob_size);
+  for (int64_t n = 0; n < N; ++n) {
+    for (int64_t k = 0; k < K; ++k) {
+      const int32_t weight = k == K - 1 ? 0 : (k < K / 2 ? 1 : -1);
+      packed_weights[(n * K + k) / 2] |= static_cast<uint8_t>((8 + weight) << ((k % 2) * 4));
+    }
+  }
+  const std::vector<MLFloat16> scales(N * blocks, MLFloat16(16.0f));
+
+  OpTester test("MatMulNBits", 1, kMSDomain);
+  test.AddAttribute<int64_t>("K", K);
+  test.AddAttribute<int64_t>("N", N);
+  test.AddAttribute<int64_t>("bits", 4);
+  test.AddAttribute<int64_t>("block_size", block_size);
+  test.AddAttribute<int64_t>("accuracy_level", 4);
+  test.AddInput<MLFloat16>("A", {M, K}, a);
+  test.AddInput<uint8_t>("B", {N, blocks, blob_size}, packed_weights, true);
+  test.AddInput<MLFloat16>("scales", {N, blocks}, scales, true);
+  test.AddOutput<MLFloat16>("Y", {M, N}, expected);
+  test.SetOutputAbsErr("Y", 0.0f);
+  test.SetOutputRelErr("Y", 0.0f);
+
+  SessionOptions options;
+  ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  FlashAttentionProgramTrace trace{*provider};
+  test.Config(options).Config(trace.Options()).ConfigEp(std::move(provider)).RunWithConfig();
+  trace.Check({"MatMulNBitsSmallM"});
+#endif
 }
 
 TEST(WebGpuMatMulNBitsTest, DP4AQualcommWave128Tiles) {
@@ -356,6 +642,58 @@ TEST(WebGpuMatMulNBitsTest, DP4AQuantizationLargeSubgroups) {
     ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
     test.Config(options).ConfigEp(DefaultWebGpuExecutionProvider()).RunWithConfig();
   }
+}
+
+// At least four rows select the per-channel DP4A kernel, except on Qualcomm. Partial M and N tiles; FP32 covers
+// padded blocks and bias.
+TEST(WebGpuMatMulNBitsTest, DP4APerChannel) {
+  for (int64_t bits : {4, 8}) {
+    for (bool has_zero_points : {false, true}) {
+      RunPerChannelTileTest(bits, 65, 80, 384, /*padded=*/false, has_zero_points, /*has_bias=*/false);
+    }
+  }
+}
+
+TEST(WebGpuMatMulNBitsTest, DP4APerChannelFloat32) {
+  for (int64_t bits : {4, 8}) {
+    for (bool padded : {false, true}) {
+      for (bool has_zero_points : {false, true}) {
+        RunPerChannelTileTest<float>(bits, 65, 80, 384, padded, has_zero_points, /*has_bias=*/true);
+      }
+    }
+  }
+}
+
+// Padded blocks take the generic kernels when the per-channel kernel does not apply: fewer than four rows,
+// narrow N with long K, or 2-bit weights.
+TEST(WebGpuMatMulNBitsTest, DP4APerChannelFallback) {
+  RunPerChannelTileTest<float>(8, 3, 80, 384, /*padded=*/true, /*has_zero_points=*/true, /*has_bias=*/true);
+  RunPerChannelTileTest<float>(4, 65, 32, 3072, /*padded=*/true, /*has_zero_points=*/false, /*has_bias=*/true);
+  RunPerChannelTileTest<float>(2, 65, 80, 384, /*padded=*/true, /*has_zero_points=*/true, /*has_bias=*/false);
+}
+
+// Weights equal to their zero point must give exactly 0, which requires correcting each 128-value block sum
+// before f32 accumulation rounds it.
+TEST(WebGpuMatMulNBitsTest, DP4APerChannelZeroPointCancellation) {
+  constexpr int64_t batch_count = 2, M = 4, N = 64, K = 8192;
+  std::vector<float> a(batch_count * M * K);
+  for (size_t k = 0; k < a.size(); ++k) {
+    a[k] = k % 128 == 0 ? 1.0f / 128.0f : 127.0f / 128.0f;
+  }
+  OpTester test("MatMulNBits", 1, kMSDomain);
+  test.AddAttribute<int64_t>("K", K);
+  test.AddAttribute<int64_t>("N", N);
+  test.AddAttribute<int64_t>("bits", 8);
+  test.AddAttribute<int64_t>("block_size", K);
+  test.AddAttribute<int64_t>("accuracy_level", 4);
+  test.AddInput<float>("A", {batch_count, M, K}, a);
+  test.AddInput<uint8_t>("B", {N, 1, K}, std::vector<uint8_t>(N * K, 255), true);
+  test.AddInput<float>("scales", {N, 1}, std::vector<float>(N, 0.125f), true);
+  test.AddInput<uint8_t>("zero_points", {N, 1}, std::vector<uint8_t>(N, 255), true);
+  test.AddOutput<float>("Y", {batch_count, M, N}, std::vector<float>(batch_count * M * N, 0.0f));
+  SessionOptions options;
+  ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  test.Config(options).ConfigEp(DefaultWebGpuExecutionProvider()).RunWithConfig();
 }
 
 }  // namespace test

@@ -135,6 +135,18 @@ inline bool ParseTrellisDesc(const std::vector<int64_t>& raw, int64_t k, int64_t
          parse_side(k, raw[3], raw[4], raw[5], out.had_in);
 }
 
+// GatherPacked descriptor: gathered rows are never rotated, so rows_kind must be 0 and only the column side depends on
+// the weights. It is checked at kernel creation, independent of the vocabulary size.
+inline bool ParseGatherTrellisDesc(const std::vector<int64_t>& raw, int64_t k, TrellisDesc& out) {
+  out = TrellisDesc{};
+  if (!raw.empty() && (raw.size() != 7 || raw[0] != 0)) {
+    return false;
+  }
+  // With rows_kind == 0 the row side only needs a positive multiple of 16; any such stand-in for vocab_size works.
+  constexpr int64_t kAnyRowCount = 16;
+  return ParseTrellisDesc(raw, k, kAnyRowCount, out) && !out.had_out;
+}
+
 inline void Hadamard128Cpu(float* v, int64_t n) {
   constexpr float kInvSqrt128 = 0.08838834764831845f;
   for (int64_t base = 0; base < n; base += 128) {

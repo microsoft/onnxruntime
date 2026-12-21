@@ -7,7 +7,7 @@
 // A: prepacked layout (from PrepackProgram) - elements arranged for subgroupMatrixLoad
 // B: 4-bit or 8-bit quantized, dequantized into SLM (buf_b) with padded stride
 //
-// Workgroup: 4 wave32 subgroups for a 128x128 tile, or 1/2/4 wave64 subgroups for a
+// Workgroup: 4 wave32 subgroups for a 128x128 or 256x64 tile, or 1/2/4 wave64 subgroups for a
 // 64x64 / 64x128 / 128x64 / 256x64 tile.
 // Each subgroup handles WM(64) x WN(64) = 4x4 = 16 coopmat tiles of 16x16
 // K dimension iterated in configurable BK blocks
@@ -22,6 +22,7 @@
 #param has_zero_points
 #param has_bias
 #param has_qlora_up
+#param reuse_qlora_weights
 #param has_weight_idx
 #param has_weight_idx_indirect
 #param sg_mat_k
@@ -73,6 +74,10 @@ var<workgroup> coopmat_stage: array<f16, kSgMatM * kSgMatN * kSubgroupsPerWorkgr
 #if has_qlora_up
 const kQLoRARank: u32 = 32;
 var<workgroup> lora_a: array<f16, BM * kQLoRARank>;
+#if reuse_qlora_weights
+var<workgroup> lora_b_tile: array<f16, BN * SHMEM_STRIDE>;
+const kQLoRATileStart = kSubgroupsPerWorkgroup * kQLoRAAddCount * kSgMatM * kSgMatN;
+#endif
 #endif
 
 #if n_bits == 4
@@ -172,10 +177,26 @@ const kQLoRADeltaCapacity = BM * kQLoRARank;
 const kQLoRASubgroups = kSubgroupsPerWorkgroup;
 #include "quantization/subgroup_matrix_qlora_add.wgsl.template"
 
-// Compute a small group of adapter tiles, then reuse their input storage for the sum.
-fn qlora_up(base: QLoRAMatGroup, a_offset: u32, b_offset: u32,
-            global_base_m: u32, global_base_n: u32, local_idx: u32,
-            subgroup: u32, lane: u32, lanes: u32) -> QLoRAMatGroup {
+fn load_qlora_activations(global_base_m: u32, a_offset: u32, local_idx: u32) -> u32 {
+#if reuse_qlora_weights
+    // Keep this 16-row panel for each wave above the staging used by qlora_add.
+    let row_in_wave = (a_offset / kQLoRARank) % WM;
+    for (var load_unit = local_idx; load_unit < kSubgroupsM * 16u * (kQLoRARank / 4u);
+         load_unit += workgroup_size_x) {
+        let row = load_unit / (kQLoRARank / 4u);
+        let r4 = load_unit % (kQLoRARank / 4u);
+        let global_m = global_base_m + row / 16u * WM + row_in_wave + row % 16u;
+        let offset = kQLoRATileStart + load_unit * 4u;
+        var values = vec4<f16>(0.0h);
+        if (global_m < uniforms.M) {
+            values = lora_t.getByOffset(global_m * (kQLoRARank / 4u) + r4);
+        }
+        for (var i = 0u; i < 4u; i++) {
+            lora_a[offset + i] = values[i];
+        }
+    }
+    return kQLoRATileStart + (a_offset / kQLoRARank / WM) * 16u * kQLoRARank;
+#else
     for (var load_unit = local_idx; load_unit < BM * (kQLoRARank / 4u);
          load_unit += workgroup_size_x) {
         let tile_m = load_unit / (kQLoRARank / 4u);
@@ -193,6 +214,11 @@ fn qlora_up(base: QLoRAMatGroup, a_offset: u32, b_offset: u32,
             }
         }
     }
+    return a_offset;
+#endif
+}
+
+fn load_qlora_weights(global_base_n: u32, local_idx: u32) {
     for (var load_unit = local_idx; load_unit < BN * (kQLoRARank / 4u);
          load_unit += workgroup_size_x) {
         let tile_n = load_unit / (kQLoRARank / 4u);
@@ -202,28 +228,49 @@ fn qlora_up(base: QLoRAMatGroup, a_offset: u32, b_offset: u32,
         if (global_n < uniforms.N) {
             let values = qlora_weight(global_n, r4);
             for (var i = 0u; i < 4u; i++) {
+#if reuse_qlora_weights
+                lora_b_tile[offset + i] = f16(values[i]);
+#else
                 buf_b[offset + i] = f16(values[i]);
+#endif
             }
         } else {
             for (var i = 0u; i < 4u; i++) {
+#if reuse_qlora_weights
+                lora_b_tile[offset + i] = f16(0.0);
+#else
                 buf_b[offset + i] = f16(0.0);
+#endif
             }
         }
     }
+}
+
+// Compute a small group of adapter tiles, then reuse their input storage for the sum.
+fn qlora_up(base: QLoRAMatGroup, a_offset: u32, b_offset: u32,
+            global_base_m: u32, global_base_n: u32, local_idx: u32,
+            subgroup: u32, lane: u32, lanes: u32) -> QLoRAMatGroup {
+    let panel_offset = load_qlora_activations(global_base_m, a_offset, local_idx);
+#if !reuse_qlora_weights
+    load_qlora_weights(global_base_n, local_idx);
+#endif
     workgroupBarrier();
 
-
-    var delta: QLoRAMatGroup;
+    var result: QLoRAMatGroup;
     for (var k = 0u; k < kQLoRARank; k += 16u) {
       let a = subgroupMatrixLoad<subgroup_matrix_left<f16, 16, 16>, row_major>(
-          &lora_a, a_offset + k, kQLoRARank);
+          &lora_a, panel_offset + k, kQLoRARank);
       for (var n = 0u; n < kQLoRAAddCount; n++) {
         let b = subgroupMatrixLoad<subgroup_matrix_right<f16, 16, 16>, col_major>(
+#if reuse_qlora_weights
+            &lora_b_tile, b_offset + n * 16u * SHMEM_STRIDE + k, SHMEM_STRIDE);
+#else
             &buf_b, b_offset + n * 16u * SHMEM_STRIDE + k, SHMEM_STRIDE);
-        delta[n] = subgroupMatrixMultiplyAccumulate(a, b, delta[n]);
+#endif
+        result[n] = subgroupMatrixMultiplyAccumulate(a, b, result[n]);
       }
     }
-    return qlora_add(base, delta, &buf_b, &lora_a, subgroup, lane, lanes);
+    return qlora_add(base, result, &buf_b, &lora_a, subgroup, lane, lanes);
 }
 #endif
 
@@ -335,6 +382,9 @@ $MAIN {
     }
 
 #if has_qlora_up
+#if reuse_qlora_weights
+    load_qlora_weights(global_base_n, local_idx);
+#endif
     let row0 = qlora_up(QLoRAMatGroup(c00, c01, c02, c03),
                          (warp_r * WM + 0u) * kQLoRARank, warp_c * WN * SHMEM_STRIDE,
                          global_base_m, global_base_n, local_idx, sg_idx, sg_tid, sg_size);

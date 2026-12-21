@@ -247,7 +247,7 @@ TEST(ContribOpGatedAddTest, ProjectedGateBFloat16) {
     // Also exercise the constant-initializer PDL path (gate_weight_is_constant_ == true) with PDL enabled and disabled.
     for (const char* pdl_flag : {"0", "1"}) {
       SCOPED_TRACE(std::string("constant gate_weight ORT_GATED_ADD_PDL=") + pdl_flag);
-      ScopedEnvironmentVariables env({{"ORT_GATED_ADD_PDL", pdl_flag}});
+      ScopedEnvironmentVariables env(EnvVarMap{{"ORT_GATED_ADD_PDL", pdl_flag}});
       std::vector<std::unique_ptr<IExecutionProvider>> pdl_providers;
       if (auto cuda_ep = DefaultCudaExecutionProvider()) {
         pdl_providers.push_back(std::move(cuda_ep));

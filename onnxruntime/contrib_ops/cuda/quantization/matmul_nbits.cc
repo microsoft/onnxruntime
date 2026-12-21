@@ -733,6 +733,24 @@ static std::optional<Level1MemoryEstimate> EstimateMatMulNBitsMemoryImpl(
         estimate->runtime_workspace_bytes = std::max<size_t>(
             *estimate->runtime_workspace_bytes, static_cast<size_t>(SafeInt<size_t>(N) * K * element_size));
       }
+
+      // The W8A8 INT8 prefill route comes first in ComputeInternal and keeps its own scratch. Resolve its opt-in as
+      // the kernel constructor does; an invalid value fails the session, so the node gets no estimate.
+      const std::string w8a8_prefill =
+          options.w8a8_prefill.has_value()
+              ? std::string{*options.w8a8_prefill}
+              : ParseEnvironmentVariableWithDefault<std::string>(kW8A8PrefillEnvVar, "");
+      if (!w8a8_prefill.empty() && w8a8_prefill != "0" && w8a8_prefill != "1") {
+        return std::nullopt;
+      }
+      const int w8a8_min_m = ComputeMatMulNBitsW8A8MinM(
+          ParseEnvironmentVariableWithDefault<int>(kW8A8MinMEnvVar, -1), device_sm, sm, N, K, nbits,
+          get_attr("accuracy_level", 0), w8a8_prefill == "1", has_zero_points, has_bias);
+      if (w8a8_min_m > 0 && (!m.has_value() || *m >= w8a8_min_m)) {
+        estimate->runtime_workspace_bytes = std::max(
+            *estimate->runtime_workspace_bytes,
+            MatMulNBitsW8A8ScratchBytes(m.value_or(std::numeric_limits<int64_t>::max()), N, K));
+      }
     }
 
     return estimate;
@@ -1229,6 +1247,11 @@ Status MatMulNBits<T>::DeclareWorkspaceRequirements(
       if (dequant_gemm_min_m_ > 0 && (!m.has_value() || *m >= dequant_gemm_min_m_)) {
         declared_bytes = std::max(declared_bytes, DequantGemmScratchBytes());
       }
+      // The W8A8 route also applies to total M; its scratch grows with M up to one INT32 output chunk.
+      if (w8a8_min_m_ > 0 && (!m.has_value() || *m >= w8a8_min_m_)) {
+        declared_bytes = std::max(declared_bytes, MatMulNBitsW8A8ScratchBytes(
+                                                      m.value_or(std::numeric_limits<int64_t>::max()), N_, K_));
+      }
       requirements.push_back(WorkspaceRequirement{declared_bytes, /*slot_id=*/0, /*alignment_bytes=*/0});
     }
     return Status::OK();
@@ -1352,8 +1375,7 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
       // Env-gated diagnostics (ORT_FPA_INTB_DEBUG=1): dump the selected tactic, the kernel path
       // (GEMV CUDA kernel vs CUTLASS GEMM), the weight format, and the device/packing SM so that
       // SM90 layout-selection issues can be traced.
-      static const bool fpA_intB_debug =
-          ParseEnvironmentVariableWithDefault<int>("ORT_FPA_INTB_DEBUG", 0) != 0;
+      const bool fpA_intB_debug = fp_a_int_b_debug_;
 
       using onnxruntime::llm::kernels::fpA_intB_gemv::KernelType;
       KernelType cuda_kernel_type;
@@ -1433,28 +1455,38 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
       // Rows of A are independent, so a large M runs as row chunks. The workspace and any lazily
       // profiled M bucket are then bounded by the chunk instead of the full M.
       const int chunk_m = static_cast<int>(FpAIntBRowsPerLaunch(m));
+      const auto profile_capture_fallback = [&]() {
+        if (graph_capture_enabled_) {
+          // Warmup takes a scratch-based route, but capture needs CUTLASS tactics and cannot profile them.
+          gemmProfiler_->getBestConfigOrProfile(chunk_m, gemmId_);
+          if (m % chunk_m != 0) {
+            gemmProfiler_->getBestConfigOrProfile(m % chunk_m, gemmId_);
+          }
+        }
+      };
 
       // SM120+ W8A8 INT8 Tensor Core fast path for large-M (prefill) 8-bit MatMulNBits:
       // Consumer Blackwell delivers 4x higher INT8 TOPS (CUBLAS_COMPUTE_32I) than BF16 FP32-acc TFLOPS.
       // Unpack SM80 groupwise INT8 weights once into per-row INT8 + scales, quantize activation rows to INT8,
       // run chunked cublasGemmEx(CUDA_R_8I -> CUDA_R_32I), and apply the row/col scale epilogue.
       {
-        static const int w8a8_min_m_env =
-            ParseEnvironmentVariableWithDefault<int>("ORT_FPA_INTB_W8A8_MIN_M", -1);
-        const int w8a8_min_m = w8a8_min_m_env >= 0 ? w8a8_min_m_env : (sm_ == 120 ? 512 : 0);
-        if (w8a8_min_m > 0 && m >= w8a8_min_m && nbits_ == 8 && !has_zero_points_ && bias_data == nullptr &&
-            !stream_is_capturing && !ctx->GetUseDeterministicCompute() && FpAIntBPackingSmForKernel() == 80 &&
-            n % 16 == 0 && k % 64 == 0 && static_cast<int64_t>(n) * k <= 128LL * 1024 * 1024) {
+        // quantize_rows_to_int8 needs 16-byte aligned A rows and the epilogue writes 8-byte vectors to Y;
+        // tensors bound at an element offset fall back to the paths below.
+        const bool w8a8_aligned = reinterpret_cast<uintptr_t>(a_data) % 16 == 0 &&
+                                  reinterpret_cast<uintptr_t>(out_data) % 8 == 0;
+        // Rounding activations to INT8 is allowed when the node asks for INT8 compute (accuracy_level 4)
+        // or when explicitly opted in via ep.cuda.matmul_nbits_w8a8_prefill=1 on default accuracy_level 0;
+        // w8a8_min_m_ is 0 otherwise.
+        if (w8a8_min_m_ > 0 && m >= w8a8_min_m_ && w8a8_aligned && !stream_is_capturing &&
+            !ctx->GetUseDeterministicCompute()) {
+          profile_capture_fallback();
           auto align256 = [](size_t v) -> size_t { return (v + 255u) & ~size_t{255u}; };
-          const size_t kMaxCBytes = 128u * 1024u * 1024u;
-          const int max_c_rows = std::max(256, static_cast<int>(kMaxCBytes / (static_cast<size_t>(n) * sizeof(int32_t))));
-          const int w8a8_chunk_m = std::min(m, max_c_rows);
+          const int w8a8_chunk_m = static_cast<int>(MatMulNBitsW8A8ChunkRows(m, n));
           const size_t w_i8_bytes = align256(static_cast<size_t>(n) * k);
           const size_t w_sc_bytes = align256(static_cast<size_t>(n) * sizeof(float));
           const size_t a_i8_bytes = align256(static_cast<size_t>(w8a8_chunk_m) * k);
           const size_t a_sc_bytes = align256(static_cast<size_t>(w8a8_chunk_m) * sizeof(float));
-          const size_t c_i32_bytes = align256(static_cast<size_t>(w8a8_chunk_m) * n * sizeof(int32_t));
-          const size_t total_scratch = w_i8_bytes + w_sc_bytes + a_i8_bytes + a_sc_bytes + c_i32_bytes;
+          const size_t total_scratch = MatMulNBitsW8A8ScratchBytes(m, n, k);
           auto scratch = this->template GetScratchBuffer<uint8_t>(total_scratch, this->GetComputeStream(ctx));
           uint8_t* base = scratch.get();
           int8_t* w_i8 = reinterpret_cast<int8_t*>(base);
@@ -1484,7 +1516,8 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
                   w_i8, CUDA_R_8I, k, a_i8, CUDA_R_8I, k, &i0,
                   c_i32, CUDA_R_32I, n, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
               ORT_ENFORCE(onnxruntime::llm::kernels::fpA_intB_gemv::dequantize_int32_gemm_output(
-                  cuda_kernel_type, c_i32, a_scales, w_scales, out_chunk, cur_m, n, stream));
+                  cuda_kernel_type, c_i32, a_scales, w_scales, a_chunk, fpA_intB_weight,
+                  fpA_intB_scale_buffer_.get(), out_chunk, cur_m, n, k, static_cast<int>(block_size_), stream));
             }
             return CUDA_CALL(cudaGetLastError());
           }
@@ -1496,15 +1529,7 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
       // and CUDA graph capture (scratch allocation), which keep the CUTLASS path.
       if (dequant_gemm_min_m_ > 0 && m >= dequant_gemm_min_m_ && bias_data == nullptr && !stream_is_capturing &&
           !ctx->GetUseDeterministicCompute()) {
-        if (graph_capture_enabled_) {
-          // A graph-enabled session captures this M on the CUTLASS path, which cannot profile during capture, and the
-          // warmup runs that would normally tune it take this route instead. Tune the buckets now, before the scratch
-          // copy exists. A failed lookup is ignored here; the capture path reports it.
-          gemmProfiler_->getBestConfigOrProfile(chunk_m, gemmId_);
-          if (m % chunk_m != 0) {
-            gemmProfiler_->getBestConfigOrProfile(m % chunk_m, gemmId_);
-          }
-        }
+        profile_capture_fallback();
         const size_t scratch_bytes = DequantGemmScratchBytes();
         auto dequant_buffer = this->template GetScratchBuffer<void>(scratch_bytes, this->GetComputeStream(ctx));
         if (onnxruntime::llm::kernels::fpA_intB_gemv::dequantize_int8_interleaved(
@@ -1523,6 +1548,24 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
               &zero, out_data, n, GetDeviceProp(), UseTF32()));
           return Status::OK();
         }
+      }
+
+      // The fpA_intB CUTLASS GEMM needs 16-byte aligned A and Y rows. A tensor bound at an element offset is staged
+      // through an aligned scratch copy instead of failing CUTLASS's alignment check.
+      const T* gemm_a_data = a_data;
+      CudaT* gemm_out_data = out_data;
+      IAllocatorUniquePtr<void> aligned_a;
+      IAllocatorUniquePtr<void> aligned_y;
+      const size_t a_bytes = static_cast<size_t>(m) * static_cast<size_t>(k) * sizeof(T);
+      const size_t y_bytes = static_cast<size_t>(m) * static_cast<size_t>(n) * sizeof(T);
+      if (reinterpret_cast<uintptr_t>(a_data) % 16 != 0) {
+        aligned_a = this->template GetScratchBuffer<void>(a_bytes, this->GetComputeStream(ctx));
+        CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(aligned_a.get(), a_data, a_bytes, cudaMemcpyDeviceToDevice, stream));
+        gemm_a_data = static_cast<const T*>(aligned_a.get());
+      }
+      if (reinterpret_cast<uintptr_t>(out_data) % 16 != 0) {
+        aligned_y = this->template GetScratchBuffer<void>(y_bytes, this->GetComputeStream(ctx));
+        gemm_out_data = static_cast<CudaT*>(aligned_y.get());
       }
 
       decltype(gemmProfiler_->getBestConfig(m, gemmId_)) bestTactic;
@@ -1572,8 +1615,8 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
 #endif
         }
 
-        const T* chunk_a_data = a_data + static_cast<size_t>(row_start) * static_cast<size_t>(k);
-        CudaT* chunk_out_data = out_data + static_cast<size_t>(row_start) * static_cast<size_t>(n);
+        const T* chunk_a_data = gemm_a_data + static_cast<size_t>(row_start) * static_cast<size_t>(k);
+        CudaT* chunk_out_data = gemm_out_data + static_cast<size_t>(row_start) * static_cast<size_t>(n);
 
         if (bestTactic->enableCudaKernel) {
           void const* pre_quant_scale_ptr = nullptr;
@@ -1630,6 +1673,9 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
         }
       }
 
+      if (gemm_out_data != out_data) {
+        CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(out_data, gemm_out_data, y_bytes, cudaMemcpyDeviceToDevice, stream));
+      }
       return Status::OK();
     }
   }

@@ -733,13 +733,18 @@ Status LoadPluginOrProviderBridge(const std::string& registration_name,
       provider_library->Unload();
     }
   });
-  // Keep a plugin DLL initialized until EpLibraryPlugin holds its own reference.
+  // Retain the probe's handle so EpLibraryPlugin can reuse it without loading the DLL again.
   bool is_provider_bridge = provider_library->Load(/*retain_library_on_missing_get_provider=*/true).IsOK();
   LOGS_DEFAULT(INFO) << "Loading EP library: " << resolved_library_path
                      << (is_provider_bridge ? " as a provider bridge" : " as a plugin");
 
   // create EpLibraryPlugin to ensure CreateEpFactories and ReleaseEpFactory are available
-  auto ep_library_plugin = std::make_unique<EpLibraryPlugin>(registration_name, resolved_library_path);
+  auto ep_library_plugin = std::make_unique<EpLibraryPlugin>(registration_name, resolved_library_path,
+                                                             provider_library->GetHandle(),
+                                                             /*owns_handle=*/!is_provider_bridge);
+  if (!is_provider_bridge) {
+    (void)provider_library->ReleaseHandle();
+  }
   ORT_RETURN_IF_ERROR(ep_library_plugin->Load());
 
   if (is_provider_bridge) {

@@ -3,6 +3,7 @@
 
 """Test native EXL3 Trellis weights in GatherPacked, MatMulPacked, MatMulPackedGroup, and MoEPacked."""
 
+import base64
 import functools
 import itertools
 import os
@@ -65,6 +66,30 @@ def _create_session(model, provider: str, allow_unrounded_gemv=None):
     if allow_unrounded_gemv is not None:
         so.add_session_config_entry("ep.cuda.matmul_packed_allow_unrounded_gemv", allow_unrounded_gemv)
     return ort.InferenceSession(model.SerializeToString(), sess_options=so, providers=[provider])
+
+
+_SUBPROCESS_TEST_RUNNER = """
+import os
+import runpy
+import sys
+if sys.platform == "win32":
+    try:
+        import torch  # Load PyTorch's bundled CUDA DLLs before importing the test module on Windows.
+    except ImportError:
+        pass
+test_file = sys.argv.pop(1)
+sys.path.insert(0, os.path.dirname(test_file))
+runpy.run_path(test_file, run_name="__main__")
+"""
+
+
+def _run_trellis_tests_in_subprocess(test_names, env_overrides):
+    """Runs tests in a fresh process so CUDA dispatch switches, which are cached at first use, take effect."""
+    subprocess.run(
+        [sys.executable, "-c", _SUBPROCESS_TEST_RUNNER, __file__, *test_names],
+        env={**os.environ, **env_overrides},
+        check=True,
+    )
 
 
 def _decode_exl3_reference(codes: np.ndarray, rate: float, k: int, n: int) -> np.ndarray:
@@ -262,6 +287,52 @@ class TestTrellisPackedOps(unittest.TestCase):
         with self.assertRaisesRegex(Exception, "MatMulPackedGroup"):
             _create_session(model, "CPUExecutionProvider")
 
+    def test_matmul_packed_trellis_group_empty_batch_validates_members(self):
+        """An empty batch must still reject a member whose weight or scale shape does not match its attributes."""
+        if not os.environ.get("ORT_CUDA_PLUGIN_PATH") and "CUDAExecutionProvider" not in ort.get_available_providers():
+            self.skipTest("CUDAExecutionProvider is required")
+        k, n, rate = 128, 16, 4
+        row_bytes = k * rate // 8
+        node = helper.make_node(
+            "MatMulPackedGroup",
+            ["A", "B0", "B1", "POST1"],
+            ["Y"],
+            domain="com.microsoft",
+            K=k,
+            N_list=[n, n],
+            packed_types=[_exl3_type(rate), _exl3_type(rate)],
+            had_flags=[0, 0],
+            input_mask=[0, 2],
+            output_map=[0, 0],
+        )
+        graph = helper.make_graph(
+            [node],
+            "empty_group",
+            [
+                helper.make_tensor_value_info("A", TensorProto.FLOAT16, ["M", k]),
+                helper.make_tensor_value_info("B0", TensorProto.UINT8, ["N0", "R0"]),
+                helper.make_tensor_value_info("B1", TensorProto.UINT8, ["N1", "R1"]),
+                helper.make_tensor_value_info("POST1", TensorProto.FLOAT, ["P1"]),
+            ],
+            [helper.make_tensor_value_info("Y", TensorProto.FLOAT16, ["M", 2 * n])],
+        )
+        model = helper.make_model(
+            graph, opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)]
+        )
+        sess = _create_session(model, "CUDAExecutionProvider")
+        a = np.zeros((0, k), dtype=np.float16)
+        good = {
+            "A": a,
+            "B0": np.zeros((n, row_bytes), dtype=np.uint8),
+            "B1": np.zeros((n, row_bytes), dtype=np.uint8),
+            "POST1": np.ones(n, dtype=np.float32),
+        }
+        self.assertEqual(sess.run(None, good)[0].shape, (0, 2 * n))
+        with self.assertRaisesRegex(Exception, "invalid B shape at member 1"):
+            sess.run(None, {**good, "B1": np.zeros((n, row_bytes // 2), dtype=np.uint8)})
+        with self.assertRaisesRegex(Exception, r"post must have shape \[N\] at member 1"):
+            sess.run(None, {**good, "POST1": np.ones(2 * n, dtype=np.float32)})
+
     def test_trellis_matmul_unaligned_codes_and_precision_policy(self):
         if not os.environ.get("ORT_CUDA_PLUGIN_PATH") and "CUDAExecutionProvider" not in ort.get_available_providers():
             self.skipTest("CUDAExecutionProvider is required")
@@ -390,6 +461,54 @@ class TestTrellisPackedOps(unittest.TestCase):
                 relative_max = float(np.max(np.abs(got - ref))) / (float(np.max(np.abs(ref))) + 1e-6)
                 self.assertLess(relative_max, 3e-3)
 
+    def test_exl3_matmul_large_post_scale_with_tiny_activations(self):
+        """The GEMM epilogue must not overflow while combining the post scale with the activation row scale.
+
+        Tiny activations get a large power-of-two prologue shift, so the raw accumulator times a post scale near
+        FLT_MAX overflows even though undoing the shift brings the result back to ~1e21. Small batches run the GEMV
+        kernels, larger ones the GEMM kernels; both must match an independent float64 reference.
+        """
+        if not os.environ.get("ORT_CUDA_PLUGIN_PATH") and "CUDAExecutionProvider" not in ort.get_available_providers():
+            self.skipTest("CUDAExecutionProvider is required")
+        rng = np.random.default_rng(16180)
+        k, n = 384, 256
+        for rate in (2, 4):
+            codes = rng.integers(0, 256, size=(n, int(k * rate / 8)), dtype=np.uint8)
+            w = _decode_exl3_reference(codes, rate, k, n).astype(np.float64)
+            pre = rng.choice([-1.0, 1.0], k).astype(np.float32)
+            post = np.full(n, 3.0e38, dtype=np.float32)
+            model = _build_trellis_matmul_model(
+                k,
+                n,
+                rate,
+                [1, 128, 1, 1, 128, 1, 0],
+                in_dtype=TensorProto.BFLOAT16,
+                out_dtype=TensorProto.FLOAT,
+                packed_type=_exl3_type(rate),
+            )
+            model.graph.input[0].type.tensor_type.elem_type = TensorProto.FLOAT
+            model.graph.node[0].input[0] = "A_typed"
+            model.graph.node.insert(0, helper.make_node("Cast", ["A"], ["A_typed"], to=TensorProto.BFLOAT16))
+            sess = _create_session(model, "CUDAExecutionProvider")
+            for rows, tiny_pre_scale in ((1, False), (8, False), (33, False), (64, False), (33, True)):
+                with self.subTest(rate=rate, rows=rows, tiny_pre_scale=tiny_pre_scale):
+                    if tiny_pre_scale:
+                        # The BF16 impulse is normal, but PRE makes its FP32 magnitude subnormal. In the FP32
+                        # accumulation GEMM the inverse prologue shift is too small to store as a float.
+                        a = np.zeros((rows, k), dtype=np.float32)
+                        a[:, 0] = np.ldexp(1.0, -120)
+                        case_pre = np.ldexp(pre, -18)
+                    else:
+                        a = (rng.normal(0, 0.2, (rows, k)) * 2.0**-60).astype(np.float32)
+                        case_pre = pre
+                    typed = _bf16_u16_to_f32(_f32_to_bf16_u16(a)).astype(np.float64)
+                    ref = _fwht_blocks(_fwht_blocks(typed * case_pre, 128) @ w, 128) * post.astype(np.float64)
+                    self.assertTrue(np.all(np.isfinite(ref)) and np.max(np.abs(ref)) < 1e30)
+                    got = sess.run(None, {"A": a, "B": codes, "PRE": case_pre, "POST": post})[0]
+                    self.assertTrue(np.all(np.isfinite(got)), "EXL3 MatMulPacked output overflowed")
+                    relative_max = float(np.max(np.abs(got - ref))) / float(np.max(np.abs(ref)))
+                    self.assertLess(relative_max, 3e-3)
+
     def test_gather_packed_exl3_bf16_and_unrotated(self):
         rng = np.random.default_rng(314)
         providers = ["CPUExecutionProvider"]
@@ -479,19 +598,11 @@ class TestTrellisPackedOps(unittest.TestCase):
                     self.assertLess(float(np.max(np.abs(got - ref))) / scale, 5e-3)
 
     def test_trellis_validation_errors(self):
-        # GatherPacked rejects non-zero rows_kind (use vocab_size=128 so ParseTrellisDesc accepts rows_block=128)
+        # GatherPacked rejects non-zero rows_kind when the model is loaded (use vocab_size=128 so the descriptor is
+        # otherwise valid).
         bad_gather = _build_trellis_gather_model(128, 128, 2, [1, 128, 1, 1, 128, 1, 0], output_dtype=TensorProto.FLOAT)
-        sess = _create_session(bad_gather, "CPUExecutionProvider")
         with self.assertRaisesRegex(Exception, "rows_kind == 0"):
-            sess.run(
-                None,
-                {
-                    "W": np.zeros((128, 32), dtype=np.uint8),
-                    "I": np.array([0], dtype=np.int64),
-                    "PRE": np.ones(128, dtype=np.float32),
-                    "POST": np.ones(128, dtype=np.float32),
-                },
-            )
+            _create_session(bad_gather, "CPUExecutionProvider")
         # Reject removed NariQ types 101..106 and reserved 107
         for bad_pt in (101, 103, 106, 107):
             bad_type_model = _build_trellis_gather_model(32, 128, 2, [], include_sides=False, packed_type=bad_pt)
@@ -510,6 +621,40 @@ class TestTrellisPackedOps(unittest.TestCase):
             )
             with self.assertRaisesRegex(Exception, "unsupported packed_type"):
                 _create_session(bad_mm_pt, "CUDAExecutionProvider")
+
+    def test_exl3_gather_empty_request_validates_format(self):
+        """An empty index tensor must not let a malformed EXL3 table pass and fail on the first nonempty request."""
+        providers = ["CPUExecutionProvider"]
+        if "CUDAExecutionProvider" in ort.get_available_providers() or os.environ.get("ORT_CUDA_PLUGIN_PATH"):
+            providers.append("CUDAExecutionProvider")
+        k = 128
+        empty = np.zeros((0,), dtype=np.int64)
+        for provider in providers:
+            # trellis_post must have shape [vocab_size].
+            model = _build_trellis_gather_model(128, k, 2, [0, 128, 1, 1, 128, 1, 0])
+            model.graph.input[3].type.tensor_type.shape.dim[0].dim_param = "P"
+            sess = _create_session(model, provider)
+            feeds = {"W": np.zeros((128, 32), dtype=np.uint8), "I": empty, "PRE": np.ones(k, dtype=np.float32)}
+            with self.subTest(provider=provider, case="post shape"):
+                with self.assertRaisesRegex(Exception, r"trellis_post must have shape \[vocab_size\]"):
+                    sess.run(None, {**feeds, "POST": np.ones(64, dtype=np.float32)})
+                got = sess.run(None, {**feeds, "POST": np.ones(128, dtype=np.float32)})[0]
+                self.assertEqual(got.shape, (0, k))
+            # vocab_size must be a multiple of 16.
+            model = _build_trellis_gather_model(40, k, 2, [0, 128, 1, 1, 128, 1, 0])
+            with (
+                self.subTest(provider=provider, case="vocab size"),
+                self.assertRaisesRegex(Exception, "multiple of 16"),
+            ):
+                _create_session(model, provider).run(
+                    None,
+                    {
+                        "W": np.zeros((40, 32), dtype=np.uint8),
+                        "I": empty,
+                        "PRE": np.ones(k, dtype=np.float32),
+                        "POST": np.ones(40, dtype=np.float32),
+                    },
+                )
 
     def test_exl3_matmul_provider_limitations_and_no_cpu_fallback(self):
         # EXL3 MatMulPacked has no CPU fallback and requires USE_TRELLIS + SM80+ CUDA kernels;
@@ -1357,6 +1502,92 @@ class TestExl3MoEPacked(unittest.TestCase):
                     got = sess.run(None, {"X_f32": x, "R_f32": logits})[0]
                     self._check(got, _exl3_moe_reference(x, logits, gate_w, up_w, down_w, 8, dtype))
 
+    def test_trellis_moe_prefill_fc2_pipe_single_tile_batches(self):
+        # A staging budget below one tile makes the FC2 prefill pipe run each 64-route tile in its own batch.
+        _run_trellis_tests_in_subprocess(
+            (
+                "TestExl3MoEPacked.test_exl3_moe_prefill_64_route_tiles_parity",
+                "TestCptcPackedOps.test_cptc_moe_decode_and_prefill_swiglu_and_situ",
+            ),
+            {"ORT_MOE_TRELLIS_PREFILL_STAGING_BYTES": "1"},
+        )
+
+    def test_exl3_moe_split_fc1_bf16_decode_parity(self):
+        """BF16 EXL3 decode with hidden >= inter selects the split FC1 kernels; compare them with the fused kernel."""
+        output_path = os.environ.get("_ORT_TRELLIS_TEST_OUTPUT")
+        if output_path is None:
+            results = {}
+            with tempfile.TemporaryDirectory() as work_dir:
+                for value in ("0", "1"):
+                    path = os.path.join(work_dir, f"{value}.npz")
+                    _run_trellis_tests_in_subprocess(
+                        (f"{type(self).__name__}.{self._testMethodName}",),
+                        {"ORT_MOE_TRELLIS_SPLIT_FC1": value, "_ORT_TRELLIS_TEST_OUTPUT": path},
+                    )
+                    with np.load(path) as outputs:
+                        results[value] = {key: outputs[key] for key in outputs.files}
+            fused, split = results["0"], results["1"]
+            self.assertEqual(fused.keys(), split.keys())
+            for case in fused:
+                with self.subTest(case=case):
+                    np.testing.assert_allclose(split[case], fused[case], rtol=1e-2, atol=1e-3)
+            return
+
+        rng = np.random.default_rng(202617)
+        hidden, inter, gu_scale = 512, 256, 0.5
+        results = {}
+        for rate_idx, rates in enumerate(((2.5, 4), (3, 2.5))):
+            gate, gate_w = _make_exl3_moe_bank(rng, self.num_experts, rates[0], hidden, inter)
+            up, up_w = _make_exl3_moe_bank(rng, self.num_experts, rates[0], hidden, inter)
+            down, down_w = _make_exl3_moe_bank(rng, self.num_experts, rates[1], inter, hidden)
+            model = _exl3_moe_model(
+                self.num_experts,
+                hidden,
+                inter,
+                self.top_k,
+                TensorProto.BFLOAT16,
+                (_exl3_type(rates[0]), _exl3_type(rates[1])),
+                (gate.shape[2], down.shape[2]),
+                initializers=(gate, up, down),
+            )
+            moe_node = next(node for node in model.graph.node if node.op_type == "MoEPacked")
+            moe_node.input.extend(["", "GUScale"])
+            model.graph.input.append(helper.make_tensor_value_info("GUScale", TensorProto.FLOAT, [self.num_experts]))
+            sess = _create_session(model, "CUDAExecutionProvider")
+            # Fewer than 256 routes stay on the decode kernels; these row counts leave partial route tiles.
+            for rows in (1, 3, 17):
+                with self.subTest(rates=rates, rows=rows):
+                    x = rng.normal(0.0, 0.3, size=(rows, hidden)).astype(np.float32)
+                    logits = rng.normal(0.0, 1.0, size=(rows, self.num_experts)).astype(np.float32)
+                    feeds = {
+                        "X_f32": x,
+                        "R_f32": logits,
+                        "GUScale": np.full(self.num_experts, gu_scale, dtype=np.float32),
+                    }
+                    got = sess.run(None, feeds)[0]
+                    ref = _exl3_moe_reference(
+                        x, logits, gate_w * gu_scale, up_w * gu_scale, down_w, self.top_k, TensorProto.BFLOAT16
+                    )
+                    self._check(got, ref)
+                    results[f"r{rate_idx}_{rows}"] = got
+        np.savez(output_path, **results)
+
+    def test_trellis_moe_prefill_128_route_tiles_without_pipe(self):
+        # The dispatch switches are cached at first use, so test the non-pipelined tiles in a fresh process. The CPTC
+        # test covers full and partial 128-route tiles with fractional rates, SwiGLU and SiTU.
+        _run_trellis_tests_in_subprocess(
+            (
+                "TestExl3MoEPacked.test_exl3_moe_prefill_64_route_tiles_parity",
+                "TestCptcPackedOps.test_cptc_moe_decode_and_prefill_swiglu_and_situ",
+            ),
+            {
+                "ORT_MOE_EXL3_PREFILL_PIPE": "0",
+                "ORT_MOE_CPTC_PREFILL_PIPE": "0",
+                "ORT_MOE_PACKED_PREFILL_TILE64_MIN_ROUTES": "2048",
+                "ORT_MOE_TRELLIS_PREFILL_128_MIN_ROUTES": "2048",
+            },
+        )
+
     def test_rel_paged_attention_fp16_kv_cp_async_parity(self):
         self._check_rel_paged_attention_kv_prefill_parity(TensorProto.FLOAT16, np.float16)
 
@@ -1747,9 +1978,68 @@ def _cptc_moe_reference(x, logits, gate, up, down, top_k, dtype, activation_type
     return _round_activation(out, dtype)
 
 
+def _cptc_cpu_cold_outputs(seed: int, all_resident: bool):
+    """Outputs of a small CPTC MoEPacked offload session for two fixed inputs. With all_resident the experts run on the
+    GPU, otherwise every expert runs on the CPU. The second input has a NaN in row 0 and an inf in row 2."""
+    _ensure_cuda_plugin()
+    rng = np.random.default_rng(seed)
+    num_experts, hidden, inter, top_k = (
+        TestCptcPackedOps.num_experts,
+        TestCptcPackedOps.hidden,
+        TestCptcPackedOps.inter,
+        TestCptcPackedOps.top_k,
+    )
+    raw = (
+        _make_cptc_moe_bank(rng, num_experts, 4, hidden, inter)[0],
+        _make_cptc_moe_bank(rng, num_experts, 4, hidden, inter)[0],
+        _make_cptc_moe_bank(rng, num_experts, 4, inter, hidden)[0],
+    )
+    model = _cptc_moe_model(
+        num_experts,
+        hidden,
+        inter,
+        top_k,
+        TensorProto.FLOAT16,
+        (_cptc_type(4), _cptc_type(4)),
+        (raw[0].shape[2], raw[2].shape[2]),
+        initializers=raw,
+    )
+    slot_bytes = sum(r[0].nbytes for r in raw)
+    so = ort.SessionOptions()
+    so.add_session_config_entry("session.moe.offload.mode", "required")
+    so.add_session_config_entry("session.moe.offload.placement", "adaptive")
+    so.add_session_config_entry("session.moe.offload.cpu_execution", "auto")
+    so.add_session_config_entry("session.moe.offload.async_max_tokens", "16")
+    resident = num_experts if all_resident else 0
+    so.add_session_config_entry("session.moe.offload.device_expert_bytes", str(resident * slot_bytes + 4096))
+    sess = ort.InferenceSession(model.SerializeToString(), sess_options=so, providers=["CUDAExecutionProvider"])
+    x = rng.normal(0, 0.4, (3, hidden)).astype(np.float32)
+    logits = rng.normal(0, 1, (3, num_experts)).astype(np.float32)
+    x_bad = x.copy()
+    x_bad[0, 5] = np.nan
+    x_bad[2, 200] = np.inf
+    return [sess.run(None, {"X_f32": v, "R_f32": logits})[0] for v in (x, x_bad)]
+
+
 class TestCptcPackedOps(unittest.TestCase):
     num_experts, hidden, inter, top_k = 8, 256, 384, 2
     rates = ((4, 4), (2.5, 3.5))
+
+    # Runs the CPTC MoE with every expert on the CPU (offload, nothing resident) in a fresh process, so the CPU kernel's
+    # ISA override (read once per process) takes effect. Prints the output of each input as base64 float32.
+    _CPU_COLD_RUNNER = """
+import base64, sys
+import numpy as np
+try:
+    import torch  # noqa: F401  # as in the pytest parent (conftest.py), puts the CUDA runtime DLLs on the search path
+except ImportError:
+    pass
+import test_trellis_packed_ops as t
+
+outputs = t._cptc_cpu_cold_outputs(int(sys.argv[1]), sys.argv[2] == "1")
+for out in outputs:
+    print("CPTC_COLD", base64.b64encode(np.ascontiguousarray(out, dtype=np.float32).tobytes()).decode(), flush=True)
+"""
 
     def setUp(self):
         if not os.environ.get("ORT_CUDA_PLUGIN_PATH") and "CUDAExecutionProvider" not in ort.get_available_providers():
@@ -2309,8 +2599,8 @@ class TestCptcPackedOps(unittest.TestCase):
                     )
                     sess = _create_session(model, "CUDAExecutionProvider")
                     top_k = 8 if act == "situ" else self.top_k
-                    # rows=1,5: decode; rows=160,300: 32-route & 64-route INT8 IMMA prefill
-                    for rows in (1, 5, 160, 300):
+                    # At top_k=2, 160 rows reach 32-route prefill; 1024 rows reach the 2048-route cutoff for 64-route prefill.
+                    for rows in (1, 5, 160, 1024):
                         with self.subTest(rates=rates, act=act, dtype=dtype, rows=rows):
                             x = rng.normal(0, 0.3, (rows, self.hidden)).astype(np.float32)
                             logits = rng.normal(0, 1, (rows, self.num_experts)).astype(np.float32)
@@ -2320,6 +2610,188 @@ class TestCptcPackedOps(unittest.TestCase):
                             ref = _cptc_moe_reference(x, logits, *dense, top_k, dtype, activation_type=act)
                             rel_rms = float(np.sqrt(np.mean((got - ref) ** 2) / (np.mean(ref**2) + 1e-12)))
                             self.assertLess(rel_rms, 2e-2)
+
+    def test_cptc_moe_split_fc1_decode_parity(self):
+        """hidden >= inter selects split FC1 decode kernels; compare them with the fused FC1 kernel."""
+        output_path = os.environ.get("_ORT_TRELLIS_TEST_OUTPUT")
+        if output_path is None:
+            results = {}
+            with tempfile.TemporaryDirectory() as work_dir:
+                for value in ("0", "1"):
+                    path = os.path.join(work_dir, f"{value}.npz")
+                    _run_trellis_tests_in_subprocess(
+                        (f"{type(self).__name__}.{self._testMethodName}",),
+                        {"ORT_MOE_TRELLIS_SPLIT_FC1": value, "_ORT_TRELLIS_TEST_OUTPUT": path},
+                    )
+                    with np.load(path) as outputs:
+                        results[value] = {key: outputs[key] for key in outputs.files}
+            fused, split = results["0"], results["1"]
+            self.assertEqual(fused.keys(), split.keys())
+            for case in fused:
+                with self.subTest(case=case):
+                    np.testing.assert_allclose(split[case], fused[case], rtol=1e-2, atol=1e-3)
+            return
+
+        rng = np.random.default_rng(5160)
+        hidden, inter = 512, 256
+        results = {}
+        for rate_idx, rates in enumerate(self.rates):
+            gate, gate_w = _make_cptc_moe_bank(rng, self.num_experts, rates[0], hidden, inter)
+            up, up_w = _make_cptc_moe_bank(rng, self.num_experts, rates[0], hidden, inter)
+            down, down_w = _make_cptc_moe_bank(rng, self.num_experts, rates[1], inter, hidden)
+            types = (_cptc_type(rates[0]), _cptc_type(rates[1]))
+            for act in ("swiglu", "situ"):
+                top_k = 8 if act == "situ" else self.top_k
+                for dtype in (TensorProto.FLOAT16, TensorProto.BFLOAT16):
+                    model = _cptc_moe_model(
+                        self.num_experts,
+                        hidden,
+                        inter,
+                        top_k,
+                        dtype,
+                        types,
+                        (gate.shape[2], down.shape[2]),
+                        activation_type=act,
+                    )
+                    sess = _create_session(model, "CUDAExecutionProvider")
+                    # Fewer than 256 routes stay on the decode kernels; these row counts leave partial route tiles.
+                    for rows in (1, 3, 17):
+                        with self.subTest(rates=rates, act=act, dtype=dtype, rows=rows):
+                            x = rng.normal(0, 0.3, (rows, hidden)).astype(np.float32)
+                            logits = rng.normal(0, 1, (rows, self.num_experts)).astype(np.float32)
+                            got = sess.run(None, {"X_f32": x, "R_f32": logits, "G": gate, "U": up, "D": down})[0]
+                            ref = _cptc_moe_reference(
+                                x, logits, gate_w, up_w, down_w, top_k, dtype, activation_type=act
+                            )
+                            rel_rms = float(np.sqrt(np.mean((got - ref) ** 2) / (np.mean(ref**2) + 1e-12)))
+                            self.assertLess(rel_rms, 2e-2)
+                            results[f"r{rate_idx}_{act}_{dtype}_{rows}"] = got
+        np.savez(output_path, **results)
+
+    def test_trellis_moe_prefill_extreme_channel_and_expert_scales(self):
+        rng = np.random.default_rng(5159)
+        experts, hidden, inter, rate = 8, 128, 1024, 3
+        rows = 256  # 2048 routes: select the 64-route prefill pipeline by default.
+        x = np.ones((rows, hidden), dtype=np.float32)
+        logits = np.zeros((rows, experts), dtype=np.float32)
+
+        def with_svh(bank, scale):
+            channels = bank.shape[1]
+            input_size = hidden if channels == inter else inter
+            svh_start = hidden * inter * rate // 8 + 2 * input_size
+            slab = bank.copy().reshape(experts, -1)
+            slab[:, svh_start : svh_start + 2 * channels] = np.full(channels, scale, dtype=np.float16).view(np.uint8)
+            return slab.reshape(bank.shape)
+
+        def run(sess, activations, g, u, d, gu_scale, d_scale):
+            return sess.run(
+                None,
+                {
+                    "X_f32": activations,
+                    "R_f32": logits,
+                    "G": g,
+                    "U": u,
+                    "D": d,
+                    "GUScale": np.full(experts, gu_scale, dtype=np.float32),
+                    "DScale": np.full(experts, d_scale, dtype=np.float32),
+                },
+            )[0]
+
+        for make_bank, make_model, packed_type in (
+            (_make_cptc_moe_bank, _cptc_moe_model, _cptc_type(rate)),
+            (_make_exl3_moe_bank, _exl3_moe_model, _exl3_type(rate)),
+        ):
+            with self.subTest(packed_type=packed_type):
+                gate, up = [make_bank(rng, experts, rate, hidden, inter)[0] for _ in range(2)]
+                down = make_bank(rng, experts, rate, inter, hidden)[0]
+                model = make_model(
+                    experts,
+                    hidden,
+                    inter,
+                    experts,
+                    TensorProto.BFLOAT16,
+                    (packed_type, packed_type),
+                    (gate.shape[2], down.shape[2]),
+                )
+                moe_node = next(node for node in model.graph.node if node.op_type == "MoEPacked")
+                moe_node.input.extend(["", "GUScale", "DScale"])
+                for name in ("GUScale", "DScale"):
+                    model.graph.input.append(helper.make_tensor_value_info(name, TensorProto.FLOAT, [experts]))
+                sess = _create_session(model, "CUDAExecutionProvider")
+
+                down_large = with_svh(down, 2.0**15)
+                zeros = np.zeros_like(x)
+                got_zero = run(
+                    sess, zeros, with_svh(gate, 2.0**15), with_svh(up, 2.0**15), down_large, 2.0**126, 2.0**126
+                )
+                np.testing.assert_array_equal(got_zero, zeros)
+
+                # Large gate/up outputs make the down projection overflow if svh is applied before its expert scale.
+                # Moving the same power of two between the two down scales must not change the finite result.
+                expected = run(sess, x, gate, up, with_svh(down, 1.0), 2.0**55, 2.0**-100)
+                got = run(sess, x, gate, up, down_large, 2.0**55, 2.0**-115)
+                self.assertTrue(np.isfinite(expected).all())
+                self.assertTrue(np.any(expected != 0))
+                np.testing.assert_array_equal(got, expected)
+
+                # Tiny activations make the gate/up projections underflow if the smallest fp16 svh is applied before
+                # an amplifying expert scale. Moving the same power of two into GUScale must not change the result.
+                x_tiny = np.full_like(x, 2.0**-122)
+                expected = run(sess, x_tiny, with_svh(gate, 1.0), with_svh(up, 1.0), down, 2.0**100, 1.0)
+                got = run(sess, x_tiny, with_svh(gate, 2.0**-24), with_svh(up, 2.0**-24), down, 2.0**124, 1.0)
+                self.assertTrue(np.isfinite(expected).all())
+                self.assertTrue(np.any(expected != 0))
+                np.testing.assert_array_equal(got, expected)
+
+    def test_cptc_moe_cuda_tiny_bf16_and_non_finite_activations(self):
+        """Exercise CUDA MoEPacked CPTC decode (CptcDecodeStageInt8) and 32/64-route prefill
+        (CptcRotateAndPackBlock128Int8) on tiny BF16 activations where 127 / amax overflows float32
+        (both FC1 input at ~2^-122 and FC2 input after SwiGLU at ~2^-61) and non-finite prefill rows."""
+        rng = np.random.default_rng(5158)
+        for rates in ((2.5, 3.5), (3, 4)):
+            raw, dense = self._banks(rng, rates)
+            types = (_cptc_type(rates[0]), _cptc_type(rates[1]))
+            model = _cptc_moe_model(
+                self.num_experts,
+                self.hidden,
+                self.inter,
+                self.top_k,
+                TensorProto.BFLOAT16,
+                types,
+                (raw[0].shape[2], raw[2].shape[2]),
+                activation_type="swiglu",
+            )
+            sess = _create_session(model, "CUDAExecutionProvider")
+            # rows=1,5: decode; rows=160,300: 32-route & 64-route INT8 IMMA prefill
+            for rows in (1, 5, 160, 300):
+                logits = rng.normal(0, 1, (rows, self.num_experts)).astype(np.float32)
+                for exp_pow in (-122, -61):
+                    with self.subTest(case="tiny_bf16", rates=rates, rows=rows, exp_pow=exp_pow):
+                        x_tiny = np.zeros((rows, self.hidden), dtype=np.float32)
+                        x_tiny[:, 0] = np.ldexp(1.0, exp_pow)
+                        x_tiny[:, 128] = -np.ldexp(1.0, exp_pow)
+                        got = sess.run(None, {"X_f32": x_tiny, "R_f32": logits, "G": raw[0], "U": raw[1], "D": raw[2]})[
+                            0
+                        ]
+                        ref = _cptc_moe_reference(x_tiny, logits, *dense, self.top_k, TensorProto.BFLOAT16)
+                        self.assertTrue(np.all(np.isfinite(got)))
+                        np.testing.assert_allclose(got, ref, rtol=5e-2, atol=1e-30)
+
+                if rows >= 160:
+                    x_clean = rng.normal(0, 0.3, (rows, self.hidden)).astype(np.float32)
+                    clean_out = sess.run(
+                        None, {"X_f32": x_clean, "R_f32": logits, "G": raw[0], "U": raw[1], "D": raw[2]}
+                    )[0]
+                    for bad_val in (np.nan, np.inf):
+                        with self.subTest(case="non_finite_prefill", rates=rates, rows=rows, bad=float(bad_val)):
+                            x_bad = x_clean.copy()
+                            x_bad[0, 17] = np.float32(bad_val)
+                            got_bad = sess.run(
+                                None, {"X_f32": x_bad, "R_f32": logits, "G": raw[0], "U": raw[1], "D": raw[2]}
+                            )[0]
+                            self.assertFalse(np.any(np.isfinite(got_bad[0])))
+                            self.assertTrue(np.all(np.isfinite(got_bad[1:])))
+                            np.testing.assert_array_equal(got_bad[1:], clean_out[1:])
 
     def test_cptc_moe_offload_cpu_cold_experts(self):
         rng = np.random.default_rng(5155)
@@ -2389,6 +2861,45 @@ class TestCptcPackedOps(unittest.TestCase):
                     self.assertFalse(np.any(np.isfinite(got[0])))
                     if m > 1:
                         self.assertTrue(np.all(np.isfinite(got[1:])))
+
+    def _run_cpu_cold(self, isa, all_resident=False):
+        env = dict(os.environ)
+        env["ORT_MOE_PACKED_CPTC_CPU_ISA"] = isa
+        proc = subprocess.run(
+            [sys.executable, "-c", self._CPU_COLD_RUNNER, "5157", "1" if all_resident else "0"],
+            cwd=os.path.dirname(os.path.abspath(__file__)),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        outs = [
+            np.frombuffer(base64.b64decode(line.split()[1]), dtype=np.float32).reshape(3, self.hidden)
+            for line in proc.stdout.splitlines()
+            if line.startswith("CPTC_COLD ")
+        ]
+        self.assertEqual(len(outs), 2, proc.stdout)
+        return outs
+
+    def test_cptc_moe_cpu_isa_paths_share_int8_arithmetic(self):
+        """Every CPU kernel (forced scalar, AVX2, AVX-VNNI, AVX-512; unavailable ISAs fall back to AVX2) reads the same
+        INT8 activations as CUDA, so the CPU paths agree up to float summation order and the host CPU does not change
+        the result. A non-finite input makes its row non-finite on every CPU path and on CUDA."""
+        results = {isa: self._run_cpu_cold(isa) for isa in ("scalar", "avx2", "avxvnni", "avx512")}
+        results["cuda"] = self._run_cpu_cold("", all_resident=True)
+        base = results["scalar"][0]
+
+        def rel_rms(a, b):
+            return float(np.sqrt(np.mean((a - b) ** 2) / (np.mean(b**2) + 1e-12)))
+
+        for name, (out, bad) in results.items():
+            with self.subTest(path=name):
+                # Without shared INT8 activations the scalar FP32 path differed from the SIMD paths by ~6e-3.
+                self.assertLess(rel_rms(out, base), 1e-2 if name == "cuda" else 1e-3)
+                self.assertFalse(np.all(np.isfinite(bad[0])), "NaN input row must stay non-finite")
+                self.assertFalse(np.all(np.isfinite(bad[2])), "inf input row must stay non-finite")
+                np.testing.assert_array_equal(bad[1], out[1])
 
 
 if __name__ == "__main__":

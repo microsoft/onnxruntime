@@ -81,8 +81,9 @@ __global__ void __launch_bounds__(kFusedRouteThreads) FusedSoftmaxTopKMapsKernel
   const int k = K > 0 ? K : k_runtime;
   int active_rows = num_rows;
   if (d_active_rows != nullptr) {
-    const int cap = static_cast<int>((*d_active_rows) & 0xFF);
-    if (cap > 0 && cap < num_rows) active_rows = cap;
+    // Compare the full 64-bit count: truncating it could turn an out-of-range count into a short prefix.
+    const int64_t cap = *d_active_rows;
+    if (cap > 0 && cap < static_cast<int64_t>(num_rows)) active_rows = static_cast<int>(cap);
   }
   __shared__ int s_key[kFusedRouteMaxRows * kFusedRouteMaxK];
   __shared__ int s_sorted[256];
@@ -255,8 +256,9 @@ __global__ void __launch_bounds__(kFusedRoute256Threads) FusedSoftmaxTopKMaps256
   const int k = K > 0 ? K : k_runtime;
   int active_rows = num_rows;
   if (d_active_rows != nullptr) {
-    const int cap = static_cast<int>((*d_active_rows) & 0xFF);
-    if (cap > 0 && cap < num_rows) active_rows = cap;
+    // Compare the full 64-bit count: truncating it could turn an out-of-range count into a short prefix.
+    const int64_t cap = *d_active_rows;
+    if (cap > 0 && cap < static_cast<int64_t>(num_rows)) active_rows = static_cast<int>(cap);
   }
   __shared__ int s_key[kFusedRoute256MaxRows * kFusedRoute256MaxK];
   __shared__ int s_sorted[256];

@@ -90,25 +90,32 @@ Node* TryMatchEqualLastAxisSplit(Graph& graph, const Node& quick_gelu_node, cons
     return nullptr;
   }
 
+  // Equal explicit sizes only prove the halves are equal when their sum is the input width. With a symbolic width a
+  // mismatched input would make Split fail at run time but SwiGLU succeed, so keep Split unless the width is known.
+  const auto& gate_last_dim = gate_shape->dim(rank - 1);
+  const auto& packed_last_dim = packed_shape->dim(rank - 1);
+  const auto explicit_halves_cover_input = [&](int64_t half) {
+    return half >= 0 && utils::HasDimValue(packed_last_dim) && packed_last_dim.dim_value() == 2 * half;
+  };
+
   if (split_inputs.size() >= 2 && split_inputs[1] != nullptr && split_inputs[1]->Exists()) {
     InlinedVector<int64_t> split_sizes;
     if (!optimizer_utils::AppendTensorFromInitializer(graph, *split_inputs[1], split_sizes, /*require_constant=*/true) ||
-        split_sizes.size() != 2 || split_sizes[0] < 0 || split_sizes[0] != split_sizes[1]) {
+        split_sizes.size() != 2 || split_sizes[0] != split_sizes[1] || !explicit_halves_cover_input(split_sizes[0])) {
       return nullptr;
     }
     return split_node;
   }
 
   if (const auto* split_attr = graph_utils::GetNodeAttribute(*split_node, "split"); split_attr != nullptr) {
-    if (split_attr->ints_size() != 2 || split_attr->ints(0) < 0 || split_attr->ints(0) != split_attr->ints(1)) {
+    if (split_attr->ints_size() != 2 || split_attr->ints(0) != split_attr->ints(1) ||
+        !explicit_halves_cover_input(split_attr->ints(0))) {
       return nullptr;
     }
     return split_node;
   }
 
   // Split-18 without an explicit `split` input divides into equal halves iff the split dimension is even.
-  const auto& gate_last_dim = gate_shape->dim(rank - 1);
-  const auto& packed_last_dim = packed_shape->dim(rank - 1);
   if (utils::HasDimValue(packed_last_dim)) {
     if (packed_last_dim.dim_value() < 0 || packed_last_dim.dim_value() % 2 != 0) {
       return nullptr;

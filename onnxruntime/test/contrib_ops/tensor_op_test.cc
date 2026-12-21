@@ -123,6 +123,20 @@ TEST(ImageScalerContribOpTest, ImageScalerEmptyBias) {
            {kTensorrtExecutionProvider});
 }
 
+TEST(ImageScalerContribOpTest, ImageScalerRejectsExtraTrailingDims) {
+  // A zero-sized trailing dimension makes the input empty; it must not be read as a full [N,C,H,W] tensor.
+  OpTester test("ImageScaler");
+  test.AddAttribute("scale", 2.0f);
+  test.AddAttribute("bias", std::vector<float>{1.0f, 2.0f});
+  test.AddInput<float>("input", {1, 2, 2, 2, 0}, std::vector<float>{});
+  test.AddOutput<float>("output", {1, 2, 2, 2, 0}, std::vector<float>{});
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCpuExecutionProvider());
+  test.Run(OpTester::ExpectResult::kExpectFailure,
+           "Input is expected to have four dimensions corresponding to [N,C,H,W], got 5",
+           {}, nullptr, &execution_providers);
+}
+
 void MeanVarianceNormalizationAcrossChannels(bool across_channels, bool normalize_variance) {
   constexpr int64_t N = 2, C = 2, H = 2, W = 3;
   constexpr int64_t one = 1;

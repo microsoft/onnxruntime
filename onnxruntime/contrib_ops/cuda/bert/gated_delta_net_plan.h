@@ -288,8 +288,10 @@ inline Plan SelectPlan(const Descriptor& desc, size_t smem_per_block_optin) {
     // BT=32 fits both K1 (50.9 KB) and K2 with dvb=32 (69.7 KB), saturating all SMs during prepare
     // and cutting the scan's per-chunk serial dependency chain by >2x for long small-batch prefills.
     // Keep SM121 (integrated LPDDR5X) on the fused SMEM chunked path to avoid workspace traffic.
+    // Ada (SM 8.9, 99 KB opt-in smem, 128 SMs) fits the same tiles and gains the same prepare parallelism.
     const int64_t longest_seq = (desc.total_tokens + batch - 1) / batch;
-    const bool is_sm120_discrete = desc.sm_major == 12 && desc.sm_minor == 0;
+    const bool is_sm120_discrete =
+        (desc.sm_major == 12 && desc.sm_minor == 0) || (desc.sm_major == 8 && desc.sm_minor == 9);
     const bool auto_split_sm120 = desc.preferred_engine == Engine::kAuto &&
                                   is_sm120_discrete &&
                                   longest_seq >= 1024 &&
@@ -319,7 +321,9 @@ inline Plan SelectPlan(const Descriptor& desc, size_t smem_per_block_optin) {
           const size_t per_chunk = tile * static_cast<size_t>(batch) * desc.num_heads_v;
           const size_t carry_bytes = sizeof(float) * static_cast<size_t>(batch) *
                                      desc.num_heads_v * desc.head_size_v * desc.head_size_qk;
-          const int64_t longest = longest_seq;
+          // Ragged rows can be longer than the average; size by total_tokens (an upper bound on
+          // the longest row) so no tail chunk is skipped. Must match LaunchGatedDeltaNetSplitBT.
+          const int64_t longest = desc.ragged ? desc.total_tokens : longest_seq;
           const int total_chunks = static_cast<int>((longest + bt - 1) / bt);
           const size_t kWorkspaceCap = 64u << 20;
           const bool needs_multi_pass =
