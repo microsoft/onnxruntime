@@ -130,6 +130,53 @@ struct DsaKvHotCacheState {
   ~DsaKvHotCacheState();
 };
 
+struct DsaCptcDenseCacheState {
+  int device_id = -1;
+  int allocated_batch = 0;
+  int capacity = 0;
+  int head_size = 0;
+  int kv_heads = 0;
+  std::array<const void*, 4> binding{};
+  DsaCptcDenseCache cache{};
+  cudaEvent_t ready = nullptr;
+  bool recorded = false;
+  bool usable = true;
+
+  static void FreeCache(int dev_id, DsaCptcDenseCache& c) noexcept {
+    int prev = 0;
+    const bool restore = (dev_id >= 0 && cudaGetDevice(&prev) == cudaSuccess && prev != dev_id);
+    if (restore) static_cast<void>(cudaSetDevice(dev_id));
+    auto safe_free = [](void*& p) {
+      if (p != nullptr) {
+        if (cudaFree(p) != cudaSuccess) static_cast<void>(cudaGetLastError());
+        p = nullptr;
+      }
+    };
+    safe_free(c.sink_key);
+    safe_free(c.sink_value);
+    safe_free(c.ring_key);
+    safe_free(c.ring_value);
+    auto safe_free_int = [&](int32_t*& p) {
+      void* raw = p;
+      safe_free(raw);
+      p = nullptr;
+    };
+    safe_free_int(c.sealed_end);
+    safe_free_int(c.committed_length);
+    if (restore) static_cast<void>(cudaSetDevice(prev));
+  }
+
+  void ReleaseCurrent() noexcept {
+    FreeCache(device_id, cache);
+    allocated_batch = 0;
+  }
+
+  ~DsaCptcDenseCacheState() {
+    ReleaseCurrent();
+    if (ready != nullptr) static_cast<void>(CUDA_CALL(cudaEventDestroy(ready)));
+  }
+};
+
 namespace {
 
 struct DevicePrefillStageEntry {
@@ -515,6 +562,12 @@ DynamicSparseAttention<T>::DynamicSparseAttention(const OpKernelInfo& info)
                            v_codec.kind == kv_cache::KvSideCodecKind::kNvfp4G16Fp8 && v_codec.rotate_hadamard;
       const bool is_nvfp4 = k_codec.kind == kv_cache::KvSideCodecKind::kNvfp4G16Fp8 && k_codec.rotate_hadamard &&
                             v_codec.kind == kv_cache::KvSideCodecKind::kNvfp4G16Fp8 && v_codec.rotate_hadamard;
+      const bool is_k4v4_cptc = k_codec.kind == kv_cache::KvSideCodecKind::kCptc4L10Bms16Fp16 && k_codec.rotate_rht &&
+                                v_codec.kind == kv_cache::KvSideCodecKind::kCptc4L10Bms16Fp16 && v_codec.rotate_rht;
+      const bool is_k4v2_cptc = k_codec.kind == kv_cache::KvSideCodecKind::kCptc4L10Bms16Fp16 && k_codec.rotate_rht &&
+                                v_codec.kind == kv_cache::KvSideCodecKind::kCptc2L10Bms16Fp16 && v_codec.rotate_rht;
+      const bool is_k2v2_cptc = k_codec.kind == kv_cache::KvSideCodecKind::kCptc2L10Bms16Fp16 && k_codec.rotate_rht &&
+                                v_codec.kind == kv_cache::KvSideCodecKind::kCptc2L10Bms16Fp16 && v_codec.rotate_rht;
 #if !(defined(USE_FP8_KV_CACHE) && !defined(DISABLE_FLOAT8_TYPES) && defined(USE_INT4_KV_CACHE))
       if (is_k8v4) {
         ORT_NOT_IMPLEMENTED(
@@ -523,9 +576,9 @@ DynamicSparseAttention<T>::DynamicSparseAttention(const OpKernelInfo& info)
       }
 #endif
 #if !defined(USE_INT4_KV_CACHE)
-      if (is_nvfp4) {
+      if (is_nvfp4 || is_k4v4_cptc || is_k4v2_cptc || is_k2v2_cptc) {
         ORT_NOT_IMPLEMENTED(
-            "DynamicSparseAttention (CUDA): nvfp4_g16 needs packed 4-bit KV caches, which are not "
+            "DynamicSparseAttention (CUDA): nvfp4_g16 / CPTC presets need packed KV caches, which are not "
             "enabled in this build.");
       }
 #endif
@@ -533,17 +586,24 @@ DynamicSparseAttention<T>::DynamicSparseAttention(const OpKernelInfo& info)
         dynamic_kv_mode_ = DsaDynamicKvMode::kK8V4;
       } else if (is_nvfp4) {
         dynamic_kv_mode_ = DsaDynamicKvMode::kNvfp4G16;
+      } else if (is_k4v4_cptc) {
+        dynamic_kv_mode_ = DsaDynamicKvMode::kK4V4Cptc;
+      } else if (is_k4v2_cptc) {
+        dynamic_kv_mode_ = DsaDynamicKvMode::kK4V2Cptc;
+      } else if (is_k2v2_cptc) {
+        dynamic_kv_mode_ = DsaDynamicKvMode::kK2V2Cptc;
       } else {
         auto side_ok = [&](const kv_cache::KvSideCodecInfo& codec) {
           const int32_t storage = kv_cache::KvSideCodecStorageType(codec.kind);
-          return !codec.rotate_hadamard &&
+          return !codec.rotate_hadamard && !codec.rotate_rht &&
                  ((codec.kind == kv_cache::KvSideCodecKind::kInt8StaticFp32 && codec.static_per_channel) ||
                   storage == kIoType || storage == kv_cache::kDataTypeFloat16);
         };
         if ((!k_fmt.IsAuto() && !side_ok(k_codec)) || (!v_fmt.IsAuto() && !side_ok(v_codec))) {
           ORT_NOT_IMPLEMENTED("DynamicSparseAttention (CUDA): k_cache_format='", k_spec, "' v_cache_format='", v_spec,
                               "' is not implemented; supported formats are native (activation type or fp16), "
-                              "int8 with fp32 PER_CHANNEL scales, k8v4, and nvfp4_g16.");
+                              "int8 with fp32 PER_CHANNEL scales, k8v4, nvfp4_g16, k4v4_cptc, k4v2_cptc, ",
+                              "and k2v2_cptc.");
         }
         if (!k_fmt.IsAuto()) expected_k_storage_type_ = kv_cache::KvSideCodecStorageType(k_codec.kind);
         if (!v_fmt.IsAuto()) expected_v_storage_type_ = kv_cache::KvSideCodecStorageType(v_codec.kind);
@@ -576,7 +636,7 @@ DynamicSparseAttention<T>::DynamicSparseAttention(const OpKernelInfo& info)
     };
     ORT_ENFORCE(!has_output(4) && !has_output(5),
                 "DynamicSparseAttention: present_key_side / present_value_side are produced only by the dynamic KV "
-                "formats (k8v4, nvfp4_g16).");
+                "formats (k8v4, nvfp4_g16, k4v4_cptc, k4v2_cptc, k2v2_cptc).");
   }
   kv_stream_log_ =
       ParseEnvironmentVariableWithDefault<int>("ORT_DSA_KV_STREAM_LOG", 0) != 0 ||
@@ -689,7 +749,8 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
     } else {
       ORT_RETURN_IF_NOT(past_key->IsDataType<uint8_t>() && past_value->IsDataType<uint8_t>() &&
                             key_scale->IsDataType<uint8_t>() && value_scale->IsDataType<uint8_t>(),
-                        "DynamicSparseAttention: nvfp4_g16 requires uint8 past_key, past_value, key_side, value_side.");
+                        "DynamicSparseAttention: nvfp4_g16 and the CPTC formats require uint8 past_key, past_value, ",
+                        "key_side, value_side.");
     }
     ORT_RETURN_IF_NOT((query->IsDataType<T>() || query_fp16) &&
                           (key == nullptr || key->IsDataType<T>() || key_fp16) &&
@@ -722,8 +783,13 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
     const int64_t denom = key == nullptr ? (static_cast<int64_t>(num_heads_) + 2LL * kv_num_heads_) : num_heads_;
     if (denom > 0 && q_width % denom == 0) {
       const int hs = static_cast<int>(q_width / denom);
-      expected_past_key_width = (dynamic_kv_mode_ == DsaDynamicKvMode::kK8V4) ? hs : (hs / 2);
-      expected_past_value_width = hs / 2;
+      expected_past_key_width = (dynamic_kv_mode_ == DsaDynamicKvMode::kK8V4)       ? hs
+                                : (dynamic_kv_mode_ == DsaDynamicKvMode::kK2V2Cptc) ? (hs / 4)
+                                                                                    : (hs / 2);
+      expected_past_value_width = (dynamic_kv_mode_ == DsaDynamicKvMode::kK4V2Cptc ||
+                                   dynamic_kv_mode_ == DsaDynamicKvMode::kK2V2Cptc)
+                                      ? (hs / 4)
+                                      : (hs / 2);
     }
   }
 
@@ -749,9 +815,18 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
     ORT_RETURN_IF_NOT(parameters.head_size == 32 || parameters.head_size == 64 ||
                           parameters.head_size == 128 || parameters.head_size == 256,
                       "DynamicSparseAttention: dynamic KV formats require head_size in {32, 64, 128, 256}.");
+    auto cptc_side_extent = [](int hs) -> int64_t {
+      const int64_t block_bytes = static_cast<int64_t>(kDsaCptcBlockSize) * 2 + (hs / 2) + 4;
+      const int64_t per_row = (block_bytes + kDsaCptcBlockSize - 1) / kDsaCptcBlockSize;
+      return (per_row + 3) & ~int64_t{3};
+    };
     const int64_t k_side_extent =
-        (dynamic_kv_mode_ == DsaDynamicKvMode::kK8V4) ? 1 : (parameters.head_size / 16);
-    const int64_t v_side_extent = parameters.head_size / 16;
+        (dynamic_kv_mode_ == DsaDynamicKvMode::kK8V4) ? 1
+        : IsDsaCptcMode(dynamic_kv_mode_)             ? cptc_side_extent(parameters.head_size)
+                                                      : (parameters.head_size / 16);
+    const int64_t v_side_extent =
+        IsDsaCptcMode(dynamic_kv_mode_) ? cptc_side_extent(parameters.head_size)
+                                        : (parameters.head_size / 16);
     const TensorShape expected_k_side({parameters.batch_size, parameters.kv_num_heads,
                                        parameters.cache_capacity, k_side_extent});
     const TensorShape expected_v_side({parameters.batch_size, parameters.kv_num_heads,
@@ -777,10 +852,16 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
   ORT_RETURN_IF_NOT(output != nullptr, "DynamicSparseAttention: output is required.");
 
   const int64_t present_key_width =
-      dynamic_kv ? ((dynamic_kv_mode_ == DsaDynamicKvMode::kK8V4) ? parameters.head_size : (parameters.head_size / 2))
+      dynamic_kv ? ((dynamic_kv_mode_ == DsaDynamicKvMode::kK8V4)       ? parameters.head_size
+                    : (dynamic_kv_mode_ == DsaDynamicKvMode::kK2V2Cptc) ? (parameters.head_size / 4)
+                                                                        : (parameters.head_size / 2))
                  : parameters.head_size;
   const int64_t present_value_width =
-      dynamic_kv ? (parameters.head_size / 2) : parameters.head_size;
+      dynamic_kv ? ((dynamic_kv_mode_ == DsaDynamicKvMode::kK4V2Cptc ||
+                     dynamic_kv_mode_ == DsaDynamicKvMode::kK2V2Cptc)
+                        ? (parameters.head_size / 4)
+                        : (parameters.head_size / 2))
+                 : parameters.head_size;
   TensorShape present_key_shape({parameters.batch_size, parameters.kv_num_heads,
                                  parameters.cache_capacity, present_key_width});
   TensorShape present_value_shape({parameters.batch_size, parameters.kv_num_heads,
@@ -1251,6 +1332,86 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
     }
   }
 
+  std::unique_lock<std::mutex> cptc_lock;
+  IAllocatorUniquePtr<int32_t> cptc_effective_seqlens;
+  if (IsDsaCptcMode(dynamic_kv_mode_)) {
+    ORT_RETURN_IF_NOT(stream_cap_status == cudaStreamCaptureStatusNone,
+                      "DynamicSparseAttention: SealKV CPTC does not support CUDA graph capture.");
+    ORT_RETURN_IF_NOT(data.past_key == data.present_key && data.past_value == data.present_value &&
+                          key_scale->DataRaw() == data.key_side && value_scale->DataRaw() == data.value_side,
+                      "DynamicSparseAttention: SealKV CPTC requires in-place K/V and side-plane bindings.");
+    cptc_lock = std::unique_lock<std::mutex>(hot_cache_mutex_);
+    if (!cptc_dense_state_) {
+      cptc_dense_state_ = std::make_unique<DsaCptcDenseCacheState>();
+    }
+    auto& st = *cptc_dense_state_;
+    ORT_RETURN_IF_NOT(st.usable, "DynamicSparseAttention: SealKV CPTC completion event failed.");
+    int dev_id = 0;
+    CUDA_RETURN_IF_ERROR(cudaGetDevice(&dev_id));
+    if (st.ready == nullptr) {
+      CUDA_RETURN_IF_ERROR(cudaEventCreateWithFlags(&st.ready, cudaEventDisableTiming));
+      st.device_id = dev_id;
+    }
+    ORT_RETURN_IF_NOT(st.device_id == dev_id, "DynamicSparseAttention: SealKV CPTC cannot change devices.");
+    if (st.recorded) CUDA_RETURN_IF_ERROR(cudaStreamWaitEvent(stream, st.ready, 0));
+    const std::array<const void*, 4> binding{data.past_key, data.past_value, data.key_side, data.value_side};
+    const bool same_cache = st.allocated_batch == parameters.batch_size && st.device_id == dev_id &&
+                            st.binding == binding && st.capacity == parameters.cache_capacity &&
+                            st.head_size == parameters.head_size && st.kv_heads == parameters.kv_num_heads;
+    const size_t row_bytes = SafeInt<size_t>(parameters.batch_size) * sizeof(int32_t);
+    if (!same_cache) {
+      st.ReleaseCurrent();
+      st.device_id = dev_id;
+      const int alloc_batch = parameters.batch_size;
+      const size_t sink_bytes = SafeInt<size_t>(alloc_batch) * parameters.kv_num_heads *
+                                kDsaCptcSinkTokens * parameters.head_size * sizeof(BFloat16);
+      const size_t ring_bytes = SafeInt<size_t>(alloc_batch) * parameters.kv_num_heads *
+                                kDsaCptcRingTokens * parameters.head_size * sizeof(BFloat16);
+      auto alloc_or_fail = [&](void** ptr, size_t bytes) -> Status {
+        const cudaError_t err = cudaMalloc(ptr, bytes);
+        if (err != cudaSuccess) {
+          st.ReleaseCurrent();
+          return CUDA_CALL(err);
+        }
+        return Status::OK();
+      };
+      ORT_RETURN_IF_ERROR(alloc_or_fail(&st.cache.sink_key, sink_bytes));
+      ORT_RETURN_IF_ERROR(alloc_or_fail(&st.cache.sink_value, sink_bytes));
+      ORT_RETURN_IF_ERROR(alloc_or_fail(&st.cache.ring_key, ring_bytes));
+      ORT_RETURN_IF_ERROR(alloc_or_fail(&st.cache.ring_value, ring_bytes));
+      void* se_ptr = nullptr;
+      ORT_RETURN_IF_ERROR(alloc_or_fail(&se_ptr, row_bytes));
+      st.cache.sealed_end = reinterpret_cast<int32_t*>(se_ptr);
+      void* committed_ptr = nullptr;
+      ORT_RETURN_IF_ERROR(alloc_or_fail(&committed_ptr, row_bytes));
+      st.cache.committed_length = reinterpret_cast<int32_t*>(committed_ptr);
+      // -1 marks every row uninitialized, so only a step starting at position zero is accepted.
+      const cudaError_t init_err = cudaMemsetAsync(st.cache.committed_length, 0xFF, row_bytes, stream);
+      if (init_err != cudaSuccess) {
+        st.ReleaseCurrent();
+        return CUDA_CALL(init_err);
+      }
+
+      st.allocated_batch = alloc_batch;
+      st.capacity = parameters.cache_capacity;
+      st.head_size = parameters.head_size;
+      st.kv_heads = parameters.kv_num_heads;
+      st.binding = binding;
+    }
+    // Lifecycle and rollback checks run on the device so a step never waits for the host. A rejected row keeps its
+    // window and cursor, and its output is NaN (and validation_status, when connected, reports the error).
+    cptc_effective_seqlens = GetScratchBuffer<int32_t>(parameters.batch_size, GetComputeStream(context));
+    ORT_RETURN_IF_ERROR(LaunchDsaCptcPreflight(
+        stream, st.cache, data.seqlens_k, cptc_effective_seqlens.get(), validation_error, parameters.batch_size,
+        parameters.sequence_length, parameters.kv_num_heads, parameters.head_size, parameters.cache_capacity,
+        /*require_all_rows_valid=*/strict_validation_));
+    if (strict_validation_) {
+      ORT_RETURN_IF_ERROR(ReadDynamicSparseAttentionValidationStatus(stream, validation_error));
+    }
+    data.seqlens_k = cptc_effective_seqlens.get();
+    data.cptc_dense_cache = &st.cache;
+  }
+
   const size_t attention_workspace_elements =
       GetDynamicSparseAttentionWorkspaceSize(
           parameters, sizeof(CudaT), GetDeviceProp().sharedMemPerBlock, quantized_cache, fp16_cache,
@@ -1273,6 +1434,33 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
   Status launch_status = LaunchDynamicSparseAttention<CudaT>(
       stream, parameters, data, initialize_key_cache, initialize_value_cache, GetDeviceProp(),
       allocate_union_workspace);
+  if (cptc_lock.owns_lock()) {
+    auto& st = *cptc_dense_state_;
+    Status commit_status;
+    if (launch_status.IsOK()) {
+      commit_status = LaunchDsaCptcCommit<CudaT>(
+          stream, st.cache, cptc_effective_seqlens.get(), data.output, parameters.batch_size,
+          SafeInt<int64_t>(parameters.sequence_length) * parameters.query_hidden_size, data.active_rows,
+          parameters.sequence_length);
+    }
+    if (!launch_status.IsOK() || !commit_status.IsOK()) {
+      // A partially enqueued step leaves the window undefined; require the next step to restart at position zero.
+      const size_t row_bytes = SafeInt<size_t>(parameters.batch_size) * sizeof(int32_t);
+      if (cudaMemsetAsync(st.cache.committed_length, 0xFF, row_bytes, stream) != cudaSuccess) {
+        static_cast<void>(cudaGetLastError());
+        st.usable = false;
+      }
+    }
+    const auto completion = cudaEventRecord(st.ready, stream);
+    st.usable = st.usable && completion == cudaSuccess;
+    if (completion == cudaSuccess) {
+      st.recorded = true;
+    } else {
+      static_cast<void>(CUDA_CALL(cudaStreamSynchronize(stream)));
+    }
+    CUDA_RETURN_IF_ERROR(completion);
+    ORT_RETURN_IF_ERROR(commit_status);
+  }
   if (locked_stage_entry != nullptr) {
     if (cudaEventRecord(locked_stage_entry->ready_event, stream) != cudaSuccess) {
       static_cast<void>(cudaGetLastError());

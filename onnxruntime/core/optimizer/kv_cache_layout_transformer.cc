@@ -487,6 +487,21 @@ std::string CheckKernelRequirements(const Node& node, const DerivedGeometry& geo
     if (HasInput(node, 23)) {
       return "speculative tree verification (tree_parent_ids) is not implemented with runtime KV formats";
     }
+    if (pair.k.encoding == KvEncoding::kCptc || pair.v.encoding == KvEncoding::kCptc) {
+      if (HasInput(node, 10)) {
+        return "SealKV CPTC on PagedAttention does not support slot_mapping (block_table + past_seqlens required)";
+      }
+      if (HasInput(node, 3)) {
+        const NodeArg* kc = node.InputDefs()[3];
+        if (kc != nullptr && kc->Shape() != nullptr && kc->Shape()->dim_size() == 4 &&
+            kc->Shape()->dim(1).has_dim_value()) {
+          const int64_t blk = kc->Shape()->dim(1).dim_value();
+          if (blk < 16 || (blk % 16) != 0) {
+            return "SealKV CPTC on PagedAttention requires block_size to be a positive multiple of 16";
+          }
+        }
+      }
+    }
     if (GetStringAttr(node, "kv_cache_layout", "SEPARATE") == "LATENT") {
       return "kv_cache_layout=LATENT is not implemented with runtime KV formats";
     }
@@ -496,6 +511,10 @@ std::string CheckKernelRequirements(const Node& node, const DerivedGeometry& geo
     }
   }
   if (op == "DynamicSparseAttention") {
+    if ((pair.k.encoding == KvEncoding::kCptc || pair.v.encoding == KvEncoding::kCptc) &&
+        (!HasOutput(node, 1) || !HasOutput(node, 2))) {
+      return "SealKV CPTC on DynamicSparseAttention requires both present-cache outputs for in-place K/V bindings";
+    }
     auto is_dynamic = [](const KvFormat& f) {
       return f.scale.granularity == KvQuantGranularity::kPerTokenHead ||
              f.scale.granularity == KvQuantGranularity::kPerGroup;
@@ -503,8 +522,8 @@ std::string CheckKernelRequirements(const Node& node, const DerivedGeometry& geo
     if ((is_dynamic(pair.k) || is_dynamic(pair.v)) &&
         (GetStringAttr(node, "attention_mode", "selected_only") != "selected_only" ||
          GetStringAttr(node, "selected_kv_source", "main") != "main")) {
-      return "dynamic KV formats (k8v4, nvfp4_g16) support only attention_mode='selected_only' with "
-             "selected_kv_source='main'";
+      return "dynamic KV formats (k8v4, nvfp4_g16, k4v4_cptc, k4v2_cptc, k2v2_cptc) support only "
+             "attention_mode='selected_only' with selected_kv_source='main'";
     }
     // The CUDA kernel takes query/key/value of its activation type T (the output type) or FP16; FP16 inputs for other
     // activations need a dynamic format or FP16/INT8 caches.
@@ -878,7 +897,8 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
       plan.rewrite_k = !k_already;
       plan.rewrite_v = !v_already;
     }
-    if (!plan.RetypesCache()) {
+    // A recent-token window is checked against the kernel even when the cache types already match the request.
+    if (!plan.RetypesCache() && !pair.window.has_value()) {
       return Status::OK();
     }
 
@@ -912,6 +932,9 @@ Status KvCacheLayoutTransformer::ApplyImpl(Graph& graph, bool& modified, int gra
                               << "' unchanged: " << reason;
         return skip();
       }
+    }
+    if (!plan.RetypesCache()) {
+      return Status::OK();
     }
 
     if (dry_run) {

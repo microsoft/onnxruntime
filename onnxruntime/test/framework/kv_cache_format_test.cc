@@ -167,17 +167,81 @@ TEST(KvCacheFormatTest, PresetAliases) {
     ASSERT_TRUE(ResolveKvPreset(names[1], canonical));
     EXPECT_EQ(alias, canonical);
   }
+  // Verify k2v2_cptc symmetric 2-bit canonical round-trip and block-structured side-plane layout at head_dim=256.
+  {
+    KvCacheFormatPair cptc22;
+    ASSERT_TRUE(ResolveKvPreset("k2v2_cptc", cptc22));
+    ASSERT_TRUE(cptc22.window.has_value());
+    const std::string pair_s = KvFormatPairToString(cptc22);
+    KvCacheFormatPair parsed_pair;
+    std::string err;
+    ASSERT_TRUE(ParseKvFormatPair(pair_s, parsed_pair, err)) << err;
+    EXPECT_EQ(parsed_pair, cptc22);
+    const auto k_lay = cptc22.k.Layout(256, kDataTypeBFloat16);
+    const auto v_lay = cptc22.v.Layout(256, kDataTypeBFloat16);
+    EXPECT_EQ(k_lay.data_type, kDataTypeUint8);
+    EXPECT_EQ(k_lay.data_extent, 64);
+    EXPECT_EQ(k_lay.side_type, kDataTypeUint8);
+    EXPECT_EQ(k_lay.side_extent, 12);
+    EXPECT_EQ(k_lay.PhysicalBytes(), 76U);
+    EXPECT_EQ(v_lay.data_type, kDataTypeUint8);
+    EXPECT_EQ(v_lay.data_extent, 64);
+    EXPECT_EQ(v_lay.side_type, kDataTypeUint8);
+    EXPECT_EQ(v_lay.side_extent, 12);
+    EXPECT_EQ(v_lay.PhysicalBytes(), 76U);
+  }
+  // Verify k4v2_cptc asymmetric canonical round-trip and block-structured side-plane layout at head_dim=256.
+  {
+    KvCacheFormatPair cptc2;
+    ASSERT_TRUE(ResolveKvPreset("k4v2_cptc", cptc2));
+    ASSERT_TRUE(cptc2.window.has_value());
+    const std::string pair_s = KvFormatPairToString(cptc2);
+    KvCacheFormatPair parsed_pair;
+    std::string err;
+    ASSERT_TRUE(ParseKvFormatPair(pair_s, parsed_pair, err)) << err;
+    EXPECT_EQ(parsed_pair, cptc2);
+    const auto k_lay = cptc2.k.Layout(256, kDataTypeBFloat16);
+    const auto v_lay = cptc2.v.Layout(256, kDataTypeBFloat16);
+    EXPECT_EQ(k_lay.data_extent, 128);
+    EXPECT_EQ(k_lay.side_extent, 12);
+    EXPECT_EQ(v_lay.data_type, kDataTypeUint8);
+    EXPECT_EQ(v_lay.data_extent, 64);
+    EXPECT_EQ(v_lay.side_type, kDataTypeUint8);
+    EXPECT_EQ(v_lay.side_extent, 12);
+    EXPECT_EQ(v_lay.PhysicalBytes(), 76U);
+  }
+  // Verify k4v4_cptc canonical round-trip and block-structured side-plane layout at head_dim=256.
+  {
+    KvCacheFormatPair cptc;
+    ASSERT_TRUE(ResolveKvPreset("k4v4_cptc", cptc));
+    ASSERT_TRUE(cptc.window.has_value());
+    EXPECT_EQ(cptc.window->sink_tokens, 128);
+    EXPECT_EQ(cptc.window->ring_tokens, 256);
+    EXPECT_EQ(cptc.window->read_distance, 224);
+    const std::string pair_s = KvFormatPairToString(cptc);
+    KvCacheFormatPair parsed_pair;
+    std::string err;
+    ASSERT_TRUE(ParseKvFormatPair(pair_s, parsed_pair, err)) << err;
+    EXPECT_EQ(parsed_pair, cptc);
+    const auto lay256 = cptc.k.Layout(256, kDataTypeBFloat16);
+    EXPECT_EQ(lay256.data_type, kDataTypeUint8);
+    EXPECT_EQ(lay256.data_extent, 128);
+    EXPECT_EQ(lay256.side_type, kDataTypeUint8);
+    EXPECT_EQ(lay256.side_extent, 12);
+    EXPECT_EQ(lay256.PhysicalBytes(), 140u);
+  }
   for (const char* removed : {"bf16_bf16", "fp8keynvfp4value", "q4keyvq2value", "vq2", "k4v2",
                               "q4k_vq2v", "bf16p", "bf16packed", "fp8_row", "fp8e4m3row256",
                               "int8group64", "nvfp4group16", "fp8_token", "int8_token",
-                              "int4_token", "bf16k_fp16v", "int8_token_head", "int4_token_head"}) {
+                              "int4_token", "bf16k_fp16v", "int8_token_head", "int4_token_head", "sealkv_k4v4",
+                              "sealkv_k4v2", "sealkv_k2v2"}) {
     SCOPED_TRACE(removed);
     KvCacheFormatPair unused;
     EXPECT_FALSE(ResolveKvPreset(removed, unused));
   }
 }
 
-TEST(KvCacheFormatTest, RemovedEncodingsAndWindowsAreRejected) {
+TEST(KvCacheFormatTest, RemovedEncodingsAreRejected) {
   std::string err;
   for (const char* spec : {"scalar_cb;cb=q4_lloyd_max_gauss16_v1", "vector;cb=vq2_d8_p512_sgn7_v1",
                            "codec;elem=bf16;bits=12;side=8",
@@ -194,8 +258,39 @@ TEST(KvCacheFormatTest, RemovedEncodingsAndWindowsAreRejected) {
   }
   KvFormat f;
   EXPECT_FALSE(ParseKvFormat("linear;elem=int8;scale=per_token", f, err));  // renamed to per_token_head
+}
+
+TEST(KvCacheFormatTest, ParseKvWindowValidation) {
+  KvRecentWindow w;
+  std::string err;
+
+  // Empty spec and malformed fields must fail and populate err.
+  EXPECT_FALSE(ParseKvWindow("", w, err));
+  EXPECT_FALSE(err.empty());
+  err.clear();
+  EXPECT_FALSE(ParseKvWindow("128,256,224,kv,", w, err));
+  EXPECT_FALSE(err.empty());
+  err.clear();
+  EXPECT_FALSE(ParseKvWindow("128,256,512,kv,bf16", w, err));  // read_distance > ring_tokens
+  EXPECT_FALSE(err.empty());
+  err.clear();
+  EXPECT_FALSE(ParseKvWindow("128,256,224,junk,bf16", w, err));  // invalid sides token
+  EXPECT_FALSE(err.empty());
+
+  // Valid k / v / kv / vk specs round-trip cleanly.
+  for (const char* side : {"k", "v", "kv", "vk"}) {
+    SCOPED_TRACE(side);
+    const std::string spec = std::string("128,256,224,") + side + ",bf16";
+    ASSERT_TRUE(ParseKvWindow(spec, w, err)) << err;
+    KvRecentWindow w2;
+    ASSERT_TRUE(ParseKvWindow(KvWindowToString(w), w2, err)) << err;
+    EXPECT_EQ(w2, w);
+  }
+
+  // A recent-token window is part of the pair grammar; the kernels decide which formats implement one.
   KvCacheFormatPair pair;
-  EXPECT_FALSE(ParseKvFormatPair("k=fp16|v=fp16|window=64,1024,768,kv,int8", pair, err));
+  ASSERT_TRUE(ParseKvFormatPair("k=fp16|v=fp16|window=64,1024,768,kv,int8", pair, err)) << err;
+  ASSERT_TRUE(pair.window.has_value());
 }
 
 // A pair names each side exactly once and nonempty, so a typo fails instead of leaving a side on auto.

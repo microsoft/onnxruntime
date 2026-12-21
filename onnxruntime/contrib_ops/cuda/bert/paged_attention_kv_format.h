@@ -8,9 +8,11 @@
 #pragma once
 
 #include <cuda_runtime.h>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include "core/common/status.h"
+#include "core/framework/allocator.h"
 #include "core/framework/kv_cache_format.h"
 #include "contrib_ops/cpu/bert/attention_common.h"
 
@@ -20,6 +22,51 @@ namespace cuda {
 
 // Shared with the core capability table (kv_cache_format.h), so the kernels and caps cannot drift.
 using KvSideCodec = kv_cache::KvSideCodecKind;
+
+inline constexpr bool IsCptcSideCodec(KvSideCodec c) noexcept {
+  return c == KvSideCodec::kCptc4L10Bms16Fp16 || c == KvSideCodec::kCptc2L10Bms16Fp16;
+}
+
+// Physical-block-tagged BF16 recent-token window (sink + ring) for PagedAttention CPTC.
+// Entries are keyed by a single atomic 64-bit tag packing the physical and logical sub-block bases
+// plus a 16-bit valid_mask. Packed snapshots detect changes to the packed rows, not their ownership.
+struct PagedCptcRecentCache {
+  uint64_t* sink_tags = nullptr;        // [sink_slots] = packed (slot_base, pos_base) or UINT64_MAX
+  uint32_t* sink_valid_mask = nullptr;  // [sink_slots] = bitmask over 16 slots
+  void* sink_k = nullptr;               // [sink_slots, 16, kv_num_heads, head_size] BF16
+  void* sink_v = nullptr;               // [sink_slots, 16, kv_num_heads, head_size] BF16
+  uint8_t* sink_packed = nullptr;
+
+  uint64_t* ring_tags = nullptr;        // [ring_slots]
+  uint32_t* ring_valid_mask = nullptr;  // [ring_slots]
+  void* ring_k = nullptr;               // [ring_slots, 16, kv_num_heads, head_size] BF16
+  void* ring_v = nullptr;               // [ring_slots, 16, kv_num_heads, head_size] BF16
+  uint8_t* ring_packed = nullptr;
+
+  int32_t sink_slots = 0;  // power of 2
+  int32_t ring_slots = 0;  // power of 2
+  int32_t sink_tokens = 128;
+  bool read_window = false;  // true when decode reads BF16 hits from sink/ring
+};
+
+struct PagedCptcWindowState {
+  std::array<IAllocatorUniquePtr<void>, 10> buffers;
+  PagedCptcRecentCache cache{};
+  std::array<const void*, 4> binding{};
+  int64_t generation = 0;
+  size_t payload_bytes = 0;
+  size_t packed_bytes = 0;
+  int block_size = 0;
+  cudaEvent_t ready = nullptr;
+  bool recorded = false;
+  bool usable = true;
+
+  Status Prepare(const AllocatorPtr& allocator, const std::array<const void*, 4>& pool,
+                 int64_t pool_generation, int batch_size, int kv_num_heads, int head_size, int page_size, size_t packed_sub_block_bytes,
+                 uint64_t budget, cudaStream_t stream);
+  Status Record(cudaStream_t stream);
+  ~PagedCptcWindowState();
+};
 
 // Paged pool of ONE tensor (K data, V data, K side, or V side). Each tensor carries its own block stride, so
 // asymmetric K/V formats (e.g. FP8 K + NVFP4 V) resolve from a single shared block table.
@@ -38,8 +85,9 @@ struct KvPoolSet {
 struct KvFormatSideRuntime {
   KvSideCodec codec = KvSideCodec::kFp16;
   bool rotate_hadamard = false;
+  bool rotate_rht = false;
   bool static_per_channel = false;
-  int32_t data_extent = 0;  // last dim of cache tensor (e.g. D or D/2)
+  int32_t data_extent = 0;  // last dim of cache tensor (e.g. D, D/2, or D/4)
   int32_t side_extent = 0;  // last dim of side plane (0 if no per-row side plane)
   size_t data_elem_bytes = 2;
   size_t side_elem_bytes = 0;
@@ -58,6 +106,7 @@ struct KvFormatPagedAttentionParams {
   int32_t max_kv_len = 0;
   int32_t local_window_size = -1;
   int32_t sm_count = 1;
+  size_t max_optin_smem = 49152;
   float scale = 0.0f;
   float softcap = 0.0f;
   bool is_causal = true;
@@ -72,6 +121,12 @@ struct KvFormatPagedAttentionParams {
   int32_t value_stride = 0;
   KvFormatSideRuntime k_rt;
   KvFormatSideRuntime v_rt;
+  PagedCptcRecentCache cptc_window;
+  uint64_t* cptc_staged_tags = nullptr;
+  uint32_t* cptc_staged_masks = nullptr;
+  int32_t* cptc_rollback = nullptr;
+  const void* cptc_current_key = nullptr;  // Contiguous, RHT-rotated input chunk
+  const void* cptc_current_value = nullptr;
 };
 
 Status ResolveKvSideRuntime(const kv_cache::KvFormat& fmt,
@@ -98,8 +153,19 @@ Status LaunchKvFormatAppend(bool is_bf16,
                             int32_t* err_flag,
                             cudaStream_t stream);
 
+Status LaunchPagedCptcValidateSnapshots(const KvPoolSet& pools, const KvFormatPagedAttentionParams& params,
+                                        cudaStream_t stream);
+
+Status LaunchPagedCptcSaveSnapshots(const KvPoolSet& pools, const KvFormatPagedAttentionParams& params,
+                                    cudaStream_t stream);
+
 Status LaunchKvFormatRotateHeads(bool is_bf16, const void* src, void* dst,
                                  int64_t total_heads, int32_t head_dim, cudaStream_t stream);
+
+// FP16 activation paths use FP32 on the rotated side of the transform.
+Status LaunchKvFormatRhtHeads(bool is_bf16, const void* src, void* dst,
+                              int64_t total_heads, int32_t head_dim, bool inverse, cudaStream_t stream,
+                              int heads_per_token = 0, int src_stride = 0);
 
 Status LaunchKvFormatOutputGate(bool is_bf16, void* output, const void* gate,
                                 int64_t elements, cudaStream_t stream);
@@ -108,6 +174,7 @@ Status LaunchKvFormatOutputGate(bool is_bf16, void* output, const void* gate,
 Status LaunchKvPoisonOutputIfFlagged(bool is_bf16, void* output, int64_t elements, const int32_t* err_flag,
                                      int32_t* host_err_flag, cudaStream_t stream);
 
+// For FP16 CPTC, rotated query/current K/V and output are FP32, but the optional sink remains FP16.
 Status LaunchKvFormatPagedDecode(bool is_bf16,
                                  const void* query,
                                  const KvPoolSet& pools,

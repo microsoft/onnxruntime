@@ -89,8 +89,8 @@ bool ClassifyPair(const KvFormatCapsQuery& q, KvSideCodecInfo& k, KvSideCodecInf
 constexpr const char* kPagedSummary =
     "CUDA PagedAttention. Production: native fp16/bf16 (symmetric; bf16 activations may also use an fp16 cache), "
     "int8 / fp8e4m3 / int4 with fp32 PER_TENSOR or PER_CHANNEL scales. Experimental (runtime-format kernels, "
-    "head_dim in {32,64,128,256}): bf16 K with fp16 V, presets int8_g64, fp8_token_head, nvfp4_g16, k8v4; "
-    "int8/int4 PER_TOKEN_HEAD. Not implemented: other K/V storage pairs.";
+    "head_dim in {32,64,128,256}): bf16 K with fp16 V, presets int8_g64, fp8_token_head, nvfp4_g16, k8v4, k4v4_cptc, "
+    "k4v2_cptc, k2v2_cptc; int8/int4 PER_TOKEN_HEAD. Not implemented: other K/V storage pairs.";
 
 KvFormatCapsResult CheckCudaPagedAttention(const KvFormatCapsQuery& q) {
   if (!IsFp16OrBf16(q.activation_type)) {
@@ -100,6 +100,33 @@ KvFormatCapsResult CheckCudaPagedAttention(const KvFormatCapsQuery& q) {
   KvSideCodecInfo k, v;
   std::string reason;
   if (!ClassifyPair(q, k, v, reason)) return Unsupported(reason, kPagedSummary);
+
+  const bool k_is_cptc = k.kind == KvSideCodecKind::kCptc4L10Bms16Fp16 || k.kind == KvSideCodecKind::kCptc2L10Bms16Fp16;
+  const bool v_is_cptc = v.kind == KvSideCodecKind::kCptc4L10Bms16Fp16 || v.kind == KvSideCodecKind::kCptc2L10Bms16Fp16;
+  const bool is_k4v4_cptc = k.kind == KvSideCodecKind::kCptc4L10Bms16Fp16 && k.rotate_rht &&
+                            v.kind == KvSideCodecKind::kCptc4L10Bms16Fp16 && v.rotate_rht;
+  const bool is_k4v2_cptc = k.kind == KvSideCodecKind::kCptc4L10Bms16Fp16 && k.rotate_rht &&
+                            v.kind == KvSideCodecKind::kCptc2L10Bms16Fp16 && v.rotate_rht;
+  const bool is_k2v2_cptc = k.kind == KvSideCodecKind::kCptc2L10Bms16Fp16 && k.rotate_rht &&
+                            v.kind == KvSideCodecKind::kCptc2L10Bms16Fp16 && v.rotate_rht;
+  const bool is_cptc = is_k4v4_cptc || is_k4v2_cptc || is_k2v2_cptc;
+  if ((k_is_cptc || v_is_cptc) && !is_cptc) {
+    return Unsupported("CUDA PagedAttention CPTC supports only k4v4_cptc, k4v2_cptc, and k2v2_cptc pairs",
+                       kPagedSummary);
+  }
+  if (q.pair.window.has_value()) {
+    if (!is_cptc) {
+      return Unsupported("recent-token windows are only implemented for CPTC presets on CUDA PagedAttention",
+                         kPagedSummary);
+    }
+    const auto& w = *q.pair.window;
+    const auto copy_codec = ClassifyKvSideCodec(w.copy_format, kDataTypeBFloat16);
+    if (w.sink_tokens != 128 || w.ring_tokens != 256 || w.read_distance != 224 || !w.k || !w.v ||
+        w.copy_format.encoding != KvEncoding::kNative || w.copy_format.element != KvLogicalType::kBFloat16 ||
+        copy_codec.kind != KvSideCodecKind::kBf16 || copy_codec.rotate_hadamard || copy_codec.rotate_rht) {
+      return Unsupported("CPTC presets support only the 128,256,224,kv,bf16 recent-token window", kPagedSummary);
+    }
+  }
 
   const int32_t ks = KvSideCodecStorageType(k.kind);
   const int32_t vs = KvSideCodecStorageType(v.kind);
@@ -166,12 +193,15 @@ KvFormatCapsResult CheckCudaSparsePagedAttention(const KvFormatCapsQuery& q) {
   if (!IsFp16OrBf16(q.activation_type)) {
     return Unsupported("CUDA SparsePagedAttention requires float16 or bfloat16 activations", kSparsePagedSummary);
   }
+  if (q.pair.window.has_value()) {
+    return Unsupported("recent-token windows are not implemented for CUDA SparsePagedAttention", kSparsePagedSummary);
+  }
   KvSideCodecInfo k, v;
   std::string reason;
   if (!ClassifyPair(q, k, v, reason)) return Unsupported(reason, kSparsePagedSummary);
 
   auto side_ok = [&](const KvSideCodecInfo& c) {
-    if (c.rotate_hadamard) return false;
+    if (c.rotate_hadamard || c.rotate_rht) return false;
     if (c.kind == KvSideCodecKind::kInt8StaticFp32) return true;
     return KvSideCodecStorageType(c.kind) == q.activation_type;
   };
@@ -186,7 +216,7 @@ KvFormatCapsResult CheckCudaSparsePagedAttention(const KvFormatCapsQuery& q) {
 constexpr const char* kDynamicSparseSummary =
     "CUDA DynamicSparseAttention. Production: native (== activation type, or fp16) and int8 with fp32 "
     "PER_CHANNEL scales; host-backed past_key/past_value with the device hot cache (batch 1). "
-    "Experimental (runtime-format kernels, head_dim in {32,64,128,256}): presets k8v4, nvfp4_g16. "
+    "Experimental (runtime-format kernels, head_dim in {32,64,128,256}): presets k8v4, nvfp4_g16, k4v4_cptc, k4v2_cptc, k2v2_cptc. "
     "Not implemented: every other format.";
 
 KvFormatCapsResult CheckCudaDynamicSparseAttention(const KvFormatCapsQuery& q) {
@@ -202,7 +232,28 @@ KvFormatCapsResult CheckCudaDynamicSparseAttention(const KvFormatCapsQuery& q) {
                        v.kind == KvSideCodecKind::kNvfp4G16Fp8 && v.rotate_hadamard;
   const bool is_nvfp4 = k.kind == KvSideCodecKind::kNvfp4G16Fp8 && k.rotate_hadamard &&
                         v.kind == KvSideCodecKind::kNvfp4G16Fp8 && v.rotate_hadamard;
-  if (is_k8v4 || is_nvfp4) {
+  const bool is_k4v4_cptc = k.kind == KvSideCodecKind::kCptc4L10Bms16Fp16 && k.rotate_rht &&
+                            v.kind == KvSideCodecKind::kCptc4L10Bms16Fp16 && v.rotate_rht;
+  const bool is_k4v2_cptc = k.kind == KvSideCodecKind::kCptc4L10Bms16Fp16 && k.rotate_rht &&
+                            v.kind == KvSideCodecKind::kCptc2L10Bms16Fp16 && v.rotate_rht;
+  const bool is_k2v2_cptc = k.kind == KvSideCodecKind::kCptc2L10Bms16Fp16 && k.rotate_rht &&
+                            v.kind == KvSideCodecKind::kCptc2L10Bms16Fp16 && v.rotate_rht;
+  const bool is_cptc = is_k4v4_cptc || is_k4v2_cptc || is_k2v2_cptc;
+  if (is_k8v4 || is_nvfp4 || is_cptc) {
+    if (q.pair.window.has_value()) {
+      if (!is_cptc) {
+        return Unsupported("recent-token windows are only implemented for CPTC presets on CUDA DynamicSparseAttention",
+                           kDynamicSparseSummary);
+      }
+      const auto& w = *q.pair.window;
+      const auto copy_codec = ClassifyKvSideCodec(w.copy_format, kDataTypeBFloat16);
+      if (w.sink_tokens != 128 || w.ring_tokens != 256 || w.read_distance != 224 || !w.k || !w.v ||
+          w.copy_format.encoding != KvEncoding::kNative || w.copy_format.element != KvLogicalType::kBFloat16 ||
+          copy_codec.kind != KvSideCodecKind::kBf16 || copy_codec.rotate_hadamard || copy_codec.rotate_rht) {
+        return Unsupported("CPTC presets support only the 128,256,224,kv,bf16 recent-token window",
+                           kDynamicSparseSummary);
+      }
+    }
     if (q.head_dim > 0 && q.head_dim != 32 && q.head_dim != 64 && q.head_dim != 128 && q.head_dim != 256) {
       return Unsupported("DynamicSparseAttention dynamic KV formats require head_dim in {32, 64, 128, 256}, got " +
                              std::to_string(q.head_dim),
@@ -212,9 +263,13 @@ KvFormatCapsResult CheckCudaDynamicSparseAttention(const KvFormatCapsQuery& q) {
                      "format uses optimized tensor-core kernels for head_dim=256 and FP32 reference otherwise",
                      kDynamicSparseSummary);
   }
+  if (q.pair.window.has_value()) {
+    return Unsupported("recent-token windows are only implemented for CPTC presets on CUDA DynamicSparseAttention",
+                       kDynamicSparseSummary);
+  }
 
   auto side_ok = [&](const KvSideCodecInfo& c) {
-    if (c.rotate_hadamard) return false;
+    if (c.rotate_hadamard || c.rotate_rht) return false;
     if (c.kind == KvSideCodecKind::kInt8StaticFp32) return c.static_per_channel;
     const int32_t st = KvSideCodecStorageType(c.kind);
     return st == q.activation_type || st == kDataTypeFloat16;

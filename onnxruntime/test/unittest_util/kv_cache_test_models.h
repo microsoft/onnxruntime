@@ -31,12 +31,14 @@ std::unique_ptr<Model> BuildPagedAttentionTestModel(int32_t act_type, int64_t nu
                                                     int64_t head_dim, int64_t block_size = 16,
                                                     bool sparse_paged = false, bool with_metadata = false);
 
-// One DynamicSparseAttention layer with BF16 [1, kv_heads, capacity, head_dim] BNSH caches named as above.
+// One DynamicSparseAttention layer with [batch_size, kv_heads, capacity, head_dim] BNSH caches named as above.
 std::unique_ptr<Model> BuildDynamicSparseAttentionTestModel(int64_t heads = 16, int64_t kv_heads = 2,
                                                             int64_t head_dim = 256, int64_t capacity = 64,
                                                             int64_t max_selected = 8, bool present_outputs = true,
                                                             bool head_sink = false,
-                                                            const std::string& attention_mode = "");
+                                                            const std::string& attention_mode = "",
+                                                            int64_t batch_size = 1,
+                                                            int32_t act_type = ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16);
 
 // Attaches a new graph input to input slot `idx` of the last `op_type` node.
 void AttachNodeInput(Graph& g, std::string_view op_type, size_t idx, const std::string& name,

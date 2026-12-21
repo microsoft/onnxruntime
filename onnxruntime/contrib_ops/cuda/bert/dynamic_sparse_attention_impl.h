@@ -26,6 +26,7 @@ enum DynamicSparseAttentionValidationError : int32_t {
   kDynamicSparseAttentionInvalidPosition = 8,
   kDynamicSparseAttentionInvalidCommittedLength = 9,
   kDynamicSparseAttentionInvalidCacheScale = 10,
+  kDynamicSparseAttentionInvalidCptcLength = 11,
 };
 
 inline constexpr int kDsaKvHotPageTokens = 4;
@@ -69,7 +70,50 @@ enum class DsaDynamicKvMode : int32_t {
   kNone = 0,
   kK8V4 = 1,      // rotated FP8 E4M3 K (per-(token,kv_head) FP16 scale) + rotated NVFP4 G16 V (FP8 scales)
   kNvfp4G16 = 2,  // rotated NVFP4 G16 K + rotated NVFP4 G16 V (FP8 scales)
+  kK4V4Cptc = 3,  // SealKV: RHT + BF16 sink/ring + 16-token INT4 BMS + L=10 b=4 CPTC K & V
+  kK4V2Cptc = 4,  // SealKV: RHT + BF16 sink/ring + 16-token INT4 BMS + L=10 b=4 CPTC K & b=2 CPTC V
+  kK2V2Cptc = 5,  // SealKV: RHT + BF16 sink/ring + 16-token INT4 BMS + L=10 b=2 CPTC K & V
 };
+
+inline constexpr bool IsDsaCptcMode(DsaDynamicKvMode m) noexcept {
+  return m == DsaDynamicKvMode::kK4V4Cptc || m == DsaDynamicKvMode::kK4V2Cptc || m == DsaDynamicKvMode::kK2V2Cptc;
+}
+
+inline constexpr int kDsaCptcSinkTokens = 128;
+inline constexpr int kDsaCptcRingTokens = 256;
+inline constexpr int kDsaCptcBlockSize = 16;
+inline constexpr int kDsaCptcSealMargin = 224;  // W - 2*B; seals 16+ tokens before ring wrap
+
+// Fixed-address device buffers for SealKV's protected BF16 prefix sink and recent ring window.
+// All pointers stay constant across CUDA graph capture and replay.
+struct DsaCptcDenseCache {
+  void* sink_key = nullptr;             // [batch, kv_num_heads, kDsaCptcSinkTokens, head_size] (__nv_bfloat16)
+  void* sink_value = nullptr;           // [batch, kv_num_heads, kDsaCptcSinkTokens, head_size] (__nv_bfloat16)
+  void* ring_key = nullptr;             // [batch, kv_num_heads, kDsaCptcRingTokens, head_size] (__nv_bfloat16)
+  void* ring_value = nullptr;           // [batch, kv_num_heads, kDsaCptcRingTokens, head_size] (__nv_bfloat16)
+  int32_t* sealed_end = nullptr;        // [batch] highest sealed position (multiple of 16, >= kDsaCptcSinkTokens)
+  int32_t* committed_length = nullptr;  // [batch] total length of the last accepted step, or -1 when uninitialized
+};
+
+// Validates each CPTC row on the device against `committed_length` and `sealed_end` without a host round trip.
+// Writes seqlens_k for accepted rows and -1 for rejected ones into `effective_seqlens_k` (every CPTC kernel skips a
+// row whose length is invalid), records kDynamicSparseAttentionInvalidCptcLength in `error_flag` when it is not null,
+// and clears the BF16 sink and ring of accepted rows that restart at position zero. With `require_all_rows_valid`,
+// one rejected row rejects every row.
+Status LaunchDsaCptcPreflight(cudaStream_t stream, const DsaCptcDenseCache& dense, const int32_t* seqlens_k,
+                              int32_t* effective_seqlens_k, int32_t* error_flag, int batch_size,
+                              int sequence_length, int kv_num_heads, int head_size, int capacity,
+                              bool require_all_rows_valid);
+
+// Advances `committed_length` for accepted rows and fills the outputs of rejected rows with NaN. With `active_rows`
+// (a captured batch-1 verify window), the committed length ends after the rows the step processed.
+template <typename T>
+Status LaunchDsaCptcCommit(cudaStream_t stream, const DsaCptcDenseCache& dense, const int32_t* effective_seqlens_k,
+                           T* output, int batch_size, int64_t output_elements_per_batch, const int64_t* active_rows,
+                           int sequence_length);
+
+// Copies a device validation error word to the host (synchronizing `stream`) and converts it to a Status.
+Status ReadDynamicSparseAttentionValidationStatus(cudaStream_t stream, const int32_t* error_flag);
 
 Status ResetDsaKvHotCacheMap(cudaStream_t stream, const DsaKvHotCacheMap& map);
 DsaKvHotCacheCounters ReadDsaKvHotCacheCounters(const DsaKvHotCacheMap& map);
@@ -114,6 +158,7 @@ struct DynamicSparseAttentionData {
   DsaDynamicKvMode dynamic_kv_mode = DsaDynamicKvMode::kNone;
   void* key_side = nullptr;
   void* value_side = nullptr;
+  const DsaCptcDenseCache* cptc_dense_cache = nullptr;
   // Device scalar with the number of leading query rows a batch-1 speculative verify window needs (the count the
   // MoE offload computes); a value in [1, rows) lets the decode path skip the later rows, whose outputs are zero.
   // Null otherwise.
