@@ -354,6 +354,8 @@ class MatMulNBits final : public CudaKernel {
     const Tensor* group_index_initializer = nullptr;
     group_index_is_initializer_ = has_g_idx_ &&
                                   info.TryGetConstantInput(kInputIndexGroupIndex, &group_index_initializer);
+    const Tensor* constant_b = nullptr;
+    b_is_constant_ = info.TryGetConstantInput(1, &constant_b);
     sm_ = this->GetDeviceProp().major * 10 + this->GetDeviceProp().minor;
 
     force_chunked_ = ParseEnvironmentVariableWithDefault<int>(kForceChunkedEnvVar, 0) != 0;
@@ -662,6 +664,8 @@ class MatMulNBits final : public CudaKernel {
   bool graph_capture_enabled_{false};
 
   bool is_prepacked_weight_{false};
+  // B is a constant initializer, so no kernel earlier in the stream writes it.
+  bool b_is_constant_{false};
   bool is_prepacked_scale_{false};
   bool is_prepacked_zero_point_{false};
 

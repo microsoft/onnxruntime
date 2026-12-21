@@ -1231,26 +1231,29 @@ Status MatMulNBits<T>::DeclareWorkspaceRequirements(
     }
 
     const TensorShape* a_shape = input_a.GetShape();
-    const auto m = a_shape != nullptr
-                       ? ComputeMatMulNBitsLeadingDimProduct(a_shape->GetDims())
-                       : std::nullopt;
+    // Plain values instead of std::optional<int64_t> keep GCC's -Wmaybe-uninitialized from tracking the payload.
+    bool has_m = false;
+    int64_t m_or_max = std::numeric_limits<int64_t>::max();
+    if (a_shape != nullptr) {
+      if (const auto m = ComputeMatMulNBitsLeadingDimProduct(a_shape->GetDims()); m.has_value()) {
+        has_m = true;
+        m_or_max = *m;
+      }
+    }
     const auto& input_defs = this->Node().InputDefs();
     const auto static_m = StaticLeadingDimProduct(input_defs.empty() ? nullptr : input_defs[0]);
     // Shape hints alone cannot prove an empty runtime output.
-    if (m == std::optional<int64_t>{0} && static_m != std::optional<int64_t>{0}) {
+    if (has_m && m_or_max == 0 && static_m != std::optional<int64_t>{0}) {
       return Status::OK();
     }
-    if (!m.has_value() && m_chunk_size_ <= 0) {
+    if (!has_m && m_chunk_size_ <= 0) {
       return Status::OK();
     }
-
     // A maximum M may be chunked while smaller admitted M values remain unchunked.
     const int64_t workspace_m =
-        static_m.has_value() && m == static_m
-            ? FpAIntBRowsPerLaunch(*m)
-            : MatMulNBitsFpAIntBMaxRowsPerLaunch(
-                  m.value_or(std::numeric_limits<int64_t>::max()),
-                  m_chunk_size_, m_chunk_min_rows_, force_chunked_);
+        has_m && static_m.has_value() && m_or_max == *static_m
+            ? FpAIntBRowsPerLaunch(m_or_max)
+            : MatMulNBitsFpAIntBMaxRowsPerLaunch(m_or_max, m_chunk_size_, m_chunk_min_rows_, force_chunked_);
     std::optional<size_t> ws;
     try {
       ws = onnxruntime::llm::kernels::cutlass_kernels::ComputeFpAIntBGemmWorkspaceSize(
@@ -1262,13 +1265,12 @@ Status MatMulNBits<T>::DeclareWorkspaceRequirements(
     if (ws.has_value()) {
       size_t declared_bytes = *ws;
       // The INT8 threshold applies to total M, even when GEMM launch rows are capped.
-      if (dequant_gemm_min_m_ > 0 && (!m.has_value() || *m >= dequant_gemm_min_m_)) {
+      if (dequant_gemm_min_m_ > 0 && (!has_m || m_or_max >= dequant_gemm_min_m_)) {
         declared_bytes = std::max(declared_bytes, DequantGemmScratchBytes());
       }
       // The W8A8 route also applies to total M; its scratch grows with M up to one INT32 output chunk.
-      if (w8a8_min_m_ > 0 && (!m.has_value() || *m >= w8a8_min_m_)) {
-        declared_bytes = std::max(declared_bytes, MatMulNBitsW8A8ScratchBytes(
-                                                      m.value_or(std::numeric_limits<int64_t>::max()), N_, K_));
+      if (w8a8_min_m_ > 0 && (!has_m || m_or_max >= w8a8_min_m_)) {
+        declared_bytes = std::max(declared_bytes, MatMulNBitsW8A8ScratchBytes(m_or_max, N_, K_));
       }
       requirements.push_back(WorkspaceRequirement{declared_bytes, /*slot_id=*/0, /*alignment_bytes=*/0});
       if (swiglu_) {
@@ -1724,6 +1726,9 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
           params.swiglu = swiglu_;
           params.wave_aware = wave_aware_gemv_;
           params.tensor_core = tensor_core_gemv_;
+          // Under PDL the tensor-core GEMVs read the weight before waiting for the previous kernel, which is only safe
+          // when nothing earlier in the stream writes it: the ORT-owned prepacked buffer or a constant B.
+          params.constant_weights = is_prepacked_weight_ || b_is_constant_;
           const auto& device_prop = GetDeviceProp();
           params.device_sm = device_prop.major * 10 + device_prop.minor;
           params.device_sm_count = device_prop.multiProcessorCount;

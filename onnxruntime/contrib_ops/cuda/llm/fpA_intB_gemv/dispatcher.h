@@ -19,6 +19,7 @@
 #include "contrib_ops/cuda/llm/fpA_intB_gemv/int8_tc_gemv.cuh"
 #include "contrib_ops/cuda/math/swiglu_activation.cuh"
 #include "core/providers/cuda/cu_inc/pdl.cuh"
+#include "core/providers/cuda/cuda_per_device_flag.h"
 #include "core/common/common.h"
 #include "core/providers/cuda/shared_inc/cuda_utils.h"
 
@@ -495,6 +496,16 @@ bool launch_dequantize_interleaved(const void* weight, const void* scales, void*
   if (n_cols <= 0 || n_cols % kColumns != 0 || k <= 0 || k % Details::LayoutDetails::kTileSize != 0) {
     return false;
   }
+  // dequantize_kernel has a body only for sm_80+. Reject images built for older architectures (SASS for an older
+  // device, or older PTX JIT-compiled on a newer one) so the caller falls back instead of reading unwritten scratch.
+  static onnxruntime::cuda::CudaPerDeviceFlag sm80_image;
+  if (!sm80_image.Get([](int /*device*/) {
+        return onnxruntime::cuda::KernelImagesAtLeast(80, dequantize_kernel<Details, kCtaN, kThreads, 32>,
+                                                      dequantize_kernel<Details, kCtaN, kThreads, 64>,
+                                                      dequantize_kernel<Details, kCtaN, kThreads, 128>);
+      })) {
+    return false;
+  }
   const dim3 grid(n_cols / kColumns);
   const auto* w = static_cast<const uint8_t*>(weight);
   const auto* sc = static_cast<const T*>(scales);
@@ -655,7 +666,7 @@ bool exec_kernel_tc(Params& params, cudaStream_t s) {
   const dense_tc::LaunchConfig config = dense_tc::LaunchInt8TcGemvAuto<GroupSize>(
       reinterpret_cast<const __nv_bfloat16*>(params.act), reinterpret_cast<const uint8_t*>(params.weight),
       reinterpret_cast<const __nv_bfloat16*>(params.scales), reinterpret_cast<__nv_bfloat16*>(params.out), params.m,
-      params.n, params.k, params.device_sm_count, s);
+      params.n, params.k, params.device_sm_count, s, params.constant_weights);
   if (config.k_warps == 0) return false;
   if (params.debug) {
     std::printf("[fpA_intB_debug] GEMV launch: tensor_core=1 M=%d KWarps=%d Depth=%d BlocksPerSm=%d\n", params.m,

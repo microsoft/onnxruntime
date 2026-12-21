@@ -20,6 +20,7 @@
 #include <random>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -364,6 +365,84 @@ TEST(MatMulNBitsFpAIntBLayout, Int8LargeMDequantGemmRoundTripsExactly) {
   if (!HasCudaEnvironment(800)) GTEST_SKIP() << "fpA_intB layout test requires SM80+";
   ExpectExactDequantizedWeights(8, false, kLargeMK, "512");
   ExpectExactDequantizedWeights(8, false, kLargeMK, "0");
+}
+
+// The INT4 large-M route (dequantize_int4_interleaved column slices + cuBLAS) with A = I and M = K = 512: Y is the
+// transposed dequantized B. Power-of-two scales that differ per column and per block keep every product exact in FP16
+// and BF16, so a wrong scale row, block or column of the slice shows as an exact mismatch. Threshold 0 runs the
+// CUTLASS path on the same weights.
+template <typename T>
+void ExpectInt4LargeMDequantGemmExact(int64_t block_size, const char* dequant_gemm_min_m) {
+  SCOPED_TRACE(testing::Message() << (std::is_same_v<T, BFloat16> ? "bf16" : "fp16") << " block_size=" << block_size
+                                  << " dequant_gemm_min_m=" << dequant_gemm_min_m);
+  ScopedEnvironmentVariables scoped_env_vars{EnvVarMap{{"ORT_FPA_INTB_GEMM", "1"}}};
+  constexpr int64_t n = 128, k = kLargeMK;
+  const int64_t k_blocks = k / block_size;
+  std::vector<int> code(static_cast<size_t>(n * k));
+  std::vector<uint8_t> b(static_cast<size_t>(n * k / 2), 0);
+  unsigned seed = 11;
+  for (int64_t i = 0; i < n * k; ++i) {
+    seed = seed * 1103515245u + 12345u;
+    const int c = static_cast<int>((seed >> 16) & 0xF);
+    code[static_cast<size_t>(i)] = c;
+    b[static_cast<size_t>(i / 2)] |= static_cast<uint8_t>(c << (4 * (i % 2)));
+  }
+  std::vector<float> scale_values(static_cast<size_t>(n * k_blocks));
+  for (int64_t col = 0; col < n; ++col) {
+    for (int64_t blk = 0; blk < k_blocks; ++blk) {
+      const int exponent = static_cast<int>((col * 3 + blk * 5) % 5) - 2;  // 0.25 .. 4
+      scale_values[static_cast<size_t>(col * k_blocks + blk)] = std::ldexp((col + blk) % 2 ? -1.0f : 1.0f, exponent);
+    }
+  }
+  std::vector<T> scales(scale_values.size());
+  std::transform(scale_values.begin(), scale_values.end(), scales.begin(), [](float v) { return T(v); });
+  std::vector<T> a(static_cast<size_t>(k * k), T(0.0f));
+  for (int64_t i = 0; i < k; ++i) a[static_cast<size_t>(i * k + i)] = T(1.0f);
+  std::vector<T> expected(static_cast<size_t>(k * n));
+  for (int64_t row = 0; row < k; ++row) {
+    for (int64_t col = 0; col < n; ++col) {
+      expected[static_cast<size_t>(row * n + col)] =
+          T(static_cast<float>(code[static_cast<size_t>(col * k + row)] - 8) *
+            scale_values[static_cast<size_t>(col * k_blocks + row / block_size)]);
+    }
+  }
+
+  OpTester test("MatMulNBits", 1, kMSDomain);
+  test.AddAttribute<int64_t>("K", k);
+  test.AddAttribute<int64_t>("N", n);
+  test.AddAttribute<int64_t>("block_size", block_size);
+  test.AddAttribute<int64_t>("bits", 4);
+  test.AddAttribute<int64_t>("accuracy_level", static_cast<int64_t>(0));
+  test.AddInput<T>("A", {k, k}, a, false);
+  test.AddInput<uint8_t>("B", {n, k_blocks, block_size / 2}, b, true);
+  test.AddInput<T>("scales", {n, k_blocks}, scales, true);
+  test.AddOptionalInputEdge<uint8_t>();
+  test.AddOptionalInputEdge<int32_t>();
+  test.AddOptionalInputEdge<T>();
+  test.AddOutput<T>("Y", {k, n}, expected);
+  test.SetOutputAbsErr("Y", 0.0f);
+  test.SetOutputRelErr("Y", 0.0f);
+
+  std::vector<std::unique_ptr<IExecutionProvider>> eps;
+  eps.emplace_back(DefaultCudaExecutionProvider());
+  SessionOptions session_options;
+  session_options.use_per_session_threads = false;
+  ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBDequantGemmMinM,
+                                                                 dequant_gemm_min_m));
+  test.Config(session_options);
+  test.ConfigEps(std::move(eps));
+  test.RunWithConfig();
+}
+
+TEST(MatMulNBitsFpAIntBLayout, Int4LargeMDequantGemmRoundTripsExactly) {
+  if (!HasCudaEnvironment(800)) GTEST_SKIP() << "fpA_intB layout test requires SM80+";
+  for (int64_t block_size : {32, 64, 128}) {
+    for (const char* min_m : {"512", "0"}) {
+      ExpectInt4LargeMDequantGemmExact<MLFloat16>(block_size, min_m);
+      ExpectInt4LargeMDequantGemmExact<BFloat16>(block_size, min_m);
+    }
+  }
 }
 
 // The session option takes precedence over the environment, which is consulted only when no entry is set; an invalid

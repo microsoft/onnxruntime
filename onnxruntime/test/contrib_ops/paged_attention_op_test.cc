@@ -5246,6 +5246,7 @@ struct RelValidationCase {
   float v_rms_norm_epsilon = 1e-6f;
   float log_scale_alpha = 0.0f;
   float log_scale_floor = 0.0f;
+  bool output_gate_packed = false;
 };
 
 void RunRelPagedAttentionExpectFailure(const RelValidationCase& c, const std::string& expected_error) {
@@ -5275,6 +5276,9 @@ void RunRelPagedAttentionExpectFailure(const RelValidationCase& c, const std::st
   test.AddAttribute<float>("v_rms_norm_epsilon", c.v_rms_norm_epsilon);
   test.AddAttribute<float>("log_scale_alpha", c.log_scale_alpha);
   test.AddAttribute<float>("log_scale_floor", c.log_scale_floor);
+  if (c.output_gate_packed) {
+    test.AddAttribute<int64_t>("output_gate_packed", 1);
+  }
   test.AddInput<BFloat16>("query", {kTokens, q_dim}, bf16_zeros(kTokens * q_dim));
   test.AddInput<BFloat16>("key", {kTokens, kv_dim}, bf16_zeros(kTokens * kv_dim));
   test.AddInput<BFloat16>("value", {kTokens, kv_dim}, bf16_zeros(kTokens * kv_dim));
@@ -5369,6 +5373,12 @@ TEST(PagedAttention, CudaRelAttention_RejectsInvalidScalarAttributes) {
     c.log_scale_alpha = 0.1f;
     c.log_scale_floor = 0.0f;
     RunRelPagedAttentionExpectFailure(c, "'log_scale_floor' must be finite and non-negative, and positive");
+  }
+  {
+    // The packed gate lives in a packed QKV row, which relative-position attention does not accept.
+    RelValidationCase c{};
+    c.output_gate_packed = true;
+    RunRelPagedAttentionExpectFailure(c, "'output_gate_packed' requires a packed QKV 'query'");
   }
 }
 

@@ -354,6 +354,59 @@ TEST_F(Int4TensorCoreGemvTest, Fp16ActivationsMatchScalarKernelAndReference) {
   }
 }
 
+// The large-M MatMulNBits route dequantizes the INT4 weights into [n_cols][k] column slices (dequantize_int4_interleaved)
+// and runs cuBLAS on them. Every slice, including ones at a nonzero column offset whose scales keep the full
+// matrix's row stride, has to reproduce the weights the scalar GEMV reads.
+template <typename T>
+void ExpectDequantizedSlicesMatchProbedWeights(ProblemT<T>& p, const std::vector<float>& w, cudaStream_t stream) {
+  const int slice = std::max(64, wo::dequantize_int4_slice_columns());
+  ASSERT_EQ(p.n % slice, 0);
+  DeviceBuffer d_out(static_cast<size_t>(p.n) * p.k * sizeof(T));
+  for (int cols : {p.n, slice}) {
+    for (int c0 = 0; c0 < p.n; c0 += cols) {
+      SCOPED_TRACE(testing::Message() << "slice columns " << c0 << ".." << c0 + cols - 1);
+      CheckCuda(cudaMemsetAsync(d_out.data(), 0xFF, d_out.bytes(), stream));
+      const auto* weight = static_cast<const uint8_t*>(p.d_weight.data()) + static_cast<size_t>(c0) * p.k / 2;
+      const T* scales = static_cast<const T*>(p.d_scales.data()) + c0;
+      ASSERT_TRUE(wo::dequantize_int4_interleaved(Act<T>::kType, weight, scales, d_out.data(), cols, p.k, kGroupSize,
+                                                  p.n, stream));
+      CheckCuda(cudaStreamSynchronize(stream));
+      std::vector<T> out(static_cast<size_t>(cols) * p.k);
+      CheckCuda(cudaMemcpy(out.data(), d_out.data(), out.size() * sizeof(T), cudaMemcpyDeviceToHost));
+      int bad = 0;
+      for (int c = 0; c < cols; ++c) {
+        for (int i = 0; i < p.k; ++i) {
+          const float ref = w[static_cast<size_t>(c0 + c) * p.k + i];
+          const float got = Act<T>::ToFloat(out[static_cast<size_t>(c) * p.k + i]);
+          // Both round (q - 8) * scale to the activation type once; allow one unit in the last place.
+          if (!(std::abs(got - ref) <= 0.008f * std::abs(ref)) && bad++ < 5) {
+            ADD_FAILURE() << "column " << c0 + c << ", k " << i << ": dequantized " << got << ", GEMV weight " << ref;
+          }
+        }
+      }
+      ASSERT_EQ(bad, 0);
+    }
+  }
+  // A scale stride narrower than the slice is rejected without a launch.
+  EXPECT_FALSE(wo::dequantize_int4_interleaved(Act<T>::kType, p.d_weight.data(), p.d_scales.data(), d_out.data(), p.n,
+                                               p.k, kGroupSize, p.n - slice, stream));
+}
+
+TEST_F(Int4TensorCoreGemvTest, DequantizedColumnSlicesMatchGemvWeights) {
+  {
+    SCOPED_TRACE("bf16");
+    Problem p(16, 256, 384, 9);
+    const std::vector<float> w = ProbeWeights(p);
+    ASSERT_NO_FATAL_FAILURE(ExpectDequantizedSlicesMatchProbedWeights(p, w, stream_));
+  }
+  {
+    SCOPED_TRACE("fp16");
+    ProblemT<f16> p(16, 256, 384, 10);
+    const std::vector<float> w = ProbeWeights(p);
+    ASSERT_NO_FATAL_FAILURE(ExpectDequantizedSlicesMatchProbedWeights(p, w, stream_));
+  }
+}
+
 // A row's result does not depend on the other rows of the launch: every MMA output is contracted on its own, and for
 // these shapes the one- and two-row-tile kernels split K the same way and add the partial sums in the same order
 // (including the two-way cluster split-K of K = 16384 on SM 9.x). (Shapes whose two-row-tile configuration splits K

@@ -512,6 +512,10 @@ Status PagedAttention<T, TK, TV>::ComputeInternal(OpKernelContext* context) cons
         return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
                                "PagedAttention relative-position attention does not support packed QKV; provide 'key'.");
       }
+      if (output_gate_packed_) {
+        return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                               "PagedAttention: 'output_gate_packed' requires a packed QKV 'query' (no 'key' / 'value').");
+      }
       if (tree_parent_ids != nullptr) {
         return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
                                "PagedAttention relative-position attention does not support 'tree_parent_ids'.");

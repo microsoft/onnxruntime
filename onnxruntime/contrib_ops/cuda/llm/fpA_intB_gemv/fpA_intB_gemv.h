@@ -241,6 +241,10 @@ struct Params {
   // and `out` is [m, n / 2] = SwiGLU(gate, up) of the activation-type-rounded gate and up values. Served by the scalar
   // GEMV and the BF16 INT4 tensor-core GEMV; the caller must not select another kernel.
   bool swiglu = false;
+  // Whether `weight` and `scales` are constants, not written by an earlier kernel in the stream. Under programmatic
+  // dependent launch the tensor-core GEMVs load them before waiting for the producer of the activations, so they use
+  // a plain launch when this is false.
+  bool constant_weights = true;
 
   Params(ConstPointer _act, ConstPointer _act_scale, ConstPointer _weight, ConstPointer _scales, ConstPointer _zeros,
          ConstPointer _bias, Pointer _out, float _alpha, int _m, int _n, int _k, int _groupsize, KernelType _type,

@@ -113,6 +113,7 @@ Status MatMulNBitsQLoRAFusion::ApplyImpl(Graph& graph, bool& modified, int graph
     if (!flat_scales && !Shape(*inputs[2], {n, k / 32})) continue;
     auto attrs = base->GetAttributes();
     attrs.erase("weight_prepacked");
+    attrs.erase("activation");
     utils::SetNodeAttribute(utils::MakeAttribute("lora_bits", int64_t{8}), attrs);
     utils::SetNodeAttribute(utils::MakeAttribute("lora_block_size", int64_t{32}), attrs);
     auto& fused = graph.AddNode(graph.GenerateNodeName("MatMulNBitsQLoRA"), "MatMulNBitsQLoRA",

@@ -2626,7 +2626,12 @@ class SymbolicShapeInference:
             # instead of silently emitting a truncated output width.
             head_size = None
             if query_shape is not None and len(query_shape) == 2 and is_literal(query_shape[1]) and num_heads:
-                divisor = num_heads if is_latent_kv else (num_heads + 2 * (kv_num_heads or 0))
+                if is_latent_kv:
+                    divisor = num_heads
+                else:
+                    # A packed output gate (output_gate_packed=1) adds num_heads heads after V.
+                    output_gate_packed = get_attribute(node, "output_gate_packed", 0)
+                    divisor = num_heads + 2 * (kv_num_heads or 0) + (num_heads if output_gate_packed else 0)
                 if divisor > 0 and query_shape[1] % divisor == 0:
                     head_size = query_shape[1] // divisor
             if head_size is not None:

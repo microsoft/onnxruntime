@@ -219,7 +219,7 @@ __global__ void __launch_bounds__(KWarps * 32, MinBlocks)
   };
 
   // Under programmatic dependent launch the first stages' weights stream in while the producer of the activations
-  // finishes; griddepcontrol.wait is a no-op for a plain launch.
+  // finishes (the launcher uses PDL only for constant weights); griddepcontrol.wait is a no-op for a plain launch.
 #pragma unroll
   for (int s = 0; s < Depth; ++s) {
     if (s < iters) {
@@ -284,12 +284,20 @@ __global__ void __launch_bounds__(KWarps * 32, MinBlocks)
 
 template <int KWarps, int ColTiles, int GroupSize, int Depth, int MinBlocks = 1>
 inline bool LaunchInt8TcGemv(const __nv_bfloat16* act, const uint8_t* weight, const __nv_bfloat16* scales,
-                             __nv_bfloat16* out, int m, int n, int k, cudaStream_t stream) {
+                             __nv_bfloat16* out, int m, int n, int k, cudaStream_t stream,
+                             bool constant_weights = true) {
   cudaFuncAttributes attributes{};
   if (cudaFuncGetAttributes(&attributes, Int8TcGemvKernel<KWarps, ColTiles, GroupSize, Depth, MinBlocks>) !=
           cudaSuccess ||
       attributes.ptxVersion < 80) {
     return false;
+  }
+  if (!constant_weights) {
+    // The kernel loads weights and scales before griddepcontrol.wait, so a runtime weight must not overlap its
+    // producer: launch in plain stream order.
+    Int8TcGemvKernel<KWarps, ColTiles, GroupSize, Depth, MinBlocks>
+        <<<dim3(n / (ColTiles * kMmaColumns)), dim3(KWarps * 32), 0, stream>>>(act, weight, scales, out, m, n, k);
+    return cudaGetLastError() == cudaSuccess;
   }
   static onnxruntime::cuda::CudaPerDeviceFlag image_flag;
   return onnxruntime::cuda::LaunchKernelPdl(image_flag, Int8TcGemvKernel<KWarps, ColTiles, GroupSize, Depth, MinBlocks>,
@@ -317,29 +325,30 @@ struct LaunchConfig {
 // configurations; the legacy scalar kernel is 1.3 - 2.0x slower.
 template <int GroupSize>
 inline LaunchConfig LaunchInt8TcGemvAuto(const __nv_bfloat16* act, const uint8_t* weight, const __nv_bfloat16* scales,
-                                         __nv_bfloat16* out, int m, int n, int k, int sm_count, cudaStream_t stream) {
+                                         __nv_bfloat16* out, int m, int n, int k, int sm_count, cudaStream_t stream,
+                                         bool constant_weights = true) {
   const int64_t blocks = n / kMmaColumns;
   if (blocks <= 2 * sm_count) {
-    if (!LaunchInt8TcGemv<8, 1, GroupSize, 4, 2>(act, weight, scales, out, m, n, k, stream)) return {0, 0, 0};
+    if (!LaunchInt8TcGemv<8, 1, GroupSize, 4, 2>(act, weight, scales, out, m, n, k, stream, constant_weights)) return {0, 0, 0};
     return {8, 4, 2};
   }
   if (blocks <= 3 * sm_count) {
-    if (!LaunchInt8TcGemv<8, 1, GroupSize, 2, 3>(act, weight, scales, out, m, n, k, stream)) return {0, 0, 0};
+    if (!LaunchInt8TcGemv<8, 1, GroupSize, 2, 3>(act, weight, scales, out, m, n, k, stream, constant_weights)) return {0, 0, 0};
     return {8, 2, 3};
   }
   if (blocks <= 4 * sm_count) {
-    if (!LaunchInt8TcGemv<8, 1, GroupSize, 2, 4>(act, weight, scales, out, m, n, k, stream)) return {0, 0, 0};
+    if (!LaunchInt8TcGemv<8, 1, GroupSize, 2, 4>(act, weight, scales, out, m, n, k, stream, constant_weights)) return {0, 0, 0};
     return {8, 2, 4};
   }
   if (blocks <= 7 * sm_count) {
-    if (!LaunchInt8TcGemv<4, 1, GroupSize, 2, 7>(act, weight, scales, out, m, n, k, stream)) return {0, 0, 0};
+    if (!LaunchInt8TcGemv<4, 1, GroupSize, 2, 7>(act, weight, scales, out, m, n, k, stream, constant_weights)) return {0, 0, 0};
     return {4, 2, 7};
   }
   if ((n % (2 * kMmaColumns)) == 0 && blocks >= 32 * sm_count) {
-    if (!LaunchInt8TcGemv<4, 2, GroupSize, 2, 5>(act, weight, scales, out, m, n, k, stream)) return {0, 0, 0};
+    if (!LaunchInt8TcGemv<4, 2, GroupSize, 2, 5>(act, weight, scales, out, m, n, k, stream, constant_weights)) return {0, 0, 0};
     return {4, 2, 5};
   }
-  if (!LaunchInt8TcGemv<4, 1, GroupSize, 2, 8>(act, weight, scales, out, m, n, k, stream)) return {0, 0, 0};
+  if (!LaunchInt8TcGemv<4, 1, GroupSize, 2, 8>(act, weight, scales, out, m, n, k, stream, constant_weights)) return {0, 0, 0};
   return {4, 2, 8};
 }
 

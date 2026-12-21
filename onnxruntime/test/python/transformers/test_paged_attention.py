@@ -3263,6 +3263,39 @@ class TestPagedAttentionXqaDecode(unittest.TestCase):
     def test_xqa_qk_norm_and_slot_mapping(self):
         self._check_xqa(use_qk_norm=True, use_slot_mapping=True, rotary=True, atol=2e-2)
 
+    @parameterized.expand([("separate", False), ("packed", True)])
+    def test_xqa_output_gate_with_rotary_and_qk_norm(self, _, packed_gate):
+        # The prologue (QK-Norm, then rotary) must read Q and K at the same offsets with the gate heads after V in a
+        # packed query, and the gate must reach the XQA epilogue unchanged (Muse Glimmer: head size 128, group 16).
+        self._check_xqa(
+            quant_type="PER_CHANNEL",
+            head_size=128,
+            num_heads=32,
+            kv_num_heads=2,
+            packed=packed_gate,
+            use_output_gate=True,
+            output_gate_packed=packed_gate,
+            use_qk_norm=True,
+            rotary=True,
+            atol=2e-2,
+            expect_xqa=True,
+        )
+
+    def test_xqa_packed_output_gate_with_interleaved_rotary(self):
+        self._check_xqa(
+            quant_type="PER_CHANNEL",
+            head_size=128,
+            num_heads=32,
+            kv_num_heads=2,
+            packed=True,
+            use_output_gate=True,
+            output_gate_packed=True,
+            rotary=True,
+            rotary_interleaved=True,
+            atol=2e-2,
+            expect_xqa=True,
+        )
+
     # ---- fallback -----------------------------------------------------------------------
 
     def test_softcap_falls_back(self):
