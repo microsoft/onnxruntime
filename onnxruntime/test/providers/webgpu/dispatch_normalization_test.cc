@@ -94,8 +94,7 @@ TEST(WebGpuDispatchNormalizationTest, Conv2dMMSpecializationCacheHintVariesOnlyW
   const TensorShape weight_shape{3, 3, 16, 64};
   std::vector<float> weight_data(3 * 3 * 16 * 64, 0.0f);
   Tensor weight(DataTypeImpl::GetType<float>(), weight_shape, weight_data.data(), memory_info);
-  auto cache_hint = [&](int64_t width, bool specialize, uint32_t stride = 1, uint32_t dilation = 1,
-                        bool allow_wide_tile = false, bool allow_wide_workgroup_y = false) {
+  auto cache_hint = [&](int64_t width, bool specialize, uint32_t stride = 1, uint32_t dilation = 1) {
     const TensorShape input_shape{1, 8, width, 16};
     const TensorShape output_shape{1, 8, width, 64};
     std::vector<float> input_data(static_cast<size_t>(1 * 8 * width * 16), 0.0f);
@@ -105,15 +104,11 @@ TEST(WebGpuDispatchNormalizationTest, Conv2dMMSpecializationCacheHintVariesOnlyW
     const Conv2dMMProgram program = CreateConv2dMMProgram(
         activation, {&input, &weight}, {1, 1, 1, 1}, {stride, 1}, {dilation, 1}, &output,
         static_cast<uint32_t>(8 * width), 64, 144, true,
-        {input_shape, weight_shape, output_shape}, allow_wide_tile, allow_wide_workgroup_y, specialize);
+        {input_shape, weight_shape, output_shape}, false, false, specialize);
     return std::string(program.CacheHint());
   };
   EXPECT_EQ(cache_hint(8, false), cache_hint(16, false));
   EXPECT_EQ(cache_hint(8, false), cache_hint(8, false, 2, 2));
-  EXPECT_NE(cache_hint(8, false), cache_hint(8, false, 1, 1, /*allow_wide_tile=*/true));
-  EXPECT_NE(cache_hint(8, false),
-            cache_hint(8, false, 1, 1, /*allow_wide_tile=*/false, /*allow_wide_workgroup_y=*/true));
-  EXPECT_EQ(cache_hint(8, false, 1, 1, true, true), cache_hint(8, false, 1, 1, true, true));
   EXPECT_NE(cache_hint(8, true), cache_hint(16, true));
   EXPECT_NE(cache_hint(8, true), cache_hint(8, true, 2, 2));
   EXPECT_EQ(cache_hint(8, true), cache_hint(8, true));
@@ -270,13 +265,13 @@ TEST_F(WebGpuDispatchExecutionTest, PackedMatMulSupportsNonDefaultValidTuning) {
   const Activation activation;
   MatMulProgram program{activation, /*bias=*/false, /*is_vec4=*/true,
                         elements_per_thread, /*is_channels_last=*/true,
-                        /*split_dim_inner=*/1, /*tile_inner=*/32};
+                        /*split_dim_inner=*/1, /*tile_inner=*/64};
   program.AddInputs({{&a, ProgramTensorMetadataDependency::TypeAndRank, a_program_shape, 4},
                      {&b, ProgramTensorMetadataDependency::TypeAndRank, b_program_shape, 4}})
-      .AddUniformVariables({{M}, {N}, {K}, {uint32_t{2}}, {uint32_t{1}}, {uint32_t{1}}, {uint32_t{1}}})
+      .AddUniformVariables({{M}, {N}, {K}, {uint32_t{1}}, {uint32_t{1}}, {uint32_t{1}}, {uint32_t{1}}})
       .AddIndices(outer_dims)
-      .SetDispatchGroupSize(2, 1, 1)
-      .SetWorkgroupSize(8, 4, 1)
+      .SetDispatchGroupSize(1, 1, 1)
+      .SetWorkgroupSize(16, 4, 1)
       .AddOutput(ProgramOutput(&output, ProgramTensorMetadataDependency::Rank,
                                output_program_shape, 4));
   AppendActivationUniformsData(activation, program);

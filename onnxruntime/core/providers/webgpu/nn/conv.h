@@ -33,7 +33,7 @@ enum class KernelLayout {
 // (e.g. 320/512) stay specialized, while further dynamic sizes reuse the generic shader so the
 // process-wide program cache (which never evicts pipelines) cannot grow without bound.
 struct Conv2dMMShapeCache {
-  using ShapeKey = std::array<uint32_t, 18>;
+  using ShapeKey = std::array<uint32_t, 16>;
   static constexpr size_t kMaxShapes = 2;
 
   bool ShouldSpecialize(const ShapeKey& shape) {

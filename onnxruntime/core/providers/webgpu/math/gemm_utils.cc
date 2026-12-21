@@ -233,16 +233,16 @@ Status MakeMatMulPackedVec4Source(ShaderHelper& shader,
                                   uint32_t split_dim_inner,
                                   bool use_f32_accumulation,
                                   const std::string& main_init,
-                                  int32_t static_dim_inner,
+                                  uint32_t static_dim_inner,
                                   bool swizzle_a) {
   const std::string accumulation_type = use_f32_accumulation ? "f32" : data_type;
   const std::string write_type = split_k ? "output_value_t" : MakeScalarOrVectorType(output_components, data_type);
 
-  const std::string a_swizzled_col = swizzle_a ? "[inputCol ^ ((innerRow * " + std::to_string(workgroup_size_y) + " + localRow) & 7)]" : "[inputCol]";
-  const std::string a_compute_col = swizzle_a ? "[k ^ ((i * " + std::to_string(workgroup_size_y) + " + localRow) & 7)]" : "[k]";
+  const std::string a_swizzled_col = swizzle_a ? std::string("[inputCol ^ ((innerRow * ") + std::to_string(workgroup_size_y) + " + localRow) & 7)]" : std::string("[inputCol]");
   std::string write_data_to_sub_a_vec4_snippet =
       transpose_a ? std::string("mm_Asub[inputRow][inputCol] = mm_readA(batch, kStart + inputRow, globalRowStart / innerElementSize + inputCol") + (batch_dims ? ", batchIndices" : "") + ");\n"
-                  : std::string("mm_Asub[innerRow * ") + std::to_string(workgroup_size_y) + " + localRow]" + a_swizzled_col + " = mm_readA(batch, globalRow + innerRow, kStart / innerElementSize + inputCol" + (batch_dims ? ", batchIndices" : "") + ");\n";
+                  : (swizzle_a ? std::string("mm_Asub[innerRow * ") + std::to_string(workgroup_size_y) + " + localRow]" + a_swizzled_col + " = mm_readA(batch, globalRow + innerRow, kStart / innerElementSize + inputCol" + (batch_dims ? ", batchIndices" : "") + ");\n"
+                               : std::string("mm_Asub[inputRow][inputCol] = mm_readA(batch, globalRow + innerRow, kStart / innerElementSize + inputCol") + (batch_dims ? ", batchIndices" : "") + ");\n");
   std::string write_data_to_sub_b_vec4_snippet =
       transpose_b ? std::string("mm_Bsub[inputRow][inputCol] = mm_readB(batch, globalColStart + tileRowB + innerRow, kStart / innerElementSize + inputCol") + (batch_dims ? ", batchIndices" : "") + ");\n"
                   : std::string("mm_Bsub[inputRow][inputCol] = mm_readB(batch, kStart + inputRow, globalCol") + (batch_dims ? ", batchIndices" : "") + ");\n";
@@ -278,9 +278,7 @@ Status MakeMatMulPackedVec4Source(ShaderHelper& shader,
   }
 
   shader.AdditionalImplementation()
-      // Keep the extra padding column for the non-swizzled layout shared by MatMul/Gemm;
-      // swizzle_a already spreads accesses within the power-of-two tile width.
-      << "var<workgroup> mm_Asub: array<array<vec" << inner_elements_size << "<" << data_type << ">, " << (tile_a_width / inner_elements_size + (swizzle_a ? 0 : 1)) << ">, " << tile_a_height << ">;\n"
+      << "var<workgroup> mm_Asub: array<array<vec" << inner_elements_size << "<" << data_type << ">, " << tile_a_width / inner_elements_size << ">, " << tile_a_height << ">;\n"
       << "var<workgroup> mm_Bsub: array<array<vec4<" << data_type << ">, " << tile_b_outer / elements_per_thread_x << ">, " << tile_inner << ">;\n"
       << "const rowPerThread = " << elements_per_thread_y << ";\n"
       << "const colPerThread = " << elements_per_thread_x << ";\n"
@@ -347,9 +345,9 @@ Status MakeMatMulPackedVec4Source(ShaderHelper& shader,
           << "  let batchIndices = 0u;\n";
     }
   } else {
-    if (static_dim_inner > 0) {
+    if (static_dim_inner > 0u) {
       shader.MainFunctionBody()
-          << "  let num_tiles = " << ((static_dim_inner - 1) / static_cast<int32_t>(tile_inner) + 1) << ";\n"
+          << "  let num_tiles = " << ((static_dim_inner - 1u) / tile_inner + 1u) << ";\n"
           << "  var kStart = 0;\n"
           << "  let batch = i32(logical_global_id.z);\n"
           << (nullptr != batch_dims ? "  let batchIndices = " + batch_dims->OffsetToIndices("u32(batch)") + ";\n" : "");
@@ -441,7 +439,7 @@ Status MakeMatMulPackedVec4Source(ShaderHelper& shader,
       }
       shader.MainFunctionBody()
           << "      for (var i = 0; i < rowPerThread; i = i + 1) {\n"
-          << "        let ACached = vec" << inner_elements_size << "<" << accumulation_type << ">(mm_Asub[i * " << workgroup_size_y << " + localRow]" << a_compute_col << ");\n"
+          << "        let ACached = " << (swizzle_a ? "vec" + std::to_string(inner_elements_size) + "<" + accumulation_type + ">(mm_Asub[i * " + std::to_string(workgroup_size_y) + " + localRow][k ^ ((i * " + std::to_string(workgroup_size_y) + " + localRow) & 7)])" : "vec" + std::to_string(inner_elements_size) + "<" + accumulation_type + ">(mm_Asub[tileRow + i][k])") << ";\n"
           << "        acc[i].x += dot(ACached, BCached0);\n"
           << "        acc[i].y += dot(ACached, BCached1);\n"
           << "        acc[i].z += dot(ACached, BCached2);\n"
@@ -458,7 +456,7 @@ Status MakeMatMulPackedVec4Source(ShaderHelper& shader,
       }
       shader.MainFunctionBody()
           << "      for (var i = 0; i < rowPerThread; i = i + 1) {\n"
-          << "        let ACached = vec" << inner_elements_size << "<" << accumulation_type << ">(mm_Asub[i * " << workgroup_size_y << " + localRow]" << a_compute_col << ");\n"
+          << "        let ACached = " << (swizzle_a ? "vec" + std::to_string(inner_elements_size) + "<" + accumulation_type + ">(mm_Asub[i * " + std::to_string(workgroup_size_y) + " + localRow][k ^ ((i * " + std::to_string(workgroup_size_y) + " + localRow) & 7)])" : "vec" + std::to_string(inner_elements_size) + "<" + accumulation_type + ">(mm_Asub[tileRow + i][k])") << ";\n"
           << "        acc[i] = BCached0 * ACached.x + acc[i];\n"
           << "        acc[i] = BCached1 * ACached.y + acc[i];\n"
           << "        acc[i] = BCached2 * ACached.z + acc[i];\n"

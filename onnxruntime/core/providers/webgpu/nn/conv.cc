@@ -339,9 +339,9 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
   TensorShape transposed_kernel_shape = conv_kernel->Shape();
   modified_input_output_shapes[1] = transposed_kernel_shape;
 
-  auto dim_a_outer = static_cast<uint32_t>(is_channels_last ? output_height * output_width : output_channels);
-  auto dim_b_outer = static_cast<uint32_t>(is_channels_last ? output_channels : output_height * output_width);
-  auto dim_inner = static_cast<uint32_t>(kernel_height * kernel_width * input_channels);
+  const uint32_t dim_a_outer = narrow<uint32_t>(is_channels_last ? output_height * output_width : output_channels);
+  const uint32_t dim_b_outer = narrow<uint32_t>(is_channels_last ? output_channels : output_height * output_width);
+  const uint32_t dim_inner = narrow<uint32_t>(kernel_height * kernel_width * input_channels);
   const auto& limits = context.DeviceLimits();
   // The wide tile uses at most 2048 vec4s of workgroup storage.
   const uint32_t wide_tile_storage = input->DataType() == DataTypeImpl::GetType<MLFloat16>() ? 16384u : 32768u;
@@ -366,8 +366,6 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
       static_cast<uint32_t>(is_channels_last ? output_shape_vector[3] : output_shape_vector[1]),
       pads.size() > 0 ? pads[0] : 0,
       pads.size() > 1 ? pads[1] : 0,
-      pads.size() > 2 ? pads[2] : 0,
-      pads.size() > 3 ? pads[3] : 0,
       strides.size() > 0 ? strides[0] : 1,
       strides.size() > 1 ? strides[1] : 1,
       dilations.size() > 0 ? dilations[0] : 1,

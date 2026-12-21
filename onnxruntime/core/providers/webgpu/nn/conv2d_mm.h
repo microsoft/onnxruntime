@@ -30,7 +30,8 @@ struct Conv2dMMStaticParams {
   uint32_t stride_w = 1;
   uint32_t dil_h = 1;
   uint32_t dil_w = 1;
-  // Dimensions and attributes are only baked when the graph guarantees they cannot change between runs.
+  // Shapes and attributes are baked for a bounded number of observed channels-last shapes;
+  // later shapes reuse the generic shader.
   bool specialize = false;
 };
 
