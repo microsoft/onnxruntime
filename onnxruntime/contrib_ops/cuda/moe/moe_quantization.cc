@@ -1102,14 +1102,22 @@ bool QMoE::BuildOffloadDescriptors(const OpKernelInfo& op_kernel_info,
       fc2_s->Location().device.Type() == OrtDevice::CPU;
   if (input_slot_exists(4)) static_cast<void>(op_kernel_info.TryGetConstantInput(4, &fc1_b));
   if (input_slot_exists(7)) static_cast<void>(op_kernel_info.TryGetConstantInput(7, &fc2_b));
-  if (quant_type_ == "nvfp4") {
+  // MXFP4 relu2 with the schema N-packed layout ([E, K, N/2], E8M0 scales) is offloaded GPU-only: the offload
+  // FP4 GEMV reads the same N-packed bytes as the resident path, and there is no CPU cold path for it.
+  const bool mxfp4_relu2_n_packed =
+      quant_type_ == "fp4" && expert_weight_bits_ == 4 &&
+      fc1_expert_weight_bits_ == 4 && fc2_expert_weight_bits_ == 4 && fc3_expert_weight_bits_ == 4 &&
+      weights_prepacked_mode_ != 1 && block_size_ == 32 &&
+      activation_type_ == onnxruntime::llm::kernels::cutlass_kernels::ActivationType::Relu2 &&
+      !input_slot_exists(4) && !input_slot_exists(7) &&
+      offload_policy_.cpu_execution == onnxruntime::moe_offload::CpuExecutionMode::kDisabled;
+  if (quant_type_ == "nvfp4" || mxfp4_relu2_n_packed) {
     if (input_slot_exists(15)) static_cast<void>(op_kernel_info.TryGetConstantInput(15, &fc1_g));
     if (input_slot_exists(16)) static_cast<void>(op_kernel_info.TryGetConstantInput(16, &fc2_g));
   }
 
-  // Offload reads row-major NVFP4 bytes, SM80-prepacked INT4/INT2 bytes, or raw INT3 bytes.
-  // MXFP4 and other weights_prepacked modes are N-packed in the standard path, so admitting them would
-  // change how the same initializer bytes are interpreted.
+  // Offload reads row-major NVFP4 bytes, SM80-prepacked INT4/INT2 bytes, raw INT3 bytes, or (GPU-only, relu2)
+  // N-packed MXFP4 bytes. Other weights_prepacked modes would change how the same initializer bytes are interpreted.
   const bool int4_sm80_prepacked =
       (quant_type_ == "int" && expert_weight_bits_ == 4 &&
        fc1_expert_weight_bits_ == 4 && fc2_expert_weight_bits_ == 4 && fc3_expert_weight_bits_ == 4 &&
@@ -1124,11 +1132,15 @@ bool QMoE::BuildOffloadDescriptors(const OpKernelInfo& op_kernel_info,
        weights_prepacked_mode_ == 1 && (block_size_ == 32 || block_size_ == 64 || block_size_ == 128));
   const int64_t scale_group = (int3_raw || int2_sm80_prepacked) ? block_size_ : ((quant_type_ == "nvfp4") ? 16 : 32);
   const int64_t min_k_tile = (int4_sm80_prepacked || int2_sm80_prepacked) ? 64 : 32;
-  const uint64_t scale_elem_bytes = (quant_type_ == "nvfp4") ? sizeof(uint8_t) : sizeof(uint16_t);
+  const int64_t fc1_mult = mxfp4_relu2_n_packed ? 1 : 2;
+  const uint64_t scale_elem_bytes =
+      (quant_type_ == "nvfp4" || mxfp4_relu2_n_packed) ? sizeof(uint8_t) : sizeof(uint16_t);
   const bool weight_and_scale_dtypes_ok =
       has_const_weights && fc1_w->IsDataType<uint8_t>() && fc2_w->IsDataType<uint8_t>() &&
       ((quant_type_ == "nvfp4")
            ? (fc1_s->IsDataType<Float8E4M3FN>() && fc2_s->IsDataType<Float8E4M3FN>())
+       : mxfp4_relu2_n_packed
+           ? (fc1_s->IsDataType<Float8E8M0>() && fc2_s->IsDataType<Float8E8M0>())
            : (is_fp16_ ? (fc1_s->IsDataType<MLFloat16>() && fc2_s->IsDataType<MLFloat16>())
                        : (fc1_s->IsDataType<BFloat16>() && fc2_s->IsDataType<BFloat16>())));
 
@@ -1143,13 +1155,13 @@ bool QMoE::BuildOffloadDescriptors(const OpKernelInfo& op_kernel_info,
                       : onnxruntime::contrib::cuda::qmoe::ResolveNvfp4BankDims(
                             fc1_w->Shape(), fc2_w->Shape(), scale_group,
                             fc1_s->SizeInBytes(), fc2_s->SizeInBytes(), scale_elem_bytes,
-                            int2_sm80_prepacked ? 4 : 2, min_k_tile))
+                            int2_sm80_prepacked ? 4 : 2, min_k_tile, fc1_mult))
           : onnxruntime::contrib::cuda::qmoe::Nvfp4BankDims{};
   const bool scale_shapes_ok =
       bank_dims.valid &&
       fc1_s->Shape().NumDimensions() == 3 && fc2_s->Shape().NumDimensions() == 3 &&
       fc1_s->Shape()[0] == fc1_w->Shape()[0] && fc2_s->Shape()[0] == fc1_w->Shape()[0] &&
-      fc1_s->Shape()[1] == 2 * bank_dims.inter && fc1_s->Shape()[2] == bank_dims.hidden / scale_group &&
+      fc1_s->Shape()[1] == fc1_mult * bank_dims.inter && fc1_s->Shape()[2] == bank_dims.hidden / scale_group &&
       fc2_s->Shape()[1] == bank_dims.hidden && fc2_s->Shape()[2] == bank_dims.inter / scale_group;
   onnxruntime::contrib::qmoe_shared::Nvfp4ExpertBlockLayout host_layout{};
   const bool layout_ok =
@@ -1165,7 +1177,7 @@ bool QMoE::BuildOffloadDescriptors(const OpKernelInfo& op_kernel_info,
                   ? onnxruntime::contrib::qmoe_shared::MakeNvfp4ExpertBlockLayout(
                         bank_dims.hidden, bank_dims.inter, &host_layout)
                   : onnxruntime::contrib::qmoe_shared::MakeMxfp4ExpertBlockLayout(
-                        bank_dims.hidden, bank_dims.inter, &host_layout)));
+                        bank_dims.hidden, bank_dims.inter, &host_layout, fc1_mult)));
 
   const bool is_interleaved_swiglu =
       (activation_type_ == onnxruntime::llm::kernels::cutlass_kernels::ActivationType::Swiglu) &&
@@ -1185,7 +1197,7 @@ bool QMoE::BuildOffloadDescriptors(const OpKernelInfo& op_kernel_info,
        fc2_b->Shape()[0] == fc1_w->Shape()[0] && fc2_b->Shape()[1] == bank_dims.hidden);
   const bool biases_ok = fc1_bias_ok && fc2_bias_ok;
   const bool nvfp4_globals_ok =
-      (quant_type_ != "nvfp4") ||
+      (quant_type_ != "nvfp4" && !mxfp4_relu2_n_packed) ||
       (fc1_g != nullptr && fc2_g != nullptr &&
        fc1_g->Location().device.Type() == OrtDevice::CPU &&
        fc2_g->Location().device.Type() == OrtDevice::CPU &&
@@ -1200,9 +1212,9 @@ bool QMoE::BuildOffloadDescriptors(const OpKernelInfo& op_kernel_info,
   const bool node_eligible =
       sm_ok &&
       topk_ok &&
-      (nvfp4_weights_row_major_ || int4_sm80_prepacked || int3_raw || int2_sm80_prepacked) &&
+      (nvfp4_weights_row_major_ || int4_sm80_prepacked || int3_raw || int2_sm80_prepacked || mxfp4_relu2_n_packed) &&
       (expert_weight_bits_ == 4 || int3_raw || int2_sm80_prepacked) &&
-      is_interleaved_swiglu &&
+      (is_interleaved_swiglu || mxfp4_relu2_n_packed) &&
       !use_sparse_mixer_ &&
       !has_unsupported_slot &&
       has_const_weights &&
@@ -1217,8 +1229,10 @@ bool QMoE::BuildOffloadDescriptors(const OpKernelInfo& op_kernel_info,
                 "', nvfp4_row_major_weights=", nvfp4_weights_row_major_,
                 " (expected 'nvfp4' with weights_prepacked=1, prepacked 'int' INT4 with weights_prepacked=1 and block_size=32, "
                 "prepacked 'int' INT2 with weights_prepacked=1 and block_size in {32,64,128}, "
-                "or raw 'int' INT3 with weights_prepacked=0 and block_size in {32,64,128})",
+                "or raw 'int' INT3 with weights_prepacked=0 and block_size in {32,64,128}, "
+                "or N-packed relu2 'fp4' MXFP4 with block_size=32, no biases and cpu_execution=disabled)",
                 ", int4_sm80_prepacked=", int4_sm80_prepacked, ", int3_raw=", int3_raw,
+                ", mxfp4_relu2_n_packed=", mxfp4_relu2_n_packed,
                 ", int2_sm80_prepacked=", int2_sm80_prepacked,
                 ", swiglu_fusion=", swiglu_fusion_, ", use_sparse_mixer=", use_sparse_mixer_,
                 ", unsupported_slot=", bad_slot_idx, ", has_const_cpu_weights=", has_const_weights,

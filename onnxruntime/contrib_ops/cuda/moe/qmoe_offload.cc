@@ -50,6 +50,7 @@
 #include "contrib_ops/cuda/llm/moe_gemm/moe_util_kernels.h"
 #include "contrib_ops/cuda/llm/moe_gemm/moe_gemv.h"
 #include "contrib_ops/cuda/llm/moe_gemm/moe_gemv_fp4.h"
+#include "contrib_ops/cuda/bert/wide_residual_norm_impl.h"
 
 #ifndef BUILD_CUDA_EP_AS_PLUGIN
 #include "core/mlas/inc/mlas.h"
@@ -122,6 +123,28 @@ ck::ActivationParams BuildRunnerActivationParams(ck::ActivationType activation_t
   params.swiglu_fusion = swiglu_fusion;
   params.is_situ = is_situ;
   return params;
+}
+
+// MXFP4 relu2 expert pair on N-packed [slot, K, N/2] banks: plain FC1 GEMV (width I), clamped relu2 in place, FC2 GEMV.
+// act holds one gathered row per route and expert_map gives each route's bank slot (negative slots are skipped).
+template <typename T>
+Status LaunchMxfp4Relu2ExpertPair(const void* act, const uint8_t* fc1_w, const uint8_t* fc1_s, const float* fc1_g,
+                                  const uint8_t* fc2_w, const uint8_t* fc2_s, const float* fc2_g, void* inter_buf,
+                                  void* out, const int* expert_map, int num_slots, int routes, int inter, int hidden,
+                                  int sm, float relu2_clamp, cudaStream_t stream) {
+  gemv::launch_moe_gemv_fp4_symmetric<T>(
+      static_cast<const T*>(act), fc1_w, nullptr, fc1_s, fc1_g, nullptr, static_cast<T*>(inter_buf), nullptr,
+      expert_map, num_slots, routes, inter, hidden, 32, sm, gemv::MoeGemvConfig::kDefault, false, true, stream,
+      /*weights_row_major*/ false, false);
+  CUDA_RETURN_IF_ERROR(cudaGetLastError());
+  ORT_RETURN_IF_ERROR(LaunchSquaredRelu<T>(stream, static_cast<const T*>(inter_buf), static_cast<T*>(inter_buf),
+                                           static_cast<int64_t>(routes) * inter, relu2_clamp));
+  gemv::launch_moe_gemv_fp4_symmetric<T>(
+      static_cast<const T*>(inter_buf), fc2_w, nullptr, fc2_s, fc2_g, nullptr, static_cast<T*>(out), nullptr,
+      expert_map, num_slots, routes, hidden, inter, 32, sm, gemv::MoeGemvConfig::kDefault, false, true, stream,
+      /*weights_row_major*/ false, false);
+  CUDA_RETURN_IF_ERROR(cudaGetLastError());
+  return Status::OK();
 }
 
 std::atomic<int64_t> g_last_end_ns{0};
@@ -4371,19 +4394,34 @@ void QMoEOffload::InitializeNvfp4Offload(const OpKernelInfo& info) {
   }
   block_size_ = expected_block_size;
   const auto prepacked = info.GetAttrOrDefault<int64_t>("weights_prepacked", -1);
+  const bool is_int_bank_mode = int4_bank_mode_ || int3_bank_mode_ || int2_bank_mode_;
+  // MXFP4 relu2 runs GPU-only on the schema N-packed [E, K, N/2] banks with FC1 width I (not 2*I).
+  relu2_mode_ = mxfp4_mode_ && !is_int_bank_mode &&
+                activation_type_ == onnxruntime::llm::kernels::cutlass_kernels::ActivationType::Relu2;
+  fc1_mult_ = relu2_mode_ ? 1 : 2;
   if (int3_bank_mode_) {
     ORT_ENFORCE(prepacked == 0, "QMoEOffload INT3 mode requires weights_prepacked=0.");
+  } else if (relu2_mode_) {
+    ORT_ENFORCE(prepacked != 1, "QMoEOffload MXFP4 relu2 mode requires N-packed weights (weights_prepacked!=1).");
+    ORT_ENFORCE(v4_planned_mode_ &&
+                    v4_policy_.cpu_execution == onnxruntime::moe_offload::CpuExecutionMode::kDisabled,
+                "QMoEOffload MXFP4 relu2 mode requires planned offload with cpu_execution=disabled.");
+    fp4_row_major_ = false;
   } else {
     ORT_ENFORCE(prepacked == 1, "QMoEOffload FP4/INT4/INT2 mode requires weights_prepacked=1.");
   }
-  ORT_ENFORCE(activation_type_ == onnxruntime::llm::kernels::cutlass_kernels::ActivationType::Swiglu &&
-                  (int3_bank_mode_ ? (swiglu_fusion_ == 1) : (swiglu_fusion_ == 0 || swiglu_fusion_ == 1)) &&
+  ORT_ENFORCE((relu2_mode_ ||
+               (activation_type_ == onnxruntime::llm::kernels::cutlass_kernels::ActivationType::Swiglu &&
+                (int3_bank_mode_ ? (swiglu_fusion_ == 1) : (swiglu_fusion_ == 0 || swiglu_fusion_ == 1)))) &&
                   !use_sparse_mixer_,
-              "QMoEOffload FP4/INT4/INT3 mode requires interleaved SwiGLU activation and use_sparse_mixer=0.");
+              "QMoEOffload FP4/INT4/INT3 mode requires interleaved SwiGLU activation (or relu2 for MXFP4) and "
+              "use_sparse_mixer=0.");
   // QMoE has no separate FC3 and the offload banks are always interleaved, so an omitted/zero swiglu_fusion means
   // interleaved (as in the non-offload QMoE path). CUTLASS reads 0 as separate gate/value halves, so normalize it
   // before the value reaches workspace planning or the runner activation parameters.
-  swiglu_fusion_ = 1;
+  if (!relu2_mode_) {
+    swiglu_fusion_ = 1;
+  }
 
   for (int index : {8, 9, 10, 11, 12, 13, 17, 18, 19, 20}) {
     ORT_ENFORCE(!InputExists(info, index), "QMoEOffload FP4/INT4 unsupported input slot ", index, " is present.");
@@ -4403,6 +4441,7 @@ void QMoEOffload::InitializeNvfp4Offload(const OpKernelInfo& info) {
                             info.GetAttrOrDefault<int64_t>("layout_version", -1) == 1 &&
                             InputExists(info, 2) && !InputExists(info, 5);
   if (has_blocks_21 || has_blocks_2) {
+    ORT_ENFORCE(!relu2_mode_, "QMoEOffload MXFP4 relu2 mode does not support expert_blocks inputs.");
     const int blk_slot = has_blocks_21 ? 21 : 2;
     v3_compact_shared_ = has_blocks_2;
     const auto hidden = info.GetAttrOrDefault<int64_t>("hidden_size", 0);
@@ -4454,7 +4493,7 @@ void QMoEOffload::InitializeNvfp4Offload(const OpKernelInfo& info) {
                                         nvfp4_fc1_s_->SizeInBytes(), nvfp4_fc2_s_->SizeInBytes(), scale_elem_bytes)
             : qmoe::ResolveNvfp4BankDims(fc1_shape, fc2_shape, expected_block_size,
                                          nvfp4_fc1_s_->SizeInBytes(), nvfp4_fc2_s_->SizeInBytes(), scale_elem_bytes,
-                                         int2_bank_mode_ ? 4 : 2, min_k_tile);
+                                         int2_bank_mode_ ? 4 : 2, min_k_tile, fc1_mult_);
     ORT_ENFORCE(bank_dims.valid,
                 "QMoEOffload weight/scale banks are inconsistent: fc1_weights=", fc1_shape,
                 ", fc2_weights=", fc2_shape, ", fc1_scales_bytes=", nvfp4_fc1_s_->SizeInBytes(),
@@ -4472,7 +4511,8 @@ void QMoEOffload::InitializeNvfp4Offload(const OpKernelInfo& info) {
                                 ? qmoe_shared::MakeInt2ExpertBlockLayout(
                                       hidden_size_, inter_size_, int2_block_size_, &nvfp4_layout_)
                                 : ((mxfp4_mode_ && !int4_bank_mode_)
-                                       ? qmoe_shared::MakeMxfp4ExpertBlockLayout(hidden_size_, inter_size_, &nvfp4_layout_)
+                                       ? qmoe_shared::MakeMxfp4ExpertBlockLayout(hidden_size_, inter_size_, &nvfp4_layout_,
+                                                                                 fc1_mult_)
                                        : qmoe_shared::MakeNvfp4ExpertBlockLayout(hidden_size_, inter_size_, &nvfp4_layout_)));
     ORT_ENFORCE(layout_ok, "QMoEOffload dimensions are invalid.");
     const auto& fc1_s_shape = nvfp4_fc1_s_->Shape();
@@ -4484,11 +4524,13 @@ void QMoEOffload::InitializeNvfp4Offload(const OpKernelInfo& info) {
                                     : ((mxfp4_mode_ || int4_bank_mode_) ? 32 : 16);
     ORT_ENFORCE(fc1_s_shape.NumDimensions() == 3 && fc2_s_shape.NumDimensions() == 3 &&
                     fc1_s_shape[0] == num_experts_ && fc2_s_shape[0] == num_experts_ &&
-                    fc1_s_shape[1] == 2 * static_cast<int64_t>(inter_size_) &&
+                    fc1_s_shape[1] == fc1_mult_ * static_cast<int64_t>(inter_size_) &&
                     fc1_s_shape[2] == static_cast<int64_t>(hidden_size_) / scale_group &&
                     fc2_s_shape[1] == static_cast<int64_t>(hidden_size_) &&
                     fc2_s_shape[2] == static_cast<int64_t>(inter_size_) / scale_group,
-                "QMoEOffload block scale shapes must be [E, 2*I, H/block_size] and [E, H, I/block_size].");
+                "QMoEOffload block scale shapes must be [E, fc1_mult*I, H/block_size] and [E, H, I/block_size].");
+    ORT_ENFORCE(!relu2_mode_ || (!InputExists(info, 4) && !InputExists(info, 7)),
+                "QMoEOffload MXFP4 relu2 mode does not support expert biases.");
     if (!int4_bank_mode_ && !int3_bank_mode_ && !int2_bank_mode_) {
       if (InputExists(info, 15)) {
         ORT_ENFORCE(info.TryGetConstantInput(15, &nvfp4_fc1_g_) && nvfp4_fc1_g_ &&
@@ -4695,9 +4737,9 @@ void QMoEOffload::InitializeNvfp4Offload(const OpKernelInfo& info) {
   } else {
     const size_t fp4_scale_group = (mxfp4_mode_ && !int4_bank_mode_) ? 32 : 16;
     resident_bank_bytes_ = {
-        static_cast<size_t>(SafeInt<size_t>(2) * inter_size_ * (hidden_size_ / 2)),
+        static_cast<size_t>(SafeInt<size_t>(fc1_mult_) * inter_size_ * (hidden_size_ / 2)),
         static_cast<size_t>(SafeInt<size_t>(hidden_size_) * (inter_size_ / 2)),
-        static_cast<size_t>(SafeInt<size_t>(2) * inter_size_ * (hidden_size_ / fp4_scale_group)),
+        static_cast<size_t>(SafeInt<size_t>(fc1_mult_) * inter_size_ * (hidden_size_ / fp4_scale_group)),
         static_cast<size_t>(SafeInt<size_t>(hidden_size_) * (inter_size_ / fp4_scale_group)),
         sizeof(float),
         sizeof(float)};
@@ -4738,10 +4780,24 @@ void QMoEOffload::InitializeNvfp4Offload(const OpKernelInfo& info) {
       (v4_planned_mode_ &&
        v4_policy_.cpu_execution == onnxruntime::moe_offload::CpuExecutionMode::kDisabled &&
        min_resident_slots < num_experts_);
+  if (relu2_mode_) {
+    // The async decode and doorbell paths only implement fused SwiGLU kernels.
+    async_ = false;
+    doorbell_enabled_ = false;
+  }
   if (cpu_disabled_streaming) {
     async_ = false;
     doorbell_enabled_ = false;
     stream_rows_ = std::max({token_tile_size_, max_sync_tile_tokens_, std::max(1, async_max_tokens_)});
+    if (relu2_mode_ && !is_int_bank) {
+      // Cold relu2 experts are dequantized into a grouped GEMM per wave, so a prefill-sized tile streams each cold
+      // expert once per chunk instead of once per token tile; FitStreamTileAndWave below shrinks it to the budget.
+      // The default matches 4096-token prefill chunks (one streaming pass per chunk). Calls with fewer rows (smaller
+      // chunks, decode) tile by their own row count, so only the budget fit below sees the larger tile.
+      stream_rows_ = std::max(stream_rows_, std::clamp(ParseEnvironmentVariableWithDefault<int>(
+                                                           "ORT_QMOE_SHARED_STREAM_ROWS", 4096),
+                                                       1, 8192));
+    }
     stream_min_tokens_ = 1;
     stream_min_rows_ = 1;
     const int default_disabled_wave =
@@ -4922,6 +4978,44 @@ void QMoEOffload::InitializeNvfp4Offload(const OpKernelInfo& info) {
       runner_->setTactic(chosen, chosen);
     } else {
       runner_.reset();
+    }
+  }
+
+  relu2_dense_group_ = relu2_mode_ ? std::clamp(ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_RELU2_DENSE_GROUP", 16), 0, 256) : 0;
+  relu2_dense_min_routes_ = std::max(1, ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_RELU2_DENSE_MIN_ROUTES", 256));
+  if (relu2_dense_group_ > 0) {
+    if (is_bf16_) {
+      relu2_dense_runner_ = std::make_unique<ck::CutlassMoeFCRunner<__nv_bfloat16, __nv_bfloat16, __nv_bfloat16>>(
+          sm_, activation_type_, false, false);
+    } else {
+      relu2_dense_runner_ = std::make_unique<ck::CutlassMoeFCRunner<half, half, half>>(sm_, activation_type_, false, false);
+    }
+    using onnxruntime::llm::cutlass_extensions::CutlassGemmConfig;
+    using onnxruntime::llm::cutlass_extensions::CutlassTileConfig;
+    const auto tactics = relu2_dense_runner_->getTactics();
+    int device = 0;
+    int smem_optin = 0;
+    static_cast<void>(cudaGetDevice(&device));
+    static_cast<void>(cudaDeviceGetAttribute(&smem_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
+    std::optional<CutlassGemmConfig> chosen;
+    // 16-bit A/B tiles: (M + N) * K * 2 bytes per stage must fit the opt-in shared memory (99 KB on SM12x).
+    for (const auto& [tile, tile_mn] : {std::pair{CutlassTileConfig::CtaShape128x128x64_WarpShape64x32x64, 256},
+                                        std::pair{CutlassTileConfig::CtaShape64x128x64_WarpShape32x64x64, 192}}) {
+      for (const auto& t : tactics) {
+        const int stage_bytes = tile_mn * 64 * 2;
+        if (!t.is_tma_warp_specialized && t.sm_version < 90 && t.tile_config_sm80 == tile &&
+            (smem_optin <= 0 || t.stages * stage_bytes <= smem_optin) &&
+            (!chosen.has_value() || t.stages >= chosen->stages)) {
+          chosen = t;
+        }
+      }
+      if (chosen) break;
+    }
+    if (chosen) {
+      relu2_dense_runner_->setTactic(chosen, chosen);
+    } else {
+      relu2_dense_runner_.reset();
+      relu2_dense_group_ = 0;
     }
   }
 
@@ -7871,6 +7965,7 @@ Status QMoEOffload::RecordPeerDecodeStep(int peer_idx, void* peer_stream, int ti
       CUDA_RETURN_IF_ERROR(cudaGetLastError());
     }
   } else {
+    ORT_RETURN_IF(relu2_mode_, "QMoEOffload MXFP4 relu2 mode does not support peer decode.");
     const float* fc1_g = reinterpret_cast<const float*>(prt.resident_slab + prt.bank_offsets[4]);
     const float* fc2_g = reinterpret_cast<const float*>(prt.resident_slab + prt.bank_offsets[5]);
     const int fp4_group = mxfp4_mode_ ? 32 : 16;
@@ -10103,6 +10198,12 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
   const bool eff_wave_bounded_cache = EffectiveHasBoundedHostCache();
   const bool int_bank_uses_cache =
       (int4_bank_mode_ || int3_bank_mode_ || int2_bank_mode_) && eff_wave_bounded_cache;
+  // FP4 banks read from pageable mappings stage each wave through pinned buffers so H2D copies run at DMA speed.
+  static const bool fp4_pinned_stage_enabled =
+      ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_FP4_PINNED_STAGE", 1) == 1;
+  const bool fp4_stage_eligible = nvfp4_mode_ && !int4_bank_mode_ && !int3_bank_mode_ && !int2_bank_mode_ &&
+                                  !expert_blocks_ && !eff_wave_bounded_cache && nvfp4_fc1_b_ == nullptr &&
+                                  fp4_pinned_stage_enabled;
   size_t pinned_avail = effective_pinned_limit;
   if (streaming && session_controller_ && session_controller_->PinnedBudget()) {
     const auto stats = session_controller_->PinnedBudget()->GetStats();
@@ -10157,6 +10258,12 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
   size_t landing_bytes = 0;
   int stream_waves_max = 0;
   bool use_int4_runner = false;
+  bool use_relu2_dense = false;
+  int relu2_dense_capacity = 0;
+  size_t relu2_dense_perm_offset = 0;
+  size_t relu2_dense_ids_offset = 0;
+  size_t relu2_dense_ws_offset = 0;
+  size_t relu2_dense_w_offset = 0;
   size_t wave_stage_offset = 0;
   int stage_weight_banks = 0;
   bool stage_weights_pinned = false;
@@ -10251,6 +10358,31 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
       workspace_bytes = streaming ? stream_workspace_bytes_ : resident_workspace_bytes_;
     }
     workspace_offset = workspace_bytes > 0 ? AddSlab(workspace_bytes, gpu_bytes) : 0;
+    use_relu2_dense = false;
+    relu2_dense_capacity = 0;
+    if (relu2_dense_runner_ && (resident || streaming) && wave_route_slots >= relu2_dense_min_routes_) {
+      // The dense path dequantizes one slot group at a time, so its scratch is bounded by the group, not the wave.
+      const int group = relu2_dense_group_;
+      const ck::MOEParallelismConfig parallelism;
+      const size_t dense_ws = relu2_dense_runner_->getWorkspaceSize(
+          wave_route_slots, hidden_size_, inter_size_, group, 1, activation_type_, parallelism,
+          /*use_awq=*/false, swiglu_fusion_);
+      const size_t dense_weights = SafeInt<size_t>(group) * 2 * inter_size_ * hidden_size_ * elem_size;
+      size_t required_bytes = gpu_bytes;
+      const size_t perm_off = AddSlab(SafeInt<size_t>(wave_route_slots) * sizeof(int), required_bytes);
+      const size_t ids_off = AddSlab(SafeInt<size_t>(wave_route_slots) * sizeof(int), required_bytes);
+      const size_t ws_off = AddSlab(dense_ws, required_bytes);
+      const size_t w_off = AddSlab(dense_weights, required_bytes);
+      if (held_landing_bytes <= effective_gpu_limit && required_bytes <= effective_gpu_limit - held_landing_bytes) {
+        gpu_bytes = required_bytes;
+        use_relu2_dense = true;
+        relu2_dense_capacity = wave_route_slots;
+        relu2_dense_perm_offset = perm_off;
+        relu2_dense_ids_offset = ids_off;
+        relu2_dense_ws_offset = ws_off;
+        relu2_dense_w_offset = w_off;
+      }
+    }
 
     host_bytes = 0;
     host_index_offset = AddSlab(route_bytes, host_bytes);
@@ -10266,6 +10398,8 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
         SafeInt<size_t>(wave_experts) * (resident_bank_bytes_[0] + resident_bank_bytes_[1]);
     const size_t one_wave_s_bytes =
         SafeInt<size_t>(wave_experts) * (resident_bank_bytes_[2] + resident_bank_bytes_[3]);
+    const size_t one_wave_g_bytes =
+        fp4_stage_eligible ? SafeInt<size_t>(wave_experts) * (resident_bank_bytes_[4] + resident_bank_bytes_[5]) : 0;
     const size_t base_host_bytes = host_bytes;
     const size_t mandatory_stage_bytes = streaming && (int4_bank_mode_ || int2_bank_mode_) ? 2 * one_wave_s_bytes : 0;
     if (mandatory_stage_bytes > 0) AddSlab(mandatory_stage_bytes, host_bytes);
@@ -10274,22 +10408,26 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
       host_bytes = base_host_bytes;
       const size_t base_host_aligned = (SafeInt<size_t>(host_bytes) + 255) / 256 * 256;
       stage_weight_banks = 0;
-      if (streaming && (int4_bank_mode_ || int2_bank_mode_ || (int3_bank_mode_ && !expert_blocks_)) &&
+      if (streaming && (int4_bank_mode_ || int2_bank_mode_ || (int3_bank_mode_ && !expert_blocks_) || fp4_stage_eligible) &&
           !int_bank_uses_cache && !all_expert_banks_registered_) {
-        if (base_host_aligned + 2 * (one_wave_w_bytes + one_wave_s_bytes) <= pinned_avail) {
+        // Pinned FP4 staging also holds the double-buffered per-expert global scales (zero for other modes).
+        if (base_host_aligned + 2 * (one_wave_w_bytes + one_wave_s_bytes + one_wave_g_bytes) <= pinned_avail) {
           stage_weight_banks = 2;
         } else if (wave_experts > 16 &&
-                   base_host_aligned + 2 * ((one_wave_w_bytes + 1) / 2 + (one_wave_s_bytes + 1) / 2) <= pinned_avail) {
+                   base_host_aligned + 2 * ((one_wave_w_bytes + 1) / 2 + (one_wave_s_bytes + 1) / 2 +
+                                            (one_wave_g_bytes + 1) / 2) <=
+                       pinned_avail) {
           wave_experts = std::max(1, wave_experts / 2);
           continue;
-        } else if (base_host_aligned + one_wave_w_bytes + 2 * one_wave_s_bytes <= pinned_avail) {
+        } else if (base_host_aligned + one_wave_w_bytes + 2 * one_wave_s_bytes + 2 * one_wave_g_bytes <= pinned_avail) {
           stage_weight_banks = 1;
         }
       }
       stage_weights_pinned = stage_weight_banks > 0;
       const size_t stage_bytes = mandatory_stage_bytes +
                                  static_cast<size_t>(stage_weight_banks) * one_wave_w_bytes +
-                                 (int3_bank_mode_ && stage_weights_pinned ? 2 * one_wave_s_bytes : 0);
+                                 ((int3_bank_mode_ || fp4_stage_eligible) && stage_weights_pinned ? 2 * one_wave_s_bytes : 0) +
+                                 (fp4_stage_eligible && stage_weights_pinned ? 2 * one_wave_g_bytes : 0);
       wave_stage_offset = stage_bytes > 0 ? AddSlab(stage_bytes, host_bytes) : 0;
       break;
     }
@@ -10377,6 +10515,10 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
   auto* cpu_rows = base + cpu_rows_offset;
   auto* workspace = reinterpret_cast<char*>(base + workspace_offset);
   auto* int3_grouped_ws = int3_grouped_ws_bytes > 0 ? reinterpret_cast<int*>(base + int3_grouped_ws_offset) : nullptr;
+  auto* relu2_dense_perm = use_relu2_dense ? reinterpret_cast<int*>(base + relu2_dense_perm_offset) : nullptr;
+  auto* relu2_dense_ids = use_relu2_dense ? reinterpret_cast<int*>(base + relu2_dense_ids_offset) : nullptr;
+  auto* relu2_dense_ws = use_relu2_dense ? reinterpret_cast<char*>(base + relu2_dense_ws_offset) : nullptr;
+  auto* relu2_dense_w = use_relu2_dense ? base + relu2_dense_w_offset : nullptr;
 
   const ck::ActivationParams runner_activation = BuildRunnerActivationParams(
       activation_type_, activation_alpha_, activation_beta_, swiglu_limit_, swiglu_fusion_, is_situ_);
@@ -10413,7 +10555,7 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
                                     const void* fc1_bias_dev,
                                     const int* expert_map, const int* route_ids_dev,
                                     int num_exp, int num_r, void* out_buf,
-                                    bool streamed) -> Status {
+                                    bool streamed, const int* host_expert_map) -> Status {
     const uint8_t* fc1_w = w_base + bank_offs[0];
     const uint8_t* fc2_w = w_base + bank_offs[1];
     const uint8_t* fc1_s = w_base + bank_offs[2];
@@ -10585,6 +10727,82 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
     }
     const float* fc1_g = reinterpret_cast<const float*>(w_base + bank_offs[4]);
     const float* fc2_g = reinterpret_cast<const float*>(w_base + bank_offs[5]);
+    if (relu2_mode_) {
+      const float clamp = std::isfinite(swiglu_limit_) && swiglu_limit_ > 0.0f ? swiglu_limit_ : 0.0f;
+      const size_t row_bytes = SafeInt<size_t>(hidden_size_) * elem_size;
+      auto run_gemv = [&](int r0, int count) -> Status {
+        const void* act = static_cast<const uint8_t*>(act_in) + static_cast<size_t>(r0) * row_bytes;
+        void* out = static_cast<uint8_t*>(out_buf) + static_cast<size_t>(r0) * row_bytes;
+        return is_bf16_
+                   ? LaunchMxfp4Relu2ExpertPair<__nv_bfloat16>(act, fc1_w, fc1_s, fc1_g, fc2_w, fc2_s, fc2_g,
+                                                               nvfp4_inter_buf, out, expert_map + r0, num_exp, count,
+                                                               inter_size_, hidden_size_, sm_, clamp, stream)
+                   : LaunchMxfp4Relu2ExpertPair<half>(act, fc1_w, fc1_s, fc1_g, fc2_w, fc2_s, fc2_g,
+                                                      nvfp4_inter_buf, out, expert_map + r0, num_exp, count,
+                                                      inter_size_, hidden_size_, sm_, clamp, stream);
+      };
+      const bool dense_eligible =
+          use_relu2_dense && host_expert_map != nullptr && num_r >= relu2_dense_min_routes_ &&
+          num_r <= relu2_dense_capacity &&
+          std::all_of(host_expert_map, host_expert_map + num_r, [&](int s) { return s >= 0 && s < num_exp; });
+      if (!dense_eligible) return run_gemv(0, num_r);
+
+      // Routes arrive grouped by ascending slot. Each run of routes whose slots fit in a window of relu2_dense_group_
+      // slots is served by dequantizing that window to T and running the dense grouped GEMM (FC1 -> soft-clamped relu2
+      // -> FC2); sparse windows keep the FP4 GEMV, which avoids the dequantization traffic.
+      const int group = relu2_dense_group_;
+      const size_t w_elems = SafeInt<size_t>(inter_size_) * hidden_size_;
+      const size_t w_stride = w_elems / 2;
+      const size_t s_stride = w_elems / 32;
+      uint8_t* deq_fc1 = relu2_dense_w;
+      uint8_t* deq_fc2 = relu2_dense_w + static_cast<size_t>(group) * w_elems * elem_size;
+      int dense_routes = 0;
+      int dense_groups = 0;
+      int r0 = 0;
+      while (r0 < num_r) {
+        const int s0 = host_expert_map[r0];
+        int s_last = s0;
+        int r1 = r0 + 1;
+        while (r1 < num_r && host_expert_map[r1] >= s0 && host_expert_map[r1] < s0 + group) {
+          s_last = std::max(s_last, host_expert_map[r1]);
+          ++r1;
+        }
+        const int span = s_last - s0 + 1;
+        const int count = r1 - r0;
+        if (count < 4 * span) {
+          ORT_RETURN_IF_ERROR(run_gemv(r0, count));
+          r0 = r1;
+          continue;
+        }
+        if (is_bf16_) {
+          LaunchQMoEDequantizeFp4Weights(fc1_w + s0 * w_stride, fc1_s + s0 * s_stride, fc1_g + s0,
+                                         reinterpret_cast<__nv_bfloat16*>(deq_fc1), span, inter_size_, hidden_size_, stream);
+          LaunchQMoEDequantizeFp4Weights(fc2_w + s0 * w_stride, fc2_s + s0 * s_stride, fc2_g + s0,
+                                         reinterpret_cast<__nv_bfloat16*>(deq_fc2), span, hidden_size_, inter_size_, stream);
+        } else {
+          LaunchQMoEDequantizeFp4Weights(fc1_w + s0 * w_stride, fc1_s + s0 * s_stride, fc1_g + s0,
+                                         reinterpret_cast<half*>(deq_fc1), span, inter_size_, hidden_size_, stream);
+          LaunchQMoEDequantizeFp4Weights(fc2_w + s0 * w_stride, fc2_s + s0 * s_stride, fc2_g + s0,
+                                         reinterpret_cast<half*>(deq_fc2), span, hidden_size_, inter_size_, stream);
+        }
+        CUDA_RETURN_IF_ERROR(LaunchQMoEOffloadRebaseIds(expert_map + r0, relu2_dense_ids, count, s0, stream));
+        relu2_dense_runner_->runMoe(static_cast<const uint8_t*>(act_in) + static_cast<size_t>(r0) * row_bytes, nullptr,
+                                    relu2_dense_ids, unit_scales, deq_fc1, nullptr, activation_type_, deq_fc2, nullptr,
+                                    ck::QuantParams{}, count, hidden_size_, inter_size_, span, 1, relu2_dense_ws,
+                                    static_cast<uint8_t*>(out_buf) + static_cast<size_t>(r0) * row_bytes, relu2_dense_perm,
+                                    parallelism, runner_activation, {}, stream);
+        CUDA_RETURN_IF_ERROR(cudaGetLastError());
+        dense_routes += count;
+        ++dense_groups;
+        r0 = r1;
+      }
+      if (resident_log_) {
+        std::fprintf(stderr, "QMoEOffload MXFP4 relu2 dense layer=%lld source=%s routes=%d dense_routes=%d groups=%d\n",
+                     static_cast<long long>(layer_index_), streamed ? "streamed" : "resident", num_r, dense_routes,
+                     dense_groups);
+      }
+      return Status::OK();
+    }
     const int fp4_group = mxfp4_mode_ ? 32 : 16;
     if (is_bf16_) {
       gemv::launch_moe_gemv_fp4_symmetric_interleaved_swiglu<__nv_bfloat16>(
@@ -10803,7 +11021,8 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
           ORT_RETURN_IF_ERROR(launch_nvfp4_gemv_pair(
               gathered, slab, eff_bank_offsets,
               EffectiveResidentFc1BiasPtr(),
-              hit_compact + h_off, hit_ids + h_off, eff_physical_slots, compute_rows, wave_output, false));
+              hit_compact + h_off, hit_ids + h_off, eff_physical_slots, compute_rows, wave_output, false,
+              host_hit_compact + h_off));
         } else {
           runner_->runMoe(reinterpret_cast<half*>(gathered), nullptr, hit_compact + h_off, unit_scales,
                           slab + eff_bank_offsets[0], reinterpret_cast<const void*>(slab + eff_bank_offsets[4]), activation_type_,
@@ -11130,6 +11349,16 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
               }
               const float* fc1_g = reinterpret_cast<const float*>(w_base + bank_offs[4]);
               const float* fc2_g = reinterpret_cast<const float*>(w_base + bank_offs[5]);
+              if (relu2_mode_) {
+                const float clamp = std::isfinite(swiglu_limit_) && swiglu_limit_ > 0.0f ? swiglu_limit_ : 0.0f;
+                return is_bf16_
+                           ? LaunchMxfp4Relu2ExpertPair<__nv_bfloat16>(
+                                 act_in, fc1_w, fc1_s, fc1_g, fc2_w, fc2_s, fc2_g, pd_inter_buf, out_buf, expert_map,
+                                 num_exp, num_r, inter_size_, hidden_size_, prt_local.sm, clamp, ps)
+                           : LaunchMxfp4Relu2ExpertPair<half>(
+                                 act_in, fc1_w, fc1_s, fc1_g, fc2_w, fc2_s, fc2_g, pd_inter_buf, out_buf, expert_map,
+                                 num_exp, num_r, inter_size_, hidden_size_, prt_local.sm, clamp, ps);
+              }
               const int fp4_group = mxfp4_mode_ ? 32 : 16;
               if (is_bf16_) {
                 gemv::launch_moe_gemv_fp4_symmetric_interleaved_swiglu<__nv_bfloat16>(
@@ -11888,6 +12117,76 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
             }
           }
           static_cast<void>(cudaStreamQuery(shared.copy_stream));
+        } else if (nvfp4_mode_ && fp4_stage_eligible && stage_weights_pinned) {
+          // Wait until the DMA that last read this pinned staging slot has completed before overwriting it.
+          if (wave >= 2) {
+            CUDA_RETURN_IF_ERROR(cudaEventSynchronize(shared.copy_done[wave - 2]));
+          }
+          if (stage_weight_banks == 1 && wave >= 1) {
+            CUDA_RETURN_IF_ERROR(cudaEventSynchronize(shared.copy_done[wave - 1]));
+          }
+          const std::array<size_t, 6> spans{
+              static_cast<size_t>(SafeInt<size_t>(wave_experts) * resident_bank_bytes_[0]),
+              static_cast<size_t>(SafeInt<size_t>(wave_experts) * resident_bank_bytes_[1]),
+              static_cast<size_t>(SafeInt<size_t>(wave_experts) * resident_bank_bytes_[2]),
+              static_cast<size_t>(SafeInt<size_t>(wave_experts) * resident_bank_bytes_[3]),
+              static_cast<size_t>(SafeInt<size_t>(wave_experts) * resident_bank_bytes_[4]),
+              static_cast<size_t>(SafeInt<size_t>(wave_experts) * resident_bank_bytes_[5])};
+          const int w_bank_idx = (stage_weight_banks == 2) ? bank_idx : 0;
+          std::array<uint8_t*, 6> staged{};
+          staged[0] = pinned_base + wave_stage_offset + static_cast<size_t>(w_bank_idx) * (spans[0] + spans[1]);
+          staged[1] = staged[0] + spans[0];
+          staged[2] = pinned_base + wave_stage_offset + static_cast<size_t>(stage_weight_banks) * (spans[0] + spans[1]) +
+                      static_cast<size_t>(bank_idx) * (spans[2] + spans[3]);
+          staged[3] = staged[2] + spans[2];
+          staged[4] = pinned_base + wave_stage_offset + static_cast<size_t>(stage_weight_banks) * (spans[0] + spans[1]) +
+                      2 * (spans[2] + spans[3]) + static_cast<size_t>(bank_idx) * (spans[4] + spans[5]);
+          staged[5] = staged[4] + spans[4];
+          const float* fc1_g_base = nvfp4_fc1_g_ ? nvfp4_fc1_g_->Data<float>() : default_global_scales_.data();
+          const float* fc2_g_base = nvfp4_fc2_g_ ? nvfp4_fc2_g_->Data<float>() : default_global_scales_.data();
+          const std::array<const uint8_t*, 6> bank_bases{
+              static_cast<const uint8_t*>(nvfp4_fc1_w_->DataRaw()),
+              static_cast<const uint8_t*>(nvfp4_fc2_w_->DataRaw()),
+              static_cast<const uint8_t*>(nvfp4_fc1_s_->DataRaw()),
+              static_cast<const uint8_t*>(nvfp4_fc2_s_->DataRaw()),
+              reinterpret_cast<const uint8_t*>(fc1_g_base),
+              reinterpret_cast<const uint8_t*>(fc2_g_base)};
+          // Slice the weight banks into 128 KiB work items so the host copy is spread across the service threads.
+          constexpr size_t kSliceBytes = size_t{128} << 10;
+          const size_t w1_slices = std::max<size_t>(1, (resident_bank_bytes_[0] + kSliceBytes - 1) / kSliceBytes);
+          const size_t w2_slices = std::max<size_t>(1, (resident_bank_bytes_[1] + kSliceBytes - 1) / kSliceBytes);
+          const size_t tasks_per_expert = w1_slices + w2_slices + 1;
+          auto stage_fp4_fn = [&](ptrdiff_t task_idx) noexcept {
+            const int r = static_cast<int>(static_cast<size_t>(task_idx) / tasks_per_expert);
+            const size_t sub = static_cast<size_t>(task_idx) % tasks_per_expert;
+            const size_t exp_id = static_cast<size_t>(stream_list[first + r]);
+            if (sub < w1_slices + w2_slices) {
+              const size_t bank = sub < w1_slices ? 0 : 1;
+              const size_t bytes = resident_bank_bytes_[bank];
+              const size_t off = (bank == 0 ? sub : sub - w1_slices) * kSliceBytes;
+              const size_t len = std::min(kSliceBytes, bytes - off);
+              std::memcpy(staged[bank] + static_cast<size_t>(r) * bytes + off, bank_bases[bank] + exp_id * bytes + off,
+                          len);
+            } else {
+              for (size_t bank = 2; bank < 6; ++bank) {
+                const size_t bytes = resident_bank_bytes_[bank];
+                std::memcpy(staged[bank] + static_cast<size_t>(r) * bytes, bank_bases[bank] + exp_id * bytes, bytes);
+              }
+            }
+          };
+          const ptrdiff_t total_tasks = static_cast<ptrdiff_t>(static_cast<size_t>(count) * tasks_per_expert);
+          if (unified_cpu_service_ && cpu_threads_ > 0) {
+            SharedSpinPool(cpu_threads_).ParallelFor(total_tasks, stage_fp4_fn, 1);
+          } else {
+            for (ptrdiff_t t = 0; t < total_tasks; ++t) stage_fp4_fn(t);
+          }
+          for (size_t bank = 0; bank < 6; ++bank) {
+            CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(
+                shared.landing + offsets[bank], staged[bank],
+                static_cast<size_t>(SafeInt<size_t>(count) * resident_bank_bytes_[bank]),
+                cudaMemcpyHostToDevice, shared.copy_stream));
+          }
+          static_cast<void>(cudaStreamQuery(shared.copy_stream));
         } else if (nvfp4_mode_) {
           for (int begin = 0; begin < count;) {
             int end = begin + 1;
@@ -12029,7 +12328,8 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
             ORT_RETURN_IF_ERROR(launch_nvfp4_gemv_pair(
                 gathered, landing, offsets,
                 stream_fc1_bias_slab_[bank_idx] ? stream_fc1_bias_slab_[bank_idx].get() : nullptr,
-                stream_compact + meta_offset + w_off, stream_ids + meta_offset + w_off, count, compute_rows, wave_output, true));
+                stream_compact + meta_offset + w_off, stream_ids + meta_offset + w_off, count, compute_rows, wave_output, true,
+                host_stream_compact + meta_offset + w_off));
           } else {
             const auto wave_quantization = ck::QuantParams::GroupWise(32, landing + offsets[2], landing + offsets[3]);
             runner_->runMoe(reinterpret_cast<half*>(gathered), nullptr, stream_compact + meta_offset + w_off, unit_scales,
@@ -12923,6 +13223,7 @@ Status QMoEOffload::ComputeSharedAsync(OpKernelContext* context, const Tensor* i
         }
         return Status::OK();
       }
+      ORT_RETURN_IF(relu2_mode_, "QMoEOffload MXFP4 relu2 mode does not support the async decode path.");
       const float* fc1_g = reinterpret_cast<const float*>(slab + eff_bank_offs[4]);
       const float* fc2_g = reinterpret_cast<const float*>(slab + eff_bank_offs[5]);
       const int fp4_group = mxfp4_mode_ ? 32 : 16;

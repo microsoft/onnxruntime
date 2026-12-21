@@ -155,6 +155,18 @@ cudaError_t LaunchQMoEOffloadMetadata(
   return cudaGetLastError();
 }
 
+__global__ void QMoEOffloadRebaseIdsKernel(const int* ids, int* rebased, int count, int base) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < count) rebased[i] = ids[i] - base;
+}
+
+cudaError_t LaunchQMoEOffloadRebaseIds(
+    const int* ids, int* rebased, int count, int base, cudaStream_t stream) {
+  if (count <= 0) return cudaSuccess;
+  QMoEOffloadRebaseIdsKernel<<<count / 256 + (count % 256 != 0), 256, 0, stream>>>(ids, rebased, count, base);
+  return cudaGetLastError();
+}
+
 cudaError_t LaunchQMoEOffloadSourceRows(
     int* source_rows, int route_count, int k, cudaStream_t stream) {
   if (route_count <= 0) return cudaSuccess;

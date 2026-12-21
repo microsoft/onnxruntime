@@ -43,6 +43,9 @@ bool CpuHasAvx512Vnni() noexcept;
 // checks.
 void ConvertActRowToFloatAvx512(const uint16_t* src, bool is_bf16, int count, float* dst, int* out_nnz) noexcept;
 void SwiGLURoundActAvx512(const float* gate, const float* up, bool is_bf16, int count, float* out) noexcept;
+// relu(c * tanh(g / c))^2, or relu(g)^2 when softcap c is 0, rounded to the activation type. The inputs are the FC1
+// projections already rounded to the activation type (matches CptcRelu2FromScaled).
+void Relu2SoftcapRoundActAvx512(const float* gate, bool is_bf16, int count, float softcap, float* out) noexcept;
 void QuantizeRowQ8Avx512(const float* x, int K, gguf_quant::GgufQ8Block* out_q8) noexcept;
 void QuantizeRowQ8Avx2(const float* x, int K, gguf_quant::GgufQ8Block* out_q8) noexcept;
 
