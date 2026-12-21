@@ -249,34 +249,69 @@ Status Conv2dSpatialTiledProgram::GenerateShaderCode(ShaderHelper& shader) const
   for (uint32_t j = 0; j < accumulators_per_thread; ++j) {
     body << "  var acc" << j << " = " << value_type << "(0.0);\n";
   }
-  body << "  for (var c = 0u; c < cin_vec; c = c + 1u) {\n"
-       << "    for (var i = tid; i < " << patch_pixels << "; i = i + " << thread_count << ") {\n"
-       << "      let py = i / " << patch_width << ";\n"
-       << "      let px = i - py * " << patch_width << ";\n"
-       << "      let iy = tile_y * " << tile_height * stride_ << " + py - pad_h;\n"
-       << "      let ix = tile_x * " << tile_width * stride_ << " + px - pad_w;\n"
-       << "      var v = vec4<f32>(0.0);\n"
-       << "      if (iy >= 0 && iy < in_h && ix >= 0 && ix < in_w) {\n"
-       << "        let x_offset = ((u32(batch) * uniforms.in_h + u32(iy)) * uniforms.in_w + u32(ix)) * cin_vec + c;\n"
-       << "        v = vec4<f32>(" << x.GetByOffset("x_offset") << ");\n"
-       << "      }\n"
-       << "      sx[i] = v;\n"
-       << "    }\n"
-       << "    for (var i = tid; i < " << shared_weights << "; i = i + " << thread_count << ") {\n"
-       << "      let oc = u32(i) % " << output_vectors_tile << "u;\n"
-       << "      let q = u32(i) / " << output_vectors_tile << "u;\n"
-       << "      let k = q % " << kChunkVectorChannels << "u;\n"
-       << "      let tap = q / " << kChunkVectorChannels << "u;\n"
-       << "      let global_oc = u32(oc_wg) * " << output_vectors_tile << "u + oc;\n"
-       << "      var wv = " << value_type << "(0.0);\n"
-       << "      if (global_oc < cout_vec) {\n"
-       << "        let w_offset = ((tap * (cin_vec * " << kChunkVectorChannels << "u) + (c * "
-       << kChunkVectorChannels << "u + k)) * cout_vec + global_oc);\n"
-       << "        wv = " << to_value_type(w.GetByOffset("w_offset")) << ";\n"
-       << "      }\n"
-       << "      sw[i] = wv;\n"
-       << "    }\n"
-       << "    workgroupBarrier();\n";
+  const uint32_t input_slots = (patch_pixels + thread_count - 1) / thread_count;
+  const uint32_t weight_slots = (shared_weights + thread_count - 1) / thread_count;
+  for (uint32_t s = 0; s < input_slots; ++s) {
+    body << "  var is" << s << " = vec4<f32>(0.0);\n";
+  }
+  const auto emit_load_input_slots = [&](const std::string& c_expr) {
+    for (uint32_t s = 0; s < input_slots; ++s) {
+      body << "  {\n"
+           << "    let i = tid + " << s * thread_count << ";\n"
+           << "    var v = vec4<f32>(0.0);\n"
+           << "    if (i < " << patch_pixels << " && " << c_expr << " < cin_vec) {\n"
+           << "      let py = i / " << patch_width << ";\n"
+           << "      let px = i - py * " << patch_width << ";\n"
+           << "      let iy = tile_y * " << tile_height * stride_ << " + py - pad_h;\n"
+           << "      let ix = tile_x * " << tile_width * stride_ << " + px - pad_w;\n"
+           << "      if (iy >= 0 && iy < in_h && ix >= 0 && ix < in_w) {\n"
+           << "        let x_offset = ((u32(batch) * uniforms.in_h + u32(iy)) * uniforms.in_w + u32(ix)) * cin_vec + "
+           << c_expr << ";\n"
+           << "        v = vec4<f32>(" << x.GetByOffset("x_offset") << ");\n"
+           << "      }\n"
+           << "    }\n"
+           << "    is" << s << " = v;\n"
+           << "  }\n";
+    }
+  };
+  // Prefetch only the input patch into registers across compute: weights are small and
+  // reading them between the two chunk barriers avoids the register pressure of holding
+  // both prefetched operands, which regresses Intel iGPUs.
+  const auto emit_store_input_slots = [&]() {
+    for (uint32_t s = 0; s < input_slots; ++s) {
+      body << "  {\n"
+           << "    let i = tid + " << s * thread_count << ";\n"
+           << "    if (i < " << patch_pixels << ") { sx[i] = is" << s << "; }\n"
+           << "  }\n";
+    }
+  };
+  const auto emit_load_weight_slots = [&](const std::string& c_expr) {
+    for (uint32_t s = 0; s < weight_slots; ++s) {
+      body << "  {\n"
+           << "    let i = tid + " << s * thread_count << ";\n"
+           << "    var wv = " << value_type << "(0.0);\n"
+           << "    if (i < " << shared_weights << " && " << c_expr << " < cin_vec) {\n"
+           << "      let oc = u32(i) % " << output_vectors_tile << "u;\n"
+           << "      let q = u32(i) / " << output_vectors_tile << "u;\n"
+           << "      let k = q % " << kChunkVectorChannels << "u;\n"
+           << "      let tap = q / " << kChunkVectorChannels << "u;\n"
+           << "      let global_oc = u32(oc_wg) * " << output_vectors_tile << "u + oc;\n"
+           << "      if (global_oc < cout_vec) {\n"
+           << "        let w_offset = ((tap * (cin_vec * " << kChunkVectorChannels << "u) + ((" << c_expr << ") * "
+           << kChunkVectorChannels << "u + k)) * cout_vec + global_oc);\n"
+           << "        wv = " << to_value_type(w.GetByOffset("w_offset")) << ";\n"
+           << "      }\n"
+           << "    }\n"
+           << "    if (i < " << shared_weights << ") { sw[i] = wv; }\n"
+           << "  }\n";
+    }
+  };
+  emit_load_input_slots("0u");
+  emit_store_input_slots();
+  emit_load_weight_slots("0u");
+  body << "  workgroupBarrier();\n"
+       << "  for (var c = 0u; c < cin_vec; c = c + 1u) {\n";
+  emit_load_input_slots("c + 1u");
   if (stride_ == 1) {
     // Slide two input rows through registers: the 9 taps of a pixel block read
     // each distinct sx value once instead of 9x redundant shared loads, while
@@ -342,6 +377,11 @@ Status Conv2dSpatialTiledProgram::GenerateShaderCode(ShaderHelper& shader) const
     }
   }
   body << "    workgroupBarrier();\n"
+       << "    if (c + 1u < cin_vec) {\n";
+  emit_store_input_slots();
+  emit_load_weight_slots("c + 1u");
+  body << "    }\n"
+       << "    workgroupBarrier();\n"
        << "  }\n"
        << "  let oc_idx = oc_wg * " << output_vectors_tile << " + oc_in_tile;\n";
   body << "  var bias_value = " << value_type << "(0.0);\n";
