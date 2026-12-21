@@ -210,6 +210,10 @@ class QMoEOffload final : public onnxruntime::cuda::CudaKernel, public MoEBase {
                             const Tensor* phase, Tensor* output, int32_t* route_rows, int32_t* route_calls,
                             int32_t* counts, int tile_rows) const;
   void RunAsyncCpu(AsyncTile& tile) const;
+  // Windows, relu2 CPU decode on file-mapped banks: locks the bank pages of `experts` in the working set so the CPU
+  // experts read them without page faults. The first call (at load) queues every cold expert to a background thread;
+  // later calls lock newly cold experts inline. See qmoe_offload.cc.
+  void LockCpuExpertPages(const int* experts, size_t count) const;
   void LaunchOffloadRouterTopK(const Tensor* router, const Tensor* router_bias_opt,
                                size_t row_offset, int tile_rows, float* scales, int* indices,
                                float softmax_min_w, cudaStream_t stream) const;
@@ -254,7 +258,7 @@ class QMoEOffload final : public onnxruntime::cuda::CudaKernel, public MoEBase {
   std::array<uint64_t, 6> v4_bank_offsets_{};
   bool nvfp4_mode_ = false;
   bool mxfp4_mode_ = false;
-  // MXFP4 relu2 (GPU-only): FC1 width is I instead of 2*I and the activation is relu2 instead of fused SwiGLU.
+  // MXFP4 relu2: FC1 width is I instead of 2*I and the activation is relu2 instead of fused SwiGLU.
   bool relu2_mode_ = false;
   // MXFP4 relu2 prefill: slot groups of up to relu2_dense_group_ experts are dequantized to T and run through a dense
   // grouped GEMM once a wave carries at least relu2_dense_min_routes_ routes. 0 disables the dense path.
@@ -292,6 +296,10 @@ class QMoEOffload final : public onnxruntime::cuda::CudaKernel, public MoEBase {
   mutable std::array<ResidentSlab, 2> stream_fc1_bias_slab_{};
   int device_id_ = 0;
   mutable std::atomic<uint64_t> cpu_expert_invocations_{0};
+  // Experts whose bank pages LockCpuExpertPages locked; empty until the first call of a lockable node.
+  mutable std::vector<uint8_t> cpu_locked_experts_;
+  mutable size_t cpu_locked_bytes_ = 0;
+  mutable bool cpu_lock_disabled_ = false;
 
   onnxruntime::contrib::qmoe_shared::ExpertBlockLayout shared_layout_;
   onnxruntime::contrib::qmoe_shared::Nvfp4ExpertBlockLayout nvfp4_layout_;

@@ -2035,6 +2035,32 @@ void launch_moe_gemv_fp4_symmetric_interleaved_swiglu(
   }
 }
 
+template <typename T>
+void launch_moe_gemv_fp4_raw_n_packed_rows(const T* act, const uint8_t* weight, const uint8_t* raw_block_scales,
+                                           const float* raw_global_scales, T* out, const int* permuted_row_to_expert,
+                                           int num_experts, int64_t expanded_num_rows, int64_t n, int64_t k,
+                                           int group_size, const int* permuted_row_to_source_row, int64_t num_rows,
+                                           int sm, cudaStream_t stream) {
+  ORT_ENFORCE(group_size == 16 || group_size == 32, "Raw FP4 GEMV requires group_size 16 (NVFP4) or 32 (MXFP4).");
+  ORT_ENFORCE(raw_block_scales != nullptr && raw_global_scales != nullptr && permuted_row_to_source_row != nullptr &&
+                  num_rows > 0,
+              "Raw FP4 GEMV with a source-row map requires block and global scales and the map.");
+  LaunchMoeGemvFp4RawNPacked<T, false>(
+      act, weight, raw_block_scales, raw_global_scales, nullptr, out, nullptr, permuted_row_to_expert, num_experts,
+      expanded_num_rows, n, k, cutlass_kernels::ActivationParams{}, permuted_row_to_source_row, num_rows, stream,
+      /*weights_row_major=*/false, sm, false, nullptr, false, group_size);
+}
+
+template void launch_moe_gemv_fp4_raw_n_packed_rows<half>(const half*, const uint8_t*, const uint8_t*, const float*,
+                                                          half*, const int*, int, int64_t, int64_t, int64_t, int,
+                                                          const int*, int64_t, int, cudaStream_t);
+#ifdef ENABLE_BF16
+template void launch_moe_gemv_fp4_raw_n_packed_rows<__nv_bfloat16>(const __nv_bfloat16*, const uint8_t*,
+                                                                   const uint8_t*, const float*, __nv_bfloat16*,
+                                                                   const int*, int, int64_t, int64_t, int64_t, int,
+                                                                   const int*, int64_t, int, cudaStream_t);
+#endif
+
 template void launch_moe_gemv_fp4_symmetric<half>(
     const half*, const uint8_t*, const half*, const uint8_t*, const float*, const half*, half*,
     const int64_t*, const int*, int,

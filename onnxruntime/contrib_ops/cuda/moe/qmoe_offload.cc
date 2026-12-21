@@ -44,6 +44,7 @@
 #include "core/providers/cuda/decode_active_rows.h"
 #include "contrib_ops/cuda/llm/common/env_utils.h"
 #include "contrib_ops/cuda/moe/qmoe_kernels.h"
+#include "contrib_ops/cuda/moe/moe_packed_cpu.h"
 #include "contrib_ops/cuda/moe/qmoe_offload_plan.h"
 #include "contrib_ops/cuda/moe/qmoe_row_tiling.h"
 #include "contrib_ops/cuda/moe/qmoe_spin_pool.h"
@@ -147,10 +148,199 @@ Status LaunchMxfp4Relu2ExpertPair(const void* act, const uint8_t* fc1_w, const u
   return Status::OK();
 }
 
+// LaunchMxfp4Relu2ExpertPair for the async decode path, whose hit routes read their token's row of `input` in place:
+// route r reads row row_of_route[r] % rows. Routes with a negative slot are skipped (their rows stay unwritten).
+template <typename T>
+Status LaunchMxfp4Relu2HitRoutes(const void* input, const int* row_of_route, int rows, const uint8_t* fc1_w,
+                                 const uint8_t* fc1_s, const float* fc1_g, const uint8_t* fc2_w, const uint8_t* fc2_s,
+                                 const float* fc2_g, void* inter_buf, void* out, const int* expert_map, int num_slots,
+                                 int routes, int inter, int hidden, int sm, float relu2_clamp, cudaStream_t stream) {
+  gemv::launch_moe_gemv_fp4_raw_n_packed_rows<T>(
+      static_cast<const T*>(input), fc1_w, fc1_s, fc1_g, static_cast<T*>(inter_buf), expert_map, num_slots, routes,
+      inter, hidden, 32, row_of_route, rows, sm, stream);
+  CUDA_RETURN_IF_ERROR(cudaGetLastError());
+  ORT_RETURN_IF_ERROR(LaunchSquaredRelu<T>(stream, static_cast<const T*>(inter_buf), static_cast<T*>(inter_buf),
+                                           static_cast<int64_t>(routes) * inter, relu2_clamp));
+  gemv::launch_moe_gemv_fp4_symmetric<T>(
+      static_cast<const T*>(inter_buf), fc2_w, nullptr, fc2_s, fc2_g, nullptr, static_cast<T*>(out), nullptr,
+      expert_map, num_slots, routes, hidden, inter, 32, sm, gemv::MoeGemvConfig::kDefault, false, true, stream,
+      /*weights_row_major*/ false, false);
+  CUDA_RETURN_IF_ERROR(cudaGetLastError());
+  return Status::OK();
+}
+
+// Columns [n_begin, n_end) of an MXFP4 expert matrix in the relu2 N-packed layout ([k, n/2] codes, [n, k/32] E8M0)
+// against `rows` FP32 rows of x; `relu2` rounds the products to the activation type and applies the soft-capped relu2
+// of the GPU path. out points at column n_begin of its first row.
+void Mxfp4NPackedCpuRange(const uint8_t* w, const uint8_t* s, float g, int k, int n, const float* x, int rows,
+                          int x_ld, float* out, int out_ld, int n_begin, int n_end, bool relu2, float softcap,
+                          bool is_bf16) {
+#if ORT_MOE_PACKED_CPU_X86_64
+  static const bool has_avx512 = moe_packed_cpu::CpuHasAvx512Vnni();
+  // qmoe_shared::CpuHasAvx512() is false under ORT_QMOE_CPU_DISABLE_AVX512=1, which makes MXFP4 cold experts scalar.
+  if (has_avx512 && qmoe_shared::CpuHasAvx512() && k % 32 == 0 && k <= 8192 && n % 64 == 0 && n_begin % 64 == 0 &&
+      n_end % 64 == 0) {
+    if (relu2) {
+      moe_packed_cpu::Mxfp4NPackedRelu2Avx512(w, s, g, k, n, x, rows, x_ld, out, out_ld, n_begin, n_end, softcap,
+                                              is_bf16);
+    } else {
+      moe_packed_cpu::Mxfp4NPackedGemvAvx512(w, s, g, k, n, x, rows, x_ld, out, out_ld, n_begin, n_end);
+    }
+    return;
+  }
+#endif
+  const int k_blocks = k / 32;
+  const size_t row_bytes = static_cast<size_t>(n) / 2;
+  const auto round_act = [is_bf16](float v) {
+    return is_bf16 ? qmoe_shared::BFloat16ToFloat(qmoe_shared::FloatToBFloat16(v))
+                   : qmoe_shared::HalfToFloat(qmoe_shared::FloatToHalf(v));
+  };
+  for (int r = 0; r < rows; ++r) {
+    const float* xr = x + static_cast<size_t>(r) * x_ld;
+    float* yr = out + static_cast<size_t>(r) * out_ld;
+    for (int c = n_begin; c < n_end; ++c) {
+      float acc = 0.0f;
+      for (int kb = 0; kb < k_blocks; ++kb) {
+        float part = 0.0f;
+        for (int kk = 0; kk < 32; ++kk) {
+          const int kr = kb * 32 + kk;
+          const uint8_t byte = w[static_cast<size_t>(kr) * row_bytes + c / 2];
+          part += qmoe_shared::DecodeFp4E2M1((c & 1) ? (byte >> 4) : (byte & 0x0f)) * xr[kr];
+        }
+        acc += part * (qmoe_shared::DecodeFloat8E8M0(s[static_cast<size_t>(c) * k_blocks + kb]) * g);
+      }
+      if (relu2) {
+        float t = round_act(acc);
+        if (softcap > 0.0f) t = softcap * std::tanh(t / softcap);
+        t = std::max(t, 0.0f);
+        acc = round_act(t * t);
+      }
+      yr[c - n_begin] = acc;
+    }
+  }
+}
+
+#if defined(_WIN32)
+// Bank pages LockCpuExpertPages locked across the process, and the working-set minimum it added for them.
+std::mutex g_cpu_expert_lock_mutex;
+size_t g_cpu_expert_locked_bytes = 0;
+size_t g_cpu_expert_lock_ws_added = 0;
+
+// Locks file-mapped expert bank ranges on a background thread: PrefetchVirtualMemory queues each request's reads, then
+// VirtualLock maps and pins its pages. A node cancels its queued requests (and waits for a running one) before it
+// releases the banks.
+class CpuExpertPageLocker final {
+ public:
+  static CpuExpertPageLocker& Instance() {
+    static CpuExpertPageLocker* instance = new CpuExpertPageLocker();  // outlives static destruction
+    return *instance;
+  }
+
+  void Post(const void* owner, std::vector<WIN32_MEMORY_RANGE_ENTRY>&& ranges) {
+    if (ranges.empty()) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!worker_.joinable()) {
+      stop_ = false;
+      worker_ = std::thread([this] { Loop(); });
+    }
+    queue_.push_back({owner, std::move(ranges)});
+    cv_.notify_one();
+  }
+
+  void Cancel(const void* owner) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    queue_.erase(std::remove_if(queue_.begin(), queue_.end(), [owner](const Request& r) { return r.owner == owner; }),
+                 queue_.end());
+    idle_cv_.wait(lock, [&] { return running_ != owner; });
+  }
+
+  void Shutdown() noexcept {
+    std::thread worker;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      stop_ = true;
+      queue_.clear();
+      worker.swap(worker_);
+    }
+    cv_.notify_all();
+    if (worker.joinable()) worker.join();
+  }
+
+ private:
+  struct Request {
+    const void* owner;
+    std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
+  };
+
+  void Loop() {
+    for (;;) {
+      Request request;
+      {
+        std::unique_lock<std::mutex> lock(mutex_);
+        cv_.wait(lock, [&] { return stop_ || !queue_.empty(); });
+        if (stop_) return;
+        request = std::move(queue_.front());
+        queue_.pop_front();
+        running_ = request.owner;
+      }
+      static_cast<void>(PrefetchVirtualMemory(GetCurrentProcess(), static_cast<ULONG_PTR>(request.ranges.size()),
+                                              request.ranges.data(), 0));
+      for (const auto& range : request.ranges) static_cast<void>(VirtualLock(range.VirtualAddress, range.NumberOfBytes));
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        running_ = nullptr;
+      }
+      idle_cv_.notify_all();
+    }
+  }
+
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  std::condition_variable idle_cv_;
+  std::deque<Request> queue_;
+  const void* running_ = nullptr;
+  bool stop_ = false;
+  std::thread worker_;
+};
+
+// VirtualLock holds at most the process's minimum working set: raise it (in steps of at least 4 GiB) to cover
+// `locked_target` bytes. Callers hold g_cpu_expert_lock_mutex.
+bool EnsureWorkingSetMinimumFor(size_t locked_target) noexcept {
+  if (locked_target <= g_cpu_expert_lock_ws_added) return true;
+  static std::once_flag privilege_once;
+  std::call_once(privilege_once, [] {
+    // The privilege is usually held but disabled; raising the working-set minimum needs it enabled.
+    HANDLE token = nullptr;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token)) {
+      TOKEN_PRIVILEGES tp{};
+      tp.PrivilegeCount = 1;
+      if (LookupPrivilegeValueW(nullptr, L"SeIncreaseWorkingSetPrivilege", &tp.Privileges[0].Luid)) {
+        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        static_cast<void>(AdjustTokenPrivileges(token, FALSE, &tp, 0, nullptr, nullptr));
+      }
+      CloseHandle(token);
+    }
+  });
+  const size_t add = std::max(locked_target - g_cpu_expert_lock_ws_added, size_t{4} << 30);
+  SIZE_T min_ws = 0, max_ws = 0;
+  DWORD flags = 0;
+  if (!GetProcessWorkingSetSizeEx(GetCurrentProcess(), &min_ws, &max_ws, &flags)) return false;
+  const SIZE_T new_min = min_ws + add;
+  const SIZE_T new_max = std::max<SIZE_T>(max_ws, new_min + (SIZE_T{1} << 30));
+  if (!SetProcessWorkingSetSizeEx(GetCurrentProcess(), new_min, new_max,
+                                  QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE)) {
+    return false;
+  }
+  g_cpu_expert_lock_ws_added += add;
+  return true;
+}
+#endif
+
 std::atomic<int64_t> g_last_end_ns{0};
 std::atomic<int64_t> g_step_start_ns{0}, g_step_end_ns{0};
 std::atomic<uint64_t> g_gap_in_ns{0}, g_gap_in_n{0}, g_gap_out_ns{0}, g_gap_out_n{0};
 std::atomic<uint64_t> g_t1_ns{0}, g_t2_ns{0}, g_t3_ns{0}, g_inter_n{0};
+
 }  // namespace
 
 namespace {
@@ -3420,6 +3610,7 @@ void QMoEOffload::ShutdownBackgroundServices() noexcept {
   QMoESharedPeerPrefillEngine::ReleaseAll();
 #if defined(_WIN32)
   MappedPrefetchService::Instance().Shutdown();
+  CpuExpertPageLocker::Instance().Shutdown();
 #endif
   // The doorbell worker can still create a shared pool while it starts, so it stops first.
   if (DoorbellService::Instance().Shutdown()) {
@@ -3919,6 +4110,14 @@ QMoEOffload::~QMoEOffload() {
       it = (it->second == this) ? g_mapped_layers.erase(it) : std::next(it);
     }
   }
+#if defined(_WIN32)
+  if (!cpu_locked_experts_.empty()) {
+    // The banks' mapping releases the locked pages; only the queued work and the process accounting remain.
+    CpuExpertPageLocker::Instance().Cancel(this);
+    std::lock_guard<std::mutex> lock(g_cpu_expert_lock_mutex);
+    g_cpu_expert_locked_bytes -= std::min(g_cpu_expert_locked_bytes, cpu_locked_bytes_);
+  }
+#endif
   int prev_dev = -1;
   const bool restore_dev = (device_id_ >= 0 && cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != device_id_);
   if (restore_dev) {
@@ -4395,7 +4594,7 @@ void QMoEOffload::InitializeNvfp4Offload(const OpKernelInfo& info) {
   block_size_ = expected_block_size;
   const auto prepacked = info.GetAttrOrDefault<int64_t>("weights_prepacked", -1);
   const bool is_int_bank_mode = int4_bank_mode_ || int3_bank_mode_ || int2_bank_mode_;
-  // MXFP4 relu2 runs GPU-only on the schema N-packed [E, K, N/2] banks with FC1 width I (not 2*I).
+  // MXFP4 relu2 runs on the schema N-packed [E, K, N/2] banks with FC1 width I (not 2*I).
   relu2_mode_ = mxfp4_mode_ && !is_int_bank_mode &&
                 activation_type_ == onnxruntime::llm::kernels::cutlass_kernels::ActivationType::Relu2;
   fc1_mult_ = relu2_mode_ ? 1 : 2;
@@ -4403,9 +4602,7 @@ void QMoEOffload::InitializeNvfp4Offload(const OpKernelInfo& info) {
     ORT_ENFORCE(prepacked == 0, "QMoEOffload INT3 mode requires weights_prepacked=0.");
   } else if (relu2_mode_) {
     ORT_ENFORCE(prepacked != 1, "QMoEOffload MXFP4 relu2 mode requires N-packed weights (weights_prepacked!=1).");
-    ORT_ENFORCE(v4_planned_mode_ &&
-                    v4_policy_.cpu_execution == onnxruntime::moe_offload::CpuExecutionMode::kDisabled,
-                "QMoEOffload MXFP4 relu2 mode requires planned offload with cpu_execution=disabled.");
+    ORT_ENFORCE(v4_planned_mode_, "QMoEOffload MXFP4 relu2 mode requires planned offload.");
     fp4_row_major_ = false;
   } else {
     ORT_ENFORCE(prepacked == 1, "QMoEOffload FP4/INT4/INT2 mode requires weights_prepacked=1.");
@@ -4780,23 +4977,28 @@ void QMoEOffload::InitializeNvfp4Offload(const OpKernelInfo& info) {
       (v4_planned_mode_ &&
        v4_policy_.cpu_execution == onnxruntime::moe_offload::CpuExecutionMode::kDisabled &&
        min_resident_slots < num_experts_);
-  if (relu2_mode_) {
-    // The async decode and doorbell paths only implement fused SwiGLU kernels.
+  // relu2 prefill always streams its cold experts to the GPU (the dequantized grouped GEMM per wave), whether or not
+  // decode runs them on the CPU through the async doorbell path.
+  const bool relu2_gpu_streaming = relu2_mode_ && !is_int_bank && v4_planned_mode_ && min_resident_slots < num_experts_;
+  if (relu2_mode_ && v4_policy_.cpu_execution == onnxruntime::moe_offload::CpuExecutionMode::kDisabled) {
     async_ = false;
     doorbell_enabled_ = false;
   }
-  if (cpu_disabled_streaming) {
-    async_ = false;
-    doorbell_enabled_ = false;
+  if (cpu_disabled_streaming || relu2_gpu_streaming) {
+    if (cpu_disabled_streaming) {
+      async_ = false;
+      doorbell_enabled_ = false;
+    }
     stream_rows_ = std::max({token_tile_size_, max_sync_tile_tokens_, std::max(1, async_max_tokens_)});
     if (relu2_mode_ && !is_int_bank) {
       // Cold relu2 experts are dequantized into a grouped GEMM per wave, so a prefill-sized tile streams each cold
       // expert once per chunk instead of once per token tile; FitStreamTileAndWave below shrinks it to the budget.
       // The default matches 4096-token prefill chunks (one streaming pass per chunk). Calls with fewer rows (smaller
-      // chunks, decode) tile by their own row count, so only the budget fit below sees the larger tile.
+      // chunks, decode) tile by their own row count, so only the budget fit below sees the larger tile. Up to 32768
+      // rows, so a prompt prefilled in one long chunk streams its cold experts once.
       stream_rows_ = std::max(stream_rows_, std::clamp(ParseEnvironmentVariableWithDefault<int>(
                                                            "ORT_QMOE_SHARED_STREAM_ROWS", 4096),
-                                                       1, 8192));
+                                                       1, 32768));
     }
     stream_min_tokens_ = 1;
     stream_min_rows_ = 1;
@@ -4821,7 +5023,7 @@ void QMoEOffload::InitializeNvfp4Offload(const OpKernelInfo& info) {
       info.GetAttrOrDefault<int64_t>("prefill_chunk_tokens",
                                      ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_PREFILL_CHUNK_TOKENS", stream_rows_)));
   stream_promotion_reuse_ = !deterministic_replay_ && (ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_SHARED_STREAM_PROMOTION_REUSE", 0) == 1);
-  if (stream_rows_ > 0 && !cpu_disabled_streaming) {
+  if (stream_rows_ > 0 && !cpu_disabled_streaming && !relu2_gpu_streaming) {
     const int default_min_rows = ParseEnvironmentVariableWithDefault<int>(
         "ORT_QMOE_SHARED_STREAM_MIN_ROWS", is_int_bank ? 8 : 16);
     int default_wave = ParseEnvironmentVariableWithDefault<int>(
@@ -5081,8 +5283,11 @@ void QMoEOffload::InitializeNvfp4Offload(const OpKernelInfo& info) {
                           is_registered(nvfp4_fc2_w_) && is_registered(nvfp4_fc2_s_));
   }
 
-  const int default_fc1_cols = (int2_bank_mode_ || (is_int_bank && 2 * inter_size_ > 1024)) ? 128 : 64;
-  const int default_fc2_cols = 128;
+  // A 64-byte line of a relu2 N-packed row holds 128 columns: FC1 tasks take whole lines, FC2 tasks half lines so its
+  // fewer columns still spread over the pool.
+  const int default_fc1_cols =
+      relu2_mode_ ? 128 : ((int2_bank_mode_ || (is_int_bank && 2 * inter_size_ > 1024)) ? 128 : 64);
+  const int default_fc2_cols = relu2_mode_ ? 64 : 128;
   fc1_cols_ = std::clamp(ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_SHARED_FC1_COLS", default_fc1_cols), 32, 1024) / 32 * 32;
   fc2_cols_ = std::clamp(ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_SHARED_FC2_COLS", default_fc2_cols), 32, 1024) / 32 * 32;
   cpu_timing_ = ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_SHARED_CPU_TIMING", 0) == 1;
@@ -5333,6 +5538,9 @@ void QMoEOffload::InitializeNvfp4Offload(const OpKernelInfo& info) {
       CUDA_CALL_THROW(cudaMemcpy(CurrentSlotTableDev(), expert_slot_.data(),
                                  SafeInt<size_t>(num_experts_) * sizeof(int), cudaMemcpyHostToDevice));
       slot_table_dirty_ = false;
+      if (relu2_mode_ && async_) {
+        LockCpuExpertPages(nullptr, 0);
+      }
     } else {
       CUDA_CALL_THROW(cudaMemcpy(CurrentSlotTableDev(), expert_slot_.data(),
                                  SafeInt<size_t>(num_experts_) * sizeof(int), cudaMemcpyHostToDevice));
@@ -5606,7 +5814,7 @@ void QMoEOffload::InitializeNvfp4Offload(const OpKernelInfo& info) {
     }
     stream_rows_ = fitted.tile;
     stream_wave_ = fitted.wave;
-    if (!is_int_bank && !cpu_disabled_streaming && !fitted_fits) {
+    if (!is_int_bank && !cpu_disabled_streaming && !relu2_gpu_streaming && !fitted_fits) {
       stream_rows_ = 0;
     }
     prefill_chunk_tokens_ = static_cast<int>(
@@ -9324,6 +9532,107 @@ Status QMoEOffload::PromoteResident(cudaStream_t stream, const InlinedVector<Inl
   return Status::OK();
 }
 
+// File-mapped banks fault each 4 KiB page into the working set the first time a CPU expert reads it, and faults of one
+// process serialize on its working-set lock, so a decode step whose cold experts are not mapped yet stalls every pool
+// worker. Locking an expert's bank ranges maps all of its pages in one call and keeps them through working-set trims.
+// The first call locks every expert the GPU does not hold; later calls lock experts that became cold since. Disabled
+// (ORT_QMOE_CPU_EXPERT_LOCK=0) or capped (ORT_QMOE_CPU_EXPERT_LOCK_MIB, default 60% of RAM for the process).
+void QMoEOffload::LockCpuExpertPages(const int* experts, size_t count) const {
+#if defined(_WIN32)
+  if (cpu_lock_disabled_) return;
+  const bool first = cpu_locked_experts_.empty();
+  if (first) {
+    static const bool enabled = ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_CPU_EXPERT_LOCK", 1) != 0;
+    if (!enabled || !relu2_mode_ || expert_blocks_ != nullptr || all_expert_banks_registered_ ||
+        host_complement_mode_ || nvfp4_fc1_w_ == nullptr || EffectiveFileExpertStore().IsInitialized()) {
+      cpu_lock_disabled_ = true;
+      return;
+    }
+    cpu_locked_experts_.assign(static_cast<size_t>(num_experts_), 0);
+  }
+  InlinedVector<int> todo;
+  if (first) {
+    const auto& slot_of = EffectiveExpertSlot();
+    for (int e = 0; e < num_experts_; ++e) {
+      if (static_cast<size_t>(e) >= slot_of.size() || slot_of[e] < 0) todo.push_back(e);
+    }
+  }
+  for (size_t i = 0; i < count; ++i) {
+    const int e = experts[i];
+    if (e >= 0 && e < num_experts_ && !cpu_locked_experts_[static_cast<size_t>(e)]) todo.push_back(e);
+  }
+  if (todo.empty()) return;
+  const uint8_t* bank_base[4] = {static_cast<const uint8_t*>(nvfp4_fc1_w_->DataRaw()),
+                                 static_cast<const uint8_t*>(nvfp4_fc2_w_->DataRaw()),
+                                 static_cast<const uint8_t*>(nvfp4_fc1_s_->DataRaw()),
+                                 static_cast<const uint8_t*>(nvfp4_fc2_s_->DataRaw())};
+  const size_t per_expert =
+      resident_bank_bytes_[0] + resident_bank_bytes_[1] + resident_bank_bytes_[2] + resident_bank_bytes_[3];
+  static const size_t cap = [] {
+    const int mib = ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_CPU_EXPERT_LOCK_MIB", -1);
+    if (mib >= 0) return static_cast<size_t>(mib) << 20;
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    return GlobalMemoryStatusEx(&ms) ? static_cast<size_t>(ms.ullTotalPhys / 10 * 6) : size_t{0};
+  }();
+  const auto t0 = std::chrono::steady_clock::now();
+  size_t locked_now = 0;
+  unsigned long error = 0;
+  const char* stop = nullptr;
+  std::vector<WIN32_MEMORY_RANGE_ENTRY> background;
+  {
+    std::lock_guard<std::mutex> lk(g_cpu_expert_lock_mutex);
+    for (const int e : todo) {
+      if (cpu_locked_experts_[static_cast<size_t>(e)]) continue;
+      if (g_cpu_expert_locked_bytes + per_expert > cap) {
+        stop = "cap";
+        break;
+      }
+      if (!EnsureWorkingSetMinimumFor(g_cpu_expert_locked_bytes + per_expert)) {
+        error = GetLastError();
+        stop = "working-set minimum";
+        break;
+      }
+      bool ok = true;
+      for (int b = 0; b < 4; ++b) {
+        void* base = const_cast<uint8_t*>(bank_base[b] + static_cast<size_t>(e) * resident_bank_bytes_[b]);
+        if (first) {
+          background.push_back({base, resident_bank_bytes_[b]});
+        } else if (!VirtualLock(base, resident_bank_bytes_[b])) {
+          ok = false;
+          error = GetLastError();
+        }
+      }
+      if (!ok) {
+        stop = "VirtualLock";
+        break;
+      }
+      cpu_locked_experts_[static_cast<size_t>(e)] = 1;
+      g_cpu_expert_locked_bytes += per_expert;
+      cpu_locked_bytes_ += per_expert;
+      locked_now += per_expert;
+    }
+  }
+  if (stop != nullptr) cpu_lock_disabled_ = true;
+  // The first lock covers about a GiB a layer; a background thread maps and pins it while the session continues.
+  CpuExpertPageLocker::Instance().Post(this, std::move(background));
+  if (resident_log_ && (first || stop != nullptr)) {
+    std::fprintf(stderr,
+                 "QMoEOffload cpu expert lock layer=%lld %s %zu MiB in %lld ms, process total=%zu MiB%s%s "
+                 "(error %lu)\n",
+                 static_cast<long long>(layer_index_), first ? "queued" : "locked", locked_now >> 20,
+                 static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                            std::chrono::steady_clock::now() - t0)
+                                            .count()),
+                 g_cpu_expert_locked_bytes >> 20, stop != nullptr ? ", stopped at " : "", stop != nullptr ? stop : "",
+                 error);
+  }
+#else
+  ORT_UNUSED_PARAMETER(experts);
+  ORT_UNUSED_PARAMETER(count);
+#endif
+}
+
 template <typename ActT, typename ParallelRunner>
 int QMoEOffload::RunColdExperts(CpuWork& work, int group_count, const ActT* host_input, int tile_rows, ActT* host_result,
                                 int* host_cpu_ids, bool compact, ParallelRunner&& run_parallel,
@@ -9362,6 +9671,13 @@ int QMoEOffload::RunColdExperts(CpuWork& work, int group_count, const ActT* host
   if (work.result.size() < need_result) work.result.resize(need_result);
   cpu_expert_invocations_.fetch_add(calls.size(), std::memory_order_relaxed);
   const bool use_ssd = !host_complement_mode_ && eff_store.IsInitialized();
+  if (relu2_mode_ && !use_ssd) {
+    InlinedVector<int> call_experts;
+    for (const auto& call : calls) {
+      if (call_experts.empty() || call_experts.back() != call.expert) call_experts.push_back(call.expert);
+    }
+    LockCpuExpertPages(call_experts.data(), call_experts.size());
+  }
 #if defined(_WIN32)
   // Direct file-mapped banks: one batched prefetch of every cold expert of this call turns the demand faults of the
   // compute threads (small synchronous reads) into large queued reads, so experts not in RAM arrive in one round trip.
@@ -9624,7 +9940,7 @@ int QMoEOffload::RunColdExperts(CpuWork& work, int group_count, const ActT* host
         const int token = assignments[group[slot].first + row] / static_cast<int>(k_);
         float* token_row = work.token_rows.data() + static_cast<size_t>(token) * hidden_size_;
         if (!work.token_ready[token]) {
-          if (int3_bank_mode_) {
+          if (int3_bank_mode_ || relu2_mode_) {
             ActToFloatRow(host_input + static_cast<size_t>(token) * hidden_size_, token_row, hidden_size_);
           } else {
             ActToFloatRow(host_input + static_cast<size_t>(token) * hidden_size_, work.natural.data(), hidden_size_);
@@ -9681,12 +9997,14 @@ int QMoEOffload::RunColdExperts(CpuWork& work, int group_count, const ActT* host
              : (calls.size() >= 6));
     const int eff_fc1_cols = widen_fc1_tiles ? std::max(fc1_cols_, 256) : fc1_cols_;
     const int eff_fc2_cols = widen_fc2_tiles ? widened_fc2_cols : fc2_cols_;
-    const int fc1_tasks = (2 * inter_size_ + eff_fc1_cols - 1) / eff_fc1_cols;
+    const int fc1_width = fc1_mult_ * inter_size_;
+    const int fc1_tasks = (fc1_width + eff_fc1_cols - 1) / eff_fc1_cols;
     const int fc2_tasks = (hidden_size_ + eff_fc2_cols - 1) / eff_fc2_cols;
+    const float relu2_softcap = std::isfinite(swiglu_limit_) && swiglu_limit_ > 0.0f ? swiglu_limit_ : 0.0f;
     const auto t_fc1 = timed ? now() : std::chrono::steady_clock::time_point{};
     auto fc1_task_for_slot = [&](int slot, int col_tile) {
       const int begin = col_tile * eff_fc1_cols;
-      const int end = std::min(begin + eff_fc1_cols, 2 * inter_size_);
+      const int end = std::min(begin + eff_fc1_cols, fc1_width);
       const int cnt = group[slot].count;
       const float* act_in = (static_cast<size_t>(slot) < CpuWork::kMaxGroupSlots)
                                 ? work.slot_act_in[slot]
@@ -9749,6 +10067,14 @@ int QMoEOffload::RunColdExperts(CpuWork& work, int group_count, const ActT* host
             hidden_size_, inter_size_, iv, act_in,
             cnt, activation, work.intermediate.data() + slot * call_rows * inter_size_,
             begin, end, false, /*bf16_boundaries=*/is_bf16_, /*fp16_boundaries=*/!is_bf16_);
+      } else if (relu2_mode_) {
+        const auto view = (static_cast<size_t>(slot) < CpuWork::kMaxGroupSlots)
+                              ? work.slot_view[slot]
+                              : make_nvfp4_view(group[slot].expert, ssd_blk);
+        Mxfp4NPackedCpuRange(view.fc1_weights, view.fc1_scales, view.fc1_global_scale, hidden_size_, inter_size_,
+                             act_in, cnt, hidden_size_,
+                             work.intermediate.data() + slot * call_rows * inter_size_ + begin, inter_size_, begin,
+                             end, /*relu2=*/true, relu2_softcap, is_bf16_);
       } else if (nvfp4_mode_) {
         const auto view = (static_cast<size_t>(slot) < CpuWork::kMaxGroupSlots)
                               ? work.slot_view[slot]
@@ -9846,6 +10172,14 @@ int QMoEOffload::RunColdExperts(CpuWork& work, int group_count, const ActT* host
             hidden_size_, inter_size_, iv, work.intermediate.data() + slot * call_rows * inter_size_,
             group[slot].count, work.result.data() + slot * call_rows * hidden_size_,
             begin, end, false, /*apply_bias=*/false);
+      } else if (relu2_mode_) {
+        const auto view = (static_cast<size_t>(slot) < CpuWork::kMaxGroupSlots)
+                              ? work.slot_view[slot]
+                              : make_nvfp4_view(group[slot].expert, ssd_blk);
+        Mxfp4NPackedCpuRange(view.fc2_weights, view.fc2_scales, view.fc2_global_scale, inter_size_, hidden_size_,
+                             work.intermediate.data() + slot * call_rows * inter_size_, group[slot].count,
+                             inter_size_, work.result.data() + slot * call_rows * hidden_size_ + begin, hidden_size_,
+                             begin, end, /*relu2=*/false, 0.0f, is_bf16_);
       } else if (nvfp4_mode_) {
         const auto view = (static_cast<size_t>(slot) < CpuWork::kMaxGroupSlots)
                               ? work.slot_view[slot]
@@ -10381,6 +10715,11 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
         relu2_dense_ids_offset = ids_off;
         relu2_dense_ws_offset = ws_off;
         relu2_dense_w_offset = w_off;
+      } else if (tile_limit >= 2048) {
+        // Without the dense scratch every wave would run the FP4 GEMV, which is many times slower on prefill-sized
+        // waves than streaming the cold experts once more per call: halve the tile, whose buffers scale with it.
+        tile_limit /= 2;
+        continue;
       }
     }
 
@@ -10987,61 +11326,78 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
     }
 
     CUDA_RETURN_IF_ERROR(LaunchQMoEOffloadMetadata(unit_scales, identity, std::max(routes, kGroupedMoeMinRows), stream));
+    const int hit_count = static_cast<int>(hits.size());
+    int next_hit_offset = 0;
+    auto run_hit_chunk = [&](int h_off) -> Status {
+      const int chunk_hits = std::min(wave_route_slots, hit_count - h_off);
+      const int compute_rows = nvfp4_mode_ ? chunk_hits : std::max(chunk_hits, kGroupedMoeMinRows);
+      if (compute_rows > chunk_hits) {
+        for (int row = chunk_hits; row < compute_rows; ++row) {
+          host_hit_ids[h_off + row] = host_hit_ids[h_off];
+          host_hit_compact[h_off + row] = host_hit_compact[h_off];
+        }
+        const size_t metadata_bytes = SafeInt<size_t>(compute_rows) * sizeof(int);
+        CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(hit_ids + h_off, host_hit_ids + h_off, metadata_bytes, cudaMemcpyHostToDevice, stream));
+        CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(hit_compact + h_off, host_hit_compact + h_off, metadata_bytes, cudaMemcpyHostToDevice, stream));
+      }
+      if (is_bf16_) {
+        CUDA_RETURN_IF_ERROR(LaunchQMoEOffloadGather(
+            reinterpret_cast<const __nv_bfloat16*>(input->DataRaw()) + activation_start,
+            hit_ids + h_off, reinterpret_cast<__nv_bfloat16*>(gathered), compute_rows, hidden_size_, static_cast<int>(k_), stream));
+      } else {
+        CUDA_RETURN_IF_ERROR(LaunchQMoEOffloadGather(
+            reinterpret_cast<const half*>(input->DataRaw()) + activation_start,
+            hit_ids + h_off, reinterpret_cast<half*>(gathered), compute_rows, hidden_size_, static_cast<int>(k_), stream));
+      }
+      if (nvfp4_mode_) {
+        ORT_RETURN_IF_ERROR(launch_nvfp4_gemv_pair(
+            gathered, slab, eff_bank_offsets,
+            EffectiveResidentFc1BiasPtr(),
+            hit_compact + h_off, hit_ids + h_off, eff_physical_slots, compute_rows, wave_output, false,
+            host_hit_compact + h_off));
+      } else {
+        runner_->runMoe(reinterpret_cast<half*>(gathered), nullptr, hit_compact + h_off, unit_scales,
+                        slab + eff_bank_offsets[0], reinterpret_cast<const void*>(slab + eff_bank_offsets[4]), activation_type_,
+                        slab + eff_bank_offsets[1], nullptr, quantization, compute_rows, hidden_size_, inter_size_,
+                        eff_physical_slots, 1, workspace, reinterpret_cast<half*>(wave_output), permutation, parallelism, runner_activation, {}, stream);
+        CUDA_RETURN_IF_ERROR(cudaGetLastError());
+      }
+      if (is_bf16_) {
+        CUDA_RETURN_IF_ERROR(LaunchQMoEOffloadScatter(
+            reinterpret_cast<const __nv_bfloat16*>(wave_output), hit_ids + h_off,
+            reinterpret_cast<__nv_bfloat16*>(contributions), chunk_hits, hidden_size_, tile_rows, static_cast<int>(k_), stream));
+      } else {
+        CUDA_RETURN_IF_ERROR(LaunchQMoEOffloadScatter(
+            reinterpret_cast<const half*>(wave_output), hit_ids + h_off,
+            reinterpret_cast<half*>(contributions), chunk_hits, hidden_size_, tile_rows, static_cast<int>(k_), stream));
+      }
+      return Status::OK();
+    };
+    auto run_hit_chunks = [&](int max_chunks) -> Status {
+      for (int c = 0; c < max_chunks && next_hit_offset < hit_count; ++c) {
+        ORT_RETURN_IF_ERROR(run_hit_chunk(next_hit_offset));
+        next_hit_offset += wave_route_slots;
+      }
+      return Status::OK();
+    };
     if (!hits.empty()) {
-      std::sort(hits.begin(), hits.end(), [](const HitRoute& left, const HitRoute& right) {
-        return left.slot != right.slot ? left.slot < right.slot : left.route < right.route;
-      });
-      const int hit_count = static_cast<int>(hits.size());
-      for (int row = 0; row < hit_count; ++row) {
-        host_hit_ids[row] = hits[row].route;
-        host_hit_compact[row] = hits[row].slot;
+      // Hits arrive in ascending route order, so bucketing them by slot (stable) gives the (slot, route) order of a
+      // sort in linear time.
+      int max_slot = 0;
+      for (const HitRoute& hit : hits) max_slot = std::max(max_slot, hit.slot);
+      InlinedVector<int> slot_pos(static_cast<size_t>(max_slot) + 2, 0);
+      for (const HitRoute& hit : hits) ++slot_pos[static_cast<size_t>(hit.slot) + 1];
+      for (size_t s = 1; s < slot_pos.size(); ++s) slot_pos[s] += slot_pos[s - 1];
+      for (const HitRoute& hit : hits) {
+        const int row = slot_pos[static_cast<size_t>(hit.slot)]++;
+        host_hit_ids[row] = hit.route;
+        host_hit_compact[row] = hit.slot;
       }
       CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(hit_ids, host_hit_ids, SafeInt<size_t>(hit_count) * sizeof(int), cudaMemcpyHostToDevice, stream));
       CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(hit_compact, host_hit_compact, SafeInt<size_t>(hit_count) * sizeof(int), cudaMemcpyHostToDevice, stream));
-      for (int h_off = 0; h_off < hit_count; h_off += wave_route_slots) {
-        const int chunk_hits = std::min(wave_route_slots, hit_count - h_off);
-        const int compute_rows = nvfp4_mode_ ? chunk_hits : std::max(chunk_hits, kGroupedMoeMinRows);
-        if (compute_rows > chunk_hits) {
-          for (int row = chunk_hits; row < compute_rows; ++row) {
-            host_hit_ids[h_off + row] = host_hit_ids[h_off];
-            host_hit_compact[h_off + row] = host_hit_compact[h_off];
-          }
-          const size_t metadata_bytes = SafeInt<size_t>(compute_rows) * sizeof(int);
-          CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(hit_ids + h_off, host_hit_ids + h_off, metadata_bytes, cudaMemcpyHostToDevice, stream));
-          CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(hit_compact + h_off, host_hit_compact + h_off, metadata_bytes, cudaMemcpyHostToDevice, stream));
-        }
-        if (is_bf16_) {
-          CUDA_RETURN_IF_ERROR(LaunchQMoEOffloadGather(
-              reinterpret_cast<const __nv_bfloat16*>(input->DataRaw()) + activation_start,
-              hit_ids + h_off, reinterpret_cast<__nv_bfloat16*>(gathered), compute_rows, hidden_size_, static_cast<int>(k_), stream));
-        } else {
-          CUDA_RETURN_IF_ERROR(LaunchQMoEOffloadGather(
-              reinterpret_cast<const half*>(input->DataRaw()) + activation_start,
-              hit_ids + h_off, reinterpret_cast<half*>(gathered), compute_rows, hidden_size_, static_cast<int>(k_), stream));
-        }
-        if (nvfp4_mode_) {
-          ORT_RETURN_IF_ERROR(launch_nvfp4_gemv_pair(
-              gathered, slab, eff_bank_offsets,
-              EffectiveResidentFc1BiasPtr(),
-              hit_compact + h_off, hit_ids + h_off, eff_physical_slots, compute_rows, wave_output, false,
-              host_hit_compact + h_off));
-        } else {
-          runner_->runMoe(reinterpret_cast<half*>(gathered), nullptr, hit_compact + h_off, unit_scales,
-                          slab + eff_bank_offsets[0], reinterpret_cast<const void*>(slab + eff_bank_offsets[4]), activation_type_,
-                          slab + eff_bank_offsets[1], nullptr, quantization, compute_rows, hidden_size_, inter_size_,
-                          eff_physical_slots, 1, workspace, reinterpret_cast<half*>(wave_output), permutation, parallelism, runner_activation, {}, stream);
-          CUDA_RETURN_IF_ERROR(cudaGetLastError());
-        }
-        if (is_bf16_) {
-          CUDA_RETURN_IF_ERROR(LaunchQMoEOffloadScatter(
-              reinterpret_cast<const __nv_bfloat16*>(wave_output), hit_ids + h_off,
-              reinterpret_cast<__nv_bfloat16*>(contributions), chunk_hits, hidden_size_, tile_rows, static_cast<int>(k_), stream));
-        } else {
-          CUDA_RETURN_IF_ERROR(LaunchQMoEOffloadScatter(
-              reinterpret_cast<const half*>(wave_output), hit_ids + h_off,
-              reinterpret_cast<half*>(contributions), chunk_hits, hidden_size_, tile_rows, static_cast<int>(k_), stream));
-        }
-      }
+      // A streaming tile runs one chunk of resident hits after each wave's GEMMs instead, so the landing ring's next
+      // copies never wait behind all of them; whatever is left runs after the waves.
+      if (!streaming) ORT_RETURN_IF_ERROR(run_hit_chunks(std::numeric_limits<int>::max()));
     }
 
     auto parallel_runner = [&](ptrdiff_t count, auto& function) {
@@ -12355,6 +12711,7 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
         CUDA_RETURN_IF_ERROR(cudaEventRecord(shared.gemm_done[wave], stream));
         CUDA_RETURN_IF_ERROR(cudaEventRecord(shared.last_gemm_done[bank_idx], stream));
         shared.bank_has_gemm[bank_idx] = true;
+        ORT_RETURN_IF_ERROR(run_hit_chunks(1));
         meta_offset += std::max(wave_route_cnt, nvfp4_mode_ ? wave_route_cnt : kGroupedMoeMinRows);
         tile_stream_routes += wave_routes;
         if (!cpu_tail_executed && (stage_weight_banks == 1 ? (wave == 0) : (wave == 1 || waves == 1))) {
@@ -12382,6 +12739,7 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
       stream_cpu_routes_ += active_tile_routes > accounted ? (active_tile_routes - accounted) : 0;
     }
 
+    ORT_RETURN_IF_ERROR(run_hit_chunks(std::numeric_limits<int>::max()));
     run_cpu_tail_experts();
     if (resident || streaming) {
       if (cpu_rows_written > 0) {
@@ -13225,9 +13583,19 @@ Status QMoEOffload::ComputeSharedAsync(OpKernelContext* context, const Tensor* i
         }
         return Status::OK();
       }
-      ORT_RETURN_IF(relu2_mode_, "QMoEOffload MXFP4 relu2 mode does not support the async decode path.");
       const float* fc1_g = reinterpret_cast<const float*>(slab + eff_bank_offs[4]);
       const float* fc2_g = reinterpret_cast<const float*>(slab + eff_bank_offs[5]);
+      if (relu2_mode_) {
+        const float clamp = std::isfinite(swiglu_limit_) && swiglu_limit_ > 0.0f ? swiglu_limit_ : 0.0f;
+        return is_bf16_ ? LaunchMxfp4Relu2HitRoutes<__nv_bfloat16>(
+                              input->DataRaw(), hit_ids, tile_rows, fc1_w, fc1_s, fc1_g, fc2_w, fc2_s, fc2_g,
+                              nvfp4_inter_buf, wave_output, hit_compact, eff_phys, routes, inter_size_, hidden_size_,
+                              sm_, clamp, stream)
+                        : LaunchMxfp4Relu2HitRoutes<half>(
+                              input->DataRaw(), hit_ids, tile_rows, fc1_w, fc1_s, fc1_g, fc2_w, fc2_s, fc2_g,
+                              nvfp4_inter_buf, wave_output, hit_compact, eff_phys, routes, inter_size_, hidden_size_,
+                              sm_, clamp, stream);
+      }
       const int fp4_group = mxfp4_mode_ ? 32 : 16;
       if (is_bf16_) {
         gemv::launch_moe_gemv_fp4_symmetric_interleaved_swiglu<__nv_bfloat16>(

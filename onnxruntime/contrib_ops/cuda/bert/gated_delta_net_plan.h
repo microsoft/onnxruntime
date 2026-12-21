@@ -134,6 +134,28 @@ inline bool RecurrentIsWarpSpecialized(int dk) {
   return dk == 64 || dk == 128 || dk == 256;
 }
 
+// Windowed recurrent engine (long rows of 128-wide key heads with a scalar decay, e.g. prefill of 64-wide gated
+// DeltaProduct value heads, which the chunked engines leave to the recurrence): a token-parallel pass writes, per
+// window of kWindowedRows rows and v-head, the gates and the key/query products a window's recurrence needs to a
+// record in the workspace; the scan then applies a window with one fused reduction of the state.
+inline constexpr int kWindowedRows = 3;
+inline constexpr int kWindowedRecordFloats = 24;  // 4 * kWindowedRows + kWindowedRows^2 = 21, padded to 16 bytes
+inline constexpr int64_t kWindowedMinRows = 64;
+
+inline bool WindowedRecurrentShapeOk(const Descriptor& desc) {
+  const int64_t batch = desc.batch > 1 ? desc.batch : 1;
+  return desc.head_size_qk == 128 && desc.head_size_v % 16 == 0 && !desc.tree_verify && !desc.decay_per_key_dim &&
+         desc.total_tokens / batch >= kWindowedMinRows;
+}
+
+// Windows start every kWindowedRows rows of a sequence; record (b, w) of a window starting at row r is
+// r / kWindowedRows + b, which is unique and below total_tokens / kWindowedRows + batch.
+inline size_t WindowedRecordBytes(const Descriptor& desc) {
+  const int64_t batch = desc.batch > 1 ? desc.batch : 1;
+  return sizeof(float) * kWindowedRecordFloats * static_cast<size_t>(desc.num_heads_v) *
+         static_cast<size_t>(desc.total_tokens / kWindowedRows + batch + 1);
+}
+
 inline size_t ChunkedSmemBytes(int bt, int dk, int dvb) {
   const int ld_kh = dk + 8;
   const int ld_vh = dvb + 8;
@@ -392,6 +414,9 @@ inline Plan SelectPlan(const Descriptor& desc, size_t smem_per_block_optin) {
   plan.workspace_bytes = 0;
   plan.supported = true;
   plan.warp_specialized = RecurrentIsWarpSpecialized(desc.head_size_qk);
+  if (plan.warp_specialized && WindowedRecurrentShapeOk(desc)) {
+    plan.workspace_bytes = WindowedRecordBytes(desc);
+  }
   if (plan.reject_reason == nullptr) {
     if (!long_enough) {
       plan.reject_reason = "below the chunked-engine token threshold";

@@ -1744,7 +1744,6 @@ bool IsMoeOffloadExpertInputIndex(std::string_view op_type, size_t input_idx) no
 bool ValidateNodeForMoeOffload(const Node& node,
                                const GraphViewer& graph_viewer,
                                const InlinedHashSet<std::string_view>& graph_output_names,
-                               bool cpu_execution_disabled,
                                std::string& out_reason) {
   // An initializer that is also a graph input can be overridden at run time, so it is not constant. The offload
   // backend only accepts constants (OpKernelInfo::TryGetConstantInput), so such banks must not be relocated to CPU.
@@ -1908,10 +1907,10 @@ bool ValidateNodeForMoeOffload(const Node& node,
   const std::string quant_type = moe_offload::MoeOffloadSessionPolicy::ToLowerAscii(get_str_attr("quant_type", "int"));
   // Only NVFP4 with weights_prepacked=1, SM80-prepacked INT4 (weights_prepacked=1, block_size=32), or raw INT3
   // (weights_prepacked=0, block_size in {32,64,128}) define layouts supported by the offload backend.
-  // MXFP4 ("fp4"/"mxfp4") with the schema N-packed layout and relu2 is supported GPU-only (no CPU cold path).
+  // MXFP4 ("fp4"/"mxfp4") is supported with the schema N-packed layout and relu2.
   const bool is_mxfp4_quant = (quant_type == "fp4" || quant_type == "mxfp4");
   if (quant_type != "nvfp4" && quant_type != "int" && !is_mxfp4_quant) {
-    out_reason = "unsupported quant_type='" + quant_type + "' (expected 'nvfp4', 'int', or GPU-only relu2 'fp4')";
+    out_reason = "unsupported quant_type='" + quant_type + "' (expected 'nvfp4', 'int', or relu2 'fp4')";
     return false;
   }
   const int64_t weight_bits = get_int_attr("expert_weight_bits", 8);
@@ -1937,10 +1936,6 @@ bool ValidateNodeForMoeOffload(const Node& node,
   } else if (is_mxfp4_quant) {
     if (!uniform_bits || weight_bits != 4 || prepacked == 1 || (blk != -1 && blk != 32)) {
       out_reason = "MXFP4 offload requires expert_weight_bits=4, N-packed weights (weights_prepacked!=1), block_size=32";
-      return false;
-    }
-    if (!cpu_execution_disabled) {
-      out_reason = "MXFP4 offload requires session.moe.offload.cpu_execution=disabled";
       return false;
     }
   } else {
@@ -2257,9 +2252,7 @@ Status PlaceMoeOffloadInitializersOnCpu(const GraphViewer& graph_viewer,
         node_eligible = false;
         reason = "CUDA execution provider requires SM80 or later for QMoE offload";
       } else {
-        node_eligible = ValidateNodeForMoeOffload(
-            node, graph_viewer, graph_output_names,
-            policy.cpu_execution == moe_offload::CpuExecutionMode::kDisabled, reason);
+        node_eligible = ValidateNodeForMoeOffload(node, graph_viewer, graph_output_names, reason);
       }
       if (!node_eligible && policy.mode == moe_offload::OffloadMode::kRequired) {
         return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,

@@ -453,6 +453,8 @@ Status GatedDeltaNet<T>::ComputeInternal(OpKernelContext* context) const {
     plan.warp_specialized = gdn::RecurrentIsWarpSpecialized(head_size_qk);
     plan.state_update_tail_pass = false;
     plan.short_row_tail_pass = false;
+    plan.workspace_bytes =
+        plan.warp_specialized && gdn::WindowedRecurrentShapeOk(desc) ? gdn::WindowedRecordBytes(desc) : 0;
   } else if (forced_engine_ == gdn::Engine::kCudnn) {
     plan.engine = gdn::Engine::kCudnn;
   }
