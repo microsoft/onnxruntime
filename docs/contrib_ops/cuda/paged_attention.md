@@ -38,6 +38,11 @@ Speculative tree verification (`tree_parent_ids`, input 23) with real tree rows 
 on any runtime-format path; an all-linear (`-2`) `tree_parent_ids` input is treated as
 absent, as on the standard path (outside CUDA graph capture, where it cannot be inspected).
 `attention_metadata[2] == -2` (append only) appends the new tokens and returns zeros on these paths too.
+To give an exported model another KV cache format, write a graph-only variant:
+`python -m onnxruntime.tools.kv_cache_format_variant --input model.onnx --output model_k8v4.onnx --kv-format k8v4`.
+The tool writes the format attributes, cache types, and side planes, and refuses formats the kernels do not implement
+or node inputs they cannot run with. It keeps references to the source model's external data files, so the variant is
+written to the source model's directory.
 `test_paged_attention_rel_fp16kv.py` covers the six presets against native BF16 for both
 full and sliding-window attention across prefill, verification, and decode, including
 multiple cache blocks and distances beyond the 1024-token relative-bias table.
