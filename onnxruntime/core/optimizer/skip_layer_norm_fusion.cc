@@ -25,12 +25,12 @@ static bool IsSupportedDataType(const Node& node) {
   return true;
 }
 
-// When allow_multiple_consumers is true, consumers other than the LayerNorm are rewired to the fused node's
-// input_skip_bias_sum output.
-static bool CheckFirstAdd(Node& add, ProviderType providertype, bool allow_multiple_consumers) {
+// For SimplifiedLayerNormalization (is_simplified), the Add may have other consumers, which are rewired to the
+// input_skip_bias_sum output of the fused SkipSimplifiedLayerNormalization.
+static bool CheckFirstAdd(Node& add, ProviderType providertype, bool is_simplified) {
   if (providertype != add.GetExecutionProviderType() ||
       !IsSupportedDataType(add) ||
-      (!allow_multiple_consumers && add.GetOutputEdgesCount() != 1)) {
+      (!is_simplified && add.GetOutputEdgesCount() != 1)) {
     return false;
   }
 
@@ -196,8 +196,8 @@ Status SkipLayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_le
       continue;
     }
 
-    // Unlike SimplifiedLayerNormalization, SkipSimplifiedLayerNormalization uses a single type for its inputs and
-    // outputs, and has inv_std_var at output 2 instead of output 1.
+    // SkipSimplifiedLayerNormalization uses a single type for its inputs and outputs, and outputs inv_std_var at
+    // index 2, so a used output 1 (inv_std_var) of SimplifiedLayerNormalization cannot be mapped.
     if (is_simplified &&
         (ln_node.InputDefs()[0]->TypeAsProto()->tensor_type().elem_type() !=
              ln_node.OutputDefs()[0]->TypeAsProto()->tensor_type().elem_type() ||
@@ -268,7 +268,7 @@ Status SkipLayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_le
       }
     }
 
-    // An Add with multiple consumers may feed more than one LayerNorm; fuse it only once.
+    // With is_simplified, an Add may feed more than one norm; fuse it only once.
     if (matched_format == Format::None || fused_add_nodes.count(p_add1->Index()) > 0) {
       continue;
     }
@@ -320,6 +320,7 @@ Status SkipLayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_le
     NodeArg output_place_holder("", nullptr);
     if (is_simplified) {
       skip_layer_norm_output_defs.resize(1);
+      // The sum still has other consumers; produce it as output 3 (input_skip_bias_sum).
       if (p_add1->GetOutputEdgesCount() > 1) {
         skip_layer_norm_output_defs.insert(skip_layer_norm_output_defs.end(),
                                            {&output_place_holder, &output_place_holder,
