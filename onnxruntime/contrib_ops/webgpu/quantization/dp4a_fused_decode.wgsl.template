@@ -9,7 +9,6 @@
 #param has_bias0
 #param has_bias1
 #param n_bits
-#param single_scale_weights
 #use .getByOffset .setByOffset
 
 var<workgroup> partial0 : array<array<f32, 32>, 4>;

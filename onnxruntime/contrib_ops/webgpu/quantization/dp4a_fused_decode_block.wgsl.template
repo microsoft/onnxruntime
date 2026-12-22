@@ -3,7 +3,6 @@
 
 #param is_mlp
 #param n_bits
-#param single_scale_weights
 
       let a0 = vec4<u32>(staged_a[a_offset], staged_a[a_offset + 1u],
                          staged_a[a_offset + 2u], staged_a[a_offset + 3u]);
@@ -11,13 +10,8 @@
                          staged_a[a_offset + 6u], staged_a[a_offset + 7u]);
       let a_scale = bitcast<f32>(packed_a.getByOffset(scale_row + block / 4u));
 #if is_mlp
-#if single_scale_weights
-      let scale_offset = 0u;
-      let packed_k = uniforms.K;
-#else
       let scale_offset = column * uniforms.blocks_per_col + block * 32u / uniforms.block_size;
       let packed_k = uniforms.blocks_per_col * uniforms.block_size;
-#endif
 #if n_bits == 8
       let weight_offset = column * (packed_k / 16u) + block * 2u;
 #else

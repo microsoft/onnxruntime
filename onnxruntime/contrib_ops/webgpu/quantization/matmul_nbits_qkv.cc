@@ -260,15 +260,15 @@ Status MatMulNBitsQkv::ComputeInternal(onnxruntime::webgpu::ComputeContext& cont
     program.SetWorkgroupSize(128);
     program.SetDispatchGroupSize(row_count * num_tiles);
     program.AddInputs({{&packed_a, ProgramTensorMetadataDependency::None, 1},
-                       {q_b, ProgramTensorMetadataDependency::TypeAndRank, 16},
-                       {q_scales, ProgramTensorMetadataDependency::TypeAndRank, 1},
-                       {k_b, ProgramTensorMetadataDependency::TypeAndRank, 16},
-                       {k_scales, ProgramTensorMetadataDependency::TypeAndRank, 1},
-                       {v_b, ProgramTensorMetadataDependency::TypeAndRank, 16},
-                       {v_scales, ProgramTensorMetadataDependency::TypeAndRank, 1}})
-        .AddOutputs({{q_output, ProgramTensorMetadataDependency::TypeAndRank, 1},
-                     {k_output, ProgramTensorMetadataDependency::TypeAndRank, 1},
-                     {v_output, ProgramTensorMetadataDependency::TypeAndRank, 1}})
+                       {q_b, ProgramTensorMetadataDependency::Type, 16},
+                       {q_scales, ProgramTensorMetadataDependency::Type, 1},
+                       {k_b, ProgramTensorMetadataDependency::Type, 16},
+                       {k_scales, ProgramTensorMetadataDependency::Type, 1},
+                       {v_b, ProgramTensorMetadataDependency::Type, 16},
+                       {v_scales, ProgramTensorMetadataDependency::Type, 1}})
+        .AddOutputs({{q_output, ProgramTensorMetadataDependency::Type, 1},
+                     {k_output, ProgramTensorMetadataDependency::Type, 1},
+                     {v_output, ProgramTensorMetadataDependency::Type, 1}})
         .AddUniformVariables({Nq, Nkv, K, batch_count, num_tiles, M, 32u, K / 32u})
         .CacheHint(DP4AFusedActivationTileWords(K), K > kDP4AFusedActivationTileK);
     return context.RunProgram(program);

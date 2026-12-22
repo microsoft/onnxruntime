@@ -58,15 +58,14 @@ Status ApplyDP4AQuantizeCombined(const Tensor* a, uint32_t batch_count, uint32_t
 class DP4AFusedDecodeProgram final : public Program<DP4AFusedDecodeProgram> {
  public:
   DP4AFusedDecodeProgram(bool is_mlp, uint32_t k, bool has_bias0 = false, bool has_bias1 = false,
-                         uint32_t nbits = 4, bool single_scale_weights = false)
+                         uint32_t nbits = 4)
       : Program{is_mlp ? "DP4AFusedMlpDecode" : "DP4AFusedQkvDecode"},
         is_mlp_(is_mlp),
         packed_a_words_(DP4AFusedActivationTileWords(k)),
         tiled_k_(k > kDP4AFusedActivationTileK),
         has_bias0_(has_bias0),
         has_bias1_(has_bias1),
-        nbits_(nbits),
-        single_scale_weights_(single_scale_weights) {}
+        nbits_(nbits) {}
   Status GenerateShaderCode(ShaderHelper& shader) const override;
   WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES(
       {"N0", ProgramUniformVariableDataType::Uint32},
@@ -85,7 +84,6 @@ class DP4AFusedDecodeProgram final : public Program<DP4AFusedDecodeProgram> {
   bool has_bias0_;
   bool has_bias1_;
   uint32_t nbits_;
-  bool single_scale_weights_;
 };
 
 class DP4AMatMulNBitsProgram final : public Program<DP4AMatMulNBitsProgram> {

@@ -51,12 +51,13 @@ Status ApplyDP4AQuantizeCombined(const Tensor* a, uint32_t batch_count, uint32_t
   ORT_RETURN_IF_NOT(K % 128 == 0 && output->Shape().Size() ==
                                         static_cast<int64_t>(batch_count) * (K / 4 + K / 128),
                     "Invalid fused DP4A quantization shape.");
+  const uint32_t packed_words = narrow<uint32_t>(static_cast<uint64_t>(batch_count) * (K / 4));
   DP4AMatMulQuantizeProgram program{false, true};
   program.SetWorkgroupSize(64);
-  program.SetDispatchGroupSize((batch_count * K / 4 + 63) / 64);
+  program.SetDispatchGroupSize(CeilDiv(packed_words, 64u));
   program.AddInput({a, ProgramTensorMetadataDependency::TypeAndRank, 4})
       .AddOutput({output, ProgramTensorMetadataDependency::Rank, 1})
-      .AddUniformVariable({batch_count * K / 4})
+      .AddUniformVariable({packed_words})
       .CacheHint(false, true);
   return context.RunProgram(program);
 }
@@ -75,24 +76,23 @@ bool FitsDP4AFusedDecodeBindings(const wgpu::Limits& limits, const TensorShape& 
 
 Status DP4AFusedDecodeProgram::GenerateShaderCode(ShaderHelper& shader) const {
   const auto& packed_a = shader.AddInput("packed_a", ShaderUsage::None);
-  const auto& b0 = shader.AddInput("b0");
-  const auto& scales0 = shader.AddInput("scales0");
-  const auto& b1 = shader.AddInput("b1");
-  const auto& scales1 = shader.AddInput("scales1");
-  const auto* b2 = is_mlp_ ? nullptr : &shader.AddInput("b2");
-  const auto* scales2 = is_mlp_ ? nullptr : &shader.AddInput("scales2");
-  const auto* bias0 = has_bias0_ ? &shader.AddInput("bias0") : nullptr;
-  const auto* bias1 = has_bias1_ ? &shader.AddInput("bias1") : nullptr;
+  const auto& b0 = shader.AddInput("b0", ShaderUsage::None);
+  const auto& scales0 = shader.AddInput("scales0", ShaderUsage::None);
+  const auto& b1 = shader.AddInput("b1", ShaderUsage::None);
+  const auto& scales1 = shader.AddInput("scales1", ShaderUsage::None);
+  const auto* b2 = is_mlp_ ? nullptr : &shader.AddInput("b2", ShaderUsage::None);
+  const auto* scales2 = is_mlp_ ? nullptr : &shader.AddInput("scales2", ShaderUsage::None);
+  const auto* bias0 = has_bias0_ ? &shader.AddInput("bias0", ShaderUsage::None) : nullptr;
+  const auto* bias1 = has_bias1_ ? &shader.AddInput("bias1", ShaderUsage::None) : nullptr;
   const auto& out0 = shader.AddOutput("out0", ShaderUsage::UseElementTypeAlias);
-  const auto* out1 = is_mlp_ ? nullptr : &shader.AddOutput("out1");
-  const auto* out2 = is_mlp_ ? nullptr : &shader.AddOutput("out2");
+  const auto* out1 = is_mlp_ ? nullptr : &shader.AddOutput("out1", ShaderUsage::None);
+  const auto* out2 = is_mlp_ ? nullptr : &shader.AddOutput("out2", ShaderUsage::None);
   return WGSL_TEMPLATE_APPLY(shader, "quantization/dp4a_fused_decode.wgsl.template",
                              WGSL_TEMPLATE_PARAMETER(has_bias0, has_bias0_),
                              WGSL_TEMPLATE_PARAMETER(has_bias1, has_bias1_),
                              WGSL_TEMPLATE_PARAMETER(is_mlp, is_mlp_),
                              WGSL_TEMPLATE_PARAMETER(n_bits, nbits_),
                              WGSL_TEMPLATE_PARAMETER(packed_a_words, packed_a_words_),
-                             WGSL_TEMPLATE_PARAMETER(single_scale_weights, single_scale_weights_),
                              WGSL_TEMPLATE_PARAMETER(tiled_k, tiled_k_),
                              WGSL_TEMPLATE_VARIABLE(b0, b0), WGSL_TEMPLATE_VARIABLE(b1, b1),
                              WGSL_TEMPLATE_OPTIONAL_VARIABLE(b2, b2),

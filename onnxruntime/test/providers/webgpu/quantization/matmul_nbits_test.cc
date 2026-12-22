@@ -620,18 +620,19 @@ TEST(WebGpuMatMulNBitsTest, FusedMlpDP4AWeightFormatsAndRows) {
     int64_t block_size;
     bool single_scale;
     bool bias;
+    bool expect_fused;
   };
-  constexpr int64_t batch_count = 2;
+  constexpr int64_t batch_count = 1;
   constexpr int64_t N = 16;
   constexpr int64_t K = 256;
-  for (const Case test_case : {Case{2, 1, 32, false, true},
-                               Case{2, 1, 96, false, false},
-                               Case{2, 2, K * N, true, false},
-                               Case{4, 3, 32, false, true},
-                               Case{4, 8, 32, false, true},
-                               Case{8, 2, 64, false, false},
-                               Case{8, 2, K * N, true, true},
-                               Case{4, 2, K * N, true, false}}) {
+  for (const Case test_case : {Case{2, 2, 32, false, true, true},
+                               Case{2, 1, 96, false, false, false},
+                               Case{2, 2, K * N, true, false, false},
+                               Case{4, 1, 32, false, true, true},
+                               Case{4, 8, 32, false, true, false},
+                               Case{8, 4, 64, false, false, true},
+                               Case{8, 2, K * N, true, true, false},
+                               Case{4, 2, K * N, true, false, false}}) {
     SCOPED_TRACE(testing::Message() << "bits=" << test_case.bits << ", M=" << test_case.m
                                     << ", block_size=" << test_case.block_size);
     const int64_t values_per_byte = 8 / test_case.bits;
@@ -717,69 +718,20 @@ TEST(WebGpuMatMulNBitsTest, FusedMlpDP4AWeightFormatsAndRows) {
     test.SetOutputAbsErr("Y", 0.01f);
     test.SetOutputRelErr("Y", 0.02f);
     SessionOptions options;
+    options.session_log_severity_level = static_cast<int>(logging::Severity::kINFO);
     ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+    testing::internal::CaptureStderr();
     test.Config(options).ConfigEp(DefaultWebGpuExecutionProvider()).RunWithConfig();
+    const auto logs = testing::internal::GetCapturedStderr();
+    EXPECT_EQ(logs.find("Starting program \"DP4AFusedMlpDecode") != std::string::npos, test_case.expect_fused) << logs;
   }
-}
-
-TEST(WebGpuMatMulNBitsTest, FusedMlpDP4ANormalizedDispatch) {
-  auto provider = DefaultWebGpuExecutionProvider();
-  ASSERT_NE(provider, nullptr);
-  const auto& context = webgpu::WebGpuContextFactory::GetContext(provider->GetDeviceId());
-  if (!context.DeviceHasFeature(wgpu::FeatureName::Subgroups) ||
-      context.AdapterInfo().vendor == std::string_view{"apple"}) {
-    GTEST_SKIP() << "Requires the DP4A path";
-  }
-
-  constexpr int64_t batch_count = 2;
-  constexpr int64_t M = 2;
-  constexpr int64_t K = 128;
-  constexpr int64_t block_size = 32;
-  const uint32_t limit = context.DeviceLimits().maxComputeWorkgroupsPerDimension;
-  uint32_t N = ((limit / 16u) + 1u) * 16u;
-  uint32_t physical_x = N, physical_y = 1, physical_z = 1;
-  ASSERT_STATUS_OK(webgpu::detail::NormalizeDispatchGroupSize(physical_x, physical_y, physical_z, limit));
-  if (static_cast<uint64_t>(physical_x) * physical_y * physical_z == N) {
-    N += 16;
-    physical_x = N;
-    physical_y = physical_z = 1;
-    ASSERT_STATUS_OK(webgpu::detail::NormalizeDispatchGroupSize(physical_x, physical_y, physical_z, limit));
-  }
-  ASSERT_GT(static_cast<uint64_t>(physical_x) * physical_y * physical_z, N);
-
-  InlinedVector<float> a(batch_count * M * K, 1.0f);
-  InlinedVector<uint8_t> weights(N * K / 2, 0x88);
-  InlinedVector<float> scales(N * K / block_size, 1.0f);
-  InlinedVector<float> gate_bias(N, 1.0f);
-  InlinedVector<float> up_bias(N, 2.0f);
-  InlinedVector<float> expected(batch_count * M * N, 2.0f / (1.0f + std::exp(-1.0f)));
-
-  OpTester test("MatMulNBitsMlp", 1, kMSDomain);
-  test.AddAttribute<int64_t>("K", K);
-  test.AddAttribute<int64_t>("N", N);
-  test.AddAttribute<int64_t>("bits", 4);
-  test.AddAttribute<int64_t>("block_size", block_size);
-  test.AddAttribute<int64_t>("accuracy_level", 4);
-  test.AddAttribute<std::string>("activation", "silu");
-  test.AddInput<float>("A", {batch_count, M, K}, a.data(), a.size());
-  test.AddOptionalInputEdge<float>();
-  test.AddOptionalInputEdge<float>();
-  test.AddInput<uint8_t>("gate_B", {N, K / block_size, block_size / 2}, weights.data(), weights.size(), true);
-  test.AddInput<float>("gate_scales", {N, K / block_size}, scales.data(), scales.size(), true);
-  test.AddInput<float>("gate_bias", {N}, gate_bias, true);
-  test.AddInput<uint8_t>("up_B", {N, K / block_size, block_size / 2}, weights.data(), weights.size(), true);
-  test.AddInput<float>("up_scales", {N, K / block_size}, scales.data(), scales.size(), true);
-  test.AddInput<float>("up_bias", {N}, up_bias, true);
-  test.AddOutput<float>("Y", {batch_count, M, N}, expected.data(), expected.size());
-  test.SetOutputAbsErr("Y", 0.001f);
-  SessionOptions options;
-  ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
-  test.Config(options).ConfigEp(DefaultWebGpuExecutionProvider()).RunWithConfig();
 }
 
 void RunDP4ADecodeProjection(bool qkv, int64_t K, int64_t N, bool large_activation, bool expect_fused,
-                             std::unique_ptr<IExecutionProvider> provider) {
+                             std::unique_ptr<IExecutionProvider> provider, bool use_rank2 = false) {
   constexpr int64_t block_size = 32;
+  const TensorShapeVector input_shape = use_rank2 ? TensorShapeVector{1, K} : TensorShapeVector{1, 1, K};
+  const TensorShapeVector output_shape = use_rank2 ? TensorShapeVector{1, N} : TensorShapeVector{1, 1, N};
   const float activation = large_activation ? 0x1p123f : 1.0f;
   const float weight_scale = large_activation ? 0x1p-120f : 1.0f / static_cast<float>(K);
   const InlinedVector<float> a(K, qkv ? 1.0f : activation);
@@ -804,7 +756,7 @@ void RunDP4ADecodeProjection(bool qkv, int64_t K, int64_t N, bool large_activati
     test.AddAttribute<int64_t>("bits", 4);
     test.AddAttribute<int64_t>("block_size", block_size);
     test.AddAttribute<int64_t>("accuracy_level", 4);
-    test.AddInput<float>("A", {1, 1, K}, a.data(), a.size());
+    test.AddInput<float>("A", input_shape, a.data(), a.size());
     test.AddOptionalInputEdge<float>();
     test.AddInput<float>("norm_scale", {K}, norm_scale.data(), norm_scale.size());
     for (int i = 0; i < 3; ++i) {
@@ -817,7 +769,7 @@ void RunDP4ADecodeProjection(bool qkv, int64_t K, int64_t N, bool large_activati
       test.AddOptionalInputEdge<float>();
     }
     for (const char* name : {"Q", "K", "V"}) {
-      test.AddOutput<float>(name, {1, 1, N}, expected.data(), expected.size());
+      test.AddOutput<float>(name, output_shape, expected.data(), expected.size());
       test.SetOutputAbsErr(name, output_tolerance);
     }
     test.Config(options).ConfigEp(std::move(provider)).RunWithConfig();
@@ -829,7 +781,7 @@ void RunDP4ADecodeProjection(bool qkv, int64_t K, int64_t N, bool large_activati
     test.AddAttribute<int64_t>("block_size", block_size);
     test.AddAttribute<int64_t>("accuracy_level", 4);
     test.AddAttribute<std::string>("activation", "silu");
-    test.AddInput<float>("A", {1, 1, K}, a.data(), a.size());
+    test.AddInput<float>("A", input_shape, a.data(), a.size());
     test.AddOptionalInputEdge<float>();
     test.AddOptionalInputEdge<float>();
     for (int i = 0; i < 2; ++i) {
@@ -841,13 +793,35 @@ void RunDP4ADecodeProjection(bool qkv, int64_t K, int64_t N, bool large_activati
         test.AddOptionalInputEdge<float>();
       }
     }
-    test.AddOutput<float>("Y", {1, 1, N}, expected.data(), expected.size());
+    test.AddOutput<float>("Y", output_shape, expected.data(), expected.size());
     test.SetOutputAbsErr("Y", output_tolerance);
     test.Config(options).ConfigEp(std::move(provider)).RunWithConfig();
   }
   const auto logs = testing::internal::GetCapturedStderr();
   const auto dispatch = qkv ? "Starting program \"DP4AFusedQkvDecode" : "Starting program \"DP4AFusedMlpDecode";
   EXPECT_EQ(logs.find(dispatch) != std::string::npos, expect_fused) << logs;
+}
+
+TEST(WebGpuMatMulNBitsTest, FusedMlpDP4ANormalizedDispatch) {
+  WebGpuExecutionProviderTestOptions test_options{};
+  test_options.max_compute_workgroups_per_dimension = 5;
+  auto provider = WebGpuExecutionProviderWithTestOptions(test_options);
+  if (!provider) {
+    GTEST_SKIP() << "Artificially small dispatch limits require the native test factory.";
+  }
+  const auto& context = webgpu::WebGpuContextFactory::GetContext(provider->GetDeviceId());
+  if (!context.DeviceHasFeature(wgpu::FeatureName::Subgroups) ||
+      context.AdapterInfo().vendor == std::string_view{"apple"}) {
+    GTEST_SKIP() << "Requires the fused DP4A path.";
+  }
+
+  constexpr uint32_t N = 32;
+  constexpr uint32_t logical_workgroups = N / 4;
+  uint32_t x = logical_workgroups, y = 1, z = 1;
+  ASSERT_STATUS_OK(webgpu::detail::NormalizeDispatchGroupSize(x, y, z, context.DeviceLimits().maxComputeWorkgroupsPerDimension));
+  ASSERT_GT(x * y * z, logical_workgroups);
+
+  RunDP4ADecodeProjection(false, 128, N, false, true, std::move(provider));
 }
 
 void RunFusedDP4ATest(bool qkv, bool large_activation) {
@@ -865,10 +839,10 @@ void RunFusedDP4ATest(bool qkv, bool large_activation) {
     return;
   }
 
-  // Reuse the same shader across different K, including a partial final 2048-value tile.
+  // The tiled cases share the shader even with a partial final tile and different tensor ranks.
   for (int64_t K : {128, 256, 1024, 1152, 2048, 2176, 4096}) {
     SCOPED_TRACE(testing::Message() << "K=" << K);
-    RunDP4ADecodeProjection(qkv, K, 16, false, true, DefaultWebGpuExecutionProvider());
+    RunDP4ADecodeProjection(qkv, K, 16, false, true, DefaultWebGpuExecutionProvider(), K == 2176);
   }
 }
 

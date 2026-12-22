@@ -335,6 +335,7 @@ Status MatMulNBitsMlp::ComputeInternal(onnxruntime::webgpu::ComputeContext& cont
   const uint32_t row_count = batch_count * M;
   const TensorShape packed_a_shape({row_count, K / 4 + K / 128});
   const bool use_fused_dp4a = M <= kMinMForTileOptimization &&
+                              activation_kind_ == MlpActivationKind::Silu &&
                               gate_b->Shape().Size() != 0 && up_b->Shape().Size() != 0 &&
                               block_size != 0 && K % block_size == 0 && dp4a_supported && standalone_keeps_dp4a &&
                               !would_use_subgroup_unfused &&
@@ -363,21 +364,20 @@ Status MatMulNBitsMlp::ComputeInternal(onnxruntime::webgpu::ComputeContext& cont
     Tensor packed_a = context.CreateGPUTensor(DataTypeImpl::GetType<uint32_t>(), packed_a_shape);
     ORT_RETURN_IF_ERROR(ApplyDP4AQuantizeCombined(projection_input, row_count, K, context, &packed_a));
     const uint32_t num_tiles = CeilDiv(N, 4u);
-    DP4AFusedDecodeProgram program{true, K, gate_bias != nullptr, up_bias != nullptr,
-                                   static_cast<uint32_t>(bits_), single_scale_weights};
+    DP4AFusedDecodeProgram program{true, K, gate_bias != nullptr, up_bias != nullptr, static_cast<uint32_t>(bits_)};
     program.SetWorkgroupSize(128);
     program.SetDispatchGroupSize(row_count * num_tiles);
     const int weight_components = bits_ == 2 ? 8 : 16;
     program.AddInputs({{&packed_a, ProgramTensorMetadataDependency::None, 1},
-                       {gate_b, ProgramTensorMetadataDependency::TypeAndRank, weight_components},
-                       {gate_scales, ProgramTensorMetadataDependency::TypeAndRank, 1},
-                       {up_b, ProgramTensorMetadataDependency::TypeAndRank, weight_components},
-                       {up_scales, ProgramTensorMetadataDependency::TypeAndRank, 1}});
-    if (gate_bias) program.AddInput({gate_bias, ProgramTensorMetadataDependency::TypeAndRank, 1});
-    if (up_bias) program.AddInput({up_bias, ProgramTensorMetadataDependency::TypeAndRank, 1});
-    program.AddOutput({y, ProgramTensorMetadataDependency::TypeAndRank, 1})
+                       {gate_b, ProgramTensorMetadataDependency::Type, weight_components},
+                       {gate_scales, ProgramTensorMetadataDependency::Type, 1},
+                       {up_b, ProgramTensorMetadataDependency::Type, weight_components},
+                       {up_scales, ProgramTensorMetadataDependency::Type, 1}});
+    if (gate_bias) program.AddInput({gate_bias, ProgramTensorMetadataDependency::Type, 1});
+    if (up_bias) program.AddInput({up_bias, ProgramTensorMetadataDependency::Type, 1});
+    program.AddOutput({y, ProgramTensorMetadataDependency::Type, 1})
         .AddUniformVariables({N, N, K, batch_count, num_tiles, M, block_size, n_blocks_per_col})
-        .CacheHint(gate_bias != nullptr, up_bias != nullptr, bits_, single_scale_weights,
+        .CacheHint(gate_bias != nullptr, up_bias != nullptr, bits_,
                    DP4AFusedActivationTileWords(K), K > kDP4AFusedActivationTileK);
     return context.RunProgram(program);
   }
