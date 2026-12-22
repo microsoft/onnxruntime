@@ -10848,7 +10848,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Optional second branch output (N, H) added to update in float32.</dd>
 </dl>
 
-#### Outputs (1 - 3)
+#### Outputs (2 - 3)
 
 <dl>
 <dt><tt>streams_out</tt> (optional) : tensor(float)</dt>
