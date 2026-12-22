@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <chrono>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -510,10 +511,11 @@ void WebGpuContext::Initialize(const WebGpuContextConfig& config, bool uses_bund
                                                config.buffer_cache_config.query_resolve.mode,
                                                config.buffer_cache_config.default_entry.mode);
 
-    // create initializer buffer manager.
+    // create initializer buffer manager. Initializers are not reused, and releases that unsubmitted work
+    // may still use wait in the releasing recording's pending list, so they need no lazy release.
     initializer_buffer_mgr_ = BufferManagerFactory::Create(*this,
-                                                           BufferCacheMode::LazyRelease,
-                                                           BufferCacheMode::LazyRelease,
+                                                           BufferCacheMode::Disabled,
+                                                           BufferCacheMode::Disabled,
                                                            BufferCacheMode::Disabled,
                                                            BufferCacheMode::Disabled);
 
@@ -1266,6 +1268,14 @@ void WebGpuContext::RecordCpuProfileEventImpl(const char* name, TimePoint start,
                            std::move(args));
 }
 
+void WebGpuContext::SetProfilingStartTime(TimePoint profiling_start_time) {
+  profiling_start_time_ = profiling_start_time;
+  if (query_type_ == TimestampQueryType::None) {
+    // Emit once per profiling session/run rather than on every OnRunStart/ReplayGraph.
+    LOGS_DEFAULT(WARNING) << "TimestampQuery is not supported in this device.";
+  }
+}
+
 void WebGpuContext::StartProfiling() {
   if (query_type_ == TimestampQueryType::None) {
     return;
@@ -1416,8 +1426,6 @@ void WebGpuContext::EndProfiling(TimePoint /* tp */, profiling::Events& events) 
                   std::make_move_iterator(events_.begin()),
                   std::make_move_iterator(events_.end()));
     events_.clear();
-  } else {
-    LOGS_DEFAULT(WARNING) << "TimestampQuery is not supported in this device.";
   }
 }
 
@@ -1538,12 +1546,15 @@ Status WebGpuContext::RunAndWaitChecked(const webgpu::BufferManager& buffer_mgr,
 
 Status WebGpuContext::Flush(const webgpu::BufferManager& buffer_mgr,
                             CommandRecordingState& recording) {
-  // Graph runs and prepacking can release allocator/uniform buffers into the shared manager.
-  // Retire this recording in both managers, keeping graph cache policy local to the active one.
+  // Graph runs and prepacking can release allocator/uniform buffers into the shared manager, and any
+  // run can release initializers. Retire this recording in all of them, keeping graph cache policy
+  // local to the active one.
   const auto refresh_pending_buffers = [&]() {
     buffer_mgr.RefreshPendingBuffers(recording, recording.graph_capture_state);
-    if (&buffer_mgr != buffer_mgr_.get()) {
-      buffer_mgr_->RefreshPendingBuffers(recording, GraphCaptureState::Default);
+    for (const auto* shared_mgr : {buffer_mgr_.get(), initializer_buffer_mgr_.get()}) {
+      if (&buffer_mgr != shared_mgr) {
+        shared_mgr->RefreshPendingBuffers(recording, GraphCaptureState::Default);
+      }
     }
   };
 
@@ -1553,8 +1564,10 @@ Status WebGpuContext::Flush(const webgpu::BufferManager& buffer_mgr,
       refresh_pending_buffers();
     } else {
       buffer_mgr.DiscardPendingBuffers(recording);
-      if (&buffer_mgr != buffer_mgr_.get()) {
-        buffer_mgr_->DiscardPendingBuffers(recording);
+      for (const auto* shared_mgr : {buffer_mgr_.get(), initializer_buffer_mgr_.get()}) {
+        if (&buffer_mgr != shared_mgr) {
+          shared_mgr->DiscardPendingBuffers(recording);
+        }
       }
     }
     return status;

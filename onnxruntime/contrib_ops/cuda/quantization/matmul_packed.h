@@ -24,6 +24,18 @@ inline constexpr int kMatMulPackedPrefillNTile = 4096;
 inline constexpr int kMatMulPackedPrefillMTile = 128;
 inline constexpr int kMatMulPackedBf16TcMinN = 65536;
 
+inline constexpr int kMatMulPackedSm90SplitKMaxN = 16384;
+
+inline constexpr int GetMatMulPackedSm90SplitK(int64_t k, int64_t n) {
+  if (n <= 0 || n > kMatMulPackedSm90SplitKMaxN || k < 1024) return 1;
+  const int64_t n_tiles = (n + 63) / 64;
+  // Keep the grid within one 528-CTA Hopper wave and at least 512 K elements per split.
+  const int64_t max_by_wave = 528 / n_tiles;
+  const int64_t max_by_k = k / 512;
+  const int64_t splits = max_by_wave < max_by_k ? max_by_wave : max_by_k;
+  return static_cast<int>(splits < 16 ? splits : 16);
+}
+
 struct MatMulPackedParams {
   const uint8_t* b_data{nullptr};
   const float* global_scale{nullptr};
@@ -39,9 +51,14 @@ struct MatMulPackedParams {
   float softcap{0.0f};
   bool output_float{false};
   bool bf16_tc_supported{false};
+  bool sm90_wgmma_supported{false};
   bool fp32_prefill{false};
   bool is_bf16{false};
   int l2_cache_bytes{0};
+  int sm_arch{0};
+  bool deterministic{false};
+  bool q8_w8a8_prefill{false};
+  bool is_capturing{false};
   // Fused input FastWalshHadamard (input_hadamard_block_size == 1024) applied by the PTQ1_0 fast-path quantizers;
   // signs may be null. Other paths receive an already-transformed A and leave these unset.
   int input_hadamard_block{0};
@@ -70,7 +87,7 @@ struct MatMulPackedTrellisParams {
 Status StageMatMulPackedHostInput(cudaStream_t stream, const uint32_t* ready,
                                   const void* host_input, void* device_input, size_t bytes);
 
-Status GetMatMulPackedBf16KernelSupport(int device_id, bool& supported);
+Status GetMatMulPackedBf16KernelSupport(int device_id, bool& supported, bool* sm90_wgmma_supported = nullptr);
 
 Status GetMatMulPackedWorkspaceBytes(const MatMulPackedParams& params, int64_t m, size_t& workspace_bytes);
 
@@ -115,7 +132,9 @@ class MatMulPacked final : public CudaKernel {
   float softcap_{0.0f};
   int64_t output_dtype_{0};
   bool bf16_tc_supported_{false};
+  bool sm90_wgmma_supported_{false};
   bool allow_unrounded_gemv_{false};
+  bool q8_w8a8_prefill_{false};
   bool b_is_constant_{false};
   bool is_trellis_{false};
   int64_t input_hadamard_block_size_{0};

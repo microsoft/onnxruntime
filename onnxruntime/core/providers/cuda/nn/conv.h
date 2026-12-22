@@ -74,23 +74,28 @@ template <typename Key, typename T,
           typename ListAllocator = std::allocator<Key>>
 class lru_unordered_map {
  public:
-  lru_unordered_map(size_t max_size) : max_size_(max_size) {}
+  lru_unordered_map(size_t max_size) : max_size_(max_size) {
+    ORT_ENFORCE(max_size > 0);
+  }
 
-  void insert(const Key& key, const T& value) {
+  bool insert(const Key& key, const T& value) {
     auto it = items_.find(key);
     if (it != items_.end()) {
       it->second.value = value;
       move_to_front(it->second.lru_iterator);
-      return;
+      return false;
     }
 
-    while (size() + 1 > max_size_) {
+    bool evicted = false;
+    while (size() >= max_size_) {
       items_.erase(lru_list_.back());
       lru_list_.pop_back();
+      evicted = true;
     }
 
     lru_list_.emplace_front(key);
     items_.emplace(key, value_type{value, lru_list_.begin()});
+    return evicted;
   }
 
   T& at(const Key& key) {
@@ -108,6 +113,11 @@ class lru_unordered_map {
 
   size_t size() const {
     return items_.size();
+  }
+
+  void set_max_size(size_t max_size) {
+    ORT_ENFORCE(items_.empty() && max_size > 0);
+    max_size_ = max_size;
   }
 
   void clear() {
@@ -256,6 +266,10 @@ class Conv : public CudaKernel {
     auto pads_size = conv_attrs_.pads.size();
     ORT_ENFORCE(pads_size % 2 == 0);
     is_nhwc_domain_ = info.node().Domain() == kMSInternalNHWCDomain;
+#if !defined(__CUDACC__) && CUDNN_MAJOR >= 9
+    ORT_ENFORCE(this->GetConvPlanCacheSize() > 0, "conv_plan_cache_size must be a positive integer");
+    s_.cached_conv_plans.set_max_size(static_cast<size_t>(this->GetConvPlanCacheSize()));
+#endif
   }
 
   Status PrePack(const Tensor& tensor, int input_idx, AllocatorPtr alloc,

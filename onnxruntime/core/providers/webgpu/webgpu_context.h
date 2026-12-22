@@ -407,7 +407,7 @@ class WebGpuContext final {
   // timestamps with ORT CPU events. Pushed in by WebGpuProfiler::StartProfiling, which
   // is the only place that receives the framework's profiling start time for both
   // session-level and run-level profiling.
-  void SetProfilingStartTime(TimePoint profiling_start_time) { profiling_start_time_ = profiling_start_time; }
+  void SetProfilingStartTime(TimePoint profiling_start_time);
   void StartProfiling();
   // Collect pending GPU profiling data into the given events vector.
   void CollectProfilingData(profiling::Events& events);

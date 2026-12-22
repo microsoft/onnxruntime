@@ -43,10 +43,9 @@ inline const webgpu::WebGpuContext& GetWebGpuTestContext(const IExecutionProvide
   return webgpu::WebGpuContextFactory::GetContext(webgpu_ep.GetDeviceId());
 }
 
-inline std::optional<webgpu::SubgroupMatrixConfig> GetPrefillMatrixTestConfig(
+inline std::optional<webgpu::SubgroupMatrixConfig> GetSubgroupMatrixTestConfig(
     const webgpu::WebGpuContext& context, const webgpu::SubgroupMatrixConfig& preference) {
-  if (!context.DeviceHasFeature(wgpu::FeatureName::ChromiumExperimentalSubgroupMatrix) ||
-      !contrib::webgpu::FlashAttentionPrefillFitsDeviceLimits(preference, context.DeviceLimits())) {
+  if (!context.DeviceHasFeature(wgpu::FeatureName::ChromiumExperimentalSubgroupMatrix)) {
     return std::nullopt;
   }
   const auto& configs = context.SubgroupMatrixConfigs();
@@ -54,6 +53,25 @@ inline std::optional<webgpu::SubgroupMatrixConfig> GetPrefillMatrixTestConfig(
   return webgpu::detail::SelectSubgroupMatrixConfigFromAdapterConfigs(
       {configs.configs, configs.configCount}, adapter.subgroupMinSize, adapter.subgroupMaxSize,
       context.DeviceHasFeature(wgpu::FeatureName::SubgroupSizeControl), {preference});
+}
+
+inline std::optional<webgpu::SubgroupMatrixConfig> GetPrefillMatrixTestConfig(
+    const webgpu::WebGpuContext& context, const webgpu::SubgroupMatrixConfig& preference) {
+  if (!contrib::webgpu::FlashAttentionPrefillFitsDeviceLimits(preference, context.DeviceLimits())) {
+    return std::nullopt;
+  }
+  return GetSubgroupMatrixTestConfig(context, preference);
+}
+
+inline bool SupportsMixedPrecisionDecodeMatrix(const webgpu::WebGpuContext& context, uint32_t valid_rows,
+                                               bool indirect_dispatch = false) {
+  constexpr webgpu::SubgroupMatrixConfig config{kPrefillF16, kPrefillF32, 8, 8, 8, 32, false};
+  const auto& limits = context.DeviceLimits();
+  return context.DeviceHasFeature(wgpu::FeatureName::Subgroups) &&
+         context.Instance().HasWGSLLanguageFeature(wgpu::WGSLLanguageFeatureName::SubgroupId) &&
+         contrib::webgpu::FlashAttentionDecodeMatrixFitsDeviceLimits(valid_rows, limits) &&
+         limits.maxStorageBuffersPerShaderStage >= (indirect_dispatch ? 7u : 6u) &&
+         GetSubgroupMatrixTestConfig(context, config).has_value();
 }
 #endif
 

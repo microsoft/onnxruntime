@@ -2,6 +2,9 @@
 // Licensed under the MIT License.
 
 #include "contrib_ops/cuda/moe/moe_packed.h"
+#if defined(COMPILE_HOPPER_TMA_GEMMS)
+#include "contrib_ops/cuda/moe/moe_packed_sm90.h"
+#endif
 #include "contrib_ops/cuda/moe/moe_group_router_impl.h"
 
 #include <gsl/util>
@@ -28,6 +31,16 @@
 namespace onnxruntime {
 namespace contrib {
 namespace cuda {
+
+bool MoEPackedCptcPrefillPipeEnabled() {
+  static const bool enabled = ParseEnvironmentVariableWithDefault<int>("ORT_MOE_CPTC_PREFILL_PIPE", 1) != 0;
+  return enabled;
+}
+
+bool MoEPackedExl3PrefillPipeEnabled() {
+  static const bool enabled = ParseEnvironmentVariableWithDefault<int>("ORT_MOE_EXL3_PREFILL_PIPE", 1) != 0;
+  return enabled;
+}
 
 namespace {
 
@@ -2131,7 +2144,8 @@ __global__ __launch_bounds__((kMaxSubTiles == 1) ? 128 : 256) void MoEPackedFc1S
           }
         }
       } else if constexpr (kGateUpType == kGgmlTypeIQ3_XXS || kGateUpType == kGgmlTypeIQ4_XS ||
-                           kGateUpType == kGgmlTypeIQ2_S || kGateUpType == kGgmlTypeQ5_K) {
+                           kGateUpType == kGgmlTypeIQ2_S || kGateUpType == kGgmlTypeQ4_K ||
+                           kGateUpType == kGgmlTypeQ5_K) {
         if (can_fast_128) {
           const int num_halves = actual_chunk_k >> 7;
           const int half_base = k_base >> 7;
@@ -2201,6 +2215,53 @@ __global__ __launch_bounds__((kMaxSubTiles == 1) ? 128 : 256) void MoEPackedFc1S
                     const uint4 b_vec = s_x_u4[(st * 8 + g) * kRowStrideU4 + sb_local * 4 + t];
                     gguf_cuda::MmaBf16(acc[st], e_vec.x, o_vec.x, e_vec.y, o_vec.y, b_vec.x, b_vec.y);
                     gguf_cuda::MmaBf16(acc[st], e_vec.z, o_vec.z, e_vec.w, o_vec.w, b_vec.z, b_vec.w);
+                  }
+                }
+              }
+            } else if constexpr (kGateUpType == kGgmlTypeQ4_K) {
+              const uint8_t* g_blk = gate_row_ptr + static_cast<int64_t>(sb256) * 144;
+              const uint8_t* u_blk = up_row_ptr + static_cast<int64_t>(sb256) * 144;
+              const float dg_all = gguf_cuda::Fp16ToFloatDev(__ldg(reinterpret_cast<const uint16_t*>(g_blk)));
+              const float dg_min = gguf_cuda::Fp16ToFloatDev(__ldg(reinterpret_cast<const uint16_t*>(g_blk + 2)));
+              const float du_all = gguf_cuda::Fp16ToFloatDev(__ldg(reinterpret_cast<const uint16_t*>(u_blk)));
+              const float du_min = gguf_cuda::Fp16ToFloatDev(__ldg(reinterpret_cast<const uint16_t*>(u_blk + 2)));
+              const int off = t * 8;
+#pragma unroll
+              for (int qp = 0; qp < 2; ++qp) {
+                const int ib0 = ip * 4 + qp * 2;
+                const uint32_t gql0 = gguf_cuda::ReadU32Unaligned2BDev(g_blk + 16 + (ib0 >> 1) * 32 + off);
+                const uint32_t gql1 = gguf_cuda::ReadU32Unaligned2BDev(g_blk + 20 + (ib0 >> 1) * 32 + off);
+                const uint32_t uql0 = gguf_cuda::ReadU32Unaligned2BDev(u_blk + 16 + (ib0 >> 1) * 32 + off);
+                const uint32_t uql1 = gguf_cuda::ReadU32Unaligned2BDev(u_blk + 20 + (ib0 >> 1) * 32 + off);
+#pragma unroll
+                for (int s = 0; s < 2; ++s) {
+                  const int ib = ib0 + s;
+                  uint8_t g_sc, g_mn, u_sc, u_mn;
+                  gguf_cuda::GetScaleMinK4Dev(ib, g_blk + 4, g_sc, g_mn);
+                  gguf_cuda::GetScaleMinK4Dev(ib, u_blk + 4, u_sc, u_mn);
+                  const float gd = dg_all * static_cast<float>(g_sc);
+                  const float gm = dg_min * static_cast<float>(g_mn);
+                  const float ud = du_all * static_cast<float>(u_sc);
+                  const float um = du_min * static_cast<float>(u_mn);
+                  const int shift = s * 4;
+                  float g_vals[8], u_vals[8];
+#pragma unroll
+                  for (int j = 0; j < 4; ++j) {
+                    g_vals[j] = gd * static_cast<float>((gql0 >> (8 * j + shift)) & 0xFu) - gm;
+                    g_vals[j + 4] = gd * static_cast<float>((gql1 >> (8 * j + shift)) & 0xFu) - gm;
+                    u_vals[j] = ud * static_cast<float>((uql0 >> (8 * j + shift)) & 0xFu) - um;
+                    u_vals[j + 4] = ud * static_cast<float>((uql1 >> (8 * j + shift)) & 0xFu) - um;
+                  }
+                  const uint4 e_vec = gguf_cuda::PackFloat8ToBf16x2(g_vals);
+                  const uint4 o_vec = gguf_cuda::PackFloat8ToBf16x2(u_vals);
+                  const int sb_local = half_local * 4 + qp * 2 + s;
+#pragma unroll
+                  for (int st = 0; st < kMaxSubTiles; ++st) {
+                    if (st < num_subtiles) {
+                      const uint4 b_vec = s_x_u4[(st * 8 + g) * kRowStrideU4 + sb_local * 4 + t];
+                      gguf_cuda::MmaBf16(acc[st], e_vec.x, o_vec.x, e_vec.y, o_vec.y, b_vec.x, b_vec.y);
+                      gguf_cuda::MmaBf16(acc[st], e_vec.z, o_vec.z, e_vec.w, o_vec.w, b_vec.z, b_vec.w);
+                    }
                   }
                 }
               }
@@ -2994,6 +3055,207 @@ __global__ __launch_bounds__((kMaxSubTiles == 1) ? 128 : 256) void MoEPackedFc2B
               }
             }
           }
+        } else if constexpr (kDownType == kGgmlTypeQ4_K || kDownType == kGgmlTypeQ5_K || kDownType == kGgmlTypeQ6_K) {
+          const bool aligned2 = ((reinterpret_cast<uintptr_t>(exp_down_base) & 1u) == 0) && ((p.down_row_bytes & 1) == 0);
+          if (fast_prefill && ((actual_chunk_k & 127) == 0) && aligned2) {
+            const int num_halves = actual_chunk_k >> 7;
+            const int half_base = k_base >> 7;
+            for (int half_local = 0; half_local < num_halves; ++half_local) {
+              const int half_idx = half_base + half_local;
+              const int sb256 = half_idx >> 1;
+              const int ip = half_idx & 1;
+              if constexpr (kDownType == kGgmlTypeQ4_K) {
+                const uint8_t* lo_blk = down_row_lo + static_cast<int64_t>(sb256) * 144;
+                const uint8_t* hi_blk = down_row_hi + static_cast<int64_t>(sb256) * 144;
+                const float dlo_all = gguf_cuda::Fp16ToFloatDev(__ldg(reinterpret_cast<const uint16_t*>(lo_blk)));
+                const float dlo_min = gguf_cuda::Fp16ToFloatDev(__ldg(reinterpret_cast<const uint16_t*>(lo_blk + 2)));
+                const float dhi_all = valid_hi ? gguf_cuda::Fp16ToFloatDev(__ldg(reinterpret_cast<const uint16_t*>(hi_blk))) : 0.0f;
+                const float dhi_min = valid_hi ? gguf_cuda::Fp16ToFloatDev(__ldg(reinterpret_cast<const uint16_t*>(hi_blk + 2))) : 0.0f;
+                const int off = t * 8;
+#pragma unroll
+                for (int qp = 0; qp < 2; ++qp) {
+                  const int ib0 = ip * 4 + qp * 2;
+                  const uint32_t lql0 = gguf_cuda::ReadU32Unaligned2BDev(lo_blk + 16 + (ib0 >> 1) * 32 + off);
+                  const uint32_t lql1 = gguf_cuda::ReadU32Unaligned2BDev(lo_blk + 20 + (ib0 >> 1) * 32 + off);
+                  const uint32_t hql0 = valid_hi ? gguf_cuda::ReadU32Unaligned2BDev(hi_blk + 16 + (ib0 >> 1) * 32 + off) : 0u;
+                  const uint32_t hql1 = valid_hi ? gguf_cuda::ReadU32Unaligned2BDev(hi_blk + 20 + (ib0 >> 1) * 32 + off) : 0u;
+#pragma unroll
+                  for (int s = 0; s < 2; ++s) {
+                    const int ib = ib0 + s;
+                    uint8_t l_sc, l_mn, h_sc = 0, h_mn = 0;
+                    gguf_cuda::GetScaleMinK4Dev(ib, lo_blk + 4, l_sc, l_mn);
+                    if (valid_hi) gguf_cuda::GetScaleMinK4Dev(ib, hi_blk + 4, h_sc, h_mn);
+                    const float ld = dlo_all * static_cast<float>(l_sc);
+                    const float lm = dlo_min * static_cast<float>(l_mn);
+                    const float hd = dhi_all * static_cast<float>(h_sc);
+                    const float hm = dhi_min * static_cast<float>(h_mn);
+                    const int shift = s * 4;
+                    float e_vals[8], o_vals[8];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                      e_vals[j] = ld * static_cast<float>((lql0 >> (8 * j + shift)) & 0xFu) - lm;
+                      e_vals[j + 4] = ld * static_cast<float>((lql1 >> (8 * j + shift)) & 0xFu) - lm;
+                      o_vals[j] = valid_hi ? (hd * static_cast<float>((hql0 >> (8 * j + shift)) & 0xFu) - hm) : 0.0f;
+                      o_vals[j + 4] = valid_hi ? (hd * static_cast<float>((hql1 >> (8 * j + shift)) & 0xFu) - hm) : 0.0f;
+                    }
+                    const uint4 e_vec = gguf_cuda::PackFloat8ToBf16x2(e_vals);
+                    const uint4 o_vec = gguf_cuda::PackFloat8ToBf16x2(o_vals);
+                    const int sb_local = half_local * 4 + qp * 2 + s;
+#pragma unroll
+                    for (int st = 0; st < kMaxSubTiles; ++st) {
+                      if (st < num_subtiles) {
+                        const uint4 b_vec = s_act_u4[(st * 8 + g) * kRowStrideU4 + sb_local * 4 + t];
+                        gguf_cuda::MmaBf16(acc[st], e_vec.x, o_vec.x, e_vec.y, o_vec.y, b_vec.x, b_vec.y);
+                        gguf_cuda::MmaBf16(acc[st], e_vec.z, o_vec.z, e_vec.w, o_vec.w, b_vec.z, b_vec.w);
+                      }
+                    }
+                  }
+                }
+              } else if constexpr (kDownType == kGgmlTypeQ5_K) {
+                const uint8_t* lo_blk = down_row_lo + static_cast<int64_t>(sb256) * 176;
+                const uint8_t* hi_blk = down_row_hi + static_cast<int64_t>(sb256) * 176;
+                const float dlo_all = gguf_cuda::Fp16ToFloatDev(__ldg(reinterpret_cast<const uint16_t*>(lo_blk)));
+                const float dlo_min = gguf_cuda::Fp16ToFloatDev(__ldg(reinterpret_cast<const uint16_t*>(lo_blk + 2)));
+                const float dhi_all = valid_hi ? gguf_cuda::Fp16ToFloatDev(__ldg(reinterpret_cast<const uint16_t*>(hi_blk))) : 0.0f;
+                const float dhi_min = valid_hi ? gguf_cuda::Fp16ToFloatDev(__ldg(reinterpret_cast<const uint16_t*>(hi_blk + 2))) : 0.0f;
+                const int off = t * 8;
+                const uint32_t lqh0 = gguf_cuda::ReadU32Unaligned2BDev(lo_blk + 16 + off);
+                const uint32_t lqh1 = gguf_cuda::ReadU32Unaligned2BDev(lo_blk + 20 + off);
+                const uint32_t hqh0 = valid_hi ? gguf_cuda::ReadU32Unaligned2BDev(hi_blk + 16 + off) : 0u;
+                const uint32_t hqh1 = valid_hi ? gguf_cuda::ReadU32Unaligned2BDev(hi_blk + 20 + off) : 0u;
+#pragma unroll
+                for (int qp = 0; qp < 2; ++qp) {
+                  const int ib0 = ip * 4 + qp * 2;
+                  const uint32_t lql0 = gguf_cuda::ReadU32Unaligned2BDev(lo_blk + 48 + (ib0 >> 1) * 32 + off);
+                  const uint32_t lql1 = gguf_cuda::ReadU32Unaligned2BDev(lo_blk + 52 + (ib0 >> 1) * 32 + off);
+                  const uint32_t hql0 = valid_hi ? gguf_cuda::ReadU32Unaligned2BDev(hi_blk + 48 + (ib0 >> 1) * 32 + off) : 0u;
+                  const uint32_t hql1 = valid_hi ? gguf_cuda::ReadU32Unaligned2BDev(hi_blk + 52 + (ib0 >> 1) * 32 + off) : 0u;
+#pragma unroll
+                  for (int s = 0; s < 2; ++s) {
+                    const int ib = ib0 + s;
+                    uint8_t l_sc, l_mn, h_sc = 0, h_mn = 0;
+                    gguf_cuda::GetScaleMinK4Dev(ib, lo_blk + 4, l_sc, l_mn);
+                    if (valid_hi) gguf_cuda::GetScaleMinK4Dev(ib, hi_blk + 4, h_sc, h_mn);
+                    const float ld = dlo_all * static_cast<float>(l_sc);
+                    const float lm = dlo_min * static_cast<float>(l_mn);
+                    const float hd = dhi_all * static_cast<float>(h_sc);
+                    const float hm = dhi_min * static_cast<float>(h_mn);
+                    const int shift = s * 4;
+                    float e_vals[8], o_vals[8];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                      const uint32_t lq0 = ((lql0 >> (8 * j + shift)) & 0xFu) | (((lqh0 >> (8 * j + ib)) & 1u) << 4);
+                      const uint32_t lq1 = ((lql1 >> (8 * j + shift)) & 0xFu) | (((lqh1 >> (8 * j + ib)) & 1u) << 4);
+                      const uint32_t hq0 = ((hql0 >> (8 * j + shift)) & 0xFu) | (((hqh0 >> (8 * j + ib)) & 1u) << 4);
+                      const uint32_t hq1 = ((hql1 >> (8 * j + shift)) & 0xFu) | (((hqh1 >> (8 * j + ib)) & 1u) << 4);
+                      e_vals[j] = ld * static_cast<float>(lq0) - lm;
+                      e_vals[j + 4] = ld * static_cast<float>(lq1) - lm;
+                      o_vals[j] = valid_hi ? (hd * static_cast<float>(hq0) - hm) : 0.0f;
+                      o_vals[j + 4] = valid_hi ? (hd * static_cast<float>(hq1) - hm) : 0.0f;
+                    }
+                    const uint4 e_vec = gguf_cuda::PackFloat8ToBf16x2(e_vals);
+                    const uint4 o_vec = gguf_cuda::PackFloat8ToBf16x2(o_vals);
+                    const int sb_local = half_local * 4 + qp * 2 + s;
+#pragma unroll
+                    for (int st = 0; st < kMaxSubTiles; ++st) {
+                      if (st < num_subtiles) {
+                        const uint4 b_vec = s_act_u4[(st * 8 + g) * kRowStrideU4 + sb_local * 4 + t];
+                        gguf_cuda::MmaBf16(acc[st], e_vec.x, o_vec.x, e_vec.y, o_vec.y, b_vec.x, b_vec.y);
+                        gguf_cuda::MmaBf16(acc[st], e_vec.z, o_vec.z, e_vec.w, o_vec.w, b_vec.z, b_vec.w);
+                      }
+                    }
+                  }
+                }
+              } else {
+                const uint8_t* lo_blk = down_row_lo + static_cast<int64_t>(sb256) * 210;
+                const uint8_t* hi_blk = down_row_hi + static_cast<int64_t>(sb256) * 210;
+                const float d_lo = gguf_cuda::Fp16ToFloatDev(gguf_cuda::ReadU16Dev(lo_blk + 208));
+                const float d_hi = valid_hi ? gguf_cuda::Fp16ToFloatDev(gguf_cuda::ReadU16Dev(hi_blk + 208)) : 0.0f;
+                const int half16 = t >> 1;
+                const int off = (t & 1) * 8;
+                const int qh_off = 128 + 32 * ip + half16 * 16 + off;
+                const uint32_t lqh0 = gguf_cuda::ReadU32Unaligned2BDev(lo_blk + qh_off);
+                const uint32_t lqh1 = gguf_cuda::ReadU32Unaligned2BDev(lo_blk + qh_off + 4);
+                const uint32_t hqh0 = valid_hi ? gguf_cuda::ReadU32Unaligned2BDev(hi_blk + qh_off) : 0u;
+                const uint32_t hqh1 = valid_hi ? gguf_cuda::ReadU32Unaligned2BDev(hi_blk + qh_off + 4) : 0u;
+                const int ql_base = 64 * ip + half16 * 16 + off;
+                const uint32_t lql_a0 = gguf_cuda::ReadU32Unaligned2BDev(lo_blk + ql_base);
+                const uint32_t lql_a1 = gguf_cuda::ReadU32Unaligned2BDev(lo_blk + ql_base + 4);
+                const uint32_t lql_b0 = gguf_cuda::ReadU32Unaligned2BDev(lo_blk + ql_base + 32);
+                const uint32_t lql_b1 = gguf_cuda::ReadU32Unaligned2BDev(lo_blk + ql_base + 36);
+                const uint32_t hql_a0 = valid_hi ? gguf_cuda::ReadU32Unaligned2BDev(hi_blk + ql_base) : 0u;
+                const uint32_t hql_a1 = valid_hi ? gguf_cuda::ReadU32Unaligned2BDev(hi_blk + ql_base + 4) : 0u;
+                const uint32_t hql_b0 = valid_hi ? gguf_cuda::ReadU32Unaligned2BDev(hi_blk + ql_base + 32) : 0u;
+                const uint32_t hql_b1 = valid_hi ? gguf_cuda::ReadU32Unaligned2BDev(hi_blk + ql_base + 36) : 0u;
+#pragma unroll
+                for (int q_grp = 0; q_grp < 4; ++q_grp) {
+                  const int sc_off = 192 + 8 * ip + 2 * q_grp + half16;
+                  const float dl_lo = d_lo * static_cast<float>(static_cast<int8_t>(__ldg(lo_blk + sc_off)));
+                  const float dl_hi = valid_hi ? (d_hi * static_cast<float>(static_cast<int8_t>(__ldg(hi_blk + sc_off)))) : 0.0f;
+                  const uint32_t lql0 = (q_grp & 1) ? lql_b0 : lql_a0;
+                  const uint32_t lql1 = (q_grp & 1) ? lql_b1 : lql_a1;
+                  const uint32_t hql0 = (q_grp & 1) ? hql_b0 : hql_a0;
+                  const uint32_t hql1 = (q_grp & 1) ? hql_b1 : hql_a1;
+                  const int ql_shift = (q_grp >> 1) * 4;
+                  const int qh_shift = q_grp * 2;
+                  float e_vals[8], o_vals[8];
+#pragma unroll
+                  for (int j = 0; j < 4; ++j) {
+                    const int e0 = static_cast<int>(((lql0 >> (8 * j + ql_shift)) & 0xFu) |
+                                                    (((lqh0 >> (8 * j + qh_shift)) & 3u) << 4)) -
+                                   32;
+                    const int e1 = static_cast<int>(((lql1 >> (8 * j + ql_shift)) & 0xFu) |
+                                                    (((lqh1 >> (8 * j + qh_shift)) & 3u) << 4)) -
+                                   32;
+                    const int o0 = static_cast<int>(((hql0 >> (8 * j + ql_shift)) & 0xFu) |
+                                                    (((hqh0 >> (8 * j + qh_shift)) & 3u) << 4)) -
+                                   32;
+                    const int o1 = static_cast<int>(((hql1 >> (8 * j + ql_shift)) & 0xFu) |
+                                                    (((hqh1 >> (8 * j + qh_shift)) & 3u) << 4)) -
+                                   32;
+                    e_vals[j] = dl_lo * static_cast<float>(e0);
+                    e_vals[j + 4] = dl_lo * static_cast<float>(e1);
+                    o_vals[j] = dl_hi * static_cast<float>(o0);
+                    o_vals[j + 4] = dl_hi * static_cast<float>(o1);
+                  }
+                  const uint4 e_vec = gguf_cuda::PackFloat8ToBf16x2(e_vals);
+                  const uint4 o_vec = gguf_cuda::PackFloat8ToBf16x2(o_vals);
+                  const int sb_local = half_local * 4 + q_grp;
+#pragma unroll
+                  for (int st = 0; st < kMaxSubTiles; ++st) {
+                    if (st < num_subtiles) {
+                      const uint4 b_vec = s_act_u4[(st * 8 + g) * kRowStrideU4 + sb_local * 4 + t];
+                      gguf_cuda::MmaBf16(acc[st], e_vec.x, o_vec.x, e_vec.y, o_vec.y, b_vec.x, b_vec.y);
+                      gguf_cuda::MmaBf16(acc[st], e_vec.z, o_vec.z, e_vec.w, o_vec.w, b_vec.z, b_vec.w);
+                    }
+                  }
+                }
+              }
+            }
+          } else {
+            for (int sb_local = 0; sb_local < num_sb32; ++sb_local) {
+              const int sb32_idx = sb32_base + sb_local;
+              float d_lo[8];
+              float d_hi[8];
+              gguf_cuda::DecodeGgufSubBlock8Tpl<kDownType>(down_row_lo, p.down_type, sb32_idx, t, d_lo);
+              if (valid_hi) {
+                gguf_cuda::DecodeGgufSubBlock8Tpl<kDownType>(down_row_hi, p.down_type, sb32_idx, t, d_hi);
+              } else {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) d_hi[j] = 0.0f;
+              }
+              const uint4 e_vec = gguf_cuda::PackFloat8ToBf16x2(d_lo);
+              const uint4 o_vec = gguf_cuda::PackFloat8ToBf16x2(d_hi);
+#pragma unroll
+              for (int st = 0; st < kMaxSubTiles; ++st) {
+                if (st < num_subtiles) {
+                  const uint4 b_vec = s_act_u4[(st * 8 + g) * kRowStrideU4 + sb_local * 4 + t];
+                  gguf_cuda::MmaBf16(acc[st], e_vec.x, o_vec.x, e_vec.y, o_vec.y, b_vec.x, b_vec.y);
+                  gguf_cuda::MmaBf16(acc[st], e_vec.z, o_vec.z, e_vec.w, o_vec.w, b_vec.z, b_vec.w);
+                }
+              }
+            }
+          }
         } else {
           for (int sb_local = 0; sb_local < num_sb32; ++sb_local) {
             const int sb32_idx = sb32_base + sb_local;
@@ -3623,8 +3885,70 @@ __device__ __forceinline__ uint4 PipeQ50Sub32(const uint8_t* blk, int t) {
   return gguf_cuda::PackFloat8ToBf16x2(v);
 }
 
-// FC2 for IQ4_NL, Q2_0, and Q5_0 down weights. Requires inter_size % 64 == 0, hidden_size % 16 == 0 and aligned rows
-// (checked by LaunchMoEPackedFc2Pipe). Launched with PDL after FC1: the weights do not depend on FC1, so the producer
+__device__ __forceinline__ uint32_t PipeSmemU32FromU16(const uint8_t* p) {
+  return static_cast<uint32_t>(PipeSmemU16(p)) | (static_cast<uint32_t>(PipeSmemU16(p + 2)) << 16);
+}
+
+__device__ __forceinline__ void PipeQ6KHalf(const uint8_t* lo_blk, const uint8_t* hi_blk, int ip, int t,
+                                            const uint4 (&b_vecs)[4], float (&acc)[4]) {
+  const float d_lo = gguf_cuda::Fp16ToFloatDev(PipeSmemU16(lo_blk + 208));
+  const float d_hi = gguf_cuda::Fp16ToFloatDev(PipeSmemU16(hi_blk + 208));
+  const int half16 = t >> 1;
+  const int off = (t & 1) * 8;
+  const int qh_off = 128 + 32 * ip + half16 * 16 + off;
+  const uint32_t lo_qh0 = PipeSmemU32FromU16(lo_blk + qh_off);
+  const uint32_t lo_qh1 = PipeSmemU32FromU16(lo_blk + qh_off + 4);
+  const uint32_t hi_qh0 = PipeSmemU32FromU16(hi_blk + qh_off);
+  const uint32_t hi_qh1 = PipeSmemU32FromU16(hi_blk + qh_off + 4);
+  const int ql_base = 64 * ip + half16 * 16 + off;
+  const uint32_t lo_ql_a0 = PipeSmemU32FromU16(lo_blk + ql_base);
+  const uint32_t lo_ql_a1 = PipeSmemU32FromU16(lo_blk + ql_base + 4);
+  const uint32_t lo_ql_b0 = PipeSmemU32FromU16(lo_blk + ql_base + 32);
+  const uint32_t lo_ql_b1 = PipeSmemU32FromU16(lo_blk + ql_base + 36);
+  const uint32_t hi_ql_a0 = PipeSmemU32FromU16(hi_blk + ql_base);
+  const uint32_t hi_ql_a1 = PipeSmemU32FromU16(hi_blk + ql_base + 4);
+  const uint32_t hi_ql_b0 = PipeSmemU32FromU16(hi_blk + ql_base + 32);
+  const uint32_t hi_ql_b1 = PipeSmemU32FromU16(hi_blk + ql_base + 36);
+#pragma unroll
+  for (int q_grp = 0; q_grp < 4; ++q_grp) {
+    const int sc_off = 192 + 8 * ip + 2 * q_grp + half16;
+    const float dl_lo = d_lo * static_cast<float>(static_cast<int8_t>(lo_blk[sc_off]));
+    const float dl_hi = d_hi * static_cast<float>(static_cast<int8_t>(hi_blk[sc_off]));
+    const uint32_t lo_ql0 = (q_grp & 1) ? lo_ql_b0 : lo_ql_a0;
+    const uint32_t lo_ql1 = (q_grp & 1) ? lo_ql_b1 : lo_ql_a1;
+    const uint32_t hi_ql0 = (q_grp & 1) ? hi_ql_b0 : hi_ql_a0;
+    const uint32_t hi_ql1 = (q_grp & 1) ? hi_ql_b1 : hi_ql_a1;
+    const int ql_shift = (q_grp >> 1) * 4;
+    const int qh_shift = q_grp * 2;
+    float e_vals[8], o_vals[8];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int e0 = static_cast<int>(((lo_ql0 >> (8 * j + ql_shift)) & 0xFu) |
+                                      (((lo_qh0 >> (8 * j + qh_shift)) & 3u) << 4)) -
+                     32;
+      const int e1 = static_cast<int>(((lo_ql1 >> (8 * j + ql_shift)) & 0xFu) |
+                                      (((lo_qh1 >> (8 * j + qh_shift)) & 3u) << 4)) -
+                     32;
+      const int o0 = static_cast<int>(((hi_ql0 >> (8 * j + ql_shift)) & 0xFu) |
+                                      (((hi_qh0 >> (8 * j + qh_shift)) & 3u) << 4)) -
+                     32;
+      const int o1 = static_cast<int>(((hi_ql1 >> (8 * j + ql_shift)) & 0xFu) |
+                                      (((hi_qh1 >> (8 * j + qh_shift)) & 3u) << 4)) -
+                     32;
+      e_vals[j] = dl_lo * static_cast<float>(e0);
+      e_vals[j + 4] = dl_lo * static_cast<float>(e1);
+      o_vals[j] = dl_hi * static_cast<float>(o0);
+      o_vals[j + 4] = dl_hi * static_cast<float>(o1);
+    }
+    const uint4 e_vec = gguf_cuda::PackFloat8ToBf16x2(e_vals);
+    const uint4 o_vec = gguf_cuda::PackFloat8ToBf16x2(o_vals);
+    gguf_cuda::MmaBf16(acc, e_vec.x, o_vec.x, e_vec.y, o_vec.y, b_vecs[q_grp].x, b_vecs[q_grp].y);
+    gguf_cuda::MmaBf16(acc, e_vec.z, o_vec.z, e_vec.w, o_vec.w, b_vecs[q_grp].z, b_vecs[q_grp].w);
+  }
+}
+
+// FC2 for IQ4_NL, Q2_0, Q5_0, Q4_K, Q5_K, and Q6_K down weights. Requires aligned rows (checked by
+// LaunchMoEPackedFc2Pipe). Launched with PDL after FC1: the weights do not depend on FC1, so the producer
 // streams them right away, and the consumers wait for FC1 before reading its output.
 template <int kDownType, int kBufs = kMoEPackedPipeFc2Bufs>
 __global__ __launch_bounds__(kMoEPackedPipeThreads, 1) void MoEPackedFc2PipeKernel(
@@ -3638,7 +3962,8 @@ __global__ __launch_bounds__(kMoEPackedPipeThreads, 1) void MoEPackedFc2PipeKern
     bool evict_first = false) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   using namespace onnxruntime::contrib::gguf_quant;
-  static_assert(kDownType == kGgmlTypeIQ4_NL || kDownType == kGgmlTypeQ2_0 || kDownType == kGgmlTypeQ5_0,
+  static_assert(kDownType == kGgmlTypeIQ4_NL || kDownType == kGgmlTypeQ2_0 || kDownType == kGgmlTypeQ5_0 ||
+                    kDownType == kGgmlTypeQ4_K || kDownType == kGgmlTypeQ5_K || kDownType == kGgmlTypeQ6_K,
                 "unsupported pipelined FC2 type");
   constexpr int kDepth = (kBufs >= 4) ? kMoEPackedPipeDepth : 1;
   constexpr int KW = 4;
@@ -3748,6 +4073,23 @@ __global__ __launch_bounds__(kMoEPackedPipeThreads, 1) void MoEPackedFc2PipeKern
         const uint4 o_vec = PipeQ50Sub32(lo_row + row_bytes + sb32 * 22, t);
         gguf_cuda::MmaBf16(acc, e_vec.x, o_vec.x, e_vec.y, o_vec.y, b_vec.x, b_vec.y);
         gguf_cuda::MmaBf16(acc, e_vec.z, o_vec.z, e_vec.w, o_vec.w, b_vec.z, b_vec.w);
+      }
+    } else if constexpr (kDownType == kGgmlTypeQ4_K || kDownType == kGgmlTypeQ5_K || kDownType == kGgmlTypeQ6_K) {
+      constexpr int kBlockBytes =
+          (kDownType == kGgmlTypeQ4_K) ? 144 : ((kDownType == kGgmlTypeQ5_K) ? 176 : 210);
+      for (int half_idx = warp; half_idx < (p.inter_size >> 7); half_idx += KW) {
+        uint4 b_vecs[4];
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+          b_vecs[q] = route_valid ? __ldg(reinterpret_cast<const uint4*>(fc1_row + half_idx * 128 + q * 32 + t * 8))
+                                  : make_uint4(0u, 0u, 0u, 0u);
+        }
+        const int blk = (half_idx >> 1) * kBlockBytes;
+        if constexpr (kDownType == kGgmlTypeQ6_K) {
+          PipeQ6KHalf(lo_row + blk, lo_row + row_bytes + blk, half_idx & 1, t, b_vecs, acc);
+        } else {
+          PipeFc1Half<kDownType>(lo_row + blk, lo_row + row_bytes + blk, half_idx & 1, t, nullptr, b_vecs, acc);
+        }
       }
     } else {
       // Preserve the 32-element subblock warp K-partition of MoEPackedFc2DecodeWarpKSplitKernel for Q2_0.
@@ -4982,6 +5324,15 @@ MoEPackedPipeDevice GetMoEPackedPipeDevice() {
             MoEPackedFc2PipeKernel<gguf_quant::kGgmlTypeQ5_0, kMoEPackedPipeFc2Bufs>,
             MoEPackedFc2PipeKernel<gguf_quant::kGgmlTypeQ5_0, 6>,
             MoEPackedFc2PipeKernel<gguf_quant::kGgmlTypeQ5_0, 4>,
+            MoEPackedFc2PipeKernel<gguf_quant::kGgmlTypeQ4_K, kMoEPackedPipeFc2Bufs>,
+            MoEPackedFc2PipeKernel<gguf_quant::kGgmlTypeQ4_K, 6>,
+            MoEPackedFc2PipeKernel<gguf_quant::kGgmlTypeQ4_K, 4>,
+            MoEPackedFc2PipeKernel<gguf_quant::kGgmlTypeQ5_K, kMoEPackedPipeFc2Bufs>,
+            MoEPackedFc2PipeKernel<gguf_quant::kGgmlTypeQ5_K, 6>,
+            MoEPackedFc2PipeKernel<gguf_quant::kGgmlTypeQ5_K, 4>,
+            MoEPackedFc2PipeKernel<gguf_quant::kGgmlTypeQ6_K, kMoEPackedPipeFc2Bufs>,
+            MoEPackedFc2PipeKernel<gguf_quant::kGgmlTypeQ6_K, 6>,
+            MoEPackedFc2PipeKernel<gguf_quant::kGgmlTypeQ6_K, 4>,
             MoEPackedFc1PipeKernel<gguf_quant::kGgmlTypeIQ2_S>,
             MoEPackedFc1PipeKernel<gguf_quant::kGgmlTypeIQ3_XXS>,
             MoEPackedFc1PipeKernel<gguf_quant::kGgmlTypeIQ4_XS>,
@@ -5057,11 +5408,20 @@ bool CheckMoEPackedFc2PipeGeometry(const MoEPackedParams& params, const uint8_t*
   const bool iq4nl = params.down_type == kGgmlTypeIQ4_NL;
   const bool q20 = params.down_type == kGgmlTypeQ2_0;
   const bool q50 = params.down_type == kGgmlTypeQ5_0;
+  const bool q4k = params.down_type == kGgmlTypeQ4_K;
+  const bool q5k = params.down_type == kGgmlTypeQ5_K;
+  const bool q6k = params.down_type == kGgmlTypeQ6_K;
+  const bool k_quant = q4k || q5k || q6k;
+  if (!iq4nl && !q20 && !q50 && !k_quant) return false;
+  if (k_quant && (params.inter_size % 256 != 0)) return false;
+  if (!k_quant && (params.inter_size % 64 != 0)) return false;
   const int64_t expected_row_bytes =
       iq4nl ? static_cast<int64_t>(params.inter_size / 32) * 18
             : (q50 ? static_cast<int64_t>(params.inter_size / 32) * 22
-                   : static_cast<int64_t>(params.inter_size / 64) * 18);
-  return (iq4nl || q20 || q50) && params.inter_size % 64 == 0 && params.hidden_size % 16 == 0 &&
+                   : (q20 ? static_cast<int64_t>(params.inter_size / 64) * 18
+                          : static_cast<int64_t>(params.inter_size / 256) *
+                                (q4k ? 144 : (q5k ? 176 : 210))));
+  return params.hidden_size % 16 == 0 &&
          params.down_row_bytes == expected_row_bytes &&
          ((reinterpret_cast<uintptr_t>(down_bank) & 15u) == 0) &&
          (static_cast<int64_t>(params.hidden_size) * params.down_row_bytes) % 16 == 0 &&
@@ -5156,6 +5516,9 @@ bool LaunchMoEPackedFc2Pipe(cudaStream_t stream, const __nv_bfloat16* fc1_out, c
   };
   if (params.down_type == kGgmlTypeIQ4_NL) return launch_type.template operator()<kGgmlTypeIQ4_NL>();
   if (params.down_type == kGgmlTypeQ5_0) return launch_type.template operator()<kGgmlTypeQ5_0>();
+  if (params.down_type == kGgmlTypeQ4_K) return launch_type.template operator()<kGgmlTypeQ4_K>();
+  if (params.down_type == kGgmlTypeQ5_K) return launch_type.template operator()<kGgmlTypeQ5_K>();
+  if (params.down_type == kGgmlTypeQ6_K) return launch_type.template operator()<kGgmlTypeQ6_K>();
   return launch_type.template operator()<kGgmlTypeQ2_0>();
 }
 
@@ -5201,6 +5564,72 @@ bool CanLaunchMoEPackedAllGpuPipe(const MoEPackedParams& params, const void* inp
   return can_fc1 && can_fc2;
 }
 
+#if defined(COMPILE_HOPPER_TMA_GEMMS)
+bool IsMoEPackedSm90WgmmaType(int type) {
+  using namespace gguf_quant;
+  switch (type) {
+    case kGgmlTypeF32:
+    case kGgmlTypeF16:
+    case kGgmlTypeBF16:
+    case kGgmlTypeQ2_0:
+    case kGgmlTypeQ4_0:
+    case kGgmlTypeQ5_0:
+    case kGgmlTypeQ8_0:
+    case kGgmlTypeQ4_K:
+    case kGgmlTypeQ5_K:
+    case kGgmlTypeQ6_K:
+    case kGgmlTypeIQ2_XXS:
+    case kGgmlTypeIQ2_XS:
+    case kGgmlTypeIQ2_S:
+    case kGgmlTypeIQ3_XXS:
+    case kGgmlTypeIQ4_NL:
+    case kGgmlTypeIQ4_XS:
+      return true;
+    default:
+      return false;
+  }
+}
+#endif
+
+int MoEPackedPrefillTile64MinRoutes() {
+  static const int value = ParseEnvironmentVariableWithDefault<int>("ORT_MOE_PACKED_PREFILL_TILE64_MIN_ROUTES", 2048);
+  return value;
+}
+
+bool UseTrellisPrefillTiles(const MoEPackedParams& params, int total_routes) {
+  return gguf_quant::IsTrellisMoEAnyType(params.gate_type) && total_routes >= std::max(256, params.num_experts * 6);
+}
+
+size_t GetTrellisPrefillPipeWorkspaceBytes(const MoEPackedParams& params, int total_routes) {
+  const int min_routes = MoEPackedPrefillTile64MinRoutes();
+  const int64_t down_stride = static_cast<int64_t>(params.hidden_size) * params.down_row_bytes;
+  if (!UseTrellisPrefillTiles(params, total_routes) || min_routes <= 0 || total_routes < min_routes ||
+      params.borrowed_weights != nullptr || (down_stride & 15) != 0 ||
+      gguf_quant::IsCptcVarType(params.gate_type)) {
+    return 0;
+  }
+  size_t act_elem_bytes;
+  if (MoEPackedCptcSupported(params) && MoEPackedCptcPrefillPipeEnabled()) {
+    act_elem_bytes = sizeof(int8_t);
+  } else if (MoEPackedExl3Supported(params) && MoEPackedExl3PrefillPipeEnabled()) {
+    act_elem_bytes = sizeof(half);
+  } else {
+    return 0;
+  }
+
+  const int tiles = std::min((total_routes + 63) / 64 + params.num_experts, total_routes);
+  const size_t tile_rows = static_cast<size_t>(tiles) * 64;
+  const size_t full_bytes = AlignUpWorkspace(tile_rows * params.inter_size, act_elem_bytes) +
+                            AlignUpWorkspace(tile_rows * (params.inter_size / 128), sizeof(float));
+  // FC2 runs the pipelined tiles in batches that fit this staging buffer, so cap it to keep large prefills from
+  // reserving memory for every tile. 512 bytes cover the 256-byte alignment of both regions.
+  static const size_t staging_budget_bytes = static_cast<size_t>(std::max<int64_t>(
+      0, ParseEnvironmentVariableWithDefault<int64_t>("ORT_MOE_TRELLIS_PREFILL_STAGING_BYTES", int64_t{64} << 20)));
+  const size_t per_tile_bytes = size_t{64} * params.inter_size * act_elem_bytes +
+                                static_cast<size_t>(params.inter_size / 128) * 64 * sizeof(float);
+  return std::min(full_bytes, std::max(staging_budget_bytes, per_tile_bytes + 512));
+}
+
 template <typename CudaT>
 Status DispatchMoEPackedCuda(
     cudaStream_t stream,
@@ -5224,7 +5653,7 @@ Status DispatchMoEPackedCuda(
   if (params.num_rows == 0) return Status::OK();
   const int total_routes = params.num_rows * params.k;
   constexpr bool kIsBf16 = std::is_same<CudaT, __nv_bfloat16>::value;
-  const bool is_exl3 = gguf_quant::IsTrellisType(params.gate_type);
+  const bool is_exl3 = gguf_quant::IsTrellisMoEAnyType(params.gate_type);
   const bool use_tensor_cores = kIsBf16 && params.bf16_tc_supported && !is_exl3;
   static const bool use_allgpu_fused_topk =
       ParseEnvironmentVariableWithDefault<int>("ORT_MOE_PACKED_ALLGPU_FUSED_TOPK", 1) != 0;
@@ -5240,11 +5669,20 @@ Status DispatchMoEPackedCuda(
   const int decode_max_routes = allgpu_pipe_eligible ? std::max(128, allgpu_pipe_max_routes) : 128;
   const bool use_prefill_tiles = use_tensor_cores && (total_routes > decode_max_routes);
   // 32/64-route chunked-K EXL3 prefill kernel pays off once average routes per expert approaches a full 8-route tile.
-  const bool use_exl3_prefill_tiles = is_exl3 && (total_routes >= std::max(256, params.num_experts * 6));
-  static const int prefill_tile64_min_routes =
-      ParseEnvironmentVariableWithDefault<int>("ORT_MOE_PACKED_PREFILL_TILE64_MIN_ROUTES", 2048);
+  const bool use_exl3_prefill_tiles = UseTrellisPrefillTiles(params, total_routes);
+  const int prefill_tile64_min_routes = MoEPackedPrefillTile64MinRoutes();
+  static const int trellis_prefill_128_min_routes =
+      ParseEnvironmentVariableWithDefault<int>("ORT_MOE_TRELLIS_PREFILL_128_MIN_ROUTES", 8192);
   const bool use_exl3_prefill_64 =
       use_exl3_prefill_tiles && (prefill_tile64_min_routes > 0) && (total_routes >= prefill_tile64_min_routes);
+  const size_t trellis_fc2_prep_bytes =
+      use_exl3_prefill_64 && (reinterpret_cast<uintptr_t>(down_weights) & 15u) == 0
+          ? GetTrellisPrefillPipeWorkspaceBytes(params, total_routes)
+          : 0;
+  // Variable-rate CPTC has no paired 128-route accumulator, so it stays on 64-route tiles.
+  const bool use_exl3_prefill_128 =
+      use_exl3_prefill_64 && trellis_fc2_prep_bytes == 0 && !gguf_quant::IsCptcVarType(params.gate_type) &&
+      (trellis_prefill_128_min_routes > 0) && (total_routes >= trellis_prefill_128_min_routes);
   const bool use_relu_iq2_prefill_64 =
       use_prefill_tiles && params.relu_squared &&
       params.gate_type == gguf_quant::kGgmlTypeIQ2_XXS &&
@@ -5270,6 +5708,30 @@ Status DispatchMoEPackedCuda(
 #else
   const bool use_nvfp4_prefill_128 = false;
 #endif
+#if defined(COMPILE_HOPPER_TMA_GEMMS)
+  bool use_sm90_wgmma_prefill = false;
+  // WGMMA 128-route tiles need sufficient per-expert route density (>=48 routes/expert on average)
+  // to amortize their 82 KB shared-memory footprint over the lighter SM80 32/64-route tiles.
+  if (use_prefill_tiles && total_routes > 640 && total_routes >= params.num_experts * 48 &&
+      params.sm90_wgmma_supported &&
+      !params.relu_squared && !params.situ_activation &&
+      params.gate_up_scales == nullptr && params.down_scales == nullptr &&
+      params.expert_to_slot == nullptr && params.physical_slots <= 0 &&
+      params.borrowed_weights == nullptr &&
+      (params.gate_exp_stride_bytes == 0 ||
+       params.gate_exp_stride_bytes == params.inter_size * params.gate_row_bytes) &&
+      (params.up_exp_stride_bytes == 0 ||
+       params.up_exp_stride_bytes == params.inter_size * params.up_row_bytes) &&
+      params.hidden_size % 128 == 0 && params.inter_size % 128 == 0 &&
+      IsMoEPackedSm90WgmmaType(params.gate_type) && IsMoEPackedSm90WgmmaType(params.up_type) &&
+      IsMoEPackedSm90WgmmaType(params.down_type)) {
+    cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+    ORT_RETURN_IF_ERROR(CUDA_CALL(cudaStreamIsCapturing(stream, &capture_status)));
+    use_sm90_wgmma_prefill = capture_status == cudaStreamCaptureStatusNone;
+  }
+#else
+  constexpr bool use_sm90_wgmma_prefill = false;
+#endif
   const int max_tiles = use_relu_iq2_prefill_64
                             ? ((total_routes + 63) / 64 + params.num_experts)
                             : (use_prefill_tiles
@@ -5280,7 +5742,7 @@ Status DispatchMoEPackedCuda(
   (void)actual_max_tiles;
   // Compact tile descriptors each contain at least one route. Keep workspace offsets unchanged.
   const int launch_tiles = std::min(
-      use_nvfp4_prefill_128
+      (use_nvfp4_prefill_128 || use_sm90_wgmma_prefill || use_exl3_prefill_128)
           ? ((total_routes + 127) / 128 + params.num_experts)
           : ((use_general_prefill_64 || use_exl3_prefill_64)
                  ? ((total_routes + 63) / 64 + params.num_experts)
@@ -5441,13 +5903,13 @@ Status DispatchMoEPackedCuda(
     }
     ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
 
-    // 2. Build expert-grouped tiles (8 routes/tile in decode, 64 for large prefill / IQ2 ReLU2, 32 otherwise)
+    // 2. Build expert-grouped tiles (128 routes for native large prefill, 64 or 32 otherwise, 8 for decode).
     if (params.expert_to_slot != nullptr) {
       ORT_RETURN_IF_ERROR(CUDA_CALL(onnxruntime::contrib::cuda::LaunchQMoERemapExpertIndicesInPlace(
           topk_indices, params.expert_to_slot, static_cast<int>(total_routes), stream)));
     }
     const int tile_expert_bound = params.physical_slots > 0 ? params.physical_slots : params.num_experts;
-    if (use_nvfp4_prefill_128) {
+    if (use_nvfp4_prefill_128 || use_sm90_wgmma_prefill || use_exl3_prefill_128) {
       BuildMoEPackedTilesKernel<128><<<1, 512, 0, stream>>>(
           topk_indices, total_routes, tile_expert_bound, sorted_routes, tiles, d_num_tiles);
     } else if (use_relu_iq2_prefill_64 || use_general_prefill_64 || use_exl3_prefill_64) {
@@ -5466,11 +5928,19 @@ Status DispatchMoEPackedCuda(
   if (is_exl3) {
     ORT_RETURN_IF_ERROR(LaunchMoEPackedExl3Tiles<CudaT>(
         stream, input, gate_weights, up_weights, down_weights, sorted_routes, tiles, d_num_tiles, launch_tiles,
-        params, fc1_out, fc2_out, nullptr, nullptr, nullptr, use_exl3_prefill_tiles, use_exl3_prefill_64));
+        params, fc1_out, fc2_out, nullptr, nullptr, nullptr, use_exl3_prefill_tiles, use_exl3_prefill_64,
+        use_exl3_prefill_128, trellis_fc2_prep_bytes != 0 ? q_act_ws : nullptr,
+        trellis_fc2_prep_bytes));
   } else if (use_tensor_cores) {
     if constexpr (kIsBf16) {
-      if (params.relu_squared && params.gate_type == gguf_quant::kGgmlTypeIQ2_XXS &&
-          params.down_type == gguf_quant::kGgmlTypeIQ2_XXS) {
+      if (use_sm90_wgmma_prefill) {
+#if defined(COMPILE_HOPPER_TMA_GEMMS)
+        ORT_RETURN_IF_ERROR(CUDA_CALL(LaunchMoEPackedSm90WgmmaPrefillCuda(
+            stream, launch_tiles, input, gate_weights, up_weights, down_weights,
+            sorted_routes, tiles, d_num_tiles, params, fc1_out, fc2_out)));
+#endif
+      } else if (params.relu_squared && params.gate_type == gguf_quant::kGgmlTypeIQ2_XXS &&
+                 params.down_type == gguf_quant::kGgmlTypeIQ2_XXS) {
         const bool aligned_input = (reinterpret_cast<uintptr_t>(input) & 15u) == 0 && params.hidden_size % 8 == 0;
         const bool aligned_gate = (reinterpret_cast<uintptr_t>(gate_weights) & 1u) == 0;
         const bool aligned_fc1_out = (reinterpret_cast<uintptr_t>(fc1_out) & 15u) == 0 && params.inter_size % 8 == 0;
@@ -6781,7 +7251,7 @@ Status LaunchMoEPackedSimtTiles(
     const MoEPackedParams& params,
     CudaT* fc1_out,
     CudaT* fc2_out) {
-  if (gguf_quant::IsTrellisType(params.gate_type)) {
+  if (gguf_quant::IsTrellisMoEAnyType(params.gate_type)) {
     return LaunchMoEPackedExl3Tiles<CudaT>(stream, input, gate_bank, up_bank, down_bank, sorted_routes, tiles,
                                            d_num_tiles, launch_tiles, params, fc1_out, fc2_out);
   }
@@ -6932,7 +7402,7 @@ Status DispatchMoEPackedOffloadDecodeCuda(
   const int total_routes = eff_rows * params.k;
   const int max_tiles = total_routes;
   constexpr bool kIsBf16 = std::is_same<CudaT, __nv_bfloat16>::value;
-  const bool is_exl3 = gguf_quant::IsTrellisType(params.gate_type);
+  const bool is_exl3 = gguf_quant::IsTrellisMoEAnyType(params.gate_type);
   const int eff_uva_share = ((is_exl3 || (kIsBf16 && params.bf16_tc_supported)) &&
                              d_uva_gate_ptrs != nullptr && d_uva_up_ptrs != nullptr && d_uva_down_ptrs != nullptr)
                                 ? uva_share_256
@@ -7208,7 +7678,7 @@ Status DispatchMoEPackedPeerDecodeStepCuda(
   if (peer_resident_slots > 0 && peer_gate_bank != nullptr && peer_up_bank != nullptr && peer_down_bank != nullptr) {
     bool launched_tc = false;
     if constexpr (std::is_same<CudaT, __nv_bfloat16>::value) {
-      if (params.bf16_tc_supported && !gguf_quant::IsTrellisType(params.gate_type)) {
+      if (params.bf16_tc_supported && !gguf_quant::IsTrellisMoEAnyType(params.gate_type)) {
         const dim3 fc1_grid(static_cast<unsigned int>((params.inter_size + 7) / 8),
                             static_cast<unsigned int>(max_tiles));
         if (!LaunchMoEPackedFc1Pipe(peer_stream, d_peer_input, peer_gate_bank, peer_up_bank, d_sorted_routes,
@@ -7296,7 +7766,8 @@ bool DirectlyFollowsMoEPackedWait(cudaStream_t stream, const void* input, size_t
   return SoleCaptureDependency(stream, capture_id) == record.node && capture_id == record.capture_id;
 }
 
-Status GetMoEPackedWorkspaceBytes(const MoEPackedParams& params, size_t elem_bytes, size_t& workspace_bytes) {
+Status GetMoEPackedWorkspaceBytes(const MoEPackedParams& params, size_t elem_bytes,
+                                  MoEPackedWorkspaceMode mode, size_t& workspace_bytes) {
   ORT_RETURN_IF_NOT(params.num_rows >= 0 && params.num_rows <= kMoEPackedMaxOffloadChunkRows &&
                         params.k > 0 && params.k <= 32 &&
                         params.num_experts > 0 && params.num_experts <= kMoEPackedMaxExperts &&
@@ -7351,11 +7822,15 @@ Status GetMoEPackedWorkspaceBytes(const MoEPackedParams& params, size_t elem_byt
                       "MoEPacked SM120 NVFP4 workspace byte size exceeds the supported address range");
   }
 #endif
+  if (mode == MoEPackedWorkspaceMode::FullDispatch) {
+    ORT_RETURN_IF_NOT(add_buffer(GetTrellisPrefillPipeWorkspaceBytes(params, static_cast<int>(total_routes)), 1),
+                      "MoEPacked trellis prefill workspace byte size exceeds the supported address range");
+  }
   workspace_bytes = bytes;
   return Status::OK();
 }
 
-Status GetMoEPackedBf16KernelSupport(int device_id, bool& supported) {
+Status GetMoEPackedBf16KernelSupport(int device_id, bool& supported, bool* sm90_wgmma_supported) {
   int previous_device = -1;
   CUDA_RETURN_IF_ERROR(cudaGetDevice(&previous_device));
   auto restore_device = gsl::finally([previous_device, device_id]() {
@@ -7371,6 +7846,27 @@ Status GetMoEPackedBf16KernelSupport(int device_id, bool& supported) {
   CUDA_RETURN_IF_ERROR(cudaFuncGetAttributes(&attributes, MoEPackedFc1DecodeWarpKSplitKernel<8, 1, -1>));
   // binaryVersion can be >= 80 after JIT of compute_75 PTX, whose MMA body is still unsupported.
   supported = attributes.ptxVersion >= 80;
+  if (sm90_wgmma_supported != nullptr) {
+    *sm90_wgmma_supported = false;
+#if defined(COMPILE_HOPPER_TMA_GEMMS)
+    if (supported) {
+      int major = 0;
+      int minor = 0;
+      CUDA_RETURN_IF_ERROR(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device_id));
+      CUDA_RETURN_IF_ERROR(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device_id));
+      if (major == 9 && minor == 0) {
+        const cudaError_t sm90_err = InitMoEPackedSm90WgmmaKernels();
+        if (sm90_err == cudaSuccess) {
+          *sm90_wgmma_supported = true;
+        } else if (sm90_err == cudaErrorNoKernelImageForDevice || sm90_err == cudaErrorInvalidDeviceFunction) {
+          cudaGetLastError();
+        } else {
+          CUDA_RETURN_IF_ERROR(sm90_err);
+        }
+      }
+    }
+#endif
+  }
   return Status::OK();
 }
 
@@ -7674,18 +8170,21 @@ Status LaunchMoEPackedGroupTilesCuda(
     void* d_fc1_out,
     void* d_fc2_out) {
   if (max_tiles <= 0) return Status::OK();
-  if (gguf_quant::IsTrellisType(params.gate_type)) {
-    // The EXL3/CPTC kernels take tiles of any route count; prefill tiles dispatch the 32/64-route chunked-K path.
+  if (gguf_quant::IsTrellisMoEAnyType(params.gate_type)) {
+    // The EXL3/CPTC kernels take tiles of any route count; prefill tiles dispatch the 64-route chunked-K path.
+    // Group launches accumulate into a shared fc2_out across resident and cold-expert passes, so it is not scratch.
     if (is_bf16) {
       return LaunchMoEPackedExl3Tiles<__nv_bfloat16>(
           stream, static_cast<const __nv_bfloat16*>(input), gate_bank, up_bank, down_bank, d_sorted_routes, d_tiles,
           d_num_tiles, max_tiles, params, static_cast<__nv_bfloat16*>(d_fc1_out),
-          static_cast<__nv_bfloat16*>(d_fc2_out), nullptr, nullptr, nullptr, use_prefill_tiles);
+          static_cast<__nv_bfloat16*>(d_fc2_out), nullptr, nullptr, nullptr, use_prefill_tiles, use_prefill_tiles,
+          false, nullptr, 0, /*fc2_out_scratch=*/false);
     }
     return LaunchMoEPackedExl3Tiles<half>(
         stream, static_cast<const half*>(input), gate_bank, up_bank, down_bank, d_sorted_routes, d_tiles,
         d_num_tiles, max_tiles, params, static_cast<half*>(d_fc1_out), static_cast<half*>(d_fc2_out),
-        nullptr, nullptr, nullptr, use_prefill_tiles);
+        nullptr, nullptr, nullptr, use_prefill_tiles, use_prefill_tiles,
+        false, nullptr, 0, /*fc2_out_scratch=*/false);
   }
   // 32-route prefill tiles exist only for the BF16 tensor-core kernels; SIMT kernels stage 8 routes per tile.
   ORT_RETURN_IF(use_prefill_tiles && !(is_bf16 && params.bf16_tc_supported),

@@ -19,6 +19,12 @@ namespace contrib {
 namespace webgpu {
 
 inline constexpr uint32_t kMinMForTileOptimization = 4u;
+inline constexpr uint32_t kSmallMMaxM = 8u;
+inline constexpr uint32_t kMinMForLongPrefill = 256u;
+
+inline constexpr bool IsShortPrefillM(uint32_t m) {
+  return m > kMinMForTileOptimization && m < kMinMForLongPrefill;
+}
 
 /**
  * Generates WebGPU shader code for reading zero points in quantized matrix multiplication
