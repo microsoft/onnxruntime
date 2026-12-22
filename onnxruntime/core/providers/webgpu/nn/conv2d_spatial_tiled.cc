@@ -57,7 +57,7 @@ bool ProductFitsUint32(std::initializer_list<int64_t> factors) {
 
 bool GetConv2dSpatialTiledConfig(uint32_t output_channels, uint32_t stride,
                                  Conv2dSpatialTiledConfig& config) {
-  if (output_channels == 0 || (stride != 1 && stride != 2)) {
+  if (output_channels == 0 || stride != 1 || (output_channels > 16 && output_channels % 32 != 0)) {
     return false;
   }
   const uint32_t output_components = OutputComponentsFor(output_channels);
@@ -92,25 +92,21 @@ bool CanApplyConv2dSpatialTiled(bool is_channels_last, int64_t group, MLDataType
                                 int64_t kernel_height, int64_t kernel_width,
                                 const std::vector<uint32_t>& strides,
                                 const std::vector<uint32_t>& dilations,
-                                int64_t input_channels, int64_t output_channels,
-                                int64_t output_height, int64_t output_width) {
+                                int64_t input_channels, int64_t output_channels) {
   const bool supported_type = data_type == DataTypeImpl::GetType<float>() ||
                               data_type == DataTypeImpl::GetType<MLFloat16>();
   constexpr int64_t kMaxU32 = std::numeric_limits<uint32_t>::max();
   if (!is_channels_last || group != 1 || !supported_type ||
       kernel_height != 3 || kernel_width != 3 ||
-      strides.size() != 2 || strides[0] != strides[1] ||
-      (strides[0] != 1 && strides[0] != 2) ||
+      strides.size() != 2 || strides[0] != strides[1] || strides[0] != 1 ||
       dilations.size() != 2 || dilations[0] != 1 || dilations[1] != 1 ||
       input_channels < 4 || input_channels > kMaxU32 || input_channels % 4 != 0 ||
       output_channels < 1 || output_channels > kMaxU32) {
     return false;
   }
-  // Tuning threshold from regression runs: stride-2 spatial tiles only pay off once both output
-  // dimensions reach 32; smaller outputs previously favored Conv2dMM.
-  if (strides[0] == 2 && (output_height < 32 || output_width < 32)) {
-    return false;
-  }
+  // Stride-2 spatial tiles regress against Conv2dMM across NVIDIA/Intel; keep stride-2 on Conv2dMM.
+  // The scalar output path is only a win for tiny output-channel counts; larger
+  // non-multiple-of-32 counts stay on Conv2dMM's vec4 path.
   Conv2dSpatialTiledConfig config;
   return GetConv2dSpatialTiledConfig(static_cast<uint32_t>(output_channels), strides[0], config);
 }
@@ -184,7 +180,7 @@ Status Conv2dSpatialTiledProgram::GenerateShaderCode(ShaderHelper& shader) const
   const uint32_t accumulators_per_thread = pixel_block_width * kPixelBlockHeight;
   const bool valid_components =
       (vector_output && (output_vectors_tile == 8 || output_vectors_tile == 16)) ||
-      (output_components_ == 1 && output_vectors_tile >= 1 && output_vectors_tile <= 32);
+      (output_components_ == 1 && output_vectors_tile >= 1 && output_vectors_tile <= 16);
   if ((stride_ != 1 && stride_ != 2) ||
       WorkgroupSizeX() != (tile_width * tile_height) / accumulators_per_thread || !valid_components) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,

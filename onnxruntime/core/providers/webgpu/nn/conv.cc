@@ -345,7 +345,7 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
   const bool is_float16 = input->DataType() == DataTypeImpl::GetType<MLFloat16>();
   if (CanApplyConv2dSpatialTiled(is_channels_last, conv_attrs_.group, input->DataType(),
                                  kernel_height, kernel_width, strides, dilations,
-                                 input_channels, output_channels, output_height, output_width) &&
+                                 input_channels, output_channels) &&
       (!is_float16 || context.HasFeature(wgpu::FeatureName::ShaderF16))) {
     const auto input_channels_u32 = static_cast<uint32_t>(input_channels);
     const auto output_channels_u32 = static_cast<uint32_t>(output_channels);
@@ -356,12 +356,17 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
       Conv2dSpatialTiledConfig spatial_config;
       ORT_RETURN_IF_NOT(GetConv2dSpatialTiledConfig(output_channels_u32, stride, spatial_config),
                         "Spatial tiled eligibility and configuration disagree.");
-      const auto& device_limits = limits;
-      if (Conv2dSpatialTiledFitsDeviceLimits(spatial_config,
-                                             device_limits.maxComputeWorkgroupSizeX,
-                                             device_limits.maxComputeWorkgroupSizeY,
-                                             device_limits.maxComputeInvocationsPerWorkgroup,
-                                             device_limits.maxComputeWorkgroupStorageSize)) {
+      const uint64_t storage_buffers =
+          GetStorageBufferSegmentCount(input->SizeInBytes(), limits.maxStorageBufferBindingSize) +
+          GetStorageBufferSegmentCount(conv_kernel->SizeInBytes(), limits.maxStorageBufferBindingSize) +
+          (has_bias ? GetStorageBufferSegmentCount(bias->SizeInBytes(), limits.maxStorageBufferBindingSize) : 0) +
+          GetStorageBufferSegmentCount(output->SizeInBytes(), limits.maxStorageBufferBindingSize);
+      if (storage_buffers <= limits.maxStorageBuffersPerShaderStage &&
+          Conv2dSpatialTiledFitsDeviceLimits(spatial_config,
+                                             limits.maxComputeWorkgroupSizeX,
+                                             limits.maxComputeWorkgroupSizeY,
+                                             limits.maxComputeInvocationsPerWorkgroup,
+                                             limits.maxComputeWorkgroupStorageSize)) {
         const auto out_h = static_cast<uint32_t>(output_height);
         const auto out_w = static_cast<uint32_t>(output_width);
         const uint32_t dispatch_x = (out_w + spatial_config.tile_width - 1) / spatial_config.tile_width;
@@ -377,18 +382,16 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
         auto reduced_output_shape =
             ReduceShapeByComponents(modified_input_output_shapes[has_bias ? 3 : 2], output_components);
         Conv2dSpatialTiledProgram program(activation_, has_bias, stride, output_components);
-        program.CacheHint(activation_.CacheKey(), std::to_string(static_cast<int>(has_bias)),
-                          std::to_string(stride), std::to_string(output_components),
-                          std::to_string(spatial_config.output_channels_tile))
-            .AddInput({input, ProgramTensorMetadataDependency::TypeAndRank, reduced_input_shape, 4})
-            .AddInput({conv_kernel, ProgramTensorMetadataDependency::TypeAndRank, reduced_weight_shape,
+        program.CacheHint(activation_.CacheKey(), std::to_string(stride))
+            .AddInput({input, ProgramTensorMetadataDependency::Type, reduced_input_shape, 4})
+            .AddInput({conv_kernel, ProgramTensorMetadataDependency::Type, reduced_weight_shape,
                        static_cast<int>(output_components)});
         if (has_bias) {
           auto reduced_bias_shape = ReduceShapeByComponents(modified_input_output_shapes[2], output_components);
-          program.AddInput({bias, ProgramTensorMetadataDependency::TypeAndRank, reduced_bias_shape,
+          program.AddInput({bias, ProgramTensorMetadataDependency::Type, reduced_bias_shape,
                             static_cast<int>(output_components)});
         }
-        program.AddOutput({output, ProgramTensorMetadataDependency::TypeAndRank, reduced_output_shape,
+        program.AddOutput({output, ProgramTensorMetadataDependency::Type, reduced_output_shape,
                            static_cast<int>(output_components)})
             .AddUniformVariables({{static_cast<uint32_t>(input_height)},
                                   {static_cast<uint32_t>(input_width)},

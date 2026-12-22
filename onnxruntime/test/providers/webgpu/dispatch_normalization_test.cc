@@ -144,10 +144,7 @@ TEST(WebGpuDispatchNormalizationTest, Conv2dSpatialTiledConfigAndDeviceLimits) {
   EXPECT_EQ(config.thread_count, 256u);
   ASSERT_TRUE(GetConv2dSpatialTiledConfig(96, 1, config));
   EXPECT_EQ(config.output_channels_tile, 32u);
-  ASSERT_TRUE(GetConv2dSpatialTiledConfig(32, 2, config));
-  EXPECT_EQ(config.stride, 2u);
-  EXPECT_EQ(config.patch_width, 33u);
-  EXPECT_EQ(config.patch_height, 17u);
+  EXPECT_FALSE(GetConv2dSpatialTiledConfig(32, 2, config));
   ASSERT_TRUE(GetConv2dSpatialTiledConfig(16, 1, config));
   EXPECT_EQ(config.output_channels_tile, 16u);
   EXPECT_EQ(config.output_vectors_tile, 16u);
@@ -159,10 +156,11 @@ TEST(WebGpuDispatchNormalizationTest, Conv2dSpatialTiledConfigAndDeviceLimits) {
   EXPECT_EQ(config.output_components, 1u);
   EXPECT_EQ(config.pixel_threads, 32u);
   EXPECT_EQ(config.thread_count, 64u);
-  ASSERT_TRUE(GetConv2dSpatialTiledConfig(33, 1, config));
-  EXPECT_EQ(config.output_channels_tile, 16u);
-  EXPECT_EQ(config.output_vectors_tile, 16u);
-  EXPECT_EQ(config.output_components, 1u);
+  EXPECT_FALSE(GetConv2dSpatialTiledConfig(17, 1, config));
+  EXPECT_FALSE(GetConv2dSpatialTiledConfig(24, 1, config));
+  EXPECT_FALSE(GetConv2dSpatialTiledConfig(33, 1, config));
+  EXPECT_FALSE(GetConv2dSpatialTiledConfig(48, 1, config));
+  EXPECT_TRUE(GetConv2dSpatialTiledConfig(64, 1, config));
   EXPECT_FALSE(GetConv2dSpatialTiledConfig(0, 1, config));
   EXPECT_FALSE(GetConv2dSpatialTiledConfig(64, 3, config));
 
@@ -187,47 +185,49 @@ TEST(WebGpuDispatchNormalizationTest, Conv2dSpatialTiledEligibilityCoversFallbac
   const auto fp16 = DataTypeImpl::GetType<MLFloat16>();
   constexpr int64_t max = std::numeric_limits<int64_t>::max();
   EXPECT_TRUE(CanApplyConv2dSpatialTiled(true, 1, fp32, 3, 3,
-                                         stride1, dil1, 4, 32, 7, 9));
+                                         stride1, dil1, 4, 32));
   EXPECT_TRUE(CanApplyConv2dSpatialTiled(true, 1, fp16, 3, 3,
-                                         stride1, dil1, 8, 64, 7, 9));
+                                         stride1, dil1, 8, 64));
   EXPECT_FALSE(CanApplyConv2dSpatialTiled(false, 1, fp32, 3, 3,
-                                          stride1, dil1, 4, 32, 7, 9));
+                                          stride1, dil1, 4, 32));
   EXPECT_FALSE(CanApplyConv2dSpatialTiled(true, 2, fp32, 3, 3,
-                                          stride1, dil1, 4, 32, 7, 9));
+                                          stride1, dil1, 4, 32));
   EXPECT_FALSE(CanApplyConv2dSpatialTiled(true, 1, DataTypeImpl::GetType<int32_t>(), 3, 3,
-                                          stride1, dil1, 4, 32, 7, 9));
+                                          stride1, dil1, 4, 32));
   EXPECT_FALSE(CanApplyConv2dSpatialTiled(true, 1, fp32, 2, 3,
-                                          stride1, dil1, 4, 32, 7, 9));
+                                          stride1, dil1, 4, 32));
   EXPECT_FALSE(CanApplyConv2dSpatialTiled(true, 1, fp32, 3, 3,
-                                          {1, 2}, dil1, 4, 32, 7, 9));
+                                          {1, 2}, dil1, 4, 32));
   EXPECT_FALSE(CanApplyConv2dSpatialTiled(true, 1, fp32, 3, 3,
-                                          {3, 3}, dil1, 4, 32, 7, 9));
+                                          {3, 3}, dil1, 4, 32));
   EXPECT_FALSE(CanApplyConv2dSpatialTiled(true, 1, fp32, 3, 3,
-                                          stride1, dil2, 4, 32, 7, 9));
+                                          stride1, dil2, 4, 32));
   EXPECT_FALSE(CanApplyConv2dSpatialTiled(true, 1, fp32, 3, 3,
-                                          stride1, dil1, 6, 32, 7, 9));
+                                          stride1, dil1, 6, 32));
   EXPECT_TRUE(CanApplyConv2dSpatialTiled(true, 1, fp32, 3, 3,
-                                         stride1, dil1, 4, 16, 7, 9));
+                                         stride1, dil1, 4, 16));
   EXPECT_TRUE(CanApplyConv2dSpatialTiled(true, 1, fp32, 3, 3,
-                                         stride1, dil1, 4, 1, 7, 9));
+                                         stride1, dil1, 4, 1));
   EXPECT_TRUE(CanApplyConv2dSpatialTiled(true, 1, fp32, 3, 3,
-                                         stride1, dil1, 4, 2, 7, 9));
+                                         stride1, dil1, 4, 2));
+  EXPECT_FALSE(CanApplyConv2dSpatialTiled(true, 1, fp32, 3, 3,
+                                          stride1, dil1, 4, 17));
+  EXPECT_FALSE(CanApplyConv2dSpatialTiled(true, 1, fp32, 3, 3,
+                                          stride1, dil1, 4, 24));
+  EXPECT_FALSE(CanApplyConv2dSpatialTiled(true, 1, fp32, 3, 3,
+                                          stride1, dil1, 4, 33));
   EXPECT_TRUE(CanApplyConv2dSpatialTiled(true, 1, fp32, 3, 3,
-                                         stride1, dil1, 4, 33, 7, 9));
+                                         stride1, dil1, 4, 64));
   EXPECT_FALSE(CanApplyConv2dSpatialTiled(true, 1, fp32, 3, 3,
-                                          stride1, dil1, 4, 0, 7, 9));
+                                          stride1, dil1, 4, 0));
   EXPECT_FALSE(CanApplyConv2dSpatialTiled(true, 1, fp32, 3, 3,
-                                          stride1, dil1, max, 32, 7, 9));
+                                          stride1, dil1, max, 32));
   EXPECT_FALSE(CanApplyConv2dSpatialTiled(true, 1, fp32, 3, 3,
-                                          stride1, dil1, 4, max, 7, 9));
+                                          stride1, dil1, 4, max));
   EXPECT_FALSE(CanApplyConv2dSpatialTiled(true, 1, fp32, 3, 3,
-                                          stride2, dil1, 4, 32, 31, 32));
+                                          stride2, dil1, 4, 32));
   EXPECT_FALSE(CanApplyConv2dSpatialTiled(true, 1, fp32, 3, 3,
-                                          stride2, dil1, 4, 32, 32, 31));
-  EXPECT_TRUE(CanApplyConv2dSpatialTiled(true, 1, fp32, 3, 3,
-                                         stride2, dil1, 4, 32, 32, 32));
-  EXPECT_TRUE(CanApplyConv2dSpatialTiled(true, 1, fp32, 3, 3,
-                                         stride2, dil1, 4, 32, 64, 64));
+                                          stride2, dil1, 4, 64));
 }
 
 TEST(WebGpuDispatchNormalizationTest, Conv2dSpatialTiledRejectsGeometryOverflow) {
@@ -1488,18 +1488,16 @@ void RunConv2dSpatialTiledCase(WebGpuExecutionProvider& ep, const Conv2dSpatialC
   activation.activation_params_.values_[0] = c.activation_alpha;
   activation.activation_params_.values_[1] = c.activation_beta;
   Conv2dSpatialTiledProgram program(activation, c.has_bias, c.stride, output_components);
-  program.CacheHint(activation.CacheKey(), std::to_string(static_cast<int>(c.has_bias)),
-                    std::to_string(c.stride), std::to_string(output_components),
-                    std::to_string(config.output_channels_tile))
-      .AddInput({&input, ProgramTensorMetadataDependency::TypeAndRank, ReduceShapeByComponents(input.Shape(), 4), 4})
-      .AddInput({&weight, ProgramTensorMetadataDependency::TypeAndRank,
+  program.CacheHint(activation.CacheKey(), std::to_string(c.stride))
+      .AddInput({&input, ProgramTensorMetadataDependency::Type, ReduceShapeByComponents(input.Shape(), 4), 4})
+      .AddInput({&weight, ProgramTensorMetadataDependency::Type,
                  ReduceShapeByComponents(weight.Shape(), output_components), static_cast<int>(output_components)});
   if (c.has_bias) {
-    program.AddInput({&bias, ProgramTensorMetadataDependency::TypeAndRank,
+    program.AddInput({&bias, ProgramTensorMetadataDependency::Type,
                       ReduceShapeByComponents(bias.Shape(), output_components), static_cast<int>(output_components)});
   }
   const std::vector<uint32_t> pads{c.pads[0], c.pads[1]};
-  program.AddOutput({&output, ProgramTensorMetadataDependency::TypeAndRank,
+  program.AddOutput({&output, ProgramTensorMetadataDependency::Type,
                      ReduceShapeByComponents(output.Shape(), output_components), static_cast<int>(output_components)})
       .AddUniformVariables({{c.in_h},
                             {c.in_w},
@@ -1613,8 +1611,6 @@ TEST_F(WebGpuDispatchExecutionTest, Conv2dSpatialTiledMatchesReference) {
   RunConv2dSpatialTiledCase<float>(Ep(), {2, 7, 9, 4, 32, 1, {1, 1, 1, 1}, true, ActivationKind::Relu});
   RunConv2dSpatialTiledCase<float>(Ep(), {1, 5, 7, 12, 64, 1, {1, 0, 1, 0}, false});
   RunConv2dSpatialTiledCase<float>(Ep(), {1, 5, 7, 4, 96, 1, {1, 1, 1, 1}, true, ActivationKind::Sigmoid});
-  RunConv2dSpatialTiledCase<float>(Ep(), {2, 5, 7, 4, 256, 2, {1, 1, 1, 1}, true});
-  RunConv2dSpatialTiledCase<float>(Ep(), {1, 127, 129, 4, 32, 2, {1, 1, 1, 1}, true, ActivationKind::Relu});
   RunConv2dSpatialTiledCase<float>(Ep(), {1, 9, 7, 8, 64, 1, {1, 1, 1, 1}, true, ActivationKind::Clip, -0.5f, 0.75f});
   RunConv2dSpatialTiledCase<float>(Ep(), {1, 7, 9, 4, 32, 1, {1, 1, 1, 1}, true, ActivationKind::Gelu});
   // Output 35x35 -> logical dispatch 5x5x1 normalized to 3x3x3 with two guarded extra workgroups.
@@ -1623,14 +1619,11 @@ TEST_F(WebGpuDispatchExecutionTest, Conv2dSpatialTiledMatchesReference) {
   RunConv2dSpatialTiledCase<float>(Ep(), {1, 7, 9, 4, 2, 1, {1, 1, 1, 1}, true});
   RunConv2dSpatialTiledCase<float>(Ep(), {1, 5, 7, 8, 3, 1, {1, 1, 1, 1}, false, ActivationKind::Sigmoid});
   RunConv2dSpatialTiledCase<float>(Ep(), {1, 5, 7, 8, 16, 1, {1, 1, 1, 1}, true, ActivationKind::Gelu});
-  RunConv2dSpatialTiledCase<float>(Ep(), {1, 5, 7, 8, 17, 1, {1, 1, 1, 1}, true, ActivationKind::HardSwish});
-  RunConv2dSpatialTiledCase<float>(Ep(), {1, 5, 7, 8, 33, 1, {1, 1, 1, 1}, true, ActivationKind::Clip, -0.5f, 0.75f});
   if (supports_f16) {
     RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {1, 13, 15, 4, 32, 1, {1, 1, 1, 1}, true, ActivationKind::Relu});
     RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {2, 9, 11, 12, 64, 1, {1, 1, 1, 1}, true, ActivationKind::Gelu});
     RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {1, 7, 9, 8, 96, 1, {1, 0, 1, 0}, false, ActivationKind::Sigmoid});
     RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {1, 7, 9, 4, 2, 1, {1, 1, 1, 1}, true, ActivationKind::Relu});
-    RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {1, 7, 9, 8, 17, 1, {1, 1, 1, 1}, false, ActivationKind::Gelu});
   }
 }
 

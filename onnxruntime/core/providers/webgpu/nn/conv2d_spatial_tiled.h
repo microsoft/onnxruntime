@@ -30,10 +30,10 @@ struct Conv2dSpatialTiledConfig {
   uint32_t workgroup_storage_bytes = 0;
 };
 
-// Spatial-tiled 3x3 NHWC support: FP32/FP16, group=1, dilation=1, stride 1 or 2
-// (stride 2 only when both output spatial dimensions are >= 32), input channels a positive
-// multiple of 4 and any positive output channel count. Output channels multiple of 32 use
-// vec4 output tiles; other counts use scalar output tiles with tail guards.
+// Spatial-tiled 3x3 NHWC support: FP32/FP16, group=1, dilation=1, stride 1,
+// input channels a positive multiple of 4 and output channel counts that are a positive
+// multiple of 32 (vec4 output tiles) or <= 16 (scalar output tiles with tail guards).
+// Larger non-multiple-of-32 counts and stride 2 stay on Conv2dMM.
 bool GetConv2dSpatialTiledConfig(uint32_t output_channels, uint32_t stride,
                                  Conv2dSpatialTiledConfig& config);
 
@@ -41,8 +41,7 @@ bool CanApplyConv2dSpatialTiled(bool is_channels_last, int64_t group, MLDataType
                                 int64_t kernel_height, int64_t kernel_width,
                                 const std::vector<uint32_t>& strides,
                                 const std::vector<uint32_t>& dilations,
-                                int64_t input_channels, int64_t output_channels,
-                                int64_t output_height, int64_t output_width);
+                                int64_t input_channels, int64_t output_channels);
 
 bool Conv2dSpatialTiledFitsGeometry(int64_t batch, int64_t input_height, int64_t input_width,
                                     uint32_t input_channels, int64_t output_height, int64_t output_width,
