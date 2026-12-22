@@ -215,9 +215,9 @@ TEST(WebGpuLinearAttentionTest, InvalidDecayShapeRejected) {
     test.Run(options, OpTester::ExpectResult::kExpectFailure, "decay", {}, nullptr, &providers);
   };
 
-  run_invalid_decay({16, 2});             // rank 2
-  run_invalid_decay({1, 8, 2});           // T mismatch
-  run_invalid_decay({1, 16, 3});          // last dim neither H_kv nor H_kv * d_k
+  run_invalid_decay({16, 2});     // rank 2
+  run_invalid_decay({1, 8, 2});   // T mismatch
+  run_invalid_decay({1, 16, 3});  // last dim neither H_kv nor H_kv * d_k
 }
 
 }  // namespace test
