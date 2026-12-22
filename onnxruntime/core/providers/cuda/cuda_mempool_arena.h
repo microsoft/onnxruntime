@@ -31,6 +31,7 @@ namespace cuda {
  *   caller-provided stream. The allocation stream is recorded for ordered free.
  * - `Free()` enqueue **`cudaFreeAsync()`** on the recorded stream to
  *   respect CUDA's stream-ordered semantics.
+ * - `ReleaseStreamBuffers()`, called at the end of a run, re-records live allocations on stream 0.
  * - `Shrink()` trims the pool with **`cudaMemPoolTrimTo(bytes_to_keep)`** and right-sizes the book-keeping maps
  *   under lock.
  *
@@ -91,7 +92,7 @@ class CudaMempoolArena final : public IArena {
   void* AllocOnStream(size_t size, Stream* stream) override;
 
   /**
-   * @brief Enqueue an ordered async free on the stream that allocated @p p.
+   * @brief Enqueue an ordered async free on the stream recorded for @p p.
    * No-op if @p p is null or not owned by this allocator.
    */
   void Free(void* p) override;
@@ -114,15 +115,11 @@ class CudaMempoolArena final : public IArena {
   // -------- IArena overrides --------
 
   /**
-   * @brief Enqueue `cudaFreeAsync()` for all allocations made on @p stream.
-   * we intentionally do not implement this method. The call to this method
-   * will yank memory from under live OrtValues such as allocated for output
-   * bound and the resulting output OrtValue will not be valid.
-   * Then when the OrtValues attempt to release memory those entries are not found
-   * in the map: CudaMempoolArena::Free: pointer 0000000203800400 not found in allocation map; ignoring
-   * The reason this works with BFCArena is because it does not really release memory.
+   * @brief Move the allocations still live on @p stream to the legacy default stream (0).
+   * The memory is not freed, since live OrtValues such as run outputs may still own it. They can also
+   * outlive the session and with it @p stream, so their eventual `Free()` must not use that stream.
    */
-  // void ReleaseStreamBuffers(Stream* stream) override;
+  void ReleaseStreamBuffers(Stream* stream) override;
 
   /**
    * @brief Trim the pool to `bytes_to_keep_on_shrink_` (configured at construction) using `cudaMemPoolTrimTo()`.
@@ -140,6 +137,9 @@ class CudaMempoolArena final : public IArena {
  private:
   /// Convert ORT `Stream*` to native `cudaStream_t`; null means legacy default (0).
   static cudaStream_t ResolveCudaStream(Stream* stream) noexcept;
+
+  /// Make later work on the default stream wait for everything queued on @p stream so far.
+  static void OrderDefaultStreamAfter(cudaStream_t stream) noexcept;
 
   /// Rehash internal maps under lock; invoked only by `Shrink()`.
   void MaybeRehashLocked();

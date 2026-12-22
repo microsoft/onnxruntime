@@ -4,11 +4,40 @@
 #include "cuda_mempool_arena.h"
 
 #include <algorithm>
+#include <utility>
 
 #include "core/providers/cuda/shared_inc/cuda_call.h"  // ORT CudaCall helpers
 
 namespace onnxruntime {
 namespace cuda {
+
+namespace {
+
+// The legacy default stream belongs to the calling thread's current device, so select the arena's
+// device while using it.
+class ScopedCudaDevice {
+ public:
+  explicit ScopedCudaDevice(int device_id) noexcept {
+    int current = 0;
+    if (cudaGetDevice(&current) == cudaSuccess && current != device_id &&
+        cudaSetDevice(device_id) == cudaSuccess) {
+      previous_ = current;
+    }
+  }
+
+  ~ScopedCudaDevice() {
+    if (previous_ >= 0) {
+      ORT_IGNORE_RETURN_VALUE(cudaSetDevice(previous_));
+    }
+  }
+
+  ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(ScopedCudaDevice);
+
+ private:
+  int previous_ = -1;
+};
+
+}  // namespace
 
 // ======== CudaMempoolArena ========
 
@@ -175,8 +204,36 @@ void CudaMempoolArena::Free(void* p) {
     in_use_bytes_ = (sz <= in_use_bytes_) ? (in_use_bytes_ - sz) : 0;
   }
 
-  // Ordered free on the stream that allocated p
-  CUDA_CALL_THROW(cudaFreeAsync(p, s));
+  // Ordered free on the recorded stream.
+  if (s == static_cast<cudaStream_t>(0)) {
+    ScopedCudaDevice device_scope(this->Info().device.Id());
+    CUDA_CALL_THROW(cudaFreeAsync(p, s));
+  } else {
+    CUDA_CALL_THROW(cudaFreeAsync(p, s));
+  }
+}
+
+void CudaMempoolArena::ReleaseStreamBuffers(Stream* stream) {
+  constexpr const cudaStream_t kDefaultStream = static_cast<cudaStream_t>(0);
+  const cudaStream_t s = ResolveCudaStream(stream);
+  if (s == kDefaultStream) return;
+
+  std::lock_guard<std::mutex> lock(mutex_);
+  auto it = stream_map_.find(s);
+  if (it == stream_map_.end()) return;
+
+  // The run may have skipped synchronization, and ORT's streams are non-blocking, so the default
+  // stream does not wait for them implicitly. Do this before a Free() can see the new records.
+  ScopedCudaDevice device_scope(this->Info().device.Id());
+  OrderDefaultStreamAfter(s);
+
+  const InlinedHashSet<void*> ptrs = std::move(it->second);
+  stream_map_.erase(it);
+  auto& default_stream_ptrs = stream_map_[kDefaultStream];
+  for (void* p : ptrs) {
+    alloc_map_.at(p).stream = kDefaultStream;
+    default_stream_ptrs.insert(p);
+  }
 }
 
 Status CudaMempoolArena::Shrink() {
@@ -226,6 +283,21 @@ void CudaMempoolArena::GetStats(AllocatorStats* stats) {
 cudaStream_t CudaMempoolArena::ResolveCudaStream(Stream* stream) noexcept {
   if (!stream) return static_cast<cudaStream_t>(0);
   return static_cast<cudaStream_t>(stream->GetHandle());
+}
+
+void CudaMempoolArena::OrderDefaultStreamAfter(cudaStream_t stream) noexcept {
+  cudaEvent_t event = nullptr;
+  bool ordered = false;
+  if (cudaEventCreateWithFlags(&event, cudaEventDisableTiming) == cudaSuccess) {
+    ordered = cudaEventRecord(event, stream) == cudaSuccess &&
+              cudaStreamWaitEvent(static_cast<cudaStream_t>(0), event, 0) == cudaSuccess;
+    // CUDA defers the actual destruction until the event has completed.
+    ORT_IGNORE_RETURN_VALUE(cudaEventDestroy(event));
+  }
+
+  if (!ordered) {
+    ORT_IGNORE_RETURN_VALUE(cudaStreamSynchronize(stream));
+  }
 }
 
 void CudaMempoolArena::MaybeRehashLocked() {
