@@ -124,14 +124,19 @@ void RunSandwichNormCase(const SandwichNormCase& c, float tolerance) {
 }  // namespace
 
 // Hidden sizes cover the 16-byte vectorized kernel (H a multiple of 16 bytes) and the scalar one, the 256- and
-// 1024-thread blocks and one to eight values per thread; Muse Glimmer uses H = 6656.
+// 1024-thread blocks and one to eight values per thread; Muse Glimmer uses H = 6656. 1024 rows and more take the
+// streaming kernel.
 TEST(SandwichNormTest, BFloat16) {
   for (const SandwichNormCase& c : {SandwichNormCase{4, 6656, true, true, true},
                                     SandwichNormCase{3, 6656, false, false, true},
                                     SandwichNormCase{2, 6656, true, false, false},
                                     SandwichNormCase{5, 1001, true, true, true},
                                     SandwichNormCase{2, 20000, true, true, true},
-                                    SandwichNormCase{1, 64, true, true, false}}) {
+                                    SandwichNormCase{1, 64, true, true, false},
+                                    SandwichNormCase{1030, 6656, true, true, true},
+                                    SandwichNormCase{1024, 6656, false, true, false},
+                                    SandwichNormCase{1100, 1001, true, true, true},
+                                    SandwichNormCase{1024, 20000, true, false, true}}) {
     SCOPED_TRACE(testing::Message() << "rows=" << c.rows << " hidden=" << c.hidden << " update=" << c.with_update
                                     << " residual_out=" << c.with_residual_out << " constant=" << c.constant_scales);
     RunSandwichNormCase<BFloat16>(c, 1.6e-2f);

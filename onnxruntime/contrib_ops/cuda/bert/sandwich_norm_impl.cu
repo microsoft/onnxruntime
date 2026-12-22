@@ -159,19 +159,127 @@ __global__ void __launch_bounds__(kThreads) SandwichNormKernel(const T* __restri
   }
 }
 
+// SandwichNormKernel for many rows: the scales are read where they are used (they stay in L1 / L2) instead of before
+// the first reduction, and the rounded residual sum replaces the residual vector in registers, so four 256-thread
+// blocks share an SM instead of one. Same arithmetic in the same order, so the same bits; for a few rows the early
+// scale loads of SandwichNormKernel win.
+template <typename T, int ILP, int VPT, int kThreads>
+__global__ void __launch_bounds__(kThreads, 1024 / kThreads) SandwichNormRows(const T* __restrict__ residual,
+                                                                              const T* __restrict__ update,
+                                                                              const float* __restrict__ scale,
+                                                                              const float* __restrict__ post_scale,
+                                                                              T* __restrict__ output,
+                                                                              T* __restrict__ residual_out, int hidden,
+                                                                              float epsilon, float post_epsilon) {
+  using VecT = onnxruntime::cuda::aligned_vector<T, ILP>;
+  using BlockReduce = cub::BlockReduce<float, kThreads>;
+  __shared__ typename BlockReduce::TempStorage temp_storage;
+  __shared__ float inv_post;
+  __shared__ float inv_pre;
+
+  const int64_t base = static_cast<int64_t>(blockIdx.x) * hidden;
+  const int vecs = hidden / ILP;
+  VecT res[VPT];
+  VecT upd[VPT];
+  onnxruntime::cuda::PdlWait();
+#pragma unroll
+  for (int v = 0; v < VPT; ++v) {
+    const int idx = threadIdx.x + v * kThreads;
+    if (idx < vecs) {
+      res[v] = *reinterpret_cast<const VecT*>(residual + base + idx * ILP);
+      if (update != nullptr) {
+        upd[v] = *reinterpret_cast<const VecT*>(update + base + idx * ILP);
+      }
+    }
+  }
+  onnxruntime::cuda::PdlLaunchDependents();
+
+  if (update != nullptr) {
+    float sum_sq = 0.0f;
+#pragma unroll
+    for (int v = 0; v < VPT; ++v) {
+      if (threadIdx.x + v * kThreads < vecs) {
+#pragma unroll
+        for (int i = 0; i < ILP; ++i) {
+          const float u = to_float<T>(upd[v].val[i]);
+          sum_sq += u * u;
+        }
+      }
+    }
+    const float total = BlockReduce(temp_storage).Sum(sum_sq);
+    if (threadIdx.x == 0) {
+      inv_post = rsqrtf(total / hidden + post_epsilon);
+    }
+    __syncthreads();
+    const float inv = inv_post;
+#pragma unroll
+    for (int v = 0; v < VPT; ++v) {
+      const int idx = threadIdx.x + v * kThreads;
+      if (idx < vecs) {
+#pragma unroll
+        for (int i = 0; i < ILP; ++i) {
+          const float ps = post_scale[idx * ILP + i];
+          const float normed = to_float<T>(from_float<T>(to_float<T>(upd[v].val[i]) * inv * ps));
+          // The residual sum is rounded to T, so keeping it in T loses nothing.
+          res[v].val[i] = from_float<T>(to_float<T>(res[v].val[i]) + normed);
+        }
+      }
+    }
+  }
+
+  float sum_sq = 0.0f;
+#pragma unroll
+  for (int v = 0; v < VPT; ++v) {
+    if (threadIdx.x + v * kThreads < vecs) {
+#pragma unroll
+      for (int i = 0; i < ILP; ++i) {
+        const float r = to_float<T>(res[v].val[i]);
+        sum_sq += r * r;
+      }
+    }
+  }
+  const float total = BlockReduce(temp_storage).Sum(sum_sq);
+  if (threadIdx.x == 0) {
+    inv_pre = rsqrtf(total / hidden + epsilon);
+  }
+  __syncthreads();
+  const float inv = inv_pre;
+#pragma unroll
+  for (int v = 0; v < VPT; ++v) {
+    const int idx = threadIdx.x + v * kThreads;
+    if (idx < vecs) {
+      VecT y;
+#pragma unroll
+      for (int i = 0; i < ILP; ++i) {
+        y.val[i] = from_float<T>(to_float<T>(res[v].val[i]) * inv * scale[idx * ILP + i]);
+      }
+      *reinterpret_cast<VecT*>(output + base + idx * ILP) = y;
+      if (residual_out != nullptr) {
+        *reinterpret_cast<VecT*>(residual_out + base + idx * ILP) = res[v];
+      }
+    }
+  }
+}
+
 template <typename T, int ILP, int kThreads>
 Status LaunchWithVpt(cudaStream_t stream, int vpt, const T* residual, const T* update, const float* scale,
                      const float* post_scale, T* output, T* residual_out, int rows, int hidden, float epsilon,
-                     float post_epsilon, bool allow_pdl) {
-#define SANDWICH_NORM_LAUNCH(V)                                                                     \
-  if (allow_pdl) {                                                                                  \
-    static onnxruntime::cuda::CudaPerDeviceFlag image_flag;                                         \
-    CUDA_RETURN_IF_ERROR(onnxruntime::cuda::LaunchKernelPdl(                                        \
-        image_flag, SandwichNormKernel<T, ILP, V, kThreads>, dim3(rows), dim3(kThreads), 0, stream, \
-        residual, update, scale, post_scale, output, residual_out, hidden, epsilon, post_epsilon)); \
-  } else {                                                                                          \
-    SandwichNormKernel<T, ILP, V, kThreads><<<rows, kThreads, 0, stream>>>(                         \
-        residual, update, scale, post_scale, output, residual_out, hidden, epsilon, post_epsilon);  \
+                     float post_epsilon, bool allow_pdl, bool streaming) {
+#define SANDWICH_NORM_LAUNCH_KERNEL(KERNEL, V)                                                     \
+  if (allow_pdl) {                                                                                 \
+    static onnxruntime::cuda::CudaPerDeviceFlag image_flag;                                        \
+    CUDA_RETURN_IF_ERROR(onnxruntime::cuda::LaunchKernelPdl(                                       \
+        image_flag, KERNEL<T, ILP, V, kThreads>, dim3(rows), dim3(kThreads), 0, stream, residual,  \
+        update, scale, post_scale, output, residual_out, hidden, epsilon, post_epsilon));          \
+  } else {                                                                                         \
+    KERNEL<T, ILP, V, kThreads><<<rows, kThreads, 0, stream>>>(                                    \
+        residual, update, scale, post_scale, output, residual_out, hidden, epsilon, post_epsilon); \
+  }
+#define SANDWICH_NORM_LAUNCH(V)                        \
+  if (streaming) {                                     \
+    SANDWICH_NORM_LAUNCH_KERNEL(SandwichNormRows, V)   \
+  } else {                                             \
+    SANDWICH_NORM_LAUNCH_KERNEL(SandwichNormKernel, V) \
   }
   if (vpt <= 1) {
     SANDWICH_NORM_LAUNCH(1)
@@ -186,20 +294,26 @@ Status LaunchWithVpt(cudaStream_t stream, int vpt, const T* residual, const T* u
                            " is too large for the register-resident kernel.");
   }
 #undef SANDWICH_NORM_LAUNCH
+#undef SANDWICH_NORM_LAUNCH_KERNEL
   return CUDA_CALL(cudaGetLastError());
 }
+
+// From this many rows (a prefill), SandwichNormRows' occupancy beats SandwichNormKernel's early scale loads:
+// H200, BF16, H = 6656: 8192 rows take 201 instead of 261 us, 16 rows 6.8 instead of 4.4 us.
+constexpr int kStreamingMinRows = 1024;
 
 template <typename T, int ILP>
 Status LaunchWithIlp(cudaStream_t stream, const T* residual, const T* update, const float* scale,
                      const float* post_scale, T* output, T* residual_out, int rows, int hidden, float epsilon,
                      float post_epsilon, bool allow_pdl) {
   const int vecs = hidden / ILP;
+  const bool streaming = rows >= kStreamingMinRows;
   if (vecs <= 256 * 8) {
     return LaunchWithVpt<T, ILP, 256>(stream, (vecs + 255) / 256, residual, update, scale, post_scale, output,
-                                      residual_out, rows, hidden, epsilon, post_epsilon, allow_pdl);
+                                      residual_out, rows, hidden, epsilon, post_epsilon, allow_pdl, streaming);
   }
   return LaunchWithVpt<T, ILP, 1024>(stream, (vecs + 1023) / 1024, residual, update, scale, post_scale, output,
-                                     residual_out, rows, hidden, epsilon, post_epsilon, allow_pdl);
+                                     residual_out, rows, hidden, epsilon, post_epsilon, allow_pdl, streaming);
 }
 
 bool Aligned(const void* p, size_t bytes) {
