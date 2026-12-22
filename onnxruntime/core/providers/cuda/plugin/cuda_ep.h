@@ -28,6 +28,7 @@ class CudaEp : public onnxruntime::ep::adapter::Ep {
     bool use_tf32 = true;                            ///< Enable TF32 math on Ampere+ GPUs.
     int device_id = 0;                               ///< CUDA device ordinal.
     int cudnn_conv_algo = 0;                         ///< cuDNN convolution algorithm selection.
+    int conv_plan_cache_size = 8;                    ///< Maximum cached frontend plans per Conv node.
     bool cudnn_conv_use_max_workspace = true;        ///< Use maximum workspace for cuDNN conv algo search.
     bool cudnn_conv1d_pad_to_nc1d = false;           ///< Pad 1D convolutions to NC1D format.
     bool enable_cudnn = true;                        ///< Enable runtime loading and use of cuDNN-backed kernels.
@@ -42,6 +43,8 @@ class CudaEp : public onnxruntime::ep::adapter::Ep {
     void* external_alloc = nullptr;                  ///< External GPU memory allocation function pointer.
     void* external_free = nullptr;                   ///< External GPU memory deallocation function pointer.
     void* external_empty_cache = nullptr;            ///< External GPU memory cache-clear function pointer.
+    size_t device_mem_limit = 0;                     ///< Session/device allocation budget in bytes (0 = unlimited).
+    std::shared_ptr<SessionBudgetAccount> budget_account;
   };
 
   CudaEp(CudaEpFactory& factory, const Config& config, const OrtLogger& logger);
@@ -84,6 +87,9 @@ class CudaEp : public onnxruntime::ep::adapter::Ep {
       OrtEp* this_ptr, bool* is_supported) noexcept;
 
   // CUDA Graph callback implementations
+  static OrtStatus* ORT_API_CALL OnSessionInitializationEndImpl(
+      OrtEp* this_ptr) noexcept;
+
   static OrtStatus* ORT_API_CALL OnRunStartImpl(
       OrtEp* this_ptr, const OrtRunOptions* run_options) noexcept;
 

@@ -70,6 +70,12 @@ export const binding =
       maxDataSize: number,
       name: string,
     ) => Promise<Buffer>;
+    /** @internal Compares native WebGPU buffer handles for binding lifetime tests. */
+    // eslint-disable-next-line @typescript-eslint/naming-convention
+    __testGpuBuffersAlias: (first: Tensor, second: Tensor) => boolean;
+    /** @internal Available only in ORT_NODEJS_TEST_EP_CONTEXT builds. */
+    // eslint-disable-next-line @typescript-eslint/naming-convention
+    __testRegisterEpContextPlugin?: (libraryPath: string) => void;
   };
 
 let ortInitialized = false;

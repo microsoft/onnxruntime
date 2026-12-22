@@ -44,38 +44,56 @@ template <>
 Status ApplyTemplate<"math/subgroup_matrix_gemm_8x16x16.wgsl.template">(ShaderHelper& shader_helper, TemplateParameter<"math/subgroup_matrix_gemm_8x16x16.wgsl.template">::type params);
 
 //
+// Template: math/subgroup_matrix_gemm_staged_8x16x16.wgsl.template
+//
+
+template <>
+struct TemplateParameter<"math/subgroup_matrix_gemm_staged_8x16x16.wgsl.template"> {
+  using type = struct {
+    int param_has_c;
+    int param_sg_grid_m;
+    int param_sg_grid_n;
+    int param_sg_mat_count_m;
+    int param_sg_mat_count_n;
+    int param_sg_mat_k;
+    int param_sg_mat_m;
+    int param_sg_mat_n;
+    int param_tile_k;
+    int param_trans_a;
+    int param_trans_b;
+    const ShaderVariableHelper* var_input_a;
+    const ShaderVariableHelper* var_input_b;
+    const ShaderVariableHelper* var_input_c;
+    const ShaderVariableHelper* var_output;
+  };
+};
+
+template <>
+Status ApplyTemplate<"math/subgroup_matrix_gemm_staged_8x16x16.wgsl.template">(ShaderHelper& shader_helper, TemplateParameter<"math/subgroup_matrix_gemm_staged_8x16x16.wgsl.template">::type params);
+
+//
 // Template: math/subgroup_matrix_matmul.wgsl.template
 //
 
 template <>
 struct TemplateParameter<"math/subgroup_matrix_matmul.wgsl.template"> {
   using type = struct {
+    int param_sg_grid_m;
+    int param_sg_grid_n;
     int param_sg_mat_count_m;
     int param_sg_mat_count_n;
     int param_sg_mat_k;
     int param_sg_mat_m;
     int param_sg_mat_n;
     int param_split_k;
+    int param_tile_k;
+    const ShaderVariableHelper* var_input_a;
+    const ShaderVariableHelper* var_input_b;
   };
 };
 
 template <>
 Status ApplyTemplate<"math/subgroup_matrix_matmul.wgsl.template">(ShaderHelper& shader_helper, TemplateParameter<"math/subgroup_matrix_matmul.wgsl.template">::type params);
-
-//
-// Template: math/subgroup_matrix_matmul_pad_b.wgsl.template
-//
-
-template <>
-struct TemplateParameter<"math/subgroup_matrix_matmul_pad_b.wgsl.template"> {
-  using type = struct {
-    const ShaderVariableHelper* var_input_b;
-    const ShaderVariableHelper* var_output;
-  };
-};
-
-template <>
-Status ApplyTemplate<"math/subgroup_matrix_matmul_pad_b.wgsl.template">(ShaderHelper& shader_helper, TemplateParameter<"math/subgroup_matrix_matmul_pad_b.wgsl.template">::type params);
 
 //
 // Template: nn/conv_transpose3d.wgsl.template
@@ -122,6 +140,79 @@ template <>
 Status ApplyTemplate<"nn/im2col_matmul.wgsl.template">(ShaderHelper& shader_helper, TemplateParameter<"nn/im2col_matmul.wgsl.template">::type params);
 
 //
+// Template: nn/layer_norm.wgsl.template
+//
+
+template <>
+struct TemplateParameter<"nn/layer_norm.wgsl.template"> {
+  using type = struct {
+    int param_components;
+    int param_fp32_normalization;
+    int param_has_bias;
+    int param_has_inv_std_dev_output;
+    int param_has_mean_output;
+    int param_norm_in_f32;
+    int param_simplified;
+    int param_split_norm_dim;
+    int param_threads_per_row;
+    const ShaderVariableHelper* var_bias;
+    const ShaderVariableHelper* var_inv_std_dev_output;
+    const ShaderVariableHelper* var_mean_output;
+    const ShaderVariableHelper* var_scale;
+    const ShaderVariableHelper* var_x;
+    const ShaderVariableHelper* var_y;
+  };
+};
+
+template <>
+Status ApplyTemplate<"nn/layer_norm.wgsl.template">(ShaderHelper& shader_helper, TemplateParameter<"nn/layer_norm.wgsl.template">::type params);
+
+//
+// Template: nn/subgroup_matrix_conv_8x16x16.wgsl.template
+//
+
+template <>
+struct TemplateParameter<"nn/subgroup_matrix_conv_8x16x16.wgsl.template"> {
+  using type = struct {
+    int param_b_is_hwio;
+    int param_sg_mat_count_m;
+    int param_sg_mat_count_n;
+    int param_sg_mat_k;
+    int param_sg_mat_m;
+    int param_sg_mat_n;
+    int param_split_k;
+    int param_vec_size;
+    const ShaderVariableHelper* var_input_src;
+  };
+};
+
+template <>
+Status ApplyTemplate<"nn/subgroup_matrix_conv_8x16x16.wgsl.template">(ShaderHelper& shader_helper, TemplateParameter<"nn/subgroup_matrix_conv_8x16x16.wgsl.template">::type params);
+
+//
+// Template: nn/subgroup_matrix_conv_staged_8x16x16.wgsl.template
+//
+
+template <>
+struct TemplateParameter<"nn/subgroup_matrix_conv_staged_8x16x16.wgsl.template"> {
+  using type = struct {
+    int param_b_is_hwio;
+    int param_sg_grid_m;
+    int param_sg_grid_n;
+    int param_sg_mat_count_m;
+    int param_sg_mat_count_n;
+    int param_sg_mat_k;
+    int param_sg_mat_m;
+    int param_sg_mat_n;
+    int param_tile_k;
+    const ShaderVariableHelper* var_input_src;
+  };
+};
+
+template <>
+Status ApplyTemplate<"nn/subgroup_matrix_conv_staged_8x16x16.wgsl.template">(ShaderHelper& shader_helper, TemplateParameter<"nn/subgroup_matrix_conv_staged_8x16x16.wgsl.template">::type params);
+
+//
 // Template: tensor/oihw_to_ohwi.wgsl.template
 //
 
@@ -152,3 +243,67 @@ struct TemplateParameter<"tensor/pad.wgsl.template"> {
 
 template <>
 Status ApplyTemplate<"tensor/pad.wgsl.template">(ShaderHelper& shader_helper, TemplateParameter<"tensor/pad.wgsl.template">::type params);
+
+//
+// Template: vendor/intel/math/gemm_subgroup.wgsl.template
+//
+
+template <>
+struct TemplateParameter<"vendor/intel/math/gemm_subgroup.wgsl.template"> {
+  using type = struct {
+    int param_a_lanes_per_row;
+    int param_a_vec4;
+    int param_b_buffer_count;
+    int param_b_col_loads;
+    int param_b_columns;
+    int param_chunks_16;
+    int param_chunks_32;
+    int param_chunks_8;
+    int param_double_buffer_b;
+    int param_has_alpha;
+    int param_has_batch_dims;
+    int param_is_vec4;
+    int param_need_handle_matmul;
+    int param_rows_per_group_16;
+    int param_rows_per_group_32;
+    int param_rows_per_group_8;
+    int param_rows_per_invocation;
+    int param_tile_k;
+    int param_use_f32_accumulation;
+    int param_use_separate_accumulators;
+    int param_workgroup_cols;
+    int param_workgroup_rows;
+  };
+};
+
+template <>
+Status ApplyTemplate<"vendor/intel/math/gemm_subgroup.wgsl.template">(ShaderHelper& shader_helper, TemplateParameter<"vendor/intel/math/gemm_subgroup.wgsl.template">::type params);
+
+//
+// Template: vendor/intel/math/gemm_subgroup16.wgsl.template
+//
+
+template <>
+struct TemplateParameter<"vendor/intel/math/gemm_subgroup16.wgsl.template"> {
+  using type = struct {
+    int param_a_register_count;
+    int param_a_vec4;
+    int param_b_col_loads;
+    int param_b_columns;
+    int param_b_rows_per_invocation;
+    int param_has_alpha;
+    int param_has_batch_dims;
+    int param_is_vec4;
+    int param_k_groups;
+    int param_k_steps_per_group;
+    int param_need_handle_matmul;
+    int param_rows_per_invocation;
+    int param_tile_k;
+    int param_use_f32_accumulation;
+    int param_workgroup_cols;
+    int param_workgroup_rows;
+  };
+};
+
+template <>
+Status ApplyTemplate<"vendor/intel/math/gemm_subgroup16.wgsl.template">(ShaderHelper& shader_helper, TemplateParameter<"vendor/intel/math/gemm_subgroup16.wgsl.template">::type params);

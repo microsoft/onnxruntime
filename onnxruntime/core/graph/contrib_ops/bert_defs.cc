@@ -8,6 +8,8 @@
 #include <vector>
 
 #include "core/graph/constants.h"
+#include "core/common/safeint.h"
+#include "core/framework/kv_cache_format.h"
 #include "core/graph/contrib_ops/contrib_defs.h"
 #include "core/graph/contrib_ops/quantization_defs.h"
 #include "core/graph/contrib_ops/onnx_function_util.h"
@@ -52,9 +54,13 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                 "metadata sets error bits in ctl[5] (4: invalid row count or state, 16: invalid result ring) and mutes "
                 "the request. The status words are OR-ed together and a non-zero value sets bit 2 of ctl[5].")
         .Attr("head_rows",
-              "Number of verifier rows, 3 through 8. Non-muted requests must provide exactly this many "
+              "Number of verifier rows, 3 through 8. Non-muted requests must provide 2 through this many "
               "rows. Default is 8.",
               AttributeProto::INT, static_cast<int64_t>(8))
+        .Attr("use_active_verify_rows",
+              "When non-zero, ctl[14] in 1 through rows - 1 caps acceptance to that many verify rows and zeroes "
+              "inactive prediction slots in the result ring. Default is 0 (preserve legacy ctl[14] behavior).",
+              AttributeProto::INT, static_cast<int64_t>(0))
         .Input(0, "next_tokens", "Verifier predictions with shape [batch, rows], or [rows] for batch one.", "I64")
         .Input(1, "input_ids",
                "Verifier input IDs; the draft tokens are input_ids[b, 1:rows]. The number of "
@@ -63,8 +69,9 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         .Input(2, "status", "Verifier status words, shared by all batch items.", "I32")
         .Input(3, "ctl",
                "Control state, 16 int64 words per batch item: [0] pending token, [1] length, [3] muted flag, "
-               "[4] ring sequence number, [5] error flags, [6] accepted count, [7] cache length. Other words are "
-               "preserved.",
+               "[4] ring sequence number, [5] error flags, [6] accepted count, [7] cache length, [14] active "
+               "verify rows when use_active_verify_rows is non-zero (a value in 1 through rows - 1 accepts only "
+               "from the first that many rows). Other words are preserved.",
                "I64")
         .Input(4, "ctx_commit", "Committed context, two int64 words per batch item.", "I64")
         .Input(5, "prefixes",
@@ -389,11 +396,16 @@ void BaseGroupQueryAttentionTypeAndShapeInference(ONNX_NAMESPACE::InferenceConte
     const auto* total_sequence_length_data =
         total_sequence_length_index >= 0 ? ctx.getInputData(total_sequence_length_index) : nullptr;
     if (total_sequence_length_data != nullptr) {
-      const auto& data = ParseData<int32_t>(total_sequence_length_data);
-      if (data.size() != 1) {
-        fail_shape_inference("total_sequence_length input must contain a single element");
-      }
-      total_sequence_length_value = static_cast<int64_t>(data[0]);
+      const auto read_single_value = [](const auto& data) -> int64_t {
+        if (data.size() != 1) {
+          fail_shape_inference("total_sequence_length input must contain a single element");
+        }
+        return static_cast<int64_t>(data[0]);
+      };
+      // Propagated shape values use int64 even when the input type is int32.
+      total_sequence_length_value = total_sequence_length_data->data_type() == TensorProto_DataType_INT64
+                                        ? read_single_value(ParseData<int64_t>(total_sequence_length_data))
+                                        : read_single_value(ParseData<int32_t>(total_sequence_length_data));
     }
 
     if (past_key_index >= 0 && hasInputShape(ctx, past_key_index)) {
@@ -548,7 +560,15 @@ void GroupQueryAttentionTypeAndShapeInference(ONNX_NAMESPACE::InferenceContext& 
 }
 
 void DynamicSparseAttentionTypeAndShapeInference(ONNX_NAMESPACE::InferenceContext& ctx) {
-  ONNX_NAMESPACE::propagateElemTypeFromInputToOutput(ctx, 0, 0);
+  if (ctx.getNumOutputs() > 0 && ctx.hasOutput(0)) {
+    const int64_t output_bf16 = getAttribute(ctx, "output_bf16", 0);
+    if (output_bf16 == 1) {
+      ONNX_NAMESPACE::updateOutputElemType(ctx, 0, ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16);
+    } else {
+      const size_t out0_type_input = (ctx.getNumInputs() > 2 && ctx.getInputType(2) != nullptr) ? 2 : 0;
+      ONNX_NAMESPACE::propagateElemTypeFromInputToOutput(ctx, out0_type_input, 0);
+    }
+  }
   const int64_t num_heads = getAttribute(ctx, "num_heads", 0);
   const int64_t kv_num_heads = getAttribute(ctx, "kv_num_heads", 0);
   if (num_heads <= 0 || num_heads > std::numeric_limits<int>::max()) {
@@ -619,7 +639,13 @@ void DynamicSparseAttentionTypeAndShapeInference(ONNX_NAMESPACE::InferenceContex
         } else {
           present_shape.add_dim();
         }
-        present_shape.add_dim()->set_dim_value(head_size);
+        const auto* past_type = ctx.getInputType(input_index);
+        const bool packed_cache = past_type != nullptr && past_type->has_tensor_type() &&
+                                  past_type->tensor_type().elem_type() == ONNX_NAMESPACE::TensorProto_DataType_UINT8;
+        if (packed_cache && head_size % 2 != 0) {
+          fail_shape_inference("Packed cache storage requires an even head size");
+        }
+        present_shape.add_dim()->set_dim_value(packed_cache ? head_size / 2 : head_size);
         updateOutputShape(ctx, output_index, present_shape);
       }
     }
@@ -655,14 +681,29 @@ The main cache uses BNSH layout and ordinary contiguous append semantics. Select
 Auxiliary K/V use BNSH layout and are read-only. When `auxiliary_kv_shared=1`, auxiliary_value may be omitted and
 auxiliary_key is used as both K and V. DeepSeek-style post-attention inverse/conjugate RoPE and output projection remain
 the exporter's responsibility.
+WebGPU requires all floating-point inputs and caches to have the same type as query.
 
 Main caches may instead use INT8 with positive finite float32 key_scale and value_scale vectors, one scale per
-KV-head channel. The cache is symmetric signed int8 without a zero point, like the 8-bit KV cache of GroupQueryAttention
-and PagedAttention; tensor(uint8) is reserved for packed 4-bit caches in those operators and is not accepted here.
-Newly appended keys (after optional normalization and RoPE) and values are divided by their scales,
-rounded to nearest with ties to even, and saturated to [-128, 127]. Attention reads the quantized representation,
-including newly appended rows. Auxiliary caches remain floating point. Invalid scale values produce validation_status=10
-when validation is requested; CUDA strict validation also reports them as an error.
+KV-head channel ([kv_num_heads * head_size]). The cache is symmetric signed int8 without a zero point, like the 8-bit
+KV cache of GroupQueryAttention and PagedAttention. Newly appended keys (after optional normalization and RoPE) and
+values are divided by their scales, rounded to nearest with ties to even, and saturated to [-128, 127]. Attention reads
+the quantized representation, including newly appended rows. Auxiliary caches remain floating point. Invalid scale
+values produce validation_status=10 when validation is requested; CUDA strict validation also reports them as an error.
+
+CUDA also supports two dynamic-scale cache formats, selected by the k_cache_format and v_cache_format attributes.
+Those attributes hold canonical per-side specifications, for example
+"linear;elem=fp8e4m3;bits=8;scale=token_head;st=f16;rot=hd"; k8v4 and nvfp4_g16 below are the names of the format
+pairs they spell. Both formats require
+attention_mode="selected_only", selected_kv_source="main", head_size in {32, 64, 128, 256}, past_key, past_value,
+key_scale, and value_scale. key_scale and value_scale then hold per-row side planes in the cache's BNSH geometry:
+
+- k8v4: past_key is FP8 E4M3 [batch, kv_num_heads, capacity, head_size] with FP16 key_scale
+  [batch, kv_num_heads, capacity, 1]; past_value is packed FP4 as UINT8 [batch, kv_num_heads, capacity, head_size / 2].
+- nvfp4_g16: past_key and past_value are packed FP4 as UINT8 [batch, kv_num_heads, capacity, head_size / 2].
+
+The NVFP4 sides store one FP8 E4M3 scale per 16 values as raw UINT8 bytes, [batch, kv_num_heads, capacity,
+head_size / 16]. The updated side planes are returned in present_key_side and present_value_side, which must be
+produced exactly when present_key and present_value are.
 )DOC";
 
 ONNX_MS_OPERATOR_SET_SCHEMA(
@@ -695,16 +736,32 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
               AttributeProto::INT, static_cast<int64_t>(0))
         .Attr("auxiliary_kv_shared", "Use auxiliary_key as both key and value when auxiliary_value is omitted.",
               AttributeProto::INT, static_cast<int64_t>(0))
+        .Attr("output_bf16", "Output in bfloat16 (1) when query, key, and value are float16.",
+              AttributeProto::INT, static_cast<int64_t>(0))
+        .Attr("k_cache_dtype",
+              "Optional logical key-cache element type (float16, bfloat16, int8, float8e4m3fn, int4, "
+              "float4e2m1). When set it must name the element type of k_cache_format, or without a format the "
+              "key_cache element type.",
+              AttributeProto::STRING, std::string(""))
+        .Attr("v_cache_dtype",
+              "Optional logical value-cache element type (float16, bfloat16, int8, float8e4m3fn, int4, "
+              "float4e2m1). When set it must name the element type of v_cache_format, or without a format the "
+              "value_cache element type.",
+              AttributeProto::STRING, std::string(""))
+        .Attr("k_cache_format", "Canonical key-cache KvFormat specification.", AttributeProto::STRING,
+              std::string(""))
+        .Attr("v_cache_format", "Canonical value-cache KvFormat specification.", AttributeProto::STRING,
+              std::string(""))
         .Input(0, "query",
                "Query [batch, sequence, num_heads * head_size]. When key and value are omitted, each row contains "
                "Q, K, then V concatenated with total width (num_heads + 2 * kv_num_heads) * head_size.",
-               "T")
-        .Input(1, "key", "Current main key [batch, sequence, kv_num_heads * head_size].", "T",
+               "TQuery")
+        .Input(1, "key", "Current main key [batch, sequence, kv_num_heads * head_size].", "TQuery",
                OpSchema::Optional)
-        .Input(2, "value", "Current main value [batch, sequence, kv_num_heads * head_size].", "T",
+        .Input(2, "value", "Current main value [batch, sequence, kv_num_heads * head_size].", "TValue",
                OpSchema::Optional)
-        .Input(3, "past_key", "Main key cache in BNSH layout, same type as query or INT8.", "TCache", OpSchema::Optional)
-        .Input(4, "past_value", "Main value cache in BNSH layout, same type as past_key.", "TCache", OpSchema::Optional)
+        .Input(3, "past_key", "Main key cache in BNSH layout, independent of past_value storage type.", "TCacheK", OpSchema::Optional)
+        .Input(4, "past_value", "Main value cache in BNSH layout, independent of past_key storage type.", "TCacheV", OpSchema::Optional)
         .Input(5, "auxiliary_key", "Read-only auxiliary key sequence in BNSH layout.", "T",
                OpSchema::Optional)
         .Input(6, "auxiliary_value", "Read-only auxiliary value sequence in BNSH layout.", "T",
@@ -715,14 +772,14 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         .Input(9, "seqlens_k", "Total logical main sequence length minus one for each batch entry.", "M")
         .Input(10, "total_sequence_length", "Maximum total main sequence length, as a scalar or one-element tensor.",
                "M")
-        .Input(11, "cos_cache", "Rotary cosine cache [max_sequence_length, rotary_dim / 2].", "T",
+        .Input(11, "cos_cache", "Rotary cosine cache [max_sequence_length, rotary_dim / 2].", "TRotary",
                OpSchema::Optional)
-        .Input(12, "sin_cache", "Rotary sine cache [max_sequence_length, rotary_dim / 2].", "T",
+        .Input(12, "sin_cache", "Rotary sine cache [max_sequence_length, rotary_dim / 2].", "TRotary",
                OpSchema::Optional)
         .Input(13, "position_ids", "Optional rotary positions [batch, sequence].", "tensor(int64)",
                OpSchema::Optional)
-        .Input(14, "q_norm_weight", "Optional Q RMSNorm weight [head_size].", "T", OpSchema::Optional)
-        .Input(15, "k_norm_weight", "Optional K RMSNorm weight [head_size].", "T", OpSchema::Optional)
+        .Input(14, "q_norm_weight", "Optional Q RMSNorm weight [head_size].", "TNorm", OpSchema::Optional)
+        .Input(15, "k_norm_weight", "Optional K RMSNorm weight [head_size].", "TNorm", OpSchema::Optional)
         .Input(16, "head_sink",
                "Optional sink logit [num_heads]. Participates in the shared softmax denominator in both attention modes.",
                "T", OpSchema::Optional)
@@ -731,23 +788,54 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                "validation_status is 9 if seqlens_k, sequence_length, or cache_capacity is inconsistent, and "
                "CUDA strict validation fails with a cursor-specific error. CUDA only.",
                "M", OpSchema::Optional)
-        .Input(18, "key_scale", "Positive finite per-channel INT8 key-cache scales [kv_num_heads * head_size].",
-               "S", OpSchema::Optional)
-        .Input(19, "value_scale", "Positive finite per-channel INT8 value-cache scales [kv_num_heads * head_size].",
-               "S", OpSchema::Optional)
+        .Input(18, "key_scale",
+               "Key-cache scales: FP32 [kv_num_heads * head_size] for an INT8 cache, or the key side plane of a "
+               "dynamic-scale format (see the operator description).",
+               "SK", OpSchema::Optional)
+        .Input(19, "value_scale",
+               "Value-cache scales: FP32 [kv_num_heads * head_size] for an INT8 cache, or the value side plane of a "
+               "dynamic-scale format (see the operator description).",
+               "SV", OpSchema::Optional)
+        .Input(20, "output_gate",
+               "Optional pre-sigmoid output gate [batch, sequence, num_heads * head_size]. When supplied, "
+               "the attention output is multiplied elementwise by sigmoid(output_gate) in float32 before rounding to T. "
+               "CUDA only.",
+               "T", OpSchema::Optional)
         .Output(0, "output", "Attention output [batch, sequence, num_heads * head_size].", "T")
-        .Output(1, "present_key", "Updated main key cache in BNSH layout.", "TCache", OpSchema::Optional)
-        .Output(2, "present_value", "Updated main value cache in BNSH layout.", "TCache", OpSchema::Optional)
+        .Output(1, "present_key", "Updated main key cache in BNSH layout.", "TCacheK", OpSchema::Optional)
+        .Output(2, "present_value", "Updated main value cache in BNSH layout.", "TCacheV", OpSchema::Optional)
         .Output(3, "validation_status",
                 "Optional CUDA-only int32 status: 0 when valid, otherwise a validation code (1-8: selection, "
                 "sequence-length or rotary-position errors; 9: inconsistent committed_length cursor; "
-                "10: invalid INT8 cache scale).",
+                "10: invalid INT8 cache scale; 11: rejected SealKV CPTC row length, whose output is NaN).",
                 "M", OpSchema::Optional)
+        .Output(4, "present_key_side",
+                "Updated key side plane of a dynamic-scale format (k8v4 or nvfp4_g16), with the shape and type of "
+                "key_scale. Required exactly when present_key is produced for those formats. May alias key_scale; "
+                "otherwise key_scale is copied into it before the new tokens' scales are written.",
+                "SK", OpSchema::Optional)
+        .Output(5, "present_value_side",
+                "Updated value side plane of a dynamic-scale format, with the shape and type of value_scale. Required "
+                "exactly when present_value is produced for those formats. May alias value_scale.",
+                "SV", OpSchema::Optional)
         .TypeConstraint("T", {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"},
-                        "Constrain all floating-point inputs and outputs to one element type.")
-        .TypeConstraint("TCache", {"tensor(float)", "tensor(float16)", "tensor(bfloat16)", "tensor(int8)"},
-                        "Cache type must match T unless INT8 per-channel scales are supplied.")
-        .TypeConstraint("S", {"tensor(float)"}, "INT8 cache scales use float32.")
+                        "Constrain auxiliary, sink, output gate, and output tensors to one element type.")
+        .TypeConstraint("TRotary", {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"},
+                        "Rotary cache type must match T or be float32.")
+        .TypeConstraint("TNorm", {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"},
+                        "Q/K RMSNorm weight type must match T or be float32.")
+        .TypeConstraint("TQuery", {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"},
+                        "Query and key type must match T or TCacheK.")
+        .TypeConstraint("TValue", {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"},
+                        "Value type must match T or TCacheV.")
+        .TypeConstraint("TCacheK", {"tensor(float)", "tensor(float16)", "tensor(bfloat16)", "tensor(int8)", "tensor(float8e4m3fn)", "tensor(uint8)"},
+                        "Key cache storage type.")
+        .TypeConstraint("TCacheV", {"tensor(float)", "tensor(float16)", "tensor(bfloat16)", "tensor(int8)", "tensor(float8e4m3fn)", "tensor(uint8)"},
+                        "Value cache storage type.")
+        .TypeConstraint("SK", {"tensor(float)", "tensor(float16)", "tensor(uint8)", "tensor(float8e4m3fn)"},
+                        "Key cache scale/side-plane type.")
+        .TypeConstraint("SV", {"tensor(float)", "tensor(float16)", "tensor(uint8)", "tensor(float8e4m3fn)"},
+                        "Value cache scale/side-plane type.")
         .TypeConstraint("M", {"tensor(int32)"}, "Constrain selection and sequence metadata to int32.")
         .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
           DynamicSparseAttentionTypeAndShapeInference(ctx);
@@ -756,6 +844,14 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
             ONNX_NAMESPACE::TensorShapeProto status_shape;
             status_shape.add_dim()->set_dim_value(1);
             updateOutputShape(ctx, 3, status_shape);
+          }
+          for (const auto& [side_out, side_in] : {std::pair<size_t, size_t>{4, 18}, {5, 19}}) {
+            if (ctx.getNumOutputs() > side_out && ctx.hasOutput(side_out) && ctx.hasInput(side_in)) {
+              ONNX_NAMESPACE::propagateElemTypeFromInputToOutput(ctx, side_in, side_out);
+              if (hasInputShape(ctx, side_in)) {
+                ONNX_NAMESPACE::propagateShapeFromInputToOutput(ctx, side_in, side_out);
+              }
+            }
           }
         }));
 
@@ -1504,8 +1600,17 @@ It also supports optional float8, int8 or int4 quantization for the KV cache to 
 **Cache Format:**
 The past and present KV cache tensors are expected in a BNSH format: `(batch_size, num_heads, cache_sequence_length, head_size)`, where `cache_sequence_length` is the length of the cached key/value sequences, or the maximum sequence length when past and present buffer sharing is used.
 
+**Right-padded query chunks (`query_seqlens` input):**
+The optional `query_seqlens` input supports chunked prefill with a fixed query shape. Let `S` be `sequence_length`, the padded chunk length. For batch entry `b`, let `T = seqlens_k[b] + 1` be the number of tokens in the KV cache after this step, `Q = query_seqlens[b]` the number of valid (non-padded) tokens in the chunk, and `P = T - Q` the number of tokens that were cached before it. Rows `[0, Q)` of `query`, `key` and `value` are valid tokens and rows `[Q, S)` are right padding.
+
+Only the valid rows are appended to the cache, at positions `[P, T)`. Query row `s` is at absolute position `P + s`: causal attention, `local_window_size` and rotary embedding (when `position_ids` is not given) use that position. Output rows `[Q, S)` are unspecified, and so are cache rows at or beyond `T`. For every valid row the result equals that of the same call with an unpadded chunk of `Q` tokens retaining `query_seqlens` and the same `total_sequence_length`, so a caller can run every chunk of a prompt with one fixed `S`. With a quantized CUDA cache and `P = 0, Q > 1`, attention reads the original floating-point new K/V; omitting `query_seqlens` while retaining a capacity-valued bound can instead select legacy quantized-cache reads. For `P = 0, Q = 1`, both padded and unpadded calls read floating-point new K/V only when `total_sequence_length = 1`; a larger bound preserves quantized-cache reads.
+
+The scalar `total_sequence_length` is only an upper bound of the absolute `T` in this case. It is not used to tell a first prompt from a later chunk and it does not determine `P`. A windowed cache may have a capacity smaller than `T`, so its capacity is not necessarily a valid upper bound.
+
+Requirements: `causal=1`; new key/value with `kv_sequence_length == sequence_length`; `past_key` and `past_value` present; `T >= 1`, `0 <= Q <= min(S, T)` and `T <= total_sequence_length` for every batch entry (the existing rule that `total_sequence_length >= sequence_length` for a cache that is not windowed still applies, but a growing cache is not required to have `total_sequence_length == past_sequence_length + sequence_length`). Batched multi-token chunks are supported. `Q = 0` marks an idle entry with an already-populated cache: keep its `seqlens_k` unchanged and ignore all its output rows. The input is honored also when `sequence_length == 1`, where `Q` is 0 or 1. A cache that is not windowed must also hold the `P` cached tokens in `past_key` (`P` is at most the sequence dimension of `past_key`) and have room for the whole padded chunk, `P + S <= C`, where `C` is the sequence dimension of `present_key`. A windowed cache has no such requirement because it is staged internally. An execution provider that can read the values reports a violation with `INVALID_ARGUMENT`; the CUDA execution provider reads them on the device, clamps `Q` into `[0, min(S, T)]` and leaves the result unspecified. When `query_seqlens` is omitted, `Q = min(S, T)` and the behavior is unchanged.
+
 **Windowed KV Cache (`sliding_window_cache` attribute):**
-When `sliding_window_cache` is 1, the past/present buffers are window-sized instead of full-length and the operator evicts internally. Let `C` be the cache capacity (dimension 2 of `past_key`, which is also the sequence dimension of `present_key`), `W` be `local_window_size`, and `T` be the absolute number of tokens processed so far by this batch entry, i.e. `seqlens_k[b] + 1`. The scalar `total_sequence_length` input is only the batch maximum of `T`; the layout below is per batch entry, so a ragged batch gets a different resident range per entry. `C` must be at least `W`.
+When `sliding_window_cache` is 1, the past/present buffers are window-sized instead of full-length and the operator evicts internally. Let `C` be the cache capacity (dimension 2 of `past_key`, which is also the sequence dimension of `present_key`), `W` be `local_window_size`, and `T` be the absolute number of tokens processed so far by this batch entry, i.e. `seqlens_k[b] + 1`. The scalar `total_sequence_length` input is only the batch maximum of `T` (or only an upper bound of `T` when `query_seqlens` is given); the layout below is per batch entry, so a ragged batch gets a different resident range per entry. `C` must be at least `W`.
 
 After a step, rows `[0, L)` of `present_key` and `present_value` hold the `L` most recent positions in increasing position order, so row `i` holds absolute position `T - L + i`. The retained positions are always physically contiguous and start at row 0; the layout never wraps around, so a ring-buffer layout cannot be exposed through these outputs. Rows `[L, C)` are unspecified. The resident count `L` is a function of `T` alone:
 
@@ -1517,7 +1622,7 @@ L(T) = T - G * ceil((T - C) / G)    otherwise
 
 Hence `min(T, W) <= L(T) <= min(T, C)`: the whole window stays resident, and eviction reclaims `G` positions at once rather than one position per step, so consumers must not assume that the cache is kept full at `min(T, C)`.
 
-  Because `L` depends only on `T`, the resulting layout is independent of how the tokens were split into steps: a multi-token step of `S` tokens (speculative decoding, chunked prefill) leaves exactly the layout that the same tokens would produce one at a time. Any `S >= 1` is accepted, including `S > C`; a step that would evict positions it still has to read is staged internally, so the capacity does not have to cover the step. When past context is present, the existing operator restriction still applies: `sequence_length > 1` requires `batch_size == 1`.
+  Because `L` depends only on `T`, the resulting layout is independent of how the tokens were split into steps: a multi-token step of `S` tokens (speculative decoding, chunked prefill) leaves exactly the layout that the same tokens would produce one at a time. A right-padded chunk (`query_seqlens`) leaves the layout of its `Q` valid tokens only, because padding rows never enter the cache. Any `S >= 1` is accepted, including `S > C`; a step that would evict positions it still has to read is staged internally, so the capacity does not have to cover the step. Without `query_seqlens`, the existing restriction with past context still applies: `sequence_length > 1` requires `batch_size == 1`.
 
   An execution provider may accept only part of the `C >= W` range. A configuration with `C < W` (equivalently, `W > C`) is invalid and is rejected with `INVALID_ARGUMENT`. The CUDA implementation requires `C == W`, so there `G` is 1 and `L(T)` is `min(T, C)`; a larger capacity is rejected. The CPU implementation accepts any `C >= W`, and slack above the window amortizes compaction over `G` steps.
 
@@ -1569,7 +1674,7 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
               "local_window_size; a smaller capacity (W > C) is rejected with INVALID_ARGUMENT. The CUDA "
               "implementation additionally requires the capacity to equal local_window_size. Multi-token "
               "steps of any length are supported and produce the same layout as single-token steps, so the "
-              "capacity need not cover the entire step. When past context is present, sequence_length > 1 "
+              "capacity need not cover the entire step. Without query_seqlens, when past context is present, sequence_length > 1 "
               "requires batch_size == 1. See the "
               "Windowed KV Cache section of the operator description for the exact resident-range, "
               "eviction and rollback contract. Default value is 0 (full-length cache).",
@@ -1647,7 +1752,9 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         .Input(6,
                "total_sequence_length",
                "Scalar tensor equivalent to the maximum total sequence length (past + new) of the batch. Used for "
-               "checking inputs and determining prompt vs token generation case.",
+               "checking inputs and determining prompt vs token generation case. When query_seqlens is provided "
+               "this is only an upper bound of seqlens_k + 1 (for example the KV cache capacity): it is not used "
+               "to determine the prompt case or the past length.",
                "M")
         .Input(7,
                "cos_cache",
@@ -1696,6 +1803,21 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                "Optional 1D tensor of shape (head_size). See q_norm_weight. Must be provided together with q_norm_weight.",
                "T",
                OpSchema::Optional)
+        .Input(16,
+               "query_seqlens",
+               "Optional 1D tensor of shape (batch_size) with the number of valid, non-padded tokens in the "
+               "query/key/value chunk of each batch entry. The chunk is right-padded: rows [0, query_seqlens[b]) "
+               "are valid and rows [query_seqlens[b], sequence_length) are padding. Unlike seqlens_k this is a "
+               "count, not a count minus one. After the step the cache holds seqlens_k[b] + 1 tokens, so entry b "
+               "had seqlens_k[b] + 1 - query_seqlens[b] tokens before it. Requires seqlens_k[b] >= 0 and "
+               "0 <= query_seqlens[b] <= min(sequence_length, seqlens_k[b] + 1). Zero marks an idle entry "
+               "whose cache is unchanged, also when sequence_length is 1. Batched chunks are supported. "
+               "When omitted, query_seqlens[b] = min(sequence_length, "
+               "seqlens_k[b] + 1), which is the behavior without this input. See the Right-padded query chunks "
+               "section of the operator description for the full contract. Currently honored by the CPU and CUDA "
+               "execution providers; other EPs must reject the node when this input is set.",
+               "M",
+               OpSchema::Optional)
         .Output(0,
                 "output",
                 "3D output tensor with shape (batch_size, sequence_length, hidden_size)",
@@ -1731,6 +1853,240 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
           GroupQueryAttentionTypeAndShapeInference(ctx, 3, qk_output_index);
         }));
 
+constexpr const char* MultiHeadLatentAttention_ver1_doc = R"DOC(
+Multi-head latent attention (MLA) in absorbed form, with a KV cache, as used by DeepSeek-V2 and DeepSeek-V3.
+
+All query heads attend over one cache of latent rows. Each cached row (head_size wide) is the key for every head, and
+channels [v_offset, v_offset + v_head_size) of the same row are the value. The caller folds the key up-projection into
+the query and the value up-projection into the output projection, so the op never materializes per-head keys or values.
+In DeepSeek-V2 and DeepSeek-V3 a row is the 512-channel latent followed by the 64 RoPE channels: head_size = 576,
+v_head_size = 512 and v_offset = 0.
+
+The cache contract is GroupQueryAttention's with kv_num_heads = 1 and do_rotary = 0. A first prompt
+(sequence_length == total_sequence_length) writes its rows from row 0, and an entry may be right-padded
+(seqlens_k + 1 < sequence_length). Otherwise the new rows in 'key' are written at rows
+[seqlens_k + 1 - sequence_length, seqlens_k + 1) of each batch entry. present_kv has length
+max(total_sequence_length, past length); past_kv and present_kv may share one buffer of length max_sequence_length.
+Only filled rows are read, and new tokens attend causally.
+
+With v_offset = 0 the cache has the layout PagedAttention uses with kv_cache_layout = LATENT, restricted to one
+block per sequence.
+)DOC";
+
+// Shapes:
+//   query                  (batch_size, sequence_length, num_heads * head_size)
+//   key                    (batch_size, sequence_length, head_size)
+//   past_kv                (batch_size, 1, past_sequence_length or max_sequence_length, head_size), optional
+//   seqlens_k              (batch_size)
+//   total_sequence_length  scalar or (1)
+//   output                 (batch_size, sequence_length, num_heads * v_head_size)
+//   present_kv             (batch_size, 1, max(total_sequence_length, past length), head_size), optional
+// present_kv's length is static only when total_sequence_length is a constant initializer, as in
+// GroupQueryAttentionTypeAndShapeInference; otherwise it depends on runtime values and is left symbolic.
+void MultiHeadLatentAttentionTypeAndShapeInference(ONNX_NAMESPACE::InferenceContext& ctx) {
+  constexpr size_t kQuery = 0, kKey = 1, kPastKv = 2, kSeqlensK = 3, kTotalSequenceLength = 4;
+  const bool has_past = ctx.hasInput(kPastKv);
+
+  ONNX_NAMESPACE::propagateElemTypeFromInputToOutput(ctx, kQuery, 0);
+  if (ctx.hasOutput(1)) {
+    ONNX_NAMESPACE::propagateElemTypeFromInputToOutput(ctx, has_past ? kPastKv : kQuery, 1);
+  }
+
+  const int64_t num_heads = getAttribute(ctx, "num_heads", 0);
+  const int64_t v_head_size = getAttribute(ctx, "v_head_size", 0);
+  const int64_t v_offset = getAttribute(ctx, "v_offset", 0);
+  if (num_heads <= 0 || v_head_size <= 0 || v_offset < 0) {
+    fail_shape_inference("num_heads and v_head_size must be positive and v_offset non-negative.");
+  }
+  if (num_heads > std::numeric_limits<int64_t>::max() / v_head_size) {
+    fail_shape_inference("num_heads * v_head_size must not overflow.");
+  }
+  const auto* scale = ctx.getAttribute("scale");
+  if (scale != nullptr && !(scale->f() > 0.0f)) {
+    fail_shape_inference("scale must be positive.");
+  }
+
+  if (!hasInputShape(ctx, kQuery)) {
+    return;
+  }
+  const auto& query_shape = getInputShape(ctx, kQuery);
+  if (query_shape.dim_size() != 3) {
+    fail_shape_inference("query must be 3D.");
+  }
+  const auto& batch_dim = query_shape.dim(0);
+  const auto& sequence_dim = query_shape.dim(1);
+  auto known_and_different = [](const ONNX_NAMESPACE::TensorShapeProto_Dimension& a,
+                                const ONNX_NAMESPACE::TensorShapeProto_Dimension& b) {
+    return a.has_dim_value() && b.has_dim_value() && a.dim_value() != b.dim_value();
+  };
+
+  int64_t head_size = 0;  // 0: unknown
+  if (query_shape.dim(2).has_dim_value()) {
+    const int64_t q_hidden_size = query_shape.dim(2).dim_value();
+    if (q_hidden_size % num_heads != 0) {
+      fail_shape_inference("query hidden size must be divisible by num_heads.");
+    }
+    head_size = q_hidden_size / num_heads;
+    if (v_head_size > head_size || v_offset > head_size - v_head_size) {
+      fail_shape_inference("v_offset + v_head_size must not exceed head_size.");
+    }
+  }
+
+  ONNX_NAMESPACE::TensorShapeProto output_shape;
+  *output_shape.add_dim() = batch_dim;
+  *output_shape.add_dim() = sequence_dim;
+  output_shape.add_dim()->set_dim_value(num_heads * v_head_size);
+  updateOutputShape(ctx, 0, output_shape);
+
+  if (hasInputShape(ctx, kKey)) {
+    const auto& key_shape = getInputShape(ctx, kKey);
+    if (key_shape.dim_size() != 3) {
+      fail_shape_inference("key must be 3D.");
+    }
+    if (known_and_different(key_shape.dim(0), batch_dim) || known_and_different(key_shape.dim(1), sequence_dim)) {
+      fail_shape_inference("query and key must have the same batch_size and sequence_length.");
+    }
+    if (head_size > 0 && key_shape.dim(2).has_dim_value() && key_shape.dim(2).dim_value() != head_size) {
+      fail_shape_inference("key hidden size must be head_size (query hidden size / num_heads).");
+    }
+  }
+
+  int64_t past_length = -1;  // -1: unknown
+  if (has_past && hasInputShape(ctx, kPastKv)) {
+    const auto& past_shape = getInputShape(ctx, kPastKv);
+    if (past_shape.dim_size() != 4) {
+      fail_shape_inference("past_kv must be 4D.");
+    }
+    if (known_and_different(past_shape.dim(0), batch_dim)) {
+      fail_shape_inference("past_kv dimension 0 must be batch_size.");
+    }
+    if (past_shape.dim(1).has_dim_value() && past_shape.dim(1).dim_value() != 1) {
+      fail_shape_inference("past_kv dimension 1 must be 1: one latent cache shared by all heads.");
+    }
+    if (head_size > 0 && past_shape.dim(3).has_dim_value() && past_shape.dim(3).dim_value() != head_size) {
+      fail_shape_inference("past_kv dimension 3 must be head_size.");
+    }
+    if (past_shape.dim(2).has_dim_value()) {
+      past_length = past_shape.dim(2).dim_value();
+    }
+  }
+
+  // As in GroupQueryAttention's kernel, unit dimensions around (batch_size) are tolerated.
+  if (hasInputShape(ctx, kSeqlensK)) {
+    const auto& seqlens_k_shape = getInputShape(ctx, kSeqlensK);
+    if (seqlens_k_shape.dim_size() == 0 ||
+        (seqlens_k_shape.dim_size() == 1 && known_and_different(seqlens_k_shape.dim(0), batch_dim))) {
+      fail_shape_inference("seqlens_k must have shape (batch_size).");
+    }
+  }
+
+  int64_t total_sequence_length = -1;  // known only when the input is a constant initializer
+  if (const auto* total_data = ctx.getInputData(kTotalSequenceLength); total_data != nullptr) {
+    const auto data = ParseData<int32_t>(total_data);
+    if (data.size() != 1) {
+      fail_shape_inference("total_sequence_length must contain a single element.");
+    }
+    total_sequence_length = static_cast<int64_t>(data[0]);
+    if (total_sequence_length <= 0) {
+      fail_shape_inference("total_sequence_length must be positive.");
+    }
+    if (sequence_dim.has_dim_value() && total_sequence_length < sequence_dim.dim_value()) {
+      fail_shape_inference("total_sequence_length must be at least sequence_length.");
+    }
+  }
+
+  if (!ctx.hasOutput(1)) {
+    return;
+  }
+  ONNX_NAMESPACE::TensorShapeProto present_shape;
+  if (has_past) {
+    if (!hasInputShape(ctx, kPastKv)) {
+      return;
+    }
+    const auto& past_shape = getInputShape(ctx, kPastKv);
+    *present_shape.add_dim() = past_shape.dim(0);
+    present_shape.add_dim()->set_dim_value(1);
+    if (total_sequence_length > 0 && past_length >= 0) {
+      // A cache shorter than total_sequence_length grows by exactly sequence_length (GQA's rule).
+      if (total_sequence_length > past_length && sequence_dim.has_dim_value() &&
+          total_sequence_length != past_length + sequence_dim.dim_value()) {
+        fail_shape_inference(
+            "total_sequence_length must equal past_sequence_length + sequence_length for a growing "
+            "cache, or be no greater than the cache length for a preallocated one.");
+      }
+      present_shape.add_dim()->set_dim_value(std::max(total_sequence_length, past_length));
+    } else {
+      present_shape.add_dim();
+    }
+  } else {
+    // Without past_kv every step is a first prompt, so total_sequence_length == sequence_length.
+    *present_shape.add_dim() = batch_dim;
+    present_shape.add_dim()->set_dim_value(1);
+    if (total_sequence_length > 0) {
+      if (sequence_dim.has_dim_value() && sequence_dim.dim_value() != total_sequence_length) {
+        fail_shape_inference("total_sequence_length must equal sequence_length when past_kv is absent.");
+      }
+      present_shape.add_dim()->set_dim_value(total_sequence_length);
+    } else {
+      *present_shape.add_dim() = sequence_dim;
+    }
+  }
+  if (head_size > 0) {
+    present_shape.add_dim()->set_dim_value(head_size);
+  } else if (has_past) {
+    *present_shape.add_dim() = getInputShape(ctx, kPastKv).dim(3);
+  } else {
+    present_shape.add_dim();
+  }
+  updateOutputShape(ctx, 1, present_shape);
+}
+
+ONNX_MS_OPERATOR_SET_SCHEMA(
+    MultiHeadLatentAttention, 1,
+    OpSchema()
+        .SetDoc(MultiHeadLatentAttention_ver1_doc)
+        .Attr("num_heads", "Number of attention heads for q", AttributeProto::INT)
+        .Attr("v_head_size",
+              "Width of the value read from each cached row, and of each output head (kv_lora_rank). "
+              "Must satisfy 0 < v_head_size and v_offset + v_head_size <= head_size.",
+              AttributeProto::INT)
+        .Attr("v_offset",
+              "First channel of the value within each cached row. 0 when rows are stored as [latent | rope], "
+              "rope_dim when stored as [rope | latent]. Default value is 0.",
+              AttributeProto::INT,
+              static_cast<int64_t>(0))
+        .Attr("scale",
+              "Scale applied to Q*K' before softmax. Required: after absorption it is the original model's "
+              "1/sqrt(qk_nope_head_dim + qk_rope_head_dim), times any RoPE scaling factor, not 1/sqrt(head_size).",
+              AttributeProto::FLOAT)
+        .Input(0, "query",
+               "Absorbed query with shape (batch_size, sequence_length, num_heads * head_size), RoPE already applied.",
+               "T")
+        .Input(1, "key",
+               "New latent rows with shape (batch_size, sequence_length, head_size), RoPE already applied.",
+               "T")
+        .Input(2, "past_kv",
+               "Latent cache with shape (batch_size, 1, past_sequence_length, head_size), or "
+               "(batch_size, 1, max_sequence_length, head_size) when it shares its buffer with present_kv.",
+               "T", OpSchema::Optional)
+        .Input(3, "seqlens_k", "1D tensor of shape (batch_size). Equivalent to (total_sequence_lengths - 1).", "M")
+        .Input(4, "total_sequence_length",
+               "Scalar tensor: the maximum total sequence length (past + new) of the batch. Equal to sequence_length "
+               "for a first prompt.",
+               "M")
+        .Output(0, "output", "3D output tensor with shape (batch_size, sequence_length, num_heads * v_head_size)", "T")
+        .Output(1, "present_kv",
+                "Updated latent cache with shape (batch_size, 1, present_sequence_length, head_size), where "
+                "present_sequence_length = max(total_sequence_length, past_sequence_length). When past_kv shares its "
+                "buffer with present_kv, it has length max_sequence_length and is updated in place.",
+                "T", OpSchema::Optional)
+        .TypeConstraint("T", {"tensor(float16)", "tensor(bfloat16)", "tensor(float)"},
+                        "Constrain input, output and cache to float tensors.")
+        .TypeConstraint("M", {"tensor(int32)"}, "Constrain sequence lengths to int32 tensors.")
+        .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
+          MultiHeadLatentAttentionTypeAndShapeInference(ctx);
+        }));
+
 constexpr const char* PagedAttention_ver1_doc = R"DOC(
 Paged Attention.
 
@@ -1754,6 +2110,48 @@ This packing omits padding tokens.
 The query, key and value tensors contain result of hidden embedding of real tokens after input projections.
 cumulative_sequence_length records cumulated length of each sequence length.
 
+Relative-position attention (inputs 17 - 22):
+
+Providing 'rel_query' selects relative-position attention, which also requires 'rel_pos_table'. With
+d_rel = rel_query.shape[1] / num_heads and rel_extent = rel_pos_table.shape[1], the logit of query token t
+and cached key j in head h is
+
+  L[t, h, j] = scale * dot(q[t, h], k[j, h_kv]) + dot(r[t, h], rel_pos_table[:, p_t - p_j])
+
+where p_t and p_j are logical positions in the KV sequence (past_seqlens plus the offset of the token within
+its sequence), so the distance does not depend on 'position_ids'. The relative term is not multiplied by
+'scale', and it is zero when p_t - p_j is negative or at least rel_extent. Causal and local-window masking
+apply as usual. When 'value' is omitted on this path, 'key' holds packed K and V with shape
+(num_tokens, 2 * kv_hidden_size).
+
+The inputs are preprocessed in this order:
+  1. Q is multiplied by 'q_clip_scale', clipped per head to the L2 norm 'qk_clip', and then scaled by the
+     log temperature.
+  2. 'rel_query' is multiplied by 'r_clip_scale', clipped per head to the L2 norm 'rel_clip', and then scaled
+     by the log temperature.
+  3. K is clipped per KV head to the L2 norm 'qk_clip' before the KV-cache write.
+  4. When 'v_rms_norm' is set, V is normalized per KV head as v / sqrt(mean(v^2) + v_rms_norm_epsilon) before
+     the KV-cache write.
+Clipping computes x * min(1, threshold / (||x||_2 + 1e-6)), and a threshold of 0 disables it. The log
+temperature multiplies Q and 'rel_query' of token t by
+tau = 1 + log_scale_alpha * log(max(1, (position_ids[t] + 1) / log_scale_floor)), so both terms of the logit
+are scaled. Because K and V are preprocessed before the cache write, the cache holds clipped K and
+normalized V.
+
+'head_sink' participates in the softmax denominator. 'output_gate' then multiplies the attention output
+element-wise by sigmoid(output_gate).
+
+Conditional requirements:
+  - 'rel_query' and 'rel_pos_table' must be provided together.
+  - 'output_gate', 'q_clip_scale', 'r_clip_scale', 'position_ids', 'qk_clip', 'rel_clip', 'v_rms_norm' and
+    'log_scale_alpha' currently require 'rel_query'. Without it, they must be omitted or keep their defaults.
+  - 'log_scale_alpha' > 0 requires 'position_ids' and 'log_scale_floor' > 0.
+
+The CUDA implementation of relative-position attention is specialized. It requires bfloat16 activations on
+SM80 or newer, a bfloat16, float16 or PER_CHANNEL int8 KV cache, separate 'query' and 'key' inputs,
+is_causal = 1, no rotary embedding, softcap, latent KV cache, 'slot_mapping' or Q/K norm weights, and
+num_heads = 24, kv_num_heads = 8, head_size = 128, d_rel = 16 and rel_extent = 1024. Other configurations
+return NOT_IMPLEMENTED.
 )DOC";
 
 // Shape inference for PagedAttention. Here are the shapes of inputs and output:
@@ -1781,6 +2179,12 @@ cumulative_sequence_length records cumulated length of each sequence length.
 // Input 'attention_metadata':           (2) or (3), CPU memory:
 //                                       [max_query_len_bound, max_kv_len_bound,
 //                                        optional max_kv_len_lower_bound]
+// Input 'rel_query':                    (token_count, num_heads * d_rel)
+// Input 'rel_pos_table':                (d_rel, rel_extent)
+// Input 'output_gate':                  (token_count, num_heads * head_size)
+// Input 'q_clip_scale':                 (num_heads, head_size)
+// Input 'r_clip_scale':                 (num_heads, d_rel)
+// Input 'position_ids':                 (token_count)
 // Output 'output':                      (token_count, num_heads * v_head_size)
 // Output 'key_cache_out':               (num_blocks, block_size, kv_num_heads, head_size)
 // Output 'value_cache_out':             (num_blocks, block_size, kv_num_heads, head_size), absent for LATENT
@@ -1834,7 +2238,7 @@ void PagedAttentionTypeAndShapeInference(ONNX_NAMESPACE::InferenceContext& ctx) 
         output_shape.add_dim();
         updateOutputShape(ctx, 0, output_shape);
       }
-    } else if (ctx.hasInput(2)) {
+    } else if (ctx.hasInput(1) || ctx.hasInput(2)) {
       ONNX_NAMESPACE::TensorShapeProto output_shape;
       propagateShapeFromInputToOutput(ctx, 0, 0);
     } else {  // packed QKV
@@ -1855,23 +2259,21 @@ void PagedAttentionTypeAndShapeInference(ONNX_NAMESPACE::InferenceContext& ctx) 
   }
 
   // Shape inference for KV Cache output tensors
-  if (ctx.getNumOutputs() > 1) {  // has kv cache output
-    if (is_latent_kv) {
-      // A single physical cache: there is no value cache to alias out.
-      if (ctx.getNumOutputs() > 2) {
-        fail_shape_inference("value_cache_out must be absent when kv_cache_layout is 'LATENT'.");
-      }
-    } else if (ctx.getNumOutputs() != 3) {
-      fail_shape_inference("Key cache and value cache output tensors must be both present or both absent.");
-    } else if (!ctx.hasInput(4)) {
-      // value_cache is schema-optional (it must be absent for LATENT), so a SEPARATE node could omit it
-      // while still declaring value_cache_out. Fail with a clear message instead of reading input 4.
-      fail_shape_inference("value_cache is required when value_cache_out is present.");
-    }
+  const bool has_key_cache_out = ctx.getNumOutputs() > 1 && ctx.hasOutput(1);
+  const bool has_value_cache_out = ctx.getNumOutputs() > 2 && ctx.hasOutput(2);
+  if (is_latent_kv && has_value_cache_out) {
+    fail_shape_inference("value_cache_out must be absent when kv_cache_layout is 'LATENT'.");
+  }
+  if (!is_latent_kv && has_key_cache_out != has_value_cache_out) {
+    fail_shape_inference("Key cache and value cache output tensors must be both present or both absent.");
+  }
+  if (has_value_cache_out && !ctx.hasInput(4)) {
+    fail_shape_inference("value_cache is required when value_cache_out is present.");
+  }
+  if (has_key_cache_out) {
     // Types: the cache outputs alias the cache inputs, so their element type comes from inputs 3/4
-    // (T_CACHE) rather than from the query (T) — the two differ for a quantized cache. This has to
-    // run before the shape propagation below, which requires the output TypeProto to already be a
-    // tensor type.
+    // (T_CACHE_K / T_CACHE_V) rather than from the query (T) — the two may differ for quantized or
+    // asymmetric caches.
     ONNX_NAMESPACE::propagateElemTypeFromInputToOutput(ctx, 3, 1);
     // shapes
     auto& key_cache_shape = getInputShape(ctx, 3);
@@ -1881,10 +2283,25 @@ void PagedAttentionTypeAndShapeInference(ONNX_NAMESPACE::InferenceContext& ctx) 
     }
     // KV cache in and out share the same buffer, thus they have the same shape
     ONNX_NAMESPACE::propagateShapeFromInputToOutput(ctx, 3, 1);
+  }
+  if (has_value_cache_out) {
+    ONNX_NAMESPACE::propagateElemTypeFromInputToOutput(ctx, 4, 2);
+    ONNX_NAMESPACE::propagateShapeFromInputToOutput(ctx, 4, 2);
+  }
+}
 
-    if (ctx.getNumOutputs() > 2) {
-      ONNX_NAMESPACE::propagateElemTypeFromInputToOutput(ctx, 4, 2);
-      ONNX_NAMESPACE::propagateShapeFromInputToOutput(ctx, 4, 2);
+void PropagatePagedSideOutputs(ONNX_NAMESPACE::InferenceContext& ctx, size_t k_scale_idx, size_t v_scale_idx) {
+  for (const auto& [output, input] : {std::pair<size_t, size_t>{3, k_scale_idx}, {4, v_scale_idx}}) {
+    if (ctx.getNumOutputs() <= output || !ctx.hasOutput(output)) {
+      continue;
+    }
+    if (!ctx.hasInput(input)) {
+      fail_shape_inference(output == 3 ? "k_scale is required when k_scale_out is present."
+                                       : "v_scale is required when v_scale_out is present.");
+    }
+    ONNX_NAMESPACE::propagateElemTypeFromInputToOutput(ctx, input, output);
+    if (hasInputShape(ctx, input)) {
+      ONNX_NAMESPACE::propagateShapeFromInputToOutput(ctx, input, output);
     }
   }
 }
@@ -1927,15 +2344,16 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
               AttributeProto::FLOAT,
               OPTIONAL_VALUE)
         .Attr("k_quant_type",
-              "Quantization granularity of the key cache: 'NONE', 'PER_TENSOR' or 'PER_CHANNEL'. "
-              "Must be non-'NONE' exactly when 'key_cache' has a quantized element type, and then "
-              "'k_scale' is required. Default value is 'NONE'.",
+              "Quantization granularity of the key cache: 'NONE', 'PER_TENSOR', 'PER_CHANNEL', 'PER_TOKEN_HEAD' "
+              "or 'PER_GROUP'. Must be non-'NONE' exactly when 'key_cache' has a quantized element type. "
+              "'PER_TENSOR' and 'PER_CHANNEL' require a static 'k_scale'. 'PER_TOKEN_HEAD' and 'PER_GROUP' use a "
+              "dynamic side plane in 'k_scale'; 'PER_GROUP' additionally requires 'k_cache_format'. "
+              "Default value is 'NONE'.",
               AttributeProto::STRING,
               std::string("NONE"))
         .Attr("v_quant_type",
-              "Quantization granularity of the value cache: 'NONE', 'PER_TENSOR' or 'PER_CHANNEL'. "
-              "Must be non-'NONE' exactly when 'value_cache' has a quantized element type, and then "
-              "'v_scale' is required. Default value is 'NONE'.",
+              "Quantization granularity of the value cache, with the same values and rules as 'k_quant_type' "
+              "applied to 'v_scale' and 'v_cache_format'. Default value is 'NONE'.",
               AttributeProto::STRING,
               std::string("NONE"))
         .Attr("k_cache_dtype",
@@ -1953,6 +2371,24 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
               "'k_cache_dtype'. Default value is '' (use the cache tensor's element type).",
               AttributeProto::STRING,
               std::string(""))
+        .Attr("k_cache_format",
+              "Canonical per-side KvFormat specification for key_cache (authoritative when non-empty).",
+              AttributeProto::STRING,
+              std::string(""))
+        .Attr("v_cache_format",
+              "Canonical per-side KvFormat specification for value_cache (authoritative when non-empty).",
+              AttributeProto::STRING,
+              std::string(""))
+        .Attr("k_quant_group_size",
+              "Informational mirror of the PER_GROUP group size in 'k_cache_format' (0 when unused). Kernels "
+              "read the group size from 'k_cache_format'.",
+              AttributeProto::INT,
+              static_cast<int64_t>(0))
+        .Attr("v_quant_group_size",
+              "Informational mirror of the PER_GROUP group size in 'v_cache_format' (0 when unused). Kernels "
+              "read the group size from 'v_cache_format'.",
+              AttributeProto::INT,
+              static_cast<int64_t>(0))
         .Attr("kv_cache_layout",
               "Physical layout of the KV cache: 'SEPARATE' or 'LATENT'. 'SEPARATE' (the default) uses "
               "distinct 'key_cache' and 'value_cache' tensors. 'LATENT' selects absorbed Multi-head Latent "
@@ -1976,6 +2412,42 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
               "positional suffix of the latent row. Default value is 0.",
               AttributeProto::INT,
               OPTIONAL_VALUE)
+        .Attr("qk_clip",
+              "L2 norm clipping threshold applied independently per head to Q before attention and to K before "
+              "the KV-cache write; see the relative-position attention section for the order of operations. Must "
+              "be finite and non-negative. Default value is 0, which disables clipping. Currently requires "
+              "'rel_query'.",
+              AttributeProto::FLOAT,
+              0.0f)
+        .Attr("rel_clip",
+              "L2 norm clipping threshold applied per head to 'rel_query' after 'r_clip_scale' and before the log "
+              "temperature. Must be finite and non-negative. Default value is 0, which disables clipping. "
+              "Currently requires 'rel_query'.",
+              AttributeProto::FLOAT,
+              0.0f)
+        .Attr("v_rms_norm",
+              "When non-zero, applies parameterless per-head RMSNorm with epsilon 'v_rms_norm_epsilon' to V before "
+              "the KV-cache write. Default value is 0. Currently requires 'rel_query'.",
+              AttributeProto::INT,
+              static_cast<int64_t>(0))
+        .Attr("v_rms_norm_epsilon",
+              "Epsilon of the parameterless V RMSNorm enabled by 'v_rms_norm'. Must be finite and positive. "
+              "Default value is 1e-6.",
+              AttributeProto::FLOAT,
+              1e-6f)
+        .Attr("log_scale_floor",
+              "Position floor of the log temperature 1 + log_scale_alpha * log(max(1, (position_ids + 1) / "
+              "log_scale_floor)). Must be finite and non-negative, and positive when 'log_scale_alpha' > 0. "
+              "Default value is 0.",
+              AttributeProto::FLOAT,
+              0.0f)
+        .Attr("log_scale_alpha",
+              "Alpha of the log temperature 1 + log_scale_alpha * log(max(1, (position_ids + 1) / log_scale_floor)) "
+              "that scales Q and 'rel_query' after clipping. Must be finite and non-negative. Default value is 0, "
+              "which disables the scaling. A positive value requires 'position_ids' and currently requires "
+              "'rel_query'.",
+              AttributeProto::FLOAT,
+              0.0f)
         .Input(0,
                "query",
                "Query with shape (num_tokens, hidden_size), or packed QKV with shape (num_tokens, d) "
@@ -1983,28 +2455,29 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                "T")
         .Input(1,
                "key",
-               "Key with shape (num_tokens, kv_hidden_size) ",
+               "Key with shape (num_tokens, kv_hidden_size). With relative-position attention and 'value' omitted, "
+               "packed K and V with shape (num_tokens, 2 * kv_hidden_size).",
                "T",
                OpSchema::Optional)
         .Input(2,
                "value",
-               "Value with shape (num_tokens, kv_hidden_size). Must be absent when 'kv_cache_layout' is 'LATENT'.",
+               "Value with shape (num_tokens, kv_hidden_size). Must be absent when 'kv_cache_layout' is 'LATENT', and "
+               "may be absent with relative-position attention when 'key' holds packed K and V.",
                "T",
                OpSchema::Optional)
         .Input(3,
                "key_cache",
                "Block-based key cache with shape (num_blocks, block_size, kv_num_heads, cache_head_size), where "
-               "cache_head_size is (head_size + 1) / 2 for packed INT4 and head_size otherwise. This is updated in "
+               "cache_head_size is determined by k_cache_format / k_cache_dtype. This is updated in "
                "place within the op. When 'kv_cache_layout' is 'LATENT' this is the only cache, and V is read from its "
                "leading v_head_size channels.",
-               "T_CACHE")
+               "T_CACHE_K")
         .Input(4,
                "value_cache",
                "Block-based value cache with shape (num_blocks, block_size, kv_num_heads, cache_head_size), where "
-               "cache_head_size is (head_size + 1) / 2 for packed INT4 and head_size otherwise. This is updated "
-               "in place within the op. This should be the same shape as key_cache. Must be absent when "
-               "'kv_cache_layout' is 'LATENT'.",
-               "T_CACHE",
+               "cache_head_size is determined by v_cache_format / v_cache_dtype (independent of key_cache). This is updated "
+               "in place within the op. Must be absent when 'kv_cache_layout' is 'LATENT'.",
+               "T_CACHE_V",
                OpSchema::Optional)
         .Input(5,
                "cumulative_sequence_length",
@@ -2048,7 +2521,8 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         .Input(11,
                "head_sink",
                "1D tensor with shape (num_heads). Each head has a learnable sink logit that participates in the "
-               "softmax denominator but contributes no value, so attention can 'do nothing'.",
+               "softmax denominator but contributes no value, so attention can 'do nothing'. Relative-position "
+               "attention also accepts a per-token sink with shape (num_tokens, num_heads).",
                "T",
                OpSchema::Optional)
         .Input(12,
@@ -2065,15 +2539,15 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                OpSchema::Optional)
         .Input(14,
                "k_scale",
-               "Dequantization scale of the key cache. Shape is (1) when 'k_quant_type' is 'PER_TENSOR' and "
-               "(kv_num_heads, 1, head_size) when it is 'PER_CHANNEL'. Quantization is symmetric (no zero point).",
-               "T_KV_SCALE",
+               "Key-cache quantization scale or per-row side plane. Shape is (1) for PER_TENSOR, "
+               "(kv_num_heads, 1, head_size) for PER_CHANNEL, (num_blocks, block_size, kv_num_heads) or "
+               "(num_blocks, block_size, kv_num_heads, side_extent) for PER_TOKEN_HEAD / PER_GROUP / side-record formats.",
+               "T_K_SCALE",
                OpSchema::Optional)
         .Input(15,
                "v_scale",
-               "Dequantization scale of the value cache. Shape is (1) when 'v_quant_type' is 'PER_TENSOR' and "
-               "(kv_num_heads, 1, head_size) when it is 'PER_CHANNEL'. Quantization is symmetric (no zero point).",
-               "T_KV_SCALE",
+               "Value-cache quantization scale or per-row side plane, independent of k_scale.",
+               "T_V_SCALE",
                OpSchema::Optional)
         .Input(16,
                "attention_metadata",
@@ -2097,6 +2571,64 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                "attention work.",
                "S",
                OpSchema::Optional)
+        .Input(17,
+               "rel_query",
+               "Relative-position query with shape (num_tokens, num_heads * d_rel). Providing it selects "
+               "relative-position attention and requires 'rel_pos_table'.",
+               "T",
+               OpSchema::Optional)
+        .Input(18,
+               "rel_pos_table",
+               "Learned relative-position projection table with shape (d_rel, rel_extent). Column d is the projection "
+               "for query-key distance d, and other distances contribute zero. Required when 'rel_query' is "
+               "provided.",
+               "T_PARAM",
+               OpSchema::Optional)
+        .Input(19,
+               "output_gate",
+               "Output gate with shape (num_tokens, num_heads * head_size). The attention output is multiplied "
+               "element-wise by sigmoid(output_gate). Currently requires 'rel_query'.",
+               "T",
+               OpSchema::Optional)
+        .Input(20,
+               "q_clip_scale",
+               "Learned per-channel query scale with shape (num_heads, head_size), applied before 'qk_clip' "
+               "clipping. Currently requires 'rel_query'.",
+               "T_PARAM",
+               OpSchema::Optional)
+        .Input(21,
+               "r_clip_scale",
+               "Learned per-channel relative-query scale with shape (num_heads, d_rel), applied before 'rel_clip' "
+               "clipping. Currently requires 'rel_query'.",
+               "T_PARAM",
+               OpSchema::Optional)
+        .Input(22,
+               "position_ids",
+               "Absolute logical position of each query token with shape (num_tokens), normally past_seqlens plus "
+               "the offset of the token within its sequence. Values must be non-negative. Only the log temperature "
+               "reads it; relative distances come from KV-sequence positions. Required when 'log_scale_alpha' > 0.",
+               "TI64",
+               OpSchema::Optional)
+        .Input(23,
+               "tree_parent_ids",
+               "Optional 1D int32 tensor [num_tokens] for speculative tree verification. For each non-empty sequence: "
+               "if local index 0 equals -2, every token in that sequence must be -2 and standard linear masking is used; "
+               "otherwise the sequence must have length <= 32 and every local index t must satisfy "
+               "-1 <= tree_parent_ids[t] < t (strict topological order: -1 for root or an earlier ancestor). "
+               "Supported on CUDA (XQA speculative decode and portable paged decode), but not with relative-position "
+               "attention. The CUDA EP returns an error for invalid values in an eager run. CUDA graph replay skips that "
+               "check and instead validates each sequence on device: a malformed sequence gets NaN in all of its output "
+               "rows and its K/V is not written to the cache.",
+               "S",
+               OpSchema::Optional)
+        .Input(kv_cache::kPagedCptcCacheGenerationInput,
+               "cptc_cache_generation",
+               "Optional CPU int64 scalar identifying the contents of the bound SealKV CPTC page pool. Use the same "
+               "generation for ordinary continuations and a new generation before reading externally recycled or "
+               "restored pages, even if the addresses and packed contents are unchanged. Without this input, CPTC "
+               "uses only the packed cache.",
+               "TI64",
+               OpSchema::Optional)
         .Output(0,
                 "output",
                 "2D output tensor with shape (num_tokens, num_heads * v_head_size), which is "
@@ -2104,23 +2636,45 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                 "T")
         .Output(1,
                 "key_cache_out",
-                "Aliases key_cache with the same shape and element type, including its packed dimension for INT4.",
-                "T_CACHE",
+                "Aliases key_cache with the same shape and element type.",
+                "T_CACHE_K",
                 OpSchema::Optional)
         .Output(2,
                 "value_cache_out",
-                "Aliases value_cache with the same shape and element type, including its packed dimension for INT4. "
+                "Aliases value_cache with the same shape and element type. "
                 "Must be absent when 'kv_cache_layout' is 'LATENT'.",
-                "T_CACHE",
+                "T_CACHE_V",
+                OpSchema::Optional)
+        .Output(3,
+                "k_scale_out",
+                "Updated k_scale when it is a dynamic per-row side plane; may alias k_scale or be a separate copy.",
+                "T_K_SCALE",
+                OpSchema::Optional)
+        .Output(4,
+                "v_scale_out",
+                "Updated v_scale when it is a dynamic per-row side plane; may alias v_scale or be a separate copy.",
+                "T_V_SCALE",
                 OpSchema::Optional)
         .TypeConstraint("T", {"tensor(float16)", "tensor(bfloat16)"}, "Constrain input and output to float tensors.")
-        .TypeConstraint("T_CACHE",
+        .TypeConstraint("T_CACHE_K",
                         {"tensor(float16)", "tensor(bfloat16)", "tensor(int8)", "tensor(float8e4m3fn)", "tensor(uint8)"},
-                        "Constrain the KV cache to float or quantized tensors.")
-        .TypeConstraint("T_KV_SCALE", {"tensor(float)"}, "Constrain KV cache scales to float tensors.")
+                        "Constrain the key cache to float or quantized tensors.")
+        .TypeConstraint("T_CACHE_V",
+                        {"tensor(float16)", "tensor(bfloat16)", "tensor(int8)", "tensor(float8e4m3fn)", "tensor(uint8)"},
+                        "Constrain the value cache to float or quantized tensors (independent of T_CACHE_K).")
+        .TypeConstraint("T_K_SCALE",
+                        {"tensor(float)", "tensor(float16)", "tensor(uint8)", "tensor(float8e4m3fn)"},
+                        "Constrain key cache scales / side plane.")
+        .TypeConstraint("T_V_SCALE",
+                        {"tensor(float)", "tensor(float16)", "tensor(uint8)", "tensor(float8e4m3fn)"},
+                        "Constrain value cache scales / side plane.")
+        .TypeConstraint("T_PARAM", {"tensor(float)"},
+                        "Constrain learned relative-position and clipping parameters to float tensors.")
         .TypeConstraint("S", {"tensor(int32)"}, "Constrain Positional inputs to int tensor.")
+        .TypeConstraint("TI64", {"tensor(int64)"}, "Constrain position_ids and cptc_cache_generation to int64.")
         .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
           PagedAttentionTypeAndShapeInference(ctx);
+          PropagatePagedSideOutputs(ctx, 14, 15);
         }));
 
 static OpSchema PackedSparseAttentionIndexerMergeSchema() {
@@ -2238,15 +2792,21 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         .Attr("rotary_offset", "First head channel covered by rotary embedding.",
               AttributeProto::INT, static_cast<int64_t>(0))
         .Attr("qk_norm_epsilon", "QK RMSNorm epsilon.", AttributeProto::FLOAT, 1e-6f)
-        .Attr("k_quant_type", "Main key-cache quantization: NONE, PER_TENSOR, or PER_CHANNEL.",
+        .Attr("k_quant_type", "Main key-cache quantization: NONE, PER_TENSOR, or PER_CHANNEL (PER_TOKEN_HEAD and PER_GROUP are reserved and not implemented).",
               AttributeProto::STRING, std::string("NONE"))
-        .Attr("v_quant_type", "Main value-cache quantization: NONE, PER_TENSOR, or PER_CHANNEL.",
+        .Attr("v_quant_type", "Main value-cache quantization: NONE, PER_TENSOR, or PER_CHANNEL (PER_TOKEN_HEAD and PER_GROUP are reserved and not implemented).",
               AttributeProto::STRING, std::string("NONE"))
+        .Attr("k_cache_dtype", "Optional logical key-cache element type (float16, bfloat16, int8, float8e4m3fn, int4, float4e2m1). When set it must name the element type of k_cache_format, or without a format the key_cache element type.", AttributeProto::STRING, std::string(""))
+        .Attr("v_cache_dtype", "Optional logical value-cache element type (float16, bfloat16, int8, float8e4m3fn, int4, float4e2m1). When set it must name the element type of v_cache_format, or without a format the value_cache element type.", AttributeProto::STRING, std::string(""))
+        .Attr("k_cache_format", "Canonical per-side KvFormat specification for key_cache.", AttributeProto::STRING, std::string(""))
+        .Attr("v_cache_format", "Canonical per-side KvFormat specification for value_cache.", AttributeProto::STRING, std::string(""))
+        .Attr("k_quant_group_size", "Informational mirror of the PER_GROUP group size in k_cache_format.", AttributeProto::INT, static_cast<int64_t>(0))
+        .Attr("v_quant_group_size", "Informational mirror of the PER_GROUP group size in v_cache_format.", AttributeProto::INT, static_cast<int64_t>(0))
         .Input(0, "query", "Query or packed QKV, shaped as for PagedAttention.", "T")
         .Input(1, "key", "Current key.", "T", OpSchema::Optional)
         .Input(2, "value", "Current value.", "T", OpSchema::Optional)
-        .Input(3, "key_cache", "Paged main key cache.", "T_CACHE")
-        .Input(4, "value_cache", "Paged main value cache.", "T_CACHE")
+        .Input(3, "key_cache", "Paged main key cache.", "T_CACHE_K")
+        .Input(4, "value_cache", "Paged main value cache.", "T_CACHE_V")
         .Input(5, "cumulative_sequence_length", "Packed query offsets.", "S")
         .Input(6, "past_seqlens", "Past main-cache lengths.", "S")
         .Input(7, "block_table", "Logical-to-physical main-cache block table.", "S")
@@ -2265,19 +2825,24 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         .Input(16, "head_sink", "Optional softmax sink logit per query head.", "T", OpSchema::Optional)
         .Input(17, "q_norm_weight", "QK-Norm query weight.", "T", OpSchema::Optional)
         .Input(18, "k_norm_weight", "QK-Norm key weight.", "T", OpSchema::Optional)
-        .Input(19, "k_scale", "Main key-cache quantization scale.", "T_KV_SCALE", OpSchema::Optional)
-        .Input(20, "v_scale", "Main value-cache quantization scale.", "T_KV_SCALE", OpSchema::Optional)
+        .Input(19, "k_scale", "Main key-cache quantization scale or side plane.", "T_K_SCALE", OpSchema::Optional)
+        .Input(20, "v_scale", "Main value-cache quantization scale or side plane.", "T_V_SCALE", OpSchema::Optional)
         .Input(21, "attention_metadata",
                "CPU tensor [max_query_len, max_local_main_len, max_selected_entries, max_auxiliary_len, "
                "max_combined_attention_len].",
                "S", OpSchema::Optional)
         .Output(0, "output", "Shape (token_count, num_heads * head_size).", "T")
-        .Output(1, "key_cache_out", "In-place alias of key_cache.", "T_CACHE", OpSchema::Optional)
-        .Output(2, "value_cache_out", "In-place alias of value_cache.", "T_CACHE", OpSchema::Optional)
+        .Output(1, "key_cache_out", "In-place alias of key_cache.", "T_CACHE_K", OpSchema::Optional)
+        .Output(2, "value_cache_out", "In-place alias of value_cache.", "T_CACHE_V", OpSchema::Optional)
         .TypeConstraint("T", {"tensor(float16)", "tensor(bfloat16)"}, "Activation type.")
-        .TypeConstraint("T_CACHE", {"tensor(float16)", "tensor(bfloat16)", "tensor(int8)"},
-                        "Main cache storage type.")
-        .TypeConstraint("T_KV_SCALE", {"tensor(float)"}, "Main cache scale type.")
+        .TypeConstraint("T_CACHE_K", {"tensor(float16)", "tensor(bfloat16)", "tensor(int8)", "tensor(float8e4m3fn)", "tensor(uint8)"},
+                        "Main key-cache storage type.")
+        .TypeConstraint("T_CACHE_V", {"tensor(float16)", "tensor(bfloat16)", "tensor(int8)", "tensor(float8e4m3fn)", "tensor(uint8)"},
+                        "Main value-cache storage type.")
+        .TypeConstraint("T_K_SCALE", {"tensor(float)", "tensor(float16)", "tensor(uint8)", "tensor(float8e4m3fn)"},
+                        "Main key-cache scale/side-plane type.")
+        .TypeConstraint("T_V_SCALE", {"tensor(float)", "tensor(float16)", "tensor(uint8)", "tensor(float8e4m3fn)"},
+                        "Main value-cache scale/side-plane type.")
         .TypeConstraint("S", {"tensor(int32)"}, "Index and length type.")
         .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
           PagedAttentionTypeAndShapeInference(ctx);
@@ -2322,8 +2887,8 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
     SparseAttention, 1,
     OpSchema()
         .SetDoc(SparseAttention_ver1_doc)
-        .Attr("num_heads", "Number of attention heads for query", AttributeProto::INT)
-        .Attr("kv_num_heads", "Number of attention heads for key and value", AttributeProto::INT)
+        .Attr("num_heads", "Positive number of query heads. Must be divisible by kv_num_heads.", AttributeProto::INT)
+        .Attr("kv_num_heads", "Positive number of attention heads for key and value.", AttributeProto::INT)
         .Attr("scale", "Scaling factor applied prior to softmax. The default value is 1/sqrt(head_size)", AttributeProto::FLOAT,
               OPTIONAL_VALUE)
         .Attr("sparse_block_size", "Number of tokens per sparse block. Choices: 16, 32, 64, 128", AttributeProto::INT)
@@ -2969,10 +3534,18 @@ void PackedSparseAttentionIndexerTypeAndShapeInference(ONNX_NAMESPACE::Inference
                                   : " is required when policy_mode is 'csa'");
     }
   }
-  if (PackedSparseAttentionIndexerHasInput(ctx, psai::kPositionIds) == is_qsa) {
+  // A 'qsa' tree verification (tree_parent_ids) takes the rows' positions; otherwise 'qsa' derives them.
+  const bool has_tree_parent_ids = PackedSparseAttentionIndexerHasInput(ctx, psai::kTreeParentIds);
+  if (has_tree_parent_ids && !is_qsa) {
+    fail_shape_inference("PackedSparseAttentionIndexer: tree_parent_ids is only valid for policy_mode 'qsa'");
+  }
+  const bool has_position_ids = PackedSparseAttentionIndexerHasInput(ctx, psai::kPositionIds);
+  if (has_position_ids != (!is_qsa || has_tree_parent_ids)) {
     fail_shape_inference("PackedSparseAttentionIndexer: input ", psai::kPositionIds,
-                         is_qsa ? " (position_ids) must be omitted when policy_mode is 'qsa'"
-                                : " (position_ids) is required when policy_mode is 'csa'");
+                         !is_qsa            ? " (position_ids) is required when policy_mode is 'csa'"
+                         : has_position_ids ? " (position_ids) must be omitted when policy_mode is 'qsa' unless "
+                                              "tree_parent_ids is provided"
+                                            : " (position_ids) is required with tree_parent_ids");
   }
   const bool has_capture_count = PackedSparseAttentionIndexerHasInput(ctx, psai::kStateUpdateCaptureCount);
   const bool has_state_update_active = PackedSparseAttentionIndexerHasInput(ctx, psai::kStateUpdateActive);
@@ -3482,6 +4055,17 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         .Input(19, "merged_indices", "Packed merged selection [N,max_output_entries].", "M", OpSchema::Optional)
         .Input(20, "merged_counts", "Merged counts [N].", "M", OpSchema::Optional)
         .Input(21, "merged_status", "Merged device status [N].", "M", OpSchema::Optional)
+        .Input(22, "tree_parent_ids",
+               "CUDA policy_mode 'qsa' only, optional [total_tokens] int32: speculative-tree verification. A request "
+               "whose first row is -2 is linear (every row must be -2); otherwise row t's parent satisfies "
+               "-1 <= parent < t (-1 marks a root; a request may hold several roots) and the request has at most 32 "
+               "rows. Requires position_ids (the rows' positions, used to rotate their queries). Every row selects as "
+               "the linear sequence along its ancestor path: the committed blocks and the blocks the path closes "
+               "compete for the top-k in decreasing score order, path tokens are emitted as cache rows "
+               "past_sequence_length + row, and state_update rows hold every row's raw key (the key state keeps the "
+               "row order). An eager run returns an error for invalid values; CUDA graph replay skips that check and "
+               "gives every row of a malformed request an empty selection.",
+               "M", OpSchema::Optional)
         .Attr("max_output_entries", "Fixed padded output width for the optional IndexShare interface.",
               AttributeProto::INT, static_cast<int64_t>(0))
         .Attr("indexshare_state_policy", "Reuse state policy: default holds QSA and advances CSA; hold or advance overrides it.",
@@ -4879,6 +5463,19 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                "layout for the CUDA extended path. If not provided, padding is zero.",
                "T",
                OpSchema::Optional)
+        .Input(4,
+               "tree_parent_ids",
+               "Optional speculative-tree parents (CUDA extended path only), int32 with shape "
+               "(batch_size * sequence_length). For each request, local index 0 equal to -2 selects the "
+               "ordinary linear order for all of its rows; otherwise row t's parent must satisfy "
+               "-1 <= tree_parent_ids[t] < t (-1 marks a root, whose history is past_state), and tap j of "
+               "row t reads the row (k_1 - 1 - j) * dilation steps up its ancestor chain, continuing into "
+               "past_state once the chain passes the root. present_state and state_update keep the row "
+               "order (state_update row t is the projected input of row t), so a caller commits an "
+               "accepted root-to-leaf path by replaying its rows in path order. A tree has at most 32 rows: "
+               "when sequence_length exceeds 32 the input is ignored and every row is linear.",
+               "TI",
+               OpSchema::Optional)
         .Output(0,
                 "output",
                 "Convolution output with same shape as input, except the final dimension is "
@@ -4902,6 +5499,7 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         .TypeConstraint("T",
                         {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"},
                         "Constrain input and output types to float tensors.")
+        .TypeConstraint("TI", {"tensor(int32)"}, "Constrain tree_parent_ids to int32.")
         .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
           propagateElemTypeFromInputToOutput(ctx, 0, 0);
           propagateElemTypeFromInputToOutput(ctx, 0, 1);
@@ -5097,7 +5695,7 @@ All remaining slots are zero. capture_count is forbidden when state_update_capac
 
 For memory-safety containment, each GPU work item validates cumulative_sequence_length[0] == 0,
 cumulative_sequence_length[batch_size] == total_tokens, and its local range
-0 <= start < end <= total_tokens before accessing input, state, or output.
+0 <= start <= end <= total_tokens before accessing input, state, or output (an empty request is valid).
 Malformed offsets cause affected work to return without those accesses; outputs are unspecified.
 This device-side containment is not a synchronous validation or rejection mechanism.
 
@@ -5110,6 +5708,33 @@ state_length = (kernel_size - 1) * dilation positions per request instead of ker
 Dilation 1 (the default) is the undilated case and keeps the original state length, so models
 exported before the attribute existed are unaffected. input and output are already token-major
 (sequence-major, channels-last), so this op needs no separate layout attribute.
+
+CUDA also supports a dynamic grouped two-tap mode when kernel_delta and previous_mask are supplied
+together. kernel_delta has shape (total_tokens, projected_taps, groups), where
+groups = channels / group_size. For each output token and channel, add its group's projected delta
+to the channel's base weight. delta_offset selects the current-token delta and delta_offset + 1
+selects the previous-token delta; weight retains its (previous, current) tap order.
+Coefficient addition, each product, multiplication of the previous product by previous_mask, and
+the final current-plus-previous addition each round independently to the activation type.
+This order deliberately preserves the eager FP16/BF16 DFlash2 decomposition, including its
+activation-type intermediate rounding. FP32 internal evaluation with one final rounding is not
+equivalent and must not silently replace this dynamic-mode contract in another provider.
+previous_mask has shape (total_tokens, 1) and is numeric, not a conditional reset. Initial state
+therefore supplies the previous sample at each sequence's first token even when its mask is zero.
+Dynamic mode requires kernel_size=2, dilation=1, activation='none', and no bias. Omitting the two
+new inputs retains the original static-weight behavior. An omitted capture_count must occupy
+input position 5 as an empty name when the new inputs are supplied.
+The CPU and WebGPU implementations reject dynamic mode rather than ignoring these operands.
+
+Deferred state updates: when pending_state_update (same shape as state_update) and pending_count
+(int32, shape (batch_size)) are supplied, each request first shifts min(pending_count[b],
+state_update_capacity) pending input values (slots [0, n) of pending_state_update[b]) into its
+initial_state window. When state_update is produced and clamp(capture_count[b], 0,
+state_update_capacity) equals the request's sequence length, final_state for that request holds
+this post-pending window, before the request's own tokens; the caller is expected to supply the
+captured values as the next call's pending updates. pending_state_update must not share memory with state_update. Empty requests still shift in their pending values. Otherwise final_state is the state after the
+request's final token. Pending updates require the basic (non-dynamic, unpacked) mode; the WebGPU
+implementation rejects them.
 )DOC";
 
 ONNX_MS_OPERATOR_SET_SCHEMA(
@@ -5130,9 +5755,35 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
               static_cast<int64_t>(1))
         .Attr("state_update_capacity",
               "Static number of compact contiguous-prefix transition values to expose per request. "
-              "Valid range is [0, 8]. capture_count is required exactly when this is positive.",
+              "Valid range is [0, 32]. capture_count is required exactly when this is positive.",
               AttributeProto::INT,
               static_cast<int64_t>(0))
+        .Attr("group_size",
+              "Number of contiguous channels sharing each projected delta (CUDA dynamic mode only). "
+              "Must divide channels. Default is 1.",
+              AttributeProto::INT, static_cast<int64_t>(1))
+        .Attr("delta_offset",
+              "Projected-tap index of the current coefficient; subsequent indices supply older "
+              "coefficients (CUDA dynamic mode only). Default is 0.",
+              AttributeProto::INT, static_cast<int64_t>(0))
+        .Attr("delta_layout",
+              "Layout of kernel_delta: 'tap_major' (default, [total_tokens, projected_taps, groups]) "
+              "or 'group_major' ([total_tokens, groups, projected_taps]).",
+              AttributeProto::STRING, std::string("tap_major"))
+        .Attr("skip_connection",
+              "When non-zero, adds input directly to the convolution sum before output_scale/activation.",
+              AttributeProto::INT, static_cast<int64_t>(0))
+        .Attr("output_scale",
+              "Scalar multiplier applied to the (optional skip +) convolution sum before activation/rounding.",
+              AttributeProto::FLOAT, 1.0f)
+        .Attr("state_slice_offset",
+              "Starting channel offset within initial_state / final_state / state_update when multiple "
+              "convolutions share a packed per-layer state tensor. Default is 0.",
+              AttributeProto::INT, static_cast<int64_t>(0))
+        .Attr("total_state_channels",
+              "Total channel width of final_state / state_update when packing multiple convolutions "
+              "(0 = same as input channels).",
+              AttributeProto::INT, static_cast<int64_t>(0))
         .Input(0,
                "input",
                "Token-major packed input with shape (total_tokens, channels).",
@@ -5140,7 +5791,7 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         .Input(1,
                "weight",
                "Depthwise convolution kernel with shape (channels, 1, kernel_size).",
-               "T")
+               "TW")
         .Input(2,
                "cumulative_sequence_length",
                "Device tensor with shape (batch_size + 1) giving the half-open packed token "
@@ -5156,7 +5807,7 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         .Input(4,
                "initial_state",
                "Required committed carry state with shape "
-               "(batch_size, channels, (kernel_size - 1) * dilation).",
+               "(batch_size, state_channels, (kernel_size - 1) * dilation).",
                "T")
         .Input(5,
                "capture_count",
@@ -5165,6 +5816,49 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                "and state_update_capacity. Required exactly when state_update_capacity is positive.",
                "M",
                OpSchema::Optional)
+        .Input(6,
+               "kernel_delta",
+               "Optional CUDA dynamic grouped deltas with shape (total_tokens, projected_taps, "
+               "channels / group_size) or (total_tokens, channels / group_size, projected_taps).",
+               "T", OpSchema::Optional)
+        .Input(7,
+               "previous_mask",
+               "Optional numeric multiplier for the rounded previous-token product in 2-tap mode, "
+               "with shape (total_tokens, 1).",
+               "T", OpSchema::Optional)
+        .Input(8,
+               "residual",
+               "Optional residual addend with shape (total_tokens, channels) added after output_scale/activation.",
+               "T", OpSchema::Optional)
+        .Input(9,
+               "base_final_state",
+               "Optional state carrier [batch_size, total_state_channels, pad] supplying channels [0, state_slice_offset).",
+               "T", OpSchema::Optional)
+        .Input(10,
+               "base_state_update",
+               "Optional state_update carrier [batch_size, state_update_capacity, total_state_channels] supplying channels [0, state_slice_offset).",
+               "T", OpSchema::Optional)
+        .Input(11,
+               "pending_state_update",
+               "Optional pending transition values with the same shape as state_update that are applied to "
+               "initial_state before this call's tokens.",
+               "T", OpSchema::Optional)
+        .Input(12,
+               "pending_count",
+               "Optional device int32 tensor with shape (batch_size): number of leading pending_state_update "
+               "slots to apply per request. Required exactly when pending_state_update is present.",
+               "M", OpSchema::Optional)
+        .Input(13,
+               "tree_parent_ids",
+               "Optional 1D int32 tensor with shape (total_tokens) for speculative tree verification. For each "
+               "non-empty sequence: if local index 0 equals -2, every token in that sequence must be -2 and "
+               "standard linear order is used; otherwise the sequence must have length <= 32 and every local "
+               "index t must satisfy -1 <= tree_parent_ids[t] < t (strict topological order). Supported on CPU "
+               "and CUDA (basic mode, dilation=1, kernel_size<=8). The CUDA EP returns an error for invalid values in "
+               "an eager run. CUDA graph replay skips that check and instead validates each sequence on device: a "
+               "malformed sequence gets NaN in all of its output rows, its final_state equals its initial_state "
+               "(pending updates are not applied), and nothing is captured into state_update.",
+               "M", OpSchema::Optional)
         .Output(0,
                 "output",
                 "Token-major convolution output with the same shape as input.",
@@ -5172,17 +5866,20 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         .Output(1,
                 "final_state",
                 "Fully written state after each sequence's final token, with shape "
-                "(batch_size, channels, (kernel_size - 1) * dilation).",
+                "(batch_size, out_state_channels, (kernel_size - 1) * dilation).",
                 "T")
         .Output(2,
                 "state_update",
                 "Optional compact transition values with shape "
-                "(batch_size, state_update_capacity, channels). Inactive slots are zero.",
+                "(batch_size, state_update_capacity, out_state_channels). Inactive slots are zero.",
                 "T",
                 OpSchema::Optional)
         .TypeConstraint("T",
                         {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"},
                         "Constrain input and output types to float tensors.")
+        .TypeConstraint("TW",
+                        {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"},
+                        "Constrain convolution weight tensor to float, float16, or bfloat16.")
         .TypeConstraint("M",
                         {"tensor(int32)"},
                         "Constrain cumulative_sequence_length and capture_count to device int32 tensors.")
@@ -5201,6 +5898,97 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
           const int64_t dilation = getAttribute(ctx, "dilation", 1);
           if (dilation < 1) {
             fail_shape_inference("VarlenCausalConvWithState: dilation must be >= 1, got ", dilation);
+          }
+
+          const int64_t group_size = getAttribute(ctx, "group_size", 1);
+          const int64_t delta_offset = getAttribute(ctx, "delta_offset", 0);
+          const std::string delta_layout = getAttribute(ctx, "delta_layout", "tap_major");
+          const int64_t state_slice_offset = getAttribute(ctx, "state_slice_offset", 0);
+          const int64_t total_state_channels = getAttribute(ctx, "total_state_channels", 0);
+          if (group_size < 1 || group_size > std::numeric_limits<int>::max() ||
+              delta_offset < 0 || delta_offset > std::numeric_limits<int>::max() - 2 ||
+              state_slice_offset < 0 || total_state_channels < 0 ||
+              (delta_layout != "tap_major" && delta_layout != "group_major")) {
+            fail_shape_inference("VarlenCausalConvWithState: invalid dynamic or state slice attributes");
+          }
+          const bool group_major_delta = (delta_layout == "group_major");
+          const bool has_delta = ctx.getNumInputs() > 6 && ctx.getInputType(6) != nullptr;
+          const bool has_mask = ctx.getNumInputs() > 7 && ctx.getInputType(7) != nullptr;
+          if (!has_delta && has_mask) {
+            fail_shape_inference("VarlenCausalConvWithState: previous_mask requires kernel_delta");
+          }
+          if (!has_delta && (group_size != 1 || delta_offset != 0 || group_major_delta)) {
+            fail_shape_inference("VarlenCausalConvWithState: group_size, delta_offset, and delta_layout require kernel_delta");
+          }
+          if (has_delta) {
+            const auto* activation = ctx.getAttribute("activation");
+            if (dilation != 1 || (activation != nullptr && activation->s() != "none") ||
+                (ctx.getNumInputs() > 3 && ctx.getInputType(3) != nullptr)) {
+              fail_shape_inference("VarlenCausalConvWithState: dynamic mode requires dilation=1, activation=none and no bias");
+            }
+            int64_t req_taps = 2;
+            if (hasInputShape(ctx, 1)) {
+              const auto& weight = getInputShape(ctx, 1);
+              if (weight.dim_size() != 3 ||
+                  (weight.dim(1).has_dim_value() && weight.dim(1).dim_value() != 1)) {
+                fail_shape_inference("VarlenCausalConvWithState: weight must have shape (channels, 1, kernel_size)");
+              }
+              if (has_mask) {
+                if (weight.dim(2).has_dim_value() && weight.dim(2).dim_value() != 2) {
+                  fail_shape_inference("VarlenCausalConvWithState: masked dynamic weight must have shape (channels, 1, 2)");
+                }
+              } else if (weight.dim(2).has_dim_value()) {
+                req_taps = weight.dim(2).dim_value();
+                if (req_taps < 2) {
+                  fail_shape_inference("VarlenCausalConvWithState: dynamic weight kernel_size must be >= 2");
+                }
+              }
+            }
+            if (hasInputShape(ctx, 6)) {
+              const auto& delta = getInputShape(ctx, 6);
+              const int tap_axis = group_major_delta ? 2 : 1;
+              if (delta.dim_size() != 3 ||
+                  (delta.dim(tap_axis).has_dim_value() && delta.dim(tap_axis).dim_value() < delta_offset + req_taps)) {
+                fail_shape_inference("VarlenCausalConvWithState: invalid kernel_delta shape or delta_offset");
+              }
+            }
+            if (has_mask && hasInputShape(ctx, 7)) {
+              const auto& mask = getInputShape(ctx, 7);
+              if (mask.dim_size() != 2 || (mask.dim(1).has_dim_value() && mask.dim(1).dim_value() != 1)) {
+                fail_shape_inference("VarlenCausalConvWithState: previous_mask must have shape (total_tokens, 1)");
+              }
+            }
+            if (hasInputShape(ctx, 0)) {
+              const auto& input = getInputShape(ctx, 0);
+              if (input.dim_size() != 2) {
+                fail_shape_inference("VarlenCausalConvWithState: input must have rank 2");
+              }
+              if (input.dim(1).has_dim_value() &&
+                  (input.dim(1).dim_value() <= 0 || input.dim(1).dim_value() % group_size != 0)) {
+                fail_shape_inference("VarlenCausalConvWithState: group_size must divide channels");
+              }
+              if (hasInputShape(ctx, 6)) {
+                const auto& shape = getInputShape(ctx, 6);
+                if (input.dim(0).has_dim_value() && shape.dim(0).has_dim_value() &&
+                    input.dim(0).dim_value() != shape.dim(0).dim_value()) {
+                  fail_shape_inference("VarlenCausalConvWithState: dynamic inputs must match total_tokens");
+                }
+              }
+              if (has_mask && hasInputShape(ctx, 7)) {
+                const auto& shape = getInputShape(ctx, 7);
+                if (input.dim(0).has_dim_value() && shape.dim(0).has_dim_value() &&
+                    input.dim(0).dim_value() != shape.dim(0).dim_value()) {
+                  fail_shape_inference("VarlenCausalConvWithState: dynamic inputs must match total_tokens");
+                }
+              }
+              if (hasInputShape(ctx, 6) && input.dim(1).has_dim_value()) {
+                const int grp_axis = group_major_delta ? 1 : 2;
+                const auto& groups = getInputShape(ctx, 6).dim(grp_axis);
+                if (groups.has_dim_value() && groups.dim_value() != input.dim(1).dim_value() / group_size) {
+                  fail_shape_inference("VarlenCausalConvWithState: kernel_delta groups mismatch");
+                }
+              }
+            }
           }
 
           // Output 0: same shape as input (total_tokens, channels)
@@ -5248,13 +6036,31 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
             }
 
             TensorShapeProto state_shape;
-            // batch_size = cumulative_sequence_length.dim(0) - 1
+            // batch_size = cumulative_sequence_length.dim(0) - 1; propagate symbolic batch dim from state inputs
+            // when cumulative_sequence_length.dim(0) is symbolic so AllocationPlanner can apply MayInplace(9,1)/(10,2).
             if (cu_dim.has_dim_value()) {
               state_shape.add_dim()->set_dim_value(cu_dim.dim_value() - 1);
+            } else if (hasInputShape(ctx, 4) && getInputShape(ctx, 4).dim_size() == 3 &&
+                       (getInputShape(ctx, 4).dim(0).has_dim_value() || getInputShape(ctx, 4).dim(0).has_dim_param())) {
+              *state_shape.add_dim() = getInputShape(ctx, 4).dim(0);
+            } else if (hasInputShape(ctx, 9) && getInputShape(ctx, 9).dim_size() == 3 &&
+                       (getInputShape(ctx, 9).dim(0).has_dim_value() || getInputShape(ctx, 9).dim(0).has_dim_param())) {
+              *state_shape.add_dim() = getInputShape(ctx, 9).dim(0);
+            } else if (hasInputShape(ctx, 5) && getInputShape(ctx, 5).dim_size() == 1 &&
+                       (getInputShape(ctx, 5).dim(0).has_dim_value() || getInputShape(ctx, 5).dim(0).has_dim_param())) {
+              *state_shape.add_dim() = getInputShape(ctx, 5).dim(0);
             } else {
               state_shape.add_dim();  // unknown batch size
             }
-            *state_shape.add_dim() = input_shape.dim(1);  // channels
+            if (total_state_channels > 0) {
+              if (input_shape.dim(1).has_dim_value() &&
+                  state_slice_offset + input_shape.dim(1).dim_value() > total_state_channels) {
+                fail_shape_inference("VarlenCausalConvWithState: state_slice_offset + channels exceeds total_state_channels");
+              }
+              state_shape.add_dim()->set_dim_value(total_state_channels);
+            } else {
+              *state_shape.add_dim() = input_shape.dim(1);  // channels
+            }
             if (weight_shape.dim(2).has_dim_value()) {
               state_shape.add_dim()->set_dim_value((weight_shape.dim(2).dim_value() - 1) * dilation);
             } else {
@@ -5266,7 +6072,7 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
               TensorShapeProto state_update_shape;
               *state_update_shape.add_dim() = state_shape.dim(0);
               state_update_shape.add_dim()->set_dim_value(state_update_capacity);
-              *state_update_shape.add_dim() = input_shape.dim(1);
+              *state_update_shape.add_dim() = state_shape.dim(1);
               updateOutputShape(ctx, 2, state_update_shape);
             }
           }
@@ -5482,13 +6288,14 @@ capacity is the original capsule capture/layout capacity. kept_count only select
 transitions to replay; kept_count must NOT be substituted for capacity when deriving the
 decay/key/delta section offsets.
 
-State rows have layout [Hv, Dv, Dk]. The capsule contains decay [capacity, Hv],
-key [capacity, Hk, Dk], and delta [capacity, Hv, Dv] starting at their respective offsets.
+State rows have layout [Hv, Dv, Dk]. The capsule contains decay [capacity, Hv] (or
+[capacity, Hv, Dk] when key_offset - decay_offset == capacity * Hv * Dk), key [capacity, Hk, Dk],
+and delta [capacity, Hv, Dv] starting at their respective offsets.
 For every state element (h,v,i):
   hk = floor(h * Hk / Hv)
   s = source[h,v,i]
   for t = 0 .. kept_count-1:
-    s *= decay[t,h]
+    s *= decay[t,h] (or decay[t,h,i] for per-key-dimension decay)
     s += key[t,hk,i] * delta[t,h,v]
   destination[h,v,i] = s
 Unused capsule tail entries are not read. All other destination elements are preserved.
@@ -5585,8 +6392,8 @@ are preserved. One descriptor is supported per invocation; graph capture is not 
 
 constexpr const char* GatedDeltaNet_ver1_doc = R"DOC(
 Packed (token-major) gated delta network / linear attention with an explicit recurrent state.
-Implemented by CUDA and native WebGPU execution providers. WebGPU supports float and float16
-with scalar decay, `head_size_qk <= 256`, and compact state updates.
+Implemented by CPU, CUDA, and native WebGPU execution providers. WebGPU supports float and float16
+with `head_size_qk <= 256` and compact state updates.
 
 Layout. Query, key and value are token-major, so head counts are derived from the shapes
 rather than from attributes:
@@ -5623,18 +6430,32 @@ implementation reads the whole incoming state before writing any of it.
 Compact state updates. When `state_update_capacity` C is greater than zero, `capture_count`
 is required with shape `[batch_size]`. For request b, the first `capture_count[b]` local token
 transitions (clamped on device to `[0, min(C, sequence_length)]`) are emitted in one `state_update`
-float tensor `[batch_size, C * (num_heads_v + num_heads_k * head_size_qk + num_heads_v * head_size_v)]`.
-Each row is struct-of-arrays: all decay values, then all keys, then all deltas. Entries at positions
-greater than or equal to `min(capture_count[b], C, sequence_length)` are unspecified; consumers must
-read only the captured prefix. The key retains its shared `num_heads_k` representation. For scalar
-decay the decoded factors replay one transition as `S *= decay; S += outer(key, delta)`.
-Per-key-dimension decay is not supported when compact updates are enabled. `capture_count` is
-forbidden when C is zero.
+float tensor `[batch_size, C * (decay_width + num_heads_k * head_size_qk + num_heads_v * head_size_v)]`,
+where `decay_width` is `num_heads_v` for scalar decay and `num_heads_v * head_size_qk` for
+per-key-dimension decay. Each row is struct-of-arrays: all decay values, then all keys, then all
+deltas. Entries at positions greater than or equal to `min(capture_count[b], C, sequence_length)`
+are unspecified; consumers must read only the captured prefix. The key retains its shared
+`num_heads_k` representation. For scalar decay the decoded factors replay one transition as
+`S *= decay; S += outer(key, delta)`, and for per-key-dimension decay as
+`S = diag(decay) * S + outer(key, delta)`. `capture_count` is forbidden when C is zero.
 
 The optional CPU input `state_update_active` has shape `[1]`. When zero, transition capture is
 disabled, `capture_count` is ignored, `state_update` is zero-filled, and the planner may use an
 engine that cannot emit compact updates. Omitting it preserves the conservative behavior of
 treating capture as active.
+
+Deferred state updates. The optional inputs `pending_state_update` (same layout and width as
+`state_update`) and `pending_count` (`[batch_size]` int32) must be given together and require
+`initial_state`, `final_state` and a positive C. Request b first folds its first
+`min(pending_count[b], C)` pending transitions into `initial_state` with the replay rule above, then
+runs its tokens from that state. When `state_update` is produced and capture is active and covers every token of
+request b (`min(capture_count[b], C) == sequence_length > 0`), `final_state` holds the state after the pending
+transitions but before the request's tokens; the caller commits a prefix of the tokens by passing
+the captured `state_update` as the next call's `pending_state_update`, which must not share memory with `state_update`. Without the `state_update` output no request is
+deferred. For a CUDA graph replay with an active row count (`ep.cuda.decode_active_rows_ptr`), sequence_length is
+the number of active tokens. Other requests write the state
+after their last token as usual. This lets a speculative-decoding verifier keep any accepted prefix
+without a separate state replay pass.
 
 Recurrence, per value head, with S the [head_size_qk x head_size_v] state:
 
@@ -5654,12 +6475,17 @@ raw projection carried by `decay`:
 
   g = -exp(a_log) * Softplus(decay + dt_bias)
 
+`gate_activation='sigmoid'` (alias `'kda'`) computes the bounded Kimi Delta Attention decay in
+float32:
+
+  g = gate_lower_bound * Sigmoid(exp(a_log) * (decay + dt_bias))
+
 `beta_activation='sigmoid'` applies a sigmoid to `beta`, and `qk_l2_norm=1` L2-normalizes each
 query and key head vector. Folding these in avoids materializing the intermediates and keeps
 the gate arithmetic in float32 independent of the input type.
-Decay and beta may be float or the query element type (both use the same type). CUDA widens
-FP16/BF16 gate inputs to float before any gate arithmetic, avoiding standalone lossless casts.
-State, a_log, and dt_bias remain float. WebGPU currently accepts float decay and beta only.
+Decay and beta may be float or the query element type (both use the same type). CUDA, CPU, and
+WebGPU widen FP16/BF16 gate inputs to float before any gate arithmetic, avoiding standalone
+lossless casts. State, a_log, and dt_bias remain float.
 
 )DOC";
 
@@ -5675,9 +6501,13 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
               AttributeProto::FLOAT, 0.0f)
         .Attr("gate_activation",
               "'none' (default) treats `decay` as the effective log-space decay. 'softplus' computes "
-              "-exp(a_log) * Softplus(decay + dt_bias) in float32. 'qwen' is accepted as a legacy "
-              "alias of 'softplus' with identical behavior.",
+              "-exp(a_log) * Softplus(decay + dt_bias) in float32 ('qwen' is accepted as a legacy "
+              "alias). 'sigmoid' (or 'kda') computes gate_lower_bound * Sigmoid(exp(a_log) * "
+              "(decay + dt_bias)) in float32.",
               AttributeProto::STRING, std::string("none"))
+        .Attr("gate_lower_bound",
+              "Negative lower bound applied when gate_activation is 'sigmoid' or 'kda'. Default -5.0.",
+              AttributeProto::FLOAT, -5.0f)
         .Attr("beta_activation",
               "'none' (default) treats `beta` as the effective update rate. 'sigmoid' applies a "
               "sigmoid.",
@@ -5689,11 +6519,11 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         .Attr("chunk_size",
               "Tuning hint for the chunk-parallel prefill algorithm. On CUDA, 32 pins the narrow "
               "chunk and any other value lets the implementation select the widest chunk the device "
-              "can hold. On WebGPU, 16 opts into the chunkwise prefill route on supported Apple silicon; "
-              "default 64 retains recurrent execution. Default 64.",
+              "can hold. On WebGPU, 1 keeps recurrent execution and any larger value uses the chunkwise "
+              "prefill route on supported Apple silicon when its workspace fits in 64 MiB. Default 64.",
               AttributeProto::INT, static_cast<int64_t>(64))
         .Attr("state_update_capacity",
-              "Capacity C for compact contiguous-prefix transition capture, in [0, 8]. "
+              "Capacity C for compact contiguous-prefix transition capture, in [0, 32]. "
               "0 (default) disables compact state-update outputs.",
               AttributeProto::INT, static_cast<int64_t>(0))
         .Input(0, "query", "Query or packed QKV, shaped as described above.", "T")
@@ -5717,11 +6547,11 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                "V-major. Required for packed QKV. May alias final_state.",
                "TS", OpSchema::Optional)
         .Input(7, "a_log",
-               "Per-head A_log, shape (num_heads_v). Requires gate_activation=softplus.",
+               "Per-head A_log, shape (num_heads_v). Used when gate_activation is 'softplus' or 'sigmoid'/'kda'.",
                "TS", OpSchema::Optional)
         .Input(8, "dt_bias",
-               "Per-head gate bias, shape (num_heads_v). "
-               "Requires gate_activation=softplus.",
+               "Gate bias, shape (num_heads_v) or (num_heads_v, head_size_qk) / (num_heads_v * head_size_qk). "
+               "Used when gate_activation is 'softplus' or 'sigmoid'/'kda'.",
                "TS", OpSchema::Optional)
         .Input(9, "capture_count",
                "Number of leading local token transitions to capture for each request, shape "
@@ -5732,6 +6562,27 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                "CPU int32 control with shape (1). Zero disables transition capture, ignores "
                "capture_count, and produces a zero-filled state_update. Omission is conservative.",
                "TI", OpSchema::Optional)
+        .Input(11, "pending_state_update",
+               "Deferred transitions in the state_update layout, shape (batch_size, state_update width). "
+               "Provided together with pending_count; enables the deferred state-update mode.",
+               "TS", OpSchema::Optional)
+        .Input(12, "pending_count",
+               "Number of leading pending transitions to fold into initial_state for each request, shape "
+               "(batch_size). Clamped on device to [0, state_update_capacity].",
+               "TI", OpSchema::Optional)
+        .Input(13, "tree_parent_ids",
+               "Optional 1D int32 tensor with shape (total_tokens) for speculative tree verification. For each "
+               "non-empty sequence: if local index 0 equals -2, every token in that sequence must be -2 and "
+               "standard linear order is used; otherwise the sequence must have length <= 32 and every local "
+               "index t must satisfy -1 <= tree_parent_ids[t] < t (strict topological order), with "
+               "state_update_capacity <= 32. Supported on CPU and CUDA (head_size_qk in {64, 128, 256}); "
+               "unsupported on WebGPU. The CUDA EP returns an error for invalid values in an eager run. CUDA graph "
+               "replay skips that check and instead validates each sequence on device: a malformed sequence gets NaN "
+               "in all of its output rows, its final_state equals its initial_state (pending transitions are not "
+               "applied), and nothing is captured into state_update. When cu_seqlens is omitted and the sequence "
+               "length exceeds 32, no sequence can be a tree, so the CUDA EP ignores the input and runs the linear "
+               "engines; it does the same for an eager run whose sequences are all linear.",
+               "TI", OpSchema::Optional)
         .Output(0, "output",
                 "Output, shape (total_tokens, max(num_heads_q, num_heads_v), head_size_v)", "T")
         .Output(1, "final_state",
@@ -5740,8 +6591,10 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                 "TS", OpSchema::Optional)
         .Output(2, "state_update",
                 "Struct-of-arrays compact transition factors, shape "
-                "(batch_size, state_update_capacity * (num_heads_v + num_heads_k * "
-                "head_size_qk + num_heads_v * head_size_v)).",
+                "(batch_size, state_update_capacity * (decay_width + num_heads_k * "
+                "head_size_qk + num_heads_v * head_size_v)), where decay_width is "
+                "num_heads_v for scalar decay and num_heads_v * head_size_qk for "
+                "per-key-dimension decay.",
                 "TS", OpSchema::Optional)
         .TypeConstraint("T", {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"},
                         "Constrain query/key/value/output types.")
@@ -5874,11 +6727,15 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
             }
           };
 
+          const bool has_tree_parent_ids = ctx.getNumInputs() > 13 && ctx.hasInput(13);
           const int64_t state_update_capacity =
               getAttribute(ctx, "state_update_capacity", static_cast<int64_t>(0));
-          if (state_update_capacity < 0 || state_update_capacity > kMaxStateWindow) {
+          if (state_update_capacity < 0 ||
+              (has_tree_parent_ids && state_update_capacity > kMaxStateWindow) ||
+              state_update_capacity > std::numeric_limits<int>::max()) {
             fail_shape_inference("GatedDeltaNet: state_update_capacity must be in [0, ",
-                                 kMaxStateWindow, "], got ", state_update_capacity);
+                                 has_tree_parent_ids ? kMaxStateWindow : std::numeric_limits<int>::max(),
+                                 "], got ", state_update_capacity);
           }
           if (ctx.getNumOutputs() > 2) {
             ONNX_NAMESPACE::TensorShapeProto capsule_shape;
@@ -5900,15 +6757,27 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
 
               constexpr int64_t max_dimension = std::numeric_limits<int64_t>::max();
               if (num_heads_k > max_dimension / head_size_qk ||
-                  num_heads_v > max_dimension / head_size_v) {
+                  num_heads_v > max_dimension / head_size_v ||
+                  num_heads_v > max_dimension / head_size_qk) {
                 fail_shape_inference("GatedDeltaNet: state_update width overflows int64");
               }
+              const std::string update_rule =
+                  getAttribute(ctx, "update_rule", std::string("gated_delta"));
+              const bool rule_uses_decay =
+                  update_rule == "gated" || update_rule == "gated_delta";
+              const bool has_decay_input =
+                  rule_uses_decay && ctx.getNumInputs() > 4 && ctx.getInputType(4) != nullptr;
+              const bool decay_rank_known = !has_decay_input || hasInputShape(ctx, 4);
+              const bool decay_per_key_dim =
+                  has_decay_input && hasInputShape(ctx, 4) &&
+                  getInputShape(ctx, 4).dim_size() == token_dims + 2;
+              const int64_t decay_width = decay_per_key_dim ? num_heads_v * head_size_qk : num_heads_v;
               const int64_t key_width = num_heads_k * head_size_qk;
               const int64_t value_width = num_heads_v * head_size_v;
-              if (num_heads_v > max_dimension - key_width) {
+              if (decay_width > max_dimension - key_width) {
                 fail_shape_inference("GatedDeltaNet: state_update width overflows int64");
               }
-              const int64_t width_without_capacity = num_heads_v + key_width;
+              const int64_t width_without_capacity = decay_width + key_width;
               if (value_width > max_dimension - width_without_capacity) {
                 fail_shape_inference("GatedDeltaNet: state_update width overflows int64");
               }
@@ -5917,7 +6786,9 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                   per_token_width > max_dimension / state_update_capacity) {
                 fail_shape_inference("GatedDeltaNet: state_update width overflows int64");
               }
-              width->set_dim_value(state_update_capacity * per_token_width);
+              if (state_update_capacity == 0 || decay_rank_known) {
+                width->set_dim_value(state_update_capacity * per_token_width);
+              }
             }
             updateOutputShape(ctx, 2, capsule_shape);
           }
@@ -6052,6 +6923,372 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
           propagateElemTypeFromInputToOutput(ctx, 0, 0);
           propagateShapeFromInputToOutput(ctx, 0, 0);
+        }));
+
+constexpr const char* GatedDeltaNetMixer_ver1_doc = R"DOC(
+Token mixer of a Gated DeltaNet layer (Qwen3-Next, Qwen3.5) after its input projections: the causal convolution of
+the projected query, key and value, the gated delta rule recurrence, and the gated RMS normalization of the
+recurrence output. The op computes this composition of contrib ops:
+
+  conv_out, present_conv_state, conv_state_update = CausalConvWithState(
+      projected[..., :conv_channels], conv_weight, conv_bias, past_conv_state,
+      activation='silu', channels_last=1, state_channels_last=0, state_length=state_length,
+      state_update_capacity=state_update_capacity)
+  core, present_recurrent_state, recurrent_state_update = GatedDeltaNet(
+      conv_out as packed QKV, decay, beta, initial_state=past_recurrent_state, a_log=a_log, dt_bias=dt_bias,
+      capture_count=capture_count, update_rule='gated_delta', gate_activation='softplus', beta_activation='sigmoid',
+      qk_l2_norm=1, scale=scale, state_update_capacity=state_update_capacity)
+  output = GatedRMSNorm(Heads(core), norm_weight, z, epsilon=epsilon, activation=norm_activation)
+
+Layout, with conv_channels = 2 * num_heads_qk * head_size_qk + num_heads_v * head_size_v and
+G = num_heads_v / num_heads_qk:
+
+  projected   (batch_size, sequence_length, conv_channels), the query, key and value projections, or
+              (batch_size, sequence_length, conv_channels + num_heads_v * head_size_v) with the output gate z after
+              them. z is the separate input z otherwise.
+  decay       (batch_size, sequence_length, num_heads_v), the raw decay projection, or
+              (batch_size, sequence_length, 2 * num_heads_v) with the beta logits after it. beta is the separate input
+              beta otherwise.
+  conv state  (batch_size, conv_channels, state_length).
+  recurrent state (batch_size, num_heads_v, head_size_v, head_size_qk), float, V-major.
+  output      (batch_size, sequence_length, num_heads_v * head_size_v).
+
+Head counts and sizes come from the shapes: num_heads_v from a_log, head_size_v from norm_weight, head_size_qk
+from the recurrent state, and num_heads_qk from the width of conv_weight. Value head h reads query and key head
+floor(h / G). Heads() keeps the value-head order when transpose_value_heads is 0. When it is 1, the output of value
+head h = kh * G + r, and the gate z it is multiplied with, sit at head position r * num_heads_qk + kh: the
+(num_heads_qk, G) grid of value heads is transposed, as a Reshape-Transpose-Reshape of the recurrence output would.
+
+Values are rounded to T wherever the composition rounds them (the convolution output and the recurrence output),
+and the compact state updates follow CausalConvWithState and GatedDeltaNet: conv_state_update holds the first
+min(sequence_length, state_update_capacity) input rows of the convolution (later rows are zero), and
+recurrent_state_update holds the first min(capture_count, state_update_capacity, sequence_length) transitions.
+recurrent_state_update is (batch_size, state_update_capacity * (num_heads_v + num_heads_qk * head_size_qk +
+num_heads_v * head_size_v)). An implementation may sum the recurrence in another order than GatedDeltaNet, so its
+float results, and through them the rounded outputs, can differ from the composition by rounding errors.
+
+The CUDA implementation computes a sequence of at most 8 tokens with head sizes 128, a 4-tap convolution and 16-bit T
+in one kernel on sm_90 and newer, with the arithmetic of the staged decode kernel of GatedDeltaNet (which GatedDeltaNet
+runs for 16 query/key heads and 48 value heads at batch size 1); other shapes run the composition's kernels.
+)DOC";
+
+ONNX_MS_OPERATOR_SET_SCHEMA(
+    GatedDeltaNetMixer, 1,
+    OpSchema()
+        .SetDoc(GatedDeltaNetMixer_ver1_doc)
+        .Attr("state_length",
+              "Convolution history length held by the conv states; 0 (default) uses kernel_size - 1. "
+              "An explicit length must be at least kernel_size - 1.",
+              AttributeProto::INT, static_cast<int64_t>(0))
+        .Attr("state_update_capacity",
+              "Capacity C of the compact speculative state updates, in [0, 8]. 0 (default) disables them.",
+              AttributeProto::INT, static_cast<int64_t>(0))
+        .Attr("scale",
+              "Scale of the recurrence output. When 0.0 (default) uses 1/sqrt(head_size_qk).",
+              AttributeProto::FLOAT, 0.0f)
+        .Attr("epsilon",
+              "Epsilon of the gated RMS normalization. Default is 1e-6.",
+              AttributeProto::FLOAT, 1e-6f)
+        .Attr("norm_activation",
+              "Activation of the output gate z. One of: 'silu' (default), 'swish' (alias of 'silu'), 'sigmoid'.",
+              AttributeProto::STRING, std::string("silu"))
+        .Attr("transpose_value_heads",
+              "When 1, transpose the (num_heads_qk, num_heads_v / num_heads_qk) grid of value heads in the output "
+              "and gate positions, as described above. Default is 0.",
+              AttributeProto::INT, static_cast<int64_t>(0))
+        .Input(0, "projected",
+               "Query, key and value projections, optionally followed by the output gate z: shape "
+               "(batch_size, sequence_length, conv_channels) or "
+               "(batch_size, sequence_length, conv_channels + num_heads_v * head_size_v).",
+               "T")
+        .Input(1, "z",
+               "Output gate, shape (batch_size, sequence_length, num_heads_v * head_size_v). Required exactly when "
+               "projected has no gate part.",
+               "T", OpSchema::Optional)
+        .Input(2, "decay",
+               "Raw decay projection, optionally followed by the beta logits: shape "
+               "(batch_size, sequence_length, num_heads_v) or (batch_size, sequence_length, 2 * num_heads_v). "
+               "Float or T.",
+               "TG")
+        .Input(3, "beta",
+               "Beta logits, shape (batch_size, sequence_length, num_heads_v), of the element type of decay. Required "
+               "exactly when decay has no beta part.",
+               "TG", OpSchema::Optional)
+        .Input(4, "conv_weight", "Depthwise convolution kernel, shape (conv_channels, 1, kernel_size).", "T")
+        .Input(5, "conv_bias", "Optional convolution bias, shape (conv_channels).", "T", OpSchema::Optional)
+        .Input(6, "past_conv_state",
+               "Convolution history, shape (batch_size, conv_channels, state_length). May share its buffer with "
+               "present_conv_state.",
+               "T")
+        .Input(7, "past_recurrent_state",
+               "Recurrent state, shape (batch_size, num_heads_v, head_size_v, head_size_qk), V-major. "
+               "May alias present_recurrent_state.",
+               "TS")
+        .Input(8, "a_log", "Per-head A_log, shape (num_heads_v).", "TS")
+        .Input(9, "dt_bias", "Per-head decay bias, shape (num_heads_v).", "TS")
+        .Input(10, "norm_weight", "Gated RMS normalization weight, shape (head_size_v).", "T")
+        .Input(11, "capture_count",
+               "Number of leading token transitions to capture for each request, shape (batch_size). Clamped on "
+               "device to [0, min(state_update_capacity, sequence_length)]. Required exactly when "
+               "state_update_capacity is positive.",
+               "TI", OpSchema::Optional)
+        .Output(0, "output",
+                "Normalized and gated recurrence output, shape (batch_size, sequence_length, num_heads_v * head_size_v).",
+                "T")
+        .Output(1, "present_conv_state", "Convolution history after the last token, shape as past_conv_state.", "T")
+        .Output(2, "present_recurrent_state", "Recurrent state after the last token, shape as past_recurrent_state.",
+                "TS")
+        .Output(3, "conv_state_update",
+                "Compact convolution state update, shape (batch_size, state_update_capacity, conv_channels). "
+                "Requires state_update_capacity > 0.",
+                "T", OpSchema::Optional)
+        .Output(4, "recurrent_state_update",
+                "Compact recurrence transitions, shape (batch_size, state_update_capacity * (num_heads_v + "
+                "num_heads_qk * head_size_qk + num_heads_v * head_size_v)), laid out as GatedDeltaNet's "
+                "state_update. Requires state_update_capacity > 0.",
+                "TS", OpSchema::Optional)
+        .TypeConstraint("T", {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"},
+                        "Constrain projections, convolution tensors and output to float tensors.")
+        .TypeConstraint("TS", {"tensor(float)"}, "The recurrent state, its updates and the gate parameters are float.")
+        .TypeConstraint("TG", {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"},
+                        "Decay and beta are float or the element type of projected. Gate arithmetic is float.")
+        .TypeConstraint("TI", {"tensor(int32)"}, "Constrain capture_count to int32.")
+        .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
+          propagateElemTypeFromInputToOutput(ctx, 0, 0);
+          propagateElemTypeFromInputToOutput(ctx, 0, 1);
+          updateOutputElemType(ctx, 2, ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+          if (ctx.getNumOutputs() > 3 && ctx.hasOutput(3)) {
+            propagateElemTypeFromInputToOutput(ctx, 0, 3);
+          }
+          if (ctx.getNumOutputs() > 4 && ctx.hasOutput(4)) {
+            updateOutputElemType(ctx, 4, ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+          }
+
+          const int64_t capacity = getAttribute(ctx, "state_update_capacity", static_cast<int64_t>(0));
+          if (capacity < 0 || capacity > 8) {
+            fail_shape_inference("GatedDeltaNetMixer: state_update_capacity must be in [0, 8], got ", capacity);
+          }
+          if (capacity == 0 &&
+              ((ctx.getNumOutputs() > 3 && ctx.hasOutput(3)) || (ctx.getNumOutputs() > 4 && ctx.hasOutput(4)))) {
+            fail_shape_inference(
+                "GatedDeltaNetMixer: conv_state_update and recurrent_state_update outputs require "
+                "state_update_capacity > 0");
+          }
+          const std::string norm_activation = getAttribute(ctx, "norm_activation", std::string("silu"));
+          if (norm_activation != "silu" && norm_activation != "swish" && norm_activation != "sigmoid") {
+            fail_shape_inference("GatedDeltaNetMixer: norm_activation must be 'silu', 'swish' or 'sigmoid'");
+          }
+
+          if (hasInputShape(ctx, 6)) {
+            propagateShapeFromInputToOutput(ctx, 6, 1);
+          }
+          if (!hasInputShape(ctx, 7)) {
+            return;
+          }
+          const auto& state_shape = getInputShape(ctx, 7);
+          if (state_shape.dim_size() != 4) {
+            fail_shape_inference("GatedDeltaNetMixer: past_recurrent_state must have rank 4");
+          }
+          propagateShapeFromInputToOutput(ctx, 7, 2);
+
+          if (hasInputShape(ctx, 0)) {
+            const auto& projected_shape = getInputShape(ctx, 0);
+            if (projected_shape.dim_size() != 3) {
+              fail_shape_inference("GatedDeltaNetMixer: projected must have rank 3");
+            }
+            ONNX_NAMESPACE::TensorShapeProto out_shape;
+            *out_shape.add_dim() = projected_shape.dim(0);
+            *out_shape.add_dim() = projected_shape.dim(1);
+            auto* width = out_shape.add_dim();
+            if (state_shape.dim(1).has_dim_value() && state_shape.dim(2).has_dim_value()) {
+              width->set_dim_value(state_shape.dim(1).dim_value() * state_shape.dim(2).dim_value());
+            }
+            updateOutputShape(ctx, 0, out_shape);
+          }
+
+          if (capacity == 0 || !hasInputShape(ctx, 4)) {
+            return;
+          }
+          const auto& weight_shape = getInputShape(ctx, 4);
+          if (weight_shape.dim_size() != 3) {
+            fail_shape_inference("GatedDeltaNetMixer: conv_weight must have rank 3");
+          }
+          if (ctx.getNumOutputs() > 3 && ctx.hasOutput(3)) {
+            ONNX_NAMESPACE::TensorShapeProto update_shape;
+            *update_shape.add_dim() = state_shape.dim(0);
+            update_shape.add_dim()->set_dim_value(capacity);
+            *update_shape.add_dim() = weight_shape.dim(0);
+            updateOutputShape(ctx, 3, update_shape);
+          }
+          if (ctx.getNumOutputs() > 4 && ctx.hasOutput(4)) {
+            ONNX_NAMESPACE::TensorShapeProto capsule_shape;
+            *capsule_shape.add_dim() = state_shape.dim(0);
+            auto* width = capsule_shape.add_dim();
+            if (weight_shape.dim(0).has_dim_value() && state_shape.dim(1).has_dim_value() &&
+                state_shape.dim(2).has_dim_value()) {
+              const int64_t conv_channels = weight_shape.dim(0).dim_value();
+              const int64_t num_heads_v = state_shape.dim(1).dim_value();
+              const int64_t value_width = num_heads_v * state_shape.dim(2).dim_value();
+              if (conv_channels <= value_width || (conv_channels - value_width) % 2 != 0) {
+                fail_shape_inference(
+                    "GatedDeltaNetMixer: conv_channels must be 2 * num_heads_qk * head_size_qk + "
+                    "num_heads_v * head_size_v");
+              }
+              const int64_t key_width = (conv_channels - value_width) / 2;
+              width->set_dim_value(capacity * (num_heads_v + key_width + value_width));
+            }
+            updateOutputShape(ctx, 4, capsule_shape);
+          }
+        }));
+
+constexpr const char* MoEGroupRouter_ver1_doc = R"DOC(
+Fused group-limited sigmoid MoE router (noaux_tc) as used by BailingMoeV3 / DeepSeek-V3.
+Computes s = sigmoid(logits), selects topk_group groups by the sum of top group_topk values of
+(s + expert_bias) per group, selects top_k experts from those groups by (s + expert_bias), and
+writes log(max(s, 1e-20)) at the selected experts and router_sentinel elsewhere into a 2D
+(total_tokens, num_experts) output tensor ready for MoE / QMoE.
+
+Alternatively, paired selection_scores and router_weights outputs expose full FP32 arrays
+(total_tokens, num_experts). router_weights contains unbiased sigmoid values, and selection_scores
+contains those values plus expert_bias. This path does not select, mask, normalize, scale or take
+logarithms. The consumer performs top-k selection and selected-weight normalization/scaling.
+Full-score outputs require n_group=topk_group=1, num_experts<=512 and rows<=INT_MAX, and cannot be
+combined with the legacy router_probs output. Full-score sigmoid uses 1/(1+exp(-x));
+legacy dense-only routing is unchanged.
+
+With full-score outputs, optional projection_weight is an ordinary dense, unquantized T tensor
+(num_experts, width). In this case logits is a rank-two activation tensor (total_tokens, width),
+width is positive and divisible by 256, and the projection accumulates in FP32 before sigmoid
+without an intermediate T rounding boundary. The CUDA FP32 reduction order depends on the row count
+(one warp per row and expert for most small batches, a four-warp K split for exactly 8 rows, and a
+cuBLAS GEMM for more than 16 rows), so a token's scores can differ in the last bits across row counts.
+Projection requires full-score outputs.
+)DOC";
+
+ONNX_MS_OPERATOR_SET_SCHEMA(
+    MoEGroupRouter, 1,
+    OpSchema()
+        .SetDoc(MoEGroupRouter_ver1_doc)
+        .Attr("top_k", "Positive number of experts selected per token.", AttributeProto::INT)
+        .Attr("n_group", "Positive number of expert groups.", AttributeProto::INT, static_cast<int64_t>(1))
+        .Attr("topk_group", "Positive number of active expert groups selected per token.", AttributeProto::INT,
+              static_cast<int64_t>(1))
+        .Attr("group_topk", "Positive number of top experts summed within each group, clamped to the group size.",
+              AttributeProto::INT, static_cast<int64_t>(2))
+        .Attr("router_sentinel", "Value written to non-selected expert positions.",
+              AttributeProto::FLOAT, -10000.0f)
+        .Input(0, "logits",
+               "Router logits (..., num_experts), or activations (total_tokens, width) "
+               "when projection_weight is provided.",
+               "T")
+        .Input(1, "expert_bias", "1D float32 expert bias tensor of shape (num_experts).", "TF")
+        .Input(2, "projection_weight", "Optional dense projection weights (num_experts, width).",
+               "T", OpSchema::Optional)
+        .Output(0, "router_probs", "2D routed log-scores tensor of shape (total_tokens, num_experts).",
+                "T", OpSchema::Optional)
+        .Output(1, "selection_scores",
+                "Full FP32 sigmoid values plus expert_bias (total_tokens, num_experts). "
+                "Requires router_weights and omitted router_probs.",
+                "TF", OpSchema::Optional)
+        .Output(2, "router_weights",
+                "Full FP32 unbiased sigmoid values (total_tokens, num_experts), without normalization or scaling.",
+                "TF", OpSchema::Optional)
+        .TypeConstraint("T", {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"},
+                        "Constrain input and output types to float tensors.")
+        .TypeConstraint("TF", {"tensor(float)"}, "Constrain expert_bias and routing weights/scores to float32.")
+        .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
+          if (ctx.getNumOutputs() > 0) propagateElemTypeFromInputToOutput(ctx, 0, 0);
+          if (ctx.getNumOutputs() > 1) updateOutputElemType(ctx, 1, ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+          if (ctx.getNumOutputs() > 2) updateOutputElemType(ctx, 2, ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+          const bool projected = ctx.getNumInputs() > 2 && ctx.getInputType(2) != nullptr;
+          if (projected) {
+            const int64_t k = getAttribute(ctx, "top_k", 0);
+            if (k < 1) {
+              fail_shape_inference("MoEGroupRouter top_k must be positive, got ", k);
+            }
+            // Validate every known operand, including when activation rank is unknown.
+            const ONNX_NAMESPACE::TensorShapeProto* shapes[3] = {nullptr, nullptr, nullptr};
+            const char* names[3] = {"input", "projection_weight", "expert_bias"};
+            const size_t inputs[3] = {0, 2, 1};
+            for (size_t i = 0; i < 3; ++i) {
+              if (!hasInputShape(ctx, inputs[i])) continue;
+              shapes[i] = &getInputShape(ctx, inputs[i]);
+              const int rank = i == 2 ? 1 : 2;
+              if (shapes[i]->dim_size() != rank) {
+                fail_shape_inference("MoEGroupRouter ", names[i], " must be rank ", rank,
+                                     ", got ", shapes[i]->dim_size());
+              }
+            }
+            if (shapes[0] && shapes[0]->dim(0).has_dim_value()) {
+              const int64_t rows = shapes[0]->dim(0).dim_value();
+              if (rows < 0 || rows > std::numeric_limits<int>::max()) {
+                fail_shape_inference("MoEGroupRouter rows must be in [0, INT_MAX], got ", rows);
+              }
+            }
+            for (size_t i : {size_t{0}, size_t{1}}) {
+              if (!shapes[i] || !shapes[i]->dim(1).has_dim_value()) continue;
+              const int64_t width = shapes[i]->dim(1).dim_value();
+              if (width <= 0 || width > std::numeric_limits<int>::max() || width % 256 != 0) {
+                fail_shape_inference("MoEGroupRouter ", names[i],
+                                     " width must be a positive multiple of 256 and <= INT_MAX, got ", width);
+              }
+            }
+            for (size_t i : {size_t{1}, size_t{2}}) {
+              if (!shapes[i] || !shapes[i]->dim(0).has_dim_value()) continue;
+              const int64_t experts = shapes[i]->dim(0).dim_value();
+              if (experts < k || experts > 512) {
+                fail_shape_inference("MoEGroupRouter requires k <= experts <= 512, got k=", k,
+                                     " ", names[i], " experts=", experts);
+              }
+            }
+            if (shapes[0] && shapes[1] && shapes[0]->dim(1).has_dim_value() &&
+                shapes[1]->dim(1).has_dim_value() &&
+                shapes[0]->dim(1).dim_value() != shapes[1]->dim(1).dim_value()) {
+              fail_shape_inference("MoEGroupRouter weight width must match input width, got ",
+                                   shapes[1]->dim(1).dim_value(), " and ", shapes[0]->dim(1).dim_value());
+            }
+            if (shapes[1] && shapes[2] && shapes[1]->dim(0).has_dim_value() &&
+                shapes[2]->dim(0).has_dim_value() &&
+                shapes[1]->dim(0).dim_value() != shapes[2]->dim(0).dim_value()) {
+              fail_shape_inference("MoEGroupRouter bias length must match weight experts, got ",
+                                   shapes[2]->dim(0).dim_value(), " and ", shapes[1]->dim(0).dim_value());
+            }
+          }
+          const auto* in_shape = hasInputShape(ctx, 0) ? &getInputShape(ctx, 0) : nullptr;
+          if (!in_shape && !projected) return;
+          if (in_shape && in_shape->dim_size() < 2) {
+            fail_shape_inference("MoEGroupRouter logits must have rank >= 2.");
+          }
+          ONNX_NAMESPACE::TensorShapeProto out_shape;
+          auto* row_dim = out_shape.add_dim();
+          if (in_shape && in_shape->dim_size() == 2) {
+            *row_dim = in_shape->dim(0);
+          } else if (in_shape) {
+            SafeInt<int64_t> prod = 1;
+            bool all_known = true;
+            for (int i = 0; i < in_shape->dim_size() - 1; ++i) {
+              if (in_shape->dim(i).has_dim_value()) {
+                prod *= in_shape->dim(i).dim_value();
+              } else {
+                all_known = false;
+              }
+            }
+            if (all_known) {
+              row_dim->set_dim_value(prod);
+            }
+          }
+          auto* experts = out_shape.add_dim();
+          if (projected) {
+            if (hasInputShape(ctx, 2)) {
+              const auto& weight_shape = getInputShape(ctx, 2);
+              *experts = weight_shape.dim(0);
+            }
+          } else {
+            *experts = in_shape->dim(in_shape->dim_size() - 1);
+          }
+          if (ctx.getNumOutputs() > 0) updateOutputShape(ctx, 0, out_shape);
+          if (ctx.getNumOutputs() > 1) updateOutputShape(ctx, 1, out_shape);
+          if (ctx.getNumOutputs() > 2) updateOutputShape(ctx, 2, out_shape);
         }));
 
 constexpr const char* BranchwiseRMSNorm_ver1_doc = R"DOC(
@@ -6369,36 +7606,44 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
 ONNX_MS_OPERATOR_SET_SCHEMA(
     RMSNormRotary, 1,
     OpSchema()
-        .SetDoc("CUDA BF16 ONNX-arithmetic RMS normalization followed by non-interleaved partial RoPE. "
-                "Input is [B,S,heads,stride]; a contiguous last-axis slice is normalized with FP32 scale. "
-                "Normalization rounds to BF16 before rotation. Output is flattened [B,S,heads*width]. "
-                "Width 256 and more than one row use one kernel for FP32 decode rotary or prefill; "
-                "other shapes and BF16 decode rotary reuse existing CUDA kernels. "
-                "Prefill mode uses reciprocal-multiply normalization and BF16 rotary intermediates; "
-                "decode uses division normalization and the selected rotary arithmetic.")
+        .SetDoc("CUDA RMS normalization followed by non-interleaved partial RoPE. "
+                "Input is BF16 or FP16 [B,S,heads,stride]; a contiguous last-axis slice is normalized with FP32 scale. "
+                "FP16 input/output or FP32 rotary caches use FP32 intermediates without BF16 rounding before rotation. "
+                "Otherwise normalization rounds to BF16 before rotation: prefill mode uses reciprocal-multiply "
+                "normalization and BF16 rotary intermediates, while decode uses division normalization and the "
+                "selected rotary arithmetic. Numerical mode controls do not change the FP32-intermediate path. "
+                "Output defaults to BF16 and is flattened [B,S,heads*width].")
         .Attr("epsilon", "Finite nonnegative RMS epsilon.", AttributeProto::FLOAT, 1e-6f)
         .Attr("input_start", "Nonnegative start of normalized last-axis slice.", AttributeProto::INT, static_cast<int64_t>(0))
         .Attr("input_width", "Normalized width; zero uses the full last dimension.", AttributeProto::INT, static_cast<int64_t>(0))
         .Attr("rotary_embedding_dim", "Positive even rotary width, no larger than normalized width.", AttributeProto::INT)
         .Attr("use_fp32_arithmetic", "Decode rotary FP32 (1) or BF16 intermediates (0).", AttributeProto::INT, static_cast<int64_t>(1))
         .Attr("flatten_batch", "One flattens B*S to sequence and outputs [1,B*S,heads*width].", AttributeProto::INT, static_cast<int64_t>(0))
-        .Input(0, "X", "BF16 input [B,S,heads,stride].", "T")
+        .Attr("output_fp16", "Output Y in float16 (1) instead of bfloat16 (0).", AttributeProto::INT, static_cast<int64_t>(0))
+        .Input(0, "X", "BF16 or FP16 input [B,S,heads,stride].", "T")
         .Input(1, "scale", "FP32 RMS scale [width].", "F")
         .Input(2, "position_ids", "One base position or [B,S] positions.", "I")
-        .Input(3, "cosine", "BF16 cache [cache_rows,rotary_embedding_dim/2].", "T")
-        .Input(4, "sine", "Same shape/type as cosine.", "T")
+        .Input(3, "cosine", "BF16 or FP32 cache [cache_rows,rotary_embedding_dim/2].", "TCos")
+        .Input(4, "sine", "Same shape/type as cosine.", "TCos")
         .Input(5, "prefill_numerics", "Optional CPU int32 scalar 0/1.", "TI", OpSchema::Optional)
-        .Output(0, "Y", "Normalized and rotated [B,S,heads*width].", "T")
+        .Output(0, "Y", "Normalized and rotated [B,S,heads*width].", "TOut")
         .Output(1, "normalized_fp32",
-                "Optional BF16-rounded normalized values widened to FP32, before rotation, "
-                "[B,S,heads,width].",
+                "Optional normalized values before rotation, [B,S,heads,width]. The FP32-intermediate path retains "
+                "FP32 values; the BF16 path widens BF16-rounded values to FP32.",
                 "F", OpSchema::Optional)
-        .TypeConstraint("T", {"tensor(bfloat16)"}, "BF16 data.")
+        .TypeConstraint("T", {"tensor(bfloat16)", "tensor(float16)"}, "BF16 or FP16 data.")
+        .TypeConstraint("TCos", {"tensor(bfloat16)", "tensor(float)"}, "BF16 or FP32 rotary cache.")
+        .TypeConstraint("TOut", {"tensor(bfloat16)", "tensor(float16)"}, "BF16 or FP16 output.")
         .TypeConstraint("F", {"tensor(float)"}, "FP32 scale and optional normalized output.")
         .TypeConstraint("I", {"tensor(int64)"}, "Position indices.")
         .TypeConstraint("TI", {"tensor(int32)"}, "Numerical control.")
         .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
-          propagateElemTypeFromInputToOutput(ctx, 0, 0);
+          const int64_t output_fp16 = getAttribute(ctx, "output_fp16", 0);
+          if (output_fp16 == 1) {
+            updateOutputElemType(ctx, 0, TensorProto::FLOAT16);
+          } else {
+            updateOutputElemType(ctx, 0, TensorProto::BFLOAT16);
+          }
           if (ctx.getNumOutputs() > 1) {
             updateOutputElemType(ctx, 1, TensorProto::FLOAT);
           }

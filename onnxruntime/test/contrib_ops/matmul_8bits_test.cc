@@ -3,7 +3,9 @@
 
 #ifndef ORT_MINIMAL_BUILD
 #include <algorithm>
+#include <cmath>
 #include <optional>
+#include <string>
 
 #include "gtest/gtest.h"
 #include "gmock/gmock.h"
@@ -57,6 +59,11 @@ struct TestOptions8Bits {
   bool zp_is_typed{false};  // true: zero_points use same type as scales (T); false: uint8
   bool has_g_idx{false};
   bool has_bias{false};
+  bool disable_cpu_ep_fallback{false};
+
+  // When nonzero, the first element of every row of A is set to this value. A large outlier makes rounding the
+  // activations to INT8 lose the other elements, so a tight tolerance shows that a run kept 16-bit activations.
+  float a_row_outlier{0.0f};
 
   // When set, RunTest8Bits validates cross-session sharing of the pre-packed weights instead of
   // doing a single run. The model is run in two CPU sessions that use the same container.
@@ -77,11 +84,12 @@ struct TestOptions8Bits {
 }
 
 template <typename T1>
-void RunTest8Bits(const TestOptions8Bits& opts) {
+void RunTest8Bits(const TestOptions8Bits& opts,
+                  std::vector<std::unique_ptr<IExecutionProvider>>&& explicit_eps = {}) {
   SCOPED_TRACE(opts);
 
 #ifdef USE_CUDA
-  if (opts.accuracy_level != 0) {
+  if (explicit_eps.empty() && opts.accuracy_level != 0) {
     return;  // CUDA EP does not handle accuracy level, so only test one level to avoid unnecessary tests.
   }
 #endif
@@ -92,6 +100,11 @@ void RunTest8Bits(const TestOptions8Bits& opts) {
 
   RandomValueGenerator random{1234};
   std::vector<float> input0_fp32_vals(random.Gaussian<float>(AsSpan({M, K}), 0.0f, 0.25f));
+  if (opts.a_row_outlier != 0.0f) {
+    for (int64_t m = 0; m < M; ++m) {
+      input0_fp32_vals[m * K] = opts.a_row_outlier;
+    }
+  }
   std::vector<float> input1_fp32_vals(random.Gaussian<float>(AsSpan({K, N}), 0.0f, 0.25f));
 
   int q_rows, q_cols;
@@ -240,6 +253,19 @@ void RunTest8Bits(const TestOptions8Bits& opts) {
     return;
   }
 
+  if (opts.disable_cpu_ep_fallback) {
+    SessionOptions session_options;
+    session_options.use_per_session_threads = false;
+    ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+    test.Config(session_options);
+  }
+
+  if (!explicit_eps.empty()) {
+    test.ConfigEps(std::move(explicit_eps));
+    test.RunWithConfig();
+    return;
+  }
+
   std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
 #ifdef USE_CUDA
   execution_providers.emplace_back(DefaultCudaExecutionProvider());
@@ -270,8 +296,12 @@ void RunTest8Bits(const TestOptions8Bits& opts) {
 #endif
 }
 
+// The zero-point variants may run a different kernel than the variants without zero points, so they can take their
+// own tolerance (default: the same as the others).
 template <typename AType, int M, int N, int K, int block_size, int accuracy_level = 0>
-void TestMatMul8BitsTyped(float abs_error = 0.1f, float rel_error = 0.02f) {
+void TestMatMul8BitsTyped(float abs_error = 0.1f, float rel_error = 0.02f,
+                          std::optional<float> zp_abs_error = std::nullopt,
+                          std::optional<float> zp_rel_error = std::nullopt) {
   TestOptions8Bits base_opts{};
   base_opts.M = M, base_opts.N = N, base_opts.K = K;
   base_opts.block_size = block_size;
@@ -279,6 +309,10 @@ void TestMatMul8BitsTyped(float abs_error = 0.1f, float rel_error = 0.02f) {
 
   base_opts.output_abs_error = abs_error;
   base_opts.output_rel_error = rel_error;
+
+  TestOptions8Bits zp_base_opts = base_opts;
+  zp_base_opts.output_abs_error = zp_abs_error.value_or(abs_error);
+  zp_base_opts.output_rel_error = zp_rel_error.value_or(rel_error);
 
   {
     TestOptions8Bits opts = base_opts;
@@ -288,7 +322,7 @@ void TestMatMul8BitsTyped(float abs_error = 0.1f, float rel_error = 0.02f) {
   }
 
   {
-    TestOptions8Bits opts = base_opts;
+    TestOptions8Bits opts = zp_base_opts;
     opts.has_zero_point = true;
     opts.has_bias = false;
     RunTest8Bits<AType>(opts);
@@ -304,7 +338,7 @@ void TestMatMul8BitsTyped(float abs_error = 0.1f, float rel_error = 0.02f) {
   }
 
   {
-    TestOptions8Bits opts = base_opts;
+    TestOptions8Bits opts = zp_base_opts;
     opts.has_zero_point = true;
     opts.has_bias = true;
     RunTest8Bits<AType>(opts);
@@ -561,6 +595,95 @@ TEST(MatMulNBits, BFloat16_Int8_Gemm_Cuda) {
   TestMatMul8BitsTyped<BFloat16, 1, 256, 256, 128>(abs_error, rel_error);
   TestMatMul8BitsTyped<BFloat16, 32, 1024, 1024, 128>(abs_error, rel_error);
 }
+
+// M >= ORT_FPA_INTB_DEQUANT_GEMM_MIN_M (the environment fallback of ep.cuda.fpa_intb_dequant_gemm_min_m; no zero
+// points, no bias) runs as one dequantize + cuBLAS GEMM instead of row-chunked CUTLASS launches; the zero-point variants
+// of the same shapes keep the CUTLASS path. The threshold is set explicitly so that the path is also covered on
+// architectures where it is off by default. M = 513 and 1000 are not multiples of any tile.
+TEST(MatMulNBits, Fp16_Int8_LargeM_DequantGemm_Cuda) {
+  if (!HasCudaEnvironment(800)) {
+    GTEST_SKIP() << "Skipping 8-bit large-M MatMul tests on CUDA < 8.0";
+  }
+
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{"ORT_FPA_INTB_GEMM", "1"}, {"ORT_FPA_INTB_DEQUANT_GEMM_MIN_M", "512"}}};
+  constexpr float abs_error = 0.03f;
+  constexpr float rel_error = 0.01f;
+  TestMatMul8BitsTyped<MLFloat16, 512, 256, 512, 32>(abs_error, rel_error);
+  TestMatMul8BitsTyped<MLFloat16, 513, 512, 1024, 32>(abs_error, rel_error);
+  TestMatMul8BitsTyped<MLFloat16, 1000, 128, 256, 32>(abs_error, rel_error);
+  // Group sizes other than 32 are only fpA_intB-eligible in non-compact builds.
+  TestMatMul8BitsTyped<MLFloat16, 600, 256, 512, 64>(abs_error, rel_error);
+  TestMatMul8BitsTyped<MLFloat16, 700, 256, 1024, 128>(abs_error, rel_error);
+}
+
+TEST(MatMulNBits, BFloat16_Int8_LargeM_DequantGemm_Cuda) {
+  if (!HasCudaEnvironment(800)) {
+    GTEST_SKIP() << "Skipping 8-bit large-M MatMul tests on CUDA < 8.0";
+  }
+
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{"ORT_FPA_INTB_GEMM", "1"}, {"ORT_FPA_INTB_DEQUANT_GEMM_MIN_M", "512"}}};
+  constexpr float abs_error = 0.055f;
+  constexpr float rel_error = 0.02f;
+  // The zero-point variants run the CUTLASS path, which dequantizes in BF16 and is less accurate at K = 1024 than
+  // dequantize + cuBLAS; they use the tolerance of BFloat16_Int8_Gemm_Cuda.
+  constexpr float zp_abs_error = 0.5f;
+  constexpr float zp_rel_error = 0.05f;
+  TestMatMul8BitsTyped<BFloat16, 512, 256, 512, 32>(abs_error, rel_error, zp_abs_error, zp_rel_error);
+  TestMatMul8BitsTyped<BFloat16, 513, 512, 1024, 32>(abs_error, rel_error, zp_abs_error, zp_rel_error);
+  TestMatMul8BitsTyped<BFloat16, 1000, 128, 256, 32>(abs_error, rel_error, zp_abs_error, zp_rel_error);
+  // Group sizes other than 32 are only fpA_intB-eligible in non-compact builds.
+  TestMatMul8BitsTyped<BFloat16, 600, 256, 512, 64>(abs_error, rel_error, zp_abs_error, zp_rel_error);
+  TestMatMul8BitsTyped<BFloat16, 700, 256, 1024, 128>(abs_error, rel_error, zp_abs_error, zp_rel_error);
+}
+
+#if USE_FPA_INTB_GEMM
+// The W8A8 INT8 prefill path (M >= ORT_FPA_INTB_W8A8_MIN_M) rounds activations to INT8, so it must only run for
+// accuracy_level 4 and for K small enough that the INT32 accumulator cannot overflow (K <= 133144). Rows with a large
+// outlier lose their other elements when rounded to INT8, so a tight tolerance on them shows a run kept 16-bit
+// activations; the cases on the W8A8 side use ordinary activations and a looser tolerance.
+TEST(MatMulNBits, Fp16_Int8_W8A8Prefill_Cutoffs_Cuda) {
+  if (!HasCudaEnvironment(1200) && GetCudaArchitecture() != 890) {
+    GTEST_SKIP() << "W8A8 prefill dispatch is tested on SM120+ and SM 8.9";
+  }
+
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{"ORT_FPA_INTB_GEMM", "1"}, {"ORT_FPA_INTB_W8A8_MIN_M", "64"}, {"ORT_FPA_INTB_DEBUG", "1"}}};
+  auto run = [](int64_t m, int64_t k, int64_t accuracy_level, float outlier, float abs_error, float rel_error,
+                bool expect_w8a8) {
+    SCOPED_TRACE(MakeString("M=", m, " K=", k, " accuracy_level=", accuracy_level));
+    TestOptions8Bits opts{};
+    opts.M = m;
+    opts.N = 64;
+    opts.K = k;
+    opts.block_size = 32;
+    opts.accuracy_level = accuracy_level;
+    opts.disable_cpu_ep_fallback = true;
+    opts.a_row_outlier = outlier;
+    opts.output_abs_error = abs_error;
+    opts.output_rel_error = rel_error;
+    std::vector<std::unique_ptr<IExecutionProvider>> eps;
+    eps.push_back(DefaultCudaExecutionProvider());
+    testing::internal::CaptureStdout();
+    RunTest8Bits<MLFloat16>(opts, std::move(eps));
+    const std::string telemetry = testing::internal::GetCapturedStdout();
+    EXPECT_EQ(telemetry.find("kernel=w8a8_int8_tc") != std::string::npos, expect_w8a8) << telemetry;
+  };
+  constexpr float kOutlier = 100.0f;
+  constexpr int64_t kMaxK = 133120;    // largest multiple of 64 <= 133144
+  constexpr int64_t kAboveK = 133184;  // smallest multiple of 64 > 133144
+
+  // accuracy_level 0 keeps 16-bit activations above the row cutoff.
+  run(64, 512, 0, kOutlier, 0.1f, 0.02f, false);
+  // accuracy_level 4: below the row cutoff, and above the K cutoff, keep 16-bit activations.
+  run(63, 512, 4, kOutlier, 0.1f, 0.02f, false);
+  run(64, kAboveK, 4, kOutlier, 0.5f, 0.02f, false);
+  // accuracy_level 4 at the row cutoff, at and below the K cutoff: the W8A8 path matches the reference.
+  run(64, 512, 4, 0.0f, 0.5f, 0.05f, true);
+  run(64, kMaxK, 4, 0.0f, 3.0f, 0.05f, true);
+}
+#endif
 
 TEST(MatMulNBits, InvalidGIdx_OutOfRange_Cuda) {
   if (!HasCudaEnvironment(0)) {
@@ -1054,6 +1177,34 @@ TEST(MatMulNBits, BFloat16_Int8_SmallMFallback) {
   }
 
   TestInt8SmallMFallback<BFloat16>();
+}
+#endif
+
+#if defined(USE_WEBGPU)
+TEST(MatMulNBits, WebGpu_DP4A_KParallel_Int8) {
+  // Small-M K tails, both sides of the K-parallel threshold, and both output widths.
+  constexpr int64_t shapes[][3] = {
+      {3, 16, 1920}, {4, 32, 1920}, {4, 32, 2048}, {65, 16, 4096}, {65, 32, 4096}};
+  for (const auto& [m, n, k] : shapes) {
+    for (bool has_zero_point : {false, true}) {
+      TestOptions8Bits opts{};
+      opts.M = m;
+      opts.N = n;
+      opts.K = k;
+      opts.accuracy_level = 4;
+      opts.disable_cpu_ep_fallback = true;
+      opts.has_zero_point = has_zero_point;
+      opts.has_bias = true;
+      // Activation-quantization error for these Gaussian inputs grows with sqrt(K).
+      opts.output_abs_error = 0.05f * std::sqrt(static_cast<float>(k) / 256.0f);
+      opts.output_rel_error = 0.02f;
+      auto ep = DefaultWebGpuExecutionProvider();
+      if (!ep) GTEST_SKIP() << "WebGPU unavailable.";
+      std::vector<std::unique_ptr<IExecutionProvider>> eps;
+      eps.push_back(std::move(ep));
+      RunTest8Bits<float>(opts, std::move(eps));
+    }
+  }
 }
 #endif
 

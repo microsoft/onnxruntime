@@ -8,14 +8,19 @@
 #include "core/framework/prepacked_weights_container.h"
 #include "core/framework/tensor.h"
 #include "core/framework/tensorprotoutils.h"
+#if defined(ENABLE_D3D12_FILE_LOADING)
+#include "core/framework/external_data_loader.h"
+#endif
 #include "core/graph/onnx_protobuf.h"
 #include "test/util/include/asserts.h"
+#include "test/util/include/temp_dir.h"
 #include "file_util.h"
 
 #include <array>
 #include <cstdint>
-#include <limits>
 #include <fstream>
+#include <functional>
+#include <limits>
 #include <utility>
 
 #include "gtest/gtest.h"
@@ -233,7 +238,7 @@ TEST(TensorProtoUtilsTest, SetExternalDataInformation) {
   InlinedHashSet<std::string> blob_keys{blobs_for_weight->begin(), blobs_for_weight->end()};
   ASSERT_TRUE(ExternalDataInfo::WritePrepackedToFileAndAddToProto(prepacked_for_graph,
                                                                   blob_keys,
-                                                                  true, 1024 * 1024, 0,
+                                                                  false, 1024 * 1024, 0,
                                                                   ss, external_offset,
                                                                   tensor_proto));
 
@@ -247,7 +252,9 @@ TEST(TensorProtoUtilsTest, SetExternalDataInformation) {
   ASSERT_TRUE(prepacked_infos.count(blob_key) > 0);
 
   int64_t final_offset = starting_offset;
+  constexpr int64_t alignment = kAllocAlignment;
   for (const auto& blob_info : prepacked_infos[blob_key]) {
+    final_offset = (final_offset + alignment - 1) / alignment * alignment;
     int64_t offset = std::get<0>(blob_info);
     ASSERT_EQ(offset, final_offset);
     size_t length = std::get<1>(blob_info);
@@ -272,8 +279,8 @@ TEST(TensorProtoUtilsTest, PrepackedExternalDataHasDeterministicAlignedLayout) {
   }
 
   const std::string expected_bytes =
-      std::string(3, '\0') + data[0] + std::string(2, '\0') + data[1] + std::string(7, '\0') + data[2];
-  const std::array<std::string, 3> expected_entries{"a|3;3;0", "b|8;9;0", "c|24;5;0"};
+      std::string(256, '\0') + data[0] + std::string(765, '\0') + data[1] + std::string(1015, '\0') + data[2];
+  const std::array<std::string, 3> expected_entries{"a|256;3;0", "b|1024;9;0", "c|2048;5;0"};
   for (bool reverse : {false, true}) {
     for (size_t capacity : {3u, 32u}) {
       SCOPED_TRACE(reverse);
@@ -288,8 +295,8 @@ TEST(TensorProtoUtilsTest, PrepackedExternalDataHasDeterministicAlignedLayout) {
       int64_t offset = 3;
       TensorProto tensor_proto;
       ASSERT_TRUE(ExternalDataInfo::WritePrepackedToFileAndAddToProto(
-          prepacked_for_graph, blob_keys, true, 4, 8, stream, offset, tensor_proto));
-      EXPECT_EQ(offset, 29);
+          prepacked_for_graph, blob_keys, true, 4, 1024, stream, offset, tensor_proto));
+      EXPECT_EQ(offset, 2053);
       EXPECT_EQ(stream.str(), expected_bytes);
       ASSERT_EQ(tensor_proto.external_data_size(), 3);
       for (size_t i = 0; i < keys.size(); ++i) {
@@ -299,6 +306,42 @@ TEST(TensorProtoUtilsTest, PrepackedExternalDataHasDeterministicAlignedLayout) {
     }
   }
 }
+
+#if !defined(__wasm__)
+TEST(TensorProtoUtilsTest, LoadPrepackedWeightsPreservesAlignment) {
+  const TemporaryDirectory temp_dir{ORT_TSTR("prepacked_weights_alignment")};
+  const std::filesystem::path model_path = std::filesystem::path(temp_dir.Path()) / "model.onnx";
+  const std::filesystem::path data_path = model_path.parent_path() / "weights.bin";
+  const std::string payload = "prepacked weight bytes";
+  for (size_t offset : {size_t{1}, kAllocAlignment}) {
+    SCOPED_TRACE(offset);
+    {
+      std::ofstream file{data_path, std::ios::binary};
+      ASSERT_TRUE(file);
+      file << std::string(offset, '\0') << payload;
+      ASSERT_TRUE(file);
+    }
+
+    TensorProto tensor_proto;
+    tensor_proto.set_data_type(TensorProto_DataType_UINT8);
+    tensor_proto.add_dims(1);
+    ExternalDataInfo::SetExternalLocationToProto("weights.bin", 0, 1, tensor_proto);
+    auto* entry = tensor_proto.add_external_data();
+    entry->set_key("prepacked_0");
+    entry->set_value(MakeString("test_key|", offset, ";", payload.size(), ";0"));
+    PrepackedKeyToBlobMap key_to_blob;
+    PrepackedWeightsForGraph prepacked{key_to_blob, false};
+    ASSERT_STATUS_OK(utils::LoadPrepackedWeightsFromExternalData(
+        Env::Default(), model_path, tensor_proto, prepacked));
+    const auto* weights = prepacked.GetPrepackedWeights("test_key");
+    ASSERT_NE(weights, nullptr);
+    ASSERT_EQ(weights->buffers_.size(), size_t{1});
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(weights->buffers_[0].get()) % kAllocAlignment, size_t{0});
+    ASSERT_EQ(weights->buffer_sizes_[0], payload.size());
+    EXPECT_EQ(std::string(static_cast<const char*>(weights->buffers_[0].get()), payload.size()), payload);
+  }
+}
+#endif
 
 TEST(PrepackedWeightsForGraphTest, DiscardReferencesProvidedWeightWhenSaving) {
   constexpr const char* weight_name = "weight";
@@ -1154,6 +1197,528 @@ TEST_F(PathValidationTest, ValidateExternalDataPathSymlinkedModel_DataEscapesRea
   ASSERT_FALSE(status.IsOK());
   EXPECT_THAT(status.ErrorMessage(), testing::HasSubstr("escapes model directory"));
 }
+
+#if !defined(ORT_MINIMAL_BUILD)
+// Hugging Face Hub cache layout of huggingface_hub >= 1.32, which stores Xet files in a blob store shared across
+// the repos of a cache (https://huggingface.co/docs/huggingface_hub/guides/manage-cache):
+//   hub/models--org--name/snapshots/rev/onnx/model.onnx       -> ../../../blobs/<model etag>
+//   hub/models--org--name/snapshots/rev/onnx/model.onnx_data  -> ../../../blobs/<data etag>
+//   hub/models--org--name/blobs/<model etag>                  -> ../../blobs/28/28aa...
+//   hub/models--org--name/blobs/<data etag>                   -> ../../blobs/d4/d4bb...
+//   hub/blobs/28/28aa...                                      (model)
+//   hub/blobs/d4/d4bb...                                      (external data)
+// The model and its external data resolve into different folders.
+class HuggingFaceCachePathValidationTest : public PathValidationTest {
+ protected:
+  void SetUp() override {
+    PathValidationTest::SetUp();
+    hub_dir_ = base_dir_ / "hub";
+    repo_dir_ = hub_dir_ / "models--org--name";
+    model_dir_ = repo_dir_ / "snapshots" / "rev" / "onnx";
+    model_path_ = model_dir_ / "model.onnx";
+    try {
+      std::filesystem::create_directories(model_dir_);
+      std::filesystem::create_directories(repo_dir_ / "blobs");
+      std::filesystem::create_directories(hub_dir_ / "blobs");
+      WriteFile(hub_dir_ / "blobs" / ".huggingface-shared-blobs", "1");
+      CreateSharedBlobFile(model_path_, model_hash_, "model");
+      CreateSharedBlobFile(model_dir_ / "model.onnx_data", data_hash_, std::string(data_.begin(), data_.end()));
+    } catch (const std::exception& e) {
+      GTEST_SKIP() << "Skipping symlink test: " << e.what();
+    }
+  }
+
+  static void WriteFile(const std::filesystem::path& path, const std::string& content) {
+    std::ofstream{path, std::ios::binary} << content;
+  }
+
+  // huggingface_hub creates relative symlinks.
+  static void CreateRelativeSymlink(const std::filesystem::path& target, const std::filesystem::path& link) {
+    std::filesystem::create_symlink(target.lexically_relative(link.parent_path()), link);
+  }
+
+  // Creates `link` like huggingface_hub >= 1.32 does for a Xet file: a symlink to a repo blob, which is a symlink to
+  // a file in the shared blob store named after the content hash.
+  void CreateSharedBlobFile(const std::filesystem::path& link, const std::string& hash, const std::string& content) {
+    const auto blob = hub_dir_ / "blobs" / hash.substr(0, 2) / hash;
+    if (!std::filesystem::exists(blob)) {
+      std::filesystem::create_directories(blob.parent_path());
+      WriteFile(blob, content);
+    }
+    const auto repo_blob = repo_dir_ / "blobs" / ("etag_" + hash);
+    if (!std::filesystem::is_symlink(repo_blob)) {
+      CreateRelativeSymlink(blob, repo_blob);
+    }
+    CreateRelativeSymlink(repo_blob, link);
+  }
+
+  // Creates `link` as a symlink to a regular file in the repo's blobs/ folder.
+  void CreateRepoBlobFile(const std::filesystem::path& link, const std::string& etag, const std::string& content) {
+    const auto repo_blob = repo_dir_ / "blobs" / etag;
+    WriteFile(repo_blob, content);
+    CreateRelativeSymlink(repo_blob, link);
+  }
+
+  const std::string model_hash_ = "28" + std::string(62, 'a');
+  const std::string data_hash_ = "d4" + std::string(62, 'b');
+  const std::array<uint8_t, 4> data_{1, 2, 3, 4};
+  std::filesystem::path hub_dir_;
+  std::filesystem::path repo_dir_;
+  std::filesystem::path model_dir_;
+  std::filesystem::path model_path_;
+};
+
+TEST_F(HuggingFaceCachePathValidationTest, SharedBlobStore) {
+  ASSERT_STATUS_OK(utils::ValidateExternalDataPath(model_path_, "model.onnx_data"));
+  ASSERT_STATUS_OK(utils::ValidateExternalDataPath(model_path_, "./model.onnx_data"));
+}
+
+#if !defined(__wasm__)
+// Loading the external data also validates the canonical path of the opened file.
+TEST_F(HuggingFaceCachePathValidationTest, SharedBlobStoreLoadExternalData) {
+  TensorProto tensor_proto;
+  tensor_proto.set_name("weight");
+  tensor_proto.set_data_type(TensorProto_DataType_UINT8);
+  tensor_proto.add_dims(static_cast<int64_t>(data_.size()));
+  ExternalDataInfo::SetExternalLocationToProto("model.onnx_data", 0, data_.size(), tensor_proto);
+
+  OrtValue value;
+  ASSERT_STATUS_OK(utils::GetExtDataFromTensorProto(Env::Default(), model_path_, tensor_proto, value));
+  const auto loaded = value.Get<Tensor>().DataAsSpan<uint8_t>();
+  EXPECT_EQ(std::vector<uint8_t>(loaded.begin(), loaded.end()), std::vector<uint8_t>(data_.begin(), data_.end()));
+}
+#endif
+
+TEST_F(HuggingFaceCachePathValidationTest, RepoBlobModelWithSharedBlobData) {
+  std::filesystem::remove(model_path_);
+  CreateRepoBlobFile(model_path_, "model_etag", "model");
+  ASSERT_STATUS_OK(utils::ValidateExternalDataPath(model_path_, "model.onnx_data"));
+}
+
+TEST_F(HuggingFaceCachePathValidationTest, SharedBlobModelWithRepoBlobData) {
+  std::filesystem::remove(model_dir_ / "model.onnx_data");
+  CreateRepoBlobFile(model_dir_ / "model.onnx_data", "data_etag", "data");
+  ASSERT_STATUS_OK(utils::ValidateExternalDataPath(model_path_, "model.onnx_data"));
+}
+
+TEST_F(HuggingFaceCachePathValidationTest, ModelInSnapshotRootOrNestedSnapshotsFolder) {
+  const auto snapshot_root = repo_dir_ / "snapshots" / "rev";
+  for (const auto& dir : {snapshot_root,
+                          model_dir_ / "snapshots" / "encoder",
+                          snapshot_root / "export--v1" / "snapshots" / "encoder"}) {
+    SCOPED_TRACE(ToUTF8String(dir.native()));
+    std::filesystem::create_directories(dir);
+    CreateSharedBlobFile(dir / "model.onnx", model_hash_, "model");
+    CreateSharedBlobFile(dir / "model.onnx_data", data_hash_, "data");
+    ASSERT_STATUS_OK(utils::ValidateExternalDataPath(dir / "model.onnx", "model.onnx_data"));
+  }
+  // External data in a real subdirectory under the model's snapshot directory should also pass.
+  ASSERT_STATUS_OK(utils::ValidateExternalDataPath(snapshot_root / "model.onnx", "onnx/model.onnx_data"));
+}
+
+TEST_F(HuggingFaceCachePathValidationTest, NestedSnapshotForeignRepoBlobRejected) {
+  const auto nested_dir =
+      repo_dir_ / "snapshots" / "rev" / "export--v1" /
+      "models--nested--repo" / "snapshots" / "encoder";
+  std::filesystem::create_directories(nested_dir);
+  CreateSharedBlobFile(nested_dir / "model.onnx", model_hash_, "model");
+
+  const std::string foreign_hash = "28" + std::string(62, 'e');
+  const auto foreign_blob = hub_dir_ / "blobs" / foreign_hash.substr(0, 2) / foreign_hash;
+  std::filesystem::create_directories(foreign_blob.parent_path());
+  WriteFile(foreign_blob, "FOREIGN-WEIGHTS");
+
+  const auto nested_repo_dir =
+      repo_dir_ / "snapshots" / "rev" / "export--v1" / "models--nested--repo";
+  std::filesystem::create_directories(nested_repo_dir / "blobs");
+  const auto foreign_repo_blob = nested_repo_dir / "blobs" / "foreign_etag";
+  try {
+    CreateRelativeSymlink(foreign_blob, foreign_repo_blob);
+    CreateRelativeSymlink(foreign_repo_blob, nested_dir / "foreign.bin");
+  } catch (const std::exception& e) {
+    GTEST_SKIP() << "Skipping nested snapshot foreign blob test: " << e.what();
+  }
+
+  Status status = utils::ValidateExternalDataPath(nested_dir / "model.onnx", "foreign.bin");
+  ASSERT_FALSE(status.IsOK());
+  EXPECT_THAT(status.ErrorMessage(), testing::HasSubstr("escapes model directory"));
+}
+
+TEST_F(HuggingFaceCachePathValidationTest, DatasetsCacheRepoSupported) {
+  const auto datasets_repo_dir = hub_dir_ / "datasets--org--name";
+  std::filesystem::rename(repo_dir_, datasets_repo_dir);
+  const auto model_path = datasets_repo_dir / model_path_.lexically_relative(repo_dir_);
+  ASSERT_STATUS_OK(utils::ValidateExternalDataPath(model_path, "model.onnx_data"));
+}
+
+TEST_F(HuggingFaceCachePathValidationTest, ModelFolderLinkedFromOutsideCache) {
+  const auto linked_model_dir = base_dir_ / "linked_model";
+  try {
+    std::filesystem::create_directory_symlink(model_dir_, linked_model_dir);
+  } catch (const std::exception& e) {
+    GTEST_SKIP() << "Skipping directory symlink test: " << e.what();
+  }
+  ASSERT_STATUS_OK(utils::ValidateExternalDataPath(linked_model_dir / "model.onnx", "model.onnx_data"));
+}
+
+TEST_F(HuggingFaceCachePathValidationTest, ExternalDataOutsideModelDirectoryRejected) {
+  // rev/data.bin resolves into the shared blob store as well, but its path leaves the model directory.
+  CreateSharedBlobFile(model_dir_.parent_path() / "data.bin", "e5" + std::string(62, 'c'), "data");
+  // Paths that climb out via ".." must be rejected even if they re-enter the model folder name ("onnx").
+  for (const auto* external_data_path :
+       {"../data.bin", "../onnx/model.onnx_data", "../../../snapshots/rev/onnx/model.onnx_data"}) {
+    SCOPED_TRACE(external_data_path);
+    Status status = utils::ValidateExternalDataPath(model_path_, external_data_path);
+    ASSERT_FALSE(status.IsOK());
+    EXPECT_THAT(status.ErrorMessage(), testing::HasSubstr("escapes model directory"));
+  }
+}
+
+TEST_F(HuggingFaceCachePathValidationTest, SharedShardFileFromAnotherRepoRejected) {
+  const std::string victim_hash = "28" + std::string(62, 'c');
+  const auto victim_blob = hub_dir_ / "blobs" / victim_hash.substr(0, 2) / victim_hash;
+  std::filesystem::create_directories(victim_blob.parent_path());
+  WriteFile(victim_blob, "VICTIM-PRIVATE-WEIGHTS");
+
+  const auto other_repo_dir = hub_dir_ / "models--other--repo";
+  std::filesystem::create_directories(other_repo_dir / "blobs");
+  const auto other_repo_blob = other_repo_dir / "blobs" / "other_repo_etag";
+  CreateRelativeSymlink(victim_blob, other_repo_blob);
+
+  // These leaf symlinks pass the snapshot containment and blob-store checks, but neither is bound to this
+  // repository's own blobs/ entry.
+  const auto direct_shared_link = model_dir_ / "direct_shared.bin";
+  const auto other_repo_link = model_dir_ / "other_repo.bin";
+  try {
+    CreateRelativeSymlink(victim_blob, direct_shared_link);
+    CreateRelativeSymlink(other_repo_blob, other_repo_link);
+  } catch (const std::exception& e) {
+    GTEST_SKIP() << "Skipping cross-repository symlink test: " << e.what();
+  }
+
+  for (const auto* external_data_path : {"direct_shared.bin", "other_repo.bin"}) {
+    SCOPED_TRACE(external_data_path);
+    Status status = utils::ValidateExternalDataPath(model_path_, external_data_path);
+    ASSERT_FALSE(status.IsOK());
+    EXPECT_THAT(status.ErrorMessage(), testing::HasSubstr("escapes model directory"));
+  }
+}
+
+TEST_F(HuggingFaceCachePathValidationTest, OutsideCacheFileSymlinkSharedShardRejected) {
+  const std::string victim_hash = "28" + std::string(62, 'd');
+  const auto victim_blob = hub_dir_ / "blobs" / victim_hash.substr(0, 2) / victim_hash;
+  std::filesystem::create_directories(victim_blob.parent_path());
+  WriteFile(victim_blob, "VICTIM-PRIVATE-WEIGHTS");
+
+  const auto outside_model_dir = base_dir_ / "outside-model";
+  std::filesystem::create_directories(outside_model_dir);
+  const auto outside_model_path = outside_model_dir / "model.onnx";
+  const auto outside_data_path = outside_model_dir / "victim.bin";
+  try {
+    CreateRelativeSymlink(hub_dir_ / "blobs" / model_hash_.substr(0, 2) / model_hash_,
+                          outside_model_path);
+    CreateRelativeSymlink(victim_blob, outside_data_path);
+  } catch (const std::exception& e) {
+    GTEST_SKIP() << "Skipping outside-cache file symlink test: " << e.what();
+  }
+
+  Status status = utils::ValidateExternalDataPath(outside_model_path, "victim.bin");
+  ASSERT_FALSE(status.IsOK());
+  EXPECT_THAT(status.ErrorMessage(), testing::HasSubstr("escapes model directory"));
+}
+
+TEST_F(HuggingFaceCachePathValidationTest, DanglingModelSymlinkRejected) {
+  std::filesystem::remove(model_path_);
+  CreateRelativeSymlink(repo_dir_ / "blobs" / "missing_model_etag", model_path_);
+  EXPECT_FALSE(utils::ValidateExternalDataPath(model_path_, "model.onnx_data").IsOK());
+}
+
+#if !defined(__wasm__)
+namespace {
+class OpenHookEnv final : public Env {
+ public:
+  OpenHookEnv(Env& base, std::function<void()> before_open, std::function<void()> after_open)
+      : base_(base), before_open_(std::move(before_open)), after_open_(std::move(after_open)) {}
+
+  EnvThread* CreateThread(const ORTCHAR_T* name_prefix, int index,
+                          unsigned (*start_address)(int id, Eigen::ThreadPoolInterface* param),
+                          Eigen::ThreadPoolInterface* threadpool, const ThreadOptions& thread_options) override {
+    return base_.CreateThread(name_prefix, index, start_address, threadpool, thread_options);
+  }
+  int GetNumPhysicalCpuCores() const override { return base_.GetNumPhysicalCpuCores(); }
+  std::vector<LogicalProcessors> GetDefaultThreadAffinities() const override {
+    return base_.GetDefaultThreadAffinities();
+  }
+  int GetL2CacheSize() const override { return base_.GetL2CacheSize(); }
+  void SleepForMicroseconds(int64_t micros) const override { base_.SleepForMicroseconds(micros); }
+  common::Status GetFileLength(const ORTCHAR_T* file_path, size_t& length) const override {
+    return base_.GetFileLength(file_path, length);
+  }
+  common::Status GetFileLength(int fd, size_t& file_size) const override {
+    return base_.GetFileLength(fd, file_size);
+  }
+  common::Status ReadFileIntoBuffer(const ORTCHAR_T* file_path, FileOffsetType offset, size_t length,
+                                    gsl::span<char> buffer) const override {
+    return base_.ReadFileIntoBuffer(file_path, offset, length, buffer);
+  }
+  common::Status MapFileIntoMemory(const ORTCHAR_T* file_path, FileOffsetType offset, size_t length,
+                                   MappedMemoryPtr& mapped_memory) const override {
+    return base_.MapFileIntoMemory(file_path, offset, length, mapped_memory);
+  }
+#ifdef _WIN32
+  bool FolderExists(const std::wstring& path) const override { return base_.FolderExists(path); }
+  bool FileExists(const std::wstring& path) const override { return base_.FileExists(path); }
+  common::Status CreateFolder(const std::wstring& path) const override { return base_.CreateFolder(path); }
+  common::Status FileOpenRd(const std::wstring& path, int& fd) const override { return base_.FileOpenRd(path, fd); }
+  common::Status FileOpenWr(const std::wstring& path, int& fd) const override { return base_.FileOpenWr(path, fd); }
+#endif
+  bool FolderExists(const std::string& path) const override { return base_.FolderExists(path); }
+  bool FileExists(const std::string& path) const override { return base_.FileExists(path); }
+  common::Status CreateFolder(const std::string& path) const override { return base_.CreateFolder(path); }
+  common::Status DeleteFolder(const PathString& path) const override { return base_.DeleteFolder(path); }
+  common::Status FileOpenRd(const std::string& path, int& fd) const override { return base_.FileOpenRd(path, fd); }
+  common::Status FileOpenWr(const std::string& path, int& fd) const override { return base_.FileOpenWr(path, fd); }
+  common::Status FileClose(int fd) const override { return base_.FileClose(fd); }
+  common::Status GetCanonicalPath(const PathString& path, PathString& canonical_path) const override {
+    return base_.GetCanonicalPath(path, canonical_path);
+  }
+  common::Status GetWeaklyCanonicalPath(const PathString& path, PathString& canonical_path) const override {
+    return base_.GetWeaklyCanonicalPath(path, canonical_path);
+  }
+  PIDType GetSelfPid() const override { return base_.GetSelfPid(); }
+  common::Status LoadDynamicLibrary(const PathString& library_filename, bool global_symbols,
+                                    void** handle) const override {
+    return base_.LoadDynamicLibrary(library_filename, global_symbols, handle);
+  }
+  common::Status UnloadDynamicLibrary(void* handle) const override { return base_.UnloadDynamicLibrary(handle); }
+  PathString GetRuntimePath() const override { return base_.GetRuntimePath(); }
+  common::Status GetSymbolFromLibrary(void* handle, const std::string& symbol_name, void** symbol) const override {
+    return base_.GetSymbolFromLibrary(handle, symbol_name, symbol);
+  }
+  std::string FormatLibraryFileName(const std::string& name, const std::string& version) const override {
+    return base_.FormatLibraryFileName(name, version);
+  }
+  const Telemetry& GetTelemetryProvider() const override { return base_.GetTelemetryProvider(); }
+  std::string GetEnvironmentVar(const std::string& var_name) const override {
+    return base_.GetEnvironmentVar(var_name);
+  }
+  common::Status OpenRandomAccessFile(const ORTCHAR_T* file_path,
+                                      std::unique_ptr<RandomAccessFile>& file) const override {
+    if (before_open_) {
+      before_open_();
+    }
+    ORT_RETURN_IF_ERROR(base_.OpenRandomAccessFile(file_path, file));
+    if (after_open_) {
+      after_open_();
+    }
+    return common::Status::OK();
+  }
+
+ private:
+  Env& base_;
+  std::function<void()> before_open_;
+  std::function<void()> after_open_;
+};
+}  // namespace
+
+TEST_F(HuggingFaceCachePathValidationTest, OpenedFileDirectorySwapRejected) {
+  // Simulate a TOCTOU swap on an untrusted directory outside the cache:
+  //   1. `ValidateExternalDataPath` passes against `evil_dir` (regular files).
+  //   2. Before `OpenRandomAccessFile`, `evil_dir/secret.bin` is swapped to another repo's shared blob.
+  //   3. After `OpenRandomAccessFile` opens that blob, `evil_dir` is swapped to a directory symlink targeting
+  //      `model_dir_` (a valid cache snapshot).
+  // `ValidateOpenedExternalDataPath` must reject the opened blob because `model_dir_ / "secret.bin"` does not
+  // resolve to it.
+  const std::string other_hash = "f6" + std::string(62, 'd');
+  const auto other_blob = hub_dir_ / "blobs" / other_hash.substr(0, 2) / other_hash;
+  std::filesystem::create_directories(other_blob.parent_path());
+  WriteFile(other_blob, "secret");
+
+  // Verify directory symlinks are supported in this environment before running the swap test.
+  const auto probe_dir_link = outside_dir_ / "probe_dir_link";
+  try {
+    std::filesystem::create_directory_symlink(model_dir_, probe_dir_link);
+    std::filesystem::remove(probe_dir_link);
+  } catch (const std::exception& e) {
+    GTEST_SKIP() << "Skipping directory symlink test: " << e.what();
+  }
+
+  const auto evil_dir = outside_dir_ / "evil_dir";
+  std::filesystem::create_directories(evil_dir);
+  WriteFile(evil_dir / "model.onnx", "evil_model");
+  WriteFile(evil_dir / "secret.bin", "benign");
+
+  OpenHookEnv hook_env(
+      Env::Default(),
+      [&]() {
+        std::filesystem::remove(evil_dir / "secret.bin");
+        std::filesystem::create_symlink(other_blob, evil_dir / "secret.bin");
+      },
+      [&]() {
+        std::filesystem::remove_all(evil_dir);
+        std::filesystem::create_directory_symlink(model_dir_, evil_dir);
+      });
+
+  TensorProto tensor_proto;
+  tensor_proto.set_name("weight");
+  tensor_proto.set_data_type(TensorProto_DataType_UINT8);
+  tensor_proto.add_dims(6);
+  ExternalDataInfo::SetExternalLocationToProto("secret.bin", 0, 6, tensor_proto);
+
+  OrtValue value;
+  Status status = utils::GetExtDataFromTensorProto(hook_env, evil_dir / "model.onnx", tensor_proto, value);
+  ASSERT_FALSE(status.IsOK());
+  EXPECT_THAT(status.ErrorMessage(), testing::HasSubstr("Opened external data file escapes model directory"));
+}
+#endif
+
+TEST_F(HuggingFaceCachePathValidationTest, SymlinkedSubdirectoryEscapeRejected) {
+  // Intermediate directory symlinks (including `symlink_dir/..`) must not allow reaching another repo's snapshot
+  // or shared blob shard even when the final target resides in the shared blob store.
+  const auto other_snapshot_dir = hub_dir_ / "models--other--repo" / "snapshots" / "main";
+  const auto other_sub_dir = other_snapshot_dir / "sub";
+  const std::string other_hash = "f6" + std::string(62, 'd');
+  const auto other_blob = hub_dir_ / "blobs" / other_hash.substr(0, 2) / other_hash;
+  std::filesystem::create_directories(other_sub_dir);
+  std::filesystem::create_directories(other_blob.parent_path());
+  WriteFile(other_blob, "secret");
+  CreateRelativeSymlink(other_blob, other_snapshot_dir / "secret.bin");
+
+  try {
+    std::filesystem::create_directory_symlink(other_snapshot_dir, model_dir_ / "linked_repo");
+    std::filesystem::create_directory_symlink(other_sub_dir, model_dir_ / "linked_sub");
+  } catch (const std::exception& e) {
+    GTEST_SKIP() << "Skipping directory symlink test: " << e.what();
+  }
+
+  for (const auto* external_data_path : {"linked_repo/secret.bin", "linked_sub/../secret.bin"}) {
+    SCOPED_TRACE(external_data_path);
+    Status status = utils::ValidateExternalDataPath(model_path_, external_data_path);
+    ASSERT_FALSE(status.IsOK());
+    EXPECT_THAT(status.ErrorMessage(), testing::HasSubstr("escapes model directory"));
+  }
+}
+
+TEST_F(HuggingFaceCachePathValidationTest, BlobStoreOrShardDirectoryTargetRejected) {
+  try {
+    std::filesystem::create_directory_symlink(repo_dir_ / "blobs", model_dir_ / "repo_blobs_link");
+    std::filesystem::create_directory_symlink(hub_dir_ / "blobs", model_dir_ / "shared_blobs_link");
+    std::filesystem::create_directory_symlink(hub_dir_ / "blobs" / "d4", model_dir_ / "shard_dir_link");
+  } catch (const std::exception& e) {
+    GTEST_SKIP() << "Skipping directory symlink test: " << e.what();
+  }
+
+  for (const auto* external_data_path : {"repo_blobs_link", "shared_blobs_link", "shard_dir_link"}) {
+    SCOPED_TRACE(external_data_path);
+    EXPECT_FALSE(utils::ValidateExternalDataPath(model_path_, external_data_path).IsOK());
+  }
+}
+
+TEST_F(HuggingFaceCachePathValidationTest, ExternalDataOutsideBlobStoresRejected) {
+  WriteFile(repo_dir_ / "secret.bin", "secret");
+  CreateRelativeSymlink(repo_dir_ / "secret.bin", model_dir_ / "in_cache.bin");
+  WriteFile(outside_dir_ / "secret.bin", "secret");
+  std::filesystem::create_symlink(outside_dir_ / "secret.bin", model_dir_ / "outside_cache.bin");
+
+  for (const auto* external_data_path : {"in_cache.bin", "outside_cache.bin"}) {
+    SCOPED_TRACE(external_data_path);
+    Status status = utils::ValidateExternalDataPath(model_path_, external_data_path);
+    ASSERT_FALSE(status.IsOK());
+    EXPECT_THAT(status.ErrorMessage(), testing::HasSubstr("escapes model directory"));
+  }
+}
+
+TEST_F(HuggingFaceCachePathValidationTest, ModelOutsideBlobStoresRejected) {
+  WriteFile(outside_dir_ / "model.onnx", "model");
+  std::filesystem::remove(model_path_);
+  std::filesystem::create_symlink(outside_dir_ / "model.onnx", model_path_);
+  EXPECT_FALSE(utils::ValidateExternalDataPath(model_path_, "model.onnx_data").IsOK());
+}
+
+TEST_F(HuggingFaceCachePathValidationTest, SymlinkedSharedBlobStoreRejected) {
+  // A hub blobs/ symlink may point to a live marked shared store outside the cache.
+  std::filesystem::rename(hub_dir_ / "blobs", outside_dir_ / "shared-store");
+  WriteFile(outside_dir_ / "shared-store" / ".huggingface-shared-blobs", "1");
+
+  const auto model_blob = outside_dir_ / "shared-store" / "28" / model_hash_;
+  const auto data_blob = outside_dir_ / "shared-store" / "28" / data_hash_;
+  std::filesystem::create_directories(model_blob.parent_path());
+  WriteFile(model_blob, "model");
+  WriteFile(data_blob, std::string(data_.begin(), data_.end()));
+
+  try {
+    std::filesystem::create_directory_symlink(outside_dir_ / "shared-store", hub_dir_ / "blobs");
+    std::filesystem::remove(model_path_);
+    std::filesystem::remove(model_dir_ / "model.onnx_data");
+    CreateRelativeSymlink(model_blob, model_path_);
+    CreateRelativeSymlink(data_blob, model_dir_ / "model.onnx_data");
+  } catch (const std::exception& e) {
+    GTEST_SKIP() << "Skipping directory symlink test: " << e.what();
+  }
+
+  ASSERT_TRUE(std::filesystem::is_regular_file(model_path_));
+  ASSERT_TRUE(std::filesystem::is_regular_file(model_dir_ / "model.onnx_data"));
+  EXPECT_FALSE(utils::ValidateExternalDataPath(model_path_, "model.onnx_data").IsOK());
+}
+
+TEST_F(HuggingFaceCachePathValidationTest, SymlinkedRepoBlobStoreRejected) {
+  // A repository-local blobs/ directory must not be redirected to the shared store or another cache location.
+  std::filesystem::remove_all(repo_dir_ / "blobs");
+  try {
+    std::filesystem::create_directory_symlink(hub_dir_ / "blobs" / "28", repo_dir_ / "blobs");
+    std::filesystem::remove(model_path_);
+    std::filesystem::remove(model_dir_ / "model.onnx_data");
+
+    const std::string data_hash = "28" + std::string(62, 'f');
+    const auto model_blob = hub_dir_ / "blobs" / "28" / model_hash_;
+    const auto data_blob = hub_dir_ / "blobs" / "28" / data_hash;
+    std::filesystem::create_directories(model_blob.parent_path());
+    if (!std::filesystem::exists(model_blob)) {
+      WriteFile(model_blob, "model");
+    }
+    WriteFile(data_blob, "data");
+
+    CreateRelativeSymlink(repo_dir_ / "blobs" / model_hash_, model_path_);
+    CreateRelativeSymlink(repo_dir_ / "blobs" / data_hash, model_dir_ / "model.onnx_data");
+  } catch (const std::exception& e) {
+    GTEST_SKIP() << "Skipping directory symlink test: " << e.what();
+  }
+
+  ASSERT_TRUE(std::filesystem::is_regular_file(model_path_));
+  ASSERT_TRUE(std::filesystem::is_regular_file(model_dir_ / "model.onnx_data"));
+  EXPECT_FALSE(utils::ValidateExternalDataPath(model_path_, "model.onnx_data").IsOK());
+}
+
+TEST_F(HuggingFaceCachePathValidationTest, OrdinaryBlobsV1SymlinksNotRejected) {
+  std::filesystem::remove(hub_dir_ / "blobs" / ".huggingface-shared-blobs");
+
+  const auto project_dir = base_dir_ / "project";
+  const auto project_model_dir = project_dir / "blobs" / "v1";
+  std::filesystem::create_directories(project_model_dir);
+  WriteFile(project_model_dir / "model.onnx", "model");
+  WriteFile(project_model_dir / "model.onnx_data", "data");
+
+  const auto snapshot_dir = project_dir / "snapshots" / "rev";
+  std::filesystem::create_directories(snapshot_dir);
+  try {
+    CreateRelativeSymlink(project_model_dir / "model.onnx", snapshot_dir / "model.onnx");
+    CreateRelativeSymlink(project_model_dir / "model.onnx_data", snapshot_dir / "model.onnx_data");
+  } catch (const std::exception& e) {
+    GTEST_SKIP() << "Skipping ordinary blobs/v1 symlink test: " << e.what();
+  }
+
+  ASSERT_STATUS_OK(
+      utils::ValidateExternalDataPath(snapshot_dir / "model.onnx", "model.onnx_data"));
+}
+
+TEST_F(HuggingFaceCachePathValidationTest, NotCacheRepoFolderRejected) {
+  // A cached repo folder is named "<repo type>s--<repo id>".
+  const auto other_repo_dir = hub_dir_ / "models";
+  std::filesystem::rename(repo_dir_, other_repo_dir);
+  const auto model_path = other_repo_dir / model_path_.lexically_relative(repo_dir_);
+  EXPECT_FALSE(utils::ValidateExternalDataPath(model_path, "model.onnx_data").IsOK());
+}
+#endif  // !defined(ORT_MINIMAL_BUILD)
 
 // Test that ValidateExternalDataPathFromDir rejects a non-existent file even if path is valid.
 TEST_F(PathValidationTest, ValidateExternalDataPathFromDir_NonExistentFileRejected) {
@@ -2210,6 +2775,94 @@ TEST(TensorProtoDataSizeShapeValidationTest, UnpackInitializerDataRejectsInlineR
   ASSERT_FALSE(status.IsOK());
   EXPECT_THAT(status.ErrorMessage(), ::testing::HasSubstr("raw_data size"));
 }
+
+#if defined(ENABLE_D3D12_FILE_LOADING) && !defined(ORT_MINIMAL_BUILD)
+TEST(TensorProtoDataSizeShapeValidationTest, RegisterExternalDataLoadCandidateCachesValidatedPath) {
+  class RecordingExternalDataLoader final : public IExternalDataLoader {
+   public:
+    struct Candidate {
+      std::filesystem::path path;
+      std::string name;
+      FileOffsetType offset = 0;
+      size_t length = 0;
+    };
+
+    bool CanLoad(const OrtMemoryInfo&) const override { return true; }
+
+    common::Status RegisterLoadCandidate(const Env&,
+                                         const std::filesystem::path& data_file_path,
+                                         std::string_view tensor_name,
+                                         FileOffsetType data_offset,
+                                         SafeInt<size_t> data_length) const override {
+      candidates.push_back(Candidate{data_file_path, std::string(tensor_name), data_offset,
+                                     static_cast<size_t>(data_length)});
+      return common::Status::OK();
+    }
+
+    mutable std::vector<Candidate> candidates;
+  };
+
+  TemporaryDirectory temp_dir(ORT_TSTR("ext_candidate_cache_test"));
+  const std::filesystem::path temp_dir_path(temp_dir.Path());
+  const auto data_file_path = temp_dir_path / ORT_TSTR("weights.bin");
+  const auto model_path = temp_dir_path / ORT_TSTR("model.onnx");
+  {
+    std::ofstream out(data_file_path, std::ios::binary);
+    const std::array<float, 8> payload{};
+    out.write(reinterpret_cast<const char*>(payload.data()), sizeof(payload));
+  }
+
+  auto make_tensor = [](const char* name, const char* location, int64_t offset, int64_t length) {
+    TensorProto tp;
+    tp.set_name(name);
+    tp.set_data_type(TensorProto_DataType_FLOAT);
+    tp.add_dims(4);
+    tp.set_data_location(TensorProto_DataLocation_EXTERNAL);
+    auto* loc = tp.add_external_data();
+    loc->set_key("location");
+    loc->set_value(location);
+    auto* off = tp.add_external_data();
+    off->set_key("offset");
+    off->set_value(std::to_string(offset));
+    auto* len = tp.add_external_data();
+    len->set_key("length");
+    len->set_value(std::to_string(length));
+    return tp;
+  };
+
+  RecordingExternalDataLoader loader;
+  ExternalDataFileCache file_cache;
+
+  const TensorProto t0 = make_tensor("w0", "weights.bin", 0, 16);
+  const TensorProto t1 = make_tensor("w1", "weights.bin", 16, 16);
+  ASSERT_STATUS_OK(utils::RegisterExternalDataLoadCandidateFromTensorProto(
+      Env::Default(), model_path, t0, loader, &file_cache));
+  EXPECT_TRUE(file_cache.model_dir_initialized);
+  EXPECT_EQ(file_cache.validated_rel_paths.size(), 1u);
+  EXPECT_EQ(file_cache.validated_rel_paths.count(ORT_TSTR("weights.bin")), 1u);
+
+  ASSERT_STATUS_OK(utils::RegisterExternalDataLoadCandidateFromTensorProto(
+      Env::Default(), model_path, t1, loader, &file_cache));
+  EXPECT_EQ(file_cache.validated_rel_paths.size(), 1u);
+  ASSERT_EQ(loader.candidates.size(), 2u);
+  EXPECT_EQ(loader.candidates[0].name, "w0");
+  EXPECT_EQ(loader.candidates[0].offset, 0);
+  EXPECT_EQ(loader.candidates[0].length, 16u);
+  EXPECT_EQ(loader.candidates[0].path, data_file_path);
+  EXPECT_EQ(loader.candidates[1].name, "w1");
+  EXPECT_EQ(loader.candidates[1].offset, 16);
+  EXPECT_EQ(loader.candidates[1].length, 16u);
+  EXPECT_EQ(loader.candidates[1].path, data_file_path);
+
+  // Path traversal outside model directory must still be rejected and not cached.
+  const TensorProto bad = make_tensor("bad", "../escape.bin", 0, 16);
+  ASSERT_FALSE(utils::RegisterExternalDataLoadCandidateFromTensorProto(
+                   Env::Default(), model_path, bad, loader, &file_cache)
+                   .IsOK());
+  EXPECT_EQ(file_cache.validated_rel_paths.size(), 1u);
+  EXPECT_EQ(loader.candidates.size(), 2u);
+}
+#endif  // defined(ENABLE_D3D12_FILE_LOADING) && !defined(ORT_MINIMAL_BUILD)
 #endif  // !defined(__wasm__)
 
 }  // namespace test

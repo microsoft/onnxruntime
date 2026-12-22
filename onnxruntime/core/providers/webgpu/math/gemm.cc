@@ -165,7 +165,9 @@ Status Gemm::ComputeInternal(ComputeContext& context) const {
     return context.RunProgram(program);
   }
 
-  if (intel::CanApplyGemmIntel(context, M, N, K, transA_, transB_)) {
+  // The packed Gemm only runs Split-K for floating point data.
+  const bool packed_can_split_k = A->IsDataType<float>() || A->IsDataType<MLFloat16>();
+  if (intel::CanApplyGemmIntel(context, M, N, K, transA_, transB_, packed_can_split_k)) {
     return intel::ApplyGemmIntel(A, B, C, transA_, transB_, alpha_, beta_, context);
   }
 

@@ -3,6 +3,7 @@
 
 #include "core/framework/resource_accountant.h"
 #include "core/framework/config_options.h"
+#include "core/framework/cuda_gqa_workspace_config.h"
 #include "core/framework/kernel_dispatch_policy.h"
 #include "core/graph/indexed_sub_graph.h"
 #include "core/graph/constants.h"
@@ -816,9 +817,29 @@ TEST(RealAccountantTest, Factory_NoLimitNoStats) {
   EXPECT_FALSE(accountant->GetThreshold().has_value());
 }
 
+TEST(CudaGqaWorkspaceEnvelopeTest, RawValueParserPreservesRangeAndFailureOutput) {
+  int64_t parsed = -1;
+  ASSERT_STATUS_OK(ParseCudaGqaWorkspaceMaxTotalSequenceLength("0", parsed));
+  EXPECT_EQ(parsed, 0);
+  ASSERT_STATUS_OK(ParseCudaGqaWorkspaceMaxTotalSequenceLength("2147483647", parsed));
+  EXPECT_EQ(parsed, std::numeric_limits<int32_t>::max());
+
+  for (const char* value : {"", "-1", "+1", " 1", "1 ", "1x", "0x1",
+                            "2147483648", "9223372036854775808"}) {
+    SCOPED_TRACE(value);
+    parsed = 17;
+    const auto status = ParseCudaGqaWorkspaceMaxTotalSequenceLength(
+        std::string_view{value}, parsed);
+    EXPECT_FALSE(status.IsOK());
+    EXPECT_EQ(status.Code(), common::INVALID_ARGUMENT);
+    EXPECT_EQ(parsed, 17);
+  }
+}
+
 TEST(RealAccountantTest, PartialWorkspaceEstimatorConfigDefaultsChunkPolicy) {
   const WorkspaceEstimatorConfig config{std::string{"1"}, std::string{"1,16"}};
   EXPECT_FALSE(config.cuda_matmul_nbits_m_chunk_size.has_value());
+  EXPECT_FALSE(config.cuda_fpa_intb_dequant_gemm_min_m.has_value());
   EXPECT_EQ(config.cuda_gqa_workspace_max_total_sequence_length, 0);
 }
 
@@ -866,6 +887,10 @@ TEST(RealAccountantTest, FactoryRetainsNarrowWorkspaceEstimatorConfig) {
   ASSERT_STATUS_OK(config.AddConfigEntry(
       kOrtSessionOptionsCudaMatMulNBitsMChunkSize, "4096"));
   ASSERT_STATUS_OK(config.AddConfigEntry(
+      kOrtSessionOptionsCudaFpAIntBDequantGemmMinM, "256"));
+  ASSERT_STATUS_OK(config.AddConfigEntry(
+      kOrtSessionOptionsCudaMatMulNBitsW8A8Prefill, "1"));
+  ASSERT_STATUS_OK(config.AddConfigEntry(
       kOrtSessionOptionsCudaGqaWorkspaceMaxTotalSequenceLength, "4096"));
   ASSERT_STATUS_OK(config.AddConfigEntry(
       kOrtSessionOptionsKernelDispatchPolicy, "memory"));
@@ -881,13 +906,17 @@ TEST(RealAccountantTest, FactoryRetainsNarrowWorkspaceEstimatorConfig) {
   EXPECT_EQ(estimator_config.cuda_fpa_intb_profile_m, std::optional<std::string>{"1,16"});
   EXPECT_EQ(estimator_config.cuda_matmul_nbits_m_chunk_size,
             std::optional<std::string>{"4096"});
+  EXPECT_EQ(estimator_config.cuda_fpa_intb_dequant_gemm_min_m,
+            std::optional<std::string>{"256"});
+  EXPECT_EQ(estimator_config.cuda_matmul_nbits_w8a8_prefill,
+            std::optional<std::string>{"1"});
   EXPECT_EQ(estimator_config.cuda_gqa_workspace_max_total_sequence_length,
             int64_t{4096});
   EXPECT_EQ(estimator_config.kernel_dispatch_policy,
             std::optional<std::string>{"memory"});
 }
 
-TEST(RealAccountantTest, FactoryRetainsKernelDispatchPolicyReader) {
+TEST(RealAccountantTest, FactoryRetainsKernelDispatchPolicyValue) {
   struct Case {
     const char* value;
   };

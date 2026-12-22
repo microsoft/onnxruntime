@@ -13,14 +13,17 @@
 // K dimension iterated in kChunkSizeK(32) blocks
 
 #param n_bits
+#param acc_f32
 #param has_zero_points
 #param has_bias
+#param has_qlora_up
 #param has_tail_buffer
 #param has_weight_idx
 #param has_weight_idx_indirect
 #param sg_mat_k
 #param sg_mat_m
 #param sg_mat_n
+#param tile_k
 #param tile_m
 #param tile_n
 
@@ -43,11 +46,12 @@ const kElementsPerPack : u32 = 8; // K-elements dequantized per pack, both n_bit
 
 const kTileM : u32 = u32(tile_m);                // Tile size along M (output rows per workgroup)
 const kTileN : u32 = u32(tile_n);                // Tile size along N (output columns per workgroup)
-const kChunkSizeK : u32 = 32;                    // Tile size along K (reduction dimension per iteration)
+const kChunkSizeK : u32 = u32(tile_k);                    // Tile size along K (reduction dimension per iteration)
 const kSgMatDimM : u32 = u32(sg_mat_m);        // Subgroup matrix M dimension (rows)
 const kSgMatDimN : u32 = u32(sg_mat_n);        // Subgroup matrix N dimension (columns)
 const kSgMatDimK : u32 = u32(sg_mat_k);        // Subgroup matrix K dimension (reduction)
 const kSgMatLeftSize : u32 = kSgMatDimM * kSgMatDimK;  // Elements per left (A) subgroup matrix
+const kPacksPerTile = kChunkSizeK / kElementsPerPack;
 const kSgMatStrideN : u32 = kSgMatDimN * kChunkSizeK;  // Stride between N blocks in tile_b
 const kSgMatCountM : u32 = kTileM / kSgMatDimM;        // Number of subgroup matrices per tile along M
 const kSgMatCountN : u32 = kTileN / kSgMatDimN;        // Number of subgroup matrices per tile along N
@@ -55,15 +59,32 @@ const kSgMatCountK : u32 = kChunkSizeK / kSgMatDimK;   // Number of subgroup_mat
 
 alias SgMatLeft = subgroup_matrix_left<f16, sg_mat_k, sg_mat_m>;
 alias SgMatRight = subgroup_matrix_right<f16, sg_mat_n, sg_mat_k>;
+#if acc_f32
+alias SgMatResult = subgroup_matrix_result<f32, sg_mat_n, sg_mat_m>;
+// The narrow down projection accumulates over long K in FP32, then rounds T to FP16.
+var<workgroup> result_f32 : array<f32, kTileM * kTileN>;
+#else
 alias SgMatResult = subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
+#endif
 
 // Shared local memory for dequantized B weights [kTileN, kChunkSizeK], column-major
-var<workgroup> tile_b : array<f16, kTileN * kChunkSizeK>;
+const kBCapacity = kTileN * kChunkSizeK;
+var<workgroup> tile_b : array<f16, kBCapacity>;
 
 #if has_bias
-// Scratch space for bounds-checked write-out with bias addition, [kTileM, kTileN],
-// row-major. The no-bias path never needs this - see `has_tail_buffer` below.
+// Scratch space for bounds-checked write-out with bias addition, [kTileM, kTileN], row-major.
 var<workgroup> scratch : array<f16, kTileM * kTileN>;
+#endif
+
+#if has_qlora_up
+const kQLoRARank : u32 = 32;
+// Preserve the activation tile when the lower half stages the rounded delta.
+#if tile_m == 64 && tile_n == 64 && !has_bias
+const kQLoRAActivationOffset = kTileM * kQLoRARank;
+#else
+const kQLoRAActivationOffset = 0u;
+#endif
+var<workgroup> lora_a : array<f16, kTileM * kQLoRARank + kQLoRAActivationOffset>;
 #endif
 
 // --- Data Loading Functions ---
@@ -90,6 +111,38 @@ fn load_b(row : u32, pack_idx : u32, weight_offset : u32) -> PackT {
 
 // --- Main Compute ---
 
+#if has_qlora_up
+alias QLoRAElement = f16;
+const kQLoRAMatM = kSgMatDimM;
+const kQLoRAMatN = kSgMatDimN;
+const kQLoRAAddCount = 2u;
+const kQLoRABaseCapacity = kBCapacity;
+const kQLoRADeltaCapacity = kTileM * kQLoRARank + kQLoRAActivationOffset;
+const kQLoRASubgroups = kSgMatCountM;
+#include "quantization/subgroup_matrix_qlora_add.wgsl.template"
+
+fn stage_qlora_activations(global_base_m: u32, local_idx: u32) {
+  for (var load_unit = local_idx; load_unit < kTileM * (kQLoRARank / 4u);
+       load_unit += workgroup_size_x) {
+    let row_in_tile = load_unit / (kQLoRARank / 4u);
+    let r4 = load_unit % (kQLoRARank / 4u);
+    let global_m = global_base_m + row_in_tile;
+    let offset = kQLoRAActivationOffset + row_in_tile * kQLoRARank + r4 * 4u;
+    if (global_m < uniforms.M) {
+      let values = lora_t.getByOffset(global_m * (kQLoRARank / 4u) + r4);
+      for (var i = 0u; i < 4u; i++) {
+        lora_a[offset + i] = f16(values[i]);
+      }
+    } else {
+      for (var i = 0u; i < 4u; i++) {
+        lora_a[offset + i] = f16(0.0);
+      }
+    }
+  }
+}
+
+#endif
+
 $MAIN {
   // Resolve the (possibly indirect) weight index once per workgroup.
 #if has_weight_idx_indirect
@@ -100,8 +153,6 @@ $MAIN {
   let actual_weight_idx = 0u;
 #endif
   let scale_offset = actual_weight_idx * uniforms.N * (uniforms.K / kQuantizationBlockSize);
-  // One scale per block; load_b converts the shared block offset to pack units.
-  let weight_offset = scale_offset;
 
   let m_tile = (workgroup_idx / uniforms.num_N_tile) % uniforms.num_M_tile;
 
@@ -115,15 +166,20 @@ $MAIN {
   // Read K once so the loop condition doesn't re-read the uniform buffer on every iteration.
   let K = uniforms.K;
   for (var k_idx : u32 = 0; k_idx < K; k_idx += kChunkSizeK) {
-    let k_block_idx = k_idx / kQuantizationBlockSize;
-    for (var load_unit = local_idx; load_unit < kTileN * kPacksPerBlock; load_unit += workgroup_size_x) {
-      let n_idx = load_unit / kPacksPerBlock;
-      let pack_idx = load_unit % kPacksPerBlock;
+    for (var load_unit = local_idx; load_unit < kTileN * kPacksPerTile; load_unit += workgroup_size_x) {
+      let n_idx = load_unit / kPacksPerTile;
+      let pack_idx = load_unit % kPacksPerTile;
       let global_n = global_base_n + n_idx;
       let tile_b_offset = n_idx * kChunkSizeK + pack_idx * kElementsPerPack;
 
       if (global_n < uniforms.N) {
-        let packed = load_b(global_n, k_block_idx * kPacksPerBlock + pack_idx, weight_offset);
+        let global_pack = k_idx / kElementsPerPack + pack_idx;
+#if tile_k == 32
+        let k_block_idx = k_idx / kQuantizationBlockSize;
+#else
+        let k_block_idx = global_pack / kPacksPerBlock;
+#endif
+        let packed = load_b(global_n, global_pack, scale_offset);
         let scale = load_scale(global_n, k_block_idx, scale_offset);
         let zero_point = mm_read_zero(actual_weight_idx, global_n, k_block_idx,
                                       uniforms.N, uniforms.zero_blocks_per_col);
@@ -176,8 +232,69 @@ $MAIN {
     workgroupBarrier();
   }
 
+#if has_qlora_up
+#if tile_m == 64 && tile_n == 64 && !has_bias
+  stage_qlora_activations(global_base_m, local_idx);
+#endif
+  for (var n = 0u; n < kSgMatCountN; n += kQLoRAAddCount) {
+#if !(tile_m == 64 && tile_n == 64 && !has_bias)
+    stage_qlora_activations(global_base_m, local_idx);
+#endif
+    for (var load_unit = local_idx; load_unit < 32u * (kQLoRARank / 4u);
+         load_unit += workgroup_size_x) {
+      let col_in_tile = load_unit / (kQLoRARank / 4u);
+      let r4 = load_unit % (kQLoRARank / 4u);
+      let global_n = global_base_n + n * kSgMatDimN + col_in_tile;
+      let offset = col_in_tile * kQLoRARank + r4 * 4u;
+      if (global_n < uniforms.N) {
+        let values = qlora_weight(global_n, r4);
+        for (var i = 0u; i < 4u; i++) {
+          tile_b[offset + i] = f16(values[i]);
+        }
+      } else {
+        for (var i = 0u; i < 4u; i++) {
+          tile_b[offset + i] = f16(0.0);
+        }
+      }
+    }
+    workgroupBarrier();
+
+
+    let lora_a_base = kQLoRAActivationOffset + sg_idx * kSgMatDimM * kQLoRARank;
+    // Reset the adapter accumulation for each output-column group.
+    var delta = QLoRAMatGroup();
+    for (var k = 0u; k < kQLoRARank; k += kSgMatDimK) {
+      let a = subgroupMatrixLoad<SgMatLeft, row_major>(&lora_a, lora_a_base + k, kQLoRARank);
+      for (var i = 0u; i < kQLoRAAddCount; i++) {
+        let b = subgroupMatrixLoad<SgMatRight, col_major>(&tile_b, i * kSgMatDimN * kQLoRARank + k, kQLoRARank);
+        delta[i] = subgroupMatrixMultiplyAccumulate(a, b, delta[i]);
+      }
+    }
+    let result = qlora_add(QLoRAMatGroup(sg_mat_acc[n], sg_mat_acc[n + 1u]), delta,
+                            &tile_b, &lora_a, sg_idx, local_idx % 32u, 32u);
+    sg_mat_acc[n] = result[0];
+    sg_mat_acc[n + 1u] = result[1];
+  }
+#endif
+
   // Write out
-#if has_bias
+#if acc_f32
+  let scratch_store_base = sg_idx * kSgMatDimM * kTileN;
+  for (var sg_mat_n_idx = 0u; sg_mat_n_idx < kSgMatCountN; sg_mat_n_idx++) {
+    subgroupMatrixStore<row_major>(&result_f32,
+                                   scratch_store_base + sg_mat_n_idx * kSgMatDimN,
+                                   sg_mat_acc[sg_mat_n_idx],
+                                   kTileN);
+  }
+  workgroupBarrier();
+  for (var i = local_idx; i < kTileM * kTileN; i += workgroup_size_x) {
+    let row = global_base_m + i / kTileN;
+    let col = global_base_n + i % kTileN;
+    if (row < uniforms.M && col < uniforms.N) {
+      output.setByOffset(row * uniforms.N + col, output_element_t(result_f32[i]));
+    }
+  }
+#elif has_bias
   let scratch_store_base = sg_idx * kSgMatDimM * kTileN;
   for (var sg_mat_n_idx = 0u; sg_mat_n_idx < kSgMatCountN; sg_mat_n_idx++) {
     subgroupMatrixStore<row_major>(&scratch,
@@ -205,7 +322,7 @@ $MAIN {
 #endif
     for (var i : u32 = 0; i < ElemsPerThreadRow; i++) {
       if (out_global_n_base + i < uniforms.N) {
-        let val = f16(scratch[scratch_base + i]) + bias[bias_offset + out_global_n_base + i];
+        let val = output_element_t(scratch[scratch_base + i]) + bias[bias_offset + out_global_n_base + i];
         output.setByOffset(out_base + i, val);
       }
     }

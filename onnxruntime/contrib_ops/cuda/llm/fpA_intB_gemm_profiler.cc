@@ -147,6 +147,7 @@ void WeightOnlyGroupwiseQuantGemmPluginProfiler::runTactic(
     params.decode_variant = tactic.cudaKernelVariant >= 2 ? tactic.cudaKernelVariant : 0;
     params.paired_k = tactic.cudaKernelVariant == 1;
     params.wave_aware = mWaveAwareGemv;
+    params.tensor_core = mTensorCoreGemv;
     params.device_sm = mDeviceSm;
     params.device_sm_count = mDeviceSmCount;
     onnxruntime::llm::kernels::fpA_intB_gemv::kernel_launcher(mArch, params, stream);
@@ -279,7 +280,11 @@ float WeightOnlyGroupwiseQuantGemmPluginProfiler::getSelectionTime(int m, int n,
   }
   // n counts the 16-bit elements of one packed weight row (see runTactic).
   const size_t weight_bytes = SafeInt<size_t>(n) * k * sizeof(half);
-  return GetWeightOnlyGemmSelectionTime(m, weight_bytes, mL2CacheBytes, tactic.enableCudaKernel, time);
+  // On SM89+ with Int8TcGemv enabled (m <= 8), back-to-back profiling replays keep matrices slightly
+  // above 1x L2 (e.g. 24.1 MiB on a 24 MiB L2) mostly L2-resident, favoring CUTLASS over streaming GEMV.
+  const size_t effective_l2 =
+      (mTensorCoreGemv && mQuantBits == 8 && m <= 8 && mDeviceSm >= 89) ? (mL2CacheBytes * 2) : mL2CacheBytes;
+  return GetWeightOnlyGemmSelectionTime(m, weight_bytes, effective_l2, tactic.enableCudaKernel, time);
 }
 
 std::vector<int> WeightOnlyGroupwiseQuantGemmPluginProfiler::ParseProfileMList(const std::string& value) {
@@ -353,6 +358,7 @@ onnxruntime::llm::gemm_cache::MatMulNBitsKey WeightOnlyGroupwiseQuantGemmPluginP
   key.packing_sm = mArch;
   key.paired_gemv_mode = gemmId.tag;
   key.wave_aware_gemv = gemmId.wave_aware;
+  key.tensor_core_gemv = gemmId.tensor_core;
   return key;
 }
 

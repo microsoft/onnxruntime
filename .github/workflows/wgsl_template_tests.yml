@@ -32,11 +32,23 @@ jobs:
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     - name: Setup Python
-      uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
-        # Matches the WebGPU build lanes (windows_webgpu.yml, nightly_webgpu.yml), which run wgsl_gen.py.
+        # Matches the WebGPU build lanes (windows_webgpu.yml, webgpu_shader_validation.yml), which run wgsl_gen.py.
         python-version: "3.12"
     # The suite only uses the standard library, so no dependency install is needed.
     - name: Run wgsl_template tests
+      if: runner.os != 'Windows'
       run: python wgsl_template/test/run_tests.py
+      working-directory: tools/python
+    - name: Run wgsl_template tests with MSVC
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+        $vsPath = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+        Import-Module (Join-Path $vsPath 'Common7/Tools/Microsoft.VisualStudio.DevShell.dll')
+        Enter-VsDevShell -VsInstallPath $vsPath -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+        Get-Command cl.exe -ErrorAction Stop | Out-Null
+        python wgsl_template/test/run_tests.py
       working-directory: tools/python

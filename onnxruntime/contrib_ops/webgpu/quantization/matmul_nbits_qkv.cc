@@ -7,6 +7,7 @@
 
 #include "contrib_ops/webgpu/quantization/dp4a_matmul_nbits.h"
 #include "contrib_ops/webgpu/quantization/matmul_nbits.h"
+#include "contrib_ops/webgpu/quantization/matmul_nbits_qlora.h"
 #include "contrib_ops/webgpu/quantization/matmul_nbits_common.h"
 #include "contrib_ops/webgpu/quantization/subgroup_matrix_matmul_nbits.h"
 #include "contrib_ops/webgpu/bert/skip_layer_norm.h"
@@ -193,7 +194,6 @@ Status MatMulNBitsQkv::ComputeInternal(onnxruntime::webgpu::ComputeContext& cont
   std::optional<SubgroupMatrixConfig> subgroup_matrix_config;
   const bool would_use_subgroup_unfused =
       CanApplySubgroupMatrixMatMulNBits(context,
-                                        accuracy_level_,
                                         block_size,
                                         batch_count,
                                         Nq,
@@ -204,8 +204,8 @@ Status MatMulNBitsQkv::ComputeInternal(onnxruntime::webgpu::ComputeContext& cont
                                         M);
   const bool would_use_dp4a_unfused =
       !would_use_subgroup_unfused &&
-      CanApplyDP4AMatrixMatMulNBits(context, accuracy_level_, block_size, Nq, K, GetMaxComponents(K),
-                                    M, /*has_weight_idx_indirect=*/false, q_output);
+      CanApplyDP4AMatrixMatMulNBits(context, accuracy_level_, block_size, Nq, K, static_cast<uint32_t>(bits_),
+                                    GetMaxComponents(K), M, /*has_weight_idx_indirect=*/false, q_output);
   const bool would_use_wide_tile_unfused =
       !would_use_subgroup_unfused &&
       !would_use_dp4a_unfused &&
@@ -388,6 +388,147 @@ Status MatMulNBitsQkv::ComputeInternal(onnxruntime::webgpu::ComputeContext& cont
 
   return context.RunProgram(program);
 }
+
+// Reuse the base QKV decode shader when all three up-adapter tensors are empty.
+class MatMulNBitsQLoRAQkv final : public MatMulNBitsQkv {
+ public:
+  explicit MatMulNBitsQLoRAQkv(const OpKernelInfo& info) : MatMulNBitsQkv(info) {
+    ORT_ENFORCE(block_size_ == 32 && K_ > 0 && K_ % 32 == 0 && Nq_ > 0 && Nkv_ > 0 &&
+                    info.GetAttr<int64_t>("lora_bits") == 8 &&
+                    info.GetAttr<int64_t>("lora_block_size") == 32,
+                "WebGPU MatMulNBitsQLoRAQkv requires 4-bit block-32 base and 8-bit block-32 adapters.");
+  }
+
+  Status ComputeInternal(onnxruntime::webgpu::ComputeContext& context) const override {
+    ORT_RETURN_IF(context.Input<Tensor>(5) != nullptr || context.Input<Tensor>(8) != nullptr ||
+                      context.Input<Tensor>(11) != nullptr,
+                  "MatMulNBitsQLoRAQkv does not support projection biases.");
+    ORT_RETURN_IF_ERROR(ValidateQLoRAPackedAdapters(context.Input<Tensor>(12), context.Input<Tensor>(14), K_, Nq_));
+    ORT_RETURN_IF_ERROR(ValidateQLoRAPackedAdapters(context.Input<Tensor>(16), context.Input<Tensor>(18), K_, Nkv_));
+    ORT_RETURN_IF_ERROR(ValidateQLoRAPackedAdapters(context.Input<Tensor>(20), context.Input<Tensor>(22), K_, Nkv_));
+    if (context.Input<Tensor>(14)->Shape().Size() == 0 &&
+        context.Input<Tensor>(18)->Shape().Size() == 0 &&
+        context.Input<Tensor>(22)->Shape().Size() == 0) {
+      ORT_RETURN_IF_ERROR(ValidateQLoRABaseWeights(context.Input<Tensor>(3), context.Input<Tensor>(4), K_, Nq_));
+      ORT_RETURN_IF_ERROR(ValidateQLoRABaseWeights(context.Input<Tensor>(6), context.Input<Tensor>(7), K_, Nkv_));
+      ORT_RETURN_IF_ERROR(ValidateQLoRABaseWeights(context.Input<Tensor>(9), context.Input<Tensor>(10), K_, Nkv_));
+      return MatMulNBitsQkv::ComputeInternal(context);
+    }
+
+    const Tensor* a = context.Input<Tensor>(0);
+    ORT_RETURN_IF_NOT(a->Shape().NumDimensions() >= 2, "WebGPU MatMulNBitsQLoRAQkv requires A rank at least two.");
+    const Tensor* skip = context.Input<Tensor>(1);
+    const Tensor* norm_scale = context.Input<Tensor>(2);
+    ORT_RETURN_IF_NOT(norm_scale != nullptr, "MatMulNBitsQLoRAQkv requires norm_scale.");
+    ORT_RETURN_IF_NOT(norm_scale->Shape().Size() == K_,
+                      "MatMulNBitsQLoRAQkv requires norm_scale to contain K elements.");
+    MatMulComputeHelper helper;
+    ORT_RETURN_IF_ERROR(helper.Compute(a->Shape(), TensorShape({Nq_, K_}), false, true));
+    auto q_shape = helper.OutputShape();
+    auto kv_dims = q_shape.AsShapeVector();
+    kv_dims.back() = Nkv_;
+    TensorShape kv_shape(kv_dims);
+    Tensor* q = context.Output(0, q_shape);
+    Tensor* k = context.Output(1, kv_shape);
+    Tensor* v = context.Output(2, kv_shape);
+    Tensor* skip_sum = skip != nullptr && context.OutputCount() > 3 ? context.Output(3, a->Shape()) : nullptr;
+    if (q->Shape().Size() == 0) return Status::OK();
+
+    Tensor normalized = context.CreateGPUTensor(a->DataType(), a->Shape());
+    if (skip != nullptr) {
+      ORT_RETURN_IF_ERROR(RunSkipLayerNormProgram(context, a, skip, norm_scale,
+                                                  nullptr, nullptr, epsilon_, true, &normalized, skip_sum));
+    } else {
+      const auto& shape = a->Shape();
+      const int64_t norm_size = shape[shape.NumDimensions() - 1];
+      const uint32_t norm_count = narrow<uint32_t>(shape.Size() / norm_size);
+      ORT_RETURN_IF_ERROR(onnxruntime::webgpu::RunLayerNormProgram(
+          context, a, norm_scale, nullptr, epsilon_, norm_count, norm_size,
+          true, &normalized, nullptr, nullptr));
+    }
+
+    Tensor* outputs[] = {q, k, v};
+    const int64_t sizes[] = {Nq_, Nkv_, Nkv_};
+    const int base_slots[] = {3, 6, 9};
+    const int adapter_slots[] = {12, 16, 20};
+    const auto& shape = normalized.Shape();
+    const auto m = narrow<uint32_t>(helper.M());
+    DP4AQuantizedInput quantized_input{true};
+    std::optional<Tensor> packed_input;
+    Tensor downs[3];
+    size_t batched_count = 0;
+    const auto storage_buffers = context.DeviceLimits().maxStorageBuffersPerShaderStage;
+    if (ShouldBatchQLoRADownForPrefill(context, normalized, m) && K_ % 32 == 0 && accuracy_level_ == 4 &&
+        context.Input<Tensor>(12)->Shape()[0] == 32 && context.Input<Tensor>(14)->Shape().Size() != 0 &&
+        context.Input<Tensor>(16)->Shape()[0] == 32 && context.Input<Tensor>(18)->Shape().Size() != 0 &&
+        context.Input<Tensor>(20)->Shape()[0] == 32 && context.Input<Tensor>(22)->Shape().Size() != 0) {
+      const auto k_size = narrow<uint32_t>(K_);
+      const auto rows = narrow<uint32_t>(shape.Size() / K_);
+      const auto component_type = normalized.IsDataType<MLFloat16>()
+                                      ? wgpu::SubgroupMatrixComponentType::F16
+                                      : wgpu::SubgroupMatrixComponentType::F32;
+      const auto down_config = SelectSubgroupMatrixConfig(
+          context, {{component_type, wgpu::SubgroupMatrixComponentType::F32, 8, 8, 8, 32, false}});
+      const bool aligned_outputs = Nq_ % 16 == 0 && Nkv_ % 16 == 0;
+      const bool can_batch_dp4a = aligned_outputs && storage_buffers >= 8 &&
+                                  CanApplyDP4AMatrixMatMulNBits(context, accuracy_level_, 32, 32, k_size,
+                                                                8, GetMaxComponents(k_size), m, false, q);
+      // Subgroup matrices use one fewer binding than DP4A, which also reads activation scales.
+      const bool triple_subgroup = IsShortPrefillM(m) && down_config && storage_buffers >= 10;
+      const bool triple_dp4a = can_batch_dp4a && storage_buffers >= 11;
+      const bool use_subgroup = triple_subgroup || (!triple_dp4a && aligned_outputs && down_config && storage_buffers >= 7);
+      if (use_subgroup || can_batch_dp4a) {
+        batched_count = triple_subgroup || triple_dp4a ? 3 : 2;
+        auto t_shape = shape.AsShapeVector();
+        t_shape.back() = 32;
+        for (size_t i = 0; i < batched_count; ++i) {
+          downs[i] = context.CreateGPUTensor(a->DataType(), TensorShape(t_shape));
+        }
+        const auto* aq0 = context.Input<Tensor>(12);
+        const auto* as0 = context.Input<Tensor>(13);
+        const auto* aq1 = context.Input<Tensor>(16);
+        const auto* as1 = context.Input<Tensor>(17);
+        const auto* aq2 = batched_count == 3 ? context.Input<Tensor>(20) : nullptr;
+        const auto* as2 = batched_count == 3 ? context.Input<Tensor>(21) : nullptr;
+        auto* down2 = batched_count == 3 ? &downs[2] : nullptr;
+        if (use_subgroup) {
+          ORT_RETURN_IF_ERROR(ApplyBatchedSubgroupMatrixQLoRADown(
+              &normalized, aq0, as0, &downs[0], aq1, as1, &downs[1], aq2, as2, down2,
+              rows, 32, k_size, *down_config, context));
+        } else {
+          ORT_RETURN_IF_ERROR(EnsureDP4AQuantizedInput(&normalized, rows / m, m, k_size, context, quantized_input));
+          ORT_RETURN_IF_ERROR(ApplyMultiQLoRADown(
+              context, quantized_input, aq0, as0, &downs[0], aq1, as1, &downs[1], aq2, as2, down2, rows, k_size));
+        }
+      }
+    }
+    for (size_t i = 0; i < std::size(outputs); ++i) {
+      const auto base = base_slots[i];
+      const auto adapter = adapter_slots[i];
+      const auto* w = context.Input<Tensor>(base);
+      const auto* s = context.Input<Tensor>(base + 1);
+      const auto* bq = context.Input<Tensor>(adapter + 2);
+      const auto* bs = context.Input<Tensor>(adapter + 3);
+      if (i < batched_count) {
+        ORT_RETURN_IF_ERROR(ApplyMatMulNBitsQLoRAUpWithT(
+            &normalized, w, s, bq, bs, &downs[i], K_, sizes[i], accuracy_level_, context, outputs[i], quantized_input,
+            &packed_input));
+      } else {
+        ORT_RETURN_IF_ERROR(ApplyMatMulNBitsQLoRA(
+            &normalized, w, s, context.Input<Tensor>(adapter), context.Input<Tensor>(adapter + 1), bq, bs,
+            K_, sizes[i], accuracy_level_, context, outputs[i], m > 1 ? &quantized_input : nullptr));
+      }
+    }
+    return Status::OK();
+  }
+};
+
+ONNX_OPERATOR_KERNEL_EX(
+    MatMulNBitsQLoRAQkv, kMSDomain, 1, kWebGpuExecutionProvider,
+    (*KernelDefBuilder::Create())
+        .TypeConstraint("T1", WebGpuSupportedFloatTypes())
+        .TypeConstraint("T2", DataTypeImpl::GetTensorType<uint8_t>()),
+    MatMulNBitsQLoRAQkv);
 
 }  // namespace webgpu
 }  // namespace contrib

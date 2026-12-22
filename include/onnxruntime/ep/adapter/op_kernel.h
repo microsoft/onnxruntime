@@ -180,6 +180,9 @@ struct OpKernelContext {
   int OutputCount() const {
     return static_cast<int>(output_tensors_.size());
   }
+  Ort::Logger GetLogger() const {
+    return context_.GetLogger();
+  }
   bool GetUseDeterministicCompute() const {
     // TODO(fs-eire): Implement GetUseDeterministicCompute().
     // if (CurrentOrtApiVersion() >= 25) {
@@ -190,6 +193,9 @@ struct OpKernelContext {
   }
   void* GetGPUComputeStream() const {
     return context_.GetGPUComputeStream();
+  }
+  void ParallelFor(void (*callback)(void*, size_t), size_t total, void* user_data) const {
+    context_.ParallelFor(callback, total, 0, user_data);
   }
   OrtSyncStream* GetSyncStream() const {
     static constexpr uint32_t kOrtKernelContextGetSyncStreamMinVersion = 28;

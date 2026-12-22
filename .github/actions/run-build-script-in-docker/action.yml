@@ -1,0 +1,140 @@
+name: Run ORT Build Script in Docker
+description: Runs tools/ci_build/build.py inside Docker with GPU auto-detection and common mounts.
+# Ported from microsoft/onnxruntime-github-actions run-build-script-in-docker v0.0.14.
+inputs:
+  docker_image:
+    description: Docker image repository and tag
+    required: true
+  build_config:
+    description: Build configuration (e.g., Release, Debug)
+    required: true
+  mode:
+    description: 'Execution mode: "update" (CMake), "build" (Compile), or "test" (Run Tests)'
+    required: true
+  execution_providers:
+    description: Space-separated list of execution providers to enable (e.g., "cuda tensorrt"). Adds --use_<ep> flags.
+    required: false
+    default: ''
+  extra_build_flags:
+    description: Extra flags appended to the build.py command (common across modes)
+    required: false
+    default: ''
+  python_path_prefix:
+    description: Optional shell prefix for the command sequence run in the container (e.g., PATH=...)
+    required: false
+    default: ''
+runs:
+  using: composite
+  steps:
+    - name: Run build.py in Docker
+      shell: bash
+      env:
+        DOCKER_IMAGE: ${{ inputs.docker_image }}
+        BUILD_CONFIG: ${{ inputs.build_config }}
+        MODE: ${{ inputs.mode }}
+        EXECUTION_PROVIDERS: ${{ inputs.execution_providers }}
+        EXTRA_BUILD_FLAGS: ${{ inputs.extra_build_flags }}
+        PYTHON_PATH_PREFIX: ${{ inputs.python_path_prefix }}
+      run: |
+        set -euo pipefail
+
+        # Trim inputs like @actions/core getInput() so block-scalar newlines cannot split the container command.
+        for name in DOCKER_IMAGE BUILD_CONFIG MODE EXECUTION_PROVIDERS EXTRA_BUILD_FLAGS PYTHON_PATH_PREFIX; do
+          value="${!name}"
+          value="${value#"${value%%[![:space:]]*}"}"
+          printf -v "$name" '%s' "${value%"${value##*[![:space:]]}"}"
+        done
+
+        mode="${MODE,,}"
+        case "$mode" in
+          update|build|test) build_py_arg="--$mode" ;;
+          *) echo "::error::Invalid mode: '$MODE'."; exit 1 ;;
+        esac
+        echo "Running mode: $MODE ($build_py_arg)"
+
+        # build.py rejects unknown --use_<ep> flags during the update step.
+        ep_flags=()
+        IFS=' ' read -r -a requested_eps <<< "$EXECUTION_PROVIDERS"
+        for ep in "${requested_eps[@]}"; do
+          if [[ ! "$ep" =~ ^[a-z0-9_]+$ ]]; then
+            echo "::error::Invalid execution provider name: '$ep'."
+            exit 1
+          fi
+          ep_flags+=("--use_$ep")
+        done
+
+        container_home=/home/onnxruntimedev
+        host_cache_dir="$HOME/.cache"
+        host_onnx_dir="$HOME/.onnx"
+
+        data_onnx_exists=false; [[ -e /data/onnx ]] && data_onnx_exists=true
+        data_models_exists=false; [[ -e /data/models ]] && data_models_exists=true
+        enable_onnx_tests=false
+        [[ "$data_onnx_exists" == true && "$data_models_exists" == true ]] && enable_onnx_tests=true
+        echo "--enable_onnx_tests will be $([[ "$enable_onnx_tests" == true ]] && echo added || echo skipped)."
+
+        gpu_available=false
+        if command -v nvidia-smi > /dev/null && nvidia-smi > /dev/null 2>&1; then
+          echo "NVIDIA GPU detected via nvidia-smi."
+          gpu_available=true
+        else
+          echo "nvidia-smi failed or not found. Assuming no GPU."
+        fi
+
+        # The command runs through `bash -c`, so extra flags and the prefix are interpreted by the container shell.
+        build_py="python3 tools/ci_build/build.py --build_dir build/$BUILD_CONFIG --config $BUILD_CONFIG"
+        build_py+=" --cmake_generator Ninja --skip_submodule_sync --build_shared_lib --parallel"
+        build_py+=" --use_vcpkg --use_vcpkg_ms_internal_asset_cache"
+        [[ "$enable_onnx_tests" == true ]] && build_py+=" --enable_onnx_tests"
+        for flag in "${ep_flags[@]}"; do build_py+=" $flag"; done
+        [[ -n "$EXTRA_BUILD_FLAGS" ]] && build_py+=" $EXTRA_BUILD_FLAGS"
+        build_py+=" $build_py_arg"
+
+        commands="ccache --version && ccache --max-size=20GiB && ccache --zero-stats"
+        if [[ "$EXTRA_BUILD_FLAGS" == *--build_wheel* || "$EXTRA_BUILD_FLAGS" == *--enable_pybind* ]]; then
+          commands+=" && python3 -m pip install --user -r tools/ci_build/github/linux/python/requirements.txt"
+        fi
+        commands+=" && $build_py && ccache --show-stats"
+
+        if [[ -n "$PYTHON_PATH_PREFIX" ]]; then
+          container_command="set -ex; $PYTHON_PATH_PREFIX && $commands"
+        else
+          container_command="set -ex; $commands"
+        fi
+
+        mkdir -p "$host_cache_dir" || echo "::warning::Could not create $host_cache_dir."
+
+        docker_args=(run --rm)
+        [[ "$gpu_available" == true ]] && docker_args+=(--gpus all)
+        docker_args+=(--volume "$GITHUB_WORKSPACE:/onnxruntime_src")
+        docker_args+=(--volume "$RUNNER_TEMP:/onnxruntime_src/build")
+        docker_args+=(--volume "$host_cache_dir:$container_home/.cache")
+        if [[ "$mode" == test ]]; then
+          [[ "$data_onnx_exists" == true ]] && docker_args+=(--volume /data/onnx:/data/onnx:ro)
+          [[ "$data_models_exists" == true ]] && docker_args+=(--volume /data/models:/data/models:ro)
+          if mkdir -p "$host_onnx_dir"; then
+            docker_args+=(--volume "$host_onnx_dir:$container_home/.onnx")
+          else
+            echo "::warning::Could not create $host_onnx_dir. Skipping mount."
+          fi
+        fi
+        docker_args+=(-w /onnxruntime_src)
+        docker_args+=(-e ALLOW_RELEASED_ONNX_OPSET_ONLY=0)
+        docker_args+=(-e NIGHTLY_BUILD=1)
+        docker_args+=(-e RUNNER_TEMP=/onnxruntime_src/build)
+        docker_args+=(-e "CCACHE_DIR=$container_home/.cache/ccache")
+        docker_args+=("$DOCKER_IMAGE" /bin/bash -c "$container_command")
+
+        echo "Executing: docker ${docker_args[*]}"
+        docker "${docker_args[@]}"
+
+        if [[ "$EXTRA_BUILD_FLAGS" == *--build_wheel* ]]; then
+          wheel_dir="$RUNNER_TEMP/$BUILD_CONFIG/dist"
+          if [[ ! -d "$wheel_dir" ]]; then
+            echo "::warning::Wheel output directory $wheel_dir does not exist."
+          elif compgen -G "$wheel_dir/*.whl" > /dev/null; then
+            echo "Found wheel file(s): $(cd "$wheel_dir" && ls -- *.whl)"
+          else
+            echo "::warning::Wheel directory $wheel_dir exists, but no .whl file was found inside."
+          fi
+        fi
