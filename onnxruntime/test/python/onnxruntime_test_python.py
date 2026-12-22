@@ -3178,8 +3178,9 @@ class TestInferenceSession(unittest.TestCase):
         ort_arena_cfg_kvp = onnxrt.OrtArenaCfg(expected_kvp_allocator)
         verify_allocator(ort_arena_cfg_kvp, expected_kvp_allocator)
 
-        # Verify CUDA mempool arena options via key-value pair initialization
+        # Verify CUDA mempool arena options and 64-bit max_power_of_two_extend_bytes (> INT32_MAX)
         expected_mempool_allocator = {
+            "max_power_of_two_extend_bytes": 1 << 32,
             "use_cuda_mempool": 1,
             "cuda_mempool_release_threshold": 209715200,
             "cuda_mempool_bytes_to_keep_on_shrink": 1048576,
