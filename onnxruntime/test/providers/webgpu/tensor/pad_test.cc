@@ -5,6 +5,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -67,9 +68,17 @@ void RunWebGpuOnlyPadTest(int opset,
                           const std::vector<int64_t>& output_dims,
                           const InlinedVector<T>& output,
                           const std::string& mode = "constant",
-                          const std::vector<int64_t>& axes = {}) {
+                          const std::vector<int64_t>& axes = {},
+                          uint64_t max_storage_buffer_binding_size = 0) {
   SCOPED_TRACE(MakeString("opset: ", opset, ", mode: ", mode));
-  auto provider = DefaultWebGpuExecutionProvider();
+  std::unique_ptr<IExecutionProvider> provider;
+  if (max_storage_buffer_binding_size == 0) {
+    provider = DefaultWebGpuExecutionProvider();
+  } else {
+    WebGpuExecutionProviderTestOptions test_options{};
+    test_options.max_storage_buffer_binding_size = max_storage_buffer_binding_size;
+    provider = WebGpuExecutionProviderWithTestOptions(test_options);
+  }
   if (provider == nullptr) {
     GTEST_SKIP() << "WebGPU EP is not available";
   }
@@ -95,6 +104,53 @@ void RunWebGpuOnlyPadTest(int opset,
   test.Config(so)
       .ConfigEp(std::move(provider))
       .RunWithConfig();
+}
+
+// Pads a {rows, cols} tensor with a constant on a WebGPU EP whose maxStorageBufferBindingSize is
+// 1 KiB. With the shapes below, the input is bound as 3 buffer segments and the output as 4, and
+// both are accessed through the generated segment accessors.
+template <typename T>
+void RunSegmentedPadTest(int64_t rows, int64_t cols, const std::vector<int64_t>& pads, T value) {
+  InlinedVector<T> input(static_cast<size_t>(rows * cols));
+  for (size_t i = 0; i < input.size(); ++i) {
+    if constexpr (std::is_same_v<T, bool>) {
+      input[i] = i % 3 == 0;
+    } else {
+      input[i] = static_cast<T>(static_cast<uint8_t>(i * 7));
+    }
+  }
+  const int64_t out_rows = rows + pads[0] + pads[2];
+  const int64_t out_cols = cols + pads[1] + pads[3];
+  InlinedVector<T> output;
+  for (int64_t r = 0; r < out_rows; ++r) {
+    for (int64_t c = 0; c < out_cols; ++c) {
+      const int64_t in_r = r - pads[0];
+      const int64_t in_c = c - pads[1];
+      const bool inside = in_r >= 0 && in_r < rows && in_c >= 0 && in_c < cols;
+      output.push_back(inside ? input[static_cast<size_t>(in_r * cols + in_c)] : value);
+    }
+  }
+  RunWebGpuOnlyPadTest<T>(21, {rows, cols}, input, pads, value, {out_rows, out_cols}, output, "constant", {},
+                          /*max_storage_buffer_binding_size=*/1024);
+}
+
+template <typename T>
+void RunSegmentedPadTests(T value) {
+  {
+    SCOPED_TRACE("per-element path");
+    // Innermost pads of 1 and 2 are not multiples of 4.
+    RunSegmentedPadTest<T>(30, 101, {1, 1, 1, 2}, value);
+  }
+  {
+    SCOPED_TRACE("whole-word path");
+    // An innermost axis of 100 with pads of 4 and 0.
+    RunSegmentedPadTest<T>(30, 100, {1, 4, 1, 0}, value);
+  }
+  {
+    SCOPED_TRACE("zero-sized input dimension");
+    // Only the output is bound, and every element takes the constant value.
+    RunSegmentedPadTest<T>(0, 100, {32, 4, 0, 0}, value);
+  }
 }
 
 }  // namespace
@@ -380,6 +436,18 @@ TEST(PadOpTest, Pad_Edge_WordAligned_Bool_WebGpu) {
                               true, true, false, true,
                               true, true, false, true},
                              "edge");
+}
+
+TEST(PadOpTest, Pad_Constant_SegmentedBuffers_Uint8_WebGpu) {
+  RunSegmentedPadTests<uint8_t>(uint8_t{200});
+}
+
+TEST(PadOpTest, Pad_Constant_SegmentedBuffers_Int8_WebGpu) {
+  RunSegmentedPadTests<int8_t>(int8_t{-3});
+}
+
+TEST(PadOpTest, Pad_Constant_SegmentedBuffers_Bool_WebGpu) {
+  RunSegmentedPadTests<bool>(true);
 }
 #endif
 
