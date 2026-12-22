@@ -919,12 +919,13 @@ TEST_F(OpaqueReuseTest, GraphInputOutputAliasRejectsSoleImplicitCapture) {
   output.mutable_type()->CopyFrom(*DataTypeImpl::GetType<TestPrng>()->GetTypeProto());
   capture.AddAttribute("body", body);
 
-  auto session = Initialize({"s1"});
+  const std::vector<std::string> outputs{"s1"};
+  auto session = Initialize(outputs);
   OrtValue state = PrngValue(42);
   const NameMLValMap feeds{{"s0", state}};
   std::vector<OrtValue> fetches{state};
 
-  const auto status = session->Run(RunOptions{}, feeds, {"s1"}, &fetches);
+  const auto status = session->Run(RunOptions{}, feeds, outputs, &fetches);
 
   EXPECT_EQ(status.Code(), common::INVALID_ARGUMENT);
   EXPECT_THAT(status.ErrorMessage(), testing::HasSubstr("is an implicit input"));
