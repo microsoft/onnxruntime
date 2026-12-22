@@ -33,15 +33,11 @@ Status FusedQKRotaryEmbeddingProgram::GenerateShaderCode(ShaderHelper& shader) c
   const auto& sin_cache = shader.AddInput("sin_cache", ShaderUsage::UseUniform);
 
   // Optional per-head RMS norm weights (1D tensors of length head_size). When present,
-  // a fused per-head normalization is applied to Q/K before the rotary rotation:
+  // one workgroup per head reduces the per-head sum of squares in shared memory and
+  // applies RMS normalization ahead of the rotary rotation:
   //     x_norm[c] = x[c] * inverseSqrt(mean(x[..]^2) + epsilon) * weight[c]
-  // Decode-only fast path: each thread re-reads its own head's head_size channels to
-  // compute the sum-of-squares (no reductions, no shared memory). The redundant L1
-  // traffic is sub-microsecond on Qwen3-1.7B decode geometry.
-  if (has_qk_norm_) {
-    shader.AddInput("q_norm_weight", ShaderUsage::UseUniform);
-    shader.AddInput("k_norm_weight", ShaderUsage::UseUniform);
-  }
+  const ShaderVariableHelper* q_norm_weight = has_qk_norm_ ? &shader.AddInput("q_norm_weight", ShaderUsage::None) : nullptr;
+  const ShaderVariableHelper* k_norm_weight = has_qk_norm_ ? &shader.AddInput("k_norm_weight", ShaderUsage::None) : nullptr;
 
   // Outputs
   const auto& q_output = shader.AddOutput("q_output", ShaderUsage::UseUniform);
@@ -49,67 +45,112 @@ Status FusedQKRotaryEmbeddingProgram::GenerateShaderCode(ShaderHelper& shader) c
 
   const auto interleaved_str = interleaved_ ? "true" : "false";
 
+  if (has_qk_norm_) {
+    const uint32_t wg_size = WorkgroupSizeX();
+    ORT_RETURN_IF_NOT(wg_size > 0 && (wg_size & (wg_size - 1)) == 0,
+                      "FusedQKRotaryEmbedding with QK norm requires a power-of-two workgroup size.");
+    shader.AdditionalImplementation()
+        << "var<workgroup> q_sumsq_shared: array<f32, workgroup_size_x>;\n"
+        << "var<workgroup> k_sumsq_shared: array<f32, workgroup_size_x>;\n";
+    auto& body = shader.MainFunctionBody();
+    body
+        << "  let num_q_heads = uniforms.q_global_shape[2];\n"
+        << "  let num_k_heads = uniforms.k_global_shape[2];\n"
+        << "  let seq_len = uniforms.q_global_shape[1];\n"
+        << "  let total_heads = uniforms.q_global_shape[0] * seq_len * num_q_heads;\n"
+        << "  if (workgroup_idx >= total_heads) { return; }\n"
+        << "  let head_idx = workgroup_idx % num_q_heads;\n"
+        << "  let bs_idx = workgroup_idx / num_q_heads;\n"
+        << "  let sequence_idx = bs_idx % seq_len;\n"
+        << "  let batch_idx = bs_idx / seq_len;\n"
+        << "  let needs_k = head_idx < num_k_heads;\n"
+        << "  let q_head_base = batch_idx * uniforms.q_input_output_stride[0]\n"
+        << "                  + sequence_idx * uniforms.q_input_output_stride[1]\n"
+        << "                  + head_idx * uniforms.q_input_output_stride[2];\n"
+        << "  let k_head_base = batch_idx * uniforms.k_input_output_stride[0]\n"
+        << "                  + sequence_idx * uniforms.k_input_output_stride[1]\n"
+        << "                  + head_idx * uniforms.k_input_output_stride[2];\n"
+        << "  var q_part: f32 = 0.0;\n"
+        << "  var k_part: f32 = 0.0;\n"
+        << "  for (var c = local_idx; c < uniforms.head_size; c += workgroup_size_x) {\n"
+        << "    let qv = f32(" << q_input.GetByOffset("q_head_base + c") << ");\n"
+        << "    q_part += qv * qv;\n"
+        << "    if (needs_k) {\n"
+        << "      let kv = f32(" << k_input.GetByOffset("k_head_base + c") << ");\n"
+        << "      k_part += kv * kv;\n"
+        << "    }\n"
+        << "  }\n"
+        << "  q_sumsq_shared[local_idx] = q_part;\n"
+        << "  k_sumsq_shared[local_idx] = k_part;\n"
+        << "  workgroupBarrier();\n"
+        << "  for (var stride = workgroup_size_x >> 1u; stride > 0u; stride >>= 1u) {\n"
+        << "    if (local_idx < stride) {\n"
+        << "      q_sumsq_shared[local_idx] += q_sumsq_shared[local_idx + stride];\n"
+        << "      k_sumsq_shared[local_idx] += k_sumsq_shared[local_idx + stride];\n"
+        << "    }\n"
+        << "    workgroupBarrier();\n"
+        << "  }\n"
+        << "  let q_inv_rms = q_input_element_t(inverseSqrt(q_sumsq_shared[0] / f32(uniforms.head_size) + uniforms.q_norm_epsilon));\n"
+        << "  let k_inv_rms = k_input_element_t(inverseSqrt(k_sumsq_shared[0] / f32(uniforms.head_size) + uniforms.k_norm_epsilon));\n"
+        << "  let half_rotary_dim = uniforms.cos_cache_shape[1];\n"
+        << "  let work_per_head = uniforms.q_global_shape[3];\n"
+        << "  let seqlen_i = " << seqlens.GetByOffset("batch_idx") << ";\n"
+        << "  let total_seqlen = u32(seqlen_i) + 1u;\n"
+        << "  let past_seqlen = select(total_seqlen - seq_len, 0u, total_seqlen <= seq_len);\n"
+        << "  let position_id = past_seqlen + sequence_idx;\n"
+        << "  let max_position = uniforms.cos_cache_shape[0];\n"
+        << "  for (var w = local_idx; w < work_per_head; w += workgroup_size_x) {\n"
+        << "    if (w < half_rotary_dim) {\n"
+        << "      let c_i = " << (interleaved_ ? "(2u * w)" : "w") << ";\n"
+        << "      let c_j = " << (interleaved_ ? "(2u * w + 1u)" : "(w + half_rotary_dim)") << ";\n"
+        << "      let qi = q_head_base + c_i;\n"
+        << "      let qj = q_head_base + c_j;\n"
+        << "      let q_at_qi = " << q_input.GetByOffset("qi") << " * q_inv_rms * " << q_norm_weight->GetByOffset("c_i") << ";\n"
+        << "      let q_at_qj = " << q_input.GetByOffset("qj") << " * q_inv_rms * " << q_norm_weight->GetByOffset("c_j") << ";\n"
+        << "      if (position_id >= max_position) {\n"
+        << "        " << q_output.SetByOffset("qi", "q_at_qi") << "\n"
+        << "        " << q_output.SetByOffset("qj", "q_at_qj") << "\n"
+        << "        if (needs_k) {\n"
+        << "          let ki = k_head_base + c_i;\n"
+        << "          let kj = k_head_base + c_j;\n"
+        << "          let k_at_ki = " << k_input.GetByOffset("ki") << " * k_inv_rms * " << k_norm_weight->GetByOffset("c_i") << ";\n"
+        << "          let k_at_kj = " << k_input.GetByOffset("kj") << " * k_inv_rms * " << k_norm_weight->GetByOffset("c_j") << ";\n"
+        << "          " << k_output.SetByOffset("ki", "k_at_ki") << "\n"
+        << "          " << k_output.SetByOffset("kj", "k_at_kj") << "\n"
+        << "        }\n"
+        << "      } else {\n"
+        << "        let cos_v = " << cos_cache.GetByIndices("vec2<u32>(position_id, w)") << ";\n"
+        << "        let sin_v = " << sin_cache.GetByIndices("vec2<u32>(position_id, w)") << ";\n"
+        << "        " << q_output.SetByOffset("qi", "q_at_qi * cos_v - q_at_qj * sin_v") << "\n"
+        << "        " << q_output.SetByOffset("qj", "q_at_qi * sin_v + q_at_qj * cos_v") << "\n"
+        << "        if (needs_k) {\n"
+        << "          let ki = k_head_base + c_i;\n"
+        << "          let kj = k_head_base + c_j;\n"
+        << "          let k_at_ki = " << k_input.GetByOffset("ki") << " * k_inv_rms * " << k_norm_weight->GetByOffset("c_i") << ";\n"
+        << "          let k_at_kj = " << k_input.GetByOffset("kj") << " * k_inv_rms * " << k_norm_weight->GetByOffset("c_j") << ";\n"
+        << "          " << k_output.SetByOffset("ki", "k_at_ki * cos_v - k_at_kj * sin_v") << "\n"
+        << "          " << k_output.SetByOffset("kj", "k_at_ki * sin_v + k_at_kj * cos_v") << "\n"
+        << "        }\n"
+        << "      }\n"
+        << "    } else {\n"
+        << "      let c_k = w + half_rotary_dim;\n"
+        << "      let qk = q_head_base + c_k;\n"
+        << "      " << q_output.SetByOffset("qk", q_input.GetByOffset("qk") + " * q_inv_rms * " + q_norm_weight->GetByOffset("c_k")) << "\n"
+        << "      if (needs_k) {\n"
+        << "        let kk = k_head_base + c_k;\n"
+        << "        " << k_output.SetByOffset("kk", k_input.GetByOffset("kk") + " * k_inv_rms * " + k_norm_weight->GetByOffset("c_k")) << "\n"
+        << "      }\n"
+        << "    }\n"
+        << "  }\n";
+    return Status::OK();
+  }
+
   auto& body = shader.MainFunctionBody();
   body
       << "  if (global_idx >= uniforms.q_domain_size) { return; }\n"
       << "  let half_rotary_dim = uniforms.cos_cache_shape[1];\n"
       << "  let bsnh = global_idx / uniforms.q_global_stride % uniforms.q_global_shape;\n"
-      << "  let needs_k = bsnh[2] < uniforms.k_global_shape[2];\n";
-
-  // Per-head RMS computation (Approach A, no reductions). For non-interleaved layouts the
-  // bsnh[3] coordinate is the lower channel of a rotary pair, so the head base offset is
-  // dot(bsnh, stride) - bsnh[3] (i.e. drop the channel contribution). q_input_output_stride[3]
-  // is always 1 (channel stride), so subtracting bsnh[3] gives the head's channel-0 offset
-  // for both interleaved and non-interleaved layouts in the rotated branch. In the
-  // passthrough else-branch we recompute from bsnh[0..2] explicitly.
-  if (has_qk_norm_) {
-    body
-        << "  let q_head_base = bsnh[0] * uniforms.q_input_output_stride[0]\n"
-        << "                  + bsnh[1] * uniforms.q_input_output_stride[1]\n"
-        << "                  + bsnh[2] * uniforms.q_input_output_stride[2];\n"
-        << "  var q_sumsq: f32 = 0.0;\n"
-        << "  for (var c: u32 = 0u; c < uniforms.head_size; c = c + 1u) {\n"
-        << "    let q_v = f32(" << q_input.GetByOffset("q_head_base + c") << ");\n"
-        << "    q_sumsq = q_sumsq + q_v * q_v;\n"
-        << "  }\n"
-        << "  let q_inv_rms = q_input_element_t(inverseSqrt(q_sumsq / f32(uniforms.head_size) + uniforms.q_norm_epsilon));\n"
-        << "  let k_head_base = bsnh[0] * uniforms.k_input_output_stride[0]\n"
-        << "                  + bsnh[1] * uniforms.k_input_output_stride[1]\n"
-        << "                  + bsnh[2] * uniforms.k_input_output_stride[2];\n"
-        << "  var k_inv_rms = k_input_element_t(0);\n"
-        << "  if (needs_k) {\n"
-        << "    var k_sumsq: f32 = 0.0;\n"
-        << "    for (var c: u32 = 0u; c < uniforms.head_size; c = c + 1u) {\n"
-        << "      let k_v = f32(" << k_input.GetByOffset("k_head_base + c") << ");\n"
-        << "      k_sumsq = k_sumsq + k_v * k_v;\n"
-        << "    }\n"
-        << "    k_inv_rms = k_input_element_t(inverseSqrt(k_sumsq / f32(uniforms.head_size) + uniforms.k_norm_epsilon));\n"
-        << "  }\n";
-  }
-
-  // Helpers that load Q/K and (when has_qk_norm_) apply the fused per-channel norm scale.
-  // The channel index expressions match the qi/qj/ki/kj/qk/kk computations used below.
-  auto load_q = [&](const std::string& off, const std::string& chan) {
-    if (!has_qk_norm_) {
-      return q_input.GetByOffset(off);
-    }
-    return std::string("(") + q_input.GetByOffset(off) + " * q_inv_rms * q_norm_weight[" + chan + "])";
-  };
-  auto load_k = [&](const std::string& off, const std::string& chan) {
-    if (!has_qk_norm_) {
-      return k_input.GetByOffset(off);
-    }
-    return std::string("(") + k_input.GetByOffset(off) + " * k_inv_rms * k_norm_weight[" + chan + "])";
-  };
-
-  // Channel index expressions for the rotated branch. For interleaved layout the pair is
-  // (2*bsnh[3], 2*bsnh[3]+1); otherwise it is (bsnh[3], bsnh[3]+half_rotary_dim).
-  const std::string c_i = interleaved_ ? "(2u * bsnh[3])" : "bsnh[3]";
-  const std::string c_j = interleaved_ ? "(2u * bsnh[3] + 1u)" : "(bsnh[3] + half_rotary_dim)";
-  // Channel index for the passthrough else-branch (only fires when head_size > 2 * half_rotary_dim).
-  const std::string c_k = "(bsnh[3] + half_rotary_dim)";
-
-  body
+      << "  let needs_k = bsnh[2] < uniforms.k_global_shape[2];\n"
       << "  if (bsnh[3] < half_rotary_dim) {\n"
       << "    let batch_idx = bsnh[0];\n"
       << "    let sequence_idx = bsnh[1];\n"
@@ -121,19 +162,19 @@ Status FusedQKRotaryEmbeddingProgram::GenerateShaderCode(ShaderHelper& shader) c
       << "    let position_id = past_seqlen + sequence_idx;\n"
       << "    let qi = dot(bsnh, uniforms.q_input_output_stride) + select(0u, bsnh[3], " << interleaved_str << ");\n"
       << "    let qj = qi + select(half_rotary_dim, 1u, " << interleaved_str << ");\n"
-      << "    let q_at_qi = " << load_q("qi", c_i) << ";\n"
-      << "    let q_at_qj = " << load_q("qj", c_j) << ";\n"
+      << "    let q_at_qi = " << q_input.GetByOffset("qi") << ";\n"
+      << "    let q_at_qj = " << q_input.GetByOffset("qj") << ";\n"
       << "    let max_position = uniforms.cos_cache_shape[0];\n"
       << "    if (position_id >= max_position) {\n"
       // Bounds check: position_id must be within cos/sin cache range.
-      // On OOB, pass through input (norm-applied if has_qk_norm_) unchanged.
+      // On OOB, pass through input unchanged.
       << "      " << q_output.SetByOffset("qi", "q_at_qi") << "\n"
       << "      " << q_output.SetByOffset("qj", "q_at_qj") << "\n"
       << "      if (needs_k) {\n"
       << "        let ki = dot(bsnh, uniforms.k_input_output_stride) + select(0u, bsnh[3], " << interleaved_str << ");\n"
       << "        let kj = ki + select(half_rotary_dim, 1u, " << interleaved_str << ");\n"
-      << "        let k_at_ki = " << load_k("ki", c_i) << ";\n"
-      << "        let k_at_kj = " << load_k("kj", c_j) << ";\n"
+      << "        let k_at_ki = " << k_input.GetByOffset("ki") << ";\n"
+      << "        let k_at_kj = " << k_input.GetByOffset("kj") << ";\n"
       << "        " << k_output.SetByOffset("ki", "k_at_ki") << "\n"
       << "        " << k_output.SetByOffset("kj", "k_at_kj") << "\n"
       << "      }\n"
@@ -147,8 +188,8 @@ Status FusedQKRotaryEmbeddingProgram::GenerateShaderCode(ShaderHelper& shader) c
       << "      if (needs_k) {\n"
       << "        let ki = dot(bsnh, uniforms.k_input_output_stride) + select(0u, bsnh[3], " << interleaved_str << ");\n"
       << "        let kj = ki + select(half_rotary_dim, 1u, " << interleaved_str << ");\n"
-      << "        let k_at_ki = " << load_k("ki", c_i) << ";\n"
-      << "        let k_at_kj = " << load_k("kj", c_j) << ";\n"
+      << "        let k_at_ki = " << k_input.GetByOffset("ki") << ";\n"
+      << "        let k_at_kj = " << k_input.GetByOffset("kj") << ";\n"
       << "        let k_re = k_at_ki * cos_v - k_at_kj * sin_v;\n"
       << "        " << k_output.SetByOffset("ki", "k_re") << "\n"
       << "        let k_im = k_at_ki * sin_v + k_at_kj * cos_v;\n"
@@ -157,11 +198,11 @@ Status FusedQKRotaryEmbeddingProgram::GenerateShaderCode(ShaderHelper& shader) c
       << "    }\n"
       << "  } else {\n"
       << "    let qk = dot(bsnh, uniforms.q_input_output_stride) + half_rotary_dim;\n"
-      << "    let q_at_qk = " << load_q("qk", c_k) << ";\n"
+      << "    let q_at_qk = " << q_input.GetByOffset("qk") << ";\n"
       << "    " << q_output.SetByOffset("qk", "q_at_qk") << "\n"
       << "    if (needs_k) {\n"
       << "      let kk = dot(bsnh, uniforms.k_input_output_stride) + half_rotary_dim;\n"
-      << "      let k_at_kk = " << load_k("kk", c_k) << ";\n"
+      << "      let k_at_kk = " << k_input.GetByOffset("kk") << ";\n"
       << "      " << k_output.SetByOffset("kk", "k_at_kk") << "\n"
       << "    }\n"
       << "  }\n";

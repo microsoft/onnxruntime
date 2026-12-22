@@ -12,6 +12,7 @@
 #include "contrib_ops/webgpu/bert/kv_cache_quantization.h"
 
 #include "core/common/narrow.h"
+#include "core/common/safeint.h"
 #include "core/providers/webgpu/nn/layer_norm.h"
 #include "core/providers/webgpu/webgpu_supported_types.h"
 #include "core/providers/webgpu/shader_helper.h"
@@ -190,6 +191,12 @@ Status RunFusedQKRotaryEmbedding(onnxruntime::webgpu::ComputeContext& context,
   const auto k_input_dep = has_qk_norm
                                ? ProgramTensorMetadataDependency::TypeAndRank
                                : ProgramTensorMetadataDependency::Rank;
+  const uint32_t dispatch_groups =
+      has_qk_norm
+          ? static_cast<uint32_t>(SafeInt<uint32_t>(params.batch_size_) *
+                                  SafeInt<uint32_t>(params.sequence_length_) *
+                                  SafeInt<uint32_t>(hidden_size_q / head_size))
+          : static_cast<uint32_t>((q_domain_size + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE);
   program
       .CacheHint(params.rotary_interleaved_, has_qk_norm)
       .AddInputs({
@@ -203,7 +210,8 @@ Status RunFusedQKRotaryEmbedding(onnxruntime::webgpu::ComputeContext& context,
           {query_out, ProgramTensorMetadataDependency::None},
           {key_out, ProgramTensorMetadataDependency::None},
       })
-      .SetDispatchGroupSize((q_domain_size + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE)
+      .SetWorkgroupSize(WORKGROUP_SIZE)
+      .SetDispatchGroupSize(dispatch_groups)
       .AddUniformVariables({
           {params.scale_},
           {gsl::make_span(q_global_dims)},
