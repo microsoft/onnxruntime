@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -35,11 +36,25 @@ constexpr uint32_t kSubgroupMatrixSubgroupSize = 32;
 constexpr uint32_t kMaxSgMatCountM = 8;
 constexpr uint32_t kMaxSgMatCountN = 4;
 
-// Device's config for the fixed 8x16x16 F16 config this kernel implements, or
-// nullopt if unsupported. Single source of truth for eligibility: both
-// CanApplySubgroupMatrixConv and CreateSubgroupMatrixConvImpl call this.
-std::optional<SubgroupMatrixConfig> GetSupportedConfig(const ComputeContextBase& context) {
+// Device config for one of the F16 subgroup-matrix shapes this kernel implements,
+// or nullopt if unsupported. Single source of truth for eligibility.
+std::optional<SubgroupMatrixConfig> SelectSubgroupMatrixConvConfig(
+    const SubgroupMatrixConvCapabilities& capabilities) {
+  if (!capabilities.has_subgroup_matrix_feature) {
+    return std::nullopt;
+  }
   constexpr auto kF16 = wgpu::SubgroupMatrixComponentType::F16;
+  const auto config = detail::SelectSubgroupMatrixConfigFromAdapterConfigs(
+      capabilities.configs, capabilities.subgroup_min_size, capabilities.subgroup_max_size,
+      capabilities.has_subgroup_size_control,
+      {{kF16, kF16, 8, 16, 16, 32, false}, {kF16, kF16, 16, 16, 16, 32, false}});
+  if (!config || !(config->Is(8, 16, 16) || config->Is(16, 16, 16))) {
+    return std::nullopt;
+  }
+  return config;
+}
+
+std::optional<SubgroupMatrixConfig> GetSupportedConfig(const ComputeContextBase& context) {
   const auto& adapter_info = context.AdapterInfo();
   const auto& adapter_configs = context.SubgroupMatrixConfigs();
   const SubgroupMatrixConvCapabilities capabilities{
@@ -50,13 +65,7 @@ std::optional<SubgroupMatrixConfig> GetSupportedConfig(const ComputeContextBase&
       context.HasFeature(wgpu::FeatureName::SubgroupSizeControl),
       {adapter_configs.configs, adapter_configs.configCount},
   };
-  if (!HasSubgroupMatrixConvSupport(capabilities)) {
-    return std::nullopt;
-  }
-  return detail::SelectSubgroupMatrixConfigFromAdapterConfigs(
-      capabilities.configs, capabilities.subgroup_min_size, capabilities.subgroup_max_size,
-      capabilities.has_subgroup_size_control,
-      {{kF16, kF16, 8, 16, 16, 32, false}, {kF16, kF16, 16, 16, 16, 32, false}});
+  return SelectSubgroupMatrixConvConfig(capabilities);
 }
 
 // Generic direct-mode tiling for vendors without a tuned policy (Intel keeps its
@@ -137,8 +146,8 @@ Status GenerateShaderCodeSubgroupMatrix(ShaderHelper& shader, const ShaderVariab
 }
 
 // Computes a channels-last 2D convolution as an implicit GEMM via
-// subgroupMatrixMultiplyAccumulate (only 8x16x16 implemented so far). Runs its own
-// Conv shape inference, since Compute runs before auto_pad/output are resolved.
+// subgroupMatrixMultiplyAccumulate (8x16x16 and 16x16x16). Runs its own Conv shape
+// inference, since Compute runs before auto_pad/output are resolved.
 template <bool is_channels_last, bool is_fused>
 class SubgroupMatrixConvImpl final : public Conv<is_channels_last, is_fused>::ConvOptImpl {
   using ConvT = Conv<is_channels_last, is_fused>;
@@ -262,6 +271,9 @@ class SubgroupMatrixConvImpl final : public Conv<is_channels_last, is_fused>::Co
     const uint32_t hwio_n_align = config_.Is(16, 16, 16) ? 8u : 2u;
     const bool needs_padded_b = kernel_layout == KernelLayout::HWIO && N % hwio_n_align != 0;
     if (needs_padded_b && !parent.IsWeightConstant()) {
+      return Status::OK();
+    }
+    if (needs_padded_b && N > std::numeric_limits<uint32_t>::max() - hwio_n_align) {
       return Status::OK();
     }
     const uint32_t n_b = needs_padded_b ? ((N / hwio_n_align) + 1) * hwio_n_align : N;
@@ -463,19 +475,8 @@ Status SubgroupMatrixConvProgram::GenerateShaderCode(ShaderHelper& shader) const
 }
 
 bool HasSubgroupMatrixConvSupport(const SubgroupMatrixConvCapabilities& capabilities) {
-  constexpr auto kF16 = wgpu::SubgroupMatrixComponentType::F16;
-  if (!capabilities.has_subgroup_matrix_feature) {
-    return false;
-  }
-  // SelectSubgroupMatrixConfigFromAdapterConfigs checks IsSubgroupSizeSupported:
-  // fixed-size adapters need no subgroup-size control, while adapters exposing a
-  // range must support selecting the kernel's hard-coded 32-lane subgroup size.
-  const std::optional<SubgroupMatrixConfig> config =
-      detail::SelectSubgroupMatrixConfigFromAdapterConfigs(
-          capabilities.configs, capabilities.subgroup_min_size, capabilities.subgroup_max_size,
-          capabilities.has_subgroup_size_control,
-          {{kF16, kF16, 8, 16, 16, 32, false}, {kF16, kF16, 16, 16, 16, 32, false}});
-  if (!config || !(config->Is(8, 16, 16) || config->Is(16, 16, 16))) {
+  const auto config = SelectSubgroupMatrixConvConfig(capabilities);
+  if (!config) {
     return false;
   }
   LOGS_DEFAULT(VERBOSE) << "SubgroupMatrixConv eligible: vendor=\"" << capabilities.vendor
@@ -498,7 +499,7 @@ bool SelectGenericSubgroupMatrixConvTiling(const wgpu::Limits& limits,
     tile_n /= 2;
   }
   const uint32_t tile_m = config.M;
-  constexpr uint32_t kAScratchCols = 16;
+  const uint32_t kAScratchCols = kK;
   constexpr uint64_t kMaxScratchElems = 16384;
   const uint64_t scratch_budget_elems =
       std::min<uint64_t>(limits.maxComputeWorkgroupStorageSize / sizeof(MLFloat16), kMaxScratchElems);
@@ -604,13 +605,21 @@ std::unique_ptr<typename Conv<is_channels_last, is_fused>::ConvOptImpl> CreateSu
     if (!config) {
       return nullptr;
     }
-    SubgroupMatrixTilingSelector tiling_selector = intel::CreateSubgroupMatrixConvTilingSelector(context);
+    SubgroupMatrixTilingSelector tiling_selector;
+    if (config->Is(8, 16, 16)) {
+      tiling_selector = intel::CreateSubgroupMatrixConvTilingSelector(context);
+    }
     if (!tiling_selector) {
-      // No tuned Intel policy (non-Intel vendor): capability-gated generic heuristic.
+      // No tuned Intel policy (non-Intel vendor or future non-8x16x16 Intel config):
+      // capability-gated generic heuristic.
       tiling_selector = MakeGenericSubgroupMatrixConvTilingSelector(*config);
     }
+    SubgroupMatrixTilingSelector staged_tiling_selector;
+    if (config->Is(8, 16, 16)) {
+      staged_tiling_selector = intel::CreateSubgroupMatrixConvStagedTilingSelector(context);
+    }
     return std::make_unique<SubgroupMatrixConvImpl<is_channels_last, is_fused>>(
-        parent, *config, std::move(tiling_selector), intel::CreateSubgroupMatrixConvStagedTilingSelector(context));
+        parent, *config, std::move(tiling_selector), std::move(staged_tiling_selector));
   }
 }
 

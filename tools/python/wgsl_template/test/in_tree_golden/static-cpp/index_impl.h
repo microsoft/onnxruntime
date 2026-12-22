@@ -42,7 +42,7 @@ std::string_view pass_as_string(std::string_view sv) {
 #include "wgsl_template_gen/generated/nn/conv_transpose3d.h"  // 8ab52826e925c6d6787cd1af22958eaa9137ae26b7b7e7ad5de3f8d6fe49d357
 #include "wgsl_template_gen/generated/nn/im2col_matmul.h"  // 9d7b7adcbe0d1ee92938919e8e7b0487d14ab442ed25e372ea10f14669eba418
 #include "wgsl_template_gen/generated/nn/layer_norm.h"  // e205e146232f29a282dc8696f4749317b65c0cc03f2235292210d6dc12dba392
-#include "wgsl_template_gen/generated/nn/subgroup_matrix_conv_8x16x16.h"  // a9e36369cfcdd3476d5069323865305c2c75182136fe04d0be9226a33d246c1f
+#include "wgsl_template_gen/generated/nn/subgroup_matrix_conv_8x16x16.h"  // d859e58915e2c1dad8023d723bbaa60debbe04aed8b105ca0525967c288ff3fe
 #include "wgsl_template_gen/generated/nn/subgroup_matrix_conv_staged_8x16x16.h"  // 6bd840fefa6f82041ad62f7a0e3d529a2c0dc4f6331360cfbf4362c11b831fe5
 #include "wgsl_template_gen/generated/tensor/oihw_to_ohwi.h"  // 1093540c93ff13fbc3c892b043f975fa539385fc0df0b174231ba5a788d796a4
 #include "wgsl_template_gen/generated/tensor/pad.h"  // 7c7b46a296661432816c8a194c5e8d037c1dc317fd28183c1db3f9e8638b6fea

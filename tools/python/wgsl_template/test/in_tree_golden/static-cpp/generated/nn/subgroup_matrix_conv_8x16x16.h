@@ -25,9 +25,9 @@ Status ApplyTemplate<"nn/subgroup_matrix_conv_8x16x16.wgsl.template">(ShaderHelp
 //   1 | // Copyright (c) Microsoft Corporation. All rights reserved.
 //   2 | // Licensed under the MIT License.
 //   3 |
-//   4 | // Subgroup-matrix Conv kernel (F16), 8x16x16 shape: channels-last 2D convolution
-//   5 | // as an implicit GEMM Y[MxN] = A[MxK] @ B[KxN] (+ optional bias), A the im2col of
-//   6 | // the input (never materialized in global memory).
+//   4 | // Subgroup-matrix Conv kernel (F16), 8x16x16 and 16x16x16 shapes: channels-last 2D
+//   5 | // convolution as an implicit GEMM Y[MxN] = A[MxK] @ B[KxN] (+ optional bias), A the
+//   6 | // im2col of the input (never materialized in global memory).
 //   7 | //   M = out_h * out_w, K = kernel_h * kernel_w * Cin, N = Cout
 //   8 | //
 //   9 | // A: gathered per K-block into a_scratch (im2col rows are scattered, but
