@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 #include "gtest/gtest.h"
+#include "core/framework/int4.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
 #include "test/providers/provider_test_utils.h"
 #include "test/util/include/default_providers.h"
@@ -28,11 +29,12 @@ TEST(Identity, StringType) {
 #if defined(USE_WEBGPU)
 // Runs Identity on a WebGPU-only session with CPU-EP fallback disabled. ORT implicitly adds a CPU
 // EP for fallback, so without this the node would silently run on CPU (and the test would still
-// pass) if the WebGPU kernel did not support the type. Opsets 13 and 14+ cover both type
-// constraint names ("T" and "V").
+// pass) if the WebGPU kernel did not support the type. The default opsets cover both type
+// constraint names ("T" for 13 and "V" for 14+).
 template <typename T>
-static void RunWebGpuOnlyIdentityTest(const std::vector<int64_t>& dims, const std::vector<T>& data) {
-  for (int opset : {13, 21, 25}) {
+static void RunWebGpuOnlyIdentityTest(const std::vector<int64_t>& dims, std::initializer_list<T> data,
+                                      std::initializer_list<int> opsets = {13, 21, 25}) {
+  for (int opset : opsets) {
     SCOPED_TRACE(MakeString("opset: ", opset));
     auto provider = DefaultWebGpuExecutionProvider();
     if (provider == nullptr) {
@@ -68,6 +70,20 @@ TEST(Identity, Uint8Scalar_WebGpu) {
 
 TEST(Identity, Int8Scalar_WebGpu) {
   RunWebGpuOnlyIdentityTest<int8_t>({}, {-100});
+}
+
+TEST(Identity, BoolType_WebGpu) {
+  RunWebGpuOnlyIdentityTest<bool>({2, 3}, {true, false, true, true, false, false});
+}
+
+// The schema allows int4/uint4 from opset 21. Two elements are packed per byte, so 5 elements take
+// 3 bytes and leave the high nibble of the last byte unused.
+TEST(Identity, Int4Type_WebGpu) {
+  RunWebGpuOnlyIdentityTest<Int4x2>({5}, {Int4x2(-8, -1), Int4x2(0, 1), Int4x2(7, 0)}, {21, 25});
+}
+
+TEST(Identity, UInt4Type_WebGpu) {
+  RunWebGpuOnlyIdentityTest<UInt4x2>({2, 3}, {UInt4x2(0, 1), UInt4x2(8, 14), UInt4x2(15, 7)}, {21, 25});
 }
 #endif  // defined(USE_WEBGPU)
 
