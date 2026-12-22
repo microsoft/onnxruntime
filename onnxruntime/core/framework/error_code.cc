@@ -68,6 +68,10 @@ _Check_return_ _Ret_notnull_ OrtStatus* ORT_API_CALL OrtApis::CreateStatus(OrtEr
 
 namespace onnxruntime {
 
+OrtStatus* CreateOrtStatus(OrtErrorCode code, const char* message) noexcept {
+  return OrtApis::CreateStatus(code, message);
+}
+
 OrtStatus* CreateUnknownExceptionStatus(const char* function_name) noexcept {
   // The last-resort handler must not allocate a diagnostic string before allocating the status.
   char message[256];

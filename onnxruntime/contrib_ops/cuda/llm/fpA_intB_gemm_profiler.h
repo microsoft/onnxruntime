@@ -52,6 +52,7 @@ constexpr int32_t INT2_BITS = 2;
 // Comma-separated list of M buckets to profile for MatMulNBits/fpA_intB. Overrides the default
 // reduced bucket set. Example: ORT_FPA_INTB_PROFILE_M="1,8,64,512".
 constexpr const char* kEnvProfileM = "ORT_FPA_INTB_PROFILE_M";
+constexpr const char* kEnvLargeMReuseMinM = "ORT_FPA_INTB_LARGE_M_REUSE_MIN_M";
 
 // Default top M that bounds the initial profile sweep when no override is given. Larger runtime
 // M values are handled by lazy single-bucket profiling.
@@ -152,6 +153,8 @@ class WeightOnlyGroupwiseQuantGemmPluginProfiler
     mPairedGemvMode = mode;
   }
 
+  void setTensorCoreGemv(bool enabled) { mTensorCoreGemv = enabled; }
+
   void setWaveAwareGemv(bool enabled) {
     mWaveAwareGemv = enabled;
   }
@@ -211,6 +214,7 @@ class WeightOnlyGroupwiseQuantGemmPluginProfiler
   onnxruntime::llm::gemm_cache::CacheAccess mCacheAccess;
   std::shared_ptr<onnxruntime::llm::gemm_cache::MatMulNBitsTacticCache> mTuningResultsCache;
   bool mWaveAwareGemv = false;
+  bool mTensorCoreGemv = true;
   std::vector<int> mProfileMOverride;
 };
 

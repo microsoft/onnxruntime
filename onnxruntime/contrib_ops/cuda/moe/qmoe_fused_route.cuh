@@ -29,6 +29,12 @@ constexpr int kFusedRouteExperts = 512;  // the kernel is specialised for exactl
 constexpr int kFusedRouteThreads = 256;
 static_assert(kFusedRouteMaxRows * kFusedRouteMaxK <= 128);
 
+constexpr int kFusedRoute256MaxRows = 8;
+constexpr int kFusedRoute256MaxK = 8;
+constexpr int kFusedRoute256Experts = 256;
+constexpr int kFusedRoute256Threads = 256;
+static_assert(kFusedRoute256MaxRows * kFusedRoute256MaxK <= 64);
+
 __device__ __forceinline__ uint32_t FusedRouteKey(float logit, int index, bool valid) {
   const uint32_t bits = logit == 0.0f ? 0u : __float_as_uint(logit);
   const uint32_t sortable = (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
@@ -63,7 +69,7 @@ template <typename T, int K>
 __global__ void __launch_bounds__(kFusedRouteThreads) FusedSoftmaxTopKMapsKernel(
     const T* logits, float* topk_scales, int* topk_indices, int* permuted_row_to_unpermuted_row,
     int* unpermuted_row_to_permuted_row, int* permuted_expert, int64_t* expert_first_token_offset, int num_rows,
-    int k_runtime, bool normalize_scales) {
+    int k_runtime, bool normalize_scales, const int64_t* d_active_rows = nullptr) {
   constexpr int num_experts = kFusedRouteExperts;
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
   // Programmatic dependent launch: the router logits come from the previous kernel; let the expert GEMV kernel
@@ -73,6 +79,12 @@ __global__ void __launch_bounds__(kFusedRouteThreads) FusedSoftmaxTopKMapsKernel
 #endif
   constexpr int kMaxSel = K > 0 ? K : kFusedRouteMaxK;
   const int k = K > 0 ? K : k_runtime;
+  int active_rows = num_rows;
+  if (d_active_rows != nullptr) {
+    // Compare the full 64-bit count: truncating it could turn an out-of-range count into a short prefix.
+    const int64_t cap = *d_active_rows;
+    if (cap > 0 && cap < static_cast<int64_t>(num_rows)) active_rows = static_cast<int>(cap);
+  }
   __shared__ int s_key[kFusedRouteMaxRows * kFusedRouteMaxK];
   __shared__ int s_sorted[256];
 
@@ -80,7 +92,7 @@ __global__ void __launch_bounds__(kFusedRouteThreads) FusedSoftmaxTopKMapsKernel
   const int lane = static_cast<int>(threadIdx.x) & 31;
   s_sorted[threadIdx.x] = INT_MAX;  // padding for the branchless searches below
 
-  if (warp < num_rows) {
+  if (warp < active_rows) {
     const T* row_logits = logits + static_cast<size_t>(warp) * num_experts;  // 8-byte aligned (checked by the launcher)
     float scores[16];
     uint32_t keys[16];
@@ -177,8 +189,12 @@ __global__ void __launch_bounds__(kFusedRouteThreads) FusedSoftmaxTopKMapsKernel
       topk_indices[static_cast<size_t>(warp) * k + lane] = expert;
       s_key[warp * k + lane] = (expert << 3) | warp;  // unique per (expert, token); sorts by expert, then token
     }
+  } else if (warp < num_rows && lane < k) {
+    topk_scales[static_cast<size_t>(warp) * k + lane] = 0.0f;
+    topk_indices[static_cast<size_t>(warp) * k + lane] = -1;
   }
-  const int num_pairs = num_rows * k;
+  const int num_pairs = active_rows * k;
+  const int total_pairs = num_rows * k;
   __syncthreads();
 
   // Expert maps: pair p = (token p / k, rank p % k) is ranked by (expert, token), the order of the radix rank kernel.
@@ -196,6 +212,8 @@ __global__ void __launch_bounds__(kFusedRouteThreads) FusedSoftmaxTopKMapsKernel
     unpermuted_row_to_permuted_row[unpermuted_row] = rank;
     permuted_expert[rank] = expert;
     s_sorted[rank] = expert;
+  } else if (static_cast<int>(threadIdx.x) < total_pairs) {
+    permuted_expert[static_cast<int>(threadIdx.x)] = -1;
   }
   __syncthreads();
   // expert_first_token_offset[e] = number of pairs routed to an expert < e (e = 0..num_experts)
@@ -212,6 +230,154 @@ __global__ void __launch_bounds__(kFusedRouteThreads) FusedSoftmaxTopKMapsKernel
 #pragma unroll
   for (int i = 0; i < 3; ++i) {
     const int e = static_cast<int>(threadIdx.x) + i * kFusedRouteThreads;
+    if (e <= num_experts) {
+      expert_first_token_offset[e] = count[i];
+    }
+  }
+}
+
+// 256-expert specialization supporting 1..8 rows and k <= 8 (num_rows * k <= 64).
+// Uses 8 warps (256 threads), one warp per row. Lane l owns strided experts j * 32 + l (j = 0..7),
+// reproducing SoftmaxTopKWarpTopKKernel<T, 8, 4>'s WarpReduceMax / WarpReduceSum reduction order
+// operation-for-operation while using k rounds of warp-wide arg-max (__reduce_max_sync on SM80+,
+// __shfl_xor_sync butterfly fallback) over 32-bit FusedRouteKey values for top-k selection
+// and building the (expert, token)-sorted expert maps in the same CTA.
+template <typename T, int K>
+__global__ void __launch_bounds__(kFusedRoute256Threads) FusedSoftmaxTopKMaps256Kernel(
+    const T* logits, float* topk_scales, int* topk_indices, int* permuted_row_to_unpermuted_row,
+    int* unpermuted_row_to_permuted_row, int* permuted_expert, int64_t* expert_first_token_offset, int num_rows,
+    int k_runtime, bool normalize_scales, const int64_t* d_active_rows = nullptr) {
+  constexpr int num_experts = kFusedRoute256Experts;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  asm volatile("griddepcontrol.launch_dependents;");
+#endif
+  constexpr int kMaxSel = K > 0 ? K : kFusedRoute256MaxK;
+  const int k = K > 0 ? K : k_runtime;
+  int active_rows = num_rows;
+  if (d_active_rows != nullptr) {
+    // Compare the full 64-bit count: truncating it could turn an out-of-range count into a short prefix.
+    const int64_t cap = *d_active_rows;
+    if (cap > 0 && cap < static_cast<int64_t>(num_rows)) active_rows = static_cast<int>(cap);
+  }
+  __shared__ int s_key[kFusedRoute256MaxRows * kFusedRoute256MaxK];
+  __shared__ int s_sorted[256];
+
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  s_sorted[threadIdx.x] = INT_MAX;  // padding for the branchless searches below
+
+  if (warp < active_rows) {
+    const T* row_logits = logits + static_cast<size_t>(warp) * num_experts;
+    float scores[8];
+    uint32_t keys[8];
+    float local_max = onnxruntime::cuda::topk::kNegativeInfinity;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int idx = j * 32 + lane;
+      const float v = static_cast<float>(row_logits[idx]);
+      scores[j] = v == 0.0f ? 0.0f : v;
+      keys[j] = FusedRouteKey(v, idx, true);
+      local_max = fmaxf(local_max, v);
+    }
+
+    const float max_val = onnxruntime::cuda::topk::WarpReduceMax(local_max);
+
+    uint32_t winners[kMaxSel];
+#pragma unroll
+    for (int r = 0; r < kMaxSel; ++r) {
+      if (K > 0 || r < k) {
+        uint32_t best = keys[0];
+#pragma unroll
+        for (int j = 1; j < 8; ++j) {
+          best = max(best, keys[j]);
+        }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        winners[r] = __reduce_max_sync(0xFFFFFFFFu, best);
+#else
+#pragma unroll
+        for (int offset = 16; offset >= 1; offset >>= 1) {
+          best = max(best, __shfl_xor_sync(0xFFFFFFFFu, best, offset));
+        }
+        winners[r] = best;
+#endif
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          keys[j] = keys[j] == winners[r] ? 0u : keys[j];
+        }
+      } else {
+        winners[r] = 0u;
+      }
+    }
+
+    float local_sum = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      local_sum += expf(scores[j] - max_val);
+    }
+    const float inv_sum = onnxruntime::cuda::topk::SafeInvSum(onnxruntime::cuda::topk::WarpReduceSum(local_sum));
+
+    uint32_t selected = 0;
+    float prob = 0.0f;
+    float scale_sum = 0.0f;
+#pragma unroll
+    for (int r = 0; r < kMaxSel; ++r) {
+      if (K > 0 || r < k) {
+        const float p = onnxruntime::cuda::topk::SoftmaxScale(FusedRouteScore(winners[r]), max_val, inv_sum);
+        scale_sum += p;
+        if (lane == r) {
+          selected = winners[r];
+          prob = p;
+        }
+      }
+    }
+    const float denom = onnxruntime::cuda::topk::TopKNormalizeDenom(normalize_scales, scale_sum);
+    if (lane < k) {
+      const int expert = 0x1FFF - static_cast<int>(selected & 0x1FFFu);
+      topk_scales[static_cast<size_t>(warp) * k + lane] = normalize_scales ? (prob / denom) : prob;
+      topk_indices[static_cast<size_t>(warp) * k + lane] = expert;
+      s_key[warp * k + lane] = (expert << 3) | warp;  // 3 bits for token index (0..7)
+    }
+  } else if (warp < num_rows && lane < k) {
+    topk_scales[static_cast<size_t>(warp) * k + lane] = 0.0f;
+    topk_indices[static_cast<size_t>(warp) * k + lane] = -1;
+  }
+  const int num_pairs = active_rows * k;
+  const int total_pairs = num_rows * k;
+  __syncthreads();
+
+  if (static_cast<int>(threadIdx.x) < num_pairs) {
+    const int p = static_cast<int>(threadIdx.x);
+    const int key = s_key[p];
+    int rank = 0;
+    for (int q = 0; q < num_pairs; ++q) {
+      rank += s_key[q] < key ? 1 : 0;
+    }
+    const int token = key & 7;
+    const int unpermuted_row = (p - token * k) * num_rows + token;
+    const int expert = key >> 3;
+    permuted_row_to_unpermuted_row[rank] = unpermuted_row;
+    unpermuted_row_to_permuted_row[unpermuted_row] = rank;
+    permuted_expert[rank] = expert;
+    s_sorted[rank] = expert;
+  } else if (static_cast<int>(threadIdx.x) < total_pairs) {
+    permuted_expert[static_cast<int>(threadIdx.x)] = -1;
+  }
+  __syncthreads();
+
+  int count[2];
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    const int e = static_cast<int>(threadIdx.x) + i * kFusedRoute256Threads;
+    count[i] = 0;
+#pragma unroll
+    for (int step = 64; step >= 1; step >>= 1) {
+      count[i] += s_sorted[count[i] + step - 1] < e ? step : 0;
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    const int e = static_cast<int>(threadIdx.x) + i * kFusedRoute256Threads;
     if (e <= num_experts) {
       expert_first_token_offset[e] = count[i];
     }
@@ -330,8 +496,13 @@ __global__ void __launch_bounds__(kFusedRouteThreads) FusedInt3SoftmaxTopKGroups
       const int orig_route = warp * k + lane;
       topk_scales[static_cast<size_t>(orig_route)] = normalize_scales ? (prob / denom) : prob;
       topk_indices[static_cast<size_t>(orig_route)] = expert;
-      s_key[orig_route] = (expert << 7) | orig_route;
+      if (route_groups != nullptr) {
+        s_key[orig_route] = (expert << 7) | orig_route;
+      }
     }
+  }
+  if (route_groups == nullptr) {
+    return;
   }
   const int num_pairs = num_rows * k;
   __syncthreads();

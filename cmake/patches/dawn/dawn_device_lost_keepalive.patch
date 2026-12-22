@@ -1,7 +1,7 @@
 diff --git a/third_party/emdawnwebgpu/pkg/webgpu/src/library_webgpu.js b/third_party/emdawnwebgpu/pkg/webgpu/src/library_webgpu.js
 --- a/third_party/emdawnwebgpu/pkg/webgpu/src/library_webgpu.js
 +++ b/third_party/emdawnwebgpu/pkg/webgpu/src/library_webgpu.js
-@@ -876,7 +876,9 @@
+@@ -932,7 +932,9 @@
  #if ASSERTIONS
          assert(deviceLostFutureId);
  #endif
@@ -12,11 +12,11 @@ diff --git a/third_party/emdawnwebgpu/pkg/webgpu/src/library_webgpu.js b/third_p
          WebGPU.Internals.futureInsert(deviceLostFutureId, device.lost.then((info) => {
            // If the runtime has exited, avoid calling callUserCallback as it
            // will print an error (e.g. if the device got freed during shutdown).
-@@ -892,6 +894,7 @@
+@@ -948,6 +950,7 @@
                {{{ gpu.passAsPointer('messagePtr') }}});
              stackRestore(sp);
            });
 +          {{{ runtimeKeepalivePop() }}}
          }));
- 
+
          // Set up uncaptured error handlers.

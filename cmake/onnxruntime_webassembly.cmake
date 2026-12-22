@@ -146,6 +146,8 @@ if (onnxruntime_BUILD_WEBASSEMBLY_STATIC_LIB)
         "-s ALLOW_MEMORY_GROWTH=1 -s \"EXPORTED_RUNTIME_METHODS=['FS']\" --preload-file ${CMAKE_CURRENT_BINARY_DIR}/testdata@/testdata -s EXIT_RUNTIME=1"
       )
 
+      add_dependencies(onnxruntime_webassembly_test onnxruntime_test_data)
+
       target_link_libraries(onnxruntime_webassembly_test PUBLIC
         onnxruntime_webassembly
         GTest::gtest
@@ -274,8 +276,12 @@ else()
   if (onnxruntime_USE_JSEP OR onnxruntime_USE_WEBGPU OR onnxruntime_USE_WEBNN)
     if (onnxruntime_ENABLE_WEBASSEMBLY_JSPI)
       target_link_options(onnxruntime_webassembly PRIVATE
+        "SHELL:--pre-js \"${ONNXRUNTIME_ROOT}/wasm/pre-jspi.js\""
         "SHELL:-s JSPI=1"
         "SHELL:-s JSPI_EXPORTS=[OrtAppendExecutionProvider,OrtAppendExecutionProviderV2,OrtCreateSession,OrtRun,OrtRunWithBinding,OrtBindInput]"
+      )
+      list(APPEND onnxruntime_webassembly_script_deps
+        "${ONNXRUNTIME_ROOT}/wasm/pre-jspi.js"
       )
     else()
       # NOTE: "-s ASYNCIFY=1" is required for JSEP to work with WebGPU
@@ -283,12 +289,20 @@ else()
       #       build time. See https://emscripten.org/docs/porting/asyncify.html for more details.
       #
       # if any of the above is enabled, we need to use the asyncify library
+      #
+      # asyncify_remove.txt lists code that never reaches an async import (graph construction, ONNX schema and shape
+      # inference, protobuf parsing). Asyncify instruments it anyway because it makes indirect calls, which roughly
+      # doubles some large functions; WebKit's optimizing wasm tier then needs several GB to compile them.
       target_link_options(onnxruntime_webassembly PRIVATE
         "SHELL:--pre-js \"${ONNXRUNTIME_ROOT}/wasm/pre-async.js\""
         "SHELL:-s ASYNCIFY=1"
         "SHELL:-s ASYNCIFY_STACK_SIZE=65536"
+        "SHELL:-s ASYNCIFY_REMOVE=@\"${ONNXRUNTIME_ROOT}/wasm/asyncify_remove.txt\""
       )
-      list(APPEND onnxruntime_webassembly_script_deps "${ONNXRUNTIME_ROOT}/wasm/pre-async.js")
+      list(APPEND onnxruntime_webassembly_script_deps
+        "${ONNXRUNTIME_ROOT}/wasm/pre-async.js"
+        "${ONNXRUNTIME_ROOT}/wasm/asyncify_remove.txt"
+      )
     endif()
   endif()
 
@@ -384,6 +398,32 @@ else()
 
   if (onnxruntime_ENABLE_WEBASSEMBLY_THREADS)
     list(APPEND target_name_list  "threaded")
+  endif()
+
+  set(onnxruntime_webassembly_is_reduced_build OFF)
+  foreach(reduced_option IN ITEMS
+          # Add new operator or type reduction options to this list.
+          onnxruntime_DISABLE_CONTRIB_OPS
+          onnxruntime_DISABLE_FLOAT4_TYPES
+          onnxruntime_DISABLE_FLOAT8_TYPES
+          onnxruntime_DISABLE_GENERATION_OPS
+          onnxruntime_DISABLE_ML_OPS
+          onnxruntime_DISABLE_OPTIONAL_TYPE
+          onnxruntime_DISABLE_SPARSE_TENSORS
+          onnxruntime_DISABLE_STRING_TYPE
+          onnxruntime_MINIMAL_BUILD
+          onnxruntime_REDUCED_OPS_BUILD
+          )
+    if (${reduced_option})
+      set(onnxruntime_webassembly_is_reduced_build ON)
+    endif()
+  endforeach()
+
+  # Mark the full (unreduced) WebGPU Asyncify build with "-full" so it can ship alongside the reduced build. Other
+  # unreduced builds (CPU-only, JSEP) keep their existing names for compatibility, and reduced builds are unmarked.
+  if (onnxruntime_USE_WEBGPU AND NOT onnxruntime_USE_JSEP AND NOT onnxruntime_ENABLE_WEBASSEMBLY_JSPI
+      AND NOT onnxruntime_webassembly_is_reduced_build)
+    list(APPEND target_name_list  "full")
   endif()
 
   list(JOIN target_name_list  "-" target_name)

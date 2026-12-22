@@ -3,20 +3,59 @@
 
 "use strict";
 
-const { EOL } = require("os");
+const { spawnSync } = require("child_process");
+const fs = require("fs");
+const { EOL, tmpdir } = require("os");
+const path = require("path");
 const readline = require("readline");
 
 // This script is used to parse the raw log data and check if there are inconsistent shader.
-// When the shader key is the same, the shader code should be the same.
+// Within the same device configuration, the same shader key must produce the same code.
 
 const shaderMap = new Map();
 
-const regexStartingProgram =
-  /onnxruntime::webgpu::WebGpuContext::Run.+Starting program \"(?<key>.+)\"/;
 const regexShaderStart =
-  /^===\ WebGPU\ Shader\ code\ \[.+?(Key=\"(?<key>.+)\")?]\ Start\ ===$/;
+  /^===\ WebGPU\ Shader\ code\ \[.+?, Configuration="(?<configuration>[^"]+)", Key="(?<key>.+)"]\ Start\ ===$/;
 const regexShaderEnd =
-  /^===\ WebGPU\ Shader\ code\ \[.+?(Key=\"(?<key>.+)\")?]\ End\ ===$/;
+  /^===\ WebGPU\ Shader\ code\ \[.+?, Configuration="(?<configuration>[^"]+)", Key="(?<key>.+)"]\ End\ ===$/;
+
+function getShaderDiff(previousCode, currentCode) {
+  let directory;
+  try {
+    directory = fs.mkdtempSync(path.join(tmpdir(), "webgpu-shader-diff-"));
+    fs.writeFileSync(path.join(directory, "previous.wgsl"), previousCode);
+    fs.writeFileSync(path.join(directory, "current.wgsl"), currentCode);
+    const result = spawnSync(
+      "git",
+      [
+        "--no-pager",
+        "diff",
+        "--no-index",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--text",
+        "--",
+        "previous.wgsl",
+        "current.wgsl",
+      ],
+      { cwd: directory, encoding: "utf8", windowsHide: true }
+    );
+    return !result.error && result.status === 1 && result.stdout
+      ? result.stdout.trimEnd()
+      : null;
+  } catch {
+    return null;
+  } finally {
+    if (directory) {
+      try {
+        fs.rmSync(directory, { recursive: true, force: true });
+      } catch (error) {
+        console.error(`Failed to remove shader diff directory "${directory}": ${error.message}`);
+      }
+    }
+  }
+}
 
 async function processVerboseLog() {
   const rl = readline.createInterface({
@@ -24,20 +63,15 @@ async function processVerboseLog() {
     crlfDelay: Infinity,
   });
 
-  let lastProgramKey = null;
   let currentShaderKey = null;
+  let currentShaderConfiguration = null;
   let currentShaderCode = null;
   let currentShaderStartLineNumber = null;
   let lineNumber = 0;
+  let inconsistentShaderCount = 0;
 
   for await (const line of rl) {
     lineNumber++;
-    const startingProgram = regexStartingProgram.exec(line);
-    if (startingProgram) {
-      lastProgramKey = startingProgram.groups.key;
-      continue;
-    }
-
     const resultStart = regexShaderStart.exec(line);
     if (resultStart) {
       if (currentShaderKey) {
@@ -46,18 +80,8 @@ async function processVerboseLog() {
         );
       }
 
-      const key = resultStart.groups.key ?? lastProgramKey;
-      if (!key) {
-        throw new Error(
-          `Line ${lineNumber}: No shader key is found in the log. Please use debug build or enable verbose logging in session options in release build.`
-        );
-      }
-      if (lastProgramKey && key !== lastProgramKey) {
-        throw new Error(
-          `Line ${lineNumber}: Found incorrect shader key from log. Expected "${lastProgramKey}", but got "${key}".`
-        );
-      }
-      currentShaderKey = key;
+      currentShaderKey = resultStart.groups.key;
+      currentShaderConfiguration = resultStart.groups.configuration;
       currentShaderCode = "";
       currentShaderStartLineNumber = lineNumber;
       continue;
@@ -71,37 +95,53 @@ async function processVerboseLog() {
         );
       }
 
-      const key = resultEnd.groups.key ?? lastProgramKey;
-      if (!key) {
+      if (
+        resultEnd.groups.key !== currentShaderKey ||
+        resultEnd.groups.configuration !== currentShaderConfiguration
+      ) {
         throw new Error(
-          `Line ${lineNumber}: No shader key is found in the log. Please use debug build or enable verbose logging in session options in release build.`
-        );
-      }
-      if (lastProgramKey && key !== lastProgramKey) {
-        throw new Error(
-          `Line ${lineNumber}: Found incorrect shader key from log. Expected "${lastProgramKey}", but got "${key}".`
+          `Line ${lineNumber}: Shader end key or configuration does not match its start at line ${currentShaderStartLineNumber}.`
         );
       }
 
-      if (shaderMap.has(currentShaderKey)) {
-        if (shaderMap.get(currentShaderKey) !== currentShaderCode) {
-          throw new Error(`Line ${lineNumber}: Found inconsistent shader code for key "${currentShaderKey}" (shader started at line ${currentShaderStartLineNumber}).
-=== Previous Shader Start ===
-${shaderMap.get(currentShaderKey)}
+      const comparisonKey = JSON.stringify([
+        currentShaderConfiguration,
+        currentShaderKey,
+      ]);
+      if (shaderMap.has(comparisonKey)) {
+        const previousShader = shaderMap.get(comparisonKey);
+        if (previousShader.code !== currentShaderCode) {
+          inconsistentShaderCount++;
+          const diff = getShaderDiff(previousShader.code, currentShaderCode);
+          const details = diff ? `=== Shader Diff ===
+${diff}` : `=== Previous Shader Start ===
+${previousShader.code}
 === Previous Shader End ===
 
 === Current Shader Start ===
 ${currentShaderCode}
-=== Current Shader End ===`);
+=== Current Shader End ===`;
+          console.error(`Line ${lineNumber}: Found inconsistent shader code for key "${currentShaderKey}" (configuration ${JSON.stringify(currentShaderConfiguration)}, previous shader started at line ${previousShader.startLineNumber}, current shader started at line ${currentShaderStartLineNumber}).
+${details}`);
         }
       } else {
-        shaderMap.set(currentShaderKey, currentShaderCode);
+        shaderMap.set(comparisonKey, {
+          code: currentShaderCode,
+          startLineNumber: currentShaderStartLineNumber,
+        });
       }
 
       currentShaderKey = null;
+      currentShaderConfiguration = null;
       currentShaderCode = null;
       currentShaderStartLineNumber = null;
       continue;
+    }
+
+    if (line.startsWith("=== WebGPU Shader code [")) {
+      throw new Error(
+        `Line ${lineNumber}: Shader header must include nonempty Configuration and Key fields.`
+      );
     }
 
     if (currentShaderKey) {
@@ -117,6 +157,12 @@ ${currentShaderCode}
 
   if (shaderMap.size === 0) {
     throw new Error("No shader code found.");
+  }
+
+  if (inconsistentShaderCount > 0) {
+    throw new Error(
+      `Found ${inconsistentShaderCount} inconsistent shader code occurrences across ${shaderMap.size} shader keys.`
+    );
   }
 
   console.log(

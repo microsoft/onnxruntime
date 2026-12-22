@@ -9,6 +9,8 @@
 #include "core/providers/cuda/cuda_execution_provider.h"
 #include "core/providers/cuda/cudnn_loader.h"
 #include "core/providers/cuda/cuda_fwd.h"
+#include "core/providers/cuda/bounded_pinned_pool.h"
+#include "core/providers/cuda/qmoe_session_controller.h"
 #include <mutex>
 #include "core/providers/cuda/cuda_stream_handle.h"
 
@@ -120,11 +122,32 @@ class CudaKernel : public OpKernel {
                               [deleter](void* p) { deleter(static_cast<T*>(p)); }));
   }
 
+  inline std::shared_ptr<onnxruntime::cuda::QMoESessionController> GetQMoESessionController() const {
+    return provider_ ? provider_->GetQMoESessionController() : nullptr;
+  }
+
+  inline std::shared_ptr<onnxruntime::cuda::KvBlockStore> GetKvBlockStore() const {
+    return provider_ ? provider_->GetKvBlockStore() : nullptr;
+  }
+
+  inline IAllocatorUniquePtr<uint8_t> AllocateReusableQMoEPinnedBuffer(
+      size_t bytes, size_t limit, std::shared_ptr<bool> completed) const {
+    auto controller = GetQMoESessionController();
+    ORT_ENFORCE(controller != nullptr, "QMoE pinned pool requires a valid QMoESessionController.");
+    auto pool = controller->GetOrCreatePinnedPool(limit);
+    ORT_ENFORCE(pool != nullptr && pool->Limit() == limit, "QMoE pinned-pool limits conflict within one provider.");
+    auto* pointer = static_cast<uint8_t*>(pool->Acquire(bytes));
+    return IAllocatorUniquePtr<uint8_t>(pointer, [pool, completed = std::move(completed)](uint8_t* buffer) {
+      pool->Release(buffer, *completed);
+    });
+  }
+
   const cudaDeviceProp& GetDeviceProp() const { return provider_->GetDeviceProp(); }
   std::filesystem::path GetSessionModelPath() const { return provider_->GetSessionModelPath(); }
   // Identifies the session (execution provider instance) that owns this kernel.
   const void* GetSessionKey() const { return provider_; }
   int GetCudnnConvAlgo() const { return provider_->GetCudnnConvAlgo(); }
+  int GetConvPlanCacheSize() const { return provider_->GetConvPlanCacheSize(); }
   bool GetCudnnConvUseMaxWorkspace() const { return provider_->GetCudnnConvUseMaxWorkspace(); }
   bool GetCudnnConv1dPadToNc1d() const { return provider_->GetCudnnConv1dPadToNc1d(); }
   bool IsFuseConvBias() const { return provider_->IsFuseConvBias(); }
@@ -136,6 +159,15 @@ class CudaKernel : public OpKernel {
 
   inline OrtStreamAdapter GetOrtStream(OpKernelContext* ctx) const {
     return OrtStreamAdapter(GetComputeStream(ctx));
+  }
+
+  // The stream an allocation may be tagged with when the buffer outlives the call that fills it
+  // (see Tensor's stream aware constructor). A stream aware arena keeps the pointer in the chunk
+  // and later queries sync ids through it, so it has to be the framework stream - here that is the
+  // compute stream itself. The plugin build returns null when its host cannot hand out a framework
+  // stream, so callers have to treat null as "allocate untagged".
+  inline onnxruntime::Stream* GetAllocationStream(OpKernelContext* ctx) const {
+    return GetComputeStream(ctx);
   }
 
   inline cudaStream_t Stream(OpKernelContext* ctx) const {

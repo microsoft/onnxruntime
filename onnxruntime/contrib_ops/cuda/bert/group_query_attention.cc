@@ -2,19 +2,24 @@
 // Licensed under the MIT License.
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
+#include <iostream>
 #include <limits>
+#include <sstream>
 #include <vector>
 #include "core/common/safeint.h"
 #include "core/providers/cuda/cuda_common.h"
 #include "core/providers/cuda/cuda_type_conversion.h"
+#include "core/session/onnxruntime_session_options_config_keys.h"
 #include "core/platform/env_var_utils.h"
 #include "contrib_ops/cuda/bert/group_query_attention_impl.h"
 #include "contrib_ops/cuda/bert/group_query_attention.h"
 #include "contrib_ops/cuda/bert/group_query_attention_workspace.h"
 #include "contrib_ops/cuda/bert/group_query_attention_eligibility.h"
 #if !defined(USE_CUDA_MINIMAL) && !defined(DISABLE_CONTRIB_OPS) && !defined(BUILD_CUDA_EP_AS_PLUGIN)
+#include "core/framework/cuda_gqa_workspace_config.h"
 #include "contrib_ops/cuda/bert/group_query_attention_workspace_estimate.h"
 #endif
 #include "contrib_ops/cpu/bert/group_query_attention_helper.h"
@@ -138,6 +143,46 @@ GroupQueryAttention<T, U>::GroupQueryAttention(const OpKernelInfo& info)
   k_quant_type_ = StringToKVQuantizationType(info.GetAttrOrDefault<std::string>("k_quant_type", "NONE"));
   v_quant_type_ = StringToKVQuantizationType(info.GetAttrOrDefault<std::string>("v_quant_type", "NONE"));
   kv_cache_bit_width_ = static_cast<int>(info.GetAttrOrDefault<int64_t>("kv_cache_bit_width", 0));
+  const auto policy = info.GetConfigOptions()
+                          .GetConfigEntry(kOrtSessionOptionsKernelDispatchPolicy)
+                          .value_or("");
+  ORT_ENFORCE(TryParseKernelDispatchPolicy(policy, dispatch_policy_),
+              "GroupQueryAttention (CUDA): invalid ", kOrtSessionOptionsKernelDispatchPolicy,
+              " value: '", policy, "'. Expected auto, latency, memory, safe, or empty.");
+#if defined(ORT_MINIMAL_BUILD) || defined(USE_CUDA_MINIMAL) || defined(DISABLE_CONTRIB_OPS) || \
+    defined(BUILD_CUDA_EP_AS_PLUGIN)
+  ORT_ENFORCE(dispatch_policy_ != KernelDispatchPolicy::Memory,
+              "GroupQueryAttention (CUDA): session.kernel_dispatch_policy=memory requires Level-2 workspace commitment, "
+              "which is unavailable in this build. Use auto, latency, or safe instead.");
+#endif
+  switch (dispatch_policy_) {
+    case KernelDispatchPolicy::Memory: {
+      StoreCommittedBackends({});
+      break;
+    }
+    case KernelDispatchPolicy::Safe: {
+      GQACommittedBackends committed_backends;
+      committed_backends.prefill = GetGQAReachableBackendsForPhase(
+          kAnalyticallyBoundedGQABackends, GQAExecutionPhase::Prefill);
+      committed_backends.decode = GetGQAReachableBackendsForPhase(
+          kAnalyticallyBoundedGQABackends, GQAExecutionPhase::Decode);
+      committed_backends.chunked_prefill = GetGQAReachableBackendsForPhase(
+          kAnalyticallyBoundedGQABackends, GQAExecutionPhase::ChunkedPrefill);
+      StoreCommittedBackends(committed_backends);
+      break;
+    }
+    case KernelDispatchPolicy::Auto:
+    case KernelDispatchPolicy::Latency:
+      break;
+  }
+#if !defined(USE_CUDA_MINIMAL) && !defined(DISABLE_CONTRIB_OPS) && !defined(BUILD_CUDA_EP_AS_PLUGIN)
+  if (const auto envelope = info.GetConfigOptions().GetConfigEntry(
+          kOrtSessionOptionsCudaGqaWorkspaceMaxTotalSequenceLength);
+      envelope.has_value()) {
+    ORT_THROW_IF_ERROR(ParseCudaGqaWorkspaceMaxTotalSequenceLength(
+        *envelope, max_total_sequence_length_));
+  }
+#endif
 
   constexpr bool kIsFp16OrBf16 = std::is_same_v<T, MLFloat16> || std::is_same_v<T, BFloat16>;
   // XQA defaults on for fp16/bf16; ORT_ENABLE_XQA=0 disables it explicitly.
@@ -153,6 +198,13 @@ GroupQueryAttention<T, U>::GroupQueryAttention(const OpKernelInfo& info)
   // cuDNN SDPA (cudnn_frontend) supports FP16 and BF16 and is auto-preferred on SM>=90.
   enable_cudnn_flash_attention_ = kIsFp16OrBf16 && kernel_options_->UseCudnnFlashAttention();
   auto_enable_cudnn_flash_attention_ = kIsFp16OrBf16 && kernel_options_->AllowCudnnFlashAttentionAuto();
+  if (const auto value = info.GetConfigOptions().GetConfigEntry(kOrtSessionOptionsCudaGqaCudnnMaxQueryLength)) {
+    const auto result = std::from_chars(value->data(), value->data() + value->size(), cudnn_max_query_length_);
+    ORT_ENFORCE(result.ec == std::errc{} && result.ptr == value->data() + value->size() &&
+                    cudnn_max_query_length_ >= 0,
+                kOrtSessionOptionsCudaGqaCudnnMaxQueryLength,
+                " must be an integer in [0, INT_MAX], got '", *value, "'.");
+  }
 
   if (!disable_flash_attention_) {
     zeros_ = this->GetScratchBuffer<int>(kZerosCount, nullptr);
@@ -218,6 +270,10 @@ Status GroupQueryAttention<T, U>::DeclareWorkspaceRequirements(
     InlinedVector<WorkspaceRequirement>& requirements) const {
   requirements.clear();
   GQAWorkspaceEstimateConfig config;
+  const auto graph_config = GetGroupQueryAttentionWorkspaceEstimateConfig(this->Node());
+  if (graph_config.has_value()) {
+    config.static_head_size = graph_config->static_head_size;
+  }
   config.qkv_element_size = sizeof(T);
   config.cache_element_size = sizeof(U);
   config.num_heads = num_heads_;
@@ -225,6 +281,7 @@ Status GroupQueryAttention<T, U>::DeclareWorkspaceRequirements(
   config.causal = is_unidirectional_ ? 1 : 0;
   config.local_window_size = local_window_size_;
   config.sliding_window_cache = sliding_window_cache_;
+  config.max_total_sequence_length = max_total_sequence_length_;
   config.do_rotary = do_rotary_;
   config.smooth_softmax = use_smooth_softmax_;
   config.softcap = softcap_;
@@ -246,12 +303,34 @@ Status GroupQueryAttention<T, U>::DeclareWorkspaceRequirements(
   config.enable_xqa = enable_xqa_;
   config.disable_flash_decode = disable_flash_decode_;
   config.head_sink_is_prepacked = xqa_head_sink_count_ == num_heads_;
+  config.dispatch_policy = dispatch_policy_;
 
   const auto estimate = EstimateGroupQueryAttentionWorkspace(
       config, input_shapes, GetDeviceProp(), *kernel_options_);
-  if (estimate.has_value()) {
-    SetGroupQueryAttentionWorkspaceRequirements(*estimate, requirements);
+  if (!estimate.has_value()) {
+    ORT_RETURN_IF(
+        dispatch_policy_ == KernelDispatchPolicy::Memory &&
+            !sliding_window_cache_ && max_total_sequence_length_ <= 0,
+        "GroupQueryAttention memory dispatch policy requires a positive ",
+        kOrtSessionOptionsCudaGqaWorkspaceMaxTotalSequenceLength,
+        " for a non-windowed KV cache; no workspace bound was established.");
+    ORT_RETURN_IF(
+        dispatch_policy_ == KernelDispatchPolicy::Memory,
+        "GroupQueryAttention could not commit the '",
+        KernelDispatchPolicyName(dispatch_policy_),
+        "' dispatch policy from the declared shape/envelope and analytically bounded routes.");
+    if (dispatch_policy_ == KernelDispatchPolicy::Safe) {
+      LOGS_DEFAULT(VERBOSE)
+          << "GroupQueryAttention safe policy retains analytically bounded route restrictions "
+             "without a declared workspace bound because shape/envelope estimation is unavailable.";
+    }
+    return Status::OK();
   }
+
+  if (dispatch_policy_ != KernelDispatchPolicy::Auto) {
+    StoreCommittedBackends(estimate->committed_backends);
+  }
+  SetGroupQueryAttentionWorkspaceRequirements(*estimate, requirements);
   return Status::OK();
 }
 #endif
@@ -308,6 +387,30 @@ Status GroupQueryAttention<T, U>::ComputeInternal(OpKernelContext* context) cons
     return ORT_MAKE_STATUS(
         ONNXRUNTIME, INVALID_ARGUMENT,
         "GroupQueryAttention (CUDA): q_norm_weight and k_norm_weight must be provided together.");
+  }
+
+  // query_seqlens (input 16) is the number of valid rows in each right-padded query chunk. Its values
+  // stay on the device and are clamped there, so only its shape and the structural requirements are
+  // checked on the host (in CheckInputs).
+  const Tensor* query_seqlens = (context->InputCount() > 16) ? context->Input<Tensor>(16) : nullptr;
+  if (query_seqlens != nullptr && !is_unidirectional_) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                           "GroupQueryAttention (CUDA): query_seqlens requires causal=1.");
+  }
+
+  constexpr bool is_quantized_cache = !std::is_same_v<T, U>;
+  if constexpr (is_quantized_cache) {
+    if (k_quant_type_ == KVQuantizationType::NONE || v_quant_type_ == KVQuantizationType::NONE) {
+      return ORT_MAKE_STATUS(
+          ONNXRUNTIME, INVALID_ARGUMENT,
+          "GroupQueryAttention (CUDA): quantized KV cache requires both k_quant_type and v_quant_type to be set (not NONE).");
+    }
+  } else {
+    if (k_quant_type_ != KVQuantizationType::NONE || v_quant_type_ != KVQuantizationType::NONE) {
+      return ORT_MAKE_STATUS(
+          ONNXRUNTIME, INVALID_ARGUMENT,
+          "GroupQueryAttention (CUDA): unquantized KV cache requires both k_quant_type and v_quant_type to be NONE.");
+    }
   }
 
   if (k_quant_type_ != KVQuantizationType::NONE) {
@@ -380,7 +483,48 @@ Status GroupQueryAttention<T, U>::ComputeInternal(OpKernelContext* context) cons
                                                                 device_prop.maxThreadsPerBlock,
                                                                 /*kv_cache_extra_bits=*/0,
                                                                 sliding_window_cache_,
-                                                                local_window_size_));
+                                                                local_window_size_,
+                                                                query_seqlens));
+
+  // Validate KV quantization scale shapes once head_size is known so per-channel kernels
+  // (which index scale[kv_head * head_size + d] contiguously) cannot read out of bounds
+  // or misindex wrong-axis broadcastable shapes.
+  auto validate_kv_scale = [&](const Tensor* scale_tensor, KVQuantizationType quant_type, const char* name) -> Status {
+    if (quant_type == KVQuantizationType::NONE) {
+      return Status::OK();
+    }
+    const TensorShape& shape = scale_tensor->Shape();
+    if (quant_type == KVQuantizationType::PER_TENSOR) {
+      if (shape.Size() != 1) {
+        return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                               "GroupQueryAttention (CUDA): ", name,
+                               " with PER_TENSOR quantization must contain 1 element, got shape ", shape, ".");
+      }
+      return Status::OK();
+    }
+    const int64_t kv_heads = static_cast<int64_t>(kv_num_heads_);
+    const int64_t head_dim = static_cast<int64_t>(parameters.head_size);
+    const bool valid_per_channel_shape =
+        (shape.NumDimensions() == 4 && shape[0] == 1 && shape[1] == kv_heads && shape[2] == 1 && shape[3] == head_dim) ||
+        (shape.NumDimensions() == 3 && shape[0] == kv_heads && shape[1] == 1 && shape[2] == head_dim) ||
+        (shape.NumDimensions() == 2 && shape[0] == kv_heads && shape[1] == head_dim) ||
+        (shape.NumDimensions() == 1 && shape[0] == kv_heads * head_dim);
+    if (!valid_per_channel_shape) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "GroupQueryAttention (CUDA): ", name,
+                             " with PER_CHANNEL quantization must have shape [1, ", kv_heads, ", 1, ", head_dim,
+                             "], [", kv_heads, ", 1, ", head_dim, "], [", kv_heads, ", ", head_dim,
+                             "], or [", kv_heads * head_dim, "], got ", shape, ".");
+    }
+    return Status::OK();
+  };
+  ORT_RETURN_IF_ERROR(validate_kv_scale(k_scale, k_quant_type_, "k_scale"));
+  ORT_RETURN_IF_ERROR(validate_kv_scale(v_scale, v_quant_type_, "v_scale"));
+
+  // Explicit lengths also distinguish idle (Q=0) from active (Q=1) single-token entries.
+  const int* query_seqlens_data = query_seqlens != nullptr ? query_seqlens->Data<int>() : nullptr;
+  data.has_query_seqlens = query_seqlens_data != nullptr;
+  data.query_seqlens = query_seqlens_data;
 
   // The CUDA kernel evicts the minimum number of positions on every step, so the cache it produces
   // is always full at min(T, C). That equals the resident range the operator specifies only when
@@ -557,6 +701,7 @@ Status GroupQueryAttention<T, U>::ComputeInternal(OpKernelContext* context) cons
   workspace_problem.do_rotary = parameters.do_rotary;
   workspace_problem.is_packed_qkv = parameters.is_packed_qkv;
   workspace_problem.use_qk_norm = parameters.use_qk_norm;
+  workspace_problem.has_query_seqlens = data.has_query_seqlens;
   workspace_problem.requires_separate_past_buffer = past_key_shared != past_value_shared;
   const Tensor* shared_past = past_key_shared ? past_key : past_value;
   workspace_problem.past_kv_cache_capacity =
@@ -632,7 +777,7 @@ Status GroupQueryAttention<T, U>::ComputeInternal(OpKernelContext* context) cons
         parameters.batch_size, parameters.kv_num_heads,
         /*src_capacity=*/windowed_cache_capacity, /*dst_capacity=*/staged_cache_capacity,
         /*rows=*/windowed_cache_capacity, /*src_offsets=*/nullptr,
-        static_cast<int>(dense_head_size * sizeof(U)), Stream(context)));
+        static_cast<int>(dense_head_size * sizeof(U)), Stream(context), query_seqlens_data));
 
     data.past_key = reinterpret_cast<const CudaU*>(staged_key_buffer.get());
     data.past_value = reinterpret_cast<const CudaU*>(staged_value_buffer.get());
@@ -648,6 +793,13 @@ Status GroupQueryAttention<T, U>::ComputeInternal(OpKernelContext* context) cons
       parameters.total_sequence_length,
       parameters.seqlen_present_kv_cache,
       parameters.is_windowed_kv_cache));
+
+  // When total_sequence_length is device-resident, helper validation cannot
+  // distinguish a first prompt from a later multi-token chunk and reports it
+  // as non-first. Use the chunked-prefill policy for that existing behavior.
+  const GQAExecutionPhase execution_phase =
+      ClassifyGQAExecutionPhase(
+          parameters.is_first_prompt, parameters.sequence_length);
 
   // Allocate XQA scratch if needed (only for Flash Decoding path)
   IAllocatorUniquePtr<void> xqa_scratch_buffer;
@@ -693,10 +845,13 @@ Status GroupQueryAttention<T, U>::ComputeInternal(OpKernelContext* context) cons
   xqa_inputs.v_quant_type = v_quant_type_;
 
   // Phase and actual past/present buffer aliasing are per-Run facts, not partition-time inputs.
-  const bool xqa_phase_ok = !parameters.is_first_prompt &&
+  // XQA assumes one new token per entry and cannot represent an idle query.
+  const bool xqa_phase_ok = query_seqlens_data == nullptr && !parameters.is_first_prompt &&
                             parameters.sequence_length == 1 &&
                             parameters.kv_sequence_length > 0;  // Shared KV (kv_seq=0) has no new K/V to append
-  if (xqa_phase_ok && parameters.past_present_share_buffer && IsGQAXqaEligibleSeqFree<U>(xqa_inputs)) {
+  if (IsGQABackendPermitted(execution_phase, GQAReachableBackend::Xqa) &&
+      xqa_phase_ok && parameters.past_present_share_buffer &&
+      IsGQAXqaEligibleSeqFree<U>(xqa_inputs)) {
     data.use_xqa = true;
 
     if (data.use_xqa) {
@@ -779,7 +934,14 @@ Status GroupQueryAttention<T, U>::ComputeInternal(OpKernelContext* context) cons
   // and no sliding window. Rotary and packed QKV are handled by PrepareQKV before the kernel runs;
   // cuDNN handles grouped-query attention natively. Keep this path bias-free because an arbitrary
   // attention bias cannot be composed with cuDNN's fused bottom-right causal mask.
-  bool use_cudnn_sdpa = !data.use_xqa &&
+  // cuDNN only receives valid Q lengths for the first prompt, not for right-padded chunks (query_seqlens).
+  // In auto mode, short shared-buffer steps (decode and speculative verify, R <= 16) prefer FlashAttention.
+  bool use_cudnn_sdpa = !data.use_xqa && query_seqlens_data == nullptr &&
+                        (cudnn_max_query_length_ == 0 || parameters.sequence_length <= cudnn_max_query_length_) &&
+                        IsGQABackendPermitted(execution_phase, GQAReachableBackend::Cudnn) &&
+                        (enable_cudnn_flash_attention_ ||
+                         !parameters.past_present_share_buffer ||
+                         parameters.sequence_length > 16) &&
                         IsGQACudnnSdpaCoreEligibleSeqFree<T, U>(
                             has_attention_bias,
                             is_inputs_quantized,
@@ -799,19 +961,31 @@ Status GroupQueryAttention<T, U>::ComputeInternal(OpKernelContext* context) cons
                                                               parameters.sequence_length,          // seq_len_q
                                                               parameters.seqlen_present_kv_cache,  // seq_len_kv (capacity)
                                                               parameters.is_unidirectional);
+  // cuDNN plan building is not capturable, but executing a cached plan is. During CUDA graph capture keep SDPA
+  // only when an earlier run on this thread built the plan (the usual warm-up runs do), so replays use the same
+  // kernel as the warm-up; otherwise fall back like the paged path. Arguments must match CudnnSdpaAttention's run().
+  if (use_cudnn_sdpa && onnxruntime::llm::common::isCapturing(Stream(context))) {
+    const float scale = parameters.scale == 0.0f ? 1.f / std::sqrt(static_cast<float>(parameters.head_size))
+                                                 : parameters.scale;
+    use_cudnn_sdpa = onnxruntime::cudnn_sdpa::has_cached_graph(
+        parameters.batch_size, parameters.num_heads, parameters.kv_num_heads, parameters.head_size,
+        parameters.head_size, parameters.sequence_length, parameters.seqlen_present_kv_cache, scale,
+        parameters.is_unidirectional, std::is_same<T, BFloat16>::value, /*has_attn_bias=*/false,
+        /*broadcast_attn_bias_dim_0=*/false, /*broadcast_attn_bias_dim_1=*/false, /*has_padding_mask=*/true,
+        /*sliding_window=*/0, AttentionQkvFormat::Q_K_V_BSNH_BNSH_BNSH, TryGetCudnnHandle(context));
+  }
   data.use_cudnn_sdpa = use_cudnn_sdpa;
 
 #if USE_FLASH_ATTENTION
-  bool use_flash_attention = !data.use_xqa &&
-                             !data.use_cudnn_sdpa &&
-                             IsGQAFlashEligibleSeqFree<T>(device_prop,
-                                                          has_attention_bias,
-                                                          disable_flash_attention_,
-                                                          parameters.head_size,
-                                                          parameters.num_heads,
-                                                          parameters.kv_num_heads);
-
-  data.use_flash_attention = use_flash_attention;
+  const bool flash_attention_eligible =
+      !data.use_xqa &&
+      !data.use_cudnn_sdpa &&
+      IsGQAFlashEligibleSeqFree<T>(device_prop,
+                                   has_attention_bias,
+                                   disable_flash_attention_,
+                                   parameters.head_size,
+                                   parameters.num_heads,
+                                   parameters.kv_num_heads);
   // The fast-decode path lets the flash kernel perform RoPE and KV-append internally, bypassing
   // PrepareQKV (and therefore the fused QK-Norm prologue). Disable it when q/k norm weights are
   // present so the regular FlashAttention path (which normalizes via PrepareQKV) is used instead.
@@ -821,11 +995,21 @@ Status GroupQueryAttention<T, U>::ComputeInternal(OpKernelContext* context) cons
   // It is also disabled for a windowed KV cache: the kernel derives both the absolute RoPE position
   // and the cache append offset from a single seqlens_k value, which those two no longer share.
   // Explicit RoPE positions may differ from cache offsets and require position-aware PrepareQKV.
-  data.use_flash_attention_fast_decode = use_flash_attention && !disable_flash_decode_ && !parameters.is_first_prompt &&
-                                         parameters.sequence_length == 1 && parameters.kv_sequence_length > 0 &&
-                                         parameters.past_present_share_buffer && !is_inputs_quantized &&
-                                         !parameters.use_qk_norm && !parameters.is_windowed_kv_cache &&
-                                         (!parameters.do_rotary || data.position_ids == nullptr);
+  // Explicit query lengths need PrepareQKV as well, since an idle entry must not append a token.
+  data.use_flash_attention_fast_decode =
+      flash_attention_eligible &&
+      IsGQABackendPermitted(execution_phase, GQAReachableBackend::FlashFastDecode) &&
+      !disable_flash_decode_ && !parameters.is_first_prompt &&
+      query_seqlens_data == nullptr &&
+      parameters.sequence_length == 1 && parameters.kv_sequence_length > 0 &&
+      parameters.past_present_share_buffer && !is_inputs_quantized &&
+      !parameters.use_qk_norm && !parameters.is_windowed_kv_cache &&
+      (!parameters.do_rotary || data.position_ids == nullptr);
+  const bool use_flash_attention =
+      flash_attention_eligible &&
+      (data.use_flash_attention_fast_decode ||
+       IsGQABackendPermitted(execution_phase, GQAReachableBackend::Flash));
+  data.use_flash_attention = use_flash_attention;
 
   if (use_flash_attention) {
     // Flash-specific buffer sizes (softmax LSE and the optional split accumulators) come from the
@@ -904,6 +1088,8 @@ Status GroupQueryAttention<T, U>::ComputeInternal(OpKernelContext* context) cons
                                                  parameters.total_sequence_length,
                                                  parameters.kv_cache_capacity,
                                                  parameters.kv_cache_real_capacity,
+                                                 original_present_kv_cache_capacity,
+                                                 query_seqlens_data,
                                                  cuda_stream,
                                                  device_prop.maxThreadsPerBlock));
     DUMP_TENSOR_INIT();
@@ -930,6 +1116,7 @@ Status GroupQueryAttention<T, U>::ComputeInternal(OpKernelContext* context) cons
     // the bias row length (total_sequence_length) — mismatched under past/present buffer sharing.
     // Bias-carrying nodes take the unfused fallback below instead.
     bool use_memory_efficient_attention =
+        IsGQABackendPermitted(execution_phase, GQAReachableBackend::MemoryEfficient) &&
         IsGQAMemoryEfficientEligible<T>(parameters, sm, disable_memory_efficient_attention_,
                                         is_inputs_quantized, has_attention_bias, head_sink != nullptr);
     data.use_memory_efficient_attention = use_memory_efficient_attention;
@@ -986,6 +1173,7 @@ Status GroupQueryAttention<T, U>::ComputeInternal(OpKernelContext* context) cons
   // ---------------------------------------------------------------------
   IAllocatorUniquePtr<void> unfused_scratch;
   if (!data.use_xqa && !data.use_cudnn_sdpa && !data.use_flash_attention && !data.use_memory_efficient_attention &&
+      IsGQABackendPermitted(execution_phase, GQAReachableBackend::Unfused) &&
       !is_inputs_quantized && !parameters.use_smooth_softmax && head_sink == nullptr &&
       parameters.past_kv_format == AttentionQkvFormat::Q_K_V_BNSH) {
     data.use_unfused = true;
@@ -1006,7 +1194,46 @@ Status GroupQueryAttention<T, U>::ComputeInternal(OpKernelContext* context) cons
     data.unfused_q_bnsh = reinterpret_cast<CudaT*>(base + recipe.q_bnsh_offset_bytes);
     data.unfused_y_bnsh = reinterpret_cast<CudaT*>(base + recipe.y_bnsh_offset_bytes);
     data.unfused_workspace = reinterpret_cast<void*>(base + recipe.qk_offset_bytes);
+    if (recipe.v_scratch_bytes != 0) {
+      data.v = reinterpret_cast<CudaT*>(base + recipe.v_scratch_offset_bytes);
+    }
   }
+
+  if (kernel_options_->AllowDebugInfo()) {
+    const char* selected_backend = "none";
+    if (data.use_xqa) {
+      selected_backend = "xqa";
+    } else if (data.use_cudnn_sdpa) {
+      selected_backend = "cudnn";
+    } else if (data.use_flash_attention_fast_decode) {
+      selected_backend = "flash_fast_decode";
+    } else if (data.use_flash_attention) {
+      selected_backend = "flash";
+    } else if (data.use_memory_efficient_attention) {
+      selected_backend = "memory_efficient";
+    } else if (data.use_unfused) {
+      selected_backend = "unfused";
+    }
+    std::ostringstream dispatch_info;
+    dispatch_info << "GroupQueryAttentionDispatch Node=" << this->Node().Name()
+                  << " Policy=" << KernelDispatchPolicyName(dispatch_policy_)
+                  << " Phase=" << GQAExecutionPhaseName(execution_phase)
+                  << " PermittedBackends=" << static_cast<uint32_t>(GetGQAPermittedBackends(execution_phase))
+                  << " PastPresentShareBuffer=" << parameters.past_present_share_buffer
+                  << " SelectedBackend=" << selected_backend;
+    std::cout << dispatch_info.str() << std::endl;
+  }
+
+  ORT_RETURN_IF(
+      dispatch_policy_ != KernelDispatchPolicy::Auto &&
+          !data.use_xqa && !data.use_cudnn_sdpa &&
+          !data.use_flash_attention &&
+          !data.use_memory_efficient_attention && !data.use_unfused,
+      "GroupQueryAttention dispatch policy '",
+      KernelDispatchPolicyName(dispatch_policy_),
+      "' has no permitted route for the current ",
+      GQAExecutionPhaseName(execution_phase),
+      " workload.");
 
   if (kernel_options_->AllowDebugInfo()) {
     AttentionKernelDebugInfo debug_info;
@@ -1067,7 +1294,14 @@ Status GroupQueryAttention<T, U>::ComputeInternal(OpKernelContext* context) cons
   cublasHandle_t cublas = GetCublasHandle(context);
 
   if (data.use_cudnn_sdpa) {
-    ORT_RETURN_IF_ERROR(context->GetTempSpaceAllocator(&data.allocator));
+    data.allocator = Info().GetAllocator(OrtMemType::OrtMemTypeDefault);
+    if (!data.allocator) {
+      ORT_RETURN_IF_ERROR(context->GetTempSpaceAllocator(&data.allocator));
+    }
+    auto* compute_stream = GetComputeStream(context);
+    data.scratch_allocator = [this, compute_stream](size_t bytes) {
+      return this->GetScratchBuffer<void>(bytes, compute_stream);
+    };
     data.cudnn_handle = static_cast<void*>(GetCudnnHandle(context));
   }
 
@@ -1076,7 +1310,7 @@ Status GroupQueryAttention<T, U>::ComputeInternal(OpKernelContext* context) cons
 
   if (windowed_present_key != nullptr) {
     // Attention ran against the staging cache; keep only the entries the sliding window can still
-    // reach. evict_counts[b] = max(0, min(P, C) + S - C) is exactly where that tail starts. The rows
+    // reach. evict_counts[b] = max(0, min(P, C) + Q_valid - C) is where that tail starts. The rows
     // are already in their final (possibly quantized) form.
     const int row_bytes = static_cast<int>(dense_head_size * sizeof(U));
     ORT_RETURN_IF_ERROR(LaunchCopyKvCacheWindow(
@@ -1084,7 +1318,7 @@ Status GroupQueryAttention<T, U>::ComputeInternal(OpKernelContext* context) cons
         parameters.batch_size, parameters.kv_num_heads,
         /*src_capacity=*/staged_cache_capacity, /*dst_capacity=*/windowed_cache_capacity,
         /*rows=*/windowed_cache_capacity, /*src_offsets=*/data.evict_counts,
-        row_bytes, Stream(context)));
+        row_bytes, Stream(context), query_seqlens_data));
   }
   return Status::OK();
 }

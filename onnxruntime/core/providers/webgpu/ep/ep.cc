@@ -5,6 +5,7 @@
 
 #include "allocator.h"
 #include "factory.h"
+#include "profiler.h"
 #include "sync_stream.h"
 
 #include "core/framework/run_options.h"
@@ -12,7 +13,9 @@
 #include "core/session/onnxruntime_run_options_config_keys.h"
 #include "core/session/plugin_ep/ep_kernel_registration.h"
 #include "core/providers/webgpu/webgpu_execution_provider.h"
+#include "core/providers/webgpu/quantization/quantize_linear.h"
 
+#include "ep/api.h"
 #include "ep/get_capability_utils.h"
 
 namespace onnxruntime {
@@ -39,6 +42,8 @@ Ep::Ep(std::unique_ptr<IExecutionProvider> impl, Factory& factory, const OrtLogg
   SetDynamicOptions = nullptr;  // Not implemented
   OnRunStart = OnRunStartImpl;
   OnRunEnd = OnRunEndImpl;
+  // OrtEp::CreateProfiler and OrtEpApi profiling functions were introduced in ORT 1.25.
+  CreateProfiler = (::onnxruntime::ep::CurrentOrtApiVersion() >= 25) ? CreateProfilerImpl : nullptr;
   CreateAllocator = CreateAllocatorImpl;
   CreateSyncStreamForDevice = CreateSyncStreamForDeviceImpl;
   GetDefaultMemoryDevice = GetDefaultMemoryDeviceImpl;
@@ -149,6 +154,21 @@ OrtStatus* ORT_API_CALL Ep::GetCapabilityImpl(OrtEp* this_ptr, const OrtGraph* g
       }
     }
 
+    if (node.GetOperatorType() == "QuantizeLinear" && node.GetDomain() == kOnnxDomain) {
+      bool precision_supported = true;
+      for (const auto& attr : node.GetAttributes()) {
+        if (attr.GetName() == "precision") {
+          int64_t precision = 0;
+          RETURN_IF_ERROR(attr.GetValue(precision));
+          precision_supported = IsQuantizeLinearPrecisionSupported(precision);
+          break;
+        }
+      }
+      if (!precision_supported) {
+        continue;
+      }
+    }
+
     candidate_nodes.push_back(node);
     tentative_candidate_nodes.push_back(node);
   }
@@ -223,8 +243,10 @@ OrtStatus* ORT_API_CALL Ep::ShouldConvertDataLayoutForOpImpl(_In_ OrtEp* this_pt
 OrtStatus* ORT_API_CALL Ep::OnRunStartImpl(_In_ OrtEp* this_ptr,
                                            _In_ const OrtRunOptions* run_options) noexcept {
   EXCEPTION_TO_RETURNED_STATUS_BEGIN
+  auto* ep = static_cast<Ep*>(this_ptr);
   onnxruntime::RunOptions options{};
-  // currently only option "gpu_graph_id" is used
+  // The profiler callback activates both session-level and run-level profiling.
+  options.enable_profiling = ep->active_profilers_.load(std::memory_order_acquire) > 0;
   auto graph_annotation_str = Api().ort.GetRunConfigEntry(run_options, kOrtRunOptionsConfigCudaGraphAnnotation);
   if (graph_annotation_str != nullptr) {
     auto status = options.config_options.AddConfigEntry(kOrtRunOptionsConfigCudaGraphAnnotation, graph_annotation_str);
@@ -233,7 +255,6 @@ OrtStatus* ORT_API_CALL Ep::OnRunStartImpl(_In_ OrtEp* this_ptr,
                                     status.ErrorMessage().c_str());
     }
   }
-  auto* ep = static_cast<Ep*>(this_ptr);
   auto status = ep->EpImpl()->OnRunStart(options);
   if (!status.IsOK()) {
     return Api().ort.CreateStatus(static_cast<OrtErrorCode>(status.Code()),
@@ -243,12 +264,23 @@ OrtStatus* ORT_API_CALL Ep::OnRunStartImpl(_In_ OrtEp* this_ptr,
   EXCEPTION_TO_RETURNED_STATUS_END
 }
 
+OrtStatus* ORT_API_CALL Ep::CreateProfilerImpl(OrtEp* this_ptr, OrtEpProfilerImpl** profiler) noexcept {
+  EXCEPTION_TO_RETURNED_STATUS_BEGIN
+  auto* ep = static_cast<Ep*>(this_ptr);
+  auto impl = ep->EpImpl()->GetProfiler();
+  *profiler = impl ? new Profiler(std::move(impl), ep->active_profilers_) : nullptr;
+  return nullptr;
+  EXCEPTION_TO_RETURNED_STATUS_END
+}
+
 OrtStatus* ORT_API_CALL Ep::OnRunEndImpl(_In_ OrtEp* this_ptr,
                                          _In_ const OrtRunOptions* /*run_options*/,
                                          _In_ bool sync_stream) noexcept {
   EXCEPTION_TO_RETURNED_STATUS_BEGIN
   auto* ep = static_cast<Ep*>(this_ptr);
-  auto status = ep->EpImpl()->OnRunEnd(sync_stream, {});
+  onnxruntime::RunOptions options{};
+  options.enable_profiling = ep->active_profilers_.load(std::memory_order_acquire) > 0;
+  auto status = ep->EpImpl()->OnRunEnd(sync_stream, options);
   if (!status.IsOK()) {
     return Api().ort.CreateStatus(static_cast<OrtErrorCode>(status.Code()),
                                   status.ErrorMessage().c_str());

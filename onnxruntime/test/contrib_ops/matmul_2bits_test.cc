@@ -21,6 +21,7 @@
 #include "core/session/onnxruntime_session_options_config_keys.h"
 #include "test/common/cuda_op_test_utils.h"
 #include "test/common/tensor_op_test_utils.h"
+#include "test/contrib_ops/matmul_nbits_prepack_sharing_test_util.h"
 #include "test/unittest_util/framework_test_utils.h"
 #include "test/providers/provider_test_utils.h"
 #include "test/unittest_util/graph_transform_test_builder.h"
@@ -61,6 +62,7 @@ struct TestOptions2Bits {
 
   // Run the node on the CUDA EP instead of the default (CPU / WebGPU) set.
   bool use_cuda{false};
+  bool disable_cpu_ep_fallback{false};
 
   std::optional<float> output_abs_error{};
   std::optional<float> output_rel_error{};
@@ -79,7 +81,8 @@ struct TestOptions2Bits {
 }
 
 template <typename T1>
-void RunTest2Bits(const TestOptions2Bits& opts) {
+void RunTest2Bits(const TestOptions2Bits& opts,
+                  std::vector<std::unique_ptr<IExecutionProvider>>&& explicit_eps = {}) {
   SCOPED_TRACE(opts);
   ASSERT_FALSE(opts.has_typed_zero_point && !opts.has_zero_point);
 
@@ -230,6 +233,19 @@ void RunTest2Bits(const TestOptions2Bits& opts) {
     test.SetOutputRelErr("Y", *opts.output_rel_error);
   }
 
+  if (opts.disable_cpu_ep_fallback) {
+    SessionOptions session_options;
+    session_options.use_per_session_threads = false;
+    ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+    test.Config(session_options);
+  }
+
+  if (!explicit_eps.empty()) {
+    test.ConfigEps(std::move(explicit_eps));
+    test.RunWithConfig();
+    return;
+  }
+
   std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
   if (opts.use_cuda) {
 #ifdef USE_CUDA
@@ -255,6 +271,18 @@ void RunTest2Bits(const TestOptions2Bits& opts) {
     test.ConfigEps(std::move(execution_providers));
     test.RunWithConfig();
   }
+#ifdef USE_WEBGPU
+  if constexpr (std::is_same<T1, MLFloat16>::value) {
+    // FP16 WebGPU cases must execute too; an unused OpTester traps in Debug
+    // and silently omits coverage in Release.
+    execution_providers.push_back(DefaultWebGpuExecutionProvider());
+    SessionOptions session_options;
+    ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+    test.Config(session_options);
+    test.ConfigEps(std::move(execution_providers));
+    test.RunWithConfig();
+  }
+#endif
 }
 
 template <typename AType, int M, int N, int K, int block_size, int accuracy_level = 0>
@@ -807,10 +835,7 @@ TEST(MatMul2Bits, Float32_2b_FloatZP_VaryingPerBlock) {
       .RunWithConfig();
 }
 
-// Dynamic (non-constant) ZP test — verifies that the PrePack dynamic-ZP guard
-// (prefer_lut_gemm_ && has_zp_arg_ && !has_zp_input_) correctly falls back to
-// the unpacked dequant path instead of silently ignoring the zero points.
-TEST(MatMul2Bits, Float32_2b_FloatZP_DynamicZP) {
+static void TestLutGemmRuntimeQuantizationParameters(bool constant_scales, bool constant_zp) {
   const int64_t M = 1, N = 128, K = 128, block_size = 32;
   if (!MlasIsLutGemmAvailable(static_cast<size_t>(N), static_cast<size_t>(K), 2,
                               static_cast<size_t>(block_size))) {
@@ -887,22 +912,29 @@ TEST(MatMul2Bits, Float32_2b_FloatZP_DynamicZP) {
 
   test.AddInput<float>("A", {M, K}, input0_fp32_vals, false);
   test.AddInput<uint8_t>("B", {q_cols, k_blocks, q_rows / k_blocks}, input1_vals, true);
-  test.AddInput<float>("scales", {N, k_blocks}, scales, true);
-  // is_initializer=false: ZP is a dynamic runtime input, not a constant
-  test.AddInput<float>("zero_points", {N, k_blocks}, float_zp, false);
+  test.AddInput<float>("scales", {N, k_blocks}, scales, constant_scales);
+  test.AddInput<float>("zero_points", {N, k_blocks}, float_zp, constant_zp);
 
   test.AddOutput<float>("Y", {M, N}, expected_vals);
   test.SetOutputAbsErr("Y", 0.1f);
   test.SetOutputRelErr("Y", 0.02f);
 
-  // LUT GEMM enabled, but ZP is dynamic — PrePack should skip LUT packing
-  // and fall through to the unpacked dequant path at Compute() time.
   SessionOptions so;
   ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsMlasLutGemm, "1"));
 
+  size_t prepacked_weights = 0;
   test.Config(so)
       .ConfigEp(DefaultCpuExecutionProvider())
-      .RunWithConfig();
+      .RunWithConfig(&prepacked_weights);
+  EXPECT_EQ(prepacked_weights, 0u);
+}
+
+TEST(MatMul2Bits, Float32_2b_FloatZP_DynamicZP) {
+  TestLutGemmRuntimeQuantizationParameters(/*constant_scales=*/true, /*constant_zp=*/false);
+}
+
+TEST(MatMul2Bits, Float32_2b_FloatZP_DynamicScales) {
+  TestLutGemmRuntimeQuantizationParameters(/*constant_scales=*/false, /*constant_zp=*/true);
 }
 
 // Float ZP fallback test — exercises the non-LUT dequant path by NOT enabling the LUT session option
@@ -1296,6 +1328,38 @@ TEST(MatMul2Bits, MLFloat16_2b_Uint8ZP_Accuracy4) {
       .RunWithConfig();
 }
 
+TEST(MatMul2Bits, RuntimeQuantizationParameters) {
+  constexpr int64_t N = 16;
+  // Include block size 16 to exercise the unpacked fallback even on native INT2 platforms.
+  for (int64_t K : {16, 32, 64, 128}) {
+    const bool native_available = MlasIsQNBitGemmAvailable(QBits, static_cast<size_t>(K), SQNBIT_CompInt8);
+    // One block per column. Each packed weight is 3, so (3 - 1) * 0.5 = 1.
+    std::vector<uint8_t> weights(N * K / 4, 0xFF);
+    for (bool constant_scales : {false, true}) {
+      for (bool constant_zp : {false, true}) {
+        SCOPED_TRACE(testing::Message() << "K=" << K << " constant_scales=" << constant_scales
+                                        << " constant_zp=" << constant_zp);
+        OpTester test("MatMulNBits", 1, kMSDomain);
+        test.AddAttribute<int64_t>("K", K);
+        test.AddAttribute<int64_t>("N", N);
+        test.AddAttribute<int64_t>("block_size", K);
+        test.AddAttribute<int64_t>("bits", QBits);
+        test.AddAttribute<int64_t>("accuracy_level", 4);
+        test.AddInput<float>("A", {1, K}, std::vector<float>(K, 1.0f));
+        test.AddInput<uint8_t>("B", {N, 1, K / 4}, weights, true);
+        test.AddInput<float>("scales", {N, 1}, std::vector<float>(N, 0.5f), constant_scales);
+        test.AddInput<uint8_t>("zero_points", {N, 1}, std::vector<uint8_t>(N, 1), constant_zp);
+        test.AddOutput<float>("Y", {1, N}, std::vector<float>(N, static_cast<float>(K)));
+
+        const auto mode = native_available && constant_scales && constant_zp
+                              ? PrepackSharingMode::kAddInitializer
+                              : PrepackSharingMode::kAddInitializerExpectNoPrepack;
+        CheckSharedPrepackedWeights(test, mode, {N, 1, K / 4}, weights);
+      }
+    }
+  }
+}
+
 TEST(MatMul2Bits, Float32_2b_Accuracy0) {
   TestMatMul2BitsTyped<float, 1, 1, 16, 16, 0>();
   TestMatMul2BitsTyped<float, 1, 2, 16, 16, 0>();
@@ -1519,6 +1583,28 @@ TEST(MatMul2Bits, Float32_2b_BlkLen32_Accuracy0) {
   TestMatMul2BitsTyped<float, 100, 32, 128, 32, 0>();
   TestMatMul2BitsTyped<float, 100, 288, 256, 32, 0>();
 }
+
+#ifdef USE_WEBGPU
+TEST(MatMulNBits, WebGpu_DP4A_KParallel_Int2) {
+  for (bool has_zero_point : {false, true}) {
+    TestOptions2Bits opts{};
+    opts.M = 65;
+    opts.N = 32;
+    opts.K = 2048;
+    opts.accuracy_level = 4;
+    opts.disable_cpu_ep_fallback = true;
+    opts.has_zero_point = has_zero_point;
+    opts.has_bias = true;
+    opts.output_abs_error = 0.1f;
+    opts.output_rel_error = 0.02f;
+    auto ep = DefaultWebGpuExecutionProvider();
+    if (!ep) GTEST_SKIP() << "WebGPU unavailable.";
+    std::vector<std::unique_ptr<IExecutionProvider>> eps;
+    eps.push_back(std::move(ep));
+    RunTest2Bits<float>(opts, std::move(eps));
+  }
+}
+#endif
 
 #if defined(USE_WEBGPU) && !defined(ORT_USE_EP_API_ADAPTERS)
 
