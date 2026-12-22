@@ -24,13 +24,13 @@ ONNXRuntime works on Node.js v16.x+ (recommend v20.x+) or Electron v15.x+ (recom
 
 The following table lists the supported versions of ONNX Runtime Node.js binding provided with pre-built binaries.
 
-| EPs/Platforms | Windows x64        | Windows arm64      | Linux x64          | Linux arm64        | MacOS x64          | MacOS arm64        |
-| ------------- | ------------------ | ------------------ | ------------------ | ------------------ | ------------------ | ------------------ |
-| CPU           | ✔️                 | ✔️                 | ✔️                 | ✔️                 | ✔️                 | ✔️                 |
-| WebGPU        | ✔️ <sup>\[1]</sup> | ✔️ <sup>\[1]</sup> | ✔️ <sup>\[1]</sup> | ❌ <sup>\[2]</sup> | ✔️ <sup>\[1]</sup> | ✔️ <sup>\[1]</sup> |
-| DirectML      | ✔️                 | ✔️                 | ❌                 | ❌                 | ❌                 | ❌                 |
-| CUDA          | ❌                 | ❌                 | ✔️<sup>\[3]</sup>  | ❌                 | ❌                 | ❌                 |
-| CoreML        | ❌                 | ❌                 | ❌                 | ❌                 | ✔️                 | ✔️                 |
+| EPs/Platforms | Windows x64        | Windows arm64      | Linux x64          | Linux arm64        | MacOS arm64        |
+| ------------- | ------------------ | ------------------ | ------------------ | ------------------ | ------------------ |
+| CPU           | ✔️                 | ✔️                 | ✔️                 | ✔️                 | ✔️                 |
+| WebGPU        | ✔️ <sup>\[1]</sup> | ✔️ <sup>\[1]</sup> | ✔️ <sup>\[1]</sup> | ❌ <sup>\[2]</sup> | ✔️ <sup>\[1]</sup> |
+| DirectML      | ✔️                 | ✔️                 | ❌                 | ❌                 | ❌                 |
+| CUDA          | ❌                 | ❌                 | ✔️<sup>\[3]</sup>  | ❌                 | ❌                 |
+| CoreML        | ❌                 | ❌                 | ❌                 | ❌                 | ✔️                 |
 
 - \[1]: WebGPU support is currently experimental.
 - \[2]: WebGPU support is not available on Linux arm64 yet in the pre-built binaries.
