@@ -245,6 +245,17 @@ Status LinearAttention::ComputeInternal(ComputeContext& context) const {
                      update_rule_ == LinearAttentionUpdateRule::GatedDelta);
   ORT_RETURN_IF(needs_decay && decay == nullptr, "decay input required for gated/gated_delta update rules");
   ORT_RETURN_IF(needs_beta && beta == nullptr, "beta input required for delta/gated_delta update rules");
+  bool has_decay = false;
+  bool decay_broadcast_dk = false;
+  if (needs_decay) {
+    const auto& decay_shape = decay->Shape();
+    ORT_RETURN_IF_NOT(decay_shape.NumDimensions() == 3 && decay_shape[0] == batch_size && decay_shape[1] == seq_length,
+                      "decay must have shape (B, T, H_kv) or (B, T, H_kv * d_k) with the same B and T as query");
+    ORT_RETURN_IF_NOT(decay_shape[2] == kv_num_heads_ || decay_shape[2] == kv_num_heads_ * head_dim_k,
+                      "decay last dim must be H_kv or H_kv * d_k");
+    has_decay = true;
+    decay_broadcast_dk = decay_shape[2] == kv_num_heads_;
+  }
   bool beta_broadcast = false;
   if (needs_beta) {
     const auto& beta_shape = beta->Shape();
@@ -300,8 +311,6 @@ Status LinearAttention::ComputeInternal(ComputeContext& context) const {
                                    adapter.subgroupMaxSize >= 32 &&
                                    context.HasFeature(wgpu::FeatureName::SubgroupSizeControl);
 
-  const bool has_decay = decay != nullptr;
-  const bool decay_broadcast_dk = has_decay && decay->Shape().GetDims().back() == kv_num_heads_;
   // The small tile improved throughput on RTX 5080, Radeon RX 9070 XT, and the
   // Intel iGPU with 8-32 lane subgroups. Arc adapters with a 16-lane minimum
   // (such as Arc 140V) retain the larger generic tile.
@@ -340,6 +349,8 @@ Status LinearAttention::ComputeInternal(ComputeContext& context) const {
   // Clamp to workgroup_size since the shader assigns one thread per tile_v
   // column (threads with dk_idx >= TILE_V are idle for output/state writes).
   tile_v = std::min(tile_v, static_cast<int>(workgroup_size));
+  // The prepared prefill shader's subgroup alternating-bank indexing assumes TILE_V == 1.
+  ORT_ENFORCE(!use_prefill_shader || tile_v == 1, "Prepared LinearAttention prefill requires tile_v == 1");
 
   const int head_dim_v_vectorized = onnxruntime::narrow<int>(head_dim_v) / components;
   const int num_dv_tiles = (head_dim_v_vectorized + tile_v - 1) / tile_v;
@@ -347,7 +358,7 @@ Status LinearAttention::ComputeInternal(ComputeContext& context) const {
 
   bool has_initial_state = past_state != nullptr;
   bool initial_state_in_present_state = has_initial_state && past_state->DataRaw() == present_state->DataRaw();
-  bool has_beta = beta != nullptr;
+  bool has_beta = needs_beta;
 
   Tensor prepared;
   if (use_prefill_shader) {

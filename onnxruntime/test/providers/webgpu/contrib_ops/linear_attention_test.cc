@@ -179,6 +179,47 @@ TEST(WebGpuLinearAttentionTest, PrefillFloat16DimensionFallback) {
   RunPrefill<MLFloat16>(1, 17, 2, 2, 1, 128, 260, true);
 }
 
+TEST(WebGpuLinearAttentionTest, InvalidDecayShapeRejected) {
+  auto run_invalid_decay = [](const std::vector<int64_t>& decay_shape) {
+    auto ep = DefaultWebGpuExecutionProvider();
+    if (!ep) {
+      GTEST_SKIP() << "WebGPU is unavailable";
+    }
+    constexpr int64_t batch = 1;
+    constexpr int64_t sequence = 16;
+    constexpr int64_t heads = 2;
+    constexpr int64_t dk = 32;
+    constexpr int64_t dv = 4;
+    int64_t decay_elements = 1;
+    for (int64_t dim : decay_shape) {
+      decay_elements *= dim;
+    }
+
+    OpTester test("LinearAttention", 1, kMSDomain);
+    test.AddAttribute<std::string>("update_rule", "gated_delta");
+    test.AddAttribute<int64_t>("q_num_heads", heads);
+    test.AddAttribute<int64_t>("kv_num_heads", heads);
+    test.AddInput<float>("query", {batch, sequence, heads * dk}, std::vector<float>(batch * sequence * heads * dk, 0.1f));
+    test.AddInput<float>("key", {batch, sequence, heads * dk}, std::vector<float>(batch * sequence * heads * dk, 0.1f));
+    test.AddInput<float>("value", {batch, sequence, heads * dv}, std::vector<float>(batch * sequence * heads * dv, 0.1f));
+    test.AddOptionalInputEdge<float>();
+    test.AddInput<float>("decay", decay_shape, std::vector<float>(static_cast<size_t>(decay_elements), -0.1f));
+    test.AddInput<float>("beta", {batch, sequence, heads}, std::vector<float>(batch * sequence * heads, 0.5f));
+    test.AddOutput<float>("output", {batch, sequence, heads * dv}, std::vector<float>(batch * sequence * heads * dv, 0.0f));
+    test.AddOutput<float>("present_state", {batch, heads, dk, dv}, std::vector<float>(batch * heads * dk * dv, 0.0f));
+
+    SessionOptions options;
+    ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+    std::vector<std::unique_ptr<IExecutionProvider>> providers;
+    providers.push_back(std::move(ep));
+    test.Run(options, OpTester::ExpectResult::kExpectFailure, "decay", {}, nullptr, &providers);
+  };
+
+  run_invalid_decay({16, 2});             // rank 2
+  run_invalid_decay({1, 8, 2});           // T mismatch
+  run_invalid_decay({1, 16, 3});          // last dim neither H_kv nor H_kv * d_k
+}
+
 }  // namespace test
 }  // namespace onnxruntime
 

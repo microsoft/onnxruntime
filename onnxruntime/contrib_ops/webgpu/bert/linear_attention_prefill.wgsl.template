@@ -49,7 +49,8 @@ fn prefill_state_shared(local_idx: u32, workgroup_idx: u32) {
       var retrieved = subgroupAdd(state[j] * k);
       var preout = subgroupAdd(state[j] * q);
       if (PREFILL_SG_COUNT > 1u) {
-        // Alternating slots let the next token's barrier protect previous reads.
+        // Alternating banks let the next token's barrier protect previous reads
+        // (relies on host enforcing TILE_V == 1 for the prepared prefill path).
         let base = (t & 1u) * PREFILL_SG_COUNT * TILE_V + j;
         if (leader) {
           prefill_ret[base + slot * TILE_V] = retrieved;
