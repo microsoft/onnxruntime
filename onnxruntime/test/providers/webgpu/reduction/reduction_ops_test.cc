@@ -87,6 +87,105 @@ TEST(ReductionOpTest, ArgMinMax_WebGpu_Contiguous) {
   }
 }
 
+TEST(ReductionOpTest, ArgMinMax_WebGpu_Contiguous_Float16) {
+  constexpr int64_t rows = 6;
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const float infinity = std::numeric_limits<float>::infinity();
+  for (const bool is_max : {false, true}) {
+    const char* op = is_max ? "ArgMax" : "ArgMin";
+    SCOPED_TRACE(op);
+    for (const int64_t length : {128, 255, 256, 257, 1024}) {
+      SCOPED_TRACE(length);
+      const float extreme = is_max ? 5.0f : -5.0f;
+      std::vector<float> data;
+      data.reserve(static_cast<size_t>(rows * length));
+      for (int64_t i = 0; i < length; ++i) {
+        data.push_back(i == 1 || i == length - 1 ? extreme : 0.0f);
+      }
+      data.insert(data.end(), length, 7.0f);
+      data.push_back(nan);
+      data.insert(data.end(), length - 1, extreme);
+      for (int64_t i = 0; i < length; ++i) {
+        data.push_back(i == 1 ? nan : (i == 2 || i == length - 1 ? extreme : 0.0f));
+      }
+      data.insert(data.end(), length, is_max ? -infinity : infinity);
+      for (int64_t i = 0; i < length; ++i) {
+        data.push_back(i % 2 == 0 ? 0.0f : -0.0f);
+      }
+
+      for (const int64_t select_last : {0, 1}) {
+        SCOPED_TRACE(select_last);
+        const std::array<int64_t, rows> expected{
+            select_last ? length - 1 : 1,
+            select_last ? length - 1 : 0,
+            0,
+            select_last ? length - 1 : 2,
+            select_last ? length - 1 : 0,
+            select_last ? length - 1 : 0};
+        ConfigOptions provider_options;
+        ASSERT_STATUS_OK(provider_options.AddConfigEntry(webgpu::options::kValidationMode, "full"));
+        auto provider = WebGpuExecutionProviderWithOptions(provider_options);
+        if (!provider) {
+          GTEST_SKIP() << "WebGPU EP is not available";
+        }
+        SessionOptions session_options;
+        ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+        OpTester test(op, 13);
+        test.AddAttribute("axis", int64_t{-1});
+        test.AddAttribute("keepdims", int64_t{0});
+        test.AddAttribute("select_last_index", select_last);
+        test.AddInput<MLFloat16>("data", {rows, length}, FloatsToMLFloat16s(data));
+        test.AddOutput<int64_t>("reduced", {rows}, expected.data(), expected.size());
+        test.Config(session_options).ConfigEp(std::move(provider)).RunWithConfig();
+      }
+    }
+  }
+}
+
+TEST(ReductionOpTest, ArgMinMax_WebGpu_Contiguous_Int32) {
+  constexpr int64_t rows = 3;
+  for (const bool is_max : {false, true}) {
+    const char* op = is_max ? "ArgMax" : "ArgMin";
+    SCOPED_TRACE(op);
+    for (const int64_t length : {128, 256, 513}) {
+      SCOPED_TRACE(length);
+      const int32_t extreme = is_max ? 100 : -100;
+      std::vector<int32_t> data;
+      data.reserve(static_cast<size_t>(rows * length));
+      for (int64_t i = 0; i < length; ++i) {
+        data.push_back(i == 3 || i == length - 2 ? extreme : 0);
+      }
+      data.insert(data.end(), length, 42);
+      for (int64_t i = 0; i < length; ++i) {
+        data.push_back(is_max ? static_cast<int32_t>(i) : -static_cast<int32_t>(i));
+      }
+
+      for (const int64_t select_last : {0, 1}) {
+        SCOPED_TRACE(select_last);
+        const std::array<int64_t, rows> expected{
+            select_last ? length - 2 : 3,
+            select_last ? length - 1 : 0,
+            length - 1};
+        ConfigOptions provider_options;
+        ASSERT_STATUS_OK(provider_options.AddConfigEntry(webgpu::options::kValidationMode, "full"));
+        auto provider = WebGpuExecutionProviderWithOptions(provider_options);
+        if (!provider) {
+          GTEST_SKIP() << "WebGPU EP is not available";
+        }
+        SessionOptions session_options;
+        ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+        OpTester test(op, 13);
+        test.AddAttribute("axis", int64_t{1});
+        test.AddAttribute("keepdims", int64_t{0});
+        test.AddAttribute("select_last_index", select_last);
+        test.AddInput<int32_t>("data", {rows, length}, data);
+        test.AddOutput<int64_t>("reduced", {rows}, expected.data(), expected.size());
+        test.Config(session_options).ConfigEp(std::move(provider)).RunWithConfig();
+      }
+    }
+  }
+}
+
 TEST(ReductionOpTest, ReduceSum_WebGpu_EnableInt64) {
   OpTester test("ReduceSum", 13);
   test.AddInput<int64_t>("data", {3}, {10, 20, 30});

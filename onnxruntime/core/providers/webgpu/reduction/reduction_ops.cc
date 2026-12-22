@@ -308,11 +308,17 @@ Status ReduceSharedProgram::GenerateShaderCode(ShaderHelper& shader) const {
   const auto& input = shader.AddInput("_A", usage);
   const auto& output = shader.AddOutput("output", usage);
   const bool is_log_sum_exp = reduce_op_type_ == ReduceOpType::LogSumExp;
-  // Arg reductions compare input values but produce indices in a different type.
-  // f16 is accumulated in f32 so sums, sums of squares and products don't overflow f16's range.
+  const auto input_var_type = Inputs()[0].var_type;
+  const bool is_float_arg_reduce =
+      is_arg_reduce &&
+      (input_var_type == ProgramVariableDataType::Float32 || input_var_type == ProgramVariableDataType::Float16);
+  // Arg reductions compare input values (promoted to f32 for f16 to use IEEE NaN bit checks)
+  // while producing indices in output_value_t.
+  // Non-arg f16 reductions accumulate in f32 so sums, sums of squares and products don't overflow f16's range.
   const bool accumulate_in_f32 =
-      !is_arg_reduce && (is_log_sum_exp || Outputs()[0].var_type == ProgramVariableDataType::Float16);
-  const char* acc_type = is_arg_reduce ? "_A_value_t" : (accumulate_in_f32 ? "f32" : "output_value_t");
+      is_arg_reduce ? (input_var_type == ProgramVariableDataType::Float16)
+                    : (is_log_sum_exp || Outputs()[0].var_type == ProgramVariableDataType::Float16);
+  const char* acc_type = accumulate_in_f32 ? "f32" : (is_arg_reduce ? "_A_value_t" : "output_value_t");
   shader.AdditionalImplementation()
       << "alias acc_t = " << acc_type << ";\n"
       << "var<workgroup> aBestValues : array<acc_t, " << workgroup_size_ << ">;\n\n"
@@ -321,15 +327,24 @@ Status ReduceSharedProgram::GenerateShaderCode(ShaderHelper& shader) const {
       << "}\n";
   if (is_arg_reduce) {
     shader.AdditionalImplementation()
-        << "var<workgroup> aBestIndices : array<u32, " << workgroup_size_ << ">;\n"
-        << "fn is_nan(value: f32) -> bool {\n"
-        << "  return (bitcast<u32>(value) & 0x7fffffffu) > 0x7f800000u;\n"
-        << "}\n"
-        << "fn prefer(candidate: f32, index: u32, best: f32, best_index: u32) -> bool {\n"
-        << "  return !is_nan(candidate) && !is_nan(best) &&\n"
-        << "      (candidate " << (is_arg_max ? ">" : "<") << " best ||\n"
-        << "       (candidate == best && index " << (select_last_index ? ">" : "<") << " best_index));\n"
-        << "}\n";
+        << "var<workgroup> aBestIndices : array<u32, " << workgroup_size_ << ">;\n";
+    if (is_float_arg_reduce) {
+      shader.AdditionalImplementation()
+          << "fn is_nan(value: f32) -> bool {\n"
+          << "  return (bitcast<u32>(value) & 0x7fffffffu) > 0x7f800000u;\n"
+          << "}\n"
+          << "fn prefer(candidate: acc_t, index: u32, best: acc_t, best_index: u32) -> bool {\n"
+          << "  return !is_nan(candidate) && !is_nan(best) &&\n"
+          << "      (candidate " << (is_arg_max ? ">" : "<") << " best ||\n"
+          << "       (candidate == best && index " << (select_last_index ? ">" : "<") << " best_index));\n"
+          << "}\n";
+    } else {
+      shader.AdditionalImplementation()
+          << "fn prefer(candidate: acc_t, index: u32, best: acc_t, best_index: u32) -> bool {\n"
+          << "  return candidate " << (is_arg_max ? ">" : "<") << " best ||\n"
+          << "      (candidate == best && index " << (select_last_index ? ">" : "<") << " best_index);\n"
+          << "}\n";
+    }
   }
 
   // Tree-reduces each invocation's bestValue across the workgroup. Afterwards aBestValues[0] holds
@@ -568,24 +583,11 @@ Status ReduceKernel<allow_multi_axes>::ComputeInternal(ComputeContext& context) 
   // Short rows can already expose enough parallelism across outputs; avoid the
   // per-row workgroup and barrier overhead until the reduction is long enough.
   constexpr size_t kArgMinMaxMinReduceSize = 256;
-  constexpr uint32_t kArgMinMaxWorkgroupSize = 128;
-  static_assert(kArgMinMaxWorkgroupSize > 0 && kArgMinMaxMinReduceSize >= kArgMinMaxWorkgroupSize &&
-                (kArgMinMaxWorkgroupSize & (kArgMinMaxWorkgroupSize - 1)) == 0);
-  if (add_suffix && are_axes_innermost && input_tensor->IsDataType<float>() &&
-      !is_input_empty && reduce_size >= kArgMinMaxMinReduceSize) {
-    const uint32_t total_workgroups = static_cast<uint32_t>(output_size);
-    ReduceSharedProgram program(name_ + "Shared", reduce_op_type, kArgMinMaxWorkgroupSize, ReduceSharedStage::Single);
-    program.CacheHint(select_last_index_, kArgMinMaxWorkgroupSize, static_cast<int>(ReduceSharedStage::Single))
-        .AddInput({input_tensor, ProgramTensorMetadataDependency::TypeAndRank})
-        .AddOutput({context.Output(0, output_shape), ProgramTensorMetadataDependency::TypeAndRank})
-        .SetWorkgroupSize(kArgMinMaxWorkgroupSize)
-        .SetDispatchGroupSize(total_workgroups)
-        .AddUniformVariables({{static_cast<uint32_t>(reduce_size)},
-                              {1u},
-                              {total_workgroups}});
-    return context.RunProgram(program);
-  }
-  bool use_naive_reduction = name_ == "ArgMin" || name_ == "ArgMax" || (reduce_size < 32 && output_size > 1024) ||
+  const bool is_arg_reduce = add_suffix;
+  const bool can_use_shared_arg_reduce =
+      is_arg_reduce && are_axes_innermost && !is_input_empty && reduce_size >= kArgMinMaxMinReduceSize;
+  bool use_naive_reduction = (is_arg_reduce && !can_use_shared_arg_reduce) ||
+                             (reduce_size < 32 && output_size > 1024) ||
                              (!are_axes_innermost && reduce_size <= kReduceNaiveMaxReduceSize &&
                               output_size > kReduceNaiveMinOutputSize) ||
                              is_input_empty || input_tensor->Shape().NumDimensions() == 0;
@@ -699,10 +701,10 @@ Status ReduceKernel<allow_multi_axes>::ComputeInternal(ComputeContext& context) 
       return context.RunProgram(stage2);
     }
 
-    auto workgroup_size = output_size == 1 ? static_cast<uint32_t>(256) : static_cast<uint32_t>(WORKGROUP_SIZE);
+    auto workgroup_size = output_size == 1 ? 256u : static_cast<uint32_t>(WORKGROUP_SIZE);
     const uint32_t total_workgroups = static_cast<uint32_t>(output_size);
     ReduceSharedProgram program(name_, reduce_op_type, workgroup_size, ReduceSharedStage::Single);
-    program.CacheHint(workgroup_size, static_cast<int>(ReduceSharedStage::Single))
+    program.CacheHint(select_last_index_, workgroup_size, static_cast<int>(ReduceSharedStage::Single))
         .AddInput({input_tensor, ProgramTensorMetadataDependency::TypeAndRank})
         .AddOutput({context.Output(0, output_shape), ProgramTensorMetadataDependency::TypeAndRank})
         .SetDispatchGroupSize(total_workgroups)
