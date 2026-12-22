@@ -559,8 +559,8 @@ TEST(MatMulNBits, Fp16_Int8_Cuda) {
   TestMatMul8BitsTyped<MLFloat16, 32, 1024, 1024, 128>(abs_error, rel_error);
 }
 
-// fp16 single-row decode (M = 1) with K a multiple of 512: the wide M1 kernel
-// (ORT_MATMUL_NBITS_8BIT_M1_WIDE, on by default). Covers each column/unroll instantiation.
+// fp16 single-row decode (M = 1) with K a multiple of 512: the wide M1 kernel. Covers both column
+// counts, and K with and without a remainder after the 4-step unroll.
 // TryMatMul8Bits only forwards N % 8 == 0 to the M1 kernels (other N take the dequantize + GEMM
 // path), so every case below is a multiple of 8; the small N cover grids of a few warps.
 // Outputs are O(1) (sums of K products of N(0, 0.25) values); the tolerance is a few fp16 ulps of that.

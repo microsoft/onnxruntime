@@ -7,7 +7,6 @@
 #include <cuda_fp16.h>
 
 #include <cstdint>
-#include <cstdlib>
 #include <type_traits>
 
 #include "core/providers/cuda/cu_inc/common.cuh"
@@ -330,14 +329,7 @@ bool TryMatMul8BitsM1(T* output, const T* a_data, const uint8_t* b_data_quant, c
                       const uint8_t* zero_points, int n, int k, int block_size, size_t shared_mem_per_block,
                       cudaStream_t stream) {
   if constexpr (std::is_same_v<T, half>) {
-    // ORT_MATMUL_NBITS_8BIT_M1_WIDE=0 keeps the original kernel (A/B comparison). std::getenv rather
-    // than the platform env-var helper, whose header clashes with provider_api.h macros here.
-    static const bool use_wide = [] {
-      const char* v = std::getenv("ORT_MATMUL_NBITS_8BIT_M1_WIDE");
-      return v == nullptr || std::atoi(v) != 0;
-    }();
-    if (use_wide &&
-        TryMatMul8BitsM1Wide(output, a_data, b_data_quant, scales_data, zero_points, n, k, block_size, stream)) {
+    if (TryMatMul8BitsM1Wide(output, a_data, b_data_quant, scales_data, zero_points, n, k, block_size, stream)) {
       return true;
     }
   }
