@@ -13,6 +13,7 @@
 #include "core/framework/session_state.h"
 #include "core/graph/model.h"
 #include "core/optimizer/optimizer_execution_frame.h"
+#include "core/providers/cpu/controlflow/utils.h"
 #include "core/session/IOBinding.h"
 #include "core/session/inference_session.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
@@ -127,6 +128,19 @@ class PrngDestructionCount final : public OpKernel {
   }
 };
 
+class CapturePrng final : public controlflow::IControlFlowKernel {
+ public:
+  explicit CapturePrng(const OpKernelInfo& info) : IControlFlowKernel(info) {}
+
+  Status SetupSubgraphExecutionInfo(const SessionState&, const std::string&, const SessionState&) override {
+    return Status::OK();
+  }
+
+  Status Compute(OpKernelContext*) const override {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Opaque capture should be rejected before execution.");
+  }
+};
+
 class OpaqueReuseTest : public testing::Test {
  protected:
   static void SetUpTestSuite() {
@@ -162,6 +176,12 @@ class OpaqueReuseTest : public testing::Test {
     destruction_count.Input(0, "dependency", "Sample from the preceding state transition", "tensor(float)");
     destruction_count.Output(0, "count", "Objects already destroyed before this kernel", "tensor(int64)");
     schemas.push_back(destruction_count);
+    OpSchema capture("CapturePrng", __FILE__, __LINE__);
+    capture.SetDomain(kPrngDomain).SinceVersion(1);
+    capture.Attr("body", "Subgraph capturing an outer PRNG state", ONNX_NAMESPACE::AttributeProto::GRAPH);
+    capture.Output(0, "state", "Updated PRNG state", "T");
+    capture.TypeConstraint("T", {"opaque(ort.test.prng,State)"}, "Test-only PRNG state");
+    schemas.push_back(capture);
     RegisterGenerate<TestPrng, TestPrng>(schemas, "Generate");
     RegisterGenerate<TestPrng, TestPrng>(schemas, "GenerateCopy", false);
     RegisterGenerate<TestPrng, TestPrng>(schemas, "GenerateRepeatedInput", true, true);
@@ -191,6 +211,14 @@ class OpaqueReuseTest : public testing::Test {
     ASSERT_STATUS_OK(registry_->RegisterCustomKernel(
         destruction_count_def, [](FuncManager&, const OpKernelInfo& info, std::unique_ptr<OpKernel>& kernel) {
           kernel = std::make_unique<PrngDestructionCount>(info);
+          return Status::OK();
+        }));
+    KernelDefBuilder capture_def;
+    capture_def.SetName("CapturePrng").SetDomain(kPrngDomain).SinceVersion(1).Provider(kCpuExecutionProvider);
+    capture_def.TypeConstraint("T", DataTypeImpl::GetType<TestPrng>());
+    ASSERT_STATUS_OK(registry_->RegisterCustomKernel(
+        capture_def, [](FuncManager&, const OpKernelInfo& info, std::unique_ptr<OpKernel>& kernel) {
+          kernel = std::make_unique<CapturePrng>(info);
           return Status::OK();
         }));
     model_ = std::make_unique<Model>(
@@ -876,29 +904,24 @@ TEST_F(OpaqueReuseTest, GraphInputOutputAliasRejectsImplicitCapture) {
 
 TEST_F(OpaqueReuseTest, GraphInputOutputAliasRejectsSoleImplicitCapture) {
   auto& graph = model_->MainGraph();
-  graph.SetInputs({&State("s0"), &Scalar("condition", ONNX_NAMESPACE::TensorProto_DataType_BOOL)});
-  auto& if_node = graph.AddNode("capture_state", "If", "", {&Scalar("condition", ONNX_NAMESPACE::TensorProto_DataType_BOOL)},
-                                {&State("s1")});
-  for (const char* name : {"then_branch", "else_branch"}) {
-    ONNX_NAMESPACE::GraphProto branch;
-    branch.set_name(name);
-    auto& generate = *branch.add_node();
-    generate.set_op_type("Generate");
-    generate.set_domain(kPrngDomain);
-    generate.add_input("s0");
-    generate.add_output("branch_sample");
-    generate.add_output("branch_state");
-    auto& output = *branch.add_output();
-    output.set_name("branch_state");
-    output.mutable_type()->CopyFrom(DataTypeImpl::GetType<TestPrng>()->GetTypeProto());
-    if_node.AddAttribute(name, branch);
-  }
+  graph.SetInputs({&State("s0")});
+  auto& capture = graph.AddNode("capture_state", "CapturePrng", "", {}, {&State("s1")}, nullptr, kPrngDomain);
+  ONNX_NAMESPACE::GraphProto body;
+  body.set_name("capture_body");
+  auto& generate = *body.add_node();
+  generate.set_op_type("Generate");
+  generate.set_domain(kPrngDomain);
+  generate.add_input("s0");
+  generate.add_output("sample");
+  generate.add_output("next_state");
+  auto& output = *body.add_output();
+  output.set_name("next_state");
+  output.mutable_type()->CopyFrom(*DataTypeImpl::GetType<TestPrng>()->GetTypeProto());
+  capture.AddAttribute("body", body);
 
   auto session = Initialize({"s1"});
   OrtValue state = PrngValue(42);
-  OrtValue condition;
-  CreateMLValue<bool>(CPUAllocator::DefaultInstance(), {}, {true}, &condition);
-  const NameMLValMap feeds{{"s0", state}, {"condition", condition}};
+  const NameMLValMap feeds{{"s0", state}};
   std::vector<OrtValue> fetches{state};
 
   const auto status = session->Run(RunOptions{}, feeds, {"s1"}, &fetches);
