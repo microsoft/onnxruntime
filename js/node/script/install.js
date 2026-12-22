@@ -36,8 +36,10 @@ globalAgentBootstrap();
 //
 // --onnxruntime-node-install=cuda12       Force install the CUDA EP binaries for CUDA 12.
 //
+// --onnxruntime-node-install=cuda13       Force install the CUDA EP binaries for CUDA 13.
+//
 // --onnxruntime-node-install-cuda         Force install the CUDA EP binaries.
-//                                         (deprecated, use --onnxruntime-node-install=cuda12)
+//                                         (deprecated, use --onnxruntime-node-install=cuda12 or cuda13)
 //
 // --onnxruntime-node-install-cuda=skip    Skip the installation of the CUDA EP binaries.
 //                                         (deprecated, use --onnxruntime-node-install=skip)
@@ -59,7 +61,7 @@ globalAgentBootstrap();
  *   --onnxruntime-node-install
  *
  * - string: the installation flag is set to a specific value:
- *   --onnxruntime-node-install=cuda12
+ *   --onnxruntime-node-install=cuda12 or --onnxruntime-node-install=cuda13
  */
 const INSTALL_FLAG = parseInstallFlag();
 
@@ -81,15 +83,12 @@ if (INSTALL_FLAG === undefined) {
 const PLATFORM = `${os.platform()}/${os.arch()}`;
 let INSTALL_MANIFEST_NAMES = INSTALL_METADATA.requirements[PLATFORM] ?? [];
 
-// if installation is specified explicitly, validate the manifest
 if (typeof INSTALL_FLAG === 'string') {
-  const installations = INSTALL_FLAG.split(',').map((x) => x.trim());
-  for (const installation of installations) {
-    if (INSTALL_MANIFEST_NAMES.indexOf(installation) === -1) {
-      throw new Error(`Invalid installation: ${installation} for platform: ${PLATFORM}`);
-    }
+  INSTALL_MANIFEST_NAMES = INSTALL_FLAG.split(',').map((x) => x.trim());
+  // Both variants install the same filenames.
+  if (INSTALL_MANIFEST_NAMES.includes('cuda12') && INSTALL_MANIFEST_NAMES.includes('cuda13')) {
+    throw new Error('Cannot install cuda12 and cuda13 together.');
   }
-  INSTALL_MANIFEST_NAMES = installations;
 }
 
 const BIN_FOLDER = path.join(__dirname, '..', 'bin/napi-v6', PLATFORM);
