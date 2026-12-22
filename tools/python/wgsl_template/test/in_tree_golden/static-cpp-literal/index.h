@@ -44,6 +44,34 @@ template <>
 Status ApplyTemplate<"math/subgroup_matrix_gemm_8x16x16.wgsl.template">(ShaderHelper& shader_helper, TemplateParameter<"math/subgroup_matrix_gemm_8x16x16.wgsl.template">::type params);
 
 //
+// Template: math/subgroup_matrix_gemm_staged_8x16x16.wgsl.template
+//
+
+template <>
+struct TemplateParameter<"math/subgroup_matrix_gemm_staged_8x16x16.wgsl.template"> {
+  using type = struct {
+    int param_has_c;
+    int param_sg_grid_m;
+    int param_sg_grid_n;
+    int param_sg_mat_count_m;
+    int param_sg_mat_count_n;
+    int param_sg_mat_k;
+    int param_sg_mat_m;
+    int param_sg_mat_n;
+    int param_tile_k;
+    int param_trans_a;
+    int param_trans_b;
+    const ShaderVariableHelper* var_input_a;
+    const ShaderVariableHelper* var_input_b;
+    const ShaderVariableHelper* var_input_c;
+    const ShaderVariableHelper* var_output;
+  };
+};
+
+template <>
+Status ApplyTemplate<"math/subgroup_matrix_gemm_staged_8x16x16.wgsl.template">(ShaderHelper& shader_helper, TemplateParameter<"math/subgroup_matrix_gemm_staged_8x16x16.wgsl.template">::type params);
+
+//
 // Template: math/subgroup_matrix_matmul.wgsl.template
 //
 

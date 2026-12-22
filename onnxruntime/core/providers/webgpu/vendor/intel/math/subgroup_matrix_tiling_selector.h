@@ -24,6 +24,20 @@ constexpr uint32_t kMaxScratchElems = 16384;
 SubgroupMatrixTilingSelector CreateSubgroupMatrixTilingSelector(
     const ComputeContextBase& context);
 
+// Shared-memory staged tiling (tile_k > 0) for kernels that support it (the
+// subgroup-matrix Gemm and MatMul). Returns nullopt when the problem is better served by
+// the direct-load tiling of CreateSubgroupMatrixTilingSelector. Empty on
+// non-Intel devices.
+SubgroupMatrixTilingSelector CreateSubgroupMatrixStagedTilingSelector(
+    const ComputeContextBase& context);
+
+// The policy behind that selector, keyed on the architecture string alone so it
+// can be checked without a device. Returns a tile_k > 0 tiling for an M x N x K
+// problem over batch independent tile grids, or nullopt where the direct tiling
+// applies. The caller still checks the tiling with IsStagedTilingSupported.
+std::optional<SubgroupMatrixTiling> SelectStagedTiling(std::string_view arch, uint32_t M, uint32_t N, uint32_t K,
+                                                       uint32_t batch);
+
 // Conv counterpart: Conv scratch budget (also stages the im2col A tile) and a
 // Conv-only heuristic, no pretuned table.
 SubgroupMatrixTilingSelector CreateSubgroupMatrixConvTilingSelector(
