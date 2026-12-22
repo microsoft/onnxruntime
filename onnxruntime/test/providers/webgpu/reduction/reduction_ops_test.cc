@@ -18,6 +18,9 @@
 #include "test/util/include/default_providers.h"
 
 #ifdef USE_WEBGPU
+#if !defined(ORT_USE_EP_API_ADAPTERS)
+#include "core/providers/webgpu/webgpu_context.h"
+#endif
 #include "core/providers/webgpu/webgpu_provider_options.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
 #endif
@@ -88,6 +91,19 @@ TEST(ReductionOpTest, ArgMinMax_WebGpu_Contiguous) {
 }
 
 TEST(ReductionOpTest, ArgMinMax_WebGpu_Contiguous_Float16) {
+#if defined(ORT_USE_EP_API_ADAPTERS)
+  GTEST_SKIP() << "This test cannot query shader-f16 through the plugin provider.";
+#else
+  {
+    auto probe_provider = DefaultWebGpuExecutionProvider();
+    if (!probe_provider) {
+      GTEST_SKIP() << "WebGPU EP is not available";
+    }
+    const auto& context = webgpu::WebGpuContextFactory::GetContext(probe_provider->GetDeviceId());
+    if (!context.DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
+      GTEST_SKIP() << "WebGPU shader-f16 is not available";
+    }
+  }
   constexpr int64_t rows = 6;
   const float nan = std::numeric_limits<float>::quiet_NaN();
   const float infinity = std::numeric_limits<float>::infinity();
@@ -140,6 +156,7 @@ TEST(ReductionOpTest, ArgMinMax_WebGpu_Contiguous_Float16) {
       }
     }
   }
+#endif
 }
 
 TEST(ReductionOpTest, ArgMinMax_WebGpu_Contiguous_Int32) {

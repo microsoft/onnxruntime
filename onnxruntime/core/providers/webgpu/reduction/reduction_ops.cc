@@ -582,10 +582,16 @@ Status ReduceKernel<allow_multi_axes>::ComputeInternal(ComputeContext& context) 
   }
   // Short rows can already expose enough parallelism across outputs; avoid the
   // per-row workgroup and barrier overhead until the reduction is long enough.
+  // When output_size is already large, require a longer row before switching to
+  // per-row workgroups so barrier overhead does not outweigh coalescing gains.
   constexpr size_t kArgMinMaxMinReduceSize = 256;
+  constexpr size_t kArgMinMaxLargeOutputMinReduceSize = 512;
+  constexpr size_t kArgMinMaxLargeOutputSize = 1024;
   const bool is_arg_reduce = add_suffix;
+  const size_t arg_min_reduce_size =
+      output_size >= kArgMinMaxLargeOutputSize ? kArgMinMaxLargeOutputMinReduceSize : kArgMinMaxMinReduceSize;
   const bool can_use_shared_arg_reduce =
-      is_arg_reduce && are_axes_innermost && !is_input_empty && reduce_size >= kArgMinMaxMinReduceSize;
+      is_arg_reduce && are_axes_innermost && !is_input_empty && reduce_size >= arg_min_reduce_size;
   bool use_naive_reduction = (is_arg_reduce && !can_use_shared_arg_reduce) ||
                              (reduce_size < 32 && output_size > 1024) ||
                              (!are_axes_innermost && reduce_size <= kReduceNaiveMaxReduceSize &&
@@ -701,7 +707,11 @@ Status ReduceKernel<allow_multi_axes>::ComputeInternal(ComputeContext& context) 
       return context.RunProgram(stage2);
     }
 
-    auto workgroup_size = output_size == 1 ? 256u : static_cast<uint32_t>(WORKGROUP_SIZE);
+    const auto& limits = context.DeviceLimits();
+    const bool supports_256_workgroup =
+        limits.maxComputeWorkgroupSizeX >= 256u && limits.maxComputeInvocationsPerWorkgroup >= 256u;
+    const uint32_t workgroup_size =
+        (output_size == 1 && supports_256_workgroup) ? 256u : static_cast<uint32_t>(WORKGROUP_SIZE);
     const uint32_t total_workgroups = static_cast<uint32_t>(output_size);
     ReduceSharedProgram program(name_, reduce_op_type, workgroup_size, ReduceSharedStage::Single);
     program.CacheHint(select_last_index_, workgroup_size, static_cast<int>(ReduceSharedStage::Single))
