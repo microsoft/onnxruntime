@@ -1,10 +1,11 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-// Combines the splits of FlashAttentionPagedDecodeMatrix in f32, one workgroup per query head and token. The
+// Combines dense and paged matrix decode splits in f32, one workgroup per query head and token. The
 // order depends only on the split index, so the result does not depend on the number of splits.
 
 #param head_size_param
+#param indirect_split
 #param num_heads_param
 #use .getByOffset .setByOffset
 
@@ -26,8 +27,12 @@ $MAIN {
   let t = row % uniforms.new_sequence_length;
   let col = local_idx % cols;
   let ph = local_idx / cols;
+#if indirect_split
+  let n = split_range[2];
+#else
   let n = uniforms.num_splits;
-  let base = row * n;
+#endif
+  let base = row * uniforms.num_splits;
   var m = neg_max;
   for (var i = ph; i < n; i += phases) {
     m = max(m, metadata.getByOffset(base + i).x);

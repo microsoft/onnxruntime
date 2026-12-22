@@ -44,7 +44,7 @@ Status LaunchCausalConvProjectionKernel(
     int kernel_size, int dilation, int input_width, int channel_offset,
     int state_length, bool state_channels_last, bool apply_silu,
     T* state_update = nullptr, int state_update_capacity = 0,
-    const int64_t* active_rows = nullptr);
+    const int64_t* active_rows = nullptr, const int32_t* tree_parent_ids = nullptr);
 
 // Fused causal depthwise conv1d + activation + state management.
 // One thread block per (batch, channel). For decode (L=1), this is a simple

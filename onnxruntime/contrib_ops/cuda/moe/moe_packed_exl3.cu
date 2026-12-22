@@ -1943,18 +1943,21 @@ Status LaunchMoEPackedExl3Tiles(
     bool use_prefill_64,
     bool use_prefill_128,
     void* prefill_act_ws,
-    size_t prefill_act_ws_bytes) {
-  if (gguf_quant::IsCptcType(params.gate_type)) {
+    size_t prefill_act_ws_bytes,
+    bool fc2_out_scratch) {
+  if (gguf_quant::IsCptcMoEAnyType(params.gate_type)) {
     return LaunchMoEPackedCptcTiles<CudaT>(
         stream, input, gate_bank, up_bank, down_bank, sorted_routes, tiles, d_num_tiles, launch_tiles, params,
         fc1_out, fc2_out, gate_ptrs, up_ptrs, down_ptrs, use_prefill_tiles, use_prefill_64, use_prefill_128,
-        prefill_act_ws, prefill_act_ws_bytes);
+        prefill_act_ws, prefill_act_ws_bytes, fc2_out_scratch);
   }
   ORT_RETURN_IF_NOT(MoEPackedExl3Supported(params), "MoEPacked: unsupported EXL3 expert configuration");
   if (launch_tiles <= 0) return Status::OK();
+  // The FC1 prefill pipe packs activations into fc2_out, so it is disabled when fc2_out holds earlier results.
   const size_t fc2_out_bytes =
-      static_cast<size_t>(params.num_rows) * static_cast<size_t>(params.k) *
-      static_cast<size_t>(params.hidden_size) * sizeof(CudaT);
+      fc2_out_scratch ? static_cast<size_t>(params.num_rows) * static_cast<size_t>(params.k) *
+                            static_cast<size_t>(params.hidden_size) * sizeof(CudaT)
+                      : 0;
   ORT_RETURN_IF_ERROR(Exl3DispatchBits(params.gate_type, [&](auto bits) {
     return LaunchExl3Fc1<CudaT, decltype(bits)::value>(stream, input, gate_bank, up_bank, gate_ptrs, up_ptrs,
                                                        sorted_routes, tiles, d_num_tiles, launch_tiles, params,
@@ -1972,11 +1975,11 @@ Status LaunchMoEPackedExl3Tiles(
 template Status LaunchMoEPackedExl3Tiles<half>(
     cudaStream_t, const half*, const uint8_t*, const uint8_t*, const uint8_t*, const int*, const MoEPackedTile*,
     const int*, int, const MoEPackedParams&, half*, half*, const uint8_t* const*, const uint8_t* const*,
-    const uint8_t* const*, bool, bool, bool, void*, size_t);
+    const uint8_t* const*, bool, bool, bool, void*, size_t, bool);
 template Status LaunchMoEPackedExl3Tiles<__nv_bfloat16>(
     cudaStream_t, const __nv_bfloat16*, const uint8_t*, const uint8_t*, const uint8_t*, const int*,
     const MoEPackedTile*, const int*, int, const MoEPackedParams&, __nv_bfloat16*, __nv_bfloat16*,
-    const uint8_t* const*, const uint8_t* const*, const uint8_t* const*, bool, bool, bool, void*, size_t);
+    const uint8_t* const*, const uint8_t* const*, const uint8_t* const*, bool, bool, bool, void*, size_t, bool);
 
 }  // namespace cuda
 }  // namespace contrib
