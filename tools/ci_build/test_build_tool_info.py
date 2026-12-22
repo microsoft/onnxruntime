@@ -2,6 +2,7 @@
 # Licensed under the MIT License.
 
 import copy
+import errno
 import hashlib
 import io
 import os
@@ -12,7 +13,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import DEFAULT, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -40,6 +41,54 @@ UNSUPPORTED_CASES = (
 class TestBuildToolInfo(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "Requires Windows cmd.exe")
     def test_windows_vcpkg_bootstrap_with_spaces_in_cold_cache_path(self):
+        self.check_windows_vcpkg_bootstrap()
+
+    @unittest.skipUnless(os.name == "nt", "Requires Windows cmd.exe")
+    def test_windows_vcpkg_retries_transient_cache_rename_failure(self):
+        denied = PermissionError(errno.EACCES, "Access is denied", None, 5)
+        with (
+            patch("os.replace", wraps=os.replace, side_effect=[denied, DEFAULT]) as replace,
+            patch("time.sleep") as sleep,
+        ):
+            self.check_windows_vcpkg_bootstrap()
+        self.assertEqual(replace.call_count, 2)
+        sleep.assert_called_once_with(1)
+
+    @unittest.skipUnless(os.name == "nt", "Requires Windows cmd.exe")
+    def test_windows_vcpkg_reuses_concurrently_populated_cache(self):
+        denied = PermissionError(errno.EACCES, "Access is denied", None, 5)
+        real_replace = os.replace
+
+        def concurrent_populate(src, dst):
+            real_replace(src, dst)
+            # Simulate another job completing the cache before our rename succeeded.
+            dst_path = Path(str(dst).removeprefix("\\\\?\\"))
+            (dst_path / "vcpkg.exe").write_text("bootstrapped\n", encoding="utf-8")
+            dst_path.with_suffix(".complete").touch()
+            raise denied
+
+        with (
+            patch("os.replace", side_effect=concurrent_populate) as replace,
+            patch("time.sleep") as sleep,
+        ):
+            self.check_windows_vcpkg_bootstrap()
+        self.assertEqual(replace.call_count, 1)
+        sleep.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt", "Requires Windows cmd.exe")
+    def test_windows_vcpkg_propagates_persistent_cache_rename_failure(self):
+        failures = [PermissionError(errno.EACCES, "Sharing violation", None, 32) for _ in range(5)]
+        with (
+            patch("os.replace", side_effect=failures) as replace,
+            patch("time.sleep") as sleep,
+            self.assertRaises(PermissionError) as error,
+        ):
+            self.check_windows_vcpkg_bootstrap()
+        self.assertIs(error.exception, failures[-1])
+        self.assertEqual(replace.call_count, 5)
+        self.assertEqual(sleep.call_count, 4)
+
+    def check_windows_vcpkg_bootstrap(self):
         installer = (
             Path(__file__).resolve().parents[2] / ".github" / "actions" / "setup-build-tools" / "install_build_tools.py"
         )
@@ -72,6 +121,14 @@ class TestBuildToolInfo(unittest.TestCase):
             metadata = copy.deepcopy(build_tool_info._BUILD_TOOL_INFO)
             metadata["vcpkg"]["sha512"] = sha512
             run = subprocess.run
+            bootstrap_cwds = []
+
+            def fake_run(command, **kwargs):
+                if command[0] == "cmd":
+                    bootstrap_cwds.append(Path(kwargs["cwd"]))
+                    return run(command, **kwargs)
+                return None
+
             with (
                 patch.dict(os.environ, env),
                 patch.object(sys, "path", sys.path.copy()),
@@ -79,12 +136,11 @@ class TestBuildToolInfo(unittest.TestCase):
                 patch("platform.machine", return_value="AMD64"),
                 patch.object(build_tool_info, "_BUILD_TOOL_INFO", metadata),
                 patch("urllib.request.urlopen", return_value=archive),
-                patch(
-                    "subprocess.run",
-                    side_effect=lambda command, **kwargs: run(command, **kwargs) if command[0] == "cmd" else None,
-                ),
+                patch("subprocess.run", side_effect=fake_run),
             ):
                 runpy.run_path(str(installer))
+            if bootstrap_cwds:
+                self.assertEqual(bootstrap_cwds, [vcpkg_dir])
             self.assertEqual((vcpkg_dir / "vcpkg.exe").read_text().strip(), "bootstrapped")
             self.assertTrue(vcpkg_dir.with_suffix(".complete").is_file())
 

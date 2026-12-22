@@ -134,6 +134,42 @@ def extract(archive, destination):
         run("tar", "-xf", archive, "-C", destination)
 
 
+def remove_tree_with_retry(path, attempts=5):
+    for attempt in range(1, attempts + 1):
+        try:
+            shutil.rmtree(long_path(path))
+            return
+        except FileNotFoundError:
+            return
+        except PermissionError as e:
+            if getattr(e, "winerror", None) not in (5, 32) or attempt == attempts:
+                raise
+            print(f"::warning::Failed to remove {path} on attempt {attempt}: {e}. Retrying...")
+            time.sleep(attempt)
+
+
+def replace_dir_with_retry(src, dst, tool, marker, attempts=5):
+    for attempt in range(1, attempts + 1):
+        if dst.is_dir() and marker.exists():
+            print(f"Found cached {tool} populated concurrently at: {dst}")
+            return False
+        if dst.exists():
+            remove_tree_with_retry(dst, attempts=attempts)
+            marker.unlink(missing_ok=True)
+        try:
+            os.replace(long_path(src), long_path(dst))
+            return True
+        except PermissionError as e:
+            if dst.is_dir() and marker.exists():
+                print(f"Found cached {tool} populated concurrently at: {dst}")
+                return False
+            if getattr(e, "winerror", None) not in (5, 32) or attempt == attempts:
+                raise
+            print(f"::warning::Failed to rename {tool} cache directory on attempt {attempt}: {e}. Retrying...")
+            time.sleep(attempt)
+    return False
+
+
 def cache_tool(tool, version, url, sha512, root_name, prepare=None):
     tool_dir = TOOL_CACHE / tool / version / ARCH_KEY
     marker = tool_dir.parent / f"{ARCH_KEY}.complete"
@@ -148,13 +184,15 @@ def cache_tool(tool, version, url, sha512, root_name, prepare=None):
         root = staging / root_name
         if not root.is_dir():
             raise SystemExit(f"Extracted {tool} directory not found: {root}")
-        if prepare:
+        # Rename before running `prepare` (e.g., bootstrap-vcpkg.bat) on Windows so newly
+        # downloaded/executed binaries are not held open by Defender/AV during the rename.
+        if prepare and PLATFORM != "windows":
             prepare(root)
-        if tool_dir.exists():
-            shutil.rmtree(long_path(tool_dir))
-        marker.unlink(missing_ok=True)
-        os.replace(long_path(root), long_path(tool_dir))
-        marker.write_text("")
+        # Re-check in case a concurrent runner finished populating tool_dir while we extracted.
+        if replace_dir_with_retry(root, tool_dir, tool, marker):
+            if prepare and PLATFORM == "windows":
+                prepare(tool_dir)
+            marker.write_text("")
     finally:
         archive.unlink(missing_ok=True)
         if staging.exists():
