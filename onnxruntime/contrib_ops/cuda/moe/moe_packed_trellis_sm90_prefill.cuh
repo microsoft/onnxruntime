@@ -74,6 +74,17 @@ __device__ __forceinline__ float RoundTrip(float v) {
   return ToF32<CudaT>(FromF32<CudaT>(v));
 }
 
+// value * 2^shift * channel_scale * expert_scale, with expert_scale = expert_mantissa * 2^expert_exp (frexpf). The
+// powers of two are combined in one ldexpf, so no intermediate overflows or underflows unless the result does. Folding
+// an extreme expert scale into svh first can overflow to inf (and 0 * inf turns zero activations into NaN), and the
+// result must not change when a power of two moves between svh and the expert scale.
+__device__ __forceinline__ float ScaleTrellisOutput(float value, int shift, float channel_scale, float expert_mantissa,
+                                                    int expert_exp) {
+  int channel_exp = 0;
+  const float channel_mantissa = frexpf(channel_scale, &channel_exp);
+  return ldexpf(value * channel_mantissa * expert_mantissa, shift + channel_exp + expert_exp);
+}
+
 template <typename CudaT>
 __device__ __forceinline__ CudaT EvalGated(float g_raw, float u_raw, bool situ, float situ_beta,
                                            float situ_linear_beta) {
@@ -398,8 +409,9 @@ __global__ void __launch_bounds__(256) FusedSwiGluAndRotateFc2Kernel(
   const uint8_t* g_svh = gate_bank + static_cast<int64_t>(e) * gate_stride + gate_tile_bytes + 2 * hidden;
   const uint8_t* u_svh = up_bank + static_cast<int64_t>(e) * up_stride + gate_tile_bytes + 2 * hidden;
   const uint8_t* d_suh = down_bank + static_cast<int64_t>(e) * down_stride + down_tile_bytes;
-  const float gu_sc = (gate_up_scales != nullptr) ? __ldg(gate_up_scales + e) : 1.0f;
-  const float base_out = (kUseRowShift ? 0.25f : 1.0f) * trellis::kInvSqrt128 * gu_sc;
+  int gu_exp = 0;
+  const float gu_mant = frexpf((gate_up_scales != nullptr) ? __ldg(gate_up_scales + e) : 1.0f, &gu_exp);
+  const float base_out = (kUseRowShift ? 0.25f : 1.0f) * trellis::kInvSqrt128;
   const int g_unsh = kUseRowShift ? gate_unshifts[idx] : 0;
   const int u_unsh = kUseRowShift ? up_unshifts[idx] : 0;
 
@@ -424,17 +436,8 @@ __global__ void __launch_bounds__(256) FusedSwiGluAndRotateFc2Kernel(
       const int col = blk * 128 + lane + 32 * j;
       const float g_sc = base_out * gguf_cuda::Fp16ToFloatDev(gguf_cuda::ReadU16Dev(g_svh + 2 * col));
       const float u_sc = base_out * gguf_cuda::Fp16ToFloatDev(gguf_cuda::ReadU16Dev(u_svh + 2 * col));
-      float g_scaled, u_scaled;
-      if constexpr (kUseRowShift) {
-        int ge = 0, ue = 0;
-        const float gm = frexpf(g_sc, &ge);
-        const float um = frexpf(u_sc, &ue);
-        g_scaled = ldexpf(gv[j] * gm, ge + g_unsh);
-        u_scaled = ldexpf(uv[j] * um, ue + u_unsh);
-      } else {
-        g_scaled = gv[j] * g_sc;
-        u_scaled = uv[j] * u_sc;
-      }
+      const float g_scaled = ScaleTrellisOutput(gv[j], g_unsh, g_sc, gu_mant, gu_exp);
+      const float u_scaled = ScaleTrellisOutput(uv[j], u_unsh, u_sc, gu_mant, gu_exp);
       const CudaT a_q = EvalGated<CudaT>(g_scaled, u_scaled, situ, situ_beta, situ_linear_beta);
       act[j] = ToF32<CudaT>(a_q) * gguf_cuda::Fp16ToFloatDev(gguf_cuda::ReadU16Dev(d_suh + 2 * col));
     }
@@ -498,8 +501,9 @@ __global__ void __launch_bounds__(256) PostHadamardFc2Kernel(
   const int e = route_to_expert[idx];
   const int route_id = sorted_routes[idx];
   const uint8_t* d_svh = down_bank + static_cast<int64_t>(e) * down_stride + down_tile_bytes + 2 * (inter + blk * 128);
-  const float down_sc = (down_scales != nullptr) ? __ldg(down_scales + e) : 1.0f;
-  const float base_out = (kUseRowShift ? 0.25f : 1.0f) * trellis::kInvSqrt128 * down_sc;
+  int down_exp = 0;
+  const float down_mant = frexpf((down_scales != nullptr) ? __ldg(down_scales + e) : 1.0f, &down_exp);
+  const float base_out = (kUseRowShift ? 0.25f : 1.0f) * trellis::kInvSqrt128;
   const int unsh = kUseRowShift ? fc2_unshifts[idx] : 0;
 
   const GemmT* y_ptr = y_fc2_rot + static_cast<int64_t>(idx) * hidden + blk * 128;
@@ -513,15 +517,7 @@ __global__ void __launch_bounds__(256) PostHadamardFc2Kernel(
   for (int j = 0; j < 4; ++j) {
     const int col = lane + 32 * j;
     const float sc = base_out * gguf_cuda::Fp16ToFloatDev(gguf_cuda::ReadU16Dev(d_svh + 2 * col));
-    float val;
-    if constexpr (kUseRowShift) {
-      int se = 0;
-      const float sm = frexpf(sc, &se);
-      val = ldexpf(v[j] * sm, se + unsh);
-    } else {
-      val = v[j] * sc;
-    }
-    dst[col] = FromF32<CudaT>(val);
+    dst[col] = FromF32<CudaT>(ScaleTrellisOutput(v[j], unsh, sc, down_mant, down_exp));
   }
 }
 
