@@ -793,6 +793,280 @@ void FloatToActRow(const float* source, BFloat16* destination, int count) {
 
 }  // namespace
 
+// Cross-layer prestaging of streamed FP4 experts into pinned memory. Without registered expert banks a streamed wave
+// is first copied on the host into pinned staging while the DMA reads the previous wave, so each streamed byte costs
+// three DRAM transfers at once (the copy's read and write and the DMA's read), which bounds long-prompt prefill. A layer
+// that streams a large tile posts the next MoE layer's non-resident experts here. A worker copies them, in the order
+// that layer streams them, into one pinned buffer while the GPU runs the layers in between and DRAM is otherwise idle;
+// that layer's waves then only DMA. The buffer holds one job at a time: a job writes only after the DMAs queued before
+// it was posted, which include every read of the previous job, have completed. One instance serves a session; its
+// buffer is page-locked at load (Allocate).
+class QMoEStreamLookahead final {
+ public:
+  static constexpr int kBanks = 6;
+  struct Job {
+    const void* owner = nullptr;  // node the experts belong to; it cancels the job before releasing its banks
+    int device_id = 0;
+    int pool_threads = 0;  // copy on SharedSpinPool(pool_threads), or on the worker thread when 0
+    int num_experts = 0;
+    std::array<const uint8_t*, kBanks> sources{};  // bank b of expert e at sources[b] + e * bank_bytes[b]
+    std::array<size_t, kBanks> bank_bytes{};
+    std::vector<int32_t> experts;  // slot i holds experts[i]
+  };
+
+  static std::shared_ptr<QMoEStreamLookahead> ForScope(const void* scope) {
+    static std::mutex mutex;
+    static auto* instances = new std::map<const void*, std::weak_ptr<QMoEStreamLookahead>>();  // outlives exit
+    std::lock_guard<std::mutex> lock(mutex);
+    for (auto it = instances->begin(); it != instances->end();) {
+      it = it->second.expired() ? instances->erase(it) : std::next(it);
+    }
+    auto& entry = (*instances)[scope];
+    auto instance = entry.lock();
+    if (!instance) {
+      instance = std::make_shared<QMoEStreamLookahead>();
+      entry = instance;
+    }
+    return instance;
+  }
+
+  QMoEStreamLookahead() = default;
+  ~QMoEStreamLookahead() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      stop_ = true;
+      cancel_.store(true, std::memory_order_release);
+    }
+    cv_.notify_all();
+    if (worker_.joinable()) worker_.join();
+    int prev_dev = -1;
+    const bool restore_dev = device_id_ >= 0 && cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != device_id_;
+    if (restore_dev) static_cast<void>(cudaSetDevice(device_id_));
+    if (last_read_ != nullptr) {
+      static_cast<void>(cudaEventSynchronize(last_read_));
+      static_cast<void>(cudaEventDestroy(last_read_));
+    }
+    if (posted_ != nullptr) static_cast<void>(cudaEventDestroy(posted_));
+    if (base_ != nullptr) {
+      auto ledger = GetCudaHostPinnedMemoryBudget();
+      if (ledger) ledger->BeginFreeAllocated(buffer_bytes_);
+      const bool ok = cudaFreeHost(base_) == cudaSuccess;
+      if (ledger) ledger->FinishFreeAllocated(buffer_bytes_, ok);
+    }
+    static_cast<void>(cudaGetLastError());
+    if (restore_dev) static_cast<void>(cudaSetDevice(prev_dev));
+  }
+
+  // Main thread, once the DMAs that read the current job are queued on `copy_stream`: waits for the current job's
+  // worker, then starts `job`. Returns false when nothing was posted.
+  bool Post(Job&& job, cudaStream_t copy_stream) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (failed_ || base_ == nullptr || job.experts.empty()) return false;
+    idle_cv_.wait(lock, [&] { return !running_.load(std::memory_order_acquire); });
+    if (failed_) return false;  // the previous job hit a CUDA error
+    if (posted_ == nullptr) {
+      if (cudaEventCreateWithFlags(&posted_, cudaEventDisableTiming) != cudaSuccess ||
+          cudaEventCreateWithFlags(&last_read_, cudaEventDisableTiming) != cudaSuccess) {
+        static_cast<void>(cudaGetLastError());
+        failed_ = true;
+        return false;
+      }
+    }
+    if (job.device_id != device_id_) return false;
+    if (cudaEventRecord(posted_, copy_stream) != cudaSuccess) {
+      static_cast<void>(cudaGetLastError());
+      failed_ = true;
+      return false;
+    }
+    constexpr size_t kAlign = 256;
+    size_t per_expert = 0;
+    for (const size_t bytes : job.bank_bytes) per_expert += bytes;
+    const size_t usable = buffer_bytes_ > kBanks * kAlign ? buffer_bytes_ - kBanks * kAlign : 0;
+    const int slots = per_expert == 0 ? 0 : static_cast<int>(std::min(job.experts.size(), usable / per_expert));
+    if (slots == 0) return false;
+    size_t offset = 0;
+    for (int b = 0; b < kBanks; ++b) {
+      bank_offset_[b] = offset;
+      bank_bytes_[b] = job.bank_bytes[b];
+      offset = (offset + static_cast<size_t>(slots) * job.bank_bytes[b] + kAlign - 1) / kAlign * kAlign;
+    }
+    slot_of_.assign(static_cast<size_t>(job.num_experts), -1);
+    for (int s = 0; s < slots; ++s) slot_of_[static_cast<size_t>(job.experts[s])] = s;
+    owner_ = job.owner;
+    job_ = std::move(job);
+    job_slots_ = slots;
+    ready_.store(0, std::memory_order_relaxed);
+    cancel_.store(false, std::memory_order_relaxed);
+    running_.store(true, std::memory_order_release);
+    pending_ = true;
+    if (!worker_.joinable()) worker_ = std::thread([this] { Loop(); });
+    cv_.notify_one();
+    return true;
+  }
+
+  // Stops `owner`'s job after its current batch and waits for the worker; its slots are not used afterwards.
+  void Cancel(const void* owner) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (owner == nullptr || owner_ != owner) return;
+    cancel_.store(true, std::memory_order_release);
+    idle_cv_.wait(lock, [&] { return !running_.load(std::memory_order_acquire); });
+    owner_ = nullptr;
+  }
+
+  // Marks the reads of the buffer queued so far on `copy_stream`; the destructor waits for them.
+  void RecordReads(cudaStream_t copy_stream) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (last_read_ != nullptr && cudaEventRecord(last_read_, copy_stream) != cudaSuccess) {
+      static_cast<void>(cudaGetLastError());
+    }
+  }
+
+  // Allocates the buffer on the calling thread, once: at load, from the first eligible layer. Page-locking a large
+  // buffer then reliably succeeds, while a failed cudaHostAlloc can leave the driver unable to map this process's later
+  // pinned allocations (seen on Windows, where it then fails them with "resource already mapped"), so no allocation is
+  // attempted while a prefill runs. A failure leaves prestaging off, and the waves keep their per-wave staging.
+  void Allocate(size_t bytes, int device_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (base_ != nullptr || failed_ || bytes == 0) return;
+    device_id_ = device_id;
+    auto ledger = GetCudaHostPinnedMemoryBudget();
+    CudaDeviceMemoryBudget::Reservation reservation;
+    try {
+      if (ledger) reservation = ledger->ReserveAllocated(bytes);
+    } catch (const std::exception& ex) {
+      std::fprintf(stderr, "QMoEOffload stream lookahead off: pinned budget: %s\n", ex.what());
+      failed_ = true;
+      return;
+    }
+    uint8_t* buffer = nullptr;
+    const cudaError_t err = cudaHostAlloc(reinterpret_cast<void**>(&buffer), bytes, cudaHostAllocPortable);
+    if (err != cudaSuccess || buffer == nullptr) {
+      static_cast<void>(cudaGetLastError());
+      std::fprintf(stderr, "QMoEOffload stream lookahead off: cudaHostAlloc(%zu MiB) failed: %s\n", bytes >> 20,
+                   cudaGetErrorString(err));
+      failed_ = true;
+      return;
+    }
+    if (reservation.Active()) reservation.Commit();
+    base_ = buffer;
+    buffer_bytes_ = bytes;
+  }
+  // The worker holds between batches while paused: the main thread's routing is on the critical path and shares the
+  // DRAM bandwidth the copies saturate. Never wait for the worker while paused.
+  void SetPaused(bool paused) noexcept { paused_.store(paused, std::memory_order_release); }
+
+  // Consumer view, on the main thread while `owner` owns the current job.
+  bool IsOwner(const void* owner) const noexcept { return owner != nullptr && owner_ == owner; }
+  int SlotOf(int expert) const noexcept {
+    return expert >= 0 && static_cast<size_t>(expert) < slot_of_.size() ? slot_of_[static_cast<size_t>(expert)] : -1;
+  }
+  // Waits until `slots` slots are staged; false when the job ended (cancelled or failed) first.
+  bool WaitReady(int slots, uint64_t* waited_ns) const noexcept {
+    if (ready_.load(std::memory_order_acquire) >= slots) return true;
+    const auto start = std::chrono::steady_clock::now();
+    bool ok = false;
+    for (;;) {
+      if (ready_.load(std::memory_order_acquire) >= slots) {
+        ok = true;
+        break;
+      }
+      if (!running_.load(std::memory_order_acquire)) {
+        ok = ready_.load(std::memory_order_acquire) >= slots;
+        break;
+      }
+      std::this_thread::yield();
+    }
+    if (waited_ns != nullptr) {
+      *waited_ns += static_cast<uint64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+    }
+    return ok;
+  }
+  // Valid after WaitReady returned true for a count above `slot`.
+  const uint8_t* SlotData(int bank, int slot) const noexcept {
+    return base_ + bank_offset_[bank] + static_cast<size_t>(slot) * bank_bytes_[bank];
+  }
+
+ private:
+  void Loop() {
+    for (;;) {
+      {
+        std::unique_lock<std::mutex> lock(mutex_);
+        cv_.wait(lock, [&] { return stop_ || pending_; });
+        if (stop_) return;
+        pending_ = false;
+      }
+      // The job, its slot count and the bank layout stay unchanged while running_ is set.
+      const Job& job = job_;
+      const bool ok = cudaSetDevice(job.device_id) == cudaSuccess && cudaEventSynchronize(posted_) == cudaSuccess;
+      if (ok) {
+        constexpr size_t kSliceBytes = size_t{128} << 10;
+        std::array<size_t, kBanks> slices{};
+        size_t tasks_per_expert = 0;
+        for (int b = 0; b < kBanks; ++b) {
+          slices[b] = std::max<size_t>(1, (job.bank_bytes[b] + kSliceBytes - 1) / kSliceBytes);
+          tasks_per_expert += slices[b];
+        }
+        for (int s0 = 0; s0 < job_slots_ && !cancel_.load(std::memory_order_acquire); s0 += kBatchExperts) {
+          while (paused_.load(std::memory_order_acquire) && !cancel_.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+          }
+          const int s1 = std::min(job_slots_, s0 + kBatchExperts);
+          auto copy = [&](ptrdiff_t task) noexcept {
+            const int slot = s0 + static_cast<int>(static_cast<size_t>(task) / tasks_per_expert);
+            size_t sub = static_cast<size_t>(task) % tasks_per_expert;
+            int b = 0;
+            while (sub >= slices[b]) sub -= slices[b++];
+            const size_t bytes = job.bank_bytes[b];
+            const size_t off = sub * kSliceBytes;
+            CopyToPinnedStaging(base_ + bank_offset_[b] + static_cast<size_t>(slot) * bytes + off,
+                                job.sources[b] + static_cast<size_t>(job.experts[slot]) * bytes + off,
+                                std::min(kSliceBytes, bytes - off));
+          };
+          const ptrdiff_t tasks = static_cast<ptrdiff_t>(static_cast<size_t>(s1 - s0) * tasks_per_expert);
+          if (job.pool_threads > 0) {
+            SharedSpinPool(job.pool_threads).ParallelFor(tasks, copy, 1);
+          } else {
+            for (ptrdiff_t t = 0; t < tasks; ++t) copy(t);
+          }
+          ready_.store(s1, std::memory_order_release);
+        }
+      }
+      if (!ok) static_cast<void>(cudaGetLastError());
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!ok) failed_ = true;
+        running_.store(false, std::memory_order_release);
+      }
+      idle_cv_.notify_all();
+    }
+  }
+
+  static constexpr int kBatchExperts = 8;
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  std::condition_variable idle_cv_;
+  std::thread worker_;
+  bool stop_ = false;
+  bool pending_ = false;
+  bool failed_ = false;
+  std::atomic<bool> paused_{false};
+  std::atomic<bool> running_{false};
+  std::atomic<bool> cancel_{false};
+  std::atomic<int> ready_{0};
+  Job job_;
+  int job_slots_ = 0;
+  const void* owner_ = nullptr;
+  std::vector<int> slot_of_;
+  std::array<size_t, kBanks> bank_offset_{};
+  std::array<size_t, kBanks> bank_bytes_{};
+  uint8_t* base_ = nullptr;
+  size_t buffer_bytes_ = 0;
+  int device_id_ = -1;
+  cudaEvent_t posted_ = nullptr;     // the worker writes after it
+  cudaEvent_t last_read_ = nullptr;  // the destructor frees after it
+};
+
 struct QMoEOffload::CpuWork {
   struct ExpertCall {
     int expert;
@@ -3519,7 +3793,83 @@ namespace {
 // hold the mutex while they use the backend, so it cannot be destroyed in between.
 std::mutex g_mapped_layers_mutex;
 std::map<std::pair<const void*, int64_t>, const QMoEOffload*> g_mapped_layers;
+
+// Nodes whose streamed experts QMoEStreamLookahead can prestage, by (session controller, layer index), so a layer can
+// post the next one's job. Entries are added at initialization and removed by the destructor; PostStreamLookahead
+// holds the mutex while it reads a node and posts its job, so the node cannot be destroyed in between.
+std::mutex g_stream_lookahead_mutex;
+std::map<std::pair<const void*, int64_t>, const QMoEOffload*> g_stream_lookahead_layers;
 }  // namespace
+
+bool QMoEOffload::StreamLookaheadEligible() const noexcept {
+  return nvfp4_mode_ && !int4_bank_mode_ && !int3_bank_mode_ && !int2_bank_mode_ && !expert_blocks_ &&
+         nvfp4_fc1_b_ == nullptr && nvfp4_fc1_w_ != nullptr && nvfp4_fc2_w_ != nullptr && nvfp4_fc1_s_ != nullptr &&
+         nvfp4_fc2_s_ != nullptr && stream_rows_ > 0 && resident_slots_ > 0 && !shared_primary_cache_ &&
+         peer_devices_.empty() && !EffectiveHasBoundedHostCache() &&
+         expert_slot_.size() == static_cast<size_t>(num_experts_);
+}
+
+size_t QMoEOffload::StreamLookaheadBufferBytes() const {
+  // ORT_QMOE_STREAM_LOOKAHEAD_MIB caps the pinned buffer (0 disables prestaging); by default 1/32 of the physical RAM,
+  // at most 1.5 GiB. A buffer smaller than a layer's non-resident set prestages the experts it holds.
+  static const size_t cap_bytes = [] {
+    const int64_t mib = ParseEnvironmentVariableWithDefault<int64_t>("ORT_QMOE_STREAM_LOOKAHEAD_MIB", -1);
+    if (mib >= 0) return static_cast<size_t>(mib) << 20;
+    uint64_t total = 0;
+#if defined(_WIN32)
+    MEMORYSTATUSEX mem_stat{};
+    mem_stat.dwLength = sizeof(mem_stat);
+    if (GlobalMemoryStatusEx(&mem_stat)) total = mem_stat.ullTotalPhys;
+#elif defined(__linux__)
+    const long pages = sysconf(_SC_PHYS_PAGES);
+    const long page_size = sysconf(_SC_PAGE_SIZE);
+    if (pages > 0 && page_size > 0) total = static_cast<uint64_t>(pages) * static_cast<uint64_t>(page_size);
+#endif
+    return static_cast<size_t>(std::min<uint64_t>(uint64_t{1536} << 20, total / 32));
+  }();
+  // Sized from this layer's non-resident set with a tenth of headroom: the layers of a model hold about as many
+  // resident experts each, and a larger set only leaves its last experts to the per-wave staging.
+  size_t per_expert = 0;
+  for (const size_t bytes : resident_bank_bytes_) per_expert += bytes;
+  const auto cold = static_cast<size_t>(
+      std::count_if(expert_slot_.begin(), expert_slot_.end(), [](int slot) { return slot < 0; }));
+  const size_t bytes = (cold + cold / 10) * per_expert;
+  return bytes == 0 ? 0 : std::min(cap_bytes, bytes + static_cast<size_t>(QMoEStreamLookahead::kBanks) * 256);
+}
+
+void QMoEOffload::PostStreamLookahead(cudaStream_t copy_stream) const {
+  if (!stream_lookahead_) return;
+  const void* scope = session_controller_.get();
+  // Held until the job is posted, so the next node cannot be destroyed in between.
+  std::lock_guard<std::mutex> lock(g_stream_lookahead_mutex);
+  const auto it = g_stream_lookahead_layers.upper_bound({scope, layer_index_});
+  if (it == g_stream_lookahead_layers.end() || it->first.first != scope) return;
+  const QMoEOffload* next = it->second;
+  if (next->device_id_ != device_id_ || !next->StreamLookaheadEligible()) return;
+  QMoEStreamLookahead::Job job;
+  job.owner = next;
+  job.device_id = device_id_;
+  job.pool_threads = (unified_cpu_service_ && cpu_threads_ > 0) ? cpu_threads_ : 0;
+  job.num_experts = next->num_experts_;
+  job.bank_bytes = next->resident_bank_bytes_;
+  job.sources = {static_cast<const uint8_t*>(next->nvfp4_fc1_w_->DataRaw()),
+                 static_cast<const uint8_t*>(next->nvfp4_fc2_w_->DataRaw()),
+                 static_cast<const uint8_t*>(next->nvfp4_fc1_s_->DataRaw()),
+                 static_cast<const uint8_t*>(next->nvfp4_fc2_s_->DataRaw()),
+                 reinterpret_cast<const uint8_t*>(next->nvfp4_fc1_g_ ? next->nvfp4_fc1_g_->Data<float>()
+                                                                     : next->default_global_scales_.data()),
+                 reinterpret_cast<const uint8_t*>(next->nvfp4_fc2_g_ ? next->nvfp4_fc2_g_->Data<float>()
+                                                                     : next->default_global_scales_.data())};
+  // Ascending expert ids, the order the next layer streams its experts in.
+  for (int e = 0; e < next->num_experts_; ++e) {
+    if (next->expert_slot_[static_cast<size_t>(e)] < 0) job.experts.push_back(e);
+  }
+  const size_t staged = job.experts.size();
+  if (stream_lookahead_->Post(std::move(job), copy_stream) && resident_log_) {
+    std::fprintf(stderr, "QMoEOffload lookahead post layer=%lld next=%lld experts=%zu\n",
+                 static_cast<long long>(layer_index_), static_cast<long long>(next->layer_index_), staged);
+  }
+}
 
 const std::vector<uint8_t>& QMoEOffload::PrefillKeepSet() const {
   std::call_once(prefill_keep_once_, [this] {
@@ -4140,6 +4490,14 @@ QMoEOffload::~QMoEOffload() {
       it = (it->second == this) ? g_mapped_layers.erase(it) : std::next(it);
     }
   }
+  {
+    std::lock_guard<std::mutex> lock(g_stream_lookahead_mutex);
+    for (auto it = g_stream_lookahead_layers.begin(); it != g_stream_lookahead_layers.end();) {
+      it = (it->second == this) ? g_stream_lookahead_layers.erase(it) : std::next(it);
+    }
+  }
+  // No job can be posted for this node any more; stop one that reads its banks.
+  if (stream_lookahead_) stream_lookahead_->Cancel(this);
 #if defined(_WIN32)
   if (!cpu_locked_experts_.empty()) {
     // The banks' mapping releases the locked pages; only the queued work and the process accounting remain.
@@ -5755,6 +6113,13 @@ void QMoEOffload::InitializeNvfp4Offload(const OpKernelInfo& info) {
       g_mapped_layers[{session_controller_.get(), layer_index_}] = this;
     }
 #endif
+    static const bool stream_lookahead_enabled =
+        ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_STREAM_LOOKAHEAD", 1) != 0;
+    if (stream_lookahead_enabled && session_controller_ && nvfp4_mode_) {
+      stream_lookahead_ = QMoEStreamLookahead::ForScope(session_controller_.get());
+      std::lock_guard<std::mutex> lock(g_stream_lookahead_mutex);
+      g_stream_lookahead_layers[{session_controller_.get(), layer_index_}] = this;
+    }
     if (nvfp4_mode_ && !mxfp4_mode_ && !int4_bank_mode_ && !int3_bank_mode_ &&
         nvfp4_fc1_w_ && nvfp4_fc1_s_ && nvfp4_fc2_w_ && nvfp4_fc2_s_) {
       const float* fc1_g_base = nvfp4_fc1_g_ ? nvfp4_fc1_g_->Data<float>() : default_global_scales_.data();
@@ -5873,6 +6238,10 @@ void QMoEOffload::InitializeNvfp4Offload(const OpKernelInfo& info) {
   }
   if (ssd_cache_slots_ > 0) {
     InitializeSsdStore();
+  }
+  // The prestaging buffer is page-locked at load, by the first eligible layer (see QMoEStreamLookahead::Allocate).
+  if (stream_lookahead_ && StreamLookaheadEligible()) {
+    stream_lookahead_->Allocate(StreamLookaheadBufferBytes(), device_id_);
   }
 }
 
@@ -11214,6 +11583,7 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
   };
   std::vector<StagedSyncRouteObs> staged_sync_routes;
   const bool stage_obs_until_run_end = (session_controller_ != nullptr);
+  if (stage_obs_until_run_end && resident_slots_ > 0) staged_sync_routes.reserve(SafeInt<size_t>(rows) * k_);
   // A warm-up run (ep.cuda.qmoe_in_warmup) must not feed scores, route statistics or promotions, like the async path.
   // The flag is sampled once so that every tile of this invocation agrees.
   const bool in_warmup = IsInQMoEWarmup(session_controller_.get());
@@ -11224,6 +11594,18 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
   }
 
   const Tensor* router_bias_opt = (routing_type_ == 1) ? context->Input<Tensor>(14) : nullptr;
+  // Cross-layer prestaging: the waves of this call DMA from the job the previous layer posted for this node. Only
+  // calls of at least la_min_rows rows post jobs: smaller prefills route few of the cold experts, and their jobs would
+  // hold the CPU pool into the decode steps after them.
+  static const int la_min_rows =
+      std::max(1, ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_STREAM_LOOKAHEAD_MIN_ROWS", 2048));
+  const bool la_post = stream_lookahead_ && streaming && fp4_stage_eligible && !in_warmup && rows >= la_min_rows;
+  const bool la_active = stream_lookahead_ && streaming && fp4_stage_eligible && stream_lookahead_->IsOwner(this);
+  if (stream_lookahead_ && !la_active) stream_lookahead_->Cancel(this);
+  int la_waves = 0;
+  int la_total_waves = 0;
+  uint64_t la_wait_ns = 0;
+  InlinedVector<int> la_slots;
   for (int64_t start = 0; start < rows;) {
     const int tile_rows = static_cast<int>(std::min<int64_t>(tile_limit, rows - start));
     const int routes = SafeInt<int>(tile_rows) * k_;
@@ -11300,9 +11682,15 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
                                            SafeInt<size_t>(tile_rows) * hidden_size_ * elem_size, cudaMemcpyDeviceToHost, stream));
     }
     CUDA_RETURN_IF_ERROR(drain.Synchronize());
+    // Routing is host work on the critical path: hold the prestaging worker between its batches until it is done.
+    if (stream_lookahead_) stream_lookahead_->SetPaused(true);
+    auto la_resume = gsl::finally([this] {
+      if (stream_lookahead_) stream_lookahead_->SetPaused(false);
+    });
 
     for (auto& assignments : expert_routes) assignments.clear();
     hits.clear();
+    hits.reserve(static_cast<size_t>(routes));
     std::array<InlinedVector<HitRoute>, onnxruntime::moe_offload::kMaxPeerMoeDevices> peer_hits_by_dev{};
     uint64_t total_tile_peer_hits = 0;
     uint64_t active_tile_routes = 0;
@@ -11429,6 +11817,7 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
       // copies never wait behind all of them; whatever is left runs after the waves.
       if (!streaming) ORT_RETURN_IF_ERROR(run_hit_chunks(std::numeric_limits<int>::max()));
     }
+    if (stream_lookahead_) stream_lookahead_->SetPaused(false);
 
     auto parallel_runner = [&](ptrdiff_t count, auto& function) {
       if (unified_cpu_service_ && cpu_threads_ > 0) {
@@ -12130,6 +12519,19 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
           }
         }
       } bank_lease_guard{shared.copy_stream, &eff_wave_store, &bank_leased_experts};
+      // A wave DMAs from the prestaged job when all its experts have slots; it waits for those slots to be staged.
+      auto la_wave_ready = [&](size_t first, int count) -> bool {
+        la_slots.resize(static_cast<size_t>(count));
+        int needed = 0;
+        for (int r = 0; r < count; ++r) {
+          const int slot = stream_lookahead_->SlotOf(stream_list[first + static_cast<size_t>(r)]);
+          if (slot < 0) return false;
+          la_slots[static_cast<size_t>(r)] = slot;
+          needed = std::max(needed, slot + 1);
+        }
+        return stream_lookahead_->WaitReady(needed, &la_wait_ns);
+      };
+      if (la_active) la_total_waves += waves;
       for (int wave = 0; wave < waves; ++wave) {
         const int bank_idx = wave & 1;
         const size_t first = (wave == 0) ? size_t{0} : (wave0_experts + static_cast<size_t>(wave - 1) * wave_experts);
@@ -12505,6 +12907,24 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
             }
           }
           static_cast<void>(cudaStreamQuery(shared.copy_stream));
+        } else if (la_active && la_wave_ready(first, count)) {
+          // Runs of consecutive slots land at consecutive wave positions with one copy per bank.
+          for (int bank = 0; bank < QMoEStreamLookahead::kBanks; ++bank) {
+            const size_t bytes = resident_bank_bytes_[static_cast<size_t>(bank)];
+            for (int r0 = 0; r0 < count;) {
+              int r1 = r0 + 1;
+              while (r1 < count && la_slots[static_cast<size_t>(r1)] == la_slots[static_cast<size_t>(r0)] + (r1 - r0)) {
+                ++r1;
+              }
+              CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(
+                  shared.landing + offsets[static_cast<size_t>(bank)] + static_cast<size_t>(r0) * bytes,
+                  stream_lookahead_->SlotData(bank, la_slots[static_cast<size_t>(r0)]),
+                  static_cast<size_t>(r1 - r0) * bytes, cudaMemcpyHostToDevice, shared.copy_stream));
+              r0 = r1;
+            }
+          }
+          static_cast<void>(cudaStreamQuery(shared.copy_stream));
+          ++la_waves;
         } else if (nvfp4_mode_ && fp4_stage_eligible && stage_weights_pinned) {
           // Wait until the DMA that last read this pinned staging slot has completed before overwriting it.
           if (wave >= 2) {
@@ -12892,6 +13312,17 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
     }
     start += tile_rows;
   }
+
+  if (la_active) {
+    stream_lookahead_->RecordReads(stream_shared_->copy_stream);
+    if (resident_log_) {
+      std::fprintf(stderr, "QMoEOffload lookahead layer=%lld waves=%d prestaged=%d wait_ms=%.2f\n",
+                   static_cast<long long>(layer_index_), la_total_waves, la_waves,
+                   static_cast<double>(la_wait_ns) * 1e-6);
+    }
+  }
+  // Prestage the next layer's experts while the layers in between run.
+  if (la_post) PostStreamLookahead(stream_shared_->copy_stream);
 
   if (stage_obs_until_run_end) {
     auto inv_rec = std::make_shared<onnxruntime::cuda::QMoEInvocationRecord>();

@@ -178,6 +178,8 @@ def _capture_native_stderr():
 
 
 _RESIDENT_LOG_RE = re.compile(r"resident layer=(\d+) slots=(\d+) hit_routes=(\d+) routes=(\d+)")
+# Per streaming call that consumed a cross-layer prestaging job: its waves and the waves DMA'd from the prestaged buffer.
+_LOOKAHEAD_LOG_RE = re.compile(r"lookahead layer=(\d+) waves=(\d+) prestaged=(\d+)")
 
 
 def _resident_log_rows(log_text: str) -> dict[int, tuple[int, int, int]]:
@@ -1619,6 +1621,9 @@ class TestQMoEOffloadV4(unittest.TestCase):
                             else:
                                 cpu_calls = [int(m[2]) for m in _CPU_PATH_LOG_RE.finditer(log_text)]
                                 self.assertFalse(any(cpu_calls), log_text)
+                            # Layer 0's 4096-row call prestages layer 1's streamed experts, whose waves then only DMA.
+                            prestaged = [int(m[3]) for m in _LOOKAHEAD_LOG_RE.finditer(log_text) if m[1] == "1"]
+                            self.assertTrue(prestaged and max(prestaged) > 0, log_text)
 
                     if use_fp16:
                         continue

@@ -26,6 +26,7 @@ struct QMoEResidentLayerSlabView;
 struct QMoEPrefillPassDmaView;
 
 struct QMoEHostBankSignature;
+class QMoEStreamLookahead;
 
 class QMoEOffload final : public onnxruntime::cuda::CudaKernel, public MoEBase {
  public:
@@ -163,6 +164,12 @@ class QMoEOffload final : public onnxruntime::cuda::CudaKernel, public MoEBase {
   void InitializeShared(const OpKernelInfo& info);
   void InitializeNvfp4Offload(const OpKernelInfo& info);
   Status ComputeShared(OpKernelContext* context) const;
+  // Cross-layer prestaging of streamed FP4 experts (QMoEStreamLookahead in qmoe_offload.cc): whether this node's
+  // streamed experts can be prestaged, the buffer size it asks for at load, and the post of the next registered
+  // layer's non-resident experts.
+  bool StreamLookaheadEligible() const noexcept;
+  size_t StreamLookaheadBufferBytes() const;
+  void PostStreamLookahead(cudaStream_t copy_stream) const;
   Status PromoteResident(cudaStream_t stream, const InlinedVector<InlinedVector<int>>& cold_routes,
                          int max_promotions = 0, const int* streamed_experts = nullptr,
                          int streamed_count = 0, bool allow_stream_reuse = true) const;
@@ -475,6 +482,7 @@ class QMoEOffload final : public onnxruntime::cuda::CudaKernel, public MoEBase {
   std::array<std::array<size_t, 6>, 2> stream_bank_offsets_{};
   size_t stream_landing_bytes_ = 0;
   std::shared_ptr<onnxruntime::cuda::QMoESessionLandingRing> stream_shared_;
+  std::shared_ptr<QMoEStreamLookahead> stream_lookahead_;
   mutable uint64_t stream_tiles_ = 0;
   mutable uint64_t stream_experts_ = 0;
   mutable uint64_t stream_routes_ = 0;
