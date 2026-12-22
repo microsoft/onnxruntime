@@ -6,6 +6,7 @@
 // This shader quantizes float values to 8-bit signed integers using pack4x8snorm
 
 #use .getByOffset .setByOffset
+#param combined_output
 #param fp32_scales
 
 fn quantize(values: input_a_value_t, scale: input_a_element_t) -> u32 {
@@ -13,13 +14,21 @@ fn quantize(values: input_a_value_t, scale: input_a_element_t) -> u32 {
     return pack4x8snorm(vec4<f32>(values / scale));
 }
 
-fn write_scale(index: u32, scale: input_a_element_t) {
-#if fp32_scales
+#if combined_output || fp32_scales
+fn widen_scale(scale: input_a_element_t) -> f32 {
     let wide_scale = f32(scale) / 127.0;
     // Match standalone DP4A at normal FP16 magnitudes. Store a wider scale
     // when the FP16 division would produce a subnormal or round to zero.
     let min_normal_f16 = 0x1p-14f;
-    scales.setByOffset(index, select(wide_scale, f32(scale / 127.0), wide_scale >= min_normal_f16));
+    return select(wide_scale, f32(scale / 127.0), wide_scale >= min_normal_f16);
+}
+#endif
+
+fn write_scale(index: u32, scale: input_a_element_t) {
+#if combined_output
+    output.setByOffset(uniforms.output_size + index, bitcast<u32>(widen_scale(scale)));
+#elif fp32_scales
+    scales.setByOffset(index, widen_scale(scale));
 #else
     scales.setByOffset(index, scale / 127.0);
 #endif

@@ -314,7 +314,7 @@ Status MatMulNBitsMlp::ComputeInternal(onnxruntime::webgpu::ComputeContext& cont
                                         y->DataType() == DataTypeImpl::GetType<MLFloat16>(),
                                         subgroup_matrix_config,
                                         M);
-  const bool would_use_dp4a_unfused =
+  const bool dp4a_supported =
       CanApplyDP4AMatrixMatMulNBits(context, accuracy_level_, block_size, N, K, static_cast<uint32_t>(bits_),
                                     components_a, M, /*has_weight_idx_indirect=*/false, y);
   const bool would_use_wide_tile_unfused =
@@ -325,6 +325,62 @@ Status MatMulNBitsMlp::ComputeInternal(onnxruntime::webgpu::ComputeContext& cont
                                   /*has_weight_idx_indirect=*/false,
                                   components_a,
                                   components_b);
+
+  // The row-parallel fused kernel wins for small M; tiled DP4A is faster for larger M.
+  // Empty projections use the fallback's zero/bias semantics.
+  const bool standalone_keeps_dp4a =
+      bits_ != 4 || block_size != 32 || M == 1 ||
+      (M < kMinMForTileOptimization && y->IsDataType<float>() &&
+       context.AdapterInfo().vendor == std::string_view{"nvidia"});
+  const uint32_t row_count = batch_count * M;
+  const TensorShape packed_a_shape({row_count, K / 4 + K / 128});
+  const bool use_fused_dp4a = M <= kMinMForTileOptimization &&
+                              activation_kind_ == MlpActivationKind::Silu &&
+                              gate_b->Shape().Size() != 0 && up_b->Shape().Size() != 0 &&
+                              block_size != 0 && K % block_size == 0 && dp4a_supported && standalone_keeps_dp4a &&
+                              !would_use_subgroup_unfused &&
+                              FitsDP4AFusedDecodeBindings(context.DeviceLimits(), packed_a_shape,
+                                                          {gate_b, gate_scales, up_b, up_scales, gate_bias, up_bias, y});
+  const bool would_use_dp4a_unfused = dp4a_supported && !use_fused_dp4a;
+  if (use_fused_dp4a) {
+    std::optional<Tensor> normalized;
+    const Tensor* projection_input = a;
+    if (has_norm_input) {
+      normalized.emplace(context.CreateGPUTensor(a->DataType(), a->Shape()));
+      if (skip != nullptr) {
+        ORT_RETURN_IF_ERROR(RunSkipLayerNormProgram(context, a, skip, norm_scale,
+                                                    nullptr, nullptr, epsilon_, true,
+                                                    &*normalized, input_skip_bias_sum));
+      } else {
+        const auto& shape = a->Shape();
+        const int64_t norm_size = shape[shape.NumDimensions() - 1];
+        const uint32_t norm_count = narrow<uint32_t>(shape.Size() / norm_size);
+        ORT_RETURN_IF_ERROR(onnxruntime::webgpu::RunLayerNormProgram(
+            context, a, norm_scale, nullptr, epsilon_, norm_count, norm_size,
+            true, &*normalized, nullptr, nullptr));
+      }
+      projection_input = &*normalized;
+    }
+    Tensor packed_a = context.CreateGPUTensor(DataTypeImpl::GetType<uint32_t>(), packed_a_shape);
+    ORT_RETURN_IF_ERROR(ApplyDP4AQuantizeCombined(projection_input, row_count, K, context, &packed_a));
+    const uint32_t num_tiles = CeilDiv(N, 4u);
+    DP4AFusedDecodeProgram program{true, K, gate_bias != nullptr, up_bias != nullptr, static_cast<uint32_t>(bits_)};
+    program.SetWorkgroupSize(128);
+    program.SetDispatchGroupSize(row_count * num_tiles);
+    const int weight_components = bits_ == 2 ? 8 : 16;
+    program.AddInputs({{&packed_a, ProgramTensorMetadataDependency::None, 1},
+                       {gate_b, ProgramTensorMetadataDependency::Type, weight_components},
+                       {gate_scales, ProgramTensorMetadataDependency::Type, 1},
+                       {up_b, ProgramTensorMetadataDependency::Type, weight_components},
+                       {up_scales, ProgramTensorMetadataDependency::Type, 1}});
+    if (gate_bias) program.AddInput({gate_bias, ProgramTensorMetadataDependency::Type, 1});
+    if (up_bias) program.AddInput({up_bias, ProgramTensorMetadataDependency::Type, 1});
+    program.AddOutput({y, ProgramTensorMetadataDependency::Type, 1})
+        .AddUniformVariables({N, N, K, batch_count, num_tiles, M, block_size, n_blocks_per_col})
+        .CacheHint(gate_bias != nullptr, up_bias != nullptr, bits_,
+                   DP4AFusedActivationTileWords(K), K > kDP4AFusedActivationTileK);
+    return context.RunProgram(program);
+  }
 
   const bool can_use_decode_fast_path =
       is_decode_fast_path_candidate &&
@@ -603,7 +659,7 @@ class MatMulNBitsQLoRAMlp final : public MatMulNBitsMlp {
     Tensor up = context.CreateGPUTensor(a->DataType(), helper.OutputShape());
     std::optional<Tensor> packed_subgroup_input;
     const auto m = narrow<uint32_t>(helper.M());
-    DP4AQuantizedInput shared_quantized_x{true};
+    DP4AQuantizedInput shared_quantized_x{m > 1};
     bool down_projections_applied = false;
     // Keep decode-sized M on the default path; the batched subgroup path is slower there.
     if (ShouldBatchQLoRADownForPrefill(context, *projection_input, m) &&
@@ -668,11 +724,11 @@ class MatMulNBitsQLoRAMlp final : public MatMulNBitsMlp {
       ORT_RETURN_IF_ERROR(ApplyMatMulNBitsQLoRA(projection_input, context.Input<Tensor>(3), context.Input<Tensor>(4),
                                                 context.Input<Tensor>(9), context.Input<Tensor>(10),
                                                 gate_lora_b, context.Input<Tensor>(12),
-                                                K_, N_, accuracy_level_, context, &gate, m > 1 ? &shared_quantized_x : nullptr));
+                                                K_, N_, accuracy_level_, context, &gate, &shared_quantized_x));
       ORT_RETURN_IF_ERROR(ApplyMatMulNBitsQLoRA(projection_input, context.Input<Tensor>(6), context.Input<Tensor>(7),
                                                 context.Input<Tensor>(13), context.Input<Tensor>(14),
                                                 up_lora_b, context.Input<Tensor>(16),
-                                                K_, N_, accuracy_level_, context, &up, m > 1 ? &shared_quantized_x : nullptr));
+                                                K_, N_, accuracy_level_, context, &up, &shared_quantized_x));
     }
 
     const uint32_t vec_size = (narrow<uint32_t>(y->Shape().Size()) + 3u) / 4u;

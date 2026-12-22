@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <algorithm>
+#include <initializer_list>
 #include <limits>
 #include <optional>
 
@@ -28,15 +30,60 @@ struct DP4AQuantizedInput {
 Status EnsureDP4AQuantizedInput(const Tensor* a, uint32_t batch_count, uint32_t M, uint32_t K,
                                 onnxruntime::webgpu::ComputeContext& context, DP4AQuantizedInput& input);
 
+constexpr uint32_t kDP4AFusedActivationTileK = 2048;
+
+constexpr uint32_t DP4AFusedActivationTileWords(uint32_t k) {
+  return std::min(k, kDP4AFusedActivationTileK) / 4u;
+}
+
+bool FitsDP4AFusedDecodeBindings(const wgpu::Limits& limits, const TensorShape& packed_a_shape,
+                                 std::initializer_list<const Tensor*> tensors);
+
 class DP4AMatMulQuantizeProgram final : public Program<DP4AMatMulQuantizeProgram> {
  public:
-  explicit DP4AMatMulQuantizeProgram(bool fp32_scales)
-      : Program{"DP4AMatMulQuantize"}, fp32_scales_(fp32_scales) {}
+  explicit DP4AMatMulQuantizeProgram(bool fp32_scales, bool combined_output = false)
+      : Program{"DP4AMatMulQuantize"}, fp32_scales_(fp32_scales), combined_output_(combined_output) {}
   Status GenerateShaderCode(ShaderHelper& sh) const override;
   WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES({"output_size", ProgramUniformVariableDataType::Uint32});
 
  private:
   bool fp32_scales_;
+  bool combined_output_;
+};
+
+// Pack INT8 activations and their FP32 scales into one storage buffer for fused decode.
+Status ApplyDP4AQuantizeCombined(const Tensor* a, uint32_t batch_count, uint32_t K,
+                                 onnxruntime::webgpu::ComputeContext& context, Tensor* output);
+
+class DP4AFusedDecodeProgram final : public Program<DP4AFusedDecodeProgram> {
+ public:
+  DP4AFusedDecodeProgram(bool is_mlp, uint32_t k, bool has_bias0 = false, bool has_bias1 = false,
+                         uint32_t nbits = 4)
+      : Program{is_mlp ? "DP4AFusedMlpDecode" : "DP4AFusedQkvDecode"},
+        is_mlp_(is_mlp),
+        packed_a_words_(DP4AFusedActivationTileWords(k)),
+        tiled_k_(k > kDP4AFusedActivationTileK),
+        has_bias0_(has_bias0),
+        has_bias1_(has_bias1),
+        nbits_(nbits) {}
+  Status GenerateShaderCode(ShaderHelper& shader) const override;
+  WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES(
+      {"N0", ProgramUniformVariableDataType::Uint32},
+      {"N1", ProgramUniformVariableDataType::Uint32},
+      {"K", ProgramUniformVariableDataType::Uint32},
+      {"batch_count", ProgramUniformVariableDataType::Uint32},
+      {"num_tiles", ProgramUniformVariableDataType::Uint32},
+      {"M", ProgramUniformVariableDataType::Uint32},
+      {"block_size", ProgramUniformVariableDataType::Uint32},
+      {"blocks_per_col", ProgramUniformVariableDataType::Uint32});
+
+ private:
+  bool is_mlp_;
+  uint32_t packed_a_words_;
+  bool tiled_k_;
+  bool has_bias0_;
+  bool has_bias1_;
+  uint32_t nbits_;
 };
 
 class DP4AMatMulNBitsProgram final : public Program<DP4AMatMulNBitsProgram> {

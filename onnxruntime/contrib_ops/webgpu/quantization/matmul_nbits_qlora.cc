@@ -274,7 +274,9 @@ class MatMulNBitsQLoRA final : public WebGpuKernel {
     const auto blocks_b = bq->Shape()[1];
     if (y->Shape().Size() == 0) return Status::OK();
     if (blocks_b == 0) {
-      return ApplyMatMulNBits(x, w, s, nullptr, nullptr, k, n, 32, accuracy_level, 4, context, y);
+      auto* quantized_x = shared_quantized_x && !shared_quantized_x->fp32_scales ? shared_quantized_x : nullptr;
+      return ApplyMatMulNBits(x, w, s, nullptr, nullptr, k, n, 32, accuracy_level, 4, context, y,
+                              0, nullptr, 0, quantized_x);
     }
     DP4AQuantizedInput local_quantized_input{helper.M() > 1 && rank_a != 0};
     DP4AQuantizedInput* quantized_x = shared_quantized_x ? shared_quantized_x : &local_quantized_input;
@@ -315,7 +317,7 @@ class MatMulNBitsQLoRA final : public WebGpuKernel {
     }
     const bool joint_down_shape = rank_a != 0 && m > 0 && !fuse_up &&
                                   k >= 2048 && k <= 8192;
-    const bool joint_dp4a_down = joint_down_shape && base_dp4a && (m > 1 || x->IsDataType<float>());
+    const bool joint_dp4a_down = joint_down_shape && base_dp4a;
     if (joint_dp4a_down) {
       auto base = context.CreateGPUTensor(y->DataType(), y->Shape());
       ORT_RETURN_IF_ERROR(ApplyDP4AMatrixMatMulNBits(
@@ -359,7 +361,8 @@ class MatMulNBitsQLoRA final : public WebGpuKernel {
     }
     auto base = context.CreateGPUTensor(y->DataType(), y->Shape());
     ORT_RETURN_IF_ERROR(ApplyMatMulNBits(x, w, s, nullptr, nullptr, k, n, 32, accuracy_level, 4, context, &base, 0,
-                                         nullptr, 0, quantized_x));
+                                         nullptr, 0, quantized_x, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                         /*active_qlora_base=*/true));
     return ApplyQLoRAOutput(context, &base, &t, bq, bs, y);
   }
 

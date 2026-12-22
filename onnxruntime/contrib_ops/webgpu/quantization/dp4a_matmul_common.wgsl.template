@@ -3,7 +3,6 @@
 
 #param n_bits
 #param has_zero_points
-#param has_qlora_down
 
 #include "quantization/matmul_nbits_zero_pt.wgsl.template"
 
@@ -590,12 +589,6 @@
             shm_dequantization_table[unpacked[3]]);
     }
 #endif
-#endif
-
-#if n_bits == 8 || has_qlora_down
-alias dp4a_scale_a_t = scales_a_element_t;
-#else
-alias dp4a_scale_a_t = output_element_t;
 #endif
 
 // Keep the factors separate until widening. Two normal f16 scales can have a
