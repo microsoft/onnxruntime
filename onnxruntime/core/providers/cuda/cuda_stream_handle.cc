@@ -116,10 +116,19 @@ std::unique_ptr<synchronize::Notification> CudaStream::CreateNotification(size_t
 }
 
 void CudaStream::Flush() {
-  // A temp fix: when use cuda graph, we can't flush it before cuda graph capture end
-  // only flush when we own the stream (not external, not EP unified stream)
-  if (own_stream_)
-    CUDA_CALL_THROW(cudaStreamSynchronize(static_cast<cudaStream_t>(GetHandle())));
+  auto* stream = static_cast<cudaStream_t>(GetHandle());
+
+  // A stream can't be synchronized while a CUDA graph is being captured on it. That is only possible for a stream we
+  // don't own (external or EP level unified stream). The EP synchronizes it when the capture ends.
+  if (!own_stream_) {
+    cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &capture_status) == cudaSuccess &&
+        capture_status == cudaStreamCaptureStatusActive) {
+      return;
+    }
+  }
+
+  CUDA_CALL_THROW(cudaStreamSynchronize(stream));
 }
 
 void CudaStream::EnqueDeferredCPUBuffer(void* cpu_buffer) {
