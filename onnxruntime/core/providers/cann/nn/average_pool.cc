@@ -55,7 +55,7 @@ Status AveragePool<T>::ComputeInternal(OpKernelContext* ctx) const {
   CANN_RETURN_IF_ERROR(aclopSetAttrString(prepare.opAttr_, "data_format", "NCHW"));
   CANN_RETURN_IF_ERROR(aclopSetAttrListInt(prepare.opAttr_, "pads", pads.size(), pads.data()));
   CANN_RETURN_IF_ERROR(aclopSetAttrBool(prepare.opAttr_, "ceil_mode", pool_attrs_.ceil_mode));
-  CANN_RETURN_IF_ERROR(aclopSetAttrBool(prepare.opAttr_, "exclusive", pool_attrs_.count_include_pad));
+  CANN_RETURN_IF_ERROR(aclopSetAttrBool(prepare.opAttr_, "exclusive", !pool_attrs_.count_include_pad));
   if (!pool_attrs_.global_pooling) {
     CANN_RETURN_IF_ERROR(aclopSetAttrString(prepare.opAttr_, "padding_mode", padding_mode[pool_attrs_.auto_pad]));
     CANN_RETURN_IF_ERROR(aclopSetAttrBool(prepare.opAttr_, "global_pooling", false));
