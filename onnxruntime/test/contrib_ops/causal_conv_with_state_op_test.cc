@@ -704,6 +704,37 @@ TEST(CausalConvWithStateTest, SiluActivationWithBiasAndState) {
       batch_size, channels, input_length, kernel_size, "silu");
 }
 
+// K == 4, dilation 1 with SiLU uses the unrolled prefill loop and rebuilds present_state from
+// (past_state | input). A prompt shorter than the 3-wide state keeps part of the past state.
+TEST(CausalConvWithStateTest, SiluK4PromptShorterThanState) {
+  int batch_size = 2, channels = 3, input_length = 2, kernel_size = 4;
+  std::vector<float> input_data(batch_size * channels * input_length);
+  std::vector<float> weight_data(channels * kernel_size);
+  std::vector<float> bias_data = {0.1f, -0.2f, 0.05f};
+  std::vector<float> conv_state_data(batch_size * channels * (kernel_size - 1));
+  for (size_t i = 0; i < input_data.size(); ++i) input_data[i] = 0.25f * static_cast<float>(i) - 1.0f;
+  for (size_t i = 0; i < weight_data.size(); ++i) weight_data[i] = 0.1f * static_cast<float>(i % 5) - 0.15f;
+  for (size_t i = 0; i < conv_state_data.size(); ++i) conv_state_data[i] = 0.3f - 0.07f * static_cast<float>(i);
+
+  RunCausalConvWithStateTests(
+      input_data, weight_data, &bias_data, &conv_state_data,
+      batch_size, channels, input_length, kernel_size, "silu");
+}
+
+TEST(CausalConvWithStateTest, SiluK4LongPrompt) {
+  int batch_size = 1, channels = 5, input_length = 37, kernel_size = 4;
+  std::vector<float> input_data(batch_size * channels * input_length);
+  std::vector<float> weight_data(channels * kernel_size);
+  std::vector<float> conv_state_data(batch_size * channels * (kernel_size - 1));
+  for (size_t i = 0; i < input_data.size(); ++i) input_data[i] = std::sin(0.37f * static_cast<float>(i));
+  for (size_t i = 0; i < weight_data.size(); ++i) weight_data[i] = std::cos(0.91f * static_cast<float>(i)) * 0.5f;
+  for (size_t i = 0; i < conv_state_data.size(); ++i) conv_state_data[i] = 0.2f * static_cast<float>(i % 4) - 0.3f;
+
+  RunCausalConvWithStateTests(
+      input_data, weight_data, nullptr, &conv_state_data,
+      batch_size, channels, input_length, kernel_size, "silu");
+}
+
 // =============================================================================
 // Kernel size variations
 // =============================================================================
