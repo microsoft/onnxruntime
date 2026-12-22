@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -35,25 +36,50 @@ constexpr uint32_t kSubgroupMatrixSubgroupSize = 32;
 constexpr uint32_t kMaxSgMatCountM = 8;
 constexpr uint32_t kMaxSgMatCountN = 4;
 
-// Device's config for the fixed 8x16x16 F16 config this kernel implements, or
-// nullopt if unsupported. Single source of truth for eligibility: both
-// CanApplySubgroupMatrixConv and CreateSubgroupMatrixConvImpl call this.
-std::optional<SubgroupMatrixConfig> GetSupportedConfig(const ComputeContextBase& context) {
+// Device config for one of the F16 subgroup-matrix shapes this kernel implements,
+// or nullopt if unsupported. Single source of truth for eligibility.
+std::optional<SubgroupMatrixConfig> SelectSubgroupMatrixConvConfig(
+    const SubgroupMatrixConvCapabilities& capabilities) {
+  if (!capabilities.has_subgroup_matrix_feature) {
+    return std::nullopt;
+  }
   constexpr auto kF16 = wgpu::SubgroupMatrixComponentType::F16;
-  const std::optional<SubgroupMatrixConfig> config =
-      SelectSubgroupMatrixConfig(context, {{kF16, kF16, 8, 16, 16, 32, false}});
-  if (!config || !config->Is(8, 16, 16)) {
-    return std::nullopt;
-  }
-  // Adapters here may expose a 16-32 subgroup size range, but the kernel hard-codes
-  // 32 (sg_index = local_idx / 32); pin it rather than risk a wasteful driver choice.
-  if (!context.HasFeature(wgpu::FeatureName::SubgroupSizeControl)) {
-    return std::nullopt;
-  }
-  if (context.AdapterInfo().vendor != std::string_view{"intel"}) {
+  const auto config = detail::SelectSubgroupMatrixConfigFromAdapterConfigs(
+      capabilities.configs, capabilities.subgroup_min_size, capabilities.subgroup_max_size,
+      capabilities.has_subgroup_size_control,
+      {{kF16, kF16, 8, 16, 16, 32, false}, {kF16, kF16, 16, 16, 16, 32, false}});
+  if (!config || !(config->Is(8, 16, 16) || config->Is(16, 16, 16))) {
     return std::nullopt;
   }
   return config;
+}
+
+std::optional<SubgroupMatrixConfig> GetSupportedConfig(const ComputeContextBase& context) {
+  const auto& adapter_info = context.AdapterInfo();
+  const auto& adapter_configs = context.SubgroupMatrixConfigs();
+  const SubgroupMatrixConvCapabilities capabilities{
+      std::string_view{adapter_info.vendor},
+      adapter_info.subgroupMinSize,
+      adapter_info.subgroupMaxSize,
+      context.HasFeature(wgpu::FeatureName::ChromiumExperimentalSubgroupMatrix),
+      context.HasFeature(wgpu::FeatureName::SubgroupSizeControl),
+      {adapter_configs.configs, adapter_configs.configCount},
+  };
+  return SelectSubgroupMatrixConvConfig(capabilities);
+}
+
+// Generic direct-mode tiling for vendors without a tuned policy (Intel keeps its
+// selector): smallest tile_m matching the subgroup matrix shape, largest tile_n that
+// fits Cout, split-K bounded by scratch budget and workgroup limits.
+SubgroupMatrixTilingSelector MakeGenericSubgroupMatrixConvTilingSelector(SubgroupMatrixConfig config) {
+  return [config](const ComputeContext& context, uint32_t /*M*/, uint32_t N,
+                  uint32_t K, uint32_t /*batch*/) -> std::optional<SubgroupMatrixTiling> {
+    SubgroupMatrixTiling tiling{};
+    if (!SelectGenericSubgroupMatrixConvTiling(context.DeviceLimits(), config, N, K, tiling)) {
+      return std::nullopt;
+    }
+    return tiling;
+  };
 }
 
 }  // namespace
@@ -86,20 +112,22 @@ namespace {
 
 // tile_k > 0 selects the staged template, which stages A and B in workgroup memory and
 // takes the subgroup grid; otherwise the direct template loads them from global memory.
-Status GenerateShaderCode8x16x16(ShaderHelper& shader, const ShaderVariableHelper& input_src,
-                                 uint32_t sg_mat_count_m, uint32_t sg_mat_count_n,
-                                 uint32_t split_k, uint32_t vec_size, bool b_is_hwio,
-                                 uint32_t sg_grid_m, uint32_t sg_grid_n, uint32_t tile_k) {
+Status GenerateShaderCodeSubgroupMatrix(ShaderHelper& shader, const ShaderVariableHelper& input_src,
+                                        const SubgroupMatrixConfig& config,
+                                        uint32_t sg_mat_count_m, uint32_t sg_mat_count_n,
+                                        uint32_t split_k, uint32_t vec_size, bool b_is_hwio,
+                                        uint32_t sg_grid_m, uint32_t sg_grid_n, uint32_t tile_k) {
   if (tile_k > 0) {
+    ORT_ENFORCE(config.Is(8, 16, 16), "The staged template only implements the 8x16x16 config.");
     return WGSL_TEMPLATE_APPLY(shader, "nn/subgroup_matrix_conv_staged_8x16x16.wgsl.template",
                                WGSL_TEMPLATE_PARAMETER(b_is_hwio, b_is_hwio),
                                WGSL_TEMPLATE_PARAMETER(sg_grid_m, sg_grid_m),
                                WGSL_TEMPLATE_PARAMETER(sg_grid_n, sg_grid_n),
                                WGSL_TEMPLATE_PARAMETER(sg_mat_count_m, sg_mat_count_m),
                                WGSL_TEMPLATE_PARAMETER(sg_mat_count_n, sg_mat_count_n),
-                               WGSL_TEMPLATE_PARAMETER(sg_mat_k, 16),
-                               WGSL_TEMPLATE_PARAMETER(sg_mat_m, 8),
-                               WGSL_TEMPLATE_PARAMETER(sg_mat_n, 16),
+                               WGSL_TEMPLATE_PARAMETER(sg_mat_k, config.K),
+                               WGSL_TEMPLATE_PARAMETER(sg_mat_m, config.M),
+                               WGSL_TEMPLATE_PARAMETER(sg_mat_n, config.N),
                                WGSL_TEMPLATE_PARAMETER(tile_k, tile_k),
                                WGSL_TEMPLATE_VARIABLE(input_src, input_src));
   }
@@ -109,17 +137,17 @@ Status GenerateShaderCode8x16x16(ShaderHelper& shader, const ShaderVariableHelpe
                              WGSL_TEMPLATE_PARAMETER(b_is_hwio, b_is_hwio),
                              WGSL_TEMPLATE_PARAMETER(sg_mat_count_m, sg_mat_count_m),
                              WGSL_TEMPLATE_PARAMETER(sg_mat_count_n, sg_mat_count_n),
-                             WGSL_TEMPLATE_PARAMETER(sg_mat_k, 16),
-                             WGSL_TEMPLATE_PARAMETER(sg_mat_m, 8),
-                             WGSL_TEMPLATE_PARAMETER(sg_mat_n, 16),
+                             WGSL_TEMPLATE_PARAMETER(sg_mat_k, config.K),
+                             WGSL_TEMPLATE_PARAMETER(sg_mat_m, config.M),
+                             WGSL_TEMPLATE_PARAMETER(sg_mat_n, config.N),
                              WGSL_TEMPLATE_PARAMETER(split_k, split_k),
                              WGSL_TEMPLATE_PARAMETER(vec_size, vec_size),
                              WGSL_TEMPLATE_VARIABLE(input_src, input_src));
 }
 
 // Computes a channels-last 2D convolution as an implicit GEMM via
-// subgroupMatrixMultiplyAccumulate (only 8x16x16 implemented so far). Runs its own
-// Conv shape inference, since Compute runs before auto_pad/output are resolved.
+// subgroupMatrixMultiplyAccumulate (8x16x16 and 16x16x16). Runs its own Conv shape
+// inference, since Compute runs before auto_pad/output are resolved.
 template <bool is_channels_last, bool is_fused>
 class SubgroupMatrixConvImpl final : public Conv<is_channels_last, is_fused>::ConvOptImpl {
   using ConvT = Conv<is_channels_last, is_fused>;
@@ -207,7 +235,8 @@ class SubgroupMatrixConvImpl final : public Conv<is_channels_last, is_fused>::Co
     // HWIO weight (OHWI's contiguous K is already a multiple of 16).
     const bool b_hwio_layout = kernel_layout == KernelLayout::HWIO;
     std::optional<SubgroupMatrixTiling> tiling;
-    if (staged_tiling_selector_ && cin % 4 == 0 && (!b_hwio_layout || N % 4 == 0)) {
+    if (staged_tiling_selector_ && config_.Is(8, 16, 16) && cin % 4 == 0 &&
+        (!b_hwio_layout || N % 4 == 0)) {
       tiling = staged_tiling_selector_(context, M, N, K, batch);
       if (tiling && !IsConvStagedTilingSupported(context.DeviceLimits(), *tiling, b_hwio_layout)) {
         LOGS_DEFAULT(VERBOSE) << "SubgroupMatrixConv staged tiling dropped, using the direct tiling: tile="
@@ -235,15 +264,19 @@ class SubgroupMatrixConvImpl final : public Conv<is_channels_last, is_fused>::Co
     const bool staged = tiling->tile_k > 0;
 
     // HWIO's row-major B has row stride N, with no alignment guarantee (unlike OHWI's
-    // stride K, always a multiple of 16); an odd N breaks the subgroup-matrix load's
-    // row-start alignment. A constant weight can pad N up to N_b and cache the
+    // stride K, always a multiple of 16); an unaligned N breaks the subgroup-matrix load's
+    // row-start alignment. 16x16x16 needs 16-byte (8-element) alignment for cooperative
+    // matrix loads on Vulkan. A constant weight can pad N up to N_b and cache the
     // result; a non-constant one can't be cached, so decline instead.
-    constexpr uint32_t kHwioNAlign = 2;
-    const bool needs_padded_b = kernel_layout == KernelLayout::HWIO && N % kHwioNAlign != 0;
+    const uint32_t hwio_n_align = config_.Is(16, 16, 16) ? 8u : 2u;
+    const bool needs_padded_b = kernel_layout == KernelLayout::HWIO && N % hwio_n_align != 0;
     if (needs_padded_b && !parent.IsWeightConstant()) {
       return Status::OK();
     }
-    const uint32_t n_b = needs_padded_b ? ((N / kHwioNAlign) + 1) * kHwioNAlign : N;
+    if (needs_padded_b && N > std::numeric_limits<uint32_t>::max() - hwio_n_align) {
+      return Status::OK();
+    }
+    const uint32_t n_b = needs_padded_b ? ((N / hwio_n_align) + 1) * hwio_n_align : N;
 
     // subgroupMatrixLoad addresses the weight as a single binding; a weight past
     // maxStorageBufferBindingSize gets split by ProgramManager, which this offset
@@ -317,7 +350,9 @@ class SubgroupMatrixConvImpl final : public Conv<is_channels_last, is_fused>::Co
     SubgroupMatrixConvProgram program{has_bias, config, sg_mat_count_m, sg_mat_count_n, split_k, vec_size,
                                       b_is_hwio, sg_grid_m, sg_grid_n, tile_k, activation};
     program.SetWorkgroupSize(kSubgroupMatrixSubgroupSize * split_k * sg_grid_m * sg_grid_n);
-    program.SetSubgroupSize(kSubgroupMatrixSubgroupSize);
+    if (context.HasFeature(wgpu::FeatureName::SubgroupSizeControl)) {
+      program.SetSubgroupSize(kSubgroupMatrixSubgroupSize);
+    }
     program.SetDispatchGroupSize(dispatch_x, dispatch_y, batch);
     program.CacheHint(has_bias, static_cast<uint32_t>(config.componentType),
                       static_cast<uint32_t>(config.resultComponentType),
@@ -430,12 +465,63 @@ Status SubgroupMatrixConvProgram::GenerateShaderCode(ShaderHelper& shader) const
       << "}\n";
 
   const auto& config = config_;
-  if (config.Is(8, 16, 16)) {
-    return GenerateShaderCode8x16x16(shader, input_src, sg_mat_count_m_, sg_mat_count_n_, split_k_, vec_size_,
-                                     b_is_hwio_, sg_grid_m_, sg_grid_n_, tile_k_);
+  if (config.Is(8, 16, 16) || config.Is(16, 16, 16)) {
+    return GenerateShaderCodeSubgroupMatrix(shader, input_src, config, sg_mat_count_m_, sg_mat_count_n_,
+                                            split_k_, vec_size_, b_is_hwio_, sg_grid_m_, sg_grid_n_,
+                                            tile_k_);
   }
   return Status(onnxruntime::common::ONNXRUNTIME, onnxruntime::common::NOT_IMPLEMENTED,
                 "Unsupported subgroup matrix config dimensions.");
+}
+
+bool HasSubgroupMatrixConvSupport(const SubgroupMatrixConvCapabilities& capabilities) {
+  const auto config = SelectSubgroupMatrixConvConfig(capabilities);
+  if (!config) {
+    return false;
+  }
+  LOGS_DEFAULT(VERBOSE) << "SubgroupMatrixConv eligible: vendor=\"" << capabilities.vendor
+                        << "\" subgroup_size_range=[" << capabilities.subgroup_min_size << ","
+                        << capabilities.subgroup_max_size << "]";
+  return true;
+}
+
+bool SelectGenericSubgroupMatrixConvTiling(const wgpu::Limits& limits,
+                                           const SubgroupMatrixConfig& config,
+                                           uint32_t N, uint32_t K,
+                                           SubgroupMatrixTiling& tiling) {
+  const uint32_t kK = config.K;
+  if (K == 0 || kK == 0 || K % kK != 0 || N < config.N) {
+    return false;
+  }
+  uint32_t tile_n = 64;
+  const uint32_t aligned_n = (N / config.N) * config.N;
+  while (tile_n > aligned_n) {
+    tile_n /= 2;
+  }
+  const uint32_t tile_m = config.M;
+  const uint32_t kAScratchCols = kK;
+  constexpr uint64_t kMaxScratchElems = 16384;
+  const uint64_t scratch_budget_elems =
+      std::min<uint64_t>(limits.maxComputeWorkgroupStorageSize / sizeof(MLFloat16), kMaxScratchElems);
+  const uint64_t base_scratch_elems = static_cast<uint64_t>(tile_m) * (tile_n + kAScratchCols);
+  constexpr uint32_t kSubgroupThreads = kSubgroupMatrixSubgroupSize;
+  if (base_scratch_elems > scratch_budget_elems ||
+      kSubgroupThreads > limits.maxComputeInvocationsPerWorkgroup ||
+      kSubgroupThreads > limits.maxComputeWorkgroupSizeX) {
+    return false;
+  }
+  const uint32_t k_blocks = K / kK;
+  uint32_t split_k = 1;
+  for (const uint32_t candidate : {2u, 4u, 8u}) {
+    if (k_blocks >= candidate * 2 &&
+        static_cast<uint64_t>(candidate) * base_scratch_elems <= scratch_budget_elems &&
+        kSubgroupThreads * candidate <= limits.maxComputeInvocationsPerWorkgroup &&
+        kSubgroupThreads * candidate <= limits.maxComputeWorkgroupSizeX) {
+      split_k = candidate;
+    }
+  }
+  tiling = SubgroupMatrixTiling{tile_m, tile_n, split_k};
+  return true;
 }
 
 bool CanApplySubgroupMatrixConv(ComputeContextBase& context,
@@ -488,8 +574,8 @@ bool CanApplySubgroupMatrixConv(ComputeContextBase& context,
 
   const std::optional<SubgroupMatrixConfig> config = GetSupportedConfig(context);
   if (!config) {
-    LOGS_DEFAULT(VERBOSE) << "SubgroupMatrixConv rejected: device does not report the required 8x16x16 F16"
-                          << " subgroup-matrix config, lacks subgroup-size control, or vendor != intel."
+    LOGS_DEFAULT(VERBOSE) << "SubgroupMatrixConv rejected: device does not report a usable 8x16x16 or"
+                          << " 16x16x16 F16 subgroup-matrix config."
                           << " vendor=\"" << std::string_view{context.AdapterInfo().vendor}
                           << "\" architecture=\"" << std::string_view{context.AdapterInfo().architecture}
                           << "\" subgroup_size_control="
@@ -519,12 +605,21 @@ std::unique_ptr<typename Conv<is_channels_last, is_fused>::ConvOptImpl> CreateSu
     if (!config) {
       return nullptr;
     }
-    SubgroupMatrixTilingSelector tiling_selector = intel::CreateSubgroupMatrixConvTilingSelector(context);
+    SubgroupMatrixTilingSelector tiling_selector;
+    if (config->Is(8, 16, 16)) {
+      tiling_selector = intel::CreateSubgroupMatrixConvTilingSelector(context);
+    }
     if (!tiling_selector) {
-      return nullptr;
+      // No tuned Intel policy (non-Intel vendor or future non-8x16x16 Intel config):
+      // capability-gated generic heuristic.
+      tiling_selector = MakeGenericSubgroupMatrixConvTilingSelector(*config);
+    }
+    SubgroupMatrixTilingSelector staged_tiling_selector;
+    if (config->Is(8, 16, 16)) {
+      staged_tiling_selector = intel::CreateSubgroupMatrixConvStagedTilingSelector(context);
     }
     return std::make_unique<SubgroupMatrixConvImpl<is_channels_last, is_fused>>(
-        parent, *config, std::move(tiling_selector), intel::CreateSubgroupMatrixConvStagedTilingSelector(context));
+        parent, *config, std::move(tiling_selector), std::move(staged_tiling_selector));
   }
 }
 
