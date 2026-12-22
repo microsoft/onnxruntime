@@ -10,6 +10,7 @@
 using namespace onnxruntime::cuda;
 
 #include <cstdint>
+#include <limits>
 
 namespace onnxruntime {
 namespace contrib {
@@ -82,9 +83,12 @@ __global__ void SwiGLUVec128Kernel(int64_t vec_count, int64_t vec_cols, float li
   }
 }
 
-// One thread per block of 4 gate and 4 up values; with `Vec`, a 16-byte load and an 8-byte store of 16-bit values.
+// One row per grid (y, z), and two blocks of 4 gate and 4 up values per thread, whose loads are issued before the math:
+// large row counts are bound by memory. With `Vec`, a block is a 16-byte load and an 8-byte store of 16-bit values.
+constexpr int kBlock4PerThread = 2;
+
 template <typename CudaT, bool Vec>
-__global__ void SwiGLUBlock4Kernel(int64_t count, int64_t blocks_per_row, const CudaT* __restrict__ input,
+__global__ void SwiGLUBlock4Kernel(int64_t rows, int blocks_per_row, const CudaT* __restrict__ input,
                                    int64_t input_stride, CudaT* __restrict__ output, int64_t output_stride) {
   struct alignas(16) In {
     CudaT v[8];
@@ -92,24 +96,34 @@ __global__ void SwiGLUBlock4Kernel(int64_t count, int64_t blocks_per_row, const 
   struct alignas(8) Out {
     CudaT v[4];
   };
-  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += stride) {
-    const int64_t row = i / blocks_per_row;
-    const int64_t block = i - row * blocks_per_row;
-    const CudaT* src = input + row * input_stride + 8 * block;
-    CudaT* dst = output + row * output_stride + 4 * block;
-    In in;
+  const int64_t row = static_cast<int64_t>(blockIdx.z) * gridDim.y + blockIdx.y;
+  if (row >= rows) return;
+  const CudaT* row_in = input + row * input_stride;
+  CudaT* row_out = output + row * output_stride;
+  const int first = static_cast<int>(blockIdx.x * blockDim.x) * kBlock4PerThread + threadIdx.x;
+  In in[kBlock4PerThread];
+#pragma unroll
+  for (int i = 0; i < kBlock4PerThread; ++i) {
+    const int block = first + i * blockDim.x;
+    if (block >= blocks_per_row) continue;
+    const CudaT* src = row_in + static_cast<int64_t>(block) * 8;
     if constexpr (Vec) {
-      in = *reinterpret_cast<const In*>(src);
+      in[i] = *reinterpret_cast<const In*>(src);
     } else {
 #pragma unroll
-      for (int j = 0; j < 8; ++j) in.v[j] = src[j];
+      for (int j = 0; j < 8; ++j) in[i].v[j] = src[j];
     }
+  }
+#pragma unroll
+  for (int i = 0; i < kBlock4PerThread; ++i) {
+    const int block = first + i * blockDim.x;
+    if (block >= blocks_per_row) continue;
+    CudaT* dst = row_out + static_cast<int64_t>(block) * 4;
     Out out;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      out.v[j] = static_cast<CudaT>(SwiGluActivation<CudaT>(static_cast<float>(in.v[j]),
-                                                            static_cast<float>(in.v[4 + j]), 0.0f, 1.0f, 0.0f));
+      out.v[j] = static_cast<CudaT>(SwiGluActivation<CudaT>(static_cast<float>(in[i].v[j]),
+                                                            static_cast<float>(in[i].v[4 + j]), 0.0f, 1.0f, 0.0f));
     }
     if constexpr (Vec) {
       *reinterpret_cast<Out*>(dst) = out;
@@ -127,21 +141,26 @@ Status LaunchSwiGLUBlock4(cudaStream_t stream, int64_t rows, int64_t cols, const
                           T* output, int64_t output_stride) {
   typedef typename ToCudaType<T>::MappedType CudaT;
   ORT_RETURN_IF(cols % 8 != 0, "SwiGLU blocks of 4 need a multiple of 8 columns, got ", cols);
-  const int64_t blocks_per_row = cols / 8;
-  const int64_t count = rows * blocks_per_row;
-  if (count == 0) return Status::OK();
+  if (rows == 0 || cols == 0) return Status::OK();
+  ORT_RETURN_IF(cols > std::numeric_limits<int>::max(), "SwiGLU: too many columns: ", cols);
+  const int blocks_per_row = static_cast<int>(cols / 8);
   auto* in = reinterpret_cast<const CudaT*>(input);
   auto* out = reinterpret_cast<CudaT*>(output);
   const bool vec = sizeof(CudaT) == 2 && reinterpret_cast<uintptr_t>(in) % 16 == 0 && input_stride % 8 == 0 &&
                    reinterpret_cast<uintptr_t>(out) % 8 == 0 && output_stride % 4 == 0;
-  const int64_t want = (count + kThreads - 1) / kThreads;
-  const int blocks = static_cast<int>(want < kMaxGridBlocks ? want : kMaxGridBlocks);
+  constexpr int kBlocksPerCta = kThreads * kBlock4PerThread;
+  constexpr int64_t kMaxGridY = 65535;
+  const int64_t grid_y = rows < kMaxGridY ? rows : kMaxGridY;
+  const int64_t grid_z = (rows + grid_y - 1) / grid_y;
+  ORT_RETURN_IF(grid_z > kMaxGridY, "SwiGLU: too many rows: ", rows);
+  const dim3 grid((blocks_per_row + kBlocksPerCta - 1) / kBlocksPerCta, static_cast<unsigned>(grid_y),
+                  static_cast<unsigned>(grid_z));
   if (vec) {
-    SwiGLUBlock4Kernel<CudaT, true><<<blocks, kThreads, 0, stream>>>(count, blocks_per_row, in, input_stride, out,
-                                                                     output_stride);
+    SwiGLUBlock4Kernel<CudaT, true><<<grid, kThreads, 0, stream>>>(rows, blocks_per_row, in, input_stride, out,
+                                                                   output_stride);
   } else {
-    SwiGLUBlock4Kernel<CudaT, false><<<blocks, kThreads, 0, stream>>>(count, blocks_per_row, in, input_stride, out,
-                                                                      output_stride);
+    SwiGLUBlock4Kernel<CudaT, false><<<grid, kThreads, 0, stream>>>(rows, blocks_per_row, in, input_stride, out,
+                                                                    output_stride);
   }
   CUDA_RETURN_IF_ERROR(cudaGetLastError());
   return Status::OK();

@@ -660,12 +660,13 @@ TEST(MatMulNBitsFpAIntBLayoutTest, Bf16Int8ShortGemmParityAndFallbacks) {
 // MatMulNBits activation="swiglu": the N weight rows alternate blocks of 4 gate and 4 up rows, and Y = SiLU(gate) * up
 // has N / 2 columns. Every route must equal the default SwiGLU of the unfused projection's BF16 output: the fused
 // epilogues of the scalar (M = 1) and tensor-core (M = 2..16) INT4 GEMVs, and the staging buffer of the CUTLASS GEMM
-// (M = 17, 64) and of the dequantize + cuBLAS route (M = 600).
+// (M = 17, 64) and of the dequantize + cuBLAS route (M = 600). The staged SwiGLU kernel takes a row of 528 blocks in two
+// thread blocks, the second one partly filled.
 TEST(MatMulNBitsFpAIntBLayoutTest, Bf16Int4SwiGluActivationMatchesUnfusedProjection) {
   if (!HasCudaEnvironment(800)) {
     GTEST_SKIP() << "BF16 MatMulNBits requires CUDA SM80+.";
   }
-  constexpr int64_t kSwiGluN = 512, kSwiGluK = 1024, kBlock = 32, kBlocks = kSwiGluK / kBlock;
+  constexpr int64_t kSwiGluN = 4224, kSwiGluK = 1024, kBlock = 32, kBlocks = kSwiGluK / kBlock;
   std::mt19937 rng(20261219u);
   std::vector<uint8_t> b(static_cast<size_t>(kSwiGluN * kBlocks * kBlock / 2));
   for (auto& byte : b) byte = static_cast<uint8_t>(rng() & 0xFFu);
