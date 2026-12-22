@@ -22,6 +22,9 @@ struct WebGpuExecutionProviderTestOptions {
   uint64_t max_storage_buffer_binding_size{0};
   // Caps the workgroups per dispatch dimension, so tests can reach dispatch normalization with small inputs.
   uint32_t max_compute_workgroups_per_dimension{0};
+  // Caps compute workgroup size limits, so tests can exercise lower-limit fallbacks.
+  uint32_t max_compute_workgroup_size_x{0};
+  uint32_t max_compute_invocations_per_workgroup{0};
   std::optional<webgpu::MatMulAlgorithm> forced_matmul_algorithm{std::nullopt};
 };
 

@@ -329,6 +329,8 @@ Status ReduceSharedProgram::GenerateShaderCode(ShaderHelper& shader) const {
     shader.AdditionalImplementation()
         << "var<workgroup> aBestIndices : array<u32, " << workgroup_size_ << ">;\n";
     if (is_float_arg_reduce) {
+      // Use explicit IEEE bit checks rather than relying solely on floating-point NaN
+      // comparisons, which fast-math shader backends may optimize away.
       shader.AdditionalImplementation()
           << "fn is_nan(value: f32) -> bool {\n"
           << "  return (bitcast<u32>(value) & 0x7fffffffu) > 0x7f800000u;\n"
@@ -414,9 +416,9 @@ Status ReduceSharedProgram::GenerateShaderCode(ShaderHelper& shader) const {
                               << "    if (prefer(candidate, candidateIndex, bestValue, bestIndex)) {\n"
                               << "      bestValue = candidate;\n"
                               << "      bestIndex = candidateIndex;\n"
+                              << "      aBestValues[local_idx] = bestValue;\n"
+                              << "      aBestIndices[local_idx] = bestIndex;\n"
                               << "    }\n"
-                              << "    aBestValues[local_idx] = bestValue;\n"
-                              << "    aBestIndices[local_idx] = bestIndex;\n"
                               << "  }\n"
                               << "  workgroupBarrier();\n"
                               << "}\n"

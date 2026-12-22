@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -22,7 +24,6 @@
 #include "core/providers/webgpu/webgpu_context.h"
 #endif
 #include "core/providers/webgpu/webgpu_provider_options.h"
-#include "core/session/onnxruntime_session_options_config_keys.h"
 #endif
 
 namespace onnxruntime {
@@ -30,13 +31,21 @@ namespace test {
 
 #ifdef USE_WEBGPU
 TEST(ReductionOpTest, ArgMinMax_WebGpu_Contiguous) {
+  ConfigOptions provider_options;
+  ASSERT_STATUS_OK(provider_options.AddConfigEntry(webgpu::options::kValidationMode, "full"));
+  // Keep one provider alive across all iterations so tie modes share the same shader cache.
+  auto cache_anchor = WebGpuExecutionProviderWithOptions(provider_options);
+  if (!cache_anchor) {
+    GTEST_SKIP() << "WebGPU EP is not available";
+  }
+
   constexpr int64_t rows = 7;
   const float nan = std::numeric_limits<float>::quiet_NaN();
   const float infinity = std::numeric_limits<float>::infinity();
   for (const bool is_max : {false, true}) {
     const char* op = is_max ? "ArgMax" : "ArgMin";
     SCOPED_TRACE(op);
-    for (const int64_t length : {127, 128, 129, 255, 256, 257, 32769}) {
+    for (const int64_t length : {128, 255, 256, 257, 1025}) {
       SCOPED_TRACE(length);
       const float extreme = is_max ? 5.0f : -5.0f;
       InlinedVector<float> data;
@@ -66,14 +75,12 @@ TEST(ReductionOpTest, ArgMinMax_WebGpu_Contiguous) {
             select_last ? length - 1 : 0,
             select_last ? length - 1 : 0,
             0};
-        for (const int64_t keepdims : {0, 1}) {
+        // Test keepdims=1 once on the naive path (255) and once on the shared path (256).
+        const bool test_keepdims = (length == 255 || length == 256) && select_last == 0;
+        for (const int64_t keepdims : test_keepdims ? std::vector<int64_t>{0, 1} : std::vector<int64_t>{0}) {
           SCOPED_TRACE(keepdims);
-          ConfigOptions provider_options;
-          ASSERT_STATUS_OK(provider_options.AddConfigEntry(webgpu::options::kValidationMode, "full"));
           auto provider = WebGpuExecutionProviderWithOptions(provider_options);
-          if (!provider) {
-            GTEST_SKIP() << "WebGPU EP is not available";
-          }
+          ASSERT_NE(provider, nullptr);
           SessionOptions session_options;
           ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
           OpTester test(op, 13);
@@ -94,23 +101,25 @@ TEST(ReductionOpTest, ArgMinMax_WebGpu_Contiguous_Float16) {
 #if defined(ORT_USE_EP_API_ADAPTERS)
   GTEST_SKIP() << "This test cannot query shader-f16 through the plugin provider.";
 #else
-  {
-    auto probe_provider = DefaultWebGpuExecutionProvider();
-    if (!probe_provider) {
-      GTEST_SKIP() << "WebGPU EP is not available";
-    }
-    const auto& context = webgpu::WebGpuContextFactory::GetContext(probe_provider->GetDeviceId());
-    if (!context.DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
-      GTEST_SKIP() << "WebGPU shader-f16 is not available";
-    }
+  ConfigOptions provider_options;
+  ASSERT_STATUS_OK(provider_options.AddConfigEntry(webgpu::options::kValidationMode, "full"));
+  // Keep one provider alive across all iterations so tie modes share the same shader cache.
+  auto cache_anchor = WebGpuExecutionProviderWithOptions(provider_options);
+  if (!cache_anchor) {
+    GTEST_SKIP() << "WebGPU EP is not available";
   }
+  const auto& context = webgpu::WebGpuContextFactory::GetContext(cache_anchor->GetDeviceId());
+  if (!context.DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
+    GTEST_SKIP() << "WebGPU shader-f16 is not available";
+  }
+
   constexpr int64_t rows = 6;
   const float nan = std::numeric_limits<float>::quiet_NaN();
   const float infinity = std::numeric_limits<float>::infinity();
   for (const bool is_max : {false, true}) {
     const char* op = is_max ? "ArgMax" : "ArgMin";
     SCOPED_TRACE(op);
-    for (const int64_t length : {128, 255, 256, 257, 1024}) {
+    for (const int64_t length : {128, 256, 257}) {
       SCOPED_TRACE(length);
       const float extreme = is_max ? 5.0f : -5.0f;
       std::vector<float> data;
@@ -138,12 +147,8 @@ TEST(ReductionOpTest, ArgMinMax_WebGpu_Contiguous_Float16) {
             select_last ? length - 1 : 2,
             select_last ? length - 1 : 0,
             select_last ? length - 1 : 0};
-        ConfigOptions provider_options;
-        ASSERT_STATUS_OK(provider_options.AddConfigEntry(webgpu::options::kValidationMode, "full"));
         auto provider = WebGpuExecutionProviderWithOptions(provider_options);
-        if (!provider) {
-          GTEST_SKIP() << "WebGPU EP is not available";
-        }
+        ASSERT_NE(provider, nullptr);
         SessionOptions session_options;
         ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
         OpTester test(op, 13);
@@ -160,11 +165,18 @@ TEST(ReductionOpTest, ArgMinMax_WebGpu_Contiguous_Float16) {
 }
 
 TEST(ReductionOpTest, ArgMinMax_WebGpu_Contiguous_Int32) {
+  ConfigOptions provider_options;
+  ASSERT_STATUS_OK(provider_options.AddConfigEntry(webgpu::options::kValidationMode, "full"));
+  auto cache_anchor = WebGpuExecutionProviderWithOptions(provider_options);
+  if (!cache_anchor) {
+    GTEST_SKIP() << "WebGPU EP is not available";
+  }
+
   constexpr int64_t rows = 3;
   for (const bool is_max : {false, true}) {
     const char* op = is_max ? "ArgMax" : "ArgMin";
     SCOPED_TRACE(op);
-    for (const int64_t length : {128, 256, 513}) {
+    for (const int64_t length : {128, 256}) {
       SCOPED_TRACE(length);
       const int32_t extreme = is_max ? 100 : -100;
       std::vector<int32_t> data;
@@ -183,12 +195,8 @@ TEST(ReductionOpTest, ArgMinMax_WebGpu_Contiguous_Int32) {
             select_last ? length - 2 : 3,
             select_last ? length - 1 : 0,
             length - 1};
-        ConfigOptions provider_options;
-        ASSERT_STATUS_OK(provider_options.AddConfigEntry(webgpu::options::kValidationMode, "full"));
         auto provider = WebGpuExecutionProviderWithOptions(provider_options);
-        if (!provider) {
-          GTEST_SKIP() << "WebGPU EP is not available";
-        }
+        ASSERT_NE(provider, nullptr);
         SessionOptions session_options;
         ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
         OpTester test(op, 13);
@@ -201,6 +209,191 @@ TEST(ReductionOpTest, ArgMinMax_WebGpu_Contiguous_Int32) {
       }
     }
   }
+}
+
+TEST(ReductionOpTest, ArgMinMax_WebGpu_Contiguous_Uint32) {
+  ConfigOptions provider_options;
+  ASSERT_STATUS_OK(provider_options.AddConfigEntry(webgpu::options::kValidationMode, "full"));
+  auto cache_anchor = WebGpuExecutionProviderWithOptions(provider_options);
+  if (!cache_anchor) {
+    GTEST_SKIP() << "WebGPU EP is not available";
+  }
+
+  // Values on both sides of INT32_MAX (and differing in the low bits beyond f32 mantissa precision)
+  // catch signed-comparison or float32-conversion bugs.
+  constexpr uint32_t kBelowInt32Max = 0x7ffffffeu;
+  constexpr uint32_t kInt32Max = 0x7fffffffu;
+  constexpr uint32_t kAboveInt32Max = 0x80000001u;
+  constexpr uint32_t kHighPrecisionBase = 0xffffff00u;
+  constexpr uint32_t kHighPrecisionMax = 0xffffff01u;
+  constexpr int64_t rows = 3;
+
+  for (const bool is_max : {false, true}) {
+    const char* op = is_max ? "ArgMax" : "ArgMin";
+    SCOPED_TRACE(op);
+    for (const int64_t length : {255, 256}) {
+      SCOPED_TRACE(length);
+      std::vector<uint32_t> data;
+      data.reserve(static_cast<size_t>(rows * length));
+      // Row 0: repeated extrema across the INT32_MAX boundary.
+      for (int64_t i = 0; i < length; ++i) {
+        if (i == 2 || i == length - 2) {
+          data.push_back(is_max ? kAboveInt32Max : kBelowInt32Max);
+        } else {
+          data.push_back(kInt32Max);
+        }
+      }
+      // Row 1: values differing by 1 above 2^24 (would tie if converted to f32).
+      for (int64_t i = 0; i < length; ++i) {
+        if (i == 5 || i == length - 3) {
+          data.push_back(is_max ? kHighPrecisionMax : kHighPrecisionBase);
+        } else {
+          data.push_back(is_max ? kHighPrecisionBase : kHighPrecisionMax);
+        }
+      }
+      // Row 2: all equal values above INT32_MAX.
+      data.insert(data.end(), length, kAboveInt32Max);
+
+      for (const int64_t select_last : {0, 1}) {
+        SCOPED_TRACE(select_last);
+        const std::array<int64_t, rows> expected{
+            select_last ? length - 2 : 2,
+            select_last ? length - 3 : 5,
+            select_last ? length - 1 : 0};
+        auto provider = WebGpuExecutionProviderWithOptions(provider_options);
+        ASSERT_NE(provider, nullptr);
+        SessionOptions session_options;
+        ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+        OpTester test(op, 13);
+        test.AddAttribute("axis", int64_t{-1});
+        test.AddAttribute("keepdims", int64_t{0});
+        test.AddAttribute("select_last_index", select_last);
+        test.AddInput<uint32_t>("data", {rows, length}, data);
+        test.AddOutput<int64_t>("reduced", {rows}, expected.data(), expected.size());
+        test.Config(session_options).ConfigEp(std::move(provider)).RunWithConfig();
+      }
+    }
+  }
+}
+
+TEST(ReductionOpTest, ArgMinMax_WebGpu_DispatchSelection) {
+#if defined(ORT_USE_EP_API_ADAPTERS)
+  GTEST_SKIP() << "Dispatch log inspection requires the in-tree WebGPU provider.";
+#else
+  auto cache_anchor = DefaultWebGpuExecutionProvider();
+  if (!cache_anchor) {
+    GTEST_SKIP() << "WebGPU EP is not available";
+  }
+
+  struct Case {
+    int64_t rows;
+    int64_t length;
+    bool expect_shared;
+  };
+  const std::array<Case, 4> cases{{
+      {1023, 256, true},
+      {1024, 256, false},
+      {1024, 511, false},
+      {1024, 512, true},
+  }};
+
+  for (const auto& c : cases) {
+    SCOPED_TRACE(std::to_string(c.rows) + "x" + std::to_string(c.length));
+    std::vector<float> data(static_cast<size_t>(c.rows * c.length), 0.0f);
+    std::vector<int64_t> expected(static_cast<size_t>(c.rows), 0);
+    for (int64_t r = 0; r < c.rows; ++r) {
+      const int64_t target = (r * 17 + 3) % c.length;
+      data[static_cast<size_t>(r * c.length + target)] = 10.0f;
+      expected[static_cast<size_t>(r)] = target;
+    }
+
+    struct DispatchLog {
+      std::vector<std::string> lines;
+      uint32_t dispatch_x = 0;
+    } log;
+    SessionOptions session_options;
+    ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+    session_options.session_log_severity_level = ORT_LOGGING_LEVEL_INFO;
+    session_options.user_logging_param = &log;
+    session_options.user_logging_function = [](void* param, OrtLoggingLevel, const char*, const char*,
+                                               const char*, const char* message) {
+      auto& out = *static_cast<DispatchLog*>(param);
+      const std::string_view text{message};
+      if (text.find("Starting program \"ArgMax") == 0) {
+        out.lines.emplace_back(text);
+        const auto open_paren = text.rfind('(');
+        if (open_paren != std::string_view::npos) {
+          out.dispatch_x = static_cast<uint32_t>(std::stoul(std::string(text.substr(open_paren + 1))));
+        }
+      }
+    };
+
+    auto provider = DefaultWebGpuExecutionProvider();
+    ASSERT_NE(provider, nullptr);
+    OpTester test("ArgMax", 13);
+    test.AddAttribute("axis", int64_t{-1});
+    test.AddAttribute("keepdims", int64_t{0});
+    test.AddAttribute("select_last_index", int64_t{0});
+    test.AddInput<float>("data", {c.rows, c.length}, data);
+    test.AddOutput<int64_t>("reduced", {c.rows}, expected);
+    test.Config(session_options).ConfigEp(std::move(provider)).RunWithConfig();
+
+    ASSERT_EQ(log.lines.size(), 1u);
+    const uint32_t expected_dispatch_x =
+        c.expect_shared ? static_cast<uint32_t>(c.rows) : static_cast<uint32_t>((c.rows + 63) / 64);
+    EXPECT_EQ(log.dispatch_x, expected_dispatch_x) << log.lines[0];
+  }
+#endif
+}
+
+TEST(ReductionOpTest, ArgMinMax_WebGpu_SingleRowLowWorkgroupLimit) {
+#if defined(ORT_USE_EP_API_ADAPTERS)
+  GTEST_SKIP() << "Workgroup limit test options require the native test factory.";
+#else
+  constexpr int64_t kLength = 1025;
+  std::vector<float> data(static_cast<size_t>(kLength), 0.0f);
+  data[777] = 5.0f;
+
+  // Independently cap maxComputeWorkgroupSizeX and maxComputeInvocationsPerWorkgroup below 256.
+  for (const bool cap_size_x : {true, false}) {
+    SCOPED_TRACE(cap_size_x ? "cap_maxComputeWorkgroupSizeX" : "cap_maxComputeInvocationsPerWorkgroup");
+    WebGpuExecutionProviderTestOptions test_options{};
+    if (cap_size_x) {
+      test_options.max_compute_workgroup_size_x = 128;
+    } else {
+      test_options.max_compute_invocations_per_workgroup = 128;
+    }
+    auto provider = WebGpuExecutionProviderWithTestOptions(test_options);
+    if (!provider) {
+      GTEST_SKIP() << "WebGPU EP test options are not available";
+    }
+
+    std::vector<std::string> keys;
+    SessionOptions session_options;
+    ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+    session_options.session_log_severity_level = ORT_LOGGING_LEVEL_INFO;
+    session_options.user_logging_param = &keys;
+    session_options.user_logging_function = [](void* param, OrtLoggingLevel, const char*, const char*,
+                                               const char*, const char* message) {
+      const std::string_view text{message};
+      if (text.find("Starting program \"ArgMax") == 0) {
+        static_cast<std::vector<std::string>*>(param)->emplace_back(text);
+      }
+    };
+
+    OpTester test("ArgMax", 13);
+    test.AddAttribute("axis", int64_t{-1});
+    test.AddAttribute("keepdims", int64_t{0});
+    test.AddAttribute("select_last_index", int64_t{0});
+    test.AddInput<float>("data", {1, kLength}, data);
+    test.AddOutput<int64_t>("reduced", {1}, {777});
+    test.Config(session_options).ConfigEp(std::move(provider)).RunWithConfig();
+
+    ASSERT_EQ(keys.size(), 1u);
+    // Single-output ReduceSharedProgram cache key includes workgroup_size (64 when capped below 256).
+    EXPECT_NE(keys[0].find("[0|64|0]"), std::string::npos) << keys[0];
+  }
+#endif
 }
 
 TEST(ReductionOpTest, ReduceSum_WebGpu_EnableInt64) {

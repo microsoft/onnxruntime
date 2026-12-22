@@ -72,7 +72,16 @@ class ReduceSharedProgram final : public Program<ReduceSharedProgram> {
       : Program(name),
         reduce_op_type_(reduce_op_type),
         workgroup_size_(workgroup_size),
-        stage_(stage) {}
+        stage_(stage) {
+    const bool is_arg_reduce = reduce_op_type_ == ReduceOpType::ArgMax ||
+                               reduce_op_type_ == ReduceOpType::ArgMin ||
+                               reduce_op_type_ == ReduceOpType::ArgMax_select_last_index ||
+                               reduce_op_type_ == ReduceOpType::ArgMin_select_last_index;
+    ORT_ENFORCE(!is_arg_reduce ||
+                    (stage_ == ReduceSharedStage::Single && workgroup_size_ > 0 &&
+                     (workgroup_size_ & (workgroup_size_ - 1)) == 0),
+                "ReduceSharedProgram: ArgMax/ArgMin requires ReduceSharedStage::Single and a power-of-two workgroup size.");
+  }
   Status GenerateShaderCode(ShaderHelper& wgpuShaderModuleAddRef) const override;
   WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES({"reduceSize", ProgramUniformVariableDataType::Uint32},
                                           {"partsPerUnit", ProgramUniformVariableDataType::Uint32},
