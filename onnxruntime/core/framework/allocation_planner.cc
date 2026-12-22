@@ -8,6 +8,9 @@
 #include <list>
 #endif
 #include <charconv>
+#include <cstdint>
+#include <limits>
+#include <utility>
 #include <vector>
 #include <algorithm>
 #include <deque>
@@ -218,6 +221,10 @@ class PlannerImpl {
 #if !defined(ORT_MINIMAL_BUILD)
     OrtValueIndex next_free_buffer = -1;
 #endif
+    // Normalized estimated byte size (treating symbolic dims as 1) and cumulative same-device
+    // kAllocate bytes at the moment this buffer became free. Used for O(1) staleness checks.
+    uint64_t estimated_free_bytes = 0;
+    uint64_t freed_at_alloc_bytes = 0;
     bool is_inplace_reuse = false;
 #if !defined(ORT_MINIMAL_BUILD) && defined(ORT_MEMORY_PROFILE)
     OrtValueIndex inplace_reused_buffer_index = -1;  // index of original buffer to reuse inplace
@@ -247,6 +254,14 @@ class PlannerImpl {
   // they became free (more recently freed earlier in the list).
   std::list<FreeBufferInfo> freelist_;
 #endif
+
+  // Minimum normalized buffer size eligible for staleness eviction. Small tensors
+  // (e.g. shapes, scalars, control buffers) remain in the freelist to avoid churn.
+  static constexpr uint64_t kMinEvictableBufferBytes = 64 * 1024;
+
+  // Cumulative normalized bytes of fresh kAllocate buffers emitted per device
+  // within the current stream's reuse pass.
+  InlinedVector<std::pair<OrtDevice, uint64_t>> cumulative_alloc_bytes_by_loc_;
 
   OrtValueIndex Index(const OrtValueName& name) {
     OrtValueIndex result;
@@ -588,6 +603,113 @@ class PlannerImpl {
     return SameSize(*p_shape1, arg1, *p_shape2, arg2);
   }
 
+  // Estimate normalized byte size of a tensor for comparing relative allocation pressure.
+  // Symbolic dimensions (e.g., dynamic batch_size) are normalized to 1 so ratios across
+  // stages sharing the same symbolic dims remain exact.
+  uint64_t EstimateNormalizedByteSize(const onnxruntime::NodeArg& arg,
+                                      const TensorShapeProto& shape) const {
+    if (!arg.Exists() || IsNonTensor(arg) || shape.dim_size() == 0) {
+      return 0;
+    }
+#if !defined(DISABLE_OPTIONAL_TYPE)
+    if (IsOptionalType(arg)) {
+      return 0;
+    }
+#endif
+    const auto* type_proto = arg.TypeAsProto();
+    if (type_proto == nullptr || !utils::HasTensorType(*type_proto)) {
+      return 0;
+    }
+    const auto elem_type = type_proto->tensor_type().elem_type();
+    if (elem_type == ONNX_NAMESPACE::TensorProto_DataType_UNDEFINED ||
+        elem_type == ONNX_NAMESPACE::TensorProto_DataType_STRING) {
+      return 0;
+    }
+    const auto* tensor_type = DataTypeImpl::TensorTypeFromONNXEnum(elem_type);
+    if (tensor_type == nullptr) {
+      return 0;
+    }
+
+    uint64_t elem_count = 1;
+    for (int i = 0; i < shape.dim_size(); ++i) {
+      const auto& dim = shape.dim(i);
+      if (utils::HasDimValue(dim)) {
+        if (dim.dim_value() <= 0) {
+          return 0;
+        }
+        const uint64_t d = static_cast<uint64_t>(dim.dim_value());
+        if (elem_count > std::numeric_limits<uint64_t>::max() / d) {
+          return 0;
+        }
+        elem_count *= d;
+      }
+      // Symbolic / unknown dims are normalized to 1.
+    }
+
+    const auto storage = GetElementStorage(tensor_type->GetElementType());
+    if (storage.element_size == 0 || storage.sub_element_count <= 0) {
+      return 0;
+    }
+    const uint64_t sub_elems = static_cast<uint64_t>(storage.sub_element_count);
+    const uint64_t storage_units = (elem_count / sub_elems) + (elem_count % sub_elems != 0 ? 1 : 0);
+    const uint64_t elem_size = static_cast<uint64_t>(storage.element_size);
+    if (storage_units > std::numeric_limits<uint64_t>::max() / elem_size) {
+      return 0;
+    }
+    return storage_units * elem_size;
+  }
+
+  uint64_t GetCumulativeAllocBytes(const OrtDevice& loc) const {
+    for (const auto& entry : cumulative_alloc_bytes_by_loc_) {
+      if (entry.first == loc) {
+        return entry.second;
+      }
+    }
+    return 0;
+  }
+
+  // Record a fresh kAllocate on a device so stale dead buffers sitting in the freelist
+  // on that same device can be lazily evicted in O(1) when later queried.
+  void RecordFreshAllocation(const onnxruntime::NodeArg& new_alloc_arg,
+                             const TensorShapeProto* shape) {
+    if (!context_->GetEnableMemoryReuse() || shape == nullptr) {
+      return;
+    }
+    const uint64_t new_bytes = EstimateNormalizedByteSize(new_alloc_arg, *shape);
+    if (new_bytes == 0) {
+      return;
+    }
+    const auto& loc = AllocPlan(new_alloc_arg.Name()).location;
+    for (auto& entry : cumulative_alloc_bytes_by_loc_) {
+      if (entry.first == loc) {
+        if (entry.second <= std::numeric_limits<uint64_t>::max() - new_bytes) {
+          entry.second += new_bytes;
+        } else {
+          entry.second = std::numeric_limits<uint64_t>::max();
+        }
+        return;
+      }
+    }
+    cumulative_alloc_bytes_by_loc_.emplace_back(loc, new_bytes);
+  }
+
+  // A dead buffer (>= 64 KiB) is considered stale once cumulative intervening fresh
+  // allocations on the same device reach its own size. Evicting it prevents cross-stage
+  // lifetime stretching (e.g. U-Net encoder -> decoder, Transformer Attention <-> MLP)
+  // while preserving short-range reuse within uniform/bottleneck blocks (e.g. ResNet-50)
+  // and on small CPU/control tensors.
+  bool IsFreeBufferStale(size_t reusable, uint64_t current_alloc_bytes) const {
+    const auto& info = ort_value_info_[reusable];
+    if (info.estimated_free_bytes < kMinEvictableBufferBytes) {
+      return false;
+    }
+    const uint64_t intervening_alloc_bytes =
+        current_alloc_bytes >= info.freed_at_alloc_bytes
+            ? current_alloc_bytes - info.freed_at_alloc_bytes
+            : 0;
+    return intervening_alloc_bytes >= info.estimated_free_bytes;
+  }
+
 #if !defined(ORT_MINIMAL_BUILD)
   std::optional<size_t> GetReuseKey(const NodeArg& arg, const TensorShapeProto& shape) {
     if (shape.dim_size() == 0) return std::nullopt;
@@ -621,20 +743,45 @@ class PlannerImpl {
     const auto* shape = context_->GetShape(*arg);
     if (!shape) return;
     if (auto key = GetReuseKey(*arg, *shape)) {
+      const uint64_t est_bytes = EstimateNormalizedByteSize(*arg, *shape);
+      ort_value_info_[value].estimated_free_bytes = est_bytes;
+      ort_value_info_[value].freed_at_alloc_bytes =
+          est_bytes >= kMinEvictableBufferBytes
+              ? GetCumulativeAllocBytes(AllocPlan(arg->Name()).location)
+              : 0;
       auto& head = freelists_.GetOrCreate(*key);
       ort_value_info_[value].next_free_buffer =
           head ? static_cast<OrtValueIndex>(*head) : -1;
       head = static_cast<size_t>(value);
     }
   }
+#else
+  void AddFreeBuffer(OrtValueIndex value, size_t program_counter) {
+    const auto* arg = ort_value_info_.at(static_cast<size_t>(value)).p_def_site;
+    const auto* shape = (arg != nullptr && !IsNonTensor(*arg)) ? context_->GetShape(*arg) : nullptr;
+    const uint64_t est_bytes = shape != nullptr ? EstimateNormalizedByteSize(*arg, *shape) : 0;
+    ort_value_info_[value].estimated_free_bytes = est_bytes;
+    ort_value_info_[value].freed_at_alloc_bytes =
+        (arg != nullptr && est_bytes >= kMinEvictableBufferBytes)
+            ? GetCumulativeAllocBytes(AllocPlan(arg->Name()).location)
+            : 0;
+    freelist_.push_front(FreeBufferInfo(value, program_counter));
+  }
 #endif
 
   // Find a compatible buffer; full builds restrict the candidates with the reuse index.
-  bool FindReusableTensor(const onnxruntime::NodeArg& output_arg, OrtValueIndex* reusable_tensor) {
+  bool FindReusableTensor(const onnxruntime::NodeArg& output_arg, OrtValueIndex* reusable_tensor,
+                          const TensorShapeProto** out_shape = nullptr, bool* shape_fetched = nullptr) {
     if (!context_->GetEnableMemoryReuse()) {
       return false;
     }
     auto p_required_buffer_shape = context_->GetShape(output_arg);
+    if (out_shape != nullptr) {
+      *out_shape = p_required_buffer_shape;
+    }
+    if (shape_fetched != nullptr) {
+      *shape_fetched = true;
+    }
     if (nullptr == p_required_buffer_shape || p_required_buffer_shape->dim_size() == 0) return false;
 #if !defined(ORT_MINIMAL_BUILD)
     auto key = GetReuseKey(output_arg, *p_required_buffer_shape);
@@ -643,19 +790,19 @@ class PlannerImpl {
     if (head == nullptr || !*head) return false;
 #endif
     auto& required_memory_info = AllocPlan(output_arg.Name()).location;
+    const uint64_t current_alloc_bytes = GetCumulativeAllocBytes(required_memory_info);
 
 #if !defined(ORT_MINIMAL_BUILD)
     OrtValueIndex previous = -1;
-    for (auto value = static_cast<OrtValueIndex>(**head); value != -1;
-         previous = value, value = ort_value_info_[value].next_free_buffer) {
+    auto value = static_cast<OrtValueIndex>(**head);
+    while (value != -1) {
       size_t reusable = static_cast<size_t>(value);
-#else
-    for (auto it = freelist_.begin(); it != freelist_.end(); ++it) {
-      size_t reusable = static_cast<size_t>(it->ml_value);
-#endif
+      OrtValueIndex next = ort_value_info_[reusable].next_free_buffer;
       const onnxruntime::NodeArg* p_node_arg = ort_value_info_.at(reusable).p_def_site;
       if (!p_node_arg) {
         // TODO this should be an error case, needs more investigation
+        previous = value;
+        value = next;
         continue;
       }
 
@@ -664,19 +811,42 @@ class PlannerImpl {
       // sure if the re-used tensor will be a None or otherwise. This cannot
       // be determined statically.
       if (IsOptionalType(*p_node_arg)) {
+        previous = value;
+        value = next;
         continue;
       }
 #endif
 
       auto& available_memory_info = AllocPlan(p_node_arg->Name()).location;
-      if (!(available_memory_info == required_memory_info)) continue;
+      if (!(available_memory_info == required_memory_info)) {
+        previous = value;
+        value = next;
+        continue;
+      }
+
+      if (IsFreeBufferStale(reusable, current_alloc_bytes)) {
+        if (previous != -1) {
+          ort_value_info_[previous].next_free_buffer = next;
+        } else if (next != -1) {
+          *head = static_cast<size_t>(next);
+        } else {
+          head->reset();
+        }
+        ort_value_info_[reusable].next_free_buffer = -1;
+#if !defined(ORT_MINIMAL_BUILD) || defined(ORT_EXTENDED_MINIMAL_BUILD)
+        LOGS(logger_, VERBOSE) << "Evicting stale free buffer " << p_node_arg->Name()
+                               << " (est_bytes=" << ort_value_info_[reusable].estimated_free_bytes
+                               << ") from freelist after intervening kAllocate pressure";
+#endif
+        value = next;
+        continue;
+      }
+
       auto p_available_buffer_shape = context_->GetShape(*p_node_arg);
       if (nullptr != p_available_buffer_shape) {
         if (SameSize(*p_available_buffer_shape, *p_node_arg,
                      *p_required_buffer_shape, output_arg)) {
-#if !defined(ORT_MINIMAL_BUILD)
           *reusable_tensor = value;
-          auto next = ort_value_info_[reusable].next_free_buffer;
           if (previous != -1) {
             ort_value_info_[previous].next_free_buffer = next;
           } else if (next != -1) {
@@ -684,14 +854,61 @@ class PlannerImpl {
           } else {
             head->reset();
           }
-#else
-          *reusable_tensor = it->ml_value;
-          freelist_.erase(it);
-#endif
+          ort_value_info_[reusable].next_free_buffer = -1;
           return true;
         }
       }
+      previous = value;
+      value = next;
     }
+#else
+    for (auto it = freelist_.begin(); it != freelist_.end();) {
+      size_t reusable = static_cast<size_t>(it->ml_value);
+      const onnxruntime::NodeArg* p_node_arg = ort_value_info_.at(reusable).p_def_site;
+      if (!p_node_arg) {
+        // TODO this should be an error case, needs more investigation
+        ++it;
+        continue;
+      }
+
+#if !defined(DISABLE_OPTIONAL_TYPE)
+      // Make sure optional types are not up for re-use as we aren't quite
+      // sure if the re-used tensor will be a None or otherwise. This cannot
+      // be determined statically.
+      if (IsOptionalType(*p_node_arg)) {
+        ++it;
+        continue;
+      }
+#endif
+
+      auto& available_memory_info = AllocPlan(p_node_arg->Name()).location;
+      if (!(available_memory_info == required_memory_info)) {
+        ++it;
+        continue;
+      }
+
+      if (IsFreeBufferStale(reusable, current_alloc_bytes)) {
+#if !defined(ORT_MINIMAL_BUILD) || defined(ORT_EXTENDED_MINIMAL_BUILD)
+        LOGS(logger_, VERBOSE) << "Evicting stale free buffer " << p_node_arg->Name()
+                               << " (est_bytes=" << ort_value_info_[reusable].estimated_free_bytes
+                               << ") from freelist after intervening kAllocate pressure";
+#endif
+        it = freelist_.erase(it);
+        continue;
+      }
+
+      auto p_available_buffer_shape = context_->GetShape(*p_node_arg);
+      if (nullptr != p_available_buffer_shape) {
+        if (SameSize(*p_available_buffer_shape, *p_node_arg,
+                     *p_required_buffer_shape, output_arg)) {
+          *reusable_tensor = it->ml_value;
+          freelist_.erase(it);
+          return true;
+        }
+      }
+      ++it;
+    }
+#endif
     return false;
   }
 
@@ -1621,6 +1838,7 @@ class PlannerImpl {
 #else
       freelist_.clear();  // DONOT share freelist across streams
 #endif
+      cumulative_alloc_bytes_by_loc_.clear();
     }
 #if !defined(ORT_MINIMAL_BUILD) && defined(ORT_MEMORY_PROFILE)
     CalculateLifetime(ort_value_usecount);
@@ -1722,19 +1940,27 @@ class PlannerImpl {
 #endif
         } else if (IsNonTensor(*node_output)) {
           AllocPlan(current).alloc_kind = AllocKind::kAllocate;
-        } else if (!context_->IsParallelExecutionEnabled() &&
-                   OutputHasConsumerNode(*pnode, static_cast<int>(output_arg_def_index)) &&
-                   FindReusableTensor(*node_output, &reused)) {
-          // The check that OutputHasConsumerNode is to handle an edge case where a node produces a value that is
-          // not consumed by any other nodes. If we set it to kReuse the buffer will be freed prematurely as the
-          // logic in GenerateDeallocationPlan is based on processing consumer nodes. Changing the implementation of
-          // GenerateDeallocationPlan is an alternative but that would be a much bigger change.
-
-          // Reuse an available (dead) buffer for this output, this is only for sequential execution.
-          Reuse(reused, current, AllocKind::kReuse);
         } else {
-          // otherwise: allocate a new buffer for this output
-          AllocPlan(current).alloc_kind = AllocKind::kAllocate;
+          const TensorShapeProto* output_shape = nullptr;
+          bool shape_fetched = false;
+          if (!context_->IsParallelExecutionEnabled() &&
+              OutputHasConsumerNode(*pnode, static_cast<int>(output_arg_def_index)) &&
+              FindReusableTensor(*node_output, &reused, &output_shape, &shape_fetched)) {
+            // The check that OutputHasConsumerNode is to handle an edge case where a node produces a value that is
+            // not consumed by any other nodes. If we set it to kReuse the buffer will be freed prematurely as the
+            // logic in GenerateDeallocationPlan is based on processing consumer nodes. Changing the implementation of
+            // GenerateDeallocationPlan is an alternative but that would be a much bigger change.
+
+            // Reuse an available (dead) buffer for this output, this is only for sequential execution.
+            Reuse(reused, current, AllocKind::kReuse);
+          } else {
+            // otherwise: allocate a new buffer for this output
+            AllocPlan(current).alloc_kind = AllocKind::kAllocate;
+            if (!shape_fetched && context_->GetEnableMemoryReuse()) {
+              output_shape = context_->GetShape(*node_output);
+            }
+            RecordFreshAllocation(*node_output, output_shape);
+          }
         }
       }
 
@@ -1757,7 +1983,7 @@ class PlannerImpl {
 #if !defined(ORT_MINIMAL_BUILD)
             AddFreeBuffer(original);
 #else
-            freelist_.push_front(FreeBufferInfo(original, program_counter));
+            AddFreeBuffer(original, program_counter);
 #endif
           }
         }
@@ -1781,7 +2007,7 @@ class PlannerImpl {
 #if !defined(ORT_MINIMAL_BUILD)
             AddFreeBuffer(original);
 #else
-            freelist_.push_front(FreeBufferInfo(original, program_counter));
+            AddFreeBuffer(original, program_counter);
 #endif
           }
         }
@@ -1799,7 +2025,7 @@ class PlannerImpl {
 #if !defined(ORT_MINIMAL_BUILD)
               AddFreeBuffer(original);
 #else
-              freelist_.push_front(FreeBufferInfo(original, program_counter));
+              AddFreeBuffer(original, program_counter);
 #endif
             }
           }
