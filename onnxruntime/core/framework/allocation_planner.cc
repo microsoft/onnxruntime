@@ -608,7 +608,7 @@ class PlannerImpl {
   // stages sharing the same symbolic dims remain exact.
   uint64_t EstimateNormalizedByteSize(const onnxruntime::NodeArg& arg,
                                       const TensorShapeProto& shape) const {
-    if (!arg.Exists() || IsNonTensor(arg) || shape.dim_size() == 0) {
+    if (!arg.Exists() || IsNonTensor(arg)) {
       return 0;
     }
 #if !defined(DISABLE_OPTIONAL_TYPE)
@@ -757,6 +757,7 @@ class PlannerImpl {
   }
 #else
   void AddFreeBuffer(OrtValueIndex value, size_t program_counter) {
+    if (!context_->GetEnableMemoryReuse()) return;
     const auto* arg = ort_value_info_.at(static_cast<size_t>(value)).p_def_site;
     const auto* shape = (arg != nullptr && !IsNonTensor(*arg)) ? context_->GetShape(*arg) : nullptr;
     const uint64_t est_bytes = shape != nullptr ? EstimateNormalizedByteSize(*arg, *shape) : 0;
