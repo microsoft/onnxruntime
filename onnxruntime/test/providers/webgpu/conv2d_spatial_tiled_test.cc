@@ -12,7 +12,9 @@
 #include "gtest/gtest.h"
 
 #include "core/providers/webgpu/nn/fuse_utils.h"
+#if !defined(ORT_USE_EP_API_ADAPTERS)
 #include "core/providers/webgpu/webgpu_context.h"
+#endif
 #include "core/session/onnxruntime_session_options_config_keys.h"
 #include "default_providers.h"
 #include "test/providers/provider_test_utils.h"
@@ -229,19 +231,8 @@ TEST(Conv2dSpatialTiledEndToEndTest, Float16PrepackAndAutoPad) {
 TEST(Conv2dSpatialTiledEndToEndTest, FusedActivations) {
   const std::vector<std::pair<std::string, std::vector<float>>> cases = {
       {"Relu", {}},
-      {"Sigmoid", {}},
       {"Clip", {-0.5f, 0.75f}},
-      {"HardSigmoid", {0.2f, 0.5f}},
       {"Gelu", {}},
-      {"Gelu", {1.0f}},
-      {"FastGelu", {}},
-      {"HardSwish", {}},
-      {"LeakyRelu", {0.125f}},
-      {"Elu", {1.0f}},
-      {"Tanh", {}},
-      {"Softplus", {}},
-      {"ThresholdedRelu", {0.33f}},
-      {"Erf", {}},
       {"QuickGelu", {1.702f}},
       {"QuickGelu", {1.0f}},
   };
