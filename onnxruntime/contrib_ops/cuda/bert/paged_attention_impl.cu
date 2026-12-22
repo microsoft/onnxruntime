@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <algorithm>
 #include <cassert>
 #include <cfloat>  // FLT_MAX
 #include <cuda_fp16.h>
@@ -8,6 +9,7 @@
 #include <cuda_fp8.h>
 #endif
 #include <limits>
+#include <memory>
 #include <type_traits>
 #include "core/providers/cuda/cu_inc/common.cuh"
 #include "core/providers/cuda/cu_inc/pdl.cuh"
@@ -4909,8 +4911,9 @@ __global__ void CudnnPrefillLengthsKernel(const int* __restrict__ cumulative_seq
 }
 
 // Causal prefill of one sequence on cuDNN SDPA (cudnn_sdpa::run_prefill): the quantized cache is dequantized into the
-// dense staging buffers as for FlashAttention, the prologue writes Q straight into the padded query buffer, and the
-// padded output is copied back.
+// dense staging buffers as for FlashAttention, the prologue writes Q straight into the padded query buffer, and a
+// padded output is copied back. With cudnn_prefill_host_seqlens, the sequence lengths are copied to the host ahead of
+// the prologue and awaited behind the gather, which keep the GPU busy meanwhile.
 template <typename T, typename TCACHE>
 Status CudnnPrefillAttention(const cudaDeviceProp& device_prop, Stream* ort_stream,
                              contrib::PagedAttentionParameters& parameters, PagedAttentionData<T, TCACHE>& data,
@@ -4920,6 +4923,19 @@ Status CudnnPrefillAttention(const cudaDeviceProp& device_prop, Stream* ort_stre
   } else {
     auto stream = static_cast<cudaStream_t>(ort_stream->GetHandle());
     const int max_threads_per_block = device_prop.maxThreadsPerBlock;
+    int* host_seqlens = data.cudnn_prefill_host_seqlens;
+    std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, decltype(&cudaEventDestroy)> host_seqlens_ready(
+        nullptr, cudaEventDestroy);
+    if (host_seqlens != nullptr) {
+      cudaEvent_t event = nullptr;
+      CUDA_RETURN_IF_ERROR(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+      host_seqlens_ready.reset(event);
+      CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(host_seqlens, data.cumulative_seqlens_q, 2 * sizeof(int),
+                                           cudaMemcpyDeviceToHost, stream));
+      CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(host_seqlens + 2, data.cumulative_seqlens_kv, 2 * sizeof(int),
+                                           cudaMemcpyDeviceToHost, stream));
+      CUDA_RETURN_IF_ERROR(cudaEventRecord(event, stream));
+    }
     T* query = nullptr;
     ORT_RETURN_IF_ERROR((PrepareQueryAndCache<T, TCACHE>(stream, parameters, data, max_threads_per_block, &query)));
     const size_t rows_bytes =
@@ -4941,13 +4957,32 @@ Status CudnnPrefillAttention(const cudaDeviceProp& device_prop, Stream* ort_stre
         data.gathered_value, parameters.kv_num_heads * parameters.head_size, data.cudnn_prefill_q_capacity,
         data.cudnn_prefill_kv_capacity, data.cudnn_prefill_staging_rows);
     CUDA_RETURN_IF_ERROR(cudaGetLastError());
-    onnxruntime::cudnn_sdpa::run_prefill(
-        data.cudnn_prefill_out, data.cudnn_prefill_q, data.gathered_key, data.gathered_value,
-        data.cudnn_prefill_seq_lens, parameters.num_heads, parameters.kv_num_heads, parameters.head_size,
-        data.cudnn_prefill_q_capacity, data.cudnn_prefill_kv_capacity, scale, std::max(parameters.local_window_size, 0),
-        std::is_same_v<T, BFloat16>, static_cast<cudnnHandle_t>(data.cudnn_handle), ort_stream, data.cudnn_allocator);
-    CUDA_RETURN_IF_ERROR(
-        cudaMemcpyAsync(data.output, data.cudnn_prefill_out, rows_bytes, cudaMemcpyDeviceToDevice, stream));
+    int s_q = 0;
+    int s_kv = 0;
+    if (host_seqlens != nullptr) {
+      CUDA_RETURN_IF_ERROR(cudaEventSynchronize(host_seqlens_ready.get()));
+      // The clamps of CudnnPrefillLengthsKernel.
+      s_q = std::clamp(host_seqlens[1] - host_seqlens[0], 0, data.cudnn_prefill_q_capacity);
+      s_kv = std::clamp(host_seqlens[3] - host_seqlens[2], 0,
+                        std::min(data.cudnn_prefill_kv_capacity, data.cudnn_prefill_staging_rows));
+      if (s_q == 0 || s_q > s_kv) {
+        // Only malformed lengths leave the query rows without a defined context.
+        CUDA_RETURN_IF_ERROR(cudaMemsetAsync(data.output, 0, rows_bytes, stream));
+        return Status::OK();
+      }
+    }
+    const onnxruntime::cudnn_sdpa::PrefillParams prefill_params{
+        parameters.num_heads, parameters.kv_num_heads, parameters.head_size, data.cudnn_prefill_q_capacity,
+        data.cudnn_prefill_kv_capacity, scale, std::max(parameters.local_window_size, 0), std::is_same_v<T, BFloat16>,
+        /*host_lengths*/ host_seqlens != nullptr};
+    onnxruntime::cudnn_sdpa::run_prefill(prefill_params, data.cudnn_prefill_out, data.cudnn_prefill_q,
+                                         data.gathered_key, data.gathered_value, data.cudnn_prefill_seq_lens, s_q, s_kv,
+                                         static_cast<cudnnHandle_t>(data.cudnn_handle), ort_stream,
+                                         data.cudnn_allocator);
+    if (data.cudnn_prefill_out != data.output) {
+      CUDA_RETURN_IF_ERROR(
+          cudaMemcpyAsync(data.output, data.cudnn_prefill_out, rows_bytes, cudaMemcpyDeviceToDevice, stream));
+    }
     DUMP_TENSOR_INIT();
     DUMP_TENSOR("cudnn prefill output", data.output, parameters.token_count, parameters.num_heads,
                 parameters.head_size);

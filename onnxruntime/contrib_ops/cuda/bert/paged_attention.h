@@ -88,6 +88,9 @@ class PagedAttention final : public CudaKernel {
   // Causal prefill of one sequence over a quantized cache runs on cuDNN SDPA (SM 9.x) instead of FlashAttention, where
   // cuDNN's automatic tier is allowed. ORT_PAGED_CUDNN_PREFILL=0 keeps FlashAttention.
   bool enable_cudnn_prefill_;
+  // Its full-attention layers read the sequence lengths back to run a graph without a padding mask, where cuDNN
+  // supports that. ORT_PAGED_CUDNN_PREFILL=2 keeps the padding mask.
+  bool enable_cudnn_prefill_host_lengths_;
   // Whether k_scale (input 14) and both QK-Norm weights (inputs 12, 13) are constant initializers.
   bool k_scale_constant_ = false;
   bool qk_norm_weights_constant_ = false;

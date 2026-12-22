@@ -1105,35 +1105,37 @@ class TestPagedAttentionInt4(unittest.TestCase):
     def test_bf16_cudnn_prefill(self):
         # One sequence's causal prefill of at least 1024 tokens over an INT8 cache runs on cuDNN SDPA over the
         # dequantized staging buffers, bottom-right aligned to the cached context, with or without a sliding window, and
-        # with key counts that are not multiples of its 128-row key tiles. ORT_PAGED_CUDNN_PREFILL=0 keeps
-        # FlashAttention; both match the FP32 reference.
-        for window in (-1, 2048):
-            for lengths, past in (((1100,), (1501,)), ((1024,), (0,)), ((1200,), (130,))):
-                with self.subTest(window=window, lengths=lengths, past=past):
-                    model, feeds, expected = make_case(
-                        width=128,
-                        heads=32,
-                        kv_heads=2,
-                        lengths=lengths,
-                        past=past,
-                        block_size=256,
-                        window=window,
-                        activation_dtype=ml_dtypes.bfloat16,
-                        cache_dtype=np.int8,
-                    )
-                    for enabled, kernel in (
-                        ("1", "CUDNN_FLASH_ATTENTION"),
-                        ("0", ("FLASH_ATTENTION", "FLASH_ATTENTION_PAGED_INT8")),
-                    ):
-                        with patch.dict(os.environ, {"ORT_PAGED_CUDNN_PREFILL": enabled}):
-                            actual = run_with_kernel(model, feeds, kernel)[0]
-                        np.testing.assert_allclose(
-                            actual["output"].astype(np.float32),
-                            expected["output"].astype(np.float32),
-                            atol=6e-3,
-                            rtol=5e-3,
-                            err_msg=f"ORT_PAGED_CUDNN_PREFILL={enabled}",
-                        )
+        # with key counts that are not multiples of its 128-row key tiles. Full attention reads its lengths back to drop
+        # the padding mask, which ORT_PAGED_CUDNN_PREFILL=2 keeps; ORT_PAGED_CUDNN_PREFILL=0 keeps FlashAttention. All
+        # match the FP32 reference. The bounds in attention_metadata must not move the mask, even when they agree.
+        flash = ("FLASH_ATTENTION", "FLASH_ATTENTION_PAGED_INT8")
+        for window, modes in ((-1, ("1", "2", "0")), (2048, ("1", "0"))):
+            for lengths, past in (((2100,), (300,)), ((1024,), (0,)), ((1200,), (130,))):
+                model, feeds, expected = make_case(
+                    width=128,
+                    heads=32,
+                    kv_heads=2,
+                    lengths=lengths,
+                    past=past,
+                    block_size=256,
+                    window=window,
+                    activation_dtype=ml_dtypes.bfloat16,
+                    cache_dtype=np.int8,
+                )
+                capacity = feeds["block_table"].shape[1] * 256
+                for mode in modes:
+                    for kv_bounds in ((lengths[0] + past[0], 1), (capacity, capacity)):
+                        with self.subTest(window=window, lengths=lengths, past=past, mode=mode, kv_bounds=kv_bounds):
+                            feeds["attention_metadata"][1:] = kv_bounds
+                            with patch.dict(os.environ, {"ORT_PAGED_CUDNN_PREFILL": mode}):
+                                kernel = flash if mode == "0" else "CUDNN_FLASH_ATTENTION"
+                                actual = run_with_kernel(model, feeds, kernel)[0]
+                            np.testing.assert_allclose(
+                                actual["output"].astype(np.float32),
+                                expected["output"].astype(np.float32),
+                                atol=6e-3,
+                                rtol=5e-3,
+                            )
 
     @unittest.skipUnless(has_sm80_cuda(), "The GQA decode kernel requires an SM80 or newer GPU")
     def test_bf16_int4_group16_without_gqa_kernel_falls_back(self):

@@ -373,12 +373,15 @@ struct PagedAttentionData {
 
   // Causal prefill of one sequence on cuDNN SDPA over the dense staging buffers (see cudnn_sdpa::run_prefill). Q is
   // written to cudnn_prefill_q and attention to cudnn_prefill_out, both [cudnn_prefill_q_capacity, num_heads,
-  // head_size]; the graph is padded to (cudnn_prefill_q_capacity, cudnn_prefill_kv_capacity) and
-  // cudnn_prefill_seq_lens (device int32 pair) carries the actual {s_q, s_kv}. Uses cudnn_handle / cudnn_allocator.
+  // head_size] (cudnn_prefill_out is the op's output when the step fills the capacity); the graph is padded to
+  // (cudnn_prefill_q_capacity, cudnn_prefill_kv_capacity) and cudnn_prefill_seq_lens (device int32 pair) carries the
+  // actual {s_q, s_kv}. A non-null cudnn_prefill_host_seqlens (pinned) selects the graph without a padding mask and
+  // receives {cumulative_seqlens_q[0..1], cumulative_seqlens_kv[0..1]}. Uses cudnn_handle / cudnn_allocator.
   bool use_cudnn_prefill = false;
   T* cudnn_prefill_q = nullptr;
   T* cudnn_prefill_out = nullptr;
   int* cudnn_prefill_seq_lens = nullptr;
+  int* cudnn_prefill_host_seqlens = nullptr;
   int cudnn_prefill_q_capacity = 0;
   int cudnn_prefill_kv_capacity = 0;
   int cudnn_prefill_staging_rows = 0;  // rows of gathered_key / gathered_value

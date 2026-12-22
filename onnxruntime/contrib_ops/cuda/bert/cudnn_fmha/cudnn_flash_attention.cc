@@ -91,15 +91,16 @@ bool is_supported_prefill(const cudaDeviceProp& /*dprops*/, int /*num_heads_q*/,
   return false;
 }
 
-bool try_build_prefill_graph(int /*num_heads_q*/, int /*num_heads_kv*/, int /*head_size*/, int /*q_capacity*/,
-                             int /*kv_capacity*/, float /*scale*/, int /*sliding_window*/, bool /*is_bf16*/,
-                             cudnnHandle_t /*handle*/, cudaStream_t /*stream*/) {
+bool supports_prefill_host_lengths() {
   return false;
 }
 
-void run_prefill(void* /*output*/, const void* /*q*/, const void* /*k*/, const void* /*v*/, const int* /*seq_lens*/,
-                 int /*num_heads_q*/, int /*num_heads_kv*/, int /*head_size*/, int /*q_capacity*/,
-                 int /*kv_capacity*/, float /*scale*/, int /*sliding_window*/, bool /*is_bf16*/,
+bool try_build_prefill_graph(const PrefillParams& /*params*/, cudnnHandle_t /*handle*/, cudaStream_t /*stream*/) {
+  return false;
+}
+
+void run_prefill(const PrefillParams& /*params*/, void* /*output*/, const void* /*q*/, const void* /*k*/,
+                 const void* /*v*/, const int* /*seq_lens*/, int /*host_s_q*/, int /*host_s_kv*/,
                  cudnnHandle_t /*handle*/, Stream* /*stream*/, AllocatorPtr /*allocator*/) {
   ORT_THROW("OnnxRuntime was not compiled with cuDNN Flash Attention.");
 }
@@ -271,6 +272,8 @@ struct GraphParams {
   bool has_padding_mask_kv;
   // Align the causal mask to the bottom-right of the (masked) sequence lengths even when the declared lengths agree.
   bool bottom_right;
+  // The sequence lengths are capacities; each execution supplies the actual shapes (cuDNN override shapes).
+  bool override_shapes;
   int sliding_window;
 
   bool operator==(const GraphParams& rhs) const {
@@ -292,6 +295,7 @@ struct GraphParams {
            has_padding_mask_q == rhs.has_padding_mask_q &&
            has_padding_mask_kv == rhs.has_padding_mask_kv &&
            bottom_right == rhs.bottom_right &&
+           override_shapes == rhs.override_shapes &&
            sliding_window == rhs.sliding_window;
   }
 };
@@ -326,6 +330,9 @@ std::shared_ptr<fe::graph::Graph> build_graph(GraphParams& params, bool throw_on
   mha_graph->set_io_data_type(is_bf16 ? fe::DataType_t::BFLOAT16 : fe::DataType_t::HALF)
       .set_intermediate_data_type(fe::DataType_t::FLOAT)
       .set_compute_data_type(fe::DataType_t::FLOAT);
+  if (params.override_shapes) {
+    mha_graph->set_override_shape_enabled(true);
+  }
 
   bool is_q_bsnh = (qkv_format == contrib::AttentionQkvFormat::Q_K_V_BSNH ||
                     qkv_format == contrib::AttentionQkvFormat::Q_K_V_BSNH_BNSH_BNSH);
@@ -657,38 +664,48 @@ bool is_supported_prefill(const cudaDeviceProp& dprops, int num_heads_q, int num
          is_supported(dprops, num_heads_q, num_heads_kv, head_size, head_size, 2, 2, /*is_causal=*/true);
 }
 
-static void FillPrefillGraphParams(GraphParams& params, int num_heads_q, int num_heads_kv, int head_size,
-                                   int q_capacity, int kv_capacity, float scale, int sliding_window, bool is_bf16,
-                                   cudnnHandle_t handle) {
-  FillGraphParams(params, /*batch_size=*/1, num_heads_q, num_heads_kv, head_size, head_size, q_capacity, kv_capacity,
-                  scale, /*is_causal=*/true, is_bf16, /*has_bias=*/false, false, false, /*has_padding_mask=*/true,
-                  sliding_window, AttentionQkvFormat::Q_K_V_BSNH, handle);
-  params.bottom_right = true;
+bool supports_prefill_host_lengths() {
+  // cuDNN before 9.21 cannot execute an SDPA graph with override shapes. From 9.26 on, every length tested gives the
+  // output of a graph built for the actual shape bit for bit.
+#if CUDNN_VERSION >= 92600
+  return cudnnGetVersion() >= 92600;
+#else
+  return false;
+#endif
 }
 
-bool try_build_prefill_graph(int num_heads_q, int num_heads_kv, int head_size, int q_capacity, int kv_capacity,
-                             float scale, int sliding_window, bool is_bf16, cudnnHandle_t handle, cudaStream_t stream) {
-  GraphParams params;
-  FillPrefillGraphParams(params, num_heads_q, num_heads_kv, head_size, q_capacity, kv_capacity, scale,
-                         sliding_window, is_bf16, handle);
-  auto it = mha_graph_cache.find(params);
+static void FillPrefillGraphParams(GraphParams& graph_params, const PrefillParams& params, cudnnHandle_t handle) {
+  // Override shapes with a sliding window give wrong results.
+  ORT_ENFORCE(!params.host_lengths || params.sliding_window == 0,
+              "cuDNN prefill: host lengths require full attention.");
+  FillGraphParams(graph_params, /*batch_size=*/1, params.num_heads_q, params.num_heads_kv, params.head_size,
+                  params.head_size, params.q_capacity, params.kv_capacity, params.scale, /*is_causal=*/true,
+                  params.is_bf16, /*has_bias=*/false, false, false, /*has_padding_mask=*/!params.host_lengths,
+                  params.sliding_window, AttentionQkvFormat::Q_K_V_BSNH, handle);
+  graph_params.bottom_right = true;
+  graph_params.override_shapes = params.host_lengths;
+}
+
+bool try_build_prefill_graph(const PrefillParams& params, cudnnHandle_t handle, cudaStream_t stream) {
+  GraphParams graph_params;
+  FillPrefillGraphParams(graph_params, params, handle);
+  auto it = mha_graph_cache.find(graph_params);
   if (it == mha_graph_cache.end()) {
     if (onnxruntime::llm::common::isCapturing(stream)) {
       return false;
     }
     // A shape cuDNN cannot plan is remembered as such, so later steps go straight to another backend.
-    it = mha_graph_cache.emplace(params, build_graph(params, /*throw_on_failure=*/false)).first;
+    it = mha_graph_cache.emplace(graph_params, build_graph(graph_params, /*throw_on_failure=*/false)).first;
   }
   return it->second != nullptr;
 }
 
-void run_prefill(void* output, const void* q, const void* k, const void* v, const int* seq_lens, int num_heads_q,
-                 int num_heads_kv, int head_size, int q_capacity, int kv_capacity, float scale, int sliding_window,
-                 bool is_bf16, cudnnHandle_t handle, Stream* stream, AllocatorPtr allocator) {
-  GraphParams params;
-  FillPrefillGraphParams(params, num_heads_q, num_heads_kv, head_size, q_capacity, kv_capacity, scale,
-                         sliding_window, is_bf16, handle);
-  auto it = mha_graph_cache.find(params);
+void run_prefill(const PrefillParams& params, void* output, const void* q, const void* k, const void* v,
+                 const int* seq_lens, int host_s_q, int host_s_kv, cudnnHandle_t handle, Stream* stream,
+                 AllocatorPtr allocator) {
+  GraphParams graph_params;
+  FillPrefillGraphParams(graph_params, params, handle);
+  auto it = mha_graph_cache.find(graph_params);
   ORT_ENFORCE(it != mha_graph_cache.end() && it->second != nullptr,
               "cuDNN prefill graph was not built: call try_build_prefill_graph first.");
   const std::shared_ptr<fe::graph::Graph>& mha_graph = it->second;
@@ -698,12 +715,34 @@ void run_prefill(void* output, const void* q, const void* k, const void* v, cons
       {K_UID, const_cast<void*>(k)},
       {V_UID, const_cast<void*>(v)},
       {O_UID, output},
-      {SEQ_LEN_Q_UID, const_cast<int*>(seq_lens)},
-      {SEQ_LEN_KV_UID, const_cast<int*>(seq_lens + 1)},
   };
-  auto bytes = mha_graph->get_workspace_size();
-  IAllocatorUniquePtr<void> buffer = IAllocator::MakeUniquePtr<void>(allocator, bytes, false, stream);
-  CUDNN_FE_CALL_THROW(mha_graph->execute(handle, variant_pack, buffer.get()));
+  if (!params.host_lengths) {
+    variant_pack[SEQ_LEN_Q_UID] = const_cast<int*>(seq_lens);
+    variant_pack[SEQ_LEN_KV_UID] = const_cast<int*>(seq_lens + 1);
+    auto bytes = mha_graph->get_workspace_size();
+    IAllocatorUniquePtr<void> buffer = IAllocator::MakeUniquePtr<void>(allocator, bytes, false, stream);
+    CUDNN_FE_CALL_THROW(mha_graph->execute(handle, variant_pack, buffer.get()));
+    return;
+  }
+
+  ORT_ENFORCE(0 < host_s_q && host_s_q <= host_s_kv && host_s_q <= params.q_capacity &&
+                  host_s_kv <= params.kv_capacity,
+              "cuDNN prefill: lengths (", host_s_q, ", ", host_s_kv, ") do not fit the graph's (", params.q_capacity,
+              ", ", params.kv_capacity, ").");
+  std::vector<int64_t> q_stride;
+  std::vector<int64_t> kv_stride;
+  set_stride(q_stride, params.num_heads_q, host_s_q, params.head_size, /*is_bsnh=*/true);
+  set_stride(kv_stride, params.num_heads_kv, host_s_kv, params.head_size, /*is_bsnh=*/true);
+  const std::vector<int64_t> q_shape = {1, params.num_heads_q, host_s_q, params.head_size};
+  const std::vector<int64_t> kv_shape = {1, params.num_heads_kv, host_s_kv, params.head_size};
+  const std::vector<int64_t> uids = {Q_UID, K_UID, V_UID, O_UID};
+  const std::vector<std::vector<int64_t> > shapes = {q_shape, kv_shape, kv_shape, q_shape};
+  const std::vector<std::vector<int64_t> > strides = {q_stride, kv_stride, kv_stride, q_stride};
+  int64_t bytes = 0;
+  CUDNN_FE_CALL_THROW(mha_graph->get_workspace_size(handle, bytes, uids, shapes, strides));
+  IAllocatorUniquePtr<void> buffer =
+      IAllocator::MakeUniquePtr<void>(allocator, static_cast<size_t>(bytes), false, stream);
+  CUDNN_FE_CALL_THROW(mha_graph->execute(handle, variant_pack, buffer.get(), uids, shapes, strides));
 }
 
 // ---------------------------------------------------------------------------

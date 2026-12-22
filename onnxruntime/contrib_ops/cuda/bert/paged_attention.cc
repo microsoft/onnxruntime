@@ -35,10 +35,10 @@ namespace cuda {
 
 constexpr int kFlashSplitKvMinSequenceLength = 512;
 // cuDNN prefill: the smallest query count it takes (shorter steps stay on FlashAttention) and the smallest key capacity
-// of its padded graphs (one graph covers every context up to 64K keys).
+// of its graphs (the key capacity does not affect their speed, so one graph covers every context up to 1M keys).
 constexpr int kCudnnPrefillMinQueries = 1024;
 constexpr int kCudnnPrefillMaxPow2Queries = 8192;
-constexpr int kCudnnPrefillMinKeys = 65536;
+constexpr int kCudnnPrefillMinKeys = 1 << 20;
 // The split-KV kernel's row block: a single-sequence step with more query tokens than this would
 // already launch several row blocks per head.
 constexpr int kFlashSplitKvMaxQueryLength = 64;
@@ -364,8 +364,9 @@ PagedAttention<T, TK, TV>::PagedAttention(const OpKernelInfo& info)
   constexpr bool kIsFp16OrBf16 = std::is_same_v<T, MLFloat16> || std::is_same_v<T, BFloat16>;
   enable_cudnn_paged_ = kIsFp16OrBf16 && kernel_options_->UseCudnnFlashAttention();
   auto_enable_cudnn_paged_ = kIsFp16OrBf16 && kernel_options_->AllowCudnnFlashAttentionAuto();
-  enable_cudnn_prefill_ = (enable_cudnn_paged_ || auto_enable_cudnn_paged_) &&
-                          ParseEnvironmentVariableWithDefault<int>("ORT_PAGED_CUDNN_PREFILL", 1) != 0;
+  const int cudnn_prefill_mode = ParseEnvironmentVariableWithDefault<int>("ORT_PAGED_CUDNN_PREFILL", 1);
+  enable_cudnn_prefill_ = (enable_cudnn_paged_ || auto_enable_cudnn_paged_) && cudnn_prefill_mode != 0;
+  enable_cudnn_prefill_host_lengths_ = cudnn_prefill_mode == 1;
   const std::string skip_sanitizer_cfg =
       info.GetConfigOptions().GetConfigOrDefault(kOrtSessionOptionsPagedAttentionSkipInputSanitizer, "");
   ORT_ENFORCE(skip_sanitizer_cfg.empty() || skip_sanitizer_cfg == "0" || skip_sanitizer_cfg == "1",
@@ -1634,12 +1635,13 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
       ORT_RETURN_IF_ERROR(ensure_cumulative_seqlens_kv());
     }
     // Causal prefill of one sequence over a quantized cache runs on cuDNN SDPA over the dense staging buffers instead
-    // of FlashAttention (2.0-2.6x faster on H200). The graph is padded to power-of-two lengths -- at least
-    // kCudnnPrefillMinQueries queries and kCudnnPrefillMinKeys keys -- so that a few cached graphs serve every prefill
-    // chunk, with the actual lengths read on device. Building a graph is not capturable.
+    // of FlashAttention (2.0-2.6x faster on H200). A graph is built for capacities -- a few query counts and one key
+    // count -- so that a few cached graphs serve every prefill chunk, with the actual lengths read on device as padding
+    // masks. Those masks cost full attention 6-9%, so its eager steps read the lengths back and pass the actual shapes
+    // instead; attention_metadata cannot replace that readback, because its bounds must never enter a mask. Building a
+    // graph is not capturable.
     bool use_cudnn_prefill = false;
-    int cudnn_prefill_q_capacity = 0;
-    int cudnn_prefill_kv_capacity = 0;
+    onnxruntime::cudnn_sdpa::PrefillParams cudnn_prefill_params{};
     if (enable_cudnn_prefill_ && use_flash_attention && needs_dense_kv && kIsQuantizedCache && !kv_append_only &&
         parameters.batch_size == 1 && parameters.is_causal && parameters.softcap == 0.0f &&
         !parameters.use_smooth_softmax && tree_parent_ids == nullptr &&
@@ -1653,18 +1655,26 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
         }
         return p;
       };
-      // Past kCudnnPrefillMaxPow2Queries, multiples of that many keep the padded Q / output buffers (and the padded
-      // query work of the full-attention layers) small for a long unchunked prefill.
-      cudnn_prefill_q_capacity =
-          parameters.token_count <= kCudnnPrefillMaxPow2Queries
-              ? next_pow2(parameters.token_count)
-              : (parameters.token_count + kCudnnPrefillMaxPow2Queries - 1) / kCudnnPrefillMaxPow2Queries *
-                    kCudnnPrefillMaxPow2Queries;
-      cudnn_prefill_kv_capacity = next_pow2(std::max(max_kv_len, kCudnnPrefillMinKeys));
-      use_cudnn_prefill = onnxruntime::cudnn_sdpa::try_build_prefill_graph(
-          parameters.num_heads, parameters.kv_num_heads, parameters.head_size, cudnn_prefill_q_capacity,
-          cudnn_prefill_kv_capacity, cudnn_scale, std::max(parameters.local_window_size, 0),
-          std::is_same_v<T, BFloat16>, GetCudnnHandle(context), cuda_stream);
+      // Full attention computes the padded query rows too, so its capacity exceeds the step by less than 1/8 of a power
+      // of two (or kCudnnPrefillMinQueries rows). Windowed attention barely depends on them and keeps powers of two;
+      // past kCudnnPrefillMaxPow2Queries, multiples of that many keep its padded Q / output buffers small.
+      const int window = std::max(parameters.local_window_size, 0);
+      const int q_pow2 = next_pow2(parameters.token_count);
+      const int q_granularity = window == 0 ? std::max(q_pow2 / 8, kCudnnPrefillMinQueries)
+                                            : std::min(q_pow2, kCudnnPrefillMaxPow2Queries);
+      cudnn_prefill_params.num_heads_q = parameters.num_heads;
+      cudnn_prefill_params.num_heads_kv = parameters.kv_num_heads;
+      cudnn_prefill_params.head_size = parameters.head_size;
+      cudnn_prefill_params.q_capacity = (parameters.token_count + q_granularity - 1) / q_granularity * q_granularity;
+      cudnn_prefill_params.kv_capacity = next_pow2(std::max(max_kv_len, kCudnnPrefillMinKeys));
+      cudnn_prefill_params.scale = cudnn_scale;
+      cudnn_prefill_params.sliding_window = window;
+      cudnn_prefill_params.is_bf16 = std::is_same_v<T, BFloat16>;
+      cudnn_prefill_params.host_lengths = window == 0 && enable_cudnn_prefill_host_lengths_ &&
+                                          onnxruntime::cudnn_sdpa::supports_prefill_host_lengths() &&
+                                          !onnxruntime::llm::common::isCapturing(cuda_stream);
+      use_cudnn_prefill = onnxruntime::cudnn_sdpa::try_build_prefill_graph(cudnn_prefill_params,
+                                                                           GetCudnnHandle(context), cuda_stream);
     }
     DUMP_STRING("Backend = ", kv_append_only         ? "kv append only"
                               : use_latent_attention ? "latent"
@@ -2028,18 +2038,26 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
     IAllocatorUniquePtr<void> cudnn_prefill_q_buffer;
     IAllocatorUniquePtr<void> cudnn_prefill_out_buffer;
     IAllocatorUniquePtr<void> cudnn_prefill_seq_lens_buffer;
+    IAllocatorUniquePtr<int> cudnn_prefill_host_seqlens_buffer;
     if (use_cudnn_prefill) {
-      const size_t padded_bytes = sizeof(T) * static_cast<size_t>(cudnn_prefill_q_capacity) * parameters.num_heads *
-                                  parameters.head_size;
+      const size_t padded_bytes = sizeof(T) * static_cast<size_t>(cudnn_prefill_params.q_capacity) *
+                                  parameters.num_heads * parameters.head_size;
       cudnn_prefill_q_buffer = GetScratchBuffer<void>(padded_bytes, GetComputeStream(context));
-      cudnn_prefill_out_buffer = GetScratchBuffer<void>(padded_bytes, GetComputeStream(context));
+      data.cudnn_prefill_out = data.output;
+      if (cudnn_prefill_params.q_capacity > parameters.token_count) {
+        cudnn_prefill_out_buffer = GetScratchBuffer<void>(padded_bytes, GetComputeStream(context));
+        data.cudnn_prefill_out = reinterpret_cast<CudaT*>(cudnn_prefill_out_buffer.get());
+      }
+      if (cudnn_prefill_params.host_lengths) {
+        cudnn_prefill_host_seqlens_buffer = this->AllocateBufferOnCPUPinned<int>(4);
+        data.cudnn_prefill_host_seqlens = cudnn_prefill_host_seqlens_buffer.get();
+      }
       cudnn_prefill_seq_lens_buffer = GetScratchBuffer<void>(2 * sizeof(int), GetComputeStream(context));
       data.use_cudnn_prefill = true;
       data.cudnn_prefill_q = reinterpret_cast<CudaT*>(cudnn_prefill_q_buffer.get());
-      data.cudnn_prefill_out = reinterpret_cast<CudaT*>(cudnn_prefill_out_buffer.get());
       data.cudnn_prefill_seq_lens = reinterpret_cast<int*>(cudnn_prefill_seq_lens_buffer.get());
-      data.cudnn_prefill_q_capacity = cudnn_prefill_q_capacity;
-      data.cudnn_prefill_kv_capacity = cudnn_prefill_kv_capacity;
+      data.cudnn_prefill_q_capacity = cudnn_prefill_params.q_capacity;
+      data.cudnn_prefill_kv_capacity = cudnn_prefill_params.kv_capacity;
       data.cudnn_prefill_staging_rows = (total_kv_tokens + 255) / 256 * 256;
     }
     if (use_cudnn_paged || use_cudnn_prefill) {

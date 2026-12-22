@@ -79,18 +79,35 @@ bool has_cached_graph(int batch_size,
 // {s_q, s_kv} with s_q <= q_capacity and s_kv <= kv_capacity. The mask is causal and aligned to the bottom-right of
 // the actual lengths; sliding_window > 0 keeps each query's last sliding_window keys (FlashAttention's
 // window_size_left = sliding_window - 1). Rows of O past s_q are unspecified.
+//
+// host_lengths (full attention only, see supports_prefill_host_lengths) selects a graph without a padding mask that
+// takes the actual shapes from host_s_q and host_s_kv at execution (0 < host_s_q <= host_s_kv, within the capacities);
+// seq_lens is then unused. It is 6-9% faster on H200, and its output is bitwise identical to that of a graph built for
+// the actual shape.
+struct PrefillParams {
+  int num_heads_q;
+  int num_heads_kv;
+  int head_size;
+  int q_capacity;
+  int kv_capacity;
+  float scale;
+  int sliding_window;  // 0: full attention
+  bool is_bf16;
+  bool host_lengths;
+};
+
 bool is_supported_prefill(const cudaDeviceProp& dprops, int num_heads_q, int num_heads_kv, int head_size);
 
-// Looks up, or builds, the graph run_prefill() needs for these arguments in the calling thread's cache. Returns false
-// when cuDNN cannot plan it (remembered for later calls) or when it would have to be built while `stream` is capturing
-// a CUDA graph (building is not capturable); the caller then uses another backend. run_prefill() requires a prior true.
-bool try_build_prefill_graph(int num_heads_q, int num_heads_kv, int head_size, int q_capacity, int kv_capacity,
-                             float scale, int sliding_window, bool is_bf16, cudnnHandle_t handle,
-                             cudaStream_t stream);
+bool supports_prefill_host_lengths();
 
-void run_prefill(void* output, const void* q, const void* k, const void* v, const int* seq_lens, int num_heads_q,
-                 int num_heads_kv, int head_size, int q_capacity, int kv_capacity, float scale, int sliding_window,
-                 bool is_bf16, cudnnHandle_t handle, Stream* stream, AllocatorPtr allocator);
+// Looks up, or builds, the graph run_prefill() needs for `params` in the calling thread's cache. Returns false when
+// cuDNN cannot plan it (remembered for later calls) or when it would have to be built while `stream` is capturing a
+// CUDA graph (building is not capturable); the caller then uses another backend. run_prefill() requires a prior true.
+bool try_build_prefill_graph(const PrefillParams& params, cudnnHandle_t handle, cudaStream_t stream);
+
+void run_prefill(const PrefillParams& params, void* output, const void* q, const void* k, const void* v,
+                 const int* seq_lens, int host_s_q, int host_s_kv, cudnnHandle_t handle, Stream* stream,
+                 AllocatorPtr allocator);
 
 // Paged-KV variant of the SDPA above. The K/V "cache" tensors point into a shared block pool with
 // physical layout [cache_num_blocks, block_size, num_heads_kv, head_size]; a per-batch page_table
