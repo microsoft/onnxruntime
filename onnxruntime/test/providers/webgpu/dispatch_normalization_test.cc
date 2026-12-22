@@ -124,7 +124,7 @@ TEST(WebGpuDispatchNormalizationTest, Conv2dMMSpecializationCacheHintVariesOnlyW
 
 TEST(WebGpuDispatchNormalizationTest, Conv2dSpatialTiledConfigAndDeviceLimits) {
   Conv2dSpatialTiledConfig config;
-  ASSERT_TRUE(GetConv2dSpatialTiledConfig(32, 1, config));
+  ASSERT_TRUE(GetConv2dSpatialTiledConfig(32, config));
   EXPECT_EQ(config.output_channels_tile, 32u);
   EXPECT_EQ(config.output_vectors_tile, 8u);
   EXPECT_EQ(config.tile_width, 16u);
@@ -135,38 +135,36 @@ TEST(WebGpuDispatchNormalizationTest, Conv2dSpatialTiledConfigAndDeviceLimits) {
   EXPECT_EQ(config.patch_height, 10u);
   EXPECT_EQ(config.pixel_threads, 16u);
   EXPECT_EQ(config.thread_count, 128u);
-  ASSERT_TRUE(GetConv2dSpatialTiledConfig(256, 1, config));
+  ASSERT_TRUE(GetConv2dSpatialTiledConfig(256, config));
   EXPECT_EQ(config.output_channels_tile, 64u);
   EXPECT_EQ(config.output_vectors_tile, 16u);
   EXPECT_EQ(config.tile_width, 8u);
   EXPECT_EQ(config.tile_height, 8u);
   EXPECT_EQ(config.pixel_block_width, 2u);
   EXPECT_EQ(config.thread_count, 256u);
-  ASSERT_TRUE(GetConv2dSpatialTiledConfig(96, 1, config));
+  ASSERT_TRUE(GetConv2dSpatialTiledConfig(96, config));
   EXPECT_EQ(config.output_channels_tile, 32u);
-  EXPECT_FALSE(GetConv2dSpatialTiledConfig(32, 2, config));
-  ASSERT_TRUE(GetConv2dSpatialTiledConfig(16, 1, config));
+  ASSERT_TRUE(GetConv2dSpatialTiledConfig(16, config));
   EXPECT_EQ(config.output_channels_tile, 16u);
   EXPECT_EQ(config.output_vectors_tile, 16u);
   EXPECT_EQ(config.output_components, 1u);
   EXPECT_EQ(config.thread_count, 256u);
-  ASSERT_TRUE(GetConv2dSpatialTiledConfig(2, 1, config));
+  ASSERT_TRUE(GetConv2dSpatialTiledConfig(2, config));
   EXPECT_EQ(config.output_channels_tile, 2u);
   EXPECT_EQ(config.output_vectors_tile, 2u);
   EXPECT_EQ(config.output_components, 1u);
   EXPECT_EQ(config.pixel_threads, 32u);
   EXPECT_EQ(config.thread_count, 64u);
-  EXPECT_FALSE(GetConv2dSpatialTiledConfig(17, 1, config));
-  EXPECT_FALSE(GetConv2dSpatialTiledConfig(24, 1, config));
-  EXPECT_FALSE(GetConv2dSpatialTiledConfig(33, 1, config));
-  EXPECT_FALSE(GetConv2dSpatialTiledConfig(48, 1, config));
-  EXPECT_TRUE(GetConv2dSpatialTiledConfig(64, 1, config));
-  EXPECT_FALSE(GetConv2dSpatialTiledConfig(0, 1, config));
-  EXPECT_FALSE(GetConv2dSpatialTiledConfig(64, 3, config));
+  EXPECT_FALSE(GetConv2dSpatialTiledConfig(17, config));
+  EXPECT_FALSE(GetConv2dSpatialTiledConfig(24, config));
+  EXPECT_FALSE(GetConv2dSpatialTiledConfig(33, config));
+  EXPECT_FALSE(GetConv2dSpatialTiledConfig(48, config));
+  EXPECT_TRUE(GetConv2dSpatialTiledConfig(64, config));
+  EXPECT_FALSE(GetConv2dSpatialTiledConfig(0, config));
 
   const Conv2dSpatialTiledConfig config32 = [] {
     Conv2dSpatialTiledConfig value;
-    EXPECT_TRUE(GetConv2dSpatialTiledConfig(32, 1, value));
+    EXPECT_TRUE(GetConv2dSpatialTiledConfig(32, value));
     return value;
   }();
   EXPECT_TRUE(Conv2dSpatialTiledFitsDeviceLimits(config32, 16, 8, 128, config32.workgroup_storage_bytes));
@@ -233,16 +231,16 @@ TEST(WebGpuDispatchNormalizationTest, Conv2dSpatialTiledEligibilityCoversFallbac
 TEST(WebGpuDispatchNormalizationTest, Conv2dSpatialTiledRejectsGeometryOverflow) {
   constexpr int64_t max = std::numeric_limits<int64_t>::max();
   constexpr uint32_t max_pad = std::numeric_limits<uint32_t>::max();
-  EXPECT_TRUE(Conv2dSpatialTiledFitsGeometry(2, 7, 9, 4, 7, 9, 32, 1, 1, 1));
-  EXPECT_FALSE(Conv2dSpatialTiledFitsGeometry(max / 2, 7, 9, 4, 7, 9, 32, 1, 1, 1));
-  EXPECT_FALSE(Conv2dSpatialTiledFitsGeometry(1, 7, 9, 4, max, 9, 32, 1, 1, 1));
-  EXPECT_FALSE(Conv2dSpatialTiledFitsGeometry(1, 7, 9, 4, 7, 9, 32, 1, max_pad, 1));
-  EXPECT_FALSE(Conv2dSpatialTiledFitsGeometry(1, 7, 9, 4, 7, 9, 32, 1, 1, max_pad));
+  EXPECT_TRUE(Conv2dSpatialTiledFitsGeometry(2, 7, 9, 4, 7, 9, 32, 1, 1));
+  EXPECT_FALSE(Conv2dSpatialTiledFitsGeometry(max / 2, 7, 9, 4, 7, 9, 32, 1, 1));
+  EXPECT_FALSE(Conv2dSpatialTiledFitsGeometry(1, 7, 9, 4, max, 9, 32, 1, 1));
+  EXPECT_FALSE(Conv2dSpatialTiledFitsGeometry(1, 7, 9, 4, 7, 9, 32, max_pad, 1));
+  EXPECT_FALSE(Conv2dSpatialTiledFitsGeometry(1, 7, 9, 4, 7, 9, 32, 1, max_pad));
   // 9 * input_channels * output_elements_per_pixel must fit in u32 (vec4 and scalar paths).
-  EXPECT_FALSE(Conv2dSpatialTiledFitsGeometry(1, 7, 9, 1u << 27, 7, 9, 32, 1, 1, 1));
-  EXPECT_FALSE(Conv2dSpatialTiledFitsGeometry(1, 7, 9, 1u << 28, 7, 9, 3, 1, 1, 1));
+  EXPECT_FALSE(Conv2dSpatialTiledFitsGeometry(1, 7, 9, 1u << 27, 7, 9, 32, 1, 1));
+  EXPECT_FALSE(Conv2dSpatialTiledFitsGeometry(1, 7, 9, 1u << 28, 7, 9, 3, 1, 1));
   // Tile coordinate plus pad must fit in signed i32.
-  EXPECT_FALSE(Conv2dSpatialTiledFitsGeometry(1, 7, 9, 4, 7, 9, 32, 1, 1, 2147483640u));
+  EXPECT_FALSE(Conv2dSpatialTiledFitsGeometry(1, 7, 9, 4, 7, 9, 32, 1, 2147483640u));
 }
 
 TEST(WebGpuDispatchNormalizationTest, PreservesValidGridsAndNormalizesOversizedAxes) {
@@ -1465,7 +1463,7 @@ void RunConv2dSpatialTiledCase(WebGpuExecutionProvider& ep, const Conv2dSpatialC
   Tensor output(dtype, {c.batch, out_h, out_w, c.cout}, output_buffer.Get(), memory_info);
 
   Conv2dSpatialTiledConfig config;
-  ASSERT_TRUE(GetConv2dSpatialTiledConfig(c.cout, c.stride, config));
+  ASSERT_TRUE(GetConv2dSpatialTiledConfig(c.cout, config));
   const uint32_t output_components = config.output_components;
   const uint32_t cout_vec = output_components == 4 ? c.cout / 4 : c.cout;
   const uint32_t dispatch_x = (out_w + config.tile_width - 1) / config.tile_width;
@@ -1487,8 +1485,8 @@ void RunConv2dSpatialTiledCase(WebGpuExecutionProvider& ep, const Conv2dSpatialC
   activation.activation_kind_ = c.activation;
   activation.activation_params_.values_[0] = c.activation_alpha;
   activation.activation_params_.values_[1] = c.activation_beta;
-  Conv2dSpatialTiledProgram program(activation, c.has_bias, c.stride, output_components);
-  program.CacheHint(activation.CacheKey(), std::to_string(c.stride))
+  Conv2dSpatialTiledProgram program(activation, c.has_bias, output_components);
+  program.CacheHint(activation.CacheKey())
       .AddInput({&input, ProgramTensorMetadataDependency::Type, ReduceShapeByComponents(input.Shape(), 4), 4})
       .AddInput({&weight, ProgramTensorMetadataDependency::Type,
                  ReduceShapeByComponents(weight.Shape(), output_components), static_cast<int>(output_components)});

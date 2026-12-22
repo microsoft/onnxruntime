@@ -55,9 +55,9 @@ bool ProductFitsUint32(std::initializer_list<int64_t> factors) {
 }
 }  // namespace
 
-bool GetConv2dSpatialTiledConfig(uint32_t output_channels, uint32_t stride,
+bool GetConv2dSpatialTiledConfig(uint32_t output_channels,
                                  Conv2dSpatialTiledConfig& config) {
-  if (output_channels == 0 || stride != 1 || (output_channels > 16 && output_channels % 32 != 0)) {
+  if (output_channels == 0 || (output_channels > 16 && output_channels % 32 != 0)) {
     return false;
   }
   const uint32_t output_components = OutputComponentsFor(output_channels);
@@ -66,13 +66,12 @@ bool GetConv2dSpatialTiledConfig(uint32_t output_channels, uint32_t stride,
   const uint32_t tile_width = TileWidthFor(output_vectors_tile);
   const uint32_t pixel_block_width = PixelBlockWidthFor(output_components, output_vectors_tile);
   const uint32_t accumulators_per_thread = pixel_block_width * kPixelBlockHeight;
-  const uint32_t patch_width = (tile_width - 1) * stride + kKernel;
-  const uint32_t patch_height = (kTileHeight - 1) * stride + kKernel;
+  const uint32_t patch_width = (tile_width - 1) + kKernel;
+  const uint32_t patch_height = (kTileHeight - 1) + kKernel;
 
   config.output_channels_tile = output_channels_tile;
   config.output_vectors_tile = output_vectors_tile;
   config.output_components = output_components;
-  config.stride = stride;
   config.tile_width = tile_width;
   config.tile_height = kTileHeight;
   config.pixel_block_width = pixel_block_width;
@@ -108,19 +107,18 @@ bool CanApplyConv2dSpatialTiled(bool is_channels_last, int64_t group, MLDataType
   // The scalar output path is only a win for tiny output-channel counts; larger
   // non-multiple-of-32 counts stay on Conv2dMM's vec4 path.
   Conv2dSpatialTiledConfig config;
-  return GetConv2dSpatialTiledConfig(static_cast<uint32_t>(output_channels), strides[0], config);
+  return GetConv2dSpatialTiledConfig(static_cast<uint32_t>(output_channels), config);
 }
 
 bool Conv2dSpatialTiledFitsGeometry(int64_t batch, int64_t input_height, int64_t input_width,
                                     uint32_t input_channels, int64_t output_height, int64_t output_width,
-                                    uint32_t output_channels, uint32_t stride, uint32_t pad_h, uint32_t pad_w) {
+                                    uint32_t output_channels, uint32_t pad_h, uint32_t pad_w) {
   constexpr int64_t kMaxInt32 = std::numeric_limits<int32_t>::max();
   constexpr uint64_t kMaxU32 = std::numeric_limits<uint32_t>::max();
   if (batch <= 0 || input_height <= 0 || input_width <= 0 || output_height <= 0 || output_width <= 0 ||
       batch > kMaxInt32 || input_height > kMaxInt32 || input_width > kMaxInt32 ||
       output_height > kMaxInt32 || output_width > kMaxInt32 ||
       pad_h > static_cast<uint32_t>(kMaxInt32) || pad_w > static_cast<uint32_t>(kMaxInt32) ||
-      (stride != 1 && stride != 2) ||
       input_channels < 4 || input_channels % 4 != 0 || output_channels == 0) {
     return false;
   }
@@ -133,7 +131,7 @@ bool Conv2dSpatialTiledFitsGeometry(int64_t batch, int64_t input_height, int64_t
     return false;
   }
   Conv2dSpatialTiledConfig config;
-  if (!GetConv2dSpatialTiledConfig(output_channels, stride, config)) {
+  if (!GetConv2dSpatialTiledConfig(output_channels, config)) {
     return false;
   }
   const uint32_t output_channels_tile = config.output_channels_tile;
@@ -149,12 +147,12 @@ bool Conv2dSpatialTiledFitsGeometry(int64_t batch, int64_t input_height, int64_t
     return false;
   }
   // The shader computes tile coordinates in signed i32, including the halo offset and pad.
-  const int64_t patch_width = (tile_width - 1) * static_cast<int64_t>(stride) + kKernel;
-  const int64_t patch_height = (tile_height - 1) * static_cast<int64_t>(stride) + kKernel;
+  const int64_t patch_width = (tile_width - 1) + kKernel;
+  const int64_t patch_height = (tile_height - 1) + kKernel;
   const int64_t max_tile_x = (output_width - 1) / tile_width;
   const int64_t max_tile_y = (output_height - 1) / tile_height;
-  if (max_tile_x * tile_width * stride + patch_width + pad_w > kMaxInt32 ||
-      max_tile_y * tile_height * stride + patch_height + pad_h > kMaxInt32) {
+  if (max_tile_x * tile_width + patch_width + pad_w > kMaxInt32 ||
+      max_tile_y * tile_height + patch_height + pad_h > kMaxInt32) {
     return false;
   }
   return true;
@@ -181,11 +179,9 @@ Status Conv2dSpatialTiledProgram::GenerateShaderCode(ShaderHelper& shader) const
   const bool valid_components =
       (vector_output && (output_vectors_tile == 8 || output_vectors_tile == 16)) ||
       (output_components_ == 1 && output_vectors_tile >= 1 && output_vectors_tile <= 16);
-  if ((stride_ != 1 && stride_ != 2) ||
-      WorkgroupSizeX() != (tile_width * tile_height) / accumulators_per_thread || !valid_components) {
+  if (WorkgroupSizeX() != (tile_width * tile_height) / accumulators_per_thread || !valid_components) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
-                           "Conv2dSpatialTiled does not support stride ", stride_,
-                           " with output components ", output_components_,
+                           "Conv2dSpatialTiled does not support output components ", output_components_,
                            " and workgroup size ", WorkgroupSizeX(), "x", output_vectors_tile, ".");
   }
 
@@ -197,8 +193,8 @@ Status Conv2dSpatialTiledProgram::GenerateShaderCode(ShaderHelper& shader) const
   }
   const auto& result = shader.AddOutput("result", ShaderUsage::UseValueTypeAlias);
 
-  const uint32_t patch_width = (tile_width - 1) * stride_ + kKernel;
-  const uint32_t patch_height = (tile_height - 1) * stride_ + kKernel;
+  const uint32_t patch_width = (tile_width - 1) + kKernel;
+  const uint32_t patch_height = (tile_height - 1) + kKernel;
   const uint32_t patch_pixels = patch_width * patch_height;
   const uint32_t shared_weights = 9 * kChunkVectorChannels * output_vectors_tile;
   const uint32_t thread_count = (tile_width * tile_height) / accumulators_per_thread * output_vectors_tile;
@@ -258,8 +254,8 @@ Status Conv2dSpatialTiledProgram::GenerateShaderCode(ShaderHelper& shader) const
            << "    if (i < " << patch_pixels << " && " << c_expr << " < cin_vec) {\n"
            << "      let py = i / " << patch_width << ";\n"
            << "      let px = i - py * " << patch_width << ";\n"
-           << "      let iy = tile_y * " << tile_height * stride_ << " + py - pad_h;\n"
-           << "      let ix = tile_x * " << tile_width * stride_ << " + px - pad_w;\n"
+           << "      let iy = tile_y * " << tile_height << " + py - pad_h;\n"
+           << "      let ix = tile_x * " << tile_width << " + px - pad_w;\n"
            << "      if (iy >= 0 && iy < in_h && ix >= 0 && ix < in_w) {\n"
            << "        let x_offset = ((u32(batch) * uniforms.in_h + u32(iy)) * uniforms.in_w + u32(ix)) * cin_vec + "
            << c_expr << ";\n"
@@ -307,8 +303,10 @@ Status Conv2dSpatialTiledProgram::GenerateShaderCode(ShaderHelper& shader) const
   emit_load_weight_slots("0u");
   body << "  workgroupBarrier();\n"
        << "  for (var c = 0u; c < cin_vec; c = c + 1u) {\n";
+  body << "    if (c + 1u < cin_vec) {\n";
   emit_load_input_slots("c + 1u");
-  if (stride_ == 1) {
+  body << "    }\n";
+  {
     // Slide two input rows through registers: the 9 taps of a pixel block read
     // each distinct sx value once instead of 9x redundant shared loads, while
     // weight loads stay broadcast across the pixel threads.
@@ -349,35 +347,13 @@ Status Conv2dSpatialTiledProgram::GenerateShaderCode(ShaderHelper& shader) const
         body << "    }\n";
       }
     }
-  } else {
-    for (uint32_t tap = 0; tap < 9; ++tap) {
-      const uint32_t ky = tap / 3;
-      const uint32_t kx = tap % 3;
-      body << "    {\n"
-           << "      let wb = " << tap * kChunkVectorChannels * output_vectors_tile << "u + u32(oc_in_tile);\n"
-           << "      let w0 = sw[wb];\n"
-           << "      let w1 = sw[wb + " << output_vectors_tile << "u];\n"
-           << "      let w2 = sw[wb + " << 2 * output_vectors_tile << "u];\n"
-           << "      let w3 = sw[wb + " << 3 * output_vectors_tile << "u];\n";
-      for (uint32_t j = 0; j < accumulators_per_thread; ++j) {
-        const uint32_t dx = j % pixel_block_width;
-        const uint32_t dy = j / pixel_block_width;
-        body << "      let iv" << j << " = sx[(ly0 * " << stride_ << " + " << dy * stride_ + ky << ") * "
-             << patch_width << " + (lx0 * " << stride_ << " + " << dx * stride_ + kx << ")];\n";
-      }
-      for (uint32_t j = 0; j < accumulators_per_thread; ++j) {
-        body << "      acc" << j << " = acc" << j << " + iv" << j << ".x * w0 + iv" << j
-             << ".y * w1 + iv" << j << ".z * w2 + iv" << j << ".w * w3;\n";
-      }
-      body << "    }\n";
-    }
   }
-  body << "    workgroupBarrier();\n"
-       << "    if (c + 1u < cin_vec) {\n";
+  body << "    if (c + 1u < cin_vec) {\n"
+       << "      workgroupBarrier();\n";
   emit_store_input_slots();
   emit_load_weight_slots("c + 1u");
-  body << "    }\n"
-       << "    workgroupBarrier();\n"
+  body << "      workgroupBarrier();\n"
+       << "    }\n"
        << "  }\n"
        << "  let oc_idx = oc_wg * " << output_vectors_tile << " + oc_in_tile;\n";
   body << "  var bias_value = " << value_type << "(0.0);\n";

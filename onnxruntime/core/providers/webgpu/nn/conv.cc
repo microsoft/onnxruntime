@@ -349,12 +349,11 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
       (!is_float16 || context.HasFeature(wgpu::FeatureName::ShaderF16))) {
     const auto input_channels_u32 = static_cast<uint32_t>(input_channels);
     const auto output_channels_u32 = static_cast<uint32_t>(output_channels);
-    const uint32_t stride = strides[0];
     if (Conv2dSpatialTiledFitsGeometry(batch, input_height, input_width, input_channels_u32,
                                        output_height, output_width, output_channels_u32,
-                                       stride, updated_pads[0], updated_pads[1])) {
+                                       updated_pads[0], updated_pads[1])) {
       Conv2dSpatialTiledConfig spatial_config;
-      ORT_RETURN_IF_NOT(GetConv2dSpatialTiledConfig(output_channels_u32, stride, spatial_config),
+      ORT_RETURN_IF_NOT(GetConv2dSpatialTiledConfig(output_channels_u32, spatial_config),
                         "Spatial tiled eligibility and configuration disagree.");
       const uint64_t storage_buffers =
           GetStorageBufferSegmentCount(input->SizeInBytes(), limits.maxStorageBufferBindingSize) +
@@ -381,8 +380,8 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
         auto reduced_weight_shape = ReduceShapeByComponents(modified_input_output_shapes[1], output_components);
         auto reduced_output_shape =
             ReduceShapeByComponents(modified_input_output_shapes[has_bias ? 3 : 2], output_components);
-        Conv2dSpatialTiledProgram program(activation_, has_bias, stride, output_components);
-        program.CacheHint(activation_.CacheKey(), std::to_string(stride))
+        Conv2dSpatialTiledProgram program(activation_, has_bias, output_components);
+        program.CacheHint(activation_.CacheKey())
             .AddInput({input, ProgramTensorMetadataDependency::Type, reduced_input_shape, 4})
             .AddInput({conv_kernel, ProgramTensorMetadataDependency::Type, reduced_weight_shape,
                        static_cast<int>(output_components)});

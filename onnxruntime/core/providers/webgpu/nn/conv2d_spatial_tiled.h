@@ -18,7 +18,6 @@ struct Conv2dSpatialTiledConfig {
   uint32_t output_channels_tile = 0;
   uint32_t output_vectors_tile = 0;
   uint32_t output_components = 0;
-  uint32_t stride = 0;
   uint32_t tile_width = 0;
   uint32_t tile_height = 0;
   uint32_t pixel_block_width = 0;
@@ -34,7 +33,7 @@ struct Conv2dSpatialTiledConfig {
 // input channels a positive multiple of 4 and output channel counts that are a positive
 // multiple of 32 (vec4 output tiles) or <= 16 (scalar output tiles with tail guards).
 // Larger non-multiple-of-32 counts and stride 2 stay on Conv2dMM.
-bool GetConv2dSpatialTiledConfig(uint32_t output_channels, uint32_t stride,
+bool GetConv2dSpatialTiledConfig(uint32_t output_channels,
                                  Conv2dSpatialTiledConfig& config);
 
 bool CanApplyConv2dSpatialTiled(bool is_channels_last, int64_t group, MLDataType data_type,
@@ -45,7 +44,7 @@ bool CanApplyConv2dSpatialTiled(bool is_channels_last, int64_t group, MLDataType
 
 bool Conv2dSpatialTiledFitsGeometry(int64_t batch, int64_t input_height, int64_t input_width,
                                     uint32_t input_channels, int64_t output_height, int64_t output_width,
-                                    uint32_t output_channels, uint32_t stride, uint32_t pad_h, uint32_t pad_w);
+                                    uint32_t output_channels, uint32_t pad_h, uint32_t pad_w);
 
 bool Conv2dSpatialTiledFitsDeviceLimits(const Conv2dSpatialTiledConfig& config,
                                         uint32_t max_workgroup_size_x,
@@ -55,12 +54,11 @@ bool Conv2dSpatialTiledFitsDeviceLimits(const Conv2dSpatialTiledConfig& config,
 
 class Conv2dSpatialTiledProgram final : public Program<Conv2dSpatialTiledProgram> {
  public:
-  Conv2dSpatialTiledProgram(const Activation& activation, bool has_bias, uint32_t stride,
+  Conv2dSpatialTiledProgram(const Activation& activation, bool has_bias,
                             uint32_t output_components)
       : Program("Conv2dSpatialTiled"),
         activation_(activation),
         has_bias_(has_bias),
-        stride_(stride),
         output_components_(output_components) {}
 
   Status GenerateShaderCode(ShaderHelper& shader) const override;
@@ -82,7 +80,6 @@ class Conv2dSpatialTiledProgram final : public Program<Conv2dSpatialTiledProgram
  private:
   const Activation& activation_;
   bool has_bias_;
-  uint32_t stride_;
   uint32_t output_components_;
 };
 
