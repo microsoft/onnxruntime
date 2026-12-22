@@ -1891,11 +1891,11 @@ The **OpSet Version** column uses the following notation:
 |PRelu|*in* X:**T**<br> *in* slope:**T**<br> *out* Y:**T**|16+|**T** = tensor(float), tensor(float16)|
 |||[9, 15]|**T** = tensor(float), tensor(float16)|
 |||[7, 8]|**T** = tensor(float), tensor(float16)|
-|Pad|*in* data:**T**<br> *in* pads:**tensor(int64)**<br> *in* constant_value:**T**<br> *in* axes:**Tind**<br> *out* output:**T**<br><br>or<br><br>*in* data:**T**<br> *in* pads:**tensor(int64)**<br> *in* constant_value:**T**<br> *out* output:**T**<br><br>or<br><br>*in* data:**T**<br> *out* output:**T**|23+|**T** = tensor(float), tensor(float16), tensor(int32), tensor(int8), tensor(uint32), tensor(uint8)|
-|||[21, 22]|**T** = tensor(float), tensor(float16), tensor(int32), tensor(int8), tensor(uint32), tensor(uint8)|
-|||[19, 20]|**T** = tensor(float), tensor(float16), tensor(int32), tensor(int8), tensor(uint32), tensor(uint8)|
-|||18|**T** = tensor(float), tensor(float16), tensor(int32), tensor(int8), tensor(uint32), tensor(uint8)|
-|||[13, 17]|**T** = tensor(float), tensor(float16), tensor(int32), tensor(int8), tensor(uint32), tensor(uint8)|
+|Pad|*in* data:**T**<br> *in* pads:**tensor(int64)**<br> *in* constant_value:**T**<br> *in* axes:**Tind**<br> *out* output:**T**<br><br>or<br><br>*in* data:**T**<br> *in* pads:**tensor(int64)**<br> *in* constant_value:**T**<br> *out* output:**T**<br><br>or<br><br>*in* data:**T**<br> *out* output:**T**|23+|**T** = tensor(bool), tensor(float), tensor(float16), tensor(int32), tensor(int8), tensor(uint32), tensor(uint8)|
+|||[21, 22]|**T** = tensor(bool), tensor(float), tensor(float16), tensor(int32), tensor(int8), tensor(uint32), tensor(uint8)|
+|||[19, 20]|**T** = tensor(bool), tensor(float), tensor(float16), tensor(int32), tensor(int8), tensor(uint32), tensor(uint8)|
+|||18|**T** = tensor(bool), tensor(float), tensor(float16), tensor(int32), tensor(int8), tensor(uint32), tensor(uint8)|
+|||[13, 17]|**T** = tensor(bool), tensor(float), tensor(float16), tensor(int32), tensor(int8), tensor(uint32), tensor(uint8)|
 |||[11, 12]|**T** = tensor(float), tensor(float16), tensor(int32), tensor(int8), tensor(uint32), tensor(uint8)|
 |||[2, 10]|**T** = tensor(float), tensor(float16), tensor(int32), tensor(uint32)|
 |Pow|*in* X:**T**<br> *in* Y:**T**<br> *out* Z:**T**<br><br>or<br><br>*in* X:**T**<br> *in* Y:**T1**<br> *out* Z:**T**|15+|**T** = tensor(float), tensor(float16), tensor(int32), tensor(uint32)<br/> **T1** = tensor(float), tensor(float16), tensor(int32), tensor(uint32)|

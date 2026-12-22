@@ -39,8 +39,7 @@ Status PadSubgroupMatrixWeightColumns(ComputeContext& context, const Tensor& b, 
   const std::vector<int32_t> lower_pads{0, 0};
   constexpr uint32_t kZeroPadValue = 0;  // +0.0 bit pattern for f16 and f32
 
-  PadProgram program{Mode::Constant, /*dim_value_zero=*/false, /*is_float16=*/b.IsDataType<MLFloat16>(),
-                     /*is_packed_byte=*/false};
+  PadProgram program{Mode::Constant, /*dim_value_zero=*/false, /*is_float16=*/b.IsDataType<MLFloat16>()};
   program.AddInput({&b, ProgramTensorMetadataDependency::Rank, input_2d, 1})
       .AddOutput({padded.get(), ProgramTensorMetadataDependency::TypeAndRank, output_2d, 1})
       .SetDispatchGroupSize(CeilDiv<uint32_t>(output_size, WORKGROUP_SIZE))
