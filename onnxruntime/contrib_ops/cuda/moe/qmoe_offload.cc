@@ -10399,7 +10399,9 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
     const size_t one_wave_s_bytes =
         SafeInt<size_t>(wave_experts) * (resident_bank_bytes_[2] + resident_bank_bytes_[3]);
     const size_t one_wave_g_bytes =
-        fp4_stage_eligible ? SafeInt<size_t>(wave_experts) * (resident_bank_bytes_[4] + resident_bank_bytes_[5]) : 0;
+        fp4_stage_eligible
+            ? static_cast<size_t>(SafeInt<size_t>(wave_experts) * (resident_bank_bytes_[4] + resident_bank_bytes_[5]))
+            : size_t{0};
     const size_t base_host_bytes = host_bytes;
     const size_t mandatory_stage_bytes = streaming && (int4_bank_mode_ || int2_bank_mode_) ? 2 * one_wave_s_bytes : 0;
     if (mandatory_stage_bytes > 0) AddSlab(mandatory_stage_bytes, host_bytes);

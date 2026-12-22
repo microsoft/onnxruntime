@@ -1128,13 +1128,19 @@ __device__ __forceinline__ void CptcDecodeAccumSlice8WAny(int bits, const uint8_
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+// Empty pre-SM90 bodies. The parameter lists must match the SM90 definitions exactly, including __restrict__: nvcc
+// emits host stubs for every target architecture, and MSVC rejects stubs whose parameter types differ (C2912).
 template <typename CudaT, int B>
-__global__ void MoEPackedCptcFc1ClusterKernel(const CudaT*, const uint8_t*, const uint8_t*, const uint8_t* const*,
-                                              const uint8_t* const*, const int*, const MoEPackedTile*, const int*,
-                                              MoEPackedParams, CudaT*) {}
+__global__ void MoEPackedCptcFc1ClusterKernel(const CudaT* __restrict__, const uint8_t* __restrict__,
+                                              const uint8_t* __restrict__, const uint8_t* const* __restrict__,
+                                              const uint8_t* const* __restrict__, const int* __restrict__,
+                                              const MoEPackedTile* __restrict__, const int* __restrict__,
+                                              MoEPackedParams, CudaT* __restrict__) {}
 template <typename CudaT, int B>
-__global__ void MoEPackedCptcFc2ClusterKernel(const CudaT*, const uint8_t*, const uint8_t* const*, const int*,
-                                              const MoEPackedTile*, const int*, MoEPackedParams, CudaT*) {}
+__global__ void MoEPackedCptcFc2ClusterKernel(const CudaT* __restrict__, const uint8_t* __restrict__,
+                                              const uint8_t* const* __restrict__, const int* __restrict__,
+                                              const MoEPackedTile* __restrict__, const int* __restrict__,
+                                              MoEPackedParams, CudaT* __restrict__) {}
 #else
 // Split-K decode over a thread-block cluster (SM90). The cluster size C is a launch attribute that divides K / 128:
 // each of the C CTAs decodes K / C of one 128-column output tile with 8 warps, and the partial sums are reduced through

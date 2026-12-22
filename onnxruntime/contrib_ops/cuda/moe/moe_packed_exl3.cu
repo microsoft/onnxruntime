@@ -693,10 +693,15 @@ __device__ __forceinline__ void Exl3AccumSlice8W(const uint8_t* __restrict__ cod
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+// Empty pre-SM90 body; nvcc rejects __cluster_dims__ there. The parameter list must match the SM90 definition exactly,
+// including __restrict__: nvcc emits host stubs for every target architecture, and MSVC rejects stubs whose parameter
+// types differ (C2912).
 template <typename CudaT, int B>
-__global__ void MoEPackedExl3Fc1Cluster4Kernel(const CudaT*, const uint8_t*, const uint8_t*, const uint8_t* const*,
-                                               const uint8_t* const*, const int*, const MoEPackedTile*, const int*,
-                                               MoEPackedParams, CudaT*) {}
+__global__ void MoEPackedExl3Fc1Cluster4Kernel(const CudaT* __restrict__, const uint8_t* __restrict__,
+                                               const uint8_t* __restrict__, const uint8_t* const* __restrict__,
+                                               const uint8_t* const* __restrict__, const int* __restrict__,
+                                               const MoEPackedTile* __restrict__, const int* __restrict__,
+                                               MoEPackedParams, CudaT* __restrict__) {}
 #else
 template <typename CudaT, int B>
 __global__ void __launch_bounds__(256, 4) __cluster_dims__(4, 1, 1) MoEPackedExl3Fc1Cluster4Kernel(
