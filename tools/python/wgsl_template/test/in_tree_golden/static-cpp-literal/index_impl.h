@@ -36,7 +36,8 @@ std::string_view pass_as_string(std::string_view sv) {
 
 #include "wgsl_template_gen/generated/math/matmul_gemv.h"  // ad945fab49f626209e741b76ac3900250cb43159d4ba8a3f66de12fad97f5c43
 #include "wgsl_template_gen/generated/math/subgroup_matrix_gemm_8x16x16.h"  // 1aaff98897bad5e6e46888a2948ca3ac245eda97bdbbe7463c7cec4b6da6d0a9
-#include "wgsl_template_gen/generated/math/subgroup_matrix_matmul.h"  // 5d2fd8c3de49c712eff366ac846315b048594f470c637908495e385ab8f45039
+#include "wgsl_template_gen/generated/math/subgroup_matrix_gemm_staged_8x16x16.h"  // e107fdfecaca43e9a091c211bea2299ff88feb791aee010f24feaa2cbbdcdb35
+#include "wgsl_template_gen/generated/math/subgroup_matrix_matmul.h"  // 2320bf402ec658a65e13b8585f772524371e73bb5bbacf00fa4eaa328d246b4e
 #include "wgsl_template_gen/generated/nn/conv_transpose3d.h"  // 1d4758c416a863e99d7a7b09368c8ef8f90272fcbb271d5020b842a437aa7198
 #include "wgsl_template_gen/generated/nn/im2col_matmul.h"  // 2e8a44fd63eb32fc24572dceb1ae173db4d8d79c6926c7e3ee5551360e4e622d
 #include "wgsl_template_gen/generated/nn/layer_norm.h"  // d22f638b623d06b27521a70c866c8ba2906ede2c1b2241d0e68ab77af6fd7287

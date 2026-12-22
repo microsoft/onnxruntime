@@ -91,11 +91,11 @@ Status ApplyTemplate<"vendor/intel/math/gemm_subgroup.wgsl.template">(ShaderHelp
 //  56 | #if use_f32_accumulation
 if (__param_use_f32_accumulation) {
 //  57 | alias acc_element_t = f32;
-ss << __str_822;
+ss << __str_841;
 //  58 | #else
 } else {
 //  59 | alias acc_element_t = output_element_t;
-ss << __str_823;
+ss << __str_842;
 //  60 | #endif
 }
 //  61 |
@@ -103,36 +103,36 @@ ss << __str_823;
 //  63 | #if need_handle_matmul
 if (__param_need_handle_matmul) {
 //  64 | var<workgroup> mm_Bsub: array<array<array<b_value_t, b_columns>, tile_k>, b_buffer_count>;
-ss << __str_824;
+ss << __str_843;
 ss << __param_b_columns;
-ss << __str_825;
+ss << __str_844;
 ss << __param_tile_k;
-ss << __str_825;
+ss << __str_844;
 ss << __param_b_buffer_count;
 ss << __str_55;
 //  65 |
 ss << __str_5;
 //  66 | // Load the tile of B starting at row k_start into workgroup buffer `buffer`.
 //  67 | fn load_b_tile(buffer: i32, k_start: i32, batch: i32, local_row: i32, tile_col: i32, global_col_start: i32
-ss << __str_826;
+ss << __str_845;
 //  68 | #if has_batch_dims
 if (__param_has_batch_dims) {
 //  69 |                , batch_indices: batch_dims_indices_t
-ss << __str_827;
+ss << __str_846;
 //  70 | #endif
 }
 //  71 |                ) {
-ss << __str_828;
+ss << __str_847;
 //  72 |   const load_rows_per_thread = tile_k / workgroup_rows;
-ss << __str_829;
+ss << __str_848;
 ss << __param_tile_k;
-ss << __str_830;
+ss << __str_849;
 ss << __param_workgroup_rows;
 ss << __str_29;
 //  73 |   for (var inner_row = 0; inner_row < load_rows_per_thread; inner_row++) {
-ss << __str_831;
+ss << __str_850;
 //  74 |     let input_row = load_rows_per_thread * local_row + inner_row;
-ss << __str_832;
+ss << __str_851;
 //  75 |     loop(b_col_i, 0, b_col_loads) {
 {
 const int64_t __loop_0_begin = 0LL;
@@ -145,25 +145,25 @@ ORT_RETURN_IF_NOT(__loop_0_step >= (-2147483647LL - 1) && __loop_0_step <= 21474
 for (int64_t __loop_0_counter = __loop_0_begin; __loop_0_counter < __loop_0_end; __loop_0_counter += __loop_0_step) {
 [[maybe_unused]] const int __loop_0_index = static_cast<int>(__loop_0_counter);
 //  76 |       mm_Bsub[buffer][input_row][tile_col + b_col_i * workgroup_cols] =
-ss << __str_833;
+ss << __str_852;
 ss << __loop_0_index;
-ss << __str_834;
+ss << __str_853;
 ss << __param_workgroup_cols;
-ss << __str_835;
+ss << __str_854;
 //  77 |           mm_readB(batch, k_start + input_row, global_col_start + b_col_i * workgroup_cols
-ss << __str_836;
+ss << __str_855;
 ss << __loop_0_index;
-ss << __str_834;
+ss << __str_853;
 ss << __param_workgroup_cols;
 ss << __str_5;
 //  78 | #if has_batch_dims
 if (__param_has_batch_dims) {
 //  79 |                    , batch_indices
-ss << __str_837;
+ss << __str_856;
 //  80 | #endif
 }
 //  81 |                    );
-ss << __str_838;
+ss << __str_857;
 //  82 |     }
 }
 }
@@ -171,35 +171,35 @@ ss << __str_5;
 //  83 |   }
 ss << __str_11;
 //  84 | }
-ss << __str_391;
+ss << __str_438;
 //  85 |
 ss << __str_5;
 //  86 | fn load_b_cache(buffer: i32, row: i32, tile_col: i32) -> vec4<b_element_t> {
-ss << __str_839;
+ss << __str_858;
 //  87 | #if is_vec4
 if (__param_is_vec4) {
 //  88 |   return mm_Bsub[buffer][row][tile_col];
-ss << __str_840;
+ss << __str_859;
 //  89 | #else
 } else {
 //  90 |   return vec4<b_element_t>(mm_Bsub[buffer][row][tile_col],
-ss << __str_841;
+ss << __str_860;
 //  91 |                            mm_Bsub[buffer][row][tile_col + workgroup_cols],
-ss << __str_842;
+ss << __str_861;
 ss << __param_workgroup_cols;
-ss << __str_843;
+ss << __str_862;
 //  92 |                            mm_Bsub[buffer][row][tile_col + 2 * workgroup_cols],
-ss << __str_844;
+ss << __str_863;
 ss << __param_workgroup_cols;
-ss << __str_843;
+ss << __str_862;
 //  93 |                            mm_Bsub[buffer][row][tile_col + 3 * workgroup_cols]);
-ss << __str_845;
+ss << __str_864;
 ss << __param_workgroup_cols;
-ss << __str_846;
+ss << __str_865;
 //  94 | #endif
 }
 //  95 | }
-ss << __str_391;
+ss << __str_438;
 //  96 | #endif
 }
 //  97 |
@@ -207,57 +207,57 @@ ss << __str_391;
 MainFunctionStart();
 ss << __str_5;
 //  99 |   let batch = i32(logical_workgroup_id.z);
-ss << __str_847;
+ss << __str_866;
 // 100 |   let workgroupIdX = logical_workgroup_id.x;
-ss << __str_848;
+ss << __str_867;
 // 101 |   let workgroupIdY = logical_workgroup_id.y;
-ss << __str_849;
+ss << __str_868;
 // 102 |   let tileRow = i32(local_id.x / workgroup_cols) * rows_per_invocation;
-ss << __str_850;
+ss << __str_869;
 ss << __param_workgroup_cols;
-ss << __str_834;
+ss << __str_853;
 ss << __param_rows_per_invocation;
 ss << __str_29;
 // 103 |   let tileCol = i32(local_id.x % workgroup_cols);
-ss << __str_851;
+ss << __str_870;
 ss << __param_workgroup_cols;
 ss << __str_17;
 // 104 |   let localRow = i32(local_id.x / workgroup_cols);
-ss << __str_852;
+ss << __str_871;
 ss << __param_workgroup_cols;
 ss << __str_17;
 // 105 |   let globalRowStart = i32(workgroupIdY) * (workgroup_rows * rows_per_invocation) + tileRow;
-ss << __str_853;
+ss << __str_872;
 ss << __param_workgroup_rows;
-ss << __str_854;
+ss << __str_873;
 ss << __param_rows_per_invocation;
-ss << __str_855;
+ss << __str_874;
 // 106 |   let globalColStart = i32(workgroupIdX) * b_columns + tileCol;
-ss << __str_856;
+ss << __str_875;
 ss << __param_b_columns;
-ss << __str_857;
+ss << __str_876;
 // 107 | #if use_separate_accumulators
 if (__param_use_separate_accumulators) {
 // 108 |   var acc_0: vec4<acc_element_t>;
-ss << __str_858;
+ss << __str_877;
 // 109 |   var acc_1: vec4<acc_element_t>;
-ss << __str_859;
+ss << __str_878;
 // 110 |   var acc_2: vec4<acc_element_t>;
-ss << __str_860;
+ss << __str_879;
 // 111 |   var acc_3: vec4<acc_element_t>;
-ss << __str_861;
+ss << __str_880;
 // 112 |   var acc_4: vec4<acc_element_t>;
-ss << __str_862;
+ss << __str_881;
 // 113 |   var acc_5: vec4<acc_element_t>;
-ss << __str_863;
+ss << __str_882;
 // 114 |   var acc_6: vec4<acc_element_t>;
-ss << __str_864;
+ss << __str_883;
 // 115 |   var acc_7: vec4<acc_element_t>;
-ss << __str_865;
+ss << __str_884;
 // 116 | #else
 } else {
 // 117 |   var acc: array<vec4<acc_element_t>, rows_per_invocation>;
-ss << __str_866;
+ss << __str_885;
 ss << __param_rows_per_invocation;
 ss << __str_55;
 // 118 | #endif
@@ -266,21 +266,21 @@ ss << __str_55;
 // 120 | #if need_handle_matmul
 if (__param_need_handle_matmul) {
 // 121 |   let numTiles = (uniforms.dim_inner - 1) / tile_k + 1;
-ss << __str_867;
+ss << __str_886;
 ss << __param_tile_k;
-ss << __str_868;
+ss << __str_887;
 // 122 |   var kStart = 0;
-ss << __str_869;
+ss << __str_888;
 // 123 | #if !a_vec4
 if (!__param_a_vec4) {
 // 124 |   var aCol = 0;
-ss << __str_870;
+ss << __str_889;
 // 125 | #endif
 }
 // 126 |   var b_cache: vec4<b_element_t>;
-ss << __str_871;
+ss << __str_890;
 // 127 |   var a_val: array<a_value_t, rows_per_invocation>;
-ss << __str_872;
+ss << __str_891;
 ss << __param_rows_per_invocation;
 ss << __str_55;
 // 128 |
@@ -289,40 +289,40 @@ ss << __str_5;
 if (__param_double_buffer_b) {
 // 130 |   // Prologue: load tile 0 into buffer 0.
 // 131 |   load_b_tile(0, 0, batch, localRow, tileCol, globalColStart
-ss << __str_873;
+ss << __str_892;
 // 132 | #if has_batch_dims
 if (__param_has_batch_dims) {
 // 133 |               , batchIndices
-ss << __str_874;
+ss << __str_893;
 // 134 | #endif
 }
 // 135 |               );
-ss << __str_875;
+ss << __str_894;
 // 136 |   workgroupBarrier();
 ss << __str_22;
 // 137 | #endif
 }
 // 138 |
 // 139 |   for (var t = 0; t < i32(numTiles); t++) {
-ss << __str_876;
+ss << __str_895;
 // 140 | #if double_buffer_b
 if (__param_double_buffer_b) {
 // 141 |     let curr = t % 2;
-ss << __str_877;
+ss << __str_896;
 // 142 | #else
 } else {
 // 143 |     const curr = 0;
-ss << __str_878;
+ss << __str_897;
 // 144 |     load_b_tile(0, kStart, batch, localRow, tileCol, globalColStart
-ss << __str_879;
+ss << __str_898;
 // 145 | #if has_batch_dims
 if (__param_has_batch_dims) {
 // 146 |                 , batchIndices
-ss << __str_880;
+ss << __str_899;
 // 147 | #endif
 }
 // 148 |                 );
-ss << __str_881;
+ss << __str_900;
 // 149 |     workgroupBarrier();
 ss << __str_26;
 // 150 | #endif
@@ -330,7 +330,7 @@ ss << __str_26;
 // 151 | #if !a_vec4
 if (!__param_a_vec4) {
 // 152 |     aCol = kStart + tileCol % i32(sg_size);
-ss << __str_882;
+ss << __str_901;
 // 153 | #endif
 }
 // 154 |
@@ -341,19 +341,19 @@ if (__param_a_vec4) {
 // 158 |     // groups, so each lane loads rows_per_group rows with no redundancy. The per-lane vec4 values are then exchanged
 // 159 |     // with subgroupBroadcast; for vec4 column 0 the source lanes are the first lane of each group.
 // 160 |     if (sg_size == 8) {
-ss << __str_883;
+ss << __str_902;
 // 161 |       let aSgLane = tileCol % 8;
-ss << __str_884;
+ss << __str_903;
 // 162 |       let aGroup = aSgLane / a_lanes_per_row;
-ss << __str_885;
+ss << __str_904;
 ss << __param_a_lanes_per_row;
 ss << __str_29;
 // 163 |       let aKvec = aSgLane % a_lanes_per_row;
-ss << __str_886;
+ss << __str_905;
 ss << __param_a_lanes_per_row;
 ss << __str_29;
 // 164 |       let aColV = kStart / 4 + aKvec;
-ss << __str_887;
+ss << __str_906;
 // 165 |       loop(a_load_i, 0, rows_per_group_8) {
 {
 const int64_t __loop_1_begin = 0LL;
@@ -366,21 +366,21 @@ ORT_RETURN_IF_NOT(__loop_1_step >= (-2147483647LL - 1) && __loop_1_step <= 21474
 for (int64_t __loop_1_counter = __loop_1_begin; __loop_1_counter < __loop_1_end; __loop_1_counter += __loop_1_step) {
 [[maybe_unused]] const int __loop_1_index = static_cast<int>(__loop_1_counter);
 // 166 |         a_val[a_load_i] = mm_readA(batch, globalRowStart + aGroup * rows_per_group_8 + a_load_i, aColV
-ss << __str_888;
+ss << __str_907;
 ss << __loop_1_index;
-ss << __str_889;
+ss << __str_908;
 ss << __param_rows_per_group_8;
-ss << __str_890;
+ss << __str_909;
 ss << __loop_1_index;
-ss << __str_891;
+ss << __str_910;
 // 167 | #if has_batch_dims
 if (__param_has_batch_dims) {
 // 168 |                                    , batchIndices
-ss << __str_892;
+ss << __str_911;
 // 169 | #endif
 }
 // 170 |                                    );
-ss << __str_893;
+ss << __str_912;
 // 171 |       }
 }
 }
@@ -397,9 +397,9 @@ ORT_RETURN_IF_NOT(__loop_2_step >= (-2147483647LL - 1) && __loop_2_step <= 21474
 for (int64_t __loop_2_counter = __loop_2_begin; __loop_2_counter < __loop_2_end; __loop_2_counter += __loop_2_step) {
 [[maybe_unused]] const int __loop_2_index = static_cast<int>(__loop_2_counter);
 // 173 |         {
-ss << __str_280;
+ss << __str_331;
 // 174 |           var a_bcast: array<a_value_t, rows_per_invocation>;
-ss << __str_894;
+ss << __str_913;
 ss << __param_rows_per_invocation;
 ss << __str_55;
 // 175 |           loop(bcast_row_i, 0, rows_per_invocation) {
@@ -414,21 +414,21 @@ ORT_RETURN_IF_NOT(__loop_3_step >= (-2147483647LL - 1) && __loop_3_step <= 21474
 for (int64_t __loop_3_counter = __loop_3_begin; __loop_3_counter < __loop_3_end; __loop_3_counter += __loop_3_step) {
 [[maybe_unused]] const int __loop_3_index = static_cast<int>(__loop_3_counter);
 // 176 |             a_bcast[bcast_row_i] = subgroupBroadcast(a_val[bcast_row_i % rows_per_group_8], (bcast_row_i / rows_per_group_8) * a_lanes_per_row + kvec_i);
-ss << __str_895;
+ss << __str_914;
 ss << __loop_3_index;
-ss << __str_896;
+ss << __str_915;
 ss << __loop_3_index;
-ss << __str_897;
+ss << __str_916;
 ss << __param_rows_per_group_8;
-ss << __str_898;
+ss << __str_917;
 ss << __loop_3_index;
-ss << __str_899;
+ss << __str_918;
 ss << __param_rows_per_group_8;
-ss << __str_834;
+ss << __str_853;
 ss << __param_a_lanes_per_row;
-ss << __str_890;
+ss << __str_909;
 ss << __loop_2_index;
-ss << __str_486;
+ss << __str_533;
 // 177 |           }
 }
 }
@@ -445,11 +445,11 @@ ORT_RETURN_IF_NOT(__loop_4_step >= (-2147483647LL - 1) && __loop_4_step <= 21474
 for (int64_t __loop_4_counter = __loop_4_begin; __loop_4_counter < __loop_4_end; __loop_4_counter += __loop_4_step) {
 [[maybe_unused]] const int __loop_4_index = static_cast<int>(__loop_4_counter);
 // 179 |             b_cache = load_b_cache(curr, kvec_i * 4 + c_i, tileCol);
-ss << __str_900;
+ss << __str_919;
 ss << __loop_2_index;
-ss << __str_901;
+ss << __str_920;
 ss << __loop_4_index;
-ss << __str_902;
+ss << __str_921;
 // 180 |             loop(acc_row_i, 0, rows_per_invocation) {
 {
 const int64_t __loop_5_begin = 0LL;
@@ -462,13 +462,13 @@ ORT_RETURN_IF_NOT(__loop_5_step >= (-2147483647LL - 1) && __loop_5_step <= 21474
 for (int64_t __loop_5_counter = __loop_5_begin; __loop_5_counter < __loop_5_end; __loop_5_counter += __loop_5_step) {
 [[maybe_unused]] const int __loop_5_index = static_cast<int>(__loop_5_counter);
 // 181 |               acc[acc_row_i] += acc_element_t(a_bcast[acc_row_i][c_i]) * vec4<acc_element_t>(b_cache);
-ss << __str_903;
+ss << __str_922;
 ss << __loop_5_index;
-ss << __str_904;
+ss << __str_923;
 ss << __loop_5_index;
-ss << __str_905;
+ss << __str_924;
 ss << __loop_4_index;
-ss << __str_906;
+ss << __str_925;
 // 182 |             }
 }
 }
@@ -486,19 +486,19 @@ ss << __str_5;
 // 186 |     }
 ss << __str_20;
 // 187 |     if (sg_size == 16) {
-ss << __str_907;
+ss << __str_926;
 // 188 |       let aSgLane = tileCol % 16;
-ss << __str_908;
+ss << __str_927;
 // 189 |       let aGroup = aSgLane / a_lanes_per_row;
-ss << __str_885;
+ss << __str_904;
 ss << __param_a_lanes_per_row;
 ss << __str_29;
 // 190 |       let aKvec = aSgLane % a_lanes_per_row;
-ss << __str_886;
+ss << __str_905;
 ss << __param_a_lanes_per_row;
 ss << __str_29;
 // 191 |       let aColV = kStart / 4 + aKvec;
-ss << __str_887;
+ss << __str_906;
 // 192 |       loop(a_load_i, 0, rows_per_group_16) {
 {
 const int64_t __loop_6_begin = 0LL;
@@ -511,21 +511,21 @@ ORT_RETURN_IF_NOT(__loop_6_step >= (-2147483647LL - 1) && __loop_6_step <= 21474
 for (int64_t __loop_6_counter = __loop_6_begin; __loop_6_counter < __loop_6_end; __loop_6_counter += __loop_6_step) {
 [[maybe_unused]] const int __loop_6_index = static_cast<int>(__loop_6_counter);
 // 193 |         a_val[a_load_i] = mm_readA(batch, globalRowStart + aGroup * rows_per_group_16 + a_load_i, aColV
-ss << __str_888;
+ss << __str_907;
 ss << __loop_6_index;
-ss << __str_889;
+ss << __str_908;
 ss << __param_rows_per_group_16;
-ss << __str_890;
+ss << __str_909;
 ss << __loop_6_index;
-ss << __str_891;
+ss << __str_910;
 // 194 | #if has_batch_dims
 if (__param_has_batch_dims) {
 // 195 |                                    , batchIndices
-ss << __str_892;
+ss << __str_911;
 // 196 | #endif
 }
 // 197 |                                    );
-ss << __str_893;
+ss << __str_912;
 // 198 |       }
 }
 }
@@ -542,9 +542,9 @@ ORT_RETURN_IF_NOT(__loop_7_step >= (-2147483647LL - 1) && __loop_7_step <= 21474
 for (int64_t __loop_7_counter = __loop_7_begin; __loop_7_counter < __loop_7_end; __loop_7_counter += __loop_7_step) {
 [[maybe_unused]] const int __loop_7_index = static_cast<int>(__loop_7_counter);
 // 200 |         {
-ss << __str_280;
+ss << __str_331;
 // 201 |           var a_bcast: array<a_value_t, rows_per_invocation>;
-ss << __str_894;
+ss << __str_913;
 ss << __param_rows_per_invocation;
 ss << __str_55;
 // 202 |           loop(bcast_row_i, 0, rows_per_invocation) {
@@ -559,21 +559,21 @@ ORT_RETURN_IF_NOT(__loop_8_step >= (-2147483647LL - 1) && __loop_8_step <= 21474
 for (int64_t __loop_8_counter = __loop_8_begin; __loop_8_counter < __loop_8_end; __loop_8_counter += __loop_8_step) {
 [[maybe_unused]] const int __loop_8_index = static_cast<int>(__loop_8_counter);
 // 203 |             a_bcast[bcast_row_i] = subgroupBroadcast(a_val[bcast_row_i % rows_per_group_16], (bcast_row_i / rows_per_group_16) * a_lanes_per_row + kvec_i);
-ss << __str_895;
+ss << __str_914;
 ss << __loop_8_index;
-ss << __str_896;
+ss << __str_915;
 ss << __loop_8_index;
-ss << __str_897;
+ss << __str_916;
 ss << __param_rows_per_group_16;
-ss << __str_898;
+ss << __str_917;
 ss << __loop_8_index;
-ss << __str_899;
+ss << __str_918;
 ss << __param_rows_per_group_16;
-ss << __str_834;
+ss << __str_853;
 ss << __param_a_lanes_per_row;
-ss << __str_890;
+ss << __str_909;
 ss << __loop_7_index;
-ss << __str_486;
+ss << __str_533;
 // 204 |           }
 }
 }
@@ -590,11 +590,11 @@ ORT_RETURN_IF_NOT(__loop_9_step >= (-2147483647LL - 1) && __loop_9_step <= 21474
 for (int64_t __loop_9_counter = __loop_9_begin; __loop_9_counter < __loop_9_end; __loop_9_counter += __loop_9_step) {
 [[maybe_unused]] const int __loop_9_index = static_cast<int>(__loop_9_counter);
 // 206 |             b_cache = load_b_cache(curr, kvec_i * 4 + c_i, tileCol);
-ss << __str_900;
+ss << __str_919;
 ss << __loop_7_index;
-ss << __str_901;
+ss << __str_920;
 ss << __loop_9_index;
-ss << __str_902;
+ss << __str_921;
 // 207 |             loop(acc_row_i, 0, rows_per_invocation) {
 {
 const int64_t __loop_10_begin = 0LL;
@@ -607,13 +607,13 @@ ORT_RETURN_IF_NOT(__loop_10_step >= (-2147483647LL - 1) && __loop_10_step <= 214
 for (int64_t __loop_10_counter = __loop_10_begin; __loop_10_counter < __loop_10_end; __loop_10_counter += __loop_10_step) {
 [[maybe_unused]] const int __loop_10_index = static_cast<int>(__loop_10_counter);
 // 208 |               acc[acc_row_i] += acc_element_t(a_bcast[acc_row_i][c_i]) * vec4<acc_element_t>(b_cache);
-ss << __str_903;
+ss << __str_922;
 ss << __loop_10_index;
-ss << __str_904;
+ss << __str_923;
 ss << __loop_10_index;
-ss << __str_905;
+ss << __str_924;
 ss << __loop_9_index;
-ss << __str_906;
+ss << __str_925;
 // 209 |             }
 }
 }
@@ -631,19 +631,19 @@ ss << __str_5;
 // 213 |     }
 ss << __str_20;
 // 214 |     if (sg_size == 32) {
-ss << __str_909;
+ss << __str_928;
 // 215 |       let aSgLane = tileCol % 32;
-ss << __str_910;
+ss << __str_929;
 // 216 |       let aGroup = aSgLane / a_lanes_per_row;
-ss << __str_885;
+ss << __str_904;
 ss << __param_a_lanes_per_row;
 ss << __str_29;
 // 217 |       let aKvec = aSgLane % a_lanes_per_row;
-ss << __str_886;
+ss << __str_905;
 ss << __param_a_lanes_per_row;
 ss << __str_29;
 // 218 |       let aColV = kStart / 4 + aKvec;
-ss << __str_887;
+ss << __str_906;
 // 219 |       loop(a_load_i, 0, rows_per_group_32) {
 {
 const int64_t __loop_11_begin = 0LL;
@@ -656,21 +656,21 @@ ORT_RETURN_IF_NOT(__loop_11_step >= (-2147483647LL - 1) && __loop_11_step <= 214
 for (int64_t __loop_11_counter = __loop_11_begin; __loop_11_counter < __loop_11_end; __loop_11_counter += __loop_11_step) {
 [[maybe_unused]] const int __loop_11_index = static_cast<int>(__loop_11_counter);
 // 220 |         a_val[a_load_i] = mm_readA(batch, globalRowStart + aGroup * rows_per_group_32 + a_load_i, aColV
-ss << __str_888;
+ss << __str_907;
 ss << __loop_11_index;
-ss << __str_889;
+ss << __str_908;
 ss << __param_rows_per_group_32;
-ss << __str_890;
+ss << __str_909;
 ss << __loop_11_index;
-ss << __str_891;
+ss << __str_910;
 // 221 | #if has_batch_dims
 if (__param_has_batch_dims) {
 // 222 |                                    , batchIndices
-ss << __str_892;
+ss << __str_911;
 // 223 | #endif
 }
 // 224 |                                    );
-ss << __str_893;
+ss << __str_912;
 // 225 |       }
 }
 }
@@ -687,9 +687,9 @@ ORT_RETURN_IF_NOT(__loop_12_step >= (-2147483647LL - 1) && __loop_12_step <= 214
 for (int64_t __loop_12_counter = __loop_12_begin; __loop_12_counter < __loop_12_end; __loop_12_counter += __loop_12_step) {
 [[maybe_unused]] const int __loop_12_index = static_cast<int>(__loop_12_counter);
 // 227 |         {
-ss << __str_280;
+ss << __str_331;
 // 228 |           var a_bcast: array<a_value_t, rows_per_invocation>;
-ss << __str_894;
+ss << __str_913;
 ss << __param_rows_per_invocation;
 ss << __str_55;
 // 229 |           loop(bcast_row_i, 0, rows_per_invocation) {
@@ -704,21 +704,21 @@ ORT_RETURN_IF_NOT(__loop_13_step >= (-2147483647LL - 1) && __loop_13_step <= 214
 for (int64_t __loop_13_counter = __loop_13_begin; __loop_13_counter < __loop_13_end; __loop_13_counter += __loop_13_step) {
 [[maybe_unused]] const int __loop_13_index = static_cast<int>(__loop_13_counter);
 // 230 |             a_bcast[bcast_row_i] = subgroupBroadcast(a_val[bcast_row_i % rows_per_group_32], (bcast_row_i / rows_per_group_32) * a_lanes_per_row + kvec_i);
-ss << __str_895;
+ss << __str_914;
 ss << __loop_13_index;
-ss << __str_896;
+ss << __str_915;
 ss << __loop_13_index;
-ss << __str_897;
+ss << __str_916;
 ss << __param_rows_per_group_32;
-ss << __str_898;
+ss << __str_917;
 ss << __loop_13_index;
-ss << __str_899;
+ss << __str_918;
 ss << __param_rows_per_group_32;
-ss << __str_834;
+ss << __str_853;
 ss << __param_a_lanes_per_row;
-ss << __str_890;
+ss << __str_909;
 ss << __loop_12_index;
-ss << __str_486;
+ss << __str_533;
 // 231 |           }
 }
 }
@@ -735,11 +735,11 @@ ORT_RETURN_IF_NOT(__loop_14_step >= (-2147483647LL - 1) && __loop_14_step <= 214
 for (int64_t __loop_14_counter = __loop_14_begin; __loop_14_counter < __loop_14_end; __loop_14_counter += __loop_14_step) {
 [[maybe_unused]] const int __loop_14_index = static_cast<int>(__loop_14_counter);
 // 233 |             b_cache = load_b_cache(curr, kvec_i * 4 + c_i, tileCol);
-ss << __str_900;
+ss << __str_919;
 ss << __loop_12_index;
-ss << __str_901;
+ss << __str_920;
 ss << __loop_14_index;
-ss << __str_902;
+ss << __str_921;
 // 234 |             loop(acc_row_i, 0, rows_per_invocation) {
 {
 const int64_t __loop_15_begin = 0LL;
@@ -752,13 +752,13 @@ ORT_RETURN_IF_NOT(__loop_15_step >= (-2147483647LL - 1) && __loop_15_step <= 214
 for (int64_t __loop_15_counter = __loop_15_begin; __loop_15_counter < __loop_15_end; __loop_15_counter += __loop_15_step) {
 [[maybe_unused]] const int __loop_15_index = static_cast<int>(__loop_15_counter);
 // 235 |               acc[acc_row_i] += acc_element_t(a_bcast[acc_row_i][c_i]) * vec4<acc_element_t>(b_cache);
-ss << __str_903;
+ss << __str_922;
 ss << __loop_15_index;
-ss << __str_904;
+ss << __str_923;
 ss << __loop_15_index;
-ss << __str_905;
+ss << __str_924;
 ss << __loop_14_index;
-ss << __str_906;
+ss << __str_925;
 // 236 |             }
 }
 }
@@ -779,7 +779,7 @@ ss << __str_20;
 } else {
 // 242 |     // Every lane holds K element `aCol` of each row; a subgroup-wide slice of A is loaded per pass.
 // 243 |     if (sg_size == 8) {
-ss << __str_883;
+ss << __str_902;
 // 244 |       loop(chunk_i, 0, chunks_8) {
 {
 const int64_t __loop_16_begin = 0LL;
@@ -803,25 +803,25 @@ ORT_RETURN_IF_NOT(__loop_17_step >= (-2147483647LL - 1) && __loop_17_step <= 214
 for (int64_t __loop_17_counter = __loop_17_begin; __loop_17_counter < __loop_17_end; __loop_17_counter += __loop_17_step) {
 [[maybe_unused]] const int __loop_17_index = static_cast<int>(__loop_17_counter);
 // 246 |           a_val[a_row_i] = mm_readA(batch, globalRowStart + a_row_i, aCol
-ss << __str_911;
+ss << __str_930;
 ss << __loop_17_index;
-ss << __str_912;
+ss << __str_931;
 ss << __loop_17_index;
-ss << __str_913;
+ss << __str_932;
 // 247 | #if has_batch_dims
 if (__param_has_batch_dims) {
 // 248 |                                     , batchIndices
-ss << __str_914;
+ss << __str_933;
 // 249 | #endif
 }
 // 250 |                                     );
-ss << __str_915;
+ss << __str_934;
 // 251 |         }
 }
 }
 ss << __str_5;
 // 252 |         aCol += 8;
-ss << __str_916;
+ss << __str_935;
 // 253 |         loop(lane_i, 0, 8) {
 {
 const int64_t __loop_18_begin = 0LL;
@@ -834,45 +834,45 @@ ORT_RETURN_IF_NOT(__loop_18_step >= (-2147483647LL - 1) && __loop_18_step <= 214
 for (int64_t __loop_18_counter = __loop_18_begin; __loop_18_counter < __loop_18_end; __loop_18_counter += __loop_18_step) {
 [[maybe_unused]] const int __loop_18_index = static_cast<int>(__loop_18_counter);
 // 254 |           b_cache = load_b_cache(curr, chunk_i * 8 + lane_i, tileCol);
-ss << __str_917;
+ss << __str_936;
 ss << __loop_16_index;
-ss << __str_918;
+ss << __str_937;
 ss << __loop_18_index;
-ss << __str_902;
+ss << __str_921;
 // 255 | #if use_separate_accumulators
 if (__param_use_separate_accumulators) {
 // 256 |           acc_0 += acc_element_t(subgroupBroadcast(a_val[0], lane_i)) * vec4<acc_element_t>(b_cache);
-ss << __str_919;
+ss << __str_938;
 ss << __loop_18_index;
-ss << __str_920;
+ss << __str_939;
 // 257 |           acc_1 += acc_element_t(subgroupBroadcast(a_val[1], lane_i)) * vec4<acc_element_t>(b_cache);
-ss << __str_921;
+ss << __str_940;
 ss << __loop_18_index;
-ss << __str_920;
+ss << __str_939;
 // 258 |           acc_2 += acc_element_t(subgroupBroadcast(a_val[2], lane_i)) * vec4<acc_element_t>(b_cache);
-ss << __str_922;
+ss << __str_941;
 ss << __loop_18_index;
-ss << __str_920;
+ss << __str_939;
 // 259 |           acc_3 += acc_element_t(subgroupBroadcast(a_val[3], lane_i)) * vec4<acc_element_t>(b_cache);
-ss << __str_923;
+ss << __str_942;
 ss << __loop_18_index;
-ss << __str_920;
+ss << __str_939;
 // 260 |           acc_4 += acc_element_t(subgroupBroadcast(a_val[4], lane_i)) * vec4<acc_element_t>(b_cache);
-ss << __str_924;
+ss << __str_943;
 ss << __loop_18_index;
-ss << __str_920;
+ss << __str_939;
 // 261 |           acc_5 += acc_element_t(subgroupBroadcast(a_val[5], lane_i)) * vec4<acc_element_t>(b_cache);
-ss << __str_925;
+ss << __str_944;
 ss << __loop_18_index;
-ss << __str_920;
+ss << __str_939;
 // 262 |           acc_6 += acc_element_t(subgroupBroadcast(a_val[6], lane_i)) * vec4<acc_element_t>(b_cache);
-ss << __str_926;
+ss << __str_945;
 ss << __loop_18_index;
-ss << __str_920;
+ss << __str_939;
 // 263 |           acc_7 += acc_element_t(subgroupBroadcast(a_val[7], lane_i)) * vec4<acc_element_t>(b_cache);
-ss << __str_927;
+ss << __str_946;
 ss << __loop_18_index;
-ss << __str_920;
+ss << __str_939;
 // 264 | #else
 } else {
 // 265 |           loop(acc_row_i, 0, rows_per_invocation) {
@@ -887,13 +887,13 @@ ORT_RETURN_IF_NOT(__loop_19_step >= (-2147483647LL - 1) && __loop_19_step <= 214
 for (int64_t __loop_19_counter = __loop_19_begin; __loop_19_counter < __loop_19_end; __loop_19_counter += __loop_19_step) {
 [[maybe_unused]] const int __loop_19_index = static_cast<int>(__loop_19_counter);
 // 266 |             acc[acc_row_i] += acc_element_t(subgroupBroadcast(a_val[acc_row_i], lane_i)) * vec4<acc_element_t>(b_cache);
-ss << __str_928;
+ss << __str_947;
 ss << __loop_19_index;
-ss << __str_929;
+ss << __str_948;
 ss << __loop_19_index;
-ss << __str_930;
+ss << __str_949;
 ss << __loop_18_index;
-ss << __str_920;
+ss << __str_939;
 // 267 |           }
 }
 }
@@ -911,7 +911,7 @@ ss << __str_5;
 // 271 |     }
 ss << __str_20;
 // 272 |     if (sg_size == 16) {
-ss << __str_907;
+ss << __str_926;
 // 273 |       loop(chunk_i, 0, chunks_16) {
 {
 const int64_t __loop_20_begin = 0LL;
@@ -935,25 +935,25 @@ ORT_RETURN_IF_NOT(__loop_21_step >= (-2147483647LL - 1) && __loop_21_step <= 214
 for (int64_t __loop_21_counter = __loop_21_begin; __loop_21_counter < __loop_21_end; __loop_21_counter += __loop_21_step) {
 [[maybe_unused]] const int __loop_21_index = static_cast<int>(__loop_21_counter);
 // 275 |           a_val[a_row_i] = mm_readA(batch, globalRowStart + a_row_i, aCol
-ss << __str_911;
+ss << __str_930;
 ss << __loop_21_index;
-ss << __str_912;
+ss << __str_931;
 ss << __loop_21_index;
-ss << __str_913;
+ss << __str_932;
 // 276 | #if has_batch_dims
 if (__param_has_batch_dims) {
 // 277 |                                     , batchIndices
-ss << __str_914;
+ss << __str_933;
 // 278 | #endif
 }
 // 279 |                                     );
-ss << __str_915;
+ss << __str_934;
 // 280 |         }
 }
 }
 ss << __str_5;
 // 281 |         aCol += 16;
-ss << __str_931;
+ss << __str_950;
 // 282 |         loop(lane_i, 0, 16) {
 {
 const int64_t __loop_22_begin = 0LL;
@@ -966,45 +966,45 @@ ORT_RETURN_IF_NOT(__loop_22_step >= (-2147483647LL - 1) && __loop_22_step <= 214
 for (int64_t __loop_22_counter = __loop_22_begin; __loop_22_counter < __loop_22_end; __loop_22_counter += __loop_22_step) {
 [[maybe_unused]] const int __loop_22_index = static_cast<int>(__loop_22_counter);
 // 283 |           b_cache = load_b_cache(curr, chunk_i * 16 + lane_i, tileCol);
-ss << __str_917;
+ss << __str_936;
 ss << __loop_20_index;
-ss << __str_932;
+ss << __str_951;
 ss << __loop_22_index;
-ss << __str_902;
+ss << __str_921;
 // 284 | #if use_separate_accumulators
 if (__param_use_separate_accumulators) {
 // 285 |           acc_0 += acc_element_t(subgroupBroadcast(a_val[0], lane_i)) * vec4<acc_element_t>(b_cache);
-ss << __str_919;
+ss << __str_938;
 ss << __loop_22_index;
-ss << __str_920;
+ss << __str_939;
 // 286 |           acc_1 += acc_element_t(subgroupBroadcast(a_val[1], lane_i)) * vec4<acc_element_t>(b_cache);
-ss << __str_921;
+ss << __str_940;
 ss << __loop_22_index;
-ss << __str_920;
+ss << __str_939;
 // 287 |           acc_2 += acc_element_t(subgroupBroadcast(a_val[2], lane_i)) * vec4<acc_element_t>(b_cache);
-ss << __str_922;
+ss << __str_941;
 ss << __loop_22_index;
-ss << __str_920;
+ss << __str_939;
 // 288 |           acc_3 += acc_element_t(subgroupBroadcast(a_val[3], lane_i)) * vec4<acc_element_t>(b_cache);
-ss << __str_923;
+ss << __str_942;
 ss << __loop_22_index;
-ss << __str_920;
+ss << __str_939;
 // 289 |           acc_4 += acc_element_t(subgroupBroadcast(a_val[4], lane_i)) * vec4<acc_element_t>(b_cache);
-ss << __str_924;
+ss << __str_943;
 ss << __loop_22_index;
-ss << __str_920;
+ss << __str_939;
 // 290 |           acc_5 += acc_element_t(subgroupBroadcast(a_val[5], lane_i)) * vec4<acc_element_t>(b_cache);
-ss << __str_925;
+ss << __str_944;
 ss << __loop_22_index;
-ss << __str_920;
+ss << __str_939;
 // 291 |           acc_6 += acc_element_t(subgroupBroadcast(a_val[6], lane_i)) * vec4<acc_element_t>(b_cache);
-ss << __str_926;
+ss << __str_945;
 ss << __loop_22_index;
-ss << __str_920;
+ss << __str_939;
 // 292 |           acc_7 += acc_element_t(subgroupBroadcast(a_val[7], lane_i)) * vec4<acc_element_t>(b_cache);
-ss << __str_927;
+ss << __str_946;
 ss << __loop_22_index;
-ss << __str_920;
+ss << __str_939;
 // 293 | #else
 } else {
 // 294 |           loop(acc_row_i, 0, rows_per_invocation) {
@@ -1019,13 +1019,13 @@ ORT_RETURN_IF_NOT(__loop_23_step >= (-2147483647LL - 1) && __loop_23_step <= 214
 for (int64_t __loop_23_counter = __loop_23_begin; __loop_23_counter < __loop_23_end; __loop_23_counter += __loop_23_step) {
 [[maybe_unused]] const int __loop_23_index = static_cast<int>(__loop_23_counter);
 // 295 |             acc[acc_row_i] += acc_element_t(subgroupBroadcast(a_val[acc_row_i], lane_i)) * vec4<acc_element_t>(b_cache);
-ss << __str_928;
+ss << __str_947;
 ss << __loop_23_index;
-ss << __str_929;
+ss << __str_948;
 ss << __loop_23_index;
-ss << __str_930;
+ss << __str_949;
 ss << __loop_22_index;
-ss << __str_920;
+ss << __str_939;
 // 296 |           }
 }
 }
@@ -1043,7 +1043,7 @@ ss << __str_5;
 // 300 |     }
 ss << __str_20;
 // 301 |     if (sg_size == 32) {
-ss << __str_909;
+ss << __str_928;
 // 302 |       loop(chunk_i, 0, chunks_32) {
 {
 const int64_t __loop_24_begin = 0LL;
@@ -1067,25 +1067,25 @@ ORT_RETURN_IF_NOT(__loop_25_step >= (-2147483647LL - 1) && __loop_25_step <= 214
 for (int64_t __loop_25_counter = __loop_25_begin; __loop_25_counter < __loop_25_end; __loop_25_counter += __loop_25_step) {
 [[maybe_unused]] const int __loop_25_index = static_cast<int>(__loop_25_counter);
 // 304 |           a_val[a_row_i] = mm_readA(batch, globalRowStart + a_row_i, aCol
-ss << __str_911;
+ss << __str_930;
 ss << __loop_25_index;
-ss << __str_912;
+ss << __str_931;
 ss << __loop_25_index;
-ss << __str_913;
+ss << __str_932;
 // 305 | #if has_batch_dims
 if (__param_has_batch_dims) {
 // 306 |                                     , batchIndices
-ss << __str_914;
+ss << __str_933;
 // 307 | #endif
 }
 // 308 |                                     );
-ss << __str_915;
+ss << __str_934;
 // 309 |         }
 }
 }
 ss << __str_5;
 // 310 |         aCol += 32;
-ss << __str_933;
+ss << __str_952;
 // 311 |         loop(lane_i, 0, 32) {
 {
 const int64_t __loop_26_begin = 0LL;
@@ -1098,45 +1098,45 @@ ORT_RETURN_IF_NOT(__loop_26_step >= (-2147483647LL - 1) && __loop_26_step <= 214
 for (int64_t __loop_26_counter = __loop_26_begin; __loop_26_counter < __loop_26_end; __loop_26_counter += __loop_26_step) {
 [[maybe_unused]] const int __loop_26_index = static_cast<int>(__loop_26_counter);
 // 312 |           b_cache = load_b_cache(curr, chunk_i * 32 + lane_i, tileCol);
-ss << __str_917;
+ss << __str_936;
 ss << __loop_24_index;
-ss << __str_934;
+ss << __str_953;
 ss << __loop_26_index;
-ss << __str_902;
+ss << __str_921;
 // 313 | #if use_separate_accumulators
 if (__param_use_separate_accumulators) {
 // 314 |           acc_0 += acc_element_t(subgroupBroadcast(a_val[0], lane_i)) * vec4<acc_element_t>(b_cache);
-ss << __str_919;
+ss << __str_938;
 ss << __loop_26_index;
-ss << __str_920;
+ss << __str_939;
 // 315 |           acc_1 += acc_element_t(subgroupBroadcast(a_val[1], lane_i)) * vec4<acc_element_t>(b_cache);
-ss << __str_921;
+ss << __str_940;
 ss << __loop_26_index;
-ss << __str_920;
+ss << __str_939;
 // 316 |           acc_2 += acc_element_t(subgroupBroadcast(a_val[2], lane_i)) * vec4<acc_element_t>(b_cache);
-ss << __str_922;
+ss << __str_941;
 ss << __loop_26_index;
-ss << __str_920;
+ss << __str_939;
 // 317 |           acc_3 += acc_element_t(subgroupBroadcast(a_val[3], lane_i)) * vec4<acc_element_t>(b_cache);
-ss << __str_923;
+ss << __str_942;
 ss << __loop_26_index;
-ss << __str_920;
+ss << __str_939;
 // 318 |           acc_4 += acc_element_t(subgroupBroadcast(a_val[4], lane_i)) * vec4<acc_element_t>(b_cache);
-ss << __str_924;
+ss << __str_943;
 ss << __loop_26_index;
-ss << __str_920;
+ss << __str_939;
 // 319 |           acc_5 += acc_element_t(subgroupBroadcast(a_val[5], lane_i)) * vec4<acc_element_t>(b_cache);
-ss << __str_925;
+ss << __str_944;
 ss << __loop_26_index;
-ss << __str_920;
+ss << __str_939;
 // 320 |           acc_6 += acc_element_t(subgroupBroadcast(a_val[6], lane_i)) * vec4<acc_element_t>(b_cache);
-ss << __str_926;
+ss << __str_945;
 ss << __loop_26_index;
-ss << __str_920;
+ss << __str_939;
 // 321 |           acc_7 += acc_element_t(subgroupBroadcast(a_val[7], lane_i)) * vec4<acc_element_t>(b_cache);
-ss << __str_927;
+ss << __str_946;
 ss << __loop_26_index;
-ss << __str_920;
+ss << __str_939;
 // 322 | #else
 } else {
 // 323 |           loop(acc_row_i, 0, rows_per_invocation) {
@@ -1151,13 +1151,13 @@ ORT_RETURN_IF_NOT(__loop_27_step >= (-2147483647LL - 1) && __loop_27_step <= 214
 for (int64_t __loop_27_counter = __loop_27_begin; __loop_27_counter < __loop_27_end; __loop_27_counter += __loop_27_step) {
 [[maybe_unused]] const int __loop_27_index = static_cast<int>(__loop_27_counter);
 // 324 |             acc[acc_row_i] += acc_element_t(subgroupBroadcast(a_val[acc_row_i], lane_i)) * vec4<acc_element_t>(b_cache);
-ss << __str_928;
+ss << __str_947;
 ss << __loop_27_index;
-ss << __str_929;
+ss << __str_948;
 ss << __loop_27_index;
-ss << __str_930;
+ss << __str_949;
 ss << __loop_26_index;
-ss << __str_920;
+ss << __str_939;
 // 325 |           }
 }
 }
@@ -1181,31 +1181,31 @@ ss << __str_20;
 if (__param_double_buffer_b) {
 // 333 |     // Prefetch the next tile into the other buffer while this iteration's math is done.
 // 334 |     if (t + 1 < i32(numTiles)) {
-ss << __str_935;
+ss << __str_954;
 // 335 |       load_b_tile((t + 1) % 2, kStart + tile_k, batch, localRow, tileCol, globalColStart
-ss << __str_936;
+ss << __str_955;
 ss << __param_tile_k;
-ss << __str_937;
+ss << __str_956;
 // 336 | #if has_batch_dims
 if (__param_has_batch_dims) {
 // 337 |                   , batchIndices
-ss << __str_938;
+ss << __str_957;
 // 338 | #endif
 }
 // 339 |                   );
-ss << __str_939;
+ss << __str_958;
 // 340 |     }
 ss << __str_20;
 // 341 |     workgroupBarrier();
 ss << __str_26;
 // 342 |     kStart = kStart + tile_k;
-ss << __str_940;
+ss << __str_959;
 ss << __param_tile_k;
 ss << __str_29;
 // 343 | #else
 } else {
 // 344 |     kStart = kStart + tile_k;
-ss << __str_940;
+ss << __str_959;
 ss << __param_tile_k;
 ss << __str_29;
 // 345 |     workgroupBarrier();
@@ -1221,21 +1221,21 @@ if (__param_has_alpha) {
 // 350 | #if use_separate_accumulators
 if (__param_use_separate_accumulators) {
 // 351 |   acc_0 *= acc_element_t(uniforms.alpha);
-ss << __str_941;
+ss << __str_960;
 // 352 |   acc_1 *= acc_element_t(uniforms.alpha);
-ss << __str_942;
+ss << __str_961;
 // 353 |   acc_2 *= acc_element_t(uniforms.alpha);
-ss << __str_943;
+ss << __str_962;
 // 354 |   acc_3 *= acc_element_t(uniforms.alpha);
-ss << __str_944;
+ss << __str_963;
 // 355 |   acc_4 *= acc_element_t(uniforms.alpha);
-ss << __str_945;
+ss << __str_964;
 // 356 |   acc_5 *= acc_element_t(uniforms.alpha);
-ss << __str_946;
+ss << __str_965;
 // 357 |   acc_6 *= acc_element_t(uniforms.alpha);
-ss << __str_947;
+ss << __str_966;
 // 358 |   acc_7 *= acc_element_t(uniforms.alpha);
-ss << __str_948;
+ss << __str_967;
 // 359 | #else
 } else {
 // 360 |   loop(alpha_row_i, 0, rows_per_invocation) {
@@ -1250,9 +1250,9 @@ ORT_RETURN_IF_NOT(__loop_28_step >= (-2147483647LL - 1) && __loop_28_step <= 214
 for (int64_t __loop_28_counter = __loop_28_begin; __loop_28_counter < __loop_28_end; __loop_28_counter += __loop_28_step) {
 [[maybe_unused]] const int __loop_28_index = static_cast<int>(__loop_28_counter);
 // 361 |     acc[alpha_row_i] *= acc_element_t(uniforms.alpha);
-ss << __str_949;
+ss << __str_968;
 ss << __loop_28_index;
-ss << __str_950;
+ss << __str_969;
 // 362 |   }
 }
 }
@@ -1278,13 +1278,13 @@ ORT_RETURN_IF_NOT(__loop_29_step >= (-2147483647LL - 1) && __loop_29_step <= 214
 for (int64_t __loop_29_counter = __loop_29_begin; __loop_29_counter < __loop_29_end; __loop_29_counter += __loop_29_step) {
 [[maybe_unused]] const int __loop_29_index = static_cast<int>(__loop_29_counter);
 // 369 |     mm_write(batch, globalRowStart, globalColStart + out_col_i * workgroup_cols, output_value_t(acc_0[out_col_i]));
-ss << __str_951;
+ss << __str_970;
 ss << __loop_29_index;
-ss << __str_834;
+ss << __str_853;
 ss << __param_workgroup_cols;
-ss << __str_952;
+ss << __str_971;
 ss << __loop_29_index;
-ss << __str_953;
+ss << __str_972;
 // 370 |   }
 }
 }
@@ -1301,13 +1301,13 @@ ORT_RETURN_IF_NOT(__loop_30_step >= (-2147483647LL - 1) && __loop_30_step <= 214
 for (int64_t __loop_30_counter = __loop_30_begin; __loop_30_counter < __loop_30_end; __loop_30_counter += __loop_30_step) {
 [[maybe_unused]] const int __loop_30_index = static_cast<int>(__loop_30_counter);
 // 372 |     mm_write(batch, globalRowStart + 1, globalColStart + out_col_i * workgroup_cols, output_value_t(acc_1[out_col_i]));
-ss << __str_954;
+ss << __str_973;
 ss << __loop_30_index;
-ss << __str_834;
+ss << __str_853;
 ss << __param_workgroup_cols;
-ss << __str_955;
+ss << __str_974;
 ss << __loop_30_index;
-ss << __str_953;
+ss << __str_972;
 // 373 |   }
 }
 }
@@ -1324,13 +1324,13 @@ ORT_RETURN_IF_NOT(__loop_31_step >= (-2147483647LL - 1) && __loop_31_step <= 214
 for (int64_t __loop_31_counter = __loop_31_begin; __loop_31_counter < __loop_31_end; __loop_31_counter += __loop_31_step) {
 [[maybe_unused]] const int __loop_31_index = static_cast<int>(__loop_31_counter);
 // 375 |     mm_write(batch, globalRowStart + 2, globalColStart + out_col_i * workgroup_cols, output_value_t(acc_2[out_col_i]));
-ss << __str_956;
+ss << __str_975;
 ss << __loop_31_index;
-ss << __str_834;
+ss << __str_853;
 ss << __param_workgroup_cols;
-ss << __str_957;
+ss << __str_976;
 ss << __loop_31_index;
-ss << __str_953;
+ss << __str_972;
 // 376 |   }
 }
 }
@@ -1347,13 +1347,13 @@ ORT_RETURN_IF_NOT(__loop_32_step >= (-2147483647LL - 1) && __loop_32_step <= 214
 for (int64_t __loop_32_counter = __loop_32_begin; __loop_32_counter < __loop_32_end; __loop_32_counter += __loop_32_step) {
 [[maybe_unused]] const int __loop_32_index = static_cast<int>(__loop_32_counter);
 // 378 |     mm_write(batch, globalRowStart + 3, globalColStart + out_col_i * workgroup_cols, output_value_t(acc_3[out_col_i]));
-ss << __str_958;
+ss << __str_977;
 ss << __loop_32_index;
-ss << __str_834;
+ss << __str_853;
 ss << __param_workgroup_cols;
-ss << __str_959;
+ss << __str_978;
 ss << __loop_32_index;
-ss << __str_953;
+ss << __str_972;
 // 379 |   }
 }
 }
@@ -1370,13 +1370,13 @@ ORT_RETURN_IF_NOT(__loop_33_step >= (-2147483647LL - 1) && __loop_33_step <= 214
 for (int64_t __loop_33_counter = __loop_33_begin; __loop_33_counter < __loop_33_end; __loop_33_counter += __loop_33_step) {
 [[maybe_unused]] const int __loop_33_index = static_cast<int>(__loop_33_counter);
 // 381 |     mm_write(batch, globalRowStart + 4, globalColStart + out_col_i * workgroup_cols, output_value_t(acc_4[out_col_i]));
-ss << __str_960;
+ss << __str_979;
 ss << __loop_33_index;
-ss << __str_834;
+ss << __str_853;
 ss << __param_workgroup_cols;
-ss << __str_961;
+ss << __str_980;
 ss << __loop_33_index;
-ss << __str_953;
+ss << __str_972;
 // 382 |   }
 }
 }
@@ -1393,13 +1393,13 @@ ORT_RETURN_IF_NOT(__loop_34_step >= (-2147483647LL - 1) && __loop_34_step <= 214
 for (int64_t __loop_34_counter = __loop_34_begin; __loop_34_counter < __loop_34_end; __loop_34_counter += __loop_34_step) {
 [[maybe_unused]] const int __loop_34_index = static_cast<int>(__loop_34_counter);
 // 384 |     mm_write(batch, globalRowStart + 5, globalColStart + out_col_i * workgroup_cols, output_value_t(acc_5[out_col_i]));
-ss << __str_962;
+ss << __str_981;
 ss << __loop_34_index;
-ss << __str_834;
+ss << __str_853;
 ss << __param_workgroup_cols;
-ss << __str_963;
+ss << __str_982;
 ss << __loop_34_index;
-ss << __str_953;
+ss << __str_972;
 // 385 |   }
 }
 }
@@ -1416,13 +1416,13 @@ ORT_RETURN_IF_NOT(__loop_35_step >= (-2147483647LL - 1) && __loop_35_step <= 214
 for (int64_t __loop_35_counter = __loop_35_begin; __loop_35_counter < __loop_35_end; __loop_35_counter += __loop_35_step) {
 [[maybe_unused]] const int __loop_35_index = static_cast<int>(__loop_35_counter);
 // 387 |     mm_write(batch, globalRowStart + 6, globalColStart + out_col_i * workgroup_cols, output_value_t(acc_6[out_col_i]));
-ss << __str_964;
+ss << __str_983;
 ss << __loop_35_index;
-ss << __str_834;
+ss << __str_853;
 ss << __param_workgroup_cols;
-ss << __str_965;
+ss << __str_984;
 ss << __loop_35_index;
-ss << __str_953;
+ss << __str_972;
 // 388 |   }
 }
 }
@@ -1439,13 +1439,13 @@ ORT_RETURN_IF_NOT(__loop_36_step >= (-2147483647LL - 1) && __loop_36_step <= 214
 for (int64_t __loop_36_counter = __loop_36_begin; __loop_36_counter < __loop_36_end; __loop_36_counter += __loop_36_step) {
 [[maybe_unused]] const int __loop_36_index = static_cast<int>(__loop_36_counter);
 // 390 |     mm_write(batch, globalRowStart + 7, globalColStart + out_col_i * workgroup_cols, output_value_t(acc_7[out_col_i]));
-ss << __str_966;
+ss << __str_985;
 ss << __loop_36_index;
-ss << __str_834;
+ss << __str_853;
 ss << __param_workgroup_cols;
-ss << __str_967;
+ss << __str_986;
 ss << __loop_36_index;
-ss << __str_953;
+ss << __str_972;
 // 391 |   }
 }
 }
@@ -1466,11 +1466,11 @@ for (int64_t __loop_37_counter = __loop_37_begin; __loop_37_counter < __loop_37_
 // 394 | #if is_vec4
 if (__param_is_vec4) {
 // 395 |     mm_write(batch, globalRowStart + out_row_i, globalColStart, output_value_t(acc[out_row_i]));
-ss << __str_968;
+ss << __str_987;
 ss << __loop_37_index;
-ss << __str_969;
+ss << __str_988;
 ss << __loop_37_index;
-ss << __str_953;
+ss << __str_972;
 // 396 | #else
 } else {
 // 397 |     loop(out_col_i, 0, 4) {
@@ -1485,19 +1485,19 @@ ORT_RETURN_IF_NOT(__loop_38_step >= (-2147483647LL - 1) && __loop_38_step <= 214
 for (int64_t __loop_38_counter = __loop_38_begin; __loop_38_counter < __loop_38_end; __loop_38_counter += __loop_38_step) {
 [[maybe_unused]] const int __loop_38_index = static_cast<int>(__loop_38_counter);
 // 398 |       mm_write(batch, globalRowStart + out_row_i, globalColStart + out_col_i * workgroup_cols,
-ss << __str_970;
+ss << __str_989;
 ss << __loop_37_index;
-ss << __str_971;
+ss << __str_990;
 ss << __loop_38_index;
-ss << __str_834;
+ss << __str_853;
 ss << __param_workgroup_cols;
-ss << __str_318;
+ss << __str_365;
 // 399 |                output_value_t(acc[out_row_i][out_col_i]));
-ss << __str_972;
+ss << __str_991;
 ss << __loop_37_index;
-ss << __str_905;
+ss << __str_924;
 ss << __loop_38_index;
-ss << __str_953;
+ss << __str_972;
 // 400 |     }
 }
 }
