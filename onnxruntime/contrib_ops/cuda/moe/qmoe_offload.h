@@ -177,6 +177,16 @@ class QMoEOffload final : public onnxruntime::cuda::CudaKernel, public MoEBase {
   void CommitInvocationObservation(const std::array<int, 5>& phase_rows,
                                    const std::array<std::vector<int>, 5>& phase_expert_rows,
                                    const uint8_t* invocation_expert_rows = nullptr) const;
+  // A route of a ComputeShared call, observed when its run ends.
+  struct StagedRouteObservation {
+    int phase = 0;
+    int expert = 0;
+    bool hit = false;
+  };
+  // A call's observation buffer is reused once its run ends: a new one, several MiB for a long prefill, would fault its
+  // pages in inside the routing loop, on the critical path.
+  std::vector<StagedRouteObservation> TakeStagedRouteBuffer() const;
+  void ReturnStagedRouteBuffer(std::vector<StagedRouteObservation>&& buffer) const;
 
   struct CpuWork;
   struct AsyncTile;
@@ -483,6 +493,8 @@ class QMoEOffload final : public onnxruntime::cuda::CudaKernel, public MoEBase {
   size_t stream_landing_bytes_ = 0;
   std::shared_ptr<onnxruntime::cuda::QMoESessionLandingRing> stream_shared_;
   std::shared_ptr<QMoEStreamLookahead> stream_lookahead_;
+  mutable std::mutex staged_route_spare_mutex_;
+  mutable std::vector<StagedRouteObservation> staged_route_spare_;
   mutable uint64_t stream_tiles_ = 0;
   mutable uint64_t stream_experts_ = 0;
   mutable uint64_t stream_routes_ = 0;

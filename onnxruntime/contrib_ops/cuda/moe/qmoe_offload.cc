@@ -9200,6 +9200,17 @@ void QMoEOffload::RestoreAndSeedResidentSlab(
   }
 }
 
+std::vector<QMoEOffload::StagedRouteObservation> QMoEOffload::TakeStagedRouteBuffer() const {
+  std::lock_guard<std::mutex> lock(staged_route_spare_mutex_);
+  return std::exchange(staged_route_spare_, {});
+}
+
+void QMoEOffload::ReturnStagedRouteBuffer(std::vector<StagedRouteObservation>&& buffer) const {
+  buffer.clear();
+  std::lock_guard<std::mutex> lock(staged_route_spare_mutex_);
+  if (buffer.capacity() > staged_route_spare_.capacity()) staged_route_spare_ = std::move(buffer);
+}
+
 void QMoEOffload::RecordResidentRoute(int phase, int expert, bool hit, float weight) const {
   ++resident_total_routes_;
   ++phase_total_routes_[phase];
@@ -11576,17 +11587,15 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
     return Status::OK();
   };
 
-  struct StagedSyncRouteObs {
-    int phase = 0;
-    int expert = 0;
-    bool hit = false;
-  };
-  std::vector<StagedSyncRouteObs> staged_sync_routes;
+  std::vector<StagedRouteObservation> staged_sync_routes;
   const bool stage_obs_until_run_end = (session_controller_ != nullptr);
-  if (stage_obs_until_run_end && resident_slots_ > 0) staged_sync_routes.reserve(SafeInt<size_t>(rows) * k_);
   // A warm-up run (ep.cuda.qmoe_in_warmup) must not feed scores, route statistics or promotions, like the async path.
   // The flag is sampled once so that every tile of this invocation agrees.
   const bool in_warmup = IsInQMoEWarmup(session_controller_.get());
+  if (stage_obs_until_run_end && resident_slots_ > 0 && !in_warmup) {
+    staged_sync_routes = TakeStagedRouteBuffer();
+    staged_sync_routes.reserve(SafeInt<size_t>(rows) * k_);
+  }
   if (in_warmup && num_experts_ >= 64) {
     MarkQMoEWarmupTouchedHostPages(session_controller_.get());
   } else if (!in_warmup && layer_index_ == 0) {
@@ -11606,6 +11615,8 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
   int la_total_waves = 0;
   uint64_t la_wait_ns = 0;
   InlinedVector<int> la_slots;
+  InlinedVector<int> route_counts;
+  InlinedVector<int> last_token;
   for (int64_t start = 0; start < rows;) {
     const int tile_rows = static_cast<int>(std::min<int64_t>(tile_limit, rows - start));
     const int routes = SafeInt<int>(tile_rows) * k_;
@@ -11694,24 +11705,42 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
     std::array<InlinedVector<HitRoute>, onnxruntime::moe_offload::kMaxPeerMoeDevices> peer_hits_by_dev{};
     uint64_t total_tile_peer_hits = 0;
     uint64_t active_tile_routes = 0;
+    const int k = static_cast<int>(k_);
+    // Each call starts with empty route lists; sizing the cold experts' lists up front avoids growing each of them
+    // several times, route by route.
+    route_counts.assign(static_cast<size_t>(num_experts_), 0);
+    for (int route = 0; route < routes; ++route) {
+      const int expert = host_indices[route];
+      if (expert >= 0 && expert < num_experts_) ++route_counts[static_cast<size_t>(expert)];
+    }
+    for (int expert = 0; expert < num_experts_; ++expert) {
+      const int expert_count = route_counts[static_cast<size_t>(expert)];
+      if (expert_count > 0 && !(resident && eff_expert_slot[expert] >= 0)) {
+        expert_routes[expert].reserve(static_cast<size_t>(expert_count));
+      }
+    }
+    // The last token that routed each expert: a duplicate route is found without rescanning the token's routes.
+    last_token.assign(static_cast<size_t>(num_experts_), -1);
+    const bool record_routes = resident_slots_ > 0 && !in_warmup;
     for (int token = 0; token < tile_rows; ++token) {
       const int token_phase = host_phases[token];
       ORT_RETURN_IF(token_phase < 0 || token_phase >= 5, "QMoEOffload invalid token_phase.");
       if (counts) ++counts[token_phase];
       ++obs_phase_rows[token_phase];
-      for (int rank = 0; rank < k_; ++rank) {
-        const int route = token * static_cast<int>(k_) + rank;
+      for (int rank = 0; rank < k; ++rank) {
+        const int route = token * k + rank;
         const int expert = host_indices[route];
         if (expert == -2) continue;
         ++active_tile_routes;
         ORT_RETURN_IF(expert < 0 || expert >= num_experts_, "QMoEOffload invalid routed expert.");
-        for (int previous = 0; previous < rank; ++previous) {
-          ORT_RETURN_IF(host_indices[token * static_cast<int>(k_) + previous] == expert,
-                        "QMoEOffload duplicate routed expert.");
+        ORT_RETURN_IF(last_token[static_cast<size_t>(expert)] == token, "QMoEOffload duplicate routed expert.");
+        last_token[static_cast<size_t>(expert)] = token;
+        if (route_rows != nullptr || route_calls != nullptr) {
+          const size_t statistic = static_cast<size_t>(token_phase) * static_cast<size_t>(num_experts_) +
+                                   static_cast<size_t>(expert);
+          if (route_rows) ++route_rows[statistic];
+          if (route_calls) route_calls[statistic] = 1;
         }
-        const size_t statistic = SafeInt<size_t>(token_phase) * num_experts_ + expert;
-        if (route_rows) ++route_rows[statistic];
-        if (route_calls) route_calls[statistic] = 1;
         const int resident_slot = resident ? eff_expert_slot[expert] : -1;
         const int packed_peer = (resident_slot < 0 && use_peer_prefill && !peer_expert_slot_.empty())
                                     ? peer_expert_slot_[expert]
@@ -11730,7 +11759,7 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
         } else {
           expert_routes[expert].push_back(route);
         }
-        if (resident_slots_ > 0 && !in_warmup) {
+        if (record_routes) {
           if (stage_obs_until_run_end) {
             staged_sync_routes.push_back({token_phase, expert, resident_slot >= 0});
           } else {
@@ -13331,12 +13360,14 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
     inv_rec->main_stream = stream;
     inv_rec->has_main_stream = true;
     if (!in_warmup) {
-      inv_rec->commit_observation = [this, staged = std::move(staged_sync_routes), obs_phase_rows, obs_phase_expert_rows]() {
+      inv_rec->commit_observation = [this, staged = std::move(staged_sync_routes), obs_phase_rows,
+                                     obs_phase_expert_rows]() mutable {
         const QMoEOffload* score_owner = EffectiveScoreOwner();
         for (const auto& r : staged) {
           score_owner->RecordResidentRoute(r.phase, r.expert, r.hit);
         }
         score_owner->CommitInvocationObservation(obs_phase_rows, obs_phase_expert_rows);
+        ReturnStagedRouteBuffer(std::move(staged));
       };
     }
     session_controller_->RegisterInvocation(std::move(inv_rec));
