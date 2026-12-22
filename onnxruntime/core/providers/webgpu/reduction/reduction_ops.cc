@@ -252,9 +252,39 @@ Status ReduceNaiveProgram::GenerateShaderCode(ShaderHelper& shader) const {
     return Status::OK();
   }
   const auto& input = shader.AddInput("input", ShaderUsage::UseUniform | ShaderUsage::UseIndicesTypeAlias | ShaderUsage::UseValueTypeAlias);
+  const bool is_arg_max = reduce_op_type_ == ReduceOpType::ArgMax ||
+                          reduce_op_type_ == ReduceOpType::ArgMax_select_last_index;
+  const bool is_arg_min = reduce_op_type_ == ReduceOpType::ArgMin ||
+                          reduce_op_type_ == ReduceOpType::ArgMin_select_last_index;
+  const bool is_arg_reduce = is_arg_max || is_arg_min;
+  const auto input_var_type = Inputs()[0].var_type;
+  const bool is_float_arg_reduce =
+      is_arg_reduce &&
+      (input_var_type == ProgramVariableDataType::Float32 || input_var_type == ProgramVariableDataType::Float16);
   bool reduce_on_all_axes = no_op_with_empty_axes_ == false && axes_.empty();
-  std::string loop_header = code.loop_header_.find("first_element") == std::string::npos ? code.loop_header_ : "let first_element = " + input.GetByIndices("input_indices") + ";\n" + code.loop_header_ + "\n";
-  std::string loop_body = "let current_element: input_value_t = " + input.GetByIndices("input_indices") + ";\n" + code.loop_body_;
+  std::string loop_header;
+  std::string loop_body;
+  if (is_float_arg_reduce) {
+    // Use explicit IEEE NaN bit checks in f32 so fast-math shader backends (e.g. D3D12/FXC)
+    // do not turn (x >= NaN) into true when select_last_index is enabled.
+    const bool select_last_index = reduce_op_type_ == ReduceOpType::ArgMax_select_last_index ||
+                                   reduce_op_type_ == ReduceOpType::ArgMin_select_last_index;
+    shader.AdditionalImplementation()
+        << "fn is_nan(value: f32) -> bool {\n"
+        << "  return (bitcast<u32>(value) & 0x7fffffffu) > 0x7f800000u;\n"
+        << "}\n";
+    loop_header = "let first_element = f32(" + input.GetByIndices("input_indices") +
+                  ");\nvar best_element = first_element; var best_index = u32(0);\n";
+    loop_body = "let current_element = f32(" + input.GetByIndices("input_indices") +
+                ");\nif (!is_nan(current_element) && !is_nan(best_element) && current_element " +
+                (is_arg_max ? (select_last_index ? ">=" : ">") : (select_last_index ? "<=" : "<")) +
+                " best_element) { best_element = current_element; best_index = last_index; }\n";
+  } else {
+    loop_header = code.loop_header_.find("first_element") == std::string::npos
+                      ? code.loop_header_
+                      : "let first_element = " + input.GetByIndices("input_indices") + ";\n" + code.loop_header_ + "\n";
+    loop_body = "let current_element: input_value_t = " + input.GetByIndices("input_indices") + ";\n" + code.loop_body_;
+  }
   std::string loop_footer = code.loop_footer_;
   const auto input_rank = input.Rank();
   for (int i = 0, l = 0; i < input_rank; ++i) {
