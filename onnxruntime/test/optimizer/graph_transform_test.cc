@@ -440,6 +440,102 @@ TEST_F(GraphTransformationTests, GraphTransformerManagerRefreshesOpSummaryOnModi
   }
 }
 
+TEST_F(GraphTransformationTests, GraphTransformerManagerCollectsSubgraphOpTypesAndEPs) {
+  class RequireOpAndEpTransformer final : public GraphTransformer {
+   public:
+    RequireOpAndEpTransformer(const std::string& name,
+                              std::vector<std::string_view> required_ops,
+                              const InlinedHashSet<std::string_view>& compatible_eps,
+                              int& call_count)
+        : GraphTransformer(name, compatible_eps),
+          required_ops_(std::move(required_ops)),
+          call_count_(call_count) {}
+
+    gsl::span<const std::string_view> GetRequiredOpTypes() const override { return required_ops_; }
+
+   private:
+    Status ApplyImpl(Graph& /*graph*/, bool& modified, int /*graph_level*/,
+                     const logging::Logger& /*logger*/) const override {
+      ++call_count_;
+      modified = false;
+      return Status::OK();
+    }
+
+    const std::vector<std::string_view> required_ops_;
+    int& call_count_;
+  };
+
+  TypeProto float_type;
+  float_type.mutable_tensor_type()->set_elem_type(TensorProto_DataType_FLOAT);
+  float_type.mutable_tensor_type()->mutable_shape()->add_dim()->set_dim_value(1);
+
+  TypeProto bool_type;
+  bool_type.mutable_tensor_type()->set_elem_type(TensorProto_DataType_BOOL);
+  bool_type.mutable_tensor_type()->mutable_shape()->add_dim()->set_dim_value(1);
+
+  auto make_branch = [&](const char* op_type, GraphProto& out_proto) {
+    Model sub_model("SubgraphOpSummaryTest_branch", false, ModelMetaData(), PathString(),
+                    IOnnxRuntimeOpSchemaRegistryList(), {{kOnnxDomain, 13}}, {}, *logger_);
+    auto& sub_graph = sub_model.MainGraph();
+    auto& outer_in = sub_graph.GetOrCreateNodeArg("x", &float_type);
+    sub_graph.AddOuterScopeNodeArg("x");
+    auto& branch_out = sub_graph.GetOrCreateNodeArg("branch_out", &float_type);
+    sub_graph.AddNode("branch_node", op_type, "branch op", {&outer_in}, {&branch_out});
+    ASSERT_STATUS_OK(sub_graph.Resolve());
+    out_proto = sub_graph.ToGraphProto();
+  };
+
+  GraphProto then_branch;
+  GraphProto else_branch;
+  make_branch("Neg", then_branch);
+  make_branch("Identity", else_branch);
+
+  Model model("SubgraphOpSummaryTest_main", false, ModelMetaData(), PathString(),
+              IOnnxRuntimeOpSchemaRegistryList(), {{kOnnxDomain, 13}}, {}, *logger_);
+  auto& graph = model.MainGraph();
+  auto& cond = graph.GetOrCreateNodeArg("cond", &bool_type);
+  auto& x = graph.GetOrCreateNodeArg("x", &float_type);
+  auto& out = graph.GetOrCreateNodeArg("out", &float_type);
+  graph.SetInputs({&cond, &x});
+  graph.SetOutputs({&out});
+  Node& if_node = graph.AddNode("if_node", "If", "If node with subgraph", {&cond}, {&out});
+  if_node.AddAttribute("then_branch", then_branch);
+  if_node.AddAttribute("else_branch", else_branch);
+  ASSERT_STATUS_OK(graph.Resolve());
+
+  // Assign main graph and subgraph nodes to CPU EP.
+  if_node.SetExecutionProviderType(kCpuExecutionProvider);
+  for (auto& entry : if_node.GetAttributeNameToMutableSubgraphMap()) {
+    for (auto& sub_node : entry.second->Nodes()) {
+      sub_node.SetExecutionProviderType(kCpuExecutionProvider);
+    }
+  }
+
+  int matching_subgraph_op_calls = 0;
+  int mismatched_ep_calls = 0;
+  int absent_op_calls = 0;
+  GraphTransformerManager mgr{1};
+  ASSERT_STATUS_OK(mgr.Register(
+      std::make_unique<RequireOpAndEpTransformer>("MatchSubgraphNeg", std::vector<std::string_view>{"Neg"},
+                                                  InlinedHashSet<std::string_view>{kCpuExecutionProvider},
+                                                  matching_subgraph_op_calls),
+      TransformerLevel::Level1));
+  ASSERT_STATUS_OK(mgr.Register(
+      std::make_unique<RequireOpAndEpTransformer>("MismatchEpNeg", std::vector<std::string_view>{"Neg"},
+                                                  InlinedHashSet<std::string_view>{kCudaExecutionProvider},
+                                                  mismatched_ep_calls),
+      TransformerLevel::Level1));
+  ASSERT_STATUS_OK(mgr.Register(
+      std::make_unique<RequireOpAndEpTransformer>("AbsentConv", std::vector<std::string_view>{"Conv"},
+                                                  InlinedHashSet<std::string_view>{kCpuExecutionProvider},
+                                                  absent_op_calls),
+      TransformerLevel::Level1));
+  ASSERT_STATUS_OK(mgr.ApplyTransformers(graph, TransformerLevel::Level1, *logger_));
+  EXPECT_EQ(matching_subgraph_op_calls, 1);
+  EXPECT_EQ(mismatched_ep_calls, 0);
+  EXPECT_EQ(absent_op_calls, 0);
+}
+
 TEST_F(GraphTransformationTests, IdentityElimination) {
   constexpr const ORTCHAR_T* model_uri = MODEL_FOLDER "abs-id-max.onnx";
   std::shared_ptr<Model> model;
