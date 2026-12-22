@@ -5,7 +5,6 @@
 
 #include <cstdint>
 #include <memory>
-#include <optional>
 #include <string_view>
 #include <vector>
 
@@ -91,8 +90,8 @@ class SubgroupMatrixConvProgram final : public Program<SubgroupMatrixConvProgram
 bool IsConvStagedTilingSupported(const wgpu::Limits& limits, const SubgroupMatrixTiling& tiling, bool b_is_hwio);
 
 // Adapter capability facts used by subgroup-matrix Conv eligibility. `vendor` is
-// diagnostic only: any adapter reporting the 8x16x16 F16 config plus subgroup-size
-// control qualifies, mirroring the MatMul/Gemm subgroup-matrix paths.
+// diagnostic only: any adapter reporting an 8x16x16 or 16x16x16 F16 config with a
+// usable subgroup size qualifies, mirroring the MatMul/Gemm subgroup-matrix paths.
 struct SubgroupMatrixConvCapabilities {
   std::string_view vendor;
   uint32_t subgroup_min_size = 0;
@@ -105,9 +104,9 @@ struct SubgroupMatrixConvCapabilities {
 bool HasSubgroupMatrixConvSupport(const SubgroupMatrixConvCapabilities& capabilities);
 
 // Eligibility: fp16, channels-last, group == 1, a 4D non-1x1 kernel, a device
-// reporting the 8x16x16 F16 subgroup-matrix config, and K = kernel_h * kernel_w *
-// Cin a multiple of 16, N = Cout >= 16. Callers fall back to the default conv
-// paths when this returns false.
+// reporting an 8x16x16 or 16x16x16 F16 subgroup-matrix config, and K = kernel_h *
+// kernel_w * Cin a multiple of 16, N = Cout >= 16. Callers fall back to the default
+// conv paths when this returns false.
 bool CanApplySubgroupMatrixConv(ComputeContextBase& context,
                                 bool is_channels_last,
                                 const TensorShape& kernel_shape,
@@ -115,16 +114,19 @@ bool CanApplySubgroupMatrixConv(ComputeContextBase& context,
                                 MLDataType data_type);
 
 // Capability-gated generic direct-mode tiling for vendors without a tuned policy:
-// tile_m=8, largest tile_n in {16,32,64} fitting Cout (capped to the aligned N), and
-// the largest split-K in {1,2,4,8} with >=2 K blocks per split and workgroup storage
-// within max_workgroup_storage_bytes. Returns nullopt when K%16!=0 or Cout<16.
-bool SelectGenericSubgroupMatrixConvTiling(uint64_t max_workgroup_storage_bytes,
+// tile_m = config.M, largest tile_n in {16,32,64} fitting Cout (capped to the
+// aligned N), and the largest split-K in {1,2,4,8} with >=2 K blocks per split and
+// workgroup storage and invocation limits within `limits`. Returns false when K==0,
+// K % config.K != 0, Cout < config.N, or even split_k=1 does not fit the device
+// limits.
+bool SelectGenericSubgroupMatrixConvTiling(const wgpu::Limits& limits,
+                                           const SubgroupMatrixConfig& config,
                                            uint32_t N, uint32_t K,
                                            SubgroupMatrixTiling& tiling);
 
 // Nullptr when the device reports no supported subgroup-matrix config; callers
 // fall back to the normal Conv paths. Intel uses its tuned tiling policy; other
-// vendors exposing the 8x16x16 F16 config use a generic heuristic tiling.
+// vendors exposing an 8x16x16 or 16x16x16 F16 config use a generic heuristic tiling.
 template <bool is_channels_last, bool is_fused>
 std::unique_ptr<typename Conv<is_channels_last, is_fused>::ConvOptImpl> CreateSubgroupMatrixConvImpl(
     const Conv<is_channels_last, is_fused>& parent,
