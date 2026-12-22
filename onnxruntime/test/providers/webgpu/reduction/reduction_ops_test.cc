@@ -390,8 +390,10 @@ TEST(ReductionOpTest, ArgMinMax_WebGpu_SingleRowLowWorkgroupLimit) {
     test.Config(session_options).ConfigEp(std::move(provider)).RunWithConfig();
 
     ASSERT_EQ(keys.size(), 1u);
-    // Single-output ReduceSharedProgram cache key includes workgroup_size (64 when capped below 256).
-    EXPECT_NE(keys[0].find("[0|64|0]"), std::string::npos) << keys[0];
+    // Verify the configured workgroup-size field in both Release (]:64,1,1:) and Debug (]:WorkgroupSize=64,1,1:) keys.
+    const bool has_wg64 = keys[0].find("]:64,1,1:") != std::string::npos ||
+                          keys[0].find("]:WorkgroupSize=64,1,1:") != std::string::npos;
+    EXPECT_TRUE(has_wg64) << keys[0];
   }
 #endif
 }
