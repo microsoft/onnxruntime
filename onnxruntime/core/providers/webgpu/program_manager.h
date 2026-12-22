@@ -56,12 +56,14 @@ class ProgramArtifact {
   ProgramArtifact(std::string program_name,
                   wgpu::ComputePipeline&& compute_pipeline,
                   wgpu::BindGroupLayout&& bind_group_layout,
-                  std::vector<int>&& shape_uniform_ranks);
+                  std::vector<int>&& shape_uniform_ranks,
+                  std::vector<uint32_t>&& view_offset_alignments = {});
 
   const std::string name;
   const wgpu::ComputePipeline compute_pipeline;
   const wgpu::BindGroupLayout bind_group_layout;
   const std::vector<int> shape_uniform_ranks;
+  const std::vector<uint32_t> view_offset_alignments;
 
   ProgramArtifact(ProgramArtifact&&) = default;
   ProgramArtifact& operator=(ProgramArtifact&&) = delete;
@@ -98,7 +100,8 @@ class ProgramManager {
                wgpu::BindGroupLayout& bind_group_layout,
                std::vector<int>& shape_uniform_ranks,
                wgpu::Future& future,
-               const std::shared_ptr<PipelineCallbackContext>& callback_context) const;
+               const std::shared_ptr<PipelineCallbackContext>& callback_context,
+               std::vector<uint32_t>* view_offset_alignments = nullptr) const;
   // Pipeline cache lookup / insert. These operations are shared across sessions, so both
   // are serialized. Build() is deliberately not: callers invoke it between Get() and Set(), which
   // keeps shader compilation - by far the expensive part - outside the lock. Two sessions racing
@@ -115,7 +118,8 @@ class ProgramManager {
                               std::span<uint32_t> inputs_segments,
                               std::span<uint32_t> outputs_segments,
                               uint32_t x, uint32_t y, uint32_t z,
-                              std::string& code, std::vector<int>& shape_uniform_ranks) const;
+                              std::string& code, std::vector<int>& shape_uniform_ranks,
+                              std::vector<uint32_t>* view_offset_alignments = nullptr) const;
   Status RecordShaderDescription(const ProgramBase& program, const ProgramMetadata& metadata,
                                  std::span<const uint32_t> inputs_segments,
                                  std::span<const uint32_t> outputs_segments,

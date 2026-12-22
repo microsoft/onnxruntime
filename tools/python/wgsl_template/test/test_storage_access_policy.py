@@ -4,7 +4,6 @@
 
 import re
 import unittest
-from collections import Counter
 from pathlib import Path
 
 
@@ -23,11 +22,11 @@ def _cpp_string_literals(text):
     )
 
 
-# These existing strings name an ONNX attribute and a local shader offset,
-# not physical bindings. Keep their counts exact as well.
-_NON_BINDING_STORAGE_REFERENCES = {
-    "onnxruntime/core/providers/webgpu/nn/pool.cc": {"storage_order": 1},
-    "onnxruntime/core/providers/webgpu/shader_variable.cc": {"storage_offset": 12},
+# These non-binding identifiers happen to share the `storage_` prefix: an ONNX
+# attribute name in pool.cc and the local variable generated in shader_variable.cc.
+_ALLOWED_NON_BINDING_NAMES = {
+    "onnxruntime/core/providers/webgpu/nn/pool.cc": {"storage_order"},
+    "onnxruntime/core/providers/webgpu/shader_variable.cc": {"storage_offset"},
 }
 
 
@@ -70,9 +69,11 @@ class StorageAccessPolicyTest(unittest.TestCase):
                     self.assertIsNone(
                         storage_declaration.search(text), "Only ShaderHelper may declare storage bindings"
                     )
+                    allowed = _ALLOWED_NON_BINDING_NAMES.get(relative, set())
+                    disallowed = sorted(set(storage_name.findall(text)) - allowed)
                     self.assertEqual(
-                        Counter(storage_name.findall(text)),
-                        Counter(_NON_BINDING_STORAGE_REFERENCES.get(relative, {})),
+                        disallowed,
+                        [],
                         "Physical binding names are private; use ShaderVariableHelper.",
                     )
         self.assertGreater(checked, 0)

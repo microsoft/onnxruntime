@@ -170,7 +170,8 @@ class ShaderVariableHelper : public ShaderIndicesHelper {
                        uint32_t storage_offset_in_elements,
                        bool use_uniform_storage_offset,
                        bool owns_storage_binding,
-                       uint64_t maxStorageBufferBindingSize);
+                       uint64_t maxStorageBufferBindingSize,
+                       bool is_atomic = false);
 
   ShaderVariableHelper(ShaderVariableHelper&&) = default;
   ShaderVariableHelper& operator=(ShaderVariableHelper&&) = default;
@@ -222,6 +223,8 @@ class ShaderVariableHelper : public ShaderIndicesHelper {
   std::string SubgroupMatrixStore(std::string_view layout, std::string_view offset,
                                   std::string_view value, std::string_view stride) const;
 
+  uint32_t RequiredViewOffsetAlignment() const { return required_view_offset_alignment_; }
+
  private:
   ORT_DISALLOW_COPY_AND_ASSIGNMENT(ShaderVariableHelper);
 
@@ -240,7 +243,9 @@ class ShaderVariableHelper : public ShaderIndicesHelper {
   uint32_t storage_offset_in_elements_ = 0;
   bool use_uniform_storage_offset_ = false;
   bool owns_storage_binding_ = true;
+  bool is_atomic_ = false;
   uint64_t max_storage_buffer_binding_size_ = 0;
+  mutable uint32_t required_view_offset_alignment_ = 1;
 
   friend class ShaderHelper;
 };

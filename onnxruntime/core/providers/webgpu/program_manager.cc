@@ -89,11 +89,13 @@ Status ShaderCacheValidator::Validate(const std::string& key, std::string_view n
 ProgramArtifact::ProgramArtifact(std::string program_name,
                                  wgpu::ComputePipeline&& compute_pipeline,
                                  wgpu::BindGroupLayout&& bind_group_layout,
-                                 std::vector<int>&& shape_uniform_ranks)
+                                 std::vector<int>&& shape_uniform_ranks,
+                                 std::vector<uint32_t>&& view_offset_alignments)
     : name{std::move(program_name)},
       compute_pipeline{std::move(compute_pipeline)},
       bind_group_layout{std::move(bind_group_layout)},
-      shape_uniform_ranks{std::move(shape_uniform_ranks)} {}
+      shape_uniform_ranks{std::move(shape_uniform_ranks)},
+      view_offset_alignments{std::move(view_offset_alignments)} {}
 
 ProgramManager::ProgramManager(WebGpuContext& webgpu_context)
     : webgpu_context_{webgpu_context} {
@@ -238,7 +240,8 @@ Status ProgramManager::GenerateShaderSource(
     const ProgramBase& program, const ProgramMetadata& program_metadata,
     std::span<uint32_t> inputs_segments, std::span<uint32_t> outputs_segments,
     uint32_t normalized_dispatch_x, uint32_t normalized_dispatch_y, uint32_t normalized_dispatch_z,
-    std::string& code, std::vector<int>& shape_uniform_ranks) const {
+    std::string& code, std::vector<int>& shape_uniform_ranks,
+    std::vector<uint32_t>* view_offset_alignments) const {
   ShaderHelper shader_helper{program,
                              program_metadata,
                              webgpu_context_,
@@ -261,7 +264,7 @@ Status ProgramManager::GenerateShaderSource(
   ORT_RETURN_IF_ERROR(shader_helper.ValidateIndices());
 
   // code is a large std::string that contains the final shader code
-  ORT_RETURN_IF_ERROR(shader_helper.GenerateSourceCode(code, shape_uniform_ranks));
+  ORT_RETURN_IF_ERROR(shader_helper.GenerateSourceCode(code, shape_uniform_ranks, view_offset_alignments));
   return Status::OK();
 }
 
@@ -334,12 +337,13 @@ Status ProgramManager::Build(const ProgramBase& program,
                              wgpu::BindGroupLayout& bind_group_layout,
                              std::vector<int>& shape_uniform_ranks,
                              wgpu::Future& future,
-                             const std::shared_ptr<PipelineCallbackContext>& callback_context) const {
+                             const std::shared_ptr<PipelineCallbackContext>& callback_context,
+                             std::vector<uint32_t>* view_offset_alignments) const {
   auto& device = webgpu_context_.Device();
   std::string code;
   ORT_RETURN_IF_ERROR(GenerateShaderSource(program, program_metadata, inputs_segments, outputs_segments,
                                            normalized_dispatch_x, normalized_dispatch_y, normalized_dispatch_z,
-                                           code, shape_uniform_ranks));
+                                           code, shape_uniform_ranks, view_offset_alignments));
   if (shader_cache_validator_) {
     ORT_RETURN_IF_ERROR(RecordShaderDescription(program, program_metadata, inputs_segments, outputs_segments, program_key, code, shape_uniform_ranks));
   }

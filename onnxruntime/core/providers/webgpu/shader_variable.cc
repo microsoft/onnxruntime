@@ -152,13 +152,15 @@ ShaderVariableHelper::ShaderVariableHelper(std::string_view name,
                                            uint32_t storage_offset_in_elements,
                                            bool use_uniform_storage_offset,
                                            bool owns_storage_binding,
-                                           uint64_t maxStorageBufferBindingSize)
+                                           uint64_t maxStorageBufferBindingSize,
+                                           bool is_atomic)
     : ShaderIndicesHelper{name, type, usage, dims},
       segments_{segments},
       storage_name_{storage_name},
       storage_offset_in_elements_{storage_offset_in_elements},
       use_uniform_storage_offset_{use_uniform_storage_offset},
       owns_storage_binding_{owns_storage_binding},
+      is_atomic_{is_atomic},
       max_storage_buffer_binding_size_{maxStorageBufferBindingSize} {
   ORT_ENFORCE(type_ != ProgramVariableDataType::InvalidType, "Invalid type for variable ", name_);
   ORT_ENFORCE(num_components_ > 0, "Invalid number of components for variable ", name_);
@@ -463,12 +465,13 @@ std::string ShaderVariableHelper::SetByOffsetImpl(std::string_view offset, std::
   SS(ss, kStringInitialSizeSetByOffsetImpl);
   const std::string storage_offset = StorageOffset(offset);
 
-  if (usage_ & ShaderUsage::UseSetByOffsetSegments) {
+  if (segments_ > 1) {
     if (use_storage_type) {
       usage_ |= ShaderUsage::UseSetByOffsetSegmentsStorage;
       ss << "set_" << name_ << "_by_offset_storage(" << offset << "," << value << ");";
       return SS_GET(ss);
     }
+    usage_ |= ShaderUsage::UseSetByOffsetSegments;
     // Callers pass byte lanes as either vec4<u32> or vec4<i32>; convert to the setter's lane type.
     if (type_ == ProgramVariableDataType::Uint8x4) {
       ss << "set_" << name_ << "_by_offset(" << offset << ",vec4<u32>(" << value << "));";
@@ -525,8 +528,19 @@ std::string ShaderVariableHelper::SetByOffsetImpl(std::string_view offset, std::
 }
 
 std::string ShaderVariableHelper::AtomicPointer(std::string_view word_offset) const {
+  ORT_ENFORCE(is_atomic_, "Atomic storage access requires an atomic output binding: ", name_);
   ORT_ENFORCE(segments_ == 1, "Atomic storage access requires a single buffer segment: ", name_);
+  ORT_ENFORCE(type_ == ProgramVariableDataType::Int32 ||
+                  type_ == ProgramVariableDataType::Uint32 ||
+                  type_ == ProgramVariableDataType::Float32 ||
+                  type_ == ProgramVariableDataType::Float16 ||
+                  type_ == ProgramVariableDataType::Float16x4 ||
+                  type_ == ProgramVariableDataType::Float32x4,
+              "Unsupported atomic storage variable type: ", name_);
   const uint32_t element_bytes = BYTES[static_cast<int>(type_)];
+  if (element_bytes == 2) {
+    required_view_offset_alignment_ = std::max(required_view_offset_alignment_, 2u);
+  }
   if (use_uniform_storage_offset_) {
     if (element_bytes == 4) {
       return MakeStringWithClassicLocale("&", storage_name_, "[(", word_offset, ") + uniforms.", name_, "_offset]");
@@ -535,8 +549,6 @@ std::string ShaderVariableHelper::AtomicPointer(std::string_view word_offset) co
       return MakeStringWithClassicLocale("&", storage_name_, "[(", word_offset, ") + uniforms.", name_, "_offset * ",
                                          element_bytes / 4, "u]");
     }
-    ORT_ENFORCE(element_bytes == 2 && 4 % element_bytes == 0,
-                "Atomic buffer view element size is unsupported: ", name_);
     ORT_ENFORCE(storage_offset_in_elements_ % 2 == 0,
                 "Atomic f16 buffer view must be aligned to a 32-bit word: ", name_);
     return MakeStringWithClassicLocale("&", storage_name_, "[(", word_offset, ") + uniforms.", name_, "_offset / 2u]");
@@ -557,8 +569,11 @@ void ShaderVariableHelper::ValidateSubgroupMatrixStorage() const {
                   type_ == ProgramVariableDataType::Int8x4 ||
                   type_ == ProgramVariableDataType::Uint8x4,
               "Subgroup matrix storage must use scalar floating-point or 32-bit word elements: ", name_);
-  ORT_ENFORCE(type_ != ProgramVariableDataType::Float16 || storage_offset_in_elements_ % 2 == 0,
-              "Subgroup matrix f16 buffer view must be aligned to a 32-bit word: ", name_);
+  if (type_ == ProgramVariableDataType::Float16) {
+    required_view_offset_alignment_ = std::max(required_view_offset_alignment_, 2u);
+    ORT_ENFORCE(storage_offset_in_elements_ % 2 == 0,
+                "Subgroup matrix f16 buffer view must be aligned to a 32-bit word: ", name_);
+  }
 }
 
 std::string ShaderVariableHelper::SubgroupMatrixLoad(std::string_view matrix_type, std::string_view layout,

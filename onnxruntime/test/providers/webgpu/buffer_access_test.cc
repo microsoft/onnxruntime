@@ -46,10 +46,54 @@ class BufferAccessKernel final : public WebGpuKernel {
   ComputeFn compute_;
 };
 
+// A session-local OpTester wrapper that marks itself executed because RunViews
+// builds the model with OpTester and executes it through an explicit InferenceSession.
+class BufferAccessModelBuilder final : public OpTester {
+ public:
+  using OpTester::OpTester;
+  ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(BufferAccessModelBuilder);
+
+  void MarkExecuted() { SetTestFunctionCalled(); }
+};
+
+wgpu::Device CreateValidationDevice(const WebGpuContext& device_context) {
+  wgpu::Adapter adapter;
+  EXPECT_EQ(device_context.Instance().WaitAny(device_context.Instance().RequestAdapter(
+                                                  nullptr, wgpu::CallbackMode::WaitAnyOnly,
+                                                  [](wgpu::RequestAdapterStatus status, wgpu::Adapter result, wgpu::StringView message,
+                                                     wgpu::Adapter* out_adapter) noexcept {
+                                                    EXPECT_EQ(status, wgpu::RequestAdapterStatus::Success) << std::string_view(message);
+                                                    *out_adapter = std::move(result);
+                                                  },
+                                                  &adapter),
+                                              UINT64_MAX),
+            wgpu::WaitStatus::Success);
+  if (!adapter) {
+    return {};
+  }
+  const auto device_feature = wgpu::FeatureName::ImplicitDeviceSynchronization;
+  wgpu::DeviceDescriptor descriptor{};
+  descriptor.requiredFeatureCount = 1;
+  descriptor.requiredFeatures = &device_feature;
+  wgpu::Device validation_device;
+  EXPECT_EQ(device_context.Instance().WaitAny(adapter.RequestDevice(
+                                                  &descriptor, wgpu::CallbackMode::WaitAnyOnly,
+                                                  [](wgpu::RequestDeviceStatus status, wgpu::Device result, wgpu::StringView message,
+                                                     wgpu::Device* out_device) noexcept {
+                                                    EXPECT_EQ(status, wgpu::RequestDeviceStatus::Success) << std::string_view(message);
+                                                    *out_device = std::move(result);
+                                                  },
+                                                  &validation_device),
+                                              UINT64_MAX),
+            wgpu::WaitStatus::Success);
+  return validation_device;
+}
+
 // A session-local kernel dispatches production programs with explicit buffer views.
 // Keeping the surrounding padding in the result detects misplaced writes.
 void RunViews(const std::vector<float>& input, const std::vector<float>& expected, ComputeFn compute,
-              bool segmented = false, std::string_view expected_error = {}) {
+              bool segmented = false, std::string_view expected_error = {},
+              wgpu::Device external_validation_device = {}) {
   bool executed = false;
   auto registry = std::make_shared<CustomRegistry>();
   constexpr const char* domain = "test.webgpu";
@@ -67,7 +111,8 @@ void RunViews(const std::vector<float>& input, const std::vector<float>& expecte
         });
         return Status::OK();
       }));
-  OpTester test("BufferAccess", 1, domain);
+  BufferAccessModelBuilder test("BufferAccess", 1, domain);
+  test.MarkExecuted();
   test.AddCustomOpRegistry(registry);
   test.AddInput<float>("X", {static_cast<int64_t>(input.size())}, input);
   test.AddOutput<float>("Y", {static_cast<int64_t>(expected.size())}, expected);
@@ -75,36 +120,11 @@ void RunViews(const std::vector<float>& input, const std::vector<float>& expecte
   auto bootstrap = DefaultWebGpuExecutionProvider();
   ASSERT_NE(bootstrap, nullptr);
   const auto& device_context = WebGpuContextFactory::GetContext(0);
-  wgpu::Device validation_device;
-  if (!expected_error.empty()) {
+  wgpu::Device validation_device = std::move(external_validation_device);
+  if (!expected_error.empty() && !validation_device) {
     // The shared Release device may skip Dawn validation. Use a separate device
     // with default validation to check diagnostics for deliberately invalid WGSL.
-    wgpu::Adapter adapter;
-    ASSERT_EQ(device_context.Instance().WaitAny(device_context.Instance().RequestAdapter(
-                                                    nullptr, wgpu::CallbackMode::WaitAnyOnly,
-                                                    [](wgpu::RequestAdapterStatus status, wgpu::Adapter result, wgpu::StringView message,
-                                                       wgpu::Adapter* adapter) noexcept {
-                                                      EXPECT_EQ(status, wgpu::RequestAdapterStatus::Success) << std::string_view(message);
-                                                      *adapter = std::move(result);
-                                                    },
-                                                    &adapter),
-                                                UINT64_MAX),
-              wgpu::WaitStatus::Success);
-    ASSERT_NE(adapter, nullptr);
-    const auto device_feature = wgpu::FeatureName::ImplicitDeviceSynchronization;
-    wgpu::DeviceDescriptor descriptor{};
-    descriptor.requiredFeatureCount = 1;
-    descriptor.requiredFeatures = &device_feature;
-    ASSERT_EQ(device_context.Instance().WaitAny(adapter.RequestDevice(
-                                                    &descriptor, wgpu::CallbackMode::WaitAnyOnly,
-                                                    [](wgpu::RequestDeviceStatus status, wgpu::Device result, wgpu::StringView message,
-                                                       wgpu::Device* device) noexcept {
-                                                      EXPECT_EQ(status, wgpu::RequestDeviceStatus::Success) << std::string_view(message);
-                                                      *device = std::move(result);
-                                                    },
-                                                    &validation_device),
-                                                UINT64_MAX),
-              wgpu::WaitStatus::Success);
+    validation_device = CreateValidationDevice(device_context);
     ASSERT_NE(validation_device, nullptr);
   }
   ASSERT_STATUS_OK(config.AddConfigEntry(options::kDeviceId,
@@ -208,12 +228,16 @@ class StorageAccessProgram final : public Program<StorageAccessProgram> {
 };
 
 TEST_P(WebGpuBufferAccessTest, RawStorageAccessFailsShaderCompilation) {
+  auto bootstrap = DefaultWebGpuExecutionProvider();
+  ASSERT_NE(bootstrap, nullptr);
+  wgpu::Device validation_device = CreateValidationDevice(WebGpuContextFactory::GetContext(0));
+  ASSERT_NE(validation_device, nullptr);
   for (const auto access : {StorageAccess::RawRead, StorageAccess::RawWrite, StorageAccess::RawPointer}) {
     SCOPED_TRACE(static_cast<int>(access));
     RunViews({2.f}, {2.f}, [=](webgpu::ComputeContext& context) {
       StorageAccessProgram program(access);
       program.SetWorkgroupSize(1).SetDispatchGroupSize(1);
-      return RunUnaryView(context, program, 0, 0, 1); }, GetParam(), access == StorageAccess::RawWrite ? "unresolved value 'output'" : "unresolved value 'input'");
+      return RunUnaryView(context, program, 0, 0, 1); }, GetParam(), access == StorageAccess::RawWrite ? "unresolved value 'output'" : "unresolved value 'input'", validation_device);
   }
 }
 
@@ -359,11 +383,16 @@ INSTANTIATE_TEST_SUITE_P(Storage, WebGpuBufferAccessTest, testing::Bool());
 
 TEST(WebGpuShaderVariableTest, AtomicWordOffsetsAndMatrixElementOffsetsUseBackingStorage) {
   ShaderVariableHelper packed("logical", "backing", ProgramVariableDataType::Float16x4,
-                              ShaderUsage::None, TensorShape{4}, 1, 6, false, false, 256);
+                              ShaderUsage::None, TensorShape{4}, 1, 6, false, false, 256, /*is_atomic=*/true);
   EXPECT_EQ(packed.AtomicPointer("i"), "&backing[(i) + 12u]");
+  EXPECT_EQ(packed.RequiredViewOffsetAlignment(), 1u);
   ShaderVariableHelper uniform_packed("logical", "backing", ProgramVariableDataType::Float16x4,
-                                      ShaderUsage::None, TensorShape{4}, 1, 6, true, false, 256);
+                                      ShaderUsage::None, TensorShape{4}, 1, 6, true, false, 256, /*is_atomic=*/true);
   EXPECT_EQ(uniform_packed.AtomicPointer("i"), "&backing[(i) + uniforms.logical_offset * 2u]");
+  ShaderVariableHelper atomic_f16("logical", "backing", ProgramVariableDataType::Float16,
+                                  ShaderUsage::None, TensorShape{8}, 1, 4, true, false, 256, /*is_atomic=*/true);
+  EXPECT_EQ(atomic_f16.AtomicPointer("i"), "&backing[(i) + uniforms.logical_offset / 2u]");
+  EXPECT_EQ(atomic_f16.RequiredViewOffsetAlignment(), 2u);
   ShaderVariableHelper matrix("logical", "backing", ProgramVariableDataType::Float16,
                               ShaderUsage::None, TensorShape{256}, 1, 8, false, false, 4096);
   EXPECT_EQ(matrix.SubgroupMatrixLoad("subgroup_matrix_left", "f16", "16", "8", "row_major", "base", "stride"),
@@ -372,22 +401,82 @@ TEST(WebGpuShaderVariableTest, AtomicWordOffsetsAndMatrixElementOffsetsUseBackin
             "subgroupMatrixLoad<SgMatLeft, row_major>(&backing, (base) + 8u, stride)");
   EXPECT_EQ(matrix.SubgroupMatrixStore("row_major", "base", "tile", "stride"),
             "subgroupMatrixStore<row_major>(&backing, (base) + 8u, tile, stride);");
+  EXPECT_EQ(matrix.RequiredViewOffsetAlignment(), 2u);
   ShaderVariableHelper int8_matrix("logical", "backing", ProgramVariableDataType::Uint32,
                                    ShaderUsage::None, TensorShape{256}, 1, 4, true, false, 4096);
   EXPECT_EQ(int8_matrix.SubgroupMatrixLoad("SgMatLeft", "row_major", "base", "stride"),
             "subgroupMatrixLoad<SgMatLeft, row_major>(&backing, (base) + uniforms.logical_offset, stride)");
+  EXPECT_EQ(int8_matrix.RequiredViewOffsetAlignment(), 1u);
 }
 
 TEST(WebGpuShaderVariableTest, PointerOperationsRejectUnsupportedViews) {
+  ShaderVariableHelper non_atomic("logical", "backing", ProgramVariableDataType::Uint32,
+                                  ShaderUsage::None, TensorShape{256}, 1, 0, false, false, 4096, /*is_atomic=*/false);
+  EXPECT_THROW(non_atomic.AtomicPointer("i"), OnnxRuntimeException);
+  ShaderVariableHelper unsupported_atomic_type("logical", "backing", ProgramVariableDataType::Int64,
+                                               ShaderUsage::None, TensorShape{256}, 1, 0, false, false, 4096,
+                                               /*is_atomic=*/true);
+  EXPECT_THROW(unsupported_atomic_type.AtomicPointer("i"), OnnxRuntimeException);
   ShaderVariableHelper segmented("logical", "backing", ProgramVariableDataType::Float16,
-                                 ShaderUsage::None, TensorShape{256}, 2, 8, false, false, 256);
+                                 ShaderUsage::None, TensorShape{256}, 2, 8, false, false, 256, /*is_atomic=*/true);
   EXPECT_THROW(segmented.AtomicPointer("i"), OnnxRuntimeException);
   EXPECT_THROW(segmented.SubgroupMatrixLoad("subgroup_matrix_left", "f16", "16", "8", "row_major", "base", "stride"),
                OnnxRuntimeException);
   ShaderVariableHelper unaligned("logical", "backing", ProgramVariableDataType::Float16,
-                                 ShaderUsage::None, TensorShape{256}, 1, 1, false, false, 4096);
+                                 ShaderUsage::None, TensorShape{256}, 1, 1, false, false, 4096, /*is_atomic=*/true);
   EXPECT_THROW(unaligned.AtomicPointer("i"), OnnxRuntimeException);
   EXPECT_THROW(unaligned.SubgroupMatrixStore("row_major", "base", "tile", "stride"), OnnxRuntimeException);
+}
+
+TEST(WebGpuShaderVariableTest, SegmentedAccessorsRouteBothReadsAndWritesSymmetrically) {
+  ShaderVariableHelper segmented("x", "storage_x", ProgramVariableDataType::Float32,
+                                 ShaderUsage::None, TensorShape{128}, 2, 0, false, true, 256);
+  EXPECT_EQ(segmented.GetByOffset("i"), "get_x_by_offset(i)");
+  EXPECT_EQ(segmented.GetByOffset("i", true), "get_x_by_offset_storage(i)");
+  EXPECT_EQ(segmented.SetByOffset("i", "v"), "set_x_by_offset(i,v);");
+  EXPECT_EQ(segmented.SetByOffset("i", "v", true), "set_x_by_offset_storage(i,v);");
+}
+
+class AtomicF16ViewProgram final : public Program<AtomicF16ViewProgram> {
+ public:
+  AtomicF16ViewProgram() : Program{"AtomicF16View"} {}
+
+  Status GenerateShaderCode(ShaderHelper& shader) const override {
+    const auto& output = shader.AddOutput("output", ShaderUsage::None);
+    shader.MainFunctionBody() << "let _prev = atomicAdd(" << output.AtomicPointer("0u") << ", 0u);\n";
+    return Status::OK();
+  }
+};
+
+TEST(WebGpuBufferAccessTest, AtomicF16CacheHitRejectsOddBufferViewOffset) {
+  RunViews({1.f}, {1.f}, [](webgpu::ComputeContext& context) {
+    auto* output = context.Output(0, context.Input(0)->Shape());
+    ORT_RETURN_IF_ERROR(context.CopyTensor(*context.Input(0), *output));
+    auto f16_buf = context.CreateGPUTensor(DataTypeImpl::GetType<MLFloat16>(), TensorShape{8});
+    context.FillZero(f16_buf);
+    // First dispatch populates the compiled pipeline cache with an even f16 view offset.
+    auto make_atomic_f16_view = [&](uint32_t offset) {
+      auto view = ProgramOutput::BufferView(&f16_buf, ProgramTensorMetadataDependency::TypeAndRank,
+                                            TensorShape{4}, offset, /*component=*/1);
+      view.is_atomic = true;
+      return view;
+    };
+    AtomicF16ViewProgram aligned_program;
+    aligned_program.AddOutput(make_atomic_f16_view(/*offset=*/2))
+        .SetWorkgroupSize(1)
+        .SetDispatchGroupSize(1);
+    ORT_RETURN_IF_ERROR(context.RunProgram(aligned_program));
+    // Second dispatch hits the same pipeline cache key with an odd f16 view offset and must be rejected.
+    AtomicF16ViewProgram misaligned_program;
+    misaligned_program.AddOutput(make_atomic_f16_view(/*offset=*/3))
+        .SetWorkgroupSize(1)
+        .SetDispatchGroupSize(1);
+    const Status misaligned_status = context.RunProgram(misaligned_program);
+    EXPECT_FALSE(misaligned_status.IsOK());
+    EXPECT_NE(misaligned_status.ErrorMessage().find("multiple of 2"), std::string::npos)
+        << misaligned_status.ErrorMessage();
+    return Status::OK();
+  });
 }
 
 #ifndef DISABLE_CONTRIB_OPS
@@ -427,8 +516,27 @@ TEST(WebGpuBufferBindingTest, MatrixVariantsReceiveSharedZeroPointHelper) {
     ShaderHelper shader(program, program.Metadata(), context, input_segments, output_segments, 1, 1, 1);
     ASSERT_STATUS_OK(shader.Init());
     ASSERT_STATUS_OK(program.GenerateShaderCode(shader));
-    const auto source = std::move(shader.AdditionalImplementation()).str() + std::move(shader.MainFunctionBody()).str();
-    EXPECT_NE(source.find("storage_zero_points["), std::string::npos);
+    std::string source;
+    std::vector<int> ranks;
+    ASSERT_STATUS_OK(shader.GenerateSourceCode(source, ranks));
+    // Extract the declared physical binding name for zero_points and verify mm_read_zero indexes it.
+    constexpr std::string_view kDeclPrefix = "var<storage, read> ";
+    size_t pos = 0;
+    std::string zero_points_binding;
+    while ((pos = source.find(kDeclPrefix, pos)) != std::string::npos) {
+      pos += kDeclPrefix.size();
+      const size_t colon = source.find(':', pos);
+      ASSERT_NE(colon, std::string::npos);
+      const std::string_view name = std::string_view(source).substr(pos, colon - pos);
+      if (name.ends_with("zero_points")) {
+        zero_points_binding = std::string(name);
+        break;
+      }
+      pos = colon;
+    }
+    ASSERT_FALSE(zero_points_binding.empty());
+    EXPECT_NE(source.find(zero_points_binding + "[array_index]"), std::string::npos);
+    EXPECT_EQ(source.find("= zero_points["), std::string::npos);
   }
 }
 #endif

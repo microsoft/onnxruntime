@@ -156,12 +156,19 @@ class ShaderHelper final {
   // - performs validation if necessary,
   // - appends the ranks for variables to the shape_uniform_ranks.
   //   (The rank value is zero if no uniform is needed for the variable.)
+  // - optionally appends per-binding view-offset alignment requirements (in elements)
+  //   for inputs followed by outputs to view_offset_alignments.
   // - generates the final source code.
   //
   // \param code The generated full WGSL source code.
   // \param shape_uniform_ranks The ranks for variables that need a uniform for the shape.
+  // \param view_offset_alignments Optional per-input/output view-offset alignment requirements.
   //
-  Status GenerateSourceCode(std::string& code, std::vector<int>& shape_uniform_ranks);
+ public:
+  Status GenerateSourceCode(std::string& code, std::vector<int>& shape_uniform_ranks,
+                            std::vector<uint32_t>* view_offset_alignments = nullptr);
+
+ private:
   friend class ProgramManager;
 
   const WebGpuContext& webgpu_context_;

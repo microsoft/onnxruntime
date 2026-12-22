@@ -360,20 +360,16 @@ ShaderVariableHelper& ShaderHelper::AddVariableImpl(bool is_input,
               ", Max is ", limits_.maxStorageBuffersPerShaderStage);
 
   ProgramVariableDataType type = ProgramVariableDataType::InvalidType;
+  bool is_atomic = false;
   auto& vars = is_input ? input_vars_ : output_vars_;
 
   if (is_input) {
     const auto& input = program_.Inputs()[vars.size()];
     type = input.var_type;
-    if (segments > 1) {
-      usage |= ShaderUsage::UseGetByOffsetSegments;
-    }
   } else {
     const auto& output = program_.Outputs()[vars.size()];
     type = output.var_type;
-    if (segments > 1) {
-      usage |= ShaderUsage::UseGetByOffsetSegments | ShaderUsage::UseSetByOffsetSegments;
-    }
+    is_atomic = output.is_atomic;
   }
 
   const auto& var = vars.emplace_back(std::make_unique<ShaderVariableHelper>(name,
@@ -385,7 +381,8 @@ ShaderVariableHelper& ShaderHelper::AddVariableImpl(bool is_input,
                                                                              storage_offset_in_elements,
                                                                              use_uniform_storage_offset,
                                                                              owns_storage_binding,
-                                                                             limits_.maxStorageBufferBindingSize));
+                                                                             limits_.maxStorageBufferBindingSize,
+                                                                             is_atomic));
   return *var;
 }
 
@@ -458,7 +455,8 @@ Status ShaderHelper::ValidateIndices() const {
   return Status::OK();
 }
 
-Status ShaderHelper::GenerateSourceCode(std::string& code, std::vector<int>& shape_uniform_ranks) {
+Status ShaderHelper::GenerateSourceCode(std::string& code, std::vector<int>& shape_uniform_ranks,
+                                        std::vector<uint32_t>* view_offset_alignments) {
   SS(ss, kStringInitialSizeShaderSourceCode);
 
   //
@@ -721,13 +719,26 @@ Status ShaderHelper::GenerateSourceCode(std::string& code, std::vector<int>& sha
 
   std::string indirect_dispatch_prologue;
   if (program_.IndirectDispatchTensor() != nullptr) {
-    ORT_RETURN_IF(input_vars_.empty(), "Indirect dispatch requires the indirect_buffer input to be registered.");
+    ORT_RETURN_IF(input_vars_.empty() || input_vars_.back()->name_ != "indirect_buffer" ||
+                      input_vars_.size() != program_.Inputs().size(),
+                  "Indirect dispatch requires the trailing indirect_buffer input to be registered.");
     const auto& indirect = *input_vars_.back();
     indirect_dispatch_prologue = MakeStringWithClassicLocale(
         "  let num_workgroups_x = ", indirect.GetByOffset("0u"), ";\n",
         "  let num_workgroups_y = ", indirect.GetByOffset("1u"), ";\n",
         "  let workgroup_idx = workgroup_id.z * num_workgroups_x * num_workgroups_y + workgroup_id.y * num_workgroups_x + workgroup_id.x;\n",
         "  let global_idx = workgroup_idx * (workgroup_size_x * workgroup_size_y * workgroup_size_z) + local_idx;\n");
+  }
+
+  if (view_offset_alignments != nullptr) {
+    ORT_ENFORCE(view_offset_alignments->empty());
+    view_offset_alignments->reserve(input_vars_.size() + output_vars_.size());
+    for (const auto& var : input_vars_) {
+      view_offset_alignments->push_back(var->RequiredViewOffsetAlignment());
+    }
+    for (const auto& var : output_vars_) {
+      view_offset_alignments->push_back(var->RequiredViewOffsetAlignment());
+    }
   }
 
   //
