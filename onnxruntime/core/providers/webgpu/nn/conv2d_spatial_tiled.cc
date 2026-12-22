@@ -17,18 +17,13 @@ namespace {
 constexpr uint32_t kTileHeight = 8;
 constexpr uint32_t kKernel = 3;
 constexpr uint32_t kChunkVectorChannels = 4;
+constexpr uint32_t kPixelBlockWidth = 2;
 constexpr uint32_t kPixelBlockHeight = 2;
 
 // Wider 16x8 spatial tiles when the workgroup has at most 8 output vectors (<=256
 // threads): halving the tile count halves weight loads and barrier blocks.
 uint32_t TileWidthFor(uint32_t output_vectors_tile) {
   return output_vectors_tile <= 8 ? 16u : 8u;
-}
-
-// A 32-channel vec4 output tile uses a 4x2 pixel block per thread (8 accumulators,
-// 128-thread workgroups) for more ILP; other shapes keep the 2x2 block.
-uint32_t PixelBlockWidthFor(uint32_t output_components, uint32_t output_vectors_tile) {
-  return (output_components == 4 && output_vectors_tile == 8) ? 4u : 2u;
 }
 
 uint32_t OutputComponentsFor(uint32_t output_channels) {
@@ -64,8 +59,7 @@ bool GetConv2dSpatialTiledConfig(uint32_t output_channels,
   const uint32_t output_channels_tile = OutputChannelsTileFor(output_channels);
   const uint32_t output_vectors_tile = output_components == 4 ? output_channels_tile / 4 : output_channels_tile;
   const uint32_t tile_width = TileWidthFor(output_vectors_tile);
-  const uint32_t pixel_block_width = PixelBlockWidthFor(output_components, output_vectors_tile);
-  const uint32_t accumulators_per_thread = pixel_block_width * kPixelBlockHeight;
+  const uint32_t accumulators_per_thread = kPixelBlockWidth * kPixelBlockHeight;
   const uint32_t patch_width = (tile_width - 1) + kKernel;
   const uint32_t patch_height = (kTileHeight - 1) + kKernel;
 
@@ -74,8 +68,6 @@ bool GetConv2dSpatialTiledConfig(uint32_t output_channels,
   config.output_components = output_components;
   config.tile_width = tile_width;
   config.tile_height = kTileHeight;
-  config.pixel_block_width = pixel_block_width;
-  config.pixel_block_height = kPixelBlockHeight;
   config.patch_width = patch_width;
   config.patch_height = patch_height;
   config.pixel_threads = (tile_width * kTileHeight) / accumulators_per_thread;
@@ -174,8 +166,8 @@ Status Conv2dSpatialTiledProgram::GenerateShaderCode(ShaderHelper& shader) const
   const uint32_t tile_width = TileWidthFor(output_vectors_tile);
   const uint32_t tile_height = kTileHeight;
   const bool vector_output = output_components_ == 4;
-  const uint32_t pixel_block_width = PixelBlockWidthFor(output_components_, output_vectors_tile);
-  const uint32_t accumulators_per_thread = pixel_block_width * kPixelBlockHeight;
+  const uint32_t pixel_block_width = kPixelBlockWidth;
+  const uint32_t accumulators_per_thread = kPixelBlockWidth * kPixelBlockHeight;
   const bool valid_components =
       (vector_output && (output_vectors_tile == 8 || output_vectors_tile == 16)) ||
       (output_components_ == 1 && output_vectors_tile >= 1 && output_vectors_tile <= 16);

@@ -129,18 +129,15 @@ TEST(WebGpuDispatchNormalizationTest, Conv2dSpatialTiledConfigAndDeviceLimits) {
   EXPECT_EQ(config.output_vectors_tile, 8u);
   EXPECT_EQ(config.tile_width, 16u);
   EXPECT_EQ(config.tile_height, 8u);
-  EXPECT_EQ(config.pixel_block_width, 4u);
-  EXPECT_EQ(config.pixel_block_height, 2u);
   EXPECT_EQ(config.patch_width, 18u);
   EXPECT_EQ(config.patch_height, 10u);
-  EXPECT_EQ(config.pixel_threads, 16u);
-  EXPECT_EQ(config.thread_count, 128u);
+  EXPECT_EQ(config.pixel_threads, 32u);
+  EXPECT_EQ(config.thread_count, 256u);
   ASSERT_TRUE(GetConv2dSpatialTiledConfig(256, config));
   EXPECT_EQ(config.output_channels_tile, 64u);
   EXPECT_EQ(config.output_vectors_tile, 16u);
   EXPECT_EQ(config.tile_width, 8u);
   EXPECT_EQ(config.tile_height, 8u);
-  EXPECT_EQ(config.pixel_block_width, 2u);
   EXPECT_EQ(config.thread_count, 256u);
   ASSERT_TRUE(GetConv2dSpatialTiledConfig(96, config));
   EXPECT_EQ(config.output_channels_tile, 32u);
@@ -167,11 +164,11 @@ TEST(WebGpuDispatchNormalizationTest, Conv2dSpatialTiledConfigAndDeviceLimits) {
     EXPECT_TRUE(GetConv2dSpatialTiledConfig(32, value));
     return value;
   }();
-  EXPECT_TRUE(Conv2dSpatialTiledFitsDeviceLimits(config32, 16, 8, 128, config32.workgroup_storage_bytes));
-  EXPECT_FALSE(Conv2dSpatialTiledFitsDeviceLimits(config32, 15, 8, 128, config32.workgroup_storage_bytes));
-  EXPECT_FALSE(Conv2dSpatialTiledFitsDeviceLimits(config32, 16, 7, 128, config32.workgroup_storage_bytes));
-  EXPECT_FALSE(Conv2dSpatialTiledFitsDeviceLimits(config32, 16, 8, 127, config32.workgroup_storage_bytes));
-  EXPECT_FALSE(Conv2dSpatialTiledFitsDeviceLimits(config32, 16, 8, 128, config32.workgroup_storage_bytes - 1));
+  EXPECT_TRUE(Conv2dSpatialTiledFitsDeviceLimits(config32, 32, 8, 256, config32.workgroup_storage_bytes));
+  EXPECT_FALSE(Conv2dSpatialTiledFitsDeviceLimits(config32, 31, 8, 256, config32.workgroup_storage_bytes));
+  EXPECT_FALSE(Conv2dSpatialTiledFitsDeviceLimits(config32, 32, 7, 256, config32.workgroup_storage_bytes));
+  EXPECT_FALSE(Conv2dSpatialTiledFitsDeviceLimits(config32, 32, 8, 255, config32.workgroup_storage_bytes));
+  EXPECT_FALSE(Conv2dSpatialTiledFitsDeviceLimits(config32, 32, 8, 256, config32.workgroup_storage_bytes - 1));
 }
 
 TEST(WebGpuDispatchNormalizationTest, Conv2dSpatialTiledEligibilityCoversFallbacks) {
