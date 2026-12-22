@@ -1051,10 +1051,6 @@ TEST_F(WebGpuDispatchExecutionTest, Conv2dMMPreservesPaddingInBothLayouts) {
 }
 
 TEST_F(WebGpuDispatchExecutionTest, MatMulGemvPreservesPaddingAfterNormalization) {
-  auto& context = WebGpuContextFactory::GetContext(Ep().GetDeviceId());
-  if (!context.DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
-    GTEST_SKIP() << "FP16 is not supported by the WebGPU adapter.";
-  }
   constexpr uint32_t N = 28;
   constexpr uint32_t K = 2048;
   const MLFloat16 canary{-42.0f};
@@ -1087,6 +1083,9 @@ TEST_F(WebGpuDispatchExecutionTest, MatMulGemvPreservesPaddingAfterNormalization
         .SetWorkgroupSize(MatMulGemvProgram::kWorkgroupSizeX, MatMulGemvProgram::kWorkgroupSizeY)
         .SetDispatchGroupSize(physical[0], physical[1], physical[2]);
     ASSERT_NO_FATAL_FAILURE(RunAndReadProgram(Ep(), program, output_buffer.Get(), output_data));
+    if (testing::Test::IsSkipped()) {
+      return;
+    }
     for (uint32_t m = 0; m < M; ++m) {
       for (uint32_t n = 0; n < N; ++n) {
         EXPECT_EQ(output_data[m * N + n].ToFloat(), 32.0f * static_cast<float>(m + 1));

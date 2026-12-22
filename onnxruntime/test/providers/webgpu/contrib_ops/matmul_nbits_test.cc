@@ -49,9 +49,6 @@ void RunFloat16DP4ATest(int64_t bits, int64_t K, const InlinedVector<MLFloat16>&
     GTEST_SKIP() << "WebGPU execution provider is unavailable.";
   }
   const auto& context = webgpu::WebGpuContextFactory::GetContext(provider->GetDeviceId());
-  if (!context.DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
-    GTEST_SKIP() << "WebGPU adapter does not support shader-f16.";
-  }
   // Match DP4A dispatch: Apple adapters deliberately use other MatMulNBits paths.
   if (!context.DeviceHasFeature(wgpu::FeatureName::Subgroups) ||
       context.AdapterInfo().vendor == std::string_view{"apple"}) {
@@ -81,6 +78,9 @@ void RunFloat16DP4ATest(int64_t bits, int64_t K, const InlinedVector<MLFloat16>&
   ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
   FlashAttentionProgramTrace trace{*provider};
   test.Config(options).Config(trace.Options()).ConfigEp(std::move(provider)).RunWithConfig();
+  if (testing::Test::IsSkipped()) {
+    return;
+  }
   if (K >= 2048) {
     trace.Check({"DP4AMatMulNBitsKParallel"});
   } else {
@@ -206,9 +206,6 @@ void RunPerChannelSubgroupMatrixInt8Test(const PerChannelInt8TestCase& test_case
     GTEST_SKIP() << "WebGPU execution provider is unavailable.";
   }
   const auto& context = webgpu::WebGpuContextFactory::GetContext(provider->GetDeviceId());
-  if (std::is_same_v<T, MLFloat16> && !context.DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
-    GTEST_SKIP() << "WebGPU adapter does not support shader-f16.";
-  }
   constexpr auto kI8 = wgpu::SubgroupMatrixComponentType::I8;
   constexpr auto kI32 = wgpu::SubgroupMatrixComponentType::I32;
   const auto& adapter = context.AdapterInfo();
@@ -342,6 +339,9 @@ void RunPerChannelSubgroupMatrixInt8Test(const PerChannelInt8TestCase& test_case
   ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
   // The dispatch assertion prevents a fallback kernel from hiding failures in the int8 kernel.
   test.Config(options).ConfigEp(std::move(provider)).RunWithConfig();
+  if (testing::Test::IsSkipped()) {
+    return;
+  }
   ASSERT_FALSE(dispatch_log.all_programs.empty()) << "No WebGPU dispatch was logged.";
   EXPECT_EQ(dispatch_log.int8_dispatches.empty(), !test_case.expect_int8_kernel) << dispatch_log.all_programs;
   if (!test_case.expected_dispatches.empty()) {

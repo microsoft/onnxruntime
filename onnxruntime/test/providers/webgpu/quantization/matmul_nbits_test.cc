@@ -44,12 +44,6 @@ void RunMatMulNBitsTileTest(int64_t bits, int64_t M, int64_t N, int64_t K,
 
   auto provider = DefaultWebGpuExecutionProvider();
   ASSERT_NE(provider, nullptr);
-  const auto& context = webgpu::WebGpuContextFactory::GetContext(provider->GetDeviceId());
-  if constexpr (std::is_same_v<T, MLFloat16>) {
-    if (!context.DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
-      GTEST_SKIP() << "WebGPU adapter does not support shader-f16";
-    }
-  }
 
   const int64_t blocks = (K + block_size - 1) / block_size;
   const int64_t values_per_byte = 8 / bits;
@@ -187,6 +181,9 @@ void RunMatMulNBitsTileTest(int64_t bits, int64_t M, int64_t N, int64_t K,
     trace.emplace(*provider);
   }
   test.Config(options).Config(trace ? trace->Options() : nullptr).ConfigEp(std::move(provider)).RunWithConfig();
+  if (testing::Test::IsSkipped()) {
+    return;
+  }
   if (trace) {
     if (*expect_small_m) {
       trace->Check({"MatMulNBitsSmallM"});
@@ -455,9 +452,8 @@ TEST(WebGpuMatMulNBitsTest, Float16_SmallMExactWhereReplacing) {
   auto provider = DefaultWebGpuExecutionProvider();
   ASSERT_NE(provider, nullptr);
   const auto& context = webgpu::WebGpuContextFactory::GetContext(provider->GetDeviceId());
-  if (!context.DeviceHasFeature(wgpu::FeatureName::ShaderF16) ||
-      !context.DeviceHasFeature(wgpu::FeatureName::Subgroups)) {
-    GTEST_SKIP() << "WebGPU adapter does not support shader-f16 and subgroups";
+  if (!context.DeviceHasFeature(wgpu::FeatureName::Subgroups)) {
+    GTEST_SKIP() << "WebGPU adapter does not support subgroups";
   }
   // Apple adapters never take DP4A so they need an f32 subgroup matrix program for the small M program to sum in f32.
   // Other adapters use an N that no subgroup matrix program takes so that DP4A would run.
@@ -512,6 +508,9 @@ TEST(WebGpuMatMulNBitsTest, Float16_SmallMExactWhereReplacing) {
   ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
   FlashAttentionProgramTrace trace{*provider};
   test.Config(options).Config(trace.Options()).ConfigEp(std::move(provider)).RunWithConfig();
+  if (testing::Test::IsSkipped()) {
+    return;
+  }
   trace.Check({"MatMulNBitsSmallM"});
 #endif
 }
@@ -598,8 +597,7 @@ TEST(WebGpuMatMulNBitsTest, DP4AQuantizationLargeSubgroups) {
   auto provider = DefaultWebGpuExecutionProvider();
   ASSERT_NE(provider, nullptr);
   const auto& context = webgpu::WebGpuContextFactory::GetContext(provider->GetDeviceId());
-  if (!context.DeviceHasFeature(wgpu::FeatureName::ShaderF16) ||
-      !context.DeviceHasFeature(wgpu::FeatureName::Subgroups) ||
+  if (!context.DeviceHasFeature(wgpu::FeatureName::Subgroups) ||
       context.AdapterInfo().subgroupMinSize <= 32) {
     GTEST_SKIP() << "Requires subgroups wider than a 128-value quantization block";
   }

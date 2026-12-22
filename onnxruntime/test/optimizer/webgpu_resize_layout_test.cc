@@ -16,10 +16,6 @@
 #include "test/util/include/compare_ortvalue.h"
 #include "test/util/include/default_providers.h"
 
-#if defined(USE_WEBGPU) && !defined(__wasm__) && !defined(ORT_USE_EP_API_ADAPTERS) && !defined(USE_EXTERNAL_DAWN)
-#include "core/providers/webgpu/webgpu_context.h"
-#endif
-
 namespace onnxruntime::test {
 namespace {
 
@@ -165,14 +161,6 @@ TYPED_TEST(WebGpuResizeLayoutExecutionTest, RewrittenResizeMatchesNchw) {
   if (!nhwc_ep) {
     GTEST_SKIP() << "WebGPU execution provider is not available.";
   }
-#if defined(USE_WEBGPU) && !defined(__wasm__) && !defined(ORT_USE_EP_API_ADAPTERS) && !defined(USE_EXTERNAL_DAWN)
-  if constexpr (std::is_same_v<TypeParam, MLFloat16>) {
-    const auto& context = webgpu::WebGpuContextFactory::GetContext(nhwc_ep->GetDeviceId());
-    if (!context.DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
-      GTEST_SKIP() << "WebGPU adapter does not support shader-f16.";
-    }
-  }
-#endif
 
   for (const std::string mode : {"linear", "nearest"}) {
     SCOPED_TRACE(mode);
@@ -221,8 +209,14 @@ TYPED_TEST(WebGpuResizeLayoutExecutionTest, RewrittenResizeMatchesNchw) {
 
     std::vector<OrtValue> nchw_outputs;
     ASSERT_NO_FATAL_FAILURE(run(DefaultWebGpuExecutionProvider(/*is_nhwc*/ false), 2, {1.f, 1.f, 2.f, 3.f}, nchw_outputs));
+    if (testing::Test::IsSkipped()) {
+      return;
+    }
     std::vector<OrtValue> nhwc_outputs;
     ASSERT_NO_FATAL_FAILURE(run(std::move(nhwc_ep), 0, {1.f, 2.f, 3.f, 1.f}, nhwc_outputs));
+    if (testing::Test::IsSkipped()) {
+      return;
+    }
     constexpr double tolerance = std::is_same_v<TypeParam, MLFloat16> ? 1e-3 : 1e-5;
     const auto [result, message] = CompareOrtValue(nhwc_outputs[0], nchw_outputs[0], tolerance, 0.0, false);
     EXPECT_EQ(result, COMPARE_RESULT::SUCCESS) << message;

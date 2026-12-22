@@ -11,9 +11,6 @@
 #include <vector>
 
 #include "gtest/gtest.h"
-#if defined(USE_WEBGPU) && !defined(ORT_USE_EP_API_ADAPTERS)
-#include "core/providers/webgpu/webgpu_context.h"
-#endif
 #include "core/session/onnxruntime_session_options_config_keys.h"
 #include "test/providers/provider_test_utils.h"
 #include "test/util/include/default_providers.h"
@@ -189,9 +186,12 @@ static void CheckWebGpuTopKNaN() {
   std::iota(input.begin(), input.end(), 0.0f);
   input[1] = nan;
   RunWebGpuTopKCase<T>({1, 2049}, -1, 2, 1, input);
+  if (testing::Test::IsSkipped()) return;
   input[2048] = -nan;
   RunWebGpuTopKCase<T>({1, 2049}, -1, 2, 1, input);
+  if (testing::Test::IsSkipped()) return;
   RunWebGpuTopKCase<T>({1, 2049}, -1, 2, 0, input);
+  if (testing::Test::IsSkipped()) return;
   // For smallest-K, real NaNs must beat padding even when their sort keys are identical.
   std::fill(input.begin(), input.end(), nan);
   input.back() = 1.0f;
@@ -220,6 +220,7 @@ static void CheckWebGpuTopKNaNThreeLevels() {
   std::vector<float> input = WebGpuTopKData(2 * 16385, 21, 40);
   for (size_t i = 5; i < input.size(); i += 997) input[i] = (i / 997) % 2 == 0 ? nan : -nan;
   RunWebGpuTopKCase<T>({2, 16385}, -1, 256, 1, input);
+  if (testing::Test::IsSkipped()) return;
   RunWebGpuTopKCase<T>({2, 16385}, -1, 256, 0, input);
 }
 
@@ -229,24 +230,21 @@ TEST(TopKOperator, WebGpuChunkedNaNThreeLevels) {
 }
 
 TEST(TopKOperator, WebGpuChunkedHalf) {
-#if defined(ORT_USE_EP_API_ADAPTERS)
-  GTEST_SKIP() << "This test cannot query shader-f16 through the plugin provider.";
-#else
-  auto provider = DefaultWebGpuExecutionProvider();
-  if (!provider) GTEST_SKIP() << "WebGPU unavailable.";
-  const auto& context = webgpu::WebGpuContextFactory::GetContext(provider->GetDeviceId());
-  if (!context.DeviceHasFeature(wgpu::FeatureName::ShaderF16)) GTEST_SKIP() << "WebGPU shader-f16 unavailable.";
-  provider.reset();
+  if (!DefaultWebGpuExecutionProvider()) GTEST_SKIP() << "WebGPU unavailable.";
   CheckWebGpuTopKNaN<MLFloat16>();
+  if (testing::Test::IsSkipped()) return;
   RunWebGpuTopKCase<MLFloat16>({2, 248320}, -1, 16, 1, WebGpuTopKData(2 * 248320, 11, 0));
+  if (testing::Test::IsSkipped()) return;
   RunWebGpuTopKCase<MLFloat16>({2, 30000}, -1, 64, 0, WebGpuTopKData(2 * 30000, 12, 20));
+  if (testing::Test::IsSkipped()) return;
   CheckWebGpuTopKNaNThreeLevels<MLFloat16>();
+  if (testing::Test::IsSkipped()) return;
   for (int64_t largest = 0; largest <= 1; ++largest) {
     std::vector<float> z(8192, largest ? -1.0f : 1.0f);
     for (int i = 0; i < 40; ++i) z[i * 101] = i % 2 == 0 ? -0.0f : 0.0f;
     RunWebGpuTopKCase<MLFloat16>({1, 8192}, -1, 16, largest, z);
+    if (testing::Test::IsSkipped()) return;
   }
-#endif
 }
 
 TEST(TopKOperator, WebGpuChunkedAxisAndFallback) {
