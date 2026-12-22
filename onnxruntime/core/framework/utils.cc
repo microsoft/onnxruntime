@@ -905,11 +905,13 @@ ExecuteGraphImpl(const SessionState& session_state,
 #endif
 
     if (device_copy_checks.output_copy_needed == DeviceCopyCheck::Copy) {
-      ORT_RETURN_IF_ERROR(CopyOutputsAcrossDevices(session_state, *p_fetches, fetches, fetch_copy_info,
 #ifdef ORT_ENABLE_STREAM
-                                                   parent_stream,
-#endif
+      ORT_RETURN_IF_ERROR(CopyOutputsAcrossDevices(session_state, *p_fetches, fetches, fetch_copy_info, parent_stream,
                                                    fetches_streams));
+#else
+      ORT_RETURN_IF_ERROR(CopyOutputsAcrossDevices(session_state, *p_fetches, fetches, fetch_copy_info,
+                                                   fetches_streams));
+#endif
     }
   }
   return Status::OK();
