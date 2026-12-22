@@ -140,6 +140,34 @@ template <>
 Status ApplyTemplate<"nn/im2col_matmul.wgsl.template">(ShaderHelper& shader_helper, TemplateParameter<"nn/im2col_matmul.wgsl.template">::type params);
 
 //
+// Template: nn/layer_norm.wgsl.template
+//
+
+template <>
+struct TemplateParameter<"nn/layer_norm.wgsl.template"> {
+  using type = struct {
+    int param_components;
+    int param_fp32_normalization;
+    int param_has_bias;
+    int param_has_inv_std_dev_output;
+    int param_has_mean_output;
+    int param_norm_in_f32;
+    int param_simplified;
+    int param_split_norm_dim;
+    int param_threads_per_row;
+    const ShaderVariableHelper* var_bias;
+    const ShaderVariableHelper* var_inv_std_dev_output;
+    const ShaderVariableHelper* var_mean_output;
+    const ShaderVariableHelper* var_scale;
+    const ShaderVariableHelper* var_x;
+    const ShaderVariableHelper* var_y;
+  };
+};
+
+template <>
+Status ApplyTemplate<"nn/layer_norm.wgsl.template">(ShaderHelper& shader_helper, TemplateParameter<"nn/layer_norm.wgsl.template">::type params);
+
+//
 // Template: nn/subgroup_matrix_conv_8x16x16.wgsl.template
 //
 

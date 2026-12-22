@@ -488,6 +488,13 @@ static const char* const kOrtSessionOptionsCudaFpAIntBGemm = "ep.cuda.fpa_intb_g
 /// Capacity-aware partitioning uses this same resolved value to estimate profiler scratch.
 static const char* const kOrtSessionOptionsCudaFpAIntBProfileM = "ep.cuda.fpa_intb_profile_m";
 
+/// Positive M: when a runtime M rounds up to an unprofiled bucket above every profiled bucket, reuse the
+/// tactic of the largest profiled bucket that is >= this value instead of profiling the new bucket lazily
+/// on the inference path. Avoids a multi-second first-prefill stall when the prefill chunk exceeds the
+/// initial profile range. "0" or unset (default) keeps lazy profiling.
+/// Overrides the process-wide ORT_FPA_INTB_LARGE_M_REUSE_MIN_M environment variable.
+static const char* const kOrtSessionOptionsCudaFpAIntBLargeMReuseMinM = "ep.cuda.fpa_intb_large_m_reuse_min_m";
+
 /// Opt-in: lets the CUDA MatMulNBits tactic profiler also try a paired-K GEMV kernel (fp16 activations,
 /// 4-bit block_size-32 weights without zero points or bias, SM80-interleaved layout) for M = 5..8. The
 /// profiler keeps it only for shapes where it is faster than the default GEMV and the CUTLASS kernels.

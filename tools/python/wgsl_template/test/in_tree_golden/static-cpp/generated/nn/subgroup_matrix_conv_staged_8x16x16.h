@@ -142,15 +142,15 @@ ss << __str_235;
 }
 //  80 | // A gather: each thread owns one vec4 column of the slice and kAIters rows, kARowStep apart.
 //  81 | const kAVecPerRow: u32 = kTileK / 4u;
-ss << __str_602;
+ss << __str_737;
 //  82 | const kARowStep: u32 = kWorkgroupSize / kAVecPerRow;
-ss << __str_603;
+ss << __str_738;
 //  83 | const kAIters: u32 = (kTileM + kARowStep - 1u) / kARowStep;
-ss << __str_604;
+ss << __str_739;
 //  84 | // Input row of an output row past M: far enough out that no tap brings it in bounds.
 ss << __str_5;
 //  85 | const kRowOutOfRange: i32 = -0x40000000;
-ss << __str_605;
+ss << __str_740;
 //  86 |
 ss << __str_5;
 //  87 | // Holds the A and B slices during the K loop and the output tile after it.
@@ -167,26 +167,26 @@ ss << __str_5;
 //  93 |     let num_m_tile = (uniforms.M + kTileM - 1u) / kTileM;
 ss << __str_298;
 //  94 |     let tiles_per_batch = uniforms.num_n_tile * num_m_tile;
-ss << __str_518;
+ss << __str_653;
 //  95 |     let batch_id = workgroup_idx / tiles_per_batch;
-ss << __str_519;
+ss << __str_654;
 //  96 |     // Dispatch normalization can add extra workgroups past the last batch element;
 ss << __str_5;
 //  97 |     // drop them here (workgroup-uniform, so the barriers below stay uniform).
 //  98 |     if (batch_id >= uniforms.batch) {
-ss << __str_520;
+ss << __str_655;
 //  99 |         return;
-ss << __str_521;
+ss << __str_656;
 // 100 |     }
 ss << __str_20;
 // 101 |     let tile_idx = workgroup_idx % tiles_per_batch;     // tile index within this batch element
-ss << __str_522;
+ss << __str_657;
 // 102 |     let n_tile = tile_idx % uniforms.num_n_tile;        // which kTileN-wide column tile
-ss << __str_523;
+ss << __str_658;
 // 103 |     let n_tile_start = n_tile * kTileN;
 ss << __str_45;
 // 104 |     let m_tile = tile_idx / uniforms.num_n_tile;        // which kTileM-tall row tile
-ss << __str_524;
+ss << __str_659;
 // 105 |     // ---- Staged mode: see the header comment. ----
 ss << __str_5;
 // 106 |     let m_tile_start = m_tile * kTileM;
@@ -198,35 +198,35 @@ ss << __str_239;
 // 109 |     let n_base = (sg_index / kSgGridM) * kSgMatN * kSgMatCountN;  // first tile column of this subgroup's cell
 ss << __str_240;
 // 110 |     let cin_vec = uniforms.cin / 4u;
-ss << __str_606;
+ss << __str_741;
 // 111 |     let input_batch_base_vec = batch_id * uniforms.input_h * uniforms.input_w * cin_vec;
-ss << __str_607;
+ss << __str_742;
 // 112 |
 ss << __str_5;
 // 113 |     // Input coordinates of this thread's A rows at tap (0, 0), fixed for the whole
 // 114 |     // K loop; rows past M are pushed out of range so they gather zeros.
 // 115 |     let a_col = local_idx % kAVecPerRow;
-ss << __str_608;
+ss << __str_743;
 // 116 |     let a_row0 = local_idx / kAVecPerRow;
-ss << __str_609;
+ss << __str_744;
 // 117 |     var a_ih: array<i32, kAIters>;
-ss << __str_610;
+ss << __str_745;
 // 118 |     var a_iw: array<i32, kAIters>;
-ss << __str_611;
+ss << __str_746;
 // 119 |     for (var j: u32 = 0u; j < kAIters; j = j + 1u) {
-ss << __str_612;
+ss << __str_747;
 // 120 |         let m = m_tile_start + a_row0 + j * kARowStep;
-ss << __str_613;
+ss << __str_748;
 // 121 |         a_ih[j] = kRowOutOfRange;
-ss << __str_614;
+ss << __str_749;
 // 122 |         a_iw[j] = 0;
-ss << __str_615;
+ss << __str_750;
 // 123 |         if (m < uniforms.M) {
-ss << __str_616;
+ss << __str_751;
 // 124 |             a_ih[j] = i32((m / uniforms.output_w) * uniforms.strides.x) - i32(uniforms.pads.x);
-ss << __str_617;
+ss << __str_752;
 // 125 |             a_iw[j] = i32((m % uniforms.output_w) * uniforms.strides.y) - i32(uniforms.pads.y);
-ss << __str_618;
+ss << __str_753;
 // 126 |         }
 ss << __str_204;
 // 127 |     }
@@ -278,49 +278,49 @@ ss << __str_242;
 // 142 |         // A: this thread's vec4 column k lies within one (kh, kw) tap (cin % 4 == 0).
 ss << __str_5;
 // 143 |         let k = k0 + a_col * 4u;
-ss << __str_619;
+ss << __str_754;
 // 144 |         let tap = k / uniforms.cin;
-ss << __str_620;
+ss << __str_755;
 // 145 |         let cin_vec_off = (k % uniforms.cin) / 4u;
-ss << __str_621;
+ss << __str_756;
 // 146 |         let dh = i32((tap / uniforms.kernel_w) * uniforms.dilations.x);
-ss << __str_622;
+ss << __str_757;
 // 147 |         let dw = i32((tap % uniforms.kernel_w) * uniforms.dilations.y);
-ss << __str_623;
+ss << __str_758;
 // 148 |         let k_valid = k < uniforms.K;
-ss << __str_624;
+ss << __str_759;
 // 149 |         for (var j: u32 = 0u; j < kAIters; j = j + 1u) {
-ss << __str_625;
+ss << __str_760;
 // 150 |             let row = a_row0 + j * kARowStep;
-ss << __str_626;
+ss << __str_761;
 // 151 |             if (row < kTileM) {
-ss << __str_627;
+ss << __str_762;
 // 152 |                 let ih = a_ih[j] + dh;
-ss << __str_628;
+ss << __str_763;
 // 153 |                 let iw = a_iw[j] + dw;
-ss << __str_629;
+ss << __str_764;
 // 154 |                 var v = input_src_value_t();
-ss << __str_630;
+ss << __str_765;
 // 155 |                 if (k_valid && ih >= 0 && ih < i32(uniforms.input_h) && iw >= 0 && iw < i32(uniforms.input_w)) {
-ss << __str_631;
+ss << __str_766;
 // 156 |                     let input_vec_idx = input_batch_base_vec + (u32(ih) * uniforms.input_w + u32(iw)) * cin_vec + cin_vec_off;
-ss << __str_632;
+ss << __str_767;
 // 157 |                     v = input_src.getByOffset(input_vec_idx);
-ss << __str_633;
-ss << __var_input_src->GetByOffset(__str_501);
+ss << __str_768;
+ss << __var_input_src->GetByOffset(__str_636);
 ss << __str_29;
 // 158 |                 }
-ss << __str_634;
+ss << __str_769;
 // 159 |                 let s = row * kStrideA + a_col * 4u;
-ss << __str_635;
+ss << __str_770;
 // 160 |                 scratch[s] = v.x;
-ss << __str_636;
+ss << __str_771;
 // 161 |                 scratch[s + 1u] = v.y;
-ss << __str_637;
+ss << __str_772;
 // 162 |                 scratch[s + 2u] = v.z;
-ss << __str_638;
+ss << __str_773;
 // 163 |                 scratch[s + 3u] = v.w;
-ss << __str_639;
+ss << __str_774;
 // 164 |             }
 ss << __str_202;
 // 165 |         }
@@ -339,7 +339,7 @@ ss << __str_246;
 // 172 |             if (k0 + r < uniforms.K && n_tile_start + c < uniforms.N) {
 ss << __str_264;
 // 173 |                 v = input_b[((k0 + r) * uniforms.N_b + n_tile_start + c) / 4u];
-ss << __str_640;
+ss << __str_775;
 // 174 |             }
 ss << __str_202;
 // 175 |             let s = kElemsA + r * kStrideB + c;
@@ -368,7 +368,7 @@ ss << __str_246;
 // 187 |             if (n_tile_start + r < uniforms.N && k0 + c < uniforms.K) {
 ss << __str_259;
 // 188 |                 v = input_b[((n_tile_start + r) * uniforms.K + k0 + c) / 4u];
-ss << __str_641;
+ss << __str_776;
 // 189 |             }
 ss << __str_202;
 // 190 |             let s = kElemsA + r * kStrideB + c;
@@ -498,7 +498,7 @@ ss << __str_286;
 // 241 |     workgroupBarrier();
 ss << __str_26;
 // 242 |     let out_batch_base = batch_id * uniforms.M * uniforms.N;
-ss << __str_527;
+ss << __str_662;
 // 243 |     for (var i: u32 = local_idx; i < kTileM * kTileN; i = i + kWorkgroupSize) {
 ss << __str_287;
 // 244 |         let global_m = m_tile_start + i / kTileN;
@@ -508,7 +508,7 @@ ss << __str_289;
 // 246 |         if (global_m < uniforms.M && global_n < uniforms.N) {
 ss << __str_290;
 // 247 |             write_output(out_batch_base + global_m * uniforms.N + global_n, global_n,
-ss << __str_642;
+ss << __str_777;
 // 248 |                          output_value_t(scratch[i]));
 ss << __str_333;
 // 249 |         }

@@ -14,6 +14,7 @@
 #include "gtest/gtest.h"
 #include "contrib_ops/webgpu/quantization/dp4a_matmul_nbits.h"
 #include "contrib_ops/webgpu/quantization/matmul_nbits.h"
+#include "contrib_ops/webgpu/quantization/subgroup_matrix_int8_matmul_nbits.h"
 #include "contrib_ops/webgpu/quantization/subgroup_matrix_matmul_nbits.h"
 #include "core/framework/ort_value_name_idx_map.h"
 #include "core/graph/model.h"
@@ -173,7 +174,8 @@ class MatMulNBitsInputPreparationTest : public ::testing::Test {
     }
   }
 
-  // A block padded beyond K takes DP4A for a single weight matrix; stacked expert weights skip DP4A.
+  // A block padded beyond K takes DP4A for a single weight matrix unless the int8 subgroup matrix kernel applies;
+  // stacked expert weights skip both.
   void CheckPaddedWeights() {
     constexpr uint32_t batch_count = 2, M = 4, N = 64, K = 384, block_size = 512;
     TestComputeContext test_context(Ep(), allocator_, options_);
@@ -196,11 +198,14 @@ class MatMulNBitsInputPreparationTest : public ::testing::Test {
       }
     };
 
-    // Only DP4A fills the workspace.
+    // Only DP4A fills the workspace. The batches are flattened into one matrix of batch_count * M rows.
+    std::optional<SubgroupMatrixConfig> int8_config;
+    const bool int8 = quantization::CanApplySubgroupMatrixInt8MatMulNBits(context, 4, block_size, 1, batch_count * M, N,
+                                                                          K, 8, false, b.Shape(), int8_config);
     quantization::DP4AQuantizedInput workspace;
     ASSERT_STATUS_OK(quantization::ApplyMatMulNBits(&a, &b, &scales, nullptr, nullptr, K, N, block_size, 4, 8, context,
                                                     &y, 0, nullptr, 0, &workspace));
-    EXPECT_TRUE(workspace.values.has_value());
+    EXPECT_EQ(workspace.values.has_value(), !int8);
     check_output(1.0f);
     quantization::DP4AQuantizedInput stacked_workspace;
     ASSERT_STATUS_OK(quantization::ApplyMatMulNBits(&a, &stacked_b, &stacked_scales, nullptr, nullptr, K, N,

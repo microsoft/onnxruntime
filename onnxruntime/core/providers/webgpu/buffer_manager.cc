@@ -36,8 +36,6 @@ void EnforceBufferUnmapped(WebGpuContext& context, WGPUBuffer buffer) {
 }  // namespace
 
 class DisabledCacheManager : public IBufferCacheManager {
-  bool SupportsBufferReuse() const override { return false; }
-
   size_t CalculateBufferSize(size_t request_size) override {
     return NormalizeBufferSize(request_size);
   }
@@ -59,8 +57,6 @@ class DisabledCacheManager : public IBufferCacheManager {
 };
 
 class LazyReleaseCacheManager : public IBufferCacheManager {
-  bool SupportsBufferReuse() const override { return false; }
-
   size_t CalculateBufferSize(size_t request_size) override {
     return NormalizeBufferSize(request_size);
   }
@@ -688,20 +684,19 @@ bool BufferManager::SupportsUMA() const {
 void BufferManager::Release(WGPUBuffer buffer, const CommandRecordingState* recording) const {
   EnforceBufferUnmapped(context_, buffer);
   std::lock_guard<std::mutex> lock{mutex_};
-  auto& cache = GetCacheManager(buffer);
-  // Keep reusable buffers out of the cache while this recording has unsubmitted work.
+  // Keep buffers out of the cache, and alive, while this recording has unsubmitted work that may use them.
+  // On the web, the last release destroys the buffer, which would make that submit fail.
   // Graph caches also need this protection from streamless allocations.
   // Relaxed ordering suffices: recording a buffer's use (and setting the flag) must happen-before
   // its release, on the same thread or through a synchronized ownership handoff. Only independent
   // buffer releases may race with recording. The flag publishes no command data, and mutex_ orders
   // releases against clearing it after submission or abandonment.
-  if (cache.SupportsBufferReuse() && recording != nullptr &&
-      recording->has_unsubmitted_work.load(std::memory_order_relaxed)) {
+  if (recording != nullptr && recording->has_unsubmitted_work.load(std::memory_order_relaxed)) {
     pending_buffers_[recording].emplace_back(wgpu::Buffer::Acquire(buffer));
     return;
   }
 
-  cache.ReleaseBuffer(buffer);
+  GetCacheManager(buffer).ReleaseBuffer(buffer);
 }
 
 common::Status BufferManager::Download(CommandRecordingState& recording, WGPUBuffer src, void* dst, size_t size) const {

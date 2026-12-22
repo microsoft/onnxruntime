@@ -92,6 +92,8 @@ enum GgmlType : int {
   kPackedTypeCptcInt8_8 = 138,
   kPackedTypeCptcInt8_2_5 = 139,
   kPackedTypeCptcInt8_3_5 = 140,
+  // Per-expert variable-rate CPTC_INT8 container for MoEPacked (each expert holds its own CPTC rate in 1..6, 2.5, 3.5).
+  kPackedTypeCptcInt8Var = 141,
   // PrismML dense base-3 ternary format (128 trits + FP16 scale in 28 bytes = 1.75 bits/weight).
   kGgmlTypePTQ1_0 = 143,
 };
@@ -105,6 +107,10 @@ inline bool IsCptcType(int64_t packed_type) {
   return packed_type >= kPackedTypeCptcInt8_1 && packed_type <= kPackedTypeCptcInt8_3_5;
 }
 
+inline bool IsCptcVarType(int64_t packed_type) {
+  return packed_type == kPackedTypeCptcInt8Var;
+}
+
 // EXL3 types that MoEPacked experts support (the 7 and 8 bits/weight types are GatherPacked/MatMulPacked only).
 inline bool IsExl3MoEType(int64_t packed_type) {
   return IsExl3Type(packed_type) && packed_type != kPackedTypeExl3Mul1_7 && packed_type != kPackedTypeExl3Mul1_8;
@@ -115,12 +121,20 @@ inline bool IsCptcMoEType(int64_t packed_type) {
   return IsCptcType(packed_type) && packed_type != kPackedTypeCptcInt8_7 && packed_type != kPackedTypeCptcInt8_8;
 }
 
+inline bool IsCptcMoEAnyType(int64_t packed_type) {
+  return IsCptcMoEType(packed_type) || IsCptcVarType(packed_type);
+}
+
 inline bool IsTrellisType(int64_t packed_type) {
   return IsExl3Type(packed_type) || IsCptcType(packed_type);
 }
 
 inline bool IsTrellisMoEType(int64_t packed_type) {
   return IsExl3MoEType(packed_type) || IsCptcMoEType(packed_type);
+}
+
+inline bool IsTrellisMoEAnyType(int64_t packed_type) {
+  return IsTrellisMoEType(packed_type) || IsCptcVarType(packed_type);
 }
 
 // Kernel bit-width code: 1..8 bits/weight, or 9 and 10 for the fractional 2.5 and 3.5 bits/weight trellis types.

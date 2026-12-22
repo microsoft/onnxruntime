@@ -1997,6 +1997,7 @@ class QMoESessionController {
     uint64_t total_fixed_table_bytes = 0;
     uint64_t total_dummy_bytes = 0;
     uint64_t total_full_gpu_bytes = 0;
+    uint64_t peer_base_bytes = 0;
     for (size_t i = 0; i < num_layers; ++i) {
       auto* node = nodes[i];
       const auto& desc = node->GetSourceDescriptor();
@@ -2033,6 +2034,9 @@ class QMoESessionController {
       total_dummy_bytes += dummy_bytes;
       total_full_gpu_bytes += caps.gpu_fixed_table_bytes + dummy_bytes +
                               static_cast<uint64_t>(desc.num_experts) * caps.gpu_slot_bytes;
+      if (caps.supports_peer_residency) {
+        peer_base_bytes += caps.gpu_fixed_table_bytes + dummy_bytes;
+      }
     }
     const uint64_t total_base_bytes = total_fixed_table_bytes + total_dummy_bytes;
 
@@ -2611,14 +2615,15 @@ class QMoESessionController {
     std::vector<AdmittedPeerStage> admitted_peers;
     uint64_t total_admitted_peer_gpu_bytes = 0;
     int64_t total_peer_resident_slots = 0;
-    bool any_primary_partial = false;
+    bool any_peer_eligible_partial = false;
     for (size_t i = 0; i < num_layers; ++i) {
-      if (primary_of[i] < 0 && resident_counts[i] < nodes[i]->GetSourceDescriptor().num_experts) {
-        any_primary_partial = true;
+      if (primary_of[i] < 0 && nodes[i]->GetBackendCapabilities().supports_peer_residency &&
+          resident_counts[i] < nodes[i]->GetSourceDescriptor().num_experts) {
+        any_peer_eligible_partial = true;
         break;
       }
     }
-    if (policy.HasPeerDevicesConfigured() && any_primary_partial) {
+    if (policy.HasPeerDevicesConfigured() && any_peer_eligible_partial) {
       std::vector<PeerDeviceProbeInfo> visible_peers;
       int total_dev_count = 0;
       if (has_mock_peer_topology_) {
@@ -2699,9 +2704,10 @@ class QMoESessionController {
         std::vector<int32_t> occupied_counts(num_layers, 0);
         for (size_t i = 0; i < num_layers; ++i) {
           const int32_t ne = nodes[i]->GetSourceDescriptor().num_experts;
-          // Shared-weight followers reuse their primary's expert banks; peers only host unique primary layers.
-          occupied[i].assign(static_cast<size_t>(ne), primary_of[i] >= 0 ? 1 : 0);
-          if (primary_of[i] >= 0) {
+          // Mark ineligible layers as occupied so none of the peer placement passes reserve slots for them.
+          const bool skip = primary_of[i] >= 0 || !nodes[i]->GetBackendCapabilities().supports_peer_residency;
+          occupied[i].assign(static_cast<size_t>(ne), skip ? 1 : 0);
+          if (skip) {
             occupied_counts[i] = ne;
             continue;
           }
@@ -2747,9 +2753,9 @@ class QMoESessionController {
             }
 #endif
           }
-          if (peer_budget < total_base_bytes) continue;
+          if (peer_budget < peer_base_bytes) continue;
 
-          uint64_t rem_peer = peer_budget - total_base_bytes;
+          uint64_t rem_peer = peer_budget - peer_base_bytes;
           AdmittedPeerStage stage;
           stage.device_id = peer_info.device_id;
           stage.mock_only = peer_info.mock_only;
