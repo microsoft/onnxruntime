@@ -388,6 +388,92 @@ Q4BitBlkDequantBForSgemmBlkLen32AndMore_CompFp32_avx2(
     }
 }
 
+// For the block-32 layout each byte contains rows k and k+16 of one column.
+// Transpose the bytes first so both nibbles can use the same vector of column scales.
+static MLAS_FORCEINLINE void
+StoreQ4RowPair(__m128i packed, __m256 scales, float* dst)
+{
+    constexpr size_t width = 16;
+    const __m128i mask = _mm_set1_epi8(15);
+    const __m128i zp = _mm_set1_epi8(8);
+    const __m128i lo = _mm_sub_epi8(_mm_and_si128(packed, mask), zp);
+    const __m128i hi = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(packed, 4), mask), zp);
+    const __m256 a = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo)), scales);
+    const __m256 b = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi)), scales);
+    _mm256_storeu_ps(dst, a);
+    _mm256_storeu_ps(dst + 16 * width, b);
+}
+
+static MLAS_FORCEINLINE void
+StoreQ4Rows(__m128i rows, __m256 scales, float* dst)
+{
+    StoreQ4RowPair(rows, scales, dst);
+    StoreQ4RowPair(_mm_srli_si128(rows, 8), scales, dst + 16);
+}
+
+static MLAS_FORCEINLINE void
+DequantizeQ4Tile32(
+    float* dst, const std::byte* data, const float* scales, size_t blocks
+)
+{
+    const size_t stride = blocks * 16;
+    const auto load = [&](size_t col) {
+        return _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + col * stride));
+    };
+    const __m128i a0 = load(0);
+    const __m128i a1 = load(1);
+    const __m128i a2 = load(2);
+    const __m128i a3 = load(3);
+    const __m128i a4 = load(4);
+    const __m128i a5 = load(5);
+    const __m128i a6 = load(6);
+    const __m128i a7 = load(7);
+    const __m256 s = _mm256_setr_ps(
+        scales[0], scales[blocks], scales[2 * blocks], scales[3 * blocks],
+        scales[4 * blocks], scales[5 * blocks], scales[6 * blocks], scales[7 * blocks]
+    );
+
+    const __m128i b0 = _mm_unpacklo_epi8(a0, a1);
+    const __m128i b1 = _mm_unpacklo_epi8(a2, a3);
+    const __m128i b2 = _mm_unpacklo_epi8(a4, a5);
+    const __m128i b3 = _mm_unpacklo_epi8(a6, a7);
+    const __m128i b4 = _mm_unpackhi_epi8(a0, a1);
+    const __m128i b5 = _mm_unpackhi_epi8(a2, a3);
+    const __m128i b6 = _mm_unpackhi_epi8(a4, a5);
+    const __m128i b7 = _mm_unpackhi_epi8(a6, a7);
+    const __m128i c0 = _mm_unpacklo_epi16(b0, b1);
+    const __m128i c1 = _mm_unpacklo_epi16(b2, b3);
+    const __m128i c2 = _mm_unpackhi_epi16(b0, b1);
+    const __m128i c3 = _mm_unpackhi_epi16(b2, b3);
+    const __m128i c4 = _mm_unpacklo_epi16(b4, b5);
+    const __m128i c5 = _mm_unpacklo_epi16(b6, b7);
+    const __m128i c6 = _mm_unpackhi_epi16(b4, b5);
+    const __m128i c7 = _mm_unpackhi_epi16(b6, b7);
+    StoreQ4Rows(_mm_unpacklo_epi32(c0, c1), s, dst);
+    StoreQ4Rows(_mm_unpackhi_epi32(c0, c1), s, dst + 2 * 16);
+    StoreQ4Rows(_mm_unpacklo_epi32(c2, c3), s, dst + 4 * 16);
+    StoreQ4Rows(_mm_unpackhi_epi32(c2, c3), s, dst + 6 * 16);
+    StoreQ4Rows(_mm_unpacklo_epi32(c4, c5), s, dst + 8 * 16);
+    StoreQ4Rows(_mm_unpackhi_epi32(c4, c5), s, dst + 10 * 16);
+    StoreQ4Rows(_mm_unpacklo_epi32(c6, c7), s, dst + 12 * 16);
+    StoreQ4Rows(_mm_unpackhi_epi32(c6, c7), s, dst + 14 * 16);
+}
+
+static void
+DequantizeQ4Panels32(
+    float* dst, const std::byte* data, const float* scales, size_t n, size_t k, size_t blocks
+)
+{
+    // Two groups of eight columns share the same 16-wide SGEMM panel.
+    for (size_t col = 0; col < n; col += 8) {
+        float* panel = dst + (col / 16) * k * 16 + col % 16;
+        for (size_t block = 0; block < blocks; ++block) {
+            const size_t index = col * blocks + block;
+            DequantizeQ4Tile32(panel + block * 32 * 16, data + index * 16, scales + index, blocks);
+        }
+    }
+}
+
 void
 Q4BitBlkDequantBForSgemm_CompFp32_avx2(
     const size_t BlkLen,
@@ -405,6 +491,12 @@ Q4BitBlkDequantBForSgemm_CompFp32_avx2(
             FpData, QuantBData, QuantBScale, QuantBZeroPoint, CountN, CountK, BlockStrideQuantB
         );
     } else if (BlkLen == 32) {
+        // The packed transpose consumes complete blocks of 32 rows and groups of eight columns.
+        if (QuantBZeroPoint == nullptr && CountK % 32 == 0 && CountN % 8 == 0 &&
+            BlockStrideQuantB == CountK / 32) {
+            DequantizeQ4Panels32(FpData, QuantBData, QuantBScale, CountN, CountK, BlockStrideQuantB);
+            return;
+        }
         Q4BitBlkDequantBForSgemmBlkLen32AndMore_CompFp32_avx2<false>(
             BlkLen, FpData, QuantBData, QuantBScale, QuantBZeroPoint, CountN, CountK, BlockStrideQuantB
         );
