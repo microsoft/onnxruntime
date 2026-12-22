@@ -1828,15 +1828,15 @@ The **OpSet Version** column uses the following notation:
 |GridSample|*in* X:**T1**<br> *in* grid:**T2**<br> *out* Y:**T1**|[16, 19]|**T1** = tensor(float), tensor(float16)<br/> **T2** = tensor(float), tensor(float16)|
 |HardSigmoid|*in* X:**T**<br> *out* Y:**T**|6+|**T** = tensor(float), tensor(float16)|
 |HardSwish|*in* X:**T**<br> *out* Y:**T**|14+|**T** = tensor(float), tensor(float16)|
-|Identity|*in* input:**T**<br> *out* output:**T**<br><br>or<br><br>*in* input:**V**<br> *out* output:**V**|25+|**V** = tensor(float), tensor(float16), tensor(int32), tensor(uint32)|
-|||24|**V** = tensor(float), tensor(float16), tensor(int32), tensor(uint32)|
-|||23|**V** = tensor(float), tensor(float16), tensor(int32), tensor(uint32)|
-|||[21, 22]|**V** = tensor(float), tensor(float16), tensor(int32), tensor(uint32)|
-|||[19, 20]|**V** = tensor(float), tensor(float16), tensor(int32), tensor(uint32)|
-|||[16, 18]|**V** = tensor(float), tensor(float16), tensor(int32), tensor(uint32)|
-|||[14, 15]|**V** = tensor(float), tensor(float16), tensor(int32), tensor(uint32)|
-|||13|**T** = tensor(float), tensor(float16), tensor(int32), tensor(uint32)|
-|||[1, 12]|**T** = tensor(float), tensor(float16), tensor(int32), tensor(uint32)|
+|Identity|*in* input:**T**<br> *out* output:**T**<br><br>or<br><br>*in* input:**V**<br> *out* output:**V**|25+|**V** = tensor(bool), tensor(float), tensor(float16), tensor(int32), tensor(int4), tensor(int8), tensor(uint32), tensor(uint4), tensor(uint8)|
+|||24|**V** = tensor(bool), tensor(float), tensor(float16), tensor(int32), tensor(int4), tensor(int8), tensor(uint32), tensor(uint4), tensor(uint8)|
+|||23|**V** = tensor(bool), tensor(float), tensor(float16), tensor(int32), tensor(int4), tensor(int8), tensor(uint32), tensor(uint4), tensor(uint8)|
+|||[21, 22]|**V** = tensor(bool), tensor(float), tensor(float16), tensor(int32), tensor(int4), tensor(int8), tensor(uint32), tensor(uint4), tensor(uint8)|
+|||[19, 20]|**V** = tensor(bool), tensor(float), tensor(float16), tensor(int32), tensor(int8), tensor(uint32), tensor(uint8)|
+|||[16, 18]|**V** = tensor(bool), tensor(float), tensor(float16), tensor(int32), tensor(int8), tensor(uint32), tensor(uint8)|
+|||[14, 15]|**V** = tensor(bool), tensor(float), tensor(float16), tensor(int32), tensor(int8), tensor(uint32), tensor(uint8)|
+|||13|**T** = tensor(bool), tensor(float), tensor(float16), tensor(int32), tensor(int8), tensor(uint32), tensor(uint8)|
+|||[1, 12]|**T** = tensor(bool), tensor(float), tensor(float16), tensor(int32), tensor(int8), tensor(uint32), tensor(uint8)|
 |If|*in* cond:**B**<br> *out* outputs:**V**|21+|**B** = tensor(bool)<br/> **V** = tensor(bfloat16), tensor(bool), tensor(double), tensor(float), tensor(float16), tensor(int16), tensor(int32), tensor(int64), tensor(int8), tensor(uint16), tensor(uint32), tensor(uint64), tensor(uint8)|
 |||[19, 20]|**B** = tensor(bool)<br/> **V** = tensor(bfloat16), tensor(bool), tensor(double), tensor(float), tensor(float16), tensor(int16), tensor(int32), tensor(int64), tensor(int8), tensor(uint16), tensor(uint32), tensor(uint64), tensor(uint8)|
 |||[13, 18]|**B** = tensor(bool)<br/> **V** = tensor(bfloat16), tensor(bool), tensor(double), tensor(float), tensor(float16), tensor(int16), tensor(int32), tensor(int64), tensor(int8), tensor(uint16), tensor(uint32), tensor(uint64), tensor(uint8)|
