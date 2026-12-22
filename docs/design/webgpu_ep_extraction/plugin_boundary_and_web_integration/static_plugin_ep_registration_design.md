@@ -90,11 +90,11 @@ Factory teardown remains in `ReleaseEpFactory`. Host-owned process-global teardo
 `google::protobuf::ShutdownProtobufLibrary()`, is compiled out when `ORT_PLUGIN_EP_STATICALLY_LINKED` is defined. A
 shared module owns the state it initializes; a static plugin shares that state with the host, which owns its lifetime.
 
-The existing WebGPU cleanup in `ort_env.cc` remains for the internal-EP build. It already compiles out for the static
+The existing WebGPU cleanup in `ort_env.cc` remains for the built-in EP build. It already compiles out for the static
 plugin configuration because that configuration defines `ORT_USE_EP_API_ADAPTERS`.
 
-Static linking has no library unload, so process-global state survives unregistration. A complete regression test
-must register, run, tear down the environment, recreate it, and run again.
+Static linking has no library unload, so process-global state survives unregistration. Environment recreation and
+unregistration are unsupported for static plugins; see [Limitations and follow-ups](#limitations-and-follow-ups).
 
 ### D4: One new durable build option
 
@@ -128,7 +128,7 @@ Registration enumerates devices, which calls provider code:
 
 ```
 OrtEnv::GetOrCreateInstance()
-  lock(m_)                                          non-recursive
+  lock(OrtEnv::Mutex())                             non-recursive
   Environment::Create() -> Initialize()
     Environment::CreateAndRegisterStaticPluginEps()
       Environment::RegisterExecutionProviderLibrary()
@@ -136,14 +136,15 @@ OrtEnv::GetOrCreateInstance()
           webgpu::ep::Factory::GetSupportedDevices()   provider code
             Api().ep.GetEnvConfigEntries()
               OrtEnv::TryGetInstance()
-                lock(m_)                            self-deadlock
+                lock(OrtEnv::Mutex())               self-deadlock
 ```
 
-The internal WebGPU factory avoids this hazard by capturing configuration at construction. A plugin factory cannot:
+The built-in WebGPU EP's factory avoids this hazard by capturing configuration at construction. A plugin factory cannot:
 its only access is through `OrtApi`, and any environment-resolving API can re-enter the same mutex.
 
 **Decision.** `OrtEnv::GetOrCreateInstance` publishes `p_instance_` and takes its own reference *before* invoking
-`Environment::CreateAndRegisterStaticPluginEps`, and `OrtEnv::m_` becomes a `std::recursive_mutex`. Registration
+`Environment::CreateAndRegisterStaticPluginEps`, and the `OrtEnv` singleton mutex, `OrtEnv::Mutex()`, becomes a
+`std::recursive_mutex`. Registration
 therefore runs against a fully constructed and published environment.
 
 Guarantees:
@@ -156,7 +157,7 @@ Guarantees:
 Costs and limits:
 
 - Registration failure must explicitly tear down the published instance.
-- `OrtEnv::m_` becomes recursive solely to permit same-thread re-entry during static registration.
+- `OrtEnv::Mutex()` is recursive solely to permit same-thread re-entry during static registration.
 - During `GetSupportedDevices`, `GetEpDevices` cannot include the current provider and can include only static
   providers registered earlier. Dynamic registration has the same current-provider limitation.
 - Direct callers of `onnxruntime::Environment::Create` deliberately bypass singleton registration, often to control
@@ -188,24 +189,29 @@ The macro is generic rather than WebGPU-specific because `ep/api.h` is shared wi
 
 ## Limitations and follow-ups
 
+Static linking is intended only for `onnxruntime-web`. Scenarios that `onnxruntime-web` cannot reach are unsupported,
+even where native static-plugin test builds can reach them.
+
 | Item | State |
 | --- | --- |
-| Environment recreation | Untested. Existing unit-test binaries retain the process-singleton `OrtEnv`; a dedicated process is needed to exercise register, run, tear down, recreate, and run again. |
-| Multiple static plugin EPs | Untested. WebGPU is the only registry entry, so prefix uniqueness and registration ordering are not covered with two providers. |
+| Environment recreation | Unsupported; `onnxruntime-web` never releases its environment. A recreated environment registers the static plugin again automatically, but this is untested. |
+| Unregistering a static plugin EP | Unsupported; `onnxruntime-web` does not expose EP library registration. `UnregisterExecutionProviderLibrary` accepts the static registration name and releases the factory, and the provider cannot be registered again through the API, because registration takes a library path. |
+| Multiple static plugin EPs | Unsupported. WebGPU is the only registry entry, so prefix uniqueness and registration ordering are untested. Plugins built on the EP API adapter would also share header-defined globals such as the adapter's default logger, so releasing one factory would affect the other. |
+| WebGPU context ownership in `onnxruntime-web` | Unsettled. `ReleaseEpFactory` releases the WebGPU contexts, but `OrtGetWebGpuDevice` in `onnxruntime/wasm/api.cc` reads them through the provider-internal `onnxruntime::webgpu::GetDevice()`. This is safe only because `onnxruntime-web` never releases the factory, and the private call is to be replaced by the browser bridge. |
 | Minimal builds | Unsupported and rejected at configure time because they exclude plugin EP infrastructure. |
-| ORT Web production migration | Deferred. The shipping Wasm configuration still uses the internal EP path. |
+| ORT Web production migration | Deferred. The shipping Wasm configuration still uses the built-in EP. |
 | Dawn shared-library mode | Remains incompatible with the EP API adapter configuration. |
 | Binary size and dead-code elimination | Deferred to ORT Web migration, where the shipped Wasm artifact can be measured. |
-| Internal WebGPU cleanup | Remove `allow_virtual_devices` plumbing from `CreateAndRegisterInternalEps` after retiring the internal WebGPU path. |
+| Built-in WebGPU EP cleanup | Remove `allow_virtual_devices` plumbing from `CreateAndRegisterInternalEps` after retiring the built-in WebGPU EP. |
 
 ## Validation summary
 
 | Configuration | Result | Evidence and remaining gap |
 | --- | --- | --- |
-| Windows static plugin, real GPU | Build and tests pass | The static-plugin and internal-EP builds have matching results for their common provider tests. |
+| Windows static plugin, real GPU | Build and tests pass | The static-plugin and built-in EP builds have matching results for their common provider tests. |
 | Windows shared plugin | Build and tests pass | The DLL continues to export the unprefixed entry points required by `EpLibraryPlugin`. |
 | Linux static plugin, GCC | Build passes | Build-only CI covers GCC and Python wheel linkage; GPU execution is not exercised. |
-| Emscripten static plugin | Build passes | Build-only CI and symbol inspection verify linked entry points. A local prototype passed the browser WebGPU suite, but shipping artifacts and blocking CI still use the internal EP path. |
+| Emscripten static plugin | Build passes | Build-only CI and symbol inspection verify linked entry points. A local prototype passed the browser WebGPU suite, but shipping artifacts and blocking CI still use the built-in EP. |
 | Minimal build | Rejected at configure time | Prevents a provider from being linked into a binary that omits its registration infrastructure. |
 
 The adapter configuration excludes operator cases that depend on internal WebGPU test infrastructure, in addition
