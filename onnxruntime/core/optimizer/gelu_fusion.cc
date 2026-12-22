@@ -177,7 +177,6 @@ Status GeluFusion::ApplyImpl(Graph& graph, bool& modified, int graph_level, cons
     const bool is_pattern_1 = p_mul2_node != nullptr && is_pattern_1_mul2(*p_mul2_node);
     // A Mul parent that is not the 0.5 Mul of pattern 1 may be the producer of the subgraph input.
     if (!is_pattern_1) {
-
       // Match subgraph pattern 2 or pattern 3. Both are Add -> Mul -> Mul, where one Mul
       // multiplies by root and the other by 0.5; they differ only in which comes first.
       // Multiplication commutes, so both orderings compute the same Gelu value, but this
