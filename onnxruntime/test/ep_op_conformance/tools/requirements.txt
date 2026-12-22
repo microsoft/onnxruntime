@@ -1,0 +1,4 @@
+# Packages that the EP op conformance Python tools need.
+# The onnx floor is the version ORT uses (cmake/deps.txt), so that onnx knows every opset ORT supports.
+onnx>=1.23.2
+numpy>=1.20

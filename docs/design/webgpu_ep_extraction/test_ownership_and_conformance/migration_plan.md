@@ -1,0 +1,271 @@
+# EP Op Conformance Migration Plan
+
+Status: In progress. Lane readiness is mostly done (see [Lane readiness](#lane-readiness)), and the first tests are
+migrated (see [Order](#order)).
+
+Part of the [test ownership and conformance workstream](test_ownership_and_conformance_workstream.md), which tracks
+overall status. See the [EP op conformance design](ep_operator_conformance_design.md) for execution, comparison, and CI
+semantics, and the [EP op conformance migration guide](../../../../onnxruntime/test/ep_op_conformance/docs/MIGRATING_TESTS.md)
+for how to migrate and review a test.
+
+## Purpose
+
+This plan covers migrating the repository's generic C++ operator tests to the EP op conformance suite: getting every
+CI lane that runs those tests ready to run the cases, and then migrating the tests.
+
+Migrating a generic C++ `OpTester` test moves it to a JSON definition and deletes the C++ test in the same change, so
+the two forms cannot drift.
+
+## The per-test rule
+
+A C++ test may be migrated only when every lane where it runs executes its cases blocking, on every EP where it ran,
+with equivalent checks. This rule governs every migration, from the first.
+
+Lane readiness work makes the rule easy to satisfy: once a lane runs the cases, migrating a test that runs there is a
+per-test review rather than a per-test infrastructure project. A lane that does not run the cases yet blocks only the
+tests that run in it.
+
+## Scope
+
+In scope:
+
+- The repository's generic C++ operator tests: the workstream's
+  [migration target set](test_ownership_and_conformance_workstream.md#test-classification).
+- EPs whose tests execute at runtime in at least one CI lane, and those lanes.
+- The EP op conformance library, conformance hosts, and workflow changes needed to run the cases in those lanes.
+- The migration tooling.
+
+Out of scope:
+
+- Provider-specific tests, which the `provider-isolation` workstream owns.
+- EPs with no runtime test lane, which may adopt the suite later.
+- Release publication of EP op conformance kits.
+
+## Conformance hosts
+
+A conformance host runs the cases through the **EP op conformance library**. The library loads and validates cases
+and profiles, runs each case (skips, session settings, required-node assignment, execution, and comparison), and
+builds the report. It reports errors as values rather than throwing them, so it can be built with C++ exceptions
+disabled. Hosts derive from its `EpCaseRunner` and supply only session creation for their EP; each session reports
+node assignments and runs a dataset. Two hosts exist:
+
+- The **`onnxruntime_provider_test` conformance host** is a parameterized GoogleTest in `onnxruntime_provider_test`
+  that runs the cases on built-in EPs. It creates sessions with the same `DefaultXxxExecutionProvider()` factories
+  that `OpTester` uses, so EP configuration matches the C++ tests being replaced. It runs wherever
+  `onnxruntime_provider_test` already runs, including Android, iOS, and Wasm, and in every build variant.
+- The **standalone runner** runs plugin EPs only, through the public API. It replaces `onnxruntime_provider_test`'s
+  dynamic plugin EP support for conformance. Built-in EPs, including CPU, use the `onnxruntime_provider_test`
+  conformance host.
+
+Browser and native static-linkage hosts are deferred (R4).
+
+## EP lane inventory
+
+Derived from checked-in workflow files and confirmed by CI runs. Build-only lanes do not count. In the
+Host column, `onnxruntime_provider_test` means the `onnxruntime_provider_test` conformance host.
+
+| EP | Lanes executing tests today | Host | Remaining lane work |
+| --- | --- | --- | --- |
+| CPU | Windows, Linux, macOS, Android emulator, iOS simulator, Wasm | `onnxruntime_provider_test` | No-exception lanes (R4) |
+| CUDA | Windows; Linux (build/test split); no-cuDNN variants; Windows and Linux CUDA plugin lanes | `onnxruntime_provider_test` for built-in lanes; runner for plugin lanes. The CUDA plugin shares the built-in CUDA EP's kernels, which the built-in lanes test | A runner step with a CUDA plugin EP profile in the plugin lanes |
+| TensorRT | Windows; Linux (build/test split) | `onnxruntime_provider_test` | None |
+| OpenVINO | Windows and Linux, CPU device | `onnxruntime_provider_test` | None |
+| DirectML | Windows GPU | `onnxruntime_provider_test` | None |
+| WebGPU | Windows (built-in and plugin), macOS arm64, browser | `onnxruntime_provider_test` for built-in lanes; runner for the plugin lane. The static plugin build does not run the cases on WebGPU: it shares the plugin's kernels, which the plugin lane tests | The Linux test job is disabled (build-only); decide whether to re-enable it. The browser needs R4. |
+| XNNPACK | Windows x64, macOS arm64 Debug, iOS simulator | `onnxruntime_provider_test` | None |
+| CoreML | macOS, both model formats (NeuralNetwork and ML Program); iOS simulator | `onnxruntime_provider_test` | None |
+| NNAPI | Android x86_64 emulator | `onnxruntime_provider_test` | None |
+
+Not in scope: QNN (its workflow and build definitions no longer run in CI), Vitis AI and Azure (built or smoke-tested
+only), and DNNL, CANN, MIGraphX, RKNPU, SNPE, and VSINPU (no CI lane found). `base_tester.cc` still tries some of
+these, but no workflow builds them and runs their tests.
+
+## Lane readiness
+
+R0 comes first. R1 precedes R2 and R3. R4 and R5 may proceed in parallel.
+
+### R0: Inventory and decisions
+
+**Status:** done.
+
+- The inventory above matches CI: every lane listed runs the cases (R3), including TensorRT and OpenVINO.
+- Migrated tests keep running in every build variant that runs them, including Debug, ASan, x86, and no-cuDNN lanes,
+  since every variant that runs `onnxruntime_provider_test` runs the cases. No-exception CPU lanes join once they run
+  unit tests (R4). Dropping a variant needs explicit approval. Minimal builds are out of scope: they disable many
+  operator tests.
+- EP-specific tolerances go in EP profiles, as per-case overrides with a reason, reported and reviewed like
+  skips. Provider-wide tolerance inflation is not allowed. The format is defined when the first migration needs it;
+  until then, tests whose tolerance varies by EP stay in C++.
+- Each skip has a reason and is reviewed in the pull request that adds it. The `onnxruntime_provider_test`
+  conformance host fails on a built-in EP profile skip that names no case.
+
+**Exit:** inventory and decisions are recorded here and reviewed by the affected EP owners.
+
+### R1: EP op conformance library
+
+**Status:** done.
+
+- Extract case loading and validation, comparison, the per-case protocol, and report generation from the runner into
+  a library compiled by both the standalone runner project and ORT's unit-test build.
+- Make the library buildable with exceptions disabled: return errors as values, parse JSON without throwing, and use
+  the error-code overloads of file system calls.
+- Define the host interface: create a session for a case under the shared session settings (CPU fallback disabled,
+  graph optimizations disabled), report node-to-EP assignment, and run a dataset. This is `EpCaseRunner`, whose
+  private `CreateSession` hook hosts implement, and `CaseSession`.
+- Reduce the runner to plugin EPs, removing its built-in EP paths. Its CPU EP baseline was later removed as well,
+  since the `onnxruntime_provider_test` conformance host covers the CPU EP.
+
+**Exit:** the runner uses the library and its existing tests pass; the library has focused unit tests. Building and
+testing it with exceptions disabled is left to the no-exception lanes in R4.
+
+### R2: `onnxruntime_provider_test` conformance host
+
+**Status:** done.
+
+- Add a parameterized GoogleTest to `onnxruntime_provider_test` over each built-in EP in the build and each generated
+  case, with targets built on `OpTester`'s `DefaultXxxExecutionProvider()` factories.
+- Make generated cases available in each build's test data, so existing test-data delivery reaches Android, iOS, and
+  Wasm.
+- Keep per-EP skip lists with reasons. An EP that does not claim a case's node needs an explicit skip; it is not
+  silently ignored as in `OpTester`.
+
+**Exit:** the host passes the cases for the CPU EP on Windows, with the same results as the runner.
+
+Done:
+
+- `onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES` controls generation. It fails configuration if Python lacks
+  onnx or numpy, and generates the cases at build time into the test binary's `testdata/ep_op_conformance/cases`.
+- With the option off, the host reports one skipped test. With it on, missing cases fail.
+- Built-in EP profiles live under `onnxruntime/test/ep_op_conformance/profiles`. The build copies them next to the
+  generated cases, replacing any earlier copy.
+- On Windows x64 Release CPU, the host and the runner both pass all cases.
+
+### R3: Lane enablement
+
+**Status:** in progress. Every lane that runs `onnxruntime_provider_test` runs the cases, and the Windows WebGPU
+plugin lane runs them through the runner. The CUDA plugin lanes' runner step, the Azure packaging builds listed
+below, and the Linux WebGPU decision remain.
+
+Built-in lanes need only the generated cases and built-in EP profiles, since they already run
+`onnxruntime_provider_test`.
+
+`onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES` is on by default for builds with unit tests, because deleting a
+migrated C++ test requires its cases in every lane that ran it. As a result:
+
+- Every lane that builds the unit tests installs onnx and numpy, listed in
+  `onnxruntime/test/ep_op_conformance/tools/requirements.txt`, before configuring.
+- Lanes that build and test in separate jobs carry `testdata/ep_op_conformance` (the cases and built-in EP profiles) to
+  the test job.
+- An EP that fails a case gets a skip, with its reason, in its built-in EP profile, rather than turning generation off.
+
+Builds that don't run the unit tests have two options:
+
+- Packaging builds don't need the unit tests, and set `onnxruntime_BUILD_UNIT_TESTS=OFF`.
+- Builds that compile the unit tests without running them can set
+  `onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES=OFF`. The full and training Android AAR builds do this, because
+  they publish test executables.
+
+Some Azure packaging builds still build the unit tests without onnx installed, and need one of these changes (or the
+packages) once they run with this default: the Linux C API packaging (including `c-api-linux-cpu.yml`), Node.js
+packaging (including `nodejs-win-packaging-stage.yml`), the npm Wasm build (`linux-wasm-ci.yml`), the Linux Python
+packaging (`build_linux_python_package.sh`, whose free-threaded Python builds can't install onnx), and CUDA plugin
+packaging.
+
+Plugin lanes add a runner step with a plugin EP profile. They also build the shared ORT runtime that the runner loads,
+and set `onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER=ON`. The Windows WebGPU plugin lane
+([windows_webgpu.yml](../../../../.github/workflows/windows_webgpu.yml)) is the first, with the profile
+[`plugin-ep-webgpu/test/ep_op_conformance_profile.json`](../../../../plugin-ep-webgpu/test/ep_op_conformance_profile.json).
+Its options match those ORT's WebGPU op tests use, for parity with the migrated tests, so the WebGPU EP's default
+options are not tested through the runner.
+
+Linux CI's x64 Release job and the macOS CPU Release job also build the runner and run its unit tests. The runner
+integration tests and the standalone kit build run only on Windows so far.
+
+Order of enablement:
+
+1. CPU in all lanes and variants, including Android, iOS, and Wasm under Node.
+2. CUDA, DirectML, WebGPU, XNNPACK, CoreML, and NNAPI built-in lanes.
+3. Plugin lanes (CUDA and WebGPU plugins) through the runner, starting with the Windows WebGPU plugin lane; then retire
+   `onnxruntime_provider_test`'s dynamic plugin EP support for conformance.
+4. Linux WebGPU, if its test job is re-enabled.
+
+**Exit per lane:** all canonical cases execute blocking with retained results, verified target assignment, fallback
+prohibition, and trigger routing.
+
+### R4: Remaining hosts
+
+**Status:** planned.
+
+- Browser WebGPU needs a JS host, coordinated with the Web/Wasm workstream.
+- No-exception CPU lanes need CI that builds and runs `onnxruntime_provider_test` with exceptions disabled. Those
+  lanes are also what validates that the EP op conformance library and `onnxruntime_provider_test` conformance host
+  work without exceptions; no other build checks this. The standalone runner requires exceptions, but it can test a
+  runtime built without them through the C API.
+
+**Exit:** each remaining lane either runs the cases blocking or has an approved, recorded coverage decision.
+
+### R5: Migration tooling
+
+**Status:** done for the pilot. The tooling grows with the migrations that need it.
+
+- Change the C++ exporter to write JSON definitions directly. Export is an offline developer tool:
+  the developer reviews and checks in its output, and CI generates cases only from checked-in JSON. No artifact-to-JSON
+  converter is planned, and CI does not dynamically export cases. The exporter and the offline migration procedure
+  are described in
+  [Migrating C++ tests](../../../../onnxruntime/test/ep_op_conformance/docs/MIGRATING_TESTS.md).
+- Extend the definition format for the pilot family's needs: attributes, required dtypes, exact float round trips,
+  non-finite value encoding, optional inputs, and large-tensor references as required.
+- Add a case-ID filter and a documented single-case debug workflow to replace `--gtest_filter` usage.
+- Document the per-test migration checklist, including the CI evidence required in a migration pull request.
+- Choose a pilot operator family that runs on most in-scope EPs. The pilot is Softmax and Transpose: five cases
+  exported from `SoftmaxOperator.Simple`, `SoftmaxOperator.ThreeAndFourDimsLastAxis`, and `TransposeOpTest.TwoDim`
+  into `definitions/ai.onnx.Softmax.json` and `definitions/ai.onnx.Transpose.json`. Validate by exporting locally,
+  checking in the JSON while keeping the C++ test, and confirming JSON generation and execution in EP CI; do not add a
+  CI path that exports and replays. Done: once their applicable lanes ran the cases blocking, the pilot's C++ tests
+  were deleted.
+
+**Exit:** the pilot JSON is generated and passes on every enabled lane with checks equivalent to its C++ test, and
+the pilot is migrated by deleting its C++ tests.
+
+## Migration
+
+### Migrating a test
+
+The EP op conformance
+[migration guide](../../../../onnxruntime/test/ep_op_conformance/docs/MIGRATING_TESTS.md)
+describes how to migrate a test, check its EP coverage, and review the migration. Each migration follows
+[the per-test rule](#the-per-test-rule). Format or runner extensions that a test needs land before or with its
+migration, with focused tests.
+
+### Order
+
+1. **The pilot and early migrations.** Done: the pilot (R5), and the float32 variants of `MathOpTest.Mul_float` and
+   `MathOpTest.Add_Broadcast_Axis`. Their float16 and bfloat16 checks remain in C++, in `Mul_float16`, `Mul_bfloat16`,
+   `Add_Broadcast_Axis_float16`, and `Add_Broadcast_Axis_bfloat16`, because the exporter doesn't support those types.
+2. **WebGPU-applicable tests.** Migrate every generic test that applies to WebGPU, to meet the workstream's
+   [WebGPU parity gate](test_ownership_and_conformance_workstream.md#webgpu-parity-gate) before extraction.
+   Legitimate support exclusions stay explicit and reviewed; they cannot remove existing WebGPU coverage.
+3. **The remaining generic tests.** Migration is complete when every generic C++ test in the target set has an
+   equivalent replacement in its applicable lanes, including tests added or changed during migration.
+
+Tests that the suite can't represent yet, such as those with other data types, expected errors, or custom checks, wait
+until the suite is extended for them.
+
+## Risks
+
+| Risk | Mitigation |
+| --- | --- |
+| Cases fail on EPs that `OpTester` silently ran on CPU | Assignment checks surface this; record skips with their reasons instead of weakening checks |
+| One EP's enablement stalls migration | A lane blocks only the tests that run in it; enable lanes independently |
+| GPU and device runner capacity | Reuse existing test jobs rather than adding jobs |
+| Generated cases must reach every lane's test data | Generate cases in the build so existing test-data delivery carries them |
+| JSON format grows ad hoc | Extend only for a concrete family's needs, with focused tests |
+
+## Open questions
+
+- How to check target assignment for layout-sensitive operators (Conv, pooling, and others) on EPs that prefer the
+  NHWC layout, such as XNNPACK, NNAPI, QNN, and CUDA's NHWC variant. Settle this before the first such operator
+  migrates. ORT's layout transformer replaces the case's node with one under a generated name (`node1` becomes
+  `node1_token_0`), so the required-node check fails, and it inserts Transposes, which an EP without a Transpose kernel
+  leaves to the CPU. Candidates are accepting the generated names, or requiring that every node is assigned to the
+  target EP instead of naming required nodes; the inserted Transposes need a separate decision.

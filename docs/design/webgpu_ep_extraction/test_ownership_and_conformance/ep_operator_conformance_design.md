@@ -1,16 +1,23 @@
 # Execution Provider Operator Conformance Suite
 
-Status: Detailed design supporting
-[Test Ownership and Operator Conformance](test_ownership_and_conformance_workstream.md).
+Status: Implemented for the pilot scope; see the workstream's
+[implementation status](test_ownership_and_conformance_workstream.md#implementation-status). Part of
+[Test Ownership and Operator Conformance](test_ownership_and_conformance_workstream.md). Build and run commands are in
+the [EP op conformance README](../../../../onnxruntime/test/ep_op_conformance/README.md).
 
 ## Purpose
 
 Define a reusable ONNX Runtime (ORT) operator conformance suite that can validate in-tree and external execution
 providers (EPs) against common operator semantics.
 
-The suite should let an EP author test a released plugin without cloning or building the ORT repository. It should
-also preserve the value of ORT's existing operator tests while separating portable test cases from ORT-private C++
-test infrastructure.
+The short name is **EP op conformance**. The broader term **EP conformance** is reserved for tests of other provider
+contracts, such as registration, device discovery, and lifecycle. This suite checks assignment and fallback only to
+establish which EP executes the operator cases; its infrastructure regression checks do not broaden the suite's scope.
+
+The primary external audience is EP implementers. They should be able to build a standalone runner from an EP op
+conformance kit and test their plugin without cloning or building the ORT repository or linking private ORT
+libraries. Running the cases must not require Python or the kit's sources. The suite should also preserve the value
+of ORT's existing operator tests while separating portable test cases from ORT-private C++ test infrastructure.
 
 This facility is general to all EPs. WebGPU is an initial consumer and a useful migration test case, not a special
 case in the design.
@@ -30,351 +37,396 @@ That established two useful foundations:
 provider, and test libraries, and many cases are expressed as compiled C++ code. External EP repositories cannot
 consume it as a stable release interface.
 
-## Goals
+## Scope and decisions
 
-- Provide common operator correctness cases that can be run against any EP.
-- Use public ORT APIs at the runner boundary.
-- Prevent CPU fallback from producing false passes.
-- Support dynamically loaded and statically linked plugin EPs with the same cases and result rules.
-- Support native and browser/Wasm runners without changing case meaning.
-- Publish a versioned conformance kit associated with an ORT release.
-- Make skipped cases and tolerance overrides explicit and reportable.
-- Allow existing `OpTester` and `ModelTester` cases to migrate incrementally.
+- Build one shared tester, then run it on **all supported built-in EPs** in their applicable CI lanes. All EPs use the
+  same cases, and each EP's exclusions are explicit and reviewed. CPU is the first EP, not the goal. Plugin EPs use
+  the same cases, execution, and comparison.
+- Incrementally migrate the repository's **generic operator C++ tests**, including tests added or changed during
+  migration. Add tester functionality only when a concrete migration needs it, with focused tests for each extension.
+- Before WebGPU extraction, meet the workstream's
+  [WebGPU parity gate](test_ownership_and_conformance_workstream.md#webgpu-parity-gate). Migration of the remaining
+  generic tests continues afterwards.
+- Use only public ORT APIs at the consumer boundary. A kit supports the ORT version it is packaged from and later
+  versions; a plugin that supports earlier ORT versions tests each of them with that version's kit.
+- Deliver native execution with dynamically loaded runtimes and plugins first. Browser/Wasm coverage and
+  provider-specific tests have their own owners and gates, which a native pass does not satisfy. A native
+  static-linkage host is deferred.
+- Keep one canonical definition per case and one implementation of each check. Generated files are derived outputs,
+  never a second maintained corpus. Running the cases needs an ORT runtime library, such as one from a release
+  package, but not an ORT source checkout, a source build of ORT, or Python.
 
-## Non-goals
+Provider-specific tests belong to the provider isolation workstream. This work does not:
 
-- Replace all tests in `onnxruntime_provider_test`.
-- Make `OpTester`, `ModelTester`, or other ORT-private test helpers a stable public C++ API.
-- Validate provider-specific implementation details such as shaders, vendor libraries, caches, or device limits.
-- Require every EP to implement every operator in the suite.
-- Define ONNX operator semantics independently from the ONNX specification.
+- Expose `OpTester`, `ModelTester`, or private ORT libraries as a public ABI.
+- Require every EP to support every case.
+- Replace provider-specific regression tests.
+- Define operator semantics independently from ONNX.
 
 ## Proposed components
 
 The design separates case authorship, case distribution, and execution:
 
-1. **Case definitions** describe models, inputs, expected outputs, comparison rules, and requirements.
-2. **Case generator** validates definitions and emits portable serialized models and datasets.
-3. **Conformance kit** packages generated cases, schemas, documentation, and a native runner for an ORT release.
-4. **Runner** registers an EP, executes selected cases, enforces fallback rules, and writes a structured report.
-5. **Provider profile** declares the EP's expected support surface, options, skips, and narrow comparison
-   overrides.
+1. **Definitions.** Readable JSON is the canonical source of each migrated or new case. A C++ test remains canonical
+   until it is migrated.
+2. **Producers.** The JSON-to-case generator is the only producer of runnable models, tensors, and manifests. The
+   ORT-private C++ exporter is an offline migration tool: it writes a JSON definition from an existing `OpTester`
+   test, which is reviewed and checked in, then generated like any other definition.
+3. **EP op conformance library and conformance hosts.** The EP op conformance library loads and validates cases and
+   profiles, runs each case (skips, session settings, assignment checks, execution, and comparison), and builds the
+   report. Conformance hosts derive from the library's `EpCaseRunner` and supply only session creation for their EP:
+   - The standalone runner runs plugin EPs through the public API.
+   - The `onnxruntime_provider_test` conformance host, a parameterized GoogleTest, runs built-in EPs with `OpTester`'s
+     EP factories, in every lane and build variant that runs that test binary.
 
-The portable contract is the case format and execution/result semantics. A particular runner implementation is not
-the contract, and the vehicle for the runner is still open — see Open questions.
+   See the [migration plan](migration_plan.md#conformance-hosts).
+4. **EP profiles** supply an EP's setup, options, and reviewed exclusions. They cannot supply alternate models,
+   inputs, expected values, or checks.
+5. **EP op conformance kits** supply the runner source, generated cases, contracts, and provenance for external use.
+   Prebuilt runners are optional conveniences for tested platforms.
+
+The portable contract is the case format and the execution and result semantics. The standalone runner is a native
+C++20 executable that uses public ORT headers, ONNX protobuf, and nlohmann JSON. It loads the ORT runtime dynamically
+and links no private ORT libraries. Python is used only to generate and test cases, never to run them.
 
 ## Relationship to `onnxruntime_provider_test`
 
 `onnxruntime_provider_test` should remain the comprehensive in-tree provider regression executable. It can use
 ORT-private helpers and cover implementation details that are inappropriate for an external contract.
 
-The conformance suite should be a second layer:
+The EP op conformance suite should be a second layer:
 
 | Layer | Purpose | Dependencies |
 | --- | --- | --- |
 | `onnxruntime_provider_test` | In-tree provider and operator regression testing | ORT-private libraries and helpers |
-| `onnxruntime_ep_conformance_test` | Portable EP operator conformance | Public ORT APIs and released case data |
-
-During migration, an `OpTester` or `ModelTester` case may remain the authoring source while tooling exports an
-equivalent portable case. Over time, reusable cases should have one canonical data-driven definition consumed by
-both test layers where practical.
+| `ep_op_conformance_test_runner` | Portable EP operator conformance | Public ORT APIs and released case data |
 
 ## Case ownership and storage
 
-Canonical ORT and contrib-op case definitions should live in the ORT repository, for example:
-
-```text
-onnxruntime/test/ep_conformance/
-  cases/
-    onnx/
-    contrib/
-  schemas/
-    case.schema.json
-    provider-profile.schema.json
-    report.schema.json
-  tools/
-    generate_cases.py
-  runner/
-```
+ORT owns the canonical cases, the producer tools, the shared execution and comparison code, and migration
+verification. The suite lives under `onnxruntime/test/ep_op_conformance/`: definitions in `definitions/`, the
+generator in `tools/create_cases_from_json.py`, and the C++ library and runner under `src/`. The private exporter is in
+`unittest_util/ep_op_conformance_export.cc` and `base_tester`. The formats below describe the pilot's bounded scope;
+they are not formal JSON Schemas. Broader formats and kit publication remain future work.
 
 Standard ONNX cases should reuse or derive from ONNX backend test data where practical. ORT owns cases for ORT contrib
 operators and generic ORT EP behavior.
 
-Generated `.onnx` models and large tensor datasets do not normally need to be checked in. ORT CI and release jobs can
-generate them into a conformance-kit archive. A model should be checked in only when its exact serialized form is
-part of the test or generation is not reasonably deterministic.
+Generated models, tensors, and manifests are immutable derived outputs, never a second hand-maintained golden corpus.
+Producer CI should freeze concrete bytes and generation seeds and verify repeatability. Check in exact serialized
+models only when serialization itself matters or deterministic generation is impractical. Keep authored expected
+values; a CPU or plugin fetch must not silently replace them.
 
 Provider repositories own their profiles and implementation-specific tests. For example:
 
 ```text
-webgpu-ep/tests/conformance/
+webgpu-ep/tests/ep_op_conformance/
   provider-profile.json
 ```
 
-## Case representation
+## Case representation and authorship
 
-A simple single-operator case can use a compact declarative representation containing:
+A JSON definition is the readable source of a case. The generated manifest indexes the case for execution; it is not
+another authored test.
 
-- Stable case identifier.
-- Operator domain, name, and opset version.
-- Input and output names, types, shapes, and values.
-- Operator attributes.
-- Comparison policy.
-- Required capabilities or environmental constraints.
-- Execution requirements such as complete assignment to the target EP.
+```text
+existing C++ test -> exporter (offline) -> review and check in --> JSON definition
+new case ---------------------------------------------------------> JSON definition
 
-For example:
-
-```json
-{
-  "id": "ai.onnx.Add.opset14.float32.broadcast",
-  "operator": {
-    "domain": "",
-    "type": "Add",
-    "opset": 14
-  },
-  "inputs": [
-    {"name": "A", "type": "float32", "shape": [2, 3], "values": [1, 2, 3, 4, 5, 6]},
-    {"name": "B", "type": "float32", "shape": [3], "values": [10, 20, 30]}
-  ],
-  "outputs": [
-    {"name": "C", "type": "float32", "shape": [2, 3], "values": [11, 22, 33, 14, 25, 36]}
-  ],
-  "comparison": {
-    "rtol": 0.0001,
-    "atol": 0.00001,
-    "nan_equal": true
-  },
-  "execution": {
-    "require_target_ep": true,
-    "allow_cpu_fallback": false
-  }
-}
+JSON definition
+  -> generator
+  -> model.onnx + tensors + case.json
+  -> conformance host + EP profile
+  -> report
 ```
 
-The release generator wraps such a case in a valid ONNX model. The runner passes serialized model bytes to a normal
-ORT session, so the test exercises graph capability discovery and compilation as well as execution.
+Both paths reach runnable cases only through the generator; CI never runs the exporter. See
+[Migrating C++ tests](../../../../onnxruntime/test/ep_op_conformance/docs/MIGRATING_TESTS.md).
 
-Complex graphs, control flow, functions, external data, malformed models, and tests where exact protobuf structure
-matters may use packaged `.onnx` models directly. Large or shared tensor values may use ONNX backend-test-style
-`test_data_set_*` directories rather than inline values.
+### Definition format
+
+A definition describes cases that each build a model of one node, in one domain, with typed attributes. Expected
+outputs are always authored: generation never runs an EP to obtain them. The generator rejects anything it can't
+represent exactly, rather than approximating it: unknown fields, other data types, missing optional inputs, graphs of
+more than one node, expected errors, custom checks, and repeated runs. Definitions have no version field, because only
+the generator in the same source tree reads them. The
+[definition format](../../../../onnxruntime/test/ep_op_conformance/docs/DEFINITION_FORMAT.md) defines the fields and
+their rules.
+
+Case IDs name a semantic variant, not a position, and are provider-neutral. They stay stable, because profiles
+maintained outside ORT refer to them. The [case ID convention](../../../../onnxruntime/test/ep_op_conformance/docs/TEST_CONTRACTS.md#case-ids) defines their syntax.
+
+### Generated cases
+
+A generated case is a directory with a manifest (`case.json`), an ONNX model, and named TensorProto files for each
+dataset's inputs and expected outputs. The
+[runnable case artifacts](../../../../onnxruntime/test/ep_op_conformance/docs/TEST_CONTRACTS.md#runnable-case-artifacts)
+contract defines them. The design choices behind it:
+
+- **Fail closed.** Unknown fields, unknown versions, missing files, malformed tensors, and duplicate names are errors.
+  Paths must stay inside the case directory, even after symlink resolution.
+- **One source for each fact.** The model holds the graph, attributes, opsets, and initializers. The tensor files hold
+  the data. The manifest holds the case ID, file paths, comparison policies, required nodes, and provenance, and does
+  not repeat values.
+- **Names, not positions.** Tensors are matched to model inputs and outputs by name, not by file name or order.
+- **One run per dataset.** There is no run-count field or repeated-run protocol.
+- **Dense float32 only.** Tensors are named, inline, and dense, with no external data. Other data types, sparse
+  tensors, and optional values are not implemented yet.
+- **Domains are preserved.** The loaded runtime must provide the schemas and kernels for the model's domains and
+  opsets.
+
+### C++ exporter
+
+The exporter is an offline migration tool; CI never runs it. A test opts in by calling
+`ConfigEpOpConformanceExport(json_path, id)` on its `OpTester`. The exporter captures the test once, after building
+the model and preparing the feeds but before running it on each EP, and writes one JSON definition only if the test
+passes. The test then continues as before, including its later assertions.
+
+The exporter accepts a test only if the generator would rebuild exactly the same model from the definition, and
+rejects anything else rather than approximating it. The README's
+[supported subset](../../../../onnxruntime/test/ep_op_conformance/docs/MIGRATING_TESTS.md#supported-subset) lists what it accepts.
+EPs that the test excludes or restricts are reported, so the migration can record them as profile skips.
+
+These checks stop a supported export from silently weakening the test. They cannot find assertions made after
+`Run()` or `GetFetches()`, or EP-dependent guards in the test source; the migration review must check those. The
+[migration guide](../../../../onnxruntime/test/ep_op_conformance/docs/MIGRATING_TESTS.md)
+describes how a test is migrated.
 
 ## Execution semantics
 
-For an ordinary operator conformance case, the runner should:
+Each case runs under settings that make a pass meaningful for the EP under test:
 
-1. Load or register the requested plugin EP and select a device.
-2. Apply the requested EP options.
-3. Create a session with CPU fallback disabled through `session.disable_cpu_ep_fallback`, unless the CPU EP is
-   itself the target.
-4. Load the generated or packaged model.
-5. Require the target EP to accept the nodes specified by the case.
-6. Run every input dataset.
-7. Compare every output according to the case's comparison policy.
-8. Record diagnostics without changing the defined outcome.
+- **No CPU fallback.** For any EP other than CPU, CPU fallback is disabled.
+- **Assignment is verified.** Each required node must be assigned to the target EP, and an assignment to any other EP
+  fails the case.
+- **The authored graph runs.** Graph optimizations are disabled. Transformations that still run, such as layout
+  transformation, cannot make a missing node pass. Shape and type inference is strict, as in `OpTester`, so a
+  conflict with the model's declared shapes or types fails.
+- **Each dataset runs once**, on one session per case.
 
-Disabling CPU fallback is essential. A correct result produced by the CPU EP does not demonstrate conformance of the
-target EP. The exception is the CPU reference run, where the CPU EP is the target: there is nothing to fall back
-from, and ORT rejects a session that disables CPU fallback while nodes are assigned to the CPU EP.
+The [execution and comparison](../../../../onnxruntime/test/ep_op_conformance/docs/TEST_CONTRACTS.md#execution-and-comparison) contract defines the exact protocol.
 
-Cases that intentionally test partial graph assignment must state their assignment requirements explicitly. They
-should be classified separately from single-operator correctness cases.
+Disabling CPU fallback is essential: a correct result produced by the CPU EP says nothing about the target EP. When
+the CPU EP is itself the target, there is nothing to fall back from, and ORT rejects a session that disables CPU
+fallback while nodes are assigned to the CPU EP.
+
+Assignment checks and successful execution prove that ORT dispatched the nodes to the EP, not how the EP used its
+hardware. The pilot rejects any assignment to another EP. Cases that intentionally allow partial assignment would need
+an explicit, per-node contract, classified separately from strict cases; they must not let an EP use CPU helpers in
+general.
+
+Session creation is the only part that depends on the EP. The library's `EpCaseRunner` does the rest and passes each
+host the session settings to apply:
+
+| Target | Host and setup | Fallback and assignment |
+| --- | --- | --- |
+| Built-in CPU | `onnxruntime_provider_test` conformance host, with `OpTester`'s CPU factory | CPU fallback stays enabled; nodes must be on `CPUExecutionProvider` |
+| Other built-in EP | `onnxruntime_provider_test` conformance host, with `OpTester`'s `DefaultXxxExecutionProvider()` factory | CPU fallback disabled; nodes must be on the EP's canonical name |
+| Plugin EP | Standalone runner: register the library, enumerate `GetEpDevices`, select a device, and call `AppendExecutionProvider_V2` | CPU fallback disabled; nodes must be on the EP name the plugin reports |
+
+Legacy provider-bridge DLLs are not plugin EP libraries and must not be registered as such. A missing EP or device
+fails the run; the host never substitutes CPU. The runtime and EP must still be compatible: one set of cases does not
+imply one universal runtime package.
 
 ## Result semantics
 
-Each selected case should produce exactly one result:
+Each selected case passes, fails, or is skipped, and two principles apply:
 
-- `PASS`: The target EP executed the required graph and all outputs matched.
-- `FAIL`: Output mismatch, or the target EP did not execute the required graph.
-- `SKIP`: The provider profile says the case is not expected to run, with a documented reason.
+- **Skips are declared.** A case is skipped only when the EP profile excludes it, with a reason. If the profile
+  doesn't skip a case and the EP won't run it, the case fails. Wildcard skips are not supported, because they hide
+  coverage loss.
+- **A run can't pass without testing anything.** Setup errors, invalid cases or profiles, an empty selection, and a
+  run in which every case is skipped all fail.
 
-A skip is legitimate only when the provider profile says so. If the profile does not skip a case and the target EP
-will not run it, that is a failure.
-
-A skip should identify a stable case ID, a reason, and preferably a tracking issue. Broad wildcard skip lists
-should be discouraged because they obscure coverage loss.
-
-If no compatible device is available, the run fails rather than reporting every case as skipped.
+A passing run covers only the selected cases; migration review must still verify every C++ test in the target set.
+The [CLI and results](../../../../onnxruntime/test/ep_op_conformance/docs/TEST_CONTRACTS.md#cli-and-results) contract defines the statuses, the report, and the exit codes.
 
 ## Comparison semantics
 
-The case owns the default comparison policy. The policy may specify:
+Each case owns its comparison policy: absolute and relative tolerances, and whether NaN matches NaN. The comparator
+requires each output to have exactly the expected type and shape, without broadcasting or conversion. The
+[execution and comparison](../../../../onnxruntime/test/ep_op_conformance/docs/TEST_CONTRACTS.md#execution-and-comparison) contract defines the acceptance formula and the precision of
+each step. The design choices behind it:
 
-- Exact comparison.
-- Absolute and relative tolerances.
-- NaN and infinity handling.
-- Type-specific rules.
-- Ordering rules where the operator permits multiple valid orders.
+- The comparator tests the acceptance condition directly, so a NaN cannot pass by failing an inverted mismatch check.
+- The finite-value arithmetic matches `OpTester`'s float32 policy, so migrated tests keep their tolerances.
+  `OpTester` also accepts an actual infinity where positive `FLT_MAX` is expected; the suite deliberately doesn't, so
+  migrating a test that relies on that needs review.
+- More data types will need per-tensor types and type-specific comparison that preserves integer precision.
+  Mixed-type inputs and outputs must not pass through float32 storage.
+- Type-specific rules, ordering rules for operators with several valid output orders, and custom checks are added
+  when a migration needs them.
 
-A provider may define a narrow override when implementation precision requires it. Every override should include a
-reason and should be visible in the report. Provider-wide tolerance inflation should not be supported.
+An EP may need a looser tolerance for some cases where its precision requires it. Such overrides go in its EP
+profile, per case, with a reason; they appear in the report and are reviewed like skips. Provider-wide tolerance
+inflation is not acceptable. The override format is defined when the first migration needs it.
 
-## Provider profile
+## EP profiles
 
-A provider profile defines test expectations rather than replacing the EP's runtime capability implementation. It
-may contain:
+A profile selects an EP's setup and declares its reviewed exclusions. It never supplies alternate models, expected
+values, or checks, and it must not become a second implementation of the EP's `GetCapability()`. The
+[EP profile](../../../../onnxruntime/test/ep_op_conformance/docs/TEST_CONTRACTS.md#ep-profiles) contract is
+the single definition of the format.
 
-- Plugin registration name and selected EP name.
-- Device selection and EP options.
-- Supported domains, opsets, data types, and optional features.
-- Case tags to include or exclude from a particular environment.
-- Documented skips, each with a reason.
-- Narrow comparison overrides.
+Profiles contain nothing specific to a platform or machine, so one profile serves an EP on every platform. The plugin
+library's location differs by platform and installation, so it is a runner argument (`--ep-library`), like the
+runtime's. There are two kinds of profile:
 
-The runner uses the profile to distinguish an expected lack of support from a regression in the provider's declared
-support surface.
+- **Plugin EP profiles**, read by the standalone runner. The runner registers the library, enumerates `GetEpDevices()`,
+  keeps the devices whose EP name matches the profile's `ep_name`, and appends the selected one with
+  `AppendExecutionProvider_V2`. No matching device is an error, never a CPU substitution or a skip.
+- **Built-in EP profiles**, read by the `onnxruntime_provider_test` conformance host. It creates EPs with `OpTester`'s
+  factories and uses built-in EP profiles only for their skips. Built-in EP profiles cannot contain plugin fields.
+
+Profiles don't accept tolerance overrides yet (see [Comparison semantics](#comparison-semantics)). Capability
+declarations and tags would need future explicit contracts.
 
 ## Distribution
 
-An ORT release should publish a versioned conformance kit, for example:
+The suite is distributed as source: a versioned EP op conformance kit, packaged from an ORT source tree by
+`tools/package_kit.py`. EP implementers build the runner from the kit; they don't need an ORT source build, private
+libraries, or the producer tools. Prebuilt runners, built from the kit's commit, may be offered for tested platforms,
+but are not required for every release.
 
-```text
-onnxruntime-ep-conformance-<ORT_VERSION>/
-  bin/
-    onnxruntime_ep_conformance_test
-  cases/
-    onnx/
-    contrib/
-  schemas/
-  examples/
-  VERSION
-```
+The kit contains the generated cases, the runner and library sources with ORT's public headers, build files, and
+documentation; its [README](../../../../onnxruntime/test/ep_op_conformance/KIT_README.md) lists them and describes
+building and running the runner. Definitions, Python tools and their tests, and CI scripts stay in the repository.
 
-The native runner is platform-specific. The generated case archive and schemas should be platform-neutral.
+Building the kit needs C++20, CMake, and the public dependencies it downloads, whose checksums are pinned. Running the
+built runner needs only the cases, a profile, a compatible runtime and EP, and their native dependencies. Offline
+dependency acquisition is not required yet.
 
-An external EP should test against at least:
+### Versioning and compatibility
 
-- The minimum ORT release it supports.
-- The current ORT release used for packaging.
-- An ORT `main` or nightly conformance kit as an early-warning lane.
+The runner and the cases are supported only as a pair from the same commit. Definitions and case manifests therefore
+need no format versioning; the manifests' `schema_version` is planned for removal, and unknown fields stay rejected.
+EP profiles and reports do cross kit versions, because EP implementers keep profiles in their own repositories
+and external tools parse reports. They keep `schema_version`, and they are the formats that need a compatibility
+policy.
 
-## Dynamic plugin usage
+A kit supports the ORT version it was packaged from and later versions. Its runner requires a runtime that supports
+the ORT API version of its headers, and its cases may use operator versions that earlier runtimes don't support. An
+external EP should test against at least:
 
-A native dynamically loaded plugin could be tested as follows:
+- The minimum ORT release it supports, with that release's kit.
+- The current ORT release.
+- An ORT `main` or nightly kit, as an early warning.
 
-```powershell
-onnxruntime_ep_conformance_test `
-  --ep-library .\onnxruntime_providers_webgpu.dll `
-  --registration-name webgpu_plugin `
-  --ep-name WebGpuExecutionProvider `
-  --cases .\cases `
-  --provider-profile .\provider-profile.json `
-  --report .\results.json
-```
+Runner binaries are platform-specific; cases and contracts are platform-neutral. Source availability does not
+establish portability to untested platforms. Kit CI currently builds the kit on Windows x64.
 
-The registration name is chosen by the caller and identifies the loaded library. The EP name is the one the factory
-reports, and selects which provider from that library to use. The runner should use public plugin registration,
-device discovery, session creation, and execution APIs.
+Kits packaged in pull request CI exercise the release-preparation path, but they are not published. Release and
+nightly ownership, version policy, publication, and platform coverage are follow-up work.
 
-## Static plugin usage
+## Deferred hosts
 
-A prebuilt executable cannot discover a statically linked plugin, so validating static linkage requires a runner the
-EP repository builds itself. Whether that runner is needed is an open question below. If it is adopted, ORT would
-also publish a small runner SDK or CMake target that allows an EP repository to supply static factory registration:
+Browser/Wasm execution and a native static-linkage host are deferred. Future hosts must use the same cases and
+checks, without separately authored expected outputs or weaker result rules. The native hosts don't validate ORT Web
+assembly, browser loading, static registration, or parity between static and dynamic builds, so existing browser
+coverage must not be removed on the strength of native results.
 
-```cmake
-find_package(onnxruntime_ep_conformance CONFIG REQUIRED)
+## Provenance
 
-add_executable(webgpu_ep_conformance static_ep_registration.cc)
-target_link_libraries(
-  webgpu_ep_conformance
-  PRIVATE
-    onnxruntime::ep_conformance_runner
-    webgpu_ep_static
-)
-```
+A generated case records its definition file in `source`, and a definition exported from C++ adds `migrated_from`
+with the original test's suite and name. Results carry the case's `source` unchanged. This is not a complete
+reproducibility record. Published reports and kits should also record the suite and format revisions, source commit,
+generator version, runtime and EP versions, the selected device and environment, and the case selection. Unknown EP
+provenance stays unknown rather than being guessed.
 
-This executable should consume the same case archive and produce the same report as the dynamic runner. Static and
-dynamic linkage must not create separate conformance definitions.
+## Dependencies and CI
 
-The shared runner core must therefore stay on the public API boundary. The prebuilt dynamic executable could
-technically link ORT-private test libraries, since ORT builds and distributes it as a self-contained binary, but the
-same core has to be consumable by an EP repository building the static form. Requiring private ORT headers or
-libraries there would couple that repository to ORT's source layout and private C++ ABI.
+| Stage | Dependencies |
+| --- | --- |
+| Generation | Python, NumPy, and ONNX. Exporting a C++ test to JSON needs ORT's private test build, and is an offline migration step. |
+| Build | C++20, CMake, public ORT headers, nlohmann JSON, and matching ONNX and protobuf headers and libraries. A kit build downloads these, with pinned checksums. |
+| Execution | The built runner or test binary, the cases, a profile, the runtime, the plugin EP if any, and their native dependencies. No source checkout, Python, generator, or private ORT test libraries. |
 
-## WebAssembly and browser usage
+### CI responsibilities
 
-`onnxruntime-web` cannot use the native dynamic-plugin executable. A JavaScript or browser runner should load the same
-portable cases, invoke the statically registered WebGPU plugin through ORT Web, and produce results with the same
-schema and outcome rules.
+Existing EP workflows run the cases on their EPs, in their applicable runtime lanes, using their source-built runtime
+and EPs. They keep their normal checkout, Python and build tools, native dependencies, and devices. CPU is a target
+like any other. Built-in and plugin EPs use the same cases, assignment rules, and comparator. There is no central
+matrix of all EPs duplicating those workflows. Lanes that only compile don't provide execution coverage.
 
-Browser-specific scheduling, test sharding, and artifact loading are host concerns. They must not change the meaning
-of `PASS`, `FAIL`, or `SKIP`.
+Checks of the shared infrastructure run once, in one designated workflow, not in every EP lane. They cover
+generation, case validation, comparison, the kit build, plugin setup, assignment and fallback rejection, and skip and
+error handling. They need a limited sample plugin: the CPU EP supports almost every operator, so it can't show that an
+unsupported node fails rather than falling back. The exporter's tests also run in source CI.
 
-## Report format
+Workflow triggers must route changes to the cases, the producers, the runner, profiles, and the relevant public APIs
+to the lanes that run them.
 
-Reports should be machine-readable and include enough provenance to reproduce a run:
+### Building the runner and generating cases
 
-- Report schema version.
-- Conformance-suite and ORT versions.
-- EP name and version.
-- Dynamic or static registration mode.
-- Device and relevant environment information.
-- Provider profile hash.
-- Per-case result, skip reason, duration, and diagnostics.
-- Summary counts by result, domain, operator, opset, and data type.
+The main ORT build builds the standalone runner when `onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER=ON`. It builds
+the same sources as a kit build, against the same public API: the parent build supplies the public ONNX, protobuf,
+and JSON targets, without private ORT libraries, a second dependency-fetch stack, or a second runner implementation.
 
-The report should make newly skipped cases easy to detect in CI.
+This in-repository runner build exists for the plugin EPs built in this repository, such as the CUDA and WebGPU
+plugins. Their lanes already build ORT and the plugin, so building the runner alongside reuses the build's
+dependencies and takes seconds; building it from a kit would fetch and build them again. Plugin EPs maintained
+outside the repository use a kit. When the in-repository plugin EPs move out, the in-repository runner build and its
+header staging can be removed. ORT's build will then need only the EP op conformance library, for the
+`onnxruntime_provider_test` conformance host.
 
-## Migration approach
+The runner needs dynamic library loading and ONNX model loading, so static-only and minimal runtimes can't use it;
+WebAssembly needs a separate host. Cross-compilation and Android and iOS deployment of the runner are not enabled or
+validated yet. The build rejects these configurations with errors that say which case applies.
 
-### Phase 1: Define the contract
+Building the runner does not register an EP run with CTest; plugin lanes invoke the runner directly with an explicit
+runtime, profile, cases, and report path. The library's and runner's unit tests are registered with CTest.
 
-- Define case, provider-profile, and report schemas.
-- Implement a public-API-only native runner for dynamic plugin EPs.
-- Enforce CPU-fallback prevention.
-- Convert a small representative set of ONNX and contrib operators.
-- Run those cases against CPU to validate the cases themselves, and against at least one plugin EP.
+Builds with unit tests generate the cases by default (`onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES`), into the
+test binary's `testdata/ep_op_conformance`, using the build's Python environment. Lanes that build and test in
+separate jobs carry that directory to the test job. Generation writes fresh output each time, with no cache or
+incremental update, and doesn't run an installed ORT to produce expected values. Generated files are never edited by
+hand. Negative test fixtures stay separate from the canonical cases.
 
-### Phase 2: Connect existing test infrastructure
+Pull requests generate from their own definitions and generator, never from a mutable archive of `main` or a cache.
+Keep reports and logs even on failure, with the case selection, revisions, runtime and profile, and the available
+plugin and device provenance.
 
-- Add an export path from suitable `OpTester` and `ModelTester` cases.
-- Generate conformance cases in CI and verify deterministic output.
-- Produce a coverage map from existing provider tests to conformance case IDs.
-- Keep `onnxruntime_provider_test` authoritative until converted cases demonstrate parity.
+### Kit and plugin validation
 
-### Phase 3: Publish and consume release kits
+Kit validation uses a shared runtime and a limited sample plugin built from the same revision and configuration. It
+reuses an existing source build rather than adding a full ORT build for this purpose: the Windows x64 CPU workflow
+packages the kit from its build, and the infrastructure workflow it calls downloads the kit, runtime, and sample plugin
+by immutable artifact ID.
 
-- Publish native runners and platform-neutral case archives with ORT releases.
-- Add a nightly kit for ORT `main`.
-- Add a static-runner SDK or CMake package, if a native static-linkage runner is adopted.
-- Integrate the conformance kit into an external plugin EP repository.
+The infrastructure workflow checks out the same commit for its scripts and tests, and builds the kit outside that
+checkout; it does not use a prebuilt runner. It keeps configure, build, and test logs even on failure, and reuses the
+canonical cases and the native comparison rather than a second corpus or validation framework.
 
-### Phase 4: Expand coverage and hosts
+The sample plugin supports equal-shape float32 Mul, including scalar and initializer inputs, but not Add. The tests
+check that:
 
-- Migrate broadly reusable operator cases.
-- Add browser/Wasm execution of the same cases.
-- Add conformance coverage reporting to ORT and EP CI.
-- Retain implementation-specific tests in their owning repositories.
+- Supported Mul cases pass, with their nodes assigned to the plugin.
+- A Mul case with a wrong expected value fails comparison.
+- An unskipped Add case fails at session creation, because CPU fallback is disabled.
+- A skipped Add case, with its reason, coexists with passing Mul cases.
+- Invalid libraries and devices, malformed cases and profiles, and all-skipped selections produce their intended
+  failure or error, not merely any nonzero exit code.
+- Unmatched skips appear in `unmatched_skips`.
 
-## Initial success criteria
+A missing runtime dependency must not satisfy a negative test. The sample plugin isn't expected to support the growing
+set of cases, and its failures are never skipped automatically. It runs only with its matching runtime, and proves the
+harness's behavior, not WebGPU or GPU execution.
 
-- One case definition runs against CPU and a dynamically loaded plugin EP.
-- The same case detects and fails unexpected CPU fallback.
-- Dynamic and static forms of one plugin produce equivalent results.
-- An external EP repository can run a conformance kit without an ORT source checkout.
-- Results distinguish failures from skips and record why each case was skipped.
-- Existing provider coverage can be mapped to stable conformance case IDs without an all-at-once migration.
+The [workstream](test_ownership_and_conformance_workstream.md#work-packages) owns the deliverables, workflow changes,
+and completion checks, and describes the current CI wiring.
 
-## Open questions
+## Migration
 
-- What should the runner be built on? Candidates are a new public-API-only C++ runner as sketched here,
-  `onnx_test_runner` extended with plugin EP registration, or a Python suite over the existing plugin registration
-  APIs. `onnx_test_runner` already ships, consumes ONNX backend test data, and supports disabling CPU fallback, but
-  links private ORT libraries. A Python suite has no build barrier for external consumers but covers native dynamic
-  loading only.
-- Is a native static-linkage runner needed at all? The static-linkage consumer is `onnxruntime-web`, which requires a
-  browser runner regardless, so a native static host may be a hypothetical consumer.
-- Should canonical simple cases use JSON, protobuf, Python source, or another representation?
-- Which ONNX backend cases can be consumed directly without duplication?
-- What public mechanism best proves target-EP assignment when partial assignment is allowed?
-- How should capability profiles express operator attributes and shape constraints without duplicating
-  `GetCapability()`?
-- Should contrib-op cases ship in the default kit or a separate ORT-extension bundle?
-- Which runner artifacts should be included in each ORT package and release channel?
-- How should tensor data shared across cases be deduplicated?
-- How should large datasets be versioned and distributed?
-- What compatibility promise applies to case, provider-profile, and report schema versions?
-- How should randomized or generated inputs remain deterministic and reproducible?
-- What is the minimum representative set of operators and data types needed before using the suite as an extraction
-  prerequisite?
+The [migration plan](migration_plan.md) describes how CI lanes are made ready to run the cases, how tests are
+migrated and verified, and in what order.
+
+## Remaining design work
+
+- Identify the generic C++ tests in the migration target set and their applicable EP lanes, and verify migration
+  equivalence against them.
+- Add the data types and checks that concrete migrations need, expected-error stages, and explicit rules for partial
+  assignment.
+- Define the compatibility policy for EP profiles and reports, and finalize provenance and deterministic
+  generation checks.
+- Remove `schema_version` from case manifests. Definitions don't have it.
+- Define release artifacts, dependency packaging, large-data distribution, and later hosts separately.

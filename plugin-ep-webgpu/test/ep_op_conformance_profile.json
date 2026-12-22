@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "kind": "plugin",
+  "ep_name": "WebGpuExecutionProvider",
+  "registration_name": "WebGpuExecutionProvider",
+  "options": {"enableInt64": "1", "preferredLayout": "NCHW", "storageBufferCacheMode": "disabled"}
+}

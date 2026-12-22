@@ -26,10 +26,12 @@ jobs:
     with:
       # Only build arm64 for CPU
       # Also run a Release build on Xcode 16 for legacy-toolchain coverage.
+      # The Release build also builds the EP op conformance runner and runs its unit tests, to cover the runner on
+      # macOS; no EP runs the cases through it here.
       matrix_include: >-
         [
           {"machine": "arm64", "target": "arm64", "build_config": "Debug"},
-          {"machine": "arm64", "target": "arm64", "build_config": "Release"},
+          {"machine": "arm64", "target": "arm64", "build_config": "Release", "ep_op_conformance_runner": true},
           {"machine": "arm64", "target": "arm64", "build_config": "Release", "xcode_version": "16"}
         ]
       python_version: "3.14"

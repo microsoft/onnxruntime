@@ -1,194 +1,272 @@
 # Workstream `test-conformance`: Test Ownership and Operator Conformance
 
-Status: Working plan
+Status: In progress. See [Implementation status](#implementation-status).
 
 [WebGPU EP extraction overview](../webgpu_ep_extraction.md)
 
 ## Objective
 
-Preserve WebGPU regression coverage during extraction, assign every test to its long-term owner, and establish a
-portable operator conformance layer that an external provider repository can run through public ORT interfaces.
+Move the repository's generic operator tests to an EP op conformance suite: portable cases that every EP runs with the
+same models, data, and checks. The suite runs on built-in EPs in their existing CI lanes and on plugin EPs through a
+standalone runner that uses only public ORT APIs. CPU is the first EP to run it, not the end state.
 
-The repository move must not wait for every reusable ORT test to be converted to a new format. It must wait until all
-existing coverage is accounted for and continues to run against the isolated or external provider.
+Before the WebGPU EP is extracted, every WebGPU-applicable generic operator test must be migrated. This is the
+[WebGPU parity gate](#webgpu-parity-gate). Migration of the remaining generic tests continues after extraction.
 
-The detailed general-purpose conformance design is in
-[Execution Provider Operator Conformance Suite](ep_operator_conformance_design.md).
+The primary external audience is EP implementers. They build the runner from an EP op conformance kit, without an ORT
+checkout, an ORT source build, or private libraries. Building the kit may use Python; running the cases needs neither
+Python nor the kit's sources. Prebuilt runners are optional.
+
+Provider-specific tests are out of scope. The `provider-isolation` workstream owns their inventory, classification,
+relocation, and extraction gate; see [Provider-specific tests](#provider-specific-tests).
+
+Related documents:
+
+- [Execution Provider Operator Conformance Suite](ep_operator_conformance_design.md): the design of the cases, hosts,
+  comparison, and CI.
+- [Migration plan](migration_plan.md): the EP lane inventory, the work to make each lane run the cases, and how and
+  in what order tests are migrated.
+- [EP op conformance README](../../../../onnxruntime/test/ep_op_conformance/README.md): build and execution commands.
+
+## Implementation status
+
+**Status last reviewed:** 2026-12-14.
+
+Use **Planned**, **In progress**, **Blocked**, or **Done**. On the default branch, **Done** means the changes are
+merged and the required validation is complete. An implementing pull request may mark its milestone **Done** once its
+other changes are approved and its validation has passed, keeping the pull request link. Keep progress updates here;
+the sections below define requirements.
+
+| Milestone | Status | Remaining work |
+| --- | --- | --- |
+| EP op conformance library, runner, and `onnxruntime_provider_test` conformance host | Done ([#33928](https://github.com/microsoft/onnxruntime/pull/33928)) | |
+| Exporter and JSON case generation | Done ([#33928](https://github.com/microsoft/onnxruntime/pull/33928)) | |
+| [1. Main-build integration](#1-main-build-integration) | Done ([#33928](https://github.com/microsoft/onnxruntime/pull/33928)) | |
+| [2. Kit and plugin validation CI](#2-kit-and-plugin-validation-ci) | Done ([#33928](https://github.com/microsoft/onnxruntime/pull/33928)) | |
+| [3. Existing EP CI adoption](#3-existing-ep-ci-adoption) | In progress | Built-in EPs run the cases in every lane that runs `onnxruntime_provider_test`, and the Windows WebGPU plugin lane runs them through the runner. The CUDA plugin lanes, the browser, and no-exception lanes remain; see the [migration plan](migration_plan.md#lane-readiness). |
+| [4. Incremental generic migration](#4-incremental-generic-migration) | In progress | The pilot tests (`SoftmaxOperator.Simple`, `SoftmaxOperator.ThreeAndFourDimsLastAxis`, `TransposeOpTest.TwoDim`) and the float32 variants of `MathOpTest.Mul_float` and `MathOpTest.Add_Broadcast_Axis` are migrated; see the [migration plan](migration_plan.md#migration). |
+| [5. WebGPU parity gate](#5-webgpu-parity-gate) | Planned | |
+| [6. Broader migration and kit publication](#6-broader-migration-and-kit-publication) | Planned | Kit publication and release ownership are not yet established. |
 
 ## Terminology
 
 | Term | Meaning |
 | --- | --- |
-| Conformance suite | The portable operator cases together with their execution and result semantics |
-| Conformance kit | The versioned artifact published with an ORT release, containing cases, schemas, and a runner |
-| Case archive | The platform-neutral conformance cases and schemas within a conformance kit |
-| Provider profile | An EP's declared support surface, options, skips, and comparison overrides, supplied when running the conformance suite |
+| EP op conformance suite | The portable operator cases, together with how they are executed and how results are checked |
+| Definition | A checked-in JSON description of one or more cases; the single canonical source of a migrated case |
+| Generated case | A case directory generated from a definition: an ONNX model, tensor data, and a manifest. Never edited by hand |
+| Conformance host | A program that runs the cases through the EP op conformance library: the `onnxruntime_provider_test` conformance host for built-in EPs, and the standalone runner for plugin EPs |
+| EP op conformance kit | A distribution containing the generated cases, the runner and library sources with ORT's public headers, build files, and documentation. It supports the ORT version it is packaged from and later versions |
+| EP profile | An EP's setup options and its reviewed case exclusions. It cannot change expected outputs |
+| Migration target set | The generic C++ operator tests to migrate, with their variants and assertions, including tests added or changed during migration |
+| Preserved coverage | Execution and assertions equivalent to the original C++ test, in every applicable EP lane where it ran |
 
 ## Desired end state
 
-- Every current WebGPU-related test has a stable owner and destination.
-- No test disappears merely because its implementation moves repositories.
-- Existing tests run against the plugin path before the legacy provider path is removed.
-- WebGPU-specific implementation tests live with the provider.
-- Portable operator correctness cases remain ORT-owned and are distributed in a versioned conformance kit.
-- Generic plugin contract and ORT integration tests remain in ORT.
-- Static and shared provider forms run equivalent operator cases and result rules.
-- CPU fallback cannot produce a false pass.
+- Every supported built-in EP runs the suite in its applicable CI lanes. All EPs use one set of cases, and each EP's
+  exclusions are explicit and reviewed.
+- Plugin EPs run the same cases with the same checks through the standalone runner.
+- ORT owns one set of cases and one implementation of loading, execution, and comparison, shared by CPU, built-in, and
+  plugin EPs. EPs differ only in setup and declared support, not in models, data, or assertions.
+- CPU is a conformance subject like any other EP, not only a reference.
+- Each case has one canonical source. A test stays in C++ until it is migrated; then its JSON definition replaces it.
+  No test is maintained in both forms.
+- EPs other than CPU must run each required node themselves: CPU fallback fails the case, and required node
+  assignment is checked through public ORT APIs.
+- Existing EP workflows run the cases for their EPs, in their normal environments. Checks of the shared
+  infrastructure run once, not in every EP lane.
+- ORT publishes a versioned kit for each release, so external CI can run the cases independently.
+- The WebGPU parity gate is met before extraction, and the remaining generic tests are migrated afterwards.
+
+Native dynamic hosts come first. Browser/Wasm and native static-linkage hosts are deferred.
 
 ## Test classification
 
-Create an inventory covering C++, JavaScript/TypeScript, Python, package, browser, and CI-only tests. Assign each test
-one primary class:
+The migration target set is the repository's generic C++ operator tests, not only tests under WebGPU directories. It
+includes the shared ONNX and contrib operator tests under the CPU and contrib directories, and tests added or changed
+during migration.
+
+Decide whether a test applies to an EP from where its nodes actually ran, not from a passing test: `OpTester` may have
+skipped the EP or run the node on CPU.
+
+Each test has one long-term owner:
 
 | Class | Long-term owner | Examples |
 | --- | --- | --- |
-| Portable operator conformance | ORT | ONNX and contrib operator semantics, type and shape combinations |
-| WebGPU-specific implementation | WebGPU repository | Shaders, Dawn behavior, device limits, caches, provider options, and EP-specific operator behavior |
+| Portable operator conformance | ORT, through this workstream | ONNX and contrib operator semantics, type and shape combinations |
+| WebGPU-specific implementation | WebGPU repository, through `provider-isolation` | Shaders, Dawn behavior, device limits, caches, provider options, and EP-specific operator behavior |
 | ORT/plugin integration | ORT | Registration, session integration, loading errors, generic lifecycle |
 | Host integration | Owning host repository | ORT Web module assembly, generic Node loading, package-host behavior |
-| Temporary legacy | Explicitly recorded | Existing private ORT test retained while equivalent portable or provider-owned coverage is being established |
 
-Each inventory entry should record:
+Until a generic test is migrated, its C++ form remains the canonical source.
 
-- Current test and CI lane.
-- Behavior protected.
-- Current provider path.
-- Classification and future owner.
-- Planned destination or conformance case ID.
-- Replacement status.
-- Required platforms or devices.
-- Tracking issue for temporary legacy coverage.
+### Provider-specific tests
 
-While JSEP and the native WebGPU EP coexist, `onnxruntime-web` runs one browser test list against both. The same
-suite executes against JSEP in the default and `./all` bundles and against the native WebGPU EP in the `./webgpu` and
-`./jspi` bundles, selected when the bundle is built. Which implementation a browser test exercises is therefore a
-property of the CI lane, not of the test, and does not change the test's class, owner, or destination. Record the
-provider path per lane, and treat the JSEP lane as following JSEP removal rather than this extraction.
+The `provider-isolation` workstream owns the inventory, classification, relocation, and extraction gate for
+provider-specific tests: `onnxruntime/test/providers/webgpu`, `onnxruntime/test/webgpu`, and provider-specific browser
+tests. See its [Test relocation](../provider_isolation_and_repository_migration/provider_isolation_and_repository_migration_workstream.md#test-relocation)
+section. This workstream supplies the [coverage continuity rules](#coverage-continuity-rules) that apply to every
+moved or replaced test.
 
-Classification is a prerequisite for deleting or moving tests, not for beginning other workstreams.
+When a migrated generic test also makes provider-specific assertions, record their owner rather than dropping them.
 
-A temporary legacy test is not a permanent ownership category. Its inventory entry must identify the intended final
-class, replacement test or conformance case, tracking issue, and removal criteria. It remains blocking until the
-replacement runs in all required lanes, after which the legacy test is removed.
+### Browser lanes
 
-## Regression protection before extraction
+While JSEP and the native WebGPU EP coexist, `onnxruntime-web` runs one browser test list against both. Which
+implementation a bundle uses, and which bundles the browser suite runs, is described in the JSEP migration doc's
+[bundle map](../../onnxruntime_web_jsep_to_webgpu_ep_migration.md#41-current-bundle--export-map-jswebpackagejson) and
+[implementation status](../../onnxruntime_web_jsep_to_webgpu_ep_migration.md#11-implementation-status). Which
+implementation a browser test exercises is therefore a property of the CI lane, not of the test, and does not change
+the test's class or owner. Record the implementation each lane exercises, and treat JSEP lanes as following JSEP
+removal rather than this extraction.
 
-Before the source move:
+## Migrating a test
 
-- Run existing WebGPU operator tests through the plugin adapter path.
-- Disable or detect CPU fallback for cases intended to validate WebGPU.
-- Preserve current platform and browser lanes or document an approved replacement. Some WebGPU web lanes are
-  currently non-blocking or build-only, so preserving them does not by itself establish a gate.
-- Establish baseline results for the consumers listed in
-  [WebGPU EP Repository Extraction](../webgpu_ep_extraction.md).
-- Make isolated-tree tests blocking before removing their in-tree originals.
-- Verify package installation and execution for existing Python, NuGet, Node, and Web consumers as applicable.
-
-An existing private ORT test may remain temporarily authoritative if it executes the isolated provider. Conversion to
-the portable conformance format can continue after extraction.
-
-## WebGPU-specific test migration
-
-Tests move with the provider when they validate implementation choices rather than portable operator semantics.
-Likely categories include:
-
-- WGSL generation and shader compilation.
-- Dawn backend selection and integration.
-- Device features, limits, and adapter behavior.
-- Buffer, pipeline, and query caching.
-- Provider options and diagnostics.
-- `GPUDevice` and `GPUBuffer` WebGPU-specific interop behavior.
-- Device loss and WebGPU-specific lifetime behavior.
-- Performance regressions and implementation-specific workarounds.
-- Plugin package contents and installation.
-
-The `provider-isolation` workstream owns the physical relocation and external CI. This workstream defines the
-classification and verifies that replacement coverage is equivalent.
-
-## Conformance MVP
-
-The initial conformance milestone should be deliberately bounded. It needs to prove the contract required for safe
-extraction, not complete migration of ORT's operator test suite.
-
-[Execution Provider Operator Conformance Suite](ep_operator_conformance_design.md) owns the runner, schemas, and
-result semantics. This extraction requires that suite to deliver:
-
-- A representative set of cases chosen from the current WebGPU support surface, with enough diversity to exercise
-  capability discovery, model loading, execution, output comparison, profile-declared skips, and fallback detection.
-- Execution of that set against WebGPU in both shared and static forms, checked against the expected outputs the
-  cases carry.
-- A versioned artifact the external provider repository can run without an ORT source checkout.
+The EP op conformance
+[migration guide](../../../../onnxruntime/test/ep_op_conformance/docs/MIGRATING_TESTS.md)
+describes how to migrate a generic C++ test and what a reviewer checks. A migration pull request adds the JSON definitions and
+deletes the C++ test in the same change, under the [coverage continuity rules](#coverage-continuity-rules).
 
 ## Coverage continuity rules
 
-- A test may be deleted only after its replacement is blocking in the required CI lanes.
-- A moved test must protect the same behavior and platforms unless a reduction is explicitly approved.
-- Forking a shared ORT helper transfers the behavior it implements to the provider. Where that behavior was covered
-  only incidentally by tests of another consumer, the inventory entry must record whether existing coverage follows
-  the fork or new provider-side coverage is required.
-- Keep the inventory current while extraction is in progress. New WebGPU tests must be classified when added, and CI
-  should detect test files or registrations missing from the inventory where practical.
+- A test may be deleted only after its replacement is blocking in every CI lane where the test ran, not only in
+  WebGPU lanes. Tests that don't apply to WebGPU keep their C++ form until they are migrated.
+- A moved or replaced test must protect the same behavior on the same platforms, unless a reduction is explicitly
+  approved.
+- Forking a shared ORT helper transfers the behavior it implements to the provider. If that behavior was covered only
+  incidentally by tests of another consumer, the migration review decides whether existing coverage follows the fork
+  or new provider-side coverage is needed.
+- Track tests added to or changed in the migration target set throughout migration, and identify which apply to
+  WebGPU before extraction. CI should expose untracked tests where practical.
+- Case IDs identify semantic variants and stay stable when source tests are reordered. Generated cases are never
+  edited independently of their definitions.
+- Compilation-only and non-blocking lanes are not evidence of runtime coverage. Browser, package, and
+  implementation-specific lanes keep their coverage; results from native lanes do not justify reducing them.
 
 ## Work packages
 
-1. **Inventory and classification:** enumerate tests and produce the ownership map.
-2. **Plugin-path baseline:** run existing cases through the adapter and close fallback blind spots.
-3. **WebGPU-specific relocation:** move provider-owned tests into the isolated staging root.
-4. **Conformance schemas and runner:** implement the public execution and reporting contract.
-5. **Representative case conversion:** convert a bounded extraction-gate set.
-6. **External CI integration:** run existing and conformance coverage against clean provider artifacts.
-7. **Coverage reporting:** detect newly skipped cases.
+The [design](ep_operator_conformance_design.md#dependencies-and-ci) defines the CI architecture and requirements; these
+packages define deliverables and dependencies. Package numbers do not imply a strict order, and are distinct from the
+design's migration phases. Progress is tracked in [Implementation status](#implementation-status).
 
-Inventory, runner design, and provider-specific relocation can proceed concurrently. Static runner validation depends
-on the `plugin-boundary` workstream's static registration facility.
+### 1. Main-build integration
+
+**Deliverables:** build the standalone runner from the main [CMake entry](../../../../cmake/CMakeLists.txt) with
+`onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER=ON`, using the parent build's public dependency targets, and enable it
+in the [Windows x64 CPU workflow](../../../../.github/workflows/windows_x64_release_build_x64_release.yml). The CPU EP
+runs the cases through the `onnxruntime_provider_test` conformance host, not the runner.
+
+**Dependencies:** the design's
+[build and generation requirements](ep_operator_conformance_design.md#building-the-runner-and-generating-cases).
+
+**Completion:** direct-target and workflow builds pass, and the infrastructure workflow receives the main build's
+outputs.
+
+### 2. Kit and plugin validation CI
+
+**Deliverables:** an infrastructure workflow that reuses the Windows x64 CPU build's outputs to validate the kit and
+the runner with the example plugin, without another full ORT build.
+
+**Dependencies:** package 1's outputs. The infrastructure workflow is called from the same workflow run, with a `needs`
+dependency on the producer, and downloads the outputs by immutable artifact ID; `needs` cannot span workflow runs.
+
+**Completion:** on Windows x64, the kit builds outside the ORT checkout and passes the
+[plugin validation scenarios](ep_operator_conformance_design.md#kit-and-plugin-validation), including supported cases
+and intended negative outcomes, with build diagnostics retained. This proves the kit can be consumed and the harness
+behaves correctly. It does not prove release publication or WebGPU parity.
+
+### 3. Existing EP CI adoption
+
+**Deliverables:** run the suite on every supported built-in EP in its existing runtime lanes. Lanes that already run
+`onnxruntime_provider_test` need only the generated cases and, for EPs that don't support a case, a skip with a reason
+in the EP's built-in EP profile. Plugin lanes run the standalone runner with a plugin EP profile. The
+[migration plan](migration_plan.md) lists the lanes and hosts, and the work for each.
+
+**Dependencies:** package 1's build and generation. Adoption need not wait for package 2. For each EP, establish its
+owner, lanes and devices, profile and options, reviewed exclusions, and remaining work. Add hosts only for concrete
+lane needs.
+
+**Completion per lane:** the cases run blocking and meet the design's
+[CI requirements](ep_operator_conformance_design.md#ci-responsibilities): artifacts reach the test job, target
+assignment is verified, fallback is prohibited, and the workflow triggers cover the lane. Runner lanes keep the
+[report](../../../../onnxruntime/test/ep_op_conformance/docs/TEST_CONTRACTS.md#cli-and-results). The
+[Linux WebGPU workflow](../../../../.github/workflows/linux_webgpu.yml) only builds, so it is not execution evidence.
+
+### 4. Incremental generic migration
+
+**Deliverables:** migrate generic C++ tests to JSON definitions, deleting each C++ test in the same change. Extend the
+suite with focused tests as concrete migrations need.
+
+**Dependencies:** each migrated test's lanes must already run the suite blocking (package 3); this is the migration
+plan's [per-test rule](migration_plan.md#the-per-test-rule). The exporter and trial exports may proceed earlier, with
+the C++ test remaining canonical. The [migration plan](migration_plan.md#migration) describes the order.
+
+### 5. WebGPU parity gate
+
+**Deliverables:** meet the [WebGPU parity gate](#webgpu-parity-gate).
+
+**Dependencies:** WebGPU lane adoption (package 3) and the WebGPU-applicable migrations (package 4). It does not depend
+on other EPs' adoption or on unrelated migrations.
+
+### 6. Broader migration and kit publication
+
+**Deliverables:** continue migrating the remaining generic tests after the WebGPU milestone. Publish immutable kit
+previews, then release and nightly kits, using package 2's validated packaging, with optional prebuilt runners.
+
+**Dependencies:** kit publication does not depend on completed migration. Publication and release ownership remain to
+be established. Static-linkage hosts and an SDK are deferred.
 
 ## Interfaces with other workstreams
 
 ### Plugin boundary and Web/Wasm integration
 
-- Requires dynamic and static provider registration entry points.
-- Supplies fallback detection and parity gates.
-- Keeps generic plugin contract tests in ORT.
+- `plugin-boundary` supplies registration, device discovery, and lifetime contracts for dynamic and static plugin EPs.
+- `test-conformance` supplies the portable cases and the execution, assignment, fallback, and comparison
+  requirements.
+- The workstreams must agree how the suite runs statically registered EPs, and which host-specific checks remain
+  separate.
 
 ### Provider isolation and repository migration
 
-- Supplies the test ownership map and required destinations.
-- Requires standalone provider artifacts and CI environments.
-- Moves provider profiles and implementation tests with the provider.
-
-### Node plugin migration
-
-- Supplies Node package installation and execution coverage for the consumer dispositions.
-- Reuses portable cases where practical but keeps Node host-loading behavior in the Node workstream.
+- `provider-isolation` owns the inventory, classification, relocation, and extraction gate for provider-specific tests,
+  and supplies provider artifacts, test targets, and CI environments.
+- `test-conformance` owns the generic operator tests and supplies the coverage continuity rules.
 
 ## Extraction gates
 
-Extraction may proceed when:
+### WebGPU parity gate
 
-- Every existing WebGPU-related test is inventoried and classified.
-- Existing blocking behavior continues to run against the isolated provider.
-- WebGPU-specific tests have moved or have blocking equivalent coverage.
-- ORT integration tests cover dynamic and static registration contracts.
-- The conformance MVP runs a representative set against shared and static WebGPU.
-- CPU fallback produces a failure for cases requiring WebGPU assignment.
-- Existing supported consumers pass installation and execution tests.
-- Remaining temporary legacy tests have owners and removal criteria.
+This workstream's gate for extraction is met when:
 
-Complete conversion of all suitable `OpTester` and `ModelTester` cases is not an extraction gate. Loss of current
-tested behavior is an extraction blocker.
+- Every WebGPU-applicable generic operator test in the migration target set, including tests added or changed up to
+  extraction, is migrated with all of its variants and assertions.
+- Each migrated case runs, blocking, in every applicable WebGPU lane, including native plugin lanes that run the
+  isolated or external plugin.
+- Target assignment is checked and CPU fallback is prohibited.
+- The kit runs independently of the ORT source tree, private test binaries, and Python.
+
+The following do not count toward the gate: exported or generated cases that don't run, a representative subset,
+continued execution in a private test binary, skips for missing suite functionality, and weakened checks. A missing
+variant or an assertion the suite cannot represent blocks the gate.
+
+The gate does not require migrating generic tests that don't apply to WebGPU; their existing coverage stays intact.
+The `provider-isolation` workstream's gates for provider-specific tests apply separately. Loss of any applicable
+existing coverage blocks extraction.
 
 ## Completion criteria
 
-- The ownership inventory contains no unclassified tests and remains current through the extraction cutover.
-- The external provider CI protects WebGPU-specific behavior and current operator coverage.
-- ORT publishes and consumes a usable conformance kit.
-- Static and dynamic WebGPU reports are comparable and expose coverage regressions.
-- Temporary legacy coverage is either removed or tracked with explicit exit criteria.
-- Continued conformance expansion no longer requires coordinated provider source changes.
+- Every supported built-in EP runs the suite in its applicable CI lanes; CPU alone is not complete adoption.
+- The [WebGPU parity gate](#webgpu-parity-gate) is met before extraction.
+- Every generic C++ operator test in the repository has been migrated, with preserved coverage for its applicable EPs
+  and lanes, including tests added or changed during migration.
+- ORT publishes immutable kits. Each bundles the runner source with the cases generated from the same commit, and
+  records its runtime requirements and provenance.
+- CPU, built-in, and plugin EPs share case data and checks; no EP has its own expected outputs or validation path.
 
 ## Open questions
 
-- What exact current test set defines the extraction regression baseline?
-- What additional reporting is needed for cases that intentionally permit partial graph assignment?
-- Which browser tests can consume the same portable cases without changing semantics?
-- Which test generators should remain in ORT, move, or be copied?
+- Which CI checks best expose tests added to or changed in the migration target set?
+- Which upcoming migrations need more data types, bounded validators, expected-error stages, or partial assignment?
+- What compatibility policy should EP profiles and run reports follow across kit versions? Definitions and
+  generated cases need none, because the runner and cases ship together.
+- Which later hosts, such as the browser, can reuse the portable cases without changing their meaning?
