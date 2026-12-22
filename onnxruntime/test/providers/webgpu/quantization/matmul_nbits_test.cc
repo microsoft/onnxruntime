@@ -555,7 +555,10 @@ TEST(WebGpuMatMulNBitsTest, FP16DecodeDP4APreservesSmallActivationScale) {
     int64_t k;
     float weight_scale;
   };
-  for (const auto& test_case : {Case{"MatMulNBits", "DP4AMatMulNBitsKParallelProgram", 128, 1024.0f},
+  const auto standalone = vendor == "intel"
+                              ? Case{"MatMulNBits", "DP4AMatMulNBitsKParallelProgram", 4224, 32.0f}
+                              : Case{"MatMulNBits", "DP4AMatMulNBitsKParallelProgram", 128, 1024.0f};
+  for (const auto& test_case : {standalone,
                                 Case{"MatMulNBitsQLoRA", "DP4AMatMulNBitsQLoRADownKParallel", 2048, 128.0f},
                                 Case{"MatMulNBitsMlp", "DP4AFusedMlpDecode", 128, 512.0f}}) {
     SCOPED_TRACE(test_case.op);
@@ -603,6 +606,40 @@ TEST(WebGpuMatMulNBitsTest, FP16DecodeDP4APreservesSmallActivationScale) {
     const auto logs = testing::internal::GetCapturedStderr();
     EXPECT_NE(logs.find(test_case.dispatch), std::string::npos) << logs;
   }
+}
+
+TEST(WebGpuMatMulNBitsTest, FP16DecodeIntelUsesFloatMatMulAtK4096) {
+  auto provider = DefaultWebGpuExecutionProvider();
+  ASSERT_NE(provider, nullptr);
+  const auto& context = webgpu::WebGpuContextFactory::GetContext(provider->GetDeviceId());
+  if (context.AdapterInfo().vendor != std::string_view{"intel"} ||
+      !context.DeviceHasFeature(wgpu::FeatureName::ShaderF16) ||
+      !context.DeviceHasFeature(wgpu::FeatureName::Subgroups)) {
+    GTEST_SKIP() << "Requires an Intel adapter with FP16 and subgroups.";
+  }
+
+  constexpr int64_t k = 4096, n = 1024, block_size = 32, blocks = k / block_size;
+  OpTester test("MatMulNBits", 1, kMSDomain);
+  test.AddAttribute<int64_t>("K", k);
+  test.AddAttribute<int64_t>("N", n);
+  test.AddAttribute<int64_t>("block_size", block_size);
+  test.AddAttribute<int64_t>("accuracy_level", 4);
+  test.AddInput<MLFloat16>("A", {1, 1, k}, InlinedVector<MLFloat16>(k, MLFloat16(1.0f)));
+  test.AddInput<uint8_t>("B", {n, blocks, 16}, InlinedVector<uint8_t>(n * k / 2, 0x99), true);
+  test.AddInput<MLFloat16>("scales", {n, blocks}, InlinedVector<MLFloat16>(n * blocks, MLFloat16(1.0f / k)), true);
+  const InlinedVector<MLFloat16> output(n, MLFloat16(1.0f));
+  test.AddOutput<MLFloat16>("Y", {1, 1, n}, output.data(), output.size());
+  test.SetOutputAbsErr("Y", 0.0f);
+  test.SetOutputRelErr("Y", 0.0f);
+
+  SessionOptions options;
+  options.session_log_severity_level = static_cast<int>(logging::Severity::kINFO);
+  ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  testing::internal::CaptureStderr();
+  test.Config(options).ConfigEp(std::move(provider)).RunWithConfig();
+  const auto logs = testing::internal::GetCapturedStderr();
+  EXPECT_NE(logs.find("Starting program \"MatMulNBits["), std::string::npos) << logs;
+  EXPECT_EQ(logs.find("Starting program \"DP4AMatMulNBits"), std::string::npos) << logs;
 }
 
 TEST(WebGpuMatMulNBitsTest, FusedMlpDP4AWeightFormatsAndRows) {

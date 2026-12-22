@@ -388,7 +388,8 @@ Status ApplyMatMulNBits(const Tensor* a, const Tensor* b, const Tensor* scales, 
                         const uint32_t weight_index, const Tensor* weight_index_indirect, uint32_t override_M,
                         DP4AQuantizedInput* quantized_input,
                         const Tensor* lora_t, const Tensor* lora_b, const Tensor* lora_a_transposed,
-                        Tensor* lora_a_output, const Tensor* lora_b_scales, const Tensor* lora_a_scales) {
+                        Tensor* lora_a_output, const Tensor* lora_b_scales, const Tensor* lora_a_scales,
+                        bool active_qlora_base) {
   TensorShape b_shape({N_op, K_op});
   MatMulComputeHelper helper;
   ORT_RETURN_IF_ERROR(helper.Compute(a->Shape(), b_shape, false, true));
@@ -505,10 +506,14 @@ Status ApplyMatMulNBits(const Tensor* a, const Tensor* b, const Tensor* scales, 
                                           weight_index_indirect, nullptr, lora_t, lora_b, lora_b_scales);
   }
 
+  // On Intel, input quantization plus the DP4A dispatch is slower for small standalone FP16 decode projections.
+  const bool prefer_float_decode = !active_qlora_base && !has_qlora_up && M == 1 && dispatch_M == 1 &&
+                                   K <= 4096 && nbits == 4 && block_size == 32 && y->IsDataType<MLFloat16>() &&
+                                   context.AdapterInfo().vendor == std::string_view{"intel"};
   // On FP32 only GPUs and Qualcomm GPUs, integer math is faster than FP32 therefore always use DP4A independent of
   // length of M. DP4A Q2 path now supports custom zero points via a 1024-entry LUT (4 zero-point sections × 256 byte
   // values).
-  if (!has_qlora_down &&
+  if (!has_qlora_down && !prefer_float_decode &&
       CanApplyDP4AMatrixMatMulNBits(context, accuracy_level, block_size, N, K, static_cast<uint32_t>(nbits),
                                     components_a, M, has_weight_idx_indirect, y, single_weight_matrix)) {
     return ApplyDP4AMatrixMatMulNBits(a, b, scales, zero_points, bias, batch_count, M, dispatch_M, N, K, block_size,

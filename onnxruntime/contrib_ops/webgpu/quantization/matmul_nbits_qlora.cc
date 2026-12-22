@@ -361,7 +361,8 @@ class MatMulNBitsQLoRA final : public WebGpuKernel {
     }
     auto base = context.CreateGPUTensor(y->DataType(), y->Shape());
     ORT_RETURN_IF_ERROR(ApplyMatMulNBits(x, w, s, nullptr, nullptr, k, n, 32, accuracy_level, 4, context, &base, 0,
-                                         nullptr, 0, quantized_x));
+                                         nullptr, 0, quantized_x, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                         /*active_qlora_base=*/true));
     return ApplyQLoRAOutput(context, &base, &t, bq, bs, y);
   }
 

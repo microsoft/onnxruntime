@@ -173,7 +173,8 @@ Status ApplyMatMulNBits(const Tensor* a, const Tensor* b, const Tensor* scales, 
                         uint32_t override_M = 0, DP4AQuantizedInput* quantized_input = nullptr,
                         const Tensor* lora_t = nullptr, const Tensor* lora_b = nullptr,
                         const Tensor* lora_a_transposed = nullptr, Tensor* lora_a_output = nullptr,
-                        const Tensor* lora_b_scales = nullptr, const Tensor* lora_a_scales = nullptr);
+                        const Tensor* lora_b_scales = nullptr, const Tensor* lora_a_scales = nullptr,
+                        bool active_qlora_base = false);
 
 }  // namespace webgpu
 }  // namespace contrib
