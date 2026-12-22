@@ -3367,6 +3367,7 @@ def gqa_split_decode_rejected_test_cases():
         "local_window": replace(base, local_window_size=128),
         "softcap": replace(base, softcap=50.0),
         "interleaved_rope": replace(base, rotary_interleaved=True),
+        "query_seqlens": replace(base, has_query_seqlens=True),
     }
     yield from cases.items()
 
@@ -3503,6 +3504,7 @@ class TestGQASplitDecode(unittest.TestCase):
 
         with scoped_env_var("ORT_GQA_SPLIT_DECODE", "1"):
             info = get_attention_kernel_debug_info(run)
+        self.assertIn("SdpaKernel=", info)
         self.assertNotIn("SplitDecode=1", info)
 
     @staticmethod
