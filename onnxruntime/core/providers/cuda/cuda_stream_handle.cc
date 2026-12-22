@@ -118,6 +118,20 @@ std::unique_ptr<synchronize::Notification> CudaStream::CreateNotification(size_t
 void CudaStream::Flush() {
   auto* stream = static_cast<cudaStream_t>(GetHandle());
 
+  // The calling thread can have another device selected, as no SetDeviceFn is registered for a stream we don't own.
+  // The handle can also be null, which is the default stream of the selected device.
+  const int device_id = GetDevice().Id();
+  int prev_device_id = device_id;
+  const bool switch_device = cudaGetDevice(&prev_device_id) == cudaSuccess && prev_device_id != device_id;
+  if (switch_device) {
+    CUDA_CALL_THROW(cudaSetDevice(device_id));
+  }
+  auto restore_device = gsl::finally([switch_device, prev_device_id]() {
+    if (switch_device) {
+      static_cast<void>(cudaSetDevice(prev_device_id));
+    }
+  });
+
   // A stream can't be synchronized while a CUDA graph is being captured on it. That is only possible for a stream we
   // don't own (external or EP level unified stream). The EP synchronizes it when the capture ends.
   if (!own_stream_) {

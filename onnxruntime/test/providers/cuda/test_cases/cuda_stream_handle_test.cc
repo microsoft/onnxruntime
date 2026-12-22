@@ -58,7 +58,7 @@ class CudaBorrowedStreamTest : public ::testing::Test {
 TEST_F(CudaBorrowedStreamTest, FlushWaitsForPendingWork) {
   std::atomic<bool> done{false};
   const auto slow_work = [](void* data) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
     static_cast<std::atomic<bool>*>(data)->store(true);
   };
   ASSERT_EQ(cudaLaunchHostFunc(cuda_stream_, slow_work, &done), cudaSuccess);
