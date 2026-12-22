@@ -44,10 +44,16 @@ Status PadProgram::GeneratePackedByteShaderCode(ShaderHelper& shader) const {
   }
   const auto& output = shader.AddOutput("output", ShaderUsage::None);
 
+  // SetByOffset takes the four elements as vec4<bool> for bool and as vec4<u32> for uint8 and int8.
+  // The setter generated for a segmented output does not convert its argument, so the types must
+  // match. GetByOffset returns vec4<bool> for bool and the packed u32 word for uint8 and int8.
+  const bool is_bool = Outputs()[0].var_type == ProgramVariableDataType::Boolx4;
+
   // The constant value is already reduced to its byte on the host. output_size is not 0 here, and
   // this form of the word count cannot overflow.
   shader.MainFunctionBody() << shader.GuardAgainstOutOfBoundsWorkgroupSizes("(uniforms.output_size - 1u) / 4u + 1u")
-                            << "  var value = vec4<u32>(uniforms.constant_value);\n";
+                            << (is_bool ? "  var value = vec4<bool>(uniforms.constant_value != 0u);\n"
+                                        : "  var value = vec4<u32>(uniforms.constant_value);\n");
 
   if (!dim_value_zero_) {
     const auto& data_indices = shader.AddIndices("data_indices");
@@ -124,18 +130,16 @@ Status PadProgram::GeneratePackedByteShaderCode(ShaderHelper& shader) const {
          << "  return input_offset;\n"
          << "}\n";
 
-    // GetByOffset returns the packed u32 word for uint8 and int8, and vec4<bool> for bool.
-    const bool is_bool = Inputs()[0].var_type == ProgramVariableDataType::Boolx4;
     const std::string input_word = data->GetByOffset("input_offset / 4u");
     if (word_aligned_) {
       // The four output elements are the four elements of one input word, or all take the constant value.
       shader.MainFunctionBody() << "  let input_offset = get_input_offset(global_idx * 4u);\n"
                                 << "  if (input_offset != USE_CONSTANT_VALUE) {\n"
-                                << "    value = " << (is_bool ? "vec4<u32>(" : "unpack4xU8(") << input_word << ");\n"
+                                << "    value = " << (is_bool ? input_word : MakeString("unpack4xU8(", input_word, ")")) << ";\n"
                                 << "  }\n";
     } else {
       const std::string input_element =
-          is_bool ? MakeString("u32(", input_word, "[input_offset % 4u])")
+          is_bool ? MakeString(input_word, "[input_offset % 4u]")
                   : MakeString("(", input_word, " >> ((input_offset % 4u) * 8u)) & 0xFFu");
       shader.MainFunctionBody() << "  for (var i = 0u; i < 4u; i++) {\n"
                                 << "    let output_offset = global_idx * 4u + i;\n"
