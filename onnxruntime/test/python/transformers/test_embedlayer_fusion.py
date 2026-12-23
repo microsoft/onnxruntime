@@ -106,6 +106,33 @@ class TestFusion(unittest.TestCase):
         os.remove(original_model_path)
         os.remove(optimized_model_path)
 
+    def test_embedlayer_fusion_without_layer_norm_bias(self):
+        """EmbedLayerNormalization requires beta, so a normalization without bias is not fused into it."""
+        for has_skip_layer_norm in (True, False):
+            with self.subTest(has_skip_layer_norm=has_skip_layer_norm):
+                model = create_gpt2_embedlayer(one_attention_node=True, has_skip_layer_norm=has_skip_layer_norm)
+                for node in model.graph.node:
+                    if "skip_layernorm_out" in node.output:
+                        node.input.remove("layernorm_bias")
+                original_model_path = "gpt2_embedlayer_no_layer_norm_bias.onnx"
+                optimized_model_path = "gpt2_embedlayer_no_layer_norm_bias_opt.onnx"
+
+                onnx.save(model, original_model_path)
+                optimized_model = optimize_model(original_model_path, model_type="gpt2")
+                optimized_model.save_model_to_file(optimized_model_path, use_external_data_format=False)
+
+                self.assertEqual(len(optimized_model.get_nodes_by_op_type("EmbedLayerNormalization")), 0)
+                self.assertEqual(len(optimized_model.get_nodes_by_op_type("SkipLayerNormalization")), 2)
+
+                ids = np.random.randint(low=1, high=7, size=(4, 8), dtype=np.int32)
+                outputs = [
+                    InferenceSession(path, providers=["CPUExecutionProvider"]).run(None, {"ids": ids})[0]
+                    for path in (original_model_path, optimized_model_path)
+                ]
+                np.testing.assert_allclose(outputs[1], outputs[0], rtol=1e-4, atol=1e-4)
+                os.remove(original_model_path)
+                os.remove(optimized_model_path)
+
 
 if __name__ == "__main__":
     unittest.main()
