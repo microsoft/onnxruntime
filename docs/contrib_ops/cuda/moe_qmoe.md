@@ -1174,6 +1174,31 @@ Blackwell 128×4 swizzled SF atom. The path is enabled when `sm_` is 120 or 121,
 native grouped GEMM while small-decode shapes still take the fused GEMV path; an A16 dense fallback
 runner covers batches routed away from native.
 
+#### Fused prompt kernel
+
+The grouped-GEMM path passes full-size tensors between its kernels: gather + quantize, FC1, SwiGLU + quantize, FC2. For
+the shapes it supports, `moe_nvfp4_prefill`
+([moe_nvfp4_prefill_sm120.cu](onnxruntime/contrib_ops/cuda/llm/moe_gemm/moe_nvfp4_prefill_sm120.cu)) replaces them:
+
+1. `QuantizeRowsNvfp4Kernel` quantizes every token once and keeps a single copy of it for all of its experts.
+2. `PlanTilesKernel` cuts the routes of each expert into tiles of at most 64.
+3. `ExpertTileKernel` computes FC1, SwiGLU and FC2 of a tile in one thread block per SM. The quantized rows and the
+   activation stay in shared memory; the weights stream through registers in 128-byte lines, one line ahead of the MMAs.
+
+The existing finalize kernel then combines the expert rows. The rounding points are those of the grouped path, so both
+give the same bits (`test_nvfp4_fused_prefill_matches_grouped_gemm`), and no tactic is profiled.
+
+It runs when the grouped GEMM would run natively and `hidden_size` is a multiple of 2048 and `inter_size` a multiple of
+512 with the tile fitting into shared memory (2048/512 today), SwiGLU is interleaved with alpha 1, beta 0 and no limit,
+there are no expert biases, and the input is not bound at an element offset. `ORT_ENABLE_NVFP4_FUSED_PREFILL` is 1 by
+default on SM 12.0 and 0 on SM 12.1, where the kernel has not been measured; the debug route name is
+`nvfp4_fused_prefill`. Whole operator on an RTX 5090 (one Qwen4-35B-A3B layer, 256 experts, top-8, tuned grouped GEMM):
+
+| rows | 64 | 256 | 1024 | 4096 | 8192 |
+|---|---:|---:|---:|---:|---:|
+| grouped GEMM, ms | 0.335 | 0.422 | 0.487 | 0.771 | 1.256 |
+| fused, ms | 0.280 | 0.313 | 0.374 | 0.598 | 0.901 |
+
 When the native path is unavailable (SM<120, disabled, or shape-unsupported), NVFP4 uses the
 dequant-to-A16 fallback ([§4.3](#43-dequant-to-a16-fallback)) for prefill / GEMV-unsupported shapes,
 and the **fused GEMV decode fast path** ([§4](#4-architecture-dispatch--kernel-paths)) for
