@@ -558,6 +558,8 @@ static std::shared_ptr<IExecutionProviderFactory> CreateWebGpuProviderFactory(
       ParseWebGpuContextConfig(config_options, weight_load_acceleration_mode);
   config.test_only_max_storage_buffer_binding_size = test_options.max_storage_buffer_binding_size;
   config.test_only_max_compute_workgroups_per_dimension = test_options.max_compute_workgroups_per_dimension;
+  config.test_only_max_compute_workgroup_size_x = test_options.max_compute_workgroup_size_x;
+  config.test_only_max_compute_invocations_per_workgroup = test_options.max_compute_invocations_per_workgroup;
 
   // Load the Dawn library and create the WebGPU instance.
   auto& context = WebGpuContextFactory::CreateContext(config);

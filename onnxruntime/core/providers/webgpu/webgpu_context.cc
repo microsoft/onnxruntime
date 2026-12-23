@@ -460,10 +460,18 @@ void WebGpuContext::Initialize(const WebGpuContextConfig& config, bool uses_bund
                   "maxStorageBuffersPerShaderStage exceeds the device limit");
       device_limits_.maxStorageBuffersPerShaderStage = max_storage_buffers_per_shader_stage_;
     }
-    // Test-only logical cap: the device keeps its real limit, only dispatch normalization sees the lower one.
+    // Test-only logical caps: the device keeps its real limits, only EP limit checks see the lower ones.
     if (test_only_max_compute_workgroups_per_dimension_ != 0) {
       device_limits_.maxComputeWorkgroupsPerDimension =
           std::min(device_limits_.maxComputeWorkgroupsPerDimension, test_only_max_compute_workgroups_per_dimension_);
+    }
+    if (test_only_max_compute_workgroup_size_x_ != 0) {
+      device_limits_.maxComputeWorkgroupSizeX =
+          std::min(device_limits_.maxComputeWorkgroupSizeX, test_only_max_compute_workgroup_size_x_);
+    }
+    if (test_only_max_compute_invocations_per_workgroup_ != 0) {
+      device_limits_.maxComputeInvocationsPerWorkgroup =
+          std::min(device_limits_.maxComputeInvocationsPerWorkgroup, test_only_max_compute_invocations_per_workgroup_);
     }
     // Align maxStorageBufferBindingSize down to minStorageBufferOffsetAlignment so that
     // buffer segment offsets are always properly aligned for WebGPU bind group creation.
@@ -1891,7 +1899,9 @@ WebGpuContext& WebGpuContextFactory::CreateContextImpl(const WebGpuContextConfig
                                                                     config.max_storage_buffer_binding_size,
                                                                     config.test_only_max_storage_buffer_binding_size,
                                                                     config.max_storage_buffers_per_shader_stage,
-                                                                    config.test_only_max_compute_workgroups_per_dimension));
+                                                                    config.test_only_max_compute_workgroups_per_dimension,
+                                                                    config.test_only_max_compute_workgroup_size_x,
+                                                                    config.test_only_max_compute_invocations_per_workgroup));
     it = contexts_->emplace(context_id, WebGpuContextFactory::WebGpuContextInfo{std::move(context), 0}).first;
 #if !defined(__wasm__)
     it->second.dawn_cache_interface = config.dawn_cache_interface;

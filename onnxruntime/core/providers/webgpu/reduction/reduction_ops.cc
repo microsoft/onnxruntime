@@ -252,9 +252,39 @@ Status ReduceNaiveProgram::GenerateShaderCode(ShaderHelper& shader) const {
     return Status::OK();
   }
   const auto& input = shader.AddInput("input", ShaderUsage::UseUniform | ShaderUsage::UseIndicesTypeAlias | ShaderUsage::UseValueTypeAlias);
+  const bool is_arg_max = reduce_op_type_ == ReduceOpType::ArgMax ||
+                          reduce_op_type_ == ReduceOpType::ArgMax_select_last_index;
+  const bool is_arg_min = reduce_op_type_ == ReduceOpType::ArgMin ||
+                          reduce_op_type_ == ReduceOpType::ArgMin_select_last_index;
+  const bool is_arg_reduce = is_arg_max || is_arg_min;
+  const auto input_var_type = Inputs()[0].var_type;
+  const bool is_float_arg_reduce =
+      is_arg_reduce &&
+      (input_var_type == ProgramVariableDataType::Float32 || input_var_type == ProgramVariableDataType::Float16);
   bool reduce_on_all_axes = no_op_with_empty_axes_ == false && axes_.empty();
-  std::string loop_header = code.loop_header_.find("first_element") == std::string::npos ? code.loop_header_ : "let first_element = " + input.GetByIndices("input_indices") + ";\n" + code.loop_header_ + "\n";
-  std::string loop_body = "let current_element: input_value_t = " + input.GetByIndices("input_indices") + ";\n" + code.loop_body_;
+  std::string loop_header;
+  std::string loop_body;
+  if (is_float_arg_reduce) {
+    // Use explicit IEEE NaN bit checks in f32 so fast-math shader backends (e.g. D3D12/FXC)
+    // do not turn (x >= NaN) into true when select_last_index is enabled.
+    const bool select_last_index = reduce_op_type_ == ReduceOpType::ArgMax_select_last_index ||
+                                   reduce_op_type_ == ReduceOpType::ArgMin_select_last_index;
+    shader.AdditionalImplementation()
+        << "fn is_nan(value: f32) -> bool {\n"
+        << "  return (bitcast<u32>(value) & 0x7fffffffu) > 0x7f800000u;\n"
+        << "}\n";
+    loop_header = "let first_element = f32(" + input.GetByIndices("input_indices") +
+                  ");\nvar best_element = first_element; var best_index = u32(0);\n";
+    loop_body = "let current_element = f32(" + input.GetByIndices("input_indices") +
+                ");\nif (!is_nan(current_element) && !is_nan(best_element) && current_element " +
+                (is_arg_max ? (select_last_index ? ">=" : ">") : (select_last_index ? "<=" : "<")) +
+                " best_element) { best_element = current_element; best_index = last_index; }\n";
+  } else {
+    loop_header = code.loop_header_.find("first_element") == std::string::npos
+                      ? code.loop_header_
+                      : "let first_element = " + input.GetByIndices("input_indices") + ";\n" + code.loop_header_ + "\n";
+    loop_body = "let current_element: input_value_t = " + input.GetByIndices("input_indices") + ";\n" + code.loop_body_;
+  }
   std::string loop_footer = code.loop_footer_;
   const auto input_rank = input.Rank();
   for (int i = 0, l = 0; i < input_rank; ++i) {
@@ -296,18 +326,58 @@ Status ReduceNaiveProgram::GenerateShaderCode(ShaderHelper& shader) const {
 }
 
 Status ReduceSharedProgram::GenerateShaderCode(ShaderHelper& shader) const {
-  const auto& input = shader.AddInput("_A", ShaderUsage::UseUniform | ShaderUsage::UseIndicesTypeAlias | ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
-  const auto& output = shader.AddOutput("output", ShaderUsage::UseUniform | ShaderUsage::UseIndicesTypeAlias | ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
+  const bool is_arg_max = reduce_op_type_ == ReduceOpType::ArgMax ||
+                          reduce_op_type_ == ReduceOpType::ArgMax_select_last_index;
+  const bool is_arg_min = reduce_op_type_ == ReduceOpType::ArgMin ||
+                          reduce_op_type_ == ReduceOpType::ArgMin_select_last_index;
+  const bool is_arg_reduce = is_arg_max || is_arg_min;
+  const bool select_last_index = reduce_op_type_ == ReduceOpType::ArgMax_select_last_index ||
+                                 reduce_op_type_ == ReduceOpType::ArgMin_select_last_index;
+  const auto usage = ShaderUsage::UseUniform | ShaderUsage::UseIndicesTypeAlias |
+                     ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias;
+  const auto& input = shader.AddInput("_A", usage);
+  const auto& output = shader.AddOutput("output", usage);
   const bool is_log_sum_exp = reduce_op_type_ == ReduceOpType::LogSumExp;
-  // f16 is accumulated in f32 so sums, sums of squares and products don't overflow f16's range.
-  const bool accumulate_in_f32 = is_log_sum_exp || Outputs()[0].var_type == ProgramVariableDataType::Float16;
-  const char* acc_type = accumulate_in_f32 ? "f32" : "output_value_t";
+  const auto input_var_type = Inputs()[0].var_type;
+  const bool is_float_arg_reduce =
+      is_arg_reduce &&
+      (input_var_type == ProgramVariableDataType::Float32 || input_var_type == ProgramVariableDataType::Float16);
+  // Arg reductions compare input values (promoted to f32 for f16 to use IEEE NaN bit checks)
+  // while producing indices in output_value_t.
+  // Non-arg f16 reductions accumulate in f32 so sums, sums of squares and products don't overflow f16's range.
+  const bool accumulate_in_f32 =
+      is_arg_reduce ? (input_var_type == ProgramVariableDataType::Float16)
+                    : (is_log_sum_exp || Outputs()[0].var_type == ProgramVariableDataType::Float16);
+  const char* acc_type = accumulate_in_f32 ? "f32" : (is_arg_reduce ? "_A_value_t" : "output_value_t");
   shader.AdditionalImplementation()
       << "alias acc_t = " << acc_type << ";\n"
       << "var<workgroup> aBestValues : array<acc_t, " << workgroup_size_ << ">;\n\n"
       << "fn DIV_CEIL(a : u32, b : u32) -> u32 {\n"
       << "  return ((a - 1u) / b + 1u);\n"
       << "}\n";
+  if (is_arg_reduce) {
+    shader.AdditionalImplementation()
+        << "var<workgroup> aBestIndices : array<u32, " << workgroup_size_ << ">;\n";
+    if (is_float_arg_reduce) {
+      // Use explicit IEEE bit checks rather than relying solely on floating-point NaN
+      // comparisons, which fast-math shader backends may optimize away.
+      shader.AdditionalImplementation()
+          << "fn is_nan(value: f32) -> bool {\n"
+          << "  return (bitcast<u32>(value) & 0x7fffffffu) > 0x7f800000u;\n"
+          << "}\n"
+          << "fn prefer(candidate: acc_t, index: u32, best: acc_t, best_index: u32) -> bool {\n"
+          << "  return !is_nan(candidate) && !is_nan(best) &&\n"
+          << "      (candidate " << (is_arg_max ? ">" : "<") << " best ||\n"
+          << "       (candidate == best && index " << (select_last_index ? ">" : "<") << " best_index));\n"
+          << "}\n";
+    } else {
+      shader.AdditionalImplementation()
+          << "fn prefer(candidate: acc_t, index: u32, best: acc_t, best_index: u32) -> bool {\n"
+          << "  return candidate " << (is_arg_max ? ">" : "<") << " best ||\n"
+          << "      (candidate == best && index " << (select_last_index ? ">" : "<") << " best_index);\n"
+          << "}\n";
+    }
+  }
 
   // Tree-reduces each invocation's bestValue across the workgroup. Afterwards aBestValues[0] holds
   // the result and is visible to every invocation.
@@ -350,6 +420,43 @@ Status ReduceSharedProgram::GenerateShaderCode(ShaderHelper& shader) const {
     shader.MainFunctionBody() << "let outputIndex = workgroup_idx;\n"
                               << "let offset = outputIndex * uniforms.reduceSize;\n"
                               << "let length = uniforms.reduceSize;\n";
+  }
+
+  if (is_arg_reduce) {
+    // Seed every lane from the first element: a leading NaN stays the incumbent,
+    // while later NaNs are ignored. Explicit indices preserve ties across lanes.
+    shader.MainFunctionBody() << "var bestIndex = 0u;\n"
+                              << "var bestValue = acc_t(" << input.GetByOffset("offset") << ");\n"
+                              << "for (var k = local_idx; k < length; k += " << workgroup_size_ << ") {\n"
+                              << "  let candidate = acc_t(" << input.GetByOffset("offset + k") << ");\n"
+                              << "  let candidateIndex = k;\n"
+                              << "  if (prefer(candidate, candidateIndex, bestValue, bestIndex)) {\n"
+                              << "    bestValue = candidate;\n"
+                              << "    bestIndex = candidateIndex;\n"
+                              << "  }\n"
+                              << "}\n"
+                              << "aBestValues[local_idx] = bestValue;\n"
+                              << "aBestIndices[local_idx] = bestIndex;\n"
+                              << "workgroupBarrier();\n"
+                              << "for (var interval = " << workgroup_size_ / 2
+                              << "u; interval > 0u; interval >>= 1u) {\n"
+                              << "  if (local_idx < interval) {\n"
+                              << "    let candidate = aBestValues[local_idx + interval];\n"
+                              << "    let candidateIndex = aBestIndices[local_idx + interval];\n"
+                              << "    if (prefer(candidate, candidateIndex, bestValue, bestIndex)) {\n"
+                              << "      bestValue = candidate;\n"
+                              << "      bestIndex = candidateIndex;\n"
+                              << "      aBestValues[local_idx] = bestValue;\n"
+                              << "      aBestIndices[local_idx] = bestIndex;\n"
+                              << "    }\n"
+                              << "  }\n"
+                              << "  workgroupBarrier();\n"
+                              << "}\n"
+                              << "if (local_idx == 0) {\n"
+                              << "  let outputValue = output_value_t(bestIndex);\n"
+                              << "  " << output.SetByOffset("outputIndex", "outputValue") << ";\n"
+                              << "}\n";
+    return Status::OK();
   }
 
   if (is_log_sum_exp) {
@@ -505,7 +612,20 @@ Status ReduceKernel<allow_multi_axes>::ComputeInternal(ComputeContext& context) 
       break;
     }
   }
-  bool use_naive_reduction = name_ == "ArgMin" || name_ == "ArgMax" || (reduce_size < 32 && output_size > 1024) ||
+  // Short rows can already expose enough parallelism across outputs; avoid the
+  // per-row workgroup and barrier overhead until the reduction is long enough.
+  // When output_size is already large, require a longer row before switching to
+  // per-row workgroups so barrier overhead does not outweigh coalescing gains.
+  constexpr size_t kArgMinMaxMinReduceSize = 256;
+  constexpr size_t kArgMinMaxLargeOutputMinReduceSize = 512;
+  constexpr size_t kArgMinMaxLargeOutputSize = 1024;
+  const bool is_arg_reduce = add_suffix;
+  const size_t arg_min_reduce_size =
+      output_size >= kArgMinMaxLargeOutputSize ? kArgMinMaxLargeOutputMinReduceSize : kArgMinMaxMinReduceSize;
+  const bool can_use_shared_arg_reduce =
+      is_arg_reduce && are_axes_innermost && !is_input_empty && reduce_size >= arg_min_reduce_size;
+  bool use_naive_reduction = (is_arg_reduce && !can_use_shared_arg_reduce) ||
+                             (reduce_size < 32 && output_size > 1024) ||
                              (!are_axes_innermost && reduce_size <= kReduceNaiveMaxReduceSize &&
                               output_size > kReduceNaiveMinOutputSize) ||
                              is_input_empty || input_tensor->Shape().NumDimensions() == 0;
@@ -619,10 +739,14 @@ Status ReduceKernel<allow_multi_axes>::ComputeInternal(ComputeContext& context) 
       return context.RunProgram(stage2);
     }
 
-    auto workgroup_size = output_size == 1 ? static_cast<uint32_t>(256) : static_cast<uint32_t>(WORKGROUP_SIZE);
+    const auto& limits = context.DeviceLimits();
+    const bool supports_256_workgroup =
+        limits.maxComputeWorkgroupSizeX >= 256u && limits.maxComputeInvocationsPerWorkgroup >= 256u;
+    const uint32_t workgroup_size =
+        (output_size == 1 && supports_256_workgroup) ? 256u : static_cast<uint32_t>(WORKGROUP_SIZE);
     const uint32_t total_workgroups = static_cast<uint32_t>(output_size);
     ReduceSharedProgram program(name_, reduce_op_type, workgroup_size, ReduceSharedStage::Single);
-    program.CacheHint(workgroup_size, static_cast<int>(ReduceSharedStage::Single))
+    program.CacheHint(select_last_index_, workgroup_size, static_cast<int>(ReduceSharedStage::Single))
         .AddInput({input_tensor, ProgramTensorMetadataDependency::TypeAndRank})
         .AddOutput({context.Output(0, output_shape), ProgramTensorMetadataDependency::TypeAndRank})
         .SetDispatchGroupSize(total_workgroups)
