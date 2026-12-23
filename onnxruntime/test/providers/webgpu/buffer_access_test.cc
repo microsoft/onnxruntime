@@ -449,32 +449,43 @@ class AtomicF16ViewProgram final : public Program<AtomicF16ViewProgram> {
 };
 
 TEST(WebGpuBufferAccessTest, AtomicF16CacheHitRejectsOddBufferViewOffset) {
+  auto bootstrap = DefaultWebGpuExecutionProvider();
+  ASSERT_NE(bootstrap, nullptr);
+  if (!WebGpuContextFactory::GetContext(0).DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
+    GTEST_SKIP() << "WebGPU adapter does not support shader-f16";
+  }
   RunViews({1.f}, {1.f}, [](webgpu::ComputeContext& context) {
     auto* output = context.Output(0, context.Input(0)->Shape());
     ORT_RETURN_IF_ERROR(context.CopyTensor(*context.Input(0), *output));
     auto f16_buf = context.CreateGPUTensor(DataTypeImpl::GetType<MLFloat16>(), TensorShape{8});
     context.FillZero(f16_buf);
-    // First dispatch populates the compiled pipeline cache with an even f16 view offset.
     auto make_atomic_f16_view = [&](uint32_t offset) {
       auto view = ProgramOutput::BufferView(&f16_buf, ProgramTensorMetadataDependency::TypeAndRank,
                                             TensorShape{4}, offset, /*component=*/1);
       view.is_atomic = true;
       return view;
     };
+    auto check_misaligned = [&]() {
+      AtomicF16ViewProgram misaligned_program;
+      misaligned_program.AddOutput(make_atomic_f16_view(/*offset=*/3))
+          .SetWorkgroupSize(1)
+          .SetDispatchGroupSize(1);
+      const Status misaligned_status = context.RunProgram(misaligned_program);
+      EXPECT_FALSE(misaligned_status.IsOK());
+      EXPECT_NE(misaligned_status.ErrorMessage().find("multiple of 2"), std::string::npos)
+          << misaligned_status.ErrorMessage();
+    };
+    // First dispatch populates the in-flight build with an even f16 view offset.
     AtomicF16ViewProgram aligned_program;
     aligned_program.AddOutput(make_atomic_f16_view(/*offset=*/2))
         .SetWorkgroupSize(1)
         .SetDispatchGroupSize(1);
     ORT_RETURN_IF_ERROR(context.RunProgram(aligned_program));
-    // Second dispatch hits the same pipeline cache key with an odd f16 view offset and must be rejected.
-    AtomicF16ViewProgram misaligned_program;
-    misaligned_program.AddOutput(make_atomic_f16_view(/*offset=*/3))
-        .SetWorkgroupSize(1)
-        .SetDispatchGroupSize(1);
-    const Status misaligned_status = context.RunProgram(misaligned_program);
-    EXPECT_FALSE(misaligned_status.IsOK());
-    EXPECT_NE(misaligned_status.ErrorMessage().find("multiple of 2"), std::string::npos)
-        << misaligned_status.ErrorMessage();
+    // Verify rejection while hitting the in-flight deferred build.
+    check_misaligned();
+    // Flush so the compiled pipeline is promoted into ProgramArtifact cache, then verify rejection again.
+    ORT_RETURN_IF_ERROR(context.FlushAndWaitChecked());
+    check_misaligned();
     return Status::OK();
   });
 }

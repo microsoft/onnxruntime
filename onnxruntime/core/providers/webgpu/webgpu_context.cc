@@ -824,6 +824,7 @@ Status WebGpuContext::Run(ComputeContextBase& context, const ProgramBase& progra
   const std::vector<int>* deferred_ranks = nullptr;
   const std::vector<uint32_t>* deferred_view_offset_alignments = nullptr;
   const wgpu::BindGroupLayout* bind_group_layout = nullptr;
+  bool validate_cached_shader = false;
   if (program_artifact == nullptr) {
     PendingPipelineBuild* in_flight_build = FindPendingPipelineBuild(recording, key);
 
@@ -841,14 +842,14 @@ Status WebGpuContext::Run(ComputeContextBase& context, const ProgramBase& progra
                                               &build.view_offset_alignments));
       in_flight_build = &*pending_build;
     } else if (program_mgr_->IsShaderCacheValidationEnabled()) {
-      ORT_RETURN_IF_ERROR(program_mgr_->ValidateShaderCache(program, inputs_segments, outputs_segments, key, x, y, z));
+      validate_cached_shader = true;
     }
     deferred_ranks = &in_flight_build->shape_uniform_ranks;
     deferred_view_offset_alignments = &in_flight_build->view_offset_alignments;
     bind_group_layout = &in_flight_build->bind_group_layout;
   } else {
     if (program_mgr_->IsShaderCacheValidationEnabled()) {
-      ORT_RETURN_IF_ERROR(program_mgr_->ValidateShaderCache(program, inputs_segments, outputs_segments, key, x, y, z));
+      validate_cached_shader = true;
     }
     bind_group_layout = &program_artifact->bind_group_layout;
   }
@@ -929,6 +930,12 @@ Status WebGpuContext::Run(ComputeContextBase& context, const ProgramBase& progra
                     ") must be a multiple of ", alignment, " elements.");
       buffer_view_offset_uniforms.emplace_back(output.buffer_offset_in_elements);
     }
+  }
+
+  // Run optional cache validation after per-dispatch view-offset alignment checks so misaligned
+  // views return a Status error instead of throwing inside codegen-time ORT_ENFORCE.
+  if (validate_cached_shader) {
+    ORT_RETURN_IF_ERROR(program_mgr_->ValidateShaderCache(program, inputs_segments, outputs_segments, key, x, y, z));
   }
 
   const size_t uniform_count =
