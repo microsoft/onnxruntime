@@ -63,6 +63,9 @@ struct Params {
   float beta;
   // Sum each CTA's warps before the cross-CTA reduction (see RouterGateUpProjKernel).
   bool pre_reduce;
+  // Half-tile kernel: clusters that fit on the device at once. The first ones request the Q8 weights of the clusters
+  // that start only when they exit. 0 disables this.
+  int resident_units;
 };
 
 // Shapes the kernel handles; everything else must use the generic path. The kernel also needs `w` aligned to 16 bytes
@@ -441,6 +444,18 @@ __global__ void __launch_bounds__(kThreads, 2) __cluster_dims__(kKSplit, 1, 1)
         const uint32_t p0 = ToBits2<kBf16>(S8ToFloat4(q_rows[rr], 0) * sf[0], S8ToFloat4(q_rows[rr], 1) * sf[1]);
         const uint32_t p1 = ToBits2<kBf16>(S8ToFloat4(q_rows[rr], 2) * sf[2], S8ToFloat4(q_rows[rr], 3) * sf[3]);
         wv[it][rr] = make_uint2(p0, p1);
+      }
+    }
+  }
+
+  if (p.resident_units > 0 && p.w_shexp_q8 != nullptr) {
+    // A 128-byte line of a Q8 row holds the columns of four clusters, for the gate and for the up projection alike.
+    const int later = unit + p.resident_units - router_units;
+    if (later >= 0 && later * kHalfGatedUnit < p.inter && (later & 3) == 0) {
+      for (int row = k0 + tid; row < k0 + kc; row += kThreads) {
+        const int8_t* q = p.w_shexp_q8 + static_cast<size_t>(row) * shexp_n + later * kHalfGatedUnit;
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(q));
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(q + p.inter));
       }
     }
   }
