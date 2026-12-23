@@ -8,6 +8,8 @@
 
 using namespace onnxruntime::cuda;
 
+#include <cstdint>
+
 namespace onnxruntime {
 namespace contrib {
 namespace cuda {
@@ -15,6 +17,7 @@ namespace cuda {
 namespace {
 
 constexpr int kThreads = 256;
+constexpr int64_t kMaxGridBlocks = 1048576;
 
 // The gated activation of a feed-forward or MoE expert block. The graph spells this as two
 // casts, two clips, a sigmoid, two multiplies and a cast back -- eight passes over the same
@@ -37,6 +40,45 @@ __global__ void SwiGLUKernel(int64_t count, int64_t cols, float limit, float alp
   }
 }
 
+template <typename CudaT, bool Fused>
+__global__ void SwiGLUVec128Kernel(int64_t vec_count, int64_t vec_cols, float limit, float alpha, float beta,
+                                   bool round_activation, const CudaT* __restrict__ gate,
+                                   const CudaT* __restrict__ up, CudaT* __restrict__ output) {
+  constexpr int kVec = static_cast<int>(sizeof(uint4) / sizeof(CudaT));
+  struct alignas(16) VecPack {
+    CudaT elem[kVec];
+  };
+
+  const auto* gate_vec = reinterpret_cast<const VecPack*>(gate);
+  const auto* up_vec = reinterpret_cast<const VecPack*>(up);
+  auto* out_vec = reinterpret_cast<VecPack*>(output);
+
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < vec_count;
+       idx += stride) {
+    int64_t src_idx = idx;
+    if constexpr (Fused) {
+      if (vec_count <= static_cast<int64_t>(0x7fffffff)) {
+        const uint32_t u_idx = static_cast<uint32_t>(idx);
+        const uint32_t u_cols = static_cast<uint32_t>(vec_cols);
+        src_idx = static_cast<int64_t>(u_idx + (u_idx / u_cols) * u_cols);
+      } else {
+        src_idx = idx + (idx / vec_cols) * vec_cols;
+      }
+    }
+    const VecPack g_pack = gate_vec[src_idx];
+    const VecPack l_pack = up_vec[src_idx];
+    VecPack o_pack;
+#pragma unroll
+    for (int j = 0; j < kVec; ++j) {
+      const float g = static_cast<float>(g_pack.elem[j]);
+      const float l = static_cast<float>(l_pack.elem[j]);
+      o_pack.elem[j] = static_cast<CudaT>(SwiGluActivation<CudaT>(g, l, limit, alpha, beta, round_activation));
+    }
+    out_vec[idx] = o_pack;
+  }
+}
+
 }  // namespace
 
 template <typename T>
@@ -44,17 +86,37 @@ Status LaunchSwiGLU(cudaStream_t stream, int64_t count, int64_t cols, float limi
                     float alpha, float beta, bool round_activation,
                     const T* gate, const T* up, T* output) {
   typedef typename ToCudaType<T>::MappedType CudaT;
-  const int64_t want = (count + kThreads - 1) / kThreads;
-  const int blocks = static_cast<int>(want < 65535 ? want : 65535);
+  constexpr int64_t kVec = static_cast<int64_t>(sizeof(uint4) / sizeof(CudaT));
   auto* g = reinterpret_cast<const CudaT*>(gate);
   auto* u = reinterpret_cast<const CudaT*>(up);
   auto* o = reinterpret_cast<CudaT*>(output);
-  if (cols > 0) {
-    SwiGLUKernel<CudaT, true><<<blocks, kThreads, 0, stream>>>(count, cols, limit, alpha, beta,
-                                                               round_activation, g, u, o);
+
+  const bool aligned16 =
+      ((reinterpret_cast<uintptr_t>(g) | reinterpret_cast<uintptr_t>(u) | reinterpret_cast<uintptr_t>(o)) &
+       (alignof(uint4) - 1)) == 0;
+  const bool can_vec = aligned16 && (cols > 0 ? (cols % kVec == 0) : (count % kVec == 0));
+
+  if (can_vec) {
+    const int64_t vec_count = count / kVec;
+    const int64_t want = (vec_count + kThreads - 1) / kThreads;
+    const int blocks = static_cast<int>(want < kMaxGridBlocks ? (want > 0 ? want : 1) : kMaxGridBlocks);
+    if (cols > 0) {
+      SwiGLUVec128Kernel<CudaT, true><<<blocks, kThreads, 0, stream>>>(
+          vec_count, cols / kVec, limit, alpha, beta, round_activation, g, u, o);
+    } else {
+      SwiGLUVec128Kernel<CudaT, false><<<blocks, kThreads, 0, stream>>>(
+          vec_count, 0, limit, alpha, beta, round_activation, g, u, o);
+    }
   } else {
-    SwiGLUKernel<CudaT, false><<<blocks, kThreads, 0, stream>>>(count, 0, limit, alpha, beta,
-                                                                round_activation, g, u, o);
+    const int64_t want = (count + kThreads - 1) / kThreads;
+    const int blocks = static_cast<int>(want < kMaxGridBlocks ? (want > 0 ? want : 1) : kMaxGridBlocks);
+    if (cols > 0) {
+      SwiGLUKernel<CudaT, true><<<blocks, kThreads, 0, stream>>>(count, cols, limit, alpha, beta,
+                                                                 round_activation, g, u, o);
+    } else {
+      SwiGLUKernel<CudaT, false><<<blocks, kThreads, 0, stream>>>(count, 0, limit, alpha, beta,
+                                                                  round_activation, g, u, o);
+    }
   }
   CUDA_RETURN_IF_ERROR(cudaGetLastError());
   return Status::OK();

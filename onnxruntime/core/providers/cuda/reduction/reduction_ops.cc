@@ -507,15 +507,55 @@ Status ReduceComputeCore(const AllocatorPtr& gpu_allocator, const CudaKernel* ke
     }
   }
 
-  // Preserve the optimized matrix reductions above and the existing cuDNN path when available.
-  // Without cuDNN, use a general CUDA kernel for plain ReduceSum axis layouts that cannot be
-  // represented as a contiguous matrix reduction.
+  // Preserve the optimized matrix reductions above and use ORT's native CUDA reduction kernels when:
+  // (a) cuDNN is absent or rank > 8 (supporting both ReduceSum and ReduceMean without cuDNN), or
+  // (b) like the matrix reductions, fast_reduction is on (it is off under deterministic compute) and the reduction is
+  //     a single middle span [outer, R <= 64, inner >= 8], which cuDNN runs as a low-occupancy strided kernel behind
+  //     BF16->FP32 Cast buffers.
   if constexpr (ReduceTensorIndices == CUDNN_REDUCE_TENSOR_NO_INDICES) {
-    if ((cudnn_handle == nullptr || input_shape.NumDimensions() > 8) &&
-        cudnn_reduce_op == CUDNN_REDUCE_TENSOR_ADD &&
+    if ((cudnn_reduce_op == CUDNN_REDUCE_TENSOR_ADD || cudnn_reduce_op == CUDNN_REDUCE_TENSOR_AVG) &&
         !calculate_log && !calculate_sqt && !log_sum_exp) {
-      return reduce_sum_nd(stream, reinterpret_cast<const CudaT*>(input.Data<T>()),
-                           reinterpret_cast<CudaT*>(output.MutableData<T>()), input_shape.GetDims(), axes);
+      bool use_native_nd = (cudnn_handle == nullptr || input_shape.NumDimensions() > 8);
+      if (!use_native_nd && fast_reduction && input_shape.NumDimensions() <= 16 && !axes.empty()) {
+        const auto dims = input_shape.GetDims();
+        const int rank = static_cast<int>(dims.size());
+        bool reduced[16]{};
+        bool valid_axes = true;
+        for (int64_t ax : axes) {
+          const int64_t norm = ax < 0 ? ax + rank : ax;
+          if (norm < 0 || norm >= rank || reduced[norm]) {
+            valid_axes = false;
+            break;
+          }
+          reduced[norm] = true;
+        }
+        if (valid_axes && !reduced[rank - 1]) {
+          int reduced_spans = 0;
+          int64_t r_count = 1;
+          int64_t inner_count = 1;
+          for (int i = 0; i < rank;) {
+            const bool is_r = reduced[i];
+            int64_t seg = 1;
+            while (i < rank && reduced[i] == is_r) {
+              seg *= dims[i++];
+            }
+            if (is_r) {
+              ++reduced_spans;
+              r_count = seg;
+            } else if (i == rank) {
+              inner_count = seg;
+            }
+          }
+          if (reduced_spans == 1 && r_count >= 1 && r_count <= 64 && inner_count >= 8) {
+            use_native_nd = true;
+          }
+        }
+      }
+      if (use_native_nd) {
+        return reduce_sum_nd(stream, reinterpret_cast<const CudaT*>(input.Data<T>()),
+                             reinterpret_cast<CudaT*>(output.MutableData<T>()), input_shape.GetDims(), axes,
+                             cudnn_reduce_op == CUDNN_REDUCE_TENSOR_AVG);
+      }
     }
   }
 
@@ -897,10 +937,12 @@ Status ReduceKernel<allow_multi_axes>::ComputeImpl(OpKernelContext* ctx, cudnnRe
     }                                                                                                                     \
                                                                                                                           \
     if constexpr (std::is_same_v<T, int32_t> || std::is_same_v<T, int64_t>) {                                             \
-      if (cudnn_reduce_op == CUDNN_REDUCE_TENSOR_ADD &&                                                                   \
+      /* The native kernel accumulates in double and saturates like the cuDNN path below; a mean truncates. */            \
+      if ((cudnn_reduce_op == CUDNN_REDUCE_TENSOR_ADD || cudnn_reduce_op == CUDNN_REDUCE_TENSOR_AVG) &&                   \
           !calculate_log_ && !calculate_sqt_ && !log_sum_exp_) {                                                          \
         return reduce_sum_nd(Stream(ctx), reinterpret_cast<const CudaT*>(X->Data<T>()),                                   \
-                             reinterpret_cast<CudaT*>(Y->MutableData<T>()), X->Shape().GetDims(), axes);                  \
+                             reinterpret_cast<CudaT*>(Y->MutableData<T>()), X->Shape().GetDims(), axes,                   \
+                             cudnn_reduce_op == CUDNN_REDUCE_TENSOR_AVG);                                                 \
       }                                                                                                                   \
     }                                                                                                                     \
                                                                                                                           \
@@ -949,7 +991,8 @@ Status ReduceKernel<allow_multi_axes>::ComputeImpl(OpKernelContext* ctx, cudnnRe
   }
 
 // Integer reduction specializations.
-// cuDNN does not natively support integer tensor reductions, so the strategy is:
+// Sums and means of int32 and int64 run the native reduce_sum_nd kernel. For the other reductions cuDNN, which does not
+// natively support integer tensor reductions, is used as follows:
 //   1. Cast integer input → double (device kernel via Impl_Cast)
 //   2. Perform cuDNN reduction in double precision (CUDNN_DATA_DOUBLE)
 //   3. Cast double result → integer (device kernel via Impl_SaturatingCastFromDouble)
@@ -976,7 +1019,8 @@ template <typename T, cudnnReduceTensorIndices_t ReduceTensorIndices>
 std::unique_ptr<Tensor> ReduceCompute(const AllocatorPtr& gpu_allocator, cudnnReduceTensorOp_t cudnn_reduce_op, AllocatorPtr allocator,
                                       const Tensor& input, gsl::span<const int64_t> axes,
                                       bool keep_dims, bool calculate_log, bool calculate_sqt, bool log_sum_exp,
-                                      bool fast_reduction, Stream* stream, cudnnHandle_t cudnn_handle,
+                                      bool fast_reduction, Stream* stream, Stream* alloc_stream,
+                                      cudnnHandle_t cudnn_handle,
                                       const TensorShape* input_shape_override) {
   PrepareReduceMetadata prepare_reduce_metadata;
   auto status = PrepareForReduce(&input,
@@ -989,12 +1033,14 @@ std::unique_ptr<Tensor> ReduceCompute(const AllocatorPtr& gpu_allocator, cudnnRe
     ORT_THROW(ONNXRUNTIME, FAIL, "Failed to perform reduce op: ", status.ErrorMessage());
   }
 
-  auto output = Tensor::Create(input.DataType(), prepare_reduce_metadata.squeezed_output_dims, allocator);
+  auto output = Tensor::Create(input.DataType(), prepare_reduce_metadata.squeezed_output_dims, allocator, alloc_stream);
 
+  // ReduceComputeCore only uses its `compute_stream` to tag allocations, so it gets `alloc_stream`
+  // too. The launches take the native handle off `stream`.
   status = ReduceComputeCore<T, ReduceTensorIndices>(gpu_allocator, nullptr, input, prepare_reduce_metadata, *output, cudnn_reduce_op, axes,
                                                      calculate_log, calculate_sqt, log_sum_exp, fast_reduction,
                                                      stream ? static_cast<cudaStream_t>(stream->GetHandle()) : nullptr,
-                                                     static_cast<void*>(stream), cudnn_handle,
+                                                     static_cast<void*>(alloc_stream), cudnn_handle,
                                                      input_shape_override);
 
   if (!status.IsOK()) {
@@ -1011,21 +1057,24 @@ template std::unique_ptr<Tensor> ReduceCompute<float, CUDNN_REDUCE_TENSOR_NO_IND
     AllocatorPtr allocator,
     const Tensor& input, gsl::span<const int64_t> axes,
     bool keep_dims, bool calculate_log, bool calculate_sqt, bool log_sum_exp,
-    bool fast_reduction, Stream* stream, cudnnHandle_t cudnn_handle, const TensorShape* input_shape_override);
+    bool fast_reduction, Stream* stream, Stream* alloc_stream, cudnnHandle_t cudnn_handle,
+    const TensorShape* input_shape_override);
 
 template std::unique_ptr<Tensor> ReduceCompute<double, CUDNN_REDUCE_TENSOR_NO_INDICES>(
     const AllocatorPtr& gpu_allocator, cudnnReduceTensorOp_t cudnn_reduce_op,
     AllocatorPtr allocator,
     const Tensor& input, gsl::span<const int64_t> axes,
     bool keep_dims, bool calculate_log, bool calculate_sqt, bool log_sum_exp,
-    bool fast_reduction, Stream* stream, cudnnHandle_t cudnn_handle, const TensorShape* input_shape_override);
+    bool fast_reduction, Stream* stream, Stream* alloc_stream, cudnnHandle_t cudnn_handle,
+    const TensorShape* input_shape_override);
 
 template std::unique_ptr<Tensor> ReduceCompute<MLFloat16, CUDNN_REDUCE_TENSOR_NO_INDICES>(
     const AllocatorPtr& gpu_allocator, cudnnReduceTensorOp_t cudnn_reduce_op,
     AllocatorPtr allocator,
     const Tensor& input, gsl::span<const int64_t> axes,
     bool keep_dims, bool calculate_log, bool calculate_sqt, bool log_sum_exp,
-    bool fast_reduction, Stream* stream, cudnnHandle_t cudnn_handle, const TensorShape* input_shape_override);
+    bool fast_reduction, Stream* stream, Stream* alloc_stream, cudnnHandle_t cudnn_handle,
+    const TensorShape* input_shape_override);
 
 }  // namespace ReductionOps
 

@@ -111,6 +111,7 @@ struct GQAWorkspaceProblem {
   bool do_rotary = false;
   bool is_packed_qkv = false;
   bool use_qk_norm = false;
+  bool has_query_seqlens = false;
   bool requires_separate_past_buffer = false;
 };
 
@@ -258,6 +259,18 @@ struct GQAXqaWorkspaceResult {
   GQAXqaWorkspaceRecipe recipe;
 };
 
+// Dispatched kHeadDim matching HEADDIM_SWITCH in flash_attention/static_switch.h.
+// Shared by workspace recipes, bounds estimation, and FlashAttention accumulator sizing.
+constexpr size_t GetFlashDispatchedHeadSize(size_t head_size) noexcept {
+  return head_size <= 32
+             ? 32
+             : (head_size <= 64
+                    ? 64
+                    : (head_size <= 96
+                           ? 96
+                           : (head_size <= 128 ? 128 : (head_size <= 192 ? 192 : 256))));
+}
+
 struct GQAFlashConfig {
   // Standalone recipes consume this value as-is. Complete recipes accept the
   // absolute length and apply the windowed resident/staged-capacity bound.
@@ -317,7 +330,7 @@ struct GQAMemoryEfficientWorkspaceResult {
 };
 
 // The unfused backend owns one combined runtime allocation. Q, Y, FP32 QK, and
-// the upper-bound softmax view are all represented explicitly.
+// the upper-bound softmax view, and optional masked V scratch are represented explicitly.
 struct GQAUnfusedWorkspaceRecipe {
   size_t q_bnsh_offset_bytes = 0;
   size_t q_bnsh_bytes = 0;
@@ -327,6 +340,8 @@ struct GQAUnfusedWorkspaceRecipe {
   size_t qk_bytes = 0;
   size_t softmax_offset_bytes = 0;
   size_t softmax_bytes = 0;
+  size_t v_scratch_offset_bytes = 0;
+  size_t v_scratch_bytes = 0;
   size_t total_backend_bytes = 0;
 };
 

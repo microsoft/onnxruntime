@@ -26,7 +26,8 @@ enum class UpdateRule : int { kLinear = 0,
                               kDelta = 2,
                               kGatedDelta = 3 };
 enum class GateActivation : int { kNone = 0,
-                                  kSoftplusDecay = 1 };
+                                  kSoftplusDecay = 1,
+                                  kSigmoidDecay = 2 };
 enum class BetaActivation : int { kNone = 0,
                                   kSigmoid = 1 };
 
@@ -74,17 +75,24 @@ struct Descriptor {
   int chunk_size = 64;
   int state_update_capacity = 0;
   bool state_update_active = false;
+  bool tree_verify = false;
   UpdateRule update_rule = UpdateRule::kGatedDelta;
   GateActivation gate_activation = GateActivation::kNone;
   BetaActivation beta_activation = BetaActivation::kNone;
+  float gate_lower_bound = -5.0f;
   IoType io_type = IoType::kFloat16;
   bool qk_l2_norm = false;
   bool decay_per_key_dim = false;
+  bool dt_bias_per_key_dim = false;
   bool ragged = false;  // cu_seqlens supplied
   // Benchmarking override. kAuto lets the heuristic choose.
   Engine preferred_engine = Engine::kAuto;
   Bf16Precision bf16_precision = Bf16Precision::kFp32;
+  // float16 KDA prefill: protect oversized FP32 state and query factors narrowed to zero with a representable output
+  // contribution. false rounds the state/factors to float16 for every tensor-core product.
+  bool fp16_state_guard = true;
   int sm_major = 0;
+  int sm_minor = 0;
 };
 
 struct Plan {
@@ -171,6 +179,38 @@ inline size_t SplitTileBytes(int bt, int dk, int dv) {
          sizeof(float) * (static_cast<size_t>(bt) * dv + 1);
 }
 
+// KDA (per-key-dimension decay, BT=16) split engine shared-memory and workspace sizes.
+inline size_t KdaSplitPrepareSmemBytes(int bt, int dk, int dv) {
+  (void)dv;
+  const int ld_kh = dk + 8;
+  const size_t f = sizeof(float) * static_cast<size_t>(bt * ld_kh + 2 * bt * bt + bt);
+  const size_t h = sizeof(uint16_t) * static_cast<size_t>(2 * bt * ld_kh);
+  return f + h;
+}
+
+inline size_t KdaSplitScanSmemBytes(int bt, int dk, int dvb) {
+  const int ld_kh = dk + 8;
+  const int ld_bh = dvb + 8;
+  const int ld_mh = bt + 8;
+  const int ld_sf = dvb + 4;
+  const int ld_f2 = (dvb > bt ? dvb : bt) + 4;
+  const size_t f = sizeof(float) * (static_cast<size_t>(dk) * ld_sf +
+                                    static_cast<size_t>(2 * bt) * ld_f2 + dk);
+  const size_t h = sizeof(uint16_t) * (static_cast<size_t>(dk) * ld_bh +
+                                       static_cast<size_t>(2 * bt) * ld_kh +
+                                       static_cast<size_t>(bt) * ld_bh +
+                                       static_cast<size_t>(bt) * ld_mh);
+  return f + h;
+}
+
+// One loss bound plus padding keeps the following workspace arrays 16-byte aligned.
+inline constexpr int kKdaSplitGuardMetadataFloats = 4;
+
+inline size_t KdaSplitTileBytes(int bt, int dk, int dv) {
+  return sizeof(uint16_t) * static_cast<size_t>(bt) * (3 * dk + bt) +
+         sizeof(float) * (static_cast<size_t>(bt) * dv + dk + kKdaSplitGuardMetadataFloats);
+}
+
 inline Plan SelectPlan(const Descriptor& desc, size_t smem_per_block_optin) {
   Plan plan;
   plan.chunk_size = desc.chunk_size > 0 ? desc.chunk_size : 64;
@@ -184,72 +224,124 @@ inline Plan SelectPlan(const Descriptor& desc, size_t smem_per_block_optin) {
   // Below the crossover the chunked engine still pays for a full chunk, so a handful of
   // tokens costs the same as 64. Measured crossover on H200 at the Qwen3.8 geometry is
   // ~30 tokens (chunked 46.5 us at T=1 against 17.9 us for a sequential recurrence).
-  const bool long_enough = desc.total_tokens >= kChunkedMinTokens * batch;
+  const bool long_enough = !desc.tree_verify && desc.total_tokens >= kChunkedMinTokens * batch;
 
   const bool shape_ok = desc.head_size_qk == 128 && desc.head_size_v == 128 &&
                         desc.num_heads_q == desc.num_heads_k && desc.num_heads_q > 0 &&
                         desc.num_heads_v % desc.num_heads_q == 0;
 
-  // The chunked engine folds the decay into [BT x BT] gram matrices, which assumes one
-  // scalar decay per (token, v-head). Per-key-dim decay (KDA) stays sequential.
-  const bool rule_ok = !desc.decay_per_key_dim;
-
   // Its GEMM operands are 16-bit mma fragments (fp16 or bf16), so float input would be
   // silently narrowed; float stays on the scalar engine.
   const bool type_ok = desc.io_type == IoType::kFloat16 || desc.io_type == IoType::kBFloat16;
 
+  if (long_enough && shape_ok && desc.decay_per_key_dim && type_ok && desc.sm_major >= 8 &&
+      desc.preferred_engine != Engine::kChunked) {
+    constexpr int bt = 16;
+    const size_t prep = KdaSplitPrepareSmemBytes(bt, desc.head_size_qk, desc.head_size_v);
+    const int narrow = 16;
+    const size_t scan_narrow = KdaSplitScanSmemBytes(bt, desc.head_size_qk, narrow);
+    const int dvb = (2 * scan_narrow <= smem_per_block_optin) ? narrow : 32;
+    const size_t scan = KdaSplitScanSmemBytes(bt, desc.head_size_qk, dvb);
+    if (prep <= smem_per_block_optin && scan <= smem_per_block_optin) {
+      plan.engine = Engine::kChunkedSplit;
+      plan.chunk_size = bt;
+      plan.v_block = dvb;
+      plan.smem_bytes = scan;
+      plan.smem_bytes_prepare = prep;
+      plan.state_update_tail_pass = wants_state_update_tail_pass;
+      plan.short_row_tail_pass = wants_short_row_tail_pass;
+      const size_t tile = KdaSplitTileBytes(bt, desc.head_size_qk, desc.head_size_v);
+      const size_t per_chunk = tile * static_cast<size_t>(batch) * desc.num_heads_v;
+      const size_t carry_bytes = sizeof(float) * static_cast<size_t>(batch) *
+                                 desc.num_heads_v * desc.head_size_v * desc.head_size_qk;
+      const int64_t longest = desc.ragged ? desc.total_tokens : (desc.total_tokens + batch - 1) / batch;
+      const int total_chunks = static_cast<int>((longest + bt - 1) / bt);
+      const size_t kWorkspaceCap = 64u << 20;
+      const bool needs_multi_pass =
+          per_chunk > 0 && static_cast<size_t>(total_chunks) * per_chunk > kWorkspaceCap;
+      const size_t tile_budget =
+          (needs_multi_pass && kWorkspaceCap > carry_bytes) ? (kWorkspaceCap - carry_bytes)
+                                                            : kWorkspaceCap;
+      int per_pass = static_cast<int>(tile_budget / (per_chunk > 0 ? per_chunk : 1));
+      per_pass = per_pass < 1 ? 1 : per_pass;
+      per_pass = per_pass > total_chunks ? total_chunks : per_pass;
+      plan.chunks_per_pass = per_pass;
+      plan.workspace_bytes = per_chunk * static_cast<size_t>(per_pass);
+      if (per_pass < total_chunks) {
+        plan.workspace_bytes += carry_bytes;
+      }
+      plan.supported = true;
+      return plan;
+    }
+    plan.reject_reason = "KDA split engine exceeds the device shared-memory opt-in limit";
+  }
+
+  // The fused chunked engine folds the decay into [BT x BT] gram matrices, which assumes one
+  // scalar decay per (token, v-head). Per-key-dim decay (KDA) uses the BT=16 split engine above.
+  const bool rule_ok = !desc.decay_per_key_dim;
+
   if (long_enough && shape_ok && rule_ok && type_ok && desc.sm_major >= 8) {
     plan.v_block = 64;
 
-    // The split engine remains an explicit benchmarking override. The fused chunked engine
-    // is the production prefill path selected by the automatic heuristic.
-    const int bt = 64;
+    // The split engine hoists state-independent chunk preparation out of the serial scan.
+    // On discrete consumer Blackwell (SM120, 99 KB opt-in smem, 170 SMs, high GDDR7 bandwidth),
+    // BT=32 fits both K1 (50.9 KB) and K2 with dvb=32 (69.7 KB), saturating all SMs during prepare
+    // and cutting the scan's per-chunk serial dependency chain by >2x for long small-batch prefills.
+    // Keep SM121 (integrated LPDDR5X) on the fused SMEM chunked path to avoid workspace traffic.
+    // Ada (SM 8.9, 99 KB opt-in smem, 128 SMs) fits the same tiles and gains the same prepare parallelism.
     const int64_t longest_seq = (desc.total_tokens + batch - 1) / batch;
-    const bool want_split = !wants_state_update_tail_pass &&
-                            !wants_short_row_tail_pass &&
-                            desc.preferred_engine == Engine::kChunkedSplit;
+    const bool is_sm120_discrete =
+        (desc.sm_major == 12 && desc.sm_minor == 0) || (desc.sm_major == 8 && desc.sm_minor == 9);
+    const bool auto_split_sm120 = desc.preferred_engine == Engine::kAuto &&
+                                  is_sm120_discrete &&
+                                  longest_seq >= 1024 &&
+                                  batch * desc.num_heads_v <= 64;
+    const bool want_split = desc.preferred_engine == Engine::kChunkedSplit || auto_split_sm120;
     if (want_split) {
-      const size_t prep = SplitPrepareSmemBytes(bt, desc.head_size_qk, desc.head_size_v);
-      // Narrow v-blocks only pay off once the state-independent work has been hoisted out
-      // of the scan, which is what this engine does: all four of the scan's GEMMs then
-      // scale with the block width. Take the narrow block when two CTAs of it fit on an
-      // SM, since the wide one leaves the grid under a single wave at batch 1.
-      const int narrow = 32;
-      const size_t scan_narrow = SplitScanSmemBytes(bt, desc.head_size_qk, narrow);
-      const int dvb = (2 * scan_narrow <= smem_per_block_optin) ? narrow : 64;
-      const size_t scan = SplitScanSmemBytes(bt, desc.head_size_qk, dvb);
-      if (prep <= smem_per_block_optin && scan <= smem_per_block_optin) {
-        plan.engine = Engine::kChunkedSplit;
-        plan.chunk_size = bt;
-        plan.v_block = dvb;
-        plan.smem_bytes = scan;
-        plan.smem_bytes_prepare = prep;
-        // Cap the live prepare output so a long sequence walks in passes instead of asking
-        // for a workspace proportional to its length.
-        const size_t tile = SplitTileBytes(bt, desc.head_size_qk, desc.head_size_v);
-        const size_t per_chunk = tile * static_cast<size_t>(batch) * desc.num_heads_v;
-        const size_t carry_bytes = sizeof(float) * static_cast<size_t>(batch) *
-                                   desc.num_heads_v * desc.head_size_v * desc.head_size_qk;
-        const int64_t longest = longest_seq;
-        const int total_chunks = static_cast<int>((longest + bt - 1) / bt);
-        const size_t kWorkspaceCap = 64u << 20;
-        const bool needs_multi_pass =
-            per_chunk > 0 && static_cast<size_t>(total_chunks) * per_chunk > kWorkspaceCap;
-        const size_t tile_budget =
-            (needs_multi_pass && kWorkspaceCap > carry_bytes) ? (kWorkspaceCap - carry_bytes)
-                                                              : kWorkspaceCap;
-        int per_pass = static_cast<int>(tile_budget / (per_chunk > 0 ? per_chunk : 1));
-        per_pass = per_pass < 1 ? 1 : per_pass;
-        per_pass = per_pass > total_chunks ? total_chunks : per_pass;
-        plan.chunks_per_pass = per_pass;
-        plan.workspace_bytes = per_chunk * static_cast<size_t>(per_pass);
-        if (per_pass < total_chunks) {
-          // A multi-pass walk carries the state between launches through the workspace,
-          // because the caller is not obliged to have asked for final_state.
-          plan.workspace_bytes += carry_bytes;
+      const int bt_candidates[2] = {64, 32};
+      for (int bt : bt_candidates) {
+        if (desc.chunk_size == 32 && bt != 32) continue;
+        const size_t prep = SplitPrepareSmemBytes(bt, desc.head_size_qk, desc.head_size_v);
+        const int narrow = 32;
+        const size_t scan_narrow = SplitScanSmemBytes(bt, desc.head_size_qk, narrow);
+        const int dvb = (2 * scan_narrow <= smem_per_block_optin ||
+                         (bt == 32 && is_sm120_discrete && batch * desc.num_heads_v * 2 <= 96))
+                            ? narrow
+                            : 64;
+        const size_t scan = SplitScanSmemBytes(bt, desc.head_size_qk, dvb);
+        if (prep <= smem_per_block_optin && scan <= smem_per_block_optin) {
+          plan.engine = Engine::kChunkedSplit;
+          plan.chunk_size = bt;
+          plan.v_block = dvb;
+          plan.smem_bytes = scan;
+          plan.smem_bytes_prepare = prep;
+          plan.state_update_tail_pass = wants_state_update_tail_pass;
+          plan.short_row_tail_pass = wants_short_row_tail_pass;
+          const size_t tile = SplitTileBytes(bt, desc.head_size_qk, desc.head_size_v);
+          const size_t per_chunk = tile * static_cast<size_t>(batch) * desc.num_heads_v;
+          const size_t carry_bytes = sizeof(float) * static_cast<size_t>(batch) *
+                                     desc.num_heads_v * desc.head_size_v * desc.head_size_qk;
+          // Ragged rows can be longer than the average; size by total_tokens (an upper bound on
+          // the longest row) so no tail chunk is skipped. Must match LaunchGatedDeltaNetSplitBT.
+          const int64_t longest = desc.ragged ? desc.total_tokens : longest_seq;
+          const int total_chunks = static_cast<int>((longest + bt - 1) / bt);
+          const size_t kWorkspaceCap = 64u << 20;
+          const bool needs_multi_pass =
+              per_chunk > 0 && static_cast<size_t>(total_chunks) * per_chunk > kWorkspaceCap;
+          const size_t tile_budget =
+              (needs_multi_pass && kWorkspaceCap > carry_bytes) ? (kWorkspaceCap - carry_bytes)
+                                                                : kWorkspaceCap;
+          int per_pass = static_cast<int>(tile_budget / (per_chunk > 0 ? per_chunk : 1));
+          per_pass = per_pass < 1 ? 1 : per_pass;
+          per_pass = per_pass > total_chunks ? total_chunks : per_pass;
+          plan.chunks_per_pass = per_pass;
+          plan.workspace_bytes = per_chunk * static_cast<size_t>(per_pass);
+          if (per_pass < total_chunks) {
+            plan.workspace_bytes += carry_bytes;
+          }
+          plan.supported = true;
+          return plan;
         }
-        plan.supported = true;
-        return plan;
       }
       plan.reject_reason = "split engine exceeds the device shared-memory opt-in limit";
       plan.v_block = 64;  // fall through to the fused engine
@@ -259,13 +351,22 @@ inline Plan SelectPlan(const Descriptor& desc, size_t smem_per_block_optin) {
     // memory. Consumer Blackwell (SM120) allows only 99 KB per block, where BT=32 fits in
     // 96 KB for about a 10% cost. Take the widest chunk the device can actually hold; an
     // explicit chunk_size of 32 pins the narrow one so that path is reachable on SM90.
+    // On high-SM-count devices with small batch*heads (e.g., batch=1, hv=32 on 170-SM SM120),
+    // narrowing v_block from 64 to 32 doubles the CTA count (64 -> 128 CTAs) while shrinking
+    // shared memory from 88.7 KB to 66.3 KB.
     const bool pin_narrow = desc.chunk_size == 32;
     const int candidates[2] = {64, 32};
     for (int candidate_bt : candidates) {
       if (pin_narrow && candidate_bt != 32) continue;
-      const size_t bytes = ChunkedSmemBytes(candidate_bt, desc.head_size_qk, plan.v_block);
+      int candidate_dvb = plan.v_block;
+      if (candidate_bt == 32 && is_sm120_discrete &&
+          batch * desc.num_heads_v * 2 <= 96 && desc.head_size_v % 32 == 0) {
+        candidate_dvb = 32;
+      }
+      const size_t bytes = ChunkedSmemBytes(candidate_bt, desc.head_size_qk, candidate_dvb);
       if (bytes <= smem_per_block_optin) {
         plan.chunk_size = candidate_bt;
+        plan.v_block = candidate_dvb;
         plan.smem_bytes = bytes;
         plan.engine = Engine::kChunked;
         plan.workspace_bytes = 0;  // the state never leaves shared memory

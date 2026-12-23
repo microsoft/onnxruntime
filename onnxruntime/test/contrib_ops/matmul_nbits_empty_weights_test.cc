@@ -14,23 +14,8 @@
 #include "test/util/include/default_providers.h"
 #include "test/util/include/inference_session_wrapper.h"
 
-#if defined(USE_WEBGPU) && !defined(ORT_USE_EP_API_ADAPTERS)
-#include "core/providers/webgpu/webgpu_context.h"
-#endif
-
 namespace onnxruntime::test {
 namespace {
-
-bool WebGpuSupportsFp16() {
-#if defined(USE_WEBGPU) && !defined(ORT_USE_EP_API_ADAPTERS)
-  auto ep = DefaultWebGpuExecutionProvider();
-  return ep && webgpu::WebGpuContextFactory::GetContext(ep->GetDeviceId()).DeviceHasFeature(wgpu::FeatureName::ShaderF16);
-#else
-  // The plugin EP interface does not expose Dawn device features. Keep CPU FP16
-  // and WebGPU FP32 coverage without assuming that the plugin device supports FP16.
-  return false;
-#endif
-}
 
 class MatMulNBitsEmptyWeights : public ::testing::TestWithParam<bool> {
   void SetUp() override {
@@ -91,15 +76,15 @@ void RunEmptyCases(bool webgpu) {
     ASSERT_NE(ep, nullptr);
     size_t packed_count = 0;
     test.Config(options).ConfigEp(std::move(ep)).RunWithConfig(&packed_count);
+    if (testing::Test::IsSkipped()) {
+      return;
+    }
     EXPECT_EQ(packed_count, 0u);
   }
 }
 
 TEST_P(MatMulNBitsEmptyWeights, ZeroAndBiasFp32) { RunEmptyCases<float>(GetParam()); }
-TEST_P(MatMulNBitsEmptyWeights, ZeroAndBiasFp16) {
-  if (GetParam() && !WebGpuSupportsFp16()) GTEST_SKIP() << "WebGPU shader-f16 support is unavailable.";
-  RunEmptyCases<MLFloat16>(GetParam());
-}
+TEST_P(MatMulNBitsEmptyWeights, ZeroAndBiasFp16) { RunEmptyCases<MLFloat16>(GetParam()); }
 
 #if defined(USE_CUDA)
 TEST(MatMulNBitsEmptyWeightsCuda, RejectsEmptyWeights) {
@@ -263,10 +248,7 @@ void RunSwitching(bool webgpu, bool capture, bool with_bias = true) {
 }
 
 TEST_P(MatMulNBitsEmptyWeights, OverridesInSameSessionFp32) { RunSwitching<float>(GetParam(), false); }
-TEST_P(MatMulNBitsEmptyWeights, OverridesInSameSessionFp16) {
-  if (GetParam() && !WebGpuSupportsFp16()) GTEST_SKIP() << "WebGPU shader-f16 support is unavailable.";
-  RunSwitching<MLFloat16>(GetParam(), false);
-}
+TEST_P(MatMulNBitsEmptyWeights, OverridesInSameSessionFp16) { RunSwitching<MLFloat16>(GetParam(), false); }
 
 INSTANTIATE_TEST_SUITE_P(Cpu, MatMulNBitsEmptyWeights, ::testing::Values(false));
 #if defined(USE_WEBGPU)
@@ -486,9 +468,12 @@ TEST(MatMulNBitsEmptyWeightsCapture, ZeroAndBiasReplay) {
   }
 }
 TEST(MatMulNBitsEmptyWeightsCapture, ZeroAndBiasReplayFp16) {
-  if (!WebGpuSupportsFp16()) GTEST_SKIP() << "WebGPU shader-f16 support is unavailable.";
+  if (!DefaultWebGpuExecutionProvider()) GTEST_SKIP() << "WebGPU unavailable.";
   for (bool bias : {false, true}) {
     RunSwitching<MLFloat16>(true, true, bias);
+    if (testing::Test::IsSkipped()) {
+      return;
+    }
   }
 }
 #endif
