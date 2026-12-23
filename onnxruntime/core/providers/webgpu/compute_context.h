@@ -65,11 +65,12 @@ class ComputeContextBase {
     return op_kernel_.Node().OpType();
   }
 
-  inline size_t NodeInputCount() const {
+  inline bool NodeInputExists(size_t index) const {
 #if defined(ORT_USE_EP_API_ADAPTERS)
-    return op_kernel_.Node().InputCount();
+    return op_kernel_.Node().InputExists(index);
 #else
-    return op_kernel_.Node().InputDefs().size();
+    const auto& input_defs = op_kernel_.Node().InputDefs();
+    return index < input_defs.size() && input_defs[index] != nullptr && input_defs[index]->Exists();
 #endif
   }
 

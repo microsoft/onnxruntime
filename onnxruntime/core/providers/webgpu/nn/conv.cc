@@ -86,7 +86,7 @@ Conv<is_channels_last, is_fused>::ConvOptImplCache::GetOrCreate(
 
 template <bool is_channels_last, bool is_fused>
 Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context) const {
-  const auto* residual = context.InputCount() > 3 ? context.Input<Tensor>(3) : nullptr;
+  const auto* residual = context.NodeInputExists(3) ? context.Input<Tensor>(3) : nullptr;
   const bool has_residual = residual != nullptr;
   // Preferred fast path on devices with a vendor subgroup-matrix tiling policy;
   // declines (handled=false) when the kernel/attrs don't qualify.
@@ -148,6 +148,7 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
   auto output_channels = kernel_shape[0];
   TensorShapeVector output_shape_vector = output_shape.AsShapeVector();
   auto rank = input_shape.NumDimensions();
+  const bool broadcast_residual = has_residual && residual->Shape() != output_shape;
   if (has_residual && rank != 4) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
                            "FusedConv residual add is only supported for 2D convolution.");
@@ -412,8 +413,9 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
         auto reduced_weight_shape = ReduceShapeByComponents(modified_input_output_shapes[1], output_components);
         auto reduced_output_shape =
             ReduceShapeByComponents(modified_input_output_shapes[has_bias ? 3 : 2], output_components);
-        Conv2dSpatialTiledProgram program(activation_, has_bias, output_components, has_residual);
-        program.CacheHint(activation_.CacheKey(), std::to_string(has_bias), std::to_string(has_residual))
+        Conv2dSpatialTiledProgram program(activation_, has_bias, output_components, has_residual, broadcast_residual);
+        program.CacheHint(activation_.CacheKey(), std::to_string(has_bias), std::to_string(has_residual),
+                          std::to_string(broadcast_residual))
             .AddInput({input, ProgramTensorMetadataDependency::Type, reduced_input_shape, 4})
             .AddInput({conv_kernel, ProgramTensorMetadataDependency::Type, reduced_weight_shape,
                        static_cast<int>(output_components)});
@@ -424,8 +426,10 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
         }
         if (has_residual) {
           auto reduced_residual_shape = ReduceShapeByComponents(residual->Shape(), output_components);
-          program.AddInput({residual, ProgramTensorMetadataDependency::TypeAndRank, reduced_residual_shape,
-                            static_cast<int>(output_components)});
+          program.AddInput({residual,
+                            broadcast_residual ? ProgramTensorMetadataDependency::TypeAndRank
+                                               : ProgramTensorMetadataDependency::Type,
+                            reduced_residual_shape, static_cast<int>(output_components)});
         }
         program.AddOutput({output, ProgramTensorMetadataDependency::Type, reduced_output_shape,
                            static_cast<int>(output_components)})
@@ -526,7 +530,7 @@ Status Conv<is_channels_last, is_fused>::PrePackInternal(ComputeContextBase& con
   // shortcut must go away. ComputeInternal ORT_ENFORCEs the invariant.
   // Im2ColMatMul does not consume the optional residual input. Keep residual-bearing
   // weights on the general HWIO path so ComputeInternal can reach the residual paths.
-  if (context.NodeInputCount() <= 3 &&
+  if (!context.NodeInputExists(3) &&
       CanApplyIm2ColMatMulProgram(context, is_channels_last, activation_,
                                   kernel_shape, onnxruntime::narrow<uint32_t>(conv_attrs_.group),
                                   tensor.DataType())) {
