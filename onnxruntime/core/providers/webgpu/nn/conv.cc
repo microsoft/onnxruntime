@@ -3,6 +3,7 @@
 
 #include "core/providers/webgpu/nn/conv.h"
 #include "core/providers/webgpu/nn/conv2d_mm.h"
+#include "core/providers/webgpu/nn/conv2d_spatial_tiled.h"
 #include "core/providers/webgpu/nn/conv3d_naive.h"
 #include "core/providers/webgpu/nn/im2col_matmul.h"
 #include "core/providers/webgpu/nn/subgroup_matrix_conv.h"
@@ -338,11 +339,81 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
   inputs[1] = conv_kernel;
   TensorShape transposed_kernel_shape = conv_kernel->Shape();
   modified_input_output_shapes[1] = transposed_kernel_shape;
+  const auto& limits = context.DeviceLimits();
+
+  // Spatial-tiled 3x3 path: reuse the input halo across all 9 taps in workgroup memory.
+  const bool is_float16 = input->DataType() == DataTypeImpl::GetType<MLFloat16>();
+  if (CanApplyConv2dSpatialTiled(is_channels_last, conv_attrs_.group, input->DataType(),
+                                 kernel_height, kernel_width, strides, dilations,
+                                 input_channels, output_channels) &&
+      (!is_float16 || context.HasFeature(wgpu::FeatureName::ShaderF16))) {
+    const auto input_channels_u32 = static_cast<uint32_t>(input_channels);
+    const auto output_channels_u32 = static_cast<uint32_t>(output_channels);
+    if (Conv2dSpatialTiledFitsGeometry(batch, input_height, input_width, input_channels_u32,
+                                       output_height, output_width, output_channels_u32,
+                                       updated_pads[0], updated_pads[1])) {
+      Conv2dSpatialTiledConfig spatial_config;
+      ORT_RETURN_IF_NOT(GetConv2dSpatialTiledConfig(output_channels_u32, spatial_config),
+                        "Spatial tiled eligibility and configuration disagree.");
+      const uint64_t storage_buffers =
+          GetStorageBufferSegmentCount(input->SizeInBytes(), limits.maxStorageBufferBindingSize) +
+          GetStorageBufferSegmentCount(conv_kernel->SizeInBytes(), limits.maxStorageBufferBindingSize) +
+          (has_bias ? GetStorageBufferSegmentCount(bias->SizeInBytes(), limits.maxStorageBufferBindingSize) : 0) +
+          GetStorageBufferSegmentCount(output->SizeInBytes(), limits.maxStorageBufferBindingSize);
+      if (storage_buffers <= limits.maxStorageBuffersPerShaderStage &&
+          Conv2dSpatialTiledFitsDeviceLimits(spatial_config,
+                                             limits.maxComputeWorkgroupSizeX,
+                                             limits.maxComputeWorkgroupSizeY,
+                                             limits.maxComputeInvocationsPerWorkgroup,
+                                             limits.maxComputeWorkgroupStorageSize)) {
+        const auto out_h = static_cast<uint32_t>(output_height);
+        const auto out_w = static_cast<uint32_t>(output_width);
+        const uint32_t dispatch_x = (out_w + spatial_config.tile_width - 1) / spatial_config.tile_width;
+        const uint32_t dispatch_y = (out_h + spatial_config.tile_height - 1) / spatial_config.tile_height;
+        const uint32_t oc_tiles =
+            (output_channels_u32 + spatial_config.output_channels_tile - 1) / spatial_config.output_channels_tile;
+        const uint32_t dispatch_z = static_cast<uint32_t>(batch) * oc_tiles;
+        const uint32_t cin_vec = input_channels_u32 / 4;
+        const uint32_t output_components = spatial_config.output_components;
+        const uint32_t cout_vec = output_components == 4 ? output_channels_u32 / 4 : output_channels_u32;
+        auto reduced_input_shape = ReduceShapeByComponents(modified_input_output_shapes[0], 4);
+        auto reduced_weight_shape = ReduceShapeByComponents(modified_input_output_shapes[1], output_components);
+        auto reduced_output_shape =
+            ReduceShapeByComponents(modified_input_output_shapes[has_bias ? 3 : 2], output_components);
+        Conv2dSpatialTiledProgram program(activation_, has_bias, output_components);
+        program.CacheHint(activation_.CacheKey())
+            .AddInput({input, ProgramTensorMetadataDependency::Type, reduced_input_shape, 4})
+            .AddInput({conv_kernel, ProgramTensorMetadataDependency::Type, reduced_weight_shape,
+                       static_cast<int>(output_components)});
+        if (has_bias) {
+          auto reduced_bias_shape = ReduceShapeByComponents(modified_input_output_shapes[2], output_components);
+          program.AddInput({bias, ProgramTensorMetadataDependency::Type, reduced_bias_shape,
+                            static_cast<int>(output_components)});
+        }
+        program.AddOutput({output, ProgramTensorMetadataDependency::Type, reduced_output_shape,
+                           static_cast<int>(output_components)})
+            .AddUniformVariables({{static_cast<uint32_t>(input_height)},
+                                  {static_cast<uint32_t>(input_width)},
+                                  {out_h},
+                                  {out_w},
+                                  {updated_pads},
+                                  {cin_vec},
+                                  {cout_vec},
+                                  {oc_tiles},
+                                  {dispatch_x},
+                                  {dispatch_y},
+                                  {dispatch_z}})
+            .SetWorkgroupSize(spatial_config.pixel_threads, spatial_config.output_vectors_tile, 1)
+            .SetDispatchGroupSize(dispatch_x, dispatch_y, dispatch_z);
+        AppendActivationUniformsData(activation_, program);
+        return context.RunProgram(program);
+      }
+    }
+  }
 
   const uint32_t dim_a_outer = narrow<uint32_t>(is_channels_last ? output_height * output_width : output_channels);
   const uint32_t dim_b_outer = narrow<uint32_t>(is_channels_last ? output_channels : output_height * output_width);
   const uint32_t dim_inner = narrow<uint32_t>(kernel_height * kernel_width * input_channels);
-  const auto& limits = context.DeviceLimits();
   // The wide tile uses at most 2048 vec4s of workgroup storage.
   const uint32_t wide_tile_storage = input->DataType() == DataTypeImpl::GetType<MLFloat16>() ? 16384u : 32768u;
   const bool allow_wide_tile =
