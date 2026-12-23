@@ -4,6 +4,7 @@
 #include "ov_shared_context.h"
 #include "ov_interface.h"
 
+#include "core/providers/shared_library/provider_api.h"
 #include "openvino/runtime/intel_npu/level_zero/level_zero.hpp"
 #include "openvino/core/type/element_type.hpp"
 
@@ -73,6 +74,7 @@ void SharedContext::LoadTensorFromFile(
     std::optional<ov::RemoteContext>& remote_context,
     const ov::element::Type& element_type,
     const ov::Shape& dimensions) {
+  ORT_THROW_IF_ERROR(utils::ValidateExternalDataPathFromDir(model_dir, value.serialized.location));
   const auto weights_location = model_dir / value.serialized.location;
   auto& weights_file = weight_files_[weights_location];
   if (!weights_file) {

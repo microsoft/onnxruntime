@@ -76,6 +76,9 @@ struct MLValueCopyInfo {
 
   // if all the consume ops are from the same stream, this variable is the stream index; otherwise -1
   int unique_stream_index_consumes_it = -1;
+
+  // true for a subgraph feed that is an implicit input of a control flow node on an EP without a stream (e.g. CPU)
+  bool has_streamless_nested_consumer = false;
 };
 
 class FeedsFetchesManager {

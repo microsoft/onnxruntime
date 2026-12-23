@@ -68,7 +68,20 @@
   if(MSVC AND onnxruntime_target_platform STREQUAL "x64")
     set_source_files_properties(
       "${ONNXRUNTIME_ROOT}/contrib_ops/cuda/moe/moe_packed_cpu_avx2.cc"
+      "${ONNXRUNTIME_ROOT}/contrib_ops/cuda/moe/moe_packed_trellis_cpu_avx2.cc"
+      "${ONNXRUNTIME_ROOT}/contrib_ops/cuda/moe/moe_packed_cptc_cpu_avx2.cc"
       PROPERTIES COMPILE_FLAGS "/arch:AVX2"
+    )
+    set_source_files_properties(
+      "${ONNXRUNTIME_ROOT}/contrib_ops/cuda/moe/moe_packed_cpu_avx512.cc"
+      "${ONNXRUNTIME_ROOT}/contrib_ops/cuda/moe/moe_packed_cptc_cpu_avx512.cc"
+      PROPERTIES COMPILE_FLAGS "/arch:AVX512"
+    )
+  endif()
+  if(NOT MSVC AND (CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$"))
+    set_source_files_properties(
+      "${ONNXRUNTIME_ROOT}/contrib_ops/cuda/moe/moe_packed_cptc_cpu_neon.cc"
+      PROPERTIES COMPILE_FLAGS "-march=armv8.2-a+dotprod"
     )
   endif()
 
@@ -91,6 +104,13 @@
   include(onnxruntime_cuda_source_filters.cmake)
   include(onnxruntime_cuda_cccl.cmake)
   onnxruntime_filter_cuda_cu_sources(onnxruntime_cuda_contrib_ops_cu_srcs)
+
+  if (NOT onnxruntime_USE_TRELLIS)
+    list(FILTER onnxruntime_cuda_contrib_ops_cc_srcs EXCLUDE REGEX ".*/contrib_ops/cuda/moe/moe_packed_(trellis|cptc)_cpu.*\\.cc$")
+    list(FILTER onnxruntime_cuda_contrib_ops_cu_srcs EXCLUDE REGEX ".*/contrib_ops/cuda/quantization/trellis/.*")
+    list(FILTER onnxruntime_cuda_contrib_ops_cu_srcs EXCLUDE REGEX ".*/contrib_ops/cuda/quantization/matmul_packed_trellis\\.cu$")
+    list(FILTER onnxruntime_cuda_contrib_ops_cu_srcs EXCLUDE REGEX ".*/contrib_ops/cuda/moe/moe_packed_(exl3|cptc)\\.cu$")
+  endif()
 
   if (NOT onnxruntime_USE_TRT_FUSED_ATTENTION)
     # Drop the prebuilt TensorRT fused MHA cubin blobs. cudaDriverWrapper is kept because
@@ -686,6 +706,7 @@
   # Cannot use glob because the file cuda_provider_options.h should not be exposed out.
   set(ONNXRUNTIME_CUDA_PROVIDER_PUBLIC_HEADERS
         "${REPO_ROOT}/include/onnxruntime/core/providers/cuda/cuda_context.h"
+        "${REPO_ROOT}/include/onnxruntime/core/providers/cuda/cuda_moe_elastic_api.h"
         "${REPO_ROOT}/include/onnxruntime/core/providers/cuda/cuda_resource.h"
       )
   set_target_properties(onnxruntime_providers_cuda PROPERTIES

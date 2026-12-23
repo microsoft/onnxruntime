@@ -16,12 +16,8 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parents[2]
 WEBGPU_CGMANIFEST = Path(__file__).resolve().with_name("cgmanifest.webgpu.json")
 DEPS_TXT = REPO_ROOT / "cmake" / "deps.txt"
-PLUGIN_WIN_WEBGPU_STAGE = (
-    REPO_ROOT / "tools" / "ci_build" / "github" / "azure-pipelines" / "stages" / "plugin-win-webgpu-stage.yml"
-)
 
 DAWN_REPOSITORY_URL = "https://github.com/google/dawn.git"
-DXC_REPOSITORY_URL = "https://github.com/microsoft/DirectXShaderCompiler.git"
 
 
 def _load_manifest() -> dict[str, Any]:
@@ -60,19 +56,16 @@ def _registrations(manifest: dict[str, Any]) -> list[dict[str, Any]]:
     return manifest["registrations"]
 
 
-def _find_git_registration(manifest: dict[str, Any], repository_url: str, *, tag: str | None = None) -> dict[str, Any]:
+def _find_git_registration(manifest: dict[str, Any], repository_url: str) -> dict[str, Any]:
     matches = []
     for registration in _registrations(manifest):
         git = _git_component(registration)
         if git is None or git["repositoryUrl"] != repository_url:
             continue
-        if tag is not None and git.get("tag") != tag:
-            continue
         matches.append(registration)
 
     if len(matches) != 1:
-        suffix = f" with tag {tag}" if tag is not None else ""
-        raise ValueError(f"expected exactly one registration for {repository_url}{suffix}, found {len(matches)}")
+        raise ValueError(f"expected exactly one registration for {repository_url}, found {len(matches)}")
     return matches[0]
 
 
@@ -91,20 +84,6 @@ def _dawn_pin_from_deps_txt(deps_file: Path = DEPS_TXT) -> tuple[str, str]:
     return "commitHash", pin
 
 
-def _dxc_release_from_pipeline(pipeline_file: Path = PLUGIN_WIN_WEBGPU_STAGE) -> tuple[str, str, str]:
-    pipeline_text = pipeline_file.read_text(encoding="utf-8")
-    url_match = re.search(r'\$dxcZipUrl = "([^"]+)"', pipeline_text)
-    hash_match = re.search(r'\$expectedHash = "([0-9A-Fa-f]+)"', pipeline_text)
-    if not url_match or not hash_match:
-        raise ValueError(f"could not find DXC release URL/hash in {pipeline_file}")
-
-    tag_match = re.search(r"/download/(v[^/]+)/", url_match.group(1))
-    if not tag_match:
-        raise ValueError(f"could not find DXC release tag in {url_match.group(1)}")
-
-    return tag_match.group(1), url_match.group(1), hash_match.group(1).upper()
-
-
 def _validate_dawn_root(manifest: dict[str, Any], deps_file: Path = DEPS_TXT) -> None:
     registration = _find_git_registration(manifest, DAWN_REPOSITORY_URL)
     git = _git_component(registration)
@@ -115,21 +94,6 @@ def _validate_dawn_root(manifest: dict[str, Any], deps_file: Path = DEPS_TXT) ->
     if git.get(pin_field) != expected_pin:
         raise ValueError(
             f"Dawn manifest {pin_field} {git.get(pin_field)} does not match {deps_file} {pin_field} {expected_pin}"
-        )
-
-
-def _validate_dxc_release(manifest: dict[str, Any], pipeline_file: Path = PLUGIN_WIN_WEBGPU_STAGE) -> None:
-    expected_tag, expected_url, expected_hash = _dxc_release_from_pipeline(pipeline_file)
-    registration = _find_git_registration(manifest, DXC_REPOSITORY_URL, tag=expected_tag)
-    git = _git_component(registration)
-    if git is None:
-        raise ValueError(f"DXC {expected_tag} registration must be a git component")
-
-    comments = registration.get("comments", "")
-    if expected_url not in comments or expected_hash not in comments:
-        raise ValueError(
-            f"DXC {expected_tag} registration comments must contain pipeline URL {expected_url} "
-            f"and SHA256 {expected_hash}"
         )
 
 
@@ -164,11 +128,9 @@ def validate_manifest(
     manifest: dict[str, Any],
     *,
     deps_file: Path = DEPS_TXT,
-    pipeline_file: Path = PLUGIN_WIN_WEBGPU_STAGE,
 ) -> None:
     """Validate reviewed metadata against the selected checkout's pins."""
     _validate_dawn_root(manifest, deps_file)
-    _validate_dxc_release(manifest, pipeline_file)
     _validate_dawn_dependency_roots(manifest)
 
 

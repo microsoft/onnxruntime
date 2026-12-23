@@ -41,5 +41,16 @@ template <typename T>
 Status LaunchSmallNGemv(cudaStream_t stream, const T* a, const T* b, T* c,
                         int m, int n, int k, float* workspace, unsigned int* counter);
 
+// Small-M (M <= 8) tensor-core GEMV for a constant B on sm_90+ (see matmul_small_m_cluster.cuh): one thread block
+// cluster per 32-column tile splits K and reduces the fp32 partials in a fixed order, in a single kernel without
+// workspace. MatMul uses it only when enabled (see kSmallMClusterGemvConfig), since it sums K in a different order than
+// cuBLAS. Returns the cluster size to launch with, or 0 when the current device, shape or layout is not eligible.
+int SmallMClusterGemvClusterSize(int64_t m, int64_t n, int64_t k, const void* a, const void* b, const void* c);
+
+// Launches with programmatic dependent launch and reads B before waiting for the previous kernel, so B must not be
+// written by earlier work on the stream (a constant initializer).
+template <typename T>
+Status LaunchSmallMClusterGemv(cudaStream_t stream, const T* a, const T* b, T* c, int m, int n, int k, int cluster);
+
 }  // namespace cuda
 }  // namespace onnxruntime

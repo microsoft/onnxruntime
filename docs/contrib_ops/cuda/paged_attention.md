@@ -4,6 +4,140 @@ Status: **Draft / proposal**
 Scope: `com.microsoft::PagedAttention`, CUDA Execution Provider
 Related: [gqa.md](gqa.md) (`com.microsoft::GroupQueryAttention`)
 
+### Experimental runtime formats with Inkling relative attention
+
+The CUDA runtime-format path accepts `k=bf16|v=fp16`, `int8_g64`, `fp8_token_head`, `int8` (per-(token, head)
+scales), `nvfp4_g16`, and `k8v4` for Inkling's BF16 `H=24, Hkv=8, D=128` relative-attention geometry.
+It reuses the native relative prologue for Q/K clipping, relative-query clipping,
+V RMS normalization, and position-dependent log scaling. Packed K/V input is supported.
+Relative logits and per-token sinks are applied before softmax normalization; the output
+gate is applied **after** inverse V rotation. DFlash2 keeps its own native cache format.
+
+K8V4, NVFP4 group16, INT8 group64, FP8 token-head, and INT8 token-head use tiled BF16 tensor-core
+prefill and speculative verification, plus grouped split-KV decode, on SM80+ for cache block sizes
+divisible by 32. Packed FP4 keys/values with FP8 group16 scales, FP8 values with FP16 row scales,
+or INT8 values with FP16 group64/FP32 row scales are decoded into registers/shared
+tiles, not a full-size dequantized cache.
+The existing dynamic scales and rotations are preserved. Other geometries and formats
+retain reference split-KV attention. These runtime presets remain experimental pending
+broader quality and performance qualification.
+Tensor-core tiles round dequantized values to BF16, so generated tokens need not match
+the FP32 reference attention bit-for-bit. Optimized-versus-reference tests require
+relative L2 below 1% for full and sliding attention, including unaligned appends.
+At 16K or more effective KV tokens, BF16, K8V4, and NVFP4 target four split-KV
+CTA waves instead of three, subject to the existing length and 64-split limits.
+Sliding windows use their effective window length, not the full context.
+Native FP16 and calibrated per-channel INT8 continue to use their existing tuned kernels.
+For these dynamic-scale formats, when no `slot_mapping` input is used, one fused prologue kernel does Q/K
+clipping, V normalization, optional Hadamard rotation, and K/V encoding plus cache append. One fused
+epilogue kernel does error poisoning, padding masking, inverse V rotation, and output gating. Together
+they replace about eight small launches per layer. The fused path is bit-exact with the unfused one.
+Relative attention on the runtime-format path does not support rotary, non-causal
+attention, external Q/K normalization, or softcap.
+Speculative tree verification (`tree_parent_ids`, input 23) with real tree rows is `NOT_IMPLEMENTED`
+on any runtime-format path; an all-linear (`-2`) `tree_parent_ids` input is treated as
+absent, as on the standard path (outside CUDA graph capture, where it cannot be inspected).
+`attention_metadata[2] == -2` (append only) appends the new tokens and returns zeros on these paths too.
+To give an exported model another KV cache format, write a graph-only variant:
+`python -m onnxruntime.tools.kv_cache_format_variant --input model.onnx --output model_k8v4.onnx --kv-format k8v4`.
+The tool writes the format attributes, cache types, and side planes, and refuses formats the kernels do not implement
+or node inputs they cannot run with. It keeps references to the source model's external data files, so the variant is
+written to the source model's directory.
+`test_paged_attention_rel_fp16kv.py` covers the six presets against native BF16 for both
+full and sliding-window attention across prefill, verification, and decode, including
+multiple cache blocks and distances beyond the 1024-token relative-bias table.
+
+On an RTX 4090, the NVFP4 tiled path reduced the 8192-token full-attention main GPU
+kernel from 695453 to 4057 us for prefill, 1626 to 47 us for eight-token verification,
+and 231 to 27 us for single-token decode. At 90112 tokens, K8V4 verification/decode
+fell from 367/311 to 298/254 us; calibrated INT8 was 277/321 us.
+BF16 verification improved only slightly (459 to 446 us); its larger KV bandwidth
+and whole-model memory residency remain important. These are isolated attention
+kernel measurements, not end-to-end generation speedups.
+
+#### RTX 4090 optimization measurements
+
+On 2026-12-01, three repetitions of `512 -> 2048 -> 8192 -> 2048` prompts
+(actual lengths `512, 2045, 8192, 2045`), with greedy DFlash2 width 7 and 128 generated
+tokens per request, gave these **median 8192-token end-to-end** results:
+
+| Target format | Prefill, prompt tokens / TTFT (tok/s) | Decode (tok/s) |
+| --- | ---: | ---: |
+| Calibrated per-channel INT8 | 8161.86 | 183.88 |
+| K8V4 | 2378.46 | 155.72 |
+| INT8 group64 | 2378.46 | 147.05 |
+
+This was a shared, memory-constrained desktop, not a controlled performance qualification.
+The unchanged INT8 baseline itself varied substantially between reference and optimized
+runtime sweeps. Every repeated prompt produced identical output within its format/runtime,
+including recovery after 8K; outputs across reference/optimized kernels were not generally
+identical. The earlier reference-kernel MMLU scores were **not** remeasured.
+
+An additional single-operator benchmark excludes model loading and MoE. At 8192 full-attention
+tokens, median **prefill / verify-8 / decode-1 latency**, including preprocessing, append,
+and ORT dispatch/synchronization, was **4.700 / 0.109 / 0.096 ms** for per-channel INT8,
+**5.014 / 0.131 / 0.124 ms** for K8V4, and **5.018 / 0.117 / 0.109 ms** for INT8 group64.
+It used synthetic BF16 inputs, fixed positive per-channel INT8 scales, three warmups,
+and 20 timed calls per phase. These are operator latencies, not isolated kernel times
+or accuracy measurements.
+
+The full-model prefill gap in the table above was mostly an environment artifact. nsys and
+idle-GPU reruns showed that on this desktop, the Inkling packages run with only about 0.1 GiB
+of VRAM free. A WDDM demotion can then switch a process into a persistent slow mode, with prefill
+around 1,500–4,700 tok/s, regardless of format. On 2026-12-02, with the fused prologue and epilogue
+and a stable GPU, an interleaved run was done (INT8, K8V4, G64, G64, K8V4, INT8; 12 requests each;
+first sweep excluded). Medians of the warm requests were:
+
+| Position (actual tokens) | INT8 prefill / step ms | K8V4 prefill / step ms | INT8 group64 prefill / step ms |
+| --- | ---: | ---: | ---: |
+| 512 | 4484 / 16.96 | 4453 / 17.40 | 4452 / 17.14 |
+| 2045 | 8360 / 17.63 | 8288 / 17.78 | 8311 / 17.57 |
+| 8192 | 8245 / 17.84 | 8154 / 17.94 | 8156 / 18.18 |
+| 2045, after 8192 | 8358 / 17.59 | 8287 / 17.78 | 8305 / 17.65 |
+
+`step ms` is the DFlash2 decode-step latency. Decode tok/s also depends on draft acceptance,
+which differs between formats. Both runtime formats are within about 0–2.6% of calibrated INT8.
+
+### Experimental SealKV CPTC runtime formats (`k4v4_cptc`, `k4v2_cptc`, `k2v2_cptc`)
+
+`PagedAttention` on CUDA supports the three SealKV CPTC presets (`k4v4_cptc`, `k4v2_cptc`, `k2v2_cptc`) for
+`FP16` and `BF16` activations, `head_size in {32, 64, 128, 256}`, `block_size >= 16` (`block_size % 16 == 0`),
+and `block_table + past_seqlens` addressing (`slot_mapping`, `kv_cache_layout=LATENT`, and `tree_parent_ids`
+are rejected).
+
+A CUDA plugin EP built without SealKV CPTC support rejects these formats when it creates the session. The recent-token
+window is part of the pair spec (`k=<spec>|v=<spec>|window=<sink>,<ring>,<read>,<k|v|kv>,<copy_spec>`); the CPTC presets
+carry the default `128,256,224,kv,bf16` window.
+
+- **Paged 16-token BMS side plane:** Each 16-token sub-block within a physical page `[num_blocks, block_size,
+  kv_num_heads, side_extent]` (`side_extent = 4, 8, 8, 12` for `D = 32, 64, 128, 256`) stores per-slot FP16
+  residual scales (`a_t`) at bytes `[0..1]`, the shared per-channel INT4 offset-binary mean (`u_j`) strided
+  across the 16 rows at `D / 32` bytes per slot, and the FP16 mean scale (`m_h`) in row 0 (or split across rows
+  0 and 1 for `D = 32`). Every sub-block is self-contained inside its physical page, preserving compatibility with
+  paged block reuse.
+- **Physical-block-tagged BF16 Sink/Ring cache (`PagedCptcWindowState`):** Kernel-private device buffers cache the
+  leading 128 sink tokens and recent 256-token ring in rotated BF16, keyed by `(physical_block_id, sub_block)` and
+  logical `base_pos`. The window uses the CUDA provider allocator and is capped at 16 MiB per node, including packed
+  snapshots. Enable the window by supplying
+  `cptc_cache_generation`, a CPU int64 scalar (input 24). Keep it stable while continuing a cache and change it
+  before using any externally recycled or restored page, even when the addresses and packed bytes match.
+  Changing the generation or the bound cache buffers invalidates the window. Snapshots can detect additional
+  packed-byte changes but cannot identify which BF16 rows produced equal bytes. Without a generation input,
+  attention uses the packed cache only. Use packed-only mode for CUDA graph capture.
+- **Write-through sealing:** Full 16-token prefill sub-blocks contained in the step's input are sealed directly from
+  the input tensor; boundary and decode tokens stage into the tagged BF16 window and write a valid per-token CPTC
+  row until slot 15 completes and seals the full 16-token BMS block when the full window entry is available. Attention
+  reads the current chunk before appending or sealing, uses the tagged BF16 window on a hit for previous tokens, and
+  falls back to CPTC + BMS decoding otherwise. FP16 activations use FP32 rotated attention intermediates and narrow
+  the output only after the seed-0 inverse RHT. Residual scales use the row's RMS with finite FP16 saturation.
+  When rollback truncates a sub-block with a nonzero packed mean, all retained rows must still be in the BF16
+  window. Retained rows take priority over new sub-blocks that hash to the same window entry; those new
+  sub-blocks remain packed-only. If the retained rows are missing, the packed mean can depend on the discarded
+  suffix: the invocation leaves packed rows and
+  other sequences' live BF16 rows unchanged and emits NaNs via the device validation path. Aligned rollbacks and
+  rollbacks into zero-mean per-token sub-blocks do not require a window. An accepted rollback that leaves the sub-block partial re-encodes
+  its live rows with zero mean, so later continuations do not depend on retaining the BF16 window.
+
 > **Compatibility decision.** `PagedAttention` is already serialized as `com.microsoft::PagedAttention`
 > opset 1. [§4](#4-schema-the-compatible-contract) is the single normative contract for that opset and
 > evolves it **additively only**. [§21](#21-deferred-breaking-contract) records the breaking
@@ -383,6 +517,13 @@ attention_metadata : (2,) or (3,) int32, OrtMemTypeCPUInput
 - Even for an invalid bound, every device read must remain memory-safe: device lengths and static
   tensor capacities guard all accesses. This safety property does not imply a correct result when
   the producer violates the upper-bound contract.
+- CUDA accepts `max_kv_len_lower_bound == -2` as an append-only sentinel for causal and non-causal
+  nodes alike: the step only normalizes/rotates K and appends K/V to the paged cache, skips
+  attention, and zero-fills `output`. Use it only when no consumer reads `output` for that step.
+  Like the other bounds, the sentinel is read on the host when the node runs, so under CUDA graphs it
+  is fixed when the graph is captured: replays repeat the recorded append-only (or attention) launches
+  whatever `attention_metadata` then holds. Switching a step to or from append-only needs its own
+  graph (a separate `gpu_graph_id`) or a new capture; changing the input value alone has no effect.
 - It must be a **graph input fed from the host**, never the output of an in-graph node. An in-graph
   producer would be placed on the CPU EP and trip the `AreAllNodesInMainGraphAssignedToOneEp` check
   that gates graph capture.
@@ -817,6 +958,23 @@ when reusing a directory configured with the feature disabled. INT8 kernels are 
 >   metadata-bounded speculative steps. Non-causal H128 multi-token steps use a portable or gathered
 >   backend. Single-token decode reads and
 >   dequantizes the cache in place through XQA when eligible or `PagedDecodeSplitKV` otherwise.
+> - **Tree speculative verification (`tree_parent_ids`) provider limits:** `tree_parent_ids` is
+>   supported on CUDA only (both `PagedXqaSpecDec` for eligible geometries when XQA is enabled and
+>   `PagedDecodeSplitKV` portable paged decode otherwise) up to 32 tokens per tree sequence; it is
+>   rejected on the relative-bias path (`rel_query != nullptr`), with sliding-window XQA
+>   (`local_window_size > 0` falls back to portable paged decode), and whenever `max_query_len > 32`.
+>   For each non-empty sequence, local index 0 equal to `-2` selects standard linear masking (all
+>   entries in that sequence must be `-2`); otherwise every local index `t` must satisfy
+>   `-1 <= tree_parent_ids[t] < t` (strict topological order). An eager run validates this on the host
+>   and returns an error before writing the KV cache. CUDA graph replay skips that check because each
+>   speculative step replays the captured graph with a new draft tree, so the kernels validate each
+>   sequence on device instead: a malformed sequence gets NaN in its output rows and its K/V is not
+>   written to the cache.
+>   Outside CUDA graph capture, an input whose every sequence is `-2` is treated as if
+>   `tree_parent_ids` were omitted, so a long linear prefill through a tree-capable graph keeps the
+>   regular backends (including FlashAttention) and is not subject to the 32-token tree limit.
+>   Non-tree speculative width limits remain separate: 2–8 for XQA speculative decode and 2–16 for
+>   portable speculative decode.
 > - Because a quantized cache never reaches Flash's *paged* kernel, the `block_size` tiling
 >   constraint of §18.1 does not apply to it; Flash eligibility skips that check when the cache is
 >   quantized. Any power-of-two `block_size >= 16` works with a quantized cache on either backend.
@@ -917,7 +1075,12 @@ when reusing a directory configured with the feature disabled. INT8 kernels are 
 >   `token_count * num_heads` would leave the device under-occupied. `max_kv_len` may be an upper
 >   bound. FlashAttention keeps the replay-wide split count and workspaces fixed while partitioning
 >   each varlen sequence from its live device length, so loose upper bounds do not concentrate useful
->   tiles in the first split. Empty splits publish `(max = -FLT_MAX, denom = 0)` and the reduce kernel
+>   tiles in the first split. It splits one-token-per-sequence decode steps and single-sequence steps
+>   of up to 64 query tokens (one split-kernel row block, e.g. a speculative drafter block). With a
+>   local window, the split heuristic and lower-bound check use at most `local_window_size +
+>   max_query_len` keys, and the kernel partitions only the tiles from the window's left edge on.
+>   For a single sequence the combine kernel writes only its live query rows (`cumulative_seqlens_q[1]`).
+>   Empty splits publish `(max = -FLT_MAX, denom = 0)` and the reduce kernel
 >   skips them, so their accumulator slice is never read.
 > - The `FlashAttention` / `EfficientAttention` prologue (packed-QKV unpack, fused QK-Norm + rotary,
 >   `ReshapeAndCache`) was factored into a shared `PrepareQueryAndCache`, which the decode backend

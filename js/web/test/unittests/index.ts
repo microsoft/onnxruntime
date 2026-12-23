@@ -8,7 +8,12 @@ if (typeof window !== 'undefined') {
   if (!BUILD_DEFS.DISABLE_JSEP) {
     require('./backends/webgpu/test-group-query-attention');
   }
+  require('./backends/webgpu/test-graph-capture-io-binding');
+  if (!BUILD_DEFS.DISABLE_WEBGPU) {
+    require('./backends/webgpu/test-session-release-memory');
+  }
   require('./backends/webgpu/test-view-op-registrations');
+  require('./backends/webnn/test-webnn-session');
   require('./backends/webgl/test-glsl-function-inliner');
   require('./backends/webgl/test-conv-new');
   require('./backends/webgl/test-pack-unpack');
@@ -21,6 +26,8 @@ require('./backends/wasm/test-lora-adapter');
 require('./backends/wasm/test-operator-type-coverage');
 
 require('./ep-context-data-read');
+
+require('./kv-cache-quantization-bits');
 
 require('./pool-output-shape');
 
