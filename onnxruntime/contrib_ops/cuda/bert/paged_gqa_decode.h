@@ -80,6 +80,9 @@ struct PagedGqaDecodePlan {
 
 inline bool PagedGqaDecodeAligned(const void* p) { return reinterpret_cast<uintptr_t>(p) % 16 == 0; }
 
+// Whether the build has the SM 9.0 warpgroup-MMA kernel.
+bool PagedGqaWgmmaBuilt();
+
 bool PagedGqaDecodeSupported(int num_heads, int kv_heads, int head_size, int block_size);
 
 // Kernel and split count for the static shapes of a launch: max_kv_len is the block-table capacity (max_blocks_per_seq *

@@ -1584,11 +1584,13 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
                        PagedGqaDecodeSupported(parameters.num_heads, parameters.kv_num_heads, parameters.head_size,
                                                parameters.block_size);
       if (use_gqa_decode) {
+        // token_count is the batch total. One token per request gives the wgmma kernel's four-token blocks no keys to share.
+        const int wgmma_min_kv_len = use_xqa_spec_dec ? gqa_wgmma_min_kv_len_ : -1;
         gqa_decode_plan = PlanPagedGqaDecode(
             parameters.token_count, parameters.num_heads, parameters.kv_num_heads, parameters.block_size,
             parameters.max_num_blocks_per_seq * parameters.block_size, parameters.local_window_size,
             std::is_same_v<TCACHE, uint8_t>, device_prop.major * 10 + device_prop.minor,
-            device_prop.multiProcessorCount, gqa_wgmma_min_kv_len_);
+            device_prop.multiProcessorCount, wgmma_min_kv_len);
       }
     }
     if (gqa_only_step && !use_gqa_decode) {
@@ -1939,6 +1941,8 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
         debug_info.num_splits = num_splits;
       } else if (use_gqa_decode) {
         debug_info.num_splits = gqa_decode_plan.num_splits;
+        debug_info.gqa_tc_mma =
+            gqa_decode_plan.wgmma ? "wgmma" : (PagedGqaWgmmaBuilt() ? "mma.sync" : "mma.sync-only");
       }
       debug_info.gqa_group_size = parameters.num_heads / parameters.kv_num_heads;
       debug_info.effective_kv_length_bound =

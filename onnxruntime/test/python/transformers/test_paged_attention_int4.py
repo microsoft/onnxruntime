@@ -1049,17 +1049,23 @@ class TestPagedAttentionInt4(unittest.TestCase):
                                     )
 
     def check_gqa_matches_portable(self, model, feeds):
-        outputs = []
-        for enabled, kernel in (("0", "DECODER_ATTENTION"), ("1", "GQA_TC_DECODE")):
-            with patch.dict(os.environ, {"ORT_ENABLE_XQA": enabled, "ORT_PAGED_GQA_DECODE": enabled}):
-                outputs.append(run_with_kernel(model, feeds, kernel)[0])
-        portable, actual = outputs
-        self.assertTrue(np.isfinite(actual["output"].astype(np.float32)).all())
-        np.testing.assert_allclose(
-            actual["output"].astype(np.float32), portable["output"].astype(np.float32), atol=6e-3, rtol=5e-3
-        )
-        for name in ("key_cache_out", "value_cache_out"):
-            np.testing.assert_array_equal(actual[name], portable[name])
+        with patch.dict(os.environ, {"ORT_ENABLE_XQA": "0", "ORT_PAGED_GQA_DECODE": "0"}):
+            portable = run_with_kernel(model, feeds, "DECODER_ATTENTION")[0]
+        # The SM 9.0 wgmma kernel serves the shapes it supports from this KV capacity on; -1 keeps the mma.sync kernel.
+        for wgmma_min_kv in ("-1", "0"):
+            environment = {
+                "ORT_ENABLE_XQA": "1",
+                "ORT_PAGED_GQA_DECODE": "1",
+                "ORT_PAGED_GQA_WGMMA_MIN_KV": wgmma_min_kv,
+            }
+            with self.subTest(wgmma_min_kv=wgmma_min_kv), patch.dict(os.environ, environment):
+                actual = run_with_kernel(model, feeds, "GQA_TC_DECODE")[0]
+                self.assertTrue(np.isfinite(actual["output"].astype(np.float32)).all())
+                np.testing.assert_allclose(
+                    actual["output"].astype(np.float32), portable["output"].astype(np.float32), atol=6e-3, rtol=5e-3
+                )
+                for name in ("key_cache_out", "value_cache_out"):
+                    np.testing.assert_array_equal(actual[name], portable[name])
 
     @unittest.skipUnless(has_sm80_cuda(), "The GQA decode kernel requires an SM80 or newer GPU")
     def test_bf16_gqa_tc_decode_tree(self):

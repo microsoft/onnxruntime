@@ -135,6 +135,16 @@ struct TokenRange {
   bool active;  // false for the padding tokens of the last block
 };
 
+// Dynamic shared memory of a block: the tiles take 80 KB, and a kernel may declare only 48 KB statically. The kernel has no
+// static shared variables, so this starts at the aligned base of the shared window.
+struct alignas(1024) BlockTiles {
+  half q[kQueryRows * kHead];
+  half k[kKeys * kHead];
+  half v[kKeys * kHead];
+  TokenRange token_ranges[kTokens];
+};
+extern __shared__ __align__(1024) unsigned char block_tiles[];
+
 // Grid (splits, kv heads, token blocks). Every block writes the unnormalized partial of its rows (split maximum -inf when
 // it saw no key), which PagedGqaDecodeCombineKernel merges.
 __global__ void __launch_bounds__(128, 2) PagedGqaVerifySm90Kernel(const PagedGqaDecodeParams p) {
@@ -148,10 +158,11 @@ __global__ void __launch_bounds__(128, 2) PagedGqaVerifySm90Kernel(const PagedGq
   const int q = static_cast<int>(blockIdx.z) * kTokens + warp;
   const int group = p.num_heads / p.kv_heads;
 
-  __shared__ __align__(1024) half q_tile[kQueryRows * kHead];
-  __shared__ __align__(1024) half k_tile[kKeys * kHead];
-  __shared__ __align__(1024) half v_tile[kKeys * kHead];
-  __shared__ TokenRange token_ranges[kTokens];
+  BlockTiles& tiles = *reinterpret_cast<BlockTiles*>(block_tiles);
+  half* const q_tile = tiles.q;
+  half* const k_tile = tiles.k;
+  half* const v_tile = tiles.v;
+  TokenRange* const token_ranges = tiles.token_ranges;
 
   // As in PagedGqaDecodeKernel: with metadata_ready the range lookup overlaps the producer of Q and the cache.
   if (!p.metadata_ready) onnxruntime::cuda::PdlWait();
@@ -216,9 +227,9 @@ __global__ void __launch_bounds__(128, 2) PagedGqaVerifySm90Kernel(const PagedGq
     const bool mine = self.active && me.batch_index == b;
     const int* table = p.block_table + static_cast<int64_t>(b) * p.max_blocks_per_seq;
     const int tile0 = lo / kKeys;
-    const int tiles = (hi + kKeys - 1) / kKeys - tile0;
-    const int per = tiles / p.num_splits;
-    const int rem = tiles % p.num_splits;
+    const int tile_count = (hi + kKeys - 1) / kKeys - tile0;
+    const int per = tile_count / p.num_splits;
+    const int rem = tile_count % p.num_splits;
     const int begin = tile0 + split * per + min(split, rem);
     const int end = begin + per + (split < rem ? 1 : 0);
 
@@ -270,6 +281,9 @@ __global__ void __launch_bounds__(128, 2) PagedGqaVerifySm90Kernel(const PagedGq
         }
         WgmmaCommitAndWait();
 
+        // Scaled before the masking: the scale may be negative, which would turn a masked -inf into +inf.
+#pragma unroll
+        for (int i = 0; i < 64; ++i) s[i] *= qk_scale;
         const int key0 = tile * kKeys;
         const bool all_visible = mine && key0 >= me.lo && key0 + kKeys <= me.step_begin;
         if (!all_visible) {
@@ -296,7 +310,7 @@ __global__ void __launch_bounds__(128, 2) PagedGqaVerifySm90Kernel(const PagedGq
           for (int j = 0; j < kKeys / 8; ++j) tile_max = fmaxf(tile_max, fmaxf(s[4 * j + 2 * h], s[4 * j + 2 * h + 1]));
           tile_max = fmaxf(tile_max, __shfl_xor_sync(0xffffffffu, tile_max, 1));
           tile_max = fmaxf(tile_max, __shfl_xor_sync(0xffffffffu, tile_max, 2));
-          const float new_max = fmaxf(m[h], tile_max * qk_scale);
+          const float new_max = fmaxf(m[h], tile_max);
           ref[h] = new_max == -INFINITY ? 0.0f : new_max;
           alpha[h] = m[h] == -INFINITY ? 0.0f : Exp2(m[h] - ref[h]);
           m[h] = new_max;
@@ -307,8 +321,8 @@ __global__ void __launch_bounds__(128, 2) PagedGqaVerifySm90Kernel(const PagedGq
         for (int j = 0; j < kKeys / 8; ++j) {
 #pragma unroll
           for (int h = 0; h < 2; ++h) {
-            const float p0 = Exp2(s[4 * j + 2 * h] * qk_scale - ref[h]);
-            const float p1 = Exp2(s[4 * j + 2 * h + 1] * qk_scale - ref[h]);
+            const float p0 = Exp2(s[4 * j + 2 * h] - ref[h]);
+            const float p1 = Exp2(s[4 * j + 2 * h + 1] - ref[h]);
             sum[h] += p0 + p1;
             pf[j >> 1][(j & 1) * 2 + h] = FloatsToHalf2(p0, p1);
           }
@@ -357,8 +371,10 @@ __global__ void __launch_bounds__(128, 2) PagedGqaVerifySm90Kernel(const PagedGq
 Status LaunchPagedGqaVerifySm90(const PagedGqaDecodeParams& params, cudaStream_t stream) {
   static onnxruntime::cuda::CudaPerDeviceFlag image_flag;
   const dim3 grid(params.num_splits, params.kv_heads, (params.tokens + kTokens - 1) / kTokens);
-  return CUDA_CALL(onnxruntime::cuda::LaunchKernelPdl(image_flag, PagedGqaVerifySm90Kernel, grid, dim3(128), 0, stream,
-                                                      params));
+  CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(PagedGqaVerifySm90Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            static_cast<int>(sizeof(BlockTiles))));
+  return CUDA_CALL(onnxruntime::cuda::LaunchKernelPdl(image_flag, PagedGqaVerifySm90Kernel, grid, dim3(128),
+                                                      sizeof(BlockTiles), stream, params));
 }
 
 }  // namespace cuda
