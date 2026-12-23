@@ -42,6 +42,10 @@ class QMoE final : public CudaKernel, public MoEBase, public onnxruntime::moe_of
   explicit QMoE(const OpKernelInfo& op_kernel_info);
   ~QMoE() override;
   Status ComputeInternal(OpKernelContext* ctx) const override;
+  // The routed experts. Sets *shared_expert_done when the shared expert of inputs 21 to 24 was added as well.
+  Status ComputeExperts(OpKernelContext* ctx, bool* shared_expert_done) const;
+  // Adds the gated shared expert to the routed output.
+  Status AddSharedExpert(OpKernelContext* ctx) const;
   Status ComputeInt3(OpKernelContext* ctx) const;
   Status PrePack(const Tensor& tensor, int input_idx, AllocatorPtr alloc,
                  bool& is_packed, PrePackedWeights* prepacked_weights) override;
@@ -337,6 +341,9 @@ class QMoE final : public CudaKernel, public MoEBase, public onnxruntime::moe_of
 
   mutable onnxruntime::llm::kernels::cutlass_kernels::MoeGemmProfiler mGemmProfiler;
   mutable std::mutex mGemmProfilerMutex;
+  bool has_shared_expert_ = false;
+  int64_t shared_expert_hidden_size_ = 0;
+  IAllocatorUniquePtr<void> shared_expert_scales_;  // [shared_inter_size / 32, hidden_size], from PrePack
 
   struct Fp4GemvTuneKey {
     bool is_fp16 = false;
