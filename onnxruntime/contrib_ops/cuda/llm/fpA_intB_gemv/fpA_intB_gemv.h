@@ -230,6 +230,12 @@ struct Params {
   // SM 9.0 (device_sm and device_sm_count must be reported). Other launches ignore it.
   bool tensor_core = false;
   int decode_variant = 0;
+  // The weight and scales are constant, so kernels that support it may be launched with programmatic dependent launch
+  // and load them while the previous kernel still runs.
+  bool programmatic_launch = false;
+  // With programmatic_launch: K steps of weights that the tensor-core kernels request for the L2 cache ahead of their
+  // loads.
+  int prefetch_steps = 0;
   // Device that runs the launch, reported by the caller (0 = unknown, which selects the device-independent
   // cutoffs and no wave-aware tile). The raw device values, not the packing arch passed to kernel_launcher. The
   // dispatcher keys its M = 8 tile choices (A100 windows, wave-aware SM count) on them instead of querying the

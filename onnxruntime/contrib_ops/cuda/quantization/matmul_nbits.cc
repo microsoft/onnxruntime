@@ -1411,6 +1411,8 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
               1.f, m, n, k, static_cast<int>(block_size_), cuda_kernel_type);
           params.device_sm = sm_;
           params.device_sm_count = GetDeviceProp().multiProcessorCount;
+          params.programmatic_launch = programmatic_launch_;
+          params.prefetch_steps = prefetch_steps_;
           const int max_short_m = want_explicit_short ? 16 : 32;
           const bool launched = std::is_same_v<T, BFloat16>
                                     ? onnxruntime::llm::kernels::fpA_intB_gemv::LaunchBf16Int4ShortGemm(
@@ -1431,6 +1433,23 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
       }
 
       if constexpr (std::is_same_v<T, BFloat16>) {
+        // The tactic profiler times a kernel alone, so it cannot see that this one overlaps its neighbors. Activations
+        // bound at an element offset take the path below, which stages them.
+        if (programmatic_launch_ && tensor_core_gemv_ && nbits_ == 8 && m <= 8 && n % 16 == 0 && k % 64 == 0 &&
+            k >= 2048 && !has_zero_points_ && !bias_data && FpAIntBPackingSmForKernel() == 80 &&
+            reinterpret_cast<uintptr_t>(a_data) % 16 == 0 && !ctx->GetUseDeterministicCompute()) {
+          onnxruntime::llm::kernels::fpA_intB_gemv::Params params(
+              a_data, nullptr, fpA_intB_weight, fpA_intB_scale_buffer_.get(), nullptr, nullptr, out_data,
+              1.f, m, n, k, static_cast<int>(block_size_), cuda_kernel_type);
+          params.device_sm = sm_;
+          params.device_sm_count = GetDeviceProp().multiProcessorCount;
+          params.tensor_core = true;
+          params.programmatic_launch = true;
+          params.prefetch_steps = prefetch_steps_;
+          onnxruntime::llm::kernels::fpA_intB_gemv::kernel_launcher(80, params, stream);
+          last_compute_workspace_bytes_.store(0, std::memory_order_relaxed);
+          return CUDA_CALL(cudaGetLastError());
+        }
         static const bool int8_short_gemm =
             ParseEnvironmentVariableWithDefault<int>("ORT_INT8_TC_SHORT_GEMM", 1) != 0;
         if (int8_short_gemm && tensor_core_gemv_ && nbits_ == 8 && m > 8 && m <= 32 &&
@@ -1631,6 +1650,8 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
           params.paired_k = bestTactic->cudaKernelVariant == 1;
           params.wave_aware = wave_aware_gemv_;
           params.tensor_core = tensor_core_gemv_;
+          params.programmatic_launch = programmatic_launch_;
+          params.prefetch_steps = prefetch_steps_;
           const auto& device_prop = GetDeviceProp();
           params.device_sm = device_prop.major * 10 + device_prop.minor;
           params.device_sm_count = device_prop.multiProcessorCount;
