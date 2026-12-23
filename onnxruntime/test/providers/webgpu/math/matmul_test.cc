@@ -381,8 +381,8 @@ class WebGpuMatMulGemvTest : public ::testing::Test {
       }
 #if !defined(ORT_USE_EP_API_ADAPTERS)
       auto& context = webgpu::WebGpuContextFactory::GetContext(ep->GetDeviceId());
-      if (!context.HasDevice() || !context.DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
-        GTEST_SKIP() << "A usable FP16 WebGPU adapter is not available.";
+      if (!context.HasDevice()) {
+        GTEST_SKIP() << "A usable WebGPU adapter is not available.";
       }
 #endif
     } catch (const OnnxRuntimeException& error) {
@@ -456,6 +456,9 @@ class WebGpuMatMulGemvTest : public ::testing::Test {
     test.AddOutput<MLFloat16>("Y", y_dims, y);
     test.SetOutputAbsErr("Y", 0.02f);
     test.Config(session_options).ConfigEp(std::move(ep)).RunWithConfig();
+    if (testing::Test::IsSkipped()) {
+      return;
+    }
     ASSERT_GT(dispatches.total, 0u);
     if (expect_gemv) {
       EXPECT_EQ(dispatches.gemv, dispatches.total);

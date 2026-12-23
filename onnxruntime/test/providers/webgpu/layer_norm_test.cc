@@ -101,6 +101,9 @@ void RunLayerNormTest(bool simplified, bool has_bias, bool with_stats) {
     SessionOptions session_options;
     ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
     test.Config(session_options).ConfigEp(std::move(webgpu_ep)).RunWithConfig();
+    if (testing::Test::IsSkipped()) {
+      return;
+    }
     ASSERT_EQ(test.GetFetches().size(), with_stats ? (simplified ? 2u : 3u) : 1u);
   }
 }
@@ -183,6 +186,9 @@ void RunLayerNormLargeOffsetTest(bool constant) {
         SessionOptions session_options;
         ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
         test.Config(session_options).ConfigEp(std::move(webgpu_ep)).RunWithConfig();
+        if (testing::Test::IsSkipped()) {
+          return;
+        }
         ASSERT_EQ(test.GetFetches().size(), 3u);
       }
     }

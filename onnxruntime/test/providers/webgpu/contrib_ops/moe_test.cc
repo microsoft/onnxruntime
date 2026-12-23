@@ -153,10 +153,6 @@ TEST(MoETest, QMoETest_WebGPU_PackedRaggedBatch) {
 // subgroup-matrix kernel for per-channel weights assumes that B holds one weight, so its gate must decline them.
 static void RunQMoEWebGpuPerChannelPrefillTest(int64_t bits) {
   GET_WEBGPU_EP_OR_SKIP(webgpu_ep);
-  const auto& context = webgpu::WebGpuContextFactory::GetContext(webgpu_ep->GetDeviceId());
-  if (!context.DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
-    GTEST_SKIP() << "WebGPU adapter does not support shader-f16.";
-  }
 
   constexpr int num_rows = 9;
   constexpr int num_experts = 2;
@@ -1417,6 +1413,9 @@ TEST(MoETest, QMoETest_WebGPU_BlockFp8_MixedRoutingSeparateFc3) {
   tester.AddOutput<MLFloat16>("output", {rows, size}, ToFloat16(expected));
   tester.SetOutputTolerance(0.02f);
   RunWebGpuOnly(tester, std::move(webgpu_ep));
+  if (testing::Test::IsSkipped()) {
+    return;
+  }
   if (!matrix_supported) {
     GTEST_SKIP() << "Adapter does not support the FP8 expert subgroup-matrix configuration";
   }

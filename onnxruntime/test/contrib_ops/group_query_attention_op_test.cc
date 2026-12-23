@@ -6667,9 +6667,6 @@ static void RunDenseMatrixDecodeGraphCaptureReplayTest(bool shared_kv, int head_
     if (max_storage_buffers > 0) {
       ASSERT_EQ(context.DeviceLimits().maxStorageBuffersPerShaderStage, max_storage_buffers);
     }
-    if (!context.DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
-      GTEST_SKIP() << "WebGPU adapter does not support FP16";
-    }
     expect_matrix = head_size == 128 && SupportsMixedPrecisionDecodeMatrix(context, heads / kv_heads, capture);
 #endif
     const FlashAttentionProgramTrace trace{*provider, capture};
