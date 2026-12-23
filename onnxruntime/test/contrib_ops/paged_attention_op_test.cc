@@ -2041,7 +2041,7 @@ INSTANTIATE_TEST_SUITE_P(
 // Parameters: (query width of the multi-token request, query heads, local window). Width 1 is plain decode (one
 // token per request); the first request of every case contributes no token.
 class PagedAttentionGqaDecodeH128Bf16Int8Test
-    : public ::testing::TestWithParam<std::tuple<int, int, int>> {};
+    : public ::testing::TestWithParam<std::tuple<int, int, int, bool>> {};
 
 TEST_P(PagedAttentionGqaDecodeH128Bf16Int8Test, FragmentedUnevenCausal) {
   ScopedEnvironmentVariables scoped_env_vars{
@@ -2051,7 +2051,9 @@ TEST_P(PagedAttentionGqaDecodeH128Bf16Int8Test, FragmentedUnevenCausal) {
           {onnxruntime::contrib::attention::kDisableDecoderAttention, "0"},
           {onnxruntime::contrib::attention::kEnableAttentionKernelDebugInfo, "1"},
           {"ORT_ENABLE_XQA", "1"},
-          {"ORT_PAGED_GQA_DECODE", "1"}}};
+          {"ORT_PAGED_GQA_DECODE", "1"},
+          // The SM 9.0 wgmma kernel serves global multi-token steps of group 16 from this KV capacity; -1 disables it.
+          {"ORT_PAGED_GQA_WGMMA_MIN_KV", std::get<3>(GetParam()) ? "0" : "-1"}}};
 
   if (DefaultCudaExecutionProvider() == nullptr) {
     GTEST_SKIP() << "CUDA EP not available.";
@@ -2060,7 +2062,8 @@ TEST_P(PagedAttentionGqaDecodeH128Bf16Int8Test, FragmentedUnevenCausal) {
     GTEST_SKIP() << "The GQA decode kernel requires compute capability 8.0 or later.";
   }
 
-  const auto [query_width, num_heads, local_window] = GetParam();
+  const auto [query_width, num_heads, local_window, wgmma] = GetParam();
+  static_cast<void>(wgmma);
   IoBindingCase c;
   c.batch_size = 3;
   if (query_width == 1) {
@@ -2098,13 +2101,19 @@ INSTANTIATE_TEST_SUITE_P(
     QueryWidths1Through16,
     PagedAttentionGqaDecodeH128Bf16Int8Test,
     ::testing::Combine(::testing::Values(1, 2, 3, 8, 9, 15, 16), ::testing::Values(16, 32),
-                       ::testing::Values(-1, 64)));
+                       ::testing::Values(-1, 64), ::testing::Values(false)));
+
+INSTANTIATE_TEST_SUITE_P(
+    Sm90WgmmaQueryWidths,
+    PagedAttentionGqaDecodeH128Bf16Int8Test,
+    ::testing::Combine(::testing::Values(2, 3, 8, 9, 15, 16), ::testing::Values(32), ::testing::Values(-1),
+                       ::testing::Values(true)));
 
 // Tree speculative verification on the split-KV GQA kernel: each token of the tree request attends to the cache, its
 // ancestors and itself, and a sliding window ends at its logical position past + depth. The single-token request is
-// linear (-2). Parameters: (tree width, query heads, local window, skip_input_sanitizer).
+// linear (-2). Parameters: (tree width, query heads, local window, skip_input_sanitizer, SM 9.0 wgmma kernel).
 class PagedAttentionGqaDecodeTreeH128Bf16Int8Test
-    : public ::testing::TestWithParam<std::tuple<int, int, int, bool>> {};
+    : public ::testing::TestWithParam<std::tuple<int, int, int, bool, bool>> {};
 
 // An irregular tree in topological order: the root's first child chain, siblings at several depths, and late branches
 // off shallow nodes, so slot order and depth order differ.
@@ -2121,7 +2130,9 @@ TEST_P(PagedAttentionGqaDecodeTreeH128Bf16Int8Test, FragmentedUnevenCausal) {
           {onnxruntime::contrib::attention::kDisableDecoderAttention, "0"},
           {onnxruntime::contrib::attention::kEnableAttentionKernelDebugInfo, "1"},
           {"ORT_ENABLE_XQA", "1"},
-          {"ORT_PAGED_GQA_DECODE", "1"}}};
+          {"ORT_PAGED_GQA_DECODE", "1"},
+          // The SM 9.0 wgmma kernel serves global multi-token steps of group 16 from this KV capacity; -1 disables it.
+          {"ORT_PAGED_GQA_WGMMA_MIN_KV", std::get<4>(GetParam()) ? "0" : "-1"}}};
 
   if (DefaultCudaExecutionProvider() == nullptr) {
     GTEST_SKIP() << "CUDA EP not available.";
@@ -2130,7 +2141,8 @@ TEST_P(PagedAttentionGqaDecodeTreeH128Bf16Int8Test, FragmentedUnevenCausal) {
     GTEST_SKIP() << "The GQA decode kernel requires compute capability 8.0 or later.";
   }
 
-  const auto [tree_width, num_heads, local_window, skip_sanitizer] = GetParam();
+  const auto [tree_width, num_heads, local_window, skip_sanitizer, wgmma] = GetParam();
+  static_cast<void>(wgmma);
   IoBindingCase c;
   c.batch_size = 3;
   c.token_count = tree_width + 1;
@@ -2169,14 +2181,20 @@ INSTANTIATE_TEST_SUITE_P(
     TreeWidths2Through16,
     PagedAttentionGqaDecodeTreeH128Bf16Int8Test,
     ::testing::Combine(::testing::Values(2, 5, 8, 9, 16), ::testing::Values(16, 32), ::testing::Values(-1, 64),
-                       ::testing::Bool()));
+                       ::testing::Bool(), ::testing::Values(false)));
+
+INSTANTIATE_TEST_SUITE_P(
+    Sm90WgmmaTreeWidths,
+    PagedAttentionGqaDecodeTreeH128Bf16Int8Test,
+    ::testing::Combine(::testing::Values(2, 5, 8, 9, 16), ::testing::Values(32), ::testing::Values(-1),
+                       ::testing::Bool(), ::testing::Values(true)));
 
 // Windows shorter than the tree is deep: ancestors outside the window can still be stored inside its slot range.
 INSTANTIATE_TEST_SUITE_P(
     WindowShorterThanTreeDepth,
     PagedAttentionGqaDecodeTreeH128Bf16Int8Test,
     ::testing::Combine(::testing::Values(16), ::testing::Values(16, 32), ::testing::Values(2, 3),
-                       ::testing::Values(false)));
+                       ::testing::Values(false), ::testing::Values(false)));
 
 // A graph captured on one tree step replays every later step with a new tree, a chain, or a malformed tree (NaN rows,
 // no K/V stored) on the GQA kernel: the backend is chosen from the shapes, not from the parent values.

@@ -27,6 +27,9 @@ namespace cuda {
 // the epilogue. The split count is a function of static shapes only, so the launch is CUDA-graph replayable while the
 // KV length grows.
 //
+// On SM 9.0, multi-token steps over a long global INT8 cache use a warpgroup-MMA split kernel that shares each converted
+// key / value tile between four query tokens (paged_gqa_verify_sm90.cu), with the same partials and merge.
+//
 // query, key_cache and value_cache are read with 16-byte loads (PagedGqaDecodeAligned).
 struct PagedGqaDecodeParams {
   const __nv_bfloat16* query = nullptr;  // [tokens, num_heads, 128], K scale folded
@@ -63,20 +66,35 @@ struct PagedGqaDecodeParams {
   // the step and its own ancestors in the step, and its sliding window is measured from position past + depth.
   // Sequences whose first entry is -2 stay linear (causal).
   const int32_t* tree_parent_ids = nullptr;
+  bool wgmma = false;  // PagedGqaDecodePlan::wgmma
+};
+
+// Query tokens per block and keys per tile of the SM 9.0 verify kernel (paged_gqa_verify_sm90.cu).
+constexpr int kPagedGqaVerifyBlockTokens = 4;
+constexpr int kPagedGqaVerifyTileKeys = 128;
+
+struct PagedGqaDecodePlan {
+  int num_splits = 1;
+  bool wgmma = false;  // the SM 9.0 warpgroup-MMA verify kernel instead of the mma.sync kernel
 };
 
 inline bool PagedGqaDecodeAligned(const void* p) { return reinterpret_cast<uintptr_t>(p) % 16 == 0; }
 
 bool PagedGqaDecodeSupported(int num_heads, int kv_heads, int head_size, int block_size);
 
-// Splits for the static shapes of a launch: max_kv_len is the block-table capacity (max_blocks_per_seq * block_size)
-// and local_window bounds it for sliding-window layers.
-int PagedGqaDecodeSplits(int tokens, int kv_heads, int max_kv_len, int local_window, int sm_count);
+// Kernel and split count for the static shapes of a launch: max_kv_len is the block-table capacity (max_blocks_per_seq *
+// block_size) and local_window bounds it for sliding-window layers. wgmma_min_kv_len: global INT8 verify steps (group 16)
+// with at least this capacity use the warpgroup-MMA kernel on SM 9.0; < 0 disables it.
+PagedGqaDecodePlan PlanPagedGqaDecode(int tokens, int num_heads, int kv_heads, int block_size, int max_kv_len,
+                                      int local_window, bool int4, int device_sm, int sm_count, int wgmma_min_kv_len);
 
 size_t PagedGqaDecodePartialOutBytes(int tokens, int kv_heads, int splits);
 size_t PagedGqaDecodePartialMlBytes(int tokens, int kv_heads, int splits);
 
 Status LaunchPagedGqaDecode(const PagedGqaDecodeParams& params, cudaStream_t stream);
+
+// The split pass of the wgmma plan; LaunchPagedGqaDecode calls it and merges the splits.
+Status LaunchPagedGqaVerifySm90(const PagedGqaDecodeParams& params, cudaStream_t stream);
 
 }  // namespace cuda
 }  // namespace contrib
