@@ -170,9 +170,9 @@ const std::string& GetNodeInputProviderType(const SessionState::NodeInfo& info) 
 // the user's buffer (tgt) can satisfy the EP's output device (src) requirements — i.e.,
 // CanSourceSatisfyTarget(tgt, src). This avoids a post-execution copy.
 // Otherwise inserts an empty placeholder for the EP to allocate into.
-static void PopulateDeviceFetches(gsl::span<const MLValueCopyInfo> fetch_copy_info,
-                                  const std::vector<OrtValue>& fetches,
-                                  std::vector<OrtValue>& device_fetches) {
+void PopulateDeviceFetches(gsl::span<const MLValueCopyInfo> fetch_copy_info,
+                           const std::vector<OrtValue>& fetches,
+                           std::vector<OrtValue>& device_fetches) {
   // fetches is empty on the subgraph path, where control-flow nodes such as Loop pass an empty fetches vector
   // and let ExecuteThePlan allocate the outputs; in that case device_fetches stays empty. A partially sized
   // fetches vector indicates a bug.
@@ -446,8 +446,8 @@ static bool FinalizeCopyInfoForFeeds(gsl::span<const OrtDevice> feed_locations,
   return copy_needed;
 }
 
-static bool FinalizeCopyInfoForFetches(gsl::span<const OrtDevice* const>& fetch_alloc_info,
-                                       std::vector<MLValueCopyInfo>& copy_info) {
+bool FinalizeCopyInfoForFetches(gsl::span<const OrtDevice* const>& fetch_alloc_info,
+                                std::vector<MLValueCopyInfo>& copy_info) {
   ORT_ENFORCE(fetch_alloc_info.size() == copy_info.size());
   bool copy_needed = false;
 
@@ -751,6 +751,11 @@ static common::Status CopyOutputsAcrossDevices(const SessionState& session_state
   bool flush_parent_stream = false;
 #endif
   for (size_t idx = 0; idx < num_outputs; ++idx) {
+    // No copy is needed if the fetch already matches the user_fetch.
+    if (fetches[idx] == user_fetches[idx]) {
+      continue;
+    }
+
     if (fetches[idx].IsTensor() && user_fetches[idx].IsTensor()) {
       ORT_RETURN_IF_ERROR(NormalizePreallocatedOutputShape(fetches[idx].Get<Tensor>().Shape(),
                                                            *user_fetches[idx].GetMutable<Tensor>()));
