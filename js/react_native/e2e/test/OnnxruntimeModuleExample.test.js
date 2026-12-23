@@ -22,7 +22,6 @@ describe('OnnxruntimeModuleExample', () => {
     if (platform === 'android') {
       await element(by.label('mnist-test-button')).tap();
     } else {
-      await waitFor(element(by.text('MNIST Test'))).toBeVisible().withTimeout(10000);
       await element(by.text('MNIST Test')).tap();
     }
 
@@ -42,7 +41,6 @@ describe('OnnxruntimeModuleExample', () => {
     if (platform === 'android') {
       await element(by.label('basic-types-test-button')).tap();
     } else {
-      await waitFor(element(by.text('Basic Types Test'))).toBeVisible().withTimeout(10000);
       await element(by.text('Basic Types Test')).tap();
     }
 
@@ -52,7 +50,6 @@ describe('OnnxruntimeModuleExample', () => {
     if (platform === 'android') {
       await element(by.label('run-tests-button')).tap();
     } else {
-      await waitFor(element(by.text('Run All Tests'))).toBeVisible().withTimeout(10000);
       await element(by.text('Run All Tests')).tap();
     }
     await delay(500);
@@ -66,7 +63,6 @@ describe('OnnxruntimeModuleExample', () => {
     if (platform === 'android') {
       await element(by.id('ep-context-data-read-test-button')).tap();
     } else {
-      await waitFor(element(by.text('EPContext Data Read Test'))).toBeVisible().withTimeout(10000);
       await element(by.text('EPContext Data Read Test')).tap();
     }
 
@@ -76,7 +72,6 @@ describe('OnnxruntimeModuleExample', () => {
     if (platform === 'android') {
       await element(by.label('run-tests-button')).tap();
     } else {
-      await waitFor(element(by.text('Run All Tests'))).toBeVisible().withTimeout(10000);
       await element(by.text('Run All Tests')).tap();
     }
     // The aggregate stays visible above the results list, so lower off-screen rows cannot make this
@@ -95,9 +90,7 @@ describe('OnnxruntimeModuleExample', () => {
     async () => {
       await device.launchApp({ newInstance: true });
       if (platform === 'ios') {
-        await waitFor(element(by.text('EPContext Data Read Test'))).toBeVisible().withTimeout(10000);
         await element(by.text('EPContext Data Read Test')).tap();
-        await waitFor(element(by.text('Run Encrypted EPContext Workflow'))).toBeVisible().withTimeout(10000);
         await element(by.text('Run Encrypted EPContext Workflow')).tap();
       } else {
         await element(by.label('ep-context-data-read-test-button')).tap();

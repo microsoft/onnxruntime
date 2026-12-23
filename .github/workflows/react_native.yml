@@ -350,27 +350,6 @@ jobs:
           xcrun simctl boot "$device_id"
           xcrun simctl bootstatus "$device_id" -b
           xcrun simctl listapps "$device_id" > /dev/null
-          # Warm CoreSimulator's terminate IPC before Detox starts. Freshly booted iOS 18.6
-          # simulators on macos-15 occasionally wedge `simctl terminate` for >4 minutes on the
-          # first invocation after bootstatus completes, causing Detox setupTimeout to fire.
-          for attempt in 1 2 3; do
-            rc=0
-            perl -e 'alarm 30; exec @ARGV' \
-              xcrun simctl terminate "$device_id" com.reactnativeonnxruntimemodule >/dev/null 2>&1 || rc=$?
-            # Exit 0 (terminated) or 3 (ESRCH: app not running) means CoreSimulator responded normally.
-            if [ "$rc" -eq 0 ] || [ "$rc" -eq 3 ]; then
-              break
-            fi
-            if [ "$attempt" -eq 3 ]; then
-              echo "CoreSimulator simctl terminate probe failed after 3 attempts (last exit $rc)" >&2
-              exit 1
-            fi
-            echo "CoreSimulator simctl terminate probe timed out/failed (exit $rc); rebooting simulator (attempt $attempt/3)..."
-            xcrun simctl shutdown "$device_id" || true
-            xcrun simctl boot "$device_id"
-            xcrun simctl bootstatus "$device_id" -b
-            xcrun simctl listapps "$device_id" > /dev/null
-          done
         working-directory: ${{ github.workspace }}/js/react_native/e2e
 
       - name: Run Detox iOS e2e Tests
@@ -382,7 +361,6 @@ jobs:
                          --configuration ios.sim_18_6.release \
                          --loglevel verbose \
                          --take-screenshots failing \
-                         --retries 1 \
                          --cleanup
         working-directory: ${{ github.workspace }}/js/react_native/e2e
 
