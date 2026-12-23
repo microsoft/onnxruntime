@@ -1063,7 +1063,8 @@ TEST(TopKOperator, SmallKScatteredWinners) {
 }
 
 // The large values all land on 31 of the block's 256 threads, so the 32nd largest per-thread maximum bounds nothing and
-// about 2000 elements pass it, more than one pass of the CUDA small-K kernel collects.
+// about 2000 elements pass it, more than one pass of the CUDA small-K kernel collects. sorted = 0 keeps HybridTopK, which
+// is preferred for one row, from taking the case; the small-K kernel returns the values in order either way.
 TEST(TopKOperator, SmallKWinnersOnFewThreads) {
   constexpr int64_t dimension = 16384;
   constexpr int64_t k = 32;
@@ -1079,7 +1080,7 @@ TEST(TopKOperator, SmallKWinnersOnFewThreads) {
   std::vector<float> expected_vals(k);
   std::vector<int64_t> expected_indices(order.begin(), order.begin() + k);
   for (int64_t i = 0; i < k; ++i) expected_vals[i] = input_vals[expected_indices[i]];
-  RunExactCudaTopKCase(input_vals, expected_vals, expected_indices);
+  RunExactCudaTopKCase(input_vals, expected_vals, expected_indices, /*sorted=*/0);
 }
 
 TEST(TopKOperator, SmallKUnsortedUsesValueOrder) {
