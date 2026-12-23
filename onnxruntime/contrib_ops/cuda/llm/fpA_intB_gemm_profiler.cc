@@ -44,6 +44,20 @@ bool SameConfigColumns(const std::optional<onnxruntime::llm::cutlass_extensions:
 
 namespace onnxruntime::llm::kernels::weight_only {
 
+size_t GetProfilerStreamingL2Bytes(int m, int quant_bits, bool scale_only_sm80, bool has_int8_tensor_core_gemv,
+                                   size_t l2_cache_bytes) {
+  if (!scale_only_sm80 || m < 1) {
+    return 0;
+  }
+  if (quant_bits == INT4_BITS && m == 1) {
+    return l2_cache_bytes;
+  }
+  if (quant_bits == INT8_BITS && m <= 8 && has_int8_tensor_core_gemv) {
+    return SafeInt<size_t>(l2_cache_bytes) * 2;
+  }
+  return 0;
+}
+
 std::optional<std::array<size_t, 7>> ComputeWeightOnlyGemmProfilerBufferSizes(
     size_t max_m, size_t packed_n, size_t k, int quant_bits,
     size_t group_size, size_t runner_workspace_bytes, size_t streaming_l2_bytes) {
@@ -104,7 +118,7 @@ void WeightOnlyGroupwiseQuantGemmPluginProfiler::runTactic(
     WeightOnlyGroupwiseQuantGemmPluginProfiler::Config const& tactic, char* workspace, cudaStream_t const& stream) {
   int const originalN = n * (FP16_BITS / mQuantBits);
   const auto buffer_sizes = ComputeWeightOnlyGemmProfilerBufferSizes(
-      m, n, k, mQuantBits, mGroupSize, 0, canProfileInt4Decode(m) ? mL2CacheBytes : 0);
+      m, n, k, mQuantBits, mGroupSize, 0, streamingL2Bytes(m));
   ORT_ENFORCE(buffer_sizes.has_value(), "Failed to compute fpA_intB tactic-profiler buffer sizes.");
   const auto& sizes = *buffer_sizes;
   half* actPtr = reinterpret_cast<half*>(workspace);
@@ -117,7 +131,7 @@ void WeightOnlyGroupwiseQuantGemmPluginProfiler::runTactic(
   half* outputPtr = reinterpret_cast<half*>(nextWorkspacePtr(reinterpret_cast<int8_t*>(biasesPtr), sizes[4]));
   char* workspacePtr = reinterpret_cast<char*>(nextWorkspacePtr(reinterpret_cast<int8_t*>(outputPtr), sizes[5]));
 
-  if (canProfileInt4Decode(m)) {
+  if (streamingL2Bytes(m) != 0) {
     const size_t weight_bytes = static_cast<size_t>(k) * n * sizeof(half);
     const size_t scale_bytes = static_cast<size_t>(k) * originalN * sizeof(half) / mGroupSize;
     const size_t copies = sizes[1] / weight_bytes;
@@ -173,14 +187,14 @@ size_t WeightOnlyGroupwiseQuantGemmPluginProfiler::computeTmpSize(size_t maxM, s
   const auto scratch_size = ComputeWeightOnlyGemmProfilerScratchSize(
       maxM, n, k, mQuantBits, mGroupSize,
       mRunner->getWorkspaceSize(static_cast<int>(maxM), original_n, static_cast<int>(k)),
-      canProfileInt4Decode(static_cast<int>(maxM)) ? mL2CacheBytes : 0);
+      streamingL2Bytes(static_cast<int>(maxM)));
   ORT_ENFORCE(scratch_size.has_value(), "Failed to compute fpA_intB tactic-profiler scratch size.");
   return *scratch_size;
 }
 
 void WeightOnlyGroupwiseQuantGemmPluginProfiler::initTmpData(
     int m, int /*n*/, int /*k*/, char* workspace, size_t size, cudaStream_t stream) {
-  if (canProfileInt4Decode(m)) {
+  if (streamingL2Bytes(m) != 0) {
     CUDA_CALL_THROW(cudaMemsetAsync(workspace, 0, size, stream));
     mProfileWeightIndex.store(0, std::memory_order_relaxed);
   }
@@ -275,16 +289,12 @@ float GetWeightOnlyGemmSelectionTime(int m, size_t weight_bytes, size_t l2_cache
 
 float WeightOnlyGroupwiseQuantGemmPluginProfiler::getSelectionTime(int m, int n, int k, Config const& tactic,
                                                                    float time) const {
-  if (canProfileInt4Decode(m) && mL2CacheBytes != 0) {
-    return time;
+  if (streamingL2Bytes(m) != 0) {
+    return time;  // Already timed from DRAM.
   }
   // n counts the 16-bit elements of one packed weight row (see runTactic).
   const size_t weight_bytes = SafeInt<size_t>(n) * k * sizeof(half);
-  // On SM89+ with Int8TcGemv enabled (m <= 8), back-to-back profiling replays keep matrices slightly
-  // above 1x L2 (e.g. 24.1 MiB on a 24 MiB L2) mostly L2-resident, favoring CUTLASS over streaming GEMV.
-  const size_t effective_l2 =
-      (mTensorCoreGemv && mQuantBits == 8 && m <= 8 && mDeviceSm >= 89) ? (mL2CacheBytes * 2) : mL2CacheBytes;
-  return GetWeightOnlyGemmSelectionTime(m, weight_bytes, effective_l2, tactic.enableCudaKernel, time);
+  return GetWeightOnlyGemmSelectionTime(m, weight_bytes, mL2CacheBytes, tactic.enableCudaKernel, time);
 }
 
 std::vector<int> WeightOnlyGroupwiseQuantGemmPluginProfiler::ParseProfileMList(const std::string& value) {

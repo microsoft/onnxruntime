@@ -601,10 +601,11 @@ static std::optional<Level1MemoryEstimate> EstimateMatMulNBitsMemoryImpl(
       return onnxruntime::llm::kernels::weight_only::ComputeWeightOnlyGemmProfilerScratchSize(
           profile_bucket_m, SafeInt<size_t>(packed_n), SafeInt<size_t>(K), SafeInt<int>(nbits),
           SafeInt<size_t>(block_size), *profiler_runner_workspace,
-          profile_bucket_m == 1 && nbits == 4 && block_size == 32 && !has_bias && !has_zero_points &&
-                  weight_prepacked != kMatMulNBitsWeightPrepackedSm90
-              ? static_cast<size_t>(device_prop.l2CacheSize)
-              : 0);
+          onnxruntime::llm::kernels::weight_only::GetProfilerStreamingL2Bytes(
+              profile_bucket_m, SafeInt<int>(nbits),
+              block_size == 32 && !has_bias && !has_zero_points &&
+                  weight_prepacked != kMatMulNBitsWeightPrepackedSm90,
+              /*has_int8_tensor_core_gemv=*/true, static_cast<size_t>(device_prop.l2CacheSize)));
     };
 
     const auto constructor_profile_scratch = [&]() -> std::optional<size_t> {
