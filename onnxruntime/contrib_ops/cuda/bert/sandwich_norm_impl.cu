@@ -360,6 +360,10 @@ Status LaunchWithIlp(cudaStream_t stream, const T* residual, const T* update, co
                      float post_epsilon, bool allow_pdl) {
   const int vecs = hidden / ILP;
   const bool streaming = rows >= kStreamingMinRows;
+  if (vecs <= 1024 && !streaming) {
+    return LaunchWithVpt<T, ILP, 1024>(stream, 1, residual, update, scale, post_scale, output, residual_out, rows,
+                                       hidden, epsilon, post_epsilon, allow_pdl, streaming);
+  }
   if (vecs <= 256 * 8) {
     return LaunchWithVpt<T, ILP, 256>(stream, (vecs + 255) / 256, residual, update, scale, post_scale, output,
                                       residual_out, rows, hidden, epsilon, post_epsilon, allow_pdl, streaming);

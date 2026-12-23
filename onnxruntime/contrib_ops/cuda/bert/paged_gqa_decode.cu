@@ -53,8 +53,8 @@ __device__ __forceinline__ int NonEmptySplits(const RequestRange& r, int splits)
 template <int kDims>
 __device__ __forceinline__ void MergeSplits(const PagedGqaDecodeParams& p, int nz, int q, int hk, int r, int d0,
                                             int group) {
-  constexpr int kMaxRound = 8;  // split maxima loaded per round
-  constexpr int kAccRound = 4;  // splits' partials loaded per round
+  // Splits whose partials are in flight at once: one round trip to L2 merges a window layer or an 8K-key global one.
+  constexpr int kRound = 16;
   const int64_t base = (static_cast<int64_t>(q) * p.kv_heads + hk) * p.num_splits;
   const int head = hk * group + r;
   // The epilogue's inputs do not depend on the partials: load them first.
@@ -67,25 +67,17 @@ __device__ __forceinline__ void MergeSplits(const PagedGqaDecodeParams& p, int n
     vs[j] = p.v_scale != nullptr ? p.v_scale[hk * kHead + d0 + j] : 1.0f;
     gate[j] = gate_row != nullptr ? __bfloat162float(gate_row[j]) : 0.0f;
   }
-  float m = -INFINITY;
-  for (int s0 = 0; s0 < nz; s0 += kMaxRound) {
-    float ms[kMaxRound];
-#pragma unroll
-    for (int j = 0; j < kMaxRound; ++j) {
-      ms[j] = s0 + j < nz ? __ldcg(p.partial_ml + ((base + s0 + j) * kRows + r) * 2) : -INFINITY;
-    }
-#pragma unroll
-    for (int j = 0; j < kMaxRound; ++j) m = fmaxf(m, ms[j]);
-  }
+  float m = -INFINITY;  // the maximum acc and l are relative to
+  float l = 0.0f;
   float acc[kDims];
 #pragma unroll
   for (int j = 0; j < kDims; ++j) acc[j] = 0.0f;
-  float l = 0.0f;
-  for (int s0 = 0; s0 < nz; s0 += kAccRound) {
-    float2 ml[kAccRound];
-    float4 x[kAccRound][kDims / 4];
+  for (int s0 = 0; s0 < nz; s0 += kRound) {
+    float2 ml[kRound];
+    float4 x[kRound][kDims / 4];
 #pragma unroll
-    for (int j = 0; j < kAccRound; ++j) {
+    for (int j = 0; j < kRound; ++j) {
+      ml[j] = make_float2(-INFINITY, 0.0f);
       if (s0 + j < nz) {
         const int64_t part = (base + s0 + j) * kRows + r;
         ml[j] = __ldcg(reinterpret_cast<const float2*>(p.partial_ml) + part);
@@ -94,8 +86,18 @@ __device__ __forceinline__ void MergeSplits(const PagedGqaDecodeParams& p, int n
         for (int i = 0; i < kDims / 4; ++i) x[j][i] = __ldcg(src + i);
       }
     }
+    float round_max = m;
 #pragma unroll
-    for (int j = 0; j < kAccRound; ++j) {
+    for (int j = 0; j < kRound; ++j) round_max = fmaxf(round_max, ml[j].x);
+    if (s0 > 0 && m != round_max) {
+      const float f = m == -INFINITY ? 0.0f : Exp2(m - round_max);
+      l *= f;
+#pragma unroll
+      for (int j = 0; j < kDims; ++j) acc[j] *= f;
+    }
+    m = round_max;
+#pragma unroll
+    for (int j = 0; j < kRound; ++j) {
       if (s0 + j < nz) {
         const float f = ml[j].x == -INFINITY ? 0.0f : Exp2(ml[j].x - m);
         l += f * ml[j].y;
@@ -410,13 +412,13 @@ __global__ void __launch_bounds__(kThreads, 2) PagedGqaDecodeKernel(const PagedG
 #endif
 }
 
-// Grid (kv heads, query tokens), 256 threads: row r = tid / 16 and dims [8 (tid % 16), +8) of one KV head's 16 rows.
+// Grid (kv heads, query tokens, group / 8), 256 threads: row r = 8 z + tid / 32 and dims [4 (tid % 32), +4) of a KV head.
 __global__ void __launch_bounds__(256) PagedGqaDecodeCombineKernel(const PagedGqaDecodeParams p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const int hk = static_cast<int>(blockIdx.x);
   const int q = static_cast<int>(blockIdx.y);
-  const int r = static_cast<int>(threadIdx.x) >> 4;
-  const int d0 = (static_cast<int>(threadIdx.x) & 15) * 8;
+  const int r = static_cast<int>(blockIdx.z) * 8 + (static_cast<int>(threadIdx.x) >> 5);
+  const int d0 = (static_cast<int>(threadIdx.x) & 31) * 4;
   const int group = p.num_heads / p.kv_heads;
   // The split kernel waits for its predecessor before it lets this kernel launch, so the metadata are complete. The
   // mma.sync kernel's empty splits write no partial; every block of the wgmma kernel writes one.
@@ -425,10 +427,7 @@ __global__ void __launch_bounds__(256) PagedGqaDecodeCombineKernel(const PagedGq
   // The successor (the o_proj projection) reads our output only after its own wait; letting it launch now overlaps
   // its launch and first weight prefetch with this merge.
   onnxruntime::cuda::PdlLaunchDependents();
-  if (r >= group) {
-    return;
-  }
-  MergeSplits<8>(p, nz, q, hk, r, d0, group);
+  MergeSplits<4>(p, nz, q, hk, r, d0, group);
 #endif
 }
 
@@ -510,8 +509,9 @@ Status LaunchPagedGqaDecode(const PagedGqaDecodeParams& params, cudaStream_t str
   if (params.num_splits > 1) {
     static onnxruntime::cuda::CudaPerDeviceFlag combine_image;
     CUDA_RETURN_IF_ERROR(onnxruntime::cuda::LaunchKernelPdl(combine_image, PagedGqaDecodeCombineKernel,
-                                                            dim3(params.kv_heads, params.tokens), dim3(256), 0, stream,
-                                                            params));
+                                                            dim3(params.kv_heads, params.tokens,
+                                                                 params.num_heads / params.kv_heads / 8),
+                                                            dim3(256), 0, stream, params));
   }
   return Status::OK();
 }
