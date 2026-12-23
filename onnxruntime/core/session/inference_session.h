@@ -858,6 +858,14 @@ class InferenceSession {
 
   static void TraceSessionOptions(const SessionOptions& session_options, bool captureState, const logging::Logger& logger);
 
+#if !defined(ORT_MINIMAL_BUILD)
+  [[nodiscard]] common::Status ValidateOpaqueInputOutputAliases(
+      gsl::span<const std::string> feed_names,
+      gsl::span<const OrtValue> feeds,
+      gsl::span<const std::string> output_names,
+      const std::vector<OrtValue>* p_fetches) const;
+#endif
+
   [[nodiscard]] common::Status WaitForNotification(Notification* p_executor_done, int64_t timeout_in_ms);
 
   template <typename T>
