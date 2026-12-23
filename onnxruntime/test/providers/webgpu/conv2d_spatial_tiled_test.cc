@@ -85,7 +85,8 @@ void RunConv2dSpatialTiledEndToEndTest(bool use_auto_pad, const std::string& aut
                                        bool weight_is_initializer, bool has_bias,
                                        const std::string& activation = "",
                                        const std::vector<float>& activation_params = {},
-                                       bool has_residual = false) {
+                                       bool has_residual = false,
+                                       bool broadcast_residual = false) {
   auto webgpu_ep = DefaultWebGpuExecutionProvider();
   if (!webgpu_ep) {
     GTEST_SKIP() << "WebGPU execution provider is not available.";
@@ -135,7 +136,11 @@ void RunConv2dSpatialTiledEndToEndTest(bool use_auto_pad, const std::string& aut
     b_f[i] = static_cast<float>(static_cast<int>(i % 7) - 3) * 0.25f;
   }
   ASSERT_TRUE(has_bias || !has_residual) << "Residual test currently requires a bias input.";
-  std::vector<float> residual_f(has_residual ? static_cast<size_t>(batch * out_h * out_w * cout) : 0u);
+  const size_t residual_size =
+      has_residual ? (broadcast_residual ? static_cast<size_t>(cout)
+                                         : static_cast<size_t>(batch * out_h * out_w * cout))
+                   : 0u;
+  std::vector<float> residual_f(residual_size);
   for (size_t i = 0; i < residual_f.size(); ++i) {
     residual_f[i] = static_cast<float>(static_cast<int>(i % 23) - 11) / 8.0f;
   }
@@ -167,7 +172,7 @@ void RunConv2dSpatialTiledEndToEndTest(bool use_auto_pad, const std::string& aut
         }
         const size_t y_index = ((static_cast<size_t>(oh) * out_w + static_cast<size_t>(ow)) * cout + oc);
         if (has_residual) {
-          sum += static_cast<double>(residual_f[y_index]);
+          sum += static_cast<double>(broadcast_residual ? residual_f[static_cast<size_t>(oc)] : residual_f[y_index]);
         }
         expected_f[y_index] = static_cast<float>(ApplyTestActivation(activation_kind, sum, alpha, beta));
       }
@@ -204,7 +209,9 @@ void RunConv2dSpatialTiledEndToEndTest(bool use_auto_pad, const std::string& aut
     test.AddInput<T>("B", {cout}, convert(b_f), weight_is_initializer);
   }
   if (has_residual) {
-    test.AddInput<T>("Z", {batch, out_h, out_w, cout}, convert(residual_f));
+    const std::vector<int64_t> z_shape = broadcast_residual ? std::vector<int64_t>{1, 1, 1, cout}
+                                                            : std::vector<int64_t>{batch, out_h, out_w, cout};
+    test.AddInput<T>("Z", z_shape, convert(residual_f));
   }
   test.AddOutput<T>("Y", {batch, out_h, out_w, cout}, convert(expected_f));
   SessionOptions options;
@@ -236,6 +243,12 @@ TEST(Conv2dSpatialTiledEndToEndTest, FloatPrepackAndAutoPad) {
 TEST(Conv2dSpatialTiledEndToEndTest, FloatResidualAddAndActivation) {
   RunConv2dSpatialTiledEndToEndTest<float>(/*use_auto_pad=*/false, "", /*weight_is_initializer=*/true,
                                            /*has_bias=*/true, "Relu", {}, /*has_residual=*/true);
+}
+
+TEST(Conv2dSpatialTiledEndToEndTest, FloatResidualBroadcastAddAndActivation) {
+  RunConv2dSpatialTiledEndToEndTest<float>(/*use_auto_pad=*/false, "", /*weight_is_initializer=*/true,
+                                           /*has_bias=*/true, "Relu", {}, /*has_residual=*/true,
+                                           /*broadcast_residual=*/true);
 }
 
 TEST(Conv2dSpatialTiledEndToEndTest, FloatResidualFallback) {

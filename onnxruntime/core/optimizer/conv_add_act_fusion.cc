@@ -221,6 +221,9 @@ class ConvAddActivationSelector : public NodeSelector {
             if (!both_known) {
               continue;
             }
+            if (input_0_dim.dim_value() == 1 || input_n_dim.dim_value() == 1) {
+              continue;
+            }
           }
           if (!utils::HasDimParam(input_0_dim) || !utils::HasDimParam(input_n_dim) || (input_0_dim.dim_param() != input_n_dim.dim_param())) {
             return nullptr;

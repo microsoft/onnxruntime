@@ -65,6 +65,14 @@ class ComputeContextBase {
     return op_kernel_.Node().OpType();
   }
 
+  inline size_t NodeInputCount() const {
+#if defined(ORT_USE_EP_API_ADAPTERS)
+    return op_kernel_.Node().InputCount();
+#else
+    return op_kernel_.Node().InputDefs().size();
+#endif
+  }
+
   //
   // Get various information from the WebGPU context.
   //

@@ -125,9 +125,24 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
   ORT_RETURN_IF_ERROR(ComputeConvGeometry(conv_attrs_, input_shape, kernel_shape, is_channels_last,
                                           pads, strides, dilations, output_shape));
   auto* output = context.Output(0, output_shape);
-  if (has_residual && residual->Shape() != output_shape) {
-    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
-                           "FusedConv residual input shape must match the convolution output shape.");
+  if (has_residual) {
+    const auto& residual_shape = residual->Shape();
+    const size_t rank = output_shape.NumDimensions();
+    const size_t channel_dim = is_channels_last ? (rank - 1) : 1;
+    if (residual_shape.NumDimensions() != rank) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "FusedConv residual input shape must have the same rank as the convolution output.");
+    }
+    for (size_t i = 0; i < rank; ++i) {
+      if (residual_shape[i] != output_shape[i] && residual_shape[i] != 1) {
+        return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                               "FusedConv residual input shape is not broadcast-compatible with the convolution output.");
+      }
+    }
+    if (residual_shape[channel_dim] != output_shape[channel_dim]) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
+                             "FusedConv residual channel broadcasting is not supported.");
+    }
   }
   auto batch = input_shape[0];
   auto output_channels = kernel_shape[0];
@@ -398,7 +413,7 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
         auto reduced_output_shape =
             ReduceShapeByComponents(modified_input_output_shapes[has_bias ? 3 : 2], output_components);
         Conv2dSpatialTiledProgram program(activation_, has_bias, output_components, has_residual);
-        program.CacheHint(activation_.CacheKey())
+        program.CacheHint(activation_.CacheKey(), std::to_string(has_bias), std::to_string(has_residual))
             .AddInput({input, ProgramTensorMetadataDependency::Type, reduced_input_shape, 4})
             .AddInput({conv_kernel, ProgramTensorMetadataDependency::Type, reduced_weight_shape,
                        static_cast<int>(output_components)});
@@ -409,7 +424,7 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
         }
         if (has_residual) {
           auto reduced_residual_shape = ReduceShapeByComponents(residual->Shape(), output_components);
-          program.AddInput({residual, ProgramTensorMetadataDependency::Type, reduced_residual_shape,
+          program.AddInput({residual, ProgramTensorMetadataDependency::TypeAndRank, reduced_residual_shape,
                             static_cast<int>(output_components)});
         }
         program.AddOutput({output, ProgramTensorMetadataDependency::Type, reduced_output_shape,
@@ -509,7 +524,10 @@ Status Conv<is_channels_last, is_fused>::PrePackInternal(ComputeContextBase& con
   // later reverses would corrupt the weights. If CanApplyIm2ColMatMulProgram() ever
   // gains a condition not known at prepack time (pads, strides, input shape), this
   // shortcut must go away. ComputeInternal ORT_ENFORCEs the invariant.
-  if (CanApplyIm2ColMatMulProgram(context, is_channels_last, activation_,
+  // Im2ColMatMul does not consume the optional residual input. Keep residual-bearing
+  // weights on the general HWIO path so ComputeInternal can reach the residual paths.
+  if (context.NodeInputCount() <= 3 &&
+      CanApplyIm2ColMatMulProgram(context, is_channels_last, activation_,
                                   kernel_shape, onnxruntime::narrow<uint32_t>(conv_attrs_.group),
                                   tensor.DataType())) {
     ORT_RETURN_IF_ERROR(PrePackIm2ColMatMulWeight(context, tensor, alloc, prepacked_kernel_));

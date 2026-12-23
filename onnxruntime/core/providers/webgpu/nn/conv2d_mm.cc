@@ -288,9 +288,14 @@ Status Conv2dMMProgram::GenerateShaderCode(ShaderHelper& shader) const {
     inputs.push_back(&residual);
     declaration_functions << "fn getResidualByOutputCoords(coords : vec4<i32>) -> "
                           << TypeSnippet(is_vec4_ ? 4 : 1, "x_element_t") << " {\n"
-                          << "  return "
-                          << residual.GetByOffset("u32(getIndexFromCoords4D(coords, vec4<i32>(uniforms.residual_shape)))")
-                          << ";\n"
+                          << "  let r = vec4<i32>(\n"
+                          << "    select(0, coords.x, uniforms.residual_shape.x != 1u),\n"
+                          << "    select(0, coords.y, uniforms.residual_shape.y != 1u),\n"
+                          << "    select(0, coords.z, uniforms.residual_shape.z != 1u),\n"
+                          << "    select(0, coords.w, uniforms.residual_shape.w != 1u));\n"
+                          << "  let offset = u32(dot(r, vec4<i32>(i32(uniforms.residual_stride.x), "
+                          << "i32(uniforms.residual_stride.y), i32(uniforms.residual_stride.z), 1)));\n"
+                          << "  return " << residual.GetByOffset("offset") << ";\n"
                           << "}\n";
   }
   std::string section_prefix;
@@ -419,7 +424,8 @@ Conv2dMMProgram CreateConv2dMMProgram(const Activation& activation, const std::v
     program.AddInput({bias, ProgramTensorMetadataDependency::TypeAndRank, reduced_bias_shape, components});
   }
   if (has_residual) {
-    program.AddInput({residual, ProgramTensorMetadataDependency::TypeAndRank, reduced_output_shape, components});
+    TensorShape reduced_residual_shape = ReduceShapeByComponents(residual->Shape(), components);
+    program.AddInput({residual, ProgramTensorMetadataDependency::TypeAndRank, reduced_residual_shape, components});
   }
   // Multiply-shift divisors for the channel-last input/output offset arithmetic. Zero mul
   // means no exact magic pair exists for the full index range; the shader then divides.
@@ -462,7 +468,7 @@ Conv2dMMProgram CreateConv2dMMProgram(const Activation& activation, const std::v
     return oss.str();
   };
 
-  program.CacheHint(activation.CacheKey(), is_channels_last, static_cast<uint32_t>(has_residual), stringify({inner_element_size, static_cast<uint32_t>(is_vec4 ? 1 : 0), fit_a_outer, fit_b_outer, fit_inner, tile_a_outer, tile_b_outer, tile_inner, static_cast<uint32_t>(components), static_cast<uint32_t>(static_params.specialize), static_params.x_h, static_params.x_w, static_params.x_cvec, static_params.w_kw, static_params.w_cin, static_params.w_row_stride, static_params.dim_inner, static_params.out_w, static_params.pad_h, static_params.pad_w, static_params.specialize ? static_params.stride_h : 1, static_params.specialize ? static_params.stride_w : 1, static_params.specialize ? static_params.dil_h : 1, static_params.specialize ? static_params.dil_w : 1}))
+  program.CacheHint(activation.CacheKey(), is_channels_last, static_cast<uint32_t>(has_bias), static_cast<uint32_t>(has_residual), stringify({inner_element_size, static_cast<uint32_t>(is_vec4 ? 1 : 0), fit_a_outer, fit_b_outer, fit_inner, tile_a_outer, tile_b_outer, tile_inner, static_cast<uint32_t>(components), static_cast<uint32_t>(static_params.specialize), static_params.x_h, static_params.x_w, static_params.x_cvec, static_params.w_kw, static_params.w_cin, static_params.w_row_stride, static_params.dim_inner, static_params.out_w, static_params.pad_h, static_params.pad_w, static_params.specialize ? static_params.stride_h : 1, static_params.specialize ? static_params.stride_w : 1, static_params.specialize ? static_params.dil_h : 1, static_params.specialize ? static_params.dil_w : 1}))
       .AddOutput({output, ProgramTensorMetadataDependency::TypeAndRank, reduced_output_shape, components})
       .SetDispatchGroupSize(dispatch[0], dispatch[1], dispatch[2])
       .SetWorkgroupSize(workgroup_size[0], workgroup_size[1], workgroup_size[2])
