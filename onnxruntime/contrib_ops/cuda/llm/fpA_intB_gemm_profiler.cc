@@ -153,6 +153,7 @@ void WeightOnlyGroupwiseQuantGemmPluginProfiler::runTactic(
     params.swiglu = mSwiGlu;
     params.wave_aware = mWaveAwareGemv;
     params.tensor_core = mTensorCoreGemv;
+    params.short_scales = mShortScales;
     params.device_sm = mDeviceSm;
     params.device_sm_count = mDeviceSmCount;
     onnxruntime::llm::kernels::fpA_intB_gemv::kernel_launcher(mArch, params, stream);
@@ -381,6 +382,7 @@ onnxruntime::llm::gemm_cache::MatMulNBitsKey WeightOnlyGroupwiseQuantGemmPluginP
   key.wave_aware_gemv = gemmId.wave_aware;
   key.tensor_core_gemv = gemmId.tensor_core;
   key.swiglu = gemmId.swiglu;
+  key.short_scales = gemmId.short_scales;
   return key;
 }
 

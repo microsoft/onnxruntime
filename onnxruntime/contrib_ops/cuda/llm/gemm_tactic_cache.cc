@@ -407,7 +407,7 @@ bool MatMulNBitsKey::operator==(const MatMulNBitsKey& o) const {
          has_zero_points == o.has_zero_points && zero_point_dtype == o.zero_point_dtype &&
          gemv_enabled == o.gemv_enabled && has_bias == o.has_bias && packing_sm == o.packing_sm &&
          paired_gemv_mode == o.paired_gemv_mode && wave_aware_gemv == o.wave_aware_gemv &&
-         tensor_core_gemv == o.tensor_core_gemv && swiglu == o.swiglu;
+         tensor_core_gemv == o.tensor_core_gemv && swiglu == o.swiglu && short_scales == o.short_scales;
 }
 
 std::size_t MatMulNBitsKeyHash::operator()(const MatMulNBitsKey& k) const {
@@ -429,6 +429,7 @@ std::size_t MatMulNBitsKeyHash::operator()(const MatMulNBitsKey& k) const {
   mix(std::hash<bool>{}(k.wave_aware_gemv));
   mix(std::hash<bool>{}(k.tensor_core_gemv));
   mix(std::hash<bool>{}(k.swiglu));
+  mix(std::hash<bool>{}(k.short_scales));
   return h;
 }
 
@@ -439,7 +440,7 @@ const std::vector<std::string>& MatMulNBitsColumnNames() {
   static const std::vector<std::string> names = {
       "n_16b", "k", "activation_dtype", "weight_type", "bits",
       "block_size", "has_zero_points", "zero_point_dtype", "gemv_enabled", "has_bias", "packing_sm",
-      "paired_gemv_mode", "wave_aware_gemv", "tensor_core_gemv", "swiglu",
+      "paired_gemv_mode", "wave_aware_gemv", "tensor_core_gemv", "swiglu", "short_scales",
       "m_bucket", "valid_config", "sm_version", "tile80", "tile90", "tile100", "tile120",
       "split_k_style", "split_k", "stages", "cluster", "mainloop", "epilogue", "tma",
       "enable_cuda_kernel", "cuda_kernel_variant"};
@@ -661,6 +662,9 @@ onnxruntime::common::Status MatMulNBitsTacticCache::Load(std::istream& in) {
     int swiglu = 0;
     if (!ParseInt(field("swiglu"), swiglu) || (swiglu != 0 && swiglu != 1)) continue;
     key.swiglu = swiglu != 0;
+    int short_scales = 0;
+    if (!ParseInt(field("short_scales"), short_scales) || (short_scales != 0 && short_scales != 1)) continue;
+    key.short_scales = short_scales != 0;
 
     int m_bucket = 0;
     if (!ParseInt(field("m_bucket"), m_bucket)) {
@@ -787,6 +791,7 @@ onnxruntime::common::Status MatMulNBitsTacticCache::WriteAllLocked(
         row.emplace_back(key.wave_aware_gemv ? "1" : "0");
         row.emplace_back(key.tensor_core_gemv ? "1" : "0");
         row.emplace_back(key.swiglu ? "1" : "0");
+        row.emplace_back(key.short_scales ? "1" : "0");
         row.emplace_back(std::to_string(m_bucket));
         AppendConfigColumns(row, cfg);
         out << JoinTabs(row) << '\n';

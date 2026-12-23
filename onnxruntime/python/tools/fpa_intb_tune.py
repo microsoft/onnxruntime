@@ -59,6 +59,7 @@ _CACHE_KEY_COLUMNS = (
     "wave_aware_gemv",
     "tensor_core_gemv",
     "swiglu",
+    "short_scales",
 )
 _CACHE_CONFIG_COLUMNS = (
     "valid_config",

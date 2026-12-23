@@ -371,22 +371,52 @@ TEST_F(Int4TensorCoreGemvTest, Fp16ActivationsMatchScalarKernelAndReference) {
   }
 }
 
+template <typename T>
+bool ScalesAreShort(const std::vector<T>& scales, cudaStream_t stream) {
+  DeviceBuffer d_scales(scales.size() * sizeof(T));
+  d_scales.Upload(scales.data());
+  DeviceBuffer scratch(sizeof(int));
+  const auto type = std::is_same_v<T, bf16> ? wo::KernelType::BF16Int4Groupwise : wo::KernelType::FP16Int4Groupwise;
+  bool is_short = false;
+  CheckCuda(wo::Int4ScalesAreShort(d_scales.data(), type, static_cast<int64_t>(scales.size()),
+                                   static_cast<int*>(scratch.data()), stream, is_short));
+  return is_short;
+}
+
 // Scales with few significant bits (Params::short_scales) dequantize with one FMA to the same weights, in every tile
 // configuration, and a single longer scale is detected.
 template <typename T>
 void ExpectShortScalesDetected(ProblemT<T>& p, cudaStream_t stream) {
-  bool is_short = false;
-  CheckCuda(wo::Int4ScalesAreShort(p.d_scales.data(), static_cast<int64_t>(p.scales.size()), stream, is_short));
-  EXPECT_TRUE(is_short);
+  EXPECT_TRUE(ScalesAreShort(p.scales, stream));
   std::vector<T> scales = p.scales;
   uint16_t bits;
   std::memcpy(&bits, &scales.back(), sizeof(bits));
   bits |= 1;
   std::memcpy(static_cast<void*>(&scales.back()), &bits, sizeof(bits));
-  DeviceBuffer longer(scales.size() * sizeof(T));
-  longer.Upload(scales.data());
-  CheckCuda(wo::Int4ScalesAreShort(longer.data(), static_cast<int64_t>(scales.size()), stream, is_short));
-  EXPECT_FALSE(is_short);
+  EXPECT_FALSE(ScalesAreShort(scales, stream));
+}
+
+// The one-FMA offset is -24 s: a short scale whose offset overflows, or that is not finite, keeps the other dequantization.
+TEST_F(Int4TensorCoreGemvTest, ShortScalesNeedARepresentableOffset) {
+  const auto fp16_short = [&](float scale) {
+    std::vector<f16> scales(1000, Act<f16>::FromFloat(1.0f));
+    scales[777] = Act<f16>::FromFloat(scale);
+    return ScalesAreShort(scales, stream_);
+  };
+  const auto bf16_short = [&](float scale) {
+    std::vector<bf16> scales(1000, Act<bf16>::FromFloat(1.0f));
+    scales[777] = Act<bf16>::FromFloat(scale);
+    return ScalesAreShort(scales, stream_);
+  };
+  const float inf = std::numeric_limits<float>::infinity();
+  EXPECT_TRUE(fp16_short(2728.0f));   // -24 s = -65472
+  EXPECT_FALSE(fp16_short(2736.0f));  // -65664 is beyond FP16's 65504
+  EXPECT_FALSE(fp16_short(-4096.0f));
+  EXPECT_FALSE(fp16_short(inf));
+  EXPECT_TRUE(bf16_short(4096.0f));
+  EXPECT_TRUE(bf16_short(std::ldexp(1.0f, 123)));
+  EXPECT_FALSE(bf16_short(std::ldexp(1.0f, 124)));
+  EXPECT_FALSE(bf16_short(inf));
 }
 
 TEST_F(Int4TensorCoreGemvTest, ShortScalesDequantizeToTheSameWeights) {
