@@ -12,6 +12,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <type_traits>
 
 #include "contrib_ops/cuda/llm/fpA_intB_gemv/fpA_intB_gemv.h"
 #include "contrib_ops/cuda/llm/fpA_intB_gemv/int8_tc_gemv.cuh"
@@ -51,6 +52,21 @@ __device__ __forceinline__ void MmaFp16(float (&d)[4], uint32_t a0, uint32_t a1,
 #endif
 }
 
+// The same values as moe_tc::DequantPair<Shift> with one FMA instead of an FMA and a multiply: the nibble goes to mantissa
+// bits 3..6 of 16 + c, and fma(16 + c, s, -24 s) rounds the exact (c - 8) * s once. `offset2` = {-24 s, -24 s} must be exact,
+// that is 3 s must fit BF16's 8 significant bits (Params::short_scales).
+template <int Shift>
+__device__ __forceinline__ uint32_t DequantPairOneFma(uint32_t w, uint32_t scale2, uint32_t offset2) {
+  const uint32_t x = (Shift == 0) ? (w << 3) : (w >> (Shift - 3));
+  uint32_t v;
+  asm("lop3.b32 %0, %1, %2, %3, %4;\n"
+      : "=r"(v)
+      : "r"(x), "n"(0x00780078), "n"(0x41804180), "n"((0xf0 & 0xcc) | 0xaa));
+  uint32_t d;
+  asm("fma.rn.bf16x2 %0, %1, %2, %3;\n" : "=r"(d) : "r"(v), "r"(scale2), "r"(offset2));
+  return d;
+}
+
 // Dequantization, MMA and output rounding of one activation type.
 template <typename T>
 struct Ops;
@@ -87,13 +103,21 @@ struct Ops<half> {
 // K offsets 32 t + 8 Chunk + 4 Pair + {0, 2} (+ 1) of the lane's 32-wide group. Its B fragment is the aligned register
 // pair (2 Pair, 2 Pair + 1) of activation chunk Chunk, exactly as one 16-byte load returns it. Pairing words of two
 // different chunks instead costs register moves to assemble every B fragment (13% of the instructions at 16 rows).
-template <typename T, int Chunk, int Pair, int RowTiles>
+template <typename T, int Chunk, int Pair, int RowTiles, bool OneFma>
 __device__ __forceinline__ void ChunkPairMma(float (&acc)[RowTiles][4], uint4 lo, uint4 hi, uint32_t scale_lo,
-                                             uint32_t scale_hi, const uint4 (&x)[RowTiles][4]) {
-  const uint32_t a0 = Ops<T>::template Dequant<4 * Chunk>(moe_tc::Comp<2 * Pair>(lo), scale_lo);
-  const uint32_t a1 = Ops<T>::template Dequant<4 * Chunk>(moe_tc::Comp<2 * Pair>(hi), scale_hi);
-  const uint32_t a2 = Ops<T>::template Dequant<4 * Chunk>(moe_tc::Comp<2 * Pair + 1>(lo), scale_lo);
-  const uint32_t a3 = Ops<T>::template Dequant<4 * Chunk>(moe_tc::Comp<2 * Pair + 1>(hi), scale_hi);
+                                             uint32_t scale_hi, uint32_t offset_lo, uint32_t offset_hi,
+                                             const uint4 (&x)[RowTiles][4]) {
+  const auto dequant = [](uint32_t word, uint32_t scale2, uint32_t offset2) {
+    if constexpr (OneFma) {
+      return DequantPairOneFma<4 * Chunk>(word, scale2, offset2);
+    } else {
+      return Ops<T>::template Dequant<4 * Chunk>(word, scale2);
+    }
+  };
+  const uint32_t a0 = dequant(moe_tc::Comp<2 * Pair>(lo), scale_lo, offset_lo);
+  const uint32_t a1 = dequant(moe_tc::Comp<2 * Pair>(hi), scale_hi, offset_hi);
+  const uint32_t a2 = dequant(moe_tc::Comp<2 * Pair + 1>(lo), scale_lo, offset_lo);
+  const uint32_t a3 = dequant(moe_tc::Comp<2 * Pair + 1>(hi), scale_hi, offset_hi);
 #pragma unroll
   for (int row_tile = 0; row_tile < RowTiles; ++row_tile) {
     Ops<T>::Mma(acc[row_tile], a0, a1, a2, a3, moe_tc::Comp<2 * Pair>(x[row_tile][Chunk]),
@@ -101,18 +125,25 @@ __device__ __forceinline__ void ChunkPairMma(float (&acc)[RowTiles][4], uint4 lo
   }
 }
 
-// The even (lo) and odd (hi) column's 128-value K step against every eight-row tile.
-template <typename T, int RowTiles>
+// The even (lo) and odd (hi) column's 128-value K step against every eight-row tile. scale_lo / scale_hi hold the columns'
+// scales twice.
+template <typename T, int RowTiles, bool OneFma = false>
 __device__ __forceinline__ void StepMma(float (&acc)[RowTiles][4], uint4 lo, uint4 hi, uint32_t scale_lo,
                                         uint32_t scale_hi, const uint4 (&x)[RowTiles][4]) {
-  ChunkPairMma<T, 0, 0>(acc, lo, hi, scale_lo, scale_hi, x);
-  ChunkPairMma<T, 0, 1>(acc, lo, hi, scale_lo, scale_hi, x);
-  ChunkPairMma<T, 1, 0>(acc, lo, hi, scale_lo, scale_hi, x);
-  ChunkPairMma<T, 1, 1>(acc, lo, hi, scale_lo, scale_hi, x);
-  ChunkPairMma<T, 2, 0>(acc, lo, hi, scale_lo, scale_hi, x);
-  ChunkPairMma<T, 2, 1>(acc, lo, hi, scale_lo, scale_hi, x);
-  ChunkPairMma<T, 3, 0>(acc, lo, hi, scale_lo, scale_hi, x);
-  ChunkPairMma<T, 3, 1>(acc, lo, hi, scale_lo, scale_hi, x);
+  uint32_t offset_lo = 0;
+  uint32_t offset_hi = 0;
+  if constexpr (OneFma) {
+    offset_lo = moe_tc::Bf16x2Mul(scale_lo, 0xC1C0C1C0u);  // -24
+    offset_hi = moe_tc::Bf16x2Mul(scale_hi, 0xC1C0C1C0u);
+  }
+  ChunkPairMma<T, 0, 0, RowTiles, OneFma>(acc, lo, hi, scale_lo, scale_hi, offset_lo, offset_hi, x);
+  ChunkPairMma<T, 0, 1, RowTiles, OneFma>(acc, lo, hi, scale_lo, scale_hi, offset_lo, offset_hi, x);
+  ChunkPairMma<T, 1, 0, RowTiles, OneFma>(acc, lo, hi, scale_lo, scale_hi, offset_lo, offset_hi, x);
+  ChunkPairMma<T, 1, 1, RowTiles, OneFma>(acc, lo, hi, scale_lo, scale_hi, offset_lo, offset_hi, x);
+  ChunkPairMma<T, 2, 0, RowTiles, OneFma>(acc, lo, hi, scale_lo, scale_hi, offset_lo, offset_hi, x);
+  ChunkPairMma<T, 2, 1, RowTiles, OneFma>(acc, lo, hi, scale_lo, scale_hi, offset_lo, offset_hi, x);
+  ChunkPairMma<T, 3, 0, RowTiles, OneFma>(acc, lo, hi, scale_lo, scale_hi, offset_lo, offset_hi, x);
+  ChunkPairMma<T, 3, 1, RowTiles, OneFma>(acc, lo, hi, scale_lo, scale_hi, offset_lo, offset_hi, x);
 }
 
 // The short GEMM's lane mapping and dequantization, with Depth 128-wide K steps of weight and scale loads in flight
@@ -131,7 +162,7 @@ struct Stage {
 };
 
 template <typename T, int KWarps, int RowTiles, int ColTiles, int Depth, int MinBlocks, bool ActInStage = false,
-          int Splits = 1>
+          int Splits = 1, bool OneFma = false>
 __global__ void __launch_bounds__(KWarps * 32, MinBlocks) Int4TcGemvKernel(
     const T* __restrict__ a, const uint8_t* __restrict__ w, const T* __restrict__ scales, T* __restrict__ out, int m,
     int n, int k, bool swiglu) {
@@ -202,7 +233,7 @@ __global__ void __launch_bounds__(KWarps * 32, MinBlocks) Int4TcGemvKernel(
     for (int c = 0; c < ColTiles; ++c) {
       const uint32_t sl = __byte_perm(s.sl[c], 0, 0x1010);
       const uint32_t sh = __byte_perm(s.sh[c], 0, 0x1010);
-      StepMma<T>(acc[c], s.lo[c], s.hi[c], sl, sh, x);
+      StepMma<T, RowTiles, OneFma>(acc[c], s.lo[c], s.hi[c], sl, sh, x);
     }
   };
 
@@ -325,10 +356,14 @@ __global__ void __launch_bounds__(KWarps * 32, MinBlocks) Int4TcGemvKernel(
 #endif
 }
 
-template <typename T, int KWarps, int RowTiles, int ColTiles, int Depth, int MinBlocks, bool ActInStage = false>
+template <typename T, int KWarps, int RowTiles, int ColTiles, int Depth, int MinBlocks, bool ActInStage = false,
+          bool OneFma = false>
 bool LaunchTcGemv(const Params& p, cudaStream_t stream) {
+  if constexpr (std::is_same_v<T, __nv_bfloat16> && !OneFma) {
+    if (p.short_scales) return LaunchTcGemv<T, KWarps, RowTiles, ColTiles, Depth, MinBlocks, ActInStage, true>(p, stream);
+  }
   if (p.n % (16 * ColTiles)) return false;
-  auto* const kernel = &Int4TcGemvKernel<T, KWarps, RowTiles, ColTiles, Depth, MinBlocks, ActInStage>;
+  auto* const kernel = &Int4TcGemvKernel<T, KWarps, RowTiles, ColTiles, Depth, MinBlocks, ActInStage, 1, OneFma>;
   // The kernel has a body only for sm_80+. Reject an older image (for example compute_75 PTX JIT-compiled on a newer
   // device) so the caller falls back instead of returning success without writing the output.
   static onnxruntime::cuda::CudaPerDeviceFlag sm80_image;
@@ -356,10 +391,16 @@ bool LaunchTcGemv(const Params& p, cudaStream_t stream) {
 // [r * steps / Splits, (r + 1) * steps / Splits) of its column tiles, and rank 0 adds the other ranks' block sums from
 // distributed shared memory in rank order (deterministic). False without launching when the device or the kernel
 // image cannot run it.
-template <typename T, int KWarps, int RowTiles, int ColTiles, int Depth, int MinBlocks, bool ActInStage, int Splits>
+template <typename T, int KWarps, int RowTiles, int ColTiles, int Depth, int MinBlocks, bool ActInStage, int Splits,
+          bool OneFma = false>
 bool LaunchTcGemvSplit(const Params& p, cudaStream_t stream) {
   static_assert(Splits > 1);
-  auto* kernel = Int4TcGemvKernel<T, KWarps, RowTiles, ColTiles, Depth, MinBlocks, ActInStage, Splits>;
+  if constexpr (std::is_same_v<T, __nv_bfloat16> && !OneFma) {
+    if (p.short_scales) {
+      return LaunchTcGemvSplit<T, KWarps, RowTiles, ColTiles, Depth, MinBlocks, ActInStage, Splits, true>(p, stream);
+    }
+  }
+  auto* kernel = Int4TcGemvKernel<T, KWarps, RowTiles, ColTiles, Depth, MinBlocks, ActInStage, Splits, OneFma>;
   static onnxruntime::cuda::CudaPerDeviceFlag image_flag;
   if (p.n % (16 * ColTiles) || p.device_sm < 90 ||
       !image_flag.Get([kernel](int device) { return onnxruntime::cuda::DeviceRunsSm90Kernels(device, kernel); })) {
@@ -412,8 +453,10 @@ bool LaunchTcGemvRows(const Params& p, cudaStream_t stream) {
   }
   if constexpr (RowTiles == 1) {
     // 2..8 rows. LM head: four K-split warps over 64 columns (199 us); gate/up (N = 39936): 32 columns, two steps in
-    // flight and four blocks per SM (46.4 us); q/k/v/gate (K = 6656): eight warps and three blocks per SM (14.0 us).
+    // flight and four blocks per SM (46.4 us), or eight warps over 64 columns with one-FMA dequantization (45.3 us);
+    // q/k/v/gate (K = 6656): eight warps and three blocks per SM (14.0 us).
     if (p.n >= 65536 && (p.n % 64) == 0) return LaunchTcGemv<T, 4, RowTiles, 4, 1, 3>(p, stream);
+    if (p.short_scales && p.n >= 32768 && (p.n % 64) == 0) return LaunchTcGemv<T, 8, RowTiles, 4, 1, 1>(p, stream);
     if (p.n >= 32768 && (p.n % 32) == 0) return LaunchTcGemv<T, 4, RowTiles, 2, 2, 4>(p, stream);
     if (p.k > 4096 && p.k < 16384 && (p.n % 32) == 0) return LaunchTcGemv<T, 8, RowTiles, 2, 1, 3>(p, stream);
   }

@@ -105,7 +105,36 @@ bool LaunchShortGemm(const Params& p, cudaStream_t stream) {
   return true;
 }
 
+// Sets *found when a scale in the block's range has a nonzero bit below its six leading significant bits.
+__global__ void LongScaleKernel(const uint16_t* __restrict__ scales, int64_t count, int* found) {
+  uint32_t low = 0;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+       i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    low |= scales[i] & 3u;
+  }
+  if (low != 0) *found = 1;
+}
+
 }  // namespace
+
+cudaError_t Bf16ScalesAreShort(const void* scales, int64_t count, cudaStream_t stream, bool& result) {
+  result = false;
+  int* found = nullptr;
+  cudaError_t err = cudaMalloc(&found, sizeof(int));
+  if (err != cudaSuccess) return err;
+  int host = 1;
+  err = cudaMemsetAsync(found, 0, sizeof(int), stream);
+  if (err == cudaSuccess) {
+    LongScaleKernel<<<1024, 256, 0, stream>>>(static_cast<const uint16_t*>(scales), count, found);
+    err = cudaGetLastError();
+  }
+  if (err == cudaSuccess) err = cudaMemcpyAsync(&host, found, sizeof(int), cudaMemcpyDeviceToHost, stream);
+  const cudaError_t sync = cudaStreamSynchronize(stream);
+  static_cast<void>(cudaFree(found));
+  if (err == cudaSuccess) err = sync;
+  result = err == cudaSuccess && host == 0;
+  return err;
+}
 
 bool LaunchBf16Int4TcGemv(const Params& p, cudaStream_t stream) {
   return int4_tc::LaunchInt4TcGemv<__nv_bfloat16>(p, KernelType::BF16Int4Groupwise, stream);
