@@ -172,6 +172,8 @@ class CUDA_MS_OP_TYPED_CLASS_NAME(1, MLFloat16, SwiGLU);
 class CUDA_MS_OP_TYPED_CLASS_NAME(1, BFloat16, SwiGLU);
 class CUDA_MS_OP_TYPED_CLASS_NAME(1, BFloat16, RouterGateUpProj);
 class CUDA_MS_OP_TYPED_CLASS_NAME(1, MLFloat16, RouterGateUpProj);
+class CUDA_MS_OP_TYPED_CLASS_NAME(1, BFloat16, ShiftMixTransition);
+class CUDA_MS_OP_TYPED_CLASS_NAME(1, MLFloat16, ShiftMixTransition);
 class CUDA_MS_OP_TWO_TYPED_CLASS_NAME(1, float, int32_t, GatherPacked);
 class CUDA_MS_OP_TWO_TYPED_CLASS_NAME(1, float, int64_t, GatherPacked);
 class CUDA_MS_OP_TWO_TYPED_CLASS_NAME(1, MLFloat16, int32_t, GatherPacked);
@@ -580,6 +582,8 @@ Status RegisterCudaContribKernels(KernelRegistry& kernel_registry) {
       BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, BFloat16, SwiGLU)>,
       BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, BFloat16, RouterGateUpProj)>,
       BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, MLFloat16, RouterGateUpProj)>,
+      BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, BFloat16, ShiftMixTransition)>,
+      BuildKernelCreateInfo<CUDA_MS_OP_TYPED_CLASS_NAME(1, MLFloat16, ShiftMixTransition)>,
       BuildKernelCreateInfo<CUDA_MS_OP_TWO_TYPED_CLASS_NAME(1, float, int32_t, GatherPacked)>,
       BuildKernelCreateInfo<CUDA_MS_OP_TWO_TYPED_CLASS_NAME(1, float, int64_t, GatherPacked)>,
       BuildKernelCreateInfo<CUDA_MS_OP_TWO_TYPED_CLASS_NAME(1, MLFloat16, int32_t, GatherPacked)>,
