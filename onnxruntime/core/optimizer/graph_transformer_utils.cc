@@ -564,7 +564,27 @@ InlinedVector<std::unique_ptr<GraphTransformer>> GenerateTransformers(
 
       if (WebGpuEpHasContribKernel(execution_providers, "ResizeConcat", logger) &&
           WebGpuEpHasContribKernel(execution_providers, "ResizeConcatConv", logger)) {
-        transformers.emplace_back(std::make_unique<WebGpuResizeConcatFusion>());
+        uint32_t max_storage_buffers = WebGpuResizeConcatFusion::kDefaultMaxStorageBuffersPerShaderStage;
+        uint64_t max_storage_binding_size = WebGpuResizeConcatFusion::kDefaultMaxStorageBufferBindingSize;
+        std::string option_value;
+        if (session_options.config_options.TryGetConfigEntry(
+                webgpu::options::kMaxStorageBuffersPerShaderStage, option_value) &&
+            !option_value.empty()) {
+          const int64_t parsed = ParseStringWithClassicLocale<int64_t>(option_value);
+          if (parsed > 0) {
+            max_storage_buffers = static_cast<uint32_t>(parsed);
+          }
+        }
+        option_value.clear();
+        if (session_options.config_options.TryGetConfigEntry(
+                webgpu::options::kMaxStorageBufferBindingSize, option_value) &&
+            !option_value.empty()) {
+          const int64_t parsed = ParseStringWithClassicLocale<int64_t>(option_value);
+          if (parsed > 0) {
+            max_storage_binding_size = static_cast<uint64_t>(parsed);
+          }
+        }
+        transformers.emplace_back(std::make_unique<WebGpuResizeConcatFusion>(max_storage_buffers, max_storage_binding_size));
       }
 
       // Runs after the Level2 Q/DQ node-unit fusions have converged, so it cannot hide a Q/DQ they could still use.

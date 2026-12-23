@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cmath>
+#include <limits>
 #include <string_view>
 #include <vector>
 
@@ -94,6 +95,41 @@ bool AttrIntsEqual(const Node& node, const char* name, std::initializer_list<int
 bool KnownDimsConflict(const std::array<int64_t, 4>& a, const std::array<bool, 4>& a_known,
                        const std::array<int64_t, 4>& b, const std::array<bool, 4>& b_known, int axis) {
   return a_known[axis] && b_known[axis] && a[axis] != b[axis];
+}
+
+
+
+uint64_t StorageBufferSegments(const NodeArg& arg, uint64_t max_binding_size) {
+  const int32_t elem_type = GetTensorElemType(arg);
+  const uint64_t element_size =
+      elem_type == ONNX_NAMESPACE::TensorProto_DataType_FLOAT
+          ? sizeof(float)
+          : (elem_type == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16 ? sizeof(uint16_t) : 0);
+  if (element_size == 0 || max_binding_size == 0) {
+    return 1;
+  }
+  std::array<int64_t, 4> shape{};
+  std::array<bool, 4> known{};
+  if (!GetShape4(arg, shape, known)) {
+    return 1;
+  }
+  uint64_t elements = 1;
+  for (size_t i = 0; i < shape.size(); ++i) {
+    if (!known[i]) {
+      return max_binding_size == WebGpuResizeConcatFusion::kDefaultMaxStorageBufferBindingSize
+                 ? 1
+                 : std::numeric_limits<uint64_t>::max() / 16;
+    }
+    if (shape[i] == 0) {
+      return 0;
+    }
+    if (shape[i] < 0 || elements > std::numeric_limits<uint64_t>::max() / static_cast<uint64_t>(shape[i])) {
+      return std::numeric_limits<uint64_t>::max() / 16;
+    }
+    elements *= static_cast<uint64_t>(shape[i]);
+  }
+  const uint64_t bytes = elements * element_size;
+  return bytes <= max_binding_size ? 1 : (bytes + max_binding_size - 1) / max_binding_size;
 }
 
 }  // namespace
@@ -236,7 +272,7 @@ Status WebGpuResizeConcatFusion::ApplyImpl(Graph& graph, bool& modified, int gra
       std::array<int64_t, 4> skip_shape{};
       std::array<bool, 4> skip_known{};
       if (!GetShape4(*skip_arg, skip_shape, skip_known) ||
-          (skip_known[0] && skip_shape[0] <= 0) || (skip_known[3] && skip_shape[3] <= 0) ||
+          (skip_known[0] && skip_shape[0] <= 0) || (skip_known[3] && skip_shape[3] < 0) ||
           KnownDimsConflict(x_shape, x_known, skip_shape, skip_known, 0) ||
           KnownDimsConflict(resized_shape, resized_known, skip_shape, skip_known, 0)) {
         shapes_valid = false;
@@ -261,6 +297,24 @@ Status WebGpuResizeConcatFusion::ApplyImpl(Graph& graph, bool& modified, int gra
       }
     }
     if (!shapes_valid) {
+      continue;
+    }
+
+    const uint64_t output_bindings =
+        StorageBufferSegments(*concat->OutputDefs()[0], max_storage_buffer_binding_size_);
+    if (output_bindings + StorageBufferSegments(*resize_inputs[0], max_storage_buffer_binding_size_) >
+        max_storage_buffers_per_shader_stage_) {
+      continue;
+    }
+    bool skip_bindings_fit = true;
+    for (const NodeArg* skip_arg : skip_args) {
+      if (output_bindings + StorageBufferSegments(*skip_arg, max_storage_buffer_binding_size_) >
+          max_storage_buffers_per_shader_stage_) {
+        skip_bindings_fit = false;
+        break;
+      }
+    }
+    if (!skip_bindings_fit) {
       continue;
     }
 
@@ -418,6 +472,8 @@ Status WebGpuResizeConcatFusion::ApplyImpl(Graph& graph, bool& modified, int gra
       continue;
     }
     if ((low_known[0] && skip_known[0] && low_shape[0] != skip_shape[0]) ||
+        (low_known[1] && low_shape[1] <= 0) || (low_known[2] && low_shape[2] <= 0) ||
+        (skip_known[1] && skip_shape[1] <= 0) || (skip_known[2] && skip_shape[2] <= 0) ||
         (low_known[1] && skip_known[1] && (low_shape[1] << shift_h) != skip_shape[1]) ||
         (low_known[2] && skip_known[2] && (low_shape[2] << shift_w) != skip_shape[2])) {
       continue;
@@ -428,6 +484,16 @@ Status WebGpuResizeConcatFusion::ApplyImpl(Graph& graph, bool& modified, int gra
     NodeArg* bias = const_cast<NodeArg*>(conv_inputs[2]);
     NodeArg* skip = const_cast<NodeArg*>(rc_inputs[3]);
     NodeArg* output = const_cast<NodeArg*>(conv->OutputDefs()[0]);
+
+    const uint64_t conv_bindings =
+        StorageBufferSegments(*low, max_storage_buffer_binding_size_) +
+        StorageBufferSegments(*weight, max_storage_buffer_binding_size_) +
+        StorageBufferSegments(*bias, max_storage_buffer_binding_size_) +
+        StorageBufferSegments(*skip, max_storage_buffer_binding_size_) +
+        StorageBufferSegments(*output, max_storage_buffer_binding_size_);
+    if (conv_bindings > max_storage_buffers_per_shader_stage_) {
+      continue;
+    }
 
     const auto rc_input_edges = graph_utils::GraphEdge::GetNodeInputEdges(*resize_concat);
     const auto conv_input_edges = graph_utils::GraphEdge::GetNodeInputEdges(*conv);

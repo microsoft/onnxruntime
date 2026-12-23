@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <sstream>
 #include <string>
 
@@ -17,6 +18,7 @@
 #include "core/providers/webgpu/tensor/resize_impl.h"
 #include "core/providers/webgpu/webgpu_kernel.h"
 #include "core/providers/webgpu/webgpu_supported_types.h"
+#include "core/providers/webgpu/webgpu_utils.h"
 
 namespace onnxruntime {
 namespace webgpu {
@@ -49,6 +51,8 @@ class ResizeConcatProgram final : public Program<ResizeConcatProgram> {
                       bool extrapolation_enabled,
                       float extrapolation_value,
                       bool integer_asymmetric_floor,
+                      int components,
+                      bool has_resize,
                       uint32_t skip_count,
                       uint32_t resize_input_index)
       : Program("ResizeConcat"),
@@ -57,13 +61,18 @@ class ResizeConcatProgram final : public Program<ResizeConcatProgram> {
         extrapolation_enabled_{extrapolation_enabled},
         extrapolation_value_{extrapolation_value},
         integer_asymmetric_floor_{integer_asymmetric_floor},
+        components_{components},
+        has_resize_{has_resize},
         skip_count_{skip_count},
         resize_input_index_{resize_input_index} {}
 
   Status GenerateShaderCode(ShaderHelper& shader) const override {
-    const auto& input = shader.AddInput("input", ShaderUsage::UseUniform | ShaderUsage::UseShapeAndStride |
-                                                     ShaderUsage::UseValueTypeAlias |
-                                                     ShaderUsage::UseIndicesTypeAlias);
+    const ShaderVariableHelper* input = nullptr;
+    if (has_resize_) {
+      input = &shader.AddInput("input", ShaderUsage::UseUniform | ShaderUsage::UseShapeAndStride |
+                                            ShaderUsage::UseValueTypeAlias |
+                                            ShaderUsage::UseIndicesTypeAlias);
+    }
     InlinedVector<const ShaderVariableHelper*> skips;
     skips.reserve(skip_count_);
     for (uint32_t i = 0; i < skip_count_; ++i) {
@@ -75,8 +84,8 @@ class ResizeConcatProgram final : public Program<ResizeConcatProgram> {
 
     const std::string input_h = GetElementAt("uniforms.input_shape", "1", 4);
     const std::string input_w = GetElementAt("uniforms.input_shape", "2", 4);
-    const int components = input.NumComponents();
-    const uint32_t concat_input_count = skip_count_ + 1;
+    const int components = components_;
+    const uint32_t concat_input_count = skip_count_ + (has_resize_ ? 1u : 0u);
     const int concat_starts_rank = static_cast<int>(concat_input_count) + 1;
 
     if (!integer_asymmetric_floor_) {
@@ -88,11 +97,16 @@ class ResizeConcatProgram final : public Program<ResizeConcatProgram> {
         integer_asymmetric_floor_ ? std::string{} : GetNearestPixelCaller(nearest_mode_);
 
     std::stringstream body;
-    body << shader.GuardAgainstOutOfBoundsWorkgroupSizes("uniforms.output_size")
-         << "  let low_channels = " << GetElementAt("uniforms.input_shape", "3", 4) << ";\n"
-         << "  let output_channels = " << GetElementAt("uniforms.output_shape", "3", 4) << ";\n"
-         << "  let pixel = global_idx / output_channels;\n"
-         << "  let out_channel = global_idx - pixel * output_channels;\n";
+    body << shader.GuardAgainstOutOfBoundsWorkgroupSizes("uniforms.output_size");
+    if (has_resize_) {
+      body << "  let low_channels = " << GetElementAt("uniforms.input_shape", "3", 4) << ";\n";
+    }
+    body << "  let output_channels = " << GetElementAt("uniforms.output_shape", "3", 4) << ";\n"
+         << "  let batch_channels = uniforms.batch_channels;\n"
+         << "  let pixel = global_idx / batch_channels;\n"
+         << "  let out_channel = global_idx - pixel * batch_channels;\n"
+         << "  let output_channel = uniforms.output_channel_offset + out_channel;\n"
+         << "  let output_offset = pixel * output_channels + output_channel;\n";
     for (uint32_t segment = 0; segment < concat_input_count; ++segment) {
       if (segment + 1 < concat_input_count) {
         body << "  if (out_channel < "
@@ -101,7 +115,7 @@ class ResizeConcatProgram final : public Program<ResizeConcatProgram> {
       } else {
         body << "  {\n";
       }
-      if (segment == resize_input_index_) {
+      if (has_resize_ && segment == resize_input_index_) {
         if (segment == 0) {
           body << "    let input_channel = out_channel;\n";
         } else {
@@ -134,7 +148,7 @@ class ResizeConcatProgram final : public Program<ResizeConcatProgram> {
                << "      input_coord = " << GetCoordinateCaller(coordinate_mode_, 4) << ";\n";
           if (extrapolation_enabled_) {
             body << "      if (input_coord < 0.0 || input_coord > f32(" << input_h << " - 1)) {\n"
-                 << "        " << output.SetByOffset("global_idx",
+                 << "        " << output.SetByOffset("output_offset",
                                                        "input_value_t(" + f32_value_type +
                                                            "(uniforms.extrapolation_value))")
                  << "\n"
@@ -152,7 +166,7 @@ class ResizeConcatProgram final : public Program<ResizeConcatProgram> {
                << "      input_coord = " << GetCoordinateCaller(coordinate_mode_, 4) << ";\n";
           if (extrapolation_enabled_) {
             body << "      if (input_coord < 0.0 || input_coord > f32(" << input_w << " - 1)) {\n"
-                 << "        " << output.SetByOffset("global_idx",
+                 << "        " << output.SetByOffset("output_offset",
                                                        "input_value_t(" + f32_value_type +
                                                            "(uniforms.extrapolation_value))")
                  << "\n"
@@ -166,10 +180,10 @@ class ResizeConcatProgram final : public Program<ResizeConcatProgram> {
                << "    }\n";
         }
         body << "    let input_indices = input_indices_t(batch, ih, iw, input_channel);\n"
-             << "    " << output.SetByOffset("global_idx", input.GetByIndices("input_indices")) << "\n"
+             << "    " << output.SetByOffset("output_offset", input->GetByIndices("input_indices")) << "\n"
              << "    return;\n";
       } else {
-        const uint32_t skip_index = segment < resize_input_index_ ? segment : segment - 1;
+        const uint32_t skip_index = (has_resize_ && segment > resize_input_index_) ? segment - 1 : segment;
         const auto& skip = *skips[skip_index];
         if (segment == 0) {
           body << "    let skip_channel = out_channel;\n";
@@ -181,7 +195,7 @@ class ResizeConcatProgram final : public Program<ResizeConcatProgram> {
         body << "    let skip_offset = pixel * "
              << GetElementAt("uniforms.skip_" + std::to_string(skip_index) + "_shape", "3", 4) <<
             " + skip_channel;\n"
-             << "    " << output.SetByOffset("global_idx", skip.GetByOffset("skip_offset")) << "\n"
+             << "    " << output.SetByOffset("output_offset", skip.GetByOffset("skip_offset")) << "\n"
              << "    return;\n";
       }
       body << "  }\n";
@@ -195,6 +209,8 @@ class ResizeConcatProgram final : public Program<ResizeConcatProgram> {
                                           {"concat_starts", ProgramUniformVariableDataType::Uint32},
                                           {"scale_shifts", ProgramUniformVariableDataType::Uint32},
                                           {"output_size", ProgramUniformVariableDataType::Uint32},
+                                          {"batch_channels", ProgramUniformVariableDataType::Uint32},
+                                          {"output_channel_offset", ProgramUniformVariableDataType::Uint32},
                                           {"extrapolation_value", ProgramUniformVariableDataType::Float32});
 
  private:
@@ -203,6 +219,8 @@ class ResizeConcatProgram final : public Program<ResizeConcatProgram> {
   bool extrapolation_enabled_;
   float extrapolation_value_;
   bool integer_asymmetric_floor_;
+  int components_;
+  bool has_resize_;
   uint32_t skip_count_;
   uint32_t resize_input_index_;
 };
@@ -236,9 +254,10 @@ class ResizeConcat final : public onnxruntime::webgpu::WebGpuKernel {
                              "ResizeConcat: X, scales and at least one skip input are required.");
     }
     const auto x_shape = input->Shape().GetDims();
-    if (x_shape.size() != 4 || x_shape[0] <= 0 || x_shape[1] <= 0 || x_shape[2] <= 0 || x_shape[3] <= 0) {
+    if (x_shape.size() != 4 || x_shape[0] <= 0 || x_shape[1] < 0 || x_shape[2] < 0 || x_shape[3] <= 0) {
       return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
-                             "ResizeConcat expects a 4D NHWC X with positive dimensions.");
+                             "ResizeConcat expects a 4D NHWC X with positive batch/channels and non-negative spatial "
+                             "dimensions.");
     }
     if (scales_tensor->Shape().Size() != 4 || scales_tensor->DataType() != DataTypeImpl::GetType<float>()) {
       return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
@@ -275,10 +294,10 @@ class ResizeConcat final : public onnxruntime::webgpu::WebGpuKernel {
       }
       const auto skip_shape = skip->Shape().GetDims();
       if (skip_shape.size() != 4 || skip_shape[0] != x_shape[0] || skip_shape[1] != expected_h ||
-          skip_shape[2] != expected_w || skip_shape[3] <= 0) {
+          skip_shape[2] != expected_w || skip_shape[3] < 0) {
         return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
                                "ResizeConcat skip inputs must be 4D NHWC with matching batch/spatial shape and "
-                               "positive channels.");
+                               "non-negative channels.");
       }
       total_channels += skip_shape[3];
       skips.push_back(skip);
@@ -317,6 +336,9 @@ class ResizeConcat final : public onnxruntime::webgpu::WebGpuKernel {
       components /= 2;
     }
     const uint32_t output_size = onnxruntime::narrow<uint32_t>(output_shape.Size() / components);
+    const uint32_t total_channels_comp = onnxruntime::narrow<uint32_t>(total_channels / components);
+    ORT_ENFORCE(total_channels_comp > 0, "ResizeConcat output channel count must be positive.");
+    const uint32_t pixels = output_size / total_channels_comp;
 
     uint32_t shift_h = 0;
     uint32_t shift_w = 0;
@@ -346,44 +368,108 @@ class ResizeConcat final : public onnxruntime::webgpu::WebGpuKernel {
         integer_asymmetric_floor ? shift_w : 0u,
         0u};
 
-    InlinedVector<uint32_t> concat_starts;
-    concat_starts.reserve(concat_input_count + 1);
-    concat_starts.push_back(0);
-    uint32_t cumulative_channels = 0;
+    struct Segment {
+      bool is_resize;
+      const Tensor* tensor;
+      uint32_t channels;
+      uint64_t bindings;
+    };
+    const auto& limits = context.DeviceLimits();
+    const uint64_t max_binding_size = limits.maxStorageBufferBindingSize;
+    const uint64_t max_bindings = limits.maxStorageBuffersPerShaderStage;
+    const uint64_t output_bindings = GetStorageBufferSegmentCount(output->SizeInBytes(), max_binding_size);
+    const uint64_t input_bindings = GetStorageBufferSegmentCount(input->SizeInBytes(), max_binding_size);
+    InlinedVector<Segment> segments;
+    segments.reserve(concat_input_count);
     for (uint32_t segment = 0; segment < concat_input_count; ++segment) {
-      int64_t channels = 0;
       if (segment == static_cast<uint32_t>(resize_input_index_)) {
-        channels = low_channels;
+        segments.push_back({true, input, onnxruntime::narrow<uint32_t>(low_channels / components), input_bindings});
       } else {
-        const uint32_t skip_index = segment < static_cast<uint32_t>(resize_input_index_)
-                                        ? segment
-                                        : segment - 1;
-        channels = skips[skip_index]->Shape()[3];
+        const uint32_t skip_index = segment < static_cast<uint32_t>(resize_input_index_) ? segment : segment - 1;
+        const auto* skip = skips[skip_index];
+        const int64_t channels = skip->Shape()[3];
+        if (channels == 0) {
+          continue;
+        }
+        segments.push_back({false, skip, onnxruntime::narrow<uint32_t>(channels / components),
+                            GetStorageBufferSegmentCount(skip->SizeInBytes(), max_binding_size)});
       }
-      cumulative_channels += onnxruntime::narrow<uint32_t>(channels / components);
-      concat_starts.push_back(cumulative_channels);
     }
 
-    ResizeConcatProgram program{coordinate_mode_, nearest_mode_, extrapolation_enabled_, extrapolation_value_,
-                                integer_asymmetric_floor, skip_count, static_cast<uint32_t>(resize_input_index_)};
-    program
-        .CacheHint(std::to_string(static_cast<int>(coordinate_mode_)),
-                   std::to_string(static_cast<int>(nearest_mode_)),
-                   std::to_string(static_cast<int>(extrapolation_enabled_)),
-                   std::to_string(integer_asymmetric_floor),
-                   std::to_string(skip_count),
-                   std::to_string(resize_input_index_),
-                   std::to_string(components))
-        .AddInput({input, ProgramTensorMetadataDependency::TypeAndRank, components});
-    for (const auto* skip : skips) {
-      program.AddInput({skip, ProgramTensorMetadataDependency::TypeAndRank, components});
+    uint32_t output_channel_offset = 0;
+    InlinedVector<uint32_t> concat_starts;
+    size_t batch_start = 0;
+    while (batch_start < segments.size()) {
+      size_t batch_end = batch_start;
+      uint64_t bindings = output_bindings;
+      bool batch_has_resize = false;
+      while (batch_end < segments.size()) {
+        const auto& segment = segments[batch_end];
+        if (bindings + segment.bindings > max_bindings) {
+          break;
+        }
+        bindings += segment.bindings;
+        batch_has_resize = batch_has_resize || segment.is_resize;
+        ++batch_end;
+      }
+      if (batch_end == batch_start) {
+        return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
+                               "ResizeConcat requires ", output_bindings + segments[batch_start].bindings,
+                               " storage buffer bindings, exceeding maxStorageBuffersPerShaderStage (",
+                               max_bindings, ").");
+      }
+
+      const uint32_t batch_segment_count = onnxruntime::narrow<uint32_t>(batch_end - batch_start);
+      uint32_t batch_skip_count = 0;
+      uint32_t resize_local_index = std::numeric_limits<uint32_t>::max();
+      uint32_t batch_channels = 0;
+      concat_starts.clear();
+      concat_starts.reserve(batch_segment_count + 1);
+      concat_starts.push_back(0);
+      for (size_t j = batch_start; j < batch_end; ++j) {
+        const auto& segment = segments[j];
+        if (segment.is_resize) {
+          resize_local_index = onnxruntime::narrow<uint32_t>(j - batch_start);
+        } else {
+          ++batch_skip_count;
+        }
+        batch_channels += segment.channels;
+        concat_starts.push_back(batch_channels);
+      }
+      const uint32_t batch_output_size =
+          onnxruntime::narrow<uint32_t>(static_cast<uint64_t>(pixels) * batch_channels);
+
+      ResizeConcatProgram program{coordinate_mode_, nearest_mode_, extrapolation_enabled_, extrapolation_value_,
+                                  integer_asymmetric_floor, components, batch_has_resize, batch_skip_count,
+                                  resize_local_index};
+      program
+          .CacheHint(std::to_string(static_cast<int>(coordinate_mode_)),
+                     std::to_string(static_cast<int>(nearest_mode_)),
+                     std::to_string(static_cast<int>(extrapolation_enabled_)),
+                     std::to_string(integer_asymmetric_floor),
+                     std::to_string(components),
+                     std::to_string(batch_has_resize),
+                     std::to_string(batch_skip_count),
+                     std::to_string(resize_local_index));
+      if (batch_has_resize) {
+        program.AddInput({input, ProgramTensorMetadataDependency::TypeAndRank, components});
+      }
+      for (size_t j = batch_start; j < batch_end; ++j) {
+        if (!segments[j].is_resize) {
+          program.AddInput({segments[j].tensor, ProgramTensorMetadataDependency::TypeAndRank, components});
+        }
+      }
+      program
+          .AddOutput({output, ProgramTensorMetadataDependency::Rank, components})
+          .SetDispatchGroupSize((batch_output_size + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE)
+          .AddUniformVariables(
+              {{roi}, {scales}, {concat_starts}, {scale_shifts}, {batch_output_size}, {batch_channels},
+               {output_channel_offset}, {extrapolation_value_}});
+      ORT_RETURN_IF_ERROR(context.RunProgram(program));
+      output_channel_offset += batch_channels;
+      batch_start = batch_end;
     }
-    program
-        .AddOutput({output, ProgramTensorMetadataDependency::Rank, components})
-        .SetDispatchGroupSize((output_size + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE)
-        .AddUniformVariables(
-            {{roi}, {scales}, {concat_starts}, {scale_shifts}, {output_size}, {extrapolation_value_}});
-    return context.RunProgram(program);
+    return Status::OK();
   }
 
  private:

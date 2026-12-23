@@ -12,6 +12,7 @@
 #include "core/providers/webgpu/nn/fuse_utils.h"
 #include "core/providers/webgpu/webgpu_kernel.h"
 #include "core/providers/webgpu/webgpu_supported_types.h"
+#include "core/providers/webgpu/tensor/transpose.h"
 #include "core/providers/webgpu/webgpu_utils.h"
 
 namespace onnxruntime {
@@ -41,6 +42,28 @@ class ResizeConcatConv final : public Conv<true, true> {
     resize_shift_w_ = info.GetAttrOrDefault<int64_t>("resize_shift_w", 0);
   }
 
+  Status PrePackInternal(onnxruntime::webgpu::ComputeContextBase& context,
+                         const Tensor& tensor,
+                         int input_idx,
+                         AllocatorPtr alloc,
+                         bool& is_packed) override {
+    is_packed = false;
+    if (input_idx != 1) {
+      return Status::OK();
+    }
+    const auto dims = tensor.Shape().GetDims();
+    if (dims.size() != 4) {
+      return Status::OK();
+    }
+    TensorShape transposed_shape({dims[2], dims[3], dims[1], dims[0]});
+    prepacked_kernel_ = std::make_unique<Tensor>(tensor.DataType(), transposed_shape, alloc);
+    const InlinedVector<size_t> perm{2, 3, 1, 0};
+    ORT_RETURN_IF_ERROR(onnxruntime::webgpu::Transpose::DoTranspose(context, perm, tensor, *prepacked_kernel_));
+    kernel_layout_ = KernelLayout::HWIO;
+    is_packed = true;
+    return Status::OK();
+  }
+
   Status ComputeInternal(ComputeContext& context) const override {
     const auto* low = context.Input<Tensor>(0);
     const Tensor* kernel = prepacked_kernel_ ? prepacked_kernel_.get() : context.Input<Tensor>(1);
@@ -54,17 +77,16 @@ class ResizeConcatConv final : public Conv<true, true> {
       return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
                              "ResizeConcatConv inputs must have the same type.");
     }
-    if (kernel_layout_ != KernelLayout::HWIO) {
+    if (kernel_layout_ == KernelLayout::OHWI) {
       return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
-                             "ResizeConcatConv requires a prepacked HWIO weight.");
+                             "ResizeConcatConv does not support OHWI weights.");
     }
     const auto low_shape = low->Shape().GetDims();
     const auto skip_shape = skip->Shape().GetDims();
-    const auto weight_shape = kernel->Shape().GetDims();
-    if (low_shape.size() != 4 || skip_shape.size() != 4 || weight_shape.size() != 4 || low_shape[0] <= 0 ||
+    const auto kernel_dims = kernel->Shape().GetDims();
+    if (low_shape.size() != 4 || skip_shape.size() != 4 || kernel_dims.size() != 4 || low_shape[0] <= 0 ||
         low_shape[1] <= 0 || low_shape[2] <= 0 || low_shape[3] <= 0 || skip_shape[0] != low_shape[0] ||
-        skip_shape[1] <= 0 || skip_shape[2] <= 0 || skip_shape[3] <= 0 || weight_shape[0] != 3 ||
-        weight_shape[1] != 3 || weight_shape[2] <= 0 || weight_shape[3] <= 0) {
+        skip_shape[1] <= 0 || skip_shape[2] <= 0 || skip_shape[3] <= 0) {
       return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "ResizeConcatConv received invalid input shapes.");
     }
     if (resize_shift_h_ < 0 || resize_shift_h_ > 30 || resize_shift_w_ < 0 || resize_shift_w_ > 30) {
@@ -79,12 +101,33 @@ class ResizeConcatConv final : public Conv<true, true> {
       return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
                              "ResizeConcatConv low and skip channel counts must be multiples of 4.");
     }
-    const int64_t input_channels = low_shape[3] + skip_shape[3];
-    if (input_channels != weight_shape[2]) {
+    int64_t input_channels = 0;
+    int64_t output_channels = 0;
+    if (kernel_layout_ == KernelLayout::HWIO) {
+      if (kernel_dims[0] != 3 || kernel_dims[1] != 3 || kernel_dims[2] <= 0 || kernel_dims[3] <= 0) {
+        return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "ResizeConcatConv received invalid weight shape.");
+      }
+      input_channels = kernel_dims[2];
+      output_channels = kernel_dims[3];
+    } else {
+      if (kernel_dims[0] <= 0 || kernel_dims[1] <= 0 || kernel_dims[2] != 3 || kernel_dims[3] != 3) {
+        return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "ResizeConcatConv received invalid weight shape.");
+      }
+      output_channels = kernel_dims[0];
+      input_channels = kernel_dims[1];
+    }
+    if (low_shape[3] + skip_shape[3] != input_channels) {
       return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
                              "ResizeConcatConv weight input channels do not match low + skip channels.");
     }
-    const int64_t output_channels = weight_shape[3];
+    Tensor transposed_kernel;
+    if (kernel_layout_ == KernelLayout::OIHW) {
+      const TensorShape logical_kernel_shape({output_channels, input_channels, 3, 3});
+      const InlinedVector<size_t> perm{2, 3, 1, 0};
+      ORT_RETURN_IF_ERROR(onnxruntime::webgpu::TransposeKernel(
+          context, kernel, logical_kernel_shape, &transposed_kernel, perm));
+      kernel = &transposed_kernel;
+    }
     const int64_t batch = skip_shape[0];
     const int64_t input_height = skip_shape[1];
     const int64_t input_width = skip_shape[2];
