@@ -36,10 +36,10 @@ TEST(SubgroupMatrixConfigTest, OperationPreferenceSelectsFromAdapterConfigs) {
   constexpr auto kF32 = wgpu::SubgroupMatrixComponentType::F32;
   // Deliberately scramble adapter order. The operation preference must decide which valid kernel wins.
   const std::array<wgpu::SubgroupMatrixConfig, 4> adapter_configs{{
-      {kF16, kF16, 8, 8, 8},
-      {kF16, kF16, 16, 16, 16},
-      {kF32, kF32, 8, 8, 8},
-      {kF16, kF16, 8, 16, 16},
+      {kF16, kF16, 8, 8, 8, 32, 32},
+      {kF16, kF16, 16, 16, 16, 32, 64},
+      {kF32, kF32, 8, 8, 8, 32, 32},
+      {kF16, kF16, 8, 16, 16, 32, 32},
   }};
 
   const auto prefer_wave64 = SelectSubgroupMatrixConfigFromAdapterConfigs(
@@ -61,6 +61,16 @@ TEST(SubgroupMatrixConfigTest, OperationPreferenceSelectsFromAdapterConfigs) {
       {{kF16, kF16, 8, 16, 16, 32, true}, {kF16, kF16, 16, 16, 16, 32, true}});
   ASSERT_TRUE(prefer_intel.has_value());
   EXPECT_TRUE(prefer_intel->Is(8, 16, 16));
+
+  const std::array<wgpu::SubgroupMatrixConfig, 1> matrix_with_subgroup_restriction{{
+      {kF16, kF16, 8, 16, 16, 32, 32},
+  }};
+  // Both 16 and 64 fit the adapter-wide range, but the matrix requires 32.
+  const auto restricted_intel = SelectSubgroupMatrixConfigFromAdapterConfigs(
+      matrix_with_subgroup_restriction, 16, 64, true,
+      {{kF16, kF16, 8, 16, 16, 16, false}, {kF16, kF16, 8, 16, 16, 64, false}, {kF16, kF16, 8, 16, 16, 32, false}});
+  ASSERT_TRUE(restricted_intel.has_value());
+  EXPECT_EQ(restricted_intel->subgroupSize, 32u);
 
   const auto select_f32 = SelectSubgroupMatrixConfigFromAdapterConfigs(
       adapter_configs, 32, 32, false, {{kF32, kF32, 8, 8, 8, 32, false}});

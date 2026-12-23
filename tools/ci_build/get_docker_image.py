@@ -56,7 +56,8 @@ def parse_args():
 
 def main():
     args = parse_args()
-    docker_build_args = resolve_build_args(args.dockerfile, args.docker_build_args, args.base_image_family)
+    # Only Azure Pipelines uses this helper; it pulls base images from ACR.
+    docker_build_args = resolve_build_args(args.dockerfile, args.docker_build_args, args.base_image_family, "acr")
 
     log.debug(f"Dockerfile: {args.dockerfile}, context: {args.context}, docker build args: '{args.docker_build_args}'")
 

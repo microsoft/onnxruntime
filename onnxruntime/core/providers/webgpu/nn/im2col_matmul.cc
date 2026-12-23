@@ -13,6 +13,7 @@
 namespace onnxruntime {
 namespace webgpu {
 namespace {
+
 // Chooses the optimal tile size (M, N) for the im2col operation.
 // This tile size is performance-tuned and varies depending on the target device.
 std::pair<uint32_t, uint32_t> ChooseTileSize(uint32_t im2col_m, uint32_t im2col_n) {
@@ -83,6 +84,7 @@ bool IsActivationSupported(const Activation& activation) {
     case ActivationKind::LeakyRelu:
     case ActivationKind::Tanh:
     case ActivationKind::QuickGelu:
+    case ActivationKind::HardSwish:
       return true;
     default:
       return false;
@@ -118,6 +120,7 @@ static_assert(static_cast<int>(ActivationKind::HardSigmoid) == 4, "im2col_matmul
 static_assert(static_cast<int>(ActivationKind::LeakyRelu) == 5, "im2col_matmul.wgsl.template mirrors ActivationKind");
 static_assert(static_cast<int>(ActivationKind::Tanh) == 6, "im2col_matmul.wgsl.template mirrors ActivationKind");
 static_assert(static_cast<int>(ActivationKind::QuickGelu) == 7, "im2col_matmul.wgsl.template mirrors ActivationKind");
+static_assert(static_cast<int>(ActivationKind::HardSwish) == 8, "im2col_matmul.wgsl.template mirrors ActivationKind");
 
 Status Im2ColMatMulProgram::GenerateShaderCode(ShaderHelper& shader) const {
   const auto& src = shader.AddInput("src", ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
@@ -269,6 +272,12 @@ bool CanApplyIm2ColMatMulProgram(ComputeContextBase& context,
   const uint32_t kernel_height = onnxruntime::narrow<uint32_t>(weight_shape[2]);
   const uint32_t kernel_width = onnxruntime::narrow<uint32_t>(weight_shape[3]);
   if (kernel_height == 1 || kernel_width == 1) {
+    return false;
+  }
+
+  // Skip odd input channels to avoid the slow scalar path (vec_size == 1).
+  const uint32_t channel_input = onnxruntime::narrow<uint32_t>(weight_shape[1]);
+  if (channel_input % 2 != 0) {
     return false;
   }
 

@@ -14,6 +14,7 @@
 #include "core/common/inlined_containers.h"
 #include "core/platform/env.h"
 #include "core/session/onnxruntime_cxx_api.h"
+#include "core/session/plugin_ep/ep_library_plugin.h"
 #include "core/session/provider_bridge_library.h"
 #include "core/session/provider_bridge_ort.h"
 #include "test/util/include/asserts.h"
@@ -170,6 +171,35 @@ TEST_F(OptionalProviderProbeTest, RetainedPluginProbeCanRetryWithoutLeakingRefer
 
   EXPECT_FALSE(library.Load().IsOK());
   EXPECT_EQ(Env::Default().GetEnvironmentVar("ORT_TEST_PLUGIN_LIFETIME_EVENTS"), "_LU");
+}
+
+TEST_F(OptionalProviderProbeTest, PluginReusesProbedHandleWithBorrowedOrTransferredOwnership) {
+  ASSERT_NO_FATAL_FAILURE(Install(ORT_OPTIONAL_PROBE_shared_LIBRARY, shared_path_));
+  ASSERT_NO_FATAL_FAILURE(Install(ORT_OPTIONAL_PROBE_plugin_LIBRARY, plugin_path_));
+  const auto missing_path = runtime_directory_ / ORT_TSTR("optional_probe_plugin_not_present");
+  ASSERT_FALSE(std::filesystem::exists(missing_path));
+  for (const bool owns_handle : {false, true}) {
+    SCOPED_TRACE(owns_handle);
+    const ScopedEnvironmentVariables events{EnvVarMap{{"ORT_TEST_PLUGIN_LIFETIME_EVENTS", "_"}}};
+    ProviderLibrary library{plugin_path_.c_str(), true, ProviderLibraryPathType::Absolute};
+    auto unload_library = gsl::finally([&]() { library.Unload(); });
+    ASSERT_FALSE(library.Load(/*retain_library_on_missing_get_provider=*/true).IsOK());
+    ASSERT_NE(library.GetHandle(), nullptr);
+
+    // A nonexistent path ensures factory creation succeeds only if no second load is attempted.
+    EpLibraryPlugin plugin{"reuse_probed_handle", missing_path, library.GetHandle(), owns_handle};
+    if (owns_handle) {
+      (void)library.ReleaseHandle();
+    }
+    auto unload_plugin = gsl::finally([&]() { EXPECT_STATUS_OK(plugin.Unload()); });
+    ASSERT_STATUS_OK(plugin.Load());
+    EXPECT_EQ(Env::Default().GetEnvironmentVar("ORT_TEST_PLUGIN_LIFETIME_EVENTS"), "_L");
+
+    ASSERT_STATUS_OK(plugin.Unload());
+    EXPECT_EQ(Env::Default().GetEnvironmentVar("ORT_TEST_PLUGIN_LIFETIME_EVENTS"), owns_handle ? "_LU" : "_L");
+    library.Unload();
+    EXPECT_EQ(Env::Default().GetEnvironmentVar("ORT_TEST_PLUGIN_LIFETIME_EVENTS"), "_LU");
+  }
 }
 
 }  // namespace onnxruntime::test

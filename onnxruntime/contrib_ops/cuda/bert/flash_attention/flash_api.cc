@@ -10,12 +10,15 @@
 #include "core/providers/cuda/cuda_common.h"
 #include "contrib_ops/cuda/bert/flash_attention/flash.h"
 #include "contrib_ops/cuda/bert/flash_attention/static_switch.h"
+#include "contrib_ops/cuda/bert/group_query_attention_workspace.h"
 
 namespace onnxruntime {
 namespace flash {
 
 void run_mha_fwd_hdim128_tile64_bf16(Flash_fwd_params& params, cudaStream_t stream);
 void run_mha_fwd_hdim128_tile64_fp16(Flash_fwd_params& params, cudaStream_t stream);
+
+using onnxruntime::contrib::cuda::GetFlashDispatchedHeadSize;
 
 void set_params_fprop(Flash_fwd_params& params,
                       // sizes
@@ -264,8 +267,7 @@ std::tuple<size_t, size_t, size_t> get_num_splits_and_buffer_sizes(size_t batch_
     // softmax_lse_accum buffer
     size_t softmax_lse_accum_bytes = get_softmax_lse_accum_size(num_splits, batch_size, num_heads, seqlen_q);
     // out_accum buffer
-    auto round_multiple = [](size_t x, size_t m) { return (x + m - 1) / m * m; };
-    const size_t head_size_rounded = round_multiple(head_size, 32);
+    const size_t head_size_rounded = GetFlashDispatchedHeadSize(head_size);
     size_t out_accum_bytes = get_out_accum_size(num_splits, batch_size, num_heads, seqlen_q, head_size_rounded);
     return {num_splits, softmax_lse_accum_bytes, out_accum_bytes};
   } else {
@@ -300,7 +302,7 @@ Status mha_fwd(const cudaDeviceProp& dprops,
                void* leftpad_k,
                void* head_sink) {
   auto round_multiple = [](int x, int m) { return (x + m - 1) / m * m; };
-  const int head_size_rounded = round_multiple(head_size, 32);
+  const int head_size_rounded = static_cast<int>(GetFlashDispatchedHeadSize(static_cast<size_t>(head_size)));
   const int seqlen_q_rounded = round_multiple(seqlen_q, 128);
   const int seqlen_k_rounded = round_multiple(seqlen_k, 128);
 
@@ -372,7 +374,7 @@ Status mha_varlen_fwd(const cudaDeviceProp& dprops,
                       void* out_accum,
                       bool use_tile64_kernel) {
   auto round_multiple = [](int x, int m) { return (x + m - 1) / m * m; };
-  const int head_size_rounded = round_multiple(head_size, 32);
+  const int head_size_rounded = static_cast<int>(GetFlashDispatchedHeadSize(static_cast<size_t>(head_size)));
   const int seqlen_q_rounded = round_multiple(max_seqlen_q, 128);
   const int seqlen_k_rounded = round_multiple(max_seqlen_k, 128);
   const bool paged_KV = block_table != nullptr;
@@ -406,14 +408,19 @@ Status mha_varlen_fwd(const cudaDeviceProp& dprops,
   params.dprops = &dprops;
   const bool pure_decode = max_seqlen_q == 1 && total_q == batch_size;
   if (num_splits > 1) {
-    ORT_RETURN_IF_NOT(pure_decode,
-                      "FlashAttention varlen split-KV requires exactly one query token per sequence.");
+    ORT_RETURN_IF_NOT(pure_decode || batch_size == 1,
+                      "FlashAttention varlen split-KV requires one query token per sequence or a single sequence.");
     ORT_RETURN_IF_NOT(softmax_lse_accum != nullptr && out_accum != nullptr,
                       "FlashAttention varlen split-KV requires LSE and output accumulator workspaces.");
     // Varlen normally uses cu_seqlens_q and leaves the batch stride at zero. In pure decode the
     // packed output has exactly one row per batch, so the split-combine kernel can address it as
-    // a dense [batch, 1, heads, head_size] tensor.
-    params.o_batch_stride = num_heads * head_size;
+    // a dense [batch, 1, heads, head_size] tensor. A single sequence's packed rows are already a
+    // dense [1, max_seqlen_q, heads, head_size] prefix; max_seqlen_q is a replay-wide bound there,
+    // so cu_seqlens_q[1] (its live query count) limits the rows the combine kernel writes.
+    params.o_batch_stride = static_cast<int64_t>(max_seqlen_q) * num_heads * head_size;
+    if (!pure_decode) {
+      params.seqused_q = cu_seqlens_q + 1;
+    }
     params.num_splits = num_splits;
     params.softmax_lseaccum_ptr = softmax_lse_accum;
     params.oaccum_ptr = out_accum;
@@ -493,7 +500,7 @@ Status mha_fwd_kvcache(const cudaDeviceProp& dprops,
                        int page_block_size,
                        const int* seqused_q) {
   auto round_multiple = [](int x, int m) { return (x + m - 1) / m * m; };
-  const int head_size_rounded = head_size <= 192 ? round_multiple(head_size, 32) : 256;
+  const int head_size_rounded = static_cast<int>(GetFlashDispatchedHeadSize(static_cast<size_t>(head_size)));
   const int seqlen_q_rounded = round_multiple(seqlen_q, 128);
   const int seqlen_k_rounded = round_multiple(seqlen_k, 128);
   const bool paged_KV = block_table != nullptr;

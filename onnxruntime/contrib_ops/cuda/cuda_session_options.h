@@ -71,4 +71,39 @@ inline bool ReadCudaSessionSwitch(const OpKernelInfo& info, const char* key, con
   return ResolveCudaSessionSwitch(info.GetConfigOptions().GetConfigEntry(key), key, env, default_value);
 }
 
+inline int ConfigureKvBlockStore(const OpKernelInfo& info, onnxruntime::cuda::KvBlockStore* store) {
+  // An explicitly empty setting is malformed rather than unset, so it must not fall back to the environment.
+  const auto hot_cache_tokens = info.GetConfigOptions().GetConfigEntry(onnxruntime::cuda::kKvStreamHotCacheTokensKey);
+  ORT_ENFORCE(!hot_cache_tokens.has_value() || !hot_cache_tokens->empty(),
+              onnxruntime::cuda::kKvStreamHotCacheTokensKey, " must not be empty.");
+  if (store != nullptr && store->IsConfigured()) {
+    return static_cast<int>(store->Config().hot_cache_tokens);
+  }
+  onnxruntime::cuda::KvBlockStoreConfig config;
+  std::string error;
+  ORT_ENFORCE(onnxruntime::cuda::ParseKvBlockStoreConfig(
+                  [&](const char* key) { return info.GetConfigOptions().GetConfigOrDefault(key, ""); },
+                  config, error,
+                  ParseEnvironmentVariableWithDefault<std::string>(onnxruntime::cuda::kKvStreamHotCacheTokensEnv,
+                                                                   "")),
+              error);
+  if (store != nullptr) {
+    store->Configure(config);
+  }
+  return static_cast<int>(config.hot_cache_tokens);
+}
+
+// For QMoE, which needs only the declared pinned host KV bytes. DynamicSparseAttention reads and validates the DSA
+// hot-cache setting, so a model without it never depends on that setting.
+inline void ConfigureKvBlockStoreHostPinnedBytes(const OpKernelInfo& info, onnxruntime::cuda::KvBlockStore* store) {
+  uint64_t bytes = 0;
+  std::string error;
+  ORT_ENFORCE(onnxruntime::cuda::ParseKvStreamHostPinnedBytes(
+                  [&](const char* key) { return info.GetConfigOptions().GetConfigOrDefault(key, ""); }, bytes, error),
+              error);
+  if (store != nullptr) {
+    store->ConfigureHostPinnedBytes(bytes);
+  }
+}
+
 }  // namespace onnxruntime::contrib::cuda

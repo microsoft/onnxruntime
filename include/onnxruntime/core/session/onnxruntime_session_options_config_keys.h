@@ -488,6 +488,13 @@ static const char* const kOrtSessionOptionsCudaFpAIntBGemm = "ep.cuda.fpa_intb_g
 /// Capacity-aware partitioning uses this same resolved value to estimate profiler scratch.
 static const char* const kOrtSessionOptionsCudaFpAIntBProfileM = "ep.cuda.fpa_intb_profile_m";
 
+/// Positive M: when a runtime M rounds up to an unprofiled bucket above every profiled bucket, reuse the
+/// tactic of the largest profiled bucket that is >= this value instead of profiling the new bucket lazily
+/// on the inference path. Avoids a multi-second first-prefill stall when the prefill chunk exceeds the
+/// initial profile range. "0" or unset (default) keeps lazy profiling.
+/// Overrides the process-wide ORT_FPA_INTB_LARGE_M_REUSE_MIN_M environment variable.
+static const char* const kOrtSessionOptionsCudaFpAIntBLargeMReuseMinM = "ep.cuda.fpa_intb_large_m_reuse_min_m";
+
 /// Opt-in: lets the CUDA MatMulNBits tactic profiler also try a paired-K GEMV kernel (fp16 activations,
 /// 4-bit block_size-32 weights without zero points or bias, SM80-interleaved layout) for M = 5..8. The
 /// profiler keeps it only for shapes where it is faster than the default GEMV and the CUTLASS kernels.
@@ -500,6 +507,12 @@ static const char* const kOrtSessionOptionsCudaFpAIntBGemvPairedK = "ep.cuda.fpa
 
 /// Opt in with "1" to wave-aware fp16/int4 M=8 GEMV tiles on sm_12x; "0" or unset keeps the default dispatch.
 static const char* const kOrtSessionOptionsCudaFpAIntBGemvWaveAware = "ep.cuda.fpa_intb_gemv_wave_aware";
+
+/// Opt in with "1" to a tensor-core kernel for bf16/int4 MatMulNBits with M <= 16 on sm_12x (block_size 32, no zero
+/// points or bias, SM80-interleaved layout, not under deterministic compute); "0" or unset (default) keeps the default
+/// dispatch. Its sums are in a different order, so results can differ in the last bits.
+/// Overrides the process-wide ORT_FPA_INTB_SHORT_GEMM environment variable. Requires the fpA_intB path.
+static const char* const kOrtSessionOptionsCudaFpAIntBShortGemm = "ep.cuda.fpa_intb_short_gemm";
 
 /// Declared total KV-length envelope (accumulated past + current tokens) for CUDA
 /// GroupQueryAttention workspace estimation. A positive value enables non-windowed Level-1
@@ -538,13 +551,22 @@ static const char* const kOrtSessionOptionsCudaDsaDecodeInt8Tc = "ep.cuda.dsa_de
 static const char* const kOrtSessionOptionsCudaDsaDecodeInt8TcTilesPerSplit =
     "ep.cuda.dsa_decode_int8_tc_tiles_per_split";
 
-/// Reader-only, hardware-neutral kernel dispatch intent shared across operators and EPs.
+/// Hardware-neutral kernel dispatch intent shared across operators and EPs.
 /// Valid values are "auto", "latency", "memory", and "safe"; matching is case-sensitive.
 /// Unset or empty values map to "auto". Other values cause INVALID_ARGUMENT during
 /// session initialization.
-/// CUDA GroupQueryAttention Level-1 estimation is the first consumer; sizing does not use it.
-/// No value changes runtime dispatch, workspace estimates, or partitioning, and this option
-/// does not enforce a workload envelope or memory budget or provide a no-OOM guarantee.
+/// CUDA GroupQueryAttention is the first enforcing consumer: "latency" preserves its current
+/// route priority per phase, "memory" commits the smallest analytically bounded prefill,
+/// decode, and chunked-prefill route sets with a fallback proven to cover the admitted
+/// geometry and runtime eligibility outcomes, and "safe" permits only analytically bounded
+/// routes applicable to each phase even without a declared shape/envelope workspace bound.
+/// Capacity-aware placement still requires a proven estimate. "memory" requires Level-2
+/// workspace commitment and is rejected during GQA kernel initialization when unavailable, including CUDA plugin and
+/// CUDA-minimal or ORT-minimal builds. A non-auto policy fails closed when no committed route
+/// can serve a run. The option does not by itself enforce a workload envelope or memory
+/// budget or provide a no-OOM guarantee.
+/// ORT_ENABLE_ATTENTION_KERNEL_DEBUG_INFO=1 reports the policy, phase, permitted backend
+/// mask, cache-buffer sharing, and selected route for each GQA dispatch.
 static const char* const kOrtSessionOptionsKernelDispatchPolicy = "session.kernel_dispatch_policy";
 
 /// Maximum number of rows of input A per CUDA MatMulNBits fpA_intB GEMM launch. Values below 8192 are
@@ -559,6 +581,30 @@ static const char* const kOrtSessionOptionsCudaMatMulNBitsMChunkSize = "ep.cuda.
 /// Resolved once when the kernel is created. Accepts only "0" and "1"; other values fail session initialization.
 static const char* const kOrtSessionOptionsCudaMatMulPackedAllowUnroundedGemv =
     "ep.cuda.matmul_packed_allow_unrounded_gemv";
+
+/// Opt-in to SM 12.0 W8A8 INT8 Tensor Core prefill for BF16 Q8_0 MatMulPacked ("0" default, "1" enables).
+/// When enabled, eligible large-M (M >= 512) Q8_0 prefill requantizes activations and weights to per-row symmetric
+/// INT8 for cublasGemmEx INT8 Tensor Core execution. This path is not used with deterministic compute, CUDA graph
+/// capture, or in CUDA graph-enabled sessions (including warm-up runs).
+/// The CUDA plugin EP does not enable this path because it cannot query deterministic compute.
+/// Overrides the ORT_MATMUL_PACKED_Q8_W8A8_PREFILL environment variable. Accepts only "0" and "1".
+static const char* const kOrtSessionOptionsCudaMatMulPackedQ8W8A8Prefill =
+    "ep.cuda.matmul_packed_q8_w8a8_prefill";
+
+/// Opt-in to SM 12.0+ RouterGateUpProj shared-expert W8A8 prefill (at least 256 rows).
+/// Requires prepacked shared-expert Q8 weights. Quantizes the activations and replaces per-group weight scales
+/// with per-column scales, which can lose small activations or weights in the presence of outliers.
+/// Keeps the grouped weight path if the group scales differ too widely.
+/// Router logits remain FP16/BF16. "0" (default) or "1"; overrides ORT_ROUTER_GATE_UP_W8A8_PREFILL.
+static const char* const kOrtSessionOptionsCudaRouterGateUpW8A8Prefill = "ep.cuda.router_gate_up_w8a8_prefill";
+
+/// Opt-in to SM 12.0+ HyperConnectionLowRankMix HC8 W8A8 down prefill (at least 256 rows).
+/// Requires HC8 weights and fused HC8 up prefill. Quantizes the normalized streams to INT8 with one scale per row and
+/// requantizes the down weights with per-column scales. The INT8 streams feed the down GEMM, the pre-output mix, and
+/// the inject gate, so a large normalized value lowers the precision of the smaller values in its row; rows whose
+/// normalized streams are not finite are recomputed in 16 bits. Keeps the grouped weights if the group scales differ
+/// too widely. Rows run in bounded 8192-row chunks. "0" (default) or "1"; overrides ORT_HC8_W8A8_DOWN_PREFILL.
+static const char* const kOrtSessionOptionsCudaHc8W8A8DownPrefill = "ep.cuda.hyper_connection_hc8_w8a8_down_prefill";
 
 /// Enables per-shape GEMM kernel auto-tuning for CUDA fp16/bf16 MatMul: "1" enables, "0" (default) disables.
 /// When enabled, the first run of each eligible shape times the available kernels (cuBLAS, a small-N
@@ -622,6 +668,11 @@ static const char* const kOrtSessionOptionsCudaQmoeInt3TcMinRoutes = "ep.cuda.qm
 /// on SM 9.0 and 0 (disabled) on other architectures. Overrides ORT_FPA_INTB_DEQUANT_GEMM_MIN_M.
 static const char* const kOrtSessionOptionsCudaFpAIntBDequantGemmMinM = "ep.cuda.fpa_intb_dequant_gemm_min_m";
 
+/// "1" lets 8-bit MatMulNBits nodes with the default accuracy_level 0 take the SM 12.0 W8A8 INT8 Tensor Core prefill
+/// path, which rounds activations to INT8 ("0" or unset: only accuracy_level 4 nodes take it). Overrides
+/// ORT_MATMUL_NBITS_W8A8_PREFILL. CUDA graph capture uses the CUTLASS route instead.
+static const char* const kOrtSessionOptionsCudaMatMulNBitsW8A8Prefill = "ep.cuda.matmul_nbits_w8a8_prefill";
+
 /// CUDA QMoE INT3 grouped-prefill controls. Resolved once when the kernel is created; session entries override the
 /// corresponding environment variables. Switches accept only "0" or "1"; invalid values fail initialization.
 /// Enable grouped INT3 prefill. Default "0". Overrides ORT_ENABLE_QMOE_INT3_GROUPED_PREFILL.
@@ -639,6 +690,11 @@ static const char* const kOrtSessionOptionsCudaPagedAttentionEnableXqa = "ep.cud
 /// Overrides ORT_ENABLE_XQA_NATIVE_KV. Resolved at kernel creation; accepts only "0" or "1".
 static const char* const kOrtSessionOptionsCudaPagedAttentionEnableXqaNativeKv =
     "ep.cuda.paged_attention_enable_xqa_native_kv";
+
+/// Maximum query (not KV) sequence length for CUDA GroupQueryAttention to use cuDNN SDPA.
+/// Default "0" means no limit; "1" restricts cuDNN to single-token queries. Applies to both automatic and explicit
+/// cuDNN selection. Above the limit another eligible backend must be available. Must be an integer in [0, INT_MAX].
+static const char* const kOrtSessionOptionsCudaGqaCudnnMaxQueryLength = "ep.cuda.gqa_cudnn_max_query_length";
 
 /// <summary>
 /// This is a setting that contains string annotations or annotation prefixes to be matched
@@ -693,12 +749,13 @@ static const char* const kOrtSessionOptionsNameBasedLayerAssignment = "session.n
 /// </summary>
 static const char* const kOrtSessionOptionsMaxShapeOverride = "session.max_shape_override";
 
-/// Controls whether a Level-2 workspace declaration larger than the workspace reservation selected during
-/// partitioning, or a nonzero reservation is orphaned by a post-partition graph mutation. The default value is
-/// "0", which logs a warning and retains existing runtime allocation behavior. Nodes without a partition-time
-/// reservation and orphaned zero-byte reservations remain diagnostic only. Set to "1" for strict constrained-memory
-/// validation. Strict verification is not supported when loading an ORT format model because partition-time
-/// workspace reservations are not serialized in the model.
+/// Set to "1" to fail initialization when a Level-2 declaration exceeds its partition-time workspace reservation,
+/// a nonzero reservation has no available declaration, or a graph mutation orphans a nonzero reservation.
+/// An empty declaration is unavailable; a nonempty declaration with zero total bytes explicitly declares no workspace.
+/// Replacement kernels must provide their own declaration against the transferred reservation.
+/// The default "0" retains existing runtime allocation behavior and diagnostic reporting.
+/// Nodes without a partition-time reservation and orphaned zero-byte reservations remain diagnostic only.
+/// Strict verification is not supported for ORT format models because partition-time reservations are not serialized.
 static const char* const kOrtSessionOptionsStrictWorkspaceVerification =
     "session.strict_workspace_verification";
 
@@ -1164,6 +1221,9 @@ static const char* const kOrtSessionOptionsMoeOffloadPopularityFile = "session.m
 static const char* const kOrtSessionOptionsMoeOffloadNodeOverrides = "session.moe.offload.node_overrides";
 static const char* const kOrtSessionOptionsMoeOffloadSourceRoot = "session.moe.offload.source_root";
 static const char* const kOrtSessionOptionsMoeOffloadDerivedCacheDir = "session.moe.offload.derived_cache_dir";
+static const char* const kOrtSessionOptionsMoeOffloadPeerDeviceIds = "session.moe.offload.peer_device_ids";
+static const char* const kOrtSessionOptionsMoeOffloadPeerDeviceExpertBytes = "session.moe.offload.peer_device_expert_bytes";
+static const char* const kOrtSessionOptionsMoeOffloadPeerReserveDeviceBytes = "session.moe.offload.peer_reserve_device_bytes";
 
 // ---------------------------------------------------------------------------
 // External Data Loader Session Configuration Keys

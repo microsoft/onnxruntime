@@ -1,0 +1,28 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+// Q4 caches hold both K and V in the orthonormal Hadamard basis. Do the
+// first two butterfly stages within a vec4; only the remaining stages need
+// communication between invocations. D is the number of vec4s in one head.
+var<workgroup> butterfly: array<vec4<f32>, D>;
+
+fn transform_head(v: vec4<f32>, idx: u32) -> vec4<f32> {
+  if (idx < D) {
+    let a = vec2<f32>(v.x + v.y, v.x - v.y);
+    let b = vec2<f32>(v.z + v.w, v.z - v.w);
+    butterfly[idx] = vec4<f32>(a + b, a - b);
+  }
+  workgroupBarrier();
+  for (var stride = 1u; stride < D; stride *= 2u) {
+    if (idx < D / 2u) {
+      let left = (idx / stride) * (2u * stride) + idx % stride;
+      let a = butterfly[left];
+      let b = butterfly[left + stride];
+      butterfly[left] = a + b;
+      butterfly[left + stride] = a - b;
+    }
+    workgroupBarrier();
+  }
+  if (idx < D) { return butterfly[idx] * inverseSqrt(f32(4u * D)); }
+  return vec4<f32>(0);
+}
