@@ -207,7 +207,7 @@ steps:
           copy "$(Build.SourcesDirectory)\include\onnxruntime\core\framework\provider_options.h" "%ARTIFACT%\include"
 
           REM Optional- CUDA provider - copy extra headers
-          if exist "%INSTALLED%\bin\onnxruntime_providers_cuda.dll" (
+          if exist "%INSTALLED%\lib\onnxruntime_providers_cuda.dll" (
             echo "CUDA provider present"
             if not exist "%ARTIFACT%\include\core\providers\cuda" (
               mkdir "%ARTIFACT%\include\core\providers\cuda"
@@ -222,10 +222,6 @@ steps:
           if exist "%RAWBUILD%\dxcompiler.dll" (
             echo "WebGPU dxcompiler.dll present"
             copy "%RAWBUILD%\dxcompiler.dll" "%ARTIFACT%\lib"
-          )
-          if exist "%RAWBUILD%\dxil.dll" (
-            echo "WebGPU dxil.dll present"
-            copy "%RAWBUILD%\dxil.dll" "%ARTIFACT%\lib"
           )
 
           REM Optional- QNN dependencies (staged into build output, not installed by CMake)

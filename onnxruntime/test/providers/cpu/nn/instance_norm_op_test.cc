@@ -334,5 +334,298 @@ TEST(InstanceNormalizationOpTest, InstanceNormNCHW) {
                                                        });
 }
 
+TEST(InstanceNormalizationOpTest, InstanceNormLargeSpatial_TwoStage) {
+  auto run_case = [](const vector<int64_t>& dims, float epsilon) {
+    OpTester test("InstanceNormalization");
+    test.AddAttribute("epsilon", epsilon);
+
+    const int64_t batch = dims[0];
+    const int64_t channels = dims[1];
+    const int64_t spatial = dims[2];
+    const size_t total = static_cast<size_t>(batch * channels * spatial);
+    vector<float> input(total);
+    vector<float> scale(static_cast<size_t>(channels));
+    vector<float> bias(static_cast<size_t>(channels));
+    for (int64_t c = 0; c < channels; ++c) {
+      scale[static_cast<size_t>(c)] = 0.75f + 0.5f * static_cast<float>(c);
+      bias[static_cast<size_t>(c)] = -0.25f + 0.3f * static_cast<float>(c);
+    }
+    vector<float> expected(total);
+    for (int64_t n = 0; n < batch; ++n) {
+      for (int64_t c = 0; c < channels; ++c) {
+        const size_t base = static_cast<size_t>((n * channels + c) * spatial);
+        double sum = 0.0;
+        double sum_sq = 0.0;
+        for (int64_t s = 0; s < spatial; ++s) {
+          const float v = std::sin(static_cast<float>((n + 1) * 0.13 + (c + 1) * 0.29 + s * 0.017)) * 2.0f + 0.5f;
+          input[base + static_cast<size_t>(s)] = v;
+          sum += static_cast<double>(v);
+          sum_sq += static_cast<double>(v) * static_cast<double>(v);
+        }
+        const double mean = sum / static_cast<double>(spatial);
+        const double var = std::max(sum_sq / static_cast<double>(spatial) - mean * mean, 0.0);
+        const double inv_std = 1.0 / std::sqrt(var + static_cast<double>(epsilon));
+        for (int64_t s = 0; s < spatial; ++s) {
+          expected[base + static_cast<size_t>(s)] =
+              static_cast<float>((static_cast<double>(input[base + static_cast<size_t>(s)]) - mean) * inv_std *
+                                     static_cast<double>(scale[static_cast<size_t>(c)]) +
+                                 static_cast<double>(bias[static_cast<size_t>(c)]));
+        }
+      }
+    }
+
+    test.AddInput<float>("input", dims, input);
+    test.AddInput<float>("scale", {channels}, scale);
+    test.AddInput<float>("B", {channels}, bias);
+    test.AddOutput<float>("Y", dims, expected);
+    test.SetOutputAbsErr("Y", 1e-4f);
+    test.SetOutputRelErr("Y", 1e-4f);
+    test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider});
+  };
+
+  // Vectorized (components=4) single-unit 2-stage reduction.
+  run_case({1, 1, 16384}, 1e-5f);
+  // Scalar (components=1) odd spatial length with remainder partitioning.
+  run_case({2, 1, 9001}, 1e-5f);
+}
+
+TEST(InstanceNormalizationOpTest, InstanceNormLargeSpatial_TwoStage_fp16) {
+  OpTester test("InstanceNormalization");
+  const float epsilon = 1e-5f;
+  test.AddAttribute("epsilon", epsilon);
+
+  const vector<int64_t> dims = {1, 2, 16384};
+  const int64_t channels = dims[1];
+  const int64_t spatial = dims[2];
+  const size_t total = static_cast<size_t>(channels * spatial);
+  vector<float> input_f(total);
+  vector<float> scale_f = {1.25f, 0.8f};
+  vector<float> bias_f = {0.1f, -0.2f};
+  vector<float> expected_f(total);
+
+  for (int64_t c = 0; c < channels; ++c) {
+    const size_t base = static_cast<size_t>(c * spatial);
+    double sum = 0.0;
+    double sum_sq = 0.0;
+    for (int64_t s = 0; s < spatial; ++s) {
+      const float v = MLFloat16(std::cos(static_cast<float>((c + 1) * 0.37 + s * 0.011)) * 1.5f).ToFloat();
+      input_f[base + static_cast<size_t>(s)] = v;
+      sum += static_cast<double>(v);
+      sum_sq += static_cast<double>(v) * static_cast<double>(v);
+    }
+    const double mean = sum / static_cast<double>(spatial);
+    const double var = std::max(sum_sq / static_cast<double>(spatial) - mean * mean, 0.0);
+    const double inv_std = 1.0 / std::sqrt(var + static_cast<double>(epsilon));
+    for (int64_t s = 0; s < spatial; ++s) {
+      expected_f[base + static_cast<size_t>(s)] =
+          static_cast<float>((static_cast<double>(input_f[base + static_cast<size_t>(s)]) - mean) * inv_std *
+                                 static_cast<double>(scale_f[static_cast<size_t>(c)]) +
+                             static_cast<double>(bias_f[static_cast<size_t>(c)]));
+    }
+  }
+
+  test.AddInput<MLFloat16>("input", dims, ToFloat16(input_f));
+  test.AddInput<MLFloat16>("scale", {channels}, ToFloat16(scale_f));
+  test.AddInput<MLFloat16>("B", {channels}, ToFloat16(bias_f));
+  test.AddOutput<MLFloat16>("Y", dims, ToFloat16(expected_f));
+  test.SetOutputAbsErr("Y", 5e-3f);
+  test.SetOutputRelErr("Y", 5e-3f);
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider});
+}
+
+#if defined(USE_WEBGPU)
+TEST(InstanceNormalizationOpTest, InstanceNormWebGpu_SegmentedAndSpareWorkgroups) {
+  auto run_limited = [](const vector<int64_t>& dims, uint64_t max_binding, uint32_t max_wg_dim) {
+    WebGpuExecutionProviderTestOptions options{};
+    options.max_storage_buffer_binding_size = max_binding;
+    options.max_compute_workgroups_per_dimension = max_wg_dim;
+    auto provider = WebGpuExecutionProviderWithTestOptions(options);
+    if (!provider) {
+      GTEST_SKIP() << "Artificial device limits require the native test factory.";
+    }
+
+    const float epsilon = 1e-5f;
+    const int64_t batch = dims[0];
+    const int64_t channels = dims[1];
+    const int64_t spatial = dims[2];
+    const size_t total = static_cast<size_t>(batch * channels * spatial);
+    vector<float> input(total);
+    vector<float> scale(static_cast<size_t>(channels), 1.25f);
+    vector<float> bias(static_cast<size_t>(channels), -0.5f);
+    vector<float> expected(total);
+
+    for (int64_t n = 0; n < batch; ++n) {
+      for (int64_t c = 0; c < channels; ++c) {
+        const size_t base = static_cast<size_t>((n * channels + c) * spatial);
+        double sum = 0.0;
+        double sum_sq = 0.0;
+        for (int64_t s = 0; s < spatial; ++s) {
+          const float v = std::sin(static_cast<float>((n + 1) * 0.19 + (c + 1) * 0.31 + s * 0.43)) * 1.5f;
+          input[base + static_cast<size_t>(s)] = v;
+          sum += static_cast<double>(v);
+          sum_sq += static_cast<double>(v) * static_cast<double>(v);
+        }
+        const double mean = sum / static_cast<double>(spatial);
+        const double var = std::max(sum_sq / static_cast<double>(spatial) - mean * mean, 0.0);
+        const double inv_std = 1.0 / std::sqrt(var + static_cast<double>(epsilon));
+        for (int64_t s = 0; s < spatial; ++s) {
+          expected[base + static_cast<size_t>(s)] =
+              static_cast<float>((static_cast<double>(input[base + static_cast<size_t>(s)]) - mean) * inv_std * 1.25 -
+                                 0.5);
+        }
+      }
+    }
+
+    OpTester test("InstanceNormalization");
+    test.AddAttribute("epsilon", epsilon);
+    test.AddInput<float>("input", dims, input);
+    test.AddInput<float>("scale", {channels}, scale);
+    test.AddInput<float>("B", {channels}, bias);
+    test.AddOutput<float>("Y", dims, expected);
+    test.SetOutputAbsErr("Y", 1e-4f);
+    test.SetOutputRelErr("Y", 1e-4f);
+    test.ConfigEp(std::move(provider)).RunWithConfig();
+  };
+
+  // 2-stage path over segmented storage buffers (557056 B / 262144 B = 3 segments; 7 buffers <= WebGPU min 8)
+  // with 34 partial workgroups (reshaped to 6x6, 2 spare) and 17 final workgroups (reshaped to 5x5, 8 spare),
+  // exercising spare-workgroup guards in both statistics shaders.
+  run_limited({17, 1, 8192}, 262144, 16);
+  // 1-stage path with 85 workgroups reshaped to 10x10 (15 spare workgroups) over segmented buffers
+  // (5440 B / 2048 B = 3 segments; 7 buffers <= WebGPU min 8).
+  run_limited({85, 1, 16}, 2048, 16);
+}
+
+TEST(InstanceNormalizationOpTest, InstanceNormWebGpu_EmptyTensor) {
+  auto provider = DefaultWebGpuExecutionProvider();
+  if (!provider) {
+    GTEST_SKIP() << "WebGPU execution provider is not available.";
+  }
+  OpTester test("InstanceNormalization");
+  test.AddAttribute("epsilon", 1e-5f);
+  test.AddInput<float>("input", {0, 2, 16}, {});
+  test.AddInput<float>("scale", {2}, {1.0f, 1.0f});
+  test.AddInput<float>("B", {2}, {0.0f, 0.0f});
+  test.AddOutput<float>("Y", {0, 2, 16}, {});
+  test.ConfigEp(std::move(provider)).RunWithConfig();
+}
+
+TEST(InstanceNormalizationOpTest, InstanceNormWebGpu_TwoStage_LargeMeanVarianceAccuracy) {
+  auto run_centered_case = [](int64_t spatial, float offset, float amplitude, float abs_err) {
+    auto provider = DefaultWebGpuExecutionProvider();
+    if (!provider) {
+      GTEST_SKIP() << "WebGPU execution provider is not available.";
+    }
+    constexpr float epsilon = 1e-5f;
+    const vector<int64_t> dims = {1, 1, spatial};
+    vector<float> input(static_cast<size_t>(spatial));
+    double sum = 0.0;
+    for (int64_t s = 0; s < spatial; ++s) {
+      const float v = offset + std::sin(static_cast<float>(s * 0.017)) * amplitude;
+      input[static_cast<size_t>(s)] = v;
+      sum += static_cast<double>(v);
+    }
+    const double mean = sum / static_cast<double>(spatial);
+    double centered_sq_sum = 0.0;
+    for (int64_t s = 0; s < spatial; ++s) {
+      const double diff = static_cast<double>(input[static_cast<size_t>(s)]) - mean;
+      centered_sq_sum += diff * diff;
+    }
+    const double var = centered_sq_sum / static_cast<double>(spatial);
+    const double inv_std = 1.0 / std::sqrt(var + static_cast<double>(epsilon));
+    vector<float> expected(static_cast<size_t>(spatial));
+    for (int64_t s = 0; s < spatial; ++s) {
+      expected[static_cast<size_t>(s)] =
+          static_cast<float>((static_cast<double>(input[static_cast<size_t>(s)]) - mean) * inv_std);
+    }
+
+    OpTester test("InstanceNormalization");
+    test.AddAttribute("epsilon", epsilon);
+    test.AddInput<float>("input", dims, input);
+    test.AddInput<float>("scale", {1}, {1.0f});
+    test.AddInput<float>("B", {1}, {0.0f});
+    test.AddOutput<float>("Y", dims, expected);
+    test.SetOutputAbsErr("Y", abs_err);
+    test.SetOutputRelErr("Y", abs_err);
+    test.ConfigEp(std::move(provider)).RunWithConfig();
+  };
+
+  // Near-constant FP32 inputs with a large nonzero mean (1e4^2 = 1e8, ULP = 8.0 >> var ~ 0.06):
+  // raw E[x^2] - E[x]^2 cancels to zero and amplifies output via 1/sqrt(eps), whereas two-stage
+  // guarded-shift Welford/Chan preserves centered variance accuracy on both vectorized (16384)
+  // and scalar (9001) paths.
+  run_centered_case(16384, 10000.0f, 0.35f, 1e-4f);
+  run_centered_case(9001, 10000.0f, 0.35f, 1e-4f);
+
+  // Sparse 1-ULP perturbation around 32768 on [1, 1, 2049]: unshifted Welford rounds away small
+  // mean updates at full input magnitude, while guarded-shift Welford + separate (x - ref) - mean_delta
+  // keeps error below 1e-5 against the FP64 centered reference (y[0] ~ +1.10867).
+  {
+    auto provider = DefaultWebGpuExecutionProvider();
+    if (!provider) {
+      GTEST_SKIP() << "WebGPU execution provider is not available.";
+    }
+    constexpr int64_t spatial = 2049;
+    constexpr float epsilon = 1e-5f;
+    const vector<int64_t> dims = {1, 1, spatial};
+    vector<float> input(static_cast<size_t>(spatial), 32768.0f);
+    double sum = 0.0;
+    for (int64_t s = 0; s < spatial; ++s) {
+      if (s % 16 == 0) {
+        input[static_cast<size_t>(s)] = 32768.00390625f;
+      }
+      sum += static_cast<double>(input[static_cast<size_t>(s)]);
+    }
+    const double mean = sum / static_cast<double>(spatial);
+    double centered_sq_sum = 0.0;
+    for (int64_t s = 0; s < spatial; ++s) {
+      const double diff = static_cast<double>(input[static_cast<size_t>(s)]) - mean;
+      centered_sq_sum += diff * diff;
+    }
+    const double var = centered_sq_sum / static_cast<double>(spatial);
+    const double inv_std = 1.0 / std::sqrt(var + static_cast<double>(epsilon));
+    vector<float> expected(static_cast<size_t>(spatial));
+    for (int64_t s = 0; s < spatial; ++s) {
+      expected[static_cast<size_t>(s)] =
+          static_cast<float>((static_cast<double>(input[static_cast<size_t>(s)]) - mean) * inv_std);
+    }
+
+    OpTester test("InstanceNormalization");
+    test.AddAttribute("epsilon", epsilon);
+    test.AddInput<float>("input", dims, input);
+    test.AddInput<float>("scale", {1}, {1.0f});
+    test.AddInput<float>("B", {1}, {0.0f});
+    test.AddOutput<float>("Y", dims, expected);
+    test.SetOutputAbsErr("Y", 1e-5f);
+    test.SetOutputRelErr("Y", 1e-5f);
+    test.ConfigEp(std::move(provider)).RunWithConfig();
+  }
+
+  // Single-stage constant input with a large nonzero value: storing the mean in reference (with
+  // zero residual) ensures subtraction happens before scaling so fused FMA cannot expose rounding
+  // error from a pre-multiplied -mean * scale term.
+  {
+    auto provider = DefaultWebGpuExecutionProvider();
+    if (!provider) {
+      GTEST_SKIP() << "WebGPU execution provider is not available.";
+    }
+    constexpr int64_t spatial = 16;
+    const vector<int64_t> dims = {1, 1, spatial};
+    vector<float> input(static_cast<size_t>(spatial), 10000.0f);
+    vector<float> expected(static_cast<size_t>(spatial), 0.0f);
+
+    OpTester test("InstanceNormalization");
+    test.AddAttribute("epsilon", 1e-5f);
+    test.AddInput<float>("input", dims, input);
+    test.AddInput<float>("scale", {1}, {1.0f});
+    test.AddInput<float>("B", {1}, {0.0f});
+    test.AddOutput<float>("Y", dims, expected);
+    test.SetOutputAbsErr("Y", 1e-5f);
+    test.SetOutputRelErr("Y", 1e-5f);
+    test.ConfigEp(std::move(provider)).RunWithConfig();
+  }
+}
+#endif
+
 }  // namespace test
 }  // namespace onnxruntime

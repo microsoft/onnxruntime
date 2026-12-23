@@ -305,6 +305,31 @@ void BaseTester::AddSparseCsrTensorStrings(std::vector<Data>& data,
 }
 #endif  // !defined(DISABLE_SPARSE_TENSORS)
 
+bool BaseTester::SkipUnsupportedWebGpuFp16(const Status& status, ExpectResult expect_result,
+                                           const std::string& expected_failure_string,
+                                           const std::string& provider_type) {
+  // Match the shared shader generator's ShaderF16 capability error so all OpTester/ModelTester
+  // tests — including dynamic plugin EP, WASM, and external-Dawn builds — skip cleanly on WebGPU
+  // devices without shader-f16 without accessing Dawn context internals across the DLL boundary.
+  // Also skip kExpectFailure tests whose expected_failure_string expects a different error rather
+  // than the ShaderF16 capability error itself.
+  if (provider_type.find(kWebGpuExecutionProvider) == std::string::npos ||
+      !IsUnsupportedWebGpuFp16Status(status)) {
+    return false;
+  }
+  const bool should_skip =
+      expect_result == ExpectResult::kExpectSuccess ||
+      (expect_result == ExpectResult::kExpectFailure && !expected_failure_string.empty() &&
+       std::string_view{status.ErrorMessage()}.find(expected_failure_string) == std::string_view::npos);
+  if (!should_skip) {
+    return false;
+  }
+  current_ep_skipped_webgpu_fp16_ = true;
+  skipped_webgpu_fp16_ = true;
+  LOGS_DEFAULT(WARNING) << "Skipping WebGPU FP16 execution: the device does not support ShaderF16.";
+  return true;
+}
+
 template <class SessionType>
 void BaseTester::ExecuteModel(Model& model, SessionType& session,
                               ExpectResult expect_result,
@@ -315,6 +340,7 @@ void BaseTester::ExecuteModel(Model& model, SessionType& session,
                               const std::string& provider_type,
                               bool allow_released_onnx_opset_only) {
   fetches_.clear();
+  current_ep_skipped_webgpu_fp16_ = false;
 
   std::string s1;
   const bool rc = model.ToProto().SerializeToString(&s1);
@@ -324,9 +350,13 @@ void BaseTester::ExecuteModel(Model& model, SessionType& session,
   EXPECT_STATUS_OK(session.Load(sstr, allow_released_onnx_opset_only));
 
   auto status = session.Initialize();
+  if (SkipUnsupportedWebGpuFp16(status, expect_result, expected_failure_string, provider_type)) {
+    return;
+  }
   if (!status.IsOK()) {
     ASSERT_EQ(expect_result, ExpectResult::kExpectFailure) << "Initialize failed but expected success: "
                                                            << status.ErrorMessage();
+    has_executed_ep_ = true;
 
     // No need to check expected failure string if empty string is given.
     if (expected_failure_string.empty()) {
@@ -346,12 +376,17 @@ void BaseTester::ExecuteModel(Model& model, SessionType& session,
   for (int i = 0; i < num_run_calls_; ++i) {
     fetches_.clear();
     status = session.Run(run_options ? *run_options : default_run_options, feeds, output_names, &fetches_);
+    if (SkipUnsupportedWebGpuFp16(status, expect_result, expected_failure_string, provider_type)) {
+      return;
+    }
 
     if (status.IsOK()) {
       ASSERT_EQ(expect_result, ExpectResult::kExpectSuccess) << "Run succeeded but expected failure.";
+      has_executed_ep_ = true;
     } else {
       ASSERT_EQ(expect_result, ExpectResult::kExpectFailure) << "Run failed but expected success: "
                                                              << status.ErrorMessage();
+      has_executed_ep_ = true;
 
       // No need to check expected failure string if empty string is given.
       if (expected_failure_string.empty()) {
@@ -600,6 +635,9 @@ void BaseTester::RunWithConfig(size_t* number_of_pre_packed_weights_counter,
   ORT_TRY {
     testing_function_called_ = true;
     fetches_.clear();
+    has_executed_ep_ = false;
+    skipped_webgpu_fp16_ = false;
+    current_ep_skipped_webgpu_fp16_ = false;
 
     // IsAllowReleasedONNXOpsetsOnlySet() checks for the appropriate env var in the process (i.e.) process-wide
     // `test_allow_released_onnx_opset_only_` is for this specific OpTester instance
@@ -670,7 +708,6 @@ void BaseTester::RunWithConfig(size_t* number_of_pre_packed_weights_counter,
           kTensorrtExecutionProvider,
           kOpenVINOExecutionProvider,
           kDmlExecutionProvider,
-          kAclExecutionProvider,
           kNnapiExecutionProvider,
           kVSINPUExecutionProvider,
           kCoreMLExecutionProvider,
@@ -735,8 +772,6 @@ void BaseTester::RunWithConfig(size_t* number_of_pre_packed_weights_counter,
           execution_provider = DefaultVSINPUExecutionProvider();
         else if (provider_type == onnxruntime::kRknpuExecutionProvider)
           execution_provider = DefaultRknpuExecutionProvider();
-        else if (provider_type == onnxruntime::kAclExecutionProvider)
-          execution_provider = DefaultAclExecutionProvider();
         else if (provider_type == onnxruntime::kCoreMLExecutionProvider)
           execution_provider = DefaultCoreMLExecutionProvider();
         else if (provider_type == kCoreMLExecutionProviderMLProgram)
@@ -750,7 +785,8 @@ void BaseTester::RunWithConfig(size_t* number_of_pre_packed_weights_counter,
         else if (provider_type == onnxruntime::kDmlExecutionProvider)
           execution_provider = DefaultDmlExecutionProvider();
         else if (provider_type == onnxruntime::kWebGpuExecutionProvider)
-          execution_provider = DefaultWebGpuExecutionProvider();
+          execution_provider =
+              webgpu_ep_factory_override_ ? webgpu_ep_factory_override_() : DefaultWebGpuExecutionProvider();
         else if (provider_type == dynamic_plugin_ep_name) {
           execution_provider = dynamic_plugin_ep_infra::MakeEp();
         }
@@ -786,7 +822,15 @@ void BaseTester::RunWithConfig(size_t* number_of_pre_packed_weights_counter,
       EXPECT_TRUE(has_run) << "No registered execution providers were able to run the model.";
 #endif
     }
+    if (skipped_webgpu_fp16_ && !has_executed_ep_ && !testing::Test::HasFailure()) {
+      GTEST_SKIP() << kWebGpuUnsupportedFp16SkipPrefix << " and no other EP executed the test.";
+    }
   }
+#if GTEST_HAS_EXCEPTIONS && !defined(ORT_NO_EXCEPTIONS)
+  catch (const ::testing::AssertionException&) {
+    throw;
+  }
+#endif
   ORT_CATCH(const std::exception& ex) {
     ORT_HANDLE_EXCEPTION([&]() {
       std::cerr << ex.what() << "\nProvider:" << cur_provider << "\n";
@@ -910,9 +954,15 @@ void BaseTester::ExecuteModelForEps(
     ASSERT_STATUS_OK(session_object.RegisterExecutionProvider(std::move(entry)));
   }
 
+  std::vector<OrtValue> previous_fetches = std::move(fetches_);
   ExecuteModel<InferenceSession>(
       model, session_object, expect_result, expected_failure_string,
       run_options, feeds, output_names, provider_type, allow_released_onnx_opset_only);
+
+  if (current_ep_skipped_webgpu_fp16_) {
+    fetches_ = std::move(previous_fetches);
+    return;
+  }
 
   // After the model has initialized (happens in ExecuteModel),
   // we should be able to tell how many constant initializers were pre-packed

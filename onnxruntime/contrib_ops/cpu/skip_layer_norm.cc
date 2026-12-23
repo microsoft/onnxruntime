@@ -66,51 +66,142 @@ void ComputeJob(
   T* p_output = output_data + offset;
   T* p_skip_input_bias_add_output = skip_input_bias_add_output_data == nullptr ? nullptr : skip_input_bias_add_output_data + offset;
 
-  T mean(0.0f);
-  T M2(0.0f);
-  T sum_sq(0.0f);
-
-  for (decltype(hidden_size) h = 0; h < hidden_size; h++) {
-    T val = p_input[h] + p_skip[h];
-
-    if (nullptr != bias_data) {
-      val += bias_data[h];
-    }
-
-    if (nullptr != p_skip_input_bias_add_output) {
-      p_skip_input_bias_add_output[h] = val;
-    }
-
-    p_output[h] = val;
-    if (simplified) {
-      sum_sq += val * val;
+  if constexpr (std::is_same_v<T, float>) {
+    if (bias_data != nullptr) {
+      if (p_skip_input_bias_add_output != nullptr) {
+        for (decltype(hidden_size) h = 0; h < hidden_size; h++) {
+          float val = p_input[h] + p_skip[h] + bias_data[h];
+          p_skip_input_bias_add_output[h] = val;
+          p_output[h] = val;
+        }
+      } else {
+        for (decltype(hidden_size) h = 0; h < hidden_size; h++) {
+          p_output[h] = p_input[h] + p_skip[h] + bias_data[h];
+        }
+      }
     } else {
-      T delta = val - mean;
-      mean += delta / static_cast<T>(h + 1);
-      T delta2 = val - mean;
-      M2 += delta * delta2;
+      if (p_skip_input_bias_add_output != nullptr) {
+        for (decltype(hidden_size) h = 0; h < hidden_size; h++) {
+          float val = p_input[h] + p_skip[h];
+          p_skip_input_bias_add_output[h] = val;
+          p_output[h] = val;
+        }
+      } else {
+        for (decltype(hidden_size) h = 0; h < hidden_size; h++) {
+          p_output[h] = p_input[h] + p_skip[h];
+        }
+      }
     }
-  }
 
-  const T std_dev = simplified
-                        ? sqrt(sum_sq / hidden_size + epsilon)
-                        : sqrt(M2 / hidden_size + epsilon);
+#if defined(MLAS_TARGET_RISCV64)
+    // MlasLayerNormKernelRvv uses E[x^2] - mean^2 for full normalization, which can suffer
+    // catastrophic cancellation on large-offset inputs; keep full normalization on the scalar
+    // Welford fallback on RVV.
+    const bool use_mlas = simplified;
+#else
+    const bool use_mlas = true;
+#endif
+    if (use_mlas &&
+        MlasLayerNormF32(
+            p_output,
+            gamma_data,
+            simplified ? nullptr : beta_data,
+            p_output,
+            simplified ? nullptr : (mean_data ? &mean_data[task_idx] : nullptr),
+            inv_std_var_data ? &inv_std_var_data[task_idx] : nullptr,
+            static_cast<size_t>(hidden_size),
+            epsilon,
+            simplified)) {
+      if (simplified && mean_data != nullptr) {
+        // Simplified normalization has no centering term.
+        mean_data[task_idx] = 0.0f;
+      }
+      return;
+    }
 
-  if (mean_data != nullptr) {
-    // Simplified normalization has no centering term.
-    mean_data[task_idx] = simplified ? 0.0f : static_cast<float>(mean);
-  }
-  if (inv_std_var_data != nullptr) {
-    inv_std_var_data[task_idx] = static_cast<float>(1 / std_dev);
-  }
+    // Fallback when MLAS LayerNorm kernel is unavailable; p_output already holds input + skip (+ bias).
+    float mean = 0.0f;
+    float M2 = 0.0f;
+    float sum_sq = 0.0f;
+    for (decltype(hidden_size) h = 0; h < hidden_size; h++) {
+      float val = p_output[h];
+      if (simplified) {
+        sum_sq += val * val;
+      } else {
+        float delta = val - mean;
+        mean += delta / static_cast<float>(h + 1);
+        float delta2 = val - mean;
+        M2 += delta * delta2;
+      }
+    }
 
-  for (decltype(hidden_size) h = 0; h < hidden_size; h++) {
-    if (simplified) {
-      p_output[h] = p_output[h] / std_dev * gamma_data[h];
-    } else if (nullptr == beta_data) {
-      p_output[h] = (p_output[h] - mean) / std_dev * gamma_data[h];
-    } else {
-      p_output[h] = (p_output[h] - mean) / std_dev * gamma_data[h] + beta_data[h];
+    const float std_dev = simplified
+                              ? sqrt(sum_sq / hidden_size + epsilon)
+                              : sqrt(M2 / hidden_size + epsilon);
+
+    if (mean_data != nullptr) {
+      mean_data[task_idx] = simplified ? 0.0f : mean;
+    }
+    if (inv_std_var_data != nullptr) {
+      inv_std_var_data[task_idx] = 1.0f / std_dev;
+    }
+
+    for (decltype(hidden_size) h = 0; h < hidden_size; h++) {
+      if (simplified) {
+        p_output[h] = p_output[h] / std_dev * gamma_data[h];
+      } else if (nullptr == beta_data) {
+        p_output[h] = (p_output[h] - mean) / std_dev * gamma_data[h];
+      } else {
+        p_output[h] = (p_output[h] - mean) / std_dev * gamma_data[h] + beta_data[h];
+      }
+    }
+  } else {
+    T mean(0.0f);
+    T M2(0.0f);
+    T sum_sq(0.0f);
+
+    for (decltype(hidden_size) h = 0; h < hidden_size; h++) {
+      T val = p_input[h] + p_skip[h];
+
+      if (nullptr != bias_data) {
+        val += bias_data[h];
+      }
+
+      if (nullptr != p_skip_input_bias_add_output) {
+        p_skip_input_bias_add_output[h] = val;
+      }
+
+      p_output[h] = val;
+      if (simplified) {
+        sum_sq += val * val;
+      } else {
+        T delta = val - mean;
+        mean += delta / static_cast<T>(h + 1);
+        T delta2 = val - mean;
+        M2 += delta * delta2;
+      }
+    }
+
+    const T std_dev = simplified
+                          ? sqrt(sum_sq / hidden_size + epsilon)
+                          : sqrt(M2 / hidden_size + epsilon);
+
+    if (mean_data != nullptr) {
+      // Simplified normalization has no centering term.
+      mean_data[task_idx] = simplified ? 0.0f : static_cast<float>(mean);
+    }
+    if (inv_std_var_data != nullptr) {
+      inv_std_var_data[task_idx] = static_cast<float>(1 / std_dev);
+    }
+
+    for (decltype(hidden_size) h = 0; h < hidden_size; h++) {
+      if (simplified) {
+        p_output[h] = p_output[h] / std_dev * gamma_data[h];
+      } else if (nullptr == beta_data) {
+        p_output[h] = (p_output[h] - mean) / std_dev * gamma_data[h];
+      } else {
+        p_output[h] = (p_output[h] - mean) / std_dev * gamma_data[h] + beta_data[h];
+      }
     }
   }
 }

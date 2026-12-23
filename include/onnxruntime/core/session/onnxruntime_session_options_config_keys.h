@@ -423,10 +423,14 @@ static const char* const kOrtSessionOptionsOptimizedModelExternalInitializersMin
 static const char* const kOrtSessionOptionsModelExternalInitializersFileFolderPath =
     "session.model_external_initializers_file_folder_path";
 
-// Use buffers supplied through AddExternalInitializersFromFilesInMemory directly for eligible main-graph initializers.
-// The application must keep each buffer unchanged and alive until all sessions created from the options are released.
-// "0": Copy initializer data during session creation. [DEFAULT]
-// "1": Borrow naturally aligned, native-endian initializer slices and copy other slices.
+// Use CPU buffers supplied through AddExternalInitializers or AddExternalInitializersFromFilesInMemory directly for
+// eligible main-graph initializers.
+// "0": Copy caller-owned CPU buffers during session creation. [DEFAULT]
+// "1": Borrow naturally aligned CPU buffers larger than 127 bytes on little-endian hosts and copy other buffers.
+// The application must keep borrowed buffers unchanged and alive until all sessions using them are released.
+// AddExternalInitializers accepts only non-owning, contiguous tensors containing native-endian values;
+// files contain serialized little-endian values.
+// Device tensors are always copied to owned CPU staging memory before optimization and shape inference.
 static const char* const kOrtSessionOptionsConfigUseExternalInitializerFileBuffersDirectly =
     "session.use_external_initializer_file_buffers_directly";
 
@@ -484,6 +488,13 @@ static const char* const kOrtSessionOptionsCudaFpAIntBGemm = "ep.cuda.fpa_intb_g
 /// Capacity-aware partitioning uses this same resolved value to estimate profiler scratch.
 static const char* const kOrtSessionOptionsCudaFpAIntBProfileM = "ep.cuda.fpa_intb_profile_m";
 
+/// Positive M: when a runtime M rounds up to an unprofiled bucket above every profiled bucket, reuse the
+/// tactic of the largest profiled bucket that is >= this value instead of profiling the new bucket lazily
+/// on the inference path. Avoids a multi-second first-prefill stall when the prefill chunk exceeds the
+/// initial profile range. "0" or unset (default) keeps lazy profiling.
+/// Overrides the process-wide ORT_FPA_INTB_LARGE_M_REUSE_MIN_M environment variable.
+static const char* const kOrtSessionOptionsCudaFpAIntBLargeMReuseMinM = "ep.cuda.fpa_intb_large_m_reuse_min_m";
+
 /// Opt-in: lets the CUDA MatMulNBits tactic profiler also try a paired-K GEMV kernel (fp16 activations,
 /// 4-bit block_size-32 weights without zero points or bias, SM80-interleaved layout) for M = 5..8. The
 /// profiler keeps it only for shapes where it is faster than the default GEMV and the CUTLASS kernels.
@@ -496,6 +507,12 @@ static const char* const kOrtSessionOptionsCudaFpAIntBGemvPairedK = "ep.cuda.fpa
 
 /// Opt in with "1" to wave-aware fp16/int4 M=8 GEMV tiles on sm_12x; "0" or unset keeps the default dispatch.
 static const char* const kOrtSessionOptionsCudaFpAIntBGemvWaveAware = "ep.cuda.fpa_intb_gemv_wave_aware";
+
+/// Opt in with "1" to a tensor-core kernel for bf16/int4 MatMulNBits with M <= 16 on sm_12x (block_size 32, no zero
+/// points or bias, SM80-interleaved layout, not under deterministic compute); "0" or unset (default) keeps the default
+/// dispatch. Its sums are in a different order, so results can differ in the last bits.
+/// Overrides the process-wide ORT_FPA_INTB_SHORT_GEMM environment variable. Requires the fpA_intB path.
+static const char* const kOrtSessionOptionsCudaFpAIntBShortGemm = "ep.cuda.fpa_intb_short_gemm";
 
 /// Declared total KV-length envelope (accumulated past + current tokens) for CUDA
 /// GroupQueryAttention workspace estimation. A positive value enables non-windowed Level-1
@@ -514,15 +531,16 @@ static const char* const kOrtSessionOptionsCudaGqaWorkspaceMaxTotalSequenceLengt
 /// session, and overrides the environment variable named below. The 0/1 switches accept only "0" and "1", and the
 /// thresholds a non-negative decimal integer; any other value, including an empty string, fails session initialization.
 /// "1" makes the INT8-cache BF16 prefill run FP16 tensor-core MMA on the gathered K/V tiles instead of dequantizing them
-/// to BF16 (opt-in; the tensor-core kernel has different numerics). Default "0". Overrides ORT_DSA_PREFILL_INT8_TC.
+/// to BF16 (the tensor-core kernel has different numerics; "0" restores the BF16-dequantizing kernel, or the generic
+/// kernels for FP16 queries). Default "1". Overrides ORT_DSA_PREFILL_INT8_TC.
 static const char* const kOrtSessionOptionsCudaDsaPrefillInt8Tc = "ep.cuda.dsa_prefill_int8_tc";
 
 /// "0" routes the BF16 prefill through the generic kernels. Default "1". Overrides ORT_DSA_PREFILL_KERNEL.
 static const char* const kOrtSessionOptionsCudaDsaPrefillKernel = "ep.cuda.dsa_prefill_kernel";
 
-/// "1" makes the INT8-cache BF16 decode (up to 8 query rows) use the split-K tensor-core kernel instead of the
-/// CUDA-core grouped kernel (opt-in; the tensor-core kernel accumulates in a different order and does not reproduce
-/// the CUDA-core results bit for bit). Default "0". Overrides ORT_DSA_DECODE_INT8_TC.
+/// "1" makes the INT8-cache and FP16-cache BF16 decode (up to 8 query rows) use the split-K tensor-core kernel instead of
+/// the CUDA-core grouped kernel (the tensor-core kernel accumulates in a different order and does not reproduce the
+/// CUDA-core results bit for bit; "0" restores the CUDA-core kernel). Default "1". Overrides ORT_DSA_DECODE_INT8_TC.
 static const char* const kOrtSessionOptionsCudaDsaDecodeInt8Tc = "ep.cuda.dsa_decode_int8_tc";
 
 /// Requested number of 64-candidate tiles each CTA of the split-K tensor-core decode kernel consumes. "0" derives it from
@@ -533,13 +551,22 @@ static const char* const kOrtSessionOptionsCudaDsaDecodeInt8Tc = "ep.cuda.dsa_de
 static const char* const kOrtSessionOptionsCudaDsaDecodeInt8TcTilesPerSplit =
     "ep.cuda.dsa_decode_int8_tc_tiles_per_split";
 
-/// Reader-only, hardware-neutral kernel dispatch intent shared across operators and EPs.
+/// Hardware-neutral kernel dispatch intent shared across operators and EPs.
 /// Valid values are "auto", "latency", "memory", and "safe"; matching is case-sensitive.
 /// Unset or empty values map to "auto". Other values cause INVALID_ARGUMENT during
 /// session initialization.
-/// CUDA GroupQueryAttention Level-1 estimation is the first consumer; sizing does not use it.
-/// No value changes runtime dispatch, workspace estimates, or partitioning, and this option
-/// does not enforce a workload envelope or memory budget or provide a no-OOM guarantee.
+/// CUDA GroupQueryAttention is the first enforcing consumer: "latency" preserves its current
+/// route priority per phase, "memory" commits the smallest analytically bounded prefill,
+/// decode, and chunked-prefill route sets with a fallback proven to cover the admitted
+/// geometry and runtime eligibility outcomes, and "safe" permits only analytically bounded
+/// routes applicable to each phase even without a declared shape/envelope workspace bound.
+/// Capacity-aware placement still requires a proven estimate. "memory" requires Level-2
+/// workspace commitment and is rejected during GQA kernel initialization when unavailable, including CUDA plugin and
+/// CUDA-minimal or ORT-minimal builds. A non-auto policy fails closed when no committed route
+/// can serve a run. The option does not by itself enforce a workload envelope or memory
+/// budget or provide a no-OOM guarantee.
+/// ORT_ENABLE_ATTENTION_KERNEL_DEBUG_INFO=1 reports the policy, phase, permitted backend
+/// mask, cache-buffer sharing, and selected route for each GQA dispatch.
 static const char* const kOrtSessionOptionsKernelDispatchPolicy = "session.kernel_dispatch_policy";
 
 /// Maximum number of rows of input A per CUDA MatMulNBits fpA_intB GEMM launch. Values below 8192 are
@@ -547,6 +574,37 @@ static const char* const kOrtSessionOptionsKernelDispatchPolicy = "session.kerne
 /// and the 256 MiB estimated A/C row-size gate; ORT_MATMULNBITS_FORCE_CHUNKED=1 bypasses that gate.
 /// "0" or unset (default) disables chunking. Overrides ORT_MATMULNBITS_M_CHUNK_SIZE.
 static const char* const kOrtSessionOptionsCudaMatMulNBitsMChunkSize = "ep.cuda.matmul_nbits_m_chunk_size";
+
+/// CUDA MatMulPacked rounds decoded weights to the activation dtype by default ("0").
+/// "1" permits eligible GEMV kernels to skip that rounding; kernels may still use rounded weights.
+/// GEMM/prefill always rounds weights, including when its scratch buffers use FP32.
+/// Resolved once when the kernel is created. Accepts only "0" and "1"; other values fail session initialization.
+static const char* const kOrtSessionOptionsCudaMatMulPackedAllowUnroundedGemv =
+    "ep.cuda.matmul_packed_allow_unrounded_gemv";
+
+/// Opt-in to SM 12.0 W8A8 INT8 Tensor Core prefill for BF16 Q8_0 MatMulPacked ("0" default, "1" enables).
+/// When enabled, eligible large-M (M >= 512) Q8_0 prefill requantizes activations and weights to per-row symmetric
+/// INT8 for cublasGemmEx INT8 Tensor Core execution. This path is not used with deterministic compute, CUDA graph
+/// capture, or in CUDA graph-enabled sessions (including warm-up runs).
+/// The CUDA plugin EP does not enable this path because it cannot query deterministic compute.
+/// Overrides the ORT_MATMUL_PACKED_Q8_W8A8_PREFILL environment variable. Accepts only "0" and "1".
+static const char* const kOrtSessionOptionsCudaMatMulPackedQ8W8A8Prefill =
+    "ep.cuda.matmul_packed_q8_w8a8_prefill";
+
+/// Opt-in to SM 12.0+ RouterGateUpProj shared-expert W8A8 prefill (at least 256 rows).
+/// Requires prepacked shared-expert Q8 weights. Quantizes the activations and replaces per-group weight scales
+/// with per-column scales, which can lose small activations or weights in the presence of outliers.
+/// Keeps the grouped weight path if the group scales differ too widely.
+/// Router logits remain FP16/BF16. "0" (default) or "1"; overrides ORT_ROUTER_GATE_UP_W8A8_PREFILL.
+static const char* const kOrtSessionOptionsCudaRouterGateUpW8A8Prefill = "ep.cuda.router_gate_up_w8a8_prefill";
+
+/// Opt-in to SM 12.0+ HyperConnectionLowRankMix HC8 W8A8 down prefill (at least 256 rows).
+/// Requires HC8 weights and fused HC8 up prefill. Quantizes the normalized streams to INT8 with one scale per row and
+/// requantizes the down weights with per-column scales. The INT8 streams feed the down GEMM, the pre-output mix, and
+/// the inject gate, so a large normalized value lowers the precision of the smaller values in its row; rows whose
+/// normalized streams are not finite are recomputed in 16 bits. Keeps the grouped weights if the group scales differ
+/// too widely. Rows run in bounded 8192-row chunks. "0" (default) or "1"; overrides ORT_HC8_W8A8_DOWN_PREFILL.
+static const char* const kOrtSessionOptionsCudaHc8W8A8DownPrefill = "ep.cuda.hyper_connection_hc8_w8a8_down_prefill";
 
 /// Enables per-shape GEMM kernel auto-tuning for CUDA fp16/bf16 MatMul: "1" enables, "0" (default) disables.
 /// When enabled, the first run of each eligible shape times the available kernels (cuBLAS, a small-N
@@ -567,6 +625,19 @@ static const char* const kOrtSessionOptionsCudaEnableGemmAutoTune = "ep.cuda.ena
 /// Overrides the ORT_GDN_BF16_PRECISION environment variable.
 static const char* const kOrtSessionOptionsCudaGatedDeltaNetBf16Precision =
     "ep.cuda.gated_delta_net_bf16_precision";
+
+/// Range guard of the CUDA GatedDeltaNet per-key-decay (KDA) chunked prefill for float16 input/output. The scan keeps its
+/// recurrent state in FP32 and rounds it to float16 for the tensor-core products. "1" (default) checks every tile for a
+/// state element beyond the float16 range (|x| > 65504) and computes the products of such a tile in exact FP32, so the
+/// result stays finite. "0" skips the check, which makes the KDA prefill up to about 10% faster for a single sequence
+/// (the gain shrinks as the batch grows), but a state element beyond the float16 range then becomes inf and the output
+/// and the final state become NaN/inf. Choose "0" only when the state is known to stay within the float16 range. It has
+/// no effect on BFloat16 input (see ep.cuda.gated_delta_net_bf16_precision). Resolved once when the kernel is created,
+/// so a change needs a new session.
+/// Accepts only "0" and "1"; any other value, including an empty string, fails session initialization.
+/// Overrides the ORT_GDN_FP16_STATE_GUARD environment variable.
+static const char* const kOrtSessionOptionsCudaGatedDeltaNetFp16StateGuard =
+    "ep.cuda.gated_delta_net_fp16_state_guard";
 
 /// CUDA tensor-core kernel switches of MatMulNBits and QMoE. Each is resolved once when the
 /// kernel is created, so a change needs a new session, and overrides the environment variable named below. The
@@ -596,6 +667,34 @@ static const char* const kOrtSessionOptionsCudaQmoeInt3TcMinRoutes = "ep.cuda.qm
 /// weight once and runs one cuBLAS GEMM instead of the row-chunked CUTLASS mixed-input GEMM. "0" disables. Default 512
 /// on SM 9.0 and 0 (disabled) on other architectures. Overrides ORT_FPA_INTB_DEQUANT_GEMM_MIN_M.
 static const char* const kOrtSessionOptionsCudaFpAIntBDequantGemmMinM = "ep.cuda.fpa_intb_dequant_gemm_min_m";
+
+/// "1" lets 8-bit MatMulNBits nodes with the default accuracy_level 0 take the SM 12.0 W8A8 INT8 Tensor Core prefill
+/// path, which rounds activations to INT8 ("0" or unset: only accuracy_level 4 nodes take it). Overrides
+/// ORT_MATMUL_NBITS_W8A8_PREFILL. CUDA graph capture uses the CUTLASS route instead.
+static const char* const kOrtSessionOptionsCudaMatMulNBitsW8A8Prefill = "ep.cuda.matmul_nbits_w8a8_prefill";
+
+/// CUDA QMoE INT3 grouped-prefill controls. Resolved once when the kernel is created; session entries override the
+/// corresponding environment variables. Switches accept only "0" or "1"; invalid values fail initialization.
+/// Enable grouped INT3 prefill. Default "0". Overrides ORT_ENABLE_QMOE_INT3_GROUPED_PREFILL.
+static const char* const kOrtSessionOptionsCudaQmoeInt3GroupedPrefill = "ep.cuda.qmoe_int3_grouped_prefill";
+
+/// Enable grouped-prefill Tensor Core compatibility rounding. Default "0".
+/// Overrides ORT_ENABLE_QMOE_INT3_TC_COMPATIBILITY.
+static const char* const kOrtSessionOptionsCudaQmoeInt3TcCompatibility = "ep.cuda.qmoe_int3_tc_compatibility";
+
+/// Enable CUDA PagedAttention XQA decode. Default "1". Overrides ORT_ENABLE_XQA for this operator.
+/// Resolved at kernel creation; accepts only "0" or "1", and invalid values fail session initialization.
+static const char* const kOrtSessionOptionsCudaPagedAttentionEnableXqa = "ep.cuda.paged_attention_enable_xqa";
+
+/// Enable XQA for native FP16/BF16 PagedAttention caches. Default "0"; requires XQA decode enabled.
+/// Overrides ORT_ENABLE_XQA_NATIVE_KV. Resolved at kernel creation; accepts only "0" or "1".
+static const char* const kOrtSessionOptionsCudaPagedAttentionEnableXqaNativeKv =
+    "ep.cuda.paged_attention_enable_xqa_native_kv";
+
+/// Maximum query (not KV) sequence length for CUDA GroupQueryAttention to use cuDNN SDPA.
+/// Default "0" means no limit; "1" restricts cuDNN to single-token queries. Applies to both automatic and explicit
+/// cuDNN selection. Above the limit another eligible backend must be available. Must be an integer in [0, INT_MAX].
+static const char* const kOrtSessionOptionsCudaGqaCudnnMaxQueryLength = "ep.cuda.gqa_cudnn_max_query_length";
 
 /// <summary>
 /// This is a setting that contains string annotations or annotation prefixes to be matched
@@ -650,12 +749,13 @@ static const char* const kOrtSessionOptionsNameBasedLayerAssignment = "session.n
 /// </summary>
 static const char* const kOrtSessionOptionsMaxShapeOverride = "session.max_shape_override";
 
-/// Controls whether a Level-2 workspace declaration larger than the workspace reservation selected during
-/// partitioning, or a nonzero reservation is orphaned by a post-partition graph mutation. The default value is
-/// "0", which logs a warning and retains existing runtime allocation behavior. Nodes without a partition-time
-/// reservation and orphaned zero-byte reservations remain diagnostic only. Set to "1" for strict constrained-memory
-/// validation. Strict verification is not supported when loading an ORT format model because partition-time
-/// workspace reservations are not serialized in the model.
+/// Set to "1" to fail initialization when a Level-2 declaration exceeds its partition-time workspace reservation,
+/// a nonzero reservation has no available declaration, or a graph mutation orphans a nonzero reservation.
+/// An empty declaration is unavailable; a nonempty declaration with zero total bytes explicitly declares no workspace.
+/// Replacement kernels must provide their own declaration against the transferred reservation.
+/// The default "0" retains existing runtime allocation behavior and diagnostic reporting.
+/// Nodes without a partition-time reservation and orphaned zero-byte reservations remain diagnostic only.
+/// Strict verification is not supported for ORT format models because partition-time reservations are not serialized.
 static const char* const kOrtSessionOptionsStrictWorkspaceVerification =
     "session.strict_workspace_verification";
 
@@ -837,8 +937,10 @@ static const char* const kOrtSessionOptionsRecordEpGraphAssignmentInfo = "sessio
 // - "0": disable. (default)
 // - "1": enable.
 //
-// \deprecated Since version 1.29. Use "ep.enable_weightless" instead, which covers all initializers
-// (internal and external) and works in both JIT and AOT flows.
+// \deprecated Since version 1.29. Use "ep.enable_weightless_mode" instead, which selects the scope of the
+// initializers (external only, or internal and external) and works in both JIT and AOT flows. If
+// "ep.enable_weightless_mode" is set to OrtWeightlessSupport_NONE ("0"), ORT overrides this option to "0" before
+// creating the EP.
 static const char* const kOrtSessionOptionEpEnableWeightlessEpContextNodes = "ep.enable_weightless_ep_context_nodes";
 
 // Layout of the Value KV-cache tensors that the application binds to the past_value input and
@@ -921,19 +1023,81 @@ static const char* const kOrtSessionOptionsGqaValueLayout = "session.gqa_value_l
 // - "0": disable. (default)
 // - "1": enable.
 //
+// \deprecated Since version 1.32. Use "ep.enable_weightless_mode" instead, which selects a specific
+// OrtWeightlessSupport mode. If "ep.enable_weightless_mode" is set, ORT overrides this option to match it
+// ("0" for OrtWeightlessSupport_NONE, "1" otherwise) before creating the EP.
+//
 // \since Version 1.29.
 static const char* const kOrtSessionOptionEpEnableWeightless = "ep.enable_weightless";
+
+// Selects the weightless mode to use.
+//
+// When a mode other than OrtWeightlessSupport_NONE is selected, ONNX Runtime requests that the execution provider
+// operate without embedding or copying the constant initializers covered by that mode.
+//
+// Applications can inspect the "weightless_supported_modes" EP metadata entry
+// (kOrtEpDevice_EpMetadataKey_WeightlessSupportedModes), or "weightless_support" if it is not present, of each
+// OrtEpDevice to discover the modes supported by an EP and choose the one that best fits the use case (or none at all).
+//
+// This option works in both JIT (non-cached) and AOT (EPContext model) flows. The EP either keeps the
+// initializers as inputs of the compiled/fused node (drop_constant_initializers = false in OrtNodeFusionOptions)
+// and accesses them at Compute() time via KernelContext_GetInput(), or drops them and loads the initializer data
+// itself. In the AOT flow, when creating a session from the compiled model:
+// - The external initializers file of the compiled model (see "ep.context_model_external_initializers_file_name")
+//   or of the source model must be available, next to the model or in the folder given by
+//   "session.model_external_initializers_file_folder_path".
+// - With OrtWeightlessSupport_ALL, an EP that loads the initializer data itself also needs the source model, e.g. via
+//   the "ep.context_source_model_path" session option. An EP that lets ORT provide the initializers doesn't. Since
+//   the application can't generally tell which approach an EP uses, it should make the source model available.
+//
+// Before creating the EP, ORT:
+// - returns an INVALID_ARGUMENT error if the value is not one of the values below,
+// - returns an error if the selected mode is not supported according to the EP metadata entries above, and
+// - sets the deprecated "ep.enable_weightless" option to "0" for OrtWeightlessSupport_NONE and to "1" otherwise,
+//   and for OrtWeightlessSupport_NONE also sets the deprecated "ep.enable_weightless_ep_context_nodes" option to
+//   "0" if it is set, for EPs built for earlier versions, which only know those options.
+// When compiling, ORT also checks that the EP supports the selected mode by calling OrtEp::GetWeightlessSupport(),
+// and returns an error if it does not.
+//
+// If this option is not set, the deprecated "ep.enable_weightless" option keeps its previous behavior.
+//
+// With OrtWeightlessSupport_ALL, an EP that lets ORT provide the initializers (drop_constant_initializers = false)
+// gets the initializers stored inside the source model copied into the generated EPContext model, unless
+// ModelCompilationOptions_SetOutputModelGetInitializerLocationFunc is used to store them elsewhere (e.g., in a weights
+// file shared by several model variants). ORT logs a warning in that case, since these initializers can't be shared.
+//
+// ORT records the selected mode in the metadata of generated EPContext models under the "weightless_mode" key
+// (kOrtModelMetadata_WeightlessMode), and the external data the models need at runtime under the
+// "external_dependencies" key (kOrtModelMetadata_ExternalDependencies). The option does not need to be set again
+// when creating a session from the compiled model.
+//
+// Equivalent to OrtCompileApi::ModelCompilationOptions_SetWeightlessMode.
+//
+// Option values (exactly one of these strings; other spellings such as "0x2" or an empty value are invalid):
+// - "0": disable (OrtWeightlessSupport_NONE). (default)
+// - "1": weightless mode for external initializers only (OrtWeightlessSupport_EXTERNAL_ONLY).
+// - "2": weightless mode for all initializers, internal and external (OrtWeightlessSupport_ALL).
+//
+// \since Version 1.32.
+static const char* const kOrtSessionOptionEpEnableWeightlessMode = "ep.enable_weightless_mode";
 
 // Specifies the file path to the original (source) ONNX model when creating a session with a weightless
 // EPContext model.
 //
-// When an EPContext model is generated with weightless mode ("ep.enable_weightless" = "1"), the compiled
-// model may not contain the original initializer data. When creating a session from the compiled model,
-// the EP needs to load the initializer data from the source model. This session option provides the
-// runtime location of the source model, which may differ from the path used at compile time (stored in
-// the EPContext node's "onnx_model_filename" attribute).
+// This option is only used when "ep.enable_weightless_mode" is set to OrtWeightlessSupport_ALL ("2"), by EPs that
+// load the initializer data themselves. In that mode the EP binary does not contain the original initializer data,
+// so when creating a session from the compiled model such an EP loads the initializer data from the source model.
+// This session option provides the runtime location of the source model, which may differ from the path used at
+// compile time (stored in the EPContext node's "onnx_model_filename" attribute).
 //
-// If not set, the EP falls back to the "onnx_model_filename" attribute in the EPContext node.
+// If not set, the EP falls back to the "onnx_model_filename" attribute in the EPContext node. A relative
+// "onnx_model_filename" is resolved against the directory of the compiled model: the directory of the model path,
+// or of "ep.context_file_path" (kOrtSessionOptionEpContextFilePath) when the compiled model is loaded from memory.
+//
+// ORT logs a warning when creating a session from a model whose "external_dependencies" metadata
+// (kOrtModelMetadata_ExternalDependencies) includes "source_model" if neither this option nor a source model buffer is
+// set. For models without that metadata, ORT does so if the model was compiled with OrtWeightlessSupport_ALL, since the
+// EP may need the source model.
 //
 // If the source model is available as a byte buffer rather than a file path, use
 // OrtApi::SessionOptionsSetWeightlessSourceModelBuffer() instead.
@@ -1043,10 +1207,23 @@ static const char* const kOrtSessionOptionsMoeOffloadCpuThreads = "session.moe.o
 static const char* const kOrtSessionOptionsMoeOffloadAsyncMaxTokens = "session.moe.offload.async_max_tokens";
 static const char* const kOrtSessionOptionsMoeOffloadPrefillWaveExperts = "session.moe.offload.prefill_wave_experts";
 static const char* const kOrtSessionOptionsMoeOffloadSkipZeroColdDoorbell = "session.moe.offload.skip_zero_cold_doorbell";
+static const char* const kOrtSessionOptionsMoeOffloadMinExpertWeight = "session.moe.offload.min_expert_weight";
+// Controls whether tail-expert pruning (`session.moe.offload.min_expert_weight > 0`) during decode skips only CPU-cold
+// experts or all routed tail experts:
+// - "1" (default): retain GPU-resident (`slot >= 0`) tail experts during decode at zero wall-time cost and prune only
+//   CPU-cold (`slot < 0`) tail experts whose routing probability is below `min_expert_weight`.
+// - "0": prune both GPU-resident and CPU-cold tail experts whose routing probability is below `min_expert_weight`.
+// Overrides ORT_QMOE_SKIP_TAIL_COLD_ONLY.
+static const char* const kOrtSessionOptionsMoeOffloadSkipTailColdOnly = "session.moe.offload.skip_tail_cold_only";
+static const char* const kOrtSessionOptionsMoeOffloadTailSubstitutionThreshold = "session.moe.offload.tail_substitution_threshold";
+static const char* const kOrtSessionOptionsMoeOffloadTailSubstitutionMinRank = "session.moe.offload.tail_substitution_min_rank";
 static const char* const kOrtSessionOptionsMoeOffloadPopularityFile = "session.moe.offload.popularity_file";
 static const char* const kOrtSessionOptionsMoeOffloadNodeOverrides = "session.moe.offload.node_overrides";
 static const char* const kOrtSessionOptionsMoeOffloadSourceRoot = "session.moe.offload.source_root";
 static const char* const kOrtSessionOptionsMoeOffloadDerivedCacheDir = "session.moe.offload.derived_cache_dir";
+static const char* const kOrtSessionOptionsMoeOffloadPeerDeviceIds = "session.moe.offload.peer_device_ids";
+static const char* const kOrtSessionOptionsMoeOffloadPeerDeviceExpertBytes = "session.moe.offload.peer_device_expert_bytes";
+static const char* const kOrtSessionOptionsMoeOffloadPeerReserveDeviceBytes = "session.moe.offload.peer_reserve_device_bytes";
 
 // ---------------------------------------------------------------------------
 // External Data Loader Session Configuration Keys

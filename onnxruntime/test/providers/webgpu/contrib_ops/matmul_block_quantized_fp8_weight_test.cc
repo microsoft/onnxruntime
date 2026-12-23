@@ -143,7 +143,9 @@ TEST(MatMulBlockQuantizedFp8WeightTest, SubgroupIdIsOptInAndCacheKeyed) {
   const auto status = matrix_shader.Init();
   EXPECT_EQ(status.IsOK(), supported);
   if (supported) {
-    EXPECT_NE(std::move(matrix_shader.MainFunctionBody()).str().find("@builtin(subgroup_id)"), std::string::npos);
+    const auto source = std::move(matrix_shader.MainFunctionBody()).str();
+    EXPECT_NE(source.find("@builtin(subgroup_id)"), std::string::npos);
+    EXPECT_NE(source.find("@builtin(num_subgroups)"), std::string::npos);
   }
   webgpu::WebGpuContextFactory::ReleaseContext(0);
 }

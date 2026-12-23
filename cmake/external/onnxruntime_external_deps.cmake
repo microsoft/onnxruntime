@@ -27,8 +27,8 @@ foreach(ONNXRUNTIME_DEP IN LISTS ONNXRUNTIME_DEPS_LIST)
 
       # CMake 3.31 rejects extensionless local archives before its content-aware extractor runs.
       # TODO Remove this .zip suffix handling and its addition in
-      # tools/ci_build/github/windows/stage_dawn_agility_sdk.py once the minimum supported CMake accepts extensionless
-      # local archives, as CMake 4.4.2 does.
+      # plugin-ep-webgpu/tools/packaging/tasks/binaries.py (and tools/ci_build/github/windows/stage_dawn_agility_sdk.py)
+      # once the minimum supported CMake accepts extensionless local archives, as CMake 4.4.2 does.
       if(NOT EXISTS "${LOCAL_URL}" AND EXISTS "${LOCAL_URL}.zip")
         string(APPEND LOCAL_URL ".zip")
       endif()
@@ -1167,7 +1167,7 @@ if(onnxruntime_USE_1DS_TELEMETRY)
   )
   block(PROPAGATE cpp_client_telemetry_SOURCE_DIR cpp_client_telemetry_BINARY_DIR)
     # The SDK otherwise derives its version from the build date, not the release tag.
-    set(BUILD_VERSION "3.10.279.1")
+    set(BUILD_VERSION "3.10.309.1")
     onnxruntime_fetchcontent_makeavailable(cpp_client_telemetry)
   endblock()
   if(WIN32 AND TARGET mat)

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -13,6 +14,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -255,8 +257,8 @@ void CheckPartialInt4Ranges(bool scalar) {
   for (int64_t i = 0; i < hidden * inter / 32; ++i) scales[i] = shared::FloatToHalf((i % 7 + 1) / 64.0f);
   for (int64_t i = 0; i < hidden; ++i) bias[i] = shared::FloatToHalf((i % 11 - 5) / 32.0f);
 
-  const std::array<std::pair<int64_t, int64_t>, 8> ranges{
-      {{0, 0}, {0, 1}, {1, 4}, {1, 5}, {4, 7}, {124, 127}, {126, 128}, {0, 128}}};
+  const std::array<std::pair<int64_t, int64_t>, 10> ranges{
+      {{0, 0}, {0, 1}, {1, 4}, {1, 5}, {4, 7}, {4, 16}, {8, 28}, {124, 127}, {126, 128}, {0, 128}}};
   for (int64_t rows = 1; rows <= shared::kMaxRowsPerCall; ++rows) {
     std::vector<float> input(static_cast<size_t>(rows * inter));
     for (size_t i = 0; i < input.size(); ++i) input[i] = (static_cast<int>(i % 17) - 8) / 64.0f;
@@ -293,11 +295,77 @@ TEST(QMoESharedLayoutTest, Avx512PartialInt4RangesPreserveOtherColumns) {
 
 TEST(QMoESharedLayoutTest, Avx2PartialInt4RangesPreserveOtherColumns) {
   if (!shared::CpuHasAvx2FmaF16c()) GTEST_SKIP() << "AVX2+FMA+F16C kernels are not available";
+  shared::ScopedDisableAvx512ForTesting disable_avx512;
+  ASSERT_FALSE(shared::CpuHasAvx512());
+  ASSERT_TRUE(shared::CpuHasAvx2FmaF16c());
   CheckPartialInt4Ranges(false);
+
+  constexpr int64_t k = 64;
+  constexpr float sentinel = 12345.0f;
+  // Cover multiple AVX2 column groups and scalar tails in both storage layouts, including a 25-column span.
+  for (bool prepacked : {true, false}) {
+    const int64_t n_total = prepacked ? 28 : 25;
+    std::vector<uint8_t> raw_w(static_cast<size_t>(n_total * k / 2));
+    for (size_t i = 0; i < raw_w.size(); ++i) raw_w[i] = static_cast<uint8_t>((i * 71 + 13) & 0xFF);
+    std::vector<uint8_t> sm80_w(raw_w.size());
+    if (prepacked) {
+      shared::PackSm80Int4Weights(raw_w.data(), sm80_w.data(), n_total, k);
+    }
+    const uint8_t* w_ptr = prepacked ? sm80_w.data() : raw_w.data();
+
+    for (bool scales_block_major : {false, true}) {
+      for (bool is_bf16 : {false, true}) {
+        std::vector<uint16_t> scales(static_cast<size_t>(n_total * (k / 32)));
+        std::vector<uint16_t> bias(static_cast<size_t>(n_total));
+        auto encode = [&](float v) -> uint16_t {
+          return is_bf16 ? shared::FloatToBFloat16(v) : shared::FloatToHalf(v);
+        };
+        for (size_t i = 0; i < scales.size(); ++i) scales[i] = encode((static_cast<int>(i % 7) + 1) / 64.0f);
+        for (size_t i = 0; i < bias.size(); ++i) bias[i] = encode((static_cast<int>(i % 11) - 5) / 32.0f);
+
+        const std::array<std::pair<int64_t, int64_t>, 6> gemm_ranges{
+            {{0, 5}, {1, 13}, {0, 19}, {3, 22}, {2, 25}, {0, 25}}};
+        for (int64_t rows = 1; rows <= shared::kMaxRowsPerCall; ++rows) {
+          std::vector<float> a_reordered(static_cast<size_t>(rows * k));
+          for (size_t i = 0; i < a_reordered.size(); ++i) {
+            a_reordered[i] = (static_cast<int>(i % 19) - 9) / 64.0f;
+          }
+          std::vector<float> expected(static_cast<size_t>(rows * n_total));
+          shared::Int4GemmRange(w_ptr, scales.data(), bias.data(), scales_block_major, prepacked,
+                                is_bf16, is_bf16, n_total, k, a_reordered.data(), rows,
+                                expected.data(), n_total, 0, n_total, /*force_scalar=*/true);
+          for (const auto& [begin, end] : gemm_ranges) {
+            SCOPED_TRACE(testing::Message() << "Int4GemmRange prepacked=" << prepacked
+                                            << " block_major=" << scales_block_major << " bf16=" << is_bf16
+                                            << " rows=" << rows << " range=[" << begin << "," << end << ")");
+            std::vector<float> output(static_cast<size_t>(rows * n_total + 2), sentinel);
+            shared::Int4GemmRange(w_ptr, scales.data(), bias.data(), scales_block_major, prepacked,
+                                  is_bf16, is_bf16, n_total, k, a_reordered.data(), rows,
+                                  output.data() + 1 + begin, n_total, begin, end, /*force_scalar=*/false);
+            EXPECT_EQ(output.front(), sentinel);
+            EXPECT_EQ(output.back(), sentinel);
+            for (int64_t row = 0; row < rows; ++row) {
+              for (int64_t col = 0; col < n_total; ++col) {
+                const size_t idx = static_cast<size_t>(row * n_total + col);
+                if (col >= begin && col < end) {
+                  EXPECT_NEAR(output[idx + 1], expected[idx], 1e-5f);
+                } else {
+                  EXPECT_EQ(output[idx + 1], sentinel);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
 }
 
 TEST(QMoESharedLayoutTest, Avx2BFloat16AndHalfConversionMatchScalarIncludingNaNs) {
   if (!shared::CpuHasAvx2FmaF16c()) GTEST_SKIP() << "AVX2+FMA+F16C kernels are not available";
+  shared::ScopedDisableAvx512ForTesting disable_avx512;
+  ASSERT_FALSE(shared::CpuHasAvx512());
+  ASSERT_TRUE(shared::CpuHasAvx2FmaF16c());
   const std::array<uint32_t, 18> patterns{
       0x00000000, 0x80000000, 0x3F800000, 0xBF800000, 0x3F808000, 0x3F818000,
       0x00000001, 0x00008000, 0x00018000, 0x7F7FFFFF, 0x7F800000, 0xFF800000,
@@ -325,10 +393,47 @@ TEST(QMoESharedLayoutTest, Avx2BFloat16AndHalfConversionMatchScalarIncludingNaNs
     }
   }
 
-  shared::FloatToHalfBitsRow(input.data(), scalar_fp16.data(), 10, true);
-  shared::FloatToHalfBitsRow(input.data(), simd_fp16.data(), 10, false);
-  for (size_t i = 0; i < 10; ++i) {
-    EXPECT_EQ(simd_fp16[i], scalar_fp16[i]);
+  // F16C preserves top NaN payload bits whereas the scalar converter canonicalizes NaNs to 0x7E00 (sign preserved).
+  shared::FloatToHalfBitsRow(input.data(), scalar_fp16.data(), input.size(), true);
+  shared::FloatToHalfBitsRow(input.data(), simd_fp16.data(), input.size(), false);
+  for (size_t i = 0; i < input.size(); ++i) {
+    if (std::isnan(input[i])) {
+      EXPECT_TRUE(std::isnan(shared::HalfToFloat(scalar_fp16[i]))) << i;
+      EXPECT_TRUE(std::isnan(shared::HalfToFloat(simd_fp16[i]))) << i;
+    } else {
+      EXPECT_EQ(simd_fp16[i], scalar_fp16[i]) << i;
+    }
+  }
+  std::array<float, 36> roundtrip_scalar_fp16{}, roundtrip_simd_fp16{};
+  shared::HalfBitsToFloatRow(scalar_fp16.data(), roundtrip_scalar_fp16.data(), scalar_fp16.size(), true);
+  shared::HalfBitsToFloatRow(simd_fp16.data(), roundtrip_simd_fp16.data(), simd_fp16.size(), false);
+  for (size_t i = 0; i < input.size(); ++i) {
+    if (std::isnan(roundtrip_scalar_fp16[i])) {
+      EXPECT_TRUE(std::isnan(roundtrip_simd_fp16[i])) << i;
+    } else {
+      EXPECT_EQ(roundtrip_simd_fp16[i], roundtrip_scalar_fp16[i]) << i;
+    }
+  }
+
+  std::vector<uint16_t> all_half_bits(65536);
+  for (size_t i = 0; i < all_half_bits.size(); ++i) {
+    all_half_bits[i] = static_cast<uint16_t>(i);
+  }
+  std::vector<float> all_scalar_fp16(all_half_bits.size()), all_simd_fp16(all_half_bits.size());
+  shared::HalfBitsToFloatRow(all_half_bits.data(), all_scalar_fp16.data(),
+                             static_cast<int64_t>(all_half_bits.size()), true);
+  shared::HalfBitsToFloatRow(all_half_bits.data(), all_simd_fp16.data(),
+                             static_cast<int64_t>(all_half_bits.size()), false);
+  for (size_t i = 0; i < all_half_bits.size(); ++i) {
+    if (std::isnan(all_scalar_fp16[i])) {
+      EXPECT_TRUE(std::isnan(all_simd_fp16[i])) << i;
+    } else {
+      uint32_t scalar_bits = 0;
+      uint32_t simd_bits = 0;
+      std::memcpy(&scalar_bits, &all_scalar_fp16[i], sizeof(uint32_t));
+      std::memcpy(&simd_bits, &all_simd_fp16[i], sizeof(uint32_t));
+      EXPECT_EQ(simd_bits, scalar_bits) << i;
+    }
   }
 }
 
@@ -374,6 +479,47 @@ TEST(QMoESharedLayoutTest, Avx2Int4Fp16BoundariesMatchScalarForPartialRanges) {
       EXPECT_EQ(actual.back(), sentinel);
     }
   }
+}
+
+TEST(QMoESharedLayoutTest, Avx512Int4SwiGluLimitPreservesNaNLikeScalar) {
+  if (!shared::CpuHasAvx512()) GTEST_SKIP() << "AVX-512 kernels are not available";
+  constexpr int64_t hidden = 64;
+  constexpr int64_t inter = 64;
+  constexpr int64_t n_total = 2 * inter;
+  constexpr uint16_t kHalfNaN = 0x7E00;
+  // With a zero input, each FC1 column equals its bias, so the bias feeds gate (even) and up (odd) directly.
+  // Pairs cover NaN gate, NaN up, both NaN, and finite values on either side of the limit.
+  const std::array<std::pair<float, float>, 8> pairs{{{0.0f, 0.0f}, {1.5f, -3.0f}, {20.0f, -20.0f}, {-20.0f, 20.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {6.5f, 7.5f}}};
+  std::vector<uint8_t> weights(static_cast<size_t>(n_total * hidden / 2), 0x88);
+  std::vector<uint16_t> scales(static_cast<size_t>(n_total * hidden / shared::kBlockSize), shared::FloatToHalf(1.0f));
+  std::vector<uint16_t> bias(static_cast<size_t>(n_total));
+  for (int64_t j = 0; j < inter; ++j) {
+    const size_t p = static_cast<size_t>(j) % pairs.size();
+    bias[static_cast<size_t>(2 * j)] = (p == 4 || p == 6) ? kHalfNaN : shared::FloatToHalf(pairs[p].first);
+    bias[static_cast<size_t>(2 * j + 1)] = (p == 5 || p == 6) ? kHalfNaN : shared::FloatToHalf(pairs[p].second);
+  }
+  shared::Int4ExpertView view{};
+  view.fc1_weights = weights.data();
+  view.fc1_scales = scales.data();
+  view.fc1_bias = bias.data();
+  view.weights_are_prepacked = true;
+  const shared::SwiGluParams swiglu{1.702f, 1.0f, 7.0f};
+  std::vector<float> input(static_cast<size_t>(hidden), 0.0f);
+  std::vector<float> scalar(static_cast<size_t>(inter)), simd(static_cast<size_t>(inter));
+  shared::Int4Fc1SwiGluRange(hidden, inter, view, input.data(), 1, swiglu, scalar.data(), 0, n_total,
+                             /*force_scalar=*/true, /*bf16_boundaries=*/false, /*fp16_boundaries=*/false);
+  shared::Int4Fc1SwiGluRange(hidden, inter, view, input.data(), 1, swiglu, simd.data(), 0, n_total,
+                             /*force_scalar=*/false, /*bf16_boundaries=*/false, /*fp16_boundaries=*/false);
+  int nan_count = 0;
+  for (size_t i = 0; i < scalar.size(); ++i) {
+    if (std::isnan(scalar[i])) {
+      ++nan_count;
+      EXPECT_TRUE(std::isnan(simd[i])) << "index " << i << " simd=" << simd[i];
+    } else {
+      EXPECT_NEAR(simd[i], scalar[i], 1e-5f * (std::fabs(scalar[i]) + 1.0f)) << "index " << i;
+    }
+  }
+  EXPECT_EQ(nan_count, 3 * static_cast<int>(inter / pairs.size()));
 }
 
 TEST(QMoESharedLayoutTest, Avx512BFloat16ConversionMatchesScalarIncludingNaNs) {
@@ -1117,6 +1263,398 @@ TEST(QMoESharedLayoutTest, PromoteCleanPrivateMappingAndParallelChunkedLoadPrese
   close(fd);
   std::filesystem::remove(tmp_path);
 }
+
+TEST(QMoESharedLayoutTest, ReadyFirstFusedColdExpertGroupCoversMixedHitsMissesDuplicatesAndFailures) {
+  struct TestPaddedAtomicInt {
+    alignas(64) std::atomic<int> value{0};
+  };
+  constexpr int kReadyDoneVal = shared::FileExpertStore::kLoadChunksPerExpert + 1;
+
+  const long page_size_raw = sysconf(_SC_PAGESIZE);
+  ASSERT_GT(page_size_raw, 0);
+  const size_t page_size = static_cast<size_t>(page_size_raw);
+  constexpr int64_t kNumExperts = 6;
+  constexpr int64_t kScaleRows = 16;
+  constexpr int64_t kScaleCols = 8;
+  const size_t w0_bytes = page_size * 2;
+  const size_t w1_bytes = page_size;
+  const size_t s_bytes = static_cast<size_t>(kScaleRows * kScaleCols) * sizeof(uint16_t);
+  const size_t stride =
+      ((w0_bytes + w1_bytes + s_bytes + shared::kBankAlignment - 1) / shared::kBankAlignment) *
+      shared::kBankAlignment;
+
+  const auto tmp_path = std::filesystem::temp_directory_path() / "ort_qmoe_ready_first_fused_group_test.bin";
+  const size_t file_bytes = static_cast<size_t>(kNumExperts) * w0_bytes;
+  {
+    std::vector<uint8_t> raw(file_bytes);
+    for (int64_t e = 0; e < kNumExperts; ++e) {
+      std::fill(raw.begin() + static_cast<ptrdiff_t>(e * w0_bytes),
+                raw.begin() + static_cast<ptrdiff_t>((e + 1) * w0_bytes),
+                static_cast<uint8_t>(10 + e));
+    }
+    std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(out.is_open());
+    out.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+  }
+
+  const int fd = open(tmp_path.c_str(), O_RDONLY | O_CLOEXEC);
+  ASSERT_GE(fd, 0);
+  void* mapped = mmap(nullptr, file_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+  ASSERT_NE(mapped, MAP_FAILED);
+  ASSERT_TRUE(moe_offload::PromoteFileMappingToSharedReadOnly(mapped, file_bytes));
+
+  std::vector<uint8_t> w1_backing(static_cast<size_t>(kNumExperts) * w1_bytes);
+  for (int64_t e = 0; e < kNumExperts; ++e) {
+    std::fill(w1_backing.begin() + static_cast<ptrdiff_t>(e * w1_bytes),
+              w1_backing.begin() + static_cast<ptrdiff_t>((e + 1) * w1_bytes),
+              static_cast<uint8_t>(40 + e));
+  }
+  std::vector<uint16_t> s_backing(static_cast<size_t>(kNumExperts * kScaleRows * kScaleCols), 3U);
+
+  const shared::FileExpertStore::MappedBank banks[]{
+      {mapped, w0_bytes, 0, nullptr, 0},
+      {w1_backing.data(), w1_bytes, w0_bytes, nullptr, 0},
+      {s_backing.data(), s_bytes, w0_bytes + w1_bytes, nullptr, 0}};
+
+  auto run_parallel_serial = [](ptrdiff_t total, auto&& fn) {
+    for (ptrdiff_t t = 0; t < total; ++t) {
+      fn(t);
+    }
+  };
+
+  auto run_parallel_pool = [](ptrdiff_t total, auto&& fn) {
+    std::atomic<ptrdiff_t> next_task{0};
+    constexpr int kWorkers = 4;
+    std::vector<std::thread> workers;
+    workers.reserve(kWorkers - 1);
+    auto worker_loop = [&]() {
+      while (true) {
+        const ptrdiff_t t = next_task.fetch_add(1, std::memory_order_relaxed);
+        if (t >= total) break;
+        fn(t);
+      }
+    };
+    for (int w = 0; w < kWorkers - 1; ++w) {
+      workers.emplace_back(worker_loop);
+    }
+    worker_loop();
+    for (auto& th : workers) {
+      th.join();
+    }
+  };
+
+  auto expect_stage_order = [](const std::vector<std::pair<int, int>>& trace,
+                               const std::vector<int>& expected_slots, int tasks_per_slot) {
+    ASSERT_EQ(trace.size(), expected_slots.size() * static_cast<size_t>(tasks_per_slot));
+    size_t idx = 0;
+    for (int slot : expected_slots) {
+      for (int tile = 0; tile < tasks_per_slot; ++tile, ++idx) {
+        EXPECT_EQ(trace[idx].first, slot) << "idx=" << idx;
+        EXPECT_EQ(trace[idx].second, tile) << "idx=" << idx;
+      }
+    }
+  };
+
+  // 1a. Deterministic serial verification of FC1 and FC2 (slot, col_tile) dispatch order across
+  // mixed {0 (miss), 2 (hit), 1 (miss), 3 (hit)} -> {1, 3, 0, 2}, all-hit -> {0, 1, 2, 3},
+  // and 4-slot all-miss -> {0, 1, 2, 3}:
+  {
+    constexpr int kFc1Tasks = 4;
+    constexpr int kFc2Tasks = 2;
+    const int32_t group_experts[4] = {0, 2, 1, 3};
+
+    // Mixed ready/miss group (ready_slot = {0, 1, 0, 1}):
+    {
+      shared::FileExpertStore store;
+      ASSERT_TRUE(store.InitializeMapped(banks, std::size(banks), kNumExperts, stride, /*cache_slots=*/4));
+      shared::ExpertBlockLease seed{};
+      ASSERT_TRUE(store.AcquireReady(2, &seed));
+      store.ReleaseLease(2);
+      ASSERT_TRUE(store.AcquireReady(3, &seed));
+      store.ReleaseLease(3);
+
+      std::array<shared::ExpertBlockLease, 4> leases{};
+      std::array<uint8_t, 4> lease_held{{0, 0, 0, 0}};
+      std::array<uint8_t*, 4> slot_load_dst{{nullptr, nullptr, nullptr, nullptr}};
+      std::vector<int> miss_load_slots;
+      std::array<TestPaddedAtomicInt, 4> slot_ready{};
+      std::array<TestPaddedAtomicInt, 4> fc1_done{};
+      for (int s = 0; s < 4; ++s) {
+        slot_ready[static_cast<size_t>(s)].value.store(kReadyDoneVal, std::memory_order_relaxed);
+        fc1_done[static_cast<size_t>(s)].value.store(0, std::memory_order_relaxed);
+        if (store.TryAcquireCached(group_experts[s], &leases[static_cast<size_t>(s)])) {
+          lease_held[static_cast<size_t>(s)] = 1;
+        } else {
+          ASSERT_EQ(store.BeginLoadExpert(group_experts[s], &slot_load_dst[static_cast<size_t>(s)],
+                                          &leases[static_cast<size_t>(s)]),
+                    1);
+          lease_held[static_cast<size_t>(s)] = 1;
+          slot_ready[static_cast<size_t>(s)].value.store(0, std::memory_order_relaxed);
+          miss_load_slots.push_back(s);
+        }
+      }
+
+      std::vector<std::pair<int, int>> fc1_trace;
+      std::vector<std::pair<int, int>> fc2_trace;
+      ASSERT_TRUE(shared::RunReadyFirstFusedColdExpertGroup<64>(
+          store, 4, group_experts, miss_load_slots.data(), miss_load_slots.size(), slot_load_dst.data(),
+          leases.data(), lease_held.data(), kFc1Tasks, kFc2Tasks, slot_ready.data(), fc1_done.data(),
+          [](int, const shared::ExpertBlockLease&) {},
+          [&](int slot, int col_tile) { fc1_trace.emplace_back(slot, col_tile); },
+          [&](int slot, int col_tile) { fc2_trace.emplace_back(slot, col_tile); },
+          run_parallel_serial));
+      expect_stage_order(fc1_trace, {1, 3, 0, 2}, kFc1Tasks);
+      expect_stage_order(fc2_trace, {1, 3, 0, 2}, kFc2Tasks);
+
+      // Homogeneous all-ready group ({1, 1, 1, 1}) preserves identity slot order {0, 1, 2, 3}:
+      fc1_trace.clear();
+      fc2_trace.clear();
+      for (int s = 0; s < 4; ++s) {
+        slot_ready[static_cast<size_t>(s)].value.store(kReadyDoneVal, std::memory_order_relaxed);
+        fc1_done[static_cast<size_t>(s)].value.store(0, std::memory_order_relaxed);
+      }
+      ASSERT_TRUE(shared::RunReadyFirstFusedColdExpertGroup<64>(
+          store, 4, group_experts, nullptr, 0, slot_load_dst.data(),
+          leases.data(), lease_held.data(), kFc1Tasks, kFc2Tasks, slot_ready.data(), fc1_done.data(),
+          [](int, const shared::ExpertBlockLease&) {},
+          [&](int slot, int col_tile) { fc1_trace.emplace_back(slot, col_tile); },
+          [&](int slot, int col_tile) { fc2_trace.emplace_back(slot, col_tile); },
+          run_parallel_serial));
+      expect_stage_order(fc1_trace, {0, 1, 2, 3}, kFc1Tasks);
+      expect_stage_order(fc2_trace, {0, 1, 2, 3}, kFc2Tasks);
+      for (int s = 0; s < 4; ++s) {
+        if (lease_held[static_cast<size_t>(s)]) store.ReleaseLease(group_experts[s]);
+      }
+      store.Shutdown();
+    }
+
+    // Homogeneous all-miss group ({0, 0, 0, 0}) preserves identity slot order {0, 1, 2, 3}:
+    {
+      shared::FileExpertStore store;
+      ASSERT_TRUE(store.InitializeMapped(banks, std::size(banks), kNumExperts, stride, /*cache_slots=*/4));
+      std::array<shared::ExpertBlockLease, 4> leases{};
+      std::array<uint8_t, 4> lease_held{{0, 0, 0, 0}};
+      std::array<uint8_t*, 4> slot_load_dst{{nullptr, nullptr, nullptr, nullptr}};
+      std::vector<int> miss_load_slots;
+      std::array<TestPaddedAtomicInt, 4> slot_ready{};
+      std::array<TestPaddedAtomicInt, 4> fc1_done{};
+      for (int s = 0; s < 4; ++s) {
+        ASSERT_EQ(store.BeginLoadExpert(group_experts[s], &slot_load_dst[static_cast<size_t>(s)],
+                                        &leases[static_cast<size_t>(s)]),
+                  1);
+        lease_held[static_cast<size_t>(s)] = 1;
+        slot_ready[static_cast<size_t>(s)].value.store(0, std::memory_order_relaxed);
+        fc1_done[static_cast<size_t>(s)].value.store(0, std::memory_order_relaxed);
+        miss_load_slots.push_back(s);
+      }
+
+      std::vector<std::pair<int, int>> fc1_trace;
+      std::vector<std::pair<int, int>> fc2_trace;
+      ASSERT_TRUE(shared::RunReadyFirstFusedColdExpertGroup<64>(
+          store, 4, group_experts, miss_load_slots.data(), miss_load_slots.size(), slot_load_dst.data(),
+          leases.data(), lease_held.data(), kFc1Tasks, kFc2Tasks, slot_ready.data(), fc1_done.data(),
+          [](int, const shared::ExpertBlockLease&) {},
+          [&](int slot, int col_tile) { fc1_trace.emplace_back(slot, col_tile); },
+          [&](int slot, int col_tile) { fc2_trace.emplace_back(slot, col_tile); },
+          run_parallel_serial));
+      expect_stage_order(fc1_trace, {0, 1, 2, 3}, kFc1Tasks);
+      expect_stage_order(fc2_trace, {0, 1, 2, 3}, kFc2Tasks);
+      for (int s = 0; s < 4; ++s) {
+        if (lease_held[static_cast<size_t>(s)]) store.ReleaseLease(group_experts[s]);
+      }
+      store.Shutdown();
+    }
+  }
+
+  // 1b. Threaded mixed group {0 (miss), 2 (hit), 1 (miss), 3 (hit)}:
+  // Verify stable ready-first slot ordering {1, 3, 0, 2} and exact per-slot outputs under concurrency.
+  {
+    shared::FileExpertStore store;
+    ASSERT_TRUE(store.InitializeMapped(banks, std::size(banks), kNumExperts, stride, /*cache_slots=*/4));
+    shared::ExpertBlockLease seed{};
+    ASSERT_TRUE(store.AcquireReady(2, &seed));
+    store.ReleaseLease(2);
+    ASSERT_TRUE(store.AcquireReady(3, &seed));
+    store.ReleaseLease(3);
+
+    const int32_t group_experts[4] = {0, 2, 1, 3};
+    std::array<shared::ExpertBlockLease, 4> leases{};
+    std::array<uint8_t, 4> lease_held{{0, 0, 0, 0}};
+    std::array<uint8_t*, 4> slot_load_dst{{nullptr, nullptr, nullptr, nullptr}};
+    std::vector<int> miss_load_slots;
+    std::array<TestPaddedAtomicInt, 4> slot_ready{};
+    std::array<TestPaddedAtomicInt, 4> fc1_done{};
+
+    for (int s = 0; s < 4; ++s) {
+      slot_ready[static_cast<size_t>(s)].value.store(kReadyDoneVal, std::memory_order_relaxed);
+      fc1_done[static_cast<size_t>(s)].value.store(0, std::memory_order_relaxed);
+      if (store.TryAcquireCached(group_experts[s], &leases[static_cast<size_t>(s)])) {
+        lease_held[static_cast<size_t>(s)] = 1;
+      } else {
+        ASSERT_EQ(store.BeginLoadExpert(group_experts[s], &slot_load_dst[static_cast<size_t>(s)],
+                                        &leases[static_cast<size_t>(s)]),
+                  1);
+        lease_held[static_cast<size_t>(s)] = 1;
+        slot_ready[static_cast<size_t>(s)].value.store(0, std::memory_order_relaxed);
+        miss_load_slots.push_back(s);
+      }
+    }
+    std::array<int, 4> order{};
+    int ready_count = 0;
+    EXPECT_TRUE(shared::BuildReadyFirstSlotOrder(4, slot_ready.data(), kReadyDoneVal, order.data(), &ready_count));
+    EXPECT_EQ(ready_count, 2);
+    EXPECT_EQ(order[0], 1);
+    EXPECT_EQ(order[1], 3);
+    EXPECT_EQ(order[2], 0);
+    EXPECT_EQ(order[3], 2);
+
+    constexpr int kFc1Tasks = 4;
+    constexpr int kFc2Tasks = 2;
+    std::array<std::atomic<int>, 4> slot_sum{{0, 0, 0, 0}};
+    ASSERT_TRUE(shared::RunReadyFirstFusedColdExpertGroup<64>(
+        store, 4, group_experts, miss_load_slots.data(), miss_load_slots.size(), slot_load_dst.data(),
+        leases.data(), lease_held.data(), kFc1Tasks, kFc2Tasks, slot_ready.data(), fc1_done.data(),
+        [](int, const shared::ExpertBlockLease&) {},
+        [&](int slot, int /*col_tile*/) {
+          slot_sum[static_cast<size_t>(slot)].fetch_add(
+              leases[static_cast<size_t>(slot)].data[0], std::memory_order_relaxed);
+        },
+        [&](int slot, int /*col_tile*/) {
+          EXPECT_EQ(fc1_done[static_cast<size_t>(slot)].value.load(std::memory_order_acquire), kFc1Tasks);
+          slot_sum[static_cast<size_t>(slot)].fetch_add(
+              leases[static_cast<size_t>(slot)].data[w0_bytes], std::memory_order_relaxed);
+        },
+        run_parallel_pool));
+    EXPECT_EQ(slot_sum[0].load(), kFc1Tasks * 10 + kFc2Tasks * 40);
+    EXPECT_EQ(slot_sum[1].load(), kFc1Tasks * 12 + kFc2Tasks * 42);
+    EXPECT_EQ(slot_sum[2].load(), kFc1Tasks * 11 + kFc2Tasks * 41);
+    EXPECT_EQ(slot_sum[3].load(), kFc1Tasks * 13 + kFc2Tasks * 43);
+
+    // 2. All hits on {0, 2, 1, 3} now that all 4 are cached:
+    miss_load_slots.clear();
+    for (int s = 0; s < 4; ++s) {
+      slot_ready[static_cast<size_t>(s)].value.store(kReadyDoneVal, std::memory_order_relaxed);
+      fc1_done[static_cast<size_t>(s)].value.store(0, std::memory_order_relaxed);
+      slot_sum[static_cast<size_t>(s)].store(0, std::memory_order_relaxed);
+    }
+    EXPECT_FALSE(shared::BuildReadyFirstSlotOrder(4, slot_ready.data(), kReadyDoneVal, order.data(), &ready_count));
+    EXPECT_EQ(ready_count, 4);
+    ASSERT_TRUE(shared::RunReadyFirstFusedColdExpertGroup<64>(
+        store, 4, group_experts, nullptr, 0, slot_load_dst.data(),
+        leases.data(), lease_held.data(), kFc1Tasks, kFc2Tasks, slot_ready.data(), fc1_done.data(),
+        [](int, const shared::ExpertBlockLease&) {},
+        [&](int slot, int /*col_tile*/) {
+          slot_sum[static_cast<size_t>(slot)].fetch_add(
+              leases[static_cast<size_t>(slot)].data[0], std::memory_order_relaxed);
+        },
+        [&](int slot, int /*col_tile*/) {
+          slot_sum[static_cast<size_t>(slot)].fetch_add(
+              leases[static_cast<size_t>(slot)].data[w0_bytes], std::memory_order_relaxed);
+        },
+        run_parallel_pool));
+    EXPECT_EQ(slot_sum[0].load(), kFc1Tasks * 10 + kFc2Tasks * 40);
+    EXPECT_EQ(slot_sum[3].load(), kFc1Tasks * 13 + kFc2Tasks * 43);
+    for (int s = 0; s < 4; ++s) {
+      if (lease_held[static_cast<size_t>(s)]) store.ReleaseLease(group_experts[s]);
+    }
+
+    // 3. All misses + duplicate expert {4 (miss), 5 (miss), 4 (dup miss)}:
+    const int32_t dup_miss_group[3] = {4, 5, 4};
+    lease_held = {{0, 0, 0}};
+    miss_load_slots.clear();
+    for (int s = 0; s < 3; ++s) {
+      fc1_done[static_cast<size_t>(s)].value.store(0, std::memory_order_relaxed);
+      slot_ready[static_cast<size_t>(s)].value.store(0, std::memory_order_relaxed);
+      slot_sum[static_cast<size_t>(s)].store(0, std::memory_order_relaxed);
+    }
+    ASSERT_EQ(store.BeginLoadExpert(4, &slot_load_dst[0], &leases[0]), 1);
+    lease_held[0] = 1;
+    miss_load_slots.push_back(0);
+    ASSERT_EQ(store.BeginLoadExpert(5, &slot_load_dst[1], &leases[1]), 1);
+    lease_held[1] = 1;
+    miss_load_slots.push_back(1);
+    leases[2] = leases[0];
+    EXPECT_FALSE(shared::BuildReadyFirstSlotOrder(3, slot_ready.data(), kReadyDoneVal, order.data(), &ready_count));
+    EXPECT_EQ(ready_count, 0);
+    std::atomic<int> ready_cb_count{0};
+    ASSERT_TRUE(shared::RunReadyFirstFusedColdExpertGroup<64>(
+        store, 3, dup_miss_group, miss_load_slots.data(), miss_load_slots.size(), slot_load_dst.data(),
+        leases.data(), lease_held.data(), kFc1Tasks, kFc2Tasks, slot_ready.data(), fc1_done.data(),
+        [&](int /*s*/, const shared::ExpertBlockLease&) {
+          ready_cb_count.fetch_add(1, std::memory_order_relaxed);
+        },
+        [&](int slot, int /*col_tile*/) {
+          slot_sum[static_cast<size_t>(slot)].fetch_add(
+              leases[static_cast<size_t>(slot)].data[0], std::memory_order_relaxed);
+        },
+        [&](int slot, int /*col_tile*/) {
+          slot_sum[static_cast<size_t>(slot)].fetch_add(
+              leases[static_cast<size_t>(slot)].data[w0_bytes], std::memory_order_relaxed);
+        },
+        run_parallel_pool));
+    EXPECT_EQ(ready_cb_count.load(), 3);
+    EXPECT_EQ(slot_sum[0].load(), kFc1Tasks * 14 + kFc2Tasks * 44);
+    EXPECT_EQ(slot_sum[1].load(), kFc1Tasks * 15 + kFc2Tasks * 45);
+    EXPECT_EQ(slot_sum[2].load(), kFc1Tasks * 14 + kFc2Tasks * 44);
+    for (int s = 0; s < 3; ++s) {
+      if (lease_held[static_cast<size_t>(s)]) store.ReleaseLease(dup_miss_group[s]);
+    }
+    store.Shutdown();
+  }
+
+  // 4. Load failure on truncated backing file rolls back failed slot and unblocks workers without deadlock:
+  {
+    shared::FileExpertStore store;
+    ASSERT_TRUE(store.InitializeMapped(banks, std::size(banks), kNumExperts, stride, /*cache_slots=*/2));
+    shared::ExpertBlockLease seed{};
+    ASSERT_TRUE(store.AcquireReady(0, &seed));
+    store.ReleaseLease(0);
+
+    {
+      std::ofstream trunc_out(tmp_path, std::ios::binary | std::ios::trunc);
+      ASSERT_TRUE(trunc_out.is_open());
+      std::vector<uint8_t> short_raw(w0_bytes, 10U);
+      trunc_out.write(reinterpret_cast<const char*>(short_raw.data()),
+                      static_cast<std::streamsize>(short_raw.size()));
+    }
+
+    const int32_t bad_group[2] = {5, 0};
+    std::array<shared::ExpertBlockLease, 2> leases{};
+    std::array<uint8_t, 2> lease_held{{0, 0}};
+    std::array<uint8_t*, 2> slot_load_dst{{nullptr, nullptr}};
+    std::array<TestPaddedAtomicInt, 2> slot_ready{};
+    std::array<TestPaddedAtomicInt, 2> fc1_done{};
+    ASSERT_EQ(store.BeginLoadExpert(5, &slot_load_dst[0], &leases[0]), 1);
+    lease_held[0] = 1;
+    slot_ready[0].value.store(0, std::memory_order_relaxed);
+    ASSERT_TRUE(store.TryAcquireCached(0, &leases[1]));
+    lease_held[1] = 1;
+    slot_ready[1].value.store(kReadyDoneVal, std::memory_order_relaxed);
+    const int miss_slot = 0;
+
+    EXPECT_FALSE(shared::RunReadyFirstFusedColdExpertGroup<64>(
+        store, 2, bad_group, &miss_slot, 1, slot_load_dst.data(),
+        leases.data(), lease_held.data(), 4, 2, slot_ready.data(), fc1_done.data(),
+        [](int, const shared::ExpertBlockLease&) {},
+        [&](int slot, int /*col_tile*/) {
+          EXPECT_NE(slot, 0);
+        },
+        [&](int slot, int /*col_tile*/) {
+          EXPECT_NE(slot, 0);
+        },
+        run_parallel_pool));
+    EXPECT_EQ(lease_held[0], 0);
+    EXPECT_EQ(lease_held[1], 1);
+    store.ReleaseLease(0);
+    EXPECT_FALSE(store.TryAcquireCached(5, &seed));
+    EXPECT_TRUE(store.Evict(0));
+    store.Shutdown();
+  }
+
+  munmap(mapped, file_bytes);
+  close(fd);
+  std::filesystem::remove(tmp_path);
+}
 #endif
 
 TEST(QMoESharedLayoutTest, CanonicalInt4ExpertViewMatchesReferenceAcrossPrepackedRawFp16AndBf16) {
@@ -1197,30 +1735,49 @@ TEST(QMoESharedLayoutTest, CanonicalInt4ExpertViewMatchesReferenceAcrossPrepacke
 
   for (bool prepacked : {true, false}) {
     for (bool is_bf16 : {false, true}) {
-      shared::Int4ExpertView view{};
-      view.fc1_weights = prepacked ? fc1_sm80.data() : fc1_raw.data();
-      view.fc1_scales = is_bf16 ? fc1_s_bf16.data() : fc1_s_fp16.data();
-      view.fc1_bias = is_bf16 ? fc1_b_bf16.data() : fc1_b_fp16.data();
-      view.fc2_weights = prepacked ? fc2_sm80.data() : fc2_raw.data();
-      view.fc2_scales = is_bf16 ? fc2_s_bf16.data() : fc2_s_fp16.data();
-      view.fc2_bias = is_bf16 ? fc2_b_bf16.data() : fc2_b_fp16.data();
-      view.scales_are_block_major = false;
-      view.weights_are_prepacked = prepacked;
-      view.scale_is_bf16 = is_bf16;
-      view.bias_is_bf16 = is_bf16;
+      for (bool apply_fc2_bias : {true, false}) {
+        for (int64_t m_rows : {int64_t{1}, int64_t{2}, int64_t{3}, int64_t{4}, rows}) {
+          shared::Int4ExpertView view{};
+          view.fc1_weights = prepacked ? fc1_sm80.data() : fc1_raw.data();
+          view.fc1_scales = is_bf16 ? fc1_s_bf16.data() : fc1_s_fp16.data();
+          view.fc1_bias = is_bf16 ? fc1_b_bf16.data() : fc1_b_fp16.data();
+          view.fc2_weights = prepacked ? fc2_sm80.data() : fc2_raw.data();
+          view.fc2_scales = is_bf16 ? fc2_s_bf16.data() : fc2_s_fp16.data();
+          view.fc2_bias = is_bf16 ? fc2_b_bf16.data() : fc2_b_fp16.data();
+          view.scales_are_block_major = false;
+          view.weights_are_prepacked = prepacked;
+          view.scale_is_bf16 = is_bf16;
+          view.bias_is_bf16 = is_bf16;
 
-      std::vector<float> out_scalar(static_cast<size_t>(rows * hidden));
-      std::vector<float> out_simd(static_cast<size_t>(rows * hidden));
-      ASSERT_TRUE(shared::Int4ExpertForward(hidden, inter, view, x.data(), rows, swiglu, out_scalar.data(),
-                                            /*force_scalar=*/true, /*apply_fc2_bias=*/true,
-                                            /*bf16_boundaries=*/is_bf16, /*fp16_boundaries=*/!is_bf16));
-      ASSERT_TRUE(shared::Int4ExpertForward(hidden, inter, view, x.data(), rows, swiglu, out_simd.data(),
-                                            /*force_scalar=*/false, /*apply_fc2_bias=*/true,
-                                            /*bf16_boundaries=*/is_bf16, /*fp16_boundaries=*/!is_bf16));
-      for (size_t i = 0; i < out_scalar.size(); ++i) {
-        EXPECT_NEAR(out_simd[i], out_scalar[i], 1e-5f) << "prepacked=" << prepacked << " bf16=" << is_bf16 << " i=" << i;
-        if (!is_bf16) {
-          EXPECT_NEAR(out_scalar[i], ref_blk_out[i], 2e-3f) << "prepacked=" << prepacked << " i=" << i;
+          std::vector<float> out_scalar(static_cast<size_t>(m_rows * hidden));
+          std::vector<float> out_simd(static_cast<size_t>(m_rows * hidden));
+          ASSERT_TRUE(shared::Int4ExpertForward(hidden, inter, view, x.data(), m_rows, swiglu, out_scalar.data(),
+                                                /*force_scalar=*/true, /*apply_fc2_bias=*/apply_fc2_bias,
+                                                /*bf16_boundaries=*/is_bf16, /*fp16_boundaries=*/!is_bf16));
+          ASSERT_TRUE(shared::Int4ExpertForward(hidden, inter, view, x.data(), m_rows, swiglu, out_simd.data(),
+                                                /*force_scalar=*/false, /*apply_fc2_bias=*/apply_fc2_bias,
+                                                /*bf16_boundaries=*/is_bf16, /*fp16_boundaries=*/!is_bf16));
+          for (size_t i = 0; i < out_scalar.size(); ++i) {
+            EXPECT_NEAR(out_simd[i], out_scalar[i], 1e-5f)
+                << "prepacked=" << prepacked << " bf16=" << is_bf16 << " bias=" << apply_fc2_bias << " m=" << m_rows << " i=" << i;
+            if (!is_bf16 && apply_fc2_bias && m_rows == rows) {
+              EXPECT_NEAR(out_scalar[i], ref_blk_out[i], 2e-3f) << "prepacked=" << prepacked << " i=" << i;
+            }
+          }
+          if (shared::CpuHasAvx512() && shared::CpuHasAvx2FmaF16c()) {
+            shared::ScopedDisableAvx512ForTesting disable_avx512;
+            ASSERT_FALSE(shared::CpuHasAvx512());
+            ASSERT_TRUE(shared::CpuHasAvx2FmaF16c());
+            std::vector<float> out_avx2(static_cast<size_t>(m_rows * hidden));
+            ASSERT_TRUE(shared::Int4ExpertForward(hidden, inter, view, x.data(), m_rows, swiglu, out_avx2.data(),
+                                                  /*force_scalar=*/false, /*apply_fc2_bias=*/apply_fc2_bias,
+                                                  /*bf16_boundaries=*/is_bf16, /*fp16_boundaries=*/!is_bf16));
+            for (size_t i = 0; i < out_scalar.size(); ++i) {
+              EXPECT_NEAR(out_avx2[i], out_scalar[i], 1e-5f)
+                  << "avx2 prepacked=" << prepacked << " bf16=" << is_bf16
+                  << " bias=" << apply_fc2_bias << " m=" << m_rows << " i=" << i;
+            }
+          }
         }
       }
     }
@@ -1473,7 +2030,7 @@ TEST(QMoESharedLayoutTest, IntegerDeferredScaleModesPreservePartialRanges) {
       for (int64_t block : {int64_t{32}, int64_t{64}, int64_t{128}}) {
         if (bits == 4 && block != 32) continue;  // The direct INT4 GEMM interface has block size 32.
         std::vector<uint16_t> scales(static_cast<size_t>(n * k / block), scale);
-        for (int64_t rows : {int64_t{1}, int64_t{3}, int64_t{8}}) {
+        for (int64_t rows : {int64_t{1}, int64_t{2}, int64_t{3}, int64_t{4}, int64_t{8}}) {
           std::vector<float> x(static_cast<size_t>(rows * k), 0.0f), reordered(x.size());
           for (int64_t r = 0; r < rows; ++r) {
             x[r * k] = 1024;
@@ -1481,22 +2038,28 @@ TEST(QMoESharedLayoutTest, IntegerDeferredScaleModesPreservePartialRanges) {
             shared::ReorderRawInt4ActivationRow(x.data() + r * k, reordered.data() + r * k, k);
           }
           for (bool deferred : {false, true}) {
-            for (bool scalar : {false, true}) {
-              for (auto [begin, end] : {std::pair<int64_t, int64_t>{0, n}, {1, 8}}) {
-                std::vector<float> out(static_cast<size_t>(rows * n), -999.0f);
-                if (bits == 3) {
-                  shared::Int3GemmRange(weights.data(), scales.data(), nullptr, block, bf16, bf16, n, k,
-                                        x.data(), rows, out.data() + begin, n, begin, end, scalar, deferred);
-                } else {
-                  shared::Int4GemmRange(weights.data(), scales.data(), nullptr, false, false, bf16, bf16, n, k,
-                                        reordered.data(), rows, out.data() + begin, n, begin, end, scalar, deferred);
-                }
-                for (int64_t r = 0; r < rows; ++r) {
-                  for (int64_t c = 0; c < n; ++c) {
-                    const float expected = c < begin || c >= end ? -999.0f : (deferred ? 0.0f : typed_expected);
-                    EXPECT_EQ(out[r * n + c], expected)
-                        << "bits=" << bits << " bf16=" << bf16 << " block=" << block
-                        << " rows=" << rows << " deferred=" << deferred << " scalar=" << scalar << " c=" << c;
+            for (bool disable_avx512 : {false, true}) {
+              if (disable_avx512 && !shared::CpuHasAvx2FmaF16c()) continue;
+              std::optional<shared::ScopedDisableAvx512ForTesting> avx512_guard;
+              if (disable_avx512) avx512_guard.emplace();
+              for (bool scalar : {false, true}) {
+                for (auto [begin, end] : {std::pair<int64_t, int64_t>{0, n}, {1, 8}}) {
+                  std::vector<float> out(static_cast<size_t>(rows * n), -999.0f);
+                  if (bits == 3) {
+                    shared::Int3GemmRange(weights.data(), scales.data(), nullptr, block, bf16, bf16, n, k,
+                                          x.data(), rows, out.data() + begin, n, begin, end, scalar, deferred);
+                  } else {
+                    shared::Int4GemmRange(weights.data(), scales.data(), nullptr, false, false, bf16, bf16, n, k,
+                                          reordered.data(), rows, out.data() + begin, n, begin, end, scalar, deferred);
+                  }
+                  for (int64_t r = 0; r < rows; ++r) {
+                    for (int64_t c = 0; c < n; ++c) {
+                      const float expected = c < begin || c >= end ? -999.0f : (deferred ? 0.0f : typed_expected);
+                      EXPECT_EQ(out[r * n + c], expected)
+                          << "bits=" << bits << " bf16=" << bf16 << " block=" << block
+                          << " rows=" << rows << " deferred=" << deferred
+                          << " disable_avx512=" << disable_avx512 << " scalar=" << scalar << " c=" << c;
+                    }
                   }
                 }
               }
@@ -1793,7 +2356,7 @@ TEST(QMoESharedLayoutTest, Int2ReorderedPositionAndGemmMatchIndependentReference
           }
           ref[static_cast<size_t>(n)] = static_cast<float>(col_acc);
         }
-        for (int64_t rows : {1, 2, 3, 5, shared::kMaxRowsPerCall}) {
+        for (int64_t rows : {1, 2, 3, 4, 5, shared::kMaxRowsPerCall}) {
           std::vector<float> activations(static_cast<size_t>(rows * k));
           const auto& row = prepacked ? a_prepacked : a_raw;
           for (int64_t r = 0; r < rows; ++r) {
@@ -1883,7 +2446,7 @@ TEST(QMoESharedLayoutTest, Int2GemmAndExpertRangesMatchScalarAcrossBlockSizesFp1
           view.weights_are_prepacked = prepacked;
 
           const shared::SwiGluParams swiglu{1.702f, 1.0f, 7.0f};
-          for (int64_t rows : {int64_t{1}, int64_t{2}, int64_t{5}, int64_t{shared::kMaxRowsPerCall}}) {
+          for (int64_t rows : {int64_t{1}, int64_t{2}, int64_t{3}, int64_t{4}, int64_t{5}, int64_t{shared::kMaxRowsPerCall}}) {
             std::vector<float> x(static_cast<size_t>(rows * hidden));
             for (size_t i = 0; i < x.size(); ++i) x[i] = (static_cast<int>(i % 19) - 9) / 32.0f;
 
@@ -2275,23 +2838,399 @@ TEST(QMoESharedLayoutTest, Int2SmallScalesAvoidUnscaledProductOverflow) {
   weights[0] = 0xa8;  // Column 0, K=0: centered code -2.
   std::array<uint16_t, columns> scales;
   scales.fill(shared::FloatToBFloat16(std::ldexp(1.0f, -125)));
-  std::array<float, k> input{};
-  for (bool scalar : {true, false}) {
-    // Scaling the weight first keeps both products finite, even when the unscaled product would overflow.
-    for (int exponent : {126, 127}) {
-      SCOPED_TRACE(::testing::Message() << "scalar=" << scalar << " exponent=" << exponent);
-      input[0] = std::ldexp(1.0f, exponent);
-      const double reference = -2.0 * static_cast<double>(input[0]) * std::ldexp(1.0, -125);
-      std::array<float, columns> output{};
-      shared::Int2GemmRange(weights.data(), scales.data(), nullptr, 64,
-                            /*scales_are_block_major=*/false, /*weights_are_prepacked=*/true,
-                            /*scale_is_bf16=*/true, /*bias_is_bf16=*/true,
-                            columns, k, input.data(), 1, output.data(), columns, 0, columns, scalar);
-      EXPECT_EQ(reference, exponent == 126 ? -4.0 : -8.0);
-      EXPECT_EQ(output[0], static_cast<float>(reference));
-      for (int64_t column = 1; column < columns; ++column) {
-        EXPECT_EQ(output[column], 0.0f);
+  std::array<float, shared::kMaxRowsPerCall * k> input{};
+  for (int64_t rows = 1; rows <= shared::kMaxRowsPerCall; ++rows) {
+    for (bool scalar : {true, false}) {
+      // Scaling the weight first keeps both products finite, even when the unscaled product would overflow.
+      for (int exponent : {126, 127}) {
+        SCOPED_TRACE(::testing::Message() << "rows=" << rows << " scalar=" << scalar << " exponent=" << exponent);
+        for (int64_t row = 0; row < rows; ++row) {
+          input[static_cast<size_t>(row * k)] = std::ldexp(1.0f, exponent);
+        }
+        const double reference = -2.0 * static_cast<double>(input[0]) * std::ldexp(1.0, -125);
+        std::array<float, shared::kMaxRowsPerCall * columns> output{};
+        shared::Int2GemmRange(weights.data(), scales.data(), nullptr, 64,
+                              /*scales_are_block_major=*/false, /*weights_are_prepacked=*/true,
+                              /*scale_is_bf16=*/true, /*bias_is_bf16=*/true,
+                              columns, k, input.data(), rows, output.data(), columns, 0, columns, scalar);
+        EXPECT_EQ(reference, exponent == 126 ? -4.0 : -8.0);
+        for (int64_t row = 0; row < rows; ++row) {
+          EXPECT_EQ(output[static_cast<size_t>(row * columns)], static_cast<float>(reference));
+          for (int64_t column = 1; column < columns; ++column) {
+            EXPECT_EQ(output[static_cast<size_t>(row * columns + column)], 0.0f);
+          }
+        }
       }
+    }
+  }
+}
+
+TEST(QMoESharedLayoutTest, Avx512MultiRowInt3AndInt4AndSwiGluReorderMatchScalar) {
+  auto to_bf16 = [](float f) -> uint16_t {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, sizeof(u));
+    return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+  };
+
+  constexpr int64_t H = 128, I = 64;
+  std::vector<float> row_src(static_cast<size_t>(H));
+  for (size_t i = 0; i < row_src.size(); ++i) {
+    row_src[i] = static_cast<float>(static_cast<int>(i % 29) - 14) * 0.0625f;
+  }
+  std::vector<float> got_r4(static_cast<size_t>(H)), ref_r4(static_cast<size_t>(H));
+  std::vector<float> got_r2(static_cast<size_t>(H)), ref_r2(static_cast<size_t>(H));
+  shared::SetDisableAvx512ForTesting(false);
+  shared::ReorderActivationRow(row_src.data(), got_r4.data(), H);
+  shared::ReorderInt2ActivationRow(row_src.data(), got_r2.data(), H);
+  shared::SetDisableAvx512ForTesting(true);
+  shared::ReorderActivationRow(row_src.data(), ref_r4.data(), H);
+  shared::ReorderInt2ActivationRow(row_src.data(), ref_r2.data(), H);
+  shared::SetDisableAvx512ForTesting(false);
+  EXPECT_EQ(got_r4, ref_r4);
+  EXPECT_EQ(got_r2, ref_r2);
+
+  // Exercises RT = 1..4 8-column AVX-512 tiling and 16-wide AVX-512 SwiGLU across INT2, INT3, and INT4.
+  std::vector<uint8_t> fc1_i2(static_cast<size_t>((2 * I * H) / 4));
+  std::vector<uint8_t> fc2_i2(static_cast<size_t>((H * I) / 4));
+  std::vector<uint8_t> fc1_i3(static_cast<size_t>((2 * I * H * 3) / 8));
+  std::vector<uint8_t> fc2_i3(static_cast<size_t>((H * I * 3) / 8));
+  std::vector<uint8_t> fc1_i4(static_cast<size_t>((2 * I * H) / 2));
+  std::vector<uint8_t> fc2_i4(static_cast<size_t>((H * I) / 2));
+  for (size_t i = 0; i < fc1_i4.size(); ++i) {
+    const uint8_t b = static_cast<uint8_t>((i * 73 + 19) & 0xFF);
+    if (i < fc1_i2.size()) fc1_i2[i] = b;
+    if (i < fc2_i2.size()) fc2_i2[i] = static_cast<uint8_t>(b ^ 0x5Au);
+    if (i < fc1_i3.size()) fc1_i3[i] = b;
+    if (i < fc2_i3.size()) fc2_i3[i] = static_cast<uint8_t>(b ^ 0x3Cu);
+    fc1_i4[i] = b;
+    if (i < fc2_i4.size()) fc2_i4[i] = static_cast<uint8_t>(b ^ 0xA5u);
+  }
+
+  std::vector<uint16_t> fc1_s32(static_cast<size_t>(2 * I * (H / 32)));
+  std::vector<uint16_t> fc2_s32(static_cast<size_t>(H * (I / 32)));
+  std::vector<uint16_t> fc1_s64(static_cast<size_t>(2 * I * (H / 64)));
+  std::vector<uint16_t> fc2_s64(static_cast<size_t>(H * (I / 64)));
+  std::vector<uint16_t> fc1_b(static_cast<size_t>(2 * I));
+  for (size_t i = 0; i < fc1_s32.size(); ++i) fc1_s32[i] = to_bf16(0.015f + 0.001f * static_cast<float>(i % 7));
+  for (size_t i = 0; i < fc2_s32.size(); ++i) fc2_s32[i] = to_bf16(0.015f + 0.001f * static_cast<float>(i % 5));
+  for (size_t i = 0; i < fc1_s64.size(); ++i) fc1_s64[i] = to_bf16(0.015f + 0.001f * static_cast<float>(i % 7));
+  for (size_t i = 0; i < fc2_s64.size(); ++i) fc2_s64[i] = to_bf16(0.015f + 0.001f * static_cast<float>(i % 5));
+  for (size_t i = 0; i < fc1_b.size(); ++i) fc1_b[i] = to_bf16(0.02f * static_cast<float>(static_cast<int>(i % 9) - 4));
+
+  shared::Int2ExpertView v2{};
+  v2.fc1_weights = fc1_i2.data();
+  v2.fc1_scales = fc1_s64.data();
+  v2.fc1_bias = fc1_b.data();
+  v2.fc2_weights = fc2_i2.data();
+  v2.fc2_scales = fc2_s64.data();
+  v2.block_size = 64;
+  v2.scales_are_block_major = false;
+  v2.weights_are_prepacked = true;
+  v2.scale_is_bf16 = true;
+  v2.bias_is_bf16 = true;
+
+  shared::Int3ExpertView v3{};
+  v3.fc1_weights = fc1_i3.data();
+  v3.fc1_scales = fc1_s64.data();
+  v3.fc1_bias = fc1_b.data();
+  v3.fc2_weights = fc2_i3.data();
+  v3.fc2_scales = fc2_s64.data();
+  v3.block_size = 64;
+  v3.scale_is_bf16 = true;
+  v3.bias_is_bf16 = true;
+
+  shared::Int4ExpertView v4{};
+  v4.fc1_weights = fc1_i4.data();
+  v4.fc1_scales = fc1_s32.data();
+  v4.fc1_bias = fc1_b.data();
+  v4.fc2_weights = fc2_i4.data();
+  v4.fc2_scales = fc2_s32.data();
+  v4.scales_are_block_major = false;
+  v4.weights_are_prepacked = true;
+  v4.scale_is_bf16 = true;
+  v4.bias_is_bf16 = true;
+
+  const shared::SwiGluParams swiglu{1.702f, 0.5f, 6.0f};
+  for (int m : {1, 2, 3, 4, 5, 7, 8}) {
+    SCOPED_TRACE(::testing::Message() << "m=" << m);
+    std::vector<float> x(static_cast<size_t>(m * H));
+    for (size_t i = 0; i < x.size(); ++i) {
+      x[i] = static_cast<float>(static_cast<int>((i * 13 + 5) % 31) - 15) * 0.0625f;
+    }
+    std::vector<float> got(static_cast<size_t>(m * H)), ref(static_cast<size_t>(m * H));
+
+    ASSERT_TRUE(shared::Int2ExpertForward(H, I, v2, x.data(), m, swiglu, got.data(), false, false, true, false));
+    ASSERT_TRUE(shared::Int2ExpertForward(H, I, v2, x.data(), m, swiglu, ref.data(), true, false, true, false));
+    for (size_t i = 0; i < got.size(); ++i) EXPECT_NEAR(got[i], ref[i], 2e-3f);
+
+    ASSERT_TRUE(shared::Int3ExpertForward(H, I, v3, x.data(), m, swiglu, got.data(), false, false, true, false));
+    ASSERT_TRUE(shared::Int3ExpertForward(H, I, v3, x.data(), m, swiglu, ref.data(), true, false, true, false));
+    for (size_t i = 0; i < got.size(); ++i) EXPECT_NEAR(got[i], ref[i], 2e-3f);
+
+    ASSERT_TRUE(shared::Int4ExpertForward(H, I, v4, x.data(), m, swiglu, got.data(), false, false, true, false));
+    ASSERT_TRUE(shared::Int4ExpertForward(H, I, v4, x.data(), m, swiglu, ref.data(), true, false, true, false));
+    for (size_t i = 0; i < got.size(); ++i) EXPECT_NEAR(got[i], ref[i], 2e-3f);
+  }
+}
+
+TEST(QMoESharedLayoutTest, SwiGluClippingPropagatesNaNsMatchingScalar) {
+  auto to_bf16 = [](float f) -> uint16_t {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, sizeof(u));
+    return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+  };
+  constexpr uint16_t kBf16QuietNaN = 0x7FC1u;
+  constexpr uint16_t kFp16QuietNaN = 0x7E01u;
+  constexpr int64_t H = 128, I = 64;
+
+  std::vector<uint8_t> fc1_i2(static_cast<size_t>((2 * I * H) / 4), 0xABu);
+  std::vector<uint8_t> fc2_i2(static_cast<size_t>((H * I) / 4), 0x55u);
+  std::vector<uint8_t> fc1_i3(static_cast<size_t>((2 * I * H * 3) / 8), 0x9Bu);
+  std::vector<uint8_t> fc2_i3(static_cast<size_t>((H * I * 3) / 8), 0x49u);
+  std::vector<uint8_t> fc1_i4(static_cast<size_t>((2 * I * H) / 2), 0x97u);
+  std::vector<uint8_t> fc2_i4(static_cast<size_t>((H * I) / 2), 0x89u);
+
+  std::vector<uint16_t> fc1_s32(static_cast<size_t>(2 * I * (H / 32)), to_bf16(0.03125f));
+  std::vector<uint16_t> fc2_s32(static_cast<size_t>(H * (I / 32)), to_bf16(0.03125f));
+  std::vector<uint16_t> fc1_s64(static_cast<size_t>(2 * I * (H / 64)), to_bf16(0.03125f));
+  std::vector<uint16_t> fc2_s64(static_cast<size_t>(H * (I / 64)), to_bf16(0.03125f));
+
+  for (float limit_val : {6.0f, std::numeric_limits<float>::max(), std::numeric_limits<float>::infinity()}) {
+    for (int bmode = 0; bmode < 3; ++bmode) {
+      const bool bf16_b = (bmode == 0);
+      const bool fp16_b = (bmode == 1);
+      const bool bias_is_bf16 = !fp16_b;
+      const uint16_t nan_u16 = bias_is_bf16 ? kBf16QuietNaN : kFp16QuietNaN;
+      const shared::SwiGluParams swiglu{1.702f, 0.5f, limit_val};
+
+      for (bool nan_on_up : {false, true}) {
+        for (bool zero_input : {false, true}) {
+          if (!nan_on_up && zero_input) continue;
+          SCOPED_TRACE(::testing::Message() << "limit=" << limit_val << " bmode=" << bmode
+                                            << " nan_on_up=" << nan_on_up << " zero_input=" << zero_input);
+          std::vector<uint16_t> fc1_b(static_cast<size_t>(2 * I), 0u);
+          constexpr int64_t kNanPair = 19;
+          fc1_b[static_cast<size_t>(2 * kNanPair + (nan_on_up ? 1 : 0))] = nan_u16;
+
+          shared::Int2ExpertView v2{};
+          v2.fc1_weights = fc1_i2.data();
+          v2.fc1_scales = fc1_s64.data();
+          v2.fc1_bias = fc1_b.data();
+          v2.fc2_weights = fc2_i2.data();
+          v2.fc2_scales = fc2_s64.data();
+          v2.block_size = 64;
+          v2.weights_are_prepacked = true;
+          v2.scale_is_bf16 = true;
+          v2.bias_is_bf16 = bias_is_bf16;
+
+          shared::Int3ExpertView v3{};
+          v3.fc1_weights = fc1_i3.data();
+          v3.fc1_scales = fc1_s64.data();
+          v3.fc1_bias = fc1_b.data();
+          v3.fc2_weights = fc2_i3.data();
+          v3.fc2_scales = fc2_s64.data();
+          v3.block_size = 64;
+          v3.scale_is_bf16 = true;
+          v3.bias_is_bf16 = bias_is_bf16;
+
+          shared::Int4ExpertView v4{};
+          v4.fc1_weights = fc1_i4.data();
+          v4.fc1_scales = fc1_s32.data();
+          v4.fc1_bias = fc1_b.data();
+          v4.fc2_weights = fc2_i4.data();
+          v4.fc2_scales = fc2_s32.data();
+          v4.weights_are_prepacked = true;
+          v4.scale_is_bf16 = true;
+          v4.bias_is_bf16 = bias_is_bf16;
+
+          std::vector<float> x(static_cast<size_t>(2 * H), 0.0f);
+          if (!zero_input) {
+            for (size_t i = 0; i < x.size(); ++i) {
+              x[i] = static_cast<float>(static_cast<int>((i * 11 + 3) % 17) - 8) * 0.25f;
+            }
+          }
+          auto check_fc1 = [&](const std::vector<float>& got, const std::vector<float>& ref) {
+            size_t nan_count = 0;
+            for (size_t i = 0; i < got.size(); ++i) {
+              ASSERT_EQ(std::isnan(got[i]), std::isnan(ref[i])) << "idx=" << i;
+              if (std::isnan(ref[i])) {
+                ++nan_count;
+              } else {
+                EXPECT_NEAR(got[i], ref[i], 2e-3f) << "idx=" << i;
+              }
+            }
+            EXPECT_EQ(nan_count, 2u);
+          };
+
+          std::vector<float> got_inter(static_cast<size_t>(2 * I)), ref_inter(static_cast<size_t>(2 * I));
+          ASSERT_TRUE(shared::Int2Fc1SwiGluRange(H, I, v2, x.data(), 2, swiglu, got_inter.data(), 0, 2 * I, false, bf16_b, fp16_b));
+          ASSERT_TRUE(shared::Int2Fc1SwiGluRange(H, I, v2, x.data(), 2, swiglu, ref_inter.data(), 0, 2 * I, true, bf16_b, fp16_b));
+          check_fc1(got_inter, ref_inter);
+
+          shared::Int3Fc1SwiGluRange(H, I, v3, x.data(), 2, swiglu, got_inter.data(), 0, 2 * I, false, bf16_b, fp16_b);
+          shared::Int3Fc1SwiGluRange(H, I, v3, x.data(), 2, swiglu, ref_inter.data(), 0, 2 * I, true, bf16_b, fp16_b);
+          check_fc1(got_inter, ref_inter);
+
+          shared::Int4Fc1SwiGluRange(H, I, v4, x.data(), 2, swiglu, got_inter.data(), 0, 2 * I, false, bf16_b, fp16_b);
+          shared::Int4Fc1SwiGluRange(H, I, v4, x.data(), 2, swiglu, ref_inter.data(), 0, 2 * I, true, bf16_b, fp16_b);
+          check_fc1(got_inter, ref_inter);
+        }
+      }
+    }
+  }
+
+  {
+    constexpr int m = 5;
+    constexpr int kNanRow = 2;
+    std::vector<uint16_t> fc1_b(static_cast<size_t>(2 * I), to_bf16(0.125f));
+    shared::Int2ExpertView v2{};
+    v2.fc1_weights = fc1_i2.data();
+    v2.fc1_scales = fc1_s64.data();
+    v2.fc1_bias = fc1_b.data();
+    v2.fc2_weights = fc2_i2.data();
+    v2.fc2_scales = fc2_s64.data();
+    v2.block_size = 64;
+    v2.weights_are_prepacked = true;
+    v2.scale_is_bf16 = true;
+    v2.bias_is_bf16 = true;
+
+    shared::Int3ExpertView v3{};
+    v3.fc1_weights = fc1_i3.data();
+    v3.fc1_scales = fc1_s64.data();
+    v3.fc1_bias = fc1_b.data();
+    v3.fc2_weights = fc2_i3.data();
+    v3.fc2_scales = fc2_s64.data();
+    v3.block_size = 64;
+    v3.scale_is_bf16 = true;
+    v3.bias_is_bf16 = true;
+
+    shared::Int4ExpertView v4{};
+    v4.fc1_weights = fc1_i4.data();
+    v4.fc1_scales = fc1_s32.data();
+    v4.fc1_bias = fc1_b.data();
+    v4.fc2_weights = fc2_i4.data();
+    v4.fc2_scales = fc2_s32.data();
+    v4.weights_are_prepacked = true;
+    v4.scale_is_bf16 = true;
+    v4.bias_is_bf16 = true;
+
+    std::vector<float> x(static_cast<size_t>(m * H));
+    for (size_t i = 0; i < x.size(); ++i) {
+      x[i] = static_cast<float>(static_cast<int>((i * 13 + 5) % 31) - 15) * 0.125f;
+    }
+    x[static_cast<size_t>(kNanRow * H + 7)] = std::numeric_limits<float>::quiet_NaN();
+
+    const shared::SwiGluParams swiglu{1.702f, 0.5f, 6.0f};
+    auto check_forward = [&](const std::vector<float>& got, const std::vector<float>& ref) {
+      for (int r = 0; r < m; ++r) {
+        for (int64_t c = 0; c < H; ++c) {
+          const size_t idx = static_cast<size_t>(r * H + c);
+          ASSERT_EQ(std::isnan(got[idx]), std::isnan(ref[idx])) << "r=" << r << " c=" << c;
+          if (r == kNanRow) {
+            EXPECT_TRUE(std::isnan(got[idx])) << "r=" << r << " c=" << c;
+          } else {
+            EXPECT_FALSE(std::isnan(got[idx])) << "r=" << r << " c=" << c;
+            EXPECT_NEAR(got[idx], ref[idx], 2e-3f) << "r=" << r << " c=" << c;
+          }
+        }
+      }
+    };
+
+    std::vector<float> got(static_cast<size_t>(m * H)), ref(static_cast<size_t>(m * H));
+    ASSERT_TRUE(shared::Int2ExpertForward(H, I, v2, x.data(), m, swiglu, got.data(), false, false, true, false));
+    ASSERT_TRUE(shared::Int2ExpertForward(H, I, v2, x.data(), m, swiglu, ref.data(), true, false, true, false));
+    check_forward(got, ref);
+
+    ASSERT_TRUE(shared::Int3ExpertForward(H, I, v3, x.data(), m, swiglu, got.data(), false, false, true, false));
+    ASSERT_TRUE(shared::Int3ExpertForward(H, I, v3, x.data(), m, swiglu, ref.data(), true, false, true, false));
+    check_forward(got, ref);
+
+    ASSERT_TRUE(shared::Int4ExpertForward(H, I, v4, x.data(), m, swiglu, got.data(), false, false, true, false));
+    ASSERT_TRUE(shared::Int4ExpertForward(H, I, v4, x.data(), m, swiglu, ref.data(), true, false, true, false));
+    check_forward(got, ref);
+  }
+}
+
+TEST(QMoESharedLayoutTest, SwiGluInfiniteBoundaryGateMatchesScalar) {
+  // With limit=+inf and infinite gate on the side where exp(-alpha * gate) overflows (+inf),
+  // INT4 and INT3 scalar SwiGLU evaluate (+/-inf) / (1 + +inf) = NaN; AVX2 and AVX-512 must match scalar.
+  constexpr int64_t H = 128;
+  constexpr int64_t I = 64;
+  constexpr int64_t cols = 2 * I;
+  constexpr int64_t block = 64;
+  std::vector<uint8_t> fc1_i4(static_cast<size_t>(cols * H / 2), 0);
+  std::vector<uint16_t> fc1_s32(static_cast<size_t>(cols * (H / 32)));
+  std::vector<uint8_t> fc1_i3(static_cast<size_t>((cols * H * 3) / 8), 0);
+  std::vector<uint16_t> fc1_s64(static_cast<size_t>(cols * (H / block)));
+  std::vector<uint16_t> fc1_b_fp16(static_cast<size_t>(cols), shared::FloatToHalf(0.0f));
+  std::fill(fc1_s32.begin(), fc1_s32.end(), shared::FloatToHalf(1.0f));
+  std::fill(fc1_s64.begin(), fc1_s64.end(), shared::FloatToHalf(1.0f));
+
+  // Prepacked INT4 with all-zero nibbles yields -8 per element; raw INT3 with all-zero bits yields -4 per element.
+  shared::Int4ExpertView v4{};
+  v4.fc1_weights = fc1_i4.data();
+  v4.fc1_scales = fc1_s32.data();
+  v4.weights_are_prepacked = true;
+  v4.scale_is_bf16 = false;
+
+  shared::Int3ExpertView v3{};
+  v3.fc1_weights = fc1_i3.data();
+  v3.fc1_scales = fc1_s64.data();
+  v3.fc1_bias = fc1_b_fp16.data();
+  v3.block_size = block;
+  v3.scale_is_bf16 = false;
+  v3.bias_is_bf16 = false;
+
+  for (float alpha : {1.0f, -1.0f}) {
+    const shared::SwiGluParams swiglu{alpha, 1.0f, std::numeric_limits<float>::infinity()};
+
+    // 1) Legacy Fc1SwiGluRange with fp16_boundaries=true: finite projection (+/-160000) overflows FP16 rounding to +/-inf.
+    shared::ExpertBlockLayout layout{};
+    ASSERT_TRUE(shared::MakeExpertBlockLayout(H, I, &layout));
+    std::vector<uint8_t> block_buf(layout.stride, 0);
+    auto* blk_scales = reinterpret_cast<uint16_t*>(block_buf.data() + layout.fc1_scales);
+    std::fill_n(blk_scales, static_cast<size_t>(cols * (H / 32)), shared::FloatToHalf(1.0f));
+    std::vector<float> x_nat(static_cast<size_t>(H), 0.0f);
+    x_nat[0] = (alpha > 0.0f) ? 20000.0f : -20000.0f;
+    std::vector<float> x_i4(static_cast<size_t>(H));
+    shared::ReorderActivationRow(x_nat.data(), x_i4.data(), H);
+
+    std::vector<float> got_blk(static_cast<size_t>(I)), ref_blk(static_cast<size_t>(I));
+    shared::Fc1SwiGluRange(layout, block_buf.data(), x_i4.data(), 1, swiglu, got_blk.data(), 0, cols, false, true);
+    shared::Fc1SwiGluRange(layout, block_buf.data(), x_i4.data(), 1, swiglu, ref_blk.data(), 0, cols, true, true);
+    for (int64_t j = 0; j < I; ++j) {
+      ASSERT_EQ(std::isnan(got_blk[static_cast<size_t>(j)]), std::isnan(ref_blk[static_cast<size_t>(j)]))
+          << "Fc1 alpha=" << alpha << " j=" << j;
+      EXPECT_TRUE(std::isnan(got_blk[static_cast<size_t>(j)])) << "Fc1 alpha=" << alpha << " j=" << j;
+    }
+
+    // 2) Int4Fc1SwiGluRange & Int3Fc1SwiGluRange with +/-inf gate directly via infinite bias on gate channels.
+    std::vector<uint16_t> inf_bias(static_cast<size_t>(cols), shared::FloatToHalf(1.0f));
+    constexpr uint16_t kFp16PosInf = 0x7C00u;
+    constexpr uint16_t kFp16NegInf = 0xFC00u;
+    for (int64_t j = 0; j < I; ++j) {
+      inf_bias[static_cast<size_t>(2 * j)] = (alpha > 0.0f) ? kFp16NegInf : kFp16PosInf;
+    }
+    v4.fc1_bias = inf_bias.data();
+    v4.bias_is_bf16 = false;
+    v3.fc1_bias = inf_bias.data();
+    std::vector<float> x_zero(static_cast<size_t>(H), 0.0f);
+    std::vector<float> got_i4(static_cast<size_t>(I)), ref_i4(static_cast<size_t>(I));
+    shared::Int4Fc1SwiGluRange(H, I, v4, x_zero.data(), 1, swiglu, got_i4.data(), 0, cols, false, false, true);
+    shared::Int4Fc1SwiGluRange(H, I, v4, x_zero.data(), 1, swiglu, ref_i4.data(), 0, cols, true, false, true);
+    for (int64_t j = 0; j < I; ++j) {
+      ASSERT_EQ(std::isnan(got_i4[static_cast<size_t>(j)]), std::isnan(ref_i4[static_cast<size_t>(j)]))
+          << "INT4 alpha=" << alpha << " j=" << j;
+      EXPECT_TRUE(std::isnan(got_i4[static_cast<size_t>(j)])) << "INT4 alpha=" << alpha << " j=" << j;
+    }
+
+    std::vector<float> got_i3(static_cast<size_t>(I)), ref_i3(static_cast<size_t>(I));
+    shared::Int3Fc1SwiGluRange(H, I, v3, x_zero.data(), 1, swiglu, got_i3.data(), 0, cols, false, false, true);
+    shared::Int3Fc1SwiGluRange(H, I, v3, x_zero.data(), 1, swiglu, ref_i3.data(), 0, cols, true, false, true);
+    for (int64_t j = 0; j < I; ++j) {
+      ASSERT_EQ(std::isnan(got_i3[static_cast<size_t>(j)]), std::isnan(ref_i3[static_cast<size_t>(j)]))
+          << "INT3 alpha=" << alpha << " j=" << j;
+      EXPECT_TRUE(std::isnan(got_i3[static_cast<size_t>(j)])) << "INT3 alpha=" << alpha << " j=" << j;
     }
   }
 }
