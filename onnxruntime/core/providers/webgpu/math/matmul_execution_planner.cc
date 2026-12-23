@@ -349,13 +349,10 @@ bool MatMulExecutionPlanner::ShouldUseSplitK(
 
 bool MatMulExecutionPlanner::ShouldUseGemv(
     const MatMulAlgorithmSelectionParams& params) const {
-  // Small FP16 projections such as the two biased, activated layers in an SE block.
-  const bool small_fused_projection = params.has_bias && params.has_fused_activation &&
-                                      params.packed_m == 1 && params.n >= 8 && params.n <= 128 && params.k <= 128;
-  const bool long_reduction = !params.has_bias && !params.has_fused_activation &&
-                              params.n >= 16 && params.n <= 64 && params.k >= 2048 && params.k <= 8192;
-  return params.can_run_gemv &&
-         (small_fused_projection || long_reduction);
+  const bool small_projection =
+      params.packed_m == 1 && params.n >= 8 && params.n <= 128 && params.k <= 128;
+  const bool long_reduction = params.n >= 16 && params.n <= 64 && params.k >= 2048 && params.k <= 8192;
+  return params.can_run_gemv && (small_projection || long_reduction);
 }
 
 }  // namespace webgpu

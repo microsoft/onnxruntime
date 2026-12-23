@@ -479,6 +479,7 @@ TEST_F(WebGpuMatMulGemvTest, SmallRows) {
 }
 
 TEST_F(WebGpuMatMulGemvTest, AutomaticSelection) {
+  Run({1, 13}, 13, 16, true);
   // Non-aligned K excludes subgroup-matrix kernels without forcing GEMV.
   for (int64_t m = 1; m <= 8; ++m) {
     Run({m, 2049}, 2049, 48, true);
@@ -519,6 +520,7 @@ TEST_F(WebGpuMatMulGemvTest, FusedPointwiseConvWithBias) {
 }
 
 TEST_F(WebGpuMatMulGemvTest, GuardFallbacks) {
+  Run({2, 13}, 13, 16, false);
   Run({9, 2049}, 2049, 48, false);
   Run({4, 2047}, 2047, 48, false);
   Run({4, 8193}, 8193, 48, false);
