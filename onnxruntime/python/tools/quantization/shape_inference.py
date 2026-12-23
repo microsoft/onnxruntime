@@ -143,8 +143,10 @@ def quant_pre_process(
                     optimization_input_model = optimization_input_model.SerializeToString()
                 # Keep temporary optimizer weights local, even when the final output embeds weights.
                 else:
+                    optimizer_data_dir = Path(tempfile.mkdtemp(prefix="optimizer.", dir=temp_path))
                     sess_option.add_session_config_entry(
-                        "session.optimized_model_external_initializers_file_name", "optimized.onnx.data"
+                        "session.optimized_model_external_initializers_file_name",
+                        f"{optimizer_data_dir.name}/optimized.onnx.data",
                     )
 
                 sess = onnxruntime.InferenceSession(
