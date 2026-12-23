@@ -436,15 +436,31 @@ bool LaunchTcGemvRows(const Params& p, cudaStream_t stream) {
   return LaunchTcGemv<T, 8, RowTiles, 1, 4, 2>(p, stream);
 }
 
+// The shapes and parameters the kernel implements, for any row count.
+inline bool SupportedInt4TcGemv(const Params& p, KernelType type) {
+  return p.type == type && p.device_sm >= 80 && p.m >= 1 && p.n >= 16 && p.n % 16 == 0 && p.k >= 128 &&
+         p.k % 128 == 0 && p.groupsize == 32 && !p.zeros && !p.bias && !p.act_scale && !p.apply_alpha_in_advance &&
+         p.alpha == 1.f && (reinterpret_cast<uintptr_t>(p.act) | reinterpret_cast<uintptr_t>(p.weight)) % 16 == 0;
+}
+
 // 1..16 rows; false without launching when the shape or the parameters are unsupported.
 template <typename T>
 bool LaunchInt4TcGemv(const Params& p, KernelType type, cudaStream_t stream) {
-  if (p.type != type || p.device_sm < 80 || p.m < 1 || p.m > 16 || p.n < 16 || p.n % 16 || p.k < 128 ||
-      p.k % 128 || p.groupsize != 32 || p.zeros || p.bias || p.act_scale || p.apply_alpha_in_advance ||
-      p.alpha != 1.f || (reinterpret_cast<uintptr_t>(p.act) | reinterpret_cast<uintptr_t>(p.weight)) % 16 != 0) {
+  if (!SupportedInt4TcGemv(p, type) || p.m > 16) return false;
+  return p.m <= 8 ? LaunchTcGemvRows<T, 1>(p, stream) : LaunchTcGemvRows<T, 2>(p, stream);
+}
+
+// 17..32 rows of a narrow, mid-K projection: a speculative drafter projects its query block together with the context rows
+// of the last step (q/k/v, N = 6144, K = 6656). H200, us at 20 / 24 / 32 rows: 16.1 / 16.7 / 18.6, against about 30 for
+// the profiled CUTLASS tactic; wider projections are not faster than CUTLASS above 16 rows. False without launching when
+// the shape or the parameters are unsupported.
+template <typename T>
+bool LaunchInt4TcGemvWide(const Params& p, KernelType type, cudaStream_t stream) {
+  if (!SupportedInt4TcGemv(p, type) || p.device_sm != 90 || p.m <= 16 || p.m > 32 || p.n > 8192 || p.n % 64 ||
+      p.k <= 4096 || p.k >= 16384 || p.swiglu) {
     return false;
   }
-  return p.m <= 8 ? LaunchTcGemvRows<T, 1>(p, stream) : LaunchTcGemvRows<T, 2>(p, stream);
+  return p.m <= 24 ? LaunchTcGemv<T, 8, 3, 2, 2, 2>(p, stream) : LaunchTcGemv<T, 8, 4, 4, 1, 1>(p, stream);
 }
 
 #endif  // defined(__CUDACC__)
