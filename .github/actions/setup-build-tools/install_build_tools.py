@@ -67,8 +67,8 @@ def run(*cmd, cwd=None):
 
 
 def long_path(path):
-    # Avoid MAX_PATH failures for deep archive entries on Windows.
-    path = Path(path).resolve()
+    # Avoid MAX_PATH failures for deep archive entries on Windows without following symlinks/junctions.
+    path = Path(os.path.abspath(path))
     return Path(f"\\\\?\\{path}") if PLATFORM == "windows" and not str(path).startswith("\\\\?\\") else path
 
 
