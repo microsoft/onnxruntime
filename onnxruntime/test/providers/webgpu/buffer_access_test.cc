@@ -426,6 +426,16 @@ TEST(WebGpuShaderVariableTest, PointerOperationsRejectUnsupportedViews) {
                                  ShaderUsage::None, TensorShape{256}, 1, 1, false, false, 4096, /*is_atomic=*/true);
   EXPECT_THROW(unaligned.AtomicPointer("i"), OnnxRuntimeException);
   EXPECT_THROW(unaligned.SubgroupMatrixStore("row_major", "base", "tile", "stride"), OnnxRuntimeException);
+  // Uniform buffer views defer alignment validation to WebGpuContext::Run so cache misses and
+  // cache hits both return a Status error instead of throwing during shader codegen.
+  ShaderVariableHelper uniform_unaligned("logical", "backing", ProgramVariableDataType::Float16,
+                                         ShaderUsage::None, TensorShape{256}, 1, 1, true, false, 4096,
+                                         /*is_atomic=*/true);
+  EXPECT_EQ(uniform_unaligned.AtomicPointer("i"), "&backing[(i) + uniforms.logical_offset / 2u]");
+  EXPECT_EQ(uniform_unaligned.RequiredViewOffsetAlignment(), 2u);
+  EXPECT_EQ(uniform_unaligned.SubgroupMatrixStore("row_major", "base", "tile", "stride"),
+            "subgroupMatrixStore<row_major>(&backing, (base) + uniforms.logical_offset, tile, stride);");
+  EXPECT_EQ(uniform_unaligned.RequiredViewOffsetAlignment(), 2u);
 }
 
 TEST(WebGpuShaderVariableTest, SegmentedAccessorsRouteBothReadsAndWritesSymmetrically) {
@@ -475,7 +485,9 @@ TEST(WebGpuBufferAccessTest, AtomicF16CacheHitRejectsOddBufferViewOffset) {
       EXPECT_NE(misaligned_status.ErrorMessage().find("multiple of 2"), std::string::npos)
           << misaligned_status.ErrorMessage();
     };
-    // First dispatch populates the in-flight build with an even f16 view offset.
+    // Verify rejection on a cache miss (first build) returns Status rather than throwing.
+    check_misaligned();
+    // Next dispatch populates the in-flight build with an even f16 view offset.
     AtomicF16ViewProgram aligned_program;
     aligned_program.AddOutput(make_atomic_f16_view(/*offset=*/2))
         .SetWorkgroupSize(1)

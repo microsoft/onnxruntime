@@ -932,8 +932,6 @@ Status WebGpuContext::Run(ComputeContextBase& context, const ProgramBase& progra
     }
   }
 
-  // Run optional cache validation after per-dispatch view-offset alignment checks so misaligned
-  // views return a Status error instead of throwing inside codegen-time ORT_ENFORCE.
   if (validate_cached_shader) {
     ORT_RETURN_IF_ERROR(program_mgr_->ValidateShaderCache(program, inputs_segments, outputs_segments, key, x, y, z));
   }

@@ -549,8 +549,6 @@ std::string ShaderVariableHelper::AtomicPointer(std::string_view word_offset) co
       return MakeStringWithClassicLocale("&", storage_name_, "[(", word_offset, ") + uniforms.", name_, "_offset * ",
                                          element_bytes / 4, "u]");
     }
-    ORT_ENFORCE(storage_offset_in_elements_ % 2 == 0,
-                "Atomic f16 buffer view must be aligned to a 32-bit word: ", name_);
     return MakeStringWithClassicLocale("&", storage_name_, "[(", word_offset, ") + uniforms.", name_, "_offset / 2u]");
   }
   const uint64_t byte_offset = static_cast<uint64_t>(storage_offset_in_elements_) * element_bytes;
@@ -571,8 +569,10 @@ void ShaderVariableHelper::ValidateSubgroupMatrixStorage() const {
               "Subgroup matrix storage must use scalar floating-point or 32-bit word elements: ", name_);
   if (type_ == ProgramVariableDataType::Float16) {
     required_view_offset_alignment_ = std::max(required_view_offset_alignment_, 2u);
-    ORT_ENFORCE(storage_offset_in_elements_ % 2 == 0,
-                "Subgroup matrix f16 buffer view must be aligned to a 32-bit word: ", name_);
+    if (!use_uniform_storage_offset_) {
+      ORT_ENFORCE(storage_offset_in_elements_ % 2 == 0,
+                  "Subgroup matrix f16 buffer view must be aligned to a 32-bit word: ", name_);
+    }
   }
 }
 

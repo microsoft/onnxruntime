@@ -783,7 +783,32 @@ bool CanApplySubgroupMatrixMatMulNBits(onnxruntime::webgpu::ComputeContext& cont
                   {kF16, kF16, 8, 16, 16, 32, true},
                   kF16ToF32});
   }
-  return config.has_value();
+  if (!config.has_value()) {
+    return false;
+  }
+
+  // The 8x16x16 and 16x16x16 subgroup-matrix kernels access input A (or prepacked A), output, and any
+  // padded tail buffer via subgroupMatrixLoad/Store, which require single-segment bindings. Check
+  // maxStorageBufferBindingSize here so oversized tensors fall back to segmented-capable kernels
+  // instead of failing at codegen time. (The 8x8x8 template stages via workgroup memory using
+  // getByOffset/setByOffset and already supports segmented bindings.)
+  if (!config->Is(8, 8, 8) && M != std::numeric_limits<uint32_t>::max()) {
+    const uint64_t max_binding_size = context.DeviceLimits().maxStorageBufferBindingSize;
+    const uint64_t element_size = is_fp16 ? sizeof(MLFloat16) : sizeof(float);
+    // Check the worst-case row-tile padding (no-bias selects tiles at least as large as with-bias).
+    const auto tiling = SelectMatMulNBitsTiling(*config, M, N, K, /*has_bias=*/false);
+    const uint64_t a_rows = config->needsPrepack ? CeilDiv(uint64_t{M}, uint64_t{tiling.m}) * tiling.m : uint64_t{M};
+    const uint64_t a_bytes = a_rows * K * element_size;
+    const uint64_t y_bytes = uint64_t{M} * N * element_size;
+    const uint64_t tail_bytes = (config->Is(8, 16, 16) && M % tiling.m != 0)
+                                    ? uint64_t{tiling.m} * N * element_size
+                                    : 0;
+    if (a_bytes > max_binding_size || y_bytes > max_binding_size || tail_bytes > max_binding_size) {
+      config.reset();
+      return false;
+    }
+  }
+  return true;
 }
 }  // namespace webgpu
 }  // namespace contrib

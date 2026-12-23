@@ -134,6 +134,13 @@ class SubgroupMatrixMatMulImplInternal final : public SubgroupMatrixMatMulImpl {
       return false;
     }
     const uint32_t n_b = needs_padded_b ? (N / n_align + 1) * n_align : N;
+    // Direct-load mode uses subgroupMatrixLoad on input_a and input_b, which requires single-segment bindings.
+    const uint64_t max_binding_size = context.DeviceLimits().maxStorageBufferBindingSize;
+    const uint64_t a_bytes = static_cast<uint64_t>(a->SizeInBytes());
+    const uint64_t b_bytes = uint64_t{batch} * K * n_b * sizeof(MLFloat16);
+    if (a_bytes > max_binding_size || b_bytes > max_binding_size) {
+      return false;
+    }
     return config.K != 0 && K % config.K == 0 &&
            M >= tiling->tile_m && n_b >= tiling->tile_n;
   }

@@ -124,7 +124,8 @@ class ProgramManager {
                                  std::span<const uint32_t> inputs_segments,
                                  std::span<const uint32_t> outputs_segments,
                                  const std::string& key, std::string_view code,
-                                 std::span<const int> shape_uniform_ranks) const;
+                                 std::span<const int> shape_uniform_ranks,
+                                 std::span<const uint32_t> view_offset_alignments) const;
 
   wgpu::PipelineLayout CreatePipelineLayout(const ProgramBase& program,
                                             std::span<const uint32_t> inputs_segments,
