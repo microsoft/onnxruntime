@@ -44,7 +44,8 @@ EpFactoryInternal::EpFactoryInternal(std::unique_ptr<EpFactoryInternalImpl> impl
 OrtStatus* EpFactoryInternal::CreateIExecutionProvider(gsl::span<const OrtEpDevice* const> ep_devices,
                                                        _In_ const OrtSessionOptions* session_options,
                                                        _In_ const OrtLogger* logger,
-                                                       _Out_ std::unique_ptr<IExecutionProvider>* ep) {
+                                                       _Out_ std::unique_ptr<IExecutionProvider>* ep) noexcept {
+  API_IMPL_BEGIN
   InlinedVector<const OrtHardwareDevice*> hardware_devices;
   InlinedVector<const OrtKeyValuePairs*> ep_metadata;
   hardware_devices.reserve(ep_devices.size());
@@ -63,6 +64,7 @@ OrtStatus* EpFactoryInternal::CreateIExecutionProvider(gsl::span<const OrtEpDevi
   }
 
   return nullptr;
+  API_IMPL_END
 }
 
 InternalExecutionProviderFactory::InternalExecutionProviderFactory(EpFactoryInternal& ep_factory,

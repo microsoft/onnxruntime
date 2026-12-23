@@ -48,10 +48,11 @@ class EpFactoryInternal : public OrtEpFactory {
 
   // Creates an IExecutionProvider for the selected OrtEpDevice instances.
   // The provider reports this selection through GetEpDevices.
+  // Exceptions thrown during creation are returned as an error status.
   OrtStatus* CreateIExecutionProvider(gsl::span<const OrtEpDevice* const> ep_devices,
                                       _In_ const OrtSessionOptions* session_options,
                                       _In_ const OrtLogger* logger,
-                                      _Out_ std::unique_ptr<IExecutionProvider>* ep);
+                                      _Out_ std::unique_ptr<IExecutionProvider>* ep) noexcept;
 
   OrtStatus* CreateAllocator(_In_ const OrtMemoryInfo* memory_info,
                              _In_opt_ const OrtKeyValuePairs* allocator_options,

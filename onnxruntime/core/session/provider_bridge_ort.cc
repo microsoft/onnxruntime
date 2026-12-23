@@ -2006,7 +2006,9 @@ bool InitProvidersSharedLibrary() {
 }
 
 ProviderLibrary::ProviderLibrary(const ORTCHAR_T* filename, bool unload, ProviderLibraryPathType pathType)
-    : filename_{filename}, unload_{unload}, absolute_{pathType == ProviderLibraryPathType::Absolute} {
+    : filename_{filename != nullptr ? PathString{filename} : PathString{}},
+      unload_{unload},
+      absolute_{pathType == ProviderLibraryPathType::Absolute} {
 }
 
 ProviderLibrary::~ProviderLibrary() {

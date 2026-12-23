@@ -29,7 +29,7 @@ class DmlEpFactory : public EpFactoryInternalImpl {
                                       size_t num_devices,
                                       const OrtSessionOptions* session_options,
                                       const OrtLogger* session_logger,
-                                      std::unique_ptr<IExecutionProvider>* ep) noexcept override;
+                                      std::unique_ptr<IExecutionProvider>* ep) override;
 
   std::vector<std::unique_ptr<OrtMemoryInfo>> device_memory_infos;  // memory info for each device
   std::vector<std::unique_ptr<OrtAllocator>> device_allocators;     // allocators for each device
