@@ -1288,11 +1288,9 @@ Status MatMulNBits<T>::PrePack_Scale([[maybe_unused]] const Tensor& tensor,
         stream, reinterpret_cast<const CudaT*>(tensor.Data<T>()), transposed_scales, static_cast<int>(n), static_cast<int>(k_blocks));
     CUDA_RETURN_IF_ERROR(cudaStreamSynchronize(stream));
 #if USE_FPA_INTB_GEMM
-    if constexpr (std::is_same_v<T, BFloat16>) {
-      if (nbits_ == 4) {
-        CUDA_RETURN_IF_ERROR(onnxruntime::llm::kernels::fpA_intB_gemv::Bf16ScalesAreShort(
-            transposed_scales, static_cast<int64_t>(n * k_blocks), stream, short_scales_));
-      }
+    if (nbits_ == 4) {
+      CUDA_RETURN_IF_ERROR(onnxruntime::llm::kernels::fpA_intB_gemv::Int4ScalesAreShort(
+          transposed_scales, static_cast<int64_t>(n * k_blocks), stream, short_scales_));
     }
 #endif
 

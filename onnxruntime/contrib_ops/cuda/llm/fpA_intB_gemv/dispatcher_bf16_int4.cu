@@ -105,7 +105,7 @@ bool LaunchShortGemm(const Params& p, cudaStream_t stream) {
   return true;
 }
 
-// Sets *found when a scale in the block's range has a nonzero bit below its six leading significant bits.
+// Sets *found when the encoding of a scale in the block's range has a nonzero bit among its two lowest.
 __global__ void LongScaleKernel(const uint16_t* __restrict__ scales, int64_t count, int* found) {
   uint32_t low = 0;
   for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
@@ -117,7 +117,7 @@ __global__ void LongScaleKernel(const uint16_t* __restrict__ scales, int64_t cou
 
 }  // namespace
 
-cudaError_t Bf16ScalesAreShort(const void* scales, int64_t count, cudaStream_t stream, bool& result) {
+cudaError_t Int4ScalesAreShort(const void* scales, int64_t count, cudaStream_t stream, bool& result) {
   result = false;
   int* found = nullptr;
   cudaError_t err = cudaMalloc(&found, sizeof(int));
