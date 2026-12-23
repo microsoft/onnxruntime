@@ -387,6 +387,12 @@ class MatMulNBits final : public CudaKernel {
 #if USE_FPA_INTB_GEMM
     const Tensor* constant_b = nullptr;
     b_is_constant_ = info.TryGetConstantInput(1, &constant_b);
+    // The decode kernels may start, and load constant weights, while the preceding kernel still runs.
+    programmatic_launch_ = sm_ >= 90 && ParseEnvironmentVariableWithDefault<int>("ORT_MATMUL_NBITS_PDL", 1) != 0;
+    // The prefetch hides the latency of the slow memory of an integrated GPU. With the memory of a discrete one it only
+    // takes bandwidth from the kernels that still run.
+    prefetch_steps_ = ParseEnvironmentVariableWithDefault<int>("ORT_MATMUL_NBITS_L2_PREFETCH",
+                                                               this->GetDeviceProp().integrated != 0 ? 4 : 0);
     weight_prepacked_ = info.GetAttrOrDefault<int64_t>("weight_prepacked", kMatMulNBitsWeightNotPrepacked);
     ORT_ENFORCE(weight_prepacked_ == kMatMulNBitsWeightNotPrepacked ||
                     weight_prepacked_ == kMatMulNBitsWeightPrepackedSm80 ||
@@ -635,6 +641,18 @@ class MatMulNBits final : public CudaKernel {
   Status ComputeFp8Prefill(OpKernelContext* ctx, const void* a_data, void* out_data, int m, int n, int k,
                            const void* weight, int chunk_m, bool& done) const;
 
+  // Whether nothing earlier in the stream writes the weights and scales that the fpA_intB kernels read, which are
+  // ORT-owned packed buffers or constant initializers. Only then may a kernel load them before it waits for the
+  // previous one.
+  bool HasConstantWeights() const { return (is_prepacked_weight_ || b_is_constant_) && is_prepacked_scale_; }
+
+  // How the GEMV kernels may overlap the previous kernel of the stream.
+  void SetOverlap(onnxruntime::llm::kernels::fpA_intB_gemv::Params& params) const {
+    params.programmatic_launch = programmatic_launch_;
+    params.constant_weights = HasConstantWeights();
+    params.prefetch_steps = prefetch_steps_;
+  }
+
   int64_t FpAIntBRowsPerLaunch(int64_t m) const {
     return MatMulNBitsFpAIntBRowsPerLaunch(
         m, m_chunk_size_, m_chunk_min_rows_, force_chunked_);
@@ -695,6 +713,8 @@ class MatMulNBits final : public CudaKernel {
   bool short_gemm_{false};
   bool short_gemm_auto_{false};
   bool tensor_core_gemv_{true};
+  bool programmatic_launch_{false};
+  int prefetch_steps_{0};
   int64_t weight_prepacked_{kMatMulNBitsWeightNotPrepacked};
   // Max rows of A per fpA_intB launch; 0 disables M chunking.
   int m_chunk_size_{0};

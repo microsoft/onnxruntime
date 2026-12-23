@@ -73,5 +73,17 @@ cudaError_t LaunchKernelPdl(CudaPerDeviceFlag& image_flag, void (*kernel)(Kernel
   return cudaGetLastError();
 }
 
+// LaunchKernelPdl if `overlap` is set, else a plain launch. For kernels that may overlap their predecessor only in some
+// launches, for example because an earlier kernel can write what they read before PdlWait().
+template <typename... KernelArgs, typename... Args>
+cudaError_t LaunchKernelPdlIf(bool overlap, CudaPerDeviceFlag& image_flag, void (*kernel)(KernelArgs...), dim3 grid,
+                              dim3 block, size_t shared_bytes, cudaStream_t stream, Args&&... args) {
+  if (overlap) {
+    return LaunchKernelPdl(image_flag, kernel, grid, block, shared_bytes, stream, std::forward<Args>(args)...);
+  }
+  kernel<<<grid, block, shared_bytes, stream>>>(std::forward<Args>(args)...);
+  return cudaGetLastError();
+}
+
 }  // namespace cuda
 }  // namespace onnxruntime

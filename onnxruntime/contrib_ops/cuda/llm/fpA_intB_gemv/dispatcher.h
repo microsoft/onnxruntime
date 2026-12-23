@@ -697,7 +697,7 @@ bool exec_kernel_tc(Params& params, cudaStream_t s) {
   const dense_tc::LaunchConfig config = dense_tc::LaunchInt8TcGemvAuto<GroupSize>(
       reinterpret_cast<const __nv_bfloat16*>(params.act), reinterpret_cast<const uint8_t*>(params.weight),
       reinterpret_cast<const __nv_bfloat16*>(params.scales), reinterpret_cast<__nv_bfloat16*>(params.out), params.m,
-      params.n, params.k, params.device_sm_count, s, params.constant_weights);
+      params.n, params.k, params.device_sm_count, s, params.CanLoadWeightsEarly(), params.prefetch_steps);
   if (config.k_warps == 0) return false;
   if (params.debug) {
     std::printf("[fpA_intB_debug] GEMV launch: tensor_core=1 M=%d KWarps=%d Depth=%d BlocksPerSm=%d\n", params.m,
@@ -721,8 +721,8 @@ void exec_kernel(Params& params, cudaStream_t s) {
   dim3 grid(params.m / CtaM, params.n / (CtaN * Details::kInterleave));
   dim3 block(Threads);
   static onnxruntime::cuda::CudaPerDeviceFlag image_flag;
-  const cudaError_t launch_status = (onnxruntime::cuda::LaunchKernelPdl(
-      image_flag,
+  const cudaError_t launch_status = (onnxruntime::cuda::LaunchKernelPdlIf(
+      params.programmatic_launch, image_flag,
       kernel<Details, CtaM, CtaN, Threads, GroupSize, EnableActScale, EnableZero, EnableBias, ApplyAlphaInAdvance>,
       grid, block, 0, s,
       reinterpret_cast<T*>(params.act),

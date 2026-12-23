@@ -245,6 +245,11 @@ struct Params {
   // dependent launch the tensor-core GEMVs load them before waiting for the producer of the activations, so they use
   // a plain launch when this is false.
   bool constant_weights = true;
+  // Whether the kernel may start while the previous kernel of the stream still runs (programmatic dependent launch).
+  bool programmatic_launch = true;
+  // K steps of weights that the INT8 GEMV and the BF16 x INT4 short GEMM request for the L2 cache ahead of their loads
+  // when they overlap the previous kernel.
+  int prefetch_steps = 0;
   // INT4: -24 times every scale is finite and exact in the scales' type (Int4ScalesAreShort), so the tensor-core GEMV may
   // dequantize with one FMA. Up to six (BF16) or nine (FP16) significant bits are enough, except for FP16 scales above 2729.
   // The dequantized weights are the same either way.
@@ -268,6 +273,9 @@ struct Params {
         type(_type),
         apply_alpha_in_advance(_apply_alpha_in_advance) {
   }
+
+  // Whether a kernel may overlap the previous one although it loads weights and scales before it waits for that one.
+  bool CanLoadWeightsEarly() const { return programmatic_launch && constant_weights; }
 };
 
 void kernel_launcher(int kernel_arch, Params& params, cudaStream_t s);

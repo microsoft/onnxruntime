@@ -269,7 +269,7 @@ __global__ void __launch_bounds__(KWarps * 32, MinBlocks) Int4TcGemvKernel(
   };
 
   // The first stages' weights and scales stream in while the producer of the activations finishes. The launcher only
-  // uses programmatic dependent launch when they are constants (Params::constant_weights).
+  // uses programmatic dependent launch when they are constants (Params::CanLoadWeightsEarly).
 #pragma unroll
   for (int s = 0; s < Depth; ++s) {
     if (s < iters) load_weights(st[s], s);
@@ -407,15 +407,9 @@ bool LaunchTcGemv(const Params& p, cudaStream_t stream) {
   const auto* w = static_cast<const uint8_t*>(p.weight);
   const auto* scales = static_cast<const T*>(p.scales);
   auto* out = static_cast<T*>(p.out);
-  if (!p.constant_weights) {
-    // The kernel loads weights and scales before griddepcontrol.wait, so a runtime weight must not overlap its
-    // producer: launch in plain stream order.
-    kernel<<<grid, block, 0, stream>>>(a, w, scales, out, p.m, p.n, p.k, p.swiglu);
-    return cudaGetLastError() == cudaSuccess;
-  }
   static onnxruntime::cuda::CudaPerDeviceFlag image_flag;
-  return onnxruntime::cuda::LaunchKernelPdl(image_flag, kernel, grid, block, 0, stream, a, w, scales, out, p.m, p.n,
-                                            p.k, p.swiglu) == cudaSuccess;
+  return onnxruntime::cuda::LaunchKernelPdlIf(p.CanLoadWeightsEarly(), image_flag, kernel, grid, block, 0, stream, a, w,
+                                              scales, out, p.m, p.n, p.k, p.swiglu) == cudaSuccess;
 }
 
 // Split-K over clusters of Splits blocks along grid y (SM90): block rank r covers K steps
@@ -448,8 +442,7 @@ bool LaunchTcGemvSplit(const Params& p, cudaStream_t stream) {
   attr[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
   attr[1].val.programmaticStreamSerializationAllowed = 1;
   config.attrs = attr;
-  // The kernel loads weights and scales before griddepcontrol.wait, so a runtime weight launches without PDL.
-  config.numAttrs = onnxruntime::cuda::DensePdlEnabled() && p.constant_weights ? 2 : 1;
+  config.numAttrs = onnxruntime::cuda::DensePdlEnabled() && p.CanLoadWeightsEarly() ? 2 : 1;
   if (cudaLaunchKernelEx(&config, kernel, static_cast<const T*>(p.act), static_cast<const uint8_t*>(p.weight),
                          static_cast<const T*>(p.scales), static_cast<T*>(p.out), p.m, p.n, p.k,
                          p.swiglu) != cudaSuccess) {
