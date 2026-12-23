@@ -121,11 +121,13 @@ class CudaVmmMultiBankBuffer {
       size_t num_banks,
       int32_t max_slots,
       int32_t min_slots,
-      std::shared_ptr<SessionBudgetAccount> budget_account = nullptr) noexcept {
+      std::shared_ptr<SessionBudgetAccount> budget_account = nullptr,
+      int32_t initial_slots = -1) noexcept {
     return TryCreateWithApi(CudaDriverVmmApi::Instance(), device_id, bank_slot_bytes, num_banks, max_slots, min_slots,
-                            std::move(budget_account), /*manage_cuda_device=*/true);
+                            std::move(budget_account), /*manage_cuda_device=*/true, initial_slots);
   }
 
+  // Maps `initial_slots` slots at creation (all `max_slots` when negative); creation fails if they cannot be mapped.
   static std::unique_ptr<CudaVmmMultiBankBuffer> TryCreateWithApi(
       const CudaDriverVmmApi& api,
       int device_id,
@@ -134,7 +136,8 @@ class CudaVmmMultiBankBuffer {
       int32_t max_slots,
       int32_t min_slots,
       std::shared_ptr<SessionBudgetAccount> budget_account = nullptr,
-      bool manage_cuda_device = true) noexcept {
+      bool manage_cuda_device = true,
+      int32_t initial_slots = -1) noexcept {
     if (device_id < 0 || !bank_slot_bytes || num_banks == 0 || num_banks > kMaxBanks || max_slots <= 0) {
       return nullptr;
     }
@@ -205,6 +208,7 @@ class CudaVmmMultiBankBuffer {
         buf->bank_max_pages_[b] = pages;
         buf->bank_handles_[b].assign(pages, 0);
         buf->bank_accessible_[b].assign(pages, 0);
+        buf->bank_foreign_[b].assign(pages, 0);
         total_va += pages * gran;
         total_pages += pages;
       }
@@ -224,8 +228,9 @@ class CudaVmmMultiBankBuffer {
       buf->va_base_ = va;
       buf->total_va_bytes_ = total_va;
 
-      // Map initial full capacity `[0, max_slots)`.
-      if (buf->GrowToSlotsLocked(max_slots) < max_slots) {
+      const int32_t initial = initial_slots < 0 ? max_slots
+                                                : std::clamp<int32_t>(initial_slots, buf->min_slots_, max_slots);
+      if (buf->GrowToSlotsLocked(initial) < initial) {
         buf->ReleaseAllLocked();
         restore();
         return nullptr;
@@ -263,6 +268,44 @@ class CudaVmmMultiBankBuffer {
     return mapped_bytes_;
   }
   size_t MaxMappedBytes() const noexcept { return total_va_bytes_; }
+  // Bytes mapped from another buffer's pages (GrowToSlotsAliased); not included in MappedBytes().
+  size_t AliasedBytes() const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    return aliased_bytes_;
+  }
+
+  // Handles of this buffer's own mapped pages that lie wholly at or above `min_slots_` slots (the elastic tail).
+  std::vector<CUmemGenericAllocationHandle> TailPageHandles() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::vector<CUmemGenericAllocationHandle> out;
+    for (size_t b = 0; b < num_banks_; ++b) {
+      const size_t first = (bank_slot_bytes_[b] * static_cast<size_t>(min_slots_) + granularity_ - 1) / granularity_;
+      for (size_t p = first; p < bank_handles_[b].size(); ++p) {
+        if (bank_handles_[b][p] != 0 && bank_accessible_[b][p] != 0 && bank_foreign_[b][p] == 0) {
+          out.push_back(bank_handles_[b][p]);
+        }
+      }
+    }
+    return out;
+  }
+
+  // Like GrowToSlots, but backs unmapped pages with `donors` (popped from the back) before creating new ones. A donor
+  // page is another buffer's physical page mapped here as well: it is shared, so it is neither charged to the budget
+  // nor released by this buffer, which only unmaps it. The caller keeps the two buffers from using it at once.
+  int32_t GrowToSlotsAliased(int32_t target_slots, std::vector<CUmemGenericAllocationHandle>& donors) noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (va_base_ == 0) return 0;
+    int prev_dev = -1;
+    bool restore_dev = false;
+    if (manage_cuda_device_) {
+      restore_dev = (cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != device_id_);
+      if (restore_dev && cudaSetDevice(device_id_) != cudaSuccess) return active_slots_;
+    }
+    const int32_t res = GrowToSlotsLocked(target_slots, &donors);
+    if (restore_dev) static_cast<void>(cudaSetDevice(prev_dev));
+    return res;
+  }
+
   size_t EvictedBytes() const noexcept {
     std::lock_guard<std::mutex> lk(mu_);
     return total_va_bytes_ >= mapped_bytes_ ? (total_va_bytes_ - mapped_bytes_) : 0;
@@ -317,17 +360,19 @@ class CudaVmmMultiBankBuffer {
       const size_t needed_pages = (needed_bytes + granularity_ - 1) / granularity_;
       auto& handles = bank_handles_[b];
       auto& accessible = bank_accessible_[b];
+      auto& foreign = bank_foreign_[b];
       for (size_t p = needed_pages; p < handles.size(); ++p) {
         if (handles[p] != 0) {
           const CUdeviceptr page_va = va_base_ + bank_va_offsets_[b] + p * granularity_;
+          const bool was_foreign = foreign[p] != 0;
           bool unmapped = false;
-          if (!UnmapAndReleasePageLocked(api, page_va, handles[p], &unmapped)) {
+          if (!UnmapAndReleasePageLocked(api, page_va, handles[p], &unmapped, &foreign[p])) {
             if (unmapped) accessible[p] = 0;
             all_unmapped = false;
             continue;
           }
           accessible[p] = 0;
-          freed += granularity_;
+          if (!was_foreign) freed += granularity_;
         }
       }
     }
@@ -439,10 +484,20 @@ class CudaVmmMultiBankBuffer {
   bool UnmapAndReleasePageLocked(const CudaDriverVmmApi& api,
                                  CUdeviceptr page_va,
                                  CUmemGenericAllocationHandle& handle,
-                                 bool* out_unmapped = nullptr) noexcept {
+                                 bool* out_unmapped = nullptr,
+                                 uint8_t* foreign = nullptr) noexcept {
     if (out_unmapped) *out_unmapped = false;
     if (handle == 0) {
       if (out_unmapped) *out_unmapped = true;
+      return true;
+    }
+    if (foreign != nullptr && *foreign != 0) {
+      // Another buffer owns the page: unmap the alias only.
+      if (api.mem_unmap(page_va, granularity_) != CUDA_SUCCESS) return false;
+      if (out_unmapped) *out_unmapped = true;
+      handle = 0;
+      *foreign = 0;
+      if (aliased_bytes_ >= granularity_) aliased_bytes_ -= granularity_;
       return true;
     }
     if (!ReserveRetrySlotLocked()) {
@@ -459,7 +514,8 @@ class CudaVmmMultiBankBuffer {
     return ReleaseOrRetainHandleLocked(api, h, /*uncommitted_res=*/nullptr);
   }
 
-  int32_t GrowToSlotsLocked(int32_t target_slots) noexcept {
+  int32_t GrowToSlotsLocked(int32_t target_slots,
+                            std::vector<CUmemGenericAllocationHandle>* donors = nullptr) noexcept {
     target_slots = std::clamp<int32_t>(target_slots, active_slots_, max_slots_);
     const auto& api = *api_;
     static_cast<void>(DrainPendingReleasesLocked(api));
@@ -480,6 +536,24 @@ class CudaVmmMultiBankBuffer {
           }
           accessible[p] = 1;
           continue;
+        }
+        if (donors != nullptr && !donors->empty()) {
+          const CUmemGenericAllocationHandle d = donors->back();
+          if (api.mem_map(page_va, granularity_, 0, d, 0) == CUDA_SUCCESS) {
+            donors->pop_back();
+            handles[p] = d;
+            bank_foreign_[b][p] = 1;
+            aliased_bytes_ += granularity_;
+            if (api.mem_set_access(page_va, granularity_, &access_desc_, 1) != CUDA_SUCCESS) {
+              accessible[p] = 0;
+              oom = true;
+              break;
+            }
+            accessible[p] = 1;
+            continue;
+          }
+          // Not mappable here: fall back to a new page.
+          donors->clear();
         }
         // Reserve retry storage BEFORE allocating the physical handle so cleanup can never lose a handle on OOM.
         if (!ReserveRetrySlotLocked()) {
@@ -549,7 +623,7 @@ class CudaVmmMultiBankBuffer {
       for (size_t p = keep_pages; p < bank_handles_[b].size(); ++p) {
         if (bank_handles_[b][p] != 0) {
           const CUdeviceptr page_va = va_base_ + bank_va_offsets_[b] + p * granularity_;
-          if (UnmapAndReleasePageLocked(api, page_va, bank_handles_[b][p])) {
+          if (UnmapAndReleasePageLocked(api, page_va, bank_handles_[b][p], nullptr, &bank_foreign_[b][p])) {
             bank_accessible_[b][p] = 0;
           }
         }
@@ -570,7 +644,7 @@ class CudaVmmMultiBankBuffer {
         if (bank_handles_[b][p] != 0) {
           const CUdeviceptr page_va = va_base_ + bank_va_offsets_[b] + p * granularity_;
           bool unmapped = false;
-          if (!UnmapAndReleasePageLocked(api, page_va, bank_handles_[b][p], &unmapped)) {
+          if (!UnmapAndReleasePageLocked(api, page_va, bank_handles_[b][p], &unmapped, &bank_foreign_[b][p])) {
             if (!unmapped) {
               any_still_mapped = true;
             } else {
@@ -584,6 +658,7 @@ class CudaVmmMultiBankBuffer {
       if (!any_still_mapped) {
         bank_handles_[b].clear();
         bank_accessible_[b].clear();
+        bank_foreign_[b].clear();
       }
     }
     if (!any_still_mapped) {
@@ -617,6 +692,8 @@ class CudaVmmMultiBankBuffer {
   std::array<size_t, kMaxBanks> bank_max_pages_{};
   std::array<std::vector<CUmemGenericAllocationHandle>, kMaxBanks> bank_handles_{};
   std::array<std::vector<uint8_t>, kMaxBanks> bank_accessible_{};
+  std::array<std::vector<uint8_t>, kMaxBanks> bank_foreign_{};  // page mapped from another buffer's handle
+  size_t aliased_bytes_{0};
   std::vector<CUmemGenericAllocationHandle> pending_release_handles_;
 };
 

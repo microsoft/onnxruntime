@@ -512,6 +512,104 @@ TEST(CudaVmmMultiBankBufferTest, RetainsHandleAndBudgetChargeOnMapAndAccessFailu
   }
 }
 
+// An aliased page belongs to the buffer that created it: the borrower neither charges nor releases it.
+TEST(CudaVmmMultiBankBufferTest, AliasedPagesStayOwnedByTheirDonor) {
+  struct FakeVmmState {
+    CUmemGenericAllocationHandle next_handle = 1;
+    std::map<CUmemGenericAllocationHandle, int> releases;  // by created handle
+    std::map<CUdeviceptr, CUmemGenericAllocationHandle> mapped;
+    CUdeviceptr next_va = 0x10000000ULL;
+    int Live() const {
+      int live = 0;
+      for (const auto& [handle, count] : releases) live += count == 0;
+      return live;
+    }
+    static FakeVmmState*& Current() {
+      static FakeVmmState* s = nullptr;
+      return s;
+    }
+  };
+  constexpr size_t kGran = size_t{2} << 20;
+  FakeVmmState state{};
+  FakeVmmState::Current() = &state;
+
+  CudaDriverVmmApi api{};
+  api.available = true;
+  api.get_granularity = [](size_t* gran, const CUmemAllocationProp*, CUmemAllocationGranularity_flags) -> CUresult {
+    *gran = size_t{2} << 20;
+    return CUDA_SUCCESS;
+  };
+  api.address_reserve = [](CUdeviceptr* ptr, size_t size, size_t, CUdeviceptr, unsigned long long) -> CUresult {
+    *ptr = FakeVmmState::Current()->next_va;
+    FakeVmmState::Current()->next_va += size;
+    return CUDA_SUCCESS;
+  };
+  api.address_free = [](CUdeviceptr, size_t) -> CUresult { return CUDA_SUCCESS; };
+  api.mem_create = [](CUmemGenericAllocationHandle* h, size_t, const CUmemAllocationProp*,
+                      unsigned long long) -> CUresult {
+    *h = FakeVmmState::Current()->next_handle++;
+    FakeVmmState::Current()->releases[*h] = 0;
+    return CUDA_SUCCESS;
+  };
+  api.mem_release = [](CUmemGenericAllocationHandle h) -> CUresult {
+    ++FakeVmmState::Current()->releases[h];
+    return CUDA_SUCCESS;
+  };
+  api.mem_map = [](CUdeviceptr va, size_t, size_t, CUmemGenericAllocationHandle h, unsigned long long) -> CUresult {
+    FakeVmmState::Current()->mapped[va] = h;
+    return CUDA_SUCCESS;
+  };
+  api.mem_unmap = [](CUdeviceptr va, size_t) -> CUresult {
+    return FakeVmmState::Current()->mapped.erase(va) == 1 ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE;
+  };
+  api.mem_set_access = [](CUdeviceptr, size_t, const CUmemAccessDesc*, size_t) -> CUresult { return CUDA_SUCCESS; };
+
+  auto physical = std::make_shared<CudaDeviceMemoryBudget>();
+  auto account = std::make_shared<SessionBudgetAccount>(physical);
+  const size_t bank_slot_bytes[1] = {kGran};
+  auto donor = CudaVmmMultiBankBuffer::TryCreateWithApi(api, /*device_id=*/0, bank_slot_bytes, /*num_banks=*/1,
+                                                        /*max_slots=*/4, /*min_slots=*/1, account,
+                                                        /*manage_cuda_device=*/false);
+  auto borrower = CudaVmmMultiBankBuffer::TryCreateWithApi(api, /*device_id=*/0, bank_slot_bytes, /*num_banks=*/1,
+                                                           /*max_slots=*/5, /*min_slots=*/0, account,
+                                                           /*manage_cuda_device=*/false, /*initial_slots=*/0);
+  ASSERT_NE(donor, nullptr);
+  ASSERT_NE(borrower, nullptr);
+  EXPECT_EQ(borrower->ActiveSlots(), 0);
+  EXPECT_EQ(state.Live(), 4);
+
+  // Only the donor's pages above min_slots are offered; the borrower creates the pages they do not cover.
+  const auto tail = donor->TailPageHandles();
+  ASSERT_EQ(tail.size(), 3u);
+  auto donors = tail;
+  EXPECT_EQ(borrower->GrowToSlotsAliased(5, donors), 5);
+  EXPECT_TRUE(donors.empty());
+  EXPECT_EQ(borrower->AliasedBytes(), 3 * kGran);
+  EXPECT_EQ(borrower->MappedBytes(), 2 * kGran);
+  EXPECT_EQ(borrower->TailPageHandles().size(), 2u);
+  EXPECT_EQ(state.Live(), 6);
+  EXPECT_EQ(physical->GetStats().committed, 6 * kGran);
+
+  // Shrinking unmaps the aliases but frees only the borrower's own pages.
+  bool all_unmapped = false;
+  EXPECT_EQ(borrower->ShrinkToSlots(0, &all_unmapped), 2 * kGran);
+  EXPECT_TRUE(all_unmapped);
+  EXPECT_EQ(borrower->AliasedBytes(), 0u);
+  EXPECT_EQ(state.Live(), 4);
+  EXPECT_EQ(physical->GetStats().committed, 4 * kGran);
+
+  donors = tail;
+  EXPECT_EQ(borrower->GrowToSlotsAliased(3, donors), 3);
+  borrower.reset();
+  EXPECT_EQ(state.Live(), 4);
+  EXPECT_EQ(donor->MappedBytes(), 4 * kGran);
+  donor.reset();
+  EXPECT_TRUE(state.mapped.empty());
+  for (const auto& [handle, count] : state.releases) EXPECT_EQ(count, 1) << "handle " << handle;
+  EXPECT_EQ(physical->GetStats().committed, 0u);
+  FakeVmmState::Current() = nullptr;
+}
+
 namespace {
 std::function<std::string(const char*)> KvConfigGetter(std::map<std::string, std::string> values) {
   return [values = std::move(values)](const char* key) {
