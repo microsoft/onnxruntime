@@ -799,6 +799,11 @@ MlasFlashAttentionGQA(
         return;
     }
     if (args->sequence_length == 1) {
+#if defined(MLAS_TARGET_AMD64)
+        if (GetMlasPlatform().Avx2Supported_ && MlasGQADecodeGroupedAvx2(args, ThreadPool)) {
+            return;
+        }
+#endif
         // Decode: M = 1, use the GEMV kernels (no SGEMM packing overhead).
         if (args->flash_decoding_partials != nullptr) {
             // Flash decoding: two-phase approach when KV is partitioned across threads.
