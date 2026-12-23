@@ -107,7 +107,7 @@ struct ProblemT {
         uint16_t bits;
         std::memcpy(&bits, &s, sizeof(bits));
         bits &= 0xFFFC;
-        std::memcpy(&s, &bits, sizeof(bits));
+        std::memcpy(static_cast<void*>(&s), &bits, sizeof(bits));
       }
     }
     d_weight.Upload(weight.data());
@@ -382,7 +382,7 @@ void ExpectShortScalesDetected(ProblemT<T>& p, cudaStream_t stream) {
   uint16_t bits;
   std::memcpy(&bits, &scales.back(), sizeof(bits));
   bits |= 1;
-  std::memcpy(&scales.back(), &bits, sizeof(bits));
+  std::memcpy(static_cast<void*>(&scales.back()), &bits, sizeof(bits));
   DeviceBuffer longer(scales.size() * sizeof(T));
   longer.Upload(scales.data());
   CheckCuda(wo::Int4ScalesAreShort(longer.data(), static_cast<int64_t>(scales.size()), stream, is_short));
