@@ -1123,11 +1123,8 @@ keeps the scalar kernel's tuned variants.
   27.2 us at 8 rows and 37.7 to 35.6 us at 16 rows (the verify graphs -1.4%,
   -2.3% and -1.3%); the same split was slower for q/k/v/gate, o and gate/up, and
   splits that kept 32-column tiles were slower for every projection. The
-  tactic selection version was bumped to 6 for the BF16 kernel, to 7 when `M = 16`
-  started to admit it, and to 8 for the FP16 kernel and the 2..8-row
-  configurations, so cached tactics are re-profiled. The split-K keeps version 8:
-  it only makes this kernel faster, and the Muse Glimmer caches already select it
-  for down at every `M` bucket up to 16.
+  tactic selection version is 6 with these kernels, so cached tactics are
+  re-profiled.
 
 ### 6.8 Fused SwiGLU (`activation = "swiglu"`)
 
