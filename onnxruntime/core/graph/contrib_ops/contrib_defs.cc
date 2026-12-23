@@ -2185,6 +2185,12 @@ constexpr const char* qMoE_ver1_doc = R"DOC(
       sequence_length independent token rows. router_probs and optional router_weights must contain
       one corresponding row per token in either form.
 
+      Optional shared expert (inputs 21 to 24, CUDA only). With routed the result of the experts above, the output is
+        shared = round_T(shared_expert_activation @ shared_expert_weight^T)
+        gate = round_T(sigmoid(round_T(input @ shared_expert_gate_weight)))
+        output = round_T(round_T(routed) + round_T(shared * gate))
+      which equals a MatMulNBits and a GatedAdd in projected mode after the QMoE without these inputs.
+
       The quantized weights are stored in column major order per expert.
       The quantization block size can be specified. If not provided, column wise quantization is used.
 
@@ -2682,6 +2688,30 @@ static OpSchema QMoESchema() {
                            "3D optional float8e8m0 MXFP activation block-scale tensor for FC2 FP8 activation modes.",
                            "T2",
                            OpSchema::Optional)
+                    .Input(21,
+                           "shared_expert_activation",
+                           "Activated first projection of a shared expert, shaped like input with last dimension "
+                           "shared_inter_size. Inputs 21 to 24 must be provided together; they add the gated shared "
+                           "expert described above to the output.",
+                           "T",
+                           OpSchema::Optional)
+                    .Input(22,
+                           "shared_expert_weight",
+                           "Quantized weight of the shared expert's second projection, in the layout of the "
+                           "MatMulNBits input B for K = shared_inter_size and N = hidden_size.",
+                           "T1",
+                           OpSchema::Optional)
+                    .Input(23,
+                           "shared_expert_scales",
+                           "Scales of shared_expert_weight, in the layout of the MatMulNBits input scales.",
+                           "T",
+                           OpSchema::Optional)
+                    .Input(24,
+                           "shared_expert_gate_weight",
+                           "2D tensor with shape (hidden_size, 1) that projects input to the gate of the shared "
+                           "expert.",
+                           "T",
+                           OpSchema::Optional)
                     .Output(0,
                             "output",
                             "output tensor with same shape of input",
@@ -2697,6 +2727,12 @@ static OpSchema QMoESchema() {
                                     "Constrain router probability/bias types independently of weight scales.")
                     .TypeAndShapeInferenceFunction(QMoETypeAndShapeInference);
   schema.Attr("quant_type", quant_type_doc, AttributeProto::STRING, std::string("int"));
+  schema.Attr("shared_expert_weight_bits", "Bits of shared_expert_weight, as bits of MatMulNBits.", AttributeProto::INT,
+              static_cast<int64_t>(8));
+  schema.Attr("shared_expert_block_size", "Block size of shared_expert_weight, as block_size of MatMulNBits.",
+              AttributeProto::INT, static_cast<int64_t>(32));
+  schema.Attr("shared_expert_weight_prepacked", "Layout of shared_expert_weight, as weight_prepacked of MatMulNBits.",
+              AttributeProto::INT, static_cast<int64_t>(0));
   return schema;
 }
 
