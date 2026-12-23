@@ -190,6 +190,9 @@ void AttentionKernelDebugInfo::Print(const char* operator_name,
   if (num_splits.has_value()) {
     sstream << " NumSplits=" << num_splits.value();
   }
+  if (gqa_tc_mma != nullptr) {
+    sstream << " GqaMma=" << gqa_tc_mma;
+  }
   if (gqa_group_size.has_value()) {
     sstream << " GqaGroupSize=" << gqa_group_size.value();
   }

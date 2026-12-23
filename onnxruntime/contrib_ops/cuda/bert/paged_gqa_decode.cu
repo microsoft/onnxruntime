@@ -433,6 +433,14 @@ __global__ void __launch_bounds__(256) PagedGqaDecodeCombineKernel(const PagedGq
 
 }  // namespace
 
+bool PagedGqaWgmmaBuilt() {
+#if defined(COMPILE_HOPPER_TMA_GEMMS)  // defined when the 90a-only sources are built
+  return true;
+#else
+  return false;
+#endif
+}
+
 bool PagedGqaDecodeSupported(int num_heads, int kv_heads, int head_size, int block_size) {
   if (kv_heads <= 0 || num_heads % kv_heads != 0) return false;
   const int group = num_heads / kv_heads;
