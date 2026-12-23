@@ -1813,9 +1813,20 @@ class WasmWebGpuPluginExternalDataLoader final : public IExternalDataLoader {
                     FileOffsetType data_offset,
                     SafeInt<size_t> data_length,
                     Tensor& tensor) const override {
-    // Match the Wasm initializer limit before non-JSPI builds narrow offsets to 32 bits.
-    constexpr uint64_t kWasmOffsetLimit = uint64_t{1} << 32;
     const size_t byte_size = static_cast<size_t>(data_length);
+#if defined(ORT_WASM_JSPI)
+    // JSPI passes offset and length as IEEE-754 doubles, supporting >4 GiB Blobs up to Number.MAX_SAFE_INTEGER.
+    constexpr uint64_t kMaxJsSafeInteger = (uint64_t{1} << 53) - 1;
+    if (data_offset < 0 ||
+        static_cast<uint64_t>(data_offset) > kMaxJsSafeInteger ||
+        byte_size > kMaxJsSafeInteger - static_cast<uint64_t>(data_offset)) {
+      return ORT_MAKE_STATUS(
+          ONNXRUNTIME, INVALID_ARGUMENT,
+          "External initializer offset and size exceed the safe JavaScript integer range.");
+    }
+#else
+    // Match the 32-bit Wasm initializer limit before non-JSPI builds narrow offsets to int32_t.
+    constexpr uint64_t kWasmOffsetLimit = uint64_t{1} << 32;
     if (data_offset < 0 ||
         static_cast<uint64_t>(data_offset) >= kWasmOffsetLimit ||
         byte_size >= kWasmOffsetLimit - static_cast<uint64_t>(data_offset)) {
@@ -1823,6 +1834,7 @@ class WasmWebGpuPluginExternalDataLoader final : public IExternalDataLoader {
           ONNXRUNTIME, INVALID_ARGUMENT,
           "External initializer offset and size are out of bounds or cannot be read in full (>4GB).");
     }
+#endif
 
     if (tensor.Location().device.Type() != OrtDevice::GPU ||
         tensor.Location().name != WEBGPU_BUFFER) {
@@ -1838,14 +1850,14 @@ class WasmWebGpuPluginExternalDataLoader final : public IExternalDataLoader {
 }  // namespace
 
 std::unique_ptr<onnxruntime::IExternalDataLoader> PluginExecutionProvider::GetExternalDataLoader() const {
-#if defined(__wasm__)
+#if defined(ORT_MINIMAL_BUILD)
+  return nullptr;
+#elif defined(__wasm__)
   // Mirror the built-in Wasm WebGPU EP direct-upload path for the static WebGPU plugin until
   // external data loading is negotiated through the plugin EP API.
   if (Type() == kWebGpuExecutionProvider) {
     return std::make_unique<WasmWebGpuPluginExternalDataLoader>();
   }
-  return nullptr;
-#elif defined(ORT_MINIMAL_BUILD)
   return nullptr;
 #else
   // PluginExternalDataLoader slices destination tensors via raw byte-pointer arithmetic and uses CUDA-specific

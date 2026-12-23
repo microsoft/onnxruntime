@@ -15,6 +15,10 @@
 #include "gsl/gsl"
 #include "gtest/gtest.h"
 
+#if defined(__wasm__)
+#include <emscripten.h>
+#endif
+
 #include "core/common/logging/sinks/file_sink.h"
 #include "core/common/path_string.h"
 #include "core/framework/config_options.h"
@@ -3106,7 +3110,12 @@ TEST(PluginExecutionProviderTest, WasmWebGpuExternalDataLoader) {
   EXPECT_FALSE(loader->SupportsDataType(ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL));
 
   Tensor webgpu_tensor{DataTypeImpl::GetType<float>(), TensorShape{2}, nullptr, *webgpu_mem_info};
+#if defined(ORT_WASM_JSPI)
+  constexpr int64_t kMaxJsSafeInteger = (int64_t{1} << 53) - 1;
+  const int64_t invalid_offsets[] = {-1, kMaxJsSafeInteger - 7, kMaxJsSafeInteger + 1};
+#else
   const int64_t invalid_offsets[] = {-1, (int64_t{1} << 32) - 8, int64_t{1} << 32, (int64_t{1} << 32) + 3};
+#endif
   for (int64_t offset : invalid_offsets) {
     auto status = loader->LoadTensor(Env::Default(), "weights.data", offset, SafeInt<size_t>{8}, webgpu_tensor);
     EXPECT_FALSE(status.IsOK());
@@ -3115,6 +3124,54 @@ TEST(PluginExecutionProviderTest, WasmWebGpuExternalDataLoader) {
 
   Tensor cpu_tensor{DataTypeImpl::GetType<float>(), TensorShape{2}, CPUAllocator::DefaultInstance()};
   EXPECT_FALSE(loader->LoadTensor(Env::Default(), "weights.data", 0, SafeInt<size_t>{8}, cpu_tensor).IsOK());
+
+#if !defined(ORT_WASM_JSPI)
+  // Verify mounted bytes route through Module.webgpuUploadExternalBuffer (both non-empty and zero-byte loads).
+  // clang-format off
+  EM_ASM(({
+    Module._testPrevMountedFiles = Module.MountedFiles;
+    Module._testPrevUpload = Module.webgpuUploadExternalBuffer;
+    Module._testUploads = [];
+    if (!Module.MountedFiles) {
+      Module.MountedFiles = new Map();
+    }
+    Module.MountedFiles.set('plugin-loader-test.data', new Uint8Array([0, 1, 2, 10, 20, 30, 40, 50, 60, 70, 80]));
+    Module.webgpuUploadExternalBuffer = (bufferHandle, data) => {
+      Module._testUploads.push({ handle: bufferHandle, bytes: Array.from(data) });
+    };
+  }));
+  // clang-format on
+
+  void* const fake_handle = reinterpret_cast<void*>(uintptr_t{0x1234});
+  Tensor non_empty_gpu_tensor{DataTypeImpl::GetType<float>(), TensorShape{2}, fake_handle, *webgpu_mem_info};
+  ASSERT_STATUS_OK(loader->LoadTensor(Env::Default(), "plugin-loader-test.data", 3, SafeInt<size_t>{8},
+                                      non_empty_gpu_tensor));
+
+  Tensor empty_gpu_tensor{DataTypeImpl::GetType<float>(), TensorShape{0}, nullptr, *webgpu_mem_info};
+  ASSERT_STATUS_OK(loader->LoadTensor(Env::Default(), "plugin-loader-test.data", 3, SafeInt<size_t>{0},
+                                      empty_gpu_tensor));
+
+  // clang-format off
+  const int verified = EM_ASM_INT(({
+    const uploads = Module._testUploads || [];
+    const expected = [10, 20, 30, 40, 50, 60, 70, 80];
+    const ok = uploads.length === 2 &&
+               uploads[0].handle === 0x1234 &&
+               uploads[0].bytes.length === expected.length &&
+               expected.every((v, i) => uploads[0].bytes[i] === v) &&
+               uploads[1].handle === 0 &&
+               uploads[1].bytes.length === 0;
+    Module.MountedFiles.delete('plugin-loader-test.data');
+    Module.MountedFiles = Module._testPrevMountedFiles;
+    Module.webgpuUploadExternalBuffer = Module._testPrevUpload;
+    delete Module._testPrevMountedFiles;
+    delete Module._testPrevUpload;
+    delete Module._testUploads;
+    return ok ? 1 : 0;
+  }));
+  // clang-format on
+  EXPECT_EQ(verified, 1);
+#endif
 
   auto [other_ep, other_ort_ep] = test_plugin_ep::MakeTestOrtEp(
       ep_factory, {ep_device.get()}, [](test_plugin_ep::TestOrtEp& test_ep) {
