@@ -261,9 +261,13 @@ Status VarlenCausalConvWithState<T>::ComputeInternal(OpKernelContext* context) c
                   "VarlenCausalConvWithState tree_parent_ids requires basic mode with dilation=1 and kernel_size<=8");
     ORT_RETURN_IF_NOT(tree_parent_ids_tensor->Shape() == TensorShape({total_tokens_64}),
                       "VarlenCausalConvWithState tree_parent_ids must have shape (", total_tokens_64, ")");
+    bool has_tree_rows = true;
     ORT_RETURN_IF_ERROR(ValidateTreeParentIdsCuda(
         Stream(context), "VarlenCausalConvWithState", tree_parent_ids_tensor->Data<int32_t>(),
-        cu_seqlens_tensor->Data<int32_t>(), batch_size_64, total_tokens_64));
+        cu_seqlens_tensor->Data<int32_t>(), batch_size_64, total_tokens_64, /*uniform_seq_len=*/0, &has_tree_rows));
+    // An eager step whose sequences are all linear (-2), e.g. a prefill chunk of a tree-capable graph, runs the
+    // linear kernels, including the split prefix/body launch of long rows.
+    if (!has_tree_rows) tree_parent_ids_tensor = nullptr;
   }
 
   Tensor* output_tensor = context->Output(0, input_shape);
