@@ -68,8 +68,12 @@ def run(*cmd, cwd=None):
 
 def long_path(path):
     # Avoid MAX_PATH failures for deep archive entries on Windows without following symlinks/junctions.
-    path = Path(os.path.abspath(path))
-    return Path(f"\\\\?\\{path}") if PLATFORM == "windows" and not str(path).startswith("\\\\?\\") else path
+    raw = os.path.abspath(path)
+    if PLATFORM != "windows" or raw.startswith(("\\\\?\\", "\\\\.\\")):
+        return Path(raw)
+    if raw.startswith("\\\\"):
+        return Path(f"\\\\?\\UNC\\{raw[2:]}")
+    return Path(f"\\\\?\\{raw}")
 
 
 def use_terrapin():
@@ -267,6 +271,7 @@ def cache_tool(tool, version, url, sha512, root_name, prepare=None):
 
     archive = download(url, sha512)
     staging = tool_dir.parent / f".{ARCH_KEY}-{uuid.uuid4().hex[:8]}"
+    populated = False
     try:
         extract(archive, staging)
         root = staging / root_name
@@ -289,6 +294,7 @@ def cache_tool(tool, version, url, sha512, root_name, prepare=None):
                         print(f"::warning::Failed to clean up {tool_dir} after prepare failure: {cleanup_err}")
                     raise
                 marker.write_text("")
+                populated = True
     finally:
         archive.unlink(missing_ok=True)
         if os.path.lexists(long_path(staging)):
@@ -296,7 +302,8 @@ def cache_tool(tool, version, url, sha512, root_name, prepare=None):
                 remove_tree_with_retry(staging)
             except OSError as cleanup_err:
                 print(f"::warning::Failed to clean up staging directory {staging}: {cleanup_err}")
-    print(f"Cached {tool} at: {tool_dir}")
+    if populated:
+        print(f"Cached {tool} at: {tool_dir}")
     return tool_dir
 
 
