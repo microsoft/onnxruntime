@@ -79,8 +79,10 @@ class DeviceBuffer {
 // weights.
 template <typename T>
 struct ProblemT {
-  ProblemT(int m_, int n_, int k_, uint32_t seed)
-      : m(m_),
+  // `short_scales_`: the scales' two lowest bits are zero, so that the one-FMA dequantization applies.
+  ProblemT(int m_, int n_, int k_, uint32_t seed, bool short_scales_ = false)
+      : short_scales(short_scales_),
+        m(m_),
         n(n_),
         k(k_),
         act(static_cast<size_t>(m_) * k_),
@@ -101,6 +103,12 @@ struct ProblemT {
     }
     for (T& s : scales) {
       s = Act<T>::FromFloat(((gen() & 1) != 0 ? 1.f : -1.f) * scale_dist(gen));
+      if (short_scales) {
+        uint16_t bits;
+        std::memcpy(&bits, &s, sizeof(bits));
+        bits &= 0xFFFC;
+        std::memcpy(&s, &bits, sizeof(bits));
+      }
     }
     d_weight.Upload(weight.data());
     d_scales.Upload(scales.data());
@@ -116,6 +124,7 @@ struct ProblemT {
     d_act.Upload(act.data());
   }
 
+  bool short_scales;
   int m, n, k;
   std::vector<T> act;           // [m][k]
   std::vector<uint8_t> weight;  // interleaved, n * k / 2 bytes
@@ -160,6 +169,7 @@ class Int4TensorCoreGemvTest : public ::testing::Test {
     params.device_sm_count = prop_.multiProcessorCount;
     params.tensor_core = tensor_core;
     params.swiglu = swiglu;
+    params.short_scales = p.short_scales;
     params.debug = log != nullptr;
     // Start from a NaN pattern so that an output that is never written cannot match by accident.
     CheckCuda(cudaMemsetAsync(p.d_out.data(), 0xFF, p.d_out.bytes(), stream_));
@@ -167,7 +177,14 @@ class Int4TensorCoreGemvTest : public ::testing::Test {
       testing::internal::CaptureStdout();
     }
     try {
-      wo::kernel_launcher(kPackingArch, params, stream_);
+      if (rows > 16) {
+        // MatMulNBits calls the 17..32-row kernels itself.
+        if (!wo::LaunchBf16Int4TcGemvWide(params, stream_)) {
+          throw std::runtime_error("the wide tensor-core GEMV did not launch");
+        }
+      } else {
+        wo::kernel_launcher(kPackingArch, params, stream_);
+      }
       CheckCuda(cudaGetLastError());
       CheckCuda(cudaStreamSynchronize(stream_));
     } catch (...) {
@@ -246,7 +263,7 @@ class Int4TensorCoreGemvTest : public ::testing::Test {
   void ExpectMatchesReference(ProblemT<T>& p, const std::vector<float>& w, int rows) {
     std::string log;
     const std::vector<T> out = Run(p, rows, 0, true, kTensorCoreSm, &log);
-    ASSERT_TRUE(UsedTensorCore(log)) << log;
+    ASSERT_TRUE(rows > 16 || UsedTensorCore(log)) << log;
     int bad = 0;
     for (int t = 0; t < rows; ++t) {
       const T* a = &p.act[static_cast<size_t>(t) * p.k];
@@ -354,6 +371,62 @@ TEST_F(Int4TensorCoreGemvTest, Fp16ActivationsMatchScalarKernelAndReference) {
   }
 }
 
+// Scales with few significant bits (Params::short_scales) dequantize with one FMA to the same weights, in every tile
+// configuration, and a single longer scale is detected.
+template <typename T>
+void ExpectShortScalesDetected(ProblemT<T>& p, cudaStream_t stream) {
+  bool is_short = false;
+  CheckCuda(wo::Int4ScalesAreShort(p.d_scales.data(), static_cast<int64_t>(p.scales.size()), stream, is_short));
+  EXPECT_TRUE(is_short);
+  std::vector<T> scales = p.scales;
+  uint16_t bits;
+  std::memcpy(&bits, &scales.back(), sizeof(bits));
+  bits |= 1;
+  std::memcpy(&scales.back(), &bits, sizeof(bits));
+  DeviceBuffer longer(scales.size() * sizeof(T));
+  longer.Upload(scales.data());
+  CheckCuda(wo::Int4ScalesAreShort(longer.data(), static_cast<int64_t>(scales.size()), stream, is_short));
+  EXPECT_FALSE(is_short);
+}
+
+TEST_F(Int4TensorCoreGemvTest, ShortScalesDequantizeToTheSameWeights) {
+  for (int rows : {8, 16}) {
+    for (int n : {496, 512}) {
+      SCOPED_TRACE(testing::Message() << "rows=" << rows << " n=" << n);
+      Problem p(rows, n, 384, 12, /*short_scales_=*/true);
+      ExpectShortScalesDetected(p, stream_);
+      ASSERT_NO_FATAL_FAILURE(ExpectOneHotMatchesScalarKernel(p));
+      ProblemT<f16> p16(rows, n, 384, 12, /*short_scales_=*/true);
+      ExpectShortScalesDetected(p16, stream_);
+      ASSERT_NO_FATAL_FAILURE(ExpectOneHotMatchesScalarKernel(p16));
+    }
+  }
+  for (const Shape& shape : {Shape{65536, 256}, Shape{32832, 256}, Shape{8192, 4224}, Shape{512, 4224}, Shape{512, 16384}}) {
+    SCOPED_TRACE(testing::Message() << "n=" << shape.n << " k=" << shape.k);
+    Problem p(16, shape.n, shape.k, 13, /*short_scales_=*/true);
+    const std::vector<float> w = ProbeWeights(p);
+    for (int rows : {2, 8, 16}) {
+      ASSERT_NO_FATAL_FAILURE(ExpectMatchesReference(p, w, rows));
+    }
+  }
+}
+
+// 17..32 rows of a narrow, mid-K projection (LaunchBf16Int4TcGemvWide): three and four row tiles.
+TEST_F(Int4TensorCoreGemvTest, WideRowCountsMatchReference) {
+  if (prop_.major != 9) {
+    GTEST_SKIP() << "The 17..32-row kernels run on SM 9.0";
+  }
+  for (bool short_scales : {false, true}) {
+    Problem p(32, 512, 4224, 14, short_scales);
+    const std::vector<float> w = ProbeWeights(p);
+    for (int rows : {17, 24, 25, 32}) {
+      ASSERT_NO_FATAL_FAILURE(ExpectMatchesReference(p, w, rows));
+    }
+  }
+  Problem p(32, 512, 4096, 15);
+  EXPECT_THROW(Run(p, 32, 0, true), std::runtime_error);  // K is not above 4096: left to CUTLASS
+}
+
 // The large-M MatMulNBits route dequantizes the INT4 weights into [n_cols][k] column slices (dequantize_int4_interleaved)
 // and runs cuBLAS on them. Every slice, including ones at a nonzero column offset whose scales keep the full
 // matrix's row stride, has to reproduce the weights the scalar GEMV reads.
@@ -409,10 +482,10 @@ TEST_F(Int4TensorCoreGemvTest, DequantizedColumnSlicesMatchGemvWeights) {
 
 // A row's result does not depend on the other rows of the launch: every MMA output is contracted on its own, and for
 // these shapes the one- and two-row-tile kernels split K the same way and add the partial sums in the same order
-// (including the two-way cluster split-K of K = 16384 on SM 9.x). (Shapes whose two-row-tile configuration splits K
+// (including the two-way cluster split-K of N = 8192, K = 4224 on SM 9.x). (Shapes whose two-row-tile configuration splits K
 // differently round the sum differently above eight rows.)
 TEST_F(Int4TensorCoreGemvTest, RowResultsDoNotDependOnRowCount) {
-  for (const Shape& shape : {Shape{2048, 2048}, Shape{512, 16384}}) {
+  for (const Shape& shape : {Shape{2048, 2048}, Shape{8192, 4224}}) {
     SCOPED_TRACE(testing::Message() << "n=" << shape.n << " k=" << shape.k);
     Problem p(16, shape.n, shape.k, 3);
     const std::vector<bf16> all = Run(p, 16, 0, true);
