@@ -1,6 +1,11 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <array>
+#include <limits>
+#include <random>
+#include <type_traits>
+
 #include "core/session/onnxruntime_session_options_config_keys.h"
 #include "gtest/gtest.h"
 #include "test/providers/provider_test_utils.h"
@@ -1740,6 +1745,148 @@ TEST(PadOpTest, Pad_Reflect_SlicedExtentExceeded) {
   test.Config(OpTester::ExpectResult::kExpectFailure,
               "Pad reflect: post-pad");
   test.RunWithConfig();
+}
+
+// Pad straight from the ONNX definition, for non-negative pads (and negative pads in constant mode).
+template <typename T>
+std::vector<T> PadReference(const std::vector<T>& x, const std::vector<int64_t>& dims,
+                            const std::vector<int64_t>& pads, const std::string& mode, T value,
+                            std::vector<int64_t>& out_dims) {
+  const size_t rank = dims.size();
+  out_dims.resize(rank);
+  int64_t out_size = 1;
+  for (size_t a = 0; a < rank; ++a) {
+    out_dims[a] = dims[a] + pads[a] + pads[a + rank];
+    out_size *= out_dims[a];
+  }
+  std::vector<T> y(static_cast<size_t>(out_size));
+  std::vector<int64_t> index(rank, 0);
+  for (int64_t o = 0; o < out_size; ++o) {
+    int64_t remaining = o;
+    for (size_t a = rank; a-- > 0;) {
+      index[a] = remaining % out_dims[a];
+      remaining /= out_dims[a];
+    }
+    bool use_value = false;
+    int64_t src = 0;
+    for (size_t a = 0; a < rank; ++a) {
+      const int64_t n = dims[a];
+      int64_t i = index[a] - pads[a];
+      if (i < 0 || i >= n) {
+        if (mode == "constant") {
+          use_value = true;
+          break;
+        }
+        if (mode == "edge") {
+          i = i < 0 ? 0 : n - 1;
+        } else if (mode == "reflect") {
+          while (i < 0 || i >= n) i = i < 0 ? -i : 2 * (n - 1) - i;
+        } else {
+          while (i < 0) i += n;
+          while (i >= n) i -= n;
+        }
+      }
+      src = src * n + i;
+    }
+    y[static_cast<size_t>(o)] = use_value ? value : x[static_cast<size_t>(src)];
+  }
+  return y;
+}
+
+template <typename T>
+void RunPadAgainstReference(const std::vector<int64_t>& dims, const std::vector<int64_t>& pads,
+                            const std::string& mode, std::mt19937& rng) {
+  int64_t size = 1;
+  for (int64_t d : dims) size *= d;
+  std::vector<T> x(static_cast<size_t>(size));
+  if constexpr (std::is_floating_point_v<T>) {
+    std::uniform_real_distribution<double> dist(-1000.0, 1000.0);
+    for (auto& v : x) v = static_cast<T>(dist(rng));
+  } else {
+    std::uniform_int_distribution<int64_t> dist(std::numeric_limits<T>::min(), std::numeric_limits<T>::max());
+    for (auto& v : x) v = static_cast<T>(dist(rng));
+  }
+  const T value = static_cast<T>(7);
+
+  std::vector<int64_t> out_dims;
+  const std::vector<T> expected = PadReference(x, dims, pads, mode, value, out_dims);
+
+  // One intra-op thread covers the single-threaded paths and two cover the threaded split, without creating a
+  // machine-sized thread pool for every case.
+  for (const int threads : {1, 2}) {
+    OpTester test("Pad", 19);
+    test.AddAttribute("mode", mode);
+    test.AddInput<T>("data", dims, x);
+    test.AddInput<int64_t>("pads", {static_cast<int64_t>(pads.size())}, pads);
+    if (mode == "constant") {
+      test.AddInput<T>("constant_value", {}, {value});
+    }
+    test.AddOutput<T>("output", out_dims, expected);
+    SessionOptions session_options;
+    session_options.intra_op_param.thread_pool_size = threads;
+    test.Config(session_options).ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+  }
+}
+
+template <typename T>
+void RunPadShapeSweep() {
+  std::mt19937 rng(1234);
+  // {top, bottom, left, right} on the last two axes.
+  const std::vector<std::array<int64_t, 4>> inner_pads = {
+      {0, 0, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 2}, {1, 1, 0, 0}, {1, 0, 1, 0}, {2, 3, 3, 2}, {0, 0, 8, 9}};
+  // Includes axes of length 1, where edge and wrap map every pad element to index 0.
+  const std::vector<std::vector<int64_t>> shapes = {{1}, {9}, {3, 1}, {1, 4}, {5, 7}, {3, 4, 6}, {2, 3, 5, 7}};
+  for (const std::string mode : {"constant", "edge", "reflect", "wrap"}) {
+    for (const std::vector<int64_t>& dims : shapes) {
+      const size_t rank = dims.size();
+      std::string shape_str;
+      for (int64_t d : dims) shape_str += std::to_string(d) + "x";
+      shape_str.pop_back();
+      for (const auto& p : inner_pads) {
+        std::vector<int64_t> pads(2 * rank, 0);
+        pads[rank - 1] = p[2];
+        pads[2 * rank - 1] = p[3];
+        if (rank >= 2) {
+          pads[rank - 2] = p[0];
+          pads[2 * rank - 2] = p[1];
+        }
+        // Reflect pads must not exceed the axis length minus one, so reflect needs length >= 2 on a padded axis.
+        bool reflect_invalid = false;
+        for (size_t axis = 0; axis < rank; ++axis) {
+          reflect_invalid |= std::max(pads[axis], pads[axis + rank]) > dims[axis] - 1;
+        }
+        if (mode == "reflect" && reflect_invalid) continue;
+        SCOPED_TRACE(mode + " shape=" + shape_str + " pads=" + std::to_string(p[0]) + "," + std::to_string(p[1]) +
+                     "," + std::to_string(p[2]) + "," + std::to_string(p[3]));
+        RunPadAgainstReference<T>(dims, pads, mode, rng);
+      }
+      // Padding an outer axis takes the general path.
+      if (rank >= 3) {
+        std::vector<int64_t> pads(2 * rank, 0);
+        pads[0] = 1;
+        pads[2 * rank - 1] = 1;
+        SCOPED_TRACE(mode + " rank=" + std::to_string(rank) + " outer pad");
+        RunPadAgainstReference<T>(dims, pads, mode, rng);
+      }
+    }
+  }
+  // Cropping (a negative pad) takes the general path.
+  SCOPED_TRACE("constant crop");
+  RunPadAgainstReference<T>({3, 4, 6}, {0, 0, -1, 0, 1, 2}, "constant", rng);
+}
+
+TEST(PadOpTest, PadMatchesReference_float) { RunPadShapeSweep<float>(); }
+TEST(PadOpTest, PadMatchesReference_double) { RunPadShapeSweep<double>(); }
+TEST(PadOpTest, PadMatchesReference_int32) { RunPadShapeSweep<int32_t>(); }
+TEST(PadOpTest, PadMatchesReference_uint8) { RunPadShapeSweep<uint8_t>(); }
+
+// Large enough (16 MiB) that the work is split across the intra-op thread pool.
+TEST(PadOpTest, PadMatchesReference_Large) {
+  std::mt19937 rng(5678);
+  for (const std::string mode : {"constant", "edge", "reflect", "wrap"}) {
+    SCOPED_TRACE(mode);
+    RunPadAgainstReference<float>({1, 256, 128, 128}, {0, 0, 1, 1, 0, 0, 1, 2}, mode, rng);
+  }
 }
 
 }  // namespace test
