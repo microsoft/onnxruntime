@@ -455,6 +455,26 @@ TEST(MatMulNBitsWorkspace, TacticSelectionPenalizesCutlassOnlyForSmallMAndL2Resi
   EXPECT_FLOAT_EQ(GetWeightOnlyGemmSelectionTime(16, 1024, kL2, false, 1.0f), 1.0f);
 }
 
+TEST(MatMulNBitsWorkspace, TacticProfilerStreamsInt8DecodeWeightsNearL2FromDram) {
+  using llm::kernels::weight_only::ComputeWeightOnlyGemmProfilerBufferSizes;
+  using llm::kernels::weight_only::GetProfilerStreamingL2Bytes;
+  constexpr size_t kL2 = 24 << 20;
+  // K = 2048, N = 12352 INT8: 24.1 MiB of weights, just above L2, must still rotate through more than 2x L2.
+  for (const int m : {1, 2, 8}) {
+    const size_t streaming = GetProfilerStreamingL2Bytes(m, 8, true, true, kL2);
+    const auto sizes = ComputeWeightOnlyGemmProfilerBufferSizes(m, 12352 / 2, 2048, 8, 32, 0, streaming);
+    ASSERT_TRUE(sizes.has_value());
+    EXPECT_GT((*sizes)[1] + (*sizes)[2], 2 * kL2) << "m=" << m;
+  }
+  // Prefill rows, devices without the tensor-core GEMV, and other quantization layouts replay one matrix.
+  EXPECT_EQ(GetProfilerStreamingL2Bytes(16, 8, true, true, kL2), 0u);
+  EXPECT_EQ(GetProfilerStreamingL2Bytes(8, 8, true, false, kL2), 0u);
+  EXPECT_EQ(GetProfilerStreamingL2Bytes(8, 8, false, true, kL2), 0u);
+  // INT4 keeps its single-row rule.
+  EXPECT_EQ(GetProfilerStreamingL2Bytes(1, 4, true, false, kL2), kL2);
+  EXPECT_EQ(GetProfilerStreamingL2Bytes(8, 4, true, true, kL2), 0u);
+}
+
 // ---------------------------------------------------------------------------
 // Test A: EffectiveFpAIntBWorkspaceSm drift guard.
 // Native SM90 arch only when device is SM90 AND weights were prepacked for the Hopper layout.

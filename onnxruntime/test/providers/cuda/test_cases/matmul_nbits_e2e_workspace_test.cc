@@ -302,7 +302,8 @@ std::optional<Level1MemoryEstimate> EstimateMemoryFromGraphProtoShape(
     contrib::cuda::MatMulNBitsMemoryEstimateOptions options = {},
     gsl::span<const int64_t> inferred_shape = {},
     int64_t bits = kE2eBits,
-    int device_major = 8) {
+    int device_major = 8,
+    int l2_cache_bytes = 0) {
   ONNX_NAMESPACE::TypeProto input_type;
   auto* tensor_type = input_type.mutable_tensor_type();
   tensor_type->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT16);
@@ -333,6 +334,7 @@ std::optional<Level1MemoryEstimate> EstimateMemoryFromGraphProtoShape(
   device_prop.major = device_major;
   device_prop.minor = 0;
   device_prop.multiProcessorCount = 108;
+  device_prop.l2CacheSize = l2_cache_bytes;
   return inferred_shape.empty()
              ? EstimateMatMulNBitsMemoryForTest(&node, device_prop, options)
              : EstimateMatMulNBitsMemoryForTest(&node, inferred_shape, device_prop, options);
@@ -874,6 +876,29 @@ TEST(MatMulNBitsWorkspace, Level1DequantGemmScratch) {
     SCOPED_TRACE(std::string("value='") + invalid + "'");
     EXPECT_FALSE(estimate(512, 8, 8, std::string_view{invalid}).has_value());
   }
+}
+
+// The profiler times small row counts of INT8 weights on rotating copies of the weights, so one of those buckets can need
+// more scratch than the largest one.
+TEST(MatMulNBitsWorkspace, Level1LazyProfileScratchCoversEveryMissingBucket) {
+  ScopedEnvironmentVariables scoped_env(
+      EnvVarMap{{"ORT_MATMULNBITS_M_CHUNK_SIZE", optional<std::string>{}},
+                {"ORT_MATMULNBITS_FORCE_CHUNKED", optional<std::string>{"0"}}});
+  const auto transient_bytes = [](int64_t rows, std::string_view profile_m, bool rows_are_upper_bound = false) {
+    const std::array<int64_t, 2> planning_shape{rows, kE2eK};
+    const std::array<int64_t, 2> dynamic_shape{-1, kE2eK};
+    const auto estimate = EstimateMemoryFromGraphProtoShape(
+        rows_are_upper_bound ? dynamic_shape : planning_shape,
+        {/*fpa_intb_gemm=*/std::string_view{"1"}, profile_m, rows_are_upper_bound},
+        rows_are_upper_bound ? gsl::make_span(planning_shape) : gsl::span<const int64_t>{},
+        /*bits=*/8, /*device_major=*/8, /*l2_cache_bytes=*/64 << 20);
+    return estimate.has_value() ? estimate->runtime_transient_bytes : size_t{0};
+  };
+
+  const size_t bucket_8 = transient_bytes(8, "1");
+  ASSERT_GT(bucket_8, transient_bytes(256, "1,2,4,8"));
+  EXPECT_EQ(transient_bytes(256, "1", /*rows_are_upper_bound=*/true), bucket_8);
+  EXPECT_EQ(transient_bytes(-1, "1"), bucket_8);
 }
 
 TEST(MatMulNBitsWorkspace, MaxShapeBudgetChargesMissingSmallerProfileBucket) {
