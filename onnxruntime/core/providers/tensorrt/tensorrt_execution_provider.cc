@@ -1961,6 +1961,11 @@ Status TensorrtExecutionProvider::OnRunEnd(bool sync_stream, const onnxruntime::
   return Status::OK();
 }
 
+Status TensorrtExecutionProvider::Sync() const {
+  CUDA_RETURN_IF_ERROR(cudaDeviceSynchronize());
+  return Status::OK();
+}
+
 // Get the pointer to the IBuilder instance.
 // Note: This function is not thread safe. Calls to this function from different threads must be serialized
 // even though it doesn't make sense to have multiple threads initializing the same inference session.

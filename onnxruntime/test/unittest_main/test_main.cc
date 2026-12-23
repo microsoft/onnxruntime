@@ -161,8 +161,9 @@ extern "C" void ortenv_setup() {
             "\",\n"
             // Enable int64 so the generic (EP-agnostic) int64 operator tests exercise the WebGPU
             // int64 kernels on the plugin path too (mirrors DefaultWebGpuExecutionProvider on the
-            // static path). The key is the un-prefixed provider option name for plugin EPs.
-            "  \"default_ep_options\": { \"enableInt64\": \"1\" },\n"
+            // static path), and preserve the default device across test sessions to avoid creating
+            // thousands of D3D12 command queues and exhausting GPU driver memory.
+            "  \"default_ep_options\": { \"enableInt64\": \"1\", \"preserveDevice\": \"1\" },\n"
             "  \"selected_ep_name\": \"WebGpuExecutionProvider\"\n"
             "}");
       }
@@ -177,8 +178,9 @@ extern "C" void ortenv_setup() {
             "  \"ep_library_registration_name\": \"WebGpuExecutionProvider\",\n"
             // Enable int64 so the generic (EP-agnostic) int64 operator tests exercise the WebGPU
             // int64 kernels on the plugin path too (mirrors DefaultWebGpuExecutionProvider on the
-            // internal EP path). The key is the un-prefixed provider option name for plugin EPs.
-            "  \"default_ep_options\": { \"enableInt64\": \"1\" },\n"
+            // internal EP path), and preserve the default device across test sessions to avoid
+            // exhausting D3D12 command queue memory.
+            "  \"default_ep_options\": { \"enableInt64\": \"1\", \"preserveDevice\": \"1\" },\n"
             "  \"selected_ep_name\": \"WebGpuExecutionProvider\"\n"
             "}");
       }

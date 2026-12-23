@@ -44,6 +44,7 @@ test.each(['android', 'ios'])('EPContext navigation taps the unique button on %s
     return { tap: jest.fn().mockResolvedValue(undefined) };
   });
   const waitFor = jest.fn(() => ({
+    toBeVisible: jest.fn(() => ({ withTimeout: jest.fn().mockResolvedValue(undefined) })),
     toHaveText: jest.fn(() => ({ withTimeout: jest.fn().mockResolvedValue(undefined) })),
   }));
   runInNewContext(readFileSync(join(__dirname, '../test/OnnxruntimeModuleExample.test.js'), 'utf8'), {
@@ -67,7 +68,14 @@ test.each(['android', 'ios'])('EPContext navigation taps the unique button on %s
     1,
     platform === 'android' ? { id: 'ep-context-data-read-test-button' } : { text: 'EPContext Data Read Test' },
   );
-  expect(element.mock.results[0].value.tap).toHaveBeenCalledTimes(1);
-  expect(waitFor).toHaveBeenCalledWith({ tap: expect.any(Function) });
-  expect(waitFor.mock.results[0].value.toHaveText).toHaveBeenCalledWith('14/14 checks passed');
+  if (platform === 'android') {
+    expect(element.mock.results[0].value.tap).toHaveBeenCalledTimes(1);
+    expect(waitFor).toHaveBeenCalledWith({ tap: expect.any(Function) });
+    expect(waitFor.mock.results[0].value.toHaveText).toHaveBeenCalledWith('14/14 checks passed');
+  } else {
+    expect(element).toHaveBeenNthCalledWith(2, { text: 'EPContext Data Read Test' });
+    expect(element.mock.results[1].value.tap).toHaveBeenCalledTimes(1);
+    expect(waitFor.mock.results[0].value.toBeVisible).toHaveBeenCalledTimes(1);
+    expect(waitFor.mock.results[2].value.toHaveText).toHaveBeenCalledWith('14/14 checks passed');
+  }
 });

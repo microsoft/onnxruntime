@@ -2561,6 +2561,10 @@ TEST(CApiTest, basic_cuda_graph) {
 
 #if defined(USE_CUDA) || defined(USE_TENSORRT)
   ASSERT_EQ(cudaSuccess, cudaMemcpy(input_data.get(), x_values.data(), sizeof(float) * x_values.size(), cudaMemcpyHostToDevice));
+  // Synchronize the default stream before graph replay on a non-blocking ORT stream:
+  // cudaMemcpy uses the legacy default stream, which does not implicitly order against
+  // cudaStreamNonBlocking streams used for CUDA/TensorRT graph replay.
+  ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(nullptr));
 #elif defined(USE_DML)
   ComPtr<ID3D12Resource> input_resource;
   Ort::ThrowOnError(ort_dml_api->GetD3D12ResourceFromAllocation(allocator, input_data.get(), &input_resource));
@@ -2626,6 +2630,7 @@ TEST(CApiTest, basic_cuda_graph) {
 
 #if defined(USE_CUDA) || defined(USE_TENSORRT)
   ASSERT_EQ(cudaSuccess, cudaMemcpy(input_data.get(), x_values.data(), sizeof(float) * x_values.size(), cudaMemcpyHostToDevice));
+  ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(nullptr));
 #elif defined(USE_DML)
   UploadDataToDml(dml_objects, input_resource.Get(), gsl::make_span(reinterpret_cast<const std::byte*>(x_values.data()), sizeof(float) * x_values.size()));
 #endif
