@@ -3,6 +3,8 @@
 
 #include "core/platform/threadpool.h"
 #include "core/platform/EigenNonBlockingThreadPool.h"
+#include "core/common/spin_pause.h"
+#include <limits>
 #include <mutex>
 #include "core/util/thread_utils.h"
 #include "test/util/include/scoped_env_vars.h"
@@ -1039,6 +1041,37 @@ TEST(ThreadPoolTest, SpinBackoffEnabled) {
 
 TEST(ThreadPoolTest, SpinBackoffWithTimeBoundedSpin) {
   TestSpinBackoffMode(1000, 8U);  // 1ms + backoff cap 8
+}
+
+TEST(ThreadPoolTest, ScaleSpinCountToPauseCost) {
+  constexpr int kLegacy = kLegacyDefaultSpinCount;
+  constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+
+  EXPECT_EQ(ScaleSpinCountToPauseCost(kLegacy, 25.0, 400.0), kLegacy / 16);
+  EXPECT_EQ(ScaleSpinCountToPauseCost(kLegacy, 16.0, 267.0), 62836);
+
+  // No scaling when SpinPause() is not slower than PAUSE or a measurement is unusable.
+  EXPECT_EQ(ScaleSpinCountToPauseCost(kLegacy, 30.0, 30.0), kLegacy);
+  EXPECT_EQ(ScaleSpinCountToPauseCost(kLegacy, 30.0, 10.0), kLegacy);
+  EXPECT_EQ(ScaleSpinCountToPauseCost(kLegacy, 0.0, 267.0), kLegacy);
+  EXPECT_EQ(ScaleSpinCountToPauseCost(kLegacy, kNaN, 267.0), kLegacy);
+  EXPECT_EQ(ScaleSpinCountToPauseCost(kLegacy, 16.0, kNaN), kLegacy);
+  EXPECT_EQ(ScaleSpinCountToPauseCost(0, 16.0, 267.0), 0);
+
+  // Spinning is never disabled by scaling.
+  EXPECT_EQ(ScaleSpinCountToPauseCost(kLegacy, 1.0, 1e12), 1);
+  EXPECT_EQ(ScaleSpinCountToPauseCost(kLegacy, 16.0, std::numeric_limits<double>::infinity()), 1);
+}
+
+TEST(ThreadPoolTest, DefaultSpinCount) {
+  const int spin_count = DefaultSpinCount();
+  EXPECT_EQ(spin_count, DefaultSpinCount());
+  if (SpinPauseUsesTPause()) {
+    EXPECT_GE(spin_count, 1);
+    EXPECT_LT(spin_count, kLegacyDefaultSpinCount);
+  } else {
+    EXPECT_EQ(spin_count, kLegacyDefaultSpinCount);
+  }
 }
 
 // Tests for sizing default (thread_pool_size <= 0) pools from the environment.
