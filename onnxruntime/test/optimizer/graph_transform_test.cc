@@ -4694,11 +4694,12 @@ ConvActivationBuilder SimpleActivation(const std::string& op_type,
   };
 }
 
-// Use fp16, group 1, NHWC, and a non-1x1 kernel to select Im2ColMatMulProgram.
+// Use fp16, group 1, NHWC, a non-1x1 kernel and even input channels to select Im2ColMatMulProgram.
 void RunWebGpuIm2ColActivationParity(const ConvActivationBuilder& add_activation,
                                      const std::string& expected_activation,
                                      int opset_version,
-                                     int64_t input_channels = 4) {
+                                     int64_t input_channels = 4,
+                                     bool expect_im2col = true) {
   if (!DefaultWebGpuExecutionProvider()) {
     GTEST_SKIP() << "WebGPU EP unavailable in this build.";
   }
@@ -4790,6 +4791,12 @@ void RunWebGpuIm2ColActivationParity(const ConvActivationBuilder& add_activation
       /*transformer=*/nullptr, []() { return DefaultWebGpuExecutionProvider(); }, [](SessionOptions& session_options) {
                                    session_options.enable_profiling = true;
                                    session_options.profile_file_prefix = ORT_TSTR("webgpu_im2col_activation"); });
+
+  if (!expect_im2col) {
+    EXPECT_FALSE(im2col_selected) << "Im2ColMatMul must not run with odd input channels. Conv dispatched to:"
+                                  << observed_conv_programs;
+    return;
+  }
 
   // Im2ColMatMulProgram is restricted to Intel Xe-2/Xe-3.
   if (!im2col_selected) {
@@ -4899,10 +4906,9 @@ TEST_F(GraphTransformationTests, WebGpuIm2ColConvReluFusionMatchesUnfusedResults
   RunWebGpuIm2ColActivationParity(SimpleActivation("Relu"), "Relu", 17);
 }
 
-// Odd input channels give vec_size == 1, which takes the scalar path of the shader (including the
-// subgroup variant when subgroup-size control is available). 4 channels give vec_size == 4 and 2 give 2.
-TEST_F(GraphTransformationTests, WebGpuIm2ColConvOddInputChannelsMatchesUnfusedResults) {
-  RunWebGpuIm2ColActivationParity(SimpleActivation("Relu"), "Relu", 17, /*input_channels=*/3);
+// 4 input channels give vec_size == 4 and 2 give 2. Odd channels would be vec_size == 1, which Conv falls back from.
+TEST_F(GraphTransformationTests, WebGpuIm2ColConvOddInputChannelsFallsBack) {
+  RunWebGpuIm2ColActivationParity(SimpleActivation("Relu"), "Relu", 17, /*input_channels=*/3, /*expect_im2col=*/false);
 }
 
 TEST_F(GraphTransformationTests, WebGpuIm2ColConvTwoInputChannelsMatchesUnfusedResults) {
