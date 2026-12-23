@@ -2371,6 +2371,10 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
       onnxruntime::llm::nvinfer::DataType dtype = is_fp16_ ? onnxruntime::llm::nvinfer::DataType::kHALF : onnxruntime::llm::nvinfer::DataType::kBF16;
       if (is_wfp4afp8 && !use_wfp4afp8_dequant_fallback_) {
         dtype = onnxruntime::llm::nvinfer::DataType::kFP8;
+      } else if (is_nvfp4 && route_native_fp4) {
+        // The native runner multiplies NVFP4 activations. As an FP16/BF16 problem the profiler would size the block
+        // scales for the 32-value blocks of MXFP4, and the NVFP4 kernels (16-value blocks) read past its workspace.
+        dtype = onnxruntime::llm::nvinfer::DataType::kFP4;
       }
       // Weight type: FP4 for MXFP4, INT4 for 4-bit integer, INT8 for 8-bit integer. When the
       // native FP4 path routes to the dense fallback for this call, profile the dense (A16) tactic.
