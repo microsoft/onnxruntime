@@ -54,18 +54,18 @@ ONNX_OPERATOR_KERNEL_EX(
 Status MatMulGemvProgram::GenerateShaderCode(ShaderHelper& shader) const {
   const auto& a = shader.AddInput("a", ShaderUsage::None);
   const auto& b = shader.AddInput("b", ShaderUsage::None);
-  const auto& output = shader.AddOutput("output", ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
+  const auto& output = shader.AddOutput("output", ShaderUsage::UseValueTypeAlias);
   const auto* bias = has_bias_ ? &shader.AddInput("bias", ShaderUsage::None) : nullptr;
   shader.AdditionalImplementation()
-      << GetActivationDeclaration(activation_, "output_value_t", "output_element_t")
+      << GetActivationDeclaration(activation_, "vec4<f32>", "f32")
       << "fn gemv_write(offset: u32, n_vec: u32, acc: vec4<f32>) {\n"
-      << "  var value = output_value_t(acc);\n";
+      << "  var value = acc;\n";
   if (bias != nullptr) {
-    shader.AdditionalImplementation() << "  value += " << bias->GetByOffset("n_vec") << ";\n";
+    shader.AdditionalImplementation() << "  value += vec4<f32>(" << bias->GetByOffset("n_vec") << ");\n";
   }
   shader.AdditionalImplementation()
-      << GetActivationSnippet(activation_, "output_value_t", "output_element_t")
-      << output.SetByOffset("offset", "value") << "}\n";
+      << GetActivationSnippet(activation_, "vec4<f32>", "f32")
+      << output.SetByOffset("offset", "output_value_t(value)") << "}\n";
   return WGSL_TEMPLATE_APPLY(shader, "math/matmul_gemv.wgsl.template",
                              WGSL_TEMPLATE_VARIABLE(a, a),
                              WGSL_TEMPLATE_VARIABLE(b, b));

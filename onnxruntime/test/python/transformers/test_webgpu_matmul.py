@@ -291,16 +291,14 @@ class TestWebGpuMatMul(unittest.TestCase):
                     gemv=False,
                 )
 
-    def test_pointwise_conv_bias_and_activation_exclude_gemv(self):
+    def test_pointwise_conv_bias_and_activation_use_gemv(self):
         rng = np.random.default_rng(49)
         a = rng.normal(0, 0.1, (1, 1, 1, 5120)).astype(np.float16)
         b = rng.normal(0, 0.1, (5120, 48)).astype(np.float16)
         for has_bias, relu in [(False, False), (True, False), (False, True), (True, True)]:
             with self.subTest(has_bias=has_bias, relu=relu):
                 bias = np.linspace(-1, 1, 48, dtype=np.float16) if has_bias else None
-                self.run_case(
-                    a, b, gemv=not (has_bias or relu), model=pointwise_conv_model(b, bias, relu), bias=bias, relu=relu
-                )
+                self.run_case(a, b, model=pointwise_conv_model(b, bias, relu), bias=bias, relu=relu)
 
     def test_robustness_off_decode_and_nonzero_tail(self):
         # Device robustness is immutable and a context can outlive an individual session.
