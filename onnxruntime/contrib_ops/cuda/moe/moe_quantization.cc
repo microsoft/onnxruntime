@@ -20,6 +20,10 @@
 #include "core/providers/cuda/decode_active_rows.h"
 #include "core/providers/cuda/math/unary_elementwise_ops_impl.h"
 #include "contrib_ops/cuda/moe/qmoe_gemm_types.h"
+#include "contrib_ops/cuda/bert/gated_add_impl.h"
+#include "contrib_ops/cuda/llm/fpA_intB_gemv/fpA_intB_gemv.h"
+#include "contrib_ops/cuda/moe/qmoe_shared_expert.h"
+#include "core/providers/cuda/shared_inc/fpgeneric.h"
 #include "contrib_ops/cuda/moe/qmoe_kernels.h"
 #include "contrib_ops/cuda/moe/qmoe_offload_plan.h"
 #include "contrib_ops/cuda/llm/common/env_utils.h"
@@ -328,7 +332,6 @@ namespace cuda {
       T,                                                                          \
       kCudaExecutionProvider,                                                     \
       (*KernelDefBuilder::Create())                                               \
-          .MayInplace(0, 0)                                                       \
           .TypeConstraint("T", DataTypeImpl::GetTensorType<T>())                  \
           .TypeConstraint("T1", {DataTypeImpl::GetTensorType<uint8_t>(),          \
                                  DataTypeImpl::GetTensorType<Float8E4M3FN>()})    \
@@ -368,6 +371,32 @@ std::string GetOffloadInputName(const OpKernelInfo& info, size_t slot) {
 QMoE::QMoE(const OpKernelInfo& op_kernel_info) : CudaKernel(op_kernel_info), MoEBase(op_kernel_info, GetDeviceProp()) {
   enable_kernel_debug_info_ =
       onnxruntime::ParseEnvironmentVariableWithDefault<int>(kEnableQMoEKernelDebugInfo, 0) != 0;
+  has_shared_expert_ = op_kernel_info.GetInputCount() > 21;
+  if (has_shared_expert_) {
+#if USE_FPA_INTB_GEMM
+    const Tensor* weight = nullptr;
+    const Tensor* scales = nullptr;
+    const Tensor* gate_weight = nullptr;
+    ORT_ENFORCE(op_kernel_info.GetInputCount() == 25 && op_kernel_info.TryGetConstantInput(22, &weight) &&
+                    op_kernel_info.TryGetConstantInput(23, &scales) &&
+                    op_kernel_info.TryGetConstantInput(24, &gate_weight),
+                "QMoE: the shared expert needs inputs 21 to 24, with constant weights and scales");
+    ORT_ENFORCE(op_kernel_info.GetAttrOrDefault<int64_t>("shared_expert_weight_bits", 8) == 8 &&
+                    op_kernel_info.GetAttrOrDefault<int64_t>("shared_expert_block_size", 32) == 32 &&
+                    op_kernel_info.GetAttrOrDefault<int64_t>("shared_expert_weight_prepacked", 0) == 1 &&
+                    scales->IsDataType<BFloat16>(),
+                "QMoE: the CUDA shared expert supports BFloat16 with INT8 weights of block size 32 and "
+                "weight_prepacked=1");
+    const TensorShape& weight_shape = weight->Shape();
+    ORT_ENFORCE(weight_shape.NumDimensions() == 3 && weight_shape[2] == 32 &&
+                    scales->Shape() == TensorShape({weight_shape[0], weight_shape[1]}) &&
+                    gate_weight->Shape().Size() == weight_shape[0],
+                "QMoE: the shared expert needs weights [hidden_size, blocks, 32], scales [hidden_size, blocks] and gate "
+                "weights [hidden_size, 1]");
+#else
+    ORT_THROW("QMoE: the shared expert inputs require an ONNX Runtime build with onnxruntime_USE_FPA_INTB_GEMM=ON");
+#endif
+  }
   const auto configured_row_tile_size =
       op_kernel_info.GetConfigOptions().GetConfigEntry(kQMoERowTileSizeConfig);
   const char* row_tile_size_source = kQMoERowTileSizeConfig;
@@ -1589,6 +1618,52 @@ bool AcquireOffloadPrefillWeights(const OffloadPrefillWeightRequest& request, in
 }  // namespace
 
 Status QMoE::ComputeInternal(OpKernelContext* context) const {
+  if (has_shared_expert_) {
+    const Tensor* activation = context->Input<Tensor>(21);
+    ORT_RETURN_IF_NOT(activation != nullptr, "QMoE: the shared expert needs input 21");
+    const TensorShape& input_shape = context->Input<Tensor>(0)->Shape();
+    const TensorShape& activation_shape = activation->Shape();
+    const TensorShape& weight_shape = context->Input<Tensor>(22)->Shape();
+    const size_t rank = input_shape.NumDimensions();
+    ORT_RETURN_IF_NOT(rank > 0 && activation_shape.NumDimensions() == rank &&
+                          input_shape[rank - 1] == weight_shape[0] &&
+                          activation_shape[rank - 1] == weight_shape[1] * weight_shape[2] &&
+                          activation_shape.SizeToDimension(rank - 1) == input_shape.SizeToDimension(rank - 1),
+                      "QMoE: input ", input_shape, " and shared_expert_activation ", activation_shape,
+                      " do not match shared_expert_weight ", weight_shape);
+  }
+  bool shared_expert_done = false;
+  ORT_RETURN_IF_ERROR(ComputeExperts(context, &shared_expert_done));
+  return has_shared_expert_ && !shared_expert_done ? AddSharedExpert(context) : Status::OK();
+}
+
+Status QMoE::AddSharedExpert(OpKernelContext* context) const {
+  const Tensor* input = context->Input<Tensor>(0);
+  const Tensor* activation = context->Input<Tensor>(21);
+  const Tensor* gate_weight = context->Input<Tensor>(24);
+  const size_t rank = input->Shape().NumDimensions();
+  const int64_t hidden = input->Shape()[rank - 1];
+  const int64_t rows = input->Shape().SizeToDimension(rank - 1);
+  const int64_t inter = activation->Shape()[rank - 1];
+  if (rows == 0) return Status::OK();
+  Tensor* output = context->Output(0, input->Shape());
+  cudaStream_t stream = Stream(context);
+  ORT_RETURN_IF_NOT(shared_expert_dense_weight_ != nullptr, "QMoE: the shared expert needs prepacking");
+  auto shared = GetScratchBuffer<BFloat16>(static_cast<size_t>(rows * hidden), GetComputeStream(context));
+  const BFloat16 one = BFloat16(1.0f);
+  const BFloat16 zero = BFloat16(0.0f);
+  CUBLAS_RETURN_IF_ERROR(cublasGemmHelper(
+      GetCublasHandle(context), CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(hidden), static_cast<int>(rows),
+      static_cast<int>(inter), &one, static_cast<const BFloat16*>(shared_expert_dense_weight_.get()),
+      static_cast<int>(inter), activation->Data<BFloat16>(), static_cast<int>(inter), &zero, shared.get(),
+      static_cast<int>(hidden), GetDeviceProp(), UseTF32()));
+  return LaunchProjectedSigmoidGateMul(
+      stream, reinterpret_cast<const uint16_t*>(shared.get()), reinterpret_cast<const uint16_t*>(input->DataRaw()),
+      reinterpret_cast<const uint16_t*>(gate_weight->DataRaw()), reinterpret_cast<const uint16_t*>(output->DataRaw()),
+      reinterpret_cast<uint16_t*>(output->MutableDataRaw()), rows, hidden, hidden, true);
+}
+
+Status QMoE::ComputeExperts(OpKernelContext* context, bool* shared_expert_done) const {
   if (offload_backend_ != nullptr) {
     bool handled = false;
     ORT_RETURN_IF_ERROR(TryComputeWithOffloadBackend(context, handled));
@@ -3580,6 +3655,31 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
 
       launch_fc1(fc1_config, !do_tune && fused_route_launched && skip_expand && fp4_gemv_fc1_pdl);
       launch_fc2(fc2_config, fc2_finalize_pdl && fc1_used_decode);
+      if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+        if (shared_expert_scales_ != nullptr && fused_route_launched && fc2_finalize_pdl && fc2_used_decode) {
+          SharedExpertTailParams tail;
+          tail.activation = static_cast<const uint16_t*>(context->Input<Tensor>(21)->DataRaw());
+          tail.weight = static_cast<const uint8_t*>(context->Input<Tensor>(22)->DataRaw());
+          tail.input = static_cast<const uint16_t*>(input->DataRaw());
+          tail.scales = static_cast<const uint16_t*>(shared_expert_scales_.get());
+          tail.gate_weight = static_cast<const uint16_t*>(context->Input<Tensor>(24)->DataRaw());
+          tail.expert_output = static_cast<const uint16_t*>(p_fc2_buf.get());
+          tail.unpermuted_row_to_permuted_row = unpermuted_row_to_permuted_row;
+          tail.expert_indices = expert_indices;
+          tail.expert_scales = expert_scales;
+          tail.output = static_cast<uint16_t*>(output->MutableDataRaw());
+          tail.rows = static_cast<int>(num_rows);
+          tail.k = static_cast<int>(k_);
+          tail.num_experts = num_experts;
+          tail.hidden = static_cast<int>(hidden);
+          tail.inter = static_cast<int>(context->Input<Tensor>(22)->Shape().Size() / hidden);
+          if (SupportsSharedExpertTail(tail)) {
+            ORT_THROW_IF_ERROR(LaunchSharedExpertTail(tail, stream));
+            *shared_expert_done = true;
+            return;
+          }
+        }
+      }
       ck::finalizeMoeRoutingKernelLauncher<T, T, T>(
           static_cast<const T*>(p_fc2_buf.get()), static_cast<T*>(output->MutableDataRaw()),
           nullptr, expert_scales, unpermuted_row_to_permuted_row, p_r2u, expert_indices,
@@ -4729,6 +4829,32 @@ Status QMoE::PrePack(const Tensor& tensor, int input_idx, AllocatorPtr alloc,
                      bool& is_packed, PrePackedWeights* prepacked_weights) {
   ORT_UNUSED_PARAMETER(prepacked_weights);
   is_packed = false;
+#if USE_FPA_INTB_GEMM
+  if (input_idx == 22) {
+    shared_expert_weight_ = tensor.DataRaw();
+    return Status::OK();
+  }
+  if (input_idx == 23) {
+    const auto& shape = tensor.Shape();
+    ORT_RETURN_IF_NOT(shared_expert_weight_ != nullptr, "QMoE: shared_expert_weight must be prepacked before its scales");
+    const int hidden = static_cast<int>(shape[0]);
+    const int blocks = static_cast<int>(shape[1]);
+    const size_t elements = SafeInt<size_t>(shape.Size());
+    cudaStream_t stream = nullptr;
+    shared_expert_scales_ = IAllocator::MakeUniquePtr<void>(alloc, elements * sizeof(BFloat16), true);
+    onnxruntime::llm::kernels::fpA_intB_gemv::launch_transpose_scale_kernel<__nv_bfloat16>(
+        stream, static_cast<const __nv_bfloat16*>(tensor.DataRaw()),
+        static_cast<__nv_bfloat16*>(shared_expert_scales_.get()), hidden, blocks);
+    shared_expert_dense_weight_ = IAllocator::MakeUniquePtr<void>(alloc, elements * 32 * sizeof(BFloat16), true);
+    ORT_RETURN_IF_NOT(
+        onnxruntime::llm::kernels::fpA_intB_gemv::dequantize_int8_interleaved(
+            onnxruntime::llm::kernels::fpA_intB_gemv::KernelType::BF16Int8Groupwise, shared_expert_weight_,
+            shared_expert_scales_.get(), shared_expert_dense_weight_.get(), hidden, blocks * 32, 32, stream),
+        "QMoE: unsupported shape of shared_expert_weight");
+    CUDA_RETURN_IF_ERROR(cudaStreamSynchronize(stream));
+    return Status::OK();
+  }
+#endif
   if (offload_node_registered_ && !offload_prepack_bypass_) {
     return Status::OK();
   }
