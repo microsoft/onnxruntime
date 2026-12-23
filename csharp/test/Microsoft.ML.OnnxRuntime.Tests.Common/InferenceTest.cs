@@ -1985,6 +1985,62 @@ namespace Microsoft.ML.OnnxRuntime.Tests
         }
 #endif
 
+        // Test hangs on mobile.
+#if !(ANDROID || IOS)
+        [Fact(DisplayName = "TestModelRunWithTemporaryArguments")]
+        private void TestModelRunWithTemporaryArguments()
+        {
+            // Nothing but the call refers to the RunOptions and the input OrtValue of each run, so only Run can keep them
+            // alive while the native code uses them. Another thread collects the garbage meanwhile.
+            var model = TestDataLoader.LoadModelFromEmbeddedResource("squeezenet.onnx");
+            using (var session = new InferenceSession(model))
+            {
+                var inputName = session.InputNames[0];
+                var data = Enumerable.Range(0, 3 * 224 * 224).Select(i => (i % 255) / 255f).ToArray();
+                long[] shape = { 1, 3, 224, 224 };
+                float[] expected;
+                using (var input = OrtValue.CreateTensorValueFromMemory(data, shape))
+                using (var runOptions = new RunOptions())
+                using (var results = session.Run(runOptions, new Dictionary<string, OrtValue> { [inputName] = input }, session.OutputNames))
+                {
+                    expected = results[0].GetTensorDataAsSpan<float>().ToArray();
+                }
+
+                using (var stop = new System.Threading.CancellationTokenSource())
+                {
+                    var collector = new System.Threading.Thread(() =>
+                    {
+                        while (!stop.IsCancellationRequested)
+                        {
+                            GC.Collect();
+                            GC.WaitForPendingFinalizers();
+                        }
+                    });
+                    collector.Start();
+
+                    try
+                    {
+                        Parallel.For(0, 400, new ParallelOptions { MaxDegreeOfParallelism = 4 }, _ =>
+                        {
+                            using (var results = session.Run(
+                                new RunOptions(),
+                                new Dictionary<string, OrtValue> { [inputName] = OrtValue.CreateTensorValueFromMemory((float[])data.Clone(), shape) },
+                                session.OutputNames))
+                            {
+                                Assert.Equal(expected, results[0].GetTensorDataAsSpan<float>().ToArray());
+                            }
+                        });
+                    }
+                    finally
+                    {
+                        stop.Cancel();
+                        collector.Join();
+                    }
+                }
+            }
+        }
+#endif
+
         [Fact(DisplayName = "TestModelRunAsyncRejectsMismatchedArgumentCounts")]
         private async Task TestModelRunAsyncRejectsMismatchedArgumentCounts()
         {
