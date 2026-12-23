@@ -129,7 +129,8 @@ class SubgroupMatrixGemmImpl final : public Gemm::GemmOptImpl {
       if (M < tiling->tile_m || N < tiling->tile_n) {
         return Status::OK();
       }
-      // Direct-load mode uses subgroupMatrixLoad on input_a and input_b, which requires single-segment bindings.
+      // Direct-load subgroupMatrixLoad requires single-segment bindings. Declining falls back to the
+      // generic kernel; for large-buffer perf, prefer the staged path (tile_k > 0) instead.
       const uint64_t max_binding_size = context.DeviceLimits().maxStorageBufferBindingSize;
       if (static_cast<uint64_t>(a->SizeInBytes()) > max_binding_size ||
           static_cast<uint64_t>(b->SizeInBytes()) > max_binding_size) {

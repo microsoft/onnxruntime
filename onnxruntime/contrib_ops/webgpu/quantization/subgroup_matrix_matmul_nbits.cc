@@ -787,11 +787,9 @@ bool CanApplySubgroupMatrixMatMulNBits(onnxruntime::webgpu::ComputeContext& cont
     return false;
   }
 
-  // The 8x16x16 and 16x16x16 subgroup-matrix kernels access input A (or prepacked A), output, and any
-  // padded tail buffer via subgroupMatrixLoad/Store, which require single-segment bindings. Check
-  // maxStorageBufferBindingSize here so oversized tensors fall back to segmented-capable kernels
-  // instead of failing at codegen time. (The 8x8x8 template stages via workgroup memory using
-  // getByOffset/setByOffset and already supports segmented bindings.)
+  // 8x16x16 and 16x16x16 use subgroupMatrixLoad/Store on A, output, and tail_output, requiring
+  // single-segment bindings. Declining skips subgroup-matrix; for large-buffer perf, stage via
+  // workgroup memory (like 8x8x8) to support segmented bindings.
   if (!config->Is(8, 8, 8) && M != std::numeric_limits<uint32_t>::max()) {
     const uint64_t max_binding_size = context.DeviceLimits().maxStorageBufferBindingSize;
     const uint64_t element_size = is_fp16 ? sizeof(MLFloat16) : sizeof(float);
