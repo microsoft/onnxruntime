@@ -3064,7 +3064,64 @@ TEST(PluginExecutionProviderTest, GetExternalDataLoaderSelectionAndConfiguration
     ASSERT_STATUS_OK(loader->Configure(disable_options));
     EXPECT_FALSE(loader->IsEnabled());
   }
+
+  // Native WebGPU plugin EPs do not use the Wasm-only direct external data loader.
+  {
+    ctx.ResetCallbacks();
+    ctx.is_cuda_ep = false;
+    auto [ep, ort_ep] = ctx.MakeEp({}, OrtDevice::VendorIds::MICROSOFT, OrtDevice::GPU, true, true,
+                                   [](test_plugin_ep::TestOrtEp& test_ep) {
+                                     test_ep.GetName = [](const OrtEp*) noexcept -> const char* {
+                                       return kWebGpuExecutionProvider;
+                                     };
+                                   });
+    EXPECT_EQ(ep->GetExternalDataLoader(), nullptr);
+  }
 }
 #endif  // !defined(ORT_MINIMAL_BUILD) && !defined(__wasm__)
+
+#if defined(__wasm__)
+TEST(PluginExecutionProviderTest, WasmWebGpuExternalDataLoader) {
+  test_plugin_ep::TestOrtEpFactory ep_factory;
+  OrtDevice gpu_device(OrtDevice::GPU, OrtDevice::MemType::DEFAULT, OrtDevice::VendorIds::MICROSOFT, 0, 16);
+  auto webgpu_mem_info = std::make_unique<OrtMemoryInfo>(
+      WEBGPU_BUFFER, OrtAllocatorType::OrtDeviceAllocator, gpu_device, OrtMemTypeDefault);
+  auto hw_device = test_plugin_ep::MakeTestOrtHardwareDevice(OrtHardwareDeviceType_GPU);
+  auto ep_device = test_plugin_ep::MakeTestOrtEpDevice(hw_device.get(), ep_factory, webgpu_mem_info.get(), nullptr);
+
+  auto [webgpu_ep, webgpu_ort_ep] = test_plugin_ep::MakeTestOrtEp(
+      ep_factory, {ep_device.get()}, [](test_plugin_ep::TestOrtEp& test_ep) {
+        test_ep.GetName = [](const OrtEp*) noexcept -> const char* { return kWebGpuExecutionProvider; };
+      });
+  auto loader = webgpu_ep->GetExternalDataLoader();
+  ASSERT_NE(loader, nullptr);
+
+  EXPECT_TRUE(loader->CanLoad(*webgpu_mem_info));
+  EXPECT_FALSE(loader->CanLoad(CPUAllocator::DefaultInstance()->Info()));
+  OrtMemoryInfo other_gpu_mem_info("OtherGpu", OrtAllocatorType::OrtDeviceAllocator, gpu_device, OrtMemTypeDefault);
+  EXPECT_FALSE(loader->CanLoad(other_gpu_mem_info));
+
+  EXPECT_TRUE(loader->SupportsDataType(ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT));
+  EXPECT_TRUE(loader->SupportsDataType(ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8));
+  EXPECT_FALSE(loader->SupportsDataType(ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL));
+
+  Tensor webgpu_tensor{DataTypeImpl::GetType<float>(), TensorShape{2}, nullptr, *webgpu_mem_info};
+  const int64_t invalid_offsets[] = {-1, (int64_t{1} << 32) - 8, int64_t{1} << 32, (int64_t{1} << 32) + 3};
+  for (int64_t offset : invalid_offsets) {
+    auto status = loader->LoadTensor(Env::Default(), "weights.data", offset, SafeInt<size_t>{8}, webgpu_tensor);
+    EXPECT_FALSE(status.IsOK());
+    EXPECT_EQ(status.Code(), common::INVALID_ARGUMENT);
+  }
+
+  Tensor cpu_tensor{DataTypeImpl::GetType<float>(), TensorShape{2}, CPUAllocator::DefaultInstance()};
+  EXPECT_FALSE(loader->LoadTensor(Env::Default(), "weights.data", 0, SafeInt<size_t>{8}, cpu_tensor).IsOK());
+
+  auto [other_ep, other_ort_ep] = test_plugin_ep::MakeTestOrtEp(
+      ep_factory, {ep_device.get()}, [](test_plugin_ep::TestOrtEp& test_ep) {
+        test_ep.GetName = [](const OrtEp*) noexcept -> const char* { return "OtherPluginEP"; };
+      });
+  EXPECT_EQ(other_ep->GetExternalDataLoader(), nullptr);
+}
+#endif  // defined(__wasm__)
 
 }  // namespace onnxruntime::test
