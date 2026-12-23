@@ -345,6 +345,12 @@ class MatMulNBits final : public CudaKernel {
     }
 
 #if USE_FPA_INTB_GEMM
+    // The decode kernels prefetch constant weights while the preceding kernel still runs.
+    const Tensor* constant_input = nullptr;
+    programmatic_launch_ = sm_ >= 90 && info.TryGetConstantInput(1, &constant_input) &&
+                           info.TryGetConstantInput(kInputIndexScale, &constant_input) &&
+                           ParseEnvironmentVariableWithDefault<int>("ORT_MATMUL_NBITS_PDL", 1) != 0;
+    prefetch_steps_ = ParseEnvironmentVariableWithDefault<int>("ORT_MATMUL_NBITS_L2_PREFETCH", 4);
     weight_prepacked_ = info.GetAttrOrDefault<int64_t>("weight_prepacked", kMatMulNBitsWeightNotPrepacked);
     ORT_ENFORCE(weight_prepacked_ == kMatMulNBitsWeightNotPrepacked ||
                     weight_prepacked_ == kMatMulNBitsWeightPrepackedSm80 ||
@@ -614,6 +620,8 @@ class MatMulNBits final : public CudaKernel {
   bool short_gemm_{false};
   bool short_gemm_auto_{false};
   bool tensor_core_gemv_{true};
+  bool programmatic_launch_{false};
+  int prefetch_steps_{0};
   int64_t weight_prepacked_{kMatMulNBitsWeightNotPrepacked};
   // Max rows of A per fpA_intB launch; 0 disables M chunking.
   int m_chunk_size_{0};

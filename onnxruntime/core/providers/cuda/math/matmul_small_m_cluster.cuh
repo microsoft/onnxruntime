@@ -15,6 +15,7 @@
 // workspace, counter or second kernel.
 #pragma once
 
+#include "core/providers/cuda/cu_inc/programmatic_launch.cuh"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
@@ -84,6 +85,8 @@ __global__ void __launch_bounds__(kThreads)
   const int g = lane >> 2;
   const int t = lane & 3;
 
+  // A dependent kernel reads only constants before it waits for this one, so it may start right away.
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
   // B is a constant initializer, so it may be read before the producer of A has finished.
   const T* bp = b + static_cast<size_t>(rank * kc + 2 * t) * n + tile * kTileN + 4 * g;
   uint2 wv[kMaxKb][4];
@@ -120,8 +123,6 @@ __global__ void __launch_bounds__(kThreads)
       Mma<T>(d[1], f1, b0, b1);
     }
   }
-  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-
   // Partials are indexed by (MMA tile, lane, fragment element): kThreads of them per CTA. CTA q of the cluster
   // owns partial indices [q * per, (q + 1) * per); every CTA stores its warp-reduced partials straight into the
   // owner's inbox (slot = source rank), so one cluster barrier separates the stores from the owner's sums.
@@ -181,6 +182,7 @@ cudaError_t Launch(cudaStream_t stream, const T* a, const T* b, T* c, int m, int
   attrs[1].val.programmaticStreamSerializationAllowed = 1;
   cfg.attrs = attrs;
   cfg.numAttrs = pdl ? 2 : 1;
+  if (pdl) onnxruntime::cuda::PreferSharedMemory<SmallMGemvClusterKernel<T>>();
   return cudaLaunchKernelEx(&cfg, SmallMGemvClusterKernel<T>, a, b, c, m, n, k);
 }
 
