@@ -4421,6 +4421,7 @@ Status PagedXqaDecodeAttention(
       gp.num_blocks = parameters.num_blocks;
       gp.local_window = parameters.local_window_size;
       gp.num_splits = data.gqa_decode_splits;
+      gp.wgmma = data.gqa_decode_wgmma;
       gp.partial_o = data.gqa_partial_o;
       gp.partial_ml = data.gqa_partial_ml;
       gp.output = reinterpret_cast<__nv_bfloat16*>(data.output);
