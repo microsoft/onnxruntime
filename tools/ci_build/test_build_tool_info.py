@@ -218,7 +218,7 @@ class TestBuildToolInfo(unittest.TestCase):
             def run_installer(done_event=None):
                 try:
                     runpy.run_path(str(installer))
-                except BaseException as exc:
+                except (Exception, SystemExit) as exc:
                     errors.append(exc)
                 finally:
                     if done_event is not None:
@@ -390,7 +390,7 @@ class TestBuildToolInfo(unittest.TestCase):
             def run_installer(done_event=None):
                 try:
                     runpy.run_path(str(installer))
-                except BaseException as exc:
+                except (Exception, SystemExit) as exc:
                     errors.append(exc)
                 finally:
                     if done_event is not None:
@@ -414,9 +414,7 @@ class TestBuildToolInfo(unittest.TestCase):
                 second_thread = threading.Thread(target=run_installer, args=(second_finished,))
                 second_thread.start()
                 time.sleep(0.5)
-                self.assertFalse(
-                    second_finished.is_set(), "Second job bypassed POSIX cache lock while first held it"
-                )
+                self.assertFalse(second_finished.is_set(), "Second job bypassed POSIX cache lock while first held it")
                 self.assertTrue(lock_path.exists())
 
                 release_lock.set()
