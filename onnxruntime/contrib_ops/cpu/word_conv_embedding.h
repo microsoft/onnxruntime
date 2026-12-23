@@ -23,7 +23,7 @@ class WordConvEmbedding final : public OpKernel {
   Status Compute(OpKernelContext* context) const override;
 
  private:
-  void CharEmbeddingLookup(
+  Status CharEmbeddingLookup(
       const int* seq_ptr,
       const float* char_embedding_weight_p,
       size_t char_embedding_table_size,
@@ -32,7 +32,8 @@ class WordConvEmbedding final : public OpKernel {
       size_t char_embedding_size,
       size_t filter_width,
       const int* words_len_ptr,
-      float* dst) const;
+      float* dst,
+      size_t dst_size) const;
   void ComputeConvMaxPoolWithActivation(
       AllocatorPtr allocator,
       const float* input,
