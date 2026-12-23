@@ -146,6 +146,8 @@ if (onnxruntime_BUILD_WEBASSEMBLY_STATIC_LIB)
         "-s ALLOW_MEMORY_GROWTH=1 -s \"EXPORTED_RUNTIME_METHODS=['FS']\" --preload-file ${CMAKE_CURRENT_BINARY_DIR}/testdata@/testdata -s EXIT_RUNTIME=1"
       )
 
+      add_dependencies(onnxruntime_webassembly_test onnxruntime_test_data)
+
       target_link_libraries(onnxruntime_webassembly_test PUBLIC
         onnxruntime_webassembly
         GTest::gtest
@@ -274,8 +276,12 @@ else()
   if (onnxruntime_USE_JSEP OR onnxruntime_USE_WEBGPU OR onnxruntime_USE_WEBNN)
     if (onnxruntime_ENABLE_WEBASSEMBLY_JSPI)
       target_link_options(onnxruntime_webassembly PRIVATE
+        "SHELL:--pre-js \"${ONNXRUNTIME_ROOT}/wasm/pre-jspi.js\""
         "SHELL:-s JSPI=1"
         "SHELL:-s JSPI_EXPORTS=[OrtAppendExecutionProvider,OrtAppendExecutionProviderV2,OrtCreateSession,OrtRun,OrtRunWithBinding,OrtBindInput]"
+      )
+      list(APPEND onnxruntime_webassembly_script_deps
+        "${ONNXRUNTIME_ROOT}/wasm/pre-jspi.js"
       )
     else()
       # NOTE: "-s ASYNCIFY=1" is required for JSEP to work with WebGPU

@@ -128,6 +128,21 @@ jobs:
           .\onnxruntime_provider_test.exe
         working-directory: ${{ github.workspace }}\build\RelWithDebInfo\RelWithDebInfo
 
+      - name: Test Node encrypted EPContext inference
+        shell: pwsh
+        working-directory: ${{ github.workspace }}\js\node
+        env:
+          ORT_ENCRYPTION_PLUGIN_LIBRARY: ${{ github.workspace }}\build\RelWithDebInfo\RelWithDebInfo\example_plugin_ep.dll
+        run: |
+          if (-not (Test-Path $env:ORT_ENCRYPTION_PLUGIN_LIBRARY)) {
+            throw "Example EP plugin is required for encrypted EPContext inference"
+          }
+          $ortBuildDir = Join-Path $env:GITHUB_WORKSPACE 'build\RelWithDebInfo'
+          node ./script/build --config=RelWithDebInfo --test-ep-context "--onnxruntime-build-dir=$ortBuildDir" '--onnxruntime-generator=Visual Studio 17 2022'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm test -- --grep="Encrypted external EPContext inference" --timeout=90000
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Validate C# native delegates
         shell: cmd
         run: python tools\ValidateNativeDelegateAttributes.py

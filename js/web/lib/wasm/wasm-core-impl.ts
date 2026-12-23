@@ -26,7 +26,7 @@ import {
   tensorDataTypeStringToEnum,
   tensorTypeToTypedArrayConstructor,
 } from './wasm-common';
-import { getInstance } from './wasm-factory';
+import { getInstance, isJspiEnabled } from './wasm-factory';
 import { allocWasmString, checkLastError } from './wasm-utils';
 import { loadFile } from './wasm-utils-load-file';
 
@@ -211,6 +211,18 @@ type SupportedTensorDataLocationForInputOutput =
   // Use 'ml-tensor' during inference, but output a tensor located on the CPU.
   | 'ml-tensor-cpu-output';
 
+type GraphCaptureOutputBinding = {
+  /**
+   * position of this output in the native OrtIoBinding output list.
+   */
+  readonly slot: number;
+
+  /**
+   * whether this output was bound to a caller-provided pre-allocated tensor.
+   */
+  readonly preAllocated: boolean;
+};
+
 type IOBindingState = {
   /**
    * the handle of IO binding.
@@ -228,6 +240,25 @@ type IOBindingState = {
    * enum value of the preferred location for each output tensor.
    */
   readonly outputPreferredLocationsEncoded: readonly number[];
+
+  /**
+   * when graph capture is enabled: the outputs bound by the first successful run, keyed by model output index.
+   *
+   * OrtIoBinding keeps its bound outputs across runs under graph capture so replays can return ORT-allocated outputs.
+   * Subsequent runs must request the same outputs in the same pre-allocated vs. ORT-allocated mode; `slot` maps each
+   * output back to its fixed position in OrtIoBinding's output array regardless of fetch order.
+   */
+  graphCaptureOutputs?: ReadonlyMap<number, GraphCaptureOutputBinding>;
+
+  /**
+   * when graph capture is enabled: the pre-allocated output GPUBuffers of the run that captured each graph, keyed by
+   * `getGraphCaptureKey()` and then by model output index.
+   *
+   * A captured graph keeps writing to these buffers, so later runs of the same graph must pass the same buffers. Only
+   * outputs are validated: a replay also keeps reading the input GPUBuffers it was captured with, so inputs must be
+   * updated in place.
+   */
+  readonly capturedGraphOutputBuffers: Map<string, ReadonlyMap<number, GPUBuffer>>;
 };
 
 /**
@@ -243,6 +274,16 @@ type SessionMetadata = [
 ];
 
 const activeSessions = new Map<number, SessionMetadata>();
+
+/**
+ * Tail of the promise chain serializing session creation.
+ *
+ * `createSession` uses module-wide state during session initialization (e.g., `Module.MountedFiles` via
+ * `mountExternalData`/`unmountExternalData`, `webgpuRegisterDevice`/`webgpuOnCreateSession`, and
+ * `wasm.currentContext`). When JSPI suspends `_OrtCreateSession` on async operations such as Blob external-data reads,
+ * overlapping `createSession` calls would otherwise race on or delete each other's mounted files.
+ */
+let sessionCreationChain: Promise<void> = Promise.resolve();
 
 /**
  * get the input/output count of the session.
@@ -333,7 +374,7 @@ export const copyFromExternalBuffer = (model: Uint8Array): [number, number] => {
  * @param options an optional session options object.
  * @returns a 3-elements tuple containing [session handle, input names, output names]
  */
-export const createSession = async (
+const createSessionInternal = async (
   modelData: Uint8Array | SerializableInternalBuffer,
   options?: InferenceSession.SessionOptions,
 ): Promise<SerializableSessionMetadata> => {
@@ -366,7 +407,7 @@ export const createSession = async (
       for (const file of options.externalData) {
         const path = typeof file === 'string' ? file : file.path;
         const data = typeof file === 'string' ? file : file.data;
-        if (BUILD_DEFS.ENABLE_JSPI && data instanceof Blob) {
+        if (isJspiEnabled() && data instanceof Blob) {
           wasm.mountExternalData(path, data);
           continue;
         }
@@ -501,6 +542,7 @@ export const createSession = async (
           // 'ml-tensor-cpu-output' is treated as 'ml-tensor' for the purpose of IO binding.
           .map((l) => (l === 'ml-tensor-cpu-output' ? 'ml-tensor' : l))
           .map((l) => dataLocationStringToEnum(l)),
+        capturedGraphOutputBuffers: new Map(),
       };
     }
 
@@ -540,6 +582,32 @@ export const createSession = async (
 
     // unmount external data if necessary
     wasm.unmountExternalData?.();
+  }
+};
+
+/**
+ * create an inference session from a model data buffer.
+ *
+ * @param modelData - either a Uint8Array object representing the model data, or a 2-elements tuple containing the
+ *     pointer and size of the model data buffer.
+ * @param options an optional session options object.
+ * @returns a 3-elements tuple containing [session handle, input names, output names]
+ */
+export const createSession = async (
+  modelData: Uint8Array | SerializableInternalBuffer,
+  options?: InferenceSession.SessionOptions,
+): Promise<SerializableSessionMetadata> => {
+  const prevCreate = sessionCreationChain;
+  let releaseCreateLock!: () => void;
+  sessionCreationChain = new Promise<void>((resolve) => {
+    releaseCreateLock = resolve;
+  });
+
+  await prevCreate;
+  try {
+    return await createSessionInternal(modelData, options);
+  } finally {
+    releaseCreateLock();
   }
 };
 
@@ -632,6 +700,7 @@ export const prepareInputOutputTensor = async (
   tensorNameUTF8Encoded: number,
   index: number,
   enableGraphCapture = false,
+  registeredGpuBuffers?: GPUBuffer[],
 ): Promise<void> => {
   if (!tensor) {
     tensorHandles.push(0);
@@ -670,6 +739,7 @@ export const prepareInputOutputTensor = async (
       }
 
       rawData = registerBuffer(gpuBuffer, sessionId);
+      registeredGpuBuffers?.push(gpuBuffer);
     } else {
       const registerBuffer = wasm.jsepRegisterBuffer;
       if (!registerBuffer) {
@@ -755,6 +825,26 @@ export const prepareInputOutputTensor = async (
 };
 
 /**
+ * Get the key of the graph that a graph-capture run captures or replays, or `undefined` if the run is never captured.
+ *
+ * The WebGPU EP keeps one graph per `gpu_graph_id` run option (default 0) and never captures `-1`. It parses the id as a
+ * decimal integer, so "1" and "01" are the same graph. The JSEP ignores `gpu_graph_id` and keeps a single graph.
+ *
+ * The first successful run of a graph captures it: ORT performs any warm-up runs internally within that same `run()`.
+ * The exception is a JSEP run with `gpu_graph_id` -1, which has no internal retry, so the JSEP captures one run later;
+ * pinning the buffers of that first run is conservative.
+ */
+const getGraphCaptureKey = (options: InferenceSession.RunOptions): string | undefined => {
+  if (BUILD_DEFS.DISABLE_WEBGPU) {
+    return '0';
+  }
+  const value = options?.extra?.gpu_graph_id;
+  const id = typeof value === 'string' || typeof value === 'number' ? String(value) : value === true ? '1' : '0';
+  const key = /^-?\d+$/.test(id) ? String(Number(id)) : id;
+  return key === '-1' ? undefined : key;
+};
+
+/**
  * perform inference run
  */
 export const run = async (
@@ -807,6 +897,11 @@ export const run = async (
   const outputTensorHandles: number[] = [];
   const inputOutputAllocs: number[] = [];
   const preAllocatedOutputs: number[] = [];
+  const registeredGpuBuffers: GPUBuffer[] = [];
+  let clearBoundOutputsOnFailure = false;
+  let requestedGraphCaptureOutputs: Map<number, GraphCaptureOutputBinding> | undefined;
+  let graphCaptureKey: string | undefined;
+  const preAllocatedOutputBuffers = new Map<number, GPUBuffer>();
 
   const beforeRunStack = wasm.stackSave();
   const inputValuesOffset = wasm.stackAlloc(inputCount * ptrSize);
@@ -818,6 +913,58 @@ export const run = async (
     for (const adapterId of loraAdapterIds) {
       loraAdapterRunCounts.set(adapterId, (loraAdapterRunCounts.get(adapterId) ?? 0) + 1);
     }
+
+    if ((!BUILD_DEFS.DISABLE_JSEP || !BUILD_DEFS.DISABLE_WEBGPU) && ioBindingState && enableGraphCapture) {
+      requestedGraphCaptureOutputs = new Map(
+        outputIndices.map((index, i) => [index, { slot: i, preAllocated: Boolean(outputTensors[i]?.[3]) }]),
+      );
+      const boundOutputs = ioBindingState.graphCaptureOutputs;
+      if (
+        boundOutputs &&
+        (outputIndices.length !== boundOutputs.size ||
+          requestedGraphCaptureOutputs.size !== boundOutputs.size ||
+          [...requestedGraphCaptureOutputs].some(
+            ([index, { preAllocated }]) => boundOutputs.get(index)?.preAllocated !== preAllocated,
+          ))
+      ) {
+        const describe = (outputs: ReadonlyMap<number, GraphCaptureOutputBinding>) =>
+          [...outputs]
+            .map(([index, { preAllocated }]) => {
+              const name = wasm.UTF8ToString(outputNamesUTF8Encoded[index]);
+              return preAllocated ? `${name} (pre-allocated)` : name;
+            })
+            .join(', ');
+        throw new Error(
+          `With graph capture enabled, every run must request the same outputs, each pre-allocated or not as in the ` +
+            `first run (${describe(boundOutputs)}); got ${describe(requestedGraphCaptureOutputs)}. Use a separate ` +
+            'session for a different output configuration.',
+        );
+      }
+
+      // A captured graph keeps writing to the pre-allocated output buffers it was captured with. Reject a different
+      // buffer before anything is registered or bound, rather than returning a buffer that is never written.
+      outputTensors.forEach((tensor, i) => {
+        if (tensor?.[3] === 'gpu-buffer') {
+          preAllocatedOutputBuffers.set(outputIndices[i], tensor[2].gpuBuffer);
+        }
+      });
+      graphCaptureKey = getGraphCaptureKey(options);
+      const capturedBuffers =
+        graphCaptureKey === undefined ? undefined : ioBindingState.capturedGraphOutputBuffers.get(graphCaptureKey);
+      if (capturedBuffers) {
+        for (const [index, gpuBuffer] of preAllocatedOutputBuffers) {
+          if (capturedBuffers.get(index) !== gpuBuffer) {
+            throw new Error(
+              `With graph capture enabled, pre-allocated output "${wasm.UTF8ToString(outputNamesUTF8Encoded[index])}" ` +
+                'must use the same GPUBuffer as the run that captured the graph, because the captured graph keeps ' +
+                'writing to that buffer. Use a separate session (or, with the WebGPU EP, a different gpu_graph_id) to ' +
+                'write to a different buffer.',
+            );
+          }
+        }
+      }
+    }
+
     [runOptionsHandle, runOptionsAllocs] = setRunOptions(options, loraAdapterHandles);
 
     TRACE_EVENT_BEGIN('wasm prepareInputOutputTensor');
@@ -831,6 +978,7 @@ export const run = async (
         inputNamesUTF8Encoded[inputIndices[i]],
         inputIndices[i],
         enableGraphCapture,
+        registeredGpuBuffers,
       );
     }
 
@@ -844,6 +992,7 @@ export const run = async (
         outputNamesUTF8Encoded[outputIndices[i]],
         inputCount + outputIndices[i],
         enableGraphCapture,
+        registeredGpuBuffers,
       );
     }
     TRACE_EVENT_END('wasm prepareInputOutputTensor');
@@ -857,13 +1006,25 @@ export const run = async (
       wasm.setValue(outputNamesOffset + i * ptrSize, outputNamesUTF8Encoded[outputIndices[i]], '*');
     }
 
-    if ((!BUILD_DEFS.DISABLE_JSEP || !BUILD_DEFS.DISABLE_WEBGPU) && ioBindingState && !inputOutputBound) {
+    // Under graph capture, OrtIoBinding retains bound outputs across runs because graph replay executes no kernels and
+    // returns ORT-allocated outputs directly from the binding. External GPU buffers are registered per run (and
+    // unregistered in `finally`), so inputs and pre-allocated outputs must be re-bound on every run while ORT-allocated
+    // outputs are bound once on the first run.
+    if (
+      (!BUILD_DEFS.DISABLE_JSEP || !BUILD_DEFS.DISABLE_WEBGPU) &&
+      ioBindingState &&
+      (!inputOutputBound || enableGraphCapture)
+    ) {
       const { handle, outputPreferredLocations, outputPreferredLocationsEncoded } = ioBindingState;
 
       if (inputNamesUTF8Encoded.length !== inputCount) {
         throw new Error(
           `input count from feeds (${inputCount}) is expected to be always equal to model's input count (${inputNamesUTF8Encoded.length}).`,
         );
+      }
+
+      if (!inputOutputBound) {
+        clearBoundOutputsOnFailure = true;
       }
 
       TRACE_EVENT_BEGIN('wasm bindInputsOutputs');
@@ -876,7 +1037,7 @@ export const run = async (
         }
       }
 
-      // process pre-allocated outputs
+      // process outputs
       for (let i = 0; i < outputCount; i++) {
         const index = outputIndices[i];
         const location = outputTensors[i]?.[3]; // undefined means output is not pre-allocated.
@@ -888,8 +1049,9 @@ export const run = async (
           if (errorCode !== 0) {
             checkLastError(`Can't bind pre-allocated output[${i}] for session=${sessionId}.`);
           }
-        } else {
-          // output is not pre-allocated. reset preferred location.
+        } else if (!inputOutputBound) {
+          // output is not pre-allocated. bind to preferred location (only on the first bound run when graph capture is
+          // enabled, so ORT-allocated outputs stay bound for subsequent replays).
           const errorCode = wasm._OrtBindOutput(
             handle,
             outputNamesUTF8Encoded[index],
@@ -897,19 +1059,11 @@ export const run = async (
             outputPreferredLocationsEncoded[index],
           );
           if (errorCode !== 0) {
-            checkLastError(`Can't bind output[${i}] to ${outputPreferredLocations[i]} for session=${sessionId}.`);
+            checkLastError(`Can't bind output[${i}] to ${outputPreferredLocations[index]} for session=${sessionId}.`);
           }
         }
       }
       TRACE_EVENT_END('wasm bindInputsOutputs');
-      activeSessions.set(sessionId, [
-        sessionHandle,
-        inputNamesUTF8Encoded,
-        outputNamesUTF8Encoded,
-        ioBindingState,
-        enableGraphCapture,
-        true,
-      ]);
     }
 
     wasm.jsepOnRunStart?.(sessionHandle);
@@ -941,12 +1095,41 @@ export const run = async (
       checkLastError('failed to call OrtRun().');
     }
 
+    if (
+      (!BUILD_DEFS.DISABLE_JSEP || !BUILD_DEFS.DISABLE_WEBGPU) &&
+      ioBindingState &&
+      enableGraphCapture &&
+      !inputOutputBound
+    ) {
+      clearBoundOutputsOnFailure = false;
+      if (requestedGraphCaptureOutputs) {
+        ioBindingState.graphCaptureOutputs = requestedGraphCaptureOutputs;
+      }
+      activeSessions.set(sessionId, [
+        sessionHandle,
+        inputNamesUTF8Encoded,
+        outputNamesUTF8Encoded,
+        ioBindingState,
+        enableGraphCapture,
+        true,
+      ]);
+    }
+
+    if ((!BUILD_DEFS.DISABLE_JSEP || !BUILD_DEFS.DISABLE_WEBGPU) && ioBindingState && graphCaptureKey !== undefined) {
+      // The first successful run of a graph captured it. Remember its output buffers to validate later runs.
+      if (!ioBindingState.capturedGraphOutputBuffers.has(graphCaptureKey)) {
+        ioBindingState.capturedGraphOutputBuffers.set(graphCaptureKey, preAllocatedOutputBuffers);
+      }
+    }
+
     const output: TensorMetadata[] = [];
     const outputPromises: Array<Promise<[number, Tensor.DataType]>> = [];
+    const graphCaptureOutputs = enableGraphCapture ? ioBindingState?.graphCaptureOutputs : undefined;
 
     TRACE_EVENT_BEGIN('wasm ProcessOutputTensor');
     for (let i = 0; i < outputCount; i++) {
-      const tensor = Number(wasm.getValue(outputValuesOffset + i * ptrSize, '*'));
+      const outputSlot = graphCaptureOutputs?.get(outputIndices[i])?.slot ?? i;
+      const tensor = Number(wasm.getValue(outputValuesOffset + outputSlot * ptrSize, '*'));
       // TODO: revisit this part to ensure it works for WebGPU when both pre-allocated outputs and
       // preferred location are specified.
       // Certain pre-allocated tensors may already be bound in the IO binding. e.g. the WebNN backend
@@ -1141,14 +1324,7 @@ export const run = async (
       if (wasm._OrtClearBoundOutputs(ioBindingState.handle) !== 0) {
         checkLastError("Can't clear bound outputs.");
       }
-      activeSessions.set(sessionId, [
-        sessionHandle,
-        inputNamesUTF8Encoded,
-        outputNamesUTF8Encoded,
-        ioBindingState,
-        enableGraphCapture,
-        false,
-      ]);
+      clearBoundOutputsOnFailure = false;
     }
     // Wait for all output tensor data to be downloaded.
     for (const [index, data] of await Promise.all(outputPromises)) {
@@ -1157,21 +1333,16 @@ export const run = async (
     TRACE_EVENT_END('wasm ProcessOutputTensor');
     return output;
   } finally {
+    if (clearBoundOutputsOnFailure && ioBindingState) {
+      wasm._OrtClearBoundOutputs(ioBindingState.handle);
+    }
+
     wasm.webnnOnRunEnd?.(sessionHandle);
 
     wasm.stackRestore(beforeRunStack);
 
     if (!BUILD_DEFS.DISABLE_WEBGPU) {
-      inputTensors.forEach((t) => {
-        if (t && t[3] === 'gpu-buffer') {
-          wasm.webgpuUnregisterBuffer!(t[2].gpuBuffer);
-        }
-      });
-      outputTensors.forEach((t) => {
-        if (t && t[3] === 'gpu-buffer') {
-          wasm.webgpuUnregisterBuffer!(t[2].gpuBuffer);
-        }
-      });
+      registeredGpuBuffers.forEach((b) => wasm.webgpuUnregisterBuffer!(b));
     }
     inputTensorHandles.forEach((v) => wasm._OrtReleaseTensor(v));
     outputTensorHandles.forEach((v) => wasm._OrtReleaseTensor(v));

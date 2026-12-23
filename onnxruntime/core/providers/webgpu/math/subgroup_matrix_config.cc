@@ -25,7 +25,9 @@ std::optional<SubgroupMatrixConfig> SelectSubgroupMatrixConfigFromAdapterConfigs
           adapter_config.resultComponentType == preference.resultComponentType &&
           adapter_config.M == preference.M &&
           adapter_config.N == preference.N &&
-          adapter_config.K == preference.K) {
+          adapter_config.K == preference.K &&
+          adapter_config.minSubgroupSize <= preference.subgroupSize &&
+          preference.subgroupSize <= adapter_config.maxSubgroupSize) {
         return preference;
       }
     }

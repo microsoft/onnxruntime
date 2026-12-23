@@ -4335,6 +4335,16 @@ TEST(CApiTest, TestCUDAProviderOptionsMinNumRunsBeforeCudaGraphCapture) {
   EXPECT_THROW(cuda_options.Update({{"min_num_runs_before_cuda_graph_capture", "-1"}}), Ort::Exception);
 }
 
+TEST(CApiTest, TestCUDAProviderOptionsConvPlanCacheSize) {
+  Ort::CUDAProviderOptions cuda_options;
+  EXPECT_NE(cuda_options.GetCUDAProviderOptionsAsString().find("conv_plan_cache_size=8"), std::string::npos);
+  cuda_options.Update({{"conv_plan_cache_size", "64"}});
+  EXPECT_NE(cuda_options.GetCUDAProviderOptionsAsString().find("conv_plan_cache_size=64"), std::string::npos);
+  for (const char* invalid : {"0", "-1", "many", "2147483648"}) {
+    EXPECT_THROW(cuda_options.Update({{"conv_plan_cache_size", invalid}}), Ort::Exception);
+  }
+}
+
 #endif
 
 namespace TestPerSessionCustomThreadHooks {

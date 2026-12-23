@@ -24,10 +24,19 @@ approval: complete the validation and scan gates before merging consumer changes
 ## Central base-image configuration
 
 [`base-images.json`](base-images.json) is the source of truth for image
-repositories, immutable digests, promotion tags and known producer build IDs.
+registries, immutable digests, promotion tags and known producer build IDs.
 Its `dockerfile_defaults` map selects a family for each managed Dockerfile.
 For routine base refreshes, update only the affected `images` entries in this
-manifest. Tags are provenance metadata; builds always use `repository@digest`.
+manifest. Tags are provenance metadata; builds always use
+`<registry>/<family>@<digest>`.
+
+Its `registries` map holds the endpoints that serve the same digests. GitHub
+Actions uses `ghcr`, the public `ghcr.io/microsoft/onnxruntime/base` mirror of
+the official ACR bases, so it pulls anonymously without Azure login. Azure
+Pipelines uses `acr` (`onnxruntimebuildcache.azurecr.io`). Mirror a new digest
+to GHCR before updating its manifest entry. `get_docker_image.py` always uses
+`acr`; `resolve_docker_base_image.py` defaults to `ghcr` and accepts
+`--registry` to select another.
 
 ADO passes `BaseImageFamily` through `get-docker-image-steps.yml` to
 `get_docker_image.py --base-image-family`. GitHub uses the local
@@ -47,10 +56,35 @@ before any step output is written.
 
 The GitHub wrapper resolves the digest before invoking the existing Docker
 action, so the digest enters its build-argument cache key. A manifest update
-therefore invalidates the appropriate derived-image cache without changing the
-existing registry publishing policy. CUDA plugin metadata also records the
+therefore invalidates the appropriate derived-image cache. CUDA plugin metadata also records the
 resolved immutable reference so downstream tests use the packaging run's base,
 not the current manifest's selection.
+
+## Publishing GitHub Actions CI images
+
+CI jobs have `packages: read`. The local `build-docker-image` action only
+pulls or builds images; it never pushes. A cache miss remains usable locally
+without any publishing credential. The action sets `BUILD_UID` to the runner's
+UID and includes it in the checksum, so each runner pool gets a cache tag for
+an image whose user owns its bind-mounted files. The publisher uses the same
+runner pools as CI, so its forced nightly rebuild warms the corresponding
+per-pool UID variants. After pulling or building, the action verifies the image
+user UID matches the runner.
+
+`publish_ci_docker_images.yml` maintains the derived-image cache separately,
+using the same build action, image variants and runner pools as CI. It runs
+nightly, on pushes affecting image inputs, and manually, but only for
+protected `main` or `rel-*` branches in `microsoft/onnxruntime`. It always rebuilds with
+`--no-cache`, refreshing OS packages, then pushes the checksum tag CI pulls
+using the workflow's `GITHUB_TOKEN` with `packages: write`. Existing CI can
+build concurrently; it does not wait for cache publication. This workflow does
+not promote or publish the upstream base images.
+
+Workflow `permissions` are not a security boundary against a modified
+same-repository branch: a contributor with write access could change a workflow
+to request `packages: write` and push a tampered image. The nightly forced
+rebuild limits how long such an image remains published. Fork pull requests
+receive a read-only `GITHUB_TOKEN` and no secrets, so they cannot publish.
 
 Managed Dockerfiles intentionally declare `ARG BASEIMAGE` without a pinned
 default. From the repository root, use the helper for local builds:

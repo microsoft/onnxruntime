@@ -118,6 +118,58 @@ TEST(CUDA_EP_Unittest, MatMulPackedNvfp4WideContiguous128KCancellation) {
   }
 }
 
+TEST(CUDA_EP_Unittest, MatMulPackedMultiMWorkspaceBytes) {
+  contrib::cuda::MatMulPackedParams params;
+  params.k = 4096;
+  params.n = 18560;
+  params.row_bytes = (4096 / 256) * 210;
+  params.ggml_type = 14;  // Q6_K
+  params.bf16_tc_supported = true;
+  params.is_bf16 = true;
+
+  // Eligible multi-M BF16 quantized projections (9 <= M <= 32) return 0 workspace.
+  for (int64_t m : {int64_t{9}, int64_t{16}, int64_t{32}}) {
+    size_t ws = 1;
+    ASSERT_TRUE(contrib::cuda::GetMatMulPackedWorkspaceBytes(params, m, ws).IsOK());
+    EXPECT_EQ(ws, 0u) << "m=" << m;
+  }
+
+  // Fallback cases (M > 32, FP16 input, NVFP4, allow_unrounded_gemv, no BF16 TC) retain scratch_w.
+  {
+    size_t ws = 0;
+    ASSERT_TRUE(contrib::cuda::GetMatMulPackedWorkspaceBytes(params, 33, ws).IsOK());
+    EXPECT_GT(ws, 0u);
+  }
+  {
+    auto fp16_params = params;
+    fp16_params.is_bf16 = false;
+    size_t ws = 0;
+    ASSERT_TRUE(contrib::cuda::GetMatMulPackedWorkspaceBytes(fp16_params, 16, ws).IsOK());
+    EXPECT_GT(ws, 0u);
+  }
+  {
+    auto nvfp4_params = params;
+    nvfp4_params.ggml_type = 40;
+    size_t ws = 0;
+    ASSERT_TRUE(contrib::cuda::GetMatMulPackedWorkspaceBytes(nvfp4_params, 16, ws).IsOK());
+    EXPECT_GT(ws, 0u);
+  }
+  {
+    auto unrounded_params = params;
+    unrounded_params.allow_unrounded_gemv = true;
+    size_t ws = 0;
+    ASSERT_TRUE(contrib::cuda::GetMatMulPackedWorkspaceBytes(unrounded_params, 16, ws).IsOK());
+    EXPECT_GT(ws, 0u);
+  }
+  {
+    auto no_tc_params = params;
+    no_tc_params.bf16_tc_supported = false;
+    size_t ws = 0;
+    ASSERT_TRUE(contrib::cuda::GetMatMulPackedWorkspaceBytes(no_tc_params, 16, ws).IsOK());
+    EXPECT_GT(ws, 0u);
+  }
+}
+
 }  // namespace
 }  // namespace onnxruntime::test
 
