@@ -108,7 +108,7 @@ class TrackingExternalDataLoader final : public IExternalDataLoader {
 
   common::Status FinalizeLoad(const std::function<bool()>&) const override {
     ++state_->finalize_count;
-#if !defined(__wasm__)
+#if !defined(__EMSCRIPTEN__)
     if (!state_->pending_reads.empty()) {
       state_->batch_sizes.push_back(state_->pending_reads.size());
       for (const auto& pending : state_->pending_reads) {
@@ -126,7 +126,7 @@ class TrackingExternalDataLoader final : public IExternalDataLoader {
     state_->pending_reads.clear();
   }
 
-#if defined(__wasm__)
+#if defined(__EMSCRIPTEN__)
   Status LoadTensor(const Env& env, const std::filesystem::path& path, FileOffsetType offset,
                     SafeInt<size_t> length, Tensor& tensor) const override {
 #else
@@ -139,7 +139,7 @@ class TrackingExternalDataLoader final : public IExternalDataLoader {
     }
     ORT_RETURN_IF(state_->failure == ReadFailure::Status, "external loader read failure");
     ORT_RETURN_IF_NOT(length == tensor.SizeInBytes(), "external data length does not match tensor size");
-#if defined(__wasm__)
+#if defined(__EMSCRIPTEN__)
     return env.ReadFileIntoBuffer(
         path.c_str(), offset, length,
         gsl::span<char>(static_cast<char*>(tensor.MutableDataRaw()), tensor.SizeInBytes()));
