@@ -3,6 +3,7 @@
 
 #include "test/unittest_util/base_tester.h"
 
+#include <charconv>
 #include <csignal>
 #include "gmock/gmock.h"
 
@@ -161,16 +162,15 @@ void BaseTester::AddShapeToTensorData(NodeArg& node_arg, gsl::span<const int64_t
     const auto& dim_params_data = *dim_params;
     onnx::TensorShapeProto new_shape;
 
-    // currently hard-code the reserved symbolic names.
-    // TODO: when the list grows longer, consider move it to a better place.
-    const static std::unordered_set<std::string> reserved_symbolic{"batch", "seq"};
-
     for (size_t i = 0; i < dim_params_data.size(); ++i) {
-      if (reserved_symbolic.find(dim_params_data[i]) != reserved_symbolic.end()) {
-        new_shape.add_dim()->set_dim_param(dim_params_data[i]);
-      } else {
-        ASSERT_TRUE(std::stoi(dim_params_data[i]) == dims[i]);
+      int64_t dim_value = 0;
+      const auto& dim_param = dim_params_data[i];
+      const auto [end, error] = std::from_chars(dim_param.data(), dim_param.data() + dim_param.size(), dim_value);
+      if (error == std::errc{} && end == dim_param.data() + dim_param.size()) {
+        ASSERT_TRUE(dim_value == dims[i]);
         new_shape.add_dim()->set_dim_value(dims[i]);
+      } else {
+        new_shape.add_dim()->set_dim_param(dim_param);
       }
     }
     node_arg.SetShape(new_shape);
