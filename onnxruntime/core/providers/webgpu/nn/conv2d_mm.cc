@@ -254,6 +254,7 @@ std::string Conv2dMMProgram::Conv2dCommonSnippet(const ShaderVariableHelper& x, 
             << "    let outWidth = " << (is_channels_last_ ? " i32(uniforms.result_shape[2]) " : " i32(uniforms.result_shape[3]) ") << ";\n"
             << "    " << coord_res_snippet << "\n"
             << "    " << BiasSnippet(has_bias_) << "\n"
+            << (has_residual_ ? "    value = value + getResidualByOutputCoords(coords);\n" : "")
             << "    " << apply_activation << "\n"
             << "    setOutputAtCoords(coords[0], coords[1], coords[2], coords[3], value);\n"
             << "  }\n"
@@ -281,6 +282,16 @@ Status Conv2dMMProgram::GenerateShaderCode(ShaderHelper& shader) const {
     declaration_functions << "fn getBiasByOutputCoords(coords : vec4<i32>) -> bias_value_t {" << "\n"
                           << "  return " << bias.GetByOffset(is_channels_last_ ? "u32(coords.w)" : "u32(coords.y)") << ";\n"
                           << "}";
+  }
+  if (has_residual_) {
+    const auto& residual = shader.AddInput("residual", ShaderUsage::UseUniform | ShaderUsage::UseShapeAndStride | ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
+    inputs.push_back(&residual);
+    declaration_functions << "fn getResidualByOutputCoords(coords : vec4<i32>) -> "
+                          << TypeSnippet(is_vec4_ ? 4 : 1, "x_element_t") << " {\n"
+                          << "  return "
+                          << residual.GetByOffset("u32(getIndexFromCoords4D(coords, vec4<i32>(uniforms.residual_shape)))")
+                          << ";\n"
+                          << "}\n";
   }
   std::string section_prefix;
   std::string main_init;
@@ -331,11 +342,12 @@ bool Conv2dMMProgram::UseRowTable() const {
   return row_table_size >= 8 && row_table_size <= 256 && (row_table_size & (row_table_size - 1)) == 0;
 }
 
-Conv2dMMProgram CreateConv2dMMProgram(const Activation& activation, const std::vector<const Tensor*>& inputs, const std::vector<uint32_t>& pads, const std::vector<uint32_t>& strides, const std::vector<uint32_t>& dilations, Tensor* output, uint32_t dim_a_outer, uint32_t dim_b_outer, uint32_t dim_inner, bool is_channels_last, const std::vector<TensorShape>& input_output_shapes, bool allow_wide_tile, bool allow_wide_workgroup_y, bool specialize) {
+Conv2dMMProgram CreateConv2dMMProgram(const Activation& activation, const std::vector<const Tensor*>& inputs, const std::vector<uint32_t>& pads, const std::vector<uint32_t>& strides, const std::vector<uint32_t>& dilations, Tensor* output, uint32_t dim_a_outer, uint32_t dim_b_outer, uint32_t dim_inner, bool is_channels_last, const std::vector<TensorShape>& input_output_shapes, bool allow_wide_tile, bool allow_wide_workgroup_y, bool specialize, const Tensor* residual) {
   const auto* input = inputs[0];
   const auto* weight = inputs[1];
   bool has_bias = inputs.size() > 2;
   const auto* bias = has_bias ? inputs[2] : nullptr;
+  const bool has_residual = residual != nullptr;
   const auto& input_shape = input_output_shapes[0];
   auto in_channels = is_channels_last ? input_shape[3] : input_shape[1];
   const auto& output_shape = has_bias ? input_output_shapes[3] : input_output_shapes[2];
@@ -374,7 +386,7 @@ Conv2dMMProgram CreateConv2dMMProgram(const Activation& activation, const std::v
   std::vector<uint32_t> element_size = {is_vec4 ? inner_element_size : 1, static_cast<uint32_t>(is_vec4 ? 4 : 1), static_cast<uint32_t>(is_vec4 ? 4 : 1)};
   const auto components = is_vec4 ? 4 : 1;
   const auto input_components = static_cast<int>(inner_element_size == 3 ? 1 : inner_element_size);
-  Conv2dMMProgram program(activation, tile_inner, fit_a_outer, fit_b_outer, fit_inner, is_channels_last, is_vec4, has_bias, std::move(element_size), std::move(elements_per_thread));
+  Conv2dMMProgram program(activation, tile_inner, fit_a_outer, fit_b_outer, fit_inner, is_channels_last, is_vec4, has_bias, has_residual, std::move(element_size), std::move(elements_per_thread));
   TensorShape reduced_input_shape = ReduceShapeByComponents(input_output_shapes[0], input_components);
   TensorShape reduced_weight_shape = ReduceShapeByComponents(input_output_shapes[1], components);
   TensorShape reduced_output_shape = ReduceShapeByComponents(input_output_shapes[has_bias ? 3 : 2], components);
@@ -405,6 +417,9 @@ Conv2dMMProgram CreateConv2dMMProgram(const Activation& activation, const std::v
   if (has_bias) {
     TensorShape reduced_bias_shape = ReduceShapeByComponents(input_output_shapes[2], components);
     program.AddInput({bias, ProgramTensorMetadataDependency::TypeAndRank, reduced_bias_shape, components});
+  }
+  if (has_residual) {
+    program.AddInput({residual, ProgramTensorMetadataDependency::TypeAndRank, reduced_output_shape, components});
   }
   // Multiply-shift divisors for the channel-last input/output offset arithmetic. Zero mul
   // means no exact magic pair exists for the full index range; the shader then divides.
@@ -447,7 +462,7 @@ Conv2dMMProgram CreateConv2dMMProgram(const Activation& activation, const std::v
     return oss.str();
   };
 
-  program.CacheHint(activation.CacheKey(), is_channels_last, stringify({inner_element_size, static_cast<uint32_t>(is_vec4 ? 1 : 0), fit_a_outer, fit_b_outer, fit_inner, tile_a_outer, tile_b_outer, tile_inner, static_cast<uint32_t>(components), static_cast<uint32_t>(static_params.specialize), static_params.x_h, static_params.x_w, static_params.x_cvec, static_params.w_kw, static_params.w_cin, static_params.w_row_stride, static_params.dim_inner, static_params.out_w, static_params.pad_h, static_params.pad_w, static_params.specialize ? static_params.stride_h : 1, static_params.specialize ? static_params.stride_w : 1, static_params.specialize ? static_params.dil_h : 1, static_params.specialize ? static_params.dil_w : 1}))
+  program.CacheHint(activation.CacheKey(), is_channels_last, static_cast<uint32_t>(has_residual), stringify({inner_element_size, static_cast<uint32_t>(is_vec4 ? 1 : 0), fit_a_outer, fit_b_outer, fit_inner, tile_a_outer, tile_b_outer, tile_inner, static_cast<uint32_t>(components), static_cast<uint32_t>(static_params.specialize), static_params.x_h, static_params.x_w, static_params.x_cvec, static_params.w_kw, static_params.w_cin, static_params.w_row_stride, static_params.dim_inner, static_params.out_w, static_params.pad_h, static_params.pad_w, static_params.specialize ? static_params.stride_h : 1, static_params.specialize ? static_params.stride_w : 1, static_params.specialize ? static_params.dil_h : 1, static_params.specialize ? static_params.dil_w : 1}))
       .AddOutput({output, ProgramTensorMetadataDependency::TypeAndRank, reduced_output_shape, components})
       .SetDispatchGroupSize(dispatch[0], dispatch[1], dispatch[2])
       .SetWorkgroupSize(workgroup_size[0], workgroup_size[1], workgroup_size[2])

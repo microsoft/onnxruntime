@@ -183,6 +183,10 @@ Status Conv2dSpatialTiledProgram::GenerateShaderCode(ShaderHelper& shader) const
   if (has_bias_) {
     bias = &shader.AddInput("bias", ShaderUsage::UseValueTypeAlias);
   }
+  const ShaderVariableHelper* residual = nullptr;
+  if (has_residual_) {
+    residual = &shader.AddInput("residual", ShaderUsage::UseValueTypeAlias);
+  }
   const auto& result = shader.AddOutput("result", ShaderUsage::UseValueTypeAlias);
 
   const uint32_t patch_width = (tile_width - 1) + kKernel;
@@ -361,8 +365,13 @@ Status Conv2dSpatialTiledProgram::GenerateShaderCode(ShaderHelper& shader) const
          << "    let ox = tile_x * " << tile_width << " + lx0 + " << dx << ";\n"
          << "    let oy = tile_y * " << tile_height << " + ly0 + " << dy << ";\n"
          << "    if (ox < out_w && oy < out_h && u32(oc_idx) < cout_vec) {\n"
-         << "      let out_offset = ((u32(batch) * uniforms.out_h + u32(oy)) * uniforms.out_w + u32(ox)) * cout_vec + u32(oc_idx);\n"
-         << "      var value = acc" << j << " + bias_value;\n";
+         << "      let out_offset = ((u32(batch) * uniforms.out_h + u32(oy)) * uniforms.out_w + u32(ox)) * cout_vec + u32(oc_idx);\n";
+    if (has_residual_) {
+      body << "      var residual_value = " << to_value_type(residual->GetByOffset("out_offset")) << ";\n"
+           << "      var value = (acc" << j << " + bias_value) + residual_value;\n";
+    } else {
+      body << "      var value = acc" << j << " + bias_value;\n";
+    }
     if (!apply_activation.empty()) {
       body << "      " << apply_activation << "\n";
     }
