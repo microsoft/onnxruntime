@@ -15,10 +15,6 @@
 #include "test/providers/provider_test_utils.h"
 #include "test/util/include/default_providers.h"
 
-#if defined(USE_WEBGPU) && !defined(__wasm__) && !defined(ORT_USE_EP_API_ADAPTERS) && !defined(USE_EXTERNAL_DAWN)
-#include "core/providers/webgpu/webgpu_context.h"
-#endif
-
 namespace onnxruntime {
 namespace test {
 namespace {
@@ -215,14 +211,6 @@ void TestNearestResizeVsReference(const std::vector<int64_t>& x_dims, const std:
   if (!webgpu_ep) {
     GTEST_SKIP() << "WebGPU execution provider is not available.";
   }
-#if defined(USE_WEBGPU) && !defined(__wasm__) && !defined(ORT_USE_EP_API_ADAPTERS) && !defined(USE_EXTERNAL_DAWN)
-  if constexpr (std::is_same_v<T, MLFloat16>) {
-    const auto& context = webgpu::WebGpuContextFactory::GetContext(webgpu_ep->GetDeviceId());
-    if (!context.DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
-      GTEST_SKIP() << "WebGPU adapter does not support shader-f16.";
-    }
-  }
-#endif
   SessionOptions options;
   ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
   std::vector<T> x(static_cast<size_t>(x_dims[0] * x_dims[1] * x_dims[2] * x_dims[3]));

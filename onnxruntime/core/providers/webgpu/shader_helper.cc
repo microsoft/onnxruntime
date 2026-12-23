@@ -476,6 +476,9 @@ Status ShaderHelper::GenerateSourceCode(std::string& code, std::vector<int>& sha
                   [](const ProgramOutput& output) {
                     return output.tensor->GetElementType() == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
                   })) {
+    // Keep this error wording stable: test/util/include/asserts.h matches
+    // "requires f16 but the device does not support it." to centrally skip
+    // FP16 tests on WebGPU adapters without ShaderF16.
     ORT_RETURN_IF_NOT(webgpu_context_.DeviceHasFeature(wgpu::FeatureName::ShaderF16), "Program ", program_.Name(), " requires f16 but the device does not support it.");
     ss << "enable f16;\n";
   }
