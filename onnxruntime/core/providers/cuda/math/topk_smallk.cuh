@@ -158,15 +158,31 @@ __global__ void __launch_bounds__(kThreads, 2) PartialTopK(const T* __restrict__
     return m;
   };
 
-  uint64_t lane_max = 0;
+  // Calls visit(vector, vector index) for every vector of the thread. The later ones are read again on every call.
+  const auto for_each_vector = [&](const auto& visit) {
 #pragma unroll
-  for (int h = 0; h < kHeld; ++h) {
+    for (int h = 0; h < kHeld; ++h) visit(held[h], vec + h * stride);
+    int64_t at = vec + kHeld * stride;
+    if (at < vectors) {
+      Vec next;
+      load(at, next);
+      for (; at < vectors; at += stride) {
+        const Vec cur = next;
+        load(at + stride, next);
+        visit(cur, at);
+      }
+    }
+  };
+
+  // The maxima cover all elements: a bound from the held ones alone would let most of a rising row through.
+  uint64_t lane_max = 0;
+  for_each_vector([&](const Vec& x, int64_t at) {
 #pragma unroll
     for (int j = 0; j < kVec; ++j) {
-      const uint64_t v = composite(held[h], vec + h * stride, j);
+      const uint64_t v = composite(x, at, j);
       lane_max = v > lane_max ? v : lane_max;
     }
-  }
+  });
   uint64_t best = merge_block(WarpSortDescending(lane_max));
   bool again;
   do {
@@ -175,7 +191,7 @@ __global__ void __launch_bounds__(kThreads, 2) PartialTopK(const T* __restrict__
     if (threadIdx.x == static_cast<unsigned>(K - 1)) block_threshold = best > 0 ? best - 1 : 0;
     __syncthreads();
     const uint64_t threshold = block_threshold;
-    const auto collect = [&](const Vec& x, int64_t at) {
+    for_each_vector([&](const Vec& x, int64_t at) {
 #pragma unroll
       for (int j = 0; j < kVec; ++j) {
         const uint64_t v = composite(x, at, j);
@@ -184,19 +200,7 @@ __global__ void __launch_bounds__(kThreads, 2) PartialTopK(const T* __restrict__
           if (slot < kMaxHits) hits[slot] = v;
         }
       }
-    };
-#pragma unroll
-    for (int h = 0; h < kHeld; ++h) collect(held[h], vec + h * stride);
-    int64_t at = vec + kHeld * stride;
-    if (at < vectors) {
-      Vec next;
-      load(at, next);
-      for (; at < vectors; at += stride) {
-        const Vec cur = next;
-        load(at + stride, next);
-        collect(cur, at);
-      }
-    }
+    });
     __syncthreads();
     // Every element above the threshold was collected, or enough of them to raise it: the K-th largest of more than K
     // distinct elements above the threshold is above their smallest.
