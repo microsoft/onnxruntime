@@ -7156,6 +7156,39 @@ TEST_F(GraphTransformationTests, ReluClip11FusionGHIssue9753) {
   ASSERT_TRUE(op_to_count["Clip"] == 1);
 }
 
+// Relu and Clip also support double and integer types. A constant 'min' of these types must not fail the fusion.
+template <typename T>
+static void TestReluClipFusionConstantMin(T min_value) {
+  auto build_test_case = [min_value](ModelTestBuilder& builder) {
+    auto* input_arg = builder.MakeInput<T>({5}, std::vector<T>{T{-5}, T{-1}, T{0}, T{3}, T{9}});
+    auto* relu_output = builder.MakeIntermediate();
+    auto* min_arg = builder.MakeScalarInitializer<T>(min_value);
+    auto* max_arg = builder.MakeScalarInitializer<T>(T{6});
+    auto* output_arg = builder.MakeOutput();
+
+    builder.AddNode("Relu", {input_arg}, {relu_output});
+    builder.AddNode("Clip", {relu_output, min_arg, max_arg}, {output_arg});
+  };
+
+  auto check_graph = [](InferenceSessionWrapper& session) {
+    auto op_to_count = CountOpsInGraph(session.GetGraph());
+    EXPECT_EQ(op_to_count["Relu"], 0);
+    EXPECT_EQ(op_to_count["Clip"], 1);
+  };
+
+  // The outputs are compared with the unfused model, which verifies the 'min' value used after the fusion.
+  TransformerTester(build_test_case, check_graph, TransformerLevel::Default, TransformerLevel::Level1, 14);
+}
+
+TEST_F(GraphTransformationTests, ReluClipFusionConstantMinDataTypes) {
+  TestReluClipFusionConstantMin<double>(-1.0);
+  TestReluClipFusionConstantMin<double>(1.0);
+  TestReluClipFusionConstantMin<int8_t>(-1);
+  TestReluClipFusionConstantMin<int8_t>(1);
+  TestReluClipFusionConstantMin<int32_t>(-1);
+  TestReluClipFusionConstantMin<int32_t>(1);
+}
+
 // Test Reshape Fusion with 2 constant initializers for Concat inputs.
 TEST_F(GraphTransformationTests, ReshapeFusionTest) {
   constexpr const ORTCHAR_T* model_uri = MODEL_FOLDER "fusion/reshape.onnx";
