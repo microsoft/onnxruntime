@@ -13301,6 +13301,84 @@ TEST_F(GraphTransformationTests, MatMulIntegerToFloatFusionRejectsOverlappingPat
                                         TransformerLevel::Level2, 1, {}, post_graph_checker));
 }
 
+TEST_F(GraphTransformationTests, MatMulIntegerToFloatFusionPreservesExpandingMul) {
+  auto build_test_case = [](ModelTestBuilder& builder) {
+    auto* lhs = builder.MakeInput<uint8_t>({2, 2}, uint8_t{0}, uint8_t{3});
+    auto* rhs = builder.MakeInput<uint8_t>({2, 1}, uint8_t{0}, uint8_t{3});
+    auto* a_zero_point = builder.MakeScalarInitializer<uint8_t>(0);
+    auto* b_zero_point = builder.MakeScalarInitializer<uint8_t>(0);
+    auto* scale_a = builder.MakeInput<float>({1}, 0.5f, 1.5f);
+    auto* scale_b = builder.MakeInput<float>({3}, 0.5f, 1.5f);
+    auto* matmul = builder.MakeIntermediate();
+    auto* cast = builder.MakeIntermediate();
+    auto* scales = builder.MakeIntermediate();
+    auto* output = builder.MakeOutput();
+
+    builder.AddNode("MatMulInteger", {lhs, rhs, a_zero_point, b_zero_point}, {matmul});
+    builder.AddNode("Cast", {matmul}, {cast})
+        .AddAttribute("to", static_cast<int64_t>(ONNX_NAMESPACE::TensorProto_DataType_FLOAT));
+    builder.AddNode("Mul", {scale_a, scale_b}, {scales});
+    builder.AddNode("Mul", {cast, scales}, {output});
+  };
+  auto post_graph_checker = [](InferenceSessionWrapper& session) {
+    auto counts = CountOpsInGraph(session.GetGraph());
+    EXPECT_EQ(counts["MatMulInteger"], 1);
+    EXPECT_EQ(counts["Mul"], 2);
+    EXPECT_EQ(counts["com.microsoft.MatMulIntegerToFloat"], 0);
+  };
+  TransformerTester(build_test_case, post_graph_checker, TransformerLevel::Default, TransformerLevel::Level2,
+                    13, 0.0, 0.0, std::make_unique<MatMulIntegerToFloatFusion>());
+}
+
+TEST_F(GraphTransformationTests, MatMulIntegerToFloatFusionPreservesUnsupportedBiasAdd) {
+  auto test_case = [](const std::vector<int64_t>& rhs_shape, const std::vector<float>& bias_data,
+                      const std::vector<int64_t>& b_scale_shape, const std::vector<float>& b_scale_data) {
+    auto build_test_case = [&](ModelTestBuilder& builder) {
+      auto* lhs = builder.MakeInput<uint8_t>({2, 2}, uint8_t{0}, uint8_t{3});
+      auto* rhs = builder.MakeInput<uint8_t>(rhs_shape, uint8_t{0}, uint8_t{3});
+      auto* a_zero_point = builder.MakeScalarInitializer<uint8_t>(0);
+      auto* b_zero_point = builder.MakeScalarInitializer<uint8_t>(0);
+      auto* scale_a = builder.MakeInput<float>({1}, {0.5f});
+      auto* scale_b = builder.MakeInput<float>(b_scale_shape, b_scale_data);
+      auto* bias = builder.MakeInitializer<float>({static_cast<int64_t>(bias_data.size())}, bias_data);
+      auto* matmul = builder.MakeIntermediate();
+      auto* cast = builder.MakeIntermediate();
+      auto* scales = builder.MakeIntermediate();
+      auto* scaled = builder.MakeIntermediate();
+      auto* output = builder.MakeOutput();
+
+      builder.AddNode("MatMulInteger", {lhs, rhs, a_zero_point, b_zero_point}, {matmul});
+      builder.AddNode("Cast", {matmul}, {cast})
+          .AddAttribute("to", static_cast<int64_t>(ONNX_NAMESPACE::TensorProto_DataType_FLOAT));
+      builder.AddNode("Mul", {scale_a, scale_b}, {scales});
+      builder.AddNode("Mul", {cast, scales}, {scaled});
+      builder.AddNode("Add", {scaled, bias}, {output});
+    };
+    auto post_graph_checker = [](InferenceSessionWrapper& session) {
+      auto counts = CountOpsInGraph(session.GetGraph());
+      EXPECT_EQ(counts["com.microsoft.MatMulIntegerToFloat"], 1);
+      EXPECT_EQ(counts["Add"], 1);
+      EXPECT_EQ(counts["MatMulInteger"], 0);
+      EXPECT_EQ(counts["Cast"], 0);
+      EXPECT_EQ(counts["Mul"], 0);
+    };
+    TransformerTester(build_test_case, post_graph_checker, TransformerLevel::Default, TransformerLevel::Level2,
+                      13, 0.0, 0.0, std::make_unique<MatMulIntegerToFloatFusion>());
+  };
+  {
+    SCOPED_TRACE("bias expands the matmul output");
+    test_case({2, 1}, {0.5f, -1.f, 2.f}, {1}, {1.f});
+  }
+  {
+    SCOPED_TRACE("vector weights");
+    test_case({2}, {0.5f, -1.f}, {1}, {1.f});
+  }
+  {
+    SCOPED_TRACE("row-dependent scale");
+    test_case({2, 3}, {0.5f, -1.f, 2.f}, {2, 1}, {0.5f, 1.5f});
+  }
+}
+
 TEST_F(GraphTransformationTests, MatMulIntegerToFloatFusion_Int8Bias_Input0) {
   constexpr const ORTCHAR_T* model_uri = ORT_TSTR("testdata/matmul_integer_to_float_int8_bias_initializer_index1.onnx");
   std::shared_ptr<Model> p_model;

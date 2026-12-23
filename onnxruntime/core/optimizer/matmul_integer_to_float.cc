@@ -35,7 +35,6 @@ bool HasElementDataType(const NodeArg& node_arg, int32_t data_type) {
   if (!node_arg.Exists()) {
     return false;
   }
-
   const auto* type_proto = node_arg.TypeAsProto();
   if (!type_proto) {
     return false;
@@ -47,6 +46,76 @@ bool HasElementDataType(const NodeArg& node_arg, int32_t data_type) {
   }
 
   return data_type == actual_data_type;
+}
+
+static bool DimensionsMatch(const TensorShapeProto::Dimension& lhs, const TensorShapeProto::Dimension& rhs) {
+  if (lhs.has_dim_value()) {
+    return rhs.has_dim_value() && lhs.dim_value() == rhs.dim_value();
+  }
+  return lhs.has_dim_param() && !lhs.dim_param().empty() && rhs.has_dim_param() && lhs.dim_param() == rhs.dim_param();
+}
+
+static bool BroadcastPreservesOutputShape(const NodeArg& input, const NodeArg& output) {
+  const auto* input_shape = input.Shape();
+  if (!input_shape) {
+    return false;
+  }
+  if (input_shape->dim_size() == 0) {
+    return true;
+  }
+  const auto* output_shape = output.Shape();
+  if (!output_shape || input_shape->dim_size() > output_shape->dim_size()) {
+    return false;
+  }
+  const int offset = output_shape->dim_size() - input_shape->dim_size();
+  for (int i = 0; i < input_shape->dim_size(); ++i) {
+    const auto& dim = input_shape->dim(i);
+    if (dim.dim_value() != 1 && !DimensionsMatch(dim, output_shape->dim(i + offset))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool CanFuseCpuBias(const TensorShapeProto* weights, const Node& scale_mul) {
+  // Vector weights have no output column axis for the kernel's bias.
+  if (!weights || weights->dim_size() < 2) {
+    return false;
+  }
+
+  const auto& first_scale = *scale_mul.InputDefs()[0];
+  const auto& second_scale = *scale_mul.InputDefs()[1];
+  const bool first_scalar = optimizer_utils::IsScalar(first_scale);
+  const bool second_scalar = optimizer_utils::IsScalar(second_scale);
+  if (first_scalar && second_scalar) {
+    return true;
+  }
+  if (!first_scalar && !second_scalar) {
+    return false;
+  }
+
+  // Bias can only be fused if all scaling is done by the GEMM output processor.
+  const auto* scale = first_scalar ? second_scale.Shape() : first_scale.Shape();
+  if (!scale) {
+    return false;
+  }
+  const int rank = scale->dim_size();
+  if (rank == 1 && weights->dim_size() == 2) {
+    return DimensionsMatch(scale->dim(0), weights->dim(1));
+  }
+  if (rank != weights->dim_size() || scale->dim(rank - 2).dim_value() != 1) {
+    return false;
+  }
+  // FixupScaleTensor won't move a higher-rank scale ending in 1 from A to B.
+  if (!first_scalar && (!scale->dim(rank - 1).has_dim_value() || scale->dim(rank - 1).dim_value() == 1)) {
+    return false;
+  }
+  for (int i = 0; i < rank; ++i) {
+    if (i != rank - 2 && !DimensionsMatch(scale->dim(i), weights->dim(i))) {
+      return false;
+    }
+  }
+  return true;
 }
 
 // Return total mnumber of Elements.
@@ -151,6 +220,12 @@ Status MatMulIntegerToFloatFusion::ApplyImpl(Graph& graph, bool& modified, int g
     Node& matmulinteger_node = *graph.GetNode(p_matmulinteger_node->Index());
     Node& mul_node_right = *graph.GetNode(p_mul_node_right->Index());
 
+    if (!is_dml_ep &&
+        (!BroadcastPreservesOutputShape(*mul_node_right.InputDefs()[0], *cast_node.OutputDefs()[0]) ||
+         !BroadcastPreservesOutputShape(*mul_node_right.InputDefs()[1], *cast_node.OutputDefs()[0]))) {
+      continue;
+    }
+
     if (node_indices_to_remove.contains(matmulinteger_node.Index()) ||
         node_indices_to_remove.contains(cast_node.Index()) ||
         node_indices_to_remove.contains(mul_node_right.Index()) ||
@@ -181,12 +256,14 @@ Status MatMulIntegerToFloatFusion::ApplyImpl(Graph& graph, bool& modified, int g
     int idx = 0;
     if (optimizer_utils::CheckOutputEdges(graph, mul_node, 1)) {
       const Node* tmp_add_node = graph_utils::FirstChildByType(mul_node, "Add");
-      if (nullptr != tmp_add_node) {
+      if (nullptr != tmp_add_node &&
+          (is_dml_ep || CanFuseCpuBias(matmulinteger_node.InputDefs()[1]->Shape(), mul_node_right))) {
         // check both "inputs" to find bias, caters for edge case where bias index in InputDefs is not what is expected
         for (idx = 0; idx < 2; ++idx) {
           const NodeArg& candidate = *(tmp_add_node->InputDefs()[idx]);
           if (graph_utils::IsConstantInitializer(graph, candidate.Name(), true) &&
-              CheckBiasShape(candidate.Shape())) {
+              CheckBiasShape(candidate.Shape()) &&
+              (is_dml_ep || BroadcastPreservesOutputShape(candidate, *cast_node.OutputDefs()[0]))) {
             p_add_node = graph.GetNode(tmp_add_node->Index());
             break;
           }

@@ -182,13 +182,13 @@ class MatMulIntegerBase : public OpKernel {
       return false;
     }
 
-    if (!AreScalesValid(*ctx.scale)) {
+    const auto& b_shape = tensor.Shape();
+    const size_t b_rank = b_shape.NumDimensions();
+    if (!tensor.IsDataType<int8_t>() || b_rank < 2 ||
+        !std::all_of(b_shape.GetDims().begin(), b_shape.GetDims().begin() + (b_rank - 2), [](int64_t dim) { return dim == 1; })) {
       return false;
     }
-
-    if (!IsBShapeSupportedForDynamicQuant(tensor.Shape())) {
-      return false;
-    }
+    b_shape_ = b_shape;
 
     const auto* a_shape = Node().InputDefs()[GetAIdx()]->Shape();
     if (a_shape != nullptr && a_shape->dim_size() == 2 &&
@@ -200,19 +200,32 @@ class MatMulIntegerBase : public OpKernel {
 
     ctx.bias = GetConstantInputTensor(GetBiasIdx());
 
-    ctx.K = static_cast<size_t>(b_shape_[0]);
-    ctx.N = static_cast<size_t>(b_shape_[1]);
+    ctx.K = static_cast<size_t>(b_shape[b_rank - 2]);
+    ctx.N = static_cast<size_t>(b_shape[b_rank - 1]);
     ctx.b_data = static_cast<const uint8_t*>(tensor.DataRaw());
 
     if (IsBTransposed()) {
       std::swap(ctx.K, ctx.N);
-      ctx.b_data = quantization::TransPoseInputData(ctx.b_data, ctx.transposed_buffer, alloc, ctx.N, ctx.K);
     }
 
     // KleidiAI dynamic-qgemm packing is not expected to handle degenerate shapes.
     // If K==0 there is nothing to reduce over, and the RHS packer may dereference invalid memory.
     if (ctx.K == 0 || ctx.N == 0) {
       return false;
+    }
+
+    const auto& scale_shape = ctx.scale->Shape();
+    const auto scale_dims = scale_shape.GetDims();
+    const int64_t scale_size = scale_shape.Size();
+    // Singleton axes do not affect packing; Compute checks the original broadcast shape.
+    const bool is_per_column = scale_size == static_cast<int64_t>(ctx.N) &&
+                               !scale_dims.empty() && scale_dims.back() == scale_size;
+    if ((scale_size != 1 && !is_per_column) || !AreScalesValid(*ctx.scale)) {
+      return false;
+    }
+
+    if (IsBTransposed()) {
+      ctx.b_data = quantization::TransPoseInputData(ctx.b_data, ctx.transposed_buffer, alloc, ctx.N, ctx.K);
     }
 
     if (ctx.bias != nullptr) {
@@ -310,39 +323,6 @@ class MatMulIntegerBase : public OpKernel {
                     [](float s) { return !std::isfinite(s) || s <= 0.0f; });
 
     return !has_invalid;
-  }
-  /*
-    Helper to promote a 1D tensor to 2D, for Arm® KleidiAI™ dynamic quantization, if necessary. Returns false if the tensor rank is 0.
-  */
-  bool PromoteBShapeIfNeeded() {
-    if (b_shape_.NumDimensions() == 0) {
-      return false;  // rank-0 tensor is not supported
-    }
-
-    if (b_shape_.NumDimensions() == 1) {
-      TensorShapeVector expanded{1, b_shape_[0]};
-      b_shape_ = TensorShape(expanded);
-    }
-
-    return true;
-  }
-  /*
-    Helper method to check the shape policy of the tensor B is passes for Arm® KleidiAI™ dynamic quantization.
-    The shape should be at least 2D and all the dimensions except the last two should be 1. 1D tensor is promoted to 2D.
-  */
-  bool IsBShapeSupportedForDynamicQuant(const TensorShape& tensor_shape) {
-    b_shape_ = tensor_shape;
-    if (!PromoteBShapeIfNeeded()) {
-      return false;
-    }
-
-    for (size_t i = 0; i < (b_shape_.NumDimensions() - 2); ++i) {
-      if (b_shape_[i] != 1) {
-        return false;
-      }
-    }
-    b_shape_ = tensor_shape;
-    return true;
   }
   /*
     Checks against the constant initialized tensor index and returns the constant tensor if present.
