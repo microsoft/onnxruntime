@@ -5,10 +5,16 @@
 
 #include "core/providers/webgpu/webgpu_kernel.h"
 #include "core/providers/webgpu/program.h"
+#include "core/providers/webgpu/string_utils.h"
 #include "core/providers/cpu/tensor/upsample.h"
 
 namespace onnxruntime {
 namespace webgpu {
+
+void TransformCoordinate(OStringStream& os, ResizeCoordinateTransformationMode transform_coordinate);
+std::string GetCoordinateCaller(ResizeCoordinateTransformationMode transform_coordinate, int32_t rank);
+void CalcNearestPixel(OStringStream& os, ResizeNearestMode mode);
+std::string GetNearestPixelCaller(ResizeNearestMode mode);
 
 class ResizeNearestProgram final : public Program<ResizeNearestProgram> {
  public:

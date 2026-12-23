@@ -97,6 +97,7 @@
 #include "core/optimizer/swiglu_fusion.h"
 #include "core/optimizer/transpose_optimizer.h"
 #include "core/optimizer/unsqueeze_elimination.h"
+#include "core/optimizer/webgpu_resize_concat_fusion.h"
 #ifdef ENABLE_TRAINING
 #include "orttraining/core/optimizer/bias_softmax_dropout_fusion.h"
 #include "orttraining/core/optimizer/bitmask_dropout_replacement.h"
@@ -560,6 +561,11 @@ InlinedVector<std::unique_ptr<GraphTransformer>> GenerateTransformers(
       // PR #6351 implemented similar fusion-pattern for CUDA only, and can only fuse conv-add-relu,
       // while we can fuse more activation.
       transformers.emplace_back(std::make_unique<ConvAddActivationFusion>(cpu_ep));
+
+      if (WebGpuEpHasContribKernel(execution_providers, "ResizeConcat", logger) &&
+          WebGpuEpHasContribKernel(execution_providers, "ResizeConcatConv", logger)) {
+        transformers.emplace_back(std::make_unique<WebGpuResizeConcatFusion>());
+      }
 
       // Runs after the Level2 Q/DQ node-unit fusions have converged, so it cannot hide a Q/DQ they could still use.
       if (!disable_quant_qdq) {

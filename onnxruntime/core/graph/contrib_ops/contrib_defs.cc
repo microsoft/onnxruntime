@@ -2844,6 +2844,122 @@ ONNX_MS_OPERATOR_SET_SCHEMA(ConvTransposeWithDynamicPads, 1,
                                 .TypeConstraint("T", {"tensor(float16)", "tensor(float)", "tensor(double)"}, "Constrain input and output types to float tensors")
                                 .TypeAndShapeInferenceFunction(ONNX_NAMESPACE::convTransposeWithDynamicPadsShapeInference));
 
+ONNX_MS_OPERATOR_SET_SCHEMA(ResizeConcat, 1,
+                            OpSchema()
+                                .SetDoc(R"DOC(
+NHWC nearest-neighbor Resize followed by channel-axis Concat, fused so the upsampled tensor
+is produced directly in the concatenated output without an intermediate buffer.
+)DOC")
+                                .Attr("coordinate_transformation_mode", "", AttributeProto::STRING,
+                                      std::string("half_pixel"))
+                                .Attr("nearest_mode", "", AttributeProto::STRING,
+                                      std::string("round_prefer_floor"))
+                                .Attr("extrapolation_value", "", AttributeProto::FLOAT, 0.0f)
+                                .Attr("resize_input_index",
+                                      "Position of the resized input among the concatenated inputs.", AttributeProto::INT,
+                                      int64_t{0})
+                                .Input(0, "X", "Low-resolution NHWC input [N, H_in, W_in, C_resize].", "T")
+                                .Input(1, "roi", "Resize ROI.", "T1", OpSchema::Optional)
+                                .Input(2, "scales", "Resize scales.", "T1")
+                                .Input(3, "X_skip",
+                                       "Skip NHWC inputs [N, H_out, W_out, C_skip] in concat order excluding the resized input.",
+                                       "T", OpSchema::Variadic)
+                                .Output(0, "Y",
+                                        "Concatenated NHWC output, with channels ordered according to resize_input_index.", "T")
+                                .TypeConstraint("T", {"tensor(float16)", "tensor(float)"},
+                                                "Constrain input and output types to float tensors")
+                                .TypeConstraint("T1", {"tensor(float)"}, "Constrain resize metadata to float tensors")
+                                .TypeAndShapeInferenceFunction([](InferenceContext& ctx) {
+                                  propagateElemTypeFromInputToOutput(ctx, 0, 0);
+                                  if (!hasInputShape(ctx, 0) || ctx.getNumInputs() < 4 || !hasInputShape(ctx, 3)) {
+                                    return;
+                                  }
+                                  const auto& x_shape = ctx.getInputType(0)->tensor_type().shape();
+                                  const auto& first_skip_shape = ctx.getInputType(3)->tensor_type().shape();
+                                  if (x_shape.dim_size() != 4 || first_skip_shape.dim_size() != 4) {
+                                    return;
+                                  }
+                                  bool channels_known =
+                                      x_shape.dim(3).has_dim_value() && first_skip_shape.dim(3).has_dim_value();
+                                  int64_t total_channels =
+                                      channels_known ? x_shape.dim(3).dim_value() + first_skip_shape.dim(3).dim_value() : 0;
+                                  for (size_t i = 4; channels_known && i < ctx.getNumInputs(); ++i) {
+                                    if (!hasInputShape(ctx, i)) {
+                                      channels_known = false;
+                                      break;
+                                    }
+                                    const auto& skip_shape = ctx.getInputType(i)->tensor_type().shape();
+                                    if (skip_shape.dim_size() != 4 || !skip_shape.dim(3).has_dim_value()) {
+                                      channels_known = false;
+                                      break;
+                                    }
+                                    total_channels += skip_shape.dim(3).dim_value();
+                                  }
+                                  for (size_t i = 4; i < ctx.getNumInputs(); ++i) {
+                                    if (hasInputShape(ctx, i) &&
+                                        ctx.getInputType(i)->tensor_type().shape().dim_size() != 4) {
+                                      return;
+                                    }
+                                  }
+                                  auto* out_shape = ctx.getOutputType(0)->mutable_tensor_type()->mutable_shape();
+                                  *out_shape->add_dim() = x_shape.dim(0);
+                                  *out_shape->add_dim() = first_skip_shape.dim(1);
+                                  *out_shape->add_dim() = first_skip_shape.dim(2);
+                                  if (channels_known) {
+                                    out_shape->add_dim()->set_dim_value(total_channels);
+                                  } else {
+                                    out_shape->add_dim();
+                                  }
+                                }));
+
+ONNX_MS_OPERATOR_SET_SCHEMA(ResizeConcatConv, 1,
+                            OpSchema()
+                                .SetDoc(R"DOC(
+Fused nearest-neighbor Resize, channel Concat and 3x3 NHWC Conv. The convolution reads the
+low-resolution input through the Resize coordinate mapping and the skip input directly, without
+materializing the concatenated tensor.
+)DOC")
+                                .Attr("auto_pad", "", AttributeProto::STRING, std::string("NOTSET"))
+                                .Attr("kernel_shape", "", AttributeProto::INTS, OPTIONAL_VALUE)
+                                .Attr("dilations", "", AttributeProto::INTS, OPTIONAL_VALUE)
+                                .Attr("strides", "", AttributeProto::INTS, OPTIONAL_VALUE)
+                                .Attr("pads", "", AttributeProto::INTS, OPTIONAL_VALUE)
+                                .Attr("group", "", AttributeProto::INT, static_cast<int64_t>(1))
+                                .Attr("activation", "", AttributeProto::STRING, OPTIONAL_VALUE)
+                                .Attr("activation_params", "", AttributeProto::FLOATS, OPTIONAL_VALUE)
+                                .Attr("resize_shift_h", "", AttributeProto::INT, static_cast<int64_t>(0))
+                                .Attr("resize_shift_w", "", AttributeProto::INT, static_cast<int64_t>(0))
+                                .Input(0, "X_resize", "Low-resolution NHWC input.", "T")
+                                .Input(1, "W", "Convolution weight tensor in OIHW layout.", "T")
+                                .Input(2, "B", "Optional 1D bias tensor.", "T", OpSchema::Optional)
+                                .Input(3, "X_skip", "Skip NHWC input at the resized resolution.", "T")
+                                .Output(0, "Y", "Convolution output in NHWC layout.", "T")
+                                .TypeConstraint("T", {"tensor(float16)", "tensor(float)"},
+                                                "Constrain input and output types to float tensors")
+                                .TypeAndShapeInferenceFunction([](InferenceContext& ctx) {
+                                  propagateElemTypeFromInputToOutput(ctx, 0, 0);
+                                  if (!hasInputShape(ctx, 0) || !hasInputShape(ctx, 1)) {
+                                    return;
+                                  }
+                                  const auto& x_shape = ctx.getInputType(0)->tensor_type().shape();
+                                  const auto& w_shape = ctx.getInputType(1)->tensor_type().shape();
+                                  if (x_shape.dim_size() != 4 || w_shape.dim_size() != 4) {
+                                    return;
+                                  }
+                                  auto* out_shape = ctx.getOutputType(0)->mutable_tensor_type()->mutable_shape();
+                                  *out_shape->add_dim() = x_shape.dim(0);
+                                  if (hasInputShape(ctx, 3) &&
+                                      ctx.getInputType(3)->tensor_type().shape().dim_size() == 4) {
+                                    const auto& skip_shape = ctx.getInputType(3)->tensor_type().shape();
+                                    *out_shape->add_dim() = skip_shape.dim(1);
+                                    *out_shape->add_dim() = skip_shape.dim(2);
+                                  } else {
+                                    out_shape->add_dim();
+                                    out_shape->add_dim();
+                                  }
+                                  *out_shape->add_dim() = w_shape.dim(0);
+                                }));
+
 ONNX_MS_OPERATOR_SET_SCHEMA(FusedConv, 1,
                             OpSchema()
                                 .SetDoc(R"DOC(
