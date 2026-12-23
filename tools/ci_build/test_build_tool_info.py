@@ -138,6 +138,20 @@ class TestBuildToolInfo(unittest.TestCase):
 
         self.check_windows_vcpkg_bootstrap(setup_cache=setup_nondir_file)
 
+        with tempfile.TemporaryDirectory(prefix="tool cache (test) ") as directory:
+            cache = Path(directory)
+            external_target = cache / "external_target"
+            external_target.mkdir()
+            sentinel = external_target / "keep.txt"
+            sentinel.write_text("keep", encoding="utf-8")
+
+            def setup_junction(vcpkg_dir):
+                vcpkg_dir.parent.mkdir(parents=True)
+                subprocess.run(["cmd", "/c", "mklink", "/J", str(vcpkg_dir), str(external_target)], check=True)
+
+            self.check_windows_vcpkg_bootstrap(cache_dir=cache, setup_cache=setup_junction)
+            self.assertTrue(sentinel.is_file(), "Removing stale junction must not delete its target directory")
+
     @unittest.skipUnless(os.name == "nt", "Requires Windows cmd.exe")
     def test_windows_vcpkg_retries_transient_rmtree_failure(self):
         denied = PermissionError(errno.EACCES, "Sharing violation", None, 32)
