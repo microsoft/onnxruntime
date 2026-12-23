@@ -83,25 +83,36 @@ struct Ops<half> {
   static __device__ __forceinline__ float Round(float v) { return __half2float(__float2half_rn(v)); }
 };
 
-// One 32-bit word (Word) of the even (lo) and odd (hi) column's 128-value K step against every eight-row tile.
-template <typename T, int Word, int RowTiles>
-__device__ __forceinline__ void StepMma(float (&acc)[RowTiles][4], uint4 lo, uint4 hi, uint32_t scale_lo,
-                                        uint32_t scale_hi, const uint4 (&x)[RowTiles][4]) {
-  const uint32_t w0 = moe_tc::Comp<Word>(lo);
-  const uint32_t w1 = moe_tc::Comp<Word>(hi);
-  const uint32_t a0 = Ops<T>::template Dequant<0>(w0, scale_lo);
-  const uint32_t a1 = Ops<T>::template Dequant<0>(w1, scale_hi);
-  const uint32_t a2 = Ops<T>::template Dequant<4>(w0, scale_lo);
-  const uint32_t a3 = Ops<T>::template Dequant<4>(w1, scale_hi);
-  const uint32_t a4 = Ops<T>::template Dequant<8>(w0, scale_lo);
-  const uint32_t a5 = Ops<T>::template Dequant<8>(w1, scale_hi);
-  const uint32_t a6 = Ops<T>::template Dequant<12>(w0, scale_lo);
-  const uint32_t a7 = Ops<T>::template Dequant<12>(w1, scale_hi);
+// One MMA per eight-row tile over nibble Chunk of weight words 2 Pair and 2 Pair + 1 of the even (lo) and odd (hi) column:
+// K offsets 32 t + 8 Chunk + 4 Pair + {0, 2} (+ 1) of the lane's 32-wide group. Its B fragment is the aligned register
+// pair (2 Pair, 2 Pair + 1) of activation chunk Chunk, exactly as one 16-byte load returns it. Pairing words of two
+// different chunks instead costs register moves to assemble every B fragment (13% of the instructions at 16 rows).
+template <typename T, int Chunk, int Pair, int RowTiles>
+__device__ __forceinline__ void ChunkPairMma(float (&acc)[RowTiles][4], uint4 lo, uint4 hi, uint32_t scale_lo,
+                                             uint32_t scale_hi, const uint4 (&x)[RowTiles][4]) {
+  const uint32_t a0 = Ops<T>::template Dequant<4 * Chunk>(moe_tc::Comp<2 * Pair>(lo), scale_lo);
+  const uint32_t a1 = Ops<T>::template Dequant<4 * Chunk>(moe_tc::Comp<2 * Pair>(hi), scale_hi);
+  const uint32_t a2 = Ops<T>::template Dequant<4 * Chunk>(moe_tc::Comp<2 * Pair + 1>(lo), scale_lo);
+  const uint32_t a3 = Ops<T>::template Dequant<4 * Chunk>(moe_tc::Comp<2 * Pair + 1>(hi), scale_hi);
 #pragma unroll
   for (int row_tile = 0; row_tile < RowTiles; ++row_tile) {
-    Ops<T>::Mma(acc[row_tile], a0, a1, a2, a3, moe_tc::Comp<Word>(x[row_tile][0]), moe_tc::Comp<Word>(x[row_tile][1]));
-    Ops<T>::Mma(acc[row_tile], a4, a5, a6, a7, moe_tc::Comp<Word>(x[row_tile][2]), moe_tc::Comp<Word>(x[row_tile][3]));
+    Ops<T>::Mma(acc[row_tile], a0, a1, a2, a3, moe_tc::Comp<2 * Pair>(x[row_tile][Chunk]),
+                moe_tc::Comp<2 * Pair + 1>(x[row_tile][Chunk]));
   }
+}
+
+// The even (lo) and odd (hi) column's 128-value K step against every eight-row tile.
+template <typename T, int RowTiles>
+__device__ __forceinline__ void StepMma(float (&acc)[RowTiles][4], uint4 lo, uint4 hi, uint32_t scale_lo,
+                                        uint32_t scale_hi, const uint4 (&x)[RowTiles][4]) {
+  ChunkPairMma<T, 0, 0>(acc, lo, hi, scale_lo, scale_hi, x);
+  ChunkPairMma<T, 0, 1>(acc, lo, hi, scale_lo, scale_hi, x);
+  ChunkPairMma<T, 1, 0>(acc, lo, hi, scale_lo, scale_hi, x);
+  ChunkPairMma<T, 1, 1>(acc, lo, hi, scale_lo, scale_hi, x);
+  ChunkPairMma<T, 2, 0>(acc, lo, hi, scale_lo, scale_hi, x);
+  ChunkPairMma<T, 2, 1>(acc, lo, hi, scale_lo, scale_hi, x);
+  ChunkPairMma<T, 3, 0>(acc, lo, hi, scale_lo, scale_hi, x);
+  ChunkPairMma<T, 3, 1>(acc, lo, hi, scale_lo, scale_hi, x);
 }
 
 // The short GEMM's lane mapping and dequantization, with Depth 128-wide K steps of weight and scale loads in flight
@@ -191,10 +202,7 @@ __global__ void __launch_bounds__(KWarps * 32, MinBlocks) Int4TcGemvKernel(
     for (int c = 0; c < ColTiles; ++c) {
       const uint32_t sl = __byte_perm(s.sl[c], 0, 0x1010);
       const uint32_t sh = __byte_perm(s.sh[c], 0, 0x1010);
-      StepMma<T, 0>(acc[c], s.lo[c], s.hi[c], sl, sh, x);
-      StepMma<T, 1>(acc[c], s.lo[c], s.hi[c], sl, sh, x);
-      StepMma<T, 2>(acc[c], s.lo[c], s.hi[c], sl, sh, x);
-      StepMma<T, 3>(acc[c], s.lo[c], s.hi[c], sl, sh, x);
+      StepMma<T>(acc[c], s.lo[c], s.hi[c], sl, sh, x);
     }
   };
 
@@ -380,15 +388,16 @@ bool LaunchTcGemvSplit(const Params& p, cudaStream_t stream) {
   return true;
 }
 
+// Tile configurations by shape and row count (H200, cold weights streamed from DRAM, 33 configurations per shape; us per
+// Muse Glimmer projection at 8 / 16 rows).
 template <typename T, int RowTiles>
 bool LaunchTcGemvRows(const Params& p, cudaStream_t stream) {
   // A deep K (down, K = 19968) on SM90: two-way split-K over clusters of two blocks with four 16-column tiles each.
   // Sharing every activation load across twice the columns halves the L2 activation reads per weight byte, and the
-  // grid stays at 208 blocks of 8 warps, two per SM, in one wave. Effective time per node in the Muse Glimmer verify
-  // graphs: 29.0 -> 27.1 us at 4 rows (graph -1.4%), 30.0 -> 27.2 us at 8 rows (graph -2.3%), and 37.7 -> 35.6 us at
-  // 16 rows with the step's activations loaded with its weights (graph -1.3%). Both configurations split K the same
-  // way and add the partial sums in the same order, so a row's result does not depend on the row count. The same split
-  // was slower for q/k/v/gate, o and gate/up, and splits that kept 32-column tiles were slower for every projection.
+  // grid stays at 208 blocks of 8 warps, two per SM, in one wave (26.7 / 32.0 us, against 28.7 / 35.4 us for the best
+  // unsplit configuration). At 9..16 rows the step's activations are loaded with its weights. Both configurations
+  // split K the same way and add the partial sums in the same order, so a row's result does not depend on the row
+  // count.
   if (p.k >= 16384 && (p.n % 64) == 0) {
     if constexpr (RowTiles == 1) {
       if (LaunchTcGemvSplit<T, 8, RowTiles, 4, 1, 2, false, 2>(p, stream)) return true;
@@ -396,30 +405,33 @@ bool LaunchTcGemvRows(const Params& p, cudaStream_t stream) {
       if (LaunchTcGemvSplit<T, 8, RowTiles, 4, 1, 2, true, 2>(p, stream)) return true;
     }
   }
+  // A narrow N (a K/V or convolution-kernel projection, N = 1664 / 2048): sixteen K-split warps, since even one block
+  // per SM leaves SMs idle (6.2 / 7.8 us at N = 2048, against 6.8 / 8.7 us).
+  if (p.k > 4096 && p.k < 16384 && p.n <= 4096 && (p.n % 32) == 0) {
+    return LaunchTcGemv<T, 16, RowTiles, 2, 1, 1>(p, stream);
+  }
   if constexpr (RowTiles == 1) {
-    // 2..8 rows (H200, effective time per node in the Muse Glimmer verify graphs at 4 and 8 rows, 16 configurations;
-    // weights stream cold from DRAM there, which an isolated replay keeps partly in L2): one step in flight per warp
-    // with more blocks per SM. At 8 rows: LM head 248 -> 193 us with four K-split warps over 64 columns, gate/up
-    // (N = 39936) 56.6 -> 46.2 us with 32 columns and six blocks per SM, q/k/v/gate (K = 6656) 17.2 -> 14.3 us with
-    // eight warps and three blocks per SM. o keeps the default (no configuration more than 2% faster), and so does
-    // down without the split.
+    // 2..8 rows. LM head: four K-split warps over 64 columns (199 us); gate/up (N = 39936): 32 columns, two steps in
+    // flight and four blocks per SM (46.4 us); q/k/v/gate (K = 6656): eight warps and three blocks per SM (14.0 us).
     if (p.n >= 65536 && (p.n % 64) == 0) return LaunchTcGemv<T, 4, RowTiles, 4, 1, 3>(p, stream);
-    if (p.n >= 32768 && (p.n % 32) == 0) return LaunchTcGemv<T, 4, RowTiles, 2, 1, 6>(p, stream);
+    if (p.n >= 32768 && (p.n % 32) == 0) return LaunchTcGemv<T, 4, RowTiles, 2, 2, 4>(p, stream);
     if (p.k > 4096 && p.k < 16384 && (p.n % 32) == 0) return LaunchTcGemv<T, 8, RowTiles, 2, 1, 3>(p, stream);
   }
   if constexpr (RowTiles == 2) {
-    // 9..16 rows (a 16-token speculative verify step) read twice the activations per weight byte, so the best shape
-    // depends on N and K (H200, 24 configurations on the Muse Glimmer projections at M = 16): a wide N (gate/up,
-    // N = 39936) prefers four K-split warps over 64 columns with three blocks per SM (61 vs. 73 us), and a mid K with
-    // a narrow N (q/k/v/gate) four warps and four blocks per SM (24.5 vs. 25.8 us). Without the split, a deep K (down,
-    // K = 19968) takes eight K-split warps with the step's activations loaded with its weights: two blocks fit an SM,
-    // so its 208 blocks run in one wave where sixteen warps (one block per SM) took two (39.6 -> 37.6 us; the 16-row
-    // verify graph -1.5%). o (K = 4096) keeps the default.
-    if (p.n >= 32768 && (p.n % 64) == 0) return LaunchTcGemv<T, 4, RowTiles, 4, 1, 3>(p, stream);
+    // 9..16 rows (a 16-token speculative verify step) read twice the activations per weight byte, so more columns share
+    // them. LM head and gate/up: four K-split warps over 64 columns (239 and 55.2 us). q/k/v/gate (N = 8704): the same
+    // tiles with K split two ways over a cluster (18.4 us, against 20.9 us unsplit). Without the cluster split, a deep
+    // K (down) takes eight K-split warps with the step's activations loaded with its weights.
+    if (p.n >= 32768 && (p.n % 64) == 0) return LaunchTcGemv<T, 4, RowTiles, 4, 1, 2>(p, stream);
     if (p.k >= 16384 && (p.n % 32) == 0) return LaunchTcGemv<T, 8, RowTiles, 2, 1, 2, true>(p, stream);
-    if (p.k > 4096 && p.n < 16384 && (p.n % 32) == 0) return LaunchTcGemv<T, 4, RowTiles, 2, 2, 4>(p, stream);
+    if (p.k > 4096 && p.n >= 8192 && p.n < 16384) {
+      if ((p.n % 64) == 0 && LaunchTcGemvSplit<T, 4, RowTiles, 4, 1, 3, false, 2>(p, stream)) return true;
+      if ((p.n % 32) == 0) return LaunchTcGemv<T, 4, RowTiles, 2, 3, 3>(p, stream);
+    }
+    // o (K = 4096) and a drafter's q/k/v (N = 6144): 9.5 and 14.0 us.
+    if ((p.n % 32) == 0) return LaunchTcGemv<T, 8, RowTiles, 2, 1, 2>(p, stream);
   }
-  // Default (o and down at 2..8 rows, o at 9..16 rows): 8 warps, two column tiles, two steps in flight.
+  // Default (o and an unsplit down at 2..8 rows): 8 warps, two column tiles, two steps in flight.
   if ((p.n % 32) == 0) return LaunchTcGemv<T, 8, RowTiles, 2, 2, 2>(p, stream);
   return LaunchTcGemv<T, 8, RowTiles, 1, 4, 2>(p, stream);
 }
