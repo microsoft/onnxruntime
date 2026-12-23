@@ -65,6 +65,12 @@ class GraphTransformer {
       for this transformer to match anything. Returning an empty span means the transformer always runs. */
   virtual gsl::span<const std::string_view> GetRequiredOpTypes() const { return {}; }
 
+  /** Returns true if GraphTransformerManager may skip this transformer when none of the execution
+      providers in GetCompatibleExecutionProviders() are present in the graph (or its subgraphs).
+      Defaults to false so transformers that do not enforce GetCompatibleExecutionProviders() in
+      ApplyImpl preserve their existing behavior. */
+  virtual bool CanPreFilterByCompatibleExecutionProviders() const { return false; }
+
  protected:
   /** Helper method to call ApplyImpl on any subgraphs in the Node. */
   Status Recurse(Node& node, bool& modified, int graph_level, const logging::Logger& logger) const {

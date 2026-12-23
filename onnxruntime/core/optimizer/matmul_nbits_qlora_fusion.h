@@ -10,7 +10,7 @@ namespace onnxruntime {
 class MatMulNBitsQLoRAFusion final : public GraphTransformer {
  public:
   gsl::span<const std::string_view> GetRequiredOpTypes() const override {
-    static constexpr std::array<std::string_view, 1> kOps = {"Add"};
+    static constexpr std::array<std::string_view, 1> kOps = {"MatMulNBits"};
     return kOps;
   }
 

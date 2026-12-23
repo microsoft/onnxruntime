@@ -619,6 +619,8 @@ TEST_F(GraphTransformationTests, MatMulNBitsQkvFusionMaintainsGraphInvariantsUnd
     Status ApplyImpl(Graph& graph, bool& modified, int /*graph_level*/,
                      const logging::Logger& /*logger*/) const override {
       modified = false;
+      ORT_RETURN_IF_NOT(graph.GraphResolveNeeded(),
+                        "Expected deferred Graph::Resolve() to still be pending before InvariantObserver.");
       const Node* fused = nullptr;
       for (const auto& node : graph.Nodes()) {
         if (node.OpType() == "MatMulNBitsQkv") {

@@ -313,6 +313,11 @@ Status MatMulNBitsQkvFusion::ApplyImpl(Graph& graph, bool& modified, int graph_l
           graph.RemoveConsumerNode(input_arg->Name(), &target);
         }
       }
+      for (const NodeArg* output_arg : target.OutputDefs()) {
+        if (output_arg != nullptr && output_arg->Exists()) {
+          graph.RemoveProducerNode(output_arg->Name());
+        }
+      }
       graph_utils::RemoveNodeOutputEdges(graph, target);
       graph.RemoveNode(target.Index());
     };

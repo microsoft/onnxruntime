@@ -10,9 +10,11 @@ namespace onnxruntime {
 class MatMulAddFusion : public GraphTransformer {
  public:
   gsl::span<const std::string_view> GetRequiredOpTypes() const override {
-    static constexpr std::array<std::string_view, 2> kOps = {"MatMul", "Gemm"};
+    static constexpr std::array<std::string_view, 1> kOps = {"MatMul"};
     return kOps;
   }
+
+  bool CanPreFilterByCompatibleExecutionProviders() const override { return true; }
 
   MatMulAddFusion(const InlinedHashSet<std::string_view>& compatible_execution_providers = {},
                   const bool preserve_attention_pattern = true) noexcept

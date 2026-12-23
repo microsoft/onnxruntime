@@ -48,8 +48,15 @@ bool HasCompatibleEp(const InlinedHashSet<std::string>& present_eps,
                      [&present_eps](std::string_view ep) { return present_eps.contains(std::string(ep)); });
 }
 
+bool NeedsGraphSummary(const GraphTransformer& transformer) {
+  return !transformer.GetRequiredOpTypes().empty() ||
+         (transformer.CanPreFilterByCompatibleExecutionProviders() &&
+          !transformer.GetCompatibleExecutionProviders().empty());
+}
+
 bool ShouldSkipTransformer(const GraphTransformer& transformer, const GraphOpEpSummary& summary) {
-  if (!HasCompatibleEp(summary.present_eps, transformer.GetCompatibleExecutionProviders())) {
+  if (transformer.CanPreFilterByCompatibleExecutionProviders() &&
+      !HasCompatibleEp(summary.present_eps, transformer.GetCompatibleExecutionProviders())) {
     return true;
   }
   const auto required_ops = transformer.GetRequiredOpTypes();
@@ -93,7 +100,7 @@ common::Status GraphTransformerManager::ApplyTransformers(Graph& graph, Transfor
                           << " for level " << static_cast<int>(level) << " started.";
 
     graph_summary.Clear();
-    CollectGraphOpEpSummary(graph, graph_summary);
+    bool summary_valid = false;
 
     bool graph_changed = false;
     bool resolve_pending = false;
@@ -104,11 +111,17 @@ common::Status GraphTransformerManager::ApplyTransformers(Graph& graph, Transfor
         continue;
       }
 
-      if (ShouldSkipTransformer(*transformer, graph_summary)) {
-        LOGS(logger, VERBOSE) << "Skipping graph transformer " << transformer->Name()
-                              << " on step " << (step + 1)
-                              << " because no matching op types or compatible execution providers are present.";
-        continue;
+      if (NeedsGraphSummary(*transformer)) {
+        if (!summary_valid) {
+          CollectGraphOpEpSummary(graph, graph_summary);
+          summary_valid = true;
+        }
+        if (ShouldSkipTransformer(*transformer, graph_summary)) {
+          LOGS(logger, VERBOSE) << "Skipping graph transformer " << transformer->Name()
+                                << " on step " << (step + 1)
+                                << " because no matching op types or compatible execution providers are present.";
+          continue;
+        }
       }
 
       bool modified = false;
@@ -127,7 +140,7 @@ common::Status GraphTransformerManager::ApplyTransformers(Graph& graph, Transfor
         _is_graph_modified = true;
         resolve_pending = defer_resolve;
         graph_summary.Clear();
-        CollectGraphOpEpSummary(graph, graph_summary);
+        summary_valid = false;
       }
     }
 

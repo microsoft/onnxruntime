@@ -173,16 +173,19 @@ TEST_F(GraphTransformationTests, GraphTransformerManagerSkipsMissingOpTypesAndDe
     ConfigurableTraceTransformer(const std::string& name, bool modify_on_first_call,
                                  bool defer_resolve, std::vector<std::string_view> required_ops, int& call_count,
                                  const InlinedHashSet<std::string_view>& compatible_eps = {},
-                                 NodeIndex* added_node_index = nullptr)
+                                 NodeIndex* added_node_index = nullptr,
+                                 bool enable_ep_prefilter = true)
         : GraphTransformer(name, compatible_eps),
           modify_on_first_call_(modify_on_first_call),
           defer_resolve_(defer_resolve),
           required_ops_(std::move(required_ops)),
           call_count_(call_count),
-          added_node_index_(added_node_index) {}
+          added_node_index_(added_node_index),
+          enable_ep_prefilter_(enable_ep_prefilter) {}
 
     bool CanDeferGraphResolve() const override { return defer_resolve_; }
     gsl::span<const std::string_view> GetRequiredOpTypes() const override { return required_ops_; }
+    bool CanPreFilterByCompatibleExecutionProviders() const override { return enable_ep_prefilter_; }
 
    private:
     Status ApplyImpl(Graph& graph, bool& modified, int /*graph_level*/,
@@ -208,6 +211,7 @@ TEST_F(GraphTransformationTests, GraphTransformerManagerSkipsMissingOpTypesAndDe
     const std::vector<std::string_view> required_ops_;
     int& call_count_;
     NodeIndex* added_node_index_;
+    const bool enable_ep_prefilter_;
   };
 
   class ResolveObserverTransformer final : public GraphTransformer {
@@ -265,6 +269,7 @@ TEST_F(GraphTransformationTests, GraphTransformerManagerSkipsMissingOpTypesAndDe
   int missing_op_calls = 0;
   int present_op_calls = 0;
   int mismatched_ep_calls = 0;
+  int opt_out_ep_calls = 0;
   NodeIndex added_node_index = 0;
   bool observed_unresolved_in_step1 = false;
   for (auto& node : model->MainGraph().Nodes()) {
@@ -285,6 +290,15 @@ TEST_F(GraphTransformationTests, GraphTransformerManagerSkipsMissingOpTypesAndDe
                                                      InlinedHashSet<std::string_view>{kCudaExecutionProvider}),
       TransformerLevel::Level1));
   ASSERT_STATUS_OK(mgr.Register(
+      std::make_unique<ConfigurableTraceTransformer>("OptOutMismatchedEp", /*modify_on_first_call=*/false,
+                                                     /*defer_resolve=*/false,
+                                                     std::vector<std::string_view>{"Abs"},
+                                                     opt_out_ep_calls,
+                                                     InlinedHashSet<std::string_view>{kCudaExecutionProvider},
+                                                     nullptr,
+                                                     /*enable_ep_prefilter=*/false),
+      TransformerLevel::Level1));
+  ASSERT_STATUS_OK(mgr.Register(
       std::make_unique<ConfigurableTraceTransformer>("PresentOp", /*modify_on_first_call=*/true,
                                                      /*defer_resolve=*/true,
                                                      std::vector<std::string_view>{"Abs"},
@@ -299,6 +313,7 @@ TEST_F(GraphTransformationTests, GraphTransformerManagerSkipsMissingOpTypesAndDe
   EXPECT_TRUE(mgr.IsGraphModified());
   EXPECT_EQ(missing_op_calls, 0);
   EXPECT_EQ(mismatched_ep_calls, 0);
+  EXPECT_EQ(opt_out_ep_calls, 2);
   EXPECT_EQ(present_op_calls, 2);
   EXPECT_TRUE(observed_unresolved_in_step1);
   const Node* resolved_node = model->MainGraph().GetNode(added_node_index);
@@ -452,6 +467,7 @@ TEST_F(GraphTransformationTests, GraphTransformerManagerCollectsSubgraphOpTypesA
           call_count_(call_count) {}
 
     gsl::span<const std::string_view> GetRequiredOpTypes() const override { return required_ops_; }
+    bool CanPreFilterByCompatibleExecutionProviders() const override { return true; }
 
    private:
     Status ApplyImpl(Graph& /*graph*/, bool& modified, int /*graph_level*/,
