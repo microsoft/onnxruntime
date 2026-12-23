@@ -22,6 +22,7 @@
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <random>
 #include <string>
 #include <utility>
 #include <vector>
@@ -756,6 +757,7 @@ struct QsaPackedProblem {
   int max_position = 64;
   float epsilon = 1.0e-6f;
   std::optional<float> scale;
+  bool ascending_blocks = false;  // the selected blocks of a row are emitted in block order instead of score order
   int state_update_capacity = 0;
   std::vector<int32_t> state_update_capture_count;
   std::optional<int32_t> state_update_active;
@@ -936,8 +938,9 @@ void QsaPackedReference(const QsaPackedProblem& p, QsaPackedResult& out) {
         }
         scores[static_cast<size_t>(j)] = score * scale;
       }
-      const std::vector<int> order = RankByScore(scores, visible_block_count);
+      std::vector<int> order = RankByScore(scores, visible_block_count);
       const int emitted_blocks = std::min(selected, visible_block_count);
+      if (p.ascending_blocks) std::sort(order.begin(), order.begin() + emitted_blocks);
       int32_t* out_row = out.selected_indices.data() + static_cast<size_t>(token) * capacity;
       for (int rank = 0; rank < emitted_blocks; ++rank) {
         for (int t = 0; t < p.compress_ratio; ++t) {
@@ -1422,6 +1425,102 @@ TEST(PackedSparseAttentionIndexerTest, QsaRaggedPrefill) {
   RunQsaPackedTest<float>(1.0e-4f, std::move(problem));
 }
 
+// A prompt chunk of `tokens` tokens after past_blocks * 4 + 2 cached ones that selects 128 blocks: more than 32, so it
+// takes the two-pass selection. The norm weights are 1 and the rotation is the identity.
+QsaPackedProblem MakeQsaTwoPassPrefillProblem(int tokens, int past_blocks, int state_capacity) {
+  QsaPackedProblem problem;
+  problem.batch_size = 1;
+  problem.cumulative_sequence_lengths = {0, tokens};
+  problem.past_sequence_lengths = {past_blocks * 4 + 2};
+  problem.head_size = 128;
+  problem.num_heads = 4;
+  problem.rotary_width = 64;
+  problem.compress_ratio = 4;
+  problem.token_budget = 4 * 128;
+  problem.state_capacity = state_capacity;
+  problem.max_position = 64;
+  problem.ascending_blocks = true;
+  problem = MakeQsaPackedProblem(std::move(problem));
+  std::fill(problem.query_norm_weight.begin(), problem.query_norm_weight.end(), 1.0f);
+  std::fill(problem.key_norm_weight.begin(), problem.key_norm_weight.end(), 1.0f);
+  std::fill(problem.cos_cache.begin(), problem.cos_cache.end(), 1.0f);
+  std::fill(problem.sin_cache.begin(), problem.sin_cache.end(), 0.0f);
+  return problem;
+}
+
+// The two-pass selection scores the blocks in FP16 and those near the threshold again in FP32. It must select what the
+// FP32 scores select, with ties going to the lower block.
+TEST(PackedSparseAttentionIndexerTest, QsaTwoPassPrefillSelectsLikeExactScores) {
+  struct Case {
+    int tokens;
+    int past_blocks;
+    std::optional<float> scale;
+    bool approximate;  // false: the scores exceed FP16, so every row falls back to the exact kernels
+  };
+  for (const Case& c : {Case{70, 100, {}, true},    // fewer blocks than selected for the first rows
+                        Case{130, 1000, {}, true},  // every block is a candidate
+                        Case{97, 6001, {}, true},   // the candidates come from a sampled threshold
+                        Case{65, 6001, 1000.0f, false}}) {
+    SCOPED_TRACE("tokens=" + std::to_string(c.tokens) + " past_blocks=" + std::to_string(c.past_blocks));
+    // The capacity gives rows of scores that are not 8-byte aligned.
+    QsaPackedProblem problem = MakeQsaTwoPassPrefillProblem(c.tokens, c.past_blocks, 6603);
+    problem.scale = c.scale;
+    problem.ascending_blocks = c.approximate;
+    std::mt19937 rng(static_cast<uint32_t>(c.tokens));
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    for (auto* values : {&problem.query, &problem.key, &problem.past_key_state}) {
+      for (float& v : *values) v = normal(rng);
+    }
+    // Groups of equal keys: exact ties around the threshold.
+    const size_t width = static_cast<size_t>(problem.head_size);
+    for (int block = 0; block + 5 < c.past_blocks; block += 6) {
+      for (int copy : {1, 3, 5}) {
+        std::copy_n(problem.past_key_state.begin() + block * width, width,
+                    problem.past_key_state.begin() + (block + copy) * width);
+      }
+    }
+    RunQsaPackedTest<BFloat16, float>(2.0e-2f, std::move(problem), ProviderKind::Cuda);
+    if (::testing::Test::HasFatalFailure() || ::testing::Test::IsSkipped()) return;
+  }
+}
+
+// The two-pass selection estimates the threshold of a row from 512 evenly spread runs of 4 scores. The estimate must hold
+// when neighboring blocks have similar scores, and it must be corrected when the sampled blocks do not represent the
+// others. Otherwise the rows are left to the exact kernels, which emit the blocks in score order.
+TEST(PackedSparseAttentionIndexerTest, QsaTwoPassPrefillEstimatesThreshold) {
+  constexpr int kTokens = 65;
+  constexpr int kPastBlocks = 20001;
+  enum class HighScores { kLongRuns,
+                          kNotSampled,
+                          kFewSampledRuns };
+  for (HighScores high_scores : {HighScores::kLongRuns, HighScores::kNotSampled, HighScores::kFewSampledRuns}) {
+    SCOPED_TRACE("high_scores=" + std::to_string(static_cast<int>(high_scores)));
+    std::vector<bool> high(kPastBlocks, high_scores == HighScores::kNotSampled);
+    if (high_scores == HighScores::kLongRuns) {
+      for (int block = 0; block < kPastBlocks; ++block) high[block] = block % 625 >= 100 && block % 625 < 400;
+    } else {
+      const int runs = high_scores == HighScores::kNotSampled ? 512 : 15;
+      for (int run = 0; run < runs; ++run) {
+        // The rows see up to 17 more blocks, which moves the runs.
+        const int first = std::max(run * (kPastBlocks - 4) / 511 - 2, 0);
+        const int last = std::min(run * (kPastBlocks + 17 - 4) / 511 + 4, kPastBlocks);
+        for (int block = first; block < last; ++block) high[block] = high_scores == HighScores::kFewSampledRuns;
+      }
+    }
+    QsaPackedProblem problem = MakeQsaTwoPassPrefillProblem(kTokens, kPastBlocks, 20480);
+    for (auto* values : {&problem.query, &problem.key, &problem.past_kv_buffer}) {
+      std::fill(values->begin(), values->end(), 1.0f);
+    }
+    // The score of a block is proportional to its constant key; every value occurs once or twice.
+    for (int block = 0; block < kPastBlocks; ++block) {
+      const float value = static_cast<float>(block * 7919 % 16384) / 32768.0f + (high[block] ? 0.5f : 0.0f);
+      std::fill_n(problem.past_key_state.begin() + static_cast<size_t>(block) * problem.head_size, problem.head_size,
+                  value);
+    }
+    RunQsaPackedTest<BFloat16, float>(2.0e-2f, std::move(problem), ProviderKind::Cuda);
+    if (::testing::Test::HasFatalFailure() || ::testing::Test::IsSkipped()) return;
+  }
+}
 // BF16 ragged prefill (batch 1, more than 64 tokens), the configuration of the opt-in BF16 tensor-core scorer
 // (ORT_PACKED_SPARSE_INDEXER_TC_SCORE=1, exercised by QsaBFloat16TensorCoreScorerInFreshProcess). Token counts leave
 // partial 16-token query tiles, the 255 past blocks plus the new ones leave a partial key tile, and later tokens see
