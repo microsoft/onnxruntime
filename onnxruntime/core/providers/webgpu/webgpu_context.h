@@ -84,6 +84,7 @@ struct PendingKernelInfo {
 struct PendingPipelineBuild {
   std::string name;
   std::vector<int> shape_uniform_ranks;
+  std::vector<uint32_t> view_offset_alignments;
   wgpu::BindGroupLayout bind_group_layout;
   std::shared_ptr<PipelineCallbackContext> callback_context;
   wgpu::Future future;

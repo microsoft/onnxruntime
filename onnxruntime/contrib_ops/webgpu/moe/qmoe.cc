@@ -244,7 +244,7 @@ class GateProgram final : public Program<GateProgram> {
     }
     const auto& topk_values = shader.AddOutput("topk_values");
     const auto& hiddenstate_for_expert = shader.AddOutput("hiddenstate_for_expert");
-    shader.AddOutput("tokencount_for_expert");
+    const auto& tokencount_for_expert = shader.AddOutput("tokencount_for_expert");
 
     return WGSL_TEMPLATE_APPLY(shader, "moe/gate.wgsl.template",
                                WGSL_TEMPLATE_PARAMETER(has_router_weights, has_router_weights_),
@@ -254,6 +254,7 @@ class GateProgram final : public Program<GateProgram> {
                                WGSL_TEMPLATE_VARIABLE(hiddenstate_for_expert, hiddenstate_for_expert),
                                WGSL_TEMPLATE_VARIABLE(router_logits, router_logits),
                                WGSL_TEMPLATE_VARIABLE(router_weights, *router_weights),
+                               WGSL_TEMPLATE_VARIABLE(tokencount_for_expert, tokencount_for_expert),
                                WGSL_TEMPLATE_VARIABLE(topk_values, topk_values));
   };
 

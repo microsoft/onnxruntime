@@ -654,7 +654,8 @@ Status WebGpuContext::WaitForDeferredPipelineBuilds(CommandRecordingState& recor
     if (artifact == nullptr) {
       ProgramArtifact completed_artifact{std::move(build.name), std::move(build.callback_context->pipeline),
                                          std::move(build.bind_group_layout),
-                                         std::move(build.shape_uniform_ranks)};
+                                         std::move(build.shape_uniform_ranks),
+                                         std::move(build.view_offset_alignments)};
       artifact = program_mgr_->Set(dispatch.program_key, std::move(completed_artifact));
     }
     dispatch.compute_pipeline = artifact->compute_pipeline;
@@ -829,7 +830,9 @@ Status WebGpuContext::Run(ComputeContextBase& context, const ProgramBase& progra
   // of starting another build for the same key.
   std::optional<PendingPipelineBuild> pending_build;
   const std::vector<int>* deferred_ranks = nullptr;
+  const std::vector<uint32_t>* deferred_view_offset_alignments = nullptr;
   const wgpu::BindGroupLayout* bind_group_layout = nullptr;
+  bool validate_cached_shader = false;
   if (program_artifact == nullptr) {
     PendingPipelineBuild* in_flight_build = FindPendingPipelineBuild(recording, key);
 
@@ -843,16 +846,18 @@ Status WebGpuContext::Run(ComputeContextBase& context, const ProgramBase& progra
                                               build.bind_group_layout,
                                               build.shape_uniform_ranks,
                                               build.future,
-                                              build.callback_context));
+                                              build.callback_context,
+                                              &build.view_offset_alignments));
       in_flight_build = &*pending_build;
     } else if (program_mgr_->IsShaderCacheValidationEnabled()) {
-      ORT_RETURN_IF_ERROR(program_mgr_->ValidateShaderCache(program, inputs_segments, outputs_segments, key, x, y, z));
+      validate_cached_shader = true;
     }
     deferred_ranks = &in_flight_build->shape_uniform_ranks;
+    deferred_view_offset_alignments = &in_flight_build->view_offset_alignments;
     bind_group_layout = &in_flight_build->bind_group_layout;
   } else {
     if (program_mgr_->IsShaderCacheValidationEnabled()) {
-      ORT_RETURN_IF_ERROR(program_mgr_->ValidateShaderCache(program, inputs_segments, outputs_segments, key, x, y, z));
+      validate_cached_shader = true;
     }
     bind_group_layout = &program_artifact->bind_group_layout;
   }
@@ -862,6 +867,9 @@ Status WebGpuContext::Run(ComputeContextBase& context, const ProgramBase& progra
   // use the cached artifact's ranks.
   const std::vector<int>& shape_uniform_ranks = deferred_ranks ? *deferred_ranks
                                                                : program_artifact->shape_uniform_ranks;
+  const std::vector<uint32_t>& view_offset_alignments =
+      deferred_view_offset_alignments ? *deferred_view_offset_alignments
+                                      : program_artifact->view_offset_alignments;
   std::vector<ProgramUniformVariableValue> shape_uniforms;
   shape_uniforms.reserve(shape_uniform_ranks.size() * 2);
   if (ValidationMode() >= ValidationMode::Basic) {
@@ -910,15 +918,30 @@ Status WebGpuContext::Run(ComputeContextBase& context, const ProgramBase& progra
 
   std::vector<ProgramUniformVariableValue> buffer_view_offset_uniforms;
   buffer_view_offset_uniforms.reserve(inputs.size() + outputs.size());
-  for (const auto& input : inputs) {
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    const auto& input = inputs[i];
     if (input.is_buffer_view) {
+      const uint32_t alignment = i < view_offset_alignments.size() ? view_offset_alignments[i] : 1u;
+      ORT_RETURN_IF(alignment > 1u && input.buffer_offset_in_elements % alignment != 0,
+                    "WebGPU input[", i, "] buffer view offset (", input.buffer_offset_in_elements,
+                    ") must be a multiple of ", alignment, " elements.");
       buffer_view_offset_uniforms.emplace_back(input.buffer_offset_in_elements);
     }
   }
-  for (const auto& output : outputs) {
+  for (size_t i = 0; i < outputs.size(); ++i) {
+    const auto& output = outputs[i];
     if (output.is_buffer_view) {
+      const size_t idx = inputs.size() + i;
+      const uint32_t alignment = idx < view_offset_alignments.size() ? view_offset_alignments[idx] : 1u;
+      ORT_RETURN_IF(alignment > 1u && output.buffer_offset_in_elements % alignment != 0,
+                    "WebGPU output[", i, "] buffer view offset (", output.buffer_offset_in_elements,
+                    ") must be a multiple of ", alignment, " elements.");
       buffer_view_offset_uniforms.emplace_back(output.buffer_offset_in_elements);
     }
+  }
+
+  if (validate_cached_shader) {
+    ORT_RETURN_IF_ERROR(program_mgr_->ValidateShaderCache(program, inputs_segments, outputs_segments, key, x, y, z));
   }
 
   const size_t uniform_count =

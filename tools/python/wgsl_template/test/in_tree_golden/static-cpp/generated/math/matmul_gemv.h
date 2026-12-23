@@ -85,7 +85,7 @@ ss << __str_11;
 // 36 |   if (local_id.y == 0u && n_vec < n_vec_count) {
 ss << __str_27;
 // 37 |     gemv_write(row * n_vec_count + n_vec, n_vec, partials[local_idx]);
-ss << __str_1035;
+ss << __str_1036;
 // 38 |   }
 ss << __str_11;
 // 39 | }
