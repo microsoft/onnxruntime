@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <string_view>
@@ -479,6 +480,39 @@ TEST_F(WebGpuMatMulGemvTest, AutomaticSelection) {
   for (int64_t m = 1; m <= 8; ++m) {
     Run({m, 2049}, 2049, 48, true);
   }
+}
+
+TEST_F(WebGpuMatMulGemvTest, FusedPointwiseConvWithBias) {
+  constexpr int64_t kInputChannels = 13;
+  constexpr int64_t kOutputChannels = 16;
+  std::vector<MLFloat16> weights(kInputChannels * kOutputChannels);
+  std::vector<MLFloat16> bias(kOutputChannels), expected(kOutputChannels);
+  for (int64_t n = 0; n < kOutputChannels; ++n) {
+    const float weight = static_cast<float>(n % 4 - 2) * 0.125f;
+    const float offset = static_cast<float>(n % 3 - 1) * 0.125f;
+    for (int64_t k = 0; k < kInputChannels; ++k) {
+      weights[n * kInputChannels + k] = MLFloat16{weight};
+    }
+    bias[n] = MLFloat16{offset};
+    expected[n] = MLFloat16{std::clamp(static_cast<float>(kInputChannels) * 0.25f * weight + offset, -0.25f, 0.5f)};
+  }
+
+  WebGpuExecutionProviderTestOptions options{};
+  options.forced_matmul_algorithm = webgpu::MatMulAlgorithm::Gemv;
+  auto ep = WebGpuExecutionProviderWithTestOptions(options);
+  ASSERT_NE(ep, nullptr);
+  SessionOptions session_options;
+  ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+
+  OpTester test("Conv", 11, kMSInternalNHWCDomain);
+  test.AddAttribute("activation", std::string{"Clip"});
+  test.AddAttribute("activation_params", std::vector<float>{-0.25f, 0.5f});
+  test.AddInput<MLFloat16>("X", {1, 1, 1, kInputChannels},
+                           std::vector<MLFloat16>(kInputChannels, MLFloat16{0.25f}));
+  test.AddInput<MLFloat16>("W", {kOutputChannels, kInputChannels, 1, 1}, weights, true);
+  test.AddInput<MLFloat16>("B", {kOutputChannels}, bias, true);
+  test.AddOutput<MLFloat16>("Y", {1, 1, 1, kOutputChannels}, expected);
+  test.Config(session_options).ConfigEp(std::move(ep)).RunWithConfig();
 }
 
 TEST_F(WebGpuMatMulGemvTest, GuardFallbacks) {
