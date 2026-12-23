@@ -22,6 +22,7 @@
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <random>
 #include <string>
 #include <utility>
 #include <vector>
@@ -756,6 +757,7 @@ struct QsaPackedProblem {
   int max_position = 64;
   float epsilon = 1.0e-6f;
   std::optional<float> scale;
+  bool ascending_blocks = false;  // the selected blocks of a row are emitted in block order instead of score order
   int state_update_capacity = 0;
   std::vector<int32_t> state_update_capture_count;
   std::optional<int32_t> state_update_active;
@@ -936,8 +938,9 @@ void QsaPackedReference(const QsaPackedProblem& p, QsaPackedResult& out) {
         }
         scores[static_cast<size_t>(j)] = score * scale;
       }
-      const std::vector<int> order = RankByScore(scores, visible_block_count);
+      std::vector<int> order = RankByScore(scores, visible_block_count);
       const int emitted_blocks = std::min(selected, visible_block_count);
+      if (p.ascending_blocks) std::sort(order.begin(), order.begin() + emitted_blocks);
       int32_t* out_row = out.selected_indices.data() + static_cast<size_t>(token) * capacity;
       for (int rank = 0; rank < emitted_blocks; ++rank) {
         for (int t = 0; t < p.compress_ratio; ++t) {
@@ -1420,6 +1423,57 @@ TEST(PackedSparseAttentionIndexerTest, QsaRaggedPrefill) {
   std::fill(problem.cos_cache.begin(), problem.cos_cache.end(), 1.0f);
   std::fill(problem.sin_cache.begin(), problem.sin_cache.end(), 0.0f);
   RunQsaPackedTest<float>(1.0e-4f, std::move(problem));
+}
+
+// Prompt chunks with more than 32 selected blocks take the two-pass selection: approximate FP16 scores, then FP32
+// scores of the blocks near the threshold. It must select what the FP32 scores select, with ties going to the lower
+// block.
+TEST(PackedSparseAttentionIndexerTest, QsaTwoPassPrefillSelectsLikeExactScores) {
+  struct Case {
+    int tokens;
+    int past_blocks;
+    std::optional<float> scale;
+    bool approximate;  // false: the scores exceed FP16, so every row falls back to the exact kernels
+  };
+  for (const Case& c : {Case{70, 100, {}, true},    // fewer blocks than selected for the first rows
+                        Case{130, 1000, {}, true},  // every block is a candidate
+                        Case{97, 6001, {}, true},   // the candidates come from a sampled threshold
+                        Case{65, 6001, 1000.0f, false}}) {
+    SCOPED_TRACE("tokens=" + std::to_string(c.tokens) + " past_blocks=" + std::to_string(c.past_blocks));
+    QsaPackedProblem problem;
+    problem.batch_size = 1;
+    problem.cumulative_sequence_lengths = {0, c.tokens};
+    problem.past_sequence_lengths = {c.past_blocks * 4 + 2};
+    problem.head_size = 128;
+    problem.num_heads = 4;
+    problem.rotary_width = 64;
+    problem.compress_ratio = 4;
+    problem.token_budget = 4 * 128;
+    problem.state_capacity = 6603;  // rows of scores that are not 8-byte aligned
+    problem.max_position = 64;
+    problem.scale = c.scale;
+    problem.ascending_blocks = c.approximate;
+    problem = MakeQsaPackedProblem(std::move(problem));
+    std::fill(problem.query_norm_weight.begin(), problem.query_norm_weight.end(), 1.0f);
+    std::fill(problem.key_norm_weight.begin(), problem.key_norm_weight.end(), 1.0f);
+    std::fill(problem.cos_cache.begin(), problem.cos_cache.end(), 1.0f);
+    std::fill(problem.sin_cache.begin(), problem.sin_cache.end(), 0.0f);
+    std::mt19937 rng(static_cast<uint32_t>(c.tokens));
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    for (auto* values : {&problem.query, &problem.key, &problem.past_key_state}) {
+      for (float& v : *values) v = normal(rng);
+    }
+    // Groups of equal keys: exact ties around the threshold.
+    const size_t width = static_cast<size_t>(problem.head_size);
+    for (int block = 0; block + 5 < c.past_blocks; block += 6) {
+      for (int copy : {1, 3, 5}) {
+        std::copy_n(problem.past_key_state.begin() + block * width, width,
+                    problem.past_key_state.begin() + (block + copy) * width);
+      }
+    }
+    RunQsaPackedTest<BFloat16, float>(2.0e-2f, std::move(problem), ProviderKind::Cuda);
+    if (::testing::Test::HasFatalFailure() || ::testing::Test::IsSkipped()) return;
+  }
 }
 
 // BF16 ragged prefill (batch 1, more than 64 tokens), the configuration of the opt-in BF16 tensor-core scorer
