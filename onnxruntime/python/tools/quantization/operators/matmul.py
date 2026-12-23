@@ -216,13 +216,22 @@ class QDQMatMul(QDQOperatorBase):
 
         for tensor_name in nodes_to_iterate:
             if find_by_name(tensor_name, self.quantizer.model.initializer()):
-                # Per-channel weight quantization defaults to the output-channel axis (the last
-                # dimension: axis=1 for 2D [K, N], axis=rank-1 for ND [B, K, N]).
+                # Per-channel weight quantization defaults to the output-channel axis, which
+                # depends on the operand position (review of #34512 PR #34731):
+                #   - right operand (A @ B): output channels are B's last axis -> axis = -1
+                #     (axis=1 for 2D [K, N], axis=rank-1 for ND [B, K, N]).
+                #   - left operand (W @ x): the last axis is the reduction dim K, output
+                #     channels are W's second-to-last axis -> axis = -2.
                 # Rank-1 weights B=[K] keep the historical per-tensor default: the old
-                # default_axis=1 was out of bounds for rank 1, and per-channel scales along the
-                # only axis are rejected by the MatMulIntegerToFloat fusion (issue #34512 review).
+                # default_axis=1 was out of bounds for rank 1, and per-channel scales along
+                # the only axis are rejected by the MatMulIntegerToFloat fusion.
                 weight = find_by_name(tensor_name, self.quantizer.model.initializer())
-                default_axis = 1 if (weight is not None and len(weight.dims) == 1) else -1
+                if weight is not None and len(weight.dims) == 1:
+                    default_axis = 1
+                elif tensor_name == node.input[0]:
+                    default_axis = -2
+                else:
+                    default_axis = -1
                 is_per_channel, channel_axis = self.quantizer.is_tensor_per_channel(
                     tensor_name, default_axis=default_axis, op_type=node.op_type
                 )
