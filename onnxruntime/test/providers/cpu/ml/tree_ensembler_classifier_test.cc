@@ -892,7 +892,7 @@ TEST(MLOpTest, TreeEnsembleClassifierSingleClassLabel) {
     test.AddInput<float>("X", {2, 1}, {0.0f, 1.0f});
     test.AddOutput<std::string>("Y", {2}, {"yes", "yes"});
     test.AddOutput<float>("Z", {2, 1}, {1.0f, -1.0f});
-    test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kCpuExecutionProvider});
+    test.Run();
   }
 
   {
@@ -902,7 +902,7 @@ TEST(MLOpTest, TreeEnsembleClassifierSingleClassLabel) {
     test.AddInput<float>("X", {1, 1}, {0.0f});
     test.AddOutput<int64_t>("Y", {1}, {7});
     test.AddOutput<float>("Z", {1, 1}, {1.0f});
-    test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kCpuExecutionProvider});
+    test.Run();
   }
 }
 
