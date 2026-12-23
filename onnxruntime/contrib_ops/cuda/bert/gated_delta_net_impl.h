@@ -41,7 +41,10 @@ struct VariantPack {
   // the caller passes this step's captures as the next step's pending transitions.
   const float* pending_state_update = nullptr;  // [B, C * (Hv + Hk*K + Hv*V)]
   const int32_t* pending_count = nullptr;       // [B]
-  bool defer_state_update = false;              // deferred mode is active (pending inputs bound)
+  // The rules of GatedDeltaNetMixer: a row with pending_count[b] < 0 is not deferred, and one is that asks for more
+  // captures than it has tokens.
+  bool mixer_deferral = false;
+  bool defer_state_update = false;  // deferred mode is active (pending inputs bound)
   // Device scalar with the number of leading tokens a batch-1 speculative verify window needs (the row count
   // the MoE offload computes); a value in [1, tokens) lets the staged decode kernel stop there. Null otherwise.
   const int64_t* active_rows = nullptr;
