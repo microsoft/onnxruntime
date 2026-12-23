@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "contrib_ops/webgpu/resize_concat_helper.h"
 #include "contrib_ops/webgpu/webgpu_contrib_kernels.h"
 #include "core/framework/op_kernel.h"
 #include "core/providers/webgpu/nn/conv.h"
@@ -25,6 +26,7 @@ using onnxruntime::webgpu::Conv;
 using onnxruntime::webgpu::Conv2dSpatialTiledConfig;
 using onnxruntime::webgpu::Conv2dSpatialTiledFitsDeviceLimits;
 using onnxruntime::webgpu::Conv2dSpatialTiledFitsGeometry;
+using onnxruntime::webgpu::Conv2dSpatialTiledProgram;
 using onnxruntime::webgpu::ResizeConcatConvProgram;
 using onnxruntime::webgpu::GetConv2dSpatialTiledConfig;
 using onnxruntime::webgpu::KernelLayout;
@@ -164,25 +166,6 @@ class ResizeConcatConv final : public Conv<true, true> {
                              "ResizeConcatConv geometry does not fit the spatial-tiled kernel.");
     }
     const bool has_bias = bias != nullptr;
-    const auto& limits = context.DeviceLimits();
-    const uint64_t storage_buffers =
-        onnxruntime::webgpu::GetStorageBufferSegmentCount(low->SizeInBytes(), limits.maxStorageBufferBindingSize) +
-        onnxruntime::webgpu::GetStorageBufferSegmentCount(kernel->SizeInBytes(), limits.maxStorageBufferBindingSize) +
-        (has_bias ? onnxruntime::webgpu::GetStorageBufferSegmentCount(bias->SizeInBytes(),
-                                                                      limits.maxStorageBufferBindingSize)
-                  : 0) +
-        onnxruntime::webgpu::GetStorageBufferSegmentCount(skip->SizeInBytes(), limits.maxStorageBufferBindingSize) +
-        onnxruntime::webgpu::GetStorageBufferSegmentCount(
-            static_cast<uint64_t>(output_shape.Size()) * low->DataType()->Size(),
-            limits.maxStorageBufferBindingSize);
-    if (storage_buffers > limits.maxStorageBuffersPerShaderStage ||
-        !Conv2dSpatialTiledFitsDeviceLimits(spatial_config, limits.maxComputeWorkgroupSizeX,
-                                            limits.maxComputeWorkgroupSizeY,
-                                            limits.maxComputeInvocationsPerWorkgroup,
-                                            limits.maxComputeWorkgroupStorageSize)) {
-      return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
-                             "ResizeConcatConv exceeds device limits.");
-    }
     auto* output = context.Output(0, output_shape);
     if (output->Shape().Size() == 0) {
       return Status::OK();
@@ -195,6 +178,82 @@ class ResizeConcatConv final : public Conv<true, true> {
     const uint32_t cin_vec = input_channels_u32 / 4;
     const uint32_t output_components = spatial_config.output_components;
     const uint32_t cout_vec = output_components == 4 ? output_channels_u32 / 4 : output_channels_u32;
+    const InlinedVector<uint32_t> pads_pair{pads[0], pads[1]};
+    const auto& limits = context.DeviceLimits();
+    if (!Conv2dSpatialTiledFitsDeviceLimits(spatial_config, limits.maxComputeWorkgroupSizeX,
+                                            limits.maxComputeWorkgroupSizeY,
+                                            limits.maxComputeInvocationsPerWorkgroup,
+                                            limits.maxComputeWorkgroupStorageSize)) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
+                             "ResizeConcatConv exceeds device limits.");
+    }
+    const uint64_t weight_buffers =
+        onnxruntime::webgpu::GetStorageBufferSegmentCount(kernel->SizeInBytes(), limits.maxStorageBufferBindingSize);
+    const uint64_t bias_buffers =
+        has_bias ? onnxruntime::webgpu::GetStorageBufferSegmentCount(bias->SizeInBytes(),
+                                                                     limits.maxStorageBufferBindingSize)
+                 : 0;
+    const uint64_t output_buffers =
+        onnxruntime::webgpu::GetStorageBufferSegmentCount(output->SizeInBytes(), limits.maxStorageBufferBindingSize);
+    const uint64_t storage_buffers =
+        onnxruntime::webgpu::GetStorageBufferSegmentCount(low->SizeInBytes(), limits.maxStorageBufferBindingSize) +
+        weight_buffers + bias_buffers +
+        onnxruntime::webgpu::GetStorageBufferSegmentCount(skip->SizeInBytes(), limits.maxStorageBufferBindingSize) +
+        output_buffers;
+    if (storage_buffers > limits.maxStorageBuffersPerShaderStage) {
+      Tensor concat = context.CreateGPUTensor(low->DataType(), conv_input_shape);
+      InlinedVector<float> roi{0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+      InlinedVector<float> scales{1.0f,
+                                  static_cast<float>(1LL << resize_shift_h_),
+                                  static_cast<float>(1LL << resize_shift_w_),
+                                  1.0f};
+      InlinedVector<const Tensor*> concat_inputs;
+      concat_inputs.push_back(skip);
+      ORT_RETURN_IF_ERROR(onnxruntime::webgpu::RunResizeConcatProgram(
+          context, *low, concat_inputs, 0,
+          onnxruntime::ResizeCoordinateTransformationMode::ASYMMETRIC,
+          onnxruntime::ResizeNearestMode::FLOOR, false, 0.0f, roi, scales, concat));
+      const uint64_t fallback_buffers =
+          onnxruntime::webgpu::GetStorageBufferSegmentCount(concat.SizeInBytes(),
+                                                            limits.maxStorageBufferBindingSize) +
+          weight_buffers + bias_buffers + output_buffers;
+      if (fallback_buffers > limits.maxStorageBuffersPerShaderStage) {
+        return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
+                               "ResizeConcatConv fallback exceeds device limits.");
+      }
+      Conv2dSpatialTiledProgram fallback_program(activation_, has_bias, output_components);
+      auto reduced_concat_shape = ReduceShapeByComponents(concat.Shape(), 4);
+      auto reduced_fallback_weight_shape = ReduceShapeByComponents(kernel->Shape(), output_components);
+      auto reduced_fallback_output_shape = ReduceShapeByComponents(output_shape, output_components);
+      fallback_program.CacheHint(activation_.CacheKey())
+          .AddInput({&concat, onnxruntime::webgpu::ProgramTensorMetadataDependency::Type,
+                     reduced_concat_shape, 4})
+          .AddInput({kernel, onnxruntime::webgpu::ProgramTensorMetadataDependency::Type,
+                     reduced_fallback_weight_shape, static_cast<int>(output_components)});
+      if (has_bias) {
+        auto reduced_bias_shape = ReduceShapeByComponents(bias->Shape(), output_components);
+        fallback_program.AddInput({bias, onnxruntime::webgpu::ProgramTensorMetadataDependency::Type,
+                                   reduced_bias_shape, static_cast<int>(output_components)});
+      }
+      fallback_program
+          .AddOutput({output, onnxruntime::webgpu::ProgramTensorMetadataDependency::Type,
+                      reduced_fallback_output_shape, static_cast<int>(output_components)})
+          .AddUniformVariables({{static_cast<uint32_t>(input_height)},
+                                {static_cast<uint32_t>(input_width)},
+                                {out_h},
+                                {out_w},
+                                {pads_pair},
+                                {cin_vec},
+                                {cout_vec},
+                                {oc_tiles},
+                                {dispatch_x},
+                                {dispatch_y},
+                                {dispatch_z}})
+          .SetWorkgroupSize(spatial_config.pixel_threads, spatial_config.output_vectors_tile, 1)
+          .SetDispatchGroupSize(dispatch_x, dispatch_y, dispatch_z);
+      AppendActivationUniformsData(activation_, fallback_program);
+      return context.RunProgram(fallback_program);
+    }
     auto reduced_low_shape = ReduceShapeByComponents(low->Shape(), 4);
     auto reduced_skip_shape = ReduceShapeByComponents(skip->Shape(), 4);
     auto reduced_weight_shape = ReduceShapeByComponents(kernel->Shape(), output_components);
@@ -216,7 +275,7 @@ class ResizeConcatConv final : public Conv<true, true> {
                               {static_cast<uint32_t>(input_width)},
                               {out_h},
                               {out_w},
-                              {std::vector<uint32_t>{pads[0], pads[1]}},
+                              {pads_pair},
                               {cin_vec},
                               {cout_vec},
                               {oc_tiles},

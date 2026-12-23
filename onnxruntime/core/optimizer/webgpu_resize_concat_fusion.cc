@@ -116,9 +116,7 @@ uint64_t StorageBufferSegments(const NodeArg& arg, uint64_t max_binding_size) {
   uint64_t elements = 1;
   for (size_t i = 0; i < shape.size(); ++i) {
     if (!known[i]) {
-      return max_binding_size == WebGpuResizeConcatFusion::kDefaultMaxStorageBufferBindingSize
-                 ? 1
-                 : std::numeric_limits<uint64_t>::max() / 16;
+      return 1;
     }
     if (shape[i] == 0) {
       return 0;
@@ -260,9 +258,9 @@ Status WebGpuResizeConcatFusion::ApplyImpl(Graph& graph, bool& modified, int gra
         !GetShape4(*resize->OutputDefs()[0], resized_shape, resized_known)) {
       continue;
     }
-    if ((x_known[0] && x_shape[0] <= 0) || (x_known[3] && x_shape[3] <= 0) ||
-        (resized_known[0] && resized_shape[0] <= 0) ||
-        (resized_known[3] && resized_shape[3] <= 0) ||
+    if ((x_known[0] && x_shape[0] < 0) || (x_known[3] && x_shape[3] < 0) ||
+        (resized_known[0] && resized_shape[0] < 0) ||
+        (resized_known[3] && resized_shape[3] < 0) ||
         KnownDimsConflict(x_shape, x_known, resized_shape, resized_known, 0) ||
         KnownDimsConflict(x_shape, x_known, resized_shape, resized_known, 3)) {
       continue;
@@ -272,7 +270,7 @@ Status WebGpuResizeConcatFusion::ApplyImpl(Graph& graph, bool& modified, int gra
       std::array<int64_t, 4> skip_shape{};
       std::array<bool, 4> skip_known{};
       if (!GetShape4(*skip_arg, skip_shape, skip_known) ||
-          (skip_known[0] && skip_shape[0] <= 0) || (skip_known[3] && skip_shape[3] < 0) ||
+          (skip_known[0] && skip_shape[0] < 0) || (skip_known[3] && skip_shape[3] < 0) ||
           KnownDimsConflict(x_shape, x_known, skip_shape, skip_known, 0) ||
           KnownDimsConflict(resized_shape, resized_known, skip_shape, skip_known, 0)) {
         shapes_valid = false;

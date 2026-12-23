@@ -38,6 +38,7 @@ struct ResizeConcatCase {
   float extrapolation_value = 0.0f;
   bool expect_fusion = true;
   bool symbolic_channels = false;
+  bool symbolic_batch = false;
 };
 
 std::vector<float> MakeValues(int64_t count, int offset) {
@@ -78,15 +79,20 @@ void RunResizeConcatCase(const ResizeConcatCase& test_case) {
   ModelTestBuilder builder(graph);
   NodeArg* x = nullptr;
   NodeArg* skip = nullptr;
-  if (test_case.symbolic_channels) {
-    x = builder.MakeSymbolicInput<T>({std::variant<int64_t, std::string>{test_case.x_shape[0]},
-                                      std::variant<int64_t, std::string>{test_case.x_shape[1]},
-                                      std::variant<int64_t, std::string>{test_case.x_shape[2]},
-                                      std::variant<int64_t, std::string>{std::string{"x_channel"}}});
-    skip = builder.MakeSymbolicInput<T>({std::variant<int64_t, std::string>{test_case.skip_shape[0]},
-                                         std::variant<int64_t, std::string>{test_case.skip_shape[1]},
-                                         std::variant<int64_t, std::string>{test_case.skip_shape[2]},
-                                         std::variant<int64_t, std::string>{std::string{"skip_channel"}}});
+  if (test_case.symbolic_channels || test_case.symbolic_batch) {
+    using Dim = std::variant<int64_t, std::string>;
+    const auto make_dim = [](int64_t value, bool symbolic, const char* name) -> Dim {
+      return symbolic ? Dim{std::string{name}} : Dim{value};
+    };
+    x = builder.MakeSymbolicInput<T>({make_dim(test_case.x_shape[0], test_case.symbolic_batch, "x_batch"),
+                                      Dim{test_case.x_shape[1]},
+                                      Dim{test_case.x_shape[2]},
+                                      make_dim(test_case.x_shape[3], test_case.symbolic_channels, "x_channel")});
+    skip = builder.MakeSymbolicInput<T>({make_dim(test_case.skip_shape[0], test_case.symbolic_batch, "skip_batch"),
+                                         Dim{test_case.skip_shape[1]},
+                                         Dim{test_case.skip_shape[2]},
+                                         make_dim(test_case.skip_shape[3], test_case.symbolic_channels,
+                                                  "skip_channel")});
     auto allocator = TestCPUExecutionProvider()->CreatePreferredAllocators()[0];
     OrtValue x_value;
     OrtValue skip_value;
@@ -246,6 +252,24 @@ TEST(WebGpuResizeConcatFusionTest, FusesEmptySkipChannelsWithSymbolicShape) {
   test_case.skip_shape = {1, 8, 8, 0};
   test_case.scales = {1.0f, 2.0f, 2.0f, 1.0f};
   test_case.symbolic_channels = true;
+  RunResizeConcatCase<float>(test_case);
+}
+
+TEST(WebGpuResizeConcatFusionTest, FusesZeroChannelResizeWithSymbolicShape) {
+  ResizeConcatCase test_case;
+  test_case.x_shape = {1, 4, 4, 0};
+  test_case.skip_shape = {1, 8, 8, 4};
+  test_case.scales = {1.0f, 2.0f, 2.0f, 1.0f};
+  test_case.symbolic_channels = true;
+  RunResizeConcatCase<float>(test_case);
+}
+
+TEST(WebGpuResizeConcatFusionTest, FusesZeroBatchWithSymbolicShape) {
+  ResizeConcatCase test_case;
+  test_case.x_shape = {0, 4, 4, 8};
+  test_case.skip_shape = {0, 8, 8, 4};
+  test_case.scales = {1.0f, 2.0f, 2.0f, 1.0f};
+  test_case.symbolic_batch = true;
   RunResizeConcatCase<float>(test_case);
 }
 
@@ -464,6 +488,107 @@ TEST(WebGpuResizeConcatFusionTest, FusesResizeConcatIntoFollowingConvDisablePrep
 
 TEST(WebGpuResizeConcatFusionTest, FusesResizeConcatIntoFollowingConvFloat16) {
   RunResizeConcatConvCase<MLFloat16>({});
+}
+
+TEST(WebGpuResizeConcatFusionTest, FallsBackToMaterializedConvWhenStorageBuffersExceedLimit) {
+  ConfigOptions provider_options;
+  ASSERT_STATUS_OK(provider_options.AddConfigEntry(webgpu::options::kMaxStorageBuffersPerShaderStage, "5"));
+  WebGpuExecutionProviderTestOptions test_options;
+  test_options.max_storage_buffer_binding_size = 12000;
+  {
+    auto probe_ep = WebGpuExecutionProviderWithTestOptions(provider_options, test_options);
+    if (!probe_ep) {
+      GTEST_SKIP() << "WebGPU execution provider is not available.";
+    }
+  }
+  const std::vector<int64_t> low_shape{1, 5, 5, 4};
+  const std::vector<int64_t> skip_shape{1, 10, 10, 4};
+  const std::vector<int64_t> weight_shape{32, 8, 3, 3};
+  const std::vector<int64_t> bias_shape{32};
+  const auto low_data = MakeValues(1 * 5 * 5 * 4, 1);
+  const auto skip_data = MakeValues(1 * 10 * 10 * 4, 7);
+  const auto weight_data = MakeValues(32 * 8 * 3 * 3, 3);
+  const auto bias_data = MakeValues(32, 5);
+
+  Model model("WebGpuResizeConcatConvFallback", false, ModelMetaData(), PathString(),
+              IOnnxRuntimeOpSchemaRegistryList(),
+              {{kOnnxDomain, 18}, {kMSDomain, 1}, {kMSInternalNHWCDomain, 18}},
+              {}, DefaultLoggingManager().DefaultLogger());
+  Graph& graph = model.MainGraph();
+  ModelTestBuilder builder(graph);
+  using Dim = std::variant<int64_t, std::string>;
+  auto* x = builder.MakeSymbolicInput<float>({Dim{1}, Dim{std::string{"low_h"}}, Dim{std::string{"low_w"}},
+                                              Dim{4}});
+  auto* skip = builder.MakeSymbolicInput<float>({Dim{1}, Dim{std::string{"out_h"}}, Dim{std::string{"out_w"}},
+                                                 Dim{4}});
+  auto allocator = TestCPUExecutionProvider()->CreatePreferredAllocators()[0];
+  OrtValue low_value;
+  OrtValue skip_value;
+  CreateMLValue<float>(allocator, low_shape, low_data, &low_value);
+  CreateMLValue<float>(allocator, skip_shape, skip_data, &skip_value);
+  builder.feeds_.emplace(x->Name(), std::move(low_value));
+  builder.feeds_.emplace(skip->Name(), std::move(skip_value));
+  auto* scales = builder.MakeInitializer<float>({4}, {1.0f, 2.0f, 2.0f, 1.0f});
+  auto* weight = builder.MakeInitializer<float>(weight_shape, weight_data);
+  auto* bias = builder.MakeInitializer<float>(bias_shape, bias_data);
+  auto* empty = &graph.GetOrCreateNodeArg("", nullptr);
+  auto* resized = builder.MakeIntermediate();
+  auto* concat_out = builder.MakeIntermediate();
+  auto* output = builder.MakeOutput();
+  auto& resize = builder.AddNode("Resize", {x, empty, scales}, {resized});
+  resize.AddAttribute("mode", "nearest");
+  resize.AddAttribute("coordinate_transformation_mode", "asymmetric");
+  resize.AddAttribute("nearest_mode", "floor");
+  auto& concat = builder.AddNode("Concat", {resized, skip}, {concat_out});
+  concat.AddAttribute("axis", int64_t{3});
+  auto& conv = builder.AddNode("Conv", {concat_out, weight, bias}, {output}, kMSInternalNHWCDomain);
+  conv.AddAttribute("kernel_shape", std::vector<int64_t>{3, 3});
+  conv.AddAttribute("pads", std::vector<int64_t>{1, 1, 1, 1});
+  conv.AddAttribute("strides", std::vector<int64_t>{1, 1});
+  conv.AddAttribute("dilations", std::vector<int64_t>{1, 1});
+  conv.AddAttribute("group", int64_t{1});
+  conv.AddAttribute("activation", "Relu");
+  builder.SetGraphOutputs();
+  ASSERT_STATUS_OK(graph.Resolve());
+
+  std::string model_data;
+  model.ToProto().SerializeToString(&model_data);
+  auto run_model = [&](bool disable_fusion, bool check_graph, std::vector<OrtValue>& fetches) {
+    SessionOptions options;
+    ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+    ASSERT_STATUS_OK(options.config_options.AddConfigEntry(webgpu::options::kMaxStorageBuffersPerShaderStage, "5"));
+    ASSERT_STATUS_OK(options.config_options.AddConfigEntry(webgpu::options::kMaxStorageBufferBindingSize, "12000"));
+    if (disable_fusion) {
+      ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableSpecifiedOptimizers,
+                                                              "WebGpuResizeConcatFusion"));
+    }
+    auto ep = WebGpuExecutionProviderWithTestOptions(provider_options, test_options);
+    if (!ep) {
+      GTEST_SKIP() << "WebGPU execution provider is not available.";
+    }
+    InferenceSessionWrapper session(options, GetEnvironment());
+    ASSERT_STATUS_OK(session.RegisterExecutionProvider(std::move(ep)));
+    ASSERT_STATUS_OK(session.Load(model_data.data(), static_cast<int>(model_data.size())));
+    ASSERT_STATUS_OK(session.Initialize());
+    if (check_graph) {
+      int fused_count = 0;
+      for (const auto& node : session.GetGraph().Nodes()) {
+        fused_count += node.Domain() == kMSDomain && node.OpType() == "ResizeConcatConv" ? 1 : 0;
+      }
+      EXPECT_EQ(fused_count, 1);
+    }
+    RunOptions run_options;
+    ASSERT_STATUS_OK(session.Run(run_options, builder.feeds_, builder.output_names_, &fetches));
+  };
+
+  std::vector<OrtValue> expected;
+  ASSERT_NO_FATAL_FAILURE(run_model(true, false, expected));
+  std::vector<OrtValue> actual;
+  ASSERT_NO_FATAL_FAILURE(run_model(false, true, actual));
+  ASSERT_EQ(actual.size(), 1u);
+  ASSERT_EQ(expected.size(), 1u);
+  const auto [result, message] = CompareOrtValue(actual[0], expected[0], 1e-5, 1e-5, false);
+  EXPECT_EQ(result, COMPARE_RESULT::SUCCESS) << message;
 }
 
 TEST(WebGpuResizeConcatFusionTest, DoesNotFuseResizeConcatConvWhenStorageBuffersTooSmall) {
