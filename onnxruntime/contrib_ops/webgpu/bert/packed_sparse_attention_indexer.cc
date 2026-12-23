@@ -896,6 +896,8 @@ PackedSparseAttentionIndexer::PackedSparseAttentionIndexer(const OpKernelInfo& i
 Status PackedSparseAttentionIndexer::ComputeInternal(onnxruntime::webgpu::ComputeContext& context) const {
   ORT_RETURN_IF(context.InputCount() > psai::kIndexShareMode && context.Input(psai::kIndexShareMode),
                 "PackedSparseAttentionIndexer IndexShare requires the CUDA provider");
+  ORT_RETURN_IF(context.InputCount() > psai::kTreeParentIds && context.Input(psai::kTreeParentIds),
+                "PackedSparseAttentionIndexer tree_parent_ids requires the CUDA provider");
   const Tensor* query = context.Input(psai::kQuery);
   const Tensor* key_state = context.Input(psai::kPastKeyState);
   ORT_RETURN_IF(query != nullptr && key_state != nullptr && query->DataType() != key_state->DataType(),

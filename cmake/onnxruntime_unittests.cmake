@@ -6,9 +6,20 @@ endif()
 
 set(TEST_SRC_DIR ${ONNXRUNTIME_ROOT}/test)
 set(TEST_INC_DIR ${ONNXRUNTIME_ROOT})
+
+set(TEST_DATA_SRC ${TEST_SRC_DIR}/testdata)
+set(TEST_DATA_DES $<TARGET_FILE_DIR:onnxruntime_test_all>/testdata)
+
+# onnxruntime_test_data stages test data for test targets.
+add_custom_target(onnxruntime_test_data
+  COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different ${TEST_DATA_SRC} ${TEST_DATA_DES})
+set_target_properties(onnxruntime_test_data PROPERTIES FOLDER "ONNXRuntimeTest")
+
 if(NOT CMAKE_CROSSCOMPILING)
   add_test(NAME onnxruntime_public_exports_test
     COMMAND "${Python_EXECUTABLE}" "${REPO_ROOT}/tools/ci_build/test_gen_def.py")
+  add_test(NAME onnxruntime_cuda_contrib_sources_test
+    COMMAND "${Python_EXECUTABLE}" "${REPO_ROOT}/tools/ci_build/test_cuda_contrib_sources.py")
 endif()
 if (onnxruntime_ENABLE_TRAINING)
   list(APPEND TEST_INC_DIR ${ORTTRAINING_ROOT})
@@ -64,7 +75,7 @@ function(onnxruntime_disable_gtest_character_conversion_as_error target_name)
 endfunction()
 
 function(AddTest)
-  cmake_parse_arguments(_UT "DYN" "TARGET;TEST_NAME" "LIBS;SOURCES;DEPENDS;TEST_ARGS" ${ARGN})
+  cmake_parse_arguments(_UT "DYN;NO_GTEST_REPORT" "TARGET;TEST_NAME" "LIBS;SOURCES;DEPENDS;TEST_ARGS" ${ARGN})
   if (NOT _UT_TEST_NAME)
     set(_UT_TEST_NAME ${_UT_TARGET})
   endif()
@@ -118,6 +129,7 @@ function(AddTest)
   if (_UT_DEPENDS)
     add_dependencies(${_UT_TARGET} ${_UT_DEPENDS})
   endif(_UT_DEPENDS)
+  add_dependencies(${_UT_TARGET} onnxruntime_test_data)
 
   if(_UT_DYN)
     target_link_libraries(${_UT_TARGET} PRIVATE ${_UT_LIBS} GTest::gtest GTest::gmock onnxruntime ${CMAKE_DL_LIBS}
@@ -185,7 +197,7 @@ function(AddTest)
   endif()
 
   set(TEST_ARGS ${_UT_TEST_ARGS})
-  if (onnxruntime_GENERATE_TEST_REPORTS)
+  if (onnxruntime_GENERATE_TEST_REPORTS AND NOT _UT_NO_GTEST_REPORT)
     # generate a report file next to the test program
     if (CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
       # WebAssembly use a memory file system, so we do not use full path
@@ -547,6 +559,7 @@ if (onnxruntime_USE_WEBGPU AND onnxruntime_USE_EP_API_ADAPTERS AND NOT onnxrunti
   file(GLOB onnxruntime_test_providers_webgpu_plugin_src CONFIGURE_DEPENDS
     "${TEST_SRC_DIR}/providers/webgpu/plugin/*.cc"
     "${TEST_SRC_DIR}/providers/webgpu/plugin/*.h"
+    "${TEST_SRC_DIR}/providers/webgpu/optional_bias_test.cc"
   )
   list(APPEND onnxruntime_test_providers_src ${onnxruntime_test_providers_webgpu_plugin_src})
 endif()
@@ -718,10 +731,6 @@ if(onnxruntime_USE_COREML)
   list(APPEND onnxruntime_test_providers_dependencies onnxruntime_providers_coreml coreml_proto)
 endif()
 
-if(onnxruntime_USE_ACL)
-  list(APPEND onnxruntime_test_providers_dependencies onnxruntime_providers_acl)
-endif()
-
 set(ONNXRUNTIME_TEST_STATIC_PROVIDER_LIBS
     # CUDA, TENSORRT, MIGRAPHX, DNNL, and OpenVINO are dynamically loaded at runtime.
     # QNN EP can be built as either a dynamic and static libs.
@@ -731,7 +740,6 @@ set(ONNXRUNTIME_TEST_STATIC_PROVIDER_LIBS
     ${PROVIDERS_SNPE}
     ${PROVIDERS_RKNPU}
     ${PROVIDERS_DML}
-    ${PROVIDERS_ACL}
     ${PROVIDERS_COREML}
     ${PROVIDERS_XNNPACK}
     ${PROVIDERS_AZURE}
@@ -1008,7 +1016,9 @@ set(all_tests
 set(onnxruntime_test_providers_runtime_dependencies)
 if (onnxruntime_ENABLE_CUDA_EP_INTERNAL_TESTS AND NOT onnxruntime_BUILD_CUDA_EP_AS_PLUGIN)
   if (NOT onnxruntime_MINIMAL_BUILD AND NOT onnxruntime_REDUCED_OPS_BUILD)
-    set(onnxruntime_test_cuda_kernels_src_patterns "${TEST_SRC_DIR}/contrib_ops/cuda_kernels/*.cc")
+    set(onnxruntime_test_cuda_kernels_src_patterns
+      "${TEST_SRC_DIR}/contrib_ops/cuda_kernels/*.cc"
+      "${TEST_SRC_DIR}/contrib_ops/cuda_kernels/*.cu")
   endif()
 
   file(GLOB onnxruntime_test_providers_cuda_ut_src CONFIGURE_DEPENDS
@@ -1252,8 +1262,8 @@ if (onnxruntime_USE_OPENVINO)
   # ov_protobuf_utils.cpp lives under core/providers (not test/), so partition_provider_test_srcs
   # would route it to onnxruntime_test_all. Append it here after the partition so it is compiled into
   # onnxruntime_provider_test alongside openvino_ov_protobuf_utils_test.cc, because the OpenVINO EP
-  # is a dynamically-loaded module and is not statically linked into the test binary. Same for 
-  # ov_factory.cc, which is used by openvino_ep_supported_devices_test.cc to exercise 
+  # is a dynamically-loaded module and is not statically linked into the test binary. Same for
+  # ov_factory.cc, which is used by openvino_ep_supported_devices_test.cc to exercise
   # GetSupportedDevices directly.
   list(APPEND onnxruntime_provider_test_srcs
        ${ONNXRUNTIME_ROOT}/core/providers/openvino/ov_protobuf_utils.cpp
@@ -1351,6 +1361,9 @@ AddTest(
   TEST_ARGS ${test_all_args}
 )
 target_include_directories(onnxruntime_test_all PRIVATE ${ONNXRUNTIME_ROOT}/core/flatbuffers/schema) # ort.fbs.h
+if(onnxruntime_ENABLE_DLPACK)
+  target_link_libraries(onnxruntime_test_all PRIVATE dlpack::dlpack)
+endif()
 
 if(onnxruntime_USE_CUDA AND NOT onnxruntime_MINIMAL_BUILD)
   target_link_libraries(onnxruntime_test_all PRIVATE CUDA::cuda_driver)
@@ -1410,13 +1423,15 @@ endif()
 if(NOT onnxruntime_MINIMAL_BUILD AND NOT CMAKE_CROSSCOMPILING
   AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten"
   AND NOT CMAKE_SYSTEM_NAME STREQUAL "AIX")
-  foreach(fixture IN ITEMS shared valid missing_export)
+  foreach(fixture IN ITEMS shared valid missing_export plugin plugin_missing_export)
     set(probe_fixture onnxruntime_optional_probe_${fixture}_fixture)
     onnxruntime_add_shared_library(${probe_fixture}
       "${TEST_SRC_DIR}/shared_lib/optional_provider_probe_test_library.cc")
     target_include_directories(${probe_fixture} PRIVATE
       $<TARGET_PROPERTY:onnxruntime_session,INCLUDE_DIRECTORIES>)
-    target_link_libraries(${probe_fixture} PRIVATE onnxruntime_common onnx)
+    if(fixture STREQUAL "valid")
+      target_link_libraries(${probe_fixture} PRIVATE onnxruntime_common onnx)
+    endif()
     target_compile_definitions(${probe_fixture} PRIVATE ORT_TEST_OPTIONAL_PROVIDER_${fixture})
     set_target_properties(${probe_fixture} PROPERTIES FOLDER "ONNXRuntimeTest")
   endforeach()
@@ -1432,10 +1447,11 @@ if(NOT onnxruntime_MINIMAL_BUILD AND NOT CMAKE_CROSSCOMPILING
       SOURCES ${probe_sources}
       LIBS ${onnxruntime_test_providers_libs} ${onnxruntime_test_common_libs}
       DEPENDS onnxruntime_optional_probe_shared_fixture onnxruntime_optional_probe_valid_fixture
-              onnxruntime_optional_probe_missing_export_fixture)
+              onnxruntime_optional_probe_missing_export_fixture onnxruntime_optional_probe_plugin_fixture
+              onnxruntime_optional_probe_plugin_missing_export_fixture)
     set_target_properties(${probe_target} PROPERTIES
       RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/${probe_target}")
-    foreach(fixture IN ITEMS shared valid missing_export)
+    foreach(fixture IN ITEMS shared valid missing_export plugin plugin_missing_export)
       target_compile_definitions(${probe_target} PRIVATE
         ORT_OPTIONAL_PROBE_${fixture}_LIBRARY="$<TARGET_FILE_NAME:onnxruntime_optional_probe_${fixture}_fixture>")
       add_custom_command(TARGET ${probe_target} POST_BUILD
@@ -1561,18 +1577,8 @@ onnxruntime_protobuf_generate(APPEND_PATH IMPORT_DIRS ${onnx_SOURCE_DIR} TARGET 
 #
 # onnxruntime_ir_graph test data
 #
-set(TEST_DATA_SRC ${TEST_SRC_DIR}/testdata)
-set(TEST_DATA_DES $<TARGET_FILE_DIR:${test_data_target}>/testdata)
-
 set(TEST_SAMPLES_SRC ${REPO_ROOT}/samples)
 set(TEST_SAMPLES_DES $<TARGET_FILE_DIR:${test_data_target}>/samples)
-
-# Copy test data from source to destination.
-add_custom_command(
-  TARGET ${test_data_target} PRE_BUILD
-  COMMAND ${CMAKE_COMMAND} -E copy_directory
-  ${TEST_DATA_SRC}
-  ${TEST_DATA_DES})
 
 # Copy test samples from source to destination.
 add_custom_command(
@@ -1674,7 +1680,7 @@ block()
     target_compile_definitions(${onnxruntime_provider_test_target} PRIVATE ONNXRUNTIME_OPENVINO_TEST)
     target_link_libraries(${onnxruntime_provider_test_target} PRIVATE openvino::runtime)
   endif()
-  
+
   if (NOT onnxruntime_provider_test_target STREQUAL "onnxruntime_provider_test")
     # Keep the public build target responsible for both runtime artifacts without
     # making the executable depend on the module that imports its symbols.
@@ -2359,7 +2365,7 @@ endif()
   if (onnxruntime_BUILD_SHARED_LIB)
     if(WIN32)
       onnxruntime_add_executable(onnxruntime_shared_lib_dlopen_test ${ONNXRUNTIME_SHARED_LIB_TEST_SRC_DIR}/dlopen_main.cc)
-      add_dependencies(onnxruntime_shared_lib_dlopen_test ${all_dependencies} onnxruntime)
+      add_dependencies(onnxruntime_shared_lib_dlopen_test ${all_dependencies} onnxruntime onnxruntime_test_data)
       add_test(NAME onnxruntime_shared_lib_dlopen_test COMMAND onnxruntime_shared_lib_dlopen_test WORKING_DIRECTORY $<TARGET_FILE_DIR:onnxruntime_shared_lib_dlopen_test>)
       set_target_properties(onnxruntime_shared_lib_dlopen_test PROPERTIES FOLDER "ONNXRuntimeTest")
 
@@ -2560,7 +2566,7 @@ endif()
     target_link_libraries(compare_two_sessions PRIVATE ${GETOPT_LIB_WIDE} tdh Advapi32)
   endif()
 
-  if(NOT onnxruntime_target_platform STREQUAL "ARM64EC")
+  if(NOT onnxruntime_target_platform STREQUAL "ARM64EC" AND NOT onnxruntime_target_platform STREQUAL "S390X")
     file(GLOB onnxruntime_mlas_test_src CONFIGURE_DEPENDS
       "${TEST_SRC_DIR}/mlas/unittest/*.h"
       "${TEST_SRC_DIR}/mlas/unittest/*.cpp"
@@ -2605,8 +2611,8 @@ endif()
     target_link_libraries(onnxruntime_mlas_test PRIVATE Threads::Threads)
     set_target_properties(onnxruntime_mlas_test PROPERTIES FOLDER "ONNXRuntimeTest")
     if (onnxruntime_RUN_MLAS_TESTS)
-      # The full suite is too slow for per-PR ARM64 CI, so focus on architecture-specific activation and FP16 paths.
-      set(onnxruntime_mlas_test_args "--gtest_filter=*FP16*:*Fp16*:Exp.*:Softmax*:Activation*")
+      # The full suite is too slow for per-PR ARM64 CI, so focus on activation, FP16, and KleidiAI depthwise paths.
+      set(onnxruntime_mlas_test_args "--gtest_filter=*FP16*:*Fp16*:Exp.*:Softmax*:Activation*:MlasKleidiDepthwiseTest.*")
       if (onnxruntime_GENERATE_TEST_REPORTS)
         list(APPEND onnxruntime_mlas_test_args
           "--gtest_output=xml:$<SHELL_PATH:$<TARGET_FILE:onnxruntime_mlas_test>.$<CONFIG>.results.xml>")
@@ -3115,20 +3121,37 @@ if (NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten" AND onnxruntime_USE_OPENVINO AND
                ${ONNXRUNTIME_CUSTOM_OP_OPENVINO_WRAPPER_LIB_LINK_FLAG})
 endif()
 
-if (onnxruntime_USE_WEBGPU AND onnxruntime_USE_EXTERNAL_DAWN AND TARGET dawn::dawn_native)
+if (onnxruntime_USE_WEBGPU AND NOT onnxruntime_BUILD_DAWN_SHARED_LIBRARY AND TARGET dawn::dawn_native)
+  set(webgpu_dawn_test_args)
+  if (onnxruntime_WEBGPU_STATIC_PLUGIN)
+    list(APPEND webgpu_dawn_test_args --static_plugin)
+  elseif (onnxruntime_USE_EP_API_ADAPTERS)
+    list(APPEND webgpu_dawn_test_args --plugin $<TARGET_FILE:onnxruntime_providers_webgpu>)
+  endif()
   if (onnxruntime_BUILD_SHARED_LIB)
-    AddTest(DYN TARGET onnxruntime_webgpu_external_dawn_test
+    AddTest(DYN NO_GTEST_REPORT TARGET onnxruntime_webgpu_external_dawn_test
             SOURCES ${onnxruntime_webgpu_external_dawn_test_SRC}
             LIBS dawn::dawn_native dawn::dawn_proc
+            TEST_ARGS ${webgpu_dawn_test_args}
             DEPENDS ${all_dependencies})
   else()
-    AddTest(TARGET onnxruntime_webgpu_external_dawn_test
+    AddTest(NO_GTEST_REPORT TARGET onnxruntime_webgpu_external_dawn_test
             SOURCES ${onnxruntime_webgpu_external_dawn_test_SRC}
             LIBS dawn::dawn_native dawn::dawn_proc ${onnxruntime_test_providers_libs}
+            TEST_ARGS ${webgpu_dawn_test_args}
             DEPENDS ${all_dependencies})
   endif()
   onnxruntime_add_include_to_target(onnxruntime_webgpu_external_dawn_test dawn::dawncpp_headers dawn::dawn_headers)
+  # Dawn's generated C++ wrappers use type-punning casts that trigger GCC strict-aliasing warnings.
+  target_include_directories(onnxruntime_webgpu_external_dawn_test SYSTEM PRIVATE
+    $<TARGET_PROPERTY:dawn::dawncpp_headers,INTERFACE_INCLUDE_DIRECTORIES>
+    $<TARGET_PROPERTY:dawn::dawn_headers,INTERFACE_INCLUDE_DIRECTORIES>)
   target_compile_features(onnxruntime_webgpu_external_dawn_test PRIVATE cxx_std_20)
+  if (onnxruntime_USE_EP_API_ADAPTERS AND NOT onnxruntime_WEBGPU_STATIC_PLUGIN)
+    add_dependencies(onnxruntime_webgpu_external_dawn_test onnxruntime_providers_webgpu)
+  endif()
+  add_test(NAME onnxruntime_webgpu_owned_cache_test
+           COMMAND onnxruntime_webgpu_external_dawn_test --ort_owned_cache ${webgpu_dawn_test_args})
 endif()
 
 if (onnxruntime_USE_WEBGPU AND WIN32 AND onnxruntime_BUILD_SHARED_LIB AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten" AND NOT onnxruntime_MINIMAL_BUILD)

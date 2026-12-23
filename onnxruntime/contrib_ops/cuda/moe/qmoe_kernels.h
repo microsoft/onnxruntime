@@ -12,12 +12,19 @@ namespace onnxruntime {
 namespace contrib {
 namespace cuda {
 
+// Largest decode tile (rows) that tail expert substitution handles; covers speculative verify steps.
+constexpr int kQMoETailSubstitutionMaxRows = 16;
+
 struct QMoEOffloadTelemetry {
   uint64_t layer_calls;
   uint64_t zero_cold_short_circuits;
   uint64_t cold_routes;
+  uint64_t substituted_routes_count[kQMoETailSubstitutionMaxRows];
+  uint64_t zero_cold_conversions_count[kQMoETailSubstitutionMaxRows];
   int last_route_count;
   int last_cold_count;
+  int last_indices[256];
+  float last_weights[256];
 };
 
 void LaunchSoftmaxTopK(
@@ -28,7 +35,9 @@ void LaunchSoftmaxTopK(
     int num_experts,
     int k,
     bool normalize_scales,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    float min_expert_weight = 0.0f,
+    bool renormalize_after_prune = false);
 
 void LaunchSoftmaxTopK(
     const half* logits,
@@ -38,7 +47,9 @@ void LaunchSoftmaxTopK(
     int num_experts,
     int k,
     bool normalize_scales,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    float min_expert_weight = 0.0f,
+    bool renormalize_after_prune = false);
 
 void LaunchSoftmaxTopK(
     const __nv_bfloat16* logits,
@@ -48,7 +59,25 @@ void LaunchSoftmaxTopK(
     int num_experts,
     int k,
     bool normalize_scales,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    float min_expert_weight = 0.0f,
+    bool renormalize_after_prune = false);
+
+void LaunchSigmoidBiasTopK(
+    const void* logits,
+    int logits_dtype,
+    const void* router_bias,
+    int bias_dtype,
+    float* topk_scales,
+    int* topk_indices,
+    int num_rows,
+    int num_experts,
+    int k,
+    bool normalize_scales,
+    float routed_scaling_factor,
+    cudaStream_t stream,
+    float min_expert_weight = 0.0f,
+    bool renormalize_after_prune = false);
 
 // Decode-only fused routing: softmax + top-k (bit-identical to LaunchSoftmaxTopK) and the (expert, token)-sorted expert
 // maps of fusedBuildExpertMapsSortFirstToken in one single-CTA launch. Returns false (nothing launched) outside its
@@ -58,11 +87,13 @@ void LaunchSoftmaxTopK(
 bool CanUseFusedRouteMaps(int64_t num_rows, int64_t num_experts, int64_t k);
 bool LaunchFusedRouteMaps(const half* logits, float* topk_scales, int* topk_indices, int* permuted_row_to_unpermuted_row,
                           int* unpermuted_row_to_permuted_row, int* permuted_expert, int64_t* expert_first_token_offset,
-                          int num_rows, int num_experts, int k, bool normalize_scales, bool pdl, cudaStream_t stream);
+                          int num_rows, int num_experts, int k, bool normalize_scales, bool pdl, cudaStream_t stream,
+                          const int64_t* d_active_rows = nullptr);
 bool LaunchFusedRouteMaps(const __nv_bfloat16* logits, float* topk_scales, int* topk_indices,
                           int* permuted_row_to_unpermuted_row, int* unpermuted_row_to_permuted_row,
                           int* permuted_expert, int64_t* expert_first_token_offset, int num_rows, int num_experts,
-                          int k, bool normalize_scales, bool pdl, cudaStream_t stream);
+                          int k, bool normalize_scales, bool pdl, cudaStream_t stream,
+                          const int64_t* d_active_rows = nullptr);
 
 bool LaunchFusedInt3RouteGroups(const half* logits, float* topk_scales, int* topk_indices, int2* route_groups,
                                 int num_rows, int num_experts, int k, bool normalize_scales, cudaStream_t stream);
@@ -102,7 +133,7 @@ cudaError_t LaunchQMoEOffloadScatterBias(
 // `expert_slot` has `num_experts` entries. A routed index outside [0, num_experts) is classified as a miss (never
 // reads `expert_slot`) and is forwarded unchanged through `host_indices_out` so the host can reject the invocation.
 cudaError_t LaunchQMoEOffloadClassify(
-    const int* topk_indices, const int* expert_slot, int num_experts, int route_count, int row_count,
+    int* topk_indices, const int* expert_slot, int num_experts, int route_count, int row_count,
     int* hit_ids, int* hit_compact, int* hit_flag, cudaStream_t stream,
     int dummy_slot = 0, float* unit_scales = nullptr, int* identity_permutation = nullptr,
     int k_for_source_rows = 0, int* host_indices_out = nullptr,
@@ -110,23 +141,94 @@ cudaError_t LaunchQMoEOffloadClassify(
     uint64_t* doorbell_seq_dev = nullptr, volatile uint64_t* doorbell_req_host = nullptr,
     volatile int32_t* doorbell_tile_rows_host = nullptr, int tile_rows = 0,
     bool skip_zero_cold = false, volatile uint64_t* doorbell_done_host = nullptr,
-    volatile int32_t* cold_count_host = nullptr, QMoEOffloadTelemetry* telemetry = nullptr);
+    QMoEOffloadTelemetry* telemetry = nullptr,
+    float* topk_scales_for_cold_prune = nullptr, float min_cold_expert_weight = 0.0f,
+    int top_k_for_cold_prune = 0, const float* topk_scales_for_telemetry = nullptr,
+    const int* peer_expert_slot = nullptr, volatile uint64_t* peer_doorbell_req_host = nullptr,
+    int num_peers = 0, const int64_t* d_active_rows = nullptr);
 
+cudaError_t LaunchQMoETailSubstitution(
+    const float* logits, float* topk_scales, int* topk_indices, const int* expert_slot,
+    int num_rows, int num_experts, int k, int min_rank, float threshold,
+    bool normalize_scales, cudaStream_t stream, QMoEOffloadTelemetry* telemetry = nullptr,
+    const int64_t* d_active_rows = nullptr);
+cudaError_t LaunchQMoETailSubstitution(
+    const half* logits, float* topk_scales, int* topk_indices, const int* expert_slot,
+    int num_rows, int num_experts, int k, int min_rank, float threshold,
+    bool normalize_scales, cudaStream_t stream, QMoEOffloadTelemetry* telemetry = nullptr,
+    const int64_t* d_active_rows = nullptr);
+cudaError_t LaunchQMoETailSubstitution(
+    const __nv_bfloat16* logits, float* topk_scales, int* topk_indices, const int* expert_slot,
+    int num_rows, int num_experts, int k, int min_rank, float threshold,
+    bool normalize_scales, cudaStream_t stream, QMoEOffloadTelemetry* telemetry = nullptr,
+    const int64_t* d_active_rows = nullptr);
+cudaError_t LaunchQMoESigmoidTailSubstitution(
+    const void* logits, int logits_dtype, const void* router_bias, int bias_dtype,
+    float* topk_scales, int* topk_indices, const int* expert_slot,
+    int num_rows, int num_experts, int k, int min_rank, float threshold,
+    bool normalize_scales, float routed_scaling_factor,
+    cudaStream_t stream, QMoEOffloadTelemetry* telemetry = nullptr,
+    float routing_epsilon = 0.0f, const int64_t* d_active_rows = nullptr);
+cudaError_t LaunchQMoERemapExpertIndicesInPlace(
+    int* expert_indices, const int* slot_table_dev, int64_t count, cudaStream_t stream);
 cudaError_t LaunchQMoEOffloadMerge(
     const half* wave_output, const half* cpu_rows, const int* hit_flag, half* contributions,
     int route_count, int hidden_size, int tile_rows, int k, cudaStream_t stream,
-    const uint64_t* doorbell_seq_dev = nullptr, const volatile uint64_t* doorbell_done_host = nullptr);
+    const uint64_t* doorbell_seq_dev = nullptr, const volatile uint64_t* doorbell_done_host = nullptr,
+    const volatile uint64_t* peer_doorbell_done_host = nullptr, int num_peers = 0);
 cudaError_t LaunchQMoEOffloadMerge(
     const __nv_bfloat16* wave_output, const __nv_bfloat16* cpu_rows, const int* hit_flag, __nv_bfloat16* contributions,
     int route_count, int hidden_size, int tile_rows, int k, cudaStream_t stream,
-    const uint64_t* doorbell_seq_dev = nullptr, const volatile uint64_t* doorbell_done_host = nullptr);
+    const uint64_t* doorbell_seq_dev = nullptr, const volatile uint64_t* doorbell_done_host = nullptr,
+    const volatile uint64_t* peer_doorbell_done_host = nullptr, int num_peers = 0);
 
 cudaError_t LaunchQMoEOffloadMergeFinalizeCombine(
     const __nv_bfloat16* wave_output, const __nv_bfloat16* cpu_rows, const int* hit_flag,
     const float* scales, __nv_bfloat16* routed_out, __nv_bfloat16* shared_out,
     int hidden_size, int tile_rows, int k, cudaStream_t stream,
     const uint64_t* doorbell_seq_dev = nullptr, const volatile uint64_t* doorbell_done_host = nullptr,
-    int trigger = 0);
+    int trigger = 0, const volatile uint64_t* peer_doorbell_done_host = nullptr, int num_peers = 0);
+
+cudaError_t LaunchQMoEPeerWaitAndClassify(
+    const int* host_indices_mapped, const void* host_input_mapped, int input_vec4_count,
+    const volatile uint64_t* peer_req_mapped, uint64_t* d_peer_last_seq,
+    const int* d_peer_expert_slot, int num_experts, int route_count, int k,
+    int* d_peer_orig_indices, int* d_peer_hit_ids, int* d_peer_hit_compact, int* d_peer_is_hit,
+    void* d_peer_input, cudaStream_t peer_stream, const volatile int32_t* cancel_flag);
+
+cudaError_t LaunchQMoEPeerScatterAndDone(
+    const half* d_peer_wave_output, half* host_result_mapped,
+    const int* d_peer_is_hit, const uint64_t* d_peer_last_seq,
+    unsigned int* d_peer_arrive, volatile uint64_t* peer_done_mapped,
+    int route_count, int hidden_size, int tile_rows, int k, cudaStream_t peer_stream);
+cudaError_t LaunchQMoEPeerScatterAndDone(
+    const __nv_bfloat16* d_peer_wave_output, __nv_bfloat16* host_result_mapped,
+    const int* d_peer_is_hit, const uint64_t* d_peer_last_seq,
+    unsigned int* d_peer_arrive, volatile uint64_t* peer_done_mapped,
+    int route_count, int hidden_size, int tile_rows, int k, cudaStream_t peer_stream);
+
+// FP32 partial sums from peer GPUs, laid out [tile_rows, hidden_size], added before the final cast.
+constexpr int kQMoEMaxPeerPartials = 8;
+struct QMoEPeerPartials {
+  const float* ptr[kQMoEMaxPeerPartials];
+  int count;
+};
+
+cudaError_t LaunchQMoEPrefillFinalizeSparseRoutes(
+    const half* contributions, const half* route_bias, const float* scales,
+    half* output, int tile_rows, int hidden_size, int k, cudaStream_t stream,
+    const QMoEPeerPartials* peer_partials = nullptr);
+cudaError_t LaunchQMoEPrefillFinalizeSparseRoutes(
+    const __nv_bfloat16* contributions, const __nv_bfloat16* route_bias, const float* scales,
+    __nv_bfloat16* output, int tile_rows, int hidden_size, int k, cudaStream_t stream,
+    const QMoEPeerPartials* peer_partials = nullptr);
+
+cudaError_t LaunchQMoEPrefillFinalizeSparseRoutesF32(
+    const half* contributions, const half* route_bias, const float* scales,
+    float* output, int tile_rows, int hidden_size, int k, cudaStream_t stream);
+cudaError_t LaunchQMoEPrefillFinalizeSparseRoutesF32(
+    const __nv_bfloat16* contributions, const __nv_bfloat16* route_bias, const float* scales,
+    float* output, int tile_rows, int hidden_size, int k, cudaStream_t stream);
 
 cudaError_t LaunchQMoESharedExpertCombine(
     __nv_bfloat16* shared_out, const __nv_bfloat16* routed_out,
@@ -436,7 +538,7 @@ bool QMoEFp8GemvKernelUsesNativeDecode(const void* kernel);
 template <typename T, typename InputT = T>
 void LaunchQMoEFp8Activation(const InputT* input, const T* bias, T* output,
                              const int* experts, int rows, int inter_size, int fusion,
-                             float alpha, float beta, float limit, cudaStream_t stream);
+                             float alpha, float beta, float limit, bool limit_after_activation, cudaStream_t stream);
 
 void LaunchQMoEDequantizeFp8Weights(
     const uint8_t* weights,
@@ -508,6 +610,26 @@ struct QMoEPrefillPassDmaView {
   int* prefill_layer_hist_dev = nullptr;
 };
 
+struct QMoEHostBankSignature {
+  const void* fc1_w = nullptr;
+  const void* fc2_w = nullptr;
+  const void* fc1_s = nullptr;
+  const void* fc2_s = nullptr;
+  const void* fc1_g = nullptr;
+  const void* fc2_g = nullptr;
+  const void* fc1_b = nullptr;
+  const void* fc2_b = nullptr;
+  const void* expert_blocks = nullptr;
+
+  bool MatchesAllPresent(const QMoEHostBankSignature& other) const noexcept {
+    return fc1_w == other.fc1_w && fc2_w == other.fc2_w &&
+           fc1_s == other.fc1_s && fc2_s == other.fc2_s &&
+           fc1_g == other.fc1_g && fc2_g == other.fc2_g &&
+           fc1_b == other.fc1_b && fc2_b == other.fc2_b &&
+           expert_blocks == other.expert_blocks;
+  }
+};
+
 bool TryGetQMoEResidentLayerSlabView(
     int device_id,
     int64_t layer_index,
@@ -517,7 +639,8 @@ bool TryGetQMoEResidentLayerSlabView(
     QMoEResidentLayerSlabView* out_view,
     cudaStream_t stream = nullptr,
     const uint8_t* fc1_w_id = nullptr,
-    const void* session_scope = nullptr);
+    const void* session_scope = nullptr,
+    const QMoEHostBankSignature* host_sig = nullptr);
 
 void RegisterQMoEDenseLayerHostWeights(
     int device_id, int64_t layer_index, int num_experts, int hidden_size, int inter_size,
@@ -683,6 +806,10 @@ struct Int3ExpertTileDesc {
 
 struct Int3MoeParams {
   int tensor_core_min_routes = 33;  // 0 disables the tensor-core decode path.
+  float tensor_core_compatibility_error = 0.0f;
+  float tensor_core_compatibility_fc2_error = 0.0f;
+  int* tensor_core_compatibility_workspace = nullptr;
+  bool tensor_core_compatibility_verify = false;
   const void* input = nullptr;
   void* output = nullptr;
   void* activation = nullptr;
@@ -712,6 +839,9 @@ struct Int3MoeParams {
   bool input_is_gathered = false;
   int total_routes_override = 0;
   int* grouped_workspace = nullptr;
+  size_t grouped_shared_memory_limit = 48 * 1024;
+  int grouped_rows = 8;
+  bool allow_compact_grouped_workspace = false;
 };
 
 // Kernel family LaunchInt3Moe dispatches for `params`. Only the vectorized GEMV kernels read
