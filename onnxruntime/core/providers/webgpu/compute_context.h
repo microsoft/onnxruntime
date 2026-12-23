@@ -127,6 +127,8 @@ class ComputeContextBase {
     return ep_.EnableMatmulFp32Accumulation();
   }
 
+  std::optional<ConvAlgorithm> ForcedConvAlgorithm() const { return ep_.ForcedConvAlgorithm(); }
+
   inline std::optional<MatMulAlgorithm> ForcedMatMulAlgorithm() const {
     return ep_.ForcedMatMulAlgorithm();
   }

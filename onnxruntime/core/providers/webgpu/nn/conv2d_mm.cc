@@ -5,6 +5,7 @@
 #include <iterator>
 #include <algorithm>
 #include "core/common/safeint.h"
+#include "core/providers/webgpu/compute_context.h"
 #include "core/providers/webgpu/nn/conv2d_mm.h"
 #include "core/providers/webgpu/shader_helper.h"
 #include "core/providers/webgpu/webgpu_supported_types.h"
@@ -329,6 +330,19 @@ bool Conv2dMMProgram::UseRowTable() const {
   }
   const uint32_t row_table_size = WorkgroupSizeY() * static_cast<uint32_t>(row_per_thread);
   return row_table_size >= 8 && row_table_size <= 256 && (row_table_size & (row_table_size - 1)) == 0;
+}
+
+Conv2dMMTuning SelectConv2dMMTuning(const ComputeContextBase& context, bool is_float16) {
+  const auto& limits = context.DeviceLimits();
+  // The wide tile uses at most 2048 vec4s of workgroup storage.
+  const uint32_t wide_tile_storage = is_float16 ? 16384u : 32768u;
+  return {
+      limits.maxComputeWorkgroupSizeX >= 16 && limits.maxComputeWorkgroupSizeY >= 16 &&
+          limits.maxComputeWorkgroupSizeZ >= 1 && limits.maxComputeInvocationsPerWorkgroup >= 256 &&
+          limits.maxComputeWorkgroupStorageSize >= wide_tile_storage,
+      limits.maxComputeWorkgroupSizeY >= 16 && limits.maxComputeInvocationsPerWorkgroup >= 128 &&
+          limits.maxComputeWorkgroupStorageSize >= 16384u,
+  };
 }
 
 Conv2dMMProgram CreateConv2dMMProgram(const Activation& activation, const std::vector<const Tensor*>& inputs, const std::vector<uint32_t>& pads, const std::vector<uint32_t>& strides, const std::vector<uint32_t>& dilations, Tensor* output, uint32_t dim_a_outer, uint32_t dim_b_outer, uint32_t dim_inner, bool is_channels_last, const std::vector<TensorShape>& input_output_shapes, bool allow_wide_tile, bool allow_wide_workgroup_y, bool specialize) {
