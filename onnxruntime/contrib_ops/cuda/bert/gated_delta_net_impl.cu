@@ -133,8 +133,9 @@ __device__ __forceinline__ bool IsDeferredRow(const VariantPack<T>& pack, const 
   if (!pack.defer_state_update || seq_len <= 0 || pack.capture_count == nullptr || p.state_update_capacity <= 0) {
     return false;
   }
+  if (pack.mixer_deferral && pack.pending_count != nullptr && pack.pending_count[b] < 0) return false;
   const int capped = max(0, min(pack.capture_count[b], p.state_update_capacity));
-  return capped == seq_len;
+  return pack.mixer_deferral ? capped >= seq_len : capped == seq_len;
 }
 
 template <typename T>
