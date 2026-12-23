@@ -135,6 +135,11 @@ __device__ __forceinline__ void GridWait() {
 #endif
 }
 
+// Requests the 128-byte line at `address` for the L2 cache, without waiting for it.
+__device__ __forceinline__ void PrefetchL2(const void* address) {
+  asm volatile("prefetch.global.L2 [%0];" ::"l"(address));
+}
+
 __device__ __forceinline__ void GridTrigger() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
@@ -2565,6 +2570,15 @@ __global__ void __launch_bounds__(kThreads, 2)
       qp_pre[it][2] = load_q(qb + 8 * kRank);
       qp_pre[it][3] = load_q(qb + 9 * kRank);
     }
+    // The weights of the later iterations are only requested for the L2 cache. A 128-byte line holds a row of four
+    // CTAs.
+    if ((j & 3) == 0) {
+      for (int row = kDownPre * 128 + tid; row < kLen; row += kThreads) {
+        PrefetchL2(w_down_q8 + (k0 + row) * kRank + j * kColBlock);
+        if ((row & 31) == 0) PrefetchL2(w_down_scale + ((k0 + row) >> 5) * kRank + j * kColBlock);
+        if ((row & 31) == 1) PrefetchL2(w_down_scale + ((k0 + row) >> 5) * kRank + j * kColBlock + 64);
+      }
+    }
   } else {
     for (int q = tid; q < kLen * kBranches / 8; q += kThreads) {
       CpAsync16(&wsm_inj[q], w_inject + k0 * kBranches + q * 8);
@@ -3552,6 +3566,26 @@ bool IsHc8Tc8ProgrammaticLaunchAvailable() {
 #endif
 }
 
+// Whether the current device can hold a cluster of the Hc8Tc8 down kernel. Cached per device.
+template <int kHidden, int kRank>
+bool DeviceRunsHc8Tc8Clusters() {
+  static thread_local int cached_device = -1;
+  static thread_local bool cached_result = false;
+  int device = -1;
+  if (cudaGetDevice(&device) == cudaSuccess && device != cached_device) {
+    cudaLaunchConfig_t config{};
+    config.gridDim = dim3(kRank / 32 + 1, 8, 1);
+    config.blockDim = dim3(kDownThreads);
+    int clusters = 0;
+    cached_result = cudaOccupancyMaxActiveClusters(&clusters, HcDownHc8Tc8Kernel<true, kHidden, kRank>, &config) ==
+                        cudaSuccess &&
+                    clusters > 0;
+    cached_device = device;
+  }
+  (void)cudaGetLastError();
+  return cached_result;
+}
+
 template <int kHidden = 2560, int kRank = 320>
 Status LaunchFusedHc8Tc8(bool use_pdl, cudaStream_t stream,
                          const HyperConnectionLowRankMixTensors<__nv_bfloat16>& tensors,
@@ -3668,17 +3702,15 @@ Status LaunchHyperConnectionLowRankMixFused(const cudaDeviceProp& device_prop, c
            ((reinterpret_cast<uintptr_t>(tensors.prev_block_output) & 15u) == 0 &&
             (reinterpret_cast<uintptr_t>(tensors.streams_out) & 15u) == 0))) {
         cudaFuncAttributes tc8_attr{};
-        // On cluster-capable GPUs (SM90/SM100/SM120), use the cluster-fused Hc8Tc8 kernel for both (2560, 320) and
-        // (2048, 256); on SM8x and integrated SM121 (where cluster size > 1 is unsupported), fall back to Tc8Hc8.
-        const bool cluster_capable =
-            device_prop.major >= 9 && !(device_prop.major == 12 && device_prop.minor >= 1);
-        if (!config.hc8_noncluster && cluster_capable) {
-          if (config.hidden == 2560 &&
+        // Where the device can run the clusters of the down kernel, use the cluster-fused Hc8Tc8 kernels for both
+        // (2560, 320) and (2048, 256), else Tc8Hc8.
+        if (!config.hc8_noncluster && device_prop.major >= 9) {
+          if (config.hidden == 2560 && DeviceRunsHc8Tc8Clusters<2560, 320>() &&
               cudaFuncGetAttributes(&tc8_attr, HcDownHc8Tc8Kernel<true, 2560, 320>) == cudaSuccess &&
               tc8_attr.ptxVersion >= 90) {
             return LaunchFusedHc8Tc8<2560, 320>(use_pdl, stream, tensors, partial, inv_rms, down, up);
           }
-          if (config.hidden == 2048 &&
+          if (config.hidden == 2048 && DeviceRunsHc8Tc8Clusters<2048, 256>() &&
               cudaFuncGetAttributes(&tc8_attr, HcDownHc8Tc8Kernel<true, 2048, 256>) == cudaSuccess &&
               tc8_attr.ptxVersion >= 90) {
             return LaunchFusedHc8Tc8<2048, 256>(use_pdl, stream, tensors, partial, inv_rms, down, up);
