@@ -1204,10 +1204,10 @@ class SymbolicShapeInference:
         data_shape = self._get_shape(node, 0)
         data_rank = len(data_shape)
         indices_shape = self._get_shape(node, 1)
-        len(indices_shape)
+        batch_dims = get_attribute(node, "batch_dims", 0)
         last_index_dimension = indices_shape[-1]
-        assert is_literal(last_index_dimension) and last_index_dimension <= data_rank
-        new_shape = indices_shape[:-1] + data_shape[last_index_dimension:]
+        assert is_literal(last_index_dimension) and last_index_dimension <= data_rank - batch_dims
+        new_shape = indices_shape[:-1] + data_shape[batch_dims + last_index_dimension :]
         vi = self.known_vi_[node.output[0]]
         vi.CopyFrom(
             helper.make_tensor_value_info(
