@@ -370,7 +370,7 @@ class TestWebGpuMatMul(unittest.TestCase):
         rng = np.random.default_rng(45)
         cases = [
             ((2, 1, 2048), (2, 2048, 48), np.float16),
-            ((1, 1024), (1024, 48), np.float16),
+            ((2, 1024), (1024, 48), np.float16),
             ((1, 8193), (8193, 48), np.float16),
             ((1, 4096), (4096, 12), np.float16),
             ((1, 2048), (2048, 47), np.float16),
