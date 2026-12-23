@@ -846,10 +846,12 @@ static const char* const kOrtSessionOptionsEnableDQMatMulNBitsFusion = "session.
 static const char* const kOrtEpDynamicOptionsWorkloadType = "ep.dynamic.workload_type";
 
 // The quality of service (QoS) hint tells EPs how to balance processor performance
-// and energy efficiency for this session. EPs that do not support this hint
-// should ignore it without returning an error and continue processing other options.
+// and energy efficiency for this session. If the EP, device, driver, or OS does
+// not support a valid QoS hint, the EP should ignore it without error and
+// continue processing other options.
 // Use SetEpDynamicOptions to set or change the hint at any time after
-// initialization, including while Run is in progress.
+// initialization, including while Run is in progress on another thread.
+// EPs that support the hint must handle this call concurrently with Run.
 //
 // On supporting EPs, an explicit level overrides the inherited QoS until
 // changed or cleared.
@@ -860,8 +862,8 @@ static const char* const kOrtEpDynamicOptionsWorkloadType = "ep.dynamic.workload
 // - "Low": Favor energy efficiency while maintaining steady forward progress.
 // - "Utility": Favor greater energy savings than "Low" while maintaining steady forward progress.
 // - "Eco": Favor maximum energy savings. Steady forward progress is not guaranteed.
-// - "Default": Clear the override and resume the platform's default QoS behavior
-//   regardless of ep.dynamic.workload_type. This is the initial state.
+// - "Default": Clear the override and resume the platform's default QoS behavior.
+//   ep.dynamic.workload_type is not changed. This is the initial state.
 static const char* const kOrtEpDynamicOptionsQos = "ep.dynamic.qos";
 
 // Disables model compilation during session initialization.
