@@ -111,6 +111,10 @@ bool LaunchBf16Int4TcGemv(const Params& p, cudaStream_t stream) {
   return int4_tc::LaunchInt4TcGemv<__nv_bfloat16>(p, KernelType::BF16Int4Groupwise, stream);
 }
 
+bool LaunchBf16Int4TcGemvWide(const Params& p, cudaStream_t stream) {
+  return int4_tc::LaunchInt4TcGemvWide<__nv_bfloat16>(p, KernelType::BF16Int4Groupwise, stream);
+}
+
 bool LaunchBf16Int4ShortGemm(const Params& p, cudaStream_t stream, int max_m) {
   if (p.type != KernelType::BF16Int4Groupwise || p.device_sm < 80 || p.m < 1 || p.m > max_m || p.m > 32 ||
       p.n < 16 || p.n % 16 || p.k < 128 || p.k % 128 || p.groupsize != 32 || p.zeros || p.bias ||

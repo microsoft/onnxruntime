@@ -1660,6 +1660,28 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
                                          : KernelType::BF16Int2Groupwise;
       }
 
+      if constexpr (std::is_same_v<T, BFloat16>) {
+        // 17..32 rows of a narrow projection: the tensor-core GEMV's three- and four-row-tile kernels beat every CUTLASS
+        // tactic there, and the tactic profiler only weighs the GEMV up to 16 rows.
+        if (sm_ == 90 && nbits_ == 4 && m > 16 && m <= 32 && tensor_core_gemv_ && !bias_data && !swiglu_ &&
+            !has_zero_points_ && FpAIntBPackingSmForKernel() == 80 && !ctx->GetUseDeterministicCompute()) {
+          onnxruntime::llm::kernels::fpA_intB_gemv::Params params(
+              a_data, nullptr, fpA_intB_weight, fpA_intB_scale_buffer_.get(), nullptr, nullptr, out_data, 1.f, m, n, k,
+              static_cast<int>(block_size_), cuda_kernel_type);
+          params.constant_weights = is_prepacked_weight_ || b_is_constant_;
+          params.device_sm = sm_;
+          params.device_sm_count = GetDeviceProp().multiProcessorCount;
+          if (onnxruntime::llm::kernels::fpA_intB_gemv::LaunchBf16Int4TcGemvWide(params, stream)) {
+            last_compute_workspace_bytes_.store(0, std::memory_order_relaxed);
+            if (fpA_intB_debug) {
+              std::cout << "[fpA_intB_debug] M=" << m << " N=" << n << " K=" << k << " nbits=" << nbits_
+                        << " block_size=" << block_size_ << " kernel=int4 tc GEMV (wide)" << std::endl;
+            }
+            return Status::OK();
+          }
+        }
+      }
+
       if constexpr (std::is_same_v<T, MLFloat16> || std::is_same_v<T, BFloat16>) {
         static const int int4_tc_short_gemm_env =
             ParseEnvironmentVariableWithDefault<int>("ORT_INT4_TC_SHORT_GEMM", -1);
