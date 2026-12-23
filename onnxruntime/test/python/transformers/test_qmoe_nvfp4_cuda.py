@@ -1044,6 +1044,25 @@ class TestQMoENVFP4(unittest.TestCase):
         torch.testing.assert_close(packed, legacy, atol=tolerance, rtol=tolerance)
         torch.testing.assert_close(packed, fallback, atol=tolerance, rtol=tolerance)
 
+    @parameterized.expand([(num_tokens, use_bias) for num_tokens in (2, 5, 8) for use_bias in (False, True)])
+    def test_nvfp4_offline_row_major_gemv_persistent(self, num_tokens, use_bias):
+        # BF16 projections whose inputs are a multiple of 512, with 16 to 64 routes.
+        shape = dict(
+            hidden_size=2048,
+            inter_size=512,
+            num_experts=16,
+            top_k=8,
+            num_tokens=num_tokens,
+            onnx_dtype=TensorProto.BFLOAT16,
+            use_swiglu=True,
+            use_bias=use_bias,
+            input_scale=0.1,
+            offline_prepacked=True,
+        )
+        packed = self._run_nvfp4_moe_test(**shape, gemv_mode="1")
+        fallback = self._run_nvfp4_moe_test(**shape, gemv_mode="0")
+        torch.testing.assert_close(packed, fallback, atol=0.03, rtol=0.03)
+
     @parameterized.expand(
         [
             (onnx_dtype, disable_prepacking)
