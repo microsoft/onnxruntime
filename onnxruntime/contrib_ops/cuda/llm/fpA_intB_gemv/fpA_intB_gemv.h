@@ -245,8 +245,8 @@ struct Params {
   // dependent launch the tensor-core GEMVs load them before waiting for the producer of the activations, so they use
   // a plain launch when this is false.
   bool constant_weights = true;
-  // BF16 INT4: every scale has at most six significant bits (Bf16ScalesAreShort), so the tensor-core GEMV may dequantize with
-  // one FMA. The dequantized weights are the same either way.
+  // INT4: every scale has at most six (BF16) or nine (FP16) significant bits (Int4ScalesAreShort), so the tensor-core GEMV may
+  // dequantize with one FMA. The dequantized weights are the same either way.
   bool short_scales = false;
 
   Params(ConstPointer _act, ConstPointer _act_scale, ConstPointer _weight, ConstPointer _scales, ConstPointer _zeros,
@@ -280,8 +280,9 @@ bool LaunchBf16Int4ShortGemm(const Params& params, cudaStream_t stream, int max_
 // pipelining (see int4_tc_gemv.cuh). Returns false without launching for unsupported launches.
 bool LaunchBf16Int4TcGemv(const Params& params, cudaStream_t stream);
 bool LaunchFp16Int4TcGemv(const Params& params, cudaStream_t stream);
-// Whether all `count` BF16 scales (device memory) have at most six significant bits; synchronizes the stream.
-cudaError_t Bf16ScalesAreShort(const void* scales, int64_t count, cudaStream_t stream, bool& result);
+// Whether the two lowest bits of all `count` BF16 or FP16 scales (device memory) are zero (Params::short_scales); synchronizes
+// the stream.
+cudaError_t Int4ScalesAreShort(const void* scales, int64_t count, cudaStream_t stream, bool& result);
 // 17..32 rows of a narrow projection on SM 9.0 (int4_tc_gemv.cuh); false without launching for any other launch.
 bool LaunchBf16Int4TcGemvWide(const Params& params, cudaStream_t stream);
 bool LaunchBf16Int8ShortGemm(const Params& params, cudaStream_t stream);
