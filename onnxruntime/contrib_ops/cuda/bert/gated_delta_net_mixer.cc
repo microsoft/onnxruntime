@@ -130,8 +130,21 @@ Status GatedDeltaNetMixer<T>::ComputeInternal(OpKernelContext* context) const {
   const Tensor* norm_weight = context->Input<Tensor>(10);
   const Tensor* capture_count = context->Input<Tensor>(11);
 
+  const auto optional_input = [context](int index) {
+    return context->InputCount() > index ? context->Input<Tensor>(index) : nullptr;
+  };
+  const Tensor* pending_conv = optional_input(12);
+  const Tensor* pending_state = optional_input(13);
+  const Tensor* pending_count = optional_input(14);
+
   ORT_RETURN_IF_NOT((state_update_capacity_ > 0) == (capture_count != nullptr),
                     "capture_count must be present exactly when state_update_capacity is positive");
+  ORT_RETURN_IF_NOT((pending_conv != nullptr) == (pending_count != nullptr) &&
+                        (pending_state != nullptr) == (pending_count != nullptr),
+                    "pending_conv_state_update, pending_recurrent_state_update and pending_count must be provided "
+                    "together");
+  ORT_RETURN_IF_NOT(pending_count == nullptr || state_update_capacity_ > 0,
+                    "the pending state updates require a positive state_update_capacity");
   const int64_t max_int = std::numeric_limits<int>::max();
 
   const auto& state_shape = past_state->Shape();
@@ -194,6 +207,16 @@ Status GatedDeltaNetMixer<T>::ComputeInternal(OpKernelContext* context) const {
   ORT_RETURN_IF_NOT(norm_weight->Shape() == TensorShape({head_size_v}), "norm_weight must be [head_size_v]");
   ORT_RETURN_IF_NOT(capture_count == nullptr || capture_count->Shape() == TensorShape({batch}),
                     "capture_count must be [batch]");
+
+  if (pending_count != nullptr) {
+    ORT_RETURN_IF_NOT(pending_conv->Shape() == TensorShape({batch, state_update_capacity_, conv_channels}),
+                      "pending_conv_state_update must be [batch, state_update_capacity, conv_channels]");
+    ORT_RETURN_IF_NOT(
+        pending_state->Shape() ==
+            TensorShape({batch, state_update_capacity_ * (num_heads_v + num_heads_qk64 * head_size_qk + value_width)}),
+        "pending_recurrent_state_update must have the shape of recurrent_state_update");
+    ORT_RETURN_IF_NOT(pending_count->Shape() == TensorShape({batch}), "pending_count must be [batch]");
+  }
 
   // A batch-1 verify window only needs the rows the MoE offload computes, as in GatedDeltaNet (see
   // core/providers/cuda/decode_active_rows.h).
@@ -264,6 +287,7 @@ Status GatedDeltaNetMixer<T>::ComputeInternal(OpKernelContext* context) const {
       conv_update = context->Output(3, TensorShape({batch, state_update_capacity_, conv_channels}));
       capsule = context->Output(4, TensorShape({batch, CapsuleWidth(layout)}));
     }
+    ORT_RETURN_IF_ERROR(CheckPendingUpdates(pending_conv, pending_state, conv_update, capsule));
     mixer::Params<CudaT> p;
     p.projected = reinterpret_cast<const CudaT*>(projected->Data<T>());
     p.z = static_cast<const CudaT*>(layout.z);
@@ -280,6 +304,11 @@ Status GatedDeltaNetMixer<T>::ComputeInternal(OpKernelContext* context) const {
     if (capsule != nullptr) {
       p.state_update = capsule->MutableData<float>();
       p.capture_count = capture_count != nullptr ? capture_count->Data<int32_t>() : nullptr;
+    }
+    if (pending_count != nullptr) {
+      p.pending_conv = reinterpret_cast<const CudaT*>(pending_conv->Data<T>());
+      p.pending_state = pending_state->Data<float>();
+      p.pending_count = pending_count->Data<int32_t>();
     }
     p.a_log = a_log->Data<float>();
     p.dt_bias = dt_bias->Data<float>();
@@ -304,6 +333,18 @@ Status GatedDeltaNetMixer<T>::ComputeInternal(OpKernelContext* context) const {
   } else {
     return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "GatedDeltaNetMixer: the fused kernel needs a 16-bit type");
   }
+}
+
+template <typename T>
+Status GatedDeltaNetMixer<T>::CheckPendingUpdates(const Tensor* pending_conv, const Tensor* pending_state,
+                                                  const Tensor* conv_update, const Tensor* state_update) const {
+  if (pending_state == nullptr) return Status::OK();
+  ORT_RETURN_IF(conv_update == nullptr || state_update == nullptr,
+                "the pending state updates require the conv_state_update and recurrent_state_update outputs");
+  // The kernels write captured rows while others still read pending ones.
+  ORT_RETURN_IF(Overlaps(*pending_conv, *conv_update) || Overlaps(*pending_state, *state_update),
+                "the pending state updates must not share memory with the state update outputs");
+  return Status::OK();
 }
 
 template <typename T>
@@ -344,18 +385,41 @@ Status GatedDeltaNetMixer<T>::ComputeUnfused(OpKernelContext* context, const Lay
     capsule = context->Output(4, TensorShape({batch, CapsuleWidth(layout)}));
   }
 
+  const Tensor* pending_count = context->InputCount() > 14 ? context->Input<Tensor>(14) : nullptr;
+  const Tensor* pending_state = pending_count != nullptr ? context->Input<Tensor>(13) : nullptr;
+  const auto* conv_history = static_cast<const CudaT*>(layout.conv_history);
+  IAllocatorUniquePtr<CudaT> folded_history;
+  if (pending_count != nullptr) {
+    const Tensor* pending_conv = context->Input<Tensor>(12);
+    ORT_RETURN_IF_ERROR(CheckPendingUpdates(pending_conv, pending_state, conv_update, capsule));
+    folded_history = GetScratchBuffer<CudaT>(static_cast<size_t>(batch * conv_channels * layout.state_length),
+                                             compute_stream);
+    ORT_RETURN_IF_ERROR(mixer::LaunchFoldConvHistory<CudaT>(
+        conv_history, reinterpret_cast<const CudaT*>(pending_conv->Data<T>()), pending_count->Data<int32_t>(),
+        folded_history.get(), batch, static_cast<int>(conv_channels), layout.state_length, state_update_capacity_,
+        stream));
+    conv_history = folded_history.get();
+  }
+
   // CausalConvWithState(projected[..., :conv_channels]).
   auto conv_out = GetScratchBuffer<CudaT>(static_cast<size_t>(tokens * conv_channels), compute_stream);
   ORT_RETURN_IF_ERROR(LaunchCausalConvProjectionKernel<CudaT>(
       stream, reinterpret_cast<const CudaT*>(projected->Data<T>()),
       reinterpret_cast<const CudaT*>(conv_weight->Data<T>()),
       conv_bias != nullptr ? reinterpret_cast<const CudaT*>(conv_bias->Data<T>()) : nullptr,
-      static_cast<const CudaT*>(layout.conv_history), conv_out.get(),
+      conv_history, conv_out.get(),
       reinterpret_cast<CudaT*>(present_conv->MutableData<T>()), batch, static_cast<int>(conv_channels), seq_len,
       layout.kernel_size, /*dilation=*/1, static_cast<int>(layout.projected_width), /*channel_offset=*/0,
       layout.state_length, /*state_channels_last=*/false, /*apply_silu=*/true,
       conv_update != nullptr ? reinterpret_cast<CudaT*>(conv_update->MutableData<T>()) : nullptr,
       state_update_capacity_, layout.active_rows));
+
+  if (pending_count != nullptr) {
+    ORT_RETURN_IF_ERROR(mixer::LaunchKeepDeferredConvHistory<CudaT>(
+        conv_history, pending_count->Data<int32_t>(), capture_count->Data<int32_t>(), layout.active_rows,
+        reinterpret_cast<CudaT*>(present_conv->MutableData<T>()), batch, seq_len, static_cast<int>(conv_channels),
+        layout.state_length, state_update_capacity_, stream));
+  }
 
   // GatedDeltaNet reads dense [tokens, num_heads_v] gates; split the combined input.
   const size_t head_bytes = static_cast<size_t>(num_heads_v) * layout.gate_bytes;
@@ -492,6 +556,12 @@ Status GatedDeltaNetMixer<T>::ComputeUnfused(OpKernelContext* context, const Lay
   pack.final_state = present_state->MutableData<float>();
   pack.state_update = capsule != nullptr ? capsule->MutableData<float>() : nullptr;
   pack.active_rows = layout.active_rows;
+  if (pending_count != nullptr) {
+    pack.pending_state_update = pending_state->Data<float>();
+    pack.pending_count = pending_count->Data<int32_t>();
+    pack.negative_pending_is_eager = true;
+    pack.defer_state_update = true;
+  }
   if (plan.workspace_bytes > 0) pack.workspace = workspace.get() + unpacked_bytes;
   const float scale = scale_ != 0.0f ? scale_ : 1.0f / std::sqrt(static_cast<float>(head_size_qk));
   ORT_RETURN_IF_ERROR(gdn::LaunchGatedDeltaNet<CudaT>(desc, plan, pack, scale, prop.maxThreadsPerBlock,

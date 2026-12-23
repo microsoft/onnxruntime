@@ -2889,6 +2889,17 @@ This version of the operator has been available since version 1 of the 'com.micr
   num_heads_v * head_size_v)). An implementation may sum the recurrence in another order than GatedDeltaNet, so its
   float results, and through them the rounded outputs, can differ from the composition by rounding errors.
   
+  Deferred state updates. pending_conv_state_update, pending_recurrent_state_update and pending_count are given together
+  and hold the state updates an earlier call captured. Request b with pending_count[b] >= 0 first applies its first
+  min(pending_count[b], state_update_capacity) pending rows to its past states, then runs its tokens from there. When
+  capture_count[b] also covers all of its tokens, the present states of the request are the ones before its tokens: the
+  caller commits any prefix of them by passing this call's state updates as the pending ones of the next call, without a
+  separate replay of the states. Other requests, and all requests with a negative pending_count, get the states after
+  their last token, and a negative pending_count applies nothing. With an active row count
+  (ep.cuda.decode_active_rows_ptr) the tokens of a request are its active ones. The pending inputs must not share memory
+  with the state update outputs. When they are given, the past states, the pending inputs and capture_count must not be
+  written by a node of the same graph run: the CUDA kernel reads them while the preceding kernel is still running.
+  
   The CUDA implementation computes a sequence of at most 8 tokens with head sizes 128, a 4-tap convolution and 16-bit T
   in one kernel on sm_90 and newer, with the arithmetic of the staged decode kernel of GatedDeltaNet (which GatedDeltaNet
   runs for 16 query/key heads and 48 value heads at batch size 1); other shapes run the composition's kernels.
@@ -2914,7 +2925,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>When 1, transpose the (num_heads_qk, num_heads_v / num_heads_qk) grid of value heads in the output and gate positions, as described above. Default is 0.</dd>
 </dl>
 
-#### Inputs (11 - 12)
+#### Inputs (11 - 15)
 
 <dl>
 <dt><tt>projected</tt> : T</dt>
@@ -2941,6 +2952,12 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Gated RMS normalization weight, shape (head_size_v).</dd>
 <dt><tt>capture_count</tt> (optional) : TI</dt>
 <dd>Number of leading token transitions to capture for each request, shape (batch_size). Clamped on device to [0, min(state_update_capacity, sequence_length)]. Required exactly when state_update_capacity is positive.</dd>
+<dt><tt>pending_conv_state_update</tt> (optional) : T</dt>
+<dd>Deferred convolution rows of an earlier call, shaped as conv_state_update. Provided together with pending_recurrent_state_update and pending_count.</dd>
+<dt><tt>pending_recurrent_state_update</tt> (optional) : TS</dt>
+<dd>Deferred transitions of an earlier call, shaped as recurrent_state_update.</dd>
+<dt><tt>pending_count</tt> (optional) : TI</dt>
+<dd>Number of leading pending rows to apply to the past states of each request, shape (batch_size). At most state_update_capacity are applied. A negative count turns deferral off for the request.</dd>
 </dl>
 
 #### Outputs (3 - 5)
@@ -2968,7 +2985,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>TG</tt> : tensor(float), tensor(float16), tensor(bfloat16)</dt>
 <dd>Decay and beta are float or the element type of projected. Gate arithmetic is float.</dd>
 <dt><tt>TI</tt> : tensor(int32)</dt>
-<dd>Constrain capture_count to int32.</dd>
+<dd>Constrain capture_count and pending_count to int32.</dd>
 </dl>
 
 

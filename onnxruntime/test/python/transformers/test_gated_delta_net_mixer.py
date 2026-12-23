@@ -66,6 +66,7 @@ _T_INPUTS = (
     "conv_bias",
     "past_conv_state",
     "norm_weight",
+    "pending_conv",
 )
 _T_OUTPUTS = ("output", "present_conv_state", "conv_state_update")
 _GATE_INPUTS = ("gates", "decay", "beta")
@@ -140,13 +141,19 @@ def _build_model(
     float_gates,
     fused,
     t_conv_state=False,
+    pending=False,
 ):
-    """t_conv_state makes past_conv_state and present_conv_state a graph input and output of type T."""
+    """t_conv_state makes past_conv_state and present_conv_state a graph input and output of type T. pending adds the
+    deferred state updates to the fused model."""
     inputs, outputs = _io(geo, batch, seq_len, capacity, with_bias, combined)
+    if pending:
+        inputs["pending_conv"] = outputs["conv_state_update"]
+        inputs["pending_recurrent"] = outputs["recurrent_state_update"]
+        inputs["pending_count"] = [batch]
     nodes = []
     graph_inputs = []
     for name, shape in inputs.items():
-        if name == "capture_count":
+        if name in ("capture_count", "pending_count"):
             graph_inputs.append(helper.make_tensor_value_info(name, TensorProto.INT32, shape))
         elif t_conv_state and name == "past_conv_state":
             graph_inputs.append(helper.make_tensor_value_info(name, elem_type, shape))
@@ -184,6 +191,7 @@ def _build_model(
                     "dt_bias",
                     "norm_weight",
                     capture,
+                    *(["pending_conv", "pending_recurrent", "pending_count"] if pending else []),
                 ],
                 ["output", "present_conv_state", "present_recurrent_state", *conv_update, *capsule],
                 domain="com.microsoft",
@@ -592,6 +600,87 @@ class TestGatedDeltaNetMixer(unittest.TestCase):
             self._compare(_Geometry(2, 4), 1, 6, TensorProto.FLOAT, 7, False, "sigmoid", with_bias=False)
         with self.subTest(case="state length 3"):
             self._compare(_Geometry(2, 4, state_length=3), 1, 2, TensorProto.BFLOAT16, 7, True, "sigmoid", False)
+
+    def _bf16_session(self, model):
+        options = onnxruntime.SessionOptions()
+        options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_DISABLE_ALL
+        options.add_session_config_entry("ep.cuda.gated_delta_net_bf16_precision", "bf16")
+        return onnxruntime.InferenceSession(model, options, providers=[_CUDA])
+
+    def _run(self, session, feeds):
+        names = [o.name for o in session.get_outputs()]
+        return dict(zip(names, session.run(names, feeds), strict=True))
+
+    def test_deferred_state_updates(self):
+        # Applying the first n captured transitions at the start of the next call equals running that call from the
+        # states after n tokens. Request 1 has nothing pending and must behave as without the inputs.
+        geo, batch, capacity, bf16 = _Geometry(2, 6), 2, 8, TensorProto.BFLOAT16
+        capsule = capacity * (geo.hv + geo.key_width + geo.value_width)
+
+        def build(seq_len, pending=False):
+            return self._bf16_session(
+                _build_model(
+                    geo,
+                    batch,
+                    seq_len,
+                    bf16,
+                    capacity,
+                    True,
+                    "sigmoid",
+                    False,
+                    True,
+                    False,
+                    fused=True,
+                    pending=pending,
+                )
+            )
+
+        first = _make_feeds(geo, batch, capacity, bf16, capacity, False, True, False, np.random.default_rng(1))
+        captured = self._run(build(capacity), first)
+        for applied in (0, 1, 5, capacity):
+            states = {name: first[name].copy() for name in ("past_conv_state_f32", "past_recurrent_state")}
+            if applied > 0:
+                prefix = {**first, "projected_f32": first["projected_f32"][:, :applied]}
+                prefix["gates_f32"] = first["gates_f32"][:, :applied]
+                after = self._run(build(applied), prefix)
+                states["past_conv_state_f32"][0] = after["present_conv_state_f32"][0]
+                states["past_recurrent_state"][0] = after["present_recurrent_state"][0]
+            for seq_len, capture in ((3, 3), (8, 7), (40, 0)):
+                with self.subTest(applied=applied, seq_len=seq_len, capture=capture):
+                    feeds = _make_feeds(
+                        geo,
+                        batch,
+                        seq_len,
+                        bf16,
+                        capacity,
+                        False,
+                        True,
+                        False,
+                        np.random.default_rng(seq_len),
+                        [capture] * 2,
+                    )
+                    for name in ("conv_weight_f32", "a_log", "dt_bias", "norm_weight_f32"):
+                        feeds[name] = first[name]
+                    want = self._run(build(seq_len), {**feeds, **states})
+                    deferred = {
+                        **feeds,
+                        "past_conv_state_f32": first["past_conv_state_f32"],
+                        "past_recurrent_state": first["past_recurrent_state"],
+                        "pending_conv_f32": captured["conv_state_update_f32"],
+                        "pending_recurrent": captured["recurrent_state_update"][:, :capsule],
+                        "pending_count": np.array([applied, -1], np.int32),
+                    }
+                    got = self._run(build(seq_len, pending=True), deferred)
+                    np.testing.assert_allclose(got["output_f32"], want["output_f32"], rtol=2e-2, atol=2e-2)
+                    if capture == seq_len:
+                        # The request defers the updates of this call too, so it keeps the states before its tokens.
+                        want["present_conv_state_f32"][0] = states["past_conv_state_f32"][0]
+                        want["present_recurrent_state"][0] = states["past_recurrent_state"][0]
+                    np.testing.assert_array_equal(got["present_conv_state_f32"], want["present_conv_state_f32"])
+                    tolerance = 5e-3 if seq_len > capacity else _STATE_TOLERANCE
+                    np.testing.assert_allclose(
+                        got["present_recurrent_state"], want["present_recurrent_state"], rtol=tolerance, atol=tolerance
+                    )
 
     def test_conv_state_bound_to_one_buffer(self):
         # A caller may bind one buffer to past_conv_state and present_conv_state, as GenAI does for its states.
