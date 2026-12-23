@@ -440,9 +440,12 @@ class WebGpuMatMulGemvTest : public ::testing::Test {
         }
       }
     };
+    ConfigOptions provider_options;
+    ASSERT_STATUS_OK(provider_options.AddConfigEntry(webgpu::options::kDisableFeatures, "subgroupMatrix"));
     WebGpuExecutionProviderTestOptions options{};
     options.forced_matmul_algorithm = webgpu::MatMulAlgorithm::Gemv;
-    auto ep = force_gemv ? WebGpuExecutionProviderWithTestOptions(options) : DefaultWebGpuExecutionProvider();
+    auto ep = force_gemv ? WebGpuExecutionProviderWithTestOptions(options)
+                         : WebGpuExecutionProviderWithOptions(provider_options);
     ASSERT_NE(ep, nullptr);
 
     auto y_dims = a_dims;
@@ -527,6 +530,16 @@ TEST_F(WebGpuMatMulGemvTest, GuardFallbacks) {
   Run({4, 5120}, 5120, 12, false);
   Run({4, 5120}, 5120, 68, false);
   Run({4, 5120}, 5120, 49, false);
+}
+
+TEST_F(WebGpuMatMulGemvTest, NarrowDecodeProjections) {
+  for (int64_t m = 1; m <= 8; ++m) {
+    Run({m, 1024}, 1024, 16, true);
+  }
+  Run({1, 1, 1024}, 1024, 16, true);
+  Run({2, 2, 1024}, 1024, 16, true);
+  Run({3, 1025}, 1025, 16, true);
+  Run({1, 1023}, 1023, 16, false);
 }
 
 TEST_F(WebGpuMatMulGemvTest, BatchedWeightsFallback) {

@@ -351,7 +351,9 @@ bool MatMulExecutionPlanner::ShouldUseGemv(
     const MatMulAlgorithmSelectionParams& params) const {
   const bool small_projection =
       params.packed_m == 1 && params.n >= 8 && params.n <= 128 && params.k <= 128;
-  const bool long_reduction = params.n >= 16 && params.n <= 64 && params.k >= 2048 && params.k <= 8192;
+  // Narrow decode projections have too few output tiles to amortize a packed MatMul.
+  const int64_t min_k = params.n == 16 ? 1024 : 2048;
+  const bool long_reduction = params.n >= 16 && params.n <= 64 && params.k >= min_k && params.k <= 8192;
   return params.can_run_gemv && (small_projection || long_reduction);
 }
 
