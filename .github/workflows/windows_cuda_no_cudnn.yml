@@ -52,21 +52,20 @@ jobs:
         working-directory: ${{ github.workspace }}
         shell: cmd
 
-      - name: Download CUDA SDK v13.0
+      - name: Copy CUDA SDK v13.0 from runner image cache
         working-directory: ${{ runner.temp }}
         run: |
-          azcopy.exe cp --recursive "https://lotusscus.blob.core.windows.net/models/cuda_sdk/v13.0" .
+          Copy-Item -Path "C:\local\cuda_sdk\v13.0" -Destination . -Recurse -Force
           dir
         shell: pwsh
 
       - name: Prepare cuDNN SDK without runtime DLLs
         working-directory: ${{ runner.temp }}
         run: |
-          $cudnnSdkUri = "https://lotusscus.blob.core.windows.net/models/cudnn_sdk/$env:CUDNN_FOLDER"
-          azcopy.exe cp --recursive $cudnnSdkUri .
+          Copy-Item -Path "C:\local\cudnn_sdk\$env:CUDNN_FOLDER" -Destination . -Recurse -Force
           $cudnnRoot = Join-Path $env:RUNNER_TEMP $env:CUDNN_FOLDER
           if (-not (Test-Path $cudnnRoot)) {
-            Write-Error "cuDNN SDK was not downloaded to the expected folder: $cudnnRoot"
+            Write-Error "cuDNN SDK was not copied to the expected folder: $cudnnRoot"
             exit 1
           }
           Get-ChildItem -Path $cudnnRoot -Recurse -Include "cudnn*.dll" | Remove-Item -Force
@@ -156,8 +155,6 @@ jobs:
       setVcvars: true
       ALLOW_RELEASED_ONNX_OPSET_ONLY: '0'
       ONNXRUNTIME_TEST_GPU_DEVICE_ID: '0'
-      AZCOPY_AUTO_LOGIN_TYPE: MSI
-      AZCOPY_MSI_CLIENT_ID: d712a4c7-a0cf-4e87-af75-31510eba0a8e
       CUDNN_FOLDER: 9.14.0.64_cuda13
 
   test:
@@ -197,10 +194,10 @@ jobs:
         working-directory: ${{ github.workspace }}
         shell: cmd
 
-      - name: Download CUDA SDK v13.0
+      - name: Copy CUDA SDK v13.0 from runner image cache
         working-directory: ${{ runner.temp }}
         run: |
-          azcopy.exe cp --recursive "https://lotusscus.blob.core.windows.net/models/cuda_sdk/v13.0" .
+          Copy-Item -Path "C:\local\cuda_sdk\v13.0" -Destination . -Recurse -Force
           dir
         shell: pwsh
 
@@ -271,5 +268,3 @@ jobs:
       setVcvars: true
       ALLOW_RELEASED_ONNX_OPSET_ONLY: '0'
       ONNXRUNTIME_TEST_GPU_DEVICE_ID: '0'
-      AZCOPY_AUTO_LOGIN_TYPE: MSI
-      AZCOPY_MSI_CLIENT_ID: d712a4c7-a0cf-4e87-af75-31510eba0a8e

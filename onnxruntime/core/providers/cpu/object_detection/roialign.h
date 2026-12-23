@@ -30,6 +30,12 @@ inline Status CheckROIAlignValidInput(const Tensor* X_ptr, const Tensor* rois_pt
     return Status(common::ONNXRUNTIME, common::INVALID_ARGUMENT, "Null batch_indices_ptr");
   }
 
+  const auto& x_dims = X_ptr->Shape();
+  if (x_dims.NumDimensions() != 4) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                           "Input 'X' must be a 4-D tensor, got rank: ", x_dims.NumDimensions());
+  }
+
   const auto& rois_dims = rois_ptr->Shape();
   const auto& batch_indices_dims = batch_indices_ptr->Shape();
 
@@ -53,7 +59,7 @@ inline Status CheckROIAlignValidInput(const Tensor* X_ptr, const Tensor* rois_pt
   }
 
   if (batch_indices_ptr->Location().device.Type() == OrtDevice::CPU) {
-    const int64_t batch_size = X_ptr->Shape()[0];
+    const int64_t batch_size = x_dims[0];
     const int64_t num_rois = batch_indices_dims[0];
 
     auto check_bounds = [batch_size, num_rois](const auto* batch_indices_data) -> Status {
@@ -143,6 +149,15 @@ class RoiAlignBase {
   }
 
  protected:
+  static Status CheckSpatialDimensions(int64_t height, int64_t width) {
+    if (height <= 0 || width <= 0) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "Input 'X' spatial dimensions must be positive, got height ", height,
+                             " and width ", width);
+    }
+    return Status::OK();
+  }
+
   RoiAlignMode mode_{RoiAlignMode::avg};
   int64_t output_height_{1};
   int64_t output_width_{1};

@@ -5,6 +5,7 @@
 
 #include "core/providers/webgpu/program.h"
 #include "core/providers/webgpu/webgpu_kernel.h"
+#include "core/providers/webgpu/llm/rotary_embedding.h"
 
 namespace onnxruntime {
 namespace contrib {
@@ -12,23 +13,7 @@ namespace webgpu {
 
 using namespace onnxruntime::webgpu;
 using onnxruntime::webgpu::ComputeContext;
-
-class RotaryEmbeddingProgram final : public Program<RotaryEmbeddingProgram> {
- public:
-  RotaryEmbeddingProgram(bool interleaved, bool use_seqlens_for_position = false)
-      : Program{"RotaryEmbedding"}, interleaved_{interleaved}, use_seqlens_for_position_{use_seqlens_for_position} {}
-
-  Status GenerateShaderCode(ShaderHelper& sh) const override;
-
-  WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES({"scale", ProgramUniformVariableDataType::Float32},
-                                          {"global_shape", ProgramUniformVariableDataType::Uint32},
-                                          {"global_stride", ProgramUniformVariableDataType::Uint32},
-                                          {"input_output_stride", ProgramUniformVariableDataType::Uint32});
-
- private:
-  const bool interleaved_;
-  const bool use_seqlens_for_position_;
-};
+using onnxruntime::webgpu::RotaryEmbeddingProgram;
 
 class FusedQKRotaryEmbeddingProgram final : public Program<FusedQKRotaryEmbeddingProgram> {
  public:

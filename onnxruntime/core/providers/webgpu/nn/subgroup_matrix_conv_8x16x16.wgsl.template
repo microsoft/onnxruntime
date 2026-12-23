@@ -1,9 +1,9 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-// Subgroup-matrix Conv kernel (F16), 8x16x16 shape: channels-last 2D convolution
-// as an implicit GEMM Y[MxN] = A[MxK] @ B[KxN] (+ optional bias), A the im2col of
-// the input (never materialized in global memory).
+// Subgroup-matrix Conv kernel (F16), 8x16x16 and 16x16x16 shapes: channels-last 2D
+// convolution as an implicit GEMM Y[MxN] = A[MxK] @ B[KxN] (+ optional bias), A the
+// im2col of the input (never materialized in global memory).
 //   M = out_h * out_w, K = kernel_h * kernel_w * Cin, N = Cout
 //
 // A: gathered per K-block into a_scratch (im2col rows are scattered, but

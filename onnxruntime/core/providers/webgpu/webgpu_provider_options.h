@@ -14,6 +14,7 @@ namespace webgpu {
 // Named WebGPU EP features controlled by enableFeatures/disableFeatures. Keep in sync with kWebGpuFeatures.
 enum class WebGpuFeature : size_t {
   SubgroupMatrix,
+  WeightLoadUma,
   Count,
 };
 
@@ -24,8 +25,14 @@ struct WebGpuFeatureDefinition {
 
 inline constexpr std::array<WebGpuFeatureDefinition, static_cast<size_t>(WebGpuFeature::Count)> kWebGpuFeatures{{
     {"subgroupMatrix", true},
+    {"weightLoadUma", false},
 }};
 using WebGpuFeatureRequests = std::array<std::optional<bool>, kWebGpuFeatures.size()>;
+
+constexpr bool IsWebGpuFeatureEnabled(const WebGpuFeatureRequests& requests, WebGpuFeature feature) {
+  const auto index = static_cast<size_t>(feature);
+  return requests[index].value_or(kWebGpuFeatures[index].enabled_by_default);
+}
 
 enum class WeightLoadAccelerationMode {
   Off,

@@ -943,11 +943,18 @@ inline void ApplyNoopEmptyAxesElementwise(OpKernelContext* ctx) {
     Tacc* y = Y->MutableData<Tacc>();
     const int64_t n = shape.Size();
 
-    for (int64_t i = 0; i < n; ++i) {
-      AGG agg(1, x[i]);
-      agg.update0(x[i]);
-      agg.update(x[i]);
-      y[i] = agg.get_value();
+    if constexpr (std::is_floating_point_v<Tin> && std::is_same_v<AGG, ReduceAggregatorLogSumExp<Tin>>) {
+      // Singleton log-sum-exp returns x, but its final addition maps -0 to +0.
+      for (int64_t i = 0; i < n; ++i) {
+        y[i] = Tin{0} + x[i];
+      }
+    } else {
+      for (int64_t i = 0; i < n; ++i) {
+        AGG agg(1, x[i]);
+        agg.update0(x[i]);
+        agg.update(x[i]);
+        y[i] = agg.get_value();
+      }
     }
   }
 }

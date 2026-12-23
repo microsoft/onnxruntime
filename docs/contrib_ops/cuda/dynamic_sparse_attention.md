@@ -39,6 +39,7 @@ except that a cursor error (9) is replaced by any selection/sequence/position/sc
 | 8 | `kDynamicSparseAttentionInvalidPosition` | Rotary position outside the rotary cache. |
 | 9 | `kDynamicSparseAttentionInvalidCommittedLength` | `committed_length` disagrees with `seqlens_k`, `sequence_length` or `cache_capacity`. |
 | 10 | `kDynamicSparseAttentionInvalidCacheScale` | INT8 scale is not positive and finite. |
+| 11 | `kDynamicSparseAttentionInvalidCptcLength` | A SealKV CPTC row neither starts at position zero nor continues its initialized window (unchanged bindings, no gap, no rollback into sealed rows). |
 
 With strict validation enabled every non-zero code, including 9, fails the kernel with an
 `INVALID_ARGUMENT` status even when `validation_status` is not connected. Without strict validation
@@ -302,3 +303,75 @@ listed under [Numerics and fallbacks](#numerics-and-fallbacks) the guards.
 
 The corresponding indexer switch results are in
 [../packed_sparse_attention_indexer.md](../packed_sparse_attention_indexer.md#benchmark).
+
+## Host-mapped KV streaming and on-GPU CLOCK hot cache
+
+Session option `ep.cuda.dsa_kv_hot_cache_tokens` (environment override `ORT_DSA_KV_HOT_CACHE_TOKENS`, default `0`) enables
+bit-exact sparse KV streaming when a layer's in-place `past_key` / `past_value` buffers reside in pinned, device-mapped
+host memory (`cudaHostAllocMapped`) and `cache_capacity > hot_cache_tokens` (`batch_size == 1`, `selected_kv_source == "main"`).
+Layers whose `past_key` buffer resides in device VRAM (`cudaMemoryTypeDevice`, queried once outside CUDA graph capture)
+automatically bypass the streaming path with zero memory or launch overhead, allowing hybrid per-layer placement.
+
+- **Decode (`sequence_length <= 8`, CUDA-graph capturable)**: Each streamed layer owns a fixed-address VRAM hot pool of
+  `n_slots` 4-token blocks (`n_slots >= 8 * (ceil(max_selected / 4) + 2)` when `max_selected >= 512`, i.e. `>= 4,112`
+  blocks = `16,448` tokens for `S = 8, max_selected = 2048` so an 8-row speculative verification step cannot overflow)
+  and a residency map (`page_table[block] -> slot` or `-1`). `DsaKvHotResolveKernel` marks newly appended blocks and all
+  selected candidate blocks, selects victims via a parallel CLOCK second-chance sweep without evicting current-epoch
+  slots, and self-resets in-graph when `dest_start == 0` or `dest_start <= prev_dest_start`. `DsaKvHotCopyKernel` streams
+  only missed blocks with pre-existing committed tokens (`4 * b < dest_start`) over PCIe into VRAM slots; `AppendKvKernel`
+  writes newly appended rows to both VRAM hot slots and the authoritative host cache; attention kernels translate
+  `raw_idx -> (page_table[raw_idx >> 2] << 2) | (raw_idx & 3)` and execute unchanged in VRAM.
+- **Prefill (`sequence_length > 8`, eager)**: A ref-counted per-device single-layer VRAM staging buffer
+  (`SharedDsaPrefillStagePool`) marks and compacts only prefix blocks referenced by `selected_indices` (plus any
+  unaligned `pos >> 2` boundary block), copies those blocks from mapped host memory, appends the chunk in VRAM, writes
+  the appended span out via coalesced 16-byte stores, runs the tensor-core prefill kernel in VRAM, and pre-warms the
+  layer's hot cache via VRAM-to-VRAM copy before decode begins.
+- **Telemetry**: Setting `ORT_DSA_KV_STREAM_LOG=1` (or `ORT_QMOE_SHARED_RESIDENT_LOG=1`) logs per-layer hot-cache lookups,
+  PCIe H2D block misses, hit rate, prefill staged blocks, and overflow status on session teardown.
+
+## Runtime dynamic KV formats (`k8v4`, `nvfp4_g16`, `k4v4_cptc`, `k4v2_cptc`, `k2v2_cptc`)
+
+`DynamicSparseAttention` on CUDA (`attention_mode="selected_only"`, `selected_kv_source="main"`,
+`head_size in {32, 64, 128, 256}`) runs these formats when its `k_cache_format` / `v_cache_format` attributes, cache
+types, and side planes carry them; `python -m onnxruntime.tools.kv_cache_format_variant --kv-format <preset>` writes
+them into an exported model. Dynamic KV formats require device-resident caches (host-mapped KV streaming is not used).
+
+| Preset (alias) | Key storage (`D = 256`) | Value storage (`D = 256`) | Side plane (`D = 256`) | Recent window | Bytes / token (`10L, Hkv=2`) |
+| :--- | :--- | :--- | :--- | :--- | ---: |
+| `k8v4` (`fp8k_nvfp4v`) | `fp8e4m3 [..., 256]` + Hadamard | `uint8 [..., 128]` (NVFP4 E2M1) + Hadamard | K: `fp16 [..., 1]`, V: `uint8 [..., 16]` | none | `8,040 B` |
+| `nvfp4_g16` | `uint8 [..., 128]` (NVFP4 E2M1) + Hadamard | `uint8 [..., 128]` (NVFP4 E2M1) + Hadamard | K/V: `uint8 [..., 16]` (FP8 G16) | none | `5,760 B` |
+| `k4v4_cptc` | `uint8 [..., 128]` (`L=10, b=4` CPTC) + RHT | `uint8 [..., 128]` (`L=10, b=4` CPTC) + RHT | K/V: `uint8 [..., 12]` (16-tok BMS) | `128,256,224,kv,bf16` | `5,600 B` |
+| `k4v2_cptc` | `uint8 [..., 128]` (`L=10, b=4` CPTC) + RHT | `uint8 [..., 64]` (`L=10, b=2` CPTC) + RHT | K/V: `uint8 [..., 12]` (16-tok BMS) | `128,256,224,kv,bf16` | `4,320 B` |
+| `k2v2_cptc` | `uint8 [..., 64]` (`L=10, b=2` CPTC) + RHT | `uint8 [..., 64]` (`L=10, b=2` CPTC) + RHT | K/V: `uint8 [..., 12]` (16-tok BMS) | `128,256,224,kv,bf16` | `3,040 B` |
+
+### SealKV CPTC (`k4v4_cptc` / `k4v2_cptc` / `k2v2_cptc`) pipeline
+
+Implemented in [dynamic_sparse_attention_cptc.cuh](../../../onnxruntime/contrib_ops/cuda/bert/dynamic_sparse_attention_cptc.cuh)
+and [kv_cache_codecs.cuh](../../../onnxruntime/contrib_ops/cuda/bert/kv_cache_codecs.cuh) following
+*SealKV: Accurate Low-Bit KV Compression for Faster LLM Inference* (`arXiv:2612.02036`):
+
+1. **Seed-0 Randomized Hadamard Transform (RHT):** Balanced sign mask + normalized Sylvester Hadamard over `head_size`
+   applied to K/V before sealing and to Q once per CTA; a single inverse RHT is applied to the attention output.
+2. **BF16 Recent Window (the pair's `|window=128,256,224,kv,bf16` segment, set by the CPTC presets):** Kernel-private device buffers
+   (`DsaCptcDenseCacheState`) keep the first `128` sink tokens and a `256`-token ring buffer in rotated BF16. Blocks of
+   `16` tokens are sealed once `total_length - 224` advances past a 16-token boundary. Prefill attends to the current
+   chunk before sealing it, so a shared block mean cannot expose future tokens. For now, the private window requires
+   eager execution, both present-cache outputs, and in-place K/V and side-plane bindings. Start all rows at position
+   zero when rebinding or resizing the cache; do not interleave logical caches or reorder live rows in place.
+   Row lifecycle checks run on the device (`DsaCptcPreflightKernel`) against a per-row committed length and
+   `sealed_end`, so a step never synchronizes with the host. A rejected row (for example a rollback into sealed rows)
+   leaves its cache and window unchanged, gets NaN output, and reports code 11 through `validation_status`; strict
+   validation turns it into an `INVALID_ARGUMENT` status before any row is updated.
+3. **Block-Mean Subtraction (BMS) + `L=10` Circular Viterbi Sealing:** Each 16-token block stores 16 FP16 residual scales
+   (`32 B`), a shared per-channel INT4 offset-binary mean (`128 B` at `D = 256`), and an FP16 mean scale + flag (`4 B`),
+   padded to `192 B` (`12 B/row`) so `cache_capacity % 4 == 0` keeps every block 16-byte aligned. Residuals are encoded
+   via FP16 `__half2` SIMD centered-boundary tail-biting Viterbi over the fixed `L = 10` (`a0 = 0x39C0`, `a1 = 0x4E00`,
+   E2M5 bias-1) 1,024-entry Gaussian codebook (`DsaCptcSealBlocksKernel` for `b = 4`, dual-role single-launch
+   `DsaCptcSealBlocks2BitKernel` for `b = 2` on V or both K and V, with automatic 2-warp fallback on SM75 64 KiB opt-in
+   shared memory).
+4. **BF16 Tensor-Core Attention & Fallback:** On SM80+ with an SM80+ kernel image, `head_size == 256`, `BFloat16` activations, `head_sink == nullptr`,
+   `smooth_softmax == 0`, and `cache_capacity % 4 == 0`, `DynamicSparseAttentionCptcTcKernel<kSplitK, kKBits, kVBits>`
+   executes BF16 `m16n8k16` prefill (`kCandTile = 64`) and split-K decode (`kCandTile = 32`) with warp-0 run-length
+   deduplicated factored BMS means, fused per-token residual scales, and 4× bank-replicated 32-bit LUT + IMAD packing
+   (`PackBf16Imad`). Setting `ORT_DSA_DYNAMIC_KV_REF=1` (or using non-256 `head_size`, FP16/FP32 activations, or
+   `head_sink`, or an older PTX image) dispatches to the exact FP32 `DsaCptcReferenceKernel`.

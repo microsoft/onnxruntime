@@ -126,6 +126,10 @@ class CudaKernel : public OpKernel {
     return provider_ ? provider_->GetQMoESessionController() : nullptr;
   }
 
+  inline std::shared_ptr<onnxruntime::cuda::KvBlockStore> GetKvBlockStore() const {
+    return provider_ ? provider_->GetKvBlockStore() : nullptr;
+  }
+
   inline IAllocatorUniquePtr<uint8_t> AllocateReusableQMoEPinnedBuffer(
       size_t bytes, size_t limit, std::shared_ptr<bool> completed) const {
     auto controller = GetQMoESessionController();
@@ -143,6 +147,7 @@ class CudaKernel : public OpKernel {
   // Identifies the session (execution provider instance) that owns this kernel.
   const void* GetSessionKey() const { return provider_; }
   int GetCudnnConvAlgo() const { return provider_->GetCudnnConvAlgo(); }
+  int GetConvPlanCacheSize() const { return provider_->GetConvPlanCacheSize(); }
   bool GetCudnnConvUseMaxWorkspace() const { return provider_->GetCudnnConvUseMaxWorkspace(); }
   bool GetCudnnConv1dPadToNc1d() const { return provider_->GetCudnnConv1dPadToNc1d(); }
   bool IsFuseConvBias() const { return provider_->IsFuseConvBias(); }
