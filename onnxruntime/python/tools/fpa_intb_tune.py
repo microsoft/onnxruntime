@@ -58,6 +58,7 @@ _CACHE_KEY_COLUMNS = (
     "paired_gemv_mode",
     "wave_aware_gemv",
     "tensor_core_gemv",
+    "short_scales",
 )
 _CACHE_CONFIG_COLUMNS = (
     "valid_config",

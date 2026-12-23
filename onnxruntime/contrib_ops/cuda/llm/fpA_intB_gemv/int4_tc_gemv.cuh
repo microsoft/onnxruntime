@@ -66,8 +66,8 @@ __device__ __forceinline__ void MmaFp16(float (&d)[4], uint32_t a0, uint32_t a1,
 }
 
 // The same values as moe_tc::DequantPair<Shift> with one FMA instead of an FMA and a multiply: the nibble goes to mantissa
-// bits 3..6 of 16 + c, and fma(16 + c, s, -24 s) rounds the exact (c - 8) * s once. `offset2` = {-24 s, -24 s} must be exact,
-// that is 3 s must fit the significand of the activation type (Params::short_scales).
+// bits 3..6 of 16 + c, and fma(16 + c, s, -24 s) rounds the exact (c - 8) * s once. `offset2` = {-24 s, -24 s} must be exact
+// (OneFmaOffsetIsExact, Params::short_scales).
 template <int Shift>
 __device__ __forceinline__ uint32_t DequantPairOneFma(uint32_t w, uint32_t scale2, uint32_t offset2) {
   const uint32_t x = (Shift == 0) ? (w << 3) : (w >> (Shift - 3));
@@ -127,6 +127,16 @@ struct Ops<half> {
   static __device__ __forceinline__ half Out(float v) { return __float2half_rn(v); }
   static __device__ __forceinline__ float Round(float v) { return __half2float(__float2half_rn(v)); }
 };
+
+// Whether -24 s is finite and exact in T: 3 s fits the significand, and 24 s does not overflow (FP16 scales above 2729 do).
+__device__ __forceinline__ bool OneFmaOffsetIsExact(half s) {
+  const float offset = 24.0f * __half2float(s);
+  return __finitef(offset) && Ops<half>::Round(offset) == offset;
+}
+__device__ __forceinline__ bool OneFmaOffsetIsExact(__nv_bfloat16 s) {
+  const float offset = 24.0f * __bfloat162float(s);
+  return __finitef(offset) && Ops<__nv_bfloat16>::Round(offset) == offset;
+}
 
 // One MMA per eight-row tile over nibble Chunk of weight words 2 Pair and 2 Pair + 1 of the even (lo) and odd (hi) column:
 // K offsets 32 t + 8 Chunk + 4 Pair + {0, 2} (+ 1) of the lane's 32-wide group. Its B fragment is the aligned register

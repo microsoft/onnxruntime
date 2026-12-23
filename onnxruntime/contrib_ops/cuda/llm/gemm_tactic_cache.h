@@ -151,6 +151,7 @@ struct MatMulNBitsKey {
   int paired_gemv_mode = 0;
   bool wave_aware_gemv = false;
   bool tensor_core_gemv = false;
+  bool short_scales = false;  // fpA_intB_gemv::Params::short_scales
 
   bool operator==(const MatMulNBitsKey& o) const;
 };

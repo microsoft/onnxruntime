@@ -1183,12 +1183,27 @@ void MatMulNBits<T>::RunGemmProfile(bool hasWeightOnlyCudaKernel, int min_m, int
   const int kernel_sm = FpAIntBPackingSmForKernel();
   const auto dtype = std::is_same_v<T, BFloat16> ? onnxruntime::llm::nvinfer::DataType::kBF16
                                                  : onnxruntime::llm::nvinfer::DataType::kHALF;
+  // Classify the scales before profiling, which has to time the GEMV that will run.
+  const Tensor* scales = nullptr;
+  if (tensor_core_gemv_ && nbits_ == 4 && !has_zero_points_ &&
+      this->Info().TryGetConstantInput(MatMulNBits_Input_Scale, &scales) &&
+      scales->Location().device.Type() == OrtDevice::GPU) {
+    using onnxruntime::llm::kernels::fpA_intB_gemv::KernelType;
+    auto scratch =
+        IAllocator::MakeUniquePtr<int>(this->Info().GetAllocator(OrtMemType::OrtMemTypeDefault), 1);
+    CUDA_CALL_THROW(onnxruntime::llm::kernels::fpA_intB_gemv::Int4ScalesAreShort(
+        scales->DataRaw(),
+        std::is_same_v<T, BFloat16> ? KernelType::BF16Int4Groupwise : KernelType::FP16Int4Groupwise,
+        scales->Shape().Size(), scratch.get(), cudaStreamLegacy, short_scales_));
+  }
   gemmId_ = GemmIdCore(n_16b, static_cast<int>(K_), dtype, kernel_sm, static_cast<int>(nbits_),
                        static_cast<int>(block_size_), has_zero_points_, hasWeightOnlyCudaKernel, has_bias_,
                        this->GetDeviceProp().name, wave_aware_gemv_, paired_gemv_mode_, this->GetDeviceId());
 
   GemmDims dims = {min_m, max_m, n_16b, K_};
   gemmId_.tensor_core = tensor_core_gemv_;
+  gemmId_.short_scales = short_scales_;
+  gemmProfiler_->setShortScales(short_scales_);
   gemmProfiler_->profileTactics(weightOnlyGemmRunner_, gemmId_.dtype, dims, gemmId_, hasWeightOnlyCudaKernel);
 }
 
@@ -1287,12 +1302,6 @@ Status MatMulNBits<T>::PrePack_Scale([[maybe_unused]] const Tensor& tensor,
     onnxruntime::llm::kernels::fpA_intB_gemv::launch_transpose_scale_kernel<CudaT>(
         stream, reinterpret_cast<const CudaT*>(tensor.Data<T>()), transposed_scales, static_cast<int>(n), static_cast<int>(k_blocks));
     CUDA_RETURN_IF_ERROR(cudaStreamSynchronize(stream));
-#if USE_FPA_INTB_GEMM
-    if (nbits_ == 4) {
-      CUDA_RETURN_IF_ERROR(onnxruntime::llm::kernels::fpA_intB_gemv::Int4ScalesAreShort(
-          transposed_scales, static_cast<int64_t>(n * k_blocks), stream, short_scales_));
-    }
-#endif
 
     DUMP_TENSOR_INIT();
     DUMP_TENSOR_D("transposed_scales", transposed_scales, static_cast<int>(k_blocks), static_cast<int>(n));

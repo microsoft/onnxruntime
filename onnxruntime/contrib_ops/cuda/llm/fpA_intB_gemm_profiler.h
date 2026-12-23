@@ -155,6 +155,9 @@ class WeightOnlyGroupwiseQuantGemmPluginProfiler
 
   void setTensorCoreGemv(bool enabled) { mTensorCoreGemv = enabled; }
 
+  // Times the tensor-core GEMV with the one-FMA dequantization that a node with short scales runs.
+  void setShortScales(bool short_scales) { mShortScales = short_scales; }
+
   void setWaveAwareGemv(bool enabled) {
     mWaveAwareGemv = enabled;
   }
@@ -226,6 +229,7 @@ class WeightOnlyGroupwiseQuantGemmPluginProfiler
   std::shared_ptr<onnxruntime::llm::gemm_cache::MatMulNBitsTacticCache> mTuningResultsCache;
   bool mWaveAwareGemv = false;
   bool mTensorCoreGemv = true;
+  bool mShortScales = false;
   std::vector<int> mProfileMOverride;
 };
 
