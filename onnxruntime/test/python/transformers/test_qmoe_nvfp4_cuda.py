@@ -1305,7 +1305,7 @@ for idx, case in enumerate(json.loads(sys.argv[2])):
         out = test._run_nvfp4_moe_test(onnx_dtype=onnx_dtype, gemv_mode="1", offline_prepacked=True, **case)
     names = sorted({
         e.name for e in prof.events()
-        if "MoeGemvFp4" in e.name or "FusedSoftmaxTopKMaps" in e.name
+        if "MoeGemvFp4" in e.name or "MoeGemvTcNvfp4" in e.name or "FusedSoftmaxTopKMaps" in e.name
     })
     payload = base64.b64encode(out.view(torch.int16).cpu().numpy().tobytes()).decode()
     print("DECODE_GEMV_RESULT", str(idx), json.dumps(names), payload, sep="\\t", flush=True)
@@ -1473,6 +1473,39 @@ for idx, case in enumerate(json.loads(sys.argv[2])):
                 torch.equal(optin_out, expected),
                 f"opt-in decode GEMV output differs bitwise from the KPacked kernel for {case}",
             )
+
+    def test_nvfp4_offline_row_major_gemv_persistent(self):
+        # BF16 projections whose inputs are a multiple of 512, with 16 to 64 routes. The persistent kernel walks the work
+        # items of the other tensor-core kernel with the same arithmetic, so the output bits agree.
+        self._skip_if_no_fp4()
+        shape = dict(hidden_size=2048, inter_size=512, use_swiglu=True, input_scale=0.1)
+        cases = [
+            dict(shape, num_experts=16, top_k=8, num_tokens=num_tokens, use_bias=use_bias)
+            for num_tokens in (2, 5, 8)
+            for use_bias in (False, True)
+        ]
+        # Every token takes all four experts, which gives an expert 15 routes: a chunk of eight and one of seven.
+        cases.append(dict(shape, num_experts=4, top_k=4, num_tokens=15, use_bias=True))
+        runs = {
+            persistent: self._run_decode_gemv_subprocess(
+                TensorProto.BFLOAT16, cases, decode_mode=1, extra_env={"ORT_NVFP4_TC_PERSISTENT": persistent}
+            )
+            for persistent in ("1", "0")
+        }
+        cupti_available = runs["1"][0] and runs["0"][0]
+        for case, (_, kernels, output), (_, other_kernels, other_output) in zip(
+            cases, runs["1"][1], runs["0"][1], strict=True
+        ):
+            with self.subTest(**case):
+                if cupti_available:
+                    if not any("MoeGemvTcNvfp4RowMajorKernel" in name for name in other_kernels):
+                        self.skipTest("the build has no tensor-core NVFP4 kernel for this device")
+                    self.assertFalse(any("MoeGemvTcNvfp4PersistentKernel" in name for name in other_kernels))
+                    # FC1 and FC2. The profiler can report mangled names.
+                    for fused_swiglu in (r"(<\s*true\b|ILb1E)", r"(<\s*false\b|ILb0E)"):
+                        pattern = "MoeGemvTcNvfp4PersistentKernel" + fused_swiglu
+                        self.assertTrue(any(re.search(pattern, name) for name in kernels), kernels)
+                self.assertEqual(output, other_output)
 
     @parameterized.expand([(TensorProto.FLOAT16,), (TensorProto.BFLOAT16,)])
     def test_nvfp4_offline_row_major_decode_gemv_fc1_pdl(self, onnx_dtype):
