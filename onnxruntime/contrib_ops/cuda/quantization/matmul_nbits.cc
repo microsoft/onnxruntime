@@ -1287,6 +1287,14 @@ Status MatMulNBits<T>::PrePack_Scale([[maybe_unused]] const Tensor& tensor,
     onnxruntime::llm::kernels::fpA_intB_gemv::launch_transpose_scale_kernel<CudaT>(
         stream, reinterpret_cast<const CudaT*>(tensor.Data<T>()), transposed_scales, static_cast<int>(n), static_cast<int>(k_blocks));
     CUDA_RETURN_IF_ERROR(cudaStreamSynchronize(stream));
+#if USE_FPA_INTB_GEMM
+    if constexpr (std::is_same_v<T, BFloat16>) {
+      if (nbits_ == 4) {
+        CUDA_RETURN_IF_ERROR(onnxruntime::llm::kernels::fpA_intB_gemv::Bf16ScalesAreShort(
+            transposed_scales, static_cast<int64_t>(n * k_blocks), stream, short_scales_));
+      }
+    }
+#endif
 
     DUMP_TENSOR_INIT();
     DUMP_TENSOR_D("transposed_scales", transposed_scales, static_cast<int>(k_blocks), static_cast<int>(n));
@@ -1669,6 +1677,7 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
               a_data, nullptr, fpA_intB_weight, fpA_intB_scale_buffer_.get(), nullptr, nullptr, out_data, 1.f, m, n, k,
               static_cast<int>(block_size_), cuda_kernel_type);
           params.constant_weights = is_prepacked_weight_ || b_is_constant_;
+          params.short_scales = short_scales_;
           params.device_sm = sm_;
           params.device_sm_count = GetDeviceProp().multiProcessorCount;
           if (onnxruntime::llm::kernels::fpA_intB_gemv::LaunchBf16Int4TcGemvWide(params, stream)) {
@@ -2001,6 +2010,7 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
           // Under PDL the tensor-core GEMVs read the weight before waiting for the previous kernel, which is only safe
           // when nothing earlier in the stream writes it: the ORT-owned prepacked buffer or a constant B.
           params.constant_weights = is_prepacked_weight_ || b_is_constant_;
+          params.short_scales = short_scales_;
           const auto& device_prop = GetDeviceProp();
           params.device_sm = device_prop.major * 10 + device_prop.minor;
           params.device_sm_count = device_prop.multiProcessorCount;
