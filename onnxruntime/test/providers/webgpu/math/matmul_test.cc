@@ -512,12 +512,14 @@ TEST_F(WebGpuMatMulGemvTest, FusedPointwiseConvWithBias) {
   bias[0] = MLFloat16{-1.0f};
   expected[0] = MLFloat16{0.000244140625f};
 
-  WebGpuExecutionProviderTestOptions options{};
-  options.forced_matmul_algorithm = webgpu::MatMulAlgorithm::Gemv;
-  auto ep = WebGpuExecutionProviderWithTestOptions(options);
+  ConfigOptions provider_options;
+  ASSERT_STATUS_OK(provider_options.AddConfigEntry(webgpu::options::kDisableFeatures, "subgroupMatrix"));
+  auto ep = WebGpuExecutionProviderWithOptions(provider_options);
   ASSERT_NE(ep, nullptr);
+  DispatchCounts dispatches;
   SessionOptions session_options;
   ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  dispatches.EnableLogging(session_options);
 
   OpTester test("Conv", 11, kMSInternalNHWCDomain);
   test.AddAttribute("activation", std::string{"Clip"});
@@ -529,6 +531,9 @@ TEST_F(WebGpuMatMulGemvTest, FusedPointwiseConvWithBias) {
   test.AddOutput<MLFloat16>("Y", {1, 1, 1, kOutputChannels}, expected);
   test.SetOutputAbsErr("Y", 1e-5f);
   test.Config(session_options).ConfigEp(std::move(ep)).RunWithConfig();
+  if (!testing::Test::IsSkipped()) {
+    EXPECT_GT(dispatches.gemv, 0u);
+  }
 }
 
 TEST_F(WebGpuMatMulGemvTest, PointwiseConvWithNchwBiasFallsBack) {
@@ -582,7 +587,10 @@ TEST_F(WebGpuMatMulGemvTest, NarrowDecodeProjections) {
   Run({1, 1, 1024}, 1024, 16, true);
   Run({2, 2, 1024}, 1024, 16, true);
   Run({3, 1025}, 1025, 16, true);
-  Run({1, 1023}, 1023, 16, false);
+  Run({8, 1024}, 1024, 32, true);
+  Run({8, 1023}, 1023, 32, false);
+  Run({1, 2048}, 2048, 128, true);
+  Run({1, 2049}, 2049, 128, false);
 }
 
 TEST_F(WebGpuMatMulGemvTest, BatchedWeightsFallback) {

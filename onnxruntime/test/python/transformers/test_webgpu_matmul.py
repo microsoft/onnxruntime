@@ -86,7 +86,11 @@ def matmul_session(model, device, *, capture=False, robustness=True, fp32_accumu
     options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
     options.use_deterministic_compute = True
     options.log_severity_level = 1
-    provider_options = {"validationMode": "full", "enableRobustness": str(int(robustness))}
+    provider_options = {
+        "validationMode": "full",
+        "enableRobustness": str(int(robustness)),
+        "disableFeatures": "subgroupMatrix",
+    }
     if fp32_accumulation:
         provider_options["enableMatmulFp32Accumulation"] = "1"
     if capture:
@@ -248,7 +252,7 @@ class TestWebGpuMatMul(unittest.TestCase):
             *(
                 (1, k, 48, np.float16, accepted)
                 for k, accepted in [
-                    (2047, False),
+                    (2047, True),
                     (2048, True),
                     (2049, True),
                     (8191, True),
@@ -368,9 +372,9 @@ class TestWebGpuMatMul(unittest.TestCase):
             ((2, 1, 2048), (2, 2048, 48), np.float16),
             ((1, 1024), (1024, 48), np.float16),
             ((1, 8193), (8193, 48), np.float16),
-            ((1, 2048), (2048, 12), np.float16),
+            ((1, 4096), (4096, 12), np.float16),
             ((1, 2048), (2048, 47), np.float16),
-            ((1, 2048), (2048, 68), np.float16),
+            ((1, 4096), (4096, 68), np.float16),
             ((1, 5120), (5120, 48), np.float32),
         ]
         for a_shape, b_shape, dtype in cases:
