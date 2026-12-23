@@ -179,7 +179,14 @@ def _capture_native_stderr():
 
 _RESIDENT_LOG_RE = re.compile(r"resident layer=(\d+) slots=(\d+) hit_routes=(\d+) routes=(\d+)")
 # Per streaming call that consumed a cross-layer prestaging job: its waves and the waves DMA'd from the prestaged buffer.
-_LOOKAHEAD_LOG_RE = re.compile(r"lookahead layer=(\d+) waves=(\d+) prestaged=(\d+)")
+_LOOKAHEAD_LOG_RE = re.compile(
+    r"lookahead layer=(\d+) waves=(\d+) prestaged=(\d+) wait_ms=[\d.]+ device=(\d+) direct=(\d+)"
+)
+_LOOKAHEAD_EXPERTS_RE = re.compile(
+    r"lookahead layer=1 waves=(\d+) prestaged=(\d+) .*device=1 .*posted=(\d+) streamed=(\d+) skipped=(\d+)"
+)
+_LOOKAHEAD_LOAN_RE = re.compile(r"lookahead loan borrowed_mib=[\d.]+ mapped_mib=[\d.]+ slots=(\d+)/\d+")
+_LOOKAHEAD_RETURN_RE = re.compile(r"lookahead return released_mib=[\d.]+")
 
 
 def _resident_log_rows(log_text: str) -> dict[int, tuple[int, int, int]]:
@@ -1578,20 +1585,34 @@ class TestQMoEOffloadV4(unittest.TestCase):
                 try:
                     for cpu_execution in ("enabled", "disabled"):
                         label = f"{dtype_tag}_cpu_{cpu_execution}"
+                        device_lookahead = cpu_execution == "enabled"
                         with self.subTest(case=label):
                             rng = np.random.default_rng(4343)
                             with (
                                 mock.patch.dict(
                                     os.environ,
-                                    {"ORT_QMOE_SHARED_RESIDENT_LOG": "1", "ORT_QMOE_SHARED_CPU_TIMING": "1"},
+                                    {
+                                        "ORT_QMOE_SHARED_RESIDENT_LOG": "1",
+                                        "ORT_QMOE_SHARED_CPU_TIMING": "1",
+                                        "ORT_QMOE_STREAM_LOOKAHEAD_DEVICE": str(int(device_lookahead)),
+                                        "ORT_QMOE_STREAM_LOOKAHEAD_DEVICE_MIN_ROWS": "4096",
+                                    },
                                 ),
                                 _capture_native_stderr() as captured,
                             ):
                                 sess = self._make_session(model_path, offload_config(cpu_execution))
                                 try:
-                                    for rows in (1, 2, 4, 1, 300, 4096):
+                                    lengths = (1, 2, 4, 1, 300, 4096)
+                                    if device_lookahead:
+                                        lengths += (1, 4096)
+                                    for rows in lengths:
                                         x, r = make_inputs(rng, rows, use_fp16)
                                         self._assert_parity(runner(ref, x, r), runner(sess, x, r), f"{label}(T={rows})")
+                                    if device_lookahead:
+                                        # Two cold experts are prestaged but never routed.
+                                        x, r = make_inputs(rng, 4096, use_fp16)
+                                        r[:, [5, 8]] = -100.0
+                                        self._assert_parity(runner(ref, x, r), runner(sess, x, r), f"{label}(unrouted)")
                                 finally:
                                     del sess
                                     gc.collect()
@@ -1621,9 +1642,28 @@ class TestQMoEOffloadV4(unittest.TestCase):
                             else:
                                 cpu_calls = [int(m[2]) for m in _CPU_PATH_LOG_RE.finditer(log_text)]
                                 self.assertFalse(any(cpu_calls), log_text)
-                            # Layer 0's 4096-row call prestages layer 1's streamed experts, whose waves then only DMA.
-                            prestaged = [int(m[3]) for m in _LOOKAHEAD_LOG_RE.finditer(log_text) if m[1] == "1"]
-                            self.assertTrue(prestaged and max(prestaged) > 0, log_text)
+                            # Verify that both device jobs (separated by decode) actually supply layer 1's waves.
+                            prestaged = [
+                                int(m[4]) for m in _LOOKAHEAD_LOG_RE.finditer(log_text) if m[1] == "1" and int(m[3]) > 0
+                            ]
+                            self.assertGreaterEqual(
+                                prestaged.count(int(device_lookahead)), 2 if device_lookahead else 1, log_text
+                            )
+                            if device_lookahead:
+                                self.assertTrue(any(int(m[5]) for m in _LOOKAHEAD_LOG_RE.finditer(log_text)), log_text)
+                                # Each prefill borrows the device buffer and the decode between them returns it.
+                                loans = [int(m[1]) for m in _LOOKAHEAD_LOAN_RE.finditer(log_text)]
+                                self.assertEqual(len(loans), 2, log_text)
+                                self.assertTrue(all(slots > 0 for slots in loans), log_text)
+                                self.assertEqual(len(_LOOKAHEAD_RETURN_RE.findall(log_text)), 1, log_text)
+                                # The last prefill streams all but the two unrouted experts, still from the job alone.
+                                experts = [tuple(map(int, m)) for m in _LOOKAHEAD_EXPERTS_RE.findall(log_text)]
+                                waves, prestaged_waves, posted, streamed, skipped = experts[-1]
+                                self.assertEqual(prestaged_waves, waves, log_text)
+                                self.assertEqual(posted - streamed, 2, log_text)
+                                self.assertLessEqual(skipped, 2, log_text)
+                            else:
+                                self.assertIsNone(_LOOKAHEAD_LOAN_RE.search(log_text), log_text)
 
                     if use_fp16:
                         continue
