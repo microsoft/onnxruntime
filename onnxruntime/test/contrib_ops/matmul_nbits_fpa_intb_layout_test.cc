@@ -35,6 +35,7 @@
 #include "test/util/include/default_providers.h"
 #include "test/util/include/scoped_env_vars.h"
 #if USE_FPA_INTB_GEMM
+#include "contrib_ops/cuda/quantization/matmul_nbits_fp8_prefill.h"
 #include "contrib_ops/cuda/quantization/matmul_nbits_sm90_validation.h"
 #endif
 
@@ -735,12 +736,13 @@ namespace {
 // need more mantissa bits than E4M3 has (relative to their power-of-two row scale), while every weight (q - 8) * s with
 // power-of-two group scales s fits E4M3 exactly. From 512 rows (the large-M route, here two 8192-row activation chunks)
 // each output must equal E4M3(a / scale) * scale * w exactly, which differs from the exact a * w of the other routes,
-// so it pins down the FP8 route, its rounding, the weight layout and both scales; fewer rows must keep a * w. With
+// so it pins down the FP8 route, its rounding, the weight layout and both scales; fewer rows, and builds without the route
+// (cuBLAS before 12.9), must keep a * w. With
 // activation="swiglu" the products go through the SwiGLU staging (one rounding step for host / device expf).
 template <typename T>
 void ExpectFp8PrefillOneHotRows(int64_t rows, bool swiglu) {
   constexpr int64_t kCols = 128, kDepth = 256, kBlock = 32, kGroups = kDepth / kBlock;
-  const bool fp8 = rows >= 512;
+  const bool fp8 = ORT_MATMUL_NBITS_FP8_PREFILL && rows >= 512;
   std::mt19937 rng(20261221u);
   std::vector<int> code(static_cast<size_t>(kCols * kDepth));
   std::vector<uint8_t> b(static_cast<size_t>(kCols * kDepth / 2), 0);

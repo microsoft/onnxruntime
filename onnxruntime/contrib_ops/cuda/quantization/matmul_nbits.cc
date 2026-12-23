@@ -37,6 +37,7 @@
 #include "contrib_ops/cuda/math/swiglu_impl.h"
 #include "contrib_ops/cuda/llm/fpA_intB_gemm_preprocessors.h"
 #include "contrib_ops/cuda/llm/common/cuda_runtime_utils.h"
+#include "contrib_ops/cuda/quantization/matmul_nbits_fp8_prefill.h"
 #include "contrib_ops/cuda/quantization/matmul_nbits_sm90_validation.h"
 #include "contrib_ops/cuda/quantization/matmul_nbits_tactic_cache.h"
 #endif
@@ -54,9 +55,7 @@ using namespace onnxruntime::cuda;
 
 namespace {
 
-#if USE_FPA_INTB_GEMM && defined(CUBLAS_VER_MAJOR) && \
-    (CUBLAS_VER_MAJOR > 12 || (CUBLAS_VER_MAJOR == 12 && CUBLAS_VER_MINOR >= 9))
-#define ORT_MATMUL_NBITS_FP8_PREFILL 1
+#if ORT_MATMUL_NBITS_FP8_PREFILL
 
 // Largest power of two (at most 256) that divides the address: cuBLASLt picks algorithms for the alignments it is told.
 uint32_t PointerAlignment(const void* p) {
@@ -1438,7 +1437,7 @@ template <typename T>
 Status MatMulNBits<T>::ComputeFp8Prefill(OpKernelContext* ctx, const void* a_data, void* out_data, int m, int n,
                                          int k, const void* weight, int chunk_m, bool& done) const {
   done = false;
-#ifdef ORT_MATMUL_NBITS_FP8_PREFILL
+#if ORT_MATMUL_NBITS_FP8_PREFILL
   namespace wo = onnxruntime::llm::kernels::fpA_intB_gemv;
   using CudaT = typename onnxruntime::cuda::OrtToCudaType<T>::type;
   const auto aligned16 = [](const void* p) { return reinterpret_cast<uintptr_t>(p) % 16 == 0; };

@@ -57,6 +57,7 @@
 #include "core/session/onnxruntime_run_options_config_keys.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
 
+#include "contrib_ops/cuda/quantization/matmul_nbits_fp8_prefill.h"
 #include "contrib_ops/cuda/quantization/matmul_nbits_workspace_estimate.h"
 
 #include "test/providers/cuda/test_cases/cuda_test_bridge.h"
@@ -1656,6 +1657,7 @@ TEST(MatMulNBitsWorkspace, Fp8PrefillScratchAgreementAcrossLevels) {
   const OpKernel* op_kernel = session.GetSessionState().GetKernel(mm_node->Index());
   ASSERT_NE(op_kernel, nullptr);
 
+  [[maybe_unused]] size_t requested_bytes = 0;  // for kRows
   for (const int64_t rows : {int64_t{511}, kRows, int64_t{4096}}) {
     SCOPED_TRACE("M=" + std::to_string(rows));
     const std::array<int64_t, 2> a_shape{rows, kE2eK};
@@ -1678,6 +1680,7 @@ TEST(MatMulNBitsWorkspace, Fp8PrefillScratchAgreementAcrossLevels) {
     ASSERT_STATUS_OK(op_kernel->DeclareWorkspaceRequirements(gsl::make_span(input_shapes), requirements));
     ASSERT_EQ(requirements.size(), 1u);
     EXPECT_EQ(requirements[0].size_bytes, expected);
+    if (rows == kRows) requested_bytes = expected;
   }
 
   // A = 1 and every weight = 1 give Y = K, exact in E4M3 and FP16.
@@ -1688,7 +1691,12 @@ TEST(MatMulNBitsWorkspace, Fp8PrefillScratchAgreementAcrossLevels) {
   feeds.emplace("A", a_value);
   std::vector<OrtValue> fetches;
   ASSERT_STATUS_OK(session.Run(feeds, std::vector<std::string>{"Y"}, &fetches));
+#if ORT_MATMUL_NBITS_FP8_PREFILL
   EXPECT_EQ(GetMatMulNBitsLastComputeWorkspaceBytes(op_kernel), fp8_bytes(kRows));
+#else
+  // Without the route the node runs an exact one, inside the scratch that the estimate still reserves for FP8.
+  EXPECT_LE(GetMatMulNBitsLastComputeWorkspaceBytes(op_kernel), requested_bytes);
+#endif
   ASSERT_EQ(fetches.size(), 1u);
   const Tensor& output = fetches[0].Get<Tensor>();
   ASSERT_EQ(output.Shape(), TensorShape({kRows, kE2eN}));
