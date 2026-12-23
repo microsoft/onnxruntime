@@ -181,9 +181,7 @@ def _remove_path(path):
         _unlink_file(path)
         return
     rmtree_kwargs = (
-        {"onexc": _remove_readonly_on_error}
-        if sys.version_info >= (3, 12)
-        else {"onerror": _remove_readonly_on_error}
+        {"onexc": _remove_readonly_on_error} if sys.version_info >= (3, 12) else {"onerror": _remove_readonly_on_error}
     )
     shutil.rmtree(target, **rmtree_kwargs)
 
