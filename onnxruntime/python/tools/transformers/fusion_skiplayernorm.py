@@ -93,9 +93,6 @@ class FusionSkipLayerNormalization(Fusion):
         if add in self.nodes_to_remove:
             return
 
-        # Root Mean Square Layer Normalization
-        simplified = node.op_type == "SimplifiedLayerNormalization"
-
         skip_index = 1  # default: add.input[1] is the skip
         _broadcast = False
 
@@ -155,11 +152,8 @@ class FusionSkipLayerNormalization(Fusion):
             self.nodes_to_remove.extend([add, node])
 
             input_index = 1 - skip_index
-            inputs = (
-                [add.input[input_index], add.input[skip_index], node.input[1], node.input[2]]
-                if not simplified
-                else [add.input[input_index], add.input[skip_index], node.input[1]]
-            )
+            # node.input[1:] is the scale and the bias, if there is one
+            inputs = [add.input[input_index], add.input[skip_index], *node.input[1:]]
             normalize_node = helper.make_node(
                 self.fused_op_type,
                 inputs=inputs,
