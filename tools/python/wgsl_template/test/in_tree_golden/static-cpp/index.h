@@ -13,7 +13,6 @@ struct TemplateParameter<"math/matmul_gemv.wgsl.template"> {
   using type = struct {
     const ShaderVariableHelper* var_a;
     const ShaderVariableHelper* var_b;
-    const ShaderVariableHelper* var_output;
   };
 };
 

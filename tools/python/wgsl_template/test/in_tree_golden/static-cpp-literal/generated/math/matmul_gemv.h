@@ -12,12 +12,11 @@ Status ApplyTemplate<"math/matmul_gemv.wgsl.template">(ShaderHelper& shader_help
   // Extract variables
   auto* __var_a = params.var_a;
   auto* __var_b = params.var_b;
-  auto* __var_output = params.var_output;
 
 //  1 | // Copyright (c) Microsoft Corporation. All rights reserved.
 //  2 | // Licensed under the MIT License.
 //  3 |
-//  4 | #use .getByOffset .setByOffset
+//  4 | #use .getByOffset
 //  5 |
 //  6 | var<workgroup> partials: array<vec4<f32>, workgroup_size_x * workgroup_size_y>;
 ss << "var<workgroup> partials: array<vec4<f32>, workgroup_size_x * workgroup_size_y>;\n";
@@ -85,10 +84,8 @@ ss << "    workgroupBarrier();\n";
 ss << "  }\n";
 // 36 |   if (local_id.y == 0u && n_vec < n_vec_count) {
 ss << "  if (local_id.y == 0u && n_vec < n_vec_count) {\n";
-// 37 |     output.setByOffset(row * n_vec_count + n_vec, output_value_t(partials[local_idx]));
-ss << "    ";
-ss << __var_output->SetByOffset("row * n_vec_count + n_vec", "output_value_t(partials[local_idx])");
-ss << ";\n";
+// 37 |     gemv_write(row * n_vec_count + n_vec, n_vec, partials[local_idx]);
+ss << "    gemv_write(row * n_vec_count + n_vec, n_vec, partials[local_idx]);\n";
 // 38 |   }
 ss << "  }\n";
 // 39 | }
