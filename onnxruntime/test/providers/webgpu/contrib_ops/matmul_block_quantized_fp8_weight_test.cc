@@ -133,7 +133,10 @@ TEST(MatMulBlockQuantizedFp8WeightTest, SubgroupIdIsOptInAndCacheKeyed) {
   const auto original_key = webgpu::CalculateProgramCacheKey(program, {}, {});
   webgpu::ShaderHelper ordinary_shader(program, program.Metadata(), context, {}, {}, 1, 1, 1);
   ASSERT_STATUS_OK(ordinary_shader.Init());
-  EXPECT_EQ(std::move(ordinary_shader.MainFunctionBody()).str().find("@builtin(subgroup_id)"), std::string::npos);
+  std::string ordinary_code;
+  std::vector<int> ordinary_ranks;
+  ASSERT_STATUS_OK(ordinary_shader.GenerateSourceCode(ordinary_code, ordinary_ranks));
+  EXPECT_EQ(ordinary_code.find("@builtin(subgroup_id)"), std::string::npos);
 
   program.SetUseSubgroupId(true);
   EXPECT_NE(original_key, webgpu::CalculateProgramCacheKey(program, {}, {}));
@@ -143,9 +146,11 @@ TEST(MatMulBlockQuantizedFp8WeightTest, SubgroupIdIsOptInAndCacheKeyed) {
   const auto status = matrix_shader.Init();
   EXPECT_EQ(status.IsOK(), supported);
   if (supported) {
-    const auto source = std::move(matrix_shader.MainFunctionBody()).str();
-    EXPECT_NE(source.find("@builtin(subgroup_id)"), std::string::npos);
-    EXPECT_NE(source.find("@builtin(num_subgroups)"), std::string::npos);
+    std::string matrix_code;
+    std::vector<int> matrix_ranks;
+    ASSERT_STATUS_OK(matrix_shader.GenerateSourceCode(matrix_code, matrix_ranks));
+    EXPECT_NE(matrix_code.find("@builtin(subgroup_id)"), std::string::npos);
+    EXPECT_NE(matrix_code.find("@builtin(num_subgroups)"), std::string::npos);
   }
   webgpu::WebGpuContextFactory::ReleaseContext(0);
 }

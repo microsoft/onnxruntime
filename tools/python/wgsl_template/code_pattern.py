@@ -166,6 +166,7 @@ _INDICES_HELPER_PATTERNS: list[tuple[str, CodePattern]] = [
             type="method",
             pattern=re.compile(r"\b([_a-zA-Z][_a-zA-Z0-9]*)\s*\.\s*(setByOffset)\s*\("),
             replace=[None, "SetByOffset"],
+            arg_types=["auto", "auto", "expression"],
         ),
     ),
     (
@@ -191,6 +192,7 @@ _INDICES_HELPER_PATTERNS: list[tuple[str, CodePattern]] = [
             type="method",
             pattern=re.compile(r"\b([_a-zA-Z][_a-zA-Z0-9]*)\s*\.\s*(getByOffset)\s*\("),
             replace=[None, "GetByOffset"],
+            arg_types=["auto", "expression"],
         ),
     ),
     (
@@ -206,6 +208,18 @@ _INDICES_HELPER_PATTERNS: list[tuple[str, CodePattern]] = [
 
 
 _PATTERN_MAP: dict[str, CodePattern] = dict(_BUILT_IN_PATTERNS + _INDICES_HELPER_PATTERNS)
+
+for _method, _replacement, _arity in (
+    ("atomicPointer", "AtomicPointer", 1),
+    ("subgroupMatrixLoad", "SubgroupMatrixLoad", 7),
+    ("subgroupMatrixStore", "SubgroupMatrixStore", 4),
+):
+    _PATTERN_MAP[f".{_method}"] = CodePattern(
+        type="method",
+        pattern=re.compile(rf"\b([_a-zA-Z][_a-zA-Z0-9]*)\s*\.\s*({_method})\s*\("),
+        replace=[None, _replacement],
+        arg_types=["string"] * _arity,
+    )
 
 
 # ----------------------------------------------------------------------

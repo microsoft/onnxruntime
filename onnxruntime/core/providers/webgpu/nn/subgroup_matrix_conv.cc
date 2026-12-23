@@ -113,6 +113,7 @@ namespace {
 // tile_k > 0 selects the staged template, which stages A and B in workgroup memory and
 // takes the subgroup grid; otherwise the direct template loads them from global memory.
 Status GenerateShaderCodeSubgroupMatrix(ShaderHelper& shader, const ShaderVariableHelper& input_src,
+                                        const ShaderVariableHelper& input_b,
                                         const SubgroupMatrixConfig& config,
                                         uint32_t sg_mat_count_m, uint32_t sg_mat_count_n,
                                         uint32_t split_k, uint32_t vec_size, bool b_is_hwio,
@@ -129,6 +130,7 @@ Status GenerateShaderCodeSubgroupMatrix(ShaderHelper& shader, const ShaderVariab
                                WGSL_TEMPLATE_PARAMETER(sg_mat_m, config.M),
                                WGSL_TEMPLATE_PARAMETER(sg_mat_n, config.N),
                                WGSL_TEMPLATE_PARAMETER(tile_k, tile_k),
+                               WGSL_TEMPLATE_VARIABLE(input_b, input_b),
                                WGSL_TEMPLATE_VARIABLE(input_src, input_src));
   }
   ORT_ENFORCE(sg_grid_m == 1 && sg_grid_n == 1, "The direct template runs one subgroup grid cell, got ",
@@ -142,6 +144,7 @@ Status GenerateShaderCodeSubgroupMatrix(ShaderHelper& shader, const ShaderVariab
                              WGSL_TEMPLATE_PARAMETER(sg_mat_n, config.N),
                              WGSL_TEMPLATE_PARAMETER(split_k, split_k),
                              WGSL_TEMPLATE_PARAMETER(vec_size, vec_size),
+                             WGSL_TEMPLATE_VARIABLE(input_b, input_b),
                              WGSL_TEMPLATE_VARIABLE(input_src, input_src));
 }
 
@@ -442,9 +445,10 @@ class SubgroupMatrixConvImpl final : public Conv<is_channels_last, is_fused>::Co
 
 Status SubgroupMatrixConvProgram::GenerateShaderCode(ShaderHelper& shader) const {
   const auto& input_src = shader.AddInput("input_src", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
-  shader.AddInput("input_b", ShaderUsage::UseUniform);
+  const auto& input_b = shader.AddInput("input_b", ShaderUsage::UseUniform);
+  const ShaderVariableHelper* bias = nullptr;
   if (has_bias_) {
-    shader.AddInput("bias", ShaderUsage::UseUniform);
+    bias = &shader.AddInput("bias", ShaderUsage::UseUniform);
   }
   const auto& output = shader.AddOutput(
       "output", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
@@ -457,7 +461,7 @@ Status SubgroupMatrixConvProgram::GenerateShaderCode(ShaderHelper& shader) const
       << "fn write_output(output_offset: u32, bias_offset: u32, value_in: output_value_t) {\n"
          "  var value = value_in;\n";
   if (has_bias_) {
-    additional_implementation << "  value += output_value_t(bias[bias_offset]);\n";
+    additional_implementation << "  value += output_value_t(" << bias->GetByOffset("bias_offset") << ");\n";
   }
   additional_implementation
       << "  " << GetActivationSnippet(activation_, "output_value_t", "output_element_t") << "\n"
@@ -466,7 +470,7 @@ Status SubgroupMatrixConvProgram::GenerateShaderCode(ShaderHelper& shader) const
 
   const auto& config = config_;
   if (config.Is(8, 16, 16) || config.Is(16, 16, 16)) {
-    return GenerateShaderCodeSubgroupMatrix(shader, input_src, config, sg_mat_count_m_, sg_mat_count_n_,
+    return GenerateShaderCodeSubgroupMatrix(shader, input_src, input_b, config, sg_mat_count_m_, sg_mat_count_n_,
                                             split_k_, vec_size_, b_is_hwio_, sg_grid_m_, sg_grid_n_,
                                             tile_k_);
   }

@@ -134,6 +134,14 @@ class SubgroupMatrixMatMulImplInternal final : public SubgroupMatrixMatMulImpl {
       return false;
     }
     const uint32_t n_b = needs_padded_b ? (N / n_align + 1) * n_align : N;
+    // Direct-load subgroupMatrixLoad requires single-segment bindings. Declining falls back to the
+    // generic kernel; for large-buffer perf, prefer the staged path (tile_k > 0) instead.
+    const uint64_t max_binding_size = context.DeviceLimits().maxStorageBufferBindingSize;
+    const uint64_t a_bytes = static_cast<uint64_t>(a->SizeInBytes());
+    const uint64_t b_bytes = uint64_t{batch} * K * n_b * sizeof(MLFloat16);
+    if (a_bytes > max_binding_size || b_bytes > max_binding_size) {
+      return false;
+    }
     return config.K != 0 && K % config.K == 0 &&
            M >= tiling->tile_m && n_b >= tiling->tile_n;
   }
@@ -377,8 +385,9 @@ SubgroupMatrixTilingSelector MakeIntelTilingSelector(const ComputeContextBase& c
 Status SubgroupMatrixMatMulProgram::GenerateShaderCode(ShaderHelper& shader) const {
   const auto& input_a = shader.AddInput("input_a", ShaderUsage::UseUniform);
   const auto& input_b = shader.AddInput("input_b", ShaderUsage::UseUniform);
+  const ShaderVariableHelper* bias = nullptr;
   if (has_bias_) {
-    shader.AddInput("bias", ShaderUsage::UseUniform);
+    bias = &shader.AddInput("bias", ShaderUsage::UseUniform);
   }
   const auto& output = shader.AddOutput(
       "output", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
@@ -388,7 +397,7 @@ Status SubgroupMatrixMatMulProgram::GenerateShaderCode(ShaderHelper& shader) con
       << "fn write_output(output_offset: u32, bias_offset: u32, value_in: output_value_t) {\n"
          "  var value = value_in;\n";
   if (has_bias_) {
-    additional_implementation << "  value += output_value_t(bias[bias_offset]);\n";
+    additional_implementation << "  value += output_value_t(" << bias->GetByOffset("bias_offset") << ");\n";
   }
   additional_implementation
       << "  " << GetActivationSnippet(activation_, "output_value_t", "output_element_t") << "\n"

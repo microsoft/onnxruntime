@@ -31,17 +31,20 @@ ONNX_OPERATOR_KERNEL_EX(MatMulNBits, kMSDomain, 1, kWebGpuExecutionProvider,
                         MatMulNBits);
 
 Status MatMulNBitsWideTileProgram::GenerateShaderCode(ShaderHelper& shader) const {
+  const ShaderVariableHelper* bias = nullptr;
+  const ShaderVariableHelper* weight_index_indirect = nullptr;
+  const ShaderVariableHelper* zero_points = nullptr;
   const auto& a = shader.AddInput("input_a", ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
   const auto& b = shader.AddInput("input_b", ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
   const auto& scales = shader.AddInput("scales", ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
   if (has_zero_points_) {
-    shader.AddInput("zero_points", ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
+    zero_points = &shader.AddInput("zero_points", ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
   }
   if (has_bias_) {
-    shader.AddInput("bias", ShaderUsage::UseUniform);
+    bias = &shader.AddInput("bias", ShaderUsage::UseUniform);
   }
   if (has_weight_idx_indirect_) {
-    shader.AddInput("weight_index_indirect", ShaderUsage::UseUniform);
+    weight_index_indirect = &shader.AddInput("weight_index_indirect", ShaderUsage::UseUniform);
   }
   if (has_qlora_up_) {
     const auto& lora_t = shader.AddInput("lora_t", ShaderUsage::UseElementTypeAlias);
@@ -64,22 +67,28 @@ Status MatMulNBitsWideTileProgram::GenerateShaderCode(ShaderHelper& shader) cons
       WGSL_TEMPLATE_PARAMETER(has_zero_points, has_zero_points_), WGSL_TEMPLATE_PARAMETER(nbits, nbits_),
       WGSL_TEMPLATE_PARAMETER(subgroup_min_size, subgroup_min_size_), WGSL_TEMPLATE_PARAMETER(tile_m, tile_m_),
       WGSL_TEMPLATE_PARAMETER(tile_n, tile_n_), WGSL_TEMPLATE_VARIABLE(a, a), WGSL_TEMPLATE_VARIABLE(b, b),
-      WGSL_TEMPLATE_VARIABLE(output, output), WGSL_TEMPLATE_VARIABLE(scales, scales));
+      WGSL_TEMPLATE_OPTIONAL_VARIABLE(bias, bias),
+      WGSL_TEMPLATE_VARIABLE(output, output), WGSL_TEMPLATE_VARIABLE(scales, scales),
+      WGSL_TEMPLATE_OPTIONAL_VARIABLE(weight_index_indirect, weight_index_indirect),
+      WGSL_TEMPLATE_OPTIONAL_VARIABLE(zero_points, zero_points));
 }
 
 // Uses the same K-parallel reduction strategy as DP4AMatMulNBitsKParallelProgram.
 Status MatMulNBitsProgram::GenerateShaderCode(ShaderHelper& shader) const {
+  const ShaderVariableHelper* bias = nullptr;
+  const ShaderVariableHelper* weight_index_indirect = nullptr;
+  const ShaderVariableHelper* zero_points = nullptr;
   const auto& a = shader.AddInput("input_a", ShaderUsage::UseValueTypeAlias);
   const auto& b = shader.AddInput("input_b");
   const auto& scales_b = shader.AddInput("scales_b");
   if (has_zero_points_) {
-    shader.AddInput("zero_points", ShaderUsage::UseUniform);
+    zero_points = &shader.AddInput("zero_points", ShaderUsage::UseUniform);
   }
   if (has_bias_) {
-    shader.AddInput("bias", ShaderUsage::UseUniform);
+    bias = &shader.AddInput("bias", ShaderUsage::UseUniform);
   }
   if (has_weight_idx_indirect_) {
-    shader.AddInput("weight_index_indirect", ShaderUsage::UseUniform);
+    weight_index_indirect = &shader.AddInput("weight_index_indirect", ShaderUsage::UseUniform);
   }
   if (has_qlora_up_) {
     const auto& lora_t = shader.AddInput("lora_t", ShaderUsage::UseElementTypeAlias);
@@ -116,19 +125,25 @@ Status MatMulNBitsProgram::GenerateShaderCode(ShaderHelper& shader) const {
       WGSL_TEMPLATE_PARAMETER(single_scale_weights, single_scale_weights_),
       WGSL_TEMPLATE_PARAMETER(sub_tile_count, sub_tile_count), WGSL_TEMPLATE_PARAMETER(tile_size, tile_size_),
       WGSL_TEMPLATE_PARAMETER(tile_size_k, tile_size_k), WGSL_TEMPLATE_PARAMETER(tile_size_k_vec, tile_size_k_vec),
-      WGSL_TEMPLATE_VARIABLE(a, a), WGSL_TEMPLATE_VARIABLE(b, b), WGSL_TEMPLATE_VARIABLE(output, output),
-      WGSL_TEMPLATE_VARIABLE(scales_b, scales_b));
+      WGSL_TEMPLATE_VARIABLE(a, a), WGSL_TEMPLATE_VARIABLE(b, b),
+      WGSL_TEMPLATE_OPTIONAL_VARIABLE(bias, bias),
+      WGSL_TEMPLATE_VARIABLE(output, output),
+      WGSL_TEMPLATE_VARIABLE(scales_b, scales_b),
+      WGSL_TEMPLATE_OPTIONAL_VARIABLE(weight_index_indirect, weight_index_indirect),
+      WGSL_TEMPLATE_OPTIONAL_VARIABLE(zero_points, zero_points));
 }
 
 Status MatMulNBitsSmallMProgram::GenerateShaderCode(ShaderHelper& shader) const {
+  const ShaderVariableHelper* bias = nullptr;
+  const ShaderVariableHelper* zero_points = nullptr;
   const auto& a = shader.AddInput("input_a", ShaderUsage::UseValueTypeAlias);
   const auto& b = shader.AddInput("input_b");
   const auto& scales_b = shader.AddInput("scales_b");
   if (has_zero_points_) {
-    shader.AddInput("zero_points", ShaderUsage::UseUniform);
+    zero_points = &shader.AddInput("zero_points", ShaderUsage::UseUniform);
   }
   if (has_bias_) {
-    shader.AddInput("bias", ShaderUsage::UseUniform);
+    bias = &shader.AddInput("bias", ShaderUsage::UseUniform);
   }
   const auto& output = shader.AddOutput("output", ShaderUsage::UseElementTypeAlias);
   ORT_RETURN_IF_NOT(WorkgroupSizeX() % lane_cols_ == 0, "workgroup size must be a multiple of lane_cols");
@@ -139,7 +154,9 @@ Status MatMulNBitsSmallMProgram::GenerateShaderCode(ShaderHelper& shader) const 
       WGSL_TEMPLATE_PARAMETER(has_zero_points, has_zero_points_), WGSL_TEMPLATE_PARAMETER(lane_cols, lane_cols_),
       WGSL_TEMPLATE_PARAMETER(n_bits, 4), WGSL_TEMPLATE_PARAMETER(output_type_i32, false),
       WGSL_TEMPLATE_PARAMETER(tile_m, tile_m_), WGSL_TEMPLATE_VARIABLE(a, a), WGSL_TEMPLATE_VARIABLE(b, b),
-      WGSL_TEMPLATE_VARIABLE(output, output), WGSL_TEMPLATE_VARIABLE(scales_b, scales_b));
+      WGSL_TEMPLATE_OPTIONAL_VARIABLE(bias, bias),
+      WGSL_TEMPLATE_VARIABLE(output, output), WGSL_TEMPLATE_VARIABLE(scales_b, scales_b),
+      WGSL_TEMPLATE_OPTIONAL_VARIABLE(zero_points, zero_points));
 }
 
 bool CanApplyWideTileMatMulNBits(uint32_t M,

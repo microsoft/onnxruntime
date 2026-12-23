@@ -53,17 +53,23 @@ class PrepackProgram final : public Program<PrepackProgram> {
 };
 
 Status PrepackProgram::GenerateShaderCode(ShaderHelper& shader) const {
-  shader.AddInput("input_a", ShaderUsage::UseUniform);
-  shader.AddOutput("output_a", ShaderUsage::UseUniform);
+  const auto& input_a = shader.AddInput("input_a", ShaderUsage::UseUniform);
+  const auto& output_a = shader.AddOutput("output_a", ShaderUsage::UseUniform);
   return WGSL_TEMPLATE_APPLY(shader, "quantization/subgroup_matrix_matmul_nbits_prepack.wgsl.template",
                              WGSL_TEMPLATE_PARAMETER(sg_mat_k, k_),
-                             WGSL_TEMPLATE_PARAMETER(sg_mat_m, m_));
+                             WGSL_TEMPLATE_PARAMETER(sg_mat_m, m_),
+                             WGSL_TEMPLATE_VARIABLE(input_a, input_a),
+                             WGSL_TEMPLATE_VARIABLE(output_a, output_a));
 }
 
 Status GenerateShaderCode16x16x16(ShaderHelper& shader,
+                                  const ShaderVariableHelper& a,
                                   const ShaderVariableHelper& b,
                                   const ShaderVariableHelper& scales_b,
                                   const ShaderVariableHelper& output,
+                                  const ShaderVariableHelper* zero_points,
+                                  const ShaderVariableHelper* bias,
+                                  const ShaderVariableHelper* weight_index_indirect,
                                   uint32_t nbits, const SubgroupMatrixConfig& config, uint32_t tile_size_m,
                                   uint32_t tile_size_n, uint32_t tile_size_k, bool has_zero_points, bool has_bias,
                                   bool has_weight_idx, bool has_weight_idx_indirect, bool has_qlora_up,
@@ -85,16 +91,25 @@ Status GenerateShaderCode16x16x16(ShaderHelper& shader,
                              WGSL_TEMPLATE_PARAMETER(tile_size_k, tile_size_k),
                              WGSL_TEMPLATE_PARAMETER(tile_size_m, tile_size_m),
                              WGSL_TEMPLATE_PARAMETER(tile_size_n, tile_size_n),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(bias, bias),
+                             WGSL_TEMPLATE_VARIABLE(input_a, a),
                              WGSL_TEMPLATE_VARIABLE(input_b, b),
                              WGSL_TEMPLATE_OPTIONAL_VARIABLE(lora_t, lora_t),
                              WGSL_TEMPLATE_VARIABLE(output, output),
-                             WGSL_TEMPLATE_VARIABLE(scales_b, scales_b));
+                             WGSL_TEMPLATE_VARIABLE(scales_b, scales_b),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(weight_index_indirect, weight_index_indirect),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(zero_points, zero_points));
 }
 
 Status GenerateShaderCode8x16x16(ShaderHelper& shader,
+                                 const ShaderVariableHelper& a,
                                  const ShaderVariableHelper& b,
                                  const ShaderVariableHelper& scales_b,
                                  const ShaderVariableHelper& output,
+                                 const ShaderVariableHelper* zero_points,
+                                 const ShaderVariableHelper* bias,
+                                 const ShaderVariableHelper* weight_index_indirect,
+                                 const ShaderVariableHelper* tail_output,
                                  uint32_t nbits, const SubgroupMatrixConfig& config, bool has_zero_points, bool has_bias,
                                  bool has_weight_idx, bool has_weight_idx_indirect, bool has_qlora_up,
                                  uint32_t tile_m, uint32_t tile_n, uint32_t tile_k, bool has_tail_buffer,
@@ -115,15 +130,23 @@ Status GenerateShaderCode8x16x16(ShaderHelper& shader,
                              WGSL_TEMPLATE_PARAMETER(tile_k, tile_k),
                              WGSL_TEMPLATE_PARAMETER(tile_m, tile_m),
                              WGSL_TEMPLATE_PARAMETER(tile_n, tile_n),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(bias, bias),
+                             WGSL_TEMPLATE_VARIABLE(input_a, a),
                              WGSL_TEMPLATE_VARIABLE(input_b, b),
                              WGSL_TEMPLATE_OPTIONAL_VARIABLE(lora_t, lora_t),
                              WGSL_TEMPLATE_VARIABLE(output, output),
-                             WGSL_TEMPLATE_VARIABLE(scales_b, scales_b));
+                             WGSL_TEMPLATE_VARIABLE(scales_b, scales_b),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(tail_output, tail_output),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(weight_index_indirect, weight_index_indirect),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(zero_points, zero_points));
 }
 
 Status GenerateShaderCode8x8x8(ShaderHelper& shader, const ShaderVariableHelper& a, const ShaderVariableHelper& b,
                                const ShaderVariableHelper& scales_b,
-                               const ShaderVariableHelper& output, uint32_t nbits, bool has_zero_points, bool has_bias,
+                               const ShaderVariableHelper& output, const ShaderVariableHelper* zero_points,
+                               const ShaderVariableHelper* bias,
+                               const ShaderVariableHelper* weight_index_indirect,
+                               uint32_t nbits, bool has_zero_points, bool has_bias,
                                bool has_weight_idx, bool has_weight_idx_indirect, bool has_qlora_up,
                                bool split_k, const ShaderVariableHelper* lora_t) {
   return WGSL_TEMPLATE_APPLY(shader, "quantization/subgroup_matrix_matmul_nbits_8x8x8.wgsl.template",
@@ -140,13 +163,16 @@ Status GenerateShaderCode8x8x8(ShaderHelper& shader, const ShaderVariableHelper&
                              WGSL_TEMPLATE_VARIABLE(b, b),
                              WGSL_TEMPLATE_OPTIONAL_VARIABLE(b1, nullptr),
                              WGSL_TEMPLATE_OPTIONAL_VARIABLE(b2, nullptr),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(bias, bias),
                              WGSL_TEMPLATE_OPTIONAL_VARIABLE(lora_t, lora_t),
                              WGSL_TEMPLATE_VARIABLE(output, output),
                              WGSL_TEMPLATE_OPTIONAL_VARIABLE(output1, nullptr),
                              WGSL_TEMPLATE_OPTIONAL_VARIABLE(output2, nullptr),
                              WGSL_TEMPLATE_VARIABLE(scales_b, scales_b),
                              WGSL_TEMPLATE_OPTIONAL_VARIABLE(scales_b1, nullptr),
-                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(scales_b2, nullptr));
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(scales_b2, nullptr),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(weight_index_indirect, weight_index_indirect),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(zero_points, zero_points));
 }
 
 Status SubgroupMatrixMatMulNBitsProgram::GenerateShaderCode(ShaderHelper& shader) const {
@@ -154,14 +180,17 @@ Status SubgroupMatrixMatMulNBitsProgram::GenerateShaderCode(ShaderHelper& shader
                                                  ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
   const auto& b = shader.AddInput("input_b", ShaderUsage::UseUniform);
   const auto& scales_b = shader.AddInput("scales_b", ShaderUsage::UseUniform);
+  const ShaderVariableHelper* zero_points = nullptr;
   if (has_zero_points_) {
-    shader.AddInput("zero_points", ShaderUsage::UseUniform);
+    zero_points = &shader.AddInput("zero_points", ShaderUsage::UseUniform);
   }
+  const ShaderVariableHelper* bias = nullptr;
   if (has_bias_) {
-    shader.AddInput("bias", ShaderUsage::UseUniform);
+    bias = &shader.AddInput("bias", ShaderUsage::UseUniform);
   }
+  const ShaderVariableHelper* weight_index_indirect = nullptr;
   if (has_weight_idx_indirect_) {
-    shader.AddInput("weight_index_indirect", ShaderUsage::UseUniform);
+    weight_index_indirect = &shader.AddInput("weight_index_indirect", ShaderUsage::UseUniform);
   }
   const ShaderVariableHelper* lora_t = nullptr;
   if (has_qlora_up_) {
@@ -171,22 +200,24 @@ Status SubgroupMatrixMatMulNBitsProgram::GenerateShaderCode(ShaderHelper& shader
     ORT_RETURN_IF_ERROR(GenerateQLoRAUp(shader, *lora_t, lora_b, lora_b_scales, false));
   }
   const auto& output = shader.AddOutput("output", ShaderUsage::UseUniform | ShaderUsage::UseElementTypeAlias);
+  const ShaderVariableHelper* tail_output = nullptr;
   if (has_tail_buffer_) {
-    shader.AddOutput("tail_output", ShaderUsage::None);
+    tail_output = &shader.AddOutput("tail_output", ShaderUsage::None);
   }
 
   if (config_.Is(8, 8, 8)) {
     ORT_ENFORCE(config_.resultComponentType == wgpu::SubgroupMatrixComponentType::F32);
-    return GenerateShaderCode8x8x8(shader, a, b, scales_b, output, nbits_,
+    return GenerateShaderCode8x8x8(shader, a, b, scales_b, output, zero_points, bias, weight_index_indirect, nbits_,
                                    has_zero_points_, has_bias_,
                                    has_weight_idx_, has_weight_idx_indirect_, has_qlora_up_, split_k_, lora_t);
   } else if (config_.Is(8, 16, 16)) {
-    return GenerateShaderCode8x16x16(shader, b, scales_b, output, nbits_, config_, has_zero_points_, has_bias_,
+    return GenerateShaderCode8x16x16(shader, a, b, scales_b, output, zero_points, bias, weight_index_indirect,
+                                     tail_output, nbits_, config_, has_zero_points_, has_bias_,
                                      has_weight_idx_, has_weight_idx_indirect_, has_qlora_up_, tile_m_, tile_n_,
                                      tile_k_, has_tail_buffer_, lora_t);
   } else if (config_.Is(16, 16, 16)) {
-    return GenerateShaderCode16x16x16(shader, b, scales_b, output, nbits_, config_, tile_m_,
-                                      tile_n_, tile_k_,
+    return GenerateShaderCode16x16x16(shader, a, b, scales_b, output, zero_points, bias, weight_index_indirect, nbits_,
+                                      config_, tile_m_, tile_n_, tile_k_,
                                       has_zero_points_, has_bias_, has_weight_idx_,
                                       has_weight_idx_indirect_, has_qlora_up_, lora_t);
   } else {
@@ -232,11 +263,13 @@ class SubgroupMatrixQLoRADown16x16Program final : public Program<SubgroupMatrixQ
  public:
   SubgroupMatrixQLoRADown16x16Program() : Program{"SubgroupMatrixQLoRADown16x16"} {}
   Status GenerateShaderCode(ShaderHelper& shader) const override {
-    shader.AddInput("input_a", ShaderUsage::None);
+    const auto& input_a = shader.AddInput("input_a", ShaderUsage::None);
     const auto& weights = shader.AddInput("weights", ShaderUsage::None);
     const auto& scales = shader.AddInput("scales", ShaderUsage::None);
-    shader.AddOutput("partials", ShaderUsage::None);
+    const auto& partials = shader.AddOutput("partials", ShaderUsage::None);
     return WGSL_TEMPLATE_APPLY(shader, "quantization/subgroup_matrix_qlora_down_16x16x16.wgsl.template",
+                               WGSL_TEMPLATE_VARIABLE(input_a, input_a),
+                               WGSL_TEMPLATE_VARIABLE(partials, partials),
                                WGSL_TEMPLATE_VARIABLE(scales, scales),
                                WGSL_TEMPLATE_VARIABLE(weights, weights));
   }
@@ -276,13 +309,16 @@ class SubgroupMatrixMatMulNBitsBatchedDownProgram final
                                WGSL_TEMPLATE_VARIABLE(b, b),
                                WGSL_TEMPLATE_VARIABLE(b1, b1),
                                WGSL_TEMPLATE_VARIABLE(b2, b2),
+                               WGSL_TEMPLATE_OPTIONAL_VARIABLE(bias, nullptr),
                                WGSL_TEMPLATE_OPTIONAL_VARIABLE(lora_t, nullptr),
                                WGSL_TEMPLATE_VARIABLE(output, output),
                                WGSL_TEMPLATE_VARIABLE(output1, output1),
                                WGSL_TEMPLATE_VARIABLE(output2, output2),
                                WGSL_TEMPLATE_VARIABLE(scales_b, scales_b),
                                WGSL_TEMPLATE_VARIABLE(scales_b1, scales_b1),
-                               WGSL_TEMPLATE_VARIABLE(scales_b2, scales_b2));
+                               WGSL_TEMPLATE_VARIABLE(scales_b2, scales_b2),
+                               WGSL_TEMPLATE_OPTIONAL_VARIABLE(weight_index_indirect, nullptr),
+                               WGSL_TEMPLATE_OPTIONAL_VARIABLE(zero_points, nullptr));
   }
   WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES(
       {"M", ProgramUniformVariableDataType::Uint32},
@@ -747,7 +783,30 @@ bool CanApplySubgroupMatrixMatMulNBits(onnxruntime::webgpu::ComputeContext& cont
                   {kF16, kF16, 8, 16, 16, 32, true},
                   kF16ToF32});
   }
-  return config.has_value();
+  if (!config.has_value()) {
+    return false;
+  }
+
+  // 8x16x16 and 16x16x16 use subgroupMatrixLoad/Store on A, output, and tail_output, requiring
+  // single-segment bindings. Declining skips subgroup-matrix; for large-buffer perf, stage via
+  // workgroup memory (like 8x8x8) to support segmented bindings.
+  if (!config->Is(8, 8, 8) && M != std::numeric_limits<uint32_t>::max()) {
+    const uint64_t max_binding_size = context.DeviceLimits().maxStorageBufferBindingSize;
+    const uint64_t element_size = is_fp16 ? sizeof(MLFloat16) : sizeof(float);
+    // Check the worst-case row-tile padding (no-bias selects tiles at least as large as with-bias).
+    const auto tiling = SelectMatMulNBitsTiling(*config, M, N, K, /*has_bias=*/false);
+    const uint64_t a_rows = config->needsPrepack ? CeilDiv(uint64_t{M}, uint64_t{tiling.m}) * tiling.m : uint64_t{M};
+    const uint64_t a_bytes = a_rows * K * element_size;
+    const uint64_t y_bytes = uint64_t{M} * N * element_size;
+    const uint64_t tail_bytes = (config->Is(8, 16, 16) && M % tiling.m != 0)
+                                    ? uint64_t{tiling.m} * N * element_size
+                                    : 0;
+    if (a_bytes > max_binding_size || y_bytes > max_binding_size || tail_bytes > max_binding_size) {
+      config.reset();
+      return false;
+    }
+  }
+  return true;
 }
 }  // namespace webgpu
 }  // namespace contrib

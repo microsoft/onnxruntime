@@ -36,6 +36,9 @@ struct TemplateParameter<"math/subgroup_matrix_gemm_8x16x16.wgsl.template"> {
     int param_split_k;
     int param_trans_a;
     int param_trans_b;
+    const ShaderVariableHelper* var_input_a;
+    const ShaderVariableHelper* var_input_b;
+    const ShaderVariableHelper* var_input_c;
     const ShaderVariableHelper* var_output;
   };
 };
@@ -130,6 +133,7 @@ struct TemplateParameter<"nn/im2col_matmul.wgsl.template"> {
     int param_tile_n;
     int param_use_subgroup;
     int param_vec_size;
+    const ShaderVariableHelper* var_bias;
     const ShaderVariableHelper* var_output;
     const ShaderVariableHelper* var_src;
     const ShaderVariableHelper* var_weight;
@@ -182,6 +186,7 @@ struct TemplateParameter<"nn/subgroup_matrix_conv_8x16x16.wgsl.template"> {
     int param_sg_mat_n;
     int param_split_k;
     int param_vec_size;
+    const ShaderVariableHelper* var_input_b;
     const ShaderVariableHelper* var_input_src;
   };
 };
@@ -205,6 +210,7 @@ struct TemplateParameter<"nn/subgroup_matrix_conv_staged_8x16x16.wgsl.template">
     int param_sg_mat_m;
     int param_sg_mat_n;
     int param_tile_k;
+    const ShaderVariableHelper* var_input_b;
     const ShaderVariableHelper* var_input_src;
   };
 };
@@ -237,6 +243,7 @@ struct TemplateParameter<"tensor/pad.wgsl.template"> {
     int param_dim_value_zero;
     int param_is_float16;
     int param_pad_mode;
+    const ShaderVariableHelper* var_data;
     const ShaderVariableHelper* var_output;
   };
 };

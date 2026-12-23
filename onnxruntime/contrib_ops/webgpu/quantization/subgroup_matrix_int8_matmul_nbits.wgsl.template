@@ -35,7 +35,7 @@
 #param tile_m
 #param tile_n
 
-#use .getByOffset .setByOffset
+#use .getByOffset .setByOffset .subgroupMatrixLoad
 
 // mm_read_zero returns the zero point of a column as i32 (output_type_i32).
 #include "quantization/matmul_nbits_zero_pt.wgsl.template"
@@ -143,9 +143,7 @@ $MAIN {
 
     for (var sg_mat_k_idx = 0u; sg_mat_k_idx < kSgMatCountK; sg_mat_k_idx++) {
       for (var i = 0u; i < kSgMatPerSgM; i++) {
-        sg_mat_a[i] = subgroupMatrixLoad<SgMatLeft, row_major>(&input_a,
-                                                               sg_mat_offset_a + i * a_row_block_words,
-                                                               kWordsPerSgMatK);
+        sg_mat_a[i] = input_a.subgroupMatrixLoad(SgMatLeft, row_major, sg_mat_offset_a + i * a_row_block_words, kWordsPerSgMatK);
       }
       sg_mat_offset_a += kSgMatLeftWords;
 
@@ -180,16 +178,16 @@ $MAIN {
       if (row < uniforms.M && col < uniforms.N) {
         var sum = result_i32[i];
 #if has_a_row_sums
-        sum -= (read_zero(col) - 128) * row_sums_a[row];
+        sum -= (read_zero(col) - 128) * row_sums_a.getByOffset(row);
 #endif
         // Applying the smaller scale first keeps the intermediate in range unless a scale is subnormal or the
         // result overflows.
-        let scale_a = scales_a[row];
+        let scale_a = scales_a.getByOffset(row);
         let scale_b = f32(scales_b.getByOffset(col));
         let a_first = abs(scale_a) < abs(scale_b);
         var value = f32(sum) * select(scale_b, scale_a, a_first) * select(scale_a, scale_b, a_first);
 #if has_bias
-        value += f32(bias[col]);
+        value += f32(bias.getByOffset(col));
 #endif
         output.setByOffset(row * uniforms.N + col, output_element_t(value));
       }
