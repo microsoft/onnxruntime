@@ -1039,6 +1039,72 @@ class TestPagedAttentionInt4(unittest.TestCase):
                                         cache_dtype=cache_dtype,
                                     )
 
+    def check_gqa_matches_portable(self, model, feeds):
+        outputs = []
+        for enabled, kernel in (("0", "DECODER_ATTENTION"), ("1", "GQA_TC_DECODE")):
+            with patch.dict(os.environ, {"ORT_ENABLE_XQA": enabled, "ORT_PAGED_GQA_DECODE": enabled}):
+                outputs.append(run_with_kernel(model, feeds, kernel)[0])
+        portable, actual = outputs
+        self.assertTrue(np.isfinite(actual["output"].astype(np.float32)).all())
+        np.testing.assert_allclose(
+            actual["output"].astype(np.float32), portable["output"].astype(np.float32), atol=6e-3, rtol=5e-3
+        )
+        for name in ("key_cache_out", "value_cache_out"):
+            np.testing.assert_array_equal(actual[name], portable[name])
+
+    @unittest.skipUnless(has_sm80_cuda(), "The GQA decode kernel requires an SM80 or newer GPU")
+    def test_bf16_gqa_tc_decode_tree(self):
+        # Tree verification steps run on the split-KV kernel for INT4 caches too, which have no XQA kernel for these shapes.
+        rng = np.random.default_rng(11)
+        for cache_dtype in (np.uint8, np.int8):
+            for heads in (16, 32):
+                for window in (-1, 3):
+                    with self.subTest(cache_dtype=cache_dtype, heads=heads, window=window):
+                        lengths = (16, 5)
+                        model, feeds, _ = make_case(
+                            width=128,
+                            heads=heads,
+                            kv_heads=2,
+                            lengths=lengths,
+                            past=(513, 138),
+                            block_size=128,
+                            window=window,
+                            activation_dtype=ml_dtypes.bfloat16,
+                            cache_dtype=cache_dtype,
+                        )
+                        node = model.graph.node[0]
+                        node.input.extend([""] * (24 - len(node.input)))
+                        node.input[23] = "tree_parent_ids"
+                        parents = [
+                            -1 if offset == 0 else int(rng.integers(0, offset))
+                            for length in lengths
+                            for offset in range(length)
+                        ]
+                        replace_input(model, feeds, "tree_parent_ids", np.array(parents, dtype=np.int32))
+                        self.check_gqa_matches_portable(model, feeds)
+
+    @unittest.skipUnless(has_sm80_cuda(), "The GQA decode kernel requires an SM80 or newer GPU")
+    def test_bf16_gqa_tc_decode_query_beyond_fp16_range(self):
+        # The kernel multiplies in FP16: one query head is finite in BF16 only, the others must keep their precision.
+        for cache_dtype in (np.uint8, np.int8):
+            for lengths in ((1, 1), (9, 2)):
+                with self.subTest(cache_dtype=cache_dtype, lengths=lengths):
+                    heads = 32
+                    model, feeds, _ = make_case(
+                        width=128,
+                        heads=heads,
+                        kv_heads=2,
+                        lengths=lengths,
+                        past=(513, 138),
+                        block_size=128,
+                        activation_dtype=ml_dtypes.bfloat16,
+                        cache_dtype=cache_dtype,
+                    )
+                    query = feeds["query"].astype(np.float32).reshape(-1, heads, 128)
+                    query[:, 5] *= 2.0**22 / np.abs(query[:, 5]).max()
+                    feeds["query"] = query.astype(ml_dtypes.bfloat16).reshape(feeds["query"].shape)
+                    self.check_gqa_matches_portable(model, feeds)
+
     @unittest.skipUnless(has_sm80_cuda(), "The GQA decode kernel requires an SM80 or newer GPU")
     def test_bf16_vectorized_qk_prologue_is_bitwise_identical(self):
         # The vectorized QK-Norm / RoPE prologue (BFloat16, head size 128) reproduces the per-head kernel bit for bit:

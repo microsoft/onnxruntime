@@ -1339,7 +1339,7 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
          gqa_tree_step || (native_spec_xqa_eligible && group_size == 6)) &&
         ((parameters.head_size == 256) ||
          (parameters.head_size == 128 && parameters.is_causal &&
-          (kIsInt8Cache || bf16_int4_spec_xqa_eligible || gqa_without_xqa))) &&
+          (kIsInt8Cache || bf16_int4_spec_xqa_eligible || gqa_without_xqa || gqa_tree_step))) &&
         max_query_len_bound > 1 && max_query_len_bound <= xqa_spec_dec_max_query_len;
     const bool portable_spec_dec_candidate =
         (has_metadata_bounds ? (max_query_len_bound > 1 && max_query_len_bound <= portable_spec_dec_max_query_len)

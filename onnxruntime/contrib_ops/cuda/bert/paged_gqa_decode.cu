@@ -66,10 +66,27 @@ __device__ __forceinline__ uint32_t Word(const uint4& v, int i) {
   return i == 0 ? v.x : (i == 1 ? v.y : (i == 2 ? v.z : v.w));
 }
 
-__device__ __forceinline__ uint32_t Bf16PairToHalf2(uint32_t v) {
-  const __nv_bfloat162 b = *reinterpret_cast<const __nv_bfloat162*>(&v);
-  const half2 h = __float22half2_rn(__bfloat1622float2(b));
+__device__ __forceinline__ uint32_t Bf16PairToHalf2(uint32_t v, float inv_divisor) {
+  const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v));
+  const half2 h = __floats2half2_rn(f.x * inv_divisor, f.y * inv_divisor);
   return *reinterpret_cast<const uint32_t*>(&h);
+}
+
+__device__ __forceinline__ float Bf16x8MaxAbs(const uint4& v) {
+  float m = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const uint32_t w = Word(v, i);
+    const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w));
+    m = fmaxf(m, fmaxf(fabsf(f.x), fabsf(f.y)));
+  }
+  return m;
+}
+
+// Divisor that keeps a query row with this largest magnitude inside FP16's range; the row's scores are multiplied by it
+// again. 1 (bit-exact conversion) up to 32768.
+__device__ __forceinline__ float QueryRowDivisor(float max_abs) {
+  return max_abs > 32768.0f && isfinite(max_abs) ? max_abs * (1.0f / 32768.0f) : 1.0f;
 }
 
 __device__ __forceinline__ uint32_t FloatsToHalf2(float a, float b) {
@@ -315,25 +332,46 @@ __global__ void __launch_bounds__(kThreads, 2) PagedGqaDecodeKernel(const PagedG
   // k-step kt maps the MMA k indices {2t, 2t+1, 2t+8, 2t+9} to dimensions 32 t + 4 kt + {0, 1, 2, 3}. K uses the same
   // order, so each lane reads its 32 key dimensions with two 16-byte loads (one for INT4).
   uint32_t qf[8][4];
+  float qk_scale0 = qk_scale, qk_scale1 = qk_scale;  // of rows g and g + 8
   {
     const int64_t row_base = static_cast<int64_t>(range.token) * p.num_heads + static_cast<int64_t>(hk) * group;
     const bool valid0 = g < group;
     const bool valid1 = g + 8 < group;
     const uint4* q0 = reinterpret_cast<const uint4*>(p.query + (row_base + g) * kHead + 32 * t);
     const uint4* q1 = reinterpret_cast<const uint4*>(p.query + (row_base + g + 8) * kHead + 32 * t);
+    // Not __ldg: Q's producer may still be running before PdlWait(), and ptxas may hoist read-only loads above it.
+    uint4 a[4], bb[4];
+    float max0 = 0.0f, max1 = 0.0f;
 #pragma unroll
     for (int c = 0; c < 4; ++c) {
-      const uint4 a = valid0 ? __ldg(q0 + c) : make_uint4(0u, 0u, 0u, 0u);
-      const uint4 bb = valid1 ? __ldg(q1 + c) : make_uint4(0u, 0u, 0u, 0u);
+      a[c] = valid0 ? q0[c] : make_uint4(0u, 0u, 0u, 0u);
+      bb[c] = valid1 ? q1[c] : make_uint4(0u, 0u, 0u, 0u);
+    }
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+      max0 = fmaxf(max0, Bf16x8MaxAbs(a[c]));
+      max1 = fmaxf(max1, Bf16x8MaxAbs(bb[c]));
+    }
+#pragma unroll
+    for (int off = 1; off < 4; off <<= 1) {
+      max0 = fmaxf(max0, __shfl_xor_sync(0xffffffffu, max0, off));
+      max1 = fmaxf(max1, __shfl_xor_sync(0xffffffffu, max1, off));
+    }
+    const float divisor0 = QueryRowDivisor(max0), divisor1 = QueryRowDivisor(max1);
+    const float inv0 = 1.0f / divisor0, inv1 = 1.0f / divisor1;
+    qk_scale0 *= divisor0;
+    qk_scale1 *= divisor1;
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
       // Chunk c holds 8 dims = k-steps 2c and 2c + 1 (4 dims each).
-      qf[2 * c][0] = Bf16PairToHalf2(a.x);
-      qf[2 * c][2] = Bf16PairToHalf2(a.y);
-      qf[2 * c + 1][0] = Bf16PairToHalf2(a.z);
-      qf[2 * c + 1][2] = Bf16PairToHalf2(a.w);
-      qf[2 * c][1] = Bf16PairToHalf2(bb.x);
-      qf[2 * c][3] = Bf16PairToHalf2(bb.y);
-      qf[2 * c + 1][1] = Bf16PairToHalf2(bb.z);
-      qf[2 * c + 1][3] = Bf16PairToHalf2(bb.w);
+      qf[2 * c][0] = Bf16PairToHalf2(a[c].x, inv0);
+      qf[2 * c][2] = Bf16PairToHalf2(a[c].y, inv0);
+      qf[2 * c + 1][0] = Bf16PairToHalf2(a[c].z, inv0);
+      qf[2 * c + 1][2] = Bf16PairToHalf2(a[c].w, inv0);
+      qf[2 * c][1] = Bf16PairToHalf2(bb[c].x, inv1);
+      qf[2 * c][3] = Bf16PairToHalf2(bb[c].y, inv1);
+      qf[2 * c + 1][1] = Bf16PairToHalf2(bb[c].z, inv1);
+      qf[2 * c + 1][3] = Bf16PairToHalf2(bb[c].w, inv1);
     }
   }
 
@@ -435,8 +473,8 @@ __global__ void __launch_bounds__(kThreads, 2) PagedGqaDecodeKernel(const PagedG
         const int rel = pos - range.step_begin;  // < 32 for every key of the step (hi <= past + 32)
         const bool ok = page_ok && pos >= range.lo && pos < range.hi &&
                         (rel < 0 || ((range.step_mask >> rel) & 1u) != 0);
-        s[nt][c] = ok ? s[nt][c] * qk_scale : -INFINITY;
-        s[nt][2 + c] = ok ? s[nt][2 + c] * qk_scale : -INFINITY;
+        s[nt][c] = ok ? s[nt][c] * qk_scale0 : -INFINITY;
+        s[nt][2 + c] = ok ? s[nt][2 + c] * qk_scale1 : -INFINITY;
         tile_max0 = fmaxf(tile_max0, s[nt][c]);
         tile_max1 = fmaxf(tile_max1, s[nt][2 + c]);
       }
