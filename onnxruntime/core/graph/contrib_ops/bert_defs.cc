@@ -6981,6 +6981,10 @@ written by a node of the same graph run: the CUDA kernel reads them while the pr
 The CUDA implementation computes a sequence of at most 8 tokens with head sizes 128, a 4-tap convolution and 16-bit T
 in one kernel on sm_90 and newer, with the arithmetic of the staged decode kernel of GatedDeltaNet (which GatedDeltaNet
 runs for 16 query/key heads and 48 value heads at batch size 1); other shapes run the composition's kernels.
+
+bfloat16 sequences of at least 32 tokens with the same head sizes also run in one kernel when the session sets
+ep.cuda.gated_delta_net_bf16_precision to bf16. It has the operand precision of GatedDeltaNet in that mode, but does not
+round the convolution and recurrence outputs in between.
 )DOC";
 
 ONNX_MS_OPERATOR_SET_SCHEMA(

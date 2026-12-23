@@ -9,6 +9,9 @@ kernel (at most 8 tokens, head sizes 128, 16-bit types) runs the recurrence of G
 which the composition runs for the Qwen3.8 geometry at batch 1, so that is bit-identical too. Other geometries run
 GatedDeltaNet's warp kernel, which sums the rows of a state column in another order: there the recurrence results
 match within rounding errors and everything else is bit-identical. A float64 NumPy reference checks the composition.
+
+Prompt chunks of bfloat16 have a kernel of their own when the session asks for bf16 operands. It rounds other intermediate
+results than the composition does, so the NumPy reference checks it.
 """
 
 import unittest
@@ -610,6 +613,64 @@ class TestGatedDeltaNetMixer(unittest.TestCase):
     def _run(self, session, feeds):
         names = [o.name for o in session.get_outputs()]
         return dict(zip(names, session.run(names, feeds), strict=True))
+
+    def test_bf16_prompt_matches_numpy_reference(self):
+        bf16 = TensorProto.BFLOAT16
+        for geo, batch, seq_len, transpose, activation, with_bias, combined, counts in (
+            (_Geometry(2, 4), 1, 32, True, "sigmoid", False, True, [0]),
+            (_Geometry(2, 6), 2, 37, False, "silu", True, False, [5, 0]),
+            (_Geometry(3, 3, state_length=3), 1, 130, True, "sigmoid", True, True, [9]),
+        ):
+            with self.subTest(heads=(geo.hk, geo.hv), batch=batch, seq_len=seq_len):
+                capacity = 8
+                args = (geo, batch, seq_len, bf16, capacity, transpose, activation, with_bias, combined, False)
+                feeds = _make_feeds(
+                    geo,
+                    batch,
+                    seq_len,
+                    bf16,
+                    capacity,
+                    with_bias,
+                    combined,
+                    False,
+                    np.random.default_rng(seq_len),
+                    counts,
+                )
+                got = self._run(self._bf16_session(_build_model(*args, fused=True)), feeds)
+                output, state = _numpy_reference(geo, feeds, bf16, transpose, activation)
+                np.testing.assert_allclose(got["output_f32"], output, rtol=3e-2, atol=3e-2)
+                np.testing.assert_allclose(got["present_recurrent_state"], state, rtol=1e-2, atol=5e-3)
+                # The convolution states are copies, and the transitions are those of the composition.
+                want = self._run(self._bf16_session(_build_model(*args, fused=False)), feeds)
+                for name in ("present_conv_state_f32", "conv_state_update_f32"):
+                    np.testing.assert_array_equal(got[name], want[name], err_msg=name)
+                for b in range(batch):
+                    n = min(counts[b], capacity)
+                    offset = 0
+                    for width in (geo.hv, geo.key_width, geo.value_width):
+                        section = slice(offset, offset + n * width)
+                        np.testing.assert_allclose(
+                            got["recurrent_state_update"][b][section],
+                            want["recurrent_state_update"][b][section],
+                            rtol=1e-2,
+                            atol=1e-2,
+                        )
+                        offset += capacity * width
+
+    def test_bf16_prompt_with_strong_decay_and_large_state(self):
+        # The products of a chunk underflow or start from large states; neither may show in the normalized output.
+        geo, seq_len, bf16 = _Geometry(2, 4), 70, TensorProto.BFLOAT16
+        session = self._bf16_session(
+            _build_model(geo, 1, seq_len, bf16, 0, True, "sigmoid", False, True, False, fused=True)
+        )
+        for a_log, state_scale in ((4.0, 1.0), (-6.0, 1e4), (4.0, 1e20)):
+            with self.subTest(a_log=a_log, state_scale=state_scale):
+                feeds = _make_feeds(geo, 1, seq_len, bf16, 0, False, True, False, np.random.default_rng(3))
+                feeds["a_log"][:] = a_log
+                feeds["past_recurrent_state"] *= state_scale
+                got = self._run(session, feeds)
+                output, _ = _numpy_reference(geo, feeds, bf16, True, "sigmoid")
+                np.testing.assert_allclose(got["output_f32"], output, rtol=5e-2, atol=5e-2)
 
     def test_deferred_state_updates(self):
         # Applying the first n captured transitions at the start of the next call equals running that call from the
