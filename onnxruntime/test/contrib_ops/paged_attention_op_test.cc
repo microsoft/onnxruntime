@@ -1109,7 +1109,8 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
         const int new_slot = past_seqlens_data[b] + local_token;
         // A tree token sees its ancestors among the new tokens. As in the kernels, a parent outside
         // [0, cur) ends the walk, which makes it a root, and the walk stops after 32 steps. Its logical
-        // position, which ends its sliding window, is past + depth.
+        // position, which ends its sliding window, is past + depth, so the window keeps the token and its
+        // nearest local_window_size - 1 ancestors.
         std::vector<char> tree_visible;
         int logical_slot = new_slot;
         if (is_tree_row) {
@@ -1117,7 +1118,9 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
           int cur = local_token;
           int depth = -1;
           for (int step = 0; step < 32 && cur >= 0 && cur < seq_len; ++step) {
-            tree_visible[cur] = 1;
+            if (c.local_window_size <= 0 || step < c.local_window_size) {
+              tree_visible[cur] = 1;
+            }
             ++depth;
             const int parent = tree_parent_ids_data[seq_start + cur];
             cur = (parent >= 0 && parent < cur) ? parent : -1;
@@ -2167,6 +2170,13 @@ INSTANTIATE_TEST_SUITE_P(
     PagedAttentionGqaDecodeTreeH128Bf16Int8Test,
     ::testing::Combine(::testing::Values(2, 5, 8, 9, 16), ::testing::Values(16, 32), ::testing::Values(-1, 64),
                        ::testing::Bool()));
+
+// Windows shorter than the tree is deep: ancestors outside the window can still be stored inside its slot range.
+INSTANTIATE_TEST_SUITE_P(
+    WindowShorterThanTreeDepth,
+    PagedAttentionGqaDecodeTreeH128Bf16Int8Test,
+    ::testing::Combine(::testing::Values(16), ::testing::Values(16, 32), ::testing::Values(2, 3),
+                       ::testing::Values(false)));
 
 // A graph captured on one tree step replays every later step with a new tree, a chain, or a malformed tree (NaN rows,
 // no K/V stored) on the GQA kernel: the backend is chosen from the shapes, not from the parent values.

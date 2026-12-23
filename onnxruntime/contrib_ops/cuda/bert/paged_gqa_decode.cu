@@ -153,7 +153,11 @@ __device__ __forceinline__ RequestRange GetRange(const PagedGqaDecodeParams& p, 
       uint32_t mask = 0u;
       int depth = -1;
       for (int cur = local, step = 0; step < 32 && cur >= 0; ++step) {
-        mask |= 1u << cur;
+        // A sliding window keeps the token and its nearest local_window - 1 ancestors. The slot range [lo, hi) alone
+        // cannot tell: an ancestor is stored at its row's slot, which can lie past its depth.
+        if (p.local_window <= 0 || step < p.local_window) {
+          mask |= 1u << cur;
+        }
         ++depth;
         const int parent = __shfl_sync(0xffffffffu, my_parent, cur);
         cur = (parent >= 0 && parent < cur) ? parent : -1;

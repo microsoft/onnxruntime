@@ -1005,7 +1005,8 @@ when reusing a directory configured with the feature disabled. INT8 kernels are 
 >   entries in that sequence must be `-2`); otherwise every local index `t` must satisfy
 >   `-1 <= tree_parent_ids[t] < t` (strict topological order). A tree row attends to its ancestors and
 >   takes the rotary position `past + depth`, but its K/V is stored at its row's slot `past + t`; the
->   caller lays an accepted path out as a chain afterwards.
+>   caller lays an accepted path out as a chain afterwards. A sliding window ends at that logical
+>   position: it keeps the row and its nearest `local_window_size - 1` ancestors, then cached tokens.
 >   The split-KV GQA decode kernel also serves tree steps of 2–16 tokens per sequence (BF16 query,
 >   INT8 or packed INT4 `PER_CHANNEL` cache, causal, with `attention_metadata`), sliding-window layers
 >   included: each CTA loads the request's parents once and walks the ancestors with warp shuffles.
