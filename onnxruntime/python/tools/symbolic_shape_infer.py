@@ -1313,6 +1313,9 @@ class SymbolicShapeInference:
     def _infer_MatMulNBits(self, node):  # noqa: N802
         lhs_shape = self._get_shape(node, 0)
         rhs_shape = [get_attribute(node, "K"), get_attribute(node, "N")]
+        if get_attribute(node, "activation") == b"swiglu":
+            # SiLU(gate) * up halves the N gate and up columns
+            rhs_shape[1] //= 2
         lhs_rank = len(lhs_shape)
         assert lhs_rank > 0
         if lhs_rank == 1:

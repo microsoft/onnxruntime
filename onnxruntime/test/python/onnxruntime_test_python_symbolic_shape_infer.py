@@ -1581,6 +1581,34 @@ class TestSymbolicShapeInferenceForOperators(unittest.TestCase):
         ]
         self._check_shapes(graph, inferred.graph, expected_shapes)
 
+    def test_matmulnbits_swiglu(self):
+        """
+        Test ORT MatMulNBits op with activation="swiglu", whose output has N / 2 columns.
+        """
+        initializers = [
+            numpy_helper.from_array(numpy.zeros((16, 1, 8), numpy.uint8), name="b"),
+            numpy_helper.from_array(numpy.ones(16, numpy.float32), name="scale"),
+        ]
+        nodes = [
+            helper.make_node(
+                "MatMulNBits",
+                inputs=["input_f32", "b", "scale"],
+                outputs=["output_f32"],
+                K=10,
+                N=16,
+                block_size=16,
+                activation="swiglu",
+            ),
+        ]
+        inputs = [helper.make_tensor_value_info("input_f32", TensorProto.FLOAT, ["x", 2, 10])]
+        outputs = [helper.make_tensor_value_info("output_f32", TensorProto.UNDEFINED, None)]
+        graph = helper.make_graph(nodes, "MatMulNBits_SwiGLU_Test", inputs, outputs, initializers)
+
+        inferred = SymbolicShapeInference.infer_shapes(helper.make_model(graph), auto_merge=True)
+
+        expected_shapes = [helper.make_tensor_value_info("output_f32", TensorProto.FLOAT, ["x", 2, 8])]
+        self._check_shapes(graph, inferred.graph, expected_shapes)
+
     def test_qlinear_binary(self):
         """
         Test ONNX QLinearAdd op ('com.microsoft' domain). .
