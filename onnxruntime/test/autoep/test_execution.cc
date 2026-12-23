@@ -738,6 +738,38 @@ TEST(OrtEpLibrary, PluginEp_GenEpContextModel) {
   }
 }
 
+TEST(OrtEpLibrary, PluginEp_GenEpContextModel_NodeNamePrefix) {
+  RegisteredEpDeviceUniquePtr example_ep;
+  ASSERT_NO_FATAL_FAILURE(Utils::RegisterAndGetExampleEp(*ort_env, Utils::example_ep_info, example_ep));
+  Ort::ConstEpDevice plugin_ep_device(example_ep.get());
+
+  Ort::SessionOptions session_options;
+  session_options.AddConfigEntry(kOrtSessionOptionEpContextNodeNamePrefix, "custom_prefix");
+  std::unordered_map<std::string, std::string> ep_options;
+  session_options.AppendExecutionProvider_V2(*ort_env, {plugin_ep_device}, ep_options);
+
+  Ort::AllocatorWithDefaultOptions allocator;
+  void* compiled_model = nullptr;
+  size_t compiled_size = 0;
+  auto cleanup = gsl::finally([&]() { allocator.Free(compiled_model); });
+
+  Ort::ModelCompilationOptions compile_options(*ort_env, session_options);
+  compile_options.SetFlags(OrtCompileApiFlags_ERROR_IF_NO_NODES_COMPILED);
+  compile_options.SetInputModelPath(ORT_TSTR("testdata/mul_1.onnx"));
+  compile_options.SetOutputModelBuffer(allocator, &compiled_model, &compiled_size);
+  compile_options.SetEpContextEmbedMode(true);
+
+  ASSERT_CXX_ORTSTATUS_OK(Ort::CompileModel(*ort_env, compile_options));
+
+  ONNX_NAMESPACE::ModelProto model;
+  ASSERT_TRUE(model.ParseFromArray(compiled_model, static_cast<int>(compiled_size)));
+  ASSERT_EQ(model.graph().node_size(), 1);
+  ASSERT_EQ(model.graph().node(0).op_type(), "EPContext");
+  const std::string& node_name = model.graph().node(0).name();
+  EXPECT_NE(node_name.find("custom_prefix_"), std::string::npos)
+      << "Expected EPContext node name to include ep.context_node_name_prefix, got: " << node_name;
+}
+
 TEST(OrtEpLibrary, PluginEp_ExternalInitializerBufferIsPublishedOnlyAfterCompileSucceeds) {
   RegisteredEpDeviceUniquePtr example_ep;
   ASSERT_NO_FATAL_FAILURE(Utils::RegisterAndGetExampleEp(*ort_env, Utils::example_ep_info, example_ep));
