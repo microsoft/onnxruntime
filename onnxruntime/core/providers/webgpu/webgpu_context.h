@@ -215,6 +215,10 @@ struct WebGpuContextConfig {
   uint64_t max_storage_buffer_binding_size{0};
   // Internal test hook. Provider-option parsing never populates this field.
   uint64_t test_only_max_storage_buffer_binding_size{0};
+  // Internal test hooks. Provider-option parsing never populates these fields.
+  uint32_t test_only_max_compute_workgroups_per_dimension{0};
+  uint32_t test_only_max_compute_workgroup_size_x{0};
+  uint32_t test_only_max_compute_invocations_per_workgroup{0};
   uint32_t max_storage_buffers_per_shader_stage{0};
   WebGpuBufferCacheConfig buffer_cache_config{};
   std::optional<uint32_t> adapter_index;
@@ -405,7 +409,7 @@ class WebGpuContext final {
   // timestamps with ORT CPU events. Pushed in by WebGpuProfiler::StartProfiling, which
   // is the only place that receives the framework's profiling start time for both
   // session-level and run-level profiling.
-  void SetProfilingStartTime(TimePoint profiling_start_time) { profiling_start_time_ = profiling_start_time; }
+  void SetProfilingStartTime(TimePoint profiling_start_time);
   void StartProfiling();
   // Collect pending GPU profiling data into the given events vector.
   void CollectProfilingData(profiling::Events& events);
@@ -475,7 +479,10 @@ class WebGpuContext final {
                 bool preserve_device,
                 uint64_t max_storage_buffer_binding_size,
                 uint64_t test_only_max_storage_buffer_binding_size,
-                uint32_t max_storage_buffers_per_shader_stage)
+                uint32_t max_storage_buffers_per_shader_stage,
+                uint32_t test_only_max_compute_workgroups_per_dimension,
+                uint32_t test_only_max_compute_workgroup_size_x,
+                uint32_t test_only_max_compute_invocations_per_workgroup)
       : instance_{instance},
         device_{device},
         validation_mode_{validation_mode},
@@ -484,7 +491,10 @@ class WebGpuContext final {
         preserve_device_{preserve_device},
         max_storage_buffer_binding_size_{ResolveMaxStorageBufferBindingSize(
             max_storage_buffer_binding_size, test_only_max_storage_buffer_binding_size)},
-        max_storage_buffers_per_shader_stage_{max_storage_buffers_per_shader_stage} {}
+        max_storage_buffers_per_shader_stage_{max_storage_buffers_per_shader_stage},
+        test_only_max_compute_workgroups_per_dimension_{test_only_max_compute_workgroups_per_dimension},
+        test_only_max_compute_workgroup_size_x_{test_only_max_compute_workgroup_size_x},
+        test_only_max_compute_invocations_per_workgroup_{test_only_max_compute_invocations_per_workgroup} {}
   ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(WebGpuContext);
 
   void Initialize(const WebGpuContextConfig& config, bool uses_bundled_dawn_procs);
@@ -593,6 +603,9 @@ class WebGpuContext final {
 #endif
   uint64_t max_storage_buffer_binding_size_;
   uint32_t max_storage_buffers_per_shader_stage_;
+  uint32_t test_only_max_compute_workgroups_per_dimension_;
+  uint32_t test_only_max_compute_workgroup_size_x_;
+  uint32_t test_only_max_compute_invocations_per_workgroup_;
   GraphCaptureState graph_capture_state_{GraphCaptureState::Default};
 
   // External vector to store captured commands, owned by EP

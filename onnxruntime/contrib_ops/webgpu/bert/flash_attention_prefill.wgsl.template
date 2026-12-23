@@ -2,6 +2,7 @@
 #param has_attention_bias
 #param has_head_sink
 #param has_local_window
+#param has_softcap
 #param is_unidirectional
 #param kv_step_param
 #param q_BNSH
@@ -24,7 +25,7 @@ const num_heads : u32 = qkv_num_heads;
 #if use_seqlen_k
 // With seqlens_k, total_sequence_length is read per batch from the GPU buffer.
 fn get_total_sequence_length(batch_idx: u32) -> u32 {
-  return min(u32(max(seqlens_k[batch_idx], 0)) + 1u, uniforms.present_sequence_length);
+  return min(u32(max(seqlens_k.getByOffset(batch_idx), 0)) + 1u, uniforms.present_sequence_length);
 }
 #else
 // Without seqlens_k, total_sequence_length comes from uniforms (max across batches).
@@ -40,6 +41,13 @@ const min_value = qk_precision(-3.4028234663852886e+38f);
 #else
 alias qk_precision = q_element_t;
 const min_value = q_element_t(-65504.0);
+#endif
+
+#if has_softcap
+fn apply_softcap_vec4(scores : vec4<qk_precision>) -> vec4<qk_precision> {
+  let scaled = clamp(vec4<f32>(scores) / uniforms.softcap, vec4<f32>(-20.0f), vec4<f32>(20.0f));
+  return vec4<qk_precision>(tanh(scaled) * uniforms.softcap);
+}
 #endif
 
 // Local (sliding) attention window: key k_idx is attended to only when
@@ -91,7 +99,7 @@ fn loadv_head(k_start: u32, head_start: u32, batch_head_idx: u32,
 #if has_attention_bias
 fn loadAttentionBias(batch_idx : u32, q_idx_global : u32, k_idx_global : u32, head_idx : u32, total_seq : u32) -> qk_precision {
   // Stored as [batch_size, num_heads, new_seq_length, total_sequence_length].
-  if (k_idx_global >= total_seq) {
+  if (k_idx_global >= total_seq || q_idx_global >= uniforms.new_sequence_length) {
     return qk_precision(0);
   }
   // Broadcasting: if a dimension size is 1, use index 0.
@@ -129,8 +137,8 @@ $MAIN {
   let q_idx_global = seq_tile_idx * workgroup_size_x + local_idx;
   let valid_q = q_idx_global < uniforms.new_sequence_length;
   if (valid_q) {
-    // Load this thread's query row into q_tile, pre-scaled by alpha.
-    let alpha = q_element_t(uniforms.alpha);
+    // Load this thread's query row unscaled into q_tile; apply alpha in qk_precision after QK^T
+    // so alpha > 1 cannot overflow fp16 Q loads.
 #if q_BNSH
     let q_offset = batch_idx * num_heads * uniforms.new_sequence_length * head_size_vec +
                    head_idx * uniforms.new_sequence_length * head_size_vec +
@@ -141,13 +149,13 @@ $MAIN {
                    head_idx * head_size_vec;
 #endif
     for (var idx = 0u; idx < head_size_vec; idx++) {
-      q_tile[idx] = q.getByOffset(idx + q_offset) * alpha;
+      q_tile[idx] = q.getByOffset(idx + q_offset);
     }
   }
 
   // Running statistics for the online (streaming) softmax.
 #if has_head_sink
-  let sink_value = qk_precision(head_sink[head_idx]);
+  let sink_value = qk_precision(head_sink.getByOffset(head_idx));
   var previous_max : qk_precision = sink_value;
   var previous_denom : qk_precision = 1;
 #else
@@ -158,7 +166,7 @@ $MAIN {
 
 #if use_seqlens_q
   // LEFT-aligned per-batch Q length: past_len_b = total_kv_b - q_len_b (>= 0).
-  let q_len_b = u32(seqlens_q[batch_idx]);
+  let q_len_b = u32(seqlens_q.getByOffset(batch_idx));
   let past_sequence_length = total_sequence_length - q_len_b;
 #else
   // Uniform q_len path. Right-padded batches with prompt shorter than
@@ -199,7 +207,8 @@ $MAIN {
     loadk(k_start, batch_head_idx, local_idx, kv_step, total_sequence_length);
     workgroupBarrier();
 
-    var qk : array<vec4<qk_precision>, num_qk_vec>;
+    // Explicit initialization keeps the reset inside the KV loop in SPIR-V.
+    var qk : array<vec4<qk_precision>, num_qk_vec> = array<vec4<qk_precision>, num_qk_vec>();
 
     // 1. QK^T. Each 4-element dot runs in the native element type (f16 for fp16) and is widened to f32 only
     //    when accumulated into the score.
@@ -232,7 +241,14 @@ $MAIN {
 #endif
     }
 
-    // 2. Add attention bias, then mask columns outside the causal/window boundary.
+    // 2. Scale scores in qk_precision, apply softcap (if enabled), add attention bias, then mask columns.
+    let alpha = qk_precision(uniforms.alpha);
+    for (var m = 0u; m < num_qk_vec; m++) {
+      qk[m] *= alpha;
+#if has_softcap
+      qk[m] = apply_softcap_vec4(qk[m]);
+#endif
+    }
     for (var j = 0u; j < kv_step; j++) {
       qk[j / 4u][j % 4u] += loadAttentionBias(batch_idx, q_idx_global, k_start + j, head_idx, total_sequence_length);
       qk[j / 4u][j % 4u] = select(min_value, qk[j / 4u][j % 4u], is_key_visible(k_start + j, local_window_start, seq_causal_length));

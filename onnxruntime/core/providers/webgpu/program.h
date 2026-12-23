@@ -353,7 +353,7 @@ class ProgramBase {
   // requires the device to support wgpu::FeatureName::SubgroupSizeControl; see ShaderHelper::GenerateSourceCode.
   ProgramBase& SetSubgroupSize(uint32_t size);
 
-  // Opt in only when the shader uses subgroup_index and subgroup_id is supported by the instance.
+  // Opt in for subgroup_index/subgroup_count when subgroup_id is supported by the instance.
   ProgramBase& SetUseSubgroupId(bool value) {
     use_subgroup_id_ = value;
     return *this;

@@ -184,9 +184,9 @@ bool LearnedStorage(const Graph& graph, const NodeArg* value, size_t elements) {
       proto->float_data_size() || proto->double_data_size() || proto->uint64_data_size() ||
       proto->string_data_size()) return false;
   std::unique_ptr<ExternalDataInfo> external;
-  if (!ExternalDataInfo::Create(proto->external_data(), external).IsOK() || external->GetOffset() < 0 ||
+  if (!ExternalDataInfo::Create(proto->external_data(), external).IsOK() ||
       (external->GetLength() != 0 && external->GetLength() != elements * element_bytes)) return false;
-  if (!utils::HasExternalDataInMemory(*proto)) return !has_owned;
+  if (!utils::HasExternalDataInMemory(*proto)) return external->GetOffset() >= 0 && !has_owned;
   if (!has_owned || !owned.IsTensor()) return false;
   const auto& tensor = owned.Get<Tensor>();
   return tensor.GetElementType() == proto->data_type() && tensor.Location().device.Type() == OrtDevice::CPU &&

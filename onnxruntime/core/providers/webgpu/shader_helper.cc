@@ -93,7 +93,8 @@ Status ShaderHelper::Init() {
     body_ss_ << ",\n"
                 "        @builtin(subgroup_invocation_id) sg_id : u32,\n";
     if (program_.UseSubgroupId()) {
-      body_ss_ << "        @builtin(subgroup_id) subgroup_index : u32,\n";
+      body_ss_ << "        @builtin(subgroup_id) subgroup_index : u32,\n"
+                  "        @builtin(num_subgroups) subgroup_count : u32,\n";
     }
     body_ss_ << "        @builtin(subgroup_size) sg_size : u32";
   }
@@ -475,6 +476,9 @@ Status ShaderHelper::GenerateSourceCode(std::string& code, std::vector<int>& sha
                   [](const ProgramOutput& output) {
                     return output.tensor->GetElementType() == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
                   })) {
+    // Keep this error wording stable: test/util/include/asserts.h matches
+    // "requires f16 but the device does not support it." to centrally skip
+    // FP16 tests on WebGPU adapters without ShaderF16.
     ORT_RETURN_IF_NOT(webgpu_context_.DeviceHasFeature(wgpu::FeatureName::ShaderF16), "Program ", program_.Name(), " requires f16 but the device does not support it.");
     ss << "enable f16;\n";
   }

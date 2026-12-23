@@ -66,6 +66,7 @@ extends:
           cmake_build_type: ${{ parameters.cmake_build_type }}
           cuda_version: '13.0'
           cudnn_folder: '9.14.0.64_cuda13'
+          # Windows ARM64 CUDA wheels are built as plugin packages by plugin-cuda13-pipeline.yml.
           cmake_windows_x64_cuda_archs: '75-real;80-real;86-real;89-real;120-real'
           cmake_linux_x64_cuda_archs: '75-real;80-real;86-real;89-real;90-real;120-real'
           # 100f covers CC 10.0 and 10.3 (B200/GB200, B300/GB300) and 120f covers CC 12.0 and 12.1 (RTX PRO/RTX 50,
