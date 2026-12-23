@@ -1610,9 +1610,7 @@ class TestSwigluMoE(unittest.TestCase):
         gate = torch.tensor([10.0, 4.0, 0.0, -1.0, -10.0, 2.0, 6.0, 3.0]).repeat(inter // 8)
         up = torch.tensor([2.0, -8.0, 2.0, 6.0, -6.0, 1.0, -1.0, 2.0]).repeat(inter // 8)
         for fusion in (1, 2):
-            # Legacy Ampere/TMA paths use opposite chunk orders. Equal chunks isolate
-            # clipping semantics; interleaved inputs retain asymmetric gate/up coverage.
-            linear = up if fusion == 1 else gate
+            linear = up
             bias = torch.stack((gate, linear), -1).flatten() if fusion == 1 else torch.cat((gate, linear))
             for rows in (1, 65):
                 default = None
@@ -1707,6 +1705,70 @@ class TestStandardSwigluMoE(unittest.TestCase):
         moe = SwigluMoEBlock(config, batch_size, sequence_length, quant_bits)
         moe.to(device)
         moe.parity_check()
+
+
+@unittest.skipIf(not use_cuda, "skipping moe test since it requires cuda environment.")
+class TestChunkedSwigluGateOrder(unittest.TestCase):
+    """swiglu_fusion=2 is [gate | linear] on every GEMM path.
+
+    ORT_FORCE_DETERMINISTIC_MOE=1 selects the first tactic, which is an SM90 TMA warp-specialized
+    GEMM on Hopper; its activation kernel must read the gate from the first chunk, like the
+    Ampere path does.
+    """
+
+    @parameterized.expand(itertools.product([TensorProto.FLOAT16, TensorProto.BFLOAT16], [1, 65], [False, True]))
+    def test_chunked_gate_first(self, onnx_dtype, rows, deterministic):
+        hidden, inter, experts = 64, 128, 2
+        dtype = onnx_to_torch_type_map[onnx_dtype]
+        torch.manual_seed(0)
+        gate_w, up_w = torch.randn(2, inter, hidden) * hidden**-0.5
+        gate_b, up_b = torch.randn(inter) * 0.1, torch.randn(inter) * 0.1 + 1.0
+        fc2 = torch.randn(hidden, inter) * inter**-0.5
+        model = create_swiglu_moe_onnx_graph(
+            rows,
+            experts,
+            hidden,
+            inter,
+            1,
+            onnx_dtype,
+            0,
+            torch.cat((gate_w, up_w)).repeat(experts, 1, 1),
+            torch.cat((gate_b, up_b)).repeat(experts, 1),
+            fc2.repeat(experts, 1, 1),
+            torch.zeros(experts, hidden),
+            swiglu_fusion=2,
+            activation_alpha=1.0,
+            activation_beta=0.0,
+            swiglu_limit=None,
+        )
+        x = torch.randn(rows, hidden).to(dtype)
+        router = torch.zeros(rows, experts, dtype=dtype)
+        router[:, 1] = -1000.0
+        previous = os.environ.get("ORT_FORCE_DETERMINISTIC_MOE")
+        os.environ["ORT_FORCE_DETERMINISTIC_MOE"] = "1" if deterministic else "0"
+        try:
+            options = SessionOptions()
+            options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+            session = InferenceSession(model, options, providers=get_ort_provider())
+            x_dev, router_dev = x.to(device), router.to(device)
+            output = torch.empty_like(x_dev)
+            binding = session.io_binding()
+            for name, tensor in (("input", x_dev), ("router_probs", router_dev)):
+                binding.bind_input(name, "cuda", 0, onnx_dtype, tensor.shape, tensor.data_ptr())
+            binding.bind_output("output", "cuda", 0, onnx_dtype, output.shape, output.data_ptr())
+            torch.cuda.synchronize()
+            binding.synchronize_inputs()
+            session.run_with_iobinding(binding)
+            binding.synchronize_outputs()
+            actual = output.cpu().float()
+        finally:
+            if previous is None:
+                os.environ.pop("ORT_FORCE_DETERMINISTIC_MOE", None)
+            else:
+                os.environ["ORT_FORCE_DETERMINISTIC_MOE"] = previous
+        xf = x.float()
+        expected = (F.silu(xf @ gate_w.T + gate_b) * (xf @ up_w.T + up_b)) @ fc2.T
+        torch.testing.assert_close(actual, expected, atol=0.05, rtol=0.02)
 
 
 def has_bf16_moe():
