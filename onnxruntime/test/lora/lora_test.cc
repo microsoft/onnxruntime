@@ -335,16 +335,75 @@ class CountingLoraDataTransfer : public IDataTransfer {
   LoraUploadCount& uploads_;
 };
 
+class BoundedLiveAllocAllocator : public IAllocator {
+ public:
+  explicit BoundedLiveAllocAllocator(AllocatorPtr inner)
+      : IAllocator(inner->Info()), inner_(std::move(inner)) {}
+
+  void* Alloc(size_t size) override {
+    if (size > 0 && max_live_allocs_ > 0 && live_allocs_ >= max_live_allocs_) {
+      return nullptr;
+    }
+    void* ptr = inner_->Alloc(size);
+    if (ptr != nullptr) {
+      ++live_allocs_;
+      peak_live_allocs_ = std::max(peak_live_allocs_, live_allocs_);
+    }
+    return ptr;
+  }
+
+  void Free(void* p) override {
+    if (p != nullptr) {
+      --live_allocs_;
+    }
+    inner_->Free(p);
+  }
+
+  void GetStats(AllocatorStats* stats) override {
+    inner_->GetStats(stats);
+  }
+
+  void SetMaxLiveAllocs(size_t limit) { max_live_allocs_ = limit; }
+  size_t LiveAllocs() const { return live_allocs_; }
+  size_t PeakLiveAllocs() const { return peak_live_allocs_; }
+  void ResetPeakLiveAllocs() { peak_live_allocs_ = live_allocs_; }
+
+ private:
+  AllocatorPtr inner_;
+  size_t max_live_allocs_ = 0;
+  size_t live_allocs_ = 0;
+  size_t peak_live_allocs_ = 0;
+};
+
 class CountingLoraWebGpuProvider : public WebGpuExecutionProvider {
  public:
-  explicit CountingLoraWebGpuProvider(int device_id)
-      : WebGpuExecutionProvider(device_id, webgpu::WebGpuContextFactory::GetContext(device_id), {}) {}
+  explicit CountingLoraWebGpuProvider(int device_id, bool wrap_bounded_allocator = false)
+      : WebGpuExecutionProvider(device_id, webgpu::WebGpuContextFactory::GetContext(device_id), {}),
+        wrap_bounded_allocator_(wrap_bounded_allocator) {}
 
   std::unique_ptr<IDataTransfer> GetDataTransfer() const override {
     return std::make_unique<CountingLoraDataTransfer>(WebGpuExecutionProvider::GetDataTransfer(), uploads);
   }
 
+  std::vector<AllocatorPtr> CreatePreferredAllocators() override {
+    auto allocators = WebGpuExecutionProvider::CreatePreferredAllocators();
+    if (wrap_bounded_allocator_) {
+      for (auto& alloc : allocators) {
+        if (alloc && !alloc->Info().device.UsesCpuMemory()) {
+          bounded_allocator = std::make_shared<BoundedLiveAllocAllocator>(std::move(alloc));
+          alloc = bounded_allocator;
+          break;
+        }
+      }
+    }
+    return allocators;
+  }
+
   mutable LoraUploadCount uploads;
+  std::shared_ptr<BoundedLiveAllocAllocator> bounded_allocator;
+
+ private:
+  bool wrap_bounded_allocator_ = false;
 };
 }  // namespace
 
@@ -435,7 +494,8 @@ TEST(LoraAdapterTest, WebGpuCacheEvictsLeastRecentlyUsedAdapter) {
   if (!default_provider) {
     GTEST_SKIP() << "WebGPU execution provider is unavailable";
   }
-  auto provider = std::make_shared<CountingLoraWebGpuProvider>(default_provider->GetDeviceId());
+  auto provider = std::make_shared<CountingLoraWebGpuProvider>(default_provider->GetDeviceId(),
+                                                               /*wrap_bounded_allocator=*/true);
   default_provider.reset();
 
   SessionOptions session_options;
@@ -447,6 +507,7 @@ TEST(LoraAdapterTest, WebGpuCacheEvictsLeastRecentlyUsedAdapter) {
   ASSERT_STATUS_OK(session.Initialize());
   auto allocator = session.GetSessionState().GetAllocator(provider->GetDevice());
   ASSERT_NE(allocator, nullptr);
+  ASSERT_NE(provider->bounded_allocator, nullptr);
 
   OrtValue input;
   Tensor::InitOrtValue(DataTypeImpl::GetType<float>(), TensorShape{4, 4}, std::make_shared<CPUAllocator>(), input);
@@ -492,8 +553,11 @@ TEST(LoraAdapterTest, WebGpuCacheEvictsLeastRecentlyUsedAdapter) {
 
   provider->uploads.source = &adapter_feeds[0].at("lora_param_a").Get<Tensor>();
   for (size_t i = 0; i < 4; ++i) {
+    provider->bounded_allocator->ResetPeakLiveAllocs();
     run_adapter(i);
   }
+  // Peak live allocations during the 4th adapter's run equals 4 cached adapters plus inference workspace.
+  const size_t four_adapter_peak = provider->bounded_allocator->PeakLiveAllocs();
   EXPECT_EQ(provider->uploads.count, 1u);
   EXPECT_EQ(allocation_count(), baseline_allocations + 8);
 
@@ -501,7 +565,9 @@ TEST(LoraAdapterTest, WebGpuCacheEvictsLeastRecentlyUsedAdapter) {
   run_adapter(0);
   EXPECT_EQ(provider->uploads.count, 1u);
 
-  // Running a 5th adapter must evict adapter 1 and keep retained allocations bounded at 4 * 2 = 8.
+  // Constrain the allocator so it can hold at most 4 adapters plus inference workspace.
+  // The 5th adapter must evict adapter 1 BEFORE allocating its own buffers, otherwise Alloc() returns nullptr.
+  provider->bounded_allocator->SetMaxLiveAllocs(four_adapter_peak);
   run_adapter(4);
   EXPECT_EQ(allocation_count(), baseline_allocations + 8);
 
@@ -509,7 +575,7 @@ TEST(LoraAdapterTest, WebGpuCacheEvictsLeastRecentlyUsedAdapter) {
   run_adapter(0);
   EXPECT_EQ(provider->uploads.count, 1u);
 
-  // Adapter 1 was evicted, so running it again must re-upload.
+  // Adapter 1 was evicted, so running it again must re-upload (while still staying within the 4-adapter budget).
   provider->uploads.source = &adapter_feeds[1].at("lora_param_a").Get<Tensor>();
   provider->uploads.count = 0;
   run_adapter(1);

@@ -3871,6 +3871,7 @@ void InferenceSession::PrepareLoraFeeds(const RunOptions& run_options,
 
   std::lock_guard<std::mutex> lock{lora_input_cache_mutex_};
   const auto& input_nodes = session_state_->GetInputNodeInfoMap();
+  InlinedHashSet<const lora::LoraAdapter*> miss_adapters;
   for (const auto* adapter : run_options.active_adapters) {
     const auto& token = adapter->CacheToken();
     auto entry = lora_input_cache_.find(adapter);
@@ -3923,7 +3924,35 @@ void InferenceSession::PrepareLoraFeeds(const RunOptions& run_options,
           }) &&
           retained_device_feeds.try_emplace(index->second).second) {
         pending_copies.push_back({adapter, token, index->second});
+        if (!cache) {
+          miss_adapters.insert(adapter);
+        }
       }
+    }
+  }
+
+  // Evict unused LRU entries before allocating on a full-cache miss so peak device
+  // memory stays bounded by kMaxCachedLoraAdapters during the upload.
+  if (!miss_adapters.empty()) {
+    std::erase_if(lora_input_cache_, [](const auto& entry) { return entry.second.token.expired(); });
+    const size_t desired_entries =
+        miss_adapters.size() < kMaxCachedLoraAdapters ? kMaxCachedLoraAdapters - miss_adapters.size() : 0;
+    while (lora_input_cache_.size() > desired_entries) {
+      auto victim = lora_input_cache_.end();
+      for (auto it = lora_input_cache_.begin(); it != lora_input_cache_.end(); ++it) {
+        const bool is_active = std::find(run_options.active_adapters.begin(), run_options.active_adapters.end(),
+                                         it->first) != run_options.active_adapters.end();
+        if (is_active) {
+          continue;
+        }
+        if (victim == lora_input_cache_.end() || it->second.last_used_seq < victim->second.last_used_seq) {
+          victim = it;
+        }
+      }
+      if (victim == lora_input_cache_.end()) {
+        break;
+      }
+      lora_input_cache_.erase(victim);
     }
   }
 }

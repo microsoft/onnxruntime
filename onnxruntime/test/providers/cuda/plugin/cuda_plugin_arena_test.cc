@@ -1621,33 +1621,32 @@ TEST_F(CudaPluginArenaTest, MempoolAllocator_ShrinkTrimsPool) {
 // first upload is properly ordered with the stream-independent allocation, repeated runs reuse
 // the cached device tensors without re-allocating, and releasing the adapter reclaims memory.
 TEST_F(CudaPluginArenaTest, MempoolAllocator_LoraInputCacheUploadReuseAndCleanup) {
-  Ort::KeyValuePairs options;
-  options.Add("arena.use_cuda_mempool", "1");
-
-  ort_env->CreateSharedAllocator(
-      cuda_device_, OrtDeviceMemoryType_DEFAULT,
-      OrtDeviceAllocator,
-      options);
-
-  auto device_memory_info = cuda_device_.GetMemoryInfo(OrtDeviceMemoryType_DEFAULT);
-  auto allocator = ort_env->GetSharedAllocator(device_memory_info);
-  ASSERT_NE(allocator, nullptr);
-
-  auto restore_default = std::unique_ptr<void, std::function<void(void*)>>(
-      reinterpret_cast<void*>(1), [&](void*) {
-        ort_env->CreateSharedAllocator(
-            cuda_device_, OrtDeviceMemoryType_DEFAULT,
-            OrtDeviceAllocator, {});
-      });
-
   Ort::SessionOptions session_options;
   session_options.SetGraphOptimizationLevel(ORT_DISABLE_ALL);
   session_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1");
+  session_options.AddConfigEntry("ep.cuda.arena.use_cuda_mempool", "1");
   std::vector<Ort::ConstEpDevice> devices{cuda_device_};
   session_options.AppendExecutionProvider_V2(*ort_env, devices, {});
 
   const auto model_path = ORT_TSTR("testdata/lora/two_params_lora_model.onnx");
   Ort::Session session(*ort_env, model_path, session_options);
+
+  auto device_memory_info = cuda_device_.GetMemoryInfo(OrtDeviceMemoryType_DEFAULT);
+  Ort::Allocator allocator(session, device_memory_info);
+
+  // Verify the session actually selected the CUDA mempool allocator (no BFC padding:
+  // RequestedInUse == InUse for an unaligned small allocation, whereas BFC rounds up to 256B).
+  {
+    void* probe = allocator.Alloc(16);
+    ASSERT_NE(probe, nullptr);
+    const auto probe_stats = allocator.GetStats();
+    const int64_t in_use = GetStatInt(probe_stats, "InUse");
+    const int64_t req_in_use = GetStatInt(probe_stats, "RequestedInUse");
+    allocator.Free(probe);
+    if (in_use != req_in_use) {
+      GTEST_SKIP() << "CUDA mempool allocator not supported on this device/driver (fell back to BFC arena).";
+    }
+  }
 
   Ort::AllocatorWithDefaultOptions cpu_allocator;
   constexpr std::array<int64_t, 2> kInputShape{4, 4};
