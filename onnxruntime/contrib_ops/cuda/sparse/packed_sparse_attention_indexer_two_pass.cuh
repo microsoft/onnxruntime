@@ -133,7 +133,8 @@ __global__ void __launch_bounds__(kTwoPassThreads)
     return prefix;
   };
 
-  for (int token = static_cast<int>(blockIdx.x); token < params.total_tokens; token += static_cast<int>(gridDim.x)) {
+  for (int token = params.first_row + static_cast<int>(blockIdx.x); token < params.end_row;
+       token += static_cast<int>(gridDim.x)) {
     if (tid == 0) exact_rows[token] = 0;
     const QsaEmitMeta meta = QsaLoadEmitMeta(token, cumulative_sequence_lengths, past_sequence_lengths, position_ids,
                                              present_state_lengths, overflow_flags, params);
