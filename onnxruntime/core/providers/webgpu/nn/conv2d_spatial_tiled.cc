@@ -164,7 +164,8 @@ bool Conv2dSpatialTiledPrefersWeightPrefetch(uint64_t workgroups) {
 
 bool Conv2dSpatialTiledPrefersNarrowOutputTile(uint64_t base_workgroups, uint64_t narrow_workgroups) {
   return Conv2dSpatialTiledPrefersWeightPrefetch(base_workgroups) &&
-         Conv2dSpatialTiledPrefersWeightPrefetch(narrow_workgroups);
+         Conv2dSpatialTiledPrefersWeightPrefetch(narrow_workgroups) &&
+         narrow_workgroups <= base_workgroups;
 }
 
 bool Conv2dSpatialTiledFitsDeviceLimits(const Conv2dSpatialTiledConfig& config,
@@ -312,7 +313,7 @@ Status Conv2dSpatialTiledProgram::GenerateShaderCode(ShaderHelper& shader) const
     for (uint32_t s = 0; s < weight_slots; ++s) {
       body << "  {\n"
            << "    let i = tid + " << s * thread_count << ";\n"
-           << "    if (i < " << shared_weights << " && " << c_expr << " < cin_vec) {\n"
+           << "    if (i < " << shared_weights << ") {\n"
            << "      let oc = u32(i) % " << output_vectors_tile << "u;\n"
            << "      let q = u32(i) / " << output_vectors_tile << "u;\n"
            << "      let k = q % " << kChunkVectorChannels << "u;\n"

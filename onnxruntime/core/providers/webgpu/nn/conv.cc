@@ -349,44 +349,50 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
       (!is_float16 || context.HasFeature(wgpu::FeatureName::ShaderF16))) {
     const auto input_channels_u32 = static_cast<uint32_t>(input_channels);
     const auto output_channels_u32 = static_cast<uint32_t>(output_channels);
-    const auto out_h = static_cast<uint32_t>(output_height);
-    const auto out_w = static_cast<uint32_t>(output_width);
-    const auto count_workgroups = [&](const Conv2dSpatialTiledConfig& config) -> uint64_t {
-      const uint64_t dx = (out_w + config.tile_width - 1) / config.tile_width;
-      const uint64_t dy = (out_h + config.tile_height - 1) / config.tile_height;
-      const uint64_t oc_tiles =
-          (output_channels_u32 + config.output_channels_tile - 1) / config.output_channels_tile;
-      return static_cast<uint64_t>(batch) * dx * dy * oc_tiles;
-    };
-    const auto fits_limits = [&](const Conv2dSpatialTiledConfig& config, bool narrow) {
-      return Conv2dSpatialTiledFitsGeometry(batch, input_height, input_width, input_channels_u32,
-                                            output_height, output_width, output_channels_u32,
-                                            updated_pads[0], updated_pads[1], narrow) &&
-             Conv2dSpatialTiledFitsDeviceLimits(config,
-                                                limits.maxComputeWorkgroupSizeX,
-                                                limits.maxComputeWorkgroupSizeY,
-                                                limits.maxComputeInvocationsPerWorkgroup,
-                                                limits.maxComputeWorkgroupStorageSize);
-    };
-    Conv2dSpatialTiledConfig spatial_config;
-    ORT_RETURN_IF_NOT(GetConv2dSpatialTiledConfig(output_channels_u32, spatial_config),
-                      "Spatial tiled eligibility and configuration disagree.");
-    bool narrow_output_tile = false;
-    Conv2dSpatialTiledConfig narrow_config;
-    if (GetConv2dSpatialTiledConfig(output_channels_u32, narrow_config, true) &&
-        fits_limits(narrow_config, true) &&
-        Conv2dSpatialTiledPrefersNarrowOutputTile(count_workgroups(spatial_config),
-                                                  count_workgroups(narrow_config))) {
-      spatial_config = narrow_config;
-      narrow_output_tile = true;
-    }
     const uint64_t storage_buffers =
         GetStorageBufferSegmentCount(input->SizeInBytes(), limits.maxStorageBufferBindingSize) +
         GetStorageBufferSegmentCount(conv_kernel->SizeInBytes(), limits.maxStorageBufferBindingSize) +
         (has_bias ? GetStorageBufferSegmentCount(bias->SizeInBytes(), limits.maxStorageBufferBindingSize) : 0) +
         GetStorageBufferSegmentCount(output->SizeInBytes(), limits.maxStorageBufferBindingSize);
+    Conv2dSpatialTiledConfig spatial_config;
+    ORT_RETURN_IF_NOT(GetConv2dSpatialTiledConfig(output_channels_u32, spatial_config),
+                      "Spatial tiled eligibility and configuration disagree.");
+    const auto fits_geometry = [&](bool narrow) {
+      return Conv2dSpatialTiledFitsGeometry(batch, input_height, input_width, input_channels_u32,
+                                            output_height, output_width, output_channels_u32,
+                                            updated_pads[0], updated_pads[1], narrow);
+    };
+    const auto fits_device_limits = [&](const Conv2dSpatialTiledConfig& config) {
+      return Conv2dSpatialTiledFitsDeviceLimits(config,
+                                                limits.maxComputeWorkgroupSizeX,
+                                                limits.maxComputeWorkgroupSizeY,
+                                                limits.maxComputeInvocationsPerWorkgroup,
+                                                limits.maxComputeWorkgroupStorageSize);
+    };
     if (storage_buffers <= limits.maxStorageBuffersPerShaderStage &&
-        fits_limits(spatial_config, narrow_output_tile)) {
+        fits_geometry(/*narrow=*/false) &&
+        fits_device_limits(spatial_config)) {
+      // Geometry validation above guarantees these dimensions fit in uint32_t and that
+      // the dispatch product fits in uint32_t.
+      const auto out_h = static_cast<uint32_t>(output_height);
+      const auto out_w = static_cast<uint32_t>(output_width);
+      const auto count_workgroups = [&](const Conv2dSpatialTiledConfig& config) -> uint64_t {
+        const uint64_t dx = (out_w + config.tile_width - 1) / config.tile_width;
+        const uint64_t dy = (out_h + config.tile_height - 1) / config.tile_height;
+        const uint64_t oc_tiles =
+            (output_channels_u32 + config.output_channels_tile - 1) / config.output_channels_tile;
+        return static_cast<uint64_t>(batch) * dx * dy * oc_tiles;
+      };
+      const uint64_t base_workgroups = count_workgroups(spatial_config);
+      if (Conv2dSpatialTiledPrefersWeightPrefetch(base_workgroups)) {
+        Conv2dSpatialTiledConfig narrow_config;
+        if (GetConv2dSpatialTiledConfig(output_channels_u32, narrow_config, true) &&
+            fits_geometry(/*narrow=*/true) &&
+            fits_device_limits(narrow_config) &&
+            Conv2dSpatialTiledPrefersNarrowOutputTile(base_workgroups, count_workgroups(narrow_config))) {
+          spatial_config = narrow_config;
+        }
+      }
       const uint32_t dispatch_x = (out_w + spatial_config.tile_width - 1) / spatial_config.tile_width;
       const uint32_t dispatch_y = (out_h + spatial_config.tile_height - 1) / spatial_config.tile_height;
       const uint32_t oc_tiles =
@@ -399,8 +405,12 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
       auto reduced_weight_shape = ReduceShapeByComponents(modified_input_output_shapes[1], output_components);
       auto reduced_output_shape =
           ReduceShapeByComponents(modified_input_output_shapes[has_bias ? 3 : 2], output_components);
-      const bool prefetch_weights = Conv2dSpatialTiledPrefersWeightPrefetch(
-          static_cast<uint64_t>(dispatch_x) * dispatch_y * dispatch_z);
+      // Three prefetched weight slots live in registers across all 9 taps; restrict prefetch to
+      // the narrow/scalar tiles whose two-slot staging was benchmarked register-spill neutral.
+      const bool prefetch_weights =
+          spatial_config.output_vectors_tile <= 8 &&
+          Conv2dSpatialTiledPrefersWeightPrefetch(
+              static_cast<uint64_t>(dispatch_x) * dispatch_y * dispatch_z);
       Conv2dSpatialTiledProgram program(activation_, has_bias, output_components, prefetch_weights);
       program.CacheHint(activation_.CacheKey(), std::to_string(has_bias), std::to_string(prefetch_weights))
           .AddInput({input, ProgramTensorMetadataDependency::Type, reduced_input_shape, 4})

@@ -150,24 +150,31 @@ TEST(WebGpuDispatchNormalizationTest, Conv2dSpatialTiledConfigAndDeviceLimits) {
   EXPECT_FALSE(Conv2dSpatialTiledPrefersWeightPrefetch(0));
   EXPECT_FALSE(Conv2dSpatialTiledPrefersWeightPrefetch(65));
   {
-    // NHWC [1, 64, 8, 512]: the standard tile stays at 64 workgroups (prefetch on),
-    // while the narrow tile would raise the dispatch to 128 and must not be selected.
+    const auto workgroups = [](const Conv2dSpatialTiledConfig& cfg, uint32_t out_h, uint32_t out_w,
+                               uint32_t cout) {
+      const uint64_t dx = (out_w + cfg.tile_width - 1) / cfg.tile_width;
+      const uint64_t dy = (out_h + cfg.tile_height - 1) / cfg.tile_height;
+      const uint64_t oc_tiles = (cout + cfg.output_channels_tile - 1) / cfg.output_channels_tile;
+      return dx * dy * oc_tiles;
+    };
+    // NHWC [1, 64, 8, 512]: standard 64 groups, narrow 128 -> narrow rejected.
     Conv2dSpatialTiledConfig base_config;
     ASSERT_TRUE(GetConv2dSpatialTiledConfig(512, base_config));
     Conv2dSpatialTiledConfig narrow_config;
     ASSERT_TRUE(GetConv2dSpatialTiledConfig(512, narrow_config, true));
-    const auto workgroups = [](const Conv2dSpatialTiledConfig& cfg) {
-      const uint64_t dx = (8 + cfg.tile_width - 1) / cfg.tile_width;
-      const uint64_t dy = (64 + cfg.tile_height - 1) / cfg.tile_height;
-      const uint64_t oc_tiles = (512 + cfg.output_channels_tile - 1) / cfg.output_channels_tile;
-      return dx * dy * oc_tiles;
-    };
-    EXPECT_EQ(workgroups(base_config), 64u);
-    EXPECT_EQ(workgroups(narrow_config), 128u);
-    EXPECT_FALSE(Conv2dSpatialTiledPrefersNarrowOutputTile(workgroups(base_config),
-                                                           workgroups(narrow_config)));
-    // A narrow tile that keeps the dispatch within the gate is still selected.
-    EXPECT_TRUE(Conv2dSpatialTiledPrefersNarrowOutputTile(32u, 64u));
+    EXPECT_EQ(workgroups(base_config, 64, 8, 512), 64u);
+    EXPECT_EQ(workgroups(narrow_config, 64, 8, 512), 128u);
+    EXPECT_FALSE(Conv2dSpatialTiledPrefersNarrowOutputTile(workgroups(base_config, 64, 8, 512),
+                                                           workgroups(narrow_config, 64, 8, 512)));
+    // Narrow spatial width: out_w <= 8 doubles oc_tiles without halving dx.
+    EXPECT_EQ(workgroups(base_config, 16, 8, 256), 8u);
+    EXPECT_EQ(workgroups(narrow_config, 16, 8, 256), 16u);
+    EXPECT_FALSE(Conv2dSpatialTiledPrefersNarrowOutputTile(8u, 16u));
+    EXPECT_EQ(workgroups(base_config, 16, 8, 512), 16u);
+    EXPECT_EQ(workgroups(narrow_config, 16, 8, 512), 32u);
+    EXPECT_FALSE(Conv2dSpatialTiledPrefersNarrowOutputTile(16u, 32u));
+    // A narrow tile that keeps or reduces workgroups is still selected.
+    EXPECT_TRUE(Conv2dSpatialTiledPrefersNarrowOutputTile(64u, 64u));
     EXPECT_FALSE(Conv2dSpatialTiledPrefersNarrowOutputTile(65u, 32u));
   }
   ASSERT_TRUE(GetConv2dSpatialTiledConfig(96, config));
@@ -1510,6 +1517,7 @@ void RunConv2dSpatialTiledCase(WebGpuExecutionProvider& ep, const Conv2dSpatialC
         physical_dispatch_x, physical_dispatch_y, physical_dispatch_z, c.dispatch_limit));
   }
   if (c.prefetch_weights) {
+    ASSERT_LE(config.output_vectors_tile, 8u);
     ASSERT_TRUE(Conv2dSpatialTiledPrefersWeightPrefetch(
         static_cast<uint64_t>(dispatch_x) * dispatch_y * dispatch_z));
   }
@@ -1650,15 +1658,16 @@ TEST_F(WebGpuDispatchExecutionTest, Conv2dSpatialTiledMatchesReference) {
   RunConv2dSpatialTiledCase<float>(Ep(), {1, 7, 9, 4, 2, 1, {1, 1, 1, 1}, true});
   RunConv2dSpatialTiledCase<float>(Ep(), {1, 5, 7, 8, 3, 1, {1, 1, 1, 1}, false, ActivationKind::Sigmoid});
   RunConv2dSpatialTiledCase<float>(Ep(), {1, 5, 7, 8, 16, 1, {1, 1, 1, 1}, true, ActivationKind::Gelu});
-  // Wide 64-channel tile with prefetch on: NHWC [1, 64, 8, 512], Cin=12 (3 chunks)
-  // exercises all three prefetched weight slots across chunk transitions.
-  RunConv2dSpatialTiledCase<float>(Ep(), {1, 64, 8, 12, 512, 1, {1, 1, 1, 1}, true,
+  // 32-channel tile with two weight-prefetch slots and Cin=16 (4 chunks).
+  RunConv2dSpatialTiledCase<float>(Ep(), {1, 9, 7, 16, 96, 1, {1, 1, 1, 1}, true,
                                           ActivationKind::None, 0.0f, 0.0f, 0, true});
   if (supports_f16) {
     RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {1, 13, 15, 4, 32, 1, {1, 1, 1, 1}, true, ActivationKind::Relu});
     RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {2, 9, 11, 12, 64, 1, {1, 1, 1, 1}, true, ActivationKind::Gelu});
     RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {1, 7, 9, 8, 96, 1, {1, 0, 1, 0}, false, ActivationKind::Sigmoid});
     RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {1, 7, 9, 4, 2, 1, {1, 1, 1, 1}, true, ActivationKind::Relu});
+    RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {1, 9, 7, 16, 96, 1, {1, 1, 1, 1}, true,
+                                                ActivationKind::None, 0.0f, 0.0f, 0, true});
   }
 }
 
