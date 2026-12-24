@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "gtest/gtest.h"
+#include "core/providers/webgpu/tensor/resize_impl.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
 #include "test/providers/provider_test_utils.h"
 #include "test/util/include/default_providers.h"
@@ -348,6 +349,18 @@ TEST(ResizeOpTest, WebGpu_NearestModesAndLayouts_Float16) {
 
 TEST(ResizeOpTest, WebGpu_NearestModesAndLayouts_Int32) {
   TestNearestResizeInt32();
+}
+
+TEST(ResizeOpTest, WebGpu_NearestPowerOfTwoShiftRequiresMatchingDimensions) {
+  uint32_t shift = 0;
+  EXPECT_TRUE(webgpu::CalcPowerOfTwoShift(1.0f, 7, 7, shift));
+  EXPECT_EQ(shift, 0u);
+  EXPECT_TRUE(webgpu::CalcPowerOfTwoShift(2.0f, 8388610, 16777220, shift));
+  EXPECT_EQ(shift, 1u);
+  EXPECT_FALSE(webgpu::CalcPowerOfTwoShift(3.0f, 7, 21, shift));
+  EXPECT_FALSE(webgpu::CalcPowerOfTwoShift(0.5f, 8, 4, shift));
+  // sizes 16777221/8388610 round to float scale 2.0f even though the dimensions do not match.
+  EXPECT_FALSE(webgpu::CalcPowerOfTwoShift(2.0f, 8388610, 16777221, shift));
 }
 
 }  // namespace test

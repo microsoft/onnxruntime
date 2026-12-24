@@ -117,6 +117,8 @@ class ResizeBiCubicProgram final : public Program<ResizeBiCubicProgram> {
   int32_t rank_;
 };
 
+bool CalcPowerOfTwoShift(float scale, int64_t input_dim, int64_t output_dim, uint32_t& shift);
+
 Status ResizeImpl(
     ComputeContext& context,
     const Tensor* input,

@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 #include <cmath>
+#include <limits>
 
 #include "core/common/inlined_containers.h"
 #include "core/providers/webgpu/tensor/resize_impl.h"
@@ -12,8 +13,8 @@
 
 namespace onnxruntime {
 namespace webgpu {
-namespace {
-bool CalcPowerOfTwoShift(float scale, uint32_t& shift) {
+
+bool CalcPowerOfTwoShift(float scale, int64_t input_dim, int64_t output_dim, uint32_t& shift) {
   if (!(std::isfinite(scale) && scale >= 1.0f) || std::floor(scale) != scale ||
       static_cast<double>(scale) > 1073741824.0) {
     return false;
@@ -27,9 +28,11 @@ bool CalcPowerOfTwoShift(float scale, uint32_t& shift) {
     value >>= 1;
     ++shift;
   }
-  return true;
+  // Sizes-derived scales are rounded to float, so a ratio like 16777221/8388610 can become
+  // exactly 2.0f; only accept the shift path when the resolved dimensions really match.
+  return input_dim > 0 && input_dim <= (std::numeric_limits<int64_t>::max() >> shift) &&
+         output_dim == (input_dim << shift);
 }
-}  // namespace
 
 std::string GetSafeIntegerDivision(ResizeCoordinateTransformationMode transform_coordinate) {
   // The whole part and the fractional part are calculated separately due to inaccuracy of floating
@@ -291,7 +294,8 @@ Status ResizeNearestImpl(ComputeContext& context,
   InlinedVector<uint32_t> scale_shifts(static_cast<size_t>(rank), 0u);
   if (integer_asymmetric_floor) {
     for (int32_t axis = 0; axis < rank; ++axis) {
-      if (!CalcPowerOfTwoShift(scales[axis], scale_shifts[axis])) {
+      if (!CalcPowerOfTwoShift(scales[axis], input_tensor->Shape()[axis], output_dims[axis],
+                               scale_shifts[axis])) {
         integer_asymmetric_floor = false;
         break;
       }
