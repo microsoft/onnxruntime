@@ -13,6 +13,7 @@
 #include "core/framework/op_kernel.h"
 #include "core/framework/tensor.h"
 #include "core/framework/tensorprotoutils.h"
+#include "core/providers/cpu/tensor/reshape_helper.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
 #include "core/common/safeint.h"
 #include "core/common/parse_string.h"
@@ -106,76 +107,37 @@ static bool ConstantFoldShapeNode(Graph& graph, Node& node) {
   return is_concrete_shape;  // convert to constant if this is true
 }
 
-// Compute the resolved output shape for Reshape without throwing, returning false if any
-// dimension is invalid or overflows. Matches ReshapeHelper semantics (including allowzero).
-static bool TryComputeReshapeOutputShape(const TensorShape& input_shape,
-                                         TensorShapeVector& requested_shape,
-                                         bool allow_zero) {
-  const int64_t input_shape_size = input_shape.Size();
-  if (input_shape_size < 0) {
-    return false;
-  }
-
-  ptrdiff_t unknown_dim = -1;
-  int64_t size = 1;
-  int64_t size_for_inference = 1;
-  bool has_zero_dim = false;
-
-  for (size_t i = 0; i < requested_shape.size(); ++i) {
-    if (requested_shape[i] < -1) {
+// Check if `data_type` is supported by the CPU Reshape kernel for the node's opset
+// (matching DataTypeImpl::AllFixedSizeIRv4 for opset < 21 and AllFixedSizeIRv9 for opset >= 21;
+// string tensors are excluded by the caller).
+static bool IsSupportedCpuReshapeExternalDataType(ONNX_NAMESPACE::TensorProto_DataType data_type,
+                                                  int since_version) {
+  switch (data_type) {
+    case ONNX_NAMESPACE::TensorProto_DataType_FLOAT:
+    case ONNX_NAMESPACE::TensorProto_DataType_DOUBLE:
+    case ONNX_NAMESPACE::TensorProto_DataType_INT64:
+    case ONNX_NAMESPACE::TensorProto_DataType_UINT64:
+    case ONNX_NAMESPACE::TensorProto_DataType_INT32:
+    case ONNX_NAMESPACE::TensorProto_DataType_UINT32:
+    case ONNX_NAMESPACE::TensorProto_DataType_INT16:
+    case ONNX_NAMESPACE::TensorProto_DataType_UINT16:
+    case ONNX_NAMESPACE::TensorProto_DataType_INT8:
+    case ONNX_NAMESPACE::TensorProto_DataType_UINT8:
+    case ONNX_NAMESPACE::TensorProto_DataType_FLOAT16:
+    case ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16:
+    case ONNX_NAMESPACE::TensorProto_DataType_BOOL:
+      return true;
+#if !defined(DISABLE_FLOAT8_TYPES)
+    case ONNX_NAMESPACE::TensorProto_DataType_FLOAT8E4M3FN:
+    case ONNX_NAMESPACE::TensorProto_DataType_FLOAT8E4M3FNUZ:
+    case ONNX_NAMESPACE::TensorProto_DataType_FLOAT8E5M2:
+    case ONNX_NAMESPACE::TensorProto_DataType_FLOAT8E5M2FNUZ:
+      return since_version >= 21;
+#endif
+    default:
+      (void)since_version;
       return false;
-    }
-    if (requested_shape[i] == -1) {
-      if (unknown_dim != -1) {
-        return false;
-      }
-      unknown_dim = static_cast<ptrdiff_t>(i);
-    } else {
-      if (!allow_zero && requested_shape[i] == 0) {
-        if (i >= input_shape.NumDimensions()) {
-          return false;
-        }
-        requested_shape[i] = input_shape[i];
-      }
-      const int64_t dim = requested_shape[i];
-      if (!SafeMultiply(size, dim, size)) {
-        return false;
-      }
-      if (dim == 0) {
-        has_zero_dim = allow_zero;
-      } else if (!SafeMultiply(size_for_inference, dim, size_for_inference)) {
-        return false;
-      }
-    }
   }
-
-  if (unknown_dim != -1) {
-    if (has_zero_dim) {
-      if (input_shape_size != 0 || size_for_inference == 0) {
-        return false;
-      }
-      int64_t input_shape_non_zero_size = 1;
-      for (size_t i = 0; i < input_shape.NumDimensions(); ++i) {
-        if (input_shape[i] != 0 &&
-            !SafeMultiply(input_shape_non_zero_size, input_shape[i], input_shape_non_zero_size)) {
-          return false;
-        }
-      }
-      if ((input_shape_non_zero_size % size_for_inference) != 0) {
-        return false;
-      }
-      requested_shape[static_cast<size_t>(unknown_dim)] = input_shape_non_zero_size / size_for_inference;
-    } else {
-      if (size == 0 || (input_shape_size % size) != 0) {
-        return false;
-      }
-      requested_shape[static_cast<size_t>(unknown_dim)] = input_shape_size / size;
-    }
-  } else if (input_shape_size != size) {
-    return false;
-  }
-
-  return true;
 }
 
 // Fast path for constant-folding Reshape on a file-backed external-data initializer:
@@ -218,11 +180,10 @@ static bool TryConstantFoldExternalDataReshape(Graph& graph,
     return false;
   }
 
-  // Ensure the data element type is supported by the CPU Reshape kernel (matching standard folding).
+  // Ensure the data element type is supported by the CPU Reshape kernel for this opset
+  // (also guarantees DataTypeImpl::TensorTypeFromONNXEnum will not abort/throw).
   const auto data_type = static_cast<ONNX_NAMESPACE::TensorProto_DataType>(data_proto.data_type());
-  if (data_type == ONNX_NAMESPACE::TensorProto_DataType_COMPLEX64 ||
-      data_type == ONNX_NAMESPACE::TensorProto_DataType_COMPLEX128 ||
-      utils::GetElementSizeOfTensor(data_type) == 0) {
+  if (!IsSupportedCpuReshapeExternalDataType(data_type, node.SinceVersion())) {
     return false;
   }
 
@@ -286,15 +247,22 @@ static bool TryConstantFoldExternalDataReshape(Graph& graph,
     return false;
   }
 
-  if (!TryComputeReshapeOutputShape(input_shape, requested_shape, allow_zero)) {
+  if (!ReshapeHelper::TryComputeOutputShape(input_shape, requested_shape, allow_zero).IsOK()) {
     return false;
   }
 
   // Copy the TensorProto metadata and external_data descriptor without reading the payload bytes.
+  // Strip any "prepacked*" entries since they are keyed to the pre-reshape tensor shape/layout.
   auto* constant_arg_out = node.MutableOutputDefs()[0];
   ONNX_NAMESPACE::TensorProto out_tensorproto = data_proto;
   out_tensorproto.set_name(constant_arg_out->Name());
   out_tensorproto.clear_dims();
+  out_tensorproto.clear_external_data();
+  for (const auto& entry : data_proto.external_data()) {
+    if (entry.key().rfind("prepacked", 0) != 0) {
+      *out_tensorproto.add_external_data() = entry;
+    }
+  }
 
   ONNX_NAMESPACE::TensorShapeProto result_shape;
   for (int64_t dim : requested_shape) {

@@ -331,6 +331,11 @@ TEST_F(GraphTransformationTests, ConstantFoldingExternalDataReshapePreservesExte
   auto* kv_len = ext_init->add_external_data();
   kv_len->set_key("length");
   kv_len->set_value("192");
+  // Include a stale prepacked* entry tied to the original [4, 4, 12] shape to verify
+  // metadata-only Reshape folding strips prepacked* metadata on shape change.
+  auto* kv_prepacked = ext_init->add_external_data();
+  kv_prepacked->set_key("prepacked_0");
+  kv_prepacked->set_value("dummy_key|0;192;");
 
   auto* shape_init = graph_proto->add_initializer();
   shape_init->set_name("target_shape");
@@ -376,8 +381,12 @@ TEST_F(GraphTransformationTests, ConstantFoldingExternalDataReshapePreservesExte
   const ONNX_NAMESPACE::TensorProto* folded = nullptr;
   ASSERT_TRUE(graph.GetInitializedTensor("reshaped_out", folded));
   ASSERT_NE(folded, nullptr);
-  // Must stay file-backed external data (no read + copy into memory during ConstantFolding).
+  // Must stay file-backed external data (no read + copy into memory during ConstantFolding),
+  // and stale prepacked* entries from the original shape must be stripped.
   EXPECT_TRUE(utils::HasExternalDataInFile(*folded));
+  for (const auto& entry : folded->external_data()) {
+    EXPECT_NE(entry.key().rfind("prepacked", 0), 0u);
+  }
   ASSERT_EQ(folded->dims_size(), 2);
   EXPECT_EQ(folded->dims(0), 16);
   EXPECT_EQ(folded->dims(1), 12);
@@ -615,6 +624,112 @@ TEST_F(GraphTransformationTests, ConstantFoldingExternalDataInt64ChainedReshape)
   ASSERT_EQ(y_arg->Shape()->dim_size(), 2);
   EXPECT_EQ(y_arg->Shape()->dim(0).dim_value(), 2);
   EXPECT_EQ(y_arg->Shape()->dim(1).dim_value(), 3);
+
+  // Case 2: Large (> kSmallTensorExternalDataThreshold = 127 bytes) file-backed INT64 initializer
+  // reshaped and fed into a downstream Reshape's shape input. This exercises the INT64/INT32
+  // consumer fallback guard rather than the small-tensor threshold.
+  const PathString large_data_filepath = (dir_path / ORT_TSTR("large_shape_data.bin")).native();
+  const PathString large_model_filepath = (dir_path / ORT_TSTR("large_model.onnx")).native();
+  std::vector<int64_t> large_shape_values(16, 1);  // 16 * 8 = 128 bytes > 127
+  large_shape_values[0] = 2;
+  large_shape_values[1] = 3;
+  {
+    std::ofstream ofs(large_data_filepath, std::ios::binary);
+    ASSERT_TRUE(ofs.good());
+    ofs.write(reinterpret_cast<const char*>(large_shape_values.data()),
+              static_cast<std::streamsize>(large_shape_values.size() * sizeof(int64_t)));
+    ASSERT_TRUE(ofs.good());
+  }
+
+  ONNX_NAMESPACE::ModelProto large_model_proto;
+  large_model_proto.set_ir_version(ONNX_NAMESPACE::Version::IR_VERSION);
+  auto* large_opset = large_model_proto.add_opset_import();
+  large_opset->set_domain("");
+  large_opset->set_version(14);
+
+  auto* large_graph = large_model_proto.mutable_graph();
+  large_graph->set_name("large_chained_ext_int64_reshape_graph");
+
+  auto* lx_vi = large_graph->add_input();
+  lx_vi->set_name("X");
+  auto* lx_tt = lx_vi->mutable_type()->mutable_tensor_type();
+  lx_tt->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+  lx_tt->mutable_shape()->add_dim()->set_dim_value(6);
+
+  auto* large_ext_init = large_graph->add_initializer();
+  large_ext_init->set_name("ext_shape_2d");
+  large_ext_init->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
+  large_ext_init->add_dims(4);
+  large_ext_init->add_dims(4);
+  large_ext_init->set_data_location(ONNX_NAMESPACE::TensorProto_DataLocation_EXTERNAL);
+  auto* lkv_loc = large_ext_init->add_external_data();
+  lkv_loc->set_key("location");
+  lkv_loc->set_value("large_shape_data.bin");
+  auto* lkv_off = large_ext_init->add_external_data();
+  lkv_off->set_key("offset");
+  lkv_off->set_value("0");
+  auto* lkv_len = large_ext_init->add_external_data();
+  lkv_len->set_key("length");
+  lkv_len->set_value(std::to_string(large_shape_values.size() * sizeof(int64_t)));
+
+  auto* large_target_1d = large_graph->add_initializer();
+  large_target_1d->set_name("target_1d");
+  large_target_1d->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
+  large_target_1d->add_dims(1);
+  large_target_1d->add_int64_data(16);
+
+  auto* lreshape1 = large_graph->add_node();
+  lreshape1->set_op_type("Reshape");
+  lreshape1->set_name("reshape_large_shape");
+  lreshape1->add_input("ext_shape_2d");
+  lreshape1->add_input("target_1d");
+  lreshape1->add_output("shape_1d");
+
+  auto* lreshape2 = large_graph->add_node();
+  lreshape2->set_op_type("Reshape");
+  lreshape2->set_name("reshape_data");
+  lreshape2->add_input("X");
+  lreshape2->add_input("shape_1d");
+  lreshape2->add_output("Y");
+
+  auto* ly_vi = large_graph->add_output();
+  ly_vi->set_name("Y");
+  auto* ly_tt = ly_vi->mutable_type()->mutable_tensor_type();
+  ly_tt->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+
+  {
+    std::ofstream ofs(large_model_filepath, std::ios::binary);
+    ASSERT_TRUE(ofs.good());
+    ASSERT_TRUE(large_model_proto.SerializeToOstream(&ofs));
+  }
+
+  {
+    std::shared_ptr<Model> large_model;
+    ASSERT_STATUS_OK(Model::Load(large_model_filepath, large_model, nullptr, *logger_));
+    Graph& lgraph = large_model->MainGraph();
+
+    GraphTransformerManager lmgr{5};
+    ASSERT_STATUS_OK(lmgr.Register(
+        std::make_unique<ConstantFolding>(*cpu_ep, /*skip_dequantize_linear=*/false, empty_config_options),
+        TransformerLevel::Level1));
+    ASSERT_STATUS_OK(lmgr.ApplyTransformers(lgraph, TransformerLevel::Level1, *logger_));
+
+    EXPECT_EQ(CountOpsInGraph(lgraph)["Reshape"], 1);
+    const ONNX_NAMESPACE::TensorProto* large_folded_shape = nullptr;
+    ASSERT_TRUE(lgraph.GetInitializedTensor("shape_1d", large_folded_shape));
+    ASSERT_NE(large_folded_shape, nullptr);
+    EXPECT_FALSE(utils::HasExternalDataInFile(*large_folded_shape));
+
+    const NodeArg* ly_arg = lgraph.GetNodeArg("Y");
+    ASSERT_NE(ly_arg, nullptr);
+    ASSERT_NE(ly_arg->Shape(), nullptr);
+    ASSERT_EQ(ly_arg->Shape()->dim_size(), 16);
+    EXPECT_EQ(ly_arg->Shape()->dim(0).dim_value(), 2);
+    EXPECT_EQ(ly_arg->Shape()->dim(1).dim_value(), 3);
+    for (int i = 2; i < 16; ++i) {
+      EXPECT_EQ(ly_arg->Shape()->dim(i).dim_value(), 1);
+    }
+  }
 }
 
 TEST_F(GraphTransformationTests, IdentityElimination) {

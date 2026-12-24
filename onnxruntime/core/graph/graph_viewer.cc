@@ -314,15 +314,17 @@ const std::vector<NodeIndex>& GraphViewer::GetNodesInTopologicalOrder(ExecutionO
     case ExecutionOrder::PRIORITY_BASED:
 #if !defined(ORT_MINIMAL_BUILD)
       std::call_once(priority_topo_order_once_, [this]() {
-        nodes_in_topological_order_with_priority_.reserve(
+        std::vector<NodeIndex> topo_order;
+        topo_order.reserve(
             filter_info_ ? filter_info_->nodes.size() : static_cast<size_t>(graph_->NumberOfNodes()));
         graph_->KahnsTopologicalSort(
-            [this](const Node* n) {
+            [this, &topo_order](const Node* n) {
               if (!filter_info_ || filtered_node_indices_.count(n->Index()) != 0) {
-                nodes_in_topological_order_with_priority_.push_back(n->Index());
+                topo_order.push_back(n->Index());
               }
             },
             PriorityNodeCompare());
+        nodes_in_topological_order_with_priority_ = std::move(topo_order);
       });
       return nodes_in_topological_order_with_priority_;
 #else
