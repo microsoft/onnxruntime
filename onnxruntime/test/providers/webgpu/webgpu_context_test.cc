@@ -1521,7 +1521,7 @@ TEST(WebGpuContextTest, CollectProfilingDataReturnsStatusOnFailure) {
   for (bool lose_device : {true, false}) {
     SCOPED_TRACE(testing::Message() << "lose_device=" << lose_device);
     // Without a lost device, the wait for the timestamps fails because the instance doesn't support timed waits.
-    RunWithExternalCompletionContext([lose_device](auto& context, auto& ep, const auto&, auto&) {
+    RunWithExternalCompletionContext([lose_device](auto& context, auto& ep, const auto& lost, auto&) {
       if (!context.DeviceHasFeature(wgpu::FeatureName::TimestampQuery)) {
         GTEST_SKIP() << "Timestamp queries are unavailable.";
       }
@@ -1532,6 +1532,8 @@ TEST(WebGpuContextTest, CollectProfilingDataReturnsStatusOnFailure) {
       ASSERT_STATUS_OK(context.Flush(ep.BufferManager(), recording));
       if (lose_device) {
         context.Device().ForceLoss(wgpu::DeviceLostReason::Unknown, "profiling-device-loss");
+        ASSERT_EQ(context.Instance().WaitAny(context.Device().GetLostFuture(), 0), wgpu::WaitStatus::Success);
+        EXPECT_TRUE(*lost);
       }
       profiling::Events events;
       ASSERT_STATUS_NOT_OK_AND_HAS_SUBSTR(

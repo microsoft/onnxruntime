@@ -53,7 +53,11 @@ it('Browser E2E testing - WebGPU backend device lost during a run', async functi
         lost = true;
         device.destroy();
       }
-      return neverSettles && lost ? new Promise(() => {}) : promise;
+      if (neverSettles && lost) {
+        promise.catch(() => {}); // The caller never sees this promise, so its rejection would be unhandled.
+        return new Promise(() => {});
+      }
+      return promise;
     };
   }
 
