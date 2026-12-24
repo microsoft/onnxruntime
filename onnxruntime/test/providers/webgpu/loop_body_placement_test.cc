@@ -179,8 +179,8 @@ std::string BuildLoopWithIfModel(int32_t elem_type, bool sqrt_in_branch = false)
   return Serialize(model);
 }
 
-// A model that runs a Scan over X, whose body computes `y` from the slice `x` with the nodes that `build_body` adds. `y`
-// has the element type of `x` unless `y_elem_type` is set.
+// A model that runs a Scan over X, whose body computes `y` from the slice `x` with the nodes that `build_body` adds.
+// `y` has the element type of `x` unless `y_elem_type` is set.
 std::string BuildScanModel(int32_t elem_type, const std::vector<int64_t>& x_dims, const std::vector<int64_t>& y_dims,
                            int64_t opset, const std::function<void(ONNX_NAMESPACE::GraphProto&)>& build_body,
                            std::optional<int32_t> y_elem_type = std::nullopt) {

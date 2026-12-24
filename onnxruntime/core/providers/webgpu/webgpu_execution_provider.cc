@@ -774,8 +774,8 @@ const Node* FindEnclosingCpuLoop(const GraphViewer& graph, const IExecutionProvi
 #if !defined(ORT_MINIMAL_BUILD)
 // Returns true if `node` is an ONNX op whose work is about proportional to the size of its inputs and outputs, so that
 // running it on the CPU costs no more than copying them to the GPU and back. Heavier ops, such as MatMul, can be worth
-// the copies. Except for Cast, the CPU kernels of these ops also support everything that their registrations match, which
-// is not true of all kernels: ScatterElements, for example, rejects float16 with reduction="add" only when it runs.
+// the copies. Except for Cast, the CPU kernels of these ops also support everything that their registrations match.
+// That is not true of all kernels: ScatterElements, for example, rejects float16 with reduction="add" only when it runs.
 bool IsLightOp(const Node& node) {
   static const InlinedHashSet<std::string_view> light_ops{
       "Abs", "Add", "And", "Cast", "Concat", "Div", "Equal", "Exp", "Expand", "Gather", "Greater", "GreaterOrEqual",
