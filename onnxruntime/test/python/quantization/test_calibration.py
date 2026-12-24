@@ -627,6 +627,7 @@ class TestEntropyCalibrationBins(unittest.TestCase):
         with self.assertLogs(level="WARNING") as logs:
             self._calibrate_ranges(test_model_path.as_posix(), CalibrationMethod.Entropy)
         self.assertTrue(any("num_bins" in message for message in logs.output))
+        self.assertTrue(any("Softmax" in message for message in logs.output))
 
     def test_entropy_with_more_bins_clips_range_without_warning(self):
         test_model_path = Path(self._tmp_model_dir.name).joinpath("tiny_model.onnx")
@@ -673,6 +674,7 @@ class TestEntropyCalibrationBins(unittest.TestCase):
                 {"num_bins": 64, "num_quantized_bins": 128},
             )
         self.assertTrue(any("will fail" in message for message in logs.output))
+        self.assertTrue(any("Softmax" in message for message in logs.output))
 
     def test_quantize_static_entropy_calib_num_bins(self):
         test_model_path = Path(self._tmp_model_dir.name).joinpath("tiny_model.onnx")
