@@ -81,43 +81,5 @@ class Conv2dSpatialTiledProgram final : public Program<Conv2dSpatialTiledProgram
   uint32_t output_components_;
 };
 
-// Dedicated program for ResizeConcatConv so the normal Conv2dSpatialTiled
-// shader source and pipeline cache stay unchanged.
-class ResizeConcatConvProgram final : public Program<ResizeConcatConvProgram> {
- public:
-  ResizeConcatConvProgram(const Activation& activation, bool has_bias, uint32_t output_components)
-      : Program("ResizeConcatConv"),
-        activation_(activation),
-        has_bias_(has_bias),
-        output_components_(output_components) {}
-
-  Status GenerateShaderCode(ShaderHelper& shader) const override;
-
-  WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES(
-      {"in_h", ProgramUniformVariableDataType::Uint32},
-      {"in_w", ProgramUniformVariableDataType::Uint32},
-      {"out_h", ProgramUniformVariableDataType::Uint32},
-      {"out_w", ProgramUniformVariableDataType::Uint32},
-      {"pads", ProgramUniformVariableDataType::Uint32},
-      {"cin_vec", ProgramUniformVariableDataType::Uint32},
-      {"cout_vec", ProgramUniformVariableDataType::Uint32},
-      {"oc_tiles", ProgramUniformVariableDataType::Uint32},
-      {"logical_dispatch_x", ProgramUniformVariableDataType::Uint32},
-      {"logical_dispatch_y", ProgramUniformVariableDataType::Uint32},
-      {"logical_dispatch_z", ProgramUniformVariableDataType::Uint32},
-      {"low_h", ProgramUniformVariableDataType::Uint32},
-      {"low_w", ProgramUniformVariableDataType::Uint32},
-      {"low_c_vec", ProgramUniformVariableDataType::Uint32},
-      {"skip_c_vec", ProgramUniformVariableDataType::Uint32},
-      {"shift_h", ProgramUniformVariableDataType::Uint32},
-      {"shift_w", ProgramUniformVariableDataType::Uint32},
-      WEBGPU_PROGRAM_ACTIVATION_UNIFORM_VARIABLES);
-
- private:
-  const Activation& activation_;
-  bool has_bias_;
-  uint32_t output_components_;
-};
-
 }  // namespace webgpu
 }  // namespace onnxruntime

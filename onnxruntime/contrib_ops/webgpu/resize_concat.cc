@@ -7,7 +7,6 @@
 #include <sstream>
 #include <string>
 
-#include "contrib_ops/webgpu/resize_concat_helper.h"
 #include "contrib_ops/webgpu/webgpu_contrib_kernels.h"
 #include "core/common/inlined_containers.h"
 #include "core/common/narrow.h"

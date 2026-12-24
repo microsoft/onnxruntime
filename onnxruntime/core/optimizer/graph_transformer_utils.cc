@@ -563,8 +563,7 @@ InlinedVector<std::unique_ptr<GraphTransformer>> GenerateTransformers(
       // while we can fuse more activation.
       transformers.emplace_back(std::make_unique<ConvAddActivationFusion>(cpu_ep));
 
-      if (WebGpuEpHasContribKernel(execution_providers, "ResizeConcat", logger) &&
-          WebGpuEpHasContribKernel(execution_providers, "ResizeConcatConv", logger)) {
+      if (WebGpuEpHasContribKernel(execution_providers, "ResizeConcat", logger)) {
         uint32_t max_storage_buffers = WebGpuResizeConcatFusion::kDefaultMaxStorageBuffersPerShaderStage;
         uint64_t max_storage_binding_size = WebGpuResizeConcatFusion::kDefaultMaxStorageBufferBindingSize;
         std::string option_value;

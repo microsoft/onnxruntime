@@ -161,40 +161,27 @@ bool Conv2dSpatialTiledFitsDeviceLimits(const Conv2dSpatialTiledConfig& config,
          max_workgroup_storage_size >= config.workgroup_storage_bytes;
 }
 
-namespace {
-
-Status GenerateSpatialTiledShaderCode(ShaderHelper& shader,
-                                      const char* program_name,
-                                      const Activation& activation,
-                                      bool has_bias,
-                                      bool is_resize_concat,
-                                      uint32_t output_components,
-                                      uint32_t workgroup_size_x,
-                                      uint32_t workgroup_size_y) {
-  const uint32_t output_vectors_tile = workgroup_size_y;
+Status Conv2dSpatialTiledProgram::GenerateShaderCode(ShaderHelper& shader) const {
+  const uint32_t output_vectors_tile = WorkgroupSizeY();
   const uint32_t tile_width = TileWidthFor(output_vectors_tile);
   const uint32_t tile_height = kTileHeight;
-  const bool vector_output = output_components == 4;
+  const bool vector_output = output_components_ == 4;
   const uint32_t pixel_block_width = kPixelBlockWidth;
   const uint32_t accumulators_per_thread = kPixelBlockWidth * kPixelBlockHeight;
   const bool valid_components =
       (vector_output && (output_vectors_tile == 8 || output_vectors_tile == 16)) ||
-      (output_components == 1 && output_vectors_tile >= 1 && output_vectors_tile <= 16);
-  if (workgroup_size_x != (tile_width * tile_height) / accumulators_per_thread || !valid_components) {
+      (output_components_ == 1 && output_vectors_tile >= 1 && output_vectors_tile <= 16);
+  if (WorkgroupSizeX() != (tile_width * tile_height) / accumulators_per_thread || !valid_components) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
-                           program_name, " does not support output components ", output_components,
-                           " and workgroup size ", workgroup_size_x, "x", workgroup_size_y, ".");
+                           "Conv2dSpatialTiled does not support output components ", output_components_,
+                           " and workgroup size ", WorkgroupSizeX(), "x", output_vectors_tile, ".");
   }
 
   const auto& x = shader.AddInput("x", ShaderUsage::UseValueTypeAlias);
   const auto& w = shader.AddInput("w", ShaderUsage::UseValueTypeAlias);
   const ShaderVariableHelper* bias = nullptr;
-  if (has_bias) {
+  if (has_bias_) {
     bias = &shader.AddInput("bias", ShaderUsage::UseValueTypeAlias);
-  }
-  const ShaderVariableHelper* skip_x = nullptr;
-  if (is_resize_concat) {
-    skip_x = &shader.AddInput("x_skip", ShaderUsage::UseValueTypeAlias);
   }
   const auto& result = shader.AddOutput("result", ShaderUsage::UseValueTypeAlias);
 
@@ -204,7 +191,7 @@ Status GenerateSpatialTiledShaderCode(ShaderHelper& shader,
   const uint32_t shared_weights = 9 * kChunkVectorChannels * output_vectors_tile;
   const uint32_t thread_count = (tile_width * tile_height) / accumulators_per_thread * output_vectors_tile;
   const std::string value_type = vector_output ? "vec4<f32>" : "f32";
-  const std::string apply_activation = GetActivationSnippet(activation, value_type, "f32");
+  const std::string apply_activation = GetActivationSnippet(activation_, value_type, "f32");
   const auto to_value_type = [&](const std::string& expression) {
     return value_type + "(" + expression + ")";
   };
@@ -212,7 +199,7 @@ Status GenerateSpatialTiledShaderCode(ShaderHelper& shader,
   std::stringstream declarations;
   declarations << "var<workgroup> sx: array<vec4<f32>, " << patch_pixels << ">;\n"
                << "var<workgroup> sw: array<" << value_type << ", " << shared_weights << ">;\n"
-               << GetActivationDeclaration(activation, value_type, "f32");
+               << GetActivationDeclaration(activation_, value_type, "f32");
   shader.AdditionalImplementation() << declarations.str();
 
   std::stringstream body;
@@ -261,28 +248,11 @@ Status GenerateSpatialTiledShaderCode(ShaderHelper& shader,
            << "      let px = i - py * " << patch_width << ";\n"
            << "      let iy = tile_y * " << tile_height << " + py - pad_h;\n"
            << "      let ix = tile_x * " << tile_width << " + px - pad_w;\n"
-           << "      if (iy >= 0 && iy < in_h && ix >= 0 && ix < in_w) {\n";
-      if (is_resize_concat) {
-        body << "        let iy_u = u32(iy);\n"
-             << "        let ix_u = u32(ix);\n"
-             << "        if ((" << c_expr << ") < uniforms.low_c_vec) {\n"
-             << "          let resized_y = iy_u >> uniforms.shift_h;\n"
-             << "          let resized_x = ix_u >> uniforms.shift_w;\n"
-             << "          let x_offset = ((u32(batch) * uniforms.low_h + resized_y) * uniforms.low_w + resized_x) * "
-                "uniforms.low_c_vec + (" << c_expr << ");\n"
-             << "          v = vec4<f32>(" << x.GetByOffset("x_offset") << ");\n"
-             << "        } else {\n"
-             << "          let skip_channel = (" << c_expr << ") - uniforms.low_c_vec;\n"
-             << "          let skip_offset = ((u32(batch) * uniforms.in_h + iy_u) * uniforms.in_w + ix_u) * "
-                "uniforms.skip_c_vec + skip_channel;\n"
-             << "          v = vec4<f32>(" << skip_x->GetByOffset("skip_offset") << ");\n"
-             << "        }\n";
-      } else {
-        body << "        let x_offset = ((u32(batch) * uniforms.in_h + u32(iy)) * uniforms.in_w + u32(ix)) * cin_vec + "
-             << c_expr << ";\n"
-             << "        v = vec4<f32>(" << x.GetByOffset("x_offset") << ");\n";
-      }
-      body << "      }\n"
+           << "      if (iy >= 0 && iy < in_h && ix >= 0 && ix < in_w) {\n"
+           << "        let x_offset = ((u32(batch) * uniforms.in_h + u32(iy)) * uniforms.in_w + u32(ix)) * cin_vec + "
+           << c_expr << ";\n"
+           << "        v = vec4<f32>(" << x.GetByOffset("x_offset") << ");\n"
+           << "      }\n"
            << "    }\n"
            << "    is" << s << " = v;\n"
            << "  }\n";
@@ -379,7 +349,7 @@ Status GenerateSpatialTiledShaderCode(ShaderHelper& shader,
        << "  }\n"
        << "  let oc_idx = oc_wg * " << output_vectors_tile << " + oc_in_tile;\n";
   body << "  var bias_value = " << value_type << "(0.0);\n";
-  if (has_bias) {
+  if (has_bias_) {
     body << "  if (u32(oc_idx) < cout_vec) {\n"
          << "    bias_value = " << to_value_type(bias->GetByOffset("u32(oc_idx)")) << ";\n"
          << "  }\n";
@@ -403,18 +373,6 @@ Status GenerateSpatialTiledShaderCode(ShaderHelper& shader,
 
   shader.MainFunctionBody() << body.str();
   return Status::OK();
-}
-
-}  // namespace
-
-Status Conv2dSpatialTiledProgram::GenerateShaderCode(ShaderHelper& shader) const {
-  return GenerateSpatialTiledShaderCode(shader, "Conv2dSpatialTiled", activation_, has_bias_,
-                                        false, output_components_, WorkgroupSizeX(), WorkgroupSizeY());
-}
-
-Status ResizeConcatConvProgram::GenerateShaderCode(ShaderHelper& shader) const {
-  return GenerateSpatialTiledShaderCode(shader, "ResizeConcatConv", activation_, has_bias_,
-                                        true, output_components_, WorkgroupSizeX(), WorkgroupSizeY());
 }
 
 }  // namespace webgpu
