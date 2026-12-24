@@ -57,7 +57,8 @@ bool Conv2dSpatialTiledFitsDeviceLimits(const Conv2dSpatialTiledConfig& config,
 bool Conv2dSpatialTiledPrefersWeightPrefetch(uint64_t workgroups);
 
 // Whether the narrow output tile should replace the standard tile: only when both
-// dispatches stay within the low-parallelism weight-prefetch gate.
+// dispatches stay within the low-parallelism weight-prefetch gate and narrowing
+// does not increase the workgroup count.
 bool Conv2dSpatialTiledPrefersNarrowOutputTile(uint64_t base_workgroups, uint64_t narrow_workgroups);
 
 class Conv2dSpatialTiledProgram final : public Program<Conv2dSpatialTiledProgram> {
