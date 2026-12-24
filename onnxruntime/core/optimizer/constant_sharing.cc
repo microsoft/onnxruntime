@@ -136,9 +136,27 @@ Status ConstantSharing::ApplyImpl(Graph& graph, bool& modified, int /*graph_leve
   // Maps the key of an initializer value (see `MakeValueKey`) to the first initializer with that value.
   InlinedHashMap<std::string, NodeArg*> value_key_to_shared_arg_map;
   const InitializedTensorSet& initialized_tensor_set = graph.GetAllInitializedTensors();
-  InlinedVector<std::string> original_initializer_names;
-  original_initializer_names.reserve(initialized_tensor_set.size());
+  InlinedVector<std::pair<std::string, const ONNX_NAMESPACE::TensorProto*>> candidate_initializers;
+  candidate_initializers.reserve(initialized_tensor_set.size());
   for (const auto& entry : initialized_tensor_set) {
+    // Cheaply filter on data type and element count from TensorProto before graph lookups.
+    const ONNX_NAMESPACE::TensorProto* tensor_proto = entry.second;
+    if (tensor_proto == nullptr || !IsSupportedDataType(tensor_proto->data_type())) {
+      continue;
+    }
+    int64_t num_elements = 1;
+    bool allowed_size = true;
+    for (int64_t dim_value : tensor_proto->dims()) {
+      if (dim_value <= 0 || num_elements > ConstantSharing::TENSOR_ELEM_COUNT_THRESHOLD / dim_value) {
+        allowed_size = false;
+        break;
+      }
+      num_elements *= dim_value;
+    }
+    if (!allowed_size) {
+      continue;
+    }
+
     // Ignore if the initializer exists in graph output,
     // or not a constant initializer (implicitly excludes the graph input).
     if (!graph_utils::IsConstantInitializer(graph, entry.first) ||
@@ -146,10 +164,10 @@ Status ConstantSharing::ApplyImpl(Graph& graph, bool& modified, int /*graph_leve
         excluded_initializers_.find(entry.first) != excluded_initializers_.end()) {
       continue;
     }
-    original_initializer_names.push_back(entry.first);
+    candidate_initializers.emplace_back(entry.first, tensor_proto);
   }
 
-  for (const auto& initializer_name : original_initializer_names) {
+  for (const auto& [initializer_name, tensor_proto] : candidate_initializers) {
     NodeArg* origin_initializer_node_arg = graph.GetNodeArg(initializer_name);
     int64_t num_elements = 1;
     if (origin_initializer_node_arg == nullptr ||
@@ -157,30 +175,53 @@ Status ConstantSharing::ApplyImpl(Graph& graph, bool& modified, int /*graph_leve
       continue;
     }
 
-    // Ignore if not constant initializers.
-    const ONNX_NAMESPACE::TensorProto* tensor_proto = graph.GetConstantInitializer(
-        origin_initializer_node_arg->Name(), true);
-    if (!tensor_proto || !IsSupportedDataType(tensor_proto->data_type())) {
+    const Initializer initializer{*tensor_proto, graph.ModelPath()};
+    const std::string value_key = MakeValueKey(initializer);
+    const auto existing_it = value_key_to_shared_arg_map.find(value_key);
+    if (existing_it == value_key_to_shared_arg_map.end()) {
+      // Only register as a shareable target if it has at least one explicit consumer and no subgraph usage.
+      const auto consumers = graph.GetConsumerNodes(origin_initializer_node_arg->Name());
+      bool has_explicit_consumer = false;
+      bool found_subgraph_usage = false;
+      for (const Node* const_node : consumers) {
+        for (const NodeArg* implicit_input : const_node->ImplicitInputDefs()) {
+          if (implicit_input == origin_initializer_node_arg) {
+            found_subgraph_usage = true;
+            break;
+          }
+        }
+        if (found_subgraph_usage) {
+          break;
+        }
+        if (!has_explicit_consumer) {
+          for (const NodeArg* input_def : const_node->InputDefs()) {
+            if (input_def == origin_initializer_node_arg) {
+              has_explicit_consumer = true;
+              break;
+            }
+          }
+        }
+      }
+      if (!found_subgraph_usage && has_explicit_consumer) {
+        value_key_to_shared_arg_map.emplace(value_key, origin_initializer_node_arg);
+      }
       continue;
     }
+
     // A map used to collect those consumers who have inputs use origin_initializer_node_arg.
     // > The key is consumer Node pointer.
     // > The value is a list of indices for the consumer Nodes' input (that used origin_initializer_node_arg).
     InlinedHashMap<const Node*, InlinedVector<int>> consumer_node_to_input_ports_map;
     bool found_subgraph_usage = PrepareInputPortsToReplace(graph, origin_initializer_node_arg,
                                                            consumer_node_to_input_ports_map);
-    if (found_subgraph_usage || consumer_node_to_input_ports_map.size() == 0) {
+    if (found_subgraph_usage || consumer_node_to_input_ports_map.empty()) {
       continue;
     }
-    const Initializer initializer{*tensor_proto, graph.ModelPath()};
-    auto [it, inserted] = value_key_to_shared_arg_map.try_emplace(MakeValueKey(initializer),
-                                                                  origin_initializer_node_arg);
-    if (!inserted) {
-      shared_count += 1;
-      ReplaceInputsToUseSharedInitializer(graph, consumer_node_to_input_ports_map, origin_initializer_node_arg,
-                                          it->second);
-      modified = true;
-    }
+
+    shared_count += 1;
+    ReplaceInputsToUseSharedInitializer(graph, consumer_node_to_input_ports_map, origin_initializer_node_arg,
+                                        existing_it->second);
+    modified = true;
   }
   if (shared_count > 0) {
     LOGS(logger, INFO) << "Total shared scalar initializer count: " << shared_count;

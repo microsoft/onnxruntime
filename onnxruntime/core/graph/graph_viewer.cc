@@ -98,6 +98,7 @@ GraphViewer::GraphViewer(const Graph& graph, const IndexedSubGraph* filter_info)
 #endif
   }
 
+  nodes_in_topological_order_.reserve(static_cast<size_t>(graph_->NumberOfNodes()));
   graph.ReverseDFSFrom(
       leaf_nodes,
       nullptr,

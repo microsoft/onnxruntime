@@ -2023,12 +2023,29 @@ void Graph::ReverseDFSFrom(gsl::span<const Node* const> from,
     if (leave) stack.emplace_back(&n, true);
 
     if (comp) {
+      const size_t input_edge_count = n.GetInputEdgesCount();
+      if (input_edge_count == 0) {
+        continue;
+      }
+      if (input_edge_count == 1) {
+        const Node* in = &(*n.InputNodesBegin());
+        if (!stop || !stop(&n, in)) {
+          const NodeIndex idx = in->Index();
+          if (!visited[idx]) {
+            stack.emplace_back(in, false);
+          }
+        }
+        continue;
+      }
       InlinedVector<const Node*> sorted_nodes;
+      sorted_nodes.reserve(input_edge_count);
       for (auto iter = n.InputNodesBegin(); iter != n.InputNodesEnd(); ++iter) {
         if (stop && stop(&n, &(*iter))) continue;
         sorted_nodes.push_back(&(*iter));
       }
-      std::sort(sorted_nodes.begin(), sorted_nodes.end(), comp);
+      if (sorted_nodes.size() > 1) {
+        std::sort(sorted_nodes.begin(), sorted_nodes.end(), comp);
+      }
       for (const auto* in : sorted_nodes) {
         const NodeIndex idx = in->Index();
         if (!visited[idx]) {
@@ -2576,57 +2593,63 @@ void Graph::MemoryEfficientTopologicalSort(const Node* yield_op,
 GSL_SUPPRESS(es .84)  // noisy warning about ignoring return value from insert(...)
 Status Graph::PerformTopologicalSortAndCheckIsAcyclic() {
   nodes_in_topological_order_.clear();
-  std::unordered_set<NodeIndex> downstream_nodes;  // nodes downstream of the node we're currently checking
-  std::unordered_set<NodeIndex> nodes_seen;        // nodes we have seen but may not have been added to nodes_added yet
-  std::unordered_set<NodeIndex> nodes_added;       // nodes added to topo order
-  std::stack<NodeIndex> stack;
+  if (num_of_nodes_ > 0) {
+    nodes_in_topological_order_.reserve(static_cast<size_t>(num_of_nodes_));
+  }
+
+  const size_t max_node_index = static_cast<size_t>(MaxNodeIndex());
+  enum : uint8_t {
+    kNodeUnseen = 0,
+    kNodeInStack = 1 << 0,  // seen and currently downstream of nodes being explored (cycle detection)
+    kNodeSeen = 1 << 1,     // seen (may or may not have been added yet)
+    kNodeAdded = 1 << 2,    // added to nodes_in_topological_order_
+  };
+  InlinedVector<uint8_t> node_state(max_node_index, kNodeUnseen);
+  InlinedVector<NodeIndex> stack;
+  stack.reserve(max_node_index);
 
   // push the root nodes into nodes_in_topological_order in the order they were defined in the model
   // to ensure that is consistent.
   auto& nodes_in_original_order = Nodes();
-  std::for_each(nodes_in_original_order.cbegin(), nodes_in_original_order.cend(),
-                [&](const Node& node) {
-                  auto index = node.Index();
+  for (const Node& node : nodes_in_original_order) {
+    const auto index = node.Index();
 
-                  // find the top level nodes in the graph.
-                  // need to also consider nodes that only have Constants as inputs as top level nodes,
-                  // as the constant will get replaced by an initializer.
-                  auto input_edges = node.GetRelationships().input_edges;
-                  auto has_inputs = std::any_of(input_edges.cbegin(), input_edges.cend(),
-                                                [](const Node::EdgeEnd& edge) {
-                                                  return edge.GetNode().OpType() != kConstant;
-                                                });
+    // find the top level nodes in the graph.
+    // need to also consider nodes that only have Constants as inputs as top level nodes,
+    // as the constant will get replaced by an initializer.
+    const auto& input_edges = node.GetRelationships().input_edges;
+    const bool has_inputs = std::any_of(input_edges.cbegin(), input_edges.cend(),
+                                        [](const Node::EdgeEnd& edge) {
+                                          return edge.GetNode().OpType() != kConstant;
+                                        });
 
-                  if (!has_inputs) {
-                    // add to the topological list, and ensure we skip these nodes when walking the graph
-                    nodes_in_topological_order_.push_back(index);
-                    nodes_added.insert(index);
-                    nodes_seen.insert(index);
-                  }
-                });
+    if (!has_inputs) {
+      // add to the topological list, and ensure we skip these nodes when walking the graph
+      nodes_in_topological_order_.push_back(index);
+      node_state[index] = kNodeSeen | kNodeAdded;
+    }
 
-  // find all the leaf nodes (nodes with no output edges as there's no edge to a graph output)
-  for (auto iter = Nodes().begin(); iter != Nodes().end(); ++iter) {
-    if (iter->relationships_.output_edges.empty()) {
-      stack.push(iter->Index());
+    // find all the leaf nodes (nodes with no output edges as there's no edge to a graph output)
+    if (node.relationships_.output_edges.empty() && (node_state[index] & kNodeAdded) == 0) {
+      stack.push_back(index);
     }
   }
 
   // work our way up from the leaf nodes
   while (!stack.empty()) {
-    const NodeIndex current = stack.top();
-    stack.pop();
+    const NodeIndex current = stack.back();
+    stack.pop_back();
 
-    if (nodes_added.find(current) != nodes_added.end()) {
+    const uint8_t state = node_state[current];
+    if ((state & kNodeAdded) != 0) {
       continue;
     }
 
-    if (nodes_seen.find(current) != nodes_seen.end()) {
+    if ((state & kNodeSeen) != 0) {
       // we popped the stack and are back to a node that was seen previously,
       // so we know all the upstream nodes from it have been added.
       nodes_in_topological_order_.push_back(current);
-      nodes_added.insert(current);
-      downstream_nodes.erase(current);
+      node_state[current] = kNodeSeen | kNodeAdded;
       continue;
     }
 
@@ -2637,23 +2660,21 @@ Status Graph::PerformTopologicalSortAndCheckIsAcyclic() {
 
     // node hasn't been seen before, so mark it as seen and re-add it along with its inputs
     // also mark it as downstream of anything new that is added to the stack to detect acyclic graphs
-    nodes_seen.insert(current);
-    downstream_nodes.insert(current);
+    node_state[current] = kNodeSeen | kNodeInStack;
 
-    stack.push(current);
+    stack.push_back(current);
 
     for (auto iter = node->InputNodesBegin(), end = node->InputNodesEnd(); iter != end; ++iter) {
       const NodeIndex idx = iter->Index();
       // the input to this node is also downstream of this node
-      if (downstream_nodes.find(idx) != downstream_nodes.end()) {
-        Status status(ONNXRUNTIME, onnxruntime::common::StatusCode::FAIL,
+      if ((node_state[idx] & kNodeInStack) != 0) {
+        return Status(ONNXRUNTIME, onnxruntime::common::StatusCode::FAIL,
                       "This is an invalid model. Error: the graph is not acyclic.");
-        return status;
       }
 
       // avoid re-processing nodes
-      if (nodes_seen.find(idx) == nodes_seen.end()) {
-        stack.push(idx);
+      if ((node_state[idx] & kNodeSeen) == 0) {
+        stack.push_back(idx);
       }
     }
   }
@@ -3543,28 +3564,30 @@ common::Status Graph::TypeCheckInputsAndInitializers() {
   }
 
   // Infer/check type and shape for all initializers from their values
+  TypeProto reusable_tensor_type;
+  auto* reusable_tensor_elem = reusable_tensor_type.mutable_tensor_type();
   for (auto& initializer_pair : name_to_initial_tensor_) {
     const std::string& name = initializer_pair.first;
     auto* node_arg = GetNodeArg(name);
     // If node_arg is null, we ignore this as a potentially unused initializer here
     if (nullptr != node_arg) {
       const TensorProto* tensor_proto = initializer_pair.second;
-      TypeProto tensor_type;
-      tensor_type.mutable_tensor_type()->set_elem_type(tensor_proto->data_type());
-      auto initializer_type = DataTypeUtils::ToType(tensor_type);
-      auto nodearg_type = node_arg->Type();
-      if (nullptr == nodearg_type)
-        node_arg->SetType(initializer_type);
-      else if (initializer_type != nodearg_type) {
-        return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
-                               "Type Error: Data in initializer '", name, "' has element type ", *initializer_type,
-                               " but usage of initializer in graph expects ", *nodearg_type);
-      }
-
-      // Set shape accordingly.
-      TensorShapeProto inferred_shape;
-      for (auto dim : tensor_proto->dims()) {
-        inferred_shape.add_dim()->set_dim_value(dim);
+      const auto* existing_type_proto = node_arg->TypeAsProto();
+      const auto nodearg_type = node_arg->Type();
+      const bool elem_type_matches =
+          nodearg_type != nullptr && existing_type_proto != nullptr &&
+          utils::HasTensorType(*existing_type_proto) &&
+          existing_type_proto->tensor_type().elem_type() == tensor_proto->data_type();
+      if (!elem_type_matches) {
+        reusable_tensor_elem->set_elem_type(tensor_proto->data_type());
+        auto initializer_type = DataTypeUtils::ToType(reusable_tensor_type);
+        if (nullptr == nodearg_type) {
+          node_arg->SetType(initializer_type);
+        } else if (initializer_type != nodearg_type) {
+          return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
+                                 "Type Error: Data in initializer '", name, "' has element type ", *initializer_type,
+                                 " but usage of initializer in graph expects ", *nodearg_type);
+        }
       }
 
       const TensorShapeProto* p_existing_shape = node_arg->Shape();
@@ -3572,6 +3595,10 @@ common::Status Graph::TypeCheckInputsAndInitializers() {
         // use the inferred shape if this is a constant initializer (cannot be overridden).
         // if not it has a matching graph input, and we prefer the shape info (or lack of info) from the graph input
         if (GetConstantInitializer(name, false) != nullptr) {
+          TensorShapeProto inferred_shape;
+          for (auto dim : tensor_proto->dims()) {
+            inferred_shape.add_dim()->set_dim_value(dim);
+          }
           node_arg->SetShape(inferred_shape);
         }
       } else {
@@ -3603,35 +3630,47 @@ common::Status Graph::TypeCheckInputsAndInitializers() {
 }
 
 Status Graph::VerifyNodeAndOpMatch(const ResolveOptions& options) {
-  CheckerContext ctx;
-  ctx.set_ir_version(gsl::narrow_cast<int>(IrVersion()));
-  ctx.set_opset_imports(DomainToVersionMap());
-  ctx.set_schema_registry(schema_registry_.get());
-  // Set the parent directory of model path to load external tensors if exist
-  // ONNX expects a UTF-8 string here.
-  ctx.set_model_dir(ToUTF8String(ModelPath().parent_path().native()));
+  // CheckerContext and LexicalScopeContext are only needed when at least one node has not had its
+  // OpSchema resolved yet (i.e., !node.Op()). Skip constructing them and copying all input/output
+  // names into std::unordered_set<std::string> on repeat resolves where every node already has an Op.
+  const bool has_unresolved_node = std::any_of(
+      nodes_in_topological_order_.cbegin(), nodes_in_topological_order_.cend(),
+      [this](NodeIndex node_index) { return GetNode(node_index)->Op() == nullptr; });
 
-  LexicalScopeContext parent;
-  if (parent_node_) {
-    // add outer scope values. these are set as implicit inputs to the node containing the subgraph
-    // in BuildConnections, which happens prior to this being called during Graph::Resolve
-    const auto& outer_scope_values = parent_node_->ImplicitInputDefs();
-    parent.output_names.reserve(outer_scope_values.size());
+  std::optional<CheckerContext> ctx;
+  std::optional<LexicalScopeContext> parent;
+  std::optional<LexicalScopeContext> lsc;
+  if (has_unresolved_node) {
+    ctx.emplace();
+    ctx->set_ir_version(gsl::narrow_cast<int>(IrVersion()));
+    ctx->set_opset_imports(DomainToVersionMap());
+    ctx->set_schema_registry(schema_registry_.get());
+    // Set the parent directory of model path to load external tensors if exist
+    // ONNX expects a UTF-8 string here.
+    ctx->set_model_dir(ToUTF8String(ModelPath().parent_path().native()));
 
-    for (const auto* implicit_inputs : outer_scope_values) {
-      parent.output_names.insert(implicit_inputs->Name());
+    parent.emplace();
+    if (parent_node_) {
+      // add outer scope values. these are set as implicit inputs to the node containing the subgraph
+      // in BuildConnections, which happens prior to this being called during Graph::Resolve
+      const auto& outer_scope_values = parent_node_->ImplicitInputDefs();
+      parent->output_names.reserve(outer_scope_values.size());
+
+      for (const auto* implicit_inputs : outer_scope_values) {
+        parent->output_names.insert(implicit_inputs->Name());
+      }
+    } else {
+      // we may have some locally defined outer scope args if we're in the middle of constructing a subgraph
+      // and need to call Resolve. parent_node_ would be null in this case
+      parent->output_names.insert(outer_scope_node_arg_names_.cbegin(), outer_scope_node_arg_names_.cend());
     }
-  } else {
-    // we may have some locally defined outer scope args if we're in the middle of constructing a subgraph
-    // and need to call Resolve. parent_node_ would be null in this case
-    parent.output_names.insert(outer_scope_node_arg_names_.cbegin(), outer_scope_node_arg_names_.cend());
-  }
 
-  LexicalScopeContext lsc{parent};
-  lsc.output_names.reserve(resolve_context_.inputs_and_initializers.size() + resolve_context_.output_args.size());
+    lsc.emplace(*parent);
+    lsc->output_names.reserve(resolve_context_.inputs_and_initializers.size() + resolve_context_.output_args.size());
 
-  for (const std::string_view& input : resolve_context_.inputs_and_initializers) {
-    lsc.output_names.insert(std::string(input));
+    for (const std::string_view& input : resolve_context_.inputs_and_initializers) {
+      lsc->output_names.insert(std::string(input));
+    }
   }
 
   for (auto node_index : nodes_in_topological_order_) {
@@ -3647,13 +3686,13 @@ Status Graph::VerifyNodeAndOpMatch(const ResolveOptions& options) {
           // if this is first Graph::Resolve call, we may have a NodeProto that was set on the Node so we can skip
           // the ToProto call.
           if (const NodeProto* orig_node_proto = node.GetOriginalNodeProto(); orig_node_proto) {
-            checker::check_node(*orig_node_proto, ctx, lsc);
+            checker::check_node(*orig_node_proto, *ctx, *lsc);
             // clear original as we don't know if the node will be modified once the Graph::Resolve completes.
             node.SetOriginalNodeProto(nullptr);
           } else {
             NodeProto node_proto;
             node.ToProto(node_proto);
-            checker::check_node(node_proto, ctx, lsc);
+            checker::check_node(node_proto, *ctx, *lsc);
           }
         }
         ORT_CATCH(const std::exception& ex) {
@@ -3725,9 +3764,11 @@ Status Graph::VerifyNodeAndOpMatch(const ResolveOptions& options) {
 
     NO_CHANGE_ON_SYNC_FLAG(ORT_RETURN_IF_ERROR(InferAndVerifyTypeMatch(node, *p_op, options)));
 
-    // Accumulate output names of the iterated Node
-    for (const auto& output : node.OutputDefs()) {
-      lsc.output_names.insert(output->Name());
+    if (lsc.has_value()) {
+      // Accumulate output names of the iterated Node
+      for (const auto& output : node.OutputDefs()) {
+        lsc->output_names.insert(output->Name());
+      }
     }
   }
 

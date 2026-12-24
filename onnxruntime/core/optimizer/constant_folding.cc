@@ -571,7 +571,12 @@ static int64_t GetConstantFoldingMaxOutputSize(const ConfigOptions& config_optio
 }
 
 Status ConstantFolding::ApplyImpl(Graph& graph, bool& modified, int graph_level, const logging::Logger& logger) const {
-  bool have_updated_nodes = false;
+  // Track which NodeArgs have been newly folded to constants or had their shapes updated by
+  // downstream re-inference, so we only re-run UpdateShapeInference on nodes within the dirty
+  // cone instead of every remaining node in the graph. If an `If` node is inlined, fall back to
+  // full re-inference because inlining introduces new nodes/edges outside the original topo order.
+  bool force_update_all_shapes = false;
+  InlinedHashSet<const NodeArg*> updated_node_args;
   GraphViewer graph_viewer(graph);
   auto& order = graph_viewer.GetNodesInTopologicalOrder();
 
@@ -591,12 +596,30 @@ Status ConstantFolding::ApplyImpl(Graph& graph, bool& modified, int graph_level,
 
     ORT_RETURN_IF_ERROR(Recurse(*node, modified, graph_level, logger));
 
-    // Updating a node may allow shape inferencing to infer output shapes of following nodes,
-    // so re-run the shape inferencing. use have_updated_nodes as that only applies to this Graph
-    // (vs. 'modified' which is passed into subgraphs and applies to the main graph and all subgraphs)
-    // Ignore any control flow node containing subgraphs as UpdateShapeInference is not intended to be used on it.
-    if (have_updated_nodes && !node->ContainsSubgraph()) {
-      ORT_RETURN_IF_ERROR(graph.UpdateShapeInference(*node));
+    // Updating a node may allow shape inferencing to infer output shapes of downstream nodes,
+    // so re-run shape inferencing on nodes whose inputs were affected by an earlier fold in this
+    // graph. Ignore control flow nodes containing subgraphs as UpdateShapeInference is not intended
+    // to be used on them.
+    if (!node->ContainsSubgraph() && (force_update_all_shapes || !updated_node_args.empty())) {
+      bool needs_shape_update = force_update_all_shapes;
+      if (!needs_shape_update) {
+        for (const NodeArg* input_def : node->InputDefs()) {
+          if (input_def != nullptr && input_def->Exists() && updated_node_args.count(input_def) != 0) {
+            needs_shape_update = true;
+            break;
+          }
+        }
+      }
+      if (needs_shape_update) {
+        ORT_RETURN_IF_ERROR(graph.UpdateShapeInference(*node));
+        if (!force_update_all_shapes) {
+          for (const NodeArg* output_def : node->OutputDefs()) {
+            if (output_def != nullptr && output_def->Exists()) {
+              updated_node_args.insert(output_def);
+            }
+          }
+        }
+      }
     }
 
     bool converted_to_constant = false;
@@ -611,7 +634,7 @@ Status ConstantFolding::ApplyImpl(Graph& graph, bool& modified, int graph_level,
       if (folded) {
         // Node removal is done within ConstantFoldIfNode()
         modified = true;
-        have_updated_nodes = true;
+        force_update_all_shapes = true;
       }
     } else if (node->OpType().compare("Shape") == 0) {
       converted_to_constant = ConstantFoldShapeNode(graph, *node);
@@ -877,6 +900,14 @@ Status ConstantFolding::ApplyImpl(Graph& graph, bool& modified, int graph_level,
     }
 
     if (converted_to_constant) {
+      if (!force_update_all_shapes) {
+        for (const NodeArg* output_def : node->OutputDefs()) {
+          if (output_def != nullptr && output_def->Exists()) {
+            updated_node_args.insert(output_def);
+          }
+        }
+      }
+
       // Remove single-output node chain for inputs of the node
       auto p_ip_node = node->InputNodesBegin();
       const auto p_ip_node_end = node->InputNodesEnd();
@@ -892,7 +923,6 @@ Status ConstantFolding::ApplyImpl(Graph& graph, bool& modified, int graph_level,
       graph_utils::RemoveNodeOutputEdges(graph, *node);
       graph.RemoveNode(node->Index());
       modified = true;
-      have_updated_nodes = true;
     }
   }
 

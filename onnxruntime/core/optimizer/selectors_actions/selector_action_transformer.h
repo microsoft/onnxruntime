@@ -106,17 +106,26 @@ class SelectorActionRegistry {
   const Entry* LookUp(const std::string& name) const;
 
 #if !defined(ORT_MINIMAL_BUILD)
+  struct EntryWithVersions {
+    const Entry* entry;
+    const std::vector<ONNX_NAMESPACE::OperatorSetVersion>* versions;
+  };
+
   // return matching registered Entries
   auto LookUpByOpTypeAndDomain(const std::string& op_type,
                                const std::string& domain) const -> std::vector<gsl::not_null<const Entry*>>;
+
+  // zero-allocation lookup returning a span of registered entries and their supported versions
+  gsl::span<const EntryWithVersions> LookUpEntriesByOpTypeAndDomain(const std::string& op_type,
+                                                                    const std::string& domain) const;
 #endif  // !defined(ORT_MINIMAL_BUILD)
 
  private:
   std::unordered_map<std::string, const Entry> name_to_entry_;
 
 #if !defined(ORT_MINIMAL_BUILD)
-  // auxiliary mapping to enable lookup by op type or "domain:op type"
-  std::unordered_multimap<std::string, const Entry*> op_type_to_entry_;
+  // auxiliary mapping to enable zero-allocation lookup by (domain, op_type)
+  InlinedHashMap<std::string, InlinedHashMap<std::string, InlinedVector<EntryWithVersions>>> domain_op_type_to_entries_;
 #endif  // !defined(ORT_MINIMAL_BUILD)
 };
 
