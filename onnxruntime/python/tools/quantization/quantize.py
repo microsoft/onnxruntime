@@ -664,7 +664,7 @@ def quantize_static(
                 CalibNumBins = int :
                     Default is 128 when the calibration method selected is Entropy, and 2048 when it is
                     Percentile or Distribution. Number of bins used to build the histogram of tensor values
-                    during calibration.
+                    during calibration. A larger value can cut Softmax outputs too far.
                 CalibNumQuantizedBins = int :
                     Default is 128. Number of quantized bins used when the calibration method selected is
                     Entropy. It must be smaller than CalibNumBins. If CalibNumBins // 2 equals
