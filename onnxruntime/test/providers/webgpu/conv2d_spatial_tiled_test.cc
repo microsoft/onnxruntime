@@ -90,6 +90,35 @@ struct ConvDispatchExpectation {
   std::string_view workgroup{};
 };
 
+void RunConvTest(OpTester& test, std::unique_ptr<IExecutionProvider> webgpu_ep,
+                 ConvDispatchExpectation expectation) {
+  std::vector<std::string> dispatches;
+  SessionOptions options;
+  ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  if (expectation.error != nullptr) {
+    test.Config(OpTester::ExpectResult::kExpectFailure, expectation.error);
+  }
+
+  if (!expectation.program.empty()) {
+    options.session_log_severity_level = ORT_LOGGING_LEVEL_INFO;
+    options.user_logging_param = &dispatches;
+    options.user_logging_function = [](void* param, OrtLoggingLevel, const char*, const char*,
+                                       const char*, const char* message) {
+      if (std::string_view{message}.starts_with("Starting program \"")) {
+        static_cast<std::vector<std::string>*>(param)->emplace_back(message);
+      }
+    };
+  }
+  test.Config(options).ConfigEp(std::move(webgpu_ep)).RunWithConfig();
+  if (!expectation.program.empty()) {
+    const std::string prefix = "Starting program \"" + std::string{expectation.program};
+    EXPECT_TRUE(std::any_of(dispatches.begin(), dispatches.end(), [&](const std::string& dispatch) {
+      return dispatch.starts_with(prefix) && dispatch.find(expectation.workgroup) != std::string::npos;
+    })) << "Missing expected dispatch for "
+        << expectation.program;
+  }
+}
+
 template <typename T>
 void RunConv2dSpatialTiledEndToEndTest(bool use_auto_pad, const std::string& auto_pad,
                                        bool weight_is_initializer, bool has_bias,
@@ -183,7 +212,6 @@ void RunConv2dSpatialTiledEndToEndTest(bool use_auto_pad, const std::string& aut
     return converted;
   };
 
-  std::vector<std::string> dispatches;
   OpTester test("Conv", 11, onnxruntime::kMSInternalNHWCDomain);
   test.AddAttribute("group", static_cast<int64_t>(1));
   test.AddAttribute("kernel_shape", std::vector<int64_t>{kernel, kernel});
@@ -206,8 +234,6 @@ void RunConv2dSpatialTiledEndToEndTest(bool use_auto_pad, const std::string& aut
     test.AddInput<T>("B", {cout}, convert(b_f), weight_is_initializer);
   }
   test.AddOutput<T>("Y", {batch, out_h, out_w, cout}, convert(expected_f));
-  SessionOptions options;
-  ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
   if constexpr (std::is_same_v<T, MLFloat16>) {
     test.SetOutputAbsErr("Y", 0.05f);
     test.SetOutputRelErr("Y", 0.02f);
@@ -215,28 +241,7 @@ void RunConv2dSpatialTiledEndToEndTest(bool use_auto_pad, const std::string& aut
     test.SetOutputAbsErr("Y", 1e-4f);
     test.SetOutputRelErr("Y", 1e-4f);
   }
-  if (expectation.error != nullptr) {
-    test.Config(OpTester::ExpectResult::kExpectFailure, expectation.error);
-  }
-
-  if (!expectation.program.empty()) {
-    options.session_log_severity_level = ORT_LOGGING_LEVEL_INFO;
-    options.user_logging_param = &dispatches;
-    options.user_logging_function = [](void* param, OrtLoggingLevel, const char*, const char*,
-                                       const char*, const char* message) {
-      if (std::string_view{message}.starts_with("Starting program \"")) {
-        static_cast<std::vector<std::string>*>(param)->emplace_back(message);
-      }
-    };
-  }
-  test.Config(options).ConfigEp(std::move(webgpu_ep)).RunWithConfig();
-  if (!expectation.program.empty()) {
-    const std::string prefix = "Starting program \"" + std::string{expectation.program};
-    EXPECT_TRUE(std::any_of(dispatches.begin(), dispatches.end(), [&](const std::string& dispatch) {
-      return dispatch.starts_with(prefix) && dispatch.find(expectation.workgroup) != std::string::npos;
-    })) << "Missing expected dispatch for "
-        << expectation.program;
-  }
+  RunConvTest(test, std::move(webgpu_ep), expectation);
 }
 
 TEST(Conv2dSpatialTiledEndToEndTest, FloatPrepackAndAutoPad) {
@@ -275,11 +280,38 @@ TEST(Conv2dSpatialTiledEndToEndTest, FusedActivations) {
   }
 }
 
-std::unique_ptr<IExecutionProvider> WebGpuExecutionProviderWithConvAlgorithm(ConvAlgorithm algorithm) {
+std::unique_ptr<IExecutionProvider> WebGpuExecutionProviderWithConvAlgorithm(ConvAlgorithm algorithm,
+                                                                             bool channels_last = true) {
   ConfigOptions provider_options;
   const std::string name{ConvAlgorithmName(algorithm)};
   ORT_THROW_IF_ERROR(provider_options.AddConfigEntry(options::kConvAlgorithm, name.c_str()));
+  if (!channels_last) {
+    ORT_THROW_IF_ERROR(provider_options.AddConfigEntry(options::kPreferredLayout, options::kPreferredLayout_NCHW));
+  }
   return WebGpuExecutionProviderWithOptions(provider_options);
+}
+
+TEST(WebGpuConvAlgorithmTest, ForceNchwPointwisePaths) {
+  for (const auto& [algorithm, program] : {
+           std::pair{ConvAlgorithm::MatMul, "MatMul"},
+           std::pair{ConvAlgorithm::Conv2dMM, "Conv2dMM"},
+       }) {
+    for (const bool initializer : {false, true}) {
+      SCOPED_TRACE(ConvAlgorithmName(algorithm));
+      SCOPED_TRACE(initializer);
+      auto ep = WebGpuExecutionProviderWithConvAlgorithm(algorithm, /*channels_last=*/false);
+      if (!ep) {
+        GTEST_SKIP() << "WebGPU execution provider is not available.";
+      }
+
+      OpTester test("Conv", 11);
+      test.AddAttribute("pads", std::vector<int64_t>{0, 0, 0, 0});
+      test.AddInput<float>("X", {1, 2, 2, 2}, {1, 2, 3, 4, 5, 6, 7, 8});
+      test.AddInput<float>("W", {3, 2, 1, 1}, {1, 2, -1, 3, 2, -2}, initializer);
+      test.AddOutput<float>("Y", {1, 3, 2, 2}, {11, 14, 17, 20, 14, 16, 18, 20, -8, -8, -8, -8});
+      RunConvTest(test, std::move(ep), {.program = program});
+    }
+  }
 }
 
 TEST(WebGpuConvAlgorithmTest, ForceOverlappingFp16Paths) {
@@ -294,9 +326,12 @@ TEST(WebGpuConvAlgorithmTest, ForceOverlappingFp16Paths) {
     for (const bool initializer : {true, false}) {
       SCOPED_TRACE(ConvAlgorithmName(algorithm));
       SCOPED_TRACE(initializer);
-      RunConv2dSpatialTiledEndToEndTest<MLFloat16>(true, "SAME_UPPER", initializer, true, "Relu", {},
-                                                   WebGpuExecutionProviderWithConvAlgorithm(algorithm),
-                                                   {.program = program});
+      for (const bool use_auto_pad : {false, true}) {
+        SCOPED_TRACE(use_auto_pad);
+        RunConv2dSpatialTiledEndToEndTest<MLFloat16>(use_auto_pad, "SAME_UPPER", initializer, true, "Relu", {},
+                                                     WebGpuExecutionProviderWithConvAlgorithm(algorithm),
+                                                     {.program = program});
+      }
     }
   }
 #endif
