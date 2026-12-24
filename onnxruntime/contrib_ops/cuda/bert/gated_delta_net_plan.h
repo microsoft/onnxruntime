@@ -296,17 +296,15 @@ inline Plan SelectPlan(const Descriptor& desc, size_t smem_per_block_optin) {
     // and cutting the scan's per-chunk serial dependency chain by >2x for long small-batch prefills.
     // Keep SM121 (integrated LPDDR5X) on the fused SMEM chunked path to avoid workspace traffic.
     // Ada (SM 8.9, 99 KB opt-in smem, 128 SMs) fits the same tiles and gains the same prepare parallelism.
-    // Hopper (SM 9.x, 227 KB opt-in smem, HBM3) also gains from the split for long, narrow (batch x heads <= 64) scans.
     const int64_t longest_seq = (desc.total_tokens + batch - 1) / batch;
     const bool is_sm120_discrete =
         (desc.sm_major == 12 && desc.sm_minor == 0) || (desc.sm_major == 8 && desc.sm_minor == 9);
-    const bool is_high_bw_discrete = is_sm120_discrete || desc.sm_major == 9;
-    const bool auto_split_discrete = desc.preferred_engine == Engine::kAuto &&
-                                     is_high_bw_discrete &&
-                                     longest_seq >= 1024 &&
-                                     batch * desc.num_heads_v <= 64;
+    const bool auto_split_sm120 = desc.preferred_engine == Engine::kAuto &&
+                                  is_sm120_discrete &&
+                                  longest_seq >= 1024 &&
+                                  batch * desc.num_heads_v <= 64;
     const bool want_split =
-        split_shape_ok && (desc.preferred_engine == Engine::kChunkedSplit || auto_split_discrete);
+        split_shape_ok && (desc.preferred_engine == Engine::kChunkedSplit || auto_split_sm120);
     if (want_split) {
       const int bt_candidates[2] = {64, 32};
       for (int bt : bt_candidates) {

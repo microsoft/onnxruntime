@@ -66,14 +66,6 @@ def has_w8a8_support():
     return capability[0] >= 12 or capability == (8, 9)
 
 
-def hc8_fused_up_default_on():
-    """Whether an unset ep.cuda.hyper_connection_hc8_fused_up enables the fused up path (default on for SM 9.x)."""
-    env = os.environ.get("ORT_HC8_FUSED_UP_PREFILL")
-    if env is not None:
-        return int(env) != 0
-    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9
-
-
 HALF_TYPES = (TP.FLOAT16, TP.BFLOAT16) if has_bf16_support() else (TP.FLOAT16,)
 IO_TYPES = (TP.FLOAT, *HALF_TYPES)
 HC8_W8A8_OPTION = "ep.cuda.hyper_connection_hc8_w8a8_down_prefill"
@@ -594,8 +586,8 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
     def test_hc8_fused_up_prefill(self):
         """ep.cuda.hyper_connection_hc8_fused_up opts prefill rows (>= 64) into the fused hc8 up kernel.
 
-        The fused kernel quantizes the down activations to INT8, so it is off by default except on SM 9.x: with "0"
-        the result matches the cuBLAS path over the dequantized weights; with "1" the result stays close to that path.
+        The fused kernel quantizes the down activations to INT8, so it is off by default: without the option the
+        result matches the cuBLAS path over the dequantized weights; with it the result stays close to that path.
         Both prologue modes are covered, and the last row of the partial 65-row case carries an outlier activation.
         """
         C, H, R = 4, 2048, 256
@@ -627,15 +619,11 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
                             inputs["streams"][-1, 3] = 32.0
                         feeds = {k: v.numpy() for k, v in inputs.items() if k not in weight_names}
                         exp_pre, exp_gate, exp_streams = reference({**inputs, **ref_weights}, dtype, C, H, ATTRS)
-                        off = sessions["0"].run(None, feeds)
-                        np.testing.assert_allclose(off[0], exp_pre.numpy(), rtol=rtol, atol=atol)
-                        np.testing.assert_allclose(off[1], exp_gate.numpy(), rtol=rtol, atol=atol)
-                        np.testing.assert_allclose(off[2], exp_streams.numpy(), rtol=rtol, atol=atol)
-                        # Without the option, the session follows the architecture default.
-                        default_mode = "1" if hc8_fused_up_default_on() else "0"
-                        for actual, expected in zip(
-                            sessions[None].run(None, feeds), sessions[default_mode].run(None, feeds), strict=True
-                        ):
+                        default = sessions[None].run(None, feeds)
+                        np.testing.assert_allclose(default[0], exp_pre.numpy(), rtol=rtol, atol=atol)
+                        np.testing.assert_allclose(default[1], exp_gate.numpy(), rtol=rtol, atol=atol)
+                        np.testing.assert_allclose(default[2], exp_streams.numpy(), rtol=rtol, atol=atol)
+                        for actual, expected in zip(sessions["0"].run(None, feeds), default, strict=True):
                             np.testing.assert_array_equal(actual, expected)
 
                         pre, gate, streams_out = sessions["1"].run(None, feeds)
@@ -645,10 +633,10 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
                         np.testing.assert_allclose(streams_out, exp_streams.numpy(), rtol=rtol, atol=atol)
                         if not hc8_fused_up_dispatches():
                             # Older devices and pre-SM80 kernel images fall back to the cuBLAS path.
-                            for actual, expected in zip((pre, gate, streams_out), off, strict=True):
+                            for actual, expected in zip((pre, gate, streams_out), default, strict=True):
                                 np.testing.assert_array_equal(actual, expected)
                         elif rows == 65:
-                            self.assertFalse(np.array_equal(pre, off[0]), "fused up did not dispatch")
+                            self.assertFalse(np.array_equal(pre, default[0]), "fused up did not dispatch")
                             for actual, expected in zip(
                                 sessions["1"].run(None, feeds), (pre, gate, streams_out), strict=True
                             ):

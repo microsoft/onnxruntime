@@ -4140,9 +4140,7 @@ TEST(GatedDeltaNetPlanTest, AutomaticSelectionKeepsTheFusedEngine) {
     return gdn::SelectPlan(d, 232448).engine;
   };
 
-  // Hopper auto-selects the split engine for long prefills with at most 64 (batch x value-head) scans.
-  EXPECT_EQ(engine_for(1, 1024), gdn::Engine::kChunkedSplit);
-  EXPECT_EQ(engine_for(1, 512), gdn::Engine::kChunked);
+  EXPECT_EQ(engine_for(1, 1024), gdn::Engine::kChunked);
   EXPECT_EQ(engine_for(2, 1024), gdn::Engine::kChunked);
   EXPECT_EQ(engine_for(3, 1024), gdn::Engine::kChunked);
   EXPECT_EQ(engine_for(4, 1024), gdn::Engine::kChunked);
@@ -4155,14 +4153,6 @@ TEST(GatedDeltaNetPlanTest, AutomaticSelectionKeepsTheFusedEngine) {
   wide.batch = 4;
   wide.total_tokens = 4096;
   EXPECT_EQ(gdn::SelectPlan(wide, 232448).engine, gdn::Engine::kChunked);
-
-  // Data-center Ampere keeps the fused engine for the same long single-sequence prefill.
-  gdn::Descriptor ampere = base;
-  ampere.sm_major = 8;
-  ampere.sm_minor = 0;
-  ampere.batch = 1;
-  ampere.total_tokens = 1024;
-  EXPECT_EQ(gdn::SelectPlan(ampere, 166912).engine, gdn::Engine::kChunked);
 
   // Explicit requests retain both engines for diagnostics and benchmarking.
   gdn::Descriptor forced = base;
@@ -4290,8 +4280,6 @@ TEST(GatedDeltaNetPlanTest, CompactCaptureUsesDeviceCountRecurrentTail) {
   d.num_heads_k = 16;
   d.num_heads_v = 48;
   d.batch = 1;
-  // Pin the fused engine: Hopper would otherwise auto-select the split engine for this 1024-token row.
-  d.preferred_engine = gdn::Engine::kChunked;
   const gdn::Plan inactive = gdn::SelectPlan(d, 232448);
   EXPECT_EQ(inactive.engine, gdn::Engine::kChunked);
   EXPECT_FALSE(inactive.state_update_tail_pass);

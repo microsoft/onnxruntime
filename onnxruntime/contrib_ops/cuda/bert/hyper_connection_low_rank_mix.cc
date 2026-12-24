@@ -56,16 +56,15 @@ HyperConnectionLowRankMix<T>::HyperConnectionLowRankMix(const OpKernelInfo& info
                     : hc8_cfg == "1";
   hc8_noncluster_ = onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_HC8_NONCLUSTER", 0) != 0;
   // The fused hc8 up prefill path additionally quantizes the down activations to INT8 (one FP32 scale per row), so
-  // it is opt-in on top of hc8 except on SM 9.x, where it is on by default: session config
-  // ep.cuda.hyper_connection_hc8_fused_up ("0" or "1"), else ORT_HC8_FUSED_UP_PREFILL (default on for SM 9.x only).
+  // it is opt-in on top of hc8: session config ep.cuda.hyper_connection_hc8_fused_up ("0" or "1"), else
+  // ORT_HC8_FUSED_UP_PREFILL (default off).
   const std::string fused_up_cfg =
       info.GetConfigOptions().GetConfigOrDefault("ep.cuda.hyper_connection_hc8_fused_up", "");
   ORT_ENFORCE(fused_up_cfg.empty() || fused_up_cfg == "0" || fused_up_cfg == "1",
               "ep.cuda.hyper_connection_hc8_fused_up must be \"0\" or \"1\", got \"", fused_up_cfg, "\"");
   enable_hc8_fused_up_ =
       fused_up_cfg.empty()
-          ? onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_HC8_FUSED_UP_PREFILL",
-                                                                  GetDeviceProp().major == 9 ? 1 : 0) != 0
+          ? onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_HC8_FUSED_UP_PREFILL", 0) != 0
           : fused_up_cfg == "1";
   // On SM120+ the W8A8 prefill also quantizes the normalized streams to INT8 (down GEMM, PreMix, and injection), so it
   // is opt-in on top of the fused up path: kOrtSessionOptionsCudaHc8W8A8DownPrefill ("0" or "1"), else

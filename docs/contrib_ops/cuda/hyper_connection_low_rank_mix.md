@@ -33,9 +33,7 @@ With `ep.cuda.hyper_connection_hc8=1`, eligible constant down and up weights are
 packed in INT8 with one scale per 32 inputs. Set
 `ep.cuda.hyper_connection_hc8_fused_up=1` to also quantize the down projection's
 output (one scale per row) for the fused INT8 up kernel, which is eligible
-starting at 64 rows. When the option is unset, the fused up kernel is on by
-default on SM 9.x and off elsewhere (`ORT_HC8_FUSED_UP_PREFILL` overrides that
-default); set the option to `0` to keep the cuBLAS path on SM 9.x.
+starting at 64 rows.
 
 On SM 12.0+ with at least 256 rows, `ep.cuda.hyper_connection_hc8_w8a8_down_prefill=1`
 additionally quantizes the normalized streams to INT8 with one scale per row and
