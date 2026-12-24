@@ -16,6 +16,7 @@
 #include "core/graph/constants.h"
 #include "core/graph/graph.h"
 #include "core/providers/xnnpack/xnnpack_execution_provider.h"
+#include "core/providers/xnnpack/xnnpack_init.h"
 #include "core/session/inference_session.h"
 #include "core/session/onnxruntime_cxx_api.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
@@ -575,6 +576,77 @@ TEST(XnnpackEP, TestConvTranspose_With_OutputShape) {
                    1e-2f /* fp32_abs_err */,
                });
 }
+
+#ifdef XNNPACK_FP16_SUPPORTED
+// fp16 Conv or ConvTranspose with a constant bias
+static void RunFp16ConvWithBiasTest(const std::string& op_type, const std::vector<int64_t>& input_shape,
+                                    const std::vector<int64_t>& weight_shape, int64_t group,
+                                    bool add_relu = false) {
+  auto build_test_case = [&](ModelTestBuilder& builder) {
+    const int64_t num_output_channels = op_type == "Conv" ? weight_shape[0] : weight_shape[1] * group;
+    // different value per channel, well above fp32_abs_err
+    std::vector<MLFloat16> bias;
+    for (int64_t i = 0; i < num_output_channels; ++i) {
+      bias.push_back(MLFloat16(static_cast<float>(i + 1)));
+    }
+
+    auto* input_arg = builder.MakeInput<float>(input_shape, -1.f, 1.f);
+    auto* input_fp16 = builder.MakeIntermediate();
+    auto* weight_arg = builder.MakeInitializer<MLFloat16>(weight_shape, MLFloat16(-1.f), MLFloat16(1.f));
+    auto* bias_arg = builder.MakeInitializer<MLFloat16>({num_output_channels}, bias);
+    auto* conv_output = builder.MakeIntermediate();
+    auto* output_arg = builder.MakeOutput();
+
+    builder.AddNode("Cast", {input_arg}, {input_fp16})
+        .AddAttribute("to", static_cast<int64_t>(TensorProto_DataType_FLOAT16));
+    builder.AddNode(op_type, {input_fp16, weight_arg, bias_arg}, {conv_output})
+        .AddAttribute("group", group);
+    if (add_relu) {
+      auto* relu_output = builder.MakeIntermediate();
+      builder.AddNode("Relu", {conv_output}, {relu_output});
+      conv_output = relu_output;
+    }
+    builder.AddNode("Cast", {conv_output}, {output_arg})
+        .AddAttribute("to", static_cast<int64_t>(TensorProto_DataType_FLOAT));
+  };
+
+  std::function<void(const Graph&)> verify = [&op_type](const Graph& graph) {
+    int num_conv = 0;
+    for (const auto& node : graph.Nodes()) {
+      if (node.OpType() == op_type) {
+        ++num_conv;
+        EXPECT_EQ(node.GetExecutionProviderType(), kXnnpackExecutionProvider);
+      }
+    }
+    EXPECT_EQ(num_conv, 1);
+  };
+
+  EPVerificationParams params;
+  // allow for fp16 rounding, the CPU EP may run the node in fp32
+  params.fp32_abs_err = 0.1f;
+  params.graph_verifier = &verify;
+
+  RunModelTest(build_test_case, "xnnpack_test_graph_fp16_conv_with_bias", params);
+}
+
+TEST(XnnpackEP, TestConvFp16_With_Bias) {
+  RunFp16ConvWithBiasTest("Conv", {1, 4, 8, 8} /* input_shape */, {6, 4, 3, 3} /* weight_shape */, 1 /* group */);
+  RunFp16ConvWithBiasTest("Conv", {1, 4, 8, 8}, {4, 1, 3, 3}, 4);
+  RunFp16ConvWithBiasTest("Conv", {1, 4, 8, 8}, {6, 4, 3, 3}, 1, true /* add_relu */);
+  // 1D
+  RunFp16ConvWithBiasTest("Conv", {1, 4, 16}, {6, 4, 3}, 1);
+  RunFp16ConvWithBiasTest("Conv", {1, 4, 16}, {4, 1, 3}, 4);
+}
+
+TEST(XnnpackEP, TestConvTransposeFp16_With_Bias) {
+  RunFp16ConvWithBiasTest("ConvTranspose", {1, 4, 8, 8} /* input_shape */, {4, 6, 3, 3} /* weight_shape */,
+                          1 /* group */);
+  RunFp16ConvWithBiasTest("ConvTranspose", {1, 4, 8, 8}, {4, 1, 3, 3}, 4);
+  // 1D
+  RunFp16ConvWithBiasTest("ConvTranspose", {1, 4, 16}, {4, 6, 3}, 1);
+  RunFp16ConvWithBiasTest("ConvTranspose", {1, 4, 16}, {4, 1, 3}, 4);
+}
+#endif  // XNNPACK_FP16_SUPPORTED
 
 TEST(XnnpackEP, TestConvTranspose_qdq) {
   const ORTCHAR_T* ort_model_path = ORT_MODEL_FOLDER "test_conv_follow_convtrans_s8.onnx";

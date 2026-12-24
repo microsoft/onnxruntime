@@ -434,12 +434,14 @@ ConvBase::ConvBase(const OpKernelInfo& info, bool is_transpose)
   // as the weight input is a constant initializer we can calculate all the sizes here instead of in Compute
   const Tensor* Weight = nullptr;
   int weight_index = 1;
+  int bias_index = 2;
   auto input_dtype = X.TypeAsProto()->tensor_type().elem_type();
   if (input_dtype == ONNX_NAMESPACE::TensorProto_DataType_FLOAT) {
     conv_type_ = OpComputeType::op_compute_type_fp32;
   } else if (input_dtype == ONNX_NAMESPACE::TensorProto_DataType_INT8 ||
              input_dtype == ONNX_NAMESPACE::TensorProto_DataType_UINT8) {
     weight_index = 3;
+    bias_index = 8;
     conv_type_ = ParseQuantParamAndConType(info, quant_param_, input_dtype);
   } else if (input_dtype == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16) {
     conv_type_ = OpComputeType::op_compute_type_fp16;
@@ -468,17 +470,10 @@ ConvBase::ConvBase(const OpKernelInfo& info, bool is_transpose)
   }
 
   // we only take nodes with no bias, or a constant bias.
-  bool has_bias = input_defs.size() == 3 && input_defs[2]->Exists();
-  if (conv_type_ == OpComputeType::op_compute_type_fp32) {
-    ORT_ENFORCE(has_bias == false || info.TryGetConstantInput(2, &B_),
-                "Invalid Node with non-constant Bias input. XNNPACK EP should not have asked for the node. Node name:",
-                node.Name());
-  } else {
-    has_bias = input_defs.size() == 9 && input_defs[8]->Exists();
-    ORT_ENFORCE(has_bias == false || info.TryGetConstantInput(8, &B_),
-                "Invalid Node with non-constant Bias input. XNNPACK EP should not have asked for the node. Node name:",
-                node.Name());
-  }
+  const bool has_bias = input_defs.size() == static_cast<size_t>(bias_index) + 1 && input_defs[bias_index]->Exists();
+  ORT_ENFORCE(has_bias == false || info.TryGetConstantInput(bias_index, &B_),
+              "Invalid Node with non-constant Bias input. XNNPACK EP should not have asked for the node. Node name:",
+              node.Name());
 
   // HW from NHWC or W from NWC
   const TensorShape input_shape = rank == 4 ? TensorShape{X_shape[1], X_shape[2]}
