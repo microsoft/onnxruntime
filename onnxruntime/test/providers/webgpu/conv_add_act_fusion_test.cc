@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#if !defined(ORT_MINIMAL_BUILD) && !defined(DISABLE_CONTRIB_OPS)
+
 #include <string>
 #include <vector>
 
@@ -10,7 +12,6 @@
 #include "core/graph/graph_utils.h"
 #include "core/optimizer/conv_add_act_fusion.h"
 #include "core/optimizer/graph_transformer_mgr.h"
-#include "core/session/onnxruntime_session_options_config_keys.h"
 #include "test/test_environment.h"
 #include "test/unittest_util/graph_transform_test_builder.h"
 #include "test/util/include/asserts.h"
@@ -132,3 +133,5 @@ TEST(WebGpuConvAddActivationFusionTest, DoesNotFuseMixedExecutionProviderActivat
 }  // namespace
 }  // namespace test
 }  // namespace onnxruntime
+
+#endif  // !defined(ORT_MINIMAL_BUILD) && !defined(DISABLE_CONTRIB_OPS)
