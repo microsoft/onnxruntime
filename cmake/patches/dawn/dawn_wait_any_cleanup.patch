@@ -1,7 +1,7 @@
 diff --git a/third_party/emdawnwebgpu/pkg/webgpu/src/library_webgpu.js b/third_party/emdawnwebgpu/pkg/webgpu/src/library_webgpu.js
 --- a/third_party/emdawnwebgpu/pkg/webgpu/src/library_webgpu.js
 +++ b/third_party/emdawnwebgpu/pkg/webgpu/src/library_webgpu.js
-@@ -135,8 +135,16 @@ var LibraryWebGPU = {
+@@ -135,8 +135,17 @@ var LibraryWebGPU = {
        futures: [],
        futureInsert: (futureId, promise) => {
  #if ASYNCIFY
@@ -16,11 +16,12 @@ diff --git a/third_party/emdawnwebgpu/pkg/webgpu/src/library_webgpu.js b/third_p
 +          {{{ runtimeKeepalivePop() }}}
 +          future.done = true;
 +          future.waiters.forEach((wake) => wake(futureId));
++          future.waiters.clear();
 +        });
  #endif
        },
      },
-@@ -713,25 +721,32 @@ var LibraryWebGPU = {
+@@ -713,25 +722,35 @@ var LibraryWebGPU = {
  #if ASYNCIFY
    emwgpuWaitAny__async: true,
    emwgpuWaitAny: (futurePtr, futureCount, timeoutMSPtr) => Asyncify.handleAsync(async () => {
@@ -62,6 +63,10 @@ diff --git a/third_party/emdawnwebgpu/pkg/webgpu/src/library_webgpu.js b/third_p
 +    });
 +    clearTimeout(timer);
 +    futures.forEach((future) => future.waiters.delete(wake));
-     delete WebGPU.Internals.futures[firstResolvedFuture];
+-    delete WebGPU.Internals.futures[firstResolvedFuture];
++    // It is 0 if the wait timed out.
++    if (firstResolvedFuture) {
++      delete WebGPU.Internals.futures[firstResolvedFuture];
++    }
      return firstResolvedFuture;
    }),

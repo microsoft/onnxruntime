@@ -585,7 +585,7 @@ TEST(WebGpuContextTest, ReplayProfilesEncodingSeparatelyFromSubmission) {
     ASSERT_EQ(commands.size(), command_count);
     for (bool profile : {true, false}) {
       if (profile) context.StartProfiling();
-      context.Replay(commands, manager, recording);
+      ASSERT_STATUS_OK(context.Replay(commands, manager, recording));
       ASSERT_STATUS_OK(context.FlushAndWaitChecked(manager, recording));
       profiling::Events events;
       ASSERT_STATUS_OK(context.CollectProfilingData(events));
@@ -2026,7 +2026,7 @@ TEST(WebGpuContextTest, ReplaysCopyOnlyGraphAndRetainsBuffersUntilRelease) {
   intermediate = nullptr;
   values = {4, 5, 6};
   manager.Upload(recording, values.data(), source.Get(), sizeof(values));
-  context.Replay(commands, manager, recording);
+  ASSERT_STATUS_OK(context.Replay(commands, manager, recording));
   EXPECT_EQ(ReadBufferWithExternalCommandEncoder<3>(context, destination.Get()), values);
   EXPECT_EQ(recording.num_pending_dispatches, 0u);
   context.ReleaseGraphResources(commands);
@@ -2062,7 +2062,7 @@ TEST(WebGpuContextTest, ReplaysPartialClearBetweenCopies) {
   for (uint32_t run = 1; run <= 3; ++run) {
     values.fill(run);
     manager.Upload(recording, values.data(), source.Get(), sizeof(values));
-    context.Replay(commands, manager, recording);
+    ASSERT_STATUS_OK(context.Replay(commands, manager, recording));
     EXPECT_EQ(ReadBufferWithExternalCommandEncoder<3>(context, destination.Get()),
               (std::array<uint32_t, 3>{0, 0, values[2]}));
     EXPECT_EQ(recording.num_pending_dispatches, 0u);

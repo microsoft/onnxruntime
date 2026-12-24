@@ -1417,7 +1417,10 @@ Status WebGpuContext::CollectProfilingData(profiling::Events& events) {
                         static_cast<int>(map_async_result->status), ", message: ", map_async_result->message);
 
       auto mapped_data = static_cast<const uint64_t*>(query_read_buffer.GetConstMappedRange());
-      ORT_RETURN_IF(mapped_data == nullptr, "Failed to get mapped range for the timestamp query buffer.");
+      if (mapped_data == nullptr) {
+        query_read_buffer.Unmap();
+        return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Failed to get mapped range for the timestamp query buffer.");
+      }
 
       for (size_t i = 0; i < pending_kernels.size(); i++) {
         const PendingKernelInfo& pending_kernel_info = pending_kernels[i];
