@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include "core/providers/cuda/cu_inc/programmatic_launch.cuh"
+#include "core/providers/cuda/cuda_per_device_flag.h"
 #include "contrib_ops/cuda/llm/moe_gemm/moe_gemv_fp4.h"
 
 #include <cuda_fp16.h>
@@ -850,6 +852,10 @@ __global__ void __launch_bounds__(128, (MT == 1) ? 5 : 3) MoeGemvTcNvfp4RowMajor
     cutlass_kernels::ActivationParams activation_params,
     const int* permuted_row_to_source_row, int num_rows, int expanded_num_rows) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+  // Programmatic dependent launch, as in MoeGemvFp4DecodeKernel: FC1 waits for the routing kernel, then lets FC2 start.
+  // FC2 reads the expert maps and its first weights before it waits for the FC1 output.
+  if constexpr (FusedSwiGlu) onnxruntime::cuda::GridWait();
+  onnxruntime::cuda::GridLaunchDependents();
   const int tid = static_cast<int>(threadIdx.x);
   const int warp_id = tid >> 5;
   const int lane = tid & 31;
@@ -944,6 +950,7 @@ __global__ void __launch_bounds__(128, (MT == 1) ? 5 : 3) MoeGemvTcNvfp4RowMajor
       cur_se[m] = __ldg(reinterpret_cast<const uint16_t*>(se_base[m] + k128 * 8 + t * 2));
       cur_so[m] = __ldg(reinterpret_cast<const uint16_t*>(so_base[m] + k128 * 8 + t * 2));
     }
+    if constexpr (!FusedSwiGlu) onnxruntime::cuda::GridWait();
 
 #pragma unroll 1
     for (; k128 < full_k128; k128 += 4) {
@@ -992,6 +999,7 @@ __global__ void __launch_bounds__(128, (MT == 1) ? 5 : 3) MoeGemvTcNvfp4RowMajor
 
   // Zero-idle warp tail split for remaining 1..3 k128 blocks (e.g. K=2304 -> rem_k128=2 -> 1 k64/warp;
   // K=1152 -> rem_k128=1 -> 1 k32/warp)!
+  if constexpr (!FusedSwiGlu) onnxruntime::cuda::GridWait();
   if (rem_k128 == 2) {
     const int k64 = (full_k128 << 1) + warp_id;
     const uint4* act_u4 = reinterpret_cast<const uint4*>(act_row + k64 * 64 + t * 16);
@@ -1067,6 +1075,169 @@ __global__ void __launch_bounds__(128, (MT == 1) ? 5 : 3) MoeGemvTcNvfp4RowMajor
       StoreMoeGemvFp4Pair<__nv_bfloat16, FusedSwiGlu, EnableBias>(
           g_sum, u_sum, expert_bias, out, row0 + r_loc, c_even, n, expert, activation_params);
     }
+  }
+#endif
+}
+
+// Persistent form of MoeGemvTcNvfp4RowMajorKernel for K % 512 == 0 with the same arithmetic. The work is one item per
+// (chunk of up to 8 routes of an expert, tile of MT * 16 columns). Only the device knows how many chunks a decode step
+// has, so a grid with a block per possible item is mostly empty blocks. Here the grid holds one wave of blocks, each of
+// which walks every gridDim.x-th item and loads the first weights of its next item while it computes the last step of
+// the current one.
+template <bool FusedSwiGlu, bool EnableBias, int MT = 2>
+__global__ void __launch_bounds__(128, 4) MoeGemvTcNvfp4PersistentKernel(
+    const __nv_bfloat16* act, const uint8_t* weight, const uint8_t* block_scales, const float* global_scales,
+    const __nv_bfloat16* bias, __nv_bfloat16* out,
+    const int64_t* expert_first_token_offset, const int* permuted_row_to_expert, int num_experts,
+    int64_t weight_expert_stride, int64_t scale_expert_stride, int n, int k,
+    cutlass_kernels::ActivationParams activation_params,
+    const int* permuted_row_to_source_row, int num_rows, int expanded_num_rows) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+  constexpr int kMaxRoutes = 64;
+  constexpr int kRoutesPerChunk = 8;
+  struct Chunk {
+    int first_route;
+    int routes;
+    int expert;
+    float global_scale;
+  };
+  __shared__ Chunk s_chunks[kMaxRoutes];
+  __shared__ int s_source_row[kMaxRoutes];
+  // A padding of the routes would avoid bank conflicts of the sums, but the kernel is 2% slower with it on SM 12.0.
+  __shared__ float s_red[2][4][MT * 16][kRoutesPerChunk];
+
+  // Programmatic dependent launch, as in MoeGemvFp4DecodeKernel: FC1 waits for the routing kernel, then lets FC2 start.
+  // FC2 reads the expert maps and its first weights before it waits for the FC1 output.
+  if constexpr (FusedSwiGlu) onnxruntime::cuda::GridWait();
+  onnxruntime::cuda::GridLaunchDependents();
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp_id = tid >> 5;
+  const int lane = tid & 31;
+
+  // Routes are sorted by expert and followed by -1. A chunk starts at every 8th route of an expert.
+  const int expert_of_route = tid < expanded_num_rows ? permuted_row_to_expert[tid] : -1;
+  const bool valid = expert_of_route >= 0 && expert_of_route < num_experts;
+  int64_t expert_begin = 0, expert_end = 0;
+  float global_scale_of_route = 0.0f;
+  if (valid) {
+    expert_begin = expert_first_token_offset[expert_of_route];
+    expert_end = expert_first_token_offset[expert_of_route + 1];
+    global_scale_of_route = global_scales[expert_of_route];
+    s_source_row[tid] = permuted_row_to_source_row ? permuted_row_to_source_row[tid] % num_rows : tid;
+  }
+  const bool leads = valid && ((tid - static_cast<int>(expert_begin)) % kRoutesPerChunk) == 0;
+  const uint32_t leaders = __ballot_sync(0xffffffffu, leads);
+  __shared__ int s_leader_count[4];
+  if (lane == 0) s_leader_count[warp_id] = __popc(leaders);
+  __syncthreads();
+  const int chunk_count = s_leader_count[0] + s_leader_count[1];  // at most kMaxRoutes routes, in warps 0 and 1
+  if (leads) {
+    const int index = (warp_id == 1 ? s_leader_count[0] : 0) + __popc(leaders & ((1u << lane) - 1u));
+    s_chunks[index] = Chunk{tid, min(kRoutesPerChunk, static_cast<int>(expert_end) - tid), expert_of_route,
+                            global_scale_of_route};
+  }
+  __syncthreads();
+
+  const int tiles = n / (MT * 16);
+  const int items = chunk_count * tiles;
+  const int steps = k >> 7;  // a multiple of 4: every warp runs steps / 4 steps of 128 inputs per item
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  const int64_t w_row_bytes = k >> 1;
+  const int64_t s_row_bytes = k >> 4;
+
+  int item = static_cast<int>(blockIdx.x);
+  if (item >= items) return;
+  const uint8_t* w_base = nullptr;
+  const uint8_t* s_base = nullptr;
+  const auto select = [&](int index) {
+    const Chunk& chunk = s_chunks[index / tiles];
+    const int64_t column = static_cast<int64_t>(index % tiles) * (MT * 16) + 2 * g;
+    w_base = weight + static_cast<int64_t>(chunk.expert) * weight_expert_stride + column * w_row_bytes + t * 16;
+    s_base = block_scales + static_cast<int64_t>(chunk.expert) * scale_expert_stride + column * s_row_bytes + t * 2;
+  };
+  uint4 next_even[MT], next_odd[MT];
+  uint32_t next_scale_even[MT], next_scale_odd[MT];
+  const auto load_weights = [&](int step) {
+#pragma unroll
+    for (int m = 0; m < MT; ++m) {
+      const uint8_t* w = w_base + (m * 16) * w_row_bytes + step * 64;
+      const uint8_t* s = s_base + (m * 16) * s_row_bytes + step * 8;
+      next_even[m] = LoadWeightU4Streaming(w);
+      next_odd[m] = LoadWeightU4Streaming(w + w_row_bytes);
+      next_scale_even[m] = __ldg(reinterpret_cast<const uint16_t*>(s));
+      next_scale_odd[m] = __ldg(reinterpret_cast<const uint16_t*>(s + s_row_bytes));
+    }
+  };
+  select(item);
+  load_weights(warp_id);
+  if constexpr (!FusedSwiGlu) onnxruntime::cuda::GridWait();
+
+  int buffer = 0;
+#pragma unroll 1
+  while (item < items) {
+    const Chunk chunk = s_chunks[item / tiles];
+    const int first_column = (item % tiles) * (MT * 16);
+    const int next_item = item + static_cast<int>(gridDim.x);
+    const int route = chunk.first_route + min(g, chunk.routes - 1);
+    const __nv_bfloat16* act_row = act + static_cast<int64_t>(s_source_row[route]) * k;
+    float acc[MT][4] = {};
+#pragma unroll 1
+    for (int step = warp_id; step < steps; step += 4) {
+      const auto* x = reinterpret_cast<const uint4*>(act_row + step * 128 + t * 32);
+      const uint4 b0 = x[0], b1 = x[1], b2 = x[2], b3 = x[3];
+      uint4 even[MT], odd[MT];
+      uint32_t scale_even[MT], scale_odd[MT];
+#pragma unroll
+      for (int m = 0; m < MT; ++m) {
+        even[m] = next_even[m];
+        odd[m] = next_odd[m];
+        scale_even[m] = next_scale_even[m];
+        scale_odd[m] = next_scale_odd[m];
+      }
+      int next_step = step + 4;
+      if (next_step >= steps && next_item < items) {
+        select(next_item);
+        next_step = warp_id;
+      }
+      if (next_step < steps) load_weights(next_step);
+#pragma unroll
+      for (int m = 0; m < MT; ++m) {
+        const uint32_t se = RoundedScalePair<__nv_bfloat16>(scale_even[m], chunk.global_scale);
+        const uint32_t so = RoundedScalePair<__nv_bfloat16>(scale_odd[m], chunk.global_scale);
+        const uint32_t se_lo = __byte_perm(se, se, 0x1010u), so_lo = __byte_perm(so, so, 0x1010u);
+        const uint32_t se_hi = __byte_perm(se, se, 0x3232u), so_hi = __byte_perm(so, so, 0x3232u);
+        AccumNvfp4WordPair(acc[m], even[m].x, odd[m].x, se_lo, so_lo, b0);
+        AccumNvfp4WordPair(acc[m], even[m].y, odd[m].y, se_lo, so_lo, b1);
+        AccumNvfp4WordPair(acc[m], even[m].z, odd[m].z, se_hi, so_hi, b2);
+        AccumNvfp4WordPair(acc[m], even[m].w, odd[m].w, se_hi, so_hi, b3);
+      }
+    }
+#pragma unroll
+    for (int m = 0; m < MT; ++m) {
+      s_red[buffer][warp_id][m * 16 + 2 * g][2 * t] = acc[m][0];
+      s_red[buffer][warp_id][m * 16 + 2 * g][2 * t + 1] = acc[m][1];
+      s_red[buffer][warp_id][m * 16 + 2 * g + 1][2 * t] = acc[m][2];
+      s_red[buffer][warp_id][m * 16 + 2 * g + 1][2 * t + 1] = acc[m][3];
+    }
+    // The next item writes the other buffer, so one barrier per item protects both.
+    __syncthreads();
+    const __nv_bfloat16* expert_bias = EnableBias ? (bias + static_cast<int64_t>(chunk.expert) * n) : nullptr;
+    if (tid < MT * 64) {
+      const int r = tid / (MT * 8);
+      const int pair = tid - r * (MT * 8);
+      if (r < chunk.routes) {
+        const auto& red = s_red[buffer];
+        const float even_sum = red[0][2 * pair][r] + red[1][2 * pair][r] + red[2][2 * pair][r] + red[3][2 * pair][r];
+        const float odd_sum =
+            red[0][2 * pair + 1][r] + red[1][2 * pair + 1][r] + red[2][2 * pair + 1][r] + red[3][2 * pair + 1][r];
+        StoreMoeGemvFp4Pair<__nv_bfloat16, FusedSwiGlu, EnableBias>(even_sum, odd_sum, expert_bias, out,
+                                                                    chunk.first_route + r, first_column + 2 * pair, n,
+                                                                    chunk.expert, activation_params);
+      }
+    }
+    buffer ^= 1;
+    item = next_item;
   }
 #endif
 }
@@ -1573,39 +1744,64 @@ void LaunchMoeGemvFp4RawNPacked(
           const bool use_mt2 = (n % 32 == 0) &&
                                (tc_mt_env == 2 || (tc_mt_env == 0 && k <= 512 && n >= 1024));
           const unsigned max_chunks = static_cast<unsigned>(expanded_num_rows < 64 ? expanded_num_rows : 64);
-          if (use_mt2) {
+          static onnxruntime::cuda::CudaPerDeviceFlag sm90_image;
+          const bool use_pdl = programmatic_dependent_launch && Fp4MoeGemvUsePdl() && sm90_image.Get([](int device) {
+            return onnxruntime::cuda::DeviceRunsSm90Kernels(device,
+                                                            MoeGemvTcNvfp4RowMajorKernel<FusedSwiGlu, false, 1>);
+          });
+          const auto launch_tc = [&](auto kernel, dim3 grid, auto... args) {
+            CUDA_CALL_THROW(onnxruntime::cuda::LaunchKernel(kernel, grid, dim3(128), stream, use_pdl, args...));
+          };
+          static const bool use_persistent =
+              onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_NVFP4_TC_PERSISTENT", 1) != 0;
+          if (use_persistent && k % 512 == 0 && n % 32 == 0 && expanded_num_rows <= 64) {
+            // Two blocks per SM keep the memory system busy; more of them end less evenly.
+            const unsigned one_wave = 2u * static_cast<unsigned>(onnxruntime::llm::common::getMultiProcessorCount());
+            const auto launch_persistent = [&](auto kernel) {
+              launch_tc(kernel, dim3(std::min(one_wave, static_cast<unsigned>(n / 32) * max_chunks)), act, weight,
+                        block_scales, global_scales, bias, out, expert_first_token_offset, permuted_row_to_expert,
+                        num_experts, weight_expert_stride, scale_expert_stride, static_cast<int>(n),
+                        static_cast<int>(k), activation_params, permuted_row_to_source_row, static_cast<int>(num_rows),
+                        static_cast<int>(expanded_num_rows));
+            };
+            if (bias != nullptr) {
+              launch_persistent(MoeGemvTcNvfp4PersistentKernel<FusedSwiGlu, true>);
+            } else {
+              launch_persistent(MoeGemvTcNvfp4PersistentKernel<FusedSwiGlu, false>);
+            }
+          } else if (use_mt2) {
             const dim3 tc_grid(static_cast<unsigned>(n / 32), max_chunks);
             if (bias != nullptr) {
-              MoeGemvTcNvfp4RowMajorKernel<FusedSwiGlu, true, 2><<<tc_grid, 128, 0, stream>>>(
-                  act, weight, block_scales, global_scales, bias, out,
-                  expert_first_token_offset, permuted_row_to_expert, num_experts,
-                  weight_expert_stride, scale_expert_stride, static_cast<int>(n), static_cast<int>(k),
-                  activation_params, permuted_row_to_source_row, static_cast<int>(num_rows),
-                  static_cast<int>(expanded_num_rows));
+              launch_tc(MoeGemvTcNvfp4RowMajorKernel<FusedSwiGlu, true, 2>, tc_grid,
+                        act, weight, block_scales, global_scales, bias, out,
+                        expert_first_token_offset, permuted_row_to_expert, num_experts,
+                        weight_expert_stride, scale_expert_stride, static_cast<int>(n), static_cast<int>(k),
+                        activation_params, permuted_row_to_source_row, static_cast<int>(num_rows),
+                        static_cast<int>(expanded_num_rows));
             } else {
-              MoeGemvTcNvfp4RowMajorKernel<FusedSwiGlu, false, 2><<<tc_grid, 128, 0, stream>>>(
-                  act, weight, block_scales, global_scales, bias, out,
-                  expert_first_token_offset, permuted_row_to_expert, num_experts,
-                  weight_expert_stride, scale_expert_stride, static_cast<int>(n), static_cast<int>(k),
-                  activation_params, permuted_row_to_source_row, static_cast<int>(num_rows),
-                  static_cast<int>(expanded_num_rows));
+              launch_tc(MoeGemvTcNvfp4RowMajorKernel<FusedSwiGlu, false, 2>, tc_grid,
+                        act, weight, block_scales, global_scales, bias, out,
+                        expert_first_token_offset, permuted_row_to_expert, num_experts,
+                        weight_expert_stride, scale_expert_stride, static_cast<int>(n), static_cast<int>(k),
+                        activation_params, permuted_row_to_source_row, static_cast<int>(num_rows),
+                        static_cast<int>(expanded_num_rows));
             }
           } else {
             const dim3 tc_grid(static_cast<unsigned>(n / 16), max_chunks);
             if (bias != nullptr) {
-              MoeGemvTcNvfp4RowMajorKernel<FusedSwiGlu, true, 1><<<tc_grid, 128, 0, stream>>>(
-                  act, weight, block_scales, global_scales, bias, out,
-                  expert_first_token_offset, permuted_row_to_expert, num_experts,
-                  weight_expert_stride, scale_expert_stride, static_cast<int>(n), static_cast<int>(k),
-                  activation_params, permuted_row_to_source_row, static_cast<int>(num_rows),
-                  static_cast<int>(expanded_num_rows));
+              launch_tc(MoeGemvTcNvfp4RowMajorKernel<FusedSwiGlu, true, 1>, tc_grid,
+                        act, weight, block_scales, global_scales, bias, out,
+                        expert_first_token_offset, permuted_row_to_expert, num_experts,
+                        weight_expert_stride, scale_expert_stride, static_cast<int>(n), static_cast<int>(k),
+                        activation_params, permuted_row_to_source_row, static_cast<int>(num_rows),
+                        static_cast<int>(expanded_num_rows));
             } else {
-              MoeGemvTcNvfp4RowMajorKernel<FusedSwiGlu, false, 1><<<tc_grid, 128, 0, stream>>>(
-                  act, weight, block_scales, global_scales, bias, out,
-                  expert_first_token_offset, permuted_row_to_expert, num_experts,
-                  weight_expert_stride, scale_expert_stride, static_cast<int>(n), static_cast<int>(k),
-                  activation_params, permuted_row_to_source_row, static_cast<int>(num_rows),
-                  static_cast<int>(expanded_num_rows));
+              launch_tc(MoeGemvTcNvfp4RowMajorKernel<FusedSwiGlu, false, 1>, tc_grid,
+                        act, weight, block_scales, global_scales, bias, out,
+                        expert_first_token_offset, permuted_row_to_expert, num_experts,
+                        weight_expert_stride, scale_expert_stride, static_cast<int>(n), static_cast<int>(k),
+                        activation_params, permuted_row_to_source_row, static_cast<int>(num_rows),
+                        static_cast<int>(expanded_num_rows));
             }
           }
           CUDA_CALL_THROW(cudaGetLastError());
