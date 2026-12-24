@@ -1,7 +1,7 @@
 diff --git a/third_party/emdawnwebgpu/pkg/webgpu/src/library_webgpu.js b/third_party/emdawnwebgpu/pkg/webgpu/src/library_webgpu.js
 --- a/third_party/emdawnwebgpu/pkg/webgpu/src/library_webgpu.js
 +++ b/third_party/emdawnwebgpu/pkg/webgpu/src/library_webgpu.js
-@@ -135,8 +135,12 @@ var LibraryWebGPU = {
+@@ -135,8 +135,16 @@ var LibraryWebGPU = {
        futures: [],
        futureInsert: (futureId, promise) => {
  #if ASYNCIFY
@@ -9,14 +9,18 @@ diff --git a/third_party/emdawnwebgpu/pkg/webgpu/src/library_webgpu.js b/third_p
 -          new Promise((resolve) => promise.finally(() => resolve(futureId)));
 +        var future = { done: false, waiters: new Set() };
 +        WebGPU.Internals.futures[futureId] = future;
++        // The callback may run after a wait gave up on it. Don't let its
++        // maybeExit() exit the runtime.
++        {{{ runtimeKeepalivePush() }}}
 +        promise.finally(() => {
++          {{{ runtimeKeepalivePop() }}}
 +          future.done = true;
 +          future.waiters.forEach((wake) => wake(futureId));
 +        });
  #endif
        },
      },
-@@ -713,25 +717,32 @@ var LibraryWebGPU = {
+@@ -713,25 +721,32 @@ var LibraryWebGPU = {
  #if ASYNCIFY
    emwgpuWaitAny__async: true,
    emwgpuWaitAny: (futurePtr, futureCount, timeoutMSPtr) => Asyncify.handleAsync(async () => {

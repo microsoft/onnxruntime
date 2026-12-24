@@ -30,7 +30,7 @@ async function testDeviceLost(neverSettles) {
     return result;
   };
 
-  // The previous test's device is gone: its session was released, so this creates a new one.
+  // The previous test lost its device and released its session, so this must create a new device.
   const session = await createSession(ort, {
     executionProviders: ['webgpu'],
     extra: { session: { disable_cpu_ep_fallback: '1' } },
