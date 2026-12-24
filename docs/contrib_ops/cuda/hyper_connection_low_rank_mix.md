@@ -27,6 +27,35 @@ accumulation semantics are identical for both.
   8-byte aligned `inject_weight`, otherwise a one-row kernel tiled over groups of
   eight branches (so `num_branches > 8` is supported).
 
+## Lazy pre-norm prefill (SM 9.0)
+
+RMSNorm multiplies every row of a branch by one number, so it can be applied after the matrix product instead of before
+it: `(s * inv_rms * norm_scale) @ down = inv_rms * (s @ (norm_scale * down))`. On SM 9.0 with at least 1,024 rows, BF16,
+`num_branches = 4`, `hidden = 2048`, `rank = 256` and hc8 down and up weights
+(`ep.cuda.hyper_connection_hc8=1`), the kernels in
+[hyper_connection_lazy_norm_sm90.cu](../../../onnxruntime/contrib_ops/cuda/bert/hyper_connection_lazy_norm_sm90.cu) use
+this to fuse the post-mix and the norm into the down GEMM (the squares are added up while the tensor cores run), and the
+sigmoid and the pre-mix into the up GEMM. The normalized streams and the up projection (134 MB each for 8,192 rows) are
+never written to device memory.
+
+The path is on by default and takes precedence over `ep.cuda.hyper_connection_hc8_fused_up`. Set
+`ep.cuda.hyper_connection_lazy_norm=0` (or `ORT_HC_LAZY_NORM=0`) to turn it off. `streams_out` is bit-identical to the
+cuBLAS path; `pre_output` and `post_gate` differ by rounding, because fewer intermediates are rounded to BF16. The gates
+use `tanh.approx`, whose absolute error on an H200 gives them at most 4e-6; only gates below about 1e-3 lose relative
+precision to it beyond BF16 rounding.
+
+H200, one node, random BF16 inputs (error of `pre_output` relative to an FP64 evaluation in parentheses):
+
+| rows  | cuBLAS path        | lazy pre-norm      |
+| ----- | ------------------ | ------------------ |
+| 8,192 | 376 µs (2.6e-3)    | 225 µs (1.7e-3)    |
+| 4,096 | 217 µs (2.6e-3)    | 122 µs (1.7e-3)    |
+| 2,048 | 131 µs (2.6e-3)    | 93 µs (1.7e-3)     |
+| 1,024 | 84 µs (2.6e-3)     | 79 µs (1.7e-3)     |
+
+Qwen4-35B-A3B INT4 on an H200, SPEED-Bench median TTFT at 8K / 32K / 100K prompt tokens: 366 / 1,524 / 5,879 ms with the
+cuBLAS path, 379 / 1,592 / 6,063 ms with `ep.cuda.hyper_connection_hc8_fused_up=1`, 351 / 1,475 / 5,700 ms with this path.
+
 ## Opt-in HC8 prefill
 
 With `ep.cuda.hyper_connection_hc8=1`, eligible constant down and up weights are
