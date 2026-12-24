@@ -348,7 +348,10 @@ class CountingLoraWebGpuProvider : public WebGpuExecutionProvider {
 };
 }  // namespace
 
-TEST(LoraAdapterTest, WebGpuCacheReusesAndReleasesDeviceInputs) {
+class WebGpuLoraCachePolicyTest : public testing::TestWithParam<bool> {};
+
+TEST_P(WebGpuLoraCachePolicyTest, UploadsAndReleasesDeviceInputs) {
+  const bool cache_enabled = GetParam();
   auto default_provider = DefaultWebGpuExecutionProvider();
   if (!default_provider) {
     GTEST_SKIP() << "WebGPU execution provider is unavailable";
@@ -359,6 +362,9 @@ TEST(LoraAdapterTest, WebGpuCacheReusesAndReleasesDeviceInputs) {
   SessionOptions session_options;
   session_options.graph_optimization_level = TransformerLevel::Default;
   ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  if (!cache_enabled) {
+    ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsConfigDisableLoraInputCache, "1"));
+  }
   InferenceSession session(session_options, GetEnvironment());
   ASSERT_STATUS_OK(session.RegisterExecutionProvider(provider));
   ASSERT_STATUS_OK(session.Load(kWebGpuLoraModel));
@@ -396,18 +402,33 @@ TEST(LoraAdapterTest, WebGpuCacheReusesAndReleasesDeviceInputs) {
     }
     provider->uploads.source = &feeds.at("lora_param_a").Get<Tensor>();
 
-    run(options, feeds, 154.0f);
+    RunOptions unsynchronized_options = options;
+    ASSERT_STATUS_OK(unsynchronized_options.config_options.AddConfigEntry(
+        kOrtRunOptionsConfigDisableSynchronizeExecutionProviders, "1"));
+    run(unsynchronized_options, feeds, 154.0f);
     EXPECT_EQ(provider->uploads.count, 1u);
-    EXPECT_EQ(allocation_count(), baseline_allocations + 2);
+    EXPECT_EQ(allocation_count(), baseline_allocations);
+
+    const auto retained_allocations = baseline_allocations + (cache_enabled ? 2 : 0);
     run(options, feeds, 154.0f);
-    EXPECT_EQ(provider->uploads.count, 1u);
-    EXPECT_EQ(allocation_count(), baseline_allocations + 2);
+    EXPECT_EQ(provider->uploads.count, 2u);
+    EXPECT_EQ(allocation_count(), retained_allocations);
+
+    run(unsynchronized_options, feeds, 154.0f);
+    EXPECT_EQ(provider->uploads.count, 3u);
+    EXPECT_EQ(allocation_count(), retained_allocations);
+
+    run(options, feeds, 154.0f);
+    EXPECT_EQ(provider->uploads.count, cache_enabled ? 3u : 4u);
+    EXPECT_EQ(allocation_count(), retained_allocations);
     provider->uploads.source = nullptr;
   }
 
   run(RunOptions{}, base_feeds, 28.0f);
   EXPECT_EQ(allocation_count(), baseline_allocations);
 }
+
+INSTANTIATE_TEST_SUITE_P(WebGpu, WebGpuLoraCachePolicyTest, testing::Bool());
 
 class WebGpuLoraCacheApiTest : public testing::Test {
  protected:

@@ -3356,11 +3356,14 @@ common::Status InferenceSession::Initialize() {
 
 #if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
     const auto& input_nodes = session_state_->GetInputNodeInfoMap();
-    has_device_lora_inputs_ = std::any_of(input_nodes.begin(), input_nodes.end(), [](const auto& input) {
+    const bool has_device_lora_inputs = std::any_of(input_nodes.begin(), input_nodes.end(), [](const auto& input) {
       const auto& consumers = input.second;
       return !consumers.empty() && consumers.front().p_node && consumers.front().device &&
              !consumers.front().device->UsesCpuMemory();
     });
+    enable_lora_input_cache_ =
+        has_device_lora_inputs &&
+        session_options_.config_options.GetConfigOrDefault(kOrtSessionOptionsConfigDisableLoraInputCache, "0") == "0";
 #endif
 
 #if !defined(ORT_MINIMAL_BUILD)
@@ -3845,7 +3848,7 @@ Status InferenceSession::SetEpDynamicOptions(gsl::span<const char* const> keys,
 
 #if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
 void InferenceSession::PruneExpiredLoraInputs() {
-  if (!has_device_lora_inputs_) {
+  if (!enable_lora_input_cache_) {
     return;
   }
 
@@ -3857,7 +3860,8 @@ void InferenceSession::PrepareLoraFeeds(const RunOptions& run_options,
                                         gsl::span<const std::string> feed_names,
                                         gsl::span<const OrtValue> feeds,
                                         InlinedVector<OrtValue>& prepared_feeds,
-                                        InlinedVector<LoraFeedCopy>& pending_copies) {
+                                        InlinedVector<LoraFeedCopy>& pending_copies,
+                                        InlinedHashMap<size_t, OrtValue>& retained_device_feeds) {
   InlinedHashMap<std::string_view, size_t> feed_indices;
   feed_indices.reserve(feed_names.size());
   for (size_t i = 0; i < feed_names.size(); ++i) {
@@ -3882,7 +3886,7 @@ void InferenceSession::PrepareLoraFeeds(const RunOptions& run_options,
       }
 
       const auto& feed = feeds[index->second];
-      if (!feed.IsTensor()) {
+      if (!feed.IsAllocated() || !feed.IsTensor()) {
         continue;
       }
       const auto& source = feed.Get<Tensor>();
@@ -3914,7 +3918,8 @@ void InferenceSession::PrepareLoraFeeds(const RunOptions& run_options,
           !utils::CanSourceSatisfyTarget(source.Location().device, *target) &&
           std::all_of(consumers.begin(), consumers.end(), [target](const auto& consumer) {
             return consumer.p_node && consumer.device && *consumer.device == *target;
-          })) {
+          }) &&
+          retained_device_feeds.try_emplace(index->second).second) {
         pending_copies.push_back({adapter, token, index->second});
       }
     }
@@ -3922,20 +3927,16 @@ void InferenceSession::PrepareLoraFeeds(const RunOptions& run_options,
 }
 
 void InferenceSession::CacheCopiedLoraFeeds(gsl::span<const std::string> feed_names,
-                                            gsl::span<const OrtValue> copied_feeds,
+                                            const InlinedHashMap<size_t, OrtValue>& retained_device_feeds,
                                             gsl::span<const LoraFeedCopy> pending_copies) {
-  if (copied_feeds.empty()) {
-    return;
-  }
-
   std::lock_guard<std::mutex> lock{lora_input_cache_mutex_};
   for (const auto& pending : pending_copies) {
     const auto token = pending.token.lock();
     if (!token) {
       continue;
     }
-    const auto& value = copied_feeds[pending.feed_index];
-    if (!value.IsTensor() || value.Get<Tensor>().Location().device.UsesCpuMemory()) {
+    const auto& value = retained_device_feeds.at(pending.feed_index);
+    if (!value.IsAllocated() || !value.IsTensor() || value.Get<Tensor>().Location().device.UsesCpuMemory()) {
       continue;
     }
     auto& cache = lora_input_cache_[pending.adapter];
@@ -4222,24 +4223,24 @@ Status InferenceSession::RunImpl(const RunOptions& run_options,
 #endif
 
       gsl::span<const OrtValue> feeds_to_execute = feeds;
-      std::vector<OrtValue>* retained_feeds = nullptr;
+      InlinedHashMap<size_t, OrtValue>* retained_feeds = nullptr;
 #if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
       InlinedVector<OrtValue> prepared_feeds;
       InlinedVector<LoraFeedCopy> pending_copies;
-      std::vector<OrtValue> copied_feeds;
-      // Only synchronized runs can publish or release cache references safely.
+      InlinedHashMap<size_t, OrtValue> retained_device_feeds;
+      // The session cannot track the last use of inputs in externally synchronized runs.
       // Capture uses graph-owned copies that must outlive the adapter cache.
       const bool capture_run = cached_execution_provider_for_graph_replay_.IsGraphCaptureEnabled() &&
                                cached_execution_provider_for_graph_replay_.AllowGraphCaptureOnRun(graph_annotation_id);
-      if (retval.IsOK() && use_lora_cache && has_device_lora_inputs_ && !run_options.active_adapters.empty() &&
+      if (retval.IsOK() && use_lora_cache && enable_lora_input_cache_ && !run_options.active_adapters.empty() &&
           !capture_run && run_options.sync_stream == nullptr &&
           run_options.config_options.GetConfigOrDefault(kOrtRunOptionsConfigDisableSynchronizeExecutionProviders, "0") == "0") {
-        PrepareLoraFeeds(run_options, feed_names, feeds, prepared_feeds, pending_copies);
+        PrepareLoraFeeds(run_options, feed_names, feeds, prepared_feeds, pending_copies, retained_device_feeds);
         if (!prepared_feeds.empty()) {
           feeds_to_execute = gsl::make_span(prepared_feeds);
         }
         if (!pending_copies.empty()) {
-          retained_feeds = &copied_feeds;
+          retained_feeds = &retained_device_feeds;
         }
       }
 #endif  // !defined(ORT_DISABLE_LORA_INPUT_CACHE)
@@ -4293,7 +4294,7 @@ Status InferenceSession::RunImpl(const RunOptions& run_options,
 #endif
 #if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
       if (retval.IsOK() && !run_options.terminate && retained_feeds) {
-        CacheCopiedLoraFeeds(feed_names, copied_feeds, pending_copies);
+        CacheCopiedLoraFeeds(feed_names, retained_device_feeds, pending_copies);
       }
 #endif
     }

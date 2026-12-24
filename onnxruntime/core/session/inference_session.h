@@ -836,8 +836,10 @@ class InferenceSession {
 
   void PrepareLoraFeeds(const RunOptions& run_options, gsl::span<const std::string> feed_names,
                         gsl::span<const OrtValue> feeds, InlinedVector<OrtValue>& prepared_feeds,
-                        InlinedVector<LoraFeedCopy>& pending_copies);
-  void CacheCopiedLoraFeeds(gsl::span<const std::string> feed_names, gsl::span<const OrtValue> copied_feeds,
+                        InlinedVector<LoraFeedCopy>& pending_copies,
+                        InlinedHashMap<size_t, OrtValue>& retained_device_feeds);
+  void CacheCopiedLoraFeeds(gsl::span<const std::string> feed_names,
+                            const InlinedHashMap<size_t, OrtValue>& retained_device_feeds,
                             gsl::span<const LoraFeedCopy> pending_copies);
 #endif  // !defined(ORT_DISABLE_LORA_INPUT_CACHE)
 
@@ -966,7 +968,7 @@ class InferenceSession {
   std::unique_ptr<SessionState> session_state_;
 
 #if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
-  bool has_device_lora_inputs_ = false;
+  bool enable_lora_input_cache_ = false;
 
   struct CachedAdapterInputs {
     std::weak_ptr<const int> token;

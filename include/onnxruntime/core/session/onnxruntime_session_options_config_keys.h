@@ -1262,3 +1262,8 @@ static const char* const kOrtSessionOptionsExternalDataLoaderChunkBytes =
 // Not supported in minimal builds. Honored by both the built-in CUDA EP and plugin EPs (such as the CUDA plugin EP).
 static const char* const kOrtSessionOptionsExternalDataLoaderMinSizeBytes =
     "session.external_data_loader.min_size_bytes";
+
+// Set to "1" to disable per-session caching of LoRA adapter inputs copied to non-CPU devices.
+// The default is "0" (enabled for eligible synchronized runs on non-CPU execution providers).
+static const char* const kOrtSessionOptionsConfigDisableLoraInputCache =
+    "session.disable_lora_input_cache";
