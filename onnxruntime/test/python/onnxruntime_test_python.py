@@ -239,7 +239,7 @@ class TestInferenceSession(unittest.TestCase):
         optimized_model_filepath = "model_opt_with_ext_data_1.onnx"
         external_initializers_file = "model_opt_with_ext_data_1.bin"
         optimized_model_filepath_2 = "model_opt_with_ext_data_2.onnx"
-        external_initializers_file_2 = "model_opt_with_ext_data_2.bin"
+        external_initializers_file_2 = "model_opt_with_ext_data_2_外部.bin"
 
         so = onnxrt.SessionOptions()
         so.log_severity_level = 1
