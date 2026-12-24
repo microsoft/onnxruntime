@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <barrier>
 #include <chrono>
 #include <cstdint>
@@ -3589,13 +3590,51 @@ TEST(WebGpuContextTest, PreservedDefaultContextReusesMatchingConfigAndRecreatesO
 
 #if !defined(__wasm__)
     // A preserved context configured with dawnCacheInterface must be inherited (not recreated)
-    // by a subsequent sequential session that omits dawnCacheInterface, while explicit "0"
-    // recreates the idle context without caching.
+    // by a subsequent sequential session that omits dawnCacheInterface, carry the inherited
+    // cache interface across recreation when another creation-time option changes (e.g.
+    // validationMode), and still disable caching when explicit "0" is passed.
     {
+      struct CacheProbe {
+        std::atomic<size_t> load_calls{0};
+        std::atomic<size_t> store_calls{0};
+      } cache_probe;
+
       OrtDawnCacheInterface cache{};
       cache.version = ORT_DAWN_CACHE_INTERFACE_VERSION;
-      cache.load = [](const void*, size_t, void*, size_t, void*) -> size_t { return 0; };
-      cache.store = [](const void*, size_t, const void*, size_t, void*) {};
+      cache.userdata = &cache_probe;
+      cache.load = [](const void*, size_t, void*, size_t, void* userdata) noexcept -> size_t {
+        static_cast<CacheProbe*>(userdata)->load_calls.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+      };
+      cache.store = [](const void*, size_t, const void*, size_t, void* userdata) noexcept {
+        static_cast<CacheProbe*>(userdata)->store_calls.fetch_add(1, std::memory_order_relaxed);
+      };
+#if !GTEST_HAS_DEATH_TEST
+      // Ensure a preserved context referencing stack-local `cache` cannot survive an early
+      // assertion failure on platforms where RunWithFreshDefaultContext runs in-process.
+      auto cleanup_cache_context = gsl::finally([]() { webgpu::WebGpuContextFactory::Cleanup(); });
+#endif
+
+      auto compile_tiny_pipeline = [](wgpu::Device device) {
+        wgpu::ShaderSourceWGSL wgsl{};
+        wgsl.code = R"(
+          @group(0) @binding(0) var<storage, read_write> out_buf: array<u32>;
+          @compute @workgroup_size(1)
+          fn main() {
+            out_buf[0] = 42u;
+          }
+        )";
+        wgpu::ShaderModuleDescriptor sm_desc{};
+        sm_desc.nextInChain = &wgsl;
+        wgpu::ShaderModule sm = device.CreateShaderModule(&sm_desc);
+        ASSERT_NE(sm.Get(), nullptr);
+
+        wgpu::ComputePipelineDescriptor cp_desc{};
+        cp_desc.compute.module = sm;
+        cp_desc.compute.entryPoint = "main";
+        wgpu::ComputePipeline pipeline = device.CreateComputePipeline(&cp_desc);
+        ASSERT_NE(pipeline.Get(), nullptr);
+      };
 
       ConfigOptions cached_options = base_options;
       ASSERT_STATUS_OK(cached_options.AddConfigEntry(
@@ -3615,12 +3654,42 @@ TEST(WebGpuContextTest, PreservedDefaultContextReusesMatchingConfigAndRecreatesO
         EXPECT_EQ(webgpu::WebGpuContextFactory::GetContext(0).Device().Get(), cached_device.Get());
       }
 
+      // Changing validationMode while omitting dawnCacheInterface recreates the idle context
+      // but must carry the existing dawnCacheInterface into the replacement device so cache
+      // callbacks continue to run.
+      wgpu::Device recreated_cached_device;
+      {
+        ConfigOptions recreated_options = base_options;
+        ASSERT_STATUS_OK(recreated_options.AddConfigEntry(kValidationMode, kValidationMode_full));
+        auto recreated_ep = WebGpuProviderFactoryCreator::Create(recreated_options)->CreateProvider();
+        ASSERT_NE(recreated_ep, nullptr);
+        recreated_cached_device = webgpu::WebGpuContextFactory::GetContext(0).Device();
+        ASSERT_NE(recreated_cached_device.Get(), nullptr);
+        EXPECT_NE(recreated_cached_device.Get(), cached_device.Get());
+
+        const size_t loads_before = cache_probe.load_calls.load(std::memory_order_relaxed);
+        const size_t stores_before = cache_probe.store_calls.load(std::memory_order_relaxed);
+        ASSERT_NO_FATAL_FAILURE(compile_tiny_pipeline(recreated_cached_device));
+        EXPECT_GT(cache_probe.load_calls.load(std::memory_order_relaxed) +
+                      cache_probe.store_calls.load(std::memory_order_relaxed),
+                  loads_before + stores_before);
+      }
+
+      // Explicit "0" must recreate the idle context without caching (callbacks no longer run).
       {
         ConfigOptions disabled_options = base_options;
         ASSERT_STATUS_OK(disabled_options.AddConfigEntry(kDawnCacheInterface, "0"));
         auto disabled_ep = WebGpuProviderFactoryCreator::Create(disabled_options)->CreateProvider();
         ASSERT_NE(disabled_ep, nullptr);
-        EXPECT_NE(webgpu::WebGpuContextFactory::GetContext(0).Device().Get(), cached_device.Get());
+        wgpu::Device disabled_device = webgpu::WebGpuContextFactory::GetContext(0).Device();
+        ASSERT_NE(disabled_device.Get(), nullptr);
+        EXPECT_NE(disabled_device.Get(), recreated_cached_device.Get());
+
+        const size_t loads_before = cache_probe.load_calls.load(std::memory_order_relaxed);
+        const size_t stores_before = cache_probe.store_calls.load(std::memory_order_relaxed);
+        ASSERT_NO_FATAL_FAILURE(compile_tiny_pipeline(disabled_device));
+        EXPECT_EQ(cache_probe.load_calls.load(std::memory_order_relaxed), loads_before);
+        EXPECT_EQ(cache_probe.store_calls.load(std::memory_order_relaxed), stores_before);
       }
 
       // Direct WebGpuContextConfig callers setting a non-null dawn_cache_interface without
@@ -3645,6 +3714,7 @@ TEST(WebGpuContextTest, PreservedDefaultContextReusesMatchingConfigAndRecreatesO
         before_direct_device = nullptr;
       }
 
+      recreated_cached_device = nullptr;
       cached_device = nullptr;
     }
 #endif
