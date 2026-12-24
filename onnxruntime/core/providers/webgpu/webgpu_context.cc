@@ -1857,7 +1857,7 @@ bool CanReuseIdleDefaultContext(const WebGpuContextConfig& cached, const WebGpuC
          cached.backend_type == requested.backend_type &&
          ClockCalibrationMatches(cached.clock_calibration, requested.clock_calibration)
 #if !defined(__wasm__)
-         && (!requested.dawn_cache_interface_explicitly_set ||
+         && ((!requested.dawn_cache_interface_explicitly_set && requested.dawn_cache_interface == nullptr) ||
              cached.dawn_cache_interface == requested.dawn_cache_interface)
 #endif
       ;

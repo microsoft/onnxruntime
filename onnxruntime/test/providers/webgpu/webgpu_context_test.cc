@@ -3577,7 +3577,9 @@ TEST(WebGpuContextTest, PreservedDefaultContextReusesMatchingConfigAndRecreatesO
       ASSERT_NE(compile_only_ep, nullptr);
       EXPECT_EQ(webgpu::WebGpuContextFactory::GetContext(0).Device().Get(), nullptr);
     }
+#if !defined(ORT_NO_EXCEPTIONS)
     EXPECT_THROW(webgpu::WebGpuContextFactory::GetContext(0), OnnxRuntimeException);
+#endif
 
     {
       auto runnable_ep = WebGpuProviderFactoryCreator::Create(base_options)->CreateProvider();
@@ -3619,6 +3621,28 @@ TEST(WebGpuContextTest, PreservedDefaultContextReusesMatchingConfigAndRecreatesO
         auto disabled_ep = WebGpuProviderFactoryCreator::Create(disabled_options)->CreateProvider();
         ASSERT_NE(disabled_ep, nullptr);
         EXPECT_NE(webgpu::WebGpuContextFactory::GetContext(0).Device().Get(), cached_device.Get());
+      }
+
+      // Direct WebGpuContextConfig callers setting a non-null dawn_cache_interface without
+      // dawn_cache_interface_explicitly_set must recreate an idle preserved context with a
+      // different cache interface rather than reusing it and tripping the post-lookup ORT_ENFORCE.
+      {
+        wgpu::Device before_direct_device = webgpu::WebGpuContextFactory::GetContext(0).Device();
+        ASSERT_NE(before_direct_device.Get(), nullptr);
+
+        webgpu::WebGpuContextConfig direct_config{};
+        direct_config.context_id = 0;
+        direct_config.preserve_device = false;
+        direct_config.validation_mode = webgpu::ValidationMode::Basic;
+        direct_config.validation_mode_explicitly_set = true;
+        direct_config.dawn_cache_interface = &cache;
+        direct_config.dawn_cache_interface_explicitly_set = false;
+
+        auto& direct_context = webgpu::WebGpuContextFactory::CreateContext(direct_config);
+        EXPECT_NE(direct_context.Device().Get(), nullptr);
+        EXPECT_NE(direct_context.Device().Get(), before_direct_device.Get());
+        webgpu::WebGpuContextFactory::ReleaseContext(0);
+        before_direct_device = nullptr;
       }
 
       cached_device = nullptr;
