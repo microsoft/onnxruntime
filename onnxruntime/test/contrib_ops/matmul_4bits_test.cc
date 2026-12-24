@@ -537,6 +537,11 @@ TEST(MatMulNBits, Float32_4b_UnpackedTiles) {
   RunTest<float>(opts, std::move(explicit_eps));
 }
 
+// One column of B is 1 MB as fp32, more than a whole block should take, so each block is a single column.
+TEST(MatMulNBits, Float32_4b_UnpackedTilesLargeK) {
+  TestMatMulNBitsTyped<float, 2, 20, 262144, 32, 0>();
+}
+
 #if !defined(USE_DML)
 TEST(MatMulNBits, Float16_4b_UnpackedTiles) {
   TestMatMulNBitsTyped<MLFloat16, 3, 1100, 4096, 32, 0>(0.1f);

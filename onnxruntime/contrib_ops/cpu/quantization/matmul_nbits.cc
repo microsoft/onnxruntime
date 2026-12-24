@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <type_traits>
 
@@ -488,16 +489,16 @@ class MatMulNBits final : public OpKernel {
   }
 
   // Computes C = A x dequantized(B)^T + bias in fp32, dequantizing B whole or in blocks of columns.
-  void GemmWithUnpackedB(const float* a_data,
-                         const uint8_t* b_data,
-                         const float* scales_data,
-                         const Tensor* zero_points,
-                         const int32_t* reorder_idx_data,
-                         const float* bias_data,
-                         float* c_data,
-                         AllocatorPtr& allocator,
-                         concurrency::ThreadPool* thread_pool,
-                         const MatMulComputeHelper& helper) const;
+  Status GemmWithUnpackedB(const float* a_data,
+                           const uint8_t* b_data,
+                           const float* scales_data,
+                           const Tensor* zero_points,
+                           const int32_t* reorder_idx_data,
+                           const float* bias_data,
+                           float* c_data,
+                           AllocatorPtr& allocator,
+                           concurrency::ThreadPool* thread_pool,
+                           const MatMulComputeHelper& helper) const;
 
   // Dequantizes columns [n_start, n_start + n_count) of B into dst as a row-major [n_count, K] fp32 matrix.
   void DequantizeBColumns(float* dst,
@@ -1569,16 +1570,16 @@ void MatMulNBits<T1>::DequantizeBColumns(float* dst,
 }
 
 template <typename T1>
-void MatMulNBits<T1>::GemmWithUnpackedB(const float* a_data,
-                                        const uint8_t* b_data,
-                                        const float* scales_data,
-                                        const Tensor* zero_points,
-                                        const int32_t* reorder_idx_data,
-                                        const float* bias_data,
-                                        float* c_data,
-                                        AllocatorPtr& allocator,
-                                        concurrency::ThreadPool* thread_pool,
-                                        const MatMulComputeHelper& helper) const {
+Status MatMulNBits<T1>::GemmWithUnpackedB(const float* a_data,
+                                          const uint8_t* b_data,
+                                          const float* scales_data,
+                                          const Tensor* zero_points,
+                                          const int32_t* reorder_idx_data,
+                                          const float* bias_data,
+                                          float* c_data,
+                                          AllocatorPtr& allocator,
+                                          concurrency::ThreadPool* thread_pool,
+                                          const MatMulComputeHelper& helper) const {
   // Check here, not in DequantizeBColumns, which may run on the thread pool's threads.
   if (reorder_idx_data != nullptr || (zero_points != nullptr && zero_points->IsDataType<T1>())) {
     ORT_ENFORCE(column_wise_quant_, "Row-wise quantization is not supported for now");
@@ -1634,28 +1635,49 @@ void MatMulNBits<T1>::GemmWithUnpackedB(const float* a_data,
     auto tmp_b_data_ptr = IAllocator::MakeUniquePtr<float>(allocator, SafeInt<size_t>(K) * N, true);
     DequantizeBColumns(tmp_b_data_ptr.get(), b_data, scales_data, zero_points, reorder_idx_data, 0, N, thread_pool);
     gemm_columns(tmp_b_data_ptr.get(), 0, N, thread_pool);
-    return;
+    return Status::OK();
   }
 
-  // Blocks of a multiple of 16 columns (the fp32 GEMM kernels' strip width), shared out among the threads.
-  const size_t block_n = std::max<size_t>(kUnpackedBBlockBytes / (K * sizeof(float)) / 16 * 16, 16);
+  // Blocks of about kUnpackedBBlockBytes, in a multiple of 16 columns (the fp32 GEMM kernels' strip width) if that many
+  // fit. A block has at least one column, however large K is.
+  size_t block_n = std::clamp<size_t>(kUnpackedBBlockBytes / (K * sizeof(float)), 1, N);
+  if (block_n > 16) {
+    block_n -= block_n % 16;
+  }
   const size_t num_blocks = (N + block_n - 1) / block_n;
   const size_t num_workers = std::min<size_t>(
       static_cast<size_t>(concurrency::ThreadPool::DegreeOfParallelism(thread_pool)), num_blocks);
-  auto tmp_b_data_ptr = IAllocator::MakeUniquePtr<float>(allocator, SafeInt<size_t>(K) * block_n * num_workers, true);
 
   std::atomic<size_t> next_block{0};
+  std::mutex status_mutex;
+  Status status;
   concurrency::ThreadPool::TrySimpleParallelFor(
-      thread_pool, static_cast<std::ptrdiff_t>(num_workers),
-      [&](std::ptrdiff_t worker) {
-        float* b_block = tmp_b_data_ptr.get() + static_cast<size_t>(worker) * K * block_n;
-        for (size_t block = next_block++; block < num_blocks; block = next_block++) {
-          const size_t n_start = block * block_n;
-          const size_t n_count = std::min(block_n, N - n_start);
-          DequantizeBColumns(b_block, b_data, scales_data, zero_points, reorder_idx_data, n_start, n_count, nullptr);
-          gemm_columns(b_block, n_start, n_count, nullptr);
+      thread_pool, static_cast<std::ptrdiff_t>(num_workers), [&](std::ptrdiff_t) {
+        size_t block = next_block++;
+        // On hybrid CPUs there are more workers than threads. Those that start after the blocks have run out must not
+        // allocate, so that there is at most one buffer per thread.
+        if (block >= num_blocks) {
+          return;
+        }
+        ORT_TRY {
+          auto b_block = IAllocator::MakeUniquePtr<float>(allocator, SafeInt<size_t>(K) * block_n, true);
+          for (; block < num_blocks; block = next_block++) {
+            const size_t n_start = block * block_n;
+            const size_t n_count = std::min(block_n, N - n_start);
+            DequantizeBColumns(b_block.get(), b_data, scales_data, zero_points, reorder_idx_data, n_start, n_count,
+                               nullptr);
+            gemm_columns(b_block.get(), n_start, n_count, nullptr);
+          }
+        }
+        ORT_CATCH(const std::exception& ex) {
+          // An exception must not leave a thread pool thread.
+          ORT_HANDLE_EXCEPTION([&]() {
+            std::lock_guard<std::mutex> lock{status_mutex};
+            status = ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "MatMulNBits failed to multiply a block of B: ", ex.what());
+          });
         }
       });
+  return status;
 }
 
 template <>
@@ -1669,15 +1691,14 @@ Status MatMulNBits<float>::ComputeBUnpacked(const Tensor* a,
                                             AllocatorPtr& allocator,
                                             concurrency::ThreadPool* thread_pool,
                                             const MatMulComputeHelper& helper) const {
-  GemmWithUnpackedB(a->Data<float>(),
-                    b->Data<uint8_t>(),
-                    scales->Data<float>(),
-                    zero_points,
-                    reorder_idx == nullptr ? nullptr : reorder_idx->Data<int32_t>(),
-                    bias == nullptr ? nullptr : bias->Data<float>(),
-                    y->MutableData<float>(),
-                    allocator, thread_pool, helper);
-  return Status::OK();
+  return GemmWithUnpackedB(a->Data<float>(),
+                           b->Data<uint8_t>(),
+                           scales->Data<float>(),
+                           zero_points,
+                           reorder_idx == nullptr ? nullptr : reorder_idx->Data<int32_t>(),
+                           bias == nullptr ? nullptr : bias->Data<float>(),
+                           y->MutableData<float>(),
+                           allocator, thread_pool, helper);
 }
 
 template <>
@@ -1722,14 +1743,14 @@ Status MatMulNBits<MLFloat16>::ComputeBUnpacked(const Tensor* a,
   auto c_size = static_cast<size_t>(y->Shape().Size());
   auto tmp_c_ptr = IAllocator::MakeUniquePtr<float>(allocator, c_size, true);
 
-  GemmWithUnpackedB(tmp_a_data_ptr.get(),
-                    b->Data<uint8_t>(),
-                    scales_ptr,
-                    zero_points,
-                    reorder_idx == nullptr ? nullptr : reorder_idx->Data<int32_t>(),
-                    bias_ptr,
-                    tmp_c_ptr.get(),
-                    allocator, thread_pool, helper);
+  ORT_RETURN_IF_ERROR(GemmWithUnpackedB(tmp_a_data_ptr.get(),
+                                        b->Data<uint8_t>(),
+                                        scales_ptr,
+                                        zero_points,
+                                        reorder_idx == nullptr ? nullptr : reorder_idx->Data<int32_t>(),
+                                        bias_ptr,
+                                        tmp_c_ptr.get(),
+                                        allocator, thread_pool, helper));
 
   MlasConvertFloatToHalfBuffer(tmp_c_ptr.get(), y->MutableData<MLFloat16>(), c_size);
   return Status::OK();
