@@ -146,6 +146,49 @@ TEST(ConcatOpTest, Concat_int64_webgpu) {
       .ConfigEp(std::move(provider))
       .RunWithConfig();
 }
+
+TEST(ConcatOpTest, Concat_inner_axis_int64_webgpu) {
+  ConfigOptions provider_options{};
+  ASSERT_STATUS_OK(provider_options.AddConfigEntry(webgpu::options::kEnableInt64, "1"));
+  auto provider = WebGpuExecutionProviderWithOptions(provider_options);
+  if (provider == nullptr) {
+    GTEST_SKIP() << "WebGPU EP is not available";
+  }
+
+  OpTester test("Concat");
+  test.AddAttribute("axis", int64_t{1});
+  test.AddInput<int64_t>("input1", {2, 1}, {1, 4294967296});
+  test.AddInput<int64_t>("input2", {2, 2}, {8589934593, -4294967297, 100, 9223372036854775807LL});
+  test.AddOutput<int64_t>("concat_result", {2, 3},
+                          {1, 8589934593, -4294967297, 4294967296, 100, 9223372036854775807LL});
+
+  SessionOptions so;
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  test.Config(so)
+      .ConfigEp(std::move(provider))
+      .RunWithConfig();
+}
+
+TEST(ConcatOpTest, Concat4D_inner_axis_mixed_channels) {
+  OpTester test("Concat");
+  test.AddAttribute("axis", int64_t{3});
+  std::vector<float> input1;
+  std::vector<float> input2;
+  std::vector<float> input3;
+  std::vector<float> output;
+  for (int i = 0; i < 4; ++i) {
+    input1.insert(input1.end(), {1.f, 2.f, 3.f, 4.f});
+    input2.insert(input2.end(), {5.f, 6.f, 7.f, 8.f, 9.f, 10.f, 11.f, 12.f});
+    input3.insert(input3.end(), {13.f, 14.f, 15.f, 16.f});
+    output.insert(output.end(), {1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f, 8.f, 9.f, 10.f, 11.f, 12.f,
+                                 13.f, 14.f, 15.f, 16.f});
+  }
+  test.AddInput<float>("input1", {1, 2, 2, 4}, input1);
+  test.AddInput<float>("input2", {1, 2, 2, 8}, input2);
+  test.AddInput<float>("input3", {1, 2, 2, 4}, input3);
+  test.AddOutput<float>("concat_result", {1, 2, 2, 16}, output);
+  test.Run();
+}
 #endif  // USE_WEBGPU
 
 }  // namespace test

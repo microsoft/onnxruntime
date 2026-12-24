@@ -12,18 +12,22 @@ namespace webgpu {
 
 class ConcatProgram final : public Program<ConcatProgram> {
  public:
-  ConcatProgram(size_t axis, bool is_int64) : Program{"Concat"}, axis_{axis}, is_int64_{is_int64} {
+  ConcatProgram(size_t axis, bool is_int64, bool innermost = false)
+      : Program{"Concat"}, axis_{axis}, is_int64_{is_int64}, innermost_{innermost} {
   }
 
   Status GenerateShaderCode(ShaderHelper& sh) const override;
 
   WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES({"offsets", ProgramUniformVariableDataType::Uint32},
                                           {"sizes_in_concat_axis", ProgramUniformVariableDataType::Uint32},
-                                          {"output_size", ProgramUniformVariableDataType::Uint32});
+                                          {"output_size", ProgramUniformVariableDataType::Uint32},
+                                          {"batch_channels", ProgramUniformVariableDataType::Uint32},
+                                          {"output_channels", ProgramUniformVariableDataType::Uint32});
 
  private:
   size_t axis_;
   bool is_int64_;
+  bool innermost_;
 };
 
 class Concat final : public WebGpuKernel, public ConcatBase {
