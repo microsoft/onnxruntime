@@ -107,6 +107,64 @@ inline OrtStatus* GetCpuPreferredNodes(const OrtGraph& ort_graph, OrtEpGraphSupp
       }
     }
 
+    // Also seed from already-CPU-fallback nodes (e.g. Cast on graph inputs) that feed into a provider
+    // node's OrtMemTypeCPUInput (e.g. GroupQueryAttention's total_sequence_length), so the entire small
+    // scalar chain stays on CPU instead of round-tripping CPU -> GPU -> MemcpyToHost -> CPU.
+    {
+      std::unordered_set<NodeId> cpu_input_ancestors;
+      std::queue<NodeId> back_q;
+      for (const Ort::ConstNode& node : ordered_nodes) {
+        NodeId node_id = node.GetId();
+        Ort::ConstKernelDef kernel_def{nullptr};
+        auto k_it = node_to_kernel.find(node_id);
+        if (k_it != node_to_kernel.end()) {
+          kernel_def = k_it->second;
+        } else if (!node.GetEpName().empty() && node.GetEpName() != "CPUExecutionProvider") {
+          const OrtKernelDef* ort_kernel_def = nullptr;
+          if (ep_api.EpGraphSupportInfo_LookUpKernel(&graph_support_info, node, &ort_kernel_def) == nullptr &&
+              ort_kernel_def != nullptr) {
+            kernel_def = Ort::ConstKernelDef{ort_kernel_def};
+          }
+        }
+        if (kernel_def == nullptr) {
+          continue;
+        }
+        std::vector<Ort::ConstValueInfo> inputs = node.GetInputs();
+        for (size_t in_idx = 0; in_idx < inputs.size(); ++in_idx) {
+          if (inputs[in_idx] == nullptr || !MemTypeOnCpuExplicitly(kernel_def.GetInputMemType(in_idx))) {
+            continue;
+          }
+          auto producer = inputs[in_idx].GetProducerNode();
+          if (producer.node != nullptr && cpu_input_ancestors.insert(producer.node.GetId()).second) {
+            back_q.push(producer.node.GetId());
+          }
+        }
+      }
+      while (!back_q.empty()) {
+        NodeId cur_id = back_q.front();
+        back_q.pop();
+        auto it = node_id_to_node.find(cur_id);
+        if (it == node_id_to_node.end()) {
+          continue;
+        }
+        Ort::ConstNode cur_node = it->second;
+        if (provider_nodes.find(cur_id) == provider_nodes.end()) {
+          std::string ep_name = cur_node.GetEpName();
+          if (ep_name.empty() || ep_name == "CPUExecutionProvider") {
+            candidates.push(cur_id);
+          }
+          continue;
+        }
+        for (Ort::ConstValueInfo input : cur_node.GetInputs()) {
+          if (input == nullptr) continue;
+          auto producer = input.GetProducerNode();
+          if (producer.node != nullptr && cpu_input_ancestors.insert(producer.node.GetId()).second) {
+            back_q.push(producer.node.GetId());
+          }
+        }
+      }
+    }
+
     std::unordered_set<NodeId> visited;
     visited.reserve(candidates.size());
 
