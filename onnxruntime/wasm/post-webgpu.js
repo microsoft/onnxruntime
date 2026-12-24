@@ -294,19 +294,23 @@ Module["webgpuInit"] = (setDefaultDevice) => {
     }
     const queue = webgpuCurrentDevice.queue;
 
-    for (let offset = 0; offset < alignedLength; offset += UPLOAD_CHUNK_SIZE) {
+    const write = async (offset, chunk) => {
       if (webgpuUploadBytesSinceWait >= UPLOAD_WAIT_SIZE) {
         webgpuUploadBytesSinceWait = 0;
         await queue.onSubmittedWorkDone();
       }
+      queue.writeBuffer(gpuBuffer, offset, chunk);
+      webgpuUploadBytesSinceWait += chunk.byteLength;
+    };
+
+    for (let offset = 0; offset < alignedLength; offset += UPLOAD_CHUNK_SIZE) {
       const chunkSize = Math.min(UPLOAD_CHUNK_SIZE, alignedLength - offset);
-      queue.writeBuffer(gpuBuffer, offset, srcArrayBuffer, srcOffset + offset, chunkSize);
-      webgpuUploadBytesSinceWait += chunkSize;
+      await write(offset, new Uint8Array(srcArrayBuffer, srcOffset + offset, chunkSize));
     }
     if (size > alignedLength) {
       const tail = new Uint8Array(size - alignedLength);
       tail.set(new Uint8Array(srcArrayBuffer, srcOffset + alignedLength, srcLength - alignedLength));
-      queue.writeBuffer(gpuBuffer, alignedLength, tail);
+      await write(alignedLength, tail);
     }
   };
 };

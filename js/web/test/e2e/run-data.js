@@ -72,6 +72,7 @@ const BROWSER_TEST_CASES = [
   [true, true, './browser-test-webgpu-external-data-blob.js', 'ort.webgpu.min.js'], // external data as Blob (auto JSPI)
   [true, true, './browser-test-webgpu-external-data-blob.js', 'ort.webgpu.min.js', ['jspi=false']], // external data as Blob (Asyncify fallback)
   [true, true, './browser-test-webgpu-external-data-blob.js', 'ort.jspi.min.js'], // deprecated CDN compatibility
+  [true, false, './browser-test-webgpu-external-data-chunked.js', 'ort.webgpu.min.js'], // chunked weight upload (JSPI)
   // Combined JSPI + Asyncify fallback on ort.webgpu (external loader and bundled ESM, single/multi-thread, proxy)
   [true, true, './browser-test-webgpu-jspi-fallback.js', 'ort.webgpu.min.js', ['jspi=auto', 'num_threads=1']],
   [true, true, './browser-test-webgpu-jspi-fallback.js', 'ort.webgpu.min.js', ['jspi=false', 'num_threads=1']],
