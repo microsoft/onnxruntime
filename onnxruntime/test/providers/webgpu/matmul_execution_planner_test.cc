@@ -153,6 +153,7 @@ TEST(MatMulAlgorithmNameTest, ReturnsEveryAlgorithmName) {
       {"subgroup", MatMulAlgorithm::Subgroup},
       {"packed", MatMulAlgorithm::Packed},
       {"packed_split_k", MatMulAlgorithm::PackedSplitK},
+      {"pointwise", MatMulAlgorithm::Pointwise},
   };
 
   for (const auto& test_case : test_cases) {
@@ -492,6 +493,34 @@ TEST(MatMulExecutionPlannerTest, GemvAutomaticSelectionIsIndependentOfEpilogue) 
   EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
   params.k = 128;
   params.packed_m = 2;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
+}
+
+TEST(MatMulExecutionPlannerTest, IntelPointwiseSelectionUsesMeasuredShapeRanges) {
+  intel::IntelMatMulExecutionPlanner planner;
+  MatMulAlgorithmSelectionParams params{};
+  params.can_run_pointwise = true;
+  params.packed_m = params.m = 144;
+  params.k = 32;
+  params.n = 128;
+
+  params.adapter_architecture = "xe-2lpg";
+  const auto plan = CreatePlan(planner, params);
+  ASSERT_EQ(plan.algorithm, MatMulAlgorithm::Pointwise);
+  EXPECT_TRUE(std::holds_alternative<MatMulPointwiseConfiguration>(plan.configuration));
+  params.can_use_subgroup_matrix = true;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::SubgroupMatrix);
+  params.can_use_subgroup_matrix = false;
+  params.can_run_pointwise = false;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
+  params.can_run_pointwise = true;
+  params.packed_m = params.m = 9216;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
+  params.k = params.n = 16;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Pointwise);
+  params.adapter_architecture = "gen-12lp";
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
+  params.adapter_architecture = "xe-3lpg";
   EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
 }
 

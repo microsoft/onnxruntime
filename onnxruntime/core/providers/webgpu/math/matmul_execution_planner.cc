@@ -56,6 +56,8 @@ bool IsMatMulAlgorithmConfigurationCompatible(const MatMulExecutionPlan& plan) {
       return std::holds_alternative<MatMulSubgroupMatrixConfiguration>(plan.configuration);
     case MatMulAlgorithm::Gemv:
       return std::holds_alternative<MatMulGemvConfiguration>(plan.configuration);
+    case MatMulAlgorithm::Pointwise:
+      return std::holds_alternative<MatMulPointwiseConfiguration>(plan.configuration);
     case MatMulAlgorithm::Naive:
       return std::holds_alternative<MatMulNaiveConfiguration>(plan.configuration);
     case MatMulAlgorithm::Subgroup:
@@ -192,6 +194,8 @@ MatMulAlgorithmConfiguration MatMulExecutionPlanner::SelectCommonConfiguration(
       return MatMulSubgroupMatrixConfiguration{};
     case MatMulAlgorithm::Gemv:
       return MatMulGemvConfiguration{};
+    case MatMulAlgorithm::Pointwise:
+      return MatMulPointwiseConfiguration{};
     case MatMulAlgorithm::Naive:
       return MatMulNaiveConfiguration{};
     case MatMulAlgorithm::Subgroup:
@@ -229,6 +233,10 @@ Status MatMulExecutionPlanner::ValidateExecutionPlan(
                             IsUint32Dimension(params.n) &&
                             IsUint32Dimension(params.k),
                         "MatMul algorithm gemv does not support these inputs or this device.");
+      break;
+    case MatMulAlgorithm::Pointwise:
+      ORT_RETURN_IF_NOT(params.can_run_pointwise,
+                        "MatMul algorithm pointwise does not support these inputs or this device.");
       break;
     case MatMulAlgorithm::Naive:
       ORT_RETURN_IF_NOT(IsMatMulNaiveOutputSizeValid(params),

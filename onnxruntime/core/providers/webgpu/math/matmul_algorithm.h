@@ -15,6 +15,7 @@ enum class MatMulAlgorithm {
   Subgroup,
   Packed,
   PackedSplitK,
+  Pointwise,
 };
 
 std::string_view MatMulAlgorithmName(MatMulAlgorithm algorithm);
