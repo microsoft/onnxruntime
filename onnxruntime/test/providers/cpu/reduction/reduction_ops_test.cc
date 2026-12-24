@@ -3727,6 +3727,114 @@ TEST(ReductionOpTest, ArgMax_float_wide_last_axis) {
   test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider, kOpenVINOExecutionProvider});
 }
 
+TEST(ReductionOpTest, ArgMax_float_wide_single_row) {
+  if (!DefaultWebGpuExecutionProvider()) {
+    GTEST_SKIP() << "WebGPU execution provider is not available.";
+  }
+  constexpr int64_t num_cols = 200029;
+  constexpr auto infinity = std::numeric_limits<float>::infinity();
+  constexpr auto nan = std::numeric_limits<float>::quiet_NaN();
+  const auto check = [](const std::vector<float>& data, int64_t expected) {
+    OpTester test("ArgMax", 13);
+    test.AddAttribute("axis", int64_t{-1});
+    test.AddInput<float>("data", {1, num_cols}, data);
+    test.AddOutput<int64_t>("reduced", {1, 1}, {expected});
+    test.ConfigEp(DefaultWebGpuExecutionProvider()).RunWithConfig();
+  };
+
+  std::vector<float> data(num_cols, -infinity);
+  data[2047] = -0.0f;
+  data[2048] = 0.0f;
+  data[4096] = nan;
+  check(data, 2047);
+
+  data.back() = infinity;
+  check(data, num_cols - 1);
+
+  data[4097] = infinity;
+  check(data, 4097);
+
+  data.front() = nan;
+  check(data, 0);
+
+  // Exercise multiple loop iterations in ArgMaxSingleRowFinal (> 128 tiles) and keepdims=0 on non-zero axis.
+  constexpr int64_t strided_cols = 262149;
+  std::vector<float> strided_data(strided_cols, -2.0f);
+  strided_data.back() = -1.0f;
+  OpTester strided_test("ArgMax", 13);
+  strided_test.AddAttribute("axis", int64_t{1});
+  strided_test.AddAttribute("keepdims", int64_t{0});
+  strided_test.AddInput<float>("data", {1, strided_cols}, strided_data);
+  strided_test.AddOutput<int64_t>("reduced", {1}, {strided_cols - 1});
+  strided_test.ConfigEp(DefaultWebGpuExecutionProvider()).RunWithConfig();
+
+  // Exact two-tile threshold (4096) with 1D input and keepdims=0 (rank-0 output), all-NaN second tile,
+  // and select_last_index=1 (must stay on naive path and pick the last maximum).
+  {
+    std::vector<float> exact_threshold(4096, -infinity);
+    std::fill(exact_threshold.begin() + 2048, exact_threshold.end(), nan);
+    OpTester t("ArgMax", 13);
+    t.AddAttribute("axis", int64_t{0});
+    t.AddAttribute("keepdims", int64_t{0});
+    t.AddInput<float>("data", {4096}, exact_threshold);
+    t.AddOutput<int64_t>("reduced", {}, {0});
+    t.ConfigEp(DefaultWebGpuExecutionProvider()).RunWithConfig();
+  }
+  {
+    std::vector<float> tied(4096, -1.0f);
+    tied[10] = 5.0f;
+    tied[4090] = 5.0f;
+    OpTester t("ArgMax", 13);
+    t.AddAttribute("axis", int64_t{1});
+    t.AddAttribute("keepdims", int64_t{1});
+    t.AddAttribute("select_last_index", int64_t{1});
+    t.AddInput<float>("data", {1, 4096, 1}, tied);
+    t.AddOutput<int64_t>("reduced", {1, 1, 1}, {4090});
+    t.ConfigEp(DefaultWebGpuExecutionProvider()).RunWithConfig();
+  }
+}
+
+TEST(ReductionOpTest, ArgMax_float16_wide_single_row) {
+  if (!DefaultWebGpuExecutionProvider()) {
+    GTEST_SKIP() << "WebGPU execution provider is not available.";
+  }
+  constexpr int64_t num_cols = 200029;
+  const auto check = [](const std::vector<MLFloat16>& data, int64_t expected) {
+    OpTester test("ArgMax", 13);
+    test.AddAttribute("axis", int64_t{-1});
+    test.AddInput<MLFloat16>("data", {1, num_cols}, data);
+    test.AddOutput<int64_t>("reduced", {1, 1}, {expected});
+    test.ConfigEp(DefaultWebGpuExecutionProvider()).RunWithConfig();
+  };
+
+  std::vector<MLFloat16> data(num_cols, MLFloat16::FromBits(0xfc00));  // -inf
+  data[2047] = MLFloat16::FromBits(0x8000);                            // -0.0
+  data[2048] = MLFloat16::FromBits(0x0000);                            // +0.0
+  data[4096] = MLFloat16::FromBits(0x7e00);                            // +qNaN
+  data[4098] = MLFloat16::FromBits(0xfe00);                            // -qNaN
+  check(data, 2047);
+
+  data.back() = MLFloat16::FromBits(0x7c00);  // +inf
+  check(data, num_cols - 1);
+
+  data[4097] = MLFloat16::FromBits(0x7c00);  // +inf
+  check(data, 4097);
+
+  data.front() = MLFloat16::FromBits(0x7e00);  // NaN
+  check(data, 0);
+
+  // Exercise multi-stride ArgMaxSingleRowFinal (> 128 tiles) and keepdims=0 for FP16.
+  constexpr int64_t strided_cols = 262149;
+  std::vector<MLFloat16> strided_data(strided_cols, MLFloat16(-2.0f));
+  strided_data.back() = MLFloat16(-1.0f);
+  OpTester strided_test("ArgMax", 13);
+  strided_test.AddAttribute("axis", int64_t{1});
+  strided_test.AddAttribute("keepdims", int64_t{0});
+  strided_test.AddInput<MLFloat16>("data", {1, strided_cols}, strided_data);
+  strided_test.AddOutput<int64_t>("reduced", {1}, {strided_cols - 1});
+  strided_test.ConfigEp(DefaultWebGpuExecutionProvider()).RunWithConfig();
+}
+
 TEST(ReductionOpTest, ArgMin_float_wide_last_axis) {
   constexpr int64_t num_rows = 3;
   constexpr int64_t num_cols = 40000;

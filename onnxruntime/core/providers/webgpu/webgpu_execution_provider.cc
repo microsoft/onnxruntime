@@ -662,6 +662,7 @@ WebGpuExecutionProvider::WebGpuExecutionProvider(int context_id,
       preferred_data_layout_{config.data_layout},
       force_cpu_node_names_{std::move(config.force_cpu_node_names)},
       enable_graph_capture_{config.enable_graph_capture},
+      graph_replay_dispatches_{config.graph_replay_dispatches},
       // enable_int64_ is always true when enable_graph_capture_ is true
       enable_int64_{config.enable_graph_capture || config.enable_int64},
       multi_rotary_cache_concat_offset_{config.multi_rotary_cache_concat_offset},
@@ -1125,7 +1126,8 @@ Status WebGpuExecutionProvider::ReplayGraph(int graph_annotation_id, bool /*sync
   }
   context_.Replay(captured_graphs_.at(graph_annotation_id),
                   *per_graph_buffer_mgrs_.at(graph_annotation_id),
-                  *recording_);
+                  *recording_,
+                  graph_replay_dispatches_);
   if (session_profiler_ && session_profiler_->Enabled()) {
     // Session-level profiling: collect into profiler's own events storage.
     context_.CollectProfilingData(session_profiler_->GpuEvents());

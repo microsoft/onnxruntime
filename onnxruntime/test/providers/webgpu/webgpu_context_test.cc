@@ -2318,6 +2318,106 @@ TEST(WebGpuContextTest, KvCacheQuantizationRejectsInvalidValue) {
   EXPECT_THROW(WebGpuProviderFactoryCreator::Create(KvCacheQuantizationOptions("3")), OnnxRuntimeException);
 }
 
+TEST(WebGpuContextTest, GraphReplayDispatchesAcceptsValidRangeAndRejectsInvalidValues) {
+  for (const auto& [value, expected] :
+       std::array<std::pair<const char*, uint32_t>, 3>{{{"0", 0}, {"256", 256}, {"4096", 4096}}}) {
+    ConfigOptions options;
+    ASSERT_STATUS_OK(options.AddConfigEntry(kOrtSessionOptionCompileOnly, "1"));
+    ASSERT_STATUS_OK(options.AddConfigEntry(kGraphReplayDispatches, value));
+    auto ep = WebGpuProviderFactoryCreator::Create(options)->CreateProvider();
+    ASSERT_NE(ep, nullptr);
+    EXPECT_EQ(static_cast<WebGpuExecutionProvider*>(ep.get())->GraphReplayDispatches(), expected);
+  }
+
+  for (const char* invalid : {"", "-1", "4097", "16x", "x"}) {
+    SCOPED_TRACE(invalid);
+    ConfigOptions options;
+    ASSERT_STATUS_OK(options.AddConfigEntry(kOrtSessionOptionCompileOnly, "1"));
+    ASSERT_STATUS_OK(options.AddConfigEntry(kGraphReplayDispatches, invalid));
+    EXPECT_THROW(WebGpuProviderFactoryCreator::Create(options), OnnxRuntimeException);
+  }
+}
+
+TEST(WebGpuContextTest, ReplayHonorsReplayDispatchesAndRespectsProfilingQueryLimit) {
+  ConfigOptions options;
+  auto ep = WebGpuProviderFactoryCreator::Create(options)->CreateProvider();
+  ASSERT_NE(ep, nullptr);
+  auto& context = webgpu::WebGpuContextFactory::GetContext(0);
+  webgpu::BufferManager manager(context, webgpu::BufferCacheMode::Disabled,
+                                webgpu::BufferCacheMode::Disabled, webgpu::BufferCacheMode::Disabled,
+                                webgpu::BufferCacheMode::Disabled);
+  webgpu::CommandRecordingState recording;
+  constexpr auto usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopySrc | wgpu::BufferUsage::CopyDst;
+  std::array<uint32_t, 16> initial{};
+  auto buffer = wgpu::Buffer::Acquire(manager.Create(recording, sizeof(initial), usage));
+  manager.Upload(recording, initial.data(), buffer.Get(), sizeof(initial));
+
+  wgpu::ShaderSourceWGSL source{};
+  source.code = R"(
+    @group(0) @binding(0) var<storage, read_write> data: array<u32>;
+    @compute @workgroup_size(16)
+    fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+      data[id.x] = data[id.x] + 1u;
+    }
+  )";
+  wgpu::ShaderModuleDescriptor shader_desc{};
+  shader_desc.nextInChain = &source;
+  wgpu::ComputePipelineDescriptor pipeline_desc{};
+  pipeline_desc.compute.module = context.Device().CreateShaderModule(&shader_desc);
+  pipeline_desc.compute.entryPoint = "main";
+  auto pipeline = context.Device().CreateComputePipeline(&pipeline_desc);
+
+  wgpu::BindGroupEntry entry{};
+  entry.binding = 0;
+  entry.buffer = buffer;
+  entry.size = sizeof(initial);
+  wgpu::BindGroupDescriptor bind_group_desc{};
+  bind_group_desc.layout = pipeline.GetBindGroupLayout(0);
+  bind_group_desc.entryCount = 1;
+  bind_group_desc.entries = &entry;
+  auto bind_group = context.Device().CreateBindGroup(&bind_group_desc);
+
+  constexpr uint32_t kNumDispatches = 40;
+  std::vector<webgpu::CapturedCommand> commands;
+  commands.reserve(kNumDispatches);
+  for (uint32_t i = 0; i < kNumDispatches; ++i) {
+    webgpu::DispatchCommandInfo dispatch;
+    dispatch.compute_pipeline = pipeline;
+    dispatch.bind_group = bind_group;
+    dispatch.dispatch_group = {1, 1, 1};
+    dispatch.pending_kernel_info.emplace("inc", "Add", "Inc", "IncKey",
+                                         std::vector<webgpu::ProgramInput>{},
+                                         std::vector<webgpu::ProgramOutput>{});
+    commands.push_back({std::move(dispatch)});
+  }
+
+  // Batched replay exceeding default maxNumPendingDispatches (16) executes all 40 dispatches cleanly.
+  context.Replay(commands, manager, recording, /*replay_dispatches=*/256);
+  std::array<uint32_t, 16> expected;
+  expected.fill(kNumDispatches);
+  EXPECT_EQ(ReadBufferWithExternalCommandEncoder<16>(context, buffer.Get()), expected);
+  EXPECT_EQ(recording.num_pending_dispatches, 0u);
+
+  // Explicit small replay_dispatches (1) and inherit-default (0) also execute all dispatches cleanly.
+  for (uint32_t limit : {0u, 1u}) {
+    manager.Upload(recording, initial.data(), buffer.Get(), sizeof(initial));
+    context.Replay(commands, manager, recording, limit);
+    EXPECT_EQ(ReadBufferWithExternalCommandEncoder<16>(context, buffer.Get()), expected);
+    EXPECT_EQ(recording.num_pending_dispatches, 0u);
+  }
+
+  // Profiling mode must ignore replay_dispatches > maxNumPendingDispatches so timestamp queries stay in bounds.
+  manager.Upload(recording, initial.data(), buffer.Get(), sizeof(initial));
+  context.StartProfiling();
+  context.Replay(commands, manager, recording, /*replay_dispatches=*/256);
+  profiling::Events events;
+  context.CollectProfilingData(events);
+  EXPECT_EQ(ReadBufferWithExternalCommandEncoder<16>(context, buffer.Get()), expected);
+  EXPECT_EQ(recording.num_pending_dispatches, 0u);
+
+  context.ReleaseGraphResources(commands);
+}
+
 TEST(WebGpuContextTest, DeviceIdRejectsInvalidValueBeforeContextCreation) {
   for (const char* value : {"-1", "-32768", "32768", "2147483647", "2147483648", "", "1x", "0x", "x"}) {
     SCOPED_TRACE(value);

@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 #include "core/providers/webgpu/reduction/reduction_ops.h"
+#include <limits>
 #include <memory>
 #include <sstream>
 #include "core/framework/data_transfer_manager.h"
@@ -323,6 +324,108 @@ Status ReduceNaiveProgram::GenerateShaderCode(ShaderHelper& shader) const {
   return Status::OK();
 }
 
+namespace {
+
+constexpr uint32_t kArgMaxWorkgroupSize = 128;
+constexpr uint32_t kArgMaxTileSize = 2048;
+
+class ArgMaxSingleRowProgram final : public Program<ArgMaxSingleRowProgram> {
+ public:
+  explicit ArgMaxSingleRowProgram(bool final_pass)
+      : Program(final_pass ? "ArgMaxSingleRowFinal" : "ArgMaxSingleRowPartial"), final_pass_(final_pass) {}
+
+  WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES({"count", ProgramUniformVariableDataType::Uint32});
+
+  Status GenerateShaderCode(ShaderHelper& shader) const override {
+    const auto& scores = shader.AddInput("scores", ShaderUsage::UseValueTypeAlias);
+    const auto* partial = final_pass_ ? &shader.AddInput("partial", ShaderUsage::UseValueTypeAlias) : nullptr;
+    const auto& output = shader.AddOutput("output", ShaderUsage::UseValueTypeAlias);
+    const bool is_f16 = Inputs()[0].var_type == ProgramVariableDataType::Float16;
+
+    shader.AdditionalImplementation() << "var<workgroup> winners: array<vec2<u32>, " << kArgMaxWorkgroupSize << ">;\n"
+                                      << R"(
+fn better(candidate: vec2<u32>, best: vec2<u32>) -> bool {
+  return candidate.x > best.x || (candidate.x == best.x && candidate.y < best.y);
+}
+
+fn score_key(bits: u32, index: u32) -> u32 {
+  let magnitude = bits & 0x7fffffffu;
+  if (magnitude > 0x7f800000u) {
+    return select(0u, 0xffffffffu, index == 0u);
+  }
+  if (magnitude == 0u) {
+    return 0x80000000u;
+  }
+  return bits ^ select(0x80000000u, 0xffffffffu, bits > 0x7fffffffu);
+}
+)";
+
+    auto& body = shader.MainFunctionBody();
+    if (final_pass_) {
+      body << "let begin = 0u; let end = uniforms.count;\n";
+    } else {
+      body << "let tile_count = (uniforms.count - 1u) / " << kArgMaxTileSize << "u + 1u;\n"
+           << "if (workgroup_idx >= tile_count) { return; }\n"
+           << "let begin = workgroup_idx * " << kArgMaxTileSize << "u;\n"
+           << "let end = begin + min(uniforms.count - begin, " << kArgMaxTileSize << "u);\n";
+    }
+    const auto write_winner = final_pass_ ? output.SetByOffset("0u", "vec2<u32>(winners[0].y, 0u)", true)
+                                          : output.SetByOffset("workgroup_idx", "winners[0].y");
+    const std::string score_expr = is_f16 ? ("f32(" + scores.GetByOffset("index") + ")") : scores.GetByOffset("index");
+    body << "var best = vec2<u32>(0u, 0xffffffffu);\n"
+         << "for (var offset = begin + local_idx; offset < end; offset += " << kArgMaxWorkgroupSize << "u) {\n"
+         << "  let index = " << (partial ? partial->GetByOffset("offset") : "offset") << ";\n"
+         << "  let key = score_key(bitcast<u32>(" << score_expr << "), index);\n"
+         << "  let candidate = vec2<u32>(key, index);\n"
+         << "  if (better(candidate, best)) { best = candidate; }\n"
+         << "}\n"
+         << "winners[local_idx] = best;\n"
+         << "workgroupBarrier();\n"
+         << "for (var stride = " << kArgMaxWorkgroupSize / 2 << "u; stride > 0u; stride >>= 1u) {\n"
+         << "  if (local_idx < stride) {\n"
+         << "    let candidate = winners[local_idx + stride];\n"
+         << "    if (better(candidate, winners[local_idx])) { winners[local_idx] = candidate; }\n"
+         << "  }\n"
+         << "  workgroupBarrier();\n"
+         << "}\n"
+         << "if (local_idx == 0u) {\n"
+         << "  " << write_winner << "\n"
+         << "}\n";
+    return Status::OK();
+  }
+
+ private:
+  const bool final_pass_;
+};
+
+// Two-pass tiled ArgMax over a single wide FP32 or FP16 row (up to uint32_t::max() - kArgMaxTileSize elements).
+// Pass 1 reduces each 2048-element tile to one winning index; Pass 2 strides across all tile winners in one
+// workgroup, so two passes cover any supported length while preserving earliest-index tie-breaking and NaN rules.
+Status ArgMaxSingleRow(ComputeContext& context, const Tensor& input, const TensorShape& output_shape) {
+  const auto count = static_cast<uint32_t>(input.Shape().Size());
+  const auto tiles = (count - 1) / kArgMaxTileSize + 1;
+  auto partial = context.CreateGPUTensor(DataTypeImpl::GetType<uint32_t>(), TensorShape({tiles}));
+
+  ArgMaxSingleRowProgram reduce_tiles(false);
+  reduce_tiles.AddInput({&input, ProgramTensorMetadataDependency::Type})
+      .AddOutput({&partial, ProgramTensorMetadataDependency::Type})
+      .SetDispatchGroupSize(tiles)
+      .SetWorkgroupSize(kArgMaxWorkgroupSize)
+      .AddUniformVariables({{count}});
+  ORT_RETURN_IF_ERROR(context.RunProgram(reduce_tiles));
+
+  ArgMaxSingleRowProgram reduce_final(true);
+  reduce_final.AddInputs({{&input, ProgramTensorMetadataDependency::Type},
+                          {&partial, ProgramTensorMetadataDependency::Type}})
+      .AddOutput({context.Output(0, output_shape), ProgramTensorMetadataDependency::Type})
+      .SetDispatchGroupSize(1)
+      .SetWorkgroupSize(kArgMaxWorkgroupSize)
+      .AddUniformVariables({{tiles}});
+  return context.RunProgram(reduce_final);
+}
+
+}  // namespace
+
 Status ReduceSharedProgram::GenerateShaderCode(ShaderHelper& shader) const {
   const bool is_arg_max = reduce_op_type_ == ReduceOpType::ArgMax ||
                           reduce_op_type_ == ReduceOpType::ArgMax_select_last_index;
@@ -597,6 +700,12 @@ Status ReduceKernel<allow_multi_axes>::ComputeInternal(ComputeContext& context) 
   if (output_size == 0) {
     ORT_IGNORE_RETURN_VALUE(context.Output(0, output_shape));
     return Status::OK();
+  }
+
+  if (reduce_op_type == ReduceOpType::ArgMax && output_size == 1 && reduce_size >= 2 * kArgMaxTileSize &&
+      reduce_size <= std::numeric_limits<uint32_t>::max() - kArgMaxTileSize &&
+      (input_tensor->IsDataType<float>() || input_tensor->IsDataType<MLFloat16>())) {
+    return ArgMaxSingleRow(context, *input_tensor, output_shape);
   }
 
   // Prefer the naive Reduce path when the shared path would pay extra overhead (transposing non-innermost reduce axes).
