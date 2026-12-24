@@ -3527,7 +3527,7 @@ TEST(WebGpuContextTest, PreservedDefaultContextReusesMatchingConfigAndRecreatesO
       recovered_device = recovered_context.Device();
       EXPECT_NE(recovered_device.Get(), nullptr);
       EXPECT_NE(recovered_device.Get(), first_device.Get());
-      EXPECT_STATUS_OK(recovered_context.CheckDeviceStatus());
+      EXPECT_EQ(recovered_context.Instance().WaitAny(recovered_device.GetLostFuture(), 0), wgpu::WaitStatus::TimedOut);
     }
 
     // Idle preserved context with a different creation-time limit/mode must be recreated.
