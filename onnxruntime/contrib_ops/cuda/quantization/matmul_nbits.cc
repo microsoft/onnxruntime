@@ -1476,38 +1476,36 @@ Status MatMulNBits<T>::ComputeFp8Prefill(OpKernelContext* ctx, const void* a_dat
     swiglu_staging = this->template GetScratchBuffer<void>(swiglu_staging_bytes, this->GetComputeStream(ctx));
   }
   const auto* scales = reinterpret_cast<const CudaT*>(fpA_intB_scale_buffer_.get());
-  // Every launch shares the arguments that are checked, so only the first one can be declined: a decline leaves no
-  // partial output behind and the caller takes the BF16/FP16 route.
-  bool first = true;
-  const auto declined = [&first]() -> Status {
-    ORT_RETURN_IF_NOT(first, "MatMulNBits FP8 prefill: a later launch was declined");
-    return Status::OK();
-  };
+  // Any launch may be declined: cuBLASLt picks an algorithm for each shape and output alignment, and the last chunk or
+  // slice differs from the others. `done` then stays false and the caller computes the whole output on the BF16/FP16
+  // route, over whatever earlier launches wrote.
+  int launch = 0;
   for (int r0 = 0; r0 < m; r0 += row_chunk) {
     const int rows = std::min(row_chunk, m - r0);
     if (!wo::quantize_rows_to_fp8(type, static_cast<const CudaT*>(a_data) + static_cast<int64_t>(r0) * k, a8,
                                   a_scale, rows, k, stream)) {
-      return declined();
+      return Status::OK();
     }
     for (int c0 = 0; c0 < n; c0 += slice) {
       const int cols = std::min(slice, n - c0);
       const auto* slice_weight = static_cast<const uint8_t*>(weight) + static_cast<size_t>(c0) * k / 2;
       if (!wo::dequantize_int4_interleaved_to_fp8(type, slice_weight, scales + c0, w8, w_scale, w_inv, cols, k,
                                                   static_cast<int>(block_size_), n, stream)) {
-        return declined();
+        return Status::OK();
       }
       for (int s0 = 0; s0 < rows; s0 += (swiglu_ ? chunk_m : rows)) {
         const int sub_rows = swiglu_ ? std::min(chunk_m, rows - s0) : rows;
         void* d = swiglu_ ? swiglu_staging.get()
                           : static_cast<void*>(static_cast<CudaT*>(out_data) + static_cast<int64_t>(r0) * n + c0);
         bool ran = false;
-        ORT_RETURN_IF_ERROR(RunFp8OuterVecGemm(lt, out_type, w8, w_scale, a8 + static_cast<size_t>(s0) * k,
-                                               a_scale + s0, d, cols, sub_rows, k, swiglu_ ? cols : n, lt_workspace,
-                                               kFp8PrefillLtWorkspaceBytes, stream, ran));
-        if (!ran) {
-          return declined();
+        if (launch++ != fp8_prefill_declined_launch_for_test_) {
+          ORT_RETURN_IF_ERROR(RunFp8OuterVecGemm(lt, out_type, w8, w_scale, a8 + static_cast<size_t>(s0) * k,
+                                                 a_scale + s0, d, cols, sub_rows, k, swiglu_ ? cols : n, lt_workspace,
+                                                 kFp8PrefillLtWorkspaceBytes, stream, ran));
         }
-        first = false;
+        if (!ran) {
+          return Status::OK();
+        }
         if (swiglu_) {
           ORT_RETURN_IF_ERROR(LaunchSwiGLUBlock4<T>(
               stream, sub_rows, cols, static_cast<const T*>(swiglu_staging.get()), cols,

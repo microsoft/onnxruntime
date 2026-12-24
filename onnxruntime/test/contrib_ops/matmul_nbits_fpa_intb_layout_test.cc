@@ -739,10 +739,12 @@ namespace {
 // so it pins down the FP8 route, its rounding, the weight layout and both scales; fewer rows, and builds without the route
 // (cuBLAS before 12.9), must keep a * w. With
 // activation="swiglu" the products go through the SwiGLU staging (one rounding step for host / device expf).
+// declined_launch >= 0 makes that FP8 GEMM launch act as one without a cuBLASLt algorithm: every row must then be
+// a * w, also those that earlier launches had already written.
 template <typename T>
-void ExpectFp8PrefillOneHotRows(int64_t rows, bool swiglu) {
+void ExpectFp8PrefillOneHotRows(int64_t rows, bool swiglu, int declined_launch = -1) {
   constexpr int64_t kCols = 128, kDepth = 256, kBlock = 32, kGroups = kDepth / kBlock;
-  const bool fp8 = ORT_MATMUL_NBITS_FP8_PREFILL && rows >= 512;
+  const bool fp8 = ORT_MATMUL_NBITS_FP8_PREFILL && rows >= 512 && declined_launch < 0;
   std::mt19937 rng(20261221u);
   std::vector<int> code(static_cast<size_t>(kCols * kDepth));
   std::vector<uint8_t> b(static_cast<size_t>(kCols * kDepth / 2), 0);
@@ -833,7 +835,14 @@ void ExpectFp8PrefillOneHotRows(int64_t rows, bool swiglu) {
   ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBGemm, "1"));
   ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBDequantGemmMinM, "512"));
   ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaMatMulNBitsFp8Prefill, "1"));
+  ScopedEnvironmentVariables scoped_env_vars{EnvVarMap{
+      {"ORT_FPA_INTB_DEBUG", "1"},
+      {"ORT_TEST_ONLY_MATMUL_NBITS_FP8_PREFILL_DECLINED_LAUNCH", std::to_string(declined_launch)}}};
+  testing::internal::CaptureStdout();
   test.Run(so, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &eps);
+  const std::string debug_output = testing::internal::GetCapturedStdout();
+  EXPECT_EQ(debug_output.find("kernel=fp8 cuBLASLt") != std::string::npos, fp8) << debug_output;
+  EXPECT_EQ(debug_output.find("kernel=dequant+cuBLAS") != std::string::npos, !fp8 && rows >= 512) << debug_output;
 }
 
 }  // namespace
@@ -850,6 +859,21 @@ TEST(MatMulNBitsFpAIntBLayoutTest, Fp8PrefillRoundsLargeMProductsToE4M3) {
     }
   }
 }
+
+#if ORT_MATMUL_NBITS_FP8_PREFILL
+TEST(MatMulNBitsFpAIntBLayoutTest, Fp8PrefillRecomputesAfterALaterDeclinedLaunch) {
+  if (GetCudaArchitecture() != 900) {
+    GTEST_SKIP() << "MatMulNBits FP8 prefill runs on SM 9.0";
+  }
+  for (int declined_launch : {0, 1}) {
+    for (bool swiglu : {false, true}) {
+      SCOPED_TRACE(MakeString("declined_launch=", declined_launch, " swiglu=", swiglu));
+      ExpectFp8PrefillOneHotRows<MLFloat16>(8704, swiglu, declined_launch);
+      ExpectFp8PrefillOneHotRows<BFloat16>(8704, swiglu, declined_launch);
+    }
+  }
+}
+#endif
 
 TEST(MatMulNBitsFpAIntBLayoutTest, Fp8PrefillOptionAcceptsOnlyZeroOrOne) {
   if (!HasCudaEnvironment(800)) {

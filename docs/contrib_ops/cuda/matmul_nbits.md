@@ -1175,7 +1175,8 @@ capture and deterministic compute.
   and writes the activation type directly. Activation rows are quantized 8192 at a time;
   the column slices and the `activation = "swiglu"` staging are those of §6.6.
   Heuristic results are cached by shape and pointer alignment. If cuBLASLt has no
-  algorithm (or rejects the scale mode), the node takes the BF16 / FP16 route.
+  algorithm (or rejects the scale mode) for any launch, including a later one with a
+  different last chunk, the BF16 / FP16 route recomputes the whole output.
 - **Scratch.** One E4M3 weight slice with its column scales, up to 8192 E4M3
   activation rows with their scales, and 4 MiB of cuBLASLt workspace
   (`MatMulNBitsFp8PrefillScratchBytes`). The Level-1 and Level-2 workspace estimates

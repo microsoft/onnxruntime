@@ -627,8 +627,9 @@ class MatMulNBits final : public CudaKernel {
            sizeof(T);
   }
 
-  // The large-M route as FP8 E4M3 GEMMs (fp8_prefill_). Sets `done` when it wrote the output; leaves it unset, with
-  // nothing launched, when the arguments or cuBLASLt do not support it, so the caller takes the BF16/FP16 route.
+  // The large-M route as FP8 E4M3 GEMMs (fp8_prefill_). Sets `done` when it wrote the output; leaves it unset when the
+  // arguments or cuBLASLt do not support one of its launches. The output may then be partly written, so the caller
+  // computes all of it on the BF16/FP16 route.
   Status ComputeFp8Prefill(OpKernelContext* ctx, const void* a_data, void* out_data, int m, int n, int k,
                            const void* weight, int chunk_m, bool& done) const;
 
@@ -658,6 +659,9 @@ class MatMulNBits final : public CudaKernel {
   int w8a8_min_m_{0};
   // ep.cuda.matmul_nbits_fp8_prefill resolved with the device and type conditions (see kFp8PrefillEnvVar).
   bool fp8_prefill_{false};
+  // Index of the FP8 GEMM launch of a run that is treated as declined by cuBLASLt; -1 for none.
+  int fp8_prefill_declined_launch_for_test_{
+      ParseEnvironmentVariableWithDefault<int>("ORT_TEST_ONLY_MATMUL_NBITS_FP8_PREFILL_DECLINED_LAUNCH", -1)};
   int sm_{0};
   bool column_wise_quant_blk_{true};
 
