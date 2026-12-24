@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <sstream>
@@ -300,13 +301,35 @@ Status RunResizeConcatProgram(ComputeContext& context,
   const uint64_t max_bindings = limits.maxStorageBuffersPerShaderStage;
   const uint64_t output_bindings = GetStorageBufferSegmentCount(output.SizeInBytes(), max_binding_size);
   const uint64_t input_bindings = GetStorageBufferSegmentCount(input.SizeInBytes(), max_binding_size);
+  // Downsampling can leave the direct fused Resize+Concat batch over the binding budget while
+  // unfused Resize + Concat still fits. Materialize the resized tensor first in that case, then
+  // copy it with the skips using the normal batched skip-only path.
+  Tensor resized_tensor;
+  bool resized_materialized = false;
+  if (low_channels > 0 && output_bindings + input_bindings > max_bindings) {
+    resized_tensor = context.CreateGPUTensor(
+        input.DataType(), TensorShape({x_shape[0], output_shape[1], output_shape[2], low_channels}));
+    std::array<int64_t, 4> resized_dims{x_shape[0], output_shape[1], output_shape[2], low_channels};
+    gsl::span<const int64_t> resized_dims_span(resized_dims);
+    ORT_RETURN_IF_ERROR(ResizeNearestImpl(
+        context, &input, 4, resized_dims_span,
+        gsl::span<const float>(roi.data(), roi.size()),
+        gsl::span<const float>(scales.data(), scales.size()),
+        extrapolation_enabled, extrapolation_value, coordinate_mode, nearest_mode, &resized_tensor));
+    resized_materialized = true;
+  }
   const uint32_t concat_input_count = static_cast<uint32_t>(skips.size()) + 1;
   InlinedVector<Segment> segments;
   segments.reserve(concat_input_count);
   for (uint32_t segment = 0; segment < concat_input_count; ++segment) {
     if (segment == static_cast<uint32_t>(resize_input_index)) {
       if (low_channels > 0) {
-        segments.push_back({true, &input, onnxruntime::narrow<uint32_t>(low_channels / components), input_bindings});
+        if (resized_materialized) {
+          segments.push_back({false, &resized_tensor, onnxruntime::narrow<uint32_t>(low_channels / components),
+                              GetStorageBufferSegmentCount(resized_tensor.SizeInBytes(), max_binding_size)});
+        } else {
+          segments.push_back({true, &input, onnxruntime::narrow<uint32_t>(low_channels / components), input_bindings});
+        }
       }
     } else {
       const uint32_t skip_index = segment < static_cast<uint32_t>(resize_input_index) ? segment : segment - 1;

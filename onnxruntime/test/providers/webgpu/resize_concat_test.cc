@@ -263,13 +263,12 @@ TEST(WebGpuResizeConcatFusionTest, FusesRoiExtrapolation) {
   RunResizeConcatCase<float>(test_case);
 }
 
-TEST(WebGpuResizeConcatFusionTest, DoesNotFuseSymbolicChannels) {
+TEST(WebGpuResizeConcatFusionTest, FusesSymbolicChannels) {
   ResizeConcatCase test_case;
   test_case.x_shape = {1, 4, 4, 8};
   test_case.skip_shape = {1, 8, 8, 4};
   test_case.scales = {1.0f, 2.0f, 2.0f, 1.0f};
   test_case.symbolic_channels = true;
-  test_case.expect_fusion = false;
   RunResizeConcatCase<float>(test_case);
 }
 
@@ -289,37 +288,34 @@ TEST(WebGpuResizeConcatFusionTest, FusesEmptySkipChannels) {
   RunResizeConcatCase<float>(test_case);
 }
 
-TEST(WebGpuResizeConcatFusionTest, DoesNotFuseEmptySkipChannelsWithSymbolicShape) {
+TEST(WebGpuResizeConcatFusionTest, FusesEmptySkipChannelsWithSymbolicShape) {
   ResizeConcatCase test_case;
   test_case.x_shape = {1, 4, 4, 8};
   test_case.skip_shape = {1, 8, 8, 0};
   test_case.scales = {1.0f, 2.0f, 2.0f, 1.0f};
   test_case.symbolic_channels = true;
-  test_case.expect_fusion = false;
   RunResizeConcatCase<float>(test_case);
 }
 
-TEST(WebGpuResizeConcatFusionTest, DoesNotFuseZeroChannelResizeWithSymbolicShape) {
+TEST(WebGpuResizeConcatFusionTest, FusesZeroChannelResizeWithSymbolicShape) {
   ResizeConcatCase test_case;
   test_case.x_shape = {1, 4, 4, 0};
   test_case.skip_shape = {1, 8, 8, 4};
   test_case.scales = {1.0f, 2.0f, 2.0f, 1.0f};
   test_case.symbolic_channels = true;
-  test_case.expect_fusion = false;
   RunResizeConcatCase<float>(test_case);
 }
 
-TEST(WebGpuResizeConcatFusionTest, DoesNotFuseZeroBatchWithSymbolicShape) {
+TEST(WebGpuResizeConcatFusionTest, FusesZeroBatchWithSymbolicShape) {
   ResizeConcatCase test_case;
   test_case.x_shape = {0, 4, 4, 8};
   test_case.skip_shape = {0, 8, 8, 4};
   test_case.scales = {1.0f, 2.0f, 2.0f, 1.0f};
   test_case.symbolic_batch = true;
-  test_case.expect_fusion = false;
   RunResizeConcatCase<float>(test_case);
 }
 
-TEST(WebGpuResizeConcatFusionTest, DoesNotFuseSymbolicDownsamplingWithTightBindings) {
+TEST(WebGpuResizeConcatFusionTest, FusesSymbolicDownsamplingWithMaterializingFallback) {
   ResizeConcatCase test_case;
   test_case.x_shape = {1, 8, 6, 4};
   test_case.skip_shape = {1, 4, 3, 4};
@@ -328,7 +324,6 @@ TEST(WebGpuResizeConcatFusionTest, DoesNotFuseSymbolicDownsamplingWithTightBindi
   test_case.max_storage_buffers = 4;
   test_case.session_max_storage_buffers = 4;
   test_case.test_max_storage_binding_size = 256;
-  test_case.expect_fusion = false;
   RunResizeConcatCase<float>(test_case);
 }
 
@@ -427,7 +422,7 @@ TEST(WebGpuResizeConcatFusionTest, FusesBatchedDispatchesWhenBindingsExceedLimit
   RunResizeConcatCase<float>(test_case);
 }
 
-TEST(WebGpuResizeConcatFusionTest, DoesNotFuseWhenProviderBindingLimitTooSmall) {
+TEST(WebGpuResizeConcatFusionTest, FusesProviderBindingLimitWithMaterializingFallback) {
   ResizeConcatCase test_case;
   test_case.x_shape = {1, 8, 6, 4};
   test_case.skip_shape = {1, 4, 3, 4};
@@ -435,11 +430,10 @@ TEST(WebGpuResizeConcatFusionTest, DoesNotFuseWhenProviderBindingLimitTooSmall) 
   test_case.max_storage_buffers = 4;
   test_case.session_max_storage_buffers = 8;
   test_case.test_max_storage_binding_size = 256;
-  test_case.expect_fusion = false;
   RunResizeConcatCase<float>(test_case);
 }
 
-TEST(WebGpuResizeConcatFusionTest, DoesNotFuseWithUnalignedBindingSizeLimit) {
+TEST(WebGpuResizeConcatFusionTest, FusesUnalignedBindingSizeLimitWithMaterializingFallback) {
   ResizeConcatCase test_case;
   test_case.x_shape = {1, 3, 1, 43};
   test_case.skip_shape = {1, 1, 1, 22};
@@ -447,7 +441,6 @@ TEST(WebGpuResizeConcatFusionTest, DoesNotFuseWithUnalignedBindingSizeLimit) {
   test_case.max_storage_buffers = 4;
   test_case.session_max_storage_buffers = 4;
   test_case.test_max_storage_binding_size = 260;
-  test_case.expect_fusion = false;
   RunResizeConcatCase<float>(test_case);
 }
 

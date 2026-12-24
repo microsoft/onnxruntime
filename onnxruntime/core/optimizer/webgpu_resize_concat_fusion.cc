@@ -68,45 +68,6 @@ bool KnownDimsConflict(const std::array<int64_t, 4>& a, const std::array<bool, 4
 
 
 
-uint64_t StorageBufferSegments(const NodeArg& arg, uint64_t max_binding_size) {
-  const int32_t elem_type = GetTensorElemType(arg);
-  const uint64_t element_size =
-      elem_type == ONNX_NAMESPACE::TensorProto_DataType_FLOAT
-          ? sizeof(float)
-          : (elem_type == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16 ? sizeof(uint16_t) : 0);
-  if (element_size == 0 || max_binding_size == 0) {
-    return 1;
-  }
-  std::array<int64_t, 4> shape{};
-  std::array<bool, 4> known{};
-  if (!GetShape4(arg, shape, known)) {
-    return 1;
-  }
-  for (size_t i = 0; i < shape.size(); ++i) {
-    if (known[i] && shape[i] == 0) {
-      return 0;
-    }
-  }
-  for (size_t i = 0; i < shape.size(); ++i) {
-    if (!known[i]) {
-      // Symbolic dimensions can exceed the binding limit at runtime; treat as unbounded.
-      return std::numeric_limits<uint64_t>::max() / 4;
-    }
-  }
-  uint64_t elements = 1;
-  for (size_t i = 0; i < shape.size(); ++i) {
-    if (shape[i] < 0 || elements > std::numeric_limits<uint64_t>::max() / static_cast<uint64_t>(shape[i])) {
-      return std::numeric_limits<uint64_t>::max() / 16;
-    }
-    elements *= static_cast<uint64_t>(shape[i]);
-  }
-  if (elements > std::numeric_limits<uint64_t>::max() / element_size) {
-    return std::numeric_limits<uint64_t>::max() / 16;
-  }
-  const uint64_t bytes = elements * element_size;
-  return bytes <= max_binding_size ? 1 : bytes / max_binding_size + (bytes % max_binding_size != 0);
-}
-
 }  // namespace
 
 Status WebGpuResizeConcatFusion::ApplyImpl(Graph& graph, bool& modified, int graph_level,
@@ -272,24 +233,6 @@ Status WebGpuResizeConcatFusion::ApplyImpl(Graph& graph, bool& modified, int gra
       }
     }
     if (!shapes_valid) {
-      continue;
-    }
-
-    const uint64_t output_bindings =
-        StorageBufferSegments(*concat->OutputDefs()[0], max_storage_buffer_binding_size_);
-    if (output_bindings + StorageBufferSegments(*resize_inputs[0], max_storage_buffer_binding_size_) >
-        max_storage_buffers_per_shader_stage_) {
-      continue;
-    }
-    bool skip_bindings_fit = true;
-    for (const NodeArg* skip_arg : skip_args) {
-      if (output_bindings + StorageBufferSegments(*skip_arg, max_storage_buffer_binding_size_) >
-          max_storage_buffers_per_shader_stage_) {
-        skip_bindings_fit = false;
-        break;
-      }
-    }
-    if (!skip_bindings_fit) {
       continue;
     }
 

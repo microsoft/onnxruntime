@@ -719,15 +719,6 @@ WebGpuExecutionProvider::WebGpuExecutionProvider(int context_id,
   WebGpuContextFactory::RetainContext(context_id_);
 }
 
-ProviderOptions WebGpuExecutionProvider::GetProviderOptions() const {
-  if (!context_.HasDevice()) {
-    return {};
-  }
-  const auto& limits = context_.DeviceLimits();
-  return {{webgpu::options::kMaxStorageBufferBindingSize, std::to_string(limits.maxStorageBufferBindingSize)},
-          {webgpu::options::kMaxStorageBuffersPerShaderStage, std::to_string(limits.maxStorageBuffersPerShaderStage)}};
-}
-
 bool WebGpuExecutionProvider::DeviceHasFeature(wgpu::FeatureName feature) const {
   return context_.DeviceHasFeature(feature) &&
          (feature != wgpu::FeatureName::ChromiumExperimentalSubgroupMatrix ||

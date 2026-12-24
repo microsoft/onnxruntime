@@ -226,9 +226,10 @@ Status ResizeNearestImpl(ComputeContext& context,
                          bool extrapolation_enabled,
                          const float extrapolation_value,
                          onnxruntime::ResizeCoordinateTransformationMode coordinate_transform_mode,
-                         onnxruntime::ResizeNearestMode nearest_mode) {
+                         onnxruntime::ResizeNearestMode nearest_mode,
+                         Tensor* output_tensor) {
   TensorShape output_shape(output_dims);
-  auto* output_tensor = context.Output(0, output_shape);
+  Tensor* output = output_tensor != nullptr ? output_tensor : context.Output(0, output_shape);
   // For tensors whose last axis is not resized, a thread can process several adjacent elements
   // of that axis at once (the packed vec4 components share coordinates on other axes). Check
   // both the scale and the resolved extent so a float-rounded scales ratio cannot pack an axis
@@ -240,7 +241,7 @@ Status ResizeNearestImpl(ComputeContext& context,
 
   ResizeNearestProgram program{coordinate_transform_mode, nearest_mode, extrapolation_enabled, rank};
   program.AddInput({input_tensor, ProgramTensorMetadataDependency::TypeAndRank, components})
-      .AddOutput({output_tensor, ProgramTensorMetadataDependency::Rank, components})
+      .AddOutput({output, ProgramTensorMetadataDependency::Rank, components})
       .SetDispatchGroupSize((output_size + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE)
       .CacheHint(std::to_string(static_cast<int>(extrapolation_enabled)),
                  std::to_string(static_cast<int>(coordinate_transform_mode)),

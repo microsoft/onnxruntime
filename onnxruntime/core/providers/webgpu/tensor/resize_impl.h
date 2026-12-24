@@ -119,6 +119,19 @@ class ResizeBiCubicProgram final : public Program<ResizeBiCubicProgram> {
   int32_t rank_;
 };
 
+Status ResizeNearestImpl(
+    ComputeContext& context,
+    const Tensor* input_tensor,
+    int32_t rank,
+    gsl::span<const int64_t>& output_dims,
+    gsl::span<const float> roi,
+    gsl::span<const float> scales,
+    bool extrapolation_enabled,
+    const float extrapolation_value,
+    onnxruntime::ResizeCoordinateTransformationMode coordinate_transform_mode,
+    onnxruntime::ResizeNearestMode nearest_mode,
+    Tensor* output_tensor = nullptr);
+
 Status ResizeImpl(
     ComputeContext& context,
     const Tensor* input,

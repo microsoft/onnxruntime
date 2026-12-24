@@ -139,7 +139,6 @@ class WebGpuExecutionProvider : public IExecutionProvider {
   bool KvCacheQuantizationEnabled() const { return kv_cache_quantization_bits_ != 0; }
   bool EnableMatmulFp32Accumulation() const { return enable_matmul_fp32_accumulation_; }
   bool DeviceHasFeature(wgpu::FeatureName feature) const;
-  ProviderOptions GetProviderOptions() const override;
   std::optional<webgpu::MatMulAlgorithm> ForcedMatMulAlgorithm() const { return forced_matmul_algorithm_; }
 
 #if defined(ORT_USE_EP_API_ADAPTERS)
