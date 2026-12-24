@@ -261,6 +261,15 @@ TEST(LabelEncoder, Int64toInt64Opset4) {
   test.Run();
 }
 
+TEST(LabelEncoder, DuplicateKeysUseLastValueOpset4) {
+  OpTester test("LabelEncoder", 4, onnxruntime::kMLDomain);
+  test.AddAttribute("keys_int64s", std::vector<int64_t>{2, 2});
+  test.AddAttribute("values_int64s", std::vector<int64_t>{10, 20});
+  test.AddInput<int64_t>("X", {1}, {2});
+  test.AddOutput<int64_t>("Y", {1}, {20});
+  test.Run();
+}
+
 TEST(LabelEncoder, StringtoInt16Opset4) {
   std::vector<std::int64_t> dims{1, 5};
 

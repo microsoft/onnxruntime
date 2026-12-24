@@ -242,7 +242,7 @@ class LabelEncoder_4 final : public OpKernel {
       ORT_ENFORCE(keys.size() == values.size(), "Keys and values must have the same length.");
       map_.reserve(keys.size());
       for (size_t i = 0; i < keys.size(); ++i) {
-        map_.emplace(std::move(keys[i]), std::move(values[i]));
+        map_.insert_or_assign(std::move(keys[i]), std::move(values[i]));
       }
     }
   }
@@ -284,7 +284,7 @@ class LabelEncoder_4 final : public OpKernel {
 
       map_.reserve(keys_span->size());
       for (size_t i = 0; i < keys_span->size(); ++i) {
-        map_.emplace((*keys_span)[i], (*values_span)[i]);
+        map_.insert_or_assign((*keys_span)[i], (*values_span)[i]);
       }
       return true;
     }
