@@ -426,10 +426,6 @@ void WebGpuContext::Initialize(const WebGpuContextConfig& config, bool uses_bund
                   "Failed to get a WebGPU device: ", device_result.message);
       device_ = std::move(device_result.device);
       ORT_ENFORCE(device_ != nullptr, "Failed to get a WebGPU device.");
-#if defined(__EMSCRIPTEN__)
-      // Only a device created here has a lost future: an imported JS device does not.
-      device_lost_future_ = device_.GetLostFuture();
-#endif
     }
 
 #if defined(_WIN32) && defined(ENABLE_D3D12_FILE_LOADING)
@@ -603,26 +599,26 @@ ID3D12Device* WebGpuContext::WeightLoadingD3D12Device() const {
 Status WebGpuContext::Wait(wgpu::Future f) {
   const auto profile_start = StartCpuProfileEvent();
 #if defined(__EMSCRIPTEN__)
-  // A browser may never settle a pending GPU promise (mapAsync, onSubmittedWorkDone, ...) once the
-  // device is lost, for example when its GPU process crashes. Wait on the device lost future too,
-  // so that the wait fails instead of hanging forever.
-  if (device_lost_future_.id != 0) {
-    wgpu::FutureWaitInfo wait_infos[2] = {{f}, {device_lost_future_}};
-    const auto wait_status = instance_.WaitAny(2, wait_infos, UINT64_MAX);
-    RecordCpuProfileEvent("WebGPU::Wait", profile_start);
-    ORT_RETURN_IF_NOT(wait_status == wgpu::WaitStatus::Success,
-                      "Failed to wait for the operation:", uint32_t(wait_status));
-    if (wait_infos[0].completed) {
-      return Status::OK();
+  // A browser may never settle a pending GPU promise (mapAsync, onSubmittedWorkDone, ...) once the device is lost, for
+  // example when its GPU process crashes. Wake up now and then to check for that, so that the wait fails instead of
+  // hanging forever. (Passing the device lost future to WaitAny would leak: each call adds a reaction to its promise,
+  // which lives as long as the device.) The loss of an imported JS device is not reported here.
+  constexpr uint64_t kDeviceLostCheckIntervalNs = 1'000'000'000;
+  auto status = instance_.WaitAny(f, kDeviceLostCheckIntervalNs);
+  while (status == wgpu::WaitStatus::TimedOut) {
+    {
+      std::lock_guard<std::mutex> lock{device_error_state_->mutex};
+      if (!device_error_state_->lost_status.IsOK()) {
+        // The operation's callback may still run later, so callers must not let it reference their stack frame.
+        RecordCpuProfileEvent("WebGPU::Wait", profile_start);
+        return device_error_state_->lost_status;
+      }
     }
-    // The operation's callback has not run and may still run later. Callers must not let it
-    // reference their stack frame.
-    std::lock_guard<std::mutex> lock{device_error_state_->mutex};
-    ORT_RETURN_IF_ERROR(device_error_state_->lost_status);
-    return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "WebGPU device lost.");
+    status = instance_.WaitAny(f, kDeviceLostCheckIntervalNs);
   }
-#endif
+#else
   auto status = instance_.WaitAny(f, UINT64_MAX);
+#endif
   RecordCpuProfileEvent("WebGPU::Wait", profile_start);
   if (status == wgpu::WaitStatus::Success) {
     return Status::OK();
