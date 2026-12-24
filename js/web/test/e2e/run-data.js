@@ -11,7 +11,7 @@ const NODEJS_TEST_CASES = [
   './node-test-wasm-path-override-prefix.js',
 ];
 
-// [test_for_same_origin, test_for_cross_origin, main_js, ort_main_js, [test_args]]
+// [test_for_same_origin, test_for_cross_origin, main_js, ort_main_js, [test_args], require_shared_array_buffer?]
 const BROWSER_TEST_CASES = [
   // IIFE
   [true, true, './browser-test-webgl.js', 'ort.all.min.js'], // webgl
@@ -67,9 +67,163 @@ const BROWSER_TEST_CASES = [
 
   [true, true, './browser-test-wasm-image-tensor-image.js', 'ort.min.js', ['port=8081']], // pre-post-process
   [true, true, './browser-test-webgpu-custom-device.js', 'ort.webgpu.min.js'], // user-provided GPUDevice
+  [true, true, './browser-test-webgpu-custom-device.js', 'ort.jspi.min.js'], // deprecated CDN compatibility
   [true, true, './browser-test-webgpu-external-data.js', 'ort.webgpu.min.js'], // external data
-  [true, true, './browser-test-webgpu-external-data-blob.js', 'ort.webgpu.min.js'], // external data as Blob (fallback)
-  [true, true, './browser-test-webgpu-external-data-blob.js', 'ort.jspi.min.js'], // external data as Blob (on-demand)
+  [true, true, './browser-test-webgpu-external-data-blob.js', 'ort.webgpu.min.js'], // external data as Blob (auto JSPI)
+  [true, true, './browser-test-webgpu-external-data-blob.js', 'ort.webgpu.min.js', ['jspi=false']], // external data as Blob (Asyncify fallback)
+  [true, true, './browser-test-webgpu-external-data-blob.js', 'ort.jspi.min.js'], // deprecated CDN compatibility
+  // Combined JSPI + Asyncify fallback on ort.webgpu (external loader and bundled ESM, single/multi-thread, proxy)
+  [true, true, './browser-test-webgpu-jspi-fallback.js', 'ort.webgpu.min.js', ['jspi=auto', 'num_threads=1']],
+  [true, true, './browser-test-webgpu-jspi-fallback.js', 'ort.webgpu.min.js', ['jspi=false', 'num_threads=1']],
+  [
+    true,
+    true,
+    './browser-test-webgpu-jspi-fallback.js',
+    'ort.webgpu.min.js',
+    ['jspi=simulate_unsupported', 'num_threads=1'],
+  ],
+  [true, true, './browser-test-webgpu-jspi-fallback.js', 'ort.webgpu.bundle.min.mjs', ['jspi=auto', 'num_threads=2']],
+  [true, true, './browser-test-webgpu-jspi-fallback.js', 'ort.webgpu.bundle.min.mjs', ['jspi=false', 'num_threads=2']],
+  [
+    true,
+    true,
+    './browser-test-webgpu-jspi-fallback.js',
+    'ort.webgpu.bundle.min.mjs',
+    ['jspi=simulate_unsupported', 'num_threads=2'],
+  ],
+  [
+    true,
+    true,
+    './browser-test-webgpu-jspi-fallback.js',
+    'ort.webgpu.bundle.min.mjs',
+    ['jspi=auto', 'num_threads=1', 'proxy=1'],
+  ],
+  [
+    true,
+    true,
+    './browser-test-webgpu-jspi-fallback.js',
+    'ort.webgpu.bundle.min.mjs',
+    ['jspi=false', 'num_threads=1', 'proxy=1'],
+  ],
+  [
+    true,
+    false,
+    './browser-test-webgpu-jspi-errors.js',
+    'ort.webgpu.min.js',
+    ['jspi_case=strict_unsupported', 'set_jspi_true=1'],
+  ],
+  [
+    true,
+    false,
+    './browser-test-webgpu-jspi-errors.js',
+    'ort.webgpu.bundle.min.mjs',
+    ['jspi_case=strict_unsupported', 'set_jspi_true=1'],
+  ],
+  [true, false, './browser-test-webgpu-jspi-errors.js', 'ort.webgpu.min.js', ['jspi_case=eh_unsupported_fallback']],
+  [
+    true,
+    false,
+    './browser-test-webgpu-jspi-errors.js',
+    'ort.webgpu.bundle.min.mjs',
+    ['jspi_case=eh_unsupported_fallback'],
+  ],
+  [true, false, './browser-test-webgpu-jspi-errors.js', 'ort.webgpu.min.js', ['jspi_case=invalid_flag_resets_to_auto']],
+  [
+    true,
+    false,
+    './browser-test-webgpu-jspi-errors.js',
+    'ort.webgpu.bundle.min.mjs',
+    ['jspi_case=wasm_paths_asyncify_object', 'port=9876'],
+  ],
+  [
+    true,
+    false,
+    './browser-test-webgpu-jspi-errors.js',
+    'ort.webgpu.bundle.min.mjs',
+    ['jspi_case=wasm_paths_asyncify_object', 'hashed=1', 'port=9876'],
+  ],
+  [
+    true,
+    false,
+    './browser-test-webgpu-jspi-errors.js',
+    'ort.webgpu.bundle.min.mjs',
+    ['jspi_case=wasm_paths_asyncify_object', 'renamed=1', 'num_threads=2', 'port=9876'],
+  ],
+  [
+    true,
+    false,
+    './browser-test-webgpu-jspi-errors.js',
+    'ort.webgpu.bundle.min.mjs',
+    ['jspi_case=wasm_binary_asyncify', 'port=9876'],
+  ],
+  [
+    true,
+    false,
+    './browser-test-webgpu-jspi-errors.js',
+    'ort.webgpu.bundle.min.mjs',
+    ['jspi_case=wasm_binary_jspi_blob_streaming', 'port=9876'],
+  ],
+  [
+    true,
+    false,
+    './browser-test-webgpu-jspi-errors.js',
+    'ort.webgpu.min.js',
+    ['jspi_case=init_timeout_during_import', 'num_threads=2'],
+    true,
+  ],
+  [
+    true,
+    false,
+    './browser-test-webgpu-jspi-errors.js',
+    'ort.webgpu.min.js',
+    ['jspi_case=non_retryable_500_no_fallback', 'num_threads=2'],
+    true,
+  ],
+  [
+    true,
+    false,
+    './browser-test-webgpu-jspi-errors.js',
+    'ort.webgpu.min.js',
+    ['jspi_case=wasm_paths_prefix_asyncify_only', 'port=9876'],
+  ],
+  [
+    true,
+    false,
+    './browser-test-webgpu-jspi-errors.js',
+    'ort.webgpu.min.js',
+    ['jspi_case=plain_cpu_override_blob_external_data', 'port=9876'],
+  ],
+  [
+    true,
+    false,
+    './browser-test-webgpu-jspi-errors.js',
+    'ort.webgpu.min.js',
+    ['jspi_case=custom_jspi_override_blob_streaming', 'port=9876'],
+  ],
+  [
+    true,
+    false,
+    './browser-test-webgpu-jspi-errors.js',
+    'ort.webgpu.min.js',
+    ['jspi_case=concurrent_blob_session_create'],
+  ],
+  [
+    true,
+    false,
+    './browser-test-webgpu-jspi-errors.js',
+    'ort.webgpu.min.js',
+    ['jspi_case=frozen_globals_degrade_gracefully', 'num_threads=2', 'port=9876'],
+  ],
+  [true, false, './browser-test-webgpu-jspi-errors.js', 'ort.jspi.min.js', ['jspi_case=strict_unsupported']],
+  [true, false, './browser-test-webgpu-jspi-errors.js', 'ort.jspi.bundle.min.mjs', ['jspi_case=strict_unsupported']],
+  [true, false, './browser-test-webgpu-jspi-errors.js', 'ort.jspi.min.js', ['jspi_case=deprecated_jspi_warning']],
+  [
+    true,
+    false,
+    './browser-test-webgpu-jspi-errors.js',
+    'ort.jspi.bundle.min.mjs',
+    ['jspi_case=deprecated_jspi_warning'],
+  ],
 ];
 
 // [bundle_path, format]

@@ -7,7 +7,7 @@
 // A: prepacked layout (from PrepackProgram) - elements arranged for subgroupMatrixLoad
 // B: 4-bit or 8-bit quantized, dequantized into SLM (buf_b) with padded stride
 //
-// Workgroup: 4 wave32 subgroups for a 128x128 tile, or 1/2/4 wave64 subgroups for a
+// Workgroup: 4 wave32 subgroups for a 128x128 or 256x64 tile, or 1/2/4 wave64 subgroups for a
 // 64x64 / 64x128 / 128x64 / 256x64 tile.
 // Each subgroup handles WM(64) x WN(64) = 4x4 = 16 coopmat tiles of 16x16
 // K dimension iterated in configurable BK blocks
@@ -22,6 +22,7 @@
 #param has_zero_points
 #param has_bias
 #param has_qlora_up
+#param reuse_qlora_weights
 #param has_weight_idx
 #param has_weight_idx_indirect
 #param sg_mat_k
@@ -31,7 +32,7 @@
 #param tile_size_n
 #param tile_size_k
 
-#use .getByOffset .setByOffset
+#use .getByOffset .setByOffset .subgroupMatrixLoad .subgroupMatrixStore
 
 #include "quantization/matmul_nbits_zero_pt.wgsl.template"
 
@@ -73,6 +74,10 @@ var<workgroup> coopmat_stage: array<f16, kSgMatM * kSgMatN * kSubgroupsPerWorkgr
 #if has_qlora_up
 const kQLoRARank: u32 = 32;
 var<workgroup> lora_a: array<f16, BM * kQLoRARank>;
+#if reuse_qlora_weights
+var<workgroup> lora_b_tile: array<f16, BN * SHMEM_STRIDE>;
+const kQLoRATileStart = kSubgroupsPerWorkgroup * kQLoRAAddCount * kSgMatM * kSgMatN;
+#endif
 #endif
 
 #if n_bits == 4
@@ -80,7 +85,7 @@ var<workgroup> lora_a: array<f16, BM * kQLoRARank>;
 fn dequant_b_to_buf(n_base: u32, k_idx: u32, n_idx: u32, k_chunk: u32) {
 #if has_weight_idx
 #if has_weight_idx_indirect
-    let actual_weight_idx = weight_index_indirect[uniforms.weight_idx];
+    let actual_weight_idx = weight_index_indirect.getByOffset(uniforms.weight_idx);
 #else
     let actual_weight_idx = uniforms.weight_idx;
 #endif
@@ -124,7 +129,7 @@ fn dequant_b_to_buf(n_base: u32, k_idx: u32, n_idx: u32, k_chunk: u32) {
 fn dequant_b_to_buf(n_base: u32, k_idx: u32, n_idx: u32, k_chunk: u32) {
 #if has_weight_idx
 #if has_weight_idx_indirect
-    let actual_weight_idx = weight_index_indirect[uniforms.weight_idx];
+    let actual_weight_idx = weight_index_indirect.getByOffset(uniforms.weight_idx);
 #else
     let actual_weight_idx = uniforms.weight_idx;
 #endif
@@ -172,10 +177,26 @@ const kQLoRADeltaCapacity = BM * kQLoRARank;
 const kQLoRASubgroups = kSubgroupsPerWorkgroup;
 #include "quantization/subgroup_matrix_qlora_add.wgsl.template"
 
-// Compute a small group of adapter tiles, then reuse their input storage for the sum.
-fn qlora_up(base: QLoRAMatGroup, a_offset: u32, b_offset: u32,
-            global_base_m: u32, global_base_n: u32, local_idx: u32,
-            subgroup: u32, lane: u32, lanes: u32) -> QLoRAMatGroup {
+fn load_qlora_activations(global_base_m: u32, a_offset: u32, local_idx: u32) -> u32 {
+#if reuse_qlora_weights
+    // Keep this 16-row panel for each wave above the staging used by qlora_add.
+    let row_in_wave = (a_offset / kQLoRARank) % WM;
+    for (var load_unit = local_idx; load_unit < kSubgroupsM * 16u * (kQLoRARank / 4u);
+         load_unit += workgroup_size_x) {
+        let row = load_unit / (kQLoRARank / 4u);
+        let r4 = load_unit % (kQLoRARank / 4u);
+        let global_m = global_base_m + row / 16u * WM + row_in_wave + row % 16u;
+        let offset = kQLoRATileStart + load_unit * 4u;
+        var values = vec4<f16>(0.0h);
+        if (global_m < uniforms.M) {
+            values = lora_t.getByOffset(global_m * (kQLoRARank / 4u) + r4);
+        }
+        for (var i = 0u; i < 4u; i++) {
+            lora_a[offset + i] = values[i];
+        }
+    }
+    return kQLoRATileStart + (a_offset / kQLoRARank / WM) * 16u * kQLoRARank;
+#else
     for (var load_unit = local_idx; load_unit < BM * (kQLoRARank / 4u);
          load_unit += workgroup_size_x) {
         let tile_m = load_unit / (kQLoRARank / 4u);
@@ -193,6 +214,11 @@ fn qlora_up(base: QLoRAMatGroup, a_offset: u32, b_offset: u32,
             }
         }
     }
+    return a_offset;
+#endif
+}
+
+fn load_qlora_weights(global_base_n: u32, local_idx: u32) {
     for (var load_unit = local_idx; load_unit < BN * (kQLoRARank / 4u);
          load_unit += workgroup_size_x) {
         let tile_n = load_unit / (kQLoRARank / 4u);
@@ -202,28 +228,49 @@ fn qlora_up(base: QLoRAMatGroup, a_offset: u32, b_offset: u32,
         if (global_n < uniforms.N) {
             let values = qlora_weight(global_n, r4);
             for (var i = 0u; i < 4u; i++) {
+#if reuse_qlora_weights
+                lora_b_tile[offset + i] = f16(values[i]);
+#else
                 buf_b[offset + i] = f16(values[i]);
+#endif
             }
         } else {
             for (var i = 0u; i < 4u; i++) {
+#if reuse_qlora_weights
+                lora_b_tile[offset + i] = f16(0.0);
+#else
                 buf_b[offset + i] = f16(0.0);
+#endif
             }
         }
     }
+}
+
+// Compute a small group of adapter tiles, then reuse their input storage for the sum.
+fn qlora_up(base: QLoRAMatGroup, a_offset: u32, b_offset: u32,
+            global_base_m: u32, global_base_n: u32, local_idx: u32,
+            subgroup: u32, lane: u32, lanes: u32) -> QLoRAMatGroup {
+    let panel_offset = load_qlora_activations(global_base_m, a_offset, local_idx);
+#if !reuse_qlora_weights
+    load_qlora_weights(global_base_n, local_idx);
+#endif
     workgroupBarrier();
 
-
-    var delta: QLoRAMatGroup;
+    var result: QLoRAMatGroup;
     for (var k = 0u; k < kQLoRARank; k += 16u) {
       let a = subgroupMatrixLoad<subgroup_matrix_left<f16, 16, 16>, row_major>(
-          &lora_a, a_offset + k, kQLoRARank);
+          &lora_a, panel_offset + k, kQLoRARank);
       for (var n = 0u; n < kQLoRAAddCount; n++) {
         let b = subgroupMatrixLoad<subgroup_matrix_right<f16, 16, 16>, col_major>(
+#if reuse_qlora_weights
+            &lora_b_tile, b_offset + n * 16u * SHMEM_STRIDE + k, SHMEM_STRIDE);
+#else
             &buf_b, b_offset + n * 16u * SHMEM_STRIDE + k, SHMEM_STRIDE);
-        delta[n] = subgroupMatrixMultiplyAccumulate(a, b, delta[n]);
+#endif
+        result[n] = subgroupMatrixMultiplyAccumulate(a, b, result[n]);
       }
     }
-    return qlora_add(base, delta, &buf_b, &lora_a, subgroup, lane, lanes);
+    return qlora_add(base, result, &buf_b, &lora_a, subgroup, lane, lanes);
 }
 #endif
 
@@ -293,8 +340,7 @@ $MAIN {
 
             // A row 0: load from global prepacked memory
             var a0: subgroup_matrix_left<f16, sg_mat_k, sg_mat_m> =
-                subgroupMatrixLoad<subgroup_matrix_left<f16, sg_mat_k, sg_mat_m>, row_major>(
-                    &input_a, sg_mat_offset_a0, kSgMatK);
+                input_a.subgroupMatrixLoad(subgroup_matrix_left, f16, sg_mat_k, sg_mat_m, row_major, sg_mat_offset_a0, kSgMatK);
             sg_mat_offset_a0 += kSgMatSizeLeft;
             c00 = subgroupMatrixMultiplyAccumulate(a0, b0, c00);
             c01 = subgroupMatrixMultiplyAccumulate(a0, b1, c01);
@@ -303,8 +349,7 @@ $MAIN {
 
             // A row 1
             var a1: subgroup_matrix_left<f16, sg_mat_k, sg_mat_m> =
-                subgroupMatrixLoad<subgroup_matrix_left<f16, sg_mat_k, sg_mat_m>, row_major>(
-                    &input_a, sg_mat_offset_a1, kSgMatK);
+                input_a.subgroupMatrixLoad(subgroup_matrix_left, f16, sg_mat_k, sg_mat_m, row_major, sg_mat_offset_a1, kSgMatK);
             sg_mat_offset_a1 += kSgMatSizeLeft;
             c10 = subgroupMatrixMultiplyAccumulate(a1, b0, c10);
             c11 = subgroupMatrixMultiplyAccumulate(a1, b1, c11);
@@ -313,8 +358,7 @@ $MAIN {
 
             // A row 2
             var a2: subgroup_matrix_left<f16, sg_mat_k, sg_mat_m> =
-                subgroupMatrixLoad<subgroup_matrix_left<f16, sg_mat_k, sg_mat_m>, row_major>(
-                    &input_a, sg_mat_offset_a2, kSgMatK);
+                input_a.subgroupMatrixLoad(subgroup_matrix_left, f16, sg_mat_k, sg_mat_m, row_major, sg_mat_offset_a2, kSgMatK);
             sg_mat_offset_a2 += kSgMatSizeLeft;
             c20 = subgroupMatrixMultiplyAccumulate(a2, b0, c20);
             c21 = subgroupMatrixMultiplyAccumulate(a2, b1, c21);
@@ -323,8 +367,7 @@ $MAIN {
 
             // A row 3
             var a3: subgroup_matrix_left<f16, sg_mat_k, sg_mat_m> =
-                subgroupMatrixLoad<subgroup_matrix_left<f16, sg_mat_k, sg_mat_m>, row_major>(
-                    &input_a, sg_mat_offset_a3, kSgMatK);
+                input_a.subgroupMatrixLoad(subgroup_matrix_left, f16, sg_mat_k, sg_mat_m, row_major, sg_mat_offset_a3, kSgMatK);
             sg_mat_offset_a3 += kSgMatSizeLeft;
             c30 = subgroupMatrixMultiplyAccumulate(a3, b0, c30);
             c31 = subgroupMatrixMultiplyAccumulate(a3, b1, c31);
@@ -335,6 +378,9 @@ $MAIN {
     }
 
 #if has_qlora_up
+#if reuse_qlora_weights
+    load_qlora_weights(global_base_n, local_idx);
+#endif
     let row0 = qlora_up(QLoRAMatGroup(c00, c01, c02, c03),
                          (warp_r * WM + 0u) * kQLoRARank, warp_c * WN * SHMEM_STRIDE,
                          global_base_m, global_base_n, local_idx, sg_idx, sg_tid, sg_size);
@@ -379,7 +425,7 @@ $MAIN {
     // Bias path: store all 16 tiles via coopmat_stage, add bias, write to output
     let stage_base = sg_idx * kSgMatM * kSgMatN;
 #if has_weight_idx_indirect
-    let bias_offset = weight_index_indirect[uniforms.weight_idx] * uniforms.N;
+    let bias_offset = weight_index_indirect.getByOffset(uniforms.weight_idx) * uniforms.N;
 #elif has_weight_idx
     let bias_offset = uniforms.weight_idx * uniforms.N;
 #else
@@ -397,7 +443,7 @@ $MAIN {
         let r = dr + i / kSgMatN;
         let c = dc + i % kSgMatN;
         if (r < uniforms.M && c < uniforms.N) {
-            let val = output_element_t(coopmat_stage[stage_base + i]) + bias[bias_offset + c];
+            let val = output_element_t(coopmat_stage[stage_base + i]) + bias.getByOffset(bias_offset + c);
             output.setByOffset(r * stride + c, val);
         }
     }
@@ -407,7 +453,7 @@ $MAIN {
         let r = dr + i / kSgMatN;
         let c = dc + 16u + i % kSgMatN;
         if (r < uniforms.M && c < uniforms.N) {
-            let val = output_element_t(coopmat_stage[stage_base + i]) + bias[bias_offset + c];
+            let val = output_element_t(coopmat_stage[stage_base + i]) + bias.getByOffset(bias_offset + c);
             output.setByOffset(r * stride + c, val);
         }
     }
@@ -417,7 +463,7 @@ $MAIN {
         let r = dr + i / kSgMatN;
         let c = dc + 32u + i % kSgMatN;
         if (r < uniforms.M && c < uniforms.N) {
-            let val = output_element_t(coopmat_stage[stage_base + i]) + bias[bias_offset + c];
+            let val = output_element_t(coopmat_stage[stage_base + i]) + bias.getByOffset(bias_offset + c);
             output.setByOffset(r * stride + c, val);
         }
     }
@@ -427,7 +473,7 @@ $MAIN {
         let r = dr + i / kSgMatN;
         let c = dc + 48u + i % kSgMatN;
         if (r < uniforms.M && c < uniforms.N) {
-            let val = output_element_t(coopmat_stage[stage_base + i]) + bias[bias_offset + c];
+            let val = output_element_t(coopmat_stage[stage_base + i]) + bias.getByOffset(bias_offset + c);
             output.setByOffset(r * stride + c, val);
         }
     }
@@ -438,7 +484,7 @@ $MAIN {
         let r = dr + 16u + i / kSgMatN;
         let c = dc + i % kSgMatN;
         if (r < uniforms.M && c < uniforms.N) {
-            let val = output_element_t(coopmat_stage[stage_base + i]) + bias[bias_offset + c];
+            let val = output_element_t(coopmat_stage[stage_base + i]) + bias.getByOffset(bias_offset + c);
             output.setByOffset(r * stride + c, val);
         }
     }
@@ -448,7 +494,7 @@ $MAIN {
         let r = dr + 16u + i / kSgMatN;
         let c = dc + 16u + i % kSgMatN;
         if (r < uniforms.M && c < uniforms.N) {
-            let val = output_element_t(coopmat_stage[stage_base + i]) + bias[bias_offset + c];
+            let val = output_element_t(coopmat_stage[stage_base + i]) + bias.getByOffset(bias_offset + c);
             output.setByOffset(r * stride + c, val);
         }
     }
@@ -458,7 +504,7 @@ $MAIN {
         let r = dr + 16u + i / kSgMatN;
         let c = dc + 32u + i % kSgMatN;
         if (r < uniforms.M && c < uniforms.N) {
-            let val = output_element_t(coopmat_stage[stage_base + i]) + bias[bias_offset + c];
+            let val = output_element_t(coopmat_stage[stage_base + i]) + bias.getByOffset(bias_offset + c);
             output.setByOffset(r * stride + c, val);
         }
     }
@@ -468,7 +514,7 @@ $MAIN {
         let r = dr + 16u + i / kSgMatN;
         let c = dc + 48u + i % kSgMatN;
         if (r < uniforms.M && c < uniforms.N) {
-            let val = output_element_t(coopmat_stage[stage_base + i]) + bias[bias_offset + c];
+            let val = output_element_t(coopmat_stage[stage_base + i]) + bias.getByOffset(bias_offset + c);
             output.setByOffset(r * stride + c, val);
         }
     }
@@ -479,7 +525,7 @@ $MAIN {
         let r = dr + 32u + i / kSgMatN;
         let c = dc + i % kSgMatN;
         if (r < uniforms.M && c < uniforms.N) {
-            let val = output_element_t(coopmat_stage[stage_base + i]) + bias[bias_offset + c];
+            let val = output_element_t(coopmat_stage[stage_base + i]) + bias.getByOffset(bias_offset + c);
             output.setByOffset(r * stride + c, val);
         }
     }
@@ -489,7 +535,7 @@ $MAIN {
         let r = dr + 32u + i / kSgMatN;
         let c = dc + 16u + i % kSgMatN;
         if (r < uniforms.M && c < uniforms.N) {
-            let val = output_element_t(coopmat_stage[stage_base + i]) + bias[bias_offset + c];
+            let val = output_element_t(coopmat_stage[stage_base + i]) + bias.getByOffset(bias_offset + c);
             output.setByOffset(r * stride + c, val);
         }
     }
@@ -499,7 +545,7 @@ $MAIN {
         let r = dr + 32u + i / kSgMatN;
         let c = dc + 32u + i % kSgMatN;
         if (r < uniforms.M && c < uniforms.N) {
-            let val = output_element_t(coopmat_stage[stage_base + i]) + bias[bias_offset + c];
+            let val = output_element_t(coopmat_stage[stage_base + i]) + bias.getByOffset(bias_offset + c);
             output.setByOffset(r * stride + c, val);
         }
     }
@@ -509,7 +555,7 @@ $MAIN {
         let r = dr + 32u + i / kSgMatN;
         let c = dc + 48u + i % kSgMatN;
         if (r < uniforms.M && c < uniforms.N) {
-            let val = output_element_t(coopmat_stage[stage_base + i]) + bias[bias_offset + c];
+            let val = output_element_t(coopmat_stage[stage_base + i]) + bias.getByOffset(bias_offset + c);
             output.setByOffset(r * stride + c, val);
         }
     }
@@ -520,7 +566,7 @@ $MAIN {
         let r = dr + 48u + i / kSgMatN;
         let c = dc + i % kSgMatN;
         if (r < uniforms.M && c < uniforms.N) {
-            let val = output_element_t(coopmat_stage[stage_base + i]) + bias[bias_offset + c];
+            let val = output_element_t(coopmat_stage[stage_base + i]) + bias.getByOffset(bias_offset + c);
             output.setByOffset(r * stride + c, val);
         }
     }
@@ -530,7 +576,7 @@ $MAIN {
         let r = dr + 48u + i / kSgMatN;
         let c = dc + 16u + i % kSgMatN;
         if (r < uniforms.M && c < uniforms.N) {
-            let val = output_element_t(coopmat_stage[stage_base + i]) + bias[bias_offset + c];
+            let val = output_element_t(coopmat_stage[stage_base + i]) + bias.getByOffset(bias_offset + c);
             output.setByOffset(r * stride + c, val);
         }
     }
@@ -540,7 +586,7 @@ $MAIN {
         let r = dr + 48u + i / kSgMatN;
         let c = dc + 32u + i % kSgMatN;
         if (r < uniforms.M && c < uniforms.N) {
-            let val = output_element_t(coopmat_stage[stage_base + i]) + bias[bias_offset + c];
+            let val = output_element_t(coopmat_stage[stage_base + i]) + bias.getByOffset(bias_offset + c);
             output.setByOffset(r * stride + c, val);
         }
     }
@@ -550,7 +596,7 @@ $MAIN {
         let r = dr + 48u + i / kSgMatN;
         let c = dc + 48u + i % kSgMatN;
         if (r < uniforms.M && c < uniforms.N) {
-            let val = output_element_t(coopmat_stage[stage_base + i]) + bias[bias_offset + c];
+            let val = output_element_t(coopmat_stage[stage_base + i]) + bias.getByOffset(bias_offset + c);
             output.setByOffset(r * stride + c, val);
         }
     }
@@ -559,25 +605,25 @@ $MAIN {
     if (tile_in_bounds) {
         // Fast path: entire workgroup tile is in bounds - direct store to global
         let base = dr * stride + dc;
-        subgroupMatrixStore<row_major>(&output, base, c00, stride);
-        subgroupMatrixStore<row_major>(&output, base + 16u, c01, stride);
-        subgroupMatrixStore<row_major>(&output, base + 32u, c02, stride);
-        subgroupMatrixStore<row_major>(&output, base + 48u, c03, stride);
+        output.subgroupMatrixStore(row_major, base, c00, stride);
+        output.subgroupMatrixStore(row_major, base + 16u, c01, stride);
+        output.subgroupMatrixStore(row_major, base + 32u, c02, stride);
+        output.subgroupMatrixStore(row_major, base + 48u, c03, stride);
 
-        subgroupMatrixStore<row_major>(&output, base + 16u * stride, c10, stride);
-        subgroupMatrixStore<row_major>(&output, base + 16u * stride + 16u, c11, stride);
-        subgroupMatrixStore<row_major>(&output, base + 16u * stride + 32u, c12, stride);
-        subgroupMatrixStore<row_major>(&output, base + 16u * stride + 48u, c13, stride);
+        output.subgroupMatrixStore(row_major, base + 16u * stride, c10, stride);
+        output.subgroupMatrixStore(row_major, base + 16u * stride + 16u, c11, stride);
+        output.subgroupMatrixStore(row_major, base + 16u * stride + 32u, c12, stride);
+        output.subgroupMatrixStore(row_major, base + 16u * stride + 48u, c13, stride);
 
-        subgroupMatrixStore<row_major>(&output, base + 32u * stride, c20, stride);
-        subgroupMatrixStore<row_major>(&output, base + 32u * stride + 16u, c21, stride);
-        subgroupMatrixStore<row_major>(&output, base + 32u * stride + 32u, c22, stride);
-        subgroupMatrixStore<row_major>(&output, base + 32u * stride + 48u, c23, stride);
+        output.subgroupMatrixStore(row_major, base + 32u * stride, c20, stride);
+        output.subgroupMatrixStore(row_major, base + 32u * stride + 16u, c21, stride);
+        output.subgroupMatrixStore(row_major, base + 32u * stride + 32u, c22, stride);
+        output.subgroupMatrixStore(row_major, base + 32u * stride + 48u, c23, stride);
 
-        subgroupMatrixStore<row_major>(&output, base + 48u * stride, c30, stride);
-        subgroupMatrixStore<row_major>(&output, base + 48u * stride + 16u, c31, stride);
-        subgroupMatrixStore<row_major>(&output, base + 48u * stride + 32u, c32, stride);
-        subgroupMatrixStore<row_major>(&output, base + 48u * stride + 48u, c33, stride);
+        output.subgroupMatrixStore(row_major, base + 48u * stride, c30, stride);
+        output.subgroupMatrixStore(row_major, base + 48u * stride + 16u, c31, stride);
+        output.subgroupMatrixStore(row_major, base + 48u * stride + 32u, c32, stride);
+        output.subgroupMatrixStore(row_major, base + 48u * stride + 48u, c33, stride);
     } else {
         // Edge tile: store via coopmat_stage with bounds checking
         // No workgroupBarrier needed: subgroupMatrixStore and scalar reads are within the same

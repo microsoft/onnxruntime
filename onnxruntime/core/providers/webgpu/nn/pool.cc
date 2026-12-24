@@ -6,6 +6,7 @@
 #include "core/providers/webgpu/string_macros.h"
 #include "core/providers/webgpu/webgpu_supported_types.h"
 #include "core/providers/webgpu/nn/pool.h"
+#include "core/providers/webgpu/nn/global_average_pool.h"
 #include "core/providers/webgpu/webgpu_utils.h"
 
 #include <vector>
@@ -346,6 +347,19 @@ Status Pool<PoolType, is_nhwc>::ComputeInternal(ComputeContext& context) const {
   Tensor* Y = context.Output(0, output_shape);
   if (Y->Shape().Size() == 0) {
     return Status::OK();
+  }
+
+  if constexpr (is_nhwc && PoolType::type == onnxruntime::PoolType::kAveragePool) {
+    if (pool_attrs_.global_pooling &&
+        X->Shape().Size() / Y->Shape().Size() >= kParallelReductionWorkgroupSize) {
+      // Keep the generic serial path when output parallelism is sufficient.
+      const uint64_t packed_output_size = static_cast<uint64_t>(Y->Shape().Size()) / GetMaxComponents(out_channel);
+      const uint32_t group_size = WORKGROUP_SIZE;
+      const uint64_t serial_dispatch_groups = (packed_output_size + group_size - 1) / group_size;
+      if (serial_dispatch_groups < kMinDispatchGroupsToFillDevice) {
+        return ComputeGlobalAveragePoolNhwc(context, *X, *Y);
+      }
+    }
   }
 
   std::vector<uint32_t> kernel_strides(kernel_shape.size());

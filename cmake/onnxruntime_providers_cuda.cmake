@@ -63,6 +63,27 @@
     list(APPEND onnxruntime_cuda_contrib_ops_cc_srcs
       "${ONNXRUNTIME_ROOT}/contrib_ops/cpu/moe/qmoe_shared_layout.cc")
   endif()
+  # GCC/Clang enable AVX2 per function in moe_packed_cpu_avx2.cc; MSVC needs the flag for VEX-encoded scalar code.
+  # Callers dispatch to it only after a runtime CPU check.
+  if(MSVC AND onnxruntime_target_platform STREQUAL "x64")
+    set_source_files_properties(
+      "${ONNXRUNTIME_ROOT}/contrib_ops/cuda/moe/moe_packed_cpu_avx2.cc"
+      "${ONNXRUNTIME_ROOT}/contrib_ops/cuda/moe/moe_packed_trellis_cpu_avx2.cc"
+      "${ONNXRUNTIME_ROOT}/contrib_ops/cuda/moe/moe_packed_cptc_cpu_avx2.cc"
+      PROPERTIES COMPILE_FLAGS "/arch:AVX2"
+    )
+    set_source_files_properties(
+      "${ONNXRUNTIME_ROOT}/contrib_ops/cuda/moe/moe_packed_cpu_avx512.cc"
+      "${ONNXRUNTIME_ROOT}/contrib_ops/cuda/moe/moe_packed_cptc_cpu_avx512.cc"
+      PROPERTIES COMPILE_FLAGS "/arch:AVX512"
+    )
+  endif()
+  if(NOT MSVC AND (CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$"))
+    set_source_files_properties(
+      "${ONNXRUNTIME_ROOT}/contrib_ops/cuda/moe/moe_packed_cptc_cpu_neon.cc"
+      PROPERTIES COMPILE_FLAGS "-march=armv8.2-a+dotprod"
+    )
+  endif()
 
   if(onnxruntime_MINIMAL_BUILD)
     list(REMOVE_ITEM onnxruntime_cuda_contrib_ops_cc_srcs
@@ -75,10 +96,21 @@
     "${ONNXRUNTIME_ROOT}/contrib_ops/cuda/*.cu"
     "${ONNXRUNTIME_ROOT}/contrib_ops/cuda/*.cuh"
   )
+  set_property(SOURCE "${ONNXRUNTIME_ROOT}/contrib_ops/cuda/moe/qmoe_kernels.cu" APPEND PROPERTY OBJECT_DEPENDS
+    "${ONNXRUNTIME_ROOT}/contrib_ops/cuda/moe/qmoe_int3_tc.cuh"
+    "${ONNXRUNTIME_ROOT}/contrib_ops/cuda/moe/qmoe_fused_route.cuh"
+    "${ONNXRUNTIME_ROOT}/contrib_ops/cuda/moe/qmoe_kernels.h")
 
   include(onnxruntime_cuda_source_filters.cmake)
   include(onnxruntime_cuda_cccl.cmake)
   onnxruntime_filter_cuda_cu_sources(onnxruntime_cuda_contrib_ops_cu_srcs)
+
+  if (NOT onnxruntime_USE_TRELLIS)
+    list(FILTER onnxruntime_cuda_contrib_ops_cc_srcs EXCLUDE REGEX ".*/contrib_ops/cuda/moe/moe_packed_(trellis|cptc)_cpu.*\\.cc$")
+    list(FILTER onnxruntime_cuda_contrib_ops_cu_srcs EXCLUDE REGEX ".*/contrib_ops/cuda/quantization/trellis/.*")
+    list(FILTER onnxruntime_cuda_contrib_ops_cu_srcs EXCLUDE REGEX ".*/contrib_ops/cuda/quantization/matmul_packed_trellis\\.cu$")
+    list(FILTER onnxruntime_cuda_contrib_ops_cu_srcs EXCLUDE REGEX ".*/contrib_ops/cuda/moe/moe_packed_(exl3|cptc)\\.cu$")
+  endif()
 
   if (NOT onnxruntime_USE_TRT_FUSED_ATTENTION)
     # Drop the prebuilt TensorRT fused MHA cubin blobs. cudaDriverWrapper is kept because
@@ -148,6 +180,16 @@
     # even when contrib ops are disabled so that the ONNX Attention kernel can compile and link.
     set(onnxruntime_cuda_bert_cc_srcs ${onnxruntime_cuda_contrib_ops_cc_srcs})
     list(FILTER onnxruntime_cuda_bert_cc_srcs INCLUDE REGEX ".*/contrib_ops/cuda/bert/.*")
+    # Keep only attention infrastructure, not contrib kernels or kernels that
+    # depend on CPU helper forwarders guarded by #ifndef DISABLE_CONTRIB_OPS.
+    list(REMOVE_ITEM onnxruntime_cuda_bert_cc_srcs
+      "${ONNXRUNTIME_ROOT}/contrib_ops/cuda/bert/attention.cc"
+      "${ONNXRUNTIME_ROOT}/contrib_ops/cuda/bert/decoder_masked_self_attention.cc"
+      "${ONNXRUNTIME_ROOT}/contrib_ops/cuda/bert/embed_layer_norm.cc"
+      "${ONNXRUNTIME_ROOT}/contrib_ops/cuda/bert/fast_gelu.cc"
+      "${ONNXRUNTIME_ROOT}/contrib_ops/cuda/bert/linear_attention_gates.cc"
+      "${ONNXRUNTIME_ROOT}/contrib_ops/cuda/bert/longformer_attention.cc"
+    )
     set(onnxruntime_cuda_bert_cu_srcs ${onnxruntime_cuda_contrib_ops_cu_srcs})
     list(FILTER onnxruntime_cuda_bert_cu_srcs INCLUDE REGEX ".*/contrib_ops/cuda/bert/.*")
     source_group(TREE ${ONNXRUNTIME_ROOT} FILES ${onnxruntime_cuda_bert_cc_srcs} ${onnxruntime_cuda_bert_cu_srcs})
@@ -409,7 +451,7 @@
 
     include(cutlass)
     target_include_directories(${target} PRIVATE ${cutlass_SOURCE_DIR}/include ${cutlass_SOURCE_DIR}/examples ${cutlass_SOURCE_DIR}/tools/util/include)
-    if(ORT_HAS_SM90_OR_LATER AND NOT WIN32 AND NOT onnxruntime_CUDA_MINIMAL AND NOT onnxruntime_DISABLE_CONTRIB_OPS)
+    if(ORT_HAS_SM90 AND NOT WIN32 AND NOT onnxruntime_CUDA_MINIMAL AND NOT onnxruntime_DISABLE_CONTRIB_OPS)
       include(deep_gemm)
       target_include_directories(${target} PRIVATE ${deep_gemm_SOURCE_DIR}/deep_gemm/include)
       target_compile_definitions(${target} PRIVATE USE_DEEP_GEMM)
@@ -426,7 +468,7 @@
     if(ORT_HAS_SM90_OR_LATER)
       target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xptxas=-w>)
       target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-DCUTLASS_ENABLE_GDC_FOR_SM90=1>)
-      if(NOT MSVC)
+      if(NOT MSVC AND ORT_HAS_SM90)
         # The native SM90 (Hopper) TMA/WGMMA launchers pass CUTLASS TMA descriptor types through
         # NVCC-generated host stubs. With CUDA 13 + MSVC those stubs contain 128-byte over-aligned
         # by-value formal parameters, which triggers MSVC C2719 ("formal parameter with requested
@@ -443,8 +485,7 @@
       endif()
     endif()
 
-    if(("120" IN_LIST CMAKE_CUDA_ARCHITECTURES_ORIG OR "121" IN_LIST CMAKE_CUDA_ARCHITECTURES_ORIG) AND
-       (NOT MSVC OR onnxruntime_USE_FP4_QMOE))
+    if(ORT_HAS_SM12X AND (NOT MSVC OR onnxruntime_USE_FP4_QMOE))
       target_compile_definitions(${target} PRIVATE COMPILE_BLACKWELL_SM120_TMA_GROUPED_GEMMS)
     endif()
 
@@ -528,7 +569,12 @@
     set(onnxruntime_FLASH_NVCC_THREADS "1" CACHE STRING
         "Number of NVCC threads for Flash Attention compilation (memory-intensive, keep low).")
     if(onnxruntime_cuda_flash_attention_srcs)
-      onnxruntime_filter_cuda_archs(_ort_flash_cuda_architectures MIN_SM 80)
+      # With onnxruntime_FLASH_ATTENTION_REUSE_SM80, SM86/SM89 GPUs run the SM80 SASS (see CMakeLists.txt).
+      set(_ort_flash_filter_options)
+      if(onnxruntime_FLASH_ATTENTION_REUSE_SM80)
+        list(APPEND _ort_flash_filter_options REUSE_SM80_SASS)
+      endif()
+      onnxruntime_filter_cuda_archs(_ort_flash_cuda_architectures MIN_SM 80 ${_ort_flash_filter_options})
       if(_ort_flash_cuda_architectures)
         onnxruntime_add_cuda_object_library(
           NAME onnxruntime_providers_cuda_flash_attention
@@ -571,7 +617,10 @@
       if(onnxruntime_cuda_sm90_tma_srcs OR onnxruntime_cuda_llm_sm90_srcs)
         set(_ort_sm90_all_srcs ${onnxruntime_cuda_sm90_tma_srcs} ${onnxruntime_cuda_llm_sm90_srcs})
         onnxruntime_filter_cuda_archs(_ort_sm90_check MIN_SM 90)
-        if(_ort_sm90_check)
+        # Nothing references these sources unless SM90 is targeted: COMPILE_HOPPER_TMA_* and
+        # USE_DEEP_GEMM are only defined then, and the fpA_intB SM90 launchers are compiled out
+        # by EXCLUDE_SM_90 otherwise.
+        if(_ort_sm90_check AND ORT_HAS_SM90)
           onnxruntime_add_cuda_object_library(
             NAME onnxruntime_providers_cuda_sm90_tma
             PARENT onnxruntime_providers_cuda
@@ -657,6 +706,7 @@
   # Cannot use glob because the file cuda_provider_options.h should not be exposed out.
   set(ONNXRUNTIME_CUDA_PROVIDER_PUBLIC_HEADERS
         "${REPO_ROOT}/include/onnxruntime/core/providers/cuda/cuda_context.h"
+        "${REPO_ROOT}/include/onnxruntime/core/providers/cuda/cuda_moe_elastic_api.h"
         "${REPO_ROOT}/include/onnxruntime/core/providers/cuda/cuda_resource.h"
       )
   set_target_properties(onnxruntime_providers_cuda PROPERTIES

@@ -83,60 +83,60 @@ Status ApplyTemplate<"math/subgroup_matrix_matmul.wgsl.template">(ShaderHelper& 
 //  57 | #param sg_grid_n
 //  58 | #param tile_k
 //  59 | //
-//  60 | #use .getByOffset .setByOffset
+//  60 | #use .getByOffset .setByOffset .subgroupMatrixLoad
 //  61 | //
 //  62 | const kSgMatM: u32 = u32(sg_mat_m);              // Subgroup matrix M dimension (rows)
-ss << __str_32;
+ss << __str_65;
 ss << __param_sg_mat_m;
 ss << __str_17;
 //  63 | const kSgMatN: u32 = u32(sg_mat_n);              // Subgroup matrix N dimension (columns)
-ss << __str_33;
+ss << __str_66;
 ss << __param_sg_mat_n;
 ss << __str_17;
 //  64 | const kSgMatK: u32 = u32(sg_mat_k);              // Subgroup matrix K dimension (reduction)
-ss << __str_34;
+ss << __str_67;
 ss << __param_sg_mat_k;
 ss << __str_17;
 //  65 | const kSgMatCountM: u32 = u32(sg_mat_count_m);   // Number of subgroup matrices per subgroup along M
-ss << __str_35;
+ss << __str_68;
 ss << __param_sg_mat_count_m;
 ss << __str_17;
 //  66 | const kSgMatCountN: u32 = u32(sg_mat_count_n);   // Number of subgroup matrices per subgroup along N
-ss << __str_36;
+ss << __str_69;
 ss << __param_sg_mat_count_n;
 ss << __str_17;
 //  67 | const kSgGridM: u32 = u32(sg_grid_m);            // Subgroups splitting the tile along M
-ss << __str_220;
+ss << __str_230;
 ss << __param_sg_grid_m;
 ss << __str_17;
 //  68 | const kSgGridN: u32 = u32(sg_grid_n);            // Subgroups splitting the tile along N
-ss << __str_221;
+ss << __str_231;
 ss << __param_sg_grid_n;
 ss << __str_17;
 //  69 | const kTileM: u32 = kSgMatM * kSgMatCountM * kSgGridM;  // Tile size along M (output rows per workgroup)
-ss << __str_222;
+ss << __str_232;
 //  70 | const kTileN: u32 = kSgMatN * kSgMatCountN * kSgGridN;  // Tile size along N (output columns per workgroup)
-ss << __str_223;
+ss << __str_233;
 //  71 | #if tile_k > 0
 if (__param_tile_k > 0) {
 //  72 | const kTileK: u32 = u32(tile_k);                 // K depth of A and B staged in shared memory per step
-ss << __str_224;
+ss << __str_234;
 ss << __param_tile_k;
 ss << __str_17;
 //  73 | const kWorkgroupSize: u32 = kSgGridM * kSgGridN * kSubgroupSize;  // Threads per workgroup since split_k is 1 here
-ss << __str_225;
+ss << __str_235;
 //  74 | const kStrideA: u32 = kTileK + 8u;               // Staged A row stride padded by 16 bytes to spread banks
-ss << __str_226;
+ss << __str_238;
 //  75 | const kStrideB: u32 = kTileN + 8u;               // Staged B row stride padded by 16 bytes to spread banks
-ss << __str_227;
+ss << __str_242;
 //  76 | #endif
 }
 //  77 | const kSplitK: u32 = u32(split_k);               // Number of subgroups cooperating along K
-ss << __str_39;
+ss << __str_72;
 ss << __param_split_k;
 ss << __str_17;
 //  78 | const kSubgroupSize: u32 = 32;                   // Lanes per subgroup
-ss << __str_40;
+ss << __str_73;
 //  79 | //
 ss << __str_5;
 //  80 | // Scratch space for kSplitK partial [kTileM, kTileN] tiles, row-major. Each
@@ -144,1269 +144,1223 @@ ss << __str_5;
 //  82 | // summed during write-back. Storing here also lets us write to global memory
 //  83 | // with M/N bounds checks for dimensions that are not multiples of the tile size.
 //  84 | // When tile_k > 0 it holds the staged kTileM x kTileK slice of A and kTileK x kTileN
-//  85 | // slice of B during the K loop and the single output tile after it.
-//  86 | #if tile_k > 0
+//  85 | // slice of B during the K loop and the single output tile after it. The host checks its
+//  86 | // size against the device limit with StagedScratchElems (subgroup_matrix_tiling.h), which
+//  87 | // must match this layout.
+//  88 | #if tile_k > 0
 if (__param_tile_k > 0) {
-//  87 | var<workgroup> scratch: array<f16, max(kTileM * kStrideA + kTileK * kStrideB, kTileM * kTileN)>;
-ss << __str_228;
-//  88 | #else
+//  89 | var<workgroup> scratch: array<f16, max(kTileM * kStrideA + kTileK * kStrideB, kTileM * kTileN)>;
+ss << __str_303;
+//  90 | #else
 } else {
-//  89 | var<workgroup> scratch: array<f16, kTileM * kTileN * kSplitK>;
-ss << __str_41;
-//  90 | #endif
+//  91 | var<workgroup> scratch: array<f16, kTileM * kTileN * kSplitK>;
+ss << __str_74;
+//  92 | #endif
 }
-//  91 | //
-//  92 | $MAIN {
+//  93 | //
+//  94 | $MAIN {
 MainFunctionStart();
 ss << __str_5;
-//  93 |     // Recover the batch slice and the logical (n_tile, m_tile) from the flattened
+//  95 |     // Recover the batch slice and the logical (n_tile, m_tile) from the flattened
 ss << __str_5;
-//  94 |     // workgroup index. The host dispatches num_n_tile x num_m_tile tiles per batch
-//  95 |     // slice on (x, y, z=batch), but that grid may be normalized (reshaped across
-//  96 |     // x/y/z to stay within per-dimension limits), so workgroup_id.x/y/z cannot be
-//  97 |     // used directly. workgroup_idx is the true linear index, invariant under
-//  98 |     // normalization; batch slices are contiguous blocks of tiles_per_slice tiles.
-//  99 |     let num_m_tile = (uniforms.M + kTileM - 1u) / kTileM;
-ss << __str_229;
-// 100 |     let tiles_per_slice = uniforms.num_n_tile * num_m_tile;
-ss << __str_230;
-// 101 |     let batch_id = workgroup_idx / tiles_per_slice;     // which batch slice (0 for a shared 2D weight)
-ss << __str_231;
-// 102 |     let slice_idx = workgroup_idx % tiles_per_slice;    // tile index within the slice
-ss << __str_232;
-// 103 |     let n_tile = slice_idx % uniforms.num_n_tile;       // which kTileN-wide column tile
-ss << __str_233;
-// 104 |     let m_tile = slice_idx / uniforms.num_n_tile;       // which kTileM-tall row tile
-ss << __str_234;
-// 105 |     let n_tile_start = n_tile * kTileN;
-ss << __str_45;
-// 106 |     let m_tile_start = m_tile * kTileM;
-ss << __str_46;
-// 107 | #if tile_k > 0
-if (__param_tile_k > 0) {
-// 108 |     let a_batch_offset = batch_id * uniforms.M * uniforms.K;
-ss << __str_235;
-// 109 |     let b_batch_offset = batch_id * uniforms.K * uniforms.N;
-ss << __str_236;
-// 110 |     let out_batch_offset = batch_id * uniforms.M * uniforms.N;
-ss << __str_237;
-// 111 |     let sg_index = local_idx / kSubgroupSize;
-ss << __str_50;
-// 112 |     let m_base = (sg_index % kSgGridM) * kSgMatM * kSgMatCountM;  // first tile row of this subgroup's cell
-ss << __str_238;
-// 113 |     let n_base = (sg_index / kSgGridM) * kSgMatN * kSgMatCountN;  // first tile column of this subgroup's cell
-ss << __str_239;
-// 114 |     let sg_scratch_base = m_base * kTileN + n_base;  // this subgroup's cell in the output tile
-ss << __str_240;
-// 115 | #else
-} else {
-// 116 |     // Shift a trailing partial tile back so its operand loads stay inside A and B.
-// 117 |     // The N shift uses B's padded stride N_b so the shifted origin stays aligned (the
-// 118 |     // load needs aligned row starts). The extra columns are clipped at write-out.
-// 119 |     // The max() only guards the u32 subtraction; the host guarantees
-// 120 |     // the tile fits.
-// 121 |     let global_base_n = min(n_tile_start, max(uniforms.N_b, kTileN) - kTileN);
-ss << __str_241;
-// 122 |     let m_base = min(m_tile_start, max(uniforms.M, kTileM) - kTileM);
-ss << __str_48;
-// 123 |     // Flat-element offsets into A/B/output for this batch slice, derived from
-ss << __str_5;
-// 124 |     // M/N/K. For a shared 2D weight batch_id is 0, so B collapses to its base.
-// 125 |     let a_batch_offset = batch_id * uniforms.M * uniforms.K;
-ss << __str_235;
-// 126 |     let b_batch_offset = batch_id * uniforms.K * uniforms.N_b;
-ss << __str_242;
-// 127 |     let out_batch_offset = batch_id * uniforms.M * uniforms.N;
-ss << __str_237;
-// 128 |     let k_blocks = uniforms.K / kSgMatK;
-ss << __str_49;
-// 129 |     let sg_index = local_idx / kSubgroupSize;          // which split-K subgroup (0..kSplitK-1)
-ss << __str_50;
-// 130 |     let sg_lane = local_idx % kSubgroupSize;           // lane within the subgroup (0..kSubgroupSize-1)
-ss << __str_51;
-// 131 |     let sg_scratch_base = sg_index * kTileM * kTileN;  // this subgroup's scratch slot
-ss << __str_52;
-// 132 | #endif
-}
-// 133 | //
-// 134 |     // Accumulators: kSgMatCountM M blocks x kSgMatCountN N blocks (sg_mat_c<mi>_<ni>).
-// 135 |     var sg_mat_c0_0: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
-ss << __str_53;
-ss << __param_sg_mat_n;
-ss << __str_54;
-ss << __param_sg_mat_m;
-ss << __str_55;
-// 136 | #if sg_mat_count_n >= 2
-if (__param_sg_mat_count_n >= 2) {
-// 137 |     var sg_mat_c0_1: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
-ss << __str_56;
-ss << __param_sg_mat_n;
-ss << __str_54;
-ss << __param_sg_mat_m;
-ss << __str_55;
-// 138 | #endif
-}
-// 139 | #if sg_mat_count_n >= 3
-if (__param_sg_mat_count_n >= 3) {
-// 140 |     var sg_mat_c0_2: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
-ss << __str_57;
-ss << __param_sg_mat_n;
-ss << __str_54;
-ss << __param_sg_mat_m;
-ss << __str_55;
-// 141 | #endif
-}
-// 142 | #if sg_mat_count_n >= 4
-if (__param_sg_mat_count_n >= 4) {
-// 143 |     var sg_mat_c0_3: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
-ss << __str_58;
-ss << __param_sg_mat_n;
-ss << __str_54;
-ss << __param_sg_mat_m;
-ss << __str_55;
-// 144 | #endif
-}
-// 145 | #if sg_mat_count_m >= 2
-if (__param_sg_mat_count_m >= 2) {
-// 146 |     var sg_mat_c1_0: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
-ss << __str_59;
-ss << __param_sg_mat_n;
-ss << __str_54;
-ss << __param_sg_mat_m;
-ss << __str_55;
-// 147 | #if sg_mat_count_n >= 2
-if (__param_sg_mat_count_n >= 2) {
-// 148 |     var sg_mat_c1_1: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
-ss << __str_60;
-ss << __param_sg_mat_n;
-ss << __str_54;
-ss << __param_sg_mat_m;
-ss << __str_55;
-// 149 | #endif
-}
-// 150 | #if sg_mat_count_n >= 3
-if (__param_sg_mat_count_n >= 3) {
-// 151 |     var sg_mat_c1_2: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
-ss << __str_61;
-ss << __param_sg_mat_n;
-ss << __str_54;
-ss << __param_sg_mat_m;
-ss << __str_55;
-// 152 | #endif
-}
-// 153 | #if sg_mat_count_n >= 4
-if (__param_sg_mat_count_n >= 4) {
-// 154 |     var sg_mat_c1_3: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
-ss << __str_62;
-ss << __param_sg_mat_n;
-ss << __str_54;
-ss << __param_sg_mat_m;
-ss << __str_55;
-// 155 | #endif
-}
-// 156 | #endif
-}
-// 157 | #if sg_mat_count_m >= 3
-if (__param_sg_mat_count_m >= 3) {
-// 158 |     var sg_mat_c2_0: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
-ss << __str_63;
-ss << __param_sg_mat_n;
-ss << __str_54;
-ss << __param_sg_mat_m;
-ss << __str_55;
-// 159 | #if sg_mat_count_n >= 2
-if (__param_sg_mat_count_n >= 2) {
-// 160 |     var sg_mat_c2_1: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
-ss << __str_64;
-ss << __param_sg_mat_n;
-ss << __str_54;
-ss << __param_sg_mat_m;
-ss << __str_55;
-// 161 | #endif
-}
-// 162 | #if sg_mat_count_n >= 3
-if (__param_sg_mat_count_n >= 3) {
-// 163 |     var sg_mat_c2_2: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
-ss << __str_65;
-ss << __param_sg_mat_n;
-ss << __str_54;
-ss << __param_sg_mat_m;
-ss << __str_55;
-// 164 | #endif
-}
-// 165 | #if sg_mat_count_n >= 4
-if (__param_sg_mat_count_n >= 4) {
-// 166 |     var sg_mat_c2_3: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
-ss << __str_66;
-ss << __param_sg_mat_n;
-ss << __str_54;
-ss << __param_sg_mat_m;
-ss << __str_55;
-// 167 | #endif
-}
-// 168 | #endif
-}
-// 169 | #if sg_mat_count_m >= 4
-if (__param_sg_mat_count_m >= 4) {
-// 170 |     var sg_mat_c3_0: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
-ss << __str_67;
-ss << __param_sg_mat_n;
-ss << __str_54;
-ss << __param_sg_mat_m;
-ss << __str_55;
-// 171 | #if sg_mat_count_n >= 2
-if (__param_sg_mat_count_n >= 2) {
-// 172 |     var sg_mat_c3_1: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
-ss << __str_68;
-ss << __param_sg_mat_n;
-ss << __str_54;
-ss << __param_sg_mat_m;
-ss << __str_55;
-// 173 | #endif
-}
-// 174 | #if sg_mat_count_n >= 3
-if (__param_sg_mat_count_n >= 3) {
-// 175 |     var sg_mat_c3_2: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
-ss << __str_69;
-ss << __param_sg_mat_n;
-ss << __str_54;
-ss << __param_sg_mat_m;
-ss << __str_55;
-// 176 | #endif
-}
-// 177 | #if sg_mat_count_n >= 4
-if (__param_sg_mat_count_n >= 4) {
-// 178 |     var sg_mat_c3_3: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
-ss << __str_70;
-ss << __param_sg_mat_n;
-ss << __str_54;
-ss << __param_sg_mat_m;
-ss << __str_55;
-// 179 | #endif
-}
-// 180 | #endif
-}
-// 181 | #if sg_mat_count_m >= 5
-if (__param_sg_mat_count_m >= 5) {
-// 182 |     var sg_mat_c4_0: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
-ss << __str_71;
-ss << __param_sg_mat_n;
-ss << __str_54;
-ss << __param_sg_mat_m;
-ss << __str_55;
-// 183 | #if sg_mat_count_n >= 2
-if (__param_sg_mat_count_n >= 2) {
-// 184 |     var sg_mat_c4_1: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
-ss << __str_72;
-ss << __param_sg_mat_n;
-ss << __str_54;
-ss << __param_sg_mat_m;
-ss << __str_55;
-// 185 | #endif
-}
-// 186 | #if sg_mat_count_n >= 3
-if (__param_sg_mat_count_n >= 3) {
-// 187 |     var sg_mat_c4_2: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
-ss << __str_73;
-ss << __param_sg_mat_n;
-ss << __str_54;
-ss << __param_sg_mat_m;
-ss << __str_55;
-// 188 | #endif
-}
-// 189 | #if sg_mat_count_n >= 4
-if (__param_sg_mat_count_n >= 4) {
-// 190 |     var sg_mat_c4_3: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
-ss << __str_74;
-ss << __param_sg_mat_n;
-ss << __str_54;
-ss << __param_sg_mat_m;
-ss << __str_55;
-// 191 | #endif
-}
-// 192 | #endif
-}
-// 193 | #if sg_mat_count_m >= 6
-if (__param_sg_mat_count_m >= 6) {
-// 194 |     var sg_mat_c5_0: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
-ss << __str_75;
-ss << __param_sg_mat_n;
-ss << __str_54;
-ss << __param_sg_mat_m;
-ss << __str_55;
-// 195 | #if sg_mat_count_n >= 2
-if (__param_sg_mat_count_n >= 2) {
-// 196 |     var sg_mat_c5_1: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
-ss << __str_76;
-ss << __param_sg_mat_n;
-ss << __str_54;
-ss << __param_sg_mat_m;
-ss << __str_55;
-// 197 | #endif
-}
-// 198 | #if sg_mat_count_n >= 3
-if (__param_sg_mat_count_n >= 3) {
-// 199 |     var sg_mat_c5_2: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
-ss << __str_77;
-ss << __param_sg_mat_n;
-ss << __str_54;
-ss << __param_sg_mat_m;
-ss << __str_55;
-// 200 | #endif
-}
-// 201 | #if sg_mat_count_n >= 4
-if (__param_sg_mat_count_n >= 4) {
-// 202 |     var sg_mat_c5_3: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
+//  96 |     // workgroup index. The host dispatches num_n_tile x num_m_tile tiles per batch
+//  97 |     // slice on (x, y, z=batch), but that grid may be normalized (reshaped across
+//  98 |     // x/y/z to stay within per-dimension limits), so workgroup_id.x/y/z cannot be
+//  99 |     // used directly. workgroup_idx is the true linear index, invariant under
+// 100 |     // normalization; batch slices are contiguous blocks of tiles_per_slice tiles.
+// 101 |     let num_m_tile = (uniforms.M + kTileM - 1u) / kTileM;
+ss << __str_304;
+// 102 |     let tiles_per_slice = uniforms.num_n_tile * num_m_tile;
+ss << __str_305;
+// 103 |     let batch_id = workgroup_idx / tiles_per_slice;     // which batch slice (0 for a shared 2D weight)
+ss << __str_306;
+// 104 |     let slice_idx = workgroup_idx % tiles_per_slice;    // tile index within the slice
+ss << __str_307;
+// 105 |     let n_tile = slice_idx % uniforms.num_n_tile;       // which kTileN-wide column tile
+ss << __str_308;
+// 106 |     let m_tile = slice_idx / uniforms.num_n_tile;       // which kTileM-tall row tile
+ss << __str_309;
+// 107 |     let n_tile_start = n_tile * kTileN;
 ss << __str_78;
-ss << __param_sg_mat_n;
-ss << __str_54;
-ss << __param_sg_mat_m;
-ss << __str_55;
-// 203 | #endif
-}
-// 204 | #endif
-}
-// 205 | #if sg_mat_count_m >= 7
-if (__param_sg_mat_count_m >= 7) {
-// 206 |     var sg_mat_c6_0: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
+// 108 |     let m_tile_start = m_tile * kTileM;
 ss << __str_79;
-ss << __param_sg_mat_n;
-ss << __str_54;
-ss << __param_sg_mat_m;
-ss << __str_55;
-// 207 | #if sg_mat_count_n >= 2
-if (__param_sg_mat_count_n >= 2) {
-// 208 |     var sg_mat_c6_1: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
-ss << __str_80;
-ss << __param_sg_mat_n;
-ss << __str_54;
-ss << __param_sg_mat_m;
-ss << __str_55;
-// 209 | #endif
-}
-// 210 | #if sg_mat_count_n >= 3
-if (__param_sg_mat_count_n >= 3) {
-// 211 |     var sg_mat_c6_2: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
-ss << __str_81;
-ss << __param_sg_mat_n;
-ss << __str_54;
-ss << __param_sg_mat_m;
-ss << __str_55;
-// 212 | #endif
-}
-// 213 | #if sg_mat_count_n >= 4
-if (__param_sg_mat_count_n >= 4) {
-// 214 |     var sg_mat_c6_3: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
-ss << __str_82;
-ss << __param_sg_mat_n;
-ss << __str_54;
-ss << __param_sg_mat_m;
-ss << __str_55;
-// 215 | #endif
-}
-// 216 | #endif
-}
-// 217 | #if sg_mat_count_m >= 8
-if (__param_sg_mat_count_m >= 8) {
-// 218 |     var sg_mat_c7_0: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
+// 109 | #if tile_k > 0
+if (__param_tile_k > 0) {
+// 110 |     let a_batch_offset = batch_id * uniforms.M * uniforms.K;
+ss << __str_310;
+// 111 |     let b_batch_offset = batch_id * uniforms.K * uniforms.N;
+ss << __str_311;
+// 112 |     let out_batch_offset = batch_id * uniforms.M * uniforms.N;
+ss << __str_312;
+// 113 |     let sg_index = local_idx / kSubgroupSize;
 ss << __str_83;
-ss << __param_sg_mat_n;
-ss << __str_54;
-ss << __param_sg_mat_m;
-ss << __str_55;
-// 219 | #if sg_mat_count_n >= 2
-if (__param_sg_mat_count_n >= 2) {
-// 220 |     var sg_mat_c7_1: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
+// 114 |     let m_base = (sg_index % kSgGridM) * kSgMatM * kSgMatCountM;  // first tile row of this subgroup's cell
+ss << __str_245;
+// 115 |     let n_base = (sg_index / kSgGridM) * kSgMatN * kSgMatCountN;  // first tile column of this subgroup's cell
+ss << __str_246;
+// 116 |     let sg_scratch_base = m_base * kTileN + n_base;  // this subgroup's cell in the output tile
+ss << __str_313;
+// 117 | #else
+} else {
+// 118 |     // Shift a trailing partial tile back so its operand loads stay inside A and B.
+// 119 |     // The N shift uses B's padded stride N_b so the shifted origin stays aligned (the
+// 120 |     // load needs aligned row starts). The extra columns are clipped at write-out.
+// 121 |     // The max() only guards the u32 subtraction; the host guarantees
+// 122 |     // the tile fits.
+// 123 |     let global_base_n = min(n_tile_start, max(uniforms.N_b, kTileN) - kTileN);
+ss << __str_314;
+// 124 |     let m_base = min(m_tile_start, max(uniforms.M, kTileM) - kTileM);
+ss << __str_81;
+// 125 |     // Flat-element offsets into A/B/output for this batch slice, derived from
+ss << __str_5;
+// 126 |     // M/N/K. For a shared 2D weight batch_id is 0, so B collapses to its base.
+// 127 |     let a_batch_offset = batch_id * uniforms.M * uniforms.K;
+ss << __str_310;
+// 128 |     let b_batch_offset = batch_id * uniforms.K * uniforms.N_b;
+ss << __str_315;
+// 129 |     let out_batch_offset = batch_id * uniforms.M * uniforms.N;
+ss << __str_312;
+// 130 |     let k_blocks = uniforms.K / kSgMatK;
+ss << __str_82;
+// 131 |     let sg_index = local_idx / kSubgroupSize;          // which split-K subgroup (0..kSplitK-1)
+ss << __str_83;
+// 132 |     let sg_lane = local_idx % kSubgroupSize;           // lane within the subgroup (0..kSubgroupSize-1)
 ss << __str_84;
-ss << __param_sg_mat_n;
-ss << __str_54;
-ss << __param_sg_mat_m;
-ss << __str_55;
-// 221 | #endif
-}
-// 222 | #if sg_mat_count_n >= 3
-if (__param_sg_mat_count_n >= 3) {
-// 223 |     var sg_mat_c7_2: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
+// 133 |     let sg_scratch_base = sg_index * kTileM * kTileN;  // this subgroup's scratch slot
 ss << __str_85;
-ss << __param_sg_mat_n;
-ss << __str_54;
-ss << __param_sg_mat_m;
-ss << __str_55;
-// 224 | #endif
+// 134 | #endif
 }
-// 225 | #if sg_mat_count_n >= 4
-if (__param_sg_mat_count_n >= 4) {
-// 226 |     var sg_mat_c7_3: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
+// 135 | //
+// 136 |     // Accumulators: kSgMatCountM M blocks x kSgMatCountN N blocks (sg_mat_c<mi>_<ni>).
+// 137 |     var sg_mat_c0_0: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
 ss << __str_86;
 ss << __param_sg_mat_n;
-ss << __str_54;
-ss << __param_sg_mat_m;
-ss << __str_55;
-// 227 | #endif
-}
-// 228 | #endif
-}
-// 229 | //
-// 230 | #if tile_k > 0
-if (__param_tile_k > 0) {
-// 231 |     for (var k0: u32 = 0u; k0 < uniforms.K; k0 = k0 + kTileK) {
-ss << __str_243;
-// 232 |         // k_start equals k0. Deriving it through a division made this loop up to 40%
-ss << __str_5;
-// 233 |         // faster on an RTX 5080.
-// 234 |         let k_start = (k0 / kSgMatK) * kSgMatK;
-ss << __str_244;
-// 235 |         // The barrier keeps the previous slice alive until every subgroup has read it.
-ss << __str_5;
-// 236 |         workgroupBarrier();
-ss << __str_245;
-// 237 |         for (var i: u32 = local_idx; i < kTileM * kTileK / 4u; i = i + kWorkgroupSize) {
-ss << __str_246;
-// 238 |             let r = i / (kTileK / 4u);
-ss << __str_247;
-// 239 |             let c = (i % (kTileK / 4u)) * 4u;
-ss << __str_248;
-// 240 |             var v = vec4<f16>();
-ss << __str_249;
-// 241 |             if (m_tile_start + r < uniforms.M && k_start + c < uniforms.K) {
-ss << __str_250;
-// 242 |                 v = input_a.getByOffset((a_batch_offset + (m_tile_start + r) * uniforms.K + k_start + c) / 4u);
-ss << __str_251;
-ss << __var_input_a->GetByOffset(__str_218);
-ss << __str_29;
-// 243 |             }
-ss << __str_202;
-// 244 |             let s = r * kStrideA + c;
-ss << __str_252;
-// 245 |             scratch[s] = v.x;
-ss << __str_253;
-// 246 |             scratch[s + 1u] = v.y;
-ss << __str_254;
-// 247 |             scratch[s + 2u] = v.z;
-ss << __str_255;
-// 248 |             scratch[s + 3u] = v.w;
-ss << __str_256;
-// 249 |         }
-ss << __str_204;
-// 250 |         for (var i: u32 = local_idx; i < kTileK * kTileN / 4u; i = i + kWorkgroupSize) {
-ss << __str_257;
-// 251 |             let r = i / (kTileN / 4u);
-ss << __str_258;
-// 252 |             let c = (i % (kTileN / 4u)) * 4u;
-ss << __str_259;
-// 253 |             var v = vec4<f16>();
-ss << __str_249;
-// 254 |             if (k_start + r < uniforms.K && n_tile_start + c < uniforms.N) {
-ss << __str_260;
-// 255 |                 v = input_b.getByOffset((b_batch_offset + (k_start + r) * uniforms.N + n_tile_start + c) / 4u);
-ss << __str_251;
-ss << __var_input_b->GetByOffset(__str_219);
-ss << __str_29;
-// 256 |             }
-ss << __str_202;
-// 257 |             let s = kTileM * kStrideA + r * kStrideB + c;
-ss << __str_261;
-// 258 |             scratch[s] = v.x;
-ss << __str_253;
-// 259 |             scratch[s + 1u] = v.y;
-ss << __str_254;
-// 260 |             scratch[s + 2u] = v.z;
-ss << __str_255;
-// 261 |             scratch[s + 3u] = v.w;
-ss << __str_256;
-// 262 |         }
-ss << __str_204;
-// 263 |         workgroupBarrier();
-ss << __str_245;
-// 264 |         for (var kk: u32 = 0u; kk < kTileK; kk = kk + kSgMatK) {
-ss << __str_262;
-// 265 |             let b_base = kTileM * kStrideA + kk * kStrideB + n_base;
-ss << __str_263;
-// 266 |             var sg_mat_b0: subgroup_matrix_right<f16, sg_mat_n, sg_mat_k> =
-ss << __str_264;
-ss << __param_sg_mat_n;
-ss << __str_54;
-ss << __param_sg_mat_k;
-ss << __str_90;
-// 267 |                 subgroupMatrixLoad<subgroup_matrix_right<f16, sg_mat_n, sg_mat_k>, row_major>(
-ss << __str_265;
-ss << __param_sg_mat_n;
-ss << __str_54;
-ss << __param_sg_mat_k;
-ss << __str_101;
-// 268 |                     &scratch, b_base + 0 * kSgMatN, kStrideB);
-ss << __str_266;
-// 269 | #if sg_mat_count_n >= 2
-if (__param_sg_mat_count_n >= 2) {
-// 270 |             var sg_mat_b1: subgroup_matrix_right<f16, sg_mat_n, sg_mat_k> =
-ss << __str_267;
-ss << __param_sg_mat_n;
-ss << __str_54;
-ss << __param_sg_mat_k;
-ss << __str_90;
-// 271 |                 subgroupMatrixLoad<subgroup_matrix_right<f16, sg_mat_n, sg_mat_k>, row_major>(
-ss << __str_265;
-ss << __param_sg_mat_n;
-ss << __str_54;
-ss << __param_sg_mat_k;
-ss << __str_101;
-// 272 |                     &scratch, b_base + 1 * kSgMatN, kStrideB);
-ss << __str_268;
-// 273 | #endif
-}
-// 274 |             var sg_mat_a0: subgroup_matrix_left<f16, sg_mat_k, sg_mat_m> =
-ss << __str_269;
-ss << __param_sg_mat_k;
-ss << __str_54;
-ss << __param_sg_mat_m;
-ss << __str_90;
-// 275 |                 subgroupMatrixLoad<subgroup_matrix_left<f16, sg_mat_k, sg_mat_m>, row_major>(
-ss << __str_270;
-ss << __param_sg_mat_k;
-ss << __str_54;
-ss << __param_sg_mat_m;
-ss << __str_101;
-// 276 |                     &scratch, (m_base + 0 * kSgMatM) * kStrideA + kk, kStrideA);
-ss << __str_271;
-// 277 | #if sg_mat_count_m >= 2
-if (__param_sg_mat_count_m >= 2) {
-// 278 |             var sg_mat_a1: subgroup_matrix_left<f16, sg_mat_k, sg_mat_m> =
-ss << __str_272;
-ss << __param_sg_mat_k;
-ss << __str_54;
-ss << __param_sg_mat_m;
-ss << __str_90;
-// 279 |                 subgroupMatrixLoad<subgroup_matrix_left<f16, sg_mat_k, sg_mat_m>, row_major>(
-ss << __str_270;
-ss << __param_sg_mat_k;
-ss << __str_54;
-ss << __param_sg_mat_m;
-ss << __str_101;
-// 280 |                     &scratch, (m_base + 1 * kSgMatM) * kStrideA + kk, kStrideA);
-ss << __str_273;
-// 281 | #endif
-}
-// 282 | #else
-} else {
-// 283 |     for (var kb: u32 = sg_index; kb < k_blocks; kb = kb + kSplitK) {
 ss << __str_87;
-// 284 |         // Load the B right tiles for this K block (KxN_b row-major, stride N_b).
-ss << __str_5;
-// 285 |         let b_base = b_batch_offset + kb * kSgMatK * uniforms.N_b + global_base_n;
-ss << __str_274;
-// 286 |         var sg_mat_b0: subgroup_matrix_right<f16, sg_mat_n, sg_mat_k> =
+ss << __param_sg_mat_m;
+ss << __str_88;
+// 138 | #if sg_mat_count_n >= 2
+if (__param_sg_mat_count_n >= 2) {
+// 139 |     var sg_mat_c0_1: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
 ss << __str_89;
 ss << __param_sg_mat_n;
-ss << __str_54;
-ss << __param_sg_mat_k;
+ss << __str_87;
+ss << __param_sg_mat_m;
+ss << __str_88;
+// 140 | #endif
+}
+// 141 | #if sg_mat_count_n >= 3
+if (__param_sg_mat_count_n >= 3) {
+// 142 |     var sg_mat_c0_2: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
 ss << __str_90;
-// 287 |             subgroupMatrixLoad<subgroup_matrix_right<f16, sg_mat_n, sg_mat_k>, row_major>(
+ss << __param_sg_mat_n;
+ss << __str_87;
+ss << __param_sg_mat_m;
+ss << __str_88;
+// 143 | #endif
+}
+// 144 | #if sg_mat_count_n >= 4
+if (__param_sg_mat_count_n >= 4) {
+// 145 |     var sg_mat_c0_3: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
 ss << __str_91;
 ss << __param_sg_mat_n;
-ss << __str_54;
-ss << __param_sg_mat_k;
-ss << __str_101;
-// 288 |                 &input_b, b_base + 0 * kSgMatN, uniforms.N_b);
-ss << __str_275;
-// 289 | #if sg_mat_count_n >= 2
+ss << __str_87;
+ss << __param_sg_mat_m;
+ss << __str_88;
+// 146 | #endif
+}
+// 147 | #if sg_mat_count_m >= 2
+if (__param_sg_mat_count_m >= 2) {
+// 148 |     var sg_mat_c1_0: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
+ss << __str_92;
+ss << __param_sg_mat_n;
+ss << __str_87;
+ss << __param_sg_mat_m;
+ss << __str_88;
+// 149 | #if sg_mat_count_n >= 2
 if (__param_sg_mat_count_n >= 2) {
-// 290 |         var sg_mat_b1: subgroup_matrix_right<f16, sg_mat_n, sg_mat_k> =
+// 150 |     var sg_mat_c1_1: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
+ss << __str_93;
+ss << __param_sg_mat_n;
+ss << __str_87;
+ss << __param_sg_mat_m;
+ss << __str_88;
+// 151 | #endif
+}
+// 152 | #if sg_mat_count_n >= 3
+if (__param_sg_mat_count_n >= 3) {
+// 153 |     var sg_mat_c1_2: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
 ss << __str_94;
 ss << __param_sg_mat_n;
-ss << __str_54;
-ss << __param_sg_mat_k;
-ss << __str_90;
-// 291 |             subgroupMatrixLoad<subgroup_matrix_right<f16, sg_mat_n, sg_mat_k>, row_major>(
-ss << __str_91;
+ss << __str_87;
+ss << __param_sg_mat_m;
+ss << __str_88;
+// 154 | #endif
+}
+// 155 | #if sg_mat_count_n >= 4
+if (__param_sg_mat_count_n >= 4) {
+// 156 |     var sg_mat_c1_3: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
+ss << __str_95;
 ss << __param_sg_mat_n;
-ss << __str_54;
-ss << __param_sg_mat_k;
+ss << __str_87;
+ss << __param_sg_mat_m;
+ss << __str_88;
+// 157 | #endif
+}
+// 158 | #endif
+}
+// 159 | #if sg_mat_count_m >= 3
+if (__param_sg_mat_count_m >= 3) {
+// 160 |     var sg_mat_c2_0: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
+ss << __str_96;
+ss << __param_sg_mat_n;
+ss << __str_87;
+ss << __param_sg_mat_m;
+ss << __str_88;
+// 161 | #if sg_mat_count_n >= 2
+if (__param_sg_mat_count_n >= 2) {
+// 162 |     var sg_mat_c2_1: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
+ss << __str_97;
+ss << __param_sg_mat_n;
+ss << __str_87;
+ss << __param_sg_mat_m;
+ss << __str_88;
+// 163 | #endif
+}
+// 164 | #if sg_mat_count_n >= 3
+if (__param_sg_mat_count_n >= 3) {
+// 165 |     var sg_mat_c2_2: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
+ss << __str_98;
+ss << __param_sg_mat_n;
+ss << __str_87;
+ss << __param_sg_mat_m;
+ss << __str_88;
+// 166 | #endif
+}
+// 167 | #if sg_mat_count_n >= 4
+if (__param_sg_mat_count_n >= 4) {
+// 168 |     var sg_mat_c2_3: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
+ss << __str_99;
+ss << __param_sg_mat_n;
+ss << __str_87;
+ss << __param_sg_mat_m;
+ss << __str_88;
+// 169 | #endif
+}
+// 170 | #endif
+}
+// 171 | #if sg_mat_count_m >= 4
+if (__param_sg_mat_count_m >= 4) {
+// 172 |     var sg_mat_c3_0: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
+ss << __str_100;
+ss << __param_sg_mat_n;
+ss << __str_87;
+ss << __param_sg_mat_m;
+ss << __str_88;
+// 173 | #if sg_mat_count_n >= 2
+if (__param_sg_mat_count_n >= 2) {
+// 174 |     var sg_mat_c3_1: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
 ss << __str_101;
-// 292 |                 &input_b, b_base + 1 * kSgMatN, uniforms.N_b);
-ss << __str_276;
+ss << __param_sg_mat_n;
+ss << __str_87;
+ss << __param_sg_mat_m;
+ss << __str_88;
+// 175 | #endif
+}
+// 176 | #if sg_mat_count_n >= 3
+if (__param_sg_mat_count_n >= 3) {
+// 177 |     var sg_mat_c3_2: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
+ss << __str_102;
+ss << __param_sg_mat_n;
+ss << __str_87;
+ss << __param_sg_mat_m;
+ss << __str_88;
+// 178 | #endif
+}
+// 179 | #if sg_mat_count_n >= 4
+if (__param_sg_mat_count_n >= 4) {
+// 180 |     var sg_mat_c3_3: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
+ss << __str_103;
+ss << __param_sg_mat_n;
+ss << __str_87;
+ss << __param_sg_mat_m;
+ss << __str_88;
+// 181 | #endif
+}
+// 182 | #endif
+}
+// 183 | #if sg_mat_count_m >= 5
+if (__param_sg_mat_count_m >= 5) {
+// 184 |     var sg_mat_c4_0: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
+ss << __str_104;
+ss << __param_sg_mat_n;
+ss << __str_87;
+ss << __param_sg_mat_m;
+ss << __str_88;
+// 185 | #if sg_mat_count_n >= 2
+if (__param_sg_mat_count_n >= 2) {
+// 186 |     var sg_mat_c4_1: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
+ss << __str_105;
+ss << __param_sg_mat_n;
+ss << __str_87;
+ss << __param_sg_mat_m;
+ss << __str_88;
+// 187 | #endif
+}
+// 188 | #if sg_mat_count_n >= 3
+if (__param_sg_mat_count_n >= 3) {
+// 189 |     var sg_mat_c4_2: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
+ss << __str_106;
+ss << __param_sg_mat_n;
+ss << __str_87;
+ss << __param_sg_mat_m;
+ss << __str_88;
+// 190 | #endif
+}
+// 191 | #if sg_mat_count_n >= 4
+if (__param_sg_mat_count_n >= 4) {
+// 192 |     var sg_mat_c4_3: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
+ss << __str_107;
+ss << __param_sg_mat_n;
+ss << __str_87;
+ss << __param_sg_mat_m;
+ss << __str_88;
+// 193 | #endif
+}
+// 194 | #endif
+}
+// 195 | #if sg_mat_count_m >= 6
+if (__param_sg_mat_count_m >= 6) {
+// 196 |     var sg_mat_c5_0: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
+ss << __str_108;
+ss << __param_sg_mat_n;
+ss << __str_87;
+ss << __param_sg_mat_m;
+ss << __str_88;
+// 197 | #if sg_mat_count_n >= 2
+if (__param_sg_mat_count_n >= 2) {
+// 198 |     var sg_mat_c5_1: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
+ss << __str_109;
+ss << __param_sg_mat_n;
+ss << __str_87;
+ss << __param_sg_mat_m;
+ss << __str_88;
+// 199 | #endif
+}
+// 200 | #if sg_mat_count_n >= 3
+if (__param_sg_mat_count_n >= 3) {
+// 201 |     var sg_mat_c5_2: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
+ss << __str_110;
+ss << __param_sg_mat_n;
+ss << __str_87;
+ss << __param_sg_mat_m;
+ss << __str_88;
+// 202 | #endif
+}
+// 203 | #if sg_mat_count_n >= 4
+if (__param_sg_mat_count_n >= 4) {
+// 204 |     var sg_mat_c5_3: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
+ss << __str_111;
+ss << __param_sg_mat_n;
+ss << __str_87;
+ss << __param_sg_mat_m;
+ss << __str_88;
+// 205 | #endif
+}
+// 206 | #endif
+}
+// 207 | #if sg_mat_count_m >= 7
+if (__param_sg_mat_count_m >= 7) {
+// 208 |     var sg_mat_c6_0: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
+ss << __str_112;
+ss << __param_sg_mat_n;
+ss << __str_87;
+ss << __param_sg_mat_m;
+ss << __str_88;
+// 209 | #if sg_mat_count_n >= 2
+if (__param_sg_mat_count_n >= 2) {
+// 210 |     var sg_mat_c6_1: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
+ss << __str_113;
+ss << __param_sg_mat_n;
+ss << __str_87;
+ss << __param_sg_mat_m;
+ss << __str_88;
+// 211 | #endif
+}
+// 212 | #if sg_mat_count_n >= 3
+if (__param_sg_mat_count_n >= 3) {
+// 213 |     var sg_mat_c6_2: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
+ss << __str_114;
+ss << __param_sg_mat_n;
+ss << __str_87;
+ss << __param_sg_mat_m;
+ss << __str_88;
+// 214 | #endif
+}
+// 215 | #if sg_mat_count_n >= 4
+if (__param_sg_mat_count_n >= 4) {
+// 216 |     var sg_mat_c6_3: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
+ss << __str_115;
+ss << __param_sg_mat_n;
+ss << __str_87;
+ss << __param_sg_mat_m;
+ss << __str_88;
+// 217 | #endif
+}
+// 218 | #endif
+}
+// 219 | #if sg_mat_count_m >= 8
+if (__param_sg_mat_count_m >= 8) {
+// 220 |     var sg_mat_c7_0: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
+ss << __str_116;
+ss << __param_sg_mat_n;
+ss << __str_87;
+ss << __param_sg_mat_m;
+ss << __str_88;
+// 221 | #if sg_mat_count_n >= 2
+if (__param_sg_mat_count_n >= 2) {
+// 222 |     var sg_mat_c7_1: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
+ss << __str_117;
+ss << __param_sg_mat_n;
+ss << __str_87;
+ss << __param_sg_mat_m;
+ss << __str_88;
+// 223 | #endif
+}
+// 224 | #if sg_mat_count_n >= 3
+if (__param_sg_mat_count_n >= 3) {
+// 225 |     var sg_mat_c7_2: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
+ss << __str_118;
+ss << __param_sg_mat_n;
+ss << __str_87;
+ss << __param_sg_mat_m;
+ss << __str_88;
+// 226 | #endif
+}
+// 227 | #if sg_mat_count_n >= 4
+if (__param_sg_mat_count_n >= 4) {
+// 228 |     var sg_mat_c7_3: subgroup_matrix_result<f16, sg_mat_n, sg_mat_m>;
+ss << __str_119;
+ss << __param_sg_mat_n;
+ss << __str_87;
+ss << __param_sg_mat_m;
+ss << __str_88;
+// 229 | #endif
+}
+// 230 | #endif
+}
+// 231 | //
+// 232 | #if tile_k > 0
+if (__param_tile_k > 0) {
+// 233 |     for (var k0: u32 = 0u; k0 < uniforms.K; k0 = k0 + kTileK) {
+ss << __str_247;
+// 234 |         // k_start equals k0. Deriving it through a division made this loop up to 40%
+ss << __str_5;
+// 235 |         // faster on an RTX 5080.
+// 236 |         let k_start = (k0 / kSgMatK) * kSgMatK;
+ss << __str_316;
+// 237 |         // The barrier keeps the previous slice alive until every subgroup has read it.
+ss << __str_5;
+// 238 |         workgroupBarrier();
+ss << __str_248;
+// 239 |         for (var i: u32 = local_idx; i < kTileM * kTileK / 4u; i = i + kWorkgroupSize) {
+ss << __str_260;
+// 240 |             let r = i / (kTileK / 4u);
+ss << __str_261;
+// 241 |             let c = (i % (kTileK / 4u)) * 4u;
+ss << __str_262;
+// 242 |             var v = vec4<f16>();
+ss << __str_252;
+// 243 |             if (m_tile_start + r < uniforms.M && k_start + c < uniforms.K) {
+ss << __str_317;
+// 244 |                 v = input_a.getByOffset((a_batch_offset + (m_tile_start + r) * uniforms.K + k_start + c) / 4u);
+ss << __str_254;
+ss << __var_input_a->GetByOffset(__str_300);
+ss << __str_29;
+// 245 |             }
+ss << __str_208;
+// 246 |             let s = r * kStrideA + c;
+ss << __str_255;
+// 247 |             scratch[s] = v.x;
+ss << __str_256;
+// 248 |             scratch[s + 1u] = v.y;
+ss << __str_257;
+// 249 |             scratch[s + 2u] = v.z;
+ss << __str_258;
+// 250 |             scratch[s + 3u] = v.w;
+ss << __str_259;
+// 251 |         }
+ss << __str_210;
+// 252 |         for (var i: u32 = local_idx; i < kTileK * kTileN / 4u; i = i + kWorkgroupSize) {
+ss << __str_267;
+// 253 |             let r = i / (kTileN / 4u);
+ss << __str_268;
+// 254 |             let c = (i % (kTileN / 4u)) * 4u;
+ss << __str_269;
+// 255 |             var v = vec4<f16>();
+ss << __str_252;
+// 256 |             if (k_start + r < uniforms.K && n_tile_start + c < uniforms.N) {
+ss << __str_318;
+// 257 |                 v = input_b.getByOffset((b_batch_offset + (k_start + r) * uniforms.N + n_tile_start + c) / 4u);
+ss << __str_254;
+ss << __var_input_b->GetByOffset(__str_301);
+ss << __str_29;
+// 258 |             }
+ss << __str_208;
+// 259 |             let s = kTileM * kStrideA + r * kStrideB + c;
+ss << __str_319;
+// 260 |             scratch[s] = v.x;
+ss << __str_256;
+// 261 |             scratch[s + 1u] = v.y;
+ss << __str_257;
+// 262 |             scratch[s + 2u] = v.z;
+ss << __str_258;
+// 263 |             scratch[s + 3u] = v.w;
+ss << __str_259;
+// 264 |         }
+ss << __str_210;
+// 265 |         workgroupBarrier();
+ss << __str_248;
+// 266 |         for (var kk: u32 = 0u; kk < kTileK; kk = kk + kSgMatK) {
+ss << __str_271;
+// 267 |             let b_base = kTileM * kStrideA + kk * kStrideB + n_base;
+ss << __str_320;
+// 268 |             var sg_mat_b0: subgroup_matrix_right<f16, sg_mat_n, sg_mat_k> =
+ss << __str_321;
+ss << __param_sg_mat_n;
+ss << __str_87;
+ss << __param_sg_mat_k;
+ss << __str_123;
+// 269 |                 subgroupMatrixLoad<subgroup_matrix_right<f16, sg_mat_n, sg_mat_k>, row_major>(
+ss << __str_322;
+ss << __param_sg_mat_n;
+ss << __str_87;
+ss << __param_sg_mat_k;
+ss << __str_323;
+// 270 |                     &scratch, b_base + 0 * kSgMatN, kStrideB);
+ss << __str_324;
+// 271 | #if sg_mat_count_n >= 2
+if (__param_sg_mat_count_n >= 2) {
+// 272 |             var sg_mat_b1: subgroup_matrix_right<f16, sg_mat_n, sg_mat_k> =
+ss << __str_325;
+ss << __param_sg_mat_n;
+ss << __str_87;
+ss << __param_sg_mat_k;
+ss << __str_123;
+// 273 |                 subgroupMatrixLoad<subgroup_matrix_right<f16, sg_mat_n, sg_mat_k>, row_major>(
+ss << __str_322;
+ss << __param_sg_mat_n;
+ss << __str_87;
+ss << __param_sg_mat_k;
+ss << __str_323;
+// 274 |                     &scratch, b_base + 1 * kSgMatN, kStrideB);
+ss << __str_326;
+// 275 | #endif
+}
+// 276 |             var sg_mat_a0: subgroup_matrix_left<f16, sg_mat_k, sg_mat_m> =
+ss << __str_327;
+ss << __param_sg_mat_k;
+ss << __str_87;
+ss << __param_sg_mat_m;
+ss << __str_123;
+// 277 |                 subgroupMatrixLoad<subgroup_matrix_left<f16, sg_mat_k, sg_mat_m>, row_major>(
+ss << __str_328;
+ss << __param_sg_mat_k;
+ss << __str_87;
+ss << __param_sg_mat_m;
+ss << __str_323;
+// 278 |                     &scratch, (m_base + 0 * kSgMatM) * kStrideA + kk, kStrideA);
+ss << __str_329;
+// 279 | #if sg_mat_count_m >= 2
+if (__param_sg_mat_count_m >= 2) {
+// 280 |             var sg_mat_a1: subgroup_matrix_left<f16, sg_mat_k, sg_mat_m> =
+ss << __str_330;
+ss << __param_sg_mat_k;
+ss << __str_87;
+ss << __param_sg_mat_m;
+ss << __str_123;
+// 281 |                 subgroupMatrixLoad<subgroup_matrix_left<f16, sg_mat_k, sg_mat_m>, row_major>(
+ss << __str_328;
+ss << __param_sg_mat_k;
+ss << __str_87;
+ss << __param_sg_mat_m;
+ss << __str_323;
+// 282 |                     &scratch, (m_base + 1 * kSgMatM) * kStrideA + kk, kStrideA);
+ss << __str_331;
+// 283 | #endif
+}
+// 284 | #else
+} else {
+// 285 |     for (var kb: u32 = sg_index; kb < k_blocks; kb = kb + kSplitK) {
+ss << __str_120;
+// 286 |         // Load the B right tiles for this K block (KxN_b row-major, stride N_b).
+ss << __str_5;
+// 287 |         let b_base = b_batch_offset + kb * kSgMatK * uniforms.N_b + global_base_n;
+ss << __str_332;
+// 288 |         var sg_mat_b0: subgroup_matrix_right<f16, sg_mat_n, sg_mat_k> =
+ss << __str_122;
+ss << __param_sg_mat_n;
+ss << __str_87;
+ss << __param_sg_mat_k;
+ss << __str_123;
+// 289 |             input_b.subgroupMatrixLoad(subgroup_matrix_right, f16, sg_mat_n, sg_mat_k, row_major, b_base + 0 * kSgMatN, uniforms.N_b);
+ss << __str_124;
+ss << __var_input_b->SubgroupMatrixLoad(__str_30, __str_31, wgsl_detail::pass_as_string(__param_sg_mat_n), wgsl_detail::pass_as_string(__param_sg_mat_k), __str_38, __str_39, __str_302);
+ss << __str_29;
+// 290 | #if sg_mat_count_n >= 2
+if (__param_sg_mat_count_n >= 2) {
+// 291 |         var sg_mat_b1: subgroup_matrix_right<f16, sg_mat_n, sg_mat_k> =
+ss << __str_125;
+ss << __param_sg_mat_n;
+ss << __str_87;
+ss << __param_sg_mat_k;
+ss << __str_123;
+// 292 |             input_b.subgroupMatrixLoad(subgroup_matrix_right, f16, sg_mat_n, sg_mat_k, row_major, b_base + 1 * kSgMatN, uniforms.N_b);
+ss << __str_124;
+ss << __var_input_b->SubgroupMatrixLoad(__str_30, __str_31, wgsl_detail::pass_as_string(__param_sg_mat_n), wgsl_detail::pass_as_string(__param_sg_mat_k), __str_38, __str_41, __str_302);
+ss << __str_29;
 // 293 | #endif
 }
 // 294 | #if sg_mat_count_n >= 3
 if (__param_sg_mat_count_n >= 3) {
 // 295 |         var sg_mat_b2: subgroup_matrix_right<f16, sg_mat_n, sg_mat_k> =
-ss << __str_96;
-ss << __param_sg_mat_n;
-ss << __str_54;
-ss << __param_sg_mat_k;
-ss << __str_90;
-// 296 |             subgroupMatrixLoad<subgroup_matrix_right<f16, sg_mat_n, sg_mat_k>, row_major>(
-ss << __str_91;
-ss << __param_sg_mat_n;
-ss << __str_54;
-ss << __param_sg_mat_k;
-ss << __str_101;
-// 297 |                 &input_b, b_base + 2 * kSgMatN, uniforms.N_b);
-ss << __str_277;
-// 298 | #endif
-}
-// 299 | #if sg_mat_count_n >= 4
-if (__param_sg_mat_count_n >= 4) {
-// 300 |         var sg_mat_b3: subgroup_matrix_right<f16, sg_mat_n, sg_mat_k> =
-ss << __str_98;
-ss << __param_sg_mat_n;
-ss << __str_54;
-ss << __param_sg_mat_k;
-ss << __str_90;
-// 301 |             subgroupMatrixLoad<subgroup_matrix_right<f16, sg_mat_n, sg_mat_k>, row_major>(
-ss << __str_91;
-ss << __param_sg_mat_n;
-ss << __str_54;
-ss << __param_sg_mat_k;
-ss << __str_101;
-// 302 |                 &input_b, b_base + 3 * kSgMatN, uniforms.N_b);
-ss << __str_278;
-// 303 | #endif
-}
-// 304 | //
-// 305 |         // Load the A left tiles (one per M block), row-major with stride K.
-// 306 |         // a_batch_offset folds this z-slice's flat offset into the column term so
-// 307 |         // every A load below reads from the correct batch slice.
-// 308 |         let a_col = a_batch_offset + kb * kSgMatK;
-ss << __str_279;
-// 309 |         var sg_mat_a0: subgroup_matrix_left<f16, sg_mat_k, sg_mat_m> =
-ss << __str_107;
-ss << __param_sg_mat_k;
-ss << __str_54;
-ss << __param_sg_mat_m;
-ss << __str_90;
-// 310 |             subgroupMatrixLoad<subgroup_matrix_left<f16, sg_mat_k, sg_mat_m>, row_major>(
-ss << __str_108;
-ss << __param_sg_mat_k;
-ss << __str_54;
-ss << __param_sg_mat_m;
-ss << __str_101;
-// 311 |                 &input_a, (m_base + 0 * kSgMatM) * uniforms.K + a_col, uniforms.K);
-ss << __str_125;
-// 312 | #if sg_mat_count_m >= 2
-if (__param_sg_mat_count_m >= 2) {
-// 313 |         var sg_mat_a1: subgroup_matrix_left<f16, sg_mat_k, sg_mat_m> =
-ss << __str_110;
-ss << __param_sg_mat_k;
-ss << __str_54;
-ss << __param_sg_mat_m;
-ss << __str_90;
-// 314 |             subgroupMatrixLoad<subgroup_matrix_left<f16, sg_mat_k, sg_mat_m>, row_major>(
-ss << __str_108;
-ss << __param_sg_mat_k;
-ss << __str_54;
-ss << __param_sg_mat_m;
-ss << __str_101;
-// 315 |                 &input_a, (m_base + 1 * kSgMatM) * uniforms.K + a_col, uniforms.K);
 ss << __str_126;
+ss << __param_sg_mat_n;
+ss << __str_87;
+ss << __param_sg_mat_k;
+ss << __str_123;
+// 296 |             input_b.subgroupMatrixLoad(subgroup_matrix_right, f16, sg_mat_n, sg_mat_k, row_major, b_base + 2 * kSgMatN, uniforms.N_b);
+ss << __str_124;
+ss << __var_input_b->SubgroupMatrixLoad(__str_30, __str_31, wgsl_detail::pass_as_string(__param_sg_mat_n), wgsl_detail::pass_as_string(__param_sg_mat_k), __str_38, __str_42, __str_302);
+ss << __str_29;
+// 297 | #endif
+}
+// 298 | #if sg_mat_count_n >= 4
+if (__param_sg_mat_count_n >= 4) {
+// 299 |         var sg_mat_b3: subgroup_matrix_right<f16, sg_mat_n, sg_mat_k> =
+ss << __str_127;
+ss << __param_sg_mat_n;
+ss << __str_87;
+ss << __param_sg_mat_k;
+ss << __str_123;
+// 300 |             input_b.subgroupMatrixLoad(subgroup_matrix_right, f16, sg_mat_n, sg_mat_k, row_major, b_base + 3 * kSgMatN, uniforms.N_b);
+ss << __str_124;
+ss << __var_input_b->SubgroupMatrixLoad(__str_30, __str_31, wgsl_detail::pass_as_string(__param_sg_mat_n), wgsl_detail::pass_as_string(__param_sg_mat_k), __str_38, __str_43, __str_302);
+ss << __str_29;
+// 301 | #endif
+}
+// 302 | //
+// 303 |         // Load the A left tiles (one per M block), row-major with stride K.
+// 304 |         // a_batch_offset folds this z-slice's flat offset into the column term so
+// 305 |         // every A load below reads from the correct batch slice.
+// 306 |         let a_col = a_batch_offset + kb * kSgMatK;
+ss << __str_333;
+// 307 |         var sg_mat_a0: subgroup_matrix_left<f16, sg_mat_k, sg_mat_m> =
+ss << __str_130;
+ss << __param_sg_mat_k;
+ss << __str_87;
+ss << __param_sg_mat_m;
+ss << __str_123;
+// 308 |             input_a.subgroupMatrixLoad(subgroup_matrix_left, f16, sg_mat_k, sg_mat_m, row_major, (m_base + 0 * kSgMatM) * uniforms.K + a_col, uniforms.K);
+ss << __str_124;
+ss << __var_input_a->SubgroupMatrixLoad(__str_44, __str_31, wgsl_detail::pass_as_string(__param_sg_mat_k), wgsl_detail::pass_as_string(__param_sg_mat_m), __str_38, __str_54, __str_34);
+ss << __str_29;
+// 309 | #if sg_mat_count_m >= 2
+if (__param_sg_mat_count_m >= 2) {
+// 310 |         var sg_mat_a1: subgroup_matrix_left<f16, sg_mat_k, sg_mat_m> =
+ss << __str_131;
+ss << __param_sg_mat_k;
+ss << __str_87;
+ss << __param_sg_mat_m;
+ss << __str_123;
+// 311 |             input_a.subgroupMatrixLoad(subgroup_matrix_left, f16, sg_mat_k, sg_mat_m, row_major, (m_base + 1 * kSgMatM) * uniforms.K + a_col, uniforms.K);
+ss << __str_124;
+ss << __var_input_a->SubgroupMatrixLoad(__str_44, __str_31, wgsl_detail::pass_as_string(__param_sg_mat_k), wgsl_detail::pass_as_string(__param_sg_mat_m), __str_38, __str_55, __str_34);
+ss << __str_29;
+// 312 | #endif
+}
+// 313 | #if sg_mat_count_m >= 3
+if (__param_sg_mat_count_m >= 3) {
+// 314 |         var sg_mat_a2: subgroup_matrix_left<f16, sg_mat_k, sg_mat_m> =
+ss << __str_132;
+ss << __param_sg_mat_k;
+ss << __str_87;
+ss << __param_sg_mat_m;
+ss << __str_123;
+// 315 |             input_a.subgroupMatrixLoad(subgroup_matrix_left, f16, sg_mat_k, sg_mat_m, row_major, (m_base + 2 * kSgMatM) * uniforms.K + a_col, uniforms.K);
+ss << __str_124;
+ss << __var_input_a->SubgroupMatrixLoad(__str_44, __str_31, wgsl_detail::pass_as_string(__param_sg_mat_k), wgsl_detail::pass_as_string(__param_sg_mat_m), __str_38, __str_56, __str_34);
+ss << __str_29;
 // 316 | #endif
 }
-// 317 | #if sg_mat_count_m >= 3
-if (__param_sg_mat_count_m >= 3) {
-// 318 |         var sg_mat_a2: subgroup_matrix_left<f16, sg_mat_k, sg_mat_m> =
-ss << __str_112;
-ss << __param_sg_mat_k;
-ss << __str_54;
-ss << __param_sg_mat_m;
-ss << __str_90;
-// 319 |             subgroupMatrixLoad<subgroup_matrix_left<f16, sg_mat_k, sg_mat_m>, row_major>(
-ss << __str_108;
-ss << __param_sg_mat_k;
-ss << __str_54;
-ss << __param_sg_mat_m;
-ss << __str_101;
-// 320 |                 &input_a, (m_base + 2 * kSgMatM) * uniforms.K + a_col, uniforms.K);
-ss << __str_127;
-// 321 | #endif
-}
-// 322 | #if sg_mat_count_m >= 4
+// 317 | #if sg_mat_count_m >= 4
 if (__param_sg_mat_count_m >= 4) {
-// 323 |         var sg_mat_a3: subgroup_matrix_left<f16, sg_mat_k, sg_mat_m> =
-ss << __str_114;
+// 318 |         var sg_mat_a3: subgroup_matrix_left<f16, sg_mat_k, sg_mat_m> =
+ss << __str_133;
 ss << __param_sg_mat_k;
-ss << __str_54;
+ss << __str_87;
 ss << __param_sg_mat_m;
-ss << __str_90;
-// 324 |             subgroupMatrixLoad<subgroup_matrix_left<f16, sg_mat_k, sg_mat_m>, row_major>(
-ss << __str_108;
-ss << __param_sg_mat_k;
-ss << __str_54;
-ss << __param_sg_mat_m;
-ss << __str_101;
-// 325 |                 &input_a, (m_base + 3 * kSgMatM) * uniforms.K + a_col, uniforms.K);
-ss << __str_128;
-// 326 | #endif
+ss << __str_123;
+// 319 |             input_a.subgroupMatrixLoad(subgroup_matrix_left, f16, sg_mat_k, sg_mat_m, row_major, (m_base + 3 * kSgMatM) * uniforms.K + a_col, uniforms.K);
+ss << __str_124;
+ss << __var_input_a->SubgroupMatrixLoad(__str_44, __str_31, wgsl_detail::pass_as_string(__param_sg_mat_k), wgsl_detail::pass_as_string(__param_sg_mat_m), __str_38, __str_57, __str_34);
+ss << __str_29;
+// 320 | #endif
 }
-// 327 | #if sg_mat_count_m >= 5
+// 321 | #if sg_mat_count_m >= 5
 if (__param_sg_mat_count_m >= 5) {
-// 328 |         var sg_mat_a4: subgroup_matrix_left<f16, sg_mat_k, sg_mat_m> =
-ss << __str_116;
+// 322 |         var sg_mat_a4: subgroup_matrix_left<f16, sg_mat_k, sg_mat_m> =
+ss << __str_134;
 ss << __param_sg_mat_k;
-ss << __str_54;
+ss << __str_87;
 ss << __param_sg_mat_m;
-ss << __str_90;
-// 329 |             subgroupMatrixLoad<subgroup_matrix_left<f16, sg_mat_k, sg_mat_m>, row_major>(
-ss << __str_108;
-ss << __param_sg_mat_k;
-ss << __str_54;
-ss << __param_sg_mat_m;
-ss << __str_101;
-// 330 |                 &input_a, (m_base + 4 * kSgMatM) * uniforms.K + a_col, uniforms.K);
-ss << __str_129;
-// 331 | #endif
+ss << __str_123;
+// 323 |             input_a.subgroupMatrixLoad(subgroup_matrix_left, f16, sg_mat_k, sg_mat_m, row_major, (m_base + 4 * kSgMatM) * uniforms.K + a_col, uniforms.K);
+ss << __str_124;
+ss << __var_input_a->SubgroupMatrixLoad(__str_44, __str_31, wgsl_detail::pass_as_string(__param_sg_mat_k), wgsl_detail::pass_as_string(__param_sg_mat_m), __str_38, __str_58, __str_34);
+ss << __str_29;
+// 324 | #endif
 }
-// 332 | #if sg_mat_count_m >= 6
+// 325 | #if sg_mat_count_m >= 6
 if (__param_sg_mat_count_m >= 6) {
-// 333 |         var sg_mat_a5: subgroup_matrix_left<f16, sg_mat_k, sg_mat_m> =
-ss << __str_118;
+// 326 |         var sg_mat_a5: subgroup_matrix_left<f16, sg_mat_k, sg_mat_m> =
+ss << __str_135;
 ss << __param_sg_mat_k;
-ss << __str_54;
+ss << __str_87;
 ss << __param_sg_mat_m;
-ss << __str_90;
-// 334 |             subgroupMatrixLoad<subgroup_matrix_left<f16, sg_mat_k, sg_mat_m>, row_major>(
-ss << __str_108;
+ss << __str_123;
+// 327 |             input_a.subgroupMatrixLoad(subgroup_matrix_left, f16, sg_mat_k, sg_mat_m, row_major, (m_base + 5 * kSgMatM) * uniforms.K + a_col, uniforms.K);
+ss << __str_124;
+ss << __var_input_a->SubgroupMatrixLoad(__str_44, __str_31, wgsl_detail::pass_as_string(__param_sg_mat_k), wgsl_detail::pass_as_string(__param_sg_mat_m), __str_38, __str_59, __str_34);
+ss << __str_29;
+// 328 | #endif
+}
+// 329 | #if sg_mat_count_m >= 7
+if (__param_sg_mat_count_m >= 7) {
+// 330 |         var sg_mat_a6: subgroup_matrix_left<f16, sg_mat_k, sg_mat_m> =
+ss << __str_136;
 ss << __param_sg_mat_k;
-ss << __str_54;
+ss << __str_87;
 ss << __param_sg_mat_m;
-ss << __str_101;
-// 335 |                 &input_a, (m_base + 5 * kSgMatM) * uniforms.K + a_col, uniforms.K);
-ss << __str_130;
+ss << __str_123;
+// 331 |             input_a.subgroupMatrixLoad(subgroup_matrix_left, f16, sg_mat_k, sg_mat_m, row_major, (m_base + 6 * kSgMatM) * uniforms.K + a_col, uniforms.K);
+ss << __str_124;
+ss << __var_input_a->SubgroupMatrixLoad(__str_44, __str_31, wgsl_detail::pass_as_string(__param_sg_mat_k), wgsl_detail::pass_as_string(__param_sg_mat_m), __str_38, __str_60, __str_34);
+ss << __str_29;
+// 332 | #endif
+}
+// 333 | #if sg_mat_count_m >= 8
+if (__param_sg_mat_count_m >= 8) {
+// 334 |         var sg_mat_a7: subgroup_matrix_left<f16, sg_mat_k, sg_mat_m> =
+ss << __str_137;
+ss << __param_sg_mat_k;
+ss << __str_87;
+ss << __param_sg_mat_m;
+ss << __str_123;
+// 335 |             input_a.subgroupMatrixLoad(subgroup_matrix_left, f16, sg_mat_k, sg_mat_m, row_major, (m_base + 7 * kSgMatM) * uniforms.K + a_col, uniforms.K);
+ss << __str_124;
+ss << __var_input_a->SubgroupMatrixLoad(__str_44, __str_31, wgsl_detail::pass_as_string(__param_sg_mat_k), wgsl_detail::pass_as_string(__param_sg_mat_m), __str_38, __str_61, __str_34);
+ss << __str_29;
 // 336 | #endif
 }
-// 337 | #if sg_mat_count_m >= 7
-if (__param_sg_mat_count_m >= 7) {
-// 338 |         var sg_mat_a6: subgroup_matrix_left<f16, sg_mat_k, sg_mat_m> =
-ss << __str_120;
-ss << __param_sg_mat_k;
-ss << __str_54;
-ss << __param_sg_mat_m;
-ss << __str_90;
-// 339 |             subgroupMatrixLoad<subgroup_matrix_left<f16, sg_mat_k, sg_mat_m>, row_major>(
-ss << __str_108;
-ss << __param_sg_mat_k;
-ss << __str_54;
-ss << __param_sg_mat_m;
-ss << __str_101;
-// 340 |                 &input_a, (m_base + 6 * kSgMatM) * uniforms.K + a_col, uniforms.K);
-ss << __str_131;
-// 341 | #endif
+// 337 |         // This block stands in for the staged inner loop so both paths close the same braces.
+// 338 |         {
+ss << __str_334;
+// 339 | #endif
 }
-// 342 | #if sg_mat_count_m >= 8
-if (__param_sg_mat_count_m >= 8) {
-// 343 |         var sg_mat_a7: subgroup_matrix_left<f16, sg_mat_k, sg_mat_m> =
-ss << __str_122;
-ss << __param_sg_mat_k;
-ss << __str_54;
-ss << __param_sg_mat_m;
-ss << __str_90;
-// 344 |             subgroupMatrixLoad<subgroup_matrix_left<f16, sg_mat_k, sg_mat_m>, row_major>(
-ss << __str_108;
-ss << __param_sg_mat_k;
-ss << __str_54;
-ss << __param_sg_mat_m;
-ss << __str_101;
-// 345 |                 &input_a, (m_base + 7 * kSgMatM) * uniforms.K + a_col, uniforms.K);
-ss << __str_132;
-// 346 | #endif
-}
-// 347 |         // This block stands in for the staged inner loop so both paths close the same braces.
-// 348 |         {
-ss << __str_280;
-// 349 | #endif
-}
-// 350 | //
-// 351 |         // Accumulate every (M block, N block) pair.
-// 352 |         sg_mat_c0_0 = subgroupMatrixMultiplyAccumulate(sg_mat_a0, sg_mat_b0, sg_mat_c0_0);
-ss << __str_133;
-// 353 | #if sg_mat_count_n >= 2
-if (__param_sg_mat_count_n >= 2) {
-// 354 |         sg_mat_c0_1 = subgroupMatrixMultiplyAccumulate(sg_mat_a0, sg_mat_b1, sg_mat_c0_1);
-ss << __str_134;
-// 355 | #endif
-}
-// 356 | #if sg_mat_count_n >= 3
-if (__param_sg_mat_count_n >= 3) {
-// 357 |         sg_mat_c0_2 = subgroupMatrixMultiplyAccumulate(sg_mat_a0, sg_mat_b2, sg_mat_c0_2);
-ss << __str_135;
-// 358 | #endif
-}
-// 359 | #if sg_mat_count_n >= 4
-if (__param_sg_mat_count_n >= 4) {
-// 360 |         sg_mat_c0_3 = subgroupMatrixMultiplyAccumulate(sg_mat_a0, sg_mat_b3, sg_mat_c0_3);
-ss << __str_136;
-// 361 | #endif
-}
-// 362 | #if sg_mat_count_m >= 2
-if (__param_sg_mat_count_m >= 2) {
-// 363 |         sg_mat_c1_0 = subgroupMatrixMultiplyAccumulate(sg_mat_a1, sg_mat_b0, sg_mat_c1_0);
-ss << __str_137;
-// 364 | #if sg_mat_count_n >= 2
-if (__param_sg_mat_count_n >= 2) {
-// 365 |         sg_mat_c1_1 = subgroupMatrixMultiplyAccumulate(sg_mat_a1, sg_mat_b1, sg_mat_c1_1);
-ss << __str_138;
-// 366 | #endif
-}
-// 367 | #if sg_mat_count_n >= 3
-if (__param_sg_mat_count_n >= 3) {
-// 368 |         sg_mat_c1_2 = subgroupMatrixMultiplyAccumulate(sg_mat_a1, sg_mat_b2, sg_mat_c1_2);
+// 340 | //
+// 341 |         // Accumulate every (M block, N block) pair.
+// 342 |         sg_mat_c0_0 = subgroupMatrixMultiplyAccumulate(sg_mat_a0, sg_mat_b0, sg_mat_c0_0);
 ss << __str_139;
-// 369 | #endif
-}
-// 370 | #if sg_mat_count_n >= 4
-if (__param_sg_mat_count_n >= 4) {
-// 371 |         sg_mat_c1_3 = subgroupMatrixMultiplyAccumulate(sg_mat_a1, sg_mat_b3, sg_mat_c1_3);
+// 343 | #if sg_mat_count_n >= 2
+if (__param_sg_mat_count_n >= 2) {
+// 344 |         sg_mat_c0_1 = subgroupMatrixMultiplyAccumulate(sg_mat_a0, sg_mat_b1, sg_mat_c0_1);
 ss << __str_140;
-// 372 | #endif
+// 345 | #endif
 }
-// 373 | #endif
-}
-// 374 | #if sg_mat_count_m >= 3
-if (__param_sg_mat_count_m >= 3) {
-// 375 |         sg_mat_c2_0 = subgroupMatrixMultiplyAccumulate(sg_mat_a2, sg_mat_b0, sg_mat_c2_0);
+// 346 | #if sg_mat_count_n >= 3
+if (__param_sg_mat_count_n >= 3) {
+// 347 |         sg_mat_c0_2 = subgroupMatrixMultiplyAccumulate(sg_mat_a0, sg_mat_b2, sg_mat_c0_2);
 ss << __str_141;
-// 376 | #if sg_mat_count_n >= 2
-if (__param_sg_mat_count_n >= 2) {
-// 377 |         sg_mat_c2_1 = subgroupMatrixMultiplyAccumulate(sg_mat_a2, sg_mat_b1, sg_mat_c2_1);
+// 348 | #endif
+}
+// 349 | #if sg_mat_count_n >= 4
+if (__param_sg_mat_count_n >= 4) {
+// 350 |         sg_mat_c0_3 = subgroupMatrixMultiplyAccumulate(sg_mat_a0, sg_mat_b3, sg_mat_c0_3);
 ss << __str_142;
-// 378 | #endif
+// 351 | #endif
 }
-// 379 | #if sg_mat_count_n >= 3
-if (__param_sg_mat_count_n >= 3) {
-// 380 |         sg_mat_c2_2 = subgroupMatrixMultiplyAccumulate(sg_mat_a2, sg_mat_b2, sg_mat_c2_2);
+// 352 | #if sg_mat_count_m >= 2
+if (__param_sg_mat_count_m >= 2) {
+// 353 |         sg_mat_c1_0 = subgroupMatrixMultiplyAccumulate(sg_mat_a1, sg_mat_b0, sg_mat_c1_0);
 ss << __str_143;
-// 381 | #endif
-}
-// 382 | #if sg_mat_count_n >= 4
-if (__param_sg_mat_count_n >= 4) {
-// 383 |         sg_mat_c2_3 = subgroupMatrixMultiplyAccumulate(sg_mat_a2, sg_mat_b3, sg_mat_c2_3);
+// 354 | #if sg_mat_count_n >= 2
+if (__param_sg_mat_count_n >= 2) {
+// 355 |         sg_mat_c1_1 = subgroupMatrixMultiplyAccumulate(sg_mat_a1, sg_mat_b1, sg_mat_c1_1);
 ss << __str_144;
-// 384 | #endif
+// 356 | #endif
 }
-// 385 | #endif
-}
-// 386 | #if sg_mat_count_m >= 4
-if (__param_sg_mat_count_m >= 4) {
-// 387 |         sg_mat_c3_0 = subgroupMatrixMultiplyAccumulate(sg_mat_a3, sg_mat_b0, sg_mat_c3_0);
+// 357 | #if sg_mat_count_n >= 3
+if (__param_sg_mat_count_n >= 3) {
+// 358 |         sg_mat_c1_2 = subgroupMatrixMultiplyAccumulate(sg_mat_a1, sg_mat_b2, sg_mat_c1_2);
 ss << __str_145;
-// 388 | #if sg_mat_count_n >= 2
-if (__param_sg_mat_count_n >= 2) {
-// 389 |         sg_mat_c3_1 = subgroupMatrixMultiplyAccumulate(sg_mat_a3, sg_mat_b1, sg_mat_c3_1);
+// 359 | #endif
+}
+// 360 | #if sg_mat_count_n >= 4
+if (__param_sg_mat_count_n >= 4) {
+// 361 |         sg_mat_c1_3 = subgroupMatrixMultiplyAccumulate(sg_mat_a1, sg_mat_b3, sg_mat_c1_3);
 ss << __str_146;
-// 390 | #endif
+// 362 | #endif
 }
-// 391 | #if sg_mat_count_n >= 3
-if (__param_sg_mat_count_n >= 3) {
-// 392 |         sg_mat_c3_2 = subgroupMatrixMultiplyAccumulate(sg_mat_a3, sg_mat_b2, sg_mat_c3_2);
+// 363 | #endif
+}
+// 364 | #if sg_mat_count_m >= 3
+if (__param_sg_mat_count_m >= 3) {
+// 365 |         sg_mat_c2_0 = subgroupMatrixMultiplyAccumulate(sg_mat_a2, sg_mat_b0, sg_mat_c2_0);
 ss << __str_147;
-// 393 | #endif
-}
-// 394 | #if sg_mat_count_n >= 4
-if (__param_sg_mat_count_n >= 4) {
-// 395 |         sg_mat_c3_3 = subgroupMatrixMultiplyAccumulate(sg_mat_a3, sg_mat_b3, sg_mat_c3_3);
+// 366 | #if sg_mat_count_n >= 2
+if (__param_sg_mat_count_n >= 2) {
+// 367 |         sg_mat_c2_1 = subgroupMatrixMultiplyAccumulate(sg_mat_a2, sg_mat_b1, sg_mat_c2_1);
 ss << __str_148;
-// 396 | #endif
+// 368 | #endif
 }
-// 397 | #endif
-}
-// 398 | #if sg_mat_count_m >= 5
-if (__param_sg_mat_count_m >= 5) {
-// 399 |         sg_mat_c4_0 = subgroupMatrixMultiplyAccumulate(sg_mat_a4, sg_mat_b0, sg_mat_c4_0);
+// 369 | #if sg_mat_count_n >= 3
+if (__param_sg_mat_count_n >= 3) {
+// 370 |         sg_mat_c2_2 = subgroupMatrixMultiplyAccumulate(sg_mat_a2, sg_mat_b2, sg_mat_c2_2);
 ss << __str_149;
-// 400 | #if sg_mat_count_n >= 2
-if (__param_sg_mat_count_n >= 2) {
-// 401 |         sg_mat_c4_1 = subgroupMatrixMultiplyAccumulate(sg_mat_a4, sg_mat_b1, sg_mat_c4_1);
+// 371 | #endif
+}
+// 372 | #if sg_mat_count_n >= 4
+if (__param_sg_mat_count_n >= 4) {
+// 373 |         sg_mat_c2_3 = subgroupMatrixMultiplyAccumulate(sg_mat_a2, sg_mat_b3, sg_mat_c2_3);
 ss << __str_150;
-// 402 | #endif
+// 374 | #endif
 }
-// 403 | #if sg_mat_count_n >= 3
-if (__param_sg_mat_count_n >= 3) {
-// 404 |         sg_mat_c4_2 = subgroupMatrixMultiplyAccumulate(sg_mat_a4, sg_mat_b2, sg_mat_c4_2);
+// 375 | #endif
+}
+// 376 | #if sg_mat_count_m >= 4
+if (__param_sg_mat_count_m >= 4) {
+// 377 |         sg_mat_c3_0 = subgroupMatrixMultiplyAccumulate(sg_mat_a3, sg_mat_b0, sg_mat_c3_0);
 ss << __str_151;
-// 405 | #endif
-}
-// 406 | #if sg_mat_count_n >= 4
-if (__param_sg_mat_count_n >= 4) {
-// 407 |         sg_mat_c4_3 = subgroupMatrixMultiplyAccumulate(sg_mat_a4, sg_mat_b3, sg_mat_c4_3);
+// 378 | #if sg_mat_count_n >= 2
+if (__param_sg_mat_count_n >= 2) {
+// 379 |         sg_mat_c3_1 = subgroupMatrixMultiplyAccumulate(sg_mat_a3, sg_mat_b1, sg_mat_c3_1);
 ss << __str_152;
-// 408 | #endif
+// 380 | #endif
 }
-// 409 | #endif
-}
-// 410 | #if sg_mat_count_m >= 6
-if (__param_sg_mat_count_m >= 6) {
-// 411 |         sg_mat_c5_0 = subgroupMatrixMultiplyAccumulate(sg_mat_a5, sg_mat_b0, sg_mat_c5_0);
+// 381 | #if sg_mat_count_n >= 3
+if (__param_sg_mat_count_n >= 3) {
+// 382 |         sg_mat_c3_2 = subgroupMatrixMultiplyAccumulate(sg_mat_a3, sg_mat_b2, sg_mat_c3_2);
 ss << __str_153;
-// 412 | #if sg_mat_count_n >= 2
-if (__param_sg_mat_count_n >= 2) {
-// 413 |         sg_mat_c5_1 = subgroupMatrixMultiplyAccumulate(sg_mat_a5, sg_mat_b1, sg_mat_c5_1);
+// 383 | #endif
+}
+// 384 | #if sg_mat_count_n >= 4
+if (__param_sg_mat_count_n >= 4) {
+// 385 |         sg_mat_c3_3 = subgroupMatrixMultiplyAccumulate(sg_mat_a3, sg_mat_b3, sg_mat_c3_3);
 ss << __str_154;
-// 414 | #endif
+// 386 | #endif
 }
-// 415 | #if sg_mat_count_n >= 3
-if (__param_sg_mat_count_n >= 3) {
-// 416 |         sg_mat_c5_2 = subgroupMatrixMultiplyAccumulate(sg_mat_a5, sg_mat_b2, sg_mat_c5_2);
+// 387 | #endif
+}
+// 388 | #if sg_mat_count_m >= 5
+if (__param_sg_mat_count_m >= 5) {
+// 389 |         sg_mat_c4_0 = subgroupMatrixMultiplyAccumulate(sg_mat_a4, sg_mat_b0, sg_mat_c4_0);
 ss << __str_155;
-// 417 | #endif
-}
-// 418 | #if sg_mat_count_n >= 4
-if (__param_sg_mat_count_n >= 4) {
-// 419 |         sg_mat_c5_3 = subgroupMatrixMultiplyAccumulate(sg_mat_a5, sg_mat_b3, sg_mat_c5_3);
+// 390 | #if sg_mat_count_n >= 2
+if (__param_sg_mat_count_n >= 2) {
+// 391 |         sg_mat_c4_1 = subgroupMatrixMultiplyAccumulate(sg_mat_a4, sg_mat_b1, sg_mat_c4_1);
 ss << __str_156;
-// 420 | #endif
+// 392 | #endif
 }
-// 421 | #endif
-}
-// 422 | #if sg_mat_count_m >= 7
-if (__param_sg_mat_count_m >= 7) {
-// 423 |         sg_mat_c6_0 = subgroupMatrixMultiplyAccumulate(sg_mat_a6, sg_mat_b0, sg_mat_c6_0);
+// 393 | #if sg_mat_count_n >= 3
+if (__param_sg_mat_count_n >= 3) {
+// 394 |         sg_mat_c4_2 = subgroupMatrixMultiplyAccumulate(sg_mat_a4, sg_mat_b2, sg_mat_c4_2);
 ss << __str_157;
-// 424 | #if sg_mat_count_n >= 2
-if (__param_sg_mat_count_n >= 2) {
-// 425 |         sg_mat_c6_1 = subgroupMatrixMultiplyAccumulate(sg_mat_a6, sg_mat_b1, sg_mat_c6_1);
+// 395 | #endif
+}
+// 396 | #if sg_mat_count_n >= 4
+if (__param_sg_mat_count_n >= 4) {
+// 397 |         sg_mat_c4_3 = subgroupMatrixMultiplyAccumulate(sg_mat_a4, sg_mat_b3, sg_mat_c4_3);
 ss << __str_158;
-// 426 | #endif
+// 398 | #endif
 }
-// 427 | #if sg_mat_count_n >= 3
-if (__param_sg_mat_count_n >= 3) {
-// 428 |         sg_mat_c6_2 = subgroupMatrixMultiplyAccumulate(sg_mat_a6, sg_mat_b2, sg_mat_c6_2);
+// 399 | #endif
+}
+// 400 | #if sg_mat_count_m >= 6
+if (__param_sg_mat_count_m >= 6) {
+// 401 |         sg_mat_c5_0 = subgroupMatrixMultiplyAccumulate(sg_mat_a5, sg_mat_b0, sg_mat_c5_0);
 ss << __str_159;
-// 429 | #endif
-}
-// 430 | #if sg_mat_count_n >= 4
-if (__param_sg_mat_count_n >= 4) {
-// 431 |         sg_mat_c6_3 = subgroupMatrixMultiplyAccumulate(sg_mat_a6, sg_mat_b3, sg_mat_c6_3);
-ss << __str_160;
-// 432 | #endif
-}
-// 433 | #endif
-}
-// 434 | #if sg_mat_count_m >= 8
-if (__param_sg_mat_count_m >= 8) {
-// 435 |         sg_mat_c7_0 = subgroupMatrixMultiplyAccumulate(sg_mat_a7, sg_mat_b0, sg_mat_c7_0);
-ss << __str_161;
-// 436 | #if sg_mat_count_n >= 2
+// 402 | #if sg_mat_count_n >= 2
 if (__param_sg_mat_count_n >= 2) {
-// 437 |         sg_mat_c7_1 = subgroupMatrixMultiplyAccumulate(sg_mat_a7, sg_mat_b1, sg_mat_c7_1);
-ss << __str_162;
-// 438 | #endif
+// 403 |         sg_mat_c5_1 = subgroupMatrixMultiplyAccumulate(sg_mat_a5, sg_mat_b1, sg_mat_c5_1);
+ss << __str_160;
+// 404 | #endif
 }
-// 439 | #if sg_mat_count_n >= 3
+// 405 | #if sg_mat_count_n >= 3
 if (__param_sg_mat_count_n >= 3) {
-// 440 |         sg_mat_c7_2 = subgroupMatrixMultiplyAccumulate(sg_mat_a7, sg_mat_b2, sg_mat_c7_2);
-ss << __str_163;
-// 441 | #endif
+// 406 |         sg_mat_c5_2 = subgroupMatrixMultiplyAccumulate(sg_mat_a5, sg_mat_b2, sg_mat_c5_2);
+ss << __str_161;
+// 407 | #endif
 }
-// 442 | #if sg_mat_count_n >= 4
+// 408 | #if sg_mat_count_n >= 4
 if (__param_sg_mat_count_n >= 4) {
-// 443 |         sg_mat_c7_3 = subgroupMatrixMultiplyAccumulate(sg_mat_a7, sg_mat_b3, sg_mat_c7_3);
+// 409 |         sg_mat_c5_3 = subgroupMatrixMultiplyAccumulate(sg_mat_a5, sg_mat_b3, sg_mat_c5_3);
+ss << __str_162;
+// 410 | #endif
+}
+// 411 | #endif
+}
+// 412 | #if sg_mat_count_m >= 7
+if (__param_sg_mat_count_m >= 7) {
+// 413 |         sg_mat_c6_0 = subgroupMatrixMultiplyAccumulate(sg_mat_a6, sg_mat_b0, sg_mat_c6_0);
+ss << __str_163;
+// 414 | #if sg_mat_count_n >= 2
+if (__param_sg_mat_count_n >= 2) {
+// 415 |         sg_mat_c6_1 = subgroupMatrixMultiplyAccumulate(sg_mat_a6, sg_mat_b1, sg_mat_c6_1);
 ss << __str_164;
-// 444 | #endif
+// 416 | #endif
 }
-// 445 | #endif
+// 417 | #if sg_mat_count_n >= 3
+if (__param_sg_mat_count_n >= 3) {
+// 418 |         sg_mat_c6_2 = subgroupMatrixMultiplyAccumulate(sg_mat_a6, sg_mat_b2, sg_mat_c6_2);
+ss << __str_165;
+// 419 | #endif
 }
-// 446 |         }
-ss << __str_204;
-// 447 |     }
+// 420 | #if sg_mat_count_n >= 4
+if (__param_sg_mat_count_n >= 4) {
+// 421 |         sg_mat_c6_3 = subgroupMatrixMultiplyAccumulate(sg_mat_a6, sg_mat_b3, sg_mat_c6_3);
+ss << __str_166;
+// 422 | #endif
+}
+// 423 | #endif
+}
+// 424 | #if sg_mat_count_m >= 8
+if (__param_sg_mat_count_m >= 8) {
+// 425 |         sg_mat_c7_0 = subgroupMatrixMultiplyAccumulate(sg_mat_a7, sg_mat_b0, sg_mat_c7_0);
+ss << __str_167;
+// 426 | #if sg_mat_count_n >= 2
+if (__param_sg_mat_count_n >= 2) {
+// 427 |         sg_mat_c7_1 = subgroupMatrixMultiplyAccumulate(sg_mat_a7, sg_mat_b1, sg_mat_c7_1);
+ss << __str_168;
+// 428 | #endif
+}
+// 429 | #if sg_mat_count_n >= 3
+if (__param_sg_mat_count_n >= 3) {
+// 430 |         sg_mat_c7_2 = subgroupMatrixMultiplyAccumulate(sg_mat_a7, sg_mat_b2, sg_mat_c7_2);
+ss << __str_169;
+// 431 | #endif
+}
+// 432 | #if sg_mat_count_n >= 4
+if (__param_sg_mat_count_n >= 4) {
+// 433 |         sg_mat_c7_3 = subgroupMatrixMultiplyAccumulate(sg_mat_a7, sg_mat_b3, sg_mat_c7_3);
+ss << __str_170;
+// 434 | #endif
+}
+// 435 | #endif
+}
+// 436 |         }
+ss << __str_210;
+// 437 |     }
 ss << __str_20;
-// 448 | //
+// 438 | //
 ss << __str_5;
-// 449 | #if tile_k > 0
+// 439 | #if tile_k > 0
 if (__param_tile_k > 0) {
-// 450 |     // Every subgroup must finish reading the staged slices before scratch holds the output.
-// 451 |     workgroupBarrier();
+// 440 |     // Every subgroup must finish reading the staged slices before scratch holds the output.
+// 441 |     workgroupBarrier();
 ss << __str_26;
+// 442 | #endif
+}
+// 443 |     // Store this subgroup's partial results into its split-K slot of scratch,
+// 444 |     // laid out as kSplitK x [kTileM, kTileN] row-major. Offset of block (mi, ni)
+// 445 |     // within a slot = mi * kSgMatM * kTileN + ni * kSgMatN, stride kTileN.
+// 446 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 0 * kSgMatM * kTileN + 0 * kSgMatN, sg_mat_c0_0, kTileN);
+ss << __str_171;
+// 447 | #if sg_mat_count_n >= 2
+if (__param_sg_mat_count_n >= 2) {
+// 448 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 0 * kSgMatM * kTileN + 1 * kSgMatN, sg_mat_c0_1, kTileN);
+ss << __str_172;
+// 449 | #endif
+}
+// 450 | #if sg_mat_count_n >= 3
+if (__param_sg_mat_count_n >= 3) {
+// 451 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 0 * kSgMatM * kTileN + 2 * kSgMatN, sg_mat_c0_2, kTileN);
+ss << __str_173;
 // 452 | #endif
 }
-// 453 |     // Store this subgroup's partial results into its split-K slot of scratch,
-// 454 |     // laid out as kSplitK x [kTileM, kTileN] row-major. Offset of block (mi, ni)
-// 455 |     // within a slot = mi * kSgMatM * kTileN + ni * kSgMatN, stride kTileN.
-// 456 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 0 * kSgMatM * kTileN + 0 * kSgMatN, sg_mat_c0_0, kTileN);
-ss << __str_165;
-// 457 | #if sg_mat_count_n >= 2
-if (__param_sg_mat_count_n >= 2) {
-// 458 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 0 * kSgMatM * kTileN + 1 * kSgMatN, sg_mat_c0_1, kTileN);
-ss << __str_166;
-// 459 | #endif
-}
-// 460 | #if sg_mat_count_n >= 3
-if (__param_sg_mat_count_n >= 3) {
-// 461 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 0 * kSgMatM * kTileN + 2 * kSgMatN, sg_mat_c0_2, kTileN);
-ss << __str_167;
-// 462 | #endif
-}
-// 463 | #if sg_mat_count_n >= 4
+// 453 | #if sg_mat_count_n >= 4
 if (__param_sg_mat_count_n >= 4) {
-// 464 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 0 * kSgMatM * kTileN + 3 * kSgMatN, sg_mat_c0_3, kTileN);
-ss << __str_168;
-// 465 | #endif
-}
-// 466 | #if sg_mat_count_m >= 2
-if (__param_sg_mat_count_m >= 2) {
-// 467 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 1 * kSgMatM * kTileN + 0 * kSgMatN, sg_mat_c1_0, kTileN);
-ss << __str_169;
-// 468 | #if sg_mat_count_n >= 2
-if (__param_sg_mat_count_n >= 2) {
-// 469 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 1 * kSgMatM * kTileN + 1 * kSgMatN, sg_mat_c1_1, kTileN);
-ss << __str_170;
-// 470 | #endif
-}
-// 471 | #if sg_mat_count_n >= 3
-if (__param_sg_mat_count_n >= 3) {
-// 472 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 1 * kSgMatM * kTileN + 2 * kSgMatN, sg_mat_c1_2, kTileN);
-ss << __str_171;
-// 473 | #endif
-}
-// 474 | #if sg_mat_count_n >= 4
-if (__param_sg_mat_count_n >= 4) {
-// 475 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 1 * kSgMatM * kTileN + 3 * kSgMatN, sg_mat_c1_3, kTileN);
-ss << __str_172;
-// 476 | #endif
-}
-// 477 | #endif
-}
-// 478 | #if sg_mat_count_m >= 3
-if (__param_sg_mat_count_m >= 3) {
-// 479 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 2 * kSgMatM * kTileN + 0 * kSgMatN, sg_mat_c2_0, kTileN);
-ss << __str_173;
-// 480 | #if sg_mat_count_n >= 2
-if (__param_sg_mat_count_n >= 2) {
-// 481 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 2 * kSgMatM * kTileN + 1 * kSgMatN, sg_mat_c2_1, kTileN);
+// 454 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 0 * kSgMatM * kTileN + 3 * kSgMatN, sg_mat_c0_3, kTileN);
 ss << __str_174;
-// 482 | #endif
+// 455 | #endif
 }
-// 483 | #if sg_mat_count_n >= 3
-if (__param_sg_mat_count_n >= 3) {
-// 484 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 2 * kSgMatM * kTileN + 2 * kSgMatN, sg_mat_c2_2, kTileN);
+// 456 | #if sg_mat_count_m >= 2
+if (__param_sg_mat_count_m >= 2) {
+// 457 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 1 * kSgMatM * kTileN + 0 * kSgMatN, sg_mat_c1_0, kTileN);
 ss << __str_175;
-// 485 | #endif
-}
-// 486 | #if sg_mat_count_n >= 4
-if (__param_sg_mat_count_n >= 4) {
-// 487 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 2 * kSgMatM * kTileN + 3 * kSgMatN, sg_mat_c2_3, kTileN);
+// 458 | #if sg_mat_count_n >= 2
+if (__param_sg_mat_count_n >= 2) {
+// 459 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 1 * kSgMatM * kTileN + 1 * kSgMatN, sg_mat_c1_1, kTileN);
 ss << __str_176;
-// 488 | #endif
+// 460 | #endif
 }
-// 489 | #endif
-}
-// 490 | #if sg_mat_count_m >= 4
-if (__param_sg_mat_count_m >= 4) {
-// 491 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 3 * kSgMatM * kTileN + 0 * kSgMatN, sg_mat_c3_0, kTileN);
+// 461 | #if sg_mat_count_n >= 3
+if (__param_sg_mat_count_n >= 3) {
+// 462 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 1 * kSgMatM * kTileN + 2 * kSgMatN, sg_mat_c1_2, kTileN);
 ss << __str_177;
-// 492 | #if sg_mat_count_n >= 2
-if (__param_sg_mat_count_n >= 2) {
-// 493 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 3 * kSgMatM * kTileN + 1 * kSgMatN, sg_mat_c3_1, kTileN);
+// 463 | #endif
+}
+// 464 | #if sg_mat_count_n >= 4
+if (__param_sg_mat_count_n >= 4) {
+// 465 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 1 * kSgMatM * kTileN + 3 * kSgMatN, sg_mat_c1_3, kTileN);
 ss << __str_178;
-// 494 | #endif
+// 466 | #endif
 }
-// 495 | #if sg_mat_count_n >= 3
-if (__param_sg_mat_count_n >= 3) {
-// 496 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 3 * kSgMatM * kTileN + 2 * kSgMatN, sg_mat_c3_2, kTileN);
+// 467 | #endif
+}
+// 468 | #if sg_mat_count_m >= 3
+if (__param_sg_mat_count_m >= 3) {
+// 469 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 2 * kSgMatM * kTileN + 0 * kSgMatN, sg_mat_c2_0, kTileN);
 ss << __str_179;
-// 497 | #endif
-}
-// 498 | #if sg_mat_count_n >= 4
-if (__param_sg_mat_count_n >= 4) {
-// 499 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 3 * kSgMatM * kTileN + 3 * kSgMatN, sg_mat_c3_3, kTileN);
+// 470 | #if sg_mat_count_n >= 2
+if (__param_sg_mat_count_n >= 2) {
+// 471 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 2 * kSgMatM * kTileN + 1 * kSgMatN, sg_mat_c2_1, kTileN);
 ss << __str_180;
-// 500 | #endif
+// 472 | #endif
 }
-// 501 | #endif
-}
-// 502 | #if sg_mat_count_m >= 5
-if (__param_sg_mat_count_m >= 5) {
-// 503 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 4 * kSgMatM * kTileN + 0 * kSgMatN, sg_mat_c4_0, kTileN);
+// 473 | #if sg_mat_count_n >= 3
+if (__param_sg_mat_count_n >= 3) {
+// 474 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 2 * kSgMatM * kTileN + 2 * kSgMatN, sg_mat_c2_2, kTileN);
 ss << __str_181;
-// 504 | #if sg_mat_count_n >= 2
-if (__param_sg_mat_count_n >= 2) {
-// 505 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 4 * kSgMatM * kTileN + 1 * kSgMatN, sg_mat_c4_1, kTileN);
+// 475 | #endif
+}
+// 476 | #if sg_mat_count_n >= 4
+if (__param_sg_mat_count_n >= 4) {
+// 477 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 2 * kSgMatM * kTileN + 3 * kSgMatN, sg_mat_c2_3, kTileN);
 ss << __str_182;
-// 506 | #endif
+// 478 | #endif
 }
-// 507 | #if sg_mat_count_n >= 3
-if (__param_sg_mat_count_n >= 3) {
-// 508 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 4 * kSgMatM * kTileN + 2 * kSgMatN, sg_mat_c4_2, kTileN);
+// 479 | #endif
+}
+// 480 | #if sg_mat_count_m >= 4
+if (__param_sg_mat_count_m >= 4) {
+// 481 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 3 * kSgMatM * kTileN + 0 * kSgMatN, sg_mat_c3_0, kTileN);
 ss << __str_183;
-// 509 | #endif
-}
-// 510 | #if sg_mat_count_n >= 4
-if (__param_sg_mat_count_n >= 4) {
-// 511 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 4 * kSgMatM * kTileN + 3 * kSgMatN, sg_mat_c4_3, kTileN);
+// 482 | #if sg_mat_count_n >= 2
+if (__param_sg_mat_count_n >= 2) {
+// 483 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 3 * kSgMatM * kTileN + 1 * kSgMatN, sg_mat_c3_1, kTileN);
 ss << __str_184;
-// 512 | #endif
+// 484 | #endif
 }
-// 513 | #endif
-}
-// 514 | #if sg_mat_count_m >= 6
-if (__param_sg_mat_count_m >= 6) {
-// 515 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 5 * kSgMatM * kTileN + 0 * kSgMatN, sg_mat_c5_0, kTileN);
+// 485 | #if sg_mat_count_n >= 3
+if (__param_sg_mat_count_n >= 3) {
+// 486 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 3 * kSgMatM * kTileN + 2 * kSgMatN, sg_mat_c3_2, kTileN);
 ss << __str_185;
-// 516 | #if sg_mat_count_n >= 2
-if (__param_sg_mat_count_n >= 2) {
-// 517 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 5 * kSgMatM * kTileN + 1 * kSgMatN, sg_mat_c5_1, kTileN);
+// 487 | #endif
+}
+// 488 | #if sg_mat_count_n >= 4
+if (__param_sg_mat_count_n >= 4) {
+// 489 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 3 * kSgMatM * kTileN + 3 * kSgMatN, sg_mat_c3_3, kTileN);
 ss << __str_186;
-// 518 | #endif
+// 490 | #endif
 }
-// 519 | #if sg_mat_count_n >= 3
-if (__param_sg_mat_count_n >= 3) {
-// 520 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 5 * kSgMatM * kTileN + 2 * kSgMatN, sg_mat_c5_2, kTileN);
+// 491 | #endif
+}
+// 492 | #if sg_mat_count_m >= 5
+if (__param_sg_mat_count_m >= 5) {
+// 493 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 4 * kSgMatM * kTileN + 0 * kSgMatN, sg_mat_c4_0, kTileN);
 ss << __str_187;
-// 521 | #endif
-}
-// 522 | #if sg_mat_count_n >= 4
-if (__param_sg_mat_count_n >= 4) {
-// 523 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 5 * kSgMatM * kTileN + 3 * kSgMatN, sg_mat_c5_3, kTileN);
+// 494 | #if sg_mat_count_n >= 2
+if (__param_sg_mat_count_n >= 2) {
+// 495 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 4 * kSgMatM * kTileN + 1 * kSgMatN, sg_mat_c4_1, kTileN);
 ss << __str_188;
-// 524 | #endif
+// 496 | #endif
 }
-// 525 | #endif
-}
-// 526 | #if sg_mat_count_m >= 7
-if (__param_sg_mat_count_m >= 7) {
-// 527 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 6 * kSgMatM * kTileN + 0 * kSgMatN, sg_mat_c6_0, kTileN);
+// 497 | #if sg_mat_count_n >= 3
+if (__param_sg_mat_count_n >= 3) {
+// 498 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 4 * kSgMatM * kTileN + 2 * kSgMatN, sg_mat_c4_2, kTileN);
 ss << __str_189;
-// 528 | #if sg_mat_count_n >= 2
-if (__param_sg_mat_count_n >= 2) {
-// 529 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 6 * kSgMatM * kTileN + 1 * kSgMatN, sg_mat_c6_1, kTileN);
+// 499 | #endif
+}
+// 500 | #if sg_mat_count_n >= 4
+if (__param_sg_mat_count_n >= 4) {
+// 501 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 4 * kSgMatM * kTileN + 3 * kSgMatN, sg_mat_c4_3, kTileN);
 ss << __str_190;
-// 530 | #endif
+// 502 | #endif
 }
-// 531 | #if sg_mat_count_n >= 3
-if (__param_sg_mat_count_n >= 3) {
-// 532 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 6 * kSgMatM * kTileN + 2 * kSgMatN, sg_mat_c6_2, kTileN);
+// 503 | #endif
+}
+// 504 | #if sg_mat_count_m >= 6
+if (__param_sg_mat_count_m >= 6) {
+// 505 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 5 * kSgMatM * kTileN + 0 * kSgMatN, sg_mat_c5_0, kTileN);
 ss << __str_191;
-// 533 | #endif
-}
-// 534 | #if sg_mat_count_n >= 4
-if (__param_sg_mat_count_n >= 4) {
-// 535 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 6 * kSgMatM * kTileN + 3 * kSgMatN, sg_mat_c6_3, kTileN);
-ss << __str_192;
-// 536 | #endif
-}
-// 537 | #endif
-}
-// 538 | #if sg_mat_count_m >= 8
-if (__param_sg_mat_count_m >= 8) {
-// 539 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 7 * kSgMatM * kTileN + 0 * kSgMatN, sg_mat_c7_0, kTileN);
-ss << __str_193;
-// 540 | #if sg_mat_count_n >= 2
+// 506 | #if sg_mat_count_n >= 2
 if (__param_sg_mat_count_n >= 2) {
-// 541 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 7 * kSgMatM * kTileN + 1 * kSgMatN, sg_mat_c7_1, kTileN);
-ss << __str_194;
-// 542 | #endif
+// 507 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 5 * kSgMatM * kTileN + 1 * kSgMatN, sg_mat_c5_1, kTileN);
+ss << __str_192;
+// 508 | #endif
 }
-// 543 | #if sg_mat_count_n >= 3
+// 509 | #if sg_mat_count_n >= 3
 if (__param_sg_mat_count_n >= 3) {
-// 544 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 7 * kSgMatM * kTileN + 2 * kSgMatN, sg_mat_c7_2, kTileN);
-ss << __str_195;
-// 545 | #endif
+// 510 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 5 * kSgMatM * kTileN + 2 * kSgMatN, sg_mat_c5_2, kTileN);
+ss << __str_193;
+// 511 | #endif
 }
-// 546 | #if sg_mat_count_n >= 4
+// 512 | #if sg_mat_count_n >= 4
 if (__param_sg_mat_count_n >= 4) {
-// 547 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 7 * kSgMatM * kTileN + 3 * kSgMatN, sg_mat_c7_3, kTileN);
+// 513 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 5 * kSgMatM * kTileN + 3 * kSgMatN, sg_mat_c5_3, kTileN);
+ss << __str_194;
+// 514 | #endif
+}
+// 515 | #endif
+}
+// 516 | #if sg_mat_count_m >= 7
+if (__param_sg_mat_count_m >= 7) {
+// 517 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 6 * kSgMatM * kTileN + 0 * kSgMatN, sg_mat_c6_0, kTileN);
+ss << __str_195;
+// 518 | #if sg_mat_count_n >= 2
+if (__param_sg_mat_count_n >= 2) {
+// 519 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 6 * kSgMatM * kTileN + 1 * kSgMatN, sg_mat_c6_1, kTileN);
 ss << __str_196;
-// 548 | #endif
+// 520 | #endif
 }
-// 549 | #endif
-}
-// 550 | //
-// 551 | #if tile_k > 0
-if (__param_tile_k > 0) {
-// 552 |     // The barrier makes every cell visible before all threads write out the tile.
-// 553 |     workgroupBarrier();
-ss << __str_26;
-// 554 |     for (var i: u32 = local_idx; i < kTileM * kTileN; i = i + kWorkgroupSize) {
-ss << __str_281;
-// 555 |         let global_m = m_tile_start + i / kTileN;
-ss << __str_282;
-// 556 |         let global_n = n_tile_start + i % kTileN;
-ss << __str_283;
-// 557 |         if (global_m < uniforms.M && global_n < uniforms.N) {
-ss << __str_284;
-// 558 |             write_output(out_batch_offset + global_m * uniforms.N + global_n, global_n,
-ss << __str_285;
-// 559 |                          output_value_t(scratch[i]));
-ss << __str_286;
-// 560 |         }
-ss << __str_204;
-// 561 |     }
-ss << __str_20;
-// 562 | #else
-} else {
-// 563 | #if split_k >= 2
-if (__param_split_k >= 2) {
-// 564 |     // Make all subgroups' partial tiles visible before the reduction.
-// 565 |     workgroupBarrier();
-ss << __str_26;
-// 566 | //
-ss << __str_5;
-// 567 |     // Sum pass: a single subgroup reduces the kSplitK partial [kTileM, kTileN]
-// 568 |     // tiles into slot 0 of scratch. Each lane owns a strided set of element
-// 569 |     // positions and sums that position across all kSplitK slots. Writing slot 0
-// 570 |     // is safe: a position is only overwritten by the same lane that already read
-// 571 |     // it as the slot-0 term of its own sum.
-// 572 |     if (sg_index == 0u) {
+// 521 | #if sg_mat_count_n >= 3
+if (__param_sg_mat_count_n >= 3) {
+// 522 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 6 * kSgMatM * kTileN + 2 * kSgMatN, sg_mat_c6_2, kTileN);
 ss << __str_197;
-// 573 |         for (var idx: u32 = sg_lane; idx < kTileM * kTileN; idx = idx + kSubgroupSize) {
+// 523 | #endif
+}
+// 524 | #if sg_mat_count_n >= 4
+if (__param_sg_mat_count_n >= 4) {
+// 525 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 6 * kSgMatM * kTileN + 3 * kSgMatN, sg_mat_c6_3, kTileN);
 ss << __str_198;
-// 574 |             var acc: f16 = f16(0);
+// 526 | #endif
+}
+// 527 | #endif
+}
+// 528 | #if sg_mat_count_m >= 8
+if (__param_sg_mat_count_m >= 8) {
+// 529 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 7 * kSgMatM * kTileN + 0 * kSgMatN, sg_mat_c7_0, kTileN);
 ss << __str_199;
-// 575 |             for (var s: u32 = 0; s < kSplitK; s++) {
+// 530 | #if sg_mat_count_n >= 2
+if (__param_sg_mat_count_n >= 2) {
+// 531 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 7 * kSgMatM * kTileN + 1 * kSgMatN, sg_mat_c7_1, kTileN);
 ss << __str_200;
-// 576 |                 acc += scratch[s * kTileM * kTileN + idx];
+// 532 | #endif
+}
+// 533 | #if sg_mat_count_n >= 3
+if (__param_sg_mat_count_n >= 3) {
+// 534 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 7 * kSgMatM * kTileN + 2 * kSgMatN, sg_mat_c7_2, kTileN);
 ss << __str_201;
-// 577 |             }
+// 535 | #endif
+}
+// 536 | #if sg_mat_count_n >= 4
+if (__param_sg_mat_count_n >= 4) {
+// 537 |     subgroupMatrixStore<row_major>(&scratch, sg_scratch_base + 7 * kSgMatM * kTileN + 3 * kSgMatN, sg_mat_c7_3, kTileN);
 ss << __str_202;
-// 578 |             scratch[idx] = acc;
-ss << __str_203;
-// 579 |         }
-ss << __str_204;
-// 580 |     }
-ss << __str_20;
-// 581 |     // Publish the summed tile (slot 0) to every subgroup for the write-out pass.
-ss << __str_5;
-// 582 |     workgroupBarrier();
+// 538 | #endif
+}
+// 539 | #endif
+}
+// 540 | //
+// 541 | #if tile_k > 0
+if (__param_tile_k > 0) {
+// 542 |     // The barrier makes every cell visible before all threads write out the tile.
+// 543 |     workgroupBarrier();
 ss << __str_26;
-// 583 | #endif
-}
-// 584 | //
-// 585 |     // Write-out pass: every subgroup writes out whole M-rows from the summed tile
-// 586 |     // in slot 0, striding by kSplitK subgroups (subgroup sg_index handles rows
-// 587 |     // sg_index, sg_index + kSplitK, ...). The subgroup's lanes cooperate on a
-// 588 |     // row's N elements (strided by the subgroup size). Rows and columns before the
-// 589 |     // unshifted tile origin belong to the previous tile and are skipped, so a
-// 590 |     // shifted tile never writes the same output element twice; M and N are
-// 591 |     // bounds-checked so non-multiple dimensions only write valid data.
-// 592 |     let n_skip = n_tile_start - global_base_n;
-ss << __str_205;
-// 593 |     let n_count = min(kTileN, uniforms.N - global_base_n);
-ss << __str_206;
-// 594 |     for (var r: u32 = sg_index; r < kTileM; r = r + kSplitK) {
-ss << __str_207;
-// 595 |         let global_m = m_base + r;
-ss << __str_208;
-// 596 |         if (global_m >= m_tile_start && global_m < uniforms.M) {
-ss << __str_209;
-// 597 |             let scratch_base = r * kTileN;
+// 544 |     for (var i: u32 = local_idx; i < kTileM * kTileN; i = i + kWorkgroupSize) {
+ss << __str_293;
+// 545 |         let global_m = m_tile_start + i / kTileN;
+ss << __str_294;
+// 546 |         let global_n = n_tile_start + i % kTileN;
+ss << __str_295;
+// 547 |         if (global_m < uniforms.M && global_n < uniforms.N) {
+ss << __str_296;
+// 548 |             write_output(out_batch_offset + global_m * uniforms.N + global_n, global_n,
+ss << __str_335;
+// 549 |                          output_value_t(scratch[i]));
+ss << __str_336;
+// 550 |         }
 ss << __str_210;
-// 598 |             let out_base = out_batch_offset + global_m * uniforms.N + global_base_n;
-ss << __str_287;
-// 599 |             for (var i: u32 = sg_lane + n_skip; i < n_count; i = i + kSubgroupSize) {
-ss << __str_212;
-// 600 |                 write_output(out_base + i, global_base_n + i,
-ss << __str_288;
-// 601 |                              output_value_t(scratch[scratch_base + i]));
-ss << __str_289;
-// 602 |             }
-ss << __str_202;
-// 603 |         }
-ss << __str_204;
-// 604 |     }
+// 551 |     }
 ss << __str_20;
-// 605 | #endif
+// 552 | #else
+} else {
+// 553 | #if split_k >= 2
+if (__param_split_k >= 2) {
+// 554 |     // Make all subgroups' partial tiles visible before the reduction.
+// 555 |     workgroupBarrier();
+ss << __str_26;
+// 556 | //
+ss << __str_5;
+// 557 |     // Sum pass: a single subgroup reduces the kSplitK partial [kTileM, kTileN]
+// 558 |     // tiles into slot 0 of scratch. Each lane owns a strided set of element
+// 559 |     // positions and sums that position across all kSplitK slots. Writing slot 0
+// 560 |     // is safe: a position is only overwritten by the same lane that already read
+// 561 |     // it as the slot-0 term of its own sum.
+// 562 |     if (sg_index == 0u) {
+ss << __str_203;
+// 563 |         for (var idx: u32 = sg_lane; idx < kTileM * kTileN; idx = idx + kSubgroupSize) {
+ss << __str_204;
+// 564 |             var acc: f16 = f16(0);
+ss << __str_205;
+// 565 |             for (var s: u32 = 0; s < kSplitK; s++) {
+ss << __str_206;
+// 566 |                 acc += scratch[s * kTileM * kTileN + idx];
+ss << __str_207;
+// 567 |             }
+ss << __str_208;
+// 568 |             scratch[idx] = acc;
+ss << __str_209;
+// 569 |         }
+ss << __str_210;
+// 570 |     }
+ss << __str_20;
+// 571 |     // Publish the summed tile (slot 0) to every subgroup for the write-out pass.
+ss << __str_5;
+// 572 |     workgroupBarrier();
+ss << __str_26;
+// 573 | #endif
 }
-// 606 | }  // MAIN
+// 574 | //
+// 575 |     // Write-out pass: every subgroup writes out whole M-rows from the summed tile
+// 576 |     // in slot 0, striding by kSplitK subgroups (subgroup sg_index handles rows
+// 577 |     // sg_index, sg_index + kSplitK, ...). The subgroup's lanes cooperate on a
+// 578 |     // row's N elements (strided by the subgroup size). Rows and columns before the
+// 579 |     // unshifted tile origin belong to the previous tile and are skipped, so a
+// 580 |     // shifted tile never writes the same output element twice; M and N are
+// 581 |     // bounds-checked so non-multiple dimensions only write valid data.
+// 582 |     let n_skip = n_tile_start - global_base_n;
+ss << __str_211;
+// 583 |     let n_count = min(kTileN, uniforms.N - global_base_n);
+ss << __str_212;
+// 584 |     for (var r: u32 = sg_index; r < kTileM; r = r + kSplitK) {
+ss << __str_213;
+// 585 |         let global_m = m_base + r;
+ss << __str_214;
+// 586 |         if (global_m >= m_tile_start && global_m < uniforms.M) {
+ss << __str_215;
+// 587 |             let scratch_base = r * kTileN;
+ss << __str_216;
+// 588 |             let out_base = out_batch_offset + global_m * uniforms.N + global_base_n;
+ss << __str_337;
+// 589 |             for (var i: u32 = sg_lane + n_skip; i < n_count; i = i + kSubgroupSize) {
+ss << __str_218;
+// 590 |                 write_output(out_base + i, global_base_n + i,
+ss << __str_338;
+// 591 |                              output_value_t(scratch[scratch_base + i]));
+ss << __str_339;
+// 592 |             }
+ss << __str_208;
+// 593 |         }
+ss << __str_210;
+// 594 |     }
+ss << __str_20;
+// 595 | #endif
+}
+// 596 | }  // MAIN
 MainFunctionEnd();
 ss << __str_5;
-// 607 |
+// 597 |
 
 
   return Status::OK();
