@@ -1718,6 +1718,8 @@ class TestChunkedSwigluGateOrder(unittest.TestCase):
 
     @parameterized.expand(itertools.product([TensorProto.FLOAT16, TensorProto.BFLOAT16], [1, 65], [False, True]))
     def test_chunked_gate_first(self, onnx_dtype, rows, deterministic):
+        if onnx_dtype == TensorProto.BFLOAT16 and not has_bf16_moe():
+            self.skipTest("BF16 MoE requires CUDA compute capability 8.0 or later")
         hidden, inter, experts = 64, 128, 2
         dtype = onnx_to_torch_type_map[onnx_dtype]
         torch.manual_seed(0)
