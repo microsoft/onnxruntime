@@ -600,12 +600,13 @@ Status WebGpuContext::Wait(wgpu::Future f) {
   const auto profile_start = StartCpuProfileEvent();
 #if defined(__EMSCRIPTEN__)
   // A browser may never settle a pending GPU promise (mapAsync, onSubmittedWorkDone, ...) once the device is lost, for
-  // example when its GPU process crashes. Wake up now and then to check for that, so that the wait fails instead of
-  // hanging forever. (Passing the device lost future to WaitAny would leak: each call adds a reaction to its promise,
-  // which lives as long as the device.) The loss of an imported JS device is not reported here.
+  // example when its GPU process crashes. Check for that before waiting and wake up now and then to check again, so
+  // that the wait fails instead of hanging forever. (Passing the device lost future to WaitAny would leak: each call
+  // adds a reaction to its promise, which lives as long as the device.) The loss of an imported JS device is not
+  // reported here.
   constexpr uint64_t kDeviceLostCheckIntervalNs = 1'000'000'000;
-  auto status = instance_.WaitAny(f, kDeviceLostCheckIntervalNs);
-  while (status == wgpu::WaitStatus::TimedOut) {
+  wgpu::WaitStatus status;
+  do {
     {
       std::lock_guard<std::mutex> lock{device_error_state_->mutex};
       if (!device_error_state_->lost_status.IsOK()) {
@@ -615,7 +616,7 @@ Status WebGpuContext::Wait(wgpu::Future f) {
       }
     }
     status = instance_.WaitAny(f, kDeviceLostCheckIntervalNs);
-  }
+  } while (status == wgpu::WaitStatus::TimedOut);
 #else
   auto status = instance_.WaitAny(f, UINT64_MAX);
 #endif
