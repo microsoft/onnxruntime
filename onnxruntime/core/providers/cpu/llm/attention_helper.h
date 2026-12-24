@@ -29,7 +29,8 @@ inline Status ComputeOutputShapeForAttention(
     TensorShape& present_key_shape,
     TensorShape& present_value_shape,
     TensorShape& output_qk_shape,
-    bool skip_nonpad_data_validation = false) {
+    bool skip_nonpad_data_validation = false,
+    bool allow_q_sequence_broadcast = false) {
   ORT_ENFORCE(Q != nullptr && K != nullptr && V != nullptr,
               "Q, K, and V inputs must not be null");
   int q_dims = onnxruntime::narrow<int>(Q->Shape().NumDimensions());
@@ -55,6 +56,15 @@ inline Status ComputeOutputShapeForAttention(
   ORT_ENFORCE(parameters.batch_size > 0, "Batch size must be greater than 0");
   ORT_ENFORCE(attn_mask == nullptr || (attn_mask->Shape().NumDimensions() >= 2 && attn_mask->Shape().NumDimensions() <= 4), "attn_mask must be 2D or 3D or 4D tensor");
 
+  // The second-to-last dimension of attn_mask must be q_sequence_length, or 1 if the kernel can broadcast it.
+  const auto is_valid_mask_q_dim = [&](int64_t q_sequence_length) {
+    if (attn_mask == nullptr) {
+      return true;
+    }
+    const int64_t mask_q_dim = attn_mask->Shape()[attn_mask->Shape().NumDimensions() - 2];
+    return mask_q_dim == q_sequence_length || (allow_q_sequence_broadcast && mask_q_dim == 1);
+  };
+
   if (q_dims == 4) {
     // 4D
     parameters.kv_num_heads = kv_num_heads > 0 ? kv_num_heads : onnxruntime::narrow<int>(K->Shape()[1]);  // K.shape[1] or V.shape[1] (4D)
@@ -67,7 +77,7 @@ inline Status ComputeOutputShapeForAttention(
     ORT_ENFORCE(parameters.q_num_heads == onnxruntime::narrow<int>(Q->Shape()[1]), "q_num_heads different from Q.shape[1]");
     ORT_ENFORCE(Q->Shape()[3] == K->Shape()[3], "inconsistent head_size");
     ORT_ENFORCE(K->Shape()[2] == V->Shape()[2], "inconsistent kv_sequence_length");
-    ORT_ENFORCE(attn_mask == nullptr || attn_mask->Shape()[attn_mask->Shape().NumDimensions() - 2] == Q->Shape()[2], "inconsistent q_sequence_length (between attn_mask and Q)");
+    ORT_ENFORCE(is_valid_mask_q_dim(Q->Shape()[2]), "inconsistent q_sequence_length (between attn_mask and Q)");
 
     // From shapes
     parameters.transpose_output = false;                                      // whether to transpose the input/output with permutation (0, 2, 1, 3)
@@ -97,11 +107,7 @@ inline Status ComputeOutputShapeForAttention(
     parameters.transpose_output = true;  // whether to transpose the input/output with permutation (0, 2, 1, 3)
     parameters.q_sequence_length = onnxruntime::narrow<int>(Q->Shape()[1]);
 
-    // Validate mask second-to-last dim matches q_sequence_length (same check as 4D path).
-    // For 2D mask [A, B]: A must equal q_seq. For 3D mask [A, B, C]: B must equal q_seq.
-    ORT_ENFORCE(attn_mask == nullptr ||
-                    attn_mask->Shape()[attn_mask->Shape().NumDimensions() - 2] == Q->Shape()[1],
-                "inconsistent q_sequence_length (between attn_mask and Q)");
+    ORT_ENFORCE(is_valid_mask_q_dim(Q->Shape()[1]), "inconsistent q_sequence_length (between attn_mask and Q)");
 
     parameters.head_size = onnxruntime::narrow<int>(Q->Shape()[2]) / parameters.q_num_heads;
     parameters.kv_sequence_length = onnxruntime::narrow<int>(K->Shape()[1]);
