@@ -468,30 +468,32 @@ def _has_w8a8_device(default_min_m=False):
     return capability[0] == 12 or capability == (8, 9)
 
 
-def _create_w8a8_session(target, n, k, weights, scale_bits, accuracy_level, option):
+def _create_w8a8_session(
+    target, n, k, weights, scale_bits, accuracy_level, option, bits=8, activation_type=TensorProto.BFLOAT16
+):
     node = helper.make_node(
         "MatMulNBits",
-        ["A_bf16", "B", "scales"],
-        ["Y_bf16"],
+        ["A_16", "B", "scales"],
+        ["Y_16"],
         domain="com.microsoft",
         N=n,
         K=k,
-        bits=8,
+        bits=bits,
         block_size=BLOCK_SIZE,
         accuracy_level=accuracy_level,
     )
     graph = helper.make_graph(
         [
-            helper.make_node("Cast", ["A"], ["A_bf16"], to=TensorProto.BFLOAT16),
+            helper.make_node("Cast", ["A"], ["A_16"], to=activation_type),
             node,
-            helper.make_node("Cast", ["Y_bf16"], ["Y"], to=TensorProto.FLOAT),
+            helper.make_node("Cast", ["Y_16"], ["Y"], to=TensorProto.FLOAT),
         ],
         "w8a8_prefill",
         [helper.make_tensor_value_info("A", TensorProto.FLOAT, ["M", k])],
         [helper.make_tensor_value_info("Y", TensorProto.FLOAT, ["M", n])],
         [
             helper.make_tensor("B", TensorProto.UINT8, list(weights.shape), weights.tobytes(), raw=True),
-            helper.make_tensor("scales", TensorProto.BFLOAT16, list(scale_bits.shape), scale_bits.tobytes(), raw=True),
+            helper.make_tensor("scales", activation_type, list(scale_bits.shape), scale_bits.tobytes(), raw=True),
         ],
     )
     model = helper.make_model(
@@ -545,7 +547,90 @@ def _w8a8_worker(cases, default_min_m=False):
         print(f"REJECTED {e}", flush=True)
 
 
+W8A8_FUSED_ENV = "ORT_FPA_INTB_W8A8_FUSED"
+W8A8_FUSED_RECEIPT = f"{W8A8_RECEIPT} fused"
+W8A8_NOT_FUSED_RECEIPT = "no fused kernel in this build"
+# (N, K, rows). Partial tiles of 256 rows x 128 columns, tiles that two or many thread blocks share, and more rows than
+# one launch takes for K = 4096.
+W8A8_FUSED_SHAPES = (
+    (128, 8192, (64, 256, 600)),
+    (320, 512, (64, 700, 4099)),
+    (2048, 4096, (512, 8200)),
+    (12352, 2048, (1500,)),
+)
+
+
+def _w8a8_fused_worker():
+    """The fused kernel of SM 12.x has the result bits of the cuBLAS route, for 8-bit and for 4-bit weights."""
+    target = _cuda_target()
+    if target is None or not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12:
+        print("SKIP", flush=True)
+        return
+    rng = np.random.default_rng(20261223)
+
+    def create(fused, *args, **kwargs):
+        os.environ[W8A8_FUSED_ENV] = fused
+        return _create_w8a8_session(target, *args, **kwargs)
+
+    for n, k, all_rows in W8A8_FUSED_SHAPES:
+        blocks = k // BLOCK_SIZE
+        magnitudes = rng.uniform(0.002, 0.02, (n, blocks)) * rng.choice((-1.0, 1.0), (n, blocks))
+        bytes8 = rng.integers(0, 256, (n, blocks, BLOCK_SIZE), dtype=np.uint8)
+        nibbles = rng.integers(0, 16, (n, blocks, BLOCK_SIZE), dtype=np.uint8)
+        bytes4 = nibbles[..., ::2] | (nibbles[..., 1::2] << 4)
+        for activation_type in (TensorProto.BFLOAT16, TensorProto.FLOAT16):
+            if activation_type == TensorProto.BFLOAT16:
+                scale_bits = _bf16_values(magnitudes)[1]
+            else:
+                scale_bits = magnitudes.astype(np.float16)
+            common = (n, k), (scale_bits, 0), {"activation_type": activation_type}
+            for label, weights, reference_weights, bits, option in (
+                ("int8", bytes8, bytes8, 8, "1"),
+                ("int4", bytes4, nibbles + 120, 4, "2"),  # the reference has the same values as 8-bit weights
+            ):
+                shape, scale_args, kwargs = common
+                print(f"CASE {label} {n}x{k} {activation_type}", flush=True)
+                fused = create("1", *shape, weights, *scale_args, option, bits=bits, **kwargs)
+                reference = create("0", *shape, reference_weights, *scale_args, "1", **kwargs)
+                for m in all_rows:
+                    a = _bf16_values(rng.standard_normal((m, k)))[0]
+                    a[m // 2] = 0
+                    np.testing.assert_array_equal(fused.run(None, {"A": a})[0], reference.run(None, {"A": a})[0])
+    # 4-bit weights do not take the route without the option value "2".
+    print("CASE int4 option 1", flush=True)
+    session = create("1", *common[0], bytes4, *common[1], "1", bits=4, **common[2])
+    session.run(None, {"A": a})
+    print("DONE", flush=True)
+
+
 class TestMatMulNBitsW8A8Prefill(unittest.TestCase):
+    def test_w8a8_fused_kernel_matches_cublas(self):
+        env = os.environ.copy()
+        env.update({"ORT_FPA_INTB_DEBUG": "1", "ORT_FPA_INTB_W8A8_MIN_M": str(W8A8_MIN_M)})
+        env.pop(W8A8_ENV, None)
+        package_root = str(Path(ort.__file__).resolve().parent.parent)
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, [package_root, env.get("PYTHONPATH")]))
+        result = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), "--w8a8-fused-worker"],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout[-4000:] + result.stderr[-6000:])
+        if "SKIP" in result.stdout.splitlines():
+            self.skipTest("requires an SM 12.x CUDA device")
+        self.assertIn("DONE", result.stdout)
+        if W8A8_NOT_FUSED_RECEIPT in result.stdout:
+            self.skipTest("the build has no fused W8A8 kernel for this device")
+        cases = result.stdout.split("CASE ")[1:]
+        self.assertEqual(len(cases), 4 * len(W8A8_FUSED_SHAPES) + 1)
+        for case, (_, _, rows) in zip(cases[:-1], [s for s in W8A8_FUSED_SHAPES for _ in range(4)], strict=True):
+            # One receipt of each route per row count.
+            self.assertEqual(case.count(W8A8_FUSED_RECEIPT), len(rows), case)
+            self.assertEqual(case.count(W8A8_RECEIPT), 2 * len(rows), case)
+        self.assertNotIn(W8A8_RECEIPT, cases[-1])
+
     def _run_w8a8_subprocess(self, worker_arg, min_m, cases):
         # Run in a subprocess so the dispatch receipts (ORT_FPA_INTB_DEBUG) written to stdout can be inspected.
         env = os.environ.copy()
@@ -598,5 +683,7 @@ if __name__ == "__main__":
         _w8a8_worker(W8A8_CASES)
     elif sys.argv[1:] == ["--w8a8-worker-default-min-m"]:
         _w8a8_worker(W8A8_DEFAULT_MIN_M_CASES, default_min_m=True)
+    elif sys.argv[1:] == ["--w8a8-fused-worker"]:
+        _w8a8_fused_worker()
     else:
         unittest.main()
