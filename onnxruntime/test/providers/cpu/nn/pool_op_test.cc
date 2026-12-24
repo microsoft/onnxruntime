@@ -2274,6 +2274,49 @@ TEST(PoolTest, LpPoolCeilMode) {
            {kCudaExecutionProvider, kCudaNHWCExecutionProvider, kTensorrtExecutionProvider});
 }
 
+// With stride > kernel the input can be larger than what the windows span. auto_pad=SAME_* must then use no padding,
+// not a negative amount.
+TEST(PoolTest, SameAutoPadWithStrideLargerThanKernel) {
+  for (const char* auto_pad : {"SAME_UPPER", "SAME_LOWER"}) {
+    for (int64_t stride : {2, 3, 6}) {
+      SCOPED_TRACE(std::string(auto_pad) + " stride " + std::to_string(stride));
+      std::vector<float> expected;
+      for (int64_t i = 0; i < 6; i += stride) {
+        expected.push_back(static_cast<float>(i + 1));
+      }
+      const std::vector<int64_t> expected_dims{1, 1, static_cast<int64_t>(expected.size())};
+
+      auto run = [&](const char* op, int opset) {
+        SCOPED_TRACE(op);
+        OpTester test(op, opset);
+        test.AddAttribute("auto_pad", auto_pad);
+        test.AddAttribute("kernel_shape", std::vector<int64_t>{1});
+        test.AddAttribute("strides", std::vector<int64_t>{stride});
+        test.AddInput<float>("X", {1, 1, 6}, {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f});
+        test.AddOutput<float>("Y", expected_dims, expected);
+        test.ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+      };
+      run("MaxPool", 12);
+      run("AveragePool", 11);
+      run("AveragePool", 19);
+      run("LpPool", 18);
+    }
+  }
+
+  // 1x1 max pool with stride 2, used as shortcut in ResNet models converted from TensorFlow
+  OpTester test("MaxPool", 12);
+  test.AddAttribute("auto_pad", "SAME_UPPER");
+  test.AddAttribute("kernel_shape", std::vector<int64_t>{1, 1});
+  test.AddAttribute("strides", std::vector<int64_t>{2, 2});
+  test.AddInput<float>("X", {1, 1, 4, 4},
+                       {1.0f, 2.0f, 3.0f, 4.0f,
+                        5.0f, 6.0f, 7.0f, 8.0f,
+                        9.0f, 10.0f, 11.0f, 12.0f,
+                        13.0f, 14.0f, 15.0f, 16.0f});
+  test.AddOutput<float>("Y", {1, 1, 2, 2}, {1.0f, 3.0f, 9.0f, 11.0f});
+  test.ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+}
+
 TEST(PoolTest, GlobalLpPool) {
   OpTester test("GlobalLpPool");
   test.AddAttribute("p", static_cast<int64_t>(3));
