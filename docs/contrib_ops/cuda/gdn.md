@@ -299,7 +299,7 @@ shared-memory requirement, and execution binds a `VariantPack` of device pointer
 sequential engine otherwise: `total_tokens >= 32 * batch_size`,
 `head_size_qk == head_size_v == 128`, `num_heads_q == num_heads_k`,
 `num_heads_v % num_heads_q == 0`, `float16` or `bfloat16` input, SM80 or newer, and enough
-shared memory. Scalar decay takes the fused engine (or the opt-in split engine below);
+shared memory. Scalar decay takes the fused engine, or the split engine where the rules below select it;
 per-key-dimension decay (KDA) always takes a BT=16 variant of the split engine (see
 "KDA Float16 State Range Guard" in §8). Active compact capture does not disqualify the chunked
 engine: rows with positive `capture_count` are skipped by the chunked pass and handled by a
@@ -329,10 +329,33 @@ ratio tracks that efficiency and nothing else:
 
 The fused per-token cost jumps from 0.392 us to 0.298 us across that same boundary, so once
 the fused engine stops wasting a wave the split engine's extra launch and its round-trip
-through the workspace are pure overhead. The split engine is currently an explicit opt-in
-path selected with `ORT_GDN_PLAN=chunked_split` (the fused engine is the default production
-prefill path). It also requires at least two chunks and enough shared-memory opt-in capacity
-for both kernels, which excludes SM120.
+through the workspace are pure overhead. (This table predates later changes to both engines.
+Re-measured with CUDA 13.5, the `float16` ratio at batch 1 and 48 value heads is 1.24 at `T=1024`
+and 1.19 at `T=4096`; with 32 value heads it is 0.94 at both.)
+
+`bfloat16` input with `ep.cuda.gated_delta_net_bf16_precision=bf16` and the `gated_delta` rule runs
+the split on dedicated kernels that keep a 16-token chunk in registers
+(`gated_delta_net_reg16_impl.cuh`, at most 4 value heads per key head). They beat the fused engine
+at every shape measured on H200, and are closer to the `float32` `recurrent` engine (relative output
+RMS 3.5e-3 against 4.4e-3). Split/fused runtime ratio, CUDA 13.5, 16 key heads:
+
+| batch x value heads | `T=1024` | `T=4096` | `T=16384` | generic split, `fp32` precision, `T=4096` |
+|---:|---:|---:|---:|---:|
+| 1 x 16 | 0.41 | 0.37 | 0.35 | 0.52 |
+| 1 x 32 | 0.41 | 0.37 | 0.37 | 0.65 |
+| 1 x 48 | 0.48 | 0.45 | 0.45 | 1.24 |
+| 1 x 64 | 0.48 | 0.46 | 0.46 | 1.33 |
+| 2 x 32 | 0.55 | 0.55 | 0.55 | 1.41 |
+| 4 x 16 | 0.76 | 0.77 | 0.77 | 1.58 |
+
+Without an override, `SelectPlan` therefore takes the split engine for rows of at least 1024 tokens
+on average with `batch * num_heads_v <= 64` on:
+
+- discrete SM 12.0 and SM 8.9, whose 99 KB of shared memory excludes the 64-token fused chunk
+  (the split uses 32-token chunks there);
+- SM 9.x, only when the register-resident kernels above implement the call.
+
+Everything else takes the fused engine. `ORT_GDN_PLAN=chunked` or `chunked_split` overrides the choice.
 
 Because the split engine keeps its state in float16 where the fused engine uses float32, the
 two are **not** numerically identical, so this choice is deliberately a deterministic
@@ -795,7 +818,7 @@ shared-memory chunk configuration. Three cases are worth calling out:
 ## 11. Known Limitations and Future Work
 
 - **Chunked engine coverage.** `float16` and `bfloat16` inputs with
-  `head_size_qk == head_size_v == 128`: scalar decay uses the fused (or opt-in split) engine and
+  `head_size_qk == head_size_v == 128`: scalar decay uses the fused or split engine (§5) and
   per-key-dimension decay (KDA) uses the BT=16 split engine; `float32` inputs and other head
   sizes fall back to the sequential engine.
 - **FLA overtakes beyond `T ~ 1024`.** The single-launch design trades long-sequence
@@ -865,8 +888,7 @@ shared-memory chunk configuration. Three cases are worth calling out:
   | MMLU-Pro | 800 | 83.38% | 84.38% | +1.00pp | 46 (19/27) | 0.30 |
 
   Long chain-of-thought is the sensitive probe for a prefill-only numerics change, so GPQA is
-  the one that matters here; neither moves. The split engine is currently selected via
-  `ORT_GDN_PLAN=chunked_split`.
+  the one that matters here; neither moves. §5 lists where the split engine is selected.
 - **cuDNN backend.** `Engine::kCudnn` is reserved and unimplemented. As of cudnn-frontend
   v1.27.0 — the version this build pins, and the release that introduced GDN — the operation
   exists **only** in the Python package (`python/cudnn/linear_attention/`); there are no GDN
