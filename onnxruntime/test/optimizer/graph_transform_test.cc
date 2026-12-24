@@ -138,6 +138,33 @@ class NoOpTraceGraphTransformer : public GraphTransformer {
   }
 };
 
+class CountingGraphTransformer : public GraphTransformer {
+ public:
+  CountingGraphTransformer(
+      const std::string& name,
+      std::function<bool(Graph&, int)> apply_fn,
+      int& call_count,
+      bool only_apply_once = false)
+      : GraphTransformer(name),
+        apply_fn_(std::move(apply_fn)),
+        call_count_(call_count),
+        only_apply_once_(only_apply_once) {}
+
+  bool ShouldOnlyApplyOnce() const override { return only_apply_once_; }
+
+ private:
+  Status ApplyImpl(Graph& graph, bool& modified, int /*graph_level*/,
+                   const logging::Logger& /*logger*/) const override {
+    ++call_count_;
+    modified = apply_fn_(graph, call_count_);
+    return Status::OK();
+  }
+
+  std::function<bool(Graph&, int)> apply_fn_;
+  int& call_count_;
+  bool only_apply_once_;
+};
+
 }  // namespace
 
 TEST_F(GraphTransformationTests, GraphTransformerManagerEmitsVerboseTrace) {
@@ -165,6 +192,315 @@ TEST_F(GraphTransformationTests, GraphTransformerManagerEmitsVerboseTrace) {
                             "Graph transformer step 1 of 5 for level 1 completed. graph_changed: 0.")));
   EXPECT_THAT(messages, testing::Contains(testing::HasSubstr(
                             "Stopping graph transformer iteration for level 1 after step 1 because the graph was not modified.")));
+}
+
+// Verify epoch-based fixed-point convergence: transformers after the last modifier in a step have
+// already observed the resulting graph and must not be re-invoked in the next step if no earlier
+// transformer modifies the graph again.
+TEST_F(GraphTransformationTests, GraphTransformerManagerSkipsUnchangedTailTransformers) {
+  constexpr const ORTCHAR_T* model_uri = MODEL_FOLDER "abs-id-max.onnx";
+  std::shared_ptr<Model> model;
+  ASSERT_STATUS_OK(Model::Load(model_uri, model, nullptr, *logger_));
+
+  int calls_a = 0;
+  int calls_b = 0;
+  int calls_c = 0;
+  int calls_d = 0;
+
+  GraphTransformerManager mgr{5};
+  // A: never modifies -> runs on step 1 (epoch 0), then on step 2 (sees epoch 1 from B).
+  ASSERT_STATUS_OK(mgr.Register(
+      std::make_unique<CountingGraphTransformer>("T_A", [](Graph&, int) { return false; }, calls_a), TransformerLevel::Level1));
+  // B: modifies only on its first call -> runs on step 1 (modifies -> epoch 1) and step 2 (sees epoch 1, no-op).
+  ASSERT_STATUS_OK(mgr.Register(
+      std::make_unique<CountingGraphTransformer>("T_B", [](Graph&, int n) { return n == 1; }, calls_b), TransformerLevel::Level1));
+  // C and D run AFTER B on step 1, so they already observe epoch 1 on step 1.
+  // Because neither A nor B modifies on step 2, C and D must NOT run a second time.
+  ASSERT_STATUS_OK(mgr.Register(
+      std::make_unique<CountingGraphTransformer>("T_C", [](Graph&, int) { return false; }, calls_c), TransformerLevel::Level1));
+  ASSERT_STATUS_OK(mgr.Register(
+      std::make_unique<CountingGraphTransformer>("T_D", [](Graph&, int) { return false; }, calls_d), TransformerLevel::Level1));
+
+  ASSERT_STATUS_OK(mgr.ApplyTransformers(model->MainGraph(), TransformerLevel::Level1, *logger_));
+  EXPECT_TRUE(mgr.IsGraphModified());
+  EXPECT_EQ(calls_a, 2);
+  EXPECT_EQ(calls_b, 2);
+  EXPECT_EQ(calls_c, 1);
+  EXPECT_EQ(calls_d, 1);
+}
+
+// Verify that when an earlier transformer modifies the graph on step 2, downstream tail transformers
+// that were otherwise caught up ARE re-invoked to observe the new modification.
+TEST_F(GraphTransformationTests, GraphTransformerManagerRerunsTailWhenUpstreamModifies) {
+  constexpr const ORTCHAR_T* model_uri = MODEL_FOLDER "abs-id-max.onnx";
+  std::shared_ptr<Model> model;
+  ASSERT_STATUS_OK(Model::Load(model_uri, model, nullptr, *logger_));
+
+  int calls_a = 0;
+  int calls_b = 0;
+  int calls_c = 0;
+
+  GraphTransformerManager mgr{5};
+  // A modifies on step 2 (triggered by B's modification on step 1).
+  ASSERT_STATUS_OK(mgr.Register(
+      std::make_unique<CountingGraphTransformer>("T_A", [](Graph&, int n) { return n == 2; }, calls_a), TransformerLevel::Level1));
+  // B modifies on step 1.
+  ASSERT_STATUS_OK(mgr.Register(
+      std::make_unique<CountingGraphTransformer>("T_B", [](Graph&, int n) { return n == 1; }, calls_b), TransformerLevel::Level1));
+  // C never modifies, but must observe step 1 (after B) AND step 2 (after A), then be skipped on step 3.
+  ASSERT_STATUS_OK(mgr.Register(
+      std::make_unique<CountingGraphTransformer>("T_C", [](Graph&, int) { return false; }, calls_c), TransformerLevel::Level1));
+
+  ASSERT_STATUS_OK(mgr.ApplyTransformers(model->MainGraph(), TransformerLevel::Level1, *logger_));
+  EXPECT_TRUE(mgr.IsGraphModified());
+  // Step 1: A(no-op,e0), B(mod->e1), C(no-op,e1)
+  // Step 2: A(mod->e2), B(no-op,e2), C(no-op,e2)
+  // Step 3: A(no-op,e2), B(skip), C(skip) -> stop
+  EXPECT_EQ(calls_a, 3);
+  EXPECT_EQ(calls_b, 2);
+  EXPECT_EQ(calls_c, 2);
+}
+
+// Verify that when the only modifying transformer has ShouldOnlyApplyOnce() == true and all
+// remaining transformers have already observed its changes, no second step is executed.
+TEST_F(GraphTransformationTests, GraphTransformerManagerStopsAfterApplyOnceModifier) {
+  constexpr const ORTCHAR_T* model_uri = MODEL_FOLDER "abs-id-max.onnx";
+  std::shared_ptr<Model> model;
+  ASSERT_STATUS_OK(Model::Load(model_uri, model, nullptr, *logger_));
+
+  int calls_once = 0;
+  int calls_after = 0;
+
+  GraphTransformerManager mgr{5};
+  ASSERT_STATUS_OK(mgr.Register(
+      std::make_unique<CountingGraphTransformer>(
+          "T_Once", [](Graph&, int) { return true; }, calls_once, /*only_apply_once=*/true),
+      TransformerLevel::Level1));
+  ASSERT_STATUS_OK(mgr.Register(
+      std::make_unique<CountingGraphTransformer>("T_After", [](Graph&, int) { return false; }, calls_after), TransformerLevel::Level1));
+
+  ASSERT_STATUS_OK(mgr.ApplyTransformers(model->MainGraph(), TransformerLevel::Level1, *logger_));
+  EXPECT_TRUE(mgr.IsGraphModified());
+  EXPECT_EQ(calls_once, 1);
+  EXPECT_EQ(calls_after, 1);
+}
+
+// Verify that ConstantFolding on Reshape of a file-backed external-data initializer preserves
+// external data storage (metadata-only fold) while producing the exact reshaped tensor values.
+TEST_F(GraphTransformationTests, ConstantFoldingExternalDataReshapePreservesExternalData) {
+  TemporaryDirectory temp_dir(ORT_TSTR("cf_ext_reshape_test"));
+  const std::filesystem::path dir_path(temp_dir.Path());
+  const PathString data_filepath = (dir_path / ORT_TSTR("weights.bin")).native();
+  const PathString model_filepath = (dir_path / ORT_TSTR("model.onnx")).native();
+
+  const std::vector<uint8_t> weight_bytes = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+  {
+    std::ofstream ofs(data_filepath, std::ios::binary);
+    ASSERT_TRUE(ofs.good());
+    ofs.write(reinterpret_cast<const char*>(weight_bytes.data()), static_cast<std::streamsize>(weight_bytes.size()));
+    ASSERT_TRUE(ofs.good());
+  }
+
+  // Build an ONNX model: Reshape(ext_weight [2, 2, 3], target_shape [4, -1]) -> out [4, 3].
+  ONNX_NAMESPACE::ModelProto model_proto;
+  model_proto.set_ir_version(ONNX_NAMESPACE::Version::IR_VERSION);
+  auto* opset = model_proto.add_opset_import();
+  opset->set_domain("");
+  opset->set_version(13);
+
+  auto* graph_proto = model_proto.mutable_graph();
+  graph_proto->set_name("ext_reshape_graph");
+
+  auto* ext_init = graph_proto->add_initializer();
+  ext_init->set_name("ext_weight");
+  ext_init->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_UINT8);
+  ext_init->add_dims(2);
+  ext_init->add_dims(2);
+  ext_init->add_dims(3);
+  ext_init->set_data_location(ONNX_NAMESPACE::TensorProto_DataLocation_EXTERNAL);
+  auto* kv_loc = ext_init->add_external_data();
+  kv_loc->set_key("location");
+  kv_loc->set_value("weights.bin");
+  auto* kv_off = ext_init->add_external_data();
+  kv_off->set_key("offset");
+  kv_off->set_value("0");
+  auto* kv_len = ext_init->add_external_data();
+  kv_len->set_key("length");
+  kv_len->set_value("12");
+
+  auto* shape_init = graph_proto->add_initializer();
+  shape_init->set_name("target_shape");
+  shape_init->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
+  shape_init->add_dims(2);
+  shape_init->add_int64_data(4);
+  shape_init->add_int64_data(-1);
+
+  auto* node = graph_proto->add_node();
+  node->set_op_type("Reshape");
+  node->set_name("reshape_ext");
+  node->add_input("ext_weight");
+  node->add_input("target_shape");
+  node->add_output("reshaped_out");
+
+  auto* out_vi = graph_proto->add_output();
+  out_vi->set_name("reshaped_out");
+  auto* out_tt = out_vi->mutable_type()->mutable_tensor_type();
+  out_tt->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_UINT8);
+  out_tt->mutable_shape()->add_dim()->set_dim_value(4);
+  out_tt->mutable_shape()->add_dim()->set_dim_value(3);
+
+  {
+    std::ofstream ofs(model_filepath, std::ios::binary);
+    ASSERT_TRUE(ofs.good());
+    ASSERT_TRUE(model_proto.SerializeToOstream(&ofs));
+  }
+
+  std::shared_ptr<Model> model;
+  ASSERT_STATUS_OK(Model::Load(model_filepath, model, nullptr, *logger_));
+  Graph& graph = model->MainGraph();
+  ASSERT_EQ(CountOpsInGraph(graph)["Reshape"], 1);
+
+  const ConfigOptions empty_config_options;
+  auto cpu_ep = std::make_unique<CPUExecutionProvider>(CPUExecutionProviderInfo());
+  GraphTransformerManager mgr{5};
+  ASSERT_STATUS_OK(mgr.Register(
+      std::make_unique<ConstantFolding>(*cpu_ep, /*skip_dequantize_linear=*/false, empty_config_options),
+      TransformerLevel::Level1));
+  ASSERT_STATUS_OK(mgr.ApplyTransformers(graph, TransformerLevel::Level1, *logger_));
+
+  EXPECT_EQ(CountOpsInGraph(graph)["Reshape"], 0);
+  const ONNX_NAMESPACE::TensorProto* folded = nullptr;
+  ASSERT_TRUE(graph.GetInitializedTensor("reshaped_out", folded));
+  ASSERT_NE(folded, nullptr);
+  // Must stay file-backed external data (no read + copy into memory during ConstantFolding).
+  EXPECT_TRUE(utils::HasExternalDataInFile(*folded));
+  ASSERT_EQ(folded->dims_size(), 2);
+  EXPECT_EQ(folded->dims(0), 4);
+  EXPECT_EQ(folded->dims(1), 3);
+
+  // Verify the data is readable and matches the original bytes.
+  Initializer unfolded{graph, *folded, graph.ModelPath()};
+  ASSERT_EQ(unfolded.size(), weight_bytes.size());
+  const uint8_t* ptr = unfolded.data<uint8_t>();
+  for (size_t i = 0; i < weight_bytes.size(); ++i) {
+    EXPECT_EQ(ptr[i], weight_bytes[i]);
+  }
+}
+
+// Verify that ConstantFolding on Reshape of a file-backed external-data initializer with
+// allowzero=0 copies matching input dims for 0 entries, and safely rejects an invalid reshape
+// without modifying the graph or crashing.
+TEST_F(GraphTransformationTests, ConstantFoldingExternalDataReshapeZeroDimAndInvalidShape) {
+  TemporaryDirectory temp_dir(ORT_TSTR("cf_ext_reshape_edge_test"));
+  const std::filesystem::path dir_path(temp_dir.Path());
+  const PathString data_filepath = (dir_path / ORT_TSTR("weights.bin")).native();
+  const PathString model_zero_filepath = (dir_path / ORT_TSTR("model_zero.onnx")).native();
+  const PathString model_bad_filepath = (dir_path / ORT_TSTR("model_bad.onnx")).native();
+
+  const std::vector<uint8_t> weight_bytes = {10, 20, 30, 40, 50, 60};
+  {
+    std::ofstream ofs(data_filepath, std::ios::binary);
+    ASSERT_TRUE(ofs.good());
+    ofs.write(reinterpret_cast<const char*>(weight_bytes.data()), static_cast<std::streamsize>(weight_bytes.size()));
+    ASSERT_TRUE(ofs.good());
+  }
+
+  auto build_model = [&](const PathString& out_path, const std::vector<int64_t>& req_shape,
+                         const std::vector<int64_t>& out_dims) {
+    ONNX_NAMESPACE::ModelProto model_proto;
+    model_proto.set_ir_version(ONNX_NAMESPACE::Version::IR_VERSION);
+    auto* opset = model_proto.add_opset_import();
+    opset->set_domain("");
+    opset->set_version(14);
+
+    auto* graph_proto = model_proto.mutable_graph();
+    graph_proto->set_name("ext_reshape_edge_graph");
+
+    auto* ext_init = graph_proto->add_initializer();
+    ext_init->set_name("ext_weight");
+    ext_init->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_UINT8);
+    ext_init->add_dims(2);
+    ext_init->add_dims(3);
+    ext_init->set_data_location(ONNX_NAMESPACE::TensorProto_DataLocation_EXTERNAL);
+    auto* kv_loc = ext_init->add_external_data();
+    kv_loc->set_key("location");
+    kv_loc->set_value("weights.bin");
+    auto* kv_off = ext_init->add_external_data();
+    kv_off->set_key("offset");
+    kv_off->set_value("0");
+    auto* kv_len = ext_init->add_external_data();
+    kv_len->set_key("length");
+    kv_len->set_value("6");
+
+    auto* shape_init = graph_proto->add_initializer();
+    shape_init->set_name("target_shape");
+    shape_init->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
+    shape_init->add_dims(static_cast<int64_t>(req_shape.size()));
+    for (int64_t d : req_shape) {
+      shape_init->add_int64_data(d);
+    }
+
+    auto* node = graph_proto->add_node();
+    node->set_op_type("Reshape");
+    node->set_name("reshape_ext");
+    node->add_input("ext_weight");
+    node->add_input("target_shape");
+    node->add_output("reshaped_out");
+
+    auto* out_vi = graph_proto->add_output();
+    out_vi->set_name("reshaped_out");
+    auto* out_tt = out_vi->mutable_type()->mutable_tensor_type();
+    out_tt->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_UINT8);
+    for (int64_t d : out_dims) {
+      out_tt->mutable_shape()->add_dim()->set_dim_value(d);
+    }
+
+    std::ofstream ofs(out_path, std::ios::binary);
+    ASSERT_TRUE(ofs.good());
+    ASSERT_TRUE(model_proto.SerializeToOstream(&ofs));
+  };
+
+  const ConfigOptions empty_config_options;
+  auto cpu_ep = std::make_unique<CPUExecutionProvider>(CPUExecutionProviderInfo());
+
+  // Case 1: shape [0, 1, -1] with allowzero=0 on input [2, 3] -> [2, 1, 3], preserving external data.
+  build_model(model_zero_filepath, {0, 1, -1}, {2, 1, 3});
+  {
+    std::shared_ptr<Model> model;
+    ASSERT_STATUS_OK(Model::Load(model_zero_filepath, model, nullptr, *logger_));
+    Graph& graph = model->MainGraph();
+
+    GraphTransformerManager mgr{5};
+    ASSERT_STATUS_OK(mgr.Register(
+        std::make_unique<ConstantFolding>(*cpu_ep, /*skip_dequantize_linear=*/false, empty_config_options),
+        TransformerLevel::Level1));
+    ASSERT_STATUS_OK(mgr.ApplyTransformers(graph, TransformerLevel::Level1, *logger_));
+
+    EXPECT_EQ(CountOpsInGraph(graph)["Reshape"], 0);
+    const ONNX_NAMESPACE::TensorProto* folded = nullptr;
+    ASSERT_TRUE(graph.GetInitializedTensor("reshaped_out", folded));
+    EXPECT_TRUE(utils::HasExternalDataInFile(*folded));
+    ASSERT_EQ(folded->dims_size(), 3);
+    EXPECT_EQ(folded->dims(0), 2);
+    EXPECT_EQ(folded->dims(1), 1);
+    EXPECT_EQ(folded->dims(2), 3);
+  }
+
+  // Case 2: invalid shape [4, 4] on 6-element external tensor must not fold or abort.
+  build_model(model_bad_filepath, {4, 4}, {4, 4});
+  {
+    std::shared_ptr<Model> model;
+    ASSERT_STATUS_OK(Model::Load(model_bad_filepath, model, nullptr, *logger_));
+    Graph& graph = model->MainGraph();
+
+    GraphTransformerManager mgr{5};
+    ASSERT_STATUS_OK(mgr.Register(
+        std::make_unique<ConstantFolding>(*cpu_ep, /*skip_dequantize_linear=*/false, empty_config_options),
+        TransformerLevel::Level1));
+    ASSERT_STATUS_OK(mgr.ApplyTransformers(graph, TransformerLevel::Level1, *logger_));
+
+    EXPECT_EQ(CountOpsInGraph(graph)["Reshape"], 1);
+  }
 }
 
 TEST_F(GraphTransformationTests, IdentityElimination) {

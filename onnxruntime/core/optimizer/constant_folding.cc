@@ -106,6 +106,186 @@ static bool ConstantFoldShapeNode(Graph& graph, Node& node) {
   return is_concrete_shape;  // convert to constant if this is true
 }
 
+// Compute the resolved output shape for Reshape without throwing, returning false if any
+// dimension is invalid or overflows. Matches ReshapeHelper semantics (including allowzero).
+static bool TryComputeReshapeOutputShape(const TensorShape& input_shape,
+                                         TensorShapeVector& requested_shape,
+                                         bool allow_zero) {
+  const int64_t input_shape_size = input_shape.Size();
+  if (input_shape_size < 0) {
+    return false;
+  }
+
+  ptrdiff_t unknown_dim = -1;
+  int64_t size = 1;
+  int64_t size_for_inference = 1;
+  bool has_zero_dim = false;
+
+  for (size_t i = 0; i < requested_shape.size(); ++i) {
+    if (requested_shape[i] < -1) {
+      return false;
+    }
+    if (requested_shape[i] == -1) {
+      if (unknown_dim != -1) {
+        return false;
+      }
+      unknown_dim = static_cast<ptrdiff_t>(i);
+    } else {
+      if (!allow_zero && requested_shape[i] == 0) {
+        if (i >= input_shape.NumDimensions()) {
+          return false;
+        }
+        requested_shape[i] = input_shape[i];
+      }
+      const int64_t dim = requested_shape[i];
+      if (!SafeMultiply(size, dim, size)) {
+        return false;
+      }
+      if (dim == 0) {
+        has_zero_dim = allow_zero;
+      } else if (!SafeMultiply(size_for_inference, dim, size_for_inference)) {
+        return false;
+      }
+    }
+  }
+
+  if (unknown_dim != -1) {
+    if (has_zero_dim) {
+      if (input_shape_size != 0 || size_for_inference == 0) {
+        return false;
+      }
+      int64_t input_shape_non_zero_size = 1;
+      for (size_t i = 0; i < input_shape.NumDimensions(); ++i) {
+        if (input_shape[i] != 0 &&
+            !SafeMultiply(input_shape_non_zero_size, input_shape[i], input_shape_non_zero_size)) {
+          return false;
+        }
+      }
+      if ((input_shape_non_zero_size % size_for_inference) != 0) {
+        return false;
+      }
+      requested_shape[static_cast<size_t>(unknown_dim)] = input_shape_non_zero_size / size_for_inference;
+    } else {
+      if (size == 0 || (input_shape_size % size) != 0) {
+        return false;
+      }
+      requested_shape[static_cast<size_t>(unknown_dim)] = input_shape_size / size;
+    }
+  } else if (input_shape_size != size) {
+    return false;
+  }
+
+  return true;
+}
+
+// Fast path for constant-folding Reshape on a file-backed external-data initializer:
+// Reshape does not modify tensor bytes, so updating only the TensorProto dims avoids
+// reading large external weights from disk and duplicating the buffer on CPU.
+// Returns true if handled via metadata-only folding, false to fall back to kernel execution.
+static bool TryConstantFoldExternalDataReshape(Graph& graph,
+                                               Node& node,
+                                               const InitializedTensorSet& constant_inputs,
+                                               const logging::Logger& logger) {
+  if (node.OpType() != "Reshape" || !node.Domain().empty()) {
+    return false;
+  }
+
+  const auto& input_defs = node.InputDefs();
+  const auto& output_defs = node.OutputDefs();
+  if (input_defs.size() != 2 || output_defs.size() != 1 ||
+      !input_defs[0]->Exists() || !input_defs[1]->Exists() || !output_defs[0]->Exists()) {
+    return false;
+  }
+
+  const auto* output_type = output_defs[0]->TypeAsProto();
+  if (output_type == nullptr || !utils::HasTensorType(*output_type)) {
+    return false;
+  }
+
+  auto data_it = constant_inputs.find(input_defs[0]->Name());
+  auto shape_it = constant_inputs.find(input_defs[1]->Name());
+  if (data_it == constant_inputs.end() || shape_it == constant_inputs.end() ||
+      data_it->second == nullptr || shape_it->second == nullptr) {
+    return false;
+  }
+
+  const ONNX_NAMESPACE::TensorProto& data_proto = *data_it->second;
+  const ONNX_NAMESPACE::TensorProto& shape_proto = *shape_it->second;
+
+  // Only handle dense, file-backed external-data tensors here; inline and in-memory tensors
+  // already live in RAM and go through the standard execution path.
+  if (!utils::HasExternalDataInFile(data_proto) || utils::HasString(data_proto)) {
+    return false;
+  }
+
+  // Ensure the data element type is supported by the CPU Reshape kernel (matching standard folding).
+  const auto data_type = static_cast<ONNX_NAMESPACE::TensorProto_DataType>(data_proto.data_type());
+  if (data_type == ONNX_NAMESPACE::TensorProto_DataType_COMPLEX64 ||
+      data_type == ONNX_NAMESPACE::TensorProto_DataType_COMPLEX128 ||
+      utils::GetElementSizeOfTensor(data_type) == 0) {
+    return false;
+  }
+
+#if !defined(DISABLE_SPARSE_TENSORS)
+  if (graph.IsSparseInitializer(data_proto.name())) {
+    return false;
+  }
+#endif
+
+  // Validate shape input is a 1-D INT64 tensor.
+  if (shape_proto.data_type() != ONNX_NAMESPACE::TensorProto_DataType_INT64 ||
+      shape_proto.dims_size() != 1) {
+    return false;
+  }
+
+  TensorShapeVector requested_shape;
+  bool allow_zero = false;
+  if (const auto* allowzero_attr = graph_utils::GetNodeAttribute(node, "allowzero");
+      allowzero_attr != nullptr && allowzero_attr->has_i()) {
+    allow_zero = (allowzero_attr->i() == 1);
+  }
+
+  ORT_TRY {
+    Initializer shape_init{graph, shape_proto, graph.ModelPath()};
+    auto shape_span = shape_init.DataAsSpan<int64_t>();
+    requested_shape.assign(shape_span.begin(), shape_span.end());
+  }
+  ORT_CATCH(const std::exception& ex) {
+    ORT_HANDLE_EXCEPTION([&]() {
+      LOGS(logger, WARNING) << "Failed to read Reshape shape tensor for node '"
+                            << node.Name() << "': " << ex.what()
+                            << ". Falling back to standard constant folding.";
+    });
+    return false;
+  }
+
+  const TensorShape input_shape = utils::GetTensorShapeFromTensorProto(data_proto);
+  if (!TryComputeReshapeOutputShape(input_shape, requested_shape, allow_zero)) {
+    return false;
+  }
+
+  // Copy the TensorProto metadata and external_data descriptor without reading the payload bytes.
+  auto* constant_arg_out = node.MutableOutputDefs()[0];
+  ONNX_NAMESPACE::TensorProto out_tensorproto = data_proto;
+  out_tensorproto.set_name(constant_arg_out->Name());
+  out_tensorproto.clear_dims();
+
+  ONNX_NAMESPACE::TensorShapeProto result_shape;
+  for (int64_t dim : requested_shape) {
+    out_tensorproto.add_dims(dim);
+    result_shape.add_dim()->set_dim_value(dim);
+  }
+
+  const Status add_status = graph.AddInitializedOrtValue(out_tensorproto, OrtValue());
+  if (!add_status.IsOK()) {
+    LOGS(logger, WARNING) << "Failed to register reshaped external-data initializer for node '"
+                          << node.Name() << "': " << add_status.ErrorMessage();
+    return false;
+  }
+  constant_arg_out->SetShape(result_shape);
+  return true;
+}
+
 // This function inlines the appropriate subgraph. It does not literally fold it.
 static Status ConstantFoldIfNode(Graph& graph, Node& if_node, const logging::Logger& logger, bool& folded) {
   folded = false;
@@ -520,179 +700,183 @@ Status ConstantFolding::ApplyImpl(Graph& graph, bool& modified, int graph_level,
         }
       }
 
+      if (TryConstantFoldExternalDataReshape(graph, *node, constant_inputs, logger)) {
+        converted_to_constant = true;
+      } else {
 #if !defined(DISABLE_SPARSE_TENSORS)
-      // Create execution frame for executing constant nodes.
-      OptimizerExecutionFrame::Info info({node}, constant_inputs, graph.ModelPath(), execution_provider_,
-                                         is_sparse_initializer_check, logger);
+        // Create execution frame for executing constant nodes.
+        OptimizerExecutionFrame::Info info({node}, constant_inputs, graph.ModelPath(), execution_provider_,
+                                           is_sparse_initializer_check, logger);
 #else
-      // Create execution frame for executing constant nodes.
-      OptimizerExecutionFrame::Info info(
-          {node}, constant_inputs, graph.ModelPath(), execution_provider_, [](const std::string&) { return false; },
-          logger);
+        // Create execution frame for executing constant nodes.
+        OptimizerExecutionFrame::Info info(
+            {node}, constant_inputs, graph.ModelPath(), execution_provider_, [](const std::string&) { return false; },
+            logger);
 #endif
 
-      std::vector<int> fetch_mlvalue_idxs;
-      std::vector<size_t> fetch_to_output_idx;
-      fetch_mlvalue_idxs.reserve(node->OutputDefs().size());
-      fetch_to_output_idx.reserve(node->OutputDefs().size());
+        std::vector<int> fetch_mlvalue_idxs;
+        std::vector<size_t> fetch_to_output_idx;
+        fetch_mlvalue_idxs.reserve(node->OutputDefs().size());
+        fetch_to_output_idx.reserve(node->OutputDefs().size());
 
-      for (size_t output_idx = 0; output_idx < node->OutputDefs().size(); ++output_idx) {
-        const auto* node_out = node->OutputDefs()[output_idx];
-        if (!node_out->Exists()) {
+        for (size_t output_idx = 0; output_idx < node->OutputDefs().size(); ++output_idx) {
+          const auto* node_out = node->OutputDefs()[output_idx];
+          if (!node_out->Exists()) {
+            continue;
+          }
+
+          const int ort_value_idx = info.GetMLValueIndex(node_out->Name());
+          if (ort_value_idx < 0) {
+            LOGS(logger, INFO) << "Skipping constant folding for " << node->OpType()
+                               << " node '" << node->Name()
+                               << "' because some outputs are not present in the graph.";
+            fetch_mlvalue_idxs.clear();
+            fetch_to_output_idx.clear();
+            break;
+          }
+
+          fetch_mlvalue_idxs.push_back(ort_value_idx);
+          fetch_to_output_idx.push_back(output_idx);
+        }
+
+        if (fetch_mlvalue_idxs.empty()) {
           continue;
         }
 
-        const int ort_value_idx = info.GetMLValueIndex(node_out->Name());
-        if (ort_value_idx < 0) {
-          LOGS(logger, INFO) << "Skipping constant folding for " << node->OpType()
-                             << " node '" << node->Name()
-                             << "' because some outputs are not present in the graph.";
-          fetch_mlvalue_idxs.clear();
-          fetch_to_output_idx.clear();
-          break;
+        const bool node_on_cpu_ep = node->GetExecutionProviderType() == kCpuExecutionProvider;
+
+        std::unique_ptr<const OpKernel> kernel;
+
+        if (!node_on_cpu_ep) {
+          // We need to copy the string here instead of taking a reference to it since node->SetExecutionProviderType
+          // will change the value of the reference
+          auto ep_type = node->GetExecutionProviderType();
+
+          // override the EP assigned to the node so that it will use the CPU kernel for Compute.
+          node->SetExecutionProviderType(kCpuExecutionProvider);
+
+          kernel = info.CreateKernel(node, config_options_);
+
+          // undo the EP change to the value that was assigned at graph partitioning time
+          node->SetExecutionProviderType(ep_type);
+        } else {
+          kernel = info.CreateKernel(node, config_options_);
         }
 
-        fetch_mlvalue_idxs.push_back(ort_value_idx);
-        fetch_to_output_idx.push_back(output_idx);
-      }
+        // We currently constant fold using the CPU EP only.
+        // If we can't find a CPU kernel for this node, then we can't proceed with constant folding.
+        //
+        // TODO(adrianlizarraga): Support constant folding with other execution providers. For example, we may be able
+        // to use a CUDA kernel to constant fold operators with data types not supported by the CPU EP kernel.
+        if (kernel == nullptr) {
+          LOGS(logger, WARNING) << "Could not find a CPU kernel and hence "
+                                << "can't constant fold " << node->OpType() << " node '" << node->Name() << "'";
 
-      if (fetch_mlvalue_idxs.empty()) {
-        continue;
-      }
+          // Move on to the next candidate node
+          continue;
+        }
 
-      const bool node_on_cpu_ep = node->GetExecutionProviderType() == kCpuExecutionProvider;
-
-      std::unique_ptr<const OpKernel> kernel;
-
-      if (!node_on_cpu_ep) {
-        // We need to copy the string here instead of taking a reference to it since node->SetExecutionProviderType
-        // will change the value of the reference
-        auto ep_type = node->GetExecutionProviderType();
-
-        // override the EP assigned to the node so that it will use the CPU kernel for Compute.
-        node->SetExecutionProviderType(kCpuExecutionProvider);
-
-        kernel = info.CreateKernel(node, config_options_);
-
-        // undo the EP change to the value that was assigned at graph partitioning time
-        node->SetExecutionProviderType(ep_type);
-      } else {
-        kernel = info.CreateKernel(node, config_options_);
-      }
-
-      // We currently constant fold using the CPU EP only.
-      // If we can't find a CPU kernel for this node, then we can't proceed with constant folding.
-      //
-      // TODO(adrianlizarraga): Support constant folding with other execution providers. For example, we may be able
-      // to use a CUDA kernel to constant fold operators with data types not supported by the CPU EP kernel.
-      if (kernel == nullptr) {
-        LOGS(logger, WARNING) << "Could not find a CPU kernel and hence "
-                              << "can't constant fold " << node->OpType() << " node '" << node->Name() << "'";
-
-        // Move on to the next candidate node
-        continue;
-      }
-
-      OptimizerExecutionFrame frame(info, fetch_mlvalue_idxs);
+        OptimizerExecutionFrame frame(info, fetch_mlvalue_idxs);
 #ifdef _WIN32
 #pragma warning(push)
 #pragma warning(disable : 6387)
 #endif
-      OpKernelContext op_kernel_context(&frame, kernel.get(), /*stream*/ nullptr, nullptr, logger);
+        OpKernelContext op_kernel_context(&frame, kernel.get(), /*stream*/ nullptr, nullptr, logger);
 
-      // Skip the current node if Compute fails so one bad constant-fold candidate does not abort
-      // the entire constant folding pass.
-      Status compute_status = Status::OK();
-      ORT_TRY {
-        compute_status = kernel->Compute(&op_kernel_context);
-      }
-      ORT_CATCH(const std::exception& ex) {
-        ORT_HANDLE_EXCEPTION([&]() {
-          LOGS(logger, WARNING) << "Exception during constant folding of " << node->OpType()
-                                << " node '" << node->Name() << "': " << ex.what()
+        // Skip the current node if Compute fails so one bad constant-fold candidate does not abort
+        // the entire constant folding pass.
+        Status compute_status = Status::OK();
+        ORT_TRY {
+          compute_status = kernel->Compute(&op_kernel_context);
+        }
+        ORT_CATCH(const std::exception& ex) {
+          ORT_HANDLE_EXCEPTION([&]() {
+            LOGS(logger, WARNING) << "Exception during constant folding of " << node->OpType()
+                                  << " node '" << node->Name() << "': " << ex.what()
+                                  << ". Skipping constant folding for this node.";
+          });
+          continue;
+        }
+
+        if (!compute_status.IsOK()) {
+          LOGS(logger, WARNING) << "Failure during constant folding of " << node->OpType()
+                                << " node '" << node->Name() << "': " << compute_status.ErrorMessage()
                                 << ". Skipping constant folding for this node.";
-        });
-        continue;
-      }
-
-      if (!compute_status.IsOK()) {
-        LOGS(logger, WARNING) << "Failure during constant folding of " << node->OpType()
-                              << " node '" << node->Name() << "': " << compute_status.ErrorMessage()
-                              << ". Skipping constant folding for this node.";
-        continue;
-      }
+          continue;
+        }
 #ifdef _WIN32
 #pragma warning(pop)
 #endif
 
-      std::vector<OrtValue> fetches;
-      ORT_RETURN_IF_ERROR(frame.GetOutputs(fetches));
+        std::vector<OrtValue> fetches;
+        ORT_RETURN_IF_ERROR(frame.GetOutputs(fetches));
 
-      // Post-execution size check: verify actual output sizes don't exceed the limit.
-      // This catches cases where pre-execution shape inference couldn't determine the output size.
-      if (max_output_size > 0) {
-        int64_t actual_total_size = 0;
-        bool size_exceeded = false;
-        for (size_t fetch_idx = 0; fetch_idx < fetches.size(); ++fetch_idx) {
-          if (fetches[fetch_idx].IsAllocated() && fetches[fetch_idx].IsTensor()) {
-            const auto& tensor = fetches[fetch_idx].Get<Tensor>();
-            if (!SafeAdd(actual_total_size, tensor.SizeInBytes(), actual_total_size)) {
-              size_exceeded = true;
-              break;
+        // Post-execution size check: verify actual output sizes don't exceed the limit.
+        // This catches cases where pre-execution shape inference couldn't determine the output size.
+        if (max_output_size > 0) {
+          int64_t actual_total_size = 0;
+          bool size_exceeded = false;
+          for (size_t fetch_idx = 0; fetch_idx < fetches.size(); ++fetch_idx) {
+            if (fetches[fetch_idx].IsAllocated() && fetches[fetch_idx].IsTensor()) {
+              const auto& tensor = fetches[fetch_idx].Get<Tensor>();
+              if (!SafeAdd(actual_total_size, tensor.SizeInBytes(), actual_total_size)) {
+                size_exceeded = true;
+                break;
+              }
             }
           }
-        }
-        size_exceeded = size_exceeded || actual_total_size > max_output_size;
+          size_exceeded = size_exceeded || actual_total_size > max_output_size;
 
-        if (size_exceeded) {
-          LOGS(logger, WARNING) << "Skipping constant folding for " << node->OpType()
-                                << " node '" << node->Name()
-                                << "' because actual output size exceeds the limit ("
-                                << max_output_size << " bytes).";
-          continue;
-        }
-      }
-
-      // Go over all output node args and substitute them with the newly computed tensors, which will be
-      // added to the graph as initializers.
-      ORT_ENFORCE(fetches.size() == fetch_to_output_idx.size());
-      converted_to_constant = true;
-      for (size_t fetch_idx = 0; fetch_idx < fetches.size(); ++fetch_idx) {
-        const auto output_idx = fetch_to_output_idx[fetch_idx];
-        const auto& constant_arg_out = *node->OutputDefs()[output_idx];
-        // XXX: Add support for SparseTensors outputs when we have sparse outputs
-        if (!utils::HasTensorType(*constant_arg_out.TypeAsProto())) {
-          LOGS(logger, INFO) << "Unsupported output type of " << constant_arg_out.Type()
-                             << ". Can't constant fold " << node->OpType() << " node '" << node->Name() << "'";
-          converted_to_constant = false;
-          break;
-        }
-      }
-
-      if (converted_to_constant) {
-        for (size_t fetch_idx = 0; fetch_idx < fetches.size(); ++fetch_idx) {
-          OrtValue& ort_value = fetches[fetch_idx];
-          const auto output_idx = fetch_to_output_idx[fetch_idx];
-          // Build the TensorProto that corresponds to the computed OrtValue and add it as initializer to the graph.
-          auto* constant_arg_out = node->MutableOutputDefs()[output_idx];
-          const Tensor& out_tensor = ort_value.Get<Tensor>();
-          assert(out_tensor.OwnsBuffer());
-          ONNX_NAMESPACE::TensorProto out_tensorproto = utils::TensorToTensorProto(
-              out_tensor,
-              constant_arg_out->Name(),
-              /*use_tensor_buffer=*/true);
-
-          ONNX_NAMESPACE::TensorShapeProto result_shape;
-          for (auto& dim : out_tensor.Shape().GetDims()) {
-            result_shape.add_dim()->set_dim_value(dim);
+          if (size_exceeded) {
+            LOGS(logger, WARNING) << "Skipping constant folding for " << node->OpType()
+                                  << " node '" << node->Name()
+                                  << "' because actual output size exceeds the limit ("
+                                  << max_output_size << " bytes).";
+            continue;
           }
+        }
 
-          constant_arg_out->SetShape(result_shape);
-          // Inline data does not need an OrtValue to keep a backing buffer alive.
-          if (!utils::HasExternalData(out_tensorproto)) {
-            ORT_THROW_IF_ERROR(graph.AddInitializedOrtValue(out_tensorproto, OrtValue()));
-          } else {
-            ORT_THROW_IF_ERROR(graph.AddInitializedOrtValue(out_tensorproto, ort_value));
+        // Go over all output node args and substitute them with the newly computed tensors, which will be
+        // added to the graph as initializers.
+        ORT_ENFORCE(fetches.size() == fetch_to_output_idx.size());
+        converted_to_constant = true;
+        for (size_t fetch_idx = 0; fetch_idx < fetches.size(); ++fetch_idx) {
+          const auto output_idx = fetch_to_output_idx[fetch_idx];
+          const auto& constant_arg_out = *node->OutputDefs()[output_idx];
+          // XXX: Add support for SparseTensors outputs when we have sparse outputs
+          if (!utils::HasTensorType(*constant_arg_out.TypeAsProto())) {
+            LOGS(logger, INFO) << "Unsupported output type of " << constant_arg_out.Type()
+                               << ". Can't constant fold " << node->OpType() << " node '" << node->Name() << "'";
+            converted_to_constant = false;
+            break;
+          }
+        }
+
+        if (converted_to_constant) {
+          for (size_t fetch_idx = 0; fetch_idx < fetches.size(); ++fetch_idx) {
+            OrtValue& ort_value = fetches[fetch_idx];
+            const auto output_idx = fetch_to_output_idx[fetch_idx];
+            // Build the TensorProto that corresponds to the computed OrtValue and add it as initializer to the graph.
+            auto* constant_arg_out = node->MutableOutputDefs()[output_idx];
+            const Tensor& out_tensor = ort_value.Get<Tensor>();
+            assert(out_tensor.OwnsBuffer());
+            ONNX_NAMESPACE::TensorProto out_tensorproto = utils::TensorToTensorProto(
+                out_tensor,
+                constant_arg_out->Name(),
+                /*use_tensor_buffer=*/true);
+
+            ONNX_NAMESPACE::TensorShapeProto result_shape;
+            for (auto& dim : out_tensor.Shape().GetDims()) {
+              result_shape.add_dim()->set_dim_value(dim);
+            }
+
+            constant_arg_out->SetShape(result_shape);
+            // Inline data does not need an OrtValue to keep a backing buffer alive.
+            if (!utils::HasExternalData(out_tensorproto)) {
+              ORT_THROW_IF_ERROR(graph.AddInitializedOrtValue(out_tensorproto, OrtValue()));
+            } else {
+              ORT_THROW_IF_ERROR(graph.AddInitializedOrtValue(out_tensorproto, ort_value));
+            }
           }
         }
       }

@@ -71,6 +71,12 @@ TEST(GraphViewer, FilteredGraph) {
   EXPECT_EQ(viewer.NumberOfNodes(), 2);
   // we added the first two nodes in the topo order so that should still be the case
   EXPECT_THAT(subgraph.nodes, testing::ContainerEq(viewer.GetNodesInTopologicalOrder()));
+#if !defined(ORT_MINIMAL_BUILD)
+  // Priority-based topological order is computed lazily and must also respect the subgraph filter.
+  const auto& priority_order = viewer.GetNodesInTopologicalOrder(ExecutionOrder::PRIORITY_BASED);
+  EXPECT_EQ(priority_order.size(), subgraph.nodes.size());
+  EXPECT_THAT(priority_order, testing::UnorderedElementsAreArray(subgraph.nodes));
+#endif
 
   cur_node = graph.Nodes().cbegin();
   auto end_nodes = graph.Nodes().cend();
