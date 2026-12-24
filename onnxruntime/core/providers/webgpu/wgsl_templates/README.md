@@ -258,6 +258,7 @@ python tools/python/wgsl_template/test/run_tests.py
 ```
 
 Tests cover the loader, parser, generator, build orchestrator, and a smoke test
-against the in-tree templates (Pad, Transpose, im2col-matmul). The fixtures live
-under
+that validates all in-tree templates under `core/providers/webgpu` and
+`contrib_ops/webgpu` (completeness, idempotency, backend equivalence, and C++
+syntax check). Self-contained golden fixtures live under
 [`tools/python/wgsl_template/test/testcases/`](../../../../../tools/python/wgsl_template/test/testcases).
