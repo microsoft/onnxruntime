@@ -53,11 +53,14 @@ bool Conv2dSpatialTiledFitsDeviceLimits(const Conv2dSpatialTiledConfig& config,
 class Conv2dSpatialTiledProgram final : public Program<Conv2dSpatialTiledProgram> {
  public:
   Conv2dSpatialTiledProgram(const Activation& activation, bool has_bias,
-                            uint32_t output_components)
+                            uint32_t output_components, bool has_residual = false,
+                            bool broadcast_residual = false)
       : Program("Conv2dSpatialTiled"),
         activation_(activation),
         has_bias_(has_bias),
-        output_components_(output_components) {}
+        output_components_(output_components),
+        has_residual_(has_residual),
+        broadcast_residual_(broadcast_residual) {}
 
   Status GenerateShaderCode(ShaderHelper& shader) const override;
 
@@ -79,6 +82,8 @@ class Conv2dSpatialTiledProgram final : public Program<Conv2dSpatialTiledProgram
   const Activation& activation_;
   bool has_bias_;
   uint32_t output_components_;
+  bool has_residual_;
+  bool broadcast_residual_;
 };
 
 }  // namespace webgpu

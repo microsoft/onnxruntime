@@ -86,13 +86,17 @@ Conv<is_channels_last, is_fused>::ConvOptImplCache::GetOrCreate(
 
 template <bool is_channels_last, bool is_fused>
 Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context) const {
+  const auto* residual = context.NodeInputExists(3) ? context.Input<Tensor>(3) : nullptr;
+  const bool has_residual = residual != nullptr;
   // Preferred fast path on devices with a vendor subgroup-matrix tiling policy;
   // declines (handled=false) when the kernel/attrs don't qualify.
-  if (ConvOptImpl* opt_impl = opt_impl_cache_.GetOrCreate(*this, context); opt_impl != nullptr) {
-    bool handled = false;
-    ORT_RETURN_IF_ERROR(opt_impl->Compute(context, handled));
-    if (handled) {
-      return Status::OK();
+  if (!has_residual) {
+    if (ConvOptImpl* opt_impl = opt_impl_cache_.GetOrCreate(*this, context); opt_impl != nullptr) {
+      bool handled = false;
+      ORT_RETURN_IF_ERROR(opt_impl->Compute(context, handled));
+      if (handled) {
+        return Status::OK();
+      }
     }
   }
 
@@ -121,10 +125,34 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
   ORT_RETURN_IF_ERROR(ComputeConvGeometry(conv_attrs_, input_shape, kernel_shape, is_channels_last,
                                           pads, strides, dilations, output_shape));
   auto* output = context.Output(0, output_shape);
+  if (has_residual) {
+    const auto& residual_shape = residual->Shape();
+    const size_t rank = output_shape.NumDimensions();
+    const size_t channel_dim = is_channels_last ? (rank - 1) : 1;
+    if (residual_shape.NumDimensions() != rank) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "FusedConv residual input shape must have the same rank as the convolution output.");
+    }
+    for (size_t i = 0; i < rank; ++i) {
+      if (residual_shape[i] != output_shape[i] && residual_shape[i] != 1) {
+        return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                               "FusedConv residual input shape is not broadcast-compatible with the convolution output.");
+      }
+    }
+    if (residual_shape[channel_dim] != output_shape[channel_dim]) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
+                             "FusedConv residual channel broadcasting is not supported.");
+    }
+  }
   auto batch = input_shape[0];
   auto output_channels = kernel_shape[0];
   TensorShapeVector output_shape_vector = output_shape.AsShapeVector();
   auto rank = input_shape.NumDimensions();
+  const bool broadcast_residual = has_residual && residual->Shape() != output_shape;
+  if (has_residual && rank != 4) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
+                           "FusedConv residual add is only supported for 2D convolution.");
+  }
   const InlinedVector<size_t> perm = {2, 3, 1, 0};
   if (rank > 5) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "Only Conv1d, Conv2d, and Conv3d are supported.");
@@ -208,12 +236,12 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
   // For SAME_LOWER: head gets more padding ((pad_needed + 1) / 2)
   std::vector<uint32_t> updated_pads{pads[0], pads[1]};
 
-  if (CanApplyIm2ColMatMulProgram(context,
-                                  is_channels_last,
-                                  activation_,
-                                  kernel_shape,
-                                  onnxruntime::narrow<uint32_t>(conv_attrs_.group),
-                                  kernel->DataType())) {
+  if (!has_residual && CanApplyIm2ColMatMulProgram(context,
+                                                   is_channels_last,
+                                                   activation_,
+                                                   kernel_shape,
+                                                   onnxruntime::narrow<uint32_t>(conv_attrs_.group),
+                                                   kernel->DataType())) {
     // A prepacked kernel must be OHWI here. If it were packed for another consumer, the
     // argument below would be null and ApplyIm2ColMatMulProgram would fall back to
     // transposing input 1 -- which PrePackInternal already had ORT release.
@@ -241,6 +269,10 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
   const bool kernel_needs_transpose = kernel_layout_ != KernelLayout::HWIO;
 
   if (conv_attrs_.group > 1) {
+    if (has_residual) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
+                             "FusedConv residual add is not supported for grouped convolution.");
+    }
     Tensor transposed_kernel;
     if (is_channels_last) {
       const Tensor* grouped_kernel = kernel;
@@ -288,7 +320,7 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
   }
 
   const auto same_size = is_channels_last && input_height == kernel_height && input_width == kernel_width && pads[0] == 0 && pads[1] == 0;
-  if (same_size || (kernel_height == 1 && kernel_width == 1 && pads[0] == 0 && pads[1] == 0 && strides[0] == 1 && strides[1] == 1)) {
+  if (!has_residual && (same_size || (kernel_height == 1 && kernel_width == 1 && pads[0] == 0 && pads[1] == 0 && strides[0] == 1 && strides[1] == 1))) {
     Tensor transposed_kernel;
     TensorShape matmul_a_shape;
     TensorShape matmul_b_shape;
@@ -359,6 +391,7 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
           GetStorageBufferSegmentCount(input->SizeInBytes(), limits.maxStorageBufferBindingSize) +
           GetStorageBufferSegmentCount(conv_kernel->SizeInBytes(), limits.maxStorageBufferBindingSize) +
           (has_bias ? GetStorageBufferSegmentCount(bias->SizeInBytes(), limits.maxStorageBufferBindingSize) : 0) +
+          (has_residual ? GetStorageBufferSegmentCount(residual->SizeInBytes(), limits.maxStorageBufferBindingSize) : 0) +
           GetStorageBufferSegmentCount(output->SizeInBytes(), limits.maxStorageBufferBindingSize);
       if (storage_buffers <= limits.maxStorageBuffersPerShaderStage &&
           Conv2dSpatialTiledFitsDeviceLimits(spatial_config,
@@ -380,8 +413,9 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
         auto reduced_weight_shape = ReduceShapeByComponents(modified_input_output_shapes[1], output_components);
         auto reduced_output_shape =
             ReduceShapeByComponents(modified_input_output_shapes[has_bias ? 3 : 2], output_components);
-        Conv2dSpatialTiledProgram program(activation_, has_bias, output_components);
-        program.CacheHint(activation_.CacheKey())
+        Conv2dSpatialTiledProgram program(activation_, has_bias, output_components, has_residual, broadcast_residual);
+        program.CacheHint(activation_.CacheKey(), std::to_string(has_bias), std::to_string(has_residual),
+                          std::to_string(broadcast_residual))
             .AddInput({input, ProgramTensorMetadataDependency::Type, reduced_input_shape, 4})
             .AddInput({conv_kernel, ProgramTensorMetadataDependency::Type, reduced_weight_shape,
                        static_cast<int>(output_components)});
@@ -389,6 +423,13 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
           auto reduced_bias_shape = ReduceShapeByComponents(modified_input_output_shapes[2], output_components);
           program.AddInput({bias, ProgramTensorMetadataDependency::Type, reduced_bias_shape,
                             static_cast<int>(output_components)});
+        }
+        if (has_residual) {
+          auto reduced_residual_shape = ReduceShapeByComponents(residual->Shape(), output_components);
+          program.AddInput({residual,
+                            broadcast_residual ? ProgramTensorMetadataDependency::TypeAndRank
+                                               : ProgramTensorMetadataDependency::Type,
+                            reduced_residual_shape, static_cast<int>(output_components)});
         }
         program.AddOutput({output, ProgramTensorMetadataDependency::Type, reduced_output_shape,
                            static_cast<int>(output_components)})
@@ -446,7 +487,7 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
       limits.maxComputeWorkgroupSizeY >= 16 && limits.maxComputeInvocationsPerWorkgroup >= 128 &&
       limits.maxComputeWorkgroupStorageSize >= 16384u;
   const bool specialize = is_channels_last && conv2d_mm_shape_cache_.ShouldSpecialize(shape_key);
-  Conv2dMMProgram conv2d_mm_program = CreateConv2dMMProgram(activation_, inputs, pads, strides, dilations, output, dim_a_outer, dim_b_outer, dim_inner, is_channels_last, modified_input_output_shapes, allow_wide_tile, allow_wide_workgroup_y, specialize);
+  Conv2dMMProgram conv2d_mm_program = CreateConv2dMMProgram(activation_, inputs, pads, strides, dilations, output, dim_a_outer, dim_b_outer, dim_inner, is_channels_last, modified_input_output_shapes, allow_wide_tile, allow_wide_workgroup_y, specialize, residual);
   return context.RunProgram(conv2d_mm_program);
 }
 
@@ -487,7 +528,10 @@ Status Conv<is_channels_last, is_fused>::PrePackInternal(ComputeContextBase& con
   // later reverses would corrupt the weights. If CanApplyIm2ColMatMulProgram() ever
   // gains a condition not known at prepack time (pads, strides, input shape), this
   // shortcut must go away. ComputeInternal ORT_ENFORCEs the invariant.
-  if (CanApplyIm2ColMatMulProgram(context, is_channels_last, activation_,
+  // Im2ColMatMul does not consume the optional residual input. Keep residual-bearing
+  // weights on the general HWIO path so ComputeInternal can reach the residual paths.
+  if (!context.NodeInputExists(3) &&
+      CanApplyIm2ColMatMulProgram(context, is_channels_last, activation_,
                                   kernel_shape, onnxruntime::narrow<uint32_t>(conv_attrs_.group),
                                   tensor.DataType())) {
     ORT_RETURN_IF_ERROR(PrePackIm2ColMatMulWeight(context, tensor, alloc, prepacked_kernel_));
