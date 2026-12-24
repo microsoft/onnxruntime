@@ -9,7 +9,7 @@
 
 #include "core/framework/tensorprotoutils.h"
 #include "core/graph/graph_utils.h"
-#include "core/optimizer/utils.h"
+#include "core/optimizer/initializer.h"
 
 using namespace ONNX_NAMESPACE;
 using namespace ::onnxruntime::common;
@@ -39,25 +39,21 @@ bool SameDim(const TensorShapeProto_Dimension& a, const TensorShapeProto_Dimensi
 }
 
 // Returns the single axis that `node` (Unsqueeze, Squeeze or ReduceSum) reads from its "axes" attribute (before
-// opset 13) or from its constant second input, or std::nullopt if it doesn't have exactly one.
+// opset 13) or from its constant second input, or std::nullopt if it doesn't have exactly one. The input may be an
+// initializer of an enclosing graph, e.g. when the node is in a Scan body.
 std::optional<int64_t> SingleAxis(const Graph& graph, const Node& node) {
-  InlinedVector<int64_t> axes;
   const auto& inputs = node.InputDefs();
   if (inputs.size() > 1 && inputs[1]->Exists()) {
-    if (!optimizer_utils::AppendTensorFromInitializer(graph, *inputs[1], axes, true)) {
+    constexpr bool check_outer_scope = true;
+    const auto* axes = graph.GetConstantInitializer(inputs[1]->Name(), check_outer_scope);
+    if (axes == nullptr || axes->data_type() != TensorProto_DataType_INT64) {
       return std::nullopt;
     }
-  } else {
-    const auto* attr = graph_utils::GetNodeAttribute(node, "axes");
-    if (attr == nullptr) {
-      return std::nullopt;
-    }
-    axes.assign(attr->ints().begin(), attr->ints().end());
+    const Initializer values{graph, *axes, graph.ModelPath(), check_outer_scope};
+    return values.size() == 1 ? std::optional<int64_t>{values.data<int64_t>()[0]} : std::nullopt;
   }
-  if (axes.size() != 1) {
-    return std::nullopt;
-  }
-  return axes[0];
+  const auto* attr = graph_utils::GetNodeAttribute(node, "axes");
+  return attr != nullptr && attr->ints_size() == 1 ? std::optional<int64_t>{attr->ints(0)} : std::nullopt;
 }
 
 bool IsFloatTensor(const NodeArg& arg) {
@@ -66,19 +62,20 @@ bool IsFloatTensor(const NodeArg& arg) {
          type->tensor_type().elem_type() == TensorProto_DataType_FLOAT;
 }
 
-// Adds an Unsqueeze or Squeeze of `input` along axis -2, the form its opset takes.
-Node& AddAxisNode(Graph& graph, const std::string& op_type, NodeArg& input, NodeArg& output, int onnx_opset,
-                  const std::string& provider) {
+// Adds an Unsqueeze or Squeeze of `input` along `axis`, in the form its opset takes. `axis` must not be negative: these
+// ops take negative axes only from opset 11.
+Node& AddAxisNode(Graph& graph, const std::string& op_type, NodeArg& input, NodeArg& output, int64_t axis,
+                  int onnx_opset, const std::string& provider) {
   Node* node = nullptr;
   if (onnx_opset < 13) {
     node = &graph.AddNode(graph.GenerateNodeName(op_type), op_type, "MulReduceSumToMatMulFusion", {&input}, {&output});
-    node->AddAttribute("axes", std::vector<int64_t>{-2});
+    node->AddAttribute("axes", std::vector<int64_t>{axis});
   } else {
     TensorProto axes;
     axes.set_name(graph.GenerateNodeArgName(op_type + "_axes"));
     axes.set_data_type(TensorProto_DataType_INT64);
     axes.add_dims(1);
-    axes.add_int64_data(-2);
+    axes.add_int64_data(axis);
     NodeArg& axes_arg = graph_utils::AddInitializerWithOrtValue(graph, axes);
     node = &graph.AddNode(graph.GenerateNodeName(op_type), op_type, "MulReduceSumToMatMulFusion", {&input, &axes_arg},
                           {&output});
@@ -170,7 +167,7 @@ Status MulReduceSumToMatMulFusion::ApplyImpl(Graph& graph, bool& modified, int g
 
     const std::string& provider = reduce.GetExecutionProviderType();
     NodeArg& row = graph.GetOrCreateNodeArg(graph.GenerateNodeArgName("matvec_row"), nullptr);
-    Node& row_node = AddAxisNode(graph, "Unsqueeze", v, row, onnx_opset, provider);
+    Node& row_node = AddAxisNode(graph, "Unsqueeze", v, row, *v_rank - 1, onnx_opset, provider);
     CopyInputEdge(graph, *column_ptr, 0, row_node, 0);
 
     NodeArg& matmul_out = graph.GetOrCreateNodeArg(graph.GenerateNodeArgName("matvec_product"), nullptr);
@@ -183,7 +180,7 @@ Status MulReduceSumToMatMulFusion::ApplyImpl(Graph& graph, bool& modified, int g
     Node* last = &matmul;
     if (!keepdims) {
       NodeArg& squeezed = graph.GetOrCreateNodeArg(graph.GenerateNodeArgName("matvec_squeezed"), nullptr);
-      last = &AddAxisNode(graph, "Squeeze", matmul_out, squeezed, onnx_opset, provider);
+      last = &AddAxisNode(graph, "Squeeze", matmul_out, squeezed, *product_rank - 2, onnx_opset, provider);
       graph.AddEdge(matmul.Index(), last->Index(), 0, 0);
     }
 

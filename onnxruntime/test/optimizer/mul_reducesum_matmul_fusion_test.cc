@@ -72,8 +72,8 @@ std::function<void(ModelTestBuilder&)> Build(const Case& c, int opset) {
 }
 
 // Runs the case before and after the fusion, compares the outputs, and checks the fused graph's ops.
-void Check(const Case& c, bool expect_fused) {
-  for (int opset : {12, 13, 18}) {
+void Check(const Case& c, bool expect_fused, const std::vector<int>& opsets = {12, 13, 18}) {
+  for (int opset : opsets) {
     SCOPED_TRACE("opset " + std::to_string(opset));
     auto check_graph = [&](InferenceSessionWrapper& session) {
       const auto ops = CountOpsInGraph(session.GetGraph());
@@ -112,6 +112,14 @@ TEST(MulReduceSumToMatMulFusionTest, FusesWithColumnFirst) {
 
 TEST(MulReduceSumToMatMulFusionTest, FusesWithPositiveAxes) {
   Check({{2, 3, 4, 5}, {2, 3, 4}, 3, 2}, true);
+}
+
+TEST(MulReduceSumToMatMulFusionTest, FusesBeforeNegativeAxes) {
+  // Unsqueeze and Squeeze take negative axes only from opset 11, so the nodes the fusion adds can't use them before.
+  Check({{4, 5}, {4}, 1, 0}, true, {7, 10, 11});
+  Check({{2, 3, 4, 5}, {2, 3, 4}, 3, 2}, true, {7, 10, 11});
+  // The ranks of X and v differ, so the added Unsqueeze and Squeeze have different axes.
+  Check({{2, 3, 4, 5}, {4}, 1, 2}, true, {7, 10, 11});
 }
 
 TEST(MulReduceSumToMatMulFusionTest, FusesMatrixAndVector) {
@@ -175,11 +183,9 @@ void AddNodeProto(ONNX_NAMESPACE::GraphProto& graph, const std::string& op_type,
   node.add_output(output);
 }
 
-}  // namespace
-
 // The fusion applies inside a Scan body, whose inputs take their shapes from the Scan's inputs: here a linear
 // attention style recurrence that reads its state S with a key k each step, y = sum_i S[i, :] * k[i].
-TEST(MulReduceSumToMatMulFusionTest, FusesInScanBody) {
+void CheckScanBody(bool captured_axes) {
   constexpr int64_t kSteps = 3, kRows = 4, kCols = 5;
 
   ONNX_NAMESPACE::ModelProto model;
@@ -193,12 +199,14 @@ TEST(MulReduceSumToMatMulFusionTest, FusesInScanBody) {
   // No shapes in the body: they come from the Scan.
   AddValueInfo(*body.add_input(), "s", {});
   AddValueInfo(*body.add_input(), "k", {});
-  auto* axes = body.add_initializer();
+  // With `captured_axes`, the body reads its axes from the enclosing graph.
+  auto& axes_graph = captured_axes ? *model.mutable_graph() : body;
+  auto* axes = axes_graph.add_initializer();
   axes->set_name("minus_one");
   axes->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
   axes->add_dims(1);
   axes->add_int64_data(-1);
-  auto* reduce_axes = body.add_initializer();
+  auto* reduce_axes = axes_graph.add_initializer();
   reduce_axes->set_name("minus_two");
   reduce_axes->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
   reduce_axes->add_dims(1);
@@ -283,6 +291,16 @@ TEST(MulReduceSumToMatMulFusionTest, FusesInScanBody) {
       EXPECT_NEAR(y[i], expected[i], 1e-5f);
     }
   }
+}
+
+}  // namespace
+
+TEST(MulReduceSumToMatMulFusionTest, FusesInScanBody) {
+  CheckScanBody(false);
+}
+
+TEST(MulReduceSumToMatMulFusionTest, FusesInScanBodyWithCapturedAxes) {
+  CheckScanBody(true);
 }
 
 }  // namespace test
