@@ -36,6 +36,10 @@ class OpKernelContext;
 
 namespace onnxruntime {
 
+namespace concurrency {
+class ThreadPool;
+}
+
 std::unique_ptr<OpKernelInfo> CopyOpKernelInfo(const OpKernelInfo& info);
 
 class OpKernel {
@@ -112,6 +116,15 @@ class OpKernel {
     return outer_prepack_parallelism_enabled_;
   }
 
+  // Optional thread pool made available to PrePack() by SessionState when outer prepack parallelism is disabled.
+  void SetPrePackThreadPool(concurrency::ThreadPool* thread_pool) noexcept {
+    prepack_thread_pool_ = thread_pool;
+  }
+
+  concurrency::ThreadPool* GetPrePackThreadPool() const noexcept {
+    return prepack_thread_pool_;
+  }
+
   // Override this function to return a list of attributes the session can safely remove
   // after it is initialized and saved. This option is useful to reduce memory usage
   // when the kernel does not reuse the operator attributes but copies them.
@@ -179,6 +192,7 @@ class OpKernel {
   ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(OpKernel);
   std::unique_ptr<OpKernelInfo> op_kernel_info_;
   bool outer_prepack_parallelism_enabled_{false};
+  concurrency::ThreadPool* prepack_thread_pool_{nullptr};
 };
 class FuncManager;
 using KernelCreateFn = std::function<Status(FuncManager& func_mgr, const OpKernelInfo& info, std::unique_ptr<OpKernel>& out)>;

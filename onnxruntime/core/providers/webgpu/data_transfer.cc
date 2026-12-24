@@ -14,6 +14,7 @@ common::Status DataTransferImpl::CopyTensor(void const* src_data,
                                             void* dst_data,
                                             bool dst_is_gpu,
                                             size_t bytes) const {
+  std::lock_guard<std::recursive_mutex> lock{recording_.mutex};
   auto& command_state = recording_;
   if (bytes > 0) {
     if (dst_is_gpu) {
@@ -32,10 +33,10 @@ common::Status DataTransferImpl::CopyTensor(void const* src_data,
       }
     } else {
       // copy from GPU to CPU
-      buffer_manager_.Download(command_state,
-                               static_cast<WGPUBuffer>(const_cast<void*>(src_data)),
-                               dst_data,
-                               bytes);
+      return buffer_manager_.Download(command_state,
+                                      static_cast<WGPUBuffer>(const_cast<void*>(src_data)),
+                                      dst_data,
+                                      bytes);
     }
   }
 

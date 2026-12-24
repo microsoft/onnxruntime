@@ -26,12 +26,13 @@ namespace contrib {
 namespace webgpu {
 
 Status SplitPackedQKVWithRotaryEmbeddingProgram::GenerateShaderCode(ShaderHelper& sh) const {
+  const ShaderVariableHelper* total_sequence_length_input = nullptr;
   const auto& packed_qkv = sh.AddInput("packed_qkv", ShaderUsage::UseUniform);
   const auto& seqlens = sh.AddInput("seqlens", ShaderUsage::UseUniform);
   const auto& cos_cache = sh.AddInput("cos_cache", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
   const auto& sin_cache = sh.AddInput("sin_cache", ShaderUsage::UseUniform);
   if (use_total_sequence_length_input_) {
-    sh.AddInput("total_sequence_length_input", ShaderUsage::None);
+    total_sequence_length_input = &sh.AddInput("total_sequence_length_input", ShaderUsage::None);
   }
 
   const auto& query = sh.AddOutput("query", ShaderUsage::UseUniform);
@@ -49,6 +50,7 @@ Status SplitPackedQKVWithRotaryEmbeddingProgram::GenerateShaderCode(ShaderHelper
                              WGSL_TEMPLATE_VARIABLE(query, query),
                              WGSL_TEMPLATE_VARIABLE(seqlens, seqlens),
                              WGSL_TEMPLATE_VARIABLE(sin_cache, sin_cache),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(total_sequence_length_input, total_sequence_length_input),
                              WGSL_TEMPLATE_VARIABLE(val, val));
 }
 
@@ -404,7 +406,8 @@ Status GroupQueryAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext&
 
   const int flash_local_window_size = kv_empty ? -1 : local_window_size_;
   bool will_use_flash_attention = false;
-  if (!use_smooth_softmax_) {
+  // An explicit sink replaces the implicit zero logit from smooth softmax.
+  if (!use_smooth_softmax_ || head_sink != nullptr) {
     // Create a temporary parameters copy with is_packed_qkv_ set to false to check if flash attention can be applied after unpacking
     WebgpuAttentionParameters temp_params = parameters;
     temp_params.is_packed_qkv_ = false;
@@ -412,10 +415,20 @@ Status GroupQueryAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext&
   }
 
   if (kv_empty) {
-    // KV inputs are empty - shared KV layer. Only need to optionally apply RoPE to Q.
     ORT_ENFORCE(!parameters.is_packed_qkv_, "Packed QKV is not supported with kv_sequence_length==0 (shared KV layers).");
     if (do_rotary_) {
-      // Apply RoPE to Q only — K doesn't need rotation since we reuse another layer's already-rotated KV cache.
+      // The shared cache already contains processed K; this layer still owns the Q prologue.
+      Tensor normalized_query;
+      const Tensor* rotary_input = query;
+      if (has_qk_norm) {
+        normalized_query = context.CreateGPUTensor(query->DataType(), query->Shape());
+        ORT_RETURN_IF_ERROR(onnxruntime::webgpu::RunLayerNormProgram(
+            context, query, q_norm_weight, /*bias=*/nullptr, q_norm_epsilon_,
+            narrow<uint32_t>(query->Shape().Size() / parameters.head_size_), parameters.head_size_,
+            /*simplified=*/true, &normalized_query, /*mean=*/nullptr, /*inv_std_dev=*/nullptr,
+            /*fp32_normalization=*/true));
+        rotary_input = &normalized_query;
+      }
       qRotary = context.CreateGPUTensor(query->DataType(), query->Shape());
       // Query is BSD (3 dims): [batch, sequence, hidden]. Strides for bsnh layout:
       // {batch_stride, hidden_size, head_size, 1}.
@@ -426,7 +439,7 @@ Status GroupQueryAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext&
           static_cast<uint32_t>(parameters.head_size_),
           1u};
       ORT_RETURN_IF_ERROR(RunRotaryEmbedding(context,
-                                             query, seqlen_k, cos_cache, sin_cache, &qRotary,
+                                             rotary_input, seqlen_k, cos_cache, sin_cache, &qRotary,
                                              parameters.batch_size_, parameters.sequence_length_,
                                              parameters.hidden_size_, parameters.head_size_,
                                              parameters.scale_, parameters.rotary_interleaved_,

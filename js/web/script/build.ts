@@ -46,6 +46,22 @@ const BUNDLE_MODE: 'prod' | 'dev' | 'perf' | 'node' =
 const DEBUG = args.debug || process.env.npm_config_debug; // boolean|'verbose'|'save'
 
 /**
+ * Parse a boolean flag from the command line or the npm config environment. minimist and npm config both pass an
+ * explicit `--flag=false` as the string "false".
+ */
+function parseBooleanFlag(name: string): boolean {
+  const value = args[name] ?? process.env[`npm_config_${name.replace(/-/g, '_')}`] ?? false;
+  if (typeof value === 'string') {
+    const normalized = value.toLowerCase();
+    if (normalized !== 'true' && normalized !== 'false' && normalized !== '') {
+      throw new Error(`Invalid value for --${name}: "${value}". Expected true or false.`);
+    }
+    return normalized !== 'false';
+  }
+  return !!value;
+}
+
+/**
  * --webgpu-ep
  * --no-webgpu-ep (default)
  *
@@ -54,7 +70,7 @@ const DEBUG = args.debug || process.env.npm_config_debug; // boolean|'verbose'|'
  *
  * (temporary) This flag is used to test the WebGPU EP integration. It will be removed in the future.
  */
-const USE_WEBGPU_EP = args['webgpu-ep'] ?? process.env.npm_config_webgpu_ep ?? false;
+const USE_WEBGPU_EP = parseBooleanFlag('webgpu-ep');
 
 /**
  * --jspi
@@ -64,7 +80,22 @@ const USE_WEBGPU_EP = args['webgpu-ep'] ?? process.env.npm_config_webgpu_ep ?? f
  *
  * (temporary) This flag is used to test the JSPI integration. It will be removed in the future.
  */
-const USE_JSPI = args.jspi ?? process.env.npm_config_jspi ?? false;
+const USE_JSPI = parseBooleanFlag('jspi');
+
+/**
+ * --asyncify-full
+ * --no-asyncify-full (default)
+ *
+ * Load the full/unreduced native WebGPU Asyncify artifact (`ort-wasm-simd-threaded-full.asyncify.*`) instead of the
+ * reduced one in bundles that follow the default build definitions. Requires `--webgpu-ep` and cannot be combined with
+ * `--jspi`. The dedicated `ort.webgpu`, `ort.jspi`, `ort.wasm` and `ort.node` bundles are unaffected.
+ *
+ * (temporary) This flag is used to test the full native WebGPU build before it becomes the default.
+ */
+const USE_ASYNCIFY_FULL = parseBooleanFlag('asyncify-full');
+if (USE_ASYNCIFY_FULL && (!USE_WEBGPU_EP || USE_JSPI)) {
+  throw new Error('--asyncify-full requires --webgpu-ep and cannot be combined with --jspi.');
+}
 
 /**
  * Root folder of the source code: `<ORT_ROOT>/js/`
@@ -80,6 +111,9 @@ const DEFAULT_DEFINE = {
   'BUILD_DEFS.DISABLE_WASM': 'false',
   'BUILD_DEFS.DISABLE_WASM_PROXY': 'false',
   'BUILD_DEFS.ENABLE_JSPI': JSON.stringify(!!USE_JSPI),
+  'BUILD_DEFS.ENABLE_JSPI_FALLBACK': 'false',
+  'BUILD_DEFS.DEPRECATED_JSPI_BUNDLE': 'false',
+  'BUILD_DEFS.ENABLE_ASYNCIFY_FULL': JSON.stringify(!!USE_ASYNCIFY_FULL),
   'BUILD_DEFS.ENABLE_BUNDLE_WASM_JS': 'false',
   'BUILD_DEFS.DISABLE_WEBGPU': JSON.stringify(!USE_WEBGPU_EP),
   'BUILD_DEFS.DISABLE_WEBNN': 'false',
@@ -131,14 +165,15 @@ const terserAlreadyBuilt = new Map();
  *
  * We assume the minimized code does not contain any dynamic import calls.
  */
-async function minifyWasmModuleJsForBrowser(filepath: string): Promise<string> {
-  const code = terserAlreadyBuilt.get(filepath);
+async function minifyWasmModuleJsForBrowser(filepath: string, pthreadWorkerName = 'em-pthread'): Promise<string> {
+  const cacheKey = `${filepath}::${pthreadWorkerName}`;
+  const code = terserAlreadyBuilt.get(cacheKey);
   if (code) {
     return code;
   }
 
   const doMinify = (async () => {
-    const TIME_TAG = `BUILD:terserMinify:${filepath}`;
+    const TIME_TAG = `BUILD:terserMinify:${cacheKey}`;
     console.time(TIME_TAG);
 
     let contents = await fs.readFile(filepath, { encoding: 'utf-8' });
@@ -180,6 +215,24 @@ async function minifyWasmModuleJsForBrowser(filepath: string): Promise<string> {
                          })(),`,
     );
 
+    // When a bundle embeds multiple Emscripten pthread loaders (e.g. JSPI + Asyncify fallback),
+    // namespace each loader's pthread worker name so only the loader that spawned the worker
+    // bootstraps inside that worker. Match both exact `"em-pthread"` and Debug (`ASSERTIONS=1`)
+    // `"em-pthread-"` prefix literals (`'em-pthread-' + PThread.nextWorkerID`), preserving any trailing dash.
+    if (pthreadWorkerName !== 'em-pthread') {
+      const pthreadPattern = /(['"])em-pthread(-?)\1/g;
+      const pthreadMatches = [...contents.matchAll(pthreadPattern)];
+      if (pthreadMatches.length < 3) {
+        throw new Error(
+          `Expected at least 3 "em-pthread" occurrences in "${filepath}" while namespacing pthread worker, found ${pthreadMatches.length}.`,
+        );
+      }
+      contents = contents.replace(
+        pthreadPattern,
+        (_match, quote: string, trailingDash: string) => `${quote}${pthreadWorkerName}${trailingDash}${quote}`,
+      );
+    }
+
     // Use terser to minify the code with special configurations:
     // - use `global_defs` to define `process` and `globalThis.process` as `undefined`, so terser can tree-shake the
     //   Node.js specific code.
@@ -197,7 +250,7 @@ async function minifyWasmModuleJsForBrowser(filepath: string): Promise<string> {
     return result.code!;
   })();
 
-  terserAlreadyBuilt.set(filepath, doMinify);
+  terserAlreadyBuilt.set(cacheKey, doMinify);
   return doMinify;
 }
 
@@ -279,7 +332,7 @@ async function buildBundle(options: esbuild.BuildOptions) {
  *
  * The distribution code is split into multiple files:
  *  - [output-name][.min].[m]js
- *  - ort-wasm-simd-threaded[.jsep|.asyncify|.jspi].mjs
+ *  - ort-wasm-simd-threaded[.jsep|.asyncify|.jspi].mjs or ort-wasm-simd-threaded-full.asyncify.mjs
  */
 async function buildOrt({
   isProduction = false,
@@ -303,12 +356,24 @@ async function buildOrt({
   }
 
   if (define['BUILD_DEFS.ENABLE_BUNDLE_WASM_JS'] === 'true') {
+    const hasJspiFallback =
+      define['BUILD_DEFS.ENABLE_JSPI'] === 'true' && define['BUILD_DEFS.ENABLE_JSPI_FALLBACK'] === 'true';
     plugins.push({
       name: 'emscripten-mjs-handler',
       setup(build: esbuild.PluginBuild) {
-        build.onLoad({ filter: /dist[\\/]ort-.*wasm.*\.mjs$/ }, async (args) => ({
-          contents: await minifyWasmModuleJsForBrowser(args.path),
-        }));
+        build.onLoad({ filter: /dist[\\/]ort-.*wasm.*\.mjs$/ }, async (args) => {
+          let pthreadWorkerName = 'em-pthread';
+          if (hasJspiFallback) {
+            if (args.path.endsWith('.jspi.mjs')) {
+              pthreadWorkerName = 'em-pthread-jspi';
+            } else if (args.path.endsWith('.asyncify.mjs')) {
+              pthreadWorkerName = 'em-pthread-asyncify';
+            }
+          }
+          return {
+            contents: await minifyWasmModuleJsForBrowser(args.path, pthreadWorkerName),
+          };
+        });
       },
     });
   }
@@ -589,6 +654,10 @@ async function main() {
       outputName: 'ort.node',
       define: {
         ...DEFAULT_DEFINE,
+        'BUILD_DEFS.ENABLE_JSPI': 'false',
+        'BUILD_DEFS.ENABLE_JSPI_FALLBACK': 'false',
+        'BUILD_DEFS.ENABLE_ASYNCIFY_FULL': 'false',
+        'BUILD_DEFS.DISABLE_WEBGPU': 'true',
         'BUILD_DEFS.DISABLE_JSEP': 'true',
         'BUILD_DEFS.DISABLE_WEBNN': 'true',
         'BUILD_DEFS.DISABLE_WEBGL': 'true',
@@ -603,6 +672,10 @@ async function main() {
       outputName: 'ort.node',
       define: {
         ...DEFAULT_DEFINE,
+        'BUILD_DEFS.ENABLE_JSPI': 'false',
+        'BUILD_DEFS.ENABLE_JSPI_FALLBACK': 'false',
+        'BUILD_DEFS.ENABLE_ASYNCIFY_FULL': 'false',
+        'BUILD_DEFS.DISABLE_WEBGPU': 'true',
         'BUILD_DEFS.DISABLE_JSEP': 'true',
         'BUILD_DEFS.DISABLE_WEBNN': 'true',
         'BUILD_DEFS.DISABLE_WEBGL': 'true',
@@ -649,12 +722,15 @@ async function main() {
       define: { ...DEFAULT_DEFINE, 'BUILD_DEFS.DISABLE_WEBGL': 'true', 'BUILD_DEFS.ENABLE_BUNDLE_WASM_JS': 'true' },
     });
 
-    // ort.webgpu[.min].[m]js
+    // ort.webgpu[.min].[m]js (JSPI with automatic Asyncify fallback)
     await addAllWebBuildTasks({
       outputName: 'ort.webgpu',
       define: {
         ...DEFAULT_DEFINE,
+        'BUILD_DEFS.ENABLE_ASYNCIFY_FULL': 'false',
         'BUILD_DEFS.DISABLE_WEBGPU': 'false',
+        'BUILD_DEFS.ENABLE_JSPI': 'true',
+        'BUILD_DEFS.ENABLE_JSPI_FALLBACK': 'true',
         'BUILD_DEFS.DISABLE_JSEP': 'true',
         'BUILD_DEFS.DISABLE_WEBGL': 'true',
       },
@@ -666,20 +742,26 @@ async function main() {
       format: 'esm',
       define: {
         ...DEFAULT_DEFINE,
+        'BUILD_DEFS.ENABLE_ASYNCIFY_FULL': 'false',
         'BUILD_DEFS.DISABLE_WEBGPU': 'false',
+        'BUILD_DEFS.ENABLE_JSPI': 'true',
+        'BUILD_DEFS.ENABLE_JSPI_FALLBACK': 'true',
         'BUILD_DEFS.DISABLE_JSEP': 'true',
         'BUILD_DEFS.DISABLE_WEBGL': 'true',
         'BUILD_DEFS.ENABLE_BUNDLE_WASM_JS': 'true',
       },
     });
 
-    // ort.jspi[.min].[m]js
+    // ort.jspi[.min].[m]js (deprecated strict JSPI-only bundles preserved for compatibility with zero asset change)
     await addAllWebBuildTasks({
       outputName: 'ort.jspi',
       define: {
         ...DEFAULT_DEFINE,
+        'BUILD_DEFS.ENABLE_ASYNCIFY_FULL': 'false',
         'BUILD_DEFS.DISABLE_WEBGPU': 'false',
         'BUILD_DEFS.ENABLE_JSPI': 'true',
+        'BUILD_DEFS.ENABLE_JSPI_FALLBACK': 'false',
+        'BUILD_DEFS.DEPRECATED_JSPI_BUNDLE': 'true',
         'BUILD_DEFS.DISABLE_JSEP': 'true',
         'BUILD_DEFS.DISABLE_WEBGL': 'true',
       },
@@ -691,8 +773,11 @@ async function main() {
       format: 'esm',
       define: {
         ...DEFAULT_DEFINE,
+        'BUILD_DEFS.ENABLE_ASYNCIFY_FULL': 'false',
         'BUILD_DEFS.DISABLE_WEBGPU': 'false',
         'BUILD_DEFS.ENABLE_JSPI': 'true',
+        'BUILD_DEFS.ENABLE_JSPI_FALLBACK': 'false',
+        'BUILD_DEFS.DEPRECATED_JSPI_BUNDLE': 'true',
         'BUILD_DEFS.DISABLE_JSEP': 'true',
         'BUILD_DEFS.DISABLE_WEBGL': 'true',
         'BUILD_DEFS.ENABLE_BUNDLE_WASM_JS': 'true',
@@ -704,6 +789,10 @@ async function main() {
       outputName: 'ort.wasm',
       define: {
         ...DEFAULT_DEFINE,
+        'BUILD_DEFS.ENABLE_JSPI': 'false',
+        'BUILD_DEFS.ENABLE_JSPI_FALLBACK': 'false',
+        'BUILD_DEFS.ENABLE_ASYNCIFY_FULL': 'false',
+        'BUILD_DEFS.DISABLE_WEBGPU': 'true',
         'BUILD_DEFS.DISABLE_JSEP': 'true',
         'BUILD_DEFS.DISABLE_WEBNN': 'true',
         'BUILD_DEFS.DISABLE_WEBGL': 'true',
@@ -716,6 +805,10 @@ async function main() {
       format: 'esm',
       define: {
         ...DEFAULT_DEFINE,
+        'BUILD_DEFS.ENABLE_JSPI': 'false',
+        'BUILD_DEFS.ENABLE_JSPI_FALLBACK': 'false',
+        'BUILD_DEFS.ENABLE_ASYNCIFY_FULL': 'false',
+        'BUILD_DEFS.DISABLE_WEBGPU': 'true',
         'BUILD_DEFS.DISABLE_JSEP': 'true',
         'BUILD_DEFS.DISABLE_WEBNN': 'true',
         'BUILD_DEFS.DISABLE_WEBGL': 'true',

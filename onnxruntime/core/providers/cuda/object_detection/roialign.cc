@@ -54,6 +54,8 @@ Status RoiAlign<T>::ComputeInternal(OpKernelContext* context) const {
   // batch indices
   const auto* batch_indices_ptr = context->Input<Tensor>(2);
 
+  ORT_RETURN_IF_ERROR(CheckROIAlignValidInput(X_ptr, rois_ptr, batch_indices_ptr));
+
   const auto& x_dims = X_ptr->Shape();
   const auto& rois_dims = rois_ptr->Shape();
   const auto& batch_indices_dims = batch_indices_ptr->Shape();
@@ -61,15 +63,11 @@ Status RoiAlign<T>::ComputeInternal(OpKernelContext* context) const {
   auto num_rois = batch_indices_dims[0];
   auto num_roi_cols = rois_dims[1];
 
-  auto status = CheckROIAlignValidInput(X_ptr, rois_ptr, batch_indices_ptr);
-  if (status != Status::OK()) {
-    return status;
-  }
-
   Tensor& Y = *context->Output(0, {num_rois, x_dims[1], this->output_height_, this->output_width_});
   int64_t output_size = Y.Shape().Size();
 
   if (output_size > 0) {
+    ORT_RETURN_IF_ERROR(CheckSpatialDimensions(x_dims[2], x_dims[3]));
     RoiAlignImpl(
         Stream(context),
         output_size,  // num threads

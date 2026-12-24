@@ -15,6 +15,7 @@
 #include "test/util/include/inference_session_wrapper.h"
 #include <array>
 #include <cmath>
+#include <limits>
 
 #include "gtest/gtest.h"
 
@@ -237,6 +238,58 @@ void NchwcOptimizerTester(const std::function<void(NchwcTestHelper& helper)>& bu
 }
 
 #ifndef DISABLE_CONTRIB_OPS
+
+TEST(NchwcOptimizerTests, UpsampleRejectsOutputDimensionOverflow) {
+  const auto channels = static_cast<int64_t>(MlasNchwcGetBlockSize());
+  if (channels <= 1) {
+    GTEST_SKIP() << "NCHWc is not supported on this platform.";
+  }
+
+  constexpr auto error = "NCHWc Upsample output dimension overflows int64";
+  for (int axis : {2, 3}) {
+    for (bool dynamic : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "axis=" << axis << ", dynamic=" << dynamic);
+      const std::unordered_map<std::string, int> domain_to_version{{kOnnxDomain, 18}, {kMSNchwcDomain, 1}};
+      Model model("nchwc_upsample_overflow", false, {}, {}, {}, domain_to_version, {},
+                  DefaultLoggingManager().DefaultLogger(), ModelOptions(true, true));
+      Graph& graph = model.MainGraph();
+      NchwcTestHelper helper(graph);
+
+      // An empty batch tests shape validation without performing any upsampling.
+      const std::vector<int64_t> shape{0, channels, 2, 2};
+      ONNX_NAMESPACE::TypeProto type;
+      auto& tensor_type = *type.mutable_tensor_type();
+      tensor_type.set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+      for (int64_t dim : shape) {
+        tensor_type.mutable_shape()->add_dim()->set_dim_value(dim);
+      }
+      if (dynamic) {
+        tensor_type.mutable_shape()->mutable_dim(axis)->set_dim_param("spatial");
+      }
+
+      auto* input = helper.MakeInput<float>(shape, type);
+      Node& upsample = helper.AddNode("Upsample", {input}, {helper.MakeOutput()}, kMSNchwcDomain);
+      std::vector<int64_t> scales{1, 1, 1, 1};
+      scales[axis] = std::numeric_limits<int64_t>::max();
+      upsample.AddAttribute("scales", scales);
+
+      if (!dynamic) {
+        EXPECT_STATUS_NOT_OK_AND_HAS_SUBSTR(graph.Resolve(), error);
+        continue;
+      }
+
+      ASSERT_STATUS_OK(graph.Resolve());
+      SessionOptions options;
+      options.graph_optimization_level = TransformerLevel::Default;
+      InferenceSessionWrapper session{options, GetEnvironment()};
+      const auto data = model.ToProto().SerializeAsString();
+      ASSERT_STATUS_OK(session.Load(data.data(), static_cast<int>(data.size())));
+      ASSERT_STATUS_OK(session.Initialize());
+      std::vector<OrtValue> fetches;
+      EXPECT_STATUS_NOT_OK_AND_HAS_SUBSTR(session.Run(RunOptions{}, helper.feeds_, helper.output_names_, &fetches), error);
+    }
+  }
+}
 
 TEST(NchwcOptimizerTests, ConvWithZeroOutputChannelsIsNotTransformed) {
   for (bool no_bias : {false, true}) {
@@ -1032,6 +1085,73 @@ TEST(NchwcOptimizerTests, ConvBinaryBroadcast) {
   for (auto& op_type : op_types) {
     test_case(op_type);
   }
+}
+
+TEST(NchwcOptimizerTests, ConvBinaryZeroBatch) {
+  auto test_case = [&](const std::string& op_type) {
+    auto build_test_case = [&](NchwcTestHelper& helper) {
+      auto* input_arg = helper.MakeInput<float>({0, 32, 23, 23});
+      auto* conv1_output_arg = helper.MakeIntermediate();
+      auto* conv2_output_arg = helper.MakeIntermediate();
+      auto* output_arg = helper.MakeOutput();
+
+      helper.AddConvNode(input_arg, conv1_output_arg, {32, 32, 3, 3});
+      helper.AddConvNode(input_arg, conv2_output_arg, {32, 32, 3, 3});
+      helper.AddNode(op_type, {conv1_output_arg, conv2_output_arg}, {output_arg});
+    };
+
+    auto check_nchwc_graph = [&](InferenceSessionWrapper& session) {
+      auto op_to_count = CountOpsInGraph(session.GetGraph());
+      EXPECT_EQ(op_to_count["com.microsoft.nchwc.Conv"], 2);
+      EXPECT_EQ(op_to_count["Reshape"], 3);
+      EXPECT_EQ(op_to_count[op_type], 1);
+    };
+
+    NchwcOptimizerTester(build_test_case, check_nchwc_graph);
+  };
+
+  // A zero dimension is not treated as a proven match, so the inputs of the binary
+  // operator are reshaped. The reshape must not infer the channel count from an
+  // empty tensor.
+  std::vector<std::string> op_types{"Add", "Sum"};
+  for (auto& op_type : op_types) {
+    test_case(op_type);
+  }
+}
+
+TEST(NchwcOptimizerTests, ConvBinarySymbolicBatchZeroAtRuntime) {
+  auto build_test_case = [&](NchwcTestHelper& helper) {
+    auto make_input = [&](const std::string& batch_param) {
+      ONNX_NAMESPACE::TypeProto type_proto;
+      type_proto.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+      type_proto.mutable_tensor_type()->mutable_shape()->add_dim()->set_dim_param(batch_param);
+      for (int64_t dim : {32, 23, 23}) {
+        type_proto.mutable_tensor_type()->mutable_shape()->add_dim()->set_dim_value(dim);
+      }
+      return helper.MakeInput<float>({0, 32, 23, 23}, type_proto);
+    };
+
+    auto* input1_arg = make_input("batch1");
+    auto* input2_arg = make_input("batch2");
+    auto* conv1_output_arg = helper.MakeIntermediate();
+    auto* conv2_output_arg = helper.MakeIntermediate();
+    auto* output_arg = helper.MakeOutput();
+
+    helper.AddConvNode(input1_arg, conv1_output_arg, {32, 32, 3, 3});
+    helper.AddConvNode(input2_arg, conv2_output_arg, {32, 32, 3, 3});
+    helper.AddNode("Add", {conv1_output_arg, conv2_output_arg}, {output_arg});
+  };
+
+  auto check_nchwc_graph = [&](InferenceSessionWrapper& session) {
+    auto op_to_count = CountOpsInGraph(session.GetGraph());
+    EXPECT_EQ(op_to_count["com.microsoft.nchwc.Conv"], 2);
+    EXPECT_EQ(op_to_count["Reshape"], 3);
+    EXPECT_EQ(op_to_count["Add"], 1);
+  };
+
+  // The batch dimensions are different symbols, so the inputs of the Add are
+  // reshaped, and both batches are zero when the model is run.
+  NchwcOptimizerTester(build_test_case, check_nchwc_graph);
 }
 
 TEST(NchwcOptimizerTests, ConvMulChannelScale) {

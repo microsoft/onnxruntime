@@ -19,6 +19,7 @@ Status ApplyTemplate<"nn/im2col_matmul.wgsl.template">(ShaderHelper& shader_help
   auto& __param_vec_size = params.param_vec_size;
 
   // Extract variables
+  auto* __var_bias = params.var_bias;
   auto* __var_output = params.var_output;
   auto* __var_src = params.var_src;
   auto* __var_weight = params.var_weight;
@@ -32,7 +33,7 @@ Status ApplyTemplate<"nn/im2col_matmul.wgsl.template">(ShaderHelper& shader_help
 //   7 | #param use_subgroup
 //   8 | #param vec_size
 //   9 | // Mirrors ActivationKind; static_asserts in im2col_matmul.cc enforce these values.
-//  10 | // 0=None, 1=Relu, 2=Sigmoid, 3=Clip, 4=HardSigmoid, 5=LeakyRelu, 6=Tanh, 7=QuickGelu.
+//  10 | // 0=None, 1=Relu, 2=Sigmoid, 3=Clip, 4=HardSigmoid, 5=LeakyRelu, 6=Tanh, 7=QuickGelu, 8=HardSwish.
 //  11 | // Keep branches synchronized with IsActivationSupported().
 //  12 | #param activation_kind
 //  13 | // QuickGelu only: alpha 1 drops the multiply, and the alpha uniform is not emitted.
@@ -151,8 +152,10 @@ ss << "fn load_bias(n : u32) -> output_element_t {\n";
 if (__param_has_bias) {
 //  71 |   if (n < uniforms.im2col_n) {
 ss << "  if (n < uniforms.im2col_n) {\n";
-//  72 |     return output_element_t(bias[n]);
-ss << "    return output_element_t(bias[n]);\n";
+//  72 |     return output_element_t(bias.getByOffset(n));
+ss << "    return output_element_t(";
+ss << __var_bias->GetByOffset("n");
+ss << ");\n";
 //  73 |   }
 ss << "  }\n";
 //  74 | #endif
@@ -362,16 +365,22 @@ ss << "    output_data = output_data * (output_element_t(1) / (output_element_t(
 ss << "    output_data = output_data * (output_element_t(1) / (output_element_t(1) + exp(-(output_element_t(uniforms.activation_param_0) * output_data))));\n";
 // 173 | #endif
 }
-// 174 | #endif
+// 174 | #elif activation_kind == 8
+} else if (__param_activation_kind == 8) {
+// 175 |     let clipped = clamp(output_data + output_element_t(3.0), output_element_t(0.0), output_element_t(6.0));
+ss << "    let clipped = clamp(output_data + output_element_t(3.0), output_element_t(0.0), output_element_t(6.0));\n";
+// 176 |     output_data = select(output_data * (clipped * output_element_t(1.0 / 6.0)), output_data, output_data >= output_element_t(3.0));
+ss << "    output_data = select(output_data * (clipped * output_element_t(1.0 / 6.0)), output_data, output_data >= output_element_t(3.0));\n";
+// 177 | #endif
 }
-// 175 |     write_output(batch, m_base + m_idx, n_base, output_data);
+// 178 |     write_output(batch, m_base + m_idx, n_base, output_data);
 ss << "    write_output(batch, m_base + m_idx, n_base, output_data);\n";
-// 176 |   }
+// 179 |   }
 ss << "  }\n";
-// 177 | }  // MAIN
+// 180 | }  // MAIN
 MainFunctionEnd();
 ss << "\n";
-// 178 |
+// 181 |
 
 
   return Status::OK();

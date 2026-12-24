@@ -4,6 +4,7 @@
 #pragma once
 
 #include <charconv>
+#include <cmath>
 #include <optional>
 #include <string>
 #include <system_error>
@@ -31,6 +32,20 @@ inline int ResolveCudaSessionOption(const std::optional<std::string>& configured
   return parsed;
 }
 
+inline float ResolveCudaSessionOption(const std::optional<std::string>& configured, const char* key, const char* env,
+                                      float default_value, float min_value, float max_value) {
+  const auto value = configured.has_value() ? configured : ParseEnvironmentVariable<std::string>(env);
+  if (!value.has_value()) {
+    return default_value;
+  }
+  float parsed = 0.0f;
+  const auto result = std::from_chars(value->data(), value->data() + value->size(), parsed);
+  ORT_ENFORCE(result.ec == std::errc{} && result.ptr == value->data() + value->size() &&
+                  std::isfinite(parsed) && parsed >= min_value && parsed <= max_value,
+              key, " (", env, ") must be a finite number in [", min_value, ", ", max_value, "], got '", *value, "'.");
+  return parsed;
+}
+
 // 0/1 switch: throws unless the result is exactly "0" or "1" (an integer parse would also take "00", "01" or "-0").
 inline bool ResolveCudaSessionSwitch(const std::optional<std::string>& configured, const char* key, const char* env,
                                      bool default_value) {
@@ -46,8 +61,49 @@ inline int ReadCudaSessionOption(const OpKernelInfo& info, const char* key, cons
                                   max_value);
 }
 
+inline float ReadCudaSessionOption(const OpKernelInfo& info, const char* key, const char* env,
+                                   float default_value, float min_value, float max_value) {
+  return ResolveCudaSessionOption(info.GetConfigOptions().GetConfigEntry(key), key, env, default_value, min_value,
+                                  max_value);
+}
+
 inline bool ReadCudaSessionSwitch(const OpKernelInfo& info, const char* key, const char* env, bool default_value) {
   return ResolveCudaSessionSwitch(info.GetConfigOptions().GetConfigEntry(key), key, env, default_value);
+}
+
+inline int ConfigureKvBlockStore(const OpKernelInfo& info, onnxruntime::cuda::KvBlockStore* store) {
+  // An explicitly empty setting is malformed rather than unset, so it must not fall back to the environment.
+  const auto hot_cache_tokens = info.GetConfigOptions().GetConfigEntry(onnxruntime::cuda::kKvStreamHotCacheTokensKey);
+  ORT_ENFORCE(!hot_cache_tokens.has_value() || !hot_cache_tokens->empty(),
+              onnxruntime::cuda::kKvStreamHotCacheTokensKey, " must not be empty.");
+  if (store != nullptr && store->IsConfigured()) {
+    return static_cast<int>(store->Config().hot_cache_tokens);
+  }
+  onnxruntime::cuda::KvBlockStoreConfig config;
+  std::string error;
+  ORT_ENFORCE(onnxruntime::cuda::ParseKvBlockStoreConfig(
+                  [&](const char* key) { return info.GetConfigOptions().GetConfigOrDefault(key, ""); },
+                  config, error,
+                  ParseEnvironmentVariableWithDefault<std::string>(onnxruntime::cuda::kKvStreamHotCacheTokensEnv,
+                                                                   "")),
+              error);
+  if (store != nullptr) {
+    store->Configure(config);
+  }
+  return static_cast<int>(config.hot_cache_tokens);
+}
+
+// For QMoE, which needs only the declared pinned host KV bytes. DynamicSparseAttention reads and validates the DSA
+// hot-cache setting, so a model without it never depends on that setting.
+inline void ConfigureKvBlockStoreHostPinnedBytes(const OpKernelInfo& info, onnxruntime::cuda::KvBlockStore* store) {
+  uint64_t bytes = 0;
+  std::string error;
+  ORT_ENFORCE(onnxruntime::cuda::ParseKvStreamHostPinnedBytes(
+                  [&](const char* key) { return info.GetConfigOptions().GetConfigOrDefault(key, ""); }, bytes, error),
+              error);
+  if (store != nullptr) {
+    store->ConfigureHostPinnedBytes(bytes);
+  }
 }
 
 }  // namespace onnxruntime::contrib::cuda

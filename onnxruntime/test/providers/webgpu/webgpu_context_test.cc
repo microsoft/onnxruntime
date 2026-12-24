@@ -4,11 +4,13 @@
 #include <algorithm>
 #include <array>
 #include <barrier>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <string>
@@ -18,6 +20,7 @@
 #include <vector>
 
 #include "gtest/gtest.h"
+#include <gsl/util>
 #if defined(GTEST_HAS_ABSL) && !defined(GTEST_NO_ABSL_FLAGS)
 #include "absl/flags/reflection.h"
 #endif
@@ -29,6 +32,7 @@
 #include "core/graph/onnx_protobuf.h"
 #include "core/providers/webgpu/allocator.h"
 #include "core/providers/webgpu/buffer_manager.h"
+#include "core/providers/webgpu/data_transfer.h"
 #include "core/providers/webgpu/program_cache_key.h"
 #include "core/providers/webgpu/webgpu_context.h"
 #include "core/providers/webgpu/webgpu_execution_provider.h"
@@ -51,6 +55,10 @@
 #if !defined(__wasm__) && !defined(USE_EXTERNAL_DAWN)
 #include "dawn/native/DawnNative.h"
 #include "test/providers/webgpu/webgpu_context_test_helper.h"
+#endif
+
+#if defined(_WIN32) && defined(DAWN_ENABLE_D3D12) && !defined(USE_EXTERNAL_DAWN)
+#include "dawn/native/D3D12Backend.h"
 #endif
 
 namespace onnxruntime {
@@ -283,13 +291,39 @@ void TestCopyAfterDeferredDispatch(bool upload, bool checked_completion = false)
   EXPECT_TRUE(recording.deferred_dispatches.empty());
 
   std::array<uint32_t, 16> result{};
-  buffer_manager.Download(recording, upload ? output.Get() : copy.Get(), result.data(), sizeof(result));
+  ASSERT_STATUS_OK(
+      buffer_manager.Download(recording, upload ? output.Get() : copy.Get(), result.data(), sizeof(result)));
   std::array<uint32_t, 16> expected;
   expected.fill(8);
   EXPECT_EQ(result, expected);
 }
 
 #if !defined(__wasm__)
+#if defined(__APPLE__) && !defined(USE_EXTERNAL_DAWN)
+TEST(WebGpuContextTest, DefaultMetalSubgroupMatrixConfigs) {
+  RunWithFreshDefaultContext([]() {
+    auto provider = WebGpuProviderFactoryCreator::Create(ConfigOptions{})->CreateProvider();
+    ASSERT_NE(provider, nullptr);
+    const auto& context = webgpu::WebGpuContextFactory::GetContext(0);
+    ASSERT_EQ(context.AdapterInfo().backendType, wgpu::BackendType::Metal);
+    const auto& configs = context.SubgroupMatrixConfigs();
+    bool has_fp32_8x8 = false;
+    bool has_mixed_8x8 = false;
+    for (size_t i = 0; i < configs.configCount; ++i) {
+      const auto& config = configs.configs[i];
+      if (config.M == 8 && config.N == 8 && config.K == 8 &&
+          config.resultComponentType == wgpu::SubgroupMatrixComponentType::F32) {
+        has_fp32_8x8 |= config.componentType == wgpu::SubgroupMatrixComponentType::F32;
+        has_mixed_8x8 |= config.componentType == wgpu::SubgroupMatrixComponentType::F16;
+      }
+    }
+    if (has_fp32_8x8) {
+      EXPECT_TRUE(has_mixed_8x8);
+    }
+  });
+}
+#endif
+
 TEST(WebGpuContextTest, DawnCacheInterfaceSharedContextIdentity) {
   RunWithFreshDefaultContext([]() {
     OrtDawnCacheInterface cache{};
@@ -304,6 +338,12 @@ TEST(WebGpuContextTest, DawnCacheInterfaceSharedContextIdentity) {
     ASSERT_NE(first, nullptr);
     auto second = WebGpuProviderFactoryCreator::Create(options);
     ASSERT_NE(second, nullptr);
+    auto* configured_context = &webgpu::WebGpuContextFactory::GetContext(0);
+    ConfigOptions omitted_options;
+    ASSERT_STATUS_OK(omitted_options.AddConfigEntry(kOrtSessionOptionCompileOnly, "1"));
+    auto omitted = WebGpuProviderFactoryCreator::Create(omitted_options);
+    ASSERT_NE(omitted, nullptr);
+    EXPECT_EQ(&webgpu::WebGpuContextFactory::GetContext(0), configured_context);
     auto& shared = webgpu::WebGpuContextFactory::DefaultContext();
     EXPECT_EQ(&shared, &webgpu::WebGpuContextFactory::GetContext(0));
     webgpu::WebGpuContextFactory::ReleaseContext(0);
@@ -326,6 +366,61 @@ TEST(WebGpuContextTest, DawnCacheInterfaceRejectsConflictingConfiguration) {
     auto other_cache = cache;
     const auto other_address = std::to_string(reinterpret_cast<uintptr_t>(&other_cache));
     ASSERT_STATUS_OK(options.AddConfigEntry(kDawnCacheInterface, other_address.c_str()));
+    WebGpuProviderFactoryCreator::Create(options);
+  },
+                                      "different dawnCacheInterface");
+}
+
+TEST(WebGpuContextTest, DawnCacheInterfaceRejectsExplicitDisableOnCachedContext) {
+  ExpectDawnCacheConfigurationFailure([]() {
+    OrtDawnCacheInterface cache{};
+    cache.version = ORT_DAWN_CACHE_INTERFACE_VERSION;
+    cache.load = [](const void*, size_t, void*, size_t, void*) -> size_t { return 0; };
+    cache.store = [](const void*, size_t, const void*, size_t, void*) {};
+    ConfigOptions options;
+    ASSERT_STATUS_OK(options.AddConfigEntry(kOrtSessionOptionCompileOnly, "1"));
+    ASSERT_STATUS_OK(options.AddConfigEntry(
+        kDawnCacheInterface, std::to_string(reinterpret_cast<uintptr_t>(&cache)).c_str()));
+    auto first = WebGpuProviderFactoryCreator::Create(options);
+    ASSERT_NE(first, nullptr);
+    ASSERT_STATUS_OK(options.AddConfigEntry(kDawnCacheInterface, "0"));
+    WebGpuProviderFactoryCreator::Create(options);
+  },
+                                      "different dawnCacheInterface");
+}
+
+TEST(WebGpuContextTest, DawnCacheInterfaceOmittedAndExplicitDisableShareUncachedContext) {
+  RunWithFreshDefaultContext([]() {
+    ConfigOptions options;
+    ASSERT_STATUS_OK(options.AddConfigEntry(kOrtSessionOptionCompileOnly, "1"));
+    auto first = WebGpuProviderFactoryCreator::Create(options);
+    ASSERT_NE(first, nullptr);
+    auto* uncached_context = &webgpu::WebGpuContextFactory::GetContext(0);
+    ASSERT_STATUS_OK(options.AddConfigEntry(kDawnCacheInterface, "0"));
+    auto disabled = WebGpuProviderFactoryCreator::Create(options);
+    ASSERT_NE(disabled, nullptr);
+    EXPECT_EQ(&webgpu::WebGpuContextFactory::GetContext(0), uncached_context);
+    ConfigOptions omitted_options;
+    ASSERT_STATUS_OK(omitted_options.AddConfigEntry(kOrtSessionOptionCompileOnly, "1"));
+    auto omitted = WebGpuProviderFactoryCreator::Create(omitted_options);
+    ASSERT_NE(omitted, nullptr);
+    EXPECT_EQ(&webgpu::WebGpuContextFactory::GetContext(0), uncached_context);
+  },
+                             true);
+}
+
+TEST(WebGpuContextTest, DawnCacheInterfaceRejectsLateConfigurationOnUncachedContext) {
+  ExpectDawnCacheConfigurationFailure([]() {
+    OrtDawnCacheInterface cache{};
+    cache.version = ORT_DAWN_CACHE_INTERFACE_VERSION;
+    cache.load = [](const void*, size_t, void*, size_t, void*) -> size_t { return 0; };
+    cache.store = [](const void*, size_t, const void*, size_t, void*) {};
+    ConfigOptions options;
+    ASSERT_STATUS_OK(options.AddConfigEntry(kOrtSessionOptionCompileOnly, "1"));
+    auto first = WebGpuProviderFactoryCreator::Create(options);
+    ASSERT_NE(first, nullptr);
+    ASSERT_STATUS_OK(options.AddConfigEntry(
+        kDawnCacheInterface, std::to_string(reinterpret_cast<uintptr_t>(&cache)).c_str()));
     WebGpuProviderFactoryCreator::Create(options);
   },
                                       "different dawnCacheInterface");
@@ -394,6 +489,359 @@ TEST(WebGpuContextTest, UploadFollowsDeferredDispatch) {
   TestCopyAfterDeferredDispatch(true);
 }
 
+void ExpectSubmissionLinks(const profiling::Events& events, std::initializer_list<size_t> dispatch_counts,
+                           InlinedHashSet<std::string>* previous_ids = nullptr) {
+  InlinedHashMap<std::string, const profiling::EventRecord*> submissions;
+  auto expected = dispatch_counts.begin();
+  size_t dispatch_count = 0;
+  for (const auto& event : events) {
+    if (event.name != "WebGPU::Submit") continue;
+    ASSERT_TRUE(event.args.contains("submission_id"));
+    const auto& id = event.args.at("submission_id");
+    EXPECT_FALSE(id.empty());
+    EXPECT_TRUE(submissions.emplace(id, &event).second);
+    if (previous_ids) {
+      EXPECT_TRUE(previous_ids->insert(id).second);
+    }
+    ASSERT_NE(expected, dispatch_counts.end());
+    EXPECT_EQ(std::count_if(events.begin(), events.end(), [&](const auto& dispatch) {
+                return dispatch.args.contains("clock_alignment") && dispatch.args.contains("submission_id") &&
+                       dispatch.args.at("submission_id") == id;
+              }),
+              *expected);
+    dispatch_count += *expected++;
+  }
+  EXPECT_EQ(submissions.size(), dispatch_counts.size());
+  size_t dispatches = 0;
+  for (const auto& event : events) {
+    if (!event.args.contains("clock_alignment")) continue;
+    ++dispatches;
+    ASSERT_TRUE(event.args.contains("submission_id"));
+    const auto submit = submissions.find(event.args.at("submission_id"));
+    ASSERT_NE(submit, submissions.end());
+    if (event.args.at("clock_alignment") == "d3d12_clock_calibration") {
+      EXPECT_GE(event.ts, submit->second->ts - 1000);
+    }
+  }
+  EXPECT_EQ(dispatches, dispatch_count);
+}
+
+webgpu::DispatchCommandInfo MakeProfilingDispatch(webgpu::WebGpuContext& context) {
+  wgpu::ShaderSourceWGSL source{};
+  source.code = R"(
+    @group(0) @binding(0) var<storage, read_write> output: array<u32>;
+    @compute @workgroup_size(1)
+    fn main() { output[0] = 42u; }
+  )";
+  wgpu::ShaderModuleDescriptor shader_desc{};
+  shader_desc.nextInChain = &source;
+  wgpu::ComputePipelineDescriptor pipeline_desc{};
+  pipeline_desc.compute.module = context.Device().CreateShaderModule(&shader_desc);
+  pipeline_desc.compute.entryPoint = "main";
+  webgpu::DispatchCommandInfo dispatch;
+  dispatch.compute_pipeline = context.Device().CreateComputePipeline(&pipeline_desc);
+  wgpu::BufferDescriptor buffer_desc{};
+  buffer_desc.size = sizeof(uint32_t);
+  buffer_desc.usage = wgpu::BufferUsage::Storage;
+  wgpu::BindGroupEntry entry{};
+  entry.buffer = context.Device().CreateBuffer(&buffer_desc);
+  entry.size = sizeof(uint32_t);
+  wgpu::BindGroupDescriptor bind_group_desc{};
+  bind_group_desc.layout = dispatch.compute_pipeline->GetBindGroupLayout(0);
+  bind_group_desc.entryCount = 1;
+  bind_group_desc.entries = &entry;
+  dispatch.bind_group = context.Device().CreateBindGroup(&bind_group_desc);
+  dispatch.pending_kernel_info.emplace("profile", "test", "dispatch", "key",
+                                       std::vector<webgpu::ProgramInput>{}, std::vector<webgpu::ProgramOutput>{});
+  return dispatch;
+}
+
+TEST(WebGpuContextTest, ReplayProfilesEncodingSeparatelyFromSubmission) {
+  ConfigOptions options;
+  auto ep = WebGpuProviderFactoryCreator::Create(options)->CreateProvider();
+  ASSERT_NE(ep, nullptr);
+  if (!webgpu::WebGpuContextFactory::GetContext(0).DeviceHasFeature(wgpu::FeatureName::TimestampQuery)) {
+    GTEST_SKIP() << "Timestamp queries are unavailable.";
+  }
+  RunWithFreshDefaultContext([]() {
+    webgpu::WebGpuContextConfig config;
+    const auto command_count = config.max_num_pending_dispatches + 1;
+    auto& context = webgpu::WebGpuContextFactory::CreateContext(config);
+    auto release = gsl::finally([]() { webgpu::WebGpuContextFactory::ReleaseContext(0); });
+    ASSERT_TRUE(context.DeviceHasFeature(wgpu::FeatureName::TimestampQuery));
+    webgpu::CommandRecordingState recording;
+    auto& manager = context.BufferManager();
+    std::vector<webgpu::CapturedCommand> commands;
+    context.SetProfilingStartTime(std::chrono::high_resolution_clock::now());
+    context.StartProfiling();
+    context.CaptureBegin(&commands, manager, recording);
+    for (uint32_t i = 0; i < command_count; ++i) {
+      recording.deferred_dispatches.push_back(MakeProfilingDispatch(context));
+      ASSERT_STATUS_OK(context.Flush(manager, recording));
+    }
+    context.CaptureEnd(recording);
+    profiling::Events captured;
+    context.CollectProfilingData(captured);
+    ASSERT_EQ(commands.size(), command_count);
+    for (bool profile : {true, false}) {
+      if (profile) context.StartProfiling();
+      context.Replay(commands, manager, recording);
+      ASSERT_STATUS_OK(context.FlushAndWaitChecked(manager, recording));
+      profiling::Events events;
+      context.CollectProfilingData(events);
+      if (!profile) {
+        EXPECT_TRUE(events.empty());
+        continue;
+      }
+      ExpectSubmissionLinks(events, {config.max_num_pending_dispatches, 1});
+      EXPECT_EQ(std::count_if(events.begin(), events.end(), [](const auto& event) {
+                  return event.args.contains("clock_alignment");
+                }),
+                command_count);
+      EXPECT_EQ(std::count_if(events.begin(), events.end(), [](const auto& event) {
+                  return event.name == "WebGPU::Encode";
+                }),
+                2);
+      for (const auto& encode : events) {
+        if (encode.name != "WebGPU::Encode") continue;
+        for (const auto& other : events) {
+          if (other.name == "WebGPU::Submit" || other.name == "WebGPU::Wait") {
+            EXPECT_TRUE(encode.ts + encode.dur <= other.ts || other.ts + other.dur <= encode.ts);
+          }
+        }
+      }
+    }
+  });
+}
+
+TEST(WebGpuContextTest, HostProcsFirstPreventBundledCalibrationInLaterDefaultContext) {
+#if defined(_WIN32) && defined(DAWN_ENABLE_D3D12) && !defined(USE_EXTERNAL_DAWN) && !defined(BUILD_DAWN_SHARED_LIBRARY)
+  RunWithFreshDefaultContext([]() {
+    const auto feature = wgpu::InstanceFeatureName::TimedWaitAny;
+    wgpu::InstanceDescriptor instance_desc{};
+    instance_desc.requiredFeatureCount = 1;
+    instance_desc.requiredFeatures = &feature;
+    dawn::native::Instance instance{&instance_desc};
+    wgpu::RequestAdapterOptions adapter_options{};
+    adapter_options.backendType = wgpu::BackendType::D3D12;
+    auto adapters = instance.EnumerateAdapters(&adapter_options);
+    ASSERT_FALSE(adapters.empty());
+    const auto device_feature = wgpu::FeatureName::ImplicitDeviceSynchronization;
+    wgpu::DeviceDescriptor device_desc{};
+    device_desc.requiredFeatureCount = 1;
+    device_desc.requiredFeatures = &device_feature;
+    // Use a copied host table to exercise ownership without ever passing foreign objects to native helpers.
+    const auto procs = dawn::native::GetProcs();
+    webgpu::WebGpuContextConfig host_config;
+    host_config.context_id = 1;
+    host_config.instance = instance.Get();
+    host_config.device = adapters.front().CreateDevice(&device_desc);
+    ASSERT_NE(host_config.device, nullptr);
+    host_config.dawn_proc_table = &procs;
+    webgpu::WebGpuContextFactory::CreateContext(host_config);
+    wgpu::Device host_device = wgpu::Device::Acquire(host_config.device);
+    auto release_host = gsl::finally([]() { webgpu::WebGpuContextFactory::ReleaseContext(1); });
+    auto& context = webgpu::WebGpuContextFactory::CreateContext({});
+    auto release_default = gsl::finally([]() { webgpu::WebGpuContextFactory::ReleaseContext(0); });
+    ASSERT_TRUE(context.DeviceHasFeature(wgpu::FeatureName::TimestampQuery));
+    context.SetProfilingStartTime(std::chrono::high_resolution_clock::now());
+    context.StartProfiling();
+    webgpu::CommandRecordingState recording;
+    recording.deferred_dispatches.push_back(MakeProfilingDispatch(context));
+    ASSERT_STATUS_OK(context.FlushAndWaitChecked(context.BufferManager(), recording));
+    profiling::Events events;
+    context.CollectProfilingData(events);
+    ExpectSubmissionLinks(events, {1});
+    size_t dispatches = 0;
+    for (const auto& event : events) {
+      if (event.args.contains("clock_alignment")) {
+        ++dispatches;
+        EXPECT_EQ(event.args.at("clock_alignment"), "first_submit");
+      }
+    }
+    EXPECT_EQ(dispatches, 1u);
+  });
+#else
+  GTEST_SKIP() << "Proc ownership regression requires bundled D3D12 Dawn on Windows.";
+#endif
+}
+
+TEST(WebGpuContextTest, NativeProfilingUsesCpuOriginAcrossRunsAndSubmissions) {
+#if defined(_WIN32) && defined(DAWN_ENABLE_D3D12) && !defined(USE_EXTERNAL_DAWN)
+  ConfigOptions options;
+  auto ep = WebGpuProviderFactoryCreator::Create(options)->CreateProvider();
+  ASSERT_NE(ep, nullptr);
+  auto& webgpu_ep = static_cast<WebGpuExecutionProvider&>(*ep);
+  auto& context = webgpu::WebGpuContextFactory::GetContext(0);
+  if (context.AdapterInfo().backendType != wgpu::BackendType::D3D12 ||
+      !context.DeviceHasFeature(wgpu::FeatureName::TimestampQuery)) {
+    GTEST_SKIP() << "D3D12 timestamp queries are unavailable.";
+  }
+  RecordProperty("adapter", std::string{std::string_view{context.AdapterInfo().device}});
+  auto native_device = dawn::native::d3d12::GetD3D12Device(context.Device().Get());
+  auto native_queue = dawn::native::d3d12::GetD3D12CommandQueue(context.Device().Get());
+  ASSERT_NE(native_device, nullptr);
+  ASSERT_NE(native_queue, nullptr);
+
+  wgpu::ShaderSourceWGSL source{};
+  source.code = R"(
+    @group(0) @binding(0) var<storage, read_write> output: array<u32>;
+    @compute @workgroup_size(1)
+    fn main() { output[0] = 42u; }
+  )";
+  wgpu::ShaderModuleDescriptor shader_desc{};
+  shader_desc.nextInChain = &source;
+  wgpu::ComputePipelineDescriptor pipeline_desc{};
+  pipeline_desc.compute.module = context.Device().CreateShaderModule(&shader_desc);
+  pipeline_desc.compute.entryPoint = "main";
+  auto pipeline = context.Device().CreateComputePipeline(&pipeline_desc);
+  wgpu::BufferDescriptor buffer_desc{};
+  buffer_desc.size = sizeof(uint32_t);
+  buffer_desc.usage = wgpu::BufferUsage::Storage;
+  auto output = context.Device().CreateBuffer(&buffer_desc);
+  wgpu::BindGroupEntry entry{};
+  entry.buffer = output;
+  entry.size = sizeof(uint32_t);
+  wgpu::BindGroupDescriptor bind_group_desc{};
+  bind_group_desc.layout = pipeline.GetBindGroupLayout(0);
+  bind_group_desc.entryCount = 1;
+  bind_group_desc.entries = &entry;
+  auto bind_group = context.Device().CreateBindGroup(&bind_group_desc);
+
+  // An origin before either run catches incorrectly resetting the session timeline.
+  const auto origin = std::chrono::high_resolution_clock::now() - std::chrono::seconds(1);
+  context.SetProfilingStartTime(origin);
+  int64_t previous_timestamp = 0;
+  InlinedHashSet<std::string> previous_submission_ids;
+  for (int run = 0; run < 2; ++run) {
+    const auto earliest = TimeDiffMicroSeconds(origin);
+    context.StartProfiling();
+    int64_t queue_released = earliest;
+    for (int submit = 0; submit < 2; ++submit) {
+      webgpu::DispatchCommandInfo dispatch;
+      dispatch.compute_pipeline = pipeline;
+      dispatch.bind_group = bind_group;
+      dispatch.pending_kernel_info.emplace("profile", "test", "dispatch", "key",
+                                           std::vector<webgpu::ProgramInput>{},
+                                           std::vector<webgpu::ProgramOutput>{});
+      auto& recording = webgpu_ep.Recording();
+      recording.deferred_dispatches.push_back(std::move(dispatch));
+      recording.has_unsubmitted_work.store(true, std::memory_order_relaxed);
+      Microsoft::WRL::ComPtr<ID3D12Fence> gate;
+      // Always release the queue, including if Flush throws or a test assertion fails.
+      auto release_queue = gsl::finally([&gate]() {
+        if (gate) gate->Signal(1);
+      });
+      if (submit == 0) {
+        ASSERT_TRUE(SUCCEEDED(native_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate))));
+        ASSERT_TRUE(SUCCEEDED(native_queue->Wait(gate.Get(), 1)));
+        const auto flush_status = context.Flush(webgpu_ep.BufferManager(), recording);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        queue_released = TimeDiffMicroSeconds(origin);
+        ASSERT_TRUE(SUCCEEDED(gate->Signal(1)));
+        ASSERT_STATUS_OK(flush_status);
+      }
+      ASSERT_STATUS_OK(context.FlushAndWaitChecked(webgpu_ep.BufferManager(), recording));
+    }
+    profiling::Events events;
+    context.CollectProfilingData(events);
+    ExpectSubmissionLinks(events, {1, 1}, &previous_submission_ids);
+    const auto latest = TimeDiffMicroSeconds(origin);
+    profiling::Events gpu_events;
+    size_t cpu_events = 0;
+    for (const auto& event : events) {
+      if (event.args.contains("clock_alignment")) {
+        gpu_events.push_back(event);
+      } else {
+        ++cpu_events;
+        EXPECT_EQ(event.args.at("execution_side"), "cpu");
+        EXPECT_GE(event.ts, earliest - 1000);
+        EXPECT_LE(event.ts + event.dur, latest + 1000);
+        EXPECT_GE(event.dur, 0);
+      }
+    }
+    ASSERT_EQ(gpu_events.size(), 2u);
+    EXPECT_GT(cpu_events, 0u);
+    // Submission anchoring would put this event before the CPU released the queue.
+    EXPECT_GE(gpu_events.front().ts, queue_released - 1000);
+    for (const auto& event : gpu_events) {
+      EXPECT_EQ(event.args.at("clock_alignment"), "d3d12_clock_calibration");
+      EXPECT_GE(event.ts, earliest - 1000);
+      EXPECT_LE(event.ts + event.dur, latest + 1000);
+      EXPECT_GE(event.ts, previous_timestamp);
+      EXPECT_GE(event.dur, 0);
+      previous_timestamp = event.ts;
+    }
+  }
+  webgpu::DispatchCommandInfo unprofiled_dispatch;
+  unprofiled_dispatch.compute_pipeline = pipeline;
+  unprofiled_dispatch.bind_group = bind_group;
+  webgpu_ep.Recording().deferred_dispatches.push_back(std::move(unprofiled_dispatch));
+  ASSERT_STATUS_OK(context.FlushAndWaitChecked(webgpu_ep.BufferManager(), webgpu_ep.Recording()));
+  profiling::Events unprofiled_events;
+  context.CollectProfilingData(unprofiled_events);
+  EXPECT_TRUE(unprofiled_events.empty());
+#else
+  GTEST_SKIP() << "Native D3D12 clock calibration requires bundled Dawn on Windows.";
+#endif
+}
+
+TEST(WebGpuContextTest, HostCalibrationValidatesSamplesAndPreservesOrigin) {
+#ifdef _WIN32
+  ConfigOptions options;
+  auto ep = WebGpuProviderFactoryCreator::Create(options)->CreateProvider();
+  ASSERT_NE(ep, nullptr);
+  auto& context = webgpu::WebGpuContextFactory::GetContext(0);
+  struct State {
+    int calls = 0;
+    bool succeed = true;
+    double scale = 1.0;
+    static int ORT_API_CALL Calibrate(void*, OrtWebGpuClockCalibration* result, void* data) {
+      auto& current = *static_cast<State*>(data);
+      ++current.calls;
+      LARGE_INTEGER qpc{};
+      if (!current.succeed || !QueryPerformanceCounter(&qpc)) return 0;
+      *result = {9000000000000000000ULL, static_cast<uint64_t>(qpc.QuadPart), current.scale};
+      return 1;
+    }
+  } state;
+  OrtWebGpuClockCalibrationCallbackInfo info{1, State::Calibrate, &state};
+  const auto origin = std::chrono::high_resolution_clock::now() - std::chrono::seconds(1);
+  auto calibrate = [&](wgpu::BackendType backend = wgpu::BackendType::D3D12) {
+    return webgpu::CalibrateHostTimestamps(context.Device(), backend, origin, info);
+  };
+  const auto sample = calibrate();
+  ASSERT_TRUE(sample.has_value());
+  EXPECT_GE(sample->ToCpuMicroseconds(9000000000000000000ULL), 999000);
+  EXPECT_LE(sample->ToCpuMicroseconds(9000000000000000000ULL), TimeDiffMicroSeconds(origin) + 1000);
+  for (const double scale : {0.0, -1.0, std::numeric_limits<double>::quiet_NaN(),
+                             std::numeric_limits<double>::infinity()}) {
+    state.scale = scale;
+    EXPECT_FALSE(calibrate());
+  }
+  state.scale = 1;
+  state.succeed = false;
+  EXPECT_FALSE(calibrate());
+  const auto calls = state.calls;
+  EXPECT_FALSE(calibrate(wgpu::BackendType::Vulkan));
+  info.version = 2;
+  EXPECT_FALSE(calibrate());
+  info.version = 1;
+  info.callback = nullptr;
+  EXPECT_FALSE(calibrate());
+  EXPECT_EQ(state.calls, calls);
+#else
+  const OrtWebGpuClockCalibrationCallbackInfo info{
+      1, [](void*, OrtWebGpuClockCalibration*, void*) -> int {
+        ADD_FAILURE() << "Non-Windows calibration invoked the host.";
+        return 0;
+      },
+      nullptr};
+  EXPECT_FALSE(webgpu::CalibrateHostTimestamps({}, wgpu::BackendType::D3D12,
+                                               std::chrono::high_resolution_clock::now(), info));
+#endif
+}
+
 TEST(WebGpuQueueUploadTest, SizesSourceOffsetsAndPartialWrites) {
   ConfigOptions options;
   auto ep = WebGpuProviderFactoryCreator::Create(options)->CreateProvider();
@@ -418,7 +866,7 @@ TEST(WebGpuQueueUploadTest, SizesSourceOffsetsAndPartialWrites) {
       manager.Upload(recording, source.data() + source_offset, buffer.Get(), size);
       std::fill(source.begin(), source.end(), 0xcc);
       InlinedVector<uint8_t> result(capacity);
-      manager.Download(recording, buffer.Get(), result.data(), capacity);
+      ASSERT_STATUS_OK(manager.Download(recording, buffer.Get(), result.data(), capacity));
       for (size_t i = 0; i < size; ++i) {
         ASSERT_EQ(result[i], static_cast<uint8_t>(i * 31 + 7)) << i;
       }
@@ -448,7 +896,7 @@ TEST(WebGpuQueueUploadTest, MappedAtCreation) {
     ASSERT_EQ(buffer.GetMapState(), wgpu::BufferMapState::Unmapped);
     EXPECT_FALSE(recording.command_encoder);
     std::array<uint32_t, 16> result{};
-    context.BufferManager().Download(recording, buffer.Get(), result.data(), sizeof(result));
+    ASSERT_STATUS_OK(context.BufferManager().Download(recording, buffer.Get(), result.data(), sizeof(result)));
     auto expected = data;
     if (size == 0) expected.fill(0);
     EXPECT_EQ(result, expected);
@@ -481,9 +929,9 @@ TEST(WebGpuQueueUploadTest, RepeatedUploadsFollowRecordedCopies) {
       source->fill(99);
     }
     std::array<uint32_t, 16> result{};
-    manager.Download(recording, snapshot.Get(), result.data(), sizeof(result));
+    ASSERT_STATUS_OK(manager.Download(recording, snapshot.Get(), result.data(), sizeof(result)));
     for (auto actual : result) EXPECT_EQ(actual, value - 1);
-    manager.Download(recording, buffer.Get(), result.data(), sizeof(result));
+    ASSERT_STATUS_OK(manager.Download(recording, buffer.Get(), result.data(), sizeof(result)));
     for (auto actual : result) EXPECT_EQ(actual, value);
   }
   ASSERT_STATUS_OK(context.PopErrorScope());
@@ -507,7 +955,7 @@ TEST(WebGpuQueueUploadTest, CaptureAndReplayRetainStagingPath) {
     context.BufferManager().Upload(recording, data.data(), buffer.Get(), sizeof(data));
     recording.graph_capture_state = webgpu::GraphCaptureState::Default;
     std::array<uint32_t, 16> result{};
-    context.BufferManager().Download(recording, buffer.Get(), result.data(), sizeof(result));
+    ASSERT_STATUS_OK(context.BufferManager().Download(recording, buffer.Get(), result.data(), sizeof(result)));
     EXPECT_EQ(result, data);
   }
   ASSERT_STATUS_OK(context.PopErrorScope());
@@ -539,7 +987,7 @@ TYPED_TEST(WebGpuQueueUploadTypeTest, PreservesTensorBytesAndHostLifetime) {
     context.BufferManager().Upload(recording, data.data(), buffer.Get(), bytes);
     data.fill(TypeParam{});
     std::array<uint8_t, capacity> result{};
-    context.BufferManager().Download(recording, buffer.Get(), result.data(), result.size());
+    ASSERT_STATUS_OK(context.BufferManager().Download(recording, buffer.Get(), result.data(), result.size()));
     EXPECT_EQ(std::memcmp(result.data(), expected.data(), bytes), 0);
   }
   ASSERT_STATUS_OK(context.PopErrorScope());
@@ -1011,6 +1459,86 @@ TEST(WebGpuContextTest, CheckedCompletionDetectsLostExternalDevice) {
 #endif
 }
 
+TEST(WebGpuContextTest, DownloadReturnsStatusOnDeviceLoss) {
+#if defined(__wasm__) || defined(USE_EXTERNAL_DAWN)
+  GTEST_SKIP() << "Dawn native device loss injection is unavailable.";
+#else
+  RunWithExternalCompletionContext([](auto& context, auto& ep, const auto& lost, auto&) {
+    auto& recording = ep.Recording();
+    std::array<uint32_t, 16> data{};
+    wgpu::BufferDescriptor desc{};
+    desc.size = sizeof(data);
+    desc.usage = wgpu::BufferUsage::CopySrc | wgpu::BufferUsage::CopyDst;
+    auto buffer = context.Device().CreateBuffer(&desc);
+    ASSERT_NE(buffer, nullptr);
+
+    context.Device().ForceLoss(wgpu::DeviceLostReason::Unknown, "download-device-loss");
+    ASSERT_EQ(context.Instance().WaitAny(context.Device().GetLostFuture(), 0), wgpu::WaitStatus::Success);
+    EXPECT_TRUE(*lost);
+
+    const auto download_status = ep.BufferManager().Download(recording, buffer.Get(), data.data(), sizeof(data));
+    EXPECT_FALSE(download_status.IsOK());
+    EXPECT_THAT(download_status.ErrorMessage(), testing::HasSubstr("Failed to download data from buffer"));
+
+    CPUAllocator cpu_allocator;
+    const OrtMemoryInfo gpu_info(WEBGPU_BUFFER, OrtDeviceAllocator, webgpu::WebGpuDevice(1), OrtMemTypeDefault);
+    Tensor src(DataTypeImpl::GetType<uint32_t>(), TensorShape{16}, buffer.Get(), gpu_info);
+    Tensor dst(DataTypeImpl::GetType<uint32_t>(), TensorShape{16}, data.data(), cpu_allocator.Info());
+    webgpu::DataTransfer transfer(ep.BufferManager(), recording, 1);
+    const auto copy_status = transfer.CopyTensor(src, dst);
+    EXPECT_FALSE(copy_status.IsOK());
+    EXPECT_THAT(copy_status.ErrorMessage(), testing::HasSubstr("Failed to download data from buffer"));
+  });
+#endif
+}
+
+TEST(WebGpuContextTest, DownloadReturnsStatusOnWaitFailure) {
+#if defined(__wasm__) || defined(USE_EXTERNAL_DAWN)
+  GTEST_SKIP() << "Dawn native device creation is unavailable.";
+#else
+  RunWithExternalCompletionContext([](auto& context, auto& ep, const auto&, auto&) {
+    auto& recording = ep.Recording();
+    std::array<uint32_t, 16> data{};
+    wgpu::BufferDescriptor desc{};
+    desc.size = sizeof(data);
+    desc.usage = wgpu::BufferUsage::CopySrc | wgpu::BufferUsage::CopyDst;
+    auto buffer = context.Device().CreateBuffer(&desc);
+    ASSERT_NE(buffer, nullptr);
+
+    const auto status = ep.BufferManager().Download(recording, buffer.Get(), data.data(), sizeof(data));
+    EXPECT_FALSE(status.IsOK());
+    EXPECT_THAT(status.ErrorMessage(), testing::HasSubstr("Failed to wait for the operation"));
+  },
+                                   false);
+#endif
+}
+
+TEST(WebGpuContextTest, DownloadReturnsStatusOnDeferredDispatchFailure) {
+  ConfigOptions options;
+  auto ep = WebGpuProviderFactoryCreator::Create(options)->CreateProvider();
+  auto& webgpu_ep = static_cast<WebGpuExecutionProvider&>(*ep);
+  auto& context = webgpu::WebGpuContextFactory::GetContext(0);
+  auto& recording = webgpu_ep.Recording();
+
+  std::array<uint32_t, 16> data{};
+  wgpu::BufferDescriptor desc{};
+  desc.size = sizeof(data);
+  desc.usage = wgpu::BufferUsage::CopySrc | wgpu::BufferUsage::CopyDst;
+  auto buffer = context.Device().CreateBuffer(&desc);
+  ASSERT_NE(buffer, nullptr);
+
+  webgpu::DispatchCommandInfo invalid_dispatch;
+  invalid_dispatch.program_key = "download-missing-pipeline";
+  recording.deferred_dispatches.push_back(std::move(invalid_dispatch));
+  recording.has_unsubmitted_work.store(true, std::memory_order_relaxed);
+
+  const auto status = webgpu_ep.BufferManager().Download(recording, buffer.Get(), data.data(), sizeof(data));
+  EXPECT_FALSE(status.IsOK());
+  EXPECT_THAT(status.ErrorMessage(), testing::HasSubstr("No cached or pending pipeline"));
+  EXPECT_TRUE(recording.deferred_dispatches.empty());
+  ASSERT_STATUS_OK(webgpu_ep.BufferManager().Download(recording, buffer.Get(), data.data(), sizeof(data)));
+}
+
 TEST(WebGpuContextTest, BufferReuseFollowsCachePolicyAndRecordingSubmission) {
   ConfigOptions options;
   auto ep = WebGpuProviderFactoryCreator::Create(options)->CreateProvider();
@@ -1232,6 +1760,70 @@ TEST(WebGpuContextTest, InitializerFlushRetiresSharedUniformBuffers) {
     }
   });
 }
+
+#if !defined(__wasm__) && !defined(USE_EXTERNAL_DAWN)
+uint64_t BuffersUsage(const webgpu::WebGpuContext& context) {
+  return dawn::native::ComputeEstimatedMemoryUsageInfo(context.Device().Get()).buffersUsage;
+}
+
+// https://github.com/microsoft/onnxruntime/issues/34237
+TEST(WebGpuContextTest, ReleasedProviderFreesInitializersWhileContextIsShared) {
+  RunWithFreshDefaultContext([]() {
+    // Another live session keeps the shared context alive.
+    auto resident = WebGpuProviderFactoryCreator::Create(ConfigOptions{})->CreateProvider();
+    ASSERT_NE(resident, nullptr);
+    auto& context = webgpu::WebGpuContextFactory::GetContext(0);
+    constexpr size_t kInitializerBytes = size_t{4} << 20;
+    const auto baseline = BuffersUsage(context);
+    for (int cycle = 0; cycle < 2; ++cycle) {
+      SCOPED_TRACE(cycle);
+      auto provider = WebGpuProviderFactoryCreator::Create(ConfigOptions{})->CreateProvider();
+      ASSERT_NE(provider, nullptr);
+      {
+        auto allocators = provider->CreatePreferredAllocators();
+        ASSERT_FALSE(allocators.empty());
+        auto& allocator = allocators.front();
+        ASSERT_EQ(allocator->Info().alloc_type, OrtReadOnlyAllocator);
+        auto* initializer = static_cast<WGPUBuffer>(allocator->Alloc(kInitializerBytes));
+        ASSERT_NE(initializer, nullptr);
+        EXPECT_GE(BuffersUsage(context), baseline + kInitializerBytes);
+        // UMA devices map initializers at creation; uploading them unmaps them.
+        if (wgpuBufferGetMapState(initializer) == WGPUBufferMapState_Mapped) {
+          wgpuBufferUnmap(initializer);
+        }
+        // A session frees its initializers before its providers are destroyed. With no unsubmitted
+        // work, the buffer is released right away.
+        allocator->Free(initializer);
+        EXPECT_LT(BuffersUsage(context), baseline + kInitializerBytes);
+      }
+      provider.reset();
+      EXPECT_LT(BuffersUsage(context), baseline + kInitializerBytes);
+    }
+  });
+}
+
+TEST(WebGpuContextTest, InitializerReleaseWaitsForUnsubmittedWork) {
+  RunWithFreshDefaultContext([]() {
+    auto ep = WebGpuProviderFactoryCreator::Create(ConfigOptions{})->CreateProvider();
+    ASSERT_NE(ep, nullptr);
+    auto& context = webgpu::WebGpuContextFactory::GetContext(0);
+    auto& manager = context.InitializerBufferManager();
+    constexpr size_t kBytes = size_t{4} << 20;
+    const auto baseline = BuffersUsage(context);
+    webgpu::CommandRecordingState recording;
+    auto buffer = manager.Create(recording, kBytes, wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst);
+    ASSERT_NE(buffer, nullptr);
+    // Unsubmitted work may still use the buffer, so its release waits for the submission.
+    recording.has_unsubmitted_work.store(true, std::memory_order_relaxed);
+    manager.Release(buffer, &recording);
+    EXPECT_GE(BuffersUsage(context), baseline + kBytes);
+    // Any flush of the recording retires it, not only a flush through the initializer manager.
+    ASSERT_STATUS_OK(context.Flush(context.BufferManager(), recording));
+    EXPECT_FALSE(recording.has_unsubmitted_work.load());
+    EXPECT_LT(BuffersUsage(context), baseline + kBytes);
+  });
+}
+#endif
 
 TEST(WebGpuContextTest, FailedFlushDiscardsPendingBuffersFromBothManagers) {
   RunWithFreshDefaultContext([]() {
@@ -1621,16 +2213,19 @@ TEST(WebGpuContextTest, EnableRobustnessRejectsInvalidValue) {
 
 TEST(WebGpuContextTest, FeatureListsRejectInvalidEntries) {
   for (const auto* key : {kEnableFeatures, kDisableFeatures}) {
-    for (const char* value : {"unknown", "subgroupMatrix,subgroupMatrix", "subgroupMatrix,", ",subgroupMatrix"}) {
+    for (const char* value : {"unknown", "subgroupMatrix,subgroupMatrix", "weightLoadUma,weightLoadUma",
+                              "subgroupMatrix,", ",subgroupMatrix"}) {
       ConfigOptions options;
       ASSERT_STATUS_OK(options.AddConfigEntry(key, value));
       EXPECT_THROW(WebGpuProviderFactoryCreator::Create(options), OnnxRuntimeException);
     }
   }
-  ConfigOptions options;
-  ASSERT_STATUS_OK(options.AddConfigEntry(kEnableFeatures, "subgroupMatrix"));
-  ASSERT_STATUS_OK(options.AddConfigEntry(kDisableFeatures, "subgroupMatrix"));
-  EXPECT_THROW(WebGpuProviderFactoryCreator::Create(options), OnnxRuntimeException);
+  for (const char* feature : {"subgroupMatrix", "weightLoadUma"}) {
+    ConfigOptions options;
+    ASSERT_STATUS_OK(options.AddConfigEntry(kEnableFeatures, feature));
+    ASSERT_STATUS_OK(options.AddConfigEntry(kDisableFeatures, feature));
+    EXPECT_THROW(WebGpuProviderFactoryCreator::Create(options), OnnxRuntimeException);
+  }
 }
 
 TEST(WebGpuContextTest, EnableFeaturesRespectsHardwareCapabilities) {
@@ -1823,6 +2418,21 @@ TEST(WebGpuContextTest, WeightLoadAccelerationOffDoesNotRequireDeviceSupport) {
                     kWeightLoadAcceleration_Off))
                 ->CreateProvider();
   ASSERT_NE(ep, nullptr);
+}
+
+TEST(WebGpuContextTest, WeightLoadUmaDoesNotEnableAcceleration) {
+  for (const auto* key : {kEnableFeatures, kDisableFeatures}) {
+    auto options = CompileOnlyWeightLoadAccelerationOptions(kWeightLoadAcceleration_Off);
+    ASSERT_STATUS_OK(options.AddConfigEntry(key, "weightLoadUma"));
+    auto ep = WebGpuProviderFactoryCreator::Create(options)->CreateProvider();
+    ASSERT_NE(ep, nullptr);
+#if defined(__wasm__)
+    // WebAssembly retains its ordinary external-data loader.
+    EXPECT_NE(ep->GetExternalDataLoader(), nullptr);
+#else
+    EXPECT_EQ(ep->GetExternalDataLoader(), nullptr);
+#endif
+  }
 }
 
 TEST(WebGpuContextTest, PreferredWeightLoadAccelerationFallsBackWithoutDeviceSupport) {
@@ -2455,6 +3065,76 @@ void RunD3D12AcceleratedExternalInitializerSessionTest(
   const auto* output_data = output.Data<float>();
   for (size_t index = 0; index < weights.size(); ++index) {
     EXPECT_FLOAT_EQ(output_data[index], input[index] + weights[index]);
+  }
+}
+
+TEST(WebGpuContextTest, D3D12UMAWeightLoadingIsPerSession) {
+  auto probe_provider = WebGpuProviderFactoryCreator::Create(
+                            WeightLoadAccelerationOptions(kWeightLoadAcceleration_Required))
+                            ->CreateProvider();
+  auto& context = webgpu::WebGpuContextFactory::GetContext(0);
+  const auto support_status = webgpu::CheckD3D12AcceleratedExternalWeightsSupport(context);
+  if (!support_status.IsOK()) {
+    GTEST_SKIP() << support_status.ErrorMessage();
+  }
+  auto* device = context.WeightLoadingD3D12Device();
+  windows::d3d12::D3D12FileBufferLoader::Config probe_config;
+  probe_config.enable_uma = true;
+  std::unique_ptr<windows::d3d12::D3D12FileBufferLoader> probe_loader;
+  ASSERT_STATUS_OK(windows::d3d12::D3D12FileBufferLoader::Create(device, probe_loader, probe_config));
+  const bool supports_uma = probe_loader->UsesUMA();
+  RecordProperty("adapter", std::string{context.AdapterInfo().description});
+  RecordProperty("backend", "D3D12");
+  RecordProperty("luid_low", std::to_string(device->GetAdapterLuid().LowPart));
+  RecordProperty("uma_supported", supports_uma ? "1" : "0");
+
+  TemporaryDirectory temp_dir{ORT_TSTR("webgpu_uma_weight_loading_option_test")};
+  const auto path = std::filesystem::path{temp_dir.Path()} / ORT_TSTR("weights.bin");
+  const std::array<uint32_t, 4> expected{1, 7, 11, 29};
+  constexpr size_t kOffset = 3;
+  {
+    std::ofstream stream{path, std::ios::binary | std::ios::trunc};
+    const std::array<char, kOffset> prefix{};
+    stream.write(prefix.data(), prefix.size());
+    stream.write(reinterpret_cast<const char*>(expected.data()), sizeof(expected));
+    ASSERT_TRUE(stream.good());
+  }
+  struct FeatureCase {
+    const char* label;
+    const char* key;
+    const char* value;
+    bool expected_enabled;
+  };
+  constexpr std::array<FeatureCase, 5> cases{{
+      {"default", nullptr, nullptr, false},
+      {"enabled", kEnableFeatures, "weightLoadUma", true},
+      {"disabled", kDisableFeatures, "weightLoadUma", false},
+      {"enabled_with_other", kEnableFeatures, "subgroupMatrix, weightLoadUma", true},
+      {"default_after_enabled", nullptr, nullptr, false},
+  }};
+  for (const char* mode : {kWeightLoadAcceleration_Preferred, kWeightLoadAcceleration_Required}) {
+    SCOPED_TRACE(mode);
+    for (const auto& test_case : cases) {
+      SCOPED_TRACE(test_case.label);
+      auto options = WeightLoadAccelerationOptions(mode);
+      if (test_case.key != nullptr) {
+        ASSERT_STATUS_OK(options.AddConfigEntry(test_case.key, test_case.value));
+      }
+      auto ep = WebGpuProviderFactoryCreator::Create(options)->CreateProvider();
+      auto loader = ep->GetExternalDataLoader();
+      ASSERT_NE(loader, nullptr);
+      ASSERT_STATUS_OK(loader->BeginLoad());
+      ASSERT_STATUS_OK(loader->RegisterLoadCandidate(Env::Default(), path, "weights", kOffset, sizeof(expected)));
+      ASSERT_STATUS_OK(loader->CommitLoadCandidates([]() { return false; }));
+      // Check the actual path, so an ignored option cannot pass on data equality alone.
+      const auto& native_loader = static_cast<const webgpu::D3D12AcceleratedExternalDataLoader&>(*loader);
+      EXPECT_EQ(native_loader.UsesUMA(), supports_uma && test_case.expected_enabled);
+      const auto allocator = ep->CreatePreferredAllocators().front();
+      Tensor weights{DataTypeImpl::GetType<uint32_t>(), TensorShape({4}), nullptr, allocator};
+      ASSERT_STATUS_OK(loader->LoadTensor(Env::Default(), path, "weights", kOffset, sizeof(expected), allocator, weights));
+      EXPECT_EQ(ReadBufferWithExternalCommandEncoder<4>(context, reinterpret_cast<WGPUBuffer>(weights.MutableDataRaw())), expected);
+      EXPECT_EQ(context.WeightLoadingD3D12Device(), device);
+    }
   }
 }
 
