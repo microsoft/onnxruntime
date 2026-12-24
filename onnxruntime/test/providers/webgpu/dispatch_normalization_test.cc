@@ -1443,6 +1443,7 @@ struct Conv2dSpatialCase {
   float activation_alpha = 0.0f;
   float activation_beta = 0.0f;
   uint32_t dispatch_limit = 0;
+  bool prefetch_weights = false;
 };
 
 template <typename T>
@@ -1508,13 +1509,17 @@ void RunConv2dSpatialTiledCase(WebGpuExecutionProvider& ep, const Conv2dSpatialC
     ASSERT_STATUS_OK(webgpu::detail::NormalizeDispatchGroupSize(
         physical_dispatch_x, physical_dispatch_y, physical_dispatch_z, c.dispatch_limit));
   }
+  if (c.prefetch_weights) {
+    ASSERT_TRUE(Conv2dSpatialTiledPrefersWeightPrefetch(
+        static_cast<uint64_t>(dispatch_x) * dispatch_y * dispatch_z));
+  }
 
   Activation activation;
   activation.activation_kind_ = c.activation;
   activation.activation_params_.values_[0] = c.activation_alpha;
   activation.activation_params_.values_[1] = c.activation_beta;
-  Conv2dSpatialTiledProgram program(activation, c.has_bias, output_components);
-  program.CacheHint(activation.CacheKey())
+  Conv2dSpatialTiledProgram program(activation, c.has_bias, output_components, c.prefetch_weights);
+  program.CacheHint(activation.CacheKey(), std::to_string(c.has_bias), std::to_string(c.prefetch_weights))
       .AddInput({&input, ProgramTensorMetadataDependency::Type, ReduceShapeByComponents(input.Shape(), 4), 4})
       .AddInput({&weight, ProgramTensorMetadataDependency::Type,
                  ReduceShapeByComponents(weight.Shape(), output_components), static_cast<int>(output_components)});
@@ -1645,6 +1650,10 @@ TEST_F(WebGpuDispatchExecutionTest, Conv2dSpatialTiledMatchesReference) {
   RunConv2dSpatialTiledCase<float>(Ep(), {1, 7, 9, 4, 2, 1, {1, 1, 1, 1}, true});
   RunConv2dSpatialTiledCase<float>(Ep(), {1, 5, 7, 8, 3, 1, {1, 1, 1, 1}, false, ActivationKind::Sigmoid});
   RunConv2dSpatialTiledCase<float>(Ep(), {1, 5, 7, 8, 16, 1, {1, 1, 1, 1}, true, ActivationKind::Gelu});
+  // Wide 64-channel tile with prefetch on: NHWC [1, 64, 8, 512], Cin=12 (3 chunks)
+  // exercises all three prefetched weight slots across chunk transitions.
+  RunConv2dSpatialTiledCase<float>(Ep(), {1, 64, 8, 12, 512, 1, {1, 1, 1, 1}, true,
+                                          ActivationKind::None, 0.0f, 0.0f, 0, true});
   if (supports_f16) {
     RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {1, 13, 15, 4, 32, 1, {1, 1, 1, 1}, true, ActivationKind::Relu});
     RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {2, 9, 11, 12, 64, 1, {1, 1, 1, 1}, true, ActivationKind::Gelu});
