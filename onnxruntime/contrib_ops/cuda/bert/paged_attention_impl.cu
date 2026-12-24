@@ -1999,14 +1999,16 @@ __device__ __forceinline__ float CacheToFloat(const TCACHE value) {
 
 template <typename TCACHE>
 __device__ __forceinline__ float4 ReadPagedCacheVec4(const TCACHE* cache, int64_t base_index) {
+  // The address decides, not the index: an I/O-bound cache may start at any element.
+  const bool aligned = reinterpret_cast<uintptr_t>(cache + base_index) % (4 * sizeof(TCACHE)) == 0;
   if constexpr (std::is_same_v<TCACHE, int8_t>) {
-    if ((base_index & 3) == 0) {
+    if (aligned) {
       const char4 v = *reinterpret_cast<const char4*>(cache + base_index);
       return make_float4(static_cast<float>(v.x), static_cast<float>(v.y),
                          static_cast<float>(v.z), static_cast<float>(v.w));
     }
   } else if constexpr (std::is_same_v<TCACHE, half>) {
-    if ((base_index & 3) == 0) {
+    if (aligned) {
       const uint2 raw = *reinterpret_cast<const uint2*>(cache + base_index);
       const half2 h0 = *reinterpret_cast<const half2*>(&raw.x);
       const half2 h1 = *reinterpret_cast<const half2*>(&raw.y);
@@ -2015,7 +2017,7 @@ __device__ __forceinline__ float4 ReadPagedCacheVec4(const TCACHE* cache, int64_
       return make_float4(f0.x, f0.y, f1.x, f1.y);
     }
   } else if constexpr (std::is_same_v<TCACHE, __nv_bfloat16>) {
-    if ((base_index & 3) == 0) {
+    if (aligned) {
       const uint2 raw = *reinterpret_cast<const uint2*>(cache + base_index);
       const __nv_bfloat162 b0 = *reinterpret_cast<const __nv_bfloat162*>(&raw.x);
       const __nv_bfloat162 b1 = *reinterpret_cast<const __nv_bfloat162*>(&raw.y);

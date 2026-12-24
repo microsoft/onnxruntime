@@ -2507,7 +2507,8 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                "2D tensor with shape (batch_size, max_blocks_per_sequence) that maps each sequence in the batch to its"
                "corresponding blocks in the KV cache. -1 denotes an unmapped page. CUDA converts values below -1 or "
                "greater than or equal to num_blocks to the unmapped sentinel before resolving cache addresses; mapped "
-               "pages remain attendable.",
+               "pages remain attendable. A page must be mapped if a query token can attend to it: backends that gather "
+               "the cache into a dense buffer read an unmapped page as zeros instead of masking it.",
                "S")
         .Input(8,
                "cos_cache",

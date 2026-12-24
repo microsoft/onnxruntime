@@ -7,6 +7,7 @@
 #include <cuda_runtime.h>
 
 #include <cstddef>
+#include <cstdint>
 
 #include "core/providers/cuda/cuda_common.h"
 
@@ -20,10 +21,13 @@ namespace cuda {
 // per-channel V scale and the optional sigmoid output gate are applied when the result is written, with the rounding of
 // PagedVScaleOutputGateKernel.
 //
-// Split-KV: grid (splits, kv heads, query tokens), 4 warps per CTA, each warp a 32-key tile with FP16 tensor-core MMAs on
-// exactly converted INT8 / INT4 keys and values. With more than one split, every CTA writes an unnormalized partial and a
-// second kernel merges the splits and applies the epilogue. The split count is a function of static shapes only, so
-// the launch is CUDA-graph replayable while the KV length grows.
+// Split-KV: grid (splits, kv heads, query tokens), 4 warps per CTA, each warp a 32-key tile. Tensor-core MMAs multiply
+// the query by the keys in BF16 and the probabilities by the values in FP16; both hold every INT8 / INT4 code exactly.
+// With more than one split, every CTA writes an unnormalized partial and a second kernel merges the splits and applies
+// the epilogue. The split count is a function of static shapes only, so the launch is CUDA-graph replayable while the
+// KV length grows.
+//
+// query, key_cache and value_cache are read with 16-byte loads (PagedGqaDecodeAligned).
 struct PagedGqaDecodeParams {
   const __nv_bfloat16* query = nullptr;  // [tokens, num_heads, 128], K scale folded
   // [num_blocks, block_size, kv_heads, 128] INT8, or with int4 [.., 64] bytes holding channels 2c (low nibble) and
@@ -60,6 +64,8 @@ struct PagedGqaDecodeParams {
   // Sequences whose first entry is -2 stay linear (causal).
   const int32_t* tree_parent_ids = nullptr;
 };
+
+inline bool PagedGqaDecodeAligned(const void* p) { return reinterpret_cast<uintptr_t>(p) % 16 == 0; }
 
 bool PagedGqaDecodeSupported(int num_heads, int kv_heads, int head_size, int block_size);
 

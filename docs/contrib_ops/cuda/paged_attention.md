@@ -324,8 +324,9 @@ stream before any cache address is resolved:
 - a negative `past_seqlens` value, or one that leaves insufficient capacity for that sequence's
   query tokens, suppresses that sequence's cache writes and produces zero output;
 - `block_table == -1` remains the supported unmapped-page sentinel; values `< -1` or
-  `>= num_blocks` are converted to that sentinel. Sentinel pages are excluded from attention while
-  mapped pages remain attendable.
+  `>= num_blocks` are converted to that sentinel. Sentinel pages are never dereferenced, and the
+  backends that read the paged cache in place mask them. A backend that gathers the cache first sees
+  zeros there instead, so a page that some query token can attend to must be mapped (§9.3.3).
 
 When `attention_metadata` supplies replay-wide bounds, or while a CUDA Graph is being captured or
 replayed, sanitization is entirely device-side and malformed values follow the behavior above.
@@ -985,17 +986,22 @@ when reusing a directory configured with the feature disabled. INT8 kernels are 
 > - **Split-KV tensor-core GQA kernel** (`paged_gqa_decode.cu`, debug name `GQA_TC_DECODE`): BF16
 >   query/output, an INT8 or packed `PER_CHANNEL` INT4 cache, head size 128, a 16-row query group per
 >   KV head (group 8 or 16), `PER_CHANNEL` K (folded into Q) and V scales, block sizes that are
->   multiples of 32, no softcap, sinks or tree. It replaces XQA inside the XQA decode path for
+>   multiples of 32, no softcap or sinks. It replaces XQA inside the XQA decode path for
 >   single-token decode and causal speculative verification of up to 16 query tokens, and also serves
 >   steps that have no XQA kernel (INT4 at group 16, INT8 blocks that are not a multiple of 128,
->   group-8 verification). Grid (splits, KV heads, query tokens): each 4-warp CTA runs FP16
->   `mma.sync` over exactly converted INT8 / INT4 keys (Q and K dimensions permuted so K fragments load
->   straight from global memory) and values (converted into shared memory, read with
->   `ldmatrix.trans`); the split count depends only on static shapes, so CUDA graphs replay it while
->   the context grows, and a combine kernel applies the V scale and the output gate with the rounding
->   of `PagedVScaleOutputGateKernel`. `ORT_PAGED_GQA_DECODE=0` keeps XQA. On H200 (Muse Glimmer 1.5,
->   INT8 cache, 52 layers) single-stream decode goes from 150.5 to 160.8 tok/s against XQA, and from
->   137.7 to 149.7 tok/s after a 32K-token prompt.
+>   group-8 verification). Grid (splits, KV heads, query tokens): each 4-warp CTA scores keys with
+>   BF16 `mma.sync` (Q and K dimensions permuted so K fragments load straight from global memory) and
+>   sums values with FP16 `mma.sync` (converted into shared memory, read with `ldmatrix.trans`). Both
+>   formats hold every INT8 / INT4 code exactly, and Q is used as it is, so no query value is flushed
+>   or saturated, whatever the K scale. The split count depends only on static shapes, so CUDA graphs
+>   replay it while the context grows, and a combine kernel applies the V scale and the output gate with
+>   the rounding of `PagedVScaleOutputGateKernel`. `ORT_PAGED_GQA_DECODE=0` keeps XQA. On H200 (Muse
+>   Glimmer 1.5, INT8 cache, 52 layers) single-stream decode goes from 150.5 to 160.8 tok/s against
+>   XQA, and from 137.7 to 149.7 tok/s after a 32K-token prompt.
+> - **Buffer alignment:** the GQA kernel and XQA access Q and the quantized cache 16 bytes at a time.
+>   With an I/O-bound cache that does not start at a multiple of 16 bytes, or such a `query` that no
+>   earlier stage copies (separate Q/K/V, no QK-norm or rotary, `PER_TENSOR` K scale), the step takes
+>   `PagedDecodeSplitKV`, which reads single elements where the address requires it.
 > - **Tree speculative verification (`tree_parent_ids`) provider limits:** `tree_parent_ids` is
 >   supported on CUDA only (both `PagedXqaSpecDec` for eligible geometries when XQA is enabled and
 >   `PagedDecodeSplitKV` portable paged decode otherwise) up to 32 tokens per tree sequence; it is
@@ -1342,15 +1348,23 @@ round up to a power of two, or to a multiple of 8192 past that.
 
 The capacities set a memory contract. The prologue writes Q straight into a
 `[q_capacity, num_heads, head_size]` buffer. Attention goes to the op's output when the step fills
-the capacity, else to a padded output buffer that is copied back. The staging rows from `s_kv` up
+the capacity and the output is 16-byte aligned (cuDNN returns wrong values otherwise), else to a
+padded output buffer that is copied back. The staging rows from `s_kv` up
 to the next multiple of 256 are zeroed: cuDNN reads whole 128-row key tiles, and a NaN in a masked
 row would still reach the output through a zero probability. The window-aware gather starts at a
 multiple of 256 keys for the same reason.
+
+Unmapped pages follow the gather-path invariant of §9.3.3. Pages below the window of every query
+token may be `-1`: the band masks their rows. A page inside a window, which for full attention is any
+page below the sequence length, must be mapped. Its gathered rows would be zeros, and a zero key has
+logit 0 rather than being masked, so it takes probability away from the other keys. FlashAttention
+over the same staging buffers behaves identically, so choosing cuDNN does not change the result.
 
 `test_paged_attention_int4.py::test_bf16_cudnn_prefill` checks the dispatch and compares both
 backends with the FP32 reference for full and windowed attention, both ways to pass the lengths, a
 first chunk without cached context, key counts that are not multiples of the key tile, and
 `attention_metadata` bounds that agree with each other but exceed the actual length.
+`test_bf16_cudnn_prefill_unmapped_pages` unmaps every page below the window, and one inside it.
 
 ## 9. Feature: Sliding Window Attention
 
@@ -1461,7 +1475,7 @@ therefore a *post-step* runtime action; the kernel never frees anything.
 | Paged decode | `kv_begin = max(kv_begin, kv_len - W)` already skips the range; `block_id < 0` additionally forces `-FLT_MAX`. Safe. |
 | Latent / MLA | `kv_begin = max(0, kv_end - W)`. Safe. |
 | FlashAttention varlen (paged) | `n_block_min = max(0, (m_block * kBlockM + seqlen_k - seqlen_q - window_size_left) / kBlockN)` — out-of-window pages are never dereferenced. Requires `block_size % kBlockN == 0`, which is already a Flash *eligibility* condition (§13). Safe. |
-| Gather path (MEA, quantized cache) | The gather **zero-fills** unmapped rows. A zero key yields logit $0$, not $-\infty$, so correctness relies on MEA's own window mask covering exactly the same positions. It does, because both derive from the same $W$ — but this makes the invariant below load-bearing. |
+| Gather path (MEA, FlashAttention or cuDNN over a quantized cache) | The gather **zero-fills** unmapped rows. A zero key yields logit $0$, not $-\infty$, so correctness relies on the backend's own window mask covering exactly the same positions. It does, because both derive from the same $W$ — but this makes the invariant below load-bearing. |
 
 > **Invariant (load-bearing).** A `-1` entry must never overlap a position the mask admits. The
 > runtime may only unmap blocks strictly below the window start. Violating it is silently wrong on

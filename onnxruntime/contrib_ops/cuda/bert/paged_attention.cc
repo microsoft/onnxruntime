@@ -1263,6 +1263,16 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
     const auto is_supported_quant_type = [](KVQuantizationType t) {
       return t == KVQuantizationType::PER_TENSOR || t == KVQuantizationType::PER_CHANNEL;
     };
+    // XQA and the split-KV GQA kernel read Q and the quantized cache with 16-byte accesses, while an I/O-bound tensor
+    // may start at any element. The cache is read in place, and so is Q unless unpacking, the QK prologue or the
+    // PER_CHANNEL K-scale fold stages it. Other addresses take the portable kernel, which can read single elements.
+    const auto aligned16 = [](const Tensor* tensor) {
+      return tensor == nullptr || reinterpret_cast<uintptr_t>(tensor->DataRaw()) % 16 == 0;
+    };
+    const bool q_staged =
+        needs_qk_prologue || parameters.is_packed_qkv || k_quant_type_ == KVQuantizationType::PER_CHANNEL;
+    const bool xqa_inputs_aligned =
+        (q_staged || aligned16(query)) && aligned16(key_cache) && aligned16(value_cache);
     // A PER_CHANNEL K scale reaches XQA by being folded into the fp16/bf16 query, which only the
     // enable_per_channel_xqa_ switch turns on; everything else keeps the portable FP32 kernel.
     const bool per_channel_k = k_quant_type_ == KVQuantizationType::PER_CHANNEL;
@@ -1270,7 +1280,7 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
 #ifdef USE_INT4_KV_CACHE
     // INT4 XQA reads the packed cache at unit scale, so it exists only for folded PER_CHANNEL scales.
     const bool int4_xqa_eligible =
-        enable_xqa_ && enable_per_channel_xqa_ && std::is_same_v<TCACHE, uint8_t> &&
+        enable_xqa_ && xqa_inputs_aligned && enable_per_channel_xqa_ && std::is_same_v<TCACHE, uint8_t> &&
         ((std::is_same_v<T, MLFloat16> && parameters.head_size == 256) ||
          (std::is_same_v<T, BFloat16> && parameters.head_size == 128)) &&
         device_prop.major >= 8 && parameters.softcap == 0.0f && group_size == 6 &&
@@ -1280,7 +1290,8 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
     constexpr bool int4_xqa_eligible = false;
 #endif
     const bool quantized_xqa_eligible =
-        int4_xqa_eligible || (enable_xqa_ && kIsQuantizedCache && !std::is_same_v<TCACHE, uint8_t> &&
+        int4_xqa_eligible || (enable_xqa_ && xqa_inputs_aligned && kIsQuantizedCache &&
+                              !std::is_same_v<TCACHE, uint8_t> &&
                               device_prop.major >= 8 && parameters.softcap == 0.0f &&
                               (parameters.head_size == 64 || parameters.head_size == 128 || parameters.head_size == 256) &&
                               (group_size == 4 || group_size == 6 || group_size == 8 || group_size == 16 || group_size == 32) &&
@@ -1304,7 +1315,7 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
     // kernel (a packed INT4 cache with a 16-row query group, an INT8 cache in blocks that are not a multiple of XQA's
     // 128-token page), and the speculative verification of INT8 caches without a speculative XQA kernel (group 8).
     const bool gqa_shape_or_tree_eligible =
-        std::is_same_v<T, BFloat16> && enable_gqa_decode_ && enable_per_channel_xqa_ &&
+        std::is_same_v<T, BFloat16> && enable_gqa_decode_ && enable_per_channel_xqa_ && xqa_inputs_aligned &&
         k_quant_type_ == KVQuantizationType::PER_CHANNEL && v_quant_type_ == KVQuantizationType::PER_CHANNEL &&
         parameters.softcap == 0.0f && !parameters.use_smooth_softmax &&
         PagedGqaDecodeSupported(parameters.num_heads, parameters.kv_num_heads, parameters.head_size,
@@ -2044,7 +2055,8 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
                                   parameters.num_heads * parameters.head_size;
       cudnn_prefill_q_buffer = GetScratchBuffer<void>(padded_bytes, GetComputeStream(context));
       data.cudnn_prefill_out = data.output;
-      if (cudnn_prefill_params.q_capacity > parameters.token_count) {
+      // cuDNN returns wrong values for an output that is not 16-byte aligned.
+      if (cudnn_prefill_params.q_capacity > parameters.token_count || !aligned16(output)) {
         cudnn_prefill_out_buffer = GetScratchBuffer<void>(padded_bytes, GetComputeStream(context));
         data.cudnn_prefill_out = reinterpret_cast<CudaT*>(cudnn_prefill_out_buffer.get());
       }
