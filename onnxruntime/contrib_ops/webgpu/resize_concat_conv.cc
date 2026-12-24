@@ -3,10 +3,12 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 #include "contrib_ops/webgpu/resize_concat_helper.h"
 #include "contrib_ops/webgpu/webgpu_contrib_kernels.h"
+#include "core/common/narrow.h"
 #include "core/framework/op_kernel.h"
 #include "core/providers/webgpu/nn/conv.h"
 #include "core/providers/webgpu/nn/conv2d_spatial_tiled.h"
@@ -75,9 +77,10 @@ class ResizeConcatConv final : public Conv<true, true> {
       return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
                              "ResizeConcatConv requires X_resize, W and X_skip.");
     }
-    if (low->DataType() != skip->DataType() || low->DataType() != kernel->DataType()) {
+    if (low->DataType() != DataTypeImpl::GetType<float>() || skip->DataType() != low->DataType() ||
+        kernel->DataType() != low->DataType()) {
       return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
-                             "ResizeConcatConv inputs must have the same type.");
+                             "ResizeConcatConv only supports float32 inputs of the same type.");
     }
     if (kernel_layout_ == KernelLayout::OHWI) {
       return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
@@ -86,16 +89,21 @@ class ResizeConcatConv final : public Conv<true, true> {
     const auto low_shape = low->Shape().GetDims();
     const auto skip_shape = skip->Shape().GetDims();
     const auto kernel_dims = kernel->Shape().GetDims();
-    if (low_shape.size() != 4 || skip_shape.size() != 4 || kernel_dims.size() != 4 || low_shape[0] <= 0 ||
-        low_shape[1] <= 0 || low_shape[2] <= 0 || low_shape[3] <= 0 || skip_shape[0] != low_shape[0] ||
-        skip_shape[1] <= 0 || skip_shape[2] <= 0 || skip_shape[3] <= 0) {
+    if (low_shape.size() != 4 || skip_shape.size() != 4 || kernel_dims.size() != 4 ||
+        low_shape[0] < 0 || low_shape[1] < 0 || low_shape[2] < 0 || low_shape[3] <= 0 ||
+        skip_shape[0] != low_shape[0] || skip_shape[1] < 0 || skip_shape[2] < 0 || skip_shape[3] <= 0) {
       return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "ResizeConcatConv received invalid input shapes.");
     }
     if (resize_shift_h_ < 0 || resize_shift_h_ > 30 || resize_shift_w_ < 0 || resize_shift_w_ > 30) {
       return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "ResizeConcatConv resize shifts are out of range.");
     }
-    if ((low_shape[1] << resize_shift_h_) != skip_shape[1] ||
-        (low_shape[2] << resize_shift_w_) != skip_shape[2]) {
+    const auto maps_with_shift = [](int64_t low_extent, int64_t shift, int64_t skip_extent) {
+      return low_extent >= 0 &&
+             low_extent <= (std::numeric_limits<int64_t>::max() >> shift) &&
+             (low_extent << shift) == skip_extent;
+    };
+    if (!maps_with_shift(low_shape[1], resize_shift_h_, skip_shape[1]) ||
+        !maps_with_shift(low_shape[2], resize_shift_w_, skip_shape[2])) {
       return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
                              "ResizeConcatConv low-resolution shape does not map to the skip spatial shape.");
     }
@@ -122,17 +130,17 @@ class ResizeConcatConv final : public Conv<true, true> {
       return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
                              "ResizeConcatConv weight input channels do not match low + skip channels.");
     }
-    Tensor transposed_kernel;
-    if (kernel_layout_ == KernelLayout::OIHW) {
-      const TensorShape logical_kernel_shape({output_channels, input_channels, 3, 3});
-      const InlinedVector<size_t> perm{2, 3, 1, 0};
-      ORT_RETURN_IF_ERROR(onnxruntime::webgpu::TransposeKernel(
-          context, kernel, logical_kernel_shape, &transposed_kernel, perm));
-      kernel = &transposed_kernel;
-    }
     const int64_t batch = skip_shape[0];
     const int64_t input_height = skip_shape[1];
     const int64_t input_width = skip_shape[2];
+    if (batch == 0 || input_height == 0 || input_width == 0) {
+      TensorShape output_shape({batch, input_height, input_width, output_channels});
+      auto* output = context.Output(0, output_shape);
+      return output->Shape().Size() == 0
+                 ? Status::OK()
+                 : ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                                   "ResizeConcatConv expected an empty output for zero-sized inputs.");
+    }
 
     TensorShape conv_input_shape({batch, input_height, input_width, input_channels});
     TensorShape logical_kernel_shape({output_channels, input_channels, 3, 3});
@@ -148,8 +156,18 @@ class ResizeConcatConv final : public Conv<true, true> {
       return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
                              "ResizeConcatConv requires a 3x3 stride-1 pad-1 convolution.");
     }
-    const uint32_t input_channels_u32 = static_cast<uint32_t>(input_channels);
-    const uint32_t output_channels_u32 = static_cast<uint32_t>(output_channels);
+    const bool has_bias = bias != nullptr;
+    auto* output = context.Output(0, output_shape);
+    Tensor transposed_kernel;
+    if (kernel_layout_ == KernelLayout::OIHW) {
+      const TensorShape logical_weight_shape({output_channels, input_channels, 3, 3});
+      const InlinedVector<size_t> perm{2, 3, 1, 0};
+      ORT_RETURN_IF_ERROR(onnxruntime::webgpu::TransposeKernel(
+          context, kernel, logical_weight_shape, &transposed_kernel, perm));
+      kernel = &transposed_kernel;
+    }
+    const uint32_t input_channels_u32 = onnxruntime::narrow<uint32_t>(input_channels);
+    const uint32_t output_channels_u32 = onnxruntime::narrow<uint32_t>(output_channels);
     if (!CanApplyConv2dSpatialTiled(true, conv_attrs_.group, low->DataType(), 3, 3, strides, dilations,
                                     input_channels, output_channels)) {
       return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
@@ -158,23 +176,18 @@ class ResizeConcatConv final : public Conv<true, true> {
     Conv2dSpatialTiledConfig spatial_config;
     ORT_RETURN_IF_NOT(GetConv2dSpatialTiledConfig(output_channels_u32, spatial_config),
                       "Spatial tiled eligibility and configuration disagree.");
-    const uint32_t out_h = static_cast<uint32_t>(output_shape_vector[1]);
-    const uint32_t out_w = static_cast<uint32_t>(output_shape_vector[2]);
+    const uint32_t out_h = onnxruntime::narrow<uint32_t>(output_shape_vector[1]);
+    const uint32_t out_w = onnxruntime::narrow<uint32_t>(output_shape_vector[2]);
     if (!Conv2dSpatialTiledFitsGeometry(batch, input_height, input_width, input_channels_u32, out_h, out_w,
                                         output_channels_u32, pads[0], pads[1])) {
       return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
                              "ResizeConcatConv geometry does not fit the spatial-tiled kernel.");
     }
-    const bool has_bias = bias != nullptr;
-    auto* output = context.Output(0, output_shape);
-    if (output->Shape().Size() == 0) {
-      return Status::OK();
-    }
     const uint32_t dispatch_x = (out_w + spatial_config.tile_width - 1) / spatial_config.tile_width;
     const uint32_t dispatch_y = (out_h + spatial_config.tile_height - 1) / spatial_config.tile_height;
     const uint32_t oc_tiles =
         (output_channels_u32 + spatial_config.output_channels_tile - 1) / spatial_config.output_channels_tile;
-    const uint32_t dispatch_z = static_cast<uint32_t>(batch) * oc_tiles;
+    const uint32_t dispatch_z = onnxruntime::narrow<uint32_t>(batch) * oc_tiles;
     const uint32_t cin_vec = input_channels_u32 / 4;
     const uint32_t output_components = spatial_config.output_components;
     const uint32_t cout_vec = output_components == 4 ? output_channels_u32 / 4 : output_channels_u32;
@@ -238,8 +251,8 @@ class ResizeConcatConv final : public Conv<true, true> {
       fallback_program
           .AddOutput({output, onnxruntime::webgpu::ProgramTensorMetadataDependency::Type,
                       reduced_fallback_output_shape, static_cast<int>(output_components)})
-          .AddUniformVariables({{static_cast<uint32_t>(input_height)},
-                                {static_cast<uint32_t>(input_width)},
+          .AddUniformVariables({{onnxruntime::narrow<uint32_t>(input_height)},
+                                {onnxruntime::narrow<uint32_t>(input_width)},
                                 {out_h},
                                 {out_w},
                                 {pads_pair},
@@ -259,7 +272,7 @@ class ResizeConcatConv final : public Conv<true, true> {
     auto reduced_weight_shape = ReduceShapeByComponents(kernel->Shape(), output_components);
     auto reduced_output_shape = ReduceShapeByComponents(output_shape, output_components);
     ResizeConcatConvProgram program(activation_, has_bias, output_components);
-    program.CacheHint(activation_.CacheKey(), std::to_string(has_bias))
+    program.CacheHint(activation_.CacheKey())
         .AddInput({low, onnxruntime::webgpu::ProgramTensorMetadataDependency::Type, reduced_low_shape, 4})
         .AddInput({kernel, onnxruntime::webgpu::ProgramTensorMetadataDependency::Type, reduced_weight_shape,
                    static_cast<int>(output_components)});
@@ -271,8 +284,8 @@ class ResizeConcatConv final : public Conv<true, true> {
     program.AddInput({skip, onnxruntime::webgpu::ProgramTensorMetadataDependency::Type, reduced_skip_shape, 4})
         .AddOutput({output, onnxruntime::webgpu::ProgramTensorMetadataDependency::Type, reduced_output_shape,
                     static_cast<int>(output_components)})
-        .AddUniformVariables({{static_cast<uint32_t>(input_height)},
-                              {static_cast<uint32_t>(input_width)},
+        .AddUniformVariables({{onnxruntime::narrow<uint32_t>(input_height)},
+                              {onnxruntime::narrow<uint32_t>(input_width)},
                               {out_h},
                               {out_w},
                               {pads_pair},
@@ -282,12 +295,12 @@ class ResizeConcatConv final : public Conv<true, true> {
                               {dispatch_x},
                               {dispatch_y},
                               {dispatch_z},
-                              {static_cast<uint32_t>(low_shape[1])},
-                              {static_cast<uint32_t>(low_shape[2])},
-                              {static_cast<uint32_t>(low_shape[3] / 4)},
-                              {static_cast<uint32_t>(skip_shape[3] / 4)},
-                              {static_cast<uint32_t>(resize_shift_h_)},
-                              {static_cast<uint32_t>(resize_shift_w_)}})
+                              {onnxruntime::narrow<uint32_t>(low_shape[1])},
+                              {onnxruntime::narrow<uint32_t>(low_shape[2])},
+                              {onnxruntime::narrow<uint32_t>(low_shape[3] / 4)},
+                              {onnxruntime::narrow<uint32_t>(skip_shape[3] / 4)},
+                              {onnxruntime::narrow<uint32_t>(resize_shift_h_)},
+                              {onnxruntime::narrow<uint32_t>(resize_shift_w_)}})
         .SetWorkgroupSize(spatial_config.pixel_threads, spatial_config.output_vectors_tile, 1)
         .SetDispatchGroupSize(dispatch_x, dispatch_y, dispatch_z);
     AppendActivationUniformsData(activation_, program);
@@ -305,7 +318,7 @@ ONNX_OPERATOR_KERNEL_EX(
     1,
     kWebGpuExecutionProvider,
     (*KernelDefBuilder::Create())
-        .TypeConstraint("T", onnxruntime::webgpu::WebGpuSupportedFloatTypes()),
+        .TypeConstraint("T", DataTypeImpl::GetTensorType<float>()),
     ResizeConcatConv);
 
 }  // namespace webgpu

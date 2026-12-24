@@ -2934,7 +2934,7 @@ materializing the concatenated tensor.
                                 .Input(2, "B", "Optional 1D bias tensor.", "T", OpSchema::Optional)
                                 .Input(3, "X_skip", "Skip NHWC input at the resized resolution.", "T")
                                 .Output(0, "Y", "Convolution output in NHWC layout.", "T")
-                                .TypeConstraint("T", {"tensor(float16)", "tensor(float)"},
+                                .TypeConstraint("T", {"tensor(float)"},
                                                 "Constrain input and output types to float tensors")
                                 .TypeAndShapeInferenceFunction([](InferenceContext& ctx) {
                                   propagateElemTypeFromInputToOutput(ctx, 0, 0);

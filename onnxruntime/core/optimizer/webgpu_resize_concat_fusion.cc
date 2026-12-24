@@ -461,19 +461,20 @@ Status WebGpuResizeConcatFusion::ApplyImpl(Graph& graph, bool& modified, int gra
       continue;
     }
     const int32_t low_type = GetTensorElemType(*rc_inputs[0]);
-    if ((low_type != ONNX_NAMESPACE::TensorProto_DataType_FLOAT &&
-         low_type != ONNX_NAMESPACE::TensorProto_DataType_FLOAT16) ||
+    if (low_type != ONNX_NAMESPACE::TensorProto_DataType_FLOAT ||
         GetTensorElemType(*rc_inputs[3]) != low_type ||
-        weight_proto->data_type() != (low_type == ONNX_NAMESPACE::TensorProto_DataType_FLOAT
-                                          ? ONNX_NAMESPACE::TensorProto_DataType_FLOAT
-                                          : ONNX_NAMESPACE::TensorProto_DataType_FLOAT16)) {
+        GetTensorElemType(*conv_inputs[2]) != low_type ||
+        weight_proto->data_type() != ONNX_NAMESPACE::TensorProto_DataType_FLOAT) {
       continue;
     }
+    const auto maps_with_shift = [](int64_t low_extent, int64_t shift, int64_t skip_extent) {
+      return low_extent >= 0 &&
+             low_extent <= (std::numeric_limits<int64_t>::max() >> shift) &&
+             (low_extent << shift) == skip_extent;
+    };
     if ((low_known[0] && skip_known[0] && low_shape[0] != skip_shape[0]) ||
-        (low_known[1] && low_shape[1] <= 0) || (low_known[2] && low_shape[2] <= 0) ||
-        (skip_known[1] && skip_shape[1] <= 0) || (skip_known[2] && skip_shape[2] <= 0) ||
-        (low_known[1] && skip_known[1] && (low_shape[1] << shift_h) != skip_shape[1]) ||
-        (low_known[2] && skip_known[2] && (low_shape[2] << shift_w) != skip_shape[2])) {
+        (low_known[1] && skip_known[1] && !maps_with_shift(low_shape[1], shift_h, skip_shape[1])) ||
+        (low_known[2] && skip_known[2] && !maps_with_shift(low_shape[2], shift_w, skip_shape[2]))) {
       continue;
     }
 

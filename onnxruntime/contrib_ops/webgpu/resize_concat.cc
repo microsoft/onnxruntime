@@ -50,7 +50,6 @@ class ResizeConcatProgram final : public Program<ResizeConcatProgram> {
   ResizeConcatProgram(ResizeCoordinateTransformationMode coordinate_mode,
                       ResizeNearestMode nearest_mode,
                       bool extrapolation_enabled,
-                      float extrapolation_value,
                       bool integer_asymmetric_floor,
                       int components,
                       bool has_resize,
@@ -60,7 +59,6 @@ class ResizeConcatProgram final : public Program<ResizeConcatProgram> {
         coordinate_mode_{coordinate_mode},
         nearest_mode_{nearest_mode},
         extrapolation_enabled_{extrapolation_enabled},
-        extrapolation_value_{extrapolation_value},
         integer_asymmetric_floor_{integer_asymmetric_floor},
         components_{components},
         has_resize_{has_resize},
@@ -78,8 +76,7 @@ class ResizeConcatProgram final : public Program<ResizeConcatProgram> {
     skips.reserve(skip_count_);
     for (uint32_t i = 0; i < skip_count_; ++i) {
       skips.push_back(&shader.AddInput("skip_" + std::to_string(i),
-                                       ShaderUsage::UseUniform | ShaderUsage::UseShapeAndStride |
-                                           ShaderUsage::UseValueTypeAlias));
+                                       ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias));
     }
     const auto& output = shader.AddOutput("output", ShaderUsage::UseUniform | ShaderUsage::UseShapeAndStride);
 
@@ -99,9 +96,6 @@ class ResizeConcatProgram final : public Program<ResizeConcatProgram> {
 
     std::stringstream body;
     body << shader.GuardAgainstOutOfBoundsWorkgroupSizes("uniforms.output_size");
-    if (has_resize_) {
-      body << "  let low_channels = " << GetElementAt("uniforms.input_shape", "3", 4) << ";\n";
-    }
     body << "  let output_channels = " << GetElementAt("uniforms.output_shape", "3", 4) << ";\n"
          << "  let batch_channels = uniforms.batch_channels;\n"
          << "  let pixel = global_idx / batch_channels;\n"
@@ -111,7 +105,7 @@ class ResizeConcatProgram final : public Program<ResizeConcatProgram> {
     for (uint32_t segment = 0; segment < concat_input_count; ++segment) {
       if (segment + 1 < concat_input_count) {
         body << "  if (out_channel < "
-             << GetElementAt("uniforms.concat_starts", std::to_string(segment + 1), concat_starts_rank)
+             << GetElementAt("uniforms.concat_starts", segment + 1, concat_starts_rank)
              << ") {\n";
       } else {
         body << "  {\n";
@@ -121,7 +115,7 @@ class ResizeConcatProgram final : public Program<ResizeConcatProgram> {
           body << "    let input_channel = out_channel;\n";
         } else {
           body << "    let input_channel = out_channel - "
-               << GetElementAt("uniforms.concat_starts", std::to_string(segment), concat_starts_rank)
+               << GetElementAt("uniforms.concat_starts", segment, concat_starts_rank)
                << ";\n";
         }
         body << "    let output_h = " << GetElementAt("uniforms.output_shape", "1", 4) << ";\n"
@@ -190,12 +184,13 @@ class ResizeConcatProgram final : public Program<ResizeConcatProgram> {
           body << "    let skip_channel = out_channel;\n";
         } else {
           body << "    let skip_channel = out_channel - "
-               << GetElementAt("uniforms.concat_starts", std::to_string(segment), concat_starts_rank)
+               << GetElementAt("uniforms.concat_starts", segment, concat_starts_rank)
                << ";\n";
         }
-        body << "    let skip_offset = pixel * "
-             << GetElementAt("uniforms.skip_" + std::to_string(skip_index) + "_shape", "3", 4) <<
-            " + skip_channel;\n"
+        body << "    let skip_channels = "
+             << GetElementAt("uniforms.concat_starts", segment + 1, concat_starts_rank) << " - "
+             << GetElementAt("uniforms.concat_starts", segment, concat_starts_rank) << ";\n"
+             << "    let skip_offset = pixel * skip_channels + skip_channel;\n"
              << "    " << output.SetByOffset("output_offset", skip.GetByOffset("skip_offset")) << "\n"
              << "    return;\n";
       }
@@ -218,7 +213,6 @@ class ResizeConcatProgram final : public Program<ResizeConcatProgram> {
   ResizeCoordinateTransformationMode coordinate_mode_;
   ResizeNearestMode nearest_mode_;
   bool extrapolation_enabled_;
-  float extrapolation_value_;
   bool integer_asymmetric_floor_;
   int components_;
   bool has_resize_;
@@ -370,7 +364,7 @@ Status RunResizeConcatProgram(ComputeContext& context,
     const uint32_t batch_output_size =
         onnxruntime::narrow<uint32_t>(static_cast<uint64_t>(pixels) * batch_channels);
 
-    ResizeConcatProgram program{coordinate_mode, nearest_mode, extrapolation_enabled, extrapolation_value,
+    ResizeConcatProgram program{coordinate_mode, nearest_mode, extrapolation_enabled,
                                 integer_asymmetric_floor, components, batch_has_resize, batch_skip_count,
                                 resize_local_index};
     program
@@ -378,21 +372,19 @@ Status RunResizeConcatProgram(ComputeContext& context,
                    std::to_string(static_cast<int>(nearest_mode)),
                    std::to_string(static_cast<int>(extrapolation_enabled)),
                    std::to_string(integer_asymmetric_floor),
-                   std::to_string(components),
                    std::to_string(batch_has_resize),
-                   std::to_string(batch_skip_count),
                    std::to_string(resize_local_index));
     if (batch_has_resize) {
       program.AddInput({&input, ProgramTensorMetadataDependency::TypeAndRank, components});
     }
     for (size_t j = batch_start; j < batch_end; ++j) {
       if (!segments[j].is_resize) {
-        program.AddInput({segments[j].tensor, ProgramTensorMetadataDependency::TypeAndRank, components});
+        program.AddInput({segments[j].tensor, ProgramTensorMetadataDependency::Type, components});
       }
     }
     program
         .AddOutput({&output, ProgramTensorMetadataDependency::Rank, components})
-        .SetDispatchGroupSize((batch_output_size + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE)
+        .SetDispatchGroupSize(CeilDiv(batch_output_size, static_cast<uint32_t>(WORKGROUP_SIZE)))
         .AddUniformVariables(
             {{roi}, {scales}, {concat_starts}, {scale_shifts}, {batch_output_size}, {batch_channels},
              {output_channel_offset}, {extrapolation_value}});
@@ -514,7 +506,7 @@ ONNX_OPERATOR_KERNEL_EX(
     kWebGpuExecutionProvider,
     (*KernelDefBuilder::Create())
         .TypeConstraint("T", onnxruntime::webgpu::WebGpuSupportedFloatTypes())
-        .TypeConstraint("T1", onnxruntime::webgpu::WebGpuSupportedFloatTypes())
+        .TypeConstraint("T1", DataTypeImpl::GetTensorType<float>())
         .InputMemoryType(OrtMemTypeCPUInput, 1)
         .InputMemoryType(OrtMemTypeCPUInput, 2),
     ResizeConcat);
