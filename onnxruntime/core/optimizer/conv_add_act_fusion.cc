@@ -40,55 +40,177 @@ const Node* GetLoneConsumerNode(const GraphViewer& graph_viewer, const Node& nod
   return &*node.OutputNodesBegin();
 }
 
+bool IsWebGpuSpatialResidualEligible(const Node& conv) {
+  if (conv.Domain() != kMSInternalNHWCDomain || conv.OpType() != "Conv") {
+    return false;
+  }
+  const auto& input_defs = conv.InputDefs();
+  if (input_defs.size() < 3 || !HasElementDataType(*input_defs[0], ONNX_NAMESPACE::TensorProto_DataType_FLOAT) ||
+      graph_utils::GetNodeAttribute(conv, "activation") != nullptr) {
+    return false;
+  }
+  const auto* group = graph_utils::GetNodeAttribute(conv, "group");
+  if (group != nullptr && group->i() != 1) {
+    return false;
+  }
+  const auto attr_is_one = [&conv](const char* name) {
+    const auto* attr = graph_utils::GetNodeAttribute(conv, name);
+    if (attr == nullptr) {
+      return true;
+    }
+    return attr->ints_size() == 2 && attr->ints(0) == 1 && attr->ints(1) == 1;
+  };
+  if (!attr_is_one("strides") || !attr_is_one("dilations")) {
+    return false;
+  }
+  const auto* weight_shape = input_defs[1]->Shape();
+  if (weight_shape == nullptr || weight_shape->dim_size() != 4) {
+    return false;
+  }
+  for (int i = 0; i < 4; ++i) {
+    if (!utils::HasDimValue(weight_shape->dim(i)) || weight_shape->dim(i).dim_value() <= 0) {
+      return false;
+    }
+  }
+  const int64_t output_channels = weight_shape->dim(0).dim_value();
+  const int64_t input_channels = weight_shape->dim(1).dim_value();
+  if (weight_shape->dim(2).dim_value() != 3 || weight_shape->dim(3).dim_value() != 3 ||
+      input_channels < 4 || input_channels % 4 != 0 || input_channels > 0xFFFFFFFFLL ||
+      output_channels > 0xFFFFFFFFLL) {
+    return false;
+  }
+  return output_channels <= 16 || output_channels % 32 == 0;
+}
+
+bool IsResidualShapeCompatible(const NodeArg& conv_output, const NodeArg& residual,
+                               bool allow_broadcast, size_t channel_axis) {
+  const auto* conv_shape = conv_output.Shape();
+  const auto* residual_shape = residual.Shape();
+  if (conv_shape == nullptr || residual_shape == nullptr || conv_shape->dim_size() != 4 ||
+      residual_shape->dim_size() != 4) {
+    return false;
+  }
+  for (int i = 0; i < 4; ++i) {
+    const auto& conv_dim = conv_shape->dim(i);
+    const auto& residual_dim = residual_shape->dim(i);
+    const bool conv_known = utils::HasDimValue(conv_dim);
+    const bool residual_known = utils::HasDimValue(residual_dim);
+    if ((conv_known && conv_dim.dim_value() == 0) || (residual_known && residual_dim.dim_value() == 0)) {
+      return false;
+    }
+    if (conv_known && residual_known) {
+      if (conv_dim.dim_value() == residual_dim.dim_value()) {
+        continue;
+      }
+      if (allow_broadcast && static_cast<size_t>(i) != channel_axis && residual_dim.dim_value() == 1) {
+        continue;
+      }
+      return false;
+    }
+    if (allow_broadcast && residual_known && residual_dim.dim_value() == 1 &&
+        static_cast<size_t>(i) != channel_axis) {
+      continue;
+    }
+    if (allow_broadcast) {
+      const bool is_spatial = i == 1 || i == 2;
+      if (is_spatial && !conv_known && !residual_known) {
+        // ONNX shape inference often gives independent symbolic dims to two branches
+        // of the same spatial shape; runtime validation checks the residual shape.
+        continue;
+      }
+      if (conv_known && !residual_known) {
+        if (conv_dim.dim_value() == 1 || static_cast<size_t>(i) == channel_axis) {
+          return false;
+        }
+        continue;
+      }
+    }
+    if (!utils::HasDimParam(conv_dim) || !utils::HasDimParam(residual_dim) ||
+        conv_dim.dim_param() != residual_dim.dim_param()) {
+      return false;
+    }
+  }
+  return true;
+}
+
 class ConvAddActivationSelector : public NodeSelector {
  public:
   ConvAddActivationSelector() = default;
   std::optional<NodesToOptimizeIndices> Select(const GraphViewer& graph_viewer, const Node& node) const override {
     const std::string_view node_ep = node.GetExecutionProviderType();
+    if (node_ep == kCpuExecutionProvider) {
 #ifdef MLAS_F16VEC_INTRINSICS_SUPPORTED
-    if (node_ep != kCpuExecutionProvider ||
-        (!HasElementDataType(*node.InputDefs()[0], ONNX_NAMESPACE::TensorProto_DataType_FLOAT) &&
-         !HasElementDataType(*node.InputDefs()[0], ONNX_NAMESPACE::TensorProto_DataType_FLOAT16))) {
-      return std::nullopt;
-    }
+      if (!HasElementDataType(*node.InputDefs()[0], ONNX_NAMESPACE::TensorProto_DataType_FLOAT) &&
+          !HasElementDataType(*node.InputDefs()[0], ONNX_NAMESPACE::TensorProto_DataType_FLOAT16)) {
+        return std::nullopt;
+      }
 #else
-    if (node_ep != kCpuExecutionProvider ||
-        !HasElementDataType(*node.InputDefs()[0], ONNX_NAMESPACE::TensorProto_DataType_FLOAT)) {
-      return std::nullopt;
-    }
+      if (!HasElementDataType(*node.InputDefs()[0], ONNX_NAMESPACE::TensorProto_DataType_FLOAT)) {
+        return std::nullopt;
+      }
 #endif  // MLAS_F16VEC_INTRINSICS_SUPPORTED
-    // we can't assign `conv_node` as the producer-node, even it is, because we have to make sure
-    // 1. Its type is 'conv', 2. it has to satisfy the other requirements,like shape, please refer to SelectConvProducer for more info
-    const Node* conv_node = nullptr;
+    } else if (node_ep == kWebGpuExecutionProvider) {
+      if (!HasElementDataType(*node.InputDefs()[0], ONNX_NAMESPACE::TensorProto_DataType_FLOAT)) {
+        return std::nullopt;
+      }
+    } else {
+      return std::nullopt;
+    }
+
+    const bool allow_symbolic_spatial_dims = node_ep == kWebGpuExecutionProvider;
+    if (node.OpType() != "Conv" && node.OpType() != "NhwcFusedConv") {
+      return std::nullopt;
+    }
+    const auto& conv_inputs = node.InputDefs();
+    if (conv_inputs.size() < 3 || conv_inputs.size() >= 4 ||
+        graph_utils::GetNodeAttribute(node, "activation") != nullptr) {
+      return std::nullopt;
+    }
+    if (node.OpType() == "NhwcFusedConv" && node.InputArgCount().size() >= 5) {
+      return std::nullopt;
+    }
+    if (node_ep == kWebGpuExecutionProvider && !IsWebGpuSpatialResidualEligible(node)) {
+      return std::nullopt;
+    }
+
     const auto* add_node = GetLoneConsumerNode(graph_viewer, node);
-    if (add_node == nullptr) {
+    if (add_node == nullptr || add_node->GetExecutionProviderType() != node_ep ||
+        !graph_utils::IsSupportedOptypeVersionAndDomain(*add_node, "Add", {7, 13, 14})) {
       return std::nullopt;
     }
-    // Let's support addition first, leave any-element-wise-op fusion in the future.
-    // what we want to here is that:
-    // 1 find the Add node, 2 find it's producer node and make sure it's a conv node
-    // 3 find the next node and check if it's a activation node, if yes, we will fuse conv+add+activation or conv+add
-    //
-    if (graph_utils::IsSupportedOptypeVersionAndDomain(*add_node, "Add", {7, 13, 14})) {
-      conv_node = SelectProducerConv(*add_node);
-    }
-    if (conv_node == nullptr) {
+    const auto& add_inputs = add_node->InputDefs();
+    if (add_inputs.size() != 2 || add_inputs[0] == nullptr || add_inputs[1] == nullptr) {
       return std::nullopt;
     }
+    const std::string& conv_output_name = node.OutputDefs()[0]->Name();
+    size_t conv_input_idx = 2;
+    for (size_t i = 0; i < 2; ++i) {
+      if (add_inputs[i]->Name() == conv_output_name) {
+        if (conv_input_idx != 2) {
+          return std::nullopt;
+        }
+        conv_input_idx = i;
+      }
+    }
+    if (conv_input_idx == 2) {
+      return std::nullopt;
+    }
+    const NodeArg* residual_arg = add_inputs[1 - conv_input_idx];
+    const size_t channel_axis = node.Domain() == kMSInternalNHWCDomain || node.OpType() == "NhwcFusedConv" ? 3 : 1;
+    if (!IsResidualShapeCompatible(*node.OutputDefs()[0], *residual_arg, allow_symbolic_spatial_dims,
+                                   channel_axis)) {
+      return std::nullopt;
+    }
+
     // GetLoneConsumerNode will ensure outputedge_count is 1
     const auto* act_node = GetLoneConsumerNode(graph_viewer, *add_node);
-    // even the next node is not a activation node, it's also fine.
-    if (act_node == nullptr) {
-      // we can't fuse add-activation when add_node has multiple consumer nodes
-      act_node = nullptr;
-    } else if (SelectActivation(graph_viewer, *act_node)) {
-      // this branch is deliberately empty as we want to keep 'act_node' as remains.
-    } else {
+    if (act_node == nullptr || act_node->GetExecutionProviderType() != node_ep ||
+        !SelectActivation(graph_viewer, *act_node)) {
       act_node = nullptr;
     }
 
     NodesToOptimizeIndicesBuilder builder{};
-    builder.target_node = conv_node->Index();
+    builder.target_node = node.Index();
     builder.output_nodes = {add_node->Index()};
     if (act_node != nullptr) {
       builder.output_nodes.push_back(act_node->Index());
@@ -120,84 +242,6 @@ class ConvAddActivationSelector : public NodeSelector {
     };
     return is_supported_cpu_ep_activation(activation_node);
   }
-
-  const Node* SelectProducerConv(const Node& node) const {
-    InlinedVector<const Node*> inputs_node;
-    constexpr int32_t kTensorDims = 4;  // NCHW
-    const auto& input_defs = node.InputDefs();
-
-    for (auto producer_node_ptr = node.InputNodesBegin(); producer_node_ptr != node.InputNodesEnd(); ++producer_node_ptr) {
-      const Node* producer_node = dynamic_cast<const Node*>(&(*producer_node_ptr));
-      inputs_node.push_back(producer_node);
-    }
-    size_t input_defs_count = input_defs.size();
-    if (input_defs_count != 2 || inputs_node.size() > input_defs_count) {
-      return nullptr;
-    }
-    // Test if all of inputs have an equal shape.
-    auto* input_0_shape = input_defs[0]->Shape();
-    // Check if ONNX shape inferencing has computed a precise dimension value.
-    if ((input_0_shape == nullptr) || (input_0_shape->dim_size() != kTensorDims)) {
-      return nullptr;
-    }
-    for (int i = 0; i < kTensorDims; i++) {
-      auto& input_0_dim = input_0_shape->dim(i);
-      // even though zero-dim is valid, but we don't support here
-      if (!utils::HasDimValue(input_0_dim) || (input_0_dim.dim_value() == 0)) {
-        if (!utils::HasDimParam(input_0_dim)) {
-          return nullptr;
-        }
-      }
-    }
-    // we can't fuse them if shape is not matched, it will happens when broadcast-Add
-    for (size_t n = 1; n < input_defs_count; n++) {
-      auto* input_n_shape = input_defs[n]->Shape();
-      if (input_n_shape == nullptr || (input_n_shape->dim_size() != kTensorDims)) {
-        return nullptr;
-      }
-      for (int i = 0; i < kTensorDims; i++) {
-        auto& input_0_dim = input_0_shape->dim(i);
-        auto& input_n_dim = input_n_shape->dim(i);
-        if (!utils::HasDimValue(input_n_dim) || (input_0_dim.dim_value() != input_n_dim.dim_value())) {
-          if (!utils::HasDimParam(input_0_dim) || !utils::HasDimParam(input_n_dim) || (input_0_dim.dim_param() != input_n_dim.dim_param())) {
-            return nullptr;
-          }
-        }
-      }
-    }
-
-    // If one of the inputs to the Add node is a convolution, then
-    // attempt to fuse the addition into the convolution itself.
-    for (size_t n = 0; (n < inputs_node.size()) && inputs_node[n]; n++) {
-      const auto& producer_input_defs = inputs_node[n]->InputDefs();
-      const auto& producer_input_args_count = inputs_node[n]->InputArgCount();
-      size_t pre_input_defs_count = producer_input_defs.size();
-      // Check if this is a single use convolution that hasn't already
-      // been fused with another Add/Sum node. The Add/Sum can also only be
-      // fused if the convolution isn't itself fused with an activation.
-      if ((inputs_node[n]->OpType() == "Conv") && (pre_input_defs_count < 4) &&
-          (producer_input_args_count.size() < 4) &&
-          (graph_utils::GetNodeAttribute(*inputs_node[n], "activation") == nullptr) &&
-          (inputs_node[n]->GetOutputEdgesCount() == 1)) {
-        if (pre_input_defs_count < 3) {  // The optional bias parameter is empty so set to an empty string.
-          // TODO, add a new null arguments for bias
-          continue;
-        }
-        return inputs_node[n];
-      }
-      if (inputs_node[n]->OpType() == "NhwcFusedConv" && (pre_input_defs_count < 4) &&
-          (producer_input_args_count.size() < 5) &&
-          (graph_utils::GetNodeAttribute(*inputs_node[n], "activation") == nullptr) &&
-          (inputs_node[n]->GetOutputEdgesCount() == 1)) {
-        if (pre_input_defs_count < 3) {  // The optional bias parameter is empty so set to an empty string.
-          // TODO, add a new null arguments for bias
-          continue;
-        }
-        return inputs_node[n];
-      }
-    }
-    return nullptr;
-  }
 };
 
 }  // namespace selectors
@@ -216,6 +260,11 @@ class FuseConvAddActivationAction : public ReplaceWithNew {
     const bool channels_last = channels_last_attr != nullptr && channels_last_attr->i() != 0;
     const std::string& op_type = target.OpType();
 
+    // Internal NHWC Conv keeps its op type/domain after fusion.
+    if (target.Domain() == kMSInternalNHWCDomain) {
+      return op_type;
+    }
+
     // If channels_last is set, use NHWC fused convolution regardless of original op type.
     if (channels_last) {
       return "NhwcFusedConv";
@@ -229,7 +278,10 @@ class FuseConvAddActivationAction : public ReplaceWithNew {
     return op_type;
   }
 
-  std::string Domain(const RuntimeState&) const override { return kMSDomain; }
+  std::string Domain(const RuntimeState& state) const override {
+    const auto domain = state.selected_nodes.Target().Domain();
+    return domain == kOnnxDomain ? kMSDomain : domain;
+  }
 
   NodeAttributes ExtraAttributes(const RuntimeState& state) const override {
     NodeAttributes extra_fused_conv_attributes;
@@ -303,7 +355,11 @@ void RegisterConvAddActivationFusionRules(SelectorActionRegistry& registry) {
   auto action = std::make_unique<actions::FuseConvAddActivationAction>();
   auto selector = std::make_unique<selectors::ConvAddActivationSelector>();
   std::string msDomainNhwcFusedConv = SelectorActionRegistry::OpVersionsMapKey("NhwcFusedConv", kMSDomain);
-  registry.RegisterSelectorAndAction("ConvAddAct", {{"Conv", {1, 11, 22}}, {msDomainNhwcFusedConv, {1, 11, 22}}},
+  std::string internalNhwcConv = SelectorActionRegistry::OpVersionsMapKey("Conv", kMSInternalNHWCDomain);
+  registry.RegisterSelectorAndAction("ConvAddAct",
+                                     {{"Conv", {1, 11, 22}},
+                                      {internalNhwcConv, {1, 11, 22}},
+                                      {msDomainNhwcFusedConv, {1, 11, 22}}},
                                      std::move(selector), std::move(action));
 }
 

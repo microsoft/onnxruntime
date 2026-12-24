@@ -64,12 +64,15 @@ bool Conv2dSpatialTiledPrefersNarrowOutputTile(uint64_t base_workgroups, uint64_
 class Conv2dSpatialTiledProgram final : public Program<Conv2dSpatialTiledProgram> {
  public:
   Conv2dSpatialTiledProgram(const Activation& activation, bool has_bias,
-                            uint32_t output_components, bool prefetch_weights = false)
+                            uint32_t output_components, bool has_residual = false,
+                            bool broadcast_residual = false, bool prefetch_weights = false)
       : Program("Conv2dSpatialTiled"),
         activation_(activation),
         has_bias_(has_bias),
         output_components_(output_components),
-        prefetch_weights_(prefetch_weights) {}
+        prefetch_weights_(prefetch_weights),
+        has_residual_(has_residual),
+        broadcast_residual_(broadcast_residual) {}
 
   Status GenerateShaderCode(ShaderHelper& shader) const override;
 
@@ -92,6 +95,8 @@ class Conv2dSpatialTiledProgram final : public Program<Conv2dSpatialTiledProgram
   bool has_bias_;
   uint32_t output_components_;
   bool prefetch_weights_;
+  bool has_residual_;
+  bool broadcast_residual_;
 };
 
 }  // namespace webgpu

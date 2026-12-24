@@ -15,6 +15,10 @@
 #include "gsl/gsl"
 #include "gtest/gtest.h"
 
+#if defined(__wasm__)
+#include <emscripten.h>
+#endif
+
 #include "core/common/logging/sinks/file_sink.h"
 #include "core/common/path_string.h"
 #include "core/framework/config_options.h"
@@ -3064,7 +3068,117 @@ TEST(PluginExecutionProviderTest, GetExternalDataLoaderSelectionAndConfiguration
     ASSERT_STATUS_OK(loader->Configure(disable_options));
     EXPECT_FALSE(loader->IsEnabled());
   }
+
+  // Native WebGPU plugin EPs do not use the Wasm-only direct external data loader.
+  {
+    ctx.ResetCallbacks();
+    ctx.is_cuda_ep = false;
+    auto [ep, ort_ep] = ctx.MakeEp({}, OrtDevice::VendorIds::MICROSOFT, OrtDevice::GPU, true, true,
+                                   [](test_plugin_ep::TestOrtEp& test_ep) {
+                                     test_ep.GetName = [](const OrtEp*) noexcept -> const char* {
+                                       return kWebGpuExecutionProvider;
+                                     };
+                                   });
+    EXPECT_EQ(ep->GetExternalDataLoader(), nullptr);
+  }
 }
 #endif  // !defined(ORT_MINIMAL_BUILD) && !defined(__wasm__)
+
+#if defined(__wasm__)
+TEST(PluginExecutionProviderTest, WasmWebGpuExternalDataLoader) {
+  test_plugin_ep::TestOrtEpFactory ep_factory;
+  OrtDevice gpu_device(OrtDevice::GPU, OrtDevice::MemType::DEFAULT, OrtDevice::VendorIds::MICROSOFT, 0, 16);
+  auto webgpu_mem_info = std::make_unique<OrtMemoryInfo>(
+      WEBGPU_BUFFER, OrtAllocatorType::OrtDeviceAllocator, gpu_device, OrtMemTypeDefault);
+  auto hw_device = test_plugin_ep::MakeTestOrtHardwareDevice(OrtHardwareDeviceType_GPU);
+  auto ep_device = test_plugin_ep::MakeTestOrtEpDevice(hw_device.get(), ep_factory, webgpu_mem_info.get(), nullptr);
+
+  auto [webgpu_ep, webgpu_ort_ep] = test_plugin_ep::MakeTestOrtEp(
+      ep_factory, {ep_device.get()}, [](test_plugin_ep::TestOrtEp& test_ep) {
+        test_ep.GetName = [](const OrtEp*) noexcept -> const char* { return kWebGpuExecutionProvider; };
+      });
+  auto loader = webgpu_ep->GetExternalDataLoader();
+  ASSERT_NE(loader, nullptr);
+
+  EXPECT_TRUE(loader->CanLoad(*webgpu_mem_info));
+  EXPECT_FALSE(loader->CanLoad(CPUAllocator::DefaultInstance()->Info()));
+  OrtMemoryInfo other_gpu_mem_info("OtherGpu", OrtAllocatorType::OrtDeviceAllocator, gpu_device, OrtMemTypeDefault);
+  EXPECT_FALSE(loader->CanLoad(other_gpu_mem_info));
+
+  EXPECT_TRUE(loader->SupportsDataType(ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT));
+  EXPECT_TRUE(loader->SupportsDataType(ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8));
+  EXPECT_FALSE(loader->SupportsDataType(ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL));
+
+  Tensor webgpu_tensor{DataTypeImpl::GetType<float>(), TensorShape{2}, nullptr, *webgpu_mem_info};
+#if defined(ORT_WASM_JSPI)
+  constexpr int64_t kMaxJsSafeInteger = (int64_t{1} << 53) - 1;
+  const int64_t invalid_offsets[] = {-1, kMaxJsSafeInteger - 7, kMaxJsSafeInteger + 1};
+#else
+  const int64_t invalid_offsets[] = {-1, (int64_t{1} << 32) - 8, int64_t{1} << 32, (int64_t{1} << 32) + 3};
+#endif
+  for (int64_t offset : invalid_offsets) {
+    auto status = loader->LoadTensor(Env::Default(), "weights.data", offset, SafeInt<size_t>{8}, webgpu_tensor);
+    EXPECT_FALSE(status.IsOK());
+    EXPECT_EQ(status.Code(), common::INVALID_ARGUMENT);
+  }
+
+  Tensor cpu_tensor{DataTypeImpl::GetType<float>(), TensorShape{2}, CPUAllocator::DefaultInstance()};
+  EXPECT_FALSE(loader->LoadTensor(Env::Default(), "weights.data", 0, SafeInt<size_t>{8}, cpu_tensor).IsOK());
+
+#if !defined(ORT_WASM_JSPI)
+  // Verify mounted bytes route through Module.webgpuUploadExternalBuffer (both non-empty and zero-byte loads).
+  // clang-format off
+  EM_ASM(({
+    Module._testPrevMountedFiles = Module.MountedFiles;
+    Module._testPrevUpload = Module.webgpuUploadExternalBuffer;
+    Module._testUploads = [];
+    if (!Module.MountedFiles) {
+      Module.MountedFiles = new Map();
+    }
+    Module.MountedFiles.set('plugin-loader-test.data', new Uint8Array([0, 1, 2, 10, 20, 30, 40, 50, 60, 70, 80]));
+    Module.webgpuUploadExternalBuffer = (bufferHandle, data) => {
+      Module._testUploads.push({ handle: bufferHandle, bytes: Array.from(data) });
+    };
+  }));
+  // clang-format on
+
+  void* const fake_handle = reinterpret_cast<void*>(uintptr_t{0x1234});
+  Tensor non_empty_gpu_tensor{DataTypeImpl::GetType<float>(), TensorShape{2}, fake_handle, *webgpu_mem_info};
+  ASSERT_STATUS_OK(loader->LoadTensor(Env::Default(), "plugin-loader-test.data", 3, SafeInt<size_t>{8},
+                                      non_empty_gpu_tensor));
+
+  Tensor empty_gpu_tensor{DataTypeImpl::GetType<float>(), TensorShape{0}, nullptr, *webgpu_mem_info};
+  ASSERT_STATUS_OK(loader->LoadTensor(Env::Default(), "plugin-loader-test.data", 3, SafeInt<size_t>{0},
+                                      empty_gpu_tensor));
+
+  // clang-format off
+  const int verified = EM_ASM_INT(({
+    const uploads = Module._testUploads || [];
+    const expected = [10, 20, 30, 40, 50, 60, 70, 80];
+    const ok = uploads.length === 2 &&
+               uploads[0].handle === 0x1234 &&
+               uploads[0].bytes.length === expected.length &&
+               expected.every((v, i) => uploads[0].bytes[i] === v) &&
+               uploads[1].handle === 0 &&
+               uploads[1].bytes.length === 0;
+    Module.MountedFiles.delete('plugin-loader-test.data');
+    Module.MountedFiles = Module._testPrevMountedFiles;
+    Module.webgpuUploadExternalBuffer = Module._testPrevUpload;
+    delete Module._testPrevMountedFiles;
+    delete Module._testPrevUpload;
+    delete Module._testUploads;
+    return ok ? 1 : 0;
+  }));
+  // clang-format on
+  EXPECT_EQ(verified, 1);
+#endif
+
+  auto [other_ep, other_ort_ep] = test_plugin_ep::MakeTestOrtEp(
+      ep_factory, {ep_device.get()}, [](test_plugin_ep::TestOrtEp& test_ep) {
+        test_ep.GetName = [](const OrtEp*) noexcept -> const char* { return "OtherPluginEP"; };
+      });
+  EXPECT_EQ(other_ep->GetExternalDataLoader(), nullptr);
+}
+#endif  // defined(__wasm__)
 
 }  // namespace onnxruntime::test

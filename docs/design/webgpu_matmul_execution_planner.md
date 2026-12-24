@@ -25,7 +25,17 @@ Add a `MatMulExecutionPlanner` base class. Automatic selection uses this order:
 2. Ask the virtual `SelectVendorAlgorithm` policy hook for any algorithm. A vendor may use its own thresholds for every algorithm, not only vendor-specific implementations.
 3. If the vendor returns no selection, call the private, non-virtual `SelectCommonAlgorithm` fallback. It selects `SubgroupMatrix` when supported, then `Gemv` for its compatible FP16 shape, `Naive` when `N < 8 && K < 8`, `PackedSplitK` when the existing `SplitKConfig::UseSplitK` rule succeeds, and otherwise `Packed`.
 
-The `Gemv` implementation requires packed batch size 1, packed `M` in the range 1–8, nonzero `K`, FP16 inputs and output, `N` divisible by four, no bias, and no fused activation. For batched `A` with unbatched `B`, `A`'s batch dimensions are folded into packed `M`. Automatic policy additionally limits GEMV to `2048 <= K <= 8192` and `16 <= N <= 64`; those ranges are measured performance thresholds rather than implementation prerequisites. Forced selection bypasses the performance thresholds while retaining the implementation constraints. The planner keeps `SubgroupMatrix` ahead of `Gemv`, preserving the precedence that existed when GEMV was introduced.
+The `Gemv` implementation requires packed batch size 1, packed `M` in the range 1–8, nonzero `K`, FP16 inputs and output, and `N` divisible by four. For batched `A` with unbatched `B`, `A`'s batch dimensions are folded into packed `M`. The epilogue supports per-channel FP16 bias in channels-last layout and applies bias and fused activation in FP32 before storing FP16.
+
+Automatic selection applies the following measured thresholds to eligible shapes:
+
+| Packed `M` | `N` | `K` |
+| --- | --- | --- |
+| 1 | 8–128 | 1–2048 |
+| 1–8 | 16–32 | 1024–8192 |
+| 1–8 | 36–64 | 2048–8192 |
+
+GEMV uses 32 reduction threads for `K <= 128` and 128 for larger reductions. `SubgroupMatrix` retains precedence when supported.
 
 An Intel-derived planner implements the vendor hook. It preserves the original policy by selecting `SubgroupMatrix` first when applicable, then selecting the common `Subgroup` implementation under Intel-specific shape thresholds. Other vendors use the base planner unchanged. Future vendor policies can derive from the base planner, override as many performance ranges as needed, and return no selection to delegate the remaining ranges to the common fallback without adding vendor conditionals to `MatMulComputeDispatcher`.
 
@@ -53,7 +63,7 @@ Configuration is represented by an algorithm-specific variant rather than a bag 
 
 When set, the planner chooses the requested enum before applying heuristic rules and validates its hard prerequisites before returning the plan. Unsupported device features, data types, layouts, deterministic-compute settings, or other correctness constraints produce a descriptive failure naming the forced algorithm; forced mode never silently falls back.
 
-Heuristic thresholds are not hard prerequisites. For example, forcing subgroup bypasses Intel's current `M/N/K` performance thresholds while still requiring subgroup support. Forcing GEMV bypasses its automatic `N/K` tuning window while retaining its packed batch/M, FP16, vector-width, bias, and activation constraints. Forcing Split-K bypasses performance thresholds while still requiring a usable Split-K configuration, non-deterministic compute, compatible packing/activation, and supported bias layout.
+Forcing subgroup bypasses Intel's current `M/N/K` performance thresholds while still requiring subgroup support. Forcing GEMV bypasses the automatic `N/K` ranges while retaining the packed batch and row, FP16, vector-width, and bias requirements. Forcing Split-K bypasses performance thresholds while still requiring a usable Split-K configuration, non-deterministic compute, compatible packing/activation, and supported bias layout.
 
 ## Dispatch and Implementation Boundaries
 

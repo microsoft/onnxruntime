@@ -349,9 +349,12 @@ bool MatMulExecutionPlanner::ShouldUseSplitK(
 
 bool MatMulExecutionPlanner::ShouldUseGemv(
     const MatMulAlgorithmSelectionParams& params) const {
-  return params.can_run_gemv &&
-         params.n >= 16 && params.n <= 64 &&
-         params.k >= 2048 && params.k <= 8192;
+  const bool single_row_projection =
+      params.packed_m == 1 && params.n >= 8 && params.n <= 128 && params.k <= 2048;
+  // Narrow projections have too few output tiles to amortize a packed MatMul.
+  const int64_t min_k = params.n <= 32 ? 1024 : 2048;
+  const bool long_reduction = params.n >= 16 && params.n <= 64 && params.k >= min_k && params.k <= 8192;
+  return params.can_run_gemv && (single_row_projection || long_reduction);
 }
 
 }  // namespace webgpu
