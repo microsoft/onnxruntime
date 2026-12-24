@@ -8,8 +8,6 @@
 // String table constants
 constexpr const char* __str_0 = "row * uniforms.K + k";
 constexpr const char* __str_1 = "k * n_vec_count + n_vec";
-constexpr const char* __str_2 = "row * n_vec_count + n_vec";
-constexpr const char* __str_3 = "output_value_t(partials[local_idx])";
 constexpr const char* __str_4 = "var<workgroup> partials: array<vec4<f32>, workgroup_size_x * workgroup_size_y>;\n";
 constexpr const char* __str_5 = "\n";
 constexpr const char* __str_6 = "  let n_vec_count = uniforms.N / 4u;\n";
@@ -1042,3 +1040,4 @@ constexpr const char* __str_1032 = ")], k_row)) * vec4<acc_element_t>(b_cache);\
 constexpr const char* __str_1033 = "        mm_Bsub[1 - curr][localRow * ";
 constexpr const char* __str_1034 = "            next_b[(";
 constexpr const char* __str_1035 = ")];\n";
+constexpr const char* __str_1036 = "    gemv_write(row * n_vec_count + n_vec, n_vec, partials[local_idx]);\n";

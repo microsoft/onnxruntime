@@ -55,10 +55,20 @@ Status MatMulGemvProgram::GenerateShaderCode(ShaderHelper& shader) const {
   const auto& a = shader.AddInput("a", ShaderUsage::None);
   const auto& b = shader.AddInput("b", ShaderUsage::None);
   const auto& output = shader.AddOutput("output", ShaderUsage::UseValueTypeAlias);
+  const auto* bias = has_bias_ ? &shader.AddInput("bias", ShaderUsage::None) : nullptr;
+  shader.AdditionalImplementation()
+      << GetActivationDeclaration(activation_, "vec4<f32>", "f32")
+      << "fn gemv_write(offset: u32, n_vec: u32, acc: vec4<f32>) {\n"
+      << "  var value = acc;\n";
+  if (bias != nullptr) {
+    shader.AdditionalImplementation() << "  value += vec4<f32>(" << bias->GetByOffset("n_vec") << ");\n";
+  }
+  shader.AdditionalImplementation()
+      << GetActivationSnippet(activation_, "vec4<f32>", "f32")
+      << output.SetByOffset("offset", "output_value_t(value)") << "}\n";
   return WGSL_TEMPLATE_APPLY(shader, "math/matmul_gemv.wgsl.template",
                              WGSL_TEMPLATE_VARIABLE(a, a),
-                             WGSL_TEMPLATE_VARIABLE(b, b),
-                             WGSL_TEMPLATE_VARIABLE(output, output));
+                             WGSL_TEMPLATE_VARIABLE(b, b));
 }
 
 namespace {
@@ -282,6 +292,7 @@ static Status ApplyMatMulNaive(ComputeContext& context,
 }
 
 static Status ApplyMatMulGemv(ComputeContext& context,
+                              const Activation& activation,
                               const std::vector<const Tensor*>& inputs,
                               Tensor* output_tensor,
                               const MatMulComputeHelper& helper) {
@@ -291,14 +302,21 @@ static Status ApplyMatMulGemv(ComputeContext& context,
   const uint32_t n = narrow<uint32_t>(helper.N());
   const uint32_t k = narrow<uint32_t>(helper.K());
   const uint32_t n_vec_count = n / 4;
+  const bool has_bias = inputs.size() > 2;
+  const uint32_t workgroup_y = k <= 128 ? MatMulGemvProgram::kSmallKWorkgroupSizeY : MatMulGemvProgram::kWorkgroupSizeY;
 
-  MatMulGemvProgram program;
-  program.AddInputs({{a, ProgramTensorMetadataDependency::Type, ProgramInput::Flatten},
-                     {b, ProgramTensorMetadataDependency::Type, ProgramInput::Flatten, 4}})
+  MatMulGemvProgram program{activation, has_bias};
+  program.CacheHint(activation.CacheKey(), has_bias)
+      .AddInputs({{a, ProgramTensorMetadataDependency::Type, ProgramInput::Flatten},
+                  {b, ProgramTensorMetadataDependency::Type, ProgramInput::Flatten, 4}})
       .AddOutput({output_tensor, ProgramTensorMetadataDependency::Type, ProgramOutput::Flatten, 4})
       .AddUniformVariables({{k}, {n}, {m}})
-      .SetWorkgroupSize(MatMulGemvProgram::kWorkgroupSizeX, MatMulGemvProgram::kWorkgroupSizeY)
+      .SetWorkgroupSize(MatMulGemvProgram::kWorkgroupSizeX, workgroup_y)
       .SetDispatchGroupSize(CeilDiv(n_vec_count, MatMulGemvProgram::kWorkgroupSizeX) * m);
+  if (has_bias) {
+    program.AddInput({inputs[2], ProgramTensorMetadataDependency::Type, ProgramInput::Flatten, 4});
+  }
+  AppendActivationUniformsData(activation, program);
   return context.RunProgram(program);
 }
 
@@ -536,10 +554,13 @@ Status MatMulComputeDispatcher::Compute(ComputeContext& context,
                                ? logical_a_shape.SizeToDimension(logical_a_shape.NumDimensions() - 1)
                                : helper.M();
   const uint64_t packed_batch_size = folds_batch_into_m ? 1 : batch_size;
+  const bool gemv_supports_bias = !has_bias ||
+                                  (is_channels_last && inputs[2] != nullptr && inputs[2]->IsDataType<MLFloat16>() &&
+                                   inputs[2]->Shape().Size() == helper.N());
   const bool can_run_gemv =
       packed_batch_size == 1 && packed_m >= 1 && packed_m <= 8 &&
       helper.N() > 0 && helper.N() % 4 == 0 && helper.K() > 0 &&
-      !has_bias && activation.activation_kind_ == ActivationKind::None &&
+      gemv_supports_bias &&
       a->IsDataType<MLFloat16>() && b->IsDataType<MLFloat16>() &&
       output_tensor->IsDataType<MLFloat16>();
 
@@ -578,7 +599,7 @@ Status MatMulComputeDispatcher::Compute(ComputeContext& context,
       return subgroup_impl->Compute(
           context, inputs, output_tensor, activation, is_channels_last, b_is_constant);
     case MatMulAlgorithm::Gemv:
-      return ApplyMatMulGemv(context, inputs, output_tensor, helper);
+      return ApplyMatMulGemv(context, activation, inputs, output_tensor, helper);
     case MatMulAlgorithm::Naive:
       return ApplyMatMulNaive(
           context, activation, inputs, output_tensor, is_channels_last, helper);

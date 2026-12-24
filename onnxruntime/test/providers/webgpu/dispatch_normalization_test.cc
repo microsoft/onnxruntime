@@ -1693,13 +1693,15 @@ TEST_F(WebGpuDispatchExecutionTest, MatMulGemvPreservesPaddingAfterNormalization
     Tensor a(DataTypeImpl::GetType<MLFloat16>(), {M, K}, a_buffer.Get(), memory_info);
     Tensor b(DataTypeImpl::GetType<MLFloat16>(), {K, N}, b_buffer.Get(), memory_info);
     Tensor output(DataTypeImpl::GetType<MLFloat16>(), {M, N}, output_buffer.Get(), memory_info);
-    MatMulGemvProgram program;
+    const Activation activation;
+    MatMulGemvProgram program{activation, /*has_bias=*/false};
     program.AddInputs({{&a, ProgramTensorMetadataDependency::Type, ProgramInput::Flatten},
                        {&b, ProgramTensorMetadataDependency::Type, ProgramInput::Flatten, 4}})
         .AddOutput({&output, ProgramTensorMetadataDependency::Type, ProgramOutput::Flatten, 4})
         .AddUniformVariables({{K}, {N}, {M}})
         .SetWorkgroupSize(MatMulGemvProgram::kWorkgroupSizeX, MatMulGemvProgram::kWorkgroupSizeY)
         .SetDispatchGroupSize(physical[0], physical[1], physical[2]);
+    AppendActivationUniformsData(activation, program);
     ASSERT_NO_FATAL_FAILURE(RunAndReadProgram(Ep(), program, output_buffer.Get(), output_data));
     if (testing::Test::IsSkipped()) {
       return;
