@@ -1552,7 +1552,7 @@ void MatMulNBits<T1>::DequantizeBColumns(float* dst,
     return;
   }
 
-  // Hitting any of the below is very rare. GemmWithUnpackedB checked that they are supported.
+  // Hitting any of the below is very rare. GemmWithUnpackedB checked the floating-point zero points.
   // Note: The kernel registration constrains T3 to {uint8_t, T1}, so only T1 floating-point zero points
   // can reach this branch.
   if (fp_zero_points) {
@@ -1631,7 +1631,7 @@ Status MatMulNBits<T1>::GemmWithUnpackedB(const float* a_data,
   };
 
   // TODO(fajin): move B dequant to prepack
-  if (SafeInt<size_t>(K) * N * sizeof(float) <= kUnpackedBMaxWholeBytes) {
+  if (N == 0 || K <= kUnpackedBMaxWholeBytes / sizeof(float) / N) {
     auto tmp_b_data_ptr = IAllocator::MakeUniquePtr<float>(allocator, SafeInt<size_t>(K) * N, true);
     DequantizeBColumns(tmp_b_data_ptr.get(), b_data, scales_data, zero_points, reorder_idx_data, 0, N, thread_pool);
     gemm_columns(tmp_b_data_ptr.get(), 0, N, thread_pool);

@@ -526,15 +526,22 @@ TEST(MatMulNBits, Float32_4b_UnpackedTiles) {
   opts.batch_count = 2;
   opts.M = 3;
   opts.N = 1100;
-  opts.K = 4096;
   opts.block_size = 32;
   opts.has_zero_point = true;
   opts.has_bias = true;
   opts.output_abs_error = 0.05f;
   opts.output_rel_error = 0.02f;
-  std::vector<std::unique_ptr<IExecutionProvider>> explicit_eps;
-  explicit_eps.emplace_back(DefaultCpuExecutionProvider());
-  RunTest<float>(opts, std::move(explicit_eps));
+  // g_idx keeps the native builds on this path. K = 4128 has an odd number of blocks per column, so each column's 4-bit
+  // zero points end with padding.
+  for (bool has_g_idx : {false, true}) {
+    for (int64_t K : {4096, 4128}) {
+      opts.has_g_idx = has_g_idx;
+      opts.K = K;
+      std::vector<std::unique_ptr<IExecutionProvider>> explicit_eps;
+      explicit_eps.emplace_back(DefaultCpuExecutionProvider());
+      RunTest<float>(opts, std::move(explicit_eps));
+    }
+  }
 }
 
 // One column of B is 1 MB as fp32, more than a whole block should take, so each block is a single column.
