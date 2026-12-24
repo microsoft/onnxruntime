@@ -48,6 +48,9 @@ class GatedDeltaNetMixer final : public onnxruntime::cuda::CudaKernel {
            (layout.num_heads_v + static_cast<int64_t>(layout.num_heads_qk) * layout.head_size_qk + layout.value_width);
   }
 
+  Status CheckPendingUpdates(const Tensor* pending_conv, const Tensor* pending_state, const Tensor* conv_update,
+                             const Tensor* state_update) const;
+
   // The composition of CausalConvWithState, GatedDeltaNet and GatedRMSNorm, for the shapes the fused kernel does not
   // serve (prefill chunks, other head sizes, float).
   Status ComputeUnfused(OpKernelContext* context, const Layout& layout) const;
@@ -58,6 +61,8 @@ class GatedDeltaNetMixer final : public onnxruntime::cuda::CudaKernel {
   float epsilon_;
   bool silu_gate_;
   bool transpose_value_heads_;
+  bool conv_weight_is_constant_;
+  bool conv_bias_is_constant_;
   // GatedDeltaNet settings that also apply to the unfused path.
   gated_delta_net::Engine forced_engine_;
   gated_delta_net::Bf16Precision bf16_precision_;
