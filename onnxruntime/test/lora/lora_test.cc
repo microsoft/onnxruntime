@@ -430,6 +430,94 @@ TEST_P(WebGpuLoraCachePolicyTest, UploadsAndReleasesDeviceInputs) {
 
 INSTANTIATE_TEST_SUITE_P(WebGpu, WebGpuLoraCachePolicyTest, testing::Bool());
 
+TEST(LoraAdapterTest, WebGpuCacheEvictsLeastRecentlyUsedAdapter) {
+  auto default_provider = DefaultWebGpuExecutionProvider();
+  if (!default_provider) {
+    GTEST_SKIP() << "WebGPU execution provider is unavailable";
+  }
+  auto provider = std::make_shared<CountingLoraWebGpuProvider>(default_provider->GetDeviceId());
+  default_provider.reset();
+
+  SessionOptions session_options;
+  session_options.graph_optimization_level = TransformerLevel::Default;
+  ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  InferenceSession session(session_options, GetEnvironment());
+  ASSERT_STATUS_OK(session.RegisterExecutionProvider(provider));
+  ASSERT_STATUS_OK(session.Load(kWebGpuLoraModel));
+  ASSERT_STATUS_OK(session.Initialize());
+  auto allocator = session.GetSessionState().GetAllocator(provider->GetDevice());
+  ASSERT_NE(allocator, nullptr);
+
+  OrtValue input;
+  Tensor::InitOrtValue(DataTypeImpl::GetType<float>(), TensorShape{4, 4}, std::make_shared<CPUAllocator>(), input);
+  std::fill_n(input.GetMutable<Tensor>()->MutableData<float>(), 16, 1.0f);
+  const std::array<std::string, 1> output_names{"output"};
+  const NameMLValMap base_feeds{{"input_x", input}};
+
+  auto run = [&](const RunOptions& options, const NameMLValMap& feeds, float expected) {
+    std::vector<OrtValue> outputs;
+    ASSERT_STATUS_OK(session.Run(options, feeds, output_names, &outputs));
+    ASSERT_EQ(outputs.size(), 1u);
+    EXPECT_FLOAT_EQ(outputs.front().Get<Tensor>().Data<float>()[0], expected);
+  };
+  auto allocation_count = [&] {
+    AllocatorStats stats{};
+    allocator->GetStats(&stats);
+    return stats.num_allocs;
+  };
+
+  run(RunOptions{}, base_feeds, 28.0f);
+  const auto baseline_allocations = allocation_count();
+
+  // Keep 5 live adapters (cache capacity is 4) to verify LRU eviction bounds device memory.
+  constexpr size_t kNumAdapters = 5;
+  std::array<lora::LoraAdapter, kNumAdapters> adapters;
+  std::array<NameMLValMap, kNumAdapters> adapter_feeds;
+  for (size_t i = 0; i < kNumAdapters; ++i) {
+    const float scale = static_cast<float>(i + 1);
+    adapters[i].Load(BuildWebGpuLoraTestAdapter({3 * scale, 4 * scale, 5 * scale, 6 * scale}));
+    adapter_feeds[i] = base_feeds;
+    const auto [begin, end] = adapters[i].GetParamIterators();
+    for (auto it = begin; it != end; ++it) {
+      adapter_feeds[i].emplace(it->first, it->second.GetMapped());
+    }
+  }
+
+  auto run_adapter = [&](size_t idx) {
+    RunOptions options;
+    options.active_adapters = {&adapters[idx]};
+    const float scale = static_cast<float>(idx + 1);
+    run(options, adapter_feeds[idx], 28.0f + 126.0f * scale);
+  };
+
+  provider->uploads.source = &adapter_feeds[0].at("lora_param_a").Get<Tensor>();
+  for (size_t i = 0; i < 4; ++i) {
+    run_adapter(i);
+  }
+  EXPECT_EQ(provider->uploads.count, 1u);
+  EXPECT_EQ(allocation_count(), baseline_allocations + 8);
+
+  // Touch adapter 0 so adapter 1 becomes the least-recently-used entry.
+  run_adapter(0);
+  EXPECT_EQ(provider->uploads.count, 1u);
+
+  // Running a 5th adapter must evict adapter 1 and keep retained allocations bounded at 4 * 2 = 8.
+  run_adapter(4);
+  EXPECT_EQ(allocation_count(), baseline_allocations + 8);
+
+  // Adapter 0 should still be cached (no re-upload).
+  run_adapter(0);
+  EXPECT_EQ(provider->uploads.count, 1u);
+
+  // Adapter 1 was evicted, so running it again must re-upload.
+  provider->uploads.source = &adapter_feeds[1].at("lora_param_a").Get<Tensor>();
+  provider->uploads.count = 0;
+  run_adapter(1);
+  EXPECT_EQ(provider->uploads.count, 1u);
+  EXPECT_EQ(allocation_count(), baseline_allocations + 8);
+  provider->uploads.source = nullptr;
+}
+
 class WebGpuLoraCacheApiTest : public testing::Test {
  protected:
   static constexpr std::array<int64_t, 2> kInputShape{4, 4};

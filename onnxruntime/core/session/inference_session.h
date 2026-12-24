@@ -972,8 +972,11 @@ class InferenceSession {
 
   struct CachedAdapterInputs {
     std::weak_ptr<const int> token;
+    uint64_t last_used_seq = 0;
     std::unordered_map<std::string, OrtValue> device_values;
   };
+  static constexpr size_t kMaxCachedLoraAdapters = 4;
+  uint64_t lora_input_cache_use_seq_ = 0;
   std::mutex lora_input_cache_mutex_;
   // Destroy cached device tensors before session_state_ and its execution providers.
   std::unordered_map<const lora::LoraAdapter*, CachedAdapterInputs> lora_input_cache_;

@@ -1265,5 +1265,8 @@ static const char* const kOrtSessionOptionsExternalDataLoaderMinSizeBytes =
 
 // Set to "1" to disable per-session caching of LoRA adapter inputs copied to non-CPU devices.
 // The default is "0" (enabled for eligible synchronized runs on non-CPU execution providers).
+// Cached device copies are bounded per session (up to 4 live adapters, evicting the least-recently-used
+// adapter on subsequent runs) and expired entries are reclaimed on subsequent runs after an adapter is
+// reloaded or released, or when the session is destroyed.
 static const char* const kOrtSessionOptionsConfigDisableLoraInputCache =
     "session.disable_lora_input_cache";

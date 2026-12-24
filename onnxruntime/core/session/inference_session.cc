@@ -3873,10 +3873,12 @@ void InferenceSession::PrepareLoraFeeds(const RunOptions& run_options,
   const auto& input_nodes = session_state_->GetInputNodeInfoMap();
   for (const auto* adapter : run_options.active_adapters) {
     const auto& token = adapter->CacheToken();
-    const auto entry = lora_input_cache_.find(adapter);
-    const auto* cache = entry != lora_input_cache_.end() && entry->second.token.lock() == token
-                            ? &entry->second.device_values
-                            : nullptr;
+    auto entry = lora_input_cache_.find(adapter);
+    std::unordered_map<std::string, OrtValue>* cache = nullptr;
+    if (entry != lora_input_cache_.end() && entry->second.token.lock() == token) {
+      entry->second.last_used_seq = ++lora_input_cache_use_seq_;
+      cache = &entry->second.device_values;
+    }
     const auto [begin, end] = adapter->GetParamIterators();
     for (auto it = begin; it != end; ++it) {
       const auto& [name, param] = *it;
@@ -3941,9 +3943,19 @@ void InferenceSession::CacheCopiedLoraFeeds(gsl::span<const std::string> feed_na
     }
     auto& cache = lora_input_cache_[pending.adapter];
     if (cache.token.lock() != token) {
-      cache = {token, {}};
+      cache = {token, ++lora_input_cache_use_seq_, {}};
+    } else {
+      cache.last_used_seq = ++lora_input_cache_use_seq_;
     }
     cache.device_values.try_emplace(feed_names[pending.feed_index], value);
+  }
+
+  std::erase_if(lora_input_cache_, [](const auto& entry) { return entry.second.token.expired(); });
+  while (lora_input_cache_.size() > kMaxCachedLoraAdapters) {
+    auto oldest = std::min_element(
+        lora_input_cache_.begin(), lora_input_cache_.end(),
+        [](const auto& lhs, const auto& rhs) { return lhs.second.last_used_seq < rhs.second.last_used_seq; });
+    lora_input_cache_.erase(oldest);
   }
 }
 #endif  // !defined(ORT_DISABLE_LORA_INPUT_CACHE)
@@ -4223,8 +4235,8 @@ Status InferenceSession::RunImpl(const RunOptions& run_options,
 #endif
 
       gsl::span<const OrtValue> feeds_to_execute = feeds;
-      InlinedHashMap<size_t, OrtValue>* retained_feeds = nullptr;
 #if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+      InlinedHashMap<size_t, OrtValue>* retained_feeds = nullptr;
       InlinedVector<OrtValue> prepared_feeds;
       InlinedVector<LoraFeedCopy> pending_copies;
       InlinedHashMap<size_t, OrtValue> retained_device_feeds;
@@ -4252,7 +4264,12 @@ Status InferenceSession::RunImpl(const RunOptions& run_options,
                                      device_stream_collection_holder,
 #endif
                                      run_logger,
-                                     run_profiler ? &*run_profiler : nullptr, retained_feeds);
+                                     run_profiler ? &*run_profiler : nullptr
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+                                     ,
+                                     retained_feeds
+#endif
+        );
       }
 
       // info all execution providers InferenceSession:Run ended

@@ -570,8 +570,12 @@ static common::Status CopyInputsAcrossDevices(const SessionState& session_state,
                                               DeviceStreamCollection* device_stream_collection,
                                               Stream* parent_stream,
 #endif
-                                              gsl::span<const MLValueCopyInfo> copy_info,
-                                              InlinedHashMap<size_t, OrtValue>* retained_device_feeds = nullptr) {
+                                              gsl::span<const MLValueCopyInfo> copy_info
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+                                              ,
+                                              InlinedHashMap<size_t, OrtValue>* retained_device_feeds = nullptr
+#endif
+) {
   size_t num_feeds = orig_feeds.size();
   ORT_ENFORCE(copy_info.size() == num_feeds);
 
@@ -608,6 +612,7 @@ static common::Status CopyInputsAcrossDevices(const SessionState& session_state,
       }
     }
 #endif
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
     if (retained_device_feeds && orig_feeds[idx].IsAllocated() && orig_feeds[idx].IsTensor() &&
         !CanSourceSatisfyTarget(copy_info[idx].source_device, copy_info[idx].target_device)) {
       if (auto it = retained_device_feeds->find(idx); it != retained_device_feeds->end()) {
@@ -618,6 +623,7 @@ static common::Status CopyInputsAcrossDevices(const SessionState& session_state,
         it->second = new_feeds[idx];
       }
     }
+#endif
 #if !defined(DISABLE_SPARSE_TENSORS)
     ORT_RETURN_IF_ERROR(BatchOrCopyMLValue(session_state, copy_info[idx], orig_feeds[idx], new_feeds[idx],
                                            copy_this_feed,
@@ -819,8 +825,12 @@ ExecuteGraphImpl(const SessionState& session_state,
 #endif
                  const bool only_execute_path_to_fetches = false,
                  Stream* parent_stream = nullptr,
-                 profiling::Profiler* run_profiler = nullptr,
-                 InlinedHashMap<size_t, OrtValue>* retained_device_feeds = nullptr) {
+                 profiling::Profiler* run_profiler = nullptr
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+                 ,
+                 InlinedHashMap<size_t, OrtValue>* retained_device_feeds = nullptr
+#endif
+) {
   const auto& feeds_fetches_info = feeds_fetches_manager.GetFeedsFetchesInfo();
   const auto& device_copy_checks = feeds_fetches_manager.GetDeviceCopyChecks();
 #ifdef ORT_ENABLE_STREAM
@@ -872,7 +882,12 @@ ExecuteGraphImpl(const SessionState& session_state,
 #ifdef ORT_ENABLE_STREAM
                                             device_stream_collection, parent_stream,
 #endif
-                                            feed_copy_info, retained_device_feeds);
+                                            feed_copy_info
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+                                            ,
+                                            retained_device_feeds
+#endif
+      );
       ORT_RETURN_IF_ERROR(status);
       feeds_to_use = device_feeds;
     }
@@ -939,8 +954,12 @@ common::Status ExecuteGraph(const SessionState& session_state,
 #endif
                             bool only_execute_path_to_fetches,
                             Stream* parent_stream,
-                            profiling::Profiler* run_profiler,
-                            InlinedHashMap<size_t, OrtValue>* retained_device_feeds) {
+                            profiling::Profiler* run_profiler
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+                            ,
+                            InlinedHashMap<size_t, OrtValue>* retained_device_feeds
+#endif
+) {
   ORT_RETURN_IF_ERROR(utils::InitializeFeedFetchCopyInfo(session_state, feeds_fetches_manager));
 
   // finalize the copy info using the provided feeds and fetches. will update device_copy_checks in the background
@@ -952,14 +971,24 @@ common::Status ExecuteGraph(const SessionState& session_state,
                                  device_stream_collection,
                                  only_execute_path_to_fetches,
                                  parent_stream,
-                                 run_profiler, retained_device_feeds);
+                                 run_profiler
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+                                 ,
+                                 retained_device_feeds
+#endif
+  );
   return retval;
 #else
   return ExecuteGraphImpl(session_state, feeds_fetches_manager, feeds, fetches, {},
                           execution_mode, terminate_flag, logger,
                           only_execute_path_to_fetches,
                           parent_stream,
-                          run_profiler, retained_device_feeds);
+                          run_profiler
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+                          ,
+                          retained_device_feeds
+#endif
+  );
 #endif
 }
 
@@ -971,8 +1000,12 @@ common::Status ExecuteGraph(const SessionState& session_state,
                             DeviceStreamCollectionHolder& device_stream_collection_holder,
 #endif
                             const logging::Logger& logger,
-                            profiling::Profiler* run_profiler,
-                            InlinedHashMap<size_t, OrtValue>* retained_device_feeds) {
+                            profiling::Profiler* run_profiler
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+                            ,
+                            InlinedHashMap<size_t, OrtValue>* retained_device_feeds
+#endif
+) {
   return ExecuteGraph(session_state, feeds_fetches_manager, feeds, fetches,
                       execution_mode, run_options.terminate, logger,
 #ifdef ORT_ENABLE_STREAM
@@ -980,7 +1013,12 @@ common::Status ExecuteGraph(const SessionState& session_state,
 #endif
                       run_options.only_execute_path_to_fetches,
                       nullptr /* parent_stream */,
-                      run_profiler, retained_device_feeds);
+                      run_profiler
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+                      ,
+                      retained_device_feeds
+#endif
+  );
 }
 
 #ifdef ENABLE_TRAINING

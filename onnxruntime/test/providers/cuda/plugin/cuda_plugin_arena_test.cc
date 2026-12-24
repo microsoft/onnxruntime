@@ -22,8 +22,11 @@
 #include <gtest/gtest.h>
 #include <gsl/gsl>
 
+#include "core/common/span_utils.h"
 #include "core/session/abi_devices.h"
 #include "core/session/onnxruntime_cxx_api.h"
+#include "core/session/onnxruntime_session_options_config_keys.h"
+#include "lora/adapter_format_utils.h"
 #include "test/util/include/file_util.h"
 
 extern std::unique_ptr<Ort::Env> ort_env;
@@ -1612,6 +1615,104 @@ TEST_F(CudaPluginArenaTest, MempoolAllocator_ShrinkTrimsPool) {
   auto stats_after = allocator.GetStats();
   EXPECT_EQ(GetStatInt(stats_after, "NumArenaShrinkages"), shrinkages_before + 1);
 }
+
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+// Verify that LoRA adapter input caching works safely with the CUDA plugin mempool allocator:
+// first upload is properly ordered with the stream-independent allocation, repeated runs reuse
+// the cached device tensors without re-allocating, and releasing the adapter reclaims memory.
+TEST_F(CudaPluginArenaTest, MempoolAllocator_LoraInputCacheUploadReuseAndCleanup) {
+  Ort::KeyValuePairs options;
+  options.Add("arena.use_cuda_mempool", "1");
+
+  ort_env->CreateSharedAllocator(
+      cuda_device_, OrtDeviceMemoryType_DEFAULT,
+      OrtDeviceAllocator,
+      options);
+
+  auto device_memory_info = cuda_device_.GetMemoryInfo(OrtDeviceMemoryType_DEFAULT);
+  auto allocator = ort_env->GetSharedAllocator(device_memory_info);
+  ASSERT_NE(allocator, nullptr);
+
+  auto restore_default = std::unique_ptr<void, std::function<void(void*)>>(
+      reinterpret_cast<void*>(1), [&](void*) {
+        ort_env->CreateSharedAllocator(
+            cuda_device_, OrtDeviceMemoryType_DEFAULT,
+            OrtDeviceAllocator, {});
+      });
+
+  Ort::SessionOptions session_options;
+  session_options.SetGraphOptimizationLevel(ORT_DISABLE_ALL);
+  session_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1");
+  std::vector<Ort::ConstEpDevice> devices{cuda_device_};
+  session_options.AppendExecutionProvider_V2(*ort_env, devices, {});
+
+  const auto model_path = ORT_TSTR("testdata/lora/two_params_lora_model.onnx");
+  Ort::Session session(*ort_env, model_path, session_options);
+
+  Ort::AllocatorWithDefaultOptions cpu_allocator;
+  constexpr std::array<int64_t, 2> kInputShape{4, 4};
+  auto input = Ort::Value::CreateTensor<float>(cpu_allocator, kInputShape.data(), kInputShape.size());
+  std::fill_n(input.GetTensorMutableData<float>(), 16, 1.0f);
+  constexpr std::array<const char*, 1> kInputNames{"input_x"};
+  constexpr std::array<const char*, 1> kOutputNames{"output"};
+
+  // Baseline run without adapter to establish steady-state mempool usage.
+  {
+    Ort::RunOptions base_opts;
+    auto outputs = session.Run(base_opts, kInputNames.data(), &input, 1, kOutputNames.data(), 1);
+    ASSERT_EQ(outputs.size(), 1u);
+    EXPECT_FLOAT_EQ(outputs[0].GetTensorData<float>()[0], 28.0f);
+  }
+  const int64_t baseline_in_use = GetStatInt(allocator.GetStats(), "InUse");
+
+  // Build an adapter buffer in memory.
+  constexpr std::array<int64_t, 2> a_shape{4, 1}, b_shape{1, 4};
+  constexpr std::array<float, 4> a_values{3, 4, 5, 6};
+  constexpr std::array<float, 4> b_values{7, 8, 9, 10};
+  adapters::utils::AdapterFormatBuilder builder;
+  builder.AddParameter("lora_param_a", adapters::TensorDataType::FLOAT, a_shape,
+                       ReinterpretAsSpan<const uint8_t>(gsl::make_span(a_values)));
+  builder.AddParameter("lora_param_b", adapters::TensorDataType::FLOAT, b_shape,
+                       ReinterpretAsSpan<const uint8_t>(gsl::make_span(b_values)));
+  auto adapter_bytes = builder.Finish(1, 1);
+
+  {
+    auto adapter = Ort::LoraAdapter::CreateLoraAdapterFromArray(
+        adapter_bytes.data(), adapter_bytes.size(), nullptr);
+    Ort::RunOptions run_opts;
+    run_opts.AddActiveLoraAdapter(adapter);
+
+    // First run: allocates retained device buffers and uploads adapter weights.
+    auto out1 = session.Run(run_opts, kInputNames.data(), &input, 1, kOutputNames.data(), 1);
+    ASSERT_EQ(out1.size(), 1u);
+    EXPECT_FLOAT_EQ(out1[0].GetTensorData<float>()[0], 154.0f);
+
+    const auto stats_after_first = allocator.GetStats();
+    const int64_t cached_in_use = GetStatInt(stats_after_first, "InUse");
+    const int64_t allocs_after_first = GetStatInt(stats_after_first, "NumAllocs");
+    EXPECT_GT(cached_in_use, baseline_in_use);
+
+    // Second run: reuses cached device tensors (no additional retained bytes).
+    auto out2 = session.Run(run_opts, kInputNames.data(), &input, 1, kOutputNames.data(), 1);
+    ASSERT_EQ(out2.size(), 1u);
+    EXPECT_FLOAT_EQ(out2[0].GetTensorData<float>()[0], 154.0f);
+
+    const auto stats_after_second = allocator.GetStats();
+    EXPECT_EQ(GetStatInt(stats_after_second, "InUse"), cached_in_use);
+    // Reusing cached feeds avoids the 2 per-run adapter allocations.
+    EXPECT_LE(GetStatInt(stats_after_second, "NumAllocs") - allocs_after_first, 2);
+  }
+
+  // Adapter is destroyed; next run prunes expired cache entries and frees mempool memory.
+  {
+    Ort::RunOptions cleanup_opts;
+    auto outputs = session.Run(cleanup_opts, kInputNames.data(), &input, 1, kOutputNames.data(), 1);
+    ASSERT_EQ(outputs.size(), 1u);
+    EXPECT_FLOAT_EQ(outputs[0].GetTensorData<float>()[0], 28.0f);
+  }
+  EXPECT_EQ(GetStatInt(allocator.GetStats(), "InUse"), baseline_in_use);
+}
+#endif  // !defined(ORT_DISABLE_LORA_INPUT_CACHE)
 
 }  // namespace test
 }  // namespace onnxruntime
