@@ -74,6 +74,35 @@ class TopKOutputProgram final : public Program<TopKOutputProgram> {
       {"k", ProgramUniformVariableDataType::Int32});
 };
 
+// Chunked top-k for cols > 2048 and small k. Each workgroup takes the best kp (k rounded up to a power of two and at
+// least 2) of a chunk of 2048 elements of one row and writes them sorted best first. The first level reads the input.
+// Each later level merges 2048 / kp sorted candidate lists. The last level has one chunk per row and writes the k
+// outputs.
+class TopKChunkProgram final : public Program<TopKChunkProgram> {
+ public:
+  TopKChunkProgram(uint32_t kp, bool first, bool last, bool largest, bool is_fp16)
+      : Program{"TopKChunk"}, kp_{kp}, first_{first}, last_{last}, largest_{largest}, is_fp16_{is_fp16} {}
+
+  Status GenerateShaderCode(ShaderHelper& sh) const override;
+
+  WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES(
+      {"in_len", ProgramUniformVariableDataType::Uint32},
+      {"num_chunks", ProgramUniformVariableDataType::Uint32},
+      {"k", ProgramUniformVariableDataType::Uint32},
+      {"total_workgroups", ProgramUniformVariableDataType::Uint32});
+
+  static constexpr uint32_t kChunk = 2048;
+  static constexpr uint32_t kWorkgroup = 256;
+  static constexpr uint32_t kMaxK = 256;
+
+ private:
+  uint32_t kp_;
+  bool first_;
+  bool last_;
+  bool largest_;
+  bool is_fp16_;
+};
+
 class TopK final : public WebGpuKernel {
  public:
   TopK(const OpKernelInfo& info) : WebGpuKernel{info} {

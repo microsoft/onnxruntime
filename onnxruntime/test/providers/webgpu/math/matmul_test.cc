@@ -1,9 +1,11 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -33,6 +35,60 @@ const onnxruntime::RunOptions run_options = []() {
 const constexpr auto run_with_tunable_op = &run_options;
 
 }  // namespace
+
+template <typename T>
+void RunMatMulPackedVec4ForcedPacked() {
+  constexpr int64_t M = 7;
+  constexpr int64_t K = 40;
+  constexpr int64_t N = 12;
+  ConfigOptions provider_options;
+  ASSERT_STATUS_OK(provider_options.AddConfigEntry(webgpu::options::kEnableMatmulFp32Accumulation, "1"));
+  WebGpuExecutionProviderTestOptions test_options;
+  test_options.forced_matmul_algorithm = webgpu::MatMulAlgorithm::Packed;
+  auto webgpu_ep = WebGpuExecutionProviderWithTestOptions(provider_options, test_options);
+  if (!webgpu_ep) {
+    GTEST_SKIP() << "WebGPU execution provider test options are not available.";
+  }
+  SessionOptions session_options;
+  ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  std::vector<float> a_f32(M * K);
+  std::vector<float> b_f32(K * N);
+  for (size_t i = 0; i < a_f32.size(); ++i) {
+    a_f32[i] = static_cast<float>(static_cast<int>(i % 17) - 8) / 8.0f;
+  }
+  for (size_t i = 0; i < b_f32.size(); ++i) {
+    b_f32[i] = static_cast<float>(static_cast<int>(i % 13) - 6) / 8.0f;
+  }
+  std::vector<T> a(a_f32.size());
+  std::vector<T> b(b_f32.size());
+  for (size_t i = 0; i < a_f32.size(); ++i) a[i] = T(a_f32[i]);
+  for (size_t i = 0; i < b_f32.size(); ++i) b[i] = T(b_f32[i]);
+  std::vector<T> expected(static_cast<size_t>(M * N));
+  for (int64_t m = 0; m < M; ++m) {
+    for (int64_t n = 0; n < N; ++n) {
+      double sum = 0.0;
+      for (int64_t k = 0; k < K; ++k) {
+        sum += static_cast<double>(a_f32[static_cast<size_t>(m * K + k)]) *
+               static_cast<double>(b_f32[static_cast<size_t>(k * N + n)]);
+      }
+      expected[static_cast<size_t>(m * N + n)] = T(static_cast<float>(sum));
+    }
+  }
+  OpTester test("MatMul", 14);
+  test.AddInput<T>("A", {M, K}, a);
+  test.AddInput<T>("B", {K, N}, b, true);
+  test.AddOutput<T>("Y", {M, N}, expected);
+  test.SetOutputAbsErr("Y", std::is_same_v<T, MLFloat16> ? 0.05f : 1e-4f);
+  test.Config(session_options).ConfigEp(std::move(webgpu_ep)).RunWithConfig();
+}
+
+TEST(MathOpTest, MatMulPackedVec4ForcedPackedFloat) {
+  RunMatMulPackedVec4ForcedPacked<float>();
+}
+
+TEST(MathOpTest, MatMulPackedVec4ForcedPackedFloat16) {
+  RunMatMulPackedVec4ForcedPacked<MLFloat16>();
+}
 
 TEST(MathOpTest, MatMulPackedFp16LongReductionUsesFloat32Accumulator) {
   ConfigOptions provider_options;
@@ -325,8 +381,8 @@ class WebGpuMatMulGemvTest : public ::testing::Test {
       }
 #if !defined(ORT_USE_EP_API_ADAPTERS)
       auto& context = webgpu::WebGpuContextFactory::GetContext(ep->GetDeviceId());
-      if (!context.HasDevice() || !context.DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
-        GTEST_SKIP() << "A usable FP16 WebGPU adapter is not available.";
+      if (!context.HasDevice()) {
+        GTEST_SKIP() << "A usable WebGPU adapter is not available.";
       }
 #endif
     } catch (const OnnxRuntimeException& error) {
@@ -365,28 +421,16 @@ class WebGpuMatMulGemvTest : public ::testing::Test {
       }
     }
 
-    struct DispatchCounts {
-      size_t total = 0;
-      size_t gemv = 0;
-    } dispatches;
+    DispatchCounts dispatches;
     SessionOptions session_options;
     ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
-    session_options.session_log_severity_level = ORT_LOGGING_LEVEL_INFO;
-    session_options.user_logging_param = &dispatches;
-    session_options.user_logging_function = [](void* param, OrtLoggingLevel, const char*, const char*,
-                                               const char*, const char* message) {
-      auto& counts = *static_cast<DispatchCounts*>(param);
-      const std::string_view text{message};
-      if (text.find("Starting program \"") == 0) {
-        ++counts.total;
-        if (text.find("Starting program \"MatMulGemv") == 0) {
-          ++counts.gemv;
-        }
-      }
-    };
+    dispatches.EnableLogging(session_options);
+    ConfigOptions provider_options;
+    ASSERT_STATUS_OK(provider_options.AddConfigEntry(webgpu::options::kDisableFeatures, "subgroupMatrix"));
     WebGpuExecutionProviderTestOptions options{};
     options.forced_matmul_algorithm = webgpu::MatMulAlgorithm::Gemv;
-    auto ep = force_gemv ? WebGpuExecutionProviderWithTestOptions(options) : DefaultWebGpuExecutionProvider();
+    auto ep = force_gemv ? WebGpuExecutionProviderWithTestOptions(options)
+                         : WebGpuExecutionProviderWithOptions(provider_options);
     ASSERT_NE(ep, nullptr);
 
     auto y_dims = a_dims;
@@ -400,13 +444,33 @@ class WebGpuMatMulGemvTest : public ::testing::Test {
     test.AddOutput<MLFloat16>("Y", y_dims, y);
     test.SetOutputAbsErr("Y", 0.02f);
     test.Config(session_options).ConfigEp(std::move(ep)).RunWithConfig();
-    ASSERT_GT(dispatches.total, 0u);
-    if (expect_gemv) {
-      EXPECT_EQ(dispatches.gemv, dispatches.total);
-    } else {
-      EXPECT_EQ(dispatches.gemv, 0u);
+    if (testing::Test::IsSkipped()) {
+      return;
     }
+    ASSERT_GT(dispatches.total, 0u);
+    EXPECT_EQ(dispatches.gemv, expect_gemv ? dispatches.total : 0u);
   }
+
+  struct DispatchCounts {
+    size_t total = 0;
+    size_t gemv = 0;
+
+    void EnableLogging(SessionOptions& options) {
+      options.session_log_severity_level = ORT_LOGGING_LEVEL_INFO;
+      options.user_logging_param = this;
+      options.user_logging_function = [](void* param, OrtLoggingLevel, const char*, const char*,
+                                         const char*, const char* message) {
+        auto& counts = *static_cast<DispatchCounts*>(param);
+        const std::string_view text{message};
+        if (text.find("Starting program \"") == 0) {
+          ++counts.total;
+          if (text.find("Starting program \"MatMulGemv") == 0) {
+            ++counts.gemv;
+          }
+        }
+      };
+    }
+  };
 };
 
 TEST_F(WebGpuMatMulGemvTest, SmallRows) {
@@ -420,19 +484,113 @@ TEST_F(WebGpuMatMulGemvTest, SmallRows) {
 }
 
 TEST_F(WebGpuMatMulGemvTest, AutomaticSelection) {
+  Run({1, 13}, 13, 16, true);
   // Non-aligned K excludes subgroup-matrix kernels without forcing GEMV.
   for (int64_t m = 1; m <= 8; ++m) {
     Run({m, 2049}, 2049, 48, true);
   }
 }
 
+TEST_F(WebGpuMatMulGemvTest, FusedPointwiseConvWithBias) {
+  constexpr int64_t kInputChannels = 13;
+  constexpr int64_t kOutputChannels = 16;
+  std::vector<MLFloat16> weights(kInputChannels * kOutputChannels);
+  std::vector<MLFloat16> bias(kOutputChannels), expected(kOutputChannels);
+  for (int64_t n = 0; n < kOutputChannels; ++n) {
+    const float weight = static_cast<float>(n % 4 - 2) * 0.125f;
+    const float offset = static_cast<float>(n % 3 - 1) * 0.125f;
+    for (int64_t k = 0; k < kInputChannels; ++k) {
+      weights[n * kInputChannels + k] = MLFloat16{weight};
+    }
+    bias[n] = MLFloat16{offset};
+    expected[n] = MLFloat16{std::clamp(static_cast<float>(kInputChannels) * 0.25f * weight + offset, -0.25f, 0.5f)};
+  }
+  // The bias cancels the leading 1. Rounding the dot product before adding it would lose the residual.
+  std::fill_n(weights.begin(), kInputChannels, MLFloat16{0.0f});
+  weights[0] = MLFloat16{4.0f};
+  weights[1] = MLFloat16{0.0009765625f};
+  bias[0] = MLFloat16{-1.0f};
+  expected[0] = MLFloat16{0.000244140625f};
+
+  ConfigOptions provider_options;
+  ASSERT_STATUS_OK(provider_options.AddConfigEntry(webgpu::options::kDisableFeatures, "subgroupMatrix"));
+  auto ep = WebGpuExecutionProviderWithOptions(provider_options);
+  ASSERT_NE(ep, nullptr);
+  DispatchCounts dispatches;
+  SessionOptions session_options;
+  ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  dispatches.EnableLogging(session_options);
+
+  OpTester test("Conv", 11, kMSInternalNHWCDomain);
+  test.AddAttribute("activation", std::string{"Clip"});
+  test.AddAttribute("activation_params", std::vector<float>{-0.25f, 0.5f});
+  test.AddInput<MLFloat16>("X", {1, 1, 1, kInputChannels},
+                           std::vector<MLFloat16>(kInputChannels, MLFloat16{0.25f}));
+  test.AddInput<MLFloat16>("W", {kOutputChannels, kInputChannels, 1, 1}, weights, true);
+  test.AddInput<MLFloat16>("B", {kOutputChannels}, bias, true);
+  test.AddOutput<MLFloat16>("Y", {1, 1, 1, kOutputChannels}, expected);
+  test.SetOutputAbsErr("Y", 1e-5f);
+  test.Config(session_options).ConfigEp(std::move(ep)).RunWithConfig();
+  if (!testing::Test::IsSkipped()) {
+    EXPECT_GT(dispatches.gemv, 0u);
+  }
+}
+
+TEST_F(WebGpuMatMulGemvTest, PointwiseConvWithNchwBiasFallsBack) {
+  constexpr int64_t kInputChannels = 1024;
+  constexpr int64_t kOutputChannels = 4;
+  constexpr int64_t kSpatial = 16;
+  ConfigOptions provider_options;
+  ASSERT_STATUS_OK(provider_options.AddConfigEntry(webgpu::options::kPreferredLayout, "NCHW"));
+  ASSERT_STATUS_OK(provider_options.AddConfigEntry(webgpu::options::kDisableFeatures, "subgroupMatrix"));
+  auto ep = WebGpuExecutionProviderWithOptions(provider_options);
+  ASSERT_NE(ep, nullptr);
+  DispatchCounts dispatches;
+  SessionOptions session_options;
+  ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  dispatches.EnableLogging(session_options);
+
+  std::vector<MLFloat16> weights(kOutputChannels * kInputChannels, MLFloat16{0.0f});
+  std::vector<MLFloat16> bias(kOutputChannels), expected(kOutputChannels * kSpatial);
+  for (int64_t n = 0; n < kOutputChannels; ++n) {
+    weights[n * kInputChannels] = MLFloat16{1.0f};
+    bias[n] = MLFloat16{static_cast<float>(n)};
+    std::fill_n(expected.begin() + n * kSpatial, kSpatial, MLFloat16{1.0f + static_cast<float>(n)});
+  }
+  OpTester test("Conv", 11);
+  test.AddInput<MLFloat16>("X", {1, kInputChannels, 1, kSpatial},
+                           std::vector<MLFloat16>(kInputChannels * kSpatial, MLFloat16{1.0f}));
+  test.AddInput<MLFloat16>("W", {kOutputChannels, kInputChannels, 1, 1}, weights, true);
+  test.AddInput<MLFloat16>("B", {kOutputChannels}, bias, true);
+  test.AddOutput<MLFloat16>("Y", {1, kOutputChannels, 1, kSpatial}, expected);
+  test.Config(session_options).ConfigEp(std::move(ep)).RunWithConfig();
+  if (!testing::Test::IsSkipped()) {
+    EXPECT_GT(dispatches.total, 0u);
+    EXPECT_EQ(dispatches.gemv, 0u);
+  }
+}
+
 TEST_F(WebGpuMatMulGemvTest, GuardFallbacks) {
+  Run({2, 13}, 13, 16, false);
   Run({9, 2049}, 2049, 48, false);
   Run({4, 2047}, 2047, 48, false);
   Run({4, 8193}, 8193, 48, false);
   Run({4, 5120}, 5120, 12, false);
   Run({4, 5120}, 5120, 68, false);
   Run({4, 5120}, 5120, 49, false);
+}
+
+TEST_F(WebGpuMatMulGemvTest, NarrowDecodeProjections) {
+  for (int64_t m = 1; m <= 8; ++m) {
+    Run({m, 1024}, 1024, 16, true);
+  }
+  Run({1, 1, 1024}, 1024, 16, true);
+  Run({2, 2, 1024}, 1024, 16, true);
+  Run({3, 1025}, 1025, 16, true);
+  Run({8, 1024}, 1024, 32, true);
+  Run({8, 1023}, 1023, 32, false);
+  Run({1, 2048}, 2048, 128, true);
+  Run({1, 2049}, 2049, 128, false);
 }
 
 TEST_F(WebGpuMatMulGemvTest, BatchedWeightsFallback) {

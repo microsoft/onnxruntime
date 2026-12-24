@@ -96,8 +96,12 @@ struct DynamicSparseAttentionCase {
   std::vector<float> head_sink;
   std::vector<float> key_scale;
   std::vector<float> value_scale;
+  std::vector<float> output_gate;
+  bool rotary_fp32 = false;
+  bool norm_fp32 = false;
   std::optional<int32_t> committed_length;
   std::optional<int32_t> expected_validation_status;
+  std::string k_cache_format;
 
   std::vector<float> expected_output;
   std::vector<float> expected_present_key;
@@ -166,6 +170,9 @@ void RunDynamicSparseAttentionCase(
   tester.AddAttribute<float>("qk_norm_epsilon", c.qk_norm_epsilon);
   tester.AddAttribute<int64_t>("smooth_softmax", c.smooth_softmax);
   tester.AddAttribute<int64_t>("auxiliary_kv_shared", c.auxiliary_kv_shared);
+  if (!c.k_cache_format.empty()) {
+    tester.AddAttribute<std::string>("k_cache_format", c.k_cache_format);
+  }
   if constexpr (std::is_same_v<T, BFloat16> && !std::is_same_v<ValueT, BFloat16>) {
     tester.AddAttribute<int64_t>("output_bf16", 1);
   }
@@ -225,6 +232,9 @@ void RunDynamicSparseAttentionCase(
   if (c.cos_cache.empty()) {
     tester.AddOptionalInputEdge<T>();
     tester.AddOptionalInputEdge<T>();
+  } else if (c.rotary_fp32) {
+    tester.AddInput<float>("cos_cache", {c.rotary_cache_length, c.rotary_half_dim}, c.cos_cache);
+    tester.AddInput<float>("sin_cache", {c.rotary_cache_length, c.rotary_half_dim}, c.sin_cache);
   } else {
     tester.AddInput<T>("cos_cache", {c.rotary_cache_length, c.rotary_half_dim},
                        ToTensorData<T>(c.cos_cache));
@@ -239,6 +249,9 @@ void RunDynamicSparseAttentionCase(
   if (c.q_norm_weight.empty()) {
     tester.AddOptionalInputEdge<T>();
     tester.AddOptionalInputEdge<T>();
+  } else if (c.norm_fp32) {
+    tester.AddInput<float>("q_norm_weight", {c.head_size}, c.q_norm_weight);
+    tester.AddInput<float>("k_norm_weight", {c.head_size}, c.k_norm_weight);
   } else {
     tester.AddInput<T>("q_norm_weight", {c.head_size}, ToTensorData<T>(c.q_norm_weight));
     tester.AddInput<T>("k_norm_weight", {c.head_size}, ToTensorData<T>(c.k_norm_weight));
@@ -253,7 +266,7 @@ void RunDynamicSparseAttentionCase(
   } else {
     tester.AddOptionalInputEdge<int32_t>();
   }
-  if (!c.key_scale.empty() || !c.value_scale.empty()) {
+  if (!c.key_scale.empty() || !c.value_scale.empty() || !c.output_gate.empty()) {
     if (c.key_scale.empty())
       tester.AddOptionalInputEdge<float>();
     else
@@ -262,6 +275,10 @@ void RunDynamicSparseAttentionCase(
       tester.AddOptionalInputEdge<float>();
     else
       tester.AddInput<float>("value_scale", {int64_t(c.value_scale.size())}, c.value_scale);
+  }
+  if (!c.output_gate.empty()) {
+    tester.AddInput<T>("output_gate", {c.batch_size, c.sequence_length, hidden_size},
+                       ToTensorData<T>(c.output_gate));
   }
 
   tester.AddOutput<T>("output", {c.batch_size, c.sequence_length, hidden_size},
@@ -458,14 +475,15 @@ TEST(DynamicSparseAttentionTest, Int8CacheRejectsMissingOrMalformedScales_CUDA) 
 DynamicSparseAttentionCase MakeGroupedCacheCase(int sequence_length, bool auxiliary,
                                                 bool floating_cache = false, int batch_size = 2,
                                                 int num_heads = 20, int kv_num_heads = 2,
-                                                bool varied_channels = false, int selected_count = 509) {
+                                                bool varied_channels = false, int selected_count = 509,
+                                                int cache_sequence_length = 520) {
   DynamicSparseAttentionCase c;
   c.batch_size = batch_size;
   c.sequence_length = sequence_length;
   c.num_heads = num_heads;
   c.kv_num_heads = kv_num_heads;
   c.head_size = 256;
-  c.cache_sequence_length = 520;
+  c.cache_sequence_length = cache_sequence_length;
   c.max_selected = 512;
   c.attention_mode = auxiliary ? "local_plus_selected" : "selected_only";
   c.local_window_size = auxiliary ? 16 : -1;
@@ -473,8 +491,8 @@ DynamicSparseAttentionCase MakeGroupedCacheCase(int sequence_length, bool auxili
   c.scale = 0.0625f;
   c.head_sink.assign(c.num_heads, 0.25f);
   c.seqlens_k.resize(batch_size);
-  for (int b = 0; b < batch_size; ++b) c.seqlens_k[b] = 519 - b % 2;
-  c.total_sequence_length = 520;
+  for (int b = 0; b < batch_size; ++b) c.seqlens_k[b] = cache_sequence_length - 1 - b % 2;
+  c.total_sequence_length = cache_sequence_length;
   const int channels = static_cast<int>(c.kv_num_heads * c.head_size);
   const int rows = static_cast<int>(c.batch_size * c.sequence_length);
   c.query.resize(rows * c.num_heads * c.head_size);
@@ -722,9 +740,11 @@ void ComputeSelectedOnlyPrefillExpectedOutput(DynamicSparseAttentionCase& c, boo
 }
 
 DynamicSparseAttentionCase MakeSelectedOnlyPrefillCase(bool int8_cache, int num_heads = 20, int selected_count = 509,
-                                                       bool invalid_entries = false, int sequence_length = 9) {
-  auto c = int8_cache ? MakeGroupedCacheCase(sequence_length, false, false, 2, num_heads, 2, true, selected_count)
-                      : MakeGroupedCacheCase(sequence_length, false, true, 2, num_heads, 2, false, selected_count);
+                                                       bool invalid_entries = false, int sequence_length = 9,
+                                                       int cache_sequence_length = 520, int batch_size = 2,
+                                                       int kv_num_heads = 2) {
+  auto c = MakeGroupedCacheCase(sequence_length, false, !int8_cache, batch_size, num_heads, kv_num_heads, int8_cache,
+                                selected_count, cache_sequence_length);
   c.head_sink.clear();
   c.smooth_softmax = 0;
   if (int8_cache) {
@@ -801,6 +821,120 @@ TEST(DynamicSparseAttentionTest, Int8CachePrefillTensorCoreKernel_CUDA) {
         if (::testing::Test::HasFailure()) return;
       }
     }
+  }
+}
+
+// The 8-query union path of the tensor-core INT8 prefill kernel (8 query heads per KV head, BF16, at least 16 rows).
+// 17 rows leave a partial last tile. Tiles whose union is empty, overlaps across queries or is disjoint are served by
+// the union kernel; a duplicate index within a query and a union above 2048 four-token blocks fall back to the
+// one-query kernel. Every case is checked against the reference.
+TEST(DynamicSparseAttentionTest, Int8PrefillUnionTiles_CUDA) {
+  if (!DefaultCudaExecutionProvider()) GTEST_SKIP() << "CUDA EP not available.";
+  if (!CudaHasBF16Support()) GTEST_SKIP() << "CUDA device does not support BFloat16.";
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{"ORT_DSA_PREFILL_KERNEL", "1"},
+                {"ORT_DSA_PREFILL_INT8_TC", "1"},
+                {"ORT_DYNAMIC_SPARSE_ATTENTION_STRICT_VALIDATION", std::nullopt}}};
+  constexpr int kNumHeads = 16;
+  constexpr int kSequenceLength = 17;
+  const auto set_selection = [](DynamicSparseAttentionCase& c, int row, const std::vector<int32_t>& indices) {
+    std::fill(c.selected_indices.begin() + row * c.max_selected,
+              c.selected_indices.begin() + (row + 1) * c.max_selected, -1);
+    std::copy(indices.begin(), indices.end(), c.selected_indices.begin() + row * c.max_selected);
+    c.selected_counts[row] = static_cast<int32_t>(indices.size());
+  };
+  {
+    SCOPED_TRACE("overlapping selections, partial tile");
+    const auto c = MakeSelectedOnlyPrefillCase(true, kNumHeads, 300, false, kSequenceLength);
+    RunDynamicSparseAttentionCase<BFloat16, int8_t>(c, DefaultCudaExecutionProvider());
+  }
+  {
+    SCOPED_TRACE("empty tile, empty rows and disjoint selections");
+    auto c = MakeSelectedOnlyPrefillCase(true, kNumHeads, 64, false, kSequenceLength);
+    for (int b = 0; b < c.batch_size; ++b) {
+      for (int s = 0; s < kSequenceLength; ++s) {
+        std::vector<int32_t> indices;
+        if (s < 8 && s != 5) {
+          // Disjoint, unaligned windows: each query covers its own four-token blocks.
+          for (int i = 0; i < 37; ++i) indices.push_back(s * 61 + i);
+        } else if (s == 16) {
+          indices = {0, 3, 4, 200, 499};
+        }
+        // Rows 8..15 form an empty tile.
+        set_selection(c, b * kSequenceLength + s, indices);
+      }
+    }
+    ComputeSelectedOnlyPrefillExpectedOutput(c, true);
+    RunDynamicSparseAttentionCase<BFloat16, int8_t>(c, DefaultCudaExecutionProvider());
+  }
+  {
+    SCOPED_TRACE("duplicate index within a query");
+    auto c = MakeSelectedOnlyPrefillCase(true, kNumHeads, 64, false, kSequenceLength);
+    for (int b = 0; b < c.batch_size; ++b) {
+      const int row = b * kSequenceLength + 3;
+      c.selected_indices[row * c.max_selected + 7] = c.selected_indices[row * c.max_selected + 6];
+      const int last_row = b * kSequenceLength + 16;
+      c.selected_indices[last_row * c.max_selected + 1] = c.selected_indices[last_row * c.max_selected];
+    }
+    ComputeSelectedOnlyPrefillExpectedOutput(c, true);
+    RunDynamicSparseAttentionCase<BFloat16, int8_t>(c, DefaultCudaExecutionProvider());
+  }
+  for (int union_blocks : {2048, 2049}) {
+    SCOPED_TRACE("union_blocks=" + std::to_string(union_blocks));
+    constexpr int kCacheLength = 8240;
+    constexpr int kBlocksPerQuery = 256;
+    auto c = MakeSelectedOnlyPrefillCase(true, kNumHeads, 1, false, kSequenceLength, kCacheLength);
+    c.max_selected = kBlocksPerQuery + 1;
+    c.selected_indices.assign(static_cast<size_t>(c.batch_size) * kSequenceLength * c.max_selected, -1);
+    for (int b = 0; b < c.batch_size; ++b) {
+      for (int s = 0; s < kSequenceLength; ++s) {
+        const int q = s % 8;
+        std::vector<int32_t> indices;
+        for (int j = 0; j < kBlocksPerQuery; ++j) indices.push_back((q * kBlocksPerQuery + j) * 4 + (q & 3));
+        if (union_blocks > 2048 && q == 0) indices.push_back(2048 * 4);
+        set_selection(c, b * kSequenceLength + s, indices);
+      }
+    }
+    ComputeSelectedOnlyPrefillExpectedOutput(c, true);
+    RunDynamicSparseAttentionCase<BFloat16, int8_t>(c, DefaultCudaExecutionProvider());
+  }
+  {
+    // One launch mixes tile outcomes: tile 0 (rows 0..7) unions 2049 blocks and overflows the union cap, tile 1
+    // (rows 8..15) stays small and overlapping and is served by the union kernel, and the partial tile 2 (row 16)
+    // has a duplicate index. Both fallback tiles go to the one-query kernel in the same launch as the union tile.
+    SCOPED_TRACE("union cap overflow, union and duplicate tiles in one launch");
+    constexpr int kCacheLength = 8240;
+    constexpr int kBlocksPerQuery = 256;
+    auto c = MakeSelectedOnlyPrefillCase(true, kNumHeads, 1, false, kSequenceLength, kCacheLength);
+    c.max_selected = kBlocksPerQuery + 1;
+    c.selected_indices.assign(static_cast<size_t>(c.batch_size) * kSequenceLength * c.max_selected, -1);
+    for (int b = 0; b < c.batch_size; ++b) {
+      for (int s = 0; s < kSequenceLength; ++s) {
+        std::vector<int32_t> indices;
+        if (s < 8) {
+          for (int j = 0; j < kBlocksPerQuery; ++j) indices.push_back((s * kBlocksPerQuery + j) * 4 + (s & 3));
+          if (s == 0) indices.push_back(2048 * 4);
+        } else if (s < 16) {
+          for (int j = 0; j < 24; ++j) indices.push_back((s - 8) * 40 + j * 7);
+        } else {
+          indices = {5, 9, 9, 1000, 4097};
+        }
+        set_selection(c, b * kSequenceLength + s, indices);
+      }
+    }
+    ComputeSelectedOnlyPrefillExpectedOutput(c, true);
+    RunDynamicSparseAttentionCase<BFloat16, int8_t>(c, DefaultCudaExecutionProvider());
+  }
+  {
+    // At depth 32769, the second tile ends at 32768 and stays on the union path. Only the partial third tile
+    // exceeds the cutoff. One KV head and one batch keep the deep-cache fixture small.
+    SCOPED_TRACE("32K cutoff with union and fallback tiles in one launch");
+    auto c = MakeSelectedOnlyPrefillCase(true, 8, 1, false, kSequenceLength, 32769, 1, 1);
+    for (int s = 0; s < kSequenceLength; ++s) {
+      set_selection(c, s, {5 + s, 1024 + s, 32769 - kSequenceLength + s});
+    }
+    ComputeSelectedOnlyPrefillExpectedOutput(c, true);
+    RunDynamicSparseAttentionCase<BFloat16, int8_t>(c, DefaultCudaExecutionProvider());
   }
 }
 
@@ -3954,6 +4088,210 @@ TEST(DynamicSparseAttentionTest, FloatingCachePrefillMisalignedBuffers_CUDA) {
   }
 }
 
+TEST(DynamicSparseAttentionTest, Fp32QkNormRotaryAndOutputGate_CUDA) {
+  auto cuda_ep = DefaultCudaExecutionProvider();
+  if (!cuda_ep) GTEST_SKIP() << "CUDA EP not available.";
+  if (!CudaHasBF16Support()) GTEST_SKIP() << "CUDA device does not support BFloat16.";
+
+  auto run_case = [](int64_t seq_len, bool int8_cache) {
+    constexpr int64_t kBatch = 1;
+    constexpr int64_t kHeads = 16;
+    constexpr int64_t kKvHeads = 2;
+    constexpr int64_t kHeadDim = 256;
+    constexpr int64_t kRotaryDim = 64;
+    constexpr int64_t kPastLen = 32;
+    const int64_t total_len = kPastLen + seq_len;
+    const int64_t max_sel = std::min<int64_t>(total_len, 48);
+
+    std::mt19937 rng(static_cast<unsigned>(seq_len * 131 + (int8_cache ? 17 : 3)));
+    std::uniform_real_distribution<float> dist(-0.8f, 0.8f);
+    std::uniform_real_distribution<float> scale_dist(0.01f, 0.04f);
+
+    DynamicSparseAttentionCase c;
+    c.batch_size = kBatch;
+    c.sequence_length = seq_len;
+    c.num_heads = kHeads;
+    c.kv_num_heads = kKvHeads;
+    c.head_size = kHeadDim;
+    c.cache_sequence_length = total_len;
+    c.max_selected = max_sel;
+    c.total_sequence_length = static_cast<int32_t>(total_len);
+    c.scale = 0.0625f;
+    c.do_rotary = 1;
+    c.rotary_cache_length = total_len + 4;
+    c.rotary_half_dim = kRotaryDim / 2;
+    c.rotary_fp32 = true;
+    c.norm_fp32 = true;
+    c.seqlens_k = {static_cast<int32_t>(total_len - 1)};
+    c.output_abs_tolerance = 0.03f;
+    c.output_rel_tolerance = 0.03f;
+
+    c.query.resize(static_cast<size_t>(seq_len * kHeads * kHeadDim));
+    c.key.resize(static_cast<size_t>(seq_len * kKvHeads * kHeadDim));
+    c.value.resize(static_cast<size_t>(seq_len * kKvHeads * kHeadDim));
+    c.output_gate.resize(c.query.size());
+    for (float& x : c.query) x = BFloat16(dist(rng)).ToFloat();
+    for (float& x : c.key) x = BFloat16(dist(rng)).ToFloat();
+    for (float& x : c.value) x = BFloat16(dist(rng)).ToFloat();
+    for (float& x : c.output_gate) x = BFloat16(dist(rng) * 2.0f).ToFloat();
+
+    c.q_norm_weight.resize(kHeadDim);
+    c.k_norm_weight.resize(kHeadDim);
+    for (int64_t d = 0; d < kHeadDim; ++d) {
+      c.q_norm_weight[static_cast<size_t>(d)] = 0.75f + 0.5f * static_cast<float>(d) / static_cast<float>(kHeadDim);
+      c.k_norm_weight[static_cast<size_t>(d)] = 1.25f - 0.5f * static_cast<float>(d) / static_cast<float>(kHeadDim);
+    }
+
+    c.cos_cache.resize(static_cast<size_t>(c.rotary_cache_length * c.rotary_half_dim));
+    c.sin_cache.resize(c.cos_cache.size());
+    for (int64_t p = 0; p < c.rotary_cache_length; ++p) {
+      for (int64_t d = 0; d < c.rotary_half_dim; ++d) {
+        const double angle = static_cast<double>(p) * std::pow(10000.0, -2.0 * static_cast<double>(d) / kRotaryDim);
+        c.cos_cache[static_cast<size_t>(p * c.rotary_half_dim + d)] = static_cast<float>(std::cos(angle));
+        c.sin_cache[static_cast<size_t>(p * c.rotary_half_dim + d)] = static_cast<float>(std::sin(angle));
+      }
+    }
+    c.position_ids.resize(static_cast<size_t>(seq_len));
+    for (int64_t s = 0; s < seq_len; ++s) c.position_ids[static_cast<size_t>(s)] = kPastLen + s;
+
+    c.past_key.resize(static_cast<size_t>(kKvHeads * total_len * kHeadDim), 0.0f);
+    c.past_value.resize(c.past_key.size(), 0.0f);
+    if (int8_cache) {
+      c.key_scale.resize(static_cast<size_t>(kKvHeads * kHeadDim));
+      c.value_scale.resize(static_cast<size_t>(kKvHeads * kHeadDim));
+      for (size_t i = 0; i < c.key_scale.size(); ++i) {
+        c.key_scale[i] = scale_dist(rng);
+        c.value_scale[i] = scale_dist(rng);
+      }
+      for (int64_t kh = 0; kh < kKvHeads; ++kh) {
+        for (int64_t p = 0; p < kPastLen; ++p) {
+          for (int64_t d = 0; d < kHeadDim; ++d) {
+            const size_t off = static_cast<size_t>((kh * total_len + p) * kHeadDim + d);
+            c.past_key[off] = static_cast<float>(static_cast<int>(rng() % 121) - 60);
+            c.past_value[off] = static_cast<float>(static_cast<int>(rng() % 121) - 60);
+          }
+        }
+      }
+    } else {
+      for (int64_t kh = 0; kh < kKvHeads; ++kh) {
+        for (int64_t p = 0; p < kPastLen; ++p) {
+          for (int64_t d = 0; d < kHeadDim; ++d) {
+            const size_t off = static_cast<size_t>((kh * total_len + p) * kHeadDim + d);
+            c.past_key[off] = MLFloat16(dist(rng)).ToFloat();
+            c.past_value[off] = MLFloat16(dist(rng)).ToFloat();
+          }
+        }
+      }
+    }
+
+    c.selected_indices.assign(static_cast<size_t>(seq_len * max_sel), -1);
+    c.selected_counts.resize(static_cast<size_t>(seq_len));
+    for (int64_t s = 0; s < seq_len; ++s) {
+      const int32_t cnt = static_cast<int32_t>(std::min<int64_t>(max_sel, kPastLen + s + 1));
+      c.selected_counts[static_cast<size_t>(s)] = cnt;
+      for (int32_t j = 0; j < cnt; ++j) {
+        c.selected_indices[static_cast<size_t>(s * max_sel + j)] = static_cast<int32_t>(kPastLen + s) - cnt + 1 + j;
+      }
+    }
+
+    auto norm_and_rotary = [&](const float* src, const std::vector<float>& nw, int64_t pos) {
+      std::vector<float> out(kHeadDim);
+      float sq = 0.0f;
+      for (int64_t d = 0; d < kHeadDim; ++d) sq += src[d] * src[d];
+      const float inv = 1.0f / std::sqrt(sq / static_cast<float>(kHeadDim) + c.qk_norm_epsilon);
+      for (int64_t d = 0; d < kHeadDim; ++d) out[d] = src[d] * inv * nw[static_cast<size_t>(d)];
+      std::vector<float> rot = out;
+      const int64_t half = kRotaryDim / 2;
+      for (int64_t d = 0; d < half; ++d) {
+        const float co = c.cos_cache[static_cast<size_t>(pos * half + d)];
+        const float si = c.sin_cache[static_cast<size_t>(pos * half + d)];
+        rot[static_cast<size_t>(d)] = out[static_cast<size_t>(d)] * co - out[static_cast<size_t>(d + half)] * si;
+        rot[static_cast<size_t>(d + half)] = out[static_cast<size_t>(d + half)] * co + out[static_cast<size_t>(d)] * si;
+      }
+      return rot;
+    };
+
+    c.expected_present_key = c.past_key;
+    c.expected_present_value = c.past_value;
+    for (int64_t s = 0; s < seq_len; ++s) {
+      for (int64_t kh = 0; kh < kKvHeads; ++kh) {
+        const auto rk = norm_and_rotary(&c.key[static_cast<size_t>((s * kKvHeads + kh) * kHeadDim)],
+                                        c.k_norm_weight, c.position_ids[static_cast<size_t>(s)]);
+        for (int64_t d = 0; d < kHeadDim; ++d) {
+          const size_t dst = static_cast<size_t>((kh * total_len + kPastLen + s) * kHeadDim + d);
+          const float v = c.value[static_cast<size_t>((s * kKvHeads + kh) * kHeadDim + d)];
+          if (int8_cache) {
+            const size_t ch = static_cast<size_t>(kh * kHeadDim + d);
+            c.expected_present_key[dst] =
+                std::nearbyint(std::clamp(rk[static_cast<size_t>(d)] / c.key_scale[ch], -128.0f, 127.0f));
+            c.expected_present_value[dst] =
+                std::nearbyint(std::clamp(v / c.value_scale[ch], -128.0f, 127.0f));
+          } else {
+            c.expected_present_key[dst] = MLFloat16(rk[static_cast<size_t>(d)]).ToFloat();
+            c.expected_present_value[dst] = MLFloat16(v).ToFloat();
+          }
+        }
+      }
+    }
+
+    c.expected_output.assign(c.query.size(), 0.0f);
+    const int64_t group = kHeads / kKvHeads;
+    for (int64_t s = 0; s < seq_len; ++s) {
+      const int32_t cnt = c.selected_counts[static_cast<size_t>(s)];
+      for (int64_t h = 0; h < kHeads; ++h) {
+        const int64_t kh = h / group;
+        const auto rq = norm_and_rotary(&c.query[static_cast<size_t>((s * kHeads + h) * kHeadDim)],
+                                        c.q_norm_weight, c.position_ids[static_cast<size_t>(s)]);
+        std::vector<float> logits(static_cast<size_t>(cnt), -FLT_MAX);
+        float max_l = -FLT_MAX;
+        for (int32_t j = 0; j < cnt; ++j) {
+          const int32_t pos = c.selected_indices[static_cast<size_t>(s * max_sel + j)];
+          float dot = 0.0f;
+          for (int64_t d = 0; d < kHeadDim; ++d) {
+            const size_t koff = static_cast<size_t>((kh * total_len + pos) * kHeadDim + d);
+            const float kv = int8_cache ? c.expected_present_key[koff] * c.key_scale[static_cast<size_t>(kh * kHeadDim + d)]
+                                        : c.expected_present_key[koff];
+            dot += rq[static_cast<size_t>(d)] * kv;
+          }
+          logits[static_cast<size_t>(j)] = dot * c.scale;
+          max_l = std::max(max_l, logits[static_cast<size_t>(j)]);
+        }
+        float sum = 0.0f;
+        for (float& l : logits) {
+          l = std::exp(l - max_l);
+          sum += l;
+        }
+        for (int64_t d = 0; d < kHeadDim; ++d) {
+          float acc = 0.0f;
+          for (int32_t j = 0; j < cnt; ++j) {
+            const int32_t pos = c.selected_indices[static_cast<size_t>(s * max_sel + j)];
+            const size_t voff = static_cast<size_t>((kh * total_len + pos) * kHeadDim + d);
+            const float vv = int8_cache ? c.expected_present_value[voff] * c.value_scale[static_cast<size_t>(kh * kHeadDim + d)]
+                                        : c.expected_present_value[voff];
+            acc += (logits[static_cast<size_t>(j)] / sum) * vv;
+          }
+          const size_t ooff = static_cast<size_t>((s * kHeads + h) * kHeadDim + d);
+          const float g = 1.0f / (1.0f + std::exp(-c.output_gate[ooff]));
+          c.expected_output[ooff] = BFloat16(acc * g).ToFloat();
+        }
+      }
+    }
+
+    if (int8_cache) {
+      RunDynamicSparseAttentionCase<BFloat16, int8_t>(c, DefaultCudaExecutionProvider());
+    } else {
+      RunDynamicSparseAttentionCase<BFloat16, MLFloat16>(c, DefaultCudaExecutionProvider());
+    }
+  };
+
+  for (int64_t seq_len : {int64_t{8}, int64_t{16}}) {
+    SCOPED_TRACE("seq_len=" + std::to_string(seq_len) + " int8_cache=true");
+    run_case(seq_len, true);
+    SCOPED_TRACE("seq_len=" + std::to_string(seq_len) + " int8_cache=false");
+    run_case(seq_len, false);
+  }
+}
+
 #endif  // USE_CUDA
 
 #ifdef USE_WEBGPU
@@ -3986,6 +4324,16 @@ TEST(DynamicSparseAttentionTest, RejectsCudaValidationOptions_WebGPU) {
         c, std::move(webgpu_ep), OpTester::ExpectResult::kExpectFailure,
         committed ? "committed_length is only supported by CUDA" : "validation_status is only supported by CUDA");
   }
+}
+
+// An explicit native k_cache_format must describe the bound cache tensors; WebGPU does not convert them.
+TEST(DynamicSparseAttentionTest, RejectsNativeCacheFormatOfAnotherType_WebGPU) {
+  auto webgpu_ep = DefaultWebGpuExecutionProvider();
+  if (!webgpu_ep) GTEST_SKIP() << "WebGPU EP not available.";
+  auto c = MakeSingleTokenSelectedOnlyCase();
+  c.k_cache_format = "fp16";
+  RunDynamicSparseAttentionCase<float>(c, std::move(webgpu_ep), OpTester::ExpectResult::kExpectFailure,
+                                       "k_cache_format / v_cache_format do not match the cache element types");
 }
 
 TEST(DynamicSparseAttentionTest, TokenDecodeWithAliasedCache_WebGPU) {

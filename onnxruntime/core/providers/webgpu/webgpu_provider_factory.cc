@@ -259,6 +259,8 @@ WebGpuExecutionProviderConfig ParseEpConfig(
   LOGS_DEFAULT(VERBOSE) << "WebGPU EP graph capture enable: " << webgpu_ep_config.enable_graph_capture;
   LOGS_DEFAULT(VERBOSE) << "WebGPU EP weight load acceleration mode: "
                         << WeightLoadAccelerationModeName(webgpu_ep_config.weight_load_acceleration_mode);
+  LOGS_DEFAULT(VERBOSE) << "WebGPU EP weightLoadUma enabled: "
+                        << IsWebGpuFeatureEnabled(webgpu_ep_config.feature_requests, WebGpuFeature::WeightLoadUma);
   LOGS_DEFAULT(VERBOSE) << "WebGPU EP force CPU node count: " << webgpu_ep_config.force_cpu_node_names.size();
   LOGS_DEFAULT(VERBOSE) << "WebGPU EP pix capture enable: " << webgpu_ep_config.enable_pix_capture;
   LOGS_DEFAULT(VERBOSE) << "WebGPU EP enable int64: " << webgpu_ep_config.enable_int64;
@@ -555,6 +557,9 @@ static std::shared_ptr<IExecutionProviderFactory> CreateWebGpuProviderFactory(
   WebGpuContextConfig config =
       ParseWebGpuContextConfig(config_options, weight_load_acceleration_mode);
   config.test_only_max_storage_buffer_binding_size = test_options.max_storage_buffer_binding_size;
+  config.test_only_max_compute_workgroups_per_dimension = test_options.max_compute_workgroups_per_dimension;
+  config.test_only_max_compute_workgroup_size_x = test_options.max_compute_workgroup_size_x;
+  config.test_only_max_compute_invocations_per_workgroup = test_options.max_compute_invocations_per_workgroup;
 
   // Load the Dawn library and create the WebGPU instance.
   auto& context = WebGpuContextFactory::CreateContext(config);

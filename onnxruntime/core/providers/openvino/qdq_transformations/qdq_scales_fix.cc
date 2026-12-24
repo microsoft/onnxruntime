@@ -2,6 +2,7 @@
 // Licensed under the MIT License
 
 #include "qdq_scales_fix.h"
+#include "core/common/safeint.h"
 #include "core/providers/openvino/ov_protobuf_utils.h"
 #include "core/framework/ort_value.h"
 
@@ -596,42 +597,31 @@ struct CustomGraph {
   Graph& original_graph;
 };
 
-template <typename T>
-T* get_mutable_initializer_data(const Graph& graph, const std::string& name) {
-  auto initializer = graph.GetConstantInitializer(name, true);
-  if (!initializer) return nullptr;
-
-  if constexpr (std::is_same_v<T, float>) {
-    if (initializer->data_type() != ONNX_NAMESPACE::TensorProto_DataType_FLOAT)
-      return nullptr;
-  }
-
-  return reinterpret_cast<T*>(const_cast<char*>(initializer->raw_data().data()));
-}
-
 std::size_t get_initializer_size(const Graph& graph, const std::string& name) {
   auto initializer = graph.GetConstantInitializer(name, true);
   if (!initializer) return 0;
 
-  std::size_t size = 1;
   if (!initializer->dims_size())
     return 0;
+
+  SafeInt<std::size_t> size = 1;
   for (int i = 0; i < initializer->dims_size(); ++i) {
-    size *= initializer->dims()[i];
+    const int64_t dim = initializer->dims()[i];
+    ORT_ENFORCE(dim >= 0, "Initializer '", name, "' has negative dimension: ", dim);
+    size *= dim;
   }
-  return size;
+  return static_cast<std::size_t>(size);
 }
 
 float get_initializer_value(const Graph& graph, const std::string& initializer_name) {
   const auto p_initializer = graph.GetConstantInitializer(initializer_name, false);
+  ORT_ENFORCE(p_initializer != nullptr, "Expected constant initializer: ", initializer_name);
 
-  if (p_initializer->has_raw_data()) {
-    auto raw_data = get_mutable_initializer_data<float>(graph, initializer_name);
-    auto size = get_initializer_size(graph, initializer_name);
+  if (p_initializer->dims_size() > 0) {
+    const auto size = get_initializer_size(graph, initializer_name);
     ORT_ENFORCE(size == 1, "Expected an initializer to be of size 1");
-    return raw_data[0];
-  } else
-    return get_float_initializer_data(p_initializer);
+  }
+  return get_float_initializer_data(p_initializer);
 }
 
 void update_initializer_value(Graph& graph, const std::string& initializer_name, const float new_value) {
@@ -643,14 +633,14 @@ void update_initializer_value(Graph& graph, const std::string& initializer_name,
 
   const auto& initializer = *p_initializer;
 
-  // Verify 1D tensor
-  ORT_ENFORCE(initializer.dims_size() == 1);
+  // Verify 1D single-element FLOAT tensor
+  ORT_ENFORCE(initializer.dims_size() == 1 && initializer.dims()[0] == 1);
   ORT_ENFORCE(initializer.data_type() == onnx::TensorProto_DataType_FLOAT);
 
   // Create new tensor with updated value
   auto new_tensor = onnx::TensorProto::Create();
   new_tensor->copy_from(p_initializer);
-  *(float*)new_tensor->mutable_raw_data()->data() = new_value;
+  set_float_initializer_data(new_tensor.get(), new_value);
   graph.RemoveInitializedTensor(initializer_name);
   graph.AddInitializedTensor(*new_tensor);
 }
@@ -778,19 +768,9 @@ bool scale_graph(CustomGraph& gen_graph,
     if (node.op_type == "DequantizeLinear" && node.scale_factor != 1.0f) {
       const auto& scale_name = node.node_input_name[1];
 
-      auto scale_data = get_mutable_initializer_data<float>(gen_graph.original_graph, scale_name);
-      if (scale_data) {
-        const auto scale_size = get_initializer_size(gen_graph.original_graph, scale_name);
-        if (!scale_size) {
-          auto it = gen_graph.original_graph.GetConstantInitializer(scale_name, true);
-          auto cur_scale = get_float_initializer_data(it);
-          cur_scale /= node.scale_factor;
-          set_float_initializer_data(it, cur_scale);
-        } else {
-          for (std::size_t i = 0; i < scale_size; ++i) {
-            scale_data[i] /= node.scale_factor;
-          }
-        }
+      const auto* initializer = gen_graph.original_graph.GetConstantInitializer(scale_name, true);
+      if (initializer && initializer->data_type() == ONNX_NAMESPACE::TensorProto_DataType_FLOAT) {
+        scale_float_initializer_data(initializer, node.scale_factor);
       }
 
       node.scale_factor = 1.0f;

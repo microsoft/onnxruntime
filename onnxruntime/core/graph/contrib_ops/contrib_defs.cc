@@ -1008,13 +1008,25 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
               AttributeProto::INT)
         .Attr("output_dtype", "ONNX TensorProto DataType for output (default 16 = BFLOAT16).",
               AttributeProto::INT, static_cast<int64_t>(ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16))
+        .Attr("trellis_desc",
+              "Optional trellis transform descriptor [rows_kind, rows_block, rows_shards, cols_kind, cols_block, "
+              "cols_shards, 0] used for native EXL3 (111..118, 122, 123). GatherPacked does not rotate gathered rows, "
+              "so rows_kind must be 0; cols_kind is 0 (identity) or 1 with cols_block=128 and cols_shards=1.",
+              AttributeProto::INTS, OPTIONAL_VALUE)
         .Input(0, "data", "2D little-endian packed weight blob [vocab_size, row_bytes].", "T1")
         .Input(1, "indices",
                "Token indices of arbitrary rank. Negative indices and indices >= vocab_size select row 0.", "Tind")
+        .Input(2, "trellis_pre",
+               "Optional FP32 column signs/scales [K] for native EXL3 trellis-coded weights.",
+               "Tscale", OpSchema::Optional)
+        .Input(3, "trellis_post",
+               "Optional FP32 row signs/scales [vocab_size] for native EXL3 trellis-coded weights.",
+               "Tscale", OpSchema::Optional)
         .Output(0, "output", "Dequantized gathered embeddings [..., K].", "T2")
         .TypeConstraint("T1", {"tensor(uint8)"}, "Packed byte storage.")
         .TypeConstraint("T2", {"tensor(bfloat16)", "tensor(float16)", "tensor(float)"}, "Output floating-point type.")
         .TypeConstraint("Tind", {"tensor(int32)", "tensor(int64)"}, "Index type.")
+        .TypeConstraint("Tscale", {"tensor(float)"}, "Trellis FP32 scale type.")
         .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
           const int64_t k = getAttribute(ctx, "K", 0);
           if (k <= 0) fail_shape_inference("GatherPacked K must be positive.");
@@ -1026,6 +1038,10 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
             fail_type_inference("GatherPacked output_dtype must be FLOAT, FLOAT16, or BFLOAT16; got ", out_dt);
           }
           ctx.getOutputType(0)->mutable_tensor_type()->set_elem_type(static_cast<int32_t>(out_dt));
+          if (const auto* desc = ctx.getAttribute("trellis_desc"); desc != nullptr && desc->ints_size() > 0 &&
+                                                                   desc->ints(0) != 0) {
+            fail_shape_inference("GatherPacked requires trellis_desc rows_kind == 0; gathered rows are not rotated.");
+          }
           if (!hasInputShape(ctx, 1)) return;
           const auto& indices_shape = getInputShape(ctx, 1);
           auto* out_shape = ctx.getOutputType(0)->mutable_tensor_type()->mutable_shape();
@@ -1039,14 +1055,19 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
     MatMulPacked, 1,
     OpSchema()
         .SetDoc("Matrix multiplication Y = A @ B^T where B is a 2D block-packed weight tensor.\n"
-                "Complete dequantized weights are rounded to A's dtype before multiplication by default. "
-                "CUDA uses float32 accumulation and reductions. M is the product of A's leading dimensions. "
+                "For block-packed formats, complete dequantized weights are rounded to A's dtype before multiplication by default. "
+                "For those formats, CUDA uses float32 accumulation and reductions. M is the product of A's leading dimensions. "
                 "The CUDA session option ep.cuda.matmul_packed_allow_unrounded_gemv=1 permits eligible "
                 "decode/GEMV kernels (M <= 8) to skip weight rounding; its default is 0. "
                 "For F16 weights with BF16 activations, M <= 8 and N <= 256, the small-N CUDA GEMV "
                 "always uses the original F16 weights regardless of this option. "
-                "Prefill (M > 8) uses bounded scratch memory and always rounds weights to A's dtype, "
-                "including when using float32 scratch buffers. Kernel reduction orders can still differ. "
+                "Block-packed prefill (M > 8) uses bounded scratch memory and always rounds weights to A's dtype, "
+                "including when using float32 scratch buffers. Trellis formats use their own factored scales and "
+                "rotations with FP16-rounded rotated activations and codebook values, independent of this option; "
+                "on SM89 and SM120/SM121, Trellis prefill can use FP16 partial accumulation before FP32 reduction. "
+                "On SM80+ CUDA, PTQ1_0 quantizes activations per 32 elements to INT8 and accumulates in INT32 "
+                "for all M, independent of this option (see the format contract). "
+                "Kernel reduction orders can still differ. "
                 "CUDA execution requires weights in device memory.\n"
                 "Supported format IDs and their stable byte layouts are defined in the "
                 "[packed-weight format contract]"
@@ -1069,6 +1090,17 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
               "Optional TensorProto::DataType override for output Y (0 = same as A, 1 = FLOAT, or A's native type: "
               "10 = FLOAT16 when A is FLOAT16, 16 = BFLOAT16 when A is BFLOAT16).",
               AttributeProto::INT, static_cast<int64_t>(0))
+        .Attr("trellis_desc",
+              "Optional trellis transform descriptor [rows_kind, rows_block, rows_shards, cols_kind, cols_block, "
+              "cols_shards, 0] used for native EXL3 (111..118, 122, 123); each side is 0 (identity) or 1 with "
+              "block=128, shards=1.",
+              AttributeProto::INTS, OPTIONAL_VALUE)
+        .Attr("input_hadamard_block_size",
+              "Optional block size (power of two in [1, 4096] dividing K; 0 = none, the default) of a normalized "
+              "Sylvester Fast Walsh-Hadamard Transform applied to A first, exactly as "
+              "com.microsoft.FastWalshHadamard(A, input_hadamard_signs) with that block_size, including rounding "
+              "the transformed A to T1. Not supported with trellis packed types.",
+              AttributeProto::INT, static_cast<int64_t>(0))
         .Input(0, "A", "Input activations [..., K].", "T1")
         .Input(1, "B", "Packed weight blob [N, row_bytes].", "T2")
         .Input(2, "global_scale",
@@ -1076,10 +1108,20 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                "BF16 CUDA prefill (M > 8) applies it in the cuBLAS GEMM epilogue, which can round one unit in the "
                "last place differently from an FP32 multiply followed by the cast.",
                "Tscale", OpSchema::Optional)
+        .Input(3, "trellis_pre",
+               "Optional FP32 input signs/scales [K] for native EXL3 trellis-coded weights.",
+               "Tscale", OpSchema::Optional)
+        .Input(4, "trellis_post",
+               "Optional FP32 output signs/scales [N] for native EXL3 trellis-coded weights.",
+               "Tscale", OpSchema::Optional)
+        .Input(5, "input_hadamard_signs",
+               "Optional FP32 signs/scales [K] multiplied into A before the input Hadamard "
+               "(the pre_scale of FastWalshHadamard); requires input_hadamard_block_size.",
+               "Tscale", OpSchema::Optional)
         .Output(0, "Y", "Output activations [..., N].", "TOut")
         .TypeConstraint("T1", {"tensor(bfloat16)", "tensor(float16)"}, "Activation type.")
         .TypeConstraint("T2", {"tensor(uint8)"}, "Packed byte storage.")
-        .TypeConstraint("Tscale", {"tensor(float)"}, "Global scale type.")
+        .TypeConstraint("Tscale", {"tensor(float)"}, "Global/trellis FP32 scale type.")
         .TypeConstraint("TOut", {"tensor(bfloat16)", "tensor(float16)", "tensor(float)"}, "Output tensor type.")
         .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
           const int64_t out_dt = getAttribute(ctx, "output_dtype", 0);
@@ -1113,6 +1155,136 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
             *y_shape->add_dim() = a_shape.dim(i);
           }
           y_shape->add_dim()->set_dim_value(n);
+        }));
+
+ONNX_MS_OPERATOR_SET_SCHEMA(
+    FastWalshHadamard, 1,
+    OpSchema()
+        .SetDoc(
+            "Applies a blockwise normalized Sylvester Fast Walsh-Hadamard "
+            "Transform (FWHT) along the last dimension of X. "
+            "The last dimension K must be divisible by block_size N. "
+            "The input is partitioned into K/N consecutive, non-overlapping "
+            "blocks of size N, and an independent Sylvester Hadamard transform "
+            "is applied to each block. For each block j:\n"
+            "Y_j = post_scale_j * H_N(X_j * pre_scale_j) / sqrt(N), "
+            "where H_N is the recursively constructed Sylvester Hadamard matrix "
+            "and * denotes elementwise multiplication. "
+            "pre_scale and post_scale, when provided, are FP32 vectors of shape "
+            "[K] broadcast across all leading dimensions. "
+            "All scaling, butterfly operations, and normalization are computed "
+            "in float32. The result is cast to the input element type.")
+        .Attr("block_size",
+              "Hadamard block size (power of two in [1, 4096]) dividing the last dimension K.",
+              AttributeProto::INT)
+        .Input(0, "X", "Input tensor of shape [..., K].", "T")
+        .Input(1, "pre_scale", "Optional FP32 scale/sign vector of shape [K] applied before H_block.",
+               "Tscale", OpSchema::Optional)
+        .Input(2, "post_scale", "Optional FP32 scale/sign vector of shape [K] applied after H_block.",
+               "Tscale", OpSchema::Optional)
+        .Output(0, "Y", "Transformed output tensor of shape [..., K].", "T")
+        .TypeConstraint("T", {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"}, "Activation type.")
+        .TypeConstraint("Tscale", {"tensor(float)"}, "FP32 rotation sign/scale type.")
+        .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
+          const int64_t block_size = getAttribute(ctx, "block_size", 0);
+          if (block_size <= 0 || block_size > 4096 || (block_size & (block_size - 1)) != 0) {
+            fail_shape_inference("FastWalshHadamard block_size must be a power of two in [1, 4096]; got ", block_size);
+          }
+          propagateElemTypeFromInputToOutput(ctx, 0, 0);
+          if (!hasInputShape(ctx, 0)) return;
+          const auto& x_shape = getInputShape(ctx, 0);
+          if (x_shape.dim_size() < 1) {
+            fail_shape_inference("FastWalshHadamard input X must have rank >= 1.");
+          }
+          const auto& last_dim = x_shape.dim(x_shape.dim_size() - 1);
+          if (last_dim.has_dim_value()) {
+            const int64_t k = last_dim.dim_value();
+            if (k <= 0 || (k % block_size) != 0) {
+              fail_shape_inference("FastWalshHadamard last dimension K=", k,
+                                   " must be positive and divisible by block_size=", block_size);
+            }
+          }
+          propagateShapeFromInputToOutput(ctx, 0, 0);
+        }));
+
+ONNX_MS_OPERATOR_SET_SCHEMA(
+    MatMulPackedGroup, 1,
+    OpSchema()
+        .SetDoc("Grouped native EXL3 linear projections sharing one activation input A, with optional "
+                "strided last-axis concatenation of sibling projection outputs.")
+        .Attr("K", "Shared reduction dimension (divisible by 128).", AttributeProto::INT)
+        .Attr("N_list", "Output column widths for each of the G projections (1..8 entries).", AttributeProto::INTS)
+        .Attr("packed_types", "Packed native EXL3 format IDs (111..118, 122, 123) for each of the G projections.",
+              AttributeProto::INTS)
+        .Attr("had_flags", "Per-projection Hadamard flags (bit 0 = HAD128_IN, bit 1 = HAD128_OUT).",
+              AttributeProto::INTS)
+        .Attr("input_mask",
+              "Per-projection bitmask of optional side tensors following B_i in weights "
+              "(bit 0 = trellis_pre, bit 1 = trellis_post).",
+              AttributeProto::INTS)
+        .Attr("output_map", "Output tensor index (0..num_outputs-1) written by each of the G projections.",
+              AttributeProto::INTS)
+        .Attr("activation_types",
+              "Optional G-entry list of epilogue activation codes (0=none, 1=relu2, 2=silu), applied after rounding "
+              "each projection to T; defaults to all 0.",
+              AttributeProto::INTS, OPTIONAL_VALUE)
+        .Input(0, "A", "Shared activation tensor of shape [..., K].", "T")
+        .Input(1, "weights",
+               "Concatenated per-projection tuples (B_i, [pre_i], [post_i]) matching input_mask.",
+               "Tw", OpSchema::Variadic, /*is_homogeneous*/ false, /*min_arity*/ 1)
+        .Output(0, "outputs", "Grouped projection output tensors.", "T", OpSchema::Variadic,
+                /*is_homogeneous*/ true, /*min_arity*/ 1)
+        .TypeConstraint("T", {"tensor(float16)", "tensor(bfloat16)"}, "Activation and output type.")
+        .TypeConstraint("Tw", {"tensor(uint8)", "tensor(float)"}, "Packed weight and scale types.")
+        .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
+          constexpr int64_t kMaxGroupOutputWidth = 2097152;
+          const size_t num_outputs = ctx.getNumOutputs();
+          for (size_t o = 0; o < num_outputs; ++o) {
+            propagateElemTypeFromInputToOutput(ctx, 0, o);
+          }
+          const auto* n_attr = ctx.getAttribute("N_list");
+          const auto* map_attr = ctx.getAttribute("output_map");
+          if (n_attr == nullptr || map_attr == nullptr || n_attr->ints_size() != map_attr->ints_size() ||
+              n_attr->ints_size() <= 0 || n_attr->ints_size() > 8) {
+            fail_shape_inference(
+                "MatMulPackedGroup requires matching N_list and output_map attributes of length 1..8.");
+          }
+          std::vector<int64_t> out_widths(num_outputs, 0);
+          for (int i = 0; i < n_attr->ints_size(); ++i) {
+            const int64_t o_idx = map_attr->ints(i);
+            const int64_t n_val = n_attr->ints(i);
+            if (o_idx < 0 || static_cast<size_t>(o_idx) >= num_outputs) {
+              fail_shape_inference("MatMulPackedGroup output_map[", i, "]=", o_idx,
+                                   " is out of range for num_outputs=", num_outputs);
+            }
+            if (n_val <= 0 || n_val > kMaxGroupOutputWidth || (n_val % 16) != 0) {
+              fail_shape_inference("MatMulPackedGroup N_list[", i, "]=", n_val,
+                                   " must be a positive multiple of 16 up to ", kMaxGroupOutputWidth);
+            }
+            if (out_widths[static_cast<size_t>(o_idx)] > kMaxGroupOutputWidth - n_val) {
+              fail_shape_inference("MatMulPackedGroup combined width for output ", o_idx,
+                                   " exceeds ", kMaxGroupOutputWidth);
+            }
+            out_widths[static_cast<size_t>(o_idx)] += n_val;
+          }
+          for (size_t o = 0; o < num_outputs; ++o) {
+            if (out_widths[o] <= 0) {
+              fail_shape_inference("MatMulPackedGroup output ", o, " has no assigned projections.");
+            }
+          }
+          if (!hasInputShape(ctx, 0)) return;
+          const auto& a_shape = getInputShape(ctx, 0);
+          if (a_shape.dim_size() < 1) {
+            fail_shape_inference("MatMulPackedGroup input A must have rank >= 1.");
+          }
+          for (size_t o = 0; o < num_outputs; ++o) {
+            ONNX_NAMESPACE::TensorShapeProto out_shape;
+            for (int d = 0; d + 1 < a_shape.dim_size(); ++d) {
+              *out_shape.add_dim() = a_shape.dim(d);
+            }
+            out_shape.add_dim()->set_dim_value(out_widths[o]);
+            updateOutputShape(ctx, o, out_shape);
+          }
         }));
 
 ONNX_MS_OPERATOR_SET_SCHEMA(
@@ -1150,42 +1322,255 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
               "Requires router_weights; legacy softmax routing only accepts the default 0.0.",
               AttributeProto::FLOAT, 0.0f)
         .Attr("activation_type",
-              "Expert activation function: 'swiglu' or 'relu2' (squared ReLU; 'relu_squared' is an alias). "
-              "relu2 requires IQ2_XXS (type 16) gate and down weights and omitted up weights.",
+              "Expert activation function: 'swiglu', 'relu2' ('relu_squared' alias), or 'situ'.",
               AttributeProto::STRING, std::string("swiglu"))
+        .Attr("routing_type",
+              "Expert routing mode: 'softmax' or 'sigmoid'.",
+              AttributeProto::STRING, std::string("softmax"))
+        .Attr("situ_beta",
+              "Gate softcap beta for situ activation.",
+              AttributeProto::FLOAT, 4.0f)
+        .Attr("situ_linear_beta",
+              "Up-branch linear softcap beta for situ activation.",
+              AttributeProto::FLOAT, 25.0f)
         .Attr("gate_type", "Stable packed-format ID of gate_experts_weights. Only contract-listed IDs are supported.",
               AttributeProto::INT)
         .Attr("up_type",
-              "Stable packed-format ID of up_experts_weights; required for swiglu. "
-              "Only contract-listed IDs are supported.",
+              "Stable packed-format ID of up_experts_weights; optional when gate_experts_weights is fused gate_up.",
               AttributeProto::INT, static_cast<int64_t>(-1))
         .Attr("down_type", "Stable packed-format ID of down_experts_weights. Only contract-listed IDs are supported.",
               AttributeProto::INT)
         .Input(0, "input", "Input hidden states [..., hidden_size].", "T")
         .Input(1, "router_probs",
-               "Full selection scores [num_rows, num_experts] when router_weights is supplied. "
-               "Otherwise legacy softmax logits. FP32 routing is independent of the activation dtype.",
+               "Full selection scores [num_rows, num_experts] when router_weights is supplied, "
+               "or router logits for softmax/sigmoid routing.",
                "TR")
-        .Input(2, "gate_experts_weights", "3D packed gate weight blob [num_experts, inter_size, gate_row_bytes].", "T2")
+        .Input(2, "gate_experts_weights",
+               "3D packed gate (or fused [num_experts, 2*inter_size, row_bytes] gate_up) weight blob.", "T2")
         .Input(3, "up_experts_weights",
-               "3D packed up weight blob [num_experts, inter_size, up_row_bytes]; required for swiglu, omit for relu2.",
+               "3D packed up weight blob [num_experts, inter_size, up_row_bytes]; omit for relu2 or fused gate_up.",
                "T2", OpSchema::Optional)
         .Input(4, "down_experts_weights", "3D packed down weight blob [num_experts, hidden_size, down_row_bytes].", "T2")
         .Input(5, "router_weights",
-               "Full unbiased mixing values [num_rows, num_experts], sharing the selection-score dtype. "
-               "Top-k is selected from router_probs, not these values. No softmax is applied in this mode. "
-               "Nonfinite selected mixing values or resulting coefficients poison only their token row; "
-               "unselected mixing values do not contribute.",
+               "Full unbiased mixing values [num_rows, num_experts], sharing the selection-score dtype.",
                "TR", OpSchema::Optional)
+        .Input(6, "gate_up_scales", "Optional per-expert FP32 outer scales [num_experts] for gate/up.",
+               "TS", OpSchema::Optional)
+        .Input(7, "down_scales", "Optional per-expert FP32 outer scales [num_experts] for down.",
+               "TS", OpSchema::Optional)
+        .Input(8, "router_bias", "Optional per-expert FP32 selection bias [num_experts] for sigmoid routing.",
+               "TS", OpSchema::Optional)
         .Output(0, "output", "Output hidden states [..., hidden_size].", "T")
         .TypeConstraint("T", {"tensor(bfloat16)", "tensor(float16)"}, "Activation type.")
         .TypeConstraint("T2", {"tensor(uint8)"}, "Packed byte storage.")
         .TypeConstraint("TR", {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"},
                         "Routing type: FP32 or the activation type.")
+        .TypeConstraint("TS", {"tensor(float)"}, "Per-expert FP32 scale/bias type.")
         .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
           propagateElemTypeFromInputToOutput(ctx, 0, 0);
           if (hasInputShape(ctx, 0)) {
             *ctx.getOutputType(0)->mutable_tensor_type()->mutable_shape() = getInputShape(ctx, 0);
+          }
+        }));
+
+constexpr const char* AttentionResidual_ver1_doc = R"DOC(
+Mixes N source activations into one output per query row, as in attention residuals or depth-weighted averaging.
+Every row of the leading dimensions (for example, every token) is mixed independently, and all sources share the
+shape [..., D].
+
+When static_weights is 0, query row i attends over the sources with their RMS-normalized values as keys:
+
+  x_hat[n] = x[n] / sqrt(mean(x[n]^2) + epsilon)
+  p[i, n] = softmax over n of scale * dot(query[i], x_hat[n])
+  y[i] = sum over n of p[i, n] * v[n]
+
+where v[n] is x_hat[n] when normalize_values is non-zero (the default) and x[n] otherwise, and a scale of 0 (the
+default) means 1 / sqrt(D).
+
+When static_weights is non-zero, query holds fixed mixing weights that multiply the raw sources, and epsilon, scale
+and normalize_values are unused:
+
+  y[i] = sum over n of query[i, n] * x[n]
+
+When output_norm_weight is provided, each mixed activation is RMS-normalized and scaled:
+
+  outputs[i] = y[i] / sqrt(mean(y[i]^2) + output_norm_epsilon) * w[i]
+
+where w[i] is row i of a (Q, D) output_norm_weight, or its only row when it has shape (D) or (1, D). Otherwise
+outputs[i] = y[i]. Output i is computed from query row i, so there can be at most Q outputs; query rows without an
+output are unused. The CUDA implementation supports bfloat16 activations, up to 64 sources and up to 16 outputs.
+)DOC";
+
+ONNX_MS_OPERATOR_SET_SCHEMA(
+    AttentionResidual, 1,
+    OpSchema()
+        .SetDoc(AttentionResidual_ver1_doc)
+        .Attr("epsilon",
+              "Epsilon of the parameterless RMSNorm applied to each source when static_weights is 0. Default value is "
+              "1e-6.",
+              AttributeProto::FLOAT, 1e-6f)
+        .Attr("output_norm_epsilon",
+              "Epsilon of the output RMSNorm applied when output_norm_weight is provided. Default value is 1e-6.",
+              AttributeProto::FLOAT, 1e-6f)
+        .Attr("scale",
+              "Scale of the attention logits when static_weights is 0. Default value is 0, which means 1 / sqrt(D).",
+              AttributeProto::FLOAT, 0.0f)
+        .Attr("normalize_values",
+              "When static_weights is 0, whether the attention mixes the RMS-normalized sources (non-zero, the "
+              "default) or the raw sources (0). The attention keys are always the RMS-normalized sources.",
+              AttributeProto::INT, static_cast<int64_t>(1))
+        .Attr("static_weights",
+              "When non-zero, query holds fixed mixing weights with shape (Q, N) that multiply the raw sources. When 0 "
+              "(the default), query holds query vectors with shape (Q, D) that attend over the sources.",
+              AttributeProto::INT, static_cast<int64_t>(0))
+        .Input(0, "query",
+               "Query vectors with shape (Q, D), or fixed mixing weights with shape (Q, N) when static_weights is "
+               "non-zero.",
+               "TF")
+        .Input(1, "output_norm_weight",
+               "Optional gain of the output RMSNorm with shape (D), (1, D) or (Q, D).", "TF", OpSchema::Optional)
+        .Input(2, "sources", "N >= 1 source activations that all have the same shape [..., D].", "T",
+               OpSchema::Variadic, /*is_homogeneous*/ true, /*min_arity*/ 1)
+        .Output(0, "outputs", "Mixed activations with the shape of the sources. Output i uses query row i.", "T",
+                OpSchema::Variadic, /*is_homogeneous*/ true, /*min_arity*/ 1)
+        .TypeConstraint("T", {"tensor(bfloat16)"}, "Activation type.")
+        .TypeConstraint("TF", {"tensor(float)"}, "Float parameter type.")
+        .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
+          if (ctx.getNumInputs() <= 2) return;
+          const size_t num_out = ctx.getNumOutputs();
+          for (size_t i = 0; i < num_out; ++i) {
+            if (ctx.getOutputType(i) != nullptr) {
+              propagateElemTypeFromInputToOutput(ctx, 2, i);
+              if (hasInputShape(ctx, 2)) {
+                *ctx.getOutputType(i)->mutable_tensor_type()->mutable_shape() = getInputShape(ctx, 2);
+              }
+            }
+          }
+        }));
+
+constexpr const char* GatedLowRankUpdate_ver1_doc = R"DOC(
+Blends a message into the current activation through low-rank gates, as in the cross-pass message gates of looped
+transformers. Every row of the leading dimensions is processed independently, and cur and msg share the shape
+[..., D]:
+
+  g = concat(rms(cur), rms(msg)) @ w_down, where rms(x) = x / sqrt(mean(x^2) + epsilon)
+  [gain, forget] = g @ w_gain_forget, where gain is columns [0, D) and forget is columns [D, 2 * D)
+  y = (1 - tanh(forget)) * cur + tanh(gain) * msg
+
+When output_norm_weight is provided, y is RMS-normalized and scaled, which fuses the normalization that commonly
+follows the update:
+
+  out = y / sqrt(mean(y^2) + output_norm_epsilon) * output_norm_weight
+
+Otherwise out = y. The CUDA implementation supports bfloat16 activations and weights.
+)DOC";
+
+ONNX_MS_OPERATOR_SET_SCHEMA(
+    GatedLowRankUpdate, 1,
+    OpSchema()
+        .SetDoc(GatedLowRankUpdate_ver1_doc)
+        .Attr("epsilon",
+              "Epsilon of the parameterless RMSNorm applied to cur and msg to form the gate input. Default value is "
+              "1e-6.",
+              AttributeProto::FLOAT, 1e-6f)
+        .Attr("output_norm_epsilon",
+              "Epsilon of the output RMSNorm applied when output_norm_weight is provided. Default value is 1e-6.",
+              AttributeProto::FLOAT, 1e-6f)
+        .Input(0, "cur", "Current activation with shape [..., D].", "T")
+        .Input(1, "msg", "Message to blend in, with the same shape as cur.", "T")
+        .Input(2, "w_down",
+               "Down projection with shape (2 * D, rank). Rows [0, D) multiply rms(cur) and rows [D, 2 * D) multiply "
+               "rms(msg).",
+               "T")
+        .Input(3, "w_gain_forget",
+               "Up projection with shape (rank, 2 * D). Columns [0, D) produce the message gain and columns [D, 2 * D) "
+               "produce the forget gate.",
+               "T")
+        .Input(4, "output_norm_weight", "Optional gain of the output RMSNorm with shape (D).", "TF",
+               OpSchema::Optional)
+        .Output(0, "out", "Updated activation with the shape of cur.", "T")
+        .TypeConstraint("T", {"tensor(bfloat16)"}, "Activation and weight type.")
+        .TypeConstraint("TF", {"tensor(float)"}, "Output RMSNorm gain type.")
+        .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
+          propagateElemTypeFromInputToOutput(ctx, 0, 0);
+          if (hasInputShape(ctx, 0)) {
+            *ctx.getOutputType(0)->mutable_tensor_type()->mutable_shape() = getInputShape(ctx, 0);
+          }
+        }));
+
+ONNX_MS_OPERATOR_SET_SCHEMA(
+    PackedAttentionProjection, 1,
+    OpSchema()
+        .SetDoc("Fused packed Q, K, V, relative-position, gate, and sink projections, with optional BF16 "
+                "dynamic-convolution projections. Only ORT packed byte weights are accepted; dense ONNX "
+                "weights and MatMulNBits weights should use their corresponding standard contrib operators.")
+        .Attr("K", "Input hidden size.", AttributeProto::INT, static_cast<int64_t>(2304))
+        .Attr("N_q", "Q output width.", AttributeProto::INT, static_cast<int64_t>(3072))
+        .Attr("N_kv", "Single K or V output width.", AttributeProto::INT, static_cast<int64_t>(1024))
+        .Attr("N_r", "Relative projection width.", AttributeProto::INT, static_cast<int64_t>(384))
+        .Attr("N_gate", "Gate output width.", AttributeProto::INT, static_cast<int64_t>(3072))
+        .Attr("N_sink", "Sink output width.", AttributeProto::INT, static_cast<int64_t>(24))
+        .Attr("wq_packed_type", "Stable packed-format ID for wq from the ORT packed-weight format contract.",
+              AttributeProto::INT, static_cast<int64_t>(8))
+        .Attr("wk_packed_type", "Stable packed-format ID for wk from the ORT packed-weight format contract.",
+              AttributeProto::INT, static_cast<int64_t>(8))
+        .Attr("wv_packed_type", "Stable packed-format ID for wv from the ORT packed-weight format contract.",
+              AttributeProto::INT, static_cast<int64_t>(8))
+        .Attr("wr_packed_type", "Stable packed-format ID for wr from the ORT packed-weight format contract.",
+              AttributeProto::INT, static_cast<int64_t>(8))
+        .Attr("wgate_packed_type", "Stable packed-format ID for wgate from the ORT packed-weight format contract.",
+              AttributeProto::INT, static_cast<int64_t>(8))
+        .Attr("wsink_packed_type", "Stable packed-format ID for wsink from the ORT packed-weight format contract.",
+              AttributeProto::INT, static_cast<int64_t>(30))
+        .Input(0, "in_q", "Input for Q/R/Gate/Sink [T, K].", "T")
+        .Input(1, "in_k", "Input for K [T, K].", "T")
+        .Input(2, "in_v", "Input for V [T, K].", "T")
+        .Input(3, "wq", "Packed Q weights [N_q, rb_q].", "TU8")
+        .Input(4, "wk", "Packed K weights [N_kv, rb_k].", "TU8")
+        .Input(5, "wv", "Packed V weights [N_kv, rb_v].", "TU8")
+        .Input(6, "wr", "Packed R weights [N_r, rb_r].", "TU8")
+        .Input(7, "wgate", "Packed Gate weights [N_gate, rb_gate].", "TU8")
+        .Input(8, "wsink", "Packed Sink weights [N_sink, rb_sink].", "TU8")
+        .Input(9, "k_conv_proj", "Optional K dynamic conv weights [32, K] BF16.", "T", OpSchema::Optional)
+        .Input(10, "v_conv_proj", "Optional V dynamic conv weights [32, K] BF16.", "T", OpSchema::Optional)
+        .Output(0, "q_raw", "Q output [T, N_q].", "T")
+        .Output(1, "kv_cat", "Concatenated KV output [T, 2 * N_kv].", "T")
+        .Output(2, "r_raw", "R output [T, N_r].", "T")
+        .Output(3, "gate_raw", "Gate output [T, N_gate].", "T")
+        .Output(4, "sink_raw", "Sink output [T, N_sink].", "T")
+        .Output(5, "kvd_3d", "Optional dynamic KV conv taps [T, 16, 4].", "T", OpSchema::Optional)
+        .TypeConstraint("T", {"tensor(bfloat16)"}, "Activation BF16 type.")
+        .TypeConstraint("TU8", {"tensor(uint8)"}, "Packed weight bytes in the ORT packed-weight format.")
+        .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
+          if (ctx.getNumInputs() == 0) return;
+          const int64_t out_cols[5] = {
+              getAttribute(ctx, "N_q", static_cast<int64_t>(3072)),
+              2 * getAttribute(ctx, "N_kv", static_cast<int64_t>(1024)),
+              getAttribute(ctx, "N_r", static_cast<int64_t>(384)),
+              getAttribute(ctx, "N_gate", static_cast<int64_t>(3072)),
+              getAttribute(ctx, "N_sink", static_cast<int64_t>(24)),
+          };
+          ONNX_NAMESPACE::TensorShapeProto::Dimension tok_dim;
+          const bool has_t = hasInputShape(ctx, 0) && getInputShape(ctx, 0).dim_size() >= 1;
+          if (has_t) tok_dim = getInputShape(ctx, 0).dim(0);
+          for (size_t i = 0; i < 5 && i < ctx.getNumOutputs(); ++i) {
+            if (ctx.getOutputType(i) != nullptr) {
+              propagateElemTypeFromInputToOutput(ctx, 0, i);
+              auto* s = getOutputShape(ctx, i);
+              *s->add_dim() = tok_dim;
+              s->add_dim()->set_dim_value(out_cols[i]);
+            }
+          }
+          if (ctx.getNumOutputs() > 5 && ctx.hasOutput(5)) {
+            if (!ctx.hasInput(9) || !ctx.hasInput(10)) {
+              fail_shape_inference(
+                  "PackedAttentionProjection: output kvd_3d requires both k_conv_proj and v_conv_proj inputs");
+            }
+            propagateElemTypeFromInputToOutput(ctx, 0, 5);
+            auto* s5 = getOutputShape(ctx, 5);
+            *s5->add_dim() = tok_dim;
+            s5->add_dim()->set_dim_value(16);
+            s5->add_dim()->set_dim_value(4);
           }
         }));
 
@@ -2114,6 +2499,13 @@ static OpSchema QMoESchema() {
                     .Attr("activation_beta",
                           "Beta parameter used in activation function.",
                           AttributeProto::FLOAT, 0.0f)
+                    .Attr("routing_type",
+                          "Routing function ('softmax' or 'sigmoid').",
+                          AttributeProto::STRING, std::string("softmax"))
+                    .Attr("routed_scaling_factor",
+                          "Post-normalization multiplier applied to selected routing weights when routing_type is "
+                          "'sigmoid' (softmax routing only accepts 1.0).",
+                          AttributeProto::FLOAT, 1.0f)
                     .Attr("accuracy_level",
                           "Minimum accuracy level of the expert GEMMs on CPU, with the MatMulNBits meaning. For block-wise 4-bit "
                           "experts, 0 (default) or 1 keeps fp32 activations and 4 allows int8 activations (int8 dot-product kernels). "
@@ -2154,7 +2546,7 @@ static OpSchema QMoESchema() {
                            "router_probs",
                            "2D tensor with shape (total_tokens, num_experts), where total_tokens must match the flattened "
                            "token count of input",
-                           "T")
+                           "T_ROUTER")
                     .Input(2,
                            "fc1_experts_weights",
                            "3D tensor with shape (num_experts, fusion_size * inter_size, "
@@ -2248,13 +2640,13 @@ static OpSchema QMoESchema() {
                            OpSchema::Optional)
                     .Input(14,
                            "router_weights",
-                           "2D optional tensor with shape (num_tokens, num_experts). "
+                           "2D optional tensor with shape (num_tokens, num_experts) or 1D router_bias [num_experts] for sigmoid routing. "
                            "When provided, router_probs is used only for Top-K expert selection, and router_weights is used "
                            "for aggregating expert outputs (the values at the selected expert indices are gathered and used as "
                            "mixing weights). This enables DeepSeek-style noaux_tc routing where different tensors are used for "
                            "selection and aggregation. When not provided, router_probs is used for both selection and aggregation "
                            "(backward compatible).",
-                           "T",
+                           "T_ROUTER",
                            OpSchema::Optional)
                     .Input(15,
                            "fc1_global_scale",
@@ -2301,6 +2693,8 @@ static OpSchema QMoESchema() {
                                     "Constrain scale types. Float tensors are used for integer quantization and FP8 square-block scales. "
                                     "Float8e8m0 tensors are used for MXFP4 block scales; float8e4m3fn tensors are used for NVFP4 block scales.")
                     .TypeConstraint("T4", {"tensor(float)"}, "Constrain FP4 global scale type to float32 tensors.")
+                    .TypeConstraint("T_ROUTER", {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"},
+                                    "Constrain router probability/bias types independently of weight scales.")
                     .TypeAndShapeInferenceFunction(QMoETypeAndShapeInference);
   schema.Attr("quant_type", quant_type_doc, AttributeProto::STRING, std::string("int"));
   return schema;
@@ -4337,10 +4731,12 @@ void RegisterContribSchemas() {
       .TypeConstraint(
           "T",
           {"tensor(bool)",
+           "tensor(int4)",
            "tensor(int8)",
            "tensor(int16)",
            "tensor(int32)",
            "tensor(int64)",
+           "tensor(uint4)",
            "tensor(uint8)",
            "tensor(uint16)",
            "tensor(uint32)",

@@ -59,19 +59,38 @@ class ReduceNaiveProgram final : public Program<ReduceNaiveProgram> {
   const ReduceOpType reduce_op_type_;
 };
 
+enum class ReduceSharedStage {
+  Single = 0,
+  Partial = 1,
+  Final = 2,
+};
+
 class ReduceSharedProgram final : public Program<ReduceSharedProgram> {
  public:
-  ReduceSharedProgram(std::string name, ReduceOpType reduce_op_type, uint32_t worgroup_size) : Program(name), reduce_op_type_(reduce_op_type), workgroup_size_(worgroup_size) {
-    if (reduce_op_type_ == ReduceOpType::ArgMax || reduce_op_type_ == ReduceOpType::ArgMin || reduce_op_type_ == ReduceOpType::ArgMax_select_last_index || reduce_op_type_ == ReduceOpType::ArgMin_select_last_index) {
-      ORT_THROW("ReduceSharedProgram: ArgMax/ArgMin is not supported in WebGPU yet.");
-    }
+  ReduceSharedProgram(std::string name, ReduceOpType reduce_op_type, uint32_t workgroup_size,
+                      ReduceSharedStage stage = ReduceSharedStage::Single)
+      : Program(name),
+        reduce_op_type_(reduce_op_type),
+        workgroup_size_(workgroup_size),
+        stage_(stage) {
+    const bool is_arg_reduce = reduce_op_type_ == ReduceOpType::ArgMax ||
+                               reduce_op_type_ == ReduceOpType::ArgMin ||
+                               reduce_op_type_ == ReduceOpType::ArgMax_select_last_index ||
+                               reduce_op_type_ == ReduceOpType::ArgMin_select_last_index;
+    ORT_ENFORCE(!is_arg_reduce ||
+                    (stage_ == ReduceSharedStage::Single && workgroup_size_ > 0 &&
+                     (workgroup_size_ & (workgroup_size_ - 1)) == 0),
+                "ReduceSharedProgram: ArgMax/ArgMin requires ReduceSharedStage::Single and a power-of-two workgroup size.");
   }
   Status GenerateShaderCode(ShaderHelper& wgpuShaderModuleAddRef) const override;
-  WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES({"reduceSize", ProgramUniformVariableDataType::Uint32});
+  WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES({"reduceSize", ProgramUniformVariableDataType::Uint32},
+                                          {"partsPerUnit", ProgramUniformVariableDataType::Uint32},
+                                          {"totalWorkgroups", ProgramUniformVariableDataType::Uint32});
 
  private:
   const ReduceOpType reduce_op_type_;
   uint32_t workgroup_size_;
+  ReduceSharedStage stage_;
 };
 
 template <bool allow_multi_axes = true>

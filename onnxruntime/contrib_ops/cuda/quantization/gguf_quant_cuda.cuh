@@ -75,6 +75,22 @@ __device__ __forceinline__ float S8ByteToFloatDev(uint32_t w, int j) {
          8388736.0f;
 }
 
+// PTQ1_0 helpers: pow3[n] for n in 0..4 ({1, 3, 9, 27, 81}), 4-byte SWAR base-3 digit extraction -> {0,1,2}^4,
+// and branchless float conversion of (digit - 1) -> {-1.0f, 0.0f, +1.0f} without I2F.
+__device__ __forceinline__ uint32_t Ptq1Pow3Dev(int n) {
+  return __byte_perm(0x1b090301u, 0x00000051u, static_cast<uint32_t>(n)) & 0xFFu;
+}
+
+__device__ __forceinline__ uint32_t Ptq1Digits4Dev(uint32_t w, uint32_t p3) {
+  const uint32_t vlo = ((__byte_perm(w, 0u, 0x4140u) * p3) & 0x00FF00FFu) * 3u;
+  const uint32_t vhi = ((__byte_perm(w, 0u, 0x4342u) * p3) & 0x00FF00FFu) * 3u;
+  return __byte_perm(vlo, vhi, 0x7531u);
+}
+
+__device__ __forceinline__ float Ptq1TritToFloatDev(uint32_t digits4, int j) {
+  return __uint_as_float(__byte_perm(digits4, 0x4B000000u, 0x7540u | static_cast<uint32_t>(j))) - 8388609.0f;
+}
+
 __device__ __forceinline__ float Bf16ToFloatDev(uint16_t bits) {
   return __uint_as_float(static_cast<uint32_t>(bits) << 16);
 }
@@ -896,6 +912,39 @@ __device__ __forceinline__ void DecodeGgufSubBlock8Impl(
       const int q = static_cast<int>((q16 >> (2 * j)) & 0x3u);
       out[j] = static_cast<float>(q - 1) * d;
     }
+  } else if constexpr (kCompileType == kGgmlTypePTQ1_0) {
+    const int blk128 = sb32_idx >> 2;
+    const int q = ((sb32_idx & 3) << 2) | l;  // 0..15 (8-element slice within the 128-element block)
+    const uint8_t* blk = row_ptr + static_cast<int64_t>(blk128) * 28;
+    const float d = Fp16ToFloatDev(ReadU16Dev(blk + 26));
+    uint32_t dig0, dig1;
+    if (q < 10) {
+      const uint32_t p3 = Ptq1Pow3Dev(q >> 1);
+      const int off = (q & 1) * 8;
+      dig0 = Ptq1Digits4Dev(ReadU32Dev(blk + off), p3);
+      dig1 = Ptq1Digits4Dev(ReadU32Dev(blk + off + 4), p3);
+    } else if (q < 15) {
+      const uint32_t p3 = Ptq1Pow3Dev(q - 10);
+      dig0 = Ptq1Digits4Dev(ReadU32Dev(blk + 16), p3);
+      dig1 = Ptq1Digits4Dev(ReadU32Dev(blk + 20), p3);
+    } else {
+      const uint16_t qh16 = ReadU16Dev(blk + 24);
+      uint32_t v = (static_cast<uint32_t>(qh16) & 0xFFu) | ((static_cast<uint32_t>(qh16) >> 8) << 16);
+      const uint32_t t0 = v * 3u;
+      v = t0 & 0x00FF00FFu;
+      const uint32_t t1 = v * 3u;
+      v = t1 & 0x00FF00FFu;
+      dig0 = __byte_perm(t0, t1, 0x7531u);
+      const uint32_t t2 = v * 3u;
+      v = t2 & 0x00FF00FFu;
+      const uint32_t t3 = v * 3u;
+      dig1 = __byte_perm(t2, t3, 0x7531u);
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      out[j] = d * Ptq1TritToFloatDev(dig0, j);
+      out[j + 4] = d * Ptq1TritToFloatDev(dig1, j);
+    }
   } else if constexpr (kCompileType == kGgmlTypeIQ4_NL) {
     const uint8_t* blk = row_ptr + static_cast<int64_t>(sb32_idx) * 18;
     const float d = Fp16ToFloatDev(ReadU16Dev(blk));
@@ -1152,6 +1201,9 @@ __device__ __forceinline__ void DecodeGgufSubBlock8(
       return;
     case kGgmlTypeQ2_0:
       DecodeGgufSubBlock8Impl<kGgmlTypeQ2_0>(row_ptr, sb32_idx, l, out);
+      return;
+    case kGgmlTypePTQ1_0:
+      DecodeGgufSubBlock8Impl<kGgmlTypePTQ1_0>(row_ptr, sb32_idx, l, out);
       return;
     case kGgmlTypeIQ4_NL:
       DecodeGgufSubBlock8Impl<kGgmlTypeIQ4_NL>(row_ptr, sb32_idx, l, out);
@@ -1601,6 +1653,9 @@ __device__ __forceinline__ void DecodeGgufSubBlock32(
       return;
     case kGgmlTypeQ2_0:
       DecodeGgufSubBlock16Impl<kGgmlTypeQ2_0>(row_ptr, sb32_idx, half16, out);
+      return;
+    case kGgmlTypePTQ1_0:
+      DecodeGgufSubBlock16Impl<kGgmlTypePTQ1_0>(row_ptr, sb32_idx, half16, out);
       return;
     case kGgmlTypeIQ4_NL:
       DecodeGgufSubBlock16Impl<kGgmlTypeIQ4_NL>(row_ptr, sb32_idx, half16, out);
