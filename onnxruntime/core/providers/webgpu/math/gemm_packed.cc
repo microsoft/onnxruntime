@@ -117,7 +117,10 @@ Status ApplyGemmPacked(const Tensor* a,
     // Currently we require the components for Y must also be a multiple of 4 when Split-K is used.
     const bool output_is_vec4 = output_components == 4;
     // We need to use `true` as `is_channels_last` to meet the requirement in `UseSplitK`.
-    const bool need_split_k = split_k_config.UseSplitK(is_vec4 && output_is_vec4, ActivationKind::None, /*batch_size*/ 1, M, N, K);
+    // Split-K accumulates with atomics on the output, which is only implemented for floating point data.
+    const bool is_float = y->IsDataType<float>() || y->IsDataType<MLFloat16>();
+    const bool need_split_k = is_float && split_k_config.UseSplitK(is_vec4 && output_is_vec4, ActivationKind::None,
+                                                                   /*batch_size*/ 1, M, N, K);
     if (need_split_k) {
       Tensor* reduction_output = y;
       if (use_f32_accumulation) {

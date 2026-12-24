@@ -21,6 +21,10 @@ declare module 'onnxruntime-web/webgpu' {
   export * from 'onnxruntime-web';
 }
 
+/**
+ * @deprecated Use `onnxruntime-web/webgpu` instead, which automatically uses JSPI when supported and falls back to
+ * Asyncify otherwise.
+ */
 declare module 'onnxruntime-web/jspi' {
   export * from 'onnxruntime-web';
 }

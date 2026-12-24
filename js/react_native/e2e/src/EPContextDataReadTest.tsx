@@ -6,6 +6,7 @@ import { ActivityIndicator, Button, ScrollView, StyleSheet, Text, View, Platform
 import { InferenceSession, Tensor } from 'onnxruntime-react-native';
 import { Buffer } from 'buffer';
 import RNFS from 'react-native-fs';
+import { runEncryptedEpContextWorkflow } from './EncryptedEpContextWorkflow';
 
 interface CallbackTestWorker {
   abort(): void;
@@ -39,6 +40,7 @@ interface TestResult {
 interface State {
   testResults: TestResult[];
   isRunning: boolean;
+  encryptedResult: string;
 }
 
 // A plain (non-EPContext) model. Registering the read callback must not disturb a session that
@@ -165,6 +167,7 @@ export default class EPContextDataReadTest extends React.PureComponent<{}, State
     this.state = {
       testResults: CHECK_NAMES.map((name) => ({ name, status: 'pending' })),
       isRunning: false,
+      encryptedResult: 'Encrypted workflow requires a test-enabled native build and device configuration',
     };
   }
 
@@ -341,7 +344,7 @@ export default class EPContextDataReadTest extends React.PureComponent<{}, State
     this.updateTestResult(index, { status: 'running' });
     try {
       const expectedName = 'context/data.bin';
-      const result = await getOrtApi().__testEpContextDataReadCallback(
+      const pendingRead = getOrtApi().__testEpContextDataReadCallback(
         (name) => {
           if (name !== expectedName) {
             throw new Error(`Unexpected callback name: ${name}`);
@@ -351,6 +354,10 @@ export default class EPContextDataReadTest extends React.PureComponent<{}, State
         3,
         expectedName,
       );
+      const result = await pendingRead;
+      if (!pendingRead.__testWorker.isFinished) {
+        throw new Error('Callback worker resolved before its native completion hook');
+      }
       if (result.length !== 3 || result[0] !== 1 || result[1] !== 2 || result[2] !== 3) {
         throw new Error(`Unexpected callback bytes: ${Array.from(result).join(',')}`);
       }
@@ -377,14 +384,18 @@ export default class EPContextDataReadTest extends React.PureComponent<{}, State
           throw new Error('test callback failure');
         },
       ]) {
+        const pendingRead = getOrtApi().__testEpContextDataReadCallback(callback, 1, 'failure.bin');
         let rejected = false;
         try {
-          await getOrtApi().__testEpContextDataReadCallback(callback, 1, 'failure.bin');
+          await pendingRead;
         } catch {
           rejected = true;
         }
         if (!rejected) {
           throw new Error('Invalid callback result unexpectedly succeeded');
+        }
+        if (!pendingRead.__testWorker.isFinished) {
+          throw new Error('Callback worker rejected before its native completion hook');
         }
       }
       const empty = await getOrtApi().__testEpContextDataReadCallback(() => new Uint8Array(0), 1, 'empty.bin');
@@ -523,6 +534,19 @@ export default class EPContextDataReadTest extends React.PureComponent<{}, State
     this.setState({ isRunning: false });
   };
 
+  runEncryptionTest = async (): Promise<void> => {
+    this.setState({ isRunning: true, encryptedResult: 'Running encrypted workflow...' });
+    try {
+      this.setState({ encryptedResult: await runEncryptedEpContextWorkflow() });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.error('Encrypted EPContext workflow failed:', message);
+      this.setState({ encryptedResult: `FAILED: ${message}` });
+    } finally {
+      this.setState({ isRunning: false });
+    }
+  };
+
   render(): React.JSX.Element {
     const { testResults, isRunning } = this.state;
     const successCount = testResults.filter((result) => result.status === 'success').length;
@@ -552,6 +576,13 @@ export default class EPContextDataReadTest extends React.PureComponent<{}, State
         <Text style={styles.summary} accessibilityLabel="ep-context-data-read-summary">
           {summary}
         </Text>
+        <Button
+          title="Run Encrypted EPContext Workflow"
+          onPress={this.runEncryptionTest}
+          disabled={isRunning}
+          accessibilityLabel="run-encrypted-ep-context"
+        />
+        <Text accessibilityLabel="encrypted-ep-context-result">{this.state.encryptedResult}</Text>
 
         <ScrollView style={styles.resultsContainer}>
           {testResults.map((result) => (

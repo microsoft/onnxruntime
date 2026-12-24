@@ -12,7 +12,9 @@ four query rows (`sequence_length in {1, 2, 3, 4}`).
 
 The INT8 main cache is `tensor(int8)`: symmetric signed storage with no zero point,
 `q = clamp(rint(x / scale), -128, 127)` and `x = q * scale`, with one float32 scale per
-`kv_head * head_size` channel (`key_scale`, `value_scale`). This is the same encoding as the 8-bit
+`kv_head * head_size` channel (`key_scale`, `value_scale`). For an appended key, `x` is the FP32 result of the optional
+RMS normalization and RoPE, which is not rounded to the activation type before quantization (the FP16 and BF16 caches
+and the prepared query likewise round that FP32 result once). This is the same encoding as the 8-bit
 KV cache of `GroupQueryAttention` (`group_query_attention_qdq.cuh`) and `PagedAttention` /
 `SparsePagedAttention` (`paged_attention_impl.cu`), which also use `int8`. `uint8` is used by those
 operators only for packed 4-bit caches (`kv_cache_bit_width=4`), so `DynamicSparseAttention` does not
@@ -37,6 +39,7 @@ except that a cursor error (9) is replaced by any selection/sequence/position/sc
 | 8 | `kDynamicSparseAttentionInvalidPosition` | Rotary position outside the rotary cache. |
 | 9 | `kDynamicSparseAttentionInvalidCommittedLength` | `committed_length` disagrees with `seqlens_k`, `sequence_length` or `cache_capacity`. |
 | 10 | `kDynamicSparseAttentionInvalidCacheScale` | INT8 scale is not positive and finite. |
+| 11 | `kDynamicSparseAttentionInvalidCptcLength` | A SealKV CPTC row neither starts at position zero nor continues its initialized window (unchanged bindings, no gap, no rollback into sealed rows). |
 
 With strict validation enabled every non-zero code, including 9, fails the kernel with an
 `INVALID_ARGUMENT` status even when `validation_status` is not connected. Without strict validation
@@ -48,9 +51,9 @@ the code is only reported through `validation_status`.
 function-local statics) when the grouped decode path is first launched, so set them before the first
 operator invocation. Only `0` and `1` are accepted. Neither changes schemas or cache layouts.
 `ORT_DSA_PREFILL_KERNEL`, `ORT_DSA_PREFILL_INT8_TC` and `ORT_DSA_DECODE_INT8_TC` are read once at kernel
-construction. `ORT_DSA_PREFILL_KERNEL` defaults to `1`. The two INT8 tensor-core switches default to `0`: they are
-opt-in, and without them the operator runs the BF16-dequantizing prefill and the CUDA-core grouped decode, bit for
-bit as before (see [Rollout](#rollout)). Session options `ep.cuda.dsa_prefill_kernel`, `ep.cuda.dsa_prefill_int8_tc`
+construction. `ORT_DSA_PREFILL_KERNEL` and the two INT8 tensor-core switches default to `1`. Setting an INT8
+tensor-core switch to `0` restores the BF16-dequantizing prefill (the generic kernels for FP16 queries) or the
+CUDA-core grouped decode, bit for bit as before (see [Rollout](#rollout)). Session options `ep.cuda.dsa_prefill_kernel`, `ep.cuda.dsa_prefill_int8_tc`
 and `ep.cuda.dsa_decode_int8_tc` take precedence over their corresponding environment variables. Each of them
 accepts exactly the one-character string `0` or `1` (no whitespace, sign or leading zeros: `01`, `-0` and `true` are
 rejected); changing a value requires a new session. The loaded prefill and decode specializations must have a PTX
@@ -73,12 +76,24 @@ and 8 otherwise.
 | | | | `0` | `MergeGroupedDecodeDynamicSparseAttentionKernel<T, false>`: per-channel `expf` over all splits. |
 | `ORT_DSA_PREFILL_KERNEL` | `1` | BF16, not grouped decode, `sequence_length >= 8`, `head_size == 256`, `selected_only` from the main cache, `smooth_softmax = 0`, SM80+ with enough opt-in shared memory | `1` | `DynamicSparseAttentionPrefillKernel<quantized>` tensor-core prefill. |
 | | | | `0` | Generic fused/split or grouped prefill kernels. |
-| `ORT_DSA_PREFILL_INT8_TC` | `0` | The `ORT_DSA_PREFILL_KERNEL` conditions with an INT8 main cache, 16-byte-aligned `present_key` and `present_value`, an 8-byte-aligned `output`, a softmax `scale <= 1` and enough opt-in shared memory for `dsa_prefill::kInt8SharedBytes` | `1` | `DynamicSparseAttentionInt8TcKernel<false>` ([dynamic_sparse_attention_prefill_int8.cuh](../../../onnxruntime/contrib_ops/cuda/bert/dynamic_sparse_attention_prefill_int8.cuh)): the gathered K/V rows stay INT8 in shared memory and are converted exactly to FP16 in registers for FP16 `mma` with FP32 accumulation. `key_scale` is folded into the query once per block (`Q' = Q * key_scale`, rounded once to FP16) and `value_scale` is applied to the output once. Scores and the running maximum are kept in the natural-log domain. A softmax `scale > 1` (the default is `1 / sqrt(head_size)`) uses the kernel below, because the rounding bound grows with it. The FP16 probability tile holds `2^15 * p`, so a candidate keeps its contribution down to `p = 2^-40` (plain FP16 flushes below `2^-25`); the row sum stays unscaled FP32. Prefill keeps a single FP16 probability tile, as the BF16-dequantizing kernel does with a coarser BF16 one. A block whose query or value scales leave the validated range is evaluated by an FP32 path (`AttendRowFp32`) instead of being clipped or rounded, which would break the cancellation between large terms; the conditions, their cost and how likely they are are described under [Numerics and fallbacks](#numerics-and-fallbacks). |
-| | | | `0` | `DynamicSparseAttentionPrefillKernel<true>`: dequantizes every gathered tile to BF16 in shared memory. |
-| `ORT_DSA_DECODE_INT8_TC` | `0` | Grouped decode (conditions above) with BF16, an INT8 main cache, `head_size == 256`, `selected_only` from the main cache (no `local_plus_selected`), `smooth_softmax = 0`, a softmax `scale <= 1`, at most `kMaxGroup` query heads per KV head, 16-byte-aligned `prepared_query`, `present_key`, `present_value`, `key_scale`, `value_scale` and attention workspace, SM80+ and enough opt-in shared memory for `dsa_prefill::kInt8SplitKSharedBytes` (75,264 B) | `1` | `DynamicSparseAttentionInt8TcKernel<true>`: the tensor-core pipeline of the row above, split over the 64-candidate tiles of each (row, KV head). Each CTA of the (row, KV head, split) grid writes an un-normalized partial output, the natural-log row maximum and the row sum in the layout of the grouped decode merge kernel, which is reused unchanged. The probability tile is an FP16 high part plus an FP16 residual (about 22 significant bits) and both multiply the converted V fragments, because the signed sum of large value codes can cancel to a value far below the rounding of one FP16 probability. A partial is written as `(acc * 2^-15) * value_scale`. The split count follows `ORT_DSA_DECODE_INT8_TC_TILES_PER_SPLIT` below. A CTA that meets one of the conditions of [Numerics and fallbacks](#numerics-and-fallbacks) evaluates its candidates in FP32 (`AttendRowFp32<true>`) and publishes an FP32 partial in the same layout, so the fallback also holds for the splits. |
+| `ORT_DSA_PREFILL_INT8_TC` | `1` | The `ORT_DSA_PREFILL_KERNEL` conditions with an INT8 main cache, 16-byte-aligned `present_key` and `present_value`, an 8-byte-aligned `output`, a softmax `scale <= 1` and enough opt-in shared memory for `dsa_prefill::kInt8SharedBytes` | `1` | `DynamicSparseAttentionInt8TcKernel<false>` ([dynamic_sparse_attention_prefill_int8.cuh](../../../onnxruntime/contrib_ops/cuda/bert/dynamic_sparse_attention_prefill_int8.cuh)): the gathered K/V rows stay INT8 in shared memory and are converted exactly to FP16 in registers for FP16 `mma` with FP32 accumulation. `key_scale` is folded into the query once per block (`Q' = Q * key_scale`, rounded once to FP16) and `value_scale` is applied to the output once. Scores and the running maximum are kept in the natural-log domain. A softmax `scale > 1` (the default is `1 / sqrt(head_size)`) uses the kernel below, because the rounding bound grows with it. The FP16 probability tile holds `2^15 * p`, so a candidate keeps its contribution down to `p = 2^-40` (plain FP16 flushes below `2^-25`); the row sum stays unscaled FP32. Prefill keeps a single FP16 probability tile, as the BF16-dequantizing kernel does with a coarser BF16 one. A block whose query or value scales leave the validated range is evaluated by an FP32 path (`AttendRowFp32`) instead of being clipped or rounded, which would break the cancellation between large terms; the conditions, their cost and how likely they are are described under [Numerics and fallbacks](#numerics-and-fallbacks). |
+| | | | `0` | `DynamicSparseAttentionPrefillKernel<true>`: dequantizes every gathered tile to BF16 in shared memory. FP16 queries use the generic fused/split kernels instead, because rounding them to BF16 would lose precision. |
+| `ORT_DSA_DECODE_INT8_TC` | `1` | Grouped decode (conditions above) with BF16, an INT8 main cache, `head_size == 256`, `selected_only` from the main cache (no `local_plus_selected`), `smooth_softmax = 0`, a softmax `scale <= 1`, at most `kMaxGroup` query heads per KV head, 16-byte-aligned `prepared_query`, `present_key`, `present_value`, `key_scale`, `value_scale` and attention workspace, SM80+ and enough opt-in shared memory for `dsa_prefill::kInt8SplitKSharedBytes` (75,264 B) | `1` | `DynamicSparseAttentionInt8TcKernel<true>`: the tensor-core pipeline of the row above, split over the 64-candidate tiles of each (row, KV head). Each CTA of the (row, KV head, split) grid writes an un-normalized partial output, the natural-log row maximum and the row sum in the layout of the grouped decode merge kernel, which is reused unchanged. The probability tile is an FP16 high part plus an FP16 residual (about 22 significant bits) and both multiply the converted V fragments, because the signed sum of large value codes can cancel to a value far below the rounding of one FP16 probability. A partial is written as `(acc * 2^-15) * value_scale`. The split count follows `ORT_DSA_DECODE_INT8_TC_TILES_PER_SPLIT` below. A CTA that meets one of the conditions of [Numerics and fallbacks](#numerics-and-fallbacks) evaluates its candidates in FP32 (`AttendRowFp32<true>`) and publishes an FP32 partial in the same layout, so the fallback also holds for the splits. |
 | | | | `0` | The CUDA-core `GroupedDecodeDynamicSparseAttentionKernel`, bit for bit as before. |
 | `ORT_DSA_DECODE_INT8_TC_TILES_PER_SPLIT` | `0` | `ORT_DSA_DECODE_INT8_TC=1` and the conditions above | `0` | Automatic: the smallest power-of-two number of 64-candidate tiles per split for which all `ceil(max_selected / 64) * rows * kv_heads` tiles fit one wave of resident CTAs (`rows = batch_size * sequence_length`; resident CTAs = SM count times the CTAs per SM that the kernel's shared-memory and register footprint allow, queried with `cudaOccupancyMaxActiveBlocksPerMultiprocessor`: 396 on an H200). The split count is `ceil(tiles / tiles_per_split)`, at most 32 and never more than the grouped decode workspace was sized for. |
 | | | | `N > 0` | A requested `N` tiles per split instead of the automatic choice. The 32-split cap, the workspace size and the even distribution of the tiles over the splits still apply, so the number of tiles of a split can exceed `N` (8192 candidates are 128 tiles: `N = 1` asks for 128 splits and runs 32 splits of 4 tiles). Used by the tests to force many or few splits. |
+
+The decode and prefill switches also cover an FP16 main cache with BF16 queries.
+`ORT_DSA_PREFILL_KERNEL=1` runs the prefill with `DynamicSparseAttentionFp16TcKernel<false, 64>`
+([dynamic_sparse_attention_prefill.cuh](../../../onnxruntime/contrib_ops/cuda/bert/dynamic_sparse_attention_prefill.cuh))
+and `ORT_DSA_DECODE_INT8_TC=1` runs the grouped decode with `DynamicSparseAttentionFp16TcKernel<true, kCandTile>`; the
+switch name keeps the INT8 spelling. The kernel gathers the FP16 K/V rows with `cp.async` into a two-buffer pipeline and
+uses FP16 `mma` with FP32 accumulation. The decode kernel is split over the candidate tiles with the partial layout of
+the INT8 kernel and the same merge kernel, and splits each probability tile into an FP16 high part plus an FP16 residual.
+`kCandTile` is 64, or 32 on GPUs with about 100 KB of shared memory per SM (SM 8.6, 8.9, 12.x), where two CTAs then stay
+resident. The row sum is kept per lane and reduced at the end, so the rescaling of the output accumulator after a new
+maximum depends on the running maximum only. With `ORT_DSA_DECODE_INT8_TC=0` the decode uses the CUDA-core grouped
+kernel and with `ORT_DSA_PREFILL_KERNEL=0` the generic prefill kernels.
 
 The decode time is not flat in the tiles per split: with too few splits the CTAs are long and SMs stay idle, with too
 many the grid spills into a second, partly filled wave. On an H200, 8 rows and 2048 candidates (16 pairs of row and KV
@@ -182,13 +197,13 @@ queries above the budget, as the second group of rows shows. The unit tests exer
 
 ### Rollout
 
-`ORT_DSA_PREFILL_INT8_TC` and `ORT_DSA_DECODE_INT8_TC` are opt-in and independent, so prefill and decode can be enabled
-one at a time. The end-to-end accuracy measured for an earlier revision of these kernels (MMLU-Pro, 2400 items,
+`ORT_DSA_PREFILL_INT8_TC` and `ORT_DSA_DECODE_INT8_TC` are enabled by default and independent, so prefill and decode
+can be disabled one at a time. The end-to-end accuracy measured for an earlier revision of these kernels (MMLU-Pro, 2400 items,
 pooled difference +0.08 percentage points, 95% confidence interval -0.60 to +0.77) predates the numerics described above
 and does not cover the final revision. The end-to-end timings in [Benchmark](#benchmark) are preliminary for the same
-reason. Making a switch the default needs paired accuracy runs of the final revision with that switch toggled alone,
-including long contexts, and a stated bound on the degradation. Packages that qualify the kernels enable them in their
-session options (`ep.cuda.dsa_prefill_int8_tc` and `ep.cuda.dsa_decode_int8_tc` set to `1`).
+reason. Paired accuracy runs of the final revision with each switch toggled alone, including long contexts, and a
+stated bound on the degradation are still outstanding. Packages that need the previous kernels disable them in their
+session options (`ep.cuda.dsa_prefill_int8_tc` and `ep.cuda.dsa_decode_int8_tc` set to `0`).
 
 ### Buffer alignment
 
@@ -202,8 +217,8 @@ buffer is misaligned:
 | INT8 grouped decode vector staging (`ORT_DSA_INT8_VECTOR_STAGING=1`) | `key_scale`, `value_scale`, `auxiliary_key`, `auxiliary_value`: 16 bytes; `present_key`, `present_value`: 8 bytes | Scalar per-channel staging (`kVectorizedStaging=false`). |
 | Floating-point grouped decode and grouped prefill | Each staged K/V row: 16 bytes (checked per row in the kernel) | Element-wise copy into shared memory. |
 | Tensor-core BF16 prefill (`ORT_DSA_PREFILL_KERNEL=1`) | `present_key`, `present_value`: 16 bytes (8 for INT8); `key_scale`, `value_scale`: 16 bytes; `output`: 4 bytes | Generic fused/split or grouped prefill kernels. |
-| Tensor-core INT8-cache prefill (opt-in, `ORT_DSA_PREFILL_INT8_TC=1`) | In addition to the row above: `present_key`, `present_value`: 16 bytes; `output`: 8 bytes | `DynamicSparseAttentionPrefillKernel<true>`. |
-| Tensor-core INT8-cache decode (opt-in, `ORT_DSA_DECODE_INT8_TC=1`) | `prepared_query`, `present_key`, `present_value`, `key_scale`, `value_scale`, attention workspace: 16 bytes | The CUDA-core grouped decode kernel. |
+| Tensor-core INT8-cache prefill (`ORT_DSA_PREFILL_INT8_TC=1`, the default) | In addition to the row above: `present_key`, `present_value`: 16 bytes; `output`: 8 bytes | `DynamicSparseAttentionPrefillKernel<true>` (generic fused/split kernels for FP16 queries). |
+| Tensor-core INT8-cache decode (`ORT_DSA_DECODE_INT8_TC=1`, the default) | `prepared_query`, `present_key`, `present_value`, `key_scale`, `value_scale`, attention workspace: 16 bytes | The CUDA-core grouped decode kernel. |
 
 Buffers allocated by ONNX Runtime are 256-byte aligned, so only IOBinding with offset buffers takes a
 fallback. The `*MisalignedBuffers_CUDA` tests cover each case.
@@ -219,7 +234,7 @@ only as fallbacks:
 | `ORT_DSA_INT8_VECTOR_STAGING=0` | about +0.3 ms (+2%) slower |
 | `ORT_DSA_SHARED_SCALE_MERGE=0` | about +0.05 to +0.1 ms (+0.3 to 0.5%) slower |
 
-The INT8 tensor-core kernels (opt-in, see [Rollout](#rollout)) are measured at the operator level with
+The INT8 tensor-core kernels (enabled by default, see [Rollout](#rollout)) are measured at the operator level with
 [benchmark_dynamic_sparse_attention.py](../../../onnxruntime/test/python/transformers/benchmark_dynamic_sparse_attention.py)
 against the kernels that they replace (the BF16-dequantizing prefill and the CUDA-core grouped decode). The script builds
 a single-node `DynamicSparseAttention` model per case (24 query / 2 KV heads, head size 256, INT8 cache, scale 1/16,
@@ -277,7 +292,7 @@ confidence intervals and have not been reproduced for the current revision of th
 [Rollout](#rollout)). A shorter speculative-decoding cycle is not better user-visible throughput by itself: the accepted
 tokens per cycle and the time per accepted token were not measured.
 
-`ORT_DSA_PREFILL_INT8_TC=0` and `ORT_DSA_DECODE_INT8_TC=0` (the defaults) run the previous kernels exactly. The tests
+`ORT_DSA_PREFILL_INT8_TC=0` and `ORT_DSA_DECODE_INT8_TC=0` run the previous kernels exactly. The tests
 `Int8CachePrefillTensorCoreKernel_CUDA` and `Int8CacheDecodeTensorCoreKernel_CUDA` compare the tensor-core kernels with a
 reference over head counts, candidate counts, splits and invalid indices; `Int8DecodeQueryBeyondHalfRange_CUDA` covers
 the FP32 fallback of the splits, `Int8TensorCoreDecodeTilesPerSplitCaps_CUDA` the split caps, and
@@ -288,3 +303,75 @@ listed under [Numerics and fallbacks](#numerics-and-fallbacks) the guards.
 
 The corresponding indexer switch results are in
 [../packed_sparse_attention_indexer.md](../packed_sparse_attention_indexer.md#benchmark).
+
+## Host-mapped KV streaming and on-GPU CLOCK hot cache
+
+Session option `ep.cuda.dsa_kv_hot_cache_tokens` (environment override `ORT_DSA_KV_HOT_CACHE_TOKENS`, default `0`) enables
+bit-exact sparse KV streaming when a layer's in-place `past_key` / `past_value` buffers reside in pinned, device-mapped
+host memory (`cudaHostAllocMapped`) and `cache_capacity > hot_cache_tokens` (`batch_size == 1`, `selected_kv_source == "main"`).
+Layers whose `past_key` buffer resides in device VRAM (`cudaMemoryTypeDevice`, queried once outside CUDA graph capture)
+automatically bypass the streaming path with zero memory or launch overhead, allowing hybrid per-layer placement.
+
+- **Decode (`sequence_length <= 8`, CUDA-graph capturable)**: Each streamed layer owns a fixed-address VRAM hot pool of
+  `n_slots` 4-token blocks (`n_slots >= 8 * (ceil(max_selected / 4) + 2)` when `max_selected >= 512`, i.e. `>= 4,112`
+  blocks = `16,448` tokens for `S = 8, max_selected = 2048` so an 8-row speculative verification step cannot overflow)
+  and a residency map (`page_table[block] -> slot` or `-1`). `DsaKvHotResolveKernel` marks newly appended blocks and all
+  selected candidate blocks, selects victims via a parallel CLOCK second-chance sweep without evicting current-epoch
+  slots, and self-resets in-graph when `dest_start == 0` or `dest_start <= prev_dest_start`. `DsaKvHotCopyKernel` streams
+  only missed blocks with pre-existing committed tokens (`4 * b < dest_start`) over PCIe into VRAM slots; `AppendKvKernel`
+  writes newly appended rows to both VRAM hot slots and the authoritative host cache; attention kernels translate
+  `raw_idx -> (page_table[raw_idx >> 2] << 2) | (raw_idx & 3)` and execute unchanged in VRAM.
+- **Prefill (`sequence_length > 8`, eager)**: A ref-counted per-device single-layer VRAM staging buffer
+  (`SharedDsaPrefillStagePool`) marks and compacts only prefix blocks referenced by `selected_indices` (plus any
+  unaligned `pos >> 2` boundary block), copies those blocks from mapped host memory, appends the chunk in VRAM, writes
+  the appended span out via coalesced 16-byte stores, runs the tensor-core prefill kernel in VRAM, and pre-warms the
+  layer's hot cache via VRAM-to-VRAM copy before decode begins.
+- **Telemetry**: Setting `ORT_DSA_KV_STREAM_LOG=1` (or `ORT_QMOE_SHARED_RESIDENT_LOG=1`) logs per-layer hot-cache lookups,
+  PCIe H2D block misses, hit rate, prefill staged blocks, and overflow status on session teardown.
+
+## Runtime dynamic KV formats (`k8v4`, `nvfp4_g16`, `k4v4_cptc`, `k4v2_cptc`, `k2v2_cptc`)
+
+`DynamicSparseAttention` on CUDA (`attention_mode="selected_only"`, `selected_kv_source="main"`,
+`head_size in {32, 64, 128, 256}`) runs these formats when its `k_cache_format` / `v_cache_format` attributes, cache
+types, and side planes carry them; `python -m onnxruntime.tools.kv_cache_format_variant --kv-format <preset>` writes
+them into an exported model. Dynamic KV formats require device-resident caches (host-mapped KV streaming is not used).
+
+| Preset (alias) | Key storage (`D = 256`) | Value storage (`D = 256`) | Side plane (`D = 256`) | Recent window | Bytes / token (`10L, Hkv=2`) |
+| :--- | :--- | :--- | :--- | :--- | ---: |
+| `k8v4` (`fp8k_nvfp4v`) | `fp8e4m3 [..., 256]` + Hadamard | `uint8 [..., 128]` (NVFP4 E2M1) + Hadamard | K: `fp16 [..., 1]`, V: `uint8 [..., 16]` | none | `8,040 B` |
+| `nvfp4_g16` | `uint8 [..., 128]` (NVFP4 E2M1) + Hadamard | `uint8 [..., 128]` (NVFP4 E2M1) + Hadamard | K/V: `uint8 [..., 16]` (FP8 G16) | none | `5,760 B` |
+| `k4v4_cptc` | `uint8 [..., 128]` (`L=10, b=4` CPTC) + RHT | `uint8 [..., 128]` (`L=10, b=4` CPTC) + RHT | K/V: `uint8 [..., 12]` (16-tok BMS) | `128,256,224,kv,bf16` | `5,600 B` |
+| `k4v2_cptc` | `uint8 [..., 128]` (`L=10, b=4` CPTC) + RHT | `uint8 [..., 64]` (`L=10, b=2` CPTC) + RHT | K/V: `uint8 [..., 12]` (16-tok BMS) | `128,256,224,kv,bf16` | `4,320 B` |
+| `k2v2_cptc` | `uint8 [..., 64]` (`L=10, b=2` CPTC) + RHT | `uint8 [..., 64]` (`L=10, b=2` CPTC) + RHT | K/V: `uint8 [..., 12]` (16-tok BMS) | `128,256,224,kv,bf16` | `3,040 B` |
+
+### SealKV CPTC (`k4v4_cptc` / `k4v2_cptc` / `k2v2_cptc`) pipeline
+
+Implemented in [dynamic_sparse_attention_cptc.cuh](../../../onnxruntime/contrib_ops/cuda/bert/dynamic_sparse_attention_cptc.cuh)
+and [kv_cache_codecs.cuh](../../../onnxruntime/contrib_ops/cuda/bert/kv_cache_codecs.cuh) following
+*SealKV: Accurate Low-Bit KV Compression for Faster LLM Inference* (`arXiv:2612.02036`):
+
+1. **Seed-0 Randomized Hadamard Transform (RHT):** Balanced sign mask + normalized Sylvester Hadamard over `head_size`
+   applied to K/V before sealing and to Q once per CTA; a single inverse RHT is applied to the attention output.
+2. **BF16 Recent Window (the pair's `|window=128,256,224,kv,bf16` segment, set by the CPTC presets):** Kernel-private device buffers
+   (`DsaCptcDenseCacheState`) keep the first `128` sink tokens and a `256`-token ring buffer in rotated BF16. Blocks of
+   `16` tokens are sealed once `total_length - 224` advances past a 16-token boundary. Prefill attends to the current
+   chunk before sealing it, so a shared block mean cannot expose future tokens. For now, the private window requires
+   eager execution, both present-cache outputs, and in-place K/V and side-plane bindings. Start all rows at position
+   zero when rebinding or resizing the cache; do not interleave logical caches or reorder live rows in place.
+   Row lifecycle checks run on the device (`DsaCptcPreflightKernel`) against a per-row committed length and
+   `sealed_end`, so a step never synchronizes with the host. A rejected row (for example a rollback into sealed rows)
+   leaves its cache and window unchanged, gets NaN output, and reports code 11 through `validation_status`; strict
+   validation turns it into an `INVALID_ARGUMENT` status before any row is updated.
+3. **Block-Mean Subtraction (BMS) + `L=10` Circular Viterbi Sealing:** Each 16-token block stores 16 FP16 residual scales
+   (`32 B`), a shared per-channel INT4 offset-binary mean (`128 B` at `D = 256`), and an FP16 mean scale + flag (`4 B`),
+   padded to `192 B` (`12 B/row`) so `cache_capacity % 4 == 0` keeps every block 16-byte aligned. Residuals are encoded
+   via FP16 `__half2` SIMD centered-boundary tail-biting Viterbi over the fixed `L = 10` (`a0 = 0x39C0`, `a1 = 0x4E00`,
+   E2M5 bias-1) 1,024-entry Gaussian codebook (`DsaCptcSealBlocksKernel` for `b = 4`, dual-role single-launch
+   `DsaCptcSealBlocks2BitKernel` for `b = 2` on V or both K and V, with automatic 2-warp fallback on SM75 64 KiB opt-in
+   shared memory).
+4. **BF16 Tensor-Core Attention & Fallback:** On SM80+ with an SM80+ kernel image, `head_size == 256`, `BFloat16` activations, `head_sink == nullptr`,
+   `smooth_softmax == 0`, and `cache_capacity % 4 == 0`, `DynamicSparseAttentionCptcTcKernel<kSplitK, kKBits, kVBits>`
+   executes BF16 `m16n8k16` prefill (`kCandTile = 64`) and split-K decode (`kCandTile = 32`) with warp-0 run-length
+   deduplicated factored BMS means, fused per-token residual scales, and 4× bank-replicated 32-bit LUT + IMAD packing
+   (`PackBf16Imad`). Setting `ORT_DSA_DYNAMIC_KV_REF=1` (or using non-256 `head_size`, FP16/FP32 activations, or
+   `head_sink`, or an older PTX image) dispatches to the exact FP32 `DsaCptcReferenceKernel`.

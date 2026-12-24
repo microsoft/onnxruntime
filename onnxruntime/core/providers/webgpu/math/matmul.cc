@@ -78,8 +78,9 @@ class MatMulZeroKProgram final : public Program<MatMulZeroKProgram> {
         "output", ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
     shader.AdditionalImplementation()
         << GetActivationDeclaration(activation_, "output_value_t", "output_element_t");
+    const ShaderVariableHelper* bias_var = nullptr;
     if (has_bias_) {
-      shader.AddInput("bias", ShaderUsage::UseValueTypeAlias);
+      bias_var = &shader.AddInput("bias", ShaderUsage::UseValueTypeAlias);
     }
     shader.MainFunctionBody()
         << shader.GuardAgainstOutOfBoundsWorkgroupSizes("uniforms.output_size")
@@ -87,7 +88,7 @@ class MatMulZeroKProgram final : public Program<MatMulZeroKProgram> {
     if (has_bias_) {
       const char* index = bias_is_scalar_ ? "0" : is_channels_last_ ? "global_idx % uniforms.N"
                                                                     : "(global_idx / uniforms.N) % uniforms.M";
-      shader.MainFunctionBody() << "value = output_value_t(bias[" << index << "]);\n";
+      shader.MainFunctionBody() << "value = output_value_t(" << bias_var->GetByOffset(index) << ");\n";
     }
     shader.MainFunctionBody()
         << GetActivationSnippet(activation_, "output_value_t", "output_element_t")
@@ -110,14 +111,14 @@ class MatMulZeroKProgram final : public Program<MatMulZeroKProgram> {
 
 }  // namespace
 
-static std::string CalcResult(int64_t components, int64_t a_components, int64_t output_number) {
+static std::string CalcResult(const ShaderVariableHelper& a, const ShaderVariableHelper& b, int64_t components, int64_t a_components, int64_t output_number) {
   std::ostringstream oss;
   oss << "var a_data: a_value_t;\n";
   for (int i = 0; i < a_components; ++i) {
-    oss << "let b_data" << i << " = b[(b_offset + (k + " << i << ") * uniforms.N + col) / " << components << "];\n";
+    oss << "let b_data" << i << " = " << b.GetByOffset(MakeStringWithClassicLocale("(b_offset + (k + ", i, ") * uniforms.N + col) / ", components)) << ";\n";
   }
   for (int i = 0; i < output_number; ++i) {
-    oss << "a_data = a[(a_offset + (row + " << i << ") * uniforms.K + k) / " << a_components << "];\n";
+    oss << "a_data = " << a.GetByOffset(MakeStringWithClassicLocale("(a_offset + (row + ", i, ") * uniforms.K + k) / ", a_components)) << ";\n";
 
     for (int j = 0; j < a_components; j++) {
       oss << "values[" << i << "] = fma(b_value_t(a_data" << (a_components == 1 ? "" : "[" + std::to_string(j) + "]") << "), b_data" << j << ", values[" << i << "]);\n";
@@ -129,6 +130,7 @@ static std::string CalcResult(int64_t components, int64_t a_components, int64_t 
 Status MatMulNaiveProgram::GenerateShaderCode(ShaderHelper& shader) const {
   const ShaderVariableHelper* a = nullptr;
   const ShaderVariableHelper* b = nullptr;
+  const ShaderVariableHelper* bias_var = nullptr;
   int a_components = 1;
   if (!is_zero_k_) {
     a = &shader.AddInput("a", ShaderUsage::UseUniform | ShaderUsage::UseIndicesTypeAlias |
@@ -141,10 +143,10 @@ Status MatMulNaiveProgram::GenerateShaderCode(ShaderHelper& shader) const {
 
   std::string process_bias;
   if (has_bias_) {
-    shader.AddInput("bias", ShaderUsage::UseUniform);
+    bias_var = &shader.AddInput("bias", ShaderUsage::UseUniform);
     process_bias = is_channels_last_
-                       ? "value += output_value_t(bias[col / " + std::to_string(components) + "]);"
-                       : "value += output_value_t(bias[row + i]);";
+                       ? "value += output_value_t(" + bias_var->GetByOffset("col / " + std::to_string(components)) + ");"
+                       : "value += output_value_t(" + bias_var->GetByOffset("row + i") + ");";
   }
 
   std::string apply_activation = GetActivationSnippet(activation_, "output_value_t", "output_element_t");
@@ -175,7 +177,7 @@ Status MatMulNaiveProgram::GenerateShaderCode(ShaderHelper& shader) const {
                               << b->IndicesSet("b_indices", b->Rank() - 1, 0) << "\n"
                               << "let b_offset = " << b->IndicesToOffset("b_indices") << " * " << components << ";\n"
                               << "for (var k: u32 = 0u; k < uniforms.K; k = k + " << a_components << ") {\n"
-                              << CalcResult(components, a_components, output_number_) << "\n"
+                              << CalcResult(*a, *b, components, a_components, output_number_) << "\n"
                               << "}\n";
   }
   shader.MainFunctionBody() << "for (var i = 0u; i < " << output_number_ << "u; i++) {\n"
@@ -551,6 +553,7 @@ Status MatMulComputeDispatcher::Compute(ComputeContext& context,
   selection_params.adapter_architecture = context.AdapterInfo().architecture;
   selection_params.a_data_type = a->GetElementType();
   selection_params.b_data_type = b->GetElementType();
+  selection_params.use_f32_accumulation = requires_fp32_accumulation;
   selection_params.can_use_subgroup_matrix = can_use_subgroup_matrix;
   selection_params.can_run_gemv = can_run_gemv;
   selection_params.has_subgroup_capability = has_subgroup_capability;

@@ -77,8 +77,6 @@ jobs:
       DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
       setVcvars: true
       ALLOW_RELEASED_ONNX_OPSET_ONLY: '0'
-      AZCOPY_AUTO_LOGIN_TYPE: MSI
-      AZCOPY_MSI_CLIENT_ID: d712a4c7-a0cf-4e87-af75-31510eba0a8e
     runs-on: [ort-github-win-16-amd-scus-ss]
     timeout-minutes: 300
     steps:
@@ -112,10 +110,10 @@ jobs:
         run: python -m unittest discover -s tools\ci_build -p test_generate_documentation.py -v
         shell: pwsh
 
-      - name: Download CUDA SDK v12.8
+      - name: Copy CUDA SDK v12.8 from runner image cache
         working-directory: ${{ runner.temp }}
         run: |
-          azcopy.exe cp --recursive "https://lotusscus.blob.core.windows.net/models/cuda_sdk/v12.8" .
+          Copy-Item -Path "C:\local\cuda_sdk\v12.8" -Destination . -Recurse -Force
           dir
         shell: pwsh
 
@@ -282,8 +280,6 @@ jobs:
     timeout-minutes: 300
     env:
       ALLOW_RELEASED_ONNX_OPSET_ONLY: '0'
-      AZCOPY_AUTO_LOGIN_TYPE: MSI
-      AZCOPY_MSI_CLIENT_ID: d712a4c7-a0cf-4e87-af75-31510eba0a8e
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -327,10 +323,10 @@ jobs:
             throw "Expected exactly one documentation runtime wheel, found $($wheels.Count)."
           }
 
-      - name: Download CUDA SDK v12.8
+      - name: Copy CUDA SDK v12.8 from runner image cache
         working-directory: ${{ runner.temp }}
         run: |
-          azcopy.exe cp --recursive "https://lotusscus.blob.core.windows.net/models/cuda_sdk/v12.8" .
+          Copy-Item -Path "C:\local\cuda_sdk\v12.8" -Destination . -Recurse -Force
           dir
         shell: pwsh
 
