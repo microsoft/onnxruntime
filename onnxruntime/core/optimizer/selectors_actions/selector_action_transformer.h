@@ -139,7 +139,9 @@ class SelectorActionTransformer : public GraphTransformer {
  public:
   gsl::span<const std::string_view> GetRequiredOpTypes() const override { return required_op_types_; }
 
-  bool CanPreFilterByCompatibleExecutionProviders() const override { return true; }
+  bool CanPreFilterByCompatibleExecutionProviders() const override {
+    return !std::holds_alternative<SatRuntimeOptimizationLoadContext>(apply_context_);
+  }
 
  private:
   Status ApplyImpl(Graph& graph, bool& modified, int graph_level, const logging::Logger& logger) const override;

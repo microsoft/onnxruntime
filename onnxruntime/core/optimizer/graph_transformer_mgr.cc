@@ -16,18 +16,33 @@ namespace onnxruntime {
 
 namespace {
 struct GraphOpEpSummary {
+  bool has_unassigned_node = false;
   InlinedHashSet<std::string> present_eps;
   InlinedHashSet<std::string> present_op_types;
 
   void Clear() {
+    has_unassigned_node = false;
     present_eps.clear();
     present_op_types.clear();
   }
 };
 
+bool ContainsKey(const InlinedHashSet<std::string>& set, std::string_view key) {
+#if !defined(DISABLE_ABSEIL)
+  return set.contains(key);
+#else
+  return set.contains(std::string(key));
+#endif
+}
+
 void CollectGraphOpEpSummary(const Graph& graph, GraphOpEpSummary& summary) {
   for (const auto& node : graph.Nodes()) {
-    summary.present_eps.insert(node.GetExecutionProviderType());
+    const auto& ep = node.GetExecutionProviderType();
+    if (ep.empty()) {
+      summary.has_unassigned_node = true;
+    } else {
+      summary.present_eps.insert(ep);
+    }
     summary.present_op_types.insert(node.OpType());
     if (node.ContainsSubgraph()) {
       for (const auto& entry : node.GetAttributeNameToSubgraphMap()) {
@@ -39,13 +54,13 @@ void CollectGraphOpEpSummary(const Graph& graph, GraphOpEpSummary& summary) {
   }
 }
 
-bool HasCompatibleEp(const InlinedHashSet<std::string>& present_eps,
+bool HasCompatibleEp(const GraphOpEpSummary& summary,
                      const InlinedHashSet<std::string_view>& compatible_eps) {
-  if (compatible_eps.empty() || present_eps.contains(std::string{})) {
+  if (compatible_eps.empty() || summary.has_unassigned_node) {
     return true;
   }
   return std::any_of(compatible_eps.begin(), compatible_eps.end(),
-                     [&present_eps](std::string_view ep) { return present_eps.contains(std::string(ep)); });
+                     [&summary](std::string_view ep) { return ContainsKey(summary.present_eps, ep); });
 }
 
 bool NeedsGraphSummary(const GraphTransformer& transformer) {
@@ -56,7 +71,7 @@ bool NeedsGraphSummary(const GraphTransformer& transformer) {
 
 bool ShouldSkipTransformer(const GraphTransformer& transformer, const GraphOpEpSummary& summary) {
   if (transformer.CanPreFilterByCompatibleExecutionProviders() &&
-      !HasCompatibleEp(summary.present_eps, transformer.GetCompatibleExecutionProviders())) {
+      !HasCompatibleEp(summary, transformer.GetCompatibleExecutionProviders())) {
     return true;
   }
   const auto required_ops = transformer.GetRequiredOpTypes();
@@ -64,7 +79,7 @@ bool ShouldSkipTransformer(const GraphTransformer& transformer, const GraphOpEpS
     return false;
   }
   return std::none_of(required_ops.begin(), required_ops.end(),
-                      [&summary](std::string_view op) { return summary.present_op_types.contains(std::string(op)); });
+                      [&summary](std::string_view op) { return ContainsKey(summary.present_op_types, op); });
 }
 }  // namespace
 
