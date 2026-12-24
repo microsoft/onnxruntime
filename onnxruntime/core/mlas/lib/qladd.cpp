@@ -54,7 +54,7 @@ MlasQLinearAddKernelRawHelper(
         }
         float ValueC = (ValueA + ValueB) / ScaleC;
         ValueC = std::min(std::max(ValueC, MinimumValue), MaximumValue);
-        OutputC[n] = (DataType)(int32_t)std::nearbyintf(ValueC + ZeroPointC);
+        OutputC[n] = static_cast<DataType>(static_cast<int32_t>(std::nearbyintf(ValueC)) + ZeroPointC);
     }
 }
 
@@ -368,7 +368,8 @@ MlasQLinearAddKernelHelper(
     const float ScaleRatio_BC = ScaleB / ScaleC;
     const auto VectorScaleRatio_AC = MlasBroadcastFloat32x4(ScaleRatio_AC);
     const auto VectorScaleRatio_BC = MlasBroadcastFloat32x4(ScaleRatio_BC);
-    auto VectorFixedPart = MlasBroadcastFloat32x4((float)ZeroPointC - (ScaleRatio_AC * ZeroPointA + ScaleRatio_BC * ZeroPointB));
+    const auto VectorZeroPointC = _mm_set1_epi16(static_cast<int16_t>(ZeroPointC));
+    auto VectorFixedPart = MlasBroadcastFloat32x4(-(ScaleRatio_AC * ZeroPointA + ScaleRatio_BC * ZeroPointB));
 
     MLAS_FLOAT32X4 va_lo, va_hi, vb_lo, vb_hi;
     if (IsScalarB) {
@@ -399,7 +400,7 @@ MlasQLinearAddKernelHelper(
             r_lo = _mm_cvtps_epi32(_mm_add_ps(_mm_add_ps(VectorFixedPart, _mm_mul_ps(va_lo, VectorScaleRatio_AC)), _mm_mul_ps(vb_lo, VectorScaleRatio_BC)));
             r_hi = _mm_cvtps_epi32(_mm_add_ps(_mm_add_ps(VectorFixedPart, _mm_mul_ps(va_hi, VectorScaleRatio_AC)), _mm_mul_ps(vb_hi, VectorScaleRatio_BC)));
         }
-        const auto vc_i16x8 = _mm_packs_epi32(r_lo, r_hi);
+        const auto vc_i16x8 = _mm_adds_epi16(_mm_packs_epi32(r_lo, r_hi), VectorZeroPointC);
         MLAS_INT32X4 vc = MlasPackS16_128<DataType>(vc_i16x8, vc_i16x8);
 
         N -= 8;
@@ -432,7 +433,7 @@ MlasQLinearAddKernelHelper(
             r_lo = _mm_cvtps_epi32(_mm_add_ps(_mm_add_ps(VectorFixedPart, _mm_mul_ps(va_lo, VectorScaleRatio_AC)), _mm_mul_ps(vb_lo, VectorScaleRatio_BC)));
             r_hi = _mm_cvtps_epi32(_mm_add_ps(_mm_add_ps(VectorFixedPart, _mm_mul_ps(va_hi, VectorScaleRatio_AC)), _mm_mul_ps(vb_hi, VectorScaleRatio_BC)));
         }
-        const auto vc_i16x8 = _mm_packs_epi32(r_lo, r_hi);
+        const auto vc_i16x8 = _mm_adds_epi16(_mm_packs_epi32(r_lo, r_hi), VectorZeroPointC);
         MLAS_INT32X4 vc = MlasPackS16_128<DataType>(vc_i16x8, vc_i16x8);
 
         if (N & 4) {
