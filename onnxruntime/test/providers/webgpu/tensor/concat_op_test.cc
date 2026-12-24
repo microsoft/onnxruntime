@@ -169,6 +169,41 @@ TEST(ConcatOpTest, Concat_inner_axis_int64_webgpu) {
       .RunWithConfig();
 }
 
+TEST(ConcatOpTest, Concat3D_inner_axis_exceed_maxStorageBuffersPerShaderStage_batched_rows) {
+  // maxStorageBuffersPerShaderStage==8: nine inputs force a second dispatch batch with a nonzero
+  // base_channel, while multiple outer rows exercise the full output-row stride.
+  OpTester test("Concat");
+  test.AddAttribute("axis", int64_t{2});
+  const std::vector<int64_t> widths{4, 8, 4, 8, 4, 8, 4, 8, 4};
+  constexpr int32_t kRows = 6;
+  std::vector<std::vector<int32_t>> inputs;
+  inputs.reserve(widths.size());
+  int64_t total_width = 0;
+  for (int64_t i = 0; i < static_cast<int64_t>(widths.size()); ++i) {
+    std::vector<int32_t> data;
+    data.reserve(kRows * widths[i]);
+    for (int32_t row = 0; row < kRows; ++row) {
+      for (int32_t c = 0; c < widths[i]; ++c) {
+        data.push_back(static_cast<int32_t>(i) * 1000 + row * 100 + c);
+      }
+    }
+    const std::string name = "input" + std::to_string(i + 1);
+    test.AddInput<int32_t>(name.c_str(), {2, 3, widths[i]}, data);
+    inputs.push_back(std::move(data));
+    total_width += widths[i];
+  }
+  std::vector<int32_t> output;
+  output.reserve(kRows * total_width);
+  for (int32_t row = 0; row < kRows; ++row) {
+    for (size_t i = 0; i < widths.size(); ++i) {
+      const auto begin = inputs[i].begin() + row * widths[i];
+      output.insert(output.end(), begin, begin + widths[i]);
+    }
+  }
+  test.AddOutput<int32_t>("concat_result", {2, 3, total_width}, output);
+  test.Run();
+}
+
 TEST(ConcatOpTest, Concat4D_inner_axis_mixed_channels) {
   OpTester test("Concat");
   test.AddAttribute("axis", int64_t{3});
