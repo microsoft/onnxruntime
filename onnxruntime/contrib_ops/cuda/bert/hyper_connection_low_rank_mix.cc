@@ -7,6 +7,7 @@
 #include <type_traits>
 
 #include "contrib_ops/cpu/hyper_connection_helper.h"
+#include "contrib_ops/cuda/bert/hyper_connection_lazy_norm_sm90.h"
 #include "contrib_ops/cuda/bert/hyper_connection_low_rank_mix_impl.h"
 #include "contrib_ops/cuda/quantization/q8_prefill_weight_range.h"
 #include "contrib_ops/cuda/moe/decode_l2_prefetch.h"
@@ -66,6 +67,15 @@ HyperConnectionLowRankMix<T>::HyperConnectionLowRankMix(const OpKernelInfo& info
       fused_up_cfg.empty()
           ? onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_HC8_FUSED_UP_PREFILL", 0) != 0
           : fused_up_cfg == "1";
+  // The lazy pre-norm prefill of SM 9.0 fuses the norm and the pre-mix into BF16 GEMMs over the hc8 weights. It rounds
+  // fewer intermediates than the cuBLAS path and is faster than it and than the fused INT8 up path, so it is on by
+  // default and precedes both: session config ep.cuda.hyper_connection_lazy_norm ("0" or "1"), else ORT_HC_LAZY_NORM.
+  const std::string lazy_norm_cfg = info.GetConfigOptions().GetConfigOrDefault("ep.cuda.hyper_connection_lazy_norm", "");
+  ORT_ENFORCE(lazy_norm_cfg.empty() || lazy_norm_cfg == "0" || lazy_norm_cfg == "1",
+              "ep.cuda.hyper_connection_lazy_norm must be \"0\" or \"1\", got \"", lazy_norm_cfg, "\"");
+  enable_lazy_norm_ = lazy_norm_cfg.empty()
+                          ? onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_HC_LAZY_NORM", 1) != 0
+                          : lazy_norm_cfg == "1";
   // On SM120+ the W8A8 prefill also quantizes the normalized streams to INT8 (down GEMM, PreMix, and injection), so it
   // is opt-in on top of the fused up path: kOrtSessionOptionsCudaHc8W8A8DownPrefill ("0" or "1"), else
   // ORT_HC8_W8A8_DOWN_PREFILL (default off).
@@ -308,6 +318,23 @@ Status HyperConnectionLowRankMix<T>::ComputeInternal(OpKernelContext* context) c
   }
 
   const size_t rows = static_cast<size_t>(params.rows);
+
+#if defined(COMPILE_HOPPER_TMA_GEMMS)
+  if constexpr (std::is_same_v<T, BFloat16>) {
+    if (enable_lazy_norm_ && aligned && aligned16(tensors.pre_output) && aligned16(tensors.post_gate) &&
+        tensors.down_q8 != nullptr && tensors.up_q8 != nullptr && CanUseHyperConnectionLazyNorm(device_prop, config)) {
+      if (has_prologue && tensors.streams_out == nullptr) {
+        // The up kernel reads the post-mixed streams back.
+        streams_scratch = GetScratchBuffer<T>(rows * static_cast<size_t>(features), GetComputeStream(context));
+        tensors.streams_out = reinterpret_cast<CudaT*>(streams_scratch.get());
+      }
+      auto lazy_scratch =
+          GetScratchBuffer<uint8_t>(HyperConnectionLazyNormScratchBytes(config), GetComputeStream(context));
+      return CUDA_CALL(
+          LaunchHyperConnectionLazyNorm(device_prop, Stream(context), config, tensors, lazy_scratch.get()));
+    }
+  }
+#endif
 
   // Fused INT8 TC (m16n8k32) hc8 up + PreMix + InjectPostGate (and SM120+ W8A8 INT8 TC hc8 down):
   // avoids dequantizing down_q8/up_q8, eliminates the [rows, 4*H] up DRAM round-trip, and is 100% deterministic.
