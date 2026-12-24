@@ -261,6 +261,61 @@ __global__ void __launch_bounds__(kThreads, 1024 / kThreads) SandwichNormRows(co
   }
 }
 
+// The same computation for rows too wide for the register-resident kernels: every phase reads the row again, one
+// element at a time, so any width and alignment works.
+template <typename T, int kThreads>
+__global__ void __launch_bounds__(kThreads) SandwichNormWide(const T* __restrict__ residual,
+                                                             const T* __restrict__ update,
+                                                             const float* __restrict__ scale,
+                                                             const float* __restrict__ post_scale,
+                                                             T* __restrict__ output,
+                                                             T* __restrict__ residual_out, int hidden,
+                                                             float epsilon, float post_epsilon) {
+  using BlockReduce = cub::BlockReduce<float, kThreads>;
+  __shared__ typename BlockReduce::TempStorage temp_storage;
+  __shared__ float inv_post;
+  __shared__ float inv_pre;
+  const int64_t base = static_cast<int64_t>(blockIdx.x) * hidden;
+
+  if (update != nullptr) {
+    float sum_sq = 0.0f;
+    for (int64_t i = threadIdx.x; i < hidden; i += kThreads) {
+      const float u = to_float<T>(update[base + i]);
+      sum_sq += u * u;
+    }
+    const float total = BlockReduce(temp_storage).Sum(sum_sq);
+    if (threadIdx.x == 0) {
+      inv_post = rsqrtf(total / hidden + post_epsilon);
+    }
+    __syncthreads();
+  }
+  const auto rounded_residual = [&](int64_t i) {
+    const float r = to_float<T>(residual[base + i]);
+    if (update == nullptr) {
+      return r;
+    }
+    const float normed = to_float<T>(from_float<T>(to_float<T>(update[base + i]) * inv_post * post_scale[i]));
+    return to_float<T>(from_float<T>(r + normed));
+  };
+  float sum_sq = 0.0f;
+  for (int64_t i = threadIdx.x; i < hidden; i += kThreads) {
+    const float r = rounded_residual(i);
+    sum_sq += r * r;
+  }
+  const float total = BlockReduce(temp_storage).Sum(sum_sq);
+  if (threadIdx.x == 0) {
+    inv_pre = rsqrtf(total / hidden + epsilon);
+  }
+  __syncthreads();
+  for (int64_t i = threadIdx.x; i < hidden; i += kThreads) {
+    const float r = rounded_residual(i);
+    output[base + i] = from_float<T>(r * inv_pre * scale[i]);
+    if (residual_out != nullptr) {
+      residual_out[base + i] = from_float<T>(r);
+    }
+  }
+}
+
 template <typename T, int ILP, int kThreads>
 Status LaunchWithVpt(cudaStream_t stream, int vpt, const T* residual, const T* update, const float* scale,
                      const float* post_scale, T* output, T* residual_out, int rows, int hidden, float epsilon,
@@ -287,11 +342,8 @@ Status LaunchWithVpt(cudaStream_t stream, int vpt, const T* residual, const T* u
     SANDWICH_NORM_LAUNCH(2)
   } else if (vpt <= 4) {
     SANDWICH_NORM_LAUNCH(4)
-  } else if (vpt <= 8) {
-    SANDWICH_NORM_LAUNCH(8)
   } else {
-    return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED, "SandwichNorm: hidden size ", hidden,
-                           " is too large for the register-resident kernel.");
+    SANDWICH_NORM_LAUNCH(8)
   }
 #undef SANDWICH_NORM_LAUNCH
 #undef SANDWICH_NORM_LAUNCH_KERNEL
@@ -311,6 +363,12 @@ Status LaunchWithIlp(cudaStream_t stream, const T* residual, const T* update, co
   if (vecs <= 256 * 8) {
     return LaunchWithVpt<T, ILP, 256>(stream, (vecs + 255) / 256, residual, update, scale, post_scale, output,
                                       residual_out, rows, hidden, epsilon, post_epsilon, allow_pdl, streaming);
+  }
+  if (vecs > 1024 * 8) {
+    constexpr int kThreads = 256;
+    SandwichNormWide<T, kThreads><<<rows, kThreads, 0, stream>>>(
+        residual, update, scale, post_scale, output, residual_out, hidden, epsilon, post_epsilon);
+    return CUDA_CALL(cudaGetLastError());
   }
   return LaunchWithVpt<T, ILP, 1024>(stream, (vecs + 1023) / 1024, residual, update, scale, post_scale, output,
                                      residual_out, rows, hidden, epsilon, post_epsilon, allow_pdl, streaming);
