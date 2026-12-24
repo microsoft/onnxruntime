@@ -23,13 +23,14 @@ and ``onnxruntime/contrib_ops/webgpu`` without committing generated snapshots:
 4. When a C++20 compiler is available, the generated ``index.h`` and
    ``index_impl.h`` pass a lightweight syntax/type check against mock
    ``ShaderHelper`` / ``ShaderVariableHelper`` stubs, and the compiler's
-   actual included-file list (MSVC ``/showIncludes``, GCC/Clang ``-H``) must
-   match the exact generated file set.
+   actual included-file list (MSVC ``/sourceDependencies``, GCC/Clang ``-H``)
+   must match the exact generated file set.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -61,7 +62,6 @@ _CPP_COMMENT_OR_STRING_RE = re.compile(r"//[^\n]*|/\*[\s\S]*?\*/|\"(?:\\.|[^\"\\
 _STR_TABLE_DEF_RE = re.compile(r"^constexpr const char\* __str_(\d+) = .*;$", re.MULTILINE)
 _INCLUDE_WITH_SHA256_RE = re.compile(r'^(#include "([^"]+)")  // ([0-9a-f]{64})$')
 _GCC_INCLUDE_LINE_RE = re.compile(r"^\.+\s+(.+)$")
-_MSVC_INCLUDE_LINE_RE = re.compile(r"^[^:(\\/]+[:\uff1a]\s*[^:(\\/\d]+[:\uff1a]\s+(.+)$")
 _BACKDATE_NS = 10_000_000_000  # 10s shift so spurious rewrites cannot hide in coarse mtime ticks.
 _SYNTAX_CHECK_TIMEOUT_SECS = 120
 
@@ -266,21 +266,17 @@ def _strip_cpp_comments_and_strings(text: str) -> str:
     return _CPP_COMMENT_OR_STRING_RE.sub(" ", text)
 
 
-def _parse_compiler_included_files(output: str, include_root: Path, out_dir: Path, *, is_msvc: bool) -> set[str]:
-    """Extract relative POSIX paths under ``out_dir`` that the C++ preprocessor
-    actually opened, from MSVC ``/showIncludes`` or GCC/Clang ``-H`` output."""
+def _filter_included_paths(raw_paths: list[str], include_root: Path, out_dir: Path) -> set[str]:
+    """Resolve ``raw_paths`` (relative to ``include_root`` if not absolute) and
+    return the relative POSIX paths that live under ``out_dir``."""
     resolved_root = include_root.resolve()
     resolved_out = out_dir.resolve()
-    line_re = _MSVC_INCLUDE_LINE_RE if is_msvc else _GCC_INCLUDE_LINE_RE
     included: set[str] = set()
-    for line in output.splitlines():
-        match = line_re.match(line.rstrip())
-        if match is None:
+    for raw_path in raw_paths:
+        stripped = raw_path.strip()
+        if not stripped:
             continue
-        raw_path = match.group(1).strip()
-        if not raw_path:
-            continue
-        candidate = Path(raw_path)
+        candidate = Path(stripped)
         if not candidate.is_absolute():
             candidate = resolved_root / candidate
         try:
@@ -291,33 +287,59 @@ def _parse_compiler_included_files(output: str, include_root: Path, out_dir: Pat
     return included
 
 
+def _parse_msvc_source_dependencies(deps_json: str, include_root: Path, out_dir: Path) -> set[str]:
+    """Extract relative POSIX paths under ``out_dir`` from MSVC
+    ``/sourceDependencies`` UTF-8 JSON output."""
+    payload = json.loads(deps_json)
+    data = payload.get("Data") if isinstance(payload, dict) else None
+    includes = data.get("Includes") if isinstance(data, dict) else None
+    if not isinstance(includes, list) or not all(isinstance(p, str) for p in includes):
+        raise AssertionError(f"Unexpected MSVC /sourceDependencies JSON structure: {payload!r}")
+    return _filter_included_paths(includes, include_root, out_dir)
+
+
+def _parse_gcc_included_files(output: str, include_root: Path, out_dir: Path) -> set[str]:
+    """Extract relative POSIX paths under ``out_dir`` from GCC/Clang ``-H`` output."""
+    raw_paths = [match.group(1) for line in output.splitlines() if (match := _GCC_INCLUDE_LINE_RE.match(line.rstrip()))]
+    return _filter_included_paths(raw_paths, include_root, out_dir)
+
+
 def _run_cpp_syntax_check(compiler: str, include_root: Path, out_dir: Path) -> set[str]:
-    """Run ``-fsyntax-only -H`` (GCC/Clang) or ``/Zs /showIncludes`` (MSVC) on
-    ``_SYNTAX_CHECK_HARNESS`` and return the relative paths under ``out_dir``
+    """Run ``-fsyntax-only -H`` (GCC/Clang) or ``/Zs /sourceDependencies`` (MSVC)
+    on ``_SYNTAX_CHECK_HARNESS`` and return the relative paths under ``out_dir``
     actually included by the preprocessor."""
     is_msvc = Path(compiler).stem.lower() == "cl"
     harness_cpp = include_root / "syntax_check.cc"
     harness_cpp.write_text(_SYNTAX_CHECK_HARNESS, encoding="utf-8")
+    deps_path = include_root / "syntax_check.deps.json"
+    env = None
 
     if is_msvc:
+        deps_path.unlink(missing_ok=True)
+        # Use /sourceDependencies instead of /showIncludes because MSVC always writes
+        # the JSON file in UTF-8 regardless of ConsoleOutputCP, ACP, VSLANG, or
+        # VS_UNICODE_OUTPUT. Clear VS_UNICODE_OUTPUT so error diagnostics stay on stdout.
+        env = {k: v for k, v in os.environ.items() if k.upper() != "VS_UNICODE_OUTPUT"}
         cmd = [
             compiler,
             "/nologo",
             "/utf-8",
             "/Zs",
-            "/showIncludes",
+            "/sourceDependencies",
+            deps_path.name,
             "/std:c++20",
-            f"/I{include_root}",
-            str(harness_cpp),
+            "/I.",
+            harness_cpp.name,
         ]
     else:
-        cmd = [compiler, "-fsyntax-only", "-H", "-std=c++20", f"-I{include_root}", str(harness_cpp)]
+        cmd = [compiler, "-fsyntax-only", "-H", "-std=c++20", "-I.", harness_cpp.name]
 
     result = subprocess.run(
         cmd,
         cwd=include_root,
+        env=env,
         capture_output=True,
-        text=True,
+        encoding="utf-8",
         errors="replace",
         check=False,
         timeout=_SYNTAX_CHECK_TIMEOUT_SECS,
@@ -325,8 +347,11 @@ def _run_cpp_syntax_check(compiler: str, include_root: Path, out_dir: Path) -> s
     if result.returncode != 0:
         raise AssertionError(f"Generated C++ failed syntax check:\n{result.stdout}\n{result.stderr}")
 
-    trace_output = result.stdout if is_msvc else result.stderr
-    return _parse_compiler_included_files(trace_output, include_root, out_dir, is_msvc=is_msvc)
+    if is_msvc:
+        if not deps_path.is_file():
+            raise AssertionError(f"MSVC did not produce /sourceDependencies output at {deps_path}")
+        return _parse_msvc_source_dependencies(deps_path.read_text(encoding="utf-8-sig"), include_root, out_dir)
+    return _parse_gcc_included_files(result.stderr, include_root, out_dir)
 
 
 def _strip_validated_include_hashes(text: str, raw_tree: dict[str, str]) -> list[str]:
@@ -546,25 +571,33 @@ class InTreeSmokeHelpersTest(unittest.TestCase):
             index_h = out_dir / "index.h"
             index_impl_h = out_dir / "index_impl.h"
 
-            # MSVC /showIncludes (localized ASCII/fullwidth colons, system headers, and
-            # diagnostic warnings mentioning a skipped header path that must be ignored).
-            msvc_output = "\n".join(
-                [
-                    "syntax_check.cc",
-                    "Note: including file: C:\\Program Files\\MSVC\\include\\array",
-                    f"syntax_check.cc(1): warning C4068: {skipped_h}",
-                    f"syntax_check.cc : warning C4828: {skipped_h}",
-                    f"cl : Command line warning D9025 : {skipped_h}",
-                    f"{skipped_h}(5): warning C4100: unused parameter",
-                    f"Note: including file: {index_h}",
-                    f"注意\uff1a包含文件\uff1a  {index_impl_h}",
-                    f"Hinweis: Einlesen der Datei:   {pad_h}",
-                ]
+            # Create files so Path.resolve() exercises filesystem casing normalization on Windows.
+            pad_h.parent.mkdir(parents=True, exist_ok=True)
+            for path in (index_h, index_impl_h, pad_h):
+                path.write_text("", encoding="utf-8")
+
+            # MSVC /sourceDependencies JSON (lowercased Windows paths + unrelated system headers).
+            msvc_json = json.dumps(
+                {
+                    "Version": "1.2",
+                    "Data": {
+                        "Source": str(include_root / "syntax_check.cc"),
+                        "Includes": [
+                            "c:\\program files\\msvc\\include\\array",
+                            str(index_h).lower() if sys.platform == "win32" else str(index_h),
+                            str(index_impl_h),
+                            str(pad_h),
+                        ],
+                    },
+                }
             )
             self.assertEqual(
-                _parse_compiler_included_files(msvc_output, include_root, out_dir, is_msvc=True),
+                _parse_msvc_source_dependencies(msvc_json, include_root, out_dir),
                 {"index.h", "index_impl.h", "generated/tensor/pad.h"},
             )
+            for bad_payload in ("{}", "[]", '{"Data": {"Includes": [123]}}'):
+                with self.assertRaisesRegex(AssertionError, "sourceDependencies"):
+                    _parse_msvc_source_dependencies(bad_payload, include_root, out_dir)
 
             # GCC/Clang -H (dot-depth prefix on stderr, absolute and include_root-relative paths).
             gcc_output = "\n".join(
@@ -578,7 +611,7 @@ class InTreeSmokeHelpersTest(unittest.TestCase):
                 ]
             )
             self.assertEqual(
-                _parse_compiler_included_files(gcc_output, include_root, out_dir, is_msvc=False),
+                _parse_gcc_included_files(gcc_output, include_root, out_dir),
                 {"index.h", "index_impl.h", "generated/tensor/pad.h"},
             )
 
@@ -623,6 +656,38 @@ class InTreeSmokeHelpersTest(unittest.TestCase):
             actually_included = _run_cpp_syntax_check(compiler, include_root, out_dir)
             self.assertNotIn("generated/tensor/pad.h", actually_included)
             self.assertEqual(expected_files - actually_included, {"generated/tensor/pad.h"})
+
+    def test_cpp_syntax_check_handles_non_ascii_temp_path(self) -> None:
+        compiler = find_cpp_compiler()
+        if compiler is None:
+            self.skipTest("C++ compiler unavailable")
+
+        prefix = "wgsl_非ASCII_测试_"
+        try:
+            os.fsencode(prefix)
+        except UnicodeEncodeError:
+            self.skipTest("Filesystem encoding cannot represent non-ASCII temp path")
+
+        with tempfile.TemporaryDirectory(prefix=prefix) as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            include_root = root / "inc"
+            (src / "tensor").mkdir(parents=True)
+            (src / "tensor" / "pad.wgsl.template").write_text("$MAIN {\n  let x = 1u;\n}\n", encoding="utf-8")
+
+            for generator in ("static-cpp", "static-cpp-literal"):
+                with self.subTest(generator=generator):
+                    gen_root = include_root / generator
+                    gen_out = gen_root / _INCLUDE_PREFIX.rstrip("/")
+                    build(
+                        source_dirs=[src],
+                        out_dir=gen_out,
+                        generator=generator,
+                        include_path_prefix=_INCLUDE_PREFIX,
+                        preserve_code_reference=True,
+                    )
+                    expected_files = set(read_tree(gen_out).keys())
+                    self.assertEqual(_run_cpp_syntax_check(compiler, gen_root, gen_out), expected_files)
 
     def test_strip_validated_include_hashes_rejects_omitted_impl_and_bad_digest(self) -> None:
         pad_content = "// generated pad\n"
