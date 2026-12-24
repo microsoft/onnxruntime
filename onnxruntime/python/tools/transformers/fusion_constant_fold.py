@@ -120,8 +120,10 @@ class FusionConstantFold(Fusion):
         perm = OnnxModel.get_node_attribute(node, "perm")
         parent_perm = OnnxModel.get_node_attribute(parent_node, "perm")
         if perm is not None or parent_perm is not None:
-            perm = perm or list(reversed(range(len(parent_perm))))
-            parent_perm = parent_perm or list(reversed(range(len(perm))))
+            if perm is None:
+                perm = list(reversed(range(len(parent_perm))))
+            if parent_perm is None:
+                parent_perm = list(reversed(range(len(perm))))
             if [parent_perm[i] for i in perm] != list(range(len(perm))):
                 logger.debug("fuse_constant_fold: Transpose nodes do not cancel each other")
                 return

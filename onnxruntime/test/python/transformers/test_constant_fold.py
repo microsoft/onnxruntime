@@ -161,6 +161,20 @@ class TestConstantFoldFusion(unittest.TestCase):
                 ]
                 self.verify_outputs(nodes, [2, 3, 4, 5], {"y": output_shape}, expected_transposes)
 
+    def test_fuse_transpose_transpose_scalar(self):
+        # helper.make_node drops the type of an empty list, so set it explicitly
+        for perm_a, perm_b in ((None, []), ([], None), ([], [])):
+            with self.subTest(perm_a=perm_a, perm_b=perm_b):
+                nodes = [
+                    helper.make_node("Transpose", ["x"], ["a"], "Transpose_0"),
+                    helper.make_node("Transpose", ["a"], ["b"], "Transpose_1"),
+                    helper.make_node("Neg", ["b"], ["y"], "Neg_0"),
+                ]
+                for node, perm in zip(nodes, (perm_a, perm_b), strict=False):
+                    if perm is not None:
+                        node.attribute.append(helper.make_attribute("perm", perm, attr_type=onnx.AttributeProto.INTS))
+                self.verify_outputs(nodes, [], {"y": []}, 0)
+
     def test_fuse_transpose_transpose_keeps_parent_when_used_elsewhere(self):
         nodes = [
             helper.make_node("Transpose", ["x"], ["a"], "Transpose_0", perm=[1, 0]),
