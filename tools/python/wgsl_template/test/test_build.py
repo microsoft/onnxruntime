@@ -116,6 +116,32 @@ class BuildIdempotentWriteTest(unittest.TestCase):
 
             self.assertNotEqual(content_before, content_after)
 
+    def test_include_path_prefix_and_preserve_code_reference(self) -> None:
+        for generator in ("static-cpp", "static-cpp-literal"):
+            with self.subTest(generator=generator), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                src = root / "src"
+                out = root / "out"
+                _write(src / "ops/sample.wgsl.template", "let x = 1u;\n")
+
+                build(
+                    source_dirs=[src],
+                    out_dir=out,
+                    generator=generator,
+                    include_path_prefix="wgsl_template_gen/",
+                    preserve_code_reference=True,
+                )
+
+                index_impl = (out / "index_impl.h").read_text(encoding="utf-8")
+                self.assertIn('#include "wgsl_template_gen/generated/ops/sample.h"', index_impl)
+                if generator == "static-cpp":
+                    self.assertIn('#include "wgsl_template_gen/string_table.h"', index_impl)
+                else:
+                    self.assertNotIn("string_table.h", index_impl)
+
+                generated = (out / "generated/ops/sample.h").read_text(encoding="utf-8")
+                self.assertIn("// 1 | let x = 1u;", generated)
+
 
 class BuildCleanFlagTest(unittest.TestCase):
     def test_clean_removes_existing_files(self) -> None:

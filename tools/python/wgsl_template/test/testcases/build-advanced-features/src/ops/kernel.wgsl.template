@@ -1,0 +1,45 @@
+#include "common/tile_helpers.wgsl.template"
+
+#use loop
+#use getElementAt
+#use .rank .numComponents .offsetToIndices .indicesToOffset .indicesGet .indicesSet
+#use .getByOffset .setByOffset .getByIndices .setByIndices
+#use .atomicPointer .subgroupMatrixLoad .subgroupMatrixStore
+#use guardAgainstOutOfBoundsWorkgroupSizes
+
+#param tile_count
+#param matrix_mode
+#param use_atomic
+
+$MAIN {
+  guardAgainstOutOfBoundsWorkgroupSizes(uniforms.output_size);
+
+  var coords = output.offsetToIndices(global_idx);
+  let last_dim = output.indicesGet(coords, output.rank - 1);
+  let dim_extent = getElementAt(uniforms.output_shape, 0, output.rank);
+  output.indicesSet(coords, 0, last_dim + dim_extent);
+  let offset = output.indicesToOffset(coords);
+  let base = shared_helper(offset);
+
+  var acc = input.getByIndices(coords);
+  loop(t, 0, tile_count, 2) {
+    loop(sub, 0, 2) {
+#if matrix_mode == 1
+      let lhs = input.subgroupMatrixLoad(subgroup_matrix_left, f16, tile_count, 8, false, base + u32(t + sub), TILE_STRIDE);
+      output.subgroupMatrixStore(false, base + u32(t + sub), lhs, TILE_STRIDE);
+#elif matrix_mode == 2
+      let lhs = input.subgroupMatrixLoad(SgMatLeft, false, base + u32(t + sub), TILE_STRIDE);
+      output.subgroupMatrixStore(false, base + u32(t + sub), lhs, TILE_STRIDE);
+#else
+      acc += input.getByOffset(base + u32(t + sub), true);
+#endif
+    }
+  }
+
+  output.setByIndices(coords, acc);
+  output.setByOffset(base, acc, false);
+
+#if use_atomic
+  atomicAdd(counter.atomicPointer(base), u32(output.numComponents));
+#endif
+}

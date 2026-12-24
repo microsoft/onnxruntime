@@ -1,23 +1,35 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
-"""Golden tests against the real in-tree wgsl.template files.
+"""Snapshot-free smoke, equivalence, and syntax-check tests for in-tree WGSL templates.
 
-These templates back shipped WebGPU operators (Pad, Transpose,
-im2col-matmul, and others under core/providers/webgpu). The generated
-C++ is compared against a committed golden snapshot so generator
-regressions are caught automatically rather than relying on a manual
-GPU run. The comparison uses ``canonicalize`` (see golden_compare).
+Unlike fixture tests under ``testcases/`` (which pin generator golden output
+against small, self-contained templates), this suite validates the real
+``.wgsl.template`` files shipped under ``onnxruntime/core/providers/webgpu``
+and ``onnxruntime/contrib_ops/webgpu`` without committing generated snapshots:
 
-When an in-tree template changes (or one is added), regenerate the
-goldens and commit them::
-
-    UPDATE_WGSL_GOLDEN=1 python wgsl_template/test/run_tests.py
+1. Both ``static-cpp`` and ``static-cpp-literal`` parse and generate every
+   in-tree template cleanly with no template-key or filename collisions.
+2. Output artifacts are complete and idempotent: ``index.h``, ``index_impl.h``
+   (plus ``string_table.h`` for ``static-cpp``), and one ``generated/*.h`` per
+   discovered template exist, and a second ``build()`` over the same directory
+   leaves both the file set and backdated file mtimes unchanged.
+3. The two backends are semantically equivalent: ``string_table.h`` has unique,
+   non-orphan ``__str_N`` entries covering every reference, resolving them via
+   :func:`golden_compare.canonicalize` leaves no dangling ``__str_N``
+   identifiers and matches ``static-cpp-literal`` across ``index.h``,
+   ``index_impl.h`` (in exact order, modulo the single ``string_table.h``
+   include), and every ``generated/*.h``.
+4. When a C++20 compiler is available, the generated ``index.h`` and
+   ``index_impl.h`` pass a lightweight syntax/type check against mock
+   ``ShaderHelper`` / ``ShaderVariableHelper`` stubs.
 """
 
 from __future__ import annotations
 
 import os
+import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -28,82 +40,388 @@ _PARENT_DIR = _THIS_DIR.parent.parent
 if str(_PARENT_DIR) not in sys.path:
     sys.path.insert(0, str(_PARENT_DIR))
 
-from golden_compare import canonicalize, read_tree  # noqa: E402
 from wgsl_template import build  # noqa: E402
+from wgsl_template.test.cpp_compiler import find_cpp_compiler  # noqa: E402
+from wgsl_template.test.golden_compare import canonicalize, read_tree  # noqa: E402
 
 # Repo root: tools/python/wgsl_template/test/ -> ../../../..
-_REPO_ROOT = _THIS_DIR.parent.parent.parent.parent
-# WebGPU EP source root, where the real templates live.
-_WEBGPU_ROOT = _REPO_ROOT / "onnxruntime" / "core" / "providers" / "webgpu"
-# Committed golden snapshots of the generated output.
-_GOLDEN_DIR = _THIS_DIR / "in_tree_golden"
+_REPO_ROOT = _THIS_DIR.parents[3]
+_SOURCE_DIRS = (
+    _REPO_ROOT / "onnxruntime" / "core" / "providers" / "webgpu",
+    _REPO_ROOT / "onnxruntime" / "contrib_ops" / "webgpu",
+)
+_TEMPLATE_EXT = ".wgsl.template"
+_INCLUDE_PREFIX = "wgsl_template_gen/"
+_DANGLING_STR_RE = re.compile(r"\b__str_\d+\b")
+_STR_TABLE_DEF_RE = re.compile(r"^constexpr const char\* __str_(\d+) = .*;$", re.MULTILINE)
+_INCLUDE_WITH_SHA256_RE = re.compile(r'^(#include "[^"]+")  // [0-9a-f]{64}$')
+_BACKDATE_NS = 10_000_000_000  # 10s shift so spurious rewrites cannot hide in coarse mtime ticks.
+_SYNTAX_CHECK_TIMEOUT_SECS = 120
 
-# Set UPDATE_WGSL_GOLDEN=1 to (re)write the golden snapshots instead of
-# comparing against them.
-_UPDATE_GOLDEN = os.environ.get("UPDATE_WGSL_GOLDEN") == "1"
+# Minimal C++20 translation unit mirroring core/providers/webgpu/wgsl_templates/
+# wgsl_gen.h + wgsl_gen.cc with type-checked stubs for ShaderHelper,
+# ShaderVariableHelper, and absl::StrCat. Used with -fsyntax-only / /Zs to
+# catch malformed C++ or invalid argument types generated for any in-tree
+# template.
+_SYNTAX_CHECK_HARNESS = r"""#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <utility>
 
-_REGEN_HINT = "UPDATE_WGSL_GOLDEN=1 python wgsl_template/test/run_tests.py"
+#define ORT_RETURN_IF_NOT(cond, ...) \
+  do {                               \
+    if (!(cond)) {                   \
+      return Status::Error();        \
+    }                                \
+  } while (false)
+
+namespace absl {
+template <typename T>
+concept AlphaNumArg =
+    std::is_arithmetic_v<std::remove_cvref_t<T>> ||
+    std::is_convertible_v<T, std::string_view>;
+
+template <AlphaNumArg... Args>
+std::string StrCat(Args&&...) {
+  return {};
+}
+}  // namespace absl
+
+namespace onnxruntime {
+namespace common {
+struct Status {
+  static Status OK() { return {}; }
+  static Status Error() { return {}; }
+};
+}  // namespace common
+
+namespace webgpu {
+using common::Status;
+
+template <typename T>
+concept StringOrIntegralArg =
+    std::is_integral_v<std::remove_cvref_t<T>> ||
+    std::is_convertible_v<T, std::string_view>;
+
+template <StringOrIntegralArg TIdx, typename TRank>
+  requires(std::is_same_v<TRank, int> || std::is_same_v<TRank, size_t>)
+std::string GetElementAt(std::string_view, const TIdx&, TRank, bool = false) {
+  return {};
+}
+
+class ShaderVariableHelper {
+ public:
+  int NumComponents() const { return 1; }
+  int Rank() const { return 1; }
+  std::string OffsetToIndices(std::string_view) const { return {}; }
+  std::string IndicesToOffset(std::string_view) const { return {}; }
+  template <StringOrIntegralArg TIdx, StringOrIntegralArg TVal>
+  std::string IndicesSet(std::string_view, const TIdx&, const TVal&) const { return {}; }
+  template <StringOrIntegralArg TIdx>
+  std::string IndicesGet(std::string_view, const TIdx&) const { return {}; }
+  template <StringOrIntegralArg... TArgs>
+  std::string Set(TArgs&&...) const { return {}; }
+  std::string SetByIndices(std::string_view, std::string_view) const { return {}; }
+  template <StringOrIntegralArg TOffset, StringOrIntegralArg TValue>
+  std::string SetByOffset(TOffset&&, TValue&&, bool = false) const { return {}; }
+  template <StringOrIntegralArg... TArgs>
+  std::string Get(TArgs&&...) const { return {}; }
+  std::string GetByIndices(std::string_view) const { return {}; }
+  template <StringOrIntegralArg TOffset>
+  std::string GetByOffset(TOffset&&, bool = false) const { return {}; }
+  std::string AtomicPointer(std::string_view) const { return {}; }
+  std::string SubgroupMatrixLoad(std::string_view, std::string_view,
+                                 std::string_view, std::string_view) const { return {}; }
+  std::string SubgroupMatrixLoad(std::string_view, std::string_view,
+                                 std::string_view, std::string_view, std::string_view,
+                                 std::string_view, std::string_view) const { return {}; }
+  std::string SubgroupMatrixStore(std::string_view, std::string_view,
+                                  std::string_view, std::string_view) const { return {}; }
+};
+
+class ShaderHelper {
+ public:
+  std::ostringstream& AdditionalImplementation() { return additional_ss_; }
+  std::ostringstream& MainFunctionBody() { return body_ss_; }
+  std::string GuardAgainstOutOfBoundsWorkgroupSizes(std::string_view) const { return {}; }
+
+ private:
+  std::ostringstream additional_ss_;
+  std::ostringstream body_ss_;
+};
+
+namespace wgsl_gen {
+
+template <size_t N>
+struct string_template_filepath {
+  std::array<char, N> data{};
+  consteval string_template_filepath(const char (&str)[N + 1]) {
+    for (size_t i = 0; i < N; ++i) {
+      data[i] = str[i];
+    }
+  }
+  consteval bool operator==(const string_template_filepath& other) const {
+    return data == other.data;
+  }
+};
+
+template <size_t StrLenWithNull>
+string_template_filepath(const char (&str)[StrLenWithNull]) -> string_template_filepath<StrLenWithNull - 1>;
+
+template <string_template_filepath TemplateName>
+struct TemplateParameter;
+
+template <string_template_filepath TemplateName,
+          typename TemplateParameterType = typename TemplateParameter<TemplateName>::type>
+Status ApplyTemplate(ShaderHelper& shader_helper, TemplateParameterType parameter);
+
+#define INCLUDED_BY_WGSL_GEN_HEADER
+#include "wgsl_template_gen/index.h"
+#undef INCLUDED_BY_WGSL_GEN_HEADER
+
+#define INCLUDED_BY_WGSL_GEN_IMPL
+#include "wgsl_template_gen/index_impl.h"
+#undef INCLUDED_BY_WGSL_GEN_IMPL
+
+}  // namespace wgsl_gen
+}  // namespace webgpu
+}  // namespace onnxruntime
+"""
 
 
-def _generate(generator: str) -> Path:
-    out = Path(tempfile.mkdtemp(prefix="wgsl_smoke_"))
-    try:
-        build(
-            source_dirs=[_WEBGPU_ROOT],
-            out_dir=out,
-            generator=generator,
-            include_path_prefix="wgsl_template_gen/",
-            preserve_code_reference=True,
-        )
-    except Exception:
-        shutil.rmtree(out, ignore_errors=True)
-        raise
-    return out
+def _discover_templates_in_dir(source_dir: Path) -> list[str]:
+    """Return sorted relative POSIX paths for real template files under ``source_dir``,
+    matching :mod:`wgsl_template.loader` (skipping symlinks and escaping paths)."""
+    base = source_dir.resolve()
+    templates: list[str] = []
+
+    def _scan(current: Path) -> None:
+        for entry in sorted(os.listdir(current)):
+            full = current / entry
+            try:
+                resolved = full.resolve()
+                resolved.relative_to(base)
+            except (OSError, ValueError):
+                continue
+            if full.is_symlink():
+                continue
+            if full.is_dir():
+                _scan(full)
+            elif full.is_file() and entry.endswith(_TEMPLATE_EXT):
+                templates.append(full.relative_to(base).as_posix())
+
+    _scan(base)
+    return sorted(templates)
 
 
-def _write_golden(generator: str, out_dir: Path) -> None:
-    dest = _GOLDEN_DIR / generator
-    if dest.exists():
-        shutil.rmtree(dest)
-    shutil.copytree(out_dir, dest)
+def _mtimes_ns(root: Path) -> dict[str, int]:
+    """Map every relative POSIX file path under ``root`` to its mtime_ns."""
+    mtimes: dict[str, int] = {}
+    for dirpath, _dirs, files in os.walk(root):
+        for name in files:
+            full = Path(dirpath) / name
+            mtimes[full.relative_to(root).as_posix()] = full.stat().st_mtime_ns
+    return mtimes
 
 
-class InTreeTemplatesGoldenTest(unittest.TestCase):
-    def _check(self, generator: str) -> None:
-        out = _generate(generator)
+def _backdate_tree(root: Path) -> None:
+    """Shift every file's atime/mtime backward so any rewrite visibly changes mtime_ns."""
+    for dirpath, _dirs, files in os.walk(root):
+        for name in files:
+            full = Path(dirpath) / name
+            st = full.stat()
+            os.utime(full, ns=(st.st_atime_ns - _BACKDATE_NS, st.st_mtime_ns - _BACKDATE_NS))
+
+
+def _strip_validated_include_hashes(text: str) -> list[str]:
+    """Validate that every ``#include`` line in ``index_impl.h`` carries a 64-hex
+    SHA-256 comment, and return lines with those hash comments stripped."""
+    normalized: list[str] = []
+    for line in text.split("\n"):
+        if line.startswith("#include "):
+            match = _INCLUDE_WITH_SHA256_RE.match(line)
+            if match is None:
+                raise AssertionError(f"Expected '#include \"...\"  // <sha256>' line, got: {line!r}")
+            normalized.append(match.group(1))
+        else:
+            normalized.append(line)
+    return normalized
+
+
+class InTreeTemplatesSmokeTest(unittest.TestCase):
+    _temp_dir: Path
+    _outputs: dict[str, Path]
+    _trees: dict[str, dict[str, str]]
+    _templates_by_dir: dict[Path, list[str]]
+    _expected_templates: list[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        for source_dir in _SOURCE_DIRS:
+            if not source_dir.is_dir():
+                raise AssertionError(f"Expected WebGPU source directory not found: {source_dir}")
+
+        cls._templates_by_dir = {source_dir: _discover_templates_in_dir(source_dir) for source_dir in _SOURCE_DIRS}
+        cls._expected_templates = sorted(rel for templates in cls._templates_by_dir.values() for rel in templates)
+        cls._temp_dir = Path(tempfile.mkdtemp(prefix="wgsl_in_tree_smoke_"))
+        cls._outputs = {}
+        cls._trees = {}
         try:
-            if _UPDATE_GOLDEN:
-                _write_golden(generator, out)
-                self.skipTest(f"updated golden for {generator}")
-                return
-
-            golden = _GOLDEN_DIR / generator
-            self.assertTrue(
-                golden.is_dir(),
-                f"missing golden for {generator}; run `{_REGEN_HINT}` to create it",
-            )
-
-            actual = canonicalize(read_tree(out))
-            expected = canonicalize(read_tree(golden))
-
-            self.assertEqual(
-                sorted(actual),
-                sorted(expected),
-                f"{generator}: generated file set differs from golden. If an in-tree "
-                f"template was added/removed, regenerate with `{_REGEN_HINT}`.",
-            )
-            for rel in sorted(expected):
-                self.assertEqual(
-                    actual[rel],
-                    expected[rel],
-                    f"{generator}: {rel} differs from golden. If the in-tree template "
-                    f"changed intentionally, regenerate with `{_REGEN_HINT}`.",
+            for generator in ("static-cpp", "static-cpp-literal"):
+                include_root = cls._temp_dir / generator
+                out_dir = include_root / _INCLUDE_PREFIX.rstrip("/")
+                build(
+                    source_dirs=_SOURCE_DIRS,
+                    out_dir=out_dir,
+                    generator=generator,
+                    include_path_prefix=_INCLUDE_PREFIX,
+                    preserve_code_reference=True,
                 )
-        finally:
-            shutil.rmtree(out, ignore_errors=True)
+                cls._outputs[generator] = out_dir
+                cls._trees[generator] = read_tree(out_dir)
+        except Exception:
+            shutil.rmtree(cls._temp_dir, ignore_errors=True)
+            raise
 
-    def test_static_cpp_matches_golden(self) -> None:
-        self._check("static-cpp")
+    @classmethod
+    def tearDownClass(cls) -> None:
+        shutil.rmtree(cls._temp_dir, ignore_errors=True)
 
-    def test_static_cpp_literal_matches_golden(self) -> None:
-        self._check("static-cpp-literal")
+    def test_discovers_core_and_contrib_templates_without_collisions(self) -> None:
+        self.assertGreater(len(self._expected_templates), 0)
+        self.assertEqual(
+            len(self._expected_templates),
+            len(set(self._expected_templates)),
+            "Duplicate relative template key across core and contrib_ops source directories",
+        )
+        for source_dir, templates in self._templates_by_dir.items():
+            self.assertGreater(len(templates), 0, f"No templates discovered under {source_dir}")
+
+    def test_artifacts_complete_and_build_is_idempotent(self) -> None:
+        expected_generated = {f"generated/{rel[: -len(_TEMPLATE_EXT)]}.h" for rel in self._expected_templates}
+
+        for generator in ("static-cpp", "static-cpp-literal"):
+            with self.subTest(generator=generator):
+                out_dir = self._outputs[generator]
+                tree = self._trees[generator]
+                expected_files = {"index.h", "index_impl.h"} | expected_generated
+                if generator == "static-cpp":
+                    expected_files.add("string_table.h")
+
+                self.assertEqual(set(tree.keys()), expected_files)
+                for rel, text in tree.items():
+                    self.assertTrue(text.strip(), f"{generator}: {rel} is unexpectedly empty")
+
+                # Backdate mtimes before rebuilding so any spurious rewrite is observable
+                # even on coarse-granularity filesystems.
+                _backdate_tree(out_dir)
+                mtimes_before = _mtimes_ns(out_dir)
+                build(
+                    source_dirs=_SOURCE_DIRS,
+                    out_dir=out_dir,
+                    generator=generator,
+                    include_path_prefix=_INCLUDE_PREFIX,
+                    preserve_code_reference=True,
+                )
+                self.assertEqual(mtimes_before, _mtimes_ns(out_dir))
+                self.assertEqual(tree, read_tree(out_dir))
+
+    def test_static_cpp_and_literal_are_semantically_equivalent(self) -> None:
+        static_raw = self._trees["static-cpp"]
+        literal_raw = self._trees["static-cpp-literal"]
+        static_canon = canonicalize(static_raw)
+        literal_canon = canonicalize(literal_raw)
+
+        # Only static-cpp emits string_table.h.
+        self.assertIn("string_table.h", static_canon)
+        self.assertNotIn("string_table.h", literal_canon)
+        self.assertEqual(set(static_canon.keys()) - {"string_table.h"}, set(literal_canon.keys()))
+
+        # Validate string_table.h definitions: unique IDs matching all references across generated/*.h.
+        defined_ids = _STR_TABLE_DEF_RE.findall(static_raw["string_table.h"])
+        self.assertGreater(len(defined_ids), 0, "static-cpp: string_table.h defines no strings")
+        self.assertEqual(len(defined_ids), len(set(defined_ids)), "static-cpp: duplicate __str_N definitions")
+        referenced_ids: set[str] = set()
+        for rel, text in static_raw.items():
+            if rel.startswith("generated/"):
+                referenced_ids.update(m.group(0).removeprefix("__str_") for m in _DANGLING_STR_RE.finditer(text))
+        self.assertEqual(set(defined_ids), referenced_ids, "static-cpp: string_table.h entries mismatch references")
+
+        # No unresolved __str_N identifier may remain after canonicalization.
+        for rel, text in static_canon.items():
+            if rel == "string_table.h":
+                continue
+            self.assertIsNone(
+                _DANGLING_STR_RE.search(text),
+                f"static-cpp: unresolved __str_N reference in {rel}",
+            )
+
+        # index.h and every generated/*.h must match identically after canonicalization.
+        for rel in sorted(literal_canon):
+            if rel == "index_impl.h":
+                continue
+            with self.subTest(file=rel):
+                self.assertEqual(
+                    static_canon[rel],
+                    literal_canon[rel],
+                    f"{rel}: static-cpp (canonicalized) differs from static-cpp-literal",
+                )
+
+        # Compare index_impl.h in raw order (not sorted) with validated SHA-256 comments:
+        # static-cpp must include string_table.h exactly once, before the first generated header,
+        # and match static-cpp-literal everywhere else.
+        static_index_lines = _strip_validated_include_hashes(static_raw["index_impl.h"])
+        literal_index_lines = _strip_validated_include_hashes(literal_raw["index_impl.h"])
+        string_table_include = f'#include "{_INCLUDE_PREFIX}string_table.h"'
+        self.assertEqual(static_index_lines.count(string_table_include), 1)
+        table_idx = static_index_lines.index(string_table_include)
+        first_generated_idx = next(
+            i for i, line in enumerate(static_index_lines) if line.startswith(f'#include "{_INCLUDE_PREFIX}generated/')
+        )
+        self.assertLess(
+            table_idx,
+            first_generated_idx,
+            "static-cpp: string_table.h must be included before generated template headers",
+        )
+        static_without_table = static_index_lines[:table_idx] + static_index_lines[table_idx + 1 :]
+        self.assertEqual(static_without_table, literal_index_lines)
+
+    def test_generated_headers_pass_cpp_syntax_check(self) -> None:
+        compiler = find_cpp_compiler()
+        if compiler is None:
+            self.skipTest("C++ compiler unavailable")
+
+        is_msvc = Path(compiler).stem.lower() == "cl"
+
+        for generator in ("static-cpp", "static-cpp-literal"):
+            with self.subTest(generator=generator):
+                include_root = self._temp_dir / generator
+                harness_cpp = include_root / "syntax_check.cc"
+                harness_cpp.write_text(_SYNTAX_CHECK_HARNESS, encoding="utf-8")
+
+                if is_msvc:
+                    cmd = [compiler, "/nologo", "/Zs", "/std:c++20", f"/I{include_root}", str(harness_cpp)]
+                else:
+                    cmd = [compiler, "-fsyntax-only", "-std=c++20", f"-I{include_root}", str(harness_cpp)]
+
+                result = subprocess.run(
+                    cmd,
+                    cwd=include_root,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=_SYNTAX_CHECK_TIMEOUT_SECS,
+                )
+                self.assertEqual(
+                    result.returncode,
+                    0,
+                    f"{generator}: generated C++ failed syntax check:\n{result.stdout}\n{result.stderr}",
+                )
+
+
+if __name__ == "__main__":  # pragma: no cover
+    unittest.main(verbosity=2)

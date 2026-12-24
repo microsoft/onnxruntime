@@ -1,0 +1,8 @@
+{
+  "type": "build",
+  "description": "Self-contained build golden covering loops, #include, subgroup matrix, atomic, and storage accessors across both generators",
+  "generators": {
+    "static-cpp": {},
+    "static-cpp-literal": {}
+  }
+}
