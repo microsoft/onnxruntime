@@ -8,7 +8,6 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <type_traits>
 
@@ -1601,9 +1600,9 @@ Status MatMulNBits<T1>::GemmWithUnpackedB(const float* a_data,
 
   // Multiplies the dequantized columns [n_start, n_start + n_count) of B, a row-major [n_count, K] matrix,
   // into the same columns of C. B is a single [N, K] matrix: its RightOffsets() are all zero.
-  auto gemm_columns = [&](const float* b_columns, size_t n_start, size_t n_count,
+  // `data` has batch_count elements.
+  auto gemm_columns = [&](MLAS_SGEMM_DATA_PARAMS* data, const float* b_columns, size_t n_start, size_t n_count,
                           concurrency::ThreadPool* gemm_thread_pool) {
-    InlinedVector<MLAS_SGEMM_DATA_PARAMS, 4> data(batch_count);
     for (size_t i = 0; i < batch_count; i++) {
       data[i].BIsPacked = false;
       data[i].A = a_data + helper.LeftOffsets()[i];
@@ -1626,15 +1625,17 @@ Status MatMulNBits<T1>::GemmWithUnpackedB(const float* a_data,
       }
     }
 
-    MlasGemmBatch(CblasNoTrans, CblasTrans, M, n_count, K, data.data(), batch_count, gemm_thread_pool,
+    MlasGemmBatch(CblasNoTrans, CblasTrans, M, n_count, K, data, batch_count, gemm_thread_pool,
                   &mlas_backend_kernel_selector_config_);
   };
 
+  // A single column can't be split into blocks: one GEMM can still run on several threads if M is large.
   // TODO(fajin): move B dequant to prepack
-  if (N == 0 || K <= kUnpackedBMaxWholeBytes / sizeof(float) / N) {
+  if (N <= 1 || K <= kUnpackedBMaxWholeBytes / sizeof(float) / N) {
     auto tmp_b_data_ptr = IAllocator::MakeUniquePtr<float>(allocator, SafeInt<size_t>(K) * N, true);
     DequantizeBColumns(tmp_b_data_ptr.get(), b_data, scales_data, zero_points, reorder_idx_data, 0, N, thread_pool);
-    gemm_columns(tmp_b_data_ptr.get(), 0, N, thread_pool);
+    InlinedVector<MLAS_SGEMM_DATA_PARAMS> gemm_params(batch_count);
+    gemm_columns(gemm_params.data(), tmp_b_data_ptr.get(), 0, N, thread_pool);
     return Status::OK();
   }
 
@@ -1648,36 +1649,25 @@ Status MatMulNBits<T1>::GemmWithUnpackedB(const float* a_data,
   const size_t num_workers = std::min<size_t>(
       static_cast<size_t>(concurrency::ThreadPool::DegreeOfParallelism(thread_pool)), num_blocks);
 
+  // Allocate everything before the parallel loop. An exception must not leave a thread pool thread, and WebAssembly
+  // builds that only catch exceptions at the API can't catch it there.
+  const size_t block_elements = SafeInt<size_t>(K) * block_n;
+  auto b_blocks = IAllocator::MakeUniquePtr<float>(allocator, SafeInt<size_t>(block_elements) * num_workers, true);
+  InlinedVector<MLAS_SGEMM_DATA_PARAMS> gemm_params(SafeInt<size_t>(batch_count) * num_workers);
+
   std::atomic<size_t> next_block{0};
-  std::mutex status_mutex;
-  Status status;
   concurrency::ThreadPool::TrySimpleParallelFor(
-      thread_pool, static_cast<std::ptrdiff_t>(num_workers), [&](std::ptrdiff_t) {
-        size_t block = next_block++;
-        // On hybrid CPUs there are more workers than threads. Those that start after the blocks have run out must not
-        // allocate, so that there is at most one buffer per thread.
-        if (block >= num_blocks) {
-          return;
-        }
-        ORT_TRY {
-          auto b_block = IAllocator::MakeUniquePtr<float>(allocator, SafeInt<size_t>(K) * block_n, true);
-          for (; block < num_blocks; block = next_block++) {
-            const size_t n_start = block * block_n;
-            const size_t n_count = std::min(block_n, N - n_start);
-            DequantizeBColumns(b_block.get(), b_data, scales_data, zero_points, reorder_idx_data, n_start, n_count,
-                               nullptr);
-            gemm_columns(b_block.get(), n_start, n_count, nullptr);
-          }
-        }
-        ORT_CATCH(const std::exception& ex) {
-          // An exception must not leave a thread pool thread.
-          ORT_HANDLE_EXCEPTION([&]() {
-            std::lock_guard<std::mutex> lock{status_mutex};
-            status = ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "MatMulNBits failed to multiply a block of B: ", ex.what());
-          });
+      thread_pool, static_cast<std::ptrdiff_t>(num_workers), [&](std::ptrdiff_t worker) {
+        float* b_block = b_blocks.get() + worker * block_elements;
+        MLAS_SGEMM_DATA_PARAMS* params = gemm_params.data() + worker * batch_count;
+        for (size_t block = next_block++; block < num_blocks; block = next_block++) {
+          const size_t n_start = block * block_n;
+          const size_t n_count = std::min(block_n, N - n_start);
+          DequantizeBColumns(b_block, b_data, scales_data, zero_points, reorder_idx_data, n_start, n_count, nullptr);
+          gemm_columns(params, b_block, n_start, n_count, nullptr);
         }
       });
-  return status;
+  return Status::OK();
 }
 
 template <>
