@@ -179,10 +179,8 @@ def _remove_path(path):
     if not os.path.lexists(target):
         return
     if hasattr(os.path, "isjunction") and os.path.isjunction(target):
-        try:
+        with contextlib.suppress(FileNotFoundError):
             os.rmdir(target)
-        except FileNotFoundError:
-            pass
         return
     if os.path.islink(target) or not os.path.isdir(target):
         _unlink_file(path)
