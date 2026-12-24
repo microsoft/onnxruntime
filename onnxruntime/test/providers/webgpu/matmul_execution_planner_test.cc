@@ -451,6 +451,15 @@ TEST(MatMulExecutionPlannerTest, GemvAutomaticSelectionUsesPerformanceThresholds
   EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
   params.k = 2048;
   EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Gemv);
+  params.n = 12;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
+  params.n = 16;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Gemv);
+  params.n = 64;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Gemv);
+  params.n = 68;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
+  params.n = 36;
   params.k = 8193;
   EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
 }
