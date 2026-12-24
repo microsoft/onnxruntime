@@ -68,17 +68,9 @@ const BROWSER_TEST_CASES = [
   [true, true, './browser-test-wasm-image-tensor-image.js', 'ort.min.js', ['port=8081']], // pre-post-process
   [true, true, './browser-test-webgpu-custom-device.js', 'ort.webgpu.min.js'], // user-provided GPUDevice
   [true, true, './browser-test-webgpu-custom-device.js', 'ort.jspi.min.js'], // deprecated CDN compatibility
-  // device lost during a run (auto JSPI, then Asyncify)
-  [true, false, './browser-test-webgpu-device-lost.js', 'ort.webgpu.min.js', ['device_lost=never_settles']],
-  [
-    true,
-    false,
-    './browser-test-webgpu-device-lost.js',
-    'ort.webgpu.min.js',
-    ['device_lost=never_settles', 'jspi=false'],
-  ],
-  [true, false, './browser-test-webgpu-device-lost.js', 'ort.webgpu.min.js', ['device_lost=rejects']],
-  [true, false, './browser-test-webgpu-device-lost.js', 'ort.webgpu.min.js', ['device_lost=rejects', 'jspi=false']],
+  // device lost during a run (auto JSPI, then Asyncify). Run each only with SharedArrayBuffer enabled, to save time.
+  [true, false, './browser-test-webgpu-device-lost.js', 'ort.webgpu.min.js', [], true],
+  [true, false, './browser-test-webgpu-device-lost.js', 'ort.webgpu.min.js', ['jspi=false'], true],
   [true, true, './browser-test-webgpu-external-data.js', 'ort.webgpu.min.js'], // external data
   [true, true, './browser-test-webgpu-external-data-blob.js', 'ort.webgpu.min.js'], // external data as Blob (auto JSPI)
   [true, true, './browser-test-webgpu-external-data-blob.js', 'ort.webgpu.min.js', ['jspi=false']], // external data as Blob (Asyncify fallback)

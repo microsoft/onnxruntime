@@ -1035,6 +1035,7 @@ Status WebGpuExecutionProvider::OnRunEnd(bool /* sync_stream */, const onnxrunti
     }
 #endif
   });
+  const bool is_profiling = (session_profiler_ && session_profiler_->Enabled()) || run_options.enable_profiling;
   // When capturing, flushing creates the replay-ready dispatch entries before
   // CaptureEnd() detaches their external storage.
   Status flush_status = context_.Flush(BufferManager(), *recording_);
@@ -1048,6 +1049,9 @@ Status WebGpuExecutionProvider::OnRunEnd(bool /* sync_stream */, const onnxrunti
         commands_it->second.clear();
       }
     }
+    if (is_profiling) {
+      context_.DiscardProfilingData();
+    }
     graph_buffer_mgr_active_ = false;
     if (context_.ValidationMode() >= ValidationMode::Basic) {
       static_cast<void>(context_.PopErrorScope());
@@ -1056,23 +1060,27 @@ Status WebGpuExecutionProvider::OnRunEnd(bool /* sync_stream */, const onnxrunti
     return flush_status;
   }
 
+  Status run_status = Status::OK();
   if (IsGraphCaptureEnabled() && !IsGraphCaptured(current_graph_annotation_id_)) {
     if (current_graph_annotation_id_ != -1 && IsGraphCaptureAllowed()) {
       context_.CaptureEnd(*recording_);
       captured_graph_ids_.insert(current_graph_annotation_id_);
-      ORT_RETURN_IF_ERROR(ReplayGraph(current_graph_annotation_id_));
+      run_status = ReplayGraph(current_graph_annotation_id_);
     } else {
       IncrementRegularRunCountBeforeGraphCapture();
     }
   }
 
-  Status profiling_status = Status::OK();
-  if (session_profiler_ && session_profiler_->Enabled()) {
+  if (!run_status.IsOK()) {
+    if (is_profiling) {
+      context_.DiscardProfilingData();
+    }
+  } else if (session_profiler_ && session_profiler_->Enabled()) {
     // Session-level profiling: collect into profiler's own events storage.
-    profiling_status = context_.CollectProfilingData(session_profiler_->GpuEvents());
+    run_status = context_.CollectProfilingData(session_profiler_->GpuEvents());
   } else if (run_options.enable_profiling) {
     // Run-level profiling: collect into shared events vector.
-    profiling_status = context_.CollectProfilingData();
+    run_status = context_.CollectProfilingData();
   }
 
 #if defined(ENABLE_PIX_FOR_WEBGPU_EP)
@@ -1088,10 +1096,10 @@ Status WebGpuExecutionProvider::OnRunEnd(bool /* sync_stream */, const onnxrunti
   if (context_.ValidationMode() >= ValidationMode::Basic) {
     // Always pop the scope that OnRunStart pushed, but report the earlier error.
     Status scope_status = context_.PopErrorScope();
-    ORT_RETURN_IF_ERROR(profiling_status);
+    ORT_RETURN_IF_ERROR(run_status);
     return scope_status;
   }
-  return profiling_status;
+  return run_status;
 }
 
 bool WebGpuExecutionProvider::IsGraphCaptureEnabled() const {
@@ -1126,14 +1134,18 @@ Status WebGpuExecutionProvider::ReplayGraph(int graph_annotation_id, bool /*sync
   if (session_profiler_ && session_profiler_->Enabled()) {
     context_.StartProfiling();
   }
-  context_.Replay(captured_graphs_.at(graph_annotation_id),
-                  *per_graph_buffer_mgrs_.at(graph_annotation_id),
-                  *recording_);
+  Status status = context_.Replay(captured_graphs_.at(graph_annotation_id),
+                                  *per_graph_buffer_mgrs_.at(graph_annotation_id),
+                                  *recording_);
   if (session_profiler_ && session_profiler_->Enabled()) {
-    // Session-level profiling: collect into profiler's own events storage.
-    ORT_RETURN_IF_ERROR(context_.CollectProfilingData(session_profiler_->GpuEvents()));
+    if (status.IsOK()) {
+      // Session-level profiling: collect into profiler's own events storage.
+      status = context_.CollectProfilingData(session_profiler_->GpuEvents());
+    } else {
+      context_.DiscardProfilingData();
+    }
   }
-  return Status::OK();
+  return status;
 }
 
 Status WebGpuExecutionProvider::ReleaseCapturedGraph(int graph_annotation_id) {

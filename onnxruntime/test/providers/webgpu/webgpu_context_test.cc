@@ -1553,6 +1553,38 @@ TEST(WebGpuContextTest, CollectProfilingDataReturnsStatusOnFailure) {
 #endif
 }
 
+// A run whose last flush fails must still end the profiling window and pop the error scope that it pushed.
+TEST(WebGpuContextTest, FailedRunEndCleansUp) {
+  ConfigOptions options;
+  ASSERT_STATUS_OK(options.AddConfigEntry(webgpu::options::kEnableGraphCapture,
+                                          webgpu::options::kEnableGraphCapture_ON));
+  auto ep = WebGpuProviderFactoryCreator::Create(options)->CreateProvider();
+  auto& webgpu_ep = static_cast<WebGpuExecutionProvider&>(*ep);
+  auto& context = webgpu::WebGpuContextFactory::GetContext(0);
+  auto& recording = webgpu_ep.Recording();
+  auto add_invalid_dispatch = [&recording]() {
+    webgpu::DispatchCommandInfo invalid_dispatch;
+    invalid_dispatch.program_key = "run-end-missing-pipeline";
+    recording.deferred_dispatches.push_back(std::move(invalid_dispatch));
+    recording.has_unsubmitted_work.store(true, std::memory_order_relaxed);
+  };
+
+  context.SetProfilingStartTime(std::chrono::high_resolution_clock::now());
+  RunOptions run_options;
+  run_options.enable_profiling = true;
+  ASSERT_STATUS_OK(webgpu_ep.OnRunStart(run_options));
+  add_invalid_dispatch();
+  ASSERT_STATUS_NOT_OK_AND_HAS_SUBSTR(webgpu_ep.OnRunEnd(false, run_options), "No cached or pending pipeline");
+  profiling::Events events;
+  EXPECT_NO_THROW(context.EndProfiling(TimePoint{}, events));
+
+  // A failed replay returns its error and leaves the replaying state.
+  add_invalid_dispatch();
+  ASSERT_STATUS_NOT_OK_AND_HAS_SUBSTR(context.Replay({}, webgpu_ep.BufferManager(), recording),
+                                      "No cached or pending pipeline");
+  EXPECT_EQ(recording.graph_capture_state, webgpu::GraphCaptureState::Default);
+}
+
 TEST(WebGpuContextTest, DownloadReturnsStatusOnDeferredDispatchFailure) {
   ConfigOptions options;
   auto ep = WebGpuProviderFactoryCreator::Create(options)->CreateProvider();

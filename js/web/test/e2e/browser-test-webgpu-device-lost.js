@@ -4,10 +4,8 @@
 'use strict';
 
 // Loses the device while a run waits for its output readback, then checks that this run and the next one both fail
-// instead of hanging. `device_lost=never_settles` simulates Safari, which leaves pending GPU promises unsettled when
-// its GPU process crashes; `device_lost=rejects` uses the browser's own behavior.
-it('Browser E2E testing - WebGPU backend device lost during a run', async function () {
-  const neverSettles = __ort_arg_device_lost === 'never_settles';
+// instead of hanging.
+async function testDeviceLost(neverSettles) {
   if (typeof __ort_arg_jspi === 'string') {
     ort.env.wasm.jspi = __ort_arg_jspi === 'true';
   }
@@ -32,36 +30,37 @@ it('Browser E2E testing - WebGPU backend device lost during a run', async functi
     return result;
   };
 
+  // The previous test's device is gone: its session was released, so this creates a new one.
   const session = await createSession(ort, {
     executionProviders: ['webgpu'],
     extra: { session: { disable_cpu_ep_fallback: '1' } },
   });
-  const { c } = await session.run(feeds);
-  assert(c.data.every((v) => v === 4));
-
-  const device = await ort.env.webgpu.device;
-  let lost = false;
   const originals = [
     [GPUBuffer.prototype, 'mapAsync'],
     [GPUQueue.prototype, 'onSubmittedWorkDone'],
     [GPUDevice.prototype, 'popErrorScope'],
   ].map(([prototype, method]) => [prototype, method, prototype[method]]);
-  for (const [prototype, method, original] of originals) {
-    prototype[method] = function (...args) {
-      const promise = original.apply(this, args);
-      if (method === 'mapAsync' && !lost) {
-        lost = true;
-        device.destroy();
-      }
-      if (neverSettles && lost) {
-        promise.catch(() => {}); // The caller never sees this promise, so its rejection would be unhandled.
-        return new Promise(() => {});
-      }
-      return promise;
-    };
-  }
-
   try {
+    const { c } = await session.run(feeds);
+    assert(c.data.every((v) => v === 4));
+
+    const device = await ort.env.webgpu.device;
+    let lost = false;
+    for (const [prototype, method, original] of originals) {
+      prototype[method] = function (...args) {
+        const promise = original.apply(this, args);
+        if (method === 'mapAsync' && !lost) {
+          lost = true;
+          device.destroy();
+        }
+        if (neverSettles && lost) {
+          promise.catch(() => {}); // The caller never sees this promise, so its rejection would be unhandled.
+          return new Promise(() => {});
+        }
+        return promise;
+      };
+    }
+
     const pending = await expectRunFails(session, 'pending run');
     assert(lost);
     if (neverSettles) {
@@ -72,5 +71,15 @@ it('Browser E2E testing - WebGPU backend device lost during a run', async functi
     for (const [prototype, method, original] of originals) {
       prototype[method] = original;
     }
+    await session.release();
   }
+}
+
+it('Browser E2E testing - WebGPU backend device lost during a run', async function () {
+  await testDeviceLost(false);
+});
+
+// Safari leaves pending GPU promises unsettled when its GPU process crashes.
+it('Browser E2E testing - WebGPU backend device lost during a run, GPU promises never settle', async function () {
+  await testDeviceLost(true);
 });
