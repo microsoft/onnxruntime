@@ -183,6 +183,21 @@ class TestInferenceSession(unittest.TestCase):
             else:
                 raise onnxruntime_error
 
+    def test_model_serialization_removes_empty_external_initializers_file(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            so = onnxrt.SessionOptions()
+            so.optimized_model_filepath = os.path.join(temp_dir, "optimized.onnx")
+            external_initializers_file = "外部.bin"
+            so.add_session_config_entry(
+                "session.optimized_model_external_initializers_file_name", external_initializers_file
+            )
+            # The only initializer in mul_1.onnx is 24 bytes.
+            so.add_session_config_entry("session.optimized_model_external_initializers_min_size_in_bytes", "100")
+
+            onnxrt.InferenceSession(get_name("mul_1.onnx"), sess_options=so, providers=["CPUExecutionProvider"])
+            self.assertTrue(os.path.isfile(so.optimized_model_filepath))
+            self.assertFalse(os.path.exists(os.path.join(temp_dir, external_initializers_file)))
+
     def test_model_serialization_with_external_initializers_to_directory(self):
         try:
             so = onnxrt.SessionOptions()
