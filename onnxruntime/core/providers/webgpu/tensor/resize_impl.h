@@ -15,16 +15,19 @@ class ResizeNearestProgram final : public Program<ResizeNearestProgram> {
   ResizeNearestProgram(onnxruntime::ResizeCoordinateTransformationMode coordinate_transform_mode,
                        onnxruntime::ResizeNearestMode nearest_mode,
                        bool extrapolation_enabled,
-                       int32_t rank) : Program{"ResizeNearest2D"},
-                                       coordinate_transform_mode_{coordinate_transform_mode},
-                                       nearest_mode_{nearest_mode},
-                                       extrapolation_enabled_{extrapolation_enabled},
-                                       rank_{rank} {}
+                       int32_t rank,
+                       bool integer_asymmetric_floor = false) : Program{"ResizeNearest2D"},
+                                                                coordinate_transform_mode_{coordinate_transform_mode},
+                                                                nearest_mode_{nearest_mode},
+                                                                extrapolation_enabled_{extrapolation_enabled},
+                                                                rank_{rank},
+                                                                integer_asymmetric_floor_{integer_asymmetric_floor} {}
 
   Status GenerateShaderCode(ShaderHelper& sh) const override;
 
   WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES({"roi", ProgramUniformVariableDataType::Float32},
                                           {"scales", ProgramUniformVariableDataType::Float32},
+                                          {"scale_shifts", ProgramUniformVariableDataType::Uint32},
                                           {"output_size", ProgramUniformVariableDataType::Uint32},
                                           {"extrapolation_value", ProgramUniformVariableDataType::Float32});
 
@@ -33,6 +36,7 @@ class ResizeNearestProgram final : public Program<ResizeNearestProgram> {
   onnxruntime::ResizeNearestMode nearest_mode_;
   bool extrapolation_enabled_;
   int32_t rank_;
+  bool integer_asymmetric_floor_;
 };
 
 class ResizeBilinearProgram final : public Program<ResizeBilinearProgram> {

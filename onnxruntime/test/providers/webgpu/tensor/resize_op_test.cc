@@ -261,7 +261,10 @@ void TestNearestResizeFloat() {
       TestNearestResizeVsReference<float>({1, 4, 5, channels}, {1.f, 2.f, 3.f, 1.f}, "asymmetric", mode);
     }
   }
-  TestNearestResizeVsReference<float>({1, 4, 4, 4}, {1.f, 1.5f, 1.5f, 1.f}, "half_pixel", "round_prefer_ceil");
+  TestNearestResizeVsReference<float>({1, 4, 5, 4}, {1.f, 2.f, 4.f, 1.f}, "asymmetric", "floor");
+  TestNearestResizeVsReference<float>({1, 4, 5, 4}, {1.f, 1.5f, 2.f, 1.f}, "asymmetric", "floor");
+  TestNearestResizeVsReference<float>({1, 4, 5, 4}, {1.f, 0.5f, 2.f, 1.f}, "asymmetric", "floor");
+  TestNearestResizeVsReference<float>({1, 4, 5, 4}, {1.f, 1.5f, 1.5f, 1.f}, "half_pixel", "round_prefer_ceil");
   TestNearestResizeVsReference<float>({1, 4, 5, 2}, {1.f, 2.f, 2.f, 1.f}, "align_corners", "round_prefer_floor");
 
   // Channel dimension scaled on NCHW: the last (width) axis stays unscaled.
@@ -286,6 +289,7 @@ void TestNearestResizeFloat16() {
     TestNearestResizeVsReference<MLFloat16>({1, 4, 5, channels}, {1.f, 2.f, 3.f, 1.f}, "asymmetric",
                                             "round_prefer_floor");
   }
+  TestNearestResizeVsReference<MLFloat16>({1, 4, 5, 4}, {1.f, 2.f, 4.f, 1.f}, "asymmetric", "floor");
   TestNearestResizeVsReference<MLFloat16>({1, 4, 4, 4}, {1.f, 1.5f, 1.5f, 1.f}, "half_pixel",
                                           "round_prefer_ceil");
 
@@ -297,6 +301,7 @@ void TestNearestResizeFloat16() {
 void TestNearestResizeInt32() {
   // Packed vec4, vec2 and scalar (odd channel count) NHWC inputs.
   TestNearestResizeVsReference<int32_t>({1, 4, 5, 4}, {1.f, 2.f, 3.f, 1.f}, "asymmetric", "round_prefer_floor");
+  TestNearestResizeVsReference<int32_t>({1, 4, 5, 4}, {1.f, 2.f, 4.f, 1.f}, "asymmetric", "floor");
   TestNearestResizeVsReference<int32_t>({1, 4, 5, 2}, {1.f, 1.5f, 1.5f, 1.f}, "half_pixel", "round_prefer_ceil");
   TestNearestResizeVsReference<int32_t>({1, 4, 5, 3}, {1.f, 2.f, 3.f, 1.f}, "asymmetric", "ceil");
   // Packed vec2 tf_crop_and_resize with extrapolation.
