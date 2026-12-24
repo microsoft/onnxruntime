@@ -84,7 +84,8 @@ template <typename T>
 void RunConv2dSpatialTiledEndToEndTest(bool use_auto_pad, const std::string& auto_pad,
                                        bool weight_is_initializer, bool has_bias,
                                        const std::string& activation = "",
-                                       const std::vector<float>& activation_params = {}) {
+                                       const std::vector<float>& activation_params = {},
+                                       int64_t cout = 32) {
   auto webgpu_ep = DefaultWebGpuExecutionProvider();
   if (!webgpu_ep) {
     GTEST_SKIP() << "WebGPU execution provider is not available.";
@@ -101,7 +102,6 @@ void RunConv2dSpatialTiledEndToEndTest(bool use_auto_pad, const std::string& aut
   constexpr int64_t in_h = 9;
   constexpr int64_t in_w = 11;
   constexpr int64_t cin = 8;
-  constexpr int64_t cout = 32;
   constexpr int64_t kernel = 3;
   constexpr int64_t stride = 1;
   int64_t pad_h = 1, pad_w = 1, out_h = in_h, out_w = in_w;
@@ -226,6 +226,11 @@ TEST(Conv2dSpatialTiledEndToEndTest, Float16PrepackAndAutoPad) {
                                                /*has_bias=*/true);
   RunConv2dSpatialTiledEndToEndTest<MLFloat16>(/*use_auto_pad=*/true, "SAME_UPPER", /*weight_is_initializer=*/true,
                                                /*has_bias=*/true, "Relu");
+}
+
+TEST(Conv2dSpatialTiledEndToEndTest, NarrowOutputTileAndWeightPrefetch) {
+  RunConv2dSpatialTiledEndToEndTest<float>(/*use_auto_pad=*/false, "", /*weight_is_initializer=*/true,
+                                           /*has_bias=*/true, "", {}, /*cout=*/256);
 }
 
 TEST(Conv2dSpatialTiledEndToEndTest, FusedActivations) {

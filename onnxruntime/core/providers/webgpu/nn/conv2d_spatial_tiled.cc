@@ -30,8 +30,11 @@ uint32_t OutputComponentsFor(uint32_t output_channels) {
   return output_channels % 32 == 0 ? 4u : 1u;
 }
 
-uint32_t OutputChannelsTileFor(uint32_t output_channels) {
+uint32_t OutputChannelsTileFor(uint32_t output_channels, bool narrow_output_tile) {
   if (output_channels % 32 == 0) {
+    if (narrow_output_tile) {
+      return 32u;
+    }
     return output_channels % 64 == 0 ? 64u : 32u;
   }
   return std::min<uint32_t>(output_channels, 16u);
@@ -51,12 +54,13 @@ bool ProductFitsUint32(std::initializer_list<int64_t> factors) {
 }  // namespace
 
 bool GetConv2dSpatialTiledConfig(uint32_t output_channels,
-                                 Conv2dSpatialTiledConfig& config) {
+                                 Conv2dSpatialTiledConfig& config,
+                                 bool narrow_output_tile) {
   if (output_channels == 0 || (output_channels > 16 && output_channels % 32 != 0)) {
     return false;
   }
   const uint32_t output_components = OutputComponentsFor(output_channels);
-  const uint32_t output_channels_tile = OutputChannelsTileFor(output_channels);
+  const uint32_t output_channels_tile = OutputChannelsTileFor(output_channels, narrow_output_tile);
   const uint32_t output_vectors_tile = output_components == 4 ? output_channels_tile / 4 : output_channels_tile;
   const uint32_t tile_width = TileWidthFor(output_vectors_tile);
   const uint32_t accumulators_per_thread = kPixelBlockWidth * kPixelBlockHeight;
@@ -104,7 +108,8 @@ bool CanApplyConv2dSpatialTiled(bool is_channels_last, int64_t group, MLDataType
 
 bool Conv2dSpatialTiledFitsGeometry(int64_t batch, int64_t input_height, int64_t input_width,
                                     uint32_t input_channels, int64_t output_height, int64_t output_width,
-                                    uint32_t output_channels, uint32_t pad_h, uint32_t pad_w) {
+                                    uint32_t output_channels, uint32_t pad_h, uint32_t pad_w,
+                                    bool narrow_output_tile) {
   constexpr int64_t kMaxInt32 = std::numeric_limits<int32_t>::max();
   constexpr uint64_t kMaxU32 = std::numeric_limits<uint32_t>::max();
   if (batch <= 0 || input_height <= 0 || input_width <= 0 || output_height <= 0 || output_width <= 0 ||
@@ -123,7 +128,7 @@ bool Conv2dSpatialTiledFitsGeometry(int64_t batch, int64_t input_height, int64_t
     return false;
   }
   Conv2dSpatialTiledConfig config;
-  if (!GetConv2dSpatialTiledConfig(output_channels, config)) {
+  if (!GetConv2dSpatialTiledConfig(output_channels, config, narrow_output_tile)) {
     return false;
   }
   const uint32_t output_channels_tile = config.output_channels_tile;
@@ -148,6 +153,13 @@ bool Conv2dSpatialTiledFitsGeometry(int64_t batch, int64_t input_height, int64_t
     return false;
   }
   return true;
+}
+
+// Low-parallelism dispatches cannot hide the global weight-load latency behind other
+// workgroups, so prefetching the next input chunk's weights across compute pays off there.
+bool Conv2dSpatialTiledPrefersWeightPrefetch(uint64_t workgroups) {
+  constexpr uint64_t kMaxWorkgroupsForWeightPrefetch = 64;
+  return workgroups > 0 && workgroups <= kMaxWorkgroupsForWeightPrefetch;
 }
 
 bool Conv2dSpatialTiledFitsDeviceLimits(const Conv2dSpatialTiledConfig& config,
@@ -258,9 +270,10 @@ Status Conv2dSpatialTiledProgram::GenerateShaderCode(ShaderHelper& shader) const
            << "  }\n";
     }
   };
-  // Prefetch only the input patch into registers across compute: weights are small and
-  // reading them between the two chunk barriers avoids the register pressure of holding
-  // both prefetched operands, which regresses Intel iGPUs.
+  // The input patch is always prefetched into registers across compute. Weight prefetch
+  // is selected only for low-parallelism dispatches where global load latency cannot be
+  // hidden by other workgroups; higher-parallelism shapes keep weights between barriers
+  // to avoid the register pressure that regresses otherwise.
   const auto emit_store_input_slots = [&]() {
     for (uint32_t s = 0; s < input_slots; ++s) {
       body << "  {\n"
@@ -290,13 +303,48 @@ Status Conv2dSpatialTiledProgram::GenerateShaderCode(ShaderHelper& shader) const
            << "  }\n";
     }
   };
+  const auto emit_prefetch_weight_slots = [&](const std::string& c_expr) {
+    for (uint32_t s = 0; s < weight_slots; ++s) {
+      body << "  {\n"
+           << "    let i = tid + " << s * thread_count << ";\n"
+           << "    if (i < " << shared_weights << " && " << c_expr << " < cin_vec) {\n"
+           << "      let oc = u32(i) % " << output_vectors_tile << "u;\n"
+           << "      let q = u32(i) / " << output_vectors_tile << "u;\n"
+           << "      let k = q % " << kChunkVectorChannels << "u;\n"
+           << "      let tap = q / " << kChunkVectorChannels << "u;\n"
+           << "      let global_oc = u32(oc_wg) * " << output_vectors_tile << "u + oc;\n"
+           << "      if (global_oc < cout_vec) {\n"
+           << "        let w_offset = ((tap * (cin_vec * " << kChunkVectorChannels << "u) + ((" << c_expr << ") * "
+           << kChunkVectorChannels << "u + k)) * cout_vec + global_oc);\n"
+           << "        nw" << s << " = " << to_value_type(w.GetByOffset("w_offset")) << ";\n"
+           << "      }\n"
+           << "    }\n"
+           << "  }\n";
+    }
+  };
+  const auto emit_store_weight_slots = [&]() {
+    for (uint32_t s = 0; s < weight_slots; ++s) {
+      body << "  {\n"
+           << "    let i = tid + " << s * thread_count << ";\n"
+           << "    if (i < " << shared_weights << ") { sw[i] = nw" << s << "; }\n"
+           << "  }\n";
+    }
+  };
   emit_load_input_slots("0u");
   emit_store_input_slots();
   emit_load_weight_slots("0u");
   body << "  workgroupBarrier();\n"
        << "  for (var c = 0u; c < cin_vec; c = c + 1u) {\n";
+  if (prefetch_weights_) {
+    for (uint32_t s = 0; s < weight_slots; ++s) {
+      body << "    var nw" << s << " = " << value_type << "(0.0);\n";
+    }
+  }
   body << "    if (c + 1u < cin_vec) {\n";
   emit_load_input_slots("c + 1u");
+  if (prefetch_weights_) {
+    emit_prefetch_weight_slots("c + 1u");
+  }
   body << "    }\n";
   {
     // Slide two input rows through registers: the 9 taps of a pixel block read
@@ -343,7 +391,11 @@ Status Conv2dSpatialTiledProgram::GenerateShaderCode(ShaderHelper& shader) const
   body << "    if (c + 1u < cin_vec) {\n"
        << "      workgroupBarrier();\n";
   emit_store_input_slots();
-  emit_load_weight_slots("c + 1u");
+  if (prefetch_weights_) {
+    emit_store_weight_slots();
+  } else {
+    emit_load_weight_slots("c + 1u");
+  }
   body << "      workgroupBarrier();\n"
        << "    }\n"
        << "  }\n"

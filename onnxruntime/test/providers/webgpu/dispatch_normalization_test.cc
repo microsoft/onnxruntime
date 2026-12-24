@@ -139,6 +139,16 @@ TEST(WebGpuDispatchNormalizationTest, Conv2dSpatialTiledConfigAndDeviceLimits) {
   EXPECT_EQ(config.tile_width, 8u);
   EXPECT_EQ(config.tile_height, 8u);
   EXPECT_EQ(config.thread_count, 256u);
+  ASSERT_TRUE(GetConv2dSpatialTiledConfig(256, config, true));
+  EXPECT_EQ(config.output_channels_tile, 32u);
+  EXPECT_EQ(config.output_vectors_tile, 8u);
+  EXPECT_EQ(config.tile_width, 16u);
+  EXPECT_EQ(config.tile_height, 8u);
+  EXPECT_EQ(config.thread_count, 256u);
+  EXPECT_TRUE(Conv2dSpatialTiledPrefersWeightPrefetch(1));
+  EXPECT_TRUE(Conv2dSpatialTiledPrefersWeightPrefetch(64));
+  EXPECT_FALSE(Conv2dSpatialTiledPrefersWeightPrefetch(0));
+  EXPECT_FALSE(Conv2dSpatialTiledPrefersWeightPrefetch(65));
   ASSERT_TRUE(GetConv2dSpatialTiledConfig(96, config));
   EXPECT_EQ(config.output_channels_tile, 32u);
   ASSERT_TRUE(GetConv2dSpatialTiledConfig(16, config));
