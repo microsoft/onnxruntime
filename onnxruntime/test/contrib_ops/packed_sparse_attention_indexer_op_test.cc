@@ -1514,14 +1514,17 @@ TEST(PackedSparseAttentionIndexerTest, QsaTwoPassPrefillSelectsLikeExactScores) 
     int tokens;
     int past_blocks;
     std::optional<float> scale;
+    int state_capacity = 6603;  // rows of scores that are not 8-byte aligned
   };
-  for (const Case& c : {Case{70, 100, {}},           // fewer blocks than selected for the first rows
-                        Case{130, 1000, {}},         // every block is a candidate
-                        Case{97, 6001, {}},          // the candidates come from a sampled threshold
-                        Case{65, 6001, 1000.0f}}) {  // the scores exceed FP16, so the exact kernels select every row
+  for (const Case& c : {Case{70, 100, {}},        // fewer blocks than selected for the first rows
+                        Case{130, 1000, {}},      // every block is a candidate
+                        Case{97, 6001, {}},       // the candidates come from a sampled threshold
+                        Case{65, 6001, 1000.0f},  // the scores exceed FP16, so the exact kernels select every row
+                        // The scores of 1200 rows do not fit in the scratch: the rows are selected in two groups.
+                        Case{1200, 300, {}, 65536},
+                        Case{1200, 300, 1000.0f, 65536}}) {
     SCOPED_TRACE("tokens=" + std::to_string(c.tokens) + " past_blocks=" + std::to_string(c.past_blocks));
-    // The capacity gives rows of scores that are not 8-byte aligned.
-    QsaPackedProblem problem = MakeQsaTwoPassPrefillProblem(c.tokens, c.past_blocks, 6603);
+    QsaPackedProblem problem = MakeQsaTwoPassPrefillProblem(c.tokens, c.past_blocks, c.state_capacity);
     problem.scale = c.scale;
     std::mt19937 rng(static_cast<uint32_t>(c.tokens));
     std::normal_distribution<float> normal(0.0f, 1.0f);

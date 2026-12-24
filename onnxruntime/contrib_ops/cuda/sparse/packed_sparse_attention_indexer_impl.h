@@ -34,6 +34,9 @@ struct PackedSparseAttentionIndexerParams {
   int capacity = 0;         // selected_indices.shape[1]
   int output_capacity = 0;
   bool state_only = false;
+  // The rows that a selection kernel of a prompt chunk handles, set by the launch function.
+  int first_row = 0;
+  int end_row = 0;
   float epsilon = 1e-6f;
   float scale = 0.0f;
 
@@ -56,8 +59,8 @@ struct PackedSparseAttentionIndexerParams {
 // Scratch requirements, in float elements.
 size_t GetQsaPackedWorkspaceFloatCount(const PackedSparseAttentionIndexerParams& params);
 size_t GetCsaPackedWorkspaceFloatCount(const PackedSparseAttentionIndexerParams& params);
-// Offset, in float elements, of the int32 flags that the two-pass prompt selection keeps in the QSA scratch: 1 for a row
-// that it leaves to the exact kernels, otherwise 0.
+// Offset, in float elements, of the int32 flags that the two-pass prompt selection keeps in the QSA scratch for the rows
+// of a group: 1 for a row that it leaves to the exact kernels, otherwise 0.
 size_t GetQsaExactRowsOffset(const PackedSparseAttentionIndexerParams& params);
 
 // A second stream (with fork and join events, all owned by the caller) on which the QSA query rotation runs next to
