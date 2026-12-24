@@ -29,6 +29,7 @@
 
 #pragma once
 
+#include "core/providers/cuda/cu_inc/programmatic_launch.cuh"
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -124,7 +125,8 @@ struct Stage {
 template <int KWarps, int ColTiles, int GroupSize, int Depth, int MinBlocks>
 __global__ void __launch_bounds__(KWarps * 32, MinBlocks)
     Int8TcGemvKernel(const __nv_bfloat16* __restrict__ act, const uint8_t* __restrict__ weight,
-                     const __nv_bfloat16* __restrict__ scales, __nv_bfloat16* __restrict__ out, int m, int n, int k) {
+                     const __nv_bfloat16* __restrict__ scales, __nv_bfloat16* __restrict__ out, int m, int n, int k,
+                     int prefetch) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
 #if (__CUDA_ARCH__ >= 900)
   // Lets a programmatic-dependent-launch successor start and prefetch its constants while this kernel runs; it reads
@@ -152,7 +154,7 @@ __global__ void __launch_bounds__(KWarps * 32, MinBlocks)
 
   Stage<ColTiles> st[Depth];
 
-  auto load = [&](Stage<ColTiles>& s, int i) {
+  auto load_weights = [&](Stage<ColTiles>& s, int i) {
     const int tile = warp + i * KWarps;
     const uint8_t* w_tile = w_base + static_cast<int64_t>(i) * (KWarps * 128);
 #pragma unroll
@@ -161,19 +163,21 @@ __global__ void __launch_bounds__(KWarps * 32, MinBlocks)
       s.w[ct][0] = LoadWeights(w_ct);
       s.w[ct][1] = LoadWeights(w_ct + 4 * row_bytes);
     }
-    if (act_valid) {
-      s.a[0] = LoadActivations(ap + static_cast<int64_t>(i) * (KWarps * kTileK));
-      s.a[1] = LoadActivations(ap + static_cast<int64_t>(i) * (KWarps * kTileK) + 8);
-    } else {
-      s.a[0] = make_uint4(0, 0, 0, 0);
-      s.a[1] = make_uint4(0, 0, 0, 0);
-    }
     const int64_t group_row = static_cast<int64_t>((tile * kTileK + t * 16) / GroupSize) * n;
     const __nv_bfloat16* s_row = s_base + group_row;
 #pragma unroll
     for (int ct = 0; ct < ColTiles; ++ct) {
       s.s[ct][0] = LoadScale(s_row + ct * kMmaColumns);
       s.s[ct][1] = LoadScale(s_row + ct * kMmaColumns + 8);
+    }
+  };
+  auto load_activations = [&](Stage<ColTiles>& s, int i) {
+    if (act_valid) {
+      s.a[0] = LoadActivations(ap + static_cast<int64_t>(i) * (KWarps * kTileK));
+      s.a[1] = LoadActivations(ap + static_cast<int64_t>(i) * (KWarps * kTileK) + 8);
+    } else {
+      s.a[0] = make_uint4(0, 0, 0, 0);
+      s.a[1] = make_uint4(0, 0, 0, 0);
     }
   };
 
@@ -212,7 +216,30 @@ __global__ void __launch_bounds__(KWarps * 32, MinBlocks)
 #pragma unroll
   for (int s = 0; s < Depth; ++s) {
     if (s < iters) {
-      load(st[s], s);
+      load_weights(st[s], s);
+    }
+  }
+  // The weights of the next `prefetch` steps are requested for the L2 cache, which keeps more of them in flight than
+  // the registers can hold. Requesting all of them at once would delay the loads of the kernels that still run. A line
+  // holds one K tile of a column pair.
+  const auto prefetch_weights = [&](int i) {
+    if (t == 0 && (g & 1) == 0 && i < iters) {
+#pragma unroll
+      for (int ct = 0; ct < ColTiles; ++ct) {
+        const uint8_t* w_ct =
+            w_base + static_cast<int64_t>(i) * (KWarps * 128) + static_cast<int64_t>(ct * 8) * row_bytes;
+        onnxruntime::cuda::PrefetchL2(w_ct);
+        onnxruntime::cuda::PrefetchL2(w_ct + 4 * row_bytes);
+      }
+    }
+  };
+  for (int i = Depth; i < Depth + prefetch; ++i) prefetch_weights(i);
+  // The weights are constant when this kernel is launched with programmatic dependent launch, the activations are not.
+  onnxruntime::cuda::GridWait();
+#pragma unroll
+  for (int s = 0; s < Depth; ++s) {
+    if (s < iters) {
+      load_activations(st[s], s);
     }
   }
   for (int base = 0; base < iters; base += Depth) {
@@ -222,7 +249,9 @@ __global__ void __launch_bounds__(KWarps * 32, MinBlocks)
       if (i < iters) {
         consume(st[s]);
         if (i + Depth < iters) {
-          load(st[s], i + Depth);
+          load_weights(st[s], i + Depth);
+          if (prefetch > 0) prefetch_weights(i + Depth + prefetch);
+          load_activations(st[s], i + Depth);
         }
       }
     }
@@ -264,16 +293,20 @@ __global__ void __launch_bounds__(KWarps * 32, MinBlocks)
 
 template <int KWarps, int ColTiles, int GroupSize, int Depth, int MinBlocks = 1>
 inline bool LaunchInt8TcGemv(const __nv_bfloat16* act, const uint8_t* weight, const __nv_bfloat16* scales,
-                             __nv_bfloat16* out, int m, int n, int k, cudaStream_t stream) {
+                             __nv_bfloat16* out, int m, int n, int k, bool programmatic, int prefetch,
+                             cudaStream_t stream) {
   cudaFuncAttributes attributes{};
   if (cudaFuncGetAttributes(&attributes, Int8TcGemvKernel<KWarps, ColTiles, GroupSize, Depth, MinBlocks>) !=
           cudaSuccess ||
       attributes.ptxVersion < 80) {
     return false;
   }
-  Int8TcGemvKernel<KWarps, ColTiles, GroupSize, Depth, MinBlocks>
-      <<<n / (ColTiles * kMmaColumns), KWarps * 32, 0, stream>>>(act, weight, scales, out, m, n, k);
-  return true;
+  if (programmatic)
+    onnxruntime::cuda::PreferSharedMemory<Int8TcGemvKernel<KWarps, ColTiles, GroupSize, Depth, MinBlocks>>();
+  return onnxruntime::cuda::LaunchKernel(Int8TcGemvKernel<KWarps, ColTiles, GroupSize, Depth, MinBlocks>,
+                                         dim3(n / (ColTiles * kMmaColumns)), dim3(KWarps * 32), stream,
+                                         programmatic && attributes.ptxVersion >= 90 && attributes.binaryVersion >= 90,
+                                         act, weight, scales, out, m, n, k, programmatic ? prefetch : 0) == cudaSuccess;
 }
 
 struct LaunchConfig {
@@ -296,29 +329,36 @@ struct LaunchConfig {
 // configurations; the legacy scalar kernel is 1.3 - 2.0x slower.
 template <int GroupSize>
 inline LaunchConfig LaunchInt8TcGemvAuto(const __nv_bfloat16* act, const uint8_t* weight, const __nv_bfloat16* scales,
-                                         __nv_bfloat16* out, int m, int n, int k, int sm_count, cudaStream_t stream) {
+                                         __nv_bfloat16* out, int m, int n, int k, int sm_count,
+                                         bool programmatic, int prefetch, cudaStream_t stream) {
   const int64_t blocks = n / kMmaColumns;
   if (blocks <= 2 * sm_count) {
-    if (!LaunchInt8TcGemv<8, 1, GroupSize, 4, 2>(act, weight, scales, out, m, n, k, stream)) return {0, 0, 0};
+    if (!LaunchInt8TcGemv<8, 1, GroupSize, 4, 2>(act, weight, scales, out, m, n, k, programmatic, prefetch, stream))
+      return {0, 0, 0};
     return {8, 4, 2};
   }
   if (blocks <= 3 * sm_count) {
-    if (!LaunchInt8TcGemv<8, 1, GroupSize, 2, 3>(act, weight, scales, out, m, n, k, stream)) return {0, 0, 0};
+    if (!LaunchInt8TcGemv<8, 1, GroupSize, 2, 3>(act, weight, scales, out, m, n, k, programmatic, prefetch, stream))
+      return {0, 0, 0};
     return {8, 2, 3};
   }
   if (blocks <= 4 * sm_count) {
-    if (!LaunchInt8TcGemv<8, 1, GroupSize, 2, 4>(act, weight, scales, out, m, n, k, stream)) return {0, 0, 0};
+    if (!LaunchInt8TcGemv<8, 1, GroupSize, 2, 4>(act, weight, scales, out, m, n, k, programmatic, prefetch, stream))
+      return {0, 0, 0};
     return {8, 2, 4};
   }
   if (blocks <= 7 * sm_count) {
-    if (!LaunchInt8TcGemv<4, 1, GroupSize, 2, 7>(act, weight, scales, out, m, n, k, stream)) return {0, 0, 0};
+    if (!LaunchInt8TcGemv<4, 1, GroupSize, 2, 7>(act, weight, scales, out, m, n, k, programmatic, prefetch, stream))
+      return {0, 0, 0};
     return {4, 2, 7};
   }
   if ((n % (2 * kMmaColumns)) == 0 && blocks >= 32 * sm_count) {
-    if (!LaunchInt8TcGemv<4, 2, GroupSize, 2, 5>(act, weight, scales, out, m, n, k, stream)) return {0, 0, 0};
+    if (!LaunchInt8TcGemv<4, 2, GroupSize, 2, 5>(act, weight, scales, out, m, n, k, programmatic, prefetch, stream))
+      return {0, 0, 0};
     return {4, 2, 5};
   }
-  if (!LaunchInt8TcGemv<4, 1, GroupSize, 2, 8>(act, weight, scales, out, m, n, k, stream)) return {0, 0, 0};
+  if (!LaunchInt8TcGemv<4, 1, GroupSize, 2, 8>(act, weight, scales, out, m, n, k, programmatic, prefetch, stream))
+    return {0, 0, 0};
   return {4, 2, 8};
 }
 
