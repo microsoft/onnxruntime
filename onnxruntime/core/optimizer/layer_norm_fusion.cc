@@ -1,5 +1,6 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
+#include "core/framework/tensorprotoutils.h"
 #include "core/optimizer/initializer.h"
 #include "core/optimizer/layer_norm_fusion.h"
 #include "core/graph/graph_utils.h"
@@ -836,6 +837,13 @@ Status SimplifiedLayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int gr
     }
 
     if (scale == nullptr) {
+      continue;
+    }
+
+    // The WebGPU kernel does not broadcast scale, so it must match the last dimension.
+    if (pow_node.GetExecutionProviderType() == kWebGpuExecutionProvider &&
+        (rmean_input_shape == nullptr || scale->Shape()->dim_size() != 1 ||
+         scale->Shape()->dim(0) != rmean_input_shape->dim(rank - 1))) {
       continue;
     }
 
