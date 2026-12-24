@@ -462,7 +462,7 @@ class InTreeTemplatesSmokeTest(unittest.TestCase):
                 harness_cpp.write_text(_SYNTAX_CHECK_HARNESS, encoding="utf-8")
 
                 if is_msvc:
-                    cmd = [compiler, "/nologo", "/Zs", "/std:c++20", f"/I{include_root}", str(harness_cpp)]
+                    cmd = [compiler, "/nologo", "/utf-8", "/Zs", "/std:c++20", f"/I{include_root}", str(harness_cpp)]
                 else:
                     cmd = [compiler, "-fsyntax-only", "-std=c++20", f"-I{include_root}", str(harness_cpp)]
 
@@ -471,6 +471,7 @@ class InTreeTemplatesSmokeTest(unittest.TestCase):
                     cwd=include_root,
                     capture_output=True,
                     text=True,
+                    errors="replace",
                     check=False,
                     timeout=_SYNTAX_CHECK_TIMEOUT_SECS,
                 )
@@ -479,6 +480,59 @@ class InTreeTemplatesSmokeTest(unittest.TestCase):
                     0,
                     f"{generator}: generated C++ failed syntax check:\n{result.stdout}\n{result.stderr}",
                 )
+
+
+class InTreeSmokeHelpersTest(unittest.TestCase):
+    def test_strip_validated_include_hashes_rejects_omitted_impl_and_bad_digest(self) -> None:
+        pad_content = "// generated pad\n"
+        other_content = "// generated other\n"
+        pad_hash = hashlib.sha256(pad_content.encode("utf-8")).hexdigest()
+        other_hash = hashlib.sha256(other_content.encode("utf-8")).hexdigest()
+        raw_tree = {
+            "index.h": "// index\n",
+            "index_impl.h": "",
+            "generated/tensor/pad.h": pad_content,
+            "generated/tensor/other.h": other_content,
+        }
+        valid_index_impl = (
+            f'#include "{_INCLUDE_PREFIX}generated/tensor/other.h"  // {other_hash}\n'
+            f'#include "{_INCLUDE_PREFIX}generated/tensor/pad.h"  // {pad_hash}\n'
+        )
+        self.assertEqual(
+            _strip_validated_include_hashes(valid_index_impl, raw_tree),
+            [
+                f'#include "{_INCLUDE_PREFIX}generated/tensor/other.h"',
+                f'#include "{_INCLUDE_PREFIX}generated/tensor/pad.h"',
+                "",
+            ],
+        )
+
+        omitted_pad = f'#include "{_INCLUDE_PREFIX}generated/tensor/other.h"  // {other_hash}\n'
+        with self.assertRaisesRegex(AssertionError, "generated/tensor/pad.h"):
+            _strip_validated_include_hashes(omitted_pad, raw_tree)
+
+        zero_digest = (
+            f'#include "{_INCLUDE_PREFIX}generated/tensor/other.h"  // {"0" * 64}\n'
+            f'#include "{_INCLUDE_PREFIX}generated/tensor/pad.h"  // {"0" * 64}\n'
+        )
+        with self.assertRaisesRegex(AssertionError, "SHA-256 mismatch"):
+            _strip_validated_include_hashes(zero_digest, raw_tree)
+
+    def test_str_identifier_scan_ignores_comments_and_string_literals(self) -> None:
+        sample = (
+            "// 1 | // harmless __str_987654\n"
+            "/* block comment __str_888888 */\n"
+            'ss << "literal __str_777777";\n'
+            "ss << __str_0;\n"
+        )
+        code_only = _strip_cpp_comments_and_strings(sample)
+        self.assertEqual([m.group(1) for m in _DANGLING_STR_RE.finditer(code_only)], ["0"])
+
+        with_bare_ref = sample + "ss << __str_987654;\n"
+        self.assertEqual(
+            [m.group(1) for m in _DANGLING_STR_RE.finditer(_strip_cpp_comments_and_strings(with_bare_ref))],
+            ["0", "987654"],
+        )
 
 
 if __name__ == "__main__":  # pragma: no cover
