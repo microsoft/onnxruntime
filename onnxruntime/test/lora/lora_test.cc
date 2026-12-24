@@ -342,7 +342,7 @@ class BoundedLiveAllocAllocator : public IAllocator {
 
   void* Alloc(size_t size) override {
     if (size > 0 && max_live_allocs_ > 0 && live_allocs_ >= max_live_allocs_) {
-      return nullptr;
+      ORT_THROW("BoundedLiveAllocAllocator live allocation limit reached");
     }
     void* ptr = inner_->Alloc(size);
     if (ptr != nullptr) {
@@ -389,7 +389,8 @@ class CountingLoraWebGpuProvider : public WebGpuExecutionProvider {
     auto allocators = WebGpuExecutionProvider::CreatePreferredAllocators();
     if (wrap_bounded_allocator_) {
       for (auto& alloc : allocators) {
-        if (alloc && !alloc->Info().device.UsesCpuMemory()) {
+        if (alloc && !alloc->Info().device.UsesCpuMemory() &&
+            alloc->Info().alloc_type != OrtReadOnlyAllocator) {
           bounded_allocator = std::make_shared<BoundedLiveAllocAllocator>(std::move(alloc));
           alloc = bounded_allocator;
           break;
@@ -508,6 +509,7 @@ TEST(LoraAdapterTest, WebGpuCacheEvictsLeastRecentlyUsedAdapter) {
   auto allocator = session.GetSessionState().GetAllocator(provider->GetDevice());
   ASSERT_NE(allocator, nullptr);
   ASSERT_NE(provider->bounded_allocator, nullptr);
+  ASSERT_EQ(allocator, provider->bounded_allocator);
 
   OrtValue input;
   Tensor::InitOrtValue(DataTypeImpl::GetType<float>(), TensorShape{4, 4}, std::make_shared<CPUAllocator>(), input);
@@ -576,9 +578,15 @@ TEST(LoraAdapterTest, WebGpuCacheEvictsLeastRecentlyUsedAdapter) {
   EXPECT_EQ(provider->uploads.count, 1u);
 
   // Adapter 1 was evicted, so running it again must re-upload (while still staying within the 4-adapter budget).
+  // Also list all 4 currently cached adapters after adapter 1 with overlapping parameter names:
+  // only adapter 1 supplies weights, so shadowed cached adapters must not block pre-allocation eviction.
   provider->uploads.source = &adapter_feeds[1].at("lora_param_a").Get<Tensor>();
   provider->uploads.count = 0;
-  run_adapter(1);
+  {
+    RunOptions overlap_options;
+    overlap_options.active_adapters = {&adapters[1], &adapters[0], &adapters[2], &adapters[3], &adapters[4]};
+    run(overlap_options, adapter_feeds[1], 28.0f + 126.0f * 2.0f);
+  }
   EXPECT_EQ(provider->uploads.count, 1u);
   EXPECT_EQ(allocation_count(), baseline_allocations + 8);
   provider->uploads.source = nullptr;

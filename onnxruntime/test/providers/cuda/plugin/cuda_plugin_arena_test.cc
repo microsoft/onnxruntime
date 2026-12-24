@@ -1662,7 +1662,9 @@ TEST_F(CudaPluginArenaTest, MempoolAllocator_LoraInputCacheUploadReuseAndCleanup
     ASSERT_EQ(outputs.size(), 1u);
     EXPECT_FLOAT_EQ(outputs[0].GetTensorData<float>()[0], 28.0f);
   }
-  const int64_t baseline_in_use = GetStatInt(allocator.GetStats(), "InUse");
+  const auto baseline_stats = allocator.GetStats();
+  const int64_t baseline_in_use = GetStatInt(baseline_stats, "InUse");
+  const int64_t allocs_before_first = GetStatInt(baseline_stats, "NumAllocs");
 
   // Build an adapter buffer in memory.
   constexpr std::array<int64_t, 2> a_shape{4, 1}, b_shape{1, 4};
@@ -1689,6 +1691,7 @@ TEST_F(CudaPluginArenaTest, MempoolAllocator_LoraInputCacheUploadReuseAndCleanup
     const auto stats_after_first = allocator.GetStats();
     const int64_t cached_in_use = GetStatInt(stats_after_first, "InUse");
     const int64_t allocs_after_first = GetStatInt(stats_after_first, "NumAllocs");
+    const int64_t first_run_allocs = allocs_after_first - allocs_before_first;
     EXPECT_GT(cached_in_use, baseline_in_use);
 
     // Second run: reuses cached device tensors (no additional retained bytes).
@@ -1697,9 +1700,10 @@ TEST_F(CudaPluginArenaTest, MempoolAllocator_LoraInputCacheUploadReuseAndCleanup
     EXPECT_FLOAT_EQ(out2[0].GetTensorData<float>()[0], 154.0f);
 
     const auto stats_after_second = allocator.GetStats();
+    const int64_t second_run_allocs = GetStatInt(stats_after_second, "NumAllocs") - allocs_after_first;
     EXPECT_EQ(GetStatInt(stats_after_second, "InUse"), cached_in_use);
     // Reusing cached feeds avoids the 2 per-run adapter allocations.
-    EXPECT_LE(GetStatInt(stats_after_second, "NumAllocs") - allocs_after_first, 2);
+    EXPECT_LE(second_run_allocs, first_run_allocs - 2);
   }
 
   // Adapter is destroyed; next run prunes expired cache entries and frees mempool memory.

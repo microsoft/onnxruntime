@@ -3872,14 +3872,12 @@ void InferenceSession::PrepareLoraFeeds(const RunOptions& run_options,
   std::lock_guard<std::mutex> lock{lora_input_cache_mutex_};
   const auto& input_nodes = session_state_->GetInputNodeInfoMap();
   InlinedHashSet<const lora::LoraAdapter*> miss_adapters;
+  InlinedHashSet<const lora::LoraAdapter*> used_cached_adapters;
   for (const auto* adapter : run_options.active_adapters) {
     const auto& token = adapter->CacheToken();
     auto entry = lora_input_cache_.find(adapter);
-    std::unordered_map<std::string, OrtValue>* cache = nullptr;
-    if (entry != lora_input_cache_.end() && entry->second.token.lock() == token) {
-      entry->second.last_used_seq = ++lora_input_cache_use_seq_;
-      cache = &entry->second.device_values;
-    }
+    CachedAdapterInputs* cached_entry =
+        entry != lora_input_cache_.end() && entry->second.token.lock() == token ? &entry->second : nullptr;
     const auto [begin, end] = adapter->GetParamIterators();
     for (auto it = begin; it != end; ++it) {
       const auto& [name, param] = *it;
@@ -3899,13 +3897,15 @@ void InferenceSession::PrepareLoraFeeds(const RunOptions& run_options,
         continue;
       }
 
-      if (cache) {
-        if (const auto cached = cache->find(name); cached != cache->end()) {
+      if (cached_entry) {
+        if (const auto cached = cached_entry->device_values.find(name); cached != cached_entry->device_values.end()) {
           if (!utils::CanSourceSatisfyTarget(source.Location().device, cached->second.Get<Tensor>().Location().device)) {
             if (prepared_feeds.empty()) {
               prepared_feeds.assign(feeds.begin(), feeds.end());
             }
             prepared_feeds[index->second] = cached->second;
+            cached_entry->last_used_seq = ++lora_input_cache_use_seq_;
+            used_cached_adapters.insert(adapter);
           }
           continue;
         }
@@ -3924,7 +3924,7 @@ void InferenceSession::PrepareLoraFeeds(const RunOptions& run_options,
           }) &&
           retained_device_feeds.try_emplace(index->second).second) {
         pending_copies.push_back({adapter, token, index->second});
-        if (!cache) {
+        if (!cached_entry) {
           miss_adapters.insert(adapter);
         }
       }
@@ -3940,9 +3940,7 @@ void InferenceSession::PrepareLoraFeeds(const RunOptions& run_options,
     while (lora_input_cache_.size() > desired_entries) {
       auto victim = lora_input_cache_.end();
       for (auto it = lora_input_cache_.begin(); it != lora_input_cache_.end(); ++it) {
-        const bool is_active = std::find(run_options.active_adapters.begin(), run_options.active_adapters.end(),
-                                         it->first) != run_options.active_adapters.end();
-        if (is_active) {
+        if (used_cached_adapters.count(it->first) != 0) {
           continue;
         }
         if (victim == lora_input_cache_.end() || it->second.last_used_seq < victim->second.last_used_seq) {
@@ -4250,6 +4248,15 @@ Status InferenceSession::RunImpl(const RunOptions& run_options,
       session_state_->IncrementGraphExecutionCounter();
 #endif
 
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+      // Declare before device_stream_collection_holder so any stream cleanup on
+      // early exit finishes before cached/retained device feeds are released.
+      InlinedHashMap<size_t, OrtValue>* retained_feeds = nullptr;
+      InlinedVector<OrtValue> prepared_feeds;
+      InlinedVector<LoraFeedCopy> pending_copies;
+      InlinedHashMap<size_t, OrtValue> retained_device_feeds;
+#endif  // !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+
 #ifdef ORT_ENABLE_STREAM
       DeviceStreamCollectionHolder device_stream_collection_holder(session_state_.get());
       if (run_options.sync_stream != nullptr) {
@@ -4265,10 +4272,6 @@ Status InferenceSession::RunImpl(const RunOptions& run_options,
 
       gsl::span<const OrtValue> feeds_to_execute = feeds;
 #if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
-      InlinedHashMap<size_t, OrtValue>* retained_feeds = nullptr;
-      InlinedVector<OrtValue> prepared_feeds;
-      InlinedVector<LoraFeedCopy> pending_copies;
-      InlinedHashMap<size_t, OrtValue> retained_device_feeds;
       // The session cannot track the last use of inputs in externally synchronized runs.
       // Capture uses graph-owned copies that must outlive the adapter cache.
       const bool capture_run = cached_execution_provider_for_graph_replay_.IsGraphCaptureEnabled() &&
