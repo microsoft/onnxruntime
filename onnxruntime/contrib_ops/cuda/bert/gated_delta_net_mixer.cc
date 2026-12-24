@@ -278,21 +278,44 @@ Status GatedDeltaNetMixer<T>::ComputeInternal(OpKernelContext* context) const {
                        (pending_count == nullptr ||
                         ((reinterpret_cast<uintptr_t>(pending_state->DataRaw()) & 15u) == 0 &&
                          state_update_capacity_ * static_cast<int64_t>(num_heads_v) % 4 == 0));
-  if (!aligned || !mixer::SupportsFused(batch, seq_len, num_heads_qk, num_heads_v, head_size_qk, head_size_v,
-                                        kernel_size, state_length, sizeof(T))) {
+  Tensor* conv_update = nullptr;
+  Tensor* capsule = nullptr;
+  if (state_update_capacity_ > 0) {
+    conv_update = context->Output(3, TensorShape({batch, state_update_capacity_, conv_channels}));
+    capsule = context->Output(4, TensorShape({batch, CapsuleWidth(layout)}));
+  }
+  bool prompt_kernel = false;
+  if constexpr (std::is_same_v<T, BFloat16>) {
+    if (seq_len >= gdn::kChunkedMinTokens) {
+      gdn::Descriptor recurrence;
+      ORT_RETURN_IF_ERROR(GetRecurrenceDescriptor(layout, recurrence));
+      const cudaDeviceProp& prop = GetDeviceProp();
+      const auto address = [](const Tensor* tensor) {
+        return tensor != nullptr ? reinterpret_cast<uintptr_t>(tensor->DataRaw()) : uintptr_t{0};
+      };
+      // The kernel loads the projections and stores the captured keys 16 bytes at a time, and has the operand precision of
+      // the bf16 setting. It runs one thread block per value head, so where GatedDeltaNet selects its split engine, which
+      // fills a large GPU, the composition is faster.
+      prompt_kernel = aligned && ((address(projected) | address(capsule)) & 15u) == 0 &&
+                      (address(conv_update) & 7u) == 0 && projected_width % 8 == 0 &&
+                      state_update_capacity_ * static_cast<int64_t>(num_heads_v) % 4 == 0 &&
+                      recurrence.bf16_precision == gdn::Bf16Precision::kBf16 &&
+                      forced_engine_ == gdn::Engine::kAuto && active_rows == nullptr &&
+                      mixer::SupportsPromptKernel(prop.major, prop.sharedMemPerBlockOptin, batch, seq_len, num_heads_qk,
+                                                  num_heads_v, head_size_qk, head_size_v, kernel_size, state_length,
+                                                  state_update_capacity_) &&
+                      gdn::SelectPlan(recurrence, prop.sharedMemPerBlockOptin).engine != gdn::Engine::kChunkedSplit;
+    }
+  }
+  if (!aligned || (!prompt_kernel && !mixer::SupportsFused(batch, seq_len, num_heads_qk, num_heads_v, head_size_qk,
+                                                           head_size_v, kernel_size, state_length, sizeof(T)))) {
     return ComputeUnfused(context, layout);
   }
 
   if constexpr (sizeof(T) == 2) {
     typedef typename OrtToCudaType<T>::type CudaT;
-    if (!mixer::FusedKernelAvailable<CudaT>(GetDeviceProp().major)) {
+    if (!prompt_kernel && !mixer::FusedKernelAvailable<CudaT>(GetDeviceProp().major)) {
       return ComputeUnfused(context, layout);
-    }
-    Tensor* conv_update = nullptr;
-    Tensor* capsule = nullptr;
-    if (state_update_capacity_ > 0) {
-      conv_update = context->Output(3, TensorShape({batch, state_update_capacity_, conv_channels}));
-      capsule = context->Output(4, TensorShape({batch, CapsuleWidth(layout)}));
     }
     ORT_RETURN_IF_ERROR(CheckPendingUpdates(pending_conv, pending_state, conv_update, capsule));
     mixer::Params<CudaT> p;
@@ -339,6 +362,37 @@ Status GatedDeltaNetMixer<T>::ComputeInternal(OpKernelContext* context) const {
     p.epsilon = epsilon_;
     p.silu_gate = silu_gate_;
     p.transpose_heads = transpose_value_heads_;
+    if constexpr (std::is_same_v<T, BFloat16>) {
+      if (prompt_kernel) {
+        IAllocatorUniquePtr<CudaT> folded_history;
+        if (pending_count != nullptr) {
+          // A prompt chunk is longer than any captured update, so its requests are not deferred: apply their pending
+          // updates first.
+          folded_history = GetScratchBuffer<CudaT>(static_cast<size_t>(batch * conv_channels * state_length),
+                                                   GetComputeStream(context));
+          ORT_RETURN_IF_ERROR(mixer::LaunchFoldConvHistory<CudaT>(p.past_conv, p.pending_conv, p.pending_count,
+                                                                  folded_history.get(), batch,
+                                                                  static_cast<int>(conv_channels), state_length,
+                                                                  state_update_capacity_, Stream(context)));
+          p.past_conv = folded_history.get();
+          gdn::Descriptor desc{};
+          desc.batch = batch;
+          desc.num_heads_q = desc.num_heads_k = num_heads_qk;
+          desc.num_heads_v = num_heads_v;
+          desc.head_size_qk = head_size_qk;
+          desc.head_size_v = head_size_v;
+          desc.state_update_capacity = state_update_capacity_;
+          gdn::VariantPack<CudaT> pack{};
+          pack.initial_state = p.past_state;
+          pack.final_state = p.present_state;
+          pack.pending_state_update = p.pending_state;
+          pack.pending_count = p.pending_count;
+          ORT_RETURN_IF_ERROR(gdn::LaunchFoldPendingState<CudaT>(desc, pack, Stream(context)));
+          p.past_state = p.present_state;
+        }
+        return mixer::LaunchGatedDeltaNetMixerPrompt(p, Stream(context));
+      }
+    }
     return mixer::LaunchGatedDeltaNetMixer<CudaT>(p, Stream(context));
   } else {
     return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "GatedDeltaNetMixer: the fused kernel needs a 16-bit type");
@@ -354,6 +408,51 @@ Status GatedDeltaNetMixer<T>::CheckPendingUpdates(const Tensor* pending_conv, co
                     (state_update != nullptr && Overlaps(*pending_state, *state_update)),
                 "the pending state updates must not share memory with the state update outputs");
   return Status::OK();
+}
+
+template <typename T>
+Status GatedDeltaNetMixer<T>::GetBf16Precision(gdn::Bf16Precision& precision) const {
+  precision = bf16_precision_;
+  if (!has_session_bf16_precision_) {
+    const std::string env_val =
+        ParseEnvironmentVariableWithDefault<std::string>(gdn::kGatedDeltaNetBf16PrecisionEnv, "");
+    if (!env_val.empty()) {
+      ORT_RETURN_IF_NOT(gdn::TryParseBf16Precision(env_val, &precision), gdn::kGatedDeltaNetBf16PrecisionEnv,
+                        " must be one of: fp32, fp16, bf16, got '", env_val, "'");
+    }
+  }
+  return Status::OK();
+}
+
+template <typename T>
+Status GatedDeltaNetMixer<T>::GetRecurrenceDescriptor(const Layout& layout, gdn::Descriptor& desc) const {
+  desc = {};
+  desc.total_tokens = static_cast<int64_t>(layout.batch) * layout.seq_len;
+  desc.batch = layout.batch;
+  desc.num_heads_q = layout.num_heads_qk;
+  desc.num_heads_k = layout.num_heads_qk;
+  desc.num_heads_v = layout.num_heads_v;
+  desc.head_size_qk = layout.head_size_qk;
+  desc.head_size_v = layout.head_size_v;
+  desc.chunk_size = 64;
+  desc.state_update_capacity = state_update_capacity_;
+  desc.state_update_active = state_update_capacity_ > 0;
+  desc.update_rule = gdn::UpdateRule::kGatedDelta;
+  desc.gate_activation = gdn::GateActivation::kSoftplusDecay;
+  desc.beta_activation = gdn::BetaActivation::kSigmoid;
+  if constexpr (std::is_same_v<T, MLFloat16>) {
+    desc.io_type = gdn::IoType::kFloat16;
+  } else if constexpr (std::is_same_v<T, BFloat16>) {
+    desc.io_type = gdn::IoType::kBFloat16;
+  } else {
+    desc.io_type = gdn::IoType::kFloat;
+  }
+  desc.qk_l2_norm = true;
+  desc.preferred_engine = forced_engine_;
+  desc.fp16_state_guard = fp16_state_guard_;
+  desc.sm_major = GetDeviceProp().major;
+  desc.sm_minor = GetDeviceProp().minor;
+  return GetBf16Precision(desc.bf16_precision);
 }
 
 template <typename T>
@@ -450,44 +549,9 @@ Status GatedDeltaNetMixer<T>::ComputeUnfused(OpKernelContext* context, const Lay
   }
 
   // GatedDeltaNet with the packed QKV conv_out, as configured by the composition.
-  gdn::Descriptor desc{};
-  desc.total_tokens = tokens;
-  desc.batch = batch;
-  desc.num_heads_q = layout.num_heads_qk;
-  desc.num_heads_k = layout.num_heads_qk;
-  desc.num_heads_v = num_heads_v;
-  desc.head_size_qk = head_size_qk;
-  desc.head_size_v = head_size_v;
-  desc.chunk_size = 64;
-  desc.state_update_capacity = state_update_capacity_;
-  desc.state_update_active = state_update_capacity_ > 0;
-  desc.update_rule = gdn::UpdateRule::kGatedDelta;
-  desc.gate_activation = gdn::GateActivation::kSoftplusDecay;
-  desc.beta_activation = gdn::BetaActivation::kSigmoid;
-  if constexpr (std::is_same_v<T, MLFloat16>) {
-    desc.io_type = gdn::IoType::kFloat16;
-  } else if constexpr (std::is_same_v<T, BFloat16>) {
-    desc.io_type = gdn::IoType::kBFloat16;
-  } else {
-    desc.io_type = gdn::IoType::kFloat;
-  }
-  desc.qk_l2_norm = true;
-  desc.preferred_engine = forced_engine_;
-  desc.fp16_state_guard = fp16_state_guard_;
-  desc.bf16_precision = bf16_precision_;
-  if (!has_session_bf16_precision_) {
-    const std::string env_val =
-        ParseEnvironmentVariableWithDefault<std::string>(gdn::kGatedDeltaNetBf16PrecisionEnv, "");
-    if (!env_val.empty()) {
-      ORT_RETURN_IF_NOT(gdn::TryParseBf16Precision(env_val, &desc.bf16_precision),
-                        gdn::kGatedDeltaNetBf16PrecisionEnv, " must be one of: fp32, fp16, bf16, got '", env_val,
-                        "'");
-    }
-  }
+  gdn::Descriptor desc;
+  ORT_RETURN_IF_ERROR(GetRecurrenceDescriptor(layout, desc));
   const cudaDeviceProp& prop = GetDeviceProp();
-  desc.sm_major = prop.major;
-  desc.sm_minor = prop.minor;
-
   gdn::Plan plan = gdn::SelectPlan(desc, prop.sharedMemPerBlockOptin);
   if (forced_engine_ == gdn::Engine::kChunked || forced_engine_ == gdn::Engine::kChunkedSplit) {
     ORT_RETURN_IF_NOT(plan.engine == forced_engine_, "GatedDeltaNetMixer: the ", gdn::EngineName(forced_engine_),
