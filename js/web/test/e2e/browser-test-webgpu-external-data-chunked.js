@@ -114,17 +114,25 @@ for (let row = ROWS_PER_CHUNK; row < ROWS; row += ROWS_PER_CHUNK) {
   ROWS_TO_CHECK.push(row - 1, row);
 }
 
-it('Browser E2E testing - WebGPU backend uploads external data in chunks', async function () {
-  if (typeof WebAssembly.Suspending !== 'function') {
-    // Only the JSPI build can wait for the queue while it loads weights. Don't use this.skip(): Karma fails a run whose
-    // tests are all skipped.
-    console.log('Skipped: WebAssembly JSPI is not supported.');
-    return;
+// Only the JSPI build can wait for the queue while it loads weights.
+const skipWithoutJspi = () => {
+  if (isJspiSupported()) {
+    return false;
   }
+  // Don't use this.skip(): Karma fails a run whose tests are all skipped.
+  console.log('Skipped: WebAssembly JSPI is not supported.');
+  return true;
+};
 
-  const { model, weights } = createModel();
+const createSessionWithWeights = ({ model, weights }) =>
+  ort.InferenceSession.create(model, {
+    executionProviders: ['webgpu'],
+    externalData: [{ data: weights, path: WEIGHTS_FILE }],
+  });
 
-  // Record the uploads, and keep the queue "busy" for a while each time the upload waits for it.
+// Creates a session, and records the size of each write and the number of writes before each wait for the queue. Keeps
+// the queue "busy" for a while each time the upload waits for it.
+async function createSessionAndRecordUploads(data) {
   const writes = [];
   const waits = [];
   let isWaiting = false;
@@ -142,42 +150,92 @@ it('Browser E2E testing - WebGPU backend uploads external data in chunks', async
     await delay(50);
     isWaiting = false;
   };
-
-  let session;
   try {
-    session = await ort.InferenceSession.create(model, {
-      executionProviders: ['webgpu'],
-      externalData: [{ data: weights, path: WEIGHTS_FILE }],
-    });
+    const session = await createSessionWithWeights(data);
+    return { session, writes, waits, writesWhileWaiting };
   } finally {
     Object.assign(GPUQueue.prototype, { writeBuffer, onSubmittedWorkDone });
   }
+}
 
-  const sum = (values) => values.reduce((a, b) => a + b, 0);
-  // All weights went through writeBuffer(), each padded to 16 bytes, in chunks.
-  assert(sum(writes) >= weights.byteLength);
-  assert(Math.max(...writes) === UPLOAD_CHUNK_SIZE);
-  // The upload waited in the middle of W1, once the writes of W0 and W1 added up to UPLOAD_WAIT_SIZE, and wrote nothing
-  // more until the queue was done.
-  assert(waits.length >= 1);
-  assert(writesWhileWaiting === 0);
-  let start = 0;
-  for (const end of [...waits, writes.length]) {
-    assert(sum(writes.slice(start, end)) < UPLOAD_WAIT_SIZE + UPLOAD_CHUNK_SIZE);
-    start = end;
+it('Browser E2E testing - WebGPU backend uploads external data in chunks', async function () {
+  if (skipWithoutJspi()) {
+    return;
   }
 
-  const { Y0, Y1, Y2 } = await session.run({
-    rows: new ort.Tensor('int64', BigInt64Array.from(ROWS_TO_CHECK, BigInt), [ROWS_TO_CHECK.length]),
-    x: new ort.Tensor('float32', new Float32Array(32).fill(1), [1, 32]),
-  });
-  for (const [n, output] of [Y0, Y1].entries()) {
-    assert(output.data.length === ROWS_TO_CHECK.length * COLUMNS);
-    assert(
-      output.data.every((value, i) => value === ROWS_TO_CHECK[Math.floor(i / COLUMNS)] * COLUMNS + (i % COLUMNS) + n),
-    );
-  }
-  assert(Y2.data[0] === 32 * 4 && Y2.data[1] === 32 * 3 && Y2.data[2] === 32 * 2);
+  const data = createModel();
+  const { session, writes, waits, writesWhileWaiting } = await createSessionAndRecordUploads(data);
+  try {
+    const sum = (values) => values.reduce((a, b) => a + b, 0);
+    // All weights went through writeBuffer(), each padded to 16 bytes, in chunks.
+    assert(sum(writes) >= data.weights.byteLength);
+    assert(Math.max(...writes) === UPLOAD_CHUNK_SIZE);
+    // The upload waited in the middle of W1, once the writes of W0 and W1 added up to UPLOAD_WAIT_SIZE, and wrote
+    // nothing more until the queue was done.
+    assert(waits.length >= 1);
+    assert(writesWhileWaiting === 0);
+    let start = 0;
+    for (const end of [...waits, writes.length]) {
+      assert(sum(writes.slice(start, end)) < UPLOAD_WAIT_SIZE + UPLOAD_CHUNK_SIZE);
+      start = end;
+    }
 
-  await session.release();
+    const { Y0, Y1, Y2 } = await session.run({
+      rows: new ort.Tensor('int64', BigInt64Array.from(ROWS_TO_CHECK, BigInt), [ROWS_TO_CHECK.length]),
+      x: new ort.Tensor('float32', new Float32Array(32).fill(1), [1, 32]),
+    });
+    for (const [n, output] of [Y0, Y1].entries()) {
+      assert(output.data.length === ROWS_TO_CHECK.length * COLUMNS);
+      assert(
+        output.data.every((value, i) => value === ROWS_TO_CHECK[Math.floor(i / COLUMNS)] * COLUMNS + (i % COLUMNS) + n),
+      );
+    }
+    assert(Y2.data[0] === 32 * 4 && Y2.data[1] === 32 * 3 && Y2.data[2] === 32 * 2);
+  } finally {
+    await session.release();
+  }
+
+  // The next session starts counting from zero, so it waits at the same points.
+  const next = await createSessionAndRecordUploads(data);
+  await next.session.release();
+  assert(next.waits.join() === waits.join());
+});
+
+it('Browser E2E testing - WebGPU backend device lost while uploading external data', async function () {
+  if (skipWithoutJspi()) {
+    return;
+  }
+
+  // Lose the device when the upload waits for the queue, and never settle that wait. Safari does this when its GPU
+  // process crashes.
+  const data = createModel();
+  const devices = [];
+  let lost = false;
+  const { requestDevice } = GPUAdapter.prototype;
+  const { onSubmittedWorkDone } = GPUQueue.prototype;
+  GPUAdapter.prototype.requestDevice = async function () {
+    const device = await requestDevice.apply(this, arguments);
+    devices.push(device);
+    return device;
+  };
+  GPUQueue.prototype.onSubmittedWorkDone = function () {
+    lost = true;
+    devices.forEach((device) => device.destroy());
+    return new Promise(() => {});
+  };
+  try {
+    const result = await Promise.race([
+      createSessionWithWeights(data).then(
+        () => 'resolved',
+        (e) => `rejected: ${e.message}`,
+      ),
+      delay(10000).then(() => 'still pending'),
+    ]);
+    console.log(`session creation: ${result}`);
+    assert(lost);
+    assert(result.startsWith('rejected'));
+  } finally {
+    GPUAdapter.prototype.requestDevice = requestDevice;
+    GPUQueue.prototype.onSubmittedWorkDone = onSubmittedWorkDone;
+  }
 });

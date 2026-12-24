@@ -54,6 +54,14 @@ Module["webgpuInit"] = (setDefaultDevice) => {
    * @type {number|undefined}
    */
   let webgpuCurrentDeviceId = undefined;
+  /**
+   * the number of bytes that webgpuUploadExternalBufferAsync() has written since it last waited for the queue.
+   *
+   * reset after the creation of each WebGPU EP inference session, whether it succeeds or fails.
+   *
+   * @type {number}
+   */
+  let webgpuUploadBytesSinceWait = 0;
 
   /**
    * This function is called only when a custom device is used, during preparation of session options.
@@ -99,6 +107,7 @@ Module["webgpuInit"] = (setDefaultDevice) => {
 
     const deviceId = webgpuCurrentDeviceId;
     webgpuCurrentDeviceId = undefined;
+    webgpuUploadBytesSinceWait = 0;
 
     if (sessionHandle) {
       // when session created successfully
@@ -262,9 +271,6 @@ Module["webgpuInit"] = (setDefaultDevice) => {
     gpuBufferForUploading.destroy();
   };
 
-  // Bytes written by webgpuUploadExternalBufferAsync() since it last waited for the queue.
-  let webgpuUploadBytesSinceWait = 0;
-
   // Setup a callback function for loading external buffers (model weights) asynchronously, used by builds whose
   // external data loader can wait (JSPI).
   //
@@ -298,25 +304,33 @@ Module["webgpuInit"] = (setDefaultDevice) => {
       const deviceHandle = _OrtGetWebGpuDevice(webgpuCurrentDeviceId);
       webgpuCurrentDevice = WebGPU.getJsObject(deviceHandle);
     }
-    const queue = webgpuCurrentDevice.queue;
+    const device = webgpuCurrentDevice;
+    const queue = device.queue;
 
-    const write = async (offset, chunk) => {
+    const write = async (offset, buffer, bufferOffset, byteLength) => {
       if (webgpuUploadBytesSinceWait >= UPLOAD_WAIT_SIZE) {
         webgpuUploadBytesSinceWait = 0;
-        await queue.onSubmittedWorkDone();
+        // Also stop waiting when the device is lost: the browser may then never settle onSubmittedWorkDone(), for
+        // example when its GPU process crashes.
+        await Promise.race([
+          device.lost.then((info) => {
+            throw new Error(`WebGPU device lost (${info.reason}): ${info.message}`);
+          }),
+          queue.onSubmittedWorkDone(),
+        ]);
       }
-      queue.writeBuffer(gpuBuffer, offset, chunk);
-      webgpuUploadBytesSinceWait += chunk.byteLength;
+      queue.writeBuffer(gpuBuffer, offset, buffer, bufferOffset, byteLength);
+      webgpuUploadBytesSinceWait += byteLength;
     };
 
     for (let offset = 0; offset < alignedLength; offset += UPLOAD_CHUNK_SIZE) {
       const chunkSize = Math.min(UPLOAD_CHUNK_SIZE, alignedLength - offset);
-      await write(offset, new Uint8Array(srcArrayBuffer, srcOffset + offset, chunkSize));
+      await write(offset, srcArrayBuffer, srcOffset + offset, chunkSize);
     }
     if (size > alignedLength) {
       const tail = new Uint8Array(size - alignedLength);
       tail.set(new Uint8Array(srcArrayBuffer, srcOffset + alignedLength, srcLength - alignedLength));
-      await write(alignedLength, tail);
+      await write(alignedLength, tail.buffer, 0, tail.byteLength);
     }
   };
 };
