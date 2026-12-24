@@ -250,7 +250,7 @@ TYPED_TEST(PadOpTest, Pad_Wrap_PrePadGreaterThanSlicedExtent) {
                                "wrap",
                                OpTester::ExpectResult::kExpectSuccess,
                                "",
-                               {kDmlExecutionProvider, kTensorrtExecutionProvider, kWebGpuExecutionProvider});
+                               {kDmlExecutionProvider, kTensorrtExecutionProvider});
 }
 
 TYPED_TEST(PadOpTest, Pad_Wrap_PrePadGreaterThanOuterExtent) {
@@ -1441,7 +1441,7 @@ TEST(PadOpTest, EdgeMode_ZeroExtentFails) {
   test.AddInput<int64_t>("pads", {static_cast<int64_t>(pads.size())}, pads, true);
   test.AddOutput<float>("output", expected_shape, expected_data);
   test.AddAttribute("mode", "edge");
-  test.ConfigExcludeEps({kDmlExecutionProvider, kQnnExecutionProvider, kTensorrtExecutionProvider, kWebGpuExecutionProvider});
+  test.ConfigExcludeEps({kDmlExecutionProvider, kQnnExecutionProvider, kTensorrtExecutionProvider});
   test.Config(OpTester::ExpectResult::kExpectFailure, "");
   test.RunWithConfig();
 }
@@ -1535,7 +1535,7 @@ TEST(PadOpTest, Pad_Reflect_NegativeFront_PositiveBack) {
   test.AddOutput<float>("output", expected_shape, expected_data);
   test.AddAttribute("mode", "reflect");
   test.ConfigExcludeEps({kDmlExecutionProvider, kQnnExecutionProvider,
-                         kTensorrtExecutionProvider, kWebGpuExecutionProvider});
+                         kTensorrtExecutionProvider});
   test.Config(OpTester::ExpectResult::kExpectFailure,
               "Pad reflect requires axis length >= 2 after slicing");
   test.RunWithConfig();
@@ -1557,7 +1557,7 @@ TEST(PadOpTest, Pad_Wrap_NegativeFront_PositiveBack) {
   test.AddOutput<float>("output", expected_shape, expected_data);
   test.AddAttribute("mode", "wrap");
   test.ConfigExcludeEps({kDmlExecutionProvider, kQnnExecutionProvider,
-                         kTensorrtExecutionProvider, kWebGpuExecutionProvider});
+                         kTensorrtExecutionProvider});
   test.RunWithConfig();
 }
 
@@ -1582,7 +1582,7 @@ TEST(PadOpTest, Pad_Reflect_PrePadExceedsExtent_1D) {
   test.AddOutput<float>("output", expected_shape, expected_data);
   test.AddAttribute("mode", "reflect");
   test.ConfigExcludeEps({kDmlExecutionProvider, kQnnExecutionProvider,
-                         kTensorrtExecutionProvider, kWebGpuExecutionProvider});
+                         kTensorrtExecutionProvider});
   test.Config(OpTester::ExpectResult::kExpectFailure,
               "Pad reflect: pre-pad");
   test.RunWithConfig();
@@ -1603,7 +1603,7 @@ TEST(PadOpTest, Pad_Reflect_PostPadExceedsExtent_1D) {
   test.AddOutput<float>("output", expected_shape, expected_data);
   test.AddAttribute("mode", "reflect");
   test.ConfigExcludeEps({kDmlExecutionProvider, kQnnExecutionProvider,
-                         kTensorrtExecutionProvider, kWebGpuExecutionProvider});
+                         kTensorrtExecutionProvider});
   test.Config(OpTester::ExpectResult::kExpectFailure,
               "Pad reflect: post-pad");
   test.RunWithConfig();
@@ -1624,7 +1624,7 @@ TEST(PadOpTest, Pad_Reflect_BothPadsExceedExtent_1D) {
   test.AddOutput<float>("output", expected_shape, expected_data);
   test.AddAttribute("mode", "reflect");
   test.ConfigExcludeEps({kDmlExecutionProvider, kQnnExecutionProvider,
-                         kTensorrtExecutionProvider, kWebGpuExecutionProvider});
+                         kTensorrtExecutionProvider});
   // Pre-pad is checked first, so expect that message
   test.Config(OpTester::ExpectResult::kExpectFailure,
               "Pad reflect: pre-pad");
@@ -1648,7 +1648,7 @@ TEST(PadOpTest, Pad_Reflect_PrePadExceedsExtent_2D) {
   test.AddOutput<float>("output", expected_shape, expected_data);
   test.AddAttribute("mode", "reflect");
   test.ConfigExcludeEps({kDmlExecutionProvider, kQnnExecutionProvider,
-                         kTensorrtExecutionProvider, kWebGpuExecutionProvider});
+                         kTensorrtExecutionProvider});
   test.Config(OpTester::ExpectResult::kExpectFailure,
               "Pad reflect: pre-pad");
   test.RunWithConfig();
@@ -1670,7 +1670,7 @@ TEST(PadOpTest, Pad_Reflect_PostPadExceedsExtent_2D) {
   test.AddOutput<float>("output", expected_shape, expected_data);
   test.AddAttribute("mode", "reflect");
   test.ConfigExcludeEps({kDmlExecutionProvider, kQnnExecutionProvider,
-                         kTensorrtExecutionProvider, kWebGpuExecutionProvider});
+                         kTensorrtExecutionProvider});
   test.Config(OpTester::ExpectResult::kExpectFailure,
               "Pad reflect: post-pad");
   test.RunWithConfig();
@@ -1693,7 +1693,7 @@ TEST(PadOpTest, Pad_Reflect_PadEqualsExtentMinus1_Succeeds) {
   test.AddOutput<float>("output", expected_shape, expected_data);
   test.AddAttribute("mode", "reflect");
   test.ConfigExcludeEps({kDmlExecutionProvider, kQnnExecutionProvider,
-                         kTensorrtExecutionProvider, kWebGpuExecutionProvider});
+                         kTensorrtExecutionProvider});
   test.RunWithConfig();
 }
 
@@ -1713,7 +1713,7 @@ TEST(PadOpTest, Pad_Reflect_PadEqualsExtent_Fails) {
   test.AddOutput<float>("output", expected_shape, expected_data);
   test.AddAttribute("mode", "reflect");
   test.ConfigExcludeEps({kDmlExecutionProvider, kQnnExecutionProvider,
-                         kTensorrtExecutionProvider, kWebGpuExecutionProvider});
+                         kTensorrtExecutionProvider});
   test.Config(OpTester::ExpectResult::kExpectFailure,
               "Pad reflect: pre-pad");
   test.RunWithConfig();
@@ -1736,7 +1736,7 @@ TEST(PadOpTest, Pad_Reflect_SlicedExtentExceeded) {
   test.AddOutput<float>("output", expected_shape, expected_data);
   test.AddAttribute("mode", "reflect");
   test.ConfigExcludeEps({kDmlExecutionProvider, kQnnExecutionProvider,
-                         kTensorrtExecutionProvider, kWebGpuExecutionProvider});
+                         kTensorrtExecutionProvider});
   test.Config(OpTester::ExpectResult::kExpectFailure,
               "Pad reflect: post-pad");
   test.RunWithConfig();

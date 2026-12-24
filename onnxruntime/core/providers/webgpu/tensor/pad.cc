@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <algorithm>
 #include <limits>
 #include <string>
 #include <vector>
@@ -61,6 +62,9 @@ Status PadProgram::GeneratePackedByteShaderCode(ShaderHelper& shader) const {
     const auto& data_indices = shader.AddIndices("data_indices");
     const auto& output_indices = shader.AddIndices("output_indices");
     const int rank = output_indices.Rank();
+    // Call Rank() on data_indices to ensure its shape/stride uniforms are emitted even when
+    // non-constant modes don't call data_indices.IndicesGet(...) for data_indices_shape.
+    ORT_IGNORE_RETURN_VALUE(data_indices.Rank());
 
     // Returns the input element offset that output element `output_offset` reads, or
     // USE_CONSTANT_VALUE if the element takes the constant value.
@@ -72,48 +76,41 @@ Status PadProgram::GeneratePackedByteShaderCode(ShaderHelper& shader) const {
          << "  var in_coord = i32(0);\n"
          << "  for (var dim = 0; dim < " << rank << "; dim++) {\n"
          << "    let output_index = i32(" << output_indices.IndicesGet("output_indices", "dim") << ");\n"
-         << "    let lower_pads = " << GetElementAt("uniforms.lower_pads", "dim", rank) << ";\n"
-         << "    let data_shape = i32(" << data_indices.IndicesGet("uniforms.data_indices_shape", "dim") << ");\n";
+         << "    let lower_pads = " << GetElementAt("uniforms.lower_pads", "dim", rank) << ";\n";
     switch (mode_) {
       case Mode::Constant:
-        impl << "    if (output_index < lower_pads || output_index >= data_shape + lower_pads) {\n"
+        impl << "    let data_shape = i32(" << data_indices.IndicesGet("uniforms.data_indices_shape", "dim") << ");\n"
+             << "    if (output_index < lower_pads) {\n"
              << "      return USE_CONSTANT_VALUE;\n"
              << "    }\n"
-             << "    in_coord = output_index - lower_pads;\n";
+             << "    let coord = u32(output_index) - u32(lower_pads);\n"
+             << "    if (coord >= u32(data_shape)) {\n"
+             << "      return USE_CONSTANT_VALUE;\n"
+             << "    }\n"
+             << "    in_coord = i32(coord);\n";
         break;
       case Mode::Edge:
-        impl << "    if (output_index < lower_pads) {\n"
-             << "      in_coord = 0;\n"
-             << "    } else if (output_index >= data_shape + lower_pads) {\n"
-             << "      in_coord = data_shape - 1;\n"
-             << "    } else {\n"
-             << "      in_coord = output_index - lower_pads;\n"
-             << "    }\n";
+        impl << "    let axis_offset = " << GetElementAt("uniforms.input_offsets", "dim", rank) << ";\n"
+             << "    let effective_extent = " << GetElementAt("uniforms.effective_extents", "dim", rank) << ";\n"
+             << "    in_coord = axis_offset + clamp(output_index - lower_pads, 0, effective_extent - 1);\n";
         break;
       case Mode::Reflect:
-        impl << "    if (output_index < lower_pads || output_index >= data_shape + lower_pads) {\n"
-             << "      in_coord = output_index - lower_pads;\n"
-             << "      if (in_coord < 0) {\n"
-             << "        in_coord = -in_coord;\n"
-             << "      }\n"
-             << "      let _2n_1 = 2 * (data_shape - 1);\n"
-             << "      in_coord = in_coord % _2n_1;\n"
-             << "      if (in_coord >= data_shape) {\n"
-             << "        in_coord = _2n_1 - in_coord;\n"
-             << "      }\n"
-             << "    } else {\n"
-             << "      in_coord = output_index - lower_pads;\n"
-             << "    }\n";
+        impl << "    let axis_offset = " << GetElementAt("uniforms.input_offsets", "dim", rank) << ";\n"
+             << "    let effective_extent = " << GetElementAt("uniforms.effective_extents", "dim", rank) << ";\n"
+             << "    var rel_coord = output_index - lower_pads;\n"
+             << "    if (rel_coord < 0) {\n"
+             << "      rel_coord = -rel_coord;\n"
+             << "    } else if (rel_coord >= effective_extent) {\n"
+             << "      rel_coord = (effective_extent - 1) - (rel_coord - (effective_extent - 1));\n"
+             << "    }\n"
+             << "    in_coord = axis_offset + rel_coord;\n";
         break;
       case Mode::Wrap:
-        impl << "    if (output_index < lower_pads) {\n"
-             << "      in_coord = data_shape + output_index - lower_pads;\n"
-             << "    } else if (output_index >= data_shape + lower_pads) {\n"
-             << "      in_coord = output_index - data_shape - lower_pads;\n"
-             << "    } else {\n"
-             << "      in_coord = output_index - lower_pads;\n"
-             << "    }\n"
-             << "    in_coord = ((in_coord % data_shape) + data_shape) % data_shape;\n";
+        impl << "    let axis_offset = " << GetElementAt("uniforms.input_offsets", "dim", rank) << ";\n"
+             << "    let effective_extent = " << GetElementAt("uniforms.effective_extents", "dim", rank) << ";\n"
+             << "    let rel_coord = output_index - lower_pads;\n"
+             << "    let wrapped = rel_coord % effective_extent;\n"
+             << "    in_coord = axis_offset + select(wrapped, wrapped + effective_extent, wrapped < 0);\n";
         break;
       default:
         return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "Unsupported pad mode: ", static_cast<int>(mode_));
@@ -194,34 +191,151 @@ Status Pad::ComputeInternal(ComputeContext& context) const {
   }
 
   auto output_dims(input_shape.AsShapeVector());
+  ORT_RETURN_IF_NOT(dimension_count > 0, "Input tensor has no dimensions");
   ORT_ENFORCE(dimension_count * 2 == p_pads->size(), "'pads' attribute has wrong number of values");
 
-  // Calculate output dimensions, and handle any negative padding
-  std::vector<int32_t> lower_pads(dimension_count);
+  // Calculate output dimensions and post-slice effective extents in int64.
+  std::vector<int64_t> lower_pads_i64(dimension_count);
+  std::vector<int64_t> effective_extents_i64(dimension_count);
+  bool dim_value_zero = false;
+  bool no_effective_data = false;
   for (size_t i = 0; i < dimension_count; i++) {
-    int64_t lower_pad = (*p_pads)[i] + (*p_slices)[i];
-    int64_t upper_pad = (*p_pads)[i + dimension_count] + (*p_slices)[i + dimension_count];
-    ORT_RETURN_IF_NOT(lower_pad >= std::numeric_limits<int32_t>::min() &&
-                          lower_pad <= std::numeric_limits<int32_t>::max(),
-                      "WebGPU Pad only supports lower pads in the int32 range. Got ", lower_pad,
-                      " for axis ", i);
-    lower_pads[i] = static_cast<int32_t>(lower_pad);
-    output_dims[i] += SafeInt<int64_t>(lower_pad) + upper_pad;
+    if (input_shape[i] == 0) {
+      dim_value_zero = true;
+    }
+    // SeparateNegativeToSlices guarantees at most one of pads[k] and slices[k] is non-zero.
+    const int64_t lower_pad = (*p_pads)[i] + (*p_slices)[i];
+    const int64_t upper_pad = (*p_pads)[i + dimension_count] + (*p_slices)[i + dimension_count];
+    lower_pads_i64[i] = lower_pad;
+
+    int64_t dim_plus_lower = 0;
+    int64_t output_dim = 0;
+    bool output_dim_ok = SafeAdd(input_shape[i], lower_pad, dim_plus_lower) &&
+                         SafeAdd(dim_plus_lower, upper_pad, output_dim);
+    if (!output_dim_ok) {
+      int64_t total_pad = 0;
+      output_dim_ok = SafeAdd(lower_pad, upper_pad, total_pad) &&
+                      SafeAdd(input_shape[i], total_pad, output_dim);
+    }
+    ORT_RETURN_IF_NOT(output_dim_ok,
+                      "Pad output dimension overflows int64 for axis ", i);
+    ORT_RETURN_IF_NOT(output_dim >= 0,
+                      "Pad output dimension cannot be negative. Got ", output_dim, " for axis ", i);
+    output_dims[i] = output_dim;
+
+    int64_t after_begin_slice = 0;
+    int64_t effective_extent_raw = 0;
+    const bool slice_underflow = !SafeAdd(input_shape[i], (*p_slices)[i], after_begin_slice) ||
+                                 !SafeAdd(after_begin_slice, (*p_slices)[i + dimension_count], effective_extent_raw);
+    const int64_t effective_extent = slice_underflow ? 0 : std::max<int64_t>(effective_extent_raw, 0LL);
+    if (effective_extent == 0) {
+      no_effective_data = true;
+    }
+    effective_extents_i64[i] = effective_extent;
   }
   TensorShape output_shape(output_dims);
 
   // special case when there is a dim value of 0 in the shape. behavior depends on mode
-  bool dim_value_zero = input_shape.Size() == 0;
   if (dim_value_zero) {
-    ORT_RETURN_IF_ERROR(PadBase::HandleDimValueZero(mode_, input_shape, output_shape));
+    if (mode_ == Mode::Wrap) {
+      for (size_t i = 0; i < dimension_count; ++i) {
+        if (input_shape[i] == 0 && output_shape[i] > 0) {
+          return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
+                                 "Cannot use 'wrap' mode to pad dimension with a value of 0. Input shape:",
+                                 input_shape);
+        }
+      }
+    } else {
+      ORT_RETURN_IF_ERROR(PadBase::HandleDimValueZero(mode_, input_shape, output_shape));
+    }
+  } else if (no_effective_data) {
+    if (mode_ == Mode::Constant) {
+      // No effective input data remains after cropping; fill output with the constant value.
+      dim_value_zero = true;
+    } else {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
+                             "Pad: invalid mode: ", static_cast<int>(mode_), " with zero effective input extent");
+    }
+  }
+
+  // Validate Reflect mode constraints against the post-slice effective extents (ONNX spec).
+  if (!dim_value_zero && mode_ == Mode::Reflect) {
+    for (size_t i = 0; i < dimension_count; ++i) {
+      const int64_t extent = effective_extents_i64[i];
+      const int64_t pre_pad = (*p_pads)[i];
+      const int64_t post_pad = (*p_pads)[i + dimension_count];
+      const bool reflect_on_axis = (pre_pad > 0) || (post_pad > 0);
+      if (reflect_on_axis && extent < 2) {
+        return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                               "Pad reflect requires axis length >= 2 after slicing. Input shape:",
+                               input_shape);
+      }
+      if (pre_pad > extent - 1) {
+        return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                               "Pad reflect: pre-pad (", pre_pad,
+                               ") exceeds maximum allowed (", extent - 1,
+                               ") for axis ", i, ". Input shape:", input_shape);
+      }
+      if (post_pad > extent - 1) {
+        return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                               "Pad reflect: post-pad (", post_pad,
+                               ") exceeds maximum allowed (", extent - 1,
+                               ") for axis ", i, ". Input shape:", input_shape);
+      }
+    }
+  }
+
+  // Compute output element count without throwing (avoid TensorShape::Size() SafeInt overflow on
+  // shapes whose leading dims overflow before hitting a 0 dim or exceeding uint32_t).
+  if (std::any_of(output_dims.begin(), output_dims.end(), [](int64_t d) { return d == 0; })) {
+    // Do not need to fill output, return without enforcing shader-only int32 bounds.
+    context.Output(0, output_shape);
+    return Status::OK();
+  }
+  uint32_t output_size = 1;
+  for (int64_t dim : output_dims) {
+    ORT_RETURN_IF_NOT(dim <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max() / output_size),
+                      "WebGPU Pad output element count exceeds uint32 range for output shape ", output_shape);
+    output_size *= static_cast<uint32_t>(dim);
+  }
+
+  // Validate and narrow shader uniforms only when dispatching a compute pass.
+  // For non-constant modes, pass pre_pad = (*p_pads)[i] (>= 0) directly in lower_pads so shaders
+  // avoid computing lower_pads + input_offset per axis.
+  std::vector<int32_t> lower_pads(dimension_count, 0);
+  const bool use_slice_uniforms = !dim_value_zero && mode_ != Mode::Constant;
+  std::vector<int32_t> effective_extents;
+  std::vector<int32_t> input_offsets;
+  if (use_slice_uniforms) {
+    effective_extents.resize(dimension_count);
+    input_offsets.resize(dimension_count);
+  }
+  if (!dim_value_zero) {
+    for (size_t i = 0; i < dimension_count; ++i) {
+      const int64_t shader_lower_pad = mode_ == Mode::Constant ? lower_pads_i64[i] : (*p_pads)[i];
+      ORT_RETURN_IF_NOT(shader_lower_pad >= std::numeric_limits<int32_t>::min() &&
+                            shader_lower_pad <= std::numeric_limits<int32_t>::max(),
+                        "WebGPU Pad only supports lower pads in the int32 range. Got ", shader_lower_pad,
+                        " for axis ", i);
+      lower_pads[i] = static_cast<int32_t>(shader_lower_pad);
+      ORT_RETURN_IF_NOT(input_shape[i] <= std::numeric_limits<int32_t>::max() &&
+                            output_dims[i] <= std::numeric_limits<int32_t>::max(),
+                        "WebGPU Pad only supports dimensions in the int32 range. Got input ",
+                        input_shape[i], " and output ", output_dims[i], " for axis ", i);
+      if (use_slice_uniforms) {
+        ORT_RETURN_IF_NOT((*p_slices)[i] >= -static_cast<int64_t>(std::numeric_limits<int32_t>::max()),
+                          "WebGPU Pad only supports input offsets in the int32 range. Got slice ",
+                          (*p_slices)[i], " for axis ", i);
+        ORT_RETURN_IF_NOT(effective_extents_i64[i] <= std::numeric_limits<int32_t>::max(),
+                          "WebGPU Pad only supports effective extents in the int32 range. Got extent ",
+                          effective_extents_i64[i], " for axis ", i);
+        effective_extents[i] = static_cast<int32_t>(effective_extents_i64[i]);
+        input_offsets[i] = static_cast<int32_t>(-(*p_slices)[i]);
+      }
+    }
   }
 
   auto* output_tensor = context.Output(0, output_shape);
-  uint32_t output_size = onnxruntime::narrow<uint32_t>(output_shape.Size());
-  if (output_size == 0) {
-    // Do not need to fill output, return
-    return Status::OK();
-  }
 
   // Read constant value and bitcast to uint32.
   uint32_t value_uint32 = 0;
@@ -268,7 +382,7 @@ Status Pad::ComputeInternal(ComputeContext& context) const {
   bool word_aligned = false;
   if (is_packed_byte && !dim_value_zero && dimension_count > 0) {
     const size_t last = dimension_count - 1;
-    const int64_t last_lower_pad = lower_pads[last];
+    const int64_t last_lower_pad = lower_pads_i64[last];
     const int64_t last_upper_pad = output_dims[last] - input_shape[last] - last_lower_pad;
     word_aligned = input_shape[last] % 4 == 0 && last_lower_pad % 4 == 0 && last_upper_pad % 4 == 0 &&
                    (mode_ == Mode::Constant || (last_lower_pad == 0 && last_upper_pad == 0));
@@ -292,10 +406,16 @@ Status Pad::ComputeInternal(ComputeContext& context) const {
       program.AddInput({input_tensor, ProgramTensorMetadataDependency::Rank});
     }
     program.AddOutput({output_tensor, ProgramTensorMetadataDependency::TypeAndRank})
-        .SetDispatchGroupSize((output_size + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE);
+        .SetDispatchGroupSize(CeilDiv<uint32_t>(output_size, WORKGROUP_SIZE));
   }
   program.CacheHint(std::to_string(static_cast<int>(mode_)), dim_value_zero, word_aligned)
-      .AddUniformVariables({{gsl::span<const int32_t>(lower_pads.data(), lower_pads.size())}, {output_size}, {value_uint32}});
+      .AddUniformVariables({{gsl::span<const int32_t>(lower_pads.data(), lower_pads.size())},
+                            {output_size},
+                            {value_uint32},
+                            use_slice_uniforms ? ProgramUniformVariableValue{gsl::span<const int32_t>(effective_extents)}
+                                               : ProgramUniformVariableValue{},
+                            use_slice_uniforms ? ProgramUniformVariableValue{gsl::span<const int32_t>(input_offsets)}
+                                               : ProgramUniformVariableValue{}});
 
   return context.RunProgram(program);
 }

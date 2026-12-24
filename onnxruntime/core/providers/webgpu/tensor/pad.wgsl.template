@@ -34,39 +34,39 @@ $MAIN {
   for (var dim = 0; dim < output.rank && !use_pad_value; dim++) {
     let output_index = i32(getElementAt(output_indices, dim, output.rank));
     let lower_pads = getElementAt(uniforms.lower_pads, dim, output.rank);
-    let data_shape = i32(getElementAt(uniforms.data_shape, dim, output.rank));
 #if pad_mode == PAD_MODE_CONSTANT
-    if (output_index < lower_pads || output_index >= data_shape + lower_pads) {
+    let data_shape = i32(getElementAt(uniforms.data_shape, dim, output.rank));
+    if (output_index < lower_pads) {
         use_pad_value = true;
-#elif pad_mode == PAD_MODE_EDGE
-    if (output_index < lower_pads) {
-      in_coord = 0;
-    } else if (output_index >= data_shape + lower_pads) {
-      in_coord = data_shape - 1;
-#elif pad_mode == PAD_MODE_REFLECT
-    if (output_index < lower_pads || output_index >= data_shape + lower_pads) {
-      in_coord = output_index - lower_pads;
-      if (in_coord < 0) {
-        in_coord = -in_coord;
-      }
-      let _2n_1 = 2 * (data_shape - 1);
-      in_coord = in_coord % _2n_1;
-      if (in_coord >= data_shape) {
-        in_coord = _2n_1 - in_coord;
-      }
-#else // PAD_MODE_WRAP
-    if (output_index < lower_pads) {
-      in_coord = data_shape + output_index - lower_pads;
-    } else if (output_index >= data_shape + lower_pads) {
-      in_coord = output_index - data_shape - lower_pads;
-#endif // pad_mode
     } else {
-        in_coord = output_index - lower_pads;
+        let coord = u32(output_index) - u32(lower_pads);
+        if (coord >= u32(data_shape)) {
+            use_pad_value = true;
+        } else {
+            in_coord = i32(coord);
+        }
     }
-
-#if pad_mode == PAD_MODE_WRAP
-    in_coord = ((in_coord % data_shape) + data_shape) % data_shape;
-#endif
+#elif pad_mode == PAD_MODE_EDGE
+    let input_offset = getElementAt(uniforms.input_offsets, dim, output.rank);
+    let effective_extent = getElementAt(uniforms.effective_extents, dim, output.rank);
+    in_coord = input_offset + clamp(output_index - lower_pads, 0, effective_extent - 1);
+#elif pad_mode == PAD_MODE_REFLECT
+    let input_offset = getElementAt(uniforms.input_offsets, dim, output.rank);
+    let effective_extent = getElementAt(uniforms.effective_extents, dim, output.rank);
+    var rel_coord = output_index - lower_pads;
+    if (rel_coord < 0) {
+      rel_coord = -rel_coord;
+    } else if (rel_coord >= effective_extent) {
+      rel_coord = (effective_extent - 1) - (rel_coord - (effective_extent - 1));
+    }
+    in_coord = input_offset + rel_coord;
+#else // PAD_MODE_WRAP
+    let input_offset = getElementAt(uniforms.input_offsets, dim, output.rank);
+    let effective_extent = getElementAt(uniforms.effective_extents, dim, output.rank);
+    let rel_coord = output_index - lower_pads;
+    let wrapped = rel_coord % effective_extent;
+    in_coord = input_offset + select(wrapped, wrapped + effective_extent, wrapped < 0);
+#endif // pad_mode
 
     input_index += select(u32(in_coord)
 #if output.rank > 1

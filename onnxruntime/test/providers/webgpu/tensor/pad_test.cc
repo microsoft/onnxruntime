@@ -24,16 +24,39 @@ TEST(PadOpTest, Pad_Wrap_WebGpu_LowerPadExceedsInt32Fails) {
     GTEST_SKIP() << "WebGPU execution provider is not available";
   }
 
-  OpTester test("Pad", 19);
-  test.AddAttribute("mode", "wrap");
-  test.AddInput<float>("data", {4}, {1.0f, 2.0f, 3.0f, 4.0f});
-  test.AddInput<int64_t>("pads", {2}, {2147483648LL, -2147483647LL}, true);
-  test.AddOutput<float>("output", {5}, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f});
+  // Case 1: pads={2147483648, -2147483647} crops all elements of {4}, so ONNX non-constant
+  // zero-effective-extent validation rejects it before shader-only int32 bounds checks.
+  {
+    OpTester test("Pad", 19);
+    test.AddAttribute("mode", "wrap");
+    test.AddInput<float>("data", {4}, {1.0f, 2.0f, 3.0f, 4.0f});
+    test.AddInput<int64_t>("pads", {2}, {2147483648LL, -2147483647LL}, true);
+    test.AddOutput<float>("output", {5}, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f});
 
-  std::vector<std::unique_ptr<IExecutionProvider>> eps;
-  eps.push_back(DefaultWebGpuExecutionProvider());
-  test.Run(OpTester::ExpectResult::kExpectFailure,
-           "WebGPU Pad only supports lower pads in the int32 range", {}, nullptr, &eps);
+    std::vector<std::unique_ptr<IExecutionProvider>> eps;
+    eps.push_back(DefaultWebGpuExecutionProvider());
+    test.Run(OpTester::ExpectResult::kExpectFailure,
+             "with zero effective input extent", {}, nullptr, &eps);
+  }
+
+  // Case 2: non-empty effective extent with pre-pad > INT32_MAX (and output_size <= UINT32_MAX)
+  // reaches the WebGPU shader-only int32 lower_pad check.
+  {
+    OpTester test("Pad", 19);
+    test.AddAttribute("mode", "wrap");
+    test.AddInput<float>("data", {4}, {1.0f, 2.0f, 3.0f, 4.0f});
+    test.AddInput<int64_t>("pads", {2}, {2147483648LL, 0}, true);
+    test.AddOutput<float>("output", {4}, {0.0f, 0.0f, 0.0f, 0.0f});
+
+    SessionOptions so;
+    ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+    ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsConfigStrictShapeTypeInference, "0"));
+    test.Config(so)
+        .Config(OpTester::ExpectResult::kExpectFailure,
+                "WebGPU Pad only supports lower pads in the int32 range")
+        .ConfigEp(DefaultWebGpuExecutionProvider())
+        .RunWithConfig();
+  }
 }
 
 TEST(PadOpTest, Pad_Wrap_WebGpu_PadGreaterThanInputDimension) {
@@ -69,7 +92,9 @@ void RunWebGpuOnlyPadTest(int opset,
                           const InlinedVector<T>& output,
                           const std::string& mode = "constant",
                           const std::vector<int64_t>& axes = {},
-                          uint64_t max_storage_buffer_binding_size = 0) {
+                          uint64_t max_storage_buffer_binding_size = 0,
+                          OpTester::ExpectResult expect = OpTester::ExpectResult::kExpectSuccess,
+                          const std::string& expected_err_str = "") {
   SCOPED_TRACE(MakeString("opset: ", opset, ", mode: ", mode));
   std::unique_ptr<IExecutionProvider> provider;
   if (max_storage_buffer_binding_size == 0) {
@@ -101,7 +126,11 @@ void RunWebGpuOnlyPadTest(int opset,
 
   SessionOptions so;
   ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  if (expect != OpTester::ExpectResult::kExpectSuccess) {
+    ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsConfigStrictShapeTypeInference, "0"));
+  }
   test.Config(so)
+      .Config(expect, expected_err_str)
       .ConfigEp(std::move(provider))
       .RunWithConfig();
 }
@@ -448,6 +477,386 @@ TEST(PadOpTest, Pad_Constant_SegmentedBuffers_Int8_WebGpu) {
 
 TEST(PadOpTest, Pad_Constant_SegmentedBuffers_Bool_WebGpu) {
   RunSegmentedPadTests<bool>(true);
+}
+
+// Mixed-sign pads crop first and then pad within the post-crop effective extent.
+TEST(PadOpTest, Pad_Wrap_MixedSignPads_WebGpu) {
+  // Post-crop slice of [1, 2, 3, 4] with pads=[5, -2] is [1, 2].
+  RunWebGpuOnlyPadTest<uint8_t>(21,
+                                {4},
+                                {1, 2, 3, 4},
+                                {5, -2},
+                                std::nullopt,
+                                {7},
+                                {2, 1, 2, 1, 2, 1, 2},
+                                "wrap");
+  // Post-crop slice of [1, 2, 3, 4] with pads=[-3, 3] is [4].
+  RunWebGpuOnlyPadTest<int8_t>(21,
+                               {4},
+                               {-1, -2, -3, -4},
+                               {-3, 3},
+                               std::nullopt,
+                               {4},
+                               {-4, -4, -4, -4},
+                               "wrap");
+  // Template path with non-zero input_offset and effective_extent > 1:
+  // post-crop slice of [1, 2, 3, 4] with pads=[-1, 4] is [2, 3, 4].
+  RunWebGpuOnlyPadTest<float>(21,
+                              {4},
+                              {1.0f, 2.0f, 3.0f, 4.0f},
+                              {-1, 4},
+                              std::nullopt,
+                              {7},
+                              {2.0f, 3.0f, 4.0f, 2.0f, 3.0f, 4.0f, 2.0f},
+                              "wrap");
+  // Word-aligned path: innermost axis (4) is unpadded, outer axis is cropped and wrapped.
+  RunWebGpuOnlyPadTest<uint8_t>(21,
+                                {4, 4},
+                                {1, 2, 3, 4,
+                                 5, 6, 7, 8,
+                                 9, 10, 11, 12,
+                                 13, 14, 15, 16},
+                                {-1, 0, 2, 0},
+                                std::nullopt,
+                                {5, 4},
+                                {5, 6, 7, 8,
+                                 9, 10, 11, 12,
+                                 13, 14, 15, 16,
+                                 5, 6, 7, 8,
+                                 9, 10, 11, 12},
+                                "wrap");
+  // Rank 5 exercises array<vec4<i32>> indexing for effective_extents and input_offsets
+  // on both packed-byte and template paths.
+  RunWebGpuOnlyPadTest<uint8_t>(21,
+                                {1, 1, 1, 1, 4},
+                                {1, 2, 3, 4},
+                                {0, 0, 0, 0, 3, 0, 0, 0, 0, -2},
+                                std::nullopt,
+                                {1, 1, 1, 1, 5},
+                                {2, 1, 2, 1, 2},
+                                "wrap");
+  RunWebGpuOnlyPadTest<float>(21,
+                              {1, 1, 1, 1, 4},
+                              {1.0f, 2.0f, 3.0f, 4.0f},
+                              {0, 0, 0, 0, -1, 0, 0, 0, 0, 3},
+                              std::nullopt,
+                              {1, 1, 1, 1, 6},
+                              {2.0f, 3.0f, 4.0f, 2.0f, 3.0f, 4.0f},
+                              "wrap");
+}
+
+TEST(PadOpTest, Pad_Edge_MixedSignPads_WebGpu) {
+  // Packed-byte and template paths with mixed-sign pads.
+  RunWebGpuOnlyPadTest<uint8_t>(21,
+                                {4},
+                                {1, 2, 3, 4},
+                                {2, -2},
+                                std::nullopt,
+                                {4},
+                                {1, 1, 1, 2},
+                                "edge");
+  RunWebGpuOnlyPadTest<float>(21,
+                              {4},
+                              {1.0f, 2.0f, 3.0f, 4.0f},
+                              {-3, 3},
+                              std::nullopt,
+                              {4},
+                              {4.0f, 4.0f, 4.0f, 4.0f},
+                              "edge");
+}
+
+TEST(PadOpTest, Pad_Reflect_MixedSignPads_WebGpu) {
+  // Post-crop slice of [10, 20, 30, 40, 50] with pads=[-1, 2] is [20, 30, 40, 50] (extent=4).
+  // Reflecting post-pad=2 gives [20, 30, 40, 50, 40, 30].
+  RunWebGpuOnlyPadTest<uint8_t>(21,
+                                {5},
+                                {10, 20, 30, 40, 50},
+                                {-1, 2},
+                                std::nullopt,
+                                {6},
+                                {20, 30, 40, 50, 40, 30},
+                                "reflect");
+  // Post-crop slice of [1, 2, 3, 4, 5] with pads=[2, -1] is [1, 2, 3, 4] (extent=4).
+  // Reflecting pre-pad=2 gives [3, 2, 1, 2, 3, 4].
+  RunWebGpuOnlyPadTest<float>(21,
+                              {5},
+                              {1.0f, 2.0f, 3.0f, 4.0f, 5.0f},
+                              {2, -1},
+                              std::nullopt,
+                              {6},
+                              {3.0f, 2.0f, 1.0f, 2.0f, 3.0f, 4.0f},
+                              "reflect");
+  // Word-aligned path: innermost axis (4) is unpadded, outer axis is cropped and reflected.
+  RunWebGpuOnlyPadTest<uint8_t>(21,
+                                {4, 4},
+                                {1, 2, 3, 4,
+                                 5, 6, 7, 8,
+                                 9, 10, 11, 12,
+                                 13, 14, 15, 16},
+                                {-1, 0, 2, 0},
+                                std::nullopt,
+                                {5, 4},
+                                {5, 6, 7, 8,
+                                 9, 10, 11, 12,
+                                 13, 14, 15, 16,
+                                 9, 10, 11, 12,
+                                 5, 6, 7, 8},
+                                "reflect");
+}
+
+TEST(PadOpTest, Pad_Constant_ZeroEffectiveExtent_WebGpu) {
+  // Cropping all elements leaves zero effective extent; constant mode fills output with constant_value.
+  RunWebGpuOnlyPadTest<uint8_t>(21,
+                                {4},
+                                {1, 2, 3, 4},
+                                {-4, 3},
+                                uint8_t{42},
+                                {3},
+                                {42, 42, 42},
+                                "constant");
+  RunWebGpuOnlyPadTest<float>(21,
+                              {4},
+                              {1.0f, 2.0f, 3.0f, 4.0f},
+                              {-4, 3},
+                              7.0f,
+                              {3},
+                              {7.0f, 7.0f, 7.0f},
+                              "constant");
+}
+
+TEST(PadOpTest, Pad_NonConstant_InvalidExtentsAndReflectLimits_WebGpu) {
+  // Zero effective extent must fail for edge, reflect, and wrap (both packed-byte and template paths).
+  RunWebGpuOnlyPadTest<uint8_t>(21,
+                                {4},
+                                {1, 2, 3, 4},
+                                {-4, 3},
+                                std::nullopt,
+                                {3},
+                                {0, 0, 0},
+                                "edge",
+                                {},
+                                0,
+                                OpTester::ExpectResult::kExpectFailure,
+                                "with zero effective input extent");
+  RunWebGpuOnlyPadTest<uint8_t>(21,
+                                {4},
+                                {1, 2, 3, 4},
+                                {-4, 3},
+                                std::nullopt,
+                                {3},
+                                {0, 0, 0},
+                                "reflect",
+                                {},
+                                0,
+                                OpTester::ExpectResult::kExpectFailure,
+                                "with zero effective input extent");
+  RunWebGpuOnlyPadTest<uint8_t>(21,
+                                {4},
+                                {1, 2, 3, 4},
+                                {-4, 3},
+                                std::nullopt,
+                                {3},
+                                {0, 0, 0},
+                                "wrap",
+                                {},
+                                0,
+                                OpTester::ExpectResult::kExpectFailure,
+                                "with zero effective input extent");
+  RunWebGpuOnlyPadTest<float>(21,
+                              {4},
+                              {1.0f, 2.0f, 3.0f, 4.0f},
+                              {-4, 3},
+                              std::nullopt,
+                              {3},
+                              {0.0f, 0.0f, 0.0f},
+                              "wrap",
+                              {},
+                              0,
+                              OpTester::ExpectResult::kExpectFailure,
+                              "with zero effective input extent");
+  // Reflect with extent == 1 and positive pad would divide by zero without validation.
+  RunWebGpuOnlyPadTest<uint8_t>(21,
+                                {1},
+                                {7},
+                                {1, 0},
+                                std::nullopt,
+                                {2},
+                                {0, 0},
+                                "reflect",
+                                {},
+                                0,
+                                OpTester::ExpectResult::kExpectFailure,
+                                "Pad reflect requires axis length >= 2 after slicing");
+  // Reflect with pad exceeding effective_extent - 1.
+  RunWebGpuOnlyPadTest<uint8_t>(21,
+                                {3},
+                                {1, 2, 3},
+                                {3, 0},
+                                std::nullopt,
+                                {6},
+                                {0, 0, 0, 0, 0, 0},
+                                "reflect",
+                                {},
+                                0,
+                                OpTester::ExpectResult::kExpectFailure,
+                                "Pad reflect: pre-pad");
+  RunWebGpuOnlyPadTest<uint8_t>(21,
+                                {4},
+                                {1, 2, 3, 4},
+                                {-2, 4},
+                                std::nullopt,
+                                {6},
+                                {0, 0, 0, 0, 0, 0},
+                                "reflect",
+                                {},
+                                0,
+                                OpTester::ExpectResult::kExpectFailure,
+                                "Pad reflect: post-pad");
+  // Wrap on a zero-sized input dimension that gets padded must fail.
+  RunWebGpuOnlyPadTest<float>(21,
+                              {0},
+                              {},
+                              {1, 1},
+                              std::nullopt,
+                              {2},
+                              {0.0f, 0.0f},
+                              "wrap",
+                              {},
+                              0,
+                              OpTester::ExpectResult::kExpectFailure,
+                              "Cannot use 'wrap' mode to pad dimension with a value of 0");
+}
+
+// Empty inputs with a non-zero axis exceeding INT32_MAX or large out-of-int32 pads must still
+// return an empty output tensor without failing shader-only int32 bounds checks. Use runtime pads
+// (non-initializer) so constant folding cannot bypass Pad::ComputeInternal.
+TEST(PadOpTest, Pad_EmptyInput_LargeDim_WebGpu) {
+  if (DefaultWebGpuExecutionProvider() == nullptr) {
+    GTEST_SKIP() << "WebGPU EP is not available";
+  }
+
+  for (const char* mode : {"edge", "reflect", "wrap"}) {
+    SCOPED_TRACE(MakeString("mode: ", mode));
+
+    // Large non-zero dim (> INT32_MAX) with zero pads.
+    {
+      OpTester test("Pad", 21);
+      test.AddAttribute("mode", mode);
+      test.AddInput<float>("data", {0, 2147483648LL}, {});
+      test.AddInput<int64_t>("pads", {4}, {0, 0, 0, 0}, /*is_initializer=*/false);
+      test.AddOutput<float>("output", {0, 2147483648LL}, {});
+
+      SessionOptions so;
+      ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+      test.Config(so)
+          .ConfigEp(DefaultWebGpuExecutionProvider())
+          .RunWithConfig();
+    }
+
+    // Standard empty non-constant pass-through ({0, 4} with zero pads -> {0, 4}).
+    {
+      OpTester test("Pad", 21);
+      test.AddAttribute("mode", mode);
+      test.AddInput<float>("data", {0, 4}, {});
+      test.AddInput<int64_t>("pads", {4}, {0, 0, 0, 0}, /*is_initializer=*/false);
+      test.AddOutput<float>("output", {0, 4}, {});
+
+      SessionOptions so;
+      ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+      test.Config(so)
+          .ConfigEp(DefaultWebGpuExecutionProvider())
+          .RunWithConfig();
+    }
+  }
+
+  // Constant pad with zero effective extent and out-of-int32 lower_pad never reads lower_pads
+  // in the shader and must fill with constant_value rather than failing int32 uniform checks.
+  {
+    OpTester test("Pad", 21);
+    test.AddAttribute("mode", "constant");
+    test.AddInput<float>("data", {4}, {1.0f, 2.0f, 3.0f, 4.0f});
+    test.AddInput<int64_t>("pads", {2}, {-3000000000LL, 3000000000LL}, /*is_initializer=*/false);
+    test.AddInput<float>("value", {}, {9.0f}, true);
+    test.AddOutput<float>("output", {4}, {9.0f, 9.0f, 9.0f, 9.0f});
+
+    SessionOptions so;
+    ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+    test.Config(so)
+        .ConfigEp(DefaultWebGpuExecutionProvider())
+        .RunWithConfig();
+  }
+
+  // Empty output with out-of-int32 pads returns empty without enforcing shader uniform bounds.
+  {
+    OpTester test("Pad", 21);
+    test.AddAttribute("mode", "constant");
+    test.AddInput<float>("data", {0, 4}, {});
+    test.AddInput<int64_t>("pads", {4}, {0, -3000000000LL, 0, 3000000000LL}, /*is_initializer=*/false);
+    test.AddOutput<float>("output", {0, 4}, {});
+
+    SessionOptions so;
+    ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+    test.Config(so)
+        .ConfigEp(DefaultWebGpuExecutionProvider())
+        .RunWithConfig();
+  }
+}
+
+// Host validation: rank-0 scalar rejection, negative output dim rejection, and ONNX reflect
+// validation taking precedence over WebGPU int32 uniform bounds.
+TEST(PadOpTest, Pad_HostValidation_WebGpu) {
+  if (DefaultWebGpuExecutionProvider() == nullptr) {
+    GTEST_SKIP() << "WebGPU EP is not available";
+  }
+
+  // Rank-0 scalar input.
+  {
+    OpTester test("Pad", 21);
+    test.AddInput<float>("data", {}, {1.0f});
+    test.AddInput<int64_t>("pads", {0}, {}, /*is_initializer=*/false);
+    test.AddOutput<float>("output", {}, {1.0f});
+
+    SessionOptions so;
+    ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+    ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsConfigStrictShapeTypeInference, "0"));
+    test.Config(so)
+        .Config(OpTester::ExpectResult::kExpectFailure, "Input tensor has no dimensions")
+        .ConfigEp(DefaultWebGpuExecutionProvider())
+        .RunWithConfig();
+  }
+
+  // Negative output dimension.
+  {
+    OpTester test("Pad", 21);
+    test.AddInput<float>("data", {4}, {1.0f, 2.0f, 3.0f, 4.0f});
+    test.AddInput<int64_t>("pads", {2}, {-3, -2}, /*is_initializer=*/false);
+    test.AddOutput<float>("output", {1}, {0.0f});
+
+    SessionOptions so;
+    ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+    ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsConfigStrictShapeTypeInference, "0"));
+    test.Config(so)
+        .Config(OpTester::ExpectResult::kExpectFailure, "Pad output dimension cannot be negative")
+        .ConfigEp(DefaultWebGpuExecutionProvider())
+        .RunWithConfig();
+  }
+
+  // Reflect pre_pad > INT32_MAX must fail with the ONNX reflect limit error, not int32 uniform error.
+  {
+    OpTester test("Pad", 21);
+    test.AddAttribute("mode", "reflect");
+    test.AddInput<float>("data", {4}, {1.0f, 2.0f, 3.0f, 4.0f});
+    test.AddInput<int64_t>("pads", {2}, {3000000000LL, 0}, /*is_initializer=*/false);
+    test.AddOutput<float>("output", {4}, {0.0f, 0.0f, 0.0f, 0.0f});
+
+    SessionOptions so;
+    ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+    ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsConfigStrictShapeTypeInference, "0"));
+    test.Config(so)
+        .Config(OpTester::ExpectResult::kExpectFailure, "Pad reflect: pre-pad")
+        .ConfigEp(DefaultWebGpuExecutionProvider())
+        .RunWithConfig();
+  }
 }
 #endif
 
