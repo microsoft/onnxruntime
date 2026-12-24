@@ -86,7 +86,7 @@ class ResizeConcatProgram final : public Program<ResizeConcatProgram> {
     const uint32_t concat_input_count = skip_count_ + (has_resize_ ? 1u : 0u);
     const int concat_starts_rank = static_cast<int>(concat_input_count) + 1;
 
-    if (!integer_asymmetric_floor_) {
+    if (has_resize_ && !integer_asymmetric_floor_) {
       TransformCoordinate(shader.AdditionalImplementation(), coordinate_mode_);
       CalcNearestPixel(shader.AdditionalImplementation(), nearest_mode_);
     }

@@ -11,6 +11,7 @@
 #include "core/common/narrow.h"
 #include "core/framework/op_kernel.h"
 #include "core/providers/webgpu/nn/conv.h"
+#include "core/providers/webgpu/nn/conv2d_mm.h"
 #include "core/providers/webgpu/nn/conv2d_spatial_tiled.h"
 #include "core/providers/webgpu/nn/fuse_utils.h"
 #include "core/providers/webgpu/webgpu_kernel.h"
@@ -25,10 +26,12 @@ namespace {
 
 using onnxruntime::webgpu::ComputeContext;
 using onnxruntime::webgpu::Conv;
+using onnxruntime::webgpu::Conv2dMMProgram;
+using onnxruntime::webgpu::Conv2dMMShapeCache;
 using onnxruntime::webgpu::Conv2dSpatialTiledConfig;
 using onnxruntime::webgpu::Conv2dSpatialTiledFitsDeviceLimits;
+using onnxruntime::webgpu::CreateConv2dMMProgram;
 using onnxruntime::webgpu::Conv2dSpatialTiledFitsGeometry;
-using onnxruntime::webgpu::Conv2dSpatialTiledProgram;
 using onnxruntime::webgpu::ResizeConcatConvProgram;
 using onnxruntime::webgpu::GetConv2dSpatialTiledConfig;
 using onnxruntime::webgpu::KernelLayout;
@@ -157,6 +160,39 @@ class ResizeConcatConv final : public Conv<true, true> {
                              "ResizeConcatConv requires a 3x3 stride-1 pad-1 convolution.");
     }
     const bool has_bias = bias != nullptr;
+    const auto& limits = context.DeviceLimits();
+    const uint32_t input_channels_u32 = onnxruntime::narrow<uint32_t>(input_channels);
+    const uint32_t output_channels_u32 = onnxruntime::narrow<uint32_t>(output_channels);
+    const uint32_t out_h = onnxruntime::narrow<uint32_t>(output_shape_vector[1]);
+    const uint32_t out_w = onnxruntime::narrow<uint32_t>(output_shape_vector[2]);
+    const uint64_t low_buffers =
+        onnxruntime::webgpu::GetStorageBufferSegmentCount(low->SizeInBytes(), limits.maxStorageBufferBindingSize);
+    const uint64_t weight_buffers =
+        onnxruntime::webgpu::GetStorageBufferSegmentCount(kernel->SizeInBytes(), limits.maxStorageBufferBindingSize);
+    const uint64_t bias_buffers =
+        has_bias ? onnxruntime::webgpu::GetStorageBufferSegmentCount(bias->SizeInBytes(),
+                                                                     limits.maxStorageBufferBindingSize)
+                 : 0;
+    const uint64_t skip_buffers =
+        onnxruntime::webgpu::GetStorageBufferSegmentCount(skip->SizeInBytes(), limits.maxStorageBufferBindingSize);
+    const uint64_t output_buffers = onnxruntime::webgpu::GetStorageBufferSegmentCount(
+        static_cast<uint64_t>(output_shape.Size()) * sizeof(float), limits.maxStorageBufferBindingSize);
+    Conv2dSpatialTiledConfig spatial_config;
+    bool use_spatial_tiled = false;
+    if (CanApplyConv2dSpatialTiled(true, conv_attrs_.group, low->DataType(), 3, 3, strides, dilations,
+                                    input_channels, output_channels) &&
+        GetConv2dSpatialTiledConfig(output_channels_u32, spatial_config) &&
+        Conv2dSpatialTiledFitsGeometry(batch, input_height, input_width, input_channels_u32, out_h, out_w,
+                                       output_channels_u32, pads[0], pads[1]) &&
+        Conv2dSpatialTiledFitsDeviceLimits(spatial_config, limits.maxComputeWorkgroupSizeX,
+                                           limits.maxComputeWorkgroupSizeY,
+                                           limits.maxComputeInvocationsPerWorkgroup,
+                                           limits.maxComputeWorkgroupStorageSize) &&
+        low_buffers + weight_buffers + bias_buffers + skip_buffers + output_buffers <=
+            limits.maxStorageBuffersPerShaderStage) {
+      use_spatial_tiled = true;
+    }
+
     auto* output = context.Output(0, output_shape);
     Tensor transposed_kernel;
     if (kernel_layout_ == KernelLayout::OIHW) {
@@ -166,54 +202,7 @@ class ResizeConcatConv final : public Conv<true, true> {
           context, kernel, logical_weight_shape, &transposed_kernel, perm));
       kernel = &transposed_kernel;
     }
-    const uint32_t input_channels_u32 = onnxruntime::narrow<uint32_t>(input_channels);
-    const uint32_t output_channels_u32 = onnxruntime::narrow<uint32_t>(output_channels);
-    if (!CanApplyConv2dSpatialTiled(true, conv_attrs_.group, low->DataType(), 3, 3, strides, dilations,
-                                    input_channels, output_channels)) {
-      return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
-                             "ResizeConcatConv requires spatial-tiled convolution eligibility.");
-    }
-    Conv2dSpatialTiledConfig spatial_config;
-    ORT_RETURN_IF_NOT(GetConv2dSpatialTiledConfig(output_channels_u32, spatial_config),
-                      "Spatial tiled eligibility and configuration disagree.");
-    const uint32_t out_h = onnxruntime::narrow<uint32_t>(output_shape_vector[1]);
-    const uint32_t out_w = onnxruntime::narrow<uint32_t>(output_shape_vector[2]);
-    if (!Conv2dSpatialTiledFitsGeometry(batch, input_height, input_width, input_channels_u32, out_h, out_w,
-                                        output_channels_u32, pads[0], pads[1])) {
-      return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
-                             "ResizeConcatConv geometry does not fit the spatial-tiled kernel.");
-    }
-    const uint32_t dispatch_x = (out_w + spatial_config.tile_width - 1) / spatial_config.tile_width;
-    const uint32_t dispatch_y = (out_h + spatial_config.tile_height - 1) / spatial_config.tile_height;
-    const uint32_t oc_tiles =
-        (output_channels_u32 + spatial_config.output_channels_tile - 1) / spatial_config.output_channels_tile;
-    const uint32_t dispatch_z = onnxruntime::narrow<uint32_t>(batch) * oc_tiles;
-    const uint32_t cin_vec = input_channels_u32 / 4;
-    const uint32_t output_components = spatial_config.output_components;
-    const uint32_t cout_vec = output_components == 4 ? output_channels_u32 / 4 : output_channels_u32;
-    const InlinedVector<uint32_t> pads_pair{pads[0], pads[1]};
-    const auto& limits = context.DeviceLimits();
-    if (!Conv2dSpatialTiledFitsDeviceLimits(spatial_config, limits.maxComputeWorkgroupSizeX,
-                                            limits.maxComputeWorkgroupSizeY,
-                                            limits.maxComputeInvocationsPerWorkgroup,
-                                            limits.maxComputeWorkgroupStorageSize)) {
-      return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
-                             "ResizeConcatConv exceeds device limits.");
-    }
-    const uint64_t weight_buffers =
-        onnxruntime::webgpu::GetStorageBufferSegmentCount(kernel->SizeInBytes(), limits.maxStorageBufferBindingSize);
-    const uint64_t bias_buffers =
-        has_bias ? onnxruntime::webgpu::GetStorageBufferSegmentCount(bias->SizeInBytes(),
-                                                                     limits.maxStorageBufferBindingSize)
-                 : 0;
-    const uint64_t output_buffers =
-        onnxruntime::webgpu::GetStorageBufferSegmentCount(output->SizeInBytes(), limits.maxStorageBufferBindingSize);
-    const uint64_t storage_buffers =
-        onnxruntime::webgpu::GetStorageBufferSegmentCount(low->SizeInBytes(), limits.maxStorageBufferBindingSize) +
-        weight_buffers + bias_buffers +
-        onnxruntime::webgpu::GetStorageBufferSegmentCount(skip->SizeInBytes(), limits.maxStorageBufferBindingSize) +
-        output_buffers;
-    if (storage_buffers > limits.maxStorageBuffersPerShaderStage) {
+    if (!use_spatial_tiled) {
       Tensor concat = context.CreateGPUTensor(low->DataType(), conv_input_shape);
       InlinedVector<float> roi{0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f};
       InlinedVector<float> scales{1.0f,
@@ -226,47 +215,19 @@ class ResizeConcatConv final : public Conv<true, true> {
           context, *low, concat_inputs, 0,
           onnxruntime::ResizeCoordinateTransformationMode::ASYMMETRIC,
           onnxruntime::ResizeNearestMode::FLOOR, false, 0.0f, roi, scales, concat));
-      const uint64_t fallback_buffers =
-          onnxruntime::webgpu::GetStorageBufferSegmentCount(concat.SizeInBytes(),
-                                                            limits.maxStorageBufferBindingSize) +
-          weight_buffers + bias_buffers + output_buffers;
-      if (fallback_buffers > limits.maxStorageBuffersPerShaderStage) {
-        return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
-                               "ResizeConcatConv fallback exceeds device limits.");
-      }
-      Conv2dSpatialTiledProgram fallback_program(activation_, has_bias, output_components);
-      auto reduced_concat_shape = ReduceShapeByComponents(concat.Shape(), 4);
-      auto reduced_fallback_weight_shape = ReduceShapeByComponents(kernel->Shape(), output_components);
-      auto reduced_fallback_output_shape = ReduceShapeByComponents(output_shape, output_components);
-      fallback_program.CacheHint(activation_.CacheKey())
-          .AddInput({&concat, onnxruntime::webgpu::ProgramTensorMetadataDependency::Type,
-                     reduced_concat_shape, 4})
-          .AddInput({kernel, onnxruntime::webgpu::ProgramTensorMetadataDependency::Type,
-                     reduced_fallback_weight_shape, static_cast<int>(output_components)});
-      if (has_bias) {
-        auto reduced_bias_shape = ReduceShapeByComponents(bias->Shape(), output_components);
-        fallback_program.AddInput({bias, onnxruntime::webgpu::ProgramTensorMetadataDependency::Type,
-                                   reduced_bias_shape, static_cast<int>(output_components)});
-      }
-      fallback_program
-          .AddOutput({output, onnxruntime::webgpu::ProgramTensorMetadataDependency::Type,
-                      reduced_fallback_output_shape, static_cast<int>(output_components)})
-          .AddUniformVariables({{onnxruntime::narrow<uint32_t>(input_height)},
-                                {onnxruntime::narrow<uint32_t>(input_width)},
-                                {out_h},
-                                {out_w},
-                                {pads_pair},
-                                {cin_vec},
-                                {cout_vec},
-                                {oc_tiles},
-                                {dispatch_x},
-                                {dispatch_y},
-                                {dispatch_z}})
-          .SetWorkgroupSize(spatial_config.pixel_threads, spatial_config.output_vectors_tile, 1)
-          .SetDispatchGroupSize(dispatch_x, dispatch_y, dispatch_z);
-      AppendActivationUniformsData(activation_, fallback_program);
-      return context.RunProgram(fallback_program);
+      return RunConv2dMMFallback(context, concat, kernel, bias, *output, pads, strides, dilations,
+                                 output_channels);
     }
+
+    const uint32_t dispatch_x = (out_w + spatial_config.tile_width - 1) / spatial_config.tile_width;
+    const uint32_t dispatch_y = (out_h + spatial_config.tile_height - 1) / spatial_config.tile_height;
+    const uint32_t oc_tiles =
+        (output_channels_u32 + spatial_config.output_channels_tile - 1) / spatial_config.output_channels_tile;
+    const uint32_t dispatch_z = onnxruntime::narrow<uint32_t>(batch) * oc_tiles;
+    const uint32_t cin_vec = input_channels_u32 / 4;
+    const uint32_t output_components = spatial_config.output_components;
+    const uint32_t cout_vec = output_components == 4 ? output_channels_u32 / 4 : output_channels_u32;
+    const InlinedVector<uint32_t> pads_pair{pads[0], pads[1]};
     auto reduced_low_shape = ReduceShapeByComponents(low->Shape(), 4);
     auto reduced_skip_shape = ReduceShapeByComponents(skip->Shape(), 4);
     auto reduced_weight_shape = ReduceShapeByComponents(kernel->Shape(), output_components);
@@ -308,6 +269,73 @@ class ResizeConcatConv final : public Conv<true, true> {
   }
 
  private:
+  Status RunConv2dMMFallback(ComputeContext& context,
+                             const Tensor& input,
+                             const Tensor* kernel,
+                             const Tensor* bias,
+                             Tensor& output,
+                             const std::vector<uint32_t>& pads,
+                             const std::vector<uint32_t>& strides,
+                             const std::vector<uint32_t>& dilations,
+                             int64_t output_channels) const {
+    const auto input_shape = input.Shape();
+    const auto kernel_shape = kernel->Shape();
+    const auto output_shape = output.Shape();
+    const auto input_shape_vector = input_shape.AsShapeVector();
+    const auto output_shape_vector = output_shape.AsShapeVector();
+    const bool has_bias = bias != nullptr;
+    std::vector<const Tensor*> inputs{&input, kernel};
+    std::vector<TensorShape> shapes{input_shape, kernel_shape};
+    if (has_bias) {
+      inputs.push_back(bias);
+      shapes.push_back(bias->Shape());
+    }
+    shapes.push_back(output_shape);
+
+    const auto input_height = input_shape_vector[1];
+    const auto input_width = input_shape_vector[2];
+    const auto input_channels = input_shape_vector[3];
+    const auto output_height = output_shape_vector[1];
+    const auto output_width = output_shape_vector[2];
+    const uint32_t dim_a_outer = onnxruntime::narrow<uint32_t>(output_height * output_width);
+    const uint32_t dim_b_outer = onnxruntime::narrow<uint32_t>(output_channels);
+    const uint32_t dim_inner = onnxruntime::narrow<uint32_t>(9 * input_channels);
+    const auto& limits = context.DeviceLimits();
+    const uint32_t wide_tile_storage =
+        input.DataType() == DataTypeImpl::GetType<MLFloat16>() ? 16384u : 32768u;
+    const bool allow_wide_tile =
+        limits.maxComputeWorkgroupSizeX >= 16 && limits.maxComputeWorkgroupSizeY >= 16 &&
+        limits.maxComputeWorkgroupSizeZ >= 1 &&
+        limits.maxComputeInvocationsPerWorkgroup >= 256 &&
+        limits.maxComputeWorkgroupStorageSize >= wide_tile_storage;
+    const Conv2dMMShapeCache::ShapeKey shape_key = {{
+        static_cast<uint32_t>(input_height),
+        static_cast<uint32_t>(input_width),
+        static_cast<uint32_t>(input_channels),
+        static_cast<uint32_t>(output_channels),
+        static_cast<uint32_t>(input_channels),
+        3u,
+        3u,
+        static_cast<uint32_t>(output_height),
+        static_cast<uint32_t>(output_width),
+        static_cast<uint32_t>(output_channels),
+        pads.size() > 0 ? pads[0] : 0,
+        pads.size() > 1 ? pads[1] : 0,
+        strides.size() > 0 ? strides[0] : 1,
+        strides.size() > 1 ? strides[1] : 1,
+        dilations.size() > 0 ? dilations[0] : 1,
+        dilations.size() > 1 ? dilations[1] : 1,
+    }};
+    const bool allow_wide_workgroup_y =
+        limits.maxComputeWorkgroupSizeY >= 16 && limits.maxComputeInvocationsPerWorkgroup >= 128 &&
+        limits.maxComputeWorkgroupStorageSize >= 16384u;
+    const bool specialize = conv2d_mm_shape_cache_.ShouldSpecialize(shape_key);
+    Conv2dMMProgram program = CreateConv2dMMProgram(
+        activation_, inputs, pads, strides, dilations, &output, dim_a_outer, dim_b_outer, dim_inner,
+        true, shapes, allow_wide_tile, allow_wide_workgroup_y, specialize);
+    return context.RunProgram(program);
+  }
+
   int64_t resize_shift_h_ = 0;
   int64_t resize_shift_w_ = 0;
 };

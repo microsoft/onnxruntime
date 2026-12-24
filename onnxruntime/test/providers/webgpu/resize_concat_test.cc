@@ -552,7 +552,7 @@ void RunResizeConcatConvCase(const ResizeConcatConvRunOptions& run_options) {
     ASSERT_STATUS_OK(session.Run(session_run_options, builder.feeds_, builder.output_names_, &fetches));
   };
 
-  const bool expect_conv_fusion = run_options.expect_conv_fusion && run_options.max_storage_buffers == 0;
+  const bool expect_conv_fusion = run_options.expect_conv_fusion;
   if (run_options.symbolic_spatial &&
       (run_options.low_h == 0 || run_options.low_w == 0 || run_options.skip_h == 0 || run_options.skip_w == 0)) {
     std::vector<OrtValue> actual;
@@ -745,6 +745,7 @@ TEST(WebGpuResizeConcatFusionTest, FallsBackToMaterializedConvWhenStorageBuffers
 TEST(WebGpuResizeConcatFusionTest, DoesNotFuseResizeConcatConvWhenStorageBuffersTooSmall) {
   ResizeConcatConvRunOptions run_options;
   run_options.max_storage_buffers = 4;
+  run_options.expect_conv_fusion = false;
   RunResizeConcatConvCase<float>(run_options);
 }
 

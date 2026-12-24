@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <variant>
 
+#include "core/common/parse_string.h"
 #include "core/framework/execution_providers.h"
 
 #include "core/optimizer/conv_activation_fusion.h"
@@ -570,18 +571,18 @@ InlinedVector<std::unique_ptr<GraphTransformer>> GenerateTransformers(
         if (session_options.config_options.TryGetConfigEntry(
                 webgpu::options::kMaxStorageBuffersPerShaderStage, option_value) &&
             !option_value.empty()) {
-          const int64_t parsed = ParseStringWithClassicLocale<int64_t>(option_value);
-          if (parsed > 0) {
-            max_storage_buffers = static_cast<uint32_t>(parsed);
+          uint32_t parsed = 0;
+          if (TryParseStringWithClassicLocale<uint32_t>(option_value, parsed) && parsed > 0) {
+            max_storage_buffers = parsed;
           }
         }
         option_value.clear();
         if (session_options.config_options.TryGetConfigEntry(
                 webgpu::options::kMaxStorageBufferBindingSize, option_value) &&
             !option_value.empty()) {
-          const int64_t parsed = ParseStringWithClassicLocale<int64_t>(option_value);
-          if (parsed > 0) {
-            max_storage_binding_size = static_cast<uint64_t>(parsed);
+          uint64_t parsed = 0;
+          if (TryParseStringWithClassicLocale<uint64_t>(option_value, parsed) && parsed > 0) {
+            max_storage_binding_size = parsed;
           }
         }
         transformers.emplace_back(std::make_unique<WebGpuResizeConcatFusion>(max_storage_buffers, max_storage_binding_size));

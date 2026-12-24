@@ -126,8 +126,11 @@ uint64_t StorageBufferSegments(const NodeArg& arg, uint64_t max_binding_size) {
     }
     elements *= static_cast<uint64_t>(shape[i]);
   }
+  if (elements > std::numeric_limits<uint64_t>::max() / element_size) {
+    return std::numeric_limits<uint64_t>::max() / 16;
+  }
   const uint64_t bytes = elements * element_size;
-  return bytes <= max_binding_size ? 1 : (bytes + max_binding_size - 1) / max_binding_size;
+  return bytes <= max_binding_size ? 1 : bytes / max_binding_size + (bytes % max_binding_size != 0);
 }
 
 }  // namespace
