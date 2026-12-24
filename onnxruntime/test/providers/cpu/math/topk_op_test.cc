@@ -1083,6 +1083,32 @@ TEST(TopKOperator, SmallKWinnersOnFewThreads) {
   RunExactCudaTopKCase(input_vals, expected_vals, expected_indices, /*sorted=*/0);
 }
 
+// 64 blocks, the most one row gets: the final pass of the CUDA small-K kernel merges their K-element lists one by one
+// for a large K and packs several into a load for a small one.
+TEST(TopKOperator, SmallKAtMaximumBlockCount) {
+  constexpr int64_t dimension = 1 << 20;
+  std::vector<float> input_vals(dimension);
+  for (int64_t i = 0; i < dimension; ++i) {
+    input_vals[i] = static_cast<float>((i * 7919) % dimension);  // each integer below dimension once
+  }
+  for (int64_t largest : {1, 0}) {
+    std::vector<int64_t> order(32);
+    for (int64_t i = 0; i < dimension; ++i) {
+      const int64_t value = static_cast<int64_t>(input_vals[i]);
+      const int64_t rank = largest ? dimension - 1 - value : value;
+      if (rank < 32) order[rank] = i;
+    }
+    for (int64_t k : {1, 2, 4, 5, 8, 9, 32}) {
+      SCOPED_TRACE(testing::Message() << "largest=" << largest << " k=" << k);
+      const std::vector<int64_t> expected_indices(order.begin(), order.begin() + k);
+      std::vector<float> expected_vals(k);
+      for (int64_t i = 0; i < k; ++i) expected_vals[i] = input_vals[expected_indices[i]];
+      RunExactCudaTopKCase(input_vals, expected_vals, expected_indices, /*sorted=*/0, /*check_zero_sign=*/false,
+                           largest);
+    }
+  }
+}
+
 TEST(TopKOperator, SmallKUnsortedUsesValueOrder) {
   constexpr int64_t dimension = 5000;
   std::vector<float> input_vals(dimension, -1000.0f);

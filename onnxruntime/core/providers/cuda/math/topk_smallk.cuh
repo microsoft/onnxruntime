@@ -184,8 +184,9 @@ __global__ void __launch_bounds__(kThreads, 2) PartialTopK(const T* __restrict__
     }
   });
   uint64_t best = merge_block(WarpSortDescending(lane_max));
-  bool again;
-  do {
+  // For K = 1 that is the block's maximum already.
+  bool again = K > 1;
+  while (again) {
     // `best` holds the K largest of distinct elements of the block (zeros past their number).
     if (threadIdx.x == 0) hit_count = 0;
     if (threadIdx.x == static_cast<unsigned>(K - 1)) block_threshold = best > 0 ? best - 1 : 0;
@@ -214,7 +215,7 @@ __global__ void __launch_bounds__(kThreads, 2) PartialTopK(const T* __restrict__
     }
     best = merge_block(best);
     __syncthreads();
-  } while (again);
+  }
 
   if (threadIdx.x < K) {
     candidates[(static_cast<size_t>(row) * blocks_per_row + blockIdx.x) * K + lane] = best;
@@ -229,10 +230,18 @@ __global__ void FinalTopK(const T* __restrict__ X, T* __restrict__ V, int64_t* _
   const int lane = static_cast<int>(threadIdx.x);
   const uint64_t* row_cand = candidates + static_cast<size_t>(row) * total_candidates;
 
-  // Every block of the partial pass wrote its K candidates in descending order, so the lists only need merging.
+  // Every block of the partial pass wrote its K candidates in descending order, so a list only needs a merge (6
+  // shuffles). Short lists are taken 32 candidates at a time, which adds a sort (15 shuffles) but saves most merges.
   uint64_t m = 0;
-  for (int base = 0; base < total_candidates; base += static_cast<int>(K)) {
-    m = WarpMergeDescending(m, lane < K ? row_cand[base + lane] : 0);
+  if (K > 8) {
+    for (int base = 0; base < total_candidates; base += static_cast<int>(K)) {
+      m = WarpMergeDescending(m, lane < K ? row_cand[base + lane] : 0);
+    }
+  } else {
+    for (int base = 0; base < total_candidates; base += 32) {
+      const uint64_t v = base + lane < total_candidates ? row_cand[base + lane] : 0;
+      m = WarpMergeDescending(m, WarpSortDescending(v));
+    }
   }
   if (lane < K) {
     const int64_t index = static_cast<int64_t>(~static_cast<uint32_t>(m & 0xffffffffu));
