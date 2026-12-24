@@ -1206,6 +1206,112 @@ __global__ void __launch_bounds__(Warps * 32) moe_gemv_int8_fused_finalize_decod
 #endif
 }
 
+// INT4 counterpart of moe_gemv_int8_fused_finalize_decode_kernel, with group-wise or per-channel scales.
+//
+// In the prepacked SM80 int4 layout (ColumnMajorInterleaved, TileK 64, Interleave 4), interleaved row r
+// holds columns 4r .. 4r + 3 in alternating 64-element tiles, so the j-th 32-element chunk of column
+// 4r + i is at byte ((j / 2) * 4 + i) * 32 + (j % 2) * 16 of the row. Chunks go through the general
+// kernel's converter and PairedPhysicalPair, so both kernels pair weights and activations the same way.
+//
+// One warp owns one interleaved row: a lane loads the activations of a chunk once and uses them for all
+// four columns. A chunk never straddles two quantization groups, so its scale is applied once.
+//
+// grid = n / (Warps * 4), block = Warps * 32. GroupSize is 0 for per-channel scales.
+template <typename Details, int Warps, int TopK, int InterSize, int GroupSize>
+__global__ void __launch_bounds__(Warps * 32) moe_gemv_int4_fused_finalize_decode_kernel(
+    const half* __restrict__ act, const uint8_t* __restrict__ weight, const half* __restrict__ scales,
+    half* __restrict__ out, const int* __restrict__ permuted_row_to_unpermuted_row,
+    const int* __restrict__ permuted_row_to_expert, const float* __restrict__ final_scales, int num_experts,
+    int64_t weight_expert_stride, int64_t scale_expert_stride, int n) {
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750))
+  constexpr int kStepK = Details::kStepK;  // 32 elements = 16 bytes of weight
+  constexpr int kInterleave = Details::kInterleave;
+  constexpr int kTile = Details::LayoutDetails::kTileSize;
+  constexpr int kRowChunks = InterSize / kStepK;
+  constexpr int kChunks = TopK * kRowChunks;
+  static_assert(kStepK == 32 && kInterleave == 4 && kTile == 64, "int4 SM80 ColumnMajorInterleaved layout");
+  static_assert(InterSize % kTile == 0 && kChunks % 32 == 0, "chunks must spread evenly over the lanes");
+  static_assert(GroupSize == 0 || GroupSize % kStepK == 0, "a chunk must lie in one quantization group");
+  constexpr int kPerLane = kChunks / 32;
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int interleaved_row = static_cast<int>(blockIdx.x) * Warps + warp;
+  const int col0 = interleaved_row * kInterleave;
+
+  __shared__ int s_expert[Warps][TopK];
+  __shared__ float s_coef[Warps][TopK];
+  if (lane < TopK) {
+    int expert = permuted_row_to_expert[lane];
+    float coef = 0.f;
+    if (expert >= 0 && expert < num_experts) {
+      coef = final_scales == nullptr ? 1.f : final_scales[permuted_row_to_unpermuted_row[lane]];
+    } else {
+      expert = 0;
+    }
+    s_expert[warp][lane] = expert;
+    s_coef[warp][lane] = coef;
+  }
+  __syncwarp();
+
+  const uint8_t* row_base = weight + static_cast<int64_t>(interleaved_row) * (InterSize * kInterleave / 2);
+  uint4 q[kPerLane][kInterleave];
+#pragma unroll
+  for (int p = 0; p < kPerLane; ++p) {
+    const int c = p * 32 + lane;
+    const int slot = c / kRowChunks, j = c % kRowChunks;
+    const uint8_t* chunk = row_base + static_cast<int64_t>(s_expert[warp][slot]) * weight_expert_stride +
+                           (j / (kTile / kStepK)) * kInterleave * (kTile / 2) + (j % (kTile / kStepK)) * (kStepK / 2);
+#pragma unroll
+    for (int ci = 0; ci < kInterleave; ++ci) {
+      q[p][ci] = __ldg(reinterpret_cast<const uint4*>(chunk + ci * (kTile / 2)));
+    }
+  }
+
+  using Converter = typename ConverterWrapper<Details>::Converter;
+  float acc[kInterleave] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+  for (int p = 0; p < kPerLane; ++p) {
+    const int c = p * 32 + lane;
+    const int slot = c / kRowChunks, j = c % kRowChunks;
+    const int64_t expert = s_expert[warp][slot];
+    const float coef = s_coef[warp][slot];
+    // The FC1 output is a few KB read by every warp: keep it in L1.
+    const uint4* src = reinterpret_cast<const uint4*>(act + slot * InterSize + j * kStepK);
+    uint4 a[4];
+#pragma unroll
+    for (int v = 0; v < 4; ++v) a[v] = __ldg(src + v);
+    const half2* a2 = reinterpret_cast<const half2*>(a);
+    const int group = GroupSize == 0 ? 0 : j * kStepK / (GroupSize == 0 ? 1 : GroupSize);
+    const half* s = scales + expert * scale_expert_stride + static_cast<int64_t>(group) * n + col0;
+#pragma unroll
+    for (int ci = 0; ci < kInterleave; ++ci) {
+      alignas(16) half w[kStepK];
+      Converter::template convert<kStepK>(reinterpret_cast<uint8_t*>(&q[p][ci]), w);
+      const half2* w2 = reinterpret_cast<const half2*>(w);
+      float d = 0.f;
+#pragma unroll
+      for (int pair = 0; pair < kStepK / 2; ++pair) {
+        const float2 wf = __half22float2(w2[PairedPhysicalPair<Details>(pair)]);
+        const float2 af = __half22float2(a2[pair]);
+        d = fmaf(wf.x, af.x, fmaf(wf.y, af.y, d));
+      }
+      // Skip, not multiply by zero: a row of a non-local expert may be unwritten (NaN or Inf).
+      acc[ci] = coef != 0.f ? fmaf(coef * __half2float(s[ci]), d, acc[ci]) : acc[ci];
+    }
+  }
+#pragma unroll
+  for (int ci = 0; ci < kInterleave; ++ci) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) acc[ci] += __shfl_xor_sync(0xffffffffu, acc[ci], offset);
+  }
+  if (lane < kInterleave) {
+    const float v = lane == 0 ? acc[0] : lane == 1 ? acc[1]
+                                     : lane == 2   ? acc[2]
+                                                   : acc[3];
+    out[col0 + lane] = __float2half(v);
+  }
+#endif
+}
+
 }  // namespace fpA_intB_gemv
 
 namespace moe_gemv {
@@ -1502,6 +1608,44 @@ bool launch_moe_gemv_int8_fused_finalize_decode(
   return false;
 }
 
+template <typename T>
+bool launch_moe_gemv_int4_fused_finalize_decode(
+    const T* act, const uint8_t* weight, const T* scales, T* out, const int* permuted_row_to_unpermuted_row,
+    const int* permuted_row_to_expert, const float* final_scales, int num_experts, int64_t experts_per_token,
+    int64_t n, int64_t k, int group_size, cudaStream_t stream) {
+  static_assert(std::is_same_v<T, half>, "the decode FC2 kernel is only instantiated for fp16");
+  using Details = typename DetailsForTAndWeight<T, cutlass::uint4b_t>::Details;
+  static_assert(Details::kInterleave == 4 && Details::LayoutDetails::kTileSize == 64 && Details::kStepK == 32 &&
+                    Details::kElemsPerByteW == 2,
+                "moe_gemv_int4_fused_finalize_decode_kernel assumes the SM80 int4 ColumnMajorInterleaved layout");
+  constexpr int kWarps = 1;  // n / 4 single-warp blocks spread evenly over the SMs
+  if (experts_per_token != 8 || k != 768 || n % (kWarps * 4) != 0) {
+    return false;
+  }
+  const int64_t weight_stride = n * k / 2;
+  const unsigned grid = static_cast<unsigned>(n / (kWarps * 4));
+  auto launch = [&](auto group_tag, int64_t scale_stride) {
+    constexpr int kGroup = decltype(group_tag)::value;
+    fiv::moe_gemv_int4_fused_finalize_decode_kernel<Details, kWarps, 8, 768, kGroup><<<grid, kWarps * 32, 0, stream>>>(
+        act, weight, scales, out, permuted_row_to_unpermuted_row, permuted_row_to_expert, final_scales, num_experts,
+        weight_stride, scale_stride, static_cast<int>(n));
+    return true;
+  };
+  if (group_size <= 0) {
+    return launch(std::integral_constant<int, 0>{}, n);
+  }
+  switch (group_size) {
+    case 32:
+      return launch(std::integral_constant<int, 32>{}, k / 32 * n);
+    case 64:
+      return launch(std::integral_constant<int, 64>{}, k / 64 * n);
+    case 128:
+      return launch(std::integral_constant<int, 128>{}, k / 128 * n);
+    default:
+      return false;
+  }
+}
+
 template <typename T, typename WeightType>
 bool launch_moe_gemv_int_symmetric_interleaved_swiglu(
     const T* act, const WeightType* weight, const T* scales, const T* bias, T* out,
@@ -1619,6 +1763,9 @@ template void launch_moe_gemv_int_symmetric_fused_finalize<half, uint8_t>(
 template bool launch_moe_gemv_int8_fused_finalize_decode<half>(
     const half*, const uint8_t*, const half*, half*, const int*, const int*, const float*, int, int64_t, int64_t,
     int64_t, cudaStream_t);
+template bool launch_moe_gemv_int4_fused_finalize_decode<half>(
+    const half*, const uint8_t*, const half*, half*, const int*, const int*, const float*, int, int64_t, int64_t,
+    int64_t, int, cudaStream_t);
 template bool launch_moe_gemv_int_symmetric_interleaved_swiglu<half, cutlass::uint4b_t>(
     const half*, const cutlass::uint4b_t*, const half*, const half*, half*, const int64_t*, const int*, int,
     int64_t, int64_t, int64_t, int, int, cutlass_kernels::ActivationParams, const int*, int64_t, float*, cudaStream_t,

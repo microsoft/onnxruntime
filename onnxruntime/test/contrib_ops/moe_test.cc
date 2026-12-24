@@ -2953,12 +2953,14 @@ TEST(MoETest, QMoETest_Int2CudaPackedDecodeMultiRowExpertParity) {
   }
 }
 
-// Single-token INT8 per-channel QMoE against a host reference, on the shapes of the decode fast paths
+// Single-token INT8 or INT4 QMoE against a host reference, on the shapes of the decode fast paths
 // (ORT_QMOE_DECODE_FAST, on by default): the fused routing for 64 < num_experts <= 256 and, for top-8
-// with intermediate size 768 and no expert biases, the INT8 FC2 decode kernel. Every weight row has two
-// nonzero codes at expert-dependent columns, so a wrong expert, routing weight or weight layout changes
-// the output; all intermediate values are exact in fp16.
-static void RunQMoEInt8DecodeFastCase(int64_t num_experts, int64_t k, int64_t hidden_size, int64_t inter_size) {
+// with intermediate size 768 and no expert biases, the FC2 decode kernels. block_size 0 means per-channel
+// scales. Every weight row has two nonzero codes at expert-dependent columns and every scale is random, so
+// a wrong expert, routing weight, weight layout or scale changes the output; all intermediate values are
+// exact in fp16.
+static void RunQMoEDecodeFastCase(int64_t num_experts, int64_t k, int64_t hidden_size, int64_t inter_size,
+                                  int64_t bits, int64_t block_size) {
   uint32_t rng_state = 2463534242u;
   auto next_rand = [&rng_state]() {
     rng_state = rng_state * 1103515245u + 12345u;
@@ -2976,9 +2978,10 @@ static void RunQMoEInt8DecodeFastCase(int64_t num_experts, int64_t k, int64_t hi
     router_logits[static_cast<size_t>(e)] = static_cast<float>((e * 37) % num_experts) * 0.25f;
   }
 
-  constexpr uint8_t zero_code = 128;
+  const int zero_code = 1 << (bits - 1);
+  const int64_t pack_size = 8 / bits;
   auto make_weights = [&](int64_t rows, int64_t columns) {
-    std::vector<uint8_t> weights(static_cast<size_t>(num_experts * rows * columns), zero_code);
+    std::vector<uint8_t> weights(static_cast<size_t>(num_experts * rows * columns), static_cast<uint8_t>(zero_code));
     for (int64_t row = 0; row < num_experts * rows; ++row) {
       for (int i = 0; i < 2; ++i) {
         const int64_t column = next_rand() % columns;
@@ -2988,17 +2991,18 @@ static void RunQMoEInt8DecodeFastCase(int64_t num_experts, int64_t k, int64_t hi
     }
     return weights;
   };
-  auto make_scales = [&](int64_t rows) {
-    std::vector<float> scales(static_cast<size_t>(num_experts * rows));
+  auto blocks_per_row = [&](int64_t columns) { return block_size > 0 ? columns / block_size : int64_t{1}; };
+  auto make_scales = [&](int64_t rows, int64_t columns) {
+    std::vector<float> scales(static_cast<size_t>(num_experts * rows * blocks_per_row(columns)));
     for (float& scale : scales) {
       scale = next_rand() % 2 == 0 ? 0.5f : 1.0f;
     }
     return scales;
   };
   const std::vector<uint8_t> fc1_weights = make_weights(inter_size, hidden_size);
-  const std::vector<float> fc1_scales = make_scales(inter_size);
+  const std::vector<float> fc1_scales = make_scales(inter_size, hidden_size);
   const std::vector<uint8_t> fc2_weights = make_weights(hidden_size, inter_size);
-  const std::vector<float> fc2_scales = make_scales(hidden_size);
+  const std::vector<float> fc2_scales = make_scales(hidden_size, inter_size);
 
   // Reference: softmax over the top-k logits, then sum_e w_e * FC2_e(FC1_e(input)).
   std::vector<int64_t> order(static_cast<size_t>(num_experts));
@@ -3017,10 +3021,13 @@ static void RunQMoEInt8DecodeFastCase(int64_t num_experts, int64_t k, int64_t hi
     for (int64_t row = 0; row < rows; ++row) {
       double sum = 0.0;
       const uint8_t* codes = weights.data() + (e * rows + row) * columns;
+      const int64_t blocks = blocks_per_row(columns);
+      const float* row_scales = scales.data() + (e * rows + row) * blocks;
       for (int64_t column = 0; column < columns; ++column) {
-        sum += (static_cast<int>(codes[column]) - zero_code) * x[static_cast<size_t>(column)];
+        sum += (static_cast<int>(codes[column]) - zero_code) * x[static_cast<size_t>(column)] *
+               row_scales[column * blocks / columns];
       }
-      y[static_cast<size_t>(row)] = sum * scales[static_cast<size_t>(e * rows + row)];
+      y[static_cast<size_t>(row)] = sum;
     }
     return y;
   };
@@ -3039,23 +3046,42 @@ static void RunQMoEInt8DecodeFastCase(int64_t num_experts, int64_t k, int64_t hi
     expected[i] = static_cast<float>(expected_double[i]);
   }
 
+  // INT4 codes are stored two per byte, low nibble first.
+  auto pack = [&](const std::vector<uint8_t>& codes) {
+    std::vector<uint8_t> packed(codes.size() / static_cast<size_t>(pack_size), 0);
+    for (size_t i = 0; i < codes.size(); ++i) {
+      packed[i / pack_size] |= static_cast<uint8_t>(codes[i] << ((i % pack_size) * bits));
+    }
+    return packed;
+  };
+  auto scale_dims = [&](int64_t rows, int64_t columns) {
+    std::vector<int64_t> dims{num_experts, rows};
+    if (block_size > 0) {
+      dims.push_back(blocks_per_row(columns));
+    }
+    return dims;
+  };
+
   OpTester tester("QMoE", 1, onnxruntime::kMSDomain);
   tester.AddAttribute<int64_t>("k", k);
   tester.AddAttribute<std::string>("activation_type", "identity");
   tester.AddAttribute<int64_t>("normalize_routing_weights", 1);
-  tester.AddAttribute<int64_t>("expert_weight_bits", 8);
+  tester.AddAttribute<int64_t>("expert_weight_bits", bits);
+  if (block_size > 0) {
+    tester.AddAttribute<int64_t>("block_size", block_size);
+  }
   tester.AddAttribute<int64_t>("weights_prepacked", 0);
 
   tester.AddInput<MLFloat16>("input", {1, hidden_size}, ToFloat16(input));
   tester.AddInput<MLFloat16>("router_probs", {1, num_experts}, ToFloat16(router_logits));
-  tester.AddInput<uint8_t>("fc1_experts_weights", {num_experts, inter_size, hidden_size}, fc1_weights,
-                           /*is_initializer=*/true);
-  tester.AddInput<MLFloat16>("fc1_scales", {num_experts, inter_size}, ToFloat16(fc1_scales),
+  tester.AddInput<uint8_t>("fc1_experts_weights", {num_experts, inter_size, hidden_size / pack_size},
+                           pack(fc1_weights), /*is_initializer=*/true);
+  tester.AddInput<MLFloat16>("fc1_scales", scale_dims(inter_size, hidden_size), ToFloat16(fc1_scales),
                              /*is_initializer=*/true);
   tester.AddOptionalInputEdge<MLFloat16>();
-  tester.AddInput<uint8_t>("fc2_experts_weights", {num_experts, hidden_size, inter_size}, fc2_weights,
-                           /*is_initializer=*/true);
-  tester.AddInput<MLFloat16>("fc2_scales", {num_experts, hidden_size}, ToFloat16(fc2_scales),
+  tester.AddInput<uint8_t>("fc2_experts_weights", {num_experts, hidden_size, inter_size / pack_size},
+                           pack(fc2_weights), /*is_initializer=*/true);
+  tester.AddInput<MLFloat16>("fc2_scales", scale_dims(hidden_size, inter_size), ToFloat16(fc2_scales),
                              /*is_initializer=*/true);
   tester.AddOptionalInputEdge<MLFloat16>();
   tester.AddOptionalInputEdge<uint8_t>();
@@ -3088,7 +3114,19 @@ TEST(MoETest, QMoETest_Int8CudaDecodeFast) {
   for (const Case& c : {Case{128, 8, 512, 768}, Case{65, 2, 512, 512}, Case{200, 5, 512, 512}}) {
     SCOPED_TRACE(testing::Message() << "num_experts=" << c.num_experts << " k=" << c.k
                                     << " hidden_size=" << c.hidden_size << " inter_size=" << c.inter_size);
-    RunQMoEInt8DecodeFastCase(c.num_experts, c.k, c.hidden_size, c.inter_size);
+    RunQMoEDecodeFastCase(c.num_experts, c.k, c.hidden_size, c.inter_size, /*bits=*/8, /*block_size=*/0);
+  }
+}
+
+TEST(MoETest, QMoETest_Int4CudaDecodeFast) {
+  if (!HasCudaEnvironment(kMoEMinCudaArch)) {
+    GTEST_SKIP() << "CUDA device with compute capability 8.0 or newer is required.";
+  }
+  // Per-channel scales, then every block size of the INT4 FC2 decode kernel.
+  for (int64_t block_size : {0, 32, 64, 128}) {
+    SCOPED_TRACE(testing::Message() << "block_size=" << block_size);
+    RunQMoEDecodeFastCase(/*num_experts=*/128, /*k=*/8, /*hidden_size=*/512, /*inter_size=*/768, /*bits=*/4,
+                          block_size);
   }
 }
 

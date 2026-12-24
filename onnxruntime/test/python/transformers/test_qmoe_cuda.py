@@ -2028,30 +2028,38 @@ class TestSwigluQMoE(unittest.TestCase):
 
     @parameterized.expand(
         [
-            # (num_experts, top_k, hidden_size, intermediate_size, has_bias, onnx_dtype)
+            # (num_experts, top_k, hidden_size, intermediate_size, has_bias, onnx_dtype, quant_bits, block_size)
             # Fused single-token routing for 64 < num_experts <= 256 plus the INT8 per-channel FC2
             # decode kernel with the finalize fused in (instantiated for top-8, intermediate 768,
             # no expert biases).
-            (128, 8, 2048, 768, False, TensorProto.FLOAT16),
+            (128, 8, 2048, 768, False, TensorProto.FLOAT16, 8, 0),
             # Fused routing only: with expert biases, or an FC2 shape that is not instantiated, FC2
             # takes the existing kernel.
-            (128, 8, 2048, 768, True, TensorProto.FLOAT16),
-            (128, 8, 512, 512, False, TensorProto.FLOAT16),
-            (96, 4, 512, 512, True, TensorProto.FLOAT16),
+            (128, 8, 2048, 768, True, TensorProto.FLOAT16, 8, 0),
+            (128, 8, 512, 512, False, TensorProto.FLOAT16, 8, 0),
+            (96, 4, 512, 512, True, TensorProto.FLOAT16, 8, 0),
             # top_k below the per-lane capacity of the warp top-k (4 for E <= 128, 8 above), so the
             # j < k masks of the fused routing matter, at both ends of its 64 < E <= 256 range.
-            (65, 2, 512, 512, False, TensorProto.FLOAT16),
-            (200, 5, 512, 512, False, TensorProto.FLOAT16),
-            (256, 8, 512, 512, False, TensorProto.FLOAT16),
+            (65, 2, 512, 512, False, TensorProto.FLOAT16, 8, 0),
+            (200, 5, 512, 512, False, TensorProto.FLOAT16, 8, 0),
+            (256, 8, 512, 512, False, TensorProto.FLOAT16, 8, 0),
+            # INT4 FC2 decode kernel, per-channel and block-wise.
+            (128, 8, 2048, 768, False, TensorProto.FLOAT16, 4, 0),
+            (128, 8, 2048, 768, False, TensorProto.FLOAT16, 4, 32),
+            (128, 8, 2048, 768, False, TensorProto.FLOAT16, 4, 64),
+            (128, 8, 2048, 768, False, TensorProto.FLOAT16, 4, 128),
+            # INT4 on the existing FC2 kernel: with expert biases, or a shape that is not instantiated.
+            (128, 8, 2048, 768, True, TensorProto.FLOAT16, 4, 32),
+            (128, 8, 512, 512, False, TensorProto.FLOAT16, 4, 32),
             # bf16 router logits.
-            (128, 8, 512, 512, False, TensorProto.BFLOAT16),
-            (200, 5, 512, 512, True, TensorProto.BFLOAT16),
+            (128, 8, 512, 512, False, TensorProto.BFLOAT16, 8, 0),
+            (200, 5, 512, 512, True, TensorProto.BFLOAT16, 8, 0),
         ]
     )
     def test_swiglu_qmoe_decode_fast_parity(
-        self, num_experts, top_k, hidden_size, intermediate_size, has_bias, onnx_dtype
+        self, num_experts, top_k, hidden_size, intermediate_size, has_bias, onnx_dtype, quant_bits, block_size
     ):
-        # One token, INT8 per-channel: the shapes the ORT_QMOE_DECODE_FAST paths (on by default) handle.
+        # One token: the shapes the ORT_QMOE_DECODE_FAST paths (on by default) handle.
         if onnx_dtype == TensorProto.BFLOAT16 and not has_bf16_qmoe():
             self.skipTest("BF16 QMoE requires Ampere+ GPU")
         torch.manual_seed(46)
@@ -2068,8 +2076,9 @@ class TestSwigluQMoE(unittest.TestCase):
             config,
             batch_size=1,
             sequence_length=1,
-            quant_bits=8,
+            quant_bits=quant_bits,
             onnx_dtype=onnx_dtype,
+            block_size=block_size,
             use_asymmetric_quant=False,
         )
         if not has_bias:
@@ -2439,6 +2448,19 @@ def _qmoe_gemv_benchmark_cases():
             "onnx_dtype": "FLOAT16",
             "quant_bits": 8,
             "block_size": 0,
+            "has_bias": False,
+        },
+        {
+            "name": "qwen3_30b_a3b_m1_top8_int4_b32_fp16_2048x768_e128",
+            "batch_size": 1,
+            "sequence_length": 1,
+            "hidden_size": 2048,
+            "intermediate_size": 768,
+            "num_experts": 128,
+            "top_k": 8,
+            "onnx_dtype": "FLOAT16",
+            "quant_bits": 4,
+            "block_size": 32,
             "has_bias": False,
         },
         {
