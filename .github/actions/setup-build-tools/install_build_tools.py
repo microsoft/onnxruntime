@@ -153,7 +153,16 @@ def cache_tool(tool, version, url, sha512, root_name, prepare=None):
         if tool_dir.exists():
             shutil.rmtree(long_path(tool_dir))
         marker.unlink(missing_ok=True)
-        os.replace(long_path(root), long_path(tool_dir))
+        # On Windows, an open handle on a newly bootstrapped executable can briefly block the rename.
+        for attempt in range(1, 4):
+            try:
+                os.replace(long_path(root), long_path(tool_dir))
+                break
+            except PermissionError as e:
+                if getattr(e, "winerror", None) not in (5, 32) or attempt == 3:
+                    raise
+                print(f"::warning::Failed to rename {tool} cache directory on attempt {attempt}: {e}. Retrying...")
+                time.sleep(attempt)
         marker.write_text("")
     finally:
         archive.unlink(missing_ok=True)
