@@ -34,6 +34,9 @@ struct PackedSparseAttentionIndexerParams {
   int capacity = 0;         // selected_indices.shape[1]
   int output_capacity = 0;
   bool state_only = false;
+  // The rows that a selection kernel of a prompt chunk handles, set by the launch function.
+  int first_row = 0;
+  int end_row = 0;
   float epsilon = 1e-6f;
   float scale = 0.0f;
 
