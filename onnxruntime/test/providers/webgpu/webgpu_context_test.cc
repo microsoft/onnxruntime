@@ -3493,6 +3493,64 @@ TEST(WebGpuContextTest, ExternalDeviceValueWarnsAndIsIgnored) {
 #endif
 }
 
+TEST(WebGpuContextTest, PreservedDefaultContextReusesMatchingConfigAndRecreatesOnMismatch) {
+  RunWithFreshDefaultContext([]() {
+    ConfigOptions base_options;
+    ASSERT_STATUS_OK(base_options.AddConfigEntry(kPreserveDevice, kPreserveDevice_ON));
+    ASSERT_STATUS_OK(base_options.AddConfigEntry(kValidationMode, kValidationMode_basic));
+
+    // Hold a wgpu::Device handle to the first device so the allocator cannot reuse its address
+    // when the idle context is destroyed and recreated with different creation-time options.
+    wgpu::Device first_device;
+    {
+      auto first_ep = WebGpuProviderFactoryCreator::Create(base_options)->CreateProvider();
+      ASSERT_NE(first_ep, nullptr);
+      first_device = webgpu::WebGpuContextFactory::GetContext(0).Device();
+      ASSERT_NE(first_device.Get(), nullptr);
+    }
+
+    // Idle preserved context with matching creation-time config must reuse the same Dawn device.
+    {
+      auto second_ep = WebGpuProviderFactoryCreator::Create(base_options)->CreateProvider();
+      ASSERT_NE(second_ep, nullptr);
+      EXPECT_EQ(webgpu::WebGpuContextFactory::GetContext(0).Device().Get(), first_device.Get());
+    }
+
+    // Idle preserved context with a different creation-time limit/mode must be recreated.
+    {
+      ConfigOptions custom_options;
+      ASSERT_STATUS_OK(custom_options.AddConfigEntry(kPreserveDevice, kPreserveDevice_ON));
+      ASSERT_STATUS_OK(custom_options.AddConfigEntry(kValidationMode, kValidationMode_full));
+      ASSERT_STATUS_OK(custom_options.AddConfigEntry(kMaxStorageBuffersPerShaderStage, "8"));
+      auto custom_ep = WebGpuProviderFactoryCreator::Create(custom_options)->CreateProvider();
+      ASSERT_NE(custom_ep, nullptr);
+      const auto& custom_context = webgpu::WebGpuContextFactory::GetContext(0);
+      EXPECT_NE(custom_context.Device().Get(), first_device.Get());
+      EXPECT_EQ(custom_context.ValidationMode(), webgpu::ValidationMode::Full);
+      EXPECT_EQ(custom_context.DeviceLimits().maxStorageBuffersPerShaderStage, 8u);
+    }
+
+    // Compile-only sessions must not preserve a device-free context or block later runnable sessions.
+    {
+      ConfigOptions compile_only_options;
+      ASSERT_STATUS_OK(compile_only_options.AddConfigEntry(kPreserveDevice, kPreserveDevice_ON));
+      ASSERT_STATUS_OK(compile_only_options.AddConfigEntry(kOrtSessionOptionCompileOnly, "1"));
+      auto compile_only_ep = WebGpuProviderFactoryCreator::Create(compile_only_options)->CreateProvider();
+      ASSERT_NE(compile_only_ep, nullptr);
+      EXPECT_EQ(webgpu::WebGpuContextFactory::GetContext(0).Device().Get(), nullptr);
+    }
+    EXPECT_THROW(webgpu::WebGpuContextFactory::GetContext(0), OnnxRuntimeException);
+
+    {
+      auto runnable_ep = WebGpuProviderFactoryCreator::Create(base_options)->CreateProvider();
+      ASSERT_NE(runnable_ep, nullptr);
+      EXPECT_NE(webgpu::WebGpuContextFactory::GetContext(0).Device().Get(), nullptr);
+    }
+
+    first_device = nullptr;
+  });
+}
+
 #if !defined(__wasm__)
 TEST(WebGpuContextTest, CanMapDeviceLocalMemory) {
   using webgpu::detail::CanMapDeviceLocalMemory;

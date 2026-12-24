@@ -169,11 +169,15 @@ struct WebGpuBufferCacheConfig {
   struct ConfigEntry {
     BufferCacheMode mode;
     std::string config_string;  // preserved for customized configuration, eg. bucket sizes
+
+    bool operator==(const ConfigEntry& other) const = default;
   };
   ConfigEntry storage{BufferCacheMode::Bucket, {}};
   ConfigEntry uniform{BufferCacheMode::Simple, {}};
   ConfigEntry query_resolve{BufferCacheMode::Disabled, {}};
   ConfigEntry default_entry{BufferCacheMode::Disabled, {}};
+
+  bool operator==(const WebGpuBufferCacheConfig& other) const = default;
 };
 
 /// <summary>
@@ -247,6 +251,7 @@ class WebGpuContextFactory {
 #if !defined(__wasm__)
     const OrtDawnCacheInterface* dawn_cache_interface{nullptr};
 #endif
+    WebGpuContextConfig creation_config{};
   };
 
   /// <summary>

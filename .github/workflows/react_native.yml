@@ -356,12 +356,41 @@ jobs:
         env:
           ORT_RN_ENCRYPTION_E2E: '1'
         run: |
-          JEST_JUNIT_OUTPUT_FILE=${{ github.workspace }}/js/react_native/e2e/ios-test-results.xml \
-            npm run detox -- test --record-logs all \
-                         --configuration ios.sim_18_6.release \
-                         --loglevel verbose \
-                         --take-screenshots failing \
-                         --cleanup
+          set -euo pipefail
+          simulator_type=$(node -p "require('./.detoxrc.js').devices.simulator_ios_18_6.device.type")
+          simulator_os=$(node -p "require('./.detoxrc.js').devices.simulator_ios_18_6.device.os")
+          device_id=$(applesimutils --list --byType "$simulator_type" --byOS "$simulator_os" |
+            jq -er 'if length == 1 then .[0].udid else error("Expected exactly one simulator matching the Detox configuration") end')
+          results_xml="${{ github.workspace }}/js/react_native/e2e/ios-test-results.xml"
+          detox_log="${{ runner.temp }}/detox-ios.log"
+
+          # Retry once only when iOS 18.6 CoreSimulator wedges inside Detox's `simctl terminate`
+          # setup call (hits Jest's 240s setupTimeout with SimError 405 / exit 149 before any
+          # test executes). Never retry actual test assertion failures.
+          for attempt in 1 2; do
+            rm -f "$results_xml" "$detox_log"
+            rc=0
+            JEST_JUNIT_OUTPUT_FILE="$results_xml" \
+              npm run detox -- test --record-logs all \
+                           --configuration ios.sim_18_6.release \
+                           --loglevel verbose \
+                           --take-screenshots failing \
+                           --cleanup 2>&1 | tee "$detox_log" || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 1 ] && { [ ! -s "$results_xml" ] || grep -q 'tests="0"' "$results_xml"; } && grep -q "xcrun simctl terminate" "$detox_log" && grep -qE "code=405|code=149" "$detox_log"; then
+              echo "::warning::Detox iOS setup hung in simctl terminate (CoreSimulator SimError 405); restarting CoreSimulator and retrying once..."
+              perl -e 'alarm 30; exec @ARGV' xcrun simctl shutdown "$device_id" || true
+              killall -9 com.apple.CoreSimulator.CoreSimulatorService 2>/dev/null || true
+              sleep 3
+              xcrun simctl boot "$device_id" || true
+              xcrun simctl bootstatus "$device_id" -b
+              xcrun simctl listapps "$device_id" > /dev/null
+              continue
+            fi
+            exit "$rc"
+          done
         working-directory: ${{ github.workspace }}/js/react_native/e2e
 
       - name: Upload iOS Test Results

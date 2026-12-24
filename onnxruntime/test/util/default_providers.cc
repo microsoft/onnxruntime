@@ -325,6 +325,11 @@ std::unique_ptr<IExecutionProvider> DefaultWebGpuExecutionProvider(bool is_nhwc)
   // Disable storage buffer cache
   ORT_THROW_IF_ERROR(config_options.AddConfigEntry(normalize_config_key(webgpu::options::kStorageBufferCacheMode).c_str(),
                                                    webgpu::options::kBufferCacheMode_Disabled));
+  // Preserve context 0 across sequential test sessions that share the same configuration so
+  // large test binaries do not create and destroy thousands of D3D12 devices/command queues.
+  // Idle preserved contexts are recreated automatically when a test overrides creation-time options.
+  ORT_THROW_IF_ERROR(config_options.AddConfigEntry(normalize_config_key(webgpu::options::kPreserveDevice).c_str(),
+                                                   webgpu::options::kPreserveDevice_ON));
   // Enable int64 so the generic (EP-agnostic) int64 operator tests exercise the WebGPU int64
   // kernels instead of silently falling back to CPU. Kept on by default for the test harness so
   // operator tests don't have to build a bespoke WebGPU EP just to reach the int64 path.

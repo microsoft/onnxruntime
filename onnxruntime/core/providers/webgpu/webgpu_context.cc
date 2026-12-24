@@ -1822,6 +1822,49 @@ WebGpuContext& WebGpuContextFactory::CreateContext(const WebGpuContextConfig& co
   return CreateContextImpl(config, false);
 }
 
+namespace {
+
+bool ClockCalibrationMatches(const std::optional<OrtWebGpuClockCalibrationCallbackInfo>& lhs,
+                             const std::optional<OrtWebGpuClockCalibrationCallbackInfo>& rhs) {
+  if (lhs.has_value() != rhs.has_value()) {
+    return false;
+  }
+  if (!lhs.has_value()) {
+    return true;
+  }
+  return lhs->version == rhs->version && lhs->callback == rhs->callback && lhs->user_data == rhs->user_data;
+}
+
+bool CanReuseIdleDefaultContext(const WebGpuContextConfig& cached, const WebGpuContextConfig& requested) {
+  return cached.compile_only == requested.compile_only &&
+         cached.validation_mode == requested.validation_mode &&
+         cached.validation_mode_explicitly_set == requested.validation_mode_explicitly_set &&
+         cached.enable_robustness == requested.enable_robustness &&
+         cached.enable_robustness_explicitly_set == requested.enable_robustness_explicitly_set &&
+         cached.weight_load_acceleration_mode == requested.weight_load_acceleration_mode &&
+         cached.max_num_pending_dispatches == requested.max_num_pending_dispatches &&
+         cached.max_storage_buffer_binding_size == requested.max_storage_buffer_binding_size &&
+         cached.test_only_max_storage_buffer_binding_size == requested.test_only_max_storage_buffer_binding_size &&
+         cached.test_only_max_compute_workgroups_per_dimension ==
+             requested.test_only_max_compute_workgroups_per_dimension &&
+         cached.test_only_max_compute_workgroup_size_x == requested.test_only_max_compute_workgroup_size_x &&
+         cached.test_only_max_compute_invocations_per_workgroup ==
+             requested.test_only_max_compute_invocations_per_workgroup &&
+         cached.max_storage_buffers_per_shader_stage == requested.max_storage_buffers_per_shader_stage &&
+         cached.buffer_cache_config == requested.buffer_cache_config &&
+         cached.adapter_index == requested.adapter_index &&
+         cached.power_preference == requested.power_preference &&
+         cached.backend_type == requested.backend_type &&
+         ClockCalibrationMatches(cached.clock_calibration, requested.clock_calibration)
+#if !defined(__wasm__)
+         && cached.dawn_cache_interface == requested.dawn_cache_interface &&
+         cached.dawn_cache_interface_explicitly_set == requested.dawn_cache_interface_explicitly_set
+#endif
+      ;
+}
+
+}  // namespace
+
 WebGpuContext& WebGpuContextFactory::CreateContextImpl(const WebGpuContextConfig& config, bool retain_existing) {
   std::lock_guard<std::mutex> lock(mutex_);
   const int context_id = config.context_id;
@@ -1831,7 +1874,9 @@ WebGpuContext& WebGpuContextFactory::CreateContextImpl(const WebGpuContextConfig
   // Allocators retain the configured context without requesting a configuration change.
   if (retain_existing && contexts_ != nullptr) {
     auto it = contexts_->find(context_id);
-    if (it != contexts_->end()) {
+    if (it != contexts_->end() &&
+        (it->second.ref_count > 0 || !it->second.context->HasDevice() ||
+         it->second.context->CheckDeviceStatus().IsOK())) {
       ++it->second.ref_count;
       return *it->second.context;
     }
@@ -1889,13 +1934,30 @@ WebGpuContext& WebGpuContextFactory::CreateContextImpl(const WebGpuContextConfig
   }
 
   auto it = contexts_->find(context_id);
+  // If an idle preserved default context (ref_count == 0) has a different creation-time configuration
+  // or a lost/errored device, recreate it so later sessions requesting different limits/modes do not
+  // silently inherit a mismatched or unhealthy context.
+  if (it != contexts_->end() && context_id == 0 && it->second.ref_count == 0) {
+    const bool config_matches = CanReuseIdleDefaultContext(it->second.creation_config, config);
+    const bool device_healthy = !it->second.context->HasDevice() || it->second.context->CheckDeviceStatus().IsOK();
+    if (!config_matches || !device_healthy) {
+      contexts_->erase(it);
+      it = contexts_->end();
+    } else if (config.preserve_device) {
+      it->second.context->preserve_device_ = true;
+    }
+  }
+
   if (it == contexts_->end()) {
+    // Compile-only contexts have no Dawn device to preserve; keeping a device-free context alive
+    // after all references release only risks polluting later runnable sessions.
+    const bool effective_preserve_device = config.preserve_device && !config.compile_only;
     GSL_SUPPRESS(r.11)
     auto context = std::unique_ptr<WebGpuContext>(new WebGpuContext(instance,
                                                                     device,
                                                                     config.validation_mode,
                                                                     config.validation_mode_explicitly_set,
-                                                                    config.preserve_device,
+                                                                    effective_preserve_device,
                                                                     config.max_storage_buffer_binding_size,
                                                                     config.test_only_max_storage_buffer_binding_size,
                                                                     config.max_storage_buffers_per_shader_stage,
@@ -1906,6 +1968,7 @@ WebGpuContext& WebGpuContextFactory::CreateContextImpl(const WebGpuContextConfig
 #if !defined(__wasm__)
     it->second.dawn_cache_interface = config.dawn_cache_interface;
 #endif
+    it->second.creation_config = config;
   } else if (context_id != 0) {
     ORT_ENFORCE(it->second.context->instance_.Get() == instance &&
                     it->second.context->device_.Get() == device,
