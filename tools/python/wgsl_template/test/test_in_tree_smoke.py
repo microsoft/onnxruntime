@@ -14,11 +14,12 @@ and ``onnxruntime/contrib_ops/webgpu`` without committing generated snapshots:
    discovered template exist, and a second ``build()`` over the same directory
    leaves both the file set and backdated file mtimes unchanged.
 3. The two backends are semantically equivalent: ``string_table.h`` has unique,
-   non-orphan ``__str_N`` entries covering every reference, resolving them via
-   :func:`golden_compare.canonicalize` leaves no dangling ``__str_N``
-   identifiers and matches ``static-cpp-literal`` across ``index.h``,
-   ``index_impl.h`` (in exact order, modulo the single ``string_table.h``
-   include), and every ``generated/*.h``.
+   non-orphan ``__str_N`` entries matching every reference in non-comment C++
+   code, ``index.h`` matches identically, ``index_impl.h`` matches in exact
+   order with verified per-file SHA-256 comments (modulo the single
+   ``string_table.h`` include), and resolving ``__str_N`` via
+   :func:`golden_compare.canonicalize` leaves no unresolved ``__str_N``
+   identifiers and matches ``static-cpp-literal`` across every ``generated/*.h``.
 4. When a C++20 compiler is available, the generated ``index.h`` and
    ``index_impl.h`` pass a lightweight syntax/type check against mock
    ``ShaderHelper`` / ``ShaderVariableHelper`` stubs.
@@ -26,6 +27,7 @@ and ``onnxruntime/contrib_ops/webgpu`` without committing generated snapshots:
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
@@ -52,21 +54,21 @@ _SOURCE_DIRS = (
 )
 _TEMPLATE_EXT = ".wgsl.template"
 _INCLUDE_PREFIX = "wgsl_template_gen/"
-_DANGLING_STR_RE = re.compile(r"\b__str_\d+\b")
+_DANGLING_STR_RE = re.compile(r"\b__str_(\d+)\b")
+_CPP_COMMENT_OR_STRING_RE = re.compile(r"//[^\n]*|/\*[\s\S]*?\*/|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'")
 _STR_TABLE_DEF_RE = re.compile(r"^constexpr const char\* __str_(\d+) = .*;$", re.MULTILINE)
-_INCLUDE_WITH_SHA256_RE = re.compile(r'^(#include "[^"]+")  // [0-9a-f]{64}$')
+_INCLUDE_WITH_SHA256_RE = re.compile(r'^(#include "([^"]+)")  // ([0-9a-f]{64})$')
 _BACKDATE_NS = 10_000_000_000  # 10s shift so spurious rewrites cannot hide in coarse mtime ticks.
 _SYNTAX_CHECK_TIMEOUT_SECS = 120
 
 # Minimal C++20 translation unit mirroring core/providers/webgpu/wgsl_templates/
 # wgsl_gen.h + wgsl_gen.cc with type-checked stubs for ShaderHelper,
-# ShaderVariableHelper, and absl::StrCat. Used with -fsyntax-only / /Zs to
-# catch malformed C++ or invalid argument types generated for any in-tree
-# template.
+# FastOStringStream, ShaderVariableHelper, and absl::StrCat. Used with
+# -fsyntax-only / /Zs to catch malformed C++ or invalid argument types
+# generated for any in-tree template.
 _SYNTAX_CHECK_HARNESS = r"""#include <array>
 #include <cstddef>
 #include <cstdint>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -101,6 +103,23 @@ struct Status {
 
 namespace webgpu {
 using common::Status;
+
+// Mirrors detail::FastOStringStream in core/providers/webgpu/string_utils.h,
+// intentionally omitting operator<<(const void*) so stray pointers fail syntax check.
+class StubOStringStream {
+ public:
+  StubOStringStream& operator<<(const char*) { return *this; }
+  StubOStringStream& operator<<(const std::string&) { return *this; }
+  StubOStringStream& operator<<(std::string_view) { return *this; }
+  StubOStringStream& operator<<(char) { return *this; }
+  StubOStringStream& operator<<(bool) = delete;
+  template <typename T>
+    requires(std::is_integral_v<T> && !std::is_same_v<T, char>)
+  StubOStringStream& operator<<(T) { return *this; }
+  template <typename T>
+    requires std::is_floating_point_v<T>
+  StubOStringStream& operator<<(T) { return *this; }
+};
 
 template <typename T>
 concept StringOrIntegralArg =
@@ -145,13 +164,13 @@ class ShaderVariableHelper {
 
 class ShaderHelper {
  public:
-  std::ostringstream& AdditionalImplementation() { return additional_ss_; }
-  std::ostringstream& MainFunctionBody() { return body_ss_; }
+  StubOStringStream& AdditionalImplementation() { return additional_ss_; }
+  StubOStringStream& MainFunctionBody() { return body_ss_; }
   std::string GuardAgainstOutOfBoundsWorkgroupSizes(std::string_view) const { return {}; }
 
  private:
-  std::ostringstream additional_ss_;
-  std::ostringstream body_ss_;
+  StubOStringStream additional_ss_;
+  StubOStringStream body_ss_;
 };
 
 namespace wgsl_gen {
@@ -234,21 +253,50 @@ def _backdate_tree(root: Path) -> None:
         for name in files:
             full = Path(dirpath) / name
             st = full.stat()
-            os.utime(full, ns=(st.st_atime_ns - _BACKDATE_NS, st.st_mtime_ns - _BACKDATE_NS))
+            os.utime(full, ns=(max(0, st.st_atime_ns - _BACKDATE_NS), max(0, st.st_mtime_ns - _BACKDATE_NS)))
 
 
-def _strip_validated_include_hashes(text: str) -> list[str]:
-    """Validate that every ``#include`` line in ``index_impl.h`` carries a 64-hex
-    SHA-256 comment, and return lines with those hash comments stripped."""
+def _strip_cpp_comments_and_strings(text: str) -> str:
+    """Remove C++ comments (including ``// N | ...`` source-reference lines) and
+    string/character literals so identifier scans only inspect generated C++ code."""
+    return _CPP_COMMENT_OR_STRING_RE.sub(" ", text)
+
+
+def _strip_validated_include_hashes(text: str, raw_tree: dict[str, str]) -> list[str]:
+    """Validate that ``index_impl.h`` includes every non-index file in ``raw_tree``
+    exactly once with a matching SHA-256 comment, and return lines with the hash
+    comments stripped."""
     normalized: list[str] = []
+    included_files: list[str] = []
     for line in text.split("\n"):
         if line.startswith("#include "):
             match = _INCLUDE_WITH_SHA256_RE.match(line)
             if match is None:
                 raise AssertionError(f"Expected '#include \"...\"  // <sha256>' line, got: {line!r}")
-            normalized.append(match.group(1))
+            include_stmt, include_path, digest = match.groups()
+            if not include_path.startswith(_INCLUDE_PREFIX):
+                raise AssertionError(f"Include path {include_path!r} does not start with {_INCLUDE_PREFIX!r}")
+            rel = include_path.removeprefix(_INCLUDE_PREFIX)
+            if rel not in raw_tree:
+                raise AssertionError(f"Included file {rel!r} missing from generated tree")
+            expected_digest = hashlib.sha256(raw_tree[rel].encode("utf-8")).hexdigest()
+            if digest != expected_digest:
+                raise AssertionError(
+                    f"SHA-256 mismatch for {rel!r} in index_impl.h: got {digest}, expected {expected_digest}"
+                )
+            included_files.append(rel)
+            normalized.append(include_stmt)
         else:
             normalized.append(line)
+
+    expected_includes = set(raw_tree.keys()) - {"index.h", "index_impl.h"}
+    if len(included_files) != len(set(included_files)):
+        raise AssertionError(f"Duplicate #include entries in index_impl.h: {included_files}")
+    if set(included_files) != expected_includes:
+        raise AssertionError(
+            f"index_impl.h #include set mismatch: missing={sorted(expected_includes - set(included_files))}, "
+            f"unexpected={sorted(set(included_files) - expected_includes)}"
+        )
     return normalized
 
 
@@ -337,32 +385,42 @@ class InTreeTemplatesSmokeTest(unittest.TestCase):
         literal_canon = canonicalize(literal_raw)
 
         # Only static-cpp emits string_table.h.
-        self.assertIn("string_table.h", static_canon)
-        self.assertNotIn("string_table.h", literal_canon)
-        self.assertEqual(set(static_canon.keys()) - {"string_table.h"}, set(literal_canon.keys()))
+        self.assertIn("string_table.h", static_raw)
+        self.assertNotIn("string_table.h", literal_raw)
+        self.assertEqual(set(static_raw.keys()) - {"string_table.h"}, set(literal_raw.keys()))
 
-        # Validate string_table.h definitions: unique IDs matching all references across generated/*.h.
+        # index.h has no __str_N tokens or hashes and must match identically in raw order.
+        self.assertEqual(
+            static_raw["index.h"],
+            literal_raw["index.h"],
+            "index.h: static-cpp differs from static-cpp-literal",
+        )
+
+        # Validate string_table.h definitions: unique IDs matching all references in generated C++ code
+        # (ignoring // source-reference comments and quoted string literals).
         defined_ids = _STR_TABLE_DEF_RE.findall(static_raw["string_table.h"])
         self.assertGreater(len(defined_ids), 0, "static-cpp: string_table.h defines no strings")
         self.assertEqual(len(defined_ids), len(set(defined_ids)), "static-cpp: duplicate __str_N definitions")
         referenced_ids: set[str] = set()
         for rel, text in static_raw.items():
             if rel.startswith("generated/"):
-                referenced_ids.update(m.group(0).removeprefix("__str_") for m in _DANGLING_STR_RE.finditer(text))
+                code_only = _strip_cpp_comments_and_strings(text)
+                referenced_ids.update(m.group(1) for m in _DANGLING_STR_RE.finditer(code_only))
         self.assertEqual(set(defined_ids), referenced_ids, "static-cpp: string_table.h entries mismatch references")
 
-        # No unresolved __str_N identifier may remain after canonicalization.
+        # No unresolved __str_N identifier may remain in non-comment C++ code after canonicalization.
         for rel, text in static_canon.items():
             if rel == "string_table.h":
                 continue
+            code_only = _strip_cpp_comments_and_strings(text)
             self.assertIsNone(
-                _DANGLING_STR_RE.search(text),
+                _DANGLING_STR_RE.search(code_only),
                 f"static-cpp: unresolved __str_N reference in {rel}",
             )
 
-        # index.h and every generated/*.h must match identically after canonicalization.
+        # Every generated/*.h must match identically after canonicalization.
         for rel in sorted(literal_canon):
-            if rel == "index_impl.h":
+            if rel in ("index.h", "index_impl.h"):
                 continue
             with self.subTest(file=rel):
                 self.assertEqual(
@@ -371,11 +429,11 @@ class InTreeTemplatesSmokeTest(unittest.TestCase):
                     f"{rel}: static-cpp (canonicalized) differs from static-cpp-literal",
                 )
 
-        # Compare index_impl.h in raw order (not sorted) with validated SHA-256 comments:
+        # Compare index_impl.h in raw order (not sorted) with verified SHA-256 comments:
         # static-cpp must include string_table.h exactly once, before the first generated header,
         # and match static-cpp-literal everywhere else.
-        static_index_lines = _strip_validated_include_hashes(static_raw["index_impl.h"])
-        literal_index_lines = _strip_validated_include_hashes(literal_raw["index_impl.h"])
+        static_index_lines = _strip_validated_include_hashes(static_raw["index_impl.h"], static_raw)
+        literal_index_lines = _strip_validated_include_hashes(literal_raw["index_impl.h"], literal_raw)
         string_table_include = f'#include "{_INCLUDE_PREFIX}string_table.h"'
         self.assertEqual(static_index_lines.count(string_table_include), 1)
         table_idx = static_index_lines.index(string_table_include)

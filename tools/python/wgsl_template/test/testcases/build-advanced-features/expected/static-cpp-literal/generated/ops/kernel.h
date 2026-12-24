@@ -29,13 +29,17 @@ ss << ";\n  let last_dim = ";
 ss << __var_output->IndicesGet("coords", absl::StrCat(__var_output->Rank(), " - 1"));
 ss << ";\n  let dim_extent = ";
 ss << GetElementAt("uniforms.output_shape", "0", __var_output->Rank());
+ss << ";\n  let half_scale = ";
+ss << GetElementAt("uniforms.scale_f16", "0", __var_output->Rank(), true);
 ss << ";\n  ";
 ss << __var_output->IndicesSet("coords", "0", "last_dim + dim_extent");
 ss << ";\n  let offset = ";
 ss << __var_output->IndicesToOffset("coords");
 ss << ";\n  let base = shared_helper(offset);\n\n  var acc = ";
 ss << __var_input->GetByIndices("coords");
-ss << ";\n";
+ss << " + ";
+ss << __var_input->Get("0");
+ss << " + f32(half_scale);\n";
 {
 const int64_t __loop_0_begin = 0LL;
 const int64_t __loop_0_end = static_cast<int64_t>(__param_tile_count);
@@ -79,6 +83,8 @@ ss << "\n";
 }
 }
 ss << "\n\n  ";
+ss << __var_output->Set("0", "acc");
+ss << ";\n  ";
 ss << __var_output->SetByIndices("coords", "acc");
 ss << ";\n  ";
 ss << __var_output->SetByOffset("base", "acc", false);

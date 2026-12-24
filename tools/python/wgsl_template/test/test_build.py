@@ -142,6 +142,21 @@ class BuildIdempotentWriteTest(unittest.TestCase):
                 generated = (out / "generated/ops/sample.h").read_text(encoding="utf-8")
                 self.assertIn("// 1 | let x = 1u;", generated)
 
+    def test_canonicalize_ignores_str_tokens_in_comments_and_strings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            out_table = root / "out_table"
+            out_literal = root / "out_literal"
+            _write(src / "sample.wgsl.template", "// mentions __str_0 and foo__str_0\nlet __str_0 = 1u;\n")
+
+            build(source_dirs=[src], out_dir=out_table, generator="static-cpp", preserve_code_reference=True)
+            build(source_dirs=[src], out_dir=out_literal, generator="static-cpp-literal", preserve_code_reference=True)
+
+            table_canon = canonicalize(read_tree(out_table))
+            literal_canon = canonicalize(read_tree(out_literal))
+            self.assertEqual(table_canon["generated/sample.h"], literal_canon["generated/sample.h"])
+
 
 class BuildCleanFlagTest(unittest.TestCase):
     def test_clean_removes_existing_files(self) -> None:

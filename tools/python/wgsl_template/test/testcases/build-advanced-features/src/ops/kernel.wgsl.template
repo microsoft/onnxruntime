@@ -3,7 +3,7 @@
 #use loop
 #use getElementAt
 #use .rank .numComponents .offsetToIndices .indicesToOffset .indicesGet .indicesSet
-#use .getByOffset .setByOffset .getByIndices .setByIndices
+#use .get .set .getByOffset .setByOffset .getByIndices .setByIndices
 #use .atomicPointer .subgroupMatrixLoad .subgroupMatrixStore
 #use guardAgainstOutOfBoundsWorkgroupSizes
 
@@ -17,11 +17,12 @@ $MAIN {
   var coords = output.offsetToIndices(global_idx);
   let last_dim = output.indicesGet(coords, output.rank - 1);
   let dim_extent = getElementAt(uniforms.output_shape, 0, output.rank);
+  let half_scale = getElementAt(uniforms.scale_f16, 0, output.rank, true);
   output.indicesSet(coords, 0, last_dim + dim_extent);
   let offset = output.indicesToOffset(coords);
   let base = shared_helper(offset);
 
-  var acc = input.getByIndices(coords);
+  var acc = input.getByIndices(coords) + input.get(0) + f32(half_scale);
   loop(t, 0, tile_count, 2) {
     loop(sub, 0, 2) {
 #if matrix_mode == 1
@@ -36,6 +37,7 @@ $MAIN {
     }
   }
 
+  output.set(0, acc);
   output.setByIndices(coords, acc);
   output.setByOffset(base, acc, false);
 

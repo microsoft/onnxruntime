@@ -31,12 +31,12 @@ std::string_view pass_as_string(std::string_view sv) {
 }
 }  // namespace wgsl_detail
 
-#include "string_table.h"  // 6df5ecf4bc7ff4a60cca6bc3c8438efa0b6ab9685a9a61f3e9583faa25b4f110
+#include "string_table.h"  // 13e3a168bec56f4d0fcd383d1bff9e1e86fdd8e78efbf689dfa06efc7d0d0a93
 
 // Include template implementations
 
 #include "generated/common/tile_helpers.h"  // 55d84a67db519d358ffa493bfcd71e79ef334c8e2d3d6c8a5a63350f14a6c180
-#include "generated/ops/kernel.h"  // 7c40d1a93d98bcef8ba346c470f03bc0009198ee615da4df75ec689f0715bfcd
+#include "generated/ops/kernel.h"  // e3c3813583c4c485b481d41ab6035de03c06591ebcb620e658fe77bad1e53313
 
 #pragma pop_macro("MainFunctionStart")
 #pragma pop_macro("MainFunctionEnd")

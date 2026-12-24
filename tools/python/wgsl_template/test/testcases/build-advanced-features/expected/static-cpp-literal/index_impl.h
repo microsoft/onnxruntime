@@ -35,7 +35,7 @@ std::string_view pass_as_string(std::string_view sv) {
 // Include template implementations
 
 #include "generated/common/tile_helpers.h"  // 40f82e3000c834e522eaba0ba6ee1a26ceacde7bbca7587f5f8081977e6c958a
-#include "generated/ops/kernel.h"  // bd3a2f12c5f6fa55abcc986ba33b920c92ea6ad78af27ba3d8a2f0258dbf175a
+#include "generated/ops/kernel.h"  // 6578951d8a1c8eb9d0867caa1b06aa2eafa0929bb9c648b972f8dc46187b3dc5
 
 #pragma pop_macro("MainFunctionStart")
 #pragma pop_macro("MainFunctionEnd")

@@ -19,23 +19,27 @@ Status ApplyTemplate<"ops/kernel.wgsl.template">(ShaderHelper& shader_helper, Te
   auto* __var_input = params.var_input;
   auto* __var_output = params.var_output;
 
-ss << __str_20;
-MainFunctionStart();
 ss << __str_21;
-ss << shader_helper.GuardAgainstOutOfBoundsWorkgroupSizes(__str_1);
+MainFunctionStart();
 ss << __str_22;
-ss << __var_output->OffsetToIndices(__str_2);
+ss << shader_helper.GuardAgainstOutOfBoundsWorkgroupSizes(__str_1);
 ss << __str_23;
-ss << __var_output->IndicesGet(__str_3, absl::StrCat(__var_output->Rank(), __str_4));
+ss << __var_output->OffsetToIndices(__str_2);
 ss << __str_24;
-ss << GetElementAt(__str_5, __str_6, __var_output->Rank());
+ss << __var_output->IndicesGet(__str_3, absl::StrCat(__var_output->Rank(), __str_4));
 ss << __str_25;
-ss << __var_output->IndicesSet(__str_3, __str_6, __str_7);
+ss << GetElementAt(__str_5, __str_6, __var_output->Rank());
 ss << __str_26;
-ss << __var_output->IndicesToOffset(__str_3);
+ss << GetElementAt(__str_7, __str_6, __var_output->Rank(), true);
 ss << __str_27;
-ss << __var_input->GetByIndices(__str_3);
+ss << __var_output->IndicesSet(__str_3, __str_6, __str_8);
 ss << __str_28;
+ss << __var_output->IndicesToOffset(__str_3);
+ss << __str_29;
+ss << __var_input->GetByIndices(__str_3);
+ss << __str_14;
+ss << __var_input->Get(__str_6);
+ss << __str_30;
 {
 const int64_t __loop_0_begin = 0LL;
 const int64_t __loop_0_end = static_cast<int64_t>(__param_tile_count);
@@ -57,41 +61,43 @@ ORT_RETURN_IF_NOT(__loop_1_step >= (-2147483647LL - 1) && __loop_1_step <= 21474
 for (int64_t __loop_1_counter = __loop_1_begin; __loop_1_counter < __loop_1_end; __loop_1_counter += __loop_1_step) {
 [[maybe_unused]] const int __loop_1_index = static_cast<int>(__loop_1_counter);
 if (__param_matrix_mode == 1) {
-ss << __str_29;
-ss << __var_input->SubgroupMatrixLoad(__str_8, __str_9, wgsl_detail::pass_as_string(__param_tile_count), __str_10, __str_11, absl::StrCat(__str_12, "(", __loop_0_index, ")", __str_13, "(", __loop_1_index, ")", __str_14), __str_15);
-ss << __str_30;
-ss << __var_output->SubgroupMatrixStore(__str_11, absl::StrCat(__str_12, "(", __loop_0_index, ")", __str_13, "(", __loop_1_index, ")", __str_14), __str_16, __str_15);
-ss << __str_28;
-} else if (__param_matrix_mode == 2) {
-ss << __str_29;
-ss << __var_input->SubgroupMatrixLoad(__str_17, __str_11, absl::StrCat(__str_12, "(", __loop_0_index, ")", __str_13, "(", __loop_1_index, ")", __str_14), __str_15);
-ss << __str_30;
-ss << __var_output->SubgroupMatrixStore(__str_11, absl::StrCat(__str_12, "(", __loop_0_index, ")", __str_13, "(", __loop_1_index, ")", __str_14), __str_16, __str_15);
-ss << __str_28;
-} else {
 ss << __str_31;
-ss << __var_input->GetByOffset(absl::StrCat(__str_12, "(", __loop_0_index, ")", __str_13, "(", __loop_1_index, ")", __str_14), true);
-ss << __str_28;
-}
-}
-}
+ss << __var_input->SubgroupMatrixLoad(__str_9, __str_10, wgsl_detail::pass_as_string(__param_tile_count), __str_11, __str_12, absl::StrCat(__str_13, "(", __loop_0_index, ")", __str_14, "(", __loop_1_index, ")", __str_15), __str_16);
 ss << __str_32;
-}
-}
+ss << __var_output->SubgroupMatrixStore(__str_12, absl::StrCat(__str_13, "(", __loop_0_index, ")", __str_14, "(", __loop_1_index, ")", __str_15), __str_17, __str_16);
 ss << __str_33;
-ss << __var_output->SetByIndices(__str_3, __str_18);
-ss << __str_25;
-ss << __var_output->SetByOffset(__str_19, __str_18, false);
+} else if (__param_matrix_mode == 2) {
+ss << __str_31;
+ss << __var_input->SubgroupMatrixLoad(__str_18, __str_12, absl::StrCat(__str_13, "(", __loop_0_index, ")", __str_14, "(", __loop_1_index, ")", __str_15), __str_16);
+ss << __str_32;
+ss << __var_output->SubgroupMatrixStore(__str_12, absl::StrCat(__str_13, "(", __loop_0_index, ")", __str_14, "(", __loop_1_index, ")", __str_15), __str_17, __str_16);
+ss << __str_33;
+} else {
 ss << __str_34;
-if (__param_use_atomic) {
+ss << __var_input->GetByOffset(absl::StrCat(__str_13, "(", __loop_0_index, ")", __str_14, "(", __loop_1_index, ")", __str_15), true);
+ss << __str_33;
+}
+}
+}
 ss << __str_35;
-ss << __var_counter->AtomicPointer(__str_19);
+}
+}
 ss << __str_36;
-ss << __var_output->NumComponents();
+ss << __var_output->Set(__str_6, __str_19);
+ss << __str_27;
+ss << __var_output->SetByIndices(__str_3, __str_19);
+ss << __str_27;
+ss << __var_output->SetByOffset(__str_20, __str_19, false);
 ss << __str_37;
+if (__param_use_atomic) {
+ss << __str_38;
+ss << __var_counter->AtomicPointer(__str_20);
+ss << __str_39;
+ss << __var_output->NumComponents();
+ss << __str_40;
 }
 MainFunctionEnd();
-ss << __str_32;
+ss << __str_35;
 
 
   return Status::OK();
