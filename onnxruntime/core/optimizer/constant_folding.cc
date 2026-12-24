@@ -187,9 +187,10 @@ static bool TryConstantFoldExternalDataReshape(Graph& graph,
     return false;
   }
 
-  // Small tensors (<= kSmallTensorExternalDataThreshold, e.g. INT64 shape/axes/starts tensors)
-  // are materialized inline by the standard folding path so ONNX shape inference's getInputData()
-  // can read their values directly (ONNX ParseData rejects file-backed external tensors).
+  // Small tensors (<= kSmallTensorExternalDataThreshold) are cheap to materialize inline via
+  // the standard folding path, matching TensorToTensorProto's threshold. Larger file-backed
+  // external tensors remain file-backed and are materialized on demand in Graph::getInputData()
+  // if a downstream op's shape inference actually reads their values.
   const TensorShape input_shape = utils::GetTensorShapeFromTensorProto(data_proto);
   const int64_t input_num_elements = input_shape.Size();
   if (input_num_elements < 0) {
@@ -201,16 +202,6 @@ static bool TryConstantFoldExternalDataReshape(Graph& graph,
                                           input_size_bytes)
            .IsOK() ||
       input_size_bytes <= utils::kSmallTensorExternalDataThreshold) {
-    return false;
-  }
-
-  // Even for larger tensors (e.g. a >127-byte INT64 tensor), ONNX shape inference may still
-  // call getInputData() on a consumer (including shape-only ops like ConstantOfShape, Range,
-  // or Reshape's shape input, as well as consumers inside subgraphs). Fall back to standard
-  // materialization for INT64/INT32 tensors that have any consumer node.
-  if ((data_type == ONNX_NAMESPACE::TensorProto_DataType_INT64 ||
-       data_type == ONNX_NAMESPACE::TensorProto_DataType_INT32) &&
-      !graph.GetConsumerNodes(output_defs[0]->Name()).empty()) {
     return false;
   }
 

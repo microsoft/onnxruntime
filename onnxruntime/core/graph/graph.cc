@@ -2849,8 +2849,9 @@ class InferenceContextImpl : public ONNX_NAMESPACE::InferenceContext {
         ORT_THROW_IF_ERROR(utils::ValidateEmbeddedTensorProtoDataSizeAndShape(*initializer));
       }
 
-      // Check if this is in-memory external data (data stored in OrtValue)
-      // ONNX shape inference cannot handle external data, so we need to materialize it
+      // Check if this is external data (either in-memory OrtValue or file-backed external data).
+      // ONNX shape inference's ParseData() rejects TensorProto_DataLocation_EXTERNAL, so materialize
+      // on demand whenever an op's shape inference actually requests the tensor's values.
       if (utils::HasExternalDataInMemory(*initializer)) {
         // Try to get the OrtValue for this initializer
         OrtValue ort_value;
@@ -2867,6 +2868,17 @@ class InferenceContextImpl : public ONNX_NAMESPACE::InferenceContext {
           ORT_THROW("Initializer ", def->Name(),
                     " has in-memory external data but cannot get OrtValue during shape inference");
         }
+      }
+
+      if (utils::HasExternalDataInFile(*initializer)) {
+        TensorProto temp_tensor_proto;
+        const Status status =
+            utils::TensorProtoWithExternalDataToTensorProto(*initializer, graph_.ModelPath(), temp_tensor_proto);
+        if (status.IsOK()) {
+          temp_tensor_protos_.push_back(std::make_unique<ONNX_NAMESPACE::TensorProto>(std::move(temp_tensor_proto)));
+          return temp_tensor_protos_.back().get();
+        }
+        return nullptr;
       }
 
       return initializer;
