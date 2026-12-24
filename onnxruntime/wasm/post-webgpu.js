@@ -283,6 +283,9 @@ Module["webgpuInit"] = (setDefaultDevice) => {
     const srcArrayBuffer = data.buffer;
     const srcOffset = data.byteOffset;
     const srcLength = data.byteLength;
+    if (srcLength === 0) {
+      return;
+    }
     // Write the same bytes as the staging copy: the size rounded up to 16 bytes, zeros past the data.
     const size = Math.ceil(Number(srcLength) / 16) * 16;
     // writeBuffer() needs a size that is a multiple of 4 bytes, so the rest is written from a padded copy.
