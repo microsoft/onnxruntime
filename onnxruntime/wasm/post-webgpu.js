@@ -213,6 +213,9 @@ Module["webgpuInit"] = (setDefaultDevice) => {
     const srcArrayBuffer = data.buffer;
     const srcOffset = data.byteOffset;
     const srcLength = data.byteLength;
+    if (srcLength === 0) {
+      return;
+    }
     const size = Math.ceil(Number(srcLength) / 16) * 16;
 
     const gpuBuffer = WebGPU.getJsObject(bufferHandle);
