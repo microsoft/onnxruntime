@@ -31,6 +31,7 @@ REPO_DIR = os.path.normpath(os.path.join(SCRIPT_DIR, "..", ".."))
 sys.path.insert(0, os.path.join(REPO_DIR, "tools", "python"))
 import util.android as android  # noqa: E402
 from build_args import parse_arguments  # noqa: E402
+from build_tool_info import get_tool_info  # noqa: E402
 from util import (  # noqa: E402
     generate_android_triplets,
     generate_linux_triplets,
@@ -44,7 +45,6 @@ from util import (  # noqa: E402
     parse_qnn_version_from_sdk_yaml,
     run,
 )
-from vcpkg_tool_info import get_vcpkg_release_tag  # noqa: E402
 
 log = get_logger("build")
 
@@ -685,7 +685,7 @@ def generate_build_tree(
                         "git",
                         "clone",
                         "-b",
-                        get_vcpkg_release_tag(),
+                        get_tool_info("vcpkg").version,
                         "https://github.com/microsoft/vcpkg.git",
                         "--recursive",
                     ],
@@ -1626,7 +1626,7 @@ def setup_migraphx_vars(args):
 
 
 def setup_dml_build(args, cmake_path, build_dir, configs):
-    if not args.use_dml:
+    if not args.use_dml or not (args.update or args.build):
         return
 
     if args.dml_path:
@@ -1955,6 +1955,15 @@ def run_onnxruntime_tests(args, source_dir, ctest_path, build_dir, configs):
             )
 
             if not args.disable_contrib_ops:
+                log.info("Testing KV cache format graph variants")
+                run_subprocess(
+                    [sys.executable, "onnxruntime_test_python_kv_cache_format_variant.py"],
+                    cwd=cwd,
+                    dll_path=dll_path,
+                    python_path=python_path,
+                )
+
+            if not args.disable_contrib_ops:
                 log.info("Testing QMoE expert distribution analysis")
                 run_subprocess(
                     [
@@ -2116,6 +2125,9 @@ def run_onnxruntime_tests(args, source_dir, ctest_path, build_dir, configs):
                     log.info("Testing Python Compile API")
                     run_subprocess(
                         [sys.executable, "onnxruntime_test_python_compile_api.py"], cwd=cwd, dll_path=dll_path
+                    )
+                    run_subprocess(
+                        [sys.executable, "onnxruntime_test_python_encrypted_ep_context.py"], cwd=cwd, dll_path=dll_path
                     )
 
                 if not args.skip_onnx_tests:

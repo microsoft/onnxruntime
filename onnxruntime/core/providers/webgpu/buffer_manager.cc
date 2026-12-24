@@ -1,10 +1,11 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-#include "core/providers/webgpu/buffer_manager.h"
-
 #include <memory>
+#include <string>
+#include <string_view>
 
+#include "core/providers/webgpu/buffer_manager.h"
 #include "core/providers/webgpu/webgpu_context.h"
 
 namespace onnxruntime {
@@ -21,17 +22,20 @@ constexpr size_t NormalizeCopySize(size_t size) {
   return (size + 3) / 4 * 4;
 }
 
-void EnforceBufferUnmapped(WebGpuContext& context, WGPUBuffer buffer) {
+common::Status ValidateBufferUnmapped(WebGpuContext& context, WGPUBuffer buffer) {
   if (context.ValidationMode() > ValidationMode::Basic) {
-    ORT_ENFORCE(wgpuBufferGetMapState(buffer) == WGPUBufferMapState_Unmapped, "Buffer is still mapped.");
+    ORT_RETURN_IF(wgpuBufferGetMapState(buffer) != WGPUBufferMapState_Unmapped, "Buffer is still mapped.");
   }
+  return Status::OK();
+}
+
+void EnforceBufferUnmapped(WebGpuContext& context, WGPUBuffer buffer) {
+  ORT_THROW_IF_ERROR(ValidateBufferUnmapped(context, buffer));
 }
 
 }  // namespace
 
 class DisabledCacheManager : public IBufferCacheManager {
-  bool SupportsBufferReuse() const override { return false; }
-
   size_t CalculateBufferSize(size_t request_size) override {
     return NormalizeBufferSize(request_size);
   }
@@ -53,8 +57,6 @@ class DisabledCacheManager : public IBufferCacheManager {
 };
 
 class LazyReleaseCacheManager : public IBufferCacheManager {
-  bool SupportsBufferReuse() const override { return false; }
-
   size_t CalculateBufferSize(size_t request_size) override {
     return NormalizeBufferSize(request_size);
   }
@@ -682,28 +684,27 @@ bool BufferManager::SupportsUMA() const {
 void BufferManager::Release(WGPUBuffer buffer, const CommandRecordingState* recording) const {
   EnforceBufferUnmapped(context_, buffer);
   std::lock_guard<std::mutex> lock{mutex_};
-  auto& cache = GetCacheManager(buffer);
-  // Keep reusable buffers out of the cache while this recording has unsubmitted work.
+  // Keep buffers out of the cache, and alive, while this recording has unsubmitted work that may use them.
+  // On the web, the last release destroys the buffer, which would make that submit fail.
   // Graph caches also need this protection from streamless allocations.
   // Relaxed ordering suffices: recording a buffer's use (and setting the flag) must happen-before
   // its release, on the same thread or through a synchronized ownership handoff. Only independent
   // buffer releases may race with recording. The flag publishes no command data, and mutex_ orders
   // releases against clearing it after submission or abandonment.
-  if (cache.SupportsBufferReuse() && recording != nullptr &&
-      recording->has_unsubmitted_work.load(std::memory_order_relaxed)) {
+  if (recording != nullptr && recording->has_unsubmitted_work.load(std::memory_order_relaxed)) {
     pending_buffers_[recording].emplace_back(wgpu::Buffer::Acquire(buffer));
     return;
   }
 
-  cache.ReleaseBuffer(buffer);
+  GetCacheManager(buffer).ReleaseBuffer(buffer);
 }
 
-Status BufferManager::Download(CommandRecordingState& recording, WGPUBuffer src, void* dst, size_t size) const {
+common::Status BufferManager::Download(CommandRecordingState& recording, WGPUBuffer src, void* dst, size_t size) const {
   // Encode pending deferred dispatches before recording the readback; the flush below submits both
   // in order.
   ORT_RETURN_IF_ERROR(context_.EncodeDeferredDispatches(recording));
 
-  EnforceBufferUnmapped(context_, src);
+  ORT_RETURN_IF_ERROR(ValidateBufferUnmapped(context_, src));
   auto buffer_size = NormalizeBufferSize(size);
 
   wgpu::BufferDescriptor desc{};
@@ -711,6 +712,8 @@ Status BufferManager::Download(CommandRecordingState& recording, WGPUBuffer src,
   desc.usage = wgpu::BufferUsage::CopyDst | wgpu::BufferUsage::MapRead;
 
   auto staging_buffer = context_.Device().CreateBuffer(&desc);
+  ORT_RETURN_IF(!staging_buffer, "Failed to create staging buffer for download: size=", buffer_size, ".");
+
   auto& command_encoder = context_.GetCommandEncoder(recording);
   context_.EndComputePass(recording);
   command_encoder.CopyBufferToBuffer(src, 0, staging_buffer, 0, buffer_size);
@@ -722,28 +725,34 @@ Status BufferManager::Download(CommandRecordingState& recording, WGPUBuffer src,
     wgpu::MapAsyncStatus status{};
     std::string message{};
   };
-  // The callback may still run after a failed wait (e.g. on device loss), so it must not
-  // reference this stack frame.
+  // A failed WaitAny does not cancel the callback. Let Dawn retain its result until it fires.
   auto map_async_result = std::make_shared<MapAsyncResult>();
 
   ORT_RETURN_IF_ERROR(context_.Wait(
       staging_buffer.MapAsync(
           wgpu::MapMode::Read, 0, buffer_size, wgpu::CallbackMode::WaitAnyOnly,
           // Note: Don't throw from a Dawn callback.
-          [result = map_async_result](wgpu::MapAsyncStatus status, wgpu::StringView message) noexcept {
-            result->status = status;
+          [map_async_result](wgpu::MapAsyncStatus status, wgpu::StringView message) noexcept {
+            map_async_result->status = status;
             if (auto message_sv = static_cast<std::string_view>(message);
                 !message_sv.empty()) {
-              result->message = std::string{message_sv};
+              map_async_result->message = std::string{message_sv};
             }
           })));
 
-  ORT_RETURN_IF_NOT(map_async_result->status == wgpu::MapAsyncStatus::Success,
-                    "Failed to download data from buffer. wgpu::MapAsyncStatus value: ",
-                    static_cast<int>(map_async_result->status), ", message: ", map_async_result->message);
+  ORT_RETURN_IF(map_async_result->status != wgpu::MapAsyncStatus::Success,
+                "Failed to download data from buffer. wgpu::MapAsyncStatus value: ",
+                static_cast<int>(map_async_result->status), ", message: ", map_async_result->message);
 
-  auto mapped_data = staging_buffer.GetConstMappedRange();
-  memcpy(dst, mapped_data, size);
+  if (size > 0) {
+    auto mapped_data = staging_buffer.GetConstMappedRange();
+    if (mapped_data == nullptr) {
+      staging_buffer.Unmap();
+      return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
+                             "Failed to get mapped range for download staging buffer: size=", buffer_size, ".");
+    }
+    memcpy(dst, mapped_data, size);
+  }
   staging_buffer.Unmap();
   return Status::OK();
 }

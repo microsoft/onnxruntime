@@ -26,6 +26,7 @@
 #include "test/util/include/default_providers.h"
 #include "test/util/include/inference_session_wrapper.h"
 #include "test/util/include/scoped_env_vars.h"
+#include "test/util/include/temp_dir.h"
 #include "test/contrib_ops/matmul_nbits_prepack_sharing_test_util.h"
 #include "core/session/onnxruntime_cxx_api.h"
 #include "core/session/ort_env.h"
@@ -1047,6 +1048,87 @@ TEST(MatMulNBits, ParallelPrepack) {
   }
 }
 
+TEST(MatMulNBits, SaveAndReloadPrepackedWeights) {
+  constexpr int64_t N = 65, K = 96, block_size = 32;
+  constexpr int64_t k_blocks = K / block_size;
+  constexpr int64_t blob_size = block_size * QBits / 8;
+  if (!MlasIsQNBitGemmAvailable(QBits, block_size, SQNBIT_CompInt8)) {
+    GTEST_SKIP() << "Int8 MatMulNBits implementation is not available.";
+  }
+
+  const TemporaryDirectory temp_dir{ORT_TSTR("matmul_nbits_prepacked_reload")};
+  const PathString optimized_path = temp_dir.Path() + ORT_TSTR("/optimized.onnx");
+  RandomValueGenerator random{1234};
+  for (int64_t M : {1, 8}) {
+    for (bool has_zero_point : {false, true}) {
+      SCOPED_TRACE(MakeString("M=", M, ", has_zero_point=", has_zero_point));
+      const std::unordered_map<std::string, int> domain_to_version{{"", 21}, {kMSDomain, 1}};
+      Model model("matmul_nbits_prepacked_reload", false, ModelMetaData(), PathString(),
+                  IOnnxRuntimeOpSchemaRegistryList(), domain_to_version,
+                  std::vector<ONNX_NAMESPACE::FunctionProto>(), DefaultLoggingManager().DefaultLogger());
+      Graph& graph = model.MainGraph();
+      ModelTestBuilder builder(graph);
+      NodeArg* input = builder.MakeInput<float>({M, K}, random.Gaussian<float>(AsSpan({M, K}), 0.0f, 0.25f));
+      std::vector<float> weights(random.Gaussian<float>(AsSpan({K, N}), 0.0f, 0.25f));
+      std::vector<uint8_t> quantized(N * k_blocks * blob_size);
+      std::vector<float> scales(N * k_blocks);
+      std::vector<uint8_t> zero_points(N * ((k_blocks + 1) / 2));
+      QuantizeDequantize(weights, quantized, scales, has_zero_point ? &zero_points : nullptr,
+                         static_cast<int32_t>(N), static_cast<int32_t>(K), static_cast<int32_t>(block_size));
+      NodeArg* weight = builder.MakeInitializer<uint8_t>({N, k_blocks, blob_size}, quantized);
+      NodeArg* scale = builder.MakeInitializer<float>({N, k_blocks}, scales);
+      std::vector<NodeArg*> inputs{input, weight, scale};
+      if (has_zero_point) {
+        inputs.push_back(builder.MakeInitializer<uint8_t>({N, (k_blocks + 1) / 2}, zero_points));
+      }
+      NodeArg* output = builder.MakeOutput<float>(std::vector<int64_t>{M, N});
+      Node& node = builder.AddNode("MatMulNBits", inputs, {output}, kMSDomain);
+      node.AddAttribute("K", K);
+      node.AddAttribute("N", N);
+      node.AddAttribute("bits", static_cast<int64_t>(QBits));
+      node.AddAttribute("block_size", block_size);
+      node.AddAttribute("accuracy_level", int64_t{4});
+      builder.SetGraphOutputs();
+      ASSERT_STATUS_OK(graph.Resolve());
+      std::string model_bytes;
+      ASSERT_TRUE(model.ToProto().SerializeToString(&model_bytes));
+
+      SessionOptions save_options;
+      save_options.intra_op_param.thread_pool_size = 1;
+      save_options.graph_optimization_level = TransformerLevel::MaxLevel;
+      save_options.optimized_model_filepath = optimized_path;
+      ASSERT_STATUS_OK(save_options.config_options.AddConfigEntry(
+          kOrtSessionOptionsSavePrePackedConstantInitializers, "1"));
+      ASSERT_STATUS_OK(save_options.config_options.AddConfigEntry(
+          kOrtSessionOptionsOptimizedModelExternalInitializersFileName, "weights.bin"));
+      ASSERT_STATUS_OK(save_options.config_options.AddConfigEntry(
+          kOrtSessionOptionsOptimizedModelExternalInitializersMinSizeInBytes, "1024"));
+      std::vector<OrtValue> expected;
+      {
+        InferenceSessionWrapper session{save_options, GetEnvironment()};
+        ASSERT_STATUS_OK(session.Load(model_bytes.data(), static_cast<int>(model_bytes.size())));
+        ASSERT_STATUS_OK(session.Initialize());
+        ASSERT_EQ(session.GetGraph().GetPrepacked().GetKeyToBlob().size(), size_t{1});
+        ASSERT_STATUS_OK(session.Run(RunOptions{}, builder.feeds_, builder.output_names_, &expected));
+      }
+
+      SessionOptions load_options;
+      load_options.intra_op_param.thread_pool_size = 1;
+      InferenceSessionWrapper reloaded{load_options, GetEnvironment()};
+      ASSERT_STATUS_OK(reloaded.Load(optimized_path));
+      ASSERT_STATUS_OK(reloaded.Initialize());
+      ASSERT_EQ(reloaded.GetGraph().GetPrepacked().GetKeyToBlob().size(), size_t{1});
+      std::vector<OrtValue> actual;
+      ASSERT_STATUS_OK(reloaded.Run(RunOptions{}, builder.feeds_, builder.output_names_, &actual));
+      ASSERT_EQ(actual.size(), expected.size());
+      for (size_t i = 0; i < actual.size(); ++i) {
+        const auto result = CompareOrtValue(actual[i], expected[i], 0.0, 0.0, false);
+        EXPECT_EQ(result.first, COMPARE_RESULT::SUCCESS) << result.second;
+      }
+    }
+  }
+}
+
 #endif  // !ENABLE_TRAINING
 
 #endif
@@ -1195,7 +1277,7 @@ TEST(MatMulNBits, Float32_Large) {
 //             128 * 8 * 112 = 114688. The block-local `sum` follows the same accumulator type, but
 //             it spans at most 32 products and peaks at 32 * 896 = 28672, inside the f16 range in
 //             either mode, so what this case actually isolates is the cross-K accumulator.
-//   M = 8  -> matmul_nbits_wide_tile.wgsl.template. No cross-lane split of K here: results[m] carries
+//   M = 16 -> matmul_nbits_wide_tile.wgsl.template. No cross-lane split of K here: results[m] carries
 //             the whole prefix and peaks at 4096 * 8 * 112 = 3670016, which is still exact in f32
 //             (under 2^24) and far outside f16.
 //
@@ -1240,7 +1322,7 @@ TEST(MatMulNBits, Float16_LargeK_AccumulatorOverflow) {
     }
   }
 
-  for (const int64_t M : {int64_t{1}, int64_t{8}}) {
+  for (const int64_t M : {int64_t{1}, int64_t{16}}) {
     SCOPED_TRACE("M:" + std::to_string(M));
 
     std::vector<float> input0_vals(static_cast<size_t>(M * K), a_value);
@@ -1287,10 +1369,10 @@ TEST(MatMulNBits, Float16_LargeK_AccumulatorOverflow) {
 //
 // The shapes below pick the dispatch:
 //   M = 1                   -> matmul_nbits.wgsl.template
-//   M = 8,  block_size 32   -> matmul_nbits_wide_tile.wgsl.template
-//   accuracy_level 4, M = 8 -> dp4a_matmul.wgsl.template (where the adapter supports it)
+//   M = 16, block_size 32   -> matmul_nbits_wide_tile.wgsl.template
+//   accuracy_level 4, M = 16 -> dp4a_matmul.wgsl.template (where the adapter supports it)
 // CanApplyDP4AMatrixMatMulNBits also needs subgroups, a non-Apple vendor and M >= 4
-// (kMinMForTileOptimization) for an fp16 output, so the M = 2 case below only reaches
+// (kMinMForTileOptimization) for an fp16 output, so the last case below only reaches
 // dp4a_matmul_k_parallel on an fp32-output or Qualcomm adapter; elsewhere it lands on the generic
 // kernel and is one more shape for it rather than dp4a coverage.
 // With the option on and an adapter that has subgroup matrices, the subgroup-matrix path declines
@@ -1310,12 +1392,12 @@ TEST(MatMulNBits, Float16_AccumulatorPrecisionOption_AllPaths) {
     bool has_bias;
   };
   constexpr Case cases[] = {
-      {1, 128, 1024, 32, 0, false},  // generic, decode shape
-      {1, 128, 1024, 32, 0, true},   // generic, with bias
-      {8, 128, 1024, 32, 0, false},  // wide tile, prefill shape
-      {8, 128, 1024, 32, 0, true},   // wide tile, with bias
-      {8, 128, 4096, 32, 4, false},  // dp4a where available, otherwise wide tile
-      {2, 128, 4096, 32, 4, false},  // dp4a small-M only on fp32-output/Qualcomm, generic otherwise
+      {1, 128, 1024, 32, 0, false},   // generic, decode shape
+      {1, 128, 1024, 32, 0, true},    // generic, with bias
+      {16, 128, 1024, 32, 0, false},  // wide tile, prefill shape
+      {16, 128, 1024, 32, 0, true},   // wide tile, with bias
+      {16, 128, 4096, 32, 4, false},  // dp4a where available, otherwise wide tile
+      {1, 128, 4096, 32, 4, false},   // dp4a small-M only on fp32-output/Qualcomm, generic otherwise
   };
 
   for (const auto& c : cases) {
@@ -2581,6 +2663,230 @@ TEST(MatMulNBits, SubgraphParentScopeInitializers) {
   const auto& result = fetches[0].Get<Tensor>();
   EXPECT_EQ(result.Shape()[0], M);
   EXPECT_EQ(result.Shape()[1], N);
+}
+
+namespace {
+
+template <typename T>
+void RunPrePackParallelModesParityCase(int bits, bool has_zero_point, bool force_fp32) {
+  constexpr int64_t M = 2;
+  constexpr int64_t N = 512;
+  constexpr int64_t K = 1024;
+  constexpr int64_t block_size = 32;
+  const int64_t k_blocks = K / block_size;
+  const int64_t blob_size = block_size * bits / 8;
+  const int64_t zp_blob_size = (k_blocks * bits + 7) / 8;
+
+  SCOPED_TRACE(MakeString("bits=", bits, ", has_zero_point=", has_zero_point,
+                          ", force_fp32=", force_fp32,
+                          ", fp16=", std::is_same_v<T, MLFloat16>));
+
+  RandomValueGenerator random{1234};
+  std::vector<float> a_fp32 = random.Gaussian<float>(AsSpan({M, K}), 0.0f, 0.25f);
+
+  ONNX_NAMESPACE::ModelProto model;
+  model.set_ir_version(9);
+  auto* opset_default = model.add_opset_import();
+  opset_default->set_version(17);
+  auto* opset_ms = model.add_opset_import();
+  opset_ms->set_domain(kMSDomain);
+  opset_ms->set_version(1);
+
+  auto* graph = model.mutable_graph();
+  graph->set_name("prepack_parallel_modes_parity");
+
+  const auto elem_type = std::is_same_v<T, MLFloat16>
+                             ? ONNX_NAMESPACE::TensorProto_DataType_FLOAT16
+                             : ONNX_NAMESPACE::TensorProto_DataType_FLOAT;
+
+  {
+    auto* a_vi = graph->add_input();
+    a_vi->set_name("A");
+    auto* a_type = a_vi->mutable_type()->mutable_tensor_type();
+    a_type->set_elem_type(elem_type);
+    auto* a_shape = a_type->mutable_shape();
+    a_shape->add_dim()->set_dim_value(M);
+    a_shape->add_dim()->set_dim_value(K);
+  }
+
+  auto& ortenv = **ort_env.get();
+  onnxruntime::concurrency::ThreadPool* quant_tp = ortenv.GetEnvironment().GetIntraOpThreadPool();
+
+  // Build two MatMulNBits nodes so outer parallel prepacking (which requires >1 eligible node) is active.
+  constexpr int kNumNodes = 2;
+  for (int node_idx = 0; node_idx < kNumNodes; ++node_idx) {
+    const std::string suffix = std::to_string(node_idx);
+    const std::string b_name = "B_" + suffix;
+    const std::string s_name = "scales_" + suffix;
+    const std::string zp_name = "zp_" + suffix;
+    const std::string y_name = "Y_" + suffix;
+
+    std::vector<float> b_fp32 = random.Gaussian<float>(AsSpan({K, N}), 0.0f, 0.25f);
+    std::vector<uint8_t> b_quant(static_cast<size_t>(N * k_blocks * blob_size));
+    std::vector<float> scales_fp32(static_cast<size_t>(N * k_blocks));
+    std::vector<uint8_t> zp_data;
+    if (has_zero_point) {
+      zp_data.resize(static_cast<size_t>(N * zp_blob_size));
+    }
+
+    if (bits == 4) {
+      MlasQuantizeBlockwise<float, 4>(b_quant.data(), scales_fp32.data(),
+                                      has_zero_point ? zp_data.data() : nullptr,
+                                      b_fp32.data(), static_cast<int32_t>(block_size), true,
+                                      static_cast<int32_t>(K), static_cast<int32_t>(N),
+                                      static_cast<int32_t>(N), quant_tp);
+    } else {
+      MlasQuantizeBlockwise<float, 8>(b_quant.data(), scales_fp32.data(),
+                                      has_zero_point ? zp_data.data() : nullptr,
+                                      b_fp32.data(), static_cast<int32_t>(block_size), true,
+                                      static_cast<int32_t>(K), static_cast<int32_t>(N),
+                                      static_cast<int32_t>(N), quant_tp);
+    }
+
+    auto* b_init = graph->add_initializer();
+    b_init->set_name(b_name);
+    b_init->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_UINT8);
+    b_init->add_dims(N);
+    b_init->add_dims(k_blocks);
+    b_init->add_dims(blob_size);
+    b_init->set_raw_data(b_quant.data(), b_quant.size() * sizeof(uint8_t));
+
+    auto* s_init = graph->add_initializer();
+    s_init->set_name(s_name);
+    s_init->set_data_type(elem_type);
+    s_init->add_dims(N);
+    s_init->add_dims(k_blocks);
+    if constexpr (std::is_same_v<T, MLFloat16>) {
+      std::vector<MLFloat16> scales_fp16 = FloatsToMLFloat16s(scales_fp32);
+      s_init->set_raw_data(scales_fp16.data(), scales_fp16.size() * sizeof(MLFloat16));
+    } else {
+      s_init->set_raw_data(scales_fp32.data(), scales_fp32.size() * sizeof(float));
+    }
+
+    if (has_zero_point) {
+      auto* zp_init = graph->add_initializer();
+      zp_init->set_name(zp_name);
+      zp_init->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_UINT8);
+      zp_init->add_dims(N);
+      zp_init->add_dims(zp_blob_size);
+      zp_init->set_raw_data(zp_data.data(), zp_data.size() * sizeof(uint8_t));
+    }
+
+    auto* out_vi = graph->add_output();
+    out_vi->set_name(y_name);
+    auto* out_type = out_vi->mutable_type()->mutable_tensor_type();
+    out_type->set_elem_type(elem_type);
+    auto* out_shape = out_type->mutable_shape();
+    out_shape->add_dim()->set_dim_value(M);
+    out_shape->add_dim()->set_dim_value(N);
+
+    auto* node = graph->add_node();
+    node->set_op_type("MatMulNBits");
+    node->set_domain(kMSDomain);
+    node->set_name("mmn_" + suffix);
+    node->add_input("A");
+    node->add_input(b_name);
+    node->add_input(s_name);
+    if (has_zero_point) {
+      node->add_input(zp_name);
+    }
+    node->add_output(y_name);
+
+    auto add_int_attr = [&](const std::string& attr_name, int64_t val) {
+      auto* attr = node->add_attribute();
+      attr->set_name(attr_name);
+      attr->set_type(ONNX_NAMESPACE::AttributeProto_AttributeType_INT);
+      attr->set_i(val);
+    };
+    add_int_attr("K", K);
+    add_int_attr("N", N);
+    add_int_attr("bits", bits);
+    add_int_attr("block_size", block_size);
+    add_int_attr("accuracy_level", 4);
+  }
+
+  std::string model_str;
+  ASSERT_TRUE(model.SerializeToString(&model_str));
+
+  OrtValue a_val;
+  auto alloc = TestCPUExecutionProvider()->CreatePreferredAllocators()[0];
+  if constexpr (std::is_same_v<T, MLFloat16>) {
+    std::vector<MLFloat16> a_fp16 = FloatsToMLFloat16s(a_fp32);
+    CreateMLValue<MLFloat16>(alloc, {M, K}, a_fp16, &a_val);
+  } else {
+    CreateMLValue<float>(alloc, {M, K}, a_fp32, &a_val);
+  }
+
+  auto run_mode = [&](int intra_op_threads, bool enable_outer_parallel_prepack) -> std::vector<std::vector<T>> {
+    SessionOptions so;
+    so.intra_op_param.thread_pool_size = intra_op_threads;
+    EXPECT_STATUS_OK(so.config_options.AddConfigEntry(
+        kOrtSessionOptionsEnableParallelPrepack, enable_outer_parallel_prepack ? "1" : "0"));
+    if (force_fp32) {
+      EXPECT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsMlasQNBitForceFp32, "1"));
+    }
+
+    InferenceSession session{so, GetEnvironment()};
+    std::istringstream model_stream(model_str);
+    EXPECT_STATUS_OK(session.Load(model_stream));
+    EXPECT_STATUS_OK(session.Initialize());
+
+    NameMLValMap feeds = {{"A", a_val}};
+    std::vector<std::string> output_names = {"Y_0", "Y_1"};
+    std::vector<OrtValue> fetches;
+    RunOptions run_options;
+    EXPECT_STATUS_OK(session.Run(run_options, feeds, output_names, &fetches));
+
+    std::vector<std::vector<T>> outputs;
+    outputs.reserve(fetches.size());
+    for (const auto& fetch : fetches) {
+      const auto& tensor = fetch.Get<Tensor>();
+      const T* data = tensor.Data<T>();
+      outputs.emplace_back(data, data + tensor.Shape().Size());
+    }
+    return outputs;
+  };
+
+  const auto single_thread_out = run_mode(/*intra_op_threads=*/1, /*enable_outer_parallel_prepack=*/false);
+  const auto intra_parallel_out = run_mode(/*intra_op_threads=*/4, /*enable_outer_parallel_prepack=*/false);
+  const auto outer_parallel_out = run_mode(/*intra_op_threads=*/4, /*enable_outer_parallel_prepack=*/true);
+
+  ASSERT_EQ(single_thread_out.size(), static_cast<size_t>(kNumNodes));
+  ASSERT_EQ(intra_parallel_out.size(), static_cast<size_t>(kNumNodes));
+  ASSERT_EQ(outer_parallel_out.size(), static_cast<size_t>(kNumNodes));
+
+  constexpr float tol = std::is_same_v<T, MLFloat16> ? 1e-2f : 1e-4f;
+  for (int node_idx = 0; node_idx < kNumNodes; ++node_idx) {
+    ASSERT_EQ(single_thread_out[node_idx].size(), static_cast<size_t>(M * N));
+    ASSERT_EQ(intra_parallel_out[node_idx].size(), static_cast<size_t>(M * N));
+    ASSERT_EQ(outer_parallel_out[node_idx].size(), static_cast<size_t>(M * N));
+    for (size_t i = 0; i < static_cast<size_t>(M * N); ++i) {
+      auto to_float = [](const T& v) -> float {
+        if constexpr (std::is_same_v<T, MLFloat16>) {
+          return v.ToFloat();
+        } else {
+          return v;
+        }
+      };
+      EXPECT_NEAR(to_float(intra_parallel_out[node_idx][i]), to_float(single_thread_out[node_idx][i]), tol);
+      EXPECT_NEAR(to_float(outer_parallel_out[node_idx][i]), to_float(single_thread_out[node_idx][i]), tol);
+    }
+  }
+}
+
+}  // namespace
+
+// Regression coverage for MatMulNBits prepacking across single-threaded, multi-threaded intra-op,
+// and outer node-parallel prepack modes for symmetric/asymmetric 4-bit and 8-bit weights (float
+// and fp16), including CompFp32 block-size-32 packing.
+TEST(MatMulNBits, PrePackParallelModesParity) {
+  for (bool has_zero_point : {false, true}) {
+    RunPrePackParallelModesParityCase<float>(/*bits=*/4, has_zero_point, /*force_fp32=*/false);
+    RunPrePackParallelModesParityCase<MLFloat16>(/*bits=*/4, has_zero_point, /*force_fp32=*/false);
+    RunPrePackParallelModesParityCase<float>(/*bits=*/8, has_zero_point, /*force_fp32=*/false);
+    RunPrePackParallelModesParityCase<MLFloat16>(/*bits=*/8, has_zero_point, /*force_fp32=*/false);
+    RunPrePackParallelModesParityCase<float>(/*bits=*/4, has_zero_point, /*force_fp32=*/true);
+  }
 }
 
 }  // namespace test

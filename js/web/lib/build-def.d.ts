@@ -39,9 +39,27 @@ interface BuildDefinitions {
    */
   readonly DISABLE_WASM_PROXY: boolean;
   /**
-   * defines whether to enable JSPI (JavaScript Plugin Interface) support in the build.
+   * defines whether to enable JSPI (JavaScript Promise Integration) support in the build.
    */
   readonly ENABLE_JSPI: boolean;
+  /**
+   * defines whether to enable Asyncify fallback alongside JSPI in the build.
+   *
+   * When both `ENABLE_JSPI` and `ENABLE_JSPI_FALLBACK` are `true`, the runtime selects JSPI when supported
+   * (unless `env.wasm.jspi === false`) and falls back to Asyncify otherwise.
+   */
+  readonly ENABLE_JSPI_FALLBACK: boolean;
+  /**
+   * defines whether this bundle is the deprecated `ort.jspi` entry point and should emit a one-time deprecation
+   * warning when initialized.
+   */
+  readonly DEPRECATED_JSPI_BUNDLE: boolean;
+  /**
+   * defines whether to load the full (unreduced) native WebGPU Asyncify build instead of the reduced one.
+   *
+   * Only takes effect when JSEP is disabled, WebGPU is enabled and JSPI is disabled.
+   */
+  readonly ENABLE_ASYNCIFY_FULL: boolean;
   /**
    * defines whether to enable bundling the wasm JS in the build.
    *
@@ -50,6 +68,7 @@ interface BuildDefinitions {
    * - `ort-wasm-simd-threaded.mjs`
    * - `ort-wasm-simd-threaded.jsep.mjs`
    * - `ort-wasm-simd-threaded.asyncify.mjs`
+   * - `ort-wasm-simd-threaded-full.asyncify.mjs`
    * - `ort-wasm-simd-threaded.jspi.mjs`
    *
    * The value is valid only when it's an ESM build.

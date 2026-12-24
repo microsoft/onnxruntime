@@ -275,6 +275,9 @@ class SparsePagedAttention final : public WebGpuKernel {
   SparseAttentionMode attention_mode_;
   SparseSelectedKvSource selected_kv_source_;
   bool auxiliary_kv_shared_;
+  // Cache element types that explicit native k_cache_format / v_cache_format attributes require (0 when auto).
+  int32_t k_cache_format_type_ = 0;
+  int32_t v_cache_format_type_ = 0;
 };
 
 }  // namespace webgpu

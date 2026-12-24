@@ -148,6 +148,79 @@ TEST(MoETest, QMoETest_WebGPU_PackedRaggedBatch) {
   RunWebGpuOnly(tester, std::move(webgpu_ep));
 }
 
+// Per-channel expert weights (no block_size attribute) with five rows for expert 0 and four for expert 1,
+// enough for the tiled MatMulNBits kernels. Expert 0 reads the stacked expert weights with weight index 0. The int8
+// subgroup-matrix kernel for per-channel weights assumes that B holds one weight, so its gate must decline them.
+static void RunQMoEWebGpuPerChannelPrefillTest(int64_t bits) {
+  GET_WEBGPU_EP_OR_SKIP(webgpu_ep);
+
+  constexpr int num_rows = 9;
+  constexpr int num_experts = 2;
+  constexpr int hidden_size = 64;
+  constexpr int inter_size = 64;
+  constexpr float fc1_scale = 0.05f;
+  constexpr float fc2_scale = 0.01f;
+  const int pack_size = static_cast<int>(8 / bits);
+
+  // The weights of expert e are all e + 1 above the default zero point, and its bias is e + 1.
+  std::vector<uint8_t> fc1_weights;
+  std::vector<uint8_t> fc2_weights;
+  std::vector<float> fc2_bias;
+  for (int expert = 0; expert < num_experts; ++expert) {
+    const int quantized = (1 << (bits - 1)) + expert + 1;
+    const auto weight_byte = static_cast<uint8_t>(bits == 4 ? quantized * 0x11 : quantized);
+    fc1_weights.insert(fc1_weights.end(), 2 * inter_size * hidden_size / pack_size, weight_byte);
+    fc2_weights.insert(fc2_weights.end(), hidden_size * inter_size / pack_size, weight_byte);
+    fc2_bias.insert(fc2_bias.end(), hidden_size, static_cast<float>(expert + 1));
+  }
+  const std::vector<float> fc1_scales(num_experts * 2 * inter_size, fc1_scale);
+  const std::vector<float> fc2_scales(num_experts * hidden_size, fc2_scale);
+
+  // Even rows select expert 0 and odd rows expert 1.
+  const std::array<float, num_rows> token_values = {0.25f, -0.2f, -0.15f, 0.1f, 0.2f, -0.25f, -0.1f, 0.15f, 0.05f};
+  std::vector<float> input;
+  std::vector<float> router_probs;
+  std::vector<float> expected_output;
+  for (int row = 0; row < num_rows; ++row) {
+    const int expert = row % 2;
+    input.insert(input.end(), hidden_size, token_values[row]);
+    router_probs.push_back(expert == 0 ? 10.0f : 0.0f);
+    router_probs.push_back(expert == 0 ? 0.0f : 10.0f);
+    const auto weight = static_cast<float>(expert + 1);
+    const float projection = hidden_size * token_values[row] * weight * fc1_scale;
+    const float swiglu = projection / (1.0f + std::exp(-projection)) * projection;
+    expected_output.insert(expected_output.end(), hidden_size, inter_size * swiglu * weight * fc2_scale + weight);
+  }
+
+  OpTester tester("QMoE", 1, onnxruntime::kMSDomain);
+  tester.AddAttribute<int64_t>("k", 1);
+  tester.AddAttribute<std::string>("activation_type", "swiglu");
+  tester.AddAttribute<int64_t>("normalize_routing_weights", 1);
+  tester.AddAttribute<int64_t>("swiglu_fusion", 1);
+  tester.AddAttribute<int64_t>("expert_weight_bits", bits);
+  tester.AddInput<MLFloat16>("input", {num_rows, hidden_size}, ToFloat16(input));
+  tester.AddInput<MLFloat16>("router_probs", {num_rows, num_experts}, ToFloat16(router_probs));
+  tester.AddInput<uint8_t>("fc1_experts_weights", {num_experts, 2 * inter_size, hidden_size / pack_size},
+                           fc1_weights);
+  tester.AddInput<MLFloat16>("fc1_scales", {num_experts, 2 * inter_size}, ToFloat16(fc1_scales));
+  tester.AddOptionalInputEdge<MLFloat16>();  // fc1_experts_bias
+  tester.AddInput<uint8_t>("fc2_experts_weights", {num_experts, hidden_size, inter_size / pack_size}, fc2_weights);
+  tester.AddInput<MLFloat16>("fc2_scales", {num_experts, hidden_size}, ToFloat16(fc2_scales));
+  tester.AddInput<MLFloat16>("fc2_experts_bias", {num_experts, hidden_size}, ToFloat16(fc2_bias));
+  tester.AddOptionalInputEdge<uint8_t>();    // fc3_experts_weights
+  tester.AddOptionalInputEdge<MLFloat16>();  // fc3_scales
+  tester.AddOptionalInputEdge<MLFloat16>();  // fc3_experts_bias
+  tester.AddOutput<MLFloat16>("output", {num_rows, hidden_size}, ToFloat16(expected_output));
+  tester.SetOutputTolerance(0.01f);
+
+  RunWebGpuOnly(tester, std::move(webgpu_ep));
+}
+
+TEST(MoETest, QMoETest_WebGPU_PerChannelPrefill) {
+  RunQMoEWebGpuPerChannelPrefillTest(4);
+  RunQMoEWebGpuPerChannelPrefillTest(8);
+}
+
 // Test QMoE with num_rows=1 on WebGPU to exercise the fused 1-token decode path.
 // Uses SwiGLU activation without FC3 (2-gate fused in FC1), which is the configuration
 // used by real MoE models on WebGPU (e.g., gpt-oss-20b).
@@ -212,6 +285,44 @@ TEST(MoETest, QMoETest_WebGPU_SingleToken) {
   webgpu_tester.SetOutputTolerance(0.01f);
 
   RunWebGpuOnly(webgpu_tester, std::move(webgpu_ep));
+}
+
+TEST(MoETest, QMoETest_WebGPU_SingleTokenIndirectDP4A) {
+  GET_WEBGPU_EP_OR_SKIP(webgpu_ep);
+
+  constexpr int num_experts = 2;
+  constexpr int size = 128;
+  constexpr int block_size = 32;
+  constexpr int blocks_per_row = size / block_size;
+  constexpr float weight_scale = 1.0f / size;
+  std::vector<uint8_t> weights(num_experts * size * size / 2, 0x99);
+  std::fill(weights.begin() + size * size / 2, weights.end(), 0xaa);
+  const std::vector<float> scales(num_experts * size * blocks_per_row, weight_scale);
+  const float expert_weight = std::exp(1.0f);
+  const std::vector<float> expected(size, (1.0f + 4.0f * expert_weight) / (1.0f + expert_weight));
+
+  OpTester tester("QMoE", 1, onnxruntime::kMSDomain);
+  tester.AddAttribute<int64_t>("k", num_experts);
+  tester.AddAttribute<std::string>("activation_type", "identity");
+  tester.AddAttribute<int64_t>("normalize_routing_weights", 1);
+  tester.AddAttribute<int64_t>("expert_weight_bits", 4);
+  tester.AddAttribute<int64_t>("block_size", block_size);
+  tester.AddAttribute<int64_t>("weights_prepacked", 0);
+  tester.AddInput<MLFloat16>("input", {1, size}, ToFloat16(std::vector<float>(size, 1.0f)));
+  tester.AddInput<MLFloat16>("router_probs", {1, num_experts}, ToFloat16({0.0f, 1.0f}));
+  tester.AddInput<uint8_t>("fc1_experts_weights", {num_experts, size, size / 2}, weights);
+  tester.AddInput<MLFloat16>("fc1_scales", {num_experts, size, blocks_per_row}, ToFloat16(scales));
+  tester.AddOptionalInputEdge<MLFloat16>();
+  tester.AddInput<uint8_t>("fc2_experts_weights", {num_experts, size, size / 2}, weights);
+  tester.AddInput<MLFloat16>("fc2_scales", {num_experts, size, blocks_per_row}, ToFloat16(scales));
+  tester.AddOptionalInputEdge<MLFloat16>();
+  tester.AddOptionalInputEdge<uint8_t>();
+  tester.AddOptionalInputEdge<MLFloat16>();
+  tester.AddOptionalInputEdge<MLFloat16>();
+  tester.AddOutput<MLFloat16>("output", {1, size}, ToFloat16(expected));
+  tester.SetOutputTolerance(0.05f);
+
+  RunWebGpuOnly(tester, std::move(webgpu_ep));
 }
 
 // Regression test for issue where large router logits (e.g. one-hot @ 100) caused
@@ -488,7 +599,8 @@ static void CheckSingleTokenGateIndices(const std::vector<float>& logits, int k,
   ASSERT_STATUS_OK(compute_context.RunProgram(gate));
 
   std::vector<uint32_t> actual(k);
-  ASSERT_STATUS_OK(webgpu_ep.BufferManager().Download(recording, indices_buffer.Get(), actual.data(), actual.size() * sizeof(uint32_t)));
+  ASSERT_STATUS_OK(webgpu_ep.BufferManager().Download(recording, indices_buffer.Get(), actual.data(),
+                                                      actual.size() * sizeof(uint32_t)));
   EXPECT_EQ(actual, expected);
 }
 
@@ -1301,6 +1413,9 @@ TEST(MoETest, QMoETest_WebGPU_BlockFp8_MixedRoutingSeparateFc3) {
   tester.AddOutput<MLFloat16>("output", {rows, size}, ToFloat16(expected));
   tester.SetOutputTolerance(0.02f);
   RunWebGpuOnly(tester, std::move(webgpu_ep));
+  if (testing::Test::IsSkipped()) {
+    return;
+  }
   if (!matrix_supported) {
     GTEST_SKIP() << "Adapter does not support the FP8 expert subgroup-matrix configuration";
   }

@@ -32,7 +32,7 @@ class MoEGateProgram final : public Program<MoEGateProgram> {
     const auto& router_logits = shader.AddInput("router_logits", ShaderUsage::UseElementTypeAlias);
     const auto& topk_values = shader.AddOutput("topk_values");
     const auto& hiddenstate_for_expert = shader.AddOutput("hiddenstate_for_expert");
-    shader.AddOutput("tokencount_for_expert");
+    const auto& tokencount_for_expert = shader.AddOutput("tokencount_for_expert");
     return WGSL_TEMPLATE_APPLY(shader, "moe/gate.wgsl.template",
                                WGSL_TEMPLATE_PARAMETER(has_router_weights, false),
                                WGSL_TEMPLATE_PARAMETER(is_fp16, is_fp16_),
@@ -41,6 +41,7 @@ class MoEGateProgram final : public Program<MoEGateProgram> {
                                WGSL_TEMPLATE_VARIABLE(hiddenstate_for_expert, hiddenstate_for_expert),
                                WGSL_TEMPLATE_VARIABLE(router_logits, router_logits),
                                WGSL_TEMPLATE_VARIABLE(router_weights, router_logits),
+                               WGSL_TEMPLATE_VARIABLE(tokencount_for_expert, tokencount_for_expert),
                                WGSL_TEMPLATE_VARIABLE(topk_values, topk_values));
   }
 

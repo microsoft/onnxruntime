@@ -243,6 +243,19 @@ TEST_F(GraphTransformationTests, MatMulNBitsQLoRAFusionFp32Numerics) {
   }
 }
 
+TEST_F(GraphTransformationTests, MatMulNBitsQLoRAFusionPrefillWithoutSubgroupMatrices) {
+  if (!DefaultWebGpuExecutionProvider()) GTEST_SKIP() << "WebGPU unavailable.";
+
+  RunWebGpuFusionTransformerTest(
+      [](ModelTestBuilder& b) { BuildQLoRA(b, 37, 2048, 128); },
+      [](InferenceSessionWrapper& s) { ASSERT_STATUS_OK(CheckQLoRACount(s.GetGraph(), 1)); },
+      TransformerLevel::Level1, TransformerLevel::Level2, 21, 0.002, 0.001,
+      std::make_unique<MatMulNBitsQLoRAFusion>(), [] {
+        ConfigOptions options;
+        ORT_THROW_IF_ERROR(options.AddConfigEntry(webgpu::options::kDisableFeatures, "subgroupMatrix"));
+        return WebGpuExecutionProviderWithOptions(options); });
+}
+
 TEST_F(GraphTransformationTests, MatMulNBitsQLoRAFusionRejectsObservableIntermediate) {
   ASSERT_STATUS_OK(TestGraphTransformer([](ModelTestBuilder& b) { BuildQLoRA(b, 1, 2048, 128, 1, true); }, 21, *logger_,
                                         std::make_unique<MatMulNBitsQLoRAFusion>(), TransformerLevel::Level2, 1,

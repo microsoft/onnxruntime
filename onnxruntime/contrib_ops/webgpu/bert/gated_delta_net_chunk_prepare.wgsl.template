@@ -26,6 +26,9 @@ fn gdn_chunk_relative_decay(row: u32, column: u32, first: u32, value_head: u32) 
 }
 
 $MAIN {
+  if (workgroup_idx >= uniforms.total_chunks * uniforms.num_heads_v) {
+    return;
+  }
   let chunk_slot = workgroup_idx / uniforms.num_heads_v;
   let value_head = workgroup_idx % uniforms.num_heads_v;
   var batch = chunk_slot / (uniforms.total_chunks / uniforms.batch_size);
