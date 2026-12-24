@@ -566,22 +566,47 @@ InlinedVector<std::unique_ptr<GraphTransformer>> GenerateTransformers(
       if (WebGpuEpHasContribKernel(execution_providers, "ResizeConcat", logger)) {
         uint32_t max_storage_buffers = WebGpuResizeConcatFusion::kDefaultMaxStorageBuffersPerShaderStage;
         uint64_t max_storage_binding_size = WebGpuResizeConcatFusion::kDefaultMaxStorageBufferBindingSize;
-        std::string option_value;
-        if (session_options.config_options.TryGetConfigEntry(
-                webgpu::options::kMaxStorageBuffersPerShaderStage, option_value) &&
-            !option_value.empty()) {
+        ProviderOptions provider_options;
+        if (execution_providers != nullptr) {
+          if (const auto* webgpu_ep = execution_providers->Get(onnxruntime::kWebGpuExecutionProvider)) {
+            provider_options = webgpu_ep->GetProviderOptions();
+          }
+        }
+        const auto get_storage_limit_option = [&](const char* full_key,
+                                                  std::string_view bare_key) -> std::string {
+          if (auto it = provider_options.find(full_key); it != provider_options.end()) {
+            return it->second;
+          }
+          if (auto it = provider_options.find(std::string(bare_key)); it != provider_options.end()) {
+            return it->second;
+          }
+          std::string value;
+          if (session_options.config_options.TryGetConfigEntry(full_key, value)) {
+            return value;
+          }
+          return {};
+        };
+        const std::string buffers_value =
+            get_storage_limit_option(webgpu::options::kMaxStorageBuffersPerShaderStage,
+                                     "maxStorageBuffersPerShaderStage");
+        if (!buffers_value.empty()) {
           uint32_t parsed = 0;
-          if (TryParseStringWithClassicLocale<uint32_t>(option_value, parsed) && parsed > 0) {
+          if (TryParseStringWithClassicLocale<uint32_t>(buffers_value, parsed) && parsed > 0) {
             max_storage_buffers = parsed;
           }
         }
-        option_value.clear();
-        if (session_options.config_options.TryGetConfigEntry(
-                webgpu::options::kMaxStorageBufferBindingSize, option_value) &&
-            !option_value.empty()) {
+        const std::string binding_size_value =
+            get_storage_limit_option(webgpu::options::kMaxStorageBufferBindingSize,
+                                     "maxStorageBufferBindingSize");
+        if (!binding_size_value.empty()) {
           uint64_t parsed = 0;
-          if (TryParseStringWithClassicLocale<uint64_t>(option_value, parsed) && parsed > 0) {
+          if (TryParseStringWithClassicLocale<uint64_t>(binding_size_value, parsed) && parsed > 0) {
             max_storage_binding_size = parsed;
+            // WebGPU caps minStorageBufferOffsetAlignment at 256 bytes; rounding down keeps
+            // segmentation conservative when only unnormalized provider options are available.
+            constexpr uint64_t kMaxStorageBufferOffsetAlignment = 256;
+            max_storage_binding_size =
+                max_storage_binding_size - (max_storage_binding_size % kMaxStorageBufferOffsetAlignment);
           }
         }
         transformers.emplace_back(std::make_unique<WebGpuResizeConcatFusion>(max_storage_buffers, max_storage_binding_size));

@@ -43,6 +43,8 @@ struct ResizeConcatCase {
   bool symbolic_batch = false;
   uint32_t extra_skip_count = 0;
   uint32_t max_storage_buffers = 0;
+  uint32_t session_max_storage_buffers = 0;
+  uint64_t test_max_storage_binding_size = 0;
 };
 
 std::vector<float> MakeValues(int64_t count, int offset) {
@@ -65,12 +67,18 @@ std::vector<T> ConvertValues(const std::vector<float>& values) {
 
 template <typename T>
 void RunResizeConcatCase(const ResizeConcatCase& test_case) {
-  std::unique_ptr<IExecutionProvider> webgpu_ep;
+  ConfigOptions provider_options;
   if (test_case.max_storage_buffers != 0) {
-    ConfigOptions provider_options;
     ASSERT_STATUS_OK(provider_options.AddConfigEntry(
         webgpu::options::kMaxStorageBuffersPerShaderStage,
         std::to_string(test_case.max_storage_buffers).c_str()));
+  }
+  std::unique_ptr<IExecutionProvider> webgpu_ep;
+  if (test_case.test_max_storage_binding_size != 0) {
+    WebGpuExecutionProviderTestOptions test_options{};
+    test_options.max_storage_buffer_binding_size = test_case.test_max_storage_binding_size;
+    webgpu_ep = WebGpuExecutionProviderWithTestOptions(provider_options, test_options);
+  } else if (test_case.max_storage_buffers != 0) {
     webgpu_ep = WebGpuExecutionProviderWithOptions(provider_options);
   } else {
     webgpu_ep = DefaultWebGpuExecutionProvider();
@@ -157,8 +165,8 @@ void RunResizeConcatCase(const ResizeConcatCase& test_case) {
     if (disable_cpu_fallback) {
       ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
     }
-    if (test_case.max_storage_buffers != 0) {
-      const std::string limit = std::to_string(test_case.max_storage_buffers);
+    if (test_case.session_max_storage_buffers != 0) {
+      const std::string limit = std::to_string(test_case.session_max_storage_buffers);
       ASSERT_STATUS_OK(options.config_options.AddConfigEntry(
           webgpu::options::kMaxStorageBuffersPerShaderStage, limit.c_str()));
     }
@@ -196,6 +204,9 @@ void RunResizeConcatCase(const ResizeConcatCase& test_case) {
   std::vector<OrtValue> actual;
   ASSERT_NO_FATAL_FAILURE(
       run_model(std::move(webgpu_ep), /*disable_cpu_fallback=*/true, /*check_graph=*/true, actual));
+  if (testing::Test::IsSkipped()) {
+    return;
+  }
   ASSERT_EQ(actual.size(), 1u);
   ASSERT_EQ(expected.size(), 1u);
   const auto [result, message] = CompareOrtValue(
@@ -252,12 +263,13 @@ TEST(WebGpuResizeConcatFusionTest, FusesRoiExtrapolation) {
   RunResizeConcatCase<float>(test_case);
 }
 
-TEST(WebGpuResizeConcatFusionTest, FusesSymbolicChannels) {
+TEST(WebGpuResizeConcatFusionTest, DoesNotFuseSymbolicChannels) {
   ResizeConcatCase test_case;
   test_case.x_shape = {1, 4, 4, 8};
   test_case.skip_shape = {1, 8, 8, 4};
   test_case.scales = {1.0f, 2.0f, 2.0f, 1.0f};
   test_case.symbolic_channels = true;
+  test_case.expect_fusion = false;
   RunResizeConcatCase<float>(test_case);
 }
 
@@ -277,30 +289,46 @@ TEST(WebGpuResizeConcatFusionTest, FusesEmptySkipChannels) {
   RunResizeConcatCase<float>(test_case);
 }
 
-TEST(WebGpuResizeConcatFusionTest, FusesEmptySkipChannelsWithSymbolicShape) {
+TEST(WebGpuResizeConcatFusionTest, DoesNotFuseEmptySkipChannelsWithSymbolicShape) {
   ResizeConcatCase test_case;
   test_case.x_shape = {1, 4, 4, 8};
   test_case.skip_shape = {1, 8, 8, 0};
   test_case.scales = {1.0f, 2.0f, 2.0f, 1.0f};
   test_case.symbolic_channels = true;
+  test_case.expect_fusion = false;
   RunResizeConcatCase<float>(test_case);
 }
 
-TEST(WebGpuResizeConcatFusionTest, FusesZeroChannelResizeWithSymbolicShape) {
+TEST(WebGpuResizeConcatFusionTest, DoesNotFuseZeroChannelResizeWithSymbolicShape) {
   ResizeConcatCase test_case;
   test_case.x_shape = {1, 4, 4, 0};
   test_case.skip_shape = {1, 8, 8, 4};
   test_case.scales = {1.0f, 2.0f, 2.0f, 1.0f};
   test_case.symbolic_channels = true;
+  test_case.expect_fusion = false;
   RunResizeConcatCase<float>(test_case);
 }
 
-TEST(WebGpuResizeConcatFusionTest, FusesZeroBatchWithSymbolicShape) {
+TEST(WebGpuResizeConcatFusionTest, DoesNotFuseZeroBatchWithSymbolicShape) {
   ResizeConcatCase test_case;
   test_case.x_shape = {0, 4, 4, 8};
   test_case.skip_shape = {0, 8, 8, 4};
   test_case.scales = {1.0f, 2.0f, 2.0f, 1.0f};
   test_case.symbolic_batch = true;
+  test_case.expect_fusion = false;
+  RunResizeConcatCase<float>(test_case);
+}
+
+TEST(WebGpuResizeConcatFusionTest, DoesNotFuseSymbolicDownsamplingWithTightBindings) {
+  ResizeConcatCase test_case;
+  test_case.x_shape = {1, 8, 6, 4};
+  test_case.skip_shape = {1, 4, 3, 4};
+  test_case.scales = {1.0f, 0.5f, 0.5f, 1.0f};
+  test_case.symbolic_channels = true;
+  test_case.max_storage_buffers = 4;
+  test_case.session_max_storage_buffers = 4;
+  test_case.test_max_storage_binding_size = 256;
+  test_case.expect_fusion = false;
   RunResizeConcatCase<float>(test_case);
 }
 
@@ -396,6 +424,30 @@ TEST(WebGpuResizeConcatFusionTest, FusesBatchedDispatchesWhenBindingsExceedLimit
   test_case.scales = {1.0f, 2.0f, 2.0f, 1.0f};
   test_case.extra_skip_count = 3;
   test_case.max_storage_buffers = 4;
+  RunResizeConcatCase<float>(test_case);
+}
+
+TEST(WebGpuResizeConcatFusionTest, DoesNotFuseWhenProviderBindingLimitTooSmall) {
+  ResizeConcatCase test_case;
+  test_case.x_shape = {1, 8, 6, 4};
+  test_case.skip_shape = {1, 4, 3, 4};
+  test_case.scales = {1.0f, 0.5f, 0.5f, 1.0f};
+  test_case.max_storage_buffers = 4;
+  test_case.session_max_storage_buffers = 8;
+  test_case.test_max_storage_binding_size = 256;
+  test_case.expect_fusion = false;
+  RunResizeConcatCase<float>(test_case);
+}
+
+TEST(WebGpuResizeConcatFusionTest, DoesNotFuseWithUnalignedBindingSizeLimit) {
+  ResizeConcatCase test_case;
+  test_case.x_shape = {1, 3, 1, 43};
+  test_case.skip_shape = {1, 1, 1, 22};
+  test_case.scales = {1.0f, 0.5f, 1.0f, 1.0f};
+  test_case.max_storage_buffers = 4;
+  test_case.session_max_storage_buffers = 4;
+  test_case.test_max_storage_binding_size = 260;
+  test_case.expect_fusion = false;
   RunResizeConcatCase<float>(test_case);
 }
 

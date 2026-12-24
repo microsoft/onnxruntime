@@ -82,14 +82,19 @@ uint64_t StorageBufferSegments(const NodeArg& arg, uint64_t max_binding_size) {
   if (!GetShape4(arg, shape, known)) {
     return 1;
   }
-  uint64_t elements = 1;
   for (size_t i = 0; i < shape.size(); ++i) {
-    if (!known[i]) {
-      return 1;
-    }
-    if (shape[i] == 0) {
+    if (known[i] && shape[i] == 0) {
       return 0;
     }
+  }
+  for (size_t i = 0; i < shape.size(); ++i) {
+    if (!known[i]) {
+      // Symbolic dimensions can exceed the binding limit at runtime; treat as unbounded.
+      return std::numeric_limits<uint64_t>::max() / 4;
+    }
+  }
+  uint64_t elements = 1;
+  for (size_t i = 0; i < shape.size(); ++i) {
     if (shape[i] < 0 || elements > std::numeric_limits<uint64_t>::max() / static_cast<uint64_t>(shape[i])) {
       return std::numeric_limits<uint64_t>::max() / 16;
     }
