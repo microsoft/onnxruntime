@@ -772,20 +772,31 @@ const Node* FindEnclosingCpuLoop(const GraphViewer& graph, const IExecutionProvi
 }
 
 #if !defined(ORT_MINIMAL_BUILD)
-// Returns true if every node in `graph`, including the nodes of nested subgraphs, is an ONNX op that the CPU EP has a
-// kernel for. Other domains don't count, because a registered kernel doesn't mean that the CPU EP can run the node: the
-// CPU kernels of some contrib ops reject attributes and inputs that the WebGPU kernels support (e.g. MatMulNBits with
-// bits=2 and a block_size over 256, or GroupQueryAttention with q_norm_weight).
-bool CpuEpCanRun(const Graph& graph, const KernelRegistry& cpu_registry,
-                 const IKernelTypeStrResolver& kernel_type_str_resolver, const logging::Logger& logger) {
+// Returns true if `node` is an ONNX op whose work is about proportional to the size of its inputs and outputs, so that
+// running it on the CPU costs no more than copying them to the GPU and back. Heavier ops, such as MatMul, can be worth
+// the copies. The CPU kernels of these ops also support everything that their registrations match, which is not true of
+// all kernels: ScatterElements, for example, rejects float16 with reduction="add" only when it runs.
+bool IsLightOp(const Node& node) {
+  static const InlinedHashSet<std::string_view> light_ops{
+      "Abs", "Add", "And", "Cast", "Concat", "Div", "Equal", "Exp", "Expand", "Gather", "Greater", "GreaterOrEqual",
+      "Identity", "If", "Less", "LessOrEqual", "Log", "Loop", "Mul", "Neg", "Not", "Or", "Reciprocal", "ReduceMax",
+      "ReduceMean", "ReduceMin", "ReduceSum", "Relu", "Reshape", "Scan", "Shape", "Sigmoid", "Slice", "Sqrt", "Squeeze",
+      "Sub", "Tanh", "Transpose", "Unsqueeze", "Where"};
+  return node.Domain() == kOnnxDomain && light_ops.contains(node.OpType());
+}
+
+// Returns true if every node in `graph`, including the nodes of nested subgraphs, is a light op that the CPU EP has a
+// kernel for.
+bool ShouldRunOnCpuEp(const Graph& graph, const KernelRegistry& cpu_registry,
+                      const IKernelTypeStrResolver& kernel_type_str_resolver, const logging::Logger& logger) {
   for (const auto& node : graph.Nodes()) {
-    if (node.Domain() != kOnnxDomain ||
+    if (!IsLightOp(node) ||
         !KernelRegistry::HasImplementationOf(cpu_registry, node, kCpuExecutionProvider, kernel_type_str_resolver,
                                              logger)) {
       return false;
     }
     for (const auto& subgraph : node.GetSubgraphs()) {
-      if (!CpuEpCanRun(*subgraph, cpu_registry, kernel_type_str_resolver, logger)) {
+      if (!ShouldRunOnCpuEp(*subgraph, cpu_registry, kernel_type_str_resolver, logger)) {
         return false;
       }
     }
@@ -807,8 +818,8 @@ std::vector<std::unique_ptr<ComputeCapability>> WebGpuExecutionProvider::GetCapa
 
   // The CPU EP runs a Loop or Scan that the WebGPU EP has no kernel for, and it runs the body once per iteration.
   // With the body's nodes on the GPU, every iteration copies the body's inputs (the loop state, the slices, and the
-  // outer scope values it reads) to the GPU and its outputs back. Leave such a body to the CPU EP when it can run all
-  // of it.
+  // outer scope values it reads) to the GPU and its outputs back. Leave such a body to the CPU EP when it only has
+  // light ops that the CPU EP can run.
   const Node* cpu_loop = FindEnclosingCpuLoop(graph, kernel_lookup);
   bool leave_to_cpu = false;
 #if !defined(ORT_MINIMAL_BUILD)
@@ -818,7 +829,7 @@ std::vector<std::unique_ptr<ComputeCapability>> WebGpuExecutionProvider::GetCapa
     const auto loop_bodies = cpu_loop->GetSubgraphs();
     leave_to_cpu = std::all_of(loop_bodies.begin(), loop_bodies.end(),
                                [&](const gsl::not_null<const Graph*>& body) {
-                                 return CpuEpCanRun(*body, *cpu_registry, kernel_type_str_resolver, *GetLogger());
+                                 return ShouldRunOnCpuEp(*body, *cpu_registry, kernel_type_str_resolver, *GetLogger());
                                });
   }
 #endif  // !defined(ORT_MINIMAL_BUILD)

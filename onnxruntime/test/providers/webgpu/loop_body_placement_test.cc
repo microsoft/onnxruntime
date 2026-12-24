@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -80,12 +81,12 @@ void AddInitializer(ONNX_NAMESPACE::GraphProto& graph, const std::string& name, 
   tensor->set_raw_data(raw_data);
 }
 
-ONNX_NAMESPACE::ModelProto MakeModel() {
+ONNX_NAMESPACE::ModelProto MakeModel(int64_t opset = 13) {
   ONNX_NAMESPACE::ModelProto model;
   model.set_ir_version(ONNX_NAMESPACE::IR_VERSION);
   auto* onnx_opset = model.add_opset_import();
   onnx_opset->set_domain("");
-  onnx_opset->set_version(13);
+  onnx_opset->set_version(opset);
   auto* ms_opset = model.add_opset_import();
   ms_opset->set_domain(kMSDomain);
   ms_opset->set_version(1);
@@ -177,33 +178,27 @@ std::string BuildLoopWithIfModel(int32_t elem_type, bool sqrt_in_branch = false)
   return Serialize(model);
 }
 
-// A model that runs a Scan whose body is a MatMulNBits with 2-bit weights in blocks of 512. The CPU EP has a
-// MatMulNBits kernel, but the kernel rejects these attributes.
-std::string BuildScanWithContribOpModel() {
-  constexpr int64_t kK = 512, kN = 4, kBlobSize = kK * 2 / 8;
-  constexpr auto kFloat = ONNX_NAMESPACE::TensorProto_DataType_FLOAT;
-  auto model = MakeModel();
+// A model that runs a Scan over X, whose body computes `y` from the slice `x` with the nodes that `build_body` adds.
+std::string BuildScanModel(int32_t elem_type, const std::vector<int64_t>& x_dims, const std::vector<int64_t>& y_dims,
+                           int64_t opset, const std::function<void(ONNX_NAMESPACE::GraphProto&)>& build_body) {
+  auto model = MakeModel(opset);
 
   ONNX_NAMESPACE::GraphProto body;
   body.set_name("body");
-  AddValueInfo(*body.add_input(), "x", kFloat, {1, kK});
-  auto& matmul = AddNode(body, "MatMulNBits", {"x", "B", "scales"}, {"y"});
-  matmul.set_domain(kMSDomain);
-  AddIntAttribute(matmul, "K", kK);
-  AddIntAttribute(matmul, "N", kN);
-  AddIntAttribute(matmul, "bits", 2);
-  AddIntAttribute(matmul, "block_size", kK);
-  AddInitializer(body, "B", ONNX_NAMESPACE::TensorProto_DataType_UINT8, {kN, 1, kBlobSize},
-                 std::string(static_cast<size_t>(kN * kBlobSize), '\x55'));
-  AddInitializer(body, "scales", kFloat, {kN, 1}, std::string(static_cast<size_t>(kN) * sizeof(float), '\0'));
-  AddValueInfo(*body.add_output(), "y", kFloat, {1, kN});
+  AddValueInfo(*body.add_input(), "x", elem_type, x_dims);
+  build_body(body);
+  AddValueInfo(*body.add_output(), "y", elem_type, y_dims);
 
+  auto with_steps = [](std::vector<int64_t> dims) {
+    dims.insert(dims.begin(), kSteps);
+    return dims;
+  };
   auto& graph = *model.mutable_graph();
-  AddValueInfo(*graph.add_input(), "X", kFloat, {kSteps, 1, kK});
+  AddValueInfo(*graph.add_input(), "X", elem_type, with_steps(x_dims));
   auto& scan = AddNode(graph, "Scan", {"X"}, {"Y"});
   AddIntAttribute(scan, "num_scan_inputs", 1);
   AddGraphAttribute(scan, "body", body);
-  AddValueInfo(*graph.add_output(), "Y", kFloat, {kSteps, 1, kN});
+  AddValueInfo(*graph.add_output(), "Y", elem_type, with_steps(y_dims));
   return Serialize(model);
 }
 
@@ -235,6 +230,20 @@ std::vector<std::pair<std::string, std::string>> LoadAndGetBodyPlacement(Inferen
     }
   }
   return placement;
+}
+
+// Checks that a Scan body with a single node of type `op_type` is placed on the WebGPU EP.
+void ExpectScanBodyOnWebGpu(const std::string& op_type, const std::string& model_bytes) {
+  if (DefaultWebGpuExecutionProvider() == nullptr) {
+    GTEST_SKIP() << "WebGPU execution provider is not available.";
+  }
+
+  SessionOptions so;
+  InferenceSessionWrapper session{so, GetEnvironment()};
+  const auto placement = LoadAndGetBodyPlacement(session, model_bytes);
+  ASSERT_EQ(placement.size(), 1u);
+  EXPECT_EQ(placement[0].first, op_type);
+  EXPECT_EQ(placement[0].second, kWebGpuExecutionProvider);
 }
 
 }  // namespace
@@ -353,20 +362,52 @@ TEST(WebGpuLoopBodyPlacementTest, LoopBodyWithoutCpuKernelInNestedIfStaysOnWebGp
   EXPECT_EQ(num_branch_nodes, 2u);
 }
 
-#if !defined(DISABLE_CONTRIB_OPS)
-// The CPU EP's MatMulNBits kernel can't run this node although its registration matches, so leaving the body to the CPU
-// EP would make the session fail to initialize.
-TEST(WebGpuLoopBodyPlacementTest, ScanBodyWithContribOpStaysOnWebGpu) {
-  if (DefaultWebGpuExecutionProvider() == nullptr) {
-    GTEST_SKIP() << "WebGPU execution provider is not available.";
-  }
+// A MatMul can be faster on the GPU even with the copies, so its body stays on the WebGPU EP although the CPU EP has a
+// kernel for it.
+TEST(WebGpuLoopBodyPlacementTest, ScanBodyWithMatMulStaysOnWebGpu) {
+  ExpectScanBodyOnWebGpu("MatMul", BuildScanModel(ONNX_NAMESPACE::TensorProto_DataType_FLOAT, {4, 4}, {4, 4}, 13,
+                                                  [](ONNX_NAMESPACE::GraphProto& body) {
+                                                    AddNode(body, "MatMul", {"x", "x"}, {"y"});
+                                                  }));
+}
 
-  SessionOptions so;
-  InferenceSessionWrapper session{so, GetEnvironment()};
-  const auto placement = LoadAndGetBodyPlacement(session, BuildScanWithContribOpModel());
-  ASSERT_EQ(placement.size(), 1u);
-  EXPECT_EQ(placement[0].first, "MatMulNBits");
-  EXPECT_EQ(placement[0].second, kWebGpuExecutionProvider);
+// The CPU EP's ScatterElements kernel matches this node, but fails when it runs.
+TEST(WebGpuLoopBodyPlacementTest, ScanBodyWithScatterElementsStaysOnWebGpu) {
+  ExpectScanBodyOnWebGpu(
+      "ScatterElements",
+      BuildScanModel(ONNX_NAMESPACE::TensorProto_DataType_FLOAT16, {kWidth}, {kWidth}, 18,
+                     [](ONNX_NAMESPACE::GraphProto& body) {
+                       const std::vector<int64_t> indices{1, 0};
+                       AddInitializer(body, "indices", ONNX_NAMESPACE::TensorProto_DataType_INT64, {kWidth},
+                                      std::string(reinterpret_cast<const char*>(indices.data()),
+                                                  indices.size() * sizeof(int64_t)));
+                       auto& scatter = AddNode(body, "ScatterElements", {"x", "indices", "x"}, {"y"});
+                       auto* reduction = scatter.add_attribute();
+                       reduction->set_name("reduction");
+                       reduction->set_type(ONNX_NAMESPACE::AttributeProto_AttributeType_STRING);
+                       reduction->set_s("add");
+                     }));
+}
+
+#if !defined(DISABLE_CONTRIB_OPS)
+// The CPU EP's MatMulNBits kernel matches this node, but rejects 2-bit weights in blocks of 512 when it is created.
+TEST(WebGpuLoopBodyPlacementTest, ScanBodyWithContribOpStaysOnWebGpu) {
+  constexpr int64_t kK = 512, kN = 4, kBlobSize = kK * 2 / 8;
+  constexpr auto kFloat = ONNX_NAMESPACE::TensorProto_DataType_FLOAT;
+  ExpectScanBodyOnWebGpu(
+      "MatMulNBits",
+      BuildScanModel(kFloat, {1, kK}, {1, kN}, 13, [](ONNX_NAMESPACE::GraphProto& body) {
+        auto& matmul = AddNode(body, "MatMulNBits", {"x", "B", "scales"}, {"y"});
+        matmul.set_domain(kMSDomain);
+        AddIntAttribute(matmul, "K", kK);
+        AddIntAttribute(matmul, "N", kN);
+        AddIntAttribute(matmul, "bits", 2);
+        AddIntAttribute(matmul, "block_size", kK);
+        AddInitializer(body, "B", ONNX_NAMESPACE::TensorProto_DataType_UINT8, {kN, 1, kBlobSize},
+                       std::string(static_cast<size_t>(kN * kBlobSize), '\x55'));
+        AddInitializer(body, "scales", kFloat, {kN, 1},
+                       std::string(static_cast<size_t>(kN) * sizeof(float), '\0'));
+      }));
 }
 #endif  // !defined(DISABLE_CONTRIB_OPS)
 
