@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 #include <functional>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -178,16 +179,18 @@ std::string BuildLoopWithIfModel(int32_t elem_type, bool sqrt_in_branch = false)
   return Serialize(model);
 }
 
-// A model that runs a Scan over X, whose body computes `y` from the slice `x` with the nodes that `build_body` adds.
+// A model that runs a Scan over X, whose body computes `y` from the slice `x` with the nodes that `build_body` adds. `y`
+// has the element type of `x` unless `y_elem_type` is set.
 std::string BuildScanModel(int32_t elem_type, const std::vector<int64_t>& x_dims, const std::vector<int64_t>& y_dims,
-                           int64_t opset, const std::function<void(ONNX_NAMESPACE::GraphProto&)>& build_body) {
+                           int64_t opset, const std::function<void(ONNX_NAMESPACE::GraphProto&)>& build_body,
+                           std::optional<int32_t> y_elem_type = std::nullopt) {
   auto model = MakeModel(opset);
 
   ONNX_NAMESPACE::GraphProto body;
   body.set_name("body");
   AddValueInfo(*body.add_input(), "x", elem_type, x_dims);
   build_body(body);
-  AddValueInfo(*body.add_output(), "y", elem_type, y_dims);
+  AddValueInfo(*body.add_output(), "y", y_elem_type.value_or(elem_type), y_dims);
 
   auto with_steps = [](std::vector<int64_t> dims) {
     dims.insert(dims.begin(), kSteps);
@@ -198,7 +201,7 @@ std::string BuildScanModel(int32_t elem_type, const std::vector<int64_t>& x_dims
   auto& scan = AddNode(graph, "Scan", {"X"}, {"Y"});
   AddIntAttribute(scan, "num_scan_inputs", 1);
   AddGraphAttribute(scan, "body", body);
-  AddValueInfo(*graph.add_output(), "Y", elem_type, with_steps(y_dims));
+  AddValueInfo(*graph.add_output(), "Y", y_elem_type.value_or(elem_type), with_steps(y_dims));
   return Serialize(model);
 }
 
@@ -387,6 +390,19 @@ TEST(WebGpuLoopBodyPlacementTest, ScanBodyWithScatterElementsStaysOnWebGpu) {
                        reduction->set_type(ONNX_NAMESPACE::AttributeProto_AttributeType_STRING);
                        reduction->set_s("add");
                      }));
+}
+
+// The CPU EP's Cast kernel matches this node, but rejects saturate=0 for this target type when it is created.
+TEST(WebGpuLoopBodyPlacementTest, ScanBodyWithUnsaturatedCastStaysOnWebGpu) {
+  constexpr auto kInt32 = ONNX_NAMESPACE::TensorProto_DataType_INT32;
+  ExpectScanBodyOnWebGpu("Cast", BuildScanModel(
+                                     ONNX_NAMESPACE::TensorProto_DataType_FLOAT, {kWidth}, {kWidth}, 19,
+                                     [](ONNX_NAMESPACE::GraphProto& body) {
+                                       auto& cast = AddNode(body, "Cast", {"x"}, {"y"});
+                                       AddIntAttribute(cast, "to", kInt32);
+                                       AddIntAttribute(cast, "saturate", 0);
+                                     },
+                                     kInt32));
 }
 
 #if !defined(DISABLE_CONTRIB_OPS)

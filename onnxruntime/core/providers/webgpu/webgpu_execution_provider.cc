@@ -774,15 +774,27 @@ const Node* FindEnclosingCpuLoop(const GraphViewer& graph, const IExecutionProvi
 #if !defined(ORT_MINIMAL_BUILD)
 // Returns true if `node` is an ONNX op whose work is about proportional to the size of its inputs and outputs, so that
 // running it on the CPU costs no more than copying them to the GPU and back. Heavier ops, such as MatMul, can be worth
-// the copies. The CPU kernels of these ops also support everything that their registrations match, which is not true of
-// all kernels: ScatterElements, for example, rejects float16 with reduction="add" only when it runs.
+// the copies. Except for Cast, the CPU kernels of these ops also support everything that their registrations match, which
+// is not true of all kernels: ScatterElements, for example, rejects float16 with reduction="add" only when it runs.
 bool IsLightOp(const Node& node) {
   static const InlinedHashSet<std::string_view> light_ops{
       "Abs", "Add", "And", "Cast", "Concat", "Div", "Equal", "Exp", "Expand", "Gather", "Greater", "GreaterOrEqual",
       "Identity", "If", "Less", "LessOrEqual", "Log", "Loop", "Mul", "Neg", "Not", "Or", "Reciprocal", "ReduceMax",
       "ReduceMean", "ReduceMin", "ReduceSum", "Relu", "Reshape", "Scan", "Shape", "Sigmoid", "Slice", "Sqrt", "Squeeze",
       "Sub", "Tanh", "Transpose", "Unsqueeze", "Where"};
-  return node.Domain() == kOnnxDomain && light_ops.contains(node.OpType());
+  if (node.Domain() != kOnnxDomain || !light_ops.contains(node.OpType())) {
+    return false;
+  }
+  if (node.OpType() == "Cast") {
+    // For targets other than 8-bit floats, the CPU kernel rejects these attributes unless they have their default
+    // values. The WebGPU kernel ignores them.
+    const auto& attributes = node.GetAttributes();
+    const auto saturate = attributes.find("saturate");
+    const auto round_mode = attributes.find("round_mode");
+    return (saturate == attributes.end() || saturate->second.i() == 1) &&
+           (round_mode == attributes.end() || round_mode->second.s() == "up");
+  }
+  return true;
 }
 
 // Returns true if every node in `graph`, including the nodes of nested subgraphs, is a light op that the CPU EP has a
