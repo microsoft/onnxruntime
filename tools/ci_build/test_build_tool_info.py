@@ -530,6 +530,47 @@ class TestBuildToolInfo(unittest.TestCase):
         with self.assertRaises(KeyError):
             build_tool_info.get_tool_info("unknown")
 
+    def test_windows_long_path_handles_drive_unc_and_extended_paths(self):
+        installer = (
+            Path(__file__).resolve().parents[2] / ".github" / "actions" / "setup-build-tools" / "install_build_tools.py"
+        )
+        cmake = build_tool_info.get_tool_info("cmake", host_os="win32", host_arch="AMD64")
+        vcpkg = build_tool_info.get_tool_info("vcpkg")
+        vcpkg_version = ".".join(str(int(part)) for part in vcpkg.version.split("."))
+        with tempfile.TemporaryDirectory() as temp_dir:
+            cache = Path(temp_dir)
+            cmake_dir = cache / "cmake" / cmake.version / "windows-x86_64"
+            vcpkg_dir = cache / "vcpkg" / vcpkg_version / "windows-x86_64"
+            (cmake_dir / "bin").mkdir(parents=True)
+            vcpkg_dir.mkdir(parents=True)
+            for tool_dir in (cmake_dir, vcpkg_dir):
+                tool_dir.with_suffix(".complete").touch()
+            env = {
+                "RUNNER_OS": "Windows",
+                "RUNNER_TOOL_CACHE": temp_dir,
+                "RUNNER_TEMP": temp_dir,
+                "INSTALL_CCACHE": "false",
+                "DISABLE_TERRAPIN": "true",
+                "GITHUB_PATH": str(cache / "path"),
+                "GITHUB_ENV": str(cache / "env"),
+            }
+            with (
+                patch.dict(os.environ, env),
+                patch.object(sys, "path", sys.path.copy()),
+                patch.object(sys.stdout, "reconfigure"),
+                patch("platform.machine", return_value="AMD64"),
+                patch("subprocess.run"),
+                patch("urllib.request.urlopen", side_effect=AssertionError("Expected a cache hit")),
+            ):
+                ns = runpy.run_path(str(installer), run_name="install_build_tools_test")
+
+            long_path = ns["long_path"]
+            with patch("os.path.abspath", side_effect=lambda p: str(p)):
+                self.assertEqual(str(long_path(r"C:\hostedtoolcache\vcpkg")), r"\\?\C:\hostedtoolcache\vcpkg")
+                self.assertEqual(str(long_path(r"\\server\share\vcpkg")), r"\\?\UNC\server\share\vcpkg")
+                self.assertEqual(str(long_path(r"\\?\C:\already\extended")), r"\\?\C:\already\extended")
+                self.assertEqual(str(long_path(r"\\.\pipe\test")), r"\\.\pipe\test")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1938,13 +1938,14 @@ WebGpuContext& WebGpuContextFactory::CreateContextImpl(const WebGpuContextConfig
   // or a lost/errored device, recreate it so later sessions requesting different limits/modes do not
   // silently inherit a mismatched or unhealthy context.
   if (it != contexts_->end() && context_id == 0 && it->second.ref_count == 0) {
+    // An idle context 0 can only remain in contexts_ when preserve_device_ is already true;
+    // keep it preserved on matching reuse (even if a subsequent caller omits preserveDevice)
+    // and recreate it if creation-time options differ or the device was lost/errored.
     const bool config_matches = CanReuseIdleDefaultContext(it->second.creation_config, config);
     const bool device_healthy = !it->second.context->HasDevice() || it->second.context->CheckDeviceStatus().IsOK();
     if (!config_matches || !device_healthy) {
       contexts_->erase(it);
       it = contexts_->end();
-    } else if (config.preserve_device) {
-      it->second.context->preserve_device_ = true;
     }
   }
 

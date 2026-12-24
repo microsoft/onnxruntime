@@ -3516,6 +3516,20 @@ TEST(WebGpuContextTest, PreservedDefaultContextReusesMatchingConfigAndRecreatesO
       EXPECT_EQ(webgpu::WebGpuContextFactory::GetContext(0).Device().Get(), first_device.Get());
     }
 
+    // Idle preserved context whose Dawn device was lost/destroyed must be recreated even when
+    // creation-time config matches.
+    first_device.Destroy();
+    wgpu::Device recovered_device;
+    {
+      auto recovered_ep = WebGpuProviderFactoryCreator::Create(base_options)->CreateProvider();
+      ASSERT_NE(recovered_ep, nullptr);
+      const auto& recovered_context = webgpu::WebGpuContextFactory::GetContext(0);
+      recovered_device = recovered_context.Device();
+      EXPECT_NE(recovered_device.Get(), nullptr);
+      EXPECT_NE(recovered_device.Get(), first_device.Get());
+      EXPECT_STATUS_OK(recovered_context.CheckDeviceStatus());
+    }
+
     // Idle preserved context with a different creation-time limit/mode must be recreated.
     {
       ConfigOptions custom_options;
@@ -3525,7 +3539,7 @@ TEST(WebGpuContextTest, PreservedDefaultContextReusesMatchingConfigAndRecreatesO
       auto custom_ep = WebGpuProviderFactoryCreator::Create(custom_options)->CreateProvider();
       ASSERT_NE(custom_ep, nullptr);
       const auto& custom_context = webgpu::WebGpuContextFactory::GetContext(0);
-      EXPECT_NE(custom_context.Device().Get(), first_device.Get());
+      EXPECT_NE(custom_context.Device().Get(), recovered_device.Get());
       EXPECT_EQ(custom_context.ValidationMode(), webgpu::ValidationMode::Full);
       EXPECT_EQ(custom_context.DeviceLimits().maxStorageBuffersPerShaderStage, 8u);
     }
@@ -3547,6 +3561,7 @@ TEST(WebGpuContextTest, PreservedDefaultContextReusesMatchingConfigAndRecreatesO
       EXPECT_NE(webgpu::WebGpuContextFactory::GetContext(0).Device().Get(), nullptr);
     }
 
+    recovered_device = nullptr;
     first_device = nullptr;
   });
 }
