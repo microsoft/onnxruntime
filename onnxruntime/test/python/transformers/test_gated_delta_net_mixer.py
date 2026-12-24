@@ -586,6 +586,11 @@ class TestGatedDeltaNetMixer(unittest.TestCase):
             output, state = _numpy_reference(geo, feeds, TensorProto.FLOAT16, False, "silu")
             np.testing.assert_allclose(got["output_f32"], output, rtol=2e-2, atol=2e-2)
             np.testing.assert_allclose(got["present_recurrent_state"], state, rtol=1e-3, atol=1e-4)
+        with self.subTest(case="long prompt"):
+            # From 1024 tokens on, some devices split the chunked recurrence into kernels that read the packed convolution
+            # output in place.
+            for elem_type in (TensorProto.BFLOAT16, TensorProto.FLOAT16):
+                self._compare(_Geometry(2, 6), 1, 1088, elem_type, 0, True, "sigmoid", with_bias=False)
         with self.subTest(case="head size 64"):
             self._compare(_Geometry(2, 4, head_size=64), 2, 5, TensorProto.FLOAT16, 7, True, "silu", True)
         with self.subTest(case="float"):
