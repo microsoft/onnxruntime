@@ -4156,6 +4156,16 @@ Status InferenceSession::RunImpl(const RunOptions& run_options,
       }
 #endif  // !defined(ORT_MINIMAL_BUILD)
 
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+      // Declare before ProvidersStopGuard and DeviceStreamCollectionHolder so on
+      // exceptional exits provider OnRunEnd and run-stream synchronization finish
+      // before any retained device feeds are destroyed.
+      InlinedHashMap<size_t, OrtValue>* retained_feeds = nullptr;
+      InlinedVector<OrtValue> prepared_feeds;
+      InlinedVector<LoraFeedCopy> pending_copies;
+      InlinedHashMap<size_t, OrtValue> retained_device_feeds;
+#endif  // !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+
 #if !defined(ORT_MINIMAL_BUILD) || defined(ORT_EXTENDED_MINIMAL_BUILD)
       // Exact-once scoped cleanup for every provider whose OnRunStart succeeded (v3 Section 5.1 / F2).
       // It must be in place before any provider starts: when a later provider throws from OnRunStart, unwinding
@@ -4248,17 +4258,57 @@ Status InferenceSession::RunImpl(const RunOptions& run_options,
       session_state_->IncrementGraphExecutionCounter();
 #endif
 
-#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
-      // Declare before device_stream_collection_holder so any stream cleanup on
-      // early exit finishes before cached/retained device feeds are released.
-      InlinedHashMap<size_t, OrtValue>* retained_feeds = nullptr;
-      InlinedVector<OrtValue> prepared_feeds;
-      InlinedVector<LoraFeedCopy> pending_copies;
-      InlinedHashMap<size_t, OrtValue> retained_device_feeds;
-#endif  // !defined(ORT_DISABLE_LORA_INPUT_CACHE)
-
 #ifdef ORT_ENABLE_STREAM
       DeviceStreamCollectionHolder device_stream_collection_holder(session_state_.get());
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+      bool streams_cleaned_up = false;
+      auto cleanup_streams_once = [&]() noexcept {
+        if (streams_cleaned_up) return;
+        streams_cleaned_up = true;
+        DeviceStreamCollection* device_stream_collection = device_stream_collection_holder.p_.get();
+        if (device_stream_collection) {
+          const bool sync_execution_provider =
+              run_options.config_options.GetConfigOrDefault(
+                  kOrtRunOptionsConfigDisableSynchronizeExecutionProviders, "0") == "0";
+          ORT_TRY {
+            ORT_CHECK_AND_SET_RETVAL(device_stream_collection->CleanUp(sync_execution_provider));
+          }
+          ORT_CATCH(const std::exception& ex) {
+            ORT_HANDLE_EXCEPTION([&]() {
+              if (retval.IsOK()) {
+                retval = Status(common::ONNXRUNTIME, common::FAIL, ex.what());
+              }
+            });
+          }
+          ORT_CATCH(...) {
+            if (retval.IsOK()) {
+              retval = Status(common::ONNXRUNTIME, common::RUNTIME_EXCEPTION,
+                              "Exception in DeviceStreamCollection::CleanUp()");
+            }
+          }
+        }
+      };
+      // On exceptional exit, finish provider OnRunEnd (if not already done) before
+      // synchronizing/cleaning up streams, and complete both before retained feeds
+      // (declared earlier) are destroyed.
+      struct StreamCleanupGuard {
+        decltype(cleanup_streams_once)& cleanup_streams;
+#if !defined(ORT_MINIMAL_BUILD) || defined(ORT_EXTENDED_MINIMAL_BUILD)
+        decltype(stop_providers_once)& stop_providers;
+#endif
+        ~StreamCleanupGuard() {
+#if !defined(ORT_MINIMAL_BUILD) || defined(ORT_EXTENDED_MINIMAL_BUILD)
+          stop_providers(false);
+#endif
+          cleanup_streams();
+        }
+      } stream_cleanup_guard{cleanup_streams_once
+#if !defined(ORT_MINIMAL_BUILD) || defined(ORT_EXTENDED_MINIMAL_BUILD)
+                             ,
+                             stop_providers_once
+#endif
+      };
+#endif  // !defined(ORT_DISABLE_LORA_INPUT_CACHE)
       if (run_options.sync_stream != nullptr) {
         if (session_options_.execution_mode != ExecutionMode::ORT_SEQUENTIAL) {
           // XXX: Not tested in Parallel execution mode and disabled at this time.
@@ -4335,11 +4385,15 @@ Status InferenceSession::RunImpl(const RunOptions& run_options,
       // EP is still inside its capture window.
       // Graph capture, if any, ends when xp->OnRunEnd() returns above, so it is safe here.
 #ifdef ORT_ENABLE_STREAM
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+      cleanup_streams_once();
+#else
       DeviceStreamCollection* device_stream_collection = device_stream_collection_holder.p_.get();
       if (device_stream_collection) {
         bool sync_execution_provider = run_options.config_options.GetConfigOrDefault(kOrtRunOptionsConfigDisableSynchronizeExecutionProviders, "0") == "0";
         ORT_CHECK_AND_SET_RETVAL(device_stream_collection->CleanUp(sync_execution_provider));
       }
+#endif
 #endif
 #if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
       if (retval.IsOK() && !run_options.terminate && retained_feeds) {
