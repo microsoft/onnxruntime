@@ -772,11 +772,15 @@ const Node* FindEnclosingCpuLoop(const GraphViewer& graph, const IExecutionProvi
 }
 
 #if !defined(ORT_MINIMAL_BUILD)
-// Returns true if the CPU EP has a kernel for every node in `graph`, including the nodes of nested subgraphs.
+// Returns true if every node in `graph`, including the nodes of nested subgraphs, is an ONNX op that the CPU EP has a
+// kernel for. Other domains don't count, because a registered kernel doesn't mean that the CPU EP can run the node: the
+// CPU kernels of some contrib ops reject attributes and inputs that the WebGPU kernels support (e.g. MatMulNBits with
+// bits=2 and a block_size over 256, or GroupQueryAttention with q_norm_weight).
 bool CpuEpCanRun(const Graph& graph, const KernelRegistry& cpu_registry,
                  const IKernelTypeStrResolver& kernel_type_str_resolver, const logging::Logger& logger) {
   for (const auto& node : graph.Nodes()) {
-    if (!KernelRegistry::HasImplementationOf(cpu_registry, node, kCpuExecutionProvider, kernel_type_str_resolver,
+    if (node.Domain() != kOnnxDomain ||
+        !KernelRegistry::HasImplementationOf(cpu_registry, node, kCpuExecutionProvider, kernel_type_str_resolver,
                                              logger)) {
       return false;
     }
@@ -803,8 +807,8 @@ std::vector<std::unique_ptr<ComputeCapability>> WebGpuExecutionProvider::GetCapa
 
   // The CPU EP runs a Loop or Scan that the WebGPU EP has no kernel for, and it runs the body once per iteration.
   // With the body's nodes on the GPU, every iteration copies the body's inputs (the loop state, the slices, and the
-  // outer scope values it reads) to the GPU and its outputs back. Leave such a body to the CPU EP when it has kernels
-  // for all of it.
+  // outer scope values it reads) to the GPU and its outputs back. Leave such a body to the CPU EP when it can run all
+  // of it.
   const Node* cpu_loop = FindEnclosingCpuLoop(graph, kernel_lookup);
   bool leave_to_cpu = false;
 #if !defined(ORT_MINIMAL_BUILD)

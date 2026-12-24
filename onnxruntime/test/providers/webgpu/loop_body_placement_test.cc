@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -18,6 +19,9 @@
 #include "test/util/include/default_providers.h"
 #include "test/util/include/inference_session_wrapper.h"
 
+// Building a graph and assigning its nodes to EPs needs a full build.
+#if !defined(ORT_MINIMAL_BUILD)
+
 namespace onnxruntime {
 namespace test {
 namespace {
@@ -30,8 +34,9 @@ void AddValueInfo(ONNX_NAMESPACE::ValueInfoProto& info, const std::string& name,
   info.set_name(name);
   auto* tensor_type = info.mutable_type()->mutable_tensor_type();
   tensor_type->set_elem_type(elem_type);
+  auto* shape = tensor_type->mutable_shape();  // A scalar has a shape without dimensions.
   for (int64_t dim : dims) {
-    tensor_type->mutable_shape()->add_dim()->set_dim_value(dim);
+    shape->add_dim()->set_dim_value(dim);
   }
 }
 
@@ -49,15 +54,56 @@ ONNX_NAMESPACE::NodeProto& AddNode(ONNX_NAMESPACE::GraphProto& graph, const std:
   return node;
 }
 
+void AddIntAttribute(ONNX_NAMESPACE::NodeProto& node, const std::string& name, int64_t value) {
+  auto* attribute = node.add_attribute();
+  attribute->set_name(name);
+  attribute->set_type(ONNX_NAMESPACE::AttributeProto_AttributeType_INT);
+  attribute->set_i(value);
+}
+
+void AddGraphAttribute(ONNX_NAMESPACE::NodeProto& node, const std::string& name,
+                       const ONNX_NAMESPACE::GraphProto& graph) {
+  auto* attribute = node.add_attribute();
+  attribute->set_name(name);
+  attribute->set_type(ONNX_NAMESPACE::AttributeProto_AttributeType_GRAPH);
+  *attribute->mutable_g() = graph;
+}
+
+void AddInitializer(ONNX_NAMESPACE::GraphProto& graph, const std::string& name, int32_t elem_type,
+                    const std::vector<int64_t>& dims, const std::string& raw_data) {
+  auto* tensor = graph.add_initializer();
+  tensor->set_name(name);
+  tensor->set_data_type(elem_type);
+  for (int64_t dim : dims) {
+    tensor->add_dims(dim);
+  }
+  tensor->set_raw_data(raw_data);
+}
+
+ONNX_NAMESPACE::ModelProto MakeModel() {
+  ONNX_NAMESPACE::ModelProto model;
+  model.set_ir_version(ONNX_NAMESPACE::IR_VERSION);
+  auto* onnx_opset = model.add_opset_import();
+  onnx_opset->set_domain("");
+  onnx_opset->set_version(13);
+  auto* ms_opset = model.add_opset_import();
+  ms_opset->set_domain(kMSDomain);
+  ms_opset->set_version(1);
+  model.mutable_graph()->set_name("main");
+  return model;
+}
+
+std::string Serialize(const ONNX_NAMESPACE::ModelProto& model) {
+  std::string bytes;
+  EXPECT_TRUE(model.SerializeToString(&bytes));
+  return bytes;
+}
+
 // A model that runs a Scan over the rows of `X * X`, summing them in its state `s` (`s = s + x`) and emitting
 // `y = s * s` per row, or `y = sqrt(s)` with `sqrt_output`. The Mul in front gives the Scan an input produced on the
 // GPU.
 std::string BuildScanModel(int32_t elem_type, bool sqrt_output = false) {
-  ONNX_NAMESPACE::ModelProto model;
-  model.set_ir_version(ONNX_NAMESPACE::IR_VERSION);
-  auto* opset = model.add_opset_import();
-  opset->set_domain("");
-  opset->set_version(13);
+  auto model = MakeModel();
 
   ONNX_NAMESPACE::GraphProto body;
   body.set_name("body");
@@ -73,42 +119,119 @@ std::string BuildScanModel(int32_t elem_type, bool sqrt_output = false) {
   AddValueInfo(*body.add_output(), "y", elem_type, {kWidth});
 
   auto& graph = *model.mutable_graph();
-  graph.set_name("main");
   AddValueInfo(*graph.add_input(), "X", elem_type, {kSteps, kWidth});
   AddValueInfo(*graph.add_input(), "S0", elem_type, {kWidth});
   AddNode(graph, "Mul", {"X", "X"}, {"X2"});
   auto& scan = AddNode(graph, "Scan", {"S0", "X2"}, {"S", "Y"});
-  auto* num_scan_inputs = scan.add_attribute();
-  num_scan_inputs->set_name("num_scan_inputs");
-  num_scan_inputs->set_type(ONNX_NAMESPACE::AttributeProto_AttributeType_INT);
-  num_scan_inputs->set_i(1);
-  auto* body_attribute = scan.add_attribute();
-  body_attribute->set_name("body");
-  body_attribute->set_type(ONNX_NAMESPACE::AttributeProto_AttributeType_GRAPH);
-  *body_attribute->mutable_g() = body;
+  AddIntAttribute(scan, "num_scan_inputs", 1);
+  AddGraphAttribute(scan, "body", body);
   AddValueInfo(*graph.add_output(), "S", elem_type, {kWidth});
   AddValueInfo(*graph.add_output(), "Y", elem_type, {kSteps, kWidth});
 
-  std::string bytes;
-  EXPECT_TRUE(model.SerializeToString(&bytes));
-  return bytes;
+  return Serialize(model);
 }
 
-// Loads `model_bytes` with the WebGPU EP and returns the EP of each node in the Scan's body.
-std::vector<std::string> LoadAndGetBodyPlacement(InferenceSessionWrapper& session, const std::string& model_bytes) {
-  std::vector<std::string> placement;
+// A model that runs a Loop for kSteps iterations with the state `s`. Each iteration runs an If whose branches compute
+// `s = s * x` or `s = s + x` with an operand `x` from the outer scope. With `sqrt_in_branch`, the else branch computes
+// `s = sqrt(s)` instead. The Mul in front of the Loop produces `x` on the GPU.
+std::string BuildLoopWithIfModel(int32_t elem_type, bool sqrt_in_branch = false) {
+  auto model = MakeModel();
+
+  ONNX_NAMESPACE::GraphProto then_branch;
+  then_branch.set_name("then_branch");
+  AddNode(then_branch, "Mul", {"s", "X2"}, {"s_then"});
+  AddValueInfo(*then_branch.add_output(), "s_then", elem_type, {kWidth});
+
+  ONNX_NAMESPACE::GraphProto else_branch;
+  else_branch.set_name("else_branch");
+  if (sqrt_in_branch) {
+    AddNode(else_branch, "Sqrt", {"s"}, {"s_else"});
+  } else {
+    AddNode(else_branch, "Add", {"s", "X2"}, {"s_else"});
+  }
+  AddValueInfo(*else_branch.add_output(), "s_else", elem_type, {kWidth});
+
+  ONNX_NAMESPACE::GraphProto body;
+  body.set_name("body");
+  AddValueInfo(*body.add_input(), "i", ONNX_NAMESPACE::TensorProto_DataType_INT64, {});
+  AddValueInfo(*body.add_input(), "cond_in", ONNX_NAMESPACE::TensorProto_DataType_BOOL, {});
+  AddValueInfo(*body.add_input(), "s", elem_type, {kWidth});
+  AddNode(body, "Identity", {"cond_in"}, {"cond_out"});
+  auto& if_node = AddNode(body, "If", {"multiply"}, {"s_next"});
+  AddGraphAttribute(if_node, "then_branch", then_branch);
+  AddGraphAttribute(if_node, "else_branch", else_branch);
+  AddValueInfo(*body.add_output(), "cond_out", ONNX_NAMESPACE::TensorProto_DataType_BOOL, {});
+  AddValueInfo(*body.add_output(), "s_next", elem_type, {kWidth});
+
+  auto& graph = *model.mutable_graph();
+  AddValueInfo(*graph.add_input(), "X", elem_type, {kWidth});
+  AddValueInfo(*graph.add_input(), "S0", elem_type, {kWidth});
+  AddValueInfo(*graph.add_input(), "multiply", ONNX_NAMESPACE::TensorProto_DataType_BOOL, {});
+  const int64_t steps = kSteps;
+  AddInitializer(graph, "steps", ONNX_NAMESPACE::TensorProto_DataType_INT64, {},
+                 std::string(reinterpret_cast<const char*>(&steps), sizeof(steps)));
+  AddNode(graph, "Mul", {"X", "X"}, {"X2"});
+  auto& loop = AddNode(graph, "Loop", {"steps", "", "S0"}, {"S"});
+  AddGraphAttribute(loop, "body", body);
+  AddValueInfo(*graph.add_output(), "S", elem_type, {kWidth});
+  return Serialize(model);
+}
+
+// A model that runs a Scan whose body is a MatMulNBits with 2-bit weights in blocks of 512. The CPU EP has a
+// MatMulNBits kernel, but the kernel rejects these attributes.
+std::string BuildScanWithContribOpModel() {
+  constexpr int64_t kK = 512, kN = 4, kBlobSize = kK * 2 / 8;
+  constexpr auto kFloat = ONNX_NAMESPACE::TensorProto_DataType_FLOAT;
+  auto model = MakeModel();
+
+  ONNX_NAMESPACE::GraphProto body;
+  body.set_name("body");
+  AddValueInfo(*body.add_input(), "x", kFloat, {1, kK});
+  auto& matmul = AddNode(body, "MatMulNBits", {"x", "B", "scales"}, {"y"});
+  matmul.set_domain(kMSDomain);
+  AddIntAttribute(matmul, "K", kK);
+  AddIntAttribute(matmul, "N", kN);
+  AddIntAttribute(matmul, "bits", 2);
+  AddIntAttribute(matmul, "block_size", kK);
+  AddInitializer(body, "B", ONNX_NAMESPACE::TensorProto_DataType_UINT8, {kN, 1, kBlobSize},
+                 std::string(static_cast<size_t>(kN * kBlobSize), '\x55'));
+  AddInitializer(body, "scales", kFloat, {kN, 1}, std::string(static_cast<size_t>(kN) * sizeof(float), '\0'));
+  AddValueInfo(*body.add_output(), "y", kFloat, {1, kN});
+
+  auto& graph = *model.mutable_graph();
+  AddValueInfo(*graph.add_input(), "X", kFloat, {kSteps, 1, kK});
+  auto& scan = AddNode(graph, "Scan", {"X"}, {"Y"});
+  AddIntAttribute(scan, "num_scan_inputs", 1);
+  AddGraphAttribute(scan, "body", body);
+  AddValueInfo(*graph.add_output(), "Y", kFloat, {kSteps, 1, kN});
+  return Serialize(model);
+}
+
+// Adds the op type and EP of each node in `graph` and its nested subgraphs to `placement`.
+void CollectPlacement(const Graph& graph, std::vector<std::pair<std::string, std::string>>& placement) {
+  for (const auto& node : graph.Nodes()) {
+    placement.emplace_back(node.OpType(), node.GetExecutionProviderType());
+    for (const auto& subgraph : node.GetSubgraphs()) {
+      CollectPlacement(*subgraph, placement);
+    }
+  }
+}
+
+// Loads `model_bytes` with the WebGPU EP and returns the op type and EP of each node in the body of its Loop or Scan,
+// including the nodes of nested subgraphs.
+std::vector<std::pair<std::string, std::string>> LoadAndGetBodyPlacement(InferenceSessionWrapper& session,
+                                                                         const std::string& model_bytes) {
+  std::vector<std::pair<std::string, std::string>> placement;
   EXPECT_STATUS_OK(session.RegisterExecutionProvider(DefaultWebGpuExecutionProvider()));
   EXPECT_STATUS_OK(session.Load(model_bytes.data(), static_cast<int>(model_bytes.size())));
   EXPECT_STATUS_OK(session.Initialize());
   for (const auto& node : session.GetGraph().Nodes()) {
-    if (node.OpType() != "Scan") {
+    if (node.OpType() != "Loop" && node.OpType() != "Scan") {
       continue;
     }
     EXPECT_EQ(node.GetExecutionProviderType(), kCpuExecutionProvider);
     for (const auto& body : node.GetSubgraphs()) {
-      for (const auto& body_node : body->Nodes()) {
-        placement.push_back(body_node.GetExecutionProviderType());
-      }
+      CollectPlacement(*body, placement);
     }
   }
   return placement;
@@ -127,8 +250,8 @@ TEST(WebGpuLoopBodyPlacementTest, ScanBodyRunsOnCpu) {
   InferenceSessionWrapper session{so, GetEnvironment()};
   const auto placement = LoadAndGetBodyPlacement(session, BuildScanModel(ONNX_NAMESPACE::TensorProto_DataType_FLOAT));
   ASSERT_EQ(placement.size(), 2u);
-  for (const auto& ep : placement) {
-    EXPECT_EQ(ep, kCpuExecutionProvider);
+  for (const auto& [op_type, ep] : placement) {
+    EXPECT_EQ(ep, kCpuExecutionProvider) << op_type;
   }
 
   // The Mul in front of the Scan stays on the GPU.
@@ -168,10 +291,86 @@ TEST(WebGpuLoopBodyPlacementTest, ScanBodyWithoutCpuKernelsStaysOnWebGpu) {
   const auto placement =
       LoadAndGetBodyPlacement(session, BuildScanModel(ONNX_NAMESPACE::TensorProto_DataType_FLOAT16, true));
   ASSERT_EQ(placement.size(), 2u);
-  for (const auto& ep : placement) {
-    EXPECT_EQ(ep, kWebGpuExecutionProvider);
+  for (const auto& [op_type, ep] : placement) {
+    EXPECT_EQ(ep, kWebGpuExecutionProvider) << op_type;
   }
 }
 
+// The CPU EP runs Loop too. Its body is left to the CPU EP together with the branches of an If inside it, which the
+// WebGPU EP is asked about separately.
+TEST(WebGpuLoopBodyPlacementTest, LoopBodyWithNestedIfRunsOnCpu) {
+  if (DefaultWebGpuExecutionProvider() == nullptr) {
+    GTEST_SKIP() << "WebGPU execution provider is not available.";
+  }
+
+  SessionOptions so;
+  InferenceSessionWrapper session{so, GetEnvironment()};
+  const auto placement =
+      LoadAndGetBodyPlacement(session, BuildLoopWithIfModel(ONNX_NAMESPACE::TensorProto_DataType_FLOAT));
+  size_t num_branch_nodes = 0;
+  for (const auto& [op_type, ep] : placement) {
+    EXPECT_EQ(ep, kCpuExecutionProvider) << op_type;
+    num_branch_nodes += op_type == "Mul" || op_type == "Add";
+  }
+  EXPECT_EQ(num_branch_nodes, 2u);
+
+  auto allocator = TestCPUExecutionProvider()->CreatePreferredAllocators()[0];
+  OrtValue x;
+  OrtValue s0;
+  CreateMLValue<float>(allocator, {kWidth}, {1.f, 2.f}, &x);
+  CreateMLValue<float>(allocator, {kWidth}, {3.f, 5.f}, &s0);
+  for (bool multiply : {true, false}) {
+    OrtValue cond;
+    CreateMLValue<bool>(allocator, {}, {multiply}, &cond);
+    std::vector<OrtValue> fetches;
+    const std::vector<std::string> output_names{"S"};
+    ASSERT_STATUS_OK(session.Run(RunOptions{}, NameMLValMap{{"X", x}, {"S0", s0}, {"multiply", cond}}, output_names,
+                                 &fetches));
+    // X * X is [1, 4]. Three steps give S0 * [1, 64] or S0 + [3, 12].
+    const std::vector<float> expected = multiply ? std::vector<float>{3.f, 320.f} : std::vector<float>{6.f, 17.f};
+    const auto s = fetches[0].Get<Tensor>().DataAsSpan<float>();
+    EXPECT_EQ(std::vector<float>(s.begin(), s.end()), expected);
+  }
+}
+
+// One node in a branch of the nested If that the CPU EP has no kernel for keeps the whole body on the WebGPU EP.
+TEST(WebGpuLoopBodyPlacementTest, LoopBodyWithoutCpuKernelInNestedIfStaysOnWebGpu) {
+  if (DefaultWebGpuExecutionProvider() == nullptr) {
+    GTEST_SKIP() << "WebGPU execution provider is not available.";
+  }
+
+  SessionOptions so;
+  InferenceSessionWrapper session{so, GetEnvironment()};
+  const auto placement =
+      LoadAndGetBodyPlacement(session, BuildLoopWithIfModel(ONNX_NAMESPACE::TensorProto_DataType_FLOAT16, true));
+  size_t num_branch_nodes = 0;
+  for (const auto& [op_type, ep] : placement) {
+    if (op_type == "Mul" || op_type == "Sqrt") {
+      EXPECT_EQ(ep, kWebGpuExecutionProvider) << op_type;
+      ++num_branch_nodes;
+    }
+  }
+  EXPECT_EQ(num_branch_nodes, 2u);
+}
+
+#if !defined(DISABLE_CONTRIB_OPS)
+// The CPU EP's MatMulNBits kernel can't run this node although its registration matches, so leaving the body to the CPU
+// EP would make the session fail to initialize.
+TEST(WebGpuLoopBodyPlacementTest, ScanBodyWithContribOpStaysOnWebGpu) {
+  if (DefaultWebGpuExecutionProvider() == nullptr) {
+    GTEST_SKIP() << "WebGPU execution provider is not available.";
+  }
+
+  SessionOptions so;
+  InferenceSessionWrapper session{so, GetEnvironment()};
+  const auto placement = LoadAndGetBodyPlacement(session, BuildScanWithContribOpModel());
+  ASSERT_EQ(placement.size(), 1u);
+  EXPECT_EQ(placement[0].first, "MatMulNBits");
+  EXPECT_EQ(placement[0].second, kWebGpuExecutionProvider);
+}
+#endif  // !defined(DISABLE_CONTRIB_OPS)
+
 }  // namespace test
 }  // namespace onnxruntime
+
+#endif  // !defined(ORT_MINIMAL_BUILD)
