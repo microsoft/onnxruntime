@@ -268,6 +268,18 @@ TEST(SparsePagedAttention, Cuda_SuppressedCurrentWriteReadsMappedCache) {
   RunCuda(tester);
 }
 
+TEST(SparsePagedAttention, Cuda_ExplicitWriteDoesNotUnmaskUnmappedToken) {
+  if (DefaultCudaExecutionProvider() == nullptr) {
+    GTEST_SKIP() << "CUDA EP not available.";
+  }
+
+  OpTester tester("SparsePagedAttention", 1, kMSDomain);
+  AddSingleTokenPrefix(tester, HalfVector(0.0f), HalfVector(0.0f), HalfVector(2.0f),
+                       {0}, 1, /*past_seqlen=*/0, /*block_id=*/-1, /*slot=*/0);
+  tester.AddOutput<MLFloat16>("output", {1, kHeadSize}, HalfVector(0.0f));
+  RunCuda(tester);
+}
+
 TEST(SparsePagedAttention, Cuda_Int8CurrentTokenUsesQuantizedCacheValue) {
   if (DefaultCudaExecutionProvider() == nullptr) {
     GTEST_SKIP() << "CUDA EP not available.";

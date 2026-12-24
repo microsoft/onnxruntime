@@ -2726,6 +2726,61 @@ common::Status InferenceSession::HasInvalidCombinationOfExecutionProviders() con
   return Status::OK();
 }
 
+// Validates the "ep.enable_weightless_mode" session option before the model is partitioned. Plugin EPs check it again
+// when they are created and when they compile nodes, but those checks don't run if the session uses no plugin EP or
+// compiles no nodes.
+static Status ValidateWeightlessMode(const SessionOptions& session_options) {
+  const std::optional<std::string> weightless_mode_entry =
+      session_options.config_options.GetConfigEntry(kOrtSessionOptionEpEnableWeightlessMode);
+  if (!weightless_mode_entry.has_value()) {
+    return Status::OK();
+  }
+
+  // An explicitly empty value is invalid.
+  OrtWeightlessSupport weightless_mode = OrtWeightlessSupport_NONE;
+  return epctx::ParseWeightlessMode(*weightless_mode_entry, weightless_mode);
+}
+
+#if !defined(ORT_MINIMAL_BUILD)
+// Warns if a model that may depend on the source model is loaded without one. The "external_dependencies" metadata
+// records whether a compiled model depends on the source model: e.g., an EP that loads the initializer data itself in
+// weightless mode OrtWeightlessSupport_ALL needs it, while an EP that lets ORT provide the initializers doesn't. Models
+// without that metadata (e.g., compiled by an earlier version) may depend on the source model if they were compiled
+// with OrtWeightlessSupport_ALL. An EP may still locate the source model via the "onnx_model_filename" EPContext node
+// attribute, so this is not an error.
+static void CheckWeightlessSourceModel(const SessionOptions& session_options, const Model& model,
+                                       const logging::Logger& logger) {
+  const auto& model_metadata = model.MetaData();
+  std::string reason;
+  if (auto it = model_metadata.find(kOrtModelMetadata_ExternalDependencies); it != model_metadata.end()) {
+    const auto dependencies = utils::SplitString(it->second, ";");
+    if (std::find(dependencies.begin(), dependencies.end(), "source_model") == dependencies.end()) {
+      return;
+    }
+    reason = MakeString("The model depends on the source model ('", kOrtModelMetadata_ExternalDependencies,
+                        "' metadata = '", it->second, "')");
+  } else {
+    it = model_metadata.find(kOrtModelMetadata_WeightlessMode);
+    if (it == model_metadata.end() || it->second != std::to_string(static_cast<int>(OrtWeightlessSupport_ALL))) {
+      return;
+    }
+    reason =
+        "The model was compiled with weightless mode OrtWeightlessSupport_ALL, so depending on the EP, it may "
+        "depend on the source model";
+  }
+
+  const bool has_source_model_path =
+      !session_options.config_options.GetConfigOrDefault(kOrtSessionOptionEpContextSourceModelPath, "").empty();
+  const bool has_source_model_buffer = session_options.weightless_source_model_data != nullptr;
+  if (!has_source_model_path && !has_source_model_buffer) {
+    LOGS(logger, WARNING)
+        << reason << ", but neither the '" << kOrtSessionOptionEpContextSourceModelPath
+        << "' session option nor a source model buffer (SessionOptionsSetWeightlessSourceModelBuffer) is set. "
+        << "An EP that needs it will try to locate it via the 'onnx_model_filename' EPContext node attribute.";
+  }
+}
+#endif  // !defined(ORT_MINIMAL_BUILD)
+
 common::Status InferenceSession::Initialize() {
   const auto start_timing = [this]() {
     TimePoint start_time{};
@@ -2778,6 +2833,10 @@ common::Status InferenceSession::Initialize() {
   ORT_TRY {
     ORT_TELEMETRY_CAPTURE_STATUS_BEGIN(status)
     LOGS(*session_logger_, INFO) << "Initializing session.";
+    ORT_RETURN_IF_ERROR(ValidateWeightlessMode(session_options_));
+#if !defined(ORT_MINIMAL_BUILD)
+    CheckWeightlessSourceModel(session_options_, *model_, *session_logger_);
+#endif  // !defined(ORT_MINIMAL_BUILD)
 #if defined(ORT_MINIMAL_BUILD)
     for (const auto& [key, value] : session_options_.config_options.GetConfigOptionsMap()) {
       const std::string_view option = key;
@@ -2926,15 +2985,30 @@ common::Status InferenceSession::Initialize() {
 #endif
 
 #if !defined(DISABLE_EXTERNAL_INITIALIZERS) && !defined(ORT_MINIMAL_BUILD)
+    const bool use_buffers_directly = session_options_.config_options.GetConfigOrDefault(
+                                          kOrtSessionOptionsConfigUseExternalInitializerFileBuffersDirectly, "0") ==
+                                      "1";
     if (!session_options_.external_initializers.empty()) {
-      ORT_RETURN_IF_ERROR_SESSIONID_(graph.InjectExternalInitializedTensors(session_options_.external_initializers));
+      for (auto& [name, value] : session_options_.external_initializers) {
+        const auto& tensor = value.Get<Tensor>();
+        if (tensor.Location().device.Type() != OrtDevice::CPU) {
+#ifdef ENABLE_STRIDED_TENSORS
+          ORT_RETURN_IF_NOT(tensor.IsContiguous(), "External initializer ", name, " must be contiguous.");
+#endif
+          ORT_RETURN_IF_NOT(!tensor.IsDataTypeString(),
+                            "External initializer ", name, " cannot be a device string tensor.");
+          // Graph optimizers and shape inference require host-readable initializer data.
+          Tensor cpu_tensor(tensor.DataType(), tensor.Shape(), CPUAllocator::DefaultInstance());
+          ORT_RETURN_IF_ERROR_SESSIONID_(data_transfer_mgr_.CopyTensor(tensor, cpu_tensor));
+          Tensor::InitOrtValue(std::move(cpu_tensor), value);
+        }
+      }
+      ORT_RETURN_IF_ERROR_SESSIONID_(
+          graph.InjectExternalInitializedTensors(session_options_.external_initializers, use_buffers_directly));
       InlinedHashMap<std::string, OrtValue>{}.swap(session_options_.external_initializers);
     }
 
     if (!session_options_.external_initializer_files_mmap.empty()) {
-      const bool use_buffers_directly = session_options_.config_options.GetConfigOrDefault(
-                                            kOrtSessionOptionsConfigUseExternalInitializerFileBuffersDirectly, "0") ==
-                                        "1";
       ORT_RETURN_IF_ERROR_SESSIONID_(
           graph.InjectExternalInitializersFromFilesInMemory(session_options_.external_initializer_files_mmap,
                                                             use_buffers_directly));
@@ -3405,8 +3479,8 @@ const ExternalDataLoaderManager& InferenceSession::GetExternalDataLoaderManager(
   return external_data_loader_mgr_;
 }
 
-common::Status InferenceSession::CheckShapes(const std::string& input_output_name, const TensorShape& input_output_shape,
-                                             const TensorShape& expected_shape, const char* input_output_moniker) const {
+static common::Status CheckShapes(const std::string& input_output_name, const TensorShape& input_output_shape,
+                                  const TensorShape& expected_shape, const char* input_output_moniker) {
   const auto shape_size = input_output_shape.NumDimensions();
   const auto expected_shape_size = expected_shape.NumDimensions();
   if (shape_size != expected_shape_size) {
@@ -3450,10 +3524,12 @@ static common::Status CheckTypes(MLDataType actual, MLDataType expected, const s
                          DataTypeImpl::ToString(expected), "))");
 }
 
-common::Status InferenceSession::ValidateInputsOutputs(gsl::span<const std::string> names,
-                                                       gsl::span<const OrtValue> feeds_fetches,
-                                                       const InputOutputDefMetaMap& input_output_meta_map,
-                                                       ArgType arg_type) const {
+static common::Status ValidateInputsOutputs(gsl::span<const std::string> names,
+                                            gsl::span<const OrtValue> feeds_fetches,
+                                            const InputOutputDefMetaMap& input_output_meta_map,
+                                            ArgType arg_type,
+                                            [[maybe_unused]] const SessionState& session_state,
+                                            uint32_t session_id) {
   ORT_ENFORCE(arg_type == ArgType::kInput || arg_type == ArgType::kOutput, "Valid values kInput, kOutput");
 
   const bool is_inputs = arg_type == ArgType::kInput;
@@ -3462,10 +3538,10 @@ common::Status InferenceSession::ValidateInputsOutputs(gsl::span<const std::stri
   const char* const feed_fetches_moniker = is_inputs ? "feed" : "fetch";
 
 #if !defined(DISABLE_SPARSE_TENSORS)
-  auto is_sparse_initializer = [this](const std::string& name) -> bool {
+  auto is_sparse_initializer = [&session_state](const std::string& name) -> bool {
     int idx = -1;
-    if (session_state_->GetOrtValueNameIdxMap().GetIdx(name, idx).IsOK()) {
-      return session_state_->IsSparseInitializer(idx);
+    if (session_state.GetOrtValueNameIdxMap().GetIdx(name, idx).IsOK()) {
+      return session_state.IsSparseInitializer(idx);
     }
     return false;
   };
@@ -3515,8 +3591,9 @@ common::Status InferenceSession::ValidateInputsOutputs(gsl::span<const std::stri
 #endif
 
       const auto& input_output_tensor = input_output_ml_value.Get<Tensor>();
-      ORT_RETURN_IF_ERROR_SESSIONID_(CheckTypes(input_output_tensor.DataType(),
-                                                expected_element_type, "tensor", input_output_moniker));
+      ORT_RETURN_IF_ERROR_SESSIONID(CheckTypes(input_output_tensor.DataType(),
+                                               expected_element_type, "tensor", input_output_moniker),
+                                    session_id);
 
       // check for shape
       const auto& opt_shape = iter->second.tensor_shape;
@@ -3527,7 +3604,7 @@ common::Status InferenceSession::ValidateInputsOutputs(gsl::span<const std::stri
             std::all_of(opt_shape->GetDims().begin(), opt_shape->GetDims().end(),
                         [](int64_t dimension) { return dimension < 0 || dimension == 1; });
         if (!scalar_single_element_output_compatibility) {
-          ORT_RETURN_IF_ERROR_SESSIONID_(CheckShapes(name, actual_shape, *opt_shape, input_output_moniker));
+          ORT_RETURN_IF_ERROR_SESSIONID(CheckShapes(name, actual_shape, *opt_shape, input_output_moniker), session_id);
         }
       }
     } else if (input_output_ml_value.IsSparseTensor()) {
@@ -3536,25 +3613,29 @@ common::Status InferenceSession::ValidateInputsOutputs(gsl::span<const std::stri
       const SparseTensor& sparse_tensor = input_output_ml_value.Get<SparseTensor>();
       if (expected_type->IsSparseTensorType()) {
         auto expected_element_type = expected_type->AsSparseTensorType()->GetElementType();
-        ORT_RETURN_IF_ERROR_SESSIONID_(CheckTypes(sparse_tensor.DataType(), expected_element_type,
-                                                  "sparse_tensor", input_output_moniker));
+        ORT_RETURN_IF_ERROR_SESSIONID(CheckTypes(sparse_tensor.DataType(), expected_element_type,
+                                                 "sparse_tensor", input_output_moniker),
+                                      session_id);
         // Check shape
         const auto& opt_shape = iter->second.tensor_shape;
         if (opt_shape.has_value() && !opt_shape->GetDims().empty()) {
-          ORT_RETURN_IF_ERROR_SESSIONID_(CheckShapes(name, sparse_tensor.DenseShape(),
-                                                     *opt_shape, input_output_moniker));
+          ORT_RETURN_IF_ERROR_SESSIONID(CheckShapes(name, sparse_tensor.DenseShape(),
+                                                    *opt_shape, input_output_moniker),
+                                        session_id);
         }
       } else if (is_sparse_initializer(name) &&
                  expected_type->IsTensorType()) {
         // If this metadata came from a sparse initializer converted to dense, then still validate it.
         auto expected_element_type = expected_type->AsTensorType()->GetElementType();
-        ORT_RETURN_IF_ERROR_SESSIONID_(CheckTypes(sparse_tensor.DataType(), expected_element_type,
-                                                  "sparse_tensor", input_output_moniker));
+        ORT_RETURN_IF_ERROR_SESSIONID(CheckTypes(sparse_tensor.DataType(), expected_element_type,
+                                                 "sparse_tensor", input_output_moniker),
+                                      session_id);
         // Check shape
         const auto& opt_shape = iter->second.tensor_shape;
         if (opt_shape.has_value() && !opt_shape->GetDims().empty()) {
-          ORT_RETURN_IF_ERROR_SESSIONID_(CheckShapes(name, sparse_tensor.DenseShape(),
-                                                     *opt_shape, input_output_moniker));
+          ORT_RETURN_IF_ERROR_SESSIONID(CheckShapes(name, sparse_tensor.DenseShape(),
+                                                    *opt_shape, input_output_moniker),
+                                        session_id);
         }
       } else {
         return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, input_output_moniker, " with name: '", name,
@@ -3585,23 +3666,31 @@ common::Status InferenceSession::ValidateInputsOutputs(gsl::span<const std::stri
 #endif
 
       auto input_output_element_type = input_output_ml_value.Get<TensorSeq>().DataType();
-      ORT_RETURN_IF_ERROR_SESSIONID_(CheckTypes(input_output_element_type, expected_element_type, "seq", input_output_moniker));
+      ORT_RETURN_IF_ERROR_SESSIONID(CheckTypes(input_output_element_type, expected_element_type, "seq", input_output_moniker),
+                                    session_id);
     } else {
       auto input_output_type = input_output_ml_value.Type();
-      ORT_RETURN_IF_ERROR_SESSIONID_(CheckTypes(input_output_type, expected_type, "", input_output_moniker));
+      ORT_RETURN_IF_ERROR_SESSIONID(CheckTypes(input_output_type, expected_type, "", input_output_moniker),
+                                    session_id);
     }
   }
 
   return Status::OK();
 }
 
-common::Status InferenceSession::ValidateInputs(gsl::span<const std::string> feed_names,
-                                                gsl::span<const OrtValue> feeds) const {
-  return ValidateInputsOutputs(feed_names, feeds, input_def_map_, ArgType::kInput);
+static common::Status ValidateInputs(gsl::span<const std::string> feed_names,
+                                     gsl::span<const OrtValue> feeds,
+                                     const InputOutputDefMetaMap& input_def_map,
+                                     const SessionState& session_state,
+                                     uint32_t session_id) {
+  return ValidateInputsOutputs(feed_names, feeds, input_def_map, ArgType::kInput, session_state, session_id);
 }
 
-common::Status InferenceSession::ValidateOutputs(gsl::span<const std::string> output_names,
-                                                 const std::vector<OrtValue>* p_fetches) const {
+static common::Status ValidateOutputs(gsl::span<const std::string> output_names,
+                                      const std::vector<OrtValue>* p_fetches,
+                                      const InputOutputDefMetaMap& output_def_map,
+                                      const SessionState& session_state,
+                                      uint32_t session_id) {
   if (output_names.empty()) {
     return common::Status(common::ONNXRUNTIME, common::INVALID_ARGUMENT, "At least one output should be requested.");
   }
@@ -3610,14 +3699,14 @@ common::Status InferenceSession::ValidateOutputs(gsl::span<const std::string> ou
 
   if (fetches.empty()) {
     for (const auto& name : output_names) {
-      if (output_def_map_.count(name) == 0) {
+      if (output_def_map.count(name) == 0) {
         return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "Invalid output name:", name);
       }
     }
     return Status::OK();
   }
 
-  return ValidateInputsOutputs(output_names, fetches, output_def_map_, ArgType::kOutput);
+  return ValidateInputsOutputs(output_names, fetches, output_def_map, ArgType::kOutput, session_state, session_id);
 }
 
 #ifdef ENABLE_TRAINING
@@ -3858,8 +3947,8 @@ Status InferenceSession::RunImpl(const RunOptions& run_options,
       // log evaluation start to trace logging provider
       env.GetTelemetryProvider().LogEvaluationStart(session_id_);
 
-      ORT_RETURN_IF_ERROR_SESSIONID_(ValidateInputs(feed_names, feeds));
-      ORT_RETURN_IF_ERROR_SESSIONID_(ValidateOutputs(output_names, p_fetches));
+      ORT_RETURN_IF_ERROR_SESSIONID_(ValidateInputs(feed_names, feeds, input_def_map_, *session_state_, session_id_));
+      ORT_RETURN_IF_ERROR_SESSIONID_(ValidateOutputs(output_names, p_fetches, output_def_map_, *session_state_, session_id_));
 
       // shrink certain default memory arenas if the user has requested for it
       const std::string& shrink_memory_arenas =

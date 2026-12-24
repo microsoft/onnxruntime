@@ -47,8 +47,8 @@ def make_manifest():
                 "comments": "runtime; Dawn root",
             },
             {
-                "component": {"type": "git", "git": {"repositoryUrl": REPO, "commitHash": OLD, "tag": "v1.8.2502"}},
-                "comments": "runtime; separately packaged DXC release; SHA256: keep-me",
+                "component": {"type": "git", "git": {"repositoryUrl": REPO, "commitHash": OLD, "tag": "v1.0.0"}},
+                "comments": "runtime; unrelated tagged registration; keep-me",
             },
             {
                 "component": {"type": "git", "git": {"repositoryUrl": REPO, "commitHash": OLD}},

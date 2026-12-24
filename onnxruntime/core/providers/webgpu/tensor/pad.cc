@@ -10,13 +10,19 @@
 #include "core/providers/webgpu/tensor/pad.h"
 #include "core/providers/webgpu/shader_helper.h"
 #include "core/providers/webgpu/webgpu_supported_types.h"
+#include "core/providers/webgpu/webgpu_utils.h"
 
 namespace onnxruntime {
 namespace webgpu {
 
 Status PadProgram::GenerateShaderCode(ShaderHelper& shader) const {
+  if (is_packed_byte_) {
+    return GeneratePackedByteShaderCode(shader);
+  }
+
+  const ShaderVariableHelper* data = nullptr;
   if (!dim_value_zero_) {
-    shader.AddInput("data", ShaderUsage::UseUniform | ShaderUsage::UseShapeAndStride);
+    data = &shader.AddInput("data", ShaderUsage::UseUniform | ShaderUsage::UseShapeAndStride);
   }
   const auto& output = shader.AddOutput("output", ShaderUsage::UseUniform | ShaderUsage::UseShapeAndStride | ShaderUsage::UseValueTypeAlias);
 
@@ -24,7 +30,135 @@ Status PadProgram::GenerateShaderCode(ShaderHelper& shader) const {
                              WGSL_TEMPLATE_PARAMETER(dim_value_zero, dim_value_zero_),
                              WGSL_TEMPLATE_PARAMETER(is_float16, is_float16_),
                              WGSL_TEMPLATE_PARAMETER(pad_mode, mode_),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(data, data),
                              WGSL_TEMPLATE_VARIABLE(output, output));
+}
+
+// uint8, int8 and bool tensors are stored four elements per u32 word, so each invocation computes
+// four consecutive output elements and writes them as one word. The input and output are flattened
+// to packed words, and their logical shapes come from indices variables. pad.wgsl.template only
+// takes shader variables, so this path is generated here. The per-axis index math matches the
+// template.
+Status PadProgram::GeneratePackedByteShaderCode(ShaderHelper& shader) const {
+  const ShaderVariableHelper* data = nullptr;
+  if (!dim_value_zero_) {
+    data = &shader.AddInput("data", ShaderUsage::None);
+  }
+  const auto& output = shader.AddOutput("output", ShaderUsage::None);
+
+  // SetByOffset takes the four elements as vec4<bool> for bool and as vec4<u32> for uint8 and int8.
+  // The setter generated for a segmented output does not convert its argument, so the types must
+  // match. GetByOffset returns vec4<bool> for bool and the packed u32 word for uint8 and int8.
+  const bool is_bool = Outputs()[0].var_type == ProgramVariableDataType::Boolx4;
+
+  // The constant value is already reduced to its byte on the host. output_size is not 0 here, and
+  // this form of the word count cannot overflow.
+  shader.MainFunctionBody() << shader.GuardAgainstOutOfBoundsWorkgroupSizes("(uniforms.output_size - 1u) / 4u + 1u")
+                            << (is_bool ? "  var value = vec4<bool>(uniforms.constant_value != 0u);\n"
+                                        : "  var value = vec4<u32>(uniforms.constant_value);\n");
+
+  if (!dim_value_zero_) {
+    const auto& data_indices = shader.AddIndices("data_indices");
+    const auto& output_indices = shader.AddIndices("output_indices");
+    const int rank = output_indices.Rank();
+
+    // Returns the input element offset that output element `output_offset` reads, or
+    // USE_CONSTANT_VALUE if the element takes the constant value.
+    auto& impl = shader.AdditionalImplementation();
+    impl << "const USE_CONSTANT_VALUE = 0xFFFFFFFFu;\n"
+         << "fn get_input_offset(output_offset: u32) -> u32 {\n"
+         << "  let output_indices = " << output_indices.OffsetToIndices("output_offset") << ";\n"
+         << "  var input_offset = u32(0);\n"
+         << "  var in_coord = i32(0);\n"
+         << "  for (var dim = 0; dim < " << rank << "; dim++) {\n"
+         << "    let output_index = i32(" << output_indices.IndicesGet("output_indices", "dim") << ");\n"
+         << "    let lower_pads = " << GetElementAt("uniforms.lower_pads", "dim", rank) << ";\n"
+         << "    let data_shape = i32(" << data_indices.IndicesGet("uniforms.data_indices_shape", "dim") << ");\n";
+    switch (mode_) {
+      case Mode::Constant:
+        impl << "    if (output_index < lower_pads || output_index >= data_shape + lower_pads) {\n"
+             << "      return USE_CONSTANT_VALUE;\n"
+             << "    }\n"
+             << "    in_coord = output_index - lower_pads;\n";
+        break;
+      case Mode::Edge:
+        impl << "    if (output_index < lower_pads) {\n"
+             << "      in_coord = 0;\n"
+             << "    } else if (output_index >= data_shape + lower_pads) {\n"
+             << "      in_coord = data_shape - 1;\n"
+             << "    } else {\n"
+             << "      in_coord = output_index - lower_pads;\n"
+             << "    }\n";
+        break;
+      case Mode::Reflect:
+        impl << "    if (output_index < lower_pads || output_index >= data_shape + lower_pads) {\n"
+             << "      in_coord = output_index - lower_pads;\n"
+             << "      if (in_coord < 0) {\n"
+             << "        in_coord = -in_coord;\n"
+             << "      }\n"
+             << "      let _2n_1 = 2 * (data_shape - 1);\n"
+             << "      in_coord = in_coord % _2n_1;\n"
+             << "      if (in_coord >= data_shape) {\n"
+             << "        in_coord = _2n_1 - in_coord;\n"
+             << "      }\n"
+             << "    } else {\n"
+             << "      in_coord = output_index - lower_pads;\n"
+             << "    }\n";
+        break;
+      case Mode::Wrap:
+        impl << "    if (output_index < lower_pads) {\n"
+             << "      in_coord = data_shape + output_index - lower_pads;\n"
+             << "    } else if (output_index >= data_shape + lower_pads) {\n"
+             << "      in_coord = output_index - data_shape - lower_pads;\n"
+             << "    } else {\n"
+             << "      in_coord = output_index - lower_pads;\n"
+             << "    }\n"
+             << "    in_coord = ((in_coord % data_shape) + data_shape) % data_shape;\n";
+        break;
+      default:
+        return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "Unsupported pad mode: ", static_cast<int>(mode_));
+    }
+    if (rank > 1) {
+      // The stride of the innermost axis is 1 and is not part of the stride uniform.
+      impl << "    if (dim < " << rank - 1 << ") {\n"
+           << "      input_offset += u32(in_coord) * " << GetElementAt("uniforms.data_indices_stride", "dim", rank - 1) << ";\n"
+           << "    } else {\n"
+           << "      input_offset += u32(in_coord);\n"
+           << "    }\n";
+    } else {
+      impl << "    input_offset += u32(in_coord);\n";
+    }
+    impl << "  }\n"
+         << "  return input_offset;\n"
+         << "}\n";
+
+    const std::string input_word = data->GetByOffset("input_offset / 4u");
+    if (word_aligned_) {
+      // The four output elements are the four elements of one input word, or all take the constant value.
+      shader.MainFunctionBody() << "  let input_offset = get_input_offset(global_idx * 4u);\n"
+                                << "  if (input_offset != USE_CONSTANT_VALUE) {\n"
+                                << "    value = " << (is_bool ? input_word : MakeString("unpack4xU8(", input_word, ")")) << ";\n"
+                                << "  }\n";
+    } else {
+      const std::string input_element =
+          is_bool ? MakeString(input_word, "[input_offset % 4u]")
+                  : MakeString("(", input_word, " >> ((input_offset % 4u) * 8u)) & 0xFFu");
+      shader.MainFunctionBody() << "  for (var i = 0u; i < 4u; i++) {\n"
+                                << "    let output_offset = global_idx * 4u + i;\n"
+                                << "    if (output_offset >= uniforms.output_size) {\n"
+                                << "      break;\n"
+                                << "    }\n"
+                                << "    let input_offset = get_input_offset(output_offset);\n"
+                                << "    if (input_offset != USE_CONSTANT_VALUE) {\n"
+                                << "      value[i] = " << input_element << ";\n"
+                                << "    }\n"
+                                << "  }\n";
+    }
+  }
+
+  // SetByOffset packs the four byte lanes into one u32 word.
+  shader.MainFunctionBody() << "  " << output.SetByOffset("global_idx", "value") << "\n";
+  return Status::OK();
 }
 
 Status Pad::ComputeInternal(ComputeContext& context) const {
@@ -93,6 +227,9 @@ Status Pad::ComputeInternal(ComputeContext& context) const {
   uint32_t value_uint32 = 0;
   const auto data_type = input_tensor->GetElementType();
   bool is_float16 = data_type == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16;
+  bool is_packed_byte = data_type == ONNX_NAMESPACE::TensorProto_DataType_UINT8 ||
+                        data_type == ONNX_NAMESPACE::TensorProto_DataType_INT8 ||
+                        data_type == ONNX_NAMESPACE::TensorProto_DataType_BOOL;
   const Tensor* value_tensor = context.Input<Tensor>(2);
   if (!is_dynamic_) {
     if (is_float16) {
@@ -114,22 +251,70 @@ Status Pad::ComputeInternal(ComputeContext& context) const {
       case ONNX_NAMESPACE::TensorProto_DataType_UINT32:
         std::memcpy(&value_uint32, value_tensor->DataRaw(), sizeof(value_uint32));
         break;
+      case ONNX_NAMESPACE::TensorProto_DataType_UINT8:
+      case ONNX_NAMESPACE::TensorProto_DataType_INT8:
+      case ONNX_NAMESPACE::TensorProto_DataType_BOOL:
+        // Keep the raw byte; the packed-byte shader copies bytes without interpreting them.
+        value_uint32 = *static_cast<const uint8_t*>(value_tensor->DataRaw());
+        break;
       default:
         return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "Unsupported input type: ", static_cast<int>(data_type));
     }
   }
 
-  PadProgram program{mode_, dim_value_zero, is_float16};
-  if (!dim_value_zero) {
-    program.AddInput({input_tensor, ProgramTensorMetadataDependency::Rank});
+  // If the innermost axis and both of its pads are multiples of 4, so is every output row, and each
+  // output word maps to one whole input word or to the constant value. For edge, reflect and wrap
+  // this holds only when the innermost axis is not padded.
+  bool word_aligned = false;
+  if (is_packed_byte && !dim_value_zero && dimension_count > 0) {
+    const size_t last = dimension_count - 1;
+    const int64_t last_lower_pad = lower_pads[last];
+    const int64_t last_upper_pad = output_dims[last] - input_shape[last] - last_lower_pad;
+    word_aligned = input_shape[last] % 4 == 0 && last_lower_pad % 4 == 0 && last_upper_pad % 4 == 0 &&
+                   (mode_ == Mode::Constant || (last_lower_pad == 0 && last_upper_pad == 0));
   }
-  program.AddOutput({output_tensor, ProgramTensorMetadataDependency::TypeAndRank})
-      .SetDispatchGroupSize((output_size + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE)
-      .CacheHint(std::to_string(static_cast<int>(mode_)), dim_value_zero)
+
+  PadProgram program{mode_, dim_value_zero, is_float16, is_packed_byte, word_aligned};
+  if (is_packed_byte) {
+    // Four 8-bit elements per u32 word, one output word per invocation.
+    const uint32_t output_word_count = CeilDiv<uint32_t>(output_size, 4u);
+    if (!dim_value_zero) {
+      program.AddInput({input_tensor, ProgramTensorMetadataDependency::Type, ProgramInput::Flatten, 4})
+          .AddIndices(input_shape);
+    }
+    program.AddOutput({output_tensor, ProgramTensorMetadataDependency::Type, ProgramOutput::Flatten, 4})
+        .SetDispatchGroupSize(CeilDiv<uint32_t>(output_word_count, WORKGROUP_SIZE));
+    if (!dim_value_zero) {
+      program.AddIndices(output_shape);
+    }
+  } else {
+    if (!dim_value_zero) {
+      program.AddInput({input_tensor, ProgramTensorMetadataDependency::Rank});
+    }
+    program.AddOutput({output_tensor, ProgramTensorMetadataDependency::TypeAndRank})
+        .SetDispatchGroupSize((output_size + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE);
+  }
+  program.CacheHint(std::to_string(static_cast<int>(mode_)), dim_value_zero, word_aligned)
       .AddUniformVariables({{gsl::span<const int32_t>(lower_pads.data(), lower_pads.size())}, {output_size}, {value_uint32}});
 
   return context.RunProgram(program);
 }
+
+namespace {
+
+// Opset 2-10 Pad only allows floating-point types, so the 8-bit types are added from opset 11.
+// The schema allows bool from opset 13.
+std::vector<MLDataType> PadTypeConstraints(int since_version) {
+  std::vector<MLDataType> types = WebGpuSupportedNumberTypes();
+  types.push_back(DataTypeImpl::GetTensorType<uint8_t>());
+  types.push_back(DataTypeImpl::GetTensorType<int8_t>());
+  if (since_version >= 13) {
+    types.push_back(DataTypeImpl::GetTensorType<bool>());
+  }
+  return types;
+}
+
+}  // namespace
 
 ONNX_OPERATOR_VERSIONED_KERNEL_EX(
     Pad,
@@ -147,7 +332,7 @@ ONNX_OPERATOR_VERSIONED_KERNEL_EX(
     (*KernelDefBuilder::Create())
         .InputMemoryType(OrtMemTypeCPUInput, 1)
         .InputMemoryType(OrtMemTypeCPUInput, 2)
-        .TypeConstraint("T", WebGpuSupportedNumberTypes()),
+        .TypeConstraint("T", PadTypeConstraints(11)),
     Pad);
 ONNX_OPERATOR_VERSIONED_KERNEL_EX(
     Pad,
@@ -157,7 +342,7 @@ ONNX_OPERATOR_VERSIONED_KERNEL_EX(
     (*KernelDefBuilder::Create())
         .InputMemoryType(OrtMemTypeCPUInput, 1)
         .InputMemoryType(OrtMemTypeCPUInput, 2)
-        .TypeConstraint("T", WebGpuSupportedNumberTypes()),
+        .TypeConstraint("T", PadTypeConstraints(13)),
     Pad);
 ONNX_OPERATOR_VERSIONED_KERNEL_EX(
     Pad,
@@ -168,7 +353,7 @@ ONNX_OPERATOR_VERSIONED_KERNEL_EX(
         .InputMemoryType(OrtMemTypeCPUInput, 1)
         .InputMemoryType(OrtMemTypeCPUInput, 2)
         .InputMemoryType(OrtMemTypeCPUInput, 3)
-        .TypeConstraint("T", WebGpuSupportedNumberTypes()),
+        .TypeConstraint("T", PadTypeConstraints(18)),
     Pad);
 ONNX_OPERATOR_VERSIONED_KERNEL_EX(
     Pad,
@@ -179,7 +364,7 @@ ONNX_OPERATOR_VERSIONED_KERNEL_EX(
         .InputMemoryType(OrtMemTypeCPUInput, 1)
         .InputMemoryType(OrtMemTypeCPUInput, 2)
         .InputMemoryType(OrtMemTypeCPUInput, 3)
-        .TypeConstraint("T", WebGpuSupportedNumberTypes()),
+        .TypeConstraint("T", PadTypeConstraints(19)),
     Pad);
 ONNX_OPERATOR_VERSIONED_KERNEL_EX(
     Pad,
@@ -190,7 +375,7 @@ ONNX_OPERATOR_VERSIONED_KERNEL_EX(
         .InputMemoryType(OrtMemTypeCPUInput, 1)
         .InputMemoryType(OrtMemTypeCPUInput, 2)
         .InputMemoryType(OrtMemTypeCPUInput, 3)
-        .TypeConstraint("T", WebGpuSupportedNumberTypes()),
+        .TypeConstraint("T", PadTypeConstraints(21)),
     Pad);
 ONNX_OPERATOR_KERNEL_EX(
     Pad,
@@ -201,7 +386,7 @@ ONNX_OPERATOR_KERNEL_EX(
         .InputMemoryType(OrtMemTypeCPUInput, 1)
         .InputMemoryType(OrtMemTypeCPUInput, 2)
         .InputMemoryType(OrtMemTypeCPUInput, 3)
-        .TypeConstraint("T", WebGpuSupportedNumberTypes()),
+        .TypeConstraint("T", PadTypeConstraints(23)),
     Pad);
 
 }  // namespace webgpu

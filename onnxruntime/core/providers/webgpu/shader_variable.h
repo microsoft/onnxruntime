@@ -170,7 +170,8 @@ class ShaderVariableHelper : public ShaderIndicesHelper {
                        uint32_t storage_offset_in_elements,
                        bool use_uniform_storage_offset,
                        bool owns_storage_binding,
-                       uint64_t maxStorageBufferBindingSize);
+                       uint64_t maxStorageBufferBindingSize,
+                       bool is_atomic = false);
 
   ShaderVariableHelper(ShaderVariableHelper&&) = default;
   ShaderVariableHelper& operator=(ShaderVariableHelper&&) = default;
@@ -188,7 +189,7 @@ class ShaderVariableHelper : public ShaderIndicesHelper {
   // create a WGSL statement for setting data at the given offset.
   // \param offset: a WGSL expression (u32) representing the offset.
   // \param value: the value ({varname}_value_t) to set.
-  // \param use_storage_type: for int64, if true expects vec2<u32> (storage type) instead of i32.
+  // \param use_storage_type: if true, store the value in its packed storage representation.
   template <typename TOffset, typename TValue>
   inline std::string SetByOffset(TOffset&& offset, TValue&& value, bool use_storage_type = false) const;
 
@@ -202,12 +203,27 @@ class ShaderVariableHelper : public ShaderIndicesHelper {
   inline std::string GetByIndices(std::string_view indices_var) const;
 
   // create a WGSL expression for getting data at the given offset.
-  // Normally returns a {varname}_value_t expression; for int64/uint64 with use_storage_type=true,
-  // returns the storage type (vec2<u32>) instead.
+  // Normally returns a {varname}_value_t expression; use_storage_type preserves packed storage bits.
   // \param offset: a WGSL expression (u32) representing the offset.
-  // \param use_storage_type: for int64/uint64, if true returns vec2<u32> (storage type).
+  // \param use_storage_type: if true, return the storage type without unpacking or conversion.
   template <typename TOffset>
   inline std::string GetByOffset(TOffset&& offset, bool use_storage_type = false) const;
+
+  // Atomic offsets are in 32-bit storage words. These pointer-based operations require
+  // a single storage segment; unlike scalar accessors they cannot span bindings.
+  std::string AtomicPointer(std::string_view word_offset) const;
+
+  // Subgroup matrix operations use the variable's storage elements and preserve the caller's layout.
+  // The backing buffer must be unsegmented, with an aligned view offset.
+  std::string SubgroupMatrixLoad(std::string_view matrix_type, std::string_view layout,
+                                 std::string_view offset, std::string_view stride) const;
+  std::string SubgroupMatrixLoad(std::string_view kind, std::string_view element_type,
+                                 std::string_view columns, std::string_view rows, std::string_view layout,
+                                 std::string_view offset, std::string_view stride) const;
+  std::string SubgroupMatrixStore(std::string_view layout, std::string_view offset,
+                                  std::string_view value, std::string_view stride) const;
+
+  uint32_t RequiredViewOffsetAlignment() const { return required_view_offset_alignment_; }
 
  private:
   ORT_DISALLOW_COPY_AND_ASSIGNMENT(ShaderVariableHelper);
@@ -216,6 +232,7 @@ class ShaderVariableHelper : public ShaderIndicesHelper {
 
   std::string GetByOffsetImpl(std::string_view offset, bool use_storage_type) const;
   std::string SetByOffsetImpl(std::string_view offset, std::string_view value, bool use_storage_type) const;
+  void ValidateSubgroupMatrixStorage() const;
   std::string StorageOffset(std::string_view offset) const;
   std::string_view StorageType() const;
   std::string_view ValueType() const;
@@ -226,7 +243,9 @@ class ShaderVariableHelper : public ShaderIndicesHelper {
   uint32_t storage_offset_in_elements_ = 0;
   bool use_uniform_storage_offset_ = false;
   bool owns_storage_binding_ = true;
+  bool is_atomic_ = false;
   uint64_t max_storage_buffer_binding_size_ = 0;
+  mutable uint32_t required_view_offset_alignment_ = 1;
 
   friend class ShaderHelper;
 };
@@ -248,7 +267,7 @@ inline ShaderUsage& operator&=(ShaderUsage& a, ShaderUsage b) {
 
 namespace detail {
 template <typename T>
-  requires std::is_integral_v<T>
+  requires std::is_integral_v<std::remove_reference_t<T>>
 std::string pass_as_string(T&& v) {
   return std::to_string(std::forward<T>(v));
 }
