@@ -1933,6 +1933,60 @@ def test_nvfp4_fused_prefill_with_overflowing_fc1(capfd, monkeypatch):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or not has_fp4_qmoe, reason="CUDA NVFP4 QMoE required")
+@pytest.mark.skipif(_cuda_sm() not in (120, 121), reason="The NVFP4 prompt kernels require SM120 or SM121")
+@pytest.mark.parametrize("onnx_dtype", [TensorProto.FLOAT16, TensorProto.BFLOAT16])
+def test_nvfp4_prefill_quantizes_every_token_once(onnx_dtype, monkeypatch):
+    # From 64 rows on, every token is quantized once and its packed row is copied to its experts. Shorter runs quantize the
+    # copies, so with a fixed tactic they must give the same bits. The 129 rows of an expert end with a partial group of
+    # four rows and a second tile of 128 rows of scaling factors, and two of the experts get no rows.
+    monkeypatch.setenv("ORT_FORCE_DETERMINISTIC_MOE", "1")
+    monkeypatch.setenv("ORT_FP4_PREFILL_MIN_TOKENS", "1")
+    hidden_size, inter_size, num_experts, num_tokens = 512, 512, 4, 129
+    torch_dtype = torch.float16 if onnx_dtype == TensorProto.FLOAT16 else torch.bfloat16
+    generator = torch.Generator(device=device).manual_seed(11)
+
+    def random_bytes(low, high, *shape):
+        return torch.randint(low, high, shape, device=device, dtype=torch.uint8, generator=generator)
+
+    model = create_nvfp4_moe_onnx_graph(
+        num_tokens="tokens",
+        hidden_size=hidden_size,
+        inter_size=inter_size,
+        num_experts=num_experts,
+        top_k=2,
+        onnx_dtype=onnx_dtype,
+        fc1_weights=random_bytes(0, 256, num_experts, hidden_size, inter_size),
+        fc2_weights=random_bytes(0, 256, num_experts, inter_size, hidden_size // 2),
+        fc1_block_scales=random_bytes(0x20, 0x48, num_experts, 2 * inter_size, hidden_size // 16),
+        fc1_global_scale=torch.linspace(0.5, 1.5, num_experts) * 1e-2,
+        fc2_block_scales=random_bytes(0x20, 0x48, num_experts, hidden_size, inter_size // 16),
+        fc2_global_scale=torch.linspace(1.5, 0.5, num_experts) * 1e-2,
+        use_swiglu=True,
+    )
+    session = onnxruntime.InferenceSession(model, providers=[resolve_cuda_plugin_ep("CUDAExecutionProvider")])
+    inputs = torch.randn(num_tokens, hidden_size, device=device, generator=generator)
+    inputs *= torch.exp(torch.randn(num_tokens, 1, device=device, generator=generator))
+    logits = torch.randn(num_tokens, num_experts, device=device, generator=generator)
+    logits[:, 0::2] -= 20
+    inputs, logits = inputs.to(torch_dtype), logits.to(torch_dtype)
+
+    def run(first, count):
+        output = torch.zeros(count, hidden_size, device=device, dtype=torch_dtype)
+        binding = session.io_binding()
+        for name, tensor in (("input", inputs[first : first + count]), ("router_probs", logits[first : first + count])):
+            binding.bind_input(name, "cuda", 0, onnx_dtype, tensor.shape, tensor.data_ptr())
+        binding.bind_output("output", "cuda", 0, onnx_dtype, output.shape, output.data_ptr())
+        torch.cuda.synchronize()
+        session.run_with_iobinding(binding)
+        binding.synchronize_outputs()
+        return output
+
+    whole = run(0, num_tokens)
+    assert torch.isfinite(whole).all() and whole.abs().max() > 0
+    assert torch.equal(whole, torch.cat([run(first, 43) for first in range(0, num_tokens, 43)]))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or not has_fp4_qmoe, reason="CUDA NVFP4 QMoE required")
 def test_nvfp4_compact_decode_scratch(capfd, monkeypatch):
     monkeypatch.setenv("ORT_ENABLE_QMOE_KERNEL_DEBUG_INFO", "1")
     logits = numpy.arange(512, dtype=numpy.float32).reshape(1, 512) / 128 - 2
