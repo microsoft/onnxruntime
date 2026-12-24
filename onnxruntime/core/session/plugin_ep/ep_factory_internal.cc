@@ -46,12 +46,15 @@ OrtStatus* EpFactoryInternal::CreateIExecutionProvider(gsl::span<const OrtEpDevi
                                                        _In_ const OrtLogger* logger,
                                                        _Out_ std::unique_ptr<IExecutionProvider>* ep) noexcept {
   API_IMPL_BEGIN
+  ORT_API_RETURN_IF(ep == nullptr, ORT_INVALID_ARGUMENT, "ep must not be null");
+
   InlinedVector<const OrtHardwareDevice*> hardware_devices;
   InlinedVector<const OrtKeyValuePairs*> ep_metadata;
   hardware_devices.reserve(ep_devices.size());
   ep_metadata.reserve(ep_devices.size());
 
   for (const OrtEpDevice* ep_device : ep_devices) {
+    ORT_API_RETURN_IF(ep_device == nullptr, ORT_INVALID_ARGUMENT, "ep_devices must not contain null entries");
     hardware_devices.push_back(ep_device->device);
     ep_metadata.push_back(&ep_device->ep_metadata);
   }
