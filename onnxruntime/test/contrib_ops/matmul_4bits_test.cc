@@ -527,20 +527,29 @@ TEST(MatMulNBits, Float32_4b_UnpackedTiles) {
   opts.M = 3;
   opts.N = 1100;
   opts.block_size = 32;
-  opts.has_zero_point = true;
   opts.has_bias = true;
   opts.output_abs_error = 0.05f;
   opts.output_rel_error = 0.02f;
-  // g_idx keeps the native builds on this path. K = 4128 has an odd number of blocks per column, so each column's 4-bit
-  // zero points end with padding.
-  for (bool has_g_idx : {false, true}) {
-    for (int64_t K : {4096, 4128}) {
-      opts.has_g_idx = has_g_idx;
-      opts.K = K;
-      std::vector<std::unique_ptr<IExecutionProvider>> explicit_eps;
-      explicit_eps.emplace_back(DefaultCpuExecutionProvider());
-      RunTest<float>(opts, std::move(explicit_eps));
+  const auto run = [&]() {
+    std::vector<std::unique_ptr<IExecutionProvider>> explicit_eps;
+    explicit_eps.emplace_back(DefaultCpuExecutionProvider());
+    RunTest<float>(opts, std::move(explicit_eps));
+  };
+  // K = 4128 has an odd number of blocks per column, so each column's 4-bit zero points end with padding.
+  for (int64_t K : {4096, 4128}) {
+    opts.K = K;
+
+    // Native builds take this path only with g_idx or floating-point zero points.
+    opts.has_g_idx = true;
+    run();
+    opts.has_g_idx = false;
+
+    opts.has_zero_point = true;
+    for (bool zp_is_4bit : {false, true}) {
+      opts.zp_is_4bit = zp_is_4bit;
+      run();
     }
+    opts.has_zero_point = false;
   }
 }
 
