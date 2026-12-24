@@ -22,7 +22,9 @@ and ``onnxruntime/contrib_ops/webgpu`` without committing generated snapshots:
    identifiers and matches ``static-cpp-literal`` across every ``generated/*.h``.
 4. When a C++20 compiler is available, the generated ``index.h`` and
    ``index_impl.h`` pass a lightweight syntax/type check against mock
-   ``ShaderHelper`` / ``ShaderVariableHelper`` stubs.
+   ``ShaderHelper`` / ``ShaderVariableHelper`` stubs, and the compiler's
+   actual included-file list (MSVC ``/showIncludes``, GCC/Clang ``-H``) must
+   match the exact generated file set.
 """
 
 from __future__ import annotations
@@ -58,6 +60,8 @@ _DANGLING_STR_RE = re.compile(r"\b__str_(\d+)\b")
 _CPP_COMMENT_OR_STRING_RE = re.compile(r"//[^\n]*|/\*[\s\S]*?\*/|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'")
 _STR_TABLE_DEF_RE = re.compile(r"^constexpr const char\* __str_(\d+) = .*;$", re.MULTILINE)
 _INCLUDE_WITH_SHA256_RE = re.compile(r'^(#include "([^"]+)")  // ([0-9a-f]{64})$')
+_GCC_INCLUDE_LINE_RE = re.compile(r"^\.+\s+(.+)$")
+_MSVC_INCLUDE_LINE_RE = re.compile(r"^[^:(\\/]+[:\uff1a]\s*[^:(\\/\d]+[:\uff1a]\s+(.+)$")
 _BACKDATE_NS = 10_000_000_000  # 10s shift so spurious rewrites cannot hide in coarse mtime ticks.
 _SYNTAX_CHECK_TIMEOUT_SECS = 120
 
@@ -262,6 +266,69 @@ def _strip_cpp_comments_and_strings(text: str) -> str:
     return _CPP_COMMENT_OR_STRING_RE.sub(" ", text)
 
 
+def _parse_compiler_included_files(output: str, include_root: Path, out_dir: Path, *, is_msvc: bool) -> set[str]:
+    """Extract relative POSIX paths under ``out_dir`` that the C++ preprocessor
+    actually opened, from MSVC ``/showIncludes`` or GCC/Clang ``-H`` output."""
+    resolved_root = include_root.resolve()
+    resolved_out = out_dir.resolve()
+    line_re = _MSVC_INCLUDE_LINE_RE if is_msvc else _GCC_INCLUDE_LINE_RE
+    included: set[str] = set()
+    for line in output.splitlines():
+        match = line_re.match(line.rstrip())
+        if match is None:
+            continue
+        raw_path = match.group(1).strip()
+        if not raw_path:
+            continue
+        candidate = Path(raw_path)
+        if not candidate.is_absolute():
+            candidate = resolved_root / candidate
+        try:
+            rel = candidate.resolve(strict=False).relative_to(resolved_out)
+        except (OSError, ValueError):
+            continue
+        included.add(rel.as_posix())
+    return included
+
+
+def _run_cpp_syntax_check(compiler: str, include_root: Path, out_dir: Path) -> set[str]:
+    """Run ``-fsyntax-only -H`` (GCC/Clang) or ``/Zs /showIncludes`` (MSVC) on
+    ``_SYNTAX_CHECK_HARNESS`` and return the relative paths under ``out_dir``
+    actually included by the preprocessor."""
+    is_msvc = Path(compiler).stem.lower() == "cl"
+    harness_cpp = include_root / "syntax_check.cc"
+    harness_cpp.write_text(_SYNTAX_CHECK_HARNESS, encoding="utf-8")
+
+    if is_msvc:
+        cmd = [
+            compiler,
+            "/nologo",
+            "/utf-8",
+            "/Zs",
+            "/showIncludes",
+            "/std:c++20",
+            f"/I{include_root}",
+            str(harness_cpp),
+        ]
+    else:
+        cmd = [compiler, "-fsyntax-only", "-H", "-std=c++20", f"-I{include_root}", str(harness_cpp)]
+
+    result = subprocess.run(
+        cmd,
+        cwd=include_root,
+        capture_output=True,
+        text=True,
+        errors="replace",
+        check=False,
+        timeout=_SYNTAX_CHECK_TIMEOUT_SECS,
+    )
+    if result.returncode != 0:
+        raise AssertionError(f"Generated C++ failed syntax check:\n{result.stdout}\n{result.stderr}")
+
+    trace_output = result.stdout if is_msvc else result.stderr
+    return _parse_compiler_included_files(trace_output, include_root, out_dir, is_msvc=is_msvc)
+
+
 def _strip_validated_include_hashes(text: str, raw_tree: dict[str, str]) -> list[str]:
     """Validate that ``index_impl.h`` includes every non-index file in ``raw_tree``
     exactly once with a matching SHA-256 comment, and return lines with the hash
@@ -453,36 +520,110 @@ class InTreeTemplatesSmokeTest(unittest.TestCase):
         if compiler is None:
             self.skipTest("C++ compiler unavailable")
 
-        is_msvc = Path(compiler).stem.lower() == "cl"
-
         for generator in ("static-cpp", "static-cpp-literal"):
             with self.subTest(generator=generator):
                 include_root = self._temp_dir / generator
-                harness_cpp = include_root / "syntax_check.cc"
-                harness_cpp.write_text(_SYNTAX_CHECK_HARNESS, encoding="utf-8")
-
-                if is_msvc:
-                    cmd = [compiler, "/nologo", "/utf-8", "/Zs", "/std:c++20", f"/I{include_root}", str(harness_cpp)]
-                else:
-                    cmd = [compiler, "-fsyntax-only", "-std=c++20", f"-I{include_root}", str(harness_cpp)]
-
-                result = subprocess.run(
-                    cmd,
-                    cwd=include_root,
-                    capture_output=True,
-                    text=True,
-                    errors="replace",
-                    check=False,
-                    timeout=_SYNTAX_CHECK_TIMEOUT_SECS,
-                )
+                out_dir = self._outputs[generator]
+                actually_included = _run_cpp_syntax_check(compiler, include_root, out_dir)
+                expected_files = set(self._trees[generator].keys())
                 self.assertEqual(
-                    result.returncode,
-                    0,
-                    f"{generator}: generated C++ failed syntax check:\n{result.stdout}\n{result.stderr}",
+                    actually_included,
+                    expected_files,
+                    f"{generator}: preprocessor did not include the exact generated file set "
+                    f"(missing={sorted(expected_files - actually_included)}, "
+                    f"unexpected={sorted(actually_included - expected_files)})",
                 )
 
 
 class InTreeSmokeHelpersTest(unittest.TestCase):
+    def test_parse_compiler_included_files_msvc_and_gcc(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            include_root = Path(tmp)
+            nested_prefix = "nested/wgsl_template_gen/"
+            out_dir = include_root / "nested" / "wgsl_template_gen"
+            pad_h = out_dir / "generated" / "tensor" / "pad.h"
+            skipped_h = out_dir / "generated" / "tensor" / "skipped.h"
+            index_h = out_dir / "index.h"
+            index_impl_h = out_dir / "index_impl.h"
+
+            # MSVC /showIncludes (localized ASCII/fullwidth colons, system headers, and
+            # diagnostic warnings mentioning a skipped header path that must be ignored).
+            msvc_output = "\n".join(
+                [
+                    "syntax_check.cc",
+                    "Note: including file: C:\\Program Files\\MSVC\\include\\array",
+                    f"syntax_check.cc(1): warning C4068: {skipped_h}",
+                    f"syntax_check.cc : warning C4828: {skipped_h}",
+                    f"cl : Command line warning D9025 : {skipped_h}",
+                    f"{skipped_h}(5): warning C4100: unused parameter",
+                    f"Note: including file: {index_h}",
+                    f"注意\uff1a包含文件\uff1a  {index_impl_h}",
+                    f"Hinweis: Einlesen der Datei:   {pad_h}",
+                ]
+            )
+            self.assertEqual(
+                _parse_compiler_included_files(msvc_output, include_root, out_dir, is_msvc=True),
+                {"index.h", "index_impl.h", "generated/tensor/pad.h"},
+            )
+
+            # GCC/Clang -H (dot-depth prefix on stderr, absolute and include_root-relative paths).
+            gcc_output = "\n".join(
+                [
+                    ". /usr/include/c++/13/array",
+                    f". ./{nested_prefix}generated/../index.h",
+                    f". {nested_prefix}index_impl.h",
+                    f".. {pad_h}",
+                    "Multiple include guards may be useful for:",
+                    str(skipped_h),
+                ]
+            )
+            self.assertEqual(
+                _parse_compiler_included_files(gcc_output, include_root, out_dir, is_msvc=False),
+                {"index.h", "index_impl.h", "generated/tensor/pad.h"},
+            )
+
+    def test_cpp_syntax_check_catches_preprocessor_skipped_include(self) -> None:
+        compiler = find_cpp_compiler()
+        if compiler is None:
+            self.skipTest("C++ compiler unavailable")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            include_root = root / "inc"
+            out_dir = include_root / _INCLUDE_PREFIX.rstrip("/")
+            (src / "tensor").mkdir(parents=True)
+            (src / "tensor" / "pad.wgsl.template").write_text("$MAIN {\n  let x = 1u;\n}\n", encoding="utf-8")
+            (src / "tensor" / "other.wgsl.template").write_text("$MAIN {\n  let y = 2u;\n}\n", encoding="utf-8")
+
+            build(
+                source_dirs=[src],
+                out_dir=out_dir,
+                generator="static-cpp-literal",
+                include_path_prefix=_INCLUDE_PREFIX,
+            )
+            expected_files = set(read_tree(out_dir).keys())
+            self.assertEqual(_run_cpp_syntax_check(compiler, include_root, out_dir), expected_files)
+
+            # Guard pad.h behind a false preprocessor condition: textual #include scanning
+            # would still see the directive, but the compiler's include list must miss it.
+            index_impl = out_dir / "index_impl.h"
+            pad_include = f'#include "{_INCLUDE_PREFIX}generated/tensor/pad.h"'
+            wrapped = False
+            updated_lines = []
+            for line in index_impl.read_text(encoding="utf-8").splitlines():
+                if line.startswith(pad_include):
+                    wrapped = True
+                    updated_lines.extend(["#if 0", line, "#endif"])
+                else:
+                    updated_lines.append(line)
+            self.assertTrue(wrapped, f"Did not find {pad_include} in generated index_impl.h")
+            index_impl.write_text("\n".join(updated_lines) + "\n", encoding="utf-8")
+
+            actually_included = _run_cpp_syntax_check(compiler, include_root, out_dir)
+            self.assertNotIn("generated/tensor/pad.h", actually_included)
+            self.assertEqual(expected_files - actually_included, {"generated/tensor/pad.h"})
+
     def test_strip_validated_include_hashes_rejects_omitted_impl_and_bad_digest(self) -> None:
         pad_content = "// generated pad\n"
         other_content = "// generated other\n"
