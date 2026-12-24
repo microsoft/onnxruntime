@@ -116,7 +116,10 @@ for (let row = ROWS_PER_CHUNK; row < ROWS; row += ROWS_PER_CHUNK) {
 
 it('Browser E2E testing - WebGPU backend uploads external data in chunks', async function () {
   if (typeof WebAssembly.Suspending !== 'function') {
-    this.skip(); // Only the JSPI build can wait for the queue while it loads weights.
+    // Only the JSPI build can wait for the queue while it loads weights. Don't use this.skip(): Karma fails a run whose
+    // tests are all skipped.
+    console.log('Skipped: WebAssembly JSPI is not supported.');
+    return;
   }
 
   const { model, weights } = createModel();
