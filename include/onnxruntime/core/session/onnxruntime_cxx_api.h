@@ -412,9 +412,9 @@ struct Float16_t : onnxruntime_float16::Float16Impl<Float16_t> {
   /// </summary>
   explicit operator float() const noexcept { return ToFloat(); }
 
-  using Base::operator==;
-  using Base::operator!=;
-  using Base::operator<;
+  // Comparison operators are inherited from Float16Impl. Don't add using-declarations for them: those would make the
+  // implicit object parameter Float16_t while rhs stays Float16Impl, so C++20's reversed operator== candidate would be
+  // ambiguous with the normal one (clang -Wambiguous-reversed-operator).
 };
 
 static_assert(sizeof(Float16_t) == sizeof(uint16_t), "Sizes must match");
