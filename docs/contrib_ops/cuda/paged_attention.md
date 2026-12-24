@@ -1001,8 +1001,8 @@ when reusing a directory configured with the feature disabled. INT8 kernels are 
 >   On SM 9.0, multi-token steps of global INT8 layers at group 16 take a `wgmma` split kernel
 >   (`paged_gqa_verify_sm90.cu`) once the block table holds `ORT_PAGED_GQA_WGMMA_MIN_KV` tokens
 >   (default 6144, `-1` turns it off): its blocks share each converted key and value tile between four
->   query tokens, with the same operand formats. The debug line shows the kernel as `GqaMma=wgmma`, `mma.sync`, or `mma.sync-only`
->   for a build without it.
+>   query tokens, with the same operand formats. The debug line shows the kernel as `GqaMma=wgmma`,
+>   `mma.sync`, or `mma.sync-only` for a build without it.
 > - **Buffer alignment:** the GQA kernel and XQA access Q and the quantized cache 16 bytes at a time.
 >   With an I/O-bound cache that does not start at a multiple of 16 bytes, or such a `query` that no
 >   earlier stage copies (separate Q/K/V, no QK-norm or rotary, `PER_TENSOR` K scale), the step takes
