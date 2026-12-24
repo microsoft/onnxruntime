@@ -56,6 +56,10 @@ bool Conv2dSpatialTiledFitsDeviceLimits(const Conv2dSpatialTiledConfig& config,
 // registers to hide global load latency. Based only on dispatch parallelism.
 bool Conv2dSpatialTiledPrefersWeightPrefetch(uint64_t workgroups);
 
+// Whether the narrow output tile should replace the standard tile: only when both
+// dispatches stay within the low-parallelism weight-prefetch gate.
+bool Conv2dSpatialTiledPrefersNarrowOutputTile(uint64_t base_workgroups, uint64_t narrow_workgroups);
+
 class Conv2dSpatialTiledProgram final : public Program<Conv2dSpatialTiledProgram> {
  public:
   Conv2dSpatialTiledProgram(const Activation& activation, bool has_bias,

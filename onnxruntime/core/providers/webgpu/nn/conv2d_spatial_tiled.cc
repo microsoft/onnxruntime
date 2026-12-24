@@ -162,6 +162,11 @@ bool Conv2dSpatialTiledPrefersWeightPrefetch(uint64_t workgroups) {
   return workgroups > 0 && workgroups <= kMaxWorkgroupsForWeightPrefetch;
 }
 
+bool Conv2dSpatialTiledPrefersNarrowOutputTile(uint64_t base_workgroups, uint64_t narrow_workgroups) {
+  return Conv2dSpatialTiledPrefersWeightPrefetch(base_workgroups) &&
+         Conv2dSpatialTiledPrefersWeightPrefetch(narrow_workgroups);
+}
+
 bool Conv2dSpatialTiledFitsDeviceLimits(const Conv2dSpatialTiledConfig& config,
                                         uint32_t max_workgroup_size_x,
                                         uint32_t max_workgroup_size_y,

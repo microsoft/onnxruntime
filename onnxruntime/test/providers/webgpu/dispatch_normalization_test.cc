@@ -149,6 +149,27 @@ TEST(WebGpuDispatchNormalizationTest, Conv2dSpatialTiledConfigAndDeviceLimits) {
   EXPECT_TRUE(Conv2dSpatialTiledPrefersWeightPrefetch(64));
   EXPECT_FALSE(Conv2dSpatialTiledPrefersWeightPrefetch(0));
   EXPECT_FALSE(Conv2dSpatialTiledPrefersWeightPrefetch(65));
+  {
+    // NHWC [1, 64, 8, 512]: the standard tile stays at 64 workgroups (prefetch on),
+    // while the narrow tile would raise the dispatch to 128 and must not be selected.
+    Conv2dSpatialTiledConfig base_config;
+    ASSERT_TRUE(GetConv2dSpatialTiledConfig(512, base_config));
+    Conv2dSpatialTiledConfig narrow_config;
+    ASSERT_TRUE(GetConv2dSpatialTiledConfig(512, narrow_config, true));
+    const auto workgroups = [](const Conv2dSpatialTiledConfig& cfg) {
+      const uint64_t dx = (8 + cfg.tile_width - 1) / cfg.tile_width;
+      const uint64_t dy = (64 + cfg.tile_height - 1) / cfg.tile_height;
+      const uint64_t oc_tiles = (512 + cfg.output_channels_tile - 1) / cfg.output_channels_tile;
+      return dx * dy * oc_tiles;
+    };
+    EXPECT_EQ(workgroups(base_config), 64u);
+    EXPECT_EQ(workgroups(narrow_config), 128u);
+    EXPECT_FALSE(Conv2dSpatialTiledPrefersNarrowOutputTile(workgroups(base_config),
+                                                           workgroups(narrow_config)));
+    // A narrow tile that keeps the dispatch within the gate is still selected.
+    EXPECT_TRUE(Conv2dSpatialTiledPrefersNarrowOutputTile(32u, 64u));
+    EXPECT_FALSE(Conv2dSpatialTiledPrefersNarrowOutputTile(65u, 32u));
+  }
   ASSERT_TRUE(GetConv2dSpatialTiledConfig(96, config));
   EXPECT_EQ(config.output_channels_tile, 32u);
   ASSERT_TRUE(GetConv2dSpatialTiledConfig(16, config));

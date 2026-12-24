@@ -372,13 +372,13 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
     ORT_RETURN_IF_NOT(GetConv2dSpatialTiledConfig(output_channels_u32, spatial_config),
                       "Spatial tiled eligibility and configuration disagree.");
     bool narrow_output_tile = false;
-    if (Conv2dSpatialTiledPrefersWeightPrefetch(count_workgroups(spatial_config))) {
-      Conv2dSpatialTiledConfig narrow_config;
-      if (GetConv2dSpatialTiledConfig(output_channels_u32, narrow_config, true) &&
-          fits_limits(narrow_config, true)) {
-        spatial_config = narrow_config;
-        narrow_output_tile = true;
-      }
+    Conv2dSpatialTiledConfig narrow_config;
+    if (GetConv2dSpatialTiledConfig(output_channels_u32, narrow_config, true) &&
+        fits_limits(narrow_config, true) &&
+        Conv2dSpatialTiledPrefersNarrowOutputTile(count_workgroups(spatial_config),
+                                                  count_workgroups(narrow_config))) {
+      spatial_config = narrow_config;
+      narrow_output_tile = true;
     }
     const uint64_t storage_buffers =
         GetStorageBufferSegmentCount(input->SizeInBytes(), limits.maxStorageBufferBindingSize) +
