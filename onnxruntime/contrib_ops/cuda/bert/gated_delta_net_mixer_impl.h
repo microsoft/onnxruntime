@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -40,6 +41,15 @@ struct Params {
   const float* dt_bias = nullptr;          // [Hv]
   const T* norm_weight = nullptr;          // [Dv]
   const int32_t* capture_count = nullptr;  // [B] or null
+  // Deferred state updates (all three null or all three set): the first pending_count[b] captured rows of the previous
+  // call are applied to the past states before the tokens run.
+  const T* pending_conv = nullptr;         // [B, capacity, conv_channels]
+  const float* pending_state = nullptr;    // the layout of state_update
+  const int32_t* pending_count = nullptr;  // [B]; negative: nothing pending and no deferral
+  bool defers = false;                     // a request keeps its past states if conv_update and state_update cover its tokens
+  // The kernel may read the states, the pending updates, capture_count and the convolution weights while the preceding
+  // kernel is still running.
+  bool early_loads = false;
   // Device scalar with the number of leading rows a batch-1 verify window computes (see GatedDeltaNet); null otherwise.
   const int64_t* active_rows = nullptr;
   T* output = nullptr;  // [B, S, Hv * Dv]
@@ -70,6 +80,26 @@ bool FusedKernelAvailable(int sm_major);
 
 template <typename T>
 Status LaunchGatedDeltaNetMixer(const Params<T>& params, cudaStream_t stream);
+
+// The prompt chunks the bfloat16 kernel of gated_delta_net_mixer_prompt_impl.cu serves: at least 32 tokens, all of them
+// active, whose states need no pending updates.
+bool SupportsPromptKernel(int sm_major, size_t max_shared_memory_per_block, int batch, int seq_len, int num_heads_qk,
+                          int num_heads_v, int head_size_qk, int head_size_v, int kernel_size, int state_length,
+                          int capacity);
+
+Status LaunchGatedDeltaNetMixerPrompt(const Params<__nv_bfloat16>& params, cudaStream_t stream);
+
+// folded = the history past_conv [B, conv_channels, state_length] after the first pending_count[b] rows of
+// pending_conv.
+template <typename T>
+Status LaunchFoldConvHistory(const T* past_conv, const T* pending_conv, const int32_t* pending_count, T* folded,
+                             int batch, int conv_channels, int state_length, int capacity, cudaStream_t stream);
+
+// Copies folded into present_conv for the requests whose state update is deferred (see GatedDeltaNetMixer).
+template <typename T>
+Status LaunchKeepDeferredConvHistory(const T* folded, const int32_t* pending_count, const int32_t* capture_count,
+                                     const int64_t* active_rows, T* present_conv, int batch, int seq_len,
+                                     int conv_channels, int state_length, int capacity, cudaStream_t stream);
 
 // Gated RMS normalization of the recurrence output core [tokens, Hv, 128] into output [tokens, Hv * 128] with the
 // head permutation of the op and the gate z [tokens, z_stride]. Same arithmetic as GatedRMSNorm on 16-bit types.

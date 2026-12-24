@@ -221,6 +221,180 @@ __device__ __forceinline__ void MatrixX(float (&acc)[4], const float* m, const f
   MmaTf32(acc, a0.x, a0.y, a0.z, a0.w, __float_as_uint(lo0), __float_as_uint(hi0));
   MmaTf32(acc, a1.x, a1.y, a1.z, a1.w, __float_as_uint(lo1), __float_as_uint(hi1));
 }
+
+// One chunk of the scan for the warp that owns 8 value columns of the state st. values holds the chunk's values and out
+// (unscaled output) and d (the value deltas of the transitions) receive its results, all in MMA accumulator layout: the
+// rows (lane >> 2) and (lane >> 2) + 8 of the column pair 2 * (lane & 3).
+__device__ __forceinline__ void ScanStep(float (&st)[kS / 16][4], const __nv_bfloat16* q_tile,
+                                         const __nv_bfloat16* k_tile, const ControlTile& ctl, const float (&values)[4],
+                                         int lane, float (&hist_acc)[4], float (&d)[4]) {
+  constexpr int kMT = kS / 16;  // 8 key tiles of 16
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  // The state products run on a BF16 copy of exp(G_0) * S (see Control). Pack it range-normalized, as
+  // S'' = exp(G_0) * S * 2^-E with max |S''| <= 2^-8, so a decayed state does not round to zero in BF16 and
+  // Q S'' / K S'' cannot overflow for BF16 Q and K. The FP32 results are scaled back by 2^E only after each row's
+  // relative decay (prefix) is applied. Power-of-two scaling is exact, so normal-range results are unchanged.
+  const float head_decay = ctl.head[0];
+  float state_max = 0.0f;
+#pragma unroll
+  for (int m = 0; m < kMT; ++m) {
+    state_max = fmaxf(state_max, fmaxf(fmaxf(fabsf(st[m][0]), fabsf(st[m][1])),
+                                       fmaxf(fabsf(st[m][2]), fabsf(st[m][3]))));
+  }
+  state_max = __uint_as_float(__reduce_max_sync(0xffffffffu, __float_as_uint(state_max)));
+  int state_exp = 0;
+  int decay_exp = 0;
+  (void)frexpf(state_max, &state_exp);
+  const float decay_mantissa = frexpf(head_decay, &decay_exp);
+  const int pack_shift = -state_exp - 8;
+  const int pack_shift_a = pack_shift / 2;
+  const float pack_a = ldexpf(1.0f, pack_shift_a);
+  const float pack_b = ldexpf(decay_mantissa, pack_shift - pack_shift_a);
+  const int unpack_exp = decay_exp - pack_shift;
+  const int unpack_a = unpack_exp / 3;
+  const int unpack_b = (unpack_exp - unpack_a) / 2;
+  const float unpack0 = ldexpf(1.0f, unpack_a);
+  const float unpack1 = ldexpf(1.0f, unpack_b);
+  const float unpack2 = ldexpf(1.0f, unpack_exp - unpack_a - unpack_b);
+  const auto unpack = [&](float x) { return x * unpack0 * unpack1 * unpack2; };
+
+  for (float& x : hist_acc) x = 0.0f;
+  float pred[4] = {};
+  bool loses_range = false;
+#pragma unroll
+  for (int m = 0; m < kMT; ++m) {
+    uint32_t ka[4];
+    uint32_t qa[4];
+    LoadBf16A(k_tile, m * 16, lane, ka);
+    LoadBf16A(q_tile, m * 16, lane, qa);
+    float scaled[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      scaled[j] = st[m][j] * pack_a * pack_b;
+      loses_range |= st[m][j] != 0.0f && fabsf(scaled[j]) < 0x1p-126f;
+    }
+    const uint32_t b0 = MovmatrixTrans(PackBf16x2(scaled[0], scaled[1]));
+    const uint32_t b1 = MovmatrixTrans(PackBf16x2(scaled[2], scaled[3]));
+    MmaBf16(pred, ka[0], ka[1], ka[2], ka[3], b0, b1);
+    MmaBf16(hist_acc, qa[0], qa[1], qa[2], qa[3], b0, b1);
+  }
+
+  float r[4];
+  bool needs_wide = loses_range && head_decay != 0.0f;
+  // An underflow in the separate prefix multiply loses less than 2^(unpack_exp - 126). If the sum that the product goes
+  // into (the residual, or the output below) is at least 2^24 times larger, this is below the rounding error of that sum
+  // in FP32, which the solve and later tokens see in any case. With real decays the prefixes of fast-decaying heads pass
+  // through this range in most chunks, next to values of ordinary size.
+  const float underflow_matters_below = unpack_exp > 0 ? ldexpf(1.0f, unpack_exp - 102) : 0.0f;
+  bool history_underflows[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const float prefix = ctl.prefix[g + (j >= 2 ? 8 : 0)];
+    const bool has_decay = prefix != 0.0f && head_decay != 0.0f;
+    const float p_scaled = prefix * pred[j];
+    const float h_scaled = prefix * hist_acc[j];
+    // A large restoration exponent can make a flushed MMA result significant.
+    needs_wide |= has_decay && unpack_exp > 32 && (fabsf(pred[j]) < 0x1p-126f || fabsf(hist_acc[j]) < 0x1p-126f);
+    needs_wide |= has_decay && pred[j] != 0.0f && fabsf(p_scaled) < 0x1p-126f &&
+                  fabsf(values[j]) < underflow_matters_below;
+    history_underflows[j] = has_decay && hist_acc[j] != 0.0f && fabsf(h_scaled) < 0x1p-126f;
+    r[j] = values[j] - unpack(p_scaled);
+    hist_acc[j] = unpack(h_scaled);
+    needs_wide |= !isfinite(r[j]) || !isfinite(hist_acc[j]);
+  }
+
+  // Unscaled output = (diag(prefix) * Q S + mqk * Delta).
+  for (float& x : d) x = 0.0f;
+  needs_wide = __any_sync(0xffffffffu, needs_wide);
+  if (!needs_wide) {
+    MatrixX(d, ctl.solve, r, lane);
+    MatrixX(hist_acc, ctl.mqk, d, lane);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      needs_wide |= history_underflows[j] && fabsf(hist_acc[j]) < underflow_matters_below;
+    }
+    needs_wide = __any_sync(0xffffffffu, needs_wide);
+  }
+  if (needs_wide) {
+    // Restore Q*S in wide arithmetic, and keep the residual wide through the beta-weighted solve.
+    double q_sum[4] = {};
+    double k_sum[4] = {};
+#pragma unroll
+    for (int m = 0; m < kMT; ++m) {
+#pragma unroll 1
+      for (int r = 0; r < 16; ++r) {
+        const int key = m * 16 + r;
+        const int src_lane = (r & 7) * 4 + t;
+        const double s0 = __shfl_sync(0xffffffffu, r < 8 ? st[m][0] : st[m][2], src_lane);
+        const double s1 = __shfl_sync(0xffffffffu, r < 8 ? st[m][1] : st[m][3], src_lane);
+        const int idx0 = VectorIndex(g, key);
+        const int idx1 = VectorIndex(g + 8, key);
+        const double q0 = __bfloat162float(q_tile[idx0]);
+        const double q1 = __bfloat162float(q_tile[idx1]);
+        const double k0 = __bfloat162float(k_tile[idx0]);
+        const double k1 = __bfloat162float(k_tile[idx1]);
+        q_sum[0] += q0 * s0;
+        q_sum[1] += q0 * s1;
+        q_sum[2] += q1 * s0;
+        q_sum[3] += q1 * s1;
+        k_sum[0] += k0 * s0;
+        k_sum[1] += k0 * s1;
+        k_sum[2] += k1 * s0;
+        k_sum[3] += k1 * s1;
+      }
+    }
+    double residual[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const double decay = static_cast<double>(head_decay) * ctl.prefix[g + (j >= 2 ? 8 : 0)];
+      residual[j] = values[j] - k_sum[j] * decay;
+      hist_acc[j] = static_cast<float>(q_sum[j] * decay);
+    }
+    double delta[4] = {};
+#pragma unroll 1
+    for (int row = 0; row < kCK; ++row) {
+      const int src_lane = (row & 7) * 4 + t;
+      const double r0 = __shfl_sync(0xffffffffu, row < 8 ? residual[0] : residual[2], src_lane);
+      const double r1 = __shfl_sync(0xffffffffu, row < 8 ? residual[1] : residual[3], src_lane);
+      const double a0 = ctl.solve[FragmentIndex(g, row)];
+      const double a1 = ctl.solve[FragmentIndex(g + 8, row)];
+      delta[0] += a0 * r0;
+      delta[1] += a0 * r1;
+      delta[2] += a1 * r0;
+      delta[3] += a1 * r1;
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      d[j] = static_cast<float>(delta[j]);
+    }
+    MatrixX(hist_acc, ctl.mqk, d, lane);
+  }
+
+#pragma unroll
+  for (int m = 0; m < kMT; ++m) {
+    // The FP32 state carries the first-token decay from here on.
+    st[m][0] *= head_decay;
+    st[m][1] *= head_decay;
+    st[m][2] *= head_decay;
+    st[m][3] *= head_decay;
+  }
+
+  // S = exp(G_last - G_0) * (exp(G_0) * S) + K^T * diag(suffix) * Delta (state stays FP32 in registers).
+  const uint32_t db0 = MovmatrixTrans(PackBf16x2(d[0] * ctl.suffix[g], d[1] * ctl.suffix[g]));
+  const uint32_t db1 = MovmatrixTrans(PackBf16x2(d[2] * ctl.suffix[g + 8], d[3] * ctl.suffix[g + 8]));
+  const float decay = ctl.prefix[kCK - 1];
+#pragma unroll
+  for (int m = 0; m < kMT; ++m) {
+    st[m][0] *= decay;
+    st[m][1] *= decay;
+    st[m][2] *= decay;
+    st[m][3] *= decay;
+    uint32_t af[4];
+    LoadBf16ATrans(k_tile, m * 16, lane, af);
+    MmaBf16(st[m], af[0], af[1], af[2], af[3], db0, db1);
+  }
+}
 #endif
 
 template <int kG>
@@ -571,171 +745,24 @@ __global__ void __launch_bounds__((kDV / 8 + 1) * 32) GatedDeltaNetReg16ScanKern
     const ScanStage<kDV>& sg = sm.stage[slot];
     const ControlTile& ctl = sg.control;
 
-    // The state products run on a BF16 copy of exp(G_0) * S (see Control). Pack it range-normalized, as
-    // S'' = exp(G_0) * S * 2^-E with max |S''| <= 2^-8, so a decayed state does not round to zero in BF16 and
-    // Q S'' / K S'' cannot overflow for BF16 Q and K. The FP32 results are scaled back by 2^E only after each row's
-    // relative decay (prefix) is applied. Power-of-two scaling is exact, so normal-range results are unchanged.
-    const float head_decay = ctl.head[0];
-    float state_max = 0.0f;
-#pragma unroll
-    for (int m = 0; m < kMT; ++m) {
-      state_max = fmaxf(state_max, fmaxf(fmaxf(fabsf(st[m][0]), fabsf(st[m][1])),
-                                         fmaxf(fabsf(st[m][2]), fabsf(st[m][3]))));
-    }
-    state_max = __uint_as_float(__reduce_max_sync(0xffffffffu, __float_as_uint(state_max)));
-    int state_exp = 0;
-    int decay_exp = 0;
-    (void)frexpf(state_max, &state_exp);
-    const float decay_mantissa = frexpf(head_decay, &decay_exp);
-    const int pack_shift = -state_exp - 8;
-    const int pack_shift_a = pack_shift / 2;
-    const float pack_a = ldexpf(1.0f, pack_shift_a);
-    const float pack_b = ldexpf(decay_mantissa, pack_shift - pack_shift_a);
-    const int unpack_exp = decay_exp - pack_shift;
-    const int unpack_a = unpack_exp / 3;
-    const int unpack_b = (unpack_exp - unpack_a) / 2;
-    const float unpack0 = ldexpf(1.0f, unpack_a);
-    const float unpack1 = ldexpf(1.0f, unpack_b);
-    const float unpack2 = ldexpf(1.0f, unpack_exp - unpack_a - unpack_b);
-    const auto unpack = [&](float x) { return x * unpack0 * unpack1 * unpack2; };
-
-    float hist_acc[4] = {};
-    float pred[4] = {};
-    bool loses_range = false;
-#pragma unroll
-    for (int m = 0; m < kMT; ++m) {
-      uint32_t ka[4];
-      uint32_t qa[4];
-      LoadBf16A(sg.qk.k, m * 16, lane, ka);
-      LoadBf16A(sg.qk.q, m * 16, lane, qa);
-      float scaled[4];
-#pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        scaled[j] = st[m][j] * pack_a * pack_b;
-        loses_range |= st[m][j] != 0.0f && fabsf(scaled[j]) < 0x1p-126f;
-      }
-      const uint32_t b0 = MovmatrixTrans(PackBf16x2(scaled[0], scaled[1]));
-      const uint32_t b1 = MovmatrixTrans(PackBf16x2(scaled[2], scaled[3]));
-      MmaBf16(pred, ka[0], ka[1], ka[2], ka[3], b0, b1);
-      MmaBf16(hist_acc, qa[0], qa[1], qa[2], qa[3], b0, b1);
-    }
-
     const float2 v0p = __bfloat1622float2(
         *reinterpret_cast<const __nv_bfloat162*>(sg.value + ValueIndex<kDV>(g, col)));
     const float2 v1p = __bfloat1622float2(
         *reinterpret_cast<const __nv_bfloat162*>(sg.value + ValueIndex<kDV>(g + 8, col)));
     const float values[4] = {v0p.x, v0p.y, v1p.x, v1p.y};
-    float r[4];
-    bool needs_wide = loses_range && head_decay != 0.0f;
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      const float prefix = ctl.prefix[g + (j >= 2 ? 8 : 0)];
-      const float p_scaled = prefix * pred[j];
-      const float h_scaled = prefix * hist_acc[j];
-      // A large restoration exponent can make a flushed MMA result significant. Also catch underflow in the
-      // separate prefix multiply, even when the normalized MMA result itself was normal.
-      needs_wide |= prefix != 0.0f && head_decay != 0.0f &&
-                    ((unpack_exp > 32 && (fabsf(pred[j]) < 0x1p-126f || fabsf(hist_acc[j]) < 0x1p-126f)) ||
-                     (unpack_exp > 0 && ((pred[j] != 0.0f && fabsf(p_scaled) < 0x1p-126f) ||
-                                         (hist_acc[j] != 0.0f && fabsf(h_scaled) < 0x1p-126f))));
-      r[j] = values[j] - unpack(p_scaled);
-      hist_acc[j] = unpack(h_scaled);
-      needs_wide |= !isfinite(r[j]) || !isfinite(hist_acc[j]);
-    }
-
-    float d[4] = {};
-    if (__any_sync(0xffffffffu, needs_wide)) {
-      // Restore Q*S in wide arithmetic, and keep the residual wide through the beta-weighted solve.
-      double q_sum[4] = {};
-      double k_sum[4] = {};
-#pragma unroll
-      for (int m = 0; m < kMT; ++m) {
-#pragma unroll 1
-        for (int r = 0; r < 16; ++r) {
-          const int key = m * 16 + r;
-          const int src_lane = (r & 7) * 4 + t;
-          const double s0 = __shfl_sync(0xffffffffu, r < 8 ? st[m][0] : st[m][2], src_lane);
-          const double s1 = __shfl_sync(0xffffffffu, r < 8 ? st[m][1] : st[m][3], src_lane);
-          const int idx0 = VectorIndex(g, key);
-          const int idx1 = VectorIndex(g + 8, key);
-          const double q0 = __bfloat162float(sg.qk.q[idx0]);
-          const double q1 = __bfloat162float(sg.qk.q[idx1]);
-          const double k0 = __bfloat162float(sg.qk.k[idx0]);
-          const double k1 = __bfloat162float(sg.qk.k[idx1]);
-          q_sum[0] += q0 * s0;
-          q_sum[1] += q0 * s1;
-          q_sum[2] += q1 * s0;
-          q_sum[3] += q1 * s1;
-          k_sum[0] += k0 * s0;
-          k_sum[1] += k0 * s1;
-          k_sum[2] += k1 * s0;
-          k_sum[3] += k1 * s1;
-        }
-      }
-      double residual[4];
-#pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        const double decay = static_cast<double>(head_decay) * ctl.prefix[g + (j >= 2 ? 8 : 0)];
-        residual[j] = values[j] - k_sum[j] * decay;
-        hist_acc[j] = static_cast<float>(q_sum[j] * decay);
-      }
-      double delta[4] = {};
-#pragma unroll 1
-      for (int row = 0; row < kCK; ++row) {
-        const int src_lane = (row & 7) * 4 + t;
-        const double r0 = __shfl_sync(0xffffffffu, row < 8 ? residual[0] : residual[2], src_lane);
-        const double r1 = __shfl_sync(0xffffffffu, row < 8 ? residual[1] : residual[3], src_lane);
-        const double a0 = ctl.solve[FragmentIndex(g, row)];
-        const double a1 = ctl.solve[FragmentIndex(g + 8, row)];
-        delta[0] += a0 * r0;
-        delta[1] += a0 * r1;
-        delta[2] += a1 * r0;
-        delta[3] += a1 * r1;
-      }
-#pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        d[j] = static_cast<float>(delta[j]);
-      }
-    } else {
-      MatrixX(d, ctl.solve, r, lane);
-    }
-
-#pragma unroll
-    for (int m = 0; m < kMT; ++m) {
-      // The FP32 state carries the first-token decay from here on.
-      st[m][0] *= head_decay;
-      st[m][1] *= head_decay;
-      st[m][2] *= head_decay;
-      st[m][3] *= head_decay;
-    }
-
-    // Output = scale * (diag(prefix) * Q S + mqk * Delta).
-    MatrixX(hist_acc, ctl.mqk, d, lane);
+    float out[4];
+    float d[4];
+    ScanStep(st, sg.qk.q, sg.qk.k, ctl, values, lane, out, d);
 
     const int t0 = (chunk_base + c_local) * kCK + g;
     if (t0 < seq_len) {
       __nv_bfloat16* o0 = pack.output + (tok_base + t0) * v_out_stride + static_cast<int64_t>(hv) * kS + v0 + col;
-      *reinterpret_cast<__nv_bfloat162*>(o0) = __floats2bfloat162_rn(hist_acc[0] * p.scale, hist_acc[1] * p.scale);
+      *reinterpret_cast<__nv_bfloat162*>(o0) = __floats2bfloat162_rn(out[0] * p.scale, out[1] * p.scale);
     }
     if (t0 + 8 < seq_len) {
       __nv_bfloat16* o1 =
           pack.output + (tok_base + t0 + 8) * v_out_stride + static_cast<int64_t>(hv) * kS + v0 + col;
-      *reinterpret_cast<__nv_bfloat162*>(o1) = __floats2bfloat162_rn(hist_acc[2] * p.scale, hist_acc[3] * p.scale);
-    }
-
-    // S = exp(G_last - G_0) * (exp(G_0) * S) + K^T * diag(suffix) * Delta (state stays FP32 in registers).
-    const uint32_t db0 = MovmatrixTrans(PackBf16x2(d[0] * ctl.suffix[g], d[1] * ctl.suffix[g]));
-    const uint32_t db1 = MovmatrixTrans(PackBf16x2(d[2] * ctl.suffix[g + 8], d[3] * ctl.suffix[g + 8]));
-    const float decay = ctl.prefix[kCK - 1];
-#pragma unroll
-    for (int m = 0; m < kMT; ++m) {
-      st[m][0] *= decay;
-      st[m][1] *= decay;
-      st[m][2] *= decay;
-      st[m][3] *= decay;
-      uint32_t af[4];
-      LoadBf16ATrans(sg.qk.k, m * 16, lane, af);
-      MmaBf16(st[m], af[0], af[1], af[2], af[3], db0, db1);
+      *reinterpret_cast<__nv_bfloat162*>(o1) = __floats2bfloat162_rn(out[2] * p.scale, out[3] * p.scale);
     }
 
     __syncwarp();

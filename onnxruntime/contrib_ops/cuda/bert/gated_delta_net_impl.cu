@@ -133,8 +133,9 @@ __device__ __forceinline__ bool IsDeferredRow(const VariantPack<T>& pack, const 
   if (!pack.defer_state_update || seq_len <= 0 || pack.capture_count == nullptr || p.state_update_capacity <= 0) {
     return false;
   }
+  if (pack.mixer_deferral && pack.pending_count != nullptr && pack.pending_count[b] < 0) return false;
   const int capped = max(0, min(pack.capture_count[b], p.state_update_capacity));
-  return capped == seq_len;
+  return pack.mixer_deferral ? capped >= seq_len : capped == seq_len;
 }
 
 template <typename T>
@@ -2074,6 +2075,26 @@ Status LaunchRecurrent(const Descriptor& desc, bool warp_specialized, const Vari
 
 }  // namespace
 
+template <typename T>
+Status LaunchFoldPendingState(const Descriptor& desc, const VariantPack<T>& pack, cudaStream_t stream) {
+  KernelParams p{};
+  p.num_heads_q = desc.num_heads_q;
+  p.num_heads_k = desc.num_heads_k;
+  p.num_heads_v = desc.num_heads_v;
+  p.state_update_capacity = desc.state_update_capacity;
+  p.decay_per_key_dim_flag = desc.decay_per_key_dim ? 1 : 0;
+  const int threads = 256;
+  const dim3 grid(desc.batch, desc.num_heads_v,
+                  (desc.head_size_v * desc.head_size_qk + threads * 4 - 1) / (threads * 4));
+  GatedDeltaNetApplyPendingKernel<T><<<grid, threads, 0, stream>>>(pack, p, desc.head_size_qk, desc.head_size_v);
+  return CUDA_CALL(cudaGetLastError());
+}
+
+template Status LaunchFoldPendingState<float>(const Descriptor&, const VariantPack<float>&, cudaStream_t);
+template Status LaunchFoldPendingState<half>(const Descriptor&, const VariantPack<half>&, cudaStream_t);
+template Status LaunchFoldPendingState<__nv_bfloat16>(const Descriptor&, const VariantPack<__nv_bfloat16>&,
+                                                      cudaStream_t);
+
 template <typename T, bool InputTypeGates>
 static Status LaunchGatedDeltaNetTypedGates(const Descriptor& desc, const Plan& plan, const VariantPack<T>& pack,
                                             float scale, int max_threads_per_block,
@@ -2099,10 +2120,7 @@ static Status LaunchGatedDeltaNetTypedGates(const Descriptor& desc, const Plan& 
     // The chunked engines read the state once per CTA in their own layout and do not fold pending
     // transitions, so fold them into final_state first and run the engine in place from there.
     ORT_RETURN_IF_NOT(pack.final_state != nullptr, "GatedDeltaNet: pending_state_update requires final_state");
-    const int threads = 256;
-    const dim3 grid(desc.batch, desc.num_heads_v, (desc.head_size_v * desc.head_size_qk + threads * 4 - 1) / (threads * 4));
-    GatedDeltaNetApplyPendingKernel<T><<<grid, threads, 0, stream>>>(pack, p, desc.head_size_qk, desc.head_size_v);
-    ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
+    ORT_RETURN_IF_ERROR(LaunchFoldPendingState<T>(desc, pack, stream));
     VariantPack<T> folded = pack;
     folded.initial_state = pack.final_state;
     folded.pending_state_update = nullptr;
