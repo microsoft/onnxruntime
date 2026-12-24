@@ -141,6 +141,7 @@ Do not modify directly.*
   * <a href="#com.microsoft.SampleOp">com.microsoft.SampleOp</a>
   * <a href="#com.microsoft.Sampling">com.microsoft.Sampling</a>
   * <a href="#com.microsoft.ScaledSiLU">com.microsoft.ScaledSiLU</a>
+  * <a href="#com.microsoft.ShiftMixTransition">com.microsoft.ShiftMixTransition</a>
   * <a href="#com.microsoft.SkipGroupNorm">com.microsoft.SkipGroupNorm</a>
   * <a href="#com.microsoft.SkipLayerNormalization">com.microsoft.SkipLayerNormalization</a>
   * <a href="#com.microsoft.SkipSimplifiedLayerNormalization">com.microsoft.SkipSimplifiedLayerNormalization</a>
@@ -9206,6 +9207,71 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Constrain input and output to floating-point tensors.</dd>
 <dt><tt>M</tt> : tensor(float), tensor(float16), tensor(bfloat16)</dt>
 <dd>Constrain the optional scale to floating-point tensors.</dd>
+</dl>
+
+
+### <a name="com.microsoft.ShiftMixTransition"></a><a name="com.microsoft.shiftmixtransition">**com.microsoft.ShiftMixTransition**</a>
+
+  Everything between two projections of a DFlash2 sublayer. Rows form blocks of block_length; shift(x)[t] is x[t-1]
+  within a block and 0 in the first row of a block. H is the hidden width, G the number of mix groups.
+  
+    y        = round_T(round_T(block_output * F0) + round_T(shift(block_output) * F1))     finish_mix = [F0, F1]
+    r        = residual + y                                                                 (r = residual without y)
+    n        = SimplifiedLayerNormalization(r, norm_weight, epsilon)
+    C        = round_T(round_T(n @ mix_weight) reshaped to [rows, 4, G, 1] + base_mix)      [rows, 4, G, H / G]
+    output   = round_T(round_T(n * C0) + round_T(shift(n) * C1))
+    finish_mix_out = [C2, C3]
+  
+  r is rounded to T before the normalization, as in SkipSimplifiedLayerNormalization. block_output and finish_mix are
+  given together (absent for the first sublayer). mix_weight and base_mix are given together (absent after the last
+  sublayer; output is then n).
+
+#### Version
+
+This version of the operator has been available since version 1 of the 'com.microsoft' operator set.
+
+#### Attributes
+
+<dl>
+<dt><tt>block_length</tt> : int</dt>
+<dd>Rows per draft block.</dd>
+<dt><tt>epsilon</tt> : float</dt>
+<dd>Normalization epsilon.</dd>
+</dl>
+
+#### Inputs (4 - 6)
+
+<dl>
+<dt><tt>block_output</tt> (optional) : T</dt>
+<dd>Previous projection output, shape (rows, H).</dd>
+<dt><tt>finish_mix</tt> (optional) : T</dt>
+<dd>finish_mix_out of the previous transition, shape (rows, 2, H).</dd>
+<dt><tt>residual</tt> : T</dt>
+<dd>Residual stream, shape (rows, H).</dd>
+<dt><tt>norm_weight</tt> : T</dt>
+<dd>Shape (H).</dd>
+<dt><tt>mix_weight</tt> (optional) : T</dt>
+<dd>Shape (H, 4 * G).</dd>
+<dt><tt>base_mix</tt> (optional) : T</dt>
+<dd>Shape (1, 1, 4, G, H / G).</dd>
+</dl>
+
+#### Outputs (1 - 3)
+
+<dl>
+<dt><tt>output</tt> : T</dt>
+<dd>Input of the next projection, shape (rows, H).</dd>
+<dt><tt>residual_out</tt> (optional) : T</dt>
+<dd>Updated residual stream, shape (rows, H).</dd>
+<dt><tt>finish_mix_out</tt> (optional) : T</dt>
+<dd>Shape (rows, 2, H). Requires mix_weight.</dd>
+</dl>
+
+#### Type Constraints
+
+<dl>
+<dt><tt>T</tt> : tensor(bfloat16), tensor(float16)</dt>
+<dd>Constrain the data type to 16-bit floats.</dd>
 </dl>
 
 
