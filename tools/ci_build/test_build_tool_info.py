@@ -565,7 +565,7 @@ class TestBuildToolInfo(unittest.TestCase):
                 ns = runpy.run_path(str(installer), run_name="install_build_tools_test")
 
             long_path = ns["long_path"]
-            with patch("os.path.abspath", side_effect=lambda p: str(p)):
+            with patch("os.path.abspath", side_effect=str):
                 self.assertEqual(str(long_path(r"C:\hostedtoolcache\vcpkg")), r"\\?\C:\hostedtoolcache\vcpkg")
                 self.assertEqual(str(long_path(r"\\server\share\vcpkg")), r"\\?\UNC\server\share\vcpkg")
                 self.assertEqual(str(long_path(r"\\?\C:\already\extended")), r"\\?\C:\already\extended")

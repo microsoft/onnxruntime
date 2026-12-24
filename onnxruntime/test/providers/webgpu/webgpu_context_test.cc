@@ -3530,6 +3530,30 @@ TEST(WebGpuContextTest, PreservedDefaultContextReusesMatchingConfigAndRecreatesO
       EXPECT_EQ(recovered_context.Instance().WaitAny(recovered_device.GetLostFuture(), 0), wgpu::WaitStatus::TimedOut);
     }
 
+    // Idle preserved context with an uncaptured device error must also be recreated when acquired
+    // via allocator DefaultContext().
+    recovered_device.InjectError(wgpu::ErrorType::Validation, "idle-preserved-uncaptured-error");
+    wgpu::Device default_context_device;
+    {
+      auto& allocator_context = webgpu::WebGpuContextFactory::DefaultContext();
+      default_context_device = allocator_context.Device();
+      EXPECT_NE(default_context_device.Get(), nullptr);
+      EXPECT_NE(default_context_device.Get(), recovered_device.Get());
+      EXPECT_EQ(allocator_context.Instance().WaitAny(default_context_device.GetLostFuture(), 0),
+                wgpu::WaitStatus::TimedOut);
+      webgpu::WebGpuContextFactory::ReleaseContext(0);
+    }
+
+    // Re-establish an idle preserved context so the mismatch test below verifies recreating an
+    // existing idle preserved context (DefaultContext() creates a non-preserved context).
+    wgpu::Device preserved_before_mismatch;
+    {
+      auto preserved_ep = WebGpuProviderFactoryCreator::Create(base_options)->CreateProvider();
+      ASSERT_NE(preserved_ep, nullptr);
+      preserved_before_mismatch = webgpu::WebGpuContextFactory::GetContext(0).Device();
+      ASSERT_NE(preserved_before_mismatch.Get(), nullptr);
+    }
+
     // Idle preserved context with a different creation-time limit/mode must be recreated.
     {
       ConfigOptions custom_options;
@@ -3539,7 +3563,7 @@ TEST(WebGpuContextTest, PreservedDefaultContextReusesMatchingConfigAndRecreatesO
       auto custom_ep = WebGpuProviderFactoryCreator::Create(custom_options)->CreateProvider();
       ASSERT_NE(custom_ep, nullptr);
       const auto& custom_context = webgpu::WebGpuContextFactory::GetContext(0);
-      EXPECT_NE(custom_context.Device().Get(), recovered_device.Get());
+      EXPECT_NE(custom_context.Device().Get(), preserved_before_mismatch.Get());
       EXPECT_EQ(custom_context.ValidationMode(), webgpu::ValidationMode::Full);
       EXPECT_EQ(custom_context.DeviceLimits().maxStorageBuffersPerShaderStage, 8u);
     }
@@ -3561,6 +3585,48 @@ TEST(WebGpuContextTest, PreservedDefaultContextReusesMatchingConfigAndRecreatesO
       EXPECT_NE(webgpu::WebGpuContextFactory::GetContext(0).Device().Get(), nullptr);
     }
 
+#if !defined(__wasm__)
+    // A preserved context configured with dawnCacheInterface must be inherited (not recreated)
+    // by a subsequent sequential session that omits dawnCacheInterface, while explicit "0"
+    // recreates the idle context without caching.
+    {
+      OrtDawnCacheInterface cache{};
+      cache.version = ORT_DAWN_CACHE_INTERFACE_VERSION;
+      cache.load = [](const void*, size_t, void*, size_t, void*) -> size_t { return 0; };
+      cache.store = [](const void*, size_t, const void*, size_t, void*) {};
+
+      ConfigOptions cached_options = base_options;
+      ASSERT_STATUS_OK(cached_options.AddConfigEntry(
+          kDawnCacheInterface, std::to_string(reinterpret_cast<uintptr_t>(&cache)).c_str()));
+
+      wgpu::Device cached_device;
+      {
+        auto cached_ep = WebGpuProviderFactoryCreator::Create(cached_options)->CreateProvider();
+        ASSERT_NE(cached_ep, nullptr);
+        cached_device = webgpu::WebGpuContextFactory::GetContext(0).Device();
+        ASSERT_NE(cached_device.Get(), nullptr);
+      }
+
+      {
+        auto omitted_ep = WebGpuProviderFactoryCreator::Create(base_options)->CreateProvider();
+        ASSERT_NE(omitted_ep, nullptr);
+        EXPECT_EQ(webgpu::WebGpuContextFactory::GetContext(0).Device().Get(), cached_device.Get());
+      }
+
+      {
+        ConfigOptions disabled_options = base_options;
+        ASSERT_STATUS_OK(disabled_options.AddConfigEntry(kDawnCacheInterface, "0"));
+        auto disabled_ep = WebGpuProviderFactoryCreator::Create(disabled_options)->CreateProvider();
+        ASSERT_NE(disabled_ep, nullptr);
+        EXPECT_NE(webgpu::WebGpuContextFactory::GetContext(0).Device().Get(), cached_device.Get());
+      }
+
+      cached_device = nullptr;
+    }
+#endif
+
+    preserved_before_mismatch = nullptr;
+    default_context_device = nullptr;
     recovered_device = nullptr;
     first_device = nullptr;
   });

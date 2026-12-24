@@ -178,10 +178,13 @@ def _remove_path(path):
     target = long_path(path)
     if not os.path.lexists(target):
         return
-    is_link_or_file = os.path.islink(target) or not os.path.isdir(target)
-    if not is_link_or_file and hasattr(os.path, "isjunction") and os.path.isjunction(target):
-        is_link_or_file = True
-    if is_link_or_file:
+    if hasattr(os.path, "isjunction") and os.path.isjunction(target):
+        try:
+            os.rmdir(target)
+        except FileNotFoundError:
+            pass
+        return
+    if os.path.islink(target) or not os.path.isdir(target):
         _unlink_file(path)
         return
     rmtree_kwargs = (

@@ -1962,6 +1962,16 @@ Status TensorrtExecutionProvider::OnRunEnd(bool sync_stream, const onnxruntime::
 }
 
 Status TensorrtExecutionProvider::Sync() const {
+  int prev_device_id = device_id_;
+  const bool switch_device = cudaGetDevice(&prev_device_id) == cudaSuccess && prev_device_id != device_id_;
+  if (switch_device) {
+    CUDA_RETURN_IF_ERROR(cudaSetDevice(device_id_));
+  }
+  auto restore_device = gsl::finally([switch_device, prev_device_id]() {
+    if (switch_device) {
+      static_cast<void>(cudaSetDevice(prev_device_id));
+    }
+  });
   CUDA_RETURN_IF_ERROR(cudaDeviceSynchronize());
   return Status::OK();
 }
