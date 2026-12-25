@@ -39,6 +39,7 @@ class GatedDeltaNetMixer final : public onnxruntime::cuda::CudaKernel {
     size_t gate_bytes = 0;            // element size of decay and beta
     bool gates_in_input_type = true;  // decay and beta hold T instead of float
     const int64_t* active_rows = nullptr;
+    const int32_t* tree_parent_ids = nullptr;  // set when a request may be a tree
     // The convolution history the kernels read: past_conv_state, or a copy of it when present_conv_state overlaps it.
     const void* conv_history = nullptr;
   };

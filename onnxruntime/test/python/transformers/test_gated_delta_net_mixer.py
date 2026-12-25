@@ -172,11 +172,15 @@ def _build_model(
     t_conv_state=False,
     pending_conv_weight=None,
     update_outputs=True,
+    tree=False,
 ):
     """t_conv_state makes past_conv_state and present_conv_state a graph input and output of type T. With
     pending_conv_weight, the fused model gets the deferred state updates and this constant conv_weight. No node may write
-    the states or the pending updates of such a model, so those of type T are graph inputs as well."""
+    the states or the pending updates of such a model, so those of type T are graph inputs as well. tree adds the graph
+    input tree_parent_ids."""
     inputs, outputs = _io(geo, batch, seq_len, capacity, with_bias, combined)
+    if tree:
+        inputs["tree_parent_ids"] = [batch * seq_len]
     pending = pending_conv_weight is not None
     initializers = []
     if pending:
@@ -190,7 +194,7 @@ def _build_model(
     nodes = []
     graph_inputs = []
     for name, shape in inputs.items():
-        if name in ("capture_count", "pending_count"):
+        if name in ("capture_count", "pending_count", "tree_parent_ids"):
             graph_inputs.append(helper.make_tensor_value_info(name, TensorProto.INT32, shape))
         elif (t_conv_state or pending) and name in ("past_conv_state", "pending_conv"):
             graph_inputs.append(helper.make_tensor_value_info(name, elem_type, shape))
@@ -227,7 +231,8 @@ def _build_model(
                     "dt_bias",
                     "norm_weight",
                     capture,
-                    *(["pending_conv", "pending_recurrent", "pending_count"] if pending else []),
+                    *(["pending_conv", "pending_recurrent", "pending_count"] if pending else [""] * 3 if tree else []),
+                    *(["tree_parent_ids"] if tree else []),
                 ],
                 ["output", "present_conv_state", "present_recurrent_state", *conv_update, *capsule],
                 domain="com.microsoft",
@@ -252,7 +257,7 @@ def _build_model(
         nodes += [
             helper.make_node(
                 "CausalConvWithState",
-                ["qkv", "conv_weight", bias, "past_conv_state"],
+                ["qkv", "conv_weight", bias, "past_conv_state", *(["tree_parent_ids"] if tree else [])],
                 ["conv_out", "present_conv_state", *conv_update],
                 domain="com.microsoft",
                 activation="silu",
@@ -276,6 +281,7 @@ def _build_model(
                     "a_log",
                     "dt_bias",
                     capture,
+                    *(["", "", "", "tree_parent_ids"] if tree else []),
                 ],
                 ["core", "present_recurrent_state", *capsule],
                 domain="com.microsoft",
@@ -784,6 +790,163 @@ class TestGatedDeltaNetMixer(unittest.TestCase):
             else:
                 got = value.numpy()
             np.testing.assert_array_equal(got, want[name], err_msg=name)
+
+    def _check_tree(self, geo, batch, elem_type, parents, transpose=True, capacity=8):
+        """The fused op against the composition for the rows `parents` of every request; returns feeds and outputs."""
+        seq_len = len(parents[0])
+        args = (geo, batch, seq_len, elem_type, capacity, transpose, "sigmoid", True, True, False)
+        feeds = _make_feeds(geo, batch, seq_len, elem_type, capacity, True, True, False, np.random.default_rng(seq_len))
+        feeds["tree_parent_ids"] = np.array(parents, np.int32).reshape(-1)
+        got, want = (
+            self._run(self._bf16_session(_build_model(*args, fused=f, tree=True)), feeds) for f in (True, False)
+        )
+        for name in ("present_conv_state_f32", "conv_state_update_f32"):
+            np.testing.assert_array_equal(got[name], want[name], err_msg=name)
+        tolerance = _OUTPUT_TOLERANCE[elem_type]
+        np.testing.assert_allclose(got["output_f32"], want["output_f32"], rtol=tolerance, atol=tolerance)
+        for b in range(batch):
+            np.testing.assert_allclose(
+                got["present_recurrent_state"][b],
+                want["present_recurrent_state"][b],
+                rtol=_STATE_TOLERANCE,
+                atol=_STATE_TOLERANCE,
+            )
+            transitions = (got["recurrent_state_update"][b], want["recurrent_state_update"][b])
+            _check_transitions(geo, capacity, seq_len, *transitions, _STATE_TOLERANCE)
+        return feeds, got
+
+    def test_trees_match_composition(self):
+        chain, star, linear = [-1, 0, 1, 2, 3, 4, 5, 6], [-1, *[0] * 7], [-2] * 8
+        bushy = [[-1, 0, 0, 1, 1, 3, 2, 5], [-1, -1, 0, 1, 2, 2, 0, 6], [-1, 0, 1, 1, 0, 2, 5, 3]]
+        for elem_type in (TensorProto.BFLOAT16, TensorProto.FLOAT16):
+            with self.subTest(case="one request", elem_type=elem_type):
+                for parents in (chain, star, *bushy, bushy[0][:5], [-1]):
+                    self._check_tree(_Geometry(2, 6), 1, elem_type, [parents])
+            with self.subTest(case="trees next to a linear request", elem_type=elem_type):
+                self._check_tree(_Geometry(2, 4), 4, elem_type, [bushy[0], linear, bushy[1], star], transpose=False)
+        with self.subTest(case="one thread block per head"):
+            self._check_tree(_Geometry(16, 48), 2, TensorProto.BFLOAT16, bushy[:2])
+        with self.subTest(case="too many rows for the fused kernel"):
+            self._check_tree(_Geometry(2, 6), 1, TensorProto.BFLOAT16, [[*bushy[0], 7, 7, 4, 8]])
+        with self.subTest(case="siblings do not see each other"):
+            geo, bf16 = _Geometry(2, 6), TensorProto.BFLOAT16
+            feeds, got = self._check_tree(geo, 1, bf16, [bushy[0]])
+            args = (geo, 1, 5, bf16, 8, True, "sigmoid", True, True, False)
+            path = [0, 1, 3, 5, 7]
+            alone = {name: value for name, value in feeds.items() if name != "tree_parent_ids"}
+            for name in ("projected_f32", "gates_f32"):
+                alone[name] = feeds[name][:, path]
+            want = self._run(self._bf16_session(_build_model(*args, fused=True)), alone)
+            np.testing.assert_allclose(got["output_f32"][:, path], want["output_f32"], rtol=2e-2, atol=2e-2)
+            np.testing.assert_allclose(
+                got["present_recurrent_state"], want["present_recurrent_state"], rtol=1e-5, atol=1e-5
+            )
+
+    def test_cuda_graph_replay_defers_trees(self):
+        # Every replay verifies another tree. It first applies the accepted path of the tree before, whose rows the caller
+        # moved to the front, and keeps the states before its own rows. Only the active rows count.
+        geo, seq_len, capacity, elem_type = _Geometry(2, 8), 8, 8, TensorProto.FLOAT16
+        args = (elem_type, capacity, True, "sigmoid", False, True, False)
+        shared = (
+            "conv_weight_f32",
+            "a_log",
+            "dt_bias",
+            "norm_weight_f32",
+            "past_conv_state_f32",
+            "past_recurrent_state",
+        )
+        steps = []
+        for seed in range(4):
+            rng = np.random.default_rng(200 + seed)
+            steps.append(_make_feeds(geo, 1, seq_len, elem_type, capacity, False, True, False, rng))
+            steps[seed].update({name: steps[0][name] for name in shared})
+        trees = (
+            [-1, 0, 0, 1, 2, 2, 3, 6],
+            [-1, 0, 1, 1, 0, 0, 0, 0],
+            [-1, 0, 0, 0, 3, 4, 1, 2],
+            [-1, 0, 5, 1, 1, 1, 1, 1],
+        )
+        active_rows = (0, 4, 0, 0)  # rows 4 to 7 of the second tree are padding
+        accepted = ([0, 1, 3, 6], [0, 1, 3], [0, 3, 4, 5], [])
+
+        options = onnxruntime.SessionOptions()
+        options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_DISABLE_ALL
+        weight = steps[0]["conv_weight_f32"]
+        model = _build_model(geo, 1, seq_len, *args, fused=True, pending_conv_weight=weight, tree=True)
+        graph = onnxruntime.InferenceSession(model, options, providers=[(_CUDA, {"enable_cuda_graph": "1"})])
+        word = _cuda_value(np.zeros(1, dtype=np.int64))
+        run_options = onnxruntime.RunOptions()
+        run_options.add_run_config_entry("ep.cuda.decode_active_rows_ptr", str(word.data_ptr()))
+        binding = graph.io_binding()
+        outputs = {o.name: np.zeros(o.shape, dtype=np.float32) for o in graph.get_outputs()}
+        device_outputs = {name: _cuda_value(value) for name, value in outputs.items()}
+        for name, value in device_outputs.items():
+            binding.bind_ortvalue_output(name, value)
+        device_inputs = {}
+
+        def replay(feeds, active):
+            for node in graph.get_inputs():
+                value = feeds[node.name] if node.name in feeds else feeds[node.name + "_f32"]
+                value = value.astype(np.float16) if node.type == "tensor(float16)" else value
+                if node.name in device_inputs:
+                    _copy_to_cuda_value(device_inputs[node.name], value)
+                else:
+                    device_inputs[node.name] = _cuda_value(value)
+                    binding.bind_ortvalue_input(node.name, device_inputs[node.name])
+            _copy_to_cuda_value(word, np.array([active], dtype=np.int64))
+            graph.run_with_iobinding(binding, run_options)
+            return {name: _cuda_value_to_numpy(value, outputs[name]) for name, value in device_outputs.items()}
+
+        def path_front(updates, path):
+            """The state updates with the rows of the path in front."""
+            conv, capsule = (updates[n].copy() for n in ("conv_state_update_f32", "recurrent_state_update"))
+            conv[0, : len(path)] = updates["conv_state_update_f32"][0, path]
+            offset = 0
+            for width in (geo.hv, geo.key_width, geo.value_width):
+                rows = updates["recurrent_state_update"][0, offset : offset + capacity * width].reshape(capacity, width)
+                capsule[0, offset : offset + len(path) * width] = rows[path].reshape(-1)
+                offset += capacity * width
+            return {
+                "pending_conv_f32": conv,
+                "pending_recurrent": capsule,
+                "pending_count": np.array([len(path)], np.int32),
+            }
+
+        states = {name: steps[0][name] for name in ("past_conv_state_f32", "past_recurrent_state")}
+        committed = dict(states)  # what ordinary calls with the accepted rows alone give
+        nothing = np.zeros((1, capacity, geo.conv_channels), np.float32)
+        capsule_width = capacity * (geo.hv + geo.key_width + geo.value_width)
+        pending = {
+            "pending_conv_f32": nothing,
+            "pending_recurrent": np.zeros((1, capsule_width), np.float32),
+            "pending_count": np.zeros(1, np.int32),
+        }
+        for step, (feeds, parents, active, path) in enumerate(zip(steps, trees, active_rows, accepted, strict=True)):
+            with self.subTest(step=step):
+                tree = {"tree_parent_ids": np.array(parents, np.int32)}
+                got = replay({**feeds, **states, **pending, **tree}, active)
+                malformed = step == 3  # the parent of row 2 comes after it; the pending rows are not applied either
+                kept = states if malformed else committed
+                np.testing.assert_array_equal(got["present_conv_state_f32"], kept["past_conv_state_f32"])
+                np.testing.assert_allclose(
+                    got["present_recurrent_state"], kept["past_recurrent_state"], rtol=1e-5, atol=1e-5
+                )
+                if malformed:
+                    self.assertTrue(np.isnan(got["output_f32"]).all())
+                    break
+                ordinary = {**feeds, **committed, "projected_f32": feeds["projected_f32"][:, path]}
+                ordinary["gates_f32"] = feeds["gates_f32"][:, path]
+                want = self._run(self._bf16_session(_build_model(geo, 1, len(path), *args, fused=True)), ordinary)
+                np.testing.assert_allclose(got["output_f32"][:, path], want["output_f32"], rtol=4e-3, atol=4e-3)
+                committed = {
+                    "past_conv_state_f32": want["present_conv_state_f32"],
+                    "past_recurrent_state": want["present_recurrent_state"],
+                }
+                states = {
+                    "past_conv_state_f32": got["present_conv_state_f32"],
+                    "past_recurrent_state": got["present_recurrent_state"],
+                }
+                pending = path_front(got, path)
 
     def test_deferred_state_updates(self):
         # Applying the first n captured transitions at the start of the next call equals running that call from the

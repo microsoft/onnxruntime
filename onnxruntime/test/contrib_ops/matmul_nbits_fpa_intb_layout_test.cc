@@ -762,7 +762,7 @@ void ExpectFp8PrefillOneHotRows(int64_t rows, bool swiglu, int declined_launch =
   // power of two that keeps |a| / s <= 448.
   const auto e4m3 = [](float v) {
     int e = 0;
-    std::frexp(std::abs(v) / 448.0f, &e);
+    static_cast<void>(std::frexp(std::abs(v) / 448.0f, &e));
     const float s = std::ldexp(1.0f, e);
     return Float8E4M3FN(v / s).ToFloat() * s;
   };

@@ -21,6 +21,12 @@
 // With deferred state updates (Params::pending_count) the past states, the pending rows and capture_count come from
 // outside the graph run. The kernel then loads the states, applies the pending rows and stores the resulting recurrent
 // state before it waits, which hides that traffic behind the input projection.
+//
+// kTree: the rows of a request form a speculative tree (Params::tree_parent_ids), and a row continues the path of its
+// ancestors instead of the row before it. A convolution tap reads the ancestor at its distance. The recurrence keeps the
+// incoming state S and adds what the ancestors contributed: after the path a_1 .. a_n the state is
+//   W_0 S + sum_i W_i delta_i k_i^T    with W_i the product of the decays after a_i,
+// so a row needs S k and S q, the products of its key and query with the keys of its ancestors, and their deltas.
 
 #include "contrib_ops/cuda/bert/gated_delta_net_mixer_impl.h"
 #include "core/providers/cuda/cu_inc/programmatic_launch.cuh"
@@ -33,6 +39,7 @@
 
 #include "contrib_ops/cuda/bert/gated_delta_net_impl.h"
 #include "contrib_ops/cuda/bert/gated_delta_net_mma.cuh"
+#include "contrib_ops/cuda/bert/tree_parent_ids_device.cuh"
 #include "core/providers/cuda/cu_inc/cuda_type_helper.cuh"
 #include "core/providers/cuda/cuda_common.h"
 
@@ -190,6 +197,31 @@ __device__ __forceinline__ float ConvAt(const ConvChannel<T>& c, const float (&x
   return to_float(from_float<T>(sum));
 }
 
+// The parents of a request's rows in one register: byte t holds 1 + the parent of row t. The row before the first one of a
+// path is -1, the last entry of the past, and the one before that is -2.
+__device__ __forceinline__ int ParentRow(uint64_t parents, int t) {
+  return t < 0 ? t - 1 : static_cast<int>((parents >> (8 * t)) & 0xffu) - 1;
+}
+
+// ConvAt for row t of a tree. x points to the channel's input of row 0, `stride` elements apart from the next row's.
+template <typename T>
+__device__ __forceinline__ float ConvOnPath(const ConvChannel<T>& c, const float* x, int stride, uint64_t parents,
+                                            int t) {
+  static_assert(kKernelSize == 4, "three entries of the past");
+  int row[kKernelSize];
+  row[kKernelSize - 1] = t;
+#pragma unroll
+  for (int tap = kKernelSize - 2; tap >= 0; --tap) row[tap] = ParentRow(parents, row[tap + 1]);
+  float sum = c.bias;
+#pragma unroll
+  for (int tap = 0; tap < kKernelSize; ++tap) {
+    const float past = row[tap] == -1 ? c.last[2] : row[tap] == -2 ? c.last[1] : c.last[0];
+    sum += (row[tap] >= 0 ? x[row[tap] * stride] : past) * c.w[tap];
+  }
+  sum = sum / (1.0f + expf(-sum));
+  return to_float(from_float<T>(sum));
+}
+
 // Writes the channel's present state, which ends with its last state_length active inputs, and its compact state update.
 template <typename T>
 __device__ __forceinline__ void StoreConvState(const Params<T>& p, int b, int conv_channels, int ch,
@@ -270,10 +302,10 @@ __device__ __forceinline__ void ApplyTransition(float4 (&st)[kCols][4], const fl
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
 // Clusters and griddepcontrol need sm_90; the host launches this kernel only for an image built for sm_90+.
-template <typename T, bool kSilu, int kGroups>
+template <typename T, bool kSilu, int kGroups, bool kTree>
 __global__ void GatedDeltaNetMixerKernel(const Params<T>) {}
 #else
-template <typename T, bool kSilu, int kGroups>
+template <typename T, bool kSilu, int kGroups, bool kTree>
 __global__ void __launch_bounds__(Layout<kGroups>::kThreads) __cluster_dims__(kGroups, 1, 1)
     GatedDeltaNetMixerKernel(const Params<T> p) {
   using L = Layout<kGroups>;
@@ -291,6 +323,11 @@ __global__ void __launch_bounds__(Layout<kGroups>::kThreads) __cluster_dims__(kG
   __shared__ float s_beta[kMaxTokens];
   // The rounded recurrence output of the whole head: each CTA writes its columns here and into its peers' copies.
   __shared__ __align__(16) T s_row[kMaxTokens][kHeadSize];
+  // Trees: k_a . k_t and k_a . q_t times the decays after row a, for the rows a on the path to row t, and the product of
+  // all decays of that path.
+  __shared__ float s_key_key[kTree ? kMaxTokens : 1][kTree ? kMaxTokens : 1];
+  __shared__ float s_key_query[kTree ? kMaxTokens : 1][kTree ? kMaxTokens : 1];
+  __shared__ float s_path_decay[kTree ? kMaxTokens : 1];
 
   // Every CTA of the cluster must have started before a peer writes its shared memory; the wait is before the
   // recurrence.
@@ -336,7 +373,22 @@ __global__ void __launch_bounds__(Layout<kGroups>::kThreads) __cluster_dims__(kG
   const bool captures = p.state_update != nullptr && p.capture_count != nullptr && p.capacity > 0;
   const int requested_captures = captures ? p.capture_count[b] : 0;
   const int requested_pending = p.pending_count != nullptr ? p.pending_count[b] : -1;
-  const int pending = max(0, min(requested_pending, p.capacity));
+  uint64_t parents = 0;
+  bool malformed = false;  // as in GatedDeltaNet: NaN outputs, and the past states stay
+  if constexpr (kTree) {
+    using tree_verify_device::TreeRowKind;
+    const int64_t row0 = static_cast<int64_t>(b) * seq_len;
+    const TreeRowKind kind = tree_verify_device::TreeRowKindWarp(p.tree_parent_ids, row0, seq_len, lane);
+    malformed = kind == TreeRowKind::kInvalid;
+#pragma unroll
+    for (int t = 0; t < kMaxTokens; ++t) {
+      if (t < seq_len && !malformed) {
+        const int parent = kind == TreeRowKind::kTree ? p.tree_parent_ids[row0 + t] : t - 1;
+        parents |= static_cast<uint64_t>(parent + 1) << (8 * t);
+      }
+    }
+  }
+  const int pending = malformed ? 0 : max(0, min(requested_pending, p.capacity));
   const int covered = p.defers && requested_pending >= 0 ? min(requested_captures, p.capacity) : 0;
 
   // Load the first pending transitions with the state so that all of these independent loads are in flight together.
@@ -435,6 +487,7 @@ __global__ void __launch_bounds__(Layout<kGroups>::kThreads) __cluster_dims__(kG
     const int64_t active = *p.active_rows;
     if (active > 0 && active < seq_len) run_len = static_cast<int>(active);
   }
+  if (malformed) run_len = 0;
   const bool deferred = covered >= run_len;
   if (recurrence && deferred) store_state();
 
@@ -451,9 +504,27 @@ __global__ void __launch_bounds__(Layout<kGroups>::kThreads) __cluster_dims__(kG
     float x[kMaxTokens];
 #pragma unroll
     for (int t = 0; t < kMaxTokens; ++t) x[t] = to_float(raw[slot][t]);
+    if constexpr (kTree) {
+      // The ancestors differ per row, so the taps read the inputs from the place of the outputs.
+      float* column = u < kHeadSize ? &s_q[0][u] : u < 2 * kHeadSize ? &s_k[0][u - kHeadSize] : &s_v[0][u - 2 * kHeadSize];
+      const int stride = u < 2 * kHeadSize ? kHeadSize : kGroupCols;
+      float out[kMaxTokens];
+#pragma unroll
+      for (int t = 0; t < kMaxTokens; ++t) {
+        if (t < seq_len) column[t * stride] = x[t];
+      }
+#pragma unroll
+      for (int t = 0; t < kMaxTokens; ++t) {
+        out[t] = t < seq_len ? ConvOnPath<T>(conv[slot], column, stride, parents, t) : 0.0f;
+      }
+#pragma unroll
+      for (int t = 0; t < kMaxTokens; ++t) {
+        if (t < seq_len) column[t * stride] = out[t];
+      }
+    }
 #pragma unroll
     for (int t = 0; t < kMaxTokens; ++t) {
-      if (t < seq_len) {
+      if (!kTree && t < seq_len) {
         const float out = ConvAt<T>(conv[slot], x, t);
         if (u < kHeadSize) {
           s_q[t][u] = out;
@@ -492,10 +563,70 @@ __global__ void __launch_bounds__(Layout<kGroups>::kThreads) __cluster_dims__(kG
     }
   }
   __syncthreads();
+  if constexpr (kTree) {
+    if (warp < run_len) {
+      const int t = warp;
+      float kt[kRegs], qt[kRegs];
+#pragma unroll
+      for (int i = 0; i < kRegs; ++i) {
+        kt[i] = s_k[t][lane + i * 32];
+        qt[i] = s_q[t][lane + i * 32];
+      }
+      float weight = 1.0f;
+      for (int a = t; a >= 0; a = ParentRow(parents, a)) {
+        float key_key = 0.0f, key_query = 0.0f;
+#pragma unroll
+        for (int i = 0; i < kRegs; ++i) {
+          const float ka = s_k[a][lane + i * 32];
+          key_key = fmaf(ka, kt[i], key_key);
+          key_query = fmaf(ka, qt[i], key_query);
+        }
+        key_key = WarpReduce(key_key);
+        key_query = WarpReduce(key_query);
+        if (lane == 0) {
+          s_key_key[t][a] = weight * key_key;
+          s_key_query[t][a] = weight * key_query;
+        }
+        weight *= s_decay[a];
+      }
+      if (lane == 0) s_path_decay[t] = weight;
+    }
+    __syncthreads();
+  }
   if constexpr (kGroups > 1) ClusterWait();
 
   if (recurrence) {
-    for (int t = 0; t < run_len; ++t) {
+    // st stays the incoming state. Lane j of a group finishes column c = j.
+    for (int t = 0; kTree && t < run_len; ++t) {
+      float4 kk[4], qq[4];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        kk[i] = *reinterpret_cast<const float4*>(&s_k[t][32 * i + 4 * j]);
+        qq[i] = *reinterpret_cast<const float4*>(&s_q[t][32 * i + 4 * j]);
+      }
+#pragma unroll
+      for (int c = 0; c < kColsPerGroup; ++c) {
+        const float state_key = gdn::ColumnDot8Lanes(st[c], kk);
+        const float state_query = gdn::ColumnDot8Lanes(st[c], qq);
+        if (j == c) {
+          const int col = local_col + c * kColStride;
+          const int parent = ParentRow(parents, t);
+          float retrieved = s_path_decay[t] * state_key;
+          for (int a = parent; a >= 0; a = ParentRow(parents, a)) {
+            retrieved = fmaf(s_key_key[t][a], s_delta[a][col], retrieved);
+          }
+          const float delta = s_beta[t] * (s_v[t][col] - retrieved);
+          float out = s_path_decay[t] * state_query;
+          for (int a = parent; a >= 0; a = ParentRow(parents, a)) {
+            out = fmaf(s_key_query[t][a], s_delta[a][col], out);
+          }
+          out = fmaf(s_key_query[t][t], delta, out);
+          s_delta[t][col] = delta;
+          s_row[t][rank * kGroupCols + col] = static_cast<T>(p.scale * out);
+        }
+      }
+    }
+    for (int t = 0; !kTree && t < run_len; ++t) {
       float4 kk[4], qq[4];
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
@@ -541,10 +672,11 @@ __global__ void __launch_bounds__(Layout<kGroups>::kThreads) __cluster_dims__(kG
       }
     }
     if (j == 0) {
+      const T unused = static_cast<T>(malformed ? tree_verify_device::InvalidTreeRowOutput() : 0.0f);
       for (int t = run_len; t < seq_len; ++t) {
 #pragma unroll
         for (int c = 0; c < kColsPerGroup; ++c) {
-          s_row[t][rank * kGroupCols + local_col + c * kColStride] = static_cast<T>(0.0f);
+          s_row[t][rank * kGroupCols + local_col + c * kColStride] = unused;
         }
       }
     }
@@ -573,7 +705,28 @@ __global__ void __launch_bounds__(Layout<kGroups>::kThreads) __cluster_dims__(kG
     *reinterpret_cast<uint2*>(p.output + ((token0 + norm_row) * p.num_heads_v + head) * kHeadSize + lane * 4) =
         GatedNormRow<T, kSilu>(LoadU2(&s_row[norm_row][lane * 4]), gv2, sv2, p.epsilon);
   }
-  if (recurrence && !deferred) store_state();
+  if (recurrence && !deferred) {
+    if constexpr (kTree) {
+      // The state after the last row: the transitions of its path, the one of the root first.
+      uint64_t path = 0;
+      int length = 0;
+      for (int a = run_len - 1; a >= 0; a = ParentRow(parents, a)) {
+        path = (path << 8) | static_cast<uint64_t>(a);
+        ++length;
+      }
+      for (int i = 0; i < length; ++i, path >>= 8) {
+        const int a = static_cast<int>(path & 0xffu);
+        float4 key[4];
+        float delta[kColsPerGroup];
+#pragma unroll
+        for (int r = 0; r < 4; ++r) key[r] = *reinterpret_cast<const float4*>(&s_k[a][32 * r + 4 * j]);
+#pragma unroll
+        for (int c = 0; c < kColsPerGroup; ++c) delta[c] = s_delta[a][local_col + c * kColStride];
+        ApplyTransition(st, key, s_decay[a], delta);
+      }
+    }
+    store_state();
+  }
   if (captures) {
     const int capture_count = min(max(0, min(min(requested_captures, p.capacity), seq_len)), run_len);
     for (int idx = tid; idx < capture_count * kGroupCols; idx += kThreads) {
@@ -645,13 +798,19 @@ __global__ void __launch_bounds__(128) GatedDeltaNetMixerNormKernel(const T* cor
       GatedNormRow<T, kSilu>(xv2, gv2, sv2, epsilon);
 }
 
-template <typename T, bool kSilu, int kGroups>
+template <typename T, bool kSilu, int kGroups, bool kTree>
 cudaError_t LaunchFused(const Params<T>& p, cudaStream_t stream) {
-  onnxruntime::cuda::PreferSharedMemory<GatedDeltaNetMixerKernel<T, kSilu, kGroups>>();
+  onnxruntime::cuda::PreferSharedMemory<GatedDeltaNetMixerKernel<T, kSilu, kGroups, kTree>>();
   return onnxruntime::cuda::LaunchKernel(
-      GatedDeltaNetMixerKernel<T, kSilu, kGroups>,
+      GatedDeltaNetMixerKernel<T, kSilu, kGroups, kTree>,
       dim3(kGroups, static_cast<unsigned int>(p.num_heads_v), static_cast<unsigned int>(p.batch)),
       dim3(32, Layout<kGroups>::kWarps, 1), stream, true, p);
+}
+
+template <typename T, bool kSilu, int kGroups>
+cudaError_t LaunchFused(const Params<T>& p, cudaStream_t stream) {
+  return p.tree_parent_ids != nullptr ? LaunchFused<T, kSilu, kGroups, true>(p, stream)
+                                      : LaunchFused<T, kSilu, kGroups, false>(p, stream);
 }
 
 int DeviceSmCount() {
@@ -694,8 +853,10 @@ bool FusedKernelAvailable(int sm_major) {
              attributes.binaryVersion >= 90;
     };
     cached_available =
-        image_ok(GatedDeltaNetMixerKernel<T, true, 1>) && image_ok(GatedDeltaNetMixerKernel<T, false, 1>) &&
-        image_ok(GatedDeltaNetMixerKernel<T, true, 2>) && image_ok(GatedDeltaNetMixerKernel<T, false, 2>);
+        image_ok(GatedDeltaNetMixerKernel<T, true, 1, false>) &&
+        image_ok(GatedDeltaNetMixerKernel<T, false, 1, false>) &&
+        image_ok(GatedDeltaNetMixerKernel<T, true, 2, false>) &&
+        image_ok(GatedDeltaNetMixerKernel<T, false, 2, false>);
     static_cast<void>(cudaGetLastError());
     cached_device = device;
   }

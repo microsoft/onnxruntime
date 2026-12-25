@@ -50,6 +50,8 @@ struct Params {
   // The kernel may read the states, the pending updates, capture_count and the convolution weights while the preceding
   // kernel is still running.
   bool early_loads = false;
+  // [B * S] or null: the parents of the rows of speculative trees (see the op); -2 in every row of a linear request.
+  const int32_t* tree_parent_ids = nullptr;
   // Device scalar with the number of leading rows a batch-1 verify window computes (see GatedDeltaNet); null otherwise.
   const int64_t* active_rows = nullptr;
   T* output = nullptr;  // [B, S, Hv * Dv]
