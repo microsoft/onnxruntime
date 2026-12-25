@@ -790,13 +790,13 @@ class ONNXQuantizer(BaseQuantizer):
         Quantized the bias. Zero Point == 0 and Scale == Input_Scale * Weight_Scale
         """
 
+        # In a subgraph, the scales of a later consumer may be in the parent graph only. It then keeps the existing bias.
         is_later_consumer = bias_name in self.quantized_value_map
         if is_later_consumer and (
             # QGemm has no beta, so a copy would not be right either.
             beta not in (0, 1)
             # A float 8 model keeps a float bias without a scale.
             or self.weight_qType == onnx_proto.TensorProto.FLOAT8E4M3FN
-            # The weight was quantized in a parent graph.
             or weight_name not in self.quantized_value_map
         ):
             return self.quantized_value_map[bias_name].q_name
@@ -804,6 +804,8 @@ class ONNXQuantizer(BaseQuantizer):
         # get scale for weight
         weight_scale_name = self.quantized_value_map[weight_name].scale_name
         weight_initializer = find_by_name(weight_scale_name, self.model.initializer())
+        if is_later_consumer and weight_initializer is None:
+            return self.quantized_value_map[bias_name].q_name
         weight_scale = tensor_proto_to_array(weight_initializer)
 
         # get scale for input
@@ -811,10 +813,14 @@ class ONNXQuantizer(BaseQuantizer):
             input_scale_name = self.quantized_value_map[input_name].scale_name
         elif input_name in self.quantization_params:
             _, input_scale_name, _, _, _ = self._get_quantization_params(input_name)
+        elif is_later_consumer:
+            return self.quantized_value_map[bias_name].q_name
         else:
             raise ValueError(f"Expected {input_name} to be in quantized value map for static quantization")
 
         inputscale_initializer = find_by_name(input_scale_name, self.model.initializer())
+        if is_later_consumer and inputscale_initializer is None:
+            return self.quantized_value_map[bias_name].q_name
         input_scale = tensor_proto_to_array(inputscale_initializer)
 
         # Adjust weight scale if quantizing to int32 may overflow due to a small scale

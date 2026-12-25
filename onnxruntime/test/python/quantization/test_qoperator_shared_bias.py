@@ -204,14 +204,16 @@ class TestQOperatorSharedBias(unittest.TestCase):
                 self.assertEqual(bias_names, {"conv0_quant": "B_quantized", "conv1_quant": "B_quantized_2"})
                 self.check_outputs_close(float_path, qop_path, feeds)
 
-    def test_quantizer_keeps_first_bias_when_subgraph_weight_comes_from_parent_graph(self):
+    def quantize_if_with_shared_bias(self, label, later_inputs, transposed=None):
+        """Quantizes a graph with an If whose then branch has two Conv sharing a bias, and returns their bias names.
+
+        The second Conv reads `later_inputs`. `transposed` names a parent tensor that the branch transposes to "t" first.
+        """
         rng = np.random.default_rng(0)
         shape = [1, 4, 4, 4]
-        weights = [
-            onnx.numpy_helper.from_array((0.2 * rng.standard_normal((4, 4, 3, 3))).astype(np.float32), name)
-            for name in ("W_parent", "W_sub")
-        ]
-        bias = onnx.numpy_helper.from_array(rng.standard_normal(4).astype(np.float32), "B")
+
+        def initializer(name, dims, scale=0.2):
+            return onnx.numpy_helper.from_array((scale * rng.standard_normal(dims)).astype(np.float32), name)
 
         def value_infos(names):
             return [onnx.helper.make_tensor_value_info(n, TensorProto.FLOAT, shape) for n in names]
@@ -219,26 +221,30 @@ class TestQOperatorSharedBias(unittest.TestCase):
         def conv(inputs, output):
             return onnx.helper.make_node("Conv", inputs, [output], name=f"conv_{output}", pads=[1, 1, 1, 1])
 
-        then_nodes = [conv(["x0", "W_sub", "B"], "then0"), conv(["x1", "W_parent", "B"], "then1")]
-        then_graph = onnx.helper.make_graph(then_nodes, "then", [], value_infos(["then0", "then1"]), [weights[1], bias])
+        then_nodes = [conv(["x0", "W0", "B"], "then0"), conv([*later_inputs, "B"], "then1")]
+        if transposed:
+            then_nodes.insert(0, onnx.helper.make_node("Transpose", [transposed], ["t"], name="t", perm=[0, 1, 3, 2]))
+        then_initializers = [initializer("W0", (4, 4, 3, 3)), initializer("W1", (4, 4, 3, 3)), initializer("B", 4, 1.0)]
+        then_graph = onnx.helper.make_graph(then_nodes, "then", [], value_infos(["then0", "then1"]), then_initializers)
         else_nodes = [onnx.helper.make_node("Identity", [f"x{i}"], [f"else{i}"]) for i in range(2)]
         else_graph = onnx.helper.make_graph(else_nodes, "else", [], value_infos(["else0", "else1"]))
         if_node = onnx.helper.make_node(
             "If", ["cond"], ["out0", "out1"], name="if", then_branch=then_graph, else_branch=else_graph
         )
         graph = onnx.helper.make_graph(
-            [conv(["x0", "W_parent"], "out2"), if_node],
-            "subgraph",
+            [conv(["x0", "W_parent"], "out2"), conv(["x1", "W_parent"], "out3"), if_node],
+            label,
             [onnx.helper.make_tensor_value_info("cond", TensorProto.BOOL, []), *value_infos(["x0", "x1"])],
-            value_infos(["out0", "out1", "out2"]),
-            [weights[0]],
+            value_infos(["out0", "out1", "out2", "out3"]),
+            [initializer("W_parent", (4, 4, 3, 3)), initializer("K_parent", shape, 8.0)],
         )
         model = onnx.shape_inference.infer_shapes(
             onnx.helper.make_model(graph, opset_imports=[onnx.helper.make_opsetid("", 17)])
         )
         add_infer_metadata(model)
         # Calibration does not reach tensors inside a subgraph, so the ranges are given here.
-        ranges = {"x0": 4, "x1": 32, "then0": 8, "then1": 40, "else0": 4, "else1": 32, "out0": 8, "out1": 40, "out2": 8}
+        ranges = {"x0": 4, "x1": 32, "t": 32, "then0": 8, "then1": 40, "else0": 4, "else1": 32}
+        ranges.update({"out0": 8, "out1": 40, "out2": 8, "out3": 40})
         tensors_range = TensorsData(
             CalibrationMethod.MinMax,
             {n: TensorData(lowest=np.float32(-r), highest=np.float32(r)) for n, r in ranges.items()},
@@ -254,14 +260,34 @@ class TestQOperatorSharedBias(unittest.TestCase):
             tensors_range,
             [],
             [],
-            ["Conv"],
+            ["Conv", "Transpose"],
             {"EnableSubgraph": True},
         )
         quantizer.quantize_model()
+        qop_path = os.path.join(self._tmp_dir_path, f"{label}.qop.onnx")
+        onnx.save_model(quantizer.model.model, qop_path)
+        session = onnxruntime.InferenceSession(qop_path, providers=["CPUExecutionProvider"])
+        x = np.ones(shape, np.float32)
+        session.run(None, {"cond": np.array(True), "x0": x, "x1": x})
         if_node = next(n for n in quantizer.model.model.graph.node if n.op_type == "If")
         then_branch = next(a.g for a in if_node.attribute if a.name == "then_branch")
-        convs = [n for n in then_branch.node if n.op_type == "QLinearConv"]
-        self.assertEqual([n.input[8] for n in convs], ["B_quantized", "B_quantized"])
+        return [n.input[8] for n in then_branch.node if n.op_type == "QLinearConv"]
+
+    def test_quantizer_keeps_first_bias_when_a_scale_is_in_the_parent_graph(self):
+        cases = {
+            "weight": (["x1", "W_parent"], None),
+            "transposed_weight": (["x1", "t"], "W_parent"),
+            "transposed_input": (["t", "W1"], "x1"),
+            "constant_input": (["K_parent", "W1"], None),
+        }
+        for label, (later_inputs, transposed) in cases.items():
+            with self.subTest(case=label):
+                bias_names = self.quantize_if_with_shared_bias(label, later_inputs, transposed)
+                self.assertEqual(bias_names, ["B_quantized", "B_quantized"])
+
+    def test_quantizer_gives_each_conv_its_own_bias_in_a_subgraph(self):
+        bias_names = self.quantize_if_with_shared_bias("own_bias", ["x1", "W1"])
+        self.assertEqual(bias_names, ["B_quantized", "B_quantized_1"])
 
     def test_quantize_static_shares_bias_when_input_scales_match(self):
         rng = np.random.default_rng(0)
