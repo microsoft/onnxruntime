@@ -107,6 +107,22 @@ const BROWSER_TEST_CASES = [
   ],
   [
     true,
+    true,
+    './browser-test-webgpu-jspi-fallback.js',
+    'ort.webgpu.bundle.min.mjs',
+    ['jspi=auto', 'num_threads=2', 'proxy=1'],
+    true,
+  ],
+  [
+    true,
+    true,
+    './browser-test-webgpu-jspi-fallback.js',
+    'ort.webgpu.bundle.min.mjs',
+    ['jspi=false', 'num_threads=2', 'proxy=1'],
+    true,
+  ],
+  [
+    true,
     false,
     './browser-test-webgpu-jspi-errors.js',
     'ort.webgpu.min.js',

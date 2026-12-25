@@ -41,38 +41,36 @@ const origin = isNode || typeof location === 'undefined' ? undefined : location.
  *
  * @returns true if the import.meta.url is hardcoded as a file URI.
  */
-export const isEsmImportMetaUrlHardcodedAsFileUri =
-  BUILD_DEFS.IS_ESM && BUILD_DEFS.ESM_IMPORT_META_URL! > 'file:' && BUILD_DEFS.ESM_IMPORT_META_URL! < 'file;';
+const isEsmImportMetaUrlHardcodedAsFileUri =
+  !BUILD_DEFS.IS_WORKER_BUNDLE &&
+  BUILD_DEFS.IS_ESM &&
+  BUILD_DEFS.ESM_IMPORT_META_URL! > 'file:' &&
+  BUILD_DEFS.ESM_IMPORT_META_URL! < 'file;';
 
 const getScriptSrc = (): string | undefined => {
   // if Nodejs, return undefined
   if (isNode) {
     return undefined;
   }
+  // In a dedicated worker bundle (`ort-wasm-worker-*.min.mjs`), `self.location.href` is always the exact runtime URL
+  // of the worker script across all bundlers (Vite IIFE/ESM, Webpack classic/module, Parcel, Rollup) and Blob workers.
+  if (BUILD_DEFS.IS_WORKER_BUNDLE) {
+    return typeof self !== 'undefined' ? self.location?.href : undefined;
+  }
   // if It's ESM, use import.meta.url
   if (BUILD_DEFS.IS_ESM) {
     // For ESM, if the import.meta.url is a file URL, this usually means the bundler rewrites `import.meta.url` to
     // the file path at compile time. In this case, this file path cannot be used to determine the runtime URL.
-    //
-    // We need to use the URL constructor like this:
-    // ```js
-    // new URL('actual-bundle-name.js', import.meta.url).href
-    // ```
-    // So that bundler can preprocess the URL correctly.
     if (isEsmImportMetaUrlHardcodedAsFileUri) {
-      // if the rewritten URL is a relative path, we need to use the origin to resolve the URL.
+      // Bundled ESM builds spawn workers via static `new Worker(new URL('./ort-wasm-worker-*.min.mjs', import.meta.url))`
+      // and rebase `.wasm` URLs separately, so they do not need to emit a static asset copy of the main bundle just
+      // to compute `scriptSrc`. Using `location.href` avoids duplicating the main bundle as a static asset in Webpack.
+      if (BUILD_DEFS.ENABLE_BUNDLE_WASM_JS) {
+        return typeof location !== 'undefined' ? location.href : undefined;
+      }
 
-      // The following is a workaround for Vite.
-      //
-      // Vite uses a bundler(rollup/rolldown) that does not rewrite `import.meta.url` to a file URL. So in theory, this
-      // code path should not be executed in Vite. However, the bundler does not know it and it still try to load the
-      // following pattern:
-      // - `return new URL('filename', import.meta.url).href`
-      //
-      // By replacing the pattern above with the following code, we can skip the resource loading behavior:
-      // - `const URL2 = URL; return new URL2('filename', import.meta.url).href;`
-      //
-      // And it still works in Webpack.
+      // For non-bundled ESM builds, use `const URL2 = URL; new URL2(BUNDLE_FILENAME, import.meta.url)` so Webpack
+      // resolves the runtime URL while Vite skips static asset loading.
       const URL2 = URL;
       return new URL(new URL2(BUILD_DEFS.BUNDLE_FILENAME, BUILD_DEFS.ESM_IMPORT_META_URL).href, origin).href;
     }
@@ -178,7 +176,93 @@ const dynamicImportDefault = async <T>(url: string): Promise<T> =>
  */
 const createProxyWorker: ((urlOverride?: string) => Worker) | undefined =
   // eslint-disable-next-line @typescript-eslint/no-require-imports, @typescript-eslint/no-var-requires
-  BUILD_DEFS.DISABLE_WASM_PROXY ? undefined : require('./proxy-worker/main').default;
+  BUILD_DEFS.DISABLE_WASM_PROXY || BUILD_DEFS.IS_WORKER_BUNDLE ? undefined : require('./proxy-worker/main').default;
+
+const crossOriginWorkerShimUrls = new Map<string, string>();
+
+/**
+ * Construct a Worker, falling back to a memoized same-origin Blob shim if the browser throws `SecurityError` for a
+ * cross-origin worker chunk URL (e.g., Webpack 5 / Next.js with a cross-origin `output.publicPath` / `assetPrefix`
+ * CDN). Memoizing the tiny shim URL avoids premature revocation while workers (or nested pthreads) load it.
+ */
+export const constructWorkerWithCrossOriginFallback = (
+  target: typeof Worker,
+  argArray: unknown[],
+  newTarget: NewableFunction,
+): Worker => {
+  try {
+    return Reflect.construct(target, argArray, newTarget) as Worker;
+  } catch (e) {
+    if (
+      typeof Blob !== 'undefined' &&
+      typeof URL !== 'undefined' &&
+      typeof URL.createObjectURL === 'function' &&
+      e &&
+      typeof e === 'object' &&
+      (e as { name?: unknown }).name === 'SecurityError'
+    ) {
+      const rawUrl = argArray[0];
+      const rawStr = rawUrl instanceof URL ? rawUrl.href : typeof rawUrl === 'string' ? rawUrl : undefined;
+      let resolvedUrl: string | undefined;
+      if (rawStr) {
+        try {
+          resolvedUrl = typeof location !== 'undefined' ? new URL(rawStr, location.href).href : rawStr;
+        } catch {
+          resolvedUrl = undefined;
+        }
+      }
+      if (resolvedUrl && /^https?:\/\//i.test(resolvedUrl)) {
+        const opts = argArray[1] as WorkerOptions | undefined;
+        const workerType = opts?.type === 'module' ? 'module' : 'classic';
+        const cacheKey = `${workerType}:${resolvedUrl}`;
+        let blobUrl = crossOriginWorkerShimUrls.get(cacheKey);
+        if (!blobUrl) {
+          const shimCode =
+            workerType === 'module'
+              ? `import ${JSON.stringify(resolvedUrl)};`
+              : `importScripts(${JSON.stringify(resolvedUrl)});`;
+          blobUrl = URL.createObjectURL(new Blob([shimCode], { type: 'text/javascript' }));
+          crossOriginWorkerShimUrls.set(cacheKey, blobUrl);
+        }
+        const nextArgs = [...argArray];
+        nextArgs[0] = blobUrl;
+        return Reflect.construct(target, nextArgs, newTarget) as Worker;
+      }
+    }
+    throw e;
+  }
+};
+
+const createBundledProxyWorkerWithCrossOriginFallback = (): Worker => {
+  if (typeof Worker !== 'undefined' && typeof globalThis !== 'undefined') {
+    const originalWorker = Worker;
+    const globalObj = globalThis as unknown as Record<string, unknown>;
+    const fallbackWorker = new Proxy(originalWorker, {
+      construct: (target, argArray, newTarget) => constructWorkerWithCrossOriginFallback(target, argArray, newTarget),
+    });
+    let installed = false;
+    try {
+      globalObj.Worker = fallbackWorker;
+      installed = true;
+    } catch {
+      // Degrade gracefully when globalThis.Worker is non-writable (e.g., hardened globals / SES).
+    }
+    try {
+      return createProxyWorker!();
+    } finally {
+      if (installed) {
+        try {
+          if (globalObj.Worker === fallbackWorker) {
+            globalObj.Worker = originalWorker;
+          }
+        } catch {
+          // ignore restoration error on locked-down globals
+        }
+      }
+    }
+  }
+  return createProxyWorker!();
+};
 
 /**
  * Import the proxy worker.
@@ -196,12 +280,30 @@ export const importProxyWorker = async (): Promise<[undefined | string, Worker]>
     throw new Error('Failed to load proxy worker: cannot determine the script source URL.');
   }
 
-  // If the script source is from the same origin, we can use the embedded proxy module directly.
+  // If the script source is from the same origin, create the proxy worker directly (using the dedicated worker entry
+  // URL for bundled ESM builds, or `scriptSrc` for classic/non-bundled builds). For bundled ESM builds whose bundler
+  // emits worker chunks on a cross-origin `publicPath` / `assetPrefix` CDN, transparently fall back to a same-origin
+  // Blob shim on `SecurityError`.
   if (isSameOrigin(scriptSrc)) {
+    if (BUILD_DEFS.IS_ESM && BUILD_DEFS.ENABLE_BUNDLE_WASM_JS) {
+      return [undefined, createBundledProxyWorkerWithCrossOriginFallback()];
+    }
     return [undefined, createProxyWorker!()];
   }
 
-  // Otherwise, need to preload
+  // Otherwise (e.g., cross-origin CDN), fetch the worker script and preload it as a same-origin Blob URL.
+  // For bundled ESM apps served from a cross-origin CDN where the bundler content-hashed the worker chunk filename,
+  // fall back to `createBundledProxyWorkerWithCrossOriginFallback()` if preloading the unhashed sibling filename fails.
+  if (BUILD_DEFS.IS_ESM && BUILD_DEFS.ENABLE_BUNDLE_WASM_JS) {
+    const workerScriptSrc = normalizeUrl(BUILD_DEFS.WORKER_FILENAME!) ?? scriptSrc;
+    try {
+      const url = await preload(workerScriptSrc);
+      return [url, createProxyWorker!(url)];
+    } catch {
+      return [undefined, createBundledProxyWorkerWithCrossOriginFallback()];
+    }
+  }
+
   const url = await preload(scriptSrc);
   return [url, createProxyWorker!(url)];
 };
@@ -240,6 +342,41 @@ const embeddedAsyncifyWasmModule: EmscriptenModuleFactory<OrtWasmModule> | undef
     : undefined;
 
 /**
+ * Resolve the bundled `.wasm` asset URL(s) from the main bundle's `import.meta.url` so each `.wasm` binary is
+ * statically referenced once per bundle (avoiding duplicate asset inlining in bundlers such as Vite library mode)
+ * and normalized to an absolute URL (for bundlers like Turbopack whose `relativeURL` returns root-relative paths).
+ */
+export const getBundledWasmUrls = (): { readonly jspi?: string; readonly fallback: string } | undefined => {
+  if (BUILD_DEFS.IS_ESM && BUILD_DEFS.ENABLE_BUNDLE_WASM_JS && !BUILD_DEFS.IS_WORKER_BUNDLE) {
+    const resolve = (url: string): string => (typeof location !== 'undefined' ? new URL(url, location.href).href : url);
+    if (!BUILD_DEFS.DISABLE_JSEP) {
+      return { fallback: resolve(new URL('ort-wasm-simd-threaded.jsep.wasm', BUILD_DEFS.ESM_IMPORT_META_URL).href) };
+    }
+    if (BUILD_DEFS.ENABLE_JSPI && BUILD_DEFS.ENABLE_JSPI_FALLBACK) {
+      return {
+        jspi: resolve(new URL('ort-wasm-simd-threaded.jspi.wasm', BUILD_DEFS.ESM_IMPORT_META_URL).href),
+        fallback: resolve(new URL('ort-wasm-simd-threaded.asyncify.wasm', BUILD_DEFS.ESM_IMPORT_META_URL).href),
+      };
+    }
+    if (BUILD_DEFS.ENABLE_JSPI) {
+      const jspiUrl = resolve(new URL('ort-wasm-simd-threaded.jspi.wasm', BUILD_DEFS.ESM_IMPORT_META_URL).href);
+      return { jspi: jspiUrl, fallback: jspiUrl };
+    }
+    if (!BUILD_DEFS.DISABLE_WEBGPU) {
+      return {
+        fallback: resolve(
+          BUILD_DEFS.ENABLE_ASYNCIFY_FULL
+            ? new URL('ort-wasm-simd-threaded-full.asyncify.wasm', BUILD_DEFS.ESM_IMPORT_META_URL).href
+            : new URL('ort-wasm-simd-threaded.asyncify.wasm', BUILD_DEFS.ESM_IMPORT_META_URL).href,
+        ),
+      };
+    }
+    return { fallback: resolve(new URL('ort-wasm-simd-threaded.wasm', BUILD_DEFS.ESM_IMPORT_META_URL).href) };
+  }
+  return undefined;
+};
+
+/**
  * Import the WebAssembly module.
  *
  * This function will perform the following steps:
@@ -247,9 +384,10 @@ const embeddedAsyncifyWasmModule: EmscriptenModuleFactory<OrtWasmModule> | undef
  * 2. If a preload is needed, it will preload the module and return the object URL.
  * 3. Otherwise, it will perform a dynamic import of the module.
  *
- * @returns - A promise that resolves to a tuple of 2 elements:
+ * @returns - A promise that resolves to a tuple of 3 elements:
  *            - The object URL of the preloaded module, or undefined if no preload is needed.
  *            - The default export of the module, which is a factory function to create the WebAssembly module.
+ *            - The bundled `.wasm` asset URL when using the embedded module without user overrides, or undefined.
  */
 export const importWasmModule = async (
   urlOverride: string | undefined,
@@ -257,7 +395,7 @@ export const importWasmModule = async (
   isMultiThreaded: boolean,
   isWasmOverridden: boolean,
   useJspi = false,
-): Promise<[undefined | string, EmscriptenModuleFactory<OrtWasmModule>]> => {
+): Promise<[undefined | string, EmscriptenModuleFactory<OrtWasmModule>, undefined | string]> => {
   //
   // Check if we should use the embedded module.
   //
@@ -296,14 +434,24 @@ export const importWasmModule = async (
         throw new Error('cannot determine the script source URL.');
       }
     } else {
-      // if the script source is available, we can check if it is from the same origin.
-      // Also use the embedded module when wasmBinary is provided and single-threaded (eg. Blob URL workers
-      // where isSameOrigin fails but no file resolution or worker spawning is needed).
-      useEmbeddedModule = isSameOrigin(scriptSrc) || (isWasmOverridden && !isMultiThreaded);
+      // Dedicated worker bundles (`IS_WORKER_BUNDLE`) always run same-origin with their own `self.location.href`
+      // (including `blob:` workers on Safari/WebKit where `new URL('blob:...').origin` can be `'null'`), so always
+      // prefer the embedded loader unless the user explicitly specified `urlOverride` or `prefixOverride`.
+      useEmbeddedModule =
+        BUILD_DEFS.IS_WORKER_BUNDLE || isSameOrigin(scriptSrc) || (isWasmOverridden && !isMultiThreaded);
     }
   }
   if (useEmbeddedModule) {
-    return [undefined, selectedEmbeddedModule!];
+    let embeddedWasmUrl: string | undefined;
+    if (!isWasmOverridden) {
+      const bundledUrls = getBundledWasmUrls();
+      embeddedWasmUrl = bundledUrls
+        ? useJspi
+          ? (bundledUrls.jspi ?? bundledUrls.fallback)
+          : bundledUrls.fallback
+        : undefined;
+    }
+    return [undefined, selectedEmbeddedModule!, embeddedWasmUrl];
   } else {
     const wasmModuleFilename = !BUILD_DEFS.DISABLE_JSEP
       ? 'ort-wasm-simd-threaded.jsep.mjs'
@@ -330,7 +478,11 @@ export const importWasmModule = async (
       ? await preload(wasmModuleUrl)
       : (wasmModuleUrl ?? fallbackUrl(wasmModuleFilename, prefixOverride));
     try {
-      return [needPreload ? url : undefined, await dynamicImportDefault<EmscriptenModuleFactory<OrtWasmModule>>(url)];
+      return [
+        needPreload ? url : undefined,
+        await dynamicImportDefault<EmscriptenModuleFactory<OrtWasmModule>>(url),
+        undefined,
+      ];
     } catch (e) {
       if (needPreload) {
         URL.revokeObjectURL(url);
