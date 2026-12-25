@@ -612,18 +612,6 @@ static common::Status CopyInputsAcrossDevices(const SessionState& session_state,
       }
     }
 #endif
-#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
-    if (retained_device_feeds && orig_feeds[idx].IsAllocated() && orig_feeds[idx].IsTensor() &&
-        !CanSourceSatisfyTarget(copy_info[idx].source_device, copy_info[idx].target_device)) {
-      if (auto it = retained_device_feeds->find(idx); it != retained_device_feeds->end()) {
-        // The cache can outlive the run stream. Only the copy uses that stream.
-        auto allocator = session_state.GetAllocator(copy_info[idx].target_device);
-        ORT_RETURN_IF_NOT(allocator, "No allocator for retained device feed.");
-        ORT_RETURN_IF_ERROR(AllocateHelper(allocator, nullptr, orig_feeds[idx], new_feeds[idx]));
-        it->second = new_feeds[idx];
-      }
-    }
-#endif
 #if !defined(DISABLE_SPARSE_TENSORS)
     ORT_RETURN_IF_ERROR(BatchOrCopyMLValue(session_state, copy_info[idx], orig_feeds[idx], new_feeds[idx],
                                            copy_this_feed,
@@ -632,6 +620,14 @@ static common::Status CopyInputsAcrossDevices(const SessionState& session_state,
     ORT_RETURN_IF_ERROR(BatchOrCopyMLValue(session_state, copy_info[idx], orig_feeds[idx], new_feeds[idx],
                                            copy_this_feed,
                                            &batched_data_transfers));
+#endif
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+    if (retained_device_feeds && orig_feeds[idx].IsAllocated() && orig_feeds[idx].IsTensor() &&
+        !CanSourceSatisfyTarget(copy_info[idx].source_device, copy_info[idx].target_device)) {
+      if (auto it = retained_device_feeds->find(idx); it != retained_device_feeds->end()) {
+        it->second = new_feeds[idx];
+      }
+    }
 #endif
   }
 

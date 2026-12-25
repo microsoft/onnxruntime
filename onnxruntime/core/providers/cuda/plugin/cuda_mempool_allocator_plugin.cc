@@ -265,18 +265,6 @@ void* ORT_API_CALL CudaMempoolOrtAllocator::AllocImpl(OrtAllocator* this_, size_
       return nullptr;
     }
     void* p = self.AllocInternal(size, kDefaultStream);
-    if (p != nullptr) {
-      // Alloc() is stream-independent, so ensure the default-stream allocation is
-      // complete before callers use the returned pointer on another stream.
-      cudaError_t sync_err = cudaStreamSynchronize(kDefaultStream);
-      if (sync_err != cudaSuccess) {
-        std::string msg = std::string("CudaMempoolOrtAllocator::Alloc: cudaStreamSynchronize failed: ") +
-                          cudaGetErrorName(sync_err) + ": " + cudaGetErrorString(sync_err);
-        LogMessage(self.ort_api_, self.logger_, ORT_LOGGING_LEVEL_ERROR, msg.c_str());
-        FreeImpl(this_, p);
-        p = nullptr;
-      }
-    }
     if (restore) cudaSetDevice(prev_device);
     return p;
   }

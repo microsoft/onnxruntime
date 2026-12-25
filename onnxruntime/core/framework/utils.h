@@ -86,7 +86,7 @@ void FinalizeFeedFetchCopyInfo(FeedsFetchesManager& feeds_fetches_manager,
 
 // Execute the main graph. The feed_fetches_manager will be finalized based on the provided feeds and fetches.
 #if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
-// Prepopulate retained_device_feeds with the indices to retain. Their device copies use stream-independent allocations.
+// Prepopulate retained_device_feeds with the indices whose copied device feeds should be retained.
 #endif
 common::Status ExecuteGraph(const SessionState& session_state, FeedsFetchesManager& feeds_fetches_manager,
                             gsl::span<const OrtValue> feeds, std::vector<OrtValue>& fetches,

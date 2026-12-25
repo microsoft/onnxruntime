@@ -826,6 +826,7 @@ class InferenceSession {
                                        int graph_capture_depth, bool use_lora_cache);
 
 #if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+  bool HasWebGpuLoraAllocator(const OrtDevice& device) const;
   void PruneExpiredLoraInputs();
 
   struct LoraFeedCopy {
@@ -975,7 +976,7 @@ class InferenceSession {
     uint64_t last_used_seq = 0;
     std::unordered_map<std::string, OrtValue> device_values;
   };
-  static constexpr size_t kMaxCachedLoraAdapters = 4;
+  static constexpr size_t kMaxCachedLoraAdapters = 2;
   uint64_t lora_input_cache_use_seq_ = 0;
   std::mutex lora_input_cache_mutex_;
   // Destroy cached device tensors before session_state_ and its execution providers.

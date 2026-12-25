@@ -3355,14 +3355,22 @@ common::Status InferenceSession::Initialize() {
                                              saving_ort_format));
 
 #if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+    // Only cache when the session uses the WebGPU EP's own session allocator (not an
+    // environment-registered allocator, which an application can also register under WEBGPU_BUFFER).
     const auto& input_nodes = session_state_->GetInputNodeInfoMap();
-    const bool has_device_lora_inputs = std::any_of(input_nodes.begin(), input_nodes.end(), [](const auto& input) {
-      const auto& consumers = input.second;
-      return !consumers.empty() && consumers.front().p_node && consumers.front().device &&
-             !consumers.front().device->UsesCpuMemory();
-    });
+    const bool has_cacheable_device_inputs =
+        !use_env_allocators &&
+        std::any_of(input_nodes.begin(), input_nodes.end(), [this](const auto& input) {
+          const auto& consumers = input.second;
+          if (consumers.empty() || !consumers.front().p_node || !consumers.front().device ||
+              consumers.front().device->UsesCpuMemory() ||
+              consumers.front().p_node->GetExecutionProviderType() != kWebGpuExecutionProvider) {
+            return false;
+          }
+          return HasWebGpuLoraAllocator(*consumers.front().device);
+        });
     enable_lora_input_cache_ =
-        has_device_lora_inputs &&
+        has_cacheable_device_inputs &&
         session_options_.config_options.GetConfigOrDefault(kOrtSessionOptionsConfigDisableLoraInputCache, "0") == "0";
 #endif
 
@@ -3847,6 +3855,16 @@ Status InferenceSession::SetEpDynamicOptions(gsl::span<const char* const> keys,
 }
 
 #if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+bool InferenceSession::HasWebGpuLoraAllocator(const OrtDevice& device) const {
+  const auto* owner = session_state_->GetAllocatorOwner(device);
+  if (owner == nullptr || owner->Type() != kWebGpuExecutionProvider) {
+    return false;
+  }
+
+  const auto allocator = session_state_->GetAllocator(device);
+  return allocator != nullptr && allocator->Info().name == WEBGPU_BUFFER;
+}
+
 void InferenceSession::PruneExpiredLoraInputs() {
   if (!enable_lora_input_cache_) {
     return;
@@ -3918,9 +3936,12 @@ void InferenceSession::PrepareLoraFeeds(const RunOptions& run_options,
       const auto& consumers = input->second;
       const auto* target = consumers.front().device;
       if (target && !target->UsesCpuMemory() &&
+          HasWebGpuLoraAllocator(*target) &&
           !utils::CanSourceSatisfyTarget(source.Location().device, *target) &&
           std::all_of(consumers.begin(), consumers.end(), [target](const auto& consumer) {
-            return consumer.p_node && consumer.device && *consumer.device == *target;
+            return consumer.p_node &&
+                   consumer.p_node->GetExecutionProviderType() == kWebGpuExecutionProvider &&
+                   consumer.device && *consumer.device == *target;
           }) &&
           retained_device_feeds.try_emplace(index->second).second) {
         pending_copies.push_back({adapter, token, index->second});
@@ -3931,8 +3952,7 @@ void InferenceSession::PrepareLoraFeeds(const RunOptions& run_options,
     }
   }
 
-  // Evict unused LRU entries before allocating on a full-cache miss so peak device
-  // memory stays bounded by kMaxCachedLoraAdapters during the upload.
+  // Evict unused LRU entries before uploading cache misses to limit retained device memory.
   if (!miss_adapters.empty()) {
     std::erase_if(lora_input_cache_, [](const auto& entry) { return entry.second.token.expired(); });
     const size_t desired_entries =
@@ -4157,9 +4177,8 @@ Status InferenceSession::RunImpl(const RunOptions& run_options,
 #endif  // !defined(ORT_MINIMAL_BUILD)
 
 #if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
-      // Declare before ProvidersStopGuard and DeviceStreamCollectionHolder so on
-      // exceptional exits provider OnRunEnd and run-stream synchronization finish
-      // before any retained device feeds are destroyed.
+      // Declare before ProvidersStopGuard so provider OnRunEnd completes before any
+      // retained device feeds are released on early exit.
       InlinedHashMap<size_t, OrtValue>* retained_feeds = nullptr;
       InlinedVector<OrtValue> prepared_feeds;
       InlinedVector<LoraFeedCopy> pending_copies;
@@ -4260,55 +4279,6 @@ Status InferenceSession::RunImpl(const RunOptions& run_options,
 
 #ifdef ORT_ENABLE_STREAM
       DeviceStreamCollectionHolder device_stream_collection_holder(session_state_.get());
-#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
-      bool streams_cleaned_up = false;
-      auto cleanup_streams_once = [&]() noexcept {
-        if (streams_cleaned_up) return;
-        streams_cleaned_up = true;
-        DeviceStreamCollection* device_stream_collection = device_stream_collection_holder.p_.get();
-        if (device_stream_collection) {
-          const bool sync_execution_provider =
-              run_options.config_options.GetConfigOrDefault(
-                  kOrtRunOptionsConfigDisableSynchronizeExecutionProviders, "0") == "0";
-          ORT_TRY {
-            ORT_CHECK_AND_SET_RETVAL(device_stream_collection->CleanUp(sync_execution_provider));
-          }
-          ORT_CATCH(const std::exception& ex) {
-            ORT_HANDLE_EXCEPTION([&]() {
-              if (retval.IsOK()) {
-                retval = Status(common::ONNXRUNTIME, common::FAIL, ex.what());
-              }
-            });
-          }
-          ORT_CATCH(...) {
-            if (retval.IsOK()) {
-              retval = Status(common::ONNXRUNTIME, common::RUNTIME_EXCEPTION,
-                              "Exception in DeviceStreamCollection::CleanUp()");
-            }
-          }
-        }
-      };
-      // On exceptional exit, finish provider OnRunEnd (if not already done) before
-      // synchronizing/cleaning up streams, and complete both before retained feeds
-      // (declared earlier) are destroyed.
-      struct StreamCleanupGuard {
-        decltype(cleanup_streams_once)& cleanup_streams;
-#if !defined(ORT_MINIMAL_BUILD) || defined(ORT_EXTENDED_MINIMAL_BUILD)
-        decltype(stop_providers_once)& stop_providers;
-#endif
-        ~StreamCleanupGuard() {
-#if !defined(ORT_MINIMAL_BUILD) || defined(ORT_EXTENDED_MINIMAL_BUILD)
-          stop_providers(false);
-#endif
-          cleanup_streams();
-        }
-      } stream_cleanup_guard{cleanup_streams_once
-#if !defined(ORT_MINIMAL_BUILD) || defined(ORT_EXTENDED_MINIMAL_BUILD)
-                             ,
-                             stop_providers_once
-#endif
-      };
-#endif  // !defined(ORT_DISABLE_LORA_INPUT_CACHE)
       if (run_options.sync_stream != nullptr) {
         if (session_options_.execution_mode != ExecutionMode::ORT_SEQUENTIAL) {
           // XXX: Not tested in Parallel execution mode and disabled at this time.
@@ -4385,15 +4355,11 @@ Status InferenceSession::RunImpl(const RunOptions& run_options,
       // EP is still inside its capture window.
       // Graph capture, if any, ends when xp->OnRunEnd() returns above, so it is safe here.
 #ifdef ORT_ENABLE_STREAM
-#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
-      cleanup_streams_once();
-#else
       DeviceStreamCollection* device_stream_collection = device_stream_collection_holder.p_.get();
       if (device_stream_collection) {
         bool sync_execution_provider = run_options.config_options.GetConfigOrDefault(kOrtRunOptionsConfigDisableSynchronizeExecutionProviders, "0") == "0";
         ORT_CHECK_AND_SET_RETVAL(device_stream_collection->CleanUp(sync_execution_provider));
       }
-#endif
 #endif
 #if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
       if (retval.IsOK() && !run_options.terminate && retained_feeds) {
