@@ -791,8 +791,14 @@ class ONNXQuantizer(BaseQuantizer):
         """
 
         is_later_consumer = bias_name in self.quantized_value_map
-        if is_later_consumer and (beta not in (0, 1) or self.weight_qType == onnx_proto.TensorProto.FLOAT8E4M3FN):
-            # QGemm has no beta, so a copy would not be right either. A float 8 model keeps a float bias without a scale.
+        if is_later_consumer and (
+            # QGemm has no beta, so a copy would not be right either.
+            beta not in (0, 1)
+            # A float 8 model keeps a float bias without a scale.
+            or self.weight_qType == onnx_proto.TensorProto.FLOAT8E4M3FN
+            # The weight was quantized in a parent graph.
+            or weight_name not in self.quantized_value_map
+        ):
             return self.quantized_value_map[bias_name].q_name
 
         # get scale for weight
@@ -854,9 +860,10 @@ class ONNXQuantizer(BaseQuantizer):
                 # Same margin as in _adjust_weight_scale_for_int32_bias.
                 if not np.all(np.abs(int32_bias) * 1.0001 <= np.iinfo(np.int32).max):
                     return self.quantized_value_map[bias_name].q_name
+            used_names = {*self.tensor_names, *(init.name for init in self.model.initializer())}
             index = len(copies)
             q_name = f"{bias_name}{TENSOR_NAME_QUANT_SUFFIX}_{index}"
-            while q_name in self.tensor_names or find_by_name(q_name, self.model.initializer()) is not None:
+            while not used_names.isdisjoint((q_name, f"{q_name}_scale", f"{q_name}_zero_point")):
                 index += 1
                 q_name = f"{bias_name}{TENSOR_NAME_QUANT_SUFFIX}_{index}"
 
