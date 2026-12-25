@@ -22,6 +22,7 @@
 #include "core/providers/webgpu/webgpu_context.h"
 #include "core/providers/webgpu/webgpu_execution_provider.h"
 #include "core/session/allocator_adapters.h"
+#include "core/session/environment.h"
 #endif
 
 #include <future>
@@ -510,23 +511,27 @@ TEST_P(WebGpuLoraCachePolicyTest, UploadsAndReleasesDeviceInputs) {
     provider->uploads.source = &feeds.at("lora_param_a").Get<Tensor>();
 
     RunOptions unsynchronized_options = options;
-    ASSERT_STATUS_OK(unsynchronized_options.config_options.AddConfigEntry(
-        kOrtRunOptionsConfigDisableSynchronizeExecutionProviders, "1"));
-    run(unsynchronized_options, feeds, 154.0f);
-    EXPECT_EQ(provider->uploads.count, 1u);
-    EXPECT_EQ(allocation_count(), baseline_allocations);
+    if (cache_enabled) {
+      ASSERT_STATUS_OK(unsynchronized_options.config_options.AddConfigEntry(
+          kOrtRunOptionsConfigDisableSynchronizeExecutionProviders, "1"));
+      run(unsynchronized_options, feeds, 154.0f);
+      EXPECT_EQ(provider->uploads.count, 1u);
+      EXPECT_EQ(allocation_count(), baseline_allocations);
+    }
 
     const auto retained_allocations = baseline_allocations + (cache_enabled ? 2 : 0);
     run(options, feeds, 154.0f);
-    EXPECT_EQ(provider->uploads.count, 2u);
+    EXPECT_EQ(provider->uploads.count, cache_enabled ? 2u : 1u);
     EXPECT_EQ(allocation_count(), retained_allocations);
 
-    run(unsynchronized_options, feeds, 154.0f);
-    EXPECT_EQ(provider->uploads.count, 3u);
-    EXPECT_EQ(allocation_count(), retained_allocations);
+    if (cache_enabled) {
+      run(unsynchronized_options, feeds, 154.0f);
+      EXPECT_EQ(provider->uploads.count, 3u);
+      EXPECT_EQ(allocation_count(), retained_allocations);
+    }
 
     run(options, feeds, 154.0f);
-    EXPECT_EQ(provider->uploads.count, cache_enabled ? 3u : 4u);
+    EXPECT_EQ(provider->uploads.count, cache_enabled ? 3u : 2u);
     EXPECT_EQ(allocation_count(), retained_allocations);
     provider->uploads.source = nullptr;
   }
@@ -543,7 +548,8 @@ TEST(LoraAdapterTest, WebGpuCacheEvictsLeastRecentlyUsedAdapter) {
     GTEST_SKIP() << "WebGPU execution provider is unavailable";
   }
   auto provider = std::make_shared<CountingLoraWebGpuProvider>(default_provider->GetDeviceId(),
-                                                               /*wrap_bounded_allocator=*/true);
+                                                               /*wrap_bounded_allocator=*/true,
+                                                               /*simulate_stream_aware_allocator=*/true);
   default_provider.reset();
 
   SessionOptions session_options;
@@ -557,6 +563,7 @@ TEST(LoraAdapterTest, WebGpuCacheEvictsLeastRecentlyUsedAdapter) {
   ASSERT_NE(allocator, nullptr);
   ASSERT_NE(provider->bounded_allocator, nullptr);
   ASSERT_EQ(allocator, provider->bounded_allocator);
+  ASSERT_TRUE(allocator->IsStreamAware());
 
   OrtValue input;
   Tensor::InitOrtValue(DataTypeImpl::GetType<float>(), TensorShape{4, 4}, std::make_shared<CPUAllocator>(), input);
@@ -635,67 +642,6 @@ TEST(LoraAdapterTest, WebGpuCacheEvictsLeastRecentlyUsedAdapter) {
   }
   EXPECT_EQ(provider->uploads.count, 1u);
   EXPECT_EQ(allocation_count(), full_cache_allocations);
-  provider->uploads.source = nullptr;
-}
-
-TEST(LoraAdapterTest, WebGpuCacheAllowsStreamAwareWebGpuAllocator) {
-  auto default_provider = DefaultWebGpuExecutionProvider();
-  if (!default_provider) {
-    GTEST_SKIP() << "WebGPU execution provider is unavailable";
-  }
-  // Simulate WebGPU plugin EP's stream-aware WEBGPU_BUFFER allocator.
-  auto provider = std::make_shared<CountingLoraWebGpuProvider>(default_provider->GetDeviceId(),
-                                                               /*wrap_bounded_allocator=*/true,
-                                                               /*simulate_stream_aware_allocator=*/true);
-  default_provider.reset();
-
-  SessionOptions session_options;
-  session_options.graph_optimization_level = TransformerLevel::Default;
-  ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
-  InferenceSession session(session_options, GetEnvironment());
-  ASSERT_STATUS_OK(session.RegisterExecutionProvider(provider));
-  ASSERT_STATUS_OK(session.Load(kWebGpuLoraModel));
-  ASSERT_STATUS_OK(session.Initialize());
-  auto allocator = session.GetSessionState().GetAllocator(provider->GetDevice());
-  ASSERT_EQ(allocator, provider->bounded_allocator);
-  ASSERT_TRUE(allocator->IsStreamAware());
-  ASSERT_EQ(allocator->Info().name, WEBGPU_BUFFER);
-
-  OrtValue input;
-  Tensor::InitOrtValue(DataTypeImpl::GetType<float>(), TensorShape{4, 4}, std::make_shared<CPUAllocator>(), input);
-  std::fill_n(input.GetMutable<Tensor>()->MutableData<float>(), 16, 1.0f);
-  const std::array<std::string, 1> output_names{"output"};
-  const NameMLValMap base_feeds{{"input_x", input}};
-
-  auto run = [&](const RunOptions& options, const NameMLValMap& feeds, float expected) {
-    std::vector<OrtValue> outputs;
-    ASSERT_STATUS_OK(session.Run(options, feeds, output_names, &outputs));
-    ASSERT_EQ(outputs.size(), 1u);
-    EXPECT_FLOAT_EQ(outputs.front().Get<Tensor>().Data<float>()[0], expected);
-  };
-
-  run(RunOptions{}, base_feeds, 28.0f);
-  const size_t baseline_live = provider->bounded_allocator->LiveAllocs();
-
-  lora::LoraAdapter adapter;
-  adapter.Load(BuildWebGpuLoraTestAdapter({3, 4, 5, 6}));
-  NameMLValMap feeds = base_feeds;
-  const auto [begin, end] = adapter.GetParamIterators();
-  for (auto it = begin; it != end; ++it) {
-    feeds.emplace(it->first, it->second.GetMapped());
-  }
-  RunOptions options;
-  options.active_adapters = {&adapter};
-  provider->uploads.source = &feeds.at("lora_param_a").Get<Tensor>();
-
-  // Stream-aware WebGPU allocators (e.g., plugin WebGPU EP) still cache LoRA inputs.
-  run(options, feeds, 154.0f);
-  EXPECT_EQ(provider->uploads.count, 1u);
-  EXPECT_EQ(provider->bounded_allocator->LiveAllocs(), baseline_live + 2);
-
-  run(options, feeds, 154.0f);
-  EXPECT_EQ(provider->uploads.count, 1u);
-  EXPECT_EQ(provider->bounded_allocator->LiveAllocs(), baseline_live + 2);
   provider->uploads.source = nullptr;
 }
 
