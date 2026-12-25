@@ -719,6 +719,41 @@ TEST_F(GraphTransformationTests, SimplifiedLayerNormFusionWebGpuRejectsNarrowing
   TestWebGpuSimplifiedLayerNorm<float, float, MLFloat16>(*logger_, true, 4, false);
 }
 
+TEST_F(GraphTransformationTests, SimplifiedLayerNormFusionWebGpuRejectsIntegerInputCast) {
+  auto build = [](ModelTestBuilder& builder) {
+    auto* input = builder.MakeInput<int32_t>({2, 4}, {1, 2, 3, 4, 5, 6, 7, 8});
+    auto* scale = builder.MakeInitializer<float>({4}, std::vector<float>(4, 1.0f));
+    auto* exponent = builder.MakeScalarInitializer<float>(2.0f);
+    auto* epsilon = builder.MakeScalarInitializer<float>(0.125f);
+    auto* converted = builder.MakeIntermediate();
+    auto* squared = builder.MakeIntermediate();
+    auto* mean = builder.MakeIntermediate();
+    auto* variance = builder.MakeIntermediate();
+    auto* stddev = builder.MakeIntermediate();
+    auto* normalized = builder.MakeIntermediate();
+    builder.AddNode("Cast", {input}, {converted})
+        .AddAttribute("to", static_cast<int64_t>(TensorProto_DataType_FLOAT));
+    builder.AddNode("Pow", {converted, exponent}, {squared});
+    builder.AddNode("ReduceMean", {squared}, {mean}).AddAttribute("axes", std::vector<int64_t>{-1});
+    builder.AddNode("Add", {mean, epsilon}, {variance});
+    builder.AddNode("Sqrt", {variance}, {stddev});
+    builder.AddNode("Div", {converted, stddev}, {normalized});
+    builder.AddNode("Mul", {normalized, scale}, {builder.MakeOutput()});
+  };
+  auto before = [](Graph& graph) {
+    for (auto& node : graph.Nodes()) node.SetExecutionProviderType(kWebGpuExecutionProvider);
+    return Status::OK();
+  };
+  auto after = [](Graph& graph) {
+    const auto counts = CountOpsInGraph(graph);
+    TEST_RETURN_IF_NOT(OpCount(counts, "SimplifiedLayerNormalization") == 0);
+    TEST_RETURN_IF_NOT(OpCount(counts, "Cast") == 1);
+    return graph.Resolve();
+  };
+  ASSERT_STATUS_OK(TestGraphTransformer(build, 17, *logger_, std::make_unique<SimplifiedLayerNormFusion>(),
+                                        TransformerLevel::Level2, 1, before, after));
+}
+
 TEST_F(GraphTransformationTests, SimplifiedLayerNormFusionPreservesRank) {
   const std::vector<int64_t> same_rank{1, 1};
   const std::vector<int64_t> higher_rank{1, 1, 1};
