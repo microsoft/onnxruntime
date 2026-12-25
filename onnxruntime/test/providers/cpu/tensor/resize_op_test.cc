@@ -2,10 +2,12 @@
 // Licensed under the MIT License.
 
 #include <exception>
+#include <functional>
 #include <limits>
 #include <type_traits>
 #include "gtest/gtest.h"
 #include "core/providers/cpu/tensor/upsample.h"
+#include "core/session/onnxruntime_session_options_config_keys.h"
 #include "test/providers/provider_test_utils.h"
 #include "test/util/include/default_providers.h"
 #include "test/common/trt_op_test_utils.h"
@@ -1131,44 +1133,67 @@ TEST(ResizeOpTest, ResizeOpNearestDownSampleTest) {
   test.Run(OpTester::ExpectResult::kExpectSuccess, "", ExcludeTrtOnA100());
 }
 
+// Runs the test on the CPU EP and, if available, on the CUDA EP. CPU fallback is disabled for the CUDA run, so it fails
+// if Resize is not assigned to CUDA.
+static void RunOnCpuAndCuda(const std::function<void(OpTester&)>& add_test_data) {
+  {
+    SCOPED_TRACE("CPU EP");
+    OpTester test("Resize", 19);
+    add_test_data(test);
+    std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+    execution_providers.emplace_back(DefaultCpuExecutionProvider());
+    test.ConfigEps(std::move(execution_providers))
+        .RunWithConfig();
+  }
+
+  if (auto cuda_ep = DefaultCudaExecutionProvider()) {
+    SCOPED_TRACE("CUDA EP");
+    OpTester test("Resize", 19);
+    add_test_data(test);
+    SessionOptions session_options;
+    ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+    std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+    execution_providers.emplace_back(std::move(cuda_ep));
+    test.Config(session_options)
+        .ConfigEps(std::move(execution_providers))
+        .RunWithConfig();
+  }
+}
+
 // The output size is floor(input_dim * scale) computed in double, as in ONNX shape inference. 3.3333333f * 3 is
 // just below 10 and must produce 9 rows, while a float product would round to 10.
 // https://github.com/microsoft/onnxruntime/issues/33182
 TEST(ResizeOpTest, ResizeOpNearestUpSample_OutputSizeIsNotRoundedUp) {
-  OpTester test("Resize", 19);
-  std::vector<float> scales{1.0f, 1.0f, 3.3333333f, 2.5f};
-  std::vector<float> roi{};
+  RunOnCpuAndCuda([](OpTester& test) {
+    std::vector<float> scales{1.0f, 1.0f, 3.3333333f, 2.5f};
+    std::vector<float> roi{};
 
-  test.AddAttribute("mode", "nearest");
+    test.AddAttribute("mode", "nearest");
 
-  constexpr int64_t N = 1, C = 1, H = 3, W = 4;
-  std::vector<float> X = {
-      0.0f, 1.0f, 2.0f, 3.0f,
-      4.0f, 5.0f, 6.0f, 7.0f,
-      8.0f, 9.0f, 10.0f, 11.0f};
+    constexpr int64_t N = 1, C = 1, H = 3, W = 4;
+    std::vector<float> X = {
+        0.0f, 1.0f, 2.0f, 3.0f,
+        4.0f, 5.0f, 6.0f, 7.0f,
+        8.0f, 9.0f, 10.0f, 11.0f};
 
-  test.AddInput<float>("X", {N, C, H, W}, X);
-  test.AddInput<float>("roi", {0}, roi);
-  test.AddInput<float>("scales", {4}, scales, true);
+    test.AddInput<float>("X", {N, C, H, W}, X);
+    test.AddInput<float>("roi", {0}, roi);
+    test.AddInput<float>("scales", {4}, scales, true);
 
-  // Matches onnx.reference.ReferenceEvaluator.
-  std::vector<float> Y = {
-      0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 2.0f, 2.0f, 2.0f, 3.0f, 3.0f,
-      0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 2.0f, 2.0f, 2.0f, 3.0f, 3.0f,
-      0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 2.0f, 2.0f, 2.0f, 3.0f, 3.0f,
-      4.0f, 4.0f, 4.0f, 5.0f, 5.0f, 6.0f, 6.0f, 6.0f, 7.0f, 7.0f,
-      4.0f, 4.0f, 4.0f, 5.0f, 5.0f, 6.0f, 6.0f, 6.0f, 7.0f, 7.0f,
-      4.0f, 4.0f, 4.0f, 5.0f, 5.0f, 6.0f, 6.0f, 6.0f, 7.0f, 7.0f,
-      4.0f, 4.0f, 4.0f, 5.0f, 5.0f, 6.0f, 6.0f, 6.0f, 7.0f, 7.0f,
-      8.0f, 8.0f, 8.0f, 9.0f, 9.0f, 10.0f, 10.0f, 10.0f, 11.0f, 11.0f,
-      8.0f, 8.0f, 8.0f, 9.0f, 9.0f, 10.0f, 10.0f, 10.0f, 11.0f, 11.0f};
+    // Matches onnx.reference.ReferenceEvaluator.
+    std::vector<float> Y = {
+        0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 2.0f, 2.0f, 2.0f, 3.0f, 3.0f,
+        0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 2.0f, 2.0f, 2.0f, 3.0f, 3.0f,
+        0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 2.0f, 2.0f, 2.0f, 3.0f, 3.0f,
+        4.0f, 4.0f, 4.0f, 5.0f, 5.0f, 6.0f, 6.0f, 6.0f, 7.0f, 7.0f,
+        4.0f, 4.0f, 4.0f, 5.0f, 5.0f, 6.0f, 6.0f, 6.0f, 7.0f, 7.0f,
+        4.0f, 4.0f, 4.0f, 5.0f, 5.0f, 6.0f, 6.0f, 6.0f, 7.0f, 7.0f,
+        4.0f, 4.0f, 4.0f, 5.0f, 5.0f, 6.0f, 6.0f, 6.0f, 7.0f, 7.0f,
+        8.0f, 8.0f, 8.0f, 9.0f, 9.0f, 10.0f, 10.0f, 10.0f, 11.0f, 11.0f,
+        8.0f, 8.0f, 8.0f, 9.0f, 9.0f, 10.0f, 10.0f, 10.0f, 11.0f, 11.0f};
 
-  test.AddOutput<float>("Y", {N, C, 9, 10}, Y);
-
-  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
-  execution_providers.emplace_back(DefaultCpuExecutionProvider());
-  test.ConfigEps(std::move(execution_providers))
-      .RunWithConfig();
+    test.AddOutput<float>("Y", {N, C, 9, 10}, Y);
+  });
 }
 
 // A non-unit scale whose output dim equals the input dim must still resample instead of copying the input.
@@ -1176,33 +1201,26 @@ TEST(ResizeOpTest, ResizeOpNearestUpSample_OutputSizeIsNotRoundedUp) {
 // derives the sampling from the output size alone (9 / 3) gives different rows. Expected values match
 // onnx.reference.ReferenceEvaluator.
 TEST(ResizeOpTest, ResizeOpLinear_UpsampleWithScaleNotEqualToSizeRatio) {
-  OpTester test("Resize", 19);
-  test.AddAttribute("mode", "linear");
-  test.AddInput<float>("X", {1, 1, 3, 2}, {0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 5.0f});
-  test.AddInput<float>("roi", {0}, {});
-  test.AddInput<float>("scales", {4}, {1.0f, 1.0f, 3.3333333f, 1.0f}, true);
-  test.AddOutput<float>("Y", {1, 1, 9, 2},
-                        {0.0f, 1.0f, 0.0f, 1.0f, 0.5f, 1.5f, 1.1f, 2.1f, 1.7f, 2.7f,
-                         2.3f, 3.3f, 2.9f, 3.9f, 3.5f, 4.5f, 4.0f, 5.0f});
-  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
-  execution_providers.emplace_back(DefaultCpuExecutionProvider());
-  test.ConfigEps(std::move(execution_providers))
-      .RunWithConfig();
+  RunOnCpuAndCuda([](OpTester& test) {
+    test.AddAttribute("mode", "linear");
+    test.AddInput<float>("X", {1, 1, 3, 2}, {0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 5.0f});
+    test.AddInput<float>("roi", {0}, {});
+    test.AddInput<float>("scales", {4}, {1.0f, 1.0f, 3.3333333f, 1.0f}, true);
+    test.AddOutput<float>("Y", {1, 1, 9, 2},
+                          {0.0f, 1.0f, 0.0f, 1.0f, 0.5f, 1.5f, 1.1f, 2.1f, 1.7f, 2.7f,
+                           2.3f, 3.3f, 2.9f, 3.9f, 3.5f, 4.5f, 4.0f, 5.0f});
+  });
 }
 
 TEST(ResizeOpTest, ResizeOpNearest_NonUnitScaleWithUnchangedOutputDimIsNotIdentity) {
-  OpTester test("Resize", 19);
-  test.AddAttribute("mode", "nearest");
-  test.AddInput<float>("X", {1, 1, 1, 6}, {0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 5.0f});
-  test.AddInput<float>("roi", {0}, {});
-  test.AddInput<float>("scales", {4}, {1.0f, 1.0f, 1.0f, 1.15f}, true);
-  // floor(6 * 1.15) is 6. Expected values match onnx.reference.ReferenceEvaluator.
-  test.AddOutput<float>("Y", {1, 1, 1, 6}, {0.0f, 1.0f, 2.0f, 3.0f, 3.0f, 4.0f});
-
-  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
-  execution_providers.emplace_back(DefaultCpuExecutionProvider());
-  test.ConfigEps(std::move(execution_providers))
-      .RunWithConfig();
+  RunOnCpuAndCuda([](OpTester& test) {
+    test.AddAttribute("mode", "nearest");
+    test.AddInput<float>("X", {1, 1, 1, 6}, {0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 5.0f});
+    test.AddInput<float>("roi", {0}, {});
+    test.AddInput<float>("scales", {4}, {1.0f, 1.0f, 1.0f, 1.15f}, true);
+    // floor(6 * 1.15) is 6. Expected values match onnx.reference.ReferenceEvaluator.
+    test.AddOutput<float>("Y", {1, 1, 1, 6}, {0.0f, 1.0f, 2.0f, 3.0f, 3.0f, 4.0f});
+  });
 }
 
 TEST(ResizeOpTest, ResizeOpNearestDownSampleTest_Opset12) {
