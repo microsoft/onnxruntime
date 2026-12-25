@@ -1263,9 +1263,9 @@ static const char* const kOrtSessionOptionsExternalDataLoaderChunkBytes =
 static const char* const kOrtSessionOptionsExternalDataLoaderMinSizeBytes =
     "session.external_data_loader.min_size_bytes";
 
-// Set to "1" to disable per-session caching of LoRA adapter inputs copied to non-CPU devices.
-// The default is "0" (enabled for eligible synchronized runs using the WebGPU EP's session
-// allocator when session.use_env_allocators is not enabled).
+// Set to "1" to disable per-session caching of LoRA adapter inputs copied to a WebGPU device.
+// The default is "0" (enabled for eligible synchronized runs where the WebGPU EP supplies
+// the allocator selected by the session for the target device).
 // Cached device copies are bounded per session (up to 2 live adapters, evicting the least-recently-used
 // adapter before allocating on a full-cache miss) and expired entries are reclaimed on subsequent runs
 // after an adapter is reloaded or released, or when the session is destroyed.

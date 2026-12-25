@@ -3355,11 +3355,9 @@ common::Status InferenceSession::Initialize() {
                                              saving_ort_format));
 
 #if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
-    // Only cache when the session uses the WebGPU EP's own session allocator (not an
-    // environment-registered allocator, which an application can also register under WEBGPU_BUFFER).
+    // Check who supplied the selected allocator after applying environment overrides.
     const auto& input_nodes = session_state_->GetInputNodeInfoMap();
     const bool has_cacheable_device_inputs =
-        !use_env_allocators &&
         std::any_of(input_nodes.begin(), input_nodes.end(), [this](const auto& input) {
           const auto& consumers = input.second;
           if (consumers.empty() || !consumers.front().p_node || !consumers.front().device ||
@@ -3371,7 +3369,7 @@ common::Status InferenceSession::Initialize() {
         });
     enable_lora_input_cache_ =
         has_cacheable_device_inputs &&
-        session_options_.config_options.GetConfigOrDefault(kOrtSessionOptionsConfigDisableLoraInputCache, "0") == "0";
+        session_options_.config_options.GetConfigOrDefault(kOrtSessionOptionsConfigDisableLoraInputCache, "0") != "1";
 #endif
 
 #if !defined(ORT_MINIMAL_BUILD)

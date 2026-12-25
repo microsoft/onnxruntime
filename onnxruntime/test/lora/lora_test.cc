@@ -470,9 +470,9 @@ TEST_P(WebGpuLoraCachePolicyTest, UploadsAndReleasesDeviceInputs) {
   SessionOptions session_options;
   session_options.graph_optimization_level = TransformerLevel::Default;
   ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
-  if (!cache_enabled) {
-    ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsConfigDisableLoraInputCache, "1"));
-  }
+  // An empty value leaves the cache enabled. Only "1" opts out.
+  ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsConfigDisableLoraInputCache,
+                                                                 cache_enabled ? "" : "1"));
   InferenceSession session(session_options, GetEnvironment());
   ASSERT_STATUS_OK(session.RegisterExecutionProvider(provider));
   ASSERT_STATUS_OK(session.Load(kWebGpuLoraModel));
@@ -552,13 +552,26 @@ TEST(LoraAdapterTest, WebGpuCacheEvictsLeastRecentlyUsedAdapter) {
                                                                /*simulate_stream_aware_allocator=*/true);
   default_provider.reset();
 
+  OrtAllocatorImplWrappingIAllocator env_cpu_allocator(CPUAllocator::DefaultInstance());
+  auto logging_manager = std::make_unique<logging::LoggingManager>(
+      std::unique_ptr<logging::ISink>(new logging::CLogSink()), logging::Severity::kWARNING, false,
+      logging::LoggingManager::InstanceType::Temporal);
+  std::unique_ptr<Environment> env;
+  ASSERT_STATUS_OK(Environment::Create(std::move(logging_manager), env));
+  ASSERT_STATUS_OK(env->RegisterAllocator(&env_cpu_allocator));
+
   SessionOptions session_options;
   session_options.graph_optimization_level = TransformerLevel::Default;
   ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
-  InferenceSession session(session_options, GetEnvironment());
+  ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsConfigUseEnvAllocators, "1"));
+  InferenceSession session(session_options, *env);
   ASSERT_STATUS_OK(session.RegisterExecutionProvider(provider));
   ASSERT_STATUS_OK(session.Load(kWebGpuLoraModel));
   ASSERT_STATUS_OK(session.Initialize());
+  const auto session_cpu_allocator = session.GetSessionState().GetAllocator(*env_cpu_allocator.Info());
+  ASSERT_NE(session_cpu_allocator, nullptr);
+  ASSERT_EQ(session_cpu_allocator->GetWrappedOrtAllocator(), &env_cpu_allocator);
+
   auto allocator = session.GetSessionState().GetAllocator(provider->GetDevice());
   ASSERT_NE(allocator, nullptr);
   ASSERT_NE(provider->bounded_allocator, nullptr);
@@ -566,7 +579,7 @@ TEST(LoraAdapterTest, WebGpuCacheEvictsLeastRecentlyUsedAdapter) {
   ASSERT_TRUE(allocator->IsStreamAware());
 
   OrtValue input;
-  Tensor::InitOrtValue(DataTypeImpl::GetType<float>(), TensorShape{4, 4}, std::make_shared<CPUAllocator>(), input);
+  Tensor::InitOrtValue(DataTypeImpl::GetType<float>(), TensorShape{4, 4}, CPUAllocator::DefaultInstance(), input);
   std::fill_n(input.GetMutable<Tensor>()->MutableData<float>(), 16, 1.0f);
   const std::array<std::string, 1> output_names{"output"};
   const NameMLValMap base_feeds{{"input_x", input}};
