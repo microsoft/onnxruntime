@@ -141,7 +141,7 @@ void OnnxPrediction::PrintOutputValues() {
 void OnnxPrediction::init() {
   // Initialize model input names
   //
-  for (int i = 0; i < static_cast<int>(ptr_session->GetOutputCount()); i++) {
+  for (int i = 0; i < static_cast<int>(ptr_session->GetInputCount()); i++) {
     // TODO Use push_back on input_names instead of assignment
     input_names_ptrs.push_back(ptr_session->GetInputNameAllocated(i, alloc));
     input_names[i] = input_names_ptrs.back().get();
@@ -167,7 +167,7 @@ Ort::AllocatorWithDefaultOptions& OnnxPrediction::GetAllocator() {
 void OnnxPrediction::SetupInput(
     InputGeneratorFunctionType GenerateData,
     size_t seed) {
-  for (int i = 0; i < static_cast<int>(ptr_session->GetOutputCount()); i++) {
+  for (int i = 0; i < static_cast<int>(ptr_session->GetInputCount()); i++) {
     auto inputType = ptr_session->GetInputTypeInfo(i);
 
     if (inputType.GetONNXType() == ONNX_TYPE_TENSOR) {

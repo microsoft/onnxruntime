@@ -22,12 +22,11 @@ if (onnxruntime_FUZZ_ENABLED)
     target_include_directories(protobuf-mutator PRIVATE ${INCLUDE_DIRECTORIES} ${PROTOBUF_MUT_INCLUDE_DIRS})
     target_include_directories(protobuf-mutator-libfuzzer PRIVATE ${INCLUDE_DIRECTORIES} ${PROTOBUF_MUT_INCLUDE_DIRS})
 
-    if (CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
-        # MSVC-specific compiler options
+    # clang-cl reports CMAKE_CXX_COMPILER_ID "Clang" but takes MSVC-style options.
+    if (CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
         target_compile_options(protobuf-mutator PRIVATE "/wd4244" "/wd4245" "/wd4267" "/wd4100" "/wd4456")
         target_compile_options(protobuf-mutator-libfuzzer PRIVATE "/wd4146" "/wd4267")
     else()
-        # Linux-specific compiler options
         target_compile_options(protobuf-mutator PRIVATE
             -Wno-shorten-64-to-32
             -Wno-conversion
@@ -84,57 +83,140 @@ if (onnxruntime_FUZZ_ENABLED)
         COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:onnxruntime>  $<TARGET_FILE_DIR:onnxruntime_security_fuzz>
         COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:${PROTOBUF_LIB}>  $<TARGET_FILE_DIR:onnxruntime_security_fuzz>)
 
-    if (CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
-        # Add a second fuzzer that uses libFuzzer in fuzzer/libfuzzer
+    # libFuzzer-based fuzzers.
+    #
+    # On Windows, the ONNX Runtime libraries that make up onnxruntime.dll, plus ONNX itself, are compiled with
+    # sanitizer coverage so that libFuzzer gets feedback from the code under test, and each harness is compiled
+    # with coverage too. The AddressSanitizer runtime implements coverage callbacks that the instrumented code calls,
+    # so these targets are only built when AddressSanitizer is enabled (build.py --enable_address_sanitizer).
+    set(onnxruntime_LIBFUZZER_SUPPORTED OFF)
+    set(onnxruntime_LIBFUZZER_COVERAGE_COMPILE_OPTIONS)
+    set(onnxruntime_LIBFUZZER_COVERAGE_LINK_LIBRARIES)
+    set(onnxruntime_LIBFUZZER_HARNESS_COMPILE_OPTIONS)
+    set(onnxruntime_LIBFUZZER_HARNESS_LINK_OPTIONS)
+    set(onnxruntime_LIBFUZZER_HARNESS_LINK_LIBRARIES)
+
+    if (WIN32)
+        if (CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+            if (NOT "${CMAKE_C_FLAGS} ${CMAKE_CXX_FLAGS}" MATCHES "[-/]fsanitize=address")
+                message(STATUS "Skipping the libFuzzer-based fuzzers: they require AddressSanitizer.")
+            else()
+                set(onnxruntime_LIBFUZZER_SUPPORTED ON)
+                # /fsanitize-coverage options must be passed individually. The instrumentation adds sections to every
+                # object file, so large ones need /bigobj, and together with AddressSanitizer it makes the optimizer
+                # report spurious unreachable code (C4702) in Abseil headers.
+                set(onnxruntime_LIBFUZZER_COVERAGE_COMPILE_OPTIONS
+                    /fsanitize-coverage=inline-8bit-counters
+                    /fsanitize-coverage=edge
+                    /fsanitize-coverage=trace-cmp
+                    /fsanitize-coverage=trace-div
+                    /bigobj
+                    /wd4702)
+                # The sancov runtime registers each module's coverage counters with libFuzzer at run time, which lets
+                # libFuzzer in the harness executable see coverage from onnxruntime.dll. Every binary that links
+                # instrumented code needs it, so it is added as a usage requirement of the instrumented libraries.
+                # /fsanitize=fuzzer adds it to the harnesses by itself.
+                if (CMAKE_MSVC_RUNTIME_LIBRARY AND NOT CMAKE_MSVC_RUNTIME_LIBRARY MATCHES "DLL")
+                    set(onnxruntime_LIBFUZZER_COVERAGE_LINK_LIBRARIES "libsancov$<$<CONFIG:Debug>:d>.lib")
+                else()
+                    set(onnxruntime_LIBFUZZER_COVERAGE_LINK_LIBRARIES "sancov$<$<CONFIG:Debug>:d>.lib")
+                endif()
+                set(onnxruntime_LIBFUZZER_HARNESS_COMPILE_OPTIONS /fsanitize=fuzzer)
+            endif()
+        elseif (CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+            if (NOT onnxruntime_ENABLE_CLANG_CL_ADDRESS_SANITIZER)
+                message(STATUS "Skipping the libFuzzer-based fuzzers: they require AddressSanitizer.")
+            else()
+                set(onnxruntime_LIBFUZZER_SUPPORTED ON)
+                # Only inline counters and the PC table: clang's coverage callbacks (trace-cmp, indirect-calls,
+                # trace-pc-guard, all part of -fsanitize=fuzzer) break C++ exception handling on Windows, which ONNX
+                # Runtime uses for errors. Catch handlers are emitted empty, so a caught exception ends the process
+                # (https://github.com/llvm/llvm-project/issues/212404). The coverage symbols in onnxruntime.dll resolve
+                # to the AddressSanitizer runtime DLL.
+                set(onnxruntime_LIBFUZZER_COVERAGE_COMPILE_OPTIONS -fsanitize-coverage=inline-8bit-counters,pc-table)
+                set(onnxruntime_LIBFUZZER_HARNESS_COMPILE_OPTIONS ${onnxruntime_LIBFUZZER_COVERAGE_COMPILE_OPTIONS})
+                # clang-cl objects do not reference the libFuzzer runtime and ONNX Runtime links with link.exe, so the
+                # harnesses link it explicitly. LLVM's libFuzzer runtime is built with the static CRT and without the
+                # STL's AddressSanitizer annotations, which conflicts with the harnesses' /MD and annotated STL
+                # (LNK2038). The /MD build of libFuzzer that the MSVC tools ship has neither conflict and works with
+                # clang's AddressSanitizer runtime.
+                # libFuzzer detects optional callbacks such as LLVMFuzzerInitialize by comparing function addresses,
+                # which incremental linking thunks break.
+                # The AddressSanitizer runtime forwards coverage callbacks to libFuzzer only once the harness has
+                # initialized, so onnxruntime.dll is delay-loaded to register its coverage counters after that.
+                onnxruntime_get_msvc_tools_root(msvc_tools_root)
+                set(msvc_libfuzzer_lib "${msvc_tools_root}/lib/x64/clang_rt.fuzzer_MD-x86_64.lib")
+                if (NOT EXISTS "${msvc_libfuzzer_lib}")
+                    message(FATAL_ERROR "The MSVC libFuzzer runtime '${msvc_libfuzzer_lib}' is missing.")
+                endif()
+                cmake_path(NATIVE_PATH msvc_libfuzzer_lib native_msvc_libfuzzer_lib)
+                set(onnxruntime_LIBFUZZER_HARNESS_LINK_OPTIONS
+                    "/WHOLEARCHIVE:${native_msvc_libfuzzer_lib}"
+                    /INCREMENTAL:NO
+                    "/DELAYLOAD:$<TARGET_FILE_NAME:onnxruntime>")
+                set(onnxruntime_LIBFUZZER_HARNESS_LINK_LIBRARIES delayimp.lib)
+            endif()
+        else()
+            message(STATUS "Skipping the libFuzzer-based fuzzers: ${CMAKE_CXX_COMPILER_ID} is not supported on Windows.")
+        endif()
+    elseif (CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+        set(onnxruntime_LIBFUZZER_SUPPORTED ON)
+        set(onnxruntime_LIBFUZZER_HARNESS_LINK_LIBRARIES -fsanitize=fuzzer,address)
+    endif()
+
+    if (onnxruntime_LIBFUZZER_SUPPORTED)
+        if (onnxruntime_LIBFUZZER_COVERAGE_COMPILE_OPTIONS)
+            foreach(fuzz_coverage_target IN LISTS onnxruntime_INTERNAL_LIBRARIES ITEMS onnx)
+                if (NOT TARGET ${fuzz_coverage_target})
+                    continue()
+                endif()
+                get_target_property(fuzz_coverage_target_imported ${fuzz_coverage_target} IMPORTED)
+                get_target_property(fuzz_coverage_target_type ${fuzz_coverage_target} TYPE)
+                if (fuzz_coverage_target_imported OR
+                    NOT fuzz_coverage_target_type MATCHES "^(STATIC|OBJECT)_LIBRARY$")
+                    continue()
+                endif()
+                # Only C and C++ sources; MLAS also contains assembly sources.
+                target_compile_options(${fuzz_coverage_target} PRIVATE
+                    "$<$<COMPILE_LANGUAGE:C,CXX>:${onnxruntime_LIBFUZZER_COVERAGE_COMPILE_OPTIONS}>")
+                if (onnxruntime_LIBFUZZER_COVERAGE_LINK_LIBRARIES)
+                    set_property(TARGET ${fuzz_coverage_target} APPEND PROPERTY
+                        INTERFACE_LINK_LIBRARIES ${onnxruntime_LIBFUZZER_COVERAGE_LINK_LIBRARIES})
+                endif()
+            endforeach()
+        endif()
+
+        function(onnxruntime_add_libfuzzer_executable target_name)
+            onnxruntime_add_executable(${target_name} ${ARGN})
+            target_include_directories(${target_name} PRIVATE "${SEC_FUZZ_ROOT}/ort_libfuzzer")
+            target_compile_options(${target_name} PRIVATE ${onnxruntime_LIBFUZZER_HARNESS_COMPILE_OPTIONS})
+            target_link_options(${target_name} PRIVATE ${onnxruntime_LIBFUZZER_HARNESS_LINK_OPTIONS})
+            target_link_libraries(${target_name} PRIVATE onnxruntime ${onnxruntime_LIBFUZZER_HARNESS_LINK_LIBRARIES})
+            set_target_properties(${target_name} PROPERTIES FOLDER "ONNXRuntimeTest")
+            add_custom_command(TARGET ${target_name} POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:onnxruntime> $<TARGET_FILE_DIR:${target_name}>)
+        endfunction()
+
+        set(LIBFUZZER_COMMON_SRC "${SEC_FUZZ_ROOT}/ort_libfuzzer/fuzz_session.h"
+                                 "${SEC_FUZZ_ROOT}/ort_libfuzzer/fuzz_session.cc")
+
+        # ONNX model bytes -> session creation -> one inference run.
+        message(STATUS "Building libFuzzer-based ONNX model fuzzer")
+        onnxruntime_add_libfuzzer_executable(onnxruntime_libfuzzer_fuzz
+            ${LIBFUZZER_COMMON_SRC} "${SEC_FUZZ_ROOT}/ort_libfuzzer/OrtLibfuzzer.cpp")
+
+        # ORT format (flatbuffers) model bytes -> session creation -> one inference run.
+        message(STATUS "Building libFuzzer-based ORT format model fuzzer")
+        onnxruntime_add_libfuzzer_executable(onnxruntime_ort_format_libfuzzer
+            ${LIBFUZZER_COMMON_SRC} "${SEC_FUZZ_ROOT}/ort_libfuzzer/ort_format_libfuzzer.cc")
+
+        # Structure-aware ONNX ModelProto mutation with libprotobuf-mutator.
         message(STATUS "Building libProtoBufFuzzer-based fuzzer")
-
-        # Set source files for the libFuzzer
-        set(LIBFUZZER_SRC "${SEC_FUZZ_ROOT}/src/OnnxPrediction.cpp"
-                        "${SEC_FUZZ_ROOT}/src/testlog.cpp"
-                        "${SEC_FUZZ_ROOT}/ort_libfuzzer/OrtProtoLibfuzzer.cpp")
-
-        # Compile the libFuzzer-based fuzzer
-        onnxruntime_add_executable(onnxruntime_proto_libfuzzer ${LIBFUZZER_SRC})
-        # Security fuzzing engine header file reference
-        onnxruntime_add_include_to_target(onnxruntime_proto_libfuzzer onnx onnxruntime)
-        # Set include directories for libFuzzer
+        onnxruntime_add_libfuzzer_executable(onnxruntime_proto_libfuzzer
+            ${LIBFUZZER_COMMON_SRC} "${SEC_FUZZ_ROOT}/ort_libfuzzer/OrtProtoLibfuzzer.cpp")
+        onnxruntime_add_include_to_target(onnxruntime_proto_libfuzzer onnx)
         target_include_directories(onnxruntime_proto_libfuzzer PRIVATE ${INCLUDE_FILES})
-
-        # Add link libraries for libFuzzer
-        target_link_libraries(onnxruntime_proto_libfuzzer onnx_proto onnxruntime protobuf-mutator protobuf-mutator-libfuzzer -fsanitize=fuzzer,address ${PROTOBUF_LIB})
-
-        # Add the dependencies for libFuzzer
-        add_dependencies(onnxruntime_proto_libfuzzer onnx_proto onnxruntime protobuf-mutator protobuf-mutator-libfuzzer ${PROTOBUF_LIB})
-
-        # Copy shared libraries for libFuzzer
-        add_custom_command(TARGET onnxruntime_proto_libfuzzer POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:onnxruntime>  $<TARGET_FILE_DIR:onnxruntime_proto_libfuzzer>
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:${PROTOBUF_LIB}>  $<TARGET_FILE_DIR:onnxruntime_proto_libfuzzer>)
-        # Add a second fuzzer that uses libFuzzer in fuzzer/libfuzzer
-        message(STATUS "Building libBufFuzzer-based fuzzer")
-
-        # Set source files for the libFuzzer
-        set(LIBFUZZER_SRC "${SEC_FUZZ_ROOT}/src/OnnxPrediction.cpp"
-                        "${SEC_FUZZ_ROOT}/src/testlog.cpp"
-                        "${SEC_FUZZ_ROOT}/ort_libfuzzer/OrtLibfuzzer.cpp")
-
-        # Compile the libFuzzer-based fuzzer
-        onnxruntime_add_executable(onnxruntime_libfuzzer_fuzz ${LIBFUZZER_SRC})
-        # Security fuzzing engine header file reference
-        onnxruntime_add_include_to_target(onnxruntime_libfuzzer_fuzz onnx onnxruntime)
-        # Set include directories for libFuzzer
-        target_compile_definitions(onnxruntime_libfuzzer_fuzz PRIVATE GOOGLE_PROTOBUF_NO_LOGGING=1)
-        target_include_directories(onnxruntime_libfuzzer_fuzz PRIVATE ${INCLUDE_FILES})
-
-        # Add link libraries for libFuzzer
-        target_link_libraries(onnxruntime_libfuzzer_fuzz onnx_proto onnxruntime protobuf-mutator protobuf-mutator-libfuzzer -fsanitize=fuzzer,address ${PROTOBUF_LIB})
-
-        # Add the dependencies for libFuzzer
-        add_dependencies(onnxruntime_libfuzzer_fuzz onnx_proto onnxruntime protobuf-mutator protobuf-mutator-libfuzzer ${PROTOBUF_LIB})
-
-        # Copy shared libraries for libFuzzer
-        add_custom_command(TARGET onnxruntime_libfuzzer_fuzz POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:onnxruntime>  $<TARGET_FILE_DIR:onnxruntime_libfuzzer_fuzz>
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:${PROTOBUF_LIB}>  $<TARGET_FILE_DIR:onnxruntime_libfuzzer_fuzz>)
+        target_link_libraries(onnxruntime_proto_libfuzzer PRIVATE
+            onnx_proto protobuf-mutator protobuf-mutator-libfuzzer ${PROTOBUF_LIB})
     endif()
 endif()
