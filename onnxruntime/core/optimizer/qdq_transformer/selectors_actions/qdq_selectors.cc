@@ -699,6 +699,12 @@ bool ConvNodeGroupSelector::Check(const GraphViewer& graph_viewer, const Node& n
     return false;
   }
 
+  // ConvQDQRules disables both options because QLinearConv requires 8-bit activations and weights.
+  const bool require_8bit = !allow_16bit_ && !allow_4bit_weight_;
+  if (require_8bit && (!Is8BitIntType(dt_input) || !Is8BitIntType(dt_weight))) {
+    return false;
+  }
+
   if (!allow_4bit_weight_ && Is4BitIntType(dt_weight)) {
     return false;
   }
