@@ -1010,7 +1010,12 @@ OrtStatus* ORT_API_CALL CudaEp::ReplayGraphImpl(OrtEp* this_ptr, int graph_annot
     return Ort::GetApi().CreateStatus(
         ORT_EP_FAIL, "ReplayGraph called but CUDA graph manager is not initialized");
   }
-  PL_CUDA_CALL_THROW(cudaSetDevice(ep->config_.device_id));
+  // Under WDDM cudaSetDevice submits the work queued so far even if the device is current already, and the GPU idles
+  // for the scheduling latency of the next submission (about 40 us) whenever it gets through a short one.
+  int current_device = -1;
+  if (cudaGetDevice(&current_device) != cudaSuccess || current_device != ep->config_.device_id) {
+    PL_CUDA_CALL_THROW(cudaSetDevice(ep->config_.device_id));
+  }
   auto& context = ep->GetPerThreadContext();
   std::shared_ptr<onnxruntime::cuda::QMoESessionController> qmoe_controller;
   if (ep->EpImpl() != nullptr) {
@@ -1047,7 +1052,8 @@ OrtStatus* ORT_API_CALL CudaEp::ReplayGraphImpl(OrtEp* this_ptr, int graph_annot
   // Launch graph without sync. The caller (PluginExecutionProvider::ReplayGraph)
   // handles synchronization based on disable_synchronize_execution_providers.
   // This function is only called from that bridge code path.
-  OrtStatus* replay_st = context.cuda_graph.Replay(graph_annotation_id, /*sync=*/false);
+  OrtStatus* replay_st = context.cuda_graph.Replay(graph_annotation_id, /*sync=*/false,
+                                                   /*submit=*/!ep->config_.defer_graph_submission);
   if (replay_st != nullptr) {
     replay_guard.Cancel();
     if (qmoe_controller) {

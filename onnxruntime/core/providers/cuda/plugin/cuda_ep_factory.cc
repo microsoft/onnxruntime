@@ -726,6 +726,7 @@ OrtStatus* ORT_API_CALL CudaEpFactory::CreateEpImpl(
   const std::string sdpa_kernel_key = ep_options_prefix + "sdpa_kernel";
   const std::string enable_cuda_graph_key = ep_options_prefix + "enable_cuda_graph";
   const std::string min_runs_key = ep_options_prefix + "min_num_runs_before_cuda_graph_capture";
+  const std::string defer_graph_submission_key = ep_options_prefix + "defer_graph_submission";
   const std::string has_user_compute_stream_key = ep_options_prefix + "has_user_compute_stream";
   const std::string user_compute_stream_key = ep_options_prefix + "user_compute_stream";
   const std::string do_copy_in_default_stream_key = ep_options_prefix + "do_copy_in_default_stream";
@@ -791,6 +792,9 @@ OrtStatus* ORT_API_CALL CudaEpFactory::CreateEpImpl(
   read_session_config_non_negative_int(
       {min_runs_key, "ep.cuda.min_num_runs_before_cuda_graph_capture"},
       config.min_num_runs_before_cuda_graph_capture);
+  read_session_config_bool(
+      {defer_graph_submission_key, kOrtSessionOptionsCudaDeferGraphSubmission},
+      config.defer_graph_submission);
 
 #if !defined(ORT_MINIMAL_BUILD)
   const std::string ext_loader_threads_key = ep_options_prefix + "external_data_loader_reading_threads";

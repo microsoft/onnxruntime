@@ -59,8 +59,9 @@ class CudaGraphManager {
   /// For a run that failed while being captured, where the recorded work is incomplete.
   void DiscardCapture() noexcept;
 
-  /// Launch a previously captured graph. Returns OrtStatus on error.
-  OrtStatus* Replay(CudaGraphAnnotation_t id, bool sync = true);
+  /// Launch a previously captured graph. Returns OrtStatus on error. Without `sync`, `submit` hands the launch to the
+  /// GPU at once; otherwise a Windows driver can hold it back until the next query or synchronization of the stream.
+  OrtStatus* Replay(CudaGraphAnnotation_t id, bool sync = true, bool submit = true);
 
   /// Returns false if the annotation ID indicates capture should be skipped.
   bool IsGraphCaptureAllowedOnRun(CudaGraphAnnotation_t id) const;

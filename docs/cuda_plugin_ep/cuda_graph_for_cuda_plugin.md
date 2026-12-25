@@ -51,6 +51,7 @@ Session::Run()
 |-----------|------|---------|-------------|
 | `ep.cuda.enable_cuda_graph` | bool | false | Enable CUDA graph capture/replay |
 | `ep.cuda.min_num_runs_before_cuda_graph_capture` | int | 2 | Warmup runs before capture |
+| `ep.cuda.defer_graph_submission` | bool | 0 | Leave submitting an asynchronous replay to the application: on Windows it queues more work behind the replay and submits all of it with one `cudaStreamQuery` |
 
 Legacy flat alias `enable_cuda_graph` is also supported.
 

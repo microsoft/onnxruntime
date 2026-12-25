@@ -615,6 +615,14 @@ static const char* const kOrtSessionOptionsCudaHc8W8A8DownPrefill = "ep.cuda.hyp
 /// ORT_ENABLE_SMALL_N_GEMV=1/0, when set, forces the small-N GEMV on/off and bypasses tuning.
 static const char* const kOrtSessionOptionsCudaEnableGemmAutoTune = "ep.cuda.enable_gemm_auto_tune";
 
+/// Who hands an asynchronous replay of a captured CUDA graph (run option "disable_synchronize_execution_providers") to
+/// the GPU. A Windows driver can hold the work of a stream back until the next query or synchronization, so "0"
+/// (default) submits every replay at once. "1" leaves that to the application, which can queue more work behind the
+/// replay and submit all of it with one cudaStreamQuery. That matters without hardware-accelerated GPU scheduling,
+/// where only the next submission is ready when the GPU gets through one: a step of several short submissions pays for
+/// an interrupt (about 40 us) at most of them. Accepts only "0" and "1".
+static const char* const kOrtSessionOptionsCudaDeferGraphSubmission = "ep.cuda.defer_graph_submission";
+
 /// Controls the intermediate precision of the CUDA GatedDeltaNet chunked prefill kernels when the
 /// input/output tensor type is BFloat16:
 /// - "fp32" (default): preserve 24-bit FP32 state and chunk-update residuals using 3-slice BF16
