@@ -388,9 +388,10 @@ void WebGpuContext::Initialize(const WebGpuContextConfig& config, bool uses_bund
                                         wgpu::StringView message) noexcept {
             {
               std::lock_guard<std::mutex> lock{state->mutex};
+              state->lost_status = ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "WebGPU device lost (", int(reason),
+                                                   "): ", std::string_view{message});
               if (state->status.IsOK()) {
-                state->status = ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "WebGPU device lost (", int(reason),
-                                                "): ", std::string_view{message});
+                state->status = state->lost_status;
               }
             }
             if (logging::LoggingManager::HasDefaultLogger()) {
@@ -425,6 +426,10 @@ void WebGpuContext::Initialize(const WebGpuContextConfig& config, bool uses_bund
                   "Failed to get a WebGPU device: ", device_result.message);
       device_ = std::move(device_result.device);
       ORT_ENFORCE(device_ != nullptr, "Failed to get a WebGPU device.");
+#if defined(__EMSCRIPTEN__)
+      // Only a device created here has a lost future: an imported JS device does not.
+      device_lost_future_ = device_.GetLostFuture();
+#endif
     }
 
 #if defined(_WIN32) && defined(ENABLE_D3D12_FILE_LOADING)
@@ -597,6 +602,25 @@ ID3D12Device* WebGpuContext::WeightLoadingD3D12Device() const {
 
 Status WebGpuContext::Wait(wgpu::Future f) {
   const auto profile_start = StartCpuProfileEvent();
+#if defined(__EMSCRIPTEN__)
+  // A browser may never settle a pending GPU promise (mapAsync, onSubmittedWorkDone, ...) once the device is lost, for
+  // example when its GPU process crashes. Wait for the loss of the device too, so that the wait fails instead of
+  // hanging forever.
+  if (device_lost_future_.id != 0) {
+    wgpu::FutureWaitInfo wait_infos[2] = {{f}, {device_lost_future_}};
+    const auto wait_status = instance_.WaitAny(2, wait_infos, UINT64_MAX);
+    RecordCpuProfileEvent("WebGPU::Wait", profile_start);
+    ORT_RETURN_IF_NOT(wait_status == wgpu::WaitStatus::Success,
+                      "Failed to wait for the operation:", uint32_t(wait_status));
+    if (wait_infos[0].completed) {
+      return Status::OK();
+    }
+    // The operation's callback may still run later, so callers must not let it reference their stack frame.
+    std::lock_guard<std::mutex> lock{device_error_state_->mutex};
+    ORT_RETURN_IF_ERROR(device_error_state_->lost_status);
+    return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "WebGPU device lost.");
+  }
+#endif
   auto status = instance_.WaitAny(f, UINT64_MAX);
   RecordCpuProfileEvent("WebGPU::Wait", profile_start);
   if (status == wgpu::WaitStatus::Success) {
@@ -1351,8 +1375,10 @@ void WebGpuContext::StartProfiling() {
   RecordCpuProfileEvent("WebGPU::StartProfiling", profile_start);
 }
 
-void WebGpuContext::CollectProfilingData(profiling::Events& events) {
+Status WebGpuContext::CollectProfilingData(profiling::Events& events) {
   const auto profile_start = StartCpuProfileEvent();
+  // End the profiling window on failure too: the next run must not see its queries.
+  const auto end_window = gsl::finally([this]() { DiscardProfilingData(); });
   if (!pending_queries_.empty()) {
     // The fallback anchors the first GPU event at CPU submission, so it cannot
     // represent queueing delay. Native calibration preserves that delay.
@@ -1367,28 +1393,34 @@ void WebGpuContext::CollectProfilingData(profiling::Events& events) {
       struct MapAsyncResult {
         wgpu::MapAsyncStatus status{};
         std::string message{};
-      } map_async_result;
+      };
+      // The callback may still run after a failed wait (e.g. on device loss), so it must not
+      // reference this stack frame.
+      auto map_async_result = std::make_shared<MapAsyncResult>();
 
-      ORT_THROW_IF_ERROR(Wait(query_read_buffer.MapAsync(
+      ORT_RETURN_IF_ERROR(Wait(query_read_buffer.MapAsync(
           wgpu::MapMode::Read,
           0,
           static_cast<size_t>(query_read_buffer.GetSize()),
           wgpu::CallbackMode::WaitAnyOnly,
           // Note: Don't throw from a Dawn callback.
-          [](wgpu::MapAsyncStatus status, wgpu::StringView message, MapAsyncResult* result) noexcept {
+          [result = map_async_result](wgpu::MapAsyncStatus status, wgpu::StringView message) noexcept {
             result->status = status;
             if (auto message_sv = static_cast<std::string_view>(message);
                 !message_sv.empty()) {
               result->message = std::string{message_sv};
             }
-          },
-          &map_async_result)));
+          })));
 
-      ORT_ENFORCE(map_async_result.status == wgpu::MapAsyncStatus::Success,
-                  "Failed to download data from buffer. wgpu::MapAsyncStatus value: ",
-                  static_cast<int>(map_async_result.status), ", message: ", map_async_result.message);
+      ORT_RETURN_IF_NOT(map_async_result->status == wgpu::MapAsyncStatus::Success,
+                        "Failed to download data from buffer. wgpu::MapAsyncStatus value: ",
+                        static_cast<int>(map_async_result->status), ", message: ", map_async_result->message);
 
       auto mapped_data = static_cast<const uint64_t*>(query_read_buffer.GetConstMappedRange());
+      if (mapped_data == nullptr) {
+        query_read_buffer.Unmap();
+        return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Failed to get mapped range for the timestamp query buffer.");
+      }
 
       for (size_t i = 0; i < pending_kernels.size(); i++) {
         const PendingKernelInfo& pending_kernel_info = pending_kernels[i];
@@ -1431,18 +1463,21 @@ void WebGpuContext::CollectProfilingData(profiling::Events& events) {
       query_read_buffer.Unmap();
       query_read_buffer.Destroy();
     }
-
-    pending_queries_.clear();
   }
 
   RecordCpuProfileEvent("WebGPU::ProfileReadback", profile_start);
   events.insert(events.end(), std::make_move_iterator(cpu_events_.begin()), std::make_move_iterator(cpu_events_.end()));
-  cpu_events_.clear();
-  is_profiling_ = false;
+  return Status::OK();
 }
 
-void WebGpuContext::CollectProfilingData() {
-  CollectProfilingData(events_);
+Status WebGpuContext::CollectProfilingData() {
+  return CollectProfilingData(events_);
+}
+
+void WebGpuContext::DiscardProfilingData() {
+  pending_queries_.clear();
+  cpu_events_.clear();
+  is_profiling_ = false;
 }
 
 void WebGpuContext::EndProfiling(TimePoint /* tp */, profiling::Events& events) {
@@ -1774,11 +1809,12 @@ void WebGpuContext::CaptureBegin(std::vector<webgpu::CapturedCommand>* captured_
   recording.graph_capture_state = GraphCaptureState::Capturing;
 }
 
-void WebGpuContext::Replay(const std::vector<webgpu::CapturedCommand>& captured_commands,
-                           const webgpu::BufferManager& buffer_manager,
-                           CommandRecordingState& recording) {
+Status WebGpuContext::Replay(const std::vector<webgpu::CapturedCommand>& captured_commands,
+                             const webgpu::BufferManager& buffer_manager,
+                             CommandRecordingState& recording) {
   LOGS_DEFAULT(VERBOSE) << "Replay with external storage";
   recording.graph_capture_state = GraphCaptureState::Replaying;
+  const auto end_replay = gsl::finally([&recording]() { recording.graph_capture_state = GraphCaptureState::Default; });
   auto profile_start = StartCpuProfileEvent();
   // Replay all captured commands from the provided vector
   const size_t command_count = captured_commands.size();
@@ -1797,17 +1833,17 @@ void WebGpuContext::Replay(const std::vector<webgpu::CapturedCommand>& captured_
     // to have profiling data in this mode to keep pending_kernels_ consistent
     // with num_pending_dispatches_.
     if (is_profiling_) {
-      ORT_ENFORCE(command.pending_kernel_info.has_value(),
-                  "WebGpuContext::Replay: profiling is enabled but captured command at index ",
-                  i,
-                  " is missing pending_kernel_info.");
+      ORT_RETURN_IF_NOT(command.pending_kernel_info.has_value(),
+                        "WebGpuContext::Replay: profiling is enabled but captured command at index ",
+                        i,
+                        " is missing pending_kernel_info.");
       recording.pending_kernels.emplace_back(*command.pending_kernel_info);
     }
 
     DispatchCommand(command, recording);
     if (recording.num_pending_dispatches >= max_num_pending_dispatches_) {
       RecordCpuProfileEvent("WebGPU::Encode", profile_start);
-      ORT_THROW_IF_ERROR(Flush(buffer_manager, recording));
+      ORT_RETURN_IF_ERROR(Flush(buffer_manager, recording));
       profile_start = StartCpuProfileEvent();
     }
   }
@@ -1816,9 +1852,7 @@ void WebGpuContext::Replay(const std::vector<webgpu::CapturedCommand>& captured_
   if (recording.command_encoder != nullptr) {
     RecordCpuProfileEvent("WebGPU::Encode", profile_start);
   }
-  ORT_THROW_IF_ERROR(Flush(buffer_manager, recording));
-
-  recording.graph_capture_state = GraphCaptureState::Default;
+  return Flush(buffer_manager, recording);
 }
 
 void WebGpuContext::CaptureEnd(CommandRecordingState& recording) {
