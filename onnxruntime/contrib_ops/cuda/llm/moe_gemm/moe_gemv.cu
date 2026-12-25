@@ -110,6 +110,7 @@ __global__ void moe_gemv_kernel(TypeA* act, uint8_t* weight, TypeA* scales, Type
                                 int num_experts,
                                 int64_t weight_expert_stride, int64_t scale_expert_stride, int n, int k) {
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750))
+  onnxruntime::cuda::GridLaunchDependents();  // the kernel behind FC2 has work that does not need its output
   using AccessTypeA = typename Details::AccessTypeA;
   using AccessTypeW = typename Details::AccessTypeW;
 

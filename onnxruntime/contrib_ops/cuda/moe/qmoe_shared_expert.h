@@ -3,6 +3,8 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
+#include <string>
 
 #include <cuda_runtime_api.h>
 
@@ -43,6 +45,10 @@ bool SupportsSharedExpertTail(const SharedExpertTailParams& params);
 // FC2 kernel of the MoE decode chain: it is launched with programmatic dependent launch and computes the shared expert,
 // whose inputs are complete by then, while the routed experts still run.
 Status LaunchSharedExpertTail(const SharedExpertTailParams& params, cudaStream_t stream);
+
+// Rows from which a MatMulNBits node with the weights of the shared expert and accuracy_level 0 rounds its activations to
+// INT8, or 0 if it never does. `option` is the session option ep.cuda.matmul_nbits_w8a8_prefill, if set.
+int SharedExpertW8A8MinRows(const std::optional<std::string>& option, int device_sm, int64_t hidden, int64_t inter);
 
 }  // namespace cuda
 }  // namespace contrib

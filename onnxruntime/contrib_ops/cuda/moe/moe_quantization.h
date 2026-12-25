@@ -46,6 +46,11 @@ class QMoE final : public CudaKernel, public MoEBase, public onnxruntime::moe_of
   Status ComputeExperts(OpKernelContext* ctx, bool* shared_expert_done) const;
   // Adds the gated shared expert to the routed output.
   Status AddSharedExpert(OpKernelContext* ctx) const;
+  // Computes the output from the FC2 outputs of a decode chain and the shared expert, in one kernel that has to directly
+  // follow the FC2 kernel. Returns false, launching nothing, when the kernel does not serve the node or the shape.
+  bool TryLaunchSharedExpertTail(OpKernelContext* ctx, const void* fc2_output,
+                                 const int* unpermuted_row_to_permuted_row, const int* expert_indices,
+                                 const float* expert_scales, int num_experts) const;
   Status ComputeInt3(OpKernelContext* ctx) const;
   Status PrePack(const Tensor& tensor, int input_idx, AllocatorPtr alloc,
                  bool& is_packed, PrePackedWeights* prepacked_weights) override;
@@ -348,6 +353,7 @@ class QMoE final : public CudaKernel, public MoEBase, public onnxruntime::moe_of
   bool has_shared_expert_ = false;
   int64_t shared_expert_hidden_size_ = 0;
   IAllocatorUniquePtr<void> shared_expert_scales_;  // [shared_inter_size / 32, hidden_size], from PrePack
+  int shared_expert_w8a8_min_rows_ = 0;             // rows from which the shared expert rounds activations to INT8; 0 = never
 
   struct Fp4GemvTuneKey {
     bool is_fp16 = false;

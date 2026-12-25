@@ -37,6 +37,8 @@
 #include <cstdint>
 #include <type_traits>
 
+#include "core/providers/cuda/cu_inc/programmatic_launch.cuh"
+
 namespace onnxruntime::llm::kernels::fpA_intB_gemv {
 namespace moe_tc {
 
@@ -186,6 +188,9 @@ template <bool kSwiglu, int kWarpsK, int kM, bool kCompact80 = false, int kRoute
 __global__ void __launch_bounds__(kThreads, MinCtasPerSm(kM)) MoeGemvTcInt4Kernel(const Params p) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
   static_assert(kWarps % kWarpsK == 0, "warps must split evenly over K");
+  if constexpr (!kSwiglu) {
+    onnxruntime::cuda::GridLaunchDependents();  // the kernel behind FC2 has work that does not need its output
+  }
   constexpr int kWarpsN = kWarps / kWarpsK;
   constexpr int kTileN = kWarpsN * kM * kMmaM;
 
@@ -409,12 +414,6 @@ __global__ void __launch_bounds__(kThreads, MinCtasPerSm(kM)) MoeGemvTcInt4Kerne
       aptr += kStepK;
     }
   }
-
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-  if constexpr (!kSwiglu) {
-    asm volatile("griddepcontrol.launch_dependents;");
-  }
-#endif
 
   const __nv_bfloat16* bias = p.bias != nullptr ? p.bias + static_cast<int64_t>(expert) * n : nullptr;
   float alpha = p.alpha;
