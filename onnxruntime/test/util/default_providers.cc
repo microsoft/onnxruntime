@@ -325,11 +325,6 @@ std::unique_ptr<IExecutionProvider> DefaultWebGpuExecutionProvider(bool is_nhwc)
   // Disable storage buffer cache
   ORT_THROW_IF_ERROR(config_options.AddConfigEntry(normalize_config_key(webgpu::options::kStorageBufferCacheMode).c_str(),
                                                    webgpu::options::kBufferCacheMode_Disabled));
-  // Preserve context 0 across sequential test sessions that share the same configuration so
-  // large test binaries do not create and destroy thousands of D3D12 devices/command queues.
-  // Idle preserved contexts are recreated automatically when a test overrides creation-time options.
-  ORT_THROW_IF_ERROR(config_options.AddConfigEntry(normalize_config_key(webgpu::options::kPreserveDevice).c_str(),
-                                                   webgpu::options::kPreserveDevice_ON));
   // Enable int64 so the generic (EP-agnostic) int64 operator tests exercise the WebGPU int64
   // kernels instead of silently falling back to CPU. Kept on by default for the test harness so
   // operator tests don't have to build a bespoke WebGPU EP just to reach the int64 path.
@@ -344,7 +339,14 @@ std::unique_ptr<IExecutionProvider> DefaultWebGpuExecutionProvider(bool is_nhwc)
                                                      webgpu::options::kPreferredLayout_NCHW));
   }
 
+#if defined(_WIN32) && !defined(ORT_USE_EP_API_ADAPTERS)
+  // Reuse the D3D12 device and command queue only across tests using these defaults.
+  WebGpuExecutionProviderTestOptions test_options{};
+  test_options.reuse_default_device = true;
+  return WebGpuExecutionProviderWithTestOptions(config_options, test_options);
+#else
   return WebGpuExecutionProviderWithOptions(config_options);
+#endif
 #else
   ORT_UNUSED_PARAMETER(is_nhwc);
   return nullptr;
@@ -356,22 +358,12 @@ std::unique_ptr<IExecutionProvider> WebGpuExecutionProviderWithOptions(const Con
 #if defined(ORT_USE_EP_API_ADAPTERS)
   ConfigOptions normalized_config_options{};
   const std::string prefix = OrtSessionOptions::GetProviderOptionPrefix(kWebGpuExecutionProvider);
-  bool has_preserve_device = false;
   for (const auto& [key, value] : config_options.GetConfigOptionsMap()) {
     std::string normalized_key = key;
     if (normalized_key.starts_with(prefix)) {
       normalized_key.erase(0, prefix.length());
     }
-    if (normalized_key == "preserveDevice") {
-      has_preserve_device = true;
-    }
     ORT_THROW_IF_ERROR(normalized_config_options.AddConfigEntry(normalized_key.c_str(), value.c_str()));
-  }
-  // Do not let test_main's default_ep_options keep a custom-option test's device alive (for
-  // example, maxStorageBuffersPerShaderStage=8 or validationMode=full), which would otherwise
-  // be inherited by subsequent tests that omit those options.
-  if (!has_preserve_device && !normalized_config_options.GetConfigOptionsMap().empty()) {
-    ORT_THROW_IF_ERROR(normalized_config_options.AddConfigEntry("preserveDevice", webgpu::options::kPreserveDevice_OFF));
   }
 
   // Return nullptr (rather than throwing) when the dynamic plugin EP is uninitialized.

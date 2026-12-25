@@ -169,16 +169,11 @@ struct WebGpuBufferCacheConfig {
   struct ConfigEntry {
     BufferCacheMode mode;
     std::string config_string;  // preserved for customized configuration, eg. bucket sizes
-    bool explicitly_set{false};
-
-    bool operator==(const ConfigEntry& other) const = default;
   };
   ConfigEntry storage{BufferCacheMode::Bucket, {}};
   ConfigEntry uniform{BufferCacheMode::Simple, {}};
   ConfigEntry query_resolve{BufferCacheMode::Disabled, {}};
   ConfigEntry default_entry{BufferCacheMode::Disabled, {}};
-
-  bool operator==(const WebGpuBufferCacheConfig& other) const = default;
 };
 
 /// <summary>
@@ -210,18 +205,15 @@ struct WebGpuContextConfig {
 #endif
   };
   bool enable_robustness_explicitly_set{false};
-  // When omitted, compatible recovery inherits the original policy. Fresh contexts default to false.
-  std::optional<bool> preserve_device;
+  bool preserve_device{false};
+  bool test_only_default_device{false};
   WeightLoadAccelerationMode weight_load_acceleration_mode{
       WeightLoadAccelerationMode::Off};
-  bool weight_load_acceleration_mode_explicitly_set{false};
   // When true, skip Dawn adapter/device creation and all device-dependent initialization; the context
   // can only be used for graph transformation, not execution. Derived from kOrtSessionOptionCompileOnly.
   bool compile_only{false};
   uint32_t max_num_pending_dispatches{16};
-  bool max_num_pending_dispatches_explicitly_set{false};
   uint64_t max_storage_buffer_binding_size{0};
-  bool max_storage_buffer_binding_size_explicitly_set{false};
   // Internal test hook. Provider-option parsing never populates this field.
   uint64_t test_only_max_storage_buffer_binding_size{0};
   // Internal test hooks. Provider-option parsing never populates these fields.
@@ -229,11 +221,9 @@ struct WebGpuContextConfig {
   uint32_t test_only_max_compute_workgroup_size_x{0};
   uint32_t test_only_max_compute_invocations_per_workgroup{0};
   uint32_t max_storage_buffers_per_shader_stage{0};
-  bool max_storage_buffers_per_shader_stage_explicitly_set{false};
   WebGpuBufferCacheConfig buffer_cache_config{};
   std::optional<uint32_t> adapter_index;
   int power_preference{static_cast<int>(WGPUPowerPreference_HighPerformance)};
-  bool power_preference_explicitly_set{false};
   int backend_type{
 #ifdef _WIN32
   // Setup Windows default backend type based on the build configuration
@@ -248,7 +238,6 @@ struct WebGpuContextConfig {
       0
 #endif
   };
-  bool backend_type_explicitly_set{false};
 };
 
 class WebGpuContextFactory {
@@ -256,7 +245,10 @@ class WebGpuContextFactory {
   struct WebGpuContextInfo {
     std::unique_ptr<WebGpuContext> context;
     int ref_count;
-    WebGpuContextConfig creation_config{};
+    bool test_only_default_device{false};
+#if !defined(__wasm__)
+    const OrtDawnCacheInterface* dawn_cache_interface{nullptr};
+#endif
   };
 
   /// <summary>

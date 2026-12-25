@@ -1822,123 +1822,11 @@ WebGpuContext& WebGpuContextFactory::CreateContext(const WebGpuContextConfig& co
   return CreateContextImpl(config, false);
 }
 
-namespace {
-
-bool ClockCalibrationMatches(const std::optional<OrtWebGpuClockCalibrationCallbackInfo>& lhs,
-                             const std::optional<OrtWebGpuClockCalibrationCallbackInfo>& rhs) {
-  if (lhs.has_value() != rhs.has_value()) {
-    return false;
-  }
-  if (!lhs.has_value()) {
-    return true;
-  }
-  return lhs->version == rhs->version && lhs->callback == rhs->callback && lhs->user_data == rhs->user_data;
-}
-
-#if !defined(__wasm__)
-bool HasDawnCacheInterfaceOption(const WebGpuContextConfig& config) {
-  // Direct callers can supply a pointer without going through option parsing.
-  return config.dawn_cache_interface_explicitly_set || config.dawn_cache_interface != nullptr;
-}
-#endif
-
-bool BufferCacheEntryCompatible(const WebGpuBufferCacheConfig::ConfigEntry& cached,
-                                const WebGpuBufferCacheConfig::ConfigEntry& requested,
-                                const WebGpuBufferCacheConfig::ConfigEntry& default_entry) {
-  const bool specified = requested.explicitly_set ||
-                         requested.mode != default_entry.mode ||
-                         requested.config_string != default_entry.config_string;
-  return !specified || (cached.mode == requested.mode && cached.config_string == requested.config_string);
-}
-
-bool CanReuseIdleDefaultContext(const WebGpuContextConfig& cached, const WebGpuContextConfig& requested) {
-  static const WebGpuContextConfig kDefaults{};
-
-  // When a subsequent session omits an option on an idle preserved default context, keep the
-  // preserved context's existing setting (matching main's reuse behavior so caller-owned GPU
-  // buffers created on the preserved device stay valid across sequential sessions). Recreate
-  // only when the next session explicitly specifies a conflicting setting (or when a direct
-  // WebGpuContextConfig caller overrides a field away from its default value).
-  const bool validation_mode_specified =
-      requested.validation_mode_explicitly_set || requested.validation_mode != kDefaults.validation_mode;
-  const bool enable_robustness_specified =
-      requested.enable_robustness_explicitly_set || requested.enable_robustness != kDefaults.enable_robustness;
-  const bool weight_load_acceleration_specified =
-      requested.weight_load_acceleration_mode_explicitly_set ||
-      requested.weight_load_acceleration_mode != kDefaults.weight_load_acceleration_mode;
-  const bool max_num_pending_dispatches_specified =
-      requested.max_num_pending_dispatches_explicitly_set ||
-      requested.max_num_pending_dispatches != kDefaults.max_num_pending_dispatches;
-  const bool max_storage_buffer_binding_size_specified =
-      requested.max_storage_buffer_binding_size_explicitly_set ||
-      requested.max_storage_buffer_binding_size != kDefaults.max_storage_buffer_binding_size;
-  const bool max_storage_buffers_per_shader_stage_specified =
-      requested.max_storage_buffers_per_shader_stage_explicitly_set ||
-      requested.max_storage_buffers_per_shader_stage != kDefaults.max_storage_buffers_per_shader_stage;
-  const bool power_preference_specified =
-      requested.power_preference_explicitly_set || requested.power_preference != kDefaults.power_preference;
-  const bool backend_type_specified =
-      requested.backend_type_explicitly_set || requested.backend_type != kDefaults.backend_type;
-
-  // Test-only limit hooks are internal-only and must match exactly (including clearing back to 0).
-  return cached.compile_only == requested.compile_only &&
-         (!validation_mode_specified ||
-          (cached.validation_mode == requested.validation_mode &&
-           cached.validation_mode_explicitly_set == requested.validation_mode_explicitly_set)) &&
-         (!enable_robustness_specified || cached.enable_robustness == requested.enable_robustness) &&
-         (!weight_load_acceleration_specified ||
-          cached.weight_load_acceleration_mode == requested.weight_load_acceleration_mode) &&
-         (!max_num_pending_dispatches_specified ||
-          cached.max_num_pending_dispatches == requested.max_num_pending_dispatches) &&
-         (!max_storage_buffer_binding_size_specified ||
-          cached.max_storage_buffer_binding_size == requested.max_storage_buffer_binding_size) &&
-         cached.test_only_max_storage_buffer_binding_size == requested.test_only_max_storage_buffer_binding_size &&
-         cached.test_only_max_compute_workgroups_per_dimension ==
-             requested.test_only_max_compute_workgroups_per_dimension &&
-         cached.test_only_max_compute_workgroup_size_x == requested.test_only_max_compute_workgroup_size_x &&
-         cached.test_only_max_compute_invocations_per_workgroup ==
-             requested.test_only_max_compute_invocations_per_workgroup &&
-         (!max_storage_buffers_per_shader_stage_specified ||
-          cached.max_storage_buffers_per_shader_stage == requested.max_storage_buffers_per_shader_stage) &&
-         BufferCacheEntryCompatible(cached.buffer_cache_config.storage, requested.buffer_cache_config.storage,
-                                    kDefaults.buffer_cache_config.storage) &&
-         BufferCacheEntryCompatible(cached.buffer_cache_config.uniform, requested.buffer_cache_config.uniform,
-                                    kDefaults.buffer_cache_config.uniform) &&
-         BufferCacheEntryCompatible(cached.buffer_cache_config.query_resolve,
-                                    requested.buffer_cache_config.query_resolve,
-                                    kDefaults.buffer_cache_config.query_resolve) &&
-         BufferCacheEntryCompatible(cached.buffer_cache_config.default_entry,
-                                    requested.buffer_cache_config.default_entry,
-                                    kDefaults.buffer_cache_config.default_entry) &&
-         (!requested.adapter_index.has_value() || cached.adapter_index == requested.adapter_index) &&
-         (!power_preference_specified || cached.power_preference == requested.power_preference) &&
-         (!backend_type_specified || cached.backend_type == requested.backend_type) &&
-         ClockCalibrationMatches(cached.clock_calibration, requested.clock_calibration)
-#if !defined(__wasm__)
-         && (!HasDawnCacheInterfaceOption(requested) ||
-             cached.dawn_cache_interface == requested.dawn_cache_interface)
-#endif
-      ;
-}
-
-}  // namespace
-
 WebGpuContext& WebGpuContextFactory::CreateContextImpl(const WebGpuContextConfig& config, bool retain_existing) {
   std::lock_guard<std::mutex> lock(mutex_);
   const int context_id = config.context_id;
   WGPUInstance instance = config.instance;
   WGPUDevice device = config.device;
-
-  // Allocators retain the configured context without requesting a configuration change.
-  if (retain_existing && contexts_ != nullptr) {
-    auto it = contexts_->find(context_id);
-    if (it != contexts_->end() &&
-        (it->second.ref_count > 0 || !it->second.context->HasDevice() ||
-         it->second.context->CheckDeviceStatus().IsOK())) {
-      ++it->second.ref_count;
-      return *it->second.context;
-    }
-  }
 
   std::call_once(init_default_flag_, [
 #if !defined(__wasm__)
@@ -1992,58 +1880,42 @@ WebGpuContext& WebGpuContextFactory::CreateContextImpl(const WebGpuContextConfig
   }
 
   auto it = contexts_->find(context_id);
-  WebGpuContextConfig effective_config = config;
-  if (it != contexts_->end() && context_id == 0 && it->second.ref_count == 0) {
-    const auto& cached = it->second.creation_config;
-    const bool config_matches = retain_existing || CanReuseIdleDefaultContext(cached, config);
-    const bool device_healthy = !it->second.context->HasDevice() || it->second.context->CheckDeviceStatus().IsOK();
-    if (config_matches) {
-      // Compatible requests share the same creation settings, even when the device needs replacement.
-      effective_config = cached;
-      // An explicit lifetime policy applies only when creating a replacement device.
-      if (!device_healthy && config.preserve_device.has_value()) {
-        effective_config.preserve_device = config.preserve_device;
-      }
-    }
-#if !defined(__wasm__)
-    else if (!HasDawnCacheInterfaceOption(config)) {
-      // Only dawnCacheInterface is inherited across incompatible configurations.
-      effective_config.dawn_cache_interface = cached.dawn_cache_interface;
-    }
-#endif
-    if (!config_matches || !device_healthy) {
-      contexts_->erase(it);
-      it = contexts_->end();
-    }
+  // Only independent tests using the same defaults can share a healthy idle test device.
+  if (it != contexts_->end() && it->second.test_only_default_device && it->second.ref_count == 0 &&
+      (!config.test_only_default_device || !it->second.context->CheckDeviceStatus().IsOK())) {
+    contexts_->erase(it);
+    it = contexts_->end();
+  }
+  if (retain_existing && it != contexts_->end()) {
+    ++it->second.ref_count;
+    return *it->second.context;
   }
 
   if (it == contexts_->end()) {
-    // Compile-only contexts have no Dawn device to preserve; keeping a device-free context alive
-    // after all references release only risks polluting later runnable sessions.
-    const bool effective_preserve_device =
-        effective_config.preserve_device.value_or(false) && !effective_config.compile_only;
-    LOGS_DEFAULT(VERBOSE) << "WebGPU EP PreserveDevice: " << effective_preserve_device;
     GSL_SUPPRESS(r.11)
     auto context = std::unique_ptr<WebGpuContext>(new WebGpuContext(instance,
                                                                     device,
-                                                                    effective_config.validation_mode,
-                                                                    effective_config.validation_mode_explicitly_set,
-                                                                    effective_preserve_device,
-                                                                    effective_config.max_storage_buffer_binding_size,
-                                                                    effective_config.test_only_max_storage_buffer_binding_size,
-                                                                    effective_config.max_storage_buffers_per_shader_stage,
-                                                                    effective_config.test_only_max_compute_workgroups_per_dimension,
-                                                                    effective_config.test_only_max_compute_workgroup_size_x,
-                                                                    effective_config.test_only_max_compute_invocations_per_workgroup));
-    it = contexts_->emplace(context_id, WebGpuContextInfo{std::move(context), 0, effective_config}).first;
+                                                                    config.validation_mode,
+                                                                    config.validation_mode_explicitly_set,
+                                                                    config.preserve_device,
+                                                                    config.max_storage_buffer_binding_size,
+                                                                    config.test_only_max_storage_buffer_binding_size,
+                                                                    config.max_storage_buffers_per_shader_stage,
+                                                                    config.test_only_max_compute_workgroups_per_dimension,
+                                                                    config.test_only_max_compute_workgroup_size_x,
+                                                                    config.test_only_max_compute_invocations_per_workgroup));
+    it = contexts_->emplace(context_id, WebGpuContextInfo{std::move(context), 0, config.test_only_default_device}).first;
+#if !defined(__wasm__)
+    it->second.dawn_cache_interface = config.dawn_cache_interface;
+#endif
   } else if (context_id != 0) {
     ORT_ENFORCE(it->second.context->instance_.Get() == instance &&
                     it->second.context->device_.Get() == device,
                 "WebGPU EP context ID ", context_id, " is already created with different WebGPU instance or device.");
   }
 #if !defined(__wasm__)
-  if (HasDawnCacheInterfaceOption(effective_config)) {
-    ORT_ENFORCE(it->second.creation_config.dawn_cache_interface == effective_config.dawn_cache_interface,
+  if (config.dawn_cache_interface_explicitly_set || config.dawn_cache_interface != nullptr) {
+    ORT_ENFORCE(it->second.dawn_cache_interface == config.dawn_cache_interface,
                 "WebGPU context ", context_id,
                 " is already created with a different dawnCacheInterface.");
   }
@@ -2054,7 +1926,7 @@ WebGpuContext& WebGpuContextFactory::CreateContextImpl(const WebGpuContextConfig
   // if this was the first (and only) reference, so we don't leave a zombie context in the map
   // that would later deadlock during Cleanup().
   ORT_TRY {
-    it->second.context->Initialize(effective_config, uses_bundled_dawn_procs_);
+    it->second.context->Initialize(config, uses_bundled_dawn_procs_);
   }
   ORT_CATCH(...) {
     if (--it->second.ref_count == 0) {

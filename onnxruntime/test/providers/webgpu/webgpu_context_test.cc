@@ -3,7 +3,6 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <barrier>
 #include <chrono>
 #include <cstdint>
@@ -3494,382 +3493,38 @@ TEST(WebGpuContextTest, ExternalDeviceValueWarnsAndIsIgnored) {
 #endif
 }
 
-TEST(WebGpuContextTest, PreservedDefaultContextReusesMatchingConfigAndRecreatesOnMismatch) {
-#if !GTEST_HAS_DEATH_TEST || defined(__wasm__) || defined(USE_EXTERNAL_DAWN)
-  GTEST_SKIP() << "Device error injection and context cleanup require an isolated ORT-owned Dawn device.";
-#else
+#if defined(_WIN32) && GTEST_HAS_DEATH_TEST && !defined(USE_EXTERNAL_DAWN)
+TEST(WebGpuContextTest, DefaultTestProviderReusesOnlyHealthyTestDevices) {
   RunWithFreshDefaultContext([]() {
-    ConfigOptions base_options;
-    ASSERT_STATUS_OK(base_options.AddConfigEntry(kPreserveDevice, kPreserveDevice_ON));
-    ASSERT_STATUS_OK(base_options.AddConfigEntry(kValidationMode, kValidationMode_basic));
+    using webgpu::WebGpuContextFactory;
+    auto run_default = []() {
+      auto ep = DefaultWebGpuExecutionProvider();
+      return WebGpuContextFactory::GetContext(0).Device();
+    };
+    const auto original = run_default();
+    ASSERT_NE(original.Get(), nullptr);
+    ASSERT_EQ(run_default().Get(), original.Get());
+    original.Destroy();
 
-    // Hold a wgpu::Device handle to the first device so the allocator cannot reuse its address
-    // when the idle context is destroyed and recreated with different creation-time options.
-    wgpu::Device first_device;
-    {
-      auto first_ep = WebGpuProviderFactoryCreator::Create(base_options)->CreateProvider();
-      ASSERT_NE(first_ep, nullptr);
-      first_device = webgpu::WebGpuContextFactory::GetContext(0).Device();
-      ASSERT_NE(first_device.Get(), nullptr);
-    }
+    const auto fresh = run_default();
+    ASSERT_NE(fresh.Get(), nullptr);
+    ASSERT_NE(fresh.Get(), original.Get());
+    EXPECT_EQ(WebGpuContextFactory::GetContext(0).Instance().WaitAny(fresh.GetLostFuture(), 0),
+              wgpu::WaitStatus::TimedOut);
 
-    // Idle preserved context with matching creation-time config must reuse the same Dawn device.
-    {
-      auto second_ep = WebGpuProviderFactoryCreator::Create(base_options)->CreateProvider();
-      ASSERT_NE(second_ep, nullptr);
-      EXPECT_EQ(webgpu::WebGpuContextFactory::GetContext(0).Device().Get(), first_device.Get());
-    }
-
-    // Reusing an idle preserved context when a later session omits options (e.g.,
-    // storageBufferCacheMode=disabled in session 1, omitted in session 2) must keep the
-    // preserved device so caller-owned GPUBuffers created on session 1's device stay valid
-    // in session 2 without Dawn validation errors.
-    {
-      ConfigOptions cache_disabled_options;
-      ASSERT_STATUS_OK(cache_disabled_options.AddConfigEntry(kPreserveDevice, kPreserveDevice_ON));
-      ASSERT_STATUS_OK(cache_disabled_options.AddConfigEntry(kValidationMode, kValidationMode_full));
-      ASSERT_STATUS_OK(cache_disabled_options.AddConfigEntry(kStorageBufferCacheMode, kBufferCacheMode_Disabled));
-
-      wgpu::Device cache_disabled_device;
-      wgpu::Buffer caller_buffer;
-      const std::array<uint32_t, 4> expected_values{11u, 22u, 33u, 44u};
-      {
-        auto ep1 = WebGpuProviderFactoryCreator::Create(cache_disabled_options)->CreateProvider();
-        ASSERT_NE(ep1, nullptr);
-        auto& ctx1 = webgpu::WebGpuContextFactory::GetContext(0);
-        cache_disabled_device = ctx1.Device();
-        ASSERT_NE(cache_disabled_device.Get(), nullptr);
-
-        wgpu::BufferDescriptor buf_desc{};
-        buf_desc.size = sizeof(expected_values);
-        buf_desc.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopySrc | wgpu::BufferUsage::CopyDst;
-        caller_buffer = cache_disabled_device.CreateBuffer(&buf_desc);
-        ASSERT_NE(caller_buffer.Get(), nullptr);
-        cache_disabled_device.GetQueue().WriteBuffer(caller_buffer, 0, expected_values.data(), sizeof(expected_values));
-      }
-
-      // Session 2 omits storageBufferCacheMode (and validationMode); it must reuse session 1's
-      // preserved device so commands encoded against caller_buffer succeed under Full validation.
-      {
-        ConfigOptions omitted_options;
-        auto ep2 = WebGpuProviderFactoryCreator::Create(omitted_options)->CreateProvider();
-        ASSERT_NE(ep2, nullptr);
-        auto& ctx2 = webgpu::WebGpuContextFactory::GetContext(0);
-        EXPECT_EQ(ctx2.Device().Get(), cache_disabled_device.Get());
-        EXPECT_EQ(ctx2.ValidationMode(), webgpu::ValidationMode::Full);
-
-        const auto actual_values = ReadBufferWithExternalCommandEncoder<4>(ctx2, caller_buffer.Get());
-        EXPECT_EQ(actual_values, expected_values);
-      }
-
-      // Explicitly specifying the default storageBufferCacheMode=bucket must recreate the idle
-      // preserved context rather than reusing the storageBufferCacheMode=disabled device, and
-      // must start from default validationMode instead of leaking session 1's ValidationMode::Full.
-      {
-        ConfigOptions explicit_bucket_options;
-        ASSERT_STATUS_OK(explicit_bucket_options.AddConfigEntry(kPreserveDevice, kPreserveDevice_ON));
-        ASSERT_STATUS_OK(explicit_bucket_options.AddConfigEntry(kStorageBufferCacheMode, kBufferCacheMode_Bucket));
-        auto ep3 = WebGpuProviderFactoryCreator::Create(explicit_bucket_options)->CreateProvider();
-        ASSERT_NE(ep3, nullptr);
-        const auto& ctx3 = webgpu::WebGpuContextFactory::GetContext(0);
-        EXPECT_NE(ctx3.Device().Get(), cache_disabled_device.Get());
-        EXPECT_EQ(ctx3.ValidationMode(), webgpu::WebGpuContextConfig{}.validation_mode);
-      }
-
-      caller_buffer = nullptr;
-      cache_disabled_device = nullptr;
-
-      // Restore base_options context (ValidationMode::Basic) for the recovery checks below.
-      auto restore_ep = WebGpuProviderFactoryCreator::Create(base_options)->CreateProvider();
-      ASSERT_NE(restore_ep, nullptr);
-      first_device = webgpu::WebGpuContextFactory::GetContext(0).Device();
-      ASSERT_NE(first_device.Get(), nullptr);
-    }
-
-    // Recovery with omitted options must preserve the replacement device beyond the recovering EP.
-    first_device.Destroy();
-    const ConfigOptions omitted_options{};
-    wgpu::Device recovered_device;
-    wgpu::Buffer recovered_buffer;
-    const std::array<uint32_t, 1> expected{42u};
-    {
-      auto recovered_ep = WebGpuProviderFactoryCreator::Create(omitted_options)->CreateProvider();
-      ASSERT_NE(recovered_ep, nullptr);
-      const auto& recovered_context = webgpu::WebGpuContextFactory::GetContext(0);
-      recovered_device = recovered_context.Device();
-      ASSERT_NE(recovered_device.Get(), nullptr);
-      ASSERT_NE(recovered_device.Get(), first_device.Get());
-      EXPECT_EQ(recovered_context.ValidationMode(), webgpu::ValidationMode::Basic);
-      EXPECT_EQ(recovered_context.Instance().WaitAny(recovered_device.GetLostFuture(), 0), wgpu::WaitStatus::TimedOut);
-
-      wgpu::BufferDescriptor desc{};
-      desc.size = sizeof(expected);
-      desc.usage = wgpu::BufferUsage::CopySrc | wgpu::BufferUsage::CopyDst;
-      recovered_buffer = recovered_device.CreateBuffer(&desc);
-      ASSERT_NE(recovered_buffer.Get(), nullptr);
-      recovered_device.GetQueue().WriteBuffer(recovered_buffer, 0, expected.data(), sizeof(expected));
-    }
-    {
-      auto third_ep = WebGpuProviderFactoryCreator::Create(omitted_options)->CreateProvider();
-      ASSERT_NE(third_ep, nullptr);
-      auto& third_context = webgpu::WebGpuContextFactory::GetContext(0);
-      ASSERT_EQ(third_context.Device().Get(), recovered_device.Get());
-      EXPECT_EQ(ReadBufferWithExternalCommandEncoder<1>(third_context, recovered_buffer.Get()), expected);
-    }
-    recovered_buffer = nullptr;
-
-    // Idle preserved context with an uncaptured device error must also be recreated when acquired
-    // via allocator DefaultContext(), preserving the original creation-time configuration.
-    recovered_device.InjectError(wgpu::ErrorType::Validation, "idle-preserved-uncaptured-error");
-    wgpu::Device default_context_device;
-    {
-      auto& allocator_context = webgpu::WebGpuContextFactory::DefaultContext();
-      auto release_allocator_context = gsl::finally([]() { webgpu::WebGpuContextFactory::ReleaseContext(0); });
-      default_context_device = allocator_context.Device();
-      EXPECT_NE(default_context_device.Get(), nullptr);
-      EXPECT_NE(default_context_device.Get(), recovered_device.Get());
-      EXPECT_EQ(allocator_context.ValidationMode(), webgpu::ValidationMode::Basic);
-      EXPECT_EQ(allocator_context.Instance().WaitAny(default_context_device.GetLostFuture(), 0),
-                wgpu::WaitStatus::TimedOut);
-    }
-
-    // Because DefaultContext() recovered from creation_config (which had preserveDevice=1),
-    // a subsequent matching session reuses the recovered device.
-    wgpu::Device preserved_before_mismatch;
-    {
-      auto preserved_ep = WebGpuProviderFactoryCreator::Create(base_options)->CreateProvider();
-      ASSERT_NE(preserved_ep, nullptr);
-      preserved_before_mismatch = webgpu::WebGpuContextFactory::GetContext(0).Device();
-      ASSERT_NE(preserved_before_mismatch.Get(), nullptr);
-      EXPECT_EQ(preserved_before_mismatch.Get(), default_context_device.Get());
-    }
-
-    // Shared allocator recovery of an idle preserved context with explicit adapterIndex must
-    // preserve that adapter selection so a later session requesting the same adapterIndex does
-    // not fail the active-context selector check while the allocator retains context 0.
-    {
-      ConfigOptions adapter_options = base_options;
-      ASSERT_STATUS_OK(adapter_options.AddConfigEntry(kAdapterIndex, "0"));
-
-      wgpu::Device lost_adapter_device;
-      {
-        auto adapter_ep = WebGpuProviderFactoryCreator::Create(adapter_options)->CreateProvider();
-        ASSERT_NE(adapter_ep, nullptr);
-        lost_adapter_device = webgpu::WebGpuContextFactory::GetContext(0).Device();
-        ASSERT_NE(lost_adapter_device.Get(), nullptr);
-      }
-
-      lost_adapter_device.Destroy();
-      wgpu::Device recovered_adapter_device;
-      {
-        auto& allocator_context = webgpu::WebGpuContextFactory::DefaultContext();
-        auto release_allocator_context = gsl::finally([]() { webgpu::WebGpuContextFactory::ReleaseContext(0); });
-        recovered_adapter_device = allocator_context.Device();
-        ASSERT_NE(recovered_adapter_device.Get(), nullptr);
-        EXPECT_NE(recovered_adapter_device.Get(), lost_adapter_device.Get());
-        EXPECT_EQ(allocator_context.Instance().WaitAny(recovered_adapter_device.GetLostFuture(), 0),
-                  wgpu::WaitStatus::TimedOut);
-
-        // While the shared allocator still retains context 0, a new session requesting
-        // adapterIndex=0 must succeed and share the recovered device.
-        auto followup_ep = WebGpuProviderFactoryCreator::Create(adapter_options)->CreateProvider();
-        ASSERT_NE(followup_ep, nullptr);
-        EXPECT_EQ(webgpu::WebGpuContextFactory::GetContext(0).Device().Get(), recovered_adapter_device.Get());
-      }
-
-      preserved_before_mismatch = recovered_adapter_device;
-      recovered_adapter_device = nullptr;
-      lost_adapter_device = nullptr;
-    }
-
-    // Idle preserved context with a different creation-time limit/mode must be recreated.
-    {
-      ConfigOptions custom_options;
-      ASSERT_STATUS_OK(custom_options.AddConfigEntry(kPreserveDevice, kPreserveDevice_ON));
-      ASSERT_STATUS_OK(custom_options.AddConfigEntry(kValidationMode, kValidationMode_full));
-      ASSERT_STATUS_OK(custom_options.AddConfigEntry(kMaxStorageBuffersPerShaderStage, "8"));
-      auto custom_ep = WebGpuProviderFactoryCreator::Create(custom_options)->CreateProvider();
-      ASSERT_NE(custom_ep, nullptr);
-      const auto& custom_context = webgpu::WebGpuContextFactory::GetContext(0);
-      EXPECT_NE(custom_context.Device().Get(), preserved_before_mismatch.Get());
-      EXPECT_EQ(custom_context.ValidationMode(), webgpu::ValidationMode::Full);
-      EXPECT_EQ(custom_context.DeviceLimits().maxStorageBuffersPerShaderStage, 8u);
-    }
-
-    // Compile-only sessions must not preserve a device-free context or block later runnable sessions.
-    {
-      ConfigOptions compile_only_options;
-      ASSERT_STATUS_OK(compile_only_options.AddConfigEntry(kPreserveDevice, kPreserveDevice_ON));
-      ASSERT_STATUS_OK(compile_only_options.AddConfigEntry(kOrtSessionOptionCompileOnly, "1"));
-      auto compile_only_ep = WebGpuProviderFactoryCreator::Create(compile_only_options)->CreateProvider();
-      ASSERT_NE(compile_only_ep, nullptr);
-      EXPECT_EQ(webgpu::WebGpuContextFactory::GetContext(0).Device().Get(), nullptr);
-    }
-#if !defined(ORT_NO_EXCEPTIONS)
-    EXPECT_THROW(webgpu::WebGpuContextFactory::GetContext(0), OnnxRuntimeException);
-#endif
-
-    {
-      ConfigOptions runnable_options = base_options;
-      ASSERT_STATUS_OK(runnable_options.AddConfigEntry(kMaxStorageBuffersPerShaderStage, "8"));
-      auto runnable_ep = WebGpuProviderFactoryCreator::Create(runnable_options)->CreateProvider();
-      ASSERT_NE(runnable_ep, nullptr);
-
-      // An explicit opt-out on recovery keeps the device limits and releases the context with the EP.
-      wgpu::Device lost_device = webgpu::WebGpuContextFactory::GetContext(0).Device();
-      ASSERT_NE(lost_device.Get(), nullptr);
-      runnable_ep.reset();
-      lost_device.Destroy();
-      ConfigOptions opt_out;
-      ASSERT_STATUS_OK(opt_out.AddConfigEntry(kPreserveDevice, kPreserveDevice_OFF));
-      auto opt_out_ep = WebGpuProviderFactoryCreator::Create(opt_out)->CreateProvider();
-      ASSERT_NE(opt_out_ep, nullptr);
-      const auto& opt_out_context = webgpu::WebGpuContextFactory::GetContext(0);
-      EXPECT_NE(opt_out_context.Device().Get(), lost_device.Get());
-      EXPECT_EQ(opt_out_context.DeviceLimits().maxStorageBuffersPerShaderStage, 8u);
-    }
-#if !defined(ORT_NO_EXCEPTIONS)
-    EXPECT_THROW(webgpu::WebGpuContextFactory::GetContext(0), OnnxRuntimeException);
-#endif
-
-    // Release all outer wgpu::Device handles before the cache-interface block below (which may
-    // call WebGpuContextFactory::Cleanup() and destroy default_instance_).
-    preserved_before_mismatch = nullptr;
-    default_context_device = nullptr;
-    recovered_device = nullptr;
-    first_device = nullptr;
-
-    // A preserved context configured with dawnCacheInterface must be inherited (not recreated)
-    // by a subsequent sequential session that omits dawnCacheInterface, carry the inherited
-    // cache interface across recreation when another creation-time option changes (e.g.
-    // validationMode), and still disable caching when explicit "0" is passed.
-    {
-      struct CacheProbe {
-        std::atomic<size_t> load_calls{0};
-        std::atomic<size_t> store_calls{0};
-      } cache_probe;
-
-      OrtDawnCacheInterface cache{};
-      cache.version = ORT_DAWN_CACHE_INTERFACE_VERSION;
-      cache.userdata = &cache_probe;
-      cache.load = [](const void*, size_t, void*, size_t, void* userdata) noexcept -> size_t {
-        static_cast<CacheProbe*>(userdata)->load_calls.fetch_add(1, std::memory_order_relaxed);
-        return 0;
-      };
-      cache.store = [](const void*, size_t, const void*, size_t, void* userdata) noexcept {
-        static_cast<CacheProbe*>(userdata)->store_calls.fetch_add(1, std::memory_order_relaxed);
-      };
-      // Ensure a preserved context referencing stack-local `cache` is always cleaned up before
-      // `cache` goes out of scope (including on early assertion failure). Declared before any
-      // block-local wgpu::Device handles so those devices release before Cleanup() destroys
-      // default_instance_.
-      auto cleanup_cache_context = gsl::finally([]() { webgpu::WebGpuContextFactory::Cleanup(); });
-
-      auto compile_tiny_pipeline = [](wgpu::Device device) {
-        wgpu::ShaderSourceWGSL wgsl{};
-        wgsl.code = R"(
-          @group(0) @binding(0) var<storage, read_write> out_buf: array<u32>;
-          @compute @workgroup_size(1)
-          fn main() {
-            out_buf[0] = 42u;
-          }
-        )";
-        wgpu::ShaderModuleDescriptor sm_desc{};
-        sm_desc.nextInChain = &wgsl;
-        wgpu::ShaderModule sm = device.CreateShaderModule(&sm_desc);
-        ASSERT_NE(sm.Get(), nullptr);
-
-        wgpu::ComputePipelineDescriptor cp_desc{};
-        cp_desc.compute.module = sm;
-        cp_desc.compute.entryPoint = "main";
-        wgpu::ComputePipeline pipeline = device.CreateComputePipeline(&cp_desc);
-        ASSERT_NE(pipeline.Get(), nullptr);
-      };
-
-      ConfigOptions cached_options = base_options;
-      ASSERT_STATUS_OK(cached_options.AddConfigEntry(
-          kDawnCacheInterface, std::to_string(reinterpret_cast<uintptr_t>(&cache)).c_str()));
-
-      wgpu::Device cached_device;
-      {
-        auto cached_ep = WebGpuProviderFactoryCreator::Create(cached_options)->CreateProvider();
-        ASSERT_NE(cached_ep, nullptr);
-        cached_device = webgpu::WebGpuContextFactory::GetContext(0).Device();
-        ASSERT_NE(cached_device.Get(), nullptr);
-      }
-
-      {
-        auto omitted_ep = WebGpuProviderFactoryCreator::Create(base_options)->CreateProvider();
-        ASSERT_NE(omitted_ep, nullptr);
-        EXPECT_EQ(webgpu::WebGpuContextFactory::GetContext(0).Device().Get(), cached_device.Get());
-      }
-
-      // Changing validationMode while omitting dawnCacheInterface recreates the idle context
-      // but must carry the existing dawnCacheInterface into the replacement device so cache
-      // callbacks continue to run.
-      wgpu::Device recreated_cached_device;
-      {
-        ConfigOptions recreated_options = base_options;
-        ASSERT_STATUS_OK(recreated_options.AddConfigEntry(kValidationMode, kValidationMode_full));
-        auto recreated_ep = WebGpuProviderFactoryCreator::Create(recreated_options)->CreateProvider();
-        ASSERT_NE(recreated_ep, nullptr);
-        recreated_cached_device = webgpu::WebGpuContextFactory::GetContext(0).Device();
-        ASSERT_NE(recreated_cached_device.Get(), nullptr);
-        EXPECT_NE(recreated_cached_device.Get(), cached_device.Get());
-
-        const size_t loads_before = cache_probe.load_calls.load(std::memory_order_relaxed);
-        const size_t stores_before = cache_probe.store_calls.load(std::memory_order_relaxed);
-        ASSERT_NO_FATAL_FAILURE(compile_tiny_pipeline(recreated_cached_device));
-        EXPECT_GT(cache_probe.load_calls.load(std::memory_order_relaxed) +
-                      cache_probe.store_calls.load(std::memory_order_relaxed),
-                  loads_before + stores_before);
-      }
-
-      // Explicit "0" must recreate the idle context without caching (callbacks no longer run).
-      {
-        ConfigOptions disabled_options = base_options;
-        ASSERT_STATUS_OK(disabled_options.AddConfigEntry(kDawnCacheInterface, "0"));
-        auto disabled_ep = WebGpuProviderFactoryCreator::Create(disabled_options)->CreateProvider();
-        ASSERT_NE(disabled_ep, nullptr);
-        wgpu::Device disabled_device = webgpu::WebGpuContextFactory::GetContext(0).Device();
-        ASSERT_NE(disabled_device.Get(), nullptr);
-        EXPECT_NE(disabled_device.Get(), recreated_cached_device.Get());
-
-        const size_t loads_before = cache_probe.load_calls.load(std::memory_order_relaxed);
-        const size_t stores_before = cache_probe.store_calls.load(std::memory_order_relaxed);
-        ASSERT_NO_FATAL_FAILURE(compile_tiny_pipeline(disabled_device));
-        EXPECT_EQ(cache_probe.load_calls.load(std::memory_order_relaxed), loads_before);
-        EXPECT_EQ(cache_probe.store_calls.load(std::memory_order_relaxed), stores_before);
-      }
-
-      // Direct WebGpuContextConfig callers setting a non-null dawn_cache_interface without
-      // dawn_cache_interface_explicitly_set must recreate an idle preserved context with a
-      // different cache interface rather than reusing it and tripping the post-lookup ORT_ENFORCE.
-      {
-        wgpu::Device before_direct_device = webgpu::WebGpuContextFactory::GetContext(0).Device();
-        ASSERT_NE(before_direct_device.Get(), nullptr);
-
-        webgpu::WebGpuContextConfig direct_config{};
-        direct_config.context_id = 0;
-        direct_config.preserve_device = false;
-        direct_config.validation_mode = webgpu::ValidationMode::Basic;
-        direct_config.validation_mode_explicitly_set = true;
-        direct_config.dawn_cache_interface = &cache;
-        direct_config.dawn_cache_interface_explicitly_set = false;
-
-        auto& direct_context = webgpu::WebGpuContextFactory::CreateContext(direct_config);
-        EXPECT_NE(direct_context.Device().Get(), nullptr);
-        EXPECT_NE(direct_context.Device().Get(), before_direct_device.Get());
-        webgpu::WebGpuContextFactory::ReleaseContext(0);
-        before_direct_device = nullptr;
-      }
-
-      recreated_cached_device = nullptr;
-      cached_device = nullptr;
-    }
+    // Provider options cannot opt into the default test device, even with the same flag name.
+    ConfigOptions options;
+    ASSERT_STATUS_OK(options.AddConfigEntry(kPreserveDevice, kPreserveDevice_ON));
+    ASSERT_STATUS_OK(options.AddConfigEntry("ep.webgpuexecutionprovider.testOnlyDefaultDevice", "1"));
+    ASSERT_STATUS_OK(options.AddConfigEntry(kMaxStorageBuffersPerShaderStage, "8"));
+    auto custom = WebGpuExecutionProviderWithOptions(options);
+    ASSERT_NE(custom, nullptr);
+    const auto& custom_context = WebGpuContextFactory::GetContext(0);
+    EXPECT_NE(custom_context.Device().Get(), fresh.Get());
+    EXPECT_EQ(custom_context.DeviceLimits().maxStorageBuffersPerShaderStage, 8u);
   });
-#endif
 }
+#endif
 
 #if !defined(__wasm__)
 TEST(WebGpuContextTest, CanMapDeviceLocalMemory) {
