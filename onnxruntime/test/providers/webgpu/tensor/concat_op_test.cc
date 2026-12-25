@@ -146,6 +146,111 @@ TEST(ConcatOpTest, Concat_int64_webgpu) {
       .ConfigEp(std::move(provider))
       .RunWithConfig();
 }
+
+TEST(ConcatOpTest, Concat_inner_axis_int64_webgpu) {
+  ConfigOptions provider_options{};
+  ASSERT_STATUS_OK(provider_options.AddConfigEntry(webgpu::options::kEnableInt64, "1"));
+  auto provider = WebGpuExecutionProviderWithOptions(provider_options);
+  if (provider == nullptr) {
+    GTEST_SKIP() << "WebGPU EP is not available";
+  }
+
+  OpTester test("Concat");
+  test.AddAttribute("axis", int64_t{1});
+  test.AddInput<int64_t>("input1", {2, 1}, {1, 4294967296});
+  test.AddInput<int64_t>("input2", {2, 2}, {8589934593, -4294967297, 100, 9223372036854775807LL});
+  test.AddOutput<int64_t>("concat_result", {2, 3},
+                          {1, 8589934593, -4294967297, 4294967296, 100, 9223372036854775807LL});
+
+  SessionOptions so;
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  test.Config(so)
+      .ConfigEp(std::move(provider))
+      .RunWithConfig();
+}
+
+TEST(ConcatOpTest, Concat3D_inner_axis_exceed_maxStorageBuffersPerShaderStage_batched_rows) {
+  // Force a limit of 8 storage buffers per stage so nine inputs always use a second dispatch
+  // batch with a nonzero group_start, while multiple outer rows exercise the full output stride.
+  ConfigOptions config_options;
+  ASSERT_STATUS_OK(config_options.AddConfigEntry(webgpu::options::kMaxStorageBuffersPerShaderStage, "8"));
+  auto provider = WebGpuExecutionProviderWithOptions(config_options);
+  if (provider == nullptr) {
+    GTEST_SKIP() << "WebGPU EP is not available";
+  }
+
+  OpTester test("Concat");
+  test.AddAttribute("axis", int64_t{2});
+  const std::vector<int64_t> widths{4, 8, 4, 8, 4, 8, 4, 8, 4};
+  constexpr int32_t kRows = 6;
+  std::vector<std::vector<int32_t>> inputs;
+  inputs.reserve(widths.size());
+  int64_t total_width = 0;
+  for (int64_t i = 0; i < static_cast<int64_t>(widths.size()); ++i) {
+    std::vector<int32_t> data;
+    data.reserve(kRows * widths[i]);
+    for (int32_t row = 0; row < kRows; ++row) {
+      for (int32_t c = 0; c < widths[i]; ++c) {
+        data.push_back(static_cast<int32_t>(i) * 1000 + row * 100 + c);
+      }
+    }
+    const std::string name = "input" + std::to_string(i + 1);
+    test.AddInput<int32_t>(name.c_str(), {2, 3, widths[i]}, data);
+    inputs.push_back(std::move(data));
+    total_width += widths[i];
+  }
+  std::vector<int32_t> output;
+  output.reserve(kRows * total_width);
+  for (int32_t row = 0; row < kRows; ++row) {
+    for (size_t i = 0; i < widths.size(); ++i) {
+      const auto begin = inputs[i].begin() + row * widths[i];
+      output.insert(output.end(), begin, begin + widths[i]);
+    }
+  }
+  test.AddOutput<int32_t>("concat_result", {2, 3, total_width}, output);
+  SessionOptions so;
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  test.Config(so)
+      .ConfigEp(std::move(provider))
+      .RunWithConfig();
+}
+
+TEST(ConcatOpTest, Concat3D_axis1_vec4_outer_blocks) {
+  // inner_size is 2 (not a multiple of 4), but each run (2 * 2 or 4 * 2) is divisible by 4, so
+  // vec4 applies to a non-innermost axis; batch 2 exercises interleaving across outer blocks.
+  OpTester test("Concat");
+  test.AddAttribute("axis", int64_t{1});
+  std::vector<int32_t> input1{1, 2, 3, 4, 5, 6, 7, 8};
+  std::vector<int32_t> input2{101, 102, 103, 104, 105, 106, 107, 108,
+                              109, 110, 111, 112, 113, 114, 115, 116};
+  std::vector<int32_t> output{1, 2, 3, 4, 101, 102, 103, 104, 105, 106, 107, 108,
+                              5, 6, 7, 8, 109, 110, 111, 112, 113, 114, 115, 116};
+  test.AddInput<int32_t>("input1", {2, 2, 2}, input1);
+  test.AddInput<int32_t>("input2", {2, 4, 2}, input2);
+  test.AddOutput<int32_t>("concat_result", {2, 6, 2}, output);
+  test.Run();
+}
+
+TEST(ConcatOpTest, Concat4D_inner_axis_mixed_channels) {
+  OpTester test("Concat");
+  test.AddAttribute("axis", int64_t{3});
+  std::vector<float> input1;
+  std::vector<float> input2;
+  std::vector<float> input3;
+  std::vector<float> output;
+  for (int i = 0; i < 4; ++i) {
+    input1.insert(input1.end(), {1.f, 2.f, 3.f, 4.f});
+    input2.insert(input2.end(), {5.f, 6.f, 7.f, 8.f, 9.f, 10.f, 11.f, 12.f});
+    input3.insert(input3.end(), {13.f, 14.f, 15.f, 16.f});
+    output.insert(output.end(), {1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f, 8.f, 9.f, 10.f, 11.f, 12.f,
+                                 13.f, 14.f, 15.f, 16.f});
+  }
+  test.AddInput<float>("input1", {1, 2, 2, 4}, input1);
+  test.AddInput<float>("input2", {1, 2, 2, 8}, input2);
+  test.AddInput<float>("input3", {1, 2, 2, 4}, input3);
+  test.AddOutput<float>("concat_result", {1, 2, 2, 16}, output);
+  test.Run();
+}
 #endif  // USE_WEBGPU
 
 }  // namespace test

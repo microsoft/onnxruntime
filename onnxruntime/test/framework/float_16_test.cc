@@ -5,6 +5,7 @@
 #include "core/session/inference_session.h"
 
 #include <algorithm>
+#include <concepts>
 #include <functional>
 #include <iterator>
 #include <thread>
@@ -129,6 +130,9 @@ void RunSession(InferenceSession& session_object,
   for (size_t i = 0; i < found.size(); i++)
     ASSERT_EQ(found[i].val, values_y[i].val);
 }
+
+// clang rejects this if MLFloat16 == MLFloat16 is ambiguous in C++20, even where the warning for it is disabled.
+static_assert(std::equality_comparable<MLFloat16>);
 
 TEST(Float16_Tests, Mul_16_Test) {
   SessionOptions so;

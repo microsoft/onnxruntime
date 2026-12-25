@@ -118,7 +118,9 @@ Conv<is_channels_last, is_fused>::ConvOptImplCache::GetOrCreate(
 template <bool is_channels_last, bool is_fused>
 Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context) const {
   const ConvAlgorithmSelector selector{context};
-  if (selector.Allows(ConvAlgorithm::SubgroupMatrix)) {
+  const auto* residual = context.NodeInputExists(3) ? context.Input<Tensor>(3) : nullptr;
+  const bool has_residual = residual != nullptr;
+  if (!has_residual && selector.Allows(ConvAlgorithm::SubgroupMatrix)) {
     if (ConvOptImpl* opt_impl = opt_impl_cache_.GetOrCreate(*this, context); opt_impl != nullptr) {
       bool handled = false;
       ORT_RETURN_IF_ERROR(opt_impl->Compute(context, handled));
@@ -126,9 +128,9 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
         return Status::OK();
       }
     }
-    if (selector.IsForced(ConvAlgorithm::SubgroupMatrix)) {
-      return selector.Unsupported();
-    }
+  }
+  if (selector.IsForced(ConvAlgorithm::SubgroupMatrix)) {
+    return selector.Unsupported();
   }
 
   const auto* input = context.Input<Tensor>(0);
@@ -156,10 +158,34 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
   ORT_RETURN_IF_ERROR(ComputeConvGeometry(conv_attrs_, input_shape, kernel_shape, is_channels_last,
                                           pads, strides, dilations, output_shape));
   auto* output = context.Output(0, output_shape);
+  if (has_residual) {
+    const auto& residual_shape = residual->Shape();
+    const size_t rank = output_shape.NumDimensions();
+    const size_t channel_dim = is_channels_last ? (rank - 1) : 1;
+    if (residual_shape.NumDimensions() != rank) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "FusedConv residual input shape must have the same rank as the convolution output.");
+    }
+    for (size_t i = 0; i < rank; ++i) {
+      if (residual_shape[i] != output_shape[i] && residual_shape[i] != 1) {
+        return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                               "FusedConv residual input shape is not broadcast-compatible with the convolution output.");
+      }
+    }
+    if (residual_shape[channel_dim] != output_shape[channel_dim]) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
+                             "FusedConv residual channel broadcasting is not supported.");
+    }
+  }
   auto batch = input_shape[0];
   auto output_channels = kernel_shape[0];
   TensorShapeVector output_shape_vector = output_shape.AsShapeVector();
   auto rank = input_shape.NumDimensions();
+  const bool broadcast_residual = has_residual && residual->Shape() != output_shape;
+  if (has_residual && rank != 4) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
+                           "FusedConv residual add is only supported for 2D convolution.");
+  }
   const InlinedVector<size_t> perm = {2, 3, 1, 0};
   if (rank > 5) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "Only Conv1d, Conv2d, and Conv3d are supported.");
@@ -244,7 +270,7 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
   // For SAME_LOWER: head gets more padding ((pad_needed + 1) / 2)
   std::vector<uint32_t> updated_pads{pads[0], pads[1]};
 
-  if (selector.Allows(ConvAlgorithm::Im2ColMatMul) &&
+  if (!has_residual && selector.Allows(ConvAlgorithm::Im2ColMatMul) &&
       CanApplyIm2ColMatMulProgram(context, is_channels_last, activation_, kernel_shape,
                                   onnxruntime::narrow<uint32_t>(conv_attrs_.group), kernel->DataType(),
                                   selector.IsForced(ConvAlgorithm::Im2ColMatMul))) {
@@ -274,6 +300,10 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
 
   if (conv_attrs_.group > 1) {
     ORT_RETURN_IF_ERROR(selector.Require(ConvAlgorithm::Grouped));
+    if (has_residual) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
+                             "FusedConv residual add is not supported for grouped convolution.");
+    }
     Tensor transposed_kernel;
     if (is_channels_last) {
       const Tensor* grouped_kernel = kernel;
@@ -321,7 +351,7 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
   }
 
   const auto same_size = is_channels_last && input_height == kernel_height && input_width == kernel_width && pads[0] == 0 && pads[1] == 0;
-  if (selector.Allows(ConvAlgorithm::MatMul) &&
+  if (!has_residual && selector.Allows(ConvAlgorithm::MatMul) &&
       (same_size || (kernel_height == 1 && kernel_width == 1 && pads[0] == 0 && pads[1] == 0 &&
                      strides[0] == 1 && strides[1] == 1))) {
     Tensor transposed_kernel;
@@ -371,17 +401,39 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
   if (selector.Allows(ConvAlgorithm::SpatialTiled) &&
       CanApplyConv2dSpatialTiled(is_channels_last, conv_attrs_.group, input->DataType(),
                                  kernel_height, kernel_width, strides, dilations, input_channels, output_channels) &&
-      (!is_float16 || context.HasFeature(wgpu::FeatureName::ShaderF16)) &&
-      SelectConv2dSpatialTiledConfig(context, static_cast<uint32_t>(output_channels), spatial_config) &&
-      Conv2dSpatialTiledFitsGeometry(batch, input_height, input_width, static_cast<uint32_t>(input_channels),
-                                     output_height, output_width, static_cast<uint32_t>(output_channels),
-                                     updated_pads[0], updated_pads[1], spatial_config.tile_width == 16)) {
+      (!is_float16 || context.HasFeature(wgpu::FeatureName::ShaderF16))) {
+    const auto input_channels_u32 = static_cast<uint32_t>(input_channels);
+    const auto output_channels_u32 = static_cast<uint32_t>(output_channels);
     const uint64_t storage_buffers =
         GetStorageBufferSegmentCount(input->SizeInBytes(), limits.maxStorageBufferBindingSize) +
         GetStorageBufferSegmentCount(kernel->SizeInBytes(), limits.maxStorageBufferBindingSize) +
         (has_bias ? GetStorageBufferSegmentCount(bias->SizeInBytes(), limits.maxStorageBufferBindingSize) : 0) +
+        (has_residual ? GetStorageBufferSegmentCount(residual->SizeInBytes(), limits.maxStorageBufferBindingSize) : 0) +
         GetStorageBufferSegmentCount(output->SizeInBytes(), limits.maxStorageBufferBindingSize);
-    use_spatial_tiled = storage_buffers <= limits.maxStorageBuffersPerShaderStage;
+    const auto select_config = [&](Conv2dSpatialTiledConfig& config, bool narrow_output_tile) {
+      return SelectConv2dSpatialTiledConfig(context, output_channels_u32, config, narrow_output_tile) &&
+             Conv2dSpatialTiledFitsGeometry(batch, input_height, input_width, input_channels_u32,
+                                            output_height, output_width, output_channels_u32,
+                                            updated_pads[0], updated_pads[1], narrow_output_tile,
+                                            config.tile_width == 16);
+    };
+    use_spatial_tiled = storage_buffers <= limits.maxStorageBuffersPerShaderStage &&
+                        select_config(spatial_config, /*narrow_output_tile=*/false);
+    if (use_spatial_tiled) {
+      const auto count_workgroups = [&](const Conv2dSpatialTiledConfig& config) {
+        const auto dx = CeilDiv(static_cast<uint64_t>(output_width), static_cast<uint64_t>(config.tile_width));
+        const auto dy = CeilDiv(static_cast<uint64_t>(output_height), static_cast<uint64_t>(config.tile_height));
+        const auto dc = CeilDiv(static_cast<uint64_t>(output_channels), static_cast<uint64_t>(config.output_channels_tile));
+        return static_cast<uint64_t>(batch) * dx * dy * dc;
+      };
+      const uint64_t base_workgroups = count_workgroups(spatial_config);
+      Conv2dSpatialTiledConfig narrow_config;
+      if (Conv2dSpatialTiledPrefersWeightPrefetch(base_workgroups) &&
+          select_config(narrow_config, /*narrow_output_tile=*/true) &&
+          Conv2dSpatialTiledPrefersNarrowOutputTile(base_workgroups, count_workgroups(narrow_config))) {
+        spatial_config = narrow_config;
+      }
+    }
   }
   ORT_RETURN_IF_ERROR(selector.Require(use_spatial_tiled ? ConvAlgorithm::SpatialTiled : ConvAlgorithm::Conv2dMM));
 
@@ -413,8 +465,13 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
     auto reduced_weight_shape = ReduceShapeByComponents(modified_input_output_shapes[1], output_components);
     auto reduced_output_shape =
         ReduceShapeByComponents(modified_input_output_shapes[has_bias ? 3 : 2], output_components);
-    Conv2dSpatialTiledProgram program(activation_, has_bias, output_components);
-    program.CacheHint(activation_.CacheKey())
+    const bool prefetch_weights =
+        spatial_config.output_vectors_tile <= 8 &&
+        Conv2dSpatialTiledPrefersWeightPrefetch(static_cast<uint64_t>(dispatch_x) * dispatch_y * dispatch_z);
+    Conv2dSpatialTiledProgram program(activation_, has_bias, output_components, has_residual,
+                                      broadcast_residual, prefetch_weights);
+    program.CacheHint(activation_.CacheKey(), std::to_string(has_bias), std::to_string(has_residual),
+                      std::to_string(broadcast_residual), std::to_string(prefetch_weights))
         .AddInput({input, ProgramTensorMetadataDependency::Type, reduced_input_shape, 4})
         .AddInput({conv_kernel, ProgramTensorMetadataDependency::Type, reduced_weight_shape,
                    static_cast<int>(output_components)});
@@ -422,6 +479,13 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
       auto reduced_bias_shape = ReduceShapeByComponents(modified_input_output_shapes[2], output_components);
       program.AddInput({bias, ProgramTensorMetadataDependency::Type, reduced_bias_shape,
                         static_cast<int>(output_components)});
+    }
+    if (has_residual) {
+      auto reduced_residual_shape = ReduceShapeByComponents(residual->Shape(), output_components);
+      program.AddInput({residual,
+                        broadcast_residual ? ProgramTensorMetadataDependency::TypeAndRank
+                                           : ProgramTensorMetadataDependency::Type,
+                        reduced_residual_shape, static_cast<int>(output_components)});
     }
     program.AddOutput({output, ProgramTensorMetadataDependency::Type, reduced_output_shape,
                        static_cast<int>(output_components)})
@@ -471,7 +535,7 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
   Conv2dMMProgram conv2d_mm_program =
       CreateConv2dMMProgram(activation_, inputs, pads, strides, dilations, output, dim_a_outer, dim_b_outer, dim_inner,
                             is_channels_last, modified_input_output_shapes, tuning.allow_wide_tile,
-                            tuning.allow_tall_workgroup, specialize);
+                            tuning.allow_tall_workgroup, specialize, residual);
   return context.RunProgram(conv2d_mm_program);
 }
 
@@ -511,8 +575,10 @@ Status Conv<is_channels_last, is_fused>::PrePackInternal(ComputeContextBase& con
   // This call and the one in ComputeInternal must stay in agreement: only im2col and
   // subgroup-matrix Conv can read OHWI, so a decision made here that ComputeInternal
   // later reverses would change the expected layout. ComputeInternal checks the invariant.
+  // Residual fusion uses the general HWIO prepack.
   const ConvAlgorithmSelector selector{context};
-  if ((selector.Allows(ConvAlgorithm::Im2ColMatMul) || selector.Allows(ConvAlgorithm::SubgroupMatrix)) &&
+  if (!context.NodeInputExists(3) &&
+      (selector.Allows(ConvAlgorithm::Im2ColMatMul) || selector.Allows(ConvAlgorithm::SubgroupMatrix)) &&
       CanApplyIm2ColMatMulProgram(context, is_channels_last, activation_, kernel_shape,
                                   onnxruntime::narrow<uint32_t>(conv_attrs_.group), tensor.DataType(),
                                   selector.IsForced(ConvAlgorithm::Im2ColMatMul))) {

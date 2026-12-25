@@ -13,7 +13,7 @@
 #param q_bnsh
 #param use_seqlen_k
 #param use_seqlens_q
-#use .getByIndices .setByOffset
+#use .getByIndices .getByOffset .setByOffset .subgroupMatrixLoad
 const head_size: u32 = head_size_param;
 const num_heads: u32 = num_heads_param;
 #if matrix_n16
@@ -66,15 +66,14 @@ fn accumulate_pv(sg: u32, lane: u32, cache_base: u32, kv_stride: u32, kv_count: 
     let p1 = subgroupMatrixLoad<subgroup_matrix_left<f16, 16, matrix_m>, row_major>(
         &probabilities, (matrix_m * kv_rows + k) / 4u, kv_rows / 4u);
     if (k + 16u <= kv_count) {
-      let v = subgroupMatrixLoad<subgroup_matrix_right<f16, 16, 16>, row_major>(
-          &value_cache, cache_base + k * kv_stride + v_column, kv_stride);
+      let v = value_cache.subgroupMatrixLoad(subgroup_matrix_right, f16, 16, 16, row_major, cache_base + k * kv_stride + v_column, kv_stride);
       pv0 = subgroupMatrixMultiplyAccumulate(p0, v, pv0);
       pv1 = subgroupMatrixMultiplyAccumulate(p1, v, pv1);
     } else {
       for (var i = lane; i < 256u; i += matrix_subgroup_size) {
         var value = f16(0);
         if (k + i / 16u < kv_count) {
-          value = value_cache[cache_base + (k + i / 16u) * kv_stride + v_column + i % 16u];
+          value = value_cache.getByOffset(cache_base + (k + i / 16u) * kv_stride + v_column + i % 16u);
         }
         tail_values[sg * 256u + i] = value;
       }
@@ -112,15 +111,15 @@ $MAIN {
   // Shift the final query tile backward so every matrix load stays in bounds.
   let q_start = min(q_tile_start, uniforms.new_sequence_length - q_rows);
 #if use_seqlens_q
-  let q_length = u32(seqlens_q[0]);
+  let q_length = u32(seqlens_q.getByOffset(0u));
 #else
   let q_length = uniforms.new_sequence_length;
 #endif
 #if use_seqlen_k
 #if is_paged
-  let total_length = u32(seqlens_k[0]) + 1u;
+  let total_length = u32(seqlens_k.getByOffset(0u)) + 1u;
 #else
-  let total_length = min(u32(max(seqlens_k[0], 0)) + 1u, uniforms.present_sequence_length);
+  let total_length = min(u32(max(seqlens_k.getByOffset(0u), 0)) + 1u, uniforms.present_sequence_length);
 #endif
 #else
   let total_length = uniforms.total_sequence_length;
@@ -185,12 +184,9 @@ $MAIN {
     var qk0 = subgroup_matrix_result<f32, 16, matrix_m>(f32(0));
     var qk1 = subgroup_matrix_result<f32, 16, matrix_m>(f32(0));
     for (var d = 0u; d < head_size; d += 16u) {
-      let q0 = subgroupMatrixLoad<subgroup_matrix_left<f16, 16, matrix_m>, row_major>(
-          &q, q_offset + d, q_stride);
-      let q1 = subgroupMatrixLoad<subgroup_matrix_left<f16, 16, matrix_m>, row_major>(
-          &q, q_offset + matrix_m * q_stride + d, q_stride);
-      let k = subgroupMatrixLoad<subgroup_matrix_right<f16, 16, 16>, col_major>(
-          &key_cache, cache_base + key_fragment * kv_stride + d, kv_stride);
+      let q0 = q.subgroupMatrixLoad(subgroup_matrix_left, f16, 16, matrix_m, row_major, q_offset + d, q_stride);
+      let q1 = q.subgroupMatrixLoad(subgroup_matrix_left, f16, 16, matrix_m, row_major, q_offset + matrix_m * q_stride + d, q_stride);
+      let k = key_cache.subgroupMatrixLoad(subgroup_matrix_right, f16, 16, 16, col_major, cache_base + key_fragment * kv_stride + d, kv_stride);
       qk0 = subgroupMatrixMultiplyAccumulate(q0, k, qk0);
       qk1 = subgroupMatrixMultiplyAccumulate(q1, k, qk1);
     }
@@ -210,23 +206,17 @@ $MAIN {
     // The full-tile loop keeps masking and workgroup barriers out of matrix loads.
     if (kv_step == kv_rows && k_start + kv_rows <= total_length) {
       for (var d = 0u; d < head_size; d += 8u) {
-        let q0 = subgroupMatrixLoad<subgroup_matrix_left<matrix_element_t, 8, 8>, row_major>(
-            &q, q_offset + 0u * q_stride + d, q_stride);
-        let q1 = subgroupMatrixLoad<subgroup_matrix_left<matrix_element_t, 8, 8>, row_major>(
-            &q, q_offset + 8u * q_stride + d, q_stride);
-        let q2 = subgroupMatrixLoad<subgroup_matrix_left<matrix_element_t, 8, 8>, row_major>(
-            &q, q_offset + 16u * q_stride + d, q_stride);
-        let q3 = subgroupMatrixLoad<subgroup_matrix_left<matrix_element_t, 8, 8>, row_major>(
-            &q, q_offset + 24u * q_stride + d, q_stride);
-        let k0 = subgroupMatrixLoad<subgroup_matrix_right<matrix_element_t, 8, 8>, col_major>(&key_cache,
-            cache_base + (sg * 8u + 0u) * kv_stride + d, kv_stride);
+        let q0 = q.subgroupMatrixLoad(subgroup_matrix_left, matrix_element_t, 8, 8, row_major, q_offset + 0u * q_stride + d, q_stride);
+        let q1 = q.subgroupMatrixLoad(subgroup_matrix_left, matrix_element_t, 8, 8, row_major, q_offset + 8u * q_stride + d, q_stride);
+        let q2 = q.subgroupMatrixLoad(subgroup_matrix_left, matrix_element_t, 8, 8, row_major, q_offset + 16u * q_stride + d, q_stride);
+        let q3 = q.subgroupMatrixLoad(subgroup_matrix_left, matrix_element_t, 8, 8, row_major, q_offset + 24u * q_stride + d, q_stride);
+        let k0 = key_cache.subgroupMatrixLoad(subgroup_matrix_right, matrix_element_t, 8, 8, col_major, cache_base + (sg * 8u + 0u) * kv_stride + d, kv_stride);
         qk0_0 = subgroupMatrixMultiplyAccumulate(q0, k0, qk0_0);
         qk1_0 = subgroupMatrixMultiplyAccumulate(q1, k0, qk1_0);
         qk2_0 = subgroupMatrixMultiplyAccumulate(q2, k0, qk2_0);
         qk3_0 = subgroupMatrixMultiplyAccumulate(q3, k0, qk3_0);
 #if matrix_f16
-        let k1 = subgroupMatrixLoad<subgroup_matrix_right<matrix_element_t, 8, 8>, col_major>(&key_cache,
-            cache_base + (sg * 8u + 64u) * kv_stride + d, kv_stride);
+        let k1 = key_cache.subgroupMatrixLoad(subgroup_matrix_right, matrix_element_t, 8, 8, col_major, cache_base + (sg * 8u + 64u) * kv_stride + d, kv_stride);
         qk0_1 = subgroupMatrixMultiplyAccumulate(q0, k1, qk0_1);
         qk1_1 = subgroupMatrixMultiplyAccumulate(q1, k1, qk1_1);
         qk2_1 = subgroupMatrixMultiplyAccumulate(q2, k1, qk2_1);
@@ -235,17 +225,12 @@ $MAIN {
       }
     } else {
       for (var d = 0u; d < head_size; d += 8u) {
-        let q0 = subgroupMatrixLoad<subgroup_matrix_left<matrix_element_t, 8, 8>, row_major>(
-            &q, q_offset + 0u * q_stride + d, q_stride);
-        let q1 = subgroupMatrixLoad<subgroup_matrix_left<matrix_element_t, 8, 8>, row_major>(
-            &q, q_offset + 8u * q_stride + d, q_stride);
-        let q2 = subgroupMatrixLoad<subgroup_matrix_left<matrix_element_t, 8, 8>, row_major>(
-            &q, q_offset + 16u * q_stride + d, q_stride);
-        let q3 = subgroupMatrixLoad<subgroup_matrix_left<matrix_element_t, 8, 8>, row_major>(
-            &q, q_offset + 24u * q_stride + d, q_stride);
+        let q0 = q.subgroupMatrixLoad(subgroup_matrix_left, matrix_element_t, 8, 8, row_major, q_offset + 0u * q_stride + d, q_stride);
+        let q1 = q.subgroupMatrixLoad(subgroup_matrix_left, matrix_element_t, 8, 8, row_major, q_offset + 8u * q_stride + d, q_stride);
+        let q2 = q.subgroupMatrixLoad(subgroup_matrix_left, matrix_element_t, 8, 8, row_major, q_offset + 16u * q_stride + d, q_stride);
+        let q3 = q.subgroupMatrixLoad(subgroup_matrix_left, matrix_element_t, 8, 8, row_major, q_offset + 24u * q_stride + d, q_stride);
         if (sg * 8u + 0u < kv_step && k_start + sg * 8u + 0u < total_length) {
-          let k0 = subgroupMatrixLoad<subgroup_matrix_right<matrix_element_t, 8, 8>, col_major>(&key_cache,
-              cache_base + (sg * 8u + 0u) * kv_stride + d, kv_stride);
+          let k0 = key_cache.subgroupMatrixLoad(subgroup_matrix_right, matrix_element_t, 8, 8, col_major, cache_base + (sg * 8u + 0u) * kv_stride + d, kv_stride);
           qk0_0 = subgroupMatrixMultiplyAccumulate(q0, k0, qk0_0);
           qk1_0 = subgroupMatrixMultiplyAccumulate(q1, k0, qk1_0);
           qk2_0 = subgroupMatrixMultiplyAccumulate(q2, k0, qk2_0);
@@ -253,8 +238,7 @@ $MAIN {
         }
 #if matrix_f16
         if (sg * 8u + 64u < kv_step && k_start + sg * 8u + 64u < total_length) {
-          let k1 = subgroupMatrixLoad<subgroup_matrix_right<matrix_element_t, 8, 8>, col_major>(&key_cache,
-              cache_base + (sg * 8u + 64u) * kv_stride + d, kv_stride);
+          let k1 = key_cache.subgroupMatrixLoad(subgroup_matrix_right, matrix_element_t, 8, 8, col_major, cache_base + (sg * 8u + 64u) * kv_stride + d, kv_stride);
           qk0_1 = subgroupMatrixMultiplyAccumulate(q0, k1, qk0_1);
           qk1_1 = subgroupMatrixMultiplyAccumulate(q1, k1, qk1_1);
           qk2_1 = subgroupMatrixMultiplyAccumulate(q2, k1, qk2_1);
@@ -408,16 +392,14 @@ $MAIN {
           let p3 = subgroupMatrixLoad<subgroup_matrix_left<matrix_element_t, 8, 8>, row_major>(
               &probabilities, (24u * kv_rows + k) / 4u, kv_rows / 4u);
           {
-            let v = subgroupMatrixLoad<subgroup_matrix_right<matrix_element_t, 8, 8>, row_major>(
-                &value_cache, cache_base + k * kv_stride + v_column_0, kv_stride);
+            let v = value_cache.subgroupMatrixLoad(subgroup_matrix_right, matrix_element_t, 8, 8, row_major, cache_base + k * kv_stride + v_column_0, kv_stride);
             pv0_0 = subgroupMatrixMultiplyAccumulate(p0, v, pv0_0);
             pv1_0 = subgroupMatrixMultiplyAccumulate(p1, v, pv1_0);
             pv2_0 = subgroupMatrixMultiplyAccumulate(p2, v, pv2_0);
             pv3_0 = subgroupMatrixMultiplyAccumulate(p3, v, pv3_0);
           }
           {
-            let v = subgroupMatrixLoad<subgroup_matrix_right<matrix_element_t, 8, 8>, row_major>(
-                &value_cache, cache_base + k * kv_stride + v_column_1, kv_stride);
+            let v = value_cache.subgroupMatrixLoad(subgroup_matrix_right, matrix_element_t, 8, 8, row_major, cache_base + k * kv_stride + v_column_1, kv_stride);
             pv0_1 = subgroupMatrixMultiplyAccumulate(p0, v, pv0_1);
             pv1_1 = subgroupMatrixMultiplyAccumulate(p1, v, pv1_1);
             pv2_1 = subgroupMatrixMultiplyAccumulate(p2, v, pv2_1);
@@ -435,8 +417,7 @@ $MAIN {
           let p3 = subgroupMatrixLoad<subgroup_matrix_left<matrix_element_t, 8, 8>, row_major>(
               &probabilities, (24u * kv_rows + k) / 4u, kv_rows / 4u);
           if (k_start + k + 8u <= total_length) {
-            let v = subgroupMatrixLoad<subgroup_matrix_right<matrix_element_t, 8, 8>, row_major>(
-                &value_cache, cache_base + k * kv_stride + v_column_0, kv_stride);
+            let v = value_cache.subgroupMatrixLoad(subgroup_matrix_right, matrix_element_t, 8, 8, row_major, cache_base + k * kv_stride + v_column_0, kv_stride);
             pv0_0 = subgroupMatrixMultiplyAccumulate(p0, v, pv0_0);
             pv1_0 = subgroupMatrixMultiplyAccumulate(p1, v, pv1_0);
             pv2_0 = subgroupMatrixMultiplyAccumulate(p2, v, pv2_0);
@@ -446,7 +427,7 @@ $MAIN {
             for (var i = lane; i < 64u; i += 32u) {
               var value = matrix_element_t(0);
               if (k_start + k + i / 8u < total_length) {
-                value = value_cache[cache_base + (k + i / 8u) * kv_stride + v_column_0 + i % 8u];
+                value = value_cache.getByOffset(cache_base + (k + i / 8u) * kv_stride + v_column_0 + i % 8u);
               }
               tail_values[sg * 64u + i] = value;
             }
@@ -459,8 +440,7 @@ $MAIN {
             workgroupBarrier();
           }
           if (k_start + k + 8u <= total_length) {
-            let v = subgroupMatrixLoad<subgroup_matrix_right<matrix_element_t, 8, 8>, row_major>(
-                &value_cache, cache_base + k * kv_stride + v_column_1, kv_stride);
+            let v = value_cache.subgroupMatrixLoad(subgroup_matrix_right, matrix_element_t, 8, 8, row_major, cache_base + k * kv_stride + v_column_1, kv_stride);
             pv0_1 = subgroupMatrixMultiplyAccumulate(p0, v, pv0_1);
             pv1_1 = subgroupMatrixMultiplyAccumulate(p1, v, pv1_1);
             pv2_1 = subgroupMatrixMultiplyAccumulate(p2, v, pv2_1);
@@ -470,7 +450,7 @@ $MAIN {
             for (var i = lane; i < 64u; i += 32u) {
               var value = matrix_element_t(0);
               if (k_start + k + i / 8u < total_length) {
-                value = value_cache[cache_base + (k + i / 8u) * kv_stride + v_column_1 + i % 8u];
+                value = value_cache.getByOffset(cache_base + (k + i / 8u) * kv_stride + v_column_1 + i % 8u);
               }
               tail_values[sg * 64u + i] = value;
             }
@@ -546,16 +526,14 @@ $MAIN {
           let p3 = subgroupMatrixLoad<subgroup_matrix_left<matrix_element_t, 8, 8>, row_major>(
               &probabilities, (24u * kv_rows + k) / 4u, kv_rows / 4u);
           {
-            let v = subgroupMatrixLoad<subgroup_matrix_right<matrix_element_t, 8, 8>, row_major>(
-                &value_cache, cache_base + k * kv_stride + v_column_0, kv_stride);
+            let v = value_cache.subgroupMatrixLoad(subgroup_matrix_right, matrix_element_t, 8, 8, row_major, cache_base + k * kv_stride + v_column_0, kv_stride);
             pv0_0 = subgroupMatrixMultiplyAccumulate(p0, v, pv0_0);
             pv1_0 = subgroupMatrixMultiplyAccumulate(p1, v, pv1_0);
             pv2_0 = subgroupMatrixMultiplyAccumulate(p2, v, pv2_0);
             pv3_0 = subgroupMatrixMultiplyAccumulate(p3, v, pv3_0);
           }
           {
-            let v = subgroupMatrixLoad<subgroup_matrix_right<matrix_element_t, 8, 8>, row_major>(
-                &value_cache, cache_base + k * kv_stride + v_column_1, kv_stride);
+            let v = value_cache.subgroupMatrixLoad(subgroup_matrix_right, matrix_element_t, 8, 8, row_major, cache_base + k * kv_stride + v_column_1, kv_stride);
             pv0_1 = subgroupMatrixMultiplyAccumulate(p0, v, pv0_1);
             pv1_1 = subgroupMatrixMultiplyAccumulate(p1, v, pv1_1);
             pv2_1 = subgroupMatrixMultiplyAccumulate(p2, v, pv2_1);
@@ -573,8 +551,7 @@ $MAIN {
           let p3 = subgroupMatrixLoad<subgroup_matrix_left<matrix_element_t, 8, 8>, row_major>(
               &probabilities, (24u * kv_rows + k) / 4u, kv_rows / 4u);
           if (k_start + k + 8u <= total_length) {
-            let v = subgroupMatrixLoad<subgroup_matrix_right<matrix_element_t, 8, 8>, row_major>(
-                &value_cache, cache_base + k * kv_stride + v_column_0, kv_stride);
+            let v = value_cache.subgroupMatrixLoad(subgroup_matrix_right, matrix_element_t, 8, 8, row_major, cache_base + k * kv_stride + v_column_0, kv_stride);
             pv0_0 = subgroupMatrixMultiplyAccumulate(p0, v, pv0_0);
             pv1_0 = subgroupMatrixMultiplyAccumulate(p1, v, pv1_0);
             pv2_0 = subgroupMatrixMultiplyAccumulate(p2, v, pv2_0);
@@ -584,7 +561,7 @@ $MAIN {
             for (var i = lane; i < 64u; i += 32u) {
               var value = matrix_element_t(0);
               if (k_start + k + i / 8u < total_length) {
-                value = value_cache[cache_base + (k + i / 8u) * kv_stride + v_column_0 + i % 8u];
+                value = value_cache.getByOffset(cache_base + (k + i / 8u) * kv_stride + v_column_0 + i % 8u);
               }
               tail_values[sg * 64u + i] = value;
             }
@@ -597,8 +574,7 @@ $MAIN {
             workgroupBarrier();
           }
           if (k_start + k + 8u <= total_length) {
-            let v = subgroupMatrixLoad<subgroup_matrix_right<matrix_element_t, 8, 8>, row_major>(
-                &value_cache, cache_base + k * kv_stride + v_column_1, kv_stride);
+            let v = value_cache.subgroupMatrixLoad(subgroup_matrix_right, matrix_element_t, 8, 8, row_major, cache_base + k * kv_stride + v_column_1, kv_stride);
             pv0_1 = subgroupMatrixMultiplyAccumulate(p0, v, pv0_1);
             pv1_1 = subgroupMatrixMultiplyAccumulate(p1, v, pv1_1);
             pv2_1 = subgroupMatrixMultiplyAccumulate(p2, v, pv2_1);
@@ -608,7 +584,7 @@ $MAIN {
             for (var i = lane; i < 64u; i += 32u) {
               var value = matrix_element_t(0);
               if (k_start + k + i / 8u < total_length) {
-                value = value_cache[cache_base + (k + i / 8u) * kv_stride + v_column_1 + i % 8u];
+                value = value_cache.getByOffset(cache_base + (k + i / 8u) * kv_stride + v_column_1 + i % 8u);
               }
               tail_values[sg * 64u + i] = value;
             }

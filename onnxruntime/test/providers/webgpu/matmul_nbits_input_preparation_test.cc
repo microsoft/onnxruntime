@@ -102,11 +102,6 @@ class MatMulNBitsInputPreparationTest : public ::testing::Test {
 
   template <typename T>
   void Check(bool subgroup_matrix) {
-    if constexpr (std::is_same_v<T, MLFloat16>) {
-      if (!WebGpuContextFactory::GetContext(0).DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
-        GTEST_SKIP() << "FP16 is unavailable.";
-      }
-    }
     TestComputeContext test_context(Ep(), allocator_, options_);
     auto& context = test_context.context;
     constexpr uint32_t M = 65, K = 256;

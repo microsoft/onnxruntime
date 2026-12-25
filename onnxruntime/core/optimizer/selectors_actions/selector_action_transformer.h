@@ -109,6 +109,9 @@ class SelectorActionRegistry {
   // return matching registered Entries
   auto LookUpByOpTypeAndDomain(const std::string& op_type,
                                const std::string& domain) const -> std::vector<gsl::not_null<const Entry*>>;
+
+  // Collect unique op types (without domain prefix) registered in this registry.
+  std::vector<std::string_view> GetRegisteredOpTypes() const;
 #endif  // !defined(ORT_MINIMAL_BUILD)
 
  private:
@@ -133,6 +136,13 @@ class SelectorActionTransformer : public GraphTransformer {
   // can't copy/assign selector_action_registry_
   ORT_DISALLOW_COPY_AND_ASSIGNMENT(SelectorActionTransformer);
 
+ public:
+  gsl::span<const std::string_view> GetRequiredOpTypes() const override { return required_op_types_; }
+
+  bool CanPreFilterByCompatibleExecutionProviders() const override {
+    return !std::holds_alternative<SatRuntimeOptimizationLoadContext>(apply_context_);
+  }
+
  private:
   Status ApplyImpl(Graph& graph, bool& modified, int graph_level, const logging::Logger& logger) const override;
 
@@ -153,6 +163,8 @@ class SelectorActionTransformer : public GraphTransformer {
   SelectorActionRegistry selector_action_registry_;
 
   SatApplyContextVariant apply_context_;
+
+  std::vector<std::string_view> required_op_types_;
 };
 
 }  // namespace onnxruntime

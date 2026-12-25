@@ -1,6 +1,9 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <cmath>
+#include <limits>
+
 #include "core/common/inlined_containers.h"
 #include "core/providers/webgpu/tensor/resize_impl.h"
 #include "core/providers/cpu/tensor/utils.h"
@@ -10,6 +13,26 @@
 
 namespace onnxruntime {
 namespace webgpu {
+
+bool CalcPowerOfTwoShift(float scale, int64_t input_dim, int64_t output_dim, uint32_t& shift) {
+  if (!(std::isfinite(scale) && scale >= 1.0f) || std::floor(scale) != scale ||
+      static_cast<double>(scale) > 1073741824.0) {
+    return false;
+  }
+  uint32_t value = static_cast<uint32_t>(scale);
+  if ((value & (value - 1)) != 0) {
+    return false;
+  }
+  shift = 0;
+  while (value > 1) {
+    value >>= 1;
+    ++shift;
+  }
+  // Sizes-derived scales are rounded to float, so a ratio like 16777221/8388610 can become
+  // exactly 2.0f; only accept the shift path when the resolved dimensions really match.
+  return input_dim > 0 && input_dim <= (std::numeric_limits<int64_t>::max() >> shift) &&
+         output_dim == (input_dim << shift);
+}
 
 std::string GetSafeIntegerDivision(ResizeCoordinateTransformationMode transform_coordinate) {
   // The whole part and the fractional part are calculated separately due to inaccuracy of floating
@@ -176,6 +199,28 @@ Status ResizeNearestProgram::GenerateShaderCode(ShaderHelper& shader) const {
   const ShaderVariableHelper& output = shader.AddOutput("output", ShaderUsage::UseUniform |
                                                                       ShaderUsage::UseShapeAndStride);
 
+  if (integer_asymmetric_floor_) {
+    shader.MainFunctionBody() << shader.GuardAgainstOutOfBoundsWorkgroupSizes("uniforms.output_size")
+                              << "  let output_indices = " << output.OffsetToIndices("global_idx") << ";\n"
+                              << "  var input_index = u32(0);\n";
+    for (int32_t axis = 0; axis < rank_; ++axis) {
+      const std::string shift = GetElementAt("uniforms.scale_shifts", axis, rank_);
+      shader.MainFunctionBody()
+          << "  {\n"
+          << "    let output_coord = " << output.IndicesGet("output_indices", axis) << ";\n";
+      if (axis + 1 == rank_) {
+        shader.MainFunctionBody() << "    input_index += output_coord >> " << shift << ";\n";
+      } else {
+        shader.MainFunctionBody() << "    input_index += (output_coord >> " << shift << ") * "
+                                  << GetElementAt("uniforms.input_stride", axis, rank_ - 1) << ";\n";
+      }
+      shader.MainFunctionBody() << "  }\n";
+    }
+    shader.MainFunctionBody()
+        << "  " << output.SetByOffset("global_idx", input.GetByOffset("input_index")) << "\n";
+    return Status::OK();
+  }
+
   std::string scales_index_str = GetElementAt("uniforms.scales", "axis", rank_);
   std::string input_shape_index_str = GetElementAt("uniforms.input_shape", "axis", rank_);
   std::string input_stride_index_str = GetElementAt("uniforms.input_stride", "axis", rank_ - 1);
@@ -238,14 +283,30 @@ Status ResizeNearestImpl(ComputeContext& context,
   const int components = channels_last ? GetMaxComponents(output_dims[rank - 1]) : 1;
   uint32_t output_size = onnxruntime::narrow<uint32_t>(output_shape.Size() / components);
 
-  ResizeNearestProgram program{coordinate_transform_mode, nearest_mode, extrapolation_enabled, rank};
+  bool integer_asymmetric_floor =
+      coordinate_transform_mode == ResizeCoordinateTransformationMode::ASYMMETRIC &&
+      nearest_mode == ResizeNearestMode::FLOOR && !extrapolation_enabled;
+  InlinedVector<uint32_t> scale_shifts(static_cast<size_t>(rank), 0u);
+  if (integer_asymmetric_floor) {
+    for (int32_t axis = 0; axis < rank; ++axis) {
+      if (!CalcPowerOfTwoShift(scales[axis], input_tensor->Shape()[axis], output_dims[axis],
+                               scale_shifts[axis])) {
+        integer_asymmetric_floor = false;
+        break;
+      }
+    }
+  }
+
+  ResizeNearestProgram program{coordinate_transform_mode, nearest_mode, extrapolation_enabled, rank,
+                               integer_asymmetric_floor};
   program.AddInput({input_tensor, ProgramTensorMetadataDependency::TypeAndRank, components})
       .AddOutput({output_tensor, ProgramTensorMetadataDependency::Rank, components})
       .SetDispatchGroupSize((output_size + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE)
       .CacheHint(std::to_string(static_cast<int>(extrapolation_enabled)),
                  std::to_string(static_cast<int>(coordinate_transform_mode)),
-                 std::to_string(static_cast<int>(nearest_mode)))
-      .AddUniformVariables({{roi}, {scales}, {output_size}, {extrapolation_value}});
+                 std::to_string(static_cast<int>(nearest_mode)),
+                 std::to_string(static_cast<int>(integer_asymmetric_floor)))
+      .AddUniformVariables({{roi}, {scales}, {gsl::span<const uint32_t>(scale_shifts.data(), scale_shifts.size())}, {output_size}, {extrapolation_value}});
 
   return context.RunProgram(program);
 }

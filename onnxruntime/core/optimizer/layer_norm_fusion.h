@@ -32,6 +32,11 @@ class LayerNormFusion : public GraphTransformer {
   }
 
  public:
+  gsl::span<const std::string_view> GetRequiredOpTypes() const override {
+    static constexpr std::array<std::string_view, 1> kOps = {"ReduceMean"};
+    return kOps;
+  }
+
   LayerNormFusion(const InlinedHashSet<std::string_view>& compatible_execution_providers = {},
                   TransformerLevel level = TransformerLevel::Level1, bool allow_contrib_op_in_level_1 = false) noexcept
       : GraphTransformer(GetLayerNormFusionName(level), compatible_execution_providers),
@@ -52,6 +57,11 @@ The formula corresponding to LayerNorm activation subgraph:
 */
 class SimplifiedLayerNormFusion : public GraphTransformer {
  public:
+  gsl::span<const std::string_view> GetRequiredOpTypes() const override {
+    static constexpr std::array<std::string_view, 1> kOps = {"ReduceMean"};
+    return kOps;
+  }
+
   SimplifiedLayerNormFusion(const InlinedHashSet<std::string_view>& compatible_execution_providers = {},
                             bool skip_device_check = false) noexcept
       : GraphTransformer("SimplifiedLayerNormFusion", compatible_execution_providers),

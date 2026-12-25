@@ -13,6 +13,11 @@ Fuse DynamicQuantizeLinear + MatMulInteger and following cast and mul to Dynamic
 */
 class DynamicQuantizeMatMulFusion : public GraphTransformer {
  public:
+  gsl::span<const std::string_view> GetRequiredOpTypes() const override {
+    static constexpr std::array<std::string_view, 1> kOps = {"MatMulIntegerToFloat"};
+    return kOps;
+  }
+
   DynamicQuantizeMatMulFusion(const InlinedHashSet<std::string_view>& compatible_execution_providers = {}) noexcept
       : GraphTransformer("DynamicQuantizeMatMulFusion", compatible_execution_providers) {
   }

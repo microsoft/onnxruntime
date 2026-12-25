@@ -14,6 +14,11 @@ Fuse multiple Gather/Slice nodes that consuming one output to one Split node.
 */
 class GatherSliceToSplitFusion : public GraphTransformer {
  public:
+  gsl::span<const std::string_view> GetRequiredOpTypes() const override {
+    static constexpr std::array<std::string_view, 2> kOps = {"Gather", "Slice"};
+    return kOps;
+  }
+
   GatherSliceToSplitFusion(const InlinedHashSet<std::string_view>& compatible_execution_providers = {}) noexcept
       : GraphTransformer("GatherSliceToSplitFusion", compatible_execution_providers) {}
 
@@ -34,6 +39,11 @@ Fuse Range->Gather to Slice node.
 */
 class GatherToSliceFusion : public GraphTransformer {
  public:
+  gsl::span<const std::string_view> GetRequiredOpTypes() const override {
+    static constexpr std::array<std::string_view, 1> kOps = {"Gather"};
+    return kOps;
+  }
+
   GatherToSliceFusion(const InlinedHashSet<std::string_view>& compatible_execution_providers = {}) noexcept
       : GraphTransformer("GatherToSliceFusion", compatible_execution_providers) {}
 
