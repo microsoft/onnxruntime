@@ -83,7 +83,8 @@ def quant_pre_process(
         if len(ai_onnx_domain) == 1:
             opset_version = ai_onnx_domain[0].version
             if opset_version <= 10:
-                ReplaceUpsampleWithResize(ONNXModel(model), opset_version).apply()
+                if opset_version == 10:
+                    ReplaceUpsampleWithResize(ONNXModel(model)).apply()
                 model = onnx.version_converter.convert_version(model, 11)
                 model = save_and_reload_model_with_shape_infer(model)
                 model_updated = True
