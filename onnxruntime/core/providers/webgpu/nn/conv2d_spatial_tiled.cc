@@ -17,7 +17,6 @@ namespace {
 constexpr uint32_t kTileHeight = 8;
 constexpr uint32_t kKernel = 3;
 constexpr uint32_t kChunkVectorChannels = 4;
-constexpr uint32_t kPixelBlockWidth = 2;
 constexpr uint32_t kPixelBlockHeight = 2;
 
 // Wider 16x8 spatial tiles when the workgroup has at most 8 output vectors (<=256
@@ -53,17 +52,23 @@ bool ProductFitsUint32(std::initializer_list<int64_t> factors) {
 }
 }  // namespace
 
+uint32_t Conv2dSpatialTiledPixelBlockWidth(uint32_t subgroup_min_size) {
+  return (subgroup_min_size > 0 && subgroup_min_size < 32) ? 4u : 2u;
+}
+
 bool GetConv2dSpatialTiledConfig(uint32_t output_channels,
                                  Conv2dSpatialTiledConfig& config,
-                                 bool narrow_output_tile) {
-  if (output_channels == 0 || (output_channels > 16 && output_channels % 32 != 0)) {
+                                 bool narrow_output_tile,
+                                 uint32_t pixel_block_width) {
+  if (output_channels == 0 || (output_channels > 16 && output_channels % 32 != 0) ||
+      (pixel_block_width != 2 && pixel_block_width != 4)) {
     return false;
   }
   const uint32_t output_components = OutputComponentsFor(output_channels);
   const uint32_t output_channels_tile = OutputChannelsTileFor(output_channels, narrow_output_tile);
   const uint32_t output_vectors_tile = output_components == 4 ? output_channels_tile / 4 : output_channels_tile;
   const uint32_t tile_width = TileWidthFor(output_vectors_tile);
-  const uint32_t accumulators_per_thread = kPixelBlockWidth * kPixelBlockHeight;
+  const uint32_t accumulators_per_thread = pixel_block_width * kPixelBlockHeight;
   const uint32_t patch_width = (tile_width - 1) + kKernel;
   const uint32_t patch_height = (kTileHeight - 1) + kKernel;
 
@@ -80,6 +85,7 @@ bool GetConv2dSpatialTiledConfig(uint32_t output_channels,
   const uint32_t shared_weights_bytes =
       9 * kChunkVectorChannels * output_vectors_tile * (output_components == 4 ? 16u : 4u);
   config.workgroup_storage_bytes = patch_width * patch_height * 16u + shared_weights_bytes;
+  config.pixel_block_width = pixel_block_width;
   return true;
 }
 
@@ -184,8 +190,8 @@ Status Conv2dSpatialTiledProgram::GenerateShaderCode(ShaderHelper& shader) const
   const uint32_t tile_width = TileWidthFor(output_vectors_tile);
   const uint32_t tile_height = kTileHeight;
   const bool vector_output = output_components_ == 4;
-  const uint32_t pixel_block_width = kPixelBlockWidth;
-  const uint32_t accumulators_per_thread = kPixelBlockWidth * kPixelBlockHeight;
+  const uint32_t pixel_block_width = pixel_block_width_;
+  const uint32_t accumulators_per_thread = pixel_block_width_ * kPixelBlockHeight;
   const bool valid_components =
       (vector_output && (output_vectors_tile == 8 || output_vectors_tile == 16)) ||
       (output_components_ == 1 && output_vectors_tile >= 1 && output_vectors_tile <= 16);

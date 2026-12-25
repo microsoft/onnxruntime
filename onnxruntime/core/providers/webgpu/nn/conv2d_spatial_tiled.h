@@ -25,6 +25,7 @@ struct Conv2dSpatialTiledConfig {
   uint32_t pixel_threads = 0;
   uint32_t thread_count = 0;
   uint32_t workgroup_storage_bytes = 0;
+  uint32_t pixel_block_width = 2;
 };
 
 // Spatial-tiled 3x3 NHWC support: FP32/FP16, group=1, dilation=1, stride 1,
@@ -33,7 +34,13 @@ struct Conv2dSpatialTiledConfig {
 // Larger non-multiple-of-32 counts and stride 2 stay on Conv2dMM.
 bool GetConv2dSpatialTiledConfig(uint32_t output_channels,
                                  Conv2dSpatialTiledConfig& config,
-                                 bool narrow_output_tile = false);
+                                 bool narrow_output_tile = false,
+                                 uint32_t pixel_block_width = 2);
+
+// Pixel-block width for a thread along the tile width. Adapters that can execute subgroups
+// smaller than 32 threads may split a 32-wide pixel row (2x2 block on a 16-wide tile) across
+// subgroups; widening the block to 4 narrows the row to 16 threads.
+uint32_t Conv2dSpatialTiledPixelBlockWidth(uint32_t subgroup_min_size);
 
 bool CanApplyConv2dSpatialTiled(bool is_channels_last, int64_t group, MLDataType data_type,
                                 int64_t kernel_height, int64_t kernel_width,
@@ -65,14 +72,16 @@ class Conv2dSpatialTiledProgram final : public Program<Conv2dSpatialTiledProgram
  public:
   Conv2dSpatialTiledProgram(const Activation& activation, bool has_bias,
                             uint32_t output_components, bool has_residual = false,
-                            bool broadcast_residual = false, bool prefetch_weights = false)
+                            bool broadcast_residual = false, bool prefetch_weights = false,
+                            uint32_t pixel_block_width = 2)
       : Program("Conv2dSpatialTiled"),
         activation_(activation),
         has_bias_(has_bias),
         output_components_(output_components),
         prefetch_weights_(prefetch_weights),
         has_residual_(has_residual),
-        broadcast_residual_(broadcast_residual) {}
+        broadcast_residual_(broadcast_residual),
+        pixel_block_width_(pixel_block_width) {}
 
   Status GenerateShaderCode(ShaderHelper& shader) const override;
 
@@ -97,6 +106,7 @@ class Conv2dSpatialTiledProgram final : public Program<Conv2dSpatialTiledProgram
   bool prefetch_weights_;
   bool has_residual_;
   bool broadcast_residual_;
+  uint32_t pixel_block_width_;
 };
 
 }  // namespace webgpu

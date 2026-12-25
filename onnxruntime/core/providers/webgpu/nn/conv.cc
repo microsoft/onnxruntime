@@ -387,8 +387,10 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
         (has_bias ? GetStorageBufferSegmentCount(bias->SizeInBytes(), limits.maxStorageBufferBindingSize) : 0) +
         (has_residual ? GetStorageBufferSegmentCount(residual->SizeInBytes(), limits.maxStorageBufferBindingSize) : 0) +
         GetStorageBufferSegmentCount(output->SizeInBytes(), limits.maxStorageBufferBindingSize);
+    const uint32_t pixel_block_width =
+        Conv2dSpatialTiledPixelBlockWidth(context.AdapterInfo().subgroupMinSize);
     Conv2dSpatialTiledConfig spatial_config;
-    ORT_RETURN_IF_NOT(GetConv2dSpatialTiledConfig(output_channels_u32, spatial_config),
+    ORT_RETURN_IF_NOT(GetConv2dSpatialTiledConfig(output_channels_u32, spatial_config, false, pixel_block_width),
                       "Spatial tiled eligibility and configuration disagree.");
     const auto fits_geometry = [&](bool narrow) {
       return Conv2dSpatialTiledFitsGeometry(batch, input_height, input_width, input_channels_u32,
@@ -419,7 +421,7 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
       const uint64_t base_workgroups = count_workgroups(spatial_config);
       if (Conv2dSpatialTiledPrefersWeightPrefetch(base_workgroups)) {
         Conv2dSpatialTiledConfig narrow_config;
-        if (GetConv2dSpatialTiledConfig(output_channels_u32, narrow_config, true) &&
+        if (GetConv2dSpatialTiledConfig(output_channels_u32, narrow_config, true, pixel_block_width) &&
             fits_geometry(/*narrow=*/true) &&
             fits_device_limits(narrow_config) &&
             Conv2dSpatialTiledPrefersNarrowOutputTile(base_workgroups, count_workgroups(narrow_config))) {
@@ -445,9 +447,10 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
           Conv2dSpatialTiledPrefersWeightPrefetch(
               static_cast<uint64_t>(dispatch_x) * dispatch_y * dispatch_z);
       Conv2dSpatialTiledProgram program(activation_, has_bias, output_components, has_residual,
-                                        broadcast_residual, prefetch_weights);
+                                        broadcast_residual, prefetch_weights, spatial_config.pixel_block_width);
       program.CacheHint(activation_.CacheKey(), std::to_string(has_bias), std::to_string(has_residual),
-                        std::to_string(broadcast_residual), std::to_string(prefetch_weights))
+                        std::to_string(broadcast_residual), std::to_string(prefetch_weights),
+                        std::to_string(spatial_config.pixel_block_width))
           .AddInput({input, ProgramTensorMetadataDependency::Type, reduced_input_shape, 4})
           .AddInput({conv_kernel, ProgramTensorMetadataDependency::Type, reduced_weight_shape,
                      static_cast<int>(output_components)});
