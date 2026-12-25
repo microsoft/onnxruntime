@@ -61,9 +61,9 @@ Status ConcatProgram::GenerateShaderCode(ShaderHelper& shader) const {
   InlinedVector<const ShaderVariableHelper*> inputs;
   inputs.reserve(input_count);
   for (size_t i = 0; i < input_count; ++i) {
-    inputs.push_back(&shader.AddInput("input_" + std::to_string(i), ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias));
+    inputs.push_back(&shader.AddInput("input_" + std::to_string(i), ShaderUsage::UseUniform));
   }
-  const auto& output = shader.AddOutput("output", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
+  const auto& output = shader.AddOutput("output", ShaderUsage::UseUniform);
 
   // Concatenating along `axis` lays out, in every outer block, one contiguous run per input of
   // `dims_i[axis] * inner` elements. The flat offset alone selects both the input and its position

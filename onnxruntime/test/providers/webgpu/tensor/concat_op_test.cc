@@ -171,7 +171,7 @@ TEST(ConcatOpTest, Concat_inner_axis_int64_webgpu) {
 
 TEST(ConcatOpTest, Concat3D_inner_axis_exceed_maxStorageBuffersPerShaderStage_batched_rows) {
   // Force a limit of 8 storage buffers per stage so nine inputs always use a second dispatch
-  // batch with a nonzero base_channel, while multiple outer rows exercise the full output stride.
+  // batch with a nonzero group_start, while multiple outer rows exercise the full output stride.
   ConfigOptions config_options;
   ASSERT_STATUS_OK(config_options.AddConfigEntry(webgpu::options::kMaxStorageBuffersPerShaderStage, "8"));
   auto provider = WebGpuExecutionProviderWithOptions(config_options);
@@ -215,18 +215,19 @@ TEST(ConcatOpTest, Concat3D_inner_axis_exceed_maxStorageBuffersPerShaderStage_ba
       .RunWithConfig();
 }
 
-TEST(ConcatOpTest, Concat4D_axis1_vec4) {
+TEST(ConcatOpTest, Concat3D_axis1_vec4_outer_blocks) {
+  // inner_size is 2 (not a multiple of 4), but each run (2 * 2 or 4 * 2) is divisible by 4, so
+  // vec4 applies to a non-innermost axis; batch 2 exercises interleaving across outer blocks.
   OpTester test("Concat");
   test.AddAttribute("axis", int64_t{1});
-  std::vector<int32_t> input1(16);
-  std::vector<int32_t> input2(32);
-  for (size_t i = 0; i < input1.size(); ++i) input1[i] = static_cast<int32_t>(i + 1);
-  for (size_t i = 0; i < input2.size(); ++i) input2[i] = static_cast<int32_t>(i + 101);
-  std::vector<int32_t> output = input1;
-  output.insert(output.end(), input2.begin(), input2.end());
-  test.AddInput<int32_t>("input1", {1, 2, 2, 4}, input1);
-  test.AddInput<int32_t>("input2", {1, 4, 2, 4}, input2);
-  test.AddOutput<int32_t>("concat_result", {1, 6, 2, 4}, output);
+  std::vector<int32_t> input1{1, 2, 3, 4, 5, 6, 7, 8};
+  std::vector<int32_t> input2{101, 102, 103, 104, 105, 106, 107, 108,
+                              109, 110, 111, 112, 113, 114, 115, 116};
+  std::vector<int32_t> output{1, 2, 3, 4, 101, 102, 103, 104, 105, 106, 107, 108,
+                              5, 6, 7, 8, 109, 110, 111, 112, 113, 114, 115, 116};
+  test.AddInput<int32_t>("input1", {2, 2, 2}, input1);
+  test.AddInput<int32_t>("input2", {2, 4, 2}, input2);
+  test.AddOutput<int32_t>("concat_result", {2, 6, 2}, output);
   test.Run();
 }
 
