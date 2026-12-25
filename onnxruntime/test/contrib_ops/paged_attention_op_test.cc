@@ -107,6 +107,8 @@ struct IoBindingCase {
   // Scores that rise with the position of the key: later tiles and splits keep raising the softmax maximum.
   bool rising_scores = false;
   bool poison_first_value_cache_page = false;
+  // The replays may leave rows behind the last sequence. Their output is not checked.
+  bool trailing_rows = false;
   std::vector<int32_t> past_seqlens;
   std::vector<std::vector<int32_t>> replay_past_seqlens;
   std::vector<int32_t> cumulative_seqlens_q;
@@ -436,7 +438,7 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
     for (const auto& replay_cum_q : c.replay_cumulative_seqlens_q) {
       ASSERT_EQ(replay_cum_q.size(), static_cast<size_t>(batch_size + 1));
       ASSERT_EQ(replay_cum_q.front(), 0);
-      ASSERT_EQ(replay_cum_q.back(), token_count);
+      ASSERT_TRUE(c.trailing_rows ? replay_cum_q.back() <= token_count : replay_cum_q.back() == token_count);
     }
     for (int32_t block_id : c.block_table) {
       ASSERT_GE(block_id, -1);
@@ -648,7 +650,7 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
   for (int token = 0; token < token_count; ++token) {
     const auto upper = std::upper_bound(cumulative_sequence_length_data.begin(),
                                         cumulative_sequence_length_data.end(), token);
-    const int batch = static_cast<int>(upper - cumulative_sequence_length_data.begin()) - 1;
+    const int batch = std::min(static_cast<int>(upper - cumulative_sequence_length_data.begin()), batch_size) - 1;
     const MLFloat16 value(0.04f + 0.02f * batch);
     std::fill_n(value_data.begin() + token * kv_hidden_size, kv_hidden_size, value);
   }
@@ -699,7 +701,7 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
     for (int token = 0; token < token_count; ++token) {
       const auto upper = std::upper_bound(cumulative_sequence_length_data.begin(),
                                           cumulative_sequence_length_data.end(), token);
-      const int b = static_cast<int>(upper - cumulative_sequence_length_data.begin()) - 1;
+      const int b = std::min(static_cast<int>(upper - cumulative_sequence_length_data.begin()), batch_size) - 1;
       const int local_token = token - cumulative_sequence_length_data[b];
       const int position = initial_past_seqlens[b] + local_token;
       for (int q_head = 0; q_head < num_heads; ++q_head) {
@@ -2358,6 +2360,71 @@ TEST(PagedAttention, CudaGraphReplayFollowsTreeParentIdsOnGqaDecodeKernel) {
   RunIoBindingCase(CudaExecutionProviderWithOptions(&provider_options), kCudaExecutionProvider, true, false, c);
   const std::string debug_output = testing::internal::GetCapturedStdout();
   EXPECT_NE(debug_output.find("SdpaKernel=GQA_TC_DECODE"), std::string::npos) << debug_output;
+}
+
+// A short step of one sequence over a BF16 cache whose window or capacity is at most 8K keys
+// (paged_block_attention.cu).
+static void RunBlockAttentionCase(IoBindingCase c) {
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{
+          {onnxruntime::contrib::attention::kDisableFlashAttention, "0"},
+          {onnxruntime::contrib::attention::kEnableAttentionKernelDebugInfo, "1"},
+          {"ORT_PAGED_BLOCK_ATTENTION", "1"}}};
+
+  if (DefaultCudaExecutionProvider() == nullptr) {
+    GTEST_SKIP() << "CUDA EP not available.";
+  }
+  if (GetCudaArchitecture() < 800) {
+    GTEST_SKIP() << "The block attention requires compute capability 8.0 or later.";
+  }
+
+  OrtCUDAProviderOptionsV2 provider_options{};
+  provider_options.enable_cuda_graph = true;
+  c.token_count = 16;
+  c.kv_num_heads = 2;
+  c.head_size = 128;
+  c.block_size = 128;
+  c.max_num_blocks_per_seq = c.num_blocks;
+  c.bf16_query = true;
+  c.enable_cuda_graph = true;
+  const int capacity = c.num_blocks * c.block_size;
+  c.attention_metadata = {c.token_count, capacity, capacity};
+
+  testing::internal::CaptureStdout();
+  RunIoBindingCase(CudaExecutionProviderWithOptions(&provider_options), kCudaExecutionProvider, true, false, c);
+  const std::string debug_output = testing::internal::GetCapturedStdout();
+  EXPECT_NE(debug_output.find("SdpaKernel=BLOCK_ATTENTION"), std::string::npos) << debug_output;
+}
+
+// The replays of one captured step move the edges of the window and the new rows across tiles and leave rows behind the
+// sequence, as a block drafter does when few drafts were accepted. Parameters: (query heads, local window).
+class PagedAttentionBlockTest : public ::testing::TestWithParam<std::tuple<int, int>> {};
+
+TEST_P(PagedAttentionBlockTest, CudaGraphReplays) {
+  IoBindingCase c;
+  std::tie(c.num_heads, c.local_window_size) = GetParam();
+  c.num_blocks = 12;
+  c.irregular_layout = true;
+  c.discriminating_attention = true;
+  c.trailing_rows = true;
+  c.block_table = {7, 2, 11, 4, 9, 0, 5, 10, 1, 8, 3, 6};
+  c.replay_past_seqlens = {{1000}, {0}, {3}, {1016}, {1023}, {125}, {1400}};
+  c.replay_cumulative_seqlens_q = {{0, 16}, {0, 9}, {0, 16}, {0, 11}, {0, 16}, {0, 1}, {0, 12}};
+  RunBlockAttentionCase(std::move(c));
+}
+
+INSTANTIATE_TEST_SUITE_P(GroupsAndWindows, PagedAttentionBlockTest,
+                         ::testing::Combine(::testing::Values(8, 16, 32, 64), ::testing::Values(-1, 2, 64, 1024)));
+
+// 30 tiles whose scores keep rising: the merge loads 20 tiles at once and rescales what it has.
+TEST(PagedAttention, BlockAttentionMergesManyTiles) {
+  IoBindingCase c;
+  c.num_heads = 16;
+  c.num_blocks = 30;
+  c.rising_scores = true;
+  for (int i = 0; i < c.num_blocks; ++i) c.block_table.push_back(i * 7 % c.num_blocks);
+  c.replay_past_seqlens = {{3819}, {3819}};
+  RunBlockAttentionCase(std::move(c));
 }
 
 TEST(PagedAttention, Cuda_XqaSpecDecBf16Int8CacheHeadSize256Group6) {

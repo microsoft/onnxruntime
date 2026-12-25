@@ -22,6 +22,7 @@
 #include "contrib_ops/cuda/bert/cutlass_fmha/memory_efficient_attention.h"
 #include "contrib_ops/cuda/bert/cudnn_fmha/cudnn_flash_attention.h"
 #include "contrib_ops/cuda/bert/xqa/xqa_paged_loader.h"
+#include "contrib_ops/cuda/bert/paged_block_attention.h"
 #include "contrib_ops/cuda/bert/paged_gqa_decode.h"
 #include "contrib_ops/cuda/llm/common/cuda_runtime_utils.h"
 
@@ -384,6 +385,11 @@ PagedAttention<T, TK, TV>::PagedAttention(const OpKernelInfo& info)
   // The split-KV GQA decode kernel is BF16 tensor-core code compiled for SM80 and later only. Steps it would take
   // without an XQA kernel skip the XQA image probe, so require an SM80+ image here (as the other BF16 TC routes do).
   enable_gqa_decode_ = enable_gqa_decode_ && bf16_tc_supported_;
+  const cudaDeviceProp& device_prop = GetDeviceProp();
+  enable_block_attention_ =
+      bf16_tc_supported_ && std::is_same_v<TK, BFloat16> && std::is_same_v<TV, BFloat16> &&
+      ParseEnvironmentVariableWithDefault<int>("ORT_PAGED_BLOCK_ATTENTION",
+                                               device_prop.major == 12 && device_prop.minor == 0 ? 1 : 0) != 0;
 }
 
 namespace {
@@ -1646,9 +1652,21 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
       use_flash_attention = false;
       use_memory_efficient_attention = false;
     }
+    // Block-drafting and other short steps of one sequence share the keys and values between the heads of a group.
+    int block_attention_splits = 0;
+    if (enable_block_attention_ && use_flash_attention && parameters.batch_size == 1 && max_query_len > 1 &&
+        parameters.token_count <= kFlashSplitKvMaxQueryLength && parameters.is_causal && parameters.softcap == 0.0f &&
+        !parameters.use_smooth_softmax && tree_parent_ids == nullptr && aligned16(key_cache) &&
+        aligned16(value_cache) && (parameters.is_packed_qkv || needs_qk_prologue || aligned16(query))) {
+      block_attention_splits = PagedBlockAttentionSplits(
+          parameters.num_heads, parameters.kv_num_heads, parameters.head_size, parameters.block_size,
+          parameters.max_num_blocks_per_seq * parameters.block_size, parameters.local_window_size);
+      use_flash_attention = block_attention_splits == 0;
+    }
     // XQA decode and the split-KV GQA kernel (decode and causal speculative verification) read each sequence's length
-    // from past_seqlens, so only the other backends need cumulative_seqlens_kv.
-    if (!(use_xqa_decode && (use_gqa_decode || (!use_xqa_spec_dec && tree_parent_ids == nullptr)))) {
+    // from past_seqlens, as the block attention does, so only the other backends need cumulative_seqlens_kv.
+    if (block_attention_splits == 0 &&
+        !(use_xqa_decode && (use_gqa_decode || (!use_xqa_spec_dec && tree_parent_ids == nullptr)))) {
       ORT_RETURN_IF_ERROR(ensure_cumulative_seqlens_kv());
     }
     // Causal prefill of one sequence over a quantized cache runs on cuDNN SDPA over the dense staging buffers instead
@@ -1693,17 +1711,18 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
       use_cudnn_prefill = onnxruntime::cudnn_sdpa::try_build_prefill_graph(cudnn_prefill_params,
                                                                            GetCudnnHandle(context), cuda_stream);
     }
-    DUMP_STRING("Backend = ", kv_append_only         ? "kv append only"
-                              : use_latent_attention ? "latent"
-                              : use_xqa_decode       ? "paged decode (XQA)"
-                              : use_cudnn_paged      ? "cuDNN paged SDPA"
-                              : use_cudnn_prefill    ? "cuDNN prefill SDPA"
-                              : use_paged_decode     ? "paged decode"
-                              : use_flash_attention  ? "flash attention"
-                                                     : "memory efficient attention");
+    DUMP_STRING("Backend = ", kv_append_only               ? "kv append only"
+                              : use_latent_attention       ? "latent"
+                              : use_xqa_decode             ? "paged decode (XQA)"
+                              : use_cudnn_paged            ? "cuDNN paged SDPA"
+                              : use_cudnn_prefill          ? "cuDNN prefill SDPA"
+                              : use_paged_decode           ? "paged decode"
+                              : block_attention_splits > 0 ? "block attention"
+                              : use_flash_attention        ? "flash attention"
+                                                           : "memory efficient attention");
 
     if (!kv_append_only && !use_latent_attention && !use_paged_decode && !use_flash_attention &&
-        !use_memory_efficient_attention && !use_cudnn_paged) {
+        !use_memory_efficient_attention && !use_cudnn_paged && block_attention_splits == 0) {
       return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
                              "PagedAttention requires FlashAttention (sm>=80, fp16/bf16, block_size a multiple of ",
                              flash_min_block_size, " for head_size ", parameters.head_size,
@@ -1844,6 +1863,18 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
     size_t xqa_workspace_bytes = 0;
     int xqa_max_pages_per_seq = 0;
     bool xqa_page_table_expanded = false;
+    IAllocatorUniquePtr<void> block_partial_o_buffer;
+    IAllocatorUniquePtr<void> block_partial_ml_buffer;
+    if (block_attention_splits > 0) {
+      block_partial_o_buffer = GetScratchBuffer<void>(
+          PagedBlockAttentionPartialOutBytes(parameters.token_count, parameters.num_heads, parameters.kv_num_heads,
+                                             block_attention_splits),
+          GetComputeStream(context));
+      block_partial_ml_buffer = GetScratchBuffer<void>(
+          PagedBlockAttentionPartialMlBytes(parameters.token_count, parameters.num_heads, parameters.kv_num_heads,
+                                            block_attention_splits),
+          GetComputeStream(context));
+    }
     IAllocatorUniquePtr<void> gqa_partial_o_buffer;
     IAllocatorUniquePtr<void> gqa_partial_ml_buffer;
     if (use_gqa_decode && gqa_decode_plan.num_splits > 1) {
@@ -1931,6 +1962,7 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
       debug_info.use_latent_attention = use_latent_attention;
       debug_info.use_xqa = use_xqa_decode && !use_gqa_decode;
       debug_info.use_gqa_tc_decode = use_gqa_decode;
+      debug_info.use_block_attention = block_attention_splits > 0;
       debug_info.use_flash_attention = use_flash_attention && !use_cudnn_prefill;
       debug_info.use_efficient_attention = use_memory_efficient_attention;
       debug_info.use_decoder_attention = use_paged_decode && !use_xqa_decode;
@@ -1939,6 +1971,8 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
         debug_info.num_splits = std::max(1, flash_num_splits);
       } else if (use_paged_decode && !use_xqa_decode) {
         debug_info.num_splits = num_splits;
+      } else if (block_attention_splits > 0) {
+        debug_info.num_splits = block_attention_splits;
       } else if (use_gqa_decode) {
         debug_info.num_splits = gqa_decode_plan.num_splits;
         debug_info.gqa_tc_mma =
@@ -2003,6 +2037,9 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
     data.use_paged_decode = use_paged_decode;
     data.use_xqa_decode = use_xqa_decode;
     data.use_xqa_spec_dec = use_xqa_spec_dec;
+    data.block_attention_splits = block_attention_splits;
+    data.block_partial_o = reinterpret_cast<float*>(block_partial_o_buffer.get());
+    data.block_partial_ml = reinterpret_cast<float*>(block_partial_ml_buffer.get());
     data.use_gqa_decode = use_gqa_decode;
     data.gqa_decode_splits = gqa_decode_plan.num_splits;
     data.gqa_decode_wgmma = gqa_decode_plan.wgmma;

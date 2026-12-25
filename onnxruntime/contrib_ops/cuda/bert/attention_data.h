@@ -334,6 +334,11 @@ struct PagedAttentionData {
   // Output Tensors
   T* output = nullptr;
 
+  // > 0: a short step of one sequence over a bounded BF16 cache runs on the kernels of paged_block_attention.cu.
+  int block_attention_splits = 0;
+  float* block_partial_o = nullptr;
+  float* block_partial_ml = nullptr;
+
   // Kernel Flags
   bool use_flash_attention = false;
   bool use_int8_paged_prefill = false;

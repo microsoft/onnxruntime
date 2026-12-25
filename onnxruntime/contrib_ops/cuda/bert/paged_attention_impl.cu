@@ -23,6 +23,7 @@
 #include "contrib_ops/cuda/bert/cutlass_fmha/memory_efficient_attention.h"
 #include "contrib_ops/cuda/bert/cudnn_fmha/cudnn_flash_attention.h"
 #include "contrib_ops/cuda/bert/paged_attention_impl.h"
+#include "contrib_ops/cuda/bert/paged_block_attention.h"
 #include "contrib_ops/cuda/bert/paged_gqa_decode.h"
 #include "contrib_ops/cuda/bert/tree_parent_ids_device.cuh"
 #include "contrib_ops/cuda/bert/group_query_attention_qdq.cuh"
@@ -4994,6 +4995,44 @@ Status CudnnPrefillAttention(const cudaDeviceProp& device_prop, Stream* ort_stre
 }
 
 template <typename T, typename TCACHE>
+Status BlockAttention(const cudaDeviceProp& device_prop, cudaStream_t stream,
+                      contrib::PagedAttentionParameters& parameters, PagedAttentionData<T, TCACHE>& data, float scale) {
+  if constexpr (std::is_same_v<T, BFloat16> && std::is_same_v<TCACHE, BFloat16>) {
+    T* query = nullptr;
+    ORT_RETURN_IF_ERROR((PrepareQueryAndCache<T, TCACHE>(stream, parameters, data, device_prop.maxThreadsPerBlock,
+                                                         &query)));
+    PagedBlockAttentionParams p;
+    p.query = reinterpret_cast<const __nv_bfloat16*>(query);
+    p.key_cache = reinterpret_cast<const __nv_bfloat16*>(data.key_cache);
+    p.value_cache = reinterpret_cast<const __nv_bfloat16*>(data.value_cache);
+    p.block_table = data.block_table;
+    p.past_seqlens = data.past_seqlens;
+    p.cumulative_seqlens_q = data.cumulative_seqlens_q;
+    p.scale = scale;
+    p.tokens = parameters.token_count;
+    p.num_heads = parameters.num_heads;
+    p.kv_heads = parameters.kv_num_heads;
+    p.block_size = parameters.block_size;
+    p.max_blocks_per_seq = parameters.max_num_blocks_per_seq;
+    p.num_blocks = parameters.num_blocks;
+    p.local_window = parameters.local_window_size;
+    p.num_splits = data.block_attention_splits;
+    p.partial_o = data.block_partial_o;
+    p.partial_ml = reinterpret_cast<float2*>(data.block_partial_ml);
+    p.output = reinterpret_cast<__nv_bfloat16*>(data.output);
+    // The fused QK prologue (launched for rotary or QK-norm) waits for its predecessor before its dependents launch.
+    p.metadata_ready = parameters.do_rotary || parameters.use_qk_norm;
+    ORT_RETURN_IF_ERROR(LaunchPagedBlockAttention(p, stream));
+    DUMP_TENSOR_INIT();
+    DUMP_TENSOR("paged block attention output", data.output, parameters.token_count, parameters.num_heads,
+                parameters.head_size);
+    return Status::OK();
+  } else {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED, "The block attention needs a BFloat16 cache.");
+  }
+}
+
+template <typename T, typename TCACHE>
 Status QkvToContext(
     const cudaDeviceProp& device_prop,
     cublasHandle_t& /*cublas*/,
@@ -5017,6 +5056,8 @@ Status QkvToContext(
     attention_status = CudnnPrefillAttention(device_prop, ort_stream, parameters, data, scale);
   } else if (data.use_paged_decode) {
     attention_status = PagedDecodeAttention(device_prop, stream, parameters, data, scale);
+  } else if (data.block_attention_splits > 0) {
+    attention_status = BlockAttention(device_prop, stream, parameters, data, scale);
 #if USE_FLASH_ATTENTION
   } else if (data.use_flash_attention) {
     attention_status = FlashAttention(device_prop, stream, parameters, data, scale);
