@@ -107,9 +107,27 @@ inline OrtStatus* GetCpuPreferredNodes(const OrtGraph& ort_graph, OrtEpGraphSupp
       }
     }
 
-    // Also seed from already-CPU-fallback nodes (e.g. Cast on graph inputs) that feed into a provider
-    // node's OrtMemTypeCPUInput (e.g. GroupQueryAttention's total_sequence_length), so the entire small
-    // scalar chain stays on CPU instead of round-tripping CPU -> GPU -> MemcpyToHost -> CPU.
+    // Also seed from already-CPU-fallback or graph-input-only integer/bool ancestor nodes that feed into
+    // a provider node's OrtMemTypeCPUInput (e.g. GroupQueryAttention's total_sequence_length), so the entire
+    // small scalar chain stays on CPU instead of round-tripping CPU -> GPU -> MemcpyToHost -> CPU.
+    auto is_integer_or_bool_tensor = [](const Ort::ConstValueInfo& val) -> bool {
+      if (val == nullptr) return false;
+      auto elem_type = val.TypeInfo().GetTensorTypeAndShapeInfo().GetElementType();
+      switch (elem_type) {
+        case ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL:
+        case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8:
+        case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8:
+        case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16:
+        case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16:
+        case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32:
+        case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32:
+        case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64:
+        case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64:
+          return true;
+        default:
+          return false;
+      }
+    };
     {
       std::unordered_set<NodeId> cpu_input_ancestors;
       std::queue<NodeId> back_q;
@@ -131,7 +149,10 @@ inline OrtStatus* GetCpuPreferredNodes(const OrtGraph& ort_graph, OrtEpGraphSupp
         }
         std::vector<Ort::ConstValueInfo> inputs = node.GetInputs();
         for (size_t in_idx = 0; in_idx < inputs.size(); ++in_idx) {
-          if (inputs[in_idx] == nullptr || !MemTypeOnCpuExplicitly(kernel_def.GetInputMemType(in_idx))) {
+          if (inputs[in_idx] == nullptr ||
+              !MemTypeOnCpuExplicitly(kernel_def.GetInputMemType(in_idx)) ||
+              !is_integer_or_bool_tensor(inputs[in_idx]) ||
+              cpu_output_args.find(inputs[in_idx]) != cpu_output_args.end()) {
             continue;
           }
           auto producer = inputs[in_idx].GetProducerNode();
@@ -155,12 +176,29 @@ inline OrtStatus* GetCpuPreferredNodes(const OrtGraph& ort_graph, OrtEpGraphSupp
           }
           continue;
         }
+        bool has_producer = false;
+        bool all_inputs_int_or_bool = true;
         for (Ort::ConstValueInfo input : cur_node.GetInputs()) {
           if (input == nullptr) continue;
-          auto producer = input.GetProducerNode();
-          if (producer.node != nullptr && cpu_input_ancestors.insert(producer.node.GetId()).second) {
-            back_q.push(producer.node.GetId());
+          if (!is_integer_or_bool_tensor(input)) {
+            all_inputs_int_or_bool = false;
+            continue;
           }
+          // Stop at existing CPUOutput boundaries (e.g. Shape) already seeded by the forward pass.
+          if (cpu_output_args.find(input) != cpu_output_args.end()) {
+            has_producer = true;
+            continue;
+          }
+          auto producer = input.GetProducerNode();
+          if (producer.node != nullptr) {
+            has_producer = true;
+            if (cpu_input_ancestors.insert(producer.node.GetId()).second) {
+              back_q.push(producer.node.GetId());
+            }
+          }
+        }
+        if (!has_producer && all_inputs_int_or_bool) {
+          candidates.push(cur_id);
         }
       }
     }
