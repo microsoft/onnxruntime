@@ -9,6 +9,11 @@ namespace onnxruntime {
 
 class GemmActivationFusion : public GraphTransformer {
  public:
+  gsl::span<const std::string_view> GetRequiredOpTypes() const override {
+    static constexpr std::array<std::string_view, 1> kOps = {"Gemm"};
+    return kOps;
+  }
+
   GemmActivationFusion(const InlinedHashSet<std::string_view>& compatible_execution_providers = {}) noexcept
       : GraphTransformer("GemmActivationFusion", compatible_execution_providers) {}
 

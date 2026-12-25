@@ -15,6 +15,13 @@ Rewrite graph fusing Add + Layer Normalization subgraph to a single SkipLayerNor
 */
 class SkipLayerNormFusion : public GraphTransformer {
  public:
+  gsl::span<const std::string_view> GetRequiredOpTypes() const override {
+    static constexpr std::array<std::string_view, 1> kOps = {"LayerNormalization"};
+    return kOps;
+  }
+
+  bool CanPreFilterByCompatibleExecutionProviders() const override { return true; }
+
   explicit SkipLayerNormFusion(const InlinedHashSet<std::string_view>& compatible_execution_providers = {}) noexcept
       : GraphTransformer("SkipLayerNormFusion", compatible_execution_providers) {}
 

@@ -787,6 +787,76 @@ TEST_F(GraphTransformationTests, MatMulNBitsMlpFusionDoesNotFuseSimplifiedWebGpu
       CheckMatMulNBitsMlpSimplifiedPatternNotFusedGraph));
 }
 
+TEST_F(GraphTransformationTests, MatMulNBitsMlpFusionMaintainsGraphInvariantsUnderDeferredResolve) {
+  class InvariantObserver final : public GraphTransformer {
+   public:
+    explicit InvariantObserver(bool& verified)
+        : GraphTransformer("MatMulNBitsMlpInvariantObserver"), verified_(verified) {}
+
+    bool CanDeferGraphResolve() const override { return true; }
+
+   private:
+    Status ApplyImpl(Graph& graph, bool& modified, int /*graph_level*/,
+                     const logging::Logger& /*logger*/) const override {
+      modified = false;
+      ORT_RETURN_IF_NOT(graph.GraphResolveNeeded(),
+                        "Expected deferred Graph::Resolve() to still be pending before InvariantObserver.");
+      const Node* fused = nullptr;
+      for (const auto& node : graph.Nodes()) {
+        if (node.OpType() == "MatMulNBitsMlp") {
+          fused = &node;
+          break;
+        }
+      }
+      ORT_RETURN_IF(fused == nullptr, "Expected fused MatMulNBitsMlp node.");
+      ORT_RETURN_IF(fused->Op() == nullptr, "Fused MatMulNBitsMlp node must have bound OpSchema before Resolve().");
+      for (const NodeArg* input_arg : fused->InputDefs()) {
+        if (input_arg != nullptr && input_arg->Exists()) {
+          const auto consumers = graph.GetConsumerNodes(input_arg->Name());
+          bool found_fused = false;
+          for (const Node* consumer : consumers) {
+            ORT_RETURN_IF(consumer == nullptr,
+                          "GetConsumerNodes returned stale null consumer for ", input_arg->Name());
+            if (consumer == fused) {
+              found_fused = true;
+            }
+          }
+          ORT_RETURN_IF_NOT(found_fused, "Fused node missing from GetConsumerNodes for ", input_arg->Name());
+        }
+      }
+      for (const NodeArg* output_arg : fused->OutputDefs()) {
+        if (output_arg != nullptr && output_arg->Exists()) {
+          ORT_RETURN_IF(graph.GetProducerNode(output_arg->Name()) != fused,
+                        "GetProducerNode mismatch for ", output_arg->Name());
+        }
+      }
+      verified_ = true;
+      return Status::OK();
+    }
+
+    bool& verified_;
+  };
+
+  std::unordered_map<std::string, int> domain_to_version{{kOnnxDomain, 21}, {kMSDomain, 1}};
+  Model model("matmul_nbits_mlp_deferred_invariants", false, ModelMetaData(), PathString(),
+              IOnnxRuntimeOpSchemaRegistryList(), domain_to_version, {}, *logger_);
+  ModelTestBuilder builder(model.MainGraph());
+  BuildMatMulNBitsMlpSimplifiedWebGpuPattern(builder);
+  builder.SetGraphOutputs();
+  ASSERT_STATUS_OK(model.MainGraph().Resolve());
+
+  bool observer_verified = false;
+  GraphTransformerManager mgr{1};
+  ASSERT_STATUS_OK(mgr.Register(
+      std::make_unique<MatMulNBitsMlpFusion>(InlinedHashSet<std::string_view>{kWebGpuExecutionProvider}),
+      TransformerLevel::Level2));
+  ASSERT_STATUS_OK(mgr.Register(std::make_unique<InvariantObserver>(observer_verified), TransformerLevel::Level2));
+  ASSERT_STATUS_OK(mgr.ApplyTransformers(model.MainGraph(), TransformerLevel::Level2, *logger_));
+  EXPECT_TRUE(observer_verified);
+  EXPECT_FALSE(model.MainGraph().GraphResolveNeeded());
+  ASSERT_STATUS_OK(CheckMatMulNBitsMlpSimplifiedFusedGraph(model.MainGraph()));
+}
+
 #endif  // !defined(DISABLE_CONTRIB_OPS)
 
 }  // namespace test

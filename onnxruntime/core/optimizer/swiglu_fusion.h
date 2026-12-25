@@ -21,6 +21,8 @@ class SwiGluFusion : public GraphTransformer {
   explicit SwiGluFusion(const InlinedHashSet<std::string_view>& compatible_execution_providers = {}) noexcept
       : GraphTransformer("SwiGluFusion", compatible_execution_providers) {}
 
+  bool CanPreFilterByCompatibleExecutionProviders() const override { return true; }
+
   Status ApplyImpl(Graph& graph, bool& modified, int graph_level, const logging::Logger& logger) const override;
 };
 
