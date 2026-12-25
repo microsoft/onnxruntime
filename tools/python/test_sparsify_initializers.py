@@ -40,6 +40,25 @@ class ConvertInitializersTest(unittest.TestCase):
                 np.testing.assert_array_equal(numpy_helper.to_array(sparse.values), np.array([1, -2], dtype=dtype))
                 np.testing.assert_array_equal(numpy_helper.to_array(sparse.indices), [3, 7])
 
+    def test_nan_is_kept_and_tolerance_boundary_is_dropped(self):
+        for dtype in (np.float16, np.float32, np.float64):
+            with self.subTest(dtype=dtype.__name__):
+                data = np.zeros(100, dtype=dtype)
+                data[2] = 0.5
+                data[5] = -0.5
+                data[8] = np.nan
+                data[9] = 0.75
+                model = make_model(weight=data)
+
+                convert_initializers(model, set(), sparsity_threshold=0.5, tolerance=0.5)
+
+                self.assertEqual(len(model.graph.sparse_initializer), 1)
+                sparse = model.graph.sparse_initializer[0]
+                np.testing.assert_array_equal(
+                    numpy_helper.to_array(sparse.values), np.array([np.nan, 0.75], dtype=dtype)
+                )
+                np.testing.assert_array_equal(numpy_helper.to_array(sparse.indices), [8, 9])
+
 
 if __name__ == "__main__":
     unittest.main()
