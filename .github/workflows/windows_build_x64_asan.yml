@@ -113,3 +113,139 @@ jobs:
             python $buildPy "@$optsFile" --test --test_parallel 4
             if ($LASTEXITCODE -ne 0) { throw "Test shard $($i + 1) of $shardCount failed ($LASTEXITCODE)" }
           }
+
+  # Builds with the LLVM clang-cl compiler (build.py --use_clang_cl) and clang's AddressSanitizer, then runs the tests.
+  # clang-cl rejects AddressSanitizer with the debug CRT, so this builds RelWithDebInfo with the dynamic CRT. It uses a
+  # pinned LLVM release because the AddressSanitizer runtime of Visual Studio 2022's clang 19 cannot intercept strstr in
+  # ucrtbase.dll 10.0.26100.9711 and crashes at startup.
+  build_x64_clang_cl:
+    runs-on: [ort-github-win-32-amd-eus2-ss]
+    timeout-minutes: 300
+
+    env:
+      # Number of GoogleTest shards to split the test run across.
+      # Try increasing this if AddressSanitizer runs out of memory.
+      SHARD_COUNT: 4
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: false
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+          architecture: x64
+
+      - name: Locate vcvarsall and Setup Env
+        uses: ./.github/actions/locate-vcvarsall-and-setup-env
+        with:
+          architecture: x64
+
+      - name: Setup clang-cl
+        uses: ./.github/actions/setup-clang-cl
+        with:
+          llvm-version: '22.1.8'
+          llvm-sha256: 'd96c2cc1736f4eb7fa43cb9bbdf56d93551a9ae0a9aadb9c99c3c3b2b712a234'
+
+      - name: Write shared build options
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          if (-not $env:CLANG_CL_VS_INSTANCE) { throw 'CLANG_CL_VS_INSTANCE is not set by the setup-clang-cl action.' }
+          $buildDir = Join-Path $env:RUNNER_TEMP 'build'
+          $optsFile = Join-Path $env:RUNNER_TEMP 'clang_cl_asan_build_options.txt'
+
+          # Common build.py options shared by the build and test phases below.
+          # --compile_no_warning_as_error: ORT targets currently always get the MSVC-only '/experimental:external'
+          # flag, which clang-cl reports as an unused command-line argument. Drop this once that is fixed.
+          @(
+            '--config RelWithDebInfo'
+            "--build_dir `"$buildDir`""
+            '--skip_submodule_sync'
+            '--parallel'
+            '--cmake_generator "Visual Studio 17 2022"'
+            "--cmake_extra_defines `"CMAKE_GENERATOR_INSTANCE=$env:CLANG_CL_VS_INSTANCE`""
+            '--use_clang_cl'
+            '--build_shared_lib'
+            '--compile_no_warning_as_error'
+            '--disable_memleak_checker'
+            '--enable_address_sanitizer'
+          ) | Set-Content -Path $optsFile -Encoding ascii
+
+          Write-Host "Wrote build options to ${optsFile}:"
+
+          Get-Content $optsFile | Write-Host
+
+      - name: Build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $buildPy  = Join-Path $env:GITHUB_WORKSPACE 'tools\ci_build\build.py'
+          $optsFile = Join-Path $env:RUNNER_TEMP 'clang_cl_asan_build_options.txt'
+          $reqFile  = Join-Path $env:GITHUB_WORKSPACE 'tools\ci_build\github\windows\python\requirements.txt'
+
+          python -m pip install -r $reqFile
+          if ($LASTEXITCODE -ne 0) { throw "pip install failed ($LASTEXITCODE)" }
+
+          # '@' must be quoted so PowerShell does not treat it as the splat operator.
+          python $buildPy "@$optsFile" --update --build
+          if ($LASTEXITCODE -ne 0) { throw "Build failed ($LASTEXITCODE)" }
+
+      # An uninstrumented build would still pass the tests, so check that the code calls into LLVM's ASan runtime.
+      - name: Verify AddressSanitizer instrumentation
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $binDir = Join-Path $env:RUNNER_TEMP 'build\RelWithDebInfo\RelWithDebInfo'
+          $asanDll = 'clang_rt.asan_dynamic-x86_64.dll'
+          $llvmAsanDll = Get-ChildItem -Path (Join-Path $env:LLVMInstallDir 'lib\clang') -Recurse -Filter $asanDll |
+            Select-Object -First 1
+          if (-not $llvmAsanDll) { throw "$asanDll is missing from $env:LLVMInstallDir." }
+          $llvmAsanDllHash = (Get-FileHash -LiteralPath $llvmAsanDll.FullName).Hash
+
+          # MSVC's AddressSanitizer runtime DLL has the same name and is on PATH, so every directory with test
+          # executables needs a copy of LLVM's next to them.
+          $exeDirs = Get-ChildItem -Path $binDir -Recurse -Filter '*.exe' | ForEach-Object DirectoryName | Sort-Object -Unique
+          foreach ($exeDir in $exeDirs) {
+            $copiedAsanDll = Join-Path $exeDir $asanDll
+            if (-not (Test-Path -LiteralPath $copiedAsanDll) -or
+                (Get-FileHash -LiteralPath $copiedAsanDll).Hash -ne $llvmAsanDllHash) {
+              throw "$exeDir has no copy of $($llvmAsanDll.FullName)."
+            }
+          }
+
+          foreach ($binary in 'onnxruntime.dll', 'onnxruntime_test_all.exe') {
+            $imports = dumpbin /nologo /imports (Join-Path $binDir $binary)
+            if ($LASTEXITCODE -ne 0) { throw "dumpbin /imports $binary failed ($LASTEXITCODE)" }
+            if (-not ($imports -match '__asan_report_load')) { throw "$binary is not instrumented with AddressSanitizer." }
+          }
+
+      - name: Test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $buildPy  = Join-Path $env:GITHUB_WORKSPACE 'tools\ci_build\build.py'
+          $optsFile = Join-Path $env:RUNNER_TEMP 'clang_cl_asan_build_options.txt'
+          $shardCount = [int]$env:SHARD_COUNT
+          if ($shardCount -lt 1) { throw "SHARD_COUNT must be >= 1 (got $shardCount)" }
+
+          # GoogleTest reads the GTEST_TOTAL_SHARDS and GTEST_SHARD_INDEX env vars.
+          # Each ctest-launched test binary runs only its shard.
+          $env:GTEST_TOTAL_SHARDS = $shardCount
+
+          for ($i = 0; $i -lt $shardCount; $i++) {
+            Write-Host "=== Running test shard $($i + 1) of $shardCount ==="
+
+            $env:GTEST_SHARD_INDEX = $i
+
+            # '@' must be quoted so PowerShell does not treat it as the splat operator.
+            python $buildPy "@$optsFile" --test --test_parallel 4
+            if ($LASTEXITCODE -ne 0) { throw "Test shard $($i + 1) of $shardCount failed ($LASTEXITCODE)" }
+          }

@@ -268,7 +268,10 @@ def add_general_profiling_args(parser: argparse.ArgumentParser) -> None:
 def add_debugging_sanitizer_args(parser: argparse.ArgumentParser) -> None:
     """Adds arguments related to debugging, sanitizers, and compliance."""
     parser.add_argument(
-        "--enable_address_sanitizer", action="store_true", help="Enable Address Sanitizer (ASan) (Linux/macOS/Windows)."
+        "--enable_address_sanitizer",
+        action="store_true",
+        help="Enable Address Sanitizer (ASan) (Linux/macOS/Windows). With --use_clang_cl, requires a non-Debug "
+        "configuration and the dynamic MSVC runtime, and does not support --use_vcpkg.",
     )
 
 
@@ -1108,6 +1111,19 @@ def parse_arguments() -> argparse.Namespace:
                 parser.error("--use_clang_cl is only supported for native Windows builds.")
             if not (args.cmake_generator or "").startswith("Visual Studio"):
                 parser.error("--use_clang_cl requires a Visual Studio CMake generator.")
+            if args.enable_address_sanitizer:
+                if "Debug" in args.config:
+                    parser.error(
+                        "--use_clang_cl --enable_address_sanitizer does not support the Debug configuration because "
+                        "clang-cl rejects AddressSanitizer with the debug CRT. Use --config RelWithDebInfo."
+                    )
+                if args.enable_msvc_static_runtime:
+                    parser.error("--use_clang_cl --enable_address_sanitizer requires the dynamic MSVC runtime.")
+                if args.use_vcpkg:
+                    parser.error(
+                        "--use_clang_cl --enable_address_sanitizer does not support --use_vcpkg because the vcpkg "
+                        "AddressSanitizer triplets instrument dependencies for MSVC's AddressSanitizer runtime."
+                    )
         if hasattr(args, "msvc_toolset") and args.msvc_toolset:
             try:
                 # Extract major.minor version parts (e.g., "14.36")

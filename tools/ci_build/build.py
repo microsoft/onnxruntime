@@ -524,6 +524,12 @@ def generate_build_tree(
             cmake_args.append("-Donnxruntime_ENABLE_MEMLEAK_CHECKER=OFF")
         else:
             cmake_args.append("-Donnxruntime_ENABLE_MEMLEAK_CHECKER=ON")
+        # clang-cl links the ASan runtime of the LLVM that MSBuild selects, so CMake locates it and adds the sanitizer
+        # flags instead of this script.
+        cmake_args.append(
+            "-Donnxruntime_ENABLE_CLANG_CL_ADDRESS_SANITIZER="
+            + ("ON" if args.use_clang_cl and args.enable_address_sanitizer else "OFF")
+        )
 
         if args.use_winml:
             cmake_args.append("-Donnxruntime_BUILD_WINML_TESTS=" + ("OFF" if args.skip_winml_tests else "ON"))
@@ -1342,7 +1348,7 @@ def generate_build_tree(
                     cflags += ["/Ob0", "/Od", "/RTC1"]
                 elif config == "MinSizeRel":
                     cflags += ["/O1", "/Ob1", "/DNDEBUG"]
-                if args.enable_address_sanitizer:
+                if args.enable_address_sanitizer and not args.use_clang_cl:
                     cflags += ["/fsanitize=address"]
                 cxxflags = cflags.copy()
                 if not args.disable_exceptions:

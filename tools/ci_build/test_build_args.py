@@ -142,6 +142,62 @@ class BuildArgsTest(unittest.TestCase):
             ):
                 self._parse_clang_cl(*arguments, **kwargs)
 
+    def test_clang_cl_address_sanitizer_rejects_unsupported_builds(self):
+        for arguments in (
+            (),  # The default configuration is Debug.
+            ("--config", "RelWithDebInfo", "Debug"),
+            ("--config", "RelWithDebInfo", "--enable_msvc_static_runtime"),
+            ("--config", "RelWithDebInfo", "--use_vcpkg"),
+        ):
+            with self.subTest(arguments=arguments), mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+                self._parse_clang_cl("--enable_address_sanitizer", *arguments)
+
+    def _generate_windows_build_tree(self, *arguments: str) -> list[str]:
+        args = self._parse(
+            "--cmake_generator", "Visual Studio 17 2022", *arguments, platform_name="windows", machine="AMD64"
+        )
+        with (
+            tempfile.TemporaryDirectory() as build_dir,
+            mock.patch.object(build, "is_windows", return_value=True),
+            mock.patch.object(build, "is_linux", return_value=False),
+            mock.patch.object(build, "is_macOS", return_value=False),
+            mock.patch.object(build, "run_subprocess") as run,
+        ):
+            build.generate_build_tree(
+                cmake_path="cmake",
+                source_dir=str(Path(__file__).resolve().parents[2]),
+                build_dir=build_dir,
+                cuda_home="",
+                cudnn_home="",
+                nccl_home="",
+                tensorrt_home="",
+                migraphx_home="",
+                qnn_home="",
+                snpe_root="",
+                cann_home="",
+                path_to_protoc_exe="",
+                configs=args.config,
+                cmake_extra_defines=[],
+                args=args,
+                cmake_extra_args=[],
+            )
+        run.assert_called_once()
+        return run.call_args.args[0]
+
+    def test_clang_cl_address_sanitizer_is_configured_by_cmake(self):
+        for use_clang_cl in (True, False):
+            with self.subTest(use_clang_cl=use_clang_cl):
+                arguments = ["--config", "RelWithDebInfo", "--enable_address_sanitizer"]
+                if use_clang_cl:
+                    arguments.append("--use_clang_cl")
+                command = self._generate_windows_build_tree(*arguments)
+                cxx_flags = next(arg for arg in command if arg.startswith("-DCMAKE_CXX_FLAGS="))
+                # MSVC ASan keeps getting its flag from this script; CMake adds clang-cl's with its runtime.
+                self.assertEqual("/fsanitize=address" in cxx_flags.split(), not use_clang_cl)
+                self.assertIn(
+                    f"-Donnxruntime_ENABLE_CLANG_CL_ADDRESS_SANITIZER={'ON' if use_clang_cl else 'OFF'}", command
+                )
+
     def test_compiler_cache_defaults_to_ccache(self):
         args = self._parse("--use_cache", platform_name="linux")
         self.assertEqual(args.cache_tool, "ccache")

@@ -278,6 +278,9 @@ option(onnxruntime_DISABLE_EXTERNAL_INITIALIZERS "Don't allow models to load ext
 #The option has no effect on Windows.
 option(onnxruntime_USE_VALGRIND "Build with valgrind hacks" OFF)
 
+# build.py --use_clang_cl --enable_address_sanitizer sets this. Other compilers get AddressSanitizer flags from build.py.
+option(onnxruntime_ENABLE_CLANG_CL_ADDRESS_SANITIZER "Build with clang-cl AddressSanitizer (Windows x64)" OFF)
+
 # A special build option only used for gathering code coverage info
 option(onnxruntime_RUN_MODELTEST_IN_DEBUG_MODE "Run model tests even in debug mode" OFF)
 
@@ -383,6 +386,10 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_COMPILER_FRONTEND_VARIAN
   endif()
 endif()
 include(onnxruntime_msvc_runtime.cmake)
+include(onnxruntime_clang_cl_sanitizers.cmake)
+if(onnxruntime_ENABLE_CLANG_CL_ADDRESS_SANITIZER)
+  onnxruntime_configure_clang_cl_address_sanitizer()
+endif()
 
 # OneCore builds link the Windows umbrella libraries (onecoreuap.lib, onecoreuap_apiset.lib) instead of CMake's default
 # MSVC system libraries. build.py --enable_wcos selects them via wcos_rules_override.cmake and gdk_toolchain.cmake sets

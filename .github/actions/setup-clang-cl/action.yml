@@ -1,0 +1,147 @@
+name: 'Setup clang-cl'
+description: >-
+  Adds the Visual Studio 2022 clang-cl components (the 'ClangCL' platform toolset that build.py --use_clang_cl selects)
+  when they are missing, optionally points the toolset at a pinned LLVM release, and verifies the toolchain. Run it
+  after locate-vcvarsall-and-setup-env, whose PATH changes decide which CMake build.py uses. Sets CLANG_CL_VS_INSTANCE
+  for CMAKE_GENERATOR_INSTANCE, and LLVMInstallDir and LLVMToolsVersion when llvm-version is set.
+inputs:
+  llvm-version:
+    description: >-
+      LLVM release (for example 22.1.8) to use instead of the clang-cl that Visual Studio bundles. Empty uses the
+      bundled clang-cl.
+    required: false
+    default: ''
+  llvm-sha256:
+    description: 'SHA-256 of the clang+llvm-<llvm-version>-x86_64-pc-windows-msvc.tar.xz release archive.'
+    required: false
+    default: ''
+runs:
+  using: "composite"
+  steps:
+    # The 'ClangCL' toolset is an optional Visual Studio component that the runner image does not include yet. Add it to
+    # the Visual Studio 2022 instance when it is missing; this is a no-op on an image that provides it.
+    - name: Install Visual Studio 2022 ClangCL toolset
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+
+        $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+        $components = @(
+          'Microsoft.VisualStudio.Component.VC.Llvm.Clang'         # C++ Clang Compiler for Windows
+          'Microsoft.VisualStudio.Component.VC.Llvm.ClangToolset'  # MSBuild support for LLVM (clang-cl) toolset
+        )
+        $existing = & $vswhere -products * -version '[17.0,18.0)' -requires $components -property installationPath |
+          Select-Object -First 1
+        if ($existing) {
+          Write-Host "Visual Studio 2022 at '$existing' already has the clang-cl components."
+        } else {
+          $vsPath = & $vswhere -products * -version '[17.0,18.0)' -requires 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64' -property installationPath |
+            Select-Object -First 1
+          if (-not $vsPath) { throw 'No Visual Studio 2022 instance with the x64 C++ tools was found.' }
+          $principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+          if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            throw ('Adding the clang-cl components requires an elevated runner. Add these Visual Studio components ' +
+              "to the runner image instead: $($components -join ', ').")
+          }
+
+          $installer = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\setup.exe'
+          $installArgs = @('modify', '--installPath', "`"$vsPath`"", '--quiet', '--norestart', '--nocache')
+          $installArgs += $components | ForEach-Object { '--add', $_ }
+          Write-Host "Adding $($components -join ', ') to Visual Studio 2022 at '$vsPath'"
+          $process = Start-Process -FilePath $installer -ArgumentList $installArgs -Wait -PassThru
+          # 3010: installed, restart required. The new toolset is usable without a restart.
+          if ($process.ExitCode -notin 0, 3010) {
+            $log = Get-ChildItem -Path $env:TEMP -Filter 'dd_setup_*.log' -ErrorAction SilentlyContinue |
+              Sort-Object LastWriteTime | Select-Object -Last 1
+            if ($log) {
+              Write-Host "::group::$($log.Name)"
+              Get-Content -LiteralPath $log.FullName -Tail 100
+              Write-Host '::endgroup::'
+            }
+            throw "The Visual Studio installer failed with exit code $($process.ExitCode)."
+          }
+        }
+
+    - name: Install LLVM ${{ inputs.llvm-version }}
+      if: inputs.llvm-version != ''
+      shell: pwsh
+      env:
+        LLVM_VERSION: ${{ inputs.llvm-version }}
+        LLVM_SHA256: ${{ inputs.llvm-sha256 }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+
+        if (-not $env:LLVM_SHA256) { throw 'llvm-sha256 is required when llvm-version is set.' }
+        $archiveName = "clang+llvm-$env:LLVM_VERSION-x86_64-pc-windows-msvc.tar.xz"
+        $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$env:LLVM_VERSION/$archiveName"
+        $archive = Join-Path $env:RUNNER_TEMP $archiveName
+        $llvmDir = Join-Path $env:RUNNER_TEMP "llvm-$env:LLVM_VERSION"
+
+        Write-Host "Downloading $url"
+        $ProgressPreference = 'SilentlyContinue'  # The progress bar slows Invoke-WebRequest down considerably.
+        Invoke-WebRequest -Uri $url -OutFile $archive
+        $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+        if ($hash -ne $env:LLVM_SHA256) { throw "SHA-256 of $archiveName is $hash, expected $env:LLVM_SHA256." }
+
+        # Use the Windows tar: a GNU tar from Git can precede it on PATH and treats 'C:' in paths as a remote host.
+        New-Item -ItemType Directory -Force -Path $llvmDir | Out-Null
+        & (Join-Path $env:SystemRoot 'System32\tar.exe') -xf $archive -C $llvmDir --strip-components=1
+        if ($LASTEXITCODE -ne 0) { throw "Extracting $archiveName failed ($LASTEXITCODE)." }
+        Remove-Item -LiteralPath $archive
+
+        # The ClangCL toolset uses the LLVM that these MSBuild properties select, and MSBuild reads them from the
+        # environment.
+        "LLVMInstallDir=$llvmDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        "LLVMToolsVersion=$env:LLVM_VERSION" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+    - name: Verify Visual Studio 2022 ClangCL toolset
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+
+        $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+        $requiredComponents = @(
+          'Microsoft.VisualStudio.Component.VC.Llvm.Clang'         # C++ Clang Compiler for Windows
+          'Microsoft.VisualStudio.Component.VC.Llvm.ClangToolset'  # MSBuild support for LLVM (clang-cl) toolset
+        )
+
+        # The 'Visual Studio 17 2022' CMake generator uses a VS 2022 instance, so check that version range
+        # rather than '-latest', which can resolve to a newer Visual Studio.
+        $vsPath = & $vswhere -products * -version '[17.0,18.0)' -requires $requiredComponents -property installationPath |
+          Select-Object -First 1
+        if (-not $vsPath) {
+          Write-Host '::group::Installed Visual Studio instances'
+          & $vswhere -all -products * -format text
+          Write-Host '::endgroup::'
+          throw ("No Visual Studio 2022 instance with the clang-cl components was found after the install step. " +
+            "Expected these Visual Studio components: $($requiredComponents -join ', ').")
+        }
+
+        $llvmDir = if ($env:LLVMInstallDir) { $env:LLVMInstallDir } else { Join-Path $vsPath 'VC\Tools\Llvm\x64' }
+        $clangCl = Join-Path $llvmDir 'bin\clang-cl.exe'
+        $toolsetDir = Join-Path $vsPath 'MSBuild\Microsoft\VC\v170\Platforms\x64\PlatformToolsets\ClangCL'
+        foreach ($required in @($clangCl, $toolsetDir)) {
+          if (-not (Test-Path $required)) {
+            throw "The clang-cl toolchain is missing '$required'."
+          }
+        }
+
+        Write-Host "Using Visual Studio 2022 at: $vsPath"
+        Write-Host "Using clang-cl at: $clangCl"
+        & $clangCl --version
+        if ($LASTEXITCODE -ne 0) { throw "clang-cl --version failed ($LASTEXITCODE)" }
+
+        # clang-cl builds select the MSVC linker via CMAKE_LINKER_TYPE, which needs CMake 3.29 or newer. Check the
+        # cmake that build.py resolves from PATH; Visual Studio's bundled CMake can precede the pinned one.
+        $cmake = (Get-Command cmake -ErrorAction Stop).Source
+        $cmakeVersionLine = & $cmake --version | Select-Object -First 1
+        if ($cmakeVersionLine -notmatch '(\d+)\.(\d+)\.(\d+)') { throw "Could not parse '$cmakeVersionLine' from $cmake." }
+        $cmakeVersion = [version]"$($Matches[1]).$($Matches[2]).$($Matches[3])"
+        Write-Host "Using CMake $cmakeVersion at: $cmake"
+        if ($cmakeVersion -lt [version]'3.29.0') {
+          throw "Building with clang-cl requires CMake 3.29 or newer, but '$cmake' is $cmakeVersion."
+        }
+
+        # Pin CMake to the instance verified above. Otherwise the 'Visual Studio 17 2022' generator picks its own
+        # instance, which may lack the ClangCL toolset when several VS 2022 instances are installed.
+        "CLANG_CL_VS_INSTANCE=$($vsPath -replace '\\', '/')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
