@@ -126,11 +126,7 @@
     "./ort-wasm-simd-threaded.mjs": "./dist/ort-wasm-simd-threaded.mjs",
     "./ort-wasm-simd-threaded.jsep.mjs": "./dist/ort-wasm-simd-threaded.jsep.mjs",
     "./ort-wasm-simd-threaded.jspi.mjs": "./dist/ort-wasm-simd-threaded.jspi.mjs",
-    "./ort-wasm-simd-threaded.asyncify.mjs": "./dist/ort-wasm-simd-threaded.asyncify.mjs",
-    "./ort-wasm-worker-wasm.min.mjs": "./dist/ort-wasm-worker-wasm.min.mjs",
-    "./ort-wasm-worker-jsep.min.mjs": "./dist/ort-wasm-worker-jsep.min.mjs",
-    "./ort-wasm-worker-webgpu.min.mjs": "./dist/ort-wasm-worker-webgpu.min.mjs",
-    "./ort-wasm-worker-jspi.min.mjs": "./dist/ort-wasm-worker-jspi.min.mjs"
+    "./ort-wasm-simd-threaded.asyncify.mjs": "./dist/ort-wasm-simd-threaded.asyncify.mjs"
   },
   "types": "./types.d.ts",
   "description": "A Javascript library for running ONNX models on browsers"
