@@ -25,40 +25,6 @@ namespace onnxruntime {
 namespace contrib {
 namespace webgpu {
 
-// WGSL helper function for normalizing on-device indirect dispatch dims.
-// Shared by CopyKVCacheProgram and SplitPackedQKVWithRotaryEmbeddingAndCopyKVProgram.
-// Mirrors ProgramManager::NormalizeDispatchGroupSize three tiers:
-//   1) direct (x, y, z) write when every dim is within the spec limit (65535);
-//   2) 2D sqrt collapse when the product fits a square layout;
-//   3) 3D cbrt collapse otherwise.
-// Consumers are unaffected by the chosen layout: ShaderHelper flattens
-// workgroup_id (x, y, z) into a single linear workgroup_idx.
-// Caller contract: must register a storage output named exactly
-// `indirect_buffer` of array<u32> with at least 3 elements.
-constexpr const char kPopulateIndirectDispatchBufferFn[] = R"(
-fn populate_indirect_dispatch_buffer(x: u32, y: u32, z: u32) {
-  let limit = 65535u;  // WebGPU spec maxComputeWorkgroupsPerDimension
-  if (x <= limit && y <= limit && z <= limit) {
-    indirect_buffer[0] = x;
-    indirect_buffer[1] = y;
-    indirect_buffer[2] = z;
-    return;
-  }
-  let size = f32(x) * f32(y) * f32(z);
-  let dispatch_avg_2d = u32(ceil(sqrt(size)));
-  if (dispatch_avg_2d <= limit) {
-    indirect_buffer[0] = dispatch_avg_2d;
-    indirect_buffer[1] = dispatch_avg_2d;
-    indirect_buffer[2] = 1u;
-    return;
-  }
-  let dispatch_avg_3d = u32(ceil(pow(size, 1.0 / 3.0)));
-  indirect_buffer[0] = dispatch_avg_3d;
-  indirect_buffer[1] = dispatch_avg_3d;
-  indirect_buffer[2] = dispatch_avg_3d;
-}
-)";
-
 constexpr int SelectDensePrefillMaxKStep(bool use_shm_path, bool is_fp16, int head_size, bool is_nvidia = false) {
   if (!use_shm_path || is_nvidia) {
     return 16;
@@ -304,12 +270,14 @@ FlashAttentionProgram::FlashAttentionProgram(const std::string& kernel_name,
 }
 
 Status SplitPackedQKVWithRotaryEmbeddingAndCopyKVProgram::GenerateShaderCode(ShaderHelper& sh) const {
+  const ShaderVariableHelper* indirect_buffer = nullptr;
+  const ShaderVariableHelper* total_sequence_length_input = nullptr;
   const auto& packed_qkv = sh.AddInput("packed_qkv", ShaderUsage::UseUniform);
   const auto& seqlens = sh.AddInput("seqlens", ShaderUsage::UseUniform);
   const auto& cos_cache = sh.AddInput("cos_cache", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
   const auto& sin_cache = sh.AddInput("sin_cache", ShaderUsage::UseUniform);
   if (prepare_indirect_dispatch_) {
-    sh.AddInput("total_sequence_length_input", ShaderUsage::None);
+    total_sequence_length_input = &sh.AddInput("total_sequence_length_input", ShaderUsage::None);
   }
 
   const auto& query = sh.AddOutput("query", ShaderUsage::UseUniform);
@@ -317,7 +285,7 @@ Status SplitPackedQKVWithRotaryEmbeddingAndCopyKVProgram::GenerateShaderCode(Sha
   const auto& present_value = sh.AddOutput("present_value", ShaderUsage::UseUniform);
 
   if (prepare_indirect_dispatch_) {
-    sh.AddOutput("indirect_buffer", ShaderUsage::None);
+    indirect_buffer = &sh.AddOutput("indirect_buffer", ShaderUsage::None);
   }
 
   return WGSL_TEMPLATE_APPLY(sh, "bert/split_packed_qkv_with_rotary_embedding_and_copykv.wgsl.template",
@@ -326,15 +294,20 @@ Status SplitPackedQKVWithRotaryEmbeddingAndCopyKVProgram::GenerateShaderCode(Sha
                              WGSL_TEMPLATE_PARAMETER(prepare_indirect_dispatch, prepare_indirect_dispatch_),
                              WGSL_TEMPLATE_PARAMETER(use_multi_rotary_cache_concat, multi_rotary_cache_concat_offset_ > 0),
                              WGSL_TEMPLATE_VARIABLE(cos_cache, cos_cache),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(indirect_buffer, indirect_buffer),
                              WGSL_TEMPLATE_VARIABLE(packed_qkv, packed_qkv),
                              WGSL_TEMPLATE_VARIABLE(present_key, present_key),
                              WGSL_TEMPLATE_VARIABLE(present_value, present_value),
                              WGSL_TEMPLATE_VARIABLE(query, query),
                              WGSL_TEMPLATE_VARIABLE(seqlens, seqlens),
-                             WGSL_TEMPLATE_VARIABLE(sin_cache, sin_cache));
+                             WGSL_TEMPLATE_VARIABLE(sin_cache, sin_cache),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(total_sequence_length_input, total_sequence_length_input));
 }
 
 Status CopyKVCacheProgram::GenerateShaderCode(ShaderHelper& shader) const {
+  const ShaderVariableHelper* indirect_buffer = nullptr;
+  const ShaderVariableHelper* seqlen_k = nullptr;
+  const ShaderVariableHelper* total_sequence_length_input = nullptr;
   // Expectations are
   //    qkv have same number of heads and hidden dimension (head size).
   //    qkv are in BSNH format.
@@ -349,7 +322,6 @@ Status CopyKVCacheProgram::GenerateShaderCode(ShaderHelper& shader) const {
   const auto& present_key = shader.AddOutput("present_key", ShaderUsage::UseUniform | ShaderUsage::UseIndicesTypeAlias);
   const auto& present_value = shader.AddOutput("present_value", ShaderUsage::UseUniform);
   const auto& copy_kv_shape = shader.AddIndices("copy_kv_shape");
-  const ShaderVariableHelper* seqlen_k = nullptr;
   if (use_seqlen_k_) {
     seqlen_k = &shader.AddInput("seqlen_k", ShaderUsage::None);
   }
@@ -358,8 +330,8 @@ Status CopyKVCacheProgram::GenerateShaderCode(ShaderHelper& shader) const {
   // total sequence length across the batch (from GQA input #6); using it for
   // dispatch sizing covers right-padded batches where batch 0 is not the max.
   if (prepare_indirect_dispatch_) {
-    shader.AddInput("total_sequence_length_input", ShaderUsage::None);
-    shader.AddOutput("indirect_buffer", ShaderUsage::None);
+    total_sequence_length_input = &shader.AddInput("total_sequence_length_input", ShaderUsage::None);
+    indirect_buffer = &shader.AddOutput("indirect_buffer", ShaderUsage::None);
   }
 
   shader.MainFunctionBody() << shader.GuardAgainstOutOfBoundsWorkgroupSizes("uniforms.copy_size")
@@ -379,9 +351,10 @@ Status CopyKVCacheProgram::GenerateShaderCode(ShaderHelper& shader) const {
 
   // Add indirect dispatch logic for thread 0
   if (prepare_indirect_dispatch_) {
-    shader.AdditionalImplementation() << kPopulateIndirectDispatchBufferFn;
+    ORT_RETURN_IF_ERROR(WGSL_TEMPLATE_APPLY(shader, "bert/indirect_dispatch_common.wgsl.template",
+                                            WGSL_TEMPLATE_OPTIONAL_VARIABLE(indirect_buffer, indirect_buffer)));
     shader.MainFunctionBody() << "  if (global_idx == 0u) {\n"
-                              << "    let raw_global_total_seq_length = total_sequence_length_input[0];\n"
+                              << "    let raw_global_total_seq_length = " << total_sequence_length_input->GetByOffset("0") << ";\n"
                               << "    let global_total_seq_length = min(u32(max(raw_global_total_seq_length, 0)), uniforms.present_sequence_length);\n"
                               << "    let num_total_seq_length_tile = (global_total_seq_length + uniforms.tile_size - 1u) / uniforms.tile_size;\n"
                               << "    populate_indirect_dispatch_buffer(num_total_seq_length_tile, uniforms.num_heads * uniforms.num_q_tiles, uniforms.batch_size);\n"
@@ -418,11 +391,12 @@ Status CopyKVCacheProgram::GenerateShaderCode(ShaderHelper& shader) const {
 }
 
 Status PrepareIndirectDispatchProgram::GenerateShaderCode(ShaderHelper& shader) const {
-  shader.AddInput("total_sequence_length_input", ShaderUsage::None);
-  shader.AddOutput("indirect_buffer", ShaderUsage::None);
-  shader.AdditionalImplementation() << kPopulateIndirectDispatchBufferFn;
+  const auto& total_sequence_length_input_var = shader.AddInput("total_sequence_length_input", ShaderUsage::None);
+  const auto& indirect_buffer = shader.AddOutput("indirect_buffer", ShaderUsage::None);
+  ORT_RETURN_IF_ERROR(WGSL_TEMPLATE_APPLY(shader, "bert/indirect_dispatch_common.wgsl.template",
+                                          WGSL_TEMPLATE_VARIABLE(indirect_buffer, indirect_buffer)));
   shader.MainFunctionBody()
-      << "  let raw_global_total_seq_length = total_sequence_length_input[0];\n"
+      << "  let raw_global_total_seq_length = " << total_sequence_length_input_var.GetByOffset("0") << ";\n"
       << "  let global_total_seq_length = min(u32(max(raw_global_total_seq_length, 0)), uniforms.present_sequence_length);\n"
       << "  let num_total_seq_length_tile = (global_total_seq_length + uniforms.tile_size - 1u) / uniforms.tile_size;\n"
       << "  populate_indirect_dispatch_buffer(num_total_seq_length_tile, uniforms.num_heads * uniforms.num_q_tiles, uniforms.batch_size);\n";
@@ -587,6 +561,7 @@ Status FlashAttentionProgram::GenerateShaderCode(ShaderHelper& shader) const {
 }
 
 Status FlashAttentionPagedPrefillProgram::GenerateShaderCode(ShaderHelper& shader) const {
+  const ShaderVariableHelper* cumulative_seqlens_q = nullptr;
   // q / key_cache / value_cache / output are addressed via getByOffset /
   // setByOffset so tensors larger than maxStorageBufferBindingSize (128 MiB
   // on most adapters) transparently work when the framework splits them
@@ -595,18 +570,19 @@ Status FlashAttentionPagedPrefillProgram::GenerateShaderCode(ShaderHelper& shade
   const auto& key_cache = shader.AddInput("key_cache", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
   const auto& value_cache = shader.AddInput("value_cache", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
   const auto& block_table = shader.AddInput("block_table", ShaderUsage::UseUniform);
-  shader.AddInput("seqlens_k", ShaderUsage::None);
-  shader.AddInput("seqlens_q", ShaderUsage::None);
+  const auto& seqlens_k = shader.AddInput("seqlens_k", ShaderUsage::None);
+  const auto& seqlens_q = shader.AddInput("seqlens_q", ShaderUsage::None);
   if (q_varlen_) {
     // Optional per-batch running Q-token offsets (size batch_size + 1). Used
     // by the shader to compute q_row = cumulative_seqlens_q[batch] + q_idx
     // when Q arrives already-packed (no BSNH padding).
-    shader.AddInput("cumulative_seqlens_q", ShaderUsage::None);
+    cumulative_seqlens_q = &shader.AddInput("cumulative_seqlens_q", ShaderUsage::None);
   }
   const auto& output = shader.AddOutput("output", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
 
+  const ShaderVariableHelper* metadata = nullptr;
   if (split_k_) {
-    shader.AddOutput("metadata", ShaderUsage::UseValueTypeAlias);
+    metadata = &shader.AddOutput("metadata", ShaderUsage::UseValueTypeAlias);
   }
   return WGSL_TEMPLATE_APPLY(shader, "bert/flash_attention_paged_prefill.wgsl.template",
                              WGSL_TEMPLATE_PARAMETER(is_unidirectional, is_unidirectional_),
@@ -619,19 +595,23 @@ Status FlashAttentionPagedPrefillProgram::GenerateShaderCode(ShaderHelper& shade
                              WGSL_TEMPLATE_PARAMETER(split_k, split_k_),
                              WGSL_TEMPLATE_PARAMETER(threads_per_row_param, threads_per_row_),
                              WGSL_TEMPLATE_VARIABLE(block_table, block_table),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(cumulative_seqlens_q, cumulative_seqlens_q),
                              WGSL_TEMPLATE_VARIABLE(key_cache, key_cache),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(metadata, metadata),
                              WGSL_TEMPLATE_VARIABLE(output, output),
                              WGSL_TEMPLATE_VARIABLE(q, q),
+                             WGSL_TEMPLATE_VARIABLE(seqlens_k, seqlens_k),
+                             WGSL_TEMPLATE_VARIABLE(seqlens_q, seqlens_q),
                              WGSL_TEMPLATE_VARIABLE(value_cache, value_cache));
 }
 
 Status FlashAttentionPagedPrefillSubgroupMatrixProgram::GenerateShaderCode(ShaderHelper& shader) const {
-  shader.AddInput("q", ShaderUsage::None);
-  shader.AddInput("key_cache", ShaderUsage::None);
-  shader.AddInput("value_cache", ShaderUsage::None);
+  const auto& q = shader.AddInput("q", ShaderUsage::None);
+  const auto& key_cache = shader.AddInput("key_cache", ShaderUsage::None);
+  const auto& value_cache = shader.AddInput("value_cache", ShaderUsage::None);
   const auto& block_table = shader.AddInput("block_table", ShaderUsage::UseUniform);
-  shader.AddInput("seqlens_k", ShaderUsage::None);
-  shader.AddInput("seqlens_q", ShaderUsage::None);
+  const auto& seqlens_k = shader.AddInput("seqlens_k", ShaderUsage::None);
+  const auto& seqlens_q = shader.AddInput("seqlens_q", ShaderUsage::None);
   const auto& output = shader.AddOutput("output", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
   return WGSL_TEMPLATE_APPLY(shader, "bert/flash_attention_prefill_subgroup_matrix_tiled.wgsl.template",
                              WGSL_TEMPLATE_PARAMETER(has_local_window, has_local_window_),
@@ -647,18 +627,25 @@ Status FlashAttentionPagedPrefillSubgroupMatrixProgram::GenerateShaderCode(Shade
                              WGSL_TEMPLATE_PARAMETER(use_seqlen_k, true),
                              WGSL_TEMPLATE_PARAMETER(use_seqlens_q, true),
                              WGSL_TEMPLATE_VARIABLE(block_table, block_table),
-                             WGSL_TEMPLATE_VARIABLE(output, output));
+                             WGSL_TEMPLATE_VARIABLE(key_cache, key_cache),
+                             WGSL_TEMPLATE_VARIABLE(output, output),
+                             WGSL_TEMPLATE_VARIABLE(q, q),
+                             WGSL_TEMPLATE_VARIABLE(seqlens_k, seqlens_k),
+                             WGSL_TEMPLATE_VARIABLE(seqlens_q, seqlens_q),
+                             WGSL_TEMPLATE_VARIABLE(value_cache, value_cache));
 }
 
 Status FlashAttentionPrefillSubgroupMatrixProgram::GenerateShaderCode(ShaderHelper& shader) const {
-  shader.AddInput("q", ShaderUsage::None);
-  shader.AddInput("key_cache", ShaderUsage::None);
-  shader.AddInput("value_cache", ShaderUsage::None);
+  const auto& q = shader.AddInput("q", ShaderUsage::None);
+  const auto& key_cache = shader.AddInput("key_cache", ShaderUsage::None);
+  const auto& value_cache = shader.AddInput("value_cache", ShaderUsage::None);
+  const ShaderVariableHelper* seqlens_k = nullptr;
   if (use_seqlen_k_) {
-    shader.AddInput("seqlens_k", ShaderUsage::None);
+    seqlens_k = &shader.AddInput("seqlens_k", ShaderUsage::None);
   }
+  const ShaderVariableHelper* seqlens_q = nullptr;
   if (use_seqlens_q_) {
-    shader.AddInput("seqlens_q", ShaderUsage::None);
+    seqlens_q = &shader.AddInput("seqlens_q", ShaderUsage::None);
   }
   const auto& output = shader.AddOutput("output", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
   return WGSL_TEMPLATE_APPLY(shader, "bert/flash_attention_prefill_subgroup_matrix_tiled.wgsl.template",
@@ -675,7 +662,12 @@ Status FlashAttentionPrefillSubgroupMatrixProgram::GenerateShaderCode(ShaderHelp
                              WGSL_TEMPLATE_PARAMETER(use_seqlen_k, use_seqlen_k_),
                              WGSL_TEMPLATE_PARAMETER(use_seqlens_q, use_seqlens_q_),
                              WGSL_TEMPLATE_OPTIONAL_VARIABLE(block_table, nullptr),
-                             WGSL_TEMPLATE_VARIABLE(output, output));
+                             WGSL_TEMPLATE_VARIABLE(key_cache, key_cache),
+                             WGSL_TEMPLATE_VARIABLE(output, output),
+                             WGSL_TEMPLATE_VARIABLE(q, q),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(seqlens_k, seqlens_k),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(seqlens_q, seqlens_q),
+                             WGSL_TEMPLATE_VARIABLE(value_cache, value_cache));
 }
 
 Status ComputeFlashAttentionPagedDecodeVxReduce(onnxruntime::webgpu::ComputeContext& context,
@@ -1068,11 +1060,12 @@ Status FlashAttentionDecodeQKVProgram::GenerateShaderCode(ShaderHelper& shader) 
   if (use_seqlens_q_) {
     seqlens_q = &shader.AddInput("seqlens_q", ShaderUsage::None);
   }
+  const ShaderVariableHelper* total_sequence_length_input = nullptr;
   if (use_indirect_dispatch_) {
     // Global max total sequence length across batches (from GQA input #6).
     // Used in indirect-dispatch mode for the workgroup_idx slicing so that
     // batch 0's per-batch length cannot undersize the dispatch grid.
-    shader.AddInput("total_sequence_length_input", ShaderUsage::None);
+    total_sequence_length_input = &shader.AddInput("total_sequence_length_input", ShaderUsage::None);
   }
   const ShaderVariableHelper* attention_bias = nullptr;
   if (has_attention_bias_) {
@@ -1110,25 +1103,30 @@ Status FlashAttentionDecodeQKVProgram::GenerateShaderCode(ShaderHelper& shader) 
                              WGSL_TEMPLATE_VARIABLE(present_value, present_value),
                              WGSL_TEMPLATE_VARIABLE(q, q),
                              WGSL_TEMPLATE_OPTIONAL_VARIABLE(seqlens_k, seqlens_k),
-                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(seqlens_q, seqlens_q));
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(seqlens_q, seqlens_q),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(total_sequence_length_input, total_sequence_length_input));
 }
 
 Status FlashAttentionPagedDecodeQKVProgram::GenerateShaderCode(ShaderHelper& shader) const {
+  const ShaderVariableHelper* attention_bias = nullptr;
+  const ShaderVariableHelper* seqlens_k = nullptr;
+  const ShaderVariableHelper* seqlens_q = nullptr;
+  const ShaderVariableHelper* total_sequence_length_input = nullptr;
   const auto& q = shader.AddInput("q", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
   const auto& present_key = shader.AddInput("present_key", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
   const auto& present_value = shader.AddInput("present_value", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
   const auto& block_table = shader.AddInput("block_table", ShaderUsage::UseUniform);
   if (use_seqlen_k_) {
-    shader.AddInput("seqlens_k", ShaderUsage::None);
+    seqlens_k = &shader.AddInput("seqlens_k", ShaderUsage::None);
   }
   if (use_seqlens_q_) {
-    shader.AddInput("seqlens_q", ShaderUsage::None);
+    seqlens_q = &shader.AddInput("seqlens_q", ShaderUsage::None);
   }
   if (use_indirect_dispatch_) {
-    shader.AddInput("total_sequence_length_input", ShaderUsage::None);
+    total_sequence_length_input = &shader.AddInput("total_sequence_length_input", ShaderUsage::None);
   }
   if (has_attention_bias_) {
-    shader.AddInput("attention_bias", ShaderUsage::UseUniform);
+    attention_bias = &shader.AddInput("attention_bias", ShaderUsage::UseUniform);
   }
   const auto& out_split_vx = shader.AddOutput("out_split_vx", ShaderUsage::UseUniform);
   const auto& metadata = shader.AddOutput("metadata", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
@@ -1150,12 +1148,16 @@ Status FlashAttentionPagedDecodeQKVProgram::GenerateShaderCode(ShaderHelper& sha
                              WGSL_TEMPLATE_PARAMETER(use_seqlen_k, use_seqlen_k_),
                              WGSL_TEMPLATE_PARAMETER(use_seqlens_q, use_seqlens_q_),
                              WGSL_TEMPLATE_PARAMETER(v_head_size_vec, head_size_vec_),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(attention_bias, attention_bias),
                              WGSL_TEMPLATE_VARIABLE(block_table, block_table),
                              WGSL_TEMPLATE_VARIABLE(metadata, metadata),
                              WGSL_TEMPLATE_VARIABLE(out_split_vx, out_split_vx),
                              WGSL_TEMPLATE_VARIABLE(present_key, present_key),
                              WGSL_TEMPLATE_VARIABLE(present_value, present_value),
-                             WGSL_TEMPLATE_VARIABLE(q, q));
+                             WGSL_TEMPLATE_VARIABLE(q, q),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(seqlens_k, seqlens_k),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(seqlens_q, seqlens_q),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(total_sequence_length_input, total_sequence_length_input));
 }
 
 Status ComputeFlashAttentionDecodeQKV(onnxruntime::webgpu::ComputeContext& context, const Tensor* Q,
@@ -1329,13 +1331,15 @@ Status ComputeFlashAttentionPagedDecodeQKV(onnxruntime::webgpu::ComputeContext& 
 }
 
 Status FlashAttentionDecodeVxReduceProgram::GenerateShaderCode(ShaderHelper& shader) const {
+  const ShaderVariableHelper* head_sink = nullptr;
+  const ShaderVariableHelper* seqlens_k = nullptr;
   const auto& input = shader.AddInput("input", ShaderUsage::UseUniform);
   const auto& metadata = shader.AddInput("metadata", ShaderUsage::UseUniform);
   if (use_seqlen_k_) {
-    shader.AddInput("seqlens_k", ShaderUsage::None);
+    seqlens_k = &shader.AddInput("seqlens_k", ShaderUsage::None);
   }
   if (has_head_sink_) {
-    shader.AddInput("head_sink", ShaderUsage::UseUniform);
+    head_sink = &shader.AddInput("head_sink", ShaderUsage::UseUniform);
   }
   const auto& output = shader.AddOutput("output", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
 
@@ -1345,19 +1349,23 @@ Status FlashAttentionDecodeVxReduceProgram::GenerateShaderCode(ShaderHelper& sha
                              WGSL_TEMPLATE_PARAMETER(seq_tile_size, seq_tile_size_),
                              WGSL_TEMPLATE_PARAMETER(tile_size, tile_size_),
                              WGSL_TEMPLATE_PARAMETER(use_seqlen_k, use_seqlen_k_),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(head_sink, head_sink),
                              WGSL_TEMPLATE_VARIABLE(input, input),
                              WGSL_TEMPLATE_VARIABLE(metadata, metadata),
-                             WGSL_TEMPLATE_VARIABLE(output, output));
+                             WGSL_TEMPLATE_VARIABLE(output, output),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(seqlens_k, seqlens_k));
 }
 
 Status FlashAttentionPagedDecodeVxReduceProgram::GenerateShaderCode(ShaderHelper& shader) const {
+  const ShaderVariableHelper* head_sink = nullptr;
+  const ShaderVariableHelper* seqlens_k = nullptr;
   const auto& input = shader.AddInput("input", ShaderUsage::UseUniform);
   const auto& metadata = shader.AddInput("metadata", ShaderUsage::UseUniform);
   if (use_seqlen_k_) {
-    shader.AddInput("seqlens_k", ShaderUsage::None);
+    seqlens_k = &shader.AddInput("seqlens_k", ShaderUsage::None);
   }
   if (has_head_sink_) {
-    shader.AddInput("head_sink", ShaderUsage::UseUniform);
+    head_sink = &shader.AddInput("head_sink", ShaderUsage::UseUniform);
   }
   const auto& output = shader.AddOutput("output", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
 
@@ -1366,9 +1374,11 @@ Status FlashAttentionPagedDecodeVxReduceProgram::GenerateShaderCode(ShaderHelper
                              WGSL_TEMPLATE_PARAMETER(m_tile, m_tile_),
                              WGSL_TEMPLATE_PARAMETER(tile_size, tile_size_),
                              WGSL_TEMPLATE_PARAMETER(use_seqlen_k, use_seqlen_k_),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(head_sink, head_sink),
                              WGSL_TEMPLATE_VARIABLE(input, input),
                              WGSL_TEMPLATE_VARIABLE(metadata, metadata),
-                             WGSL_TEMPLATE_VARIABLE(output, output));
+                             WGSL_TEMPLATE_VARIABLE(output, output),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(seqlens_k, seqlens_k));
 }
 
 constexpr uint32_t kDecodeMatrixKeyTile = 64u;
@@ -1388,28 +1398,28 @@ bool FlashAttentionDecodeMatrixFitsDeviceLimits(uint32_t valid_rows, const wgpu:
 }
 
 Status PrepareDenseDecodeMatrixDispatchProgram::GenerateShaderCode(ShaderHelper& shader) const {
-  shader.AddInput("seqlens_k", ShaderUsage::None);
-  shader.AddInput("total_seqlen", ShaderUsage::None);
-  shader.AddOutput("indirect_buffer", ShaderUsage::None);
-  shader.AddOutput("split_range", ShaderUsage::None);
-  shader.AdditionalImplementation() << kPopulateIndirectDispatchBufferFn;
-  shader.MainFunctionBody() << R"(
-    let limit = min(u32(max(total_seqlen[0], 0)), uniforms.cache_capacity);
-    let length = min(u32(max(seqlens_k[0], 0)) + 1u, limit);
-    let first_key = select(0u, length - min(length, uniforms.local_window_size), uniforms.local_window_size > 0u);
-    let first_split = first_key / uniforms.chunk;
-    let live_splits = (length + uniforms.chunk - 1u) / uniforms.chunk - first_split;
-    split_range[0] = length;
-    split_range[1] = first_split;
-    split_range[2] = live_splits;
-    populate_indirect_dispatch_buffer(live_splits * uniforms.kv_num_heads, 1u, 1u);
-  )";
+  const auto& seqlens_k = shader.AddInput("seqlens_k", ShaderUsage::None);
+  const auto& total_seqlen = shader.AddInput("total_seqlen", ShaderUsage::None);
+  const auto& indirect_buffer = shader.AddOutput("indirect_buffer", ShaderUsage::None);
+  const auto& split_range = shader.AddOutput("split_range", ShaderUsage::None);
+  ORT_RETURN_IF_ERROR(WGSL_TEMPLATE_APPLY(shader, "bert/indirect_dispatch_common.wgsl.template",
+                                          WGSL_TEMPLATE_VARIABLE(indirect_buffer, indirect_buffer)));
+  shader.MainFunctionBody()
+      << "    let limit = min(u32(max(" << total_seqlen.GetByOffset("0u") << ", 0)), uniforms.cache_capacity);\n"
+      << "    let length = min(u32(max(" << seqlens_k.GetByOffset("0u") << ", 0)) + 1u, limit);\n"
+      << "    let first_key = select(0u, length - min(length, uniforms.local_window_size), uniforms.local_window_size > 0u);\n"
+      << "    let first_split = first_key / uniforms.chunk;\n"
+      << "    let live_splits = (length + uniforms.chunk - 1u) / uniforms.chunk - first_split;\n"
+      << "    " << split_range.SetByOffset("0u", "length") << "\n"
+      << "    " << split_range.SetByOffset("1u", "first_split") << "\n"
+      << "    " << split_range.SetByOffset("2u", "live_splits") << "\n"
+      << "    populate_indirect_dispatch_buffer(live_splits * uniforms.kv_num_heads, 1u, 1u);\n";
   return Status::OK();
 }
 
 Status FlashAttentionDecodeMatrixProgram::GenerateShaderCode(ShaderHelper& shader) const {
-  shader.AddInput("q", ShaderUsage::None);
-  shader.AddInput("key_cache", ShaderUsage::None);
+  const auto& q = shader.AddInput("q", ShaderUsage::None);
+  const auto& key_cache = shader.AddInput("key_cache", ShaderUsage::None);
   const auto& value_cache = shader.AddInput("value_cache", ShaderUsage::None);
   const ShaderVariableHelper* block_table = nullptr;
   if (paged_) {
@@ -1423,8 +1433,9 @@ Status FlashAttentionDecodeMatrixProgram::GenerateShaderCode(ShaderHelper& shade
   if (use_seqlens_q_) {
     seqlens_q = &shader.AddInput("seqlens_q", ShaderUsage::None);
   }
+  const ShaderVariableHelper* split_range = nullptr;
   if (indirect_split_) {
-    shader.AddInput("split_range", ShaderUsage::None);
+    split_range = &shader.AddInput("split_range", ShaderUsage::None);
   }
   const auto& out_split_vx = shader.AddOutput("out_split_vx", ShaderUsage::UseValueTypeAlias);
   const auto& metadata = shader.AddOutput("metadata", ShaderUsage::None);
@@ -1441,18 +1452,22 @@ Status FlashAttentionDecodeMatrixProgram::GenerateShaderCode(ShaderHelper& shade
                              WGSL_TEMPLATE_PARAMETER(use_seqlen_k, use_seqlen_k_),
                              WGSL_TEMPLATE_PARAMETER(use_seqlens_q, use_seqlens_q_),
                              WGSL_TEMPLATE_OPTIONAL_VARIABLE(block_table, block_table),
+                             WGSL_TEMPLATE_VARIABLE(key_cache, key_cache),
                              WGSL_TEMPLATE_VARIABLE(metadata, metadata),
                              WGSL_TEMPLATE_VARIABLE(out_split_vx, out_split_vx),
+                             WGSL_TEMPLATE_VARIABLE(q, q),
                              WGSL_TEMPLATE_OPTIONAL_VARIABLE(seqlens_k, seqlens_k),
                              WGSL_TEMPLATE_OPTIONAL_VARIABLE(seqlens_q, seqlens_q),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(split_range, split_range),
                              WGSL_TEMPLATE_VARIABLE(value_cache, value_cache));
 }
 
 Status FlashAttentionDecodeMatrixReduceProgram::GenerateShaderCode(ShaderHelper& shader) const {
   const auto& out_split_vx = shader.AddInput("out_split_vx", ShaderUsage::None);
   const auto& metadata = shader.AddInput("metadata", ShaderUsage::None);
+  const ShaderVariableHelper* split_range = nullptr;
   if (indirect_split_) {
-    shader.AddInput("split_range", ShaderUsage::None);
+    split_range = &shader.AddInput("split_range", ShaderUsage::None);
   }
   const auto& output = shader.AddOutput("output", ShaderUsage::UseValueTypeAlias);
   return WGSL_TEMPLATE_APPLY(shader, "bert/flash_attention_decode_matrix_reduce.wgsl.template",
@@ -1461,7 +1476,8 @@ Status FlashAttentionDecodeMatrixReduceProgram::GenerateShaderCode(ShaderHelper&
                              WGSL_TEMPLATE_PARAMETER(num_heads_param, num_heads_),
                              WGSL_TEMPLATE_VARIABLE(metadata, metadata),
                              WGSL_TEMPLATE_VARIABLE(out_split_vx, out_split_vx),
-                             WGSL_TEMPLATE_VARIABLE(output, output));
+                             WGSL_TEMPLATE_VARIABLE(output, output),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(split_range, split_range));
 }
 
 Status ComputeFlashAttentionDecodeVxReduce(onnxruntime::webgpu::ComputeContext& context,

@@ -18,6 +18,11 @@ namespace onnxruntime {
  */
 class WeightBiasQuantization : public GraphTransformer {
  public:
+  gsl::span<const std::string_view> GetRequiredOpTypes() const override {
+    static constexpr std::array<std::string_view, 3> kOps = {"Conv", "ConvTranspose", "Gemm"};
+    return kOps;
+  }
+
   WeightBiasQuantization() noexcept : GraphTransformer("WeightBiasQuantization") {}
 
  private:

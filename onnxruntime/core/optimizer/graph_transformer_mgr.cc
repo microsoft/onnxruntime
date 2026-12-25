@@ -4,6 +4,7 @@
 #include "core/optimizer/graph_transformer_mgr.h"
 #include "core/optimizer/rule_based_graph_transformer.h"
 
+#include <algorithm>
 #include <memory>
 #include <string>
 #include <utility>
@@ -12,6 +13,75 @@ using namespace onnxruntime;
 using namespace ::onnxruntime::common;
 
 namespace onnxruntime {
+
+namespace {
+struct GraphOpEpSummary {
+  bool has_unassigned_node = false;
+  InlinedHashSet<std::string> present_eps;
+  InlinedHashSet<std::string> present_op_types;
+
+  void Clear() {
+    has_unassigned_node = false;
+    present_eps.clear();
+    present_op_types.clear();
+  }
+};
+
+bool ContainsKey(const InlinedHashSet<std::string>& set, std::string_view key) {
+#if !defined(DISABLE_ABSEIL)
+  return set.contains(key);
+#else
+  return set.contains(std::string(key));
+#endif
+}
+
+void CollectGraphOpEpSummary(const Graph& graph, GraphOpEpSummary& summary) {
+  for (const auto& node : graph.Nodes()) {
+    const auto& ep = node.GetExecutionProviderType();
+    if (ep.empty()) {
+      summary.has_unassigned_node = true;
+    } else {
+      summary.present_eps.insert(ep);
+    }
+    summary.present_op_types.insert(node.OpType());
+    if (node.ContainsSubgraph()) {
+      for (const auto& entry : node.GetAttributeNameToSubgraphMap()) {
+        if (entry.second != nullptr) {
+          CollectGraphOpEpSummary(*entry.second, summary);
+        }
+      }
+    }
+  }
+}
+
+bool HasCompatibleEp(const GraphOpEpSummary& summary,
+                     const InlinedHashSet<std::string_view>& compatible_eps) {
+  if (compatible_eps.empty() || summary.has_unassigned_node) {
+    return true;
+  }
+  return std::any_of(compatible_eps.begin(), compatible_eps.end(),
+                     [&summary](std::string_view ep) { return ContainsKey(summary.present_eps, ep); });
+}
+
+bool NeedsGraphSummary(const GraphTransformer& transformer) {
+  return !transformer.GetRequiredOpTypes().empty() ||
+         (transformer.CanPreFilterByCompatibleExecutionProviders() &&
+          !transformer.GetCompatibleExecutionProviders().empty());
+}
+
+bool ShouldSkipTransformer(const GraphTransformer& transformer, const GraphOpEpSummary& summary) {
+  if (transformer.CanPreFilterByCompatibleExecutionProviders() &&
+      !HasCompatibleEp(summary, transformer.GetCompatibleExecutionProviders())) {
+    return true;
+  }
+  const auto required_ops = transformer.GetRequiredOpTypes();
+  if (required_ops.empty()) {
+    return false;
+  }
+  return std::none_of(required_ops.begin(), required_ops.end(),
+                      [&summary](std::string_view op) { return ContainsKey(summary.present_op_types, op); });
+}
+}  // namespace
 
 common::Status GraphTransformerManager::SetSteps(unsigned steps) {
   steps_ = steps;
@@ -40,15 +110,16 @@ common::Status GraphTransformerManager::ApplyTransformers(Graph& graph, Transfor
 
   // Track which transformers need to run on subsequent iterations:
   // - Maintain a monotonically increasing `graph_epoch` incremented on every modification.
-  //   Any transformer that ran at the current `graph_epoch` without modifying the graph has
-  //   already observed the current graph state, so it is skipped on subsequent steps until
-  //   another transformer modifies the graph.
+  //   Any transformer that ran (or was skipped by op/EP pre-filtering) at the current `graph_epoch`
+  //   without modifying the graph has already observed the current graph state, so it is skipped on
+  //   subsequent steps until another transformer modifies the graph.
   // - Once all remaining non-apply-once transformers have observed the current `graph_epoch`,
   //   the pass loop terminates immediately instead of running a redundant verification pass.
   uint64_t graph_epoch = 0;
   InlinedVector<uint64_t> last_seen_epoch(num_transformers, 0);
   InlinedVector<bool> has_run(num_transformers, false);
 
+  GraphOpEpSummary graph_summary;
   for (unsigned step = 0; step < steps_; ++step) {
     if (IsLoadCancellationFlagSet()) {
       return ORT_MAKE_STATUS(ONNXRUNTIME, MODEL_LOAD_CANCELED, "Graph transformation canceled due to user request.");
@@ -57,7 +128,13 @@ common::Status GraphTransformerManager::ApplyTransformers(Graph& graph, Transfor
     LOGS(logger, VERBOSE) << "Graph transformer step " << (step + 1) << " of " << steps_
                           << " for level " << static_cast<int>(level) << " started.";
 
+    graph_summary.Clear();
+    bool summary_valid = false;
+
     bool graph_changed = false;
+#if !defined(ORT_MINIMAL_BUILD)
+    bool resolve_pending = false;
+#endif
     for (size_t i = 0; i < num_transformers; ++i) {
       const auto& transformer = transformer_list[i];
 
@@ -74,22 +151,55 @@ common::Status GraphTransformerManager::ApplyTransformers(Graph& graph, Transfor
         continue;
       }
 
+      if (NeedsGraphSummary(*transformer)) {
+        if (!summary_valid) {
+          CollectGraphOpEpSummary(graph, graph_summary);
+          summary_valid = true;
+        }
+        if (ShouldSkipTransformer(*transformer, graph_summary)) {
+          LOGS(logger, VERBOSE) << "Skipping graph transformer " << transformer->Name()
+                                << " on step " << (step + 1)
+                                << " because no matching op types or compatible execution providers are present.";
+          has_run[i] = true;
+          last_seen_epoch[i] = graph_epoch;
+          continue;
+        }
+      }
+
       bool modified = false;
+      const bool defer_resolve = transformer->CanDeferGraphResolve();
+#if !defined(ORT_MINIMAL_BUILD)
+      if (resolve_pending && !defer_resolve) {
+        ORT_RETURN_IF_ERROR(graph.Resolve());
+        resolve_pending = false;
+      }
+#endif
       LOGS(logger, VERBOSE) << "Applying graph transformer " << transformer->Name()
                             << " on step " << (step + 1) << ".";
-      ORT_RETURN_IF_ERROR(transformer->Apply(graph, modified, logger));
+      ORT_RETURN_IF_ERROR(transformer->Apply(graph, modified, logger, defer_resolve));
       has_run[i] = true;
 
       if (modified) {
         ++graph_epoch;
         graph_changed = true;
         _is_graph_modified = true;
+#if !defined(ORT_MINIMAL_BUILD)
+        resolve_pending = defer_resolve;
+#endif
+        graph_summary.Clear();
+        summary_valid = false;
         // Do not advance last_seen_epoch[i] to the new graph_epoch: this transformer modified
         // the graph and may have exposed further opportunities for itself on the next pass.
       } else {
         last_seen_epoch[i] = graph_epoch;
       }
     }
+
+#if !defined(ORT_MINIMAL_BUILD)
+    if (resolve_pending) {
+      ORT_RETURN_IF_ERROR(graph.Resolve());
+    }
+#endif
 
     LOGS(logger, VERBOSE) << "Graph transformer step " << (step + 1) << " of " << steps_
                           << " for level " << static_cast<int>(level)

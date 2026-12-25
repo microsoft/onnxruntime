@@ -13,6 +13,11 @@ Rewrite graph fusing attention subgraph to a single Attention node.
 */
 class AttentionFusion : public GraphTransformer {
  public:
+  gsl::span<const std::string_view> GetRequiredOpTypes() const override {
+    static constexpr std::array<std::string_view, 2> kOps = {"LayerNormalization", "MatMul"};
+    return kOps;
+  }
+
   AttentionFusion(const InlinedHashSet<std::string_view>& compatible_execution_providers = {}) noexcept
       : GraphTransformer("AttentionFusion", compatible_execution_providers) {}
 

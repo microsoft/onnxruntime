@@ -1537,6 +1537,10 @@ class Graph {  // NOLINT(clang-analyzer-optin.performance.Padding): preserve exi
     }
   }
 
+  void RemoveProducerNode(const std::string& node_arg_name) {
+    node_arg_to_producer_node_.erase(node_arg_name);
+  }
+
   std::vector<const Node*> GetConsumerNodes(const std::string& node_arg_name) const {
     return GetConsumerNodesImpl(*this, node_arg_name);
   }

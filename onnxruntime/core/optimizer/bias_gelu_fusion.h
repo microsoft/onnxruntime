@@ -13,6 +13,11 @@ Fuse Add + Gelu to BiasGelu or FastGelu
 */
 class BiasGeluFusion : public GraphTransformer {
  public:
+  gsl::span<const std::string_view> GetRequiredOpTypes() const override {
+    static constexpr std::array<std::string_view, 2> kOps = {"Gelu", "FastGelu"};
+    return kOps;
+  }
+
   BiasGeluFusion(const InlinedHashSet<std::string_view>& compatible_execution_providers = {}) noexcept
       : GraphTransformer("BiasGeluFusion", compatible_execution_providers) {
   }

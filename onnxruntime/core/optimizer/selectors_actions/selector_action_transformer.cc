@@ -32,7 +32,7 @@ void SelectorActionRegistry::RegisterSelectorAndAction(const std::string& name,
 
   const Entry& entry = name_to_entry_it->second;
   for (const auto& [op_key, versions] : entry.ops_and_versions) {
-    const auto sep = op_key.find(':');
+    const auto sep = op_key.rfind(':');
     std::string domain;
     std::string op_type;
     if (sep == std::string::npos) {
@@ -89,6 +89,26 @@ auto SelectorActionRegistry::LookUpByOpTypeAndDomain(const std::string& op_type,
   }
   return result;
 }
+
+std::vector<std::string_view> SelectorActionRegistry::GetRegisteredOpTypes() const {
+  InlinedHashSet<std::string_view> seen;
+  std::vector<std::string_view> result;
+  for (const auto& [name, entry] : name_to_entry_) {
+    ORT_UNUSED_PARAMETER(name);
+    for (const auto& [key, versions] : entry.ops_and_versions) {
+      ORT_UNUSED_PARAMETER(versions);
+      std::string_view op_type = key;
+      const auto sep = op_type.rfind(':');
+      if (sep != std::string_view::npos) {
+        op_type = op_type.substr(sep + 1);
+      }
+      if (seen.insert(op_type).second) {
+        result.push_back(op_type);
+      }
+    }
+  }
+  return result;
+}
 #endif  // !defined(ORT_MINIMAL_BUILD)
 
 SelectorActionTransformer::SelectorActionTransformer(const std::string& name,
@@ -97,7 +117,13 @@ SelectorActionTransformer::SelectorActionTransformer(const std::string& name,
                                                      const InlinedHashSet<std::string_view>& compatible_execution_providers)
     : GraphTransformer{name, compatible_execution_providers},
       selector_action_registry_{std::move(selector_action_registry)},
-      apply_context_{apply_context} {}
+      apply_context_{apply_context} {
+#if !defined(ORT_MINIMAL_BUILD)
+  if (!std::holds_alternative<SatRuntimeOptimizationLoadContext>(apply_context_)) {
+    required_op_types_ = selector_action_registry_.GetRegisteredOpTypes();
+  }
+#endif
+}
 
 #if !defined(ORT_MINIMAL_BUILD)
 

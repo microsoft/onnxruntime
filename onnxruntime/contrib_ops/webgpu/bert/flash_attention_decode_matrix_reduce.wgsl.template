@@ -28,7 +28,7 @@ $MAIN {
   let col = local_idx % cols;
   let ph = local_idx / cols;
 #if indirect_split
-  let n = split_range[2];
+  let n = split_range.getByOffset(2u);
 #else
   let n = uniforms.num_splits;
 #endif
