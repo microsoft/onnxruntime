@@ -78,7 +78,7 @@ class ExampleEp : public OrtEp, public ApiPtrs {
     // the newer key is absent. Tests can override this value to check that ORT detects a mismatch.
     OrtWeightlessSupport weightless_support = OrtWeightlessSupport_ALL_OR_EXTERNAL_ONLY;
     bool advertise_ep_context_data_support = true;
-    bool advertise_ep_cache_data_support = true;
+    std::string ep_cache_data_support = "1";  // "0", "1", or "error" and "unknown_flags" to test invalid responses
     OrtReadNamedBufferFunc cache_read_func = nullptr;
     OrtWriteNamedBufferFunc cache_write_func = nullptr;
     void* cache_state = nullptr;

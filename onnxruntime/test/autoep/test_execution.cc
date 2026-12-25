@@ -1207,6 +1207,20 @@ TEST(OrtEpLibrary, EpCacheCompatibility) {
     EXPECT_EQ(cache.reads, 0u);
     EXPECT_EQ(cache.writes, 0u);
   }
+  for (const auto& [response, message] : {std::pair{"error", "injected EP cache support error"},
+                                          std::pair{"unknown_flags", "returned unknown EP cache support flags"}}) {
+    SCOPED_TRACE(response);
+    EpCacheState cache;
+    auto options = CacheOptions(device, &cache);
+    options.AddConfigEntry("ep.example_ep.test_ep_cache_data_support", response);
+    Ort::Session session(*ort_env, ORT_TSTR("testdata/mul_1.onnx"), options);
+    uint32_t flags = 123;
+    Ort::Status status{Ort::GetApi().SessionGetEpCacheDataCallbackSupport(
+        session, Utils::example_ep_info.ep_name.c_str(), &flags)};
+    ASSERT_FALSE(status.IsOK());
+    EXPECT_THAT(status.GetErrorMessage(), ::testing::HasSubstr(message));
+    EXPECT_EQ(flags, 123u);
+  }
   {
     auto absent = CacheOptions(device, nullptr, nullptr, nullptr);
     ASSERT_NO_FATAL_FAILURE(RunMulModelWithPluginEp(absent));

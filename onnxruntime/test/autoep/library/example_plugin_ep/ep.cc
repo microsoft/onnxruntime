@@ -325,7 +325,7 @@ ExampleEp::ExampleEp(ExampleEpFactory& factory, const std::string& name, const C
   GetDefaultMemoryDevice = GetDefaultMemoryDeviceImpl;                        // optional. can be nullptr
   GetWeightlessSupport = GetWeightlessSupportImpl;                            // weightless support
   GetEpContextDataCallbackSupport = GetEpContextDataCallbackSupportImpl;      // EPContext callback support
-  if (config_.advertise_ep_cache_data_support) {
+  if (config_.ep_cache_data_support != "0") {
     GetEpCacheDataCallbackSupport = GetEpCacheDataCallbackSupportImpl;
   }
 
@@ -360,9 +360,16 @@ OrtStatus* ORT_API_CALL ExampleEp::GetEpContextDataCallbackSupportImpl(const Ort
 }
 
 /*static*/
-OrtStatus* ORT_API_CALL ExampleEp::GetEpCacheDataCallbackSupportImpl(const OrtEp* /*this_ptr*/,
+OrtStatus* ORT_API_CALL ExampleEp::GetEpCacheDataCallbackSupportImpl(const OrtEp* this_ptr,
                                                                      uint32_t* supported_flags) noexcept {
+  const auto* ep = static_cast<const ExampleEp*>(this_ptr);
   *supported_flags = ORT_EP_CACHE_DATA_CALLBACK_SUPPORT_READ | ORT_EP_CACHE_DATA_CALLBACK_SUPPORT_WRITE;
+  if (ep->config_.ep_cache_data_support == "error") {
+    return ep->ort_api.CreateStatus(ORT_EP_FAIL, "injected EP cache support error");
+  }
+  if (ep->config_.ep_cache_data_support == "unknown_flags") {
+    *supported_flags |= 1u << 31;
+  }
   return nullptr;
 }
 
