@@ -93,6 +93,26 @@ __device__ __forceinline__ float SigmoidFloat(float x) {
   return x > 0.0f ? positive : negative;
 }
 
+// A load that leaves the L1 cache alone. Every CTA reads a value once, and the kernels of the decode chain, which
+// overlap, reserve most of the on-chip memory as shared memory: a load that has to allocate an L1 line waits for a free
+// one.
+template <typename T>
+__device__ __forceinline__ T Load(const T* address) {
+  if constexpr (sizeof(T) == 2) {
+    const uint16_t bits = __ldcg(reinterpret_cast<const uint16_t*>(address));
+    return *reinterpret_cast<const T*>(&bits);
+  } else {
+    return __ldcg(address);
+  }
+}
+
+// LoadGate of gated_delta_net_impl.h with Load.
+template <typename T>
+__device__ __forceinline__ float LoadGate(const void* data, int64_t index, bool gates_in_input_type) {
+  return gates_in_input_type ? static_cast<float>(Load(static_cast<const T*>(data) + index))
+                             : Load(static_cast<const float*>(data) + index);
+}
+
 template <typename T>
 __device__ __forceinline__ void Unpack4(uint2 u, float (&v)[4]) {
   const uint16_t b0 = static_cast<uint16_t>(u.x & 0xffffu);
@@ -168,17 +188,18 @@ template <typename T>
 __device__ __forceinline__ void LoadConvChannel(const Params<T>& p, int b, int conv_channels, int ch, int pending,
                                                 ConvChannel<T>& c) {
 #pragma unroll
-  for (int tap = 0; tap < kKernelSize; ++tap) c.w[tap] = to_float(p.conv_weight[static_cast<int64_t>(ch) * kKernelSize + tap]);
-  c.bias = p.conv_bias == nullptr ? 0.0f : to_float(p.conv_bias[ch]);
+  for (int tap = 0; tap < kKernelSize; ++tap) {
+    c.w[tap] = to_float(Load(p.conv_weight + static_cast<int64_t>(ch) * kKernelSize + tap));
+  }
+  c.bias = p.conv_bias == nullptr ? 0.0f : to_float(Load(p.conv_bias + ch));
   const T* past = p.past_conv + (static_cast<int64_t>(b) * conv_channels + ch) * p.state_length;
 #pragma unroll
   for (int i = 0; i < kMaxStateLength; ++i) {
     if (i >= p.state_length) break;
     const int source = i + pending;
+    const int64_t pending_row = static_cast<int64_t>(b) * p.capacity + source - p.state_length;
     c.history[i] =
-        source < p.state_length
-            ? past[source]
-            : p.pending_conv[(static_cast<int64_t>(b) * p.capacity + source - p.state_length) * conv_channels + ch];
+        source < p.state_length ? Load(past + source) : Load(p.pending_conv + pending_row * conv_channels + ch);
   }
 #pragma unroll
   for (int i = 0; i < kKernelSize - 1; ++i) c.last[i] = to_float(c.history[p.state_length - (kKernelSize - 1) + i]);
@@ -367,9 +388,12 @@ __global__ void __launch_bounds__(Layout<kGroups>::kThreads) __cluster_dims__(kG
   // Without early loads, the recurrent state and the convolution history and weights may be written by the kernel this one
   // depends on, like the projections, so every global load comes after the wait.
   // The output projection is launched with programmatic dependent launch: it loads its constant weights before it waits
-  // for this kernel, so it may start before this kernel has waited for its own producers.
-  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-  if (!p.early_loads) asm volatile("griddepcontrol.wait;" ::: "memory");
+  // for this kernel, so it may start as soon as this kernel's producers are done. Earlier, its loads would compete with
+  // the weights of the input projection, which is on the critical path.
+  if (!p.early_loads) {
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+  }
   const bool captures = p.state_update != nullptr && p.capture_count != nullptr && p.capacity > 0;
   const int requested_captures = captures ? p.capture_count[b] : 0;
   const int requested_pending = p.pending_count != nullptr ? p.pending_count[b] : -1;
@@ -407,11 +431,11 @@ __global__ void __launch_bounds__(Layout<kGroups>::kThreads) __cluster_dims__(kG
       if (t < pending) {
         const float* key = p.pending_state + UpdateKeyOffset(p, b, t, hk) + 4 * j;
 #pragma unroll
-        for (int i = 0; i < 4; ++i) fold_key[r][i] = *reinterpret_cast<const float4*>(key + 32 * i);
-        fold_decay[r] = p.pending_state[UpdateDecayOffset(p, b, t, hv)];
+        for (int i = 0; i < 4; ++i) fold_key[r][i] = Load(reinterpret_cast<const float4*>(key + 32 * i));
+        fold_decay[r] = Load(p.pending_state + UpdateDecayOffset(p, b, t, hv));
         const float* delta = p.pending_state + UpdateDeltaOffset(p, b, t, hv) + column0;
 #pragma unroll
-        for (int c = 0; c < kColsPerGroup; ++c) fold_delta[r][c] = delta[c * kColStride];
+        for (int c = 0; c < kColsPerGroup; ++c) fold_delta[r][c] = Load(delta + c * kColStride);
       }
     }
   };
@@ -426,7 +450,7 @@ __global__ void __launch_bounds__(Layout<kGroups>::kThreads) __cluster_dims__(kG
                                                rank * kGroupCols + local_col + c * kColStride) *
                                                   kHeadSize;
 #pragma unroll
-      for (int i = 0; i < 4; ++i) st[c][i] = *reinterpret_cast<const float4*>(state_row + 32 * i + 4 * j);
+      for (int i = 0; i < 4; ++i) st[c][i] = Load(reinterpret_cast<const float4*>(state_row + 32 * i + 4 * j));
     }
   }
   ConvChannel<T> conv[kConvSlots];
@@ -455,7 +479,10 @@ __global__ void __launch_bounds__(Layout<kGroups>::kThreads) __cluster_dims__(kG
     }
   }
   // Writes come after the wait: a kernel that still runs may read the memory that was reused for an output of this one.
-  if (p.early_loads) asm volatile("griddepcontrol.wait;" ::: "memory");
+  if (p.early_loads) {
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+  }
 
   // Issue every load of the producers' outputs before any of them is used. The convolution outputs and compact
   // conv_update cover the whole window, while present_conv and the recurrence advance only by run_len.
@@ -466,15 +493,15 @@ __global__ void __launch_bounds__(Layout<kGroups>::kThreads) __cluster_dims__(kG
     const T* in = p.projected + token0 * p.projected_stride + ch[slot];
 #pragma unroll
     for (int t = 0; t < kMaxTokens; ++t) {
-      raw[slot][t] = ch[slot] >= 0 && t < seq_len ? in[t * p.projected_stride] : from_float<T>(0.0f);
+      raw[slot][t] = ch[slot] >= 0 && t < seq_len ? Load(in + t * p.projected_stride) : from_float<T>(0.0f);
     }
   }
   const int gate_token = tid - L::kGateThread0;
   const bool gate_thread = gate_token >= 0 && gate_token < seq_len;
   float raw_decay = 0.0f, raw_beta = 0.0f;
   if (gate_thread) {
-    raw_decay = gdn::LoadGate<T>(p.decay, (token0 + gate_token) * p.decay_stride + hv, p.gates_in_input_type);
-    raw_beta = gdn::LoadGate<T>(p.beta, (token0 + gate_token) * p.beta_stride + hv, p.gates_in_input_type);
+    raw_decay = LoadGate<T>(p.decay, (token0 + gate_token) * p.decay_stride + hv, p.gates_in_input_type);
+    raw_beta = LoadGate<T>(p.beta, (token0 + gate_token) * p.beta_stride + hv, p.gates_in_input_type);
   }
   // Warp w normalizes output row kGroups * w + rank (see the end).
   const int norm_row = kGroups * warp + rank;
@@ -483,8 +510,8 @@ __global__ void __launch_bounds__(Layout<kGroups>::kThreads) __cluster_dims__(kG
   uint2 gv2 = make_uint2(0u, 0u);
   uint2 sv2 = make_uint2(0u, 0u);
   if (has_row) {
-    gv2 = LoadU2(p.z + (token0 + norm_row) * p.z_stride + head * kHeadSize + lane * 4);
-    sv2 = LoadU2(p.norm_weight + lane * 4);
+    gv2 = Load(reinterpret_cast<const uint2*>(p.z + (token0 + norm_row) * p.z_stride + head * kHeadSize + lane * 4));
+    sv2 = Load(reinterpret_cast<const uint2*>(p.norm_weight + lane * 4));
   }
   int run_len = seq_len;
   if (p.active_rows != nullptr) {
@@ -822,10 +849,13 @@ __global__ void __launch_bounds__(128) GatedDeltaNetMixerNormKernel(const T* cor
 template <typename T, bool kSilu, int kGroups, bool kTree>
 cudaError_t LaunchFused(const Params<T>& p, cudaStream_t stream) {
   onnxruntime::cuda::PreferSharedMemory<GatedDeltaNetMixerKernel<T, kSilu, kGroups, kTree>>();
-  return onnxruntime::cuda::LaunchKernel(
+  const cudaError_t status = onnxruntime::cuda::LaunchKernel(
       GatedDeltaNetMixerKernel<T, kSilu, kGroups, kTree>,
       dim3(kGroups, static_cast<unsigned int>(p.num_heads_v), static_cast<unsigned int>(p.batch)),
       dim3(32, Layout<kGroups>::kWarps, 1), stream, true, p);
+  // The kernel lets its dependents start only after its own wait.
+  if (status == cudaSuccess) onnxruntime::cuda::StreamLaunchOrder::NoteBarrier(stream);
+  return status;
 }
 
 template <typename T, bool kSilu, int kGroups>
