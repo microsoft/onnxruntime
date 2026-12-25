@@ -323,10 +323,10 @@ __global__ void __launch_bounds__(Layout<kGroups>::kThreads) __cluster_dims__(kG
   __shared__ float s_beta[kMaxTokens];
   // The rounded recurrence output of the whole head: each CTA writes its columns here and into its peers' copies.
   __shared__ __align__(16) T s_row[kMaxTokens][kHeadSize];
-  // Trees: k_a . k_t and k_a . q_t times the decays after row a, for the rows a on the path to row t, and the product of
-  // all decays of that path.
-  __shared__ float s_key_key[kTree ? kMaxTokens : 1][kTree ? kMaxTokens : 1];
-  __shared__ float s_key_query[kTree ? kMaxTokens : 1][kTree ? kMaxTokens : 1];
+  // Trees: k_a . k_t and k_a . q_t times the decays after row a for the rows a on the path to row t, 0 for other rows,
+  // and the product of all decays of that path.
+  __shared__ __align__(16) float s_key_key[kTree ? kMaxTokens : 1][kMaxTokens];
+  __shared__ __align__(16) float s_key_query[kTree ? kMaxTokens : 1][kMaxTokens];
   __shared__ float s_path_decay[kTree ? kMaxTokens : 1];
 
   // Every CTA of the cluster must have started before a peer writes its shared memory; the wait is before the
@@ -376,17 +376,21 @@ __global__ void __launch_bounds__(Layout<kGroups>::kThreads) __cluster_dims__(kG
   uint64_t parents = 0;
   bool malformed = false;  // as in GatedDeltaNet: NaN outputs, and the past states stay
   if constexpr (kTree) {
-    using tree_verify_device::TreeRowKind;
-    const int64_t row0 = static_cast<int64_t>(b) * seq_len;
-    const TreeRowKind kind = tree_verify_device::TreeRowKindWarp(p.tree_parent_ids, row0, seq_len, lane);
-    malformed = kind == TreeRowKind::kInvalid;
+    // Every thread loads all parents, along with the counts above.
+    int32_t parent[kMaxTokens];
 #pragma unroll
     for (int t = 0; t < kMaxTokens; ++t) {
-      if (t < seq_len && !malformed) {
-        const int parent = kind == TreeRowKind::kTree ? p.tree_parent_ids[row0 + t] : t - 1;
-        parents |= static_cast<uint64_t>(parent + 1) << (8 * t);
+      parent[t] = t < seq_len ? p.tree_parent_ids[static_cast<int64_t>(b) * seq_len + t] : 0;
+    }
+    const bool linear = parent[0] == tree_verify::kLinearRowSentinel;
+#pragma unroll
+    for (int t = 0; t < kMaxTokens; ++t) {
+      if (t < seq_len) {
+        malformed |= !tree_verify_device::TreeParentIsValid(parent[t], t, linear);
+        parents |= static_cast<uint64_t>(static_cast<uint8_t>(linear ? t : parent[t] + 1)) << (8 * t);
       }
     }
+    if (malformed) parents = 0;
   }
   const int pending = malformed ? 0 : max(0, min(requested_pending, p.capacity));
   const int covered = p.defers && requested_pending >= 0 ? min(requested_captures, p.capacity) : 0;
@@ -566,62 +570,79 @@ __global__ void __launch_bounds__(Layout<kGroups>::kThreads) __cluster_dims__(kG
   if constexpr (kTree) {
     if (warp < run_len) {
       const int t = warp;
-      float kt[kRegs], qt[kRegs];
+      const float4 kt = *reinterpret_cast<const float4*>(&s_k[t][4 * lane]);
+      const float4 qt = *reinterpret_cast<const float4*>(&s_q[t][4 * lane]);
+      float weight[kMaxTokens], key_key[kMaxTokens], key_query[kMaxTokens];
+      float path_decay = 1.0f;
+      int ancestor = t;
 #pragma unroll
-      for (int i = 0; i < kRegs; ++i) {
-        kt[i] = s_k[t][lane + i * 32];
-        qt[i] = s_q[t][lane + i * 32];
+      for (int a = kMaxTokens - 1; a >= 0; --a) {
+        weight[a] = key_key[a] = key_query[a] = 0.0f;
+        if (a == ancestor) {
+          const float4 ka = *reinterpret_cast<const float4*>(&s_k[a][4 * lane]);
+          key_key[a] = ka.x * kt.x + ka.y * kt.y + ka.z * kt.z + ka.w * kt.w;
+          key_query[a] = ka.x * qt.x + ka.y * qt.y + ka.z * qt.z + ka.w * qt.w;
+          weight[a] = path_decay;
+          path_decay *= s_decay[a];
+          ancestor = ParentRow(parents, a);
+        }
       }
-      float weight = 1.0f;
-      for (int a = t; a >= 0; a = ParentRow(parents, a)) {
-        float key_key = 0.0f, key_query = 0.0f;
 #pragma unroll
-        for (int i = 0; i < kRegs; ++i) {
-          const float ka = s_k[a][lane + i * 32];
-          key_key = fmaf(ka, kt[i], key_key);
-          key_query = fmaf(ka, qt[i], key_query);
+      for (int off = 16; off > 0; off >>= 1) {
+#pragma unroll
+        for (int a = 0; a < kMaxTokens; ++a) {
+          key_key[a] += __shfl_xor_sync(0xffffffffu, key_key[a], off);
+          key_query[a] += __shfl_xor_sync(0xffffffffu, key_query[a], off);
         }
-        key_key = WarpReduce(key_key);
-        key_query = WarpReduce(key_query);
-        if (lane == 0) {
-          s_key_key[t][a] = weight * key_key;
-          s_key_query[t][a] = weight * key_query;
-        }
-        weight *= s_decay[a];
       }
-      if (lane == 0) s_path_decay[t] = weight;
+      if (lane == 0) {
+#pragma unroll
+        for (int a = 0; a < kMaxTokens; ++a) {
+          s_key_key[t][a] = weight[a] * key_key[a];
+          s_key_query[t][a] = weight[a] * key_query[a];
+        }
+        s_path_decay[t] = path_decay;
+      }
     }
     __syncthreads();
   }
   if constexpr (kGroups > 1) ClusterWait();
 
   if (recurrence) {
-    // st stays the incoming state. Lane j of a group finishes column c = j.
-    for (int t = 0; kTree && t < run_len; ++t) {
-      float4 kk[4], qq[4];
+    if constexpr (kTree) {
+      // st stays the incoming state. Lane j of a group finishes column c = j, so it keeps that column's deltas.
+      float deltas[kMaxTokens];
 #pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        kk[i] = *reinterpret_cast<const float4*>(&s_k[t][32 * i + 4 * j]);
-        qq[i] = *reinterpret_cast<const float4*>(&s_q[t][32 * i + 4 * j]);
-      }
+      for (int t = 0; t < kMaxTokens; ++t) {
+        if (t >= run_len) break;
+        float4 kk[4], qq[4];
 #pragma unroll
-      for (int c = 0; c < kColsPerGroup; ++c) {
-        const float state_key = gdn::ColumnDot8Lanes(st[c], kk);
-        const float state_query = gdn::ColumnDot8Lanes(st[c], qq);
-        if (j == c) {
-          const int col = local_col + c * kColStride;
-          const int parent = ParentRow(parents, t);
+        for (int i = 0; i < 4; ++i) {
+          kk[i] = *reinterpret_cast<const float4*>(&s_k[t][32 * i + 4 * j]);
+          qq[i] = *reinterpret_cast<const float4*>(&s_q[t][32 * i + 4 * j]);
+        }
+        float state_key = 0.0f, state_query = 0.0f;
+#pragma unroll
+        for (int c = 0; c < kColsPerGroup; ++c) {
+          const float column_key = gdn::ColumnDot8Lanes(st[c], kk);
+          const float column_query = gdn::ColumnDot8Lanes(st[c], qq);
+          if (j == c) {
+            state_key = column_key;
+            state_query = column_query;
+          }
+        }
+        if (j < kColsPerGroup) {
+          const int col = local_col + j * kColStride;
           float retrieved = s_path_decay[t] * state_key;
-          for (int a = parent; a >= 0; a = ParentRow(parents, a)) {
-            retrieved = fmaf(s_key_key[t][a], s_delta[a][col], retrieved);
-          }
-          const float delta = s_beta[t] * (s_v[t][col] - retrieved);
           float out = s_path_decay[t] * state_query;
-          for (int a = parent; a >= 0; a = ParentRow(parents, a)) {
-            out = fmaf(s_key_query[t][a], s_delta[a][col], out);
+#pragma unroll
+          for (int a = 0; a < t; ++a) {
+            retrieved = fmaf(s_key_key[t][a], deltas[a], retrieved);
+            out = fmaf(s_key_query[t][a], deltas[a], out);
           }
-          out = fmaf(s_key_query[t][t], delta, out);
-          s_delta[t][col] = delta;
+          deltas[t] = s_beta[t] * (s_v[t][col] - retrieved);
+          out = fmaf(s_key_query[t][t], deltas[t], out);
+          s_delta[t][col] = deltas[t];
           s_row[t][rank * kGroupCols + col] = static_cast<T>(p.scale * out);
         }
       }

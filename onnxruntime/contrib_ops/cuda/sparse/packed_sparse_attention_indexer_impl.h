@@ -50,6 +50,9 @@ struct PackedSparseAttentionIndexerParams {
   // Speculative tree verification (tree_parent_ids given): selection at each tree request's root position, then a
   // per-row merge of the blocks the row's ancestor path closes (see QsaTreeFixupKernel).
   bool tree_verify = false;
+  // [total_tokens, block_topk] or null: receives the scores of the selected blocks, set by the launch function when the
+  // selection has them for the merge.
+  float* selected_scores = nullptr;
 
   // policy_mode = "csa"
   int index_topk = 0;
