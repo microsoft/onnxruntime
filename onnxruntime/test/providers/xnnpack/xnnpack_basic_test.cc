@@ -10,6 +10,7 @@
 #include <string>
 #include <thread>
 
+#include "core/common/cpuid_info.h"
 #include "core/common/logging/logging.h"
 #include "core/common/span_utils.h"
 #include "core/framework/utils.h"
@@ -578,6 +579,16 @@ TEST(XnnpackEP, TestConvTranspose_With_OutputShape) {
 }
 
 #ifdef XNNPACK_FP16_SUPPORTED
+// same check as xnn_is_f16_compatible_config in XNNPACK/src/xnnpack/hardware-config.h
+static bool IsXnnpackFp16SupportedByCpu() {
+  const auto& cpuid_info = CPUIDInfo::GetCPUIDInfo();
+#if XNN_ARCH_ARM || XNN_ARCH_ARM64
+  return cpuid_info.HasFp16VectorAcceleration();
+#else
+  return cpuid_info.HasAVX2();
+#endif
+}
+
 // fp16 Conv or ConvTranspose with a constant bias
 static void RunFp16ConvWithBiasTest(const std::string& op_type, const std::vector<int64_t>& input_shape,
                                     const std::vector<int64_t>& weight_shape, int64_t group,
@@ -630,6 +641,10 @@ static void RunFp16ConvWithBiasTest(const std::string& op_type, const std::vecto
 }
 
 TEST(XnnpackEP, TestConvFp16_With_Bias) {
+  if (!IsXnnpackFp16SupportedByCpu()) {
+    GTEST_SKIP() << "XNNPACK has no fp16 support on this CPU.";
+  }
+
   RunFp16ConvWithBiasTest("Conv", {1, 4, 8, 8} /* input_shape */, {6, 4, 3, 3} /* weight_shape */, 1 /* group */);
   RunFp16ConvWithBiasTest("Conv", {1, 4, 8, 8}, {4, 1, 3, 3}, 4);
   RunFp16ConvWithBiasTest("Conv", {1, 4, 8, 8}, {6, 4, 3, 3}, 1, true /* add_relu */);
@@ -639,6 +654,10 @@ TEST(XnnpackEP, TestConvFp16_With_Bias) {
 }
 
 TEST(XnnpackEP, TestConvTransposeFp16_With_Bias) {
+  if (!IsXnnpackFp16SupportedByCpu()) {
+    GTEST_SKIP() << "XNNPACK has no fp16 support on this CPU.";
+  }
+
   RunFp16ConvWithBiasTest("ConvTranspose", {1, 4, 8, 8} /* input_shape */, {4, 6, 3, 3} /* weight_shape */,
                           1 /* group */);
   RunFp16ConvWithBiasTest("ConvTranspose", {1, 4, 8, 8}, {4, 1, 3, 3}, 4);
