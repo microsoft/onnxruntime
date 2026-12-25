@@ -5,6 +5,8 @@
 # license information.
 # --------------------------------------------------------------------------
 
+import subprocess
+import sys
 import tempfile
 import unittest
 from importlib.util import find_spec
@@ -389,6 +391,46 @@ class TestOpMatMul4Bits(unittest.TestCase):
         self.construct_model_matmul(model_fp32_path, symmetric=False)
         data_reader = self.input_feeds(1, {"input": (100, 52)})
         self.quant_test_with_algo("k_quant", model_fp32_path, data_reader, 32, False)
+
+    def test_command_line_block_size_and_symmetric(self):
+        model_fp32_path = str(Path(self._tmp_model_dir.name).joinpath("matmul_fp32_cli.onnx").absolute())
+        self.construct_model_matmul(model_fp32_path, symmetric=True)
+
+        # k_quant always produces zero points
+        for algorithm, block_size, symmetric, has_zero_point in (
+            ("default", 16, True, False),
+            ("default", 32, False, True),
+            ("rtn", 16, True, False),
+            ("rtn", 32, False, True),
+            ("k_quant", 16, True, True),
+            ("k_quant", 32, False, True),
+        ):
+            with self.subTest(algorithm=algorithm, block_size=block_size, symmetric=symmetric):
+                model_int4_path = Path(self._tmp_model_dir.name) / f"cli_{algorithm}_{block_size}_{symmetric}.onnx"
+                subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "onnxruntime.quantization.matmul_nbits_quantizer",
+                        "--input_model",
+                        model_fp32_path,
+                        "--output_model",
+                        str(model_int4_path),
+                        "--quant_method",
+                        algorithm,
+                        "--block_size",
+                        str(block_size),
+                        "--symmetric",
+                        str(symmetric),
+                    ],
+                    check=True,
+                )
+
+                nodes = [n for n in onnx.load(model_int4_path).graph.node if n.op_type == "MatMulNBits"]
+                self.assertEqual(len(nodes), 1)
+                attributes = {a.name: helper.get_attribute_value(a) for a in nodes[0].attribute}
+                self.assertEqual(attributes["block_size"], block_size)
+                self.assertEqual(len(nodes[0].input) > 3 and nodes[0].input[3] != "", has_zero_point)
 
     def test_quantize_matmul_int4_using_hqq_algo(self):
         if not find_spec("torch"):
