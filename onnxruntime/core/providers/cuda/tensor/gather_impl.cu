@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 #include "core/providers/cuda/cu_inc/common.cuh"
+#include "core/providers/cuda/cu_inc/programmatic_launch.cuh"
 #include "gather_impl.h"
 
 namespace onnxruntime {
@@ -34,6 +35,8 @@ __global__ void _GatherKernel(
     const T* input_data,
     T* output_data,
     const CUDA_LONG N) {
+  GridLaunchDependents();
+  GridWait();
   CALCULATE_ELEMENTWISE_INDEX_OR_EXIT(id, N);
   int input_block_index, block_offset;
   output_block_size.divmod(id, input_block_index, block_offset);
@@ -65,38 +68,23 @@ void GatherImpl(
     size_t element_size,
     void* output_data,
     const size_t N) {
-  int blocksPerGrid = (int)(ceil(static_cast<float>(N) / GridDim::maxThreadsPerBlock));
+  const dim3 blocks_per_grid(static_cast<unsigned int>(CeilDiv(N, GridDim::maxThreadsPerBlock)));
+  const dim3 threads_per_block(GridDim::maxThreadsPerBlock);
 
   switch (element_size) {
-    case sizeof(int8_t): {
-      using CudaType = typename ToCudaType<int8_t>::MappedType;
-      _GatherKernel<<<blocksPerGrid, GridDim::maxThreadsPerBlock, 0, stream>>>(
-          input_block_size, indices_max, output_block_size, block_size, indices_data, index_element_size,
-          reinterpret_cast<const CudaType*>(input_data), reinterpret_cast<CudaType*>(output_data), (CUDA_LONG)N);
-
-    } break;
-    case sizeof(int16_t): {
-      using CudaType = typename ToCudaType<int16_t>::MappedType;
-      _GatherKernel<<<blocksPerGrid, GridDim::maxThreadsPerBlock, 0, stream>>>(
-          input_block_size, indices_max, output_block_size, block_size, indices_data, index_element_size,
-          reinterpret_cast<const CudaType*>(input_data), reinterpret_cast<CudaType*>(output_data), (CUDA_LONG)N);
-
-    } break;
-    case sizeof(int32_t): {
-      using CudaType = typename ToCudaType<int32_t>::MappedType;
-      _GatherKernel<<<blocksPerGrid, GridDim::maxThreadsPerBlock, 0, stream>>>(
-          input_block_size, indices_max, output_block_size, block_size, indices_data, index_element_size,
-          reinterpret_cast<const CudaType*>(input_data), reinterpret_cast<CudaType*>(output_data), (CUDA_LONG)N);
-
-    } break;
-    case sizeof(int64_t): {
-      using CudaType = typename ToCudaType<int64_t>::MappedType;
-      _GatherKernel<<<blocksPerGrid, GridDim::maxThreadsPerBlock, 0, stream>>>(
-          input_block_size, indices_max, output_block_size, block_size, indices_data, index_element_size,
-          reinterpret_cast<const CudaType*>(input_data), reinterpret_cast<CudaType*>(output_data), (CUDA_LONG)N);
-
-    } break;
-
+#define CASE_ELEMENT_TYPE(type)                                                                                   \
+  case sizeof(type): {                                                                                            \
+    using CudaType = typename ToCudaType<type>::MappedType;                                                       \
+    CUDA_CALL_THROW(LaunchOverlapped<_GatherKernel<CudaType>>(                                                    \
+        blocks_per_grid, threads_per_block, stream, input_block_size, indices_max, output_block_size, block_size, \
+        indices_data, index_element_size, reinterpret_cast<const CudaType*>(input_data),                          \
+        reinterpret_cast<CudaType*>(output_data), static_cast<CUDA_LONG>(N)));                                    \
+  } break
+    CASE_ELEMENT_TYPE(int8_t);
+    CASE_ELEMENT_TYPE(int16_t);
+    CASE_ELEMENT_TYPE(int32_t);
+    CASE_ELEMENT_TYPE(int64_t);
+#undef CASE_ELEMENT_TYPE
     default:
       ORT_THROW("Unsupported element size by the Gather CUDA kernel");
   }

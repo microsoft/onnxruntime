@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <utility>
 
+#include "core/providers/cuda/cu_inc/stream_launch_order.h"
 #include "core/providers/cuda/cuda_per_device_flag.h"
 
 namespace onnxruntime {
@@ -70,7 +71,9 @@ cudaError_t LaunchKernelPdl(CudaPerDeviceFlag& image_flag, void (*kernel)(Kernel
     static_cast<void>(cudaGetLastError());
   }
   kernel<<<grid, block, shared_bytes, stream>>>(std::forward<Args>(args)...);
-  return cudaGetLastError();
+  const cudaError_t status = cudaGetLastError();
+  if (status == cudaSuccess) StreamLaunchOrder::NoteBarrier(stream);
+  return status;
 }
 
 }  // namespace cuda

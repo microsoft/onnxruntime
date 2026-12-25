@@ -6,6 +6,7 @@
 #include <climits>
 
 #include "core/providers/cuda/cu_inc/common.cuh"
+#include "core/providers/cuda/cu_inc/programmatic_launch.cuh"
 #include "core/providers/cuda/cuda_common.h"
 
 namespace onnxruntime {
@@ -22,6 +23,8 @@ __global__ void _ConcatKernelSameConcatDim(const fast_divmod block_size_includin
                                            const fast_divmod block_size_inside_axis_dim_div,
                                            const fast_divmod concat_dim_size, T* output_data, InputDataArray input_data,
                                            const CUDA_LONG N) {
+  GridLaunchDependents();
+  GridWait();
   CUDA_LONG start = kNumElementsPerThread * kNumThreadsPerBlock * blockIdx.x + threadIdx.x;
   T value[kNumElementsPerThread];
 
@@ -60,11 +63,12 @@ Status ConcatSameConcatDimImpl(cudaStream_t stream, const size_t element_bytes, 
   fast_divmod block_size_inside_axis_dim_div = fast_divmod(block_size_inside_axis_dim);
   fast_divmod concat_dim_size = fast_divmod(static_cast<int>(concat_size));
   switch (element_bytes) {
-#define CASE_ELEMENT_TYPE(type)                                                             \
-  case sizeof(type): {                                                                      \
-    _ConcatKernelSameConcatDim<<<blocksPerGrid, kNumThreadsPerBlock, 0, stream>>>(          \
-        block_size_including_axis_dim_div, block_size_inside_axis_dim_div, concat_dim_size, \
-        reinterpret_cast<ToCudaType<type>::MappedType*>(output_data), input_data, N);       \
+#define CASE_ELEMENT_TYPE(type)                                                                                      \
+  case sizeof(type): {                                                                                               \
+    using CudaType = typename ToCudaType<type>::MappedType;                                                          \
+    CUDA_RETURN_IF_ERROR((LaunchOverlapped<_ConcatKernelSameConcatDim<CudaType, InputDataArray>>(                    \
+        dim3(blocksPerGrid), dim3(kNumThreadsPerBlock), stream, block_size_including_axis_dim_div,                   \
+        block_size_inside_axis_dim_div, concat_dim_size, reinterpret_cast<CudaType*>(output_data), input_data, N))); \
   } break
     CASE_ELEMENT_TYPE(int8_t);
     CASE_ELEMENT_TYPE(int16_t);

@@ -4,6 +4,9 @@
 
 #include <cuda_runtime.h>
 
+#include <utility>
+
+#include "core/providers/cuda/cu_inc/stream_launch_order.h"
 #include "core/providers/cuda/cuda_per_device_flag.h"
 
 namespace onnxruntime {
@@ -68,7 +71,18 @@ cudaError_t LaunchKernel(void (*kernel)(KernelArgs...), dim3 grid, dim3 block, c
     static_cast<void>(cudaGetLastError());
   }
   config.numAttrs = 0;
-  return cudaLaunchKernelEx(&config, kernel, static_cast<KernelArgs>(args)...);
+  const cudaError_t status = cudaLaunchKernelEx(&config, kernel, static_cast<KernelArgs>(args)...);
+  if (status == cudaSuccess) StreamLaunchOrder::NoteBarrier(stream);
+  return status;
+}
+
+// Launches a kernel that calls GridWait() before anything else, overlapped with the kernel before it where the device
+// and the loaded image support that. A kernel of a microsecond spends much of its time on starting its blocks.
+template <auto kKernel, typename... Args>
+cudaError_t LaunchOverlapped(dim3 grid, dim3 block, cudaStream_t stream, Args&&... args) {
+  static CudaPerDeviceFlag sm90_image;
+  const bool overlap = sm90_image.Get([](int device) { return DeviceRunsSm90Kernels(device, kKernel); });
+  return LaunchKernel(kKernel, grid, block, stream, overlap, std::forward<Args>(args)...);
 }
 
 }  // namespace cuda
