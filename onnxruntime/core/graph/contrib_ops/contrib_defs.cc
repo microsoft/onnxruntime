@@ -994,6 +994,52 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         }));
 
 ONNX_MS_OPERATOR_SET_SCHEMA(
+    ShiftMixTransition, 1,
+    OpSchema()
+        .SetDoc(R"DOC(
+Everything between two projections of a DFlash2 sublayer. Rows form blocks of block_length; shift(x)[t] is x[t-1]
+within a block and 0 in the first row of a block. H is the hidden width, G the number of mix groups.
+
+  y        = round_T(round_T(block_output * F0) + round_T(shift(block_output) * F1))     finish_mix = [F0, F1]
+  r        = residual + y                                                                 (r = residual without y)
+  n        = SimplifiedLayerNormalization(r, norm_weight, epsilon)
+  C        = round_T(round_T(n @ mix_weight) reshaped to [rows, 4, G, 1] + base_mix)      [rows, 4, G, H / G]
+  output   = round_T(round_T(n * C0) + round_T(shift(n) * C1))
+  finish_mix_out = [C2, C3]
+
+r is rounded to T before the normalization, as in SkipSimplifiedLayerNormalization. block_output and finish_mix are
+given together (absent for the first sublayer). mix_weight and base_mix are given together (absent after the last
+sublayer; output is then n).
+)DOC")
+        .Attr("block_length", "Rows per draft block.", AttributeProto::INT, static_cast<int64_t>(8))
+        .Attr("epsilon", "Normalization epsilon.", AttributeProto::FLOAT, 1e-6f)
+        .Input(0, "block_output", "Previous projection output, shape (rows, H).", "T", OpSchema::Optional)
+        .Input(1, "finish_mix", "finish_mix_out of the previous transition, shape (rows, 2, H).", "T",
+               OpSchema::Optional)
+        .Input(2, "residual", "Residual stream, shape (rows, H).", "T")
+        .Input(3, "norm_weight", "Shape (H).", "T")
+        .Input(4, "mix_weight", "Shape (H, 4 * G).", "T", OpSchema::Optional)
+        .Input(5, "base_mix", "Shape (1, 1, 4, G, H / G).", "T", OpSchema::Optional)
+        .Output(0, "output", "Input of the next projection, shape (rows, H).", "T")
+        .Output(1, "residual_out", "Updated residual stream, shape (rows, H).", "T", OpSchema::Optional)
+        .Output(2, "finish_mix_out", "Shape (rows, 2, H). Requires mix_weight.", "T", OpSchema::Optional)
+        .TypeConstraint("T", {"tensor(bfloat16)", "tensor(float16)"}, "Constrain the data type to 16-bit floats.")
+        .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
+          const int outputs = static_cast<int>(ctx.getNumOutputs());
+          for (int i = 0; i < outputs; ++i) propagateElemTypeFromInputToOutput(ctx, 2, i);
+          if (!hasInputShape(ctx, 2)) return;
+          const auto& r = getInputShape(ctx, 2);
+          if (r.dim_size() != 2) fail_shape_inference("residual must have rank 2.");
+          for (int i = 0; i < outputs && i < 2; ++i) propagateShapeFromInputToOutput(ctx, 2, i);
+          if (outputs > 2) {
+            auto* f = getOutputShape(ctx, 2);
+            *f->add_dim() = r.dim(0);
+            f->add_dim()->set_dim_value(2);
+            *f->add_dim() = r.dim(1);
+          }
+        }));
+
+ONNX_MS_OPERATOR_SET_SCHEMA(
     GatherPacked, 1,
     OpSchema()
         .SetDoc("Gather rows from a 2D block-packed embedding table and dequantize on the fly.\n"
@@ -2185,6 +2231,12 @@ constexpr const char* qMoE_ver1_doc = R"DOC(
       sequence_length independent token rows. router_probs and optional router_weights must contain
       one corresponding row per token in either form.
 
+      Optional shared expert (inputs 21 to 24, CUDA only). With routed the result of the experts above, the output is
+        shared = round_T(shared_expert_activation @ shared_expert_weight^T)
+        gate = round_T(sigmoid(round_T(input @ shared_expert_gate_weight)))
+        output = round_T(round_T(routed) + round_T(shared * gate))
+      which equals a MatMulNBits and a GatedAdd in projected mode after the QMoE without these inputs.
+
       The quantized weights are stored in column major order per expert.
       The quantization block size can be specified. If not provided, column wise quantization is used.
 
@@ -2682,6 +2734,30 @@ static OpSchema QMoESchema() {
                            "3D optional float8e8m0 MXFP activation block-scale tensor for FC2 FP8 activation modes.",
                            "T2",
                            OpSchema::Optional)
+                    .Input(21,
+                           "shared_expert_activation",
+                           "Activated first projection of a shared expert, shaped like input with last dimension "
+                           "shared_inter_size. Inputs 21 to 24 must be provided together; they add the gated shared "
+                           "expert described above to the output.",
+                           "T",
+                           OpSchema::Optional)
+                    .Input(22,
+                           "shared_expert_weight",
+                           "Quantized weight of the shared expert's second projection, in the layout of the "
+                           "MatMulNBits input B for K = shared_inter_size and N = hidden_size.",
+                           "tensor(uint8)",
+                           OpSchema::Optional)
+                    .Input(23,
+                           "shared_expert_scales",
+                           "Scales of shared_expert_weight, in the layout of the MatMulNBits input scales.",
+                           "T",
+                           OpSchema::Optional)
+                    .Input(24,
+                           "shared_expert_gate_weight",
+                           "2D tensor with shape (hidden_size, 1) that projects input to the gate of the shared "
+                           "expert.",
+                           "T",
+                           OpSchema::Optional)
                     .Output(0,
                             "output",
                             "output tensor with same shape of input",
@@ -2697,6 +2773,12 @@ static OpSchema QMoESchema() {
                                     "Constrain router probability/bias types independently of weight scales.")
                     .TypeAndShapeInferenceFunction(QMoETypeAndShapeInference);
   schema.Attr("quant_type", quant_type_doc, AttributeProto::STRING, std::string("int"));
+  schema.Attr("shared_expert_weight_bits", "Bits of shared_expert_weight, as bits of MatMulNBits.", AttributeProto::INT,
+              static_cast<int64_t>(8));
+  schema.Attr("shared_expert_block_size", "Block size of shared_expert_weight, as block_size of MatMulNBits.",
+              AttributeProto::INT, static_cast<int64_t>(32));
+  schema.Attr("shared_expert_weight_prepacked", "Layout of shared_expert_weight, as weight_prepacked of MatMulNBits.",
+              AttributeProto::INT, static_cast<int64_t>(0));
   return schema;
 }
 

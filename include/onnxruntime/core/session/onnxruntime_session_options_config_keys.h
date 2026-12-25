@@ -669,8 +669,9 @@ static const char* const kOrtSessionOptionsCudaQmoeInt3TcMinRoutes = "ep.cuda.qm
 static const char* const kOrtSessionOptionsCudaFpAIntBDequantGemmMinM = "ep.cuda.fpa_intb_dequant_gemm_min_m";
 
 /// "1" lets 8-bit MatMulNBits nodes with the default accuracy_level 0 take the SM 12.0 W8A8 INT8 Tensor Core prefill
-/// path, which rounds activations to INT8 ("0" or unset: only accuracy_level 4 nodes take it). Overrides
-/// ORT_MATMUL_NBITS_W8A8_PREFILL. CUDA graph capture uses the CUTLASS route instead.
+/// path, which rounds activations to INT8 ("0" or unset: only accuracy_level 4 nodes take it). "2" lets 4-bit nodes with
+/// accuracy_level 0 or 4 take it as well, on SM 12.x only. Overrides ORT_MATMUL_NBITS_W8A8_PREFILL. CUDA graph capture
+/// uses the CUTLASS route instead.
 static const char* const kOrtSessionOptionsCudaMatMulNBitsW8A8Prefill = "ep.cuda.matmul_nbits_w8a8_prefill";
 
 /// CUDA QMoE INT3 grouped-prefill controls. Resolved once when the kernel is created; session entries override the

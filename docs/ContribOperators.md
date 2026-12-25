@@ -141,6 +141,7 @@ Do not modify directly.*
   * <a href="#com.microsoft.SampleOp">com.microsoft.SampleOp</a>
   * <a href="#com.microsoft.Sampling">com.microsoft.Sampling</a>
   * <a href="#com.microsoft.ScaledSiLU">com.microsoft.ScaledSiLU</a>
+  * <a href="#com.microsoft.ShiftMixTransition">com.microsoft.ShiftMixTransition</a>
   * <a href="#com.microsoft.SkipGroupNorm">com.microsoft.SkipGroupNorm</a>
   * <a href="#com.microsoft.SkipLayerNormalization">com.microsoft.SkipLayerNormalization</a>
   * <a href="#com.microsoft.SkipSimplifiedLayerNormalization">com.microsoft.SkipSimplifiedLayerNormalization</a>
@@ -2889,9 +2890,27 @@ This version of the operator has been available since version 1 of the 'com.micr
   num_heads_v * head_size_v)). An implementation may sum the recurrence in another order than GatedDeltaNet, so its
   float results, and through them the rounded outputs, can differ from the composition by rounding errors.
   
+  Deferred state updates. pending_conv_state_update, pending_recurrent_state_update and pending_count are given together
+  and hold the state updates an earlier call captured. Request b with pending_count[b] >= 0 first applies its first
+  min(pending_count[b], state_update_capacity) pending rows to its past states, then runs its tokens from there. When
+  capture_count[b] also covers all of its tokens and the node has both state update outputs, the present states of the
+  request are the ones before its tokens: the caller commits any prefix of them by passing this call's state updates as
+  the pending ones of the next call, without a separate replay of the states. Other requests, and all requests with a
+  negative pending_count, get the states after their last token, and a negative pending_count applies nothing. With an
+  active row count (ep.cuda.decode_active_rows_ptr) the tokens of a request are its active ones. The pending inputs must
+  not share memory with the state update outputs. When they are given, the CUDA kernel reads them, the past states and
+  capture_count while the preceding kernel is still running. They must therefore not be written by a node of the same graph
+  run, and a run that is not synchronized with the one that wrote them (disable_synchronize_execution_providers) needs
+  another operation on the stream in between, such as the copy of pending_count.
+  
   The CUDA implementation computes a sequence of at most 8 tokens with head sizes 128, a 4-tap convolution and 16-bit T
   in one kernel on sm_90 and newer, with the arithmetic of the staged decode kernel of GatedDeltaNet (which GatedDeltaNet
   runs for 16 query/key heads and 48 value heads at batch size 1); other shapes run the composition's kernels.
+  
+  bfloat16 sequences of at least 32 tokens with the same head sizes also run in one kernel when the session sets
+  ep.cuda.gated_delta_net_bf16_precision to bf16, except where GatedDeltaNet selects its split engine, which is faster for
+  long sequences of few heads on a large GPU. The kernel has the operand precision of GatedDeltaNet in that mode, but does
+  not round the convolution and recurrence outputs in between.
 
 #### Version
 
@@ -2914,7 +2933,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>When 1, transpose the (num_heads_qk, num_heads_v / num_heads_qk) grid of value heads in the output and gate positions, as described above. Default is 0.</dd>
 </dl>
 
-#### Inputs (11 - 12)
+#### Inputs (11 - 15)
 
 <dl>
 <dt><tt>projected</tt> : T</dt>
@@ -2941,6 +2960,12 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Gated RMS normalization weight, shape (head_size_v).</dd>
 <dt><tt>capture_count</tt> (optional) : TI</dt>
 <dd>Number of leading token transitions to capture for each request, shape (batch_size). Clamped on device to [0, min(state_update_capacity, sequence_length)]. Required exactly when state_update_capacity is positive.</dd>
+<dt><tt>pending_conv_state_update</tt> (optional) : T</dt>
+<dd>Deferred convolution rows of an earlier call, shaped as conv_state_update. Provided together with pending_recurrent_state_update and pending_count.</dd>
+<dt><tt>pending_recurrent_state_update</tt> (optional) : TS</dt>
+<dd>Deferred transitions of an earlier call, shaped as recurrent_state_update.</dd>
+<dt><tt>pending_count</tt> (optional) : TI</dt>
+<dd>Number of leading pending rows to apply to the past states of each request, shape (batch_size). At most state_update_capacity are applied. A negative count turns deferral off for the request.</dd>
 </dl>
 
 #### Outputs (3 - 5)
@@ -2968,7 +2993,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>TG</tt> : tensor(float), tensor(float16), tensor(bfloat16)</dt>
 <dd>Decay and beta are float or the element type of projected. Gate arithmetic is float.</dd>
 <dt><tt>TI</tt> : tensor(int32)</dt>
-<dd>Constrain capture_count to int32.</dd>
+<dd>Constrain capture_count and pending_count to int32.</dd>
 </dl>
 
 
@@ -6616,8 +6641,8 @@ This version of the operator has been available since version 1 of the 'com.micr
       sum_h ReLU(q_h . k), the token_budget / compress_ratio highest scoring blocks are kept, and
       their token indices are emitted (request-local logical positions, i.e. the same numbering as
       past_sequence_lengths + local offset) followed by the causally visible tokens of the trailing
-      incomplete block. There is no position_ids input: QSA positions are the request-local logical
-      cache positions derived from past_sequence_lengths and cumulative_sequence_lengths.
+      incomplete block. The blocks of a row are in no particular order. There is no position_ids input: QSA positions are
+      the request-local logical cache positions derived from past_sequence_lengths and cumulative_sequence_lengths.
   
     policy_mode = "csa" ("compressed sparse attention" block indexer)
       Applies the same window-plan arithmetic as SparseAttentionIndexer (overlap/leftover/new window
@@ -7839,6 +7864,12 @@ This version of the operator has been available since version 1 of the 'com.micr
         sequence_length independent token rows. router_probs and optional router_weights must contain
         one corresponding row per token in either form.
   
+        Optional shared expert (inputs 21 to 24, CUDA only). With routed the result of the experts above, the output is
+          shared = round_T(shared_expert_activation @ shared_expert_weight^T)
+          gate = round_T(sigmoid(round_T(input @ shared_expert_gate_weight)))
+          output = round_T(round_T(routed) + round_T(shared * gate))
+        which equals a MatMulNBits and a GatedAdd in projected mode after the QMoE without these inputs.
+  
         The quantized weights are stored in column major order per expert.
         The quantization block size can be specified. If not provided, column wise quantization is used.
   
@@ -7940,6 +7971,12 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Post-normalization multiplier applied to selected routing weights when routing_type is 'sigmoid' (softmax routing only accepts 1.0).</dd>
 <dt><tt>routing_type</tt> : string</dt>
 <dd>Routing function ('softmax' or 'sigmoid').</dd>
+<dt><tt>shared_expert_block_size</tt> : int</dt>
+<dd>Block size of shared_expert_weight, as block_size of MatMulNBits.</dd>
+<dt><tt>shared_expert_weight_bits</tt> : int</dt>
+<dd>Bits of shared_expert_weight, as bits of MatMulNBits.</dd>
+<dt><tt>shared_expert_weight_prepacked</tt> : int</dt>
+<dd>Layout of shared_expert_weight, as weight_prepacked of MatMulNBits.</dd>
 <dt><tt>swiglu_fusion</tt> : int</dt>
 <dd>Gate/up layout for swiglu or geglu. 0: not fused (swiglu only), 1: fused and interleaved, 2: fused and not interleaved ([gate | up] for geglu).</dd>
 <dt><tt>swiglu_limit</tt> : float</dt>
@@ -7952,7 +7989,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Expert-weight layout selector with quantization-specific meanings. For quant_type='int', -1 and 1 select execution-provider-specific prepacked int4/int8 fc1/fc2 layouts. 0 selects raw [E,N,K/pack] tensors as produced by quantize_matmul_{4,8}bits. For quant_type='nvfp4' on CUDA, -1 (default) and 0 select legacy N-packed [E,K,N/2] bytes; 1 selects K-packed row-major [E,N,K/2] bytes while retaining logical [E,K,N/2] dimensions. NVFP4 block scales and global scales retain their original layouts and values. Ignored for other quantization types. Supported values are -1, 0, and 1; defaults to -1.</dd>
 </dl>
 
-#### Inputs (6 - 21)
+#### Inputs (6 - 25)
 
 <dl>
 <dt><tt>input</tt> : T</dt>
@@ -7997,6 +8034,14 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>3D optional float8e8m0 MXFP activation block-scale tensor for FC1 FP8 activation modes.</dd>
 <dt><tt>fc2_act_block_scale</tt> (optional) : T2</dt>
 <dd>3D optional float8e8m0 MXFP activation block-scale tensor for FC2 FP8 activation modes.</dd>
+<dt><tt>shared_expert_activation</tt> (optional) : T</dt>
+<dd>Activated first projection of a shared expert, shaped like input with last dimension shared_inter_size. Inputs 21 to 24 must be provided together; they add the gated shared expert described above to the output.</dd>
+<dt><tt>shared_expert_weight</tt> (optional) : tensor(uint8)</dt>
+<dd>Quantized weight of the shared expert's second projection, in the layout of the MatMulNBits input B for K = shared_inter_size and N = hidden_size.</dd>
+<dt><tt>shared_expert_scales</tt> (optional) : T</dt>
+<dd>Scales of shared_expert_weight, in the layout of the MatMulNBits input scales.</dd>
+<dt><tt>shared_expert_gate_weight</tt> (optional) : T</dt>
+<dd>2D tensor with shape (hidden_size, 1) that projects input to the gate of the shared expert.</dd>
 </dl>
 
 #### Outputs
@@ -9162,6 +9207,71 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Constrain input and output to floating-point tensors.</dd>
 <dt><tt>M</tt> : tensor(float), tensor(float16), tensor(bfloat16)</dt>
 <dd>Constrain the optional scale to floating-point tensors.</dd>
+</dl>
+
+
+### <a name="com.microsoft.ShiftMixTransition"></a><a name="com.microsoft.shiftmixtransition">**com.microsoft.ShiftMixTransition**</a>
+
+  Everything between two projections of a DFlash2 sublayer. Rows form blocks of block_length; shift(x)[t] is x[t-1]
+  within a block and 0 in the first row of a block. H is the hidden width, G the number of mix groups.
+  
+    y        = round_T(round_T(block_output * F0) + round_T(shift(block_output) * F1))     finish_mix = [F0, F1]
+    r        = residual + y                                                                 (r = residual without y)
+    n        = SimplifiedLayerNormalization(r, norm_weight, epsilon)
+    C        = round_T(round_T(n @ mix_weight) reshaped to [rows, 4, G, 1] + base_mix)      [rows, 4, G, H / G]
+    output   = round_T(round_T(n * C0) + round_T(shift(n) * C1))
+    finish_mix_out = [C2, C3]
+  
+  r is rounded to T before the normalization, as in SkipSimplifiedLayerNormalization. block_output and finish_mix are
+  given together (absent for the first sublayer). mix_weight and base_mix are given together (absent after the last
+  sublayer; output is then n).
+
+#### Version
+
+This version of the operator has been available since version 1 of the 'com.microsoft' operator set.
+
+#### Attributes
+
+<dl>
+<dt><tt>block_length</tt> : int</dt>
+<dd>Rows per draft block.</dd>
+<dt><tt>epsilon</tt> : float</dt>
+<dd>Normalization epsilon.</dd>
+</dl>
+
+#### Inputs (4 - 6)
+
+<dl>
+<dt><tt>block_output</tt> (optional) : T</dt>
+<dd>Previous projection output, shape (rows, H).</dd>
+<dt><tt>finish_mix</tt> (optional) : T</dt>
+<dd>finish_mix_out of the previous transition, shape (rows, 2, H).</dd>
+<dt><tt>residual</tt> : T</dt>
+<dd>Residual stream, shape (rows, H).</dd>
+<dt><tt>norm_weight</tt> : T</dt>
+<dd>Shape (H).</dd>
+<dt><tt>mix_weight</tt> (optional) : T</dt>
+<dd>Shape (H, 4 * G).</dd>
+<dt><tt>base_mix</tt> (optional) : T</dt>
+<dd>Shape (1, 1, 4, G, H / G).</dd>
+</dl>
+
+#### Outputs (1 - 3)
+
+<dl>
+<dt><tt>output</tt> : T</dt>
+<dd>Input of the next projection, shape (rows, H).</dd>
+<dt><tt>residual_out</tt> (optional) : T</dt>
+<dd>Updated residual stream, shape (rows, H).</dd>
+<dt><tt>finish_mix_out</tt> (optional) : T</dt>
+<dd>Shape (rows, 2, H). Requires mix_weight.</dd>
+</dl>
+
+#### Type Constraints
+
+<dl>
+<dt><tt>T</tt> : tensor(bfloat16), tensor(float16)</dt>
+<dd>Constrain the data type to 16-bit floats.</dd>
 </dl>
 
 

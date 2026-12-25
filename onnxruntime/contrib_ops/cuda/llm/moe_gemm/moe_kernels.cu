@@ -1750,6 +1750,140 @@ void expandInputRowsKernelLauncher(const InputActivationsType* unpermuted_input,
                      reinterpret_cast<const InputActivationsType*>(prequant_scales));
 }
 
+#ifdef ENABLE_FP4
+// Quantizes every token to NVFP4 (global scale 1), in the layout of the activations of a single expert. Expanding the
+// packed rows gives the same bits as quantizing each of the k copies of a token and reads a quarter of the data.
+template <class InputActivationsType>
+__global__ void quantizeRowsNvfp4Kernel(const InputActivationsType* input, uint32_t* output,
+                                        TmaWarpSpecializedGroupedGemmInput::ElementSF* output_sf, int64_t num_rows,
+                                        int64_t hidden_size) {
+  constexpr int VecSize = TmaWarpSpecializedGroupedGemmInput::NVFP4BlockScaleVectorSize;
+  using DataElem = cutlass::Array<InputActivationsType, CVT_FP4_ELTS_PER_THREAD>;
+  const int64_t padded_hidden_size = TmaWarpSpecializedGroupedGemmInput::alignToSfDim(
+      hidden_size, TmaWarpSpecializedGroupedGemmInput::MinKDimAlignmentNVFP4);
+  const int64_t elems_in_row = hidden_size / CVT_FP4_ELTS_PER_THREAD;
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  asm volatile("griddepcontrol.wait;");
+#endif
+  for (int64_t row = blockIdx.x; row < num_rows; row += gridDim.x) {
+    const auto* source = reinterpret_cast<const DataElem*>(input + row * hidden_size);
+    for (int64_t elem = threadIdx.x; elem < elems_in_row; elem += blockDim.x) {
+      DataElem in_vec = source[elem];
+      output[row * elems_in_row + elem] =
+          quantizePackedFPXValue<InputActivationsType, __nv_fp4_e2m1, DataElem, VecSize>(
+              in_vec, 1.0f, /*num_tokens_before_expert=*/0, /*expert_id=*/0, row, elem, padded_hidden_size, output_sf,
+              TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType::NVFP4);
+    }
+  }
+}
+
+// `scratch` holds the packed rows followed by their scaling factors.
+template <class InputActivationsType>
+const TmaWarpSpecializedGroupedGemmInput::ElementSF* quantizeRowsNvfp4(const InputActivationsType* input, void* scratch,
+                                                                       int64_t num_rows, int64_t hidden_size,
+                                                                       cudaStream_t stream) {
+  auto* sf = reinterpret_cast<TmaWarpSpecializedGroupedGemmInput::ElementSF*>(static_cast<uint8_t*>(scratch) +
+                                                                              num_rows * hidden_size / 2);
+  static const int64_t smCount = onnxruntime::llm::common::getMultiProcessorCount();
+  const int64_t blocks = std::min(smCount * 8, num_rows);
+  quantizeRowsNvfp4Kernel<InputActivationsType><<<blocks, EXPAND_THREADS_PER_BLOCK, 0, stream>>>(
+      input, static_cast<uint32_t*>(scratch), sf, num_rows, hidden_size);
+  return sf;
+}
+
+// expandInputRowsKernel for packed NVFP4 rows whose width is a multiple of 64: a warp copies four rows at a time with
+// 16-byte (values) and 4-byte (scaling factors) accesses, and zeroes the scaling factors of the rows that pad an
+// expert.
+__global__ void expandPackedNvfp4RowsKernel(const uint32_t* input,
+                                            const TmaWarpSpecializedGroupedGemmInput::ElementSF* input_sf,
+                                            uint32_t* output, TmaWarpSpecializedGroupedGemmInput::ElementSF* output_sf,
+                                            const int* permuted_row_to_unpermuted_row, const int* permuted_row_experts,
+                                            const int64_t* expert_first_token_offset, int num_tokens, int hidden_size,
+                                            int num_experts) {
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  asm volatile("griddepcontrol.wait;");
+#endif
+  constexpr int kRows = 4;
+  constexpr int kSfRows = TmaWarpSpecializedGroupedGemmInput::MinNDimAlignmentNVFP4;
+  const int lane = threadIdx.x & 31;
+  const int warp = blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5);
+  const int warps = gridDim.x * (blockDim.x / 32);
+  const int sf_words = hidden_size / 64;  // four scaling factors each
+  const int vectors = hidden_size / 32;   // 16 bytes each
+  // The word of scaling factors `word` of a row in the swizzled layout of get_sf_out_offset_128x4.
+  const auto sf_index = [&](int row, int word) {
+    return ((static_cast<int64_t>(row / kSfRows) * sf_words + word) * 32 + row % 32) * 4 + row % kSfRows / 32;
+  };
+  const auto expert_sf = [&](int expert, int64_t first) {
+    return reinterpret_cast<uint32_t*>(
+        output_sf + getOffsetActivationSF(expert, first, hidden_size,
+                                          TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType::NVFP4));
+  };
+  const auto* source = reinterpret_cast<const uint4*>(input);
+  const auto* source_sf = reinterpret_cast<const uint32_t*>(input_sf);
+  auto* destination = reinterpret_cast<uint4*>(output);
+  const int rows = static_cast<int>(expert_first_token_offset[num_experts]);
+  for (int row0 = warp * kRows; row0 < rows; row0 += warps * kRows) {
+    int source_row[kRows];
+    int expert[kRows];
+#pragma unroll
+    for (int i = 0; i < kRows; ++i) {
+      source_row[i] = row0 + i < rows ? permuted_row_to_unpermuted_row[row0 + i] : -1;
+      expert[i] = row0 + i < rows ? permuted_row_experts[row0 + i] : 0;
+    }
+    int64_t first[kRows];
+#pragma unroll
+    for (int i = 0; i < kRows; ++i) {
+      if (source_row[i] >= 0) source_row[i] %= num_tokens;
+      first[i] = expert_first_token_offset[expert[i]];
+    }
+    for (int v = lane; v < vectors; v += 32) {
+      uint4 values[kRows];
+#pragma unroll
+      for (int i = 0; i < kRows; ++i) {
+        if (source_row[i] >= 0) values[i] = source[static_cast<int64_t>(source_row[i]) * vectors + v];
+      }
+#pragma unroll
+      for (int i = 0; i < kRows; ++i) {
+        if (source_row[i] >= 0) destination[static_cast<int64_t>(row0 + i) * vectors + v] = values[i];
+      }
+    }
+    for (int w = lane; w < sf_words; w += 32) {
+      uint32_t values[kRows];
+#pragma unroll
+      for (int i = 0; i < kRows; ++i) {
+        if (source_row[i] >= 0) values[i] = source_sf[sf_index(source_row[i], w)];
+      }
+#pragma unroll
+      for (int i = 0; i < kRows; ++i) {
+        if (source_row[i] >= 0)
+          expert_sf(expert[i], first[i])[sf_index(static_cast<int>(row0 + i - first[i]), w)] = values[i];
+      }
+    }
+  }
+  for (int pad = warp; pad < num_experts * kSfRows; pad += warps) {
+    const int expert = pad / kSfRows;
+    const int64_t first = expert_first_token_offset[expert];
+    const int expert_rows = static_cast<int>(expert_first_token_offset[expert + 1] - first);
+    const int row = expert_rows + pad % kSfRows;
+    if (row >= TmaWarpSpecializedGroupedGemmInput::alignToSfDim(expert_rows, kSfRows)) continue;
+    for (int w = lane; w < sf_words; w += 32) expert_sf(expert, first)[sf_index(row, w)] = 0;
+  }
+}
+
+void expandPackedNvfp4Rows(const void* input, const TmaWarpSpecializedGroupedGemmInput::ElementSF* input_sf,
+                           void* output, TmaWarpSpecializedGroupedGemmInput::ElementSF* output_sf,
+                           const int* permuted_row_to_unpermuted_row, const int* permuted_row_experts,
+                           const int64_t* expert_first_token_offset, int64_t num_rows, int64_t hidden_size,
+                           int num_experts, cudaStream_t stream) {
+  static const int smCount = onnxruntime::llm::common::getMultiProcessorCount();
+  expandPackedNvfp4RowsKernel<<<smCount * 8, EXPAND_THREADS_PER_BLOCK, 0, stream>>>(
+      static_cast<const uint32_t*>(input), input_sf, static_cast<uint32_t*>(output), output_sf,
+      permuted_row_to_unpermuted_row, permuted_row_experts, expert_first_token_offset, static_cast<int>(num_rows),
+      static_cast<int>(hidden_size), num_experts);
+}
+#endif
+
 #define INSTANTIATE_EXPAND_INPUT_ROWS(InputActivationsType, ExpandedActivationsType)                      \
   template void expandInputRowsKernelLauncher<InputActivationsType, ExpandedActivationsType>(             \
       const InputActivationsType* unpermuted_input, ExpandedActivationsType* permuted_output,             \
@@ -1850,6 +1984,7 @@ __global__ void finalizeMoeRoutingKernel(const GemmOutputType* expanded_permuted
   if (STAGE_ROUTING && early_routing_loads) {
     asm volatile("griddepcontrol.wait;" ::: "memory");
   }
+  asm volatile("griddepcontrol.launch_dependents;");
 #endif
 
 #pragma unroll
@@ -1914,9 +2049,6 @@ __global__ void finalizeMoeRoutingKernel(const GemmOutputType* expanded_permuted
     OutputElem output_elem = arrayConvert<ComputeElem, OutputElem>(thread_output);
     reduced_row_ptr_v[elem_index] = output_elem;
   }
-#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
-  asm volatile("griddepcontrol.launch_dependents;");
-#endif
 }
 
 template <typename OutputType, class GemmOutputType, class ScaleBiasType, ScaleMode SCALE_MODE, int ExpertsPerToken>
@@ -3364,10 +3496,31 @@ void CutlassMoeFCRunner<T, WeightType, OutputType, InputType, ScaleBiasType, Ena
     if (skip_expand_input_rows) {
       fc1_permuted_row_to_source_row = permuted_row_to_unpermuted_row_;
     } else {
-      expandInputRowsKernelLauncher(input_activations, gemm1_input_expand, token_topk_unpermuted_scales,
-                                    permuted_token_final_scales_, permuted_row_to_unpermuted_row_, num_rows, hidden_size, experts_per_token,
-                                    num_experts_per_node, quant_params, use_per_expert_act_scale, expert_first_token_offset_,
-                                    fc1_fp4_act_scale_, input_sf, use_w4afp8 ? quant_params.groupwise.fc1.act_scales : nullptr, stream);
+      bool expanded = false;
+#ifdef ENABLE_FP4
+      if constexpr (std::is_same_v<T, __nv_fp4_e2m1> &&
+                    (std::is_same_v<InputType, half> || std::is_same_v<InputType, __nv_bfloat16>)) {
+        // The output of gemm1 is not written yet, so its buffer holds the packed rows.
+        constexpr int64_t kMinRowsToPrequantize = 64;
+        if (is_gated_activation && experts_per_token > 1 && num_rows >= kMinRowsToPrequantize && input_sf == nullptr &&
+            quant_params.fp4.fc1.act_global_scale == nullptr && permuted_token_final_scales_ == nullptr &&
+            hidden_size % 64 == 0 && expanded_num_rows <= std::numeric_limits<int>::max() / 128) {
+          const auto* source_sf =
+              quantizeRowsNvfp4(input_activations, glu_inter_result_, num_rows, hidden_size, stream);
+          expandPackedNvfp4Rows(glu_inter_result_, source_sf, gemm1_input_expand, fc1_fp4_act_scale_,
+                                permuted_row_to_unpermuted_row_, permuted_token_selected_experts_,
+                                expert_first_token_offset_, num_rows, hidden_size, num_experts_per_node, stream);
+          expanded = true;
+        }
+      }
+#endif
+      if (!expanded) {
+        expandInputRowsKernelLauncher(input_activations, gemm1_input_expand, token_topk_unpermuted_scales,
+                                      permuted_token_final_scales_, permuted_row_to_unpermuted_row_, num_rows,
+                                      hidden_size, experts_per_token, num_experts_per_node, quant_params,
+                                      use_per_expert_act_scale, expert_first_token_offset_, fc1_fp4_act_scale_,
+                                      input_sf, use_w4afp8 ? quant_params.groupwise.fc1.act_scales : nullptr, stream);
+      }
     }
     const auto* gemm1_input = skip_expand_input_rows ? reinterpret_cast<const T*>(input_activations)
                                                      : static_cast<const T*>(gemm1_input_expand);
@@ -3755,7 +3908,7 @@ std::map<std::string, std::pair<size_t, size_t>> GemmProfilerBackend::getProfile
 
   // FP4 sizes
   quant_1_size = is_fp4_w_quant && !is_wfp4a16_groupwise_quant ? sizeof(float) : quant_1_size;
-  quant_2_size = is_fp4_w_quant && !is_wfp4a16_groupwise_quant ? getOffsetWeightSF(num_experts_per_node, inter_size, hidden_size, mScalingType) * sizeof(TmaWarpSpecializedGroupedGemmInput::ElementSF)
+  quant_2_size = is_fp4_w_quant && !is_wfp4a16_groupwise_quant ? getOffsetWeightSF(num_experts_per_node, fc1_out_size, hidden_size, mScalingType) * sizeof(TmaWarpSpecializedGroupedGemmInput::ElementSF)
                                                                : quant_2_size;
   quant_3_size = is_fp4_w_quant && !is_wfp4a16_groupwise_quant ? num_experts_per_node * sizeof(float) : quant_3_size;
   quant_4_size = is_fp4_w_quant && !is_wfp4a16_groupwise_quant ? sizeof(float) : quant_4_size;
