@@ -3495,6 +3495,9 @@ TEST(WebGpuContextTest, ExternalDeviceValueWarnsAndIsIgnored) {
 }
 
 TEST(WebGpuContextTest, PreservedDefaultContextReusesMatchingConfigAndRecreatesOnMismatch) {
+#if !GTEST_HAS_DEATH_TEST || defined(__wasm__) || defined(USE_EXTERNAL_DAWN)
+  GTEST_SKIP() << "Device error injection and context cleanup require an isolated ORT-owned Dawn device.";
+#else
   RunWithFreshDefaultContext([]() {
     ConfigOptions base_options;
     ASSERT_STATUS_OK(base_options.AddConfigEntry(kPreserveDevice, kPreserveDevice_ON));
@@ -3583,19 +3586,37 @@ TEST(WebGpuContextTest, PreservedDefaultContextReusesMatchingConfigAndRecreatesO
       ASSERT_NE(first_device.Get(), nullptr);
     }
 
-    // Idle preserved context whose Dawn device was lost/destroyed must be recreated even when
-    // creation-time config matches.
+    // Recovery with omitted options must preserve the replacement device beyond the recovering EP.
     first_device.Destroy();
+    const ConfigOptions omitted_options{};
     wgpu::Device recovered_device;
+    wgpu::Buffer recovered_buffer;
+    const std::array<uint32_t, 1> expected{42u};
     {
-      auto recovered_ep = WebGpuProviderFactoryCreator::Create(base_options)->CreateProvider();
+      auto recovered_ep = WebGpuProviderFactoryCreator::Create(omitted_options)->CreateProvider();
       ASSERT_NE(recovered_ep, nullptr);
       const auto& recovered_context = webgpu::WebGpuContextFactory::GetContext(0);
       recovered_device = recovered_context.Device();
-      EXPECT_NE(recovered_device.Get(), nullptr);
-      EXPECT_NE(recovered_device.Get(), first_device.Get());
+      ASSERT_NE(recovered_device.Get(), nullptr);
+      ASSERT_NE(recovered_device.Get(), first_device.Get());
+      EXPECT_EQ(recovered_context.ValidationMode(), webgpu::ValidationMode::Basic);
       EXPECT_EQ(recovered_context.Instance().WaitAny(recovered_device.GetLostFuture(), 0), wgpu::WaitStatus::TimedOut);
+
+      wgpu::BufferDescriptor desc{};
+      desc.size = sizeof(expected);
+      desc.usage = wgpu::BufferUsage::CopySrc | wgpu::BufferUsage::CopyDst;
+      recovered_buffer = recovered_device.CreateBuffer(&desc);
+      ASSERT_NE(recovered_buffer.Get(), nullptr);
+      recovered_device.GetQueue().WriteBuffer(recovered_buffer, 0, expected.data(), sizeof(expected));
     }
+    {
+      auto third_ep = WebGpuProviderFactoryCreator::Create(omitted_options)->CreateProvider();
+      ASSERT_NE(third_ep, nullptr);
+      auto& third_context = webgpu::WebGpuContextFactory::GetContext(0);
+      ASSERT_EQ(third_context.Device().Get(), recovered_device.Get());
+      EXPECT_EQ(ReadBufferWithExternalCommandEncoder<1>(third_context, recovered_buffer.Get()), expected);
+    }
+    recovered_buffer = nullptr;
 
     // Idle preserved context with an uncaptured device error must also be recreated when acquired
     // via allocator DefaultContext(), preserving the original creation-time configuration.
@@ -3623,7 +3644,6 @@ TEST(WebGpuContextTest, PreservedDefaultContextReusesMatchingConfigAndRecreatesO
       EXPECT_EQ(preserved_before_mismatch.Get(), default_context_device.Get());
     }
 
-#if !defined(__wasm__) && !defined(USE_EXTERNAL_DAWN)
     // Shared allocator recovery of an idle preserved context with explicit adapterIndex must
     // preserve that adapter selection so a later session requesting the same adapterIndex does
     // not fail the active-context selector check while the allocator retains context 0.
@@ -3661,7 +3681,6 @@ TEST(WebGpuContextTest, PreservedDefaultContextReusesMatchingConfigAndRecreatesO
       recovered_adapter_device = nullptr;
       lost_adapter_device = nullptr;
     }
-#endif
 
     // Idle preserved context with a different creation-time limit/mode must be recreated.
     {
@@ -3691,10 +3710,27 @@ TEST(WebGpuContextTest, PreservedDefaultContextReusesMatchingConfigAndRecreatesO
 #endif
 
     {
-      auto runnable_ep = WebGpuProviderFactoryCreator::Create(base_options)->CreateProvider();
+      ConfigOptions runnable_options = base_options;
+      ASSERT_STATUS_OK(runnable_options.AddConfigEntry(kMaxStorageBuffersPerShaderStage, "8"));
+      auto runnable_ep = WebGpuProviderFactoryCreator::Create(runnable_options)->CreateProvider();
       ASSERT_NE(runnable_ep, nullptr);
-      EXPECT_NE(webgpu::WebGpuContextFactory::GetContext(0).Device().Get(), nullptr);
+
+      // An explicit opt-out on recovery keeps the device limits and releases the context with the EP.
+      wgpu::Device lost_device = webgpu::WebGpuContextFactory::GetContext(0).Device();
+      ASSERT_NE(lost_device.Get(), nullptr);
+      runnable_ep.reset();
+      lost_device.Destroy();
+      ConfigOptions opt_out;
+      ASSERT_STATUS_OK(opt_out.AddConfigEntry(kPreserveDevice, kPreserveDevice_OFF));
+      auto opt_out_ep = WebGpuProviderFactoryCreator::Create(opt_out)->CreateProvider();
+      ASSERT_NE(opt_out_ep, nullptr);
+      const auto& opt_out_context = webgpu::WebGpuContextFactory::GetContext(0);
+      EXPECT_NE(opt_out_context.Device().Get(), lost_device.Get());
+      EXPECT_EQ(opt_out_context.DeviceLimits().maxStorageBuffersPerShaderStage, 8u);
     }
+#if !defined(ORT_NO_EXCEPTIONS)
+    EXPECT_THROW(webgpu::WebGpuContextFactory::GetContext(0), OnnxRuntimeException);
+#endif
 
     // Release all outer wgpu::Device handles before the cache-interface block below (which may
     // call WebGpuContextFactory::Cleanup() and destroy default_instance_).
@@ -3703,7 +3739,6 @@ TEST(WebGpuContextTest, PreservedDefaultContextReusesMatchingConfigAndRecreatesO
     recovered_device = nullptr;
     first_device = nullptr;
 
-#if !defined(__wasm__)
     // A preserved context configured with dawnCacheInterface must be inherited (not recreated)
     // by a subsequent sequential session that omits dawnCacheInterface, carry the inherited
     // cache interface across recreation when another creation-time option changes (e.g.
@@ -3832,8 +3867,8 @@ TEST(WebGpuContextTest, PreservedDefaultContextReusesMatchingConfigAndRecreatesO
       recreated_cached_device = nullptr;
       cached_device = nullptr;
     }
-#endif
   });
+#endif
 }
 
 #if !defined(__wasm__)

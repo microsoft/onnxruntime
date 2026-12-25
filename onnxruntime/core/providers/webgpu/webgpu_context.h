@@ -210,7 +210,8 @@ struct WebGpuContextConfig {
 #endif
   };
   bool enable_robustness_explicitly_set{false};
-  bool preserve_device{false};
+  // When omitted, compatible recovery inherits the original policy. Fresh contexts default to false.
+  std::optional<bool> preserve_device;
   WeightLoadAccelerationMode weight_load_acceleration_mode{
       WeightLoadAccelerationMode::Off};
   bool weight_load_acceleration_mode_explicitly_set{false};
@@ -255,9 +256,6 @@ class WebGpuContextFactory {
   struct WebGpuContextInfo {
     std::unique_ptr<WebGpuContext> context;
     int ref_count;
-#if !defined(__wasm__)
-    const OrtDawnCacheInterface* dawn_cache_interface{nullptr};
-#endif
     WebGpuContextConfig creation_config{};
   };
 
