@@ -616,6 +616,16 @@ static const char* const kOrtSessionOptionsCudaHc8W8A8DownPrefill = "ep.cuda.hyp
 /// ORT_ENABLE_SMALL_N_GEMV=1/0, when set, forces the small-N GEMV on/off and bypasses tuning.
 static const char* const kOrtSessionOptionsCudaEnableGemmAutoTune = "ep.cuda.enable_gemm_auto_tune";
 
+/// Controls whether the CUDA plugin EP flushes the WDDM command queue after an asynchronous replay of a captured CUDA
+/// graph (run option "disable_synchronize_execution_providers" set to "1"). A Windows WDDM driver can hold queued work
+/// on a stream until the next query or synchronization, so "0" (default) submits every replay immediately via
+/// cudaStreamQuery. "1" leaves submission to the application, which can queue additional work behind the replay and
+/// submit all of it with a single cudaStreamQuery or stream synchronization. That matters without hardware-accelerated
+/// GPU scheduling, where only the next submission is ready when the GPU finishes one: a step of several short
+/// submissions pays for an interrupt (about 40 us) at most of them.
+/// Accepts only "0" and "1"; any other value fails session initialization.
+static const char* const kOrtSessionOptionsCudaDeferGraphSubmission = "ep.cuda.defer_graph_submission";
+
 /// Controls the intermediate precision of the CUDA GatedDeltaNet chunked prefill kernels when the
 /// input/output tensor type is BFloat16:
 /// - "fp32" (default): preserve 24-bit FP32 state and chunk-update residuals using 3-slice BF16

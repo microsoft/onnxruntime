@@ -51,10 +51,22 @@ Session::Run()
 |-----------|------|---------|-------------|
 | `ep.cuda.enable_cuda_graph` | bool | false | Enable CUDA graph capture/replay |
 | `ep.cuda.min_num_runs_before_cuda_graph_capture` | int | 2 | Warmup runs before capture |
+| `ep.cuda.defer_graph_submission` | `"0"` / `"1"` | `"0"` | Defer WDDM submission of asynchronous graph replays to the application (see [Deferred Graph Submission](#deferred-graph-submission)) |
 
 Legacy flat alias `enable_cuda_graph` is also supported.
 
 The provider option `user_compute_stream` (a `cudaStream_t` passed as a pointer) may be combined with `enable_cuda_graph`. See [User Compute Stream + CUDA Graph](#user-compute-stream--cuda-graph).
+
+### Deferred Graph Submission
+
+By default (`ep.cuda.defer_graph_submission = "0"`), every asynchronous CUDA graph replay (when run option `disable_synchronize_execution_providers` is `"1"`) calls `cudaStreamQuery` on the graph stream so a Windows WDDM driver submits `cudaGraphLaunch` to the GPU immediately.
+
+On Windows without hardware-accelerated GPU scheduling, only the next submission is ready when the GPU finishes one, so splitting a step of several short graphs into separate submissions incurs an inter-submission scheduling gap (about 40 us) between them. Calling `cudaSetDevice` under WDDM also flushes queued commands even when the device is already current. To avoid these extra scheduling gaps:
+
+- `CudaEp::ReplayGraphImpl` checks `cudaGetDevice` first and calls `cudaSetDevice` only when a different device is current.
+- Setting `ep.cuda.defer_graph_submission` to `"1"` (accepts only `"0"` and `"1"`; any other value fails session initialization with `ORT_INVALID_ARGUMENT`) skips the per-replay `cudaStreamQuery` during asynchronous replays.
+
+**Caller contract:** When `ep.cuda.defer_graph_submission` is `"1"` and replays run asynchronously (`disable_synchronize_execution_providers = "1"`), the application is responsible for flushing/submitting the queued stream work to the GPU by calling `cudaStreamQuery` or synchronizing the stream (e.g., `cudaStreamSynchronize`) once it has enqueued the desired batch of work behind the replay. Synchronous replays (`disable_synchronize_execution_providers = "0"`) are unaffected because ORT synchronizes the EP after replay.
 
 ---
 
@@ -156,7 +168,7 @@ Concurrent `Session::Run()` is advertised by the CUDA plugin EP when the host OR
    - `test_cuda_graph_with_mempool` — graph capture with `arena.use_cuda_mempool=1`
    - `test_cuda_graph_annotation_id` — multiple graphs via `gpu_graph_id` run config
    - `test_cuda_graph_add_model` — graph capture with Add op (arena-backed)
-4. `onnxruntime/test/providers/cuda/plugin/cuda_plugin_user_stream_graph_test.cc` is a C++ test (gated by `ORT_UNIT_TEST_HAS_CUDA_PLUGIN_EP`) covering `user_compute_stream` combined with `enable_cuda_graph`: it verifies session creation succeeds with both options set (regression for the removed validation), capture + replay on the user stream produce correct results, and replay after an in-place input update on the user stream is correct.
+4. `onnxruntime/test/providers/cuda/plugin/cuda_plugin_user_stream_graph_test.cc` is a C++ test (gated by `ORT_UNIT_TEST_HAS_CUDA_PLUGIN_EP`) covering `user_compute_stream` combined with `enable_cuda_graph` and `ep.cuda.defer_graph_submission`: it verifies session creation succeeds with both options set (regression for the removed validation), capture + replay on the user stream produce correct results, replay after an in-place input update on the user stream is correct, `ep.cuda.defer_graph_submission` option validation (`"0"`, `"1"`, and invalid value rejection), and asynchronous graph replay with deferred submission.
 
 ## Future Work
 
