@@ -170,6 +170,35 @@ class StaticQuantizeRunnerTestBase:
                 self.run_static_quantize_runner(script_args)
 
 
+class TestMatMulArguments(StaticQuantizeRunnerTestBase, unittest.TestCase):
+    def onnx_model(self) -> onnx.ModelProto:
+        weight = onnx.numpy_helper.from_array(np.random.rand(4, 3).astype(np.float32), "weight")
+        graph = onnx.helper.make_graph(
+            [onnx.helper.make_node("MatMul", ["input_0", "weight"], ["output_0"], name="MatMul0")],
+            "MatMulGraph",
+            [onnx.helper.make_tensor_value_info("input_0", onnx.TensorProto.FLOAT, (2, 4))],
+            [onnx.helper.make_tensor_value_info("output_0", onnx.TensorProto.FLOAT, (2, 3))],
+            initializer=[weight],
+        )
+        return onnx.helper.make_model(graph, opset_imports=[onnx.helper.make_opsetid("", 21)])
+
+    def test_op_per_channel_axis(self):
+        quant_model = self.run_static_quantize_runner(["--per_channel", "--op_per_channel_axis", "MatMul", "1"])
+        weight_dq = next(n for n in quant_model.graph.node if n.input[0] == "weight_quantized")
+        self.assertEqual(onnx.helper.get_node_attr_value(weight_dq, "axis"), 1)
+
+    def test_model_path_without_directory(self):
+        previous_dir = os.getcwd()
+        self.run_static_quantize_runner([])  # writes model.onnx and the test data set
+        os.chdir(self._tmp_dir_path)
+        try:
+            with mock.patch("sys.argv", ["static_quantize_runner.py", "-i", "model.onnx", "-o", "relative.onnx"]):
+                static_quantize_runner.main()
+            self.assertTrue(os.path.exists("relative.onnx"))
+        finally:
+            os.chdir(previous_dir)
+
+
 class TestAdd(StaticQuantizeRunnerTestBase, unittest.TestCase):
     def onnx_model(self, inp_shape=(4, 3, 32, 32)) -> onnx.ModelProto:
         graph_inputs = [
