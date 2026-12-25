@@ -4,10 +4,12 @@
 'use strict';
 
 const EventEmitter = require('node:events');
+const fs = require('node:fs');
+const http = require('node:http');
 const path = require('path');
 const { runShellCmd } = require('./utils');
 
-const launchBrowserAndRunTests = async (logPrefix, port) => {
+const launchBrowserAndRunTests = async (logPrefix, port, host = 'localhost') => {
   const testResults = [];
   const puppeteer = require('puppeteer-core');
   let browser;
@@ -46,7 +48,7 @@ const launchBrowserAndRunTests = async (logPrefix, port) => {
         pageErrors.push(err.message || String(err));
       });
       try {
-        await page.goto(`http://localhost:${port}`);
+        await page.goto(`http://${host}:${port}`);
         // wait for the page to load
         await page.waitForSelector('#ortstate', { visible: true });
         // if multi-thread is enabled, check the checkbox
@@ -191,8 +193,88 @@ async function verifyAssets(testCaseName, testers) {
   }
 }
 
+/**
+ * Build a Vite app with a cross-origin `base` CDN URL and serve the HTML shell on one origin while serving built
+ * assets from a separate CDN origin that returns the HTML app shell (HTTP 200) for any missing asset path.
+ *
+ * This verifies that cross-origin proxy startup fetches the bundler-emitted hashed worker chunk URL rather than
+ * guessing an unhashed sibling filename (which would receive HTTP 200 HTML from an SPA fallback and fail).
+ */
+async function runCrossOriginSpaFallbackTest(testCaseName) {
+  const wd = path.join(__dirname, 'testcases', testCaseName);
+  const logPrefix = `${testCaseName}:prod:cross-origin-cdn`;
+  const distDir = path.join(wd, 'dist');
+  const mime = {
+    '.html': 'text/html',
+    '.css': 'text/css',
+    '.js': 'text/javascript',
+    '.mjs': 'text/javascript',
+    '.wasm': 'application/wasm',
+  };
+
+  const resolvedDistDir = path.resolve(distDir);
+  const indexHtmlPath = path.join(resolvedDistDir, 'index.html');
+  const fallbackAssetRequests = [];
+  const cdnServer = http.createServer((req, res) => {
+    const pathname = new URL(req.url, 'http://localhost').pathname;
+    const normalizedRel = path.posix.normalize(pathname).replace(/^\/+/, '');
+    const candidatePath = path.resolve(resolvedDistDir, normalizedRel);
+    const isInsideDist = candidatePath.startsWith(resolvedDistDir + path.sep);
+    const hasAsset = isInsideDist && fs.existsSync(candidatePath) && fs.statSync(candidatePath).isFile();
+    if (!hasAsset && pathname !== '/' && pathname !== '/favicon.ico') {
+      fallbackAssetRequests.push(pathname);
+    }
+    // Missing asset paths return the SPA HTML app shell with HTTP 200 to simulate common CDN/SPA fallback servers.
+    const filePath = hasAsset ? candidatePath : indexHtmlPath;
+    const ext = path.extname(filePath);
+    res.writeHead(200, {
+      'Content-Type': mime[ext] || 'application/octet-stream',
+      'Access-Control-Allow-Origin': '*',
+      'Cross-Origin-Resource-Policy': 'cross-origin',
+    });
+    fs.createReadStream(filePath).pipe(res);
+  });
+
+  const appServer = http.createServer((req, res) => {
+    const pathname = new URL(req.url, 'http://localhost').pathname;
+    if (pathname === '/favicon.ico') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    fs.createReadStream(indexHtmlPath).pipe(res);
+  });
+
+  await new Promise((resolve) => cdnServer.listen(0, '127.0.0.1', resolve));
+  await new Promise((resolve) => appServer.listen(0, '127.0.0.1', resolve));
+
+  try {
+    const cdnPort = cdnServer.address().port;
+    const appPort = appServer.address().port;
+    console.log(`[${logPrefix}] Building with cross-origin base http://127.0.0.1:${cdnPort}/...`);
+    await runShellCmd(`npx vite build --base=http://127.0.0.1:${cdnPort}/`, { wd });
+
+    console.log(`[${logPrefix}] Testing...`);
+    const testResults = await launchBrowserAndRunTests(logPrefix, appPort, '127.0.0.1');
+    console.log(`[${logPrefix}] test result:`, testResults);
+    if (fallbackAssetRequests.length > 0) {
+      throw new Error(
+        `[${logPrefix}] Unexpected requests for missing/unhashed assets: ${fallbackAssetRequests.join(', ')}`,
+      );
+    }
+    if (testResults.some((r) => !r.success)) {
+      throw new Error(`[${logPrefix}] test failed.`);
+    }
+  } finally {
+    await new Promise((resolve) => cdnServer.close(resolve));
+    await new Promise((resolve) => appServer.close(resolve));
+  }
+}
+
 module.exports = {
   runDevTest,
   runProdTest,
+  runCrossOriginSpaFallbackTest,
   verifyAssets,
 };

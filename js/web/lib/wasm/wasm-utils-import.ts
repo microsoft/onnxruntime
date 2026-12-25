@@ -180,10 +180,30 @@ const createProxyWorker: ((urlOverride?: string) => Worker) | undefined =
 
 const crossOriginWorkerShimUrls = new Map<string, string>();
 
+const canWrapGlobalWorker = (): boolean => {
+  if (typeof globalThis === 'undefined' || typeof Worker === 'undefined') {
+    return false;
+  }
+  const desc = Object.getOwnPropertyDescriptor(globalThis, 'Worker');
+  return desc ? desc.writable === true || typeof desc.set === 'function' : Object.isExtensible(globalThis);
+};
+
+const resolveAbsoluteWorkerUrl = (rawUrl: unknown): string | undefined => {
+  const rawStr = rawUrl instanceof URL ? rawUrl.href : typeof rawUrl === 'string' ? rawUrl : undefined;
+  if (!rawStr) {
+    return undefined;
+  }
+  try {
+    return typeof location !== 'undefined' ? new URL(rawStr, location.href).href : new URL(rawStr).href;
+  } catch {
+    return undefined;
+  }
+};
+
 /**
  * Construct a Worker, falling back to a memoized same-origin Blob shim if the browser throws `SecurityError` for a
- * cross-origin worker chunk URL (e.g., Webpack 5 / Next.js with a cross-origin `output.publicPath` / `assetPrefix`
- * CDN). Memoizing the tiny shim URL avoids premature revocation while workers (or nested pthreads) load it.
+ * cross-origin worker chunk URL (e.g., Webpack 5 / Next.js / Vite with a cross-origin `publicPath` / `base` CDN).
+ * Memoizing the tiny shim URL avoids premature revocation while workers (or nested pthreads) load it.
  */
 export const constructWorkerWithCrossOriginFallback = (
   target: typeof Worker,
@@ -201,16 +221,7 @@ export const constructWorkerWithCrossOriginFallback = (
       typeof e === 'object' &&
       (e as { name?: unknown }).name === 'SecurityError'
     ) {
-      const rawUrl = argArray[0];
-      const rawStr = rawUrl instanceof URL ? rawUrl.href : typeof rawUrl === 'string' ? rawUrl : undefined;
-      let resolvedUrl: string | undefined;
-      if (rawStr) {
-        try {
-          resolvedUrl = typeof location !== 'undefined' ? new URL(rawStr, location.href).href : rawStr;
-        } catch {
-          resolvedUrl = undefined;
-        }
-      }
+      const resolvedUrl = resolveAbsoluteWorkerUrl(argArray[0]);
       if (resolvedUrl && /^https?:\/\//i.test(resolvedUrl)) {
         const opts = argArray[1] as WorkerOptions | undefined;
         const workerType = opts?.type === 'module' ? 'module' : 'classic';
@@ -233,55 +244,74 @@ export const constructWorkerWithCrossOriginFallback = (
   }
 };
 
-const createBundledProxyWorkerWithCrossOriginFallback = (failedPreload?: {
-  readonly url: string;
-  readonly error: unknown;
-}): Worker => {
+/**
+ * Run `createProxyWorker()` under a temporary `globalThis.Worker` proxy.
+ *
+ * When `probeOnly` is true, intercepts the bundler-transformed `new Worker(url, options)` call without spawning a
+ * worker and returns the resolved `[url, options]` so cross-origin callers can preload the exact emitted worker URL
+ * (for example, Vite's content-hashed worker chunk) rather than guessing an unhashed sibling filename.
+ */
+const runBundledProxyWorkerFactory = (
+  probeOnly: boolean,
+):
+  | { readonly worker: Worker; readonly probed?: never; readonly probedUrl?: never; readonly probedOptions?: never }
+  | {
+      readonly worker?: never;
+      readonly probed: boolean;
+      readonly probedUrl?: string;
+      readonly probedOptions?: WorkerOptions;
+    } => {
   if (typeof Worker !== 'undefined' && typeof globalThis !== 'undefined') {
     const originalWorker = Worker;
     const globalObj = globalThis as unknown as Record<string, unknown>;
-    const fallbackWorker = new Proxy(originalWorker, {
+    const PROBE_SENTINEL = {};
+    let probed = false;
+    let probedUrl: string | undefined;
+    let probedOptions: WorkerOptions | undefined;
+    const proxyCtor = new Proxy(originalWorker, {
       construct: (target, argArray, newTarget) => {
-        if (failedPreload) {
-          const rawUrl = argArray[0];
-          const rawStr = rawUrl instanceof URL ? rawUrl.href : typeof rawUrl === 'string' ? rawUrl : undefined;
-          let resolvedUrl: string | undefined;
-          if (rawStr) {
-            try {
-              resolvedUrl =
-                typeof location !== 'undefined' ? new URL(rawStr, location.href).href : new URL(rawStr).href;
-            } catch {
-              resolvedUrl = rawStr;
-            }
-          }
-          if (resolvedUrl === failedPreload.url) {
-            throw failedPreload.error;
-          }
+        if (probeOnly) {
+          probed = true;
+          probedUrl = resolveAbsoluteWorkerUrl(argArray[0]);
+          probedOptions = argArray[1] as WorkerOptions | undefined;
+          throw PROBE_SENTINEL;
         }
         return constructWorkerWithCrossOriginFallback(target, argArray, newTarget);
       },
     });
     let installed = false;
     try {
-      globalObj.Worker = fallbackWorker;
-      installed = globalObj.Worker === fallbackWorker;
+      globalObj.Worker = proxyCtor;
+      installed = globalObj.Worker === proxyCtor;
     } catch {
       // Degrade gracefully when globalThis.Worker is non-writable (e.g., hardened globals / SES).
     }
-    if (!installed && failedPreload) {
-      throw failedPreload.error;
+    if (probeOnly && !installed) {
+      return { probed: false, probedUrl: undefined, probedOptions: undefined };
     }
     try {
-      return createProxyWorker!();
+      const worker = createProxyWorker!();
+      if (probeOnly) {
+        try {
+          worker?.terminate();
+        } catch {
+          // ignore termination error if factory bypassed globalThis.Worker
+        }
+        return { probed: false, probedUrl: undefined, probedOptions: undefined };
+      }
+      return { worker };
     } catch (e) {
-      if (failedPreload && e instanceof TypeError) {
-        throw failedPreload.error;
+      if (probeOnly && e === PROBE_SENTINEL) {
+        return { probed, probedUrl, probedOptions };
+      }
+      if (probeOnly) {
+        return { probed: false, probedUrl: undefined, probedOptions: undefined };
       }
       throw e;
     } finally {
       if (installed) {
         try {
-          if (globalObj.Worker === fallbackWorker) {
+          if (globalObj.Worker === proxyCtor) {
             globalObj.Worker = originalWorker;
           }
         } catch {
@@ -290,10 +320,10 @@ const createBundledProxyWorkerWithCrossOriginFallback = (failedPreload?: {
       }
     }
   }
-  if (failedPreload) {
-    throw failedPreload.error;
+  if (probeOnly) {
+    return { probed: false, probedUrl: undefined, probedOptions: undefined };
   }
-  return createProxyWorker!();
+  return { worker: createProxyWorker!() };
 };
 
 /**
@@ -312,36 +342,58 @@ export const importProxyWorker = async (): Promise<[undefined | string, Worker]>
     throw new Error('Failed to load proxy worker: cannot determine the script source URL.');
   }
 
-  // If the script source is from the same origin, create the proxy worker directly (using the dedicated worker entry
-  // URL for bundled ESM builds, or `scriptSrc` for classic/non-bundled builds). For bundled ESM builds whose bundler
-  // emits worker chunks on a cross-origin `publicPath` / `assetPrefix` CDN, transparently fall back to a same-origin
-  // Blob shim on `SecurityError`.
-  if (isSameOrigin(scriptSrc)) {
+  // If the script source is from the same origin (including standalone `blob:` bundles), create the proxy worker
+  // directly (using the dedicated worker entry URL for bundled ESM builds, or `scriptSrc` for classic/non-bundled
+  // builds). For bundled ESM builds whose bundler emits worker chunks on a cross-origin `publicPath` / `assetPrefix`
+  // CDN, transparently fall back to a same-origin Blob shim on `SecurityError`.
+  if (
+    isSameOrigin(scriptSrc) ||
+    (BUILD_DEFS.IS_ESM && BUILD_DEFS.ENABLE_BUNDLE_WASM_JS && scriptSrc.startsWith('blob:'))
+  ) {
     if (BUILD_DEFS.IS_ESM && BUILD_DEFS.ENABLE_BUNDLE_WASM_JS) {
-      return [undefined, createBundledProxyWorkerWithCrossOriginFallback()];
+      return [undefined, runBundledProxyWorkerFactory(false).worker!];
     }
     return [undefined, createProxyWorker!()];
   }
 
   // Otherwise (e.g., cross-origin CDN), fetch the worker script and preload it as a same-origin Blob URL.
-  // For bundled ESM apps served from a cross-origin CDN where the bundler content-hashed the worker chunk filename,
-  // fall back to `createBundledProxyWorkerWithCrossOriginFallback()` only if the bundler-resolved worker URL differs
-  // from `workerScriptSrc`; otherwise rethrow the original preload 404/CORS error.
+  // For bundled ESM builds, extract the exact URL and options from the bundler-transformed `new Worker(new URL(...))`
+  // call so content-hashed worker chunks (such as Vite built with a cross-origin `base`) are fetched directly instead
+  // of guessing an unhashed sibling filename (which can return an SPA HTML fallback with HTTP 200).
   if (BUILD_DEFS.IS_ESM && BUILD_DEFS.ENABLE_BUNDLE_WASM_JS) {
-    const workerScriptSrc = normalizeUrl(BUILD_DEFS.WORKER_FILENAME!) ?? scriptSrc;
+    const { probed, probedUrl, probedOptions } = runBundledProxyWorkerFactory(true);
+    const workerScriptSrc = probedUrl ?? normalizeUrl(BUILD_DEFS.WORKER_FILENAME!) ?? scriptSrc;
+    const spawnWorker = (workerUrl: string): Worker => {
+      if (probed) {
+        // Preserve bundler-emitted classic vs module worker `type` while guaranteeing `self.name` matches proxy worker.
+        const workerOpts: WorkerOptions = {
+          ...probedOptions,
+          name: probedOptions?.name || BUILD_DEFS.PROXY_WORKER_NAME!,
+        };
+        return new Worker(workerUrl, workerOpts);
+      }
+      return createProxyWorker!(workerUrl);
+    };
+    // If the bundler emitted the worker on the current origin (or as a `blob:` URL), spawn directly without preloading.
+    if (isSameOrigin(workerScriptSrc) || workerScriptSrc.startsWith('blob:')) {
+      return [undefined, spawnWorker(workerScriptSrc)];
+    }
+    const url = await preload(workerScriptSrc);
     try {
-      const url = await preload(workerScriptSrc);
-      return [url, createProxyWorker!(url)];
-    } catch (preloadError) {
-      return [
-        undefined,
-        createBundledProxyWorkerWithCrossOriginFallback({ url: workerScriptSrc, error: preloadError }),
-      ];
+      return [url, spawnWorker(url)];
+    } catch (e) {
+      URL.revokeObjectURL(url);
+      throw e;
     }
   }
 
   const url = await preload(scriptSrc);
-  return [url, createProxyWorker!(url)];
+  try {
+    return [url, createProxyWorker!(url)];
+  } catch (e) {
+    URL.revokeObjectURL(url);
+    throw e;
+  }
 };
 
 /**
@@ -477,11 +529,18 @@ export const importWasmModule = async (
         throw new Error('cannot determine the script source URL.');
       }
     } else {
-      // Dedicated worker bundles (`IS_WORKER_BUNDLE`) always run same-origin with their own `self.location.href`
-      // (including `blob:` workers on Safari/WebKit where `new URL('blob:...').origin` can be `'null'`), so always
-      // prefer the embedded loader unless the user explicitly specified `urlOverride` or `prefixOverride`.
+      // Dedicated worker bundles (`IS_WORKER_BUNDLE`) and standalone `blob:`-backed embedded bundles always run
+      // same-origin with their own URL (including on Safari/WebKit where `new URL('blob:...').origin` can be `'null'`).
+      // For cross-origin embedded bundles (such as a Vite/Webpack app built with a cross-origin `base`/`publicPath`
+      // CDN where unhashed external `ort-wasm-simd-threaded.*.mjs` files are not emitted), stay on the embedded loader
+      // too: single-threaded runs spawn no workers, and multi-threaded runs handle cross-origin worker chunks via
+      // `constructWorkerWithCrossOriginFallback` whenever `globalThis.Worker` is writable.
       useEmbeddedModule =
-        BUILD_DEFS.IS_WORKER_BUNDLE || isSameOrigin(scriptSrc) || (isWasmOverridden && !isMultiThreaded);
+        BUILD_DEFS.IS_WORKER_BUNDLE ||
+        scriptSrc.startsWith('blob:') ||
+        isSameOrigin(scriptSrc) ||
+        !isMultiThreaded ||
+        canWrapGlobalWorker();
     }
   }
   if (useEmbeddedModule) {

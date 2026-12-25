@@ -227,7 +227,13 @@ function replaceEmscriptenWorkerCreation(
   // strictly acyclic (avoiding circular chunk warnings in Webpack and infinite recursion in Turbopack), works
   // seamlessly when the proxy worker was preloaded as a cross-origin `blob:` URL, and preserves classic vs module
   // worker type by probing the HTML-spec zero-arg `importScripts()` no-op (which throws TypeError in module workers).
-  let replacement = staticWorkerExpr;
+  //
+  // Inside the main embedded bundle, keep the static `new Worker(new URL('./ort-wasm-worker-*.min.mjs', import.meta.url))`
+  // branch intact for bundler transforms (Vite, Webpack 5, Parcel), while falling back to self-spawning when the bundle
+  // itself is imported directly from a standalone `blob:` URL (where resolving a relative worker filename against a
+  // `blob:` base throws `TypeError: Invalid URL`). Indirection via `u` and `Object.assign` prevents Webpack/Turbopack
+  // from misidentifying the `blob:` fallback branch as a second circular worker entrypoint with a colliding chunk name.
+  let replacement = `(()=>{const u=import.meta.url;return u.startsWith("blob:")?new Worker(u,Object.assign({},(${optionsExpr}))):${staticWorkerExpr}})()`;
   if (isWorkerBundle) {
     const typePropPattern = /(?:(['"])type\1|\btype)\s*:\s*(['"])module\2/;
     if (!typePropPattern.test(optionsExpr)) {
