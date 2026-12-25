@@ -285,6 +285,7 @@ TEST_F(GraphTransformationTests, GraphTransformerManagerStopsAfterApplyOnceModif
   EXPECT_EQ(calls_after, 1);
 }
 
+#if !defined(__EMSCRIPTEN__)
 // Verify that ConstantFolding on Reshape of a file-backed external-data initializer preserves
 // external data storage (metadata-only fold) while producing the exact reshaped tensor values.
 TEST_F(GraphTransformationTests, ConstantFoldingExternalDataReshapePreservesExternalData) {
@@ -1084,6 +1085,7 @@ TEST_F(GraphTransformationTests, ConstantFoldingExternalDataFloatValueReadingCon
     EXPECT_EQ(y_arg->Shape()->dim(0).dim_value(), 6);
   }
 }
+#endif  // !defined(__EMSCRIPTEN__)
 
 TEST_F(GraphTransformationTests, IdentityElimination) {
   constexpr const ORTCHAR_T* model_uri = MODEL_FOLDER "abs-id-max.onnx";

@@ -191,11 +191,18 @@ static bool TryConstantFoldExternalDataReshape(Graph& graph,
   // the standard folding path, matching TensorToTensorProto's threshold. Larger file-backed
   // external tensors remain file-backed and are materialized on demand in Graph::getInputData()
   // if a downstream op's shape inference actually reads their values.
-  const TensorShape input_shape = utils::GetTensorShapeFromTensorProto(data_proto);
-  const int64_t input_num_elements = input_shape.Size();
-  if (input_num_elements < 0) {
+  // Compute element count via SafeMultiply instead of TensorShape::Size() to avoid throwing on
+  // overflowing dims (e.g., when max_output_size == 0 skips EstimateNodeOutputSizeInBytes).
+  int64_t input_num_elements = 1;
+  for (int64_t dim : data_proto.dims()) {
+    if (dim < 0 || !SafeMultiply(input_num_elements, dim, input_num_elements)) {
+      return false;
+    }
+  }
+  if (static_cast<uint64_t>(input_num_elements) > std::numeric_limits<size_t>::max()) {
     return false;
   }
+  const TensorShape input_shape = utils::GetTensorShapeFromTensorProto(data_proto);
   size_t input_size_bytes = 0;
   const MLDataType elt_type = DataTypeImpl::TensorTypeFromONNXEnum(data_type)->GetElementType();
   if (!Tensor::CalculateTensorStorageSize(elt_type, TensorShape({input_num_elements}), /*alignment*/ 0,
@@ -585,13 +592,46 @@ Status ConstantFolding::ApplyImpl(Graph& graph, bool& modified, int graph_level,
       continue;
     }
 
-    ORT_RETURN_IF_ERROR(Recurse(*node, modified, graph_level, logger));
+    bool subgraph_modified = false;
+    ORT_RETURN_IF_ERROR(Recurse(*node, subgraph_modified, graph_level, logger));
+    if (subgraph_modified) {
+      modified = true;
+    }
 
     // Updating a node may allow shape inferencing to infer output shapes of downstream nodes,
     // so re-run shape inferencing on nodes whose inputs were affected by an earlier fold in this
-    // graph. Ignore control flow nodes containing subgraphs as UpdateShapeInference is not intended
-    // to be used on them.
-    if (!node->ContainsSubgraph() && (force_update_all_shapes || !updated_node_args.empty())) {
+    // graph. Ignore control flow nodes containing subgraphs for UpdateShapeInference itself, but
+    // still propagate dirtiness through their outputs when their subgraph was modified or any of
+    // their inputs/implicit inputs are dirty so downstream nodes do not miss shape re-inference.
+    if (node->ContainsSubgraph()) {
+      if (!force_update_all_shapes) {
+        bool subgraph_node_dirty = subgraph_modified;
+        if (!subgraph_node_dirty && !updated_node_args.empty()) {
+          for (const NodeArg* input_def : node->InputDefs()) {
+            if (input_def != nullptr && input_def->Exists() && updated_node_args.count(input_def) != 0) {
+              subgraph_node_dirty = true;
+              break;
+            }
+          }
+          if (!subgraph_node_dirty) {
+            for (const NodeArg* implicit_input_def : node->ImplicitInputDefs()) {
+              if (implicit_input_def != nullptr && implicit_input_def->Exists() &&
+                  updated_node_args.count(implicit_input_def) != 0) {
+                subgraph_node_dirty = true;
+                break;
+              }
+            }
+          }
+        }
+        if (subgraph_node_dirty) {
+          for (const NodeArg* output_def : node->OutputDefs()) {
+            if (output_def != nullptr && output_def->Exists()) {
+              updated_node_args.insert(output_def);
+            }
+          }
+        }
+      }
+    } else if (force_update_all_shapes || !updated_node_args.empty()) {
       bool needs_shape_update = force_update_all_shapes;
       if (!needs_shape_update) {
         for (const NodeArg* input_def : node->InputDefs()) {
