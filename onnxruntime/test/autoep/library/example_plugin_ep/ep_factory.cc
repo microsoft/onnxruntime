@@ -388,6 +388,11 @@ OrtStatus* ORT_API_CALL ExampleEpFactory::CreateEpImpl(OrtEpFactory* this_ptr,
 
   RETURN_IF_ERROR(GetSessionConfigEntryOrDefault(*session_options, "ep.example_ep.test_ep_cache_data_support",
                                                  "1", config.ep_cache_data_support));
+  if (config.ep_cache_data_support != "0" && config.ep_cache_data_support != "1" &&
+      config.ep_cache_data_support != "error" && config.ep_cache_data_support != "unknown_flags") {
+    return factory->ort_api.CreateStatus(ORT_INVALID_ARGUMENT,
+                                         "Example EP cache data support must be '0', '1', 'error' or 'unknown_flags'.");
+  }
   if (config.ep_cache_data_support != "0" && test_ort_version == "current") {
     RETURN_IF_ERROR(factory->ep_api.SessionOptionsGetEpCacheDataFuncs(
         session_options, &config.cache_read_func, &config.cache_write_func, &config.cache_state));
