@@ -384,10 +384,10 @@ def convert_float_to_float16(
                     if n.name in io_casts:
                         continue
                     for i in range(len(n.input)):
-                        if n.input[i] in name_mapping:
+                        if n.input[i] in name_mapping and scope.defining_scope(n.input[i]) is main_scope:
                             n.input[i] = name_mapping[n.input[i]]
                     for i in range(len(n.output)):
-                        if n.output[i] in name_mapping:
+                        if n.output[i] in name_mapping and scope is main_scope:
                             n.output[i] = name_mapping[n.output[i]]
 
                     is_node_blocked = n.op_type in op_block_list or n.name in node_block_list
@@ -461,13 +461,15 @@ def convert_float_to_float16(
                 # for all ValueInfoProto with tensor(float) type in input, output and value_info, convert them to
                 # tensor(float16) except map and seq(map). And record them for further processing
                 for n in itertools.chain(q.input, q.output, q.value_info):
+                    # a subgraph may use the name of a main graph input or output for a value of its own
+                    keep_type = n.name in graph_io_to_skip and scope.defining_scope(n.name) is main_scope
                     if n.type.tensor_type.elem_type == TensorProto.FLOAT:
-                        if n.name not in graph_io_to_skip:
+                        if not keep_type:
                             n.type.tensor_type.elem_type = TensorProto.FLOAT16
                             scope.add_float16_value_info(n)
                     if n.type.HasField("sequence_type"):
                         if n.type.sequence_type.elem_type.tensor_type.elem_type == TensorProto.FLOAT:
-                            if n.name not in graph_io_to_skip:
+                            if not keep_type:
                                 n.type.sequence_type.elem_type.tensor_type.elem_type = TensorProto.FLOAT16
                                 scope.add_float16_value_info(n)
 

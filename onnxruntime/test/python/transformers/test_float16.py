@@ -570,6 +570,35 @@ class TestFloat16ControlFlowConversion(unittest.TestCase):
         )
         self._assert_converted_model_matches(model, cond=True)
 
+    def test_convert_float_to_float16_keeps_branch_local_value_named_like_main_graph_output(self):
+        then_branch = _make_branch(
+            "then",
+            [helper.make_node("Abs", ["x"], ["y"]), helper.make_node("Max", ["y", "x"], ["out"])],
+            "out",
+        )
+        # ONNX shape inference does not annotate a branch value that shares its name with an outer value.
+        then_branch.value_info.append(helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, None]))
+        else_branch = _make_branch("else", [helper.make_node("Neg", ["x"], ["out"])], "out")
+        model = _make_control_flow_model(
+            [
+                helper.make_node("If", ["cond"], ["branch_out"], then_branch=then_branch, else_branch=else_branch),
+                helper.make_node("Neg", ["branch_out"], ["y"]),
+            ],
+            cond_input=True,
+        )
+        for cond in (True, False):
+            self._assert_converted_model_matches(model, cond=cond)
+
+    def test_convert_float_to_float16_keeps_branch_output_named_like_main_graph_output(self):
+        then_branch = _make_branch("then", [helper.make_node("Max", ["x", "x"], ["y"])], "y")
+        else_branch = _make_branch("else", [helper.make_node("Neg", ["x"], ["y"])], "y")
+        model = _make_control_flow_model(
+            [helper.make_node("If", ["cond"], ["y"], then_branch=then_branch, else_branch=else_branch)],
+            cond_input=True,
+        )
+        for cond in (True, False):
+            self._assert_converted_model_matches(model, cond=cond)
+
     def test_convert_float_to_float16_keeps_main_graph_cast_names_when_branch_reads_same_outer_tensor(self):
         then_branch = _make_branch(
             "then", [helper.make_node("Resize", ["x", "", "scales"], ["out"], mode="nearest")], "out"
