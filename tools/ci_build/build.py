@@ -2629,7 +2629,7 @@ def main():
         args.enable_pybind = True
 
     if (
-        args.use_clang_cl
+        getattr(args, "use_clang_cl", False)
         and args.enable_address_sanitizer
         and (args.enable_pybind or args.build_java or args.build_nodejs)
     ):

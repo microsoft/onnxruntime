@@ -168,6 +168,24 @@ class BuildArgsTest(unittest.TestCase):
                 build.main()
             configure.assert_not_called()
 
+    def test_address_sanitizer_bindings_are_allowed_without_windows_arguments(self):
+        # Windows-only arguments such as --use_clang_cl are not defined on other hosts.
+        args = self._parse("--enable_address_sanitizer", "--build_wheel", "--update", platform_name="linux")
+        self.assertFalse(hasattr(args, "use_clang_cl"))
+        with (
+            mock.patch.object(build, "parse_arguments", return_value=args),
+            mock.patch.object(build, "is_windows", return_value=False),
+            mock.patch.object(build, "is_linux", return_value=True),
+            mock.patch.object(build, "is_macOS", return_value=False),
+            mock.patch.object(build.os, "geteuid", create=True, return_value=1000),
+            mock.patch.object(build, "update_submodules"),
+            mock.patch.object(build, "generate_build_tree") as configure,
+            mock.patch.object(build, "run_subprocess"),
+            mock.patch("sys.stdout"),
+        ):
+            build.main()
+        configure.assert_called_once()
+
     def _generate_windows_build_tree(self, *arguments: str) -> list[str]:
         args = self._parse(
             "--cmake_generator", "Visual Studio 17 2022", *arguments, platform_name="windows", machine="AMD64"
