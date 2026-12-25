@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <numeric>
+
 #include "gtest/gtest.h"
 
 #include "core/providers/cpu/math/matmul_helper.h"
@@ -715,6 +717,38 @@ TEST(MathOpTest, MatMulFloat16SharedInitializerWithKernelOwnedPrepack) {
 
   ASSERT_EQ(number_of_pre_packed_weights_counter_session_2, number_of_pre_packed_weights_counter_session_1);
   ASSERT_EQ(number_of_shared_pre_packed_weights_counter, static_cast<size_t>(0));
+}
+#endif
+
+#ifdef USE_CUDA
+// Batch dims that differ but hold the same number of matrices, e.g. [1,3] and [3,1], must be broadcast.
+// Runs on the CUDA EP explicitly, so that it can't pass by only running on another EP.
+TEST(MathOpTest, MatMulCudaBroadcastSameBatchCount) {
+  struct Case {
+    std::vector<int64_t> a_dims, b_dims, y_dims;
+    std::vector<float> expected;
+  };
+  // Every matrix is 1x1, so each output value is the product of one value of A and one value of B.
+  const std::vector<Case> cases{
+      {{1, 3, 1, 1}, {3, 1, 1, 1}, {3, 3, 1, 1}, {1, 2, 3, 2, 4, 6, 3, 6, 9}},
+      {{3, 1, 1, 1}, {1, 3, 1, 1}, {3, 3, 1, 1}, {1, 2, 3, 2, 4, 6, 3, 6, 9}},
+      {{2, 1, 1, 1}, {2, 1, 1}, {2, 2, 1, 1}, {1, 2, 2, 4}},
+      // Equal batch dims, apart from leading 1s: one product per batch.
+      {{1, 3, 1, 1}, {3, 1, 1}, {1, 3, 1, 1}, {1, 4, 9}},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(MakeString("A: ", TensorShape(c.a_dims), " B: ", TensorShape(c.b_dims)));
+    std::vector<float> a(static_cast<size_t>(TensorShape(c.a_dims).Size()));
+    std::vector<float> b(static_cast<size_t>(TensorShape(c.b_dims).Size()));
+    std::iota(a.begin(), a.end(), 1.0f);
+    std::iota(b.begin(), b.end(), 1.0f);
+
+    OpTester test("MatMul", 13);
+    test.AddInput<float>("A", c.a_dims, a);
+    test.AddInput<float>("B", c.b_dims, b);
+    test.AddOutput<float>("Y", c.y_dims, c.expected);
+    test.ConfigEp(DefaultCudaExecutionProvider()).RunWithConfig();
+  }
 }
 #endif
 

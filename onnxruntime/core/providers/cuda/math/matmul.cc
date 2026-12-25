@@ -81,6 +81,28 @@ REGISTER_KERNEL_TYPED(double)
 REGISTER_KERNEL_TYPED(MLFloat16)
 REGISTER_KERNEL_TYPED(BFloat16)
 
+// Returns true if both operands have the same batch dimensions, ignoring leading 1s.
+// Comparing only the number of matrices is not enough: [1,n] and [n,1] both hold n matrices but broadcast to n*n.
+static bool HasSameBatchDims(const TensorShape& left_shape, const TensorShape& right_shape,
+                             bool trans_batch_a, bool trans_batch_b) {
+  // With trans_batch the leading dim is a matrix dim and the batch dims are [1, rank - 1), otherwise [0, rank - 2).
+  size_t left_begin = trans_batch_a ? 1 : 0;
+  size_t right_begin = trans_batch_b ? 1 : 0;
+  const size_t left_end = left_shape.NumDimensions() - 2 + left_begin;
+  const size_t right_end = right_shape.NumDimensions() - 2 + right_begin;
+  while (left_begin < left_end && left_shape[left_begin] == 1) ++left_begin;
+  while (right_begin < right_end && right_shape[right_begin] == 1) ++right_begin;
+  if (left_end - left_begin != right_end - right_begin) {
+    return false;
+  }
+  for (; left_begin < left_end; ++left_begin, ++right_begin) {
+    if (left_shape[left_begin] != right_shape[right_begin]) {
+      return false;
+    }
+  }
+  return true;
+}
+
 // StridedBatchedGemm can be used for the following GEMM computation
 // C[pnm] = A[pnk]*B[km] or C[pnm] = A[pnk]*B[pkm]
 static bool CanUseStridedBatchedGemm(const TensorShape& left_shape, const TensorShape& right_shape,
@@ -106,7 +128,7 @@ static bool CanUseStridedBatchedGemm(const TensorShape& left_shape, const Tensor
     if (trans_batch_b) {
       right_p = right_p * right_shape[right_num_dims - 2] / right_shape[0];
     }
-    if (left_p != right_p) {
+    if (left_p != right_p || !HasSameBatchDims(left_shape, right_shape, trans_batch_a, trans_batch_b)) {
       return false;
     }
   }
