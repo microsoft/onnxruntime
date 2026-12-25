@@ -1802,7 +1802,7 @@ class SymbolicShapeInference:
             si.CopyFrom(self.known_vi_[node.input[i]])
             if i >= num_scan_states:
                 scan_input_dim = si.type.tensor_type.shape.dim
-                scan_input_dim.remove(scan_input_dim[scan_input_axes[i - num_scan_states]])
+                del scan_input_dim[scan_input_axes[i - num_scan_states]]
             si.name = subgraph_name
         self._onnx_infer_subgraph(node, subgraph)
         num_scan_outputs = len(node.output) - num_scan_states
