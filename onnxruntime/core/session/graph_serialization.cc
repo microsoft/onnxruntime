@@ -216,22 +216,34 @@ Status ProcessTensor(TensorProto& tensor, const std::filesystem::path& path,
   }
   if (file && options.policy == ORT_GRAPH_EXTERNAL_INITIALIZER_FAIL_IF_PRESENT)
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "External initializer present: ", tensor.name());
-  const bool callback = callback_allowed && options.location &&
-                        tensor.data_type() != TensorProto::STRING &&
-                        (!file || options.policy == ORT_GRAPH_EXTERNAL_INITIALIZER_REPACKAGE_VIA_CALLBACK);
-  if (!file && !utils::HasExternalDataInMemory(tensor) && !callback) {
+  const bool embedded = !file && !utils::HasExternalDataInMemory(tensor);
+  bool callback = callback_allowed && options.location &&
+                  tensor.data_type() != TensorProto::STRING &&
+                  (!file || options.policy == ORT_GRAPH_EXTERNAL_INITIALIZER_REPACKAGE_VIA_CALLBACK);
+  if (callback) {
+    size_t size = 0;
+    const auto status = utils::GetSizeInBytesFromTensorProto<0>(tensor, &size);
+    // An OrtValue cannot hold every ONNX type (e.g. complex), so such embedded tensors stay as they are.
+    if (embedded && status.Code() == common::NOT_IMPLEMENTED) {
+      callback = false;
+    } else {
+      ORT_RETURN_IF_ERROR(status);
+      callback = size >= options.minimum_size;
+    }
+  }
+  if (embedded && !callback) {
     CanonicalTensor(tensor);
     return Status::OK();
   }
   OrtValue value;
-  if (file) {
+  if (!embedded) {
     ORT_RETURN_IF_ERROR(utils::GetExtDataFromTensorProto(Env::Default(), path, tensor, value));
   } else {
     ORT_RETURN_IF_ERROR(utils::TensorProtoToOrtValue(Env::Default(), path, tensor,
                                                      CPUAllocator::DefaultInstance(), value));
   }
   const auto& data = value.Get<Tensor>();
-  if (callback && data.SizeInBytes() >= options.minimum_size) {
+  if (callback) {
     std::unique_ptr<ExternalDataInfo> original;
     if (file) ORT_RETURN_IF_ERROR(ExternalDataInfo::Create(tensor.external_data(), original));
     OrtExternalInitializerInfo* location = nullptr;

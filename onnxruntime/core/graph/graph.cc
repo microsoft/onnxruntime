@@ -4008,7 +4008,16 @@ Status Graph::ConvertInitializersIntoOrtValues() {
         constexpr const bool use_tensor_buffer_true = true;
         auto tensor_proto_to_add = utils::TensorToTensorProto(ort_value.Get<Tensor>(), tensor_proto.name(),
                                                               use_tensor_buffer_true);
+#if !defined(DISABLE_SPARSE_TENSORS)
+        // The data is unchanged, so keep the sparse file references that the replacement drops.
+        auto sparse_source = graph.source_sparse_initializers_.extract(tensor_proto_to_add.name());
+#endif
         ORT_RETURN_IF_ERROR(graph.ReplaceInitializedTensor(tensor_proto_to_add, ort_value));
+#if !defined(DISABLE_SPARSE_TENSORS)
+        if (!sparse_source.empty()) {
+          graph.source_sparse_initializers_.insert(std::move(sparse_source));
+        }
+#endif
       }
     }
     return Status::OK();

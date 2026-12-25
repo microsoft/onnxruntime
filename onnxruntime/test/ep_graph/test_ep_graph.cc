@@ -153,6 +153,7 @@ struct SerializationAllocator : OrtAllocator {
 
 struct SerializationInitializerCallback {
   std::vector<std::string> names;
+  const void* data = nullptr;
   size_t external_count = 0;
   bool externalize = false;
   bool fail = false;
@@ -164,6 +165,7 @@ struct SerializationInitializerCallback {
     self.names.emplace_back(name);
     self.external_count += old_location != nullptr;
     EXPECT_NE(value, nullptr);
+    self.data = Ort::ConstValue{value}.GetTensorRawData();
     *new_location = nullptr;
     if (self.externalize || self.fail) {
       OrtStatus* status = Ort::GetApi().CreateExternalInitializerInfo(
@@ -299,6 +301,8 @@ TEST(EpGraphTest, SerializeOnnx_InitializerPolicies) {
     auto proto = ParseSerializedGraph(graph->GetOrtGraph(), options);
     ASSERT_EQ(proto.graph().initializer_size(), 1);
     EXPECT_EQ(callback.names.size(), minimum > 8 ? 0u : 1u);
+    // Below the threshold the initializer keeps its original representation.
+    EXPECT_EQ(proto.graph().initializer(0).float_data_size(), minimum > 8 ? 2 : 0);
   }
   callback.externalize = true;
   auto externalized = ParseSerializedGraph(graph->GetOrtGraph(), options);
@@ -345,6 +349,7 @@ TEST(EpGraphTest, SerializeOnnx_InitializerPolicies) {
   callback.names.clear();
   auto memory_result = ParseSerializedGraph(memory_test_graph.GetOrtGraph(), options);
   EXPECT_EQ(callback.names, std::vector<std::string>({"memory"}));
+  EXPECT_EQ(callback.data, memory_value.Get<Tensor>().DataRaw());
   ASSERT_EQ(memory_result.graph().initializer_size(), 1);
   EXPECT_NE(memory_result.graph().initializer(0).data_location(), ONNX_NAMESPACE::TensorProto_DataLocation_EXTERNAL);
   ASSERT_ORTSTATUS_OK(api.GraphSerializationOptions_SetExternalInitializerPolicy(
@@ -616,6 +621,58 @@ TEST(EpGraphTest, SerializeOnnx_SparseCacheCleanup) {
   }
 }
 
+TEST(EpGraphTest, SerializeOnnx_PreserveSparseReferencesAfterOrtValueConversion) {
+  TemporaryDirectory directory(ORT_TSTR("serialization_sparse_conversion"));
+  {
+    std::ofstream stream(std::filesystem::path(directory.Path()) / "values.bin", std::ios::binary);
+    const float value = 3.0f;
+    stream.write(reinterpret_cast<const char*>(&value), sizeof(value));
+  }
+  constexpr int64_t size = 64;
+  static_assert(size * sizeof(float) > utils::kSmallTensorExternalDataThreshold);
+  auto proto = SerializationFixture();
+  auto* graph = proto.mutable_graph();
+  graph->clear_initializer();
+  for (auto* value : {graph->mutable_input(0), graph->mutable_output(0)}) {
+    value->mutable_type()->mutable_tensor_type()->mutable_shape()->mutable_dim(0)->set_dim_value(size);
+  }
+  auto* sparse = graph->add_sparse_initializer();
+  sparse->add_dims(size);
+  auto* values = sparse->mutable_values();
+  values->set_name("bias");
+  values->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+  values->add_dims(1);
+  ExternalDataInfo::SetExternalLocationToProto("values.bin", 0, 4, *values);
+  auto* indices = sparse->mutable_indices();
+  indices->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
+  indices->add_dims(1);
+  indices->add_int64_data(1);
+
+  auto model = std::make_shared<Model>(
+      proto, (std::filesystem::path(directory.Path()) / "model.onnx").native(),
+      nullptr, DefaultLoggingManager().DefaultLogger());
+  auto& loaded = model->MainGraph();
+  ASSERT_STATUS_OK(loaded.Resolve());
+  TestGraph test_graph(model);
+  const auto before = SerializeGraph(test_graph.GetOrtGraph());
+
+  ASSERT_STATUS_OK(loaded.ConvertInitializersIntoOrtValues());
+  OrtValue converted;
+  ASSERT_TRUE(loaded.GetOrtValueInitializer("bias", converted));
+  EXPECT_EQ(SerializeGraph(test_graph.GetOrtGraph()), before);
+  Ort::GraphSerializationOptions options;
+  options.SetExternalInitializerPolicy(ORT_GRAPH_EXTERNAL_INITIALIZER_FAIL_IF_PRESENT);
+  SerializationWriter writer;
+  Ort::Status status{Ort::GetApi().Graph_SerializeToOnnxModelWithWriteFunc(
+      &test_graph.GetOrtGraph(), options, SerializationWriter::Write, &writer)};
+  EXPECT_EQ(status.GetErrorCode(), ORT_INVALID_ARGUMENT);
+
+  // New data must still drop the reference to the original file.
+  const auto replacement = utils::TensorToTensorProto(converted.Get<Tensor>(), "bias");
+  ASSERT_STATUS_OK(loaded.ReplaceInitializedTensor(replacement, OrtValue()));
+  EXPECT_EQ(loaded.GetSparseInitializerProto("bias"), nullptr);
+}
+
 TEST(EpGraphTest, SerializeOnnx_PreserveSparseReferencesAfterIfInlining) {
   TemporaryDirectory directory(ORT_TSTR("serialization_sparse_inline"));
   {
@@ -836,6 +893,34 @@ TEST(EpGraphTest, SerializeOnnx_FunctionTensorAttributes) {
     const auto& packaged_attr = repackaged.functions(0).node(0).attribute(0);
     EXPECT_TRUE(utils::HasExternalDataInFile(repeated ? packaged_attr.tensors(0) : packaged_attr.t()));
   }
+}
+
+TEST(EpGraphTest, SerializeOnnx_KeepsEmbeddedTensorsWithoutOrtType) {
+  auto proto = SerializationFixture();
+  auto* function = proto.add_functions();
+  function->set_name("Unused");
+  function->set_domain("serialization.test");
+  function->add_output("out");
+  *function->add_opset_import() = proto.opset_import(0);
+  auto* node = function->add_node();
+  node->set_op_type("Constant");
+  node->add_output("out");
+  auto* attr = node->add_attribute();
+  attr->set_name("value");
+  attr->set_type(ONNX_NAMESPACE::AttributeProto_AttributeType_TENSOR);
+  auto* tensor = attr->mutable_t();
+  tensor->set_name("complex");
+  tensor->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_COMPLEX64);
+  tensor->add_dims(1);
+  tensor->add_float_data(1.0f);
+  tensor->add_float_data(2.0f);
+  auto graph = SerializationGraph(proto);
+  SerializationInitializerCallback callback;
+  Ort::GraphSerializationOptions options;
+  options.SetInitializerLocationFunc(SerializationInitializerCallback::Locate, &callback);
+  auto result = ParseSerializedGraph(graph->GetOrtGraph(), options);
+  EXPECT_EQ(callback.names, std::vector<std::string>({"bias"}));
+  EXPECT_EQ(result.functions(0).node(0).attribute(0).t().SerializeAsString(), tensor->SerializeAsString());
 }
 
 TEST(EpGraphTest, SerializeOnnx_RejectsUntrustedMemoryMarkers) {
