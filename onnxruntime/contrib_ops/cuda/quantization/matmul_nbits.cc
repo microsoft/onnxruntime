@@ -1787,7 +1787,9 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
           params.tensor_core = true;
           params.programmatic_launch = true;
           params.prefetch_steps = prefetch_steps_;
-          onnxruntime::llm::kernels::fpA_intB_gemv::kernel_launcher(80, params, stream);
+          if (!onnxruntime::llm::kernels::fpA_intB_gemv::LaunchBf16ClusterGemv(params, stream)) {
+            onnxruntime::llm::kernels::fpA_intB_gemv::kernel_launcher(80, params, stream);
+          }
           last_compute_workspace_bytes_.store(0, std::memory_order_relaxed);
           return CUDA_CALL(cudaGetLastError());
         }

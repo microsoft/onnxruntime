@@ -1842,6 +1842,29 @@ TEST(MatMulNBits, BFloat16_Int4_SmallMBatchedTiles) {
   }
 }
 
+// The shapes that split K over thread block clusters on an RTX 5090: every K with at most one block of 16 columns per
+// SM, and K = 2048 with 3 to 5 of them.
+TEST(MatMulNBits, BFloat16_Int4_SmallMLongRows) {
+  if (!HasCudaEnvironment(800)) {
+    GTEST_SKIP() << "Skipping BFloat16 tests on CUDA < 8.0";
+  }
+
+  constexpr std::pair<int64_t, int64_t> shapes[] = {{128, 2048}, {2048, 2048}, {256, 4096}, {384, 6144}, {12288, 2048}};
+  for (const auto& [n, k] : shapes) {
+    for (auto m : {1, 5, 8}) {
+      SCOPED_TRACE("M=" + std::to_string(m) + " N=" + std::to_string(n) + " K=" + std::to_string(k));
+      TestOptions opts{};
+      opts.M = m, opts.N = n, opts.K = k;
+      opts.block_size = 32;
+      opts.output_abs_error = 0.2f;
+      opts.output_rel_error = 0.02f;
+      std::vector<std::unique_ptr<IExecutionProvider>> eps;
+      eps.push_back(DefaultCudaExecutionProvider());
+      RunTest<BFloat16>(opts, std::move(eps));
+    }
+  }
+}
+
 TEST(MatMulNBits, Fp16_Int4_GptOssRouterShapeNoZeroPoint) {
   constexpr float abs_error = 0.1f;
 

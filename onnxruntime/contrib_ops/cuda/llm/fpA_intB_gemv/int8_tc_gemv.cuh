@@ -319,6 +319,7 @@ struct LaunchConfig {
 // sizes: a second, partly filled wave costs a full block latency, and too few warps per SM leave the memory system
 // idle. So the configuration with the fewest blocks per SM that still holds the whole grid in one wave is used (more
 // warps and deeper loads per SM the smaller the grid):
+//   blocks <= SMs, 2048 < K <= 4096: 8 warps, depth 8, 1 block/SM: a block requests all of its weights at once;
 //   blocks <= 2 * SMs: 8 warps, depth 4, 2 blocks/SM;  <= 3 * SMs: 8 warps, depth 2, 3 blocks/SM;
 //   <= 4 * SMs: 8 warps, depth 2, 4 blocks/SM;  <= 7 * SMs: 4 warps, 1 col tile, depth 2, 7 blocks/SM (avoids
 //   fractional-wave SM imbalance when N/32 sits near ~2.2-3.5 blocks/SM, e.g. Qwen4 GDN qkvz on 170-SM GPUs).
@@ -332,6 +333,11 @@ inline LaunchConfig LaunchInt8TcGemvAuto(const __nv_bfloat16* act, const uint8_t
                                          __nv_bfloat16* out, int m, int n, int k, int sm_count,
                                          bool programmatic, int prefetch, cudaStream_t stream) {
   const int64_t blocks = n / kMmaColumns;
+  if (blocks <= sm_count && k > 32 * kTileK && k <= 64 * kTileK) {
+    if (!LaunchInt8TcGemv<8, 1, GroupSize, 8, 1>(act, weight, scales, out, m, n, k, programmatic, prefetch, stream))
+      return {0, 0, 0};
+    return {8, 8, 1};
+  }
   if (blocks <= 2 * sm_count) {
     if (!LaunchInt8TcGemv<8, 1, GroupSize, 4, 2>(act, weight, scales, out, m, n, k, programmatic, prefetch, stream))
       return {0, 0, 0};

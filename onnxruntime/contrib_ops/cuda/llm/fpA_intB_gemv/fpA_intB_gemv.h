@@ -294,6 +294,10 @@ cudaError_t Int4ScalesAreShort(const void* scales, KernelType type, int64_t coun
 // 17..32 rows of a narrow projection on SM 9.0 (int4_tc_gemv.cuh); false without launching for any other launch.
 bool LaunchBf16Int4TcGemvWide(const Params& params, cudaStream_t stream);
 bool LaunchBf16Int8ShortGemm(const Params& params, cudaStream_t stream);
+// BF16 x symmetric INT4 or INT8, SM80-interleaved constant weights, 1..8 rows and at most one block of 16 columns per
+// SM, with programmatic dependent launch: K split over thread block clusters (cluster_tc_gemv.cuh). Bit-identical to
+// the other tensor-core kernels. False without launching for any other launch.
+bool LaunchBf16ClusterGemv(const Params& params, cudaStream_t stream);
 
 // Dequantizes symmetric INT8 weights in the SM80-interleaved layout that kernel_launcher reads for packing arch 80
 // into a row-major [n, k] matrix of the activation type of `type` (an FP16/BF16 Int8Groupwise kernel type).
