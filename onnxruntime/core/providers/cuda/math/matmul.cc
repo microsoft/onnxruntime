@@ -230,7 +230,7 @@ Status FuncMatMul(
         cuda_kernel->UseTF32()));
     return Status::OK();
   } else if (CanUseStridedBatchedGemm(A->Shape(), B->Shape(),
-                                      trans_A, trans_B, trans_batch_A, trans_batch_B, helper.OutputShape(),
+                                      trans_A, trans_B, trans_batch_B, trans_batch_B, helper.OutputShape(),
                                       stride_A, stride_B, stride_C, batch_count)) {
     CUBLAS_RETURN_IF_ERROR(cublasGemmStridedBatchedHelper(cuda_kernel->GetCublasHandle(ctx),
                                                           cuda_trans_B,
