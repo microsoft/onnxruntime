@@ -25,9 +25,9 @@ runs:
         STATE_FILE: ${{ inputs.state_file }}
       run: |
         set -euo pipefail
-        state_file_posix="${STATE_FILE//\\//}"
+        state_file_posix="$(printf '%s' "$STATE_FILE" | tr '\\' '/')"
         if [[ -f "$state_file_posix" ]]; then
-          safe_key="${JOB_KEY//[^A-Za-z0-9._-]/-}"
+          safe_key="$(printf '%s' "$JOB_KEY" | sed 's/[^A-Za-z0-9._-]/-/g')"
           echo "exists=true" >> "$GITHUB_OUTPUT"
           echo "state_file=$state_file_posix" >> "$GITHUB_OUTPUT"
           echo "artifact_name=test-resume-${safe_key}-attempt-${RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"

@@ -27,7 +27,7 @@ runs:
         DISABLE_RESUME: ${{ env.ORT_DISABLE_TEST_RESUME }}
       run: |
         set -euo pipefail
-        state_file_posix="${STATE_FILE//\\//}"
+        state_file_posix="$(printf '%s' "$STATE_FILE" | tr '\\' '/')"
         state_dir="$(dirname "$state_file_posix")"
         staging_dir="${state_dir}/.resume-download"
         mkdir -p "$state_dir"
@@ -35,14 +35,15 @@ runs:
         rm -rf "$staging_dir"
         echo "state_file=$state_file_posix" >> "$GITHUB_OUTPUT"
         echo "staging_dir=$staging_dir" >> "$GITHUB_OUTPUT"
-        if [[ "${DISABLE_RESUME,,}" =~ ^(1|true|yes|on)$ ]]; then
+        disable_lower="$(printf '%s' "${DISABLE_RESUME:-}" | tr '[:upper:]' '[:lower:]')"
+        if [[ "$disable_lower" =~ ^(1|true|yes|on)$ ]]; then
           echo "should_download=false" >> "$GITHUB_OUTPUT"
           echo "artifact_pattern=" >> "$GITHUB_OUTPUT"
           echo "Test resume disabled via ORT_DISABLE_TEST_RESUME."
           exit 0
         fi
         if [[ "$RUN_ATTEMPT" =~ ^[0-9]+$ ]] && (( RUN_ATTEMPT > 1 )); then
-          safe_key="${JOB_KEY//[^A-Za-z0-9._-]/-}"
+          safe_key="$(printf '%s' "$JOB_KEY" | sed 's/[^A-Za-z0-9._-]/-/g')"
           echo "should_download=true" >> "$GITHUB_OUTPUT"
           echo "artifact_pattern=test-resume-${safe_key}-attempt-*" >> "$GITHUB_OUTPUT"
         else
@@ -71,7 +72,7 @@ runs:
         set -euo pipefail
         restored="false"
         if [[ -d "$STAGING_DIR" && "$RUN_ATTEMPT" =~ ^[0-9]+$ ]] && (( RUN_ATTEMPT > 1 )); then
-          safe_key="${JOB_KEY//[^A-Za-z0-9._-]/-}"
+          safe_key="$(printf '%s' "$JOB_KEY" | sed 's/[^A-Za-z0-9._-]/-/g')"
           state_name="$(basename "$STATE_FILE")"
           for (( attempt = RUN_ATTEMPT - 1; attempt >= 1; attempt-- )); do
             candidate="${STAGING_DIR}/test-resume-${safe_key}-attempt-${attempt}/${state_name}"
