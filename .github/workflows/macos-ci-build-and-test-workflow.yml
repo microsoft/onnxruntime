@@ -200,9 +200,11 @@ jobs:
         env:
           ORT_REQUIRE_ENCRYPTED_EP_CONTEXT: '1'
         run: |
-          python ./tools/ci_build/build.py --test ${{ env.build_flags }} \
+          # Put resume flags BEFORE env.build_flags because `build_flags: >` ends with a trailing newline.
+          python ./tools/ci_build/build.py --test \
             --test_resume_state_file "${{ runner.temp }}/test-resume/test-resume-state.json" \
-            --test_resume_job_key "macos_${{ matrix.machine }}_${{ matrix.target }}_${{ matrix.build_config }}_py_${{ inputs.python_version }}_xcode_${{ env.xcode_version }}_coreml_${{ inputs.use_coreml }}_xnnpack_${{ inputs.use_xnnpack }}_webgpu_${{ inputs.use_webgpu }}"
+            --test_resume_job_key "macos_${{ matrix.machine }}_${{ matrix.target }}_${{ matrix.build_config }}_py_${{ inputs.python_version }}_xcode_${{ env.xcode_version }}_coreml_${{ inputs.use_coreml }}_xnnpack_${{ inputs.use_xnnpack }}_webgpu_${{ inputs.use_webgpu }}" \
+            ${{ env.build_flags }}
 
       - name: WebGPU GEMV correctness (Metal)
         if: ${{ inputs.use_webgpu && matrix.machine == matrix.target }}
