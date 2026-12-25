@@ -3696,6 +3696,13 @@ TEST(WebGpuContextTest, PreservedDefaultContextReusesMatchingConfigAndRecreatesO
       EXPECT_NE(webgpu::WebGpuContextFactory::GetContext(0).Device().Get(), nullptr);
     }
 
+    // Release all outer wgpu::Device handles before the cache-interface block below (which may
+    // call WebGpuContextFactory::Cleanup() and destroy default_instance_).
+    preserved_before_mismatch = nullptr;
+    default_context_device = nullptr;
+    recovered_device = nullptr;
+    first_device = nullptr;
+
 #if !defined(__wasm__)
     // A preserved context configured with dawnCacheInterface must be inherited (not recreated)
     // by a subsequent sequential session that omits dawnCacheInterface, carry the inherited
@@ -3718,7 +3725,9 @@ TEST(WebGpuContextTest, PreservedDefaultContextReusesMatchingConfigAndRecreatesO
         static_cast<CacheProbe*>(userdata)->store_calls.fetch_add(1, std::memory_order_relaxed);
       };
       // Ensure a preserved context referencing stack-local `cache` is always cleaned up before
-      // `cache` goes out of scope (including on early assertion failure).
+      // `cache` goes out of scope (including on early assertion failure). Declared before any
+      // block-local wgpu::Device handles so those devices release before Cleanup() destroys
+      // default_instance_.
       auto cleanup_cache_context = gsl::finally([]() { webgpu::WebGpuContextFactory::Cleanup(); });
 
       auto compile_tiny_pipeline = [](wgpu::Device device) {
@@ -3824,11 +3833,6 @@ TEST(WebGpuContextTest, PreservedDefaultContextReusesMatchingConfigAndRecreatesO
       cached_device = nullptr;
     }
 #endif
-
-    preserved_before_mismatch = nullptr;
-    default_context_device = nullptr;
-    recovered_device = nullptr;
-    first_device = nullptr;
   });
 }
 
