@@ -4,6 +4,7 @@
 #include "core/providers/cpu/tensor/upsample.h"
 #include "core/common/safeint.h"
 #include <limits>
+#include <numeric>
 #include "core/platform/threadpool.h"
 #include "core/providers/cpu/tensor/upsample_antialias.h"
 
@@ -904,45 +905,62 @@ std::array<float, CubicModeGridLength> GetCubicCoeffs(float s, float cubic_coeff
   return coeffs;
 }
 
-// Get the tensor data at the requested coordinate
-template <typename T>
-T GetDataForCoordinate(const T* Xdata,
-                       int64_t x, int64_t y,
-                       int64_t input_height, int64_t input_width) {
-  x = std::max(static_cast<int64_t>(0), std::min(x, input_width - 1));
-  y = std::max(static_cast<int64_t>(0), std::min(y, input_height - 1));
-  return Xdata[y * input_width + x];
-}
+// The input positions and weights used to compute one output row or column.
+struct CubicSample {
+  std::array<size_t, CubicModeGridLength> positions;  // clamped to the input range
+  std::array<float, CubicModeGridLength> coeffs;
+  float coeff_sum;
+  bool extrapolate;  // the output is extrapolation_value
+};
 
-// Computes cubic convolution interpolation in 1D
-template <typename T>
-float CubicInterpolation1D(const T* Xdata,
-                           int64_t x,
-                           int64_t y,
-                           int64_t input_height,
-                           int64_t input_width,
-                           std::array<float, CubicModeGridLength>& coeff_array,
-                           float coeff_sum,
-                           std::unordered_map<int64_t, float>& cache) {
-  // When calculating cubic interpolation we move the 4*4 grid across the original data and therefore there is
-  // opportunity to cache the results for previously seen combinations.
-  // Check if the result is already available in the cache
-  auto grid_start_pos = (y)*input_width + (x - 1);
-  if (cache.find(grid_start_pos) != cache.end()) {
-    return cache[grid_start_pos];
+static InlinedVector<CubicSample> SetupCubicSamples(int64_t input_size,
+                                                    int64_t output_size,
+                                                    float scale,
+                                                    float roi_start,
+                                                    float roi_end,
+                                                    float cubic_coeff_a,
+                                                    bool use_extrapolation,
+                                                    bool exclude_outside,
+                                                    const GetOriginalCoordinateFunc& get_original_coordinate) {
+  InlinedVector<CubicSample> samples;
+  samples.reserve(narrow<size_t>(output_size));
+
+  for (int64_t i = 0; i < output_size; ++i) {
+    const float original = scale == 1 ? static_cast<float>(i)
+                                      : get_original_coordinate(static_cast<float>(i), scale,
+                                                                static_cast<float>(output_size),
+                                                                static_cast<float>(input_size),
+                                                                roi_start, roi_end);
+    CubicSample sample{};
+    sample.coeff_sum = 1;
+
+    // when use_extrapolation is set and original index is out of the dim range
+    // then use extrapolation_value as the output value.
+    sample.extrapolate = use_extrapolation && (original < 0 || original > static_cast<float>(input_size - 1));
+    if (!sample.extrapolate) {
+      const float original_floor = std::floor(original);
+      sample.coeffs = GetCubicCoeffs(original - original_floor, cubic_coeff_a);
+
+      int64_t position = static_cast<int64_t>(original_floor) - 1;
+      for (size_t k = 0; k < CubicModeGridLength; ++k, ++position) {
+        // When exclude_outside is true, the weight of sampling locations outside the grid will be set to 0
+        // and the weight will be renormalized so that their sum is 1.0
+        if (exclude_outside && (position < 0 || position >= input_size)) {
+          sample.coeffs[k] = 0;
+        }
+        sample.positions[k] = narrow<size_t>(std::max<int64_t>(0, std::min(position, input_size - 1)));
+      }
+      if (exclude_outside) {
+        sample.coeff_sum = std::accumulate(sample.coeffs.begin(), sample.coeffs.end(), 0.0f);
+      }
+    }
+
+    samples.push_back(sample);
   }
 
-  // get the neighbors in 1D and find interpolation for this dimension
-  // for 1D cubic interpolation 4 samples are used. 2 on the left and 2 on the right of x
-  float result = 0;
-  for (int i = 0, j = -1; i < static_cast<int>(CubicModeGridLength); i++, j++) {
-    auto orig_data = GetDataForCoordinate(Xdata, x + j, y, input_height, input_width);
-    result += coeff_array[narrow<size_t>(i)] / coeff_sum * orig_data;
-  }
-  cache[grid_start_pos] = result;
-
-  return result;
+  return samples;
 }
+
 #if defined(_MSC_VER)
 #pragma warning(push)
 #pragma warning(disable : 6001)
@@ -963,134 +981,98 @@ void ResizeBiCubic(int64_t batch_size,
                    gsl::span<const float> roi,
                    const T* Xdata,
                    T* Ydata,
-                   const GetOriginalCoordinateFunc& get_original_coordinate) {
-  std::vector<float> y_original;
-  y_original.reserve(narrow<size_t>(output_height));
-
-  std::vector<float> x_original;
-  x_original.reserve(narrow<size_t>(output_width));
-
-  std::unordered_map<float, std::array<float, CubicModeGridLength>> cubic_coeffs;
-  std::unordered_map<float, std::unordered_map<int64_t, float>> coeff_to_1Dinterpolation_map;
+                   const GetOriginalCoordinateFunc& get_original_coordinate,
+                   concurrency::ThreadPool* tp) {
   auto roi_y_start = roi.size() / 2 - 2;
   auto roi_y_end = roi.size() - 2;
   auto roi_x_start = roi.size() / 2 - 1;
   auto roi_x_end = roi.size() - 1;
 
-  // generate coefficients in y direction
-  for (int64_t y = 0; y < output_height; ++y) {
-    float in_y = height_scale == 1 ? static_cast<float>(y)
-                                   : get_original_coordinate(static_cast<float>(y), height_scale,
-                                                             static_cast<float>(output_height),
-                                                             static_cast<float>(input_height),
-                                                             roi[roi_y_start], roi[roi_y_end]);
-    y_original.emplace_back(in_y);
-    auto s = y_original[narrow<size_t>(y)] - std::floor(y_original[narrow<size_t>(y)]);
-    if (cubic_coeffs.find(s) == cubic_coeffs.end()) {
-      cubic_coeffs[s] = GetCubicCoeffs(s, cubic_coeff_a);
-      coeff_to_1Dinterpolation_map[s] = {};
+  const auto y_samples = SetupCubicSamples(input_height, output_height, height_scale, roi[roi_y_start], roi[roi_y_end],
+                                           cubic_coeff_a, use_extrapolation, exclude_outside, get_original_coordinate);
+  auto x_samples = SetupCubicSamples(input_width, output_width, width_scale, roi[roi_x_start], roi[roi_x_end],
+                                     cubic_coeff_a, use_extrapolation, exclude_outside, get_original_coordinate);
+  for (auto& x_sample : x_samples) {
+    for (auto& coeff : x_sample.coeffs) {
+      coeff /= x_sample.coeff_sum;
     }
   }
 
-  // generate coefficients in x direction
-  for (int64_t x = 0; x < output_width; ++x) {
-    float in_x = width_scale == 1 ? static_cast<float>(x)
-                                  : get_original_coordinate(static_cast<float>(x),
-                                                            width_scale,
-                                                            static_cast<float>(output_width),
-                                                            static_cast<float>(input_width),
-                                                            roi[roi_x_start], roi[roi_x_end]);
-    x_original.emplace_back(in_x);
-    auto s = x_original[narrow<size_t>(x)] - std::floor(x_original[narrow<size_t>(x)]);
-    if (cubic_coeffs.find(s) == cubic_coeffs.end()) {
-      cubic_coeffs[s] = GetCubicCoeffs(s, cubic_coeff_a);
-      coeff_to_1Dinterpolation_map[s] = {};
-    }
-  }
+  const size_t input_stride = narrow<size_t>(input_width);
+  const size_t input_size = SafeInt<size_t>(input_height) * input_width;
+  const size_t output_rows = narrow<size_t>(output_height);
+  const size_t output_stride = narrow<size_t>(output_width);
 
-  // setup up temp arrays to hold coefficients when exclude_outside is set to true
-  std::array<float, CubicModeGridLength> y_coeff_holder;
-  std::array<float, CubicModeGridLength> x_coeff_holder;
-  float y_coeff_sum = 1;
-  float x_coeff_sum = 1;
+  // Each output pixel is a weighted sum over a 4x4 grid.
+  constexpr size_t grid_size = CubicModeGridLength * CubicModeGridLength;
+  const TensorOpCost cost_per_row{static_cast<double>(output_stride * grid_size * sizeof(T)),
+                                  static_cast<double>(output_stride * sizeof(T)),
+                                  static_cast<double>(output_stride * grid_size * 2)};
 
-  for (int64_t n = 0; n < batch_size; n++) {
-    for (int64_t c = 0; c < num_channels; c++) {
-      for (int64_t y = 0; y < output_height; ++y) {
-        auto in_y = y_original[narrow<size_t>(y)];
+  concurrency::ThreadPool::TryParallelFor(
+      tp, static_cast<std::ptrdiff_t>(SafeInt<std::ptrdiff_t>(batch_size) * num_channels * output_height), cost_per_row,
+      [&](std::ptrdiff_t first, std::ptrdiff_t last) {
+        // Input rows already interpolated in x dimension. Neighboring output rows mostly share them.
+        // The rows one output row needs are at most 4 consecutive ones, so row % 4 gives each its own slot.
+        constexpr size_t empty_slot = std::numeric_limits<size_t>::max();
+        InlinedVector<float> cached_rows(output_stride * CubicModeGridLength);
+        std::array<size_t, CubicModeGridLength> cached_positions;
+        cached_positions.fill(empty_slot);
 
-        // when use_extrapolation is set and original index is out of the dim range
-        // then use extrapolation_value as the output value.
-        if (use_extrapolation && (in_y < 0 || in_y > static_cast<float>(input_height - 1))) {
-          for (int64_t x = 0; x < output_width; ++x) {
-            Ydata[y * output_width + x] = extrapolation_value;
+        for (size_t row = narrow<size_t>(first), end = narrow<size_t>(last); row < end; ++row) {
+          const size_t y = row % output_rows;
+          const T* X = Xdata + (row / output_rows) * input_size;
+          T* Y = Ydata + row * output_stride;
+
+          if (y == 0) {  // the cached rows belong to the previous channel
+            cached_positions.fill(empty_slot);
           }
-          continue;
-        }
 
-        auto y_int = static_cast<int64_t>(std::floor(in_y));
-        auto& coeff_y = exclude_outside ? y_coeff_holder : cubic_coeffs[in_y - y_int];
-        y_coeff_sum = 1;
-
-        if (exclude_outside) {
-          // When true, the weight of sampling locations outside the grid will be set to 0
-          // and the weight will be renormalized so that their sum is 1.0
-          y_coeff_sum = 0;
-          auto& orig_y_coeffs = cubic_coeffs[in_y - y_int];
-          for (int64_t i = 0, y_val = y_int - 1; y_val <= y_int + 2; y_val++, i++) {
-            y_coeff_holder[narrow<size_t>(i)] = (y_val < 0 || y_val >= static_cast<float>(input_height)) ? 0.0f : orig_y_coeffs[narrow<size_t>(i)];
-            y_coeff_sum += y_coeff_holder[narrow<size_t>(i)];
-          }
-        }
-
-        for (int64_t x = 0; x < output_width; ++x) {
-          auto in_x = x_original[narrow<size_t>(x)];
-
-          // when use_extrapolation is set and original index is out of the dim range
-          // then use extrapolation_value as the output value.
-          if (use_extrapolation && (in_x < 0 || in_x > static_cast<float>(input_width - 1))) {
-            Ydata[y * output_width + x] = extrapolation_value;
+          const auto& y_sample = y_samples[y];
+          if (y_sample.extrapolate) {
+            std::fill_n(Y, output_stride, static_cast<T>(extrapolation_value));
             continue;
           }
 
-          auto x_int = static_cast<int64_t>(std::floor(in_x));
-          auto s_x = static_cast<float>(in_x - x_int);
-          auto& coeff_x = exclude_outside ? x_coeff_holder : cubic_coeffs[s_x];
-          x_coeff_sum = 1;
+          std::array<const float*, CubicModeGridLength> x_results;
+          for (size_t i = 0; i < CubicModeGridLength; ++i) {
+            const size_t position = y_sample.positions[i];
+            const size_t slot = position % CubicModeGridLength;
+            float* x_result = cached_rows.data() + slot * output_stride;
+            x_results[i] = x_result;
+            if (cached_positions[slot] == position) {
+              continue;
+            }
 
-          if (exclude_outside) {
-            // When true, the weight of sampling locations outside the grid will be set to 0
-            // and the weight will be renormalized so that their sum is 1.0
-            x_coeff_sum = 0;
-            auto& orig_x_coeff = cubic_coeffs[s_x];
-            for (int64_t i = 0, x_val = x_int - 1; x_val <= x_int + 2; x_val++, i++) {
-              x_coeff_holder[narrow<size_t>(i)] = (x_val < 0 || x_val >= static_cast<float>(input_width)) ? 0.0f : orig_x_coeff[narrow<size_t>(i)];
-              x_coeff_sum += x_coeff_holder[narrow<size_t>(i)];
+            cached_positions[slot] = position;
+            const T* X_row = X + position * input_stride;
+            for (size_t x = 0; x < output_stride; ++x) {
+              const auto& x_sample = x_samples[x];
+              float result = 0;
+              for (size_t j = 0; j < CubicModeGridLength; ++j) {
+                result += x_sample.coeffs[j] * X_row[x_sample.positions[j]];
+              }
+              x_result[x] = result;
             }
           }
 
-          // Compute cubic interpolation in x dimension using the x coefficients.
-          // From the result of cubic interpolation in x dim, compute cubic interpolation in y dimension
-          auto& interpolation_result_cache = coeff_to_1Dinterpolation_map[s_x];
-          float result = 0;
-          for (int64_t y_val = y_int - 1, i = 0; y_val <= y_int + 2; y_val++, i++) {
-            auto x_interpolation_result = CubicInterpolation1D(Xdata, x_int, y_val,
-                                                               input_height, input_width, coeff_x, x_coeff_sum,
-                                                               interpolation_result_cache);
-            result += x_interpolation_result * coeff_y[narrow<size_t>(i)] / y_coeff_sum;
+          for (size_t x = 0; x < output_stride; ++x) {
+            float result = 0;
+            for (size_t i = 0; i < CubicModeGridLength; ++i) {
+              result += x_results[i][x] * y_sample.coeffs[i] / y_sample.coeff_sum;
+            }
+            Y[x] = static_cast<T>(result);
           }
 
-          Ydata[y * output_width + x] = static_cast<T>(result);
+          if (use_extrapolation) {
+            for (size_t x = 0; x < output_stride; ++x) {
+              if (x_samples[x].extrapolate) {
+                Y[x] = static_cast<T>(extrapolation_value);
+              }
+            }
+          }
         }
-      }
-
-      Xdata += input_height * input_width;
-      Ydata += output_height * output_width;
-
-      // clear the cache when moving to the next channel
-      coeff_to_1Dinterpolation_map.clear();
-    }
-  }
+      });
 }
 #if defined(_MSC_VER)
 #pragma warning(pop)
@@ -1390,7 +1372,7 @@ Status Upsample<T>::BaseCompute(OpKernelContext* context,
         ResizeBiCubic(batch_size, num_channels, input_height, input_width, output_height, output_width,
                       height_scale, width_scale, cubic_coeff_a_, use_extrapolation_,
                       extrapolation_value_, exclude_outside_, roi, X->Data<float>(),
-                      Y->MutableData<float>(), get_original_coordinate_);
+                      Y->MutableData<float>(), get_original_coordinate_, context->GetOperatorThreadPool());
       }
       return Status::OK();
     }
