@@ -28,6 +28,14 @@ class FbsTypeInfo:
         fbs.TensorDataType.TensorDataType.FLOAT8E4M3FNUZ: "Float8E4M3FNUZ",
         fbs.TensorDataType.TensorDataType.FLOAT8E5M2: "Float8E5M2",
         fbs.TensorDataType.TensorDataType.FLOAT8E5M2FNUZ: "Float8E5M2FNUZ",
+        # SaveTensorTypeAndShapeOrtFormat serializes ONNX TensorProto.DataType values directly
+        # as int32 even for newer types not yet enumerated in ort.fbs TensorDataType.
+        21: "UInt4x2",  # ONNX TensorProto.UINT4
+        22: "Int4x2",  # ONNX TensorProto.INT4
+        23: "Float4E2M1x2",  # ONNX TensorProto.FLOAT4E2M1
+        24: "Float8E8M0",  # ONNX TensorProto.FLOAT8E8M0
+        25: "UInt2x4",  # ONNX TensorProto.UINT2
+        26: "Int2x4",  # ONNX TensorProto.INT2
     }
 
     @staticmethod

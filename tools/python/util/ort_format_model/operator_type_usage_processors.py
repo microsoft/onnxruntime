@@ -655,20 +655,7 @@ class GloballyAllowedTypesOpTypeImplFilter(OpTypeImplFilterInterface):
     Operator implementation filter which uses globally allowed types.
     """
 
-    # FbsTypeInfo only includes TensorDataType entries from the ORT flatbuffers schema.
-    # Also allow newer C++ tensor element types defined in data_types.h (IR v10-v13)
-    # so !globally_allowed_types configs can enable them.
-    _extra_valid_allowed_types = frozenset(
-        {
-            "Int4x2",
-            "UInt4x2",
-            "Int2x4",
-            "UInt2x4",
-            "Float4E2M1x2",
-            "Float8E8M0",
-        }
-    )
-    _valid_allowed_types = frozenset(FbsTypeInfo.tensordatatype_to_string.values()) | _extra_valid_allowed_types
+    _valid_allowed_types = frozenset(FbsTypeInfo.tensordatatype_to_string.values())
 
     def __init__(self, globally_allowed_types: set[str]):
         self._operator_processors = _create_operator_type_usage_processors()
