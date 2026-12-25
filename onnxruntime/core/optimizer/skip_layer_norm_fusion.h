@@ -17,7 +17,7 @@ node.
 class SkipLayerNormFusion : public GraphTransformer {
  public:
   gsl::span<const std::string_view> GetRequiredOpTypes() const override {
-    static constexpr std::array<std::string_view, 1> kOps = {"LayerNormalization"};
+    static constexpr std::array<std::string_view, 2> kOps = {"LayerNormalization", "SimplifiedLayerNormalization"};
     return kOps;
   }
 

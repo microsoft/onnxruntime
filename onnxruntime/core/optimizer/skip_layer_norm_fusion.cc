@@ -293,9 +293,10 @@ Status SkipLayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_le
     if (gamma_shape != nullptr && gamma_shape->dim_size() != 1) {
       continue;
     }
-    // SkipSimplifiedLayerNormalization does not broadcast gamma.
+    // SkipSimplifiedLayerNormalization does not broadcast gamma, and its CPU kernel rejects a zero hidden size.
     if (is_simplified &&
-        (gamma_shape == nullptr || gamma_shape->dim(0) != p_add1->InputDefs()[0]->Shape()->dim(2))) {
+        (gamma_shape == nullptr || gamma_shape->dim(0) != p_add1->InputDefs()[0]->Shape()->dim(2) ||
+         (gamma_shape->dim(0).has_dim_value() && gamma_shape->dim(0).dim_value() == 0))) {
       continue;
     }
     // If Add1 has other consumers, the fused node also produces its output. A gamma computed by a node could

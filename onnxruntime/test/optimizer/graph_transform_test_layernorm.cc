@@ -1922,19 +1922,21 @@ TEST_F(GraphTransformationTests, SimplifiedLayerNormFusionZeroNormalizedDimensio
 // SimplifiedLayerNormalization forms that SkipSimplifiedLayerNormalization cannot express.
 TEST_F(GraphTransformationTests, SkipSimplifiedLayerNormFusionUnsupportedNormNoFusion) {
   struct TestCase {
+    int64_t hidden_size;
     int64_t gamma_size;
     int64_t axis;
     bool float_gamma;
     bool use_inv_std_var;
   };
-  for (const TestCase& tc : {TestCase{1, -1, false, false},    // broadcast gamma
-                             TestCase{4, 1, false, false},     // axis is not the last one
-                             TestCase{4, -1, true, false},     // output type differs from input type
-                             TestCase{4, -1, false, true}}) {  // inv_std_var output is used
+  for (const TestCase& tc : {TestCase{4, 1, -1, false, false},     // broadcast gamma
+                             TestCase{4, 4, 1, false, false},      // axis is not the last one
+                             TestCase{4, 4, -1, true, false},      // output type differs from input type
+                             TestCase{4, 4, -1, false, true},      // inv_std_var output is used
+                             TestCase{0, 0, -1, false, false}}) {  // zero hidden size
     auto build_test_case = [&tc](ModelTestBuilder& builder) {
-      // Equal sequence length and hidden size, so that gamma also matches in the axis=1 case.
-      auto* input = builder.MakeInput<MLFloat16>({{1, 4, 4}});
-      auto* skip = builder.MakeInput<MLFloat16>({{1, 4, 4}});
+      // The sequence length is 4 so that, with a hidden size of 4, gamma also matches in the axis=1 case.
+      auto* input = builder.MakeInput<MLFloat16>({{1, 4, tc.hidden_size}});
+      auto* skip = builder.MakeInput<MLFloat16>({{1, 4, tc.hidden_size}});
       auto* gamma = tc.float_gamma
                         ? builder.MakeInitializer<float>({tc.gamma_size}, std::vector<float>(tc.gamma_size, 1.0f))
                         : builder.MakeInitializer<MLFloat16>({tc.gamma_size},
