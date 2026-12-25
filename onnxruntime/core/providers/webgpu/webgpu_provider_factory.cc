@@ -110,6 +110,16 @@ WebGpuExecutionProviderConfig ParseEpConfig(
     const ConfigOptions& config_options,
     WeightLoadAccelerationMode weight_load_acceleration_mode) {
   WebGpuExecutionProviderConfig webgpu_ep_config{};
+  if (std::string value; config_options.TryGetConfigEntry(kConvAlgorithm, value) && value != "auto") {
+    for (const ConvAlgorithm algorithm : kConvAlgorithms) {
+      if (value == ConvAlgorithmName(algorithm)) {
+        webgpu_ep_config.forced_conv_algorithm = algorithm;
+        break;
+      }
+    }
+    ORT_ENFORCE(webgpu_ep_config.forced_conv_algorithm.has_value(),
+                "Invalid WebGPU convAlgorithm: ", value);
+  }
 
   for (const auto& [key, enabled] : {std::pair{kEnableFeatures, true}, std::pair{kDisableFeatures, false}}) {
     std::string value;
@@ -552,6 +562,9 @@ static std::shared_ptr<IExecutionProviderFactory> CreateWebGpuProviderFactory(
   WebGpuExecutionProviderConfig webgpu_ep_config =
       ParseEpConfig(config_options, weight_load_acceleration_mode);
   webgpu_ep_config.forced_matmul_algorithm = test_options.forced_matmul_algorithm;
+  if (test_options.forced_conv_algorithm) {
+    webgpu_ep_config.forced_conv_algorithm = test_options.forced_conv_algorithm;
+  }
 
   // prepare WebGpuContextConfig
   WebGpuContextConfig config =

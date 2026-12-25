@@ -11,6 +11,7 @@
 #include "core/providers/providers.h"
 
 #include "core/providers/webgpu/math/matmul_algorithm.h"
+#include "core/providers/webgpu/nn/conv_algorithm.h"
 #include "core/providers/webgpu/webgpu_provider_options.h"
 
 struct OrtDataTransferImpl;
@@ -26,6 +27,7 @@ struct WebGpuExecutionProviderTestOptions {
   uint32_t max_compute_workgroup_size_x{0};
   uint32_t max_compute_invocations_per_workgroup{0};
   std::optional<webgpu::MatMulAlgorithm> forced_matmul_algorithm{std::nullopt};
+  std::optional<webgpu::ConvAlgorithm> forced_conv_algorithm{std::nullopt};
 };
 
 struct WebGpuProviderFactoryCreator {

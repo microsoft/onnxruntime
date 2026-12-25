@@ -14,6 +14,8 @@
 namespace onnxruntime {
 namespace webgpu {
 
+class ComputeContextBase;
+
 struct Conv2dSpatialTiledConfig {
   uint32_t output_channels_tile = 0;
   uint32_t output_vectors_tile = 0;
@@ -44,13 +46,16 @@ bool CanApplyConv2dSpatialTiled(bool is_channels_last, int64_t group, MLDataType
 bool Conv2dSpatialTiledFitsGeometry(int64_t batch, int64_t input_height, int64_t input_width,
                                     uint32_t input_channels, int64_t output_height, int64_t output_width,
                                     uint32_t output_channels, uint32_t pad_h, uint32_t pad_w,
-                                    bool narrow_output_tile = false);
+                                    bool narrow_output_tile = false, bool allow_wide_tile = true);
 
 bool Conv2dSpatialTiledFitsDeviceLimits(const Conv2dSpatialTiledConfig& config,
                                         uint32_t max_workgroup_size_x,
                                         uint32_t max_workgroup_size_y,
                                         uint32_t max_invocations_per_workgroup,
                                         uint32_t max_workgroup_storage_size);
+
+bool SelectConv2dSpatialTiledConfig(const ComputeContextBase& context, uint32_t output_channels,
+                                    Conv2dSpatialTiledConfig& config, bool narrow_output_tile = false);
 
 // Whether a spatial-tiled dispatch should prefetch the next chunk's weights into
 // registers to hide global load latency. Based only on dispatch parallelism.

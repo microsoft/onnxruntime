@@ -20,13 +20,11 @@ namespace onnxruntime {
 namespace webgpu {
 
 // Layout of the kernel tensor that ComputeInternal consumes. `OIHW` is the layout the
-// Conv operator is defined with; the others are produced by PrePackInternal and are each
-// understood by exactly one consumer, so the layout has to be tracked explicitly rather
-// than inferred from which prepacked tensor happens to be present.
+// Conv operator is defined with. The cache's layout determines which consumers can read it.
 enum class KernelLayout {
   OIHW,  // No prepacked tensor -- the kernel is read straight from input 1.
-  HWIO,  // Consumed by grouped conv, the 1x1/same_size MatMul path and Conv2dMM.
-  OHWI,  // Consumed by the Im2ColMatMul path only.
+  HWIO,  // Consumed by the fallback kernels and subgroup-matrix Conv.
+  OHWI,  // Consumed by Im2ColMatMul and subgroup-matrix Conv.
 };
 
 // Keep at most two specialized Conv2dMM shaders per kernel: common dual-resolution workloads

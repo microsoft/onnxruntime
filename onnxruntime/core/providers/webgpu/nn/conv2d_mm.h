@@ -15,6 +15,13 @@
 
 namespace onnxruntime {
 namespace webgpu {
+struct Conv2dMMTuning {
+  bool allow_wide_tile;
+  bool allow_tall_workgroup;
+};
+
+Conv2dMMTuning SelectConv2dMMTuning(const ComputeContextBase& context, bool is_float16);
+
 struct Conv2dMMStaticParams {
   uint32_t x_h = 0;
   uint32_t x_w = 0;

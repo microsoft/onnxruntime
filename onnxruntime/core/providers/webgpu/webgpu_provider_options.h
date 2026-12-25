@@ -52,6 +52,8 @@ namespace options {
 
 // The following are the options that can be set in the WebGPU provider options.
 
+// Diagnostic algorithm override for all Conv nodes assigned to this WebGPU session.
+constexpr const char* kConvAlgorithm = "ep.webgpuexecutionprovider.convAlgorithm";
 constexpr const char* kPreferredLayout = "ep.webgpuexecutionprovider.preferredLayout";
 constexpr const char* kEnableGraphCapture = "ep.webgpuexecutionprovider.enableGraphCapture";
 constexpr const char* kWeightLoadAcceleration = "ep.webgpuexecutionprovider.weightLoadAcceleration";

@@ -5,15 +5,19 @@
 #include <cmath>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
 #include "gtest/gtest.h"
 
+#include "core/providers/webgpu/nn/conv_algorithm.h"
 #include "core/providers/webgpu/nn/fuse_utils.h"
+#include "core/providers/webgpu/webgpu_provider_options.h"
 #if !defined(ORT_USE_EP_API_ADAPTERS)
 #include "core/providers/webgpu/webgpu_context.h"
+#include "core/providers/webgpu/webgpu_provider_factory_creator.h"
 #endif
 #include "core/session/onnxruntime_session_options_config_keys.h"
 #include "default_providers.h"
@@ -80,15 +84,49 @@ ActivationKind ActivationKindFromName(const std::string& activation, const std::
   return ActivationKind::None;
 }
 
+struct ConvDispatchExpectation {
+  const char* error = nullptr;
+  std::string_view program{};
+  std::string_view workgroup{};
+};
+
+void RunConvTest(OpTester& test, std::unique_ptr<IExecutionProvider> webgpu_ep,
+                 ConvDispatchExpectation expectation) {
+  std::vector<std::string> dispatches;
+  SessionOptions options;
+  ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  if (expectation.error != nullptr) {
+    test.Config(OpTester::ExpectResult::kExpectFailure, expectation.error);
+  }
+
+  if (!expectation.program.empty()) {
+    options.session_log_severity_level = ORT_LOGGING_LEVEL_INFO;
+    options.user_logging_param = &dispatches;
+    options.user_logging_function = [](void* param, OrtLoggingLevel, const char*, const char*,
+                                       const char*, const char* message) {
+      if (std::string_view{message}.starts_with("Starting program \"")) {
+        static_cast<std::vector<std::string>*>(param)->emplace_back(message);
+      }
+    };
+  }
+  test.Config(options).ConfigEp(std::move(webgpu_ep)).RunWithConfig();
+  if (!expectation.program.empty()) {
+    const std::string prefix = "Starting program \"" + std::string{expectation.program};
+    EXPECT_TRUE(std::any_of(dispatches.begin(), dispatches.end(), [&](const std::string& dispatch) {
+      return dispatch.starts_with(prefix) && dispatch.find(expectation.workgroup) != std::string::npos;
+    })) << "Missing expected dispatch for "
+        << expectation.program;
+  }
+}
+
 template <typename T>
 void RunConv2dSpatialTiledEndToEndTest(bool use_auto_pad, const std::string& auto_pad,
                                        bool weight_is_initializer, bool has_bias,
                                        const std::string& activation = "",
                                        const std::vector<float>& activation_params = {},
-                                       bool has_residual = false,
-                                       bool broadcast_residual = false,
-                                       int64_t cout = 32) {
-  auto webgpu_ep = DefaultWebGpuExecutionProvider();
+                                       std::unique_ptr<IExecutionProvider> webgpu_ep = DefaultWebGpuExecutionProvider(),
+                                       ConvDispatchExpectation expectation = {}, int64_t cin = 8,
+                                       bool has_residual = false, bool broadcast_residual = false, int64_t cout = 32) {
   if (!webgpu_ep) {
     GTEST_SKIP() << "WebGPU execution provider is not available.";
   }
@@ -103,7 +141,6 @@ void RunConv2dSpatialTiledEndToEndTest(bool use_auto_pad, const std::string& aut
   constexpr int64_t batch = 1;
   constexpr int64_t in_h = 9;
   constexpr int64_t in_w = 11;
-  constexpr int64_t cin = 8;
   constexpr int64_t kernel = 3;
   constexpr int64_t stride = 1;
   int64_t pad_h = 1, pad_w = 1, out_h = in_h, out_w = in_w;
@@ -215,8 +252,6 @@ void RunConv2dSpatialTiledEndToEndTest(bool use_auto_pad, const std::string& aut
     test.AddInput<T>("Z", z_shape, convert(residual_f));
   }
   test.AddOutput<T>("Y", {batch, out_h, out_w, cout}, convert(expected_f));
-  SessionOptions options;
-  ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
   if constexpr (std::is_same_v<T, MLFloat16>) {
     test.SetOutputAbsErr("Y", 0.05f);
     test.SetOutputRelErr("Y", 0.02f);
@@ -224,7 +259,7 @@ void RunConv2dSpatialTiledEndToEndTest(bool use_auto_pad, const std::string& aut
     test.SetOutputAbsErr("Y", 1e-4f);
     test.SetOutputRelErr("Y", 1e-4f);
   }
-  test.Config(options).ConfigEp(std::move(webgpu_ep)).RunWithConfig();
+  RunConvTest(test, std::move(webgpu_ep), expectation);
 }
 
 TEST(Conv2dSpatialTiledEndToEndTest, FloatPrepackAndAutoPad) {
@@ -243,18 +278,21 @@ TEST(Conv2dSpatialTiledEndToEndTest, FloatPrepackAndAutoPad) {
 
 TEST(Conv2dSpatialTiledEndToEndTest, FloatResidualAddAndActivation) {
   RunConv2dSpatialTiledEndToEndTest<float>(/*use_auto_pad=*/false, "", /*weight_is_initializer=*/true,
-                                           /*has_bias=*/true, "Relu", {}, /*has_residual=*/true);
+                                           /*has_bias=*/true, "Relu", {}, DefaultWebGpuExecutionProvider(), {}, /*cin=*/8,
+                                           /*has_residual=*/true);
 }
 
 TEST(Conv2dSpatialTiledEndToEndTest, FloatResidualBroadcastAddAndActivation) {
   RunConv2dSpatialTiledEndToEndTest<float>(/*use_auto_pad=*/false, "", /*weight_is_initializer=*/true,
-                                           /*has_bias=*/true, "Relu", {}, /*has_residual=*/true,
+                                           /*has_bias=*/true, "Relu", {}, DefaultWebGpuExecutionProvider(), {}, /*cin=*/8,
+                                           /*has_residual=*/true,
                                            /*broadcast_residual=*/true);
 }
 
 TEST(Conv2dSpatialTiledEndToEndTest, FloatResidualNoBias) {
   RunConv2dSpatialTiledEndToEndTest<float>(/*use_auto_pad=*/false, "", /*weight_is_initializer=*/true,
-                                           /*has_bias=*/false, "Relu", {}, /*has_residual=*/true);
+                                           /*has_bias=*/false, "Relu", {}, DefaultWebGpuExecutionProvider(), {}, /*cin=*/8,
+                                           /*has_residual=*/true);
 }
 
 void RunConv2dMMResidualFallback(bool has_bias, bool broadcast_residual) {
@@ -373,7 +411,8 @@ TEST(Conv2dSpatialTiledEndToEndTest, Float16PrepackAndAutoPad) {
 
 TEST(Conv2dSpatialTiledEndToEndTest, NarrowOutputTileAndWeightPrefetch) {
   RunConv2dSpatialTiledEndToEndTest<float>(/*use_auto_pad=*/false, "", /*weight_is_initializer=*/true,
-                                           /*has_bias=*/true, "", {}, /*has_residual=*/false,
+                                           /*has_bias=*/true, "", {}, DefaultWebGpuExecutionProvider(), {}, /*cin=*/8,
+                                           /*has_residual=*/false,
                                            /*broadcast_residual=*/false, /*cout=*/256);
 }
 
@@ -391,6 +430,88 @@ TEST(Conv2dSpatialTiledEndToEndTest, FusedActivations) {
                                              /*has_bias=*/true, activation, params);
   }
 }
+
+std::unique_ptr<IExecutionProvider> WebGpuExecutionProviderWithConvAlgorithm(ConvAlgorithm algorithm,
+                                                                             bool channels_last = true) {
+  ConfigOptions provider_options;
+  const std::string name{ConvAlgorithmName(algorithm)};
+  ORT_THROW_IF_ERROR(provider_options.AddConfigEntry(options::kConvAlgorithm, name.c_str()));
+  if (!channels_last) {
+    ORT_THROW_IF_ERROR(provider_options.AddConfigEntry(options::kPreferredLayout, options::kPreferredLayout_NCHW));
+  }
+  return WebGpuExecutionProviderWithOptions(provider_options);
+}
+
+TEST(WebGpuConvAlgorithmTest, ForceNchwPointwisePaths) {
+  for (const auto& [algorithm, program] : {
+           std::pair{ConvAlgorithm::MatMul, "MatMul"},
+           std::pair{ConvAlgorithm::Conv2dMM, "Conv2dMM"},
+       }) {
+    for (const bool initializer : {false, true}) {
+      SCOPED_TRACE(ConvAlgorithmName(algorithm));
+      SCOPED_TRACE(initializer);
+      auto ep = WebGpuExecutionProviderWithConvAlgorithm(algorithm, /*channels_last=*/false);
+      if (!ep) {
+        GTEST_SKIP() << "WebGPU execution provider is not available.";
+      }
+
+      OpTester test("Conv", 11);
+      test.AddAttribute("pads", std::vector<int64_t>{0, 0, 0, 0});
+      test.AddInput<float>("X", {1, 2, 2, 2}, {1, 2, 3, 4, 5, 6, 7, 8});
+      test.AddInput<float>("W", {3, 2, 1, 1}, {1, 2, -1, 3, 2, -2}, initializer);
+      test.AddOutput<float>("Y", {1, 3, 2, 2}, {11, 14, 17, 20, 14, 16, 18, 20, -8, -8, -8, -8});
+      RunConvTest(test, std::move(ep), {.program = program});
+    }
+  }
+}
+
+TEST(WebGpuConvAlgorithmTest, ForceOverlappingFp16Paths) {
+#if defined(ORT_USE_EP_API_ADAPTERS)
+  GTEST_SKIP() << "The FP16 feature check requires the built-in WebGPU EP.";
+#else
+  for (const auto& [algorithm, program] : {
+           std::pair{ConvAlgorithm::Im2ColMatMul, "Im2ColMatMul"},
+           std::pair{ConvAlgorithm::SpatialTiled, "Conv2dSpatialTiled"},
+           std::pair{ConvAlgorithm::Conv2dMM, "Conv2dMM"},
+       }) {
+    for (const bool initializer : {true, false}) {
+      SCOPED_TRACE(ConvAlgorithmName(algorithm));
+      SCOPED_TRACE(initializer);
+      for (const bool use_auto_pad : {false, true}) {
+        SCOPED_TRACE(use_auto_pad);
+        RunConv2dSpatialTiledEndToEndTest<MLFloat16>(use_auto_pad, "SAME_UPPER", initializer, true, "Relu", {},
+                                                     WebGpuExecutionProviderWithConvAlgorithm(algorithm),
+                                                     {.program = program});
+      }
+    }
+  }
+#endif
+}
+
+#if !defined(ORT_USE_EP_API_ADAPTERS)
+TEST(WebGpuConvAlgorithmTest, ForceIm2ColWithOddInputChannels) {
+  RunConv2dSpatialTiledEndToEndTest<MLFloat16>(true, "SAME_UPPER", true, true, "", {},
+                                               WebGpuExecutionProviderWithConvAlgorithm(ConvAlgorithm::Im2ColMatMul),
+                                               {.program = "Im2ColMatMul"}, /*cin=*/3);
+}
+#endif
+
+TEST(WebGpuConvAlgorithmTest, ForcedIm2ColRejectsFp32) {
+  RunConv2dSpatialTiledEndToEndTest<float>(false, "", true, true, "", {},
+                                           WebGpuExecutionProviderWithConvAlgorithm(ConvAlgorithm::Im2ColMatMul),
+                                           {.error = "Forced WebGPU Conv algorithm im2col_matmul is not available"});
+}
+
+#if !defined(ORT_USE_EP_API_ADAPTERS)
+TEST(WebGpuConvAlgorithmTest, SpatialTiledUsesNarrowTileOnLimitedDevice) {
+  WebGpuExecutionProviderTestOptions test_options;
+  test_options.forced_conv_algorithm = ConvAlgorithm::SpatialTiled;
+  test_options.max_compute_invocations_per_workgroup = 128;
+  RunConv2dSpatialTiledEndToEndTest<float>(true, "SAME_UPPER", true, true, "", {},
+                                           WebGpuExecutionProviderWithTestOptions(test_options),
+                                           {.program = "Conv2dSpatialTiled", .workgroup = "16,8,1:"});
+}
+#endif
 
 }  // namespace
 }  // namespace test
