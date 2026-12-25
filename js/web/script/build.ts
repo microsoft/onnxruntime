@@ -220,8 +220,11 @@ function replaceEmscriptenWorkerCreation(
     throw new Error(`Failed to locate closing parenthesis for "new Worker(" in "${filepath}".`);
   }
 
+  if (!/^\.\/ort-wasm-worker-[a-z0-9-]+\.(?:min\.)?mjs$/.test(workerRelativeUrl)) {
+    throw new Error(`Unexpected worker relative URL: "${workerRelativeUrl}".`);
+  }
   const optionsExpr = contents.slice(optionsStartIndex, closeParenIndex);
-  const staticWorkerExpr = `new Worker(new URL(${JSON.stringify(workerRelativeUrl)},import.meta.url),${optionsExpr})`;
+  const staticWorkerExpr = `new Worker(new URL("${workerRelativeUrl}",import.meta.url),${optionsExpr})`;
   // Inside a dedicated worker bundle, spawn nested pthread workers directly from `self.location.href` instead of a
   // self-referencing `new URL('./ort-wasm-worker-*.min.mjs', import.meta.url)`. This keeps the bundler worker graph
   // strictly acyclic (avoiding circular chunk warnings in Webpack and infinite recursion in Turbopack), works
