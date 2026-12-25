@@ -19,37 +19,46 @@ runs:
   steps:
     - name: Compute resume artifact pattern
       id: prev
-      shell: bash
+      shell: python
       env:
         JOB_KEY: ${{ inputs.job_key }}
         RUN_ATTEMPT: ${{ github.run_attempt }}
         STATE_FILE: ${{ inputs.state_file }}
         DISABLE_RESUME: ${{ env.ORT_DISABLE_TEST_RESUME }}
       run: |
-        set -euo pipefail
-        state_file_posix="$(printf '%s' "$STATE_FILE" | tr '\\' '/')"
-        state_dir="$(dirname "$state_file_posix")"
-        staging_dir="${state_dir}/.resume-download"
-        mkdir -p "$state_dir"
-        rm -f "$state_file_posix"
-        rm -rf "$staging_dir"
-        echo "state_file=$state_file_posix" >> "$GITHUB_OUTPUT"
-        echo "staging_dir=$staging_dir" >> "$GITHUB_OUTPUT"
-        disable_lower="$(printf '%s' "${DISABLE_RESUME:-}" | tr '[:upper:]' '[:lower:]')"
-        if [[ "$disable_lower" =~ ^(1|true|yes|on)$ ]]; then
-          echo "should_download=false" >> "$GITHUB_OUTPUT"
-          echo "artifact_pattern=" >> "$GITHUB_OUTPUT"
-          echo "Test resume disabled via ORT_DISABLE_TEST_RESUME."
-          exit 0
-        fi
-        if [[ "$RUN_ATTEMPT" =~ ^[0-9]+$ ]] && (( RUN_ATTEMPT > 1 )); then
-          safe_key="$(printf '%s' "$JOB_KEY" | sed 's/[^A-Za-z0-9._-]/-/g')"
-          echo "should_download=true" >> "$GITHUB_OUTPUT"
-          echo "artifact_pattern=test-resume-${safe_key}-attempt-*" >> "$GITHUB_OUTPUT"
-        else
-          echo "should_download=false" >> "$GITHUB_OUTPUT"
-          echo "artifact_pattern=" >> "$GITHUB_OUTPUT"
-        fi
+        import os
+        import re
+        import shutil
+        from pathlib import Path
+
+        state_file = Path(os.environ["STATE_FILE"].replace("\\", "/"))
+        state_dir = state_file.parent
+        staging_dir = state_dir / ".resume-download"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        state_file.unlink(missing_ok=True)
+        shutil.rmtree(staging_dir, ignore_errors=True)
+
+        disable = os.environ.get("DISABLE_RESUME", "").strip().lower() in {"1", "true", "yes", "on"}
+        attempt_raw = os.environ.get("RUN_ATTEMPT", "1").strip()
+        attempt = int(attempt_raw) if attempt_raw.isdigit() else 1
+
+        if disable:
+            should_download = "false"
+            artifact_pattern = ""
+            print("Test resume disabled via ORT_DISABLE_TEST_RESUME.")
+        elif attempt > 1:
+            safe_key = re.sub(r"[^A-Za-z0-9._-]", "-", os.environ["JOB_KEY"])
+            should_download = "true"
+            artifact_pattern = f"test-resume-{safe_key}-attempt-*"
+        else:
+            should_download = "false"
+            artifact_pattern = ""
+
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+            f.write(f"state_file={state_file.as_posix()}\n")
+            f.write(f"staging_dir={staging_dir.as_posix()}\n")
+            f.write(f"should_download={should_download}\n")
+            f.write(f"artifact_pattern={artifact_pattern}\n")
 
     - name: Download previous attempt resume state artifacts
       id: download
@@ -62,30 +71,36 @@ runs:
 
     - name: Select latest prior attempt resume state
       id: check
-      shell: bash
+      shell: python
       env:
         JOB_KEY: ${{ inputs.job_key }}
         RUN_ATTEMPT: ${{ github.run_attempt }}
         STATE_FILE: ${{ steps.prev.outputs.state_file }}
         STAGING_DIR: ${{ steps.prev.outputs.staging_dir }}
       run: |
-        set -euo pipefail
-        restored="false"
-        if [[ -d "$STAGING_DIR" && "$RUN_ATTEMPT" =~ ^[0-9]+$ ]] && (( RUN_ATTEMPT > 1 )); then
-          safe_key="$(printf '%s' "$JOB_KEY" | sed 's/[^A-Za-z0-9._-]/-/g')"
-          state_name="$(basename "$STATE_FILE")"
-          for (( attempt = RUN_ATTEMPT - 1; attempt >= 1; attempt-- )); do
-            candidate="${STAGING_DIR}/test-resume-${safe_key}-attempt-${attempt}/${state_name}"
-            if [[ -f "$candidate" ]]; then
-              cp "$candidate" "$STATE_FILE"
-              restored="true"
-              echo "Restored test resume state from attempt ${attempt}: $STATE_FILE"
-              break
-            fi
-          done
-        fi
-        rm -rf "$STAGING_DIR"
-        echo "restored=$restored" >> "$GITHUB_OUTPUT"
-        if [[ "$restored" != "true" ]]; then
-          echo "No prior test resume state available; running full test suite."
-        fi
+        import os
+        import re
+        import shutil
+        from pathlib import Path
+
+        state_file = Path(os.environ["STATE_FILE"].replace("\\", "/"))
+        staging_dir = Path(os.environ["STAGING_DIR"])
+        attempt_raw = os.environ.get("RUN_ATTEMPT", "1").strip()
+        run_attempt = int(attempt_raw) if attempt_raw.isdigit() else 1
+
+        restored = "false"
+        if staging_dir.is_dir() and run_attempt > 1:
+            safe_key = re.sub(r"[^A-Za-z0-9._-]", "-", os.environ["JOB_KEY"])
+            for attempt in range(run_attempt - 1, 0, -1):
+                candidate = staging_dir / f"test-resume-{safe_key}-attempt-{attempt}" / state_file.name
+                if candidate.is_file():
+                    shutil.copy2(candidate, state_file)
+                    restored = "true"
+                    print(f"Restored test resume state from attempt {attempt}: {state_file}")
+                    break
+
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+            f.write(f"restored={restored}\n")
+        if restored != "true":
+            print("No prior test resume state available; running full test suite.")

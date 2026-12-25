@@ -18,25 +18,32 @@ runs:
   steps:
     - name: Prepare resume state artifact metadata
       id: meta
-      shell: bash
+      shell: python
       env:
         JOB_KEY: ${{ inputs.job_key }}
         RUN_ATTEMPT: ${{ github.run_attempt }}
         STATE_FILE: ${{ inputs.state_file }}
       run: |
-        set -euo pipefail
-        state_file_posix="$(printf '%s' "$STATE_FILE" | tr '\\' '/')"
-        if [[ -f "$state_file_posix" ]]; then
-          safe_key="$(printf '%s' "$JOB_KEY" | sed 's/[^A-Za-z0-9._-]/-/g')"
-          echo "exists=true" >> "$GITHUB_OUTPUT"
-          echo "state_file=$state_file_posix" >> "$GITHUB_OUTPUT"
-          echo "artifact_name=test-resume-${safe_key}-attempt-${RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
-        else
-          echo "exists=false" >> "$GITHUB_OUTPUT"
-          echo "state_file=" >> "$GITHUB_OUTPUT"
-          echo "artifact_name=" >> "$GITHUB_OUTPUT"
-          echo "No test resume state file found at $state_file_posix; skipping upload."
-        fi
+        import os
+        import re
+        from pathlib import Path
+
+        state_file = Path(os.environ["STATE_FILE"].replace("\\", "/"))
+        if state_file.is_file():
+            safe_key = re.sub(r"[^A-Za-z0-9._-]", "-", os.environ["JOB_KEY"])
+            exists = "true"
+            state_file_out = state_file.as_posix()
+            artifact_name = f"test-resume-{safe_key}-attempt-{os.environ['RUN_ATTEMPT'].strip()}"
+        else:
+            exists = "false"
+            state_file_out = ""
+            artifact_name = ""
+            print(f"No test resume state file found at {state_file}; skipping upload.")
+
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+            f.write(f"exists={exists}\n")
+            f.write(f"state_file={state_file_out}\n")
+            f.write(f"artifact_name={artifact_name}\n")
 
     - name: Upload resume state artifact
       if: steps.meta.outputs.exists == 'true'

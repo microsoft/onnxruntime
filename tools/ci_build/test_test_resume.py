@@ -28,7 +28,6 @@ build = importlib.import_module("build")
 build_args = importlib.import_module("build_args")
 
 CTEST = shutil.which("ctest")
-BASH = shutil.which("bash")
 NODE = shutil.which("node")
 
 
@@ -1181,7 +1180,6 @@ class TestWorkflowAndActionWiring(unittest.TestCase):
                         self.assertTrue(has_save, f"{job_id} missing save-test-resume-state")
                         self.assertEqual(len(keys), 1, f"{job_id} has mismatched job_keys: {sorted(keys)}")
 
-    @unittest.skipUnless(BASH, "bash required to test composite action scripts")
     def test_restore_action_selects_latest_available_prior_attempt(self):
         action = yaml.safe_load(
             (ROOT / ".github/actions/restore-test-resume-state/action.yml").read_text(encoding="utf-8")
@@ -1202,7 +1200,7 @@ class TestWorkflowAndActionWiring(unittest.TestCase):
                 "GITHUB_OUTPUT": gh_out1.as_posix(),
             }
             res1 = subprocess.run(
-                [BASH, "--noprofile", "--norc", "-c", prev_script],
+                [sys.executable, "-c", prev_script],
                 env=env1,
                 capture_output=True,
                 text=True,
@@ -1229,7 +1227,7 @@ class TestWorkflowAndActionWiring(unittest.TestCase):
                 "GITHUB_OUTPUT": gh_out2.as_posix(),
             }
             res2 = subprocess.run(
-                [BASH, "--noprofile", "--norc", "-c", check_script],
+                [sys.executable, "-c", check_script],
                 env=env2,
                 capture_output=True,
                 text=True,
