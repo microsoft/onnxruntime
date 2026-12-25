@@ -53,13 +53,18 @@ $MAIN {
 #elif pad_mode == PAD_MODE_REFLECT
     let input_offset = getElementAt(uniforms.input_offsets, dim, output.rank);
     let effective_extent = getElementAt(uniforms.effective_extents, dim, output.rank);
-    var rel_coord = output_index - lower_pads;
-    if (rel_coord < 0) {
-      rel_coord = -rel_coord;
-    } else if (rel_coord >= effective_extent) {
-      rel_coord = (effective_extent - 1) - (rel_coord - (effective_extent - 1));
+    if (effective_extent == 1) {
+      in_coord = input_offset;
+    } else {
+      let rel_coord = output_index - lower_pads;
+      let dist = u32(select(rel_coord, -rel_coord, rel_coord < 0));
+      let period = 2u * u32(effective_extent - 1);
+      var rem = dist % period;
+      if (rem >= u32(effective_extent)) {
+        rem = period - rem;
+      }
+      in_coord = input_offset + i32(rem);
     }
-    in_coord = input_offset + rel_coord;
 #else // PAD_MODE_WRAP
     let input_offset = getElementAt(uniforms.input_offsets, dim, output.rank);
     let effective_extent = getElementAt(uniforms.effective_extents, dim, output.rank);

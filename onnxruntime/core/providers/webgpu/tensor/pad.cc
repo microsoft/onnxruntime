@@ -97,13 +97,18 @@ Status PadProgram::GeneratePackedByteShaderCode(ShaderHelper& shader) const {
       case Mode::Reflect:
         impl << "    let axis_offset = " << GetElementAt("uniforms.input_offsets", "dim", rank) << ";\n"
              << "    let effective_extent = " << GetElementAt("uniforms.effective_extents", "dim", rank) << ";\n"
-             << "    var rel_coord = output_index - lower_pads;\n"
-             << "    if (rel_coord < 0) {\n"
-             << "      rel_coord = -rel_coord;\n"
-             << "    } else if (rel_coord >= effective_extent) {\n"
-             << "      rel_coord = (effective_extent - 1) - (rel_coord - (effective_extent - 1));\n"
-             << "    }\n"
-             << "    in_coord = axis_offset + rel_coord;\n";
+             << "    if (effective_extent == 1) {\n"
+             << "      in_coord = axis_offset;\n"
+             << "    } else {\n"
+             << "      let rel_coord = output_index - lower_pads;\n"
+             << "      let dist = u32(select(rel_coord, -rel_coord, rel_coord < 0));\n"
+             << "      let period = 2u * u32(effective_extent - 1);\n"
+             << "      var rem = dist % period;\n"
+             << "      if (rem >= u32(effective_extent)) {\n"
+             << "        rem = period - rem;\n"
+             << "      }\n"
+             << "      in_coord = axis_offset + i32(rem);\n"
+             << "    }\n";
         break;
       case Mode::Wrap:
         impl << "    let axis_offset = " << GetElementAt("uniforms.input_offsets", "dim", rank) << ";\n"
@@ -235,6 +240,9 @@ Status Pad::ComputeInternal(ComputeContext& context) const {
   }
   TensorShape output_shape(output_dims);
 
+  const bool output_is_empty =
+      std::any_of(output_dims.begin(), output_dims.end(), [](int64_t d) { return d == 0; });
+
   // special case when there is a dim value of 0 in the shape. behavior depends on mode
   if (dim_value_zero) {
     if (mode_ == Mode::Wrap) {
@@ -252,43 +260,16 @@ Status Pad::ComputeInternal(ComputeContext& context) const {
     if (mode_ == Mode::Constant) {
       // No effective input data remains after cropping; fill output with the constant value.
       dim_value_zero = true;
-    } else {
+    } else if (!output_is_empty) {
       return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
                              "Pad: invalid mode: ", static_cast<int>(mode_), " with zero effective input extent");
     }
   }
 
-  // Validate Reflect mode constraints against the post-slice effective extents (ONNX spec).
-  if (!dim_value_zero && mode_ == Mode::Reflect) {
-    for (size_t i = 0; i < dimension_count; ++i) {
-      const int64_t extent = effective_extents_i64[i];
-      const int64_t pre_pad = (*p_pads)[i];
-      const int64_t post_pad = (*p_pads)[i + dimension_count];
-      const bool reflect_on_axis = (pre_pad > 0) || (post_pad > 0);
-      if (reflect_on_axis && extent < 2) {
-        return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
-                               "Pad reflect requires axis length >= 2 after slicing. Input shape:",
-                               input_shape);
-      }
-      if (pre_pad > extent - 1) {
-        return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
-                               "Pad reflect: pre-pad (", pre_pad,
-                               ") exceeds maximum allowed (", extent - 1,
-                               ") for axis ", i, ". Input shape:", input_shape);
-      }
-      if (post_pad > extent - 1) {
-        return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
-                               "Pad reflect: post-pad (", post_pad,
-                               ") exceeds maximum allowed (", extent - 1,
-                               ") for axis ", i, ". Input shape:", input_shape);
-      }
-    }
-  }
-
-  // Compute output element count without throwing (avoid TensorShape::Size() SafeInt overflow on
-  // shapes whose leading dims overflow before hitting a 0 dim or exceeding uint32_t).
-  if (std::any_of(output_dims.begin(), output_dims.end(), [](int64_t d) { return d == 0; })) {
-    // Do not need to fill output, return without enforcing shader-only int32 bounds.
+  // Empty outputs do not dispatch a shader; return early without enforcing shader-only int32 bounds.
+  // Note: context.Output() still computes TensorShape::Size(), so shapes whose leading dimensions
+  // overflow int64 before a trailing 0 are still subject to shared tensor sizing limits.
+  if (output_is_empty) {
     context.Output(0, output_shape);
     return Status::OK();
   }
