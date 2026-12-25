@@ -233,22 +233,51 @@ export const constructWorkerWithCrossOriginFallback = (
   }
 };
 
-const createBundledProxyWorkerWithCrossOriginFallback = (): Worker => {
+const createBundledProxyWorkerWithCrossOriginFallback = (failedPreload?: {
+  readonly url: string;
+  readonly error: unknown;
+}): Worker => {
   if (typeof Worker !== 'undefined' && typeof globalThis !== 'undefined') {
     const originalWorker = Worker;
     const globalObj = globalThis as unknown as Record<string, unknown>;
     const fallbackWorker = new Proxy(originalWorker, {
-      construct: (target, argArray, newTarget) => constructWorkerWithCrossOriginFallback(target, argArray, newTarget),
+      construct: (target, argArray, newTarget) => {
+        if (failedPreload) {
+          const rawUrl = argArray[0];
+          const rawStr = rawUrl instanceof URL ? rawUrl.href : typeof rawUrl === 'string' ? rawUrl : undefined;
+          let resolvedUrl: string | undefined;
+          if (rawStr) {
+            try {
+              resolvedUrl =
+                typeof location !== 'undefined' ? new URL(rawStr, location.href).href : new URL(rawStr).href;
+            } catch {
+              resolvedUrl = rawStr;
+            }
+          }
+          if (resolvedUrl === failedPreload.url) {
+            throw failedPreload.error;
+          }
+        }
+        return constructWorkerWithCrossOriginFallback(target, argArray, newTarget);
+      },
     });
     let installed = false;
     try {
       globalObj.Worker = fallbackWorker;
-      installed = true;
+      installed = globalObj.Worker === fallbackWorker;
     } catch {
       // Degrade gracefully when globalThis.Worker is non-writable (e.g., hardened globals / SES).
     }
+    if (!installed && failedPreload) {
+      throw failedPreload.error;
+    }
     try {
       return createProxyWorker!();
+    } catch (e) {
+      if (failedPreload && e instanceof TypeError) {
+        throw failedPreload.error;
+      }
+      throw e;
     } finally {
       if (installed) {
         try {
@@ -260,6 +289,9 @@ const createBundledProxyWorkerWithCrossOriginFallback = (): Worker => {
         }
       }
     }
+  }
+  if (failedPreload) {
+    throw failedPreload.error;
   }
   return createProxyWorker!();
 };
@@ -293,14 +325,18 @@ export const importProxyWorker = async (): Promise<[undefined | string, Worker]>
 
   // Otherwise (e.g., cross-origin CDN), fetch the worker script and preload it as a same-origin Blob URL.
   // For bundled ESM apps served from a cross-origin CDN where the bundler content-hashed the worker chunk filename,
-  // fall back to `createBundledProxyWorkerWithCrossOriginFallback()` if preloading the unhashed sibling filename fails.
+  // fall back to `createBundledProxyWorkerWithCrossOriginFallback()` only if the bundler-resolved worker URL differs
+  // from `workerScriptSrc`; otherwise rethrow the original preload 404/CORS error.
   if (BUILD_DEFS.IS_ESM && BUILD_DEFS.ENABLE_BUNDLE_WASM_JS) {
     const workerScriptSrc = normalizeUrl(BUILD_DEFS.WORKER_FILENAME!) ?? scriptSrc;
     try {
       const url = await preload(workerScriptSrc);
       return [url, createProxyWorker!(url)];
-    } catch {
-      return [undefined, createBundledProxyWorkerWithCrossOriginFallback()];
+    } catch (preloadError) {
+      return [
+        undefined,
+        createBundledProxyWorkerWithCrossOriginFallback({ url: workerScriptSrc, error: preloadError }),
+      ];
     }
   }
 
@@ -349,29 +385,36 @@ const embeddedAsyncifyWasmModule: EmscriptenModuleFactory<OrtWasmModule> | undef
 export const getBundledWasmUrls = (): { readonly jspi?: string; readonly fallback: string } | undefined => {
   if (BUILD_DEFS.IS_ESM && BUILD_DEFS.ENABLE_BUNDLE_WASM_JS && !BUILD_DEFS.IS_WORKER_BUNDLE) {
     const resolve = (url: string): string => (typeof location !== 'undefined' ? new URL(url, location.href).href : url);
-    if (!BUILD_DEFS.DISABLE_JSEP) {
-      return { fallback: resolve(new URL('ort-wasm-simd-threaded.jsep.wasm', BUILD_DEFS.ESM_IMPORT_META_URL).href) };
+    try {
+      if (!BUILD_DEFS.DISABLE_JSEP) {
+        return { fallback: resolve(new URL('ort-wasm-simd-threaded.jsep.wasm', BUILD_DEFS.ESM_IMPORT_META_URL).href) };
+      }
+      if (BUILD_DEFS.ENABLE_JSPI && BUILD_DEFS.ENABLE_JSPI_FALLBACK) {
+        return {
+          jspi: resolve(new URL('ort-wasm-simd-threaded.jspi.wasm', BUILD_DEFS.ESM_IMPORT_META_URL).href),
+          fallback: resolve(new URL('ort-wasm-simd-threaded.asyncify.wasm', BUILD_DEFS.ESM_IMPORT_META_URL).href),
+        };
+      }
+      if (BUILD_DEFS.ENABLE_JSPI) {
+        const jspiUrl = resolve(new URL('ort-wasm-simd-threaded.jspi.wasm', BUILD_DEFS.ESM_IMPORT_META_URL).href);
+        return { jspi: jspiUrl, fallback: jspiUrl };
+      }
+      if (!BUILD_DEFS.DISABLE_WEBGPU) {
+        return {
+          fallback: resolve(
+            BUILD_DEFS.ENABLE_ASYNCIFY_FULL
+              ? new URL('ort-wasm-simd-threaded-full.asyncify.wasm', BUILD_DEFS.ESM_IMPORT_META_URL).href
+              : new URL('ort-wasm-simd-threaded.asyncify.wasm', BUILD_DEFS.ESM_IMPORT_META_URL).href,
+          ),
+        };
+      }
+      return { fallback: resolve(new URL('ort-wasm-simd-threaded.wasm', BUILD_DEFS.ESM_IMPORT_META_URL).href) };
+    } catch {
+      // `import.meta.url` may be a non-hierarchical URL (e.g. `blob:` or `data:`) or undefined at runtime when
+      // unbundled. Return `undefined` so callers gracefully fall back to explicit `wasmPaths`/`wasmBinary` or
+      // Emscripten's default resolution instead of throwing synchronously during URL construction.
+      return undefined;
     }
-    if (BUILD_DEFS.ENABLE_JSPI && BUILD_DEFS.ENABLE_JSPI_FALLBACK) {
-      return {
-        jspi: resolve(new URL('ort-wasm-simd-threaded.jspi.wasm', BUILD_DEFS.ESM_IMPORT_META_URL).href),
-        fallback: resolve(new URL('ort-wasm-simd-threaded.asyncify.wasm', BUILD_DEFS.ESM_IMPORT_META_URL).href),
-      };
-    }
-    if (BUILD_DEFS.ENABLE_JSPI) {
-      const jspiUrl = resolve(new URL('ort-wasm-simd-threaded.jspi.wasm', BUILD_DEFS.ESM_IMPORT_META_URL).href);
-      return { jspi: jspiUrl, fallback: jspiUrl };
-    }
-    if (!BUILD_DEFS.DISABLE_WEBGPU) {
-      return {
-        fallback: resolve(
-          BUILD_DEFS.ENABLE_ASYNCIFY_FULL
-            ? new URL('ort-wasm-simd-threaded-full.asyncify.wasm', BUILD_DEFS.ESM_IMPORT_META_URL).href
-            : new URL('ort-wasm-simd-threaded.asyncify.wasm', BUILD_DEFS.ESM_IMPORT_META_URL).href,
-        ),
-      };
-    }
-    return { fallback: resolve(new URL('ort-wasm-simd-threaded.wasm', BUILD_DEFS.ESM_IMPORT_META_URL).href) };
   }
   return undefined;
 };
