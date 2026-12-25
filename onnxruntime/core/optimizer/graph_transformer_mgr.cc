@@ -172,6 +172,10 @@ common::Status GraphTransformerManager::ApplyTransformers(Graph& graph, Transfor
       if (resolve_pending && !defer_resolve) {
         ORT_RETURN_IF_ERROR(graph.Resolve());
         resolve_pending = false;
+        // Flushing a deferred Graph::Resolve() may update inferred types/shapes (e.g., making
+        // symbolic shapes concrete), so advance graph_epoch to invalidate observations recorded
+        // while the resolve was pending.
+        ++graph_epoch;
       }
 #endif
       LOGS(logger, VERBOSE) << "Applying graph transformer " << transformer->Name()
@@ -198,6 +202,9 @@ common::Status GraphTransformerManager::ApplyTransformers(Graph& graph, Transfor
 #if !defined(ORT_MINIMAL_BUILD)
     if (resolve_pending) {
       ORT_RETURN_IF_ERROR(graph.Resolve());
+      // Flushing a deferred Graph::Resolve() may update inferred types/shapes, so advance
+      // graph_epoch so transformers that ran while resolve was pending re-observe the resolved graph.
+      ++graph_epoch;
     }
 #endif
 

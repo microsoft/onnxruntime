@@ -2871,9 +2871,10 @@ class InferenceContextImpl : public ONNX_NAMESPACE::InferenceContext {
       }
 
       // Materialize file-backed external tensors on demand when an op's shape inference requests
-      // their values (matching SaveShapeValuesFromDataPropagation). Validate path containment and
-      // cap the materialized byte size so untrusted models cannot read out-of-tree files or trigger
-      // unbounded reads during shape inference.
+      // their values (matching SaveShapeValuesFromDataPropagation). Cap the materialized byte size
+      // so untrusted models cannot trigger unbounded reads during shape inference. Uses
+      // GetExtDataFromTensorProto so both native path-validated filesystem reads and WASM
+      // Module.MountedFiles reads work seamlessly.
       if (utils::HasExternalDataInFile(*initializer)) {
         constexpr size_t kMaxExternalDataShapeInferenceBytes = 1024 * 1024;  // 1 MiB
         int64_t num_elements = 1;
@@ -2891,8 +2892,7 @@ class InferenceContextImpl : public ONNX_NAMESPACE::InferenceContext {
           return nullptr;
         }
         std::unique_ptr<ExternalDataInfo> external_data_info;
-        if (!ExternalDataInfo::Create(initializer->external_data(), external_data_info).IsOK() ||
-            !utils::ValidateExternalDataPath(graph_.ModelPath(), external_data_info->GetRelPath()).IsOK()) {
+        if (!ExternalDataInfo::Create(initializer->external_data(), external_data_info).IsOK()) {
           return nullptr;
         }
         const FileOffsetType file_offset = external_data_info->GetOffset();
@@ -2901,14 +2901,23 @@ class InferenceContextImpl : public ONNX_NAMESPACE::InferenceContext {
                 static_cast<uint64_t>(std::numeric_limits<FileOffsetType>::max() - file_offset)) {
           return nullptr;
         }
-        const std::filesystem::path model_dir =
-            graph_.ModelPath().empty() || graph_.ModelPath().parent_path().empty()
-                ? std::filesystem::path{"."}
-                : graph_.ModelPath().parent_path();
-        TensorProto temp_tensor_proto;
-        const Status status =
-            utils::TensorProtoWithExternalDataToTensorProto(*initializer, model_dir, temp_tensor_proto);
-        if (status.IsOK()) {
+#if defined(__wasm__)
+        if (static_cast<uint64_t>(file_offset) >= 4294967296ULL ||
+            static_cast<uint64_t>(file_offset) + expected_bytes >= 4294967296ULL) {
+          return nullptr;
+        }
+#endif
+        OrtValue ext_ort_value;
+        Status status = Status::OK();
+        ORT_TRY {
+          status = utils::GetExtDataFromTensorProto(Env::Default(), graph_.ModelPath(), *initializer, ext_ort_value);
+        }
+        ORT_CATCH(const std::exception&) {
+          return nullptr;
+        }
+        if (status.IsOK() && ext_ort_value.IsAllocated() && ext_ort_value.IsTensor()) {
+          auto temp_tensor_proto =
+              utils::TensorToTensorProto(ext_ort_value.Get<Tensor>(), initializer->name(), /*use_tensor_buffer=*/false);
           temp_tensor_protos_.push_back(std::make_unique<ONNX_NAMESPACE::TensorProto>(std::move(temp_tensor_proto)));
           return temp_tensor_protos_.back().get();
         }

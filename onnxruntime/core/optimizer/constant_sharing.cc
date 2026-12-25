@@ -175,36 +175,39 @@ Status ConstantSharing::ApplyImpl(Graph& graph, bool& modified, int /*graph_leve
       continue;
     }
 
-    const Initializer initializer{*tensor_proto, graph.ModelPath()};
-    const std::string value_key = MakeValueKey(initializer);
-    const auto existing_it = value_key_to_shared_arg_map.find(value_key);
-    if (existing_it == value_key_to_shared_arg_map.end()) {
-      // Only register as a shareable target if it has at least one explicit consumer and no subgraph usage.
-      const auto consumers = graph.GetConsumerNodes(origin_initializer_node_arg->Name());
-      bool has_explicit_consumer = false;
-      bool found_subgraph_usage = false;
-      for (const Node* const_node : consumers) {
-        for (const NodeArg* implicit_input : const_node->ImplicitInputDefs()) {
-          if (implicit_input == origin_initializer_node_arg) {
-            found_subgraph_usage = true;
+    // Check consumer eligibility before constructing Initializer (which requires a non-empty
+    // model path for file-backed external data on native builds). Skip initializers that have no
+    // explicit consumers or are captured by any subgraph.
+    const auto consumers = graph.GetConsumerNodes(origin_initializer_node_arg->Name());
+    bool has_explicit_consumer = false;
+    bool found_subgraph_usage = false;
+    for (const Node* const_node : consumers) {
+      for (const NodeArg* implicit_input : const_node->ImplicitInputDefs()) {
+        if (implicit_input == origin_initializer_node_arg) {
+          found_subgraph_usage = true;
+          break;
+        }
+      }
+      if (found_subgraph_usage) {
+        break;
+      }
+      if (!has_explicit_consumer) {
+        for (const NodeArg* input_def : const_node->InputDefs()) {
+          if (input_def == origin_initializer_node_arg) {
+            has_explicit_consumer = true;
             break;
           }
         }
-        if (found_subgraph_usage) {
-          break;
-        }
-        if (!has_explicit_consumer) {
-          for (const NodeArg* input_def : const_node->InputDefs()) {
-            if (input_def == origin_initializer_node_arg) {
-              has_explicit_consumer = true;
-              break;
-            }
-          }
-        }
       }
-      if (!found_subgraph_usage && has_explicit_consumer) {
-        value_key_to_shared_arg_map.emplace(value_key, origin_initializer_node_arg);
-      }
+    }
+    if (found_subgraph_usage || !has_explicit_consumer) {
+      continue;
+    }
+
+    const Initializer initializer{*tensor_proto, graph.ModelPath()};
+    auto [it, inserted] = value_key_to_shared_arg_map.try_emplace(MakeValueKey(initializer),
+                                                                  origin_initializer_node_arg);
+    if (inserted) {
       continue;
     }
 
@@ -212,15 +215,14 @@ Status ConstantSharing::ApplyImpl(Graph& graph, bool& modified, int /*graph_leve
     // > The key is consumer Node pointer.
     // > The value is a list of indices for the consumer Nodes' input (that used origin_initializer_node_arg).
     InlinedHashMap<const Node*, InlinedVector<int>> consumer_node_to_input_ports_map;
-    bool found_subgraph_usage = PrepareInputPortsToReplace(graph, origin_initializer_node_arg,
-                                                           consumer_node_to_input_ports_map);
-    if (found_subgraph_usage || consumer_node_to_input_ports_map.empty()) {
+    if (PrepareInputPortsToReplace(graph, origin_initializer_node_arg, consumer_node_to_input_ports_map) ||
+        consumer_node_to_input_ports_map.empty()) {
       continue;
     }
 
     shared_count += 1;
     ReplaceInputsToUseSharedInitializer(graph, consumer_node_to_input_ports_map, origin_initializer_node_arg,
-                                        existing_it->second);
+                                        it->second);
     modified = true;
   }
   if (shared_count > 0) {
