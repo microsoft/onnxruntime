@@ -4,6 +4,7 @@
 #include "gtest/gtest.h"
 
 #include "core/providers/cpu/math/matmul_helper.h"
+#include "core/session/onnxruntime_session_options_config_keys.h"
 #include "test/providers/provider_test_utils.h"
 #include "test/common/dnnl_op_test_utils.h"
 #include "test/common/cuda_op_test_utils.h"
@@ -398,6 +399,42 @@ TEST(MathOpTest, MatMulFloatType) {
   RunMatMulTest<float>(7, false, false);
   // Note. Xnnpack only supports matmul when Matrix B is constant
   RunMatMulTest<float>(7, false, true);
+}
+
+template <typename T>
+class CudaMatMulBroadcastTest : public ::testing::Test {};
+
+using CudaMatMulTypes = ::testing::Types<float, double, MLFloat16>;
+TYPED_TEST_SUITE(CudaMatMulBroadcastTest, CudaMatMulTypes);
+
+TYPED_TEST(CudaMatMulBroadcastTest, DefaultDispatch) {
+  if (!DefaultCudaExecutionProvider()) {
+    GTEST_SKIP() << "CUDA execution provider is unavailable.";
+  }
+
+  struct TestCase {
+    std::vector<int64_t> a_shape, b_shape, output_shape;
+    std::vector<float> b, expected;
+  };
+  const std::vector<TestCase> cases{
+      {{1, 2, 1, 1}, {2, 1, 1, 1}, {2, 2, 1, 1}, {5, 7}, {10, 15, 14, 21}},
+      {{2, 1, 1, 1}, {1, 2, 1, 1}, {2, 2, 1, 1}, {5, 7}, {10, 14, 15, 21}},
+      {{2, 1, 1}, {1, 2, 1, 1}, {1, 2, 1, 1}, {5, 7}, {10, 21}},
+      {{2, 1, 1}, {2, 1, 1}, {2, 1, 1}, {5, 7}, {10, 21}},
+      {{2, 1, 1}, {1, 1}, {2, 1, 1}, {5}, {10, 15}},
+  };
+  SessionOptions options;
+  ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  for (const auto& test_case : cases) {
+    SCOPED_TRACE(TensorShape(test_case.a_shape).ToString() + " x " + TensorShape(test_case.b_shape).ToString());
+    std::vector<TypeParam> b(test_case.b.begin(), test_case.b.end());
+    std::vector<TypeParam> expected(test_case.expected.begin(), test_case.expected.end());
+    OpTester test("MatMul", 14);
+    test.AddInput<TypeParam>("A", test_case.a_shape, {TypeParam(2.0f), TypeParam(3.0f)});
+    test.AddInput<TypeParam>("B", test_case.b_shape, b);
+    test.AddOutput<TypeParam>("Y", test_case.output_shape, expected);
+    test.Config(options).ConfigEp(DefaultCudaExecutionProvider()).RunWithConfig();
+  }
 }
 
 TEST(MathOpTest, MatMulFloat16Cpu) {
