@@ -15,6 +15,7 @@
  */
 #if USE_FPA_INTB_GEMM
 #include "contrib_ops/cuda/llm/fpA_intB_gemv/dispatcher.h"
+#include "contrib_ops/cuda/llm/fpA_intB_gemv/int4_tc_gemv.cuh"
 #include "contrib_ops/cuda/llm/moe_gemm/moe_gemv_tc.cuh"
 #include "core/providers/cuda/cu_inc/programmatic_launch.cuh"
 #include "core/providers/cuda/cuda_per_device_flag.h"
@@ -25,31 +26,9 @@ namespace fpA_intB_gemv {
 
 INSTANTIATE_WEIGHT_ONLY_CUDA_DISPATCHERS(
     KernelType::BF16Int4Groupwise, BF16DetailsA, Int4DetailsW, ColumnMajorInterleaved, true, 64);
+INSTANTIATE_DEQUANTIZE_INTERLEAVED(BF16DetailsA, Int4DetailsW, ColumnMajorInterleaved, true, 64)
 
 namespace {
-
-template <int Word, int RowTiles>
-__device__ __forceinline__ void ShortGemmMma(
-    float (&acc)[RowTiles][4], uint4 lo, uint4 hi, uint32_t scale_lo, uint32_t scale_hi,
-    const uint4 (&x)[RowTiles][4]) {
-  const uint32_t w0 = moe_tc::Comp<Word>(lo);
-  const uint32_t w1 = moe_tc::Comp<Word>(hi);
-  const uint32_t a0 = moe_tc::DequantPair<0>(w0, scale_lo);
-  const uint32_t a1 = moe_tc::DequantPair<0>(w1, scale_hi);
-  const uint32_t a2 = moe_tc::DequantPair<4>(w0, scale_lo);
-  const uint32_t a3 = moe_tc::DequantPair<4>(w1, scale_hi);
-  const uint32_t a4 = moe_tc::DequantPair<8>(w0, scale_lo);
-  const uint32_t a5 = moe_tc::DequantPair<8>(w1, scale_hi);
-  const uint32_t a6 = moe_tc::DequantPair<12>(w0, scale_lo);
-  const uint32_t a7 = moe_tc::DequantPair<12>(w1, scale_hi);
-#pragma unroll
-  for (int row_tile = 0; row_tile < RowTiles; ++row_tile) {
-    moe_tc::MmaBf16(acc[row_tile], a0, a1, a2, a3,
-                    moe_tc::Comp<Word>(x[row_tile][0]), moe_tc::Comp<Word>(x[row_tile][1]));
-    moe_tc::MmaBf16(acc[row_tile], a4, a5, a6, a7,
-                    moe_tc::Comp<Word>(x[row_tile][2]), moe_tc::Comp<Word>(x[row_tile][3]));
-  }
-}
 
 template <int KWarps, int RowTiles>
 __global__ __launch_bounds__(KWarps * 32) void Bf16Int4ShortGemmKernel(
@@ -113,10 +92,7 @@ __global__ __launch_bounds__(KWarps * 32) void Bf16Int4ShortGemmKernel(
         const uint32_t sl = __byte_perm(scale_lo[slot], 0, 0x1010);
         const uint32_t sh = __byte_perm(scale_hi[slot], 0, 0x1010);
         if (step + kDepth * KWarps < steps) load_weights(slot, step + kDepth * KWarps);
-        ShortGemmMma<0>(acc, current_lo, current_hi, sl, sh, x);
-        ShortGemmMma<1>(acc, current_lo, current_hi, sl, sh, x);
-        ShortGemmMma<2>(acc, current_lo, current_hi, sl, sh, x);
-        ShortGemmMma<3>(acc, current_lo, current_hi, sl, sh, x);
+        int4_tc::StepMma<__nv_bfloat16>(acc, current_lo, current_hi, sl, sh, x);
       }
     }
   }
@@ -159,7 +135,7 @@ bool LaunchShortGemm(const Params& p, cudaStream_t stream) {
     return false;
   }
   static onnxruntime::cuda::CudaPerDeviceFlag sm90_image;
-  const bool programmatic = p.programmatic_launch && sm90_image.Get([](int device) {
+  const bool programmatic = p.programmatic_launch && p.constant_weights && sm90_image.Get([](int device) {
     return onnxruntime::cuda::DeviceRunsSm90Kernels(device, Bf16Int4ShortGemmKernel<KWarps, RowTiles>);
   });
   ORT_ENFORCE(onnxruntime::cuda::LaunchKernel(
@@ -171,7 +147,47 @@ bool LaunchShortGemm(const Params& p, cudaStream_t stream) {
   return true;
 }
 
+// Sets *found when the one-FMA dequantization is not exact for a scale.
+template <typename T>
+__global__ void LongScaleKernel(const T* __restrict__ scales, int64_t count, int* found) {
+  bool is_long = false;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+       i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    is_long = is_long || !int4_tc::OneFmaOffsetIsExact(scales[i]);
+  }
+  if (is_long) atomicOr(found, 1);
+}
+
 }  // namespace
+
+cudaError_t Int4ScalesAreShort(const void* scales, KernelType type, int64_t count, int* scratch, cudaStream_t stream,
+                               bool& result) {
+  result = false;
+  if (type != KernelType::BF16Int4Groupwise && type != KernelType::FP16Int4Groupwise) return cudaErrorInvalidValue;
+  int host = 1;
+  cudaError_t err = cudaMemsetAsync(scratch, 0, sizeof(int), stream);
+  if (err == cudaSuccess) {
+    if (type == KernelType::BF16Int4Groupwise) {
+      LongScaleKernel<__nv_bfloat16><<<1024, 256, 0, stream>>>(static_cast<const __nv_bfloat16*>(scales), count, scratch);
+    } else {
+      LongScaleKernel<half><<<1024, 256, 0, stream>>>(static_cast<const half*>(scales), count, scratch);
+    }
+    err = cudaGetLastError();
+  }
+  if (err == cudaSuccess) err = cudaMemcpyAsync(&host, scratch, sizeof(int), cudaMemcpyDeviceToHost, stream);
+  const cudaError_t sync = cudaStreamSynchronize(stream);
+  if (err == cudaSuccess) err = sync;
+  result = err == cudaSuccess && host == 0;
+  return err;
+}
+
+bool LaunchBf16Int4TcGemv(const Params& p, cudaStream_t stream) {
+  return int4_tc::LaunchInt4TcGemv<__nv_bfloat16>(p, KernelType::BF16Int4Groupwise, stream);
+}
+
+bool LaunchBf16Int4TcGemvWide(const Params& p, cudaStream_t stream) {
+  return int4_tc::LaunchInt4TcGemvWide<__nv_bfloat16>(p, KernelType::BF16Int4Groupwise, stream);
+}
 
 bool LaunchBf16Int4ShortGemm(const Params& p, cudaStream_t stream, int max_m) {
   if (p.type != KernelType::BF16Int4Groupwise || p.device_sm < 80 || p.m < 1 || p.m > max_m || p.m > 32 ||

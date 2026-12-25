@@ -161,6 +161,8 @@ void AttentionKernelDebugInfo::Print(const char* operator_name,
   sstream << " SdpaKernel=";
   if (use_latent_attention.has_value() && use_latent_attention.value()) {
     sstream << "LATENT_ATTENTION";
+  } else if (use_gqa_tc_decode.has_value() && use_gqa_tc_decode.value()) {
+    sstream << "GQA_TC_DECODE";
   } else if (use_xqa.has_value() && use_xqa.value()) {
     sstream << "XQA";
   } else if (use_flash_attention.has_value() && use_flash_attention.value()) {
@@ -187,6 +189,9 @@ void AttentionKernelDebugInfo::Print(const char* operator_name,
 
   if (num_splits.has_value()) {
     sstream << " NumSplits=" << num_splits.value();
+  }
+  if (gqa_tc_mma != nullptr) {
+    sstream << " GqaMma=" << gqa_tc_mma;
   }
   if (gqa_group_size.has_value()) {
     sstream << " GqaGroupSize=" << gqa_group_size.value();

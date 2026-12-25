@@ -58,6 +58,7 @@ _CACHE_KEY_COLUMNS = (
     "paired_gemv_mode",
     "wave_aware_gemv",
     "tensor_core_gemv",
+    "short_scales",
 )
 _CACHE_CONFIG_COLUMNS = (
     "valid_config",
@@ -221,7 +222,7 @@ def _summarize_cache(cache_path: str, signature: dict[str, str], *, display: boo
         **signature,
         "ort_cuda_gemm_tactic_cache": "v1",
         "table": "matmulnbits_fpa_intb",
-        "tactic_selection_version": "5",
+        "tactic_selection_version": "7",
     }
     for key, value in expected.items():
         if header.get(key) != value:

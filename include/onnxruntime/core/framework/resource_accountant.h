@@ -76,6 +76,8 @@ struct WorkspaceEstimatorConfig {
   std::optional<std::string> cuda_fpa_intb_dequant_gemm_min_m = std::nullopt;
   // Raw ep.cuda.matmul_nbits_w8a8_prefill value; unset leaves the environment fallback in effect.
   std::optional<std::string> cuda_matmul_nbits_w8a8_prefill = std::nullopt;
+  // Raw ep.cuda.matmul_nbits_fp8_prefill value; unset leaves the environment fallback in effect.
+  std::optional<std::string> cuda_matmul_nbits_fp8_prefill = std::nullopt;
 };
 
 // Reads the caller-declared CUDA GQA envelope and validates its runtime ABI range.

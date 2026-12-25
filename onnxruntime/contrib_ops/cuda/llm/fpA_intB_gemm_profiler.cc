@@ -162,6 +162,7 @@ void WeightOnlyGroupwiseQuantGemmPluginProfiler::runTactic(
     params.paired_k = tactic.cudaKernelVariant == 1;
     params.wave_aware = mWaveAwareGemv;
     params.tensor_core = mTensorCoreGemv;
+    params.short_scales = mShortScales;
     params.device_sm = mDeviceSm;
     params.device_sm_count = mDeviceSmCount;
     onnxruntime::llm::kernels::fpA_intB_gemv::kernel_launcher(mArch, params, stream);
@@ -266,7 +267,8 @@ bool WeightOnlyGroupwiseQuantGemmPluginProfiler::checkTactic(int m, int n, int k
     if (tactic.cudaKernelVariant == 1) {
       return mPairedGemvMode != 0 && paired_bucket;
     }
-    return tactic.cudaKernelVariant == 0 && m < 16 && !(mPairedGemvMode == 2 && paired_bucket);
+    return tactic.cudaKernelVariant == 0 && (m < 16 || canUseInt4TensorCoreGemv(m, n, k)) &&
+           !(mPairedGemvMode == 2 && paired_bucket);
   }
   if (mPairedGemvMode == 2 && m >= 5 && m <= 8) {
     return false;
@@ -298,7 +300,9 @@ float WeightOnlyGroupwiseQuantGemmPluginProfiler::getSelectionTime(int m, int n,
   // above L2 mostly resident, which favors CUTLASS over the streaming GEMV.
   const size_t effective_l2 =
       (mTensorCoreGemv && mQuantBits == 8 && m <= 8 && mDeviceSm >= 89) ? (mL2CacheBytes * 2) : mL2CacheBytes;
-  return GetWeightOnlyGemmSelectionTime(m, weight_bytes, effective_l2, tactic.enableCudaKernel, time);
+  // M = 16 competes with the tensor-core GEMV when it applies, so it gets the same decode-streaming bias as M < 16.
+  const int gemv_m = (m == 16 && canUseInt4TensorCoreGemv(m, n, k)) ? 15 : m;
+  return GetWeightOnlyGemmSelectionTime(gemv_m, weight_bytes, effective_l2, tactic.enableCudaKernel, time);
 }
 
 std::vector<int> WeightOnlyGroupwiseQuantGemmPluginProfiler::ParseProfileMList(const std::string& value) {
@@ -373,6 +377,7 @@ onnxruntime::llm::gemm_cache::MatMulNBitsKey WeightOnlyGroupwiseQuantGemmPluginP
   key.paired_gemv_mode = gemmId.tag;
   key.wave_aware_gemv = gemmId.wave_aware;
   key.tensor_core_gemv = gemmId.tensor_core;
+  key.short_scales = gemmId.short_scales;
   return key;
 }
 

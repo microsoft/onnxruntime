@@ -9,6 +9,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <numeric>
 #include <sstream>
@@ -93,6 +94,7 @@ struct IoBindingCase {
   int max_num_blocks_per_seq = 1;
   int past_seqlen = 4;
   int local_window_size = -1;
+  float scale = 0.0f;  // 0 means kernel default = 1/sqrt(head_size)
   bool is_causal = true;
   bool split_sensitive_values = false;
   bool int8_cache = false;
@@ -102,6 +104,8 @@ struct IoBindingCase {
   bool enable_cuda_graph = false;
   bool irregular_layout = false;
   bool discriminating_attention = false;
+  // Scores that rise with the position of the key: later tiles and splits keep raising the softmax maximum.
+  bool rising_scores = false;
   bool poison_first_value_cache_page = false;
   std::vector<int32_t> past_seqlens;
   std::vector<std::vector<int32_t>> replay_past_seqlens;
@@ -524,8 +528,6 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
                                       v_scale_arg,
                                       attention_metadata_arg};
   const bool has_tree = !c.replay_tree_parent_ids.empty();
-  // The reference below has no tree-aware sliding window.
-  ASSERT_TRUE(!has_tree || c.local_window_size <= 0);
   if (has_tree) {
     // Inputs 17 - 22 are the relative-position attention inputs.
     input_defs.insert(input_defs.end(), 6, &empty_optional_arg);
@@ -550,7 +552,7 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
   NodeAttributes attrs = {
       {"num_heads", utils::MakeAttribute("num_heads", int64_t{num_heads})},
       {"kv_num_heads", utils::MakeAttribute("kv_num_heads", int64_t{kv_num_heads})},
-      {"scale", utils::MakeAttribute("scale", 0.0f)},
+      {"scale", utils::MakeAttribute("scale", c.scale)},
       {"do_rotary", utils::MakeAttribute("do_rotary", int64_t{0})},
       {"is_causal", utils::MakeAttribute("is_causal", static_cast<int64_t>(c.is_causal))},
   };
@@ -652,7 +654,41 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
   }
   std::vector<MLFloat16> key_cache_data(cache_elems, MLFloat16(0.01f));
   std::vector<MLFloat16> value_cache_data(cache_elems, MLFloat16(0.02f));
-  if (c.irregular_layout) {
+  if (c.rising_scores) {
+    const auto walsh_sign = [](int pattern, int dim) {
+      return std::popcount(static_cast<unsigned>(pattern & (dim % 8))) % 2 == 0 ? 1.0f : -1.0f;
+    };
+    const int capacity = max_num_blocks_per_seq * block_size;
+    // Multiples of two cache-scale steps, exact at both INT8 channel scales.
+    const auto key_at = [&](int position, int dim) {
+      const int level = 5 + 55 * position / capacity;
+      return MLFloat16(2.0f * cache_scale * static_cast<float>(level) * walsh_sign(position % 8, dim));
+    };
+    const auto value_at = [&](int position, int dim) {
+      return MLFloat16(2.0f * cache_scale *
+                       static_cast<float>(1 + position % 8 + (position / block_size) % 8 + dim % 2));
+    };
+    for (int b = 0; b < batch_size; ++b) {
+      for (int token = cumulative_sequence_length_data[b]; token < cumulative_sequence_length_data[b + 1]; ++token) {
+        const int position = initial_past_seqlens[b] + token - cumulative_sequence_length_data[b];
+        for (int i = 0; i < hidden_size; ++i) {
+          query_data[token * hidden_size + i] = MLFloat16(0.5f * walsh_sign(i / head_size % 8, i % head_size));
+        }
+        for (int i = 0; i < kv_hidden_size; ++i) {
+          key_data[token * kv_hidden_size + i] = key_at(position, i % head_size);
+          value_data[token * kv_hidden_size + i] = value_at(position, i % head_size);
+        }
+      }
+      for (int position = 0; position < capacity; ++position) {
+        const int block_id = block_table_data[b * max_num_blocks_per_seq + position / block_size];
+        const int slot = CacheIndex(block_id, position % block_size, 0, 0, block_size, kv_num_heads, head_size);
+        for (int i = 0; i < kv_hidden_size; ++i) {
+          key_cache_data[slot + i] = key_at(position, i % head_size);
+          value_cache_data[slot + i] = value_at(position, i % head_size);
+        }
+      }
+    }
+  } else if (c.irregular_layout) {
     const auto walsh_sign = [](int pattern, int dim) {
       return std::popcount(static_cast<unsigned>(pattern & (dim % 8))) % 2 == 0 ? 1.0f : -1.0f;
     };
@@ -888,7 +924,7 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
     ASSERT_STATUS_OK(io_binding->BindOutput("value_cache_out", alias_cache_outputs ? value_cache_value : value_cache_out_value));
   }
 
-  const float scale = 1.0f / std::sqrt(static_cast<float>(head_size));
+  const float scale = c.scale != 0.0f ? c.scale : 1.0f / std::sqrt(static_cast<float>(head_size));
   const size_t run_count = c.replay_past_seqlens.empty() ? 1 : c.replay_past_seqlens.size();
   RunOptions run_options = test_run_options ? *test_run_options : RunOptions{};
   if (c.enable_cuda_graph) {
@@ -929,6 +965,23 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
             cumulative_sequence_length_data[b + 1] - cumulative_sequence_length_data[b]);
         any_malformed_tree_row = any_malformed_tree_row || malformed_tree_row[b] != 0;
       }
+    }
+
+    // A BF16 or quantized cache has no FP16 reference copy, so a malformed run's cache is compared byte for byte with
+    // a snapshot taken before the run, outside the slots that the run's valid sequences store.
+    const auto copy_cache_bytes = [&](const OrtValue& value) {
+      const Tensor& device_cache = value.Get<Tensor>();
+      Tensor cpu_cache(device_cache.DataType(), device_cache.Shape(), cpu_alloc);
+      ORT_THROW_IF_ERROR(execution_provider_ptr->GetDataTransfer()->CopyTensor(device_cache, cpu_cache));
+      const auto* bytes = static_cast<const uint8_t*>(cpu_cache.DataRaw());
+      return std::vector<uint8_t>(bytes, bytes + cpu_cache.SizeInBytes());
+    };
+    const bool snapshot_cache = any_malformed_tree_row && (c.bf16_query || quantized_cache);
+    std::vector<uint8_t> key_cache_before;
+    std::vector<uint8_t> value_cache_before;
+    if (snapshot_cache) {
+      key_cache_before = copy_cache_bytes(key_cache_value);
+      value_cache_before = copy_cache_bytes(value_cache_value);
     }
 
     const Status run_status = session.Run(run_options, *io_binding);
@@ -1020,10 +1073,39 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
       }
     }
 
-    if (any_malformed_tree_row) {
+    if (snapshot_cache) {
+      std::vector<char> stored_slot(static_cast<size_t>(num_blocks) * block_size, 0);
+      for (int b = 0; b < batch_size; ++b) {
+        if (malformed_tree_row[b]) {
+          continue;
+        }
+        for (int position = past_seqlens_data[b];
+             position < past_seqlens_data[b] + cumulative_sequence_length_data[b + 1] -
+                            cumulative_sequence_length_data[b];
+             ++position) {
+          const int block_id = block_table_data[b * max_num_blocks_per_seq + position / block_size];
+          if (block_id >= 0) {
+            stored_slot[static_cast<size_t>(block_id) * block_size + position % block_size] = 1;
+          }
+        }
+      }
+      const auto expect_unchanged_outside_stored_slots = [&](const std::vector<uint8_t>& before,
+                                                             const std::vector<uint8_t>& after) {
+        ASSERT_EQ(after.size(), before.size());
+        const size_t slot_bytes = before.size() / stored_slot.size();
+        size_t changed_slots = 0;
+        for (size_t slot = 0; slot < stored_slot.size(); ++slot) {
+          if (!stored_slot[slot] &&
+              std::memcmp(before.data() + slot * slot_bytes, after.data() + slot * slot_bytes, slot_bytes) != 0) {
+            ++changed_slots;
+          }
+        }
+        EXPECT_EQ(changed_slots, 0u) << "run=" << run_index;
+      };
+      expect_unchanged_outside_stored_slots(key_cache_before, copy_cache_bytes(key_cache_value));
+      expect_unchanged_outside_stored_slots(value_cache_before, copy_cache_bytes(value_cache_value));
+    } else if (any_malformed_tree_row) {
       // A malformed tree must not store its K/V, so the device cache still equals the reference cache.
-      ASSERT_FALSE(c.bf16_query);
-      ASSERT_FALSE(quantized_cache);
       const TensorShape cache_shape({num_blocks, block_size, kv_num_heads, head_size});
       Tensor cpu_key_cache(DataTypeImpl::GetType<MLFloat16>(), cache_shape, cpu_alloc);
       Tensor cpu_value_cache(DataTypeImpl::GetType<MLFloat16>(), cache_shape, cpu_alloc);
@@ -1063,16 +1145,24 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
         const int local_token = token - cumulative_sequence_length_data[b];
         const int new_slot = past_seqlens_data[b] + local_token;
         // A tree token sees its ancestors among the new tokens. As in the kernels, a parent outside
-        // [0, cur) ends the walk, which makes it a root, and the walk stops after 32 steps.
+        // [0, cur) ends the walk, which makes it a root, and the walk stops after 32 steps. Its logical
+        // position, which ends its sliding window, is past + depth, so the window keeps the token and its
+        // nearest local_window_size - 1 ancestors.
         std::vector<char> tree_visible;
+        int logical_slot = new_slot;
         if (is_tree_row) {
           tree_visible.assign(seq_len, 0);
           int cur = local_token;
+          int depth = -1;
           for (int step = 0; step < 32 && cur >= 0 && cur < seq_len; ++step) {
-            tree_visible[cur] = 1;
+            if (c.local_window_size <= 0 || step < c.local_window_size) {
+              tree_visible[cur] = 1;
+            }
+            ++depth;
             const int parent = tree_parent_ids_data[seq_start + cur];
             cur = (parent >= 0 && parent < cur) ? parent : -1;
           }
+          logical_slot = past_seqlens_data[b] + depth;
         }
         const auto is_visible = [&](int slot) {
           return tree_visible.empty() || slot < past_seqlens_data[b] || tree_visible[slot - past_seqlens_data[b]];
@@ -1083,7 +1173,7 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
                               cumulative_sequence_length_data[b + 1] -
                               cumulative_sequence_length_data[b] - 1;
         const int first_visible_slot =
-            c.local_window_size > 0 ? std::max(0, new_slot + 1 - c.local_window_size) : 0;
+            c.local_window_size > 0 ? std::max(0, logical_slot + 1 - c.local_window_size) : 0;
         for (int q_head = 0; q_head < num_heads; ++q_head) {
           const int kv_head = q_head / gqa_factor;
           std::vector<float> scores(last_visible_slot + 1);
@@ -1918,6 +2008,357 @@ INSTANTIATE_TEST_SUITE_P(
     QueryWidths2Through8,
     PagedAttentionXqaSpecDecH256Bf16Int8Group16Test,
     ::testing::Values(2, 3, 4, 5, 6, 7, 8));
+
+// The H128 BF16-query / INT8-cache specialization also covers group size 16 (32 query / 2 KV heads, as in Muse
+// Glimmer), with per-channel K/V scales folded into the query and output.
+class PagedAttentionXqaSpecDecH128Bf16Int8Group16Test
+    : public ::testing::TestWithParam<int> {};
+
+TEST_P(PagedAttentionXqaSpecDecH128Bf16Int8Group16Test, FragmentedUnevenCausalLocalWindow) {
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{
+          {onnxruntime::contrib::attention::kDisableFlashAttention, "0"},
+          {onnxruntime::contrib::attention::kDisableMemoryEfficientAttention, "0"},
+          {onnxruntime::contrib::attention::kDisableDecoderAttention, "0"},
+          {onnxruntime::contrib::attention::kEnableAttentionKernelDebugInfo, "1"},
+          {"ORT_ENABLE_XQA", "1"},
+          // The split-KV GQA kernel would otherwise take this shape (see PagedAttentionGqaDecodeH128Bf16Int8Test).
+          {"ORT_PAGED_GQA_DECODE", "0"}}};
+
+  if (DefaultCudaExecutionProvider() == nullptr) {
+    GTEST_SKIP() << "CUDA EP not available.";
+  }
+  if (GetCudaArchitecture() < 800) {
+    GTEST_SKIP() << "Speculative XQA requires compute capability 8.0 or later.";
+  }
+
+  const int query_width = GetParam();
+  IoBindingCase c;
+  c.batch_size = 3;
+  c.token_count = query_width + 1;
+  c.cumulative_seqlens_q = {0, 0, query_width, query_width + 1};
+  c.num_heads = 32;
+  c.kv_num_heads = 2;
+  c.head_size = 128;
+  c.block_size = 128;
+  c.num_blocks = 16;
+  c.max_num_blocks_per_seq = 4;
+  c.past_seqlens = {125, 257, 381};
+  c.local_window_size = 64;
+  c.bf16_query = true;
+  c.int8_cache = true;
+  c.per_channel_scales = true;
+  c.irregular_layout = true;
+  c.discriminating_attention = true;
+  c.block_table = {7, 2, 11, 4,
+                   15, 0, 9, 6,
+                   3, 14, 1, 10};
+  c.attention_metadata = {query_width, 382, 382};
+
+  const bool xqa_runnable = IsSpecDecGroup6XqaRunnable(true, true, false, 128, 16);
+
+  testing::internal::CaptureStdout();
+  RunIoBindingCase(DefaultCudaExecutionProvider(), kCudaExecutionProvider, true, false, c);
+  const std::string debug_output = testing::internal::GetCapturedStdout();
+  if (!xqa_runnable) {
+    GTEST_SKIP() << "Speculative paged XQA H128/group16 (BF16 query, INT8 cache) is not runnable "
+                    "in this build/device configuration; fallback output parity was still checked.";
+  }
+  EXPECT_NE(debug_output.find("SdpaKernel=XQA"), std::string::npos) << debug_output;
+  EXPECT_NE(debug_output.find("GqaGroupSize=16"), std::string::npos) << debug_output;
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    QueryWidths2Through16,
+    PagedAttentionXqaSpecDecH128Bf16Int8Group16Test,
+    ::testing::Values(2, 3, 4, 5, 6, 7, 8, 9, 12, 15, 16));
+
+// Runs `c` on the split-KV GQA backend and checks which of its kernels served the step. The SM 9.0 wgmma kernel takes
+// global multi-token steps of group 16 from a KV capacity of `wgmma_min_kv`; -1 disables it.
+static void RunGqaDecodeCase(const IoBindingCase& c, const char* wgmma_min_kv, bool expect_wgmma) {
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{
+          {onnxruntime::contrib::attention::kDisableFlashAttention, "0"},
+          {onnxruntime::contrib::attention::kDisableMemoryEfficientAttention, "0"},
+          {onnxruntime::contrib::attention::kDisableDecoderAttention, "0"},
+          {onnxruntime::contrib::attention::kEnableAttentionKernelDebugInfo, "1"},
+          {"ORT_ENABLE_XQA", "1"},
+          {"ORT_PAGED_GQA_DECODE", "1"},
+          {"ORT_PAGED_GQA_WGMMA_MIN_KV", wgmma_min_kv}}};
+
+  if (DefaultCudaExecutionProvider() == nullptr) {
+    GTEST_SKIP() << "CUDA EP not available.";
+  }
+  if (GetCudaArchitecture() < 800) {
+    GTEST_SKIP() << "The GQA decode kernel requires compute capability 8.0 or later.";
+  }
+  if (expect_wgmma && GetCudaArchitecture() != 900) {
+    GTEST_SKIP() << "The wgmma kernel runs on compute capability 9.0.";
+  }
+
+  testing::internal::CaptureStdout();
+  RunIoBindingCase(DefaultCudaExecutionProvider(), kCudaExecutionProvider, true, false, c);
+  const std::string debug_output = testing::internal::GetCapturedStdout();
+  EXPECT_NE(debug_output.find("SdpaKernel=GQA_TC_DECODE"), std::string::npos) << debug_output;
+  if (expect_wgmma && debug_output.find("GqaMma=mma.sync-only") != std::string::npos) {
+    GTEST_SKIP() << "Built without the wgmma kernel; the output of the mma.sync kernel was still checked.";
+  }
+  EXPECT_EQ(debug_output.find("GqaMma=wgmma") != std::string::npos, expect_wgmma) << debug_output;
+}
+
+// The split-KV tensor-core GQA kernel (paged_gqa_decode.cu) serves BF16-query / INT8-cache decode and causal
+// speculative verification with a 16-row query group per KV head (group 8 or 16, head size 128, PER_CHANNEL scales).
+// Parameters: (query width of the multi-token request, query heads, local window). Width 1 is plain decode (one
+// token per request); the first request of every case contributes no token.
+class PagedAttentionGqaDecodeH128Bf16Int8Test
+    : public ::testing::TestWithParam<std::tuple<int, int, int, bool>> {};
+
+TEST_P(PagedAttentionGqaDecodeH128Bf16Int8Test, FragmentedUnevenCausal) {
+  const auto [query_width, num_heads, local_window, wgmma] = GetParam();
+  IoBindingCase c;
+  c.batch_size = 3;
+  if (query_width == 1) {
+    c.token_count = 3;
+    c.cumulative_seqlens_q = {0, 1, 2, 3};
+  } else {
+    c.token_count = query_width + 1;
+    c.cumulative_seqlens_q = {0, 0, query_width, query_width + 1};
+  }
+  c.num_heads = num_heads;
+  c.kv_num_heads = 2;
+  c.head_size = 128;
+  c.block_size = 128;
+  c.num_blocks = 16;
+  c.max_num_blocks_per_seq = 4;
+  c.past_seqlens = {125, 257, 381};
+  c.local_window_size = local_window;
+  c.bf16_query = true;
+  c.int8_cache = true;
+  c.per_channel_scales = true;
+  c.irregular_layout = true;
+  c.discriminating_attention = true;
+  c.block_table = {7, 2, 11, 4,
+                   15, 0, 9, 6,
+                   3, 14, 1, 10};
+  c.attention_metadata = {query_width, 382, 382};
+
+  RunGqaDecodeCase(c, wgmma ? "0" : "-1", wgmma);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    QueryWidths1Through16,
+    PagedAttentionGqaDecodeH128Bf16Int8Test,
+    ::testing::Combine(::testing::Values(1, 2, 3, 8, 9, 15, 16), ::testing::Values(16, 32),
+                       ::testing::Values(-1, 64), ::testing::Values(false)));
+
+INSTANTIATE_TEST_SUITE_P(
+    Sm90WgmmaQueryWidths,
+    PagedAttentionGqaDecodeH128Bf16Int8Test,
+    ::testing::Combine(::testing::Values(2, 3, 8, 9, 15, 16), ::testing::Values(32), ::testing::Values(-1),
+                       ::testing::Values(true)));
+
+// Tree speculative verification on the split-KV GQA kernel: each token of the tree request attends to the cache, its
+// ancestors and itself, and a sliding window ends at its logical position past + depth. The single-token request is
+// linear (-2). Parameters: (tree width, query heads, local window, skip_input_sanitizer, SM 9.0 wgmma kernel).
+class PagedAttentionGqaDecodeTreeH128Bf16Int8Test
+    : public ::testing::TestWithParam<std::tuple<int, int, int, bool, bool>> {};
+
+// An irregular tree in topological order: the root's first child chain, siblings at several depths, and late branches
+// off shallow nodes, so slot order and depth order differ.
+static std::vector<int32_t> IrregularTreeParents(int width) {
+  static constexpr int32_t kParents[16] = {-1, 0, 1, 0, 2, 3, 1, 4, 4, 6, 0, 7, 9, 2, 11, 12};
+  return std::vector<int32_t>(kParents, kParents + width);
+}
+
+TEST_P(PagedAttentionGqaDecodeTreeH128Bf16Int8Test, FragmentedUnevenCausal) {
+  const auto [tree_width, num_heads, local_window, skip_sanitizer, wgmma] = GetParam();
+  IoBindingCase c;
+  c.batch_size = 3;
+  c.token_count = tree_width + 1;
+  c.cumulative_seqlens_q = {0, 0, tree_width, tree_width + 1};
+  c.num_heads = num_heads;
+  c.kv_num_heads = 2;
+  c.head_size = 128;
+  c.block_size = 128;
+  c.num_blocks = 16;
+  c.max_num_blocks_per_seq = 4;
+  c.past_seqlens = {125, 257, 381};
+  c.local_window_size = local_window;
+  c.bf16_query = true;
+  c.int8_cache = true;
+  c.per_channel_scales = true;
+  c.irregular_layout = true;
+  c.discriminating_attention = true;
+  c.block_table = {7, 2, 11, 4,
+                   15, 0, 9, 6,
+                   3, 14, 1, 10};
+  c.attention_metadata = {tree_width, 382, 382};
+  std::vector<int32_t> parents = IrregularTreeParents(tree_width);
+  parents.push_back(-2);
+  c.replay_tree_parent_ids = {parents};
+  if (skip_sanitizer) {
+    c.skip_input_sanitizer = "1";
+  }
+
+  RunGqaDecodeCase(c, wgmma ? "0" : "-1", wgmma);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    TreeWidths2Through16,
+    PagedAttentionGqaDecodeTreeH128Bf16Int8Test,
+    ::testing::Combine(::testing::Values(2, 5, 8, 9, 16), ::testing::Values(16, 32), ::testing::Values(-1, 64),
+                       ::testing::Bool(), ::testing::Values(false)));
+
+INSTANTIATE_TEST_SUITE_P(
+    Sm90WgmmaTreeWidths,
+    PagedAttentionGqaDecodeTreeH128Bf16Int8Test,
+    ::testing::Combine(::testing::Values(2, 5, 8, 9, 16), ::testing::Values(32), ::testing::Values(-1),
+                       ::testing::Bool(), ::testing::Values(true)));
+
+// Windows shorter than the tree is deep: ancestors outside the window can still be stored inside its slot range.
+INSTANTIATE_TEST_SUITE_P(
+    WindowShorterThanTreeDepth,
+    PagedAttentionGqaDecodeTreeH128Bf16Int8Test,
+    ::testing::Combine(::testing::Values(16), ::testing::Values(16, 32), ::testing::Values(2, 3),
+                       ::testing::Values(false), ::testing::Values(false)));
+
+// Both kernels of the backend on linear and tree steps. Parameters: (tree, SM 9.0 wgmma kernel).
+class PagedAttentionGqaDecodeKernelsTest : public ::testing::TestWithParam<std::tuple<bool, bool>> {
+ protected:
+  static IoBindingCase MakeCase(int tokens, bool tree) {
+    IoBindingCase c;
+    c.token_count = tokens;
+    c.cumulative_seqlens_q = {0, tokens};
+    c.num_heads = 16;
+    c.kv_num_heads = 1;
+    c.head_size = 128;
+    c.block_size = 128;
+    c.bf16_query = true;
+    c.int8_cache = true;
+    c.per_channel_scales = true;
+    if (tree) {
+      c.replay_tree_parent_ids = {IrregularTreeParents(tokens)};
+    }
+    return c;
+  }
+};
+
+// With a negative scale, a masked score must not turn into the largest one.
+TEST_P(PagedAttentionGqaDecodeKernelsTest, NegativeScaleKeepsMaskedKeysMasked) {
+  const auto [tree, wgmma] = GetParam();
+  IoBindingCase c = MakeCase(9, tree);
+  c.scale = -1.0f / std::sqrt(128.0f);
+  c.num_blocks = 4;
+  c.max_num_blocks_per_seq = 4;
+  c.past_seqlens = {257};
+  c.irregular_layout = true;
+  c.discriminating_attention = true;
+  c.block_table = {2, 0, 3, 1};
+  c.attention_metadata = {9, 266, 266};
+  RunGqaDecodeCase(c, wgmma ? "0" : "-1", wgmma);
+}
+
+// 130 tiles of 128 keys: on an H200 the wgmma kernel takes 44 splits of about three tiles, so a split carries its softmax
+// across tiles and the merge, which loads 16 splits at once, rescales what it has across rounds.
+TEST_P(PagedAttentionGqaDecodeKernelsTest, LongCacheWithRisingScores) {
+  constexpr int kBlocks = 130;
+  const auto [tree, wgmma] = GetParam();
+  IoBindingCase c = MakeCase(9, tree);
+  c.num_blocks = kBlocks;
+  c.max_num_blocks_per_seq = kBlocks;
+  c.past_seqlens = {129 * 128 - 5};  // the step crosses a tile
+  c.rising_scores = true;
+  for (int i = 0; i < kBlocks; ++i) c.block_table.push_back(i * 37 % kBlocks);
+  c.attention_metadata = {9, 129 * 128 + 4, 129 * 128 + 4};
+  RunGqaDecodeCase(c, wgmma ? "0" : "-1", wgmma);
+}
+
+INSTANTIATE_TEST_SUITE_P(LinearAndTree, PagedAttentionGqaDecodeKernelsTest,
+                         ::testing::Combine(::testing::Bool(), ::testing::Bool()));
+
+// One token per request gives the wgmma kernel no keys to share, whatever the batch size.
+TEST(PagedAttention, GqaDecodeOfSeveralRequestsKeepsMmaSyncKernel) {
+  IoBindingCase c;
+  c.batch_size = 3;
+  c.token_count = 3;
+  c.cumulative_seqlens_q = {0, 1, 2, 3};
+  c.num_heads = 32;
+  c.kv_num_heads = 2;
+  c.head_size = 128;
+  c.block_size = 128;
+  c.num_blocks = 16;
+  c.max_num_blocks_per_seq = 4;
+  c.past_seqlens = {125, 257, 381};
+  c.bf16_query = true;
+  c.int8_cache = true;
+  c.per_channel_scales = true;
+  c.irregular_layout = true;
+  c.discriminating_attention = true;
+  c.block_table = {7, 2, 11, 4,
+                   15, 0, 9, 6,
+                   3, 14, 1, 10};
+  c.attention_metadata = {1, 382, 382};
+  RunGqaDecodeCase(c, /*wgmma_min_kv=*/"0", /*expect_wgmma=*/false);
+}
+
+// A graph captured on one tree step replays every later step with a new tree, a chain, or a malformed tree (NaN rows,
+// no K/V stored) on the GQA kernel: the backend is chosen from the shapes, not from the parent values.
+TEST(PagedAttention, CudaGraphReplayFollowsTreeParentIdsOnGqaDecodeKernel) {
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{
+          {onnxruntime::contrib::attention::kDisableFlashAttention, "0"},
+          {onnxruntime::contrib::attention::kDisableMemoryEfficientAttention, "0"},
+          {onnxruntime::contrib::attention::kDisableDecoderAttention, "0"},
+          {onnxruntime::contrib::attention::kEnableAttentionKernelDebugInfo, "1"},
+          {"ORT_ENABLE_XQA", "1"},
+          {"ORT_PAGED_GQA_DECODE", "1"}}};
+
+  if (DefaultCudaExecutionProvider() == nullptr) {
+    GTEST_SKIP() << "CUDA EP not available.";
+  }
+  if (GetCudaArchitecture() < 800) {
+    GTEST_SKIP() << "The GQA decode kernel requires compute capability 8.0 or later.";
+  }
+
+  OrtCUDAProviderOptionsV2 provider_options{};
+  provider_options.enable_cuda_graph = true;
+
+  IoBindingCase c;
+  c.batch_size = 2;
+  c.token_count = 12;
+  c.cumulative_seqlens_q = {0, 11, 12};
+  c.num_heads = 32;
+  c.kv_num_heads = 2;
+  c.head_size = 128;
+  c.block_size = 128;
+  c.num_blocks = 8;
+  c.max_num_blocks_per_seq = 3;
+  c.local_window_size = 64;
+  c.bf16_query = true;
+  c.int8_cache = true;
+  c.per_channel_scales = true;
+  c.irregular_layout = true;
+  c.discriminating_attention = true;
+  c.block_table = {5, 1, 7,
+                   2, 6, 0};
+  c.enable_cuda_graph = true;
+  // The malformed run appends at a different offset, so any K/V it stored would change the cache.
+  c.replay_past_seqlens = {{200, 300}, {200, 300}, {200, 300}, {204, 300}, {200, 300}};
+  c.attention_metadata = {11, 301, 301};
+  c.replay_tree_parent_ids = {
+      {-1, 0, 0, 2, 3, 4, 1, 6, 7, 2, 9, -2},
+      {-1, 0, 1, 2, 0, 4, 5, 1, 7, 8, 4, -2},
+      {-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, -2},
+      // Self, forward, mid-sequence -2 and out-of-range parents, which an eager run rejects.
+      {-1, 1, 2, 3, 3, -2, 1, 40, 7, -7, 9, -2},
+      {-1, 0, 0, 2, 3, 4, 1, 6, 7, 2, 9, -2},
+  };
+
+  testing::internal::CaptureStdout();
+  RunIoBindingCase(CudaExecutionProviderWithOptions(&provider_options), kCudaExecutionProvider, true, false, c);
+  const std::string debug_output = testing::internal::GetCapturedStdout();
+  EXPECT_NE(debug_output.find("SdpaKernel=GQA_TC_DECODE"), std::string::npos) << debug_output;
+}
 
 TEST(PagedAttention, Cuda_XqaSpecDecBf16Int8CacheHeadSize256Group6) {
   ScopedEnvironmentVariables scoped_env_vars{
@@ -4938,6 +5379,7 @@ struct RelValidationCase {
   float v_rms_norm_epsilon = 1e-6f;
   float log_scale_alpha = 0.0f;
   float log_scale_floor = 0.0f;
+  bool output_gate_packed = false;
 };
 
 void RunRelPagedAttentionExpectFailure(const RelValidationCase& c, const std::string& expected_error) {
@@ -4967,6 +5409,9 @@ void RunRelPagedAttentionExpectFailure(const RelValidationCase& c, const std::st
   test.AddAttribute<float>("v_rms_norm_epsilon", c.v_rms_norm_epsilon);
   test.AddAttribute<float>("log_scale_alpha", c.log_scale_alpha);
   test.AddAttribute<float>("log_scale_floor", c.log_scale_floor);
+  if (c.output_gate_packed) {
+    test.AddAttribute<int64_t>("output_gate_packed", 1);
+  }
   test.AddInput<BFloat16>("query", {kTokens, q_dim}, bf16_zeros(kTokens * q_dim));
   test.AddInput<BFloat16>("key", {kTokens, kv_dim}, bf16_zeros(kTokens * kv_dim));
   test.AddInput<BFloat16>("value", {kTokens, kv_dim}, bf16_zeros(kTokens * kv_dim));
@@ -5061,6 +5506,12 @@ TEST(PagedAttention, CudaRelAttention_RejectsInvalidScalarAttributes) {
     c.log_scale_alpha = 0.1f;
     c.log_scale_floor = 0.0f;
     RunRelPagedAttentionExpectFailure(c, "'log_scale_floor' must be finite and non-negative, and positive");
+  }
+  {
+    // The packed gate lives in a packed QKV row, which relative-position attention does not accept.
+    RelValidationCase c{};
+    c.output_gate_packed = true;
+    RunRelPagedAttentionExpectFailure(c, "'output_gate_packed' requires a packed QKV 'query'");
   }
 }
 

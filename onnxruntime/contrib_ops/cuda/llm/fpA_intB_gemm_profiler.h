@@ -163,6 +163,9 @@ class WeightOnlyGroupwiseQuantGemmPluginProfiler
 
   void setTensorCoreGemv(bool enabled) { mTensorCoreGemv = enabled; }
 
+  // Times the tensor-core GEMV with the one-FMA dequantization that a node with short scales runs.
+  void setShortScales(bool short_scales) { mShortScales = short_scales; }
+
   void setWaveAwareGemv(bool enabled) {
     mWaveAwareGemv = enabled;
   }
@@ -184,6 +187,17 @@ class WeightOnlyGroupwiseQuantGemmPluginProfiler
     return GetProfilerStreamingL2Bytes(
         m, mQuantBits, (int4 || int8_tensor_core) && sm80_layout && mGroupSize == 32 && !mHasBiases && !mHasZeros,
         int8_tensor_core, mL2CacheBytes);
+  }
+
+  // The BF16 / FP16 INT4 tensor-core GEMV (fpA_intB_gemv/int4_tc_gemv.cuh) also serves M = 16, the row count of a
+  // 16-token speculative verify step, which the scalar GEMV does not support. n is the profiler's packed width (16-bit
+  // elements of one packed weight row), so the output width is n * 16 / bits.
+  bool canUseInt4TensorCoreGemv(int m, int n, int k) const {
+    const int64_t out_n = static_cast<int64_t>(n) * (FP16_BITS / INT4_BITS);
+    return m >= 2 && m <= 16 && mTensorCoreGemv && mQuantBits == INT4_BITS && mGroupSize == 32 && !mHasBiases &&
+           !mHasZeros &&
+           (mCudaKernelType == KernelType::BF16Int4Groupwise || mCudaKernelType == KernelType::FP16Int4Groupwise) &&
+           mArch == 80 && mDeviceSm >= 90 && mDeviceSm < 100 && out_n % 16 == 0 && k >= 128 && k % 128 == 0;
   }
 
   void runTactic(int m, int n, int k, Config const& tactic,
@@ -234,6 +248,7 @@ class WeightOnlyGroupwiseQuantGemmPluginProfiler
   std::shared_ptr<onnxruntime::llm::gemm_cache::MatMulNBitsTacticCache> mTuningResultsCache;
   bool mWaveAwareGemv = false;
   bool mTensorCoreGemv = true;
+  bool mShortScales = false;
   std::vector<int> mProfileMOverride;
 };
 

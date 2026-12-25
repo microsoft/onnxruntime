@@ -15,6 +15,7 @@
  */
 #if USE_FPA_INTB_GEMM
 #include "contrib_ops/cuda/llm/fpA_intB_gemv/dispatcher.h"
+#include "contrib_ops/cuda/llm/fpA_intB_gemv/int4_tc_gemv.cuh"
 #include "contrib_ops/cuda/llm/moe_gemm/moe_gemv_tc.cuh"
 #include "core/providers/cuda/cuda_per_device_flag.h"
 
@@ -24,57 +25,9 @@ namespace fpA_intB_gemv {
 
 INSTANTIATE_WEIGHT_ONLY_CUDA_DISPATCHERS(
     KernelType::FP16Int4Groupwise, FP16DetailsA, Int4DetailsW, ColumnMajorInterleaved, true, 64);
+INSTANTIATE_DEQUANTIZE_INTERLEAVED(FP16DetailsA, Int4DetailsW, ColumnMajorInterleaved, true, 64)
 
 namespace {
-
-template <int Shift>
-__device__ __forceinline__ uint32_t DequantPairFp16(uint32_t w, uint32_t scale2) {
-  uint32_t v;
-  const uint32_t x = (Shift == 0) ? w : (w >> Shift);
-  // (x & 0x000F000F) | 0x64006400 == half2 {1024 + c_lo, 1024 + c_hi}
-  asm("lop3.b32 %0, %1, %2, %3, %4;\n"
-      : "=r"(v)
-      : "r"(x), "n"(0x000F000F), "n"(0x64006400), "n"((0xf0 & 0xcc) | 0xaa));
-  uint32_t r;
-  // {-1032, -1032} in fp16: exact (c - 8).
-  asm("add.rn.f16x2 %0, %1, %2;\n" : "=r"(r) : "r"(v), "r"(0xE408E408u));
-  uint32_t d;
-  asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(d) : "r"(r), "r"(scale2));
-  return d;
-}
-
-__device__ __forceinline__ void MmaFp16Short(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
-                                             uint32_t b0, uint32_t b1) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-  asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
-      "{%0, %1, %2, %3};\n"
-      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-#endif
-}
-
-template <int Word, int RowTiles>
-__device__ __forceinline__ void ShortGemmMmaFp16(
-    float (&acc)[RowTiles][4], uint4 lo, uint4 hi, uint32_t scale_lo, uint32_t scale_hi,
-    const uint4 (&x)[RowTiles][4]) {
-  const uint32_t w0 = moe_tc::Comp<Word>(lo);
-  const uint32_t w1 = moe_tc::Comp<Word>(hi);
-  const uint32_t a0 = DequantPairFp16<0>(w0, scale_lo);
-  const uint32_t a1 = DequantPairFp16<0>(w1, scale_hi);
-  const uint32_t a2 = DequantPairFp16<4>(w0, scale_lo);
-  const uint32_t a3 = DequantPairFp16<4>(w1, scale_hi);
-  const uint32_t a4 = DequantPairFp16<8>(w0, scale_lo);
-  const uint32_t a5 = DequantPairFp16<8>(w1, scale_hi);
-  const uint32_t a6 = DequantPairFp16<12>(w0, scale_lo);
-  const uint32_t a7 = DequantPairFp16<12>(w1, scale_hi);
-#pragma unroll
-  for (int row_tile = 0; row_tile < RowTiles; ++row_tile) {
-    MmaFp16Short(acc[row_tile], a0, a1, a2, a3,
-                 moe_tc::Comp<Word>(x[row_tile][0]), moe_tc::Comp<Word>(x[row_tile][1]));
-    MmaFp16Short(acc[row_tile], a4, a5, a6, a7,
-                 moe_tc::Comp<Word>(x[row_tile][2]), moe_tc::Comp<Word>(x[row_tile][3]));
-  }
-}
 
 template <int KWarps, int RowTiles>
 __global__ __launch_bounds__(KWarps * 32) void Fp16Int4ShortGemmKernel(
@@ -104,10 +57,7 @@ __global__ __launch_bounds__(KWarps * 32) void Fp16Int4ShortGemmKernel(
 #pragma unroll
       for (int j = 0; j < 4; ++j) x[row_tile][j] = __ldg(input + j);
     }
-    ShortGemmMmaFp16<0>(acc, lo, hi, sl, sh, x);
-    ShortGemmMmaFp16<1>(acc, lo, hi, sl, sh, x);
-    ShortGemmMmaFp16<2>(acc, lo, hi, sl, sh, x);
-    ShortGemmMmaFp16<3>(acc, lo, hi, sl, sh, x);
+    int4_tc::StepMma<half>(acc, lo, hi, sl, sh, x);
   }
   __shared__ float4 partial[RowTiles][KWarps][32];
 #pragma unroll
@@ -154,6 +104,10 @@ bool LaunchFp16ShortGemm(const Params& p, cudaStream_t stream) {
 }
 
 }  // namespace
+
+bool LaunchFp16Int4TcGemv(const Params& p, cudaStream_t stream) {
+  return int4_tc::LaunchInt4TcGemv<half>(p, KernelType::FP16Int4Groupwise, stream);
+}
 
 bool LaunchFp16Int4ShortGemm(const Params& p, cudaStream_t stream, int max_m) {
   if (p.type != KernelType::FP16Int4Groupwise || p.device_sm < 80 || p.m < 1 || p.m > max_m || p.m > 32 ||

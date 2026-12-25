@@ -698,6 +698,14 @@ static bool IsNodeSupported(const std::set<std::string>& op_set,
     return false;
   }
 
+  // MatMulNBits' fused activation (activation="swiglu", N / 2 output columns) is implemented only by the CUDA EP.
+  if (optype == "MatMulNBits") {
+    const auto& attributes = node->GetAttributes();
+    if (attributes.count("activation") > 0 && !attributes.at("activation").s().empty()) {
+      return false;
+    }
+  }
+
   // check that some modes might not be supported in migraphx for some operators
   if (domain == kOnnxDomain && IsUnsupportedOpMode(graph_viewer, node)) {
     // not supported, then check the constant folding capability of migraphx
