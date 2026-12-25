@@ -53,6 +53,9 @@ struct PackedSparseAttentionIndexerParams {
   // [total_tokens, block_topk] or null: receives the scores of the selected blocks, set by the launch function when the
   // selection has them for the merge.
   float* selected_scores = nullptr;
+  // A row with at most this many visible blocks keeps all of them, so the kernels list them in ascending order instead
+  // of scoring and sorting them (see QsaCompleteRowBlocks). -1: every row is scored. Set by the launch function.
+  int complete_row_blocks = -1;
 
   // policy_mode = "csa"
   int index_topk = 0;

@@ -42,6 +42,8 @@
 #include "core/providers/cuda/cu_inc/cub.cuh"
 #include "core/providers/cuda/cu_inc/cuda_type_helper.cuh"
 #include "core/providers/cuda/cu_inc/topk_warp_sort.cuh"
+#include "core/providers/cuda/cu_inc/pdl.cuh"
+#include "core/providers/cuda/cu_inc/programmatic_launch.cuh"
 #include "core/providers/cuda/cuda_per_device_flag.h"
 
 namespace onnxruntime {
@@ -100,6 +102,24 @@ bool UseRaggedQsaPrefill(const PackedSparseAttentionIndexerParams& params) {
 
 int GetHierarchicalTileCount(const PackedSparseAttentionIndexerParams& params) {
   return (params.state_capacity + kHierarchicalTopKTileBlocks - 1) / kHierarchicalTopKTileBlocks;
+}
+
+// The decode selection keeps the 512 best scoring blocks. ORT_PACKED_SPARSE_INDEXER_COMPACT_TOPK=0 merges the lists of
+// all tiles instead of reducing every 2048-key chunk first, and ORT_QSA_COMPACT_RADIX=0 reduces the chunks with the CUB
+// merge sort instead of a radix select.
+bool UseCompactQsaTopK() {
+  static const int compact_topk =
+      ParseEnvironmentVariableWithDefault<int>("ORT_PACKED_SPARSE_INDEXER_COMPACT_TOPK", 1);
+  ORT_ENFORCE(compact_topk == 0 || compact_topk == 1, "ORT_PACKED_SPARSE_INDEXER_COMPACT_TOPK must be 0 or 1.");
+  return compact_topk != 0;
+}
+bool UseRadixQsaTopK() {
+  static const bool radix_compact = ParseEnvironmentVariableWithDefault<int>("ORT_QSA_COMPACT_RADIX", 1) != 0;
+  return UseCompactQsaTopK() && radix_compact;
+}
+int GetHierarchicalChunkCount(const PackedSparseAttentionIndexerParams& params) {
+  return (GetHierarchicalTileCount(params) * kHierarchicalTopKTileBlocks + qsa_topk::kChunkSize - 1) /
+         qsa_topk::kChunkSize;
 }
 
 template <typename T>
@@ -1267,6 +1287,9 @@ __global__ void QsaScoreTileTopKKernel(const TState* present_key_state, const fl
   const int64_t causal_count = SaiCausalThreshold(abs_position, kQwenCompressRatio);
   const int64_t visible_64 = causal_count < key_len_after ? causal_count : static_cast<int64_t>(key_len_after);
   const int block_count = overflow_flags[batch] == 0 ? static_cast<int>(visible_64 < 0 ? 0 : visible_64) : 0;
+  if (block_count <= params.complete_row_blocks) {
+    return;  // QsaCompactRadixTopKKernel lists all blocks of the row without their keys.
+  }
 
   const int live_tiles = (block_count + kHierarchicalTopKTileBlocks - 1) / kHierarchicalTopKTileBlocks;
   const int key_stride = tile_count * kHierarchicalTopKTileBlocks;
@@ -1369,6 +1392,7 @@ __global__ __launch_bounds__(256) void QsaScoreTileTopKMultiTokenKernel(
     const int32_t* cumulative_sequence_lengths, const int32_t* past_sequence_lengths,
     const int64_t* position_ids, const int32_t* present_state_lengths, const int32_t* overflow_flags,
     uint64_t* tile_keys, int tile_count, bool compact_topk, PackedSparseAttentionIndexerParams params) {
+  onnxruntime::cuda::GridLaunchDependents();
   constexpr int kThreads = 256;
   constexpr int kWarps = kThreads / kWarpSize;  // 8 warps
   __shared__ float4 s_q[kGroupTokens][kQwenNumHeads][kWarpSize];
@@ -1411,6 +1435,13 @@ __global__ __launch_bounds__(256) void QsaScoreTileTopKMultiTokenKernel(
       const int64_t causal_count = SaiCausalThreshold(abs_position, kQwenCompressRatio);
       const int64_t visible_64 = causal_count < key_len_after ? causal_count : static_cast<int64_t>(key_len_after);
       const int bc = overflow_flags[b] == 0 ? static_cast<int>(visible_64 < 0 ? 0 : visible_64) : 0;
+      if (bc <= params.complete_row_blocks) {
+        // QsaCompactRadixTopKKernel lists all blocks of the row without their keys.
+        block_count[q] = 0;
+        live_tiles[q] = 0;
+        row_base[q] = 0;
+        continue;
+      }
       block_count[q] = bc;
       const int lt = (bc + kHierarchicalTopKTileBlocks - 1) / kHierarchicalTopKTileBlocks;
       live_tiles[q] = lt;
@@ -1703,6 +1734,17 @@ __device__ __forceinline__ void QsaEmitTailAndCount(int32_t* output, int token, 
   }
 }
 
+// Emits a row that keeps all of its visible blocks: every token up to its own position.
+__device__ __forceinline__ void QsaEmitCompleteRow(int token, const QsaEmitMeta& meta, int32_t* selected_indices,
+                                                   int32_t* selected_counts,
+                                                   const PackedSparseAttentionIndexerParams& params) {
+  int32_t* output = selected_indices + static_cast<int64_t>(token) * params.output_capacity;
+  for (int position = threadIdx.x; position < meta.block_count * params.compress_ratio; position += blockDim.x) {
+    output[position] = position;
+  }
+  QsaEmitTailAndCount(output, token, meta, meta.block_count, selected_counts, params);
+}
+
 __device__ __forceinline__ void QsaEmitTopKRowMeta(const uint64_t* top_keys, int token, const QsaEmitMeta& meta,
                                                    int32_t* selected_indices, int32_t* selected_counts,
                                                    const PackedSparseAttentionIndexerParams& params) {
@@ -1758,10 +1800,23 @@ __global__ void QsaFinalMergeAndEmitKernel(const uint64_t* compacted_keys,
                                            int32_t* selected_indices, int32_t* selected_counts,
                                            PackedSparseAttentionIndexerParams params,
                                            bool skip_emitted_rows = false) {
+  onnxruntime::cuda::GridLaunchDependents();
   __shared__ uint64_t merged[kBoundedTopKMax];
   const int tid = static_cast<int>(threadIdx.x);
   const int active_tokens = QsaActiveTokens(params);
-  for (int token = static_cast<int>(blockIdx.x); token < active_tokens; token += static_cast<int>(gridDim.x)) {
+  // QsaCompactRadixTopKKernel has listed all blocks of a complete row. The metadata may be read before the wait: the
+  // kernels that write it ended before the scoring kernel started.
+  const auto is_complete = [&](int token) {
+    return token < active_tokens && params.complete_row_blocks >= 0 &&
+           QsaLoadEmitMeta(token, cumulative_sequence_lengths, past_sequence_lengths, position_ids,
+                           present_state_lengths, overflow_flags, params)
+                   .block_count <= params.complete_row_blocks;
+  };
+  const int first_token = static_cast<int>(blockIdx.x);
+  const bool first_is_complete = is_complete(first_token);
+  onnxruntime::cuda::GridWait();
+  for (int token = first_token; token < active_tokens; token += static_cast<int>(gridDim.x)) {
+    if (token == first_token ? first_is_complete : is_complete(token)) continue;
     const uint64_t* row = compacted_keys + static_cast<int64_t>(token) * compact_stride;
     // QsaCompactRadixTopKKernel already emitted rows whose live keys all fall in the first two chunks.
     if (skip_emitted_rows && row[0] != topk::kPaddingSortKey &&
@@ -1954,19 +2009,33 @@ __device__ __forceinline__ void QsaRadixSelectTop512(const uint64_t* input, int 
 // Same result as qsa_topk::QsaCompactTileTopKKernel (the top 512 keys of a 2048-key chunk, sorted descending), with
 // less work: a radix select finds the 512th largest key, then only the selected keys are sorted.
 // With `emit_rows`, the CTA of chunk 0 of a row whose live keys all fall in chunks 0 and 1 selects over both and
-// emits the row; QsaFinalMergeAndEmitKernel skips it.
+// emits the row; QsaFinalMergeAndEmitKernel skips it. A complete row (params.complete_row_blocks) has no keys: that CTA
+// lists all of its blocks.
 __global__ void __launch_bounds__(qsa_topk::kThreads) QsaCompactRadixTopKKernel(
     const uint64_t* input_keys, uint64_t* output_keys, int input_stride, int output_stride, bool emit_rows,
     const int32_t* cumulative_sequence_lengths, const int32_t* past_sequence_lengths, const int64_t* position_ids,
     const int32_t* present_state_lengths, const int32_t* overflow_flags, int32_t* selected_indices,
     int32_t* selected_counts, PackedSparseAttentionIndexerParams params) {
   static_assert(qsa_topk::kChunkSize == 2048 && qsa_topk::kTopK == 512 && qsa_topk::kThreads == 512);
+  onnxruntime::cuda::GridLaunchDependents();
   constexpr int kChunk = qsa_topk::kChunkSize;
   __shared__ __align__(16) unsigned int hist[2][256];
   __shared__ __align__(16) uint64_t buf[2][qsa_topk::kTopK];
   __shared__ int s_state[4];
   const int token = static_cast<int>(blockIdx.y);
   if (token >= QsaActiveTokens(params)) return;
+  // Only the scoring kernel can still run, and it neither writes the metadata nor touches the outputs.
+  QsaEmitMeta meta{};
+  if (params.complete_row_blocks >= 0) {
+    meta = QsaLoadEmitMeta(token, cumulative_sequence_lengths, past_sequence_lengths, position_ids,
+                           present_state_lengths, overflow_flags, params);
+    if (meta.block_count <= params.complete_row_blocks) {
+      if (blockIdx.x == 0) QsaEmitCompleteRow(token, meta, selected_indices, selected_counts, params);
+      onnxruntime::cuda::GridWait();
+      return;
+    }
+  }
+  onnxruntime::cuda::GridWait();
   const int tid = static_cast<int>(threadIdx.x);
   const int chunk_start = static_cast<int>(blockIdx.x) * kChunk;
   const uint64_t* input = input_keys + static_cast<int64_t>(token) * input_stride + chunk_start;
@@ -1980,8 +2049,7 @@ __global__ void __launch_bounds__(qsa_topk::kThreads) QsaCompactRadixTopKKernel(
     return;
   }
   const bool emit = first_chunk && head2 == topk::kPaddingSortKey;
-  QsaEmitMeta meta{};
-  if (emit) {
+  if (emit && params.complete_row_blocks < 0) {
     meta = QsaLoadEmitMeta(token, cumulative_sequence_lengths, past_sequence_lengths, position_ids,
                            present_state_lengths, overflow_flags, params);
   }
@@ -2690,6 +2758,8 @@ __global__ void QsaTreeSelectionPositionsKernel(const int32_t* cumulative_sequen
 // when the past and present buffers alias). There are few blocks, so the kernel takes as long as its dependent device
 // loads: after the metadata of the request it loads everything else at once. kHierarchical: the call has the geometry of
 // UseHierarchicalQsaTopK, whose selection also gives params.selected_scores.
+// A row that keeps all committed blocks (params.complete_row_blocks, which leaves room for the blocks of a path) needs
+// no scores: its path follows the committed blocks. The path is found while the selection kernels still run.
 template <typename T, typename TState, bool kHierarchical>
 __global__ void __launch_bounds__(kThreads) QsaTreeFixupKernel(
     const T* key, const T* key_norm_weight, const T* cos_cache, const T* sin_cache,
@@ -2708,7 +2778,7 @@ __global__ void __launch_bounds__(kThreads) QsaTreeFixupKernel(
   float* pooled = reduction + kThreads;                                             // head_size
   float* key_norm = pooled + head_size;                                             // head_size
   float* query = key_norm + head_size;                                              // num_heads * head_size
-  float* raw_keys = query + num_heads * head_size;                           // [raw rows, head_size]
+  float* raw_keys = query + num_heads * head_size;                                  // [raw rows, head_size]
   float* path_keys = raw_keys + (cr - 1 + QsaTreeMaxPathRows(params)) * head_size;  // [max_path_blocks, head_size]
   float* rope = path_keys + max_path_blocks * head_size;                            // [max_path_blocks, 2, rotary_width]
   float* window_scores = rope + max_path_blocks * 2 * rotary_width;                 // max_path_blocks
@@ -2730,15 +2800,20 @@ __global__ void __launch_bounds__(kThreads) QsaTreeFixupKernel(
   const int tid = static_cast<int>(threadIdx.x);
   const int threads = static_cast<int>(blockDim.x);
   const int token = static_cast<int>(blockIdx.x);
+  onnxruntime::cuda::GridLaunchDependents();
   if (token >= params.total_tokens) return;
+  // The metadata is complete: only selection kernels can still run.
   const int batch = PackedBatchOfToken(cumulative_sequence_lengths, params.batch_size, token);
   const int overflow = overflow_flags[batch];
   const int request_start = cumulative_sequence_lengths[batch];
   const int request_end = cumulative_sequence_lengths[batch + 1];
   const int past_length = past_sequence_lengths[batch];
-  const int old_count = selected_counts[token];
   const bool captures = state_update != nullptr && state_update_capture_count != nullptr && state_update_active;
   const int requested_captures = captures ? state_update_capture_count[batch] : 0;
+  const bool complete = overflow == 0 && token >= request_start && token < request_end &&
+                        past_length / cr <= params.complete_row_blocks;
+  if (!complete) onnxruntime::cuda::GridWait();
+  const int old_count = complete ? 0 : selected_counts[token];
   // A request whose update was rejected (malformed metadata or capacity overflow) already has the safe empty
   // selection; checking it first also keeps every read below within the request's validated boundaries.
   if (overflow != 0) return;
@@ -2767,6 +2842,58 @@ __global__ void __launch_bounds__(kThreads) QsaTreeFixupKernel(
     return (static_cast<int64_t>(params.cos_cache_batched ? batch : 0) * params.max_rotary_length + position) *
            rotary_width;
   };
+  // Compact capture rows hold raw keys in tree mode (the block closing rows of the row order are not the path's).
+  const auto store_capture = [&]() {
+    if (row < min(max(requested_captures, 0), min(request_length, params.state_update_capacity))) {
+      const int64_t capture_base = (static_cast<int64_t>(batch) * params.state_update_capacity + row) * head_size;
+      const T* key_row = key + (static_cast<int64_t>(request_start) + row) * params.key_row_stride;
+      for (int d = tid; d < head_size; d += threads) state_update[capture_base + d] = key_row[d];
+    }
+  };
+  // A replayed CUDA graph skips the eager host validation, so every row checks its request (at most 32 parents).
+  const auto find_path = [&]() {
+    if (tid == 0) {
+      request_valid =
+          tree_verify_device::TreeRowKindSerial(parents, 0, request_length) == tree_verify_device::TreeRowKind::kTree;
+      int reversed[kQsaTreeMaxRows];
+      int count = 0;
+      if (request_valid) {
+        for (int node = row; node >= 0 && count < kQsaTreeMaxRows; node = parents[node]) reversed[count++] = node;
+      }
+      for (int i = 0; i < count; ++i) path[i] = reversed[count - 1 - i];
+      path_length = count;
+    }
+    __syncthreads();
+  };
+  // The row's path sequence is the committed trailing buffer, then the path rows (root first): the raw row and the
+  // cache row of its position v.
+  const auto path_raw_row = [&](int v) -> int {
+    return v < old_buffer_length ? v : old_buffer_length + path[v - old_buffer_length];
+  };
+  const auto cache_row = [&](int v) -> int32_t {
+    return v < old_buffer_length ? old_key_length * cr + v : past_length + path[v - old_buffer_length];
+  };
+
+  if (complete) {
+    if (tid < tree_rows) parents[tid] = tree_parent_ids[request_start + tid];
+    __syncthreads();
+    const bool is_tree = parents[0] != tree_verify::kLinearRowSentinel;
+    if (is_tree) {
+      store_capture();
+      find_path();
+    }
+    onnxruntime::cuda::GridWait();
+    if (!is_tree) return;
+    const int first = request_valid ? old_key_length * cr : 0;
+    const int new_count = request_valid ? min(first + old_buffer_length + path_length, params.capacity) : 0;
+    for (int p = first + tid; p < new_count; p += threads) out_row[p] = cache_row(p - first);
+    if (!request_valid) {
+      for (int p = tid; p < params.output_capacity; p += threads) out_row[p] = -1;
+    }
+    if (tid == 0) selected_counts[token] = new_count;
+    return;
+  }
+
   {
     // The loaded values stay in registers until all loads are on their way. One pass of the loops is enough for 512
     // blocks, a head size of 128, 4 heads and 8 rows.
@@ -2846,41 +2973,14 @@ __global__ void __launch_bounds__(kThreads) QsaTreeFixupKernel(
   __syncthreads();
   if (parents[0] == tree_verify::kLinearRowSentinel) return;
 
-  // Compact capture rows hold raw keys in tree mode (the block closing rows of the row order are not the path's).
-  if (row < min(max(requested_captures, 0), min(request_length, params.state_update_capacity))) {
-    const int64_t capture_base = (static_cast<int64_t>(batch) * params.state_update_capacity + row) * head_size;
-    const T* key_row = key + (static_cast<int64_t>(request_start) + row) * params.key_row_stride;
-    for (int d = tid; d < head_size; d += threads) state_update[capture_base + d] = key_row[d];
-  }
-
-  // A replayed CUDA graph skips the eager host validation, so every row checks its request (at most 32 parents).
-  if (tid == 0) {
-    request_valid =
-        tree_verify_device::TreeRowKindSerial(parents, 0, request_length) == tree_verify_device::TreeRowKind::kTree;
-    int reversed[kQsaTreeMaxRows];
-    int count = 0;
-    if (request_valid) {
-      for (int node = row; node >= 0 && count < kQsaTreeMaxRows; node = parents[node]) reversed[count++] = node;
-    }
-    for (int i = 0; i < count; ++i) path[i] = reversed[count - 1 - i];
-    path_length = count;
-  }
-  __syncthreads();
+  store_capture();
+  find_path();
 
   if (!request_valid) {
     for (int p = tid; p < old_count; p += threads) out_row[p] = -1;
     if (tid == 0) selected_counts[token] = 0;
     return;
   }
-
-  // The row's path sequence: the committed trailing buffer, then the path rows (root first). A raw row and the cache row
-  // of its position v.
-  const auto path_raw_row = [&](int v) -> int {
-    return v < old_buffer_length ? v : old_buffer_length + path[v - old_buffer_length];
-  };
-  const auto cache_row = [&](int v) -> int32_t {
-    return v < old_buffer_length ? old_key_length * cr + v : past_length + path[v - old_buffer_length];
-  };
 
   const int virtual_length = old_buffer_length + path_length;  // path_length = depth + 1
   const int path_blocks = virtual_length / cr;                 // every block the path closes, root block included
@@ -3307,10 +3407,7 @@ Status LaunchQsaPackedSparseAttentionIndexerImpl(
     uint64_t* merge_output = merge_input + key_count;
     const int64_t tile_work =
         static_cast<int64_t>(params.total_tokens) * std::min(tile_count, kHierarchicalScoreMaxBlocksPerRow);
-    static const int compact_topk =
-        ParseEnvironmentVariableWithDefault<int>("ORT_PACKED_SPARSE_INDEXER_COMPACT_TOPK", 1);
-    ORT_ENFORCE(compact_topk == 0 || compact_topk == 1,
-                "ORT_PACKED_SPARSE_INDEXER_COMPACT_TOPK must be 0 or 1.");
+    const bool compact_topk = UseCompactQsaTopK();
     static const bool qsa_multi_token_score =
         ParseEnvironmentVariableWithDefault<int>("ORT_QSA_SCORE_MULTI_TOKEN", 1) != 0;
     const int blocks_per_row = std::min(tile_count, kHierarchicalScoreMaxBlocksPerRow);
@@ -3320,34 +3417,39 @@ Status LaunchQsaPackedSparseAttentionIndexerImpl(
       QsaScoreTileTopKMultiTokenKernel<T, TState, 4><<<static_cast<int>(group_count * blocks_per_row),
                                                        256, 0, stream>>>(
           present_key_state, query_rotated, cumulative_sequence_lengths, past_sequence_lengths, position_ids,
-          present_state_lengths, overflow_flags, merge_input, tile_count, compact_topk != 0, params);
+          present_state_lengths, overflow_flags, merge_input, tile_count, compact_topk, params);
     } else {
       QsaScoreTileTopKKernel<T, TState><<<static_cast<int>(std::min<int64_t>(tile_work, kSaiMaxGridDimX)),
                                           kHierarchicalTileScoreThreads, 0, stream>>>(
           present_key_state, query_rotated, cumulative_sequence_lengths, past_sequence_lengths, position_ids,
-          present_state_lengths, overflow_flags, merge_input, tile_count, compact_topk != 0, params);
+          present_state_lengths, overflow_flags, merge_input, tile_count, compact_topk, params);
     }
     if (compact_topk) {
-      const int chunks = (key_stride + qsa_topk::kChunkSize - 1) / qsa_topk::kChunkSize;
+      // The projections behind the indexer can load their weights while these kernels run.
+      static onnxruntime::cuda::CudaPerDeviceFlag topk_sm90_image;
+      const bool overlap_topk = topk_sm90_image.Get([](int device) {
+        return onnxruntime::cuda::DeviceRunsSm90Kernels(device, QsaCompactRadixTopKKernel, QsaFinalMergeAndEmitKernel);
+      });
+      const int chunks = GetHierarchicalChunkCount(params);
       const int compact_stride = chunks * kBoundedTopKMax;
-      // ORT_QSA_COMPACT_RADIX=0 selects with the CUB merge sort of every chunk instead (same result).
-      static const bool radix_compact = ParseEnvironmentVariableWithDefault<int>("ORT_QSA_COMPACT_RADIX", 1) != 0;
+      const bool radix_compact = UseRadixQsaTopK();
       const bool emit_rows = radix_compact && chunks <= 64;
       if (radix_compact) {
-        QsaCompactRadixTopKKernel<<<dim3(chunks, params.total_tokens), qsa_topk::kThreads, 0, stream>>>(
-            merge_input, merge_output, key_stride, compact_stride, emit_rows, cumulative_sequence_lengths,
-            past_sequence_lengths, position_ids, present_state_lengths, overflow_flags, selected_indices,
-            selected_counts, params);
+        ORT_RETURN_IF_ERROR(CUDA_CALL(onnxruntime::cuda::LaunchKernel(
+            QsaCompactRadixTopKKernel, dim3(chunks, params.total_tokens), dim3(qsa_topk::kThreads), stream,
+            overlap_topk, merge_input, merge_output, key_stride, compact_stride, emit_rows,
+            cumulative_sequence_lengths, past_sequence_lengths, position_ids, present_state_lengths, overflow_flags,
+            selected_indices, selected_counts, params)));
       } else {
         qsa_topk::QsaCompactTileTopKKernel<<<dim3(chunks, params.total_tokens), qsa_topk::kThreads, 0, stream>>>(
             merge_input, merge_output, key_stride, compact_stride, params.active_rows);
       }
       std::swap(merge_input, merge_output);
       if (chunks <= 64) {
-        QsaFinalMergeAndEmitKernel<<<token_blocks, kBoundedTopKMax, 0, stream>>>(
-            merge_input, cumulative_sequence_lengths, past_sequence_lengths, position_ids,
-            present_state_lengths, overflow_flags, compact_stride, chunks, selected_indices, selected_counts, params,
-            emit_rows);
+        ORT_RETURN_IF_ERROR(CUDA_CALL(onnxruntime::cuda::LaunchKernel(
+            QsaFinalMergeAndEmitKernel, dim3(token_blocks), dim3(kBoundedTopKMax), stream, overlap_topk, merge_input,
+            cumulative_sequence_lengths, past_sequence_lengths, position_ids, present_state_lengths, overflow_flags,
+            compact_stride, chunks, selected_indices, selected_counts, params, emit_rows)));
       } else {
         for (int list_width = kBoundedTopKMax; list_width < compact_stride; list_width *= 2) {
           const int pairs_per_row = (compact_stride + 2 * list_width - 1) / (2 * list_width);
@@ -3488,6 +3590,14 @@ Status LaunchQsaPackedSparseAttentionIndexerImpl(
   return CUDA_CALL(cudaGetLastError());
 }
 
+// The value of PackedSparseAttentionIndexerParams::complete_row_blocks. With `reserved_blocks` more blocks, a complete
+// row still fits its budget.
+int QsaCompleteRowBlocks(const PackedSparseAttentionIndexerParams& params, int reserved_blocks) {
+  return UseHierarchicalQsaTopK(params) && UseRadixQsaTopK() && GetHierarchicalChunkCount(params) <= 64
+             ? std::max(params.block_topk - reserved_blocks, -1)
+             : -1;
+}
+
 }  // namespace
 
 template <typename T, typename TState>
@@ -3504,8 +3614,10 @@ Status LaunchQsaPackedSparseAttentionIndexer(
   // Linear requests (-2) of a tree call select at their own positions and skip the fixup, so a long prefill chunk of a
   // tree-capable graph selects exactly as a linear call.
   if (tree_parent_ids == nullptr || !params.tree_verify || params.total_tokens == 0 || params.batch_size == 0) {
+    PackedSparseAttentionIndexerParams linear_params = params;
+    linear_params.complete_row_blocks = QsaCompleteRowBlocks(params, 0);
     return LaunchQsaPackedSparseAttentionIndexerImpl<T, TState>(
-        stream, params, query, key, query_norm_weight, key_norm_weight, cos_cache, sin_cache,
+        stream, linear_params, query, key, query_norm_weight, key_norm_weight, cos_cache, sin_cache,
         cumulative_sequence_lengths, past_sequence_lengths, position_ids, past_key_state, past_kv_buffer,
         past_state_lengths, state_update_capture_count, state_update_active, selected_indices, selected_counts,
         present_key_state, present_kv_buffer, present_state_lengths, state_update, float_workspace, overflow_flags,
@@ -3545,6 +3657,7 @@ Status LaunchQsaPackedSparseAttentionIndexer(
   }
   PackedSparseAttentionIndexerParams select_params = params;
   select_params.has_position_ids = true;
+  select_params.complete_row_blocks = QsaCompleteRowBlocks(params, QsaTreeMaxPathBlocks(params));
   if (UseHierarchicalQsaTopK(params)) {
     select_params.selected_scores = float_workspace + QsaTreeSelectedScoresOffset(params);
   }
@@ -3555,11 +3668,14 @@ Status LaunchQsaPackedSparseAttentionIndexer(
       present_key_state, present_kv_buffer, present_state_lengths, state_update, float_workspace, overflow_flags,
       side_lane, params, position_ids)));
   const float* query_rotated = float_workspace;
-  fixup<<<params.total_tokens, kThreads, fixup_shared, stream>>>(
-      key, key_norm_weight, cos_cache, sin_cache, cumulative_sequence_lengths, past_sequence_lengths, committed_buffer,
-      present_key_state, query_rotated, tree_parent_ids, state_update_capture_count, state_update_active,
-      overflow_flags, selected_indices, selected_counts, state_update, select_params);
-  return CUDA_CALL(cudaGetLastError());
+  // Without the hierarchical selection, the kernels before this one do not let it start early.
+  static onnxruntime::cuda::CudaPerDeviceFlag fixup_sm90_image;
+  return CUDA_CALL(onnxruntime::cuda::LaunchKernelPdl(
+      fixup_sm90_image, fixup, dim3(params.total_tokens), dim3(kThreads), fixup_shared, stream, key, key_norm_weight,
+      cos_cache, sin_cache, cumulative_sequence_lengths, past_sequence_lengths, committed_buffer,
+      static_cast<const TState*>(present_key_state), query_rotated, tree_parent_ids, state_update_capture_count,
+      state_update_active, static_cast<const int32_t*>(overflow_flags), selected_indices, selected_counts, state_update,
+      select_params));
 }
 
 template <typename T>

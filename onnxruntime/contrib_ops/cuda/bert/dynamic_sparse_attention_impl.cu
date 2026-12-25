@@ -21,6 +21,8 @@
 #include "contrib_ops/cuda/bert/dynamic_sparse_attention_prefill_int8.cuh"
 #include "contrib_ops/cuda/bert/dynamic_sparse_attention_prefill_int8_union.cuh"
 #include "core/common/safeint.h"
+#include "core/providers/cuda/cu_inc/pdl.cuh"
+#include "core/providers/cuda/cu_inc/programmatic_launch.cuh"
 #include "core/providers/cuda/cuda_common.h"
 
 // Include env_var_utils.h after cuda_common.h: the latter transitively pulls in provider_api.h,
@@ -330,6 +332,7 @@ __global__ void PrepareQueryKernel(const T* query,
                                    bool rotary_fp32 = false,
                                    bool norm_fp32 = false,
                                    const int64_t* active_rows = nullptr) {
+  onnxruntime::cuda::GridLaunchDependents();
   const int block = static_cast<int>(blockIdx.x);
   if (block >= block_count) {
     return;
@@ -402,6 +405,9 @@ __global__ void PrepareQueryKernel(const T* query,
       prepared_query[output_offset] = FromFloat<T>(result_f32);
     }
   }
+  // When this kernel overlaps the one that appends to the cache, it still ends after it, so that waiting for this
+  // kernel is enough. It reads nothing the other one writes.
+  onnxruntime::cuda::GridWait();
 }
 
 template <typename T>
@@ -443,6 +449,7 @@ __global__ void AppendKvKernel(const T* query,
                                int hot_capacity = 0,
                                bool rotary_fp32 = false,
                                bool norm_fp32 = false) {
+  onnxruntime::cuda::GridLaunchDependents();
   const int block = static_cast<int>(blockIdx.x);
   if (block >= block_count) {
     return;
@@ -1929,6 +1936,9 @@ __global__ void MergeGroupedDecodeDynamicSparseAttentionKernel(const float* part
                                                                dsa_prefill::DecodeSplitPlan plan = {},
                                                                int num_heads = 1,
                                                                const T* output_gate = nullptr) {
+  // The projection behind this kernel can load its weights while the attention kernel still runs.
+  onnxruntime::cuda::GridLaunchDependents();
+  onnxruntime::cuda::GridWait();
   const int query_block = static_cast<int>(blockIdx.x);
   if (query_block >= query_block_count) {
     return;
@@ -3878,6 +3888,7 @@ Status LaunchDynamicSparseAttention(
   const T* attn_fallback_key = nullptr;
   const T* attn_fallback_value = nullptr;
 
+  bool append_is_last = false;  // the last kernel launched so far appends to the cache
   if (use_hot_decode) {
     const DsaKvHotCacheMap& hc = *data.hot_cache;
     DsaKvHotResolveKernel<<<1, kDsaResolveThreads, 0, stream>>>(
@@ -3976,6 +3987,8 @@ Status LaunchDynamicSparseAttention(
         data.query_fp16, data.key_fp16, data.value_fp16, data.key_scale, data.value_scale,
         data.active_rows, nullptr, nullptr, nullptr, 0, data.rotary_fp32, data.norm_fp32);
     CUDA_RETURN_IF_ERROR(cudaGetLastError());
+    onnxruntime::cuda::StreamLaunchOrder::NoteBarrier(stream);  // a plain launch
+    append_is_last = true;
   }
 
   ORT_RETURN_IF_ERROR(CheckBlockCount(query_blocks, "attention"));
@@ -4127,16 +4140,27 @@ Status LaunchDynamicSparseAttention(
        (query_for_attn_fp16 != data.query_fp16) || !IsAligned(data.query, 16));
   const T* query_for_attn = need_prepare_query ? data.prepared_query : data.query;
   if (need_prepare_query) {
-    PrepareQueryKernel<<<static_cast<int>(query_blocks), threads, prepare_shared_bytes, stream>>>(
-        data.query, data.prepared_query, data.seqlens_k, data.position_ids,
-        data.cos_cache, data.sin_cache, data.q_norm_weight,
-        static_cast<int>(query_blocks), parameters.sequence_length, parameters.num_heads,
-        parameters.head_size,
-        parameters.is_packed_qkv ? packed_stride : parameters.query_hidden_size,
-        parameters.rotary_dim, parameters.rotary_max_position, parameters.rotary_offset,
-        parameters.rotary_interleaved, parameters.qk_norm_epsilon,
-        query_for_attn_fp16, data.query_fp16, data.rotary_fp32, data.norm_fp32, data.active_rows);
-    CUDA_RETURN_IF_ERROR(cudaGetLastError());
+    const auto prepare = [&](auto launch) {
+      return launch(data.query, data.prepared_query, data.seqlens_k, data.position_ids,
+                    data.cos_cache, data.sin_cache, data.q_norm_weight,
+                    static_cast<int>(query_blocks), parameters.sequence_length, parameters.num_heads,
+                    parameters.head_size,
+                    parameters.is_packed_qkv ? packed_stride : parameters.query_hidden_size,
+                    parameters.rotary_dim, parameters.rotary_max_position, parameters.rotary_offset,
+                    parameters.rotary_interleaved, parameters.qk_norm_epsilon,
+                    query_for_attn_fp16, data.query_fp16, data.rotary_fp32, data.norm_fp32, data.active_rows);
+    };
+    CUDA_RETURN_IF_ERROR(prepare([&](auto... args) -> cudaError_t {
+      if (append_is_last) {
+        // Everything in front of the append has finished when it starts, and the two kernels are independent.
+        static onnxruntime::cuda::CudaPerDeviceFlag prepare_sm90_image;
+        return onnxruntime::cuda::LaunchKernelPdl(prepare_sm90_image, PrepareQueryKernel<T>,
+                                                  dim3(static_cast<unsigned>(query_blocks)), dim3(threads),
+                                                  prepare_shared_bytes, stream, args...);
+      }
+      PrepareQueryKernel<T><<<static_cast<int>(query_blocks), threads, prepare_shared_bytes, stream>>>(args...);
+      return cudaGetLastError();
+    }));
   }
   if constexpr (std::is_same_v<T, __nv_bfloat16>) {
     if (!use_grouped_decode) {
@@ -4330,30 +4354,26 @@ Status LaunchDynamicSparseAttention(
       if constexpr (std::is_same_v<T, __nv_bfloat16>) {
         const dim3 grid(static_cast<unsigned>(parameters.batch_size * parameters.sequence_length),
                         static_cast<unsigned>(parameters.kv_num_heads), static_cast<unsigned>(split_count));
+        // Only the kernels that append to the cache and prepare the query can still run when this one starts.
+        static onnxruntime::cuda::CudaPerDeviceFlag attend_sm90_image;
+        const auto attend = [&](auto* kernel, size_t shared_bytes) {
+          return onnxruntime::cuda::LaunchKernelPdl(
+              attend_sm90_image, kernel, grid, dim3(dsa_prefill::kThreads), shared_bytes, stream, query_for_attn,
+              reinterpret_cast<const int8_t*>(attn_key), reinterpret_cast<const int8_t*>(attn_value),
+              data.selected_indices, data.selected_counts, data.seqlens_k, static_cast<__nv_bfloat16*>(nullptr),
+              partial_max, partial_sum, partial_output, split_count, parameters.sequence_length, parameters.num_heads,
+              parameters.kv_num_heads, parameters.cache_capacity, parameters.max_selected, parameters.scale,
+              data.key_scale, data.value_scale, query_for_attn_fp16, static_cast<const int32_t*>(attn_page_table),
+              attn_kv_stride, reinterpret_cast<const int8_t*>(attn_fallback_key),
+              reinterpret_cast<const int8_t*>(attn_fallback_value), static_cast<const __nv_bfloat16*>(nullptr),
+              dsa_prefill::InlineQPrepParams{}, data.active_rows, static_cast<const int32_t*>(nullptr), 0, 0);
+        };
         if (use_int8_tc_decode_two_buffer) {
-          dsa_prefill::DynamicSparseAttentionInt8TcKernel<true, true>
-              <<<grid, dsa_prefill::kThreads, dsa_prefill::kInt8SplitKTwoBufferSharedBytes, stream>>>(
-                  query_for_attn, reinterpret_cast<const int8_t*>(attn_key),
-                  reinterpret_cast<const int8_t*>(attn_value), data.selected_indices, data.selected_counts,
-                  data.seqlens_k, nullptr, partial_max, partial_sum, partial_output, split_count,
-                  parameters.sequence_length, parameters.num_heads, parameters.kv_num_heads, parameters.cache_capacity,
-                  parameters.max_selected, parameters.scale, data.key_scale, data.value_scale, query_for_attn_fp16,
-                  attn_page_table, attn_kv_stride,
-                  reinterpret_cast<const int8_t*>(attn_fallback_key),
-                  reinterpret_cast<const int8_t*>(attn_fallback_value),
-                  nullptr, dsa_prefill::InlineQPrepParams{}, data.active_rows);
+          CUDA_RETURN_IF_ERROR(attend(dsa_prefill::DynamicSparseAttentionInt8TcKernel<true, true>,
+                                      dsa_prefill::kInt8SplitKTwoBufferSharedBytes));
         } else {
-          dsa_prefill::DynamicSparseAttentionInt8TcKernel<true, false>
-              <<<grid, dsa_prefill::kThreads, dsa_prefill::kInt8SplitKSharedBytes, stream>>>(
-                  query_for_attn, reinterpret_cast<const int8_t*>(attn_key),
-                  reinterpret_cast<const int8_t*>(attn_value), data.selected_indices, data.selected_counts,
-                  data.seqlens_k, nullptr, partial_max, partial_sum, partial_output, split_count,
-                  parameters.sequence_length, parameters.num_heads, parameters.kv_num_heads, parameters.cache_capacity,
-                  parameters.max_selected, parameters.scale, data.key_scale, data.value_scale, query_for_attn_fp16,
-                  attn_page_table, attn_kv_stride,
-                  reinterpret_cast<const int8_t*>(attn_fallback_key),
-                  reinterpret_cast<const int8_t*>(attn_fallback_value),
-                  nullptr, dsa_prefill::InlineQPrepParams{}, data.active_rows);
+          CUDA_RETURN_IF_ERROR(attend(dsa_prefill::DynamicSparseAttentionInt8TcKernel<true, false>,
+                                      dsa_prefill::kInt8SplitKSharedBytes));
         }
       }
     } else if (use_fp16_tc_decode) {
@@ -4461,30 +4481,31 @@ Status LaunchDynamicSparseAttention(
     }
     CUDA_RETURN_IF_ERROR(cudaGetLastError());
 
+    static onnxruntime::cuda::CudaPerDeviceFlag merge_sm90_image;
+    const bool overlap_merge = merge_sm90_image.Get([](int device) {
+      return onnxruntime::cuda::DeviceRunsSm90Kernels(device, MergeGroupedDecodeDynamicSparseAttentionKernel<T, true>,
+                                                      MergeGroupedDecodeDynamicSparseAttentionKernel<T, false>);
+    });
     if (plan.enabled) {
       // The plan's kernels map rows and splits the same way; the shared-scale merge handles up to 64 splits.
-      MergeGroupedDecodeDynamicSparseAttentionKernel<T, true>
-          <<<static_cast<int>(query_blocks), threads, 0, stream>>>(
-              partial_max, partial_sum, partial_output, data.output,
-              static_cast<int>(query_blocks), split_count, parameters.head_size, data.active_rows, plan,
-              parameters.num_heads, data.output_gate);
+      CUDA_RETURN_IF_ERROR(onnxruntime::cuda::LaunchKernel(
+          MergeGroupedDecodeDynamicSparseAttentionKernel<T, true>, dim3(static_cast<unsigned>(query_blocks)),
+          dim3(threads), stream, overlap_merge, partial_max, partial_sum, partial_output, data.output,
+          static_cast<int>(query_blocks), split_count, parameters.head_size, data.active_rows, plan,
+          parameters.num_heads, data.output_gate));
     } else if (split_count <= 32) {
       static const int shared_scales =
           ParseEnvironmentVariableWithDefault<int>("ORT_DSA_SHARED_SCALE_MERGE", 1);
       ORT_ENFORCE(shared_scales == 0 || shared_scales == 1,
                   "ORT_DSA_SHARED_SCALE_MERGE must be 0 or 1.");
       const auto merge = [&](auto specialized) {
-        MergeGroupedDecodeDynamicSparseAttentionKernel<T, decltype(specialized)::value>
-            <<<static_cast<int>(query_blocks), threads, 0, stream>>>(
-                partial_max, partial_sum, partial_output, data.output,
-                static_cast<int>(query_blocks), split_count, parameters.head_size,
-                data.active_rows, dsa_prefill::DecodeSplitPlan{}, parameters.num_heads, data.output_gate);
+        return onnxruntime::cuda::LaunchKernel(
+            MergeGroupedDecodeDynamicSparseAttentionKernel<T, decltype(specialized)::value>,
+            dim3(static_cast<unsigned>(query_blocks)), dim3(threads), stream, overlap_merge, partial_max, partial_sum,
+            partial_output, data.output, static_cast<int>(query_blocks), split_count, parameters.head_size,
+            data.active_rows, dsa_prefill::DecodeSplitPlan{}, parameters.num_heads, data.output_gate);
       };
-      if (shared_scales) {
-        merge(std::true_type{});
-      } else {
-        merge(std::false_type{});
-      }
+      CUDA_RETURN_IF_ERROR(shared_scales ? merge(std::true_type{}) : merge(std::false_type{}));
     } else {
       const size_t merge_shared_bytes = static_cast<size_t>(threads) * sizeof(float);
       MergeDynamicSparseAttentionKernel<<<static_cast<int>(query_blocks), threads, merge_shared_bytes, stream>>>(

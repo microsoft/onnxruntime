@@ -759,6 +759,7 @@ struct QsaPackedProblem {
   float epsilon = 1.0e-6f;
   std::optional<float> scale;
   bool ascending_blocks = false;  // the selected blocks of a row are emitted in block order instead of score order
+  bool ascending_complete_rows = false;  // the same for the rows that keep all of their blocks
   int state_update_capacity = 0;
   std::vector<int32_t> state_update_capture_count;
   std::optional<int32_t> state_update_active;
@@ -942,7 +943,9 @@ void QsaPackedReference(const QsaPackedProblem& p, QsaPackedResult& out) {
       }
       std::vector<int> order = RankByScore(scores, visible_block_count);
       const int emitted_blocks = std::min(selected, visible_block_count);
-      if (p.ascending_blocks) std::sort(order.begin(), order.begin() + emitted_blocks);
+      if (p.ascending_blocks || (p.ascending_complete_rows && emitted_blocks == visible_block_count)) {
+        std::sort(order.begin(), order.begin() + emitted_blocks);
+      }
       int32_t* out_row = out.selected_indices.data() + static_cast<size_t>(token) * capacity;
       for (int rank = 0; rank < emitted_blocks; ++rank) {
         for (int t = 0; t < p.compress_ratio; ++t) {
@@ -1715,6 +1718,13 @@ TEST(PackedSparseAttentionIndexerTest, QsaHierarchicalPackedRowsWithLargeCapacit
   }
 }
 
+// The decode kernels for large states list the blocks of a row that keeps all of them (at most 512) without scores, in
+// block order. The tile-level merge scores every row.
+bool HasQsaCompleteRows(int state_capacity) {
+  return state_capacity >= 2048 &&
+         ParseEnvironmentVariableWithDefault<int>("ORT_PACKED_SPARSE_INDEXER_COMPACT_TOPK", 1) != 0;
+}
+
 TEST(PackedSparseAttentionIndexerTest, QsaHierarchicalMergeLevelsWithPartialGroups) {
   for (int capacity : {513, 1025, 2051, 4097}) {
     SCOPED_TRACE(capacity);
@@ -1729,6 +1739,7 @@ TEST(PackedSparseAttentionIndexerTest, QsaHierarchicalMergeLevelsWithPartialGrou
     problem.token_budget = 2048;
     problem.state_capacity = capacity;
     problem.max_position = capacity * 4 + 4;
+    problem.ascending_complete_rows = HasQsaCompleteRows(problem.state_capacity);
     problem = MakeQsaPackedProblem(std::move(problem));
     std::fill(problem.query.begin(), problem.query.end(), 1.0f);
     std::fill(problem.query_norm_weight.begin(), problem.query_norm_weight.end(), 1.0f);
@@ -1748,7 +1759,7 @@ TEST(PackedSparseAttentionIndexerTest, QsaHierarchicalMergeLevelsWithPartialGrou
 }
 
 TEST(PackedSparseAttentionIndexerTest, QsaHierarchicalScoringReusesKeysAcrossHeads) {
-  for (int live_blocks : {4095, 4096, 4097, 8191}) {
+  for (int live_blocks : {511, 512, 513, 4095, 4096, 4097, 8191}) {
     SCOPED_TRACE(live_blocks);
     QsaPackedProblem problem;
     problem.batch_size = 2;
@@ -1761,6 +1772,7 @@ TEST(PackedSparseAttentionIndexerTest, QsaHierarchicalScoringReusesKeysAcrossHea
     problem.token_budget = 2048;
     problem.state_capacity = 8193;
     problem.max_position = live_blocks * 4 + 4;
+    problem.ascending_complete_rows = HasQsaCompleteRows(problem.state_capacity);
     problem = MakeQsaPackedProblem(std::move(problem));
     std::fill(problem.query.begin(), problem.query.end(), 1.0f);
     std::fill(problem.query_norm_weight.begin(), problem.query_norm_weight.end(), 1.0f);
