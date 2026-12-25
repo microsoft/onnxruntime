@@ -356,12 +356,22 @@ std::unique_ptr<IExecutionProvider> WebGpuExecutionProviderWithOptions(const Con
 #if defined(ORT_USE_EP_API_ADAPTERS)
   ConfigOptions normalized_config_options{};
   const std::string prefix = OrtSessionOptions::GetProviderOptionPrefix(kWebGpuExecutionProvider);
+  bool has_preserve_device = false;
   for (const auto& [key, value] : config_options.GetConfigOptionsMap()) {
     std::string normalized_key = key;
     if (normalized_key.starts_with(prefix)) {
       normalized_key.erase(0, prefix.length());
     }
+    if (normalized_key == "preserveDevice") {
+      has_preserve_device = true;
+    }
     ORT_THROW_IF_ERROR(normalized_config_options.AddConfigEntry(normalized_key.c_str(), value.c_str()));
+  }
+  // Do not let test_main's default_ep_options keep a custom-option test's device alive (for
+  // example, maxStorageBuffersPerShaderStage=8 or validationMode=full), which would otherwise
+  // be inherited by subsequent tests that omit those options.
+  if (!has_preserve_device && !normalized_config_options.GetConfigOptionsMap().empty()) {
+    ORT_THROW_IF_ERROR(normalized_config_options.AddConfigEntry("preserveDevice", webgpu::options::kPreserveDevice_OFF));
   }
 
   // Return nullptr (rather than throwing) when the dynamic plugin EP is uninitialized.

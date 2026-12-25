@@ -367,7 +367,9 @@ jobs:
 
           # Retry once only when iOS 18.6 CoreSimulator wedges inside Detox's `simctl terminate`
           # setup call (hits Jest's 240s setupTimeout with SimError 405 / exit 149 before any
-          # test executes). Never retry actual test assertion failures.
+          # test executes). Match the failure code directly to the failed `simctl terminate`
+          # command block so unrelated setup failures (e.g., `simctl launch` failing after a
+          # successful `simctl terminate`) are never retried.
           for attempt in 1 2; do
             rm -rf "$results_xml" "$detox_log" "${{ github.workspace }}/js/react_native/e2e/artifacts"
             rc=0
@@ -380,7 +382,9 @@ jobs:
             if [ "$rc" -eq 0 ]; then
               exit 0
             fi
-            if [ "$attempt" -eq 1 ] && { [ ! -s "$results_xml" ] || grep -qE '<testsuites[^>]*tests="0"' "$results_xml"; } && grep -q "xcrun simctl terminate" "$detox_log" && grep -qE "code=405|code=149" "$detox_log"; then
+            if [ "$attempt" -eq 1 ] && \
+               { [ ! -s "$results_xml" ] || grep -qE '<testsuites[^>]*tests="0"' "$results_xml"; } && \
+               perl -0777 -ne 'exit(m{child-process:EXEC_FAIL[^\n]*xcrun simctl terminate(?:[^\n]*(?:com\.apple\.CoreSimulator\.SimError,\s*code=405|\(code=149\))|[^\n]*\n(?:(?![^\n]*child-process:EXEC_(?:CMD|TRY|SUCCESS|FAIL))[^\n]*\n){0,5}(?![^\n]*child-process:EXEC_(?:CMD|TRY|SUCCESS|FAIL))[^\n]*(?:com\.apple\.CoreSimulator\.SimError,\s*code=405|xcrun simctl terminate[^\n]*\(code=149\)))} ? 0 : 1)' "$detox_log"; then
               echo "::warning::Detox iOS setup hung in simctl terminate (CoreSimulator SimError 405); restarting CoreSimulator and retrying once..."
               perl -e 'alarm 30; exec @ARGV' xcrun simctl shutdown "$device_id" || true
               killall -9 com.apple.CoreSimulator.CoreSimulatorService 2>/dev/null || true

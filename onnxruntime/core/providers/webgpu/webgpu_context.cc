@@ -1835,32 +1835,153 @@ bool ClockCalibrationMatches(const std::optional<OrtWebGpuClockCalibrationCallba
   return lhs->version == rhs->version && lhs->callback == rhs->callback && lhs->user_data == rhs->user_data;
 }
 
+bool BufferCacheEntryCompatible(const WebGpuBufferCacheConfig::ConfigEntry& cached,
+                                const WebGpuBufferCacheConfig::ConfigEntry& requested,
+                                const WebGpuBufferCacheConfig::ConfigEntry& default_entry) {
+  const bool specified = requested.explicitly_set ||
+                         requested.mode != default_entry.mode ||
+                         requested.config_string != default_entry.config_string;
+  return !specified || (cached.mode == requested.mode && cached.config_string == requested.config_string);
+}
+
 bool CanReuseIdleDefaultContext(const WebGpuContextConfig& cached, const WebGpuContextConfig& requested) {
+  static const WebGpuContextConfig kDefaults{};
+
+  // When a subsequent session omits an option on an idle preserved default context, keep the
+  // preserved context's existing setting (matching main's reuse behavior so caller-owned GPU
+  // buffers created on the preserved device stay valid across sequential sessions). Recreate
+  // only when the next session explicitly specifies a conflicting setting (or when a direct
+  // WebGpuContextConfig caller overrides a field away from its default value).
+  const bool validation_mode_specified =
+      requested.validation_mode_explicitly_set || requested.validation_mode != kDefaults.validation_mode;
+  const bool enable_robustness_specified =
+      requested.enable_robustness_explicitly_set || requested.enable_robustness != kDefaults.enable_robustness;
+  const bool weight_load_acceleration_specified =
+      requested.weight_load_acceleration_mode_explicitly_set ||
+      requested.weight_load_acceleration_mode != kDefaults.weight_load_acceleration_mode;
+  const bool max_num_pending_dispatches_specified =
+      requested.max_num_pending_dispatches_explicitly_set ||
+      requested.max_num_pending_dispatches != kDefaults.max_num_pending_dispatches;
+  const bool max_storage_buffer_binding_size_specified =
+      requested.max_storage_buffer_binding_size_explicitly_set ||
+      requested.max_storage_buffer_binding_size != kDefaults.max_storage_buffer_binding_size;
+  const bool max_storage_buffers_per_shader_stage_specified =
+      requested.max_storage_buffers_per_shader_stage_explicitly_set ||
+      requested.max_storage_buffers_per_shader_stage != kDefaults.max_storage_buffers_per_shader_stage;
+  const bool power_preference_specified =
+      requested.power_preference_explicitly_set || requested.power_preference != kDefaults.power_preference;
+  const bool backend_type_specified =
+      requested.backend_type_explicitly_set || requested.backend_type != kDefaults.backend_type;
+
+  // Test-only limit hooks are internal-only and must match exactly (including clearing back to 0).
   return cached.compile_only == requested.compile_only &&
-         cached.validation_mode == requested.validation_mode &&
-         cached.validation_mode_explicitly_set == requested.validation_mode_explicitly_set &&
-         cached.enable_robustness == requested.enable_robustness &&
-         cached.enable_robustness_explicitly_set == requested.enable_robustness_explicitly_set &&
-         cached.weight_load_acceleration_mode == requested.weight_load_acceleration_mode &&
-         cached.max_num_pending_dispatches == requested.max_num_pending_dispatches &&
-         cached.max_storage_buffer_binding_size == requested.max_storage_buffer_binding_size &&
+         (!validation_mode_specified ||
+          (cached.validation_mode == requested.validation_mode &&
+           cached.validation_mode_explicitly_set == requested.validation_mode_explicitly_set)) &&
+         (!enable_robustness_specified || cached.enable_robustness == requested.enable_robustness) &&
+         (!weight_load_acceleration_specified ||
+          cached.weight_load_acceleration_mode == requested.weight_load_acceleration_mode) &&
+         (!max_num_pending_dispatches_specified ||
+          cached.max_num_pending_dispatches == requested.max_num_pending_dispatches) &&
+         (!max_storage_buffer_binding_size_specified ||
+          cached.max_storage_buffer_binding_size == requested.max_storage_buffer_binding_size) &&
          cached.test_only_max_storage_buffer_binding_size == requested.test_only_max_storage_buffer_binding_size &&
          cached.test_only_max_compute_workgroups_per_dimension ==
              requested.test_only_max_compute_workgroups_per_dimension &&
          cached.test_only_max_compute_workgroup_size_x == requested.test_only_max_compute_workgroup_size_x &&
          cached.test_only_max_compute_invocations_per_workgroup ==
              requested.test_only_max_compute_invocations_per_workgroup &&
-         cached.max_storage_buffers_per_shader_stage == requested.max_storage_buffers_per_shader_stage &&
-         cached.buffer_cache_config == requested.buffer_cache_config &&
-         cached.adapter_index == requested.adapter_index &&
-         cached.power_preference == requested.power_preference &&
-         cached.backend_type == requested.backend_type &&
+         (!max_storage_buffers_per_shader_stage_specified ||
+          cached.max_storage_buffers_per_shader_stage == requested.max_storage_buffers_per_shader_stage) &&
+         BufferCacheEntryCompatible(cached.buffer_cache_config.storage, requested.buffer_cache_config.storage,
+                                    kDefaults.buffer_cache_config.storage) &&
+         BufferCacheEntryCompatible(cached.buffer_cache_config.uniform, requested.buffer_cache_config.uniform,
+                                    kDefaults.buffer_cache_config.uniform) &&
+         BufferCacheEntryCompatible(cached.buffer_cache_config.query_resolve,
+                                    requested.buffer_cache_config.query_resolve,
+                                    kDefaults.buffer_cache_config.query_resolve) &&
+         BufferCacheEntryCompatible(cached.buffer_cache_config.default_entry,
+                                    requested.buffer_cache_config.default_entry,
+                                    kDefaults.buffer_cache_config.default_entry) &&
+         (!requested.adapter_index.has_value() || cached.adapter_index == requested.adapter_index) &&
+         (!power_preference_specified || cached.power_preference == requested.power_preference) &&
+         (!backend_type_specified || cached.backend_type == requested.backend_type) &&
          ClockCalibrationMatches(cached.clock_calibration, requested.clock_calibration)
 #if !defined(__wasm__)
          && ((!requested.dawn_cache_interface_explicitly_set && requested.dawn_cache_interface == nullptr) ||
              cached.dawn_cache_interface == requested.dawn_cache_interface)
 #endif
       ;
+}
+
+WebGpuContextConfig MergeOmittedIdleContextConfig(const WebGpuContextConfig& cached,
+                                                  const WebGpuContextConfig& requested) {
+  static const WebGpuContextConfig kDefaults{};
+  WebGpuContextConfig merged = requested;
+
+  if (!requested.validation_mode_explicitly_set && requested.validation_mode == kDefaults.validation_mode) {
+    merged.validation_mode = cached.validation_mode;
+    merged.validation_mode_explicitly_set = cached.validation_mode_explicitly_set;
+  }
+  if (!requested.enable_robustness_explicitly_set && requested.enable_robustness == kDefaults.enable_robustness) {
+    merged.enable_robustness = cached.enable_robustness;
+    merged.enable_robustness_explicitly_set = cached.enable_robustness_explicitly_set;
+  }
+  if (!requested.weight_load_acceleration_mode_explicitly_set &&
+      requested.weight_load_acceleration_mode == kDefaults.weight_load_acceleration_mode) {
+    merged.weight_load_acceleration_mode = cached.weight_load_acceleration_mode;
+    merged.weight_load_acceleration_mode_explicitly_set = cached.weight_load_acceleration_mode_explicitly_set;
+  }
+  if (!requested.max_num_pending_dispatches_explicitly_set &&
+      requested.max_num_pending_dispatches == kDefaults.max_num_pending_dispatches) {
+    merged.max_num_pending_dispatches = cached.max_num_pending_dispatches;
+    merged.max_num_pending_dispatches_explicitly_set = cached.max_num_pending_dispatches_explicitly_set;
+  }
+  if (!requested.max_storage_buffer_binding_size_explicitly_set &&
+      requested.max_storage_buffer_binding_size == kDefaults.max_storage_buffer_binding_size) {
+    merged.max_storage_buffer_binding_size = cached.max_storage_buffer_binding_size;
+    merged.max_storage_buffer_binding_size_explicitly_set = cached.max_storage_buffer_binding_size_explicitly_set;
+  }
+  if (!requested.max_storage_buffers_per_shader_stage_explicitly_set &&
+      requested.max_storage_buffers_per_shader_stage == kDefaults.max_storage_buffers_per_shader_stage) {
+    merged.max_storage_buffers_per_shader_stage = cached.max_storage_buffers_per_shader_stage;
+    merged.max_storage_buffers_per_shader_stage_explicitly_set =
+        cached.max_storage_buffers_per_shader_stage_explicitly_set;
+  }
+  auto merge_cache_entry = [](WebGpuBufferCacheConfig::ConfigEntry& target,
+                              const WebGpuBufferCacheConfig::ConfigEntry& prev,
+                              const WebGpuBufferCacheConfig::ConfigEntry& def) {
+    if (!target.explicitly_set && target.mode == def.mode && target.config_string == def.config_string) {
+      target = prev;
+    }
+  };
+  merge_cache_entry(merged.buffer_cache_config.storage, cached.buffer_cache_config.storage,
+                    kDefaults.buffer_cache_config.storage);
+  merge_cache_entry(merged.buffer_cache_config.uniform, cached.buffer_cache_config.uniform,
+                    kDefaults.buffer_cache_config.uniform);
+  merge_cache_entry(merged.buffer_cache_config.query_resolve, cached.buffer_cache_config.query_resolve,
+                    kDefaults.buffer_cache_config.query_resolve);
+  merge_cache_entry(merged.buffer_cache_config.default_entry, cached.buffer_cache_config.default_entry,
+                    kDefaults.buffer_cache_config.default_entry);
+
+  if (!requested.adapter_index.has_value()) {
+    merged.adapter_index = cached.adapter_index;
+  }
+  if (!requested.power_preference_explicitly_set && requested.power_preference == kDefaults.power_preference) {
+    merged.power_preference = cached.power_preference;
+    merged.power_preference_explicitly_set = cached.power_preference_explicitly_set;
+  }
+  if (!requested.backend_type_explicitly_set && requested.backend_type == kDefaults.backend_type) {
+    merged.backend_type = cached.backend_type;
+    merged.backend_type_explicitly_set = cached.backend_type_explicitly_set;
+  }
+#if !defined(__wasm__)
+  if (!requested.dawn_cache_interface_explicitly_set && requested.dawn_cache_interface == nullptr) {
+    merged.dawn_cache_interface = cached.dawn_cache_interface;
+    merged.dawn_cache_interface_explicitly_set = cached.dawn_cache_interface_explicitly_set;
+  }
+#endif
+  return merged;
 }
 
 }  // namespace
@@ -1940,8 +2061,8 @@ WebGpuContext& WebGpuContextFactory::CreateContextImpl(const WebGpuContextConfig
   // silently inherit a mismatched or unhealthy context.
   if (it != contexts_->end() && context_id == 0 && it->second.ref_count == 0) {
     // An idle context 0 can only remain in contexts_ when preserve_device_ is already true;
-    // keep it preserved on matching reuse (even if a subsequent caller omits preserveDevice)
-    // and recreate it if creation-time options differ or the device was lost/errored.
+    // keep it preserved on compatible reuse (including when a subsequent caller omits options)
+    // and recreate it only when explicitly requested options conflict or the device was lost/errored.
     const bool device_healthy = !it->second.context->HasDevice() || it->second.context->CheckDeviceStatus().IsOK();
     const bool config_matches = retain_existing || CanReuseIdleDefaultContext(it->second.creation_config, config);
     if (!config_matches || !device_healthy) {
@@ -1949,11 +2070,14 @@ WebGpuContext& WebGpuContextFactory::CreateContextImpl(const WebGpuContextConfig
         // Shared allocator recovery keeps the existing context's creation-time configuration
         // (adapter selection, cache interface, limits, validation mode, preserve_device, etc.).
         effective_config = it->second.creation_config;
+      } else if (config_matches) {
+        // Same logical context recovering from device loss/error: preserve omitted options.
+        effective_config = MergeOmittedIdleContextConfig(it->second.creation_config, config);
       } else {
 #if !defined(__wasm__)
-        // Preserve documented dawnCacheInterface omission inheritance across recreation of an idle
-        // default context; an explicit "0" (dawn_cache_interface_explicitly_set == true) still
-        // disables caching.
+        // Replacing the context due to an explicit config mismatch starts cleanly from `config`
+        // (avoiding sticky un-clearable limits/selectors from the discarded context), while still
+        // preserving documented dawnCacheInterface omission inheritance; explicit "0" disables it.
         if (!effective_config.dawn_cache_interface_explicitly_set &&
             effective_config.dawn_cache_interface == nullptr &&
             it->second.dawn_cache_interface != nullptr) {
@@ -1963,6 +2087,10 @@ WebGpuContext& WebGpuContextFactory::CreateContextImpl(const WebGpuContextConfig
       }
       contexts_->erase(it);
       it = contexts_->end();
+    } else if (!retain_existing) {
+      // Populate omitted options from the reused context's creation_config so post-lookup
+      // checks/warnings in Initialize() do not treat omitted defaults as conflicting overrides.
+      effective_config = MergeOmittedIdleContextConfig(it->second.creation_config, config);
     }
   }
 

@@ -3517,6 +3517,72 @@ TEST(WebGpuContextTest, PreservedDefaultContextReusesMatchingConfigAndRecreatesO
       EXPECT_EQ(webgpu::WebGpuContextFactory::GetContext(0).Device().Get(), first_device.Get());
     }
 
+    // Reusing an idle preserved context when a later session omits options (e.g.,
+    // storageBufferCacheMode=disabled in session 1, omitted in session 2) must keep the
+    // preserved device so caller-owned GPUBuffers created on session 1's device stay valid
+    // in session 2 without Dawn validation errors.
+    {
+      ConfigOptions cache_disabled_options;
+      ASSERT_STATUS_OK(cache_disabled_options.AddConfigEntry(kPreserveDevice, kPreserveDevice_ON));
+      ASSERT_STATUS_OK(cache_disabled_options.AddConfigEntry(kValidationMode, kValidationMode_full));
+      ASSERT_STATUS_OK(cache_disabled_options.AddConfigEntry(kStorageBufferCacheMode, kBufferCacheMode_Disabled));
+
+      wgpu::Device cache_disabled_device;
+      wgpu::Buffer caller_buffer;
+      const std::array<uint32_t, 4> expected_values{11u, 22u, 33u, 44u};
+      {
+        auto ep1 = WebGpuProviderFactoryCreator::Create(cache_disabled_options)->CreateProvider();
+        ASSERT_NE(ep1, nullptr);
+        auto& ctx1 = webgpu::WebGpuContextFactory::GetContext(0);
+        cache_disabled_device = ctx1.Device();
+        ASSERT_NE(cache_disabled_device.Get(), nullptr);
+
+        wgpu::BufferDescriptor buf_desc{};
+        buf_desc.size = sizeof(expected_values);
+        buf_desc.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopySrc | wgpu::BufferUsage::CopyDst;
+        caller_buffer = cache_disabled_device.CreateBuffer(&buf_desc);
+        ASSERT_NE(caller_buffer.Get(), nullptr);
+        cache_disabled_device.GetQueue().WriteBuffer(caller_buffer, 0, expected_values.data(), sizeof(expected_values));
+      }
+
+      // Session 2 omits storageBufferCacheMode (and validationMode); it must reuse session 1's
+      // preserved device so commands encoded against caller_buffer succeed under Full validation.
+      {
+        ConfigOptions omitted_options;
+        auto ep2 = WebGpuProviderFactoryCreator::Create(omitted_options)->CreateProvider();
+        ASSERT_NE(ep2, nullptr);
+        auto& ctx2 = webgpu::WebGpuContextFactory::GetContext(0);
+        EXPECT_EQ(ctx2.Device().Get(), cache_disabled_device.Get());
+        EXPECT_EQ(ctx2.ValidationMode(), webgpu::ValidationMode::Full);
+
+        const auto actual_values = ReadBufferWithExternalCommandEncoder<4>(ctx2, caller_buffer.Get());
+        EXPECT_EQ(actual_values, expected_values);
+      }
+
+      // Explicitly specifying the default storageBufferCacheMode=bucket must recreate the idle
+      // preserved context rather than reusing the storageBufferCacheMode=disabled device, and
+      // must start from default validationMode instead of leaking session 1's ValidationMode::Full.
+      {
+        ConfigOptions explicit_bucket_options;
+        ASSERT_STATUS_OK(explicit_bucket_options.AddConfigEntry(kPreserveDevice, kPreserveDevice_ON));
+        ASSERT_STATUS_OK(explicit_bucket_options.AddConfigEntry(kStorageBufferCacheMode, kBufferCacheMode_Bucket));
+        auto ep3 = WebGpuProviderFactoryCreator::Create(explicit_bucket_options)->CreateProvider();
+        ASSERT_NE(ep3, nullptr);
+        const auto& ctx3 = webgpu::WebGpuContextFactory::GetContext(0);
+        EXPECT_NE(ctx3.Device().Get(), cache_disabled_device.Get());
+        EXPECT_EQ(ctx3.ValidationMode(), webgpu::WebGpuContextConfig{}.validation_mode);
+      }
+
+      caller_buffer = nullptr;
+      cache_disabled_device = nullptr;
+
+      // Restore base_options context (ValidationMode::Basic) for the recovery checks below.
+      auto restore_ep = WebGpuProviderFactoryCreator::Create(base_options)->CreateProvider();
+      ASSERT_NE(restore_ep, nullptr);
+      first_device = webgpu::WebGpuContextFactory::GetContext(0).Device();
+      ASSERT_NE(first_device.Get(), nullptr);
+    }
+
     // Idle preserved context whose Dawn device was lost/destroyed must be recreated even when
     // creation-time config matches.
     first_device.Destroy();
@@ -3651,11 +3717,9 @@ TEST(WebGpuContextTest, PreservedDefaultContextReusesMatchingConfigAndRecreatesO
       cache.store = [](const void*, size_t, const void*, size_t, void* userdata) noexcept {
         static_cast<CacheProbe*>(userdata)->store_calls.fetch_add(1, std::memory_order_relaxed);
       };
-#if !GTEST_HAS_DEATH_TEST
-      // Ensure a preserved context referencing stack-local `cache` cannot survive an early
-      // assertion failure on platforms where RunWithFreshDefaultContext runs in-process.
+      // Ensure a preserved context referencing stack-local `cache` is always cleaned up before
+      // `cache` goes out of scope (including on early assertion failure).
       auto cleanup_cache_context = gsl::finally([]() { webgpu::WebGpuContextFactory::Cleanup(); });
-#endif
 
       auto compile_tiny_pipeline = [](wgpu::Device device) {
         wgpu::ShaderSourceWGSL wgsl{};

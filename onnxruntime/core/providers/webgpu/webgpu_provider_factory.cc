@@ -277,6 +277,11 @@ WebGpuContextConfig ParseWebGpuContextConfig(
 
   config.weight_load_acceleration_mode =
       weight_load_acceleration_mode;
+  {
+    std::string weight_load_acceleration_str;
+    config.weight_load_acceleration_mode_explicitly_set =
+        config_options.TryGetConfigEntry(kWeightLoadAcceleration, weight_load_acceleration_str);
+  }
 
   if (std::string context_id_str;
       config_options.TryGetConfigEntry(kDeviceId, context_id_str)) {
@@ -418,6 +423,7 @@ WebGpuContextConfig ParseWebGpuContextConfig(
 
   std::string max_storage_buffer_binding_size_str;
   if (config_options.TryGetConfigEntry(kMaxStorageBufferBindingSize, max_storage_buffer_binding_size_str)) {
+    config.max_storage_buffer_binding_size_explicitly_set = true;
     ORT_ENFORCE(
         std::errc{} == std::from_chars(
                            max_storage_buffer_binding_size_str.data(),
@@ -430,6 +436,7 @@ WebGpuContextConfig ParseWebGpuContextConfig(
   std::string max_storage_buffers_per_shader_stage_str;
   if (config_options.TryGetConfigEntry(kMaxStorageBuffersPerShaderStage,
                                        max_storage_buffers_per_shader_stage_str)) {
+    config.max_storage_buffers_per_shader_stage_explicitly_set = true;
     ORT_ENFORCE(
         std::errc{} == std::from_chars(
                            max_storage_buffers_per_shader_stage_str.data(),
@@ -446,6 +453,7 @@ WebGpuContextConfig ParseWebGpuContextConfig(
   if (config_options.TryGetConfigEntry(
           kMaxNumPendingDispatches,
           max_num_pending_dispatches_str)) {
+    config.max_num_pending_dispatches_explicitly_set = true;
     ORT_ENFORCE(
         std::errc{} ==
             std::from_chars(
@@ -483,17 +491,18 @@ WebGpuContextConfig ParseWebGpuContextConfig(
 
   // buffer cache modes
   auto parse_buffer_cache_mode = [&config_options](const std::string& config_entry_str,
-                                                   BufferCacheMode& value) -> void {
+                                                   WebGpuBufferCacheConfig::ConfigEntry& entry) -> void {
     std::string buffer_cache_mode_str;
     if (config_options.TryGetConfigEntry(config_entry_str, buffer_cache_mode_str)) {
+      entry.explicitly_set = true;
       if (buffer_cache_mode_str == kBufferCacheMode_Disabled) {
-        value = BufferCacheMode::Disabled;
+        entry.mode = BufferCacheMode::Disabled;
       } else if (buffer_cache_mode_str == kBufferCacheMode_LazyRelease) {
-        value = BufferCacheMode::LazyRelease;
+        entry.mode = BufferCacheMode::LazyRelease;
       } else if (buffer_cache_mode_str == kBufferCacheMode_Simple) {
-        value = BufferCacheMode::Simple;
+        entry.mode = BufferCacheMode::Simple;
       } else if (buffer_cache_mode_str == kBufferCacheMode_Bucket) {
-        value = BufferCacheMode::Bucket;
+        entry.mode = BufferCacheMode::Bucket;
       } else {
         ORT_THROW("Invalid buffer cache mode: ", buffer_cache_mode_str);
       }
@@ -501,14 +510,15 @@ WebGpuContextConfig ParseWebGpuContextConfig(
   };
 
   WebGpuBufferCacheConfig& buffer_cache_config = config.buffer_cache_config;
-  parse_buffer_cache_mode(kStorageBufferCacheMode, buffer_cache_config.storage.mode);
-  parse_buffer_cache_mode(kUniformBufferCacheMode, buffer_cache_config.uniform.mode);
-  parse_buffer_cache_mode(kQueryResolveBufferCacheMode, buffer_cache_config.query_resolve.mode);
-  parse_buffer_cache_mode(kDefaultBufferCacheMode, buffer_cache_config.default_entry.mode);
+  parse_buffer_cache_mode(kStorageBufferCacheMode, buffer_cache_config.storage);
+  parse_buffer_cache_mode(kUniformBufferCacheMode, buffer_cache_config.uniform);
+  parse_buffer_cache_mode(kQueryResolveBufferCacheMode, buffer_cache_config.query_resolve);
+  parse_buffer_cache_mode(kDefaultBufferCacheMode, buffer_cache_config.default_entry);
 
   // power preference
   if (std::string power_preference_str;
       config_options.TryGetConfigEntry(kPowerPreference, power_preference_str)) {
+    config.power_preference_explicitly_set = true;
     if (power_preference_str == kPowerPreference_HighPerformance) {
       config.power_preference = static_cast<int>(WGPUPowerPreference_HighPerformance);
     } else if (power_preference_str == kPowerPreference_LowPower) {
@@ -521,6 +531,7 @@ WebGpuContextConfig ParseWebGpuContextConfig(
   // backend type
   if (std::string backend_type_str;
       config_options.TryGetConfigEntry(kDawnBackendType, backend_type_str)) {
+    config.backend_type_explicitly_set = true;
     if (backend_type_str == kDawnBackendType_D3D12) {
       config.backend_type = static_cast<int>(WGPUBackendType_D3D12);
     } else if (backend_type_str == kDawnBackendType_Vulkan) {
