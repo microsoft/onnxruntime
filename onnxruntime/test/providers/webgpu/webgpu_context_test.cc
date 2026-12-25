@@ -3532,28 +3532,70 @@ TEST(WebGpuContextTest, PreservedDefaultContextReusesMatchingConfigAndRecreatesO
     }
 
     // Idle preserved context with an uncaptured device error must also be recreated when acquired
-    // via allocator DefaultContext().
+    // via allocator DefaultContext(), preserving the original creation-time configuration.
     recovered_device.InjectError(wgpu::ErrorType::Validation, "idle-preserved-uncaptured-error");
     wgpu::Device default_context_device;
     {
       auto& allocator_context = webgpu::WebGpuContextFactory::DefaultContext();
+      auto release_allocator_context = gsl::finally([]() { webgpu::WebGpuContextFactory::ReleaseContext(0); });
       default_context_device = allocator_context.Device();
       EXPECT_NE(default_context_device.Get(), nullptr);
       EXPECT_NE(default_context_device.Get(), recovered_device.Get());
+      EXPECT_EQ(allocator_context.ValidationMode(), webgpu::ValidationMode::Basic);
       EXPECT_EQ(allocator_context.Instance().WaitAny(default_context_device.GetLostFuture(), 0),
                 wgpu::WaitStatus::TimedOut);
-      webgpu::WebGpuContextFactory::ReleaseContext(0);
     }
 
-    // Re-establish an idle preserved context so the mismatch test below verifies recreating an
-    // existing idle preserved context (DefaultContext() creates a non-preserved context).
+    // Because DefaultContext() recovered from creation_config (which had preserveDevice=1),
+    // a subsequent matching session reuses the recovered device.
     wgpu::Device preserved_before_mismatch;
     {
       auto preserved_ep = WebGpuProviderFactoryCreator::Create(base_options)->CreateProvider();
       ASSERT_NE(preserved_ep, nullptr);
       preserved_before_mismatch = webgpu::WebGpuContextFactory::GetContext(0).Device();
       ASSERT_NE(preserved_before_mismatch.Get(), nullptr);
+      EXPECT_EQ(preserved_before_mismatch.Get(), default_context_device.Get());
     }
+
+#if !defined(__wasm__) && !defined(USE_EXTERNAL_DAWN)
+    // Shared allocator recovery of an idle preserved context with explicit adapterIndex must
+    // preserve that adapter selection so a later session requesting the same adapterIndex does
+    // not fail the active-context selector check while the allocator retains context 0.
+    {
+      ConfigOptions adapter_options = base_options;
+      ASSERT_STATUS_OK(adapter_options.AddConfigEntry(kAdapterIndex, "0"));
+
+      wgpu::Device lost_adapter_device;
+      {
+        auto adapter_ep = WebGpuProviderFactoryCreator::Create(adapter_options)->CreateProvider();
+        ASSERT_NE(adapter_ep, nullptr);
+        lost_adapter_device = webgpu::WebGpuContextFactory::GetContext(0).Device();
+        ASSERT_NE(lost_adapter_device.Get(), nullptr);
+      }
+
+      lost_adapter_device.Destroy();
+      wgpu::Device recovered_adapter_device;
+      {
+        auto& allocator_context = webgpu::WebGpuContextFactory::DefaultContext();
+        auto release_allocator_context = gsl::finally([]() { webgpu::WebGpuContextFactory::ReleaseContext(0); });
+        recovered_adapter_device = allocator_context.Device();
+        ASSERT_NE(recovered_adapter_device.Get(), nullptr);
+        EXPECT_NE(recovered_adapter_device.Get(), lost_adapter_device.Get());
+        EXPECT_EQ(allocator_context.Instance().WaitAny(recovered_adapter_device.GetLostFuture(), 0),
+                  wgpu::WaitStatus::TimedOut);
+
+        // While the shared allocator still retains context 0, a new session requesting
+        // adapterIndex=0 must succeed and share the recovered device.
+        auto followup_ep = WebGpuProviderFactoryCreator::Create(adapter_options)->CreateProvider();
+        ASSERT_NE(followup_ep, nullptr);
+        EXPECT_EQ(webgpu::WebGpuContextFactory::GetContext(0).Device().Get(), recovered_adapter_device.Get());
+      }
+
+      preserved_before_mismatch = recovered_adapter_device;
+      recovered_adapter_device = nullptr;
+      lost_adapter_device = nullptr;
+    }
+#endif
 
     // Idle preserved context with a different creation-time limit/mode must be recreated.
     {

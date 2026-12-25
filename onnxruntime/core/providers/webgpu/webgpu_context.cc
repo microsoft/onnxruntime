@@ -1942,19 +1942,25 @@ WebGpuContext& WebGpuContextFactory::CreateContextImpl(const WebGpuContextConfig
     // An idle context 0 can only remain in contexts_ when preserve_device_ is already true;
     // keep it preserved on matching reuse (even if a subsequent caller omits preserveDevice)
     // and recreate it if creation-time options differ or the device was lost/errored.
-    const bool config_matches = CanReuseIdleDefaultContext(it->second.creation_config, config);
     const bool device_healthy = !it->second.context->HasDevice() || it->second.context->CheckDeviceStatus().IsOK();
+    const bool config_matches = retain_existing || CanReuseIdleDefaultContext(it->second.creation_config, config);
     if (!config_matches || !device_healthy) {
+      if (retain_existing) {
+        // Shared allocator recovery keeps the existing context's creation-time configuration
+        // (adapter selection, cache interface, limits, validation mode, preserve_device, etc.).
+        effective_config = it->second.creation_config;
+      } else {
 #if !defined(__wasm__)
-      // Preserve documented dawnCacheInterface omission inheritance across recreation of an idle
-      // default context; an explicit "0" (dawn_cache_interface_explicitly_set == true) still
-      // disables caching.
-      if (!effective_config.dawn_cache_interface_explicitly_set &&
-          effective_config.dawn_cache_interface == nullptr &&
-          it->second.dawn_cache_interface != nullptr) {
-        effective_config.dawn_cache_interface = it->second.dawn_cache_interface;
-      }
+        // Preserve documented dawnCacheInterface omission inheritance across recreation of an idle
+        // default context; an explicit "0" (dawn_cache_interface_explicitly_set == true) still
+        // disables caching.
+        if (!effective_config.dawn_cache_interface_explicitly_set &&
+            effective_config.dawn_cache_interface == nullptr &&
+            it->second.dawn_cache_interface != nullptr) {
+          effective_config.dawn_cache_interface = it->second.dawn_cache_interface;
+        }
 #endif
+      }
       contexts_->erase(it);
       it = contexts_->end();
     }
