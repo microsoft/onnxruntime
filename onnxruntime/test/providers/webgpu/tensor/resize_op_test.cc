@@ -351,6 +351,52 @@ TEST(ResizeOpTest, WebGpu_NearestModesAndLayouts_Int32) {
   TestNearestResizeInt32();
 }
 
+TEST(ResizeOpTest, WebGpu_Nearest5D_PowerOfTwoShift) {
+  auto webgpu_ep = DefaultWebGpuExecutionProvider();
+  if (!webgpu_ep) {
+    GTEST_SKIP() << "WebGPU execution provider is not available.";
+  }
+  SessionOptions options;
+  ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+
+  const std::vector<int64_t> x_dims{1, 2, 3, 4, 4};
+  const std::vector<int64_t> y_dims{1, 4, 3, 8, 16};
+  const std::vector<int> shifts{0, 1, 0, 1, 2};
+  const auto product = [](const std::vector<int64_t>& dims) {
+    size_t size = 1;
+    for (int64_t dim : dims) size *= static_cast<size_t>(dim);
+    return size;
+  };
+  std::vector<float> x(product(x_dims));
+  for (size_t i = 0; i < x.size(); ++i) {
+    x[i] = static_cast<float>(static_cast<int>(i % 23) - 11);
+  }
+  std::vector<float> y(product(y_dims));
+  for (size_t i = 0; i < y.size(); ++i) {
+    int64_t rem = static_cast<int64_t>(i);
+    int64_t in_coords[5];
+    for (int axis = 4; axis >= 0; --axis) {
+      in_coords[axis] = (rem % y_dims[axis]) >> shifts[axis];
+      rem /= y_dims[axis];
+    }
+    int64_t in_index = 0;
+    for (int axis = 0; axis < 5; ++axis) {
+      in_index = in_index * x_dims[axis] + in_coords[axis];
+    }
+    y[i] = x[static_cast<size_t>(in_index)];
+  }
+  OpTester test("Resize", 19);
+  test.AddAttribute<std::string>("mode", "nearest");
+  test.AddAttribute<std::string>("coordinate_transformation_mode", "asymmetric");
+  test.AddAttribute<std::string>("nearest_mode", "floor");
+  test.AddInput<float>("X", x_dims, x);
+  test.AddInput<float>("roi", {0}, {});
+  test.AddInput<float>("scales", {5}, {1.f, 2.f, 1.f, 2.f, 4.f}, true);
+  test.AddOutput<float>("Y", y_dims, y);
+  test.SetOutputAbsErr("Y", 1e-4f);
+  test.Config(options).ConfigEp(std::move(webgpu_ep)).RunWithConfig();
+}
+
 TEST(ResizeOpTest, WebGpu_NearestPowerOfTwoShiftRequiresMatchingDimensions) {
   uint32_t shift = 0;
   EXPECT_TRUE(webgpu::CalcPowerOfTwoShift(1.0f, 7, 7, shift));

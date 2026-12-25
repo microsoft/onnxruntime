@@ -200,29 +200,24 @@ Status ResizeNearestProgram::GenerateShaderCode(ShaderHelper& shader) const {
                                                                       ShaderUsage::UseShapeAndStride);
 
   if (integer_asymmetric_floor_) {
-    std::stringstream body;
-    body << shader.GuardAgainstOutOfBoundsWorkgroupSizes("uniforms.output_size")
-         << "  let output_indices = " << output.OffsetToIndices("global_idx") << ";\n"
-         << "  var input_index = u32(0);\n";
+    shader.MainFunctionBody() << shader.GuardAgainstOutOfBoundsWorkgroupSizes("uniforms.output_size")
+                              << "  let output_indices = " << output.OffsetToIndices("global_idx") << ";\n"
+                              << "  var input_index = u32(0);\n";
     for (int32_t axis = 0; axis < rank_; ++axis) {
       const std::string shift = GetElementAt("uniforms.scale_shifts", axis, rank_);
-      const std::string input_dim = GetElementAt("uniforms.input_shape", axis, rank_);
-      body << "  {\n"
-           << "    var output_coord = " << output.IndicesGet("output_indices", axis) << ";\n"
-           << "    let shift = " << shift << ";\n"
-           << "    if (shift != 0u) {\n"
-           << "      output_coord = min(output_coord >> shift, " << input_dim << " - 1u);\n"
-           << "    }\n";
+      shader.MainFunctionBody()
+          << "  {\n"
+          << "    let output_coord = " << output.IndicesGet("output_indices", axis) << ";\n";
       if (axis + 1 == rank_) {
-        body << "    input_index += output_coord;\n";
+        shader.MainFunctionBody() << "    input_index += output_coord >> " << shift << ";\n";
       } else {
-        body << "    input_index += output_coord * "
-             << GetElementAt("uniforms.input_stride", axis, rank_ - 1) << ";\n";
+        shader.MainFunctionBody() << "    input_index += (output_coord >> " << shift << ") * "
+                                  << GetElementAt("uniforms.input_stride", axis, rank_ - 1) << ";\n";
       }
-      body << "  }\n";
+      shader.MainFunctionBody() << "  }\n";
     }
-    body << "  " << output.SetByOffset("global_idx", input.GetByOffset("input_index")) << ";\n";
-    shader.MainFunctionBody() << body.str();
+    shader.MainFunctionBody()
+        << "  " << output.SetByOffset("global_idx", input.GetByOffset("input_index")) << "\n";
     return Status::OK();
   }
 
