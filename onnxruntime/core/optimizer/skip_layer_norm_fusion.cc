@@ -200,8 +200,7 @@ Status SkipLayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_le
     if (is_simplified) {
       // SkipSimplifiedLayerNormalization uses one type for its inputs and outputs, and only the normalized output
       // of SimplifiedLayerNormalization is carried over.
-      if (ln_node.InputDefs()[0]->TypeAsProto()->tensor_type().elem_type() !=
-              ln_node.OutputDefs()[0]->TypeAsProto()->tensor_type().elem_type() ||
+      if (ln_node.InputDefs()[0]->Type() != ln_node.OutputDefs()[0]->Type() ||
           (ln_node.OutputDefs().size() > 1 && ln_node.OutputDefs()[1]->Exists())) {
         continue;
       }

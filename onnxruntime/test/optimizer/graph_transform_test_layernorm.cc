@@ -1108,20 +1108,21 @@ TEST_F(GraphTransformationTests, SimplifiedLayerNormWithCastsFusionTest) {
   ASSERT_TRUE(op_to_count["SimplifiedLayerNormalization"] == 0);
 }
 
-TEST_F(GraphTransformationTests, SimplifiedLayerNormWithCastsFusionTestCudaEp) {
+static void TestSimplifiedLayerNormWithCastsFusionForGpuEp(const std::string& provider,
+                                                           const logging::Logger& logger) {
   constexpr const ORTCHAR_T* model_uri = MODEL_FOLDER "fusion/simplified_layer_norm_with_casts.onnx";
   std::shared_ptr<Model> p_model;
-  ASSERT_STATUS_OK(Model::Load(model_uri, p_model, nullptr, *logger_));
+  ASSERT_STATUS_OK(Model::Load(model_uri, p_model, nullptr, logger));
   Graph& graph = p_model->MainGraph();
   for (auto& node : graph.Nodes()) {
-    node.SetExecutionProviderType(kCudaExecutionProvider);
+    node.SetExecutionProviderType(provider);
   }
 
   InlinedHashSet<std::string_view> compatible_eps;
   onnxruntime::GraphTransformerManager graph_transformation_mgr{5};
   ASSERT_STATUS_OK(graph_transformation_mgr.Register(std::make_unique<SimplifiedLayerNormFusion>(compatible_eps),
                                                      TransformerLevel::Level2));
-  ASSERT_STATUS_OK(graph_transformation_mgr.ApplyTransformers(graph, TransformerLevel::Level2, *logger_));
+  ASSERT_STATUS_OK(graph_transformation_mgr.ApplyTransformers(graph, TransformerLevel::Level2, logger));
 
   std::map<std::string, int> op_to_count = CountOpsInGraph(graph);
   ASSERT_TRUE(op_to_count["Div"] == 0);
@@ -1147,6 +1148,14 @@ TEST_F(GraphTransformationTests, SimplifiedLayerNormWithCastsFusionTestCudaEp) {
       EXPECT_TRUE(false) << "Unexpected node " << node.Name();
     }
   }
+}
+
+TEST_F(GraphTransformationTests, SimplifiedLayerNormWithCastsFusionTestCudaEp) {
+  TestSimplifiedLayerNormWithCastsFusionForGpuEp(kCudaExecutionProvider, *logger_);
+}
+
+TEST_F(GraphTransformationTests, SimplifiedLayerNormWithCastsFusionTestWebGpuEp) {
+  TestSimplifiedLayerNormWithCastsFusionForGpuEp(kWebGpuExecutionProvider, *logger_);
 }
 
 static void TestGQAFusion(const std::basic_string<ORTCHAR_T>& file_path, int matmulnbits_count, int matmul_count,
@@ -1890,6 +1899,26 @@ TEST_F(GraphTransformationTests, SimplifiedLayerNormFusionWebGpuBroadcastScaleNo
       TransformerLevel::Level2, 1, pre_graph_checker, post_graph_checker));
 }
 
+// The decomposed graph returns an empty tensor, but the CPU SimplifiedLayerNormalization kernel rejects a zero-sized
+// normalized extent.
+TEST_F(GraphTransformationTests, SimplifiedLayerNormFusionZeroNormalizedDimension) {
+  auto build_test_case = [](ModelTestBuilder& builder) {
+    auto* input = builder.MakeInput<float>(std::vector<int64_t>{1, 4, 0}, std::vector<float>{});
+    auto* scale = builder.MakeInitializer<float>({0}, std::vector<float>{});
+    AddDecomposedRmsNorm(builder, input, scale, builder.MakeScalarInitializer<float>(2.0f),
+                         builder.MakeScalarInitializer<float>(1e-5f));
+  };
+
+  auto check_graph = [](InferenceSessionWrapper& session) {
+    auto op_to_count = CountOpsInGraph(session.GetGraph());
+    EXPECT_EQ(op_to_count["SimplifiedLayerNormalization"], 0);
+    EXPECT_EQ(op_to_count["Pow"], 1);
+  };
+
+  TransformerTester(build_test_case, check_graph, TransformerLevel::Default, TransformerLevel::Level2, 21, 1e-5, 1e-5,
+                    std::make_unique<SimplifiedLayerNormFusion>(InlinedHashSet<std::string_view>{}));
+}
+
 // SimplifiedLayerNormalization forms that SkipSimplifiedLayerNormalization cannot express.
 TEST_F(GraphTransformationTests, SkipSimplifiedLayerNormFusionUnsupportedNormNoFusion) {
   struct TestCase {
@@ -1955,12 +1984,14 @@ TEST_F(GraphTransformationTests, SkipSimplifiedLayerNormFusionGammaDependsOnResi
 
 // The DML and JS kernels do not read SkipSimplifiedLayerNormalization's bias, so its Add stays outside the fused node.
 TEST_F(GraphTransformationTests, SkipSimplifiedLayerNormFusionBiasByProvider) {
-  auto build_test_case = [](ModelTestBuilder& builder) {
+  std::string bias_name;
+  auto build_test_case = [&bias_name](ModelTestBuilder& builder) {
     constexpr int64_t hidden_size = 8;
     auto* input = builder.MakeInput<MLFloat16>({{1, 4, hidden_size}});
     auto* skip = builder.MakeInput<MLFloat16>({{1, 4, hidden_size}});
     auto* bias =
         builder.MakeInitializer<MLFloat16>({hidden_size}, std::vector<MLFloat16>(hidden_size, MLFloat16(0.5f)));
+    bias_name = bias->Name();
     auto* gamma =
         builder.MakeInitializer<MLFloat16>({hidden_size}, std::vector<MLFloat16>(hidden_size, MLFloat16(1.0f)));
     auto* biased = builder.MakeIntermediate();
@@ -1979,10 +2010,16 @@ TEST_F(GraphTransformationTests, SkipSimplifiedLayerNormFusionBiasByProvider) {
       return Status::OK();
     };
 
-    auto post_graph_checker = [fuses_bias](Graph& graph) {
+    auto post_graph_checker = [fuses_bias, &bias_name](Graph& graph) {
       auto op_to_count = CountOpsInGraph(graph);
       TEST_RETURN_IF_NOT(op_to_count["com.microsoft.SkipSimplifiedLayerNormalization"] == 1);
       TEST_RETURN_IF_NOT(op_to_count["Add"] == (fuses_bias ? 0 : 1));
+      for (const Node& node : graph.Nodes()) {
+        if (node.OpType() == "SkipSimplifiedLayerNormalization") {
+          TEST_RETURN_IF_NOT(node.InputDefs().size() == (fuses_bias ? 4u : 3u));
+          TEST_RETURN_IF_NOT(!fuses_bias || node.InputDefs()[3]->Name() == bias_name);
+        }
+      }
       return Status::OK();
     };
 
