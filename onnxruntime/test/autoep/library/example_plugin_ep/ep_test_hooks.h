@@ -31,6 +31,10 @@ inline constexpr const char* kExampleEpTestWeightlessDropInitializers =
     "ep.example_ep.test_weightless_drop_initializers";
 
 extern "C" {
+EXPORT_SYMBOL uint64_t ExampleEpTestHooks_GetEpCacheOutstandingBufferCount();
+EXPORT_SYMBOL void ExampleEpTestHooks_ResetEpCacheCounts();
+EXPORT_SYMBOL uint64_t ExampleEpTestHooks_GetEpCachePlanCreatedCount();
+EXPORT_SYMBOL uint64_t ExampleEpTestHooks_GetEpCachePlanReusedCount();
 EXPORT_SYMBOL void ExampleEpTestHooks_ResetSyncCount();
 EXPORT_SYMBOL uint64_t ExampleEpTestHooks_GetSyncCount();
 EXPORT_SYMBOL void ExampleEpTestHooks_ResetPreallocatedOutputQuery();
@@ -65,3 +69,7 @@ void RecordEnableWeightlessEpContextNodesOption(int value);
 void RecordSavedInitializer();
 void RecordWeightlessSourceModelBuffer(const void* data, size_t length);
 const char* GetLegacyWeightlessSupportMetadata();
+void RecordEpCachePlanCreated();
+void RecordEpCachePlanReused();
+void RecordEpCacheBufferAllocated();
+void RecordEpCacheBufferFreed();
