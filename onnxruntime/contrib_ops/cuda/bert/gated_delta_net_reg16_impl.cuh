@@ -821,14 +821,7 @@ inline bool Reg16KernelImageReady() {
 inline bool CanUseReg16Split(const Descriptor& desc, const Plan& plan, const VariantPack<__nv_bfloat16>& pack) {
   static const bool enabled = onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_GDN_REG16_PREFILL", 1) != 0;
   if (!enabled) return false;
-  if (desc.bf16_precision != Bf16Precision::kBf16) return false;
-  if (desc.update_rule != UpdateRule::kGatedDelta || desc.decay_per_key_dim) return false;
-  if (desc.head_size_qk != kS || desc.head_size_v != kS) return false;
-  if (desc.num_heads_q != desc.num_heads_k || desc.num_heads_k <= 0 || desc.num_heads_v <= 0) return false;
-  if (desc.num_heads_v % desc.num_heads_k != 0) return false;
-  const int g = desc.num_heads_v / desc.num_heads_k;
-  if (g < 1 || g > 4) return false;
-  if (desc.sm_major < 8 || pack.workspace == nullptr) return false;
+  if (!Reg16SplitSupports(desc) || pack.workspace == nullptr) return false;
   if ((reinterpret_cast<uintptr_t>(pack.value) & 15u) != 0 ||
       (reinterpret_cast<uintptr_t>(pack.workspace) & 15u) != 0 ||
       (reinterpret_cast<uintptr_t>(pack.output) & 3u) != 0) {

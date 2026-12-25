@@ -4238,6 +4238,51 @@ TEST(GatedDeltaNetPlanTest, AutomaticSelectionKeepsTheFusedEngine) {
   EXPECT_EQ(gdn::SelectPlan(forced, 232448).engine, gdn::Engine::kChunked);
 }
 
+// On Hopper only the BF16 Reg16 split kernels beat the fused engine at every head count, so automatic selection must
+// pick the split exactly where they serve the call.
+TEST(GatedDeltaNetPlanTest, HopperAutoSelectsTheSplitEngineOnlyForReg16Kernels) {
+  namespace gdn = onnxruntime::contrib::cuda::gated_delta_net;
+  gdn::Descriptor base{};
+  base.total_tokens = 1024;
+  base.batch = 1;
+  base.num_heads_q = 16;
+  base.num_heads_k = 16;
+  base.num_heads_v = 64;
+  base.head_size_qk = 128;
+  base.head_size_v = 128;
+  base.io_type = gdn::IoType::kBFloat16;
+  base.bf16_precision = gdn::Bf16Precision::kBf16;
+  base.sm_major = 9;
+
+  auto engine_with = [&base](auto&& change) {
+    gdn::Descriptor d = base;
+    change(d);
+    return gdn::SelectPlan(d, 232448).engine;
+  };
+
+  EXPECT_EQ(engine_with([](gdn::Descriptor&) {}), gdn::Engine::kChunkedSplit);
+  EXPECT_EQ(engine_with([](gdn::Descriptor& d) { d.batch = 2; d.num_heads_v = 32; d.total_tokens = 2048; }),
+            gdn::Engine::kChunkedSplit);
+
+  // Short rows, more than 64 (batch x value-head) scans, and an explicit request keep the fused engine.
+  EXPECT_EQ(engine_with([](gdn::Descriptor& d) { d.total_tokens = 1023; }), gdn::Engine::kChunked);
+  EXPECT_EQ(engine_with([](gdn::Descriptor& d) { d.batch = 2; d.total_tokens = 2048; }), gdn::Engine::kChunked);
+  EXPECT_EQ(engine_with([](gdn::Descriptor& d) { d.preferred_engine = gdn::Engine::kChunked; }),
+            gdn::Engine::kChunked);
+
+  // Everything the Reg16 kernels do not implement would run on the slower generic split.
+  EXPECT_EQ(engine_with([](gdn::Descriptor& d) { d.bf16_precision = gdn::Bf16Precision::kFp32; }),
+            gdn::Engine::kChunked);
+  EXPECT_EQ(engine_with([](gdn::Descriptor& d) { d.bf16_precision = gdn::Bf16Precision::kFp16; }),
+            gdn::Engine::kChunked);
+  EXPECT_EQ(engine_with([](gdn::Descriptor& d) { d.io_type = gdn::IoType::kFloat16; }), gdn::Engine::kChunked);
+  EXPECT_EQ(engine_with([](gdn::Descriptor& d) { d.update_rule = gdn::UpdateRule::kDelta; }), gdn::Engine::kChunked);
+  EXPECT_EQ(engine_with([](gdn::Descriptor& d) { d.num_heads_q = d.num_heads_k = 8; }), gdn::Engine::kChunked);
+
+  // Data-center Ampere keeps the fused engine for the same call.
+  EXPECT_EQ(engine_with([](gdn::Descriptor& d) { d.sm_major = 8; }), gdn::Engine::kChunked);
+}
+
 // The split engine's whole point is that its scan can be narrow: the state-independent work
 // has been hoisted into the prepare launch, so every one of the scan's GEMMs scales with the
 // v-block. Two CTAs of it must therefore fit an SM, and the workspace must stay bounded no

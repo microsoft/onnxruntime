@@ -118,6 +118,17 @@ struct Plan {
   const char* reject_reason = nullptr;
 };
 
+// Whether the register-resident BF16 split kernels (gated_delta_net_reg16_impl.cuh) implement this descriptor. The
+// launcher additionally needs an aligned workspace and an SM80+ kernel image, and otherwise runs the generic split.
+inline bool Reg16SplitSupports(const Descriptor& desc) {
+  return desc.io_type == IoType::kBFloat16 && desc.bf16_precision == Bf16Precision::kBf16 &&
+         desc.update_rule == UpdateRule::kGatedDelta && !desc.decay_per_key_dim &&
+         desc.head_size_qk == 128 && desc.head_size_v == 128 &&
+         desc.num_heads_q == desc.num_heads_k && desc.num_heads_k > 0 && desc.num_heads_v > 0 &&
+         desc.num_heads_v % desc.num_heads_k == 0 && desc.num_heads_v / desc.num_heads_k <= 4 &&
+         desc.sm_major >= 8;
+}
+
 // The analog of cudnn's heuristic mode A. Pure arithmetic on the descriptor and the
 // device limits, so it is defined here: tests can then exercise the architecture-dependent
 // choices -- notably the consumer-Blackwell shared-memory budget -- without linking the
@@ -289,14 +300,17 @@ inline Plan SelectPlan(const Descriptor& desc, size_t smem_per_block_optin) {
     // and cutting the scan's per-chunk serial dependency chain by >2x for long small-batch prefills.
     // Keep SM121 (integrated LPDDR5X) on the fused SMEM chunked path to avoid workspace traffic.
     // Ada (SM 8.9, 99 KB opt-in smem, 128 SMs) fits the same tiles and gains the same prepare parallelism.
+    // Hopper (SM 9.x, 227 KB opt-in smem) fits the fused BT=64 tiles, which the generic split does not beat once its
+    // scan puts two CTAs on an SM (batch x heads > 32). Only the BF16 Reg16 split kernels win over the whole range.
     const int64_t longest_seq = (desc.total_tokens + batch - 1) / batch;
     const bool is_sm120_discrete =
         (desc.sm_major == 12 && desc.sm_minor == 0) || (desc.sm_major == 8 && desc.sm_minor == 9);
-    const bool auto_split_sm120 = desc.preferred_engine == Engine::kAuto &&
-                                  is_sm120_discrete &&
-                                  longest_seq >= 1024 &&
-                                  batch * desc.num_heads_v <= 64;
-    const bool want_split = desc.preferred_engine == Engine::kChunkedSplit || auto_split_sm120;
+    const bool split_is_faster = is_sm120_discrete || (desc.sm_major == 9 && Reg16SplitSupports(desc));
+    const bool auto_split = desc.preferred_engine == Engine::kAuto &&
+                            split_is_faster &&
+                            longest_seq >= 1024 &&
+                            batch * desc.num_heads_v <= 64;
+    const bool want_split = desc.preferred_engine == Engine::kChunkedSplit || auto_split;
     if (want_split) {
       const int bt_candidates[2] = {64, 32};
       for (int bt : bt_candidates) {
