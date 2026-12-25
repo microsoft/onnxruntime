@@ -202,7 +202,10 @@ if (ONNX_CUSTOM_PROTOC_EXECUTABLE)
                         "but protoc executable was not found there.")
   endif()
 
-  set(protobuf_BUILD_PROTOC_BINARIES OFF CACHE BOOL "Build protoc" FORCE)
+  # A normal variable rather than a cache entry, so that protoc is built again once a later configuration of this build
+  # directory stops selecting a prebuilt protoc (for example when AddressSanitizer is turned off). Protobuf's option()
+  # honors it under policy CMP0077.
+  set(protobuf_BUILD_PROTOC_BINARIES OFF)
 endif()
 
 #Here we support two build mode:

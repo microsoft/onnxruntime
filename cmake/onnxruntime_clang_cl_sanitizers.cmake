@@ -34,10 +34,21 @@ function(onnxruntime_configure_clang_cl_address_sanitizer)
     message(FATAL_ERROR "clang-cl AddressSanitizer builds support only Windows x64 targets.")
   endif()
   # The static CRT needs a different runtime recipe for each LLVM version (LLVM 20 removed the static ASan runtime that
-  # older releases use with it), so only the dynamic CRT is supported.
-  if (CMAKE_MSVC_RUNTIME_LIBRARY AND NOT CMAKE_MSVC_RUNTIME_LIBRARY MATCHES "DLL")
+  # older releases use with it), so only the dynamic CRT is supported. The supported values all end in "DLL".
+  if (CMAKE_MSVC_RUNTIME_LIBRARY AND NOT CMAKE_MSVC_RUNTIME_LIBRARY MATCHES "DLL$")
     message(FATAL_ERROR "clang-cl AddressSanitizer builds require the dynamic MSVC runtime "
                         "(CMAKE_MSVC_RUNTIME_LIBRARY is '${CMAKE_MSVC_RUNTIME_LIBRARY}').")
+  endif()
+  # clang-cl rejects AddressSanitizer with the debug CRT. Multi-config generators still list a Debug configuration,
+  # where clang-cl reports the conflict on the first compile.
+  get_property(is_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+  if (NOT is_multi_config AND CMAKE_BUILD_TYPE STREQUAL "Debug")
+    message(FATAL_ERROR "clang-cl AddressSanitizer builds do not support the Debug configuration, which uses the debug "
+                        "CRT. Use RelWithDebInfo.")
+  endif()
+  # vcpkg's AddressSanitizer triplets build the dependencies with MSVC's AddressSanitizer runtime.
+  if (onnxruntime_USE_VCPKG)
+    message(FATAL_ERROR "clang-cl AddressSanitizer builds do not support onnxruntime_USE_VCPKG.")
   endif()
 
   onnxruntime_get_clang_cl_runtime_dir(clang_runtime_dir)
@@ -61,38 +72,47 @@ function(onnxruntime_configure_clang_cl_address_sanitizer)
   add_link_options("${native_runtime_dir}\\clang_rt.asan_dynamic-x86_64.lib"
                    "/INCLUDE:__asan_seh_interceptor"
                    "/WHOLEARCHIVE:${native_runtime_dir}\\clang_rt.asan_dynamic_runtime_thunk-x86_64.lib"
-                   "/INFERASANLIBS:NO")
+                   "/INFERASANLIBS:NO"
+                   "/INCREMENTAL:NO")
 
   set_property(GLOBAL PROPERTY onnxruntime_CLANG_CL_ASAN_RUNTIME_DLL
                "${clang_runtime_dir}/clang_rt.asan_dynamic-x86_64.dll")
-  cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL _onnxruntime_copy_clang_cl_asan_runtime_dll)
+  cmake_language(DEFER CALL _onnxruntime_copy_clang_cl_asan_runtime_dll)
+endfunction()
+
+function(_onnxruntime_get_targets_recursive directory result_var)
+  get_property(targets DIRECTORY "${directory}" PROPERTY BUILDSYSTEM_TARGETS)
+  get_property(subdirectories DIRECTORY "${directory}" PROPERTY SUBDIRECTORIES)
+  foreach(subdirectory IN LISTS subdirectories)
+    _onnxruntime_get_targets_recursive("${subdirectory}" subdirectory_targets)
+    list(APPEND targets ${subdirectory_targets})
+  endforeach()
+  set(${result_var} "${targets}" PARENT_SCOPE)
 endfunction()
 
 # Instrumented binaries load clang_rt.asan_dynamic-x86_64.dll. Without a copy next to them, the loader takes MSVC's ASan
 # runtime DLL of the same name from PATH, which lacks entry points that they import, and shows an error dialog that
-# blocks unattended test runs. Some test executables have their own output directories, so copy it next to every
-# ONNX Runtime executable and DLL once all targets exist. A single target does the copies so that concurrently built
-# projects do not write the same file.
+# blocks unattended test runs. Some test executables have their own output directories, and dependencies such as
+# FlatBuffers build instrumented executables, so copy it next to every executable and DLL once all targets exist. A
+# single target does the copies so that concurrently built projects do not write the same file.
 function(_onnxruntime_copy_clang_cl_asan_runtime_dll)
   get_property(runtime_dll GLOBAL PROPERTY onnxruntime_CLANG_CL_ASAN_RUNTIME_DLL)
-  get_property(targets DIRECTORY "${CMAKE_SOURCE_DIR}" PROPERTY BUILDSYSTEM_TARGETS)
+  _onnxruntime_get_targets_recursive("${CMAKE_CURRENT_SOURCE_DIR}" targets)
   set(copy_commands "")
-  set(executables "")
+  set(binary_targets "")
   foreach(target IN LISTS targets)
     get_target_property(target_type ${target} TYPE)
     if (target_type MATCHES "^(EXECUTABLE|SHARED_LIBRARY|MODULE_LIBRARY)$")
       list(APPEND copy_commands
            COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:${target}>"
            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${runtime_dll}" "$<TARGET_FILE_DIR:${target}>")
-      if (target_type STREQUAL "EXECUTABLE")
-        list(APPEND executables ${target})
-      endif()
+      list(APPEND binary_targets ${target})
     endif()
   endforeach()
   add_custom_target(onnxruntime_clang_cl_asan_runtime ALL ${copy_commands} VERBATIM)
-  # $<TARGET_FILE_DIR> adds no dependencies, so the copies can run before the binaries are built. Executables depend on
-  # them in case the build runs one.
-  foreach(executable IN LISTS executables)
-    add_dependencies(${executable} onnxruntime_clang_cl_asan_runtime)
+  # $<TARGET_FILE_DIR> adds no dependencies. Make each binary depend on the copies so that building only some targets
+  # still deploys the runtime next to them.
+  foreach(binary_target IN LISTS binary_targets)
+    add_dependencies(${binary_target} onnxruntime_clang_cl_asan_runtime)
   endforeach()
 endfunction()

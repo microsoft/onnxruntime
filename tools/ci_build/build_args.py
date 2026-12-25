@@ -271,7 +271,8 @@ def add_debugging_sanitizer_args(parser: argparse.ArgumentParser) -> None:
         "--enable_address_sanitizer",
         action="store_true",
         help="Enable Address Sanitizer (ASan) (Linux/macOS/Windows). With --use_clang_cl, requires a non-Debug "
-        "configuration and the dynamic MSVC runtime, and does not support --use_vcpkg.",
+        "configuration and the dynamic MSVC runtime, and does not support --use_vcpkg or the Python, Java and Node.js "
+        "bindings.",
     )
 
 

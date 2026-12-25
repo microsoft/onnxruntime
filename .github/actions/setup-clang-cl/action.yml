@@ -79,7 +79,7 @@ runs:
 
         Write-Host "Downloading $url"
         $ProgressPreference = 'SilentlyContinue'  # The progress bar slows Invoke-WebRequest down considerably.
-        Invoke-WebRequest -Uri $url -OutFile $archive
+        Invoke-WebRequest -Uri $url -OutFile $archive -MaximumRetryCount 3 -RetryIntervalSec 10
         $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
         if ($hash -ne $env:LLVM_SHA256) { throw "SHA-256 of $archiveName is $hash, expected $env:LLVM_SHA256." }
 

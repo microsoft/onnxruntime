@@ -152,6 +152,22 @@ class BuildArgsTest(unittest.TestCase):
             with self.subTest(arguments=arguments), mock.patch("sys.stderr"), self.assertRaises(SystemExit):
                 self._parse_clang_cl("--enable_address_sanitizer", *arguments)
 
+    def test_clang_cl_address_sanitizer_rejects_bindings_that_relocate_dlls(self):
+        for binding in ("--build_wheel", "--enable_pybind", "--build_java", "--build_nodejs"):
+            args = self._parse_clang_cl("--enable_address_sanitizer", "--config", "RelWithDebInfo", binding)
+            with (
+                self.subTest(binding=binding),
+                mock.patch.object(build, "parse_arguments", return_value=args),
+                mock.patch.object(build, "is_windows", return_value=True),
+                mock.patch.object(build, "is_linux", return_value=False),
+                mock.patch.object(build, "is_macOS", return_value=False),
+                mock.patch.object(build, "generate_build_tree") as configure,
+                mock.patch("sys.stdout"),
+                self.assertRaisesRegex(build.BuildError, "does not support the Python, Java or Node.js bindings"),
+            ):
+                build.main()
+            configure.assert_not_called()
+
     def _generate_windows_build_tree(self, *arguments: str) -> list[str]:
         args = self._parse(
             "--cmake_generator", "Visual Studio 17 2022", *arguments, platform_name="windows", machine="AMD64"
