@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import hashlib
 import json
 import os
@@ -32,6 +33,16 @@ sys.path.insert(0, os.path.join(REPO_DIR, "tools", "python"))
 import util.android as android  # noqa: E402
 from build_args import parse_arguments  # noqa: E402
 from build_tool_info import get_tool_info  # noqa: E402
+from test_resume import (  # noqa: E402
+    append_github_summary,
+    is_resume_disabled,
+    load_resume_state,
+    make_empty_state,
+    run_ctest_with_resume,
+    run_nodejs_tests_with_resume,
+    run_pybind_step_with_resume,
+    save_resume_state,
+)
 from util import (  # noqa: E402
     generate_android_triplets,
     generate_linux_triplets,
@@ -1886,7 +1897,17 @@ def run_ios_tests(args, source_dir, config, cwd):
         )
 
 
-def run_onnxruntime_tests(args, source_dir, ctest_path, build_dir, configs):
+def run_onnxruntime_tests(
+    args,
+    source_dir,
+    ctest_path,
+    build_dir,
+    configs,
+    *,
+    prior_resume_state=None,
+    new_resume_state=None,
+    resume_summary_lines=None,
+):
     for config in configs:
         log.info("Running tests for %s configuration", config)
         cwd = get_config_build_dir(build_dir, config)
@@ -1915,6 +1936,22 @@ def run_onnxruntime_tests(args, source_dir, ctest_path, build_dir, configs):
             for exe in executables:
                 test_output = f"--gtest_output=xml:{cwd}/{exe}.{config}.results.xml"
                 run_subprocess([os.path.join(cwd, exe), test_output], cwd=cwd, dll_path=dll_path)
+        elif new_resume_state is not None:
+            num_parallel_jobs = number_of_test_parallel_jobs(args)
+            passed, summary = run_ctest_with_resume(
+                ctest_path=ctest_path,
+                config=config,
+                cwd=cwd,
+                timeout=args.ctest_timeout,
+                parallel_jobs=num_parallel_jobs,
+                dll_path=dll_path,
+                prior_state=prior_resume_state,
+                new_state=new_resume_state,
+            )
+            if resume_summary_lines is not None:
+                resume_summary_lines.extend(summary)
+            if not passed:
+                raise BuildError(f"CTest failed for configuration {config}")
         else:
             num_parallel_jobs = number_of_test_parallel_jobs(args)
             ctest_cmd = [
@@ -1940,6 +1977,42 @@ def run_onnxruntime_tests(args, source_dir, ctest_path, build_dir, configs):
 
             if is_windows():
                 cwd = os.path.join(cwd, config)
+
+            def _run_pybind_test(
+                step_id,
+                cmd,
+                *,
+                step_cwd=cwd,
+                step_python_path=None,
+                step_env=None,
+                is_pytest=False,
+                _config=config,
+                _dll_path=dll_path,
+            ):
+                if new_resume_state is not None:
+                    ok = run_pybind_step_with_resume(
+                        config=_config,
+                        step_id=step_id,
+                        cmd=cmd,
+                        cwd=step_cwd,
+                        dll_path=_dll_path,
+                        python_path=step_python_path,
+                        extra_env=step_env,
+                        prior_state=prior_resume_state,
+                        new_state=new_resume_state,
+                        summary_lines=resume_summary_lines,
+                        is_pytest=is_pytest,
+                    )
+                    if not ok:
+                        raise BuildError(f"Pybind test '{step_id}' failed for configuration {_config}")
+                else:
+                    run_subprocess(
+                        cmd,
+                        cwd=step_cwd,
+                        dll_path=_dll_path,
+                        python_path=step_python_path,
+                        env=step_env,
+                    )
 
             if not args.skip_pip_install and args.enable_transformers_tool_test and not args.disable_contrib_ops:
                 # PyTorch is required for transformers tests, and optional for some python tests.
@@ -1968,28 +2041,27 @@ def run_onnxruntime_tests(args, source_dir, ctest_path, build_dir, configs):
                     python_path=python_path,
                 )
 
-            run_subprocess(
-                [sys.executable, "onnxruntime_test_python.py"], cwd=cwd, dll_path=dll_path, python_path=python_path
+            _run_pybind_test(
+                "onnxruntime_test_python", [sys.executable, "onnxruntime_test_python.py"], step_python_path=python_path
             )
-            run_subprocess(
+            _run_pybind_test(
+                "onnxruntime_test_python_fpa_intb_tune",
                 [sys.executable, "onnxruntime_test_python_fpa_intb_tune.py"],
-                cwd=cwd,
-                dll_path=dll_path,
-                python_path=python_path,
+                step_python_path=python_path,
             )
 
             if not args.disable_contrib_ops:
                 log.info("Testing KV cache format graph variants")
-                run_subprocess(
+                _run_pybind_test(
+                    "onnxruntime_test_python_kv_cache_format_variant",
                     [sys.executable, "onnxruntime_test_python_kv_cache_format_variant.py"],
-                    cwd=cwd,
-                    dll_path=dll_path,
-                    python_path=python_path,
+                    step_python_path=python_path,
                 )
 
             if not args.disable_contrib_ops:
                 log.info("Testing QMoE expert distribution analysis")
-                run_subprocess(
+                _run_pybind_test(
+                    "test_qmoe_expert_distribution",
                     [
                         sys.executable,
                         os.path.join(
@@ -2000,51 +2072,81 @@ def run_onnxruntime_tests(args, source_dir, ctest_path, build_dir, configs):
                             "test_qmoe_expert_distribution.py",
                         ),
                     ],
-                    cwd=cwd,
-                    dll_path=dll_path,
-                    python_path=python_path,
+                    step_python_path=python_path,
                 )
 
             log.info("Testing Global Thread Pool feature")
-            run_subprocess([sys.executable, "onnxruntime_test_python_global_threadpool.py"], cwd=cwd, dll_path=dll_path)
+            _run_pybind_test(
+                "onnxruntime_test_python_global_threadpool",
+                [sys.executable, "onnxruntime_test_python_global_threadpool.py"],
+            )
 
             log.info("Testing AutoEP feature")
-            run_subprocess([sys.executable, "onnxruntime_test_python_autoep.py"], cwd=cwd, dll_path=dll_path)
+            _run_pybind_test(
+                "onnxruntime_test_python_autoep",
+                [sys.executable, "onnxruntime_test_python_autoep.py"],
+            )
 
             log.info("Testing Python Model Package API")
-            run_subprocess([sys.executable, "onnxruntime_test_python_model_package.py"], cwd=cwd, dll_path=dll_path)
+            _run_pybind_test(
+                "onnxruntime_test_python_model_package",
+                [sys.executable, "onnxruntime_test_python_model_package.py"],
+            )
 
             if not args.disable_contrib_ops:
-                run_subprocess([sys.executable, "onnxruntime_test_python_sparse_matmul.py"], cwd=cwd, dll_path=dll_path)
+                _run_pybind_test(
+                    "onnxruntime_test_python_sparse_matmul",
+                    [sys.executable, "onnxruntime_test_python_sparse_matmul.py"],
+                )
 
             if args.enable_symbolic_shape_infer_tests:
-                run_subprocess(
-                    [sys.executable, "onnxruntime_test_python_symbolic_shape_infer.py"], cwd=cwd, dll_path=dll_path
+                _run_pybind_test(
+                    "onnxruntime_test_python_symbolic_shape_infer",
+                    [sys.executable, "onnxruntime_test_python_symbolic_shape_infer.py"],
                 )
 
             # For CUDA or DML enabled builds test IOBinding feature
             if args.use_cuda or args.use_dml:
                 log.info("Testing IOBinding feature")
-                run_subprocess([sys.executable, "onnxruntime_test_python_iobinding.py"], cwd=cwd, dll_path=dll_path)
+                _run_pybind_test(
+                    "onnxruntime_test_python_iobinding",
+                    [sys.executable, "onnxruntime_test_python_iobinding.py"],
+                )
 
             if args.use_cuda:
                 log.info("Testing CUDA kernel execution")
-                run_subprocess([sys.executable, "onnxruntime_test_python_cuda_kernel.py"], cwd=cwd, dll_path=dll_path)
+                _run_pybind_test(
+                    "onnxruntime_test_python_cuda_kernel",
+                    [sys.executable, "onnxruntime_test_python_cuda_kernel.py"],
+                )
                 log.info("Testing CUDA Graph feature")
-                run_subprocess([sys.executable, "onnxruntime_test_python_cudagraph.py"], cwd=cwd, dll_path=dll_path)
+                _run_pybind_test(
+                    "onnxruntime_test_python_cudagraph",
+                    [sys.executable, "onnxruntime_test_python_cudagraph.py"],
+                )
                 log.info("Testing running inference concurrently")
-                run_subprocess([sys.executable, "onnxruntime_test_python_ort_parallel.py"], cwd=cwd, dll_path=dll_path)
+                _run_pybind_test(
+                    "onnxruntime_test_python_ort_parallel",
+                    [sys.executable, "onnxruntime_test_python_ort_parallel.py"],
+                )
 
             if args.use_dml:
                 log.info("Testing DML Graph feature")
-                run_subprocess([sys.executable, "onnxruntime_test_python_dmlgraph.py"], cwd=cwd, dll_path=dll_path)
+                _run_pybind_test(
+                    "onnxruntime_test_python_dmlgraph",
+                    [sys.executable, "onnxruntime_test_python_dmlgraph.py"],
+                )
 
             if not args.disable_ml_ops and not args.use_tensorrt:
-                run_subprocess([sys.executable, "onnxruntime_test_python_mlops.py"], cwd=cwd, dll_path=dll_path)
+                _run_pybind_test(
+                    "onnxruntime_test_python_mlops",
+                    [sys.executable, "onnxruntime_test_python_mlops.py"],
+                )
 
             if args.use_tensorrt:
-                run_subprocess(
-                    [sys.executable, "onnxruntime_test_python_nested_control_flow_op.py"], cwd=cwd, dll_path=dll_path
+                _run_pybind_test(
+                    "onnxruntime_test_python_nested_control_flow_op",
+                    [sys.executable, "onnxruntime_test_python_nested_control_flow_op.py"],
                 )
 
             try:
@@ -2058,15 +2160,17 @@ def run_onnxruntime_tests(args, source_dir, ctest_path, build_dir, configs):
 
             if onnx_test:
                 log.info("Testing Symlink ONNX Model and External Data")
-                run_subprocess([sys.executable, "onnxruntime_test_python_symlink_data.py"], cwd=cwd, dll_path=dll_path)
+                _run_pybind_test(
+                    "onnxruntime_test_python_symlink_data",
+                    [sys.executable, "onnxruntime_test_python_symlink_data.py"],
+                )
 
                 if args.use_cuda and not args.disable_contrib_ops:
                     log.info("Testing Portable QMoE Offload v4")
-                    run_subprocess(
+                    _run_pybind_test(
+                        "test_qmoe_offload_v4",
                         [sys.executable, "test_qmoe_offload_v4.py"],
-                        cwd=cwd,
-                        dll_path=dll_path,
-                        python_path=python_path,
+                        step_python_path=python_path,
                     )
 
                 # Disable python onnx tests for TensorRT and CANN EP, because many tests are
@@ -2074,20 +2178,19 @@ def run_onnxruntime_tests(args, source_dir, ctest_path, build_dir, configs):
                 if args.use_tensorrt or args.use_cann:
                     return
 
-                run_subprocess(
+                _run_pybind_test(
+                    "onnxruntime_test_python_backend",
                     [sys.executable, "onnxruntime_test_python_backend.py"],
-                    cwd=cwd,
-                    dll_path=dll_path,
-                    python_path=python_path,
+                    step_python_path=python_path,
                 )
 
                 if not args.disable_contrib_ops:
-                    run_subprocess(
+                    _run_pybind_test(
+                        "quantization_unittest",
                         [sys.executable, "-m", "unittest", "discover", "-s", "quantization", "-v"],
-                        cwd=cwd,
-                        dll_path=dll_path,
                     )
-                    run_subprocess(
+                    _run_pybind_test(
+                        "qmoe_packed_reference_pytest",
                         [
                             sys.executable,
                             "-m",
@@ -2099,8 +2202,8 @@ def run_onnxruntime_tests(args, source_dir, ctest_path, build_dir, configs):
                             "--confcutdir=.",
                             "test_reference.py",
                         ],
-                        cwd=os.path.join(cwd, "quantization", "qmoe_packed_reference"),
-                        dll_path=dll_path,
+                        step_cwd=os.path.join(cwd, "quantization", "qmoe_packed_reference"),
+                        is_pytest=True,
                     )
 
                     if args.enable_transformers_tool_test and (sys.version_info.major, sys.version_info.minor) < (
@@ -2112,7 +2215,17 @@ def run_onnxruntime_tests(args, source_dir, ctest_path, build_dir, configs):
 
                         numpy_init_version = numpy.__version__
                         pb_init_version = google.protobuf.__version__
-                        if not args.skip_pip_install:
+                        prior_tf_step = (
+                            (prior_resume_state or {}).get("pybind", {}).get(config, {}).get("transformers_pytest")
+                            if new_resume_state is not None
+                            else None
+                        )
+                        skip_tf_install = (
+                            not is_resume_disabled()
+                            and isinstance(prior_tf_step, dict)
+                            and prior_tf_step.get("status") == "passed"
+                        )
+                        if not args.skip_pip_install and not skip_tf_install:
                             run_subprocess(
                                 [
                                     sys.executable,
@@ -2124,17 +2237,23 @@ def run_onnxruntime_tests(args, source_dir, ctest_path, build_dir, configs):
                                 ],
                                 cwd=SCRIPT_DIR,
                             )
-                        run_subprocess([sys.executable, "-m", "pytest", "--durations=0", "transformers"], cwd=cwd)
-                        if not args.skip_pip_install:
+                        _run_pybind_test(
+                            "transformers_pytest",
+                            [sys.executable, "-m", "pytest", "--durations=0", "transformers"],
+                            is_pytest=True,
+                        )
+                        if not args.skip_pip_install and not skip_tf_install:
                             # Restore initial numpy/protobuf version in case other tests use it
                             run_subprocess([sys.executable, "-m", "pip", "install", "numpy==" + numpy_init_version])
                             run_subprocess([sys.executable, "-m", "pip", "install", "protobuf==" + pb_init_version])
 
                 if not args.disable_ml_ops:
-                    run_subprocess(
-                        [sys.executable, "onnxruntime_test_python_backend_mlops.py"], cwd=cwd, dll_path=dll_path
+                    _run_pybind_test(
+                        "onnxruntime_test_python_backend_mlops",
+                        [sys.executable, "onnxruntime_test_python_backend_mlops.py"],
                     )
 
+                # Always generate test_models before downstream tests that consume it.
                 run_subprocess(
                     [
                         sys.executable,
@@ -2147,22 +2266,26 @@ def run_onnxruntime_tests(args, source_dir, ctest_path, build_dir, configs):
 
                 if not args.disable_contrib_ops:
                     log.info("Testing Python Compile API")
-                    run_subprocess(
-                        [sys.executable, "onnxruntime_test_python_compile_api.py"], cwd=cwd, dll_path=dll_path
+                    _run_pybind_test(
+                        "onnxruntime_test_python_compile_api",
+                        [sys.executable, "onnxruntime_test_python_compile_api.py"],
                     )
-                    run_subprocess(
-                        [sys.executable, "onnxruntime_test_python_encrypted_ep_context.py"], cwd=cwd, dll_path=dll_path
+                    _run_pybind_test(
+                        "onnxruntime_test_python_encrypted_ep_context",
+                        [sys.executable, "onnxruntime_test_python_encrypted_ep_context.py"],
                     )
 
                 if not args.skip_onnx_tests:
-                    run_subprocess([os.path.join(cwd, "onnx_test_runner"), "test_models"], cwd=cwd)
+                    _run_pybind_test(
+                        "onnx_test_runner_test_models",
+                        [os.path.join(cwd, "onnx_test_runner"), "test_models"],
+                    )
                     if config != "Debug":
                         # Set the opset policy explicitly so the child process does not inherit the CI default.
-                        run_subprocess(
+                        _run_pybind_test(
+                            "onnx_backend_test_series",
                             [sys.executable, "onnx_backend_test_series.py"],
-                            cwd=cwd,
-                            dll_path=dll_path,
-                            env=get_onnx_backend_test_environment(args.use_cuda),
+                            step_env=get_onnx_backend_test_environment(args.use_cuda),
                         )
 
             if not args.skip_keras_test:
@@ -2175,7 +2298,10 @@ def run_onnxruntime_tests(args, source_dir, ctest_path, build_dir, configs):
                     log.warning("onnxmltools and keras are not installed. The keras tests will be skipped.")
                     onnxml_test = False
                 if onnxml_test:
-                    run_subprocess([sys.executable, "onnxruntime_test_python_keras.py"], cwd=cwd, dll_path=dll_path)
+                    _run_pybind_test(
+                        "onnxruntime_test_python_keras",
+                        [sys.executable, "onnxruntime_test_python_keras.py"],
+                    )
 
 
 def run_nodejs_tests(nodejs_binding_dir):
@@ -2875,12 +3001,50 @@ def main():
             source_onnx_model_dir = "C:\\local\\models" if is_windows() else "/data/models"
             setup_test_data(source_onnx_model_dir, "models", build_dir, configs)
 
-        run_onnxruntime_tests(args, source_dir, ctest_path, build_dir, configs)
+        resume_state_file = args.test_resume_state_file if not is_resume_disabled() else None
+        if resume_state_file:
+            job_key = args.test_resume_job_key or ""
+            prior_resume_state = load_resume_state(resume_state_file, expected_job_key=job_key)
+            new_resume_state = make_empty_state(job_key=job_key)
+            if prior_resume_state:
+                for section in ("ctest", "pybind", "nodejs", "steps"):
+                    if isinstance(prior_resume_state.get(section), dict):
+                        new_resume_state[section] = copy.deepcopy(prior_resume_state[section])
+            resume_summary_lines: list[str] = []
+            try:
+                run_onnxruntime_tests(
+                    args,
+                    source_dir,
+                    ctest_path,
+                    build_dir,
+                    configs,
+                    prior_resume_state=prior_resume_state,
+                    new_resume_state=new_resume_state,
+                    resume_summary_lines=resume_summary_lines,
+                )
 
-        # run node.js binding tests
-        if args.build_nodejs and not args.skip_nodejs_tests:
-            nodejs_binding_dir = os.path.normpath(os.path.join(source_dir, "js", "node"))
-            run_nodejs_tests(nodejs_binding_dir)
+                # run node.js binding tests
+                if args.build_nodejs and not args.skip_nodejs_tests:
+                    nodejs_binding_dir = os.path.normpath(os.path.join(source_dir, "js", "node"))
+                    node_passed, node_summary = run_nodejs_tests_with_resume(
+                        nodejs_binding_dir=nodejs_binding_dir,
+                        prior_state=prior_resume_state,
+                        new_state=new_resume_state,
+                    )
+                    resume_summary_lines.extend(node_summary)
+                    if not node_passed:
+                        raise BuildError("Node.js binding tests failed")
+            finally:
+                save_resume_state(resume_state_file, new_resume_state)
+                if resume_summary_lines:
+                    append_github_summary(["### Test Resume Summary", "", *resume_summary_lines, ""])
+        else:
+            run_onnxruntime_tests(args, source_dir, ctest_path, build_dir, configs)
+
+            # run node.js binding tests
+            if args.build_nodejs and not args.skip_nodejs_tests:
+                nodejs_binding_dir = os.path.normpath(os.path.join(source_dir, "js", "node"))
+                run_nodejs_tests(nodejs_binding_dir)
 
     # Build packages after running the tests.
     # NOTE: if you have a test that rely on a file which only get copied/generated during packaging step, it could

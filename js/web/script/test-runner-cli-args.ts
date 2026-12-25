@@ -103,10 +103,12 @@ Options:
 
 *** Browser Options ***
 
- --no-sandbox                  This flag will be passed to Chrome.
+  --no-sandbox                  This flag will be passed to Chrome.
                                  Sometimes Chrome need this flag to work together with Karma.
- --user-data-dir=<...>         This flag will be passed to browsers to specify the user data directory.
- --chromium-flags=<...>        This flag will be passed to Chrome and Edge browsers. Can be used multiple times.
+  --user-data-dir=<...>         This flag will be passed to browsers to specify the user data directory.
+  --chromium-flags=<...>        This flag will be passed to Chrome and Edge browsers. Can be used multiple times.
+  --failed-tests-output=<...>   Write a JSON summary of failed test full titles (used for CI test resume).
+  --test-filter-file=<...>      JSON file containing {"tests": [fullTitle, ...]} to rerun only matching tests.
 
 Examples:
 
@@ -204,6 +206,8 @@ export interface TestRunnerCliArgs {
   noSandbox?: boolean;
   userDataDir?: string;
   chromiumFlags: string[];
+  failedTestsOutput?: string;
+  testFilterFile?: string;
 }
 
 function parseBooleanArg(arg: unknown, defaultValue: boolean): boolean;
@@ -498,6 +502,18 @@ export function parseTestRunnerCliArgs(cmdlineArgs: string[]): TestRunnerCliArgs
   // Option: --user-data-dir
   const userDataDir = args['user-data-dir'];
 
+  // Option: --failed-tests-output
+  const failedTestsOutput = args['failed-tests-output'];
+  if (typeof failedTestsOutput !== 'undefined' && typeof failedTestsOutput !== 'string') {
+    throw new Error('Flag "failed-tests-output" must be a file path.');
+  }
+
+  // Option: --test-filter-file
+  const testFilterFile = args['test-filter-file'];
+  if (typeof testFilterFile !== 'undefined' && typeof testFilterFile !== 'string') {
+    throw new Error('Flag "test-filter-file" must be a file path.');
+  }
+
   // parse chromium flags
   let chromiumFlags = args['chromium-flags'];
   if (!chromiumFlags) {
@@ -538,5 +554,7 @@ export function parseTestRunnerCliArgs(cmdlineArgs: string[]): TestRunnerCliArgs
     noSandbox,
     userDataDir,
     chromiumFlags,
+    failedTestsOutput,
+    testFilterFile,
   };
 }

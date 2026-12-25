@@ -19,6 +19,53 @@ const BROWSER = parsedArgs.browser || 'Chrome_headless';
 // NPM install will not be run again.
 // This is useful for debugging test failures as it makes it much faster to re-run.
 const PRESERVE = parsedArgs.preserve || parsedArgs.p;
+// Optional JSON state file recording passed E2E sub-cases for cross-attempt CI test resume.
+const RESUME_STATE_FILE =
+  typeof parsedArgs['resume-state-file'] === 'string' && parsedArgs['resume-state-file']
+    ? path.resolve(parsedArgs['resume-state-file'])
+    : undefined;
+
+const passedCases = new Set();
+if (RESUME_STATE_FILE && fs.existsSync(RESUME_STATE_FILE)) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(RESUME_STATE_FILE, 'utf-8'));
+    if (Array.isArray(parsed?.passed)) {
+      for (const item of parsed.passed) {
+        if (typeof item === 'string' && item.length > 0) {
+          passedCases.add(item);
+        }
+      }
+    }
+  } catch (e) {
+    console.warn(`[test-resume] Ignoring unreadable E2E resume state "${RESUME_STATE_FILE}": ${e.message}`);
+  }
+}
+
+function savePassedCases() {
+  if (!RESUME_STATE_FILE) {
+    return;
+  }
+  try {
+    fs.ensureDirSync(path.dirname(RESUME_STATE_FILE));
+    const tmpFile = `${RESUME_STATE_FILE}.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify({ passed: Array.from(passedCases) }, null, 2), 'utf-8');
+    fs.moveSync(tmpFile, RESUME_STATE_FILE, { overwrite: true });
+  } catch (e) {
+    console.warn(`[test-resume] Failed to persist E2E resume state "${RESUME_STATE_FILE}": ${e.message}`);
+  }
+}
+
+async function runResumableCase(caseKey, fn) {
+  if (RESUME_STATE_FILE && passedCases.has(caseKey)) {
+    console.log(`[test-resume] Skipping already-passed E2E case: ${caseKey}`);
+    return;
+  }
+  await fn();
+  if (RESUME_STATE_FILE) {
+    passedCases.add(caseKey);
+    savePassedCases();
+  }
+}
 
 // copy whole folder to out-side of <ORT_ROOT>/js/ because we need to test in a folder that no `package.json` file
 // exists in its parent folder.
@@ -78,16 +125,16 @@ async function main() {
   }
 
   // perform exports testing
-  {
+  await runResumableCase('exports', async () => {
     const testExportsMain = require(path.join(TEST_E2E_RUN_FOLDER, './exports/main'));
     await testExportsMain(PRESERVE, PACKAGES_TO_INSTALL);
-  }
+  });
 
   // perform type (typescript related) testing
-  {
+  await runResumableCase('type', async () => {
     const testTypeMain = require(path.join(TEST_E2E_RUN_FOLDER, './type/main'));
     await testTypeMain(PRESERVE, PACKAGES_TO_INSTALL);
-  }
+  });
 
   // prepare .wasm files for path override testing
   prepareWasmPathOverrideFiles();
@@ -126,8 +173,10 @@ async function main() {
     // test cases without self-host (ort hosted in different origin)
     await testAllBrowserCases({ hostInKarma: false });
 
-    // run bundlers
-    await runInShell(`npm run build`);
+    // run bundlers (skip if all bundler consuming tests already passed)
+    if (!RESUME_STATE_FILE || hasPendingBundlerCases()) {
+      await runInShell(`npm run build`);
+    }
 
     // test package consuming test
     await testAllBrowserPackagesConsumingCases();
@@ -188,40 +237,81 @@ function prepareWasmPathOverrideFiles() {
   fs.copyFileSync(`${sourceFile}.asyncify.wasm`, path.join(asyncifyOnlyFolder, 'ort-wasm-simd-threaded.asyncify.wasm'));
 }
 
+function getBundlerCaseKeys() {
+  const keys = [];
+  for (const [main, format] of BUNDLER_TEST_CASES) {
+    keys.push(`bundler:${main}:${format}:sab=0`);
+    keys.push(`bundler:${main}:${format}:sab=1`);
+  }
+  return keys;
+}
+
+function hasPendingBundlerCases() {
+  return getBundlerCaseKeys().some((key) => !passedCases.has(key));
+}
+
 async function testAllNodejsCases() {
   for (const caseName of NODEJS_TEST_CASES) {
-    await runInShell(`node ./node_modules/mocha/bin/mocha --timeout 10000 ${caseName}`);
+    await runResumableCase(`node:${caseName}`, async () => {
+      await runInShell(`node ./node_modules/mocha/bin/mocha --timeout 10000 ${caseName}`);
+    });
   }
 }
 
 async function testAllBrowserCases({ hostInKarma }) {
+  const originKey = hostInKarma ? 'same-origin' : 'cross-origin';
   for (const [
     testForSameOrigin,
     testForCrossOrigin,
     main,
-    ortMain,
-    args,
+    ortMain = 'ort.min.js',
+    args = [],
     requireSharedArrayBuffer = false,
   ] of BROWSER_TEST_CASES) {
+    const normalizedArgs = Array.isArray(args) ? args : [];
     if (hostInKarma && testForSameOrigin) {
       if (!requireSharedArrayBuffer) {
-        await runKarma({ hostInKarma, main, ortMain, args });
+        await runResumableCase(
+          `browser:${JSON.stringify([originKey, main, ortMain, normalizedArgs, false])}`,
+          async () => {
+            await runKarma({ hostInKarma, main, ortMain, args });
+          },
+        );
       }
-      await runKarma({ hostInKarma, main, ortMain, args, enableSharedArrayBuffer: true });
+      await runResumableCase(
+        `browser:${JSON.stringify([originKey, main, ortMain, normalizedArgs, true])}`,
+        async () => {
+          await runKarma({ hostInKarma, main, ortMain, args, enableSharedArrayBuffer: true });
+        },
+      );
     }
     if (!hostInKarma && testForCrossOrigin) {
       if (!requireSharedArrayBuffer) {
-        await runKarma({ hostInKarma, main, ortMain, args });
+        await runResumableCase(
+          `browser:${JSON.stringify([originKey, main, ortMain, normalizedArgs, false])}`,
+          async () => {
+            await runKarma({ hostInKarma, main, ortMain, args });
+          },
+        );
       }
-      await runKarma({ hostInKarma, main, ortMain, args, enableSharedArrayBuffer: true });
+      await runResumableCase(
+        `browser:${JSON.stringify([originKey, main, ortMain, normalizedArgs, true])}`,
+        async () => {
+          await runKarma({ hostInKarma, main, ortMain, args, enableSharedArrayBuffer: true });
+        },
+      );
     }
   }
 }
 
 async function testAllBrowserPackagesConsumingCases() {
   for (const [main, format] of BUNDLER_TEST_CASES) {
-    await runKarma({ hostInKarma: true, main, ortMain: '', format });
-    await runKarma({ hostInKarma: true, main, ortMain: '', format, enableSharedArrayBuffer: true });
+    await runResumableCase(`bundler:${main}:${format}:sab=0`, async () => {
+      await runKarma({ hostInKarma: true, main, ortMain: '', format });
+    });
+    await runResumableCase(`bundler:${main}:${format}:sab=1`, async () => {
+      await runKarma({ hostInKarma: true, main, ortMain: '', format, enableSharedArrayBuffer: true });
+    });
   }
 }
 

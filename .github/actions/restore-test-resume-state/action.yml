@@ -1,0 +1,90 @@
+name: Restore Test Resume State
+description: >-
+  Restore the latest previous attempt's test-resume-state.json artifact when rerunning a failed GitHub Actions
+  job (github.run_attempt > 1). Always fails closed: if no prior state artifact exists or download fails, the
+  job proceeds with a full test run.
+inputs:
+  job_key:
+    description: Stable identifier for the test job / matrix leg (used in the artifact name and state validation).
+    required: true
+  state_file:
+    description: Destination path for test-resume-state.json.
+    required: true
+outputs:
+  restored:
+    description: "'true' if a previous attempt's resume state file was downloaded, else 'false'."
+    value: ${{ steps.check.outputs.restored }}
+runs:
+  using: composite
+  steps:
+    - name: Compute resume artifact pattern
+      id: prev
+      shell: bash
+      env:
+        JOB_KEY: ${{ inputs.job_key }}
+        RUN_ATTEMPT: ${{ github.run_attempt }}
+        STATE_FILE: ${{ inputs.state_file }}
+        DISABLE_RESUME: ${{ env.ORT_DISABLE_TEST_RESUME }}
+      run: |
+        set -euo pipefail
+        state_file_posix="${STATE_FILE//\\//}"
+        state_dir="$(dirname "$state_file_posix")"
+        staging_dir="${state_dir}/.resume-download"
+        mkdir -p "$state_dir"
+        rm -f "$state_file_posix"
+        rm -rf "$staging_dir"
+        echo "state_file=$state_file_posix" >> "$GITHUB_OUTPUT"
+        echo "staging_dir=$staging_dir" >> "$GITHUB_OUTPUT"
+        if [[ "${DISABLE_RESUME,,}" =~ ^(1|true|yes|on)$ ]]; then
+          echo "should_download=false" >> "$GITHUB_OUTPUT"
+          echo "artifact_pattern=" >> "$GITHUB_OUTPUT"
+          echo "Test resume disabled via ORT_DISABLE_TEST_RESUME."
+          exit 0
+        fi
+        if [[ "$RUN_ATTEMPT" =~ ^[0-9]+$ ]] && (( RUN_ATTEMPT > 1 )); then
+          safe_key="${JOB_KEY//[^A-Za-z0-9._-]/-}"
+          echo "should_download=true" >> "$GITHUB_OUTPUT"
+          echo "artifact_pattern=test-resume-${safe_key}-attempt-*" >> "$GITHUB_OUTPUT"
+        else
+          echo "should_download=false" >> "$GITHUB_OUTPUT"
+          echo "artifact_pattern=" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Download previous attempt resume state artifacts
+      id: download
+      if: steps.prev.outputs.should_download == 'true'
+      continue-on-error: true
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        pattern: ${{ steps.prev.outputs.artifact_pattern }}
+        path: ${{ steps.prev.outputs.staging_dir }}
+
+    - name: Select latest prior attempt resume state
+      id: check
+      shell: bash
+      env:
+        JOB_KEY: ${{ inputs.job_key }}
+        RUN_ATTEMPT: ${{ github.run_attempt }}
+        STATE_FILE: ${{ steps.prev.outputs.state_file }}
+        STAGING_DIR: ${{ steps.prev.outputs.staging_dir }}
+      run: |
+        set -euo pipefail
+        restored="false"
+        if [[ -d "$STAGING_DIR" && "$RUN_ATTEMPT" =~ ^[0-9]+$ ]] && (( RUN_ATTEMPT > 1 )); then
+          safe_key="${JOB_KEY//[^A-Za-z0-9._-]/-}"
+          state_name="$(basename "$STATE_FILE")"
+          for (( attempt = RUN_ATTEMPT - 1; attempt >= 1; attempt-- )); do
+            candidate="${STAGING_DIR}/test-resume-${safe_key}-attempt-${attempt}/${state_name}"
+            if [[ -f "$candidate" ]]; then
+              cp "$candidate" "$STATE_FILE"
+              restored="true"
+              echo "Restored test resume state from attempt ${attempt}: $STATE_FILE"
+              break
+            fi
+          done
+        fi
+        rm -rf "$STAGING_DIR"
+        echo "restored=$restored" >> "$GITHUB_OUTPUT"
+        if [[ "$restored" != "true" ]]; then
+          echo "No prior test resume state available; running full test suite."
+        fi

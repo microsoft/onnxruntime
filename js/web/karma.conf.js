@@ -8,6 +8,8 @@ const bundleMode = args['bundle-mode'] || 'dev'; // 'dev'|'perf'
 const karmaPlugins = args['karma-plugins'] || undefined;
 const timeoutMocha = args['timeout-mocha'] || 60000;
 const forceLocalHost = !!args['force-localhost'];
+const failedTestsOutput = args['failed-tests-output'] || undefined;
+const testFilterFile = args['test-filter-file'] || undefined;
 
 // user data directory; will be passed to the Edge/Chrome/ChromeCanary/Firefox launchers
 const userDataDir = args['user-data-dir'];
@@ -57,7 +59,132 @@ const hostname = getMachineIpAddress();
 // In Node.js v17+, 'localhost' is using IPv6, so need to listen to '::'
 const listenAddress = Number.parseInt(process.versions.node.split('.')[0]) >= 17 ? '::' : '0.0.0.0';
 
+function createFailedTestsReporter(outputPath, expectedFilterTitles) {
+  const fs = require('fs');
+  const path = require('path');
+
+  function OrtFailedTestsReporter(baseReporterDecorator) {
+    baseReporterDecorator(this);
+    const failedSet = new Set();
+    const executedSet = new Set();
+    const expectedList = Array.isArray(expectedFilterTitles) ? expectedFilterTitles : [];
+    let total = 0;
+    let runComplete = false;
+    let browserError = false;
+    let hookFailureDetected = false;
+    let filterMismatch = false;
+
+    this.onSpecComplete = function (_browser, result) {
+      if (result.skipped) {
+        return;
+      }
+      const desc = result.description || '';
+      // Mocha reports before/after hook failures with quoted hook names such as
+      // `"before all" hook` or `"before each" hook` rather than a runnable test title.
+      // Do not emit a partial case filter when a hook failed; fail closed to a full rerun.
+      if (!result.success && /(^|\s)"(?:before|after)(?: all| each)?" hook/.test(desc)) {
+        hookFailureDetected = true;
+        return;
+      }
+      total++;
+      const title = [...(result.suite || []), desc].filter(Boolean).join(' ');
+      if (title) {
+        if (expectedList.length > 0) {
+          executedSet.add(title);
+        }
+        if (!result.success) {
+          failedSet.add(title);
+        }
+      }
+    };
+
+    this.onBrowserError = function () {
+      browserError = true;
+    };
+
+    this.onRunComplete = function (_browsers, results) {
+      runComplete = true;
+      const completed = !browserError && !hookFailureDetected && !results.disconnected && !results.error;
+      if (expectedList.length > 0 && completed && results.exitCode === 0) {
+        const missing = expectedList.filter((t) => !executedSet.has(t));
+        if (missing.length > 0) {
+          filterMismatch = true;
+          results.exitCode = 1;
+          console.error(
+            `[test-resume] Targeted rerun missed ${missing.length} of ${expectedList.length} expected test(s) ` +
+              `(e.g. "${missing[0]}"); failing to prevent a false-green run.`,
+          );
+        }
+      }
+      if (outputPath) {
+        const payload = { completed, total, failed: Array.from(failedSet) };
+        if (expectedList.length > 0) {
+          payload.executed = Array.from(executedSet);
+        }
+        fs.mkdirSync(path.dirname(path.resolve(outputPath)), { recursive: true });
+        fs.writeFileSync(outputPath, JSON.stringify(payload, null, 2), 'utf-8');
+      }
+    };
+
+    this.onExit = function (done) {
+      if (!runComplete && outputPath) {
+        try {
+          fs.mkdirSync(path.dirname(path.resolve(outputPath)), { recursive: true });
+          fs.writeFileSync(
+            outputPath,
+            JSON.stringify({ completed: false, total, failed: Array.from(failedSet) }, null, 2),
+            'utf-8',
+          );
+        } catch {}
+      }
+      // Karma's emitExitAsync updates the server exit code when a listener passes a non-zero
+      // exit code to done(), ensuring a filter mismatch fails even if Karma's internal
+      // run_complete listener captured exitCode=0 before this reporter ran.
+      done(filterMismatch ? 1 : undefined);
+    };
+  }
+  OrtFailedTestsReporter.$inject = ['baseReporterDecorator'];
+  return { 'reporter:ort-failed-tests': ['type', OrtFailedTestsReporter] };
+}
+
+function loadMochaFilter(filterPath) {
+  if (!filterPath) {
+    return { grep: undefined, expectedTitles: [] };
+  }
+  const fs = require('fs');
+  const parsed = JSON.parse(fs.readFileSync(filterPath, 'utf-8'));
+  const tests = Array.isArray(parsed?.tests)
+    ? Array.from(new Set(parsed.tests.filter((t) => typeof t === 'string' && t.length > 0)))
+    : [];
+  if (tests.length === 0) {
+    throw new Error(`--test-filter-file "${filterPath}" contains no test titles.`);
+  }
+  const escaped = tests.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  return { grep: `^(${escaped.join('|')})$`, expectedTitles: tests };
+}
+
 module.exports = function (config) {
+  const { grep: mochaGrep, expectedTitles } = loadMochaFilter(testFilterFile);
+  const reporters = ['mocha', 'BrowserStack'];
+  let plugins = karmaPlugins;
+  if (failedTestsOutput || expectedTitles.length > 0) {
+    reporters.push('ort-failed-tests');
+    const customPlugin = createFailedTestsReporter(failedTestsOutput, expectedTitles);
+    if (Array.isArray(plugins)) {
+      plugins = [...plugins, customPlugin];
+    } else if (typeof plugins === 'string') {
+      plugins = [plugins, customPlugin];
+    } else {
+      plugins = ['karma-*', customPlugin];
+    }
+  }
+  // Pass --grep via client.args so karma-mocha explicitly constructs `new RegExp(arg)`
+  // instead of relying on mocha.setup({ grep }) string-vs-regex semantics.
+  const clientConfig = { captureConsole: true, mocha: { expose: ['body'], timeout: timeoutMocha } };
+  if (mochaGrep) {
+    clientConfig.args = ['--grep', mochaGrep];
+  }
+
   config.set({
     // global config of your BrowserStack account
     browserStack: {
@@ -75,9 +202,9 @@ module.exports = function (config) {
       { pattern: 'test/data/**/*', included: false, nocache: true, watched: false },
       { pattern: 'dist/*.*', included: false, watched: false },
     ],
-    plugins: karmaPlugins,
-    client: { captureConsole: true, mocha: { expose: ['body'], timeout: timeoutMocha } },
-    reporters: ['mocha', 'BrowserStack'],
+    plugins,
+    client: clientConfig,
+    reporters,
     browsers: [],
     captureTimeout: 120000,
     reportSlowerThan: 100,
