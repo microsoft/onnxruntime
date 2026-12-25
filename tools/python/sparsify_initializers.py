@@ -17,7 +17,7 @@ from onnx import ModelProto, TensorProto, numpy_helper
 
 logger = logging.getLogger(__name__)
 
-real_types = {int(TensorProto.FLOAT), int(TensorProto.DOUBLE)}
+real_types = {TensorProto.FLOAT16, TensorProto.FLOAT, TensorProto.DOUBLE}
 
 
 def parse_arguments():
@@ -61,10 +61,10 @@ def convert_tensor_to_sparse(tensor, sparsity_threshold, tolerance):  # type: (T
     nnz_count = 0
     tensor_data = numpy_helper.to_array(tensor).flatten()
     data_len = len(tensor_data)
-    if tensor_data.dtype in real_types:
+    if tensor.data_type in real_types:
         for index in range(data_len):
             el = tensor_data[index]
-            if abs(el) <= tolerance:
+            if not abs(el) <= tolerance:  # keeps NaN
                 values.append(el)
                 indices.append(index)
                 nnz_count += 1
@@ -145,6 +145,7 @@ def convert_initializers(model, exclude_names, sparsity_threshold, tolerance):  
     for initializer in graph.initializer:
         if initializer.name in exclude_names:
             logger.info(f"initializer={initializer.name} was excluded")
+            remaining_initializers.append(initializer)
             continue
         if initializer.data_type == TensorProto.BOOL:
             logger.info(f"initializer={initializer.name} contains bool, not converted")
