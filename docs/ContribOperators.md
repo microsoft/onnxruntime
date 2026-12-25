@@ -2950,6 +2950,13 @@ This version of the operator has been available since version 1 of the 'com.micr
   run, and a run that is not synchronized with the one that wrote them (disable_synchronize_execution_providers) needs
   another operation on the stream in between, such as the copy of pending_count.
   
+  Speculative trees. With tree_parent_ids, which CausalConvWithState and GatedDeltaNet of the composition get as well, a
+  row continues the path of its ancestors instead of the row before it. present_conv_state and the state updates keep the
+  row order, and present_recurrent_state is the state after the path of the last row. The caller commits an accepted path
+  by moving its rows of the state updates to the front, in path order, and then replaying them or passing them as the
+  pending ones of the next call. A request can both be a tree and be deferred. With the pending inputs, the CUDA kernel
+  also reads tree_parent_ids while the preceding kernel is still running.
+  
   The CUDA implementation computes a sequence of at most 8 tokens with head sizes 128, a 4-tap convolution and 16-bit T
   in one kernel on sm_90 and newer, with the arithmetic of the staged decode kernel of GatedDeltaNet (which GatedDeltaNet
   runs for 16 query/key heads and 48 value heads at batch size 1); other shapes run the composition's kernels.
@@ -2980,7 +2987,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>When 1, transpose the (num_heads_qk, num_heads_v / num_heads_qk) grid of value heads in the output and gate positions, as described above. Default is 0.</dd>
 </dl>
 
-#### Inputs (11 - 15)
+#### Inputs (11 - 16)
 
 <dl>
 <dt><tt>projected</tt> : T</dt>
@@ -3013,6 +3020,8 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Deferred transitions of an earlier call, shaped as recurrent_state_update.</dd>
 <dt><tt>pending_count</tt> (optional) : TI</dt>
 <dd>Number of leading pending rows to apply to the past states of each request, shape (batch_size). At most state_update_capacity are applied. A negative count turns deferral off for the request.</dd>
+<dt><tt>tree_parent_ids</tt> (optional) : TI</dt>
+<dd>Speculative-tree parents of the rows, shape (batch_size * sequence_length), with the contract of GatedDeltaNet's input: -2 in every row of a linear request, otherwise -1 <= tree_parent_ids[t] < t for local index t, where -1 marks a row that follows the past states. Ignored when sequence_length exceeds 32. An eager run rejects a malformed tree. A replayed CUDA graph gives it NaN outputs, keeps its past recurrent state and captures no transitions.</dd>
 </dl>
 
 #### Outputs (3 - 5)
@@ -3040,7 +3049,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>TG</tt> : tensor(float), tensor(float16), tensor(bfloat16)</dt>
 <dd>Decay and beta are float or the element type of projected. Gate arithmetic is float.</dd>
 <dt><tt>TI</tt> : tensor(int32)</dt>
-<dd>Constrain capture_count and pending_count to int32.</dd>
+<dd>Constrain the counts and tree_parent_ids to int32.</dd>
 </dl>
 
 
