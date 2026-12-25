@@ -226,7 +226,11 @@ def add_testing_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--path_to_protoc_exe", help="Path to protoc executable.")
     parser.add_argument("--cmake_deps_mirror_dir", help="Path to the local mirror of cmake dependencies.")
-    parser.add_argument("--fuzz_testing", action="store_true", help="Enable Fuzz testing.")
+    parser.add_argument(
+        "--fuzz_testing",
+        action="store_true",
+        help="Build the fuzzers (Windows only). The libFuzzer-based fuzzers also require --enable_address_sanitizer.",
+    )
     parser.add_argument(
         "--enable_symbolic_shape_infer_tests",
         action="store_true",

@@ -1,26 +1,46 @@
+# Builds the libFuzzer-based ONNX Runtime fuzzers with MSVC and AddressSanitizer, then runs each one in parallel
+# jobs. Each fuzzer's corpus is cached between runs, and crashes fail the run. Their inputs, logs and summaries are
+# published as findings_<fuzzer> artifacts.
+
+trigger: none
+pr: none
+
+schedules:
+- cron: '0 7 * * *'  # Daily at 07:00 UTC
+  displayName: Nightly fuzzing
+  branches:
+    include:
+    - main
+  always: true  # Keep fuzzing even without source changes; the corpus carries progress between runs.
+
+parameters:
+- name: FuzzMinutesPerTarget
+  displayName: Minutes to fuzz each target
+  type: number
+  default: 60
+
+- name: FuzzJobsPerTarget
+  displayName: Parallel fuzzing processes per target
+  type: number
+  default: 4
+
+- name: FuzzJobTimeoutMinutes
+  displayName: Timeout of each fuzzing job, in minutes. Must exceed the fuzzing time by about an hour.
+  type: number
+  default: 120
+
 jobs:
-- job: 'build'
+- job: build
   pool: onnxruntime-Win-CPU-2022
-  strategy:
-    maxParallel: 2
-    matrix:
-      release:
-        BuildConfig: 'RelWithDebInfo'
   variables:
-    OrtPackageId: 'Microsoft.ML.OnnxRuntime'
-    MsbuildArguments: '-detailedsummary -maxcpucount -consoleloggerparameters:PerformanceSummary'
-    OnnxRuntimeBuildDirectory: '$(Build.BinariesDirectory)'
-    DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
+    BuildConfig: 'RelWithDebInfo'
     EnvSetupScript: setup_env.bat
-    buildArch: x64
-    setVcvars: true
-    ALLOW_RELEASED_ONNX_OPSET_ONLY: '0'
     TODAY: $[format('{0:dd}{0:MM}{0:yyyy}', pipeline.startTime)]
-  timeoutInMinutes: 120
+    FuzzStagingDirectory: '$(Build.ArtifactStagingDirectory)\fuzzers'
+  timeoutInMinutes: 180
   workspace:
     clean: all
   steps:
-
   - template: templates/jobs/win-ci-prebuild-steps.yml
     parameters:
       EnvSetupScript: $(EnvSetupScript)
@@ -31,38 +51,128 @@ jobs:
       WithCache: true
       Today: $(Today)
 
-  - task: UseNode@1
-    inputs:
-      version: '24.x'
-
-  - task: NuGetToolInstaller@0
-    displayName: Use Nuget 6.10.x
-    inputs:
-      versionSpec: 6.10.x
-
   - task: PythonScript@0
-    displayName: 'Generate cmake config'
+    displayName: 'Build the fuzzers'
     inputs:
       scriptPath: '$(Build.SourcesDirectory)\tools\ci_build\build.py'
-      arguments: '--config $(BuildConfig) --build_dir $(Build.BinariesDirectory) --skip_submodule_sync --build_shared_lib --update --cmake_generator "Visual Studio 17 2022" --use_full_protobuf --fuzz_testing'
+      arguments: >-
+        --config $(BuildConfig) --build_dir $(Build.BinariesDirectory) --skip_submodule_sync --build_shared_lib
+        --use_full_protobuf --fuzz_testing --enable_address_sanitizer --cmake_generator "Visual Studio 17 2022"
+        --update --build --parallel --skip_tests
+        --target onnxruntime_libfuzzer_fuzz --target onnxruntime_ort_format_libfuzzer --target onnxruntime_proto_libfuzzer
       workingDirectory: '$(Build.BinariesDirectory)'
 
-  - task: VSBuild@1
-    displayName: 'Build'
-    inputs:
-      solution: '$(Build.BinariesDirectory)\$(BuildConfig)\onnxruntime.sln'
-      platform: 'x64'
-      configuration: $(BuildConfig)
-      msbuildArgs: $(MsbuildArguments)
-      msbuildArchitecture: $(buildArch)
-      maximumCpuCount: true
-      logProjectEvents: false
-      workingFolder: '$(Build.BinariesDirectory)\$(BuildConfig)'
-      createLogFile: true
+  - powershell: |
+      $ErrorActionPreference = 'Stop'
+      $sourceDirs = @()
+      # The ONNX node tests are single-operator models. Without them, the seeds come only from ONNX Runtime's test data.
+      $onnxVersion = (Select-String -Path cmake\deps.txt -Pattern '^onnx;.*/v(\d+\.\d+\.\d+)\.zip;').Matches[0].Groups[1].Value
+      python tools\python\materialize_onnx_node_tests.py --out "$(Build.BinariesDirectory)\onnx_node_tests" --expected-onnx-version $onnxVersion
+      if ($LASTEXITCODE -eq 0) {
+        $sourceDirs = '--source_dir', "$(Build.BinariesDirectory)\onnx_node_tests"
+      } else {
+        Write-Host "##vso[task.logissue type=warning]Materializing the ONNX node tests failed ($LASTEXITCODE); they are not used as seeds."
+      }
+      python onnxruntime\test\fuzzing\prepare_seed_corpus.py --output "$(FuzzStagingDirectory)\seeds" @sourceDirs
+      if ($LASTEXITCODE -ne 0) { throw "Preparing the seed corpora failed ($LASTEXITCODE)" }
+    displayName: 'Prepare the seed corpora'
+    workingDirectory: '$(Build.SourcesDirectory)'
 
-  - task: CmdLine@2
-    displayName: 'Run fuzz testing '
+  - powershell: |
+      $ErrorActionPreference = 'Stop'
+      $binDir = "$(Build.BinariesDirectory)\$(BuildConfig)\$(BuildConfig)"
+      $outDir = New-Item -ItemType Directory -Force "$(FuzzStagingDirectory)\bin"
+      $names = 'onnxruntime_libfuzzer_fuzz', 'onnxruntime_ort_format_libfuzzer', 'onnxruntime_proto_libfuzzer'
+      foreach ($name in $names) {
+        Copy-Item "$binDir\$name.exe", "$binDir\$name.pdb" $outDir
+      }
+      Copy-Item "$binDir\onnxruntime.dll", "$binDir\onnxruntime.pdb" $outDir
+      # The MSVC AddressSanitizer runtime, so the fuzzing jobs do not need a Visual Studio environment.
+      $asanDir = Join-Path $env:VCToolsInstallDir 'bin\Hostx64\x64'
+      Copy-Item "$asanDir\clang_rt.asan_dynamic-x86_64.dll", "$asanDir\clang_rt.asan_dynamic-x86_64.pdb" $outDir
+      Copy-Item onnxruntime\test\fuzzing\run_libfuzzer.py "$(FuzzStagingDirectory)"
+    displayName: 'Stage the fuzzers'
+    workingDirectory: '$(Build.SourcesDirectory)'
+
+  - task: PublishPipelineArtifact@1
+    displayName: 'Publish the fuzzers'
     inputs:
-      script: '$(Build.BinariesDirectory)\$(BuildConfig)\$(BuildConfig)\onnxruntime_security_fuzz.exe /t  /f "$(Build.BinariesDirectory)\$(BuildConfig)\$(BuildConfig)\testdata\mnist.onnx"  1 m'
-      workingDirectory: $(Build.BinariesDirectory)\$(BuildConfig)\$(BuildConfig)
-      failOnStderr: false # Optional
+      targetPath: '$(FuzzStagingDirectory)'
+      artifactName: fuzzers
+
+- job: fuzz
+  dependsOn: build
+  pool: onnxruntime-Win-CPU-2022
+  timeoutInMinutes: ${{ parameters.FuzzJobTimeoutMinutes }}
+  variables:
+    # Also accept models that use opsets that are still in development.
+    ALLOW_RELEASED_ONNX_OPSET_ONLY: '0'
+  strategy:
+    matrix:
+      onnx_model:
+        Fuzzer: onnxruntime_libfuzzer_fuzz
+        SeedCorpus: onnx
+      ort_format_model:
+        Fuzzer: onnxruntime_ort_format_libfuzzer
+        SeedCorpus: ort
+      onnx_model_structured:
+        Fuzzer: onnxruntime_proto_libfuzzer
+        SeedCorpus: onnx
+  workspace:
+    clean: all
+  steps:
+  - checkout: none
+
+  - task: UsePythonVersion@0
+    inputs:
+      versionSpec: '3.12'
+      addToPath: true
+      architecture: x64
+
+  - download: current
+    artifact: fuzzers
+    displayName: 'Download the fuzzers'
+
+  - task: Cache@2
+    displayName: 'Restore the $(Fuzzer) corpus'
+    inputs:
+      key: '"fuzz_corpus" | "$(Fuzzer)" | "$(Build.BuildId)"'
+      restoreKeys: '"fuzz_corpus" | "$(Fuzzer)"'
+      path: '$(Pipeline.Workspace)\corpus'
+
+  # Crashes fail this step but not the job, so that the corpus is still saved. The report job fails the run.
+  - powershell: |
+      $seconds = [int]'${{ parameters.FuzzMinutesPerTarget }}' * 60
+      python "$(Pipeline.Workspace)\fuzzers\run_libfuzzer.py" `
+        --fuzzer "$(Pipeline.Workspace)\fuzzers\bin\$(Fuzzer).exe" `
+        --corpus "$(Pipeline.Workspace)\corpus" `
+        --seed_corpus "$(Pipeline.Workspace)\fuzzers\seeds\$(SeedCorpus)" `
+        --artifacts "$(Build.ArtifactStagingDirectory)\findings" `
+        --max_total_time $seconds `
+        --jobs ${{ parameters.FuzzJobsPerTarget }}
+      exit $LASTEXITCODE
+    displayName: 'Fuzz $(Fuzzer)'
+    continueOnError: true
+
+  - task: PublishPipelineArtifact@1
+    displayName: 'Publish the $(Fuzzer) findings'
+    condition: always()
+    inputs:
+      targetPath: '$(Build.ArtifactStagingDirectory)\findings'
+      artifactName: 'findings_$(Fuzzer)_$(System.JobAttempt)'
+
+- job: report
+  dependsOn: fuzz
+  condition: succeededOrFailed()
+  pool: onnxruntime-Win-CPU-2022
+  variables:
+    FuzzResult: $[ dependencies.fuzz.result ]
+  steps:
+  - checkout: none
+  - powershell: |
+      if ($env:FUZZRESULT -ne 'Succeeded') {
+        Write-Host "##vso[task.logissue type=error]Fuzzing found crashes or failed (result: $env:FUZZRESULT). See the findings_* artifacts."
+        exit 1
+      }
+      Write-Host 'Fuzzing found no crashes.'
+    displayName: 'Check the fuzzing results'
