@@ -367,10 +367,15 @@ void* ArenaImpl::AllocateRawInternal(size_t num_bytes, OrtSyncStream* stream, bo
     }
   }
 
+  const auto use_chunk = [this](const Chunk& chunk) {
+    if (IsThreadCapturingCudaGraph()) region_manager_.set_used_by_graph(chunk.ptr);
+    return chunk.ptr;
+  };
+
   auto* chunk = FindChunkPtr(bin_num, rounded_bytes, num_bytes, stream);
 
   if (chunk != nullptr) {
-    return chunk->ptr;
+    return use_chunk(*chunk);
   }
 
   CUDA_ARENA_LOG(INFO, "Extending arena for " << allocator_name_
@@ -382,7 +387,7 @@ void* ArenaImpl::AllocateRawInternal(size_t num_bytes, OrtSyncStream* stream, bo
   if (status == nullptr) {
     chunk = FindChunkPtr(bin_num, rounded_bytes, num_bytes, stream);
     if (chunk != nullptr) {
-      return chunk->ptr;
+      return use_chunk(*chunk);
     } else {
       status = api_.CreateStatus(ORT_EP_FAIL,
                                  ("Failed to find a free memory block despite calling Extend. rounded_bytes=" +
@@ -448,6 +453,7 @@ OrtStatus* ArenaImpl::Shrink() {
   region_sizes.reserve(num_regions);
 
   for (const auto& region : region_manager_.regions()) {
+    if (region.used_by_graph()) continue;
     region_ptrs.push_back(region.ptr());
     region_sizes.push_back(region.memory_size());
   }
