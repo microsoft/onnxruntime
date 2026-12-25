@@ -1763,10 +1763,12 @@ bool ValidateNodeForMoeOffload(const Node& node,
   };
 
   if (node.OpType() == "MoEPacked") {
-    const std::string act_type =
+    const std::string act_type_raw =
         moe_offload::MoeOffloadSessionPolicy::ToLowerAscii(get_str_attr("activation_type", "swiglu"));
-    if (act_type != "swiglu" && act_type != "situ") {
-      out_reason = "unsupported activation_type='" + act_type + "' for MoEPacked offload (expected 'swiglu' or 'situ')";
+    const std::string act_type = act_type_raw == "relu_squared" ? std::string("relu2") : act_type_raw;
+    if (act_type != "swiglu" && act_type != "situ" && act_type != "relu2") {
+      out_reason = "unsupported activation_type='" + act_type +
+                   "' for MoEPacked offload (expected 'swiglu', 'situ', or CPTC_INT8_VAR 'relu2')";
       return false;
     }
     const std::string routing_type =
@@ -1824,19 +1826,25 @@ bool ValidateNodeForMoeOffload(const Node& node,
       return false;
     }
     const int64_t gate_type = get_int_attr("gate_type", -1);
+    const bool is_relu2 = act_type == "relu2";
     const int64_t up_type = get_int_attr("up_type", gate_type);
     const int64_t down_type = get_int_attr("down_type", -1);
     constexpr int64_t kPackedTypeCptcInt8Var = 141;
     const bool is_var_cptc =
         (gate_type == kPackedTypeCptcInt8Var || up_type == kPackedTypeCptcInt8Var || down_type == kPackedTypeCptcInt8Var);
+    if (is_relu2 && (!is_var_cptc || has_separate_up)) {
+      out_reason = "MoEPacked relu2 offload requires CPTC_INT8_VAR (type 141) experts with omitted up weights";
+      return false;
+    }
     if (is_var_cptc) {
-      if (gate_type != kPackedTypeCptcInt8Var || up_type != kPackedTypeCptcInt8Var ||
-          down_type != kPackedTypeCptcInt8Var || !has_separate_up) {
+      // relu2 experts have a single FC1 projection, so the up container is omitted.
+      if (gate_type != kPackedTypeCptcInt8Var || (!is_relu2 && up_type != kPackedTypeCptcInt8Var) ||
+          down_type != kPackedTypeCptcInt8Var || (!is_relu2 && !has_separate_up)) {
         out_reason = "MoEPacked CPTC_INT8_VAR offload requires gate_type=up_type=down_type=141 and separate up weights";
         return false;
       }
-      if (gw_tp->dims_size() != 1 || uw_tp->dims_size() != 1 || dw_tp->dims_size() != 1 ||
-          gw_tp->dims(0) < 64 || uw_tp->dims(0) < 64 || dw_tp->dims(0) < 64) {
+      if (gw_tp->dims_size() != 1 || (uw_tp && uw_tp->dims_size() != 1) || dw_tp->dims_size() != 1 ||
+          gw_tp->dims(0) < 64 || (uw_tp && uw_tp->dims(0) < 64) || dw_tp->dims(0) < 64) {
         out_reason = "MoEPacked CPTC_INT8_VAR expert weight inputs must be 1D UINT8 container tensors";
         return false;
       }
@@ -1899,8 +1907,10 @@ bool ValidateNodeForMoeOffload(const Node& node,
   const std::string quant_type = moe_offload::MoeOffloadSessionPolicy::ToLowerAscii(get_str_attr("quant_type", "int"));
   // Only NVFP4 with weights_prepacked=1, SM80-prepacked INT4 (weights_prepacked=1, block_size=32), or raw INT3
   // (weights_prepacked=0, block_size in {32,64,128}) define layouts supported by the offload backend.
-  if (quant_type != "nvfp4" && quant_type != "int") {
-    out_reason = "unsupported quant_type='" + quant_type + "' (expected 'nvfp4' or 'int')";
+  // MXFP4 ("fp4"/"mxfp4") is supported with the schema N-packed layout and relu2.
+  const bool is_mxfp4_quant = (quant_type == "fp4" || quant_type == "mxfp4");
+  if (quant_type != "nvfp4" && quant_type != "int" && !is_mxfp4_quant) {
+    out_reason = "unsupported quant_type='" + quant_type + "' (expected 'nvfp4', 'int', or relu2 'fp4')";
     return false;
   }
   const int64_t weight_bits = get_int_attr("expert_weight_bits", 8);
@@ -1923,6 +1933,11 @@ bool ValidateNodeForMoeOffload(const Node& node,
       out_reason = "quant_type='int' offload requires (bits=4, weights_prepacked=1, block_size=32), (bits=3, weights_prepacked=0, block_size in {32,64,128}), or (bits=2, weights_prepacked=1, block_size in {32,64,128})";
       return false;
     }
+  } else if (is_mxfp4_quant) {
+    if (!uniform_bits || weight_bits != 4 || prepacked == 1 || (blk != -1 && blk != 32)) {
+      out_reason = "MXFP4 offload requires expert_weight_bits=4, N-packed weights (weights_prepacked!=1), block_size=32";
+      return false;
+    }
   } else {
     if (!uniform_bits || weight_bits != 4) {
       out_reason = "unsupported expert_weight_bits=" + std::to_string(weight_bits) + " (expected 4)";
@@ -1939,8 +1954,9 @@ bool ValidateNodeForMoeOffload(const Node& node,
   }
   const std::string act_type = moe_offload::MoeOffloadSessionPolicy::ToLowerAscii(get_str_attr("activation_type", ""));
   const bool is_int3_node = (quant_type == "int" && weight_bits == 3);
-  if (act_type != "swiglu" && act_type != "situ") {
-    out_reason = "unsupported activation_type='" + act_type + "' (expected 'swiglu' or 'situ')";
+  const bool is_relu2 = (act_type == "relu2" || act_type == "relu_squared");
+  if (is_mxfp4_quant ? !is_relu2 : (act_type != "swiglu" && act_type != "situ")) {
+    out_reason = "unsupported activation_type='" + act_type + "' (expected 'swiglu' or 'situ', or 'relu2' for MXFP4)";
     return false;
   }
   if (is_int3_node && act_type != "swiglu") {
@@ -2037,7 +2053,8 @@ bool ValidateNodeForMoeOffload(const Node& node,
   const int32_t expected_scale_dtype =
       (quant_type == "nvfp4")
           ? static_cast<int32_t>(ONNX_NAMESPACE::TensorProto_DataType_FLOAT8E4M3FN)
-          : act_elem_type;
+          : (is_mxfp4_quant ? static_cast<int32_t>(ONNX_NAMESPACE::TensorProto_DataType_FLOAT8E8M0)
+                            : act_elem_type);
   if (fc1_s_tp->data_type() != expected_scale_dtype || fc2_s_tp->data_type() != expected_scale_dtype) {
     out_reason = "expert scale bank dtype does not match expected offload scale type";
     return false;
@@ -2074,6 +2091,16 @@ bool ValidateNodeForMoeOffload(const Node& node,
       out_reason = "invalid INT3 expert weight dimensions for QMoE offload";
       return false;
     }
+  } else if (is_mxfp4_quant) {
+    // Schema N-packed: fc1 [E, H, I/2], fc2 [E, I, H/2]; relu2 FC1 width is I.
+    hidden = fc1_d1;
+    inter = fc2_d1;
+    scale_group = 32;
+    if (fc1_d2 * 2 != inter || fc2_d2 * 2 != hidden || hidden <= 0 || inter <= 0 || hidden > kMaxDim ||
+        inter > kMaxDim / 2 || hidden % 32 != 0 || inter % 32 != 0) {
+      out_reason = "expert weight shapes do not match the MXFP4 N-packed layout [E, H, I/2] and [E, I, H/2]";
+      return false;
+    }
   } else {
     const int64_t pack_factor = (quant_type == "int" && weight_bits == 2) ? 4 : 2;
     if (fc1_d1 == fc2_d2 * pack_factor && fc1_d2 * pack_factor == 2 * fc2_d1) {
@@ -2096,14 +2123,19 @@ bool ValidateNodeForMoeOffload(const Node& node,
       return false;
     }
   }
-  if (fc1_s_tp->dims(1) != 2 * inter || fc1_s_tp->dims(2) != hidden / scale_group ||
+  const int64_t fc1_rows = is_mxfp4_quant ? inter : 2 * inter;
+  if (fc1_s_tp->dims(1) != fc1_rows || fc1_s_tp->dims(2) != hidden / scale_group ||
       fc2_s_tp->dims(1) != hidden || fc2_s_tp->dims(2) != inter / scale_group) {
-    out_reason = "expert scale dimensions do not match [E, 2*I, H/block_size] and [E, H, I/block_size]";
+    out_reason = "expert scale dimensions do not match [E, fc1_rows, H/block_size] and [E, H, I/block_size]";
     return false;
   }
 
   for (size_t b_slot : {size_t{4}, size_t{7}}) {
     if (!input_exists(b_slot)) continue;
+    if (is_mxfp4_quant) {
+      out_reason = "MXFP4 offload does not support expert biases";
+      return false;
+    }
     const std::string& name = input_defs[b_slot]->Name();
     const auto* b_tp = get_constant_initializer(name);
     if (b_tp == nullptr) {
@@ -2123,9 +2155,10 @@ bool ValidateNodeForMoeOffload(const Node& node,
     }
   }
 
-  if (quant_type == "nvfp4") {
+  if (quant_type == "nvfp4" || is_mxfp4_quant) {
     for (size_t g_slot : {size_t{15}, size_t{16}}) {
       if (!input_exists(g_slot)) {
+        if (is_mxfp4_quant) continue;
         out_reason = "NVFP4 requires constant global scale at slot " + std::to_string(g_slot);
         return false;
       }

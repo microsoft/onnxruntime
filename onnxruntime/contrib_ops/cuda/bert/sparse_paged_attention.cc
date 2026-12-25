@@ -353,9 +353,17 @@ Status SparsePagedAttention<T, TCACHE>::ComputeInternal(
   const int64_t max_candidate_entries =
       std::min<int64_t>(static_cast<int64_t>(max_selected_entries) + max_local_entries,
                         std::numeric_limits<int>::max());
-  const int num_splits = ComputeSparsePagedAttentionSplits(
-      parameters.token_count, parameters.num_heads, static_cast<int>(max_candidate_entries),
-      device_prop.multiProcessorCount);
+  // The tensor-core MQA kernel also serves INT8 caches (it dequantizes their tiles), so plan its splits for them too.
+  const bool use_mqa_kernel = CanUseSparsePagedAttentionMqa(
+      parameters, attention_mode_, selected_kv_source_, head_sink != nullptr,
+      std::is_same_v<T, TCACHE> || std::is_same_v<TCACHE, int8_t>, device_prop.major * 10 + device_prop.minor);
+  const int num_splits = use_mqa_kernel
+                             ? ComputeSparsePagedAttentionMqaSplits(
+                                   parameters.token_count, parameters.kv_num_heads,
+                                   static_cast<int>(max_candidate_entries), device_prop.multiProcessorCount)
+                             : ComputeSparsePagedAttentionSplits(
+                                   parameters.token_count, parameters.num_heads,
+                                   static_cast<int>(max_candidate_entries), device_prop.multiProcessorCount);
   const size_t partial_rows = num_splits > 1
                                   ? static_cast<size_t>(num_splits) * parameters.token_count * parameters.num_heads
                                   : 0;

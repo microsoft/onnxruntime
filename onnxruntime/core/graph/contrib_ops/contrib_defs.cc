@@ -1373,6 +1373,9 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         .Attr("routing_type",
               "Expert routing mode: 'softmax' or 'sigmoid'.",
               AttributeProto::STRING, std::string("softmax"))
+        .Attr("relu2_softcap",
+              "When > 0, relu2 uses the soft-clamped relu(c * tanh(x / c))^2 with c = relu2_softcap.",
+              AttributeProto::FLOAT, 0.0f)
         .Attr("situ_beta",
               "Gate softcap beta for situ activation.",
               AttributeProto::FLOAT, 4.0f)
@@ -2535,7 +2538,9 @@ static OpSchema QMoESchema() {
                           AttributeProto::INT,
                           static_cast<int64_t>(0))
                     .Attr("swiglu_limit",
-                          "The limit used to clamp inputs in SwiGLU. It is infinite when limit is not provided. Does not affect GEGLU.",
+                          "The limit used to clamp inputs in SwiGLU. It is infinite when limit is not provided. Does not affect GEGLU. "
+                          "With activation_type='relu2' on CUDA, a finite positive value c selects the soft-clamped squared ReLU "
+                          "relu(c * tanh(x / c))^2.",
                           AttributeProto::FLOAT,
                           OPTIONAL_VALUE)
                     .Attr("swiglu_limit_after_activation",

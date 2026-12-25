@@ -33,6 +33,7 @@
 #include "contrib_ops/cuda/llm/fpA_intB_gemm_preprocessors.h"
 #include "contrib_ops/cuda/llm/moe_gemm/moe_gemv.h"
 #include "contrib_ops/cuda/llm/moe_gemm/moe_gemv_fp4.h"
+#include "contrib_ops/cuda/bert/wide_residual_norm_impl.h"
 #include "contrib_ops/cuda/llm/moe_gemm/moe_int2_prefill.h"
 #include "contrib_ops/cuda/llm/moe_gemm/moe_nvfp4_prefill.h"
 #include "contrib_ops/cuda/llm/moe_gemm/moe_util_kernels.h"
@@ -45,6 +46,7 @@
 #include "contrib_ops/cpu/utils/debug_macros.h"
 
 #include <algorithm>
+#include <cmath>
 #include <optional>
 #include <array>
 #include <cstring>
@@ -1142,14 +1144,22 @@ bool QMoE::BuildOffloadDescriptors(const OpKernelInfo& op_kernel_info,
       fc2_s->Location().device.Type() == OrtDevice::CPU;
   if (input_slot_exists(4)) static_cast<void>(op_kernel_info.TryGetConstantInput(4, &fc1_b));
   if (input_slot_exists(7)) static_cast<void>(op_kernel_info.TryGetConstantInput(7, &fc2_b));
-  if (quant_type_ == "nvfp4") {
+  // MXFP4 relu2 with the schema N-packed layout ([E, K, N/2], E8M0 scales): the offload FP4 GEMV reads the same
+  // N-packed bytes as the resident path, prefill streams every cold expert to the GPU, and decode runs cold experts on
+  // the CPU (N-packed MXFP4 kernels) unless cpu_execution is disabled.
+  const bool mxfp4_relu2_n_packed =
+      quant_type_ == "fp4" && expert_weight_bits_ == 4 &&
+      fc1_expert_weight_bits_ == 4 && fc2_expert_weight_bits_ == 4 && fc3_expert_weight_bits_ == 4 &&
+      weights_prepacked_mode_ != 1 && block_size_ == 32 &&
+      activation_type_ == onnxruntime::llm::kernels::cutlass_kernels::ActivationType::Relu2 &&
+      !input_slot_exists(4) && !input_slot_exists(7);
+  if (quant_type_ == "nvfp4" || mxfp4_relu2_n_packed) {
     if (input_slot_exists(15)) static_cast<void>(op_kernel_info.TryGetConstantInput(15, &fc1_g));
     if (input_slot_exists(16)) static_cast<void>(op_kernel_info.TryGetConstantInput(16, &fc2_g));
   }
 
-  // Offload reads row-major NVFP4 bytes, SM80-prepacked INT4/INT2 bytes, or raw INT3 bytes.
-  // MXFP4 and other weights_prepacked modes are N-packed in the standard path, so admitting them would
-  // change how the same initializer bytes are interpreted.
+  // Offload reads row-major NVFP4 bytes, SM80-prepacked INT4/INT2 bytes, raw INT3 bytes, or relu2 N-packed MXFP4
+  // bytes. Other weights_prepacked modes would change how the same initializer bytes are interpreted.
   const bool int4_sm80_prepacked =
       (quant_type_ == "int" && expert_weight_bits_ == 4 &&
        fc1_expert_weight_bits_ == 4 && fc2_expert_weight_bits_ == 4 && fc3_expert_weight_bits_ == 4 &&
@@ -1164,11 +1174,15 @@ bool QMoE::BuildOffloadDescriptors(const OpKernelInfo& op_kernel_info,
        weights_prepacked_mode_ == 1 && (block_size_ == 32 || block_size_ == 64 || block_size_ == 128));
   const int64_t scale_group = (int3_raw || int2_sm80_prepacked) ? block_size_ : ((quant_type_ == "nvfp4") ? 16 : 32);
   const int64_t min_k_tile = (int4_sm80_prepacked || int2_sm80_prepacked) ? 64 : 32;
-  const uint64_t scale_elem_bytes = (quant_type_ == "nvfp4") ? sizeof(uint8_t) : sizeof(uint16_t);
+  const int64_t fc1_mult = mxfp4_relu2_n_packed ? 1 : 2;
+  const uint64_t scale_elem_bytes =
+      (quant_type_ == "nvfp4" || mxfp4_relu2_n_packed) ? sizeof(uint8_t) : sizeof(uint16_t);
   const bool weight_and_scale_dtypes_ok =
       has_const_weights && fc1_w->IsDataType<uint8_t>() && fc2_w->IsDataType<uint8_t>() &&
       ((quant_type_ == "nvfp4")
            ? (fc1_s->IsDataType<Float8E4M3FN>() && fc2_s->IsDataType<Float8E4M3FN>())
+       : mxfp4_relu2_n_packed
+           ? (fc1_s->IsDataType<Float8E8M0>() && fc2_s->IsDataType<Float8E8M0>())
            : (is_fp16_ ? (fc1_s->IsDataType<MLFloat16>() && fc2_s->IsDataType<MLFloat16>())
                        : (fc1_s->IsDataType<BFloat16>() && fc2_s->IsDataType<BFloat16>())));
 
@@ -1183,13 +1197,13 @@ bool QMoE::BuildOffloadDescriptors(const OpKernelInfo& op_kernel_info,
                       : onnxruntime::contrib::cuda::qmoe::ResolveNvfp4BankDims(
                             fc1_w->Shape(), fc2_w->Shape(), scale_group,
                             fc1_s->SizeInBytes(), fc2_s->SizeInBytes(), scale_elem_bytes,
-                            int2_sm80_prepacked ? 4 : 2, min_k_tile))
+                            int2_sm80_prepacked ? 4 : 2, min_k_tile, fc1_mult))
           : onnxruntime::contrib::cuda::qmoe::Nvfp4BankDims{};
   const bool scale_shapes_ok =
       bank_dims.valid &&
       fc1_s->Shape().NumDimensions() == 3 && fc2_s->Shape().NumDimensions() == 3 &&
       fc1_s->Shape()[0] == fc1_w->Shape()[0] && fc2_s->Shape()[0] == fc1_w->Shape()[0] &&
-      fc1_s->Shape()[1] == 2 * bank_dims.inter && fc1_s->Shape()[2] == bank_dims.hidden / scale_group &&
+      fc1_s->Shape()[1] == fc1_mult * bank_dims.inter && fc1_s->Shape()[2] == bank_dims.hidden / scale_group &&
       fc2_s->Shape()[1] == bank_dims.hidden && fc2_s->Shape()[2] == bank_dims.inter / scale_group;
   onnxruntime::contrib::qmoe_shared::Nvfp4ExpertBlockLayout host_layout{};
   const bool layout_ok =
@@ -1205,7 +1219,7 @@ bool QMoE::BuildOffloadDescriptors(const OpKernelInfo& op_kernel_info,
                   ? onnxruntime::contrib::qmoe_shared::MakeNvfp4ExpertBlockLayout(
                         bank_dims.hidden, bank_dims.inter, &host_layout)
                   : onnxruntime::contrib::qmoe_shared::MakeMxfp4ExpertBlockLayout(
-                        bank_dims.hidden, bank_dims.inter, &host_layout)));
+                        bank_dims.hidden, bank_dims.inter, &host_layout, fc1_mult)));
 
   const bool is_interleaved_swiglu =
       (activation_type_ == onnxruntime::llm::kernels::cutlass_kernels::ActivationType::Swiglu) &&
@@ -1225,7 +1239,7 @@ bool QMoE::BuildOffloadDescriptors(const OpKernelInfo& op_kernel_info,
        fc2_b->Shape()[0] == fc1_w->Shape()[0] && fc2_b->Shape()[1] == bank_dims.hidden);
   const bool biases_ok = fc1_bias_ok && fc2_bias_ok;
   const bool nvfp4_globals_ok =
-      (quant_type_ != "nvfp4") ||
+      (quant_type_ != "nvfp4" && !mxfp4_relu2_n_packed) ||
       (fc1_g != nullptr && fc2_g != nullptr &&
        fc1_g->Location().device.Type() == OrtDevice::CPU &&
        fc2_g->Location().device.Type() == OrtDevice::CPU &&
@@ -1240,9 +1254,9 @@ bool QMoE::BuildOffloadDescriptors(const OpKernelInfo& op_kernel_info,
   const bool node_eligible =
       sm_ok &&
       topk_ok &&
-      (nvfp4_weights_row_major_ || int4_sm80_prepacked || int3_raw || int2_sm80_prepacked) &&
+      (nvfp4_weights_row_major_ || int4_sm80_prepacked || int3_raw || int2_sm80_prepacked || mxfp4_relu2_n_packed) &&
       (expert_weight_bits_ == 4 || int3_raw || int2_sm80_prepacked) &&
-      is_interleaved_swiglu &&
+      (is_interleaved_swiglu || mxfp4_relu2_n_packed) &&
       !use_sparse_mixer_ &&
       !has_unsupported_slot &&
       has_const_weights &&
@@ -1257,8 +1271,10 @@ bool QMoE::BuildOffloadDescriptors(const OpKernelInfo& op_kernel_info,
                 "', nvfp4_row_major_weights=", nvfp4_weights_row_major_,
                 " (expected 'nvfp4' with weights_prepacked=1, prepacked 'int' INT4 with weights_prepacked=1 and block_size=32, "
                 "prepacked 'int' INT2 with weights_prepacked=1 and block_size in {32,64,128}, "
-                "or raw 'int' INT3 with weights_prepacked=0 and block_size in {32,64,128})",
+                "or raw 'int' INT3 with weights_prepacked=0 and block_size in {32,64,128}, "
+                "or N-packed relu2 'fp4' MXFP4 with block_size=32 and no biases)",
                 ", int4_sm80_prepacked=", int4_sm80_prepacked, ", int3_raw=", int3_raw,
+                ", mxfp4_relu2_n_packed=", mxfp4_relu2_n_packed,
                 ", int2_sm80_prepacked=", int2_sm80_prepacked,
                 ", swiglu_fusion=", swiglu_fusion_, ", use_sparse_mixer=", use_sparse_mixer_,
                 ", unsupported_slot=", bad_slot_idx, ", has_const_cpu_weights=", has_const_weights,
@@ -1326,7 +1342,10 @@ bool QMoE::BuildOffloadDescriptors(const OpKernelInfo& op_kernel_info,
   offload_capabilities_.supports_full_gpu_resident = true;
   offload_capabilities_.supports_hybrid_doorbell_decode = true;
   offload_capabilities_.supports_gpu_streaming_prefill = true;
-  offload_capabilities_.supports_file_backed_bounded_host_cache = true;
+  // The relu2 CPU kernels read the bank tensors in place; they do not run from bounded host cache blocks.
+  offload_capabilities_.supports_file_backed_bounded_host_cache =
+      !mxfp4_relu2_n_packed ||
+      offload_policy_.cpu_execution == onnxruntime::moe_offload::CpuExecutionMode::kDisabled;
   offload_capabilities_.supports_cuda_graph_capture = true;
   offload_capabilities_.decode_kernel_skips_negative_slots = true;
   offload_capabilities_.source_bytes_per_expert = raw_slot_bytes;
@@ -1877,6 +1896,10 @@ Status QMoE::ComputeExperts(OpKernelContext* context, bool* shared_expert_done) 
   // GEGLU shares gated shapes, not the SwiGLU-only GEMV/prefill implementations.
   const bool is_fused_gated = is_fused_swiglu ||
                               activation_type_ == onnxruntime::llm::kernels::cutlass_kernels::ActivationType::Geglu;
+  // Squared ReLU (optionally soft-clamped by swiglu_limit) is not gated: the FP4 decode GEMV runs FC1 with N =
+  // inter_size and applies the activation in a separate elementwise pass.
+  const bool is_relu2_gemv =
+      activation_type_ == onnxruntime::llm::kernels::cutlass_kernels::ActivationType::Relu2;
   MoEParameters moe_params;
   // Prefer the cached shapes when PrePack consumed the source initializer.
   const TensorShape& fc1_shape = weights_consumed_by_prepack ? fc1_weights_shape_ : fc1_experts_weights->Shape();
@@ -2212,11 +2235,11 @@ Status QMoE::ComputeExperts(OpKernelContext* context, bool* shared_expert_done) 
       (k_ == 1 || k_ == 2 || k_ == 4 || k_ == 6 || k_ == 8 || k_ == 10) &&
       moe_params.num_experts <= 1022;
   if (!use_fp4_deep_gemm && (offload_backend_ == nullptr || has_offload_full_view) && is_fp4_family &&
-      fp4_decode_regime && enable_fp4_gemv_ && is_fused_swiglu && fp4_gemv_buffers_ready &&
+      fp4_decode_regime && enable_fp4_gemv_ && (is_fused_swiglu || is_relu2_gemv) && fp4_gemv_buffers_ready &&
       fp4_gemv_prologue_supported) {
     namespace gemv = onnxruntime::llm::kernels::moe_gemv;
     const int64_t expanded = moe_params.num_rows * static_cast<int64_t>(k_);
-    const int64_t fc1_n = moe_params.inter_size * 2;
+    const int64_t fc1_n = is_relu2_gemv ? moe_params.inter_size : moe_params.inter_size * 2;
     const int gemv_group_size = is_nvfp4 ? 16 : 32;
     const int64_t max_gemv_rows =
         (use_raw_nvfp4_gemv && nvfp4_weights_row_major_ && !is_fp16_ && sm_ >= 89) ? int64_t{4096} : int64_t{256};
@@ -3500,7 +3523,7 @@ Status QMoE::ComputeExperts(OpKernelContext* context, bool* shared_expert_done) 
     const int64_t expanded = num_rows * static_cast<int64_t>(k_);
     const int64_t hidden = moe_params.hidden_size;
     const int64_t inter = moe_params.inter_size;
-    const int64_t fc1_n = inter * 2;
+    const int64_t fc1_n = is_relu2_gemv ? inter : inter * 2;
     // MXFP4 uses block size 32 (e2m1 + e8m0); NVFP4 uses block size 16 (e2m1 + e4m3).
     const int gemv_group_size = is_nvfp4 ? 16 : 32;
     // When the SM80 grouped-GEMM prefill repurposes gemv_fp4_fc*_weights_ for its pair-
@@ -3695,7 +3718,8 @@ Status QMoE::ComputeExperts(OpKernelContext* context, bool* shared_expert_done) 
         fp4_gemv_pdl && use_raw_nvfp4_gemv && nvfp4_weights_row_major_ && sm_ >= 90;
     auto run_fused = [&](auto* t_ptr) {
       using T = std::remove_pointer_t<decltype(t_ptr)>;
-      const bool skip_expand = fp4_gemv_skip_expand_;
+      // The plain (non-SwiGLU) FC1 GEMV reads permuted rows, so relu2 always expands the input first.
+      const bool skip_expand = fp4_gemv_skip_expand_ && !is_relu2_gemv;
       if (!skip_expand) {
         ck::expandInputRowsKernelLauncher<T, T>(
             static_cast<const T*>(input->DataRaw()), static_cast<T*>(p_act_buf.get()),
@@ -3704,6 +3728,19 @@ Status QMoE::ComputeExperts(OpKernelContext* context, bool* shared_expert_done) 
       }
 
       auto launch_fc1 = [&](MoeGemvConfig cfg, bool pdl = false) {
+        if (is_relu2_gemv) {
+          gemv::launch_moe_gemv_fp4_symmetric<T>(
+              static_cast<const T*>(p_act_buf.get()), gemv_fc1_weight,
+              static_cast<const T*>(gemv_fp4_fc1_scales_.get()), gemv_fc1_raw_block_scales,
+              gemv_fc1_raw_global_scales, static_cast<const T*>(fc1_bias), static_cast<T*>(p_fc1_buf.get()),
+              p_efto, p_exp, num_experts, expanded, inter, hidden, gemv_group_size, sm_, cfg,
+              fc1_gemv_sm80_layout, use_raw_nvfp4_gemv, stream, nvfp4_weights_row_major_,
+              nvfp4_fc1_decode_scale_eligible_, &fc1_used_decode, pdl);
+          const float clamp = std::isfinite(swiglu_limit_) && swiglu_limit_ > 0.0f ? swiglu_limit_ : 0.0f;
+          ORT_THROW_IF_ERROR(LaunchSquaredRelu<T>(stream, static_cast<const T*>(p_fc1_buf.get()),
+                                                  static_cast<T*>(p_fc1_buf.get()), expanded * inter, clamp));
+          return;
+        }
         gemv::launch_moe_gemv_fp4_symmetric_interleaved_swiglu<T>(
             skip_expand ? static_cast<const T*>(input->DataRaw()) : static_cast<const T*>(p_act_buf.get()),
             gemv_fc1_weight,

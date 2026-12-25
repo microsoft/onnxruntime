@@ -314,6 +314,16 @@ __global__ void doActivationKernel(T* output, const GemmOutputType* gemm_result,
             if (gate_part[i] == -CUDART_INF_F) gate_act[i] = 0.0f;
           }
         }
+        if constexpr (std::is_same_v<ActFn<float>, ReluSquared<float>>) {
+          // A finite limit c selects the soft-clamped squared ReLU relu(c * tanh(x / c))^2.
+          const float c = activation_params.limit;
+          if (isfinite(c) && c > 0.0f) {
+            for (int i = 0; i < ACTIVATION_ELEM_PER_THREAD; ++i) {
+              const float x = fmaxf(c * tanhf(gate_part[i] / c), 0.0f);
+              gate_act[i] = x * x;
+            }
+          }
+        }
         gate_act = gate_act * linear_part;
       }
 
@@ -448,6 +458,16 @@ __global__ void doActivationKernel(T* output, const GemmOutputType* gemm_result,
           if constexpr (IsSiLu) {
             for (int i = 0; i < ACTIVATION_ELEM_PER_THREAD; ++i) {
               if (gate_part[i] == -CUDART_INF_F) gate_act[i] = 0.0f;
+            }
+          }
+          if constexpr (std::is_same_v<ActFn<float>, ReluSquared<float>>) {
+            // A finite limit c selects the soft-clamped squared ReLU relu(c * tanh(x / c))^2.
+            const float c = activation_params.limit;
+            if (isfinite(c) && c > 0.0f) {
+              for (int i = 0; i < ACTIVATION_ELEM_PER_THREAD; ++i) {
+                const float x = fmaxf(c * tanhf(gate_part[i] / c), 0.0f);
+                gate_act[i] = x * x;
+              }
             }
           }
           if (gated) {

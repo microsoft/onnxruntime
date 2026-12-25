@@ -178,6 +178,15 @@ def _capture_native_stderr():
 
 
 _RESIDENT_LOG_RE = re.compile(r"resident layer=(\d+) slots=(\d+) hit_routes=(\d+) routes=(\d+)")
+# Per streaming call that consumed a cross-layer prestaging job: its waves and the waves DMA'd from the prestaged buffer.
+_LOOKAHEAD_LOG_RE = re.compile(
+    r"lookahead layer=(\d+) waves=(\d+) prestaged=(\d+) wait_ms=[\d.]+ device=(\d+) direct=(\d+)"
+)
+_LOOKAHEAD_EXPERTS_RE = re.compile(
+    r"lookahead layer=1 waves=(\d+) prestaged=(\d+) .*device=1 .*posted=(\d+) streamed=(\d+) skipped=(\d+)"
+)
+_LOOKAHEAD_LOAN_RE = re.compile(r"lookahead loan borrowed_mib=[\d.]+ mapped_mib=[\d.]+ slots=(\d+)/\d+")
+_LOOKAHEAD_RETURN_RE = re.compile(r"lookahead return released_mib=[\d.]+")
 
 
 def _resident_log_rows(log_text: str) -> dict[int, tuple[int, int, int]]:
@@ -608,6 +617,246 @@ def _build_canonical_nvfp4_qmoe_model(
             helper.make_opsetid("", 20),
             helper.make_opsetid("com.microsoft", 1),
         ],
+    )
+    model_path = os.path.join(model_dir, "model.onnx")
+    onnx.save_model(model, model_path)
+    return model_path
+
+
+def _build_mxfp4_relu2_qmoe_model(
+    model_dir: str,
+    num_experts: int,
+    hidden_size: int,
+    inter_size: int,
+    top_k: int,
+    seed: int,
+    use_fp16: bool,
+    swiglu_limit: float | None = None,
+) -> str:
+    """Builds one MXFP4 relu2 QMoE node with the schema N-packed layout and external-data initializers.
+
+    FC1 is [E, H, I/2] (relu2 is not gated, so its width is I) and FC2 is [E, I, H/2]. Block scales are nonuniform
+    E8M0 codes and the per-expert global scales differ between experts and between FC1 and FC2.
+    """
+    rng = np.random.default_rng(seed)
+    ext_filename = "weights.data"
+    act_onnx_dtype = TensorProto.FLOAT16 if use_fp16 else TensorProto.BFLOAT16
+    blk = 32
+    # E8M0 codes 124/125/126 are 2^-3, 2^-2 and 2^-1.
+    scale_choices = np.array([124, 125, 126], dtype=np.uint8)
+    tensors = [
+        (
+            "fc1_w",
+            rng.integers(0, 256, size=(num_experts, hidden_size, inter_size // 2), dtype=np.uint8),
+            TensorProto.UINT8,
+        ),
+        (
+            "fc1_s",
+            rng.choice(scale_choices, size=(num_experts, inter_size, hidden_size // blk)),
+            TensorProto.FLOAT8E8M0,
+        ),
+        (
+            "fc2_w",
+            rng.integers(0, 256, size=(num_experts, inter_size, hidden_size // 2), dtype=np.uint8),
+            TensorProto.UINT8,
+        ),
+        (
+            "fc2_s",
+            rng.choice(scale_choices, size=(num_experts, hidden_size, inter_size // blk)),
+            TensorProto.FLOAT8E8M0,
+        ),
+        ("fc1_g", rng.uniform(0.2, 0.4, size=(num_experts,)).astype(np.float32), TensorProto.FLOAT),
+        ("fc2_g", rng.uniform(0.05, 0.15, size=(num_experts,)).astype(np.float32), TensorProto.FLOAT),
+    ]
+    initializers = []
+    offset = 0
+    with open(os.path.join(model_dir, ext_filename), "wb") as wf:
+        for name, arr, onnx_dtype in tensors:
+            pad = (4096 - (offset % 4096)) % 4096
+            wf.write(b"\x00" * pad)
+            offset += pad
+            raw = np.ascontiguousarray(arr).tobytes()
+            wf.write(raw)
+            t = helper.make_tensor(name=name, data_type=onnx_dtype, dims=list(arr.shape), vals=raw, raw=True)
+            onnx.external_data_helper.set_external_data(t, location=ext_filename, offset=offset, length=len(raw))
+            t.data_location = TensorProto.EXTERNAL
+            t.ClearField("raw_data")
+            offset += len(raw)
+            initializers.append(t)
+
+    node_kwargs = {
+        "activation_type": "relu2",
+        "k": top_k,
+        "normalize_routing_weights": 1,
+        "expert_weight_bits": 4,
+        "block_size": blk,
+        "quant_type": "fp4",
+        "weights_prepacked": 0,
+    }
+    if swiglu_limit is not None:
+        node_kwargs["swiglu_limit"] = swiglu_limit
+    node = helper.make_node(
+        "QMoE",
+        inputs=[
+            "X",
+            "router_probs",
+            "fc1_w",
+            "fc1_s",
+            "",
+            "fc2_w",
+            "fc2_s",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "fc1_g",
+            "fc2_g",
+        ],
+        outputs=["Y"],
+        name="model/layers.0/mlp/QMoE_node_0",
+        domain="com.microsoft",
+        **node_kwargs,
+    )
+    graph = helper.make_graph(
+        [node],
+        "qmoe_v4_mxfp4_relu2_test",
+        [
+            helper.make_tensor_value_info("X", act_onnx_dtype, ["T", hidden_size]),
+            helper.make_tensor_value_info("router_probs", act_onnx_dtype, ["T", num_experts]),
+        ],
+        [helper.make_tensor_value_info("Y", act_onnx_dtype, ["T", hidden_size])],
+        initializer=initializers,
+    )
+    model = helper.make_model(
+        graph, opset_imports=[helper.make_opsetid("", 20), helper.make_opsetid("com.microsoft", 1)]
+    )
+    model_path = os.path.join(model_dir, "model.onnx")
+    onnx.save_model(model, model_path)
+    return model_path
+
+
+def _build_relu2_mxfp4_qmoe_model(
+    model_dir: str,
+    num_layers: int = 2,
+    num_experts: int = 16,
+    hidden_size: int = 256,
+    inter_size: int = 512,
+    top_k: int = 4,
+    seed: int = 42,
+    use_fp16: bool = False,
+    routed_scaling_factor: float = 2.5,
+    swiglu_limit: float = 16.0,
+) -> str:
+    """Builds a chain of squared-ReLU QMoE layers whose MXFP4 experts use the schema N-packed layout.
+
+    FC1 is [E, H, I/2] and FC2 [E, I, H/2] E2M1 codes packed along N, with [E, N, K/32] E8M0 block scales and float
+    per-expert global scales, routed by sigmoid scores plus a router bias, like latent-MoE exports (NemoChonk).
+    weights_prepacked is omitted and there are no expert biases. The popularity profile ranks the same experts first
+    in every layer, so static placement keeps experts (3 * j) % E for j < resident slots on the GPU.
+    """
+    rng = np.random.default_rng(seed)
+    ext_filename = "weights.data"
+    act_onnx_dtype = TensorProto.FLOAT16 if use_fp16 else TensorProto.BFLOAT16
+    nodes = []
+    initializers = []
+    offset = 0
+    with open(os.path.join(model_dir, ext_filename), "wb") as wf:
+
+        def add_tensor(name, arr, onnx_dtype):
+            nonlocal offset
+            pad = (4096 - offset % 4096) % 4096
+            wf.write(b"\x00" * pad)
+            offset += pad
+            raw = arr.tobytes()
+            wf.write(raw)
+            t = helper.make_tensor(name=name, data_type=onnx_dtype, dims=list(arr.shape), vals=raw, raw=True)
+            onnx.external_data_helper.set_external_data(t, location=ext_filename, offset=offset, length=len(raw))
+            t.data_location = TensorProto.EXTERNAL
+            t.ClearField("raw_data")
+            offset += len(raw)
+            initializers.append(t)
+            return name
+
+        e, h, i = num_experts, hidden_size, inter_size
+        cur_in = "X"
+        for l_idx in range(num_layers):
+            prefix = f"model.layers.{l_idx}.mlp"
+            # E8M0 codes 124..126 are 2^-3..2^-1. The global scales put FC1 outputs where the soft cap bends them and
+            # keep each layer's output on the scale of its input.
+            w1 = add_tensor(
+                f"{prefix}.fc1_experts_weights",
+                rng.integers(0, 256, size=(e, h, i // 2), dtype=np.uint8),
+                TensorProto.UINT8,
+            )
+            s1 = add_tensor(
+                f"{prefix}.fc1_scales",
+                rng.integers(124, 127, size=(e, i, h // 32), dtype=np.uint8),
+                TensorProto.FLOAT8E8M0,
+            )
+            w2 = add_tensor(
+                f"{prefix}.fc2_experts_weights",
+                rng.integers(0, 256, size=(e, i, h // 2), dtype=np.uint8),
+                TensorProto.UINT8,
+            )
+            s2 = add_tensor(
+                f"{prefix}.fc2_scales",
+                rng.integers(124, 127, size=(e, h, i // 32), dtype=np.uint8),
+                TensorProto.FLOAT8E8M0,
+            )
+            rb_f32 = rng.uniform(-0.25, 0.25, size=(e,)).astype(np.float32)
+            rb = add_tensor(f"{prefix}.router_bias", _encode_act_dtype_u16(rb_f32, use_fp16), act_onnx_dtype)
+            g1 = add_tensor(
+                f"{prefix}.fc1_global_scales",
+                rng.uniform(0.375, 0.625, size=(e,)).astype(np.float32),
+                TensorProto.FLOAT,
+            )
+            g2 = add_tensor(
+                f"{prefix}.fc2_global_scales",
+                rng.uniform(0.0015, 0.0025, size=(e,)).astype(np.float32),
+                TensorProto.FLOAT,
+            )
+            out_name = "Y" if l_idx == num_layers - 1 else f"H_{l_idx}"
+            nodes.append(
+                helper.make_node(
+                    "QMoE",
+                    inputs=[cur_in, "router_probs", w1, s1, "", w2, s2, "", "", "", "", "", "", "", rb, g1, g2],
+                    outputs=[out_name],
+                    name=f"model/layers.{l_idx}/mlp/QMoE_node_{l_idx}",
+                    domain="com.microsoft",
+                    activation_type="relu2",
+                    normalize_routing_weights=1,
+                    k=top_k,
+                    expert_weight_bits=4,
+                    block_size=32,
+                    quant_type="fp4",
+                    routing_type="sigmoid",
+                    routed_scaling_factor=routed_scaling_factor,
+                    swiglu_limit=swiglu_limit,
+                )
+            )
+            cur_in = out_name
+
+    pairs = [(l_idx, (rank * 3) % num_experts) for rank in range(num_experts) for l_idx in range(num_layers)]
+    with open(os.path.join(model_dir, "expert-profile.bin"), "wb") as pf:
+        pf.write(struct.pack("<6I", 0x50525453, 1, num_layers, num_experts, num_layers * num_experts, len(pairs)))
+        pf.writelines(struct.pack("<2H", l_id, e_id) for l_id, e_id in pairs)
+
+    graph = helper.make_graph(
+        nodes,
+        "qmoe_v4_relu2_mxfp4_test",
+        [
+            helper.make_tensor_value_info("X", act_onnx_dtype, ["T", hidden_size]),
+            helper.make_tensor_value_info("router_probs", act_onnx_dtype, ["T", num_experts]),
+        ],
+        [helper.make_tensor_value_info("Y", act_onnx_dtype, ["T", hidden_size])],
+        initializer=initializers,
+    )
+    model = helper.make_model(
+        graph, opset_imports=[helper.make_opsetid("", 20), helper.make_opsetid("com.microsoft", 1)]
     )
     model_path = os.path.join(model_dir, "model.onnx")
     onnx.save_model(model, model_path)
@@ -1194,8 +1443,9 @@ class TestQMoEOffloadV4(unittest.TestCase):
         return out.astype(np.float32)
 
     def test_v4_mxfp4_offload_is_rejected_when_required_and_ignored_when_auto(self):
-        # Only NVFP4 with weights_prepacked=1 defines the K-packed row-major layout the offload kernels read, so
-        # MXFP4 nodes must neither be relocated nor reinterpreted.
+        # MXFP4 offload reads only the schema N-packed layout (weights_prepacked!=1) of relu2 experts. These MXFP4 nodes
+        # use weights_prepacked=1 (and SwiGLU), so they must be rejected in mode="required" with the layout-specific
+        # reason and neither relocated nor reinterpreted in mode="auto".
         with tempfile.TemporaryDirectory() as tmpdir:
             for use_fp16 in (False, True):
                 sub_dir = os.path.join(tmpdir, "fp16" if use_fp16 else "bf16")
@@ -1212,7 +1462,7 @@ class TestQMoEOffloadV4(unittest.TestCase):
                     quant_type="fp4",
                     use_fp16=use_fp16,
                 )
-                with self.assertRaisesRegex(Exception, "expected 'nvfp4'"):
+                with self.assertRaisesRegex(Exception, r"MXFP4 offload requires .*weights_prepacked!=1"):
                     self._make_session(model_path, {"session.moe.offload.mode": "required"})
 
                 sess_base = self._make_session(model_path, {"session.moe.offload.mode": "disabled"})
@@ -1292,6 +1542,172 @@ class TestQMoEOffloadV4(unittest.TestCase):
                         Exception, "quant_type='int' offload requires|rejected node|INT3 requires.*weights_prepacked=0"
                     ):
                         self._make_session(int_path, {"session.moe.offload.mode": "required"})
+
+    def test_v4_mxfp4_relu2_hybrid_decode_and_streaming_prefill_parity(self):
+        # relu2 MXFP4 in the schema N-packed layout is admitted with or without the CPU path. With it, decode-sized calls
+        # run cold experts on the CPU behind the doorbell (N-packed MXFP4 kernels). Either way, prefill streams the cold
+        # experts to the GPU, where chunks of at least 256 routes run the dequantized dense grouped GEMM and the resident
+        # hits run in 4096-route chunks between the streamed waves.
+        num_layers, num_experts, hidden, inter, top_k = 2, 16, 256, 512, 4
+        resident_experts = [(3 * rank) % num_experts for rank in range(6)]
+        slot_bytes = hidden * inter + hidden * inter // 16 + 2 * 4
+        fixed_bytes = 2 * num_experts * 4
+        dense_re = re.compile(r"MXFP4 relu2 dense layer=(\d+) source=(\w+) routes=(\d+) dense_routes=(\d+)")
+
+        def make_inputs(rng, rows, use_fp16=False):
+            x = _round_to_act_dtype(rng.standard_normal((rows, hidden), dtype=np.float32) * 0.5, use_fp16)
+            r = rng.standard_normal((rows, num_experts), dtype=np.float32)
+            # Favor the resident experts so the 16384 routes of a 4096-row call hold more than 4096 resident hits.
+            r[:, resident_experts] += 1.0
+            return x, _round_to_act_dtype(r, use_fp16)
+
+        def offload_config(cpu_execution):
+            return {
+                "session.moe.offload.mode": "required",
+                "session.moe.offload.placement": "static",
+                "session.moe.offload.popularity_file": "expert-profile.bin",
+                "session.moe.offload.cpu_execution": cpu_execution,
+                # Six of the 16 experts of each layer are resident.
+                "session.moe.offload.device_expert_bytes": str(num_layers * fixed_bytes + 12 * slot_bytes),
+                "session.moe.offload.prefill_wave_experts": "4",
+            }
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for use_fp16 in (False, True):
+                dtype_tag = "fp16" if use_fp16 else "bf16"
+                sub_dir = os.path.join(tmpdir, dtype_tag)
+                os.makedirs(sub_dir)
+                model_path = _build_relu2_mxfp4_qmoe_model(
+                    sub_dir, num_layers, num_experts, hidden, inter, top_k, seed=4242 + int(use_fp16), use_fp16=use_fp16
+                )
+                runner = self._run_fp16 if use_fp16 else self._run_bf16
+                ref = self._make_session(model_path, {"session.moe.offload.mode": "disabled"})
+                try:
+                    for cpu_execution in ("enabled", "disabled"):
+                        label = f"{dtype_tag}_cpu_{cpu_execution}"
+                        device_lookahead = cpu_execution == "enabled"
+                        with self.subTest(case=label):
+                            rng = np.random.default_rng(4343)
+                            with (
+                                mock.patch.dict(
+                                    os.environ,
+                                    {
+                                        "ORT_QMOE_SHARED_RESIDENT_LOG": "1",
+                                        "ORT_QMOE_SHARED_CPU_TIMING": "1",
+                                        "ORT_QMOE_STREAM_LOOKAHEAD_DEVICE": str(int(device_lookahead)),
+                                        "ORT_QMOE_STREAM_LOOKAHEAD_DEVICE_MIN_ROWS": "4096",
+                                    },
+                                ),
+                                _capture_native_stderr() as captured,
+                            ):
+                                sess = self._make_session(model_path, offload_config(cpu_execution))
+                                try:
+                                    lengths = (1, 2, 4, 1, 300, 4096)
+                                    if device_lookahead:
+                                        lengths += (1, 4096)
+                                    for rows in lengths:
+                                        x, r = make_inputs(rng, rows, use_fp16)
+                                        self._assert_parity(runner(ref, x, r), runner(sess, x, r), f"{label}(T={rows})")
+                                    if device_lookahead:
+                                        # Two cold experts are prestaged but never routed.
+                                        x, r = make_inputs(rng, 4096, use_fp16)
+                                        r[:, [5, 8]] = -100.0
+                                        self._assert_parity(runner(ref, x, r), runner(sess, x, r), f"{label}(unrouted)")
+                                finally:
+                                    del sess
+                                    gc.collect()
+                            log_text = captured[0]
+                            self.assertEqual(_resident_slots_per_layer(log_text), {0: 6, 1: 6}, log_text)
+                            tiles = _stream_tiles_per_layer(log_text)
+                            dense = [(int(m[1]), m[2], int(m[3]), int(m[4])) for m in dense_re.finditer(log_text)]
+                            for layer in range(num_layers):
+                                self.assertGreaterEqual(tiles.get(layer, 0), 2, log_text)
+                                for source in ("streamed", "resident"):
+                                    self.assertTrue(
+                                        any(l_id == layer and src == source and n > 0 for l_id, src, _, n in dense),
+                                        f"layer {layer} ran no dense {source} chunk:\n{log_text}",
+                                    )
+                                # The 4096-row call's resident hits fill at least one whole chunk.
+                                self.assertIn(
+                                    4096,
+                                    [routes for l_id, src, routes, _ in dense if l_id == layer and src == "resident"],
+                                    log_text,
+                                )
+                            if cpu_execution == "enabled":
+                                cpu_rows = _cpu_path_route_rows(log_text)
+                                self.assertEqual(sorted(cpu_rows), list(range(num_layers)), log_text)
+                                for calls, _, cold_routes in cpu_rows.values():
+                                    self.assertGreater(calls, 0, log_text)
+                                    self.assertGreater(cold_routes, 0, log_text)
+                            else:
+                                cpu_calls = [int(m[2]) for m in _CPU_PATH_LOG_RE.finditer(log_text)]
+                                self.assertFalse(any(cpu_calls), log_text)
+                            # Verify that both device jobs (separated by decode) actually supply layer 1's waves.
+                            prestaged = [
+                                int(m[4]) for m in _LOOKAHEAD_LOG_RE.finditer(log_text) if m[1] == "1" and int(m[3]) > 0
+                            ]
+                            self.assertGreaterEqual(
+                                prestaged.count(int(device_lookahead)), 2 if device_lookahead else 1, log_text
+                            )
+                            if device_lookahead:
+                                self.assertTrue(any(int(m[5]) for m in _LOOKAHEAD_LOG_RE.finditer(log_text)), log_text)
+                                # Each prefill borrows the device buffer and the decode between them returns it.
+                                loans = [int(m[1]) for m in _LOOKAHEAD_LOAN_RE.finditer(log_text)]
+                                self.assertEqual(len(loans), 2, log_text)
+                                self.assertTrue(all(slots > 0 for slots in loans), log_text)
+                                self.assertEqual(len(_LOOKAHEAD_RETURN_RE.findall(log_text)), 1, log_text)
+                                # The last prefill streams all but the two unrouted experts, still from the job alone.
+                                experts = [tuple(map(int, m)) for m in _LOOKAHEAD_EXPERTS_RE.findall(log_text)]
+                                waves, prestaged_waves, posted, streamed, skipped = experts[-1]
+                                self.assertEqual(prestaged_waves, waves, log_text)
+                                self.assertEqual(posted - streamed, 2, log_text)
+                                self.assertLessEqual(skipped, 2, log_text)
+                            else:
+                                self.assertIsNone(_LOOKAHEAD_LOAN_RE.search(log_text), log_text)
+
+                    if use_fp16:
+                        continue
+                    with self.subTest(case="bf16_cpu_enabled_cuda_graph_replay"):
+                        cudart = _load_cudart()
+                        if cudart is None:
+                            self.skipTest("CUDA runtime library is required to update captured GPU inputs in place")
+                        graph_model = _wrap_qmoe_model_with_cast_io(
+                            model_path, os.path.join(sub_dir, "graph.onnx"), hidden, num_experts
+                        )
+                        rows = 2
+                        sess_g = self._make_session(
+                            graph_model,
+                            offload_config("enabled"),
+                            cuda_options={"enable_cuda_graph": "1", "min_num_runs_before_cuda_graph_capture": "2"},
+                        )
+                        device_id = self._device_id(self._selected_plugin_device())
+                        x_ptr = _cuda_malloc(cudart, rows * hidden * 4, device_id)
+                        r_ptr = _cuda_malloc(cudart, rows * num_experts * 4, device_id)
+                        try:
+                            binding = sess_g.io_binding()
+                            binding.bind_input("X_f32", "cuda", device_id, np.float32, [rows, hidden], x_ptr.value)
+                            binding.bind_input("R_f32", "cuda", device_id, np.float32, [rows, num_experts], r_ptr.value)
+                            binding.bind_output("Y_f32", "cuda", device_id)
+                            rng = np.random.default_rng(4444)
+                            for step in range(6):
+                                x, r = make_inputs(rng, rows)
+                                _cuda_upload(cudart, x_ptr, x)
+                                _cuda_upload(cudart, r_ptr, r)
+                                sess_g.run_with_iobinding(binding)
+                                self._assert_parity(
+                                    self._run_bf16(ref, x, r),
+                                    binding.copy_outputs_to_cpu()[0],
+                                    f"bf16_cuda_graph_replay(step={step})",
+                                )
+                            del binding
+                        finally:
+                            cudart.cudaFree(x_ptr)
+                            cudart.cudaFree(r_ptr)
+                            del sess_g
+                            gc.collect()
+                finally:
+                    del ref
+                    gc.collect()
 
     def test_v4_embedded_heap_weights_bounded_cache_eviction_safety(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -2589,6 +3005,90 @@ int main() {
             self.assertRegex(log_text, r"stream budget layer=0 tile=\d+->\d+ wave=8->[1-7]\b")
             self.assertGreater(_stream_tiles_per_layer(log_text).get(0, 0), 0, log_text)
 
+    def test_v4_mxfp4_relu2_offload_matches_gpu_path(self):
+        # GPU-only MXFP4 relu2 offload must match the ordinary CUDA QMoE path on the same N-packed bytes, both when every
+        # expert is resident and when cold experts stream in multiple waves through pinned staging or registered banks.
+        num_experts, hidden, inter, top_k = 16, 128, 64, 4
+        slot_bytes = inter * hidden // 2 + hidden * inter // 2 + inter * hidden // 32 + hidden * inter // 32 + 8
+        fixed_table_bytes = 2 * num_experts * 4
+        configs = {
+            "resident": ({"session.moe.offload.device_expert_bytes": str(64 << 20)}, "1"),
+            # One resident slot (plus alignment slack), two-expert waves, banks staged through pinned buffers.
+            "streamed_pinned_stage": (
+                {
+                    "session.moe.offload.device_expert_bytes": str(fixed_table_bytes + slot_bytes + 1024),
+                    "session.moe.offload.prefill_wave_experts": "2",
+                },
+                "0",
+            ),
+            # Same streaming, but the host banks are registered, so waves copy from them without pinned staging.
+            "streamed_registered_banks": (
+                {
+                    "session.moe.offload.device_expert_bytes": str(fixed_table_bytes + slot_bytes + 1024),
+                    "session.moe.offload.prefill_wave_experts": "2",
+                },
+                "1",
+            ),
+        }
+        for use_fp16 in (False, True):
+            for swiglu_limit in (None, 3.0):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    model_path = _build_mxfp4_relu2_qmoe_model(
+                        tmpdir,
+                        num_experts,
+                        hidden,
+                        inter,
+                        top_k,
+                        seed=4242 + int(use_fp16) + (2 if swiglu_limit else 0),
+                        use_fp16=use_fp16,
+                        swiglu_limit=swiglu_limit,
+                    )
+                    runner = self._run_fp16 if use_fp16 else self._run_bf16
+                    rng = np.random.default_rng(4343 + int(use_fp16))
+                    inputs = [
+                        (
+                            rng.standard_normal((rows, hidden), dtype=np.float32) * 0.5,
+                            rng.standard_normal((rows, num_experts), dtype=np.float32),
+                        )
+                        for rows in (1, 8, 96)
+                    ]
+                    base = self._make_session(model_path, {"session.moe.offload.mode": "disabled"})
+                    expected = [runner(base, x, r) for x, r in inputs]
+                    del base
+                    for name, (extra_config, pin_experts) in configs.items():
+                        label = f"mxfp4_relu2({name}, fp16={use_fp16}, limit={swiglu_limit})"
+                        with (
+                            self.subTest(label),
+                            mock.patch.dict(
+                                os.environ,
+                                {"ORT_QMOE_SHARED_RESIDENT_LOG": "1", "ORT_QMOE_SHARED_PIN_EXPERTS": pin_experts},
+                            ),
+                            _capture_native_stderr() as captured,
+                        ):
+                            sess = self._make_session(
+                                model_path,
+                                {
+                                    "session.moe.offload.mode": "required",
+                                    "session.moe.offload.placement": "static",
+                                    "session.moe.offload.cpu_execution": "disabled",
+                                    "session.moe.offload.pinned_bytes": str(8 << 20),
+                                    **extra_config,
+                                },
+                            )
+                            try:
+                                for (x, r), y_ref in zip(inputs, expected, strict=True):
+                                    self._assert_parity(y_ref, runner(sess, x, r), f"{label}(rows={x.shape[0]})")
+                            finally:
+                                del sess
+                                gc.collect()
+                        if name != "resident":
+                            log_text = captured[0]
+                            self.assertGreater(_stream_tiles_per_layer(log_text).get(0, 0), 0, log_text)
+                            if name == "streamed_pinned_stage":
+                                staging = re.search(r"staging layer=0 weight_banks=(\d+)", log_text)
+                                self.assertIsNotNone(staging, log_text)
+                                self.assertGreater(int(staging[1]), 0, log_text)
+
     @unittest.skipUnless(sys.platform.startswith("linux"), "QMoE background threads are enumerated through /proc")
     def test_v4_background_threads_are_joined_when_the_cuda_ep_library_is_unregistered(self):
         if self._get_plugin_cuda_device() is None:
@@ -3387,9 +3887,10 @@ int main() {
                 dispatches_u = re.findall(
                     r"INT3 prefill layer=0 source=(\w+) routes=(\d+) grouped=(\d+) tc=(\d+)", captured[0]
                 )
+                # A streaming tile runs its resident hits after the first streamed wave.
                 self.assertEqual(
                     dispatches_u,
-                    [("resident", "17", "0", "1"), ("streamed", "17", "0", "1")],
+                    [("streamed", "17", "0", "1"), ("resident", "17", "0", "1")],
                     captured[0],
                 )
 
@@ -3403,7 +3904,7 @@ int main() {
                     (
                         "mixed_resident_and_streamed",
                         ([0, 1], [3, 2]),
-                        [("resident", "165", "1", "1"), ("streamed", "165", "1", "1")],
+                        [("streamed", "165", "1", "1"), ("resident", "165", "1", "1")],
                     ),
                     (
                         "streamed_routes_above_255",

@@ -145,6 +145,28 @@ inline bool RecurrentIsWarpSpecialized(int dk) {
   return dk == 64 || dk == 128 || dk == 256;
 }
 
+// Windowed recurrent engine (long rows of 128-wide key heads with a scalar decay, e.g. prefill of 64-wide gated
+// DeltaProduct value heads, which the chunked engines leave to the recurrence): a token-parallel pass writes, per
+// window of kWindowedRows rows and v-head, the gates and the key/query products a window's recurrence needs to a
+// record in the workspace; the scan then applies a window with one fused reduction of the state.
+inline constexpr int kWindowedRows = 3;
+inline constexpr int kWindowedRecordFloats = 24;  // 4 * kWindowedRows + kWindowedRows^2 = 21, padded to 16 bytes
+inline constexpr int64_t kWindowedMinRows = 64;
+
+inline bool WindowedRecurrentShapeOk(const Descriptor& desc) {
+  const int64_t batch = desc.batch > 1 ? desc.batch : 1;
+  return desc.head_size_qk == 128 && desc.head_size_v % 16 == 0 && !desc.tree_verify && !desc.decay_per_key_dim &&
+         desc.total_tokens / batch >= kWindowedMinRows;
+}
+
+// Windows start every kWindowedRows rows of a sequence; record (b, w) of a window starting at row r is
+// r / kWindowedRows + b, which is unique and below total_tokens / kWindowedRows + batch.
+inline size_t WindowedRecordBytes(const Descriptor& desc) {
+  const int64_t batch = desc.batch > 1 ? desc.batch : 1;
+  return sizeof(float) * kWindowedRecordFloats * static_cast<size_t>(desc.num_heads_v) *
+         static_cast<size_t>(desc.total_tokens / kWindowedRows + batch + 1);
+}
+
 inline size_t ChunkedSmemBytes(int bt, int dk, int dvb) {
   const int ld_kh = dk + 8;
   const int ld_vh = dvb + 8;
@@ -237,15 +259,22 @@ inline Plan SelectPlan(const Descriptor& desc, size_t smem_per_block_optin) {
   // ~30 tokens (chunked 46.5 us at T=1 against 17.9 us for a sequential recurrence).
   const bool long_enough = !desc.tree_verify && desc.total_tokens >= kChunkedMinTokens * batch;
 
-  const bool shape_ok = desc.head_size_qk == 128 && desc.head_size_v == 128 &&
+  // The fused chunked engine is generic in the value width (it tiles V by v_block), so it can also run
+  // head_size_v == 64, but only on request: for a 64-wide value head (e.g. gated DeltaProduct rows) its 16-bit
+  // mma operands drift measurably further from an FP32 recurrence than the recurrent engine does. The split
+  // engines and their tail kernels are written for 128 x 128 heads.
+  const bool value_width_ok =
+      desc.head_size_v == 128 || (desc.head_size_v == 64 && desc.preferred_engine == Engine::kChunked);
+  const bool shape_ok = desc.head_size_qk == 128 && value_width_ok &&
                         desc.num_heads_q == desc.num_heads_k && desc.num_heads_q > 0 &&
                         desc.num_heads_v % desc.num_heads_q == 0;
+  const bool split_shape_ok = shape_ok && desc.head_size_v == 128;
 
   // Its GEMM operands are 16-bit mma fragments (fp16 or bf16), so float input would be
   // silently narrowed; float stays on the scalar engine.
   const bool type_ok = desc.io_type == IoType::kFloat16 || desc.io_type == IoType::kBFloat16;
 
-  if (long_enough && shape_ok && desc.decay_per_key_dim && type_ok && desc.sm_major >= 8 &&
+  if (long_enough && split_shape_ok && desc.decay_per_key_dim && type_ok && desc.sm_major >= 8 &&
       desc.preferred_engine != Engine::kChunked) {
     constexpr int bt = 16;
     const size_t prep = KdaSplitPrepareSmemBytes(bt, desc.head_size_qk, desc.head_size_v);
@@ -310,7 +339,8 @@ inline Plan SelectPlan(const Descriptor& desc, size_t smem_per_block_optin) {
                             split_is_faster &&
                             longest_seq >= 1024 &&
                             batch * desc.num_heads_v <= 64;
-    const bool want_split = desc.preferred_engine == Engine::kChunkedSplit || auto_split;
+    const bool want_split =
+        split_shape_ok && (desc.preferred_engine == Engine::kChunkedSplit || auto_split);
     if (want_split) {
       const int bt_candidates[2] = {64, 32};
       for (int bt : bt_candidates) {
@@ -398,6 +428,9 @@ inline Plan SelectPlan(const Descriptor& desc, size_t smem_per_block_optin) {
   plan.workspace_bytes = 0;
   plan.supported = true;
   plan.warp_specialized = RecurrentIsWarpSpecialized(desc.head_size_qk);
+  if (plan.warp_specialized && WindowedRecurrentShapeOk(desc)) {
+    plan.workspace_bytes = WindowedRecordBytes(desc);
+  }
   if (plan.reject_reason == nullptr) {
     if (!long_enough) {
       plan.reject_reason = "below the chunked-engine token threshold";

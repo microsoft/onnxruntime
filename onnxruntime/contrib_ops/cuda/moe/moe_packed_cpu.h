@@ -43,6 +43,21 @@ bool CpuHasAvx512Vnni() noexcept;
 // checks.
 void ConvertActRowToFloatAvx512(const uint16_t* src, bool is_bf16, int count, float* dst, int* out_nnz) noexcept;
 void SwiGLURoundActAvx512(const float* gate, const float* up, bool is_bf16, int count, float* out) noexcept;
+// relu(c * tanh(g / c))^2, or relu(g)^2 when softcap c is 0, rounded to the activation type. The inputs are the FC1
+// projections already rounded to the activation type (matches CptcRelu2FromScaled).
+void Relu2SoftcapRoundActAvx512(const float* gate, bool is_bf16, int count, float softcap, float* out) noexcept;
+// MXFP4 on the schema N-packed layout: `weights` is [k, n / 2] E2M1 codes (column c in the low nibble of byte c / 2
+// when c is even, the high nibble when odd) and `scales` is [n, k / 32] E8M0. For c in [n_begin, n_end):
+// out[r * out_ld + c - n_begin] = global_scale * sum_k x[r * x_ld + k] * w[k, c], summed in FP32 by 32-row blocks.
+// k is a multiple of 32 and n_begin, n_end and n are multiples of 64.
+void Mxfp4NPackedGemvAvx512(const uint8_t* weights, const uint8_t* scales, float global_scale, int k, int n,
+                            const float* x, int rows, int x_ld, float* out, int out_ld, int n_begin,
+                            int n_end) noexcept;
+// The same product rounded to the activation type, then relu(c * tanh(y / c))^2 (relu(y)^2 when c is 0) rounded to
+// it again: the relu2 FC1 of the GPU path, whose FC1 output and activation are both stored in the activation type.
+void Mxfp4NPackedRelu2Avx512(const uint8_t* weights, const uint8_t* scales, float global_scale, int k, int n,
+                             const float* x, int rows, int x_ld, float* out, int out_ld, int n_begin, int n_end,
+                             float softcap, bool is_bf16) noexcept;
 void QuantizeRowQ8Avx512(const float* x, int K, gguf_quant::GgufQ8Block* out_q8) noexcept;
 void QuantizeRowQ8Avx2(const float* x, int K, gguf_quant::GgufQ8Block* out_q8) noexcept;
 
