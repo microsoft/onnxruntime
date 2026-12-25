@@ -1,8 +1,6 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-#include <numeric>
-
 #include "gtest/gtest.h"
 
 #include "core/providers/cpu/math/matmul_helper.h"
@@ -723,7 +721,8 @@ TEST(MathOpTest, MatMulFloat16SharedInitializerWithKernelOwnedPrepack) {
 #ifdef USE_CUDA
 // Batch dims that differ but hold the same number of matrices, e.g. [1,3] and [3,1], must be broadcast.
 // Runs on the CUDA EP explicitly, so that it can't pass by only running on another EP.
-TEST(MathOpTest, MatMulCudaBroadcastSameBatchCount) {
+template <typename T>
+void RunMatMulCudaBroadcastSameBatchCountTest() {
   struct Case {
     std::vector<int64_t> a_dims, b_dims, y_dims;
     std::vector<float> expected;
@@ -738,17 +737,29 @@ TEST(MathOpTest, MatMulCudaBroadcastSameBatchCount) {
   };
   for (const auto& c : cases) {
     SCOPED_TRACE(MakeString("A: ", TensorShape(c.a_dims), " B: ", TensorShape(c.b_dims)));
-    std::vector<float> a(static_cast<size_t>(TensorShape(c.a_dims).Size()));
-    std::vector<float> b(static_cast<size_t>(TensorShape(c.b_dims).Size()));
-    std::iota(a.begin(), a.end(), 1.0f);
-    std::iota(b.begin(), b.end(), 1.0f);
+    std::vector<T> a, b, expected;
+    for (int64_t i = 1; i <= TensorShape(c.a_dims).Size(); ++i) a.push_back(static_cast<T>(static_cast<float>(i)));
+    for (int64_t i = 1; i <= TensorShape(c.b_dims).Size(); ++i) b.push_back(static_cast<T>(static_cast<float>(i)));
+    for (float value : c.expected) expected.push_back(static_cast<T>(value));
 
     OpTester test("MatMul", 13);
-    test.AddInput<float>("A", c.a_dims, a);
-    test.AddInput<float>("B", c.b_dims, b);
-    test.AddOutput<float>("Y", c.y_dims, c.expected);
+    test.AddInput<T>("A", c.a_dims, a);
+    test.AddInput<T>("B", c.b_dims, b);
+    test.AddOutput<T>("Y", c.y_dims, expected);
     test.ConfigEp(DefaultCudaExecutionProvider()).RunWithConfig();
   }
+}
+
+TEST(MathOpTest, MatMulCudaBroadcastSameBatchCount) {
+  RunMatMulCudaBroadcastSameBatchCountTest<float>();
+}
+
+TEST(MathOpTest, MatMulCudaBroadcastSameBatchCount_Double) {
+  RunMatMulCudaBroadcastSameBatchCountTest<double>();
+}
+
+TEST(MathOpTest, MatMulCudaBroadcastSameBatchCount_Float16) {
+  RunMatMulCudaBroadcastSameBatchCountTest<MLFloat16>();
 }
 #endif
 
