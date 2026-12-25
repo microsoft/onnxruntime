@@ -157,7 +157,7 @@ void RunSegmentedPadTests(T value) {
 
 // One opset per WebGPU kernel registration from opset 11.
 TEST(PadOpTest, Pad_Constant_2D_Uint8_WebGpu) {
-  for (int opset : {11, 13, 18, 19, 21, 23}) {
+  for (int opset : {11, 13, 18, 19, 21, 23, 24, 25}) {
     RunWebGpuOnlyPadTest<uint8_t>(opset,
                                   {2, 3},
                                   {1, 2, 3,
@@ -267,7 +267,7 @@ TEST(PadOpTest, Pad_Constant_DimWithZeroInput_Int8_WebGpu) {
 
 // Without constant_value, the padded elements are 0.
 TEST(PadOpTest, Pad_Constant_OmittedValue_Int8_WebGpu) {
-  for (int opset : {11, 21}) {
+  for (int opset : {11, 21, 24, 25}) {
     RunWebGpuOnlyPadTest<int8_t>(opset,
                                  {2, 3},
                                  {-1, -2, -3,
@@ -282,7 +282,7 @@ TEST(PadOpTest, Pad_Constant_OmittedValue_Int8_WebGpu) {
 
 // The axes input (opset 18+) maps the pads to axes 2 and 1, in that order.
 TEST(PadOpTest, Pad_Constant_Axes_Uint8_WebGpu) {
-  for (int opset : {18, 19, 21, 23}) {
+  for (int opset : {18, 19, 21, 23, 24, 25}) {
     RunWebGpuOnlyPadTest<uint8_t>(opset,
                                   {2, 3, 2},
                                   {1, 2,
@@ -353,7 +353,7 @@ TEST(PadOpTest, Pad_Wrap_2D_Int8_WebGpu) {
 
 // bool is allowed from opset 13; one opset per WebGPU kernel registration from there.
 TEST(PadOpTest, Pad_Constant_2D_Bool_WebGpu) {
-  for (int opset : {13, 18, 19, 21, 23}) {
+  for (int opset : {13, 18, 19, 21, 23, 24, 25}) {
     RunWebGpuOnlyPadTest<bool>(opset,
                                {2, 3},
                                {true, false, true,
@@ -448,6 +448,113 @@ TEST(PadOpTest, Pad_Constant_SegmentedBuffers_Int8_WebGpu) {
 
 TEST(PadOpTest, Pad_Constant_SegmentedBuffers_Bool_WebGpu) {
   RunSegmentedPadTests<bool>(true);
+}
+
+TEST(PadOpTest, Pad_Opset24_Uint8_WebGpu) {
+  RunWebGpuOnlyPadTest<uint8_t>(24,
+                                {2, 3},
+                                {0, 1, 127,
+                                 128, 200, 255},
+                                {2, 0, 0, 1},
+                                uint8_t{7},
+                                {4, 4},
+                                {7, 7, 7, 7,
+                                 7, 7, 7, 7,
+                                 0, 1, 127, 7,
+                                 128, 200, 255, 7});
+}
+
+TEST(PadOpTest, Pad_Opset25_Int8Edge_WebGpu) {
+  RunWebGpuOnlyPadTest<int8_t>(25,
+                               {2, 3},
+                               {-128, -1, 0,
+                                1, 2, 127},
+                               {2, 0, 0, 1},
+                               std::nullopt,
+                               {4, 4},
+                               {-128, -1, 0, 0,
+                                -128, -1, 0, 0,
+                                -128, -1, 0, 0,
+                                1, 2, 127, 127},
+                               "edge");
+}
+
+TEST(PadOpTest, Pad_Opset25_Float32_WebGpu) {
+  RunWebGpuOnlyPadTest<float>(25, {3}, {1.0f, 2.0f, 3.0f}, {2, 1}, 7.5f, {6},
+                              {7.5f, 7.5f, 1.0f, 2.0f, 3.0f, 7.5f});
+}
+
+TEST(PadOpTest, Pad_Opset25_Bool_WebGpu) {
+  RunWebGpuOnlyPadTest<bool>(25,
+                             {2, 2},
+                             {true, false,
+                              true, true},
+                             {1, 0, 0, 1},
+                             false,
+                             {3, 3},
+                             {false, false, false,
+                              true, false, false,
+                              true, true, false});
+}
+
+// The input and output shapes are both odd-sized (15 and 25 elements), and the lower pad on
+// the innermost axis is negative, so the first input column is cropped.
+TEST(PadOpTest, Pad_Opset24_Int8NegativePadsOddShape_WebGpu) {
+  RunWebGpuOnlyPadTest<int8_t>(24,
+                               {3, 5},
+                               {-128, -1, 0, 1, 127,
+                                -100, -50, 25, 75, 100,
+                                10, 20, 30, 40, 50},
+                               {1, -1, 1, 1},
+                               int8_t{-128},
+                               {5, 5},
+                               {-128, -128, -128, -128, -128,
+                                -1, 0, 1, 127, -128,
+                                -50, 25, 75, 100, -128,
+                                20, 30, 40, 50, -128,
+                                -128, -128, -128, -128, -128});
+}
+
+// A 1-D odd-length input cropped by a negative lower pad and padded to an odd-length output.
+TEST(PadOpTest, Pad_Opset25_Uint8NegativePadsOddShape_WebGpu) {
+  RunWebGpuOnlyPadTest<uint8_t>(25,
+                                {7},
+                                {0, 1, 127, 128, 200, 250, 255},
+                                {-2, 4},
+                                uint8_t{7},
+                                {9},
+                                {127, 128, 200, 250, 255, 7, 7, 7, 7});
+}
+
+// Bool packing with a negative lower pad and an odd-sized output.
+TEST(PadOpTest, Pad_Opset24_BoolNegativePadsOddShape_WebGpu) {
+  RunWebGpuOnlyPadTest<bool>(24,
+                             {3, 3},
+                             {true, false, false,
+                              false, true, true,
+                              true, true, false},
+                             {0, -1, 0, 1},
+                             true,
+                             {3, 3},
+                             {false, false, true,
+                              true, true, true,
+                              true, false, true});
+}
+
+// Edge mode with a negative lower pad on both axes and an odd-sized output.
+TEST(PadOpTest, Pad_Opset25_Uint8EdgeNegativePadsOddShape_WebGpu) {
+  RunWebGpuOnlyPadTest<uint8_t>(25,
+                                {3, 5},
+                                {1, 2, 3, 4, 5,
+                                 6, 7, 8, 9, 10,
+                                 11, 12, 13, 14, 15},
+                                {-1, 1, 1, 1},
+                                std::nullopt,
+                                {3, 7},
+                                {6, 6, 7, 8, 9, 10, 10,
+                                 11, 11, 12, 13, 14, 15, 15,
+                                 11, 11, 12, 13, 14, 15, 15},
+                                "edge");
 }
 #endif
 
