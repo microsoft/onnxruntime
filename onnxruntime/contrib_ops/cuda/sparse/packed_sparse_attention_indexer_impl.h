@@ -13,6 +13,8 @@ namespace onnxruntime {
 namespace contrib {
 namespace cuda {
 
+struct QsaTreeRow;
+
 // Everything the device code needs to know about a PackedSparseAttentionIndexer call. All of it is
 // derived from attributes and input *shapes* (never input values), so no device data is ever read
 // on the host; per-request quantities (past_sequence_lengths, past_state_lengths, cumulative
@@ -47,12 +49,14 @@ struct PackedSparseAttentionIndexerParams {
   // offload computes); a value in [1, total_tokens) makes the decode selection skip the later tokens, whose
   // selected_indices / selected_counts are then left unwritten. Null otherwise.
   const int64_t* active_rows = nullptr;
-  // Speculative tree verification (tree_parent_ids given): selection at each tree request's root position, then a
-  // per-row merge of the blocks the row's ancestor path closes (see QsaTreeFixupKernel).
+  // Speculative tree verification (tree_parent_ids given): selection at each tree request's root position and a per-row
+  // merge of the blocks the row's ancestor path closes (see QsaTreePathBlocksKernel and QsaTreeFixupKernel).
   bool tree_verify = false;
-  // [total_tokens, block_topk] or null: receives the scores of the selected blocks, set by the launch function when the
-  // selection has them for the merge.
-  float* selected_scores = nullptr;
+  // The parents in a tree call, null otherwise; set by the launch function.
+  const int32_t* tree_parent_ids = nullptr;
+  // [total_tokens] or null: what the path of each row adds to the selection, set by the launch function when the kernel
+  // that emits the selection merges it.
+  const QsaTreeRow* tree_rows = nullptr;
   // A row with at most this many visible blocks keeps all of them, so the kernels list them in ascending order instead
   // of scoring and sorting them (see QsaCompleteRowBlocks). -1: every row is scored. Set by the launch function.
   int complete_row_blocks = -1;
@@ -66,8 +70,8 @@ struct PackedSparseAttentionIndexerParams {
 size_t GetQsaPackedWorkspaceFloatCount(const PackedSparseAttentionIndexerParams& params);
 size_t GetCsaPackedWorkspaceFloatCount(const PackedSparseAttentionIndexerParams& params);
 
-// A second stream (with fork and join events, all owned by the caller) on which the QSA query rotation runs next to
-// the key-state update; the selection kernels wait for it.
+// A second and a third stream (with fork and join events, all owned by the caller) on which the QSA query rotation and the
+// path blocks of a tree run next to the key-state update; the selection kernels wait for them.
 using QsaSideLane = CudaSideLane;
 Status LaunchValidatePackedIndexerReuse(cudaStream_t stream, const int32_t* cumulative_lengths,
                                         const int32_t* past_sequence_lengths, const int32_t* past_state_lengths,
@@ -109,7 +113,8 @@ Status LaunchQsaPackedSparseAttentionIndexer(
     float* float_workspace,
     int32_t* overflow_flags,
     const QsaSideLane* side_lane = nullptr,
-    const int32_t* tree_parent_ids = nullptr);
+    const int32_t* tree_parent_ids = nullptr,
+    const QsaSideLane* tree_lane = nullptr);
 
 template <typename T>
 Status LaunchCsaPackedSparseAttentionIndexer(

@@ -37,10 +37,12 @@ class PackedSparseAttentionIndexer final : public onnxruntime::cuda::CudaKernel 
   float head_weight_scale_;
   bool has_scale_;
   bool has_head_weight_scale_;
-  // ORT_QSA_ROTATE_SIDE_STREAM=0 keeps the query rotation on the op's stream in captured graphs.
+  // ORT_QSA_ROTATE_SIDE_STREAM=0 keeps the query rotation (and a tree's path blocks) on the op's stream in captured graphs.
   bool rotate_side_stream_ = true;
   // The side lanes of the QSA query rotation.
   mutable PerThreadCudaSideLanes rotate_lanes_;
+  // The side lanes of the path blocks of a tree.
+  mutable PerThreadCudaSideLanes tree_lanes_;
 };
 
 }  // namespace cuda

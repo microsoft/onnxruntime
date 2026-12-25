@@ -436,11 +436,17 @@ Status PackedSparseAttentionIndexer<T, TState>::ComputeQsa(OpKernelContext* cont
   // first run captures has no lane yet and keeps the rotation in line.
   cudaStream_t stream = Stream(context);
   const QsaSideLane* side_lane = nullptr;
+  const QsaSideLane* tree_lane = nullptr;
   if (rotate_side_stream_) {
     const QsaSideLane* lane = rotate_lanes_.Get(stream);
     cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
     CUDA_RETURN_IF_ERROR(cudaStreamIsCapturing(stream, &capture_status));
     if (lane != nullptr && capture_status == cudaStreamCaptureStatusActive) side_lane = lane;
+    if (tree_parent_ids != nullptr) {
+      // The path blocks of a tree depend on neither the rotation nor the update, so they run next to both.
+      const QsaSideLane* paths = tree_lanes_.Get(stream);
+      if (paths != nullptr && capture_status == cudaStreamCaptureStatusActive) tree_lane = paths;
+    }
   }
   return LaunchQsaPackedSparseAttentionIndexer<CudaT, CudaStateT>(
       stream, params,
@@ -467,7 +473,8 @@ Status PackedSparseAttentionIndexer<T, TState>::ComputeQsa(OpKernelContext* cont
       float_workspace.get(),
       overflow_flags,
       side_lane,
-      params.tree_verify ? tree_parent_ids->Data<int32_t>() : nullptr);
+      params.tree_verify ? tree_parent_ids->Data<int32_t>() : nullptr,
+      tree_lane);
 }
 
 template <typename T, typename TState>

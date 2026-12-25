@@ -512,14 +512,19 @@ bool LaunchInt4TcGemv(const Params& p, KernelType type, cudaStream_t stream) {
 
 // 17..32 rows of a narrow, mid-K projection: a speculative drafter projects its query block together with the context rows
 // of the last step (q/k/v, N = 6144, K = 6656). H200, us at 24 / 32 rows: 13.8 / 17.7, against about 30 for the profiled
-// CUTLASS tactic; wider projections are not faster than CUTLASS above 16 rows. False without launching when the shape or
-// the parameters are unsupported.
+// CUTLASS tactic; wider projections are not faster than CUTLASS above 16 rows. At K = 2048 .. 4096 a step reads fewer
+// activations, and 17..24 rows are faster up to N = 16384 (17 rows at K = 2048, N = 12352: about 7 us less than the CUTLASS
+// tactic). False without launching when the shape or the parameters are unsupported.
 template <typename T>
 bool LaunchInt4TcGemvWide(const Params& p, KernelType type, cudaStream_t stream) {
-  if (!SupportedInt4TcGemv(p, type) || p.device_sm != 90 || p.m <= 16 || p.m > 32 || p.n > 8192 || p.n % 64 ||
-      p.k <= 4096 || p.k >= 16384 || p.swiglu) {
+  if (!SupportedInt4TcGemv(p, type) || p.device_sm != 90 || p.m <= 16 || p.m > 32 || p.n % 64 || p.k >= 16384 ||
+      p.swiglu) {
     return false;
   }
+  if (p.k <= 4096 && p.k >= 2048 && p.n >= 4096 && p.n <= 16384 && p.m <= 24) {
+    return LaunchTcGemv<T, 8, 3, 4, 1, 1>(p, stream);
+  }
+  if (p.k <= 4096 || p.n > 8192) return false;
   return p.m <= 24 ? LaunchTcGemv<T, 8, 3, 4, 1, 1>(p, stream) : LaunchTcGemvSplit<T, 4, 4, 4, 1, 2, 2>(p, stream);
 }
 
