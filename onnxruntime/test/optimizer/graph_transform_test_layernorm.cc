@@ -375,6 +375,67 @@ TEST_F(GraphTransformationTests, LayerNormFusionAddEpsilonInput0) {
       TransformerLevel::Level2, 1, nullptr, post_graph_checker));
 }
 
+struct LayerNormVariant {
+  int64_t mean_keepdims = 1;
+  int64_t variance_keepdims = 1;
+  std::vector<int64_t> exponent_shape;
+  std::vector<int64_t> epsilon_shape;
+};
+
+static void TestLayerNormVariant(const LayerNormVariant& variant, bool expect_fusion) {
+  SCOPED_TRACE(::onnxruntime::MakeString("mean_keepdims=", variant.mean_keepdims,
+                                         ", variance_keepdims=", variant.variance_keepdims,
+                                         ", exponent_rank=", variant.exponent_shape.size(),
+                                         ", epsilon_rank=", variant.epsilon_shape.size()));
+  auto build = [&](ModelTestBuilder& builder) {
+    auto* input = builder.MakeInput<float>({2, 2}, {1.0f, 2.0f, 4.0f, 8.0f});
+    auto* exponent = builder.MakeInitializer<float>(variant.exponent_shape, {2.0f});
+    auto* epsilon = builder.MakeInitializer<float>(variant.epsilon_shape, {0.125f});
+    auto* scale = builder.MakeInitializer<float>({2}, {1.0f, 3.0f});
+    auto* bias = builder.MakeInitializer<float>({2}, {0.5f, -0.5f});
+    auto* mean = builder.MakeIntermediate();
+    auto* centered = builder.MakeIntermediate();
+    auto* squared = builder.MakeIntermediate();
+    auto* variance = builder.MakeIntermediate();
+    auto* variance_epsilon = builder.MakeIntermediate();
+    auto* stddev = builder.MakeIntermediate();
+    auto* normalized = builder.MakeIntermediate();
+    auto* scaled = builder.MakeIntermediate();
+    auto add_mean = [&](NodeArg* data, NodeArg* output, int64_t keepdims) {
+      auto& node = builder.AddNode("ReduceMean", {data}, {output});
+      node.AddAttribute("axes", std::vector<int64_t>{-1});
+      node.AddAttribute("keepdims", keepdims);
+    };
+    add_mean(input, mean, variant.mean_keepdims);
+    builder.AddNode("Sub", {input, mean}, {centered});
+    builder.AddNode("Pow", {centered, exponent}, {squared});
+    add_mean(squared, variance, variant.variance_keepdims);
+    builder.AddNode("Add", {variance, epsilon}, {variance_epsilon});
+    builder.AddNode("Sqrt", {variance_epsilon}, {stddev});
+    builder.AddNode("Div", {centered, stddev}, {normalized});
+    builder.AddNode("Mul", {normalized, scale}, {scaled});
+    builder.AddNode("Add", {scaled, bias}, {builder.MakeOutput()});
+  };
+  auto check = [&](InferenceSessionWrapper& session) {
+    EXPECT_EQ(OpCount(CountOpsInGraph(session.GetGraph()), "LayerNormalization"), expect_fusion ? 1 : 0);
+  };
+  TransformerTester(build, check, TransformerLevel::Default, TransformerLevel::Level2, 17, 1e-5, 1e-5);
+}
+
+TEST_F(GraphTransformationTests, LayerNormFusionRequiresKeepdims) {
+  TestLayerNormVariant({1, 1, {}, {}}, true);
+  TestLayerNormVariant({0, 1, {}, {}}, false);
+  TestLayerNormVariant({1, 0, {}, {}}, false);
+  TestLayerNormVariant({0, 0, {}, {}}, false);
+}
+
+TEST_F(GraphTransformationTests, LayerNormFusionPreservesRank) {
+  TestLayerNormVariant({1, 1, {1, 1}, {1, 1}}, true);
+  TestLayerNormVariant({1, 1, {1, 1, 1}, {}}, false);
+  TestLayerNormVariant({1, 1, {}, {1, 1, 1}}, false);
+  TestLayerNormVariant({1, 1, {1, 1, 1}, {1, 1, 1}}, false);
+}
+
 TEST_F(GraphTransformationTests, LayerNormWithCastFusionTest_6) {
   auto build_test_case = [](ModelTestBuilder& builder) {
     BuildLayerNorm(builder, {-2}, {-1});

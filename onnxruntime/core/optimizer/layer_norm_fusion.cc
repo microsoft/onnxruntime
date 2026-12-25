@@ -194,6 +194,20 @@ static const NodeArg* GetOtherAddInput(const Node& add_node, const NodeArg& know
   return nullptr;
 }
 
+static bool KeepsReducedDims(const Node& reduce_mean_node) {
+  const auto* keepdims = graph_utils::GetNodeAttribute(reduce_mean_node, "keepdims");
+  return keepdims == nullptr || keepdims->i() == 1;
+}
+
+// Broadcasting a single-element constant with more dimensions than X raises the output rank. The fused node keeps
+// the rank of X.
+static bool PreservesRank(const NodeArg& constant, const NodeArg& x) {
+  const auto* constant_shape = constant.Shape();
+  const auto* x_shape = x.Shape();
+  const int x_rank = x_shape != nullptr ? std::max(x_shape->dim_size(), 1) : 1;
+  return constant_shape != nullptr && constant_shape->dim_size() <= x_rank;
+}
+
 /**
 Layer Normalization will fuse LayerNormalization into one node :
 +---------------------+
@@ -286,6 +300,7 @@ Status LayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_level,
         !graph_utils::IsSupportedProvider(reduce_mean_node, GetCompatibleExecutionProviders()) ||
         (reduce_mean_node.GetOutputEdgesCount() != 1 && reduce_mean_node.GetOutputEdgesCount() != 2) ||
         graph.NodeProducesGraphOutput(reduce_mean_node) ||
+        !KeepsReducedDims(reduce_mean_node) ||
         !IsSupportedDataType(reduce_mean_node, 1)) {
       continue;
     }
@@ -449,6 +464,7 @@ Status LayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_level,
     if (!graph_utils::IsSupportedOptypeVersionAndDomain(reduce_mean2_node, "ReduceMean", {1, 11, 13, 18}) ||
         reduce_mean2_node.GetExecutionProviderType() != reduce_mean_node.GetExecutionProviderType() ||
         !optimizer_utils::CheckOutputEdges(graph, reduce_mean2_node, 1) ||
+        !KeepsReducedDims(reduce_mean2_node) ||
         !IsSupportedDataType(reduce_mean2_node, 1) ||
         reduce_mean2_node.GetInputEdgesCount() == 0) {
       continue;
@@ -600,6 +616,11 @@ Status LayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_level,
     if (epsilon_input == nullptr ||
         !TryGetScalarInitializerOrFloatCastAsDouble(graph, *epsilon_input, epsilon) ||
         static_cast<double>(static_cast<float>(epsilon)) != epsilon) {
+      continue;
+    }
+
+    const NodeArg& x_arg = *reduce_mean_node.InputDefs()[0];
+    if (!PreservesRank(*pow_node.InputDefs()[1], x_arg) || !PreservesRank(*epsilon_input, x_arg)) {
       continue;
     }
 
