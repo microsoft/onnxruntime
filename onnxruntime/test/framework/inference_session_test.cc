@@ -586,6 +586,27 @@ INSTANTIATE_TEST_SUITE_P(
         std::make_tuple(GraphCaptureOperation::Replay, GraphCaptureOperation::Replay, true)));
 
 namespace {
+class DynamicOptionsRecordingExecutionProvider final : public CPUExecutionProvider {
+ public:
+  DynamicOptionsRecordingExecutionProvider() : CPUExecutionProvider{CPUExecutionProviderInfo{}} {}
+
+  Status SetEpDynamicOptions(gsl::span<const char* const> keys,
+                             gsl::span<const char* const> values) override {
+    ORT_RETURN_IF_NOT(keys.size() == values.size(), "Mismatched dynamic option keys and values");
+    auto& batch = batches.emplace_back();
+    for (size_t i = 0; i < keys.size(); ++i) {
+      batch.emplace_back(keys[i], values[i]);
+    }
+    return Status::OK();
+  }
+
+  using Batch = InlinedVector<std::pair<std::string, std::string>>;
+  InlinedVector<Batch> batches;
+
+ private:
+  ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(DynamicOptionsRecordingExecutionProvider);
+};
+
 // Keeps per-run state like the QMoE controller: it refuses to start a run while its previous run was never ended.
 class RunLifecycleTestExecutionProvider : public CPUExecutionProvider {
  public:
@@ -645,6 +666,28 @@ class FailingRunStartTestExecutionProvider : public IExecutionProvider {
   const bool throw_exception_;
 };
 }  // namespace
+
+TEST(InferenceSessionTests, SetEpDynamicOptionsForwardsWorkloadTypeAndQos) {
+  InferenceSession session{SessionOptions{}, GetEnvironment()};
+  auto ep = std::make_unique<DynamicOptionsRecordingExecutionProvider>();
+  auto* recorder = ep.get();
+  ASSERT_STATUS_OK(session.RegisterExecutionProvider(std::move(ep)));
+  ASSERT_STATUS_OK(session.Load(MODEL_URI));
+  ASSERT_STATUS_OK(session.Initialize());
+
+  const char* const keys[] = {kOrtEpDynamicOptionsWorkloadType, kOrtEpDynamicOptionsQos};
+  const char* const values[] = {"Efficient", "High"};
+  ASSERT_STATUS_OK(session.SetEpDynamicOptions(keys, values));
+
+  const char* const reset_keys[] = {kOrtEpDynamicOptionsQos};
+  const char* const reset_values[] = {"Default"};
+  ASSERT_STATUS_OK(session.SetEpDynamicOptions(reset_keys, reset_values));
+
+  using Batch = DynamicOptionsRecordingExecutionProvider::Batch;
+  EXPECT_THAT(recorder->batches, testing::ElementsAre(
+                                     Batch{{"ep.dynamic.workload_type", "Efficient"}, {"ep.dynamic.qos", "High"}},
+                                     Batch{{"ep.dynamic.qos", "Default"}}));
+}
 
 class RunStartFailureTest : public ::testing::TestWithParam<bool> {};
 
