@@ -9,14 +9,15 @@
 #include "core/providers/webgpu/webgpu_execution_provider.h"
 #include "core/providers/webgpu/webgpu_kernel.h"
 #include "core/providers/webgpu/webgpu_supported_types.h"
+#include "core/providers/webgpu/webgpu_utils.h"
 
 namespace onnxruntime {
 namespace webgpu {
 
 // Concat is a pure data-movement op: elements are copied, never interpreted in shader arithmetic,
 // so enabling int64 is safe. int64 (stored as vec2<u32>) is copied losslessly via the raw
-// storage-word path in AppendAssignOutputDataFunction, preserving the full 64-bit value instead of
-// the truncating i32 value type used by arithmetic kernels.
+// storage-word path in the shader, preserving the full 64-bit value instead of the truncating
+// i32 value type used by arithmetic kernels.
 KernelCreateInfo CreateConcatVersionedKernelInfo(int start_version, int end_version, bool enable_int64) {
   std::vector<MLDataType> type_constraints = GetOpTypeConstraints(enable_int64, /*enable_bool=*/false);
 
@@ -55,103 +56,51 @@ KernelCreateInfo CreateConcatKernelInfo(int since_version, bool enable_int64) {
       kernel_create_fn};
 }
 
-void AppendCalculateInputIndexFunction(OStringStream& os, size_t input_count) {
-  os << "fn calculate_input_index(global_idx: u32) -> u32 {\n"
-     << "  for (var i = 1u; i < " << input_count << "; i = i + 1u) {\n"
-     << "    if (global_idx < " << GetElementAt("uniforms.offsets", "i", input_count) << ") {\n"
-     << "      return i - 1;\n"
-     << "    }\n"
-     << "  }\n"
-     << "  return " << input_count - 1 << ";\n"
-     << "}\n";
-}
-
-void AppendAssignOutputDataFunction(OStringStream& os, gsl::span<const ShaderVariableHelper*> inputs, const ShaderVariableHelper& output, size_t axis, size_t input_count, bool is_int64) {
-  os << "fn assign_output_data(global_idx: u32, input_index: u32) {\n";
-  for (size_t i = 0; i < inputs.size(); ++i) {
-    if (i == 0) {
-      os << "  if (input_index == 0u) {\n";
-    } else if (i == inputs.size() - 1) {
-      os << "  } else {\n";
-    } else {
-      os << "  } else if (input_index == " << i << "u) {\n";
-    }
-    std::string offset = GetElementAt("uniforms.offsets", "input_index", input_count);
-    std::string concat_axis_offset = GetElementAt("uniforms.sizes_in_concat_axis", std::to_string(i), input_count);
-    std::string output_indices_axis = "output_indices" + (inputs[i]->Rank() > 1 ? "[" + std::to_string(axis) + "]" : "");
-    std::string input_offset = "global_idx - " + offset;
-    os << "     var output_indices = " << inputs[i]->OffsetToIndices(input_offset) << ";\n"
-       << "     " << output_indices_axis << " += " << concat_axis_offset << ";\n";
-    if (is_int64) {
-      // int64 is stored as vec2<u32>. Copy the raw storage bits so the full 64-bit value is
-      // preserved; the value-type accessors would truncate it to i32.
-      os << "     let output_offset = " << output.IndicesToOffset("output_indices") << ";\n"
-         << "     " << output.SetByOffset("output_offset", inputs[i]->GetByOffset(input_offset, /*use_storage_type=*/true), /*use_storage_type=*/true) << "\n";
-    } else {
-      os << "     " << output.SetByIndices("output_indices", inputs[i]->GetByOffset(input_offset)) << "\n";
-    }
-  }
-  os << "  }\n"
-        "}\n";
-}
-
 Status ConcatProgram::GenerateShaderCode(ShaderHelper& shader) const {
-  size_t input_count = Inputs().size();
-  std::vector<const ShaderVariableHelper*> inputs;
+  const size_t input_count = Inputs().size();
+  InlinedVector<const ShaderVariableHelper*> inputs;
   inputs.reserve(input_count);
   for (size_t i = 0; i < input_count; ++i) {
-    inputs.push_back(&shader.AddInput("input_" + std::to_string(i), ShaderUsage::UseUniform | ShaderUsage::UseIndicesTypeAlias));
+    inputs.push_back(&shader.AddInput("input_" + std::to_string(i), ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias));
   }
-  const auto& output = shader.AddOutput("output", ShaderUsage::UseUniform | ShaderUsage::UseIndicesTypeAlias);
+  const auto& output = shader.AddOutput("output", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
 
-  if (innermost_) {
-    std::stringstream body;
-    body << shader.GuardAgainstOutOfBoundsWorkgroupSizes("uniforms.output_size")
-         << "  let outer = global_idx / uniforms.batch_channels;\n"
-         << "  let local_channel = global_idx - outer * uniforms.batch_channels;\n"
-         << "  let base_channel = " << GetElementAt("uniforms.sizes_in_concat_axis", "0", input_count) << ";\n"
-         << "  let output_offset = outer * uniforms.output_channels + base_channel + local_channel;\n";
-    for (size_t i = 0; i < input_count; ++i) {
-      const std::string local_start =
-          i == 0 ? "0u"
-                 : "(" + GetElementAt("uniforms.sizes_in_concat_axis", std::to_string(i), input_count) +
-                       " - base_channel)";
-      const std::string local_end =
-          i + 1 < input_count
-              ? "(" + GetElementAt("uniforms.sizes_in_concat_axis", std::to_string(i + 1), input_count) +
-                    " - base_channel)"
-              : "uniforms.batch_channels";
-      if (i == 0 && input_count == 1) {
-        body << "  {\n";
-      } else if (i == 0) {
-        body << "  if (local_channel < " << local_end << ") {\n";
-      } else if (i + 1 == input_count) {
-        body << "  } else {\n";
-      } else {
-        body << "  } else if (local_channel < " << local_end << ") {\n";
-      }
-      const std::string input_channels = "(" + local_end + " - " + local_start + ")";
-      const std::string input_offset =
-          "outer * " + input_channels + " + (local_channel - " + local_start + ")";
-      if (is_int64_) {
-        body << "    " << output.SetByOffset("output_offset", inputs[i]->GetByOffset(input_offset, /*use_storage_type=*/true), /*use_storage_type=*/true) << "\n";
-      } else {
-        body << "    " << output.SetByOffset("output_offset", inputs[i]->GetByOffset(input_offset)) << "\n";
-      }
-      if (i + 1 == input_count) {
-        body << "  }\n";
-      }
-    }
-    shader.MainFunctionBody() << body.str();
-    return Status::OK();
-  }
-
-  AppendCalculateInputIndexFunction(shader.AdditionalImplementation(), input_count);
-  AppendAssignOutputDataFunction(shader.AdditionalImplementation(), inputs, output, axis_, input_count, is_int64_);
-
+  // Concatenating along `axis` lays out, in every outer block, one contiguous run per input of
+  // `dims_i[axis] * inner` elements. The flat offset alone selects both the input and its position
+  // in the output, so iterate in output order and copy each run directly without indices arithmetic.
+  // A program covers a group of consecutive inputs whose runs occupy `group_elements` starting at
+  // `group_start` within every outer block.
   shader.MainFunctionBody() << shader.GuardAgainstOutOfBoundsWorkgroupSizes("uniforms.output_size")
-                            << "let input_index = calculate_input_index(global_idx);\n"
-                            << "assign_output_data(global_idx, input_index);\n";
+                            << "  let outer_index = global_idx / uniforms.group_elements;\n"
+                            << "  let within_group = global_idx % uniforms.group_elements;\n"
+                            << "  let output_offset = outer_index * uniforms.total_segment_elements + "
+                               "uniforms.group_start + within_group;\n"
+                            << "  var segment_start = 0u;\n";
+
+  for (size_t i = 0; i < input_count; ++i) {
+    const std::string segment_size = GetElementAt("uniforms.segment_sizes", i, input_count);
+    shader.MainFunctionBody()
+        << "  {\n"
+        << "    let segment_size = " << segment_size << ";\n"
+        << "    if (within_group < segment_start + segment_size) {\n";
+    const std::string input_offset = "outer_index * segment_size + within_group - segment_start";
+    if (is_int64_) {
+      shader.MainFunctionBody()
+          << "      "
+          << output.SetByOffset("output_offset",
+                                inputs[i]->GetByOffset(input_offset, /*use_storage_type=*/true),
+                                /*use_storage_type=*/true)
+          << "\n";
+    } else {
+      shader.MainFunctionBody()
+          << "      " << output.SetByOffset("output_offset", inputs[i]->GetByOffset(input_offset)) << "\n";
+    }
+    shader.MainFunctionBody()
+        << "      return;\n"
+        << "    }\n"
+        << "    segment_start += segment_size;\n"
+        << "  }\n";
+  }
 
   return Status::OK();
 }
@@ -170,85 +119,75 @@ Status Concat::ComputeInternal(ComputeContext& context) const {
     return Status::OK();
   }
 
-  uint32_t axis = static_cast<uint32_t>(prepare.axis);
-  uint32_t max_inputs_per_concat = context.DeviceLimits().maxStorageBuffersPerShaderStage - 1;
+  const size_t axis = static_cast<size_t>(prepare.axis);
+  const auto& out_shape = prepare.output_tensor->Shape();
+  const int64_t inner_size = out_shape.SizeFromDimension(axis + 1);
+  const uint32_t outer_count = onnxruntime::narrow<uint32_t>(out_shape.SizeToDimension(axis));
   bool is_int64 = prepare.output_tensor->DataType() == DataTypeImpl::GetType<int64_t>();
 
   // Concat is pure data movement, and one thread per element leaves most of the memory bandwidth
-  // on the table. Handle four elements per thread whenever the innermost dimension allows it:
-  // every offset the shader works with is then expressed in those four-element units, so the
-  // index arithmetic is unchanged. A vec4 must not straddle two inputs, which is why
-  // concatenating along the innermost axis needs every input to be a multiple of four there, not
-  // just the output. int64 stays scalar - it is already stored as vec2<u32>.
-  const auto& out_shape = prepare.output_tensor->Shape();
-  const size_t rank = out_shape.NumDimensions();
-  const bool innermost = rank > 0 && axis + 1 == rank;
+  // on the table. Handle four elements per thread whenever every input run is a multiple of four:
+  // every offset the shader works with is then expressed in those four-element units. A vec4 must
+  // not straddle two inputs, which is why each input's run (`dims_i[axis] * inner`) must be
+  // divisible by four. int64 stays scalar - it is already stored as vec2<u32>.
   int components = 1;
-  if (!is_int64 && rank > 0) {
-    bool divisible = out_shape[rank - 1] % 4 == 0;
-    if (divisible && innermost) {
-      for (const auto& input : prepare.inputs) {
-        const auto& shape = input.tensor->Shape();
-        if (shape.Size() != 0 && shape[rank - 1] % 4 != 0) {
-          divisible = false;
-          break;
-        }
+  if (!is_int64) {
+    bool divisible = true;
+    for (const auto& input : prepare.inputs) {
+      const auto& shape = input.tensor->Shape();
+      if (shape.Size() != 0 && (shape[axis] * inner_size) % 4 != 0) {
+        divisible = false;
+        break;
       }
     }
     components = divisible ? 4 : 1;
   }
-  // Offsets along the concat axis only shrink when that axis is the vectorized one.
-  const uint32_t axis_divisor = (components > 1 && innermost) ? 4u : 1u;
-  const uint32_t output_channels = static_cast<uint32_t>(out_shape[rank - 1]) / axis_divisor;
 
-  uint32_t input_index = 0;
-  uint32_t cumulative_size_in_concat_axis = 0;
-
-  while (input_index < input_count) {
-    ConcatProgram program{axis, is_int64, innermost};
-    uint32_t num_inputs_this_concat = std::min(max_inputs_per_concat, input_count - input_index);
-
-    std::vector<uint32_t> offsets;
-    offsets.reserve(num_inputs_this_concat + 1);
-    offsets.push_back(0);
-
-    std::vector<uint32_t> sizes_in_concat_axis;
-    sizes_in_concat_axis.reserve(num_inputs_this_concat + 1);
-    sizes_in_concat_axis.push_back(cumulative_size_in_concat_axis);
-
-    uint32_t output_size = 0;
-    uint32_t batch_channels = 0;
-    for (uint32_t i = 0; i < num_inputs_this_concat; i++) {
-      auto& input = prepare.inputs[input_index + i];
-      if (input.tensor->Shape().Size() == 0) {
-        continue;
-      }
-      program.AddInput({input.tensor, ProgramTensorMetadataDependency::TypeAndRank, components});
-
-      uint32_t size = onnxruntime::narrow<int32_t>(input.tensor->Shape().Size()) / components;
-      uint32_t axis_size = static_cast<uint32_t>(input.tensor->Shape()[axis]) / axis_divisor;
-
-      output_size += size;
-      batch_channels += axis_size;
-      offsets.push_back(output_size);
-      cumulative_size_in_concat_axis += axis_size;
-      sizes_in_concat_axis.push_back(cumulative_size_in_concat_axis);
+  InlinedVector<const Tensor*> inputs;
+  InlinedVector<uint32_t> segment_sizes;
+  inputs.reserve(input_count);
+  segment_sizes.reserve(input_count);
+  uint32_t total_segment_elements = 0;
+  for (const auto& input : prepare.inputs) {
+    const Tensor* tensor = input.tensor;
+    if (tensor->Shape().Size() == 0) {
+      continue;
     }
+    const uint32_t segment_size = onnxruntime::narrow<uint32_t>(
+        (tensor->Shape()[axis] * inner_size) / components);
+    inputs.push_back(tensor);
+    segment_sizes.push_back(segment_size);
+    total_segment_elements += segment_size;
+  }
 
-    offsets.pop_back();
-    sizes_in_concat_axis.pop_back();
+  const uint32_t output_elements = onnxruntime::narrow<uint32_t>(out_shape.Size() / components);
+  const uint32_t max_inputs_per_concat = context.DeviceLimits().maxStorageBuffersPerShaderStage - 1;
+  uint32_t group_start = 0;
+  for (size_t first = 0; first < inputs.size();) {
+    const size_t count = std::min<size_t>(max_inputs_per_concat, inputs.size() - first);
+    uint32_t group_elements = 0;
+    for (size_t i = 0; i < count; ++i) {
+      group_elements += segment_sizes[first + i];
+    }
+    const uint32_t output_size = outer_count * group_elements;
 
-    program.CacheHint(absl::StrJoin(std::make_tuple(num_inputs_this_concat, prepare.axis, static_cast<int>(innermost)), ","))
-        .AddOutputs({{prepare.output_tensor, ProgramTensorMetadataDependency::None, components}})
-        .SetDispatchGroupSize((output_size + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE)
-        .AddUniformVariables({gsl::span<const uint32_t>(offsets.data(), offsets.size()),
-                              gsl::span<const uint32_t>(sizes_in_concat_axis.data(), sizes_in_concat_axis.size()),
-                              output_size,
-                              batch_channels,
-                              output_channels});
+    ConcatProgram program{is_int64};
+    for (size_t i = 0; i < count; ++i) {
+      const Tensor* input = inputs[first + i];
+      program.AddInput({input, ProgramTensorMetadataDependency::Type,
+                        TensorShape({onnxruntime::narrow<int64_t>(input->Shape().Size() / components)}),
+                        components});
+    }
+    program.AddOutput({prepare.output_tensor, ProgramTensorMetadataDependency::Type,
+                       TensorShape({onnxruntime::narrow<int64_t>(output_elements)}), components})
+        .CacheHint(count, components)
+        .SetDispatchGroupSize(CeilDiv<uint32_t>(output_size, WORKGROUP_SIZE))
+        .AddUniformVariables({output_size, total_segment_elements, group_start, group_elements,
+                              gsl::span<const uint32_t>(segment_sizes.data() + first, count)});
     ORT_RETURN_IF_ERROR(context.RunProgram(program));
 
-    input_index += num_inputs_this_concat;
+    group_start += group_elements;
+    first += count;
   }
 
   return Status::OK();

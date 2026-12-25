@@ -170,8 +170,15 @@ TEST(ConcatOpTest, Concat_inner_axis_int64_webgpu) {
 }
 
 TEST(ConcatOpTest, Concat3D_inner_axis_exceed_maxStorageBuffersPerShaderStage_batched_rows) {
-  // maxStorageBuffersPerShaderStage==8: nine inputs force a second dispatch batch with a nonzero
-  // base_channel, while multiple outer rows exercise the full output-row stride.
+  // Force a limit of 8 storage buffers per stage so nine inputs always use a second dispatch
+  // batch with a nonzero base_channel, while multiple outer rows exercise the full output stride.
+  ConfigOptions config_options;
+  ASSERT_STATUS_OK(config_options.AddConfigEntry(webgpu::options::kMaxStorageBuffersPerShaderStage, "8"));
+  auto provider = WebGpuExecutionProviderWithOptions(config_options);
+  if (provider == nullptr) {
+    GTEST_SKIP() << "WebGPU EP is not available";
+  }
+
   OpTester test("Concat");
   test.AddAttribute("axis", int64_t{2});
   const std::vector<int64_t> widths{4, 8, 4, 8, 4, 8, 4, 8, 4};
@@ -201,6 +208,25 @@ TEST(ConcatOpTest, Concat3D_inner_axis_exceed_maxStorageBuffersPerShaderStage_ba
     }
   }
   test.AddOutput<int32_t>("concat_result", {2, 3, total_width}, output);
+  SessionOptions so;
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  test.Config(so)
+      .ConfigEp(std::move(provider))
+      .RunWithConfig();
+}
+
+TEST(ConcatOpTest, Concat4D_axis1_vec4) {
+  OpTester test("Concat");
+  test.AddAttribute("axis", int64_t{1});
+  std::vector<int32_t> input1(16);
+  std::vector<int32_t> input2(32);
+  for (size_t i = 0; i < input1.size(); ++i) input1[i] = static_cast<int32_t>(i + 1);
+  for (size_t i = 0; i < input2.size(); ++i) input2[i] = static_cast<int32_t>(i + 101);
+  std::vector<int32_t> output = input1;
+  output.insert(output.end(), input2.begin(), input2.end());
+  test.AddInput<int32_t>("input1", {1, 2, 2, 4}, input1);
+  test.AddInput<int32_t>("input2", {1, 4, 2, 4}, input2);
+  test.AddOutput<int32_t>("concat_result", {1, 6, 2, 4}, output);
   test.Run();
 }
 
