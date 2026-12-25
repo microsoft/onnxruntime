@@ -17,6 +17,7 @@
 #include "core/common/float8.h"
 #include "cutlass/numeric_types.h"
 #include "core/common/safeint.h"
+#include "core/providers/cuda/cu_inc/stream_launch_order.h"
 #include "core/providers/cuda/decode_active_rows.h"
 #include "core/providers/cuda/math/unary_elementwise_ops_impl.h"
 #include "core/providers/cuda/qmoe_session_controller.h"
@@ -3561,6 +3562,7 @@ Status QMoE::ComputeExperts(OpKernelContext* context, bool* shared_expert_done) 
       } else {
         launch_fc1(static_cast<cutlass::uint4b_t*>(nullptr));
       }
+      onnxruntime::cuda::StreamLaunchOrder::NoteBarrier(stream);  // a plain launch
       if (fc2_expert_weight_bits_ == 2) {
         launch_fc2(static_cast<cutlass::uint2b_t*>(nullptr));
       } else {

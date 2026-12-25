@@ -11,7 +11,9 @@
 #include "contrib_ops/cuda/bert/hyper_connection_low_rank_mix_impl.h"
 #include "contrib_ops/cuda/quantization/q8_prefill_weight_range.h"
 #include "contrib_ops/cuda/moe/decode_l2_prefetch.h"
+#include "core/providers/cuda/cu_inc/stream_launch_order.h"
 #include "core/providers/cuda/cuda_type_conversion.h"
+#include "core/providers/cuda/qmoe_session_controller.h"
 #include "core/platform/env_var_utils.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
 
@@ -46,6 +48,20 @@ HyperConnectionLowRankMix<T>::HyperConnectionLowRankMix(const OpKernelInfo& info
   up_weight_is_constant_ = info.TryGetConstantInput(3, &constant_input);
   weights_are_constant_ = info.TryGetConstantInput(1, &constant_input) && down_weight_is_constant_ &&
                           up_weight_is_constant_ && info.TryGetConstantInput(4, &constant_input);
+  if (const auto controller = GetQMoESessionController(); controller != nullptr) {
+    const auto from_mix = [&](size_t input) {
+#ifdef BUILD_CUDA_EP_AS_PLUGIN
+      const auto kernel_info = info.GetKernelInfo();
+      return input < kernel_info.GetInputCount() &&
+             controller->IsHyperConnectionOutput(kernel_info.GetInputName(input));
+#else
+      const auto& inputs = info.node().InputDefs();
+      return input < inputs.size() && inputs[input]->Exists() &&
+             controller->IsHyperConnectionOutput(inputs[input]->Name());
+#endif
+    };
+    prologue_from_mix_ = from_mix(0) && from_mix(6);
+  }
   // hc8 halves the weight traffic of the decode kernels but rounds the weights to INT8 (one FP16 scale per 32 rows),
   // so it is opt-in: session config ep.cuda.hyper_connection_hc8 ("0" or "1"), else ORT_HYPER_CONNECTION_HC8 (default
   // off).
@@ -289,6 +305,16 @@ Status HyperConnectionLowRankMix<T>::ComputeInternal(OpKernelContext* context) c
   }
   tensors.pre_output = reinterpret_cast<CudaT*>(pre_output->MutableData<T>());
   tensors.post_gate = reinterpret_cast<CudaT*>(post_gate->MutableData<T>());
+  using onnxruntime::cuda::StreamLaunchOrder;
+  cudaStream_t const launch_stream = Stream(context);
+  tensors.prologue_is_written = has_prologue && prologue_from_mix_ &&
+                                StreamLaunchOrder::WriterFinished(launch_stream, tensors.streams) &&
+                                StreamLaunchOrder::WriterFinished(launch_stream, tensors.prev_post_gate);
+  // Whichever kernels run below, a later mix node can ask for them.
+  const auto note_outputs = gsl::finally([&]() {
+    if (streams_out != nullptr) StreamLaunchOrder::NoteWriter(launch_stream, streams_out->DataRaw());
+    StreamLaunchOrder::NoteWriter(launch_stream, post_gate->DataRaw());
+  });
 
   // The fused kernels use 16-byte vector accesses on every tensor.
   auto aligned16 = [](const void* ptr) { return ptr == nullptr || reinterpret_cast<uintptr_t>(ptr) % 16 == 0; };

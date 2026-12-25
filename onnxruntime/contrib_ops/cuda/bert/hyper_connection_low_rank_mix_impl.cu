@@ -296,6 +296,8 @@ struct DownParams {
   float silu_alpha = 1.0f;
   float gate_div = 1.0f;
   float gate_mul = 1.0f;
+  // The hc8 Tensor-Core down kernel may load the streams and the gate of the prologue before its wait.
+  bool prologue_is_written = false;
 };
 
 struct UpParams {
@@ -3042,8 +3044,8 @@ __global__ void __launch_bounds__(kDownThreads, 2)
   constexpr int kLen = kHidden / 2;
   constexpr int kKIters = kLen / 128;
   constexpr int kKeepVecs = kLen / 256;
-  constexpr int kInjChunks = (kLen * kBranches) / 8;
   constexpr int kInjIters = kLen / kThreads;
+  constexpr int kReadyIters = kHidden == 2048 ? kKIters : 3;  // MMA steps converted ahead, as registers permit
   constexpr int64_t K = static_cast<int64_t>(kBranches) * kHidden;
 
   constexpr int kColBlock = 32;                    // rank columns per CTA
@@ -3063,7 +3065,7 @@ __global__ void __launch_bounds__(kDownThreads, 2)
   const int col0 = j * kColBlock + g * 4;
 
   __shared__ __align__(16) uint16_t xs[kRows][kLen + 8];
-  __shared__ __align__(16) uint4 wsm_inj[kInjChunks];
+  __shared__ __align__(16) uint4 norm_sm[kLen / 8];
   __shared__ float sq_red[8][kRows];
   __shared__ float cpart_in[8][kColBlock];
   __shared__ __align__(8) uint64_t mbar[2];  // 0: the partner piece's warp sums; 1: the eight slice partials
@@ -3081,48 +3083,58 @@ __global__ void __launch_bounds__(kDownThreads, 2)
 
   GridTrigger();
 
-  uint2 qp0[4] = {}, qp1[4] = {};
-  uint4 scp0 = make_uint4(0u, 0u, 0u, 0u), scp1 = scp0;
-  auto load_q = [&](const int8_t* q) { return make_uint2(__ldcg(reinterpret_cast<const unsigned int*>(q)), 0u); };
-  auto load_sc = [&](int64_t row) {
-    const uint2 v = __ldg(reinterpret_cast<const uint2*>(w_down_scale + (row >> 5) * kRank + col0));
-    return make_uint4(v.x, v.y, 0u, 0u);
-  };
-  if (!is_inject) {
-    const int r_k0 = warp * 16 + 2 * t;
-    const int64_t row_abs0 = k0 + r_k0;
-    const int8_t* qb0 = w_down_q8 + row_abs0 * kRank + col0;
-    scp0 = load_sc(row_abs0);
-    qp0[0] = load_q(qb0);
-    qp0[1] = load_q(qb0 + kRank);
-    qp0[2] = load_q(qb0 + 8 * kRank);
-    qp0[3] = load_q(qb0 + 9 * kRank);
-
-    const int64_t row_abs1 = row_abs0 + 128;
-    const int8_t* qb1 = qb0 + 128 * kRank;
-    scp1 = load_sc(row_abs1);
-    qp1[0] = load_q(qb1);
-    qp1[1] = load_q(qb1 + kRank);
-    qp1[2] = load_q(qb1 + 8 * kRank);
-    qp1[3] = load_q(qb1 + 9 * kRank);
-  } else {
-    for (int q = tid; q < kInjChunks; q += kDownThreads) {
-      CpAsync16(&wsm_inj[q], w_inject + k0 * kBranches + q * 8);
-    }
-  }
+  // Constants are loaded, and converted as far as the registers permit, before GridWait(): what follows the wait then
+  // depends on the predecessor's output only.
+  if (tid < kLen / 8) CpAsync16(&norm_sm[tid], norm_w + c * kHidden + h0 + tid * 8);
   CpCommit();
-
-  if (!is_inject && (tid & 31) == 0 && warp < 2) {
-    constexpr uint32_t kPrefetchBytes = static_cast<uint32_t>((kLen - 256) * kColBlock);
-    constexpr uint32_t kPrefetchScaleRows = static_cast<uint32_t>((kLen - 256) >> 5);
-    if (warp == 0) {
-      BulkPrefetchL2(w_down_q8 + (k0 + 256) * kRank + j * kPrefetchBytes, kPrefetchBytes);
-    } else if (j == 0) {
-      BulkPrefetchL2(w_down_scale + ((k0 + 256) >> 5) * kRank,
-                     kPrefetchScaleRows * kRank * static_cast<uint32_t>(sizeof(half)));
+  uint2 qw[kKIters][4] = {};
+  uint4 sw[kKIters] = {};
+  auto load_step = [&](int it) {
+    const int64_t row_abs = k0 + (it * 8 + warp) * 16 + 2 * t;
+    const int8_t* qb = w_down_q8 + row_abs * kRank + col0;
+    auto load_q = [](const int8_t* q) { return make_uint2(__ldcg(reinterpret_cast<const unsigned int*>(q)), 0u); };
+    const uint2 v = __ldcg(reinterpret_cast<const uint2*>(w_down_scale + (row_abs >> 5) * kRank + col0));
+    sw[it] = make_uint4(v.x, v.y, 0u, 0u);
+    qw[it][0] = load_q(qb);
+    qw[it][1] = load_q(qb + kRank);
+    qw[it][2] = load_q(qb + 8 * kRank);
+    qw[it][3] = load_q(qb + 9 * kRank);
+  };
+  auto convert_step = [&](int it, uint32_t (&a)[2][4]) {
+    float sc[8];
+    UnpackHc8Scales8(sw[it], sc);
+#pragma unroll
+    for (int mma_j = 0; mma_j < 2; ++mma_j) {
+      BuildHc8MmaTileA(qw[it][0], qw[it][1], qw[it][2], qw[it][3], sc, mma_j, a[mma_j]);
+    }
+  };
+  uint32_t ready[kReadyIters][2][4] = {};
+  float wi[kInjIters][kBranches] = {};
+  if (!is_inject) {
+    load_step(0);
+    load_step(1);
+    if (lane == 0 && warp < 2) {
+      constexpr uint32_t kPrefetchBytes = static_cast<uint32_t>((kLen - 256) * kColBlock);
+      constexpr uint32_t kPrefetchScaleRows = static_cast<uint32_t>((kLen - 256) >> 5);
+      if (warp == 0) {
+        BulkPrefetchL2(w_down_q8 + (k0 + 256) * kRank + j * kPrefetchBytes, kPrefetchBytes);
+      } else if (j == 0) {
+        BulkPrefetchL2(w_down_scale + ((k0 + 256) >> 5) * kRank,
+                       kPrefetchScaleRows * kRank * static_cast<uint32_t>(sizeof(half)));
+      }
+    }
+#pragma unroll
+    for (int it = 2; it < kKIters; ++it) load_step(it);
+#pragma unroll
+    for (int it = 0; it < kReadyIters; ++it) convert_step(it, ready[it]);
+  } else {
+#pragma unroll
+    for (int i = 0; i < kInjIters; ++i) {
+      const uint2 v = __ldcg(reinterpret_cast<const uint2*>(w_inject + (k0 + tid + kThreads * i) * kBranches));
+      Unpack2<__nv_bfloat16>(v.x, wi[i][0], wi[i][1]);
+      Unpack2<__nv_bfloat16>(v.y, wi[i][2], wi[i][3]);
     }
   }
-
   auto vec_of = [&](int k) {
     if constexpr (kHidden == 2560) {
       return piece == 0 ? (k < 5 ? 32 * k + lane : 256 + 32 * (k - 5) + lane)
@@ -3131,21 +3143,12 @@ __global__ void __launch_bounds__(kDownThreads, 2)
       return (piece * 128) + 32 * k + lane;
     }
   };
-  uint4 nwv[kKeepVecs];
-#pragma unroll
-  for (int k = 0; k < kKeepVecs; ++k) nwv[k] = *reinterpret_cast<const uint4*>(norm_w + c * kHidden + vec_of(k) * 8);
-
-  GridWait();
 
   uint4 keep[kKeepVecs];
   {
     const int r = warp;
     const uint4* sp =
         reinterpret_cast<const uint4*>(streams + static_cast<int64_t>(r) * K + static_cast<int64_t>(c) * kHidden);
-    float gate_c = 0.0f;
-    if constexpr (kPost) {
-      gate_c = BitsToFloat<__nv_bfloat16>(__ldcg(reinterpret_cast<const uint16_t*>(prev_gate + r * kBranches + c)));
-    }
     auto row_pass = [&](auto piece_tag) {
       constexpr int kPiece = decltype(piece_tag)::value;
       constexpr int kVec = (kHidden == 2560) ? (kPiece == 0 ? 7 : 5) : 4;
@@ -3160,8 +3163,18 @@ __global__ void __launch_bounds__(kDownThreads, 2)
       };
       uint4 sv[kVec];
       uint4 bv[kVec];
+      float gate_c = 0.0f;
+      const auto load_streams = [&]() {
 #pragma unroll
-      for (int k = 0; k < kVec; ++k) sv[k] = __ldcg(sp + vec_of_p(k));
+        for (int k = 0; k < kVec; ++k) sv[k] = __ldcg(sp + vec_of_p(k));
+        if constexpr (kPost) {
+          gate_c = BitsToFloat<__nv_bfloat16>(__ldcg(reinterpret_cast<const uint16_t*>(prev_gate + r * kBranches + c)));
+        }
+      };
+      const bool early = kPost && p.prologue_is_written;
+      if (early) load_streams();
+      GridWait();
+      if (!early) load_streams();
       if constexpr (kPost) {
         const uint4* bp = reinterpret_cast<const uint4*>(prev_out + static_cast<int64_t>(r) * kHidden);
 #pragma unroll
@@ -3194,10 +3207,7 @@ __global__ void __launch_bounds__(kDownThreads, 2)
           for (int m = 0; m < 8; ++m) sum_sq += v[m] * v[m];
           part[unit] = sum_sq;
         }
-        if (k < kKeepVecs) {
-          *reinterpret_cast<uint4*>(&xs[r][vec_of_p(k) * 8 - h0]) = packed;
-          keep[k] = packed;
-        }
+        if (k < kKeepVecs) keep[k] = packed;
       }
 #pragma unroll
       for (int u = 0; u < kUnits; ++u) {
@@ -3226,8 +3236,9 @@ __global__ void __launch_bounds__(kDownThreads, 2)
       }
     }
   }
+  CpWaitAll();
+  __syncthreads();
   MbarWaitPhase0(&mbar[0]);
-  __syncwarp();
   {
     const int r = warp;
     float total = 0.0f;
@@ -3241,62 +3252,31 @@ __global__ void __launch_bounds__(kDownThreads, 2)
     for (int k = 0; k < kKeepVecs; ++k) {
       float x[8], w[8];
       Unpack8<__nv_bfloat16>(keep[k], x);
-      Unpack8<__nv_bfloat16>(nwv[k], w);
+      Unpack8<__nv_bfloat16>(norm_sm[vec_of(k) - h0 / 8], w);
 #pragma unroll
       for (int m = 0; m < 8; ++m) x[m] = x[m] * inv_rms * w[m];
       *reinterpret_cast<uint4*>(&xs[r][vec_of(k) * 8 - h0]) = Pack8<__nv_bfloat16>(x);
     }
   }
-  CpWaitAll();
   __syncthreads();
 
   if (!is_inject) {
-    uint2 qw[kKIters - 2][4];
-    uint4 sw[kKIters - 2];
-#pragma unroll
-    for (int it = 2; it < kKIters; ++it) {
-      const int64_t row_abs = k0 + (it * 8 + warp) * 16 + 2 * t;
-      const int8_t* qb = w_down_q8 + row_abs * kRank + col0;
-      sw[it - 2] = load_sc(row_abs);
-      qw[it - 2][0] = load_q(qb);
-      qw[it - 2][1] = load_q(qb + kRank);
-      qw[it - 2][2] = load_q(qb + 8 * kRank);
-      qw[it - 2][3] = load_q(qb + 9 * kRank);
-    }
     float acc[2][4] = {};
 #pragma unroll
     for (int it = 0; it < kKIters; ++it) {
       const int r_k0 = (it * 8 + warp) * 16 + 2 * t;
-      uint2 q0, q1, q2, q3;
-      uint4 scu;
-      if (it == 0) {
-        q0 = qp0[0];
-        q1 = qp0[1];
-        q2 = qp0[2];
-        q3 = qp0[3];
-        scu = scp0;
-      } else if (it == 1) {
-        q0 = qp1[0];
-        q1 = qp1[1];
-        q2 = qp1[2];
-        q3 = qp1[3];
-        scu = scp1;
-      } else {
-        q0 = qw[it - 2][0];
-        q1 = qw[it - 2][1];
-        q2 = qw[it - 2][2];
-        q3 = qw[it - 2][3];
-        scu = sw[it - 2];
-      }
-      float sc[8];
-      UnpackHc8Scales8(scu, sc);
       const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&xs[g][r_k0]);
       const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&xs[g][r_k0 + 8]);
+      if (it < kReadyIters) {
 #pragma unroll
-      for (int mma_j = 0; mma_j < 2; ++mma_j) {
-        uint32_t a[4];
-        BuildHc8MmaTileA(q0, q1, q2, q3, sc, mma_j, a);
-        HcMma16816Bf16(acc[mma_j], a, b0, b1);
+        for (int mma_j = 0; mma_j < 2; ++mma_j) {
+          HcMma16816Bf16(acc[mma_j], ready[it < kReadyIters ? it : 0][mma_j], b0, b1);
+        }
+      } else {
+        uint32_t a[2][4];
+        convert_step(it, a);
+#pragma unroll
+        for (int mma_j = 0; mma_j < 2; ++mma_j) HcMma16816Bf16(acc[mma_j], a[mma_j], b0, b1);
       }
     }
     __syncthreads();
@@ -3316,32 +3296,31 @@ __global__ void __launch_bounds__(kDownThreads, 2)
     for (int q = 0; q < 8; ++q) v += red[q][r_out][lane];
     StAsyncF32(&cpart_in[s][lane], v, &mbar[1], static_cast<uint32_t>(r_out));
   } else {
-    const __nv_bfloat16* wi = reinterpret_cast<const __nv_bfloat16*>(wsm_inj);
-    float a[kRows][kBranches] = {};
+    float a[kRows * kBranches] = {};
 #pragma unroll
     for (int i = 0; i < kInjIters; ++i) {
       const int k = tid + kThreads * i;
-      float wf[kBranches];
-#pragma unroll
-      for (int m = 0; m < kBranches; ++m) wf[m] = to_float<__nv_bfloat16>(wi[k * kBranches + m]);
 #pragma unroll
       for (int r = 0; r < kRows; ++r) {
         const float xv = BitsToFloat<__nv_bfloat16>(xs[r][k]);
 #pragma unroll
-        for (int m = 0; m < kBranches; ++m) a[r][m] = fmaf(xv, wf[m], a[r][m]);
+        for (int m = 0; m < kBranches; ++m) a[r * kBranches + m] = fmaf(xv, wi[i][m], a[r * kBranches + m]);
+      }
+    }
+    // Every lane ends up with the warp's sum of value `lane`: each exchange with the partner halves the values a lane
+    // is responsible for.
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      const bool upper = (lane & off) != 0;
+#pragma unroll
+      for (int i = 0; i < off; ++i) {
+        const float got = __shfl_xor_sync(0xffffffffu, upper ? a[i] : a[i + off], off);
+        a[i] = (upper ? a[i + off] : a[i]) + got;
       }
     }
     __syncthreads();
-    float (*red)[kRows][kBranches] = reinterpret_cast<float (*)[kRows][kBranches]>(wsm_inj);
-#pragma unroll
-    for (int r = 0; r < kRows; ++r) {
-#pragma unroll
-      for (int m = 0; m < kBranches; ++m) {
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) a[r][m] += __shfl_xor_sync(0xffffffffu, a[r][m], off);
-        if (lane == 0) red[warp][r][m] = a[r][m];
-      }
-    }
+    float (*red)[kRows][kBranches] = reinterpret_cast<float (*)[kRows][kBranches]>(xs);
+    red[warp][lane / kBranches][lane % kBranches] = a[0];
     __syncthreads();
     if (tid < kBranches * kRows) {
       const int r = tid / kBranches;
@@ -3422,43 +3401,49 @@ __global__ void __launch_bounds__(kThreads, 2)
 
   GridTrigger();
 
-  // All kRankIters K tiles are fetched before GridWait(), so the MMA loop never waits on DRAM.
-  uint2 qp[kRankIters][4];
-  uint4 scp[kRankIters];
-  {
+  // The weights are fetched and converted before GridWait(): the MMA loop only waits for the down kernel's output. The
+  // loads are coherent because the compiler moves read-only loads (__ldg) below the wait.
+  uint32_t a[kRankIters][4][4] = {};
+  if (p.rank > 0) {  // always: the compiler does not move arithmetic from a branch below the wait
+    uint2 qp[kRankIters][4];
+    uint4 scp[kRankIters];
     const int r_k0 = wq * 16 + 2 * t;
     const int8_t* qb0 = w_up_q8 + static_cast<int64_t>(r_k0) * K + col0;
 #pragma unroll
     for (int it = 0; it < kRankIters; ++it) {
       const int r_ki = r_k0 + it * 64;
       const int8_t* qbi = qb0 + static_cast<int64_t>(it * 64) * K;
-      scp[it] = __ldg(reinterpret_cast<const uint4*>(w_up_scale + static_cast<int64_t>(r_ki >> 5) * K + col0));
+      scp[it] = __ldcg(reinterpret_cast<const uint4*>(w_up_scale + static_cast<int64_t>(r_ki >> 5) * K + col0));
       qp[it][0] = __ldcg(reinterpret_cast<const uint2*>(qbi));
       qp[it][1] = __ldcg(reinterpret_cast<const uint2*>(qbi + K));
       qp[it][2] = __ldcg(reinterpret_cast<const uint2*>(qbi + 8 * K));
       qp[it][3] = __ldcg(reinterpret_cast<const uint2*>(qbi + 9 * K));
     }
+#pragma unroll
+    for (int it = 0; it < kRankIters; ++it) {
+      float sc[8];
+      UnpackHc8Scales8(scp[it], sc);
+#pragma unroll
+      for (int mma_j = 0; mma_j < 4; ++mma_j) {
+        BuildHc8MmaTileA(qp[it][0], qp[it][1], qp[it][2], qp[it][3], sc, mma_j, a[it][mma_j]);
+      }
+    }
   }
-
-  const int r_ep = tid >> 6;
-  const int hl_ep = (tid >> 2) & 15;
-  const int b_ep = tid & 3;
-  const float nw0 = to_float<__nv_bfloat16>(__ldg(norm_w + static_cast<int64_t>(b_ep) * kHidden + h0 + hl_ep));
-  const float nw1 = to_float<__nv_bfloat16>(__ldg(norm_w + static_cast<int64_t>(b_ep) * kHidden + h0 + 16 + hl_ep));
+  // After the product, warp r and lane h compute feature h0 + h of output row r.
+  float nw[kBranches];
+#pragma unroll
+  for (int b = 0; b < kBranches; ++b) {
+    nw[b] = to_float<__nv_bfloat16>(__ldcg(norm_w + static_cast<int64_t>(b) * kHidden + h0 + lane));
+  }
 
   GridWait();
 
-  float ep_x[2][2];
-  float ep_inv[2];
+  const float4 inv = __ldcg(reinterpret_cast<const float4*>(inv_rms_in + warp * kBranches));
+  float x[kBranches];
 #pragma unroll
-  for (int rh = 0; rh < 2; ++rh) {
-    const int r_cur = r_ep + rh * 4;
-    ep_inv[rh] = __ldcg(inv_rms_in + r_cur * kBranches + b_ep);
-#pragma unroll
-    for (int ti_it = 0; ti_it < 2; ++ti_it) {
-      ep_x[ti_it][rh] = BitsToFloat<__nv_bfloat16>(__ldcg(reinterpret_cast<const uint16_t*>(
-          streams + static_cast<int64_t>(r_cur) * K + static_cast<int64_t>(b_ep) * kHidden + h0 + ti_it * 16 + hl_ep)));
-    }
+  for (int b = 0; b < kBranches; ++b) {
+    x[b] = BitsToFloat<__nv_bfloat16>(__ldcg(reinterpret_cast<const uint16_t*>(
+        streams + static_cast<int64_t>(warp) * K + static_cast<int64_t>(b) * kHidden + h0 + lane)));
   }
 
   const uint16_t* sf_in = reinterpret_cast<const uint16_t*>(partial);
@@ -3477,59 +3462,34 @@ __global__ void __launch_bounds__(kThreads, 2)
 #pragma unroll
   for (int it = 0; it < kRankIters; ++it) {
     const int r_k0 = (it * 4 + wq) * 16 + 2 * t;
-    float sc[8];
-    UnpackHc8Scales8(scp[it], sc);
     const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sf[g][r_k0]);
     const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sf[g][r_k0 + 8]);
 #pragma unroll
-    for (int mma_j = 0; mma_j < 4; ++mma_j) {
-      uint32_t a[4];
-      BuildHc8MmaTileA(qp[it][0], qp[it][1], qp[it][2], qp[it][3], sc, mma_j, a);
-      HcMma16816Bf16(acc[mma_j], a, b0, b1);
-    }
+    for (int mma_j = 0; mma_j < 4; ++mma_j) HcMma16816Bf16(acc[mma_j], a[it][mma_j], b0, b1);
   }
 
 #pragma unroll
-  for (int mma_j = 0; mma_j < 4; ++mma_j) {
-    const int c_local = g * 8 + 2 * mma_j;
-    red[ti][wq][2 * t][c_local] = acc[mma_j][0];
-    red[ti][wq][2 * t + 1][c_local] = acc[mma_j][1];
-    red[ti][wq][2 * t][c_local + 1] = acc[mma_j][2];
-    red[ti][wq][2 * t + 1][c_local + 1] = acc[mma_j][3];
+  for (int row = 0; row < 2; ++row) {
+#pragma unroll
+    for (int half_j = 0; half_j < 2; ++half_j) {
+      *reinterpret_cast<float4*>(&red[ti][wq][2 * t + row][g * 8 + 4 * half_j]) =
+          make_float4(acc[2 * half_j][row], acc[2 * half_j][2 + row], acc[2 * half_j + 1][row],
+                      acc[2 * half_j + 1][2 + row]);
+    }
   }
   __syncthreads();
 
+  const float inv_rms[kBranches] = {inv.x, inv.y, inv.z, inv.w};
+  float sum = 0.0f;
 #pragma unroll
-  for (int ti_it = 0; ti_it < 2; ++ti_it) {
-    const int h_col = h0 + ti_it * 16 + hl_ep;
-    const float nw = ti_it == 0 ? nw0 : nw1;
+  for (int b = 0; b < kBranches; ++b) {
+    float v = 0.0f;
 #pragma unroll
-    for (int rh = 0; rh < 2; ++rh) {
-      const int r_cur = r_ep + rh * 4;
-      const int red_ti = b_ep >> 1;
-      const int red_col = (b_ep & 1) * 32 + ti_it * 16 + hl_ep;
-      float v = 0.0f;
-#pragma unroll
-      for (int q = 0; q < 4; ++q) {
-        v += red[red_ti][q][r_cur][red_col];
-      }
-      const float my_s = Rnd<__nv_bfloat16>(SigmoidF32(Rnd<__nv_bfloat16>(v)));
-      const float xv = ep_x[ti_it][rh];
-      const float inv = ep_inv[rh];
-      const float my_n = Rnd<__nv_bfloat16>(xv * inv * nw);
-      float sum = 0.0f;
-#pragma unroll
-      for (int b = 0; b < 4; ++b) {
-        const float nb = __shfl_sync(0xffffffffu, my_n, b, 4);
-        const float sb = __shfl_sync(0xffffffffu, my_s, b, 4);
-        sum = fmaf(nb, sb, sum);
-      }
-      if (b_ep == 0) {
-        pre_out[static_cast<int64_t>(r_cur) * kHidden + h_col] =
-            from_float<__nv_bfloat16>(sum * p.reduction_scale);
-      }
-    }
+    for (int q = 0; q < 4; ++q) v += red[b >> 1][q][warp][(b & 1) * 32 + lane];
+    const float s = Rnd<__nv_bfloat16>(SigmoidF32(Rnd<__nv_bfloat16>(v)));
+    sum = fmaf(Rnd<__nv_bfloat16>(x[b] * inv_rms[b] * nw[b]), s, sum);
   }
+  pre_out[static_cast<int64_t>(warp) * kHidden + h0 + lane] = from_float<__nv_bfloat16>(sum * p.reduction_scale);
 }
 
 template <int kHidden = 2560, int kRank = 320>
@@ -3684,6 +3644,7 @@ Status LaunchHyperConnectionLowRankMixFused(const cudaDeviceProp& device_prop, c
     down.silu_alpha = config.silu_alpha;
     down.gate_div = config.gate_div;
     down.gate_mul = config.gate_mul;
+    down.prologue_is_written = tensors.prologue_is_written;
     static const bool enable_pdl =
         onnxruntime::ParseEnvironmentVariableWithDefault<bool>("ORT_HYPER_CONNECTION_PDL", true);
     const bool use_pdl = enable_pdl && device_prop.major >= 9 && weights_are_constant;

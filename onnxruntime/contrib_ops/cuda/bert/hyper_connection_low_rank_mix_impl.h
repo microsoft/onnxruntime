@@ -44,6 +44,9 @@ struct HyperConnectionLowRankMixTensors {
   T* pre_output = nullptr;
   T* post_gate = nullptr;
   T* streams_out = nullptr;  // optional on the unfused path; required on the fused path when the prologue is present
+  // The kernels that wrote streams and prev_post_gate have finished when the first kernel launched for this call
+  // starts.
+  bool prologue_is_written = false;
 };
 
 template <typename T>

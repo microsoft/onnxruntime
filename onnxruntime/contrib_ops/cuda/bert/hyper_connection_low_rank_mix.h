@@ -22,6 +22,8 @@ class HyperConnectionLowRankMix final : public onnxruntime::cuda::CudaKernel {
   float silu_alpha_;
   float gate_div_;
   float gate_mul_;
+  // streams and prev_post_gate are outputs of other nodes of this type.
+  bool prologue_from_mix_{false};
   bool weights_are_constant_{false};
   bool down_weight_is_constant_{false};
   bool up_weight_is_constant_{false};
