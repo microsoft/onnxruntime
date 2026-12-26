@@ -104,6 +104,7 @@ static std::optional<std::string> GetForcedAlgorithmUnsupportedReason(
     case webgpu::MatMulAlgorithm::SubgroupMatrix:
       return "hardware-specific forced MatMul tests require direct adapter capability inspection.";
     case webgpu::MatMulAlgorithm::Gemv:
+    case webgpu::MatMulAlgorithm::Pointwise:
     case webgpu::MatMulAlgorithm::Naive:
     case webgpu::MatMulAlgorithm::Packed:
       return std::nullopt;
@@ -151,6 +152,7 @@ static std::optional<std::string> GetForcedAlgorithmUnsupportedReason(
       break;
     }
     case webgpu::MatMulAlgorithm::Gemv:
+    case webgpu::MatMulAlgorithm::Pointwise:
     case webgpu::MatMulAlgorithm::Naive:
     case webgpu::MatMulAlgorithm::Packed:
       break;

@@ -359,7 +359,7 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
       matmul_inputs.push_back(bias);
     }
     return matmul_compute_dispatcher_.Compute(context, activation_, matmul_inputs, output, is_channels_last,
-                                              matmul_b_is_constant);
+                                              matmul_b_is_constant, kernel_height == 1 && kernel_width == 1);
   }
   // Transpose weights when necessary
   Tensor transposed_kernel;

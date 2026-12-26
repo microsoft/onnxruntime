@@ -20,6 +20,8 @@ std::string_view MatMulAlgorithmName(MatMulAlgorithm algorithm) {
       return "packed";
     case MatMulAlgorithm::PackedSplitK:
       return "packed_split_k";
+    case MatMulAlgorithm::Pointwise:
+      return "pointwise";
   }
   return "unknown";
 }
