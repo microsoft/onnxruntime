@@ -292,6 +292,7 @@ shared-memory requirement, and execution binds a `VariantPack` of device pointer
 | `chunked` | prefill | one CTA per `(sequence, v-head, v-block)`, 512 threads, state resident in shared memory for the whole walk, `mma.sync.m16n8k16` GEMMs |
 | `chunked_split` | prefill, where the fused grid underfills the device | a token-parallel prepare launch, one CTA per `(sequence, v-head, chunk)`, followed by a scan that carries only the state |
 | `recurrent` (warp-specialised) | decode / MTP verify | one **warp** per `(sequence, v-head, v-column)`, lanes spanning K |
+| `recurrent` (windowed) | prefill rows of the recurrent plan with `head_size_qk == 128`, `head_size_v % 16 == 0` and scalar decay, averaging at least 64 tokens | a token-parallel prepare launch writes a record per `(3-row window, v-head)`, then one CTA per `(sequence, v-head, 64 v-columns)` scans the windows |
 | `recurrent` (generic) | head geometries the warp kernel cannot take | one CTA per `(sequence, v-head)`, state in shared memory |
 | `cudnn` | reserved, not implemented | see §11 |
 
@@ -357,6 +358,30 @@ Each lane takes `k = lane, lane + 32, ...` rather than a contiguous run. That is
 each of the resulting accesses is its own fully coalesced warp transaction, and the extra
 requests in flight beat the single wide `float4` a contiguous run would allow — measured
 5.86 us against 6.37 us.
+
+### Windowed recurrent prefill
+
+Value heads narrower than 128 (for example the 64-wide gated DeltaProduct heads of
+NemoChonk-Nano) and `float32` input leave prefill to the recurrent engine, whose per-token
+loop is latency-bound: each token needs two K-reductions of the state before the next token
+can start. For long rows (an average of at least 64 tokens per sequence, `head_size_qk == 128`,
+`head_size_v % 16 == 0`, scalar decay, no tree verification) the plan sizes a workspace and
+the engine runs in two launches:
+
+- A token-parallel **prepare** pass reads each window of 3 rows once and writes, per
+  `(window, v-head)`, a 24-float record: the window's decays and betas, the reciprocal key and
+  query L2 norms, and the normalized key/key and key/query dot products between its rows.
+- The **scan** keeps one CTA per `(sequence, v-head, 64 v-columns)`: four consumer warps own
+  the state columns in registers, and a producer warp streams the window records and the
+  window's q/k/v rows through an 8-stage `cp.async`/`mbarrier` pipeline. A window costs one
+  fused reduction of the state against its keys and query instead of one per token, and the
+  scan also applies pending updates, deferred rows and compact capture.
+
+On an RTX 5090 at the NemoChonk-Nano geometry (`H_v=24`, `dv=64`, bf16) one layer of a
+16384-token prompt takes 13.9 ms against 48 ms for the per-token warp kernel; the opt-in
+fused chunked engine (`ORT_GDN_PLAN=chunked`) takes 10.7 ms per 8192 tokens against 7.0 ms
+windowed. The state stays in FP32, so outputs stay within one bf16/fp16 unit in the last place
+of the per-token kernel. `ORT_GDN_WINDOWED=0` restores the per-token kernel.
 
 ## 6. Shared Memory and Consumer Blackwell (SM120)
 
@@ -746,6 +771,7 @@ the check (within 1.3%).
 | `ep.cuda.gated_delta_net_fp16_state_guard` (`kOrtSessionOptionsCudaGatedDeltaNetFp16StateGuard`) | `1` (default), `0` | Session option for the `float16` per-key-decay (KDA) chunked prefill. `1` recomputes the chunk from the original inputs in FP32 for oversized state or potentially representable query contributions lost to zero in the prepared FP16 factors; `0` rounds state/factors to FP16 without checking, which is faster but can overflow large state or lose small query factors even with in-range state. Any other value fails session initialization. No effect on `bfloat16`. Overrides `ORT_GDN_FP16_STATE_GUARD`. |
 | `ORT_GDN_FP16_STATE_GUARD` | `1` (default), `0` | Environment-variable fallback for `ep.cuda.gated_delta_net_fp16_state_guard` when the session option is not set. Any other value fails session initialization. |
 | `ORT_GDN_PLAN` | `chunked`, `chunked_split`, `recurrent`, `cudnn` | Pins an engine, bypassing the heuristic, in either direction: `chunked` keeps the fused engine where the heuristic would split, and `chunked_split` forces the split engine where it would not. Either chunked override reports an error when the descriptor cannot use that engine. The analog of cuDNN's `select_plan(name)`. Intended for benchmarking and bisection. `cudnn` is reserved and returns an error. |
+| `ORT_GDN_WINDOWED` | `1` (default), `0` | Read once per process. `0` runs long recurrent rows on the per-token warp kernel instead of the windowed engine (§5). Intended for bisection. |
 
 ## 10. Testing
 
@@ -791,6 +817,11 @@ shared-memory chunk configuration. Three cases are worth calling out:
   `60000`, `600`, and `0.5` with the same decay and a query starting at token 6, including
   FP16/BF16, both gate input types, and multi-chunk outputs/final state. The small seed
   exercises the negligible-contribution bound.
+
+[test_deferred_state_update.py](../../../onnxruntime/test/python/transformers/test_deferred_state_update.py)
+`test_gdn_windowed_long_rows_match_cpu` compares the windowed engine with the CPU kernel on
+ragged rows (a short row and rows ending inside a window), compact capture, a deferred row, and
+pending updates, and runs it with the state updated in place.
 
 ## 11. Known Limitations and Future Work
 

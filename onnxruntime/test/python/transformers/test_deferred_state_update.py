@@ -294,6 +294,67 @@ class TestDeferredStateUpdate(unittest.TestCase):
                     with self.subTest(providers=providers[0], kept=kept, capture=capture2):
                         self._gdn_case(providers, geo, [3], [3], kept, capture2)
 
+    def test_gdn_windowed_long_rows_match_cpu(self):
+        """Rows averaging at least 64 tokens with 128-wide keys and 64-wide values take the CUDA windowed recurrent
+        engine (three rows per window). It must match the CPU kernel for ragged rows, including a short row and rows
+        that end inside a window, captures, a deferred row, and pending updates folded into the initial state."""
+        if not _has_cuda():
+            self.skipTest("CUDA is not available")
+        geo = _Gdn(hk=2, hv=4, dk=128, dv=64, capacity=4)
+        lengths1, lengths2 = [4, 3, 2, 4], [161, 3, 96, 70]
+        kept, capture2 = [3, 0, 2, 4], [4, 3, 0, 2]
+        rng = np.random.default_rng(31)
+        batch = len(lengths2)
+        params = {
+            "a_log": rng.uniform(-1.0, 0.5, geo.hv).astype(np.float32),
+            "dt_bias": rng.uniform(-0.5, 0.5, geo.hv).astype(np.float32),
+        }
+        s0 = (0.1 * rng.standard_normal((batch, geo.hv, geo.dv, geo.dk))).astype(np.float32)
+        x1, x2 = geo.tokens(rng, sum(lengths1)), geo.tokens(rng, sum(lengths2))
+
+        def feeds(tokens, lengths, capture, **extra):
+            return dict(
+                tokens,
+                **params,
+                cu=_cu_seqlens(lengths),
+                s0=s0,
+                capture=np.asarray(capture, np.int32),
+                active=np.asarray([1], np.int32),
+                **extra,
+            )
+
+        cpu = ["CPUExecutionProvider"]
+        _, _, update1 = _session(geo.model(False), cpu).run(None, feeds(x1, lengths1, lengths1))
+        deferred_feeds = feeds(x2, lengths2, capture2, pending=update1, pending_count=np.asarray(kept, np.int32))
+        cases = (
+            ("plain", geo.model(False), feeds(x2, lengths2, capture2)),
+            ("deferred", geo.model(True), deferred_feeds),
+        )
+        decay_w = geo.hv
+        sections = (
+            (0, decay_w),
+            (geo.capacity * decay_w, geo.hk * geo.dk),
+            (geo.capacity * (decay_w + geo.hk * geo.dk), geo.hv * geo.dv),
+        )
+        for name, model, case_feeds in cases:
+            with self.subTest(case=name):
+                out_ref, final_ref, update_ref = _session(model, cpu).run(None, case_feeds)
+                out, final, update = _session(model, ["CUDAExecutionProvider"]).run(None, case_feeds)
+                np.testing.assert_allclose(out.astype(np.float32), out_ref.astype(np.float32), rtol=2e-2, atol=2e-2)
+                np.testing.assert_allclose(final, final_ref, rtol=1e-3, atol=1e-3)
+                for r in range(batch):
+                    n = max(0, min(capture2[r], geo.capacity, lengths2[r]))
+                    for offset, width in sections:
+                        np.testing.assert_allclose(
+                            update[r, offset : offset + n * width],
+                            update_ref[r, offset : offset + n * width],
+                            rtol=1e-3,
+                            atol=1e-3,
+                            err_msg=f"state_update row {r}",
+                        )
+        with self.subTest(case="aliased_state"):
+            self._gdn_case(["CUDAExecutionProvider"], geo, lengths1, lengths2, kept, capture2, alias_state=True)
+
     def _conv_model(self, channels, kernel_size, capacity, pending, tree=False):
         f16, i32 = TensorProto.FLOAT16, TensorProto.INT32
         pad = kernel_size - 1

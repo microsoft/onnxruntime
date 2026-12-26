@@ -950,6 +950,143 @@ void Relu2SoftcapRoundActAvx512(const float* gate, bool is_bf16, int count, floa
   }
 }
 
+namespace {
+
+alignas(64) constexpr float kE2M1Values[16] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+                                               -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
+
+// The E2M1 codes of 64 consecutive columns (32 bytes of an N-packed row, two columns a byte, the even one in the low
+// nibble) as four vectors in column order.
+MOE_PACKED_AVX512_INLINE void DecodeNPacked64(const uint8_t* p, __m512 lut, __m512* w) noexcept {
+  const __m256i q = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
+  const __m256i m4 = _mm256_set1_epi8(0x0f);
+  const __m256i lo = _mm256_and_si256(q, m4);
+  const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(q, 4), m4);
+  const __m256i a = _mm256_unpacklo_epi8(lo, hi);  // columns 0-15 | 32-47
+  const __m256i b = _mm256_unpackhi_epi8(lo, hi);  // columns 16-31 | 48-63
+  w[0] = _mm512_permutexvar_ps(_mm512_cvtepu8_epi32(_mm256_castsi256_si128(a)), lut);
+  w[1] = _mm512_permutexvar_ps(_mm512_cvtepu8_epi32(_mm256_castsi256_si128(b)), lut);
+  w[2] = _mm512_permutexvar_ps(_mm512_cvtepu8_epi32(_mm256_extracti128_si256(a, 1)), lut);
+  w[3] = _mm512_permutexvar_ps(_mm512_cvtepu8_epi32(_mm256_extracti128_si256(b, 1)), lut);
+}
+
+// V * 16 columns of R rows over all of K. `sc` holds the tile's E8M0 bytes ([V * 16, k_blocks], padded so a 4-byte
+// gather at the last byte stays inside). Each 32-row block adds up unscaled, then its per-column scale applies once.
+// kAct: 0 stores the FP32 sums; 1 and 2 round them to BF16 / FP16 and store relu(c * tanh(x / c))^2 rounded the same.
+template <int V, int R, int kAct>
+MOE_PACKED_AVX512_INLINE void NPackedMxfp4Tile(const uint8_t* w, size_t row_bytes, const uint8_t* sc, int k_blocks,
+                                               float global_scale, const float* const* x, float* const* out,
+                                               float softcap) noexcept {
+  const __m512 lut = _mm512_load_ps(kE2M1Values);
+  const __m512 g = _mm512_set1_ps(global_scale);
+  const __m512i lane_offsets = _mm512_mullo_epi32(
+      _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15), _mm512_set1_epi32(k_blocks));
+  __m512 acc[R][V];
+  for (int r = 0; r < R; ++r) {
+    for (int v = 0; v < V; ++v) acc[r][v] = _mm512_setzero_ps();
+  }
+  for (int kb = 0; kb < k_blocks; ++kb) {
+    __m512 part[R][V];
+    for (int r = 0; r < R; ++r) {
+      for (int v = 0; v < V; ++v) part[r][v] = _mm512_setzero_ps();
+    }
+    const uint8_t* wk = w + static_cast<size_t>(kb) * 32 * row_bytes;
+    const int k0 = kb * 32;
+    for (int kk = 0; kk < 32; ++kk, wk += row_bytes) {
+      _mm_prefetch(reinterpret_cast<const char*>(wk + 16 * row_bytes), _MM_HINT_T0);
+      __m512 xb[R];
+      for (int r = 0; r < R; ++r) xb[r] = _mm512_set1_ps(x[r][k0 + kk]);
+      for (int h = 0; h < V / 4; ++h) {
+        __m512 wv[4];
+        DecodeNPacked64(wk + 32 * h, lut, wv);
+        for (int r = 0; r < R; ++r) {
+          for (int v = 0; v < 4; ++v) part[r][4 * h + v] = _mm512_fmadd_ps(wv[v], xb[r], part[r][4 * h + v]);
+        }
+      }
+    }
+    for (int v = 0; v < V; ++v) {
+      const __m512i idx = _mm512_add_epi32(lane_offsets, _mm512_set1_epi32(16 * v * k_blocks + kb));
+      const __m512i code = _mm512_and_si512(_mm512_i32gather_epi32(idx, sc, 1), _mm512_set1_epi32(0xff));
+      // 2^(code - 127) as float bits; code 0 (2^-127) reads as zero.
+      const __m512 s = _mm512_mul_ps(_mm512_castsi512_ps(_mm512_slli_epi32(code, 23)), g);
+      for (int r = 0; r < R; ++r) acc[r][v] = _mm512_fmadd_ps(part[r][v], s, acc[r][v]);
+    }
+  }
+  const float inv_softcap = softcap > 0.0f ? 1.0f / softcap : 0.0f;
+  for (int r = 0; r < R; ++r) {
+    for (int v = 0; v < V; ++v) {
+      __m512 y = acc[r][v];
+      if constexpr (kAct == 1) {
+        y = Relu2SoftcapRound16<true>(RoundBf16NearestEven512(y), softcap, inv_softcap);
+      } else if constexpr (kAct == 2) {
+        y = Relu2SoftcapRound16<false>(_mm512_cvtph_ps(_mm512_cvtps_ph(y, _MM_FROUND_TO_NEAREST_INT)), softcap,
+                                       inv_softcap);
+      }
+      _mm512_storeu_ps(out[r] + 16 * v, y);
+    }
+  }
+}
+
+template <int kAct>
+void NPackedMxfp4Range(const uint8_t* weights, const uint8_t* scales, float global_scale, int k, int n,
+                       const float* x, int rows, int x_ld, float* out, int out_ld, int n_begin, int n_end,
+                       float softcap) noexcept {
+  const int k_blocks = k / 32;
+  const size_t row_bytes = static_cast<size_t>(n) / 2;
+  // The tile's scale bytes, copied so the 4-byte gathers never read past the bank.
+  constexpr int kLocalScaleBytes = 16384;
+  alignas(64) uint8_t local_scales[kLocalScaleBytes + 64];
+  const int max_width = 128 * k_blocks <= kLocalScaleBytes ? 128 : 64;
+  for (int c0 = n_begin; c0 < n_end;) {
+    const int width = (n_end - c0 >= max_width) ? max_width : 64;
+    std::memcpy(local_scales, scales + static_cast<size_t>(c0) * k_blocks, static_cast<size_t>(width) * k_blocks);
+    const uint8_t* w = weights + c0 / 2;
+    for (int r0 = 0; r0 < rows;) {
+      const float* xr[2] = {x + static_cast<size_t>(r0) * x_ld, x + static_cast<size_t>(r0 + 1) * x_ld};
+      float* yr[2] = {out + static_cast<size_t>(r0) * out_ld + (c0 - n_begin),
+                      out + static_cast<size_t>(r0 + 1) * out_ld + (c0 - n_begin)};
+      if (rows - r0 >= 2) {
+        // Two rows keep 64 columns in registers; a 128-column tile runs as two halves.
+        for (int h = 0; h < width; h += 64) {
+          const float* xh[2] = {xr[0], xr[1]};
+          float* yh[2] = {yr[0] + h, yr[1] + h};
+          NPackedMxfp4Tile<4, 2, kAct>(w + h / 2, row_bytes, local_scales + static_cast<size_t>(h) * k_blocks,
+                                       k_blocks, global_scale, xh, yh, softcap);
+        }
+        r0 += 2;
+      } else {
+        if (width == 128) {
+          NPackedMxfp4Tile<8, 1, kAct>(w, row_bytes, local_scales, k_blocks, global_scale, xr, yr, softcap);
+        } else {
+          NPackedMxfp4Tile<4, 1, kAct>(w, row_bytes, local_scales, k_blocks, global_scale, xr, yr, softcap);
+        }
+        r0 += 1;
+      }
+    }
+    c0 += width;
+  }
+}
+
+}  // namespace
+
+ORT_MOE_PACKED_CPU_KERNEL
+void Mxfp4NPackedGemvAvx512(const uint8_t* weights, const uint8_t* scales, float global_scale, int k, int n,
+                            const float* x, int rows, int x_ld, float* out, int out_ld, int n_begin,
+                            int n_end) noexcept {
+  NPackedMxfp4Range<0>(weights, scales, global_scale, k, n, x, rows, x_ld, out, out_ld, n_begin, n_end, 0.0f);
+}
+
+ORT_MOE_PACKED_CPU_KERNEL
+void Mxfp4NPackedRelu2Avx512(const uint8_t* weights, const uint8_t* scales, float global_scale, int k, int n,
+                             const float* x, int rows, int x_ld, float* out, int out_ld, int n_begin, int n_end,
+                             float softcap, bool is_bf16) noexcept {
+  if (is_bf16) {
+    NPackedMxfp4Range<1>(weights, scales, global_scale, k, n, x, rows, x_ld, out, out_ld, n_begin, n_end, softcap);
+  } else {
+    NPackedMxfp4Range<2>(weights, scales, global_scale, k, n, x, rows, x_ld, out, out_ld, n_begin, n_end, softcap);
+  }
+}
+
 ORT_MOE_PACKED_CPU_KERNEL
 void QuantizeRowQ8Avx512(const float* x, int K, GgufQ8Block* out_q8) noexcept {
   const int nb = K / 32;

@@ -26,6 +26,7 @@ struct QMoEResidentLayerSlabView;
 struct QMoEPrefillPassDmaView;
 
 struct QMoEHostBankSignature;
+class QMoEStreamLookahead;
 
 class QMoEOffload final : public onnxruntime::cuda::CudaKernel, public MoEBase {
  public:
@@ -163,6 +164,12 @@ class QMoEOffload final : public onnxruntime::cuda::CudaKernel, public MoEBase {
   void InitializeShared(const OpKernelInfo& info);
   void InitializeNvfp4Offload(const OpKernelInfo& info);
   Status ComputeShared(OpKernelContext* context) const;
+  // Cross-layer prestaging of streamed FP4 experts (QMoEStreamLookahead in qmoe_offload.cc): whether this node's
+  // streamed experts can be prestaged, the buffer size it asks for at load, and the post of the next registered
+  // layer's non-resident experts.
+  bool StreamLookaheadEligible() const noexcept;
+  size_t StreamLookaheadBufferBytes() const;
+  void PostStreamLookahead(cudaStream_t copy_stream) const;
   Status PromoteResident(cudaStream_t stream, const InlinedVector<InlinedVector<int>>& cold_routes,
                          int max_promotions = 0, const int* streamed_experts = nullptr,
                          int streamed_count = 0, bool allow_stream_reuse = true) const;
@@ -170,6 +177,16 @@ class QMoEOffload final : public onnxruntime::cuda::CudaKernel, public MoEBase {
   void CommitInvocationObservation(const std::array<int, 5>& phase_rows,
                                    const std::array<std::vector<int>, 5>& phase_expert_rows,
                                    const uint8_t* invocation_expert_rows = nullptr) const;
+  // A route of a ComputeShared call, observed when its run ends.
+  struct StagedRouteObservation {
+    int phase = 0;
+    int expert = 0;
+    bool hit = false;
+  };
+  // A call's observation buffer is reused once its run ends: a new one, several MiB for a long prefill, would fault its
+  // pages in inside the routing loop, on the critical path.
+  std::vector<StagedRouteObservation> TakeStagedRouteBuffer() const;
+  void ReturnStagedRouteBuffer(std::vector<StagedRouteObservation>&& buffer) const;
 
   struct CpuWork;
   struct AsyncTile;
@@ -210,6 +227,10 @@ class QMoEOffload final : public onnxruntime::cuda::CudaKernel, public MoEBase {
                             const Tensor* phase, Tensor* output, int32_t* route_rows, int32_t* route_calls,
                             int32_t* counts, int tile_rows) const;
   void RunAsyncCpu(AsyncTile& tile) const;
+  // Windows, relu2 CPU decode on file-mapped banks: locks the bank pages of `experts` in the working set so the CPU
+  // experts read them without page faults. The first call (at load) queues every cold expert to a background thread;
+  // later calls lock newly cold experts inline. See qmoe_offload.cc.
+  void LockCpuExpertPages(const int* experts, size_t count) const;
   void LaunchOffloadRouterTopK(const Tensor* router, const Tensor* router_bias_opt,
                                size_t row_offset, int tile_rows, float* scales, int* indices,
                                float softmax_min_w, cudaStream_t stream) const;
@@ -254,7 +275,7 @@ class QMoEOffload final : public onnxruntime::cuda::CudaKernel, public MoEBase {
   std::array<uint64_t, 6> v4_bank_offsets_{};
   bool nvfp4_mode_ = false;
   bool mxfp4_mode_ = false;
-  // MXFP4 relu2 (GPU-only): FC1 width is I instead of 2*I and the activation is relu2 instead of fused SwiGLU.
+  // MXFP4 relu2: FC1 width is I instead of 2*I and the activation is relu2 instead of fused SwiGLU.
   bool relu2_mode_ = false;
   // MXFP4 relu2 prefill: slot groups of up to relu2_dense_group_ experts are dequantized to T and run through a dense
   // grouped GEMM once a wave carries at least relu2_dense_min_routes_ routes. 0 disables the dense path.
@@ -292,6 +313,10 @@ class QMoEOffload final : public onnxruntime::cuda::CudaKernel, public MoEBase {
   mutable std::array<ResidentSlab, 2> stream_fc1_bias_slab_{};
   int device_id_ = 0;
   mutable std::atomic<uint64_t> cpu_expert_invocations_{0};
+  // Experts whose bank pages LockCpuExpertPages locked; empty until the first call of a lockable node.
+  mutable std::vector<uint8_t> cpu_locked_experts_;
+  mutable size_t cpu_locked_bytes_ = 0;
+  mutable bool cpu_lock_disabled_ = false;
 
   onnxruntime::contrib::qmoe_shared::ExpertBlockLayout shared_layout_;
   onnxruntime::contrib::qmoe_shared::Nvfp4ExpertBlockLayout nvfp4_layout_;
@@ -467,6 +492,9 @@ class QMoEOffload final : public onnxruntime::cuda::CudaKernel, public MoEBase {
   std::array<std::array<size_t, 6>, 2> stream_bank_offsets_{};
   size_t stream_landing_bytes_ = 0;
   std::shared_ptr<onnxruntime::cuda::QMoESessionLandingRing> stream_shared_;
+  std::shared_ptr<QMoEStreamLookahead> stream_lookahead_;
+  mutable std::mutex staged_route_spare_mutex_;
+  mutable std::vector<StagedRouteObservation> staged_route_spare_;
   mutable uint64_t stream_tiles_ = 0;
   mutable uint64_t stream_experts_ = 0;
   mutable uint64_t stream_routes_ = 0;

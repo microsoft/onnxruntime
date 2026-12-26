@@ -1038,6 +1038,423 @@ __global__ __launch_bounds__(32 * kWarps) void GatedDeltaNetDecodeWarpKernel(
 }
 
 // ---------------------------------------------------------------------------
+// Windowed recurrent engine for long rows with DK = 128: prefill of the value heads the chunked engines leave to
+// the recurrence (for example 64-wide gated DeltaProduct rows). Rows are applied kWindowedRows (W) at a time. With
+// s0 the column's state when the window starts, alpha_t the row decay, A_j = alpha_0 ... alpha_j and
+// D_ij = alpha_{i+1} ... alpha_j, the recurrence gives
+//   retrieval_j = A_j (s0 . k_j) + sum_{i<j}  D_ij delta_i (k_i . k_j)
+//   o_j / scale = A_j (s0 . q_j) + sum_{i<=j} D_ij delta_i (k_i . q_j)
+//   s_end       = A_last s0 + sum_i D_i,last delta_i k_i
+// with k and q L2-normalized. Only the products with the state depend on the previous window, so
+// GatedDeltaNetWindowPrepKernel computes everything else for all windows in parallel, one record per (window,
+// v-head): the decays, the update rates, the reciprocal norms of the raw rows and their normalized key/key and
+// key/query products. GatedDeltaNetWindowScanKernel then walks the windows: eight lanes carry a value column (16
+// state elements each, element m at key index (m / 4) * 32 + sub * 4 + m % 4), so a reduction is three shuffles,
+// and all of a CTA's threads stage the coming windows' rows and records into a shared-memory ring with cp.async.
+// It is GatedDeltaNetDecodeWarpKernel's recurrence reassociated in FP32.
+//
+// Record (kWindowedRecordFloats floats): alpha[W], beta[W], rk[W], rq[W], kk for i < j (row-major pairs), kq for
+// i <= j (row-major pairs). Record (b, w) of the window starting at row r of the packed rows is r / W + b.
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ float ReduceColumn8(float v) {
+  v += __shfl_xor_sync(0xffffffff, v, 4);
+  v += __shfl_xor_sync(0xffffffff, v, 2);
+  v += __shfl_xor_sync(0xffffffff, v, 1);
+  return v;
+}
+
+template <typename T>
+using Packed4 = std::conditional_t<sizeof(T) == 4, float4, uint2>;  // four consecutive elements of T
+
+template <typename T>
+__device__ __forceinline__ void UnpackPacked4(const Packed4<T>& v, float* out) {
+  const T* e = reinterpret_cast<const T*>(&v);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) out[i] = static_cast<float>(e[i]);
+}
+
+constexpr int kWinW = kWindowedRows;
+constexpr int kRecAlpha = 0;
+constexpr int kRecBeta = kWinW;
+constexpr int kRecRk = 2 * kWinW;
+constexpr int kRecRq = 3 * kWinW;
+constexpr int kRecKk = 4 * kWinW;
+constexpr int kRecKq = kRecKk + kWinW * (kWinW - 1) / 2;
+static_assert(kRecKq + kWinW * (kWinW + 1) / 2 <= kWindowedRecordFloats && kWindowedRecordFloats % 4 == 0,
+              "window record layout");
+constexpr int kWindowedColumnsPerWarp = 4;
+constexpr int kWindowedWarps = 4;
+constexpr int kWindowedStages = 8;
+constexpr int kWindowPrepWarps = 8;
+
+__host__ __device__ constexpr int WinKkIndex(int i, int j) { return i * (2 * kWinW - i - 1) / 2 + (j - i - 1); }
+__host__ __device__ constexpr int WinKqIndex(int i, int j) { return i * (2 * kWinW - i + 1) / 2 + (j - i); }
+
+__device__ __forceinline__ int64_t WindowRecordIndex(int64_t tok_base, int w, int b) {
+  return (tok_base + static_cast<int64_t>(w) * kWinW) / kWinW + b;
+}
+
+__device__ __forceinline__ void WinCpAsync16(void* dst, const void* src) {
+  const uint32_t smem = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(smem), "l"(src) : "memory");
+}
+__device__ __forceinline__ void WinCpAsyncCommit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
+template <int N>
+__device__ __forceinline__ void WinCpAsyncWait() {
+  asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory");
+}
+__device__ __forceinline__ uint32_t WinSmemAddr(const void* p) {
+  return static_cast<uint32_t>(__cvta_generic_to_shared(p));
+}
+__device__ __forceinline__ void WinMbarInit(uint64_t* bar, int count) {
+  asm volatile("mbarrier.init.shared.b64 [%0], %1;\n" ::"r"(WinSmemAddr(bar)), "r"(count) : "memory");
+}
+__device__ __forceinline__ void WinMbarArrive(uint64_t* bar) {
+  asm volatile("{\n .reg .b64 state;\n mbarrier.arrive.shared.b64 state, [%0];\n}\n" ::"r"(WinSmemAddr(bar))
+               : "memory");
+}
+// Arrives once the executing thread's earlier cp.async copies have landed.
+__device__ __forceinline__ void WinMbarArriveOnCopies(uint64_t* bar) {
+  asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];\n" ::"r"(WinSmemAddr(bar)) : "memory");
+}
+__device__ __forceinline__ void WinMbarWait(uint64_t* bar, uint32_t parity) {
+  uint32_t done = 0;
+  do {
+    asm volatile(
+        "{\n .reg .pred p;\n mbarrier.test_wait.parity.shared.b64 p, [%1], %2;\n selp.u32 %0, 1, 0, p;\n}\n"
+        : "=r"(done)
+        : "r"(WinSmemAddr(bar)), "r"(parity)
+        : "memory");
+  } while (!done);
+}
+
+// One warp per (window, v-head); lane l holds elements 4l .. 4l + 3 of each row's key and query.
+template <typename T, bool InputTypeGates, bool PackedQkv>
+__global__ __launch_bounds__(32 * kWindowPrepWarps) void GatedDeltaNetWindowPrepKernel(VariantPack<T> pack,
+                                                                                       KernelParams p, int d_v) {
+  constexpr int DK = 128;
+  const int lane = threadIdx.x;
+  const int hv = blockIdx.z * kWindowPrepWarps + threadIdx.y;
+  const int b = blockIdx.y;
+  const int w = blockIdx.x;
+  if (hv >= p.num_heads_v) return;
+  int64_t tok_base, seq_len;
+  SequenceRange(pack.cu_seqlens, b, p.total_tokens, p.uniform_len, &tok_base, &seq_len);
+  const int64_t row0 = static_cast<int64_t>(w) * kWinW;
+  if (row0 >= seq_len) return;
+  const int nw = static_cast<int>(min(static_cast<int64_t>(kWinW), seq_len - row0));
+  const int hq = hv * p.num_heads_q / p.num_heads_v;
+  const int hk = hv * p.num_heads_k / p.num_heads_v;
+  const int64_t packed_stride = (static_cast<int64_t>(p.num_heads_q) + p.num_heads_k) * DK +
+                                static_cast<int64_t>(p.num_heads_v) * d_v;
+  const int64_t q_stride = PackedQkv ? packed_stride : static_cast<int64_t>(p.num_heads_q) * DK;
+  const int64_t k_stride = PackedQkv ? packed_stride : static_cast<int64_t>(p.num_heads_k) * DK;
+  const bool needs_decay = pack.decay != nullptr && (p.update_rule == UpdateRule::kGated ||
+                                                     p.update_rule == UpdateRule::kGatedDelta);
+
+  float k[kWinW][4], q[kWinW][4];
+#pragma unroll
+  for (int j = 0; j < kWinW; ++j) {
+    if (j < nw) {
+      const int64_t tok = tok_base + row0 + j;
+      UnpackPacked4<T>(*reinterpret_cast<const Packed4<T>*>(pack.key + tok * k_stride + hk * DK + lane * 4), k[j]);
+      UnpackPacked4<T>(*reinterpret_cast<const Packed4<T>*>(pack.query + tok * q_stride + hq * DK + lane * 4), q[j]);
+    } else {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) k[j][i] = q[j][i] = 0.0f;
+    }
+  }
+  float rec[kWindowedRecordFloats];
+#pragma unroll
+  for (int t = 0; t < kWindowedRecordFloats; ++t) rec[t] = 0.0f;
+  const float l2_eps = (p.gate_activation == GateActivation::kSigmoidDecay) ? 1e-6f : 1e-12f;
+#pragma unroll
+  for (int j = 0; j < kWinW; ++j) {
+    float nk = 0.0f, nq = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      nk += k[j][i] * k[j][i];
+      nq += q[j][i] * q[j][i];
+    }
+    nk = WarpReduceK<DK>(nk);
+    nq = WarpReduceK<DK>(nq);
+    rec[kRecRk + j] = p.qk_l2_norm ? rsqrtf(nk + l2_eps) : 1.0f;
+    rec[kRecRq + j] = p.qk_l2_norm ? rsqrtf(nq + l2_eps) : 1.0f;
+  }
+#pragma unroll
+  for (int i = 0; i < kWinW; ++i) {
+#pragma unroll
+    for (int j = i; j < kWinW; ++j) {
+      if (j > i) {
+        float d = 0.0f;
+#pragma unroll
+        for (int e = 0; e < 4; ++e) d += k[i][e] * k[j][e];
+        rec[kRecKk + WinKkIndex(i, j)] = WarpReduceK<DK>(d) * rec[kRecRk + i] * rec[kRecRk + j];
+      }
+      float d = 0.0f;
+#pragma unroll
+      for (int e = 0; e < 4; ++e) d += k[i][e] * q[j][e];
+      rec[kRecKq + WinKqIndex(i, j)] = WarpReduceK<DK>(d) * rec[kRecRk + i] * rec[kRecRq + j];
+    }
+  }
+#pragma unroll
+  for (int j = 0; j < kWinW; ++j) {
+    if (j < nw) {
+      const int64_t gi = (tok_base + row0 + j) * p.num_heads_v + hv;
+      rec[kRecAlpha + j] =
+          needs_decay ? __expf(EffectiveDecay(LoadGate<T>(pack.decay, gi, InputTypeGates), pack.a_log, pack.dt_bias,
+                                              hv, p.gate_activation, p.gate_lower_bound))
+                      : 1.0f;
+      rec[kRecBeta + j] =
+          pack.beta != nullptr ? EffectiveBeta(LoadGate<T>(pack.beta, gi, InputTypeGates), p.beta_activation) : 1.0f;
+    }
+  }
+  float value = 0.0f;
+#pragma unroll
+  for (int t = 0; t < kWindowedRecordFloats; ++t) value = lane == t ? rec[t] : value;
+  if (lane < kWindowedRecordFloats) {
+    float* records = reinterpret_cast<float*>(pack.workspace);
+    records[(WindowRecordIndex(tok_base, w, b) * p.num_heads_v + hv) * kWindowedRecordFloats + lane] = value;
+  }
+}
+
+// kWarps consumer warps own kWindowedColumnsPerWarp value columns each; one more warp stages the windows' rows and
+// records into a ring of kStages slots with cp.async. A slot's `full` barrier completes when the producer's copies
+// into it have landed, its `empty` barrier when every consumer warp is done with it, so the consumers never wait on
+// each other and the producer runs up to kStages windows ahead.
+template <typename T, int kWarps, int kStages, bool PackedQkv>
+__global__ __launch_bounds__(32 * (kWarps + 1)) void GatedDeltaNetWindowScanKernel(VariantPack<T> pack,
+                                                                                   KernelParams p, int d_v) {
+  constexpr int DK = 128;
+  constexpr int kElems = DK / 8;
+  constexpr int kCols = kWarps * kWindowedColumnsPerWarp;
+  constexpr int kPerChunk = 16 / static_cast<int>(sizeof(T));  // elements of T in a 16-byte copy
+  constexpr int kRowChunks = DK / kPerChunk;
+  constexpr int kVChunks = kCols / kPerChunk;
+  constexpr int kRecChunks = kWindowedRecordFloats / 4;
+  constexpr int kKeyEnd = kWinW * kRowChunks;
+  constexpr int kQueryEnd = 2 * kKeyEnd;
+  constexpr int kValueEnd = kQueryEnd + kWinW * kVChunks;
+  constexpr int kChunks = kValueEnd + kRecChunks;
+  struct alignas(16) Stage {
+    T k[kWinW][DK];
+    T q[kWinW][DK];
+    T v[kWinW][kCols];
+    float rec[kWindowedRecordFloats];
+  };
+  static_assert(sizeof(Stage) % 16 == 0 && (kWinW * DK * sizeof(T)) % 16 == 0 && (kWinW * kCols * sizeof(T)) % 16 == 0,
+                "16-byte staging");
+  __shared__ Stage ring[kStages];
+  __shared__ uint64_t full[kStages];
+  __shared__ uint64_t empty[kStages];
+
+  const int lane = threadIdx.x;
+  const int warp = threadIdx.y;
+  const int sub = lane & 7;
+  const int b = blockIdx.x, hv = blockIdx.y;
+  const int col0 = blockIdx.z * kCols;
+  const int hq = hv * p.num_heads_q / p.num_heads_v;
+  const int hk = hv * p.num_heads_k / p.num_heads_v;
+
+  int64_t tok_base, seq_len64;
+  SequenceRange(pack.cu_seqlens, b, p.total_tokens, p.uniform_len, &tok_base, &seq_len64);
+  const int seq_len = static_cast<int>(seq_len64);
+  const int nwin = (seq_len + kWinW - 1) / kWinW;
+
+  const int64_t packed_stride = (static_cast<int64_t>(p.num_heads_q) + p.num_heads_k) * DK +
+                                static_cast<int64_t>(p.num_heads_v) * d_v;
+  const int64_t q_stride = PackedQkv ? packed_stride : static_cast<int64_t>(p.num_heads_q) * DK;
+  const int64_t k_stride = PackedQkv ? packed_stride : static_cast<int64_t>(p.num_heads_k) * DK;
+  const int64_t v_stride = static_cast<int64_t>(p.num_heads_v) * d_v;
+  const int64_t v_input_stride = PackedQkv ? packed_stride : v_stride;
+
+  if (warp == 0 && lane == 0) {
+#pragma unroll
+    for (int i = 0; i < kStages; ++i) {
+      WinMbarInit(&full[i], 32);
+      WinMbarInit(&empty[i], kWarps);
+    }
+  }
+  __syncthreads();
+
+  if (warp == kWarps) {
+    // Producer: window w's rows (rows past the end repeat the last one; their record entries are zero and unused).
+    const float* records = reinterpret_cast<const float*>(pack.workspace);
+    for (int w = 0; w < nwin; ++w) {
+      const int slot = w % kStages;
+      if (w >= kStages) WinMbarWait(&empty[slot], ((w / kStages) - 1) & 1);
+      Stage& st = ring[slot];
+      const int64_t row0 = static_cast<int64_t>(w) * kWinW;
+      for (int c = lane; c < kChunks; c += 32) {
+        if (c < kQueryEnd) {
+          const bool is_key = c < kKeyEnd;
+          const int cc = is_key ? c : c - kKeyEnd;
+          const int j = cc / kRowChunks, part = cc % kRowChunks;
+          const int64_t tok = tok_base + min(row0 + j, static_cast<int64_t>(seq_len - 1));
+          const T* src = is_key ? pack.key + tok * k_stride + hk * DK : pack.query + tok * q_stride + hq * DK;
+          WinCpAsync16(is_key ? &st.k[j][part * kPerChunk] : &st.q[j][part * kPerChunk], src + part * kPerChunk);
+        } else if (c < kValueEnd) {
+          const int cc = c - kQueryEnd;
+          const int j = cc / kVChunks, part = cc % kVChunks;
+          const int64_t tok = tok_base + min(row0 + j, static_cast<int64_t>(seq_len - 1));
+          WinCpAsync16(&st.v[j][part * kPerChunk],
+                       pack.value + tok * v_input_stride + hv * d_v + col0 + part * kPerChunk);
+        } else {
+          const int part = c - kValueEnd;
+          WinCpAsync16(&st.rec[part * 4],
+                       records + (WindowRecordIndex(tok_base, w, b) * p.num_heads_v + hv) * kWindowedRecordFloats +
+                           part * 4);
+        }
+      }
+      WinMbarArriveOnCopies(&full[slot]);
+    }
+    WinCpAsyncWait<0>();
+    return;
+  }
+
+  const int local_col = warp * kWindowedColumnsPerWarp + (lane >> 3);
+  const int col = col0 + local_col;
+  const int capture_count = CaptureCount(pack, p, b, seq_len);
+  const int64_t st_off =
+      (static_cast<int64_t>(b) * p.num_heads_v + hv) * static_cast<int64_t>(d_v) * DK + static_cast<int64_t>(col) * DK;
+  const bool needs_retrieval = p.update_rule == UpdateRule::kDelta || p.update_rule == UpdateRule::kGatedDelta;
+
+  float s[kElems];
+#pragma unroll
+  for (int seg = 0; seg < 4; ++seg) {
+    const float4 v = pack.initial_state != nullptr
+                         ? *reinterpret_cast<const float4*>(pack.initial_state + st_off + seg * 32 + sub * 4)
+                         : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    s[seg * 4 + 0] = v.x;
+    s[seg * 4 + 1] = v.y;
+    s[seg * 4 + 2] = v.z;
+    s[seg * 4 + 3] = v.w;
+  }
+  const int pending = PendingCount(pack, p, b);
+  if (pending > 0) {
+    // The host only routes scalar decay here.
+    const float* pending_row =
+        pack.pending_state_update + static_cast<int64_t>(b) * CapsuleOffsetsFor(p, 0, hv, hk, DK, d_v).row_width;
+    for (int t = 0; t < pending; ++t) {
+      const CapsuleOffsets o = CapsuleOffsetsFor(p, t, hv, hk, DK, d_v);
+      const float decay = pending_row[o.decay];
+      const float delta = pending_row[o.delta + col];
+#pragma unroll
+      for (int m = 0; m < kElems; ++m) {
+        s[m] *= decay;
+        s[m] = fmaf(pending_row[o.key + (m / 4) * 32 + sub * 4 + m % 4], delta, s[m]);
+      }
+    }
+  }
+  const bool deferred_row = IsDeferredRow(pack, p, b, seq_len);
+  auto store_state = [&]() {
+#pragma unroll
+    for (int seg = 0; seg < 4; ++seg) {
+      *reinterpret_cast<float4*>(pack.final_state + st_off + seg * 32 + sub * 4) =
+          make_float4(s[seg * 4 + 0], s[seg * 4 + 1], s[seg * 4 + 2], s[seg * 4 + 3]);
+    }
+  };
+  // Each lane rewrites only the elements it read, so initial_state may alias final_state.
+  if (deferred_row && pack.final_state != nullptr) store_state();
+
+  for (int w = 0; w < nwin; ++w) {
+    const int slot = w % kStages;
+    WinMbarWait(&full[slot], (w / kStages) & 1);
+    const Stage& st = ring[slot];
+    const int nw = min(kWinW, seq_len - w * kWinW);
+    float rec[kWindowedRecordFloats];
+#pragma unroll
+    for (int i = 0; i < kRecChunks; ++i) {
+      const float4 r4 = *reinterpret_cast<const float4*>(&st.rec[i * 4]);
+      rec[i * 4 + 0] = r4.x;
+      rec[i * 4 + 1] = r4.y;
+      rec[i * 4 + 2] = r4.z;
+      rec[i * 4 + 3] = r4.w;
+    }
+    float kf[kWinW][kElems], qf[kWinW][kElems];
+#pragma unroll
+    for (int j = 0; j < kWinW; ++j) {
+#pragma unroll
+      for (int seg = 0; seg < 4; ++seg) {
+        UnpackPacked4<T>(*reinterpret_cast<const Packed4<T>*>(&st.k[j][seg * 32 + sub * 4]), &kf[j][seg * 4]);
+        UnpackPacked4<T>(*reinterpret_cast<const Packed4<T>*>(&st.q[j][seg * 32 + sub * 4]), &qf[j][seg * 4]);
+      }
+    }
+    float vv[kWinW];
+#pragma unroll
+    for (int j = 0; j < kWinW; ++j) vv[j] = static_cast<float>(st.v[j][local_col]);
+    // Every read of the slot is in registers: hand it back to the producer.
+    __syncwarp();
+    if (lane == 0) WinMbarArrive(&empty[slot]);
+
+    float sk[kWinW], sq[kWinW];
+#pragma unroll
+    for (int j = 0; j < kWinW; ++j) {
+      float dk = 0.0f, dq = 0.0f;
+#pragma unroll
+      for (int m = 0; m < kElems; ++m) {
+        dk = fmaf(s[m], kf[j][m], dk);
+        dq = fmaf(s[m], qf[j][m], dq);
+      }
+      sk[j] = needs_retrieval ? ReduceColumn8(dk) * rec[kRecRk + j] : 0.0f;
+      sq[j] = ReduceColumn8(dq) * rec[kRecRq + j];
+    }
+
+    float delta[kWinW], dcur[kWinW];
+    float a_cum = 1.0f;
+#pragma unroll
+    for (int j = 0; j < kWinW; ++j) {
+      delta[j] = 0.0f;
+      dcur[j] = 0.0f;
+      if (j >= nw) continue;
+      const float alpha = rec[kRecAlpha + j];
+      a_cum *= alpha;
+#pragma unroll
+      for (int i = 0; i < j; ++i) dcur[i] *= alpha;
+      float r = 0.0f;
+      if (needs_retrieval) {
+        r = a_cum * sk[j];
+#pragma unroll
+        for (int i = 0; i < j; ++i) r = fmaf(dcur[i] * delta[i], rec[kRecKk + WinKkIndex(i, j)], r);
+      }
+      delta[j] = rec[kRecBeta + j] * (vv[j] - r);
+      dcur[j] = 1.0f;
+      float o = a_cum * sq[j];
+#pragma unroll
+      for (int i = 0; i <= j; ++i) o = fmaf(dcur[i] * delta[i], rec[kRecKq + WinKqIndex(i, j)], o);
+      const int t = w * kWinW + j;
+      if (sub == 0) pack.output[(tok_base + t) * v_stride + hv * d_v + col] = static_cast<T>(p.scale * o);
+
+      if (t < capture_count) {
+        float* update_decay = StateUpdateDecay(pack, p, b, t, hv, DK, d_v);
+        if (blockIdx.z == 0 && warp == 0 && lane == 0 && update_decay != nullptr) *update_decay = alpha;
+        float* update_key = StateUpdateKey(pack, p, b, t, hk, DK, d_v);
+        if (blockIdx.z == 0 && warp == 0 && lane < 8 && hv == hk * p.num_heads_v / p.num_heads_k &&
+            update_key != nullptr) {
+#pragma unroll
+          for (int m = 0; m < kElems; ++m) update_key[(m / 4) * 32 + sub * 4 + m % 4] = kf[j][m] * rec[kRecRk + j];
+        }
+        float* update_delta = StateUpdateDelta(pack, p, b, t, hv, DK, d_v);
+        if (sub == 0 && update_delta != nullptr) update_delta[col] = delta[j];
+      }
+    }
+    // s_end = A_last s0 + sum_i D_i,last delta_i k_i, with k_i normalized.
+    float coef[kWinW];
+#pragma unroll
+    for (int i = 0; i < kWinW; ++i) coef[i] = dcur[i] * delta[i] * rec[kRecRk + i];
+#pragma unroll
+    for (int m = 0; m < kElems; ++m) {
+      float v = a_cum * s[m];
+#pragma unroll
+      for (int i = 0; i < kWinW; ++i) v = fmaf(coef[i], kf[i][m], v);
+      s[m] = v;
+    }
+  }
+
+  if (pack.final_state != nullptr && !deferred_row) store_state();
+}
+
+// ---------------------------------------------------------------------------
 // Staged decode engine for the Qwen3.8 verify window: the QwenS2 geometry of the warp kernel above, at most
 // kStagedMaxTokens tokens of one sequence.
 //
@@ -1979,6 +2396,26 @@ Status LaunchTreeDecodeWarpSized(const Descriptor& desc, const VariantPack<T>& p
 template <typename T, bool InputTypeGates, bool PackedQkv, int Warps>
 Status LaunchDecodeWarpSized(const Descriptor& desc, const VariantPack<T>& pack,
                              const KernelParams& p, cudaStream_t stream) {
+  // Long rows (prefill) take the windowed engine when the plan sized its record workspace.
+  static const int windowed = ParseEnvironmentVariableWithDefault<int>("ORT_GDN_WINDOWED", 1);
+  const auto aligned = [](const void* ptr) { return ptr == nullptr || reinterpret_cast<uintptr_t>(ptr) % 16 == 0; };
+  if (windowed != 0 && pack.workspace != nullptr && WindowedRecurrentShapeOk(desc) && pack.active_rows == nullptr &&
+      p.decay_per_key_dim_flag == 0 && !p.state_update_tail_pass && !p.short_row_tail_pass &&
+      aligned(pack.initial_state) && aligned(pack.final_state) && aligned(pack.query) && aligned(pack.key) &&
+      aligned(pack.value) && aligned(pack.workspace)) {
+    const int64_t longest = pack.cu_seqlens != nullptr ? desc.total_tokens : p.uniform_len;
+    const dim3 prep_grid(static_cast<unsigned>((longest + kWinW - 1) / kWinW), desc.batch,
+                         (desc.num_heads_v + kWindowPrepWarps - 1) / kWindowPrepWarps);
+    if (prep_grid.x > 0) {
+      GatedDeltaNetWindowPrepKernel<T, InputTypeGates, PackedQkv>
+          <<<prep_grid, dim3(32, kWindowPrepWarps, 1), 0, stream>>>(pack, p, desc.head_size_v);
+    }
+    const dim3 scan_grid(desc.batch, desc.num_heads_v,
+                         desc.head_size_v / (kWindowedWarps * kWindowedColumnsPerWarp));
+    GatedDeltaNetWindowScanKernel<T, kWindowedWarps, kWindowedStages, PackedQkv>
+        <<<scan_grid, dim3(32, kWindowedWarps + 1, 1), 0, stream>>>(pack, p, desc.head_size_v);
+    return Status::OK();
+  }
   const dim3 grid(desc.batch, desc.num_heads_v,
                   (desc.head_size_v + Warps - 1) / Warps);
   const dim3 block(32, Warps, 1);
