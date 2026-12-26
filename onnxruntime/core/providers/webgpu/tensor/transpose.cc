@@ -154,6 +154,19 @@ Status Transpose::DoTranspose(onnxruntime::webgpu::ComputeContextBase& context,
     return Status::OK();
   }
 
+  TensorShapeVector new_shape{};
+  TensorShapeVector new_perm{};
+  SqueezeShape(input_shape.GetDims(), permutations, new_shape, new_perm);
+
+  // A permutation that only reorders size-1 dimensions leaves the memory layout unchanged.
+  // Short-circuit to a direct GPU buffer copy before any shader dispatch (including OIHW2OHWI).
+  if (std::is_sorted(new_perm.begin(), new_perm.end())) {
+    if (input.DataRaw() == output.DataRaw()) {
+      return Status::OK();
+    }
+    return context.CopyTensor(input, output);
+  }
+
   // Check if `OIHW2OHWIProgram` can be applied.
   //
   // `OIHW2OHWIProgram` was originally designed to transpose 4D weights from OIHW
@@ -194,9 +207,6 @@ Status Transpose::DoTranspose(onnxruntime::webgpu::ComputeContextBase& context,
     }
   }
 
-  TensorShapeVector new_shape{};
-  TensorShapeVector new_perm{};
-  SqueezeShape(input_shape.GetDims(), permutations, new_shape, new_perm);
   const bool channels_last = new_perm == TensorShapeVector({2, 3, 1});
   const bool channels_first = new_perm == TensorShapeVector({3, 1, 2});
   const bool use_shared = (new_shape.size() == 2 && new_perm[0] > new_perm[1]) || channels_last || channels_first;
@@ -280,6 +290,9 @@ Status Transpose::ComputeInternal(ComputeContext& context) const {
 
   // 1D transpose is identity - just copy the GPU buffer.
   if (rank == 1) {
+    if (input_tensor->DataRaw() == output_tensor->DataRaw()) {
+      return Status::OK();
+    }
     return Info().GetDataTransferManager().CopyTensor(*input_tensor, *output_tensor);
   }
 

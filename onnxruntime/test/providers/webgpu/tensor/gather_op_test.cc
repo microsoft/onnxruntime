@@ -314,6 +314,81 @@ TEST(GatherOpTest, Gather_int8_then_cast_to_float_webgpu) {
     test.Config(WebGpuOnlySessionOptions()).ConfigEp(std::move(webgpu_ep)).RunWithConfig();
   }
 }
+
+template <typename DataType, typename IndexType>
+static void RunGatherElementsIntegerTest(int opset, int64_t axis) {
+  auto webgpu_ep = DefaultWebGpuExecutionProvider();
+  if (webgpu_ep == nullptr) {
+    GTEST_SKIP() << "WebGPU EP is not available.";
+  }
+
+  // Values outside exact float32 precision verify lossless integer gather.
+  std::vector<DataType> data;
+  if constexpr (std::is_same_v<DataType, int32_t>) {
+    data = {-16777217, 16777217, -2147483647, 2147483647, 0, 42};
+  } else {
+    data = {16777217u, 16777219u, 0xFFFFFFF0u, 0xFFFFFFFFu, 0u, 42u};
+  }
+  std::vector<IndexType> indices;
+  std::vector<DataType> expected;
+  if (axis == 0) {
+    indices = {1, 0, -1, 0, 1, -2};
+    expected = {data[3], data[1], data[5], data[0], data[4], data[2]};
+  } else {
+    indices = {2, -1, 0, -3, 1, 2};
+    expected = {data[2], data[2], data[0], data[3], data[4], data[5]};
+  }
+
+  OpTester test("GatherElements", opset);
+  test.AddAttribute<int64_t>("axis", axis);
+  test.AddInput<DataType>("data", {2, 3}, data);
+  test.AddInput<IndexType>("indices", {2, 3}, indices);
+  test.AddOutput<DataType>("output", {2, 3}, expected);
+  test.Config(WebGpuOnlySessionOptions()).ConfigEp(std::move(webgpu_ep)).RunWithConfig();
+}
+
+TEST(GatherOpTest, GatherElements_Int32AndUint32_webgpu) {
+  for (int opset : {11, 13}) {
+    for (int64_t axis : {0, 1}) {
+      SCOPED_TRACE(MakeString("opset=", opset, ", axis=", axis));
+      RunGatherElementsIntegerTest<int32_t, int32_t>(opset, axis);
+      RunGatherElementsIntegerTest<int32_t, int64_t>(opset, axis);
+      RunGatherElementsIntegerTest<uint32_t, int32_t>(opset, axis);
+      RunGatherElementsIntegerTest<uint32_t, int64_t>(opset, axis);
+    }
+  }
+}
+
+TEST(TransposeOpTest, ReshapeEquivalentPermutations_WebGPU) {
+  auto run_case = [](const TensorShapeVector& input_shape,
+                     const std::vector<int64_t>& perm,
+                     const TensorShapeVector& output_shape) {
+    auto webgpu_ep = DefaultWebGpuExecutionProvider();
+    if (webgpu_ep == nullptr) {
+      GTEST_SKIP() << "WebGPU EP is not available.";
+    }
+
+    const int64_t total = TensorShape(input_shape).Size();
+    std::vector<float> data(static_cast<size_t>(total));
+    for (int64_t i = 0; i < total; ++i) {
+      data[static_cast<size_t>(i)] = static_cast<float>(i) * 0.25f - 3.0f;
+    }
+
+    OpTester test("Transpose", 21);
+    test.AddAttribute<std::vector<int64_t>>("perm", perm);
+    test.AddInput<float>("data", input_shape, data);
+    test.AddOutput<float>("transposed", output_shape, data);
+    test.Config(WebGpuOnlySessionOptions()).ConfigEp(std::move(webgpu_ep)).RunWithConfig();
+  };
+
+  // Pure size-1 dimension reorderings (including perm={0, 2, 3, 1} which also matches OIHW2OHWI).
+  run_case({1, 4, 5, 1}, {0, 3, 1, 2}, {1, 1, 4, 5});
+  run_case({1, 1, 4, 5}, {0, 2, 3, 1}, {1, 4, 5, 1});
+  run_case({128, 1, 3, 3}, {0, 2, 3, 1}, {128, 3, 3, 1});
+  run_case({3, 1, 2, 1, 4}, {1, 0, 2, 4, 3}, {1, 3, 2, 4, 1});
+  run_case({1, 1, 1, 1}, {3, 2, 1, 0}, {1, 1, 1, 1});
+  run_case({7}, {0}, {7});
+}
 #endif  // USE_WEBGPU
 
 }  // namespace test
