@@ -207,6 +207,7 @@ struct WebGpuContextConfig {
   };
   bool enable_robustness_explicitly_set{false};
   bool preserve_device{false};
+  bool test_only_default_device{false};
   WeightLoadAccelerationMode weight_load_acceleration_mode{
       WeightLoadAccelerationMode::Off};
   // When true, skip Dawn adapter/device creation and all device-dependent initialization; the context
@@ -245,6 +246,7 @@ class WebGpuContextFactory {
   struct WebGpuContextInfo {
     std::unique_ptr<WebGpuContext> context;
     int ref_count;
+    bool test_only_default_device{false};
 #if !defined(__wasm__)
     const OrtDawnCacheInterface* dawn_cache_interface{nullptr};
 #endif

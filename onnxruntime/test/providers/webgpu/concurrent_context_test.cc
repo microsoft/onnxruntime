@@ -185,7 +185,12 @@ class WebGpuConcurrentContextTest : public ::testing::Test {
   static constexpr float kExpected = 1.0f + 0.5f * kChainLen;
 
   void SetUp() override {
-    if (DefaultWebGpuExecutionProvider() == nullptr) {
+    // The cold-session test must start without pipelines compiled by an earlier test.
+    ConfigOptions options;
+    ASSERT_STATUS_OK(options.AddConfigEntry(webgpu::options::kStorageBufferCacheMode,
+                                            webgpu::options::kBufferCacheMode_Disabled));
+    auto provider = WebGpuExecutionProviderWithOptions(options);
+    if (!provider) {
       GTEST_SKIP() << "WebGPU execution provider is not available.";
     }
     ASSERT_NO_FATAL_FAILURE(BuildAddChainModel(kChainLen, kNumElements, model_bytes_));

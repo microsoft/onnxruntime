@@ -556,6 +556,10 @@ static std::shared_ptr<IExecutionProviderFactory> CreateWebGpuProviderFactory(
   // prepare WebGpuContextConfig
   WebGpuContextConfig config =
       ParseWebGpuContextConfig(config_options, weight_load_acceleration_mode);
+  if (test_options.reuse_default_device && config.context_id == 0 && !config.compile_only) {
+    config.preserve_device = true;
+    config.test_only_default_device = true;
+  }
   config.test_only_max_storage_buffer_binding_size = test_options.max_storage_buffer_binding_size;
   config.test_only_max_compute_workgroups_per_dimension = test_options.max_compute_workgroups_per_dimension;
   config.test_only_max_compute_workgroup_size_x = test_options.max_compute_workgroup_size_x;

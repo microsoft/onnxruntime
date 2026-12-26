@@ -6,6 +6,8 @@
 # Ported from microsoft/onnxruntime-github-actions setup-build-tools v0.0.15.
 # Tools are cached in the runner tool cache using the @actions/tool-cache layout, so existing caches are reused.
 
+import contextlib
+import errno
 import hashlib
 import os
 import platform
@@ -19,6 +21,11 @@ import urllib.request
 import uuid
 import zipfile
 from pathlib import Path
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools" / "ci_build"))
 from build_tool_info import get_tool_info
@@ -60,9 +67,13 @@ def run(*cmd, cwd=None):
 
 
 def long_path(path):
-    # Avoid MAX_PATH failures for deep archive entries on Windows.
-    path = Path(path).resolve()
-    return Path(f"\\\\?\\{path}") if PLATFORM == "windows" and not str(path).startswith("\\\\?\\") else path
+    # Avoid MAX_PATH failures for deep archive entries on Windows without following symlinks/junctions.
+    raw = os.path.abspath(path)
+    if PLATFORM != "windows" or raw.startswith(("\\\\?\\", "\\\\.\\")):
+        return Path(raw)
+    if raw.startswith("\\\\"):
+        return Path(f"\\\\?\\UNC\\{raw[2:]}")
+    return Path(f"\\\\?\\{raw}")
 
 
 def use_terrapin():
@@ -134,32 +145,166 @@ def extract(archive, destination):
         run("tar", "-xf", archive, "-C", destination)
 
 
+def _remove_readonly_on_error(func, failed_path, exc):
+    err = exc[1] if isinstance(exc, tuple) else exc
+    if isinstance(err, PermissionError):
+        try:
+            os.chmod(failed_path, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
+        except OSError:
+            raise err from None
+        func(failed_path)
+        return
+    raise err
+
+
+def _unlink_file(path):
+    target = long_path(path)
+    try:
+        os.unlink(target)
+    except FileNotFoundError:
+        return
+    except PermissionError as e:
+        try:
+            os.chmod(target, stat.S_IWRITE | stat.S_IREAD)
+        except OSError:
+            raise e from None
+        try:
+            os.unlink(target)
+        except FileNotFoundError:
+            return
+
+
+def _remove_path(path):
+    target = long_path(path)
+    if not os.path.lexists(target):
+        return
+    if hasattr(os.path, "isjunction") and os.path.isjunction(target):
+        with contextlib.suppress(FileNotFoundError):
+            os.rmdir(target)
+        return
+    if os.path.islink(target) or not os.path.isdir(target):
+        _unlink_file(path)
+        return
+    rmtree_kwargs = (
+        {"onexc": _remove_readonly_on_error} if sys.version_info >= (3, 12) else {"onerror": _remove_readonly_on_error}
+    )
+    shutil.rmtree(target, **rmtree_kwargs)
+
+
+def _is_cached(tool_dir, marker):
+    return tool_dir.is_dir() and marker.is_file()
+
+
+def remove_tree_with_retry(path, attempts=5):
+    for attempt in range(1, attempts + 1):
+        try:
+            _remove_path(path)
+            return
+        except FileNotFoundError:
+            return
+        except PermissionError as e:
+            if getattr(e, "winerror", None) not in (5, 32) or attempt == attempts:
+                raise
+            print(f"::warning::Failed to remove {path} on attempt {attempt}: {e}. Retrying...")
+            time.sleep(attempt)
+
+
+@contextlib.contextmanager
+def cache_lock(lock_path, poll_interval=0.2):
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+b") as lock_file:
+        locked = False
+        try:
+            if os.name == "nt":
+                while True:
+                    lock_file.seek(0)
+                    try:
+                        msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+                        locked = True
+                        break
+                    except OSError as e:
+                        if e.errno not in (errno.EACCES, errno.EDEADLK):
+                            raise
+                        time.sleep(poll_interval)
+            else:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                locked = True
+            yield
+        finally:
+            if locked:
+                if os.name == "nt":
+                    lock_file.seek(0)
+                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def replace_dir_with_retry(src, dst, tool, marker, attempts=5):
+    for attempt in range(1, attempts + 1):
+        if _is_cached(dst, marker):
+            print(f"Found cached {tool} populated concurrently at: {dst}")
+            return False
+        if os.path.lexists(long_path(marker)):
+            remove_tree_with_retry(marker, attempts=attempts)
+        if os.path.lexists(long_path(dst)):
+            remove_tree_with_retry(dst, attempts=attempts)
+        try:
+            os.replace(long_path(src), long_path(dst))
+            return True
+        except PermissionError as e:
+            if _is_cached(dst, marker):
+                print(f"Found cached {tool} populated concurrently at: {dst}")
+                return False
+            if getattr(e, "winerror", None) not in (5, 32) or attempt == attempts:
+                raise
+            print(f"::warning::Failed to rename {tool} cache directory on attempt {attempt}: {e}. Retrying...")
+            time.sleep(attempt)
+    return False
+
+
 def cache_tool(tool, version, url, sha512, root_name, prepare=None):
     tool_dir = TOOL_CACHE / tool / version / ARCH_KEY
     marker = tool_dir.parent / f"{ARCH_KEY}.complete"
-    if tool_dir.is_dir() and marker.exists():
+    lock_path = tool_dir.parent / f".{ARCH_KEY}.lock"
+    if _is_cached(tool_dir, marker):
         print(f"Found cached {tool} at: {tool_dir}")
         return tool_dir
 
     archive = download(url, sha512)
     staging = tool_dir.parent / f".{ARCH_KEY}-{uuid.uuid4().hex[:8]}"
+    populated = False
     try:
         extract(archive, staging)
         root = staging / root_name
         if not root.is_dir():
             raise SystemExit(f"Extracted {tool} directory not found: {root}")
-        if prepare:
+        # Rename before running `prepare` (e.g., bootstrap-vcpkg.bat) on Windows so newly
+        # downloaded/executed binaries are not held open by Defender/AV during the rename.
+        if prepare and PLATFORM != "windows":
             prepare(root)
-        if tool_dir.exists():
-            shutil.rmtree(long_path(tool_dir))
-        marker.unlink(missing_ok=True)
-        os.replace(long_path(root), long_path(tool_dir))
-        marker.write_text("")
+        # Serialize check/cleanup/rename/prepare/marker across concurrent jobs sharing the cache.
+        with cache_lock(lock_path):
+            if replace_dir_with_retry(root, tool_dir, tool, marker):
+                try:
+                    if prepare and PLATFORM == "windows":
+                        prepare(tool_dir)
+                except BaseException:
+                    try:
+                        remove_tree_with_retry(tool_dir)
+                    except OSError as cleanup_err:
+                        print(f"::warning::Failed to clean up {tool_dir} after prepare failure: {cleanup_err}")
+                    raise
+                marker.write_text("")
+                populated = True
     finally:
         archive.unlink(missing_ok=True)
-        if staging.exists():
-            shutil.rmtree(long_path(staging), ignore_errors=True)
-    print(f"Cached {tool} at: {tool_dir}")
+        if os.path.lexists(long_path(staging)):
+            try:
+                remove_tree_with_retry(staging)
+            except OSError as cleanup_err:
+                print(f"::warning::Failed to clean up staging directory {staging}: {cleanup_err}")
+    if populated:
+        print(f"Cached {tool} at: {tool_dir}")
     return tool_dir
 
 

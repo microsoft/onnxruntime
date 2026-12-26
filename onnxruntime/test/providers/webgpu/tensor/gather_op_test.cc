@@ -69,6 +69,15 @@ static void TestGatherRows(int64_t width, int64_t axis, const TensorShapeVector&
 }
 
 TEST(GatherOpTest, Gather_rows_webgpu) {
+  // Keep one provider alive across all 624 subcases so they share a single WebGPU device and
+  // shader cache instead of creating and destroying 624 D3D12 devices/command queues.
+  ConfigOptions anchor_options{};
+  ASSERT_STATUS_OK(anchor_options.AddConfigEntry(webgpu::options::kValidationMode, "full"));
+  auto cache_anchor = WebGpuExecutionProviderWithOptions(anchor_options);
+  if (cache_anchor == nullptr) {
+    GTEST_SKIP() << "WebGPU EP is not available";
+  }
+
   for (int64_t width : {1, 2, 3, 4, 5, 6, 127, 128, 129, 255, 256, 257, 1024}) {
     for (int64_t axis : {0, -3}) {
       for (const TensorShapeVector& indices_shape : {TensorShapeVector{}, TensorShapeVector{7}, TensorShapeVector{1, 7}}) {

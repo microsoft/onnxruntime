@@ -116,6 +116,17 @@ class TestLinuxCcache(unittest.TestCase):
                     if step.get("name") == "Run Build 7 (Using docker run)":
                         self.assertIn("-e CCACHE_DIR=/onnxruntime_src/.cache/ccache", step["run"])
                         self.assertIn("-e CCACHE_UMASK", step["run"])
+                if filename == "reusable_linux_build.yml":
+                    free_index = next(
+                        i for i, s in enumerate(steps) if s.get("name") == "Free build artifacts before saving CCache"
+                    )
+                    save_index = steps.index(save)
+                    self.assertLess(free_index, save_index)
+                    self.assertEqual(steps[free_index]["if"], save["if"])
+                    upload_index = next(
+                        i for i, s in enumerate(steps) if s.get("name") == "Upload Build Output Artifact"
+                    )
+                    self.assertLess(upload_index, free_index)
                 if "docker-image" in setup["with"]:
                     self.assertTrue(any(step.get("uses") == DOCKER_BUILD_ACTION for step in steps), filename)
         self.assertEqual(cache_jobs, 4)
