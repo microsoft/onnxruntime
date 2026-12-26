@@ -269,7 +269,9 @@ Status Attention<T>::Compute(OpKernelContext* context) const {
                   y_shape,
                   present_key_shape,
                   present_value_shape,
-                  output_qk_shape)
+                  output_qk_shape,
+                  false /* skip_nonpad_data_validation */,
+                  true /* allow_q_sequence_broadcast */)
                   .IsOK(),
               "Output shapes for Attention could not be computed.");
 
@@ -377,19 +379,35 @@ void AttentionBase<T>::ComputeAttentionProbs(T* attention_probs,                
     }
   } else {
     const bool is_bool_mask = mask_index->IsDataType<bool>();
-    const bool need_copy = is_bool_mask || shared_causal_overlay;  // copy if we must convert or overlay causal pattern
+    const auto mask_dims = mask_index->Shape().GetDims();
+    const bool broadcast_q_sequence = mask_dims[mask_dims.size() - 2] == 1 && parameters.q_sequence_length > 1;
+    // copy if we must convert, overlay causal pattern or repeat the single mask row
+    const bool need_copy = is_bool_mask || shared_causal_overlay || broadcast_q_sequence;
     if (need_copy) {
-      size_t mask_bytes = SafeInt<size_t>(mask_index->Shape().Size()) * sizeof(T);
-      mask_data = static_cast<T*>(allocator->Alloc(mask_bytes));
+      const int slices = mask_batch_size * mask_num_heads;
+      const size_t mask_size = SafeInt<size_t>(slices) * probs_matrix_size;
+      mask_data = static_cast<T*>(allocator->Alloc(SafeInt<size_t>(mask_size) * sizeof(T)));
       delete_mask_data = true;
-      if (is_bool_mask) {
-        make_copy(mask_data, mask_index->Data<bool>(), SafeInt<size_t>(mask_index->Shape().Size()));
+      if (broadcast_q_sequence) {
+        const size_t row_size = static_cast<size_t>(parameters.total_sequence_length);
+        for (int slice = 0; slice < slices; ++slice) {
+          T* base = mask_data + probs_matrix_size * slice;
+          if (is_bool_mask) {
+            make_copy(base, mask_index->Data<bool>() + row_size * slice, row_size);
+          } else {
+            make_copy(base, mask_index->Data<T>() + row_size * slice, row_size);
+          }
+          for (int s = 1; s < parameters.q_sequence_length; ++s) {
+            memcpy(base + row_size * s, base, row_size * sizeof(T));
+          }
+        }
+      } else if (is_bool_mask) {
+        make_copy(mask_data, mask_index->Data<bool>(), mask_size);
       } else {
-        make_copy(mask_data, mask_index->Data<T>(), SafeInt<size_t>(mask_index->Shape().Size()));
+        make_copy(mask_data, mask_index->Data<T>(), mask_size);
       }
       if (shared_causal_overlay) {
         // Overlay causal -inf above diagonal for every broadcast slice
-        int slices = mask_batch_size * mask_num_heads;
         for (int slice = 0; slice < slices; ++slice) {
           T* base = mask_data + probs_matrix_size * slice;
           for (int s = 0; s < parameters.q_sequence_length; ++s) {
