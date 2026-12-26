@@ -116,14 +116,18 @@ class OVInferRequest {
   virtual OVTensorPtr GetTensor(const std::string& name);
   std::string GetInputTensorName(uint32_t index);
 
-  // Set tensor call infer req tensor if ort_ptr differs from last set ptr.
+  // Rebind when the buffer or shape changes.
   void SetTensor(const std::string& name, const ov::element::Type& type, const ov::Shape& shape, void* ort_ptr) {
     auto& cached_binding = bindings_cache_[name];
     if (cached_binding.ort_ptr != ort_ptr ||
         !cached_binding.tensor_ptr ||
         cached_binding.tensor_ptr->get_shape() != shape) {
       cached_binding.tensor_ptr.reset();
-      auto ov_tensor = std::make_shared<ov::Tensor>(type, shape, const_cast<void*>(ort_ptr));
+      // ORT may provide no buffer for an empty tensor, but OpenVINO requires
+      // a non-null data pointer even for static zero-element inputs.
+      const bool needs_storage = ort_ptr == nullptr && std::find(shape.begin(), shape.end(), 0) != shape.end();
+      auto ov_tensor = needs_storage ? std::make_shared<ov::Tensor>(type, shape)
+                                     : std::make_shared<ov::Tensor>(type, shape, ort_ptr);
       ovInfReq.set_tensor(name, *ov_tensor);
       cached_binding = {std::move(ov_tensor), ort_ptr};
     }
