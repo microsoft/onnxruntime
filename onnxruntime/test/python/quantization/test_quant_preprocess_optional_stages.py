@@ -73,12 +73,15 @@ class TestQuantPreprocessOptionalStages(unittest.TestCase):
                 )
 
     def test_external_weights_survive_optional_shape_stages(self):
-        for skip_symbolic_shape, skip_onnx_shape, single_external_file in itertools.product([False, True], repeat=3):
+        for skip_symbolic_shape, skip_onnx_shape, single_external_file, external_output in itertools.product(
+            [False, True], repeat=4
+        ):
             with (
                 self.subTest(
                     skip_symbolic_shape=skip_symbolic_shape,
                     skip_onnx_shape=skip_onnx_shape,
                     single_external_file=single_external_file,
+                    external_output=external_output,
                 ),
                 tempfile.TemporaryDirectory() as directory,
             ):
@@ -101,12 +104,17 @@ class TestQuantPreprocessOptionalStages(unittest.TestCase):
                     output_path,
                     skip_symbolic_shape=skip_symbolic_shape,
                     skip_onnx_shape=skip_onnx_shape,
-                    save_as_external_data=True,
+                    save_as_external_data=external_output,
                     all_tensors_to_one_file=single_external_file,
                     external_data_location="weights.data" if single_external_file else None,
                     external_data_size_threshold=0,
                 )
                 processed = onnx.load_model(output_path)
+                if not external_output:
+                    stored = onnx.load_model(output_path, load_external_data=False)
+                    self.assertTrue(
+                        all(not onnx.external_data_helper.uses_external_data(t) for t in stored.graph.initializer)
+                    )
                 self.assertEqual([node.op_type for node in processed.graph.node], ["Add"])
                 np.testing.assert_array_equal(
                     onnx.numpy_helper.to_array(processed.graph.initializer[0]), [[1, 2, 3, 4]]
