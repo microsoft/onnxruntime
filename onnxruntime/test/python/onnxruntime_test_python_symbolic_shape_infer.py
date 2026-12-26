@@ -1685,7 +1685,10 @@ class TestSymbolicShapeInferenceForSlice(unittest.TestCase):
         model = SymbolicShapeInference.infer_shapes(onnx.helper.make_model(graph_def))
         output = unique_element(model.graph.output)
         shape = [d.dim_param if d.dim_param else d.dim_value for d in output.type.tensor_type.shape.dim]
-        self.assertEqual(shape, ["B", expected_output_dim])
+        if isinstance(expected_output_dim, tuple):
+            self.assertIn(shape, [["B", dim] for dim in expected_output_dim])
+        else:
+            self.assertEqual(shape, ["B", expected_output_dim])
 
     def test_numeric_negative_indices_forward(self):
         self.check_slice_of_concat(["M"], "-ten", "-one", "one", 9)
@@ -1702,11 +1705,13 @@ class TestSymbolicShapeInferenceForSlice(unittest.TestCase):
     def test_non_unit_step(self):
         self.check_slice_of_concat(["N", "N"], "zero", "intmax", "two", "N")
 
+    # SymPy 1.14 simplifies floor(-1/N) + 3 to 2
+    # when N is a positive integer. Both forms are valid.
     def test_symbolic_step(self):
-        self.check_slice_of_concat(["N", "N"], "zero", "intmax", "N", "floor(-1/N) + 3")
+        self.check_slice_of_concat(["N", "N"], "zero", "intmax", "N", (2, "floor(-1/N) + 3"))
 
     def test_symbolic_negative_step(self):
-        self.check_slice_of_concat(["N", "N"], "-one", "-intmax", "-N", "floor(-1/N) + 3")
+        self.check_slice_of_concat(["N", "N"], "-one", "-intmax", "-N", (2, "floor(-1/N) + 3"))
 
     def test_flip(self):
         self.check_slice_of_concat(["N"], "-one", "-intmax", "-one", "N")
