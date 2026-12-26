@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <random>
 
-#include "core/providers/xnnpack/xnnpack_init.h"
 #include "gtest/gtest.h"
 #include "test/providers/provider_test_utils.h"
 #include "test/common/tensor_op_test_utils.h"
@@ -272,22 +271,8 @@ TYPED_TEST(ConvTransposeTest, ConvTranspose_2D_Bias_1) {
                                       0.07770107f, -0.09561026f, 0.13388641f, 0.30945939f, 0.14015588f,
                                       0.13079405f, -0.00488365f, -0.06758944f, 0.45621645f, 0.01566098f,
                                       0.00703105f, 0.12956856f, 0.0103332f, 0.04221053f, -0.21318194f};
-#ifdef XNNPACK_FP16_SUPPORTED
-  if constexpr (std::is_same<TypeParam, MLFloat16>::value) {
-    TestConvTransposeOp(attrs, {GetTypedArray<TypeParam>(X), GetTypedArray<TypeParam>(W), GetTypedArray<TypeParam>(B)},
-                        {X_shape, W_shape, B_shape}, GetTypedArray<TypeParam>(expected_vals), Y_shape,
-                        OpTester::ExpectResult::kExpectSuccess, "",                                       // defalut value
-                        {kCudaNHWCExecutionProvider, kTensorrtExecutionProvider, kQnnExecutionProvider},  // default value
-                        0.5, 0.5);
-  } else {
-    TestConvTransposeOp(attrs, {GetTypedArray<TypeParam>(X), GetTypedArray<TypeParam>(W), GetTypedArray<TypeParam>(B)},
-                        {X_shape, W_shape, B_shape}, GetTypedArray<TypeParam>(expected_vals), Y_shape);
-  }
-
-#else
   TestConvTransposeOp(attrs, {GetTypedArray<TypeParam>(X), GetTypedArray<TypeParam>(W), GetTypedArray<TypeParam>(B)},
                       {X_shape, W_shape, B_shape}, GetTypedArray<TypeParam>(expected_vals), Y_shape);
-#endif
 }
 
 TEST(ConvTransposeTest, ConvTranspose_2D_Bias_2) {
@@ -2298,10 +2283,6 @@ void TestWideConvTranspose(const WideConvTransposeCase& c, bool fp16 = false, ui
       is_1d ? std::vector<int64_t>{c.batch, c.out_channels, ow} : std::vector<int64_t>{c.batch, c.out_channels, oh, ow};
   std::unordered_set<std::string> excluded{kCudaNHWCExecutionProvider, kTensorrtExecutionProvider,
                                            kQnnExecutionProvider};
-  if (fp16) {
-    // The XNNPACK float16 deconvolution misses the bias on these shapes.
-    excluded.insert(kXnnpackExecutionProvider);
-  }
   const bool has_pads_dilation_output_padding = c.pad_left != 0 || c.pad_right != 0 || c.pad_top != 0 ||
                                                 c.pad_bottom != 0 || c.dilation_w != 1 || c.dilation_h > 1 ||
                                                 c.output_padding_w != 0 || c.output_padding_h != 0;
