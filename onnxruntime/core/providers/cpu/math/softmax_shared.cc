@@ -24,6 +24,7 @@
 #include <cmath>
 #include <gsl/gsl>
 
+#include "core/platform/threadpool.h"
 #include "core/util/math.h"
 #include "core/util/math_cpuonly.h"
 
@@ -43,6 +44,28 @@ common::Status SoftmaxCPU(size_t N,
     std::string msg = ss.str();
 
     return Status(common::ONNXRUNTIME, common::INVALID_ARGUMENT, msg);
+  }
+
+  if (logarithmic && D != 0) {
+    concurrency::ThreadPool::TryParallelFor(
+        thread_pool, N, static_cast<double>(D),
+        [=](std::ptrdiff_t begin, std::ptrdiff_t end) {
+          for (auto i = begin; i < end; ++i) {
+            const T* input = Xdata + i * D;
+            T* output = Ydata + i * D;
+            const size_t pivot = std::max_element(input, input + D) - input;
+            const T maximum = input[pivot];
+            T tail = 0;
+            for (size_t j = 0; j < D; ++j) {
+              if (j != pivot || !std::isfinite(maximum)) tail += std::exp(input[j] - maximum);
+            }
+            const T log_sum = std::log1p(tail);
+            for (size_t j = 0; j < D; ++j) {
+              output[j] = (input[j] - maximum) - log_sum;
+            }
+          }
+        });
+    return Status::OK();
   }
 
   std::vector<T> scale(N);
