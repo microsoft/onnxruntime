@@ -102,8 +102,22 @@ common::Status GraphTransformerManager::ApplyTransformers(Graph& graph, Transfor
     return Status::OK();
   }
 
-  LOGS(logger, VERBOSE) << "Applying " << transformers->second.size() << " graph transformer(s) for level "
+  const auto& transformer_list = transformers->second;
+  const size_t num_transformers = transformer_list.size();
+
+  LOGS(logger, VERBOSE) << "Applying " << num_transformers << " graph transformer(s) for level "
                         << static_cast<int>(level) << " for up to " << steps_ << " step(s).";
+
+  // Track which transformers need to run on subsequent iterations:
+  // - Maintain a monotonically increasing `graph_epoch` incremented on every modification.
+  //   Any transformer that ran (or was skipped by op/EP pre-filtering) at the current `graph_epoch`
+  //   without modifying the graph has already observed the current graph state, so it is skipped on
+  //   subsequent steps until another transformer modifies the graph.
+  // - Once all remaining non-apply-once transformers have observed the current `graph_epoch`,
+  //   the pass loop terminates immediately instead of running a redundant verification pass.
+  uint64_t graph_epoch = 0;
+  InlinedVector<uint64_t> last_seen_epoch(num_transformers, 0);
+  InlinedVector<bool> has_run(num_transformers, false);
 
   GraphOpEpSummary graph_summary;
   for (unsigned step = 0; step < steps_; ++step) {
@@ -118,11 +132,22 @@ common::Status GraphTransformerManager::ApplyTransformers(Graph& graph, Transfor
     bool summary_valid = false;
 
     bool graph_changed = false;
+#if !defined(ORT_MINIMAL_BUILD)
     bool resolve_pending = false;
-    for (const auto& transformer : transformers->second) {
+#endif
+    for (size_t i = 0; i < num_transformers; ++i) {
+      const auto& transformer = transformer_list[i];
+
       if (step > 0 && transformer->ShouldOnlyApplyOnce()) {
         LOGS(logger, VERBOSE) << "Skipping graph transformer " << transformer->Name()
                               << " on step " << (step + 1) << " because it should only apply once.";
+        continue;
+      }
+
+      if (has_run[i] && last_seen_epoch[i] == graph_epoch) {
+        LOGS(logger, VERBOSE) << "Skipping graph transformer " << transformer->Name()
+                              << " on step " << (step + 1)
+                              << " because the graph has not changed since it last ran.";
         continue;
       }
 
@@ -135,6 +160,8 @@ common::Status GraphTransformerManager::ApplyTransformers(Graph& graph, Transfor
           LOGS(logger, VERBOSE) << "Skipping graph transformer " << transformer->Name()
                                 << " on step " << (step + 1)
                                 << " because no matching op types or compatible execution providers are present.";
+          has_run[i] = true;
+          last_seen_epoch[i] = graph_epoch;
           continue;
         }
       }
@@ -145,23 +172,39 @@ common::Status GraphTransformerManager::ApplyTransformers(Graph& graph, Transfor
       if (resolve_pending && !defer_resolve) {
         ORT_RETURN_IF_ERROR(graph.Resolve());
         resolve_pending = false;
+        // Flushing a deferred Graph::Resolve() may update inferred types/shapes (e.g., making
+        // symbolic shapes concrete), so advance graph_epoch to invalidate observations recorded
+        // while the resolve was pending.
+        ++graph_epoch;
       }
 #endif
       LOGS(logger, VERBOSE) << "Applying graph transformer " << transformer->Name()
                             << " on step " << (step + 1) << ".";
       ORT_RETURN_IF_ERROR(transformer->Apply(graph, modified, logger, defer_resolve));
+      has_run[i] = true;
+
       if (modified) {
+        ++graph_epoch;
         graph_changed = true;
         _is_graph_modified = true;
+#if !defined(ORT_MINIMAL_BUILD)
         resolve_pending = defer_resolve;
+#endif
         graph_summary.Clear();
         summary_valid = false;
+        // Do not advance last_seen_epoch[i] to the new graph_epoch: this transformer modified
+        // the graph and may have exposed further opportunities for itself on the next pass.
+      } else {
+        last_seen_epoch[i] = graph_epoch;
       }
     }
 
 #if !defined(ORT_MINIMAL_BUILD)
     if (resolve_pending) {
       ORT_RETURN_IF_ERROR(graph.Resolve());
+      // Flushing a deferred Graph::Resolve() may update inferred types/shapes, so advance
+      // graph_epoch so transformers that ran while resolve was pending re-observe the resolved graph.
+      ++graph_epoch;
     }
 #endif
 
@@ -173,6 +216,29 @@ common::Status GraphTransformerManager::ApplyTransformers(Graph& graph, Transfor
       LOGS(logger, VERBOSE) << "Stopping graph transformer iteration for level " << static_cast<int>(level)
                             << " after step " << (step + 1) << " because the graph was not modified.";
       break;
+    }
+
+    // If every remaining eligible transformer has already observed the latest graph_epoch
+    // (e.g., the only modifier in this step has ShouldOnlyApplyOnce() == true and all
+    // subsequent transformers saw the resulting graph without modifying it), no further
+    // step can make progress.
+    if (step + 1 < steps_) {
+      bool any_eligible_next_step = false;
+      for (size_t i = 0; i < num_transformers; ++i) {
+        if (transformer_list[i]->ShouldOnlyApplyOnce()) {
+          continue;
+        }
+        if (!has_run[i] || last_seen_epoch[i] != graph_epoch) {
+          any_eligible_next_step = true;
+          break;
+        }
+      }
+      if (!any_eligible_next_step) {
+        LOGS(logger, VERBOSE) << "Stopping graph transformer iteration for level " << static_cast<int>(level)
+                              << " after step " << (step + 1)
+                              << " because all remaining transformers have already observed the current graph.";
+        break;
+      }
     }
   }
 

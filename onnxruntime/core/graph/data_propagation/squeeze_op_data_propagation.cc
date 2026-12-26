@@ -42,16 +42,23 @@ Status SqueezeOpDataPropagation::infer() {
       //       In opset 11 and earlier, "axes" is defined as a node attribute instead.
       if (node_.InputDefs().size() > 1) {
         const auto* input_1 = node_.InputDefs()[1];
-        ORT_TRY {
-          [[maybe_unused]] int axes_num_dims = -1;
-          ORT_RETURN_IF_ERROR(get_initialized_input_values_func_(input_1->Name(), axes, axes_num_dims));
-        }
-        ORT_CATCH(const std::exception& ex) {
-          ORT_HANDLE_EXCEPTION([&]() {
-            LOGS(logger_, ERROR) << ex.what();
-            LOGS(logger_, INFO) << "Skip Squeeze op custom data propagation.";
-          });
-          return Status::OK();
+        if (input_1 != nullptr && input_1->Exists()) {
+          ORT_TRY {
+            [[maybe_unused]] int axes_num_dims = -1;
+            ORT_RETURN_IF_ERROR(get_initialized_input_values_func_(input_1->Name(), axes, axes_num_dims));
+          }
+          ORT_CATCH(const std::exception& ex) {
+            ORT_HANDLE_EXCEPTION([&]() {
+              LOGS(logger_, ERROR) << ex.what();
+              LOGS(logger_, INFO) << "Skip Squeeze op custom data propagation.";
+            });
+            return Status::OK();
+          }
+          // When an explicit axes input exists but its values could not be resolved (e.g., runtime
+          // tensor or declined external initializer), skip propagation rather than squeezing all 1s.
+          if (axes.empty()) {
+            return Status::OK();
+          }
         }
       } else {
         const auto& attrs = node_.GetAttributes();

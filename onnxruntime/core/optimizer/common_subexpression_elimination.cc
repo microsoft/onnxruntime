@@ -6,10 +6,9 @@
 #include "core/graph/graph_utils.h"
 #include "core/framework/tensorprotoutils.h"
 
+#include <deque>
 #include <memory>
 #include <type_traits>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 // This optimization pass will collapse expressions that always evaluate to the same value
@@ -37,16 +36,6 @@
 namespace onnxruntime {
 
 namespace {
-struct DeepPointerEquality {
-  template <typename Ptr>
-  bool operator()(const Ptr& lhs, const Ptr& rhs) const {
-    if (lhs == nullptr || rhs == nullptr) {
-      return lhs == rhs;
-    }
-    return *lhs == *rhs;
-  }
-};
-
 struct DeepPointerHash {
   template <typename Ptr>
   std::size_t operator()(const Ptr& value) const {
@@ -116,17 +105,18 @@ class EquivalenceClass {
   std::size_t CalculateHash() const;
 
   // Operation and domain of the node that produces this value.
-  const std::string op_type_;
-  const std::string domain_;
+  // Non-const so EquivalenceClass remains movable when emplaced into storage after a hash lookup miss.
+  std::string op_type_;
+  std::string domain_;
 
   // Explicit inputs to the operation, sequence of inputs for each formal parameter.
-  const InlinedVector<InlinedVector<const EquivalenceClass*>> inputs_;
+  InlinedVector<InlinedVector<const EquivalenceClass*>> inputs_;
 
   // Attributes of the operation.
   const NodeAttributes* attributes_;
 
   // Index of this value in the output list of the operation.
-  const OutputIndex output_index_;
+  OutputIndex output_index_;
 
   // When the value is not an output of an operation, (i.e., a constant initializer or an input),
   // non_op_value is set to the corresponding NodeArg, and other fields are empty.
@@ -137,9 +127,9 @@ class EquivalenceClass {
   // When an operation is not supported by the CSE optimization pass, we consider its
   // outputs unique (not equal to other values). For this purpose we assign a unique
   // discriminator for such values.
-  const int discriminator_;
+  int discriminator_;
 
-  const std::size_t hash_;
+  std::size_t hash_;
 };
 
 InlinedVector<InlinedVector<const EquivalenceClass*>> Normalize(const Node& node, gsl::span<const EquivalenceClass* const> inputs) {
@@ -343,16 +333,20 @@ struct Representative {
   OutputIndex output_index;
 };
 
-struct NodeArgPtrHash {
-  std::size_t operator()(const NodeArg* node_arg) const {
-    return std::hash<const NodeArg*>{}(Normalize(node_arg));
+struct EquivalenceClassKey {
+  const EquivalenceClass* ptr;
+  bool operator==(const EquivalenceClassKey& other) const {
+    if (ptr == nullptr || other.ptr == nullptr) {
+      return ptr == other.ptr;
+    }
+    return *ptr == *other.ptr;
   }
 };
 
-struct NodeArgPtrEquality {
-  bool operator()(const NodeArg* lhs, const NodeArg* rhs) const {
-    return Normalize(lhs) == Normalize(rhs);
-  }
+struct NormalizedNodeArgKey {
+  const NodeArg* ptr;
+  explicit NormalizedNodeArgKey(const NodeArg* node_arg) : ptr(Normalize(node_arg)) {}
+  bool operator==(const NormalizedNodeArgKey& other) const noexcept { return ptr == other.ptr; }
 };
 
 bool IsNodeSupported(const Node& node) {
@@ -376,6 +370,20 @@ struct hash<onnxruntime::EquivalenceClass> {
     return val.hash_;
   }
 };
+
+template <>
+struct hash<onnxruntime::EquivalenceClassKey> {
+  std::size_t operator()(const onnxruntime::EquivalenceClassKey& val) const noexcept {
+    return val.ptr == nullptr ? 0 : std::hash<onnxruntime::EquivalenceClass>{}(*val.ptr);
+  }
+};
+
+template <>
+struct hash<onnxruntime::NormalizedNodeArgKey> {
+  std::size_t operator()(const onnxruntime::NormalizedNodeArgKey& val) const noexcept {
+    return std::hash<const onnxruntime::NodeArg*>{}(val.ptr);
+  }
+};
 }  // namespace std
 
 namespace onnxruntime {
@@ -384,21 +392,18 @@ Status CommonSubexpressionElimination::ApplyImpl(Graph& graph, bool& modified, i
   GraphViewer graph_viewer(graph);
   const auto& node_topology_list = graph_viewer.GetNodesInTopologicalOrder();
 
-  // Pool of equivalence classes; unique_ptr to guarantee stable address.
-  InlinedVector<std::unique_ptr<EquivalenceClass>> unique_equivalence_classes;
-  unique_equivalence_classes.reserve(graph.NumberOfNodes());
+  // Pool of equivalence classes; deque guarantees stable element addresses without per-node heap allocations.
+  std::deque<EquivalenceClass> unique_equivalence_classes;
 
   // Maps an equivalence class of values to a representative NodeArg that belongs to this class.
-  std::unordered_map<
-      const EquivalenceClass*,
-      Representative,
-      DeepPointerHash, DeepPointerEquality>
-      value_to_representative;
+  InlinedHashMap<EquivalenceClassKey, Representative> value_to_representative;
+  value_to_representative.reserve(static_cast<size_t>(graph.NumberOfNodes()) * 2);
 
   // Maps every NodeArg to its equivalence class of.
   // This is the inverse of the above mapping, except that different NodeArgs can belong to the same
   // equivalence class. In that case these NodeArgs will be "merged" into one.
-  std::unordered_map<const NodeArg*, const EquivalenceClass*, NodeArgPtrHash, NodeArgPtrEquality> equivalence_classes;
+  InlinedHashMap<NormalizedNodeArgKey, const EquivalenceClass*> equivalence_classes;
+  equivalence_classes.reserve(static_cast<size_t>(graph.NumberOfNodes()) * 2);
 
   int unique_discriminator = 1;
 
@@ -418,15 +423,14 @@ Status CommonSubexpressionElimination::ApplyImpl(Graph& graph, bool& modified, i
     InlinedVector<const EquivalenceClass*> input_values;
     input_values.reserve(node->InputDefs().size());
     for (const NodeArg* input_def : node->InputDefs()) {
-      auto it = equivalence_classes.find(input_def);
+      const NormalizedNodeArgKey input_key(input_def);
+      auto it = equivalence_classes.find(input_key);
       if (it == equivalence_classes.end()) {
         // Because nodes are processed in topological order, this will always be
         // a non-op value (graph input or constant initializer).
-        auto value = std::make_unique<EquivalenceClass>(input_def);
-        const auto* raw_ptr = value.get();
-        unique_equivalence_classes.push_back(std::move(value));
-        value_to_representative.emplace(raw_ptr, Representative{input_def, 0, kInvalidOutputIndex});
-        it = equivalence_classes.emplace_hint(it, input_def, raw_ptr);
+        const auto* raw_ptr = &unique_equivalence_classes.emplace_back(input_def);
+        value_to_representative.emplace(EquivalenceClassKey{raw_ptr}, Representative{input_def, 0, kInvalidOutputIndex});
+        it = equivalence_classes.emplace(input_key, raw_ptr).first;
       }
 
       input_values.push_back(it->second);
@@ -440,17 +444,17 @@ Status CommonSubexpressionElimination::ApplyImpl(Graph& graph, bool& modified, i
     for (OutputIndex output_index = 0, end = static_cast<int>(node->OutputDefs().size());
          output_index < end; ++output_index) {
       const NodeArg* output_def = node->OutputDefs()[output_index];
-      auto equivalence_class = std::make_unique<EquivalenceClass>(*node, input_values, output_index, discriminator);
-      auto* raw_ptr = equivalence_class.get();
+      EquivalenceClass candidate(*node, input_values, output_index, discriminator);
 
-      auto it = value_to_representative.find(raw_ptr);
+      auto it = value_to_representative.find(EquivalenceClassKey{&candidate});
       if (it == value_to_representative.end()) {
-        unique_equivalence_classes.push_back(std::move(equivalence_class));
-        it = value_to_representative.emplace_hint(it, raw_ptr,
-                                                  Representative{output_def, node_index, output_index});
+        const auto* raw_ptr = &unique_equivalence_classes.emplace_back(std::move(candidate));
+        it = value_to_representative.emplace(EquivalenceClassKey{raw_ptr},
+                                             Representative{output_def, node_index, output_index})
+                 .first;
       }
 
-      equivalence_classes[output_def] = it->first;
+      equivalence_classes[NormalizedNodeArgKey(output_def)] = it->first.ptr;
     }
   }
 
@@ -473,8 +477,8 @@ Status CommonSubexpressionElimination::ApplyImpl(Graph& graph, bool& modified, i
          output_idx < end; ++output_idx) {
       const NodeArg* output_def = node->OutputDefs()[output_idx];
 
-      const EquivalenceClass* equivalence_class = equivalence_classes.at(output_def);
-      const auto& representative = value_to_representative.at(equivalence_class);
+      const EquivalenceClass* equivalence_class = equivalence_classes.at(NormalizedNodeArgKey(output_def));
+      const auto& representative = value_to_representative.at(EquivalenceClassKey{equivalence_class});
       if (representative.node_arg == output_def) {
         // output_def is the representative of its equivalence class. All other values in the same class
         // will be replaced with output_def, but output_def itself should remain.

@@ -2023,7 +2023,26 @@ void Graph::ReverseDFSFrom(gsl::span<const Node* const> from,
     if (leave) stack.emplace_back(&n, true);
 
     if (comp) {
+#if !defined(ORT_MINIMAL_BUILD)
+      const size_t input_edge_count = n.GetInputEdgesCount();
+      if (input_edge_count == 0) {
+        continue;
+      }
+      if (input_edge_count == 1) {
+        const Node* in = &(*n.InputNodesBegin());
+        if (!stop || !stop(&n, in)) {
+          const NodeIndex idx = in->Index();
+          if (!visited[idx]) {
+            stack.emplace_back(in, false);
+          }
+        }
+        continue;
+      }
+#endif
       InlinedVector<const Node*> sorted_nodes;
+#if !defined(ORT_MINIMAL_BUILD)
+      sorted_nodes.reserve(input_edge_count);
+#endif
       for (auto iter = n.InputNodesBegin(); iter != n.InputNodesEnd(); ++iter) {
         if (stop && stop(&n, &(*iter))) continue;
         sorted_nodes.push_back(&(*iter));
@@ -2576,57 +2595,63 @@ void Graph::MemoryEfficientTopologicalSort(const Node* yield_op,
 GSL_SUPPRESS(es .84)  // noisy warning about ignoring return value from insert(...)
 Status Graph::PerformTopologicalSortAndCheckIsAcyclic() {
   nodes_in_topological_order_.clear();
-  std::unordered_set<NodeIndex> downstream_nodes;  // nodes downstream of the node we're currently checking
-  std::unordered_set<NodeIndex> nodes_seen;        // nodes we have seen but may not have been added to nodes_added yet
-  std::unordered_set<NodeIndex> nodes_added;       // nodes added to topo order
-  std::stack<NodeIndex> stack;
+  if (num_of_nodes_ > 0) {
+    nodes_in_topological_order_.reserve(static_cast<size_t>(num_of_nodes_));
+  }
+
+  const size_t max_node_index = static_cast<size_t>(MaxNodeIndex());
+  enum : uint8_t {
+    kNodeUnseen = 0,
+    kNodeInStack = 1 << 0,  // seen and currently downstream of nodes being explored (cycle detection)
+    kNodeSeen = 1 << 1,     // seen (may or may not have been added yet)
+    kNodeAdded = 1 << 2,    // added to nodes_in_topological_order_
+  };
+  InlinedVector<uint8_t> node_state(max_node_index, kNodeUnseen);
+  InlinedVector<NodeIndex> stack;
+  stack.reserve(max_node_index);
 
   // push the root nodes into nodes_in_topological_order in the order they were defined in the model
   // to ensure that is consistent.
   auto& nodes_in_original_order = Nodes();
-  std::for_each(nodes_in_original_order.cbegin(), nodes_in_original_order.cend(),
-                [&](const Node& node) {
-                  auto index = node.Index();
+  for (const Node& node : nodes_in_original_order) {
+    const auto index = node.Index();
 
-                  // find the top level nodes in the graph.
-                  // need to also consider nodes that only have Constants as inputs as top level nodes,
-                  // as the constant will get replaced by an initializer.
-                  auto input_edges = node.GetRelationships().input_edges;
-                  auto has_inputs = std::any_of(input_edges.cbegin(), input_edges.cend(),
-                                                [](const Node::EdgeEnd& edge) {
-                                                  return edge.GetNode().OpType() != kConstant;
-                                                });
+    // find the top level nodes in the graph.
+    // need to also consider nodes that only have Constants as inputs as top level nodes,
+    // as the constant will get replaced by an initializer.
+    const auto& input_edges = node.GetRelationships().input_edges;
+    const bool has_inputs = std::any_of(input_edges.cbegin(), input_edges.cend(),
+                                        [](const Node::EdgeEnd& edge) {
+                                          return edge.GetNode().OpType() != kConstant;
+                                        });
 
-                  if (!has_inputs) {
-                    // add to the topological list, and ensure we skip these nodes when walking the graph
-                    nodes_in_topological_order_.push_back(index);
-                    nodes_added.insert(index);
-                    nodes_seen.insert(index);
-                  }
-                });
+    if (!has_inputs) {
+      // add to the topological list, and ensure we skip these nodes when walking the graph
+      nodes_in_topological_order_.push_back(index);
+      node_state[index] = kNodeSeen | kNodeAdded;
+    }
 
-  // find all the leaf nodes (nodes with no output edges as there's no edge to a graph output)
-  for (auto iter = Nodes().begin(); iter != Nodes().end(); ++iter) {
-    if (iter->relationships_.output_edges.empty()) {
-      stack.push(iter->Index());
+    // find all the leaf nodes (nodes with no output edges as there's no edge to a graph output)
+    if (node.relationships_.output_edges.empty() && (node_state[index] & kNodeAdded) == 0) {
+      stack.push_back(index);
     }
   }
 
   // work our way up from the leaf nodes
   while (!stack.empty()) {
-    const NodeIndex current = stack.top();
-    stack.pop();
+    const NodeIndex current = stack.back();
+    stack.pop_back();
 
-    if (nodes_added.find(current) != nodes_added.end()) {
+    const uint8_t state = node_state[current];
+    if ((state & kNodeAdded) != 0) {
       continue;
     }
 
-    if (nodes_seen.find(current) != nodes_seen.end()) {
+    if ((state & kNodeSeen) != 0) {
       // we popped the stack and are back to a node that was seen previously,
       // so we know all the upstream nodes from it have been added.
       nodes_in_topological_order_.push_back(current);
-      nodes_added.insert(current);
-      downstream_nodes.erase(current);
+      node_state[current] = kNodeSeen | kNodeAdded;
       continue;
     }
 
@@ -2637,23 +2662,21 @@ Status Graph::PerformTopologicalSortAndCheckIsAcyclic() {
 
     // node hasn't been seen before, so mark it as seen and re-add it along with its inputs
     // also mark it as downstream of anything new that is added to the stack to detect acyclic graphs
-    nodes_seen.insert(current);
-    downstream_nodes.insert(current);
+    node_state[current] = kNodeSeen | kNodeInStack;
 
-    stack.push(current);
+    stack.push_back(current);
 
     for (auto iter = node->InputNodesBegin(), end = node->InputNodesEnd(); iter != end; ++iter) {
       const NodeIndex idx = iter->Index();
       // the input to this node is also downstream of this node
-      if (downstream_nodes.find(idx) != downstream_nodes.end()) {
-        Status status(ONNXRUNTIME, onnxruntime::common::StatusCode::FAIL,
+      if ((node_state[idx] & kNodeInStack) != 0) {
+        return Status(ONNXRUNTIME, onnxruntime::common::StatusCode::FAIL,
                       "This is an invalid model. Error: the graph is not acyclic.");
-        return status;
       }
 
       // avoid re-processing nodes
-      if (nodes_seen.find(idx) == nodes_seen.end()) {
-        stack.push(idx);
+      if ((node_state[idx] & kNodeSeen) == 0) {
+        stack.push_back(idx);
       }
     }
   }
@@ -2741,6 +2764,56 @@ class GraphInferencerImpl : public ONNX_NAMESPACE::GraphInferencer {
 
 // An implementation of the InferenceContext interface required by operator-specific
 // shape inference for onnxruntime graphs.
+namespace {
+// Load a file-backed external initializer into a CPU OrtValue for shape inference / custom data
+// propagation using the platform-aware loader (supporting both native filesystem reads and WASM
+// Module.MountedFiles), enforcing non-throwing bounds checks and a 1 MiB cap.
+constexpr size_t kMaxExternalDataShapeInferenceBytes = 1024 * 1024;  // 1 MiB
+
+bool TryLoadBoundedExternalDataForShapeInference(const TensorProto& initializer,
+                                                 const std::filesystem::path& model_path,
+                                                 OrtValue& out_ort_value) {
+  int64_t num_elements = 1;
+  for (int64_t dim : initializer.dims()) {
+    if (dim < 0 || !SafeMultiply(num_elements, dim, num_elements)) {
+      return false;
+    }
+  }
+  if (static_cast<uint64_t>(num_elements) > std::numeric_limits<size_t>::max()) {
+    return false;
+  }
+  size_t expected_bytes = 0;
+  const Status size_status = utils::GetSizeInBytesFromTensorProto<0>(initializer, &expected_bytes);
+  if (!size_status.IsOK() || expected_bytes > kMaxExternalDataShapeInferenceBytes) {
+    return false;
+  }
+  std::unique_ptr<ExternalDataInfo> external_data_info;
+  if (!ExternalDataInfo::Create(initializer.external_data(), external_data_info).IsOK()) {
+    return false;
+  }
+  const FileOffsetType file_offset = external_data_info->GetOffset();
+  if (file_offset < 0 ||
+      static_cast<uint64_t>(expected_bytes) >
+          static_cast<uint64_t>(std::numeric_limits<FileOffsetType>::max() - file_offset)) {
+    return false;
+  }
+#if defined(__wasm__)
+  if (static_cast<uint64_t>(file_offset) >= 4294967296ULL ||
+      static_cast<uint64_t>(file_offset) + expected_bytes >= 4294967296ULL) {
+    return false;
+  }
+#endif
+  Status status = Status::OK();
+  ORT_TRY {
+    status = utils::GetExtDataFromTensorProto(Env::Default(), model_path, initializer, out_ort_value);
+  }
+  ORT_CATCH(const std::exception&) {
+    return false;
+  }
+  return status.IsOK() && out_ort_value.IsAllocated() && out_ort_value.IsTensor();
+}
+}  // namespace
+
 class InferenceContextImpl : public ONNX_NAMESPACE::InferenceContext {
   using AttributeGraphMap = std::unordered_map<std::string, Graph*>;
 
@@ -2828,8 +2901,9 @@ class InferenceContextImpl : public ONNX_NAMESPACE::InferenceContext {
         ORT_THROW_IF_ERROR(utils::ValidateEmbeddedTensorProtoDataSizeAndShape(*initializer));
       }
 
-      // Check if this is in-memory external data (data stored in OrtValue)
-      // ONNX shape inference cannot handle external data, so we need to materialize it
+      // Check if this is external data (either in-memory OrtValue or file-backed external data).
+      // ONNX shape inference's ParseData() rejects TensorProto_DataLocation_EXTERNAL, so materialize
+      // on demand whenever an op's shape inference actually requests the tensor's values.
       if (utils::HasExternalDataInMemory(*initializer)) {
         // Try to get the OrtValue for this initializer
         OrtValue ort_value;
@@ -2846,6 +2920,20 @@ class InferenceContextImpl : public ONNX_NAMESPACE::InferenceContext {
           ORT_THROW("Initializer ", def->Name(),
                     " has in-memory external data but cannot get OrtValue during shape inference");
         }
+      }
+
+      // Materialize file-backed external tensors on demand when an op's shape inference requests
+      // their values (matching SaveShapeValuesFromDataPropagation). Uses the bounded, platform-aware
+      // helper so both native path-validated filesystem reads and WASM Module.MountedFiles reads work.
+      if (utils::HasExternalDataInFile(*initializer)) {
+        OrtValue ext_ort_value;
+        if (TryLoadBoundedExternalDataForShapeInference(*initializer, graph_.ModelPath(), ext_ort_value)) {
+          auto temp_tensor_proto =
+              utils::TensorToTensorProto(ext_ort_value.Get<Tensor>(), initializer->name(), /*use_tensor_buffer=*/false);
+          temp_tensor_protos_.push_back(std::make_unique<ONNX_NAMESPACE::TensorProto>(std::move(temp_tensor_proto)));
+          return temp_tensor_protos_.back().get();
+        }
+        return nullptr;
       }
 
       return initializer;
@@ -3054,15 +3142,45 @@ Status Graph::SaveShapeValuesFromDataPropagation(const Node& node,
         ORT_RETURN_IF_ERROR(utils::ValidateEmbeddedTensorProtoDataSizeAndShape(*initializer));
       }
 
-      // Get shape from TensorProto as well as element counts.
-      // If shape has dimension size equals zero, it means it's a scalar and has only one element.
       auto tensor_shape = utils::GetTensorShapeFromTensorProto(*initializer);
-      size_t element_cnt = narrow<size_t>(tensor_shape.Size());
+
+      // File-backed external data: read via the bounded, platform-aware loader BEFORE calling
+      // tensor_shape.Size() / narrow<size_t>() so huge or malformed external tensors cannot
+      // throw/abort before the 1 MiB cap declines them, and so both native filesystem reads
+      // and WASM Module.MountedFiles reads work seamlessly.
+      if (utils::HasExternalDataInFile(*initializer)) {
+        if (initializer->data_type() == TensorProto_DataType_INT32 ||
+            initializer->data_type() == TensorProto_DataType_INT64) {
+          OrtValue ext_ort_value;
+          if (TryLoadBoundedExternalDataForShapeInference(*initializer, this->ModelPath(), ext_ort_value)) {
+            num_dims = static_cast<int>(tensor_shape.NumDimensions());
+            const Tensor& tensor = ext_ort_value.Get<Tensor>();
+            if (initializer->data_type() == TensorProto_DataType_INT32) {
+              auto data_span = tensor.DataAsSpan<int32_t>();
+              input_values.resize(data_span.size());
+              for (size_t i = 0; i < data_span.size(); ++i) {
+                input_values[i] = static_cast<int64_t>(data_span[i]);
+              }
+            } else {
+              auto data_span = tensor.DataAsSpan<int64_t>();
+              input_values.resize(data_span.size());
+              if (!data_span.empty()) {
+                memcpy(input_values.data(), data_span.data(), data_span.size() * sizeof(int64_t));
+              }
+            }
+          }
+        }
+        return Status::OK();
+      }
 
       // Report the initializer's rank so callers can distinguish a 0-D scalar from a rank-1
       // single-element tensor (both have a single element). Sourcing the rank from the same
       // TensorProto the values come from keeps value and rank consistent.
       num_dims = static_cast<int>(tensor_shape.NumDimensions());
+
+      // Get shape from TensorProto as well as element counts.
+      // If shape has dimension size equals zero, it means it's a scalar and has only one element.
+      size_t element_cnt = narrow<size_t>(tensor_shape.Size());
 
       // Check if this is in-memory external data (data stored in OrtValue)
       if (utils::HasExternalDataInMemory(*initializer)) {
@@ -3101,7 +3219,7 @@ Status Graph::SaveShapeValuesFromDataPropagation(const Node& node,
                     " has in-memory external data but cannot get OrtValue during shape inference");
         }
       }
-      // Unpack tensor from raw data, external data (not in memory) or the type specific data field
+      // Unpack tensor from raw data or the type specific data field
       else {
         if (initializer->data_type() == TensorProto_DataType_INT32) {
           InlinedVector<int32_t> tmp_values;
@@ -3543,28 +3661,30 @@ common::Status Graph::TypeCheckInputsAndInitializers() {
   }
 
   // Infer/check type and shape for all initializers from their values
+  TypeProto reusable_tensor_type;
+  auto* reusable_tensor_elem = reusable_tensor_type.mutable_tensor_type();
   for (auto& initializer_pair : name_to_initial_tensor_) {
     const std::string& name = initializer_pair.first;
     auto* node_arg = GetNodeArg(name);
     // If node_arg is null, we ignore this as a potentially unused initializer here
     if (nullptr != node_arg) {
       const TensorProto* tensor_proto = initializer_pair.second;
-      TypeProto tensor_type;
-      tensor_type.mutable_tensor_type()->set_elem_type(tensor_proto->data_type());
-      auto initializer_type = DataTypeUtils::ToType(tensor_type);
-      auto nodearg_type = node_arg->Type();
-      if (nullptr == nodearg_type)
-        node_arg->SetType(initializer_type);
-      else if (initializer_type != nodearg_type) {
-        return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
-                               "Type Error: Data in initializer '", name, "' has element type ", *initializer_type,
-                               " but usage of initializer in graph expects ", *nodearg_type);
-      }
-
-      // Set shape accordingly.
-      TensorShapeProto inferred_shape;
-      for (auto dim : tensor_proto->dims()) {
-        inferred_shape.add_dim()->set_dim_value(dim);
+      const auto* existing_type_proto = node_arg->TypeAsProto();
+      const auto nodearg_type = node_arg->Type();
+      const bool elem_type_matches =
+          nodearg_type != nullptr && existing_type_proto != nullptr &&
+          utils::HasTensorType(*existing_type_proto) &&
+          existing_type_proto->tensor_type().elem_type() == tensor_proto->data_type();
+      if (!elem_type_matches) {
+        reusable_tensor_elem->set_elem_type(tensor_proto->data_type());
+        auto initializer_type = DataTypeUtils::ToType(reusable_tensor_type);
+        if (nullptr == nodearg_type) {
+          node_arg->SetType(initializer_type);
+        } else if (initializer_type != nodearg_type) {
+          return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
+                                 "Type Error: Data in initializer '", name, "' has element type ", *initializer_type,
+                                 " but usage of initializer in graph expects ", *nodearg_type);
+        }
       }
 
       const TensorShapeProto* p_existing_shape = node_arg->Shape();
@@ -3572,6 +3692,10 @@ common::Status Graph::TypeCheckInputsAndInitializers() {
         // use the inferred shape if this is a constant initializer (cannot be overridden).
         // if not it has a matching graph input, and we prefer the shape info (or lack of info) from the graph input
         if (GetConstantInitializer(name, false) != nullptr) {
+          TensorShapeProto inferred_shape;
+          for (auto dim : tensor_proto->dims()) {
+            inferred_shape.add_dim()->set_dim_value(dim);
+          }
           node_arg->SetShape(inferred_shape);
         }
       } else {
@@ -3603,35 +3727,47 @@ common::Status Graph::TypeCheckInputsAndInitializers() {
 }
 
 Status Graph::VerifyNodeAndOpMatch(const ResolveOptions& options) {
-  CheckerContext ctx;
-  ctx.set_ir_version(gsl::narrow_cast<int>(IrVersion()));
-  ctx.set_opset_imports(DomainToVersionMap());
-  ctx.set_schema_registry(schema_registry_.get());
-  // Set the parent directory of model path to load external tensors if exist
-  // ONNX expects a UTF-8 string here.
-  ctx.set_model_dir(ToUTF8String(ModelPath().parent_path().native()));
+  // CheckerContext and LexicalScopeContext are only needed when at least one node has not had its
+  // OpSchema resolved yet (i.e., !node.Op()). Skip constructing them and copying all input/output
+  // names into std::unordered_set<std::string> on repeat resolves where every node already has an Op.
+  const bool has_unresolved_node = std::any_of(
+      nodes_in_topological_order_.cbegin(), nodes_in_topological_order_.cend(),
+      [this](NodeIndex node_index) { return GetNode(node_index)->Op() == nullptr; });
 
-  LexicalScopeContext parent;
-  if (parent_node_) {
-    // add outer scope values. these are set as implicit inputs to the node containing the subgraph
-    // in BuildConnections, which happens prior to this being called during Graph::Resolve
-    const auto& outer_scope_values = parent_node_->ImplicitInputDefs();
-    parent.output_names.reserve(outer_scope_values.size());
+  std::optional<CheckerContext> ctx;
+  std::optional<LexicalScopeContext> parent;
+  std::optional<LexicalScopeContext> lsc;
+  if (has_unresolved_node) {
+    ctx.emplace();
+    ctx->set_ir_version(gsl::narrow_cast<int>(IrVersion()));
+    ctx->set_opset_imports(DomainToVersionMap());
+    ctx->set_schema_registry(schema_registry_.get());
+    // Set the parent directory of model path to load external tensors if exist
+    // ONNX expects a UTF-8 string here.
+    ctx->set_model_dir(ToUTF8String(ModelPath().parent_path().native()));
 
-    for (const auto* implicit_inputs : outer_scope_values) {
-      parent.output_names.insert(implicit_inputs->Name());
+    parent.emplace();
+    if (parent_node_) {
+      // add outer scope values. these are set as implicit inputs to the node containing the subgraph
+      // in BuildConnections, which happens prior to this being called during Graph::Resolve
+      const auto& outer_scope_values = parent_node_->ImplicitInputDefs();
+      parent->output_names.reserve(outer_scope_values.size());
+
+      for (const auto* implicit_inputs : outer_scope_values) {
+        parent->output_names.insert(implicit_inputs->Name());
+      }
+    } else {
+      // we may have some locally defined outer scope args if we're in the middle of constructing a subgraph
+      // and need to call Resolve. parent_node_ would be null in this case
+      parent->output_names.insert(outer_scope_node_arg_names_.cbegin(), outer_scope_node_arg_names_.cend());
     }
-  } else {
-    // we may have some locally defined outer scope args if we're in the middle of constructing a subgraph
-    // and need to call Resolve. parent_node_ would be null in this case
-    parent.output_names.insert(outer_scope_node_arg_names_.cbegin(), outer_scope_node_arg_names_.cend());
-  }
 
-  LexicalScopeContext lsc{parent};
-  lsc.output_names.reserve(resolve_context_.inputs_and_initializers.size() + resolve_context_.output_args.size());
+    lsc.emplace(*parent);
+    lsc->output_names.reserve(resolve_context_.inputs_and_initializers.size() + resolve_context_.output_args.size());
 
-  for (const std::string_view& input : resolve_context_.inputs_and_initializers) {
-    lsc.output_names.insert(std::string(input));
+    for (const std::string_view& input : resolve_context_.inputs_and_initializers) {
+      lsc->output_names.insert(std::string(input));
+    }
   }
 
   for (auto node_index : nodes_in_topological_order_) {
@@ -3647,13 +3783,13 @@ Status Graph::VerifyNodeAndOpMatch(const ResolveOptions& options) {
           // if this is first Graph::Resolve call, we may have a NodeProto that was set on the Node so we can skip
           // the ToProto call.
           if (const NodeProto* orig_node_proto = node.GetOriginalNodeProto(); orig_node_proto) {
-            checker::check_node(*orig_node_proto, ctx, lsc);
+            checker::check_node(*orig_node_proto, *ctx, *lsc);
             // clear original as we don't know if the node will be modified once the Graph::Resolve completes.
             node.SetOriginalNodeProto(nullptr);
           } else {
             NodeProto node_proto;
             node.ToProto(node_proto);
-            checker::check_node(node_proto, ctx, lsc);
+            checker::check_node(node_proto, *ctx, *lsc);
           }
         }
         ORT_CATCH(const std::exception& ex) {
@@ -3725,9 +3861,11 @@ Status Graph::VerifyNodeAndOpMatch(const ResolveOptions& options) {
 
     NO_CHANGE_ON_SYNC_FLAG(ORT_RETURN_IF_ERROR(InferAndVerifyTypeMatch(node, *p_op, options)));
 
-    // Accumulate output names of the iterated Node
-    for (const auto& output : node.OutputDefs()) {
-      lsc.output_names.insert(output->Name());
+    if (lsc.has_value()) {
+      // Accumulate output names of the iterated Node
+      for (const auto& output : node.OutputDefs()) {
+        lsc->output_names.insert(output->Name());
+      }
     }
   }
 
