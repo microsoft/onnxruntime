@@ -700,6 +700,11 @@ class FusionEmbedLayerNoMask(Fusion):
         return True
 
     def fuse(self, node, input_name_to_nodes, output_name_to_node):
+        # EmbedLayerNormalization requires beta, which is optional in LayerNormalization and SkipLayerNormalization.
+        beta_index = 2 if node.op_type == "LayerNormalization" else 3
+        if len(node.input) <= beta_index or not node.input[beta_index]:
+            return
+
         first_add_path = self.model.match_parent_path(node, ["Add"], [0])
         if node.op_type == "LayerNormalization":
             if first_add_path is None:

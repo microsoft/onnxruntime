@@ -61,6 +61,7 @@ class TestFusion(unittest.TestCase):
         add_graph_output: bool = True,
         bias: int = 0,  # 0 - no bias, 1 - bias in input_1, 2 - bias in input_2
         cast_before_add_bias=False,
+        layer_norm_bias: bool = True,
     ):
         matmul = helper.make_node("MatMul", ["input_0", "matmul_weight"], ["matmul_output"], "matmul")
         cast_node = helper.make_node("Cast", ["matmul_output"], ["matmul_output_cast"], to=1)
@@ -74,17 +75,16 @@ class TestFusion(unittest.TestCase):
         add_before_layer_norm = helper.make_node("Add", ["input_1", "input_2"], ["layernorm_input"], "add_layernorm")
         layer_norm = helper.make_node(
             "LayerNormalization",
-            ["layernorm_input", "layer_norm_weight", "layer_norm_bias"],
+            ["layernorm_input", "layer_norm_weight"] + (["layer_norm_bias"] if layer_norm_bias else []),
             ["output"],
             "layernorm",
             axis=-1,
             epsilon=0.000009999999747378752,
         )
 
-        initializers = [  # initializers
-            float_tensor("layer_norm_weight", [hidden_size]),
-            float_tensor("layer_norm_bias", [hidden_size]),
-        ]
+        initializers = [float_tensor("layer_norm_weight", [hidden_size])]
+        if layer_norm_bias:
+            initializers.append(float_tensor("layer_norm_bias", [hidden_size]))
 
         if bias > 0:
             weight_tensor = float_tensor("matmul_weight", [hidden_size, hidden_size])
@@ -197,6 +197,29 @@ class TestFusion(unittest.TestCase):
             ["output", "", "", "layernorm_input"],
         )
         os.remove(model_name)
+
+    def test_skip_layer_norm_without_layer_norm_bias(self):
+        """The bias of LayerNormalization is optional, for example nn.LayerNorm(bias=False)."""
+        for add_graph_output, expected_outputs in (
+            (False, ["output"]),
+            (True, ["output", "", "", "layernorm_input"]),
+        ):
+            with self.subTest(add_graph_output=add_graph_output):
+                model = self.create_test_model(add_graph_output=add_graph_output, layer_norm_bias=False)
+                model_name = "skip_layer_norm_without_layer_norm_bias.onnx"
+                onnx.save(model, model_name)
+                self.verify_skip_layer_norm_fusion(
+                    model_name,
+                    {
+                        "Add": 0,
+                        "LayerNormalization": 0,
+                        "SkipLayerNormalization": 1,
+                        "Cast": 0,
+                    },
+                    ["input_1", "input_2", "layer_norm_weight"],
+                    expected_outputs,
+                )
+                os.remove(model_name)
 
     def test_skip_layer_norm_graph_output_bias1(self):
         model = self.create_test_model(batch_size=1, sequence_length=2, hidden_size=3, add_graph_output=True, bias=1)
