@@ -489,9 +489,11 @@ TEST(MatMulNBitsFpAIntBLayout, Int8LargeMDequantGemmCudaGraphCapture) {
 #endif
 }
 
-// Covers BF16/INT8 LaunchBf16Int8ShortGemm (9 <= M <= 32): M = 9/16/17/32, group sizes 32/64/128,
-// both K-warp counts (N <= 4096 -> 8 K-warps, N > 4096 -> 4 K-warps), partial K-warp iterations
-// (K = 384, 640), plus M = 8 / M = 33 and deterministic-compute fallbacks against float64 reference.
+// Covers BF16/INT8 LaunchBf16Int8ShortGemm (9 <= M <= 32): M = 9/16/17/32, partial K-warp iterations (K = 384, 640),
+// plus M = 8 / M = 33 and deterministic-compute fallbacks, against a float64 reference. Group sizes 64/128 reach the
+// short GEMM only in full fpA_intB builds; the compact set runs them through the default MatMulNBits kernels. Which
+// K-warp count runs depends on the GPU's SM count (8 K-warps while N / 16 <= 4 * SMs), so the wide-N case only
+// covers 4 K-warps on GPUs with fewer than 66 SMs.
 TEST(MatMulNBitsFpAIntBLayoutTest, Bf16Int8ShortGemmParityAndFallbacks) {
   if (!HasCudaEnvironment(800)) {
     GTEST_SKIP() << "BF16 INT8 short GEMM requires CUDA SM80+.";
@@ -507,6 +509,7 @@ TEST(MatMulNBitsFpAIntBLayoutTest, Bf16Int8ShortGemmParityAndFallbacks) {
   };
   const std::vector<Case> cases = {
       {"gs32_kw8_partial_k", 256, 384, 32, {8, 9, 16, 17, 32, 33}, false},
+      {"gs32_kw8_k640", 256, 640, 32, {9, 32}, false},
       {"gs64_kw8_partial_k", 256, 640, 64, {9, 16, 32}, false},
       {"gs128_kw8", 256, 512, 128, {9, 17, 32}, false},
       {"gs32_kw4_wide_n", 4224, 512, 32, {9, 16, 32}, false},
@@ -562,7 +565,14 @@ TEST(MatMulNBitsFpAIntBLayoutTest, Bf16Int8ShortGemmParityAndFallbacks) {
       tester.AddOutput<BFloat16>("Y", {m, c.n}, expected);
       // Tensor-core INT8 paths (FP32 accumulation) run on SM89+ for non-deterministic M <= 32;
       // SM80/SM86 and fallback paths accumulate in BF16 and need wider tolerance across K=384..640.
-      const bool runs_tc = (GetCudaArchitecture() >= 890) && !c.deterministic && (m <= 32);
+#if !USE_FPA_INTB_GEMM
+      constexpr bool fpa_intb_eligible = false;
+#elif USE_COMPACT_FPA_INTB_GEMM
+      const bool fpa_intb_eligible = c.block_size == onnxruntime::contrib::cuda::FpAIntBCompactBlockSize(8);
+#else
+      constexpr bool fpa_intb_eligible = true;
+#endif
+      const bool runs_tc = fpa_intb_eligible && (GetCudaArchitecture() >= 890) && !c.deterministic && (m <= 32);
       tester.SetOutputTolerance(runs_tc ? 2e-2f : 5e-1f, runs_tc ? 2e-2f : 5e-2f);
 
       std::vector<std::unique_ptr<IExecutionProvider>> eps;

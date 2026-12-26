@@ -335,9 +335,7 @@ bool CheckFpAIntBEligibility(int32_t input0_elem_type, int64_t N, int64_t K,
   }
 
 #if USE_COMPACT_FPA_INTB_GEMM
-  // 2-bit needs block_size >= 64 (one B fragment spans a whole 64-element K tile), so the
-  // compact set carries block_size 64 for it where 4/8-bit carry 32.
-  const bool base_ok = (nbits == 2 ? block_size == 64 : block_size == 32) &&
+  const bool base_ok = block_size == FpAIntBCompactBlockSize(nbits) &&
                        (nbits == 2 || nbits == 4 || nbits == 8) &&
                        !has_zero_points && !has_g_idx && !has_bias &&
                        weight_prepacked != kMatMulNBitsWeightPrepackedSm90 &&
