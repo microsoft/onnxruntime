@@ -35,6 +35,86 @@ def skip_if_new_opset_exception_raised(func):
 
 
 class TestOpMatMul(unittest.TestCase):
+    def test_quantize_batched_matmul_weight_per_output_channel(self):
+        weights = np.arange(12, dtype=np.float32).reshape(1, 3, 4)
+        model = helper.make_model(
+            helper.make_graph(
+                [helper.make_node("MatMul", ["input", "weight"], ["output"])],
+                "batched_matmul",
+                [helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, 2, 3])],
+                [helper.make_tensor_value_info("output", TensorProto.FLOAT, [1, 2, 4])],
+                [onnx.numpy_helper.from_array(weights, "weight")],
+            ),
+            opset_imports=[helper.make_opsetid("", 19)],
+            ir_version=9,
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            model_path = Path(directory) / "float.onnx"
+            quantized_path = Path(directory) / "qdq.onnx"
+            onnx.save(model, model_path)
+            quantize_static(
+                model_path,
+                quantized_path,
+                TestDataFeeds([{"input": np.ones((1, 2, 3), dtype=np.float32)}]),
+                quant_format=QuantFormat.QDQ,
+                activation_type=QuantType.QUInt8,
+                weight_type=QuantType.QInt8,
+                per_channel=True,
+            )
+            graph = onnx.load(quantized_path).graph
+
+        matmul = next(node for node in graph.node if node.op_type == "MatMul")
+        weight_dq = next(node for node in graph.node if matmul.input[1] in node.output)
+        self.assertEqual(weight_dq.op_type, "DequantizeLinear")
+        self.assertEqual(next(attr.i for attr in weight_dq.attribute if attr.name == "axis"), 2)
+        scale = next(tensor for tensor in graph.initializer if tensor.name == weight_dq.input[1])
+        self.assertEqual(list(scale.dims), [4])
+
+    def test_quantize_batched_matmul_weight_shared_between_operands(self):
+        weights = np.array([[[1000, -1000], [1, 1]]], dtype=np.float32)
+        feeds = {"x": np.ones((1, 2, 1), dtype=np.float32), "z": np.ones((1, 1, 2), dtype=np.float32)}
+        nodes = [
+            helper.make_node("MatMul", ["weight", "x"], ["left"]),
+            helper.make_node("MatMul", ["z", "weight"], ["right"]),
+        ]
+        for left_first in (True, False):
+            with self.subTest(left_first=left_first), tempfile.TemporaryDirectory() as directory:
+                model = helper.make_model(
+                    helper.make_graph(
+                        nodes if left_first else nodes[::-1],
+                        "shared_batched_matmul_weight",
+                        [
+                            helper.make_tensor_value_info(name, TensorProto.FLOAT, data.shape)
+                            for name, data in feeds.items()
+                        ],
+                        [
+                            helper.make_tensor_value_info("left", TensorProto.FLOAT, [1, 2, 1]),
+                            helper.make_tensor_value_info("right", TensorProto.FLOAT, [1, 1, 2]),
+                        ],
+                        [onnx.numpy_helper.from_array(weights, "weight")],
+                    ),
+                    opset_imports=[helper.make_opsetid("", 19)],
+                    ir_version=9,
+                )
+                model_path = Path(directory) / "float.onnx"
+                quantized_path = Path(directory) / "qdq.onnx"
+                onnx.save(model, model_path)
+                quantize_static(
+                    model_path,
+                    quantized_path,
+                    TestDataFeeds([feeds]),
+                    quant_format=QuantFormat.QDQ,
+                    activation_type=QuantType.QUInt8,
+                    weight_type=QuantType.QInt8,
+                    per_channel=True,
+                )
+                providers = ["CPUExecutionProvider"]
+                expected = InferenceSession(model_path, providers=providers).run(None, feeds)
+                actual = InferenceSession(quantized_path, providers=providers).run(None, feeds)
+                for actual_output, expected_output in zip(actual, expected, strict=True):
+                    np.testing.assert_allclose(actual_output, expected_output, rtol=0.01, atol=0.01)
+
     def test_quantize_matmul_large_finite_range(self):
         for dtype, tensor_type, magnitude in (
             (np.float16, TensorProto.FLOAT16, 40000),
