@@ -5,13 +5,10 @@
 
 from __future__ import annotations
 
-import hashlib
 import os
-import re
 import shutil
 import struct
 import sys
-import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
@@ -25,6 +22,8 @@ from build_info import (
     write_build_info,
 )
 
+from tasks import _binaries_windows
+
 sys.path.insert(0, str(PLUGIN_EP_ROOT))
 from _packaging_utils import get_plugin_binaries
 
@@ -33,79 +32,21 @@ _NATIVE_LIBRARY_SUFFIXES = (".dll", ".so", ".dylib")
 _AGILITY_SDK_DIR = "D3D12"
 _WINDOWS_PLUGIN_PDB = Path("onnxruntime_providers_webgpu.pdb")
 
+# (host platform, target platform) -> function that cross-compiles the binaries. See
+# _binaries_windows.cross_compile_arm64 for the arguments.
+_CROSS_COMPILERS = {("win-x64", "win-arm64"): _binaries_windows.cross_compile_arm64}
+# Supported (host platform, target platform) pairs for cross-compiling.
+CROSS_COMPILE_PLATFORMS = tuple(_CROSS_COMPILERS)
 
-def _mirror_dawn_agility_sdk(ort_source_dir: Path, mirror_dir: Path, nuget_config: Path) -> Path:
-    """Acquire the Agility SDK package pinned as dawn_agility_sdk in cmake/deps.txt and put it in a CMake deps mirror.
 
-    The package is acquired with nuget.exe and the sources in `nuget_config`, so the build does not need to download it
-    from nuget.org. Returns the path of the mirrored archive.
-    """
-    entries = [
-        line
-        for line in (ort_source_dir / "cmake" / "deps.txt").read_text(encoding="utf-8-sig").splitlines()
-        if line.startswith("dawn_agility_sdk;")
-    ]
-    if len(entries) != 1:
-        raise PackagingError("Expected exactly one dawn_agility_sdk entry in cmake/deps.txt.")
-
-    fields = entries[0].split(";")
-    if len(fields) != 3 or not re.fullmatch(r"[0-9a-fA-F]{40}", fields[2]):
-        raise PackagingError("The dawn_agility_sdk entry must contain a URL and SHA1 hash.")
-    _, url, expected_hash = fields
-    package = re.fullmatch(
-        r"https://www\.nuget\.org/api/v2/package/([A-Za-z0-9][A-Za-z0-9_.-]*)/([0-9][A-Za-z0-9.+-]*)",
-        url,
-    )
-    if package is None:
-        raise PackagingError("Expected a NuGet v2 package URL for dawn_agility_sdk.")
-    package_id, version = package.groups()
-
-    nuget = shutil.which("nuget.exe")
-    if nuget is None:
-        raise PackagingError("nuget.exe must be on PATH.")
-
-    with tempfile.TemporaryDirectory(prefix="ort-dawn-agility-sdk-") as package_dir:
-        print(f"Acquiring {package_id} {version} using {nuget_config}", flush=True)
-        run_command(
-            [
-                nuget,
-                "install",
-                package_id,
-                "-Version",
-                version,
-                "-ConfigFile",
-                str(nuget_config),
-                "-OutputDirectory",
-                package_dir,
-                "-PackageSaveMode",
-                "nupkg",
-                "-ExcludeVersion",
-                "-DependencyVersion",
-                "Ignore",
-                "-NonInteractive",
-            ]
+def _check_target_platform(host_platform: str, target_platform: str) -> None:
+    """Raise PackagingError if binaries for `target_platform` can't be built on `host_platform`."""
+    if target_platform != host_platform and (host_platform, target_platform) not in _CROSS_COMPILERS:
+        supported = [host_platform, *(target for host, target in _CROSS_COMPILERS if host == host_platform)]
+        raise PackagingError(
+            f"Building {target_platform} binaries on {host_platform} isn't supported. "
+            f"Supported target platforms on this host: {', '.join(supported)}."
         )
-        archives = [path for path in (Path(package_dir) / package_id).glob("*.nupkg") if path.is_file()]
-        if len(archives) != 1:
-            raise PackagingError(f"Expected exactly one retained .nupkg archive for {package_id} {version}.")
-        archive = archives[0]
-        with archive.open("rb") as package_file:
-            actual_hash = hashlib.file_digest(package_file, "sha1").hexdigest()
-        if actual_hash != expected_hash.lower():
-            raise PackagingError(f"Agility SDK SHA1 mismatch. Expected {expected_hash}, got {actual_hash}.")
-
-        # Match the HTTPS URL-to-local-path mapping in cmake/external/onnxruntime_external_deps.cmake.
-        mirror_path = mirror_dir.joinpath(*url.removeprefix("https://").split("/"))
-
-        # CMake 3.31 rejects extensionless local archives before its content-aware extractor runs.
-        # TODO Remove this .zip suffix addition and its handling in cmake/external/onnxruntime_external_deps.cmake once
-        # the minimum supported CMake accepts extensionless local archives, as CMake 4.4.2 does.
-        mirror_path = mirror_path.with_name(mirror_path.name + ".zip")
-
-        mirror_path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(archive, mirror_path)
-        print(f"Staged Dawn Agility SDK at {mirror_path} (SHA1 {actual_hash})")
-        return mirror_path
 
 
 def _build_py_command(
@@ -116,8 +57,12 @@ def _build_py_command(
     ort_source_dir: Path,
     cmake_deps_mirror_dir: Path,
     extra_build_py_args: Sequence[str] = (),
+    *,
+    actions: Sequence[str] = ("--update", "--build"),
 ) -> list[str]:
     """Return the build.py command that builds the plugin EP binaries for a platform.
+
+    `actions` are the build.py actions to run.
 
     The task's own options follow `extra_build_py_args`, so they take precedence: build.py uses the last value of a
     repeated option, and CMake uses the last definition of a repeated --cmake_extra_defines variable.
@@ -130,8 +75,7 @@ def _build_py_command(
         str(build_dir),
         "--config",
         config,
-        "--update",
-        "--build",
+        *actions,
         "--parallel",
         "--skip_submodule_sync",
         "--use_vcpkg",
@@ -156,7 +100,7 @@ def _build_py_command(
     if system == "Windows":
         command += [
             "--cmake_generator",
-            "Visual Studio 17 2022",
+            _binaries_windows.CMAKE_GENERATOR,
             "--use_dawn_agility_sdk",
             "--cmake_deps_mirror_dir",
             str(cmake_deps_mirror_dir),
@@ -248,13 +192,16 @@ def build_binaries(
     ort_source_dir: Path,
     extra_build_py_args: Sequence[str],
     nuget_config: Path | None = None,
+    target_platform: str | None = None,
 ) -> None:
-    """Build the plugin EP for the host platform and collect the binaries that ship in `binaries_dir`/<platform>.
+    """Build the plugin EP for `target_platform` and collect the binaries that ship in `binaries_dir`/<platform>.
 
-    The platform directory gets bin/ with the binaries, symbols/ with the Windows PDB, build_info.json with the
-    platform added, and a version/<version> marker file.
+    `target_platform` defaults to the host platform. The platform directory gets bin/ with the binaries, symbols/
+    with the Windows PDB, build_info.json with the platform added, and a version/<version> marker file.
     """
-    platform_id = get_host_platform()
+    host_platform = get_host_platform()
+    platform_id = target_platform or host_platform
+    _check_target_platform(host_platform, platform_id)
     info = read_build_info(build_info_dir / BUILD_INFO_FILENAME).with_platform(platform_id)
     output_dir = binaries_dir / platform_id
     prepare_output_dir(output_dir)
@@ -263,20 +210,30 @@ def build_binaries(
 
     cmake_deps_mirror_dir = build_dir / "cmake-deps-mirror"
     if platform_system(platform_id) == "Windows":
-        _mirror_dawn_agility_sdk(
+        _binaries_windows.mirror_dawn_agility_sdk(
             ort_source_dir, cmake_deps_mirror_dir, resolve_nuget_config(ort_source_dir, nuget_config)
         )
 
-    command = _build_py_command(
-        platform_id,
-        info.config,
-        info.package_version,
-        build_dir,
-        ort_source_dir,
-        cmake_deps_mirror_dir,
-        extra_build_py_args,
-    )
-    run_command(command, env=_build_py_env(platform_id, os.environ))
+    env = _build_py_env(platform_id, os.environ)
+
+    def run_build_py(build_py_args: Sequence[str], actions: Sequence[str] = ("--update", "--build")) -> None:
+        command = _build_py_command(
+            platform_id,
+            info.config,
+            info.package_version,
+            build_dir,
+            ort_source_dir,
+            cmake_deps_mirror_dir,
+            build_py_args,
+            actions=actions,
+        )
+        run_command(command, env=env)
+
+    if platform_id == host_platform:
+        run_build_py(extra_build_py_args)
+    else:
+        print(f"Cross-compiling {platform_id} binaries on {host_platform}", flush=True)
+        _CROSS_COMPILERS[(host_platform, platform_id)](build_dir, info.config, extra_build_py_args, run_build_py)
 
     _stage_binaries(
         platform_id,

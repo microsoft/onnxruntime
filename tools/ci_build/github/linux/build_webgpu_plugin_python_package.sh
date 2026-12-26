@@ -35,7 +35,7 @@ docker run --rm \
       python3 -m ensurepip
       python3 -m pip install -r /onnxruntime_src/plugin-ep-webgpu/python/requirements-build-wheel.txt
       python3 /onnxruntime_src/plugin-ep-webgpu/python/build_wheel.py \
-        --binary_dir /build/plugin_artifacts/bin \
+        --binary-dir /build/plugin_artifacts/bin \
         --version "$ORT_WEBGPU_PLUGIN_EP_VERSION" \
-        --output_dir /staging/python
+        --output-dir /staging/python
     '

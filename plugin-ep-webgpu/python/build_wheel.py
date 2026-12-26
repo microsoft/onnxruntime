@@ -9,7 +9,7 @@ Combines pre-built plugin EP binaries with the Python package source to produce
 a platform-specific wheel.
 
 Usage:
-    python build_wheel.py --binary_dir <path> --version <ver> --output_dir <path>
+    python build_wheel.py --binary-dir <path> --version <ver> --output-dir <path>
 """
 
 import argparse
@@ -36,8 +36,18 @@ AUDITWHEEL_EXCLUDE = [
 ]
 
 
-def prepare_staging_dir(staging_dir: Path, binary_dir: Path, version: str, *, use_dawn_agility_sdk: bool = False):
-    """Copy the package source tree into staging_dir, copy binaries, and stamp the version."""
+def prepare_staging_dir(
+    staging_dir: Path,
+    binary_dir: Path,
+    version: str,
+    *,
+    use_dawn_agility_sdk: bool = False,
+    platform_tag: str | None = None,
+):
+    """Copy the package source tree into staging_dir, copy binaries, and stamp the version.
+
+    If `platform_tag` is given, the wheel gets that platform tag instead of the one for the current platform.
+    """
     target_platform = platform.system()
     if use_dawn_agility_sdk and target_platform != "Windows":
         raise ValueError("--use-dawn-agility-sdk is only supported for Windows wheels")
@@ -88,6 +98,9 @@ def prepare_staging_dir(staging_dir: Path, binary_dir: Path, version: str, *, us
         staging_dir / "pyproject.toml",
         {"version": version},
     )
+
+    if platform_tag:
+        (staging_dir / "setup.cfg").write_text(f"[bdist_wheel]\nplat_name = {platform_tag}\n", encoding="utf-8")
 
 
 def build_wheel(source_dir: Path, wheel_dir: Path):
@@ -155,14 +168,19 @@ def collect_wheels(wheel_dir: Path, output_dir: Path):
 def main():
     parser = argparse.ArgumentParser(description="Build onnxruntime-ep-webgpu wheel")
     parser.add_argument(
-        "--binary_dir", required=True, type=Path, help="Directory containing the built plugin EP binaries"
+        "--binary-dir", required=True, type=Path, help="Directory containing the built plugin EP binaries"
     )
     parser.add_argument("--version", required=True, help="Package version string (PEP 440 format)")
-    parser.add_argument("--output_dir", required=True, type=Path, help="Directory to place the built wheel")
+    parser.add_argument("--output-dir", required=True, type=Path, help="Directory to place the built wheel")
     parser.add_argument(
         "--use-dawn-agility-sdk",
         action="store_true",
         help="Require both D3D12 Agility SDK DLLs in the pre-built input (used by Windows release pipelines).",
+    )
+    parser.add_argument(
+        "--platform-tag",
+        help="Wheel platform tag, e.g. win_arm64, for binaries built for another platform than the current one. "
+        "Defaults to the tag for the current platform.",
     )
     args = parser.parse_args()
 
@@ -178,6 +196,7 @@ def main():
             args.binary_dir,
             args.version,
             use_dawn_agility_sdk=args.use_dawn_agility_sdk,
+            platform_tag=args.platform_tag,
         )
         build_wheel(staging_dir, wheel_dir)
         auditwheel_repair(wheel_dir)

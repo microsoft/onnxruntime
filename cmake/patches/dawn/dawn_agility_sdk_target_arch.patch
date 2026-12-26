@@ -1,0 +1,22 @@
+diff --git a/third_party/agility-sdk/CMakeLists.txt b/third_party/agility-sdk/CMakeLists.txt
+--- a/third_party/agility-sdk/CMakeLists.txt
++++ b/third_party/agility-sdk/CMakeLists.txt
+@@ -36,8 +36,16 @@ target_compile_definitions(agility-sdk INTERFACE
+     DAWN_USE_AGILITY_SDK
+ )
+ 
+-# Determine the architecture-specific DLL source directory
+-if (CMAKE_SYSTEM_PROCESSOR MATCHES "ARM64|arm64|aarch64")
++# Determine the architecture-specific DLL source directory.
++# With Visual Studio generators, CMAKE_SYSTEM_PROCESSOR is the host processor even when the build targets another
++# architecture (e.g. -A ARM64 on an x64 host), so prefer the compiler's target architecture when it is known.
++if (CMAKE_CXX_COMPILER_ARCHITECTURE_ID)
++    set(_agility_sdk_target_arch "${CMAKE_CXX_COMPILER_ARCHITECTURE_ID}")
++else()
++    set(_agility_sdk_target_arch "${CMAKE_SYSTEM_PROCESSOR}")
++endif()
++# Match ARM64 exactly: an ARM64EC process loads x64 DLLs.
++if (_agility_sdk_target_arch MATCHES "^(ARM64|arm64|aarch64)$")
+     set(_agility_sdk_bin_dir "${CMAKE_CURRENT_SOURCE_DIR}/src/build/native/bin/arm64")
+ elseif (CMAKE_SIZEOF_VOID_P EQUAL 4)
+     set(_agility_sdk_bin_dir "${CMAKE_CURRENT_SOURCE_DIR}/src/build/native/bin/win32")
