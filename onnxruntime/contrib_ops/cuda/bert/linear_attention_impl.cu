@@ -99,6 +99,7 @@ __device__ __forceinline__ LinearAttentionReadoutHeads GetLinearAttentionReadout
 // Shared memory layout (dynamic):
 //   float S_smem[d_k * d_v]              — recurrent state matrix (fp32)
 //   float s_scratch[max(d_k, d_v)]       — broadcast/retrieval/delta buffer
+//   float s_exp_g[1]                     — scalar per-head decay broadcast slot
 //
 // State is stored as type T in global memory but computed in fp32 in shared
 // memory for numerical stability.
@@ -146,9 +147,10 @@ __global__ void LinearAttentionRecurrentKernel(
 
   // Shared memory layout
   extern __shared__ float smem[];
-  float* S_smem = smem;                       // [d_k * d_v]
-  float* k_buf = smem + d_k * d_v;            // [d_k]
-  float* s_scratch = smem + d_k * d_v + d_k;  // [max(d_k, d_v)]
+  float* S_smem = smem;                                  // [d_k * d_v]
+  float* k_buf = smem + d_k * d_v;                       // [d_k]
+  float* s_scratch = smem + d_k * d_v + d_k;             // [max(d_k, d_v)]
+  float* s_exp_g = s_scratch + (d_k > d_v ? d_k : d_v);  // [1]
 
   // Load state from global memory (type T) into shared memory (fp32)
   for (int idx = tid; idx < d_k * d_v; idx += num_threads) {
@@ -175,11 +177,11 @@ __global__ void LinearAttentionRecurrentKernel(
       }
       if (tid == 0) {
         int g_offset = ((int64_t)b * seq_len + t) * kv_num_heads + h_kv;
-        s_scratch[0] = expf(to_float(decay[g_offset]));
+        *s_exp_g = expf(to_float(decay[g_offset]));
       }
       __syncthreads();
 
-      fused_exp_g = s_scratch[0];
+      fused_exp_g = *s_exp_g;
 
       if (tid < d_v) {
         float acc = 0.0f;
@@ -198,7 +200,7 @@ __global__ void LinearAttentionRecurrentKernel(
         if (!decay_per_key_dim) {
           if (tid == 0) {
             int g_offset = ((int64_t)b * seq_len + t) * kv_num_heads + h_kv;
-            s_scratch[0] = expf(to_float(decay[g_offset]));
+            *s_exp_g = expf(to_float(decay[g_offset]));
           }
           __syncthreads();
         }
@@ -208,7 +210,7 @@ __global__ void LinearAttentionRecurrentKernel(
             int g_offset = ((int64_t)b * seq_len + t) * (kv_num_heads * d_k) + h_kv * d_k + tid;
             exp_g = expf(to_float(decay[g_offset]));
           } else {
-            exp_g = s_scratch[0];
+            exp_g = *s_exp_g;
           }
           for (int j = 0; j < d_v; ++j) {
             S_smem[tid * d_v + j] *= exp_g;
@@ -400,10 +402,13 @@ __global__ void LinearAttentionRecurrentKernelFixedShape(
   //   S_smem[DK * DV]             — recurrent state matrix (fp32)
   //   k_buf[DK]                   — persistent key broadcast buffer
   //   s_scratch[max(DK, DV)]      — general scratch (retrieval, delta, query broadcast)
+  //   s_exp_g[1]                  — scalar per-head decay broadcast slot
+  constexpr int max_dim = (DK > DV) ? DK : DV;
   extern __shared__ float smem[];
   float* S_smem = smem;                    // [DK * DV]
   float* k_buf = smem + DK * DV;           // [DK]
   float* s_scratch = smem + DK * DV + DK;  // [max(DK, DV)]
+  float* s_exp_g = s_scratch + max_dim;    // [1]
 
   // Load state from global memory (type T) into shared memory (fp32) — vectorized
   if constexpr (sizeof(T) == 2 && DV % 2 == 0) {
@@ -458,11 +463,11 @@ __global__ void LinearAttentionRecurrentKernelFixedShape(
         k_buf[tid] = kt_val;
       }
       if (tid == 0) {
-        s_scratch[0] = expf(to_float(decay[bt * kv_num_heads + h_kv]));
+        *s_exp_g = expf(to_float(decay[bt * kv_num_heads + h_kv]));
       }
       __syncthreads();
 
-      fused_exp_g = s_scratch[0];
+      fused_exp_g = *s_exp_g;
 
       // Retrieval on old state, pre-scaled by exp_g
       if (tid < DV) {
@@ -511,7 +516,7 @@ __global__ void LinearAttentionRecurrentKernelFixedShape(
       if (needs_decay) {
         if (!decay_per_key_dim) {
           if (tid == 0) {
-            s_scratch[0] = expf(to_float(decay[bt * kv_num_heads + h_kv]));
+            *s_exp_g = expf(to_float(decay[bt * kv_num_heads + h_kv]));
           }
           __syncthreads();
         }
@@ -520,7 +525,7 @@ __global__ void LinearAttentionRecurrentKernelFixedShape(
           if (decay_per_key_dim) {
             exp_g = expf(to_float(decay[bt * kv_dk_hidden + h_kv * DK + tid]));
           } else {
-            exp_g = s_scratch[0];
+            exp_g = *s_exp_g;
           }
           float4* row = reinterpret_cast<float4*>(S_smem + tid * DV);
 #pragma unroll
@@ -1316,7 +1321,7 @@ Status LaunchLinearAttentionKernel(
   const bool recurrent_grid_underfills_gpu =
       static_cast<int64_t>(batch_size) * kv_num_heads < multiprocessor_count;
   const size_t recurrent_smem_size =
-      (static_cast<size_t>(d_k) * d_v + d_k + std::max(d_k, d_v)) * sizeof(float);
+      (static_cast<size_t>(d_k) * d_v + d_k + std::max(d_k, d_v) + 1) * sizeof(float);
   const bool recurrent_smem_exceeds_device = recurrent_smem_size > max_shared_memory_per_block;
   // Only the v2 (column-per-thread) kernel below has been validated at prefill lengths, so the
   // occupancy and shared-memory overrides are limited to the shapes it accepts; everything else
@@ -1421,8 +1426,8 @@ Status LaunchLinearAttentionKernel(
     constexpr int DK = decltype(dk_tag)::value;
     constexpr int DV = decltype(dv_tag)::value;
     constexpr int max_dim = (DK > DV) ? DK : DV;
-    // Layout: S_smem[DK*DV] + k_buf[DK] + s_scratch[max(DK,DV)]
-    const size_t fixed_smem_size = (static_cast<size_t>(DK) * DV + DK + max_dim) * sizeof(float);
+    // Layout: S_smem[DK*DV] + k_buf[DK] + s_scratch[max(DK,DV)] + s_exp_g[1]
+    const size_t fixed_smem_size = (static_cast<size_t>(DK) * DV + DK + max_dim + 1) * sizeof(float);
     const dim3 fixed_block(max_dim, 1, 1);
 
     if (fixed_smem_size > 48 * 1024) {
@@ -1468,7 +1473,7 @@ Status LaunchLinearAttentionKernel(
   }
   const dim3 block(threads, 1, 1);
 
-  // Shared memory: state[d_k*d_v] + k_buf[d_k] + scratch[max(d_k,d_v)]
+  // Shared memory: state[d_k*d_v] + k_buf[d_k] + scratch[max(d_k,d_v)] + s_exp_g[1]
   const size_t smem_size = recurrent_smem_size;
 
   // Request extended shared memory if needed (default limit is 48 KB)
