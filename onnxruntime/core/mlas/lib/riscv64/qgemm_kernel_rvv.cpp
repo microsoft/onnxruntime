@@ -180,13 +180,13 @@ MlasGemmQuantCopyPackA<MLAS_GEMM_QUANT_KERNEL_RVV>(
         size_t k = 0;
         size_t vl;
 
-        /* Vectorized sum + copy. Initialize the full m4 accumulator with
-         * vsetvlmax so the unused tail lanes are well-defined zeros before
-         * the (smaller) per-iteration vl is used to add into them. Without
-         * this, vredsum below would fold uninitialized lanes into the
-         * row sum.
+        /* Vectorized sum + copy. Each chunk is reduced on its own with a
+         * widening reduction (vwredsumu, u16 -> u32) at the chunk's vl, so
+         * no vector accumulator is carried across iterations and nothing
+         * depends on lanes at or beyond vl. A hoisted e32m4 accumulator
+         * zeroed with vsetvlmax is miscompiled by GCC 14 (it is zeroed
+         * under an e8m1 vtype, leaving most of its lanes uninitialized).
          */
-        vint32m4_t vacc = __riscv_vmv_v_x_i32m4(0, __riscv_vsetvlmax_e32m4());
         for (k = 0; k < CountK; ) {
             vl = __riscv_vsetvl_e8m1(CountK - k);
             vuint8m1_t va = __riscv_vle8_v_u8m1(A + k, vl);
@@ -195,17 +195,12 @@ MlasGemmQuantCopyPackA<MLAS_GEMM_QUANT_KERNEL_RVV>(
             }
             __riscv_vse8_v_u8m1(D + k, va, vl);
 
-            /* Widen to u16, then to u32, accumulate sum */
+            /* Widen to u16, reduce the chunk into a u32 scalar, accumulate */
             vuint16m2_t va16 = __riscv_vzext_vf2_u16m2(va, vl);
-            vuint32m4_t va32 = __riscv_vzext_vf2_u32m4(va16, vl);
-            vacc = __riscv_vadd_vv_i32m4(vacc, __riscv_vreinterpret_v_u32m4_i32m4(va32), vl);
+            vuint32m1_t vs = __riscv_vwredsumu_vs_u16m2_u32m1(va16, __riscv_vmv_s_x_u32m1(0, 1), vl);
+            RowSum += (int32_t)__riscv_vmv_x_s_u32m1_u32(vs);
             k += vl;
         }
-
-        /* Horizontal sum reduction */
-        vint32m1_t vsum = __riscv_vmv_v_x_i32m1(0, 1);
-        vsum = __riscv_vredsum_vs_i32m4_i32m1(vacc, vsum, __riscv_vsetvl_e32m4(CountK));
-        RowSum = __riscv_vmv_x_s_i32m1_i32(vsum);
 
         /* Zero-pad remaining */
         for (size_t p = CountK; p < AlignedCountK; p++) {
@@ -249,11 +244,10 @@ MlasGemmQuantCopyPackB<MLAS_GEMM_QUANT_KERNEL_RVV>(
         int32_t ColSum = 0;
 
         /* RVV strided load: gather column from row-major matrix.
-         * Initialize the m4 column-sum accumulator across the full vlmax
-         * so vredsum below sees zero in tail lanes (see RowSum comment).
+         * The column sum is reduced per chunk, without a vector
+         * accumulator carried across iterations (see RowSum comment).
          */
         size_t k = 0;
-        vint32m4_t vsum = __riscv_vmv_v_x_i32m4(0, __riscv_vsetvlmax_e32m4());
 
         while (k < CountK) {
             size_t vl = __riscv_vsetvl_e8m1(CountK - k);
@@ -264,17 +258,12 @@ MlasGemmQuantCopyPackB<MLAS_GEMM_QUANT_KERNEL_RVV>(
             }
             /* Contiguous store to packed output */
             __riscv_vse8_v_u8m1(D + k, vb, vl);
-            /* Accumulate column sum: widen u8→u16→u32 and add */
+            /* Accumulate column sum: widen u8→u16, reduce the chunk into a u32 scalar */
             vuint16m2_t vb16 = __riscv_vzext_vf2_u16m2(vb, vl);
-            vuint32m4_t vb32 = __riscv_vzext_vf2_u32m4(vb16, vl);
-            vsum = __riscv_vadd_vv_i32m4(vsum, __riscv_vreinterpret_v_u32m4_i32m4(vb32), vl);
+            vuint32m1_t vs = __riscv_vwredsumu_vs_u16m2_u32m1(vb16, __riscv_vmv_s_x_u32m1(0, 1), vl);
+            ColSum += (int32_t)__riscv_vmv_x_s_u32m1_u32(vs);
             k += vl;
         }
-
-        /* Horizontal sum */
-        vint32m1_t vzero = __riscv_vmv_v_x_i32m1(0, 1);
-        ColSum = __riscv_vmv_x_s_i32m1_i32(
-            __riscv_vredsum_vs_i32m4_i32m1(vsum, vzero, __riscv_vsetvl_e32m4(CountK)));
 
         /* Zero-pad remaining */
         for (size_t p = CountK; p < AlignedCountK; p++) {
