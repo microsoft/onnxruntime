@@ -973,9 +973,8 @@ class OnnxModel:
             allow_remove_graph_inputs (bool): allow remove graph inputs.
         """
 
-        keep_outputs = [output.name for output in self.model.graph.output] if outputs is None else outputs
+        keep_outputs = [output.name for output in self.model.graph.output] if outputs is None else list(outputs)
 
-        input_name_to_nodes_for_main_graph = self.input_name_to_nodes(exclude_subgraphs=True)
         # Only nodes of the main graph are pruned. An If node may share its output names with nodes in its branches.
         output_name_to_node = self.output_name_to_node(exclude_subgraphs=True)
 
@@ -994,17 +993,15 @@ class OnnxModel:
                 logger.debug("Skip prune_graph since graph has subgraph")
                 return
 
-            # For graphs with subgraphs, add dangling outputs from parent graph nodes to list of outputs to keep
+            # For graphs with subgraphs, add parent graph outputs read by a subgraph to list of outputs to keep
             for node in self.model.graph.node:
-                # TODO: This for-loop logic currently assumes that Loop/Scan/If nodes will not be
-                # pruned because their subgraphs are needed for computations. This might not be
-                # true in all cases.
-                if node in subgraph_nodes:
-                    continue
+                # TODO: This keeps the outputs read by the subgraphs of every Loop/Scan/If node, even if
+                # that node is pruned.
 
-                # Check if node output is an input of a subgraph node and not an input to a node in the main graph
+                # Check if node output is an input of a subgraph node. It may also be an input to a node in the main
+                # graph, but that node could be pruned.
                 for output in node.output:
-                    if output in subgraph_nodes_inputs and output not in input_name_to_nodes_for_main_graph:
+                    if output in subgraph_nodes_inputs:
                         keep_outputs += [output]
 
         # Keep track of nodes to keep. The key is first output of node, and the value is the node.
