@@ -200,21 +200,24 @@ static bool KeepsReducedDims(const Node& reduce_mean_node) {
   return keepdims == nullptr || keepdims->i() == 1;
 }
 
-// Broadcasting a single-element constant with more dimensions than X raises the output rank. The fused node keeps
-// the rank of X.
-static bool PreservesRank(const Graph& graph, const NodeArg& constant, const NodeArg& x) {
-  const auto* x_shape = x.Shape();
-  const int x_rank = x_shape != nullptr ? std::max(x_shape->dim_size(), 1) : 1;
-  if (const auto* constant_shape = constant.Shape(); constant_shape != nullptr) {
-    return constant_shape->dim_size() <= x_rank;
+// The output of a Cast may not have an inferred shape yet. It has the shape of the Cast input.
+static const ONNX_NAMESPACE::TensorShapeProto* GetShapeThroughCast(const Graph& graph, const NodeArg& arg) {
+  if (arg.Shape() != nullptr) {
+    return arg.Shape();
   }
-  // The output of a Cast may not have an inferred shape yet. It has the rank of the Cast input.
-  const Node* producer = graph.GetProducerNode(constant.Name());
+  const Node* producer = graph.GetProducerNode(arg.Name());
   const bool is_cast = producer != nullptr && graph_utils::IsSupportedOptypeVersionAndDomain(
                                                   *producer, "Cast", {9, 13, 19, 21, 23, 24, 25, 28});
-  const NodeArg& source = is_cast ? *producer->InputDefs()[0] : constant;
-  const auto* tensor = graph_utils::GetConstantInitializer(graph, source.Name());
-  return tensor != nullptr && tensor->dims_size() <= x_rank;
+  return is_cast ? producer->InputDefs()[0]->Shape() : nullptr;
+}
+
+// Broadcasting a single-element constant with more dimensions than X raises the output rank. The fused node keeps
+// the rank of X, which must not be a scalar.
+static bool PreservesRank(const Graph& graph, const NodeArg& constant, const NodeArg& x) {
+  const auto* constant_shape = GetShapeThroughCast(graph, constant);
+  const auto* x_shape = GetShapeThroughCast(graph, x);
+  const int x_rank = x_shape != nullptr ? x_shape->dim_size() : 1;
+  return constant_shape != nullptr && x_rank > 0 && constant_shape->dim_size() <= x_rank;
 }
 
 /**
@@ -546,7 +549,7 @@ Status LayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_level,
       continue;
     }
 
-    auto input_shape = reduce_mean_node.MutableInputDefs()[0]->Shape();
+    const auto* input_shape = GetShapeThroughCast(graph, *reduce_mean_node.InputDefs()[0]);
     auto rank = input_shape ? input_shape->dim().size() : -1;
     if (!CheckAxesOnReduceMean(axes_values, rank) ||
         !CheckAxesOnReduceMean(axes2_values, rank) ||
@@ -905,7 +908,7 @@ Status SimplifiedLayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int gr
           element_type != scale_type->tensor_type().elem_type()) {
         continue;
       }
-      const auto* x_shape = x_input->Shape();
+      const auto* x_shape = GetShapeThroughCast(graph, *x_input);
       const auto* scale_shape = scale->Shape();
       if (x_shape == nullptr || x_shape->dim_size() == 0 || scale_shape == nullptr ||
           scale_shape->dim_size() != 1) {

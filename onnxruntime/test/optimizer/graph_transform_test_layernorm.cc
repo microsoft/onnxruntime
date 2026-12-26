@@ -773,6 +773,7 @@ struct SimplifiedLayerNormVariant {
   std::vector<int64_t> epsilon_shape;
   bool cast_constants_without_shape = false;
   bool scalar_input = false;
+  bool cast_input_without_shape = false;
 };
 
 static void TestSimplifiedLayerNormVariant(const SimplifiedLayerNormVariant& variant, bool expect_fusion,
@@ -782,12 +783,20 @@ static void TestSimplifiedLayerNormVariant(const SimplifiedLayerNormVariant& var
                                            ", exponent_rank=", variant.exponent_shape.size(),
                                            ", epsilon_rank=", variant.epsilon_shape.size(),
                                            ", cast_constants_without_shape=", variant.cast_constants_without_shape,
-                                           ", scalar_input=", variant.scalar_input));
+                                           ", scalar_input=", variant.scalar_input,
+                                           ", cast_input_without_shape=", variant.cast_input_without_shape));
     auto build = [&](ModelTestBuilder& builder) {
       const auto hidden_size = static_cast<size_t>(variant.hidden_size);
-      auto* input = variant.scalar_input
-                        ? builder.MakeInput<float>({}, {1.0f})
-                        : builder.MakeInput<float>({2, variant.hidden_size}, std::vector<float>(2 * hidden_size, 1.0f));
+      NodeArg* input = nullptr;
+      if (variant.scalar_input) {
+        input = builder.MakeInput<float>({}, {1.0f});
+      } else if (variant.cast_input_without_shape) {
+        auto* source = builder.MakeInput<int32_t>({2, variant.hidden_size}, std::vector<int32_t>(2 * hidden_size, 1));
+        input = builder.MakeIntermediate();
+        builder.AddNode("Cast", {source}, {input}).AddAttribute("to", static_cast<int64_t>(TensorProto_DataType_FLOAT));
+      } else {
+        input = builder.MakeInput<float>({2, variant.hidden_size}, std::vector<float>(2 * hidden_size, 1.0f));
+      }
       auto* scale = builder.MakeInitializer<float>({variant.hidden_size}, std::vector<float>(hidden_size, 1.0f));
       auto make_constant = [&](const std::vector<int64_t>& shape, float value) {
         if (!variant.cast_constants_without_shape) return builder.MakeInitializer<float>(shape, {value});
@@ -842,6 +851,8 @@ TEST_F(GraphTransformationTests, SimplifiedLayerNormFusionPreservesRank) {
     TestSimplifiedLayerNormVariant({4, {1, 1}, {1, 1, 1}, cast}, false, *logger_);
     TestSimplifiedLayerNormVariant({4, {1, 1, 1}, {1, 1, 1}, cast}, false, *logger_);
   }
+  TestSimplifiedLayerNormVariant({4, {1, 1}, {1, 1}, false, false, true}, true, *logger_);
+  TestSimplifiedLayerNormVariant({4, {1, 1, 1}, {}, false, false, true}, false, *logger_);
 }
 
 TEST_F(GraphTransformationTests, SimplifiedLayerNormFusionRejectsZeroSizedDimension) {
@@ -850,6 +861,7 @@ TEST_F(GraphTransformationTests, SimplifiedLayerNormFusionRejectsZeroSizedDimens
 
 TEST_F(GraphTransformationTests, SimplifiedLayerNormFusionRejectsScalarInput) {
   TestSimplifiedLayerNormVariant({1, {}, {}, false, true}, false, *logger_);
+  TestSimplifiedLayerNormVariant({1, {1}, {}, false, true}, false, *logger_);
 }
 
 TEST_F(GraphTransformationTests, SimplifiedLayerNormFusionRequiresKeepdims) {
