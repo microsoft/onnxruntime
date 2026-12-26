@@ -42,6 +42,10 @@ static inline int32_t DivUp(int32_t m, int32_t n) {
 
 int32_t FindMaxDivisor(int32_t n, int32_t max_allowed_divisor);
 
+// The number of equal blocks hw is split into, which is also the number of partial statistics per group. The
+// parameters and the workspace size both use it, so they cannot disagree.
+int32_t GetGroupNormBlocksPerHw(int32_t hw);
+
 int GetChannelsPerBlock(int num_channels, int num_groups);
 
 template <typename T>
@@ -67,8 +71,12 @@ struct GroupNormNHWCParams {
   // The beta term to add in GN.
   float const* beta;
 
-  // The temporary buffer to do the global parallel reduction. Shape is (n, 2, g), where g is number of groups.
-  float* group_sum_buffer;
+  // Per (instance, group, hw block) count, anchor, mean offset and M2 written by the sum kernel.
+  // Shape is (n, g, blocks_per_hw, 4).
+  float4* group_partials;
+
+  // Per (instance, group) anchor, mean offset and variance merged from the partials. Shape is (n, g, 4).
+  float4* group_stats;
 
   // The number of instances in the batch.
   int32_t n;
@@ -94,6 +102,9 @@ struct GroupNormNHWCParams {
   // Number of activations per block
   int32_t hw_per_block;
 
+  // Number of blocks along hw, which is also the number of partials per group.
+  int32_t blocks_per_hw;
+
   // Number of channels per block in the C dimension.
   int32_t channels_per_block;
 
@@ -102,8 +113,6 @@ struct GroupNormNHWCParams {
 
   // The precomputed stride between instances.
   int32_t hwc;
-  // The inverse of hw*channels_per_group to compute mean of a group.
-  float inv_hw_channels_per_group;
   // The precomputed number of groups per block.
   int32_t groups_per_block;
 
@@ -151,7 +160,6 @@ struct GroupNormNHWCParams {
     this->bias = bias;
     this->gamma = gamma;
     this->beta = beta;
-    this->group_sum_buffer = workspace;
     this->n = batch_size;
     this->h = height;
     this->w = width;
@@ -162,14 +170,17 @@ struct GroupNormNHWCParams {
     // This will allocate as many blocks as possible to partition HW.
     // For Stable Diffusion, latent hw is 4K ~ 16K. This will allocate 1024 blocks, and each handles 4~16 hw.
     // TODO: tune this logic to find proper blocks when hw is small.
-    constexpr int32_t max_blocks_per_hw = 1024;
-    const int32_t blocks_per_hw = FindMaxDivisor(this->hw, max_blocks_per_hw);
+    const int32_t blocks_per_hw = GetGroupNormBlocksPerHw(this->hw);
     this->hw_per_block = DivUp(this->hw, blocks_per_hw);
+    this->blocks_per_hw = DivUp(this->hw, this->hw_per_block);
+
+    // The layout has to match GetGroupNormWorkspaceSizeInBytes.
+    this->group_partials = reinterpret_cast<float4*>(workspace);
+    this->group_stats = this->group_partials + static_cast<int64_t>(batch_size) * num_groups * this->blocks_per_hw;
 
     this->channels_per_block = channels_per_block;
     this->channels_per_group = channels_per_group_in;
     this->hwc = this->hw * this->c;
-    this->inv_hw_channels_per_group = 1.F / (float)(this->hw * this->channels_per_group);
     this->groups_per_block = channels_per_block / this->channels_per_group;
     this->epsilon = epsilon;
     this->broadcast_skip = broadcast_skip;
