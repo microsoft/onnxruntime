@@ -601,10 +601,11 @@ static std::optional<Level1MemoryEstimate> EstimateMatMulNBitsMemoryImpl(
       return onnxruntime::llm::kernels::weight_only::ComputeWeightOnlyGemmProfilerScratchSize(
           profile_bucket_m, SafeInt<size_t>(packed_n), SafeInt<size_t>(K), SafeInt<int>(nbits),
           SafeInt<size_t>(block_size), *profiler_runner_workspace,
-          profile_bucket_m == 1 && nbits == 4 && block_size == 32 && !has_bias && !has_zero_points &&
-                  weight_prepacked != kMatMulNBitsWeightPrepackedSm90
-              ? static_cast<size_t>(device_prop.l2CacheSize)
-              : 0);
+          onnxruntime::llm::kernels::weight_only::GetProfilerStreamingL2Bytes(
+              profile_bucket_m, SafeInt<int>(nbits),
+              block_size == 32 && !has_bias && !has_zero_points &&
+                  weight_prepacked != kMatMulNBitsWeightPrepackedSm90,
+              /*has_int8_tensor_core_gemv=*/true, static_cast<size_t>(device_prop.l2CacheSize)));
     };
 
     const auto constructor_profile_scratch = [&]() -> std::optional<size_t> {
@@ -651,55 +652,50 @@ static std::optional<Level1MemoryEstimate> EstimateMatMulNBitsMemoryImpl(
               device_prop.multiProcessorCount);
     }
 
-    std::optional<int> lazy_profile_m;
+    // The M buckets that a run can still profile.
+    std::vector<int> lazy_profile_m;
+    const auto initial_profile_m =
+        WeightOnlyGroupwiseQuantGemmPluginProfiler::GetInitialProfileMBuckets(1, constructor_profile_max_m, profile_m);
+    const auto initially_profiled = [&initial_profile_m](int64_t rows) {
+      return std::find(initial_profile_m.begin(), initial_profile_m.end(), rows) != initial_profile_m.end();
+    };
+    const auto add_missing_buckets = [&](int maximum_profile_m) {
+      for (int candidate_m = 1; candidate_m <= maximum_profile_m; candidate_m *= 2) {
+        if (!initially_profiled(candidate_m)) {
+          lazy_profile_m.push_back(candidate_m);
+        }
+      }
+    };
     if (!m.has_value() && !maximum_runtime_rows.has_value()) {
       // A dynamic M can request any rounded bucket at runtime.
-      lazy_profile_m = onnxruntime::llm::kernels::weight_only::kMaxProfileM;
+      add_missing_buckets(onnxruntime::llm::kernels::weight_only::kMaxProfileM);
     } else if (maximum_runtime_rows.value_or(0) > 0) {
-      const auto initial_profile_m =
-          WeightOnlyGroupwiseQuantGemmPluginProfiler::GetInitialProfileMBuckets(
-              1, constructor_profile_max_m, profile_m);
+      const int runtime_profile_m =
+          onnxruntime::llm::kernels::weight_only::RoundUpProfileM(
+              SafeInt<int>(*maximum_runtime_rows),
+              onnxruntime::llm::kernels::weight_only::kMaxProfileM);
       const bool rows_are_upper_bound =
           options.input_shape_is_upper_bound ||
           !m.has_value() ||
           *maximum_runtime_rows != *m;
       if (rows_are_upper_bound) {
-        const int maximum_runtime_profile_m =
-            onnxruntime::llm::kernels::weight_only::RoundUpProfileM(
-                SafeInt<int>(*maximum_runtime_rows),
-                onnxruntime::llm::kernels::weight_only::kMaxProfileM);
-        // M=1 is always profiled at construction. Scratch for the remaining
-        // buckets is nondecreasing in M, so retain the largest missing bucket.
-        for (int candidate_m = 1; candidate_m <= maximum_runtime_profile_m; candidate_m *= 2) {
-          if (std::find(initial_profile_m.begin(), initial_profile_m.end(), candidate_m) ==
-              initial_profile_m.end()) {
-            lazy_profile_m = candidate_m;
-          }
-          if (candidate_m == maximum_runtime_profile_m) {
-            break;
-          }
-        }
-      } else {
-        const int runtime_profile_m =
-            onnxruntime::llm::kernels::weight_only::RoundUpProfileM(
-                SafeInt<int>(*maximum_runtime_rows),
-                onnxruntime::llm::kernels::weight_only::kMaxProfileM);
-        const bool initially_profiled =
-            std::find(initial_profile_m.begin(), initial_profile_m.end(),
-                      *maximum_runtime_rows) != initial_profile_m.end() ||
-            std::find(initial_profile_m.begin(), initial_profile_m.end(), runtime_profile_m) != initial_profile_m.end();
-        if (!initially_profiled) {
-          lazy_profile_m = runtime_profile_m;
-        }
+        add_missing_buckets(runtime_profile_m);
+      } else if (!initially_profiled(*maximum_runtime_rows) && !initially_profiled(runtime_profile_m)) {
+        lazy_profile_m.push_back(runtime_profile_m);
       }
     }
 
-    if (lazy_profile_m.has_value()) {
-      const auto lazy_profile_scratch = compute_profiler_scratch(*lazy_profile_m);
-      if (!lazy_profile_scratch.has_value()) {
-        return std::nullopt;
+    if (!lazy_profile_m.empty()) {
+      // The scratch does not grow with M: small buckets time rotating copies of the weights.
+      size_t lazy_profile_scratch = 0;
+      for (const int profile_bucket_m : lazy_profile_m) {
+        const auto scratch = compute_profiler_scratch(profile_bucket_m);
+        if (!scratch.has_value()) {
+          return std::nullopt;
+        }
+        lazy_profile_scratch = std::max(lazy_profile_scratch, *scratch);
       }
-      SafeInt<size_t> runtime_preparation_peak = *lazy_profile_scratch;
+      SafeInt<size_t> runtime_preparation_peak = lazy_profile_scratch;
       const bool can_chunk =
           m_chunk_size > 0 &&
           (!m.has_value() ||
