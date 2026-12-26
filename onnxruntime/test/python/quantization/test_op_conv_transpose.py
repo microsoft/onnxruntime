@@ -9,14 +9,15 @@
 Tests quantization of ConvTranspose operator.
 """
 
+import tempfile
 import unittest
+from pathlib import Path
 
 import numpy as np
 import onnx
 from onnx import TensorProto, helper
-from op_test_utils import TestDataFeeds, check_model_correctness, check_op_type_count, check_qtype_by_node_type
-
 from onnxruntime.quantization import QuantFormat, QuantType, quantize_static
+from op_test_utils import TestDataFeeds, check_model_correctness, check_op_type_count, check_qtype_by_node_type
 
 
 class TestOpConvTranspose(unittest.TestCase):
@@ -176,6 +177,100 @@ class TestOpConvTranspose(unittest.TestCase):
 
     def test_quantize_conv_transpose_s8s8_fp16(self):
         self.quantize_conv_transpose_s8s8(TensorProto.FLOAT16, 19, 9)
+
+    def test_quantize_conv_transpose_depthwise_per_channel(self):
+        # Regression test for issue #34512: for a depthwise ConvTranspose (group == C_in == C_out,
+        # weight [C, 1, kH, kW]) the default per-channel axis 1 collapses the weight scales to a
+        # single element, which leaves bias channels 1..C-1 unguarded and lets them saturate to
+        # INT32_MAX. The channel axis must be 0 for the depthwise case, and a regular
+        # (group == 1) ConvTranspose must keep axis 1.
+        def weight_dq_axis_and_scales(model_path):
+            quantized_model = onnx.load(model_path)
+            weight_dq = next(
+                n for n in quantized_model.graph.node if n.op_type == "DequantizeLinear" and "weight" in n.input[0]
+            )
+            axis = next((attr.i for attr in weight_dq.attribute if attr.name == "axis"), None)
+            initializers = {init.name: onnx.numpy_helper.to_array(init) for init in quantized_model.graph.initializer}
+            weight_scale = next(v for k, v in initializers.items() if "weight" in k and k.endswith("scale"))
+            bias_quantized = next(v for k, v in initializers.items() if "bias" in k and "quantized" in k)
+            return axis, weight_scale, bias_quantized
+
+        with tempfile.TemporaryDirectory() as directory:
+            # Depthwise: group=4, weight [4, 1, 1, 1], bias [4] with distinct values.
+            depthwise_model = helper.make_model(
+                helper.make_graph(
+                    [
+                        helper.make_node(
+                            "ConvTranspose", ["input", "weight", "bias"], ["output"], group=4, kernel_shape=[1, 1]
+                        )
+                    ],
+                    "depthwise_conv_transpose",
+                    [helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, 4, 2, 2])],
+                    [helper.make_tensor_value_info("output", TensorProto.FLOAT, [1, 4, 2, 2])],
+                    [
+                        onnx.numpy_helper.from_array(np.full((4, 1, 1, 1), 1e-2, dtype=np.float32), "weight"),
+                        onnx.numpy_helper.from_array(np.array([0.0, 10.0, 20.0, 30.0], dtype=np.float32), "bias"),
+                    ],
+                ),
+                opset_imports=[helper.make_opsetid("", 19)],
+                ir_version=9,
+            )
+            depthwise_fp32_path = str(Path(directory) / "depthwise.onnx")
+            depthwise_qdq_path = str(Path(directory) / "depthwise_qdq.onnx")
+            onnx.save(depthwise_model, depthwise_fp32_path)
+            quantize_static(
+                depthwise_fp32_path,
+                depthwise_qdq_path,
+                TestDataFeeds([{"input": np.full((1, 4, 2, 2), 1e-2, dtype=np.float32)}]),
+                quant_format=QuantFormat.QDQ,
+                per_channel=True,
+                activation_type=QuantType.QUInt8,
+                weight_type=QuantType.QInt8,
+            )
+            axis, weight_scale, bias_quantized = weight_dq_axis_and_scales(depthwise_qdq_path)
+            self.assertEqual(axis, 0)
+            self.assertEqual(weight_scale.size, 4)
+            self.assertTrue(np.all(bias_quantized != np.iinfo(np.int32).max))
+
+            # Verify the reconstructed weights/biases numerically: run the QDQ model against the
+            # FP32 reference (per review of #34512 - the metadata checks above cannot detect
+            # adjusted scales that reconstruct incorrect values).
+            check_model_correctness(
+                self,
+                depthwise_fp32_path,
+                depthwise_qdq_path,
+                {"input": np.full((1, 4, 2, 2), 1e-2, dtype=np.float32)},
+            )
+
+            # Regular (group == 1) ConvTranspose must keep the per-channel axis 1.
+            regular_model = helper.make_model(
+                helper.make_graph(
+                    [helper.make_node("ConvTranspose", ["input", "weight", "bias"], ["output"], kernel_shape=[1, 1])],
+                    "regular_conv_transpose",
+                    [helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, 2, 2, 2])],
+                    [helper.make_tensor_value_info("output", TensorProto.FLOAT, [1, 4, 2, 2])],
+                    [
+                        onnx.numpy_helper.from_array(np.full((2, 4, 1, 1), 1e-2, dtype=np.float32), "weight"),
+                        onnx.numpy_helper.from_array(np.array([0.0, 1.0, 2.0, 3.0], dtype=np.float32), "bias"),
+                    ],
+                ),
+                opset_imports=[helper.make_opsetid("", 19)],
+                ir_version=9,
+            )
+            regular_fp32_path = str(Path(directory) / "regular.onnx")
+            regular_qdq_path = str(Path(directory) / "regular_qdq.onnx")
+            onnx.save(regular_model, regular_fp32_path)
+            quantize_static(
+                regular_fp32_path,
+                regular_qdq_path,
+                TestDataFeeds([{"input": np.full((1, 2, 2, 2), 1e-2, dtype=np.float32)}]),
+                quant_format=QuantFormat.QDQ,
+                per_channel=True,
+                activation_type=QuantType.QUInt8,
+                weight_type=QuantType.QInt8,
+            )
+            axis, _, _ = weight_dq_axis_and_scales(regular_qdq_path)
+            self.assertEqual(axis, 1)
 
 
 if __name__ == "__main__":
