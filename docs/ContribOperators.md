@@ -7212,9 +7212,9 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>C</tt> (optional) : TC</dt>
 <dd>Optional input tensor C. If not specified, the computation is done as if C is a scalar 0. The shape of C should be unidirectional broadcastable to (M, N). Its type is int32_t and must be quantized with zero_point = 0 and scale = alpha / beta * a_scale * b_scale.</dd>
 <dt><tt>y_scale</tt> (optional) : T</dt>
-<dd>Scale of output 'Y'. It is a scalar, which means a per-tensor quantization. It is optional. The output is full precision(float32) if it is not provided. Or the output is quantized.</dd>
+<dd>Optional scalar that divides the output multiplier (alpha * a_scale * b_scale). Defaults to 1 when omitted and does not determine the output type.</dd>
 <dt><tt>y_zero_point</tt> (optional) : TYZ</dt>
-<dd>Zero point tensor for output 'Y'. It is a scalar, which means a per-tensor quantization. It is optional. The output is full precision(float32) if it is not provided. Or the output is quantized.</dd>
+<dd>Optional scalar zero point for output 'Y'. If provided, 'Y' is quantized to the same element type as 'y_zero_point'. If omitted, 'Y' is float32.</dd>
 </dl>
 
 #### Outputs
