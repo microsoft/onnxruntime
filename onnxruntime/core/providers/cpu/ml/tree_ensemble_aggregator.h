@@ -550,7 +550,7 @@ class TreeAggregatorClassifier : public TreeAggregatorSum<InputType, ThresholdTy
       }
     }
     return (pos_weight > 0)
-               ? positive_label_   // positive label
+               ? (class_labels_.size() == 1 ? class_labels_[0] : positive_label_)  // positive label
                : negative_label_;  // negative label
   }
 

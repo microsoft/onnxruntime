@@ -853,5 +853,58 @@ TEST(MLOpTest, TreeEnsembleClassifierBinaryAllPositiveWeightsNone) {
   }
 }
 
+// Regression test for https://github.com/microsoft/onnxruntime/issues/34803.
+// With a single class label, a positive score used to return the fixed
+// positive label 1, which is out of range for string labels and ignores
+// an integer label such as 7.
+TEST(MLOpTest, TreeEnsembleClassifierSingleClassLabel) {
+  std::vector<int64_t> treeids{0, 0, 0};
+  std::vector<int64_t> nodeids{0, 1, 2};
+  std::vector<int64_t> featureids{0, -2, -2};
+  std::vector<float> thresholds{0.5f, -2.0f, -2.0f};
+  std::vector<std::string> modes{"BRANCH_LEQ", "LEAF", "LEAF"};
+  std::vector<int64_t> truenodeids{1, -1, -1};
+  std::vector<int64_t> falsenodeids{2, -1, -1};
+  std::vector<int64_t> class_treeids{0, 0};
+  std::vector<int64_t> class_nodeids{1, 2};
+  std::vector<int64_t> class_ids{0, 0};
+  std::vector<float> class_weights{1.0f, -1.0f};
+
+  auto add_tree_attributes = [&](OpTester& test) {
+    test.AddAttribute("nodes_treeids", treeids);
+    test.AddAttribute("nodes_nodeids", nodeids);
+    test.AddAttribute("nodes_featureids", featureids);
+    test.AddAttribute("nodes_values", thresholds);
+    test.AddAttribute("nodes_modes", modes);
+    test.AddAttribute("nodes_truenodeids", truenodeids);
+    test.AddAttribute("nodes_falsenodeids", falsenodeids);
+    test.AddAttribute("class_treeids", class_treeids);
+    test.AddAttribute("class_nodeids", class_nodeids);
+    test.AddAttribute("class_ids", class_ids);
+    test.AddAttribute("class_weights", class_weights);
+  };
+
+  {
+    OpTester test("TreeEnsembleClassifier", 1, onnxruntime::kMLDomain);
+    add_tree_attributes(test);
+    test.AddAttribute("classlabels_strings", std::vector<std::string>{"yes"});
+    // Both signs return the only label; the positive row used to abort.
+    test.AddInput<float>("X", {2, 1}, {0.0f, 1.0f});
+    test.AddOutput<std::string>("Y", {2}, {"yes", "yes"});
+    test.AddOutput<float>("Z", {2, 1}, {1.0f, -1.0f});
+    test.Run();
+  }
+
+  {
+    OpTester test("TreeEnsembleClassifier", 1, onnxruntime::kMLDomain);
+    add_tree_attributes(test);
+    test.AddAttribute("classlabels_int64s", std::vector<int64_t>{7});
+    test.AddInput<float>("X", {1, 1}, {0.0f});
+    test.AddOutput<int64_t>("Y", {1}, {7});
+    test.AddOutput<float>("Z", {1, 1}, {1.0f});
+    test.Run();
+  }
+}
+
 }  // namespace test
 }  // namespace onnxruntime
