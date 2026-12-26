@@ -436,6 +436,95 @@ TEST_F(GraphTransformationTests, LayerNormFusionPreservesRank) {
   TestLayerNormVariant({1, 1, {1, 1, 1}, {1, 1, 1}}, false);
 }
 
+TEST_F(GraphTransformationTests, LayerNormFusionCastConstantsWithoutShape) {
+  for (const std::vector<int64_t>& constant_shape : {std::vector<int64_t>{}, std::vector<int64_t>{1, 1, 1}}) {
+    SCOPED_TRACE(::onnxruntime::MakeString("constant_rank=", constant_shape.size()));
+    auto build = [&](ModelTestBuilder& builder) {
+      auto* input = builder.MakeInput<float>({2, 2}, {1.0f, 2.0f, 4.0f, 8.0f});
+      auto* scale = builder.MakeInitializer<float>({2}, {1.0f, 3.0f});
+      auto* bias = builder.MakeInitializer<float>({2}, {0.5f, -0.5f});
+      auto make_cast_constant = [&](float value) {
+        auto* output = builder.MakeIntermediate();
+        builder.AddNode("Cast", {builder.MakeInitializer<MLFloat16>(constant_shape, {MLFloat16(value)})}, {output})
+            .AddAttribute("to", static_cast<int64_t>(TensorProto_DataType_FLOAT));
+        return output;
+      };
+      auto* exponent = make_cast_constant(2.0f);
+      auto* epsilon = make_cast_constant(0.125f);
+      auto* mean = builder.MakeIntermediate();
+      auto* centered = builder.MakeIntermediate();
+      auto* squared = builder.MakeIntermediate();
+      auto* variance = builder.MakeIntermediate();
+      auto* variance_epsilon = builder.MakeIntermediate();
+      auto* stddev = builder.MakeIntermediate();
+      auto* normalized = builder.MakeIntermediate();
+      auto* scaled = builder.MakeIntermediate();
+      builder.AddNode("ReduceMean", {input}, {mean}).AddAttribute("axes", std::vector<int64_t>{-1});
+      builder.AddNode("Sub", {input, mean}, {centered});
+      builder.AddNode("Pow", {centered, exponent}, {squared});
+      builder.AddNode("ReduceMean", {squared}, {variance}).AddAttribute("axes", std::vector<int64_t>{-1});
+      builder.AddNode("Add", {variance, epsilon}, {variance_epsilon});
+      builder.AddNode("Sqrt", {variance_epsilon}, {stddev});
+      builder.AddNode("Div", {centered, stddev}, {normalized});
+      builder.AddNode("Mul", {normalized, scale}, {scaled});
+      builder.AddNode("Add", {scaled, bias}, {builder.MakeOutput()});
+    };
+    auto before = [](Graph& graph) {
+      for (auto& node : graph.Nodes()) {
+        node.SetExecutionProviderType(kCpuExecutionProvider);
+        if (node.OpType() == "Cast") node.MutableOutputDefs()[0]->ClearShape();
+      }
+      return Status::OK();
+    };
+    auto after = [&](Graph& graph) {
+      TEST_RETURN_IF_NOT(OpCount(CountOpsInGraph(graph), "LayerNormalization") == (constant_shape.empty() ? 1 : 0));
+      return Status::OK();
+    };
+    ASSERT_STATUS_OK(TestGraphTransformer(build, 17, *logger_, std::make_unique<LayerNormFusion>(),
+                                          TransformerLevel::Level2, 1, before, after));
+  }
+}
+
+TEST_F(GraphTransformationTests, LayerNormFusionsRejectScalarInput) {
+  auto build = [](ModelTestBuilder& builder) {
+    auto* input = builder.MakeInput<float>({}, {2.0f});
+    auto* scale = builder.MakeInitializer<float>({1}, {1.0f});
+    auto* bias = builder.MakeInitializer<float>({1}, {0.5f});
+    auto* exponent = builder.MakeScalarInitializer<float>(2.0f);
+    auto* epsilon = builder.MakeScalarInitializer<float>(0.125f);
+    auto* mean = builder.MakeIntermediate();
+    auto* centered = builder.MakeIntermediate();
+    auto* squared = builder.MakeIntermediate();
+    auto* variance = builder.MakeIntermediate();
+    auto* variance_epsilon = builder.MakeIntermediate();
+    auto* stddev = builder.MakeIntermediate();
+    auto* normalized = builder.MakeIntermediate();
+    auto* scaled = builder.MakeIntermediate();
+    builder.AddNode("ReduceMean", {input}, {mean}).AddAttribute("axes", std::vector<int64_t>{-1});
+    builder.AddNode("Sub", {input, mean}, {centered});
+    builder.AddNode("Pow", {centered, exponent}, {squared});
+    builder.AddNode("ReduceMean", {squared}, {variance}).AddAttribute("axes", std::vector<int64_t>{-1});
+    builder.AddNode("Add", {variance, epsilon}, {variance_epsilon});
+    builder.AddNode("Sqrt", {variance_epsilon}, {stddev});
+    builder.AddNode("Div", {centered, stddev}, {normalized});
+    builder.AddNode("Mul", {normalized, scale}, {scaled});
+    builder.AddNode("Add", {scaled, bias}, {builder.MakeOutput()});
+  };
+  auto before = [](Graph& graph) {
+    for (auto& node : graph.Nodes()) node.SetExecutionProviderType(kCpuExecutionProvider);
+    return Status::OK();
+  };
+  auto after = [](Graph& graph) {
+    TEST_RETURN_IF_NOT(graph.NumberOfNodes() == 9);
+    return Status::OK();
+  };
+  // Opset 11 and later reject the out-of-range axis when the model is loaded.
+  ASSERT_STATUS_OK(TestGraphTransformer(build, 10, *logger_, std::make_unique<LayerNormFusion>(),
+                                        TransformerLevel::Level2, 1, before, after));
+  ASSERT_STATUS_OK(TestGraphTransformer(build, 10, *logger_, std::make_unique<SimplifiedLayerNormFusion>(),
+                                        TransformerLevel::Level2, 1, before, after));
+}
+
 TEST_F(GraphTransformationTests, LayerNormWithCastFusionTest_6) {
   auto build_test_case = [](ModelTestBuilder& builder) {
     BuildLayerNorm(builder, {-2}, {-1});
