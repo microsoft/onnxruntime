@@ -1051,8 +1051,7 @@ Return Value:
         //
         // Hand-written GAS assembly (aarch64/Qgemm{S8S8KernelSmmla,
         // U8X8KernelUmmla}.S): GAS-only, because armasm64 cannot encode i8mm
-        // mnemonics -- and those kernels also use x18, the reserved platform
-        // register, as a matrix-C row pointer. Off Linux the SVE svmmla
+        // mnemonics. Off Linux the SVE svmmla
         // dispatches below cover S8S8, U8S8 and U8U8 from portable frozen
         // machine code, so nothing is lost.
         //
