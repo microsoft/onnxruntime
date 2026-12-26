@@ -11,7 +11,7 @@
 import unittest
 
 from model_loader import get_fusion_test_model, get_test_data_path
-from onnx import TensorProto, load_model
+from onnx import TensorProto, checker, helper, load_model
 from parity_utilities import find_transformers_source
 
 if find_transformers_source():
@@ -56,6 +56,88 @@ class TestModelOptimization(unittest.TestCase):
                     print(f"{op}: {len(onnx_model.get_nodes_by_op_type(op))} expected={counter}")
 
                 self.assertEqual(len(onnx_model.get_nodes_by_op_type(op_type)), count)
+
+    def test_prune_graph_if_output_named_like_branch_output(self):
+        # Merged decoders exported by Optimum use the same names for the outputs of If and of its branches.
+        def make_branch(name, op_type):
+            return helper.make_graph(
+                [helper.make_node(op_type, ["x"], ["logits"])],
+                name,
+                [],
+                [helper.make_tensor_value_info("logits", TensorProto.FLOAT, ["batch", 4])],
+            )
+
+        graph = helper.make_graph(
+            [
+                helper.make_node(
+                    "If",
+                    ["use_cache"],
+                    ["logits"],
+                    then_branch=make_branch("then", "Relu"),
+                    else_branch=make_branch("else", "Neg"),
+                ),
+                helper.make_node("Abs", ["x"], ["unused"]),
+            ],
+            "graph",
+            [
+                helper.make_tensor_value_info("use_cache", TensorProto.BOOL, []),
+                helper.make_tensor_value_info("x", TensorProto.FLOAT, ["batch", 4]),
+            ],
+            [helper.make_tensor_value_info("logits", TensorProto.FLOAT, ["batch", 4])],
+        )
+        model = OnnxModel(helper.make_model(graph))
+
+        model.prune_graph()
+
+        self.assertEqual([node.op_type for node in model.model.graph.node], ["If"])
+        self.assertEqual([i.name for i in model.model.graph.input], ["use_cache", "x"])
+
+    def test_prune_graph_keeps_tensors_read_by_branches(self):
+        def make_if(input_name, output_name):
+            def make_branch(name, op_type):
+                return helper.make_graph(
+                    [helper.make_node(op_type, [input_name], [output_name])],
+                    name,
+                    [],
+                    [helper.make_tensor_value_info(output_name, TensorProto.FLOAT, ["batch", 4])],
+                )
+
+            return helper.make_node(
+                "If",
+                ["cond"],
+                [output_name],
+                then_branch=make_branch("then", "Identity"),
+                else_branch=make_branch("else", "Neg"),
+            )
+
+        # The branches read "hidden" and "middle", which also have a consumer in the main graph that is pruned.
+        graph = helper.make_graph(
+            [
+                helper.make_node("Abs", ["x"], ["hidden"]),
+                helper.make_node("Identity", ["hidden"], ["unused_hidden"]),
+                make_if("hidden", "middle"),
+                helper.make_node("Identity", ["middle"], ["unused_middle"]),
+                make_if("middle", "y"),
+            ],
+            "graph",
+            [
+                helper.make_tensor_value_info("cond", TensorProto.BOOL, []),
+                helper.make_tensor_value_info("x", TensorProto.FLOAT, ["batch", 4]),
+            ],
+            [
+                helper.make_tensor_value_info("y", TensorProto.FLOAT, ["batch", 4]),
+                helper.make_tensor_value_info("hidden", TensorProto.FLOAT, ["batch", 4]),
+            ],
+        )
+        for outputs in (None, ["y"]):
+            with self.subTest(outputs=outputs):
+                model = OnnxModel(helper.make_model(graph))
+
+                model.prune_graph(outputs)
+
+                self.assertEqual([node.op_type for node in model.model.graph.node], ["Abs", "If", "If"])
+                self.assertEqual([o.name for o in model.model.graph.output], outputs or ["y", "hidden"])
+                checker.check_model(model.model)
 
     def test_gpt2_past(self):
         for enable_skip_layer_norm_fusion in [False, True]:
