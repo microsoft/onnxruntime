@@ -98,7 +98,7 @@ class MlasSQNBitGemmTest : public MlasTestBase {
       param.Bias = Bias;
       param.C = C + batch * M * ldc;
       param.ldc = ldc;
-#ifdef MLAS_TARGET_AMD64_IX86
+#if defined(MLAS_TARGET_AMD64_IX86) || defined(MLAS_TARGET_LARCH64)
       if (ComputeType == SQNBIT_CompInt8) {
         param.QuantBDataWorkspace = PackedQuantBDataWorkspace;
       }

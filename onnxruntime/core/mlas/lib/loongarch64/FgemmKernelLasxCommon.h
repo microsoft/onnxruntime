@@ -212,6 +212,51 @@ Implicit Arguments:
 
 .Lstore_exit\@:
     .endm
+
+    .macro load_n  dst, num, src, offset
+    slli.d  $s2, \num\(), (LFgemmElementShift - 2)
+    add.d   $t3, \src\(), \offset\()
+    xvldi   \dst\(), 0
+    beqz    $s2, .Lload_exit\@
+
+    ld.w    $t4, $t3, 0
+    xvinsgr2vr.w \dst\(), $t4, 0
+    addi.d  $s2, $s2, -1
+    beqz    $s2, .Lload_exit\@
+
+    ld.w    $t4, $t3, 4
+    xvinsgr2vr.w \dst\(), $t4, 1
+    addi.d  $s2, $s2, -1
+    beqz    $s2, .Lload_exit\@
+
+    ld.w    $t4, $t3, 8
+    xvinsgr2vr.w \dst\(), $t4, 2
+    addi.d  $s2, $s2, -1
+    beqz    $s2, .Lload_exit\@
+
+    ld.w    $t4, $t3, 12
+    xvinsgr2vr.w \dst\(), $t4, 3
+    addi.d  $s2, $s2, -1
+    beqz    $s2, .Lload_exit\@
+
+    ld.w    $t4, $t3, 16
+    xvinsgr2vr.w \dst\(), $t4, 4
+    addi.d  $s2, $s2, -1
+    beqz    $s2, .Lload_exit\@
+
+    ld.w    $t4, $t3, 20
+    xvinsgr2vr.w \dst\(), $t4, 5
+    addi.d  $s2, $s2, -1
+    beqz    $s2, .Lload_exit\@
+
+    ld.w    $t4, $t3, 24
+    xvinsgr2vr.w \dst\(), $t4, 6
+    addi.d  $s2, $s2, -1
+    beqz    $s2, .Lload_exit\@
+
+.Lload_exit\@:
+    .endm
+
 /*++
 
 Macro Description:
@@ -379,34 +424,18 @@ Implicit Arguments:
     add.d   $t7, $a0, $s0
 .endif
 
-.if \RowCount\() == 1
-.else
-.endif
-
 .if \RowCount\() > 2
     slli.d  $s0, $t6, 1
     add.d   $t7, $a2, $s0
 .endif
 
-	sub.d	$a5, $zero, $a5
-    la.global	$a0, MlasMaskMoveTableLasx
-	ori	$s0, $r0, LFgemmElementSize
-	mul.d	$s0, $a5, $s0
-    addi.d  $s0, $s0, 8*4
-	xvldx	$xr0, $a0, $s0
 	andi	$s0, $t5, 0xff
 
-	sub.d	$a5, $zero, $a5
-
 	bnez	$s0, .LStoreMasked1xNBlock\@
-        EmitIfCountGE \RowCount\(), 1, "xvld $xr16, $a2, 0"
-        EmitIfCountGE \RowCount\(), 1, "xvand.v $xr8, $xr16, $xr0"
-        EmitIfCountGE \RowCount\(), 2, "xvldx $xr16, $a2, $t6"
-        EmitIfCountGE \RowCount\(), 2, "xvand.v $xr10, $xr16, $xr0"
-        EmitIfCountGE \RowCount\(), 3, "xvld $xr16, $t7, 0"
-        EmitIfCountGE \RowCount\(), 3, "xvand.v $xr12, $xr16, $xr0"
-        EmitIfCountGE \RowCount\(), 4, "xvldx $xr16, $t7, $t6"
-        EmitIfCountGE \RowCount\(), 4, "xvand.v $xr14, $xr16, $xr0"
+        EmitIfCountGE \RowCount\(), 1, "load_n $xr8, $a5, $a2, $zero"
+        EmitIfCountGE \RowCount\(), 2, "load_n $xr10, $a5, $a2, $t6"
+        EmitIfCountGE \RowCount\(), 3, "load_n $xr12, $a5, $t7, $zero"
+        EmitIfCountGE \RowCount\(), 4, "load_n $xr14, $a5, $t7, $t6"
 
         EmitIfCountGE \RowCount\(), 1, "xvfadd $xr9, $xr9, $xr8"
         EmitIfCountGE \RowCount\(), 2, "xvfadd $xr11, $xr11, $xr10"
