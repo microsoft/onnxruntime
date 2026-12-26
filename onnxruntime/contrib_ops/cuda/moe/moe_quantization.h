@@ -244,6 +244,10 @@ class QMoE final : public CudaKernel, public MoEBase, public onnxruntime::moe_of
   // native FP4xFP4 runner (m_moe_runner) and decode/oversized shapes fall back to the fused GEMV
   // and the dense A16 runner respectively, mirroring the MXFP4 (enable_fp4_cutlass_gemm_) split.
   bool enable_nvfp4_cutlass_gemm_ = false;
+  // Run NVFP4 prompts with one kernel per expert tile for FC1, SwiGLU and FC2 (moe_nvfp4_prefill.h) instead of the
+  // grouped GEMM when the shape allows it. Both give the same bits. ORT_ENABLE_NVFP4_FUSED_PREFILL is 1 by default on
+  // SM 12.0 and 0 on SM 12.1, where the kernel has not been measured.
+  bool enable_nvfp4_fused_prefill_ = false;
   // Default-on (set ORT_FP4_SM80_GEMM=0 to disable) port of the INT4 SM80 fused-dequant grouped
   // GEMM to MXFP4 (wfp4a16: e2m1 weight + FP16/BF16 activation). On H200 the native SM90
   // TMA FP4 path is ~50x slower than vLLM at prefill; routing prefill through the Ampere/SM80

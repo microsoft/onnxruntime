@@ -187,6 +187,7 @@ def create_nvfp4_moe_onnx_graph(
     fc1_bias=None,
     fc2_bias=None,
     weights_prepacked=None,
+    plain_swiglu=False,
 ):
     """Build ONNX model with QMoE operator in NVFP4 mode."""
     inputs = [
@@ -224,9 +225,7 @@ def create_nvfp4_moe_onnx_graph(
             quant_type="nvfp4",
             block_size=block_size,
             swiglu_fusion=1 if use_swiglu else 0,
-            swiglu_limit=7.0,
-            activation_alpha=1.702,
-            activation_beta=1.0,
+            **({} if plain_swiglu else {"swiglu_limit": 7.0, "activation_alpha": 1.702, "activation_beta": 1.0}),
             domain="com.microsoft",
         ),
     ]
@@ -1819,6 +1818,118 @@ def test_nvfp4_compact_routing_and_bias(onnx_dtype, use_swiglu, row_tile_size, d
         use_bias=True,
         router_logits_override=logits,
     )
+
+
+def _check_fused_prefill(capfd, monkeypatch, onnx_dtype, weights_prepacked, num_experts, runs, overflow=False):
+    """The fused kernel rounds where the grouped GEMM path rounds, so the outputs are the same bits. `runs` holds pairs of
+    row count and row tile size. With `overflow`, FC1 of expert 0 gives token 7 gates of -88 and infinite linear parts."""
+    monkeypatch.setenv("ORT_ENABLE_QMOE_KERNEL_DEBUG_INFO", "1")
+    monkeypatch.delenv("ORT_FORCE_DETERMINISTIC_MOE", raising=False)
+    hidden_size, inter_size, top_k = 2048, 512, 8
+    torch_dtype = torch.float16 if onnx_dtype == TensorProto.FLOAT16 else torch.bfloat16
+    generator = torch.Generator(device=device).manual_seed(5)
+
+    def random_bytes(low, high, *shape):
+        return torch.randint(low, high, shape, device=device, dtype=torch.uint8, generator=generator)
+
+    fc1_weights = random_bytes(0, 256, num_experts, hidden_size, inter_size)
+    fc1_block_scales = random_bytes(0x20, 0x48, num_experts, 2 * inter_size, hidden_size // 16)
+    fc1_global_scale = torch.linspace(0.5, 1.5, num_experts) * 1e-2
+    if overflow:
+        # Weights times 512 and block scales: 341 x -1, -1.5 and otherwise -2 with 1 (gate), 6 with 448 (linear part).
+        assert weights_prepacked == 1 and torch_dtype == torch.float16
+        gate = torch.full((hidden_size,), 12, device=device, dtype=torch.uint8)
+        gate[:341] = 10
+        gate[341] = 11
+        rows = fc1_weights[0].view(2 * inter_size, hidden_size // 2)
+        rows[0::2] = gate[0::2] | (gate[1::2] << 4)
+        rows[1::2] = 0x77
+        fc1_block_scales[0, 0::2] = 0x38
+        fc1_block_scales[0, 1::2] = 0x7E
+        fc1_global_scale[0] = 1 / 512
+
+    model = create_nvfp4_moe_onnx_graph(
+        num_tokens="tokens",
+        hidden_size=hidden_size,
+        inter_size=inter_size,
+        num_experts=num_experts,
+        top_k=top_k,
+        onnx_dtype=onnx_dtype,
+        fc1_weights=fc1_weights,
+        fc2_weights=random_bytes(0, 256, num_experts, inter_size, hidden_size // 2),
+        fc1_block_scales=fc1_block_scales,
+        fc1_global_scale=fc1_global_scale,
+        fc2_block_scales=random_bytes(0x20, 0x48, num_experts, hidden_size, inter_size // 16),
+        fc2_global_scale=torch.linspace(1.5, 0.5, num_experts) * 1e-2,
+        use_swiglu=True,
+        weights_prepacked=weights_prepacked,
+        plain_swiglu=True,
+    )
+    max_tokens = max(num_tokens for num_tokens, _ in runs)
+    inputs = torch.randn(max_tokens, hidden_size, device=device, generator=generator)
+    inputs *= torch.exp(torch.randn(max_tokens, 1, device=device, generator=generator))
+    inputs[5] = 0
+    # The slope sends most tokens to the first experts and only a few to the last ones: experts span several tiles, less
+    # than half a tile, or nothing.
+    logits = torch.randn(max_tokens, num_experts, device=device, generator=generator)
+    logits -= torch.linspace(0, 6, num_experts, device=device)
+    if overflow:
+        inputs[7] = 12
+        logits[7, 0] = 20
+    inputs, logits = inputs.to(torch_dtype), logits.to(torch_dtype)
+
+    def run(fused, num_tokens, row_tile_size, input_offset=0):
+        monkeypatch.setenv("ORT_ENABLE_NVFP4_FUSED_PREFILL", "1" if fused else "0")
+        options = onnxruntime.SessionOptions()
+        options.add_session_config_entry("ep.cuda.qmoe_row_tile_size", str(row_tile_size))
+        session = onnxruntime.InferenceSession(
+            model, options, providers=[resolve_cuda_plugin_ep("CUDAExecutionProvider")]
+        )
+        output = torch.zeros(num_tokens, hidden_size, device=device, dtype=torch_dtype)
+        shifted = torch.zeros(num_tokens * hidden_size + input_offset, device=device, dtype=torch_dtype)
+        shifted[input_offset:] = inputs[:num_tokens].flatten()
+        binding = session.io_binding()
+        for name, tensor, pointer in (
+            ("input", inputs[:num_tokens], shifted[input_offset:].data_ptr()),
+            ("router_probs", logits[:num_tokens], logits.data_ptr()),
+        ):
+            binding.bind_input(name, "cuda", 0, onnx_dtype, tensor.shape, pointer)
+        binding.bind_output("output", "cuda", 0, onnx_dtype, output.shape, output.data_ptr())
+        torch.cuda.synchronize()
+        session.run_with_iobinding(binding)
+        binding.synchronize_outputs()
+        route = re.search(r"Route=(\w+)", capfd.readouterr().out).group(1)
+        assert route == ("nvfp4_fused_prefill" if fused and input_offset == 0 else "grouped_moe")
+        return output
+
+    for num_tokens, row_tile_size in runs:
+        fused = run(True, num_tokens, row_tile_size)
+        assert fused.abs().max() > 0 and (overflow or torch.isfinite(fused).all())
+        grouped = run(False, num_tokens, row_tile_size)
+        assert torch.equal(fused.view(torch.int16), grouped.view(torch.int16)), (num_tokens, row_tile_size)
+    # The fused kernel loads 16 bytes of the input at once, so an input at an element offset takes the grouped GEMM.
+    assert torch.equal(run(True, 64, 0, input_offset=2).view(torch.int16), run(False, 64, 0).view(torch.int16))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or not has_fp4_qmoe, reason="CUDA NVFP4 QMoE required")
+@pytest.mark.skipif(_cuda_sm() not in (120, 121), reason="The NVFP4 prompt kernels require SM120 or SM121")
+@pytest.mark.parametrize("onnx_dtype", [TensorProto.FLOAT16, TensorProto.BFLOAT16])
+@pytest.mark.parametrize("weights_prepacked", [0, 1])
+def test_nvfp4_fused_prefill_matches_grouped_gemm(onnx_dtype, weights_prepacked, capfd, monkeypatch):
+    # The grouped runs also tune their tactic for this shape, which used to read past the end of the profiler's workspace.
+    _check_fused_prefill(capfd, monkeypatch, onnx_dtype, weights_prepacked, 64, ((64, 0), (700, 0), (300, 128)))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or not has_fp4_qmoe, reason="CUDA NVFP4 QMoE required")
+@pytest.mark.skipif(_cuda_sm() not in (120, 121), reason="The NVFP4 prompt kernels require SM120 or SM121")
+def test_nvfp4_fused_prefill_with_many_experts_and_rows(capfd, monkeypatch):
+    _check_fused_prefill(capfd, monkeypatch, TensorProto.BFLOAT16, 1, 256, ((8192, 0),))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or not has_fp4_qmoe, reason="CUDA NVFP4 QMoE required")
+@pytest.mark.skipif(_cuda_sm() not in (120, 121), reason="The NVFP4 prompt kernels require SM120 or SM121")
+def test_nvfp4_fused_prefill_with_overflowing_fc1(capfd, monkeypatch):
+    _check_fused_prefill(capfd, monkeypatch, TensorProto.FLOAT16, 1, 16, ((64, 0),), overflow=True)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or not has_fp4_qmoe, reason="CUDA NVFP4 QMoE required")

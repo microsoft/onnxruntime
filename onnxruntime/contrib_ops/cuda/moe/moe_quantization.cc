@@ -29,6 +29,7 @@
 #include "contrib_ops/cuda/llm/moe_gemm/moe_gemv.h"
 #include "contrib_ops/cuda/llm/moe_gemm/moe_gemv_fp4.h"
 #include "contrib_ops/cuda/llm/moe_gemm/moe_int2_prefill.h"
+#include "contrib_ops/cuda/llm/moe_gemm/moe_nvfp4_prefill.h"
 #include "contrib_ops/cuda/llm/moe_gemm/moe_util_kernels.h"
 #include "contrib_ops/cuda/quantization/dequantize_blockwise.cuh"
 #if defined(HAS_SM90_OR_LATER) && defined(USE_DEEP_GEMM)
@@ -771,6 +772,11 @@ QMoE::QMoE(const OpKernelInfo& op_kernel_info) : CudaKernel(op_kernel_info), MoE
       if (enable_nvfp4_cutlass_gemm_) {
         use_fp4_dequant_fallback_ = false;
       }
+#if defined(ORT_ENABLE_BLOCKQUANT_SM120)
+      enable_nvfp4_fused_prefill_ =
+          enable_nvfp4_cutlass_gemm_ &&
+          onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_ENABLE_NVFP4_FUSED_PREFILL", sm_ == 120) == 1;
+#endif
       // Fused FP4 GEMV (W4A16) decode fast path, shared with MXFP4 but with block size 16 and
       // Float8E4M3FN block scales. Default-on (opt-out via ORT_ENABLE_FP4_GEMV=0): small-decode
       // shapes route through the fused GEMV instead of re-dequantizing every expert to dense
@@ -2244,6 +2250,33 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
                              (kernel_activation_type == ActivationType::Silu ||
                               kernel_activation_type == ActivationType::Swiglu) &&
                              moe_params.num_rows <= fp8_max_fused_rows;
+  bool use_nvfp4_fused = false;
+#if defined(ORT_ENABLE_BLOCKQUANT_SM120)
+  const void* nvfp4_fc1_weights = nullptr;
+  const void* nvfp4_fc2_weights = nullptr;
+  if (enable_nvfp4_fused_prefill_ && route_native_fp4 && !use_fp4_gemv && !use_fp4_deep_gemm && is_fused_swiglu &&
+      swiglu_fusion == 1 && activation_alpha_ == 1.0f && activation_beta_ == 0.0f &&
+      swiglu_limit_ == std::numeric_limits<float>::infinity() && fc1_experts_bias_optional == nullptr &&
+      fc2_experts_bias_optional == nullptr && !use_awq && packed_fc1_global_scale_ && packed_fc2_global_scale_) {
+    namespace fused = onnxruntime::llm::kernels::moe_nvfp4_prefill;
+    nvfp4_fc1_weights = nvfp4_weights_row_major_ ? fc1_experts_weights->DataRaw() : packed_fp4_fc1_weights_.get();
+    nvfp4_fc2_weights = nvfp4_weights_row_major_ ? fc2_experts_weights->DataRaw() : packed_fp4_fc2_weights_.get();
+    const auto is_device_tensor = [](const Tensor* tensor) {
+      return tensor != nullptr && tensor->Location().device.Type() == OrtDevice::GPU;
+    };
+    const auto is_aligned = [](const void* data, size_t alignment = fused::kWeightAlignment) {
+      return data != nullptr && reinterpret_cast<uintptr_t>(data) % alignment == 0;
+    };
+    use_nvfp4_fused =
+        (!nvfp4_weights_row_major_ || (is_device_tensor(fc1_experts_weights) && is_device_tensor(fc2_experts_weights))) &&
+        is_device_tensor(fp4_fc1_block_scales) && is_device_tensor(fp4_fc2_block_scales) &&
+        is_aligned(input->DataRaw(), fused::kInputAlignment) &&
+        is_aligned(nvfp4_fc1_weights) && is_aligned(nvfp4_fc2_weights) &&
+        is_aligned(fp4_fc1_block_scales->DataRaw()) && is_aligned(fp4_fc2_block_scales->DataRaw()) &&
+        fused::IsSupported(sm_, moe_params.num_rows, moe_params.hidden_size, moe_params.inter_size,
+                           moe_params.num_experts, k_);
+  }
+#endif
   // Offline-packed SM80 bytes cannot be consumed by the dense dequantization fallback.
   ORT_RETURN_IF(preloaded_int2_or_mixed && !use_packed_int,
                 "INT2 or mixed-width CUDA QMoE with weights_prepacked=1 requires a packed execution path "
@@ -2317,7 +2350,7 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
   // dense grouped-GEMM tile loop, so profiling/sizing the dense runner here would be pure
   // overhead (mutex, two dense-tactic profiling launches, and an unused large workspace
   // allocation). Skip it entirely for that path; workspace_size stays 0.
-  if ((use_fp4_deep_gemm || !use_fp4_gemv) && !use_packed_int && !use_fp8_fused) {
+  if ((use_fp4_deep_gemm || !use_fp4_gemv) && !use_packed_int && !use_fp8_fused && !use_nvfp4_fused) {
     std::lock_guard<std::mutex> profiler_lock(mGemmProfilerMutex);
 
     // Profiling launches grouped-GEMM kernels, records/synchronizes CUDA events, and
@@ -2591,6 +2624,24 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
     return fused_routing;
   };
 
+  // Sorts the routes of a tile by expert.
+  auto build_expert_maps = [&](int rows, int num_experts, int* row_map, int* sorted_experts, int64_t* expert_offsets) {
+    namespace ck = onnxruntime::llm::kernels::cutlass_kernels;
+    if (ck::fusedBuildExpertMapsSortFirstToken(expert_indices, row_map, unpermuted_row_to_permuted_row, sorted_experts,
+                                               expert_offsets, rows, num_experts, narrow<int>(k_), 0, num_experts,
+                                               stream)) {
+      return;
+    }
+    const int64_t tokens_per_block = ck::computeNumTokensPerBlock(rows, num_experts);
+    const int64_t blocks = onnxruntime::llm::common::ceilDiv(rows, tokens_per_block);
+    auto counts = GetScratchBuffer<int>(SafeInt<size_t>(num_experts) * blocks, GetComputeStream(context));
+    auto cumulative_counts = GetScratchBuffer<int>(SafeInt<size_t>(num_experts) * blocks, GetComputeStream(context));
+    auto blocked_rows = GetScratchBuffer<int>(SafeInt<size_t>(num_experts) * rows, GetComputeStream(context));
+    ck::threeStepBuildExpertMapsSortFirstToken(expert_indices, sorted_experts, row_map, unpermuted_row_to_permuted_row,
+                                               expert_offsets, counts.get(), cumulative_counts.get(), blocked_rows.get(),
+                                               rows, num_experts, k_, 0, stream);
+  };
+
 #if !defined(BUILD_CUDA_EP_AS_PLUGIN) && !defined(ORT_MINIMAL_BUILD)
   // Every route below captures the selected experts, including the fused ones that return first.
   if (routing_snapshot_) {
@@ -2635,21 +2686,7 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
         ORT_RETURN_IF_ERROR(routing_snapshot_->Capture(expert_indices, routes, stream));
       }
 #endif
-      IAllocatorUniquePtr<int> counts;
-      IAllocatorUniquePtr<int> cumulative_counts;
-      IAllocatorUniquePtr<int> blocked_rows;
-      if (!ck::fusedBuildExpertMapsSortFirstToken(
-              expert_indices, row_map.get(), unpermuted_row_to_permuted_row, sorted_experts.get(), expert_offsets.get(),
-              rows, num_experts, narrow<int>(k_), 0, num_experts, stream)) {
-        const int64_t tokens_per_block = ck::computeNumTokensPerBlock(rows, num_experts);
-        const int64_t blocks = onnxruntime::llm::common::ceilDiv(rows, tokens_per_block);
-        counts = GetScratchBuffer<int>(SafeInt<size_t>(num_experts) * blocks, GetComputeStream(context));
-        cumulative_counts = GetScratchBuffer<int>(SafeInt<size_t>(num_experts) * blocks, GetComputeStream(context));
-        blocked_rows = GetScratchBuffer<int>(SafeInt<size_t>(num_experts) * rows, GetComputeStream(context));
-        ck::threeStepBuildExpertMapsSortFirstToken(
-            expert_indices, sorted_experts.get(), row_map.get(), unpermuted_row_to_permuted_row, expert_offsets.get(),
-            counts.get(), cumulative_counts.get(), blocked_rows.get(), rows, num_experts, k_, 0, stream);
-      }
+      build_expert_maps(rows, num_experts, row_map.get(), sorted_experts.get(), expert_offsets.get());
       const bool gemm = rows > 8;
       if (gemm) {
         LaunchQMoEFp8ExpertTiles(expert_offsets.get(), tile_offsets.get(), num_experts, stream);
@@ -2728,6 +2765,80 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
     }
     return Status::OK();
   }
+
+#if defined(ORT_ENABLE_BLOCKQUANT_SM120)
+  if (use_nvfp4_fused) {
+    namespace ck = onnxruntime::llm::kernels::cutlass_kernels;
+    namespace fused = onnxruntime::llm::kernels::moe_nvfp4_prefill;
+    Tensor* output = context->Output(0, input->Shape());
+    const size_t element_size = input->DataType()->Size();
+    const int num_experts = narrow<int>(moe_params.num_experts);
+    const size_t max_routes = SafeInt<size_t>(row_tile_plan.rows_per_tile) * k_;
+    auto row_map = GetScratchBuffer<int>(max_routes, GetComputeStream(context));
+    auto sorted_experts = GetScratchBuffer<int>(max_routes, GetComputeStream(context));
+    auto expert_offsets = GetScratchBuffer<int64_t>(num_experts + 1, GetComputeStream(context));
+    const size_t fused_workspace_bytes =
+        fused::GetWorkspaceSize(row_tile_plan.rows_per_tile, moe_params.hidden_size, moe_params.num_experts, k_);
+    auto fused_workspace = GetScratchBuffer<void>(fused_workspace_bytes, GetComputeStream(context));
+    const size_t expert_output_bytes = SafeInt<size_t>(max_routes) * moe_params.hidden_size * element_size;
+    auto expert_output = GetScratchBuffer<void>(expert_output_bytes, GetComputeStream(context));
+
+    fused::Params params;
+    params.is_fp16 = is_fp16_;
+    params.fc1_weights = static_cast<const uint8_t*>(nvfp4_fc1_weights);
+    params.fc1_scales = static_cast<const uint8_t*>(fp4_fc1_block_scales->DataRaw());
+    params.fc1_global_scales = static_cast<const float*>(packed_fc1_global_scale_.get());
+    params.fc2_weights = static_cast<const uint8_t*>(nvfp4_fc2_weights);
+    params.fc2_scales = static_cast<const uint8_t*>(fp4_fc2_block_scales->DataRaw());
+    params.fc2_global_scales = static_cast<const float*>(packed_fc2_global_scale_.get());
+    params.expert_first_route = expert_offsets.get();
+    params.permuted_row_to_unpermuted_row = row_map.get();
+    params.expert_output = expert_output.get();
+    params.hidden_size = narrow<int>(moe_params.hidden_size);
+    params.inter_size = narrow<int>(moe_params.inter_size);
+    params.num_experts = num_experts;
+    params.top_k = narrow<int>(k_);
+
+    for (int64_t tile = 0; tile < row_tile_plan.TileCount(); ++tile) {
+      const int64_t rows = row_tile_plan.RowsInTile(tile);
+      const int64_t row_offset = row_tile_plan.RowOffset(tile);
+      const size_t tile_byte_offset = SafeInt<size_t>(row_offset) * moe_params.hidden_size * element_size;
+      route_tile(row_offset, rows);
+#if !defined(BUILD_CUDA_EP_AS_PLUGIN) && !defined(ORT_MINIMAL_BUILD)
+      if (routing_snapshot_) {
+        ORT_RETURN_IF_ERROR(routing_snapshot_->Capture(expert_indices, SafeInt<size_t>(rows) * k_, stream));
+      }
+#endif
+      build_expert_maps(narrow<int>(rows), num_experts, row_map.get(), sorted_experts.get(), expert_offsets.get());
+      params.input = static_cast<const char*>(input->DataRaw()) + tile_byte_offset;
+      params.num_rows = rows;
+      fused::Launch(params, fused_workspace.get(), stream);
+      auto finalize = [&](auto* expert_rows) {
+        using T = std::remove_pointer_t<decltype(expert_rows)>;
+        ck::finalizeMoeRoutingKernelLauncher<T, T, T>(
+            expert_rows, reinterpret_cast<T*>(static_cast<char*>(output->MutableDataRaw()) + tile_byte_offset), nullptr,
+            expert_scales, unpermuted_row_to_permuted_row, row_map.get(), expert_indices, expert_offsets.get(), rows,
+            moe_params.hidden_size, k_, num_experts, parallelism_config, false, stream);
+      };
+      if (is_fp16_) {
+        finalize(static_cast<half*>(expert_output.get()));
+      } else {
+        finalize(static_cast<__nv_bfloat16*>(expert_output.get()));
+      }
+#if !defined(BUILD_CUDA_EP_AS_PLUGIN) && !defined(ORT_MINIMAL_BUILD)
+      if (routing_snapshot_) {
+        ORT_RETURN_IF_ERROR(routing_snapshot_->Consume());
+      }
+#endif
+    }
+    if (enable_kernel_debug_info_) {
+      PrintQMoEKernelDebugInfo("nvfp4_fused_prefill", moe_params.num_rows, row_tile_plan.rows_per_tile, final_tile_rows,
+                               row_tile_plan.rows_per_tile * k_, final_tile_rows * k_, fused_workspace_bytes,
+                               SafeInt<size_t>(total_scratch_bytes) + fused_workspace_bytes + expert_output_bytes);
+    }
+    return Status::OK();
+  }
+#endif
 
   // Holders for packed tensors (if packing is needed for SwiGLU)
   IAllocatorUniquePtr<void> packed_fc1_scales_holder;
