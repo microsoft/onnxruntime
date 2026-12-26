@@ -34,6 +34,9 @@ struct FilterParamsBaseAntiAlias {
   std::vector<int64_t> out_of_bound_idx;
   size_t window_size = 2;
   IAllocatorUniquePtr<T> weight_coefficients;
+  // True only when the scale is exactly 1, so the output is a copy of the input. An unchanged size alone is not
+  // enough: floor(6 * 1.1666666) is 6, but the samples still move.
+  bool is_identity = false;
 };
 
 template <typename T>
@@ -130,6 +133,7 @@ void SetupUpsampleFilterAntiAlias(FilterParamsAntiAlias<T>& p,
                                          size_t rindex,
                                          FilterParamsBaseAntiAlias<T>& param_base,
                                          const float rscale) -> size_t {
+    param_base.is_identity = rscale == 1.0f && input_size == output_size;
     param_base.bounds.reserve(static_cast<size_t>(output_size));
     param_base.out_of_bound_idx.reserve(static_cast<size_t>(output_size));
 
@@ -272,8 +276,7 @@ void ComputeInterpolationAtLevel1(int64_t num_channels, int64_t input_height, in
 
         const InputType* Xdata = Xdata_span.data() + x_start;
         InputType* Ydata = Ydata_span.data() + y_start;
-        // no need to do scale
-        if (output_width == input_width) {
+        if (p_dim.is_identity) {
           std::copy_n(Xdata_span.begin() + x_start,
                       static_cast<size_t>(SafeInt<size_t>(output_height) * output_width),
                       Ydata_span.begin() + y_start);
@@ -342,7 +345,7 @@ void ComputeInterpolationAtLevel2(int64_t num_channels, int64_t input_height, in
           const InputType* Xdata = Xdata_span.data() + x_start;
           InputType* Ydata = Ydata_span.data() + y_start;
 
-          if (output_height == input_height) {
+          if (p_dim.is_identity) {
             std::copy_n(Xdata_span.begin() + x_start,
                         static_cast<size_t>(SafeInt<size_t>(output_height) * output_width),
                         Ydata_span.begin() + y_start);
@@ -378,7 +381,7 @@ void ComputeInterpolationAtLevel2(int64_t num_channels, int64_t input_height, in
         tp, static_cast<std::ptrdiff_t>(output_height * num_channels),
         static_cast<double>(output_height * 2),
         [&](std::ptrdiff_t first, std::ptrdiff_t last) {
-          if (output_height == input_height) {
+          if (p_dim.is_identity) {
             auto workload_in_thread = narrow<size_t>(last) - narrow<size_t>(first);
             const auto input_offset = static_cast<size_t>(SafeInt<size_t>(first) * input_width);
             const auto output_offset = static_cast<size_t>(SafeInt<size_t>(first) * output_width);
