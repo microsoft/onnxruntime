@@ -157,6 +157,14 @@ static auto mul_function = [](float a_dequantized, float b_dequantized) {
   return a_dequantized * b_dequantized;
 };
 
+TEST(QLinearBinaryOpTest, AddU8RoundBeforeOutputZeroPoint) {
+  // Round -117.5 to -118 before adding 255. Rounding 137.5 instead gives 138.
+  RunQLinearMathTestFromFloat<uint8_t>("QLinearAdd", add_function,
+                                       {0.0625f}, {1}, {0.0625f, 0},
+                                       {-14.75f}, {1}, {0.125f, 255},
+                                       {0.125f, 255});
+}
+
 TEST(QLinearBinaryOpTest, AddU8VectorVectorFull) {
   const std::vector<float>& A(A4Add);
   float A_scale = 8.0f / 256.0f;

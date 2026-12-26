@@ -113,7 +113,8 @@ MlasQLinearAddKernelAvx2Helper(
     const float ScaleRatio_BC = ScaleB / ScaleC;
     const __m256 VectorScaleRatio_AC = _mm256_set1_ps(ScaleRatio_AC);
     const __m256 VectorScaleRatio_BC = _mm256_set1_ps(ScaleRatio_BC);
-    __m256 VectorFixedPart = _mm256_set1_ps((float)ZeroPointC - (ScaleRatio_AC * ZeroPointA + ScaleRatio_BC * ZeroPointB));
+    const auto VectorZeroPointC = _mm256_set1_epi16(static_cast<int16_t>(ZeroPointC));
+    __m256 VectorFixedPart = _mm256_set1_ps(-(ScaleRatio_AC * ZeroPointA + ScaleRatio_BC * ZeroPointB));
 
     if (IsScalarB) {
         const auto vb_f32x8 = _mm256_set1_ps((float)(int32_t)*InputB);
@@ -170,7 +171,8 @@ MlasQLinearAddKernelAvx2Helper(
 
         const auto vc02 = _mm256_packs_epi32(_mm256_cvtps_epi32(lolo_f32x8), _mm256_cvtps_epi32(lohi_f32x8));
         const auto vc13 = _mm256_packs_epi32(_mm256_cvtps_epi32(hilo_f32x8), _mm256_cvtps_epi32(hihi_f32x8));
-        vc = MlasPackS16_256<DataType>(vc02, vc13);
+        vc = MlasPackS16_256<DataType>(_mm256_adds_epi16(vc02, VectorZeroPointC),
+                                      _mm256_adds_epi16(vc13, VectorZeroPointC));
 
         n -= 32;
         if (n < 0) break;
