@@ -67,7 +67,9 @@ fn dequant8(w : u32, zero : output_element_t) -> array<vec4<acc_element_t>, 2> {
 
 $MAIN {
   let n_tile = workgroup_idx % uniforms.num_N_tile;
-  let batch = workgroup_idx / uniforms.num_N_tile;
+  let m_tile = (workgroup_idx / uniforms.num_N_tile) % uniforms.num_M_tile;
+  let batch = workgroup_idx / (uniforms.num_N_tile * uniforms.num_M_tile);
+  let row_base = m_tile * kTileM;
   let col_local = local_idx % kLaneCols;
   let k_lane = local_idx / kLaneCols;
   let col0 = n_tile * kTileN + col_local;
@@ -130,7 +132,8 @@ $MAIN {
 #endif
         }
         for (var r = 0u; r < kTileM; r++) {
-          let a_off = a_base + r * uniforms.K_of_a + blk * 8u + i * 2u;
+          let m_row = min(row_base + r, uniforms.M - 1u);
+          let a_off = a_base + m_row * uniforms.K_of_a + blk * 8u + i * 2u;
           let a0 = vec4<acc_element_t>(a.getByOffset(a_off));
           let a1 = vec4<acc_element_t>(a.getByOffset(a_off + 1u));
           for (var j = 0u; j < kColsPerLane; j++) {
@@ -167,11 +170,12 @@ $MAIN {
       sum += partial[jr][kl * kLaneCols + c];
     }
     let out_col = n_tile * kTileN + j * kLaneCols + c;
-    if (out_col < uniforms.N && batch < uniforms.batch_count) {
+    let out_row = row_base + r;
+    if (out_col < uniforms.N && out_row < uniforms.M && batch < uniforms.batch_count) {
 #if has_bias
       sum += f32(bias.getByOffset(out_col + uniforms.weight_idx * uniforms.N));
 #endif
-      output.setByOffset(batch * uniforms.M * uniforms.N + r * uniforms.N + out_col, output_element_t(sum));
+      output.setByOffset(batch * uniforms.M * uniforms.N + out_row * uniforms.N + out_col, output_element_t(sum));
     }
   }
 }  // MAIN
