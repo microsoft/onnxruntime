@@ -10,9 +10,12 @@
 
 import unittest
 
+import numpy as np
 from model_loader import get_fusion_test_model, get_test_data_path
-from onnx import TensorProto, load_model
+from onnx import TensorProto, helper, load_model
 from parity_utilities import find_transformers_source
+
+import onnxruntime
 
 if find_transformers_source():
     from fusion_options import FusionOptions
@@ -153,6 +156,30 @@ class TestModelOptimization(unittest.TestCase):
                 "ReduceSum": 0,
             }
             self.verify_node_count(model, expected_node_count, file)
+
+    def test_change_graph_input_type_keeps_cast_to_another_type(self):
+        graph = helper.make_graph(
+            [
+                helper.make_node("Cast", ["mask"], ["mask_float"], to=TensorProto.FLOAT),
+                helper.make_node("Cast", ["mask"], ["mask_int32"], to=TensorProto.INT32),
+                helper.make_node("Neg", ["mask_float"], ["negated_float"]),
+                helper.make_node("Neg", ["mask_int32"], ["negated_int32"]),
+            ],
+            "graph",
+            [helper.make_tensor_value_info("mask", TensorProto.INT64, [3])],
+            [
+                helper.make_tensor_value_info("negated_float", TensorProto.FLOAT, [3]),
+                helper.make_tensor_value_info("negated_int32", TensorProto.INT32, [3]),
+            ],
+        )
+        model = OnnxModel(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=9))
+
+        model.change_graph_input_type(model.find_graph_input("mask"), TensorProto.INT32)
+
+        session = onnxruntime.InferenceSession(model.model.SerializeToString(), providers=["CPUExecutionProvider"])
+        negated_float, negated_int32 = session.run(None, {"mask": np.array([1, 1, 0], dtype=np.int32)})
+        np.testing.assert_array_equal(negated_float, np.array([-1, -1, 0], dtype=np.float32))
+        np.testing.assert_array_equal(negated_int32, np.array([-1, -1, 0], dtype=np.int32))
 
 
 if __name__ == "__main__":
