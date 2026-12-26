@@ -4,8 +4,10 @@
 #include "core/common/cpuid_info.h"
 
 #include <iostream>
+#include <memory>
 #include <optional>
 
+#include "core/common/cpuid_arm_fhm.h"
 #include "core/common/logging/logging.h"
 #include "core/common/logging/severity.h"
 #include "core/platform/check_intel.h"
@@ -48,6 +50,10 @@
 
 #ifndef HWCAP2_BF16
 #define HWCAP2_BF16 (1 << 14)
+#endif
+
+#ifndef HWCAP_ASIMDFHM
+#define HWCAP_ASIMDFHM (1 << 23)
 #endif
 
 #endif  // ARM
@@ -214,6 +220,7 @@ void CPUIDInfo::ArmLinuxInit() {
     has_arm_sve_ = cpuinfo_has_arm_sve();
     has_arm_sve_i8mm_ = cpuinfo_has_arm_sve() && cpuinfo_has_arm_i8mm();
     has_arm_neon_bf16_ = cpuinfo_has_arm_neon_bf16();
+    has_arm_neon_fhm_ = cpuinfo_has_arm_fhm();
     has_arm_sme_ = cpuinfo_has_arm_sme();
     has_arm_sme2_ = cpuinfo_has_arm_sme2();
 
@@ -252,12 +259,37 @@ void CPUIDInfo::ArmLinuxInit() {
     has_arm_sve_i8mm_ = ((getauxval(AT_HWCAP2) & HWCAP2_SVEI8MM) != 0);
 
     has_arm_neon_bf16_ = ((getauxval(AT_HWCAP2) & HWCAP2_BF16) != 0);
+    has_arm_neon_fhm_ = ((getauxval(AT_HWCAP) & HWCAP_ASIMDFHM) != 0);
   }
 
   has_arm_sve_ = has_arm_sve_ || has_arm_sve2p1_;
 }
 
 #elif defined(_WIN32)  // ^ defined(__linux__)
+
+namespace {
+
+// Active logical processors in all processor groups, or 0 if they can't be counted. Not GetActiveProcessorCount:
+// that is only declared for the desktop API partition, and this file also builds for WindowsStore.
+size_t ActiveProcessorCountAllGroups() {
+  DWORD length = 0;
+  if (::GetLogicalProcessorInformationEx(RelationGroup, nullptr, &length) ||
+      ::GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+    return 0;
+  }
+  auto buffer = std::make_unique<char[]>(length);
+  auto* info = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buffer.get());
+  if (!::GetLogicalProcessorInformationEx(RelationGroup, info, &length) || info->Relationship != RelationGroup) {
+    return 0;
+  }
+  size_t count = 0;
+  for (WORD group = 0; group < info->Group.ActiveGroupCount; ++group) {
+    count += info->Group.GroupInfo[group].ActiveProcessorCount;
+  }
+  return count;
+}
+
+}  // namespace
 
 void CPUIDInfo::ArmWindowsInit() {
   // Read MIDR register values from Windows registry
@@ -298,6 +330,20 @@ void CPUIDInfo::ArmWindowsInit() {
     midr_values.push_back(midr_value);
   }
 
+  // FEAT_FHM, from each processor's ID_AA64ISAR0_EL1 (CP 4030 = ARM64_SYSREG(3, 0, 0, 6, 0)). cpuinfo can't be used
+  // here: on Windows it reports FHM whenever PF_ARM_V82_FP16_INSTRUCTIONS_AVAILABLE is set, but Armv8.2 cores can
+  // have FP16 arithmetic without FHM, and there is no PF_ constant for FHM. The MIDR scan above stops at its first
+  // unreadable key and at MAX_CORES - 1, so this checks every active processor, in all groups, separately. Like the
+  // rest of CPUIDInfo, it is a snapshot of the processors active at initialization.
+  const bool registry_fhm = AllProcessorsHaveFhm(
+      ActiveProcessorCountAllGroups(), [&](size_t processor, uint64_t& isar0) {
+        snprintf(processor_subkey, MAX_VALUE_NAME, "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\%d",
+                 static_cast<int>(processor));
+        unsigned long data_size = sizeof(isar0);
+        return ::RegGetValueA(HKEY_LOCAL_MACHINE, processor_subkey, "CP 4030", RRF_RT_REG_QWORD,
+                              nullptr, &isar0, &data_size) == ERROR_SUCCESS;
+      });
+
   // process midr_values
   {
     uint32_t lastUarch = cpuinfo_uarch_unknown;
@@ -332,6 +378,7 @@ void CPUIDInfo::ArmWindowsInit() {
     has_arm_sme2_ = cpuinfo_has_arm_sme2();
   }
 #endif  // defined(CPUINFO_SUPPORTED)
+  has_arm_neon_fhm_ = has_fp16_ && registry_fhm;
 
 #if defined(PF_ARM_SVE_INSTRUCTIONS_AVAILABLE)
   // Available from Windows 11 24H2 SDKs; older SDKs lack the constants, in
@@ -358,6 +405,7 @@ void CPUIDInfo::ArmAppleInit() {
     has_arm_neon_i8mm_ = cpuinfo_has_arm_i8mm();
     has_arm_sve_i8mm_ = cpuinfo_has_arm_sve() && cpuinfo_has_arm_i8mm();
     has_arm_neon_bf16_ = cpuinfo_has_arm_neon_bf16();
+    has_arm_neon_fhm_ = cpuinfo_has_arm_fhm();
     has_arm_sme_ = cpuinfo_has_arm_sme();
     has_arm_sme2_ = cpuinfo_has_arm_sme2();
 
