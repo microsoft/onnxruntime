@@ -561,20 +561,23 @@ Status LayerNormImpl::ComputeImpl(OpKernelContext* p_ctx, int64_t orig_axis, flo
 
   const int64_t axis = HandleNegativeAxis(orig_axis, x_shape.NumDimensions());
 
+  bool empty_norm = false;
   std::vector<int64_t> mean_inv_std_dev_dim;
   mean_inv_std_dev_dim.reserve(x_shape.NumDimensions());
   for (int i = 0; i < static_cast<int>(x_shape.NumDimensions()); ++i) {
     if (i < axis) {
       mean_inv_std_dev_dim.emplace_back(x_shape.GetDims()[i]);
     } else {
+      empty_norm = empty_norm || x_shape[i] == 0;
       mean_inv_std_dev_dim.emplace_back(1);
     }
   }
 
   int output_index = 1;
+  Tensor* mean = nullptr;
   U* mean_data = nullptr;
   if (!simplified) {
-    Tensor* mean = p_ctx->Output(output_index++, TensorShape(mean_inv_std_dev_dim));
+    mean = p_ctx->Output(output_index++, TensorShape(mean_inv_std_dev_dim));
     if (mean != nullptr) {
       mean_data = mean->MutableData<U>();
     }
@@ -584,6 +587,15 @@ Status LayerNormImpl::ComputeImpl(OpKernelContext* p_ctx, int64_t orig_axis, flo
   Tensor* inv_std_dev = p_ctx->Output(output_index, TensorShape(mean_inv_std_dev_dim));
   if (inv_std_dev != nullptr) {
     inv_std_dev_data = inv_std_dev->MutableData<U>();
+  }
+
+  // An empty Y needs no reduction when neither statistic is requested. Validate
+  // parameter shapes even when an empty tensor's data pointer is null.
+  if (empty_norm && !simplified && mean == nullptr && inv_std_dev == nullptr) {
+    LayerNormParams params;
+    const bool has_bias = bias != nullptr || prepacked_bias_fp32_data_ != nullptr;
+    return LayerNormHelper::CheckInputs(x_shape, scale_shape, bias_shape, has_bias, axis, params,
+                                        /*allow_empty_norm=*/true);
   }
 
   onnxruntime::concurrency::ThreadPool* thread_pool = p_ctx->GetOperatorThreadPool();
@@ -608,6 +620,11 @@ Status LayerNormImpl::PrePack(const Tensor& tensor, int input_idx, AllocatorPtr 
   ORT_UNUSED_PARAMETER(prepacked_weights);
 
   is_packed = false;
+  // Keep empty tensors as inputs so their presence survives a null packed buffer.
+  if (tensor.Shape().Size() == 0) {
+    return Status::OK();
+  }
+
   if (input_idx == 1) {  // scale
     prepacked_scale_fp32_shape_ = tensor.Shape();
     ConvertNarrowFloatToFloatIfNeeded(tensor, alloc, prepacked_scale_fp32_data_, is_packed);
@@ -637,10 +654,13 @@ Status LayerNormImpl::ComputeWithoutContext(
     AllocatorPtr alloc) const {
   axis = HandleNegativeAxis(axis, x_shape.NumDimensions());
   LayerNormParams params;
+  // An absent bias has the default scalar shape. A supplied empty bias can
+  // have a null buffer and must still participate in broadcast validation.
   const bool has_bias =
       !simplified &&
       (bias_data != nullptr ||
-       (is_narrow_float_v<T> && prepacked_bias_fp32_data_ != nullptr));
+       (is_narrow_float_v<T> && prepacked_bias_fp32_data_ != nullptr) ||
+       bias_shape.Size() == 0);
 
   ORT_RETURN_IF_ERROR(
       LayerNormHelper::CheckInputs(x_shape, scale_shape, bias_shape, has_bias, axis, params));

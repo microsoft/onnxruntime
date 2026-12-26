@@ -3,6 +3,7 @@
 
 #include <chrono>
 #include <random>
+#include <utility>
 #include "core/framework/tensor.h"
 #include "core/providers/cpu/nn/layer_norm_helper.h"
 #include "core/session/inference_session.h"
@@ -928,6 +929,98 @@ TEST(LayerNormTest, LayerNorm_AxisExceedsRank) {
 
     test.Run(OpTester::ExpectResult::kExpectFailure, "Unexpected axis value");
   }
+}
+
+template <typename T>
+static void TestEmptyNormalizedDimension() {
+  for (bool initializer : {false, true}) {
+    SCOPED_TRACE(MakeString("initializer=", initializer));
+    for (int64_t size : {0, 1}) {
+      OpTester test("LayerNormalization", 17);
+      test.AddInput<T>("X", {2, 0}, {});
+      test.AddInput<T>("Scale", {size}, std::vector<T>(size, T(1.0f)), initializer);
+      test.AddInput<T>("B", {size}, std::vector<T>(size, T(0.0f)), initializer);
+      test.AddOutput<T>("Y", {2, 0}, {});
+      test.ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+    }
+
+    {
+      OpTester test("LayerNormalization", 17);
+      test.AddAttribute("axis", int64_t{1});
+      test.AddInput<T>("X", {2, 3, 0}, {});
+      test.AddInput<T>("Scale", {3, 0}, {}, initializer);
+      test.AddOutput<T>("Y", {2, 3, 0}, {});
+      test.ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+    }
+
+    // Invalid parameters must still fail, even if their buffers are null.
+    auto check_invalid = [&](int64_t width, const std::vector<int64_t>& scale, const std::vector<int64_t>& bias) {
+      SCOPED_TRACE(MakeString("width=", width, " scale=", TensorShape(scale), " bias=", TensorShape(bias)));
+      OpTester test("LayerNormalization", 17);
+      test.AddInput<T>("X", {2, width}, std::vector<T>(2 * width, T(1.0f)));
+      test.AddInput<T>("Scale", scale, std::vector<T>(TensorShape(scale).Size(), T(1.0f)), initializer);
+      test.AddInput<T>("B", bias, std::vector<T>(TensorShape(bias).Size(), T(0.0f)), initializer);
+      test.AddOutput<T>("Y", {2, width}, std::vector<T>(2 * width, T(0.0f)));
+      test.Config(OpTester::ExpectResult::kExpectFailure, kLayerNormInputShapeMismatchError)
+          .ConfigEp(DefaultCpuExecutionProvider())
+          .RunWithConfig();
+    };
+    check_invalid(0, {3, 0}, {0});
+    check_invalid(0, {0}, {3, 0});
+    check_invalid(0, {0}, {1, 2, 0});
+    check_invalid(0, {0}, {3});
+    check_invalid(4, {4}, {0});
+  }
+
+  // Requested statistics retain the existing zero-extent error, even if their
+  // own shape is empty and their data pointers could also be null.
+  for (int64_t rows : {0, 2}) {
+    for (const auto& [mean, inv_std_dev] : {std::pair{true, false}, {false, true}, {true, true}}) {
+      SCOPED_TRACE(MakeString("rows=", rows, " mean=", mean, " inv_std_dev=", inv_std_dev));
+      OpTester test("LayerNormalization", 17);
+      test.AddInput<T>("X", {rows, 0}, {});
+      test.AddInput<T>("Scale", {0}, {});
+      test.AddOutput<T>("Y", {rows, 0}, {});
+      if (mean) {
+        test.AddOutput<float>("Mean", {rows, 1}, std::vector<float>(rows, 0.0f));
+      } else {
+        test.AddOptionalOutputEdge<float>();
+      }
+      if (inv_std_dev) {
+        test.AddOutput<float>("InvStdDev", {rows, 1}, std::vector<float>(rows, 0.0f));
+      }
+      test.Config(OpTester::ExpectResult::kExpectFailure, kLayerNormInvalidSize)
+          .ConfigEp(DefaultCpuExecutionProvider())
+          .RunWithConfig();
+    }
+  }
+}
+
+TEST(LayerNormTest, EmptyNormalizedDimensionFloat) {
+  TestEmptyNormalizedDimension<float>();
+}
+
+TEST(LayerNormTest, EmptyNormalizedDimensionDouble) {
+  TestEmptyNormalizedDimension<double>();
+}
+
+TEST(LayerNormTest, EmptyNormalizedDimensionFloat16) {
+  TestEmptyNormalizedDimension<MLFloat16>();
+}
+
+TEST(LayerNormTest, EmptyNormalizedDimensionBFloat16) {
+  TestEmptyNormalizedDimension<BFloat16>();
+}
+
+TEST(LayerNormTest, EmptyNormalizedDimensionHelperRequiresOptIn) {
+  LayerNormParams params;
+  const auto status = LayerNormHelper::CheckInputs(TensorShape{2, 0}, TensorShape{0}, TensorShape{},
+                                                   false, 1, params);
+  EXPECT_FALSE(status.IsOK());
+  EXPECT_THAT(status.ErrorMessage(), testing::HasSubstr(kLayerNormInvalidSize));
+  EXPECT_TRUE(LayerNormHelper::CheckInputs(TensorShape{2, 0}, TensorShape{0}, TensorShape{},
+                                           false, 1, params, /*allow_empty_norm=*/true)
+                  .IsOK());
 }
 
 // Edge case: constant weights (as in issue #20429)
