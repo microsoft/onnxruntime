@@ -1129,8 +1129,8 @@ class IOBinding:
         # Hold a reference to the numpy object as the bound OrtValue is backed
         # directly by the data buffer of the numpy object and so the numpy object
         # must be around until this IOBinding instance is around
-        self._numpy_obj_references[name] = arr_on_cpu
         self._iobinding.bind_input(name, arr_on_cpu)
+        self._numpy_obj_references[name] = arr_on_cpu
         self._bound_inputs[name] = None
 
     def bind_input(self, name, device_type, device_id, element_type, shape, buffer_ptr):

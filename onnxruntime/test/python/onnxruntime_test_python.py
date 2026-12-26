@@ -1174,6 +1174,36 @@ class TestInferenceSession(unittest.TestCase):
         output_expected = np.array([[5.0], [11.0], [17.0]], dtype=np.float32)
         np.testing.assert_allclose(res[0], output_expected, rtol=1e-05, atol=1e-08)
 
+    def test_numpy_byte_order(self):
+        sess = onnxrt.InferenceSession(get_name("mul_1.onnx"), providers=["CPUExecutionProvider"])
+        native = np.arange(1, 7, dtype=np.float32).reshape(3, 2)
+        swapped = native.astype(native.dtype.newbyteorder("S"))
+        value = onnxrt.OrtValue.ortvalue_from_numpy(native)
+        binding = sess.io_binding()
+        original = native.copy()
+        bound_ref = weakref.ref(original)
+        binding.bind_cpu_input("X", original)
+        del original
+        binding.bind_output("Y")
+        for data in (swapped, np.repeat(swapped, 2, axis=1)[:, ::2]):
+            with self.subTest(strides=data.strides):
+                self.assertFalse(data.dtype.isnative)
+                with self.assertRaisesRegex(RuntimeError, "native byte order"):
+                    sess.run(None, {"X": data})
+                with self.assertRaisesRegex(RuntimeError, "native byte order"):
+                    onnxrt.OrtValue.ortvalue_from_numpy(data)
+                with self.assertRaisesRegex(RuntimeError, "native byte order"):
+                    binding.bind_cpu_input("X", data)
+                with self.assertRaisesRegex(RuntimeError, "native byte order"):
+                    value.update_inplace(data)
+                np.testing.assert_array_equal(value.numpy(), np.arange(1, 7, dtype=np.float32).reshape(3, 2))
+
+        self.assertIsNotNone(bound_ref())
+        sess.run_with_iobinding(binding)
+        np.testing.assert_array_equal(binding.copy_outputs_to_cpu()[0], native * native)
+        native[0, 0] = 42
+        np.testing.assert_array_equal(value.numpy(), native)
+
     def test_run_model2_contiguous(self):
         sess = onnxrt.InferenceSession(get_name("matmul_1.onnx"), providers=available_providers)
         x = np.array([[2.0, 1.0], [4.0, 3.0], [6.0, 5.0]], dtype=np.float32)[:, [1, 0]]
@@ -2130,6 +2160,9 @@ class TestInferenceSession(unittest.TestCase):
         values = np.array([1.0, 2.0, 3.0], dtype=np.float32)
         # Linear indices
         indices = np.array([3, 5, 15], dtype=np.int64)
+        with self.assertRaisesRegex(RuntimeError, "native byte order"):
+            swapped = values.astype(values.dtype.newbyteorder("S"))
+            onnxrt.SparseTensor.sparse_coo_from_numpy(shape, swapped, indices, cpu_device)
         sparse_tensor = onnxrt.SparseTensor.sparse_coo_from_numpy(shape, values, indices, cpu_device)
         self.assertEqual(sparse_tensor.format(), onnxrt.OrtSparseFormat.ORT_SPARSE_COO)
         self.assertEqual(sparse_tensor.dense_shape(), shape)

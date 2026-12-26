@@ -54,8 +54,18 @@ bool IsNumpyArray(py::object& obj) {
   return PyObjectCheck_NumpyArray(obj.ptr());
 }
 
+static void CheckNativeByteOrder(PyArrayObject* array) {
+  if (!PyArray_ISNOTSWAPPED(array)) {
+    throw std::runtime_error(
+        "NumPy input must use native byte order. "
+        "Convert it with array.astype(array.dtype.newbyteorder('=')).");
+  }
+}
+
 int GetNumpyArrayType(const py::object& obj) {
-  return PyArray_TYPE(reinterpret_cast<PyArrayObject*>(obj.ptr()));
+  auto* array = reinterpret_cast<PyArrayObject*>(obj.ptr());
+  CheckNativeByteOrder(array);
+  return PyArray_TYPE(array);
 }
 
 bool IsNumericNumpyArray(const py::object& py_object) {
@@ -665,6 +675,7 @@ void CopyDataToTensor(const py::array& py_array, int npy_type, Tensor& tensor, c
 static std::unique_ptr<Tensor> CreateTensor(const AllocatorPtr& alloc, const std::string& name_input,
                                             PyArrayObject* pyObject, bool use_numpy_data_memory = true,
                                             const MemCpyFunc& mem_cpy_to_device = CpuToCpuMemCpy) {
+  CheckNativeByteOrder(pyObject);
   PyArrayObject* darray = PyArray_GETCONTIGUOUS(pyObject);
   ORT_ENFORCE(darray != nullptr, "The object must be a contiguous array for input '", name_input, "'.");
 
