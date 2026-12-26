@@ -2,7 +2,9 @@
 // Licensed under the MIT License.
 
 #pragma once
+#if !defined(ORT_MINIMAL_BUILD)
 #include <mutex>
+#endif
 #include <unordered_set>
 #include <filesystem>
 
