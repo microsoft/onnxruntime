@@ -7839,6 +7839,12 @@ This version of the operator has been available since version 1 of the 'com.micr
         sequence_length independent token rows. router_probs and optional router_weights must contain
         one corresponding row per token in either form.
   
+        Optional shared expert (inputs 21 to 24, CUDA only). With routed the result of the experts above, the output is
+          shared = round_T(shared_expert_activation @ shared_expert_weight^T)
+          gate = round_T(sigmoid(round_T(input @ shared_expert_gate_weight)))
+          output = round_T(round_T(routed) + round_T(shared * gate))
+        which equals a MatMulNBits and a GatedAdd in projected mode after the QMoE without these inputs.
+  
         The quantized weights are stored in column major order per expert.
         The quantization block size can be specified. If not provided, column wise quantization is used.
   
@@ -7940,6 +7946,12 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Post-normalization multiplier applied to selected routing weights when routing_type is 'sigmoid' (softmax routing only accepts 1.0).</dd>
 <dt><tt>routing_type</tt> : string</dt>
 <dd>Routing function ('softmax' or 'sigmoid').</dd>
+<dt><tt>shared_expert_block_size</tt> : int</dt>
+<dd>Block size of shared_expert_weight, as block_size of MatMulNBits.</dd>
+<dt><tt>shared_expert_weight_bits</tt> : int</dt>
+<dd>Bits of shared_expert_weight, as bits of MatMulNBits.</dd>
+<dt><tt>shared_expert_weight_prepacked</tt> : int</dt>
+<dd>Layout of shared_expert_weight, as weight_prepacked of MatMulNBits.</dd>
 <dt><tt>swiglu_fusion</tt> : int</dt>
 <dd>Gate/up layout for swiglu or geglu. 0: not fused (swiglu only), 1: fused and interleaved, 2: fused and not interleaved ([gate | up] for geglu).</dd>
 <dt><tt>swiglu_limit</tt> : float</dt>
@@ -7952,7 +7964,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Expert-weight layout selector with quantization-specific meanings. For quant_type='int', -1 and 1 select execution-provider-specific prepacked int4/int8 fc1/fc2 layouts. 0 selects raw [E,N,K/pack] tensors as produced by quantize_matmul_{4,8}bits. For quant_type='nvfp4' on CUDA, -1 (default) and 0 select legacy N-packed [E,K,N/2] bytes; 1 selects K-packed row-major [E,N,K/2] bytes while retaining logical [E,K,N/2] dimensions. NVFP4 block scales and global scales retain their original layouts and values. Ignored for other quantization types. Supported values are -1, 0, and 1; defaults to -1.</dd>
 </dl>
 
-#### Inputs (6 - 21)
+#### Inputs (6 - 25)
 
 <dl>
 <dt><tt>input</tt> : T</dt>
@@ -7997,6 +8009,14 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>3D optional float8e8m0 MXFP activation block-scale tensor for FC1 FP8 activation modes.</dd>
 <dt><tt>fc2_act_block_scale</tt> (optional) : T2</dt>
 <dd>3D optional float8e8m0 MXFP activation block-scale tensor for FC2 FP8 activation modes.</dd>
+<dt><tt>shared_expert_activation</tt> (optional) : T</dt>
+<dd>Activated first projection of a shared expert, shaped like input with last dimension shared_inter_size. Inputs 21 to 24 must be provided together; they add the gated shared expert described above to the output.</dd>
+<dt><tt>shared_expert_weight</tt> (optional) : tensor(uint8)</dt>
+<dd>Quantized weight of the shared expert's second projection, in the layout of the MatMulNBits input B for K = shared_inter_size and N = hidden_size.</dd>
+<dt><tt>shared_expert_scales</tt> (optional) : T</dt>
+<dd>Scales of shared_expert_weight, in the layout of the MatMulNBits input scales.</dd>
+<dt><tt>shared_expert_gate_weight</tt> (optional) : T</dt>
+<dd>2D tensor with shape (hidden_size, 1) that projects input to the gate of the shared expert.</dd>
 </dl>
 
 #### Outputs
