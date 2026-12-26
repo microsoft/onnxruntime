@@ -999,6 +999,41 @@ TEST(MathOpTest, Div_uint64) {
   test.Run();
 }
 
+template <typename T>
+static void TestCpuDivSignedOverflow() {
+  constexpr T min = std::numeric_limits<T>::min();
+  // ONNX does not specify the overflowing quotient; only assert CPU behavior.
+  {
+    OpTester test("Div", 14);
+    test.AddInput<T>("A", {4}, {-7, min, min, min + 1});
+    test.AddInput<T>("B", {4}, {3, -1, 1, -1});
+    test.AddOutput<T>("C", {4}, {-2, min, min, std::numeric_limits<T>::max()});
+    test.ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+  }
+  {
+    OpTester test("Div", 14);
+    test.AddInput<T>("A", {}, {min});
+    test.AddInput<T>("B", {3}, {-1, 1, 2});
+    test.AddOutput<T>("C", {3}, {min, min, min / 2});
+    test.ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+  }
+  {
+    OpTester test("Div", 14);
+    test.AddInput<T>("A", {3}, {min, -7, 7});
+    test.AddInput<T>("B", {}, {-1}, true);  // Constant divisor, dynamic dividend.
+    test.AddOutput<T>("C", {3}, {min, 7, -7});
+    test.ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+  }
+}
+
+TEST(MathOpTest, Div_int32_signed_overflow) {
+  TestCpuDivSignedOverflow<int32_t>();
+}
+
+TEST(MathOpTest, Div_int64_signed_overflow) {
+  TestCpuDivSignedOverflow<int64_t>();
+}
+
 TEST(MathOpTest, Div_int8_by_zero) {
   OpTester test("Div", 14);
   test.AddInput<int8_t>("A", {3}, {4, 8, 8});
