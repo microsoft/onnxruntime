@@ -56,7 +56,8 @@ static bool CheckAxesOnReduceMean(std::vector<int64_t>& axes_values, int64_t ran
     // axes_values should contain the last dim.
     return false;
   }
-  return true;
+  // ReduceMean before opset 11 accepts out-of-range axes, for example on a scalar.
+  return rank == -1 || axes_values.front() >= -rank;
 }
 
 static std::vector<int64_t> GetAxesFromReduceMeanNode(Node& reduce_mean_node, const Graph& graph) {
@@ -138,7 +139,7 @@ static bool TryGetScalarInitializerOrFloatCastAsDouble(const Graph& graph, const
 
   const Node* cast_node = graph.GetProducerNode(node_arg.Name());
   if (cast_node == nullptr ||
-      !graph_utils::IsSupportedOptypeVersionAndDomain(*cast_node, "Cast", {9, 13, 19, 21, 23, 24, 25}) ||
+      !graph_utils::IsSupportedOptypeVersionAndDomain(*cast_node, "Cast", {9, 13, 19, 21, 23, 24, 25, 28}) ||
       cast_node->InputDefs().empty() || cast_node->InputDefs()[0] == nullptr) {
     return false;
   }
@@ -192,6 +193,31 @@ static const NodeArg* GetOtherAddInput(const Node& add_node, const NodeArg& know
   }
 
   return nullptr;
+}
+
+static bool KeepsReducedDims(const Node& reduce_mean_node) {
+  const auto* keepdims = graph_utils::GetNodeAttribute(reduce_mean_node, "keepdims");
+  return keepdims == nullptr || keepdims->i() == 1;
+}
+
+// The output of a Cast may not have an inferred shape yet. It has the shape of the Cast input.
+static const ONNX_NAMESPACE::TensorShapeProto* GetShapeThroughCast(const Graph& graph, const NodeArg& arg) {
+  if (arg.Shape() != nullptr) {
+    return arg.Shape();
+  }
+  const Node* producer = graph.GetProducerNode(arg.Name());
+  const bool is_cast = producer != nullptr && graph_utils::IsSupportedOptypeVersionAndDomain(
+                                                  *producer, "Cast", {9, 13, 19, 21, 23, 24, 25, 28});
+  return is_cast ? producer->InputDefs()[0]->Shape() : nullptr;
+}
+
+// Broadcasting a single-element constant with more dimensions than X raises the output rank. The fused node keeps
+// the rank of X, which must not be a scalar.
+static bool PreservesRank(const Graph& graph, const NodeArg& constant, const NodeArg& x) {
+  const auto* constant_shape = GetShapeThroughCast(graph, constant);
+  const auto* x_shape = GetShapeThroughCast(graph, x);
+  const int x_rank = x_shape != nullptr ? x_shape->dim_size() : 1;
+  return constant_shape != nullptr && x_rank > 0 && constant_shape->dim_size() <= x_rank;
 }
 
 /**
@@ -286,6 +312,7 @@ Status LayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_level,
         !graph_utils::IsSupportedProvider(reduce_mean_node, GetCompatibleExecutionProviders()) ||
         (reduce_mean_node.GetOutputEdgesCount() != 1 && reduce_mean_node.GetOutputEdgesCount() != 2) ||
         graph.NodeProducesGraphOutput(reduce_mean_node) ||
+        !KeepsReducedDims(reduce_mean_node) ||
         !IsSupportedDataType(reduce_mean_node, 1)) {
       continue;
     }
@@ -449,6 +476,7 @@ Status LayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_level,
     if (!graph_utils::IsSupportedOptypeVersionAndDomain(reduce_mean2_node, "ReduceMean", {1, 11, 13, 18}) ||
         reduce_mean2_node.GetExecutionProviderType() != reduce_mean_node.GetExecutionProviderType() ||
         !optimizer_utils::CheckOutputEdges(graph, reduce_mean2_node, 1) ||
+        !KeepsReducedDims(reduce_mean2_node) ||
         !IsSupportedDataType(reduce_mean2_node, 1) ||
         reduce_mean2_node.GetInputEdgesCount() == 0) {
       continue;
@@ -523,7 +551,7 @@ Status LayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_level,
       continue;
     }
 
-    auto input_shape = reduce_mean_node.MutableInputDefs()[0]->Shape();
+    const auto* input_shape = GetShapeThroughCast(graph, *reduce_mean_node.InputDefs()[0]);
     auto rank = input_shape ? input_shape->dim().size() : -1;
     if (!CheckAxesOnReduceMean(axes_values, rank) ||
         !CheckAxesOnReduceMean(axes2_values, rank) ||
@@ -600,6 +628,11 @@ Status LayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_level,
     if (epsilon_input == nullptr ||
         !TryGetScalarInitializerOrFloatCastAsDouble(graph, *epsilon_input, epsilon) ||
         static_cast<double>(static_cast<float>(epsilon)) != epsilon) {
+      continue;
+    }
+
+    const NodeArg& x_arg = *reduce_mean_node.InputDefs()[0];
+    if (!PreservesRank(graph, *pow_node.InputDefs()[1], x_arg) || !PreservesRank(graph, *epsilon_input, x_arg)) {
       continue;
     }
 
@@ -695,7 +728,7 @@ Status SimplifiedLayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int gr
     if (!graph_utils::IsSupportedOptypeVersionAndDomain(reduce_mean_node, "ReduceMean", {1, 11, 13, 18}) ||
         reduce_mean_node.GetExecutionProviderType() != pow_node.GetExecutionProviderType() ||
         !optimizer_utils::CheckOutputEdges(graph, reduce_mean_node, 1) || !IsSupportedDataType(reduce_mean_node, 1) ||
-        reduce_mean_node.GetInputEdgesCount() == 0) {
+        !KeepsReducedDims(reduce_mean_node) || reduce_mean_node.GetInputEdgesCount() == 0) {
       continue;
     }
     nodes_to_remove.push_back(reduce_mean_node);
@@ -803,6 +836,11 @@ Status SimplifiedLayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int gr
     auto rmean_input_shape = reduce_mean_node.MutableInputDefs()[0]->Shape();
     auto rank = rmean_input_shape ? rmean_input_shape->dim().size() : -1;
     if (!CheckAxesOnReduceMean(axes_values, rank)) {
+      continue;
+    }
+
+    const NodeArg& x_arg = *pow_node.InputDefs()[0];
+    if (!PreservesRank(graph, *pow_node.InputDefs()[1], x_arg) || !PreservesRank(graph, *epsilon_input, x_arg)) {
       continue;
     }
 
