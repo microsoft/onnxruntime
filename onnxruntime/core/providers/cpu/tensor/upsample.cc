@@ -1002,6 +1002,7 @@ void ResizeBiCubic(int64_t batch_size,
   const size_t input_size = SafeInt<size_t>(input_height) * input_width;
   const size_t output_rows = narrow<size_t>(output_height);
   const size_t output_stride = narrow<size_t>(output_width);
+  const size_t cached_rows_size = SafeInt<size_t>(output_stride) * CubicModeGridLength;
 
   // Each output pixel is a weighted sum over a 4x4 grid.
   constexpr size_t grid_size = CubicModeGridLength * CubicModeGridLength;
@@ -1015,7 +1016,7 @@ void ResizeBiCubic(int64_t batch_size,
         // Input rows already interpolated in x dimension. Neighboring output rows mostly share them.
         // The rows one output row needs are at most 4 consecutive ones, so row % 4 gives each its own slot.
         constexpr size_t empty_slot = std::numeric_limits<size_t>::max();
-        InlinedVector<float> cached_rows(output_stride * CubicModeGridLength);
+        InlinedVector<float> cached_rows(cached_rows_size);
         std::array<size_t, CubicModeGridLength> cached_positions;
         cached_positions.fill(empty_slot);
 
