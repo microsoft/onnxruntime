@@ -405,7 +405,9 @@ Status ModelBuilder::Compile(std::unique_ptr<Model>& model) {
     named_operands.set(name, wnn_output);
   }
 
-  emscripten::val wnn_graph = wnn_builder_.call<emscripten::val>("build", named_operands).await();
+  emscripten::val wnn_graph;
+  ORT_RETURN_IF_ERROR(AwaitPromise(wnn_builder_.call<emscripten::val>("build", named_operands),
+                                   "Failed to build WebNN graph", &wnn_graph));
   if (!wnn_graph.as<bool>()) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Failed to build WebNN graph.");
   }

@@ -222,6 +222,11 @@ export declare namespace WebNN {
      */
     webnnRegisterMLContext: (sessionId: number, context: MLContext) => void;
     /**
+     * [exported from pre-jsep.js] Called when creating a WebNN session failed. Discards the graph inputs and outputs
+     * registered for that session.
+     */
+    webnnOnCreateSessionFailed: () => void;
+    /**
      * [exported from pre-jsep.js] Reserve a MLTensor ID attached to the current session.
      * @returns the MLTensor ID.
      */

@@ -41,6 +41,9 @@ Module["webnnInit"] = (params) => {
   Module["webnnOnReleaseSession"] = (sessionId) => {
     backend["onReleaseSession"](sessionId);
   };
+  Module["webnnOnCreateSessionFailed"] = () => {
+    backend["onCreateSessionFailed"]();
+  };
   Module["webnnCreateMLTensorDownloader"] = (tensorId, type) => {
     return backend["createMLTensorDownloader"](tensorId, type);
   };
