@@ -145,7 +145,7 @@ struct GQACachePreparationResult {
 };
 
 // This recipe covers only simultaneously-live preparation/cross-cutting transients.
-// Outputs, present KV tensors, constructor zeros_, prepacked xqa_head_sink_, and
+// Outputs, present KV tensors, prepacked xqa_head_sink_, and
 // backend-internal scratch are deliberately excluded. In particular, XQA backend-internal
 // and extra scratch is composed later; this recipe includes only the current
 // QKV preprocess term for an already-selected XQA route. Staged
@@ -271,6 +271,24 @@ constexpr size_t GetFlashDispatchedHeadSize(size_t head_size) noexcept {
                            : (head_size <= 128 ? 128 : (head_size <= 192 ? 192 : 256))));
 }
 
+// Single-token GQA decode with global attention and no per-head sink packs the G = num_heads / kv_num_heads
+// query heads of each KV group into FlashAttention's M dimension (seqlenq_ngroups_swapped) with zero transpose.
+constexpr bool CanUseGQAGroupedFlashDecode(int64_t sequence_length,
+                                           int64_t num_heads,
+                                           int64_t kv_num_heads,
+                                           int64_t local_window_size,
+                                           bool has_query_seqlens,
+                                           bool has_head_sink) noexcept {
+  return sequence_length == 1 &&
+         kv_num_heads > 0 &&
+         num_heads > kv_num_heads &&
+         (num_heads % kv_num_heads) == 0 &&
+         (num_heads / kv_num_heads) <= 64 &&
+         local_window_size <= 0 &&
+         !has_query_seqlens &&
+         !has_head_sink;
+}
+
 struct GQAFlashConfig {
   // Standalone recipes consume this value as-is. Complete recipes accept the
   // absolute length and apply the windowed resident/staged-capacity bound.
@@ -282,7 +300,24 @@ struct GQAFlashConfig {
   // past/present aliasing and kv_sequence_length. When composed into a complete
   // route, it must equal the authoritative preparation value.
   bool fast_decode = false;
+  bool has_head_sink = false;
 };
+
+// Shared grouped-decode predicate for Flash workspace planning, runtime dispatch, debug logging,
+// and tests. Quantized first prompts take FlashAttentionAndQuantizeKV (mha_fwd, not mha_fwd_kvcache).
+constexpr bool UsesGQAGroupedFlashDecode(const GQAWorkspaceProblem& problem,
+                                         const GQAFlashConfig& config) noexcept {
+  const bool is_quantized =
+      problem.k_quantization != GQAKvQuantizationType::None ||
+      problem.v_quantization != GQAKvQuantizationType::None;
+  return !(problem.is_first_prompt && is_quantized) &&
+         CanUseGQAGroupedFlashDecode(problem.sequence_length,
+                                     problem.num_heads,
+                                     problem.kv_num_heads,
+                                     config.local_window_size,
+                                     problem.has_query_seqlens,
+                                     config.has_head_sink);
+}
 
 // Flash owns up to three separate runtime allocations. Their offsets describe a
 // 256-byte-aligned concrete root; byte counts remain the exact allocation requests.
