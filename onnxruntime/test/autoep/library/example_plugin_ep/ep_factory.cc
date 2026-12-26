@@ -374,9 +374,10 @@ OrtStatus* ORT_API_CALL ExampleEpFactory::CreateEpImpl(OrtEpFactory* this_ptr,
                                                 config.advertise_ep_context_data_support));
   RETURN_IF_ERROR(GetSessionConfigEntryOrDefault(*session_options, kExampleEpTestOrtVersion, "current",
                                                  test_ort_version));
-  if (test_ort_version != "current" && test_ort_version != "30" && test_ort_version != "28") {
+  if (test_ort_version != "current" && test_ort_version != "32" && test_ort_version != "30" &&
+      test_ort_version != "28") {
     return factory->ort_api.CreateStatus(ORT_INVALID_ARGUMENT,
-                                         "Example EP test ORT version must be 'current', '30' or '28'.");
+                                         "Example EP test ORT version must be 'current', '32', '30' or '28'.");
   }
   RETURN_IF_ERROR(GetSessionConfigBoolOrDefault(*session_options, "ep.example.use_default_cpu_allocator",
                                                 false, config.use_default_cpu_allocator));
@@ -384,6 +385,18 @@ OrtStatus* ORT_API_CALL ExampleEpFactory::CreateEpImpl(OrtEpFactory* this_ptr,
                                                 false, config.test_read_ep_context_during_compile));
   RETURN_IF_ERROR(GetSessionConfigBoolOrDefault(*session_options, "ep.example.test_execute_ep_context",
                                                 false, config.test_execute_ep_context));
+
+  RETURN_IF_ERROR(GetSessionConfigEntryOrDefault(*session_options, "ep.example_ep.test_ep_cache_data_support",
+                                                 "1", config.ep_cache_data_support));
+  if (config.ep_cache_data_support != "0" && config.ep_cache_data_support != "1" &&
+      config.ep_cache_data_support != "error" && config.ep_cache_data_support != "unknown_flags") {
+    return factory->ort_api.CreateStatus(ORT_INVALID_ARGUMENT,
+                                         "Example EP cache data support must be '0', '1', 'error' or 'unknown_flags'.");
+  }
+  if (config.ep_cache_data_support != "0" && test_ort_version == "current") {
+    RETURN_IF_ERROR(factory->ep_api.SessionOptionsGetEpCacheDataFuncs(
+        session_options, &config.cache_read_func, &config.cache_write_func, &config.cache_state));
+  }
 
   std::string test_weightless_support;
   RETURN_IF_ERROR(GetSessionConfigEntryOrDefault(*session_options, kExampleEpTestWeightlessSupport, "",
@@ -436,9 +449,10 @@ OrtStatus* ORT_API_CALL ExampleEpFactory::CreateEpImpl(OrtEpFactory* this_ptr,
   auto dummy_ep = std::make_unique<ExampleEp>(
       *factory, factory->ep_name_, config, *logger,
       Ort::EpContextConfig{Ort::ConstSessionOptions{session_options}});
-  if (test_ort_version == "30" || test_ort_version == "28") {
+  if (test_ort_version != "current") {
     // Keep the support callbacks populated to verify that ORT ignores them for older EP versions. Version 28 predates
-    // GetWeightlessSupport().
+    // GetWeightlessSupport(), version 30 GetEpContextDataCallbackSupport() and version 32
+    // GetEpCacheDataCallbackSupport().
     dummy_ep->ort_version_supported = std::stoi(test_ort_version);
   }
   *ep = dummy_ep.release();

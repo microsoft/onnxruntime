@@ -234,6 +234,9 @@ struct SessionOptions {
   // Set via SessionOptionsSetWeightlessSourceModelBuffer.
   const void* weightless_source_model_data = nullptr;
   size_t weightless_source_model_data_size = 0;
+  OrtReadNamedBufferFunc ep_cache_data_read_func = nullptr;
+  OrtWriteNamedBufferFunc ep_cache_data_write_func = nullptr;
+  void* ep_cache_data_state = nullptr;
 };
 
 inline std::ostream& operator<<(std::ostream& os, const SessionOptions& session_options) {
