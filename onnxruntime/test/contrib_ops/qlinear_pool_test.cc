@@ -1,10 +1,14 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <algorithm>
+
 #include "gtest/gtest.h"
 #include "test/common/quantization_test_utils.h"
 #include "test/common/tensor_op_test_utils.h"
 #include "test/providers/provider_test_utils.h"
+#include "test/util/include/default_providers.h"
+#include "core/framework/session_options.h"
 #include "core/providers/common.h"
 #include "core/mlas/inc/mlas.h"
 
@@ -353,6 +357,53 @@ TEST(QLinearPoolTest, AveragePool3D_IncludePadPixel) {
 /*************************************************
  * Channels last test
  **************************************************/
+static void RunQLinearAveragePoolNhwcCeilMode(const std::vector<int64_t>& x_dims,
+                                              const std::vector<int64_t>& y_dims,
+                                              const std::vector<uint8_t>& expected) {
+  const size_t rank = x_dims.size() - 2;
+  const std::vector<int64_t> window(rank, 3);
+  std::vector<int64_t> pads(rank * 2, 0);
+  std::fill(pads.begin() + rank, pads.end(), 1);
+  std::vector<uint8_t> x_data(static_cast<size_t>(TensorShape(x_dims).Size()));
+  for (size_t i = 0; i < x_data.size(); i += 2) {
+    x_data[i] = 96;
+    x_data[i + 1] = 48;
+  }
+
+  OpTester test("QLinearAveragePool", 1, kMSDomain);
+  test.AddAttribute("kernel_shape", window);
+  test.AddAttribute("strides", window);
+  test.AddAttribute("pads", pads);
+  test.AddAttribute("ceil_mode", int64_t{1});
+  test.AddAttribute("count_include_pad", int64_t{1});
+  test.AddAttribute("channels_last", int64_t{1});
+  test.AddInput<uint8_t>("X", x_dims, x_data);
+  test.AddInput<float>("x_scale", {}, {0.125f});
+  test.AddInput<uint8_t>("x_zero_point", {}, {16});
+  test.AddInput<float>("y_scale", {}, {0.125f});
+  test.AddInput<uint8_t>("y_zero_point", {}, {16});
+  test.AddOutput<uint8_t>("Y", y_dims, expected);
+
+  SessionOptions session_options;
+  session_options.graph_optimization_level = TransformerLevel::Default;
+  test.Config(session_options).ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+}
+
+TEST(QLinearPoolTest, AveragePool1D_CeilModeIncludePad_nhwc) {
+  RunQLinearAveragePoolNhwcCeilMode({1, 4, 2}, {1, 2, 2}, {96, 48, 56, 32});
+}
+
+TEST(QLinearPoolTest, AveragePool2D_CeilModeIncludePad_nhwc) {
+  RunQLinearAveragePoolNhwcCeilMode({1, 4, 4, 2}, {1, 2, 2, 2},
+                                    {96, 48, 56, 32, 56, 32, 36, 24});
+}
+
+TEST(QLinearPoolTest, AveragePool3D_CeilModeIncludePad_nhwc) {
+  RunQLinearAveragePoolNhwcCeilMode({1, 4, 4, 4, 2}, {1, 2, 2, 2, 2},
+                                    {96, 48, 56, 32, 56, 32, 36, 24,
+                                     56, 32, 36, 24, 36, 24, 26, 20});
+}
+
 TEST(QLinearPoolTest, AveragePool1D_ExcludePadPixel_nhwc) {
   RunQLinearAveragePoolNhwc(
       {1, 1, 5},  // x shape
