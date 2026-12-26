@@ -19,6 +19,7 @@ BF16 cases require a confirmed compute capability of 8.0+; FP32/FP16 cases remai
 
 import functools
 import os
+import sys
 import unittest
 from unittest import mock
 
@@ -66,9 +67,14 @@ def has_w8a8_support():
     return capability[0] >= 12 or capability == (8, 9)
 
 
+def has_lazy_norm_support():
+    return torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0)
+
+
 HALF_TYPES = (TP.FLOAT16, TP.BFLOAT16) if has_bf16_support() else (TP.FLOAT16,)
 IO_TYPES = (TP.FLOAT, *HALF_TYPES)
 HC8_W8A8_OPTION = "ep.cuda.hyper_connection_hc8_w8a8_down_prefill"
+WEIGHT_NAMES = ("norm_scale", "down_weight", "up_weight", "inject_weight")
 
 
 def hc8_session(model, fused_up, w8a8_down, *, deterministic=False):
@@ -79,6 +85,17 @@ def hc8_session(model, fused_up, w8a8_down, *, deterministic=False):
     so.add_session_config_entry("ep.cuda.hyper_connection_hc8_fused_up", fused_up)
     if w8a8_down is not None:
         so.add_session_config_entry(HC8_W8A8_OPTION, w8a8_down)
+    return ort.InferenceSession(model, so, providers=["CUDAExecutionProvider"])
+
+
+def lazy_norm_session(model, lazy_norm, fused_up):
+    so = ort.SessionOptions()
+    so.log_severity_level = 3
+    so.add_session_config_entry("ep.cuda.hyper_connection_hc8", "1")
+    if lazy_norm is not None:
+        so.add_session_config_entry("ep.cuda.hyper_connection_lazy_norm", lazy_norm)
+    if fused_up is not None:
+        so.add_session_config_entry("ep.cuda.hyper_connection_hc8_fused_up", fused_up)
     return ort.InferenceSession(model, so, providers=["CUDAExecutionProvider"])
 
 
@@ -103,6 +120,21 @@ def hc8_fused_up_dispatches():
     cublas = hc8_session(model, "0", "0").run(["pre_output"], feeds)[0]
     fused = hc8_session(model, "1", "0").run(["pre_output"], feeds)[0]
     return not np.array_equal(fused, cublas)
+
+
+@functools.cache
+def provider_has_lazy_norm_kernels():
+    """Whether the CUDA provider contains the SM 9.0 lazy pre-norm kernels (only non-MSVC builds that target SM 9.0)."""
+    if sys.platform == "win32":
+        return False
+    hc8_fused_up_dispatches()  # loads the provider
+    with open("/proc/self/maps", encoding="utf-8") as maps:
+        libraries = {line.split()[-1] for line in maps if "onnxruntime" in line and line.rstrip().endswith(".so")}
+    for library in libraries:
+        with open(library, "rb") as binary:
+            if b"HcLazyDownKernel" in binary.read():
+                return True
+    return False
 
 
 def make_initializer(name, io_elem, tensor):
@@ -155,6 +187,17 @@ def build_model(io_elem, C, H, R, prologue, attrs, weights=None, dynamic=()):
         graph, opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid("com.microsoft", 1)]
     )
     model.ir_version = 10
+    return model
+
+
+def without_streams_out(model):
+    """Drops the node's optional streams_out output, not only the graph output."""
+    graph = model.graph
+    node = next(n for n in graph.node if n.op_type == "HyperConnectionLowRankMix")
+    cast = next(n for n in graph.node if n.input[0] == node.output[2])
+    graph.node.remove(cast)
+    graph.output.remove(next(o for o in graph.output if o.name == cast.output[0]))
+    del node.output[2]
     return model
 
 
@@ -582,6 +625,78 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
         model = build_model(HALF_TYPES[0], C, H, R, True, ATTRS, weights=weights)
         with self.assertRaisesRegex(Exception, "ep.cuda.hyper_connection_hc8"):
             ort.InferenceSession(model.SerializeToString(), so, providers=["CUDAExecutionProvider"])
+
+    @unittest.skipUnless(has_lazy_norm_support(), "the lazy pre-norm prefill needs compute capability 9.0")
+    def test_hc8_lazy_norm_prefill(self):
+        """From 1024 rows, SM 9.0 fuses the norm and the pre-mix into BF16 GEMMs over the hc8 weights by default.
+
+        Covers both prologue modes and row counts that end inside a tile of 64, 128 and 256 rows. The streams must equal
+        the cuBLAS path's bit for bit and the other outputs must match the reference.
+        """
+        if not provider_has_lazy_norm_kernels():
+            self.skipTest("the CUDA provider was built without the SM 9.0 lazy pre-norm kernels")
+        C, H, R = 4, 2048, 256
+        dtype = DTYPES[TP.BFLOAT16]
+        rtol, atol = tolerances(TP.BFLOAT16)
+        weights = make_inputs(dtype, 1, C, H, R, False, seed=29)
+        weights = {k: weights[k] for k in WEIGHT_NAMES}
+        ref_weights = {
+            k: hc8_dequantized(v).to(dtype).float() if k in ("down_weight", "up_weight") else v
+            for k, v in weights.items()
+        }
+        for prologue in (False, True):
+            model = build_model(TP.BFLOAT16, C, H, R, prologue, ATTRS, weights=weights)
+            serialized = model.SerializeToString()
+            default, off, over_fused_up = (
+                lazy_norm_session(serialized, lazy_norm, fused_up)
+                for lazy_norm, fused_up in ((None, None), ("0", None), (None, "1"))
+            )
+            for rows in (1023, 1024, 1025, 1217, 2049):
+                with self.subTest(prologue=prologue, rows=rows):
+                    inputs = {**make_inputs(dtype, rows, C, H, R, prologue, seed=rows), **weights}
+                    feeds = {k: v.numpy() for k, v in inputs.items() if k not in WEIGHT_NAMES}
+                    expected = reference({**inputs, **ref_weights}, dtype, C, H, ATTRS)
+                    actual = default.run(None, feeds)
+                    cublas = off.run(None, feeds)
+                    for a, e in zip(actual, expected, strict=True):
+                        np.testing.assert_allclose(a, e.numpy(), rtol=rtol, atol=atol)
+                    np.testing.assert_array_equal(actual[2], cublas[2])
+                    # The rounding differs from the cuBLAS path exactly when the lazy path runs.
+                    self.assertEqual(np.array_equal(actual[0], cublas[0]), rows < 1024)
+                    if rows >= 1024:
+                        for a, e in zip(over_fused_up.run(None, feeds), actual, strict=True):
+                            np.testing.assert_array_equal(a, e)
+
+            # The kernels need the post-mixed streams even when the node does not output them.
+            two_outputs = lazy_norm_session(without_streams_out(model).SerializeToString(), None, None)
+            for a, e in zip(two_outputs.run(None, feeds), actual[:2], strict=True):
+                np.testing.assert_array_equal(a, e)
+
+        with self.assertRaisesRegex(Exception, "ep.cuda.hyper_connection_lazy_norm"):
+            lazy_norm_session(serialized, "yes", None)
+
+    @unittest.skipUnless(has_lazy_norm_support(), "the lazy pre-norm prefill needs compute capability 9.0")
+    def test_hc8_lazy_norm_nonfinite_rows_stay_local(self):
+        """NaN and infinite rows propagate as on the cuBLAS path and leave the other rows of their tile alone."""
+        if not provider_has_lazy_norm_kernels():
+            self.skipTest("the CUDA provider was built without the SM 9.0 lazy pre-norm kernels")
+        C, H, R = 4, 2048, 256
+        dtype = DTYPES[TP.BFLOAT16]
+        rtol, atol = tolerances(TP.BFLOAT16)
+        weights = make_inputs(dtype, 1, C, H, R, False, seed=29)
+        weights = {k: weights[k] for k in WEIGHT_NAMES}
+        model = build_model(TP.BFLOAT16, C, H, R, False, ATTRS, weights=weights).SerializeToString()
+        streams = make_inputs(dtype, 1024, C, H, R, False, seed=50)["streams"].numpy()
+        streams[5, 0] = np.nan
+        streams[70, 3000] = np.inf
+        streams[1023, 8191] = -np.inf
+        streams[9] = 0.0
+        actual = lazy_norm_session(model, None, None).run(None, {"streams": streams})
+        cublas = lazy_norm_session(model, "0", None).run(None, {"streams": streams})
+        self.assertFalse(np.array_equal(actual[0], cublas[0], equal_nan=True), "the lazy path did not run")
+        for a, e in zip(actual, cublas, strict=True):
+            np.testing.assert_allclose(a, e, rtol=rtol, atol=atol, equal_nan=True)
+        self.assertEqual(np.unique(np.nonzero(~np.isfinite(actual[0]))[0]).tolist(), [5, 70, 1023])
 
     def test_hc8_fused_up_prefill(self):
         """ep.cuda.hyper_connection_hc8_fused_up opts prefill rows (>= 64) into the fused hc8 up kernel.

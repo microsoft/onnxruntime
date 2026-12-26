@@ -3958,7 +3958,8 @@ This version of the operator has been available since version 1 of the 'com.micr
   inject = cast_T(hn @ inject_weight), post_gate = cast_T(cast_T(sigmoid(cast_T(inject / gate_div))) * gate_mul).
   sigmoid is evaluated in float32 with expf and rounded once to T; it does not reproduce a Sigmoid kernel that
   rounds to T after every elementary operation. The accumulation order of the matrix products is fixed, so the
-  results are deterministic, but they are not bitwise identical to cuBLAS.
+  results are deterministic, but they are not bitwise identical to cuBLAS. A kernel that fuses several steps may keep
+  their intermediate results in float32 and approximate the sigmoid to within 1e-5.
 
 #### Version
 
