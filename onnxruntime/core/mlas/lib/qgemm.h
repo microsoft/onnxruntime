@@ -787,19 +787,58 @@ MlasSymmQGemmPackedOperation(
     //
 
     const int8_t* b = PackedB + RangeStartN * KernelType::PackedK * PackedCountK;
-    int32_t* c = C;
 
-    auto pa = PanelA;
-    size_t RowsRemaining = RangeCountM;
+    //
+    // The kernels read PackedCountK * PackedK bytes from every row of A, which
+    // can extend past K. Rows whose read would run past the end of the last
+    // row of A are copied to a zero padded buffer. Bytes read past K for other
+    // rows belong to subsequent rows and are multiplied by the zero padding of
+    // packed B.
+    //
 
-    while (RowsRemaining > 0) {
-        size_t RowsHandled = MlasSymmQGemmKernel<KernelType>(
-            pa, b, c, PackedCountK, RowsRemaining, RangeCountN, ldc, lda, PackedColumnSumBuffer);
+    const size_t AlignedK = PackedCountK * KernelType::PackedK;
+    size_t RowsInPlace = RangeCountM;
 
-        c += ldc * RowsHandled;
-        pa += lda * RowsHandled;
-        RowsRemaining -= RowsHandled;
+    if (AlignedK > K) {
+        if (lda == 0) {
+            RowsInPlace = 0;
+        } else {
+            const size_t RowsAfterRange = Shape->M - RangeStartM - RangeCountM;
+            const size_t TrailingRowsNeeded = 1 + (AlignedK - K - 1) / lda;
+            if (RowsAfterRange < TrailingRowsNeeded) {
+                RowsInPlace -= std::min(RangeCountM, TrailingRowsNeeded - RowsAfterRange);
+                // Split at a full row tile for both the NEON and SDOT kernels.
+                constexpr size_t KernelRows = 4;
+                RowsInPlace -= RowsInPlace % KernelRows;
+            }
+        }
     }
+
+    const auto RunRows = [&](const int8_t* a, int32_t* c, size_t RowCount, size_t StrideA) {
+        for (size_t m = 0; m < RowCount;) {
+            m += MlasSymmQGemmKernel<KernelType>(
+                a + m * StrideA, b, c + m * ldc, PackedCountK, RowCount - m, RangeCountN, ldc, StrideA,
+                PackedColumnSumBuffer);
+        }
+    };
+
+    if (RowsInPlace == RangeCountM) {
+        RunRows(PanelA, C, RangeCountM, lda);
+        return;
+    }
+
+    const size_t RowsRemaining = RangeCountM - RowsInPlace;
+    const size_t RowsToCopy = lda == 0 ? 1 : RowsRemaining;
+    MlasThreadedBufAlloc(UpAlignSize(RowsToCopy * AlignedK));
+    int8_t* PaddedA = reinterpret_cast<int8_t*>(ThreadedBufHolder.get());
+    for (size_t m = 0; m < RowsToCopy; ++m) {
+        int8_t* dst = PaddedA + m * AlignedK;
+        std::copy_n(PanelA + (RowsInPlace + m) * lda, K, dst);
+        std::fill_n(dst + K, AlignedK - K, int8_t(0));
+    }
+
+    RunRows(PanelA, C, RowsInPlace, lda);
+    RunRows(PaddedA, C + RowsInPlace * ldc, RowsRemaining, lda == 0 ? 0 : AlignedK);
 }
 
 
