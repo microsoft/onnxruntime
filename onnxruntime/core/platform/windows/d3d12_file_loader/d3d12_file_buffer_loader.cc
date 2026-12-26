@@ -105,6 +105,62 @@ D3D12_RESOURCE_DESC BufferDescription(
   return description;
 }
 
+using SourceFileKey = std::pair<HANDLE, std::wstring>;
+
+struct SourceFileKeyLess {
+  bool operator()(const SourceFileKey& left, const SourceFileKey& right) const noexcept {
+    if (left.first != right.first) {
+      return std::less<HANDLE>{}(left.first, right.first);
+    }
+    return left.second < right.second;
+  }
+};
+
+SourceFileKey MakeSourceFileKey(const D3D12FileBufferLoader::BufferSource& range) {
+  return {range.file_handle, range.file_handle != nullptr ? std::wstring{} : range.path};
+}
+
+common::Status OpenSourceFileHandle(
+    HANDLE source_handle,
+    const std::wstring& path,
+    DWORD flags,
+    const char* create_op,
+    const char* reopen_op,
+    wil::unique_hfile& out_handle) {
+  if (source_handle != nullptr) {
+    constexpr DWORD kDesiredAccess =
+        FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    for (DWORD share_mode :
+         {static_cast<DWORD>(FILE_SHARE_READ | FILE_SHARE_WRITE |
+                             FILE_SHARE_DELETE),
+          static_cast<DWORD>(FILE_SHARE_READ | FILE_SHARE_DELETE),
+          static_cast<DWORD>(FILE_SHARE_READ)}) {
+      out_handle.reset(ReOpenFile(
+          source_handle, kDesiredAccess, share_mode, flags));
+      if (out_handle) {
+        return common::Status::OK();
+      }
+      if (GetLastError() != ERROR_SHARING_VIOLATION) {
+        break;
+      }
+    }
+    const DWORD error = GetLastError();
+    return path.empty()
+               ? Win32Error(reopen_op, error)
+               : Win32FileError(reopen_op, path, error);
+  }
+
+  out_handle.reset(CreateFileW(
+      path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+      nullptr, OPEN_EXISTING,
+      FILE_ATTRIBUTE_NORMAL | flags,
+      nullptr));
+  if (!out_handle) {
+    return Win32FileError(create_op, path, GetLastError());
+  }
+  return common::Status::OK();
+}
+
 }  // namespace
 
 struct D3D12FileBufferLoader::FileReadRegion {
@@ -114,6 +170,7 @@ struct D3D12FileBufferLoader::FileReadRegion {
 
 struct D3D12FileBufferLoader::FileReadPlan {
   std::wstring path;
+  HANDLE source_handle = nullptr;
   wil::unique_hfile file;
   wil::unique_hfile buffered_tail_file;
   uint64_t size = 0;
@@ -342,7 +399,11 @@ common::Status D3D12FileBufferLoader::LoadInternal(
   sizes.reserve(ranges.size());
   for (size_t index = 0; index < ranges.size(); ++index) {
     const auto& range = ranges[index];
-    if (range.path.empty()) {
+    const bool has_valid_handle =
+        range.file_handle != nullptr &&
+        range.file_handle != INVALID_HANDLE_VALUE;
+    if (range.file_handle == INVALID_HANDLE_VALUE ||
+        (range.path.empty() && !has_valid_handle)) {
       return ORT_MAKE_STATUS(
           ONNXRUNTIME, INVALID_ARGUMENT,
           "File range ", index, " has an empty path.");
@@ -601,24 +662,25 @@ common::Status D3D12FileBufferLoader::LoadUma(
     wil::unique_hfile handle;
     uint64_t size = 0;
   };
-  std::map<std::wstring, SourceFile> files;
+  std::map<SourceFileKey, SourceFile, SourceFileKeyLess> files;
   uint64_t total_jobs = 0;
   for (const auto& range : ranges) {
     if (is_canceled()) {
       return CancelledStatus();
     }
-    auto [it, inserted] = files.try_emplace(range.path);
+    auto [it, inserted] = files.try_emplace(MakeSourceFileKey(range));
     auto& file = it->second;
     if (inserted) {
-      file.handle.reset(CreateFileW(
-          range.path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-          FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
-      if (!file.handle) {
-        return Win32FileError("CreateFileW(UMA)", range.path, GetLastError());
-      }
+      ORT_RETURN_IF_ERROR(OpenSourceFileHandle(
+          range.file_handle, range.path,
+          FILE_FLAG_OVERLAPPED | FILE_FLAG_SEQUENTIAL_SCAN,
+          "CreateFileW(UMA)", "ReOpenFile(UMA)", file.handle));
       LARGE_INTEGER size{};
       if (!GetFileSizeEx(file.handle.get(), &size)) {
-        return Win32FileError("GetFileSizeEx(UMA)", range.path, GetLastError());
+        const DWORD error = GetLastError();
+        return range.path.empty()
+                   ? Win32Error("GetFileSizeEx(UMA)", error)
+                   : Win32FileError("GetFileSizeEx(UMA)", range.path, error);
       }
       ORT_RETURN_IF(size.QuadPart < 0, "Source file has a negative size.");
       file.size = static_cast<uint64_t>(size.QuadPart);
@@ -636,8 +698,10 @@ common::Status D3D12FileBufferLoader::LoadUma(
   std::vector<size_t> read_order(ranges.size());
   std::iota(read_order.begin(), read_order.end(), size_t{0});
   std::sort(read_order.begin(), read_order.end(), [&](size_t left, size_t right) {
-    if (ranges[left].path != ranges[right].path) {
-      return ranges[left].path < ranges[right].path;
+    const auto left_key = MakeSourceFileKey(ranges[left]);
+    const auto right_key = MakeSourceFileKey(ranges[right]);
+    if (left_key != right_key) {
+      return SourceFileKeyLess{}(left_key, right_key);
     }
     return ranges[left].offset < ranges[right].offset;
   });
@@ -810,7 +874,7 @@ common::Status D3D12FileBufferLoader::LoadUma(
     }
     mappings[index].width = width;
     const auto& range = ranges[index];
-    const HANDLE file = files.at(range.path).handle.get();
+    const HANDLE file = files.at(MakeSourceFileKey(range)).handle.get();
     size_t added_jobs = 0;
     {
       std::lock_guard lock(jobs_mutex);
@@ -892,15 +956,16 @@ common::Status D3D12FileBufferLoader::CreateFileReadPlan(
     std::vector<FileReadPlan>& files) {
   // Group ranges by source file so each file is opened once. Later, aligned
   // overlapping ranges are merged to avoid redundant unbuffered reads.
-  std::map<std::wstring, size_t> file_indices;
+  std::map<SourceFileKey, size_t, SourceFileKeyLess> file_indices;
   for (size_t range_index = 0;
        range_index < ranges.size(); ++range_index) {
     const auto& range = ranges[range_index];
     const auto [file_index_it, inserted] =
-        file_indices.try_emplace(range.path, files.size());
+        file_indices.try_emplace(MakeSourceFileKey(range), files.size());
     if (inserted) {
       FileReadPlan file;
       file.path = range.path;
+      file.source_handle = range.file_handle;
       files.push_back(std::move(file));
     }
     files[file_index_it->second].buffer_source_indices.push_back(range_index);
@@ -911,16 +976,13 @@ common::Status D3D12FileBufferLoader::CreateFileReadPlan(
       return CancelledStatus();
     }
 
-    file.file.reset(CreateFileW(
-        file.path.c_str(), GENERIC_READ, FILE_SHARE_READ,
-        nullptr, OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED |
-            FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN,
-        nullptr));
-    if (!file.file) {
-      return Win32FileError(
-          "CreateFileW(unbuffered)", file.path, GetLastError());
-    }
+    ORT_RETURN_IF_ERROR(OpenSourceFileHandle(
+        file.source_handle, file.path,
+        FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING |
+            FILE_FLAG_SEQUENTIAL_SCAN,
+        "CreateFileW(unbuffered)",
+        "ReOpenFile(unbuffered)",
+        file.file));
 
     LARGE_INTEGER file_size{};
     if (!GetFileSizeEx(file.file.get(), &file_size)) {
@@ -955,16 +1017,12 @@ common::Status D3D12FileBufferLoader::CreateFileReadPlan(
           "upload_slot_size does not satisfy source file alignment.");
     }
     if (file.size % file.alignment != 0) {
-      file.buffered_tail_file.reset(CreateFileW(
-          file.path.c_str(), GENERIC_READ, FILE_SHARE_READ,
-          nullptr, OPEN_EXISTING,
-          FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED |
-              FILE_FLAG_SEQUENTIAL_SCAN,
-          nullptr));
-      if (!file.buffered_tail_file) {
-        return Win32FileError(
-            "CreateFileW(buffered tail)", file.path, GetLastError());
-      }
+      ORT_RETURN_IF_ERROR(OpenSourceFileHandle(
+          file.source_handle, file.path,
+          FILE_FLAG_OVERLAPPED | FILE_FLAG_SEQUENTIAL_SCAN,
+          "CreateFileW(buffered tail)",
+          "ReOpenFile(buffered tail)",
+          file.buffered_tail_file));
     }
 
     std::sort(
