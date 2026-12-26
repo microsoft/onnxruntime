@@ -43,10 +43,12 @@ Status PadSubgroupMatrixWeightColumns(ComputeContext& context, const Tensor& b, 
   program.AddInput({&b, ProgramTensorMetadataDependency::Rank, input_2d, 1})
       .AddOutput({padded.get(), ProgramTensorMetadataDependency::TypeAndRank, output_2d, 1})
       .SetDispatchGroupSize(CeilDiv<uint32_t>(output_size, WORKGROUP_SIZE))
-      .CacheHint(std::to_string(static_cast<int>(Mode::Constant)), false)
+      .CacheHint(std::to_string(static_cast<int>(Mode::Constant)), false, false)
       .AddUniformVariables({{gsl::span<const int32_t>(lower_pads.data(), lower_pads.size())},
                             {output_size},
-                            {kZeroPadValue}});
+                            {kZeroPadValue},
+                            {},
+                            {}});
   return context.RunProgram(program);
 }
 
