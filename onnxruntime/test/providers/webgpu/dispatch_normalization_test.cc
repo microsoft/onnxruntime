@@ -134,13 +134,16 @@ TEST(WebGpuDispatchNormalizationTest, Conv2dSpatialTiledConfigAndDeviceLimits) {
   EXPECT_EQ(config.pixel_threads, 32u);
   EXPECT_EQ(config.thread_count, 256u);
   EXPECT_EQ(config.pixel_block_width, 2u);
-  // Adapters that can execute subgroups smaller than 32 threads widen the pixel block so a
-  // tile row is not split across subgroups; uniform 32-wide (or wider) adapters keep it.
-  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(8), 4u);
-  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(16), 4u);
-  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(32), 2u);
-  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(64), 2u);
-  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(0), 2u);
+  // Adapters that can execute subgroups smaller than 32 threads widen the pixel block;
+  // Turing mixes in 4-wide too because it measures faster there on SF512.
+  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(8, "gen-12lp"), 4u);
+  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(16, "gen-12lp"), 4u);
+  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(32, "ampere"), 2u);
+  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(64, "ampere"), 2u);
+  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(0, "ampere"), 2u);
+  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(32, "turing"), 4u);
+  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(0, "turing"), 4u);
+  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(32, "blackwell"), 2u);
   ASSERT_TRUE(GetConv2dSpatialTiledConfig(32, config, false, 4));
   EXPECT_EQ(config.pixel_block_width, 4u);
   EXPECT_EQ(config.pixel_threads, 16u);
@@ -1679,9 +1682,11 @@ TEST_F(WebGpuDispatchExecutionTest, Conv2dSpatialTiledMatchesReference) {
   // 4-wide pixel blocks (small-subgroup adapters), vec4 and scalar output paths.
   RunConv2dSpatialTiledCase<float>(Ep(), {1, 9, 7, 4, 32, 1, {1, 1, 1, 1}, true, ActivationKind::Relu, 0.0f, 0.0f, 0, false, 4});
   RunConv2dSpatialTiledCase<float>(Ep(), {1, 7, 9, 4, 2, 1, {1, 1, 1, 1}, true, ActivationKind::None, 0.0f, 0.0f, 0, false, 4});
-  // 4-wide blocks across input chunks (Cin=16), weight prefetch on and off.
-  RunConv2dSpatialTiledCase<float>(Ep(), {1, 9, 7, 16, 96, 1, {1, 1, 1, 1}, true, ActivationKind::None, 0.0f, 0.0f, 0, true, 4});
+  // 4-wide blocks across input chunks (Cin=16) and the 8x8 tile (Cout=64); weight prefetch
+  // stays 2-wide only.
+  RunConv2dSpatialTiledCase<float>(Ep(), {1, 9, 7, 16, 96, 1, {1, 1, 1, 1}, true, ActivationKind::None, 0.0f, 0.0f, 0, false, 4});
   RunConv2dSpatialTiledCase<float>(Ep(), {1, 9, 7, 16, 32, 1, {1, 1, 1, 1}, true, ActivationKind::Relu, 0.0f, 0.0f, 0, false, 4});
+  RunConv2dSpatialTiledCase<float>(Ep(), {1, 9, 7, 8, 64, 1, {1, 1, 1, 1}, true, ActivationKind::Relu, 0.0f, 0.0f, 0, false, 4});
   if (supports_f16) {
     RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {1, 13, 15, 4, 32, 1, {1, 1, 1, 1}, true, ActivationKind::Relu});
     RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {2, 9, 11, 12, 64, 1, {1, 1, 1, 1}, true, ActivationKind::Gelu});
@@ -1689,7 +1694,7 @@ TEST_F(WebGpuDispatchExecutionTest, Conv2dSpatialTiledMatchesReference) {
     RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {1, 7, 9, 4, 2, 1, {1, 1, 1, 1}, true, ActivationKind::Relu});
     RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {1, 9, 7, 16, 96, 1, {1, 1, 1, 1}, true, ActivationKind::None, 0.0f, 0.0f, 0, true});
     RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {1, 13, 15, 4, 32, 1, {1, 0, 1, 0}, true, ActivationKind::Relu, 0.0f, 0.0f, 0, false, 4});
-    RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {1, 9, 7, 16, 96, 1, {1, 1, 1, 1}, true, ActivationKind::None, 0.0f, 0.0f, 0, true, 4});
+    RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {1, 9, 7, 16, 96, 1, {1, 1, 1, 1}, true, ActivationKind::None, 0.0f, 0.0f, 0, false, 4});
   }
 }
 

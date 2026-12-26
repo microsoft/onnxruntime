@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string_view>
 #include <vector>
 
 #include "core/framework/data_types.h"
@@ -37,10 +38,11 @@ bool GetConv2dSpatialTiledConfig(uint32_t output_channels,
                                  bool narrow_output_tile = false,
                                  uint32_t pixel_block_width = 2);
 
-// Pixel-block width for a thread along the tile width. Adapters that can execute subgroups
-// smaller than 32 threads may split a 32-wide pixel row (2x2 block on a 16-wide tile) across
-// subgroups; widening the block to 4 narrows the row to 16 threads.
-uint32_t Conv2dSpatialTiledPixelBlockWidth(uint32_t subgroup_min_size);
+// Pixel-block width for a thread along the tile width: 4-wide halves the per-tile pixel
+// threads (16x8: 32 -> 16; 8x8: 16 -> 8) and total threads. Selected for small-subgroup
+// adapters and for Turing, which measures faster at 4-wide on SF512 while newer NVIDIA
+// families regress.
+uint32_t Conv2dSpatialTiledPixelBlockWidth(uint32_t subgroup_min_size, std::string_view architecture);
 
 bool CanApplyConv2dSpatialTiled(bool is_channels_last, int64_t group, MLDataType data_type,
                                 int64_t kernel_height, int64_t kernel_width,

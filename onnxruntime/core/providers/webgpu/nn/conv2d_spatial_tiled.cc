@@ -52,8 +52,8 @@ bool ProductFitsUint32(std::initializer_list<int64_t> factors) {
 }
 }  // namespace
 
-uint32_t Conv2dSpatialTiledPixelBlockWidth(uint32_t subgroup_min_size) {
-  return (subgroup_min_size > 0 && subgroup_min_size < 32) ? 4u : 2u;
+uint32_t Conv2dSpatialTiledPixelBlockWidth(uint32_t subgroup_min_size, std::string_view architecture) {
+  return ((subgroup_min_size > 0 && subgroup_min_size < 32) || architecture == "turing") ? 4u : 2u;
 }
 
 bool GetConv2dSpatialTiledConfig(uint32_t output_channels,
@@ -190,6 +190,10 @@ Status Conv2dSpatialTiledProgram::GenerateShaderCode(ShaderHelper& shader) const
   const uint32_t tile_width = TileWidthFor(output_vectors_tile);
   const uint32_t tile_height = kTileHeight;
   const bool vector_output = output_components_ == 4;
+  if (pixel_block_width_ != 2 && pixel_block_width_ != 4) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                           "Conv2dSpatialTiled does not support pixel block width ", pixel_block_width_, ".");
+  }
   const uint32_t pixel_block_width = pixel_block_width_;
   const uint32_t accumulators_per_thread = pixel_block_width_ * kPixelBlockHeight;
   const bool valid_components =

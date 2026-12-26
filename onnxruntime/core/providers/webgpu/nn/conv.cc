@@ -387,8 +387,11 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
         (has_bias ? GetStorageBufferSegmentCount(bias->SizeInBytes(), limits.maxStorageBufferBindingSize) : 0) +
         (has_residual ? GetStorageBufferSegmentCount(residual->SizeInBytes(), limits.maxStorageBufferBindingSize) : 0) +
         GetStorageBufferSegmentCount(output->SizeInBytes(), limits.maxStorageBufferBindingSize);
+    const auto& adapter_info = context.AdapterInfo();
+    const uint32_t subgroup_min_size =
+        context.HasFeature(wgpu::FeatureName::Subgroups) ? adapter_info.subgroupMinSize : 0u;
     const uint32_t pixel_block_width =
-        Conv2dSpatialTiledPixelBlockWidth(context.AdapterInfo().subgroupMinSize);
+        Conv2dSpatialTiledPixelBlockWidth(subgroup_min_size, adapter_info.architecture);
     Conv2dSpatialTiledConfig spatial_config;
     ORT_RETURN_IF_NOT(GetConv2dSpatialTiledConfig(output_channels_u32, spatial_config, false, pixel_block_width),
                       "Spatial tiled eligibility and configuration disagree.");
@@ -419,7 +422,7 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
         return static_cast<uint64_t>(batch) * dx * dy * oc_tiles;
       };
       const uint64_t base_workgroups = count_workgroups(spatial_config);
-      if (Conv2dSpatialTiledPrefersWeightPrefetch(base_workgroups)) {
+      if (pixel_block_width == 2 && Conv2dSpatialTiledPrefersWeightPrefetch(base_workgroups)) {
         Conv2dSpatialTiledConfig narrow_config;
         if (GetConv2dSpatialTiledConfig(output_channels_u32, narrow_config, true, pixel_block_width) &&
             fits_geometry(/*narrow=*/true) &&
@@ -440,9 +443,11 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
       auto reduced_weight_shape = ReduceShapeByComponents(modified_input_output_shapes[1], output_components);
       auto reduced_output_shape =
           ReduceShapeByComponents(modified_input_output_shapes[has_bias ? 3 : 2], output_components);
-      // Three prefetched weight slots live in registers across all 9 taps; restrict prefetch to
-      // the narrow/scalar tiles whose two-slot staging was benchmarked register-spill neutral.
+      // With the 2-wide block, narrow/scalar tiles use 256-thread workgroups and two prefetched
+      // weight slots that were benchmarked register-spill neutral. A 4-wide block halves
+      // thread_count (three or more weight slots), so prefetch stays 2-wide only.
       const bool prefetch_weights =
+          pixel_block_width == 2 &&
           spatial_config.output_vectors_tile <= 8 &&
           Conv2dSpatialTiledPrefersWeightPrefetch(
               static_cast<uint64_t>(dispatch_x) * dispatch_y * dispatch_z);
