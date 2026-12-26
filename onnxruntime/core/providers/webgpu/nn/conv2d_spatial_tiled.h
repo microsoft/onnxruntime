@@ -40,8 +40,8 @@ bool GetConv2dSpatialTiledConfig(uint32_t output_channels,
 
 // Pixel-block width for a thread along the tile width: 4-wide halves the per-tile pixel
 // threads (16x8: 32 -> 16; 8x8: 16 -> 8) and total threads. Selected for small-subgroup
-// adapters and for Turing, which measures faster at 4-wide on SF512 while newer NVIDIA
-// families regress.
+// adapters and for Turing, which measures faster at 4-wide while newer NVIDIA families
+// regress.
 uint32_t Conv2dSpatialTiledPixelBlockWidth(uint32_t subgroup_min_size, std::string_view architecture);
 
 bool CanApplyConv2dSpatialTiled(bool is_channels_last, int64_t group, MLDataType data_type,

@@ -135,7 +135,7 @@ TEST(WebGpuDispatchNormalizationTest, Conv2dSpatialTiledConfigAndDeviceLimits) {
   EXPECT_EQ(config.thread_count, 256u);
   EXPECT_EQ(config.pixel_block_width, 2u);
   // Adapters that can execute subgroups smaller than 32 threads widen the pixel block;
-  // Turing mixes in 4-wide too because it measures faster there on SF512.
+  // Turing also uses 4-wide because it measures faster there.
   EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(8, "gen-12lp"), 4u);
   EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(16, "gen-12lp"), 4u);
   EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(32, "ampere"), 2u);
