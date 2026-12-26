@@ -5553,7 +5553,8 @@ ONNX_NAMESPACE::GraphProto Graph::ToGraphProtoWithExternalInitializers(
     // Delete if the external data file is empty
     if (external_empty_pos == external_stream.tellp()) {
       external_stream.close();
-      std::remove(modified_external_file_path.string().c_str());
+      std::error_code ec;
+      std::filesystem::remove(modified_external_file_path, ec);
     }
   }
 
