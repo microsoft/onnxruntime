@@ -55,7 +55,7 @@ class AsyncWorker : public HostObject, public std::enable_shared_from_this<Async
                   resolveFunc_ = std::make_shared<Value>(rt, args[0]);
                   rejectFunc_ = std::make_shared<Value>(rt, args[1]);
                   cancel_ = false;
-                  worker_ = std::thread([this]() {
+                  worker_ = std::thread([this, weakSelf = weak_from_this()]() {
                     if (!cancel_) {
                       bool finished = false;
                       try {
@@ -63,12 +63,18 @@ class AsyncWorker : public HostObject, public std::enable_shared_from_this<Async
                         // Dispatch can release the last worker reference on this thread.
                         onFinished();
                         finished = true;
-                        dispatchResolve();
+                        // The last JS owner can be released while this thread runs; dispatching through
+                        // shared_from_this() would then throw bad_weak_ptr from the catch handler below.
+                        if (auto self = weakSelf.lock()) {
+                          self->dispatchResolve();
+                        }
                       } catch (const std::exception& e) {
                         if (!finished) {
                           onFinished();
                         }
-                        dispatchReject(e.what());
+                        if (auto self = weakSelf.lock()) {
+                          self->dispatchReject(e.what());
+                        }
                       }
                     } else {
                       onFinished();
