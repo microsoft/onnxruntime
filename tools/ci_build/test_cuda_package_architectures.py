@@ -194,6 +194,13 @@ message(STATUS "RESULT MIN86=${min86}")
         results = self._configure(architectures, 'message(STATUS "RESULT ARCHS=${CMAKE_CUDA_ARCHITECTURES}")')
         return results["ARCHS"]
 
+    def test_sm107_is_normalized_to_architecture_specific_target(self):
+        # Baseline sm_107 rejects cvt.e2m1x2.f32 used by the FP4 QMoE kernels; like the other accelerated
+        # architectures, 107 must be normalized to its architecture-specific target.
+        for architectures in ("107", "107-real"):
+            with self.subTest(architectures=architectures):
+                self.assertEqual(self._normalized_architectures(architectures), "107a-real")
+
     def test_linux_aarch64_wheel_architectures_keep_family_targets(self):
         results = self._configure(
             self._aarch64_wheel_architectures(),
