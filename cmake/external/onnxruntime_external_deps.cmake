@@ -85,6 +85,18 @@ if (onnxruntime_BUILD_UNIT_TESTS)
     FIND_PACKAGE_ARGS 1.14.0...<2.0.0 NAMES GTest
   )
   FetchContent_MakeAvailable(googletest)
+  # googletest builds with warnings as errors for MSVC-like compilers, and gtest-printers.h converts char8_t to
+  # char32_t, which newer clang-cl versions warn about.
+  if (TARGET gtest AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+    check_cxx_compiler_flag(-Wcharacter-conversion HAS_CHARACTER_CONVERSION_WARNING)
+    if (HAS_CHARACTER_CONVERSION_WARNING)
+      foreach(googletest_target IN ITEMS gtest gtest_main gmock gmock_main)
+        if (TARGET ${googletest_target})
+          target_compile_options(${googletest_target} PRIVATE -Wno-character-conversion)
+        endif()
+      endforeach()
+    endif()
+  endif()
 endif()
 
 if (onnxruntime_BUILD_BENCHMARKS)
@@ -137,7 +149,9 @@ if(NOT ONNX_CUSTOM_PROTOC_EXECUTABLE AND NOT onnxruntime_USE_VCPKG)
       set(ONNX_CUSTOM_PROTOC_EXECUTABLE ${protoc_binary_SOURCE_DIR}/bin/protoc)
       set(PROTOC_EXECUTABLE ${ONNX_CUSTOM_PROTOC_EXECUTABLE})
     endif()
-  elseif (CMAKE_CROSSCOMPILING)
+  # clang-cl AddressSanitizer builds would instrument a protoc built from source, which then needs the ASan runtime DLL
+  # while the build runs it. Use the prebuilt host protoc for them, as for cross-compiling.
+  elseif (CMAKE_CROSSCOMPILING OR onnxruntime_ENABLE_CLANG_CL_ADDRESS_SANITIZER)
     message(STATUS "CMAKE_HOST_SYSTEM_NAME: ${CMAKE_HOST_SYSTEM_NAME}")
     if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Windows")
       if(CMAKE_HOST_SYSTEM_PROCESSOR STREQUAL "AMD64")
@@ -188,7 +202,10 @@ if (ONNX_CUSTOM_PROTOC_EXECUTABLE)
                         "but protoc executable was not found there.")
   endif()
 
-  set(protobuf_BUILD_PROTOC_BINARIES OFF CACHE BOOL "Build protoc" FORCE)
+  # A normal variable rather than a cache entry, so that protoc is built again once a later configuration of this build
+  # directory stops selecting a prebuilt protoc (for example when AddressSanitizer is turned off). Protobuf's option()
+  # honors it under policy CMP0077.
+  set(protobuf_BUILD_PROTOC_BINARIES OFF)
 endif()
 
 #Here we support two build mode:
