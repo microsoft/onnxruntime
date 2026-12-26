@@ -977,6 +977,68 @@ TEST(LeakyReluGradInferenceTest, Basic) {
 }
 #endif
 
+#if defined(USE_CUDA)
+template <typename T>
+static void CheckCudaGelu(const char* op_name, int opset, const char* domain, bool approximate,
+                          const std::vector<int64_t>& dims, const std::vector<float>& values) {
+  std::vector<T> input;
+  std::vector<T> expected;
+  for (float x : values) {
+    input.emplace_back(x);
+    const float y = approximate
+                        ? 0.5f * x * (1.0f + std::tanh(0.7978845608028654f * (x + 0.044715f * x * x * x)))
+                        : 0.5f * x * (1.0f + std::erf(x * static_cast<float>(M_SQRT1_2)));
+    expected.emplace_back(y);
+  }
+
+  OpTester test(op_name, opset, domain);
+  test.AddInput<T>("X", dims, input);
+  test.AddOutput<T>("Y", dims, expected);
+  if (opset == 20) {
+    test.AddAttribute("approximate", approximate ? "tanh" : "none");
+  }
+
+  SessionOptions options;
+  ORT_THROW_IF_ERROR(options.config_options.AddConfigEntry("session.disable_cpu_ep_fallback", "1"));
+  std::vector<std::unique_ptr<IExecutionProvider>> providers;
+  providers.push_back(DefaultCudaExecutionProvider());
+  test.Run(options, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &providers);
+}
+
+TEST_F(ActivationOpTest, GeluScalarCuda) {
+  if (!DefaultCudaExecutionProvider()) GTEST_SKIP() << "CUDA EP unavailable";
+  for (bool approximate : {false, true}) {
+    CheckCudaGelu<float>("Gelu", 20, kOnnxDomain, approximate, {}, {1.0f});
+    CheckCudaGelu<MLFloat16>("Gelu", 20, kOnnxDomain, approximate, {}, {1.0f});
+    CheckCudaGelu<double>("Gelu", 20, kOnnxDomain, approximate, {}, {1.0f});
+    if (CudaHasBF16Support()) {
+      CheckCudaGelu<BFloat16>("Gelu", 20, kOnnxDomain, approximate, {}, {1.0f});
+    }
+  }
+}
+
+TEST_F(ActivationOpTest, GeluTanhFloat16Cuda) {
+  if (!DefaultCudaExecutionProvider()) GTEST_SKIP() << "CUDA EP unavailable";
+  CheckCudaGelu<MLFloat16>("Gelu", 20, kOnnxDomain, true, {1}, {1.0f});
+  CheckCudaGelu<MLFloat16>("Gelu", 20, kOnnxDomain, true, {3}, {-1.0f, 0.0f, 1.0f});
+  CheckCudaGelu<MLFloat16>("Gelu", 20, kOnnxDomain, true, {2}, {-1.0f, 1.0f});
+  CheckCudaGelu<MLFloat16>("Gelu", 20, kOnnxDomain, true, {0}, {});
+}
+
+#ifndef DISABLE_CONTRIB_OPS
+TEST_F(ActivationOpTest, ContribGeluScalarCuda) {
+  if (!DefaultCudaExecutionProvider()) GTEST_SKIP() << "CUDA EP unavailable";
+  CheckCudaGelu<float>("Gelu", 1, kMSDomain, false, {}, {1.0f});
+  CheckCudaGelu<MLFloat16>("Gelu", 1, kMSDomain, false, {}, {1.0f});
+}
+
+TEST_F(ActivationOpTest, FastGeluOddFloat16Cuda) {
+  if (!DefaultCudaExecutionProvider()) GTEST_SKIP() << "CUDA EP unavailable";
+  CheckCudaGelu<MLFloat16>("FastGelu", 1, kMSDomain, true, {3}, {-1.0f, 0.0f, 1.0f});
+}
+#endif
+#endif
+
 // Remove DNNL from running this test because DNNL Gelu op seems not check domain for kernel implementation.
 // It will run the DNNL Gelu op which only be part of standard of Gelu-20 op.
 // [TODO] Temporarily ignore this test for OpenVINO to avoid an exception due to mishandling of the

@@ -29,12 +29,6 @@ REGISTER_KERNEL_TYPED(double)
 template <typename T>
 Status Gelu<T>::ComputeInternal(OpKernelContext* context) const {
   const Tensor* input = context->Input<Tensor>(0);
-  const auto& input_dims = input->Shape().GetDims();
-  if (input_dims.size() < 1) {
-    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
-                           "Input 0 is expected to have 1 or more dimensions, got ", input_dims.size());
-  }
-
   Tensor* output = context->Output(0, input->Shape());
 
   int64_t input_length = input->Shape().Size();
