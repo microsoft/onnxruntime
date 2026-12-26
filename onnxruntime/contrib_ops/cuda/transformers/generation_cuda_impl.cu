@@ -415,7 +415,7 @@ __global__ void BeamSearchScorer_Process(BeamScorerState& state_cpu,
     //  Check if we are done so that we can save a pad step if all(done)
     if (beam_hyp.beams_used_ == num_beams) {
       if constexpr (!early_stopping) {
-        float best_sum_logprobs = *std::max_element(next_scores + batch_start, next_scores + batch_start + top_k);
+        float best_sum_logprobs = *std::max_element(next_scores + batch * top_k, next_scores + batch * top_k + top_k);
         if (beam_hyp.CanImprove(best_sum_logprobs, sequence_length)) {
           return;
         }

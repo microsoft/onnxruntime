@@ -171,7 +171,7 @@ void BeamSearchScorer::Process(ISequences& sequences,
       continue;
 
     if (!early_stopping_) {
-      gsl::span<const float> topk_scores = next_scores.subspan(batch * num_beams_, top_k);
+      gsl::span<const float> topk_scores = next_scores.subspan(batch * top_k, top_k);
       const auto best_sum_logprobs = std::max_element(topk_scores.begin(), topk_scores.end());
       if (beam_hyp.CanImprove(*best_sum_logprobs, sequence_length))
         continue;
