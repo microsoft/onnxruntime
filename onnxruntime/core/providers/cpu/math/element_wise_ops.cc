@@ -689,6 +689,16 @@ Status Mul<MLFloat16>::Compute(OpKernelContext* context) const {
   return Status::OK();
 }
 
+// The exact quotient of min / -1 is not representable. Return the wrapped
+// value, as for the narrower signed types, without evaluating that division.
+template <typename T>
+static T SignedQuotient(T lhs, T rhs) {
+  if (rhs == T{-1} && lhs == std::numeric_limits<T>::min()) {
+    return lhs;
+  }
+  return lhs / rhs;
+}
+
 template <typename T>
 Status Div<T>::Compute(OpKernelContext* context) const {
   // Integer division by zero is undefined behavior in C++ and causes a hardware exception.
@@ -703,6 +713,26 @@ Status Div<T>::Compute(OpKernelContext* context) const {
         ORT_RETURN_IF(b_data[i] == T{0}, "Integer division by zero");
       }
     }
+  }
+
+  // int8 and int16 are promoted to int before division. Only the wider
+  // signed types can overflow in the division itself.
+  if constexpr (std::is_same_v<T, int32_t> || std::is_same_v<T, int64_t>) {
+    ProcessBroadcastSpanFuncs funcs{
+        [](BroadcastHelper& bh) {
+          const T lhs = bh.ScalarInput0<T>();
+          bh.OutputEigen<T>() = bh.EigenInput1<T>().unaryExpr([lhs](T rhs) { return SignedQuotient(lhs, rhs); });
+        },
+        [](BroadcastHelper& bh) {
+          const T rhs = bh.ScalarInput1<T>();
+          bh.OutputEigen<T>() = bh.EigenInput0<T>().unaryExpr([rhs](T lhs) { return SignedQuotient(lhs, rhs); });
+        },
+        [](BroadcastHelper& bh) {
+          bh.OutputEigen<T>() = bh.EigenInput0<T>().binaryExpr(
+              bh.EigenInput1<T>(), [](T lhs, T rhs) { return SignedQuotient(lhs, rhs); });
+        }};
+    UntypedBroadcastTwo(*context, funcs, 1.0);
+    return Status::OK();
   }
 
   ProcessBroadcastSpanFuncs funcs{
