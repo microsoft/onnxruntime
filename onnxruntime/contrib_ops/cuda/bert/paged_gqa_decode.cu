@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 #include "contrib_ops/cuda/bert/paged_gqa_decode.h"
+#include "contrib_ops/cuda/bert/paged_gqa_decode.cuh"
 
 #include <cuda_fp16.h>
 
@@ -19,226 +20,41 @@ namespace cuda {
 
 namespace {
 
-constexpr int kHead = 128;
-constexpr int kRows = 16;  // query heads of one KV head: the MMA M dimension
+using namespace paged_gqa;
+
 constexpr int kWarps = 4;
 constexpr int kThreads = kWarps * 32;
 constexpr int kWarpKeys = 32;        // keys of one warp tile
 constexpr int kVStride = kHead + 8;  // FP16 elements per shared V row (16-byte rows stay ldmatrix conflict free)
 constexpr int kMaxSplits = 64;
-constexpr float kLog2E = 1.4426950408889634f;
-
-// Four INT8 values -> two FP16 pairs, exact: the biased byte b + 128 becomes the half 1024 + (b + 128), from which
-// 1152 is subtracted.
-__device__ __forceinline__ void Int8x4ToHalf2x2(uint32_t v, uint32_t& lo, uint32_t& hi) {
-  const uint32_t u = v ^ 0x80808080u;
-  uint32_t h01 = __byte_perm(u, 0x64646464u, 0x7150);
-  uint32_t h23 = __byte_perm(u, 0x64646464u, 0x7352);
-  const half2 bias = __halves2half2(__ushort_as_half(0x6480), __ushort_as_half(0x6480));
-  const half2 r01 = __hsub2(*reinterpret_cast<half2*>(&h01), bias);
-  const half2 r23 = __hsub2(*reinterpret_cast<half2*>(&h23), bias);
-  lo = *reinterpret_cast<const uint32_t*>(&r01);
-  hi = *reinterpret_cast<const uint32_t*>(&r23);
-}
-
-// Four INT4 codes q + 8, one per byte of u -> two FP16 pairs of q, exact like Int8x4ToHalf2x2 (1032 = 1024 + 8).
-__device__ __forceinline__ void Int4x4ToHalf2x2(uint32_t u, uint32_t& lo, uint32_t& hi) {
-  uint32_t h01 = __byte_perm(u, 0x64646464u, 0x7150);
-  uint32_t h23 = __byte_perm(u, 0x64646464u, 0x7352);
-  const half2 bias = __halves2half2(__ushort_as_half(0x6408), __ushort_as_half(0x6408));
-  const half2 r01 = __hsub2(*reinterpret_cast<half2*>(&h01), bias);
-  const half2 r23 = __hsub2(*reinterpret_cast<half2*>(&h23), bias);
-  lo = *reinterpret_cast<const uint32_t*>(&r01);
-  hi = *reinterpret_cast<const uint32_t*>(&r23);
-}
-
-// The 8 packed INT4 channels of one 32-bit word (channel 2j in the low nibble of byte j) -> FP16 pairs of channels
-// (0, 1), (2, 3), (4, 5), (6, 7).
-__device__ __forceinline__ void Int4x8ToHalf2x4(uint32_t w, uint32_t& c01, uint32_t& c23, uint32_t& c45,
-                                                uint32_t& c67) {
-  const uint32_t even = w & 0x0F0F0F0Fu;        // channels 0, 2, 4, 6
-  const uint32_t odd = (w >> 4) & 0x0F0F0F0Fu;  // channels 1, 3, 5, 7
-  Int4x4ToHalf2x2(__byte_perm(even, odd, 0x5140), c01, c23);
-  Int4x4ToHalf2x2(__byte_perm(even, odd, 0x7362), c45, c67);
-}
-
-__device__ __forceinline__ uint32_t Word(const uint4& v, int i) {
-  return i == 0 ? v.x : (i == 1 ? v.y : (i == 2 ? v.z : v.w));
-}
-
-__device__ __forceinline__ uint32_t SubBf16x2(uint32_t a, uint32_t b) {
-  const __nv_bfloat162 r =
-      __hsub2(*reinterpret_cast<const __nv_bfloat162*>(&a), *reinterpret_cast<const __nv_bfloat162*>(&b));
-  return *reinterpret_cast<const uint32_t*>(&r);
-}
-
-// Four INT8 values -> two BF16 pairs, exact. With the byte b in the low half of 0x43xx, whose BF16 value is
-// 128 + (b & 0x7F) once the sign bit is cleared, b = (128 + (b & 0x7F)) - (128 + (b & 0x80)).
-__device__ __forceinline__ void Int8x4ToBf16x2x2(uint32_t v, uint32_t& lo, uint32_t& hi) {
-  const uint32_t h01 = __byte_perm(v, 0x43434343u, 0x7150);
-  const uint32_t h23 = __byte_perm(v, 0x43434343u, 0x7352);
-  lo = SubBf16x2(h01 & 0xFF7FFF7Fu, h01 & 0xFF80FF80u);
-  hi = SubBf16x2(h23 & 0xFF7FFF7Fu, h23 & 0xFF80FF80u);
-}
-
-// Four INT4 codes q + 8, one per byte of u -> two BF16 pairs of q, exact: 0x4300 + code is 128 + code, less 136.
-__device__ __forceinline__ void Int4x4ToBf16x2x2(uint32_t u, uint32_t& lo, uint32_t& hi) {
-  lo = SubBf16x2(__byte_perm(u, 0x43434343u, 0x7150), 0x43084308u);
-  hi = SubBf16x2(__byte_perm(u, 0x43434343u, 0x7352), 0x43084308u);
-}
-
-__device__ __forceinline__ uint32_t FloatsToHalf2(float a, float b) {
-  const half2 h = __floats2half2_rn(a, b);
-  return *reinterpret_cast<const uint32_t*>(&h);
-}
-
-__device__ __forceinline__ void MmaF16(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0,
-                                       uint32_t b1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  asm volatile(
-      "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
-      "{%0, %1, %2, %3};\n"
-      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-#endif
-}
-
-__device__ __forceinline__ void MmaBf16(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0,
-                                        uint32_t b1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  asm volatile(
-      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
-      "{%0, %1, %2, %3};\n"
-      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-#endif
-}
-
-__device__ __forceinline__ void LdMatrixX4Trans(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3,
-                                                const half* smem) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
-  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
-               : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-               : "r"(addr));
-#endif
-}
-
-__device__ __forceinline__ float Exp2(float x) {
-#if defined(__CUDA_ARCH__)
-  float y;
-  asm("ex2.approx.ftz.f32 %0, %1;\n" : "=f"(y) : "f"(x));
-  return y;
-#else
-  return exp2f(x);
-#endif
-}
-
-struct RequestRange {
-  int token;  // query / output row
-  int warp_tile_begin;
-  int warp_tile_end;
-  int lo;
-  int hi;
-  int batch_index;
-  int step_begin;      // cache position of the step's first token (past_seqlens)
-  uint32_t step_mask;  // bit j: the token may attend to the step's token j (all ones unless a tree)
-};
-
-// Query token q belongs to the request whose cumulative range contains it; token w of a request of q_len tokens sees
-// the cache before the step and tokens 0..w of the step (causal), bounded below by the sliding window. A tree token
-// sees only its ancestors among tokens 0..w, and its window ends at its logical position past + depth.
-// The loads bypass L1, since they may run before griddepcontrol.wait.
-__device__ __forceinline__ RequestRange GetRange(const PagedGqaDecodeParams& p, int q) {
-  int lo_b = 0, hi_b = p.batch;
-  while (lo_b < hi_b) {
-    const int mid = (lo_b + hi_b) >> 1;
-    if (q < __ldcg(p.cumulative_seqlens_q + mid + 1)) {
-      hi_b = mid;
-    } else {
-      lo_b = mid + 1;
-    }
-  }
-  const int b = lo_b;
-  RequestRange r;
-  r.token = q;
-  const int seq_begin = __ldcg(p.cumulative_seqlens_q + b);
-  const int local = q - seq_begin;
-  r.step_begin = __ldcg(p.past_seqlens + b);
-  r.step_mask = ~0u;
-  r.hi = r.step_begin + local + 1;
-  int window_end = r.hi;  // one past the token's logical position
-  if (p.tree_parent_ids != nullptr) {
-    // Every lane loads one parent of the request's first 32 tokens, and the ancestor walk then shuffles instead of
-    // chaining global loads. The whole warp calls this with the same q, so cur is warp-uniform. Ancestors have smaller
-    // indices (tree_parent_ids[t] < t), so hi stays past + local + 1.
-    const int lane = static_cast<int>(threadIdx.x) & 31;
-    const int q_len = __ldcg(p.cumulative_seqlens_q + b + 1) - seq_begin;
-    const int my_parent = lane < q_len ? __ldcg(p.tree_parent_ids + seq_begin + lane) : -1;
-    if (__shfl_sync(0xffffffffu, my_parent, 0) != -2 && local < 32) {
-      uint32_t mask = 0u;
-      int depth = -1;
-      for (int cur = local, step = 0; step < 32 && cur >= 0; ++step) {
-        // A sliding window keeps the token and its nearest local_window - 1 ancestors. The slot range [lo, hi) alone
-        // cannot tell: an ancestor is stored at its row's slot, which can lie past its depth.
-        if (p.local_window <= 0 || step < p.local_window) {
-          mask |= 1u << cur;
-        }
-        ++depth;
-        const int parent = __shfl_sync(0xffffffffu, my_parent, cur);
-        cur = (parent >= 0 && parent < cur) ? parent : -1;
-      }
-      r.step_mask = mask;
-      window_end = r.step_begin + depth + 1;
-    }
-  }
-  r.lo = p.local_window > 0 ? max(0, window_end - p.local_window) : 0;
-  r.warp_tile_begin = r.lo / kWarpKeys;
-  r.warp_tile_end = (r.hi + kWarpKeys - 1) / kWarpKeys;
-  r.batch_index = b;
-  return r;
-}
 
 // Warp tiles of one split: a multiple of the CTA's four warps.
 __device__ __forceinline__ void SplitRange(const RequestRange& r, int splits, int split, int& begin, int& end) {
-  const int total = r.warp_tile_end - r.warp_tile_begin;
-  int per = (total + splits - 1) / splits;
+  const int first = r.lo / kWarpKeys;
+  const int last = (r.hi + kWarpKeys - 1) / kWarpKeys;
+  int per = (last - first + splits - 1) / splits;
   per = max(kWarps, (per + kWarps - 1) / kWarps * kWarps);
-  begin = r.warp_tile_begin + split * per;
-  end = min(r.warp_tile_end, begin + per);
+  begin = first + split * per;
+  end = min(last, begin + per);
 }
 
 // Splits of a request range that hold at least one warp tile (SplitRange's begin < end): the CTAs that write a partial.
 __device__ __forceinline__ int NonEmptySplits(const RequestRange& r, int splits) {
-  const int total = r.warp_tile_end - r.warp_tile_begin;
+  const int total = (r.hi + kWarpKeys - 1) / kWarpKeys - r.lo / kWarpKeys;
   int per = (total + splits - 1) / splits;
   per = max(kWarps, (per + kWarps - 1) / kWarps * kWarps);
   return min(splits, (total + per - 1) / per);
 }
 
-// out = T(T(T(o) * vs) * T(sigmoid(gate))), the rounding of the separate V-scale + gate epilogue.
-__device__ __forceinline__ __nv_bfloat16 Epilogue(float o, float vs, bool has_v_scale, const __nv_bfloat16* gate) {
-  float x = __bfloat162float(__float2bfloat16_rn(o));
-  if (has_v_scale) {
-    x = __bfloat162float(__float2bfloat16_rn(x * vs));
-  }
-  if (gate != nullptr) {
-    const float s = __bfloat162float(__float2bfloat16_rn(1.0f / (1.0f + __expf(-__bfloat162float(*gate)))));
-    x *= s;
-  }
-  return __float2bfloat16_rn(x);
-}
-
-// Merges the non-empty splits of query token q, KV head hk, row r (r < group), dimensions [d0, d0 + kDims), and writes
-// the output with the epilogue. Every element is summed over the splits in split order. The non-empty splits are the
-// first NonEmptySplits ones, so the loops need no per-split test, and loads are issued in rounds of several splits: the
-// merge is a short chain of L2 round trips rather than one or two per split.
+// Merges the splits [0, nz) of query token q, KV head hk, row r (r < group), dimensions [d0, d0 + kDims), and writes
+// the output with the epilogue. Every element is summed over the splits in split order. Every split below nz wrote its
+// partial, so the loops need no per-split test, and loads are issued in rounds of several splits: the merge is a short
+// chain of L2 round trips rather than one or two per split.
 template <int kDims>
-__device__ __forceinline__ void MergeSplits(const PagedGqaDecodeParams& p, const RequestRange& range, int q, int hk,
-                                            int r, int d0, int group) {
-  constexpr int kMaxRound = 8;  // split maxima loaded per round
-  constexpr int kAccRound = 4;  // splits' partials loaded per round
-  const int nz = NonEmptySplits(range, p.num_splits);
+__device__ __forceinline__ void MergeSplits(const PagedGqaDecodeParams& p, int nz, int q, int hk, int r, int d0,
+                                            int group) {
+  // Splits whose partials are in flight at once: one round trip to L2 merges a window layer or an 8K-key global one.
+  constexpr int kRound = 16;
   const int64_t base = (static_cast<int64_t>(q) * p.kv_heads + hk) * p.num_splits;
   const int head = hk * group + r;
   // The epilogue's inputs do not depend on the partials: load them first.
@@ -251,25 +67,17 @@ __device__ __forceinline__ void MergeSplits(const PagedGqaDecodeParams& p, const
     vs[j] = p.v_scale != nullptr ? p.v_scale[hk * kHead + d0 + j] : 1.0f;
     gate[j] = gate_row != nullptr ? __bfloat162float(gate_row[j]) : 0.0f;
   }
-  float m = -INFINITY;
-  for (int s0 = 0; s0 < nz; s0 += kMaxRound) {
-    float ms[kMaxRound];
-#pragma unroll
-    for (int j = 0; j < kMaxRound; ++j) {
-      ms[j] = s0 + j < nz ? __ldcg(p.partial_ml + ((base + s0 + j) * kRows + r) * 2) : -INFINITY;
-    }
-#pragma unroll
-    for (int j = 0; j < kMaxRound; ++j) m = fmaxf(m, ms[j]);
-  }
+  float m = -INFINITY;  // the maximum acc and l are relative to
+  float l = 0.0f;
   float acc[kDims];
 #pragma unroll
   for (int j = 0; j < kDims; ++j) acc[j] = 0.0f;
-  float l = 0.0f;
-  for (int s0 = 0; s0 < nz; s0 += kAccRound) {
-    float2 ml[kAccRound];
-    float4 x[kAccRound][kDims / 4];
+  for (int s0 = 0; s0 < nz; s0 += kRound) {
+    float2 ml[kRound];
+    float4 x[kRound][kDims / 4];
 #pragma unroll
-    for (int j = 0; j < kAccRound; ++j) {
+    for (int j = 0; j < kRound; ++j) {
+      ml[j] = make_float2(-INFINITY, 0.0f);
       if (s0 + j < nz) {
         const int64_t part = (base + s0 + j) * kRows + r;
         ml[j] = __ldcg(reinterpret_cast<const float2*>(p.partial_ml) + part);
@@ -278,8 +86,18 @@ __device__ __forceinline__ void MergeSplits(const PagedGqaDecodeParams& p, const
         for (int i = 0; i < kDims / 4; ++i) x[j][i] = __ldcg(src + i);
       }
     }
+    float round_max = m;
 #pragma unroll
-    for (int j = 0; j < kAccRound; ++j) {
+    for (int j = 0; j < kRound; ++j) round_max = fmaxf(round_max, ml[j].x);
+    if (s0 > 0 && m != round_max) {
+      const float f = m == -INFINITY ? 0.0f : Exp2(m - round_max);
+      l *= f;
+#pragma unroll
+      for (int j = 0; j < kDims; ++j) acc[j] *= f;
+    }
+    m = round_max;
+#pragma unroll
+    for (int j = 0; j < kRound; ++j) {
       if (s0 + j < nz) {
         const float f = ml[j].x == -INFINITY ? 0.0f : Exp2(ml[j].x - m);
         l += f * ml[j].y;
@@ -594,28 +412,34 @@ __global__ void __launch_bounds__(kThreads, 2) PagedGqaDecodeKernel(const PagedG
 #endif
 }
 
-// Grid (kv heads, query tokens), 256 threads: row r = tid / 16 and dims [8 (tid % 16), +8) of one KV head's 16 rows.
+// Grid (kv heads, query tokens, group / 8), 256 threads: row r = 8 z + tid / 32 and dims [4 (tid % 32), +4) of a KV head.
 __global__ void __launch_bounds__(256) PagedGqaDecodeCombineKernel(const PagedGqaDecodeParams p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const int hk = static_cast<int>(blockIdx.x);
   const int q = static_cast<int>(blockIdx.y);
-  const int r = static_cast<int>(threadIdx.x) >> 4;
-  const int d0 = (static_cast<int>(threadIdx.x) & 15) * 8;
+  const int r = static_cast<int>(blockIdx.z) * 8 + (static_cast<int>(threadIdx.x) >> 5);
+  const int d0 = (static_cast<int>(threadIdx.x) & 31) * 4;
   const int group = p.num_heads / p.kv_heads;
-  // The split kernel waits for its predecessor before it lets this kernel launch, so the metadata are complete.
-  const RequestRange range = GetRange(p, q);
+  // The split kernel waits for its predecessor before it lets this kernel launch, so the metadata are complete. The
+  // mma.sync kernel's empty splits write no partial; every block of the wgmma kernel writes one.
+  const int nz = p.wgmma ? p.num_splits : NonEmptySplits(GetRange(p, q), p.num_splits);
   onnxruntime::cuda::PdlWait();
   // The successor (the o_proj projection) reads our output only after its own wait; letting it launch now overlaps
   // its launch and first weight prefetch with this merge.
   onnxruntime::cuda::PdlLaunchDependents();
-  if (r >= group) {
-    return;
-  }
-  MergeSplits<8>(p, range, q, hk, r, d0, group);
+  MergeSplits<4>(p, nz, q, hk, r, d0, group);
 #endif
 }
 
 }  // namespace
+
+bool PagedGqaWgmmaBuilt() {
+#if defined(COMPILE_HOPPER_TMA_GEMMS)  // defined when the 90a-only sources are built
+  return true;
+#else
+  return false;
+#endif
+}
 
 bool PagedGqaDecodeSupported(int num_heads, int kv_heads, int head_size, int block_size) {
   if (kv_heads <= 0 || num_heads % kv_heads != 0) return false;
@@ -623,14 +447,34 @@ bool PagedGqaDecodeSupported(int num_heads, int kv_heads, int head_size, int blo
   return head_size == kHead && (group == 8 || group == 16) && block_size >= kWarpKeys && block_size % kWarpKeys == 0;
 }
 
-int PagedGqaDecodeSplits(int tokens, int kv_heads, int max_kv_len, int local_window, int sm_count) {
+PagedGqaDecodePlan PlanPagedGqaDecode(int tokens, int num_heads, int kv_heads, int block_size, int max_kv_len,
+                                      int local_window, bool int4, int device_sm, int sm_count, int wgmma_min_kv_len) {
+#if defined(COMPILE_HOPPER_TMA_GEMMS)  // defined when the 90a-only sources are built
+  if (device_sm == 90 && !int4 && local_window <= 0 && tokens > 1 && num_heads == kRows * kv_heads &&
+      block_size % kPagedGqaVerifyTileKeys == 0 && wgmma_min_kv_len >= 0 && max_kv_len >= wgmma_min_kv_len) {
+    // One block per SM, or two once every split has at least eight tiles (H200, Muse Glimmer; us with the merge, against
+    // the mma.sync kernel): 16 tokens 23.0 (29.7) at 8K keys, 42.4 (76.7) at 32K and 95.0 (210.8) at 100K; 8 tokens
+    // 19.7 (22.5), 33.0 (46.5) and 60.3 (114.8). The kernels tie at 4K keys.
+    const int blocks = kv_heads * ((tokens + kPagedGqaVerifyBlockTokens - 1) / kPagedGqaVerifyBlockTokens);
+    const int tiles = std::max(1, max_kv_len / kPagedGqaVerifyTileKeys);
+    const int one_per_sm = std::max(1, sm_count / blocks);
+    const int splits = tiles >= 8 * one_per_sm ? std::max(1, 2 * sm_count / blocks) : one_per_sm;
+    return {std::clamp(std::min(splits, tiles), 2, kMaxSplits), true};
+  }
+#else
+  static_cast<void>(num_heads);
+  static_cast<void>(block_size);
+  static_cast<void>(int4);
+  static_cast<void>(device_sm);
+  static_cast<void>(wgmma_min_kv_len);
+#endif
   // About two CTAs per SM: more splits cost more in partials and the merge than they gain (H200, Muse Glimmer decode
   // after a 32K prompt: 64 splits 149.8, 128 splits 147.0, 256 splits 143.7 tok/s).
   const int bound = local_window > 0 ? std::min(max_kv_len, local_window + kWarpKeys) : max_kv_len;
   const int cta_tiles = std::max(1, (bound + kWarps * kWarpKeys - 1) / (kWarps * kWarpKeys));
   const int ctas = std::max(1, tokens * kv_heads);
   const int by_device = std::max(1, (2 * sm_count) / ctas);
-  return std::clamp(std::min(cta_tiles, by_device), 1, kMaxSplits);
+  return {std::clamp(std::min(cta_tiles, by_device), 1, kMaxSplits), false};
 }
 
 size_t PagedGqaDecodePartialOutBytes(int tokens, int kv_heads, int splits) {
@@ -654,7 +498,14 @@ Status LaunchPagedGqaDecode(const PagedGqaDecodeParams& params, cudaStream_t str
     return Status::OK();
   }
   const dim3 grid(params.num_splits, params.kv_heads, params.tokens);
-  if (params.int4) {
+  if (params.wgmma) {
+#if defined(COMPILE_HOPPER_TMA_GEMMS)
+    ORT_RETURN_IF_NOT(params.num_splits > 1, "PagedGqaDecode: the wgmma kernel writes partials only");
+    ORT_RETURN_IF_ERROR(LaunchPagedGqaVerifySm90(params, stream));
+#else
+    return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED, "PagedGqaDecode: built without the SM 9.0 kernels");
+#endif
+  } else if (params.int4) {
     static onnxruntime::cuda::CudaPerDeviceFlag int4_image;
     CUDA_RETURN_IF_ERROR(onnxruntime::cuda::LaunchKernelPdl(int4_image, PagedGqaDecodeKernel<true>, grid,
                                                             dim3(kThreads), 0, stream, params));
@@ -666,8 +517,9 @@ Status LaunchPagedGqaDecode(const PagedGqaDecodeParams& params, cudaStream_t str
   if (params.num_splits > 1) {
     static onnxruntime::cuda::CudaPerDeviceFlag combine_image;
     CUDA_RETURN_IF_ERROR(onnxruntime::cuda::LaunchKernelPdl(combine_image, PagedGqaDecodeCombineKernel,
-                                                            dim3(params.kv_heads, params.tokens), dim3(256), 0, stream,
-                                                            params));
+                                                            dim3(params.kv_heads, params.tokens,
+                                                                 params.num_heads / params.kv_heads / 8),
+                                                            dim3(256), 0, stream, params));
   }
   return Status::OK();
 }

@@ -355,6 +355,7 @@ struct PagedAttentionData {
   // per-split partials when gqa_decode_splits > 1.
   bool use_gqa_decode = false;
   int gqa_decode_splits = 1;
+  bool gqa_decode_wgmma = false;  // PagedGqaDecodePlan::wgmma
   float* gqa_partial_o = nullptr;
   float* gqa_partial_ml = nullptr;
   // cuDNN paged SDPA decode kernel. Opt-in on H100+ for one-token-per-sequence decode when the

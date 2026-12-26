@@ -307,6 +307,9 @@ TEST(GemmTacticCacheTest, TensorCoreSettingsHaveSeparateProfiles) {
   auto tc = scalar;
   tc.tensor_core = true;
   EXPECT_FALSE(scalar == tc);
+  auto short_scales = tc;
+  short_scales.short_scales = true;
+  EXPECT_FALSE(tc == short_scales);
 
   const std::string file = UniqueTempPrefix("tensor_core") + ".matmulnbits_fpa_intb.tsv";
   auto scalar_key = MakeKey();
@@ -594,6 +597,8 @@ TEST(GemmTacticCacheTest, GemvOptionsArePartOfPersistentKey) {
   forced.paired_gemv_mode = 2;
   auto wave_aware = base;
   wave_aware.wave_aware_gemv = true;
+  auto short_scales = base;
+  short_scales.short_scales = true;
   CutlassGemmConfig paired_config;
   paired_config.enableCudaKernel = true;
   paired_config.cudaKernelVariant = 1;
@@ -603,16 +608,17 @@ TEST(GemmTacticCacheTest, GemvOptionsArePartOfPersistentKey) {
     cache.Put(paired, 8, paired_config);
     cache.Put(forced, 8, paired_config);
     cache.Put(wave_aware, 8, MakeSm90Config());
+    cache.Put(short_scales, 8, MakeSm90Config());
     ASSERT_TRUE(cache.Flush().IsOK());
   }
   gc::MatMulNBitsTacticCache reloaded(file, sig);
   ASSERT_TRUE(reloaded.Load().IsOK());
-  for (const auto& key : {base, paired, forced, wave_aware}) {
+  for (const auto& key : {base, paired, forced, wave_aware, short_scales}) {
     auto config = reloaded.Get(key, 8);
     ASSERT_TRUE(config.has_value() && config->has_value());
-    ExpectConfigEqual(key.paired_gemv_mode != 0 ? paired_config
-                      : key.wave_aware_gemv     ? MakeSm90Config()
-                                                : MakeSm80Config(),
+    ExpectConfigEqual(key.paired_gemv_mode != 0                 ? paired_config
+                      : key.wave_aware_gemv || key.short_scales ? MakeSm90Config()
+                                                                : MakeSm80Config(),
                       **config);
   }
   CleanUp(file);

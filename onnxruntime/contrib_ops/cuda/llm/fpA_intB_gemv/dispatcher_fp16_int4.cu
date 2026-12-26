@@ -57,10 +57,7 @@ __global__ __launch_bounds__(KWarps * 32) void Fp16Int4ShortGemmKernel(
 #pragma unroll
       for (int j = 0; j < 4; ++j) x[row_tile][j] = __ldg(input + j);
     }
-    int4_tc::StepMma<half, 0>(acc, lo, hi, sl, sh, x);
-    int4_tc::StepMma<half, 1>(acc, lo, hi, sl, sh, x);
-    int4_tc::StepMma<half, 2>(acc, lo, hi, sl, sh, x);
-    int4_tc::StepMma<half, 3>(acc, lo, hi, sl, sh, x);
+    int4_tc::StepMma<half>(acc, lo, hi, sl, sh, x);
   }
   __shared__ float4 partial[RowTiles][KWarps][32];
 #pragma unroll

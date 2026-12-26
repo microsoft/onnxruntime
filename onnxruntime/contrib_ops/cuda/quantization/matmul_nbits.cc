@@ -1183,12 +1183,27 @@ void MatMulNBits<T>::RunGemmProfile(bool hasWeightOnlyCudaKernel, int min_m, int
   const int kernel_sm = FpAIntBPackingSmForKernel();
   const auto dtype = std::is_same_v<T, BFloat16> ? onnxruntime::llm::nvinfer::DataType::kBF16
                                                  : onnxruntime::llm::nvinfer::DataType::kHALF;
+  // Classify the scales before profiling, which has to time the GEMV that will run.
+  const Tensor* scales = nullptr;
+  if (tensor_core_gemv_ && nbits_ == 4 && !has_zero_points_ &&
+      this->Info().TryGetConstantInput(MatMulNBits_Input_Scale, &scales) &&
+      scales->Location().device.Type() == OrtDevice::GPU) {
+    using onnxruntime::llm::kernels::fpA_intB_gemv::KernelType;
+    auto scratch =
+        IAllocator::MakeUniquePtr<int>(this->Info().GetAllocator(OrtMemType::OrtMemTypeDefault), 1);
+    CUDA_CALL_THROW(onnxruntime::llm::kernels::fpA_intB_gemv::Int4ScalesAreShort(
+        scales->DataRaw(),
+        std::is_same_v<T, BFloat16> ? KernelType::BF16Int4Groupwise : KernelType::FP16Int4Groupwise,
+        scales->Shape().Size(), scratch.get(), cudaStreamLegacy, short_scales_));
+  }
   gemmId_ = GemmIdCore(n_16b, static_cast<int>(K_), dtype, kernel_sm, static_cast<int>(nbits_),
                        static_cast<int>(block_size_), has_zero_points_, hasWeightOnlyCudaKernel, has_bias_,
                        this->GetDeviceProp().name, wave_aware_gemv_, paired_gemv_mode_, this->GetDeviceId());
 
   GemmDims dims = {min_m, max_m, n_16b, K_};
   gemmId_.tensor_core = tensor_core_gemv_;
+  gemmId_.short_scales = short_scales_;
+  gemmProfiler_->setShortScales(short_scales_);
   gemmProfiler_->profileTactics(weightOnlyGemmRunner_, gemmId_.dtype, dims, gemmId_, hasWeightOnlyCudaKernel);
 }
 
@@ -1660,6 +1675,29 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
                                          : KernelType::BF16Int2Groupwise;
       }
 
+      if constexpr (std::is_same_v<T, BFloat16>) {
+        // 17..32 rows of a narrow projection: the tensor-core GEMV's three- and four-row-tile kernels beat every CUTLASS
+        // tactic there, and the tactic profiler only weighs the GEMV up to 16 rows.
+        if (sm_ == 90 && nbits_ == 4 && m > 16 && m <= 32 && tensor_core_gemv_ && !bias_data && !swiglu_ &&
+            !has_zero_points_ && FpAIntBPackingSmForKernel() == 80 && !ctx->GetUseDeterministicCompute()) {
+          onnxruntime::llm::kernels::fpA_intB_gemv::Params params(
+              a_data, nullptr, fpA_intB_weight, fpA_intB_scale_buffer_.get(), nullptr, nullptr, out_data, 1.f, m, n, k,
+              static_cast<int>(block_size_), cuda_kernel_type);
+          params.constant_weights = is_prepacked_weight_ || b_is_constant_;
+          params.short_scales = short_scales_;
+          params.device_sm = sm_;
+          params.device_sm_count = GetDeviceProp().multiProcessorCount;
+          if (onnxruntime::llm::kernels::fpA_intB_gemv::LaunchBf16Int4TcGemvWide(params, stream)) {
+            last_compute_workspace_bytes_.store(0, std::memory_order_relaxed);
+            if (fpA_intB_debug) {
+              std::cout << "[fpA_intB_debug] M=" << m << " N=" << n << " K=" << k << " nbits=" << nbits_
+                        << " block_size=" << block_size_ << " kernel=int4 tc GEMV (wide)" << std::endl;
+            }
+            return Status::OK();
+          }
+        }
+      }
+
       if constexpr (std::is_same_v<T, MLFloat16> || std::is_same_v<T, BFloat16>) {
         static const int int4_tc_short_gemm_env =
             ParseEnvironmentVariableWithDefault<int>("ORT_INT4_TC_SHORT_GEMM", -1);
@@ -1979,6 +2017,7 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
           // Under PDL the tensor-core GEMVs read the weight before waiting for the previous kernel, which is only safe
           // when nothing earlier in the stream writes it: the ORT-owned prepacked buffer or a constant B.
           params.constant_weights = is_prepacked_weight_ || b_is_constant_;
+          params.short_scales = short_scales_;
           const auto& device_prop = GetDeviceProp();
           params.device_sm = device_prop.major * 10 + device_prop.minor;
           params.device_sm_count = device_prop.multiProcessorCount;

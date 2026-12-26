@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 
@@ -1059,6 +1060,53 @@ TEST(TopKOperator, HybridNaNUsesStablePackedOrdering) {
 
 TEST(TopKOperator, SmallKScatteredWinners) {
   RunScatteredCudaTopKCase(50000, {17, 17000, 33000, 49999});
+}
+
+// The large values all land on 31 of the block's 256 threads, so the 32nd largest per-thread maximum bounds nothing and
+// about 2000 elements pass it, more than one pass of the CUDA small-K kernel collects. sorted = 0 keeps HybridTopK, which
+// is preferred for one row, from taking the case; the small-K kernel returns the values in order either way.
+TEST(TopKOperator, SmallKWinnersOnFewThreads) {
+  constexpr int64_t dimension = 16384;
+  constexpr int64_t k = 32;
+  std::vector<float> input_vals(dimension);
+  for (int64_t i = 0; i < dimension; ++i) {
+    const float mixed = static_cast<float>((i * 7919) % dimension);
+    input_vals[i] = (i / 4) % 256 < 31 ? 20000.0f + mixed : -mixed;
+  }
+  std::vector<int64_t> order(dimension);
+  std::iota(order.begin(), order.end(), 0);
+  std::stable_sort(order.begin(), order.end(),
+                   [&](int64_t a, int64_t b) { return input_vals[a] > input_vals[b]; });
+  std::vector<float> expected_vals(k);
+  std::vector<int64_t> expected_indices(order.begin(), order.begin() + k);
+  for (int64_t i = 0; i < k; ++i) expected_vals[i] = input_vals[expected_indices[i]];
+  RunExactCudaTopKCase(input_vals, expected_vals, expected_indices, /*sorted=*/0);
+}
+
+// 64 blocks, the most one row gets: the final pass of the CUDA small-K kernel merges their K-element lists one by one
+// for a large K and packs several into a load for a small one.
+TEST(TopKOperator, SmallKAtMaximumBlockCount) {
+  constexpr int64_t dimension = 1 << 20;
+  std::vector<float> input_vals(dimension);
+  for (int64_t i = 0; i < dimension; ++i) {
+    input_vals[i] = static_cast<float>((i * 7919) % dimension);  // each integer below dimension once
+  }
+  for (int64_t largest : {1, 0}) {
+    std::vector<int64_t> order(32);
+    for (int64_t i = 0; i < dimension; ++i) {
+      const int64_t value = static_cast<int64_t>(input_vals[i]);
+      const int64_t rank = largest ? dimension - 1 - value : value;
+      if (rank < 32) order[rank] = i;
+    }
+    for (int64_t k : {1, 2, 4, 5, 8, 9, 32}) {
+      SCOPED_TRACE(testing::Message() << "largest=" << largest << " k=" << k);
+      const std::vector<int64_t> expected_indices(order.begin(), order.begin() + k);
+      std::vector<float> expected_vals(k);
+      for (int64_t i = 0; i < k; ++i) expected_vals[i] = input_vals[expected_indices[i]];
+      RunExactCudaTopKCase(input_vals, expected_vals, expected_indices, /*sorted=*/0, /*check_zero_sign=*/false,
+                           largest);
+    }
+  }
 }
 
 TEST(TopKOperator, SmallKUnsortedUsesValueOrder) {

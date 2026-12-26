@@ -704,6 +704,7 @@ class MatMulNBits final : public CudaKernel {
   // B is a constant initializer, so no kernel earlier in the stream writes it.
   bool b_is_constant_{false};
   bool is_prepacked_scale_{false};
+  bool short_scales_{false};  // fpA_intB_gemv::Params::short_scales
   bool is_prepacked_zero_point_{false};
 
   WeightOnlyGemmRunnerPtr weightOnlyGemmRunner_{nullptr};
