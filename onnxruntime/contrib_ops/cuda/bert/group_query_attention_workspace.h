@@ -81,6 +81,9 @@ enum class GQAPreprocessMode {
 // before windowed staging mutates the runtime parameters. It is not the window-only
 // GroupQueryAttentionParameters::kv_cache_capacity field.
 struct GQAWorkspaceProblem {
+  // Rows of attention_bias that MEA copies to align them, or zero if it reads the bias in place.
+  int64_t aligned_bias_rows = 0;
+
   // Element widths for Q/K/V inputs and KV-cache storage.
   size_t qkv_element_size = 0;
   size_t cache_element_size = 0;
@@ -310,8 +313,13 @@ struct GQAFlashWorkspaceResult {
   GQAFlashWorkspaceRecipe recipe;
 };
 
-// MEA owns separate K expansion, V expansion, and optional FP32 output
-// accumulator allocations. effective_kv_cache_capacity is the post-staging
+// CUTLASS can use its aligned kernels when each bias row holds a multiple of 8 elements.
+constexpr int64_t GetGQAAlignedBiasRowStride(int64_t total_sequence_length) {
+  return (total_sequence_length + 7) / 8 * 8;
+}
+
+// MEA owns separate K expansion, V expansion, optional FP32 output
+// accumulator, and optional aligned bias allocations. effective_kv_cache_capacity is the post-staging
 // capacity from GQAPreparationRecipe.
 struct GQAMemoryEfficientWorkspaceRecipe {
   int64_t effective_kv_cache_capacity = 0;
@@ -321,6 +329,8 @@ struct GQAMemoryEfficientWorkspaceRecipe {
   size_t expanded_value_bytes = 0;
   size_t output_accumulator_offset_bytes = 0;
   size_t output_accumulator_bytes = 0;
+  size_t aligned_bias_offset_bytes = 0;
+  size_t aligned_bias_bytes = 0;
   size_t total_backend_bytes = 0;
 };
 
