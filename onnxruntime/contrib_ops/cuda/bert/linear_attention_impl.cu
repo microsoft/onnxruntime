@@ -87,7 +87,9 @@ __device__ __forceinline__ LinearAttentionReadoutHeads GetLinearAttentionReadout
     return {query_head, query_head};
   }
 
-  return {kv_head * q_num_heads / kv_num_heads, kv_head};
+  // Inverse GQA: kv_num_heads is a multiple of q_num_heads (validated by the op). Dividing by the
+  // group size avoids the kv_head * q_num_heads product, which overflows int for large head counts.
+  return {kv_head / (kv_num_heads / q_num_heads), kv_head};
 }
 
 // =============================================================================
@@ -1261,6 +1263,340 @@ __global__ void LinearAttentionDecodeColSplitKernel(
   }
 }
 
+// =============================================================================
+// Small-state recurrent kernel
+//
+// For heads whose state is only a few dozen floats (e.g. a Mamba-1 selective scan written as
+// LinearAttention: one head per channel, d_k = d_state = 16, d_v = 1), one block per head
+// leaves most lanes idle and pays several __syncthreads() and dependent global loads per
+// token, so the generic kernel is latency-bound. Here each thread owns one kv head and keeps
+// its [d_k, d_v] state in registers: the token loop has no barriers and no shared memory, and
+// a block covers kSmallStateHeadsPerBlock consecutive kv heads, so the per-token rows that
+// adjacent threads read are adjacent in memory. The next token's inputs do not depend on the
+// state, so they are loaded before the current token is processed to overlap the recurrence.
+//
+// Limited to d_k <= 16 and d_v <= 4: for larger key dims the serial per-thread work and the
+// register footprint (state plus two token-input buffers) grow until one block per head, with the
+// key dim spread across lanes, is faster again, notably when there are few heads.
+//
+// Grid:  (batch_size, ceil(kv_num_heads / kSmallStateHeadsPerBlock), 1)
+// Block: (kSmallStateHeadsPerBlock, 1, 1)
+// DK_MAX / DV_MAX size the register arrays. With FULL_TILE they equal d_k / d_v, so every padding
+// guard is resolved at compile time; otherwise the runtime d_k / d_v may be smaller. Rows whose width
+// is a multiple of 16 bytes are read with 16-byte vector loads.
+// =============================================================================
+constexpr int kSmallStateHeadsPerBlock = 64;
+constexpr int kSmallStateMaxDk = 16;
+constexpr int kSmallStateMaxDv = 4;
+
+template <int DK_MAX, int DV_MAX>
+struct SmallStateTokenInputs {
+  float q[DK_MAX];  // query row of the first readout head
+  float k[DK_MAX];
+  float g[DK_MAX];  // decay: per key dim, or g[0] for a scalar per-head decay
+  float v[DV_MAX];
+  float beta;
+};
+
+// Elements per 16-byte vector load: 4 floats or 8 halves / bf16.
+template <typename T>
+constexpr int kSmallStateVecElems = 16 / static_cast<int>(sizeof(T));
+
+// kSmallStateVecElems<T> consecutive elements as floats, in one 16-byte load. p must be 16-byte aligned.
+__device__ __forceinline__ void LoadVec16(const float* p, float* out) {
+  const float4 v = *reinterpret_cast<const float4*>(p);
+  out[0] = v.x;
+  out[1] = v.y;
+  out[2] = v.z;
+  out[3] = v.w;
+}
+
+__device__ __forceinline__ void LoadVec16(const half* p, float* out) {
+  const uint4 raw = *reinterpret_cast<const uint4*>(p);
+  const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+  for (int w = 0; w < 4; ++w) {
+    const float2 f = __half22float2(*reinterpret_cast<const half2*>(&words[w]));
+    out[2 * w] = f.x;
+    out[2 * w + 1] = f.y;
+  }
+}
+
+__device__ __forceinline__ void LoadVec16(const __nv_bfloat16* p, float* out) {
+  const uint4 raw = *reinterpret_cast<const uint4*>(p);
+  const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+  for (int w = 0; w < 4; ++w) {
+    const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&words[w]));
+    out[2 * w] = f.x;
+    out[2 * w + 1] = f.y;
+  }
+}
+
+// One d_k-wide row into a DK_MAX register array; entries at and past d_k are set to zero.
+// vec: d_k is a multiple of kSmallStateVecElems<T> and every row starts 16-byte aligned (checked on
+// the host).
+template <typename T, int DK_MAX>
+__device__ __forceinline__ void LoadSmallStateKeyRow(const T* row, float* dst, int d_k, bool vec) {
+  constexpr int kVec = kSmallStateVecElems<T>;
+  if constexpr (DK_MAX % kVec == 0) {
+    if (vec) {
+#pragma unroll
+      for (int c = 0; c < DK_MAX; c += kVec) {
+        if (c < d_k) {
+          LoadVec16(row + c, dst + c);
+        } else {
+#pragma unroll
+          for (int i = 0; i < kVec; ++i) {
+            dst[c + i] = 0.0f;
+          }
+        }
+      }
+      return;
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < DK_MAX; ++i) {
+    dst[i] = i < d_k ? to_float(row[i]) : 0.0f;
+  }
+}
+
+template <typename T, int DK_MAX, int DV_MAX>
+__device__ __forceinline__ void LoadSmallStateTokenInputs(
+    SmallStateTokenInputs<DK_MAX, DV_MAX>& in,
+    const T* __restrict__ query,
+    const T* __restrict__ key,
+    const T* __restrict__ value,
+    const T* __restrict__ decay,
+    const T* __restrict__ beta_in,
+    int64_t token,  // b * seq_len + t
+    int q_hidden, int q_col,
+    int k_hidden, int k_col,
+    int v_hidden, int v_col,
+    int decay_hidden, int decay_col,
+    int kv_num_heads, int h_kv,
+    int d_k, int d_v,
+    bool needs_decay, bool decay_per_key_dim, bool needs_beta, bool beta_per_head, bool vec) {
+  LoadSmallStateKeyRow<T, DK_MAX>(query + token * q_hidden + q_col, in.q, d_k, vec);
+  LoadSmallStateKeyRow<T, DK_MAX>(key + token * k_hidden + k_col, in.k, d_k, vec);
+  const T* v_row = value + token * v_hidden + v_col;
+#pragma unroll
+  for (int j = 0; j < DV_MAX; ++j) {
+    in.v[j] = j < d_v ? to_float(v_row[j]) : 0.0f;
+  }
+  if (needs_decay) {
+    const T* g_row = decay + token * decay_hidden + decay_col;
+    if (decay_per_key_dim) {
+      LoadSmallStateKeyRow<T, DK_MAX>(g_row, in.g, d_k, vec);
+    } else {
+      in.g[0] = to_float(g_row[0]);
+    }
+  }
+  if (needs_beta) {
+    in.beta = beta_per_head ? to_float(beta_in[token * kv_num_heads + h_kv]) : to_float(beta_in[token]);
+  }
+}
+
+template <typename T, int DK_MAX, int DV_MAX, bool FULL_TILE>
+__global__ void LinearAttentionSmallStateKernel(
+    const T* __restrict__ query,    // [B, T, H_q * d_k]
+    const T* __restrict__ key,      // [B, T, n_k * d_k]
+    const T* __restrict__ value,    // [B, T, H_kv * d_v]
+    const T* past_state,            // [W, B, H_kv, d_k, d_v] -- may alias present_state
+    T* present_state,               // [W, B, H_kv, d_k, d_v]
+    const T* __restrict__ decay,    // [B, T, H_kv] or [B, T, H_kv*d_k] or nullptr
+    const T* __restrict__ beta_in,  // [B, T, H_kv] or [B, T, 1] or nullptr
+    T* __restrict__ output,         // [B, T, max(H_q, H_kv) * d_v]
+    int seq_len,
+    int q_num_heads,
+    int kv_num_heads,
+    int n_k_heads,
+    int d_k,
+    int d_v,
+    int output_hidden,
+    float scale,
+    bool needs_decay,
+    bool decay_per_key_dim,
+    bool needs_beta,
+    bool beta_per_head,
+    bool needs_retrieval,
+    int batch_size,
+    int state_window,
+    bool vec) {
+  if constexpr (FULL_TILE) {
+    // d_k == DK_MAX and d_v == DV_MAX: constant sizes remove every padding guard below.
+    d_k = DK_MAX;
+    d_v = DV_MAX;
+  }
+  const int b = blockIdx.x;
+  const int h_kv = blockIdx.y * blockDim.x + threadIdx.x;
+  if (h_kv >= kv_num_heads) {
+    return;  // No barriers below, so idle threads can leave early.
+  }
+
+  const int h_k = h_kv / (kv_num_heads / n_k_heads);
+  const int readout_heads = GetLinearAttentionReadoutHeadCount(q_num_heads, kv_num_heads);
+  const LinearAttentionReadoutHeads first_readout =
+      GetLinearAttentionReadoutHeads(h_kv, q_num_heads, kv_num_heads, 0);
+  const int q_hidden = q_num_heads * d_k;
+  const int k_hidden = n_k_heads * d_k;
+  const int v_hidden = kv_num_heads * d_v;
+  const int decay_hidden = decay_per_key_dim ? kv_num_heads * d_k : kv_num_heads;
+  const int decay_col = decay_per_key_dim ? h_kv * d_k : h_kv;
+
+  const int64_t head_state_elems = static_cast<int64_t>(d_k) * d_v;
+  const int64_t slot_stride = static_cast<int64_t>(kv_num_heads) * head_state_elems;
+  const int64_t head_state_offset = static_cast<int64_t>(h_kv) * head_state_elems;
+  const int64_t last_slot_offset =
+      (static_cast<int64_t>(state_window - 1) * batch_size + b) * slot_stride + head_state_offset;
+
+  float S[DK_MAX][DV_MAX];
+#pragma unroll
+  for (int i = 0; i < DK_MAX; ++i) {
+#pragma unroll
+    for (int j = 0; j < DV_MAX; ++j) {
+      S[i][j] = (i < d_k && j < d_v) ? to_float(past_state[last_slot_offset + i * d_v + j]) : 0.0f;
+    }
+  }
+
+  // The loader zero-fills padded entries; zero-initializing also defines the fields it skips (decay
+  // and beta when unused).
+  SmallStateTokenInputs<DK_MAX, DV_MAX> cur{};
+  SmallStateTokenInputs<DK_MAX, DV_MAX> next{};
+  auto load = [&](SmallStateTokenInputs<DK_MAX, DV_MAX>& in, int t) {
+    LoadSmallStateTokenInputs<T, DK_MAX, DV_MAX>(
+        in, query, key, value, decay, beta_in, static_cast<int64_t>(b) * seq_len + t,
+        q_hidden, first_readout.query_head * d_k, k_hidden, h_k * d_k, v_hidden, h_kv * d_v,
+        decay_hidden, decay_col, kv_num_heads, h_kv, d_k, d_v,
+        needs_decay, decay_per_key_dim, needs_beta, beta_per_head, vec);
+  };
+  load(cur, 0);
+
+  for (int t = 0; t < seq_len; ++t) {
+    if (t + 1 < seq_len) {
+      load(next, t + 1);
+    }
+    const int64_t token = static_cast<int64_t>(b) * seq_len + t;
+
+    // Decay: S = exp(g) * S, with g per key dim or one scalar per head.
+    if (needs_decay) {
+      const float exp_g_scalar = decay_per_key_dim ? 0.0f : expf(cur.g[0]);
+#pragma unroll
+      for (int i = 0; i < DK_MAX; ++i) {
+        const float exp_g = decay_per_key_dim ? expf(cur.g[i]) : exp_g_scalar;
+#pragma unroll
+        for (int j = 0; j < DV_MAX; ++j) {
+          S[i][j] *= exp_g;
+        }
+      }
+    }
+
+    // Update: S += k (x) u, with u = v, or u = beta * (v - S^T k) for the delta rules.
+    float u[DV_MAX];
+#pragma unroll
+    for (int j = 0; j < DV_MAX; ++j) {
+      u[j] = cur.v[j];
+    }
+    if (needs_retrieval) {
+#pragma unroll
+      for (int j = 0; j < DV_MAX; ++j) {
+        float retrieved = 0.0f;
+#pragma unroll
+        for (int i = 0; i < DK_MAX; ++i) {
+          if (i < d_k) {
+            retrieved += S[i][j] * cur.k[i];
+          }
+        }
+        u[j] = needs_beta ? cur.beta * (cur.v[j] - retrieved) : cur.v[j];
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < DK_MAX; ++i) {
+      if (i < d_k) {
+#pragma unroll
+        for (int j = 0; j < DV_MAX; ++j) {
+          S[i][j] += cur.k[i] * u[j];
+        }
+      }
+    }
+
+    // Right-aligned state window: slot t + W - seq_len, written by the epilogue for the last token.
+    const int state_slot = t + state_window - seq_len;
+    if (state_slot >= 0 && t + 1 < seq_len) {
+      T* slot = present_state + (static_cast<int64_t>(state_slot) * batch_size + b) * slot_stride +
+                head_state_offset;
+#pragma unroll
+      for (int i = 0; i < DK_MAX; ++i) {
+#pragma unroll
+        for (int j = 0; j < DV_MAX; ++j) {
+          if (i < d_k && j < d_v) {
+            slot[i * d_v + j] = from_float<T>(S[i][j]);
+          }
+        }
+      }
+    }
+
+    // Readout: output = scale * S^T q, once per query head that reads this kv head.
+    for (int group = 0; group < readout_heads; ++group) {
+      const LinearAttentionReadoutHeads heads =
+          GetLinearAttentionReadoutHeads(h_kv, q_num_heads, kv_num_heads, group);
+      float q[DK_MAX];
+      if (group == 0) {
+#pragma unroll
+        for (int i = 0; i < DK_MAX; ++i) {
+          q[i] = cur.q[i];
+        }
+      } else {
+        LoadSmallStateKeyRow<T, DK_MAX>(query + token * q_hidden + heads.query_head * d_k, q, d_k, vec);
+      }
+      T* out_row = output + token * output_hidden + heads.output_head * d_v;
+#pragma unroll
+      for (int j = 0; j < DV_MAX; ++j) {
+        float acc = 0.0f;
+#pragma unroll
+        for (int i = 0; i < DK_MAX; ++i) {
+          if (i < d_k) {
+            acc += S[i][j] * q[i];
+          }
+        }
+        if (j < d_v) {
+          out_row[j] = from_float<T>(scale * acc);
+        }
+      }
+    }
+
+    if (t + 1 < seq_len) {
+      cur = next;
+    }
+  }
+
+  T* S_present = present_state + last_slot_offset;
+#pragma unroll
+  for (int i = 0; i < DK_MAX; ++i) {
+#pragma unroll
+    for (int j = 0; j < DV_MAX; ++j) {
+      if (i < d_k && j < d_v) {
+        S_present[i * d_v + j] = from_float<T>(S[i][j]);
+      }
+    }
+  }
+}
+
+// Register tile width DV_MAX for a d_v-column state, or false when the state is too large for the
+// small-state kernel. Shapes without an exact tile (IsExactSmallStateTile) use DK_MAX = kSmallStateMaxDk.
+inline bool SelectSmallStateTile(int d_k, int d_v, int& dv_max) {
+  if (d_k <= 0 || d_v <= 0 || d_k > kSmallStateMaxDk || d_v > kSmallStateMaxDv) {
+    return false;
+  }
+  dv_max = d_v == 1 ? 1 : (d_v == 2 ? 2 : 4);
+  return true;
+}
+
+// Shapes with an exact register tile (no padding guards): d_k in {4, 8, 16} and d_v in {1, 2, 4}.
+inline bool IsExactSmallStateTile(int d_k, int d_v) {
+  return (d_k == 4 || d_k == 8 || d_k == 16) && (d_v == 1 || d_v == 2 || d_v == 4);
+}
+
 }  // anonymous namespace
 
 template <typename T>
@@ -1411,6 +1747,60 @@ Status LaunchLinearAttentionKernel(
     } else {  // d_k == 256
       return launch_decode(std::integral_constant<int, 256>{});
     }
+  }
+
+  // Small per-head state (d_k <= 16, d_v <= 4): one thread per kv head with the state in
+  // registers. None of the fixed-shape kernels cover these shapes, and the generic kernel below
+  // runs a warp per head with at most d_k useful lanes.
+  int small_dv_max = 0;
+  if (SelectSmallStateTile(d_k, d_v, small_dv_max)) {
+    const dim3 small_grid(batch_size, (kv_num_heads + kSmallStateHeadsPerBlock - 1) / kSmallStateHeadsPerBlock, 1);
+    const dim3 small_block(kSmallStateHeadsPerBlock, 1, 1);
+    // d_k-wide rows start at multiples of d_k elements, so when d_k is a multiple of the vector width
+    // they are 16-byte aligned whenever the base pointers are.
+    auto aligned16 = [](const T* p) { return p == nullptr || reinterpret_cast<uintptr_t>(p) % 16 == 0; };
+    const bool small_vec = d_k % kSmallStateVecElems<T> == 0 && aligned16(query) && aligned16(key) &&
+                           (!decay_per_key_dim || aligned16(decay));
+    // FULL_TILE: d_k == DK_MAX and d_v == DV_MAX, so the kernel's padding guards fold away.
+    auto launch_small = [&](auto dk_tag, auto dv_tag, auto full_tag) -> Status {
+      constexpr int DK_MAX = decltype(dk_tag)::value;
+      constexpr int DV_MAX = decltype(dv_tag)::value;
+      constexpr bool FULL_TILE = decltype(full_tag)::value;
+      LinearAttentionSmallStateKernel<T, DK_MAX, DV_MAX, FULL_TILE><<<small_grid, small_block, 0, stream>>>(
+          query, key, value, past_state, present_state, decay, beta, output,
+          seq_len, q_num_heads, kv_num_heads, n_k_heads, d_k, d_v, output_hidden, scale,
+          needs_decay, decay_per_key_dim, needs_beta, beta_per_head, needs_retrieval, batch_size, state_window,
+          small_vec);
+      return CUDA_CALL(cudaGetLastError());
+    };
+    using Full = std::true_type;
+    using Partial = std::false_type;
+    auto launch_exact_dv = [&](auto dk_tag) -> Status {
+      if (d_v == 1) {
+        return launch_small(dk_tag, std::integral_constant<int, 1>{}, Full{});
+      }
+      if (d_v == 2) {
+        return launch_small(dk_tag, std::integral_constant<int, 2>{}, Full{});
+      }
+      return launch_small(dk_tag, std::integral_constant<int, 4>{}, Full{});
+    };
+    if (IsExactSmallStateTile(d_k, d_v)) {
+      if (d_k == 4) {
+        return launch_exact_dv(std::integral_constant<int, 4>{});
+      }
+      if (d_k == 8) {
+        return launch_exact_dv(std::integral_constant<int, 8>{});
+      }
+      return launch_exact_dv(std::integral_constant<int, 16>{});
+    }
+    using DkMax = std::integral_constant<int, kSmallStateMaxDk>;
+    if (small_dv_max == 1) {
+      return launch_small(DkMax{}, std::integral_constant<int, 1>{}, Partial{});
+    }
+    if (small_dv_max == 2) {
+      return launch_small(DkMax{}, std::integral_constant<int, 2>{}, Partial{});
+    }
+    return launch_small(DkMax{}, std::integral_constant<int, 4>{}, Partial{});
   }
 
   if (recurrent_smem_exceeds_device) {

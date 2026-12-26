@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <random>
+#include <type_traits>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -246,7 +247,7 @@ void LinearAttentionGQAReference(
           }
         } else {
           // Inverse GQA: output indexed by kv_head, Q broadcast
-          int q_h = kv_h * q_num_heads / kv_num_heads;
+          int q_h = kv_h / (kv_num_heads / q_num_heads);  // kv_h * q_num_heads can overflow int
           int q_base = ((b * q_num_heads + q_h) * seq_length + t) * head_dim_k;
           for (int v_idx = 0; v_idx < head_dim_v; v_idx++) {
             float sum = 0.0f;
@@ -1564,9 +1565,10 @@ TEST(ContribOpLinearAttentionTest, StateWindowRejectsEmptySequence) {
              &execution_providers);
 }
 
-// The state_window attribute is only implemented by the CUDA kernel. The four CUDA kernel families
-// (generic recurrent, fixed-shape recurrent, warp-per-column decode, column-per-thread decode) each
-// compute the window slot offsets themselves, so every family gets its own shape below.
+// The state_window attribute is only implemented by the CUDA kernel. The five CUDA kernel families
+// (generic recurrent, fixed-shape recurrent, small-state recurrent, warp-per-column decode,
+// column-per-thread decode) each compute the window slot offsets themselves, so every family gets its
+// own shape below.
 static void RunLinearAttentionStateWindowTest(int B, int q_H, int kv_H, int n_k, int T, int dk, int dv, int W,
                                               bool with_past_state = true) {
   auto ep = DefaultCudaExecutionProvider();
@@ -1735,16 +1737,27 @@ TEST(ContribOpLinearAttentionTest, RejectsKvNumHeadsOverflow) {
              {}, nullptr, &execution_providers);
 }
 
-// d_k = 4 is not a decode fast-path shape, so this lands on the generic recurrent kernel.
+// d_k = d_v = 8 is too large for the small-state kernel and matches no fixed shape: generic recurrent kernel.
 TEST(ContribOpLinearAttentionTest, GatedDeltaRule_StateWindow) {
   RunLinearAttentionStateWindowTest(/*B=*/1, /*q_H=*/2, /*kv_H=*/2, /*n_k=*/2, /*T=*/5,
-                                    /*dk=*/4, /*dv=*/4, /*W=*/3);
+                                    /*dk=*/8, /*dv=*/8, /*W=*/3);
 }
 
 // B > 1 exercises the batch stride of the window axis on the generic recurrent kernel.
 TEST(ContribOpLinearAttentionTest, GatedDeltaRule_StateWindow_MultiBatch) {
   RunLinearAttentionStateWindowTest(/*B=*/2, /*q_H=*/2, /*kv_H=*/2, /*n_k=*/2, /*T=*/5,
+                                    /*dk=*/8, /*dv=*/8, /*W=*/3);
+}
+
+// d_k <= 16 and d_v <= 4 selects the small-state kernel (one thread per kv head).
+TEST(ContribOpLinearAttentionTest, GatedDeltaRule_StateWindow_SmallStateKernel) {
+  RunLinearAttentionStateWindowTest(/*B=*/2, /*q_H=*/2, /*kv_H=*/2, /*n_k=*/2, /*T=*/5,
                                     /*dk=*/4, /*dv=*/4, /*W=*/3);
+}
+
+TEST(ContribOpLinearAttentionTest, GatedDeltaRule_StateWindow_SmallStateKernel_WiderThanSequence) {
+  RunLinearAttentionStateWindowTest(/*B=*/2, /*q_H=*/1, /*kv_H=*/3, /*n_k=*/1, /*T=*/2,
+                                    /*dk=*/16, /*dv=*/1, /*W=*/4);
 }
 
 // T <= 16 with d_k = 128 and d_v % 32 == 0 selects the column-per-thread decode kernel.
@@ -1955,6 +1968,222 @@ TEST(ContribOpLinearAttentionTest, BFloat16_Cuda) {
   std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
   execution_providers.push_back(std::move(ep));
   tester.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
+// ===========================================================================
+// Small-state CUDA kernel: one thread per kv head with the [d_k, d_v] state in registers. It is
+// selected for d_k <= 16 and d_v <= 4. The cases cover each register tile (d_v in {1, 2, 4}),
+// partial tiles, partial blocks of heads, all update rules, both decay layouts, every head-sharing
+// mode, and the Mamba-1 form (d_k = d_state = 16, d_v = 1, one head per channel, q = C and k = B
+// shared). One case checks the shape just past the limit, which the generic kernel runs.
+// d_k % 4 == 0 uses vectorized row loads; other d_k use scalar loads.
+// ===========================================================================
+enum class SmallStateDecay { kNone,
+                             kPerHead,
+                             kPerKeyDim };
+
+template <typename T>
+static void RunLinearAttentionSmallStateCudaTest(const std::string& update_rule, int B, int q_H, int kv_H, int n_k,
+                                                 int seq_len, int dk, int dv, SmallStateDecay decay_mode,
+                                                 bool with_past_state, float tolerance) {
+  auto ep = DefaultCudaExecutionProvider();
+  if (!ep) {
+    GTEST_SKIP() << "CUDA execution provider not available";
+    return;
+  }
+  if constexpr (std::is_same_v<T, BFloat16>) {
+    if (!CudaHasBF16Support()) {
+      GTEST_SKIP() << "CUDA device does not support BFloat16.";
+      return;
+    }
+  }
+
+  const bool needs_beta = update_rule == "delta" || update_rule == "gated_delta";
+  const float scale = 1.0f / std::sqrt(static_cast<float>(dk));
+  std::mt19937 gen(static_cast<uint32_t>(B * 1000003 + kv_H * 1009 + seq_len * 31 + dk * 7 + dv));
+  // fp16 / bf16 inputs are rounded before the reference runs, so the comparison measures only the kernel.
+  auto make_data = [&gen](size_t count, float lo, float hi) {
+    std::uniform_real_distribution<float> dist(lo, hi);
+    std::vector<float> out(count);
+    for (auto& v : out) {
+      v = dist(gen);
+      if constexpr (std::is_same_v<T, MLFloat16>) {
+        v = MLFloat16(v).ToFloat();
+      } else if constexpr (std::is_same_v<T, BFloat16>) {
+        v = BFloat16(v).ToFloat();
+      }
+    }
+    return out;
+  };
+
+  const size_t kv_tokens = static_cast<size_t>(B) * kv_H * seq_len;
+  auto query = make_data(static_cast<size_t>(B) * q_H * seq_len * dk, -0.5f, 0.5f);
+  auto key = make_data(static_cast<size_t>(B) * n_k * seq_len * dk, -0.5f, 0.5f);
+  auto value = make_data(kv_tokens * dv, -1.0f, 1.0f);
+  auto initial_state = make_data(static_cast<size_t>(B) * kv_H * dk * dv, -0.2f, 0.2f);
+  std::vector<float> decay;
+  if (decay_mode == SmallStateDecay::kPerHead) {
+    decay = make_data(kv_tokens, -0.5f, -0.01f);
+  } else if (decay_mode == SmallStateDecay::kPerKeyDim) {
+    decay = make_data(kv_tokens * dk, -0.5f, -0.01f);
+  }
+  std::vector<float> beta;
+  if (needs_beta) {
+    beta = make_data(kv_tokens, 0.1f, 0.9f);
+  }
+
+  std::vector<float> expected_output_4d, expected_state;
+  LinearAttentionGQAReference(update_rule, B, q_H, kv_H, n_k, seq_len, dk, dv, scale, query, key, value,
+                              with_past_state ? &initial_state : nullptr,
+                              decay_mode == SmallStateDecay::kNone ? nullptr : &decay,
+                              needs_beta ? &beta : nullptr, expected_output_4d, expected_state);
+
+  auto to_t = [](const std::vector<float>& data) {
+    if constexpr (std::is_same_v<T, MLFloat16>) {
+      return ToFloat16(data);
+    } else if constexpr (std::is_same_v<T, BFloat16>) {
+      return ToBFloat16(data);
+    } else {
+      return data;
+    }
+  };
+
+  const int out_H = std::max(q_H, kv_H);
+  OpTester tester("LinearAttention", 1, onnxruntime::kMSDomain);
+  tester.AddAttribute<std::string>("update_rule", update_rule);
+  tester.AddAttribute<float>("scale", scale);
+  tester.AddAttribute<int64_t>("q_num_heads", static_cast<int64_t>(q_H));
+  tester.AddAttribute<int64_t>("kv_num_heads", static_cast<int64_t>(kv_H));
+
+  tester.AddInput<T>("query", {B, seq_len, q_H * dk}, to_t(PackBHTD_to_BTHD(query, B, q_H, seq_len, dk)));
+  tester.AddInput<T>("key", {B, seq_len, n_k * dk}, to_t(PackBHTD_to_BTHD(key, B, n_k, seq_len, dk)));
+  tester.AddInput<T>("value", {B, seq_len, kv_H * dv}, to_t(PackBHTD_to_BTHD(value, B, kv_H, seq_len, dv)));
+  if (with_past_state) {
+    tester.AddInput<T>("past_state", {B, kv_H, dk, dv}, to_t(initial_state));
+  } else {
+    tester.AddOptionalInputEdge<T>();
+  }
+  if (decay_mode == SmallStateDecay::kPerHead) {
+    tester.AddInput<T>("decay", {B, seq_len, kv_H}, to_t(TransposeBHT_to_BTH(decay, B, kv_H, seq_len)));
+  } else if (decay_mode == SmallStateDecay::kPerKeyDim) {
+    tester.AddInput<T>("decay", {B, seq_len, kv_H * dk}, to_t(PackBHTD_to_BTHD(decay, B, kv_H, seq_len, dk)));
+  } else {
+    tester.AddOptionalInputEdge<T>();
+  }
+  if (needs_beta) {
+    tester.AddInput<T>("beta", {B, seq_len, kv_H}, to_t(TransposeBHT_to_BTH(beta, B, kv_H, seq_len)));
+  } else {
+    tester.AddOptionalInputEdge<T>();
+  }
+
+  tester.AddOutput<T>("output", {B, seq_len, out_H * dv},
+                      to_t(PackBHTD_to_BTHD(expected_output_4d, B, out_H, seq_len, dv)), false, tolerance, tolerance);
+  tester.AddOutput<T>("present_state", {B, kv_H, dk, dv}, to_t(expected_state), false, tolerance, tolerance);
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(std::move(ep));
+  tester.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
+
+// Mamba-1 selective scan in LinearAttention form with B and C shared across channels: k has one
+// head (n_k = 1) and q_num_heads = 1 (inverse GQA). 80 kv heads leave the second block of 64 heads
+// partly empty.
+TEST(ContribOpLinearAttentionTest, SmallState_Mamba1SharedQK_Cuda) {
+  RunLinearAttentionSmallStateCudaTest<float>("gated", /*B=*/2, /*q_H=*/1, /*kv_H=*/80, /*n_k=*/1, /*T=*/37,
+                                              /*dk=*/16, /*dv=*/1, SmallStateDecay::kPerKeyDim,
+                                              /*with_past_state=*/false, 1e-3f);
+}
+
+// Same recurrence with q and k tiled per head (the form a plain Mamba export produces).
+TEST(ContribOpLinearAttentionTest, SmallState_Mamba1TiledQK_Cuda) {
+  RunLinearAttentionSmallStateCudaTest<float>("gated", /*B=*/3, /*q_H=*/80, /*kv_H=*/80, /*n_k=*/80, /*T=*/29,
+                                              /*dk=*/16, /*dv=*/1, SmallStateDecay::kPerKeyDim,
+                                              /*with_past_state=*/true, 1e-3f);
+}
+
+TEST(ContribOpLinearAttentionTest, SmallState_Mamba1SharedQK_Float16_Cuda) {
+  RunLinearAttentionSmallStateCudaTest<MLFloat16>("gated", /*B=*/2, /*q_H=*/1, /*kv_H=*/80, /*n_k=*/1, /*T=*/37,
+                                                  /*dk=*/16, /*dv=*/1, SmallStateDecay::kPerKeyDim,
+                                                  /*with_past_state=*/true, 2e-2f);
+}
+
+TEST(ContribOpLinearAttentionTest, SmallState_LinearRule_Dk16Dv2_Cuda) {
+  RunLinearAttentionSmallStateCudaTest<float>("linear", /*B=*/2, /*q_H=*/5, /*kv_H=*/5, /*n_k=*/5, /*T=*/19,
+                                              /*dk=*/16, /*dv=*/2, SmallStateDecay::kNone,
+                                              /*with_past_state=*/true, 1e-3f);
+}
+
+TEST(ContribOpLinearAttentionTest, SmallState_GatedRule_PerHeadDecay_Dk16Dv4_Cuda) {
+  RunLinearAttentionSmallStateCudaTest<float>("gated", /*B=*/2, /*q_H=*/6, /*kv_H=*/6, /*n_k=*/6, /*T=*/23,
+                                              /*dk=*/16, /*dv=*/4, SmallStateDecay::kPerHead,
+                                              /*with_past_state=*/true, 1e-3f);
+}
+
+// d_k = 17 is just past the small-state limit, so the generic recurrent kernel runs.
+TEST(ContribOpLinearAttentionTest, SmallState_LimitExceeded_GenericKernel_Cuda) {
+  RunLinearAttentionSmallStateCudaTest<float>("gated", /*B=*/1, /*q_H=*/70, /*kv_H=*/70, /*n_k=*/70, /*T=*/21,
+                                              /*dk=*/17, /*dv=*/1, SmallStateDecay::kPerKeyDim,
+                                              /*with_past_state=*/true, 1e-3f);
+}
+
+// Sizes below the register tile (d_k = 12 in a 16-row tile, d_v = 3 in a 4-column tile).
+TEST(ContribOpLinearAttentionTest, SmallState_DeltaRule_PartialTile_Cuda) {
+  RunLinearAttentionSmallStateCudaTest<float>("delta", /*B=*/2, /*q_H=*/3, /*kv_H=*/3, /*n_k=*/3, /*T=*/17,
+                                              /*dk=*/12, /*dv=*/3, SmallStateDecay::kNone,
+                                              /*with_past_state=*/true, 1e-3f);
+}
+
+// Standard GQA: 4 query heads read each kv head, and n_k = kv_H / 2 shares each key head.
+TEST(ContribOpLinearAttentionTest, SmallState_GatedDeltaRule_StandardGQA_KGQA_Cuda) {
+  RunLinearAttentionSmallStateCudaTest<float>("gated_delta", /*B=*/2, /*q_H=*/16, /*kv_H=*/4, /*n_k=*/2, /*T=*/18,
+                                              /*dk=*/16, /*dv=*/2, SmallStateDecay::kPerHead,
+                                              /*with_past_state=*/true, 1e-3f);
+}
+
+// Inverse GQA with more kv heads than one grid dimension of per-head blocks could hold: the
+// readout head index must not be computed as kv_head * q_num_heads, which overflows int here.
+TEST(ContribOpLinearAttentionTest, SmallState_InverseGQA_LargeHeadCount_Cuda) {
+  RunLinearAttentionSmallStateCudaTest<float>("linear", /*B=*/1, /*q_H=*/32769, /*kv_H=*/65538, /*n_k=*/1,
+                                              /*T=*/2, /*dk=*/1, /*dv=*/1, SmallStateDecay::kNone,
+                                              /*with_past_state=*/false, 1e-3f);
+}
+
+TEST(ContribOpLinearAttentionTest, SmallState_GatedDeltaRule_PerKeyDimDecay_Float16_Cuda) {
+  RunLinearAttentionSmallStateCudaTest<MLFloat16>("gated_delta", /*B=*/2, /*q_H=*/3, /*kv_H=*/6, /*n_k=*/3,
+                                                  /*T=*/20, /*dk=*/8, /*dv=*/4, SmallStateDecay::kPerKeyDim,
+                                                  /*with_past_state=*/false, 2e-2f);
+}
+
+TEST(ContribOpLinearAttentionTest, SmallState_Mamba1SharedQK_BFloat16_Cuda) {
+  RunLinearAttentionSmallStateCudaTest<BFloat16>("gated", /*B=*/2, /*q_H=*/1, /*kv_H=*/80, /*n_k=*/1, /*T=*/37,
+                                                 /*dk=*/16, /*dv=*/1, SmallStateDecay::kPerKeyDim,
+                                                 /*with_past_state=*/true, 3e-2f);
+}
+
+TEST(ContribOpLinearAttentionTest, SmallState_GatedDeltaRule_StandardGQA_BFloat16_Cuda) {
+  RunLinearAttentionSmallStateCudaTest<BFloat16>("gated_delta", /*B=*/2, /*q_H=*/8, /*kv_H=*/4, /*n_k=*/4,
+                                                 /*T=*/19, /*dk=*/16, /*dv=*/4, SmallStateDecay::kPerHead,
+                                                 /*with_past_state=*/true, 3e-2f);
+}
+
+// Single-token decode with a past state: no prefetch and no intermediate window slot, only the
+// epilogue state write.
+TEST(ContribOpLinearAttentionTest, SmallState_Mamba1SharedQK_Decode_Cuda) {
+  RunLinearAttentionSmallStateCudaTest<float>("gated", /*B=*/3, /*q_H=*/1, /*kv_H=*/80, /*n_k=*/1, /*T=*/1,
+                                              /*dk=*/16, /*dv=*/1, SmallStateDecay::kPerKeyDim,
+                                              /*with_past_state=*/true, 1e-3f);
+}
+
+TEST(ContribOpLinearAttentionTest, SmallState_GatedDeltaRule_Decode_Float16_Cuda) {
+  RunLinearAttentionSmallStateCudaTest<MLFloat16>("gated_delta", /*B=*/2, /*q_H=*/6, /*kv_H=*/6, /*n_k=*/6,
+                                                  /*T=*/1, /*dk=*/16, /*dv=*/4, SmallStateDecay::kPerHead,
+                                                  /*with_past_state=*/true, 2e-2f);
+}
+
+// d_k not a multiple of 4 takes the scalar row loads, here with per-key-dim decay in fp16.
+TEST(ContribOpLinearAttentionTest, SmallState_GatedRule_ScalarRowLoads_Dk6_Float16_Cuda) {
+  RunLinearAttentionSmallStateCudaTest<MLFloat16>("gated", /*B=*/2, /*q_H=*/9, /*kv_H=*/9, /*n_k=*/9, /*T=*/15,
+                                                  /*dk=*/6, /*dv=*/2, SmallStateDecay::kPerKeyDim,
+                                                  /*with_past_state=*/true, 2e-2f);
 }
 #endif  // USE_CUDA
 }  // namespace test
