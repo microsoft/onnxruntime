@@ -627,24 +627,41 @@ __global__ void __launch_bounds__((kDV / 8 + 1) * 32) GatedDeltaNetReg16ScanKern
     const float values[4] = {v0p.x, v0p.y, v1p.x, v1p.y};
     float r[4];
     bool needs_wide = loses_range && head_decay != 0.0f;
+    // An underflow in the separate prefix multiply loses less than 2^(unpack_exp - 126). If the sum that the product
+    // goes into (the residual, or the output below) is at least 2^24 times larger, this is below the rounding error of
+    // that sum in FP32, which the solve and later tokens see in any case. With real decays the prefixes of fast-decaying
+    // heads pass through this range in most chunks, next to values of ordinary size.
+    const float underflow_matters_below = unpack_exp > 0 ? ldexpf(1.0f, unpack_exp - 102) : 0.0f;
+    bool history_underflows[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       const float prefix = ctl.prefix[g + (j >= 2 ? 8 : 0)];
+      const bool has_decay = prefix != 0.0f && head_decay != 0.0f;
       const float p_scaled = prefix * pred[j];
       const float h_scaled = prefix * hist_acc[j];
-      // A large restoration exponent can make a flushed MMA result significant. Also catch underflow in the
-      // separate prefix multiply, even when the normalized MMA result itself was normal.
-      needs_wide |= prefix != 0.0f && head_decay != 0.0f &&
-                    ((unpack_exp > 32 && (fabsf(pred[j]) < 0x1p-126f || fabsf(hist_acc[j]) < 0x1p-126f)) ||
-                     (unpack_exp > 0 && ((pred[j] != 0.0f && fabsf(p_scaled) < 0x1p-126f) ||
-                                         (hist_acc[j] != 0.0f && fabsf(h_scaled) < 0x1p-126f))));
+      // A large restoration exponent can make a flushed MMA result significant.
+      needs_wide |= has_decay && unpack_exp > 32 && (fabsf(pred[j]) < 0x1p-126f || fabsf(hist_acc[j]) < 0x1p-126f);
+      needs_wide |= has_decay && pred[j] != 0.0f && fabsf(p_scaled) < 0x1p-126f &&
+                    fabsf(values[j]) < underflow_matters_below;
+      history_underflows[j] = has_decay && hist_acc[j] != 0.0f && fabsf(h_scaled) < 0x1p-126f;
       r[j] = values[j] - unpack(p_scaled);
       hist_acc[j] = unpack(h_scaled);
       needs_wide |= !isfinite(r[j]) || !isfinite(hist_acc[j]);
     }
 
+    // Output = scale * (diag(prefix) * Q S + mqk * Delta).
     float d[4] = {};
-    if (__any_sync(0xffffffffu, needs_wide)) {
+    needs_wide = __any_sync(0xffffffffu, needs_wide);
+    if (!needs_wide) {
+      MatrixX(d, ctl.solve, r, lane);
+      MatrixX(hist_acc, ctl.mqk, d, lane);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        needs_wide |= history_underflows[j] && fabsf(hist_acc[j]) < underflow_matters_below;
+      }
+      needs_wide = __any_sync(0xffffffffu, needs_wide);
+    }
+    if (needs_wide) {
       // Restore Q*S in wide arithmetic, and keep the residual wide through the beta-weighted solve.
       double q_sum[4] = {};
       double k_sum[4] = {};
@@ -696,8 +713,7 @@ __global__ void __launch_bounds__((kDV / 8 + 1) * 32) GatedDeltaNetReg16ScanKern
       for (int j = 0; j < 4; ++j) {
         d[j] = static_cast<float>(delta[j]);
       }
-    } else {
-      MatrixX(d, ctl.solve, r, lane);
+      MatrixX(hist_acc, ctl.mqk, d, lane);
     }
 
 #pragma unroll
@@ -708,9 +724,6 @@ __global__ void __launch_bounds__((kDV / 8 + 1) * 32) GatedDeltaNetReg16ScanKern
       st[m][2] *= head_decay;
       st[m][3] *= head_decay;
     }
-
-    // Output = scale * (diag(prefix) * Q S + mqk * Delta).
-    MatrixX(hist_acc, ctl.mqk, d, lane);
 
     const int t0 = (chunk_base + c_local) * kCK + g;
     if (t0 < seq_len) {
