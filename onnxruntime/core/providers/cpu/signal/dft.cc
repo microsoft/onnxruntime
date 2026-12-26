@@ -223,8 +223,6 @@ static Status dft_bluestein_z_chirp(
     OpKernelContext* ctx, const Tensor* X, Tensor* Y, Tensor& b_fft, Tensor& chirp, size_t X_offset, size_t X_stride, size_t Y_offset, size_t Y_stride,
     int64_t axis, size_t dft_length, const Tensor* window, bool is_onesided, bool inverse, InlinedVector<std::complex<T>>& V,
     InlinedVector<std::complex<T>>& temp_output) {
-  static const T pi = static_cast<T>(3.14159265358979323846);
-
   AllocatorPtr alloc;
   ORT_RETURN_IF_ERROR(ctx->GetTempSpaceAllocator(&alloc));
 
@@ -252,8 +250,11 @@ static Status dft_bluestein_z_chirp(
     for (size_t n = 0; n < N; n++) {
       std::complex<T>& chirp_n = *(chirp_data + n);
       // chirp
-      auto exponent = direction * pi * n * n / N;
-      chirp_n = std::complex<T>(cos(exponent), sin(exponent));
+      // The phase repeats when n^2 grows by 2N. Reduce n^2 as an integer first, because a large angle
+      // would lose its fractional part to rounding.
+      const uint64_t n_squared = static_cast<uint64_t>(n) * n % (2 * static_cast<uint64_t>(N));
+      const double exponent = direction * std::numbers::pi * static_cast<double>(n_squared) / static_cast<double>(N);
+      chirp_n = std::complex<T>(static_cast<T>(std::cos(exponent)), static_cast<T>(std::sin(exponent)));
 
       // b
       std::complex<T>& b_n = *(b_data + n);
