@@ -263,6 +263,18 @@ if (MSVC)
     set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "${CMAKE_CXX_FLAGS_RELWITHDEBINFO} /Gw /GL")
     set(CMAKE_CXX_FLAGS_MINSIZEREL "${CMAKE_CXX_FLAGS_MINSIZEREL} /Gw /GL")
   endif()
+
+  # onnxruntime_c_api.h, Eigen and WIL define __has_feature(x) as 0 when the compiler does not provide it. When one of
+  # them precedes <sanitizer/asan_interface.h>, MSVC's version of that header defines ASAN_POISON_MEMORY_REGION and
+  # ASAN_UNPOISON_MEMORY_REGION as no-ops even with AddressSanitizer enabled. Abseil and protobuf then annotate memory
+  # in some translation units but not others, which AddressSanitizer reports as use-after-poison once the annotations
+  # are inlined. Defining ASAN_DEFINE_REGION_MACROS, which the header uses to select the real macros, works
+  # regardless of include order, including with precompiled headers. It is defined as empty to match the header's own
+  # definition; a bare /DASAN_DEFINE_REGION_MACROS defines it as 1, which causes warning C4005 (macro redefinition).
+  if (CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" AND "${CMAKE_C_FLAGS} ${CMAKE_CXX_FLAGS}" MATCHES "[-/]fsanitize=address")
+    string(APPEND CMAKE_CXX_FLAGS " /DASAN_DEFINE_REGION_MACROS=")
+    string(APPEND CMAKE_C_FLAGS " /DASAN_DEFINE_REGION_MACROS=")
+  endif()
 else()
   if (onnxruntime_BUILD_FOR_NATIVE_MACHINE)
     string(APPEND CMAKE_CXX_FLAGS " -march=native -mtune=native")
