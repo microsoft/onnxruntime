@@ -2,7 +2,9 @@
 // Licensed under the MIT License.
 
 #include "gtest/gtest.h"
+#include "core/session/onnxruntime_session_options_config_keys.h"
 #include "test/providers/provider_test_utils.h"
+#include "test/unittest_util/conversion.h"
 #include "test/util/include/default_providers.h"
 
 namespace onnxruntime {
@@ -22,6 +24,93 @@ TEST(Dropout, Opset10) {
   test.AddInput<float>("X", dims, {1.0f, 2.0f, 3.0f, 5.0f});
   test.AddOutput<float>("Y", dims, {1.0f, 2.0f, 3.0f, 5.0f});
   test.Run();
+}
+
+static void RunOnCudaOnly(OpTester& test, std::unique_ptr<IExecutionProvider> cuda_ep) {
+  SessionOptions so;
+  so.graph_optimization_level = TransformerLevel::Default;
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(std::move(cuda_ep));
+  test.Run(so, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
+
+TEST(Dropout, Opset22InferenceCuda) {
+  auto cuda_ep = DefaultCudaExecutionProvider();
+  if (!cuda_ep) {
+    GTEST_SKIP() << "CUDA EP not available";
+  }
+
+  OpTester test("Dropout", 22, kOnnxDomain);
+  std::vector<int64_t> dims{2, 2};
+  test.AddInput<float>("X", dims, {1.0f, 2.0f, 3.0f, 4.0f});
+  test.AddOutput<float>("Y", dims, {1.0f, 2.0f, 3.0f, 4.0f});
+
+  RunOnCudaOnly(test, std::move(cuda_ep));
+}
+
+TEST(Dropout, Opset22InferenceBFloat16Cuda) {
+  auto cuda_ep = DefaultCudaExecutionProvider();
+  if (!cuda_ep) {
+    GTEST_SKIP() << "CUDA EP not available";
+  }
+
+  OpTester test("Dropout", 22, kOnnxDomain);
+  std::vector<int64_t> dims{2, 2};
+  std::vector<BFloat16> x = MakeBFloat16({1.0f, 2.0f, 3.0f, 4.0f});
+  test.AddInput<BFloat16>("data", dims, x);
+  test.AddOutput<BFloat16>("output", dims, x);
+  test.AddOutput<bool>("mask", dims, {true, true, true, true});
+
+  RunOnCudaOnly(test, std::move(cuda_ep));
+}
+
+TEST(Dropout, Opset22TrainingBFloat16Cuda) {
+  auto cuda_ep = DefaultCudaExecutionProvider();
+  if (!cuda_ep) {
+    GTEST_SKIP() << "CUDA EP not available";
+  }
+
+  constexpr int64_t kSize = 1000;
+  constexpr float kInput = 2.0f;
+  constexpr float kRatio = 0.5f;
+  constexpr float kKeptValue = kInput / (1.0f - kRatio);  // 4.0, exact in bfloat16
+
+  std::vector<int64_t> dims{kSize};
+  std::vector<BFloat16> x(kSize, BFloat16(kInput));
+
+  OpTester test("Dropout", 22, kOnnxDomain);
+  test.AddAttribute<int64_t>("seed", 42);
+  test.AddInput<BFloat16>("data", dims, x);
+  test.AddInput<BFloat16>("ratio", {}, MakeBFloat16({kRatio}));
+  test.AddInput<bool>("training_mode", {}, {true});
+
+
+  auto mask_placeholder = std::make_unique<bool[]>(kSize);
+  test.AddOutput<BFloat16>("output", dims, x);
+  test.AddOutput<bool>("mask", dims, mask_placeholder.get(), kSize);
+
+  test.SetCustomOutputVerifier([&](const std::vector<OrtValue>& fetches, const std::string& /*provider_type*/) {
+    ASSERT_EQ(fetches.size(), 2u);
+    const BFloat16* y = fetches[0].Get<Tensor>().Data<BFloat16>();
+    const bool* mask = fetches[1].Get<Tensor>().Data<bool>();
+
+    int64_t kept = 0;
+    for (int64_t i = 0; i < kSize; ++i) {
+      if (mask[i]) {
+        EXPECT_EQ(y[i].ToFloat(), kKeptValue) << "index " << i;
+        ++kept;
+      } else {
+        EXPECT_EQ(y[i].ToFloat(), 0.0f) << "index " << i;
+      }
+    }
+
+    EXPECT_GT(kept, 400);
+    EXPECT_LT(kept, 600);
+  });
+
+  RunOnCudaOnly(test, std::move(cuda_ep));
 }
 
 TEST(Dropout, WithOptionalOutputOpset10) {
