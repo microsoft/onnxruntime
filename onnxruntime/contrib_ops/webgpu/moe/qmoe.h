@@ -51,6 +51,11 @@ class QMoE final : public MoE {
     const float routed_scaling_factor = info.GetAttrOrDefault<float>("routed_scaling_factor", 1.0f);
     ORT_ENFORCE(std::isfinite(routed_scaling_factor) && routed_scaling_factor == 1.0f,
                 "WebGPU QMoE only supports routed_scaling_factor=1.0, got ", routed_scaling_factor, ".");
+    // Reject rather than silently dequantize with the default integer center.
+    float zero_point_offset = 0.0f;
+    ORT_ENFORCE(!info.GetAttr<float>("zero_point_offset", &zero_point_offset).IsOK(),
+                "WebGPU QMoE does not support the 'zero_point_offset' attribute; it is only "
+                "implemented by the CUDA execution provider.");
   }
 
   Status ComputeInternal(ComputeContext& context) const override;
