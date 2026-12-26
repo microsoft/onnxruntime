@@ -1679,9 +1679,11 @@ TEST_F(WebGpuDispatchExecutionTest, Conv2dSpatialTiledMatchesReference) {
   RunConv2dSpatialTiledCase<float>(Ep(), {1, 5, 7, 8, 16, 1, {1, 1, 1, 1}, true, ActivationKind::Gelu});
   // 32-channel tile with two weight-prefetch slots and Cin=16 (4 chunks).
   RunConv2dSpatialTiledCase<float>(Ep(), {1, 9, 7, 16, 96, 1, {1, 1, 1, 1}, true, ActivationKind::None, 0.0f, 0.0f, 0, true});
-  // 4-wide pixel blocks (small-subgroup adapters), vec4 and scalar output paths.
+  // 4-wide pixel blocks (small-subgroup and Turing adapters), vec4 and scalar output paths.
   RunConv2dSpatialTiledCase<float>(Ep(), {1, 9, 7, 4, 32, 1, {1, 1, 1, 1}, true, ActivationKind::Relu, 0.0f, 0.0f, 0, false, 4});
   RunConv2dSpatialTiledCase<float>(Ep(), {1, 7, 9, 4, 2, 1, {1, 1, 1, 1}, true, ActivationKind::None, 0.0f, 0.0f, 0, false, 4});
+  // Scalar Cout=1 is the 16-thread, 12-input-slot, 3-weight-slot extreme.
+  RunConv2dSpatialTiledCase<float>(Ep(), {1, 7, 9, 4, 1, 1, {1, 1, 1, 1}, true, ActivationKind::Relu, 0.0f, 0.0f, 0, false, 4});
   // 4-wide blocks across input chunks (Cin=16) and the 8x8 tile (Cout=64); weight prefetch
   // stays 2-wide only.
   RunConv2dSpatialTiledCase<float>(Ep(), {1, 9, 7, 16, 96, 1, {1, 1, 1, 1}, true, ActivationKind::None, 0.0f, 0.0f, 0, false, 4});
@@ -1694,7 +1696,9 @@ TEST_F(WebGpuDispatchExecutionTest, Conv2dSpatialTiledMatchesReference) {
     RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {1, 7, 9, 4, 2, 1, {1, 1, 1, 1}, true, ActivationKind::Relu});
     RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {1, 9, 7, 16, 96, 1, {1, 1, 1, 1}, true, ActivationKind::None, 0.0f, 0.0f, 0, true});
     RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {1, 13, 15, 4, 32, 1, {1, 0, 1, 0}, true, ActivationKind::Relu, 0.0f, 0.0f, 0, false, 4});
+    RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {1, 7, 9, 4, 1, 1, {1, 1, 1, 1}, true, ActivationKind::Relu, 0.0f, 0.0f, 0, false, 4});
     RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {1, 9, 7, 16, 96, 1, {1, 1, 1, 1}, true, ActivationKind::None, 0.0f, 0.0f, 0, false, 4});
+    RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {1, 9, 7, 8, 64, 1, {1, 1, 1, 1}, true, ActivationKind::Relu, 0.0f, 0.0f, 0, false, 4});
   }
 }
 

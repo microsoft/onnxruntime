@@ -443,9 +443,10 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
       auto reduced_weight_shape = ReduceShapeByComponents(modified_input_output_shapes[1], output_components);
       auto reduced_output_shape =
           ReduceShapeByComponents(modified_input_output_shapes[has_bias ? 3 : 2], output_components);
-      // With the 2-wide block, narrow/scalar tiles use 256-thread workgroups and two prefetched
-      // weight slots that were benchmarked register-spill neutral. A 4-wide block halves
-      // thread_count (three or more weight slots), so prefetch stays 2-wide only.
+      // With the 2-wide block, prefetch-eligible tiles (output_vectors_tile <= 8) use
+      // thread_count = 32 * output_vectors_tile and two prefetched weight slots that were
+      // benchmarked register-spill neutral. A 4-wide block halves thread_count (three weight
+      // slots), so prefetch stays 2-wide only.
       const bool prefetch_weights =
           pixel_block_width == 2 &&
           spatial_config.output_vectors_tile <= 8 &&
