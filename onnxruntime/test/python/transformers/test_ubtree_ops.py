@@ -2041,9 +2041,8 @@ class TestUBTreeCudaOps(unittest.TestCase):
                     np.testing.assert_array_equal(vc_dev.numpy(), vc_orig)
 
     def test_paged_attention_spec_dec_backend_selection_widths_8_9_16(self):
-        # Verify separate XQA vs portable speculative-decode width limits on quantized INT8 cache (H256, G=6):
-        # - Without tree_parent_ids: width 8 -> XQA, widths 9 & 16 -> DECODER_ATTENTION (portable, NOT FlashAttention).
-        # - With tree_parent_ids: widths 8, 9, 16 -> XQA when XQA enabled; DECODER_ATTENTION when XQA disabled.
+        # Widths 8, 9, and 16 use XQA with or without tree_parent_ids on this INT8 cache (H256, G=6).
+        # With tree_parent_ids and XQA disabled, portable decode must still match XQA.
         nh, nkv, hd, blk_size, num_blks, past_len = 24, 4, 256, 256, 4, 64
         scale = 1.0 / math.sqrt(hd)
         rng = np.random.default_rng(343762)
@@ -2106,9 +2105,8 @@ class TestUBTreeCudaOps(unittest.TestCase):
             )
             if outs is None:
                 self.skipTest("CUDAExecutionProvider session unavailable")
-            expected_no_tree = "XQA" if width == 8 else "DECODER_ATTENTION"
             with self.subTest(with_tree=False, width=width):
-                self.assertEqual(kernel, expected_no_tree)
+                self.assertEqual(kernel, "XQA")
 
             # With tree_parent_ids: both XQA (enabled) and portable (disabled) must dispatch cleanly.
             m_tree = build_int8_pa(width, True)
