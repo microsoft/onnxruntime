@@ -6114,17 +6114,20 @@ TEST(MoETest, QMoETest_CPU_SwiGLUFusionRequiresMatchingActivation) {
     const char* error;
   };
   const TestCase cases[] = {
-      {"identity", 1, "CPU QMoE requires swiglu_fusion=0 when activation_type is not swiglu."},
-      {"relu", 1, "CPU QMoE requires swiglu_fusion=0 when activation_type is not swiglu."},
-      {"identity", -1, "CPU QMoE requires swiglu_fusion=0 when activation_type is not swiglu."},
-      {"identity", 2, "CPU QMoE requires swiglu_fusion=0 when activation_type is not swiglu."},
-      {"swiglu", 0, "CPU QMoE only supports interleaved SwiGLU format."},
-      {"swiglu", 2, "CPU QMoE only supports interleaved SwiGLU format."},
+      {"identity", 1, "CPU QMoE requires swiglu_fusion=0 when activation_type is not swiglu or geglu."},
+      {"relu", 1, "CPU QMoE requires swiglu_fusion=0 when activation_type is not swiglu or geglu."},
+      {"identity", -1, "CPU QMoE requires swiglu_fusion=0 when activation_type is not swiglu or geglu."},
+      {"identity", 2, "CPU QMoE requires swiglu_fusion=0 when activation_type is not swiglu or geglu."},
+      {"swiglu", 0, "CPU QMoE only supports interleaved SwiGLU/GeGLU format."},
+      {"swiglu", 2, "CPU QMoE only supports interleaved SwiGLU/GeGLU format."},
+      {"geglu", 0, "CPU QMoE only supports interleaved SwiGLU/GeGLU format."},
+      {"geglu", 2, "CPU QMoE only supports interleaved SwiGLU/GeGLU format."},
   };
 
   for (const auto& test_case : cases) {
     SCOPED_TRACE(std::string(test_case.activation) + ", fusion=" + std::to_string(test_case.fusion));
-    const int64_t fc1_rows = std::string(test_case.activation) == "swiglu" ? 16 : 8;
+    const std::string activation(test_case.activation);
+    const int64_t fc1_rows = (activation == "swiglu" || activation == "geglu") ? 16 : 8;
     OpTester tester("QMoE", 1, onnxruntime::kMSDomain);
     tester.AddAttribute<int64_t>("k", 1);
     tester.AddAttribute<std::string>("activation_type", test_case.activation);

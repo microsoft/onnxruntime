@@ -56,5 +56,20 @@ void ApplySwiGLUActivation(const float* input_data, float* output_data, int64_t 
   }
 }
 
+void ApplyGeGLUActivation(const float* input_data, float* output_data, int64_t inter_size, bool is_interleaved_format) {
+  if (is_interleaved_format) {
+    for (int64_t i = 0; i < inter_size; ++i) {
+      const float gate_val = input_data[2 * i];
+      const float linear_val = input_data[2 * i + 1];
+      // gelu (tanh approximation), matching HF gelu_pytorch_tanh and the CUDA QMoE GEGLU.
+      const float gelu_out =
+          0.5f * gate_val * (1.0f + std::tanh(0.7978845608f * (gate_val + 0.044715f * gate_val * gate_val * gate_val)));
+      output_data[i] = gelu_out * linear_val;
+    }
+  } else {
+    ORT_NOT_IMPLEMENTED("Non-interleaved format not supported for GeGLU activation");
+  }
+}
+
 }  // namespace contrib
 }  // namespace onnxruntime
