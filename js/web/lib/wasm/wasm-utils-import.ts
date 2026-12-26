@@ -72,7 +72,11 @@ const getScriptSrc = (): string | undefined => {
       // For non-bundled ESM builds, use `const URL2 = URL; new URL2(BUNDLE_FILENAME, import.meta.url)` so Webpack
       // resolves the runtime URL while Vite skips static asset loading.
       const URL2 = URL;
-      return new URL(new URL2(BUILD_DEFS.BUNDLE_FILENAME, BUILD_DEFS.ESM_IMPORT_META_URL).href, origin).href;
+      // Opaque ('null') origins, such as local files in some browsers, cannot be used as a URL base.
+      return new URL(
+        new URL2(BUILD_DEFS.BUNDLE_FILENAME, BUILD_DEFS.ESM_IMPORT_META_URL).href,
+        origin === 'null' ? undefined : origin,
+      ).href;
     }
 
     return BUILD_DEFS.ESM_IMPORT_META_URL;
