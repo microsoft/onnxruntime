@@ -29,6 +29,8 @@ jobs:
     timeout-minutes: 210
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    - name: Setup .NET
+      uses: ./.github/actions/setup-dotnet
     - name: Restore DocFX
       working-directory: csharp/ApiDocs
       run: dotnet tool restore
