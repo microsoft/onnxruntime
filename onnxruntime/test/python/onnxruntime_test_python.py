@@ -614,6 +614,21 @@ class TestInferenceSession(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertGreater(len(messages), 0)
 
+    def test_session_config_warns_only_on_conflicting_values(self):
+        self.addCleanup(onnxrt.set_default_logger_severity, 2)
+        self.addCleanup(onnxrt.set_default_logger_callback, None)
+        messages = []
+        onnxrt.set_default_logger_callback(lambda *record: messages.append(record[4]), severity=2)
+        options = onnxrt.SessionOptions()
+        key = "ep.dmlexecutionprovider.device_id"
+        options.add_session_config_entry(key, "0")
+        options.add_session_config_entry(key, "0")
+        self.assertFalse(any(key in message for message in messages), messages)
+
+        options.add_session_config_entry(key, "1")
+        self.assertEqual(options.get_session_config_entry(key), "1")
+        self.assertTrue(any(key in message for message in messages), messages)
+
     def test_logging_callback_non_utf8_message(self):
         # Log text can contain bytes that are not valid UTF-8, e.g. names from a model. Such messages must still reach
         # the callback, with the bytes escaped, instead of failing argument conversion.
