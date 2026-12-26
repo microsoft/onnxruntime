@@ -976,7 +976,8 @@ class OnnxModel:
         keep_outputs = [output.name for output in self.model.graph.output] if outputs is None else outputs
 
         input_name_to_nodes_for_main_graph = self.input_name_to_nodes(exclude_subgraphs=True)
-        output_name_to_node = self.output_name_to_node()
+        # Only nodes of the main graph are pruned. An If node may share its output names with nodes in its branches.
+        output_name_to_node = self.output_name_to_node(exclude_subgraphs=True)
 
         def get_first_output(node):
             if node.output[0]:
