@@ -383,6 +383,110 @@ TEST(AttentionTest, Attention3DDefault) {
   );
 }
 
+// 3D (BSNH-packed) float Attention with a float mask shared by every batch and head, compared against
+// a double-precision reference. The CPU kernel runs these through the fused flash path; with
+// ORT_DISABLE_FLASH_ATTENTION=1 it uses the unfused path, which must give the same result. The mask
+// covers zero, finite (including -40000) and masked (-inf and lowest()) entries, a fully masked row
+// (zero output), and a block that is masked for every row of the first query rows (skipped tiles).
+static void RunAttention3DSharedFloatMaskTest(bool disable_flash) {
+  constexpr int batch_size = 2, num_heads = 3, q_sequence_length = 37, kv_sequence_length = 3000;
+  constexpr int head_size = 16, v_head_size = 8;
+  constexpr float scale = 0.25f;
+  constexpr int fully_masked_row = 5;
+  const float ninf = -std::numeric_limits<float>::infinity();
+  const float lowest = std::numeric_limits<float>::lowest();
+
+  std::vector<float> q(batch_size * q_sequence_length * num_heads * head_size);
+  std::vector<float> k(batch_size * kv_sequence_length * num_heads * head_size);
+  std::vector<float> v(batch_size * kv_sequence_length * num_heads * v_head_size);
+  uint32_t state = 12345;
+  const auto next = [&state]() {
+    state = state * 1664525u + 1013904223u;
+    return static_cast<float>(state >> 8) / static_cast<float>(1u << 24) - 0.5f;
+  };
+  for (auto& x : q) x = next();
+  for (auto& x : k) x = next();
+  for (auto& x : v) x = next();
+
+  std::vector<float> mask(q_sequence_length * kv_sequence_length, 0.0f);
+  for (int i = 0; i < q_sequence_length; ++i) {
+    for (int j = 0; j < kv_sequence_length; ++j) {
+      float& m = mask[i * kv_sequence_length + j];
+      if (i == fully_masked_row) {
+        m = (j % 2 == 0) ? ninf : lowest;
+      } else if (i < 24 && j >= 1500) {
+        m = ninf;
+      } else if ((i + j) % 7 == 0) {
+        m = lowest;
+      } else if ((i + j) % 11 == 0) {
+        m = -40000.0f;
+      } else if (j % 5 == 0) {
+        m = 0.5f * next();
+      }
+    }
+  }
+
+  std::vector<float> y(batch_size * q_sequence_length * num_heads * v_head_size, 0.0f);
+  std::vector<double> scores(kv_sequence_length);
+  for (int b = 0; b < batch_size; ++b) {
+    for (int h = 0; h < num_heads; ++h) {
+      for (int i = 0; i < q_sequence_length; ++i) {
+        const float* qi = &q[((b * q_sequence_length + i) * num_heads + h) * head_size];
+        double max_score = -std::numeric_limits<double>::infinity();
+        for (int j = 0; j < kv_sequence_length; ++j) {
+          const float m = mask[i * kv_sequence_length + j];
+          if (m == ninf || m == lowest) {
+            scores[j] = -std::numeric_limits<double>::infinity();
+            continue;
+          }
+          const float* kj = &k[((b * kv_sequence_length + j) * num_heads + h) * head_size];
+          double dot = 0.0;
+          for (int d = 0; d < head_size; ++d) dot += static_cast<double>(qi[d]) * kj[d];
+          scores[j] = scale * dot + m;
+          max_score = std::max(max_score, scores[j]);
+        }
+        float* yi = &y[((b * q_sequence_length + i) * num_heads + h) * v_head_size];
+        if (std::isinf(max_score)) {
+          continue;  // fully masked: zero row
+        }
+        double sum = 0.0;
+        std::vector<double> acc(v_head_size, 0.0);
+        for (int j = 0; j < kv_sequence_length; ++j) {
+          if (std::isinf(scores[j])) continue;
+          const double p = std::exp(scores[j] - max_score);
+          sum += p;
+          const float* vj = &v[((b * kv_sequence_length + j) * num_heads + h) * v_head_size];
+          for (int d = 0; d < v_head_size; ++d) acc[d] += p * vj[d];
+        }
+        for (int d = 0; d < v_head_size; ++d) yi[d] = static_cast<float>(acc[d] / sum);
+      }
+    }
+  }
+
+  ScopedEnvironmentVariables scoped_env{EnvVarMap{
+      {"ORT_DISABLE_FLASH_ATTENTION", disable_flash ? optional<std::string>("1") : optional<std::string>()}}};
+  OpTester test("Attention", 23, onnxruntime::kOnnxDomain);
+  test.AddAttribute<int64_t>("kv_num_heads", num_heads);
+  test.AddAttribute<int64_t>("q_num_heads", num_heads);
+  test.AddAttribute<float>("scale", scale);
+  test.AddInput<float>("Q", {batch_size, q_sequence_length, num_heads * head_size}, q);
+  test.AddInput<float>("K", {batch_size, kv_sequence_length, num_heads * head_size}, k);
+  test.AddInput<float>("V", {batch_size, kv_sequence_length, num_heads * v_head_size}, v);
+  test.AddInput<float>("attn_mask", {q_sequence_length, kv_sequence_length}, mask);
+  test.AddOutput<float>("Y", {batch_size, q_sequence_length, num_heads * v_head_size}, y, false, 1e-4f, 1e-5f);
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCpuExecutionProvider());
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
+
+TEST(AttentionTest, Attention3DSharedFloatMaskFused) {
+  RunAttention3DSharedFloatMaskTest(false);
+}
+
+TEST(AttentionTest, Attention3DSharedFloatMaskUnfused) {
+  RunAttention3DSharedFloatMaskTest(true);
+}
+
 TEST(AttentionTest, Attention3DDefaultFloat16) {
   int batch_size = 2;            // Q.shape[0]
   int q_num_heads = 3;           // Q.shape[1]
