@@ -59,7 +59,9 @@ class QMoEOffload final : public onnxruntime::cuda::CudaKernel, public MoEBase {
   bool CanRunFullGpuFastPath(int64_t rows) const noexcept;
   bool TryGetFullResidentNvfp4View(FullResidentNvfp4View* out) const noexcept;
   bool HasElasticSlab() const noexcept { return vmm_resident_slab_ != nullptr; }
-  Status TryEvictElasticBytes(size_t min_bytes_to_free, size_t& out_freed) const noexcept;
+  Status TryEvictElasticBytes(size_t min_bytes_to_free, size_t& out_freed) const noexcept {
+    return TryEvictElasticBytesImpl(min_bytes_to_free, /*logical_target=*/-1, out_freed);
+  }
   Status TryRestoreElasticBytes(size_t& out_restored) const noexcept;
   size_t EvictElasticBytes(size_t min_bytes_to_free) const noexcept;
   size_t RestoreElasticBytes() const noexcept;
@@ -493,6 +495,15 @@ class QMoEOffload final : public onnxruntime::cuda::CudaKernel, public MoEBase {
   size_t stream_landing_bytes_ = 0;
   std::shared_ptr<onnxruntime::cuda::QMoESessionLandingRing> stream_shared_;
   std::shared_ptr<QMoEStreamLookahead> stream_lookahead_;
+  // Device lookahead loan (ORT_QMOE_STREAM_LOOKAHEAD_DEVICE=1): pages of this node's elastic tail also back the
+  // lookahead's device buffer (aliased), and during a prefill the tail is empty (loaned) so only the lookahead uses them.
+  mutable bool elastic_tail_aliased_ = false;
+  mutable bool elastic_tail_loaned_ = false;
+  mutable bool elastic_restore_empty_ = false;  // TryRestoreElasticBytes leaves the restored slots to promotions
+  // With `logical_target >= 0`, empties the slots at and above it without unmapping their pages (the loan).
+  Status TryEvictElasticBytesImpl(size_t min_bytes_to_free, int32_t logical_target, size_t& out_freed) const noexcept;
+  void BorrowStreamLookahead(bool lend) const;
+  void ReturnStreamLookahead() const;
   mutable std::mutex staged_route_spare_mutex_;
   mutable std::vector<StagedRouteObservation> staged_route_spare_;
   mutable uint64_t stream_tiles_ = 0;
