@@ -2371,6 +2371,10 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
       onnxruntime::llm::nvinfer::DataType dtype = is_fp16_ ? onnxruntime::llm::nvinfer::DataType::kHALF : onnxruntime::llm::nvinfer::DataType::kBF16;
       if (is_wfp4afp8 && !use_wfp4afp8_dequant_fallback_) {
         dtype = onnxruntime::llm::nvinfer::DataType::kFP8;
+      } else if (is_nvfp4 && route_native_fp4) {
+        // The native runner multiplies NVFP4 activations. As an FP16/BF16 problem the profiler would size the block
+        // scales for the 32-value blocks of MXFP4, and the NVFP4 kernels (16-value blocks) read past its workspace.
+        dtype = onnxruntime::llm::nvinfer::DataType::kFP4;
       }
       // Weight type: FP4 for MXFP4, INT4 for 4-bit integer, INT8 for 8-bit integer. When the
       // native FP4 path routes to the dense fallback for this call, profile the dense (A16) tactic.
@@ -2586,6 +2590,15 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
     }
     return fused_routing;
   };
+
+#if !defined(BUILD_CUDA_EP_AS_PLUGIN) && !defined(ORT_MINIMAL_BUILD)
+  // Every route below captures the selected experts, including the fused ones that return first.
+  if (routing_snapshot_) {
+    auto* pilot = context->GetKernelPilot();
+    ORT_RETURN_IF_NOT(pilot, "MoE expert tracking is enabled but its collector is unavailable.");
+    ORT_RETURN_IF_ERROR(routing_snapshot_->BeginInvocation(pilot->Moe(), static_cast<size_t>(moe_params.num_experts)));
+  }
+#endif
 
   if (use_fp8_fused) {
     Tensor* output = context->Output(0, input->Shape());
@@ -3101,14 +3114,6 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
   // block_size_ attribute is unset (-1) for fp4, so it is not part of the gate.
   // When native CUTLASS WFP4A16 is enabled, GEMV serves only the decode regime
   // (num_rows < fp4_prefill_min_tokens_); prefill (M >= threshold) falls through to native.
-#if !defined(BUILD_CUDA_EP_AS_PLUGIN) && !defined(ORT_MINIMAL_BUILD)
-  if (routing_snapshot_) {
-    auto* pilot = context->GetKernelPilot();
-    ORT_RETURN_IF_NOT(pilot, "MoE expert tracking is enabled but its collector is unavailable.");
-    ORT_RETURN_IF_ERROR(routing_snapshot_->BeginInvocation(pilot->Moe(), static_cast<size_t>(moe_params.num_experts)));
-  }
-#endif
-
   if (use_packed_int_prefill) {
     namespace ck = onnxruntime::llm::kernels::cutlass_kernels;
     ck::Int2MoePrefillParams params;
