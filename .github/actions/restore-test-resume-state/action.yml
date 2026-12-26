@@ -91,6 +91,9 @@ runs:
         restored = "false"
         if staging_dir.is_dir() and run_attempt > 1:
             safe_key = re.sub(r"[^A-Za-z0-9._-]", "-", os.environ["JOB_KEY"])
+            # When actions/download-artifact matches 2+ artifacts (merge-multiple: false), it places each
+            # under staging_dir/<artifact-name>/<file>; when it matches exactly 1 artifact, download-artifact@v4+
+            # places <file> directly under staging_dir/<file> (no artifact-name subdirectory).
             for attempt in range(run_attempt - 1, 0, -1):
                 candidate = staging_dir / f"test-resume-{safe_key}-attempt-{attempt}" / state_file.name
                 if candidate.is_file():
@@ -98,6 +101,12 @@ runs:
                     restored = "true"
                     print(f"Restored test resume state from attempt {attempt}: {state_file}")
                     break
+            if restored != "true":
+                flat_candidate = staging_dir / state_file.name
+                if flat_candidate.is_file():
+                    shutil.copy2(flat_candidate, state_file)
+                    restored = "true"
+                    print(f"Restored test resume state from single downloaded artifact: {state_file}")
 
         shutil.rmtree(staging_dir, ignore_errors=True)
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:

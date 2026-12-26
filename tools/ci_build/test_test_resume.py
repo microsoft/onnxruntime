@@ -1211,7 +1211,8 @@ class TestWorkflowAndActionWiring(unittest.TestCase):
             self.assertEqual(out1["should_download"], "true")
             self.assertEqual(out1["artifact_pattern"], "test-resume-webgpu_test_x64_RelWithDebInfo_vcpkg-attempt-*")
 
-            # Simulate attempt-2 missing (e.g., setup failure on attempt 2) while attempt-1 exists.
+            # Simulate attempt-2 missing (e.g., setup failure on attempt 2) while attempt-1 exists in a named subdir
+            # (multi-artifact download layout).
             staging = Path(out1["staging_dir"])
             attempt1_dir = staging / "test-resume-webgpu_test_x64_RelWithDebInfo_vcpkg-attempt-1"
             attempt1_dir.mkdir(parents=True, exist_ok=True)
@@ -1237,6 +1238,25 @@ class TestWorkflowAndActionWiring(unittest.TestCase):
             out2 = dict(line.split("=", 1) for line in gh_out2.read_text(encoding="utf-8").splitlines() if "=" in line)
             self.assertEqual(out2["restored"], "true")
             self.assertEqual(Path(out1["state_file"]).read_text(encoding="utf-8"), '{"from":"attempt1"}')
+
+            # Also verify single-artifact flat layout (actions/download-artifact@v8 places file directly under
+            # staging_dir/test-resume-state.json when only 1 artifact matches `pattern`).
+            Path(out1["state_file"]).unlink()
+            staging.mkdir(parents=True, exist_ok=True)
+            (staging / "test-resume-state.json").write_text('{"from":"single-flat"}', encoding="utf-8")
+            gh_out3 = root / "gh_output3.txt"
+            env3 = {**env2, "RUN_ATTEMPT": "2", "GITHUB_OUTPUT": gh_out3.as_posix()}
+            res3 = subprocess.run(
+                [sys.executable, "-c", check_script],
+                env=env3,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res3.returncode, 0, res3.stdout + res3.stderr)
+            out3 = dict(line.split("=", 1) for line in gh_out3.read_text(encoding="utf-8").splitlines() if "=" in line)
+            self.assertEqual(out3["restored"], "true")
+            self.assertEqual(Path(out1["state_file"]).read_text(encoding="utf-8"), '{"from":"single-flat"}')
 
     @unittest.skipUnless(NODE, "node required to validate karma.conf.js")
     def test_karma_conf_reporter_and_filter_loading(self):
