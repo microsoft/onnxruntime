@@ -2074,12 +2074,16 @@ def run_onnxruntime_tests(args, source_dir, ctest_path, build_dir, configs):
                 if args.use_tensorrt or args.use_cann:
                     return
 
-                run_subprocess(
-                    [sys.executable, "onnxruntime_test_python_backend.py"],
-                    cwd=cwd,
-                    dll_path=dll_path,
-                    python_path=python_path,
-                )
+                for test in (
+                    "onnxruntime_test_python_backend.py",
+                    "onnxruntime_test_python_backend_config.py",
+                ):
+                    run_subprocess(
+                        [sys.executable, test],
+                        cwd=cwd,
+                        dll_path=dll_path,
+                        python_path=python_path,
+                    )
 
                 if not args.disable_contrib_ops:
                     run_subprocess(
