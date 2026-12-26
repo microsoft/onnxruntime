@@ -1,5 +1,6 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
+#include "core/framework/tensorprotoutils.h"
 #include "core/optimizer/initializer.h"
 #include "core/optimizer/layer_norm_fusion.h"
 #include "core/graph/graph_utils.h"
@@ -57,6 +58,15 @@ static bool CheckAxesOnReduceMean(std::vector<int64_t>& axes_values, int64_t ran
     return false;
   }
   return true;
+}
+
+// The unfused graph can return an empty tensor, but the fused kernels reject a zero-sized normalized extent.
+// Symbolic dimensions do not count as zero. |axes| must have passed CheckAxesOnReduceMean.
+static bool HasZeroNormalizedDim(const ONNX_NAMESPACE::TensorShapeProto& shape, gsl::span<const int64_t> axes) {
+  return std::any_of(axes.begin(), axes.end(), [&shape](int64_t axis) {
+    const auto& dim = shape.dim(static_cast<int>(axis + shape.dim_size()));
+    return dim.has_dim_value() && dim.dim_value() == 0;
+  });
 }
 
 static std::vector<int64_t> GetAxesFromReduceMeanNode(Node& reduce_mean_node, const Graph& graph) {
@@ -531,13 +541,7 @@ Status LayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_level,
       continue;
     }
 
-    // The unfused graph can return an empty tensor, but LayerNormalization rejects
-    // a zero-sized normalized extent. Do not count symbolic dimensions as zero.
-    if (input_shape != nullptr &&
-        std::any_of(axes_values.begin(), axes_values.end(), [input_shape, rank](int64_t axis) {
-          const auto& dim = input_shape->dim(static_cast<int>(axis + rank));
-          return dim.has_dim_value() && dim.dim_value() == 0;
-        })) {
+    if (input_shape != nullptr && HasZeroNormalizedDim(*input_shape, axes_values)) {
       continue;
     }
 
@@ -765,7 +769,9 @@ Status SimplifiedLayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int gr
     // if there is a Cast between x and y. Having Cast between means cannot fuse.
     const Node* p_pow_input_node = graph_utils::GetInputNode(pow_node, 0);
     bool has_leading_cast = false;
-    bool is_gpu_ep = pow_node.GetExecutionProviderType() == kCudaExecutionProvider || skip_device_check_;
+    const auto provider_type = pow_node.GetExecutionProviderType();
+    bool is_gpu_ep = provider_type == kCudaExecutionProvider || provider_type == kWebGpuExecutionProvider ||
+                     skip_device_check_;
     if (is_gpu_ep && p_pow_input_node) {
       Node& pow_input_node = *graph.GetNode(p_pow_input_node->Index());
       // If input to Pow is a Cast, and the Cast has 2 consumers only (Pow, Div)
@@ -806,6 +812,10 @@ Status SimplifiedLayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int gr
       continue;
     }
 
+    if (rmean_input_shape != nullptr && HasZeroNormalizedDim(*rmean_input_shape, axes_values)) {
+      continue;
+    }
+
 #ifdef ENABLE_TRAINING_CORE
 #else
     // scale as 1D
@@ -836,6 +846,13 @@ Status SimplifiedLayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int gr
     }
 
     if (scale == nullptr) {
+      continue;
+    }
+
+    // The WebGPU kernel does not broadcast scale, so it must match the last dimension.
+    if (provider_type == kWebGpuExecutionProvider &&
+        (rmean_input_shape == nullptr || scale->Shape()->dim_size() != 1 ||
+         scale->Shape()->dim(0) != rmean_input_shape->dim(rank - 1))) {
       continue;
     }
 
