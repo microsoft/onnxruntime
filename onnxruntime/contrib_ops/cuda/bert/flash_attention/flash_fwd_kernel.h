@@ -482,25 +482,28 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params& params, cons
   const BlockInfo</*Varlen=*/!Is_even_MN> binfo(params, bidb);
   // if (threadIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0) { printf("Is_even_MN = %d, is_cumulativ = %d, seqlen_k_cache = %d, actual_seqlen_k = %d\n", Is_even_MN, params.is_seqlens_k_cumulative, binfo.seqlen_k_cache, binfo.actual_seqlen_k); }
   // if (threadIdx.x == 0 && blockIdx.y == 1 && blockIdx.z == 0) { printf("params.knew_ptr = %p, seqlen_k_cache + seqlen_knew = %d\n", params.knew_ptr, binfo.seqlen_k_cache + (params.knew_ptr == nullptr ? 0 : params.seqlen_knew)); }
-  if (m_block * kBlockM >= binfo.actual_seqlen_q) return;
+  // Accumulators are sized from the launch bound, not the live length used for masking.
+  const int output_q = Split ? std::min(binfo.actual_seqlen_q, params.seqlen_q) : binfo.actual_seqlen_q;
+  const int output_rows = output_q - m_block * kBlockM;
+  if (output_rows <= 0) return;
 
   // CUDA graph replay keeps the split count and workspace sizes fixed, but varlen sequence lengths
-  // remain live device values. Partition the live tiles so a loose replay upper bound does not
-  // concentrate all useful work in the first split. Fixed-length callers retain the original extent.
-  // A local window reads only the tiles from its left edge on, so those are the ones partitioned;
-  // splitting the whole cache would leave every split left of the window empty.
-  const int n_blocks_total =
-      cute::ceil_div(Is_even_MN ? params.seqlen_k : binfo.actual_seqlen_k, kBlockN);
-  const int n_block_window_min =
-      !Is_local ? 0 : std::max(0, (m_block * kBlockM + binfo.actual_seqlen_k - binfo.actual_seqlen_q - params.window_size_left) / kBlockN);
-  const int n_blocks_to_split = std::max(0, n_blocks_total - n_block_window_min);
-  const int n_blocks_per_split = cute::ceil_div(n_blocks_to_split, num_n_splits);
-  const int n_block_min = n_block_window_min + n_split_idx * n_blocks_per_split;
-  int n_block_max = std::min(cute::ceil_div(binfo.actual_seqlen_k, kBlockN), n_block_window_min + (n_split_idx + 1) * n_blocks_per_split);
+  // remain live device values. Partition the live tiles (bounded by any sliding window) so a loose
+  // replay upper bound or a long history past window_size_left does not leave splits empty.
+  const int window_block_min =
+      !Is_local
+          ? 0
+          : std::max(0, (m_block * kBlockM + binfo.actual_seqlen_k - binfo.actual_seqlen_q - params.window_size_left) / kBlockN);
+  int window_block_max = cute::ceil_div(binfo.actual_seqlen_k, kBlockN);
   if (Is_causal || Is_local) {
-    n_block_max = std::min(n_block_max,
-                           cute::ceil_div((m_block + 1) * kBlockM + binfo.actual_seqlen_k - binfo.actual_seqlen_q + params.window_size_right, kBlockN));
+    window_block_max = std::min(
+        window_block_max,
+        cute::ceil_div((m_block + 1) * kBlockM + binfo.actual_seqlen_k - binfo.actual_seqlen_q + params.window_size_right, kBlockN));
   }
+  const int n_blocks_to_split = std::max(0, window_block_max - window_block_min);
+  const int n_blocks_per_split = cute::ceil_div(n_blocks_to_split, num_n_splits);
+  const int n_block_min = window_block_min + n_split_idx * n_blocks_per_split;
+  const int n_block_max = std::min(window_block_max, window_block_min + (n_split_idx + 1) * n_blocks_per_split);
   if (n_block_min >= n_block_max) {  // This also covers the case where n_block_max <= 0
     // We exit early and write 0 to gOaccum and -inf to gLSEaccum.
     // Otherwise we might read OOB elements from gK and gV,
@@ -532,7 +535,7 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params& params, cons
     }
     // Clear_OOB_K must be false since we don't want to write zeros to gmem
     FLASH_NAMESPACE::copy<Is_even_MN, Is_even_K, /*Clear_OOB_MN=*/false, /*Clear_OOB_K=*/false>(
-        gmem_tiled_copy_Oaccum, tOrOaccum, tOgOaccum, tOcO, tOpO, binfo.actual_seqlen_q - m_block * kBlockM);
+        gmem_tiled_copy_Oaccum, tOrOaccum, tOgOaccum, tOcO, tOpO, output_rows);
     ElementAccum empty_lse = Split ? -kInfinity : kInfinity;
     if constexpr (!Split) {
       if (params.head_sink_ptr != nullptr) {
@@ -547,7 +550,7 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params& params, cons
 #pragma unroll
     for (int m = 0; m < size<1>(tOgOaccum); ++m) {
       const int row = get<0>(tOcO(0, m, 0));
-      if (row < binfo.actual_seqlen_q - m_block * kBlockM && get<1>(tOcO(0, m, 0)) == 0) {
+      if (row < output_rows && get<1>(tOcO(0, m, 0)) == 0) {
         gLSEaccum(row) = empty_lse;
       }
     }
@@ -1061,7 +1064,7 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params& params, cons
 #pragma unroll
     for (int mi = 0; mi < size(lse); ++mi) {
       const int row = get<0>(taccOcO_row(mi));
-      if (row < binfo.actual_seqlen_q - m_block * kBlockM) {
+      if (row < output_rows) {
         gLSEaccum(row) = lse(mi);
       }
     }
@@ -1080,7 +1083,7 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params& params, cons
   }
   // Clear_OOB_K must be false since we don't want to write zeros to gmem
   FLASH_NAMESPACE::copy<Is_even_MN, Is_even_K, /*Clear_OOB_MN=*/false, /*Clear_OOB_K=*/false>(
-      gmem_tiled_copy_Oaccum, tOrOaccum, tOgOaccum, tOcO, tOpO, binfo.actual_seqlen_q - m_block * kBlockM);
+      gmem_tiled_copy_Oaccum, tOrOaccum, tOgOaccum, tOcO, tOpO, output_rows);
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -1136,12 +1139,17 @@ inline __device__ void combine_attn_seqk_parallel(const Params& params) {
   const index_t lse_size = params.b * params.h * params.seqlen_q;
 
   const index_t row_offset_lse = bidx * kBlockM;
+  const bool has_variable_q = params.seqused_q != nullptr || params.cu_seqlens_q != nullptr;
   const auto valid_row = [&](index_t idx) {
     if (idx >= lse_size) return false;
-    return params.seqused_q == nullptr ||
-           idx % params.seqlen_q < params.seqused_q[idx / (params.h * params.seqlen_q)];
+    const index_t batch_idx = idx / (params.h * params.seqlen_q);
+    const index_t row = idx % params.seqlen_q;
+    if (params.cu_seqlens_q != nullptr) {
+      return row < (params.cu_seqlens_q[batch_idx + 1] - params.cu_seqlens_q[batch_idx]);
+    }
+    return params.seqused_q == nullptr || row < params.seqused_q[batch_idx];
   };
-  if (params.seqused_q != nullptr) {
+  if (has_variable_q) {
     bool has_queries = valid_row(row_offset_lse);
     const index_t last_row = std::min(row_offset_lse + kBlockM, lse_size) - 1;
     if (!has_queries && row_offset_lse / params.seqlen_q != last_row / params.seqlen_q) {
@@ -1250,7 +1258,15 @@ inline __device__ void combine_attn_seqk_parallel(const Params& params) {
     if (params.unpadded_lse) {
       const index_t lse_offset = row_offset_lse + tidx / kRowsPerLoadTranspose;
       if (valid_row(lse_offset)) {
-        gLSE_unpadded(lse_offset) = lse_logsum;
+        if (params.cu_seqlens_q != nullptr) {
+          const index_t batch_idx = lse_offset / (params.h * params.seqlen_q);
+          const index_t head_idx = (lse_offset - batch_idx * (params.h * params.seqlen_q)) / params.seqlen_q;
+          const index_t row = lse_offset % params.seqlen_q;
+          reinterpret_cast<ElementAccum*>(
+              params.softmax_lse_ptr)[head_idx * params.total_q + params.cu_seqlens_q[batch_idx] + row] = lse_logsum;
+        } else {
+          gLSE_unpadded(lse_offset) = lse_logsum;
+        }
       }
     } else {
       if (valid_row(row_offset_lse + tidx / kRowsPerLoadTranspose)) {
@@ -1300,7 +1316,7 @@ inline __device__ void combine_attn_seqk_parallel(const Params& params) {
   }
   // Load Oaccum in then scale and accumulate to O
   for (int split = 0; split < params.num_splits; ++split) {
-    if (params.seqused_q == nullptr) {
+    if (!has_variable_q) {
       FLASH_NAMESPACE::copy</*Is_even_MN=*/false, Is_even_K>(
           gmem_tiled_copy_Oaccum, tOgOaccum, tOrOaccum, tOcOaccum, tOpOaccum, params.b * params.h * params.seqlen_q - bidx * kBlockM);
     } else {
@@ -1345,7 +1361,11 @@ inline __device__ void combine_attn_seqk_parallel(const Params& params) {
       const int head_idx = (idx - batch_idx * (params.h * params.seqlen_q)) / params.seqlen_q;
       // The index to the rows of Q
       const int row = idx - batch_idx * (params.h * params.seqlen_q) - head_idx * params.seqlen_q;
-      auto o_ptr = reinterpret_cast<Element*>(params.o_ptr) + batch_idx * params.o_batch_stride + head_idx * params.o_head_stride + row * params.o_row_stride;
+      const index_t batch_row_offset =
+          params.cu_seqlens_q != nullptr
+              ? static_cast<index_t>(params.cu_seqlens_q[batch_idx]) * params.o_row_stride
+              : static_cast<index_t>(batch_idx) * params.o_batch_stride;
+      auto o_ptr = reinterpret_cast<Element*>(params.o_ptr) + batch_row_offset + head_idx * params.o_head_stride + row * params.o_row_stride;
 #pragma unroll
       for (int k = 0; k < size<2>(rO); ++k) {
         if (Is_even_K || tOpOaccum(k)) {
