@@ -271,6 +271,21 @@ bool RouterGateUpProjUsesFusedKernel(int sm_major, int64_t rows, int64_t k, int6
          FusedKernelImageIsSm80();
 }
 
+// Clusters of the half-tile kernel (two CTAs per SM) that the current device holds at once.
+static int ResidentHalfTileUnits() {
+  static thread_local int cached_device = -1;
+  static thread_local int cached_units = 0;
+  int device = -1;
+  if (cudaGetDevice(&device) == cudaSuccess && device != cached_device) {
+    int sm_count = 0;
+    if (cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device) == cudaSuccess) {
+      cached_units = 2 * sm_count / router_gate_up::kKSplit;
+      cached_device = device;
+    }
+  }
+  return cached_units;
+}
+
 Status LaunchRouterGateUpProjFused(cudaStream_t stream, bool use_pdl, bool is_bf16, const void* x, const void* w,
                                    void* router_out, void* act_out, int64_t rows, int64_t k, int64_t n,
                                    int64_t router, int64_t inter, float limit, float alpha, float beta,
@@ -296,6 +311,7 @@ Status LaunchRouterGateUpProjFused(cudaStream_t stream, bool use_pdl, bool is_bf
     // Each CTA sums its warps before the cross-CTA reduction, and the weights of two K iterations are loaded into
     // registers before the PDL wait, which keeps the kernel within 128 registers (see RouterGateUpProjKernel).
     params.pre_reduce = true;
+    params.resident_units = ResidentHalfTileUnits();
     constexpr int kPreloadIters = 2;
     CUDA_RETURN_IF_ERROR(router_gate_up::Launch(params, stream, use_pdl, is_bf16, kPreloadIters));
     return Status::OK();
