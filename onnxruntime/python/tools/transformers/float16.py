@@ -164,6 +164,22 @@ class InitializerTracker:
             self.fp16_nodes.append(node)
 
 
+def _find_fp32_only_values(graph: GraphProto, is_fp32_input) -> set[str]:
+    """Return the names of values that are read only by inputs that stay in float32, including in subgraphs."""
+    fp32_uses = set()
+    other_uses = set()
+    graphs = [graph]
+    while graphs:
+        current = graphs.pop()
+        other_uses.update(output.name for output in current.output)
+        for node in current.node:
+            for i, name in enumerate(node.input):
+                (fp32_uses if is_fp32_input(node, i) else other_uses).add(name)
+            for attr in node.attribute:
+                graphs.extend([attr.g] if attr.type == AttributeProto.GRAPH else attr.graphs)
+    return fp32_uses - other_uses
+
+
 def convert_float_to_float16(
     model,
     min_positive_val=5.96e-08,
@@ -314,6 +330,17 @@ def convert_float_to_float16(
             value_info_list.append(new_value_info)
             io_casts.add(node_name)
 
+    def is_fp32_input(node, index):
+        if node.op_type in op_block_list or node.name in node_block_list:
+            return not use_bfloat16_as_blocked_nodes_dtype
+        return index in always_float_inputs.get(node.op_type, []) and index not in force_fp16_inputs_dict.get(
+            node.op_type, []
+        )
+
+    # Like initializers, Constant nodes used only by fp32 inputs stay in fp32 to avoid precision loss. For example,
+    # rounding the scales of Resize to float16 can change its output shape.
+    fp32_only_values = set() if force_fp16_initializers else _find_fp32_only_values(model.graph, is_fp32_input)
+
     fp32_initializers: dict[str, InitializerTracker] = {}
     while queue:
         next_level = []
@@ -332,6 +359,9 @@ def convert_float_to_float16(
                     # if n is in the block list (doesn't support float16), no conversion for the node,
                     # and save the node for further processing
                     if n.name in io_casts:
+                        continue
+                    if n.op_type == "Constant" and n.output[0] in fp32_only_values:
+                        graph_io_to_skip.add(n.output[0])
                         continue
                     for i in range(len(n.input)):
                         if n.input[i] in name_mapping:

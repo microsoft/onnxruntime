@@ -18,6 +18,8 @@ from onnx import TensorProto, helper, numpy_helper
 from parameterized import parameterized
 from parity_utilities import find_transformers_source
 
+import onnxruntime as ort
+
 if find_transformers_source():
     from float16 import convert_float_to_float16
 else:
@@ -349,6 +351,27 @@ class TestFloat16Conversion(unittest.TestCase):
         self.assertIsNotNone(value)
         self.assertEqual(value.data_type, TensorProto.FLOAT16)
         np.testing.assert_array_equal(numpy_helper.to_array(value), np.array([0], dtype=np.float16))
+
+    @parameterized.expand([(False,), (True,)])
+    def test_resize_scales_from_constant_node_keep_output_shape(self, disable_shape_infer):
+        """Scales from a Constant node should stay in float32, so that the output shape does not change."""
+        scales = numpy_helper.from_array(np.array([1.0, 1.0, 1.1, 1.1], dtype=np.float32))
+        graph = helper.make_graph(
+            [
+                helper.make_node("Constant", [], ["scales"], value=scales),
+                helper.make_node("Resize", ["input", "", "scales"], ["output"], mode="nearest"),
+            ],
+            "resize_constant_scales_test",
+            [helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, 1, 10, 10])],
+            [helper.make_tensor_value_info("output", TensorProto.FLOAT, [1, 1, None, None])],
+        )
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)], ir_version=8)
+        converted = convert_float_to_float16(model, disable_shape_infer=disable_shape_infer)
+
+        session = ort.InferenceSession(converted.SerializeToString(), providers=["CPUExecutionProvider"])
+        output = session.run(None, {"input": np.ones((1, 1, 10, 10), dtype=np.float16)})[0]
+        self.assertEqual(output.dtype, np.float16)
+        self.assertEqual(output.shape, (1, 1, 11, 11))
 
 
 class TestFloat16ModelPathConversion(unittest.TestCase):
