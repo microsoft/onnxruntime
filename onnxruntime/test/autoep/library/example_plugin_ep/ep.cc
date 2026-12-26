@@ -37,12 +37,16 @@ struct CacheReadAllocator : OrtAllocator {
     Info = InfoImpl;
     Reserve = AllocImpl;
   }
-  static void* ORT_API_CALL AllocImpl(OrtAllocator* allocator, size_t size) {
+  static void* ORT_API_CALL AllocImpl(OrtAllocator* allocator, size_t size) noexcept {
     auto& self = *static_cast<CacheReadAllocator*>(allocator);
     if (size == 0 || size > kMaxMulPlanBytes || self.buffer != nullptr) {
       return nullptr;
     }
-    self.buffer = self.backing->Alloc(self.backing, size);
+    try {
+      self.buffer = self.backing->Alloc(self.backing, size);
+    } catch (...) {
+      return nullptr;
+    }
     self.size = self.buffer != nullptr ? size : 0;
     if (self.buffer != nullptr) {
       RecordEpCacheBufferAllocated();
@@ -363,10 +367,10 @@ OrtStatus* ORT_API_CALL ExampleEp::GetEpContextDataCallbackSupportImpl(const Ort
 OrtStatus* ORT_API_CALL ExampleEp::GetEpCacheDataCallbackSupportImpl(const OrtEp* this_ptr,
                                                                      uint32_t* supported_flags) noexcept {
   const auto* ep = static_cast<const ExampleEp*>(this_ptr);
-  *supported_flags = ORT_EP_CACHE_DATA_CALLBACK_SUPPORT_READ | ORT_EP_CACHE_DATA_CALLBACK_SUPPORT_WRITE;
   if (ep->config_.ep_cache_data_support == "error") {
     return ep->ort_api.CreateStatus(ORT_EP_FAIL, "injected EP cache support error");
   }
+  *supported_flags = ORT_EP_CACHE_DATA_CALLBACK_SUPPORT_READ | ORT_EP_CACHE_DATA_CALLBACK_SUPPORT_WRITE;
   if (ep->config_.ep_cache_data_support == "unknown_flags") {
     *supported_flags |= 1u << 31;
   }

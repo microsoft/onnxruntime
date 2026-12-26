@@ -1659,8 +1659,11 @@ struct ConstSessionOptionsImpl : Base<T> {
   bool HasConfigEntry(const char* config_key) const;         ///< Wraps OrtApi::HasSessionConfigEntry
   std::string GetConfigEntryOrDefault(const char* config_key, const std::string& def) const;
 
+#if !defined(ORT_MINIMAL_BUILD)
   /// Copy the cache callbacks and application-owned state. Wraps OrtEpApi::SessionOptionsGetEpCacheDataFuncs.
+  /// OrtEpApi is not available in a minimal build.
   void GetEpCacheDataFuncs(OrtReadNamedBufferFunc& read_func, OrtWriteNamedBufferFunc& write_func, void*& state) const;
+#endif  // !defined(ORT_MINIMAL_BUILD)
 
   bool GetMemPatternEnabled() const;       ///< Wraps OrtApi::GetMemPatternEnabled
   ExecutionMode GetExecutionMode() const;  ///< Wraps OrtApi::GetSessionExecutionMode

@@ -78,14 +78,19 @@ OrtStatus* ORT_API_CALL ReadEpCache(void* state, const char* key, OrtAllocator* 
       *size = 4097;
       return status;
     }
+    if (cache.mode == CacheReadMode::Empty || cache.mode == CacheReadMode::WrongSize) {
+      OrtStatus* status = Ort::GetApi().AllocatorAlloc(allocator, 1, buffer);
+      if (status) return status;
+      *size = cache.mode == CacheReadMode::Empty ? 0 : 4096;
+      return nullptr;
+    }
     auto entry = cache.entries.find(key);
-    if (cache.mode == CacheReadMode::Empty || entry == cache.entries.end()) return nullptr;
+    if (entry == cache.entries.end()) return nullptr;
     *size = entry->second.size();
     OrtStatus* status = Ort::GetApi().AllocatorAlloc(allocator, *size, buffer);
     if (status) return status;
     if (!*buffer) return Ort::GetApi().CreateStatus(ORT_FAIL, "cache allocation rejected");
     std::copy(entry->second.begin(), entry->second.end(), static_cast<char*>(*buffer));
-    if (cache.mode == CacheReadMode::WrongSize) ++*size;
     return nullptr;
   } catch (...) {
     return Ort::GetApi().CreateStatus(ORT_FAIL, "cache read exception");
@@ -1165,7 +1170,9 @@ TEST(OrtEpLibrary, EpCacheFailures) {
   EXPECT_EQ(hooks->get_ep_cache_plan_reused_count(), 0u);
   cache.entries.clear();
   cache.fail_write = true;
+  cache.writes = 0;
   ASSERT_NO_FATAL_FAILURE(RunMulModelWithPluginEp(options));
+  EXPECT_EQ(cache.writes, 1u);
   EXPECT_TRUE(cache.entries.empty());
 
   EpCacheState write_only;
@@ -1192,6 +1199,8 @@ TEST(OrtEpLibrary, EpCacheFailures) {
 TEST(OrtEpLibrary, EpCacheCompatibility) {
   RegisteredEpDeviceUniquePtr example_ep;
   ASSERT_NO_FATAL_FAILURE(Utils::RegisterAndGetExampleEp(*ort_env, Utils::example_ep_info, example_ep));
+  Utils::LoadExampleEpHooksPtr hooks;
+  ASSERT_NO_FATAL_FAILURE(Utils::LoadExampleEpHooks(Utils::example_ep_info, hooks));
   Ort::ConstEpDevice device(example_ep.get());
   for (const char* version : {"current", "30", "32"}) {
     SCOPED_TRACE(version);
@@ -1229,6 +1238,7 @@ TEST(OrtEpLibrary, EpCacheCompatibility) {
   auto first = CacheOptions(device, &shared);
   auto second = CacheOptions(device, &separate);
   ASSERT_NO_FATAL_FAILURE(RunMulModelWithPluginEp(first));
+  hooks->reset_ep_cache_counts();
   auto one = std::async(std::launch::async, [&]() { RunMulModelWithPluginEp(first); });
   auto two = std::async(std::launch::async, [&]() { RunMulModelWithPluginEp(first); });
   auto three = std::async(std::launch::async, [&]() { RunMulModelWithPluginEp(second); });
@@ -1236,6 +1246,9 @@ TEST(OrtEpLibrary, EpCacheCompatibility) {
   ASSERT_NO_THROW(two.get());
   ASSERT_NO_THROW(three.get());
   EXPECT_EQ(shared.reads, 3u);
+  EXPECT_EQ(shared.writes, 1u);
+  EXPECT_EQ(hooks->get_ep_cache_plan_reused_count(), 2u);
+  EXPECT_EQ(hooks->get_ep_cache_plan_created_count(), 1u);
   EXPECT_EQ(separate.reads, 1u);
   EXPECT_EQ(separate.writes, 1u);
   EXPECT_EQ(shared.entries, separate.entries);

@@ -1694,11 +1694,13 @@ inline SessionOptionsImpl<T>& SessionOptionsImpl<T>::AddConfigEntry(const char* 
   return *this;
 }
 
+#if !defined(ORT_MINIMAL_BUILD)
 template <typename T>
 inline void ConstSessionOptionsImpl<T>::GetEpCacheDataFuncs(
     OrtReadNamedBufferFunc& read_func, OrtWriteNamedBufferFunc& write_func, void*& state) const {
   ThrowOnError(GetEpApi().SessionOptionsGetEpCacheDataFuncs(this->p_, &read_func, &write_func, &state));
 }
+#endif  // !defined(ORT_MINIMAL_BUILD)
 
 template <typename T>
 inline SessionOptionsImpl<T>& SessionOptionsImpl<T>::SetEpCacheDataFuncs(
