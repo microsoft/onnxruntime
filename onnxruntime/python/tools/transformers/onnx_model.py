@@ -1582,8 +1582,8 @@ class OnnxModel:
             for node in nodes_cast:
                 if OnnxModel.get_node_attribute(node, "to") == int(new_type):
                     self.replace_input_of_all_nodes(node.output[0], graph_input.name)
-                if not self.find_graph_output(node.output[0]):
-                    nodes_to_remove.append(node)
+                    if not self.find_graph_output(node.output[0]):
+                        nodes_to_remove.append(node)
             if nodes_to_remove:
                 self.remove_nodes(nodes_to_remove)
 
