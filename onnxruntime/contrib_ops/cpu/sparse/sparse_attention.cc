@@ -223,6 +223,7 @@ Status SparseAttention<T>::Compute(OpKernelContext* context) const {
     rotary_params.hidden_size = q_hidden_size;
     rotary_params.head_size = head_size;
     rotary_params.rotary_embedding_dim = parameters.rotary_dim;
+    rotary_params.cache_stride = parameters.rotary_dim / 2;
     rotary_params.num_heads = num_heads_;
     rotary_params.max_sequence_length = parameters.max_rotary_sequence_length;
     rotary_params.seq_stride = head_size;
