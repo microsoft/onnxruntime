@@ -101,8 +101,9 @@ class MatMulNBitsProgram final : public Program<MatMulNBitsProgram> {
   bool qlora_down_subgroups_;
 };
 
-// Two to eight rows of A as in speculative verification. Every workgroup computes all M rows for
-// lane_cols * cols_per_lane columns so each weight block is read and dequantized once for all rows.
+// Small-M and M-tiled MatMulNBits for 4-bit block-32 weights. Every workgroup computes one M-tile
+// of tile_m (2..8) rows for lane_cols * cols_per_lane columns so each weight block is read and
+// dequantized once per M-tile.
 class MatMulNBitsSmallMProgram final : public Program<MatMulNBitsSmallMProgram> {
  public:
   MatMulNBitsSmallMProgram(uint32_t tile_m, uint32_t lane_cols, uint32_t cols_per_lane, bool fast_dequant,

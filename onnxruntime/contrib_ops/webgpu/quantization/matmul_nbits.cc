@@ -227,9 +227,16 @@ bool ShouldPreferTiledSmallMOverWideTile(uint32_t batch_count, uint32_t M, uint3
   }
   const uint32_t wide_tile_m = is_f16 ? 32u : 16u;
   const uint32_t max_tiled_m = (wide_tile_m * 3u) / 4u;
+  if (M <= max_tiled_m) {
+    return true;
+  }
   const uint32_t max_narrow_m = wide_tile_m * 2u;
-  const uint32_t wide_workgroups = CeilDiv(N, 128u) * CeilDiv(M, wide_tile_m) * batch_count;
-  return M <= max_tiled_m || (M <= max_narrow_m && wide_workgroups < 32u);
+  if (M > max_narrow_m || batch_count >= 32u) {
+    return false;
+  }
+  const uint64_t wide_workgroups =
+      static_cast<uint64_t>(CeilDiv(N, 128u)) * CeilDiv(M, wide_tile_m) * batch_count;
+  return wide_workgroups < 32u;
 }
 
 Status ApplySmallMMatMulNBits(const Tensor* a, const Tensor* b, const Tensor* scales, const Tensor* zero_points,

@@ -1,11 +1,11 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-// MatMulNBits for two to eight rows of A as in speculative verification.
+// MatMulNBits for small M (2..8 rows) and M-tiled intermediate/narrow-N shapes.
 //
-// Every workgroup owns lane_cols * cols_per_lane output columns over the whole K and computes all tile_m rows
-// of A for them. Each 4 bit weight block is read from memory and dequantized once and then used for every row.
-// Lane l works on column group l % lane_cols and on every k_lanes th block of K starting at l / lane_cols. Here
+// Every workgroup owns one M-tile of tile_m (2..8) rows and lane_cols * cols_per_lane output columns over the
+// whole K. Each 4 bit weight block is read from memory and dequantized once and then used for every row in the
+// M-tile. Lane l works on column group l % lane_cols and on every k_lanes th block of K starting at l / lane_cols. Here
 // k_lanes is the workgroup size divided by lane_cols. A lane handles cols_per_lane columns lane_cols apart and
 // loads each A value once for all of them. Rows of A are read straight from the storage buffer and the
 // lane_cols lanes of a k lane read the same address. The k_lanes partial sums of a column are added in workgroup

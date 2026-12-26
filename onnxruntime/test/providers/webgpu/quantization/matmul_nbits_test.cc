@@ -443,6 +443,9 @@ TEST(WebGpuMatMulNBitsTest, Float32_4Bits_TiledSmallM) {
   for (int64_t m : {9, 12}) {
     RunMatMulNBitsTileTest<float>(4, m, 130, 512, true, true, 1, 32, 0, false, true);
   }
+  // Narrow-N prefill (12 < M <= 32 with wide_workgroups < 32).
+  RunMatMulNBitsTileTest<float>(4, 16, 130, 512, true, true, 1, 32, 0, false, true);
+  RunMatMulNBitsTileTest<float>(4, 32, 258, 512, true, true, 1, 32, 0, false, true);
   RunMatMulNBitsTileTest<float>(4, 33, 130, 512, true, true, 1, 32, 0, false, false);
 }
 
