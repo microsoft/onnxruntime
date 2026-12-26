@@ -252,7 +252,7 @@ Status PrepareQKV(
             data.position_ids, data.past_seq_lens,
             reinterpret_cast<const half*>(data.cos_cache), reinterpret_cast<const half*>(data.sin_cache),
             batch_size, sequence_length, num_heads, head_size, parameters.rotary_dim, RopeMaxPosition(parameters),
-            pos_format, parameters.rotary_interleaved,
+            parameters.rotary_dim / 2, pos_format, parameters.rotary_interleaved,
             max_threads_per_block, false /* is_input_bnsh_format: Q is BSNH */)));
       } else if constexpr (std::is_same<T, __nv_bfloat16>::value) {
         ORT_RETURN_IF_ERROR((LaunchRotaryEmbeddingKernel<onnxruntime::BFloat16>(
@@ -260,7 +260,7 @@ Status PrepareQKV(
             data.position_ids, data.past_seq_lens,
             reinterpret_cast<const onnxruntime::BFloat16*>(data.cos_cache), reinterpret_cast<const onnxruntime::BFloat16*>(data.sin_cache),
             batch_size, sequence_length, num_heads, head_size, parameters.rotary_dim, RopeMaxPosition(parameters),
-            pos_format, parameters.rotary_interleaved,
+            parameters.rotary_dim / 2, pos_format, parameters.rotary_interleaved,
             max_threads_per_block, false /* is_input_bnsh_format: Q is BSNH */)));
       }
     }

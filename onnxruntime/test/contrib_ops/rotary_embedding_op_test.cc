@@ -679,6 +679,34 @@ TEST(ContribOpRotaryEmbeddingTest, RotaryEmbedding_NotInterleaved_SmallData_Llam
            interleaved);
 }
 
+TEST(ContribOpRotaryEmbeddingTest, PartialRotaryWithFullWidthCache) {
+  // Position 2 is a quarter turn. Using rotary_embedding_dim / 2 as the row
+  // stride would select the identity rotation at position 1 instead.
+  for (bool use_cuda : {false, true}) {
+    if (use_cuda && !HasCudaEnvironment(0)) continue;
+    for (int64_t interleaved : {0, 1}) {
+      SCOPED_TRACE(testing::Message() << "use_cuda=" << use_cuda << ", interleaved=" << interleaved);
+      OpTester test("RotaryEmbedding", 1, onnxruntime::kMSDomain);
+      test.AddAttribute<int64_t>("num_heads", 1);
+      test.AddAttribute<int64_t>("rotary_embedding_dim", 4);
+      test.AddAttribute<int64_t>("interleaved", interleaved);
+      test.AddInput<float>("input", {1, 1, 8}, {1, 2, 3, 4, 5, 6, 7, 8});
+      test.AddInput<int64_t>("position_ids", {1, 1}, {2});
+      test.AddInput<float>("cos_cache", {3, 4}, {1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1, 1});
+      test.AddInput<float>("sin_cache", {3, 4}, {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0});
+      if (interleaved) {
+        test.AddOutput<float>("output", {1, 1, 8}, {-2, 1, -4, 3, 5, 6, 7, 8});
+      } else {
+        test.AddOutput<float>("output", {1, 1, 8}, {-3, -4, 1, 2, 5, 6, 7, 8});
+      }
+
+      std::vector<std::unique_ptr<IExecutionProvider>> providers;
+      providers.push_back(use_cuda ? DefaultCudaExecutionProvider() : DefaultCpuExecutionProvider());
+      test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &providers);
+    }
+  }
+}
+
 TEST(ContribOpRotaryEmbeddingTest, RotaryEmbedding_CustomRotaryDim_SmallData_Phi) {
   int batch_size = 1;
   int sequence_length = 2;
@@ -980,6 +1008,7 @@ TEST(RotaryEmbeddingTest, ContribRotaryEmbedding_RejectsTotalElementsOverflow) {
   parameters.batch_stride = 8;
   parameters.position_ids_format = 0;
   parameters.rotary_embedding_dim = 4;
+  parameters.cache_stride = 2;
 
   const int64_t position_ids[] = {0};
   Status status = contrib::RunRotaryEmbedding<float>(nullptr, parameters, nullptr, position_ids, nullptr, nullptr, nullptr, false);

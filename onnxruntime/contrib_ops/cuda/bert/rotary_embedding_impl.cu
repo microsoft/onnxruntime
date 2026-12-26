@@ -23,13 +23,13 @@ namespace cuda {
 template <typename T, bool use_smem>
 __global__ void RotaryEmbeddingBSNH(T* output,                         // BxSxNxH
                                     const T* input,                    // BxSxNxH
-                                    const T* cos_cache,                // Mx(H/2)
-                                    const T* sin_cache,                // Mx(H/2)
+                                    const T* cos_cache,                // M x cache_stride
+                                    const T* sin_cache,                // M x cache_stride
                                     const int64_t* position_ids,       // (1) or BxS
                                     const int* past_sequence_lengths,  // (B) for format 2
                                     const int sequence_length, const int num_heads, const int head_size,
                                     const int rotary_embedding_dim, const int max_sequence_length,
-                                    const int position_ids_format,
+                                    const int cache_stride, const int position_ids_format,
                                     const bool interleaved,
                                     int4 in_strides, int4 out_strides  // strides in bnsh coord, h is always contiguous
 ) {
@@ -75,7 +75,7 @@ __global__ void RotaryEmbeddingBSNH(T* output,                         // BxSxNx
     return;
   }
 
-  // Cache is (M, H/2)
+  // Pairing uses the rotary dimension even when the cache rows are wider.
   const int half_rotary_embedding_dim = rotary_embedding_dim / 2;
   int position_id = 0;
   if (position_ids_format == 0) {
@@ -110,7 +110,7 @@ __global__ void RotaryEmbeddingBSNH(T* output,                         // BxSxNx
     int past = (past_sequence_lengths == nullptr) ? 0 : past_sequence_lengths[b];
     position_id = past + s;
   }
-  const int64_t cache_offset = static_cast<int64_t>(position_id) * half_rotary_embedding_dim;
+  const int64_t cache_offset = static_cast<int64_t>(position_id) * cache_stride;
   const T* cos_data = cos_cache + cache_offset;
   const T* sin_data = sin_cache + cache_offset;
 
@@ -141,7 +141,7 @@ Status LaunchRotaryEmbeddingKernel(cudaStream_t stream, T* output, const T* inpu
                                    const T* cos_cache, const T* sin_cache, const int batch_size,
                                    const int sequence_length, const int num_heads, const int head_size,
                                    const int rotary_embedding_dim, const int max_sequence_length,
-                                   const int position_ids_format, const bool interleaved,
+                                   const int cache_stride, const int position_ids_format, const bool interleaved,
                                    const int max_threads_per_block, const bool is_input_bnsh_format) {
   int sequence_stride;
   int batch_stride;
@@ -165,7 +165,7 @@ Status LaunchRotaryEmbeddingKernel(cudaStream_t stream, T* output, const T* inpu
       stream, output, input, position_ids, past_sequence_lengths,
       cos_cache, sin_cache, batch_size,
       sequence_length, num_heads, head_size,
-      rotary_embedding_dim, max_sequence_length,
+      rotary_embedding_dim, max_sequence_length, cache_stride,
       position_ids_format, interleaved,
       max_threads_per_block,
       in_strides, out_strides);
@@ -177,7 +177,7 @@ Status LaunchRotaryEmbeddingKernel(cudaStream_t stream, T* output, const T* inpu
                                    const T* cos_cache, const T* sin_cache, const int batch_size,
                                    const int sequence_length, const int num_heads, const int head_size,
                                    const int rotary_embedding_dim, const int max_sequence_length,
-                                   const int position_ids_format, const bool interleaved,
+                                   const int cache_stride, const int position_ids_format, const bool interleaved,
                                    const int max_threads_per_block,
                                    int4 in_strides, int4 out_strides  // strides in bnsh coord
 ) {
@@ -201,13 +201,13 @@ Status LaunchRotaryEmbeddingKernel(cudaStream_t stream, T* output, const T* inpu
     size_t smem_size = head_size * sizeof(T);
     RotaryEmbeddingBSNH<T, true><<<grid, block, smem_size, stream>>>(
         output, input, cos_cache, sin_cache, position_ids, past_sequence_lengths, sequence_length,
-        num_heads, head_size, rotary_embedding_dim, max_sequence_length, position_ids_format,
+        num_heads, head_size, rotary_embedding_dim, max_sequence_length, cache_stride, position_ids_format,
         interleaved, in_strides, out_strides);
   } else {
     // Separate buffers: no shared memory needed
     RotaryEmbeddingBSNH<T, false><<<grid, block, 0, stream>>>(
         output, input, cos_cache, sin_cache, position_ids, past_sequence_lengths, sequence_length,
-        num_heads, head_size, rotary_embedding_dim, max_sequence_length, position_ids_format,
+        num_heads, head_size, rotary_embedding_dim, max_sequence_length, cache_stride, position_ids_format,
         interleaved, in_strides, out_strides);
   }
 
@@ -219,22 +219,24 @@ template Status LaunchRotaryEmbeddingKernel<float>(cudaStream_t stream, float* o
                                                    const float* sin_cache, const int batch_size,
                                                    const int sequence_length, const int num_heads, const int head_size,
                                                    const int rotary_embedding_dim, const int max_sequence_length,
-                                                   const int position_ids_format, const bool interleaved,
-                                                   const int max_threads_per_block, const bool is_input_bnsh_format);
+                                                   const int cache_stride, const int position_ids_format,
+                                                   const bool interleaved, const int max_threads_per_block,
+                                                   const bool is_input_bnsh_format);
 
 template Status LaunchRotaryEmbeddingKernel<half>(cudaStream_t stream, half* output, const half* input,
                                                   const int64_t* position_ids, const int* past_sequence_lengths, const half* cos_cache,
                                                   const half* sin_cache, const int batch_size,
                                                   const int sequence_length, const int num_heads, const int head_size,
                                                   const int rotary_embedding_dim, const int max_sequence_length,
-                                                  const int position_ids_format, const bool interleaved,
-                                                  const int max_threads_per_block, const bool is_input_bnsh_format);
+                                                  const int cache_stride, const int position_ids_format,
+                                                  const bool interleaved, const int max_threads_per_block,
+                                                  const bool is_input_bnsh_format);
 
 template Status LaunchRotaryEmbeddingKernel<BFloat16>(
     cudaStream_t stream, BFloat16* output, const BFloat16* input, const int64_t* position_ids, const int* past_sequence_lengths,
     const BFloat16* cos_cache, const BFloat16* sin_cache, const int batch_size, const int sequence_length,
     const int num_heads, const int head_size, const int rotary_embedding_dim, const int max_sequence_length,
-    const int position_ids_format, const bool interleaved, const int max_threads_per_block,
+    const int cache_stride, const int position_ids_format, const bool interleaved, const int max_threads_per_block,
     const bool is_input_bnsh_format);
 
 }  // namespace cuda

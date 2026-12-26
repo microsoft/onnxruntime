@@ -72,7 +72,7 @@ Status RunRotaryEmbedding(concurrency::ThreadPool* tp, RotaryParameters paramete
   const int position_ids_format = parameters.position_ids_format;
   const int max_sequence_length = parameters.max_sequence_length;
   const int rotary_emb_dim = parameters.rotary_embedding_dim;
-  const int half_rotary_emb_dim = rotary_emb_dim / 2;
+  const int cache_stride = parameters.cache_stride;
 
   // Validate position_ids values are within cos/sin cache bounds
   if (position_ids_format == 0) {
@@ -111,7 +111,6 @@ Status RunRotaryEmbedding(concurrency::ThreadPool* tp, RotaryParameters paramete
   std::ptrdiff_t max_seq_offset = 0;
   std::ptrdiff_t max_head_offset = 0;
   std::ptrdiff_t max_block_offset = 0;
-  std::ptrdiff_t max_b_s_index = 0;
   [[maybe_unused]] std::ptrdiff_t max_cache_offset = 0;
   ORT_RETURN_IF_ERROR(onnxruntime::rotary_embedding_int32_utils::CheckedMulToPtrdiff(
       std::max(batch_size - 1, 0), batch_stride, "max_batch_offset", max_batch_offset));
@@ -123,16 +122,9 @@ Status RunRotaryEmbedding(concurrency::ThreadPool* tp, RotaryParameters paramete
       max_batch_offset, max_seq_offset, "max_block_offset", max_block_offset));
   ORT_RETURN_IF_ERROR(onnxruntime::rotary_embedding_int32_utils::CheckedAddToPtrdiff(
       max_block_offset, max_head_offset, "max_block_offset", max_block_offset));
-  if (position_ids_format == 0) {
-    std::ptrdiff_t total_b_s_count = 0;
-    ORT_RETURN_IF_ERROR(onnxruntime::rotary_embedding_int32_utils::CheckedMulToPtrdiff(
-        batch_size, sequence_length, "total_b_s_count", total_b_s_count));
-    max_b_s_index = total_b_s_count > 0 ? total_b_s_count - 1 : 0;
-  } else {
-    max_b_s_index = std::max(max_sequence_length - 1, 0);
-  }
-  ORT_RETURN_IF_ERROR(onnxruntime::rotary_embedding_int32_utils::CheckedPtrdiffMulToPtrdiff(
-      max_b_s_index, half_rotary_emb_dim, "max_cache_offset", max_cache_offset));
+  // Both position formats address cache rows, including a nonzero base for format 0.
+  ORT_RETURN_IF_ERROR(onnxruntime::rotary_embedding_int32_utils::CheckedMulToPtrdiff(
+      std::max(max_sequence_length - 1, 0), cache_stride, "max_cache_offset", max_cache_offset));
 
   // The cost is calculated as:
   //   - head_size * sizeof(T) for reading input
@@ -157,7 +149,7 @@ Status RunRotaryEmbedding(concurrency::ThreadPool* tp, RotaryParameters paramete
       const std::ptrdiff_t position_id = (position_ids_format == 0)
                                              ? static_cast<std::ptrdiff_t>(position_ids[0]) + s
                                              : static_cast<std::ptrdiff_t>(position_ids[static_cast<std::ptrdiff_t>(b) * sequence_length + s]);
-      const std::ptrdiff_t cache_offset = position_id * half_rotary_emb_dim;
+      const std::ptrdiff_t cache_offset = position_id * cache_stride;
       const T* cos_data = cos_cache + cache_offset;
       const T* sin_data = sin_cache + cache_offset;
 
