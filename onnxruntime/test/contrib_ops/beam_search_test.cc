@@ -16,11 +16,14 @@
 #include "contrib_ops/cpu/transformers/generation_device_helper.h"
 #include "contrib_ops/cpu/transformers/generation_shared.h"
 #include "contrib_ops/cpu/transformers/beam_search_parameters.h"
+#include "contrib_ops/cpu/transformers/beam_search_scorer.h"
 #include "contrib_ops/cpu/transformers/logits_processor.h"
 #include "contrib_ops/cpu/transformers/subgraph_gpt.h"
 #include "contrib_ops/cpu/transformers/subgraph_whisper_encoder.h"
 
 #ifdef USE_CUDA
+#include <cuda_runtime.h>
+#include "contrib_ops/cuda/transformers/generation_cuda_impl.h"
 #include "core/providers/cuda/cuda_provider_options.h"
 #endif
 
@@ -264,6 +267,128 @@ void LoadGptBeamSearchGraph(std::shared_ptr<Model>& model,
 }
 
 }  // namespace
+
+TEST(BeamSearchScorerTest, EarlyStopCheckUsesOwnBatchScores) {
+  // Regression test: with early_stopping=false, the "can this batch still
+  // improve" check must look at the batch entry's own next_scores window
+  // (batch * 2 * num_beams), not at a window starting at batch * num_beams,
+  // which contains the previous batch entry's scores.
+  contrib::transformers::IGenerationParameters parameters{};
+  parameters.eos_token_id = 99;
+  parameters.pad_token_id = 0;
+  parameters.early_stopping = false;
+  parameters.max_length = 10;
+  parameters.num_beams = 2;
+  parameters.num_return_sequences = 2;
+  parameters.length_penalty = 1.0f;
+  parameters.batch_size = 2;
+  parameters.sequence_length = 1;
+
+  AllocatorPtr allocator = CPUAllocator::DefaultInstance();
+  contrib::transformers::BeamSearchScorer scorer(parameters, allocator);
+  TestSequences sequences({1});
+
+  // First step: batch 1 finishes two hypotheses with scores -2 and -2.5.
+  // Batch 0 has much better scores (-1.5...) but finishes nothing.
+  std::vector<float> scores = {-1.5f, -1.6f, -1.7f, -1.8f, -2.0f, -2.5f, -3.0f, -3.5f};
+  std::vector<int32_t> tokens = {5, 6, 7, 8, 99, 99, 5, 6};
+  std::vector<int32_t> indices = {0, 1, 0, 1, 0, 1, 0, 1};
+  gsl::span<const float> scores_span = scores;
+  gsl::span<const int32_t> tokens_span = tokens;
+  gsl::span<const int32_t> indices_span = indices;
+  scorer.Process(sequences, scores_span, tokens_span, indices_span);
+  EXPECT_FALSE(scorer.beam_hyps_[1].done_);
+
+  // Second step: batch 1's best next score is -12, far below its worst
+  // finished hypothesis (-2.5), so it cannot improve and must be done.
+  // Reading batch 0's scores instead would wrongly keep it alive.
+  scores = {-1.5f, -1.6f, -1.7f, -1.8f, -12.0f, -12.5f, -13.0f, -13.5f};
+  scorer.Process(sequences, scores_span, tokens_span, indices_span);
+  EXPECT_TRUE(scorer.beam_hyps_[1].done_);
+  EXPECT_FALSE(scorer.beam_hyps_[0].done_);
+}
+
+#ifdef USE_CUDA
+TEST(BeamSearchScorerCudaTest, EarlyStopCheckUsesOwnBatchScores) {
+  // CUDA counterpart of BeamSearchScorerTest.EarlyStopCheckUsesOwnBatchScores:
+  // exercises LaunchBeamSearchScorer_Process directly so reverting only the
+  // CUDA window fix fails this test.
+  if (!HasCudaEnvironment(530)) {
+    GTEST_SKIP() << "CUDA environment unavailable";
+  }
+  namespace cuda = contrib::cuda;
+  constexpr int batch_size = 2;
+  constexpr int num_beams = 2;
+  constexpr int top_k = 2 * num_beams;
+  constexpr int max_length = 10;
+
+  auto device_alloc = [](size_t bytes) {
+    void* ptr = nullptr;
+    EXPECT_EQ(cudaMalloc(&ptr, bytes), cudaSuccess);
+    return std::unique_ptr<void, decltype(&cudaFree)>(ptr, &cudaFree);
+  };
+  auto to_device = [&](const void* src, size_t bytes) {
+    auto dst = device_alloc(bytes);
+    EXPECT_EQ(cudaMemcpy(dst.get(), src, bytes, cudaMemcpyHostToDevice), cudaSuccess);
+    return dst;
+  };
+
+  cuda::BeamScorerState* state_cpu_raw = nullptr;
+  ASSERT_EQ(cudaMallocHost(&state_cpu_raw, sizeof(cuda::BeamScorerState)), cudaSuccess);
+  std::unique_ptr<cuda::BeamScorerState, decltype(&cudaFreeHost)> state_cpu(state_cpu_raw, &cudaFreeHost);
+  *state_cpu = cuda::BeamScorerState{batch_size, num_beams, max_length, num_beams, 0, 99, false, batch_size, 0};
+  auto state_gpu = to_device(state_cpu.get(), sizeof(cuda::BeamScorerState));
+
+  auto beams = device_alloc(batch_size * num_beams * sizeof(cuda::HypothesisScore));
+  auto beam_hyps = device_alloc(batch_size * sizeof(cuda::BeamHypotheses));
+  cuda::LaunchInitializeBeamHypotheses(
+      gsl::make_span(static_cast<cuda::BeamHypotheses*>(beam_hyps.get()), batch_size), 1.0f,
+      gsl::make_span(static_cast<cuda::HypothesisScore*>(beams.get()), batch_size * num_beams), num_beams, nullptr);
+
+  std::vector<int32_t> sequences(batch_size * num_beams * max_length, 1);
+  auto sequences_gpu = to_device(sequences.data(), sequences.size() * sizeof(int32_t));
+  auto hypothesis_buffer = device_alloc(batch_size * num_beams * max_length * sizeof(int32_t));
+  auto next_beam_scores = device_alloc(batch_size * num_beams * sizeof(float));
+  auto next_beam_tokens = device_alloc(batch_size * num_beams * sizeof(int32_t));
+  auto next_beam_indices = device_alloc(batch_size * num_beams * sizeof(int32_t));
+
+  const std::vector<int32_t> tokens = {5, 6, 7, 8, 99, 99, 5, 6};
+  const std::vector<int32_t> indices = {0, 1, 0, 1, 0, 1, 0, 1};
+  auto tokens_gpu = to_device(tokens.data(), tokens.size() * sizeof(int32_t));
+  auto indices_gpu = to_device(indices.data(), indices.size() * sizeof(int32_t));
+
+  auto process = [&](const std::vector<float>& scores) {
+    auto scores_gpu = to_device(scores.data(), scores.size() * sizeof(float));
+    cuda::LaunchBeamSearchScorer_Process(
+        *state_cpu, *static_cast<cuda::BeamScorerState*>(state_gpu.get()),
+        gsl::make_span(static_cast<const int32_t*>(sequences_gpu.get()), sequences.size()), 1,
+        gsl::make_span(static_cast<cuda::BeamHypotheses*>(beam_hyps.get()), batch_size),
+        gsl::make_span(static_cast<float*>(next_beam_scores.get()), batch_size * num_beams),
+        gsl::make_span(static_cast<int32_t*>(next_beam_tokens.get()), batch_size * num_beams),
+        gsl::make_span(static_cast<int32_t*>(next_beam_indices.get()), batch_size * num_beams),
+        gsl::make_span(static_cast<int32_t*>(hypothesis_buffer.get()), batch_size * num_beams * max_length),
+        gsl::make_span(static_cast<const float*>(scores_gpu.get()), batch_size * top_k),
+        gsl::make_span(static_cast<const int32_t*>(tokens_gpu.get()), batch_size * top_k),
+        gsl::make_span(static_cast<const int32_t*>(indices_gpu.get()), batch_size * top_k), nullptr);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    std::vector<cuda::BeamHypotheses> host_hyps(batch_size);
+    ASSERT_EQ(cudaMemcpy(host_hyps.data(), beam_hyps.get(), batch_size * sizeof(cuda::BeamHypotheses),
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    return host_hyps;
+  };
+
+  // Batch 1 finishes two hypotheses (-2, -2.5); batch 0 scores much better.
+  auto hyps = process({-1.5f, -1.6f, -1.7f, -1.8f, -2.0f, -2.5f, -3.0f, -3.5f});
+  EXPECT_FALSE(hyps[1].done_);
+
+  // Batch 1's own best next score is -12: it cannot improve and must be done.
+  // Reading batch 0's scores instead would wrongly keep it alive.
+  hyps = process({-1.5f, -1.6f, -1.7f, -1.8f, -12.0f, -12.5f, -13.0f, -13.5f});
+  EXPECT_TRUE(hyps[1].done_);
+  EXPECT_FALSE(hyps[0].done_);
+}
+#endif  // USE_CUDA
 
 TEST(BeamSearchTest, GptSubgraphRejectsMissingLogitsShape) {
   std::shared_ptr<Model> model;
