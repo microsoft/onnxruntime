@@ -711,17 +711,15 @@ TEST_F(GraphTransformationTests, SimplifiedLayerNormFusionWebGpuRejectsUnsafeCan
   TestWebGpuSimplifiedLayerNorm<float>(*logger_, false, 4, false, 2);
 }
 
-TEST_F(GraphTransformationTests, SimplifiedLayerNormFusionWebGpuRejectsPromotedFp16) {
-  TestWebGpuSimplifiedLayerNorm<MLFloat16>(*logger_, true, 4, false);
-}
-
 TEST_F(GraphTransformationTests, SimplifiedLayerNormFusionWebGpuRejectsNarrowingCast) {
   TestWebGpuSimplifiedLayerNorm<float, float, MLFloat16>(*logger_, true, 4, false);
 }
 
-TEST_F(GraphTransformationTests, SimplifiedLayerNormFusionWebGpuRejectsIntegerInputCast) {
+template <typename T>
+static void TestWebGpuSimplifiedLayerNormKeepsInputCast(const logging::Logger& logger) {
+  SCOPED_TRACE(::onnxruntime::MakeString("input_type=", utils::ToTensorProtoElementType<T>()));
   auto build = [](ModelTestBuilder& builder) {
-    auto* input = builder.MakeInput<int32_t>({2, 4}, {1, 2, 3, 4, 5, 6, 7, 8});
+    auto* input = builder.MakeInput<T>({2, 4}, std::vector<T>(8, static_cast<T>(1.0f)));
     auto* scale = builder.MakeInitializer<float>({4}, std::vector<float>(4, 1.0f));
     auto* exponent = builder.MakeScalarInitializer<float>(2.0f);
     auto* epsilon = builder.MakeScalarInitializer<float>(0.125f);
@@ -746,58 +744,112 @@ TEST_F(GraphTransformationTests, SimplifiedLayerNormFusionWebGpuRejectsIntegerIn
   };
   auto after = [](Graph& graph) {
     const auto counts = CountOpsInGraph(graph);
-    TEST_RETURN_IF_NOT(OpCount(counts, "SimplifiedLayerNormalization") == 0);
     TEST_RETURN_IF_NOT(OpCount(counts, "Cast") == 1);
+#ifdef ENABLE_TRAINING_CORE
+    TEST_RETURN_IF_NOT(OpCount(counts, "SimplifiedLayerNormalization") == 0);
+#else
+    TEST_RETURN_IF_NOT(graph.NumberOfNodes() == 2);
+    for (const auto& node : graph.Nodes()) {
+      if (node.OpType() == "Cast") continue;
+      TEST_RETURN_IF_NOT(node.OpType() == "SimplifiedLayerNormalization");
+      const auto* cast = graph.GetProducerNode(node.InputDefs()[0]->Name());
+      TEST_RETURN_IF_NOT(cast != nullptr && cast->OpType() == "Cast");
+    }
+#endif
     return graph.Resolve();
   };
-  ASSERT_STATUS_OK(TestGraphTransformer(build, 17, *logger_, std::make_unique<SimplifiedLayerNormFusion>(),
+  ASSERT_STATUS_OK(TestGraphTransformer(build, 17, logger, std::make_unique<SimplifiedLayerNormFusion>(),
                                         TransformerLevel::Level2, 1, before, after));
 }
 
-TEST_F(GraphTransformationTests, SimplifiedLayerNormFusionPreservesRank) {
-  const std::vector<int64_t> same_rank{1, 1};
-  const std::vector<int64_t> higher_rank{1, 1, 1};
+TEST_F(GraphTransformationTests, SimplifiedLayerNormFusionWebGpuKeepsInputCast) {
+  TestWebGpuSimplifiedLayerNormKeepsInputCast<int32_t>(*logger_);
+  TestWebGpuSimplifiedLayerNormKeepsInputCast<MLFloat16>(*logger_);
+}
+
+struct SimplifiedLayerNormVariant {
+  int64_t hidden_size = 4;
+  std::vector<int64_t> exponent_shape;
+  std::vector<int64_t> epsilon_shape;
+  bool cast_constants_without_shape = false;
+  bool scalar_input = false;
+};
+
+static void TestSimplifiedLayerNormVariant(const SimplifiedLayerNormVariant& variant, bool expect_fusion,
+                                           const logging::Logger& logger) {
   for (const auto* ep : {kCpuExecutionProvider, kWebGpuExecutionProvider}) {
-    for (bool raise_exponent : {false, true}) {
-      for (bool raise_epsilon : {false, true}) {
-        SCOPED_TRACE(::onnxruntime::MakeString("ep=", ep, ", raise_exponent=", raise_exponent,
-                                               ", raise_epsilon=", raise_epsilon));
-        auto build = [&](ModelTestBuilder& builder) {
-          auto* input = builder.MakeInput<float>({2, 4}, std::vector<float>(8, 1.0f));
-          auto* scale = builder.MakeInitializer<float>({4}, std::vector<float>(4, 1.0f));
-          auto* exponent = builder.MakeInitializer<float>(raise_exponent ? higher_rank : same_rank, {2.0f});
-          auto* epsilon = builder.MakeInitializer<float>(raise_epsilon ? higher_rank : same_rank, {0.125f});
-          auto* squared = builder.MakeIntermediate();
-          auto* mean = builder.MakeIntermediate();
-          auto* variance = builder.MakeIntermediate();
-          auto* stddev = builder.MakeIntermediate();
-          auto* normalized = builder.MakeIntermediate();
-          builder.AddNode("Pow", {input, exponent}, {squared});
-          builder.AddNode("ReduceMean", {squared}, {mean}).AddAttribute("axes", std::vector<int64_t>{-1});
-          builder.AddNode("Add", {mean, epsilon}, {variance});
-          builder.AddNode("Sqrt", {variance}, {stddev});
-          builder.AddNode("Div", {input, stddev}, {normalized});
-          builder.AddNode("Mul", {normalized, scale}, {builder.MakeOutput()});
-        };
-        auto before = [&](Graph& graph) {
-          for (auto& node : graph.Nodes()) node.SetExecutionProviderType(ep);
-          return Status::OK();
-        };
-        auto after = [&](Graph& graph) {
-          bool expect_fusion = !raise_exponent && !raise_epsilon;
-#ifdef ENABLE_TRAINING_CORE
-          if (std::string_view(ep) == kWebGpuExecutionProvider) expect_fusion = false;
-#endif
-          const auto counts = CountOpsInGraph(graph);
-          TEST_RETURN_IF_NOT(OpCount(counts, "SimplifiedLayerNormalization") == (expect_fusion ? 1 : 0));
-          TEST_RETURN_IF_NOT(graph.NumberOfNodes() == (expect_fusion ? 1 : 6));
-          return Status::OK();
-        };
-        ASSERT_STATUS_OK(TestGraphTransformer(build, 17, *logger_, std::make_unique<SimplifiedLayerNormFusion>(),
-                                              TransformerLevel::Level2, 1, before, after));
+    SCOPED_TRACE(::onnxruntime::MakeString("ep=", ep, ", hidden_size=", variant.hidden_size,
+                                           ", exponent_rank=", variant.exponent_shape.size(),
+                                           ", epsilon_rank=", variant.epsilon_shape.size(),
+                                           ", cast_constants_without_shape=", variant.cast_constants_without_shape,
+                                           ", scalar_input=", variant.scalar_input));
+    auto build = [&](ModelTestBuilder& builder) {
+      const auto hidden_size = static_cast<size_t>(variant.hidden_size);
+      auto* input = variant.scalar_input
+                        ? builder.MakeInput<float>({}, {1.0f})
+                        : builder.MakeInput<float>({2, variant.hidden_size}, std::vector<float>(2 * hidden_size, 1.0f));
+      auto* scale = builder.MakeInitializer<float>({variant.hidden_size}, std::vector<float>(hidden_size, 1.0f));
+      auto make_constant = [&](const std::vector<int64_t>& shape, float value) {
+        if (!variant.cast_constants_without_shape) return builder.MakeInitializer<float>(shape, {value});
+        auto* output = builder.MakeIntermediate();
+        builder.AddNode("Cast", {builder.MakeInitializer<MLFloat16>(shape, {MLFloat16(value)})}, {output})
+            .AddAttribute("to", static_cast<int64_t>(TensorProto_DataType_FLOAT));
+        return output;
+      };
+      auto* exponent = make_constant(variant.exponent_shape, 2.0f);
+      auto* epsilon = make_constant(variant.epsilon_shape, 0.125f);
+      auto* squared = builder.MakeIntermediate();
+      auto* mean = builder.MakeIntermediate();
+      auto* variance = builder.MakeIntermediate();
+      auto* stddev = builder.MakeIntermediate();
+      auto* normalized = builder.MakeIntermediate();
+      builder.AddNode("Pow", {input, exponent}, {squared});
+      builder.AddNode("ReduceMean", {squared}, {mean}).AddAttribute("axes", std::vector<int64_t>{-1});
+      builder.AddNode("Add", {mean, epsilon}, {variance});
+      builder.AddNode("Sqrt", {variance}, {stddev});
+      builder.AddNode("Div", {input, stddev}, {normalized});
+      builder.AddNode("Mul", {normalized, scale}, {builder.MakeOutput()});
+    };
+    auto before = [&](Graph& graph) {
+      for (auto& node : graph.Nodes()) {
+        node.SetExecutionProviderType(ep);
+        if (node.OpType() == "Cast") node.MutableOutputDefs()[0]->ClearShape();
       }
-    }
+      return Status::OK();
+    };
+    auto after = [&](Graph& graph) {
+      bool fused = expect_fusion;
+#ifdef ENABLE_TRAINING_CORE
+      if (std::string_view(ep) == kWebGpuExecutionProvider) fused = false;
+#endif
+      const auto counts = CountOpsInGraph(graph);
+      TEST_RETURN_IF_NOT(OpCount(counts, "SimplifiedLayerNormalization") == (fused ? 1 : 0));
+      TEST_RETURN_IF_NOT(graph.NumberOfNodes() - OpCount(counts, "Cast") == (fused ? 1 : 6));
+      return Status::OK();
+    };
+    // ReduceMean before opset 11 accepts axis -1 on a scalar.
+    ASSERT_STATUS_OK(TestGraphTransformer(build, variant.scalar_input ? 10 : 17, logger,
+                                          std::make_unique<SimplifiedLayerNormFusion>(),
+                                          TransformerLevel::Level2, 1, before, after));
   }
+}
+
+TEST_F(GraphTransformationTests, SimplifiedLayerNormFusionPreservesRank) {
+  for (bool cast : {false, true}) {
+    TestSimplifiedLayerNormVariant({4, {}, {}, cast}, true, *logger_);
+    TestSimplifiedLayerNormVariant({4, {1, 1}, {1, 1}, cast}, true, *logger_);
+    TestSimplifiedLayerNormVariant({4, {1, 1, 1}, {1, 1}, cast}, false, *logger_);
+    TestSimplifiedLayerNormVariant({4, {1, 1}, {1, 1, 1}, cast}, false, *logger_);
+    TestSimplifiedLayerNormVariant({4, {1, 1, 1}, {1, 1, 1}, cast}, false, *logger_);
+  }
+}
+
+TEST_F(GraphTransformationTests, SimplifiedLayerNormFusionRejectsZeroSizedDimension) {
+  TestSimplifiedLayerNormVariant({0, {}, {}}, false, *logger_);
+}
+
+TEST_F(GraphTransformationTests, SimplifiedLayerNormFusionRejectsScalarInput) {
+  TestSimplifiedLayerNormVariant({1, {}, {}, false, true}, false, *logger_);
 }
 
 TEST_F(GraphTransformationTests, SimplifiedLayerNormFusionRequiresKeepdims) {

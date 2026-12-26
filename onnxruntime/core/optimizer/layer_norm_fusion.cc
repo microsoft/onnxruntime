@@ -56,7 +56,8 @@ static bool CheckAxesOnReduceMean(std::vector<int64_t>& axes_values, int64_t ran
     // axes_values should contain the last dim.
     return false;
   }
-  return true;
+  // ReduceMean before opset 11 accepts out-of-range axes, for example on a scalar.
+  return rank == -1 || axes_values.front() >= -rank;
 }
 
 static std::vector<int64_t> GetAxesFromReduceMeanNode(Node& reduce_mean_node, const Graph& graph) {
@@ -138,7 +139,7 @@ static bool TryGetScalarInitializerOrFloatCastAsDouble(const Graph& graph, const
 
   const Node* cast_node = graph.GetProducerNode(node_arg.Name());
   if (cast_node == nullptr ||
-      !graph_utils::IsSupportedOptypeVersionAndDomain(*cast_node, "Cast", {9, 13, 19, 21, 23, 24, 25}) ||
+      !graph_utils::IsSupportedOptypeVersionAndDomain(*cast_node, "Cast", {9, 13, 19, 21, 23, 24, 25, 28}) ||
       cast_node->InputDefs().empty() || cast_node->InputDefs()[0] == nullptr) {
     return false;
   }
@@ -201,11 +202,19 @@ static bool KeepsReducedDims(const Node& reduce_mean_node) {
 
 // Broadcasting a single-element constant with more dimensions than X raises the output rank. The fused node keeps
 // the rank of X.
-static bool PreservesRank(const NodeArg& constant, const NodeArg& x) {
-  const auto* constant_shape = constant.Shape();
+static bool PreservesRank(const Graph& graph, const NodeArg& constant, const NodeArg& x) {
   const auto* x_shape = x.Shape();
   const int x_rank = x_shape != nullptr ? std::max(x_shape->dim_size(), 1) : 1;
-  return constant_shape != nullptr && constant_shape->dim_size() <= x_rank;
+  if (const auto* constant_shape = constant.Shape(); constant_shape != nullptr) {
+    return constant_shape->dim_size() <= x_rank;
+  }
+  // The output of a Cast may not have an inferred shape yet. It has the rank of the Cast input.
+  const Node* producer = graph.GetProducerNode(constant.Name());
+  const bool is_cast = producer != nullptr && graph_utils::IsSupportedOptypeVersionAndDomain(
+                                                  *producer, "Cast", {9, 13, 19, 21, 23, 24, 25, 28});
+  const NodeArg& source = is_cast ? *producer->InputDefs()[0] : constant;
+  const auto* tensor = graph_utils::GetConstantInitializer(graph, source.Name());
+  return tensor != nullptr && tensor->dims_size() <= x_rank;
 }
 
 /**
@@ -778,15 +787,9 @@ Status SimplifiedLayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int gr
     // after Cast), so the condition for CPU EP to fuse or not is always setting has_leading_cast to false and checking
     // if there is a Cast between x and y. Having Cast between means cannot fuse.
     const Node* p_pow_input_node = graph_utils::GetInputNode(pow_node, 0);
-    // WebGPU's f16 kernel narrows inv_std_dev; removing a narrowing leading Cast also loses input rounding.
-    if (pow_node.GetExecutionProviderType() == kWebGpuExecutionProvider &&
-        ((p_pow_input_node && p_pow_input_node->OpType() == "Cast") ||
-         div_node.OutputNodesBegin()->OpType() == "Cast")) {
-      continue;
-    }
+    // WebGPU follows the CPU rule: its fp16 kernel narrows inv_std_dev, so folding the Casts could overflow.
     bool has_leading_cast = false;
-    bool is_gpu_ep = pow_node.GetExecutionProviderType() == kCudaExecutionProvider ||
-                     pow_node.GetExecutionProviderType() == kWebGpuExecutionProvider || skip_device_check_;
+    bool is_gpu_ep = pow_node.GetExecutionProviderType() == kCudaExecutionProvider || skip_device_check_;
     if (is_gpu_ep && p_pow_input_node) {
       Node& pow_input_node = *graph.GetNode(p_pow_input_node->Index());
       // If input to Pow is a Cast, and the Cast has 2 consumers only (Pow, Div)
@@ -830,7 +833,7 @@ Status SimplifiedLayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int gr
     }
 
     const NodeArg& x_arg = *pow_node.InputDefs()[0];
-    if (!PreservesRank(*pow_node.InputDefs()[1], x_arg) || !PreservesRank(*epsilon_input, x_arg)) {
+    if (!PreservesRank(graph, *pow_node.InputDefs()[1], x_arg) || !PreservesRank(graph, *epsilon_input, x_arg)) {
       continue;
     }
 
@@ -841,6 +844,16 @@ Status SimplifiedLayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int gr
       continue;
     }
 #endif
+
+    // The unfused graph can return an empty tensor, but SimplifiedLayerNormalization rejects
+    // a zero-sized normalized extent. Do not count symbolic dimensions as zero.
+    if (rmean_input_shape != nullptr &&
+        std::any_of(axes_values.begin(), axes_values.end(), [rmean_input_shape, rank](int64_t axis) {
+          const auto& dim = rmean_input_shape->dim(static_cast<int>(axis + rank));
+          return dim.has_dim_value() && dim.dim_value() == 0;
+        })) {
+      continue;
+    }
 
     // Get the inputs for the new LayerNormalization node.
     // scale and bias could be multi-dims; we only support it for training at the moment
@@ -876,7 +889,7 @@ Status SimplifiedLayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int gr
 
     if (pow_node.GetExecutionProviderType() == kWebGpuExecutionProvider) {
 #ifdef ENABLE_TRAINING_CORE
-      // WebGPU does not expose the saved inverse standard deviation at output 1.
+      // Training builds also match multi-axis scales, which the checks below do not cover.
       continue;
 #else
       const auto* x_type = x_input->TypeAsProto();

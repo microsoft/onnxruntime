@@ -110,21 +110,21 @@ void RunSimplifiedLayerNormFusionTest(bool rank_one = false, bool scale_first = 
   RunAndVerifyOutputsWithEP(bytes, "SimplifiedLayerNormFusionWebGpu", std::move(ep), builder.feeds_, params);
 }
 
-TEST(WebGpuLayerNormTest, SimplifiedLayerNormFusionFloat32) {
+TEST(LayerNorm_WebGPU, SimplifiedLayerNormFusionFloat32) {
   RunSimplifiedLayerNormFusionTest<float>();
 }
 
-TEST(WebGpuLayerNormTest, SimplifiedLayerNormFusionRankOneFloat32) {
+TEST(LayerNorm_WebGPU, SimplifiedLayerNormFusionRankOneFloat32) {
   for (bool scale_first : {false, true}) {
     RunSimplifiedLayerNormFusionTest<float>(true, scale_first);
   }
 }
 
-TEST(WebGpuLayerNormTest, SimplifiedLayerNormFusionRejectsPromotedFp16) {
+TEST(LayerNorm_WebGPU, SimplifiedLayerNormFusionRejectsPromotedFp16) {
   RunSimplifiedLayerNormFusionTest<MLFloat16>(false, false, true);
 }
 
-TEST(WebGpuLayerNormTest, SimplifiedLayerNormFusionFloat16) {
+TEST(LayerNorm_WebGPU, SimplifiedLayerNormFusionFloat16) {
   RunSimplifiedLayerNormFusionTest<MLFloat16>();
 }
 #endif
