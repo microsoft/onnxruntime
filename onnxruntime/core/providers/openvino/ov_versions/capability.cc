@@ -2,6 +2,7 @@
 // Licensed under the MIT License
 #include <map>
 #include <algorithm>
+#include <unordered_map>
 #include <unordered_set>
 #include <type_traits>
 
@@ -76,21 +77,23 @@ std::vector<std::unique_ptr<ComputeCapability>> GetCapability::Execute() {
 
   // Check for EpContext nodes
   const auto& nodes = graph_viewer_.GetNodesInTopologicalOrder();
-  if (nodes.size() > 1 && std::all_of(nodes.begin(), nodes.end(), [this](const auto index) {
-        const auto* node = graph_viewer_.GetNode(index);
-        return node != nullptr && ep_ctx_handler_.CheckForOVEPCtxNode(*node);
-      })) {
-    // Cached partitions must be imported individually, not translated as ONNX EPContext operations.
+  std::vector<NodeIndex> ep_ctx_nodes;
+  if (nodes.size() > 1) {
     for (const auto index : nodes) {
       const auto* node = graph_viewer_.GetNode(index);
-      std::vector<std::string> inputs;
-      std::vector<std::string> outputs;
-      Iterable2String(inputs, node->InputDefs());
-      Iterable2String(outputs, node->OutputDefs());
-      AppendClusterToSubGraph({index}, inputs, outputs, result);
+      if (node != nullptr && ep_ctx_handler_.CheckForOVEPCtxNode(*node)) {
+        ep_ctx_nodes.push_back(index);
+      }
     }
-    is_wholly_supported_graph_ = true;
-    return result;
+  }
+  // Cached partitions must be imported individually, never fused with each other or with ordinary nodes.
+  for (const auto index : ep_ctx_nodes) {
+    const auto* node = graph_viewer_.GetNode(index);
+    std::vector<std::string> inputs;
+    std::vector<std::string> outputs;
+    Iterable2String(inputs, node->InputDefs());
+    Iterable2String(outputs, node->OutputDefs());
+    AppendClusterToSubGraph({index}, inputs, outputs, result);
   }
 
   // Build set of all outputs actually produced by nodes in the graph
@@ -131,7 +134,8 @@ std::vector<std::unique_ptr<ComputeCapability>> GetCapability::Execute() {
   // This is a list of initializers that nGraph considers as constants. Example weights, reshape shape etc.
   std::unordered_set<std::string> ng_required_initializers;
 
-  const auto unsupported_nodes = data_ops_->GetUnsupportedNodeIndices(ng_required_initializers, has_external_weights_);
+  const auto unsupported_nodes =
+      data_ops_->GetUnsupportedNodeIndices(ng_required_initializers, has_external_weights_);
 #ifndef NDEBUG
   if (openvino_ep::backend_utils::IsDebugEnabled()) {
     std::cout << "No of unsupported nodes " << unsupported_nodes.size() << std::endl;
@@ -143,7 +147,7 @@ std::vector<std::unique_ptr<ComputeCapability>> GetCapability::Execute() {
 #endif
 
   // If all ops are supported, no partitioning is required. Short-circuit and avoid splitting.
-  if (unsupported_nodes.empty()) {
+  if (unsupported_nodes.empty() && ep_ctx_nodes.empty()) {
     std::vector<std::string> inputs;
     std::vector<std::string> outputs;
     auto input_nodes = graph_viewer_.GetInputs();
@@ -202,8 +206,12 @@ std::vector<std::unique_ptr<ComputeCapability>> GetCapability::Execute() {
     return result;
 #endif
 
+    const std::unordered_set<NodeIndex> ep_ctx_node_set(ep_ctx_nodes.begin(), ep_ctx_nodes.end());
     std::vector<NodeIndex> modified_unsupported_nodes;
     for (const NodeIndex& node_idx : graph_viewer_.GetNodesInTopologicalOrder()) {
+      if (ep_ctx_node_set.contains(node_idx)) {
+        continue;
+      }
       if (find(unsupported_nodes.begin(), unsupported_nodes.end(), node_idx) != unsupported_nodes.end()) {
         modified_unsupported_nodes.push_back(node_idx);
       } else {
@@ -213,6 +221,33 @@ std::vector<std::unique_ptr<ComputeCapability>> GetCapability::Execute() {
           modified_unsupported_nodes.push_back(node_idx);
         }
       }
+    }
+
+    // Cached EPContext nodes are claimed above and act as hard partition boundaries. Record how many ordinary
+    // nodes would share each node's partition without those boundaries, so that a supported node is not dropped
+    // just because a cached node split it off.
+    const bool all_ordinary_nodes_supported = modified_unsupported_nodes.empty();
+    std::unordered_map<NodeIndex, size_t> uncached_cluster_size;
+    if (!ep_ctx_nodes.empty()) {
+      const auto uncached_clusters = GetConnectedClusters(
+          graph_viewer_,
+          GetPartitionedClusters(graph_viewer_.GetNodesInTopologicalOrder(), modified_unsupported_nodes));
+      for (const auto& cluster : uncached_clusters) {
+        const auto ordinary_count = static_cast<size_t>(std::count_if(
+            cluster.begin(), cluster.end(), [&](NodeIndex index) { return !ep_ctx_node_set.contains(index); }));
+        for (const auto index : cluster) {
+          uncached_cluster_size[index] = ordinary_count;
+        }
+      }
+      std::vector<NodeIndex> boundary_nodes;
+      for (const NodeIndex& node_idx : graph_viewer_.GetNodesInTopologicalOrder()) {
+        if (ep_ctx_node_set.contains(node_idx) ||
+            find(modified_unsupported_nodes.begin(), modified_unsupported_nodes.end(), node_idx) !=
+                modified_unsupported_nodes.end()) {
+          boundary_nodes.push_back(node_idx);
+        }
+      }
+      modified_unsupported_nodes = std::move(boundary_nodes);
     }
 
     auto ng_clusters = GetPartitionedClusters(graph_viewer_.GetNodesInTopologicalOrder(), modified_unsupported_nodes);
@@ -231,6 +266,11 @@ std::vector<std::unique_ptr<ComputeCapability>> GetCapability::Execute() {
         size_t j = cluster_index;
         if (graph_viewer_.GetNode(index)->OpType() == "EPContext") {
           omit_subgraph = false;
+        } else if (!ep_ctx_nodes.empty()) {
+          // Never merge across a cached node: the merged partition could form a cycle through it.
+          const bool split_only_by_cached_nodes =
+              all_ordinary_nodes_supported || uncached_cluster_size.at(index) > 1;
+          omit_subgraph = !split_only_by_cached_nodes && j < total_clusters - 1;
         } else if (j < total_clusters - 1) {
           bool append_node = false;
           while (j < total_clusters - 1 && !append_node) {
