@@ -376,6 +376,26 @@ namespace Microsoft.ML.OnnxRuntime.Tests
             Assert.False(BFloat16.IsNaN(BFloat16.MaxValue));
         }
 
+        [Fact(DisplayName = "TestConvertToFloatAllBits")]
+        public void TestConvertToFloatAllBits()
+        {
+            // BFloat16 is the upper half of a float, so every value converts exactly.
+            // NaNs keep their payload and come out quiet, like Float16 and System.Half.
+            const uint quietBit = 0x0040_0000;
+            for (int bits = 0; bits <= ushort.MaxValue; bits++)
+            {
+                var bf16 = new BFloat16((ushort)bits);
+                uint expected = (uint)bits << 16;
+                if (BFloat16.IsNaN(bf16))
+                {
+                    expected |= quietBit;
+                }
+
+                uint actual = (uint)BitConverter.SingleToInt32Bits((float)bf16);
+                Assert.True(expected == actual, $"0x{bits:X4}: expected 0x{expected:X8}, got 0x{actual:X8}");
+            }
+        }
+
         [Fact(DisplayName = "TestNANComparision")]
         public void TestNANComparisionOperators()
         {
