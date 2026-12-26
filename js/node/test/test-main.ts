@@ -13,6 +13,7 @@ require('..');
 warmup();
 
 // unittests
+require('./unittests/install');
 require('./unittests/lib/index');
 require('./unittests/lib/ep-context-data-read');
 require('./unittests/lib/encrypted-ep-context');
