@@ -147,8 +147,8 @@ __global__ void LinearAttentionRecurrentKernel(
 
   // Shared memory layout
   extern __shared__ float smem[];
-  float* S_smem = smem;                       // [d_k * d_v]
-  float* k_buf = smem + d_k * d_v;            // [d_k]
+  float* S_smem = smem;                                  // [d_k * d_v]
+  float* k_buf = smem + d_k * d_v;                       // [d_k]
   float* s_scratch = smem + d_k * d_v + d_k;             // [max(d_k, d_v)]
   float* s_exp_g = s_scratch + (d_k > d_v ? d_k : d_v);  // [1]
 
