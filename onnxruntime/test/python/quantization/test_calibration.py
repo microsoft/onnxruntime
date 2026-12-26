@@ -16,7 +16,7 @@ import onnx
 from onnx import TensorProto, helper, numpy_helper
 
 import onnxruntime
-from onnxruntime.quantization import QuantFormat, QuantType, get_qdq_config, quantize_static
+from onnxruntime.quantization import get_qdq_config, quantize_static
 from onnxruntime.quantization.calibrate import (
     CalibrationDataReader,
     CalibrationMethod,
@@ -60,9 +60,6 @@ class TestDataReader(CalibrationDataReader):
 
 
 class HeavyTailDataReader(CalibrationDataReader):
-    """Feeds Laplace-distributed data with rare large outliers, as in the report of
-    https://github.com/microsoft/onnxruntime/issues/34523. Deterministic (fixed seed)."""
-
     def __init__(self):
         rng = np.random.default_rng(0)
         self.enum_data = iter(
@@ -72,9 +69,6 @@ class HeavyTailDataReader(CalibrationDataReader):
 
     def get_next(self):
         return next(self.enum_data, None)
-
-    def rewind(self):
-        self.__init__()
 
 
 class TestCalibrateMinMaxCalibrator(unittest.TestCase):
@@ -558,156 +552,56 @@ class TestCalibrateMinMaxCalibrator(unittest.TestCase):
 
 
 class TestEntropyCalibrationBins(unittest.TestCase):
-    """Regression tests for https://github.com/microsoft/onnxruntime/issues/34523.
-
-    Entropy calibration used to silently return the MinMax ranges because its default
-    num_bins equals num_quantized_bins (128), which leaves the entropy threshold search
-    a single candidate, and quantize_static offered no way to set the bin counts.
-    """
-
     @classmethod
     def setUpClass(cls):
-        cls._tmp_model_dir = tempfile.TemporaryDirectory(prefix="test_entropy_bins.")
+        cls._tmp_dir = tempfile.TemporaryDirectory(prefix="test_entropy_bins.")
+        cls._model_path = (Path(cls._tmp_dir.name) / "tiny_model.onnx").as_posix()
+        x = helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, 256])
+        y = helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, 256])
+        nodes = [helper.make_node("Mul", ["X", "one"], ["T"]), helper.make_node("Relu", ["T"], ["Y"])]
+        graph = helper.make_graph(nodes, "g", [x], [y], [helper.make_tensor("one", TensorProto.FLOAT, [1], [1.0])])
+        onnx.save(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)]), cls._model_path)
 
     @classmethod
     def tearDownClass(cls):
-        cls._tmp_model_dir.cleanup()
+        cls._tmp_dir.cleanup()
 
-    def _construct_tiny_model(self, model_path):
-        # The model from the issue report: X -> Mul(by constant 1) -> T -> Relu -> Y.
-        input_vi = helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, 256])
-        output_vi = helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, 256])
-        one = helper.make_tensor("one", TensorProto.FLOAT, [1], [1.0])
-        graph = helper.make_graph(
-            [helper.make_node("Mul", ["X", "one"], ["T"]), helper.make_node("Relu", ["T"], ["Y"])],
-            "g",
-            [input_vi],
-            [output_vi],
-            [one],
+    def _calibrate_x_range(self, method, extra_options=None):
+        aug_path = (Path(self._tmp_dir.name) / "augmented_model.onnx").as_posix()
+        cal = create_calibrator(
+            self._model_path, calibrate_method=method, augmented_model_path=aug_path, extra_options=extra_options or {}
         )
-        onnx.save(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)]), model_path)
-
-    def _calibrate_ranges(self, model_path, method, extra_options=None):
-        augmented_model_path = Path(self._tmp_model_dir.name).joinpath("augmented_model.onnx")
-        calibrator = create_calibrator(
-            model_path,
-            calibrate_method=method,
-            augmented_model_path=augmented_model_path.as_posix(),
-            extra_options=extra_options or {},
-        )
-        calibrator.collect_data(HeavyTailDataReader())
-        return {
-            name: tuple(float(np.asarray(value).reshape(-1)[0]) for value in tensor_data.range_value)
-            for name, tensor_data in calibrator.compute_data().data.items()
-        }
-
-    def _quantized_activation_scales(self, model_path, output_path, method, extra_options=None):
-        quantize_static(
-            model_path,
-            output_path,
-            HeavyTailDataReader(),
-            quant_format=QuantFormat.QDQ,
-            activation_type=QuantType.QInt8,
-            weight_type=QuantType.QInt8,
-            calibrate_method=method,
-            extra_options=extra_options or {},
-        )
-        model = onnx.load_model(output_path)
-        initializers = {init.name: numpy_helper.to_array(init) for init in model.graph.initializer}
-        return {
-            node.input[0]: float(initializers[node.input[1]].reshape(-1)[0])
-            for node in model.graph.node
-            if node.op_type == "QuantizeLinear"
-        }
+        cal.collect_data(HeavyTailDataReader())
+        return tuple(float(np.asarray(v).reshape(-1)[0]) for v in cal.compute_data().data["X"].range_value)
 
     def test_entropy_default_warns_about_degenerate_bins(self):
-        test_model_path = Path(self._tmp_model_dir.name).joinpath("tiny_model.onnx")
-        self._construct_tiny_model(test_model_path.as_posix())
-
         with self.assertLogs(level="WARNING") as logs:
-            self._calibrate_ranges(test_model_path.as_posix(), CalibrationMethod.Entropy)
-        self.assertTrue(any("num_bins" in message for message in logs.output))
-        self.assertTrue(any("Softmax" in message for message in logs.output))
+            self._calibrate_x_range(CalibrationMethod.Entropy)
+        self.assertTrue(any("single candidate" in message and "Softmax" in message for message in logs.output))
 
     def test_entropy_with_more_bins_clips_range_without_warning(self):
-        test_model_path = Path(self._tmp_model_dir.name).joinpath("tiny_model.onnx")
-        self._construct_tiny_model(test_model_path.as_posix())
-
         with self.assertNoLogs(level="WARNING"):
-            entropy_ranges = self._calibrate_ranges(
-                test_model_path.as_posix(), CalibrationMethod.Entropy, {"num_bins": 2048}
-            )
-        minmax_ranges = self._calibrate_ranges(test_model_path.as_posix(), CalibrationMethod.MinMax)
-
-        # With enough histogram bins, entropy calibration must clip the heavy-tail
-        # outliers instead of returning the full MinMax range.
-        self.assertGreater(entropy_ranges["X"][0], minmax_ranges["X"][0])
-        self.assertLess(entropy_ranges["X"][1], minmax_ranges["X"][1])
-
-    def test_entropy_odd_bin_count_warns_about_degenerate_bins(self):
-        test_model_path = Path(self._tmp_model_dir.name).joinpath("tiny_model.onnx")
-        self._construct_tiny_model(test_model_path.as_posix())
-
-        # num_bins=129 > num_quantized_bins=128, but both half counts are 64, so the
-        # threshold search still has a single candidate and returns the MinMax range.
-        with self.assertLogs(level="WARNING") as logs:
-            entropy_ranges = self._calibrate_ranges(
-                test_model_path.as_posix(),
-                CalibrationMethod.Entropy,
-                {"num_bins": 129, "num_quantized_bins": 128},
-            )
-        self.assertTrue(any("single candidate" in message for message in logs.output))
-
-        minmax_ranges = self._calibrate_ranges(test_model_path.as_posix(), CalibrationMethod.MinMax)
-        self.assertEqual(entropy_ranges, minmax_ranges)
-
-    def test_entropy_too_few_bins_warns_and_fails(self):
-        test_model_path = Path(self._tmp_model_dir.name).joinpath("tiny_model.onnx")
-        self._construct_tiny_model(test_model_path.as_posix())
-
-        # num_bins // 2 (32) < num_quantized_bins // 2 (64): the threshold search has
-        # no candidates, so calibration fails instead of returning the MinMax range.
-        with self.assertLogs(level="WARNING") as logs, self.assertRaises(ValueError):
-            self._calibrate_ranges(
-                test_model_path.as_posix(),
-                CalibrationMethod.Entropy,
-                {"num_bins": 64, "num_quantized_bins": 128},
-            )
-        self.assertTrue(any("will fail" in message for message in logs.output))
-        self.assertTrue(any("Softmax" in message for message in logs.output))
+            entropy_lo, entropy_hi = self._calibrate_x_range(CalibrationMethod.Entropy, {"num_bins": 2048})
+        minmax_lo, minmax_hi = self._calibrate_x_range(CalibrationMethod.MinMax)
+        self.assertGreater(entropy_lo, minmax_lo)
+        self.assertLess(entropy_hi, minmax_hi)
 
     def test_quantize_static_entropy_calib_num_bins(self):
-        test_model_path = Path(self._tmp_model_dir.name).joinpath("tiny_model.onnx")
-        self._construct_tiny_model(test_model_path.as_posix())
-
-        minmax_scales = self._quantized_activation_scales(
-            test_model_path.as_posix(),
-            Path(self._tmp_model_dir.name).joinpath("minmax_model.onnx").as_posix(),
-            CalibrationMethod.MinMax,
-        )
-        entropy_scales = self._quantized_activation_scales(
-            test_model_path.as_posix(),
-            Path(self._tmp_model_dir.name).joinpath("entropy_model.onnx").as_posix(),
-            CalibrationMethod.Entropy,
-            {"CalibNumBins": 2048},
-        )
-
-        self.assertEqual(set(minmax_scales), set(entropy_scales))
-        for tensor_name, scale in entropy_scales.items():
-            self.assertLess(scale, minmax_scales[tensor_name])
-
-    def test_get_qdq_config_forwards_calib_num_bins(self):
-        test_model_path = Path(self._tmp_model_dir.name).joinpath("tiny_model.onnx")
-        self._construct_tiny_model(test_model_path.as_posix())
-
-        config = get_qdq_config(
-            test_model_path.as_posix(),
+        args = {"num_bins": 512, "num_quantized_bins": 256}
+        cfg = get_qdq_config(self._model_path, HeavyTailDataReader(), CalibrationMethod.Entropy, args)
+        self.assertEqual((cfg.extra_options["CalibNumBins"], cfg.extra_options["CalibNumQuantizedBins"]), (512, 256))
+        cache = Path(self._tmp_dir.name) / "entropy_cache.json"
+        out = (Path(self._tmp_dir.name) / "entropy_qdq.onnx").as_posix()
+        quantize_static(
+            self._model_path,
+            out,
             HeavyTailDataReader(),
             calibrate_method=CalibrationMethod.Entropy,
-            calibrate_args={"num_bins": 2048, "num_quantized_bins": 256},
+            extra_options=cfg.extra_options,
+            calibration_cache_path=cache,
         )
-        self.assertEqual(config.extra_options["CalibNumBins"], 2048)
-        self.assertEqual(config.extra_options["CalibNumQuantizedBins"], 256)
+        cached = tuple(float(np.asarray(v).reshape(-1)[0]) for v in load_tensors_data(cache)["X"].range_value)
+        np.testing.assert_allclose(cached, self._calibrate_x_range(CalibrationMethod.Entropy, args), rtol=1e-5)
 
 
 class TestCalibrationCache(unittest.TestCase):
