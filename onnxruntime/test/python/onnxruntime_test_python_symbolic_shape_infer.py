@@ -313,6 +313,41 @@ class TestSymbolicShapeInference(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"if_node.*FLOAT.*DOUBLE"):
             SymbolicShapeInference.infer_shapes(model, auto_merge=True)
 
+    def test_if_branch_output_named_like_node_output(self):
+        # Merged decoders exported by Optimum use the same names for the outputs of If and of its branches.
+        def make_branch(name):
+            return helper.make_graph(
+                [helper.make_node("MatMul", ["x", "weight"], ["logits"])],
+                name,
+                [],
+                [helper.make_tensor_value_info("logits", TensorProto.FLOAT, ["batch", 8])],
+            )
+
+        graph = helper.make_graph(
+            [
+                helper.make_node(
+                    "If",
+                    ["use_cache"],
+                    ["logits"],
+                    then_branch=make_branch("then"),
+                    else_branch=make_branch("else"),
+                )
+            ],
+            "graph",
+            [
+                helper.make_tensor_value_info("use_cache", TensorProto.BOOL, []),
+                helper.make_tensor_value_info("x", TensorProto.FLOAT, ["batch", 4]),
+            ],
+            [helper.make_tensor_value_info("logits", TensorProto.FLOAT, None)],
+            [helper.make_tensor("weight", TensorProto.FLOAT, [4, 8], [0.0] * 32)],
+        )
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+
+        inferred = SymbolicShapeInference.infer_shapes(model)
+
+        expected = helper.make_tensor_value_info("logits", TensorProto.FLOAT, ["batch", 8])
+        self.assertEqual(inferred.graph.output[0], expected)
+
 
 class TestSymbolicShapeInferenceForOperators(unittest.TestCase):
     def _check_shapes(self, graph, inferred_graph, vis):  # type: (GraphProto, GraphProto, List[ValueInfoProto]) -> None
