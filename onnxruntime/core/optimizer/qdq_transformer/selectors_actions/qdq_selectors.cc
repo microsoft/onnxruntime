@@ -557,9 +557,11 @@ void SplitSelector::UpdateBuilder(NodesToOptimizeIndicesBuilder& builder) const 
 // Validates that the bias DQ's scale matches input_scale * weight_scale[i] for each output channel.
 // Both QLinearConv and QGemm take an int32 bias and assume scale = x_scale * w_scale[i].
 // If this condition is violated, the fused output would be silently incorrect.
+// The scales match if |bias_scale - expected| <= atol + rtol * |expected|.
 // Returns false (conservative) if any scale initializer is not a constant or types are non-conformant.
 static bool CheckBiasScale(const GraphViewer& graph_viewer,
-                           const Node& input_dq, const Node& weight_dq, const Node& bias_dq) {
+                           const Node& input_dq, const Node& weight_dq, const Node& bias_dq,
+                           float atol, float rtol) {
   const auto* x_scale_arg = input_dq.InputDefs()[QDQ::InputIndex::SCALE_ID];
   const auto* w_scale_arg = weight_dq.InputDefs()[QDQ::InputIndex::SCALE_ID];
   const auto* b_scale_arg = bias_dq.InputDefs()[QDQ::InputIndex::SCALE_ID];
@@ -609,13 +611,6 @@ static bool CheckBiasScale(const GraphViewer& graph_viewer,
     return false;
   }
   const size_t num_channels = std::max(w_num, b_num);
-
-  // Looser tolerances than optimizer_utils::IsInitializerWithExpectedValue (atol=1e-8, rtol=1e-5)
-  // are used intentionally: bias_scale is computed as input_scale * weight_scale and may
-  // accumulate fp rounding error from upstream quantization tools, so a tighter check
-  // would reject otherwise valid fusions in practice.
-  constexpr float atol = 1e-6f;
-  constexpr float rtol = 1e-2f;
 
   // x_scale is a scalar — check it once here rather than redundantly on every loop iteration.
   if (!std::isfinite(x_scale)) {
@@ -716,7 +711,12 @@ bool ConvNodeGroupSelector::Check(const GraphViewer& graph_viewer, const Node& n
 
     // Verify bias scale == input_scale * weight_scale[i] per ONNX QLinearConv spec.
     // If scales don't match within tolerance, skip fusion to avoid silent numerical errors.
-    if (!CheckBiasScale(graph_viewer, *dq_nodes[0], *dq_nodes[1], *dq_nodes[2])) {
+    // Looser tolerances than optimizer_utils::IsInitializerWithExpectedValue (atol=1e-8, rtol=1e-5)
+    // are used intentionally: bias_scale is computed as input_scale * weight_scale and may
+    // accumulate fp rounding error from upstream quantization tools, so a tighter check
+    // would reject otherwise valid fusions in practice.
+    if (!CheckBiasScale(graph_viewer, *dq_nodes[0], *dq_nodes[1], *dq_nodes[2],
+                        /*atol=*/1e-6f, /*rtol=*/1e-2f)) {
       return false;
     }
 
@@ -1291,7 +1291,8 @@ bool GemmNodeGroupSelector::Check(const GraphViewer& graph_viewer, const Node& n
 
   // QGemm adds the int32 bias directly to the accumulator, so the bias must be quantized with
   // scale = a_scale * b_scale and zero_point = 0. Otherwise the fused result is silently wrong.
-  return CheckBiasScale(graph_viewer, *dq_nodes[0], *dq_nodes[1], *dq_nodes[2]) &&
+  // Only allow for float rounding: an absolute tolerance would accept any bias scale when the scales are small.
+  return CheckBiasScale(graph_viewer, *dq_nodes[0], *dq_nodes[1], *dq_nodes[2], /*atol=*/0.0f, /*rtol=*/1e-5f) &&
          CheckBiasZeroPoint(graph_viewer, *dq_nodes[2]);
 }
 

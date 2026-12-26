@@ -1228,8 +1228,7 @@ TEST(QDQTransformerTests, Gemm_S8S8U8) {
 // bias_scale == a_scale * b_scale and bias_zero_point == 0. Any other bias must stay as QDQ.
 TEST(QDQTransformerTests, Gemm_BiasScaleAndZeroPoint) {
   auto test_case = [](const std::vector<float>& b_scales, const std::vector<float>& bias_scales,
-                      std::optional<int32_t> bias_zero_point, bool expect_fusion) {
-    constexpr float a_scale = 0.5f;
+                      std::optional<int32_t> bias_zero_point, bool expect_fusion, float a_scale = 0.5f) {
     constexpr int64_t num_outputs = 2;
 
     auto build_test_case = [&](ModelTestBuilder& builder) {
@@ -1277,6 +1276,13 @@ TEST(QDQTransformerTests, Gemm_BiasScaleAndZeroPoint) {
 
     if (bias_zero_point.value_or(0) != 0) {
       // DequantizeLinear rejects a nonzero int32 zero point at run time, so only check the graph.
+      // The Gemm selector only looks at nodes that are assigned to the CPU EP.
+      auto assign_to_cpu = [](Graph& graph) {
+        for (auto& node : graph.Nodes()) {
+          node.SetExecutionProviderType(kCpuExecutionProvider);
+        }
+        return Status::OK();
+      };
       auto check = [&](Graph& graph) {
         auto op_to_count = CountOpsInGraph(graph);
         TEST_RETURN_IF_NOT(op_to_count["com.microsoft.QGemm"] == 0);
@@ -1286,7 +1292,7 @@ TEST(QDQTransformerTests, Gemm_BiasScaleAndZeroPoint) {
       ASSERT_STATUS_OK(TestGraphTransformer(build_test_case, 19 /*opset_version*/,
                                             DefaultLoggingManager().DefaultLogger(),
                                             std::make_unique<QDQSelectorActionTransformer>(QDQIsInt8Allowed()),
-                                            TransformerLevel::Level2, 1 /*steps*/, nullptr, check));
+                                            TransformerLevel::Level2, 1 /*steps*/, assign_to_cpu, check));
       return;
     }
 
@@ -1303,6 +1309,9 @@ TEST(QDQTransformerTests, Gemm_BiasScaleAndZeroPoint) {
   test_case({0.5f}, {0.5f}, std::nullopt, false);      // no bias zero point, wrong bias scale
   test_case({0.5f, 0.25f}, {0.25f, 0.125f}, 0, true);  // per-channel, all scales match
   test_case({0.5f, 0.25f}, {0.25f, 0.25f}, 0, false);  // per-channel, second scale is wrong
+  test_case({0.5f}, {0.251f}, 0, false);               // bias scale is 0.4% too large
+  test_case({0.001f}, {1e-6f}, 0, true, 0.001f);       // small scales, equal up to float rounding
+  test_case({0.001f}, {1.5e-6f}, 0, false, 0.001f);    // small scales, bias scale is 50% too large
 }
 
 // Verify that DQ nodes with rank > 1 scale/zero_point are not fused into QGemm.
