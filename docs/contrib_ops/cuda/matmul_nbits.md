@@ -1023,6 +1023,57 @@ and run one cuBLAS GEMM instead of the CUTLASS launches.
   8192, `-11.5% / -11.2% / -10.7%` at 32768 against the baseline provider built
   without #33689); prompts under 512 tokens are unchanged.
 
+### 6.7 Large-M W8A8: INT8 tensor cores (SM 12.x, SM 8.9)
+
+GeForce Blackwell runs INT8 MMAs at four times the BF16 rate and RTX Spark at
+twice the rate, so prompts can trade the block scales and the BF16 activations
+for one INT8 scale per output column and one per row:
+
+1. the prepacked weights are re-quantized once per call to INT8 with one scale
+   per column (`max|w| / 127`),
+2. every row of `A` is quantized to INT8 with one scale,
+3. `Y = float(sum) * row_scale * column_scale`, rounded once. The INT32 sums are
+   exact for `K <= 133144`.
+
+**Eligibility.** Symmetric weights in the SM80 layout, no bias, `N % 16 == 0`,
+`K % 64 == 0`, `M >= 512` (`ORT_FPA_INTB_W8A8_MIN_M`; the default is off on SM 12.1
+and other devices). INT8 activations have to be allowed: `accuracy_level = 4`, or
+`accuracy_level = 0` with `ep.cuda.matmul_nbits_w8a8_prefill = 1`. INT4 weights take
+the route on SM 12.x with the value `2` only. Deterministic compute, CUDA graph
+capture and tensors bound at an element offset keep CUTLASS.
+
+**Fused kernel (SM 12.x).** `w8a8_prefill_sm120.cu` keeps the sums of a 256 x 128
+tile in the registers of one thread block per SM and writes `Y` directly. The
+older route (SM 8.9, or `ORT_FPA_INTB_W8A8_FUSED=0`) runs a cuBLAS INT8 GEMM and
+converts its INT32 output in a second kernel, which moves 8 more bytes per output
+value through memory. The results are the same bits:
+
+- the quantizers write the INT8 copies in MMA fragment order, so a pipeline stage
+  (64 K values) is two bulk copies and a fragment is one shared-memory load;
+- the tiles and their K steps are one sequence that is cut into equal ranges, one
+  per SM. As the sums are exact, the cut cannot change a result. The blocks of a
+  tile add their sums in the order in which they arrive, and the last one writes
+  the output, so no block waits for one that has not started. Small outputs share
+  tiles between SMs the same way.
+- NaN and infinite rows or columns are computed from the unquantized operands.
+
+The kernel belongs to the native SM 12.x sources. Builds without native code for the
+device keep the cuBLAS route: for example a build for `120-real` on SM 12.1, or MSVC
+with CUDA 13 and without `onnxruntime_USE_FP4_QMOE`. INT4 weights then keep CUTLASS.
+`ORT_FPA_INTB_DEBUG=1` prints which kernel ran.
+
+| RTX 5090, BF16, block 32, `M` x `N` x `K` | cuBLAS route | fused | |
+|---|---:|---:|---:|
+| 4096 x 12352 x 2048 | 509 us | 306 us | -40% |
+| 8192 x 12352 x 2048 | 1064 us | 569 us | -47% |
+| 4096 x 2048 x 4096 | 147 us | 119 us | -19% |
+| 1024 x 12352 x 2048 | 141 us | 97 us | -31% |
+| 512 x 2048 x 4096 | 40 us | 42 us | +5% |
+
+**Memory.** INT8 copies of the weights and of up to 32 MiB of rows (8 MiB on
+integrated GPUs, whose L2 cache is smaller), plus 128 KiB per SM: 54 MiB instead of
+157 MiB for `4096 x 12352 x 2048`. Longer inputs run in several launches.
+
 ---
 
 ## 7. Bias Handling
@@ -1055,6 +1106,9 @@ present. `ComputeInternal` then:
 | `ORT_MATMULNBITS_CHUNK_SIZE` | int64, `32768` | Target rows per chunk in the chunked fallback. Values `< 1` reset to the default. |
 | `ORT_MATMULNBITS_M_CHUNK_SIZE` | int, `0` | Max rows of `A` per fpA_intB launch (§6.2). `0` disables M chunking. Overridden by the `ep.cuda.matmul_nbits_m_chunk_size` session config entry. Also applies to the CUDA plugin EP. |
 | `ORT_FPA_INTB_DEQUANT_GEMM_MIN_M` | int in `[0, INT_MAX]`, `512` on SM 9.0 and `0` elsewhere | Minimum `M` for the dequantize-once + cuBLAS route of eligible symmetric INT8 nodes (§6.6). `0` disables it. Session option `ep.cuda.fpa_intb_dequant_gemm_min_m` takes precedence. Read once during kernel construction; an invalid value fails session initialization. |
+| `ORT_MATMUL_NBITS_W8A8_PREFILL` | `0`, `1` or `2`, unset | INT8 activations for large `M` in nodes with `accuracy_level = 0` (§6.7); `2` includes INT4 weights. Session option `ep.cuda.matmul_nbits_w8a8_prefill` takes precedence. |
+| `ORT_FPA_INTB_W8A8_MIN_M` | int, `512` on SM 12.0 and SM 8.9 and `0` elsewhere | Minimum `M` for the W8A8 route (§6.7). `0` disables it. |
+| `ORT_FPA_INTB_W8A8_FUSED` | `0` or `1`, `1` | Use the fused W8A8 kernel on SM 12.x (§6.7) instead of the cuBLAS INT8 GEMM. The results are the same bits. |
 | `ORT_DISABLE_FPA_INTB_GEMV_TC` | `1` disables, unset | Use the scalar fpA_intB GEMV kernel instead of the SM 9.0 tensor-core INT8 GEMV (§6.5). Accepts `0` or `1` (default `0`); session option `ep.cuda.disable_fpa_intb_gemv_tc` takes precedence. Read once during kernel construction. |
 
 > Environment variables are read with ORT's cross-platform

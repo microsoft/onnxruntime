@@ -580,6 +580,8 @@ size_t GetMatMulNBitsLastComputeWorkspaceBytes(const OpKernel* kernel) {
   return mm_kernel->LastComputeWorkspaceBytes();
 }
 
+bool HasFusedW8A8Kernel(int device_sm) { return contrib::cuda::HasFusedW8A8Kernel(device_sm); }
+
 #endif  // USE_FPA_INTB_GEMM
 
 }  // namespace test

@@ -25,6 +25,7 @@
 #include "core/session/onnxruntime_session_options_config_keys.h"
 #if USE_FPA_INTB_GEMM
 #include "contrib_ops/cuda/llm/fpA_intB_gemm_profiler.h"
+#include "contrib_ops/cuda/llm/fpA_intB_gemv/w8a8_prefill.h"
 #endif
 #include "contrib_ops/cuda/cuda_session_options.h"
 #include "contrib_ops/cuda/quantization/matmul_nbits_workspace_estimate.h"
@@ -123,24 +124,39 @@ inline int ComputeFpAIntBDequantGemmMinM(
   return supported ? configured_min_m : 0;
 }
 
-// SM120/SM89 W8A8 INT8 Tensor Core prefill: quantize activation rows to INT8 and run an INT8 cuBLAS GEMM. The option
-// kOrtSessionOptionsCudaMatMulNBitsW8A8Prefill (else this env var) opts accuracy_level 0 nodes in; accuracy_level 4
-// nodes are always eligible. kW8A8MinMEnvVar overrides the minimum M (512 on SM 12.0 and SM 8.9, else disabled).
+// SM12x/SM89 W8A8 INT8 Tensor Core prefill: quantize activation rows and weight columns to INT8 with one scale each.
+// The option kOrtSessionOptionsCudaMatMulNBitsW8A8Prefill (else this env var) opts accuracy_level 0 nodes in;
+// accuracy_level 4 nodes are always eligible, but 4-bit weights need the option value "2". kW8A8MinMEnvVar overrides
+// the minimum M (512 on SM 12.0 and SM 8.9, else disabled).
 constexpr const char* kW8A8PrefillEnvVar = "ORT_MATMUL_NBITS_W8A8_PREFILL";
 constexpr const char* kW8A8MinMEnvVar = "ORT_FPA_INTB_W8A8_MIN_M";
 constexpr int kW8A8DefaultMinM = 512;
 constexpr int64_t kW8A8MaxCBytes = 128 * 1024 * 1024;
 
+inline bool IsValidW8A8PrefillOption(const std::string& option) {
+  return option.empty() || option == "0" || option == "1" || option == "2";
+}
+
+// On SM 12.x the products and the scaling run as one kernel that keeps the INT32 sums in registers (w8a8_prefill.h),
+// with the result bits of the cuBLAS INT8 GEMM that "0" restores. 4-bit weights have no other W8A8 route.
+constexpr const char* kW8A8FusedEnvVar = "ORT_FPA_INTB_W8A8_FUSED";
+// Not inline: the kernel only exists in builds with ORT_ENABLE_BLOCKQUANT_SM120, which not every target that includes this
+// header defines.
+bool HasFusedW8A8Kernel(int device_sm);  // of the current device
+bool UseFusedW8A8(int device_sm, int64_t n, int64_t k, int64_t block_size);
+
 // Returns the minimum M of the W8A8 route for nodes whose attributes and device can take it, else 0. Shared by
 // ComputeInternal and both workspace estimates so they agree on reachability.
 inline int ComputeMatMulNBitsW8A8MinM(int min_m_env, int device_sm, int packing_sm, int64_t n, int64_t k,
-                                      int64_t nbits, int64_t accuracy_level, bool w8a8_prefill,
-                                      bool has_zero_points, bool has_bias) {
+                                      int64_t nbits, int64_t accuracy_level, const std::string& w8a8_prefill,
+                                      bool fused, bool has_zero_points, bool has_bias) {
   const int min_m = min_m_env >= 0 ? min_m_env : ((device_sm == 120 || device_sm == 89) ? kW8A8DefaultMinM : 0);
   // With |a|, |w| <= 127 the INT32 accumulator cannot overflow while K <= (2^31 - 1) / 127^2.
   constexpr int64_t kMaxK = std::numeric_limits<int32_t>::max() / (127 * 127);
-  const bool accuracy_ok = accuracy_level == 4 || (w8a8_prefill && accuracy_level == 0);
-  const bool supported = nbits == 8 && accuracy_ok && k <= kMaxK && !has_zero_points && !has_bias &&
+  const bool accuracy_ok =
+      accuracy_level == 4 || (accuracy_level == 0 && (w8a8_prefill == "1" || w8a8_prefill == "2"));
+  const bool bits_ok = nbits == 8 || (nbits == 4 && fused && w8a8_prefill == "2");
+  const bool supported = bits_ok && accuracy_ok && k <= kMaxK && !has_zero_points && !has_bias &&
                          packing_sm == 80 && n % 16 == 0 && k % 64 == 0 && n * k <= 128LL * 1024 * 1024;
   return supported ? min_m : 0;
 }
@@ -151,15 +167,18 @@ inline int64_t MatMulNBitsW8A8ChunkRows(int64_t m, int64_t n) {
   return std::min(m, max_c_rows);
 }
 
-// Scratch of the W8A8 route for M rows: the row-major INT8 weights and scales plus one chunk of INT8 activations,
-// activation scales and INT32 output.
-inline size_t MatMulNBitsW8A8ScratchBytes(int64_t m, int64_t n, int64_t k) {
+// Scratch of the W8A8 route for M rows with the cuBLAS GEMM: the row-major INT8 weights and scales plus one chunk of INT8
+// activations, activation scales and INT32 output.
+inline size_t MatMulNBitsW8A8CublasScratchBytes(int64_t m, int64_t n, int64_t k) {
   const auto align256 = [](size_t v) -> size_t { return (v + 255u) & ~size_t{255u}; };
   const size_t chunk_m = static_cast<size_t>(MatMulNBitsW8A8ChunkRows(m, n));
   return align256(static_cast<size_t>(n) * static_cast<size_t>(k)) + align256(static_cast<size_t>(n) * sizeof(float)) +
          align256(chunk_m * static_cast<size_t>(k)) + align256(chunk_m * sizeof(float)) +
          align256(chunk_m * static_cast<size_t>(n) * sizeof(int32_t));
 }
+
+// Scratch of the W8A8 route for M rows. fused is the result of UseFusedW8A8 for the node.
+size_t MatMulNBitsW8A8ScratchBytes(int64_t m, int64_t n, int64_t k, bool fused, const cudaDeviceProp& device_prop);
 
 // Computes the prepack portion of the Level-1 estimate from model metadata only.
 // Persistent bytes describe newly allocated packed weight/scale/zero-point
@@ -372,12 +391,12 @@ class MatMulNBits final : public CudaKernel {
     short_gemm_auto_ = short_gemm.empty() && short_gemm_shape_ok;
     const std::string w8a8_prefill_opt =
         ResolveFpAIntBConfigOrEnv(info, kOrtSessionOptionsCudaMatMulNBitsW8A8Prefill, kW8A8PrefillEnvVar);
-    ORT_ENFORCE(w8a8_prefill_opt.empty() || w8a8_prefill_opt == "0" || w8a8_prefill_opt == "1",
-                "Invalid MatMulNBits W8A8 prefill option '", w8a8_prefill_opt, "': expected 0 or 1.");
-    w8a8_prefill_ = (w8a8_prefill_opt == "1");
+    ORT_ENFORCE(IsValidW8A8PrefillOption(w8a8_prefill_opt),
+                "Invalid MatMulNBits W8A8 prefill option '", w8a8_prefill_opt, "': expected 0, 1 or 2.");
+    w8a8_fused_ = UseFusedW8A8(sm_, N_, K_, block_size_);
     w8a8_min_m_ = ComputeMatMulNBitsW8A8MinM(
         ParseEnvironmentVariableWithDefault<int>(kW8A8MinMEnvVar, -1), sm_, FpAIntBPackingSmForKernel(), N_, K_,
-        nbits_, accuracy_level_, w8a8_prefill_, has_zero_points_, has_bias_);
+        nbits_, accuracy_level_, w8a8_prefill_opt, w8a8_fused_, has_zero_points_, has_bias_);
     m_chunk_size_ = ParseMatMulNBitsMChunkSize(ResolveFpAIntBConfigOrEnv(
         info, kOrtSessionOptionsCudaMatMulNBitsMChunkSize, kMChunkSizeEnvVar));
     m_chunk_size_ = static_cast<int>(FpAIntBProfileSafeMCap(m_chunk_size_));
@@ -584,10 +603,9 @@ class MatMulNBits final : public CudaKernel {
   // MatMulNBits accuracy_level: 4 permits INT8 activations without a session opt-in.
   int64_t accuracy_level_{0};
   bool fp_a_int_b_debug_{ParseEnvironmentVariableWithDefault<int>("ORT_FPA_INTB_DEBUG", 0) != 0};
-  // ep.cuda.matmul_nbits_w8a8_prefill: opt-in to SM120 W8A8 INT8 TC prefill even when accuracy_level is 0 (default).
-  bool w8a8_prefill_{false};
   // Minimum M for the W8A8 INT8 prefill path (see ComputeMatMulNBitsW8A8MinM); 0 = not used by this node.
   int w8a8_min_m_{0};
+  bool w8a8_fused_{false};  // see UseFusedW8A8
   int sm_{0};
   bool column_wise_quant_blk_{true};
 
