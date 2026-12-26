@@ -886,6 +886,42 @@ void
 
 typedef
 void
+(MLASCALL MLAS_DEQUANTIZE_LINEAR_U16_KERNEL)(
+    const uint16_t* Input,
+    float* Output,
+    size_t N,
+    float Scale,
+    uint16_t ZeroPoint);
+
+typedef
+void
+(MLASCALL MLAS_DEQUANTIZE_LINEAR_S16_KERNEL)(
+    const int16_t* Input,
+    float* Output,
+    size_t N,
+    float Scale,
+    int16_t ZeroPoint);
+
+typedef
+void
+(MLASCALL MLAS_DEQUANTIZE_LINEAR_U4_KERNEL)(
+    const uint8_t* Input,
+    float* Output,
+    size_t N,
+    float Scale,
+    uint8_t ZeroPoint);
+
+typedef
+void
+(MLASCALL MLAS_DEQUANTIZE_LINEAR_S4_KERNEL)(
+    const uint8_t* Input,
+    float* Output,
+    size_t N,
+    float Scale,
+    int8_t ZeroPoint);
+
+typedef
+void
 (MLASCALL MLAS_DEQUANTIZE_BLOCKWISE_2BITS_KERNEL)(
     float* Output,
     const uint8_t* PackedData,
@@ -1434,6 +1470,16 @@ extern "C" {
 #if defined(MLAS_TARGET_AMD64)
     MLAS_DEQUANTIZE_LINEAR_S8_KERNEL MlasDequantizeLinearS8Kernel;
     MLAS_DEQUANTIZE_LINEAR_U8_KERNEL MlasDequantizeLinearU8Kernel;
+    MLAS_DEQUANTIZE_LINEAR_S16_KERNEL MlasDequantizeLinearS16Kernel;
+    MLAS_DEQUANTIZE_LINEAR_U16_KERNEL MlasDequantizeLinearU16Kernel;
+    MLAS_DEQUANTIZE_LINEAR_S4_KERNEL MlasDequantizeLinearS4Kernel;
+    MLAS_DEQUANTIZE_LINEAR_U4_KERNEL MlasDequantizeLinearU4Kernel;
+    MLAS_DEQUANTIZE_LINEAR_S8_KERNEL MlasDequantizeLinearS8KernelAvx512F;
+    MLAS_DEQUANTIZE_LINEAR_U8_KERNEL MlasDequantizeLinearU8KernelAvx512F;
+    MLAS_DEQUANTIZE_LINEAR_S16_KERNEL MlasDequantizeLinearS16KernelAvx512F;
+    MLAS_DEQUANTIZE_LINEAR_U16_KERNEL MlasDequantizeLinearU16KernelAvx512F;
+    MLAS_DEQUANTIZE_LINEAR_S4_KERNEL MlasDequantizeLinearS4KernelAvx512F;
+    MLAS_DEQUANTIZE_LINEAR_U4_KERNEL MlasDequantizeLinearU4KernelAvx512F;
     MLAS_DEQUANTIZE_BLOCKWISE_2BITS_KERNEL MlasDequantizeBlockwise2BitsKernelAvx2;
     MLAS_COMPUTE_UNARY_FLOAT_KERNEL MlasErfKernelFma3;
     MLAS_COMPUTE_UNARY_FLOAT_KERNEL MlasComputeExpF32KernelFma3;
@@ -1448,6 +1494,8 @@ extern "C" {
     MLAS_QLINEAR_BINARY_OP_U8_KERNEL MlasQLinearAddU8KernelAvx2;
     MLAS_QUANTIZE_LINEAR_S8_KERNEL MlasQuantizeLinearS8KernelAvx512F;
     MLAS_QUANTIZE_LINEAR_U8_KERNEL MlasQuantizeLinearU8KernelAvx512F;
+    MLAS_QUANTIZE_LINEAR_S16_KERNEL MlasQuantizeLinearS16KernelAvx512F;
+    MLAS_QUANTIZE_LINEAR_U16_KERNEL MlasQuantizeLinearU16KernelAvx512F;
     MLAS_COMPUTE_UNARY_FLOAT_KERNEL MlasGeluErfKernelAvx512F;
     MLAS_COMPUTE_UNARY_FLOAT_KERNEL MlasErfKernelAvx512F;
     MLAS_COMPUTE_UNARY_FLOAT_KERNEL MlasSiluKernelAvx512F;
@@ -1964,6 +2012,10 @@ MLAS_COMPUTE_TANH_FP16_KERNEL* TanhFP16KernelRoutine = nullptr;
     MLAS_QUANTIZE_LINEAR_U4_KERNEL* QuantizeLinearU4Kernel;
     MLAS_DEQUANTIZE_LINEAR_S8_KERNEL* DequantizeLinearS8Kernel;
     MLAS_DEQUANTIZE_LINEAR_U8_KERNEL* DequantizeLinearU8Kernel;
+    MLAS_DEQUANTIZE_LINEAR_S16_KERNEL* DequantizeLinearS16Kernel;
+    MLAS_DEQUANTIZE_LINEAR_U16_KERNEL* DequantizeLinearU16Kernel;
+    MLAS_DEQUANTIZE_LINEAR_S4_KERNEL* DequantizeLinearS4Kernel;
+    MLAS_DEQUANTIZE_LINEAR_U4_KERNEL* DequantizeLinearU4Kernel;
     MLAS_DEQUANTIZE_BLOCKWISE_2BITS_KERNEL* DequantizeBlockwise2BitsKernel;
     uint32_t NchwcBlockSize;
     uint32_t PreferredBufferAlignment;
