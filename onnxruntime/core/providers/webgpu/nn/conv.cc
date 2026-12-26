@@ -387,8 +387,13 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
         (has_bias ? GetStorageBufferSegmentCount(bias->SizeInBytes(), limits.maxStorageBufferBindingSize) : 0) +
         (has_residual ? GetStorageBufferSegmentCount(residual->SizeInBytes(), limits.maxStorageBufferBindingSize) : 0) +
         GetStorageBufferSegmentCount(output->SizeInBytes(), limits.maxStorageBufferBindingSize);
+    const auto& adapter_info = context.AdapterInfo();
+    const uint32_t subgroup_min_size =
+        context.HasFeature(wgpu::FeatureName::Subgroups) ? adapter_info.subgroupMinSize : 0u;
+    const uint32_t pixel_block_width =
+        Conv2dSpatialTiledPixelBlockWidth(subgroup_min_size, adapter_info.architecture);
     Conv2dSpatialTiledConfig spatial_config;
-    ORT_RETURN_IF_NOT(GetConv2dSpatialTiledConfig(output_channels_u32, spatial_config),
+    ORT_RETURN_IF_NOT(GetConv2dSpatialTiledConfig(output_channels_u32, spatial_config, false, pixel_block_width),
                       "Spatial tiled eligibility and configuration disagree.");
     const auto fits_geometry = [&](bool narrow) {
       return Conv2dSpatialTiledFitsGeometry(batch, input_height, input_width, input_channels_u32,
@@ -417,9 +422,9 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
         return static_cast<uint64_t>(batch) * dx * dy * oc_tiles;
       };
       const uint64_t base_workgroups = count_workgroups(spatial_config);
-      if (Conv2dSpatialTiledPrefersWeightPrefetch(base_workgroups)) {
+      if (pixel_block_width == 2 && Conv2dSpatialTiledPrefersWeightPrefetch(base_workgroups)) {
         Conv2dSpatialTiledConfig narrow_config;
-        if (GetConv2dSpatialTiledConfig(output_channels_u32, narrow_config, true) &&
+        if (GetConv2dSpatialTiledConfig(output_channels_u32, narrow_config, true, pixel_block_width) &&
             fits_geometry(/*narrow=*/true) &&
             fits_device_limits(narrow_config) &&
             Conv2dSpatialTiledPrefersNarrowOutputTile(base_workgroups, count_workgroups(narrow_config))) {
@@ -438,16 +443,20 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
       auto reduced_weight_shape = ReduceShapeByComponents(modified_input_output_shapes[1], output_components);
       auto reduced_output_shape =
           ReduceShapeByComponents(modified_input_output_shapes[has_bias ? 3 : 2], output_components);
-      // Three prefetched weight slots live in registers across all 9 taps; restrict prefetch to
-      // the narrow/scalar tiles whose two-slot staging was benchmarked register-spill neutral.
+      // With the 2-wide block, prefetch-eligible tiles (output_vectors_tile <= 8) use
+      // thread_count = 32 * output_vectors_tile and two prefetched weight slots that were
+      // benchmarked register-spill neutral. A 4-wide block halves thread_count (three weight
+      // slots), so prefetch stays 2-wide only.
       const bool prefetch_weights =
+          pixel_block_width == 2 &&
           spatial_config.output_vectors_tile <= 8 &&
           Conv2dSpatialTiledPrefersWeightPrefetch(
               static_cast<uint64_t>(dispatch_x) * dispatch_y * dispatch_z);
       Conv2dSpatialTiledProgram program(activation_, has_bias, output_components, has_residual,
-                                        broadcast_residual, prefetch_weights);
+                                        broadcast_residual, prefetch_weights, spatial_config.pixel_block_width);
       program.CacheHint(activation_.CacheKey(), std::to_string(has_bias), std::to_string(has_residual),
-                        std::to_string(broadcast_residual), std::to_string(prefetch_weights))
+                        std::to_string(broadcast_residual), std::to_string(prefetch_weights),
+                        std::to_string(spatial_config.pixel_block_width))
           .AddInput({input, ProgramTensorMetadataDependency::Type, reduced_input_shape, 4})
           .AddInput({conv_kernel, ProgramTensorMetadataDependency::Type, reduced_weight_shape,
                      static_cast<int>(output_components)});
