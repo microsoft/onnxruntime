@@ -254,6 +254,16 @@ class TestRestrictedAsymmetricFlag(unittest.TestCase):
         self.assertLessEqual(int(zp), 127)
         self.assertGreater(float(scale), 0)
 
+    def test_snap_zero_point_uint8_scale_underflow(self):
+        tiny = np.finfo(np.float32).tiny
+        for value in (tiny, np.finfo(np.float32).smallest_subnormal):
+            for rmin, rmax, expected_zp in ((0, value, 0), (-value, value, 128)):
+                with self.subTest(rmin=rmin, rmax=rmax):
+                    zp, scale = snap_zero_point_to_uint8(rmin, rmax)
+                    self.assertEqual(int(zp), expected_zp)
+                    self.assertEqual(scale.dtype, np.float32)
+                    self.assertGreaterEqual(float(scale), tiny)
+
     def test_snap_zero_point_uint8_min_real_range(self):
         """snap_zero_point_to_uint8 with tiny degenerate range must respect min_real_range floor on scale."""
         zp, scale = snap_zero_point_to_uint8(rmin=-1e-9, rmax=1e-9, qmin=0, qmax=255, min_real_range=1e-4)
