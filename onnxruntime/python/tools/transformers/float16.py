@@ -164,6 +164,29 @@ class InitializerTracker:
             self.fp16_nodes.append(node)
 
 
+def _find_fp32_only_values(graph: GraphProto, is_blocked, is_always_float_input, blocked_nodes_use_fp32) -> set[str]:
+    """Return the names of values that are read only by inputs that stay in float32, including in subgraphs."""
+    fp32_uses = set()
+    other_uses = set()
+    graphs = [(graph, True)]
+    while graphs:
+        current, is_converted = graphs.pop()
+        other_uses.update(output.name for output in current.output)
+        for node in current.node:
+            blocked = is_blocked(node)
+            for i, name in enumerate(node.input):
+                if blocked and is_converted:
+                    is_fp32_input = blocked_nodes_use_fp32
+                else:
+                    is_fp32_input = is_always_float_input(node, i)
+                (fp32_uses if is_fp32_input else other_uses).add(name)
+            # Subgraphs of blocked nodes get no Cast nodes, so blocked nodes in them can still read float16 values.
+            for attr in node.attribute:
+                subgraphs = [attr.g] if attr.type == AttributeProto.GRAPH else attr.graphs
+                graphs.extend((subgraph, is_converted and not blocked) for subgraph in subgraphs)
+    return fp32_uses - other_uses
+
+
 def convert_float_to_float16(
     model,
     min_positive_val=5.96e-08,
@@ -314,6 +337,14 @@ def convert_float_to_float16(
             value_info_list.append(new_value_info)
             io_casts.add(node_name)
 
+    def is_blocked(node):
+        return node.op_type in op_block_list or node.name in node_block_list
+
+    def is_always_float_input(node, index):
+        return index in always_float_inputs.get(node.op_type, []) and index not in force_fp16_inputs_dict.get(
+            node.op_type, []
+        )
+
     fp32_initializers: dict[str, InitializerTracker] = {}
     while queue:
         next_level = []
@@ -328,10 +359,22 @@ def convert_float_to_float16(
                         assert n.name not in fp32_initializers
                         fp32_initializers[n.name] = InitializerTracker(n)
 
+                # Like initializers, Constant nodes used only by fp32 inputs stay in fp32 to avoid precision loss. For
+                # example, rounding the scales of Resize to float16 can change its output shape.
+                # Checked per graph, because sibling subgraphs can reuse a name for another value.
+                fp32_only_values = set()
+                if not force_fp16_initializers:
+                    fp32_only_values = _find_fp32_only_values(
+                        q, is_blocked, is_always_float_input, not use_bfloat16_as_blocked_nodes_dtype
+                    )
+
                 for n in q.node:
                     # if n is in the block list (doesn't support float16), no conversion for the node,
                     # and save the node for further processing
                     if n.name in io_casts:
+                        continue
+                    if n.domain in ("", "ai.onnx") and n.op_type == "Constant" and n.output[0] in fp32_only_values:
+                        graph_io_to_skip.add(n.output[0])
                         continue
                     for i in range(len(n.input)):
                         if n.input[i] in name_mapping:
