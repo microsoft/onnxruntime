@@ -2109,6 +2109,65 @@ TEST(ResizeOpTest, ResizeOpCubicUpSampleTest_MultiChannel) {
   test.AddOutput<float>("Y", {N, C, sizes[2], sizes[3]}, Y);
   test.Run();
 }
+
+// Large enough to run on several threads, with output rows and columns outside of the input.
+TEST(ResizeOpTest, ResizeOpCubicTest_tf_crop_and_resize_with_extrapolation) {
+  constexpr int64_t N = 2, C = 3, H = 24, W = 20, out_H = 60, out_W = 50;
+  constexpr float extrapolation_value = 10.0f;
+  const std::vector<float> roi{0.0f, 0.0f, -0.1f, 0.2f, 1.0f, 1.0f, 0.9f, 1.2f};
+
+  std::vector<float> X(N * C * H * W);
+  for (size_t i = 0; i < X.size(); ++i) {
+    X[i] = static_cast<float>(i * 37 % 101) / 10.0f;
+  }
+
+  // The cubic convolution kernel with the default cubic_coeff_a.
+  auto weight = [](float distance) {
+    constexpr float a = -0.75f;
+    const float d = std::abs(distance);
+    if (d <= 1) return ((a + 2) * d - (a + 3)) * d * d + 1;
+    return d < 2 ? ((a * d - 5 * a) * d + 8 * a) * d - 4 * a : 0.0f;
+  };
+
+  std::vector<float> Y;
+  Y.reserve(N * C * out_H * out_W);
+  for (int64_t channel = 0; channel < N * C; ++channel) {
+    for (int64_t y = 0; y < out_H; ++y) {
+      const float in_y = (roi[2] + y * (roi[6] - roi[2]) / (out_H - 1)) * (H - 1);
+      for (int64_t x = 0; x < out_W; ++x) {
+        const float in_x = (roi[3] + x * (roi[7] - roi[3]) / (out_W - 1)) * (W - 1);
+        if (in_y < 0 || in_y > H - 1 || in_x < 0 || in_x > W - 1) {
+          Y.push_back(extrapolation_value);
+          continue;
+        }
+
+        float sum = 0, weight_sum = 0;
+        for (int64_t i = 0; i < H; ++i) {
+          for (int64_t j = 0; j < W; ++j) {
+            const float w = weight(in_y - i) * weight(in_x - j);
+            sum += w * X[(channel * H + i) * W + j];
+            weight_sum += w;
+          }
+        }
+        Y.push_back(sum / weight_sum);
+      }
+    }
+  }
+
+  OpTester test("Resize", 13);
+  test.AddAttribute("mode", "cubic");
+  test.AddAttribute("coordinate_transformation_mode", "tf_crop_and_resize");
+  test.AddAttribute("extrapolation_value", extrapolation_value);
+  test.AddAttribute("exclude_outside", static_cast<int64_t>(1));
+  test.AddInput<float>("X", {N, C, H, W}, X);
+  test.AddInput<float>("roi", {8}, roi);
+  test.AddInput<float>("", {0}, {});
+  test.AddInput<int64_t>("sizes", {4}, {N, C, out_H, out_W});
+  test.AddOutput<float>("Y", {N, C, out_H, out_W}, Y);
+  test.SetOutputAbsErr("Y", 1e-4f);
+  test.ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+}
+
 TEST(ResizeOpTest, ResizeOpCubicUpSampleTest_tf_half_pixel_for_nn) {
   // tf_half_pixel_for_nn has been deprecated since opset 13
   OpTester test("Resize", 12);
