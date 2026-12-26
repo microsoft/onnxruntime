@@ -155,9 +155,22 @@ bool IsFuseCandidate(const Node& norm, const QkvNodes& qkv) {
   }
   if (qkv.q->OpType() != qkv.k->OpType() || qkv.q->OpType() != qkv.v->OpType()) return false;
   if (qkv.q->OpType() == "MatMulNBitsQLoRA") {
+    const auto elem_type = [](const Node& n, size_t idx) -> int32_t {
+      if (idx >= n.InputDefs().size() || n.InputDefs()[idx] == nullptr) {
+        return ONNX_NAMESPACE::TensorProto::UNDEFINED;
+      }
+      const auto* t = n.InputDefs()[idx]->TypeAsProto();
+      return (t && t->has_tensor_type()) ? t->tensor_type().elem_type() : ONNX_NAMESPACE::TensorProto::UNDEFINED;
+    };
+    const int32_t q_ta = elem_type(*qkv.q, 3);
+    const int32_t q_ts = elem_type(*qkv.q, 4);
+    if (q_ta == ONNX_NAMESPACE::TensorProto::UNDEFINED || q_ts == ONNX_NAMESPACE::TensorProto::UNDEFINED) {
+      return false;
+    }
     for (const Node* projection : {qkv.k, qkv.v}) {
       if (GetIntAttr(*projection, "lora_bits", 8) != GetIntAttr(*qkv.q, "lora_bits", 8) ||
-          GetIntAttr(*projection, "lora_block_size", 32) != GetIntAttr(*qkv.q, "lora_block_size", 32)) {
+          GetIntAttr(*projection, "lora_block_size", 32) != GetIntAttr(*qkv.q, "lora_block_size", 32) ||
+          elem_type(*projection, 3) != q_ta || elem_type(*projection, 4) != q_ts) {
         return false;
       }
     }

@@ -12,6 +12,7 @@
 #include "core/providers/webgpu/shader_helper.h"
 #include "core/providers/webgpu/vendor/intel/intel_device_info.h"
 #include "core/providers/webgpu/webgpu_supported_types.h"
+#include "core/providers/webgpu/webgpu_utils.h"
 
 namespace onnxruntime::contrib::webgpu {
 
@@ -134,6 +135,258 @@ class QLoRAOutputProgram final : public Program<QLoRAOutputProgram> {
   bool acc_f32_;
 };
 
+// Raw signed INT8 adapter down projection:
+// T[m, r] = sum_k X[m, k] * f_act(f32(A_int8[k, r]) * f32(A_scale[k/32, r])).
+// Matches DequantizeLinear(axis=0, block_size=32) -> Cast -> MatMul for any positive rank R.
+// When R % 4 == 0, uses coalesced vec4 loads over R (4 output columns per workgroup along K with
+// subgroup/shared reduction) so global memory accesses to A_int8 [K, R] and A_scale [K/32, R]
+// are fully coalesced across threads.
+class RawInt8QLoRADownProgram final : public Program<RawInt8QLoRADownProgram> {
+ public:
+  RawInt8QLoRADownProgram(bool acc_f32, bool vec4_rank)
+      : Program{"RawInt8QLoRADown"}, acc_f32_(acc_f32), vec4_rank_(vec4_rank) {}
+  ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(RawInt8QLoRADownProgram);
+
+  WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES({"M", ProgramUniformVariableDataType::Uint32},
+                                          {"K", ProgramUniformVariableDataType::Uint32},
+                                          {"R", ProgramUniformVariableDataType::Uint32});
+
+  Status GenerateShaderCode(ShaderHelper& shader) const override {
+    const auto& x = shader.AddInput("x", ShaderUsage::UseElementTypeAlias);
+    const auto& lora_a = shader.AddInput("lora_a");
+    const auto& lora_a_scales = shader.AddInput("lora_a_scales");
+    const auto& output = shader.AddOutput("output", ShaderUsage::UseElementTypeAlias);
+
+    shader.AdditionalImplementation()
+        << "alias qlora_acc_t = " << (acc_f32_ ? "f32" : "output_element_t") << ";\n";
+
+    if (vec4_rank_) {
+      // One 128-thread workgroup per (row, 4-rank-column group) reduces along K/4 so
+      // decode (M=1, R=32) launches 8 workgroups with coalesced vec4 loads.
+      shader.AdditionalImplementation()
+          << "var<workgroup> partials: array<vec4<qlora_acc_t>, 128>;\n";
+      shader.MainFunctionBody()
+          << "let r4_count = uniforms.R / 4u;\n"
+          << "let total_wg = uniforms.M * r4_count;\n"
+          << "if (workgroup_idx >= total_wg) { return; }\n"
+          << "let row = workgroup_idx / r4_count;\n"
+          << "let r4 = workgroup_idx % r4_count;\n"
+          << "let row_base4 = row * (uniforms.K / 4u);\n"
+          << "var acc = vec4<qlora_acc_t>(0);\n"
+          << "let k4_total = uniforms.K / 4u;\n"
+          << "for (var k4 = local_idx; k4 < k4_total; k4 += 128u) {\n"
+          << "  let xv = " << x.GetByOffset("row_base4 + k4") << ";\n"
+          << "  let kb = k4 >> 3u;\n"
+          << "  let scale = vec4<f32>(" << lora_a_scales.GetByOffset("kb * r4_count + r4") << ");\n"
+          << "  let k0 = k4 * 4u;\n"
+          << "  let q0 = vec4<f32>(unpack4xI8(" << lora_a.GetByOffset("k0 * r4_count + r4") << "));\n"
+          << "  let q1 = vec4<f32>(unpack4xI8(" << lora_a.GetByOffset("(k0 + 1u) * r4_count + r4") << "));\n"
+          << "  let q2 = vec4<f32>(unpack4xI8(" << lora_a.GetByOffset("(k0 + 2u) * r4_count + r4") << "));\n"
+          << "  let q3 = vec4<f32>(unpack4xI8(" << lora_a.GetByOffset("(k0 + 3u) * r4_count + r4") << "));\n"
+          << "  acc += qlora_acc_t(xv.x) * vec4<qlora_acc_t>(vec4<output_element_t>(q0 * scale));\n"
+          << "  acc += qlora_acc_t(xv.y) * vec4<qlora_acc_t>(vec4<output_element_t>(q1 * scale));\n"
+          << "  acc += qlora_acc_t(xv.z) * vec4<qlora_acc_t>(vec4<output_element_t>(q2 * scale));\n"
+          << "  acc += qlora_acc_t(xv.w) * vec4<qlora_acc_t>(vec4<output_element_t>(q3 * scale));\n"
+          << "}\n"
+          << "partials[local_idx] = acc;\n"
+          << "workgroupBarrier();\n"
+          << "for (var stride = 64u; stride > 0u; stride >>= 1u) {\n"
+          << "  if (local_idx < stride) {\n"
+          << "    partials[local_idx] += partials[local_idx + stride];\n"
+          << "  }\n"
+          << "  workgroupBarrier();\n"
+          << "}\n"
+          << "if (local_idx == 0u) {\n"
+          << "  " << output.SetByOffset("workgroup_idx", "vec4<output_element_t>(partials[0])") << "\n"
+          << "}\n";
+      return Status::OK();
+    }
+
+    shader.AdditionalImplementation()
+        << "var<workgroup> partials: array<qlora_acc_t, 64>;\n";
+    shader.MainFunctionBody()
+        << "let total = uniforms.M * uniforms.R;\n"
+        << "if (workgroup_idx >= total) { return; }\n"
+        << "let row = workgroup_idx / uniforms.R;\n"
+        << "let col = workgroup_idx % uniforms.R;\n"
+        << "let row_base = row * uniforms.K;\n"
+        << "var acc = qlora_acc_t(0);\n"
+        << "for (var k = local_idx; k < uniforms.K; k += 64u) {\n"
+        << "  let elem_idx = k * uniforms.R + col;\n"
+        << "  let packed = " << lora_a.GetByOffset("elem_idx / 4u") << ";\n"
+        << "  let q = unpack4xI8(packed)[elem_idx % 4u];\n"
+        << "  let scale = f32(" << lora_a_scales.GetByOffset("(k / 32u) * uniforms.R + col") << ");\n"
+        << "  let w = output_element_t(f32(q) * scale);\n"
+        << "  let xv = " << x.GetByOffset("row_base + k") << ";\n"
+        << "  acc += qlora_acc_t(xv) * qlora_acc_t(w);\n"
+        << "}\n"
+        << "partials[local_idx] = acc;\n"
+        << "workgroupBarrier();\n"
+        << "for (var stride = 32u; stride > 0u; stride >>= 1u) {\n"
+        << "  if (local_idx < stride) { partials[local_idx] += partials[local_idx + stride]; }\n"
+        << "  workgroupBarrier();\n"
+        << "}\n"
+        << "if (local_idx == 0u) {\n"
+        << "  " << output.SetByOffset("workgroup_idx", "output_element_t(partials[0])") << "\n"
+        << "}\n";
+    return Status::OK();
+  }
+
+ private:
+  bool acc_f32_;
+  bool vec4_rank_;
+};
+
+// Raw signed INT8 adapter up projection + residual add:
+// Y[m, n] = base[m, n] + sum_r T[m, r] * f_act(f32(B_int8[r, n]) * f32(B_scale[r/32, n])).
+// Handles empty down projection (rank_a == 0) via zero_t=true so 0 * Inf/NaN from B is preserved.
+// When N % 4 == 0, each thread computes 4 contiguous output columns using coalesced vec4 loads
+// of base, B_int8 (1 u32 = 4 signed int8 columns), and B_scale (vec4).
+class RawInt8QLoRAUpAddProgram final : public Program<RawInt8QLoRAUpAddProgram> {
+ public:
+  RawInt8QLoRAUpAddProgram(bool acc_f32, bool zero_t, bool vec4_n)
+      : Program{"RawInt8QLoRAUpAdd"}, acc_f32_(acc_f32), zero_t_(zero_t), vec4_n_(vec4_n) {}
+  ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(RawInt8QLoRAUpAddProgram);
+
+  WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES({"size", ProgramUniformVariableDataType::Uint32},
+                                          {"N", ProgramUniformVariableDataType::Uint32},
+                                          {"R", ProgramUniformVariableDataType::Uint32});
+
+  Status GenerateShaderCode(ShaderHelper& shader) const override {
+    const auto& base = shader.AddInput("base");
+    const ShaderVariableHelper* lora_t = zero_t_ ? nullptr : &shader.AddInput("lora_t");
+    const auto& lora_b = shader.AddInput("lora_b");
+    const auto& lora_b_scales = shader.AddInput("lora_b_scales");
+    const auto& output = shader.AddOutput("output", ShaderUsage::UseElementTypeAlias);
+
+    shader.AdditionalImplementation()
+        << "alias qlora_acc_t = " << (acc_f32_ ? "f32" : "output_element_t") << ";\n";
+
+    if (vec4_n_) {
+      shader.MainFunctionBody()
+          << "if (global_idx >= uniforms.size) { return; }\n"
+          << "let n4 = uniforms.N / 4u;\n"
+          << "let row = global_idx / n4;\n"
+          << "let col4 = global_idx % n4;\n"
+          << "var delta = vec4<qlora_acc_t>(0);\n"
+          << "let r_blocks = (uniforms.R + 31u) / 32u;\n"
+          << "for (var rb = 0u; rb < r_blocks; rb++) {\n"
+          << "  let scale = vec4<f32>(" << lora_b_scales.GetByOffset("rb * n4 + col4") << ");\n"
+          << "  let r_end = min(uniforms.R, (rb + 1u) * 32u);\n"
+          << "  for (var r = rb * 32u; r < r_end; r++) {\n"
+          << "    let q = vec4<f32>(unpack4xI8(" << lora_b.GetByOffset("r * n4 + col4") << "));\n"
+          << "    let w = vec4<output_element_t>(q * scale);\n"
+          << "    let tv = " << (zero_t_ ? "output_element_t(0)" : lora_t->GetByOffset("row * uniforms.R + r")) << ";\n"
+          << "    delta += qlora_acc_t(tv) * vec4<qlora_acc_t>(w);\n"
+          << "  }\n"
+          << "}\n"
+          << output.SetByOffset("global_idx", base.GetByOffset("global_idx") + " + vec4<output_element_t>(delta)") << "\n";
+      return Status::OK();
+    }
+
+    shader.MainFunctionBody()
+        << "if (global_idx >= uniforms.size) { return; }\n"
+        << "let row = global_idx / uniforms.N;\n"
+        << "let col = global_idx % uniforms.N;\n"
+        << "var delta = qlora_acc_t(0);\n"
+        << "for (var r = 0u; r < uniforms.R; r++) {\n"
+        << "  let elem_idx = r * uniforms.N + col;\n"
+        << "  let packed = " << lora_b.GetByOffset("elem_idx / 4u") << ";\n"
+        << "  let q = unpack4xI8(packed)[elem_idx % 4u];\n"
+        << "  let scale = f32(" << lora_b_scales.GetByOffset("(r / 32u) * uniforms.N + col") << ");\n"
+        << "  let w = output_element_t(f32(q) * scale);\n"
+        << "  let tv = " << (zero_t_ ? "output_element_t(0)" : lora_t->GetByOffset("row * uniforms.R + r")) << ";\n"
+        << "  delta += qlora_acc_t(tv) * qlora_acc_t(w);\n"
+        << "}\n"
+        << output.SetByOffset("global_idx", base.GetByOffset("global_idx") + " + output_element_t(delta)") << "\n";
+    return Status::OK();
+  }
+
+ private:
+  bool acc_f32_;
+  bool zero_t_;
+  bool vec4_n_;
+};
+
+Status ApplyRawInt8QLoRA(const Tensor* x, const Tensor* w, const Tensor* s,
+                         const Tensor* aq, const Tensor* as, const Tensor* bq, const Tensor* bs,
+                         int64_t k, int64_t n, int64_t accuracy_level,
+                         onnxruntime::webgpu::ComputeContext& context, Tensor* y) {
+  const int64_t rank_a = aq->Shape()[1];
+  const int64_t rank_b = bq->Shape()[0];
+  if (y->Shape().Size() == 0) return Status::OK();
+  ORT_RETURN_IF_NOT(rank_a == 0 || rank_b == 0 || rank_a == rank_b,
+                    "Mismatched raw int8 LoRA A and B ranks.");
+  if (rank_b == 0) {
+    return ApplyMatMulNBits(x, w, s, nullptr, nullptr, k, n, 32, accuracy_level, 4, context, y);
+  }
+  const int64_t r_blocks = (rank_b + 31) / 32;
+  ORT_RETURN_IF_NOT((rank_a == 0 || (as != nullptr && as->Shape() == TensorShape({k / 32, rank_a}))) &&
+                        bs != nullptr && bs->Shape() == TensorShape({r_blocks, n}),
+                    "Invalid raw int8 adapter scales shape.");
+
+  auto base = context.CreateGPUTensor(y->DataType(), y->Shape());
+  ORT_RETURN_IF_ERROR(ApplyMatMulNBits(x, w, s, nullptr, nullptr, k, n, 32, accuracy_level, 4, context, &base));
+
+  const bool acc_f32 = context.EnableMatmulFp32Accumulation();
+  const uint32_t total_rows = SafeInt<uint32_t>(x->Shape().Size() / k);
+  const uint32_t k_u32 = SafeInt<uint32_t>(k);
+  const uint32_t n_u32 = SafeInt<uint32_t>(n);
+  const uint32_t rank_u32 = SafeInt<uint32_t>(rank_b);
+  std::optional<Tensor> t_storage;
+  if (rank_a != 0) {
+    auto t_shape = x->Shape().AsShapeVector();
+    t_shape.back() = rank_b;
+    t_storage.emplace(context.CreateGPUTensor(x->DataType(), TensorShape(t_shape)));
+
+    const bool vec4_rank = (rank_b % 4 == 0);
+    RawInt8QLoRADownProgram down_program(acc_f32, vec4_rank);
+    if (vec4_rank) {
+      const uint32_t r4_count = rank_u32 / 4u;
+      const uint32_t dispatch_wg = SafeInt<uint32_t>(total_rows) * r4_count;
+      down_program
+          .AddInputs({{x, ProgramTensorMetadataDependency::Type, ProgramInput::Flatten, 4},
+                      {aq, ProgramTensorMetadataDependency::Type, ProgramInput::Flatten, 4},
+                      {as, ProgramTensorMetadataDependency::Type, ProgramInput::Flatten, 4}})
+          .AddOutput({&*t_storage, ProgramTensorMetadataDependency::Type, ProgramOutput::Flatten, 4})
+          .AddUniformVariables({{total_rows}, {k_u32}, {rank_u32}})
+          .SetWorkgroupSize(128)
+          .SetDispatchGroupSize(dispatch_wg)
+          .CacheHint(acc_f32, vec4_rank);
+    } else {
+      const uint32_t dispatch_wg = SafeInt<uint32_t>(total_rows) * rank_u32;
+      down_program
+          .AddInputs({{x, ProgramTensorMetadataDependency::Type, ProgramInput::Flatten},
+                      {aq, ProgramTensorMetadataDependency::Type, ProgramInput::Flatten, 4},
+                      {as, ProgramTensorMetadataDependency::Type, ProgramInput::Flatten}})
+          .AddOutput({&*t_storage, ProgramTensorMetadataDependency::Type, ProgramOutput::Flatten})
+          .AddUniformVariables({{total_rows}, {k_u32}, {rank_u32}})
+          .SetWorkgroupSize(64)
+          .SetDispatchGroupSize(dispatch_wg)
+          .CacheHint(acc_f32, vec4_rank);
+    }
+    ORT_RETURN_IF_ERROR(context.RunProgram(down_program));
+  }
+
+  const bool vec4_n = (n % 4 == 0);
+  const uint32_t out_size = SafeInt<uint32_t>(y->Shape().Size());
+  const uint32_t work_items = vec4_n ? (out_size / 4u) : out_size;
+  RawInt8QLoRAUpAddProgram up_program(acc_f32, rank_a == 0, vec4_n);
+  up_program.AddInput({&base, ProgramTensorMetadataDependency::Type, ProgramInput::Flatten, vec4_n ? 4 : 1});
+  if (rank_a != 0) {
+    up_program.AddInput({&*t_storage, ProgramTensorMetadataDependency::Type, ProgramInput::Flatten});
+  }
+  up_program
+      .AddInputs({{bq, ProgramTensorMetadataDependency::Type, ProgramInput::Flatten, 4},
+                  {bs, ProgramTensorMetadataDependency::Type, ProgramInput::Flatten, vec4_n ? 4 : 1}})
+      .AddOutput({y, ProgramTensorMetadataDependency::Type, ProgramOutput::Flatten, vec4_n ? 4 : 1})
+      .AddUniformVariables({{work_items}, {n_u32}, {rank_u32}})
+      .SetWorkgroupSize(64)
+      .SetDispatchGroupSize(CeilDiv(work_items, 64u))
+      .CacheHint(acc_f32, rank_a == 0, vec4_n);
+  return context.RunProgram(up_program);
+}
+
 }  // namespace
 
 Status ApplyMultiQLoRADown(onnxruntime::webgpu::ComputeContext& context,
@@ -215,9 +468,22 @@ Status ValidateQLoRABaseWeights(const Tensor* w, const Tensor* scales, int64_t k
   return Status::OK();
 }
 
+bool IsQLoRARawInt8Adapters(const Tensor* aq, const Tensor* bq) {
+  return aq != nullptr && bq != nullptr && aq->IsDataType<int8_t>() && bq->IsDataType<int8_t>();
+}
+
 Status ValidateQLoRAPackedAdapters(const Tensor* aq, const Tensor* bq, int64_t k, int64_t n) {
-  ORT_RETURN_IF_NOT(aq != nullptr && bq != nullptr &&
-                        aq->Shape().NumDimensions() == 3 && bq->Shape().NumDimensions() == 3,
+  ORT_RETURN_IF_NOT(aq != nullptr && bq != nullptr, "Missing quantized LoRA weight inputs.");
+  if (aq->IsDataType<int8_t>() || bq->IsDataType<int8_t>()) {
+    ORT_RETURN_IF_NOT(aq->IsDataType<int8_t>() && bq->IsDataType<int8_t>(),
+                      "Raw int8 LoRA requires both lora_A and lora_B to be int8.");
+    ORT_RETURN_IF_NOT(aq->Shape().NumDimensions() == 2 && bq->Shape().NumDimensions() == 2,
+                      "Invalid raw int8 LoRA input ranks.");
+    ORT_RETURN_IF_NOT(aq->Shape()[0] == k && bq->Shape()[1] == n && aq->Shape()[1] >= 0 && bq->Shape()[0] >= 0,
+                      "Invalid raw int8 adapter dimensions.");
+    return Status::OK();
+  }
+  ORT_RETURN_IF_NOT(aq->Shape().NumDimensions() == 3 && bq->Shape().NumDimensions() == 3,
                     "Invalid quantized LoRA input ranks.");
   const auto rank_a = aq->Shape()[0];
   const auto blocks_b = bq->Shape()[1];
@@ -268,6 +534,12 @@ class MatMulNBitsQLoRA final : public WebGpuKernel {
     ORT_RETURN_IF_NOT(x->Shape().NumDimensions() >= 2, "WebGPU MatMulNBitsQLoRA requires X rank at least two.");
     ORT_RETURN_IF_ERROR(ValidateQLoRABaseWeights(w, s, k, n));
     ORT_RETURN_IF_ERROR(ValidateQLoRAPackedAdapters(aq, bq, k, n));
+    if (IsQLoRARawInt8Adapters(aq, bq)) {
+      return ApplyRawInt8QLoRA(x, w, s, aq, as, bq, bs, k, n, accuracy_level, context, y);
+    }
+    ORT_RETURN_IF_NOT(as != nullptr && bs != nullptr &&
+                          as->DataType() == x->DataType() && bs->DataType() == x->DataType(),
+                      "WebGPU packed uint8 MatMulNBitsQLoRA requires adapter scales to match X data type.");
     // TODO: Support arbitrary adapter ranks with a rank uniform, per-block up scales,
     // and vector-tail handling while preserving rank-32 performance.
     const auto rank_a = aq->Shape()[0];
@@ -422,7 +694,10 @@ Status ApplyMatMulNBitsQLoRAUpWithT(const Tensor* x, const Tensor* w, const Tens
 ONNX_OPERATOR_KERNEL_EX(MatMulNBitsQLoRA, kMSDomain, 1, kWebGpuExecutionProvider,
                         (*KernelDefBuilder::Create())
                             .TypeConstraint("T", WebGpuSupportedFloatTypes())
-                            .TypeConstraint("TQ", DataTypeImpl::GetTensorType<uint8_t>()),
+                            .TypeConstraint("TQ", DataTypeImpl::GetTensorType<uint8_t>())
+                            .TypeConstraint("TA", {DataTypeImpl::GetTensorType<uint8_t>(),
+                                                   DataTypeImpl::GetTensorType<int8_t>()})
+                            .TypeConstraint("TS", WebGpuSupportedFloatTypes()),
                         MatMulNBitsQLoRA);
 
 }  // namespace onnxruntime::contrib::webgpu

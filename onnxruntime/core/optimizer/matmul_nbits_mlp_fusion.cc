@@ -169,10 +169,22 @@ bool ValidateMatMulNBitsPair(const Graph& graph,
   const int64_t up_block_size = GetIntAttr(up_matmul, "block_size", -1, true);
   const int64_t gate_accuracy_level = GetIntAttr(gate_matmul, "accuracy_level", 0);
   const int64_t up_accuracy_level = GetIntAttr(up_matmul, "accuracy_level", 0);
-  if (gate_matmul.OpType() == "MatMulNBitsQLoRA" &&
-      (GetIntAttr(gate_matmul, "lora_bits", 8) != GetIntAttr(up_matmul, "lora_bits", 8) ||
-       GetIntAttr(gate_matmul, "lora_block_size", 32) != GetIntAttr(up_matmul, "lora_block_size", 32))) {
-    return false;
+  if (gate_matmul.OpType() == "MatMulNBitsQLoRA") {
+    const auto elem_type = [](const Node& n, size_t idx) -> int32_t {
+      if (idx >= n.InputDefs().size() || n.InputDefs()[idx] == nullptr) {
+        return ONNX_NAMESPACE::TensorProto::UNDEFINED;
+      }
+      const auto* t = n.InputDefs()[idx]->TypeAsProto();
+      return (t && t->has_tensor_type()) ? t->tensor_type().elem_type() : ONNX_NAMESPACE::TensorProto::UNDEFINED;
+    };
+    const int32_t gate_ta = elem_type(gate_matmul, 3);
+    const int32_t gate_ts = elem_type(gate_matmul, 4);
+    if (GetIntAttr(gate_matmul, "lora_bits", 8) != GetIntAttr(up_matmul, "lora_bits", 8) ||
+        GetIntAttr(gate_matmul, "lora_block_size", 32) != GetIntAttr(up_matmul, "lora_block_size", 32) ||
+        gate_ta == ONNX_NAMESPACE::TensorProto::UNDEFINED || gate_ts == ONNX_NAMESPACE::TensorProto::UNDEFINED ||
+        gate_ta != elem_type(up_matmul, 3) || gate_ts != elem_type(up_matmul, 4)) {
+      return false;
+    }
   }
 
   // Fusion intentionally narrower than the kernel: although the MatMulNBitsMlp

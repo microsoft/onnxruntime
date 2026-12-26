@@ -666,7 +666,13 @@ class MatMulNBitsQLoRAMlp final : public MatMulNBitsMlp {
     DP4AQuantizedInput shared_quantized_x{m > 1};
     bool down_projections_applied = false;
     // Keep decode-sized M on the default path; the batched subgroup path is slower there.
-    if (ShouldBatchQLoRADownForPrefill(context, *projection_input, m) &&
+    const bool packed_mlp_scales_match =
+        !IsQLoRARawInt8Adapters(context.Input<Tensor>(9), gate_lora_b) &&
+        context.Input<Tensor>(10)->DataType() == a->DataType() &&
+        context.Input<Tensor>(12)->DataType() == a->DataType() &&
+        context.Input<Tensor>(14)->DataType() == a->DataType() &&
+        context.Input<Tensor>(16)->DataType() == a->DataType();
+    if (packed_mlp_scales_match && ShouldBatchQLoRADownForPrefill(context, *projection_input, m) &&
         K_ % 32 == 0 && accuracy_level_ == 4 &&
         N_ % 16 == 0 &&
         gate_lora_b->Shape().Size() != 0 && up_lora_b->Shape().Size() != 0 &&
@@ -750,7 +756,9 @@ ONNX_OPERATOR_KERNEL_EX(
     MatMulNBitsQLoRAMlp, kMSDomain, 1, kWebGpuExecutionProvider,
     (*KernelDefBuilder::Create())
         .TypeConstraint("T1", WebGpuSupportedFloatTypes())
-        .TypeConstraint("T2", DataTypeImpl::GetTensorType<uint8_t>()),
+        .TypeConstraint("T2", DataTypeImpl::GetTensorType<uint8_t>())
+        .TypeConstraint("TA", {DataTypeImpl::GetTensorType<uint8_t>(), DataTypeImpl::GetTensorType<int8_t>()})
+        .TypeConstraint("TS", WebGpuSupportedFloatTypes()),
     MatMulNBitsQLoRAMlp);
 
 }  // namespace webgpu

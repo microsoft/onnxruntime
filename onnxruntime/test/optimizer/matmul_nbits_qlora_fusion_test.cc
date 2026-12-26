@@ -541,5 +541,161 @@ TEST_F(GraphTransformationTests, MatMulNBitsQLoRAFusionRejectsInvalidDefaultRank
       [](const Graph& g) { return CheckQLoRACount(g, 0); }));
 }
 
+TEST_F(GraphTransformationTests, MatMulNBitsQLoRAFusionRawInt8DequantizeLinear) {
+  if (!DefaultWebGpuExecutionProvider()) GTEST_SKIP() << "WebGPU unavailable.";
+  const int64_t m = 1, k = 64, n = 128, rank = 32;
+  Model model("Raw int8 QLoRA", false, ModelMetaData(), PathString(), IOnnxRuntimeOpSchemaRegistryList(),
+              {{kOnnxDomain, 21}, {kMSDomain, 1}}, {}, *logger_);
+  auto& graph = model.MainGraph();
+  ModelTestBuilder builder(graph);
+  auto* x = builder.MakeInput<MLFloat16>({1, m, k}, MLFloat16(-0.5f), MLFloat16(0.5f));
+  auto* w = builder.MakeInitializer<uint8_t>({n, k / 32, 16}, uint8_t{0}, uint8_t{255});
+  auto* s = builder.MakeInitializer<MLFloat16>({n, k / 32}, MLFloat16(0.03125f), MLFloat16(0.0625f));
+  auto* a_w = builder.MakeInput<int8_t>({k, rank}, int8_t{-40}, int8_t{40});
+  auto* a_s = builder.MakeInput<float>({k / 32, rank}, 0.002f, 0.005f);
+  auto* b_w = builder.MakeInput<int8_t>({rank, n}, int8_t{-40}, int8_t{40});
+  auto* b_s = builder.MakeInput<float>({rank / 32, n}, 0.002f, 0.005f);
+  for (auto* arg : {a_w, a_s, b_w, b_s}) {
+    ONNX_NAMESPACE::TensorProto init;
+    init.set_name(arg->Name());
+    init.set_data_type(arg->TypeAsProto()->tensor_type().elem_type());
+    const bool is_a = (arg == a_w || arg == a_s);
+    const auto& shape = *arg->Shape();
+    init.add_dims(is_a ? shape.dim(0).dim_value() : 0);
+    init.add_dims(is_a ? 0 : shape.dim(1).dim_value());
+    graph.AddInitializedTensor(init);
+    auto dyn = shape;
+    dyn.mutable_dim(is_a ? 1 : 0)->Clear();
+    arg->SetShape(dyn);
+  }
+  graph.SetInputs({x, a_w, a_s, b_w, b_s});
+  auto* base = builder.MakeIntermediate<MLFloat16>(std::vector<int64_t>{1, m, n});
+  auto* dq_a_out = builder.MakeIntermediate<float>(std::vector<int64_t>{k, rank});
+  auto* cast_a_out = builder.MakeIntermediate<MLFloat16>(std::vector<int64_t>{k, rank});
+  auto* down_out = builder.MakeIntermediate<MLFloat16>(std::vector<int64_t>{1, m, rank});
+  auto* dq_b_out = builder.MakeIntermediate<float>(std::vector<int64_t>{rank, n});
+  auto* cast_b_out = builder.MakeIntermediate<MLFloat16>(std::vector<int64_t>{rank, n});
+  auto* up_out = builder.MakeIntermediate<MLFloat16>(std::vector<int64_t>{1, m, n});
+  auto* y = builder.MakeOutput<MLFloat16>(std::vector<int64_t>{1, m, n});
+
+  auto& base_node = builder.AddNode("MatMulNBits", {x, w, s}, {base}, kMSDomain);
+  base_node.AddAttribute("K", k);
+  base_node.AddAttribute("N", n);
+  base_node.AddAttribute("bits", int64_t{4});
+  base_node.AddAttribute("block_size", int64_t{32});
+  base_node.AddAttribute("accuracy_level", int64_t{4});
+  base_node.SetExecutionProviderType(kWebGpuExecutionProvider);
+
+  auto& dq_a = builder.AddNode("DequantizeLinear", {a_w, a_s}, {dq_a_out});
+  dq_a.AddAttribute("axis", int64_t{0});
+  dq_a.AddAttribute("block_size", int64_t{32});
+  dq_a.SetExecutionProviderType(kWebGpuExecutionProvider);
+  auto& cast_a = builder.AddNode("Cast", {dq_a_out}, {cast_a_out});
+  cast_a.AddAttribute("to", static_cast<int64_t>(ONNX_NAMESPACE::TensorProto::FLOAT16));
+  cast_a.SetExecutionProviderType(kWebGpuExecutionProvider);
+  builder.AddNode("MatMul", {x, cast_a_out}, {down_out}).SetExecutionProviderType(kWebGpuExecutionProvider);
+
+  auto& dq_b = builder.AddNode("DequantizeLinear", {b_w, b_s}, {dq_b_out});
+  dq_b.AddAttribute("axis", int64_t{0});
+  dq_b.AddAttribute("block_size", int64_t{32});
+  dq_b.SetExecutionProviderType(kWebGpuExecutionProvider);
+  auto& cast_b = builder.AddNode("Cast", {dq_b_out}, {cast_b_out});
+  cast_b.AddAttribute("to", static_cast<int64_t>(ONNX_NAMESPACE::TensorProto::FLOAT16));
+  cast_b.SetExecutionProviderType(kWebGpuExecutionProvider);
+  builder.AddNode("MatMul", {down_out, cast_b_out}, {up_out}).SetExecutionProviderType(kWebGpuExecutionProvider);
+  builder.AddNode("Add", {base, up_out}, {y}).SetExecutionProviderType(kWebGpuExecutionProvider);
+  builder.SetGraphOutputs();
+  ASSERT_STATUS_OK(graph.Resolve());
+
+  const std::string data = model.ToProto().SerializeAsString();
+  std::vector<OrtValue> expected_off, expected_on;
+  for (bool fused : {false, true}) {
+    SCOPED_TRACE(fused);
+    SessionOptions options;
+    options.graph_optimization_level = TransformerLevel::Level2;
+    if (!fused) {
+      ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableSpecifiedOptimizers,
+                                                             "MatMulNBitsQLoRAFusion"));
+    }
+    ASSERT_STATUS_OK(options.config_options.AddConfigEntry("session.disable_cpu_ep_fallback", "1"));
+    InferenceSessionWrapper session(options, GetEnvironment());
+    ASSERT_STATUS_OK(session.RegisterExecutionProvider(DefaultWebGpuExecutionProvider()));
+    ASSERT_STATUS_OK(session.Load(data.data(), static_cast<int>(data.size())));
+    ASSERT_STATUS_OK(session.Initialize());
+    ASSERT_STATUS_OK(CheckQLoRACount(session.GetGraph(), fused ? 1 : 0));
+
+    // Adapter off (only x fed; overridable empty defaults used).
+    NameMLValMap feeds_off{{x->Name(), builder.feeds_.at(x->Name())}};
+    std::vector<OrtValue> out_off;
+    ASSERT_STATUS_OK(session.Run(RunOptions{}, feeds_off, builder.output_names_, &out_off));
+    if (!fused) {
+      expected_off = std::move(out_off);
+    } else {
+      auto cmp = CompareOrtValue(out_off[0], expected_off[0], 0.0, 0.0, false);
+      EXPECT_EQ(cmp.first, COMPARE_RESULT::SUCCESS) << cmp.second;
+    }
+
+    // Adapter on (all 4 adapter inputs fed).
+    std::vector<OrtValue> out_on;
+    ASSERT_STATUS_OK(session.Run(RunOptions{}, builder.feeds_, builder.output_names_, &out_on));
+    if (!fused) {
+      expected_on = std::move(out_on);
+    } else {
+      auto cmp = CompareOrtValue(out_on[0], expected_on[0], 1e-2, 1e-2, false);
+      EXPECT_EQ(cmp.first, COMPARE_RESULT::SUCCESS) << cmp.second;
+    }
+  }
+}
+
+TEST_F(GraphTransformationTests, MatMulNBitsQLoRAFusionSkipsWideningFp16DequantizeCastToFp32) {
+  const int64_t m = 1, k = 64, n = 128, rank = 32;
+  auto build = [&](ModelTestBuilder& builder) {
+    auto* x = builder.MakeInput<float>({1, m, k}, -0.5f, 0.5f);
+    auto* w = builder.MakeInitializer<uint8_t>({n, k / 32, 16}, uint8_t{0}, uint8_t{255});
+    auto* s = builder.MakeInitializer<float>({n, k / 32}, 0.03125f, 0.0625f);
+    auto* a_w = builder.MakeInput<int8_t>({k, rank}, int8_t{-40}, int8_t{40});
+    auto* a_s = builder.MakeInput<MLFloat16>({k / 32, rank}, MLFloat16(0.05f), MLFloat16(0.1f));
+    auto* b_w = builder.MakeInput<int8_t>({rank, n}, int8_t{-40}, int8_t{40});
+    auto* b_s = builder.MakeInput<MLFloat16>({rank / 32, n}, MLFloat16(0.05f), MLFloat16(0.1f));
+    auto* base = builder.MakeIntermediate<float>(std::vector<int64_t>{1, m, n});
+    auto* dq_a_out = builder.MakeIntermediate<MLFloat16>(std::vector<int64_t>{k, rank});
+    auto* cast_a_out = builder.MakeIntermediate<float>(std::vector<int64_t>{k, rank});
+    auto* down_out = builder.MakeIntermediate<float>(std::vector<int64_t>{1, m, rank});
+    auto* dq_b_out = builder.MakeIntermediate<MLFloat16>(std::vector<int64_t>{rank, n});
+    auto* cast_b_out = builder.MakeIntermediate<float>(std::vector<int64_t>{rank, n});
+    auto* up_out = builder.MakeIntermediate<float>(std::vector<int64_t>{1, m, n});
+    auto* y = builder.MakeOutput<float>(std::vector<int64_t>{1, m, n});
+
+    auto& base_node = builder.AddNode("MatMulNBits", {x, w, s}, {base}, kMSDomain);
+    base_node.AddAttribute("K", k);
+    base_node.AddAttribute("N", n);
+    base_node.AddAttribute("bits", int64_t{4});
+    base_node.AddAttribute("block_size", int64_t{32});
+    base_node.SetExecutionProviderType(kWebGpuExecutionProvider);
+
+    auto& dq_a = builder.AddNode("DequantizeLinear", {a_w, a_s}, {dq_a_out});
+    dq_a.AddAttribute("axis", int64_t{0});
+    dq_a.AddAttribute("block_size", int64_t{32});
+    dq_a.SetExecutionProviderType(kWebGpuExecutionProvider);
+    auto& cast_a = builder.AddNode("Cast", {dq_a_out}, {cast_a_out});
+    cast_a.AddAttribute("to", static_cast<int64_t>(ONNX_NAMESPACE::TensorProto::FLOAT));
+    cast_a.SetExecutionProviderType(kWebGpuExecutionProvider);
+    builder.AddNode("MatMul", {x, cast_a_out}, {down_out}).SetExecutionProviderType(kWebGpuExecutionProvider);
+
+    auto& dq_b = builder.AddNode("DequantizeLinear", {b_w, b_s}, {dq_b_out});
+    dq_b.AddAttribute("axis", int64_t{0});
+    dq_b.AddAttribute("block_size", int64_t{32});
+    dq_b.SetExecutionProviderType(kWebGpuExecutionProvider);
+    auto& cast_b = builder.AddNode("Cast", {dq_b_out}, {cast_b_out});
+    cast_b.AddAttribute("to", static_cast<int64_t>(ONNX_NAMESPACE::TensorProto::FLOAT));
+    cast_b.SetExecutionProviderType(kWebGpuExecutionProvider);
+    builder.AddNode("MatMul", {down_out, cast_b_out}, {up_out}).SetExecutionProviderType(kWebGpuExecutionProvider);
+    builder.AddNode("Add", {base, up_out}, {y}).SetExecutionProviderType(kWebGpuExecutionProvider);
+  };
+  ASSERT_STATUS_OK(TestGraphTransformer(
+      build, 21, *logger_, std::make_unique<MatMulNBitsQLoRAFusion>(), TransformerLevel::Level2, 1, nullptr,
+      [](const Graph& g) { return CheckQLoRACount(g, 0); }));
+}
+
 #endif
 }  // namespace onnxruntime::test
