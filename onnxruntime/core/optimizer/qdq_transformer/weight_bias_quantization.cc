@@ -3,6 +3,10 @@
 
 #include "core/optimizer/qdq_transformer/weight_bias_quantization.h"
 
+#include <cmath>
+#include <limits>
+#include <optional>
+
 #include "core/common/common.h"
 #include "core/providers/common.h"
 #include "core/util/qmath.h"
@@ -45,6 +49,53 @@ static bool IsNoBranchPathToQuantizeLinear(const Node& node, const Graph& graph)
     }
     current = consumer;
   }
+}
+
+static bool CanQuantizeFloatBias(const Graph& graph, const NodeArg& bias_arg, const NodeArg& input_scale_arg,
+                                 const NodeArg* weight_scale_arg, float calculated_weight_scale) {
+  const auto* bias_proto = graph.GetConstantInitializer(bias_arg.Name(), true);
+  const auto* input_scale_proto = graph.GetConstantInitializer(input_scale_arg.Name(), true);
+  if (!bias_proto || !input_scale_proto || input_scale_proto->data_type() != ONNX_NAMESPACE::TensorProto_DataType_FLOAT) {
+    return false;
+  }
+
+  const Initializer bias(graph, *bias_proto, graph.ModelPath(), true);
+  const Initializer input_scale(graph, *input_scale_proto, graph.ModelPath(), true);
+  if (input_scale.size() != 1) {
+    return false;
+  }
+
+  gsl::span<const float> weight_scales{&calculated_weight_scale, 1};
+  std::optional<Initializer> weight_scale;
+  if (weight_scale_arg) {
+    const auto* proto = graph.GetConstantInitializer(weight_scale_arg->Name(), true);
+    if (!proto || proto->data_type() != ONNX_NAMESPACE::TensorProto_DataType_FLOAT) {
+      return false;
+    }
+
+    weight_scale.emplace(graph, *proto, graph.ModelPath(), true);
+    weight_scales = weight_scale->DataAsSpan<float>();
+  }
+
+  const auto bias_values = bias.DataAsSpan<float>();
+  if (weight_scales.size() != 1 && weight_scales.size() != bias_values.size()) {
+    return false;
+  }
+
+  for (size_t i = 0; i < bias_values.size(); ++i) {
+    // Match the float32 Mul, Div and Round before checking the Cast's range in double.
+    const float scale = input_scale.data<float>()[0] * weight_scales[weight_scales.size() == 1 ? 0 : i];
+    if (!(scale > 0.0f) || !std::isfinite(scale)) {
+      return false;
+    }
+
+    const double rounded = RoundHalfToEven(bias_values[i] / scale);
+    if (!(rounded >= std::numeric_limits<int32_t>::min() && rounded <= std::numeric_limits<int32_t>::max())) {
+      return false;
+    }
+  }
+
+  return true;
 }
 
 Status WeightBiasQuantization::ApplyImpl(Graph& graph, bool& modified, int graph_level,
@@ -94,10 +145,11 @@ Status WeightBiasQuantization::ApplyImpl(Graph& graph, bool& modified, int graph
       continue;
     }
 
+    const auto* bias_proto = bias_arg ? graph.GetInitializer(bias_arg->Name(), true) : nullptr;
     int64_t bias_size = -1;
     if (bias_arg) {
       auto bias_shape = bias_arg->Shape();
-      if (!graph_utils::IsInitializer(graph, bias_arg->Name(), true) || !bias_shape || bias_shape->dim_size() != 1) {
+      if (!bias_proto || !bias_shape || bias_shape->dim_size() != 1) {
         continue;
       }
 
@@ -158,17 +210,25 @@ Status WeightBiasQuantization::ApplyImpl(Graph& graph, bool& modified, int graph
       }
     }
 
-    NodeArg* weight_scale_arg = nullptr;
+    NodeArg* weight_scale_arg = dq_1 ? dq_1->MutableInputDefs()[1] : nullptr;
+    float scale = 0.0f;
+    int8_t zp = 0;
     if (!dq_1) {
       Initializer initializer(graph, *weight_proto, graph.ModelPath());
       const float* weight_data = initializer.data<float>();
 
       // Quantize float32 weight to int8_t (per-tensor, symmetric).
       // int8_t quantization of input[1] works with input[0] of all types.
-      float scale;
-      int8_t zp;
       GetQuantizationParameter(weight_data, static_cast<int64_t>(initializer.size()), scale, zp, nullptr);
+    }
 
+    // Keep the float bias when the int32 rewrite cannot be proven safe.
+    if (bias_proto && bias_proto->data_type() == ONNX_NAMESPACE::TensorProto_DataType_FLOAT &&
+        !CanQuantizeFloatBias(graph, *bias_arg, *dq_0.InputDefs()[1], weight_scale_arg, scale)) {
+      continue;
+    }
+
+    if (!dq_1) {
       // Weight scale initializer.
       ONNX_NAMESPACE::TensorProto weight_scale_proto;
       weight_scale_proto.set_name(graph.GenerateNodeArgName(node.Name() + "_weight_scale"));
@@ -202,8 +262,6 @@ Status WeightBiasQuantization::ApplyImpl(Graph& graph, bool& modified, int graph
       graph.AddEdge(weight_q_node.Index(), weight_dq_node.Index(), 0, 0);
       node.MutableInputDefs()[1] = &weight_dq_arg;
       graph.AddEdge(weight_dq_node.Index(), node.Index(), 0, 1);
-    } else {
-      weight_scale_arg = dq_1->MutableInputDefs()[1];
     }
 
     if (bias_size != -1) {
