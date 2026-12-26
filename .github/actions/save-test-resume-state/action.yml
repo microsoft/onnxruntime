@@ -1,0 +1,56 @@
+name: Save Test Resume State
+description: >-
+  Upload test-resume-state.json for the current attempt so a subsequent "Re-run failed jobs" attempt
+  can skip passed tests and rerun only failed cases.
+inputs:
+  job_key:
+    description: Stable identifier for the test job / matrix leg (must match restore-test-resume-state).
+    required: true
+  state_file:
+    description: Path to test-resume-state.json produced by the test job.
+    required: true
+  retention_days:
+    description: Artifact retention period in days.
+    required: false
+    default: "3"
+runs:
+  using: composite
+  steps:
+    - name: Prepare resume state artifact metadata
+      id: meta
+      shell: python
+      env:
+        JOB_KEY: ${{ inputs.job_key }}
+        RUN_ATTEMPT: ${{ github.run_attempt }}
+        STATE_FILE: ${{ inputs.state_file }}
+      run: |
+        import os
+        import re
+        from pathlib import Path
+
+        state_file = Path(os.environ["STATE_FILE"].replace("\\", "/"))
+        if state_file.is_file():
+            safe_key = re.sub(r"[^A-Za-z0-9._-]", "-", os.environ["JOB_KEY"])
+            exists = "true"
+            state_file_out = state_file.as_posix()
+            artifact_name = f"test-resume-{safe_key}-attempt-{os.environ['RUN_ATTEMPT'].strip()}"
+        else:
+            exists = "false"
+            state_file_out = ""
+            artifact_name = ""
+            print(f"No test resume state file found at {state_file}; skipping upload.")
+
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+            f.write(f"exists={exists}\n")
+            f.write(f"state_file={state_file_out}\n")
+            f.write(f"artifact_name={artifact_name}\n")
+
+    - name: Upload resume state artifact
+      if: steps.meta.outputs.exists == 'true'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ steps.meta.outputs.artifact_name }}
+        path: ${{ steps.meta.outputs.state_file }}
+        retention-days: ${{ inputs.retention_days }}
+        if-no-files-found: ignore
+        overwrite: true

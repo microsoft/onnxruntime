@@ -242,6 +242,20 @@ def add_testing_args(parser: argparse.ArgumentParser) -> None:
         type=int,
         help="Max CTest parallel jobs. Defaults to --parallel. Optional value 0 uses num CPUs.",
     )
+    parser.add_argument(
+        "--test_resume_state_file",
+        default=None,
+        help=(
+            "Path to a JSON file storing cross-attempt test resume state. "
+            "When set, already-passed CTest/Node.js tests from a prior attempt of the same CI run are skipped "
+            "and failed GoogleTest/onnx_test_runner/Mocha cases are retried selectively."
+        ),
+    )
+    parser.add_argument(
+        "--test_resume_job_key",
+        default="",
+        help="Stable CI job/matrix identifier bound to --test_resume_state_file.",
+    )
     parser.add_argument("--enable_transformers_tool_test", action="store_true", help="Enable transformers tool test.")
     parser.add_argument("--build_micro_benchmarks", action="store_true", help="Build ONNXRuntime micro-benchmarks.")
     parser.add_argument("--code_coverage", action="store_true", help="Generate code coverage report (Android only).")

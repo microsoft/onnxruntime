@@ -238,6 +238,12 @@ jobs:
         shell: pwsh
         run: nvidia-smi
 
+      - name: Restore test resume state
+        uses: ./.github/actions/restore-test-resume-state
+        with:
+          job_key: webgpu_test_x64_RelWithDebInfo_${{ matrix.vcpkg_option }}
+          state_file: ${{ runner.temp }}/test-resume/test-resume-state.json
+
       - name: Run tests
         shell: pwsh
         run: |
@@ -253,10 +259,19 @@ jobs:
             --build_dir ${{ github.workspace }} `
             --test `
             --enable_onnx_tests `
-            --build_nodejs
+            --build_nodejs `
+            --test_resume_state_file "${{ runner.temp }}\test-resume\test-resume-state.json" `
+            --test_resume_job_key "webgpu_test_x64_RelWithDebInfo_${{ matrix.vcpkg_option }}"
           if ($lastExitCode -ne 0) {
             exit $lastExitCode
           }
+
+      - name: Save test resume state on failure
+        if: failure()
+        uses: ./.github/actions/save-test-resume-state
+        with:
+          job_key: webgpu_test_x64_RelWithDebInfo_${{ matrix.vcpkg_option }}
+          state_file: ${{ runner.temp }}/test-resume/test-resume-state.json
 
   webgpu_build_x64_RelWithDebInfo:
     # Preserve the legacy required-check name on an always-running gate so branch
@@ -415,6 +430,12 @@ jobs:
         shell: pwsh
         run: nvidia-smi
 
+      - name: Restore test resume state
+        uses: ./.github/actions/restore-test-resume-state
+        with:
+          job_key: webgpu_plugin_test_x64_RelWithDebInfo
+          state_file: ${{ runner.temp }}/test-resume/test-resume-state.json
+
       - name: Run tests
         shell: pwsh
         run: |
@@ -429,10 +450,19 @@ jobs:
             --config RelWithDebInfo `
             --build_dir ${{ github.workspace }} `
             --test `
-            --enable_onnx_tests
+            --enable_onnx_tests `
+            --test_resume_state_file "${{ runner.temp }}\test-resume\test-resume-state.json" `
+            --test_resume_job_key "webgpu_plugin_test_x64_RelWithDebInfo"
           if ($lastExitCode -ne 0) {
             exit $lastExitCode
           }
+
+      - name: Save test resume state on failure
+        if: failure()
+        uses: ./.github/actions/save-test-resume-state
+        with:
+          job_key: webgpu_plugin_test_x64_RelWithDebInfo
+          state_file: ${{ runner.temp }}/test-resume/test-resume-state.json
 
   # Same plugin EP sources as webgpu_plugin_build_x64_RelWithDebInfo, but linked into the ORT binary
   # instead of built as a separate shared library.
@@ -568,6 +598,12 @@ jobs:
         shell: pwsh
         run: nvidia-smi
 
+      - name: Restore test resume state
+        uses: ./.github/actions/restore-test-resume-state
+        with:
+          job_key: webgpu_static_plugin_test_x64_RelWithDebInfo
+          state_file: ${{ runner.temp }}/test-resume/test-resume-state.json
+
       - name: Run tests
         shell: pwsh
         run: |
@@ -582,10 +618,19 @@ jobs:
             "@${{ github.workspace }}\RelWithDebInfo\static-plugin-options.txt" `
             --build_dir ${{ github.workspace }} `
             --test `
-            --test_parallel 1
+            --test_parallel 1 `
+            --test_resume_state_file "${{ runner.temp }}\test-resume\test-resume-state.json" `
+            --test_resume_job_key "webgpu_static_plugin_test_x64_RelWithDebInfo"
           if ($lastExitCode -ne 0) {
             exit $lastExitCode
           }
+
+      - name: Save test resume state on failure
+        if: failure()
+        uses: ./.github/actions/save-test-resume-state
+        with:
+          job_key: webgpu_static_plugin_test_x64_RelWithDebInfo
+          state_file: ${{ runner.temp }}/test-resume/test-resume-state.json
 
   webgpu_static_plugin_build_x64_RelWithDebInfo:
     # Keep the required check failing if either prerequisite fails or is skipped.

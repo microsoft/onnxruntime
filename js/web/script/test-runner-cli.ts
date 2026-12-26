@@ -546,6 +546,9 @@ async function main() {
     npmlog.info('TestRunnerCli.Run', '(3/4) Running build to generate bundle... DONE');
 
     if (args.env === 'node') {
+      if (args.failedTestsOutput || args.testFilterFile) {
+        throw new Error('--failed-tests-output and --test-filter-file are only supported in browser (Karma) mode.');
+      }
       // STEP 5. run tsc and run mocha
       npmlog.info('TestRunnerCli.Run', '(4/4) Running tsc...');
       const tsc = spawnSync('npx', ['tsc'], { shell: true, stdio: 'inherit' });
@@ -611,6 +614,12 @@ async function main() {
       karmaArgs.push(`--bundle-mode=${args.bundleMode}`);
       if (args.userDataDir) {
         karmaArgs.push(`--user-data-dir="${args.userDataDir}"`);
+      }
+      if (args.failedTestsOutput) {
+        karmaArgs.push(`--failed-tests-output="${args.failedTestsOutput}"`);
+      }
+      if (args.testFilterFile) {
+        karmaArgs.push(`--test-filter-file="${args.testFilterFile}"`);
       }
       karmaArgs.push(...chromiumFlags.map((flag) => `--chromium-flags=${flag}`));
       if (browser.startsWith('Edge')) {
