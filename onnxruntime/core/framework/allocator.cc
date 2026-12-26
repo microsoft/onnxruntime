@@ -167,6 +167,29 @@ AllocatorPtr CPUAllocator::DefaultInstance() {
   return instance;
 }
 
+#if defined(__wasm__)
+
+// Aligned operator new needs a free block that is larger than the one it takes, so it can't reuse a freed block of the
+// same size. Replacing initializers with pre-packed copies would then grow the WebAssembly memory, which never shrinks.
+// Here the block includes the alignment, and its start is stored in front of the returned pointer.
+void* CPUAllocator::Alloc(size_t size) {
+  if (size == 0) return nullptr;
+
+  const size_t alignment = std::max<size_t>(Info().device.GetAlignment(), MlasGetPreferredBufferAlignment());
+  size = SafeInt<size_t>(size) + MLAS_SYMM_QGEMM_BUF_OVERRUN + alignment;
+
+  char* block = static_cast<char*>(::operator new(size));
+  char* p = block + alignment - reinterpret_cast<uintptr_t>(block) % alignment;
+  reinterpret_cast<void**>(p)[-1] = block;
+  return p;
+}
+
+void CPUAllocator::Free(void* p) {
+  if (p != nullptr) ::operator delete(reinterpret_cast<void**>(p)[-1]);
+}
+
+#else
+
 void* CPUAllocator::Alloc(size_t size) {
   const auto alignment = std::max(Info().device.GetAlignment(), MlasGetPreferredBufferAlignment());
   return AllocatorDefaultAllocAligned(size, alignment);
@@ -176,6 +199,8 @@ void CPUAllocator::Free(void* p) {
   const auto alignment = std::max(Info().device.GetAlignment(), MlasGetPreferredBufferAlignment());
   AllocatorDefaultFreeAligned(p, alignment);
 }
+
+#endif  // defined(__wasm__)
 
 void* AllocateBufferWithOptions(IAllocator& alloc, size_t size, bool use_reserve, Stream* stream,
                                 WaitNotificationFn /*ignored*/) {

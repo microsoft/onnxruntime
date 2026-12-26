@@ -2241,7 +2241,7 @@ Status GetExtDataFromTensorProto(const Env& env,
 
   TensorShape tensor_shape = utils::GetTensorShapeFromTensorProto(tensor_proto);
   const DataTypeImpl* const type = DataTypeImpl::TensorTypeFromONNXEnum(tensor_proto.data_type())->GetElementType();
-  MLDataType ml_tensor_type = DataTypeImpl::GetType<Tensor>();
+  [[maybe_unused]] MLDataType ml_tensor_type = DataTypeImpl::GetType<Tensor>();
   const auto& name = tensor_proto.name();
 
   if (external_data_file_path == onnxruntime::utils::kTensorProtoNativeEndianMemoryAddressTag) {
@@ -2289,24 +2289,15 @@ Status GetExtDataFromTensorProto(const Env& env,
                   " size to read: ", static_cast<size_t>(raw_data_safe_len),
                   " are out of bounds or can not be read in full (>4GB).");
 
-    auto buffer = std::make_unique<char[]>(raw_data_safe_len);
+    // Use the allocator of the pre-packed weights, so that they can reuse this memory after it is freed.
+    Tensor tensor{type, tensor_shape, CPUAllocator::DefaultInstance()};
     ORT_RETURN_IF_ERROR(LoadWebAssemblyExternalData(env,
                                                     external_data_file_path,
                                                     file_offset,
                                                     raw_data_safe_len,
                                                     ExternalDataLoadType::CPU,
-                                                    buffer.get()));
-
-    auto p_tensor = std::make_unique<Tensor>(type, tensor_shape, buffer.get(),
-                                             OrtMemoryInfo(CPU, OrtAllocatorType::OrtDeviceAllocator));
-
-    std::function<void(void*)> deleter = [ext_data = buffer.get()](void* t) {
-      delete reinterpret_cast<Tensor*>(t);
-      delete[] ext_data;
-    };
-
-    ort_value.Init(p_tensor.release(), ml_tensor_type, std::move(deleter));
-    buffer.release();
+                                                    tensor.MutableDataRaw()));
+    Tensor::InitOrtValue(std::move(tensor), ort_value);
 
 #else
     std::shared_ptr<RandomAccessFile> external_data_file;

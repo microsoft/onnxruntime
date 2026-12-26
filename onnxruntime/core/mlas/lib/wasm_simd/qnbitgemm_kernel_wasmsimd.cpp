@@ -1,0 +1,449 @@
+/*++
+
+Copyright (c) Microsoft Corporation. All rights reserved.
+
+Licensed under the MIT License.
+
+Module Name:
+
+    qnbitgemm_kernel_wasmsimd.cpp
+
+Abstract:
+
+    This module implements the float/quantized n-bit integer matrix
+    multiplication kernels for WebAssembly SIMD128.
+
+    Implemented:
+      - SQNBIT_CompInt8 (4-bit weights): QuantizeARow + int8xint4 kernel.
+
+--*/
+
+#include <algorithm>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+
+#include "qnbitgemm.h"
+#include "sqnbitgemm_q8_block.h"
+
+#if defined(BUILD_MLAS_NO_ONNXRUNTIME)
+#include "SafeInt.hpp"
+#else
+#include "core/common/safeint.h"
+#endif
+
+namespace
+{
+
+constexpr size_t BlkBitWidth = 4;
+
+// Columns of B that are interleaved in the packed data and computed together.
+constexpr size_t PackedCountN = 16;
+
+// MlasQNBitGemmBatch() splits the columns between threads, and every part has to start at a group.
+static_assert(MLAS_QGEMM_STRIDEN_THREAD_ALIGN % PackedCountN == 0);
+
+// Values of A that are accumulated in 16 bits. A product of an int8 and a uint4 value is in [-1920, 1905], so the sum
+// of 16 products is in [-30720, 30480] and fits.
+constexpr size_t SubBlkLen = 16;
+
+//
+// Quantized B data packing.
+//
+// The bytes of 16 columns are interleaved. The nibble order within a byte does not change:
+//
+//   src: | col 0: v0 v1 | col 0: v2 v3 | ... | col 1: v0 v1 | col 1: v2 v3 | ...
+//     =>
+//   dst: | col 0: v0 v1 | col 1: v0 v1 | ... | col 15: v0 v1 | col 0: v2 v3 | ...
+//
+// The last group is padded with zeros to 16 columns.
+//
+
+size_t
+Q4BitGemmPackQuantBDataSize(
+    size_t N,
+    size_t K,
+    size_t BlkLen,
+    bool /*HasZeroPoint*/,
+    MLAS_QNBIT_GEMM_COMPUTE_TYPE /*ComputeType*/,
+    const MLAS_BACKEND_KERNEL_SELECTOR_CONFIG* /*BackendKernelSelectorConfig*/
+)
+{
+    const SafeInt<size_t> PaddedN = MlasDivRoundup(N, PackedCountN) * PackedCountN;
+    return PaddedN * MlasDivRoundup(K, BlkLen) * MlasQNBitBlkDataSizeInBytes(BlkBitWidth, BlkLen);
+}
+
+void
+SQ4BitGemmPackQuantBData(
+    size_t N,
+    size_t K,
+    size_t BlkLen,
+    MLAS_QNBIT_GEMM_COMPUTE_TYPE /*ComputeType*/,
+    const std::byte* QuantBDataBegin,
+    std::byte* PackedQuantBDataBegin,
+    MLAS_THREADPOOL* ThreadPool,
+    const MLAS_BACKEND_KERNEL_SELECTOR_CONFIG* /*BackendKernelSelectorConfig*/
+)
+{
+    const size_t ColumnBytes = MlasDivRoundup(K, BlkLen) * MlasQNBitBlkDataSizeInBytes(BlkBitWidth, BlkLen);
+
+    MlasTrySimpleParallel(
+        ThreadPool, static_cast<ptrdiff_t>(MlasDivRoundup(N, PackedCountN)),
+        [&](ptrdiff_t Group) {
+            const size_t StartN = static_cast<size_t>(Group) * PackedCountN;
+            const size_t CountN = std::min(N - StartN, PackedCountN);
+            const std::byte* Src = QuantBDataBegin + StartN * ColumnBytes;
+            std::byte* Dst = PackedQuantBDataBegin + StartN * ColumnBytes;
+
+            for (size_t i = 0; i < ColumnBytes; ++i) {
+                for (size_t n = 0; n < PackedCountN; ++n) {
+                    *Dst++ = n < CountN ? Src[n * ColumnBytes + i] : std::byte{0};
+                }
+            }
+        }
+    );
+}
+
+size_t
+QNBitGemmPerGemmWorkspaceSize(
+    size_t M,
+    size_t /*N*/,
+    size_t K,
+    size_t BlkLen,
+    bool /*HasZeroPoint*/,
+    MLAS_QNBIT_GEMM_COMPUTE_TYPE ComputeType,
+    size_t /*BlkBitWidth*/,
+    const MLAS_BACKEND_KERNEL_SELECTOR_CONFIG* /*BackendKernelSelectorConfig*/
+)
+{
+    if (ComputeType != SQNBIT_CompInt8) {
+        return 0;
+    }
+
+    // The workspace holds the block quantized int8 copy of A. Every row is padded to whole blocks, so with a 32-bit
+    // size_t the size can overflow although A itself fits in memory. MlasQNBitGemmBatchWorkspaceSize() rounds it up to
+    // the alignment without a check, so round it up here.
+    const SafeInt<size_t> Size = SafeInt<size_t>(M) * MlasDivRoundup(K, BlkLen) * Q8BlkSize(BlkLen);
+    return (Size + Q8BlkAlignment() - 1) / Q8BlkAlignment() * Q8BlkAlignment();
+}
+
+size_t
+QNBitGemmPerGemmWorkspaceAlignment(
+    size_t /*BlkLen*/,
+    MLAS_QNBIT_GEMM_COMPUTE_TYPE ComputeType
+)
+{
+    return ComputeType == SQNBIT_CompInt8 ? Q8BlkAlignment() : 1;
+}
+
+void
+QuantizeBlock(
+    size_t BlkLen,
+    const float* A,
+    std::byte* QuantA
+)
+{
+    v128_t Max = wasm_f32x4_const_splat(0.0f);
+    for (size_t k = 0; k < BlkLen; k += 4) {
+        Max = wasm_f32x4_max(Max, wasm_f32x4_abs(wasm_v128_load(A + k)));
+    }
+    Max = wasm_f32x4_max(Max, wasm_i32x4_shuffle(Max, Max, 2, 3, 0, 1));
+    Max = wasm_f32x4_max(Max, wasm_i32x4_shuffle(Max, Max, 1, 0, 3, 2));
+
+    const float Scale = wasm_f32x4_extract_lane(Max, 0) / 127.0f;
+    const v128_t InverseScale = wasm_f32x4_splat(Scale != 0.0f ? 1.0f / Scale : 0.0f);
+
+    Q8BlkScale(QuantA) = Scale;
+    int8_t* QuantAData = Q8BlkData(QuantA);
+
+    for (size_t k = 0; k < BlkLen; k += 16) {
+        v128_t V[4];
+        for (size_t i = 0; i < 4; ++i) {
+            const v128_t Scaled = wasm_f32x4_mul(wasm_v128_load(A + k + i * 4), InverseScale);
+            V[i] = wasm_i32x4_trunc_sat_f32x4(wasm_f32x4_nearest(Scaled));
+        }
+        wasm_v128_store(
+            QuantAData + k,
+            wasm_i8x16_narrow_i16x8(wasm_i16x8_narrow_i32x4(V[0], V[1]), wasm_i16x8_narrow_i32x4(V[2], V[3]))
+        );
+    }
+}
+
+void
+QuantizeARow_CompInt8(
+    size_t BlkLen,
+    const float* A,
+    size_t CountK,
+    std::byte* QuantA
+)
+{
+    for (; CountK >= BlkLen; CountK -= BlkLen) {
+        QuantizeBlock(BlkLen, A, QuantA);
+        A += BlkLen;
+        QuantA += Q8BlkSize(BlkLen);
+    }
+
+    if (CountK > 0) {
+        constexpr size_t MaxBlkLen = 256;
+        assert(BlkLen <= MaxBlkLen);
+
+        float PaddedA[MaxBlkLen]{};
+        std::copy_n(A, CountK, PaddedA);
+        QuantizeBlock(BlkLen, PaddedA, QuantA);
+    }
+}
+
+//
+// Quantized A data, prepared for the kernel: for every block of K, the scales and the sums of the values of each row,
+// and then the values as int16. The rows are interleaved in units of SubBlkLen values.
+//
+
+template <size_t CountM>
+constexpr size_t
+UnpackedABlkSize(size_t BlkLen)
+{
+    return CountM * (sizeof(float) + sizeof(int32_t) + BlkLen * sizeof(int16_t));
+}
+
+template <size_t CountM>
+void
+UnpackQuantA(
+    size_t BlkLen,
+    const std::byte* QuantA,
+    size_t BlockCountK,
+    std::byte* UnpackedA
+)
+{
+    const size_t StrideQuantA = BlockCountK * Q8BlkSize(BlkLen);
+
+    for (size_t k_blk = 0; k_blk < BlockCountK; ++k_blk) {
+        float* Scale = reinterpret_cast<float*>(UnpackedA);
+        int32_t* Sum = reinterpret_cast<int32_t*>(Scale + CountM);
+        int16_t* Data = reinterpret_cast<int16_t*>(Sum + CountM);
+
+        for (size_t m = 0; m < CountM; ++m) {
+            const std::byte* QuantABlk = QuantA + m * StrideQuantA;
+            const int8_t* QuantAData = Q8BlkData(QuantABlk);
+
+            v128_t BlkSum = wasm_i32x4_const_splat(0);
+            for (size_t k = 0; k < BlkLen; k += SubBlkLen) {
+                const v128_t V0 = wasm_i16x8_load8x8(QuantAData + k);
+                const v128_t V1 = wasm_i16x8_load8x8(QuantAData + k + 8);
+                int16_t* Dst = Data + k * CountM + m * SubBlkLen;
+                wasm_v128_store(Dst, V0);
+                wasm_v128_store(Dst + 8, V1);
+                BlkSum = wasm_i32x4_add(BlkSum, wasm_i32x4_extadd_pairwise_i16x8(wasm_i16x8_add(V0, V1)));
+            }
+            BlkSum = wasm_i32x4_add(BlkSum, wasm_i32x4_shuffle(BlkSum, BlkSum, 2, 3, 0, 1));
+
+            Scale[m] = Q8BlkScale(QuantABlk);
+            Sum[m] = wasm_i32x4_extract_lane(BlkSum, 0) + wasm_i32x4_extract_lane(BlkSum, 1);
+        }
+
+        QuantA += Q8BlkSize(BlkLen);
+        UnpackedA += UnpackedABlkSize<CountM>(BlkLen);
+    }
+}
+
+// Multiplies one value of each row of A with the values of 16 columns of B.
+template <size_t CountM>
+MLAS_FORCEINLINE void
+AccumulateProducts(
+    const int16_t* AData,
+    v128_t BData,
+    v128_t (&Acc)[CountM][2]
+)
+{
+    const v128_t B0 = wasm_u16x8_extend_low_u8x16(BData);
+    const v128_t B1 = wasm_u16x8_extend_high_u8x16(BData);
+    for (size_t m = 0; m < CountM; ++m) {
+        const v128_t A = wasm_v128_load16_splat(AData + m * SubBlkLen);
+        Acc[m][0] = wasm_i16x8_add(Acc[m][0], wasm_i16x8_mul(A, B0));
+        Acc[m][1] = wasm_i16x8_add(Acc[m][1], wasm_i16x8_mul(A, B1));
+    }
+}
+
+//
+// Computes up to 16 columns of the output for CountM rows.
+//
+template <size_t CountM>
+void
+ComputeColumns(
+    size_t BlkLen,
+    const std::byte* UnpackedA,
+    const std::byte* PackedQuantBData,
+    const float* QuantBScale,
+    const std::byte* QuantBZeroPoint,
+    float* C,
+    size_t CountN,
+    size_t BlockCountK,
+    size_t ldc,
+    const float* Bias
+)
+{
+    constexpr size_t VectorsN = PackedCountN / 4;
+
+    const size_t StrideQuantBZeroPoint = MlasQNBitZeroPointsForBlksSizeInBytes<BlkBitWidth>(BlockCountK);
+    const v128_t LowMask = wasm_i8x16_const_splat(0x0F);
+
+    v128_t Acc[CountM][VectorsN];
+    for (size_t m = 0; m < CountM; ++m) {
+        for (size_t i = 0; i < VectorsN; ++i) {
+            Acc[m][i] = wasm_f32x4_const_splat(0.0f);
+        }
+    }
+
+    std::byte ZeroPointPairs[PackedCountN]{};
+
+    for (size_t k_blk = 0; k_blk < BlockCountK; ++k_blk) {
+        const float* AScale = reinterpret_cast<const float*>(UnpackedA);
+        const int32_t* ASum = reinterpret_cast<const int32_t*>(AScale + CountM);
+        const int16_t* AData = reinterpret_cast<const int16_t*>(ASum + CountM);
+
+        v128_t Sum[CountM][VectorsN];
+        for (size_t m = 0; m < CountM; ++m) {
+            for (size_t i = 0; i < VectorsN; ++i) {
+                Sum[m][i] = wasm_i32x4_const_splat(0);
+            }
+        }
+
+        for (size_t k = 0; k < BlkLen; k += SubBlkLen) {
+            v128_t SubBlkSum[CountM][2];
+            for (size_t m = 0; m < CountM; ++m) {
+                SubBlkSum[m][0] = wasm_i16x8_const_splat(0);
+                SubBlkSum[m][1] = wasm_i16x8_const_splat(0);
+            }
+
+            for (size_t kk = 0; kk < SubBlkLen; kk += 2) {
+                const v128_t BData = wasm_v128_load(PackedQuantBData);
+                AccumulateProducts<CountM>(AData + kk, wasm_v128_and(BData, LowMask), SubBlkSum);
+                AccumulateProducts<CountM>(AData + kk + 1, wasm_u8x16_shr(BData, 4), SubBlkSum);
+                PackedQuantBData += PackedCountN;
+            }
+
+            for (size_t m = 0; m < CountM; ++m) {
+                Sum[m][0] = wasm_i32x4_add(Sum[m][0], wasm_i32x4_extend_low_i16x8(SubBlkSum[m][0]));
+                Sum[m][1] = wasm_i32x4_add(Sum[m][1], wasm_i32x4_extend_high_i16x8(SubBlkSum[m][0]));
+                Sum[m][2] = wasm_i32x4_add(Sum[m][2], wasm_i32x4_extend_low_i16x8(SubBlkSum[m][1]));
+                Sum[m][3] = wasm_i32x4_add(Sum[m][3], wasm_i32x4_extend_high_i16x8(SubBlkSum[m][1]));
+            }
+            AData += CountM * SubBlkLen;
+        }
+
+        float BScale[PackedCountN]{};
+        for (size_t n = 0; n < CountN; ++n) {
+            BScale[n] = QuantBScale[n * BlockCountK + k_blk];
+        }
+
+        // Two blocks share a byte of zero points.
+        v128_t BZeroPoint = wasm_i8x16_const_splat(8);
+        if (QuantBZeroPoint != nullptr) {
+            if (k_blk % 2 == 0) {
+                for (size_t n = 0; n < CountN; ++n) {
+                    ZeroPointPairs[n] = QuantBZeroPoint[n * StrideQuantBZeroPoint + k_blk / 2];
+                }
+                BZeroPoint = wasm_v128_and(wasm_v128_load(ZeroPointPairs), LowMask);
+            } else {
+                BZeroPoint = wasm_u8x16_shr(wasm_v128_load(ZeroPointPairs), 4);
+            }
+        }
+        const v128_t BZeroPoint0 = wasm_u16x8_extend_low_u8x16(BZeroPoint);
+        const v128_t BZeroPoint1 = wasm_u16x8_extend_high_u8x16(BZeroPoint);
+        const v128_t BZeroPoint32[VectorsN] = {
+            wasm_u32x4_extend_low_u16x8(BZeroPoint0), wasm_u32x4_extend_high_u16x8(BZeroPoint0),
+            wasm_u32x4_extend_low_u16x8(BZeroPoint1), wasm_u32x4_extend_high_u16x8(BZeroPoint1)
+        };
+
+        // sum(a * (b - zp)) = sum(a * b) - zp * sum(a)
+        for (size_t i = 0; i < VectorsN; ++i) {
+            const v128_t Scale = wasm_v128_load(BScale + i * 4);
+            for (size_t m = 0; m < CountM; ++m) {
+                const v128_t Correction = wasm_i32x4_mul(BZeroPoint32[i], wasm_i32x4_splat(ASum[m]));
+                const v128_t Value = wasm_f32x4_convert_i32x4(wasm_i32x4_sub(Sum[m][i], Correction));
+                const v128_t ValueScale = wasm_f32x4_mul(Scale, wasm_f32x4_splat(AScale[m]));
+                Acc[m][i] = wasm_f32x4_add(Acc[m][i], wasm_f32x4_mul(Value, ValueScale));
+            }
+        }
+
+        UnpackedA += UnpackedABlkSize<CountM>(BlkLen);
+    }
+
+    for (size_t m = 0; m < CountM; ++m) {
+        float Result[PackedCountN];
+        for (size_t i = 0; i < VectorsN; ++i) {
+            wasm_v128_store(Result + i * 4, Acc[m][i]);
+        }
+        for (size_t n = 0; n < CountN; ++n) {
+            C[m * ldc + n] = Result[n] + (Bias == nullptr ? 0.0f : Bias[n]);
+        }
+    }
+}
+
+template <size_t CountM>
+void
+ComputeRows(
+    size_t BlkLen,
+    const std::byte* QuantA,
+    const std::byte* PackedQuantBData,
+    const float* QuantBScale,
+    const std::byte* QuantBZeroPoint,
+    float* C,
+    size_t CountN,
+    size_t BlockCountK,
+    size_t ldc,
+    const float* Bias
+)
+{
+    MlasThreadedBufAlloc(BlockCountK * UnpackedABlkSize<CountM>(BlkLen));
+    std::byte* UnpackedA = reinterpret_cast<std::byte*>(ThreadedBufHolder.get());
+    UnpackQuantA<CountM>(BlkLen, QuantA, BlockCountK, UnpackedA);
+
+    const size_t StrideQuantBData = BlockCountK * MlasQNBitBlkDataSizeInBytes(BlkBitWidth, BlkLen);
+    const size_t StrideQuantBZeroPoint = MlasQNBitZeroPointsForBlksSizeInBytes<BlkBitWidth>(BlockCountK);
+
+    for (size_t n = 0; n < CountN; n += PackedCountN) {
+        ComputeColumns<CountM>(
+            BlkLen, UnpackedA,
+            PackedQuantBData + n * StrideQuantBData,
+            QuantBScale + n * BlockCountK,
+            QuantBZeroPoint == nullptr ? nullptr : QuantBZeroPoint + n * StrideQuantBZeroPoint,
+            C + n, std::min(CountN - n, PackedCountN), BlockCountK, ldc,
+            Bias == nullptr ? nullptr : Bias + n
+        );
+    }
+}
+
+size_t
+SQ4BitGemmKernel_CompInt8(
+    size_t BlkLen,
+    const std::byte* QuantA,
+    const std::byte* QuantBData,
+    const float* QuantBScale,
+    const std::byte* QuantBZeroPoint,
+    float* C,
+    size_t CountM,
+    size_t CountN,
+    size_t /*CountK*/,
+    size_t BlockCountK,
+    size_t ldc,
+    const float* Bias
+)
+{
+    const size_t RowsHandled = CountM >= 4 ? 4 : 1;
+    const auto ComputeRowsFn = RowsHandled == 4 ? ComputeRows<4> : ComputeRows<1>;
+    ComputeRowsFn(BlkLen, QuantA, QuantBData, QuantBScale, QuantBZeroPoint, C, CountN, BlockCountK, ldc, Bias);
+    return RowsHandled;
+}
+
+}  // namespace
+
+const MLAS_QNBIT_GEMM_DISPATCH MlasSQNBitGemmDispatchWasmSimd = []() {
+    MLAS_QNBIT_GEMM_DISPATCH d;
+    d.Q4BitGemmPackQuantBDataSize = Q4BitGemmPackQuantBDataSize;
+    d.SQ4BitGemmPackQuantBData = SQ4BitGemmPackQuantBData;
+    d.QNBitGemmPerGemmWorkspaceSize = QNBitGemmPerGemmWorkspaceSize;
+    d.QNBitGemmPerGemmWorkspaceAlignment = QNBitGemmPerGemmWorkspaceAlignment;
+    d.SQ4BitGemmKernel_CompInt8 = SQ4BitGemmKernel_CompInt8;
+    d.QuantizeARow_CompInt8 = QuantizeARow_CompInt8;
+    return d;
+}();

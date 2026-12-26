@@ -1184,7 +1184,7 @@ Status MatMulNBits<T1>::UseSharedPrePackedBuffers(std::vector<BufferUniquePtr>& 
       const auto effective_compute_type = compute_type_ == HQNBIT_CompInt8 ? SQNBIT_CompInt8 : compute_type_;
       bool shared_packed_b_finalized = effective_compute_type == SQNBIT_CompInt8 &&
                                        OpKernel::Info().TryGetConstantInput(InputIndex::scales, &scales);
-#if defined(MLAS_TARGET_ARM64)
+#if !defined(MLAS_TARGET_AMD64_IX86)
       // 4-bit scales are folded into B only when MLAS reports backend support.
       shared_packed_b_finalized =
           shared_packed_b_finalized &&

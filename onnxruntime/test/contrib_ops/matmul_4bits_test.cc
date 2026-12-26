@@ -562,6 +562,105 @@ TEST(MatMulNBits, Float32_4b_Accuracy4_ForceFp32DynamicMetadata) {
 #endif
 }
 
+// The int8 kernels accumulate products in 16 bits. Use the largest products, all with the same sign, so that an
+// accumulator that is widened too late overflows.
+TEST(MatMulNBits, Float32_4b_Accuracy4_ExtremeValues) {
+  constexpr int64_t M = 5, N = 17;
+  for (int64_t block_size : {16, 32, 64, 128, 256}) {
+    for (bool max_weight : {false, true}) {
+      SCOPED_TRACE(MakeString("block_size:", block_size, ", max_weight:", max_weight));
+      const int64_t K = 2 * block_size + 3;
+      constexpr int64_t k_blocks = 3;
+      const uint8_t weights = max_weight ? 0xFF : 0x00;
+      const uint8_t zero_points = max_weight ? 0x00 : 0xFF;
+
+      std::vector<float> a(M * K), expected(M * N);
+      for (int64_t m = 0; m < M; ++m) {
+        const float sign = m % 2 == 0 ? 1.0f : -1.0f;
+        std::fill_n(a.begin() + m * K, K, sign);
+        std::fill_n(expected.begin() + m * N, N, sign * (max_weight ? 15.0f : -15.0f) * static_cast<float>(K));
+      }
+
+      OpTester test("MatMulNBits", 1, kMSDomain);
+      test.AddAttribute<int64_t>("K", K);
+      test.AddAttribute<int64_t>("N", N);
+      test.AddAttribute<int64_t>("block_size", block_size);
+      test.AddAttribute<int64_t>("bits", QBits);
+      test.AddAttribute<int64_t>("accuracy_level", 4);
+      test.AddInput<float>("A", {M, K}, a);
+      test.AddInput<uint8_t>("B", {N, k_blocks, block_size / 2},
+                             std::vector<uint8_t>(N * k_blocks * block_size / 2, weights), true);
+      test.AddInput<float>("scales", {N, k_blocks}, std::vector<float>(N * k_blocks, 1.0f), true);
+      test.AddInput<uint8_t>("zero_points", {N, (k_blocks + 1) / 2},
+                             std::vector<uint8_t>(N * ((k_blocks + 1) / 2), zero_points), true);
+      test.AddOutput<float>("Y", {M, N}, expected);
+      test.SetOutputRelErr("Y", 1e-4f);
+      test.ConfigEp(DefaultCpuExecutionProvider());
+      test.RunWithConfig();
+    }
+  }
+}
+
+#if defined(MLAS_TARGET_WASM_SIMD)
+// The tests of these cases further below are only built for x64 and ARM64.
+TEST(MatMulNBits, WasmSimd_4b_Accuracy4) {
+  for (bool has_zero_point : {false, true}) {
+    TestOptions base_opts{};
+    base_opts.M = 5;
+    base_opts.N = 33;
+    base_opts.K = 1030;
+    base_opts.accuracy_level = 4;
+    base_opts.has_zero_point = has_zero_point;
+    base_opts.output_abs_error = 0.1f;
+    base_opts.output_rel_error = 0.02f;
+
+    {
+      TestOptions opts = base_opts;
+      RunTest<MLFloat16>(opts);
+    }
+
+    {
+      TestOptions opts = base_opts;
+      opts.scales_are_initializers = false;
+      opts.zero_points_are_initializers = false;
+      RunTest<float>(opts);
+      RunTest<MLFloat16>(opts);
+    }
+
+#ifndef ENABLE_TRAINING
+    {
+      TestOptions opts = base_opts;
+      opts.prepack_sharing_mode = PrepackSharingMode::kAddInitializer;
+      RunTest<float>(opts);
+      RunTest<MLFloat16>(opts);
+    }
+#endif
+  }
+}
+
+#ifndef ORT_NO_EXCEPTIONS
+// size_t has 32 bits. The sizes of the quantized copy of A and of the packed B must not wrap around.
+TEST(MatMulNBits, WasmSimd_4b_BufferSizeOverflow) {
+  const auto workspace_size = [](size_t M, size_t BlkLen) {
+    return MlasQNBitGemmBatchWorkspaceSize(M, /*N*/ 1, /*K*/ 1, /*BatchN*/ 1, QBits, BlkLen,
+                                           /*HasZeroPoint*/ false, SQNBIT_CompInt8, nullptr);
+  };
+  EXPECT_GE(workspace_size(1, 256), size_t{256});
+  EXPECT_ANY_THROW(workspace_size(size_t{1} << 24, 256));
+  // 4 bytes below 4 GB, so it only overflows when it is rounded up to the alignment.
+  EXPECT_ANY_THROW(workspace_size(32537631, 128));
+
+  // One column is padded to 16, so 256 MB of weights need 4 GB.
+  const auto packed_size = [](size_t K) {
+    return MlasQNBitGemmPackQuantBDataSize(/*N*/ 1, K, QBits, /*BlkLen*/ 32, /*HasZeroPoint*/ false, SQNBIT_CompInt8,
+                                           nullptr);
+  };
+  EXPECT_EQ(packed_size(32), size_t{256});
+  EXPECT_ANY_THROW(packed_size(size_t{1} << 29));
+}
+#endif
+#endif  // defined(MLAS_TARGET_WASM_SIMD)
+
 #if defined(MLAS_TARGET_AMD64_IX86) || defined(MLAS_TARGET_ARM64)
 #if !defined(USE_DML)
 // Actual and expected difference is over 0.01 with DmlExecutionProvider.
