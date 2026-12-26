@@ -704,6 +704,87 @@ INSTANTIATE_TEST_SUITE_P(
                       std::make_pair("PER_CHANNEL", "PER_CHANNEL"),
                       std::make_pair("PER_CHANNEL", "PER_TENSOR")));
 
+// 16 query heads per KV head with head_size 256 take the tensor-core MQA kernel on SM80+. The query (64) times the
+// cached key (1024) exceeds the FP16 range, so this also checks that the INT8 key scale is not folded into the
+// 16-bit query operand.
+namespace {
+void RunHead256MqaTest(bool int8_cache) {
+  constexpr int kMqaHeads = 16;
+  constexpr int kMqaHeadSize = 256;
+  constexpr int kMqaCacheElems = kBlockSize * kMqaHeadSize;
+  constexpr float kKeyScale = 1024.0f;
+  OpTester tester("SparsePagedAttention", 1, kMSDomain);
+  tester.AddAttribute<int64_t>("num_heads", kMqaHeads);
+  tester.AddAttribute<int64_t>("kv_num_heads", 1);
+  tester.AddAttribute<float>("scale", 1.0f / 65536.0f);
+  if (int8_cache) {
+    tester.AddAttribute<std::string>("k_quant_type", "PER_TENSOR");
+    tester.AddAttribute<std::string>("v_quant_type", "PER_TENSOR");
+  }
+  std::vector<MLFloat16> query(kMqaHeads * kMqaHeadSize, MLFloat16(0.0f));
+  for (int h = 0; h < kMqaHeads; ++h) {
+    query[h * kMqaHeadSize] = MLFloat16(64.0f);
+  }
+  tester.AddInput<MLFloat16>("query", {1, kMqaHeads * kMqaHeadSize}, query);
+  tester.AddInput<MLFloat16>("key", {1, kMqaHeadSize}, HalfVector(0.0f, kMqaHeadSize));
+  tester.AddInput<MLFloat16>("value", {1, kMqaHeadSize}, HalfVector(4.0f, kMqaHeadSize));
+  // Position 0 holds key 1024 * e0 and value 2; the current token (position 1) is written to slot 1.
+  if (int8_cache) {
+    std::vector<int8_t> key_cache(kMqaCacheElems, 0);
+    key_cache[0] = 1;
+    std::vector<int8_t> value_cache(kMqaCacheElems, 0);
+    std::fill_n(value_cache.begin(), kMqaHeadSize, static_cast<int8_t>(2));
+    tester.AddInput<int8_t>("key_cache", {1, kBlockSize, 1, kMqaHeadSize}, key_cache);
+    tester.AddInput<int8_t>("value_cache", {1, kBlockSize, 1, kMqaHeadSize}, value_cache);
+  } else {
+    auto key_cache = HalfVector(0.0f, kMqaCacheElems);
+    key_cache[0] = MLFloat16(kKeyScale);
+    auto value_cache = HalfVector(0.0f, kMqaCacheElems);
+    std::fill_n(value_cache.begin(), kMqaHeadSize, MLFloat16(2.0f));
+    tester.AddInput<MLFloat16>("key_cache", {1, kBlockSize, 1, kMqaHeadSize}, key_cache);
+    tester.AddInput<MLFloat16>("value_cache", {1, kBlockSize, 1, kMqaHeadSize}, value_cache);
+  }
+  tester.AddInput<int32_t>("cumulative_sequence_length", {2}, {0, 1});
+  tester.AddInput<int32_t>("past_seqlens", {1}, {1});
+  tester.AddInput<int32_t>("block_table", {1, 1}, {0});
+  tester.AddInput<int32_t>("slot_mapping", {1}, {1});
+  tester.AddInput<int32_t>("selected_indices", {1, 2}, {0, 1});
+  tester.AddInput<int32_t>("selected_counts", {1}, {2});
+  if (int8_cache) {
+    tester.AddOptionalInputEdge<MLFloat16>();  // auxiliary_key
+    tester.AddOptionalInputEdge<MLFloat16>();  // auxiliary_value
+    tester.AddOptionalInputEdge<int32_t>();    // auxiliary_lengths
+    tester.AddOptionalInputEdge<MLFloat16>();  // cos_cache
+    tester.AddOptionalInputEdge<MLFloat16>();  // sin_cache
+    tester.AddOptionalInputEdge<MLFloat16>();  // head_sink
+    tester.AddOptionalInputEdge<MLFloat16>();  // q_norm_weight
+    tester.AddOptionalInputEdge<MLFloat16>();  // k_norm_weight
+    tester.AddInput<float>("k_scale", {1}, {kKeyScale});
+    tester.AddInput<float>("v_scale", {1}, {1.0f});
+  }
+  // Logits are 64 * 1024 / 65536 = 1 for position 0 and 0 for the current token (zero key).
+  const float e = std::exp(1.0f);
+  const float expected_value = (2.0f * e + 4.0f) / (e + 1.0f);
+  tester.AddOutput<MLFloat16>("output", {1, kMqaHeads * kMqaHeadSize},
+                              HalfVector(expected_value, kMqaHeads * kMqaHeadSize), false, 0.005f, 0.005f);
+  RunCuda(tester);
+}
+}  // namespace
+
+TEST(SparsePagedAttention, Cuda_Head256MqaFp16Cache) {
+  if (DefaultCudaExecutionProvider() == nullptr) {
+    GTEST_SKIP() << "CUDA EP not available.";
+  }
+  RunHead256MqaTest(false);
+}
+
+TEST(SparsePagedAttention, Cuda_Head256MqaInt8CacheLargeKeyScale) {
+  if (DefaultCudaExecutionProvider() == nullptr) {
+    GTEST_SKIP() << "CUDA EP not available.";
+  }
+  RunHead256MqaTest(true);
+}
+
 TEST(SparsePagedAttention, WebGpu_SelectedMainWritesAndReadsPagedCache) {
   if (DefaultWebGpuExecutionProvider() == nullptr) {
     GTEST_SKIP() << "WebGPU EP not available.";
