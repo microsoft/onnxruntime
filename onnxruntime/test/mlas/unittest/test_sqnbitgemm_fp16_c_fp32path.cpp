@@ -129,6 +129,7 @@ class MlasSQNBitGemmFp16CFp32PathTest : public MlasTestBase {
   }
 
   void ExecuteShort(void) override {
+    RunOne(7, 40, 96, 32, true, true, false);
     for (size_t BlkLen : {16, 32, 64, 128}) {
       // M == 1 takes the M1 kernel, M > 1 the dequant-strip SGEMM loop; N values
       // cover the 128 and 32 column chunkings and their remainders.

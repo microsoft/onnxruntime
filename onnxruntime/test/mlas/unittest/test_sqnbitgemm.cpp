@@ -798,6 +798,16 @@ class SQNBitGemmShortExecuteTest : public MlasTestFixture<MlasSQNBitGemmTest<Blk
             tests_registered += RegisterSingleTest(1, 32, b, ComputeType, WithThreadpool, Symmetric, true);
             tests_registered += RegisterSingleTest(1, b, b, ComputeType, WithThreadpool, Symmetric, false);
           }
+          if constexpr (BlkBitWidth == 4 && BlkLen == 32) {
+            if (ComputeType == SQNBIT_CompFp32) {
+              // Multi-row SGEMM panels, a second strip of eight or seven columns, and a partial K block.
+              tests_registered += RegisterSingleTest(2, 24, 96, ComputeType, WithThreadpool, Symmetric, false);
+              tests_registered += RegisterSingleTest(11, 40, 96, ComputeType, WithThreadpool, Symmetric, true);
+              tests_registered += RegisterSingleTest(2, 39, 96, ComputeType, WithThreadpool, Symmetric, false);
+              tests_registered += RegisterSingleTest(2, 40, 97, ComputeType, WithThreadpool, Symmetric, false);
+              tests_registered += RegisterSingleTest(129, 136, 96, ComputeType, WithThreadpool, Symmetric, true);
+            }
+          }
           tests_registered += RegisterSingleTest(43, 500, 401, ComputeType, WithThreadpool, Symmetric, true);
           tests_registered += RegisterSingleTest(1, 2, 16, ComputeType, WithThreadpool, Symmetric, true);
           tests_registered += RegisterSingleTest(1, 2, 16, ComputeType, WithThreadpool, Symmetric, false);
