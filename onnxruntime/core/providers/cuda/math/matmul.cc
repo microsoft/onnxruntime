@@ -85,6 +85,7 @@ REGISTER_KERNEL_TYPED(BFloat16)
 // C[pnm] = A[pnk]*B[km] or C[pnm] = A[pnk]*B[pkm]
 static bool CanUseStridedBatchedGemm(const TensorShape& left_shape, const TensorShape& right_shape,
                                      bool transa, bool transb, bool trans_batch_a, bool trans_batch_b,
+                                     const TensorShape& output_shape,
                                      int64_t& stride_A, int64_t& stride_B, int64_t& stride_C, int64_t& batch_count) {
   size_t left_num_dims = left_shape.NumDimensions();
   size_t right_num_dims = right_shape.NumDimensions();
@@ -98,6 +99,10 @@ static bool CanUseStridedBatchedGemm(const TensorShape& left_shape, const Tensor
   int64_t left_p = left_shape.SizeToDimension(left_num_dims - 2);
   if (trans_batch_a) {
     left_p = left_p * left_shape[left_num_dims - 2] / left_shape[0];
+  }
+  // Equal input batch counts do not imply equal broadcast shapes.
+  if (left_p != output_shape.SizeToDimension(output_shape.NumDimensions() - 2)) {
+    return false;
   }
   int64_t left_k = transa ? left_shape[left_leading_axis] : left_shape[left_num_dims - 1];
 
@@ -225,7 +230,8 @@ Status FuncMatMul(
         cuda_kernel->UseTF32()));
     return Status::OK();
   } else if (CanUseStridedBatchedGemm(A->Shape(), B->Shape(),
-                                      trans_A, trans_B, trans_batch_B, trans_batch_B, stride_A, stride_B, stride_C, batch_count)) {
+                                      trans_A, trans_B, trans_batch_B, trans_batch_B, helper.OutputShape(),
+                                      stride_A, stride_B, stride_C, batch_count)) {
     CUBLAS_RETURN_IF_ERROR(cublasGemmStridedBatchedHelper(cuda_kernel->GetCublasHandle(ctx),
                                                           cuda_trans_B,
                                                           cuda_trans_A,
@@ -508,7 +514,8 @@ Status MatMul<T>::ComputeDefault(OpKernelContext* ctx, MatMulComputeHelper& help
     }
     return run_cublas();
   } else if (CanUseStridedBatchedGemm(left_X->Shape(), right_X->Shape(),
-                                      transa, transb, trans_batch_a_, trans_batch_b_, stride_A, stride_B, stride_C, batch_count)) {
+                                      transa, transb, trans_batch_a_, trans_batch_b_, helper.OutputShape(),
+                                      stride_A, stride_B, stride_C, batch_count)) {
     CUBLAS_RETURN_IF_ERROR(cublasGemmStridedBatchedHelper(GetCublasHandle(ctx),
                                                           transB,
                                                           transA,
