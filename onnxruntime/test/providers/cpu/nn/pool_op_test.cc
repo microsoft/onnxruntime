@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 #include <limits>
+#include <numeric>
 
 #include "core/providers/cpu/nn/pool.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
@@ -2272,6 +2273,56 @@ TEST(PoolTest, LpPoolCeilMode) {
   // TensorRT does not support 1d pooling
   test.Run(OpTester::ExpectResult::kExpectSuccess, "",
            {kCudaExecutionProvider, kCudaNHWCExecutionProvider, kTensorrtExecutionProvider});
+}
+
+// With stride > kernel the input can be larger than what the windows span. auto_pad=SAME_* must then use no padding,
+// not a negative amount.
+TEST(PoolTest, SameAutoPadWithStrideLargerThanKernel) {
+  auto run = [](const std::string& op, int opset, const char* auto_pad, int64_t kernel, int64_t stride,
+                const std::vector<int64_t>& input_dims, const std::vector<int64_t>& expected_dims,
+                const std::vector<float>& expected) {
+    SCOPED_TRACE(MakeString(op, " opset ", opset, " ", auto_pad, " kernel ", kernel, " stride ", stride));
+    const size_t rank = input_dims.size() - 2;
+    std::vector<float> input(static_cast<size_t>(TensorShape(input_dims).Size()));
+    std::iota(input.begin(), input.end(), 1.0f);
+
+    OpTester test(op, opset);
+    test.AddAttribute("auto_pad", auto_pad);
+    test.AddAttribute("kernel_shape", std::vector<int64_t>(rank, kernel));
+    test.AddAttribute("strides", std::vector<int64_t>(rank, stride));
+    test.AddInput<float>("X", input_dims, input);
+    test.AddOutput<float>("Y", expected_dims, expected);
+
+    // These EPs don't use PoolAttributes for the padding. TensorRT also has no 1D pooling.
+    std::unordered_set<std::string> excluded_eps = {
+        kDnnlExecutionProvider, kQnnExecutionProvider, kTensorrtExecutionProvider, kOpenVINOExecutionProvider,
+        kCoreMLExecutionProvider, kNnapiExecutionProvider, kWebNNExecutionProvider};
+    if (op == "LpPool") {
+      // The CUDA EP has no LpPool kernel.
+      excluded_eps.insert({kCudaExecutionProvider, kCudaNHWCExecutionProvider});
+    }
+    test.Run(OpTester::ExpectResult::kExpectSuccess, "", excluded_eps);
+  };
+
+  for (const char* auto_pad : {"SAME_UPPER", "SAME_LOWER"}) {
+    for (int64_t stride : {2, 3, 6}) {
+      std::vector<float> expected;
+      for (int64_t i = 0; i < 6; i += stride) {
+        expected.push_back(static_cast<float>(i + 1));
+      }
+      const std::vector<int64_t> expected_dims{1, 1, static_cast<int64_t>(expected.size())};
+      run("MaxPool", 12, auto_pad, 1, stride, {1, 1, 6}, expected_dims, expected);
+      run("AveragePool", 11, auto_pad, 1, stride, {1, 1, 6}, expected_dims, expected);
+      run("AveragePool", 19, auto_pad, 1, stride, {1, 1, 6}, expected_dims, expected);
+      run("LpPool", 18, auto_pad, 1, stride, {1, 1, 6}, expected_dims, expected);
+    }
+
+    // 1x1 max pool with stride 2, used as shortcut in ResNet models converted from TensorFlow
+    run("MaxPool", 12, auto_pad, 1, 2, {1, 1, 4, 4}, {1, 1, 2, 2}, {1.0f, 3.0f, 9.0f, 11.0f});
+
+    // Windows with more than one element. XNNPACK does not take 1x1 pooling.
+    run("MaxPool", 12, auto_pad, 2, 4, {1, 1, 7, 7}, {1, 1, 2, 2}, {9.0f, 13.0f, 37.0f, 41.0f});
+  }
 }
 
 TEST(PoolTest, GlobalLpPool) {
