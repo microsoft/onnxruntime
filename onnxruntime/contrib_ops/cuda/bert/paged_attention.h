@@ -58,6 +58,7 @@ class PagedAttention final : public CudaKernel {
   bool is_latent_kv_;
   int v_head_size_;
   int rotary_offset_;
+  bool output_gate_packed_ = false;  // the output gate is the tail of the packed QKV query rows
   float qk_clip_{0.0f};
   float rel_clip_{0.0f};
   bool v_rms_norm_{false};
@@ -77,6 +78,22 @@ class PagedAttention final : public CudaKernel {
   // Defaults on; ORT_ENABLE_XQA_PER_CHANNEL_KV=0 routes those steps to the portable FP32 kernel,
   // which resolves scale tables whose dynamic range exceeds what the fold can represent.
   bool enable_per_channel_xqa_;
+  // Decode and causal speculative verification of a 16-row query group per KV head (GQA 8 / 16, BF16 query, INT8
+  // cache, head 128) run on the split-KV tensor-core kernel of paged_gqa_decode.cu instead of XQA. Defaults on;
+  // ORT_PAGED_GQA_DECODE=0 keeps XQA.
+  bool enable_gqa_decode_;
+  // The fused QK-Norm / RoPE prologue of BFloat16 heads of 128 channels runs the vectorized kernel, which is bitwise
+  // identical to the per-head one. Defaults on; ORT_PAGED_QK_PROLOGUE_VEC=0 keeps one block per (token, head).
+  bool enable_vectorized_qk_prologue_;
+  // Causal prefill of one sequence over a quantized cache runs on cuDNN SDPA (SM 9.x) instead of FlashAttention, where
+  // cuDNN's automatic tier is allowed. ORT_PAGED_CUDNN_PREFILL=0 keeps FlashAttention.
+  bool enable_cudnn_prefill_;
+  // Its full-attention layers read the sequence lengths back to run a graph without a padding mask, where cuDNN
+  // supports that. ORT_PAGED_CUDNN_PREFILL=2 keeps the padding mask.
+  bool enable_cudnn_prefill_host_lengths_;
+  // Whether k_scale (input 14) and both QK-Norm weights (inputs 12, 13) are constant initializers.
+  bool k_scale_constant_ = false;
+  bool qk_norm_weights_constant_ = false;
   // cuDNN paged SDPA (decode-only tier). Mirrors GroupQueryAttention: the standard sdpa_kernel bit
   // and ORT_ENABLE_CUDNN_FLASH_ATTENTION opt users in explicitly, and sm>=90 gets it automatically
   // via AllowCudnnFlashAttentionAuto(). ORT_ENABLE_CUDNN_FLASH_ATTENTION=0 is the shared kill switch

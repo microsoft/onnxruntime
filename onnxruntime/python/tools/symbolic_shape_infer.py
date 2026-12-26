@@ -1313,6 +1313,9 @@ class SymbolicShapeInference:
     def _infer_MatMulNBits(self, node):  # noqa: N802
         lhs_shape = self._get_shape(node, 0)
         rhs_shape = [get_attribute(node, "K"), get_attribute(node, "N")]
+        if get_attribute(node, "activation") == b"swiglu":
+            # SiLU(gate) * up halves the N gate and up columns
+            rhs_shape[1] //= 2
         lhs_rank = len(lhs_shape)
         assert lhs_rank > 0
         if lhs_rank == 1:
@@ -2626,7 +2629,12 @@ class SymbolicShapeInference:
             # instead of silently emitting a truncated output width.
             head_size = None
             if query_shape is not None and len(query_shape) == 2 and is_literal(query_shape[1]) and num_heads:
-                divisor = num_heads if is_latent_kv else (num_heads + 2 * (kv_num_heads or 0))
+                if is_latent_kv:
+                    divisor = num_heads
+                else:
+                    # A packed output gate (output_gate_packed=1) adds num_heads heads after V.
+                    output_gate_packed = get_attribute(node, "output_gate_packed", 0)
+                    divisor = num_heads + 2 * (kv_num_heads or 0) + (num_heads if output_gate_packed else 0)
                 if divisor > 0 and query_shape[1] % divisor == 0:
                     head_size = query_shape[1] // divisor
             if head_size is not None:

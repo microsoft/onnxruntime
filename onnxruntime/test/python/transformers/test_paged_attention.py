@@ -86,6 +86,10 @@ class Config:
     use_head_sink = False
     use_qk_norm = False
     qk_norm_epsilon = 1e-6
+    # Sigmoid output gate: a separate 'output_gate' input, or (output_gate_packed, packed QKV only) gate rows
+    # after V in the packed query.
+    use_output_gate = False
+    output_gate_packed = False
     # Quantized paged KV cache. "float16" keeps the cache unquantized; "int8" and "fp8" store the
     # cache in the corresponding narrow type and require a matching non-"NONE" quant type.
     kv_cache_type = "float16"
@@ -254,6 +258,9 @@ def create_paged_attention_graph(
         "k_scale" if has_k_scale else "",
         "v_scale" if has_v_scale else "",
         "attention_metadata" if has_attention_metadata else "",
+        "",  # rel_query
+        "",  # rel_pos_table
+        "output_gate" if config.use_output_gate and not config.output_gate_packed else "",
     ]
     last_optional_idx = -1
     for i, name in enumerate(optional_inputs):
@@ -292,6 +299,8 @@ def create_paged_attention_graph(
     # qk_norm_epsilon is only needed when QK-Norm is exercised.
     if config.use_qk_norm:
         node_attrs["qk_norm_epsilon"] = config.qk_norm_epsilon
+    if config.output_gate_packed:
+        node_attrs["output_gate_packed"] = 1
     if not getattr(config, "is_causal", True):
         node_attrs["is_causal"] = 0
 
@@ -314,7 +323,11 @@ def create_paged_attention_graph(
                 num_tokens,
                 (config.num_heads * config.head_size)
                 if not config.packed
-                else (config.num_heads * config.head_size + 2 * config.kv_num_heads * config.head_size),
+                else (
+                    config.num_heads * config.head_size
+                    + 2 * config.kv_num_heads * config.head_size
+                    + (config.num_heads * config.head_size if config.output_gate_packed else 0)
+                ),
             ],
         ),
         helper.make_tensor_value_info(
@@ -403,6 +416,12 @@ def create_paged_attention_graph(
         graph_input += [
             helper.make_tensor_value_info("q_norm_weight", TensorProto.FLOAT16, [config.head_size]),
             helper.make_tensor_value_info("k_norm_weight", TensorProto.FLOAT16, [config.head_size]),
+        ]
+    if config.use_output_gate and not config.output_gate_packed:
+        graph_input += [
+            helper.make_tensor_value_info(
+                "output_gate", TensorProto.FLOAT16, [num_tokens, config.num_heads * config.head_size]
+            ),
         ]
     if has_k_scale:
         graph_input += [
@@ -505,6 +524,7 @@ def paged_attention_func(
     k_norm_weight=None,
     k_scale=None,
     v_scale=None,
+    output_gate=None,
 ):
     num_tokens = cumulative_sequence_length[-1].item()
     num_blocks = key_cache.shape[0]
@@ -573,6 +593,7 @@ def paged_attention_func(
         ("k_norm_weight", k_norm_weight),
         ("k_scale", k_scale),
         ("v_scale", v_scale),
+        ("output_gate", output_gate),
     ):
         if tensor is not None:
             ort_inputs[name] = tensor.detach().cpu().numpy()
@@ -1064,8 +1085,19 @@ def parity_check_paged_attention(
     )
     out_ref = out_ref.detach().cpu().numpy()
 
+    gate_unpad = None
+    if config.use_output_gate:
+        gate_unpad = (
+            torch.randn(
+                q_unpad.shape[0], config.num_heads * config.head_size, device=config.torch_device, dtype=torch.float16
+            )
+            * 2.0
+        )
     if config.packed:
-        q_unpad = torch.concatenate([q_unpad, k_unpad, v_unpad], dim=1)
+        packed_parts = [q_unpad, k_unpad, v_unpad]
+        if config.output_gate_packed:
+            packed_parts.append(gate_unpad)
+        q_unpad = torch.concatenate(packed_parts, dim=1)
         k_unpad = None
         v_unpad = None
     out, updated_k_cache_paged, updated_v_cache_paged = paged_attention_func(
@@ -1088,6 +1120,7 @@ def parity_check_paged_attention(
         k_norm_weight=k_norm_weight,
         k_scale=k_scale,
         v_scale=v_scale,
+        output_gate=gate_unpad if config.use_output_gate and not config.output_gate_packed else None,
     )
     if config.kv_cache_type != "float16":
         updated_k_cache_paged = dequantize_kv(updated_k_cache_paged, k_scale_b).cpu().numpy()
@@ -1141,6 +1174,13 @@ def parity_check_paged_attention(
         new_seqlen = cum_seqlens[i + 1] - cum_seqlens[i]
         out_i = out[cum_seqlens[i] : cum_seqlens[i + 1]]
         out_ref_i = out_ref[i, :new_seqlen]
+        if gate_unpad is not None:
+            # T(output * T(sigmoid(gate))), as the schema specifies.
+            gate_i = (
+                gate_unpad[cum_seqlens[i] : cum_seqlens[i + 1]].float().reshape(-1, config.num_heads, config.head_size)
+            )
+            sig = torch.sigmoid(gate_i).half().float().cpu().numpy()
+            out_ref_i = (out_ref_i.astype(numpy.float32) * sig).astype(numpy.float16)
         numpy.testing.assert_allclose(
             out_i, out_ref_i, rtol=rtol, atol=atol, equal_nan=k_scale_max_override is None, err_msg=err_msg
         )
@@ -1473,6 +1513,21 @@ class TestPagedAttentionFeatures(unittest.TestCase):
                 sdpa_kernel=SDPA_KERNEL_EFFICIENT_ATTENTION,
             )
         self.assertIn("head_sink", str(ctx.exception))
+
+    # ---- Output gate -------------------------------------------------------------------
+
+    def test_output_gate(self):
+        parity_check_paged_attention(self._config(use_output_gate=True), rtol=5e-3, atol=5e-3)
+
+    def test_output_gate_packed(self):
+        # The gate rows follow V in the packed query and are read in place with the packed row stride.
+        config = self._config(packed=True, use_output_gate=True, output_gate_packed=True)
+        parity_check_paged_attention(config, rtol=5e-3, atol=5e-3)
+
+    def test_output_gate_packed_requires_packed_qkv(self):
+        with self.assertRaises(Exception) as ctx:
+            parity_check_paged_attention(self._config(output_gate_packed=True), rtol=5e-3, atol=5e-3)
+        self.assertIn("output_gate_packed", str(ctx.exception))
 
     # ---- QK-Norm -----------------------------------------------------------------------
 
@@ -2926,10 +2981,10 @@ class TestPagedAttentionXqaDecode(unittest.TestCase):
         if expect_xqa is None:
             run()
             return
-        with patch.dict(
-            os.environ,
-            {"ORT_ENABLE_ATTENTION_KERNEL_DEBUG_INFO": "1", "ORT_ENABLE_XQA": "1"},
-        ):
+        env = {"ORT_ENABLE_ATTENTION_KERNEL_DEBUG_INFO": "1", "ORT_ENABLE_XQA": "1"}
+        if per_channel_xqa is not None:
+            env["ORT_ENABLE_XQA_PER_CHANNEL_KV"] = "1" if per_channel_xqa else "0"
+        with patch.dict(os.environ, env):
             debug_output = capture_native_stdout(run)
         if expect_xqa:
             self.assertIn("SdpaKernel=XQA", debug_output)
@@ -2981,6 +3036,21 @@ class TestPagedAttentionXqaDecode(unittest.TestCase):
         self.assertIn("Operator=PagedAttention", debug_output)
         self.assertIn("SdpaKernel=XQA", debug_output)
         self.assertIn("GqaGroupSize=6", debug_output)
+
+    @parameterized.expand([("separate", False), ("packed", True)])
+    def test_xqa_output_gate_per_channel(self, _, packed_gate):
+        # On XQA the PER_CHANNEL V scale and the sigmoid gate run as one epilogue; a packed gate is read in place
+        # after V in the packed query (Muse Glimmer: head size 128, group 16).
+        self._check_xqa(
+            quant_type="PER_CHANNEL",
+            head_size=128,
+            num_heads=32,
+            kv_num_heads=2,
+            packed=packed_gate,
+            use_output_gate=True,
+            output_gate_packed=packed_gate,
+            expect_xqa=True,
+        )
 
     @parameterized.expand([("128", 128), ("256", 256), ("512", 512)])
     def test_xqa_block_size(self, _, block_size):
@@ -3192,6 +3262,39 @@ class TestPagedAttentionXqaDecode(unittest.TestCase):
 
     def test_xqa_qk_norm_and_slot_mapping(self):
         self._check_xqa(use_qk_norm=True, use_slot_mapping=True, rotary=True, atol=2e-2)
+
+    @parameterized.expand([("separate", False), ("packed", True)])
+    def test_xqa_output_gate_with_rotary_and_qk_norm(self, _, packed_gate):
+        # The prologue (QK-Norm, then rotary) must read Q and K at the same offsets with the gate heads after V in a
+        # packed query, and the gate must reach the XQA epilogue unchanged (Muse Glimmer: head size 128, group 16).
+        self._check_xqa(
+            quant_type="PER_CHANNEL",
+            head_size=128,
+            num_heads=32,
+            kv_num_heads=2,
+            packed=packed_gate,
+            use_output_gate=True,
+            output_gate_packed=packed_gate,
+            use_qk_norm=True,
+            rotary=True,
+            atol=2e-2,
+            expect_xqa=True,
+        )
+
+    def test_xqa_packed_output_gate_with_interleaved_rotary(self):
+        self._check_xqa(
+            quant_type="PER_CHANNEL",
+            head_size=128,
+            num_heads=32,
+            kv_num_heads=2,
+            packed=True,
+            use_output_gate=True,
+            output_gate_packed=True,
+            rotary=True,
+            rotary_interleaved=True,
+            atol=2e-2,
+            expect_xqa=True,
+        )
 
     # ---- fallback -----------------------------------------------------------------------
 

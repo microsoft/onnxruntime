@@ -663,15 +663,23 @@ static const char* const kOrtSessionOptionsCudaMoeGemvTcMinRows = "ep.cuda.moe_g
 /// the threshold holds for every decode launch. Overrides ORT_QMOE_INT3_TC_MIN_ROUTES.
 static const char* const kOrtSessionOptionsCudaQmoeInt3TcMinRoutes = "ep.cuda.qmoe_int3_tc_min_routes";
 
-/// Minimum number of rows M from which the INT8 MatMulNBits (fpA_intB path, no zero points, no bias) dequantizes the
-/// weight once and runs one cuBLAS GEMM instead of the row-chunked CUTLASS mixed-input GEMM. "0" disables. Default 512
-/// on SM 9.0 and 0 (disabled) on other architectures. Overrides ORT_FPA_INTB_DEQUANT_GEMM_MIN_M.
+/// Minimum number of rows M from which the INT8 or INT4 MatMulNBits (fpA_intB path, no zero points, no bias)
+/// dequantizes the weight once (INT4: in column slices) and runs cuBLAS GEMMs instead of the row-chunked CUTLASS
+/// mixed-input GEMM. "0" disables. Default 512 on SM 9.0 and 0 (disabled) on other architectures. Overrides
+/// ORT_FPA_INTB_DEQUANT_GEMM_MIN_M.
 static const char* const kOrtSessionOptionsCudaFpAIntBDequantGemmMinM = "ep.cuda.fpa_intb_dequant_gemm_min_m";
 
 /// "1" lets 8-bit MatMulNBits nodes with the default accuracy_level 0 take the SM 12.0 W8A8 INT8 Tensor Core prefill
 /// path, which rounds activations to INT8 ("0" or unset: only accuracy_level 4 nodes take it). Overrides
 /// ORT_MATMUL_NBITS_W8A8_PREFILL. CUDA graph capture uses the CUTLASS route instead.
 static const char* const kOrtSessionOptionsCudaMatMulNBitsW8A8Prefill = "ep.cuda.matmul_nbits_w8a8_prefill";
+
+/// "1" lets 4-bit MatMulNBits nodes (BF16 or FP16 activations, SM80 weight layout, no zero points, no bias) on SM 9.0
+/// run their large-M products (the rows that take the dequantize + cuBLAS route, see
+/// kOrtSessionOptionsCudaFpAIntBDequantGemmMinM) as FP8 E4M3 GEMMs: activation rows and weight columns are rounded to
+/// E4M3 with power-of-two scales. Decode-sized products keep the exact path. Default "0". Overrides
+/// ORT_MATMUL_NBITS_FP8_PREFILL. CUDA graph capture uses the CUTLASS route instead.
+static const char* const kOrtSessionOptionsCudaMatMulNBitsFp8Prefill = "ep.cuda.matmul_nbits_fp8_prefill";
 
 /// CUDA QMoE INT3 grouped-prefill controls. Resolved once when the kernel is created; session entries override the
 /// corresponding environment variables. Switches accept only "0" or "1"; invalid values fail initialization.

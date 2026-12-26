@@ -40,7 +40,7 @@ __device__ __forceinline__ T VarlenDynamicConvValue(
   return from_float<T>(__fadd_rn(to_float(term_current), to_float(term_masked)));
 }
 
-template <typename T, bool AllOnes, bool PrefixOnly = false>
+template <typename T, bool AllOnes>
 __global__ void VarlenDynamicCausalConvKernel(
     const T* __restrict__ input, const T* __restrict__ weight,
     const T* initial_state, T* __restrict__ output, T* final_state,
@@ -79,8 +79,7 @@ __global__ void VarlenDynamicCausalConvKernel(
   const int captured = state_update == nullptr
                            ? 0
                            : max(0, min(min(capture_count[batch], state_update_capacity), local_length));
-  const int evaluated_length = PrefixOnly ? min(1, local_length) : local_length;
-  for (int position = 0; position < evaluated_length; ++position) {
+  for (int position = 0; position < local_length; ++position) {
     const int token = start + position;
     const int64_t input_index = static_cast<int64_t>(token) * channels + channel;
     const int64_t delta_index = (static_cast<int64_t>(token) * projected_taps + delta_offset) * groups + group;
@@ -93,23 +92,34 @@ __global__ void VarlenDynamicCausalConvKernel(
     }
     previous = current;
   }
-  final_state[state_index] =
-      (PrefixOnly && local_length > 0) ? input[static_cast<int64_t>(end - 1) * channels + channel] : previous;
+  final_state[state_index] = previous;
 }
 
+// One launch for rows of any length. Items [0, total_tokens * channels) are the
+// tokens; item (token, channel) of a row's first token also writes the row's final state (its last input), after it
+// read the initial state, so initial_state and final_state may alias as in the prefix kernel. Items past the tokens
+// are the (request, channel) pairs, and keep the state of an empty row.
 template <typename T>
-__global__ void VarlenDynamicCausalConvBodyKernel(
-    const T* __restrict__ input, const T* __restrict__ weight, T* __restrict__ output,
+__global__ void VarlenDynamicCausalConvFusedKernel(
+    const T* __restrict__ input, const T* __restrict__ weight,
+    const T* initial_state, T* __restrict__ output, T* final_state,
     T* state_update, const int32_t* __restrict__ cu_seqlens,
     const int32_t* __restrict__ capture_count,
     const T* __restrict__ kernel_delta, const T* __restrict__ previous_mask,
     int batch_size, int total_tokens, int channels, int projected_taps,
     int groups, int group_size, int delta_offset, int state_update_capacity) {
   if (cu_seqlens[0] != 0 || cu_seqlens[batch_size] != total_tokens) return;
-  const int64_t total_elements = static_cast<int64_t>(total_tokens) * channels;
+  const int64_t token_items = static_cast<int64_t>(total_tokens) * channels;
+  const int64_t total_items = token_items + static_cast<int64_t>(batch_size) * channels;
   const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
   for (int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-       index < total_elements; index += stride) {
+       index < total_items; index += stride) {
+    if (index >= token_items) {
+      const int64_t pair = index - token_items;
+      const int batch = static_cast<int>(pair / channels);
+      if (cu_seqlens[batch] == cu_seqlens[batch + 1]) final_state[pair] = initial_state[pair];
+      continue;
+    }
     const int token = static_cast<int>(index / channels);
     const int channel = static_cast<int>(index % channels);
     int batch = 0;
@@ -124,12 +134,14 @@ __global__ void VarlenDynamicCausalConvBodyKernel(
     if (batch >= batch_size) continue;
     const int start = cu_seqlens[batch];
     const int end = cu_seqlens[batch + 1];
-    if (start < 0 || start >= end || end > total_tokens || token <= start) continue;
+    if (start < 0 || start >= end || end > total_tokens) continue;
+    const int64_t state_index = static_cast<int64_t>(batch) * channels + channel;
+    const T current = input[index];
+    const T previous = token == start ? initial_state[state_index] : input[index - channels];
     const int64_t delta_index =
         (static_cast<int64_t>(token) * projected_taps + delta_offset) * groups + channel / group_size;
-    const T current = input[index];
     output[index] = VarlenDynamicConvValue(
-        current, input[index - channels],
+        current, previous,
         to_float(weight[static_cast<int64_t>(channel) * 2 + 1]),
         to_float(weight[static_cast<int64_t>(channel) * 2]),
         kernel_delta[delta_index], kernel_delta[delta_index + groups], previous_mask[token]);
@@ -139,6 +151,9 @@ __global__ void VarlenDynamicCausalConvBodyKernel(
     const int position = token - start;
     if (position < captured) {
       state_update[(static_cast<int64_t>(batch) * state_update_capacity + position) * channels + channel] = current;
+    }
+    if (token == start) {
+      final_state[state_index] = input[static_cast<int64_t>(end - 1) * channels + channel];
     }
   }
 }
@@ -1552,15 +1567,10 @@ Status LaunchVarlenCausalConvWithStateKernel(
     ORT_RETURN_IF_NOT(blocks <= std::numeric_limits<int>::max(),
                       "VarlenCausalConvWithState: dynamic kernel grid exceeds INT_MAX blocks");
     if (!all_ones && total_tokens > static_cast<int64_t>(batch_size) * 8) {
-      VarlenDynamicCausalConvKernel<T, false, true><<<static_cast<unsigned int>(blocks), threads, 0, stream>>>(
+      const int64_t items = (static_cast<int64_t>(total_tokens) + batch_size) * channels;
+      const int fused_blocks = static_cast<int>(std::min<int64_t>((items + threads - 1) / threads, 65535));
+      VarlenDynamicCausalConvFusedKernel<T><<<fused_blocks, threads, 0, stream>>>(
           input, weight, initial_state, output, final_state, state_update, cu_seqlens, capture_count,
-          kernel_delta, previous_mask, batch_size, total_tokens, channels, projected_taps,
-          groups, group_size, delta_offset, state_update_capacity);
-      CUDA_RETURN_IF_ERROR(cudaGetLastError());
-      const int64_t elements = static_cast<int64_t>(total_tokens) * channels;
-      const int body_blocks = static_cast<int>(std::min<int64_t>((elements + threads - 1) / threads, 65535));
-      VarlenDynamicCausalConvBodyKernel<T><<<body_blocks, threads, 0, stream>>>(
-          input, weight, output, state_update, cu_seqlens, capture_count,
           kernel_delta, previous_mask, batch_size, total_tokens, channels, projected_taps,
           groups, group_size, delta_offset, state_update_capacity);
     } else if (all_ones) {

@@ -977,6 +977,54 @@ TEST(Int4DecodeTileTest, ProfilerEligibilityAndFallback) {
   }
 }
 
+// A 16-token speculative verify step runs MatMulNBits at M = 16, which the scalar GEMV does not support but the BF16 /
+// FP16 INT4 tensor-core GEMV does on SM 9.x, so the profiler admits the CUDA kernel tactic there only in that case.
+TEST(Int4DecodeTileTest, ProfilerAdmitsTensorCoreGemvAtSixteenRows) {
+  struct Profiler : wo_profile::WeightOnlyGroupwiseQuantGemmPluginProfiler {
+    explicit Profiler(WeightOnlyGemmRunnerPtr runner) { mRunner = std::move(runner); }
+    using WeightOnlyGroupwiseQuantGemmPluginProfiler::checkTactic;
+  };
+  using Runner = onnxruntime::llm::kernels::cutlass_kernels::CutlassFpAIntBGemmRunner<
+      half, cutlass::uint4b_t, cutlass::WeightOnlyQuantOp::FINEGRAINED_SCALE_ONLY>;  // checkTactic does not run it
+  auto runner = std::make_shared<Runner>();
+  runner->setArch(80);
+  Profiler profiler(runner);
+  profiler.setQuant(4, false, false);
+  profiler.setGroupSize(32);
+  profiler.setCudaKernelType(wo::KernelType::BF16Int4Groupwise, 80);
+  profiler.setDeviceInfo(90, 132);
+  profiler.setTensorCoreGemv(true);
+  CutlassGemmConfig tactic;
+  tactic.enableCudaKernel = true;
+  tactic.cudaKernelVariant = 0;
+  // n is the packed width in 16-bit elements: 2176 -> 8704 INT4 output columns.
+  constexpr int kPackedN = 2176;
+  constexpr int kK = 6656;
+  EXPECT_TRUE(profiler.checkTactic(15, kPackedN, kK, tactic));
+  EXPECT_TRUE(profiler.checkTactic(16, kPackedN, kK, tactic));
+  EXPECT_FALSE(profiler.checkTactic(17, kPackedN, kK, tactic));
+  EXPECT_FALSE(profiler.checkTactic(16, kPackedN, 6656 + 32, tactic));  // K must be a multiple of 128
+
+  profiler.setTensorCoreGemv(false);
+  EXPECT_FALSE(profiler.checkTactic(16, kPackedN, kK, tactic));
+  profiler.setTensorCoreGemv(true);
+  for (int device_sm : {80, 89, 100, 120}) {
+    profiler.setDeviceInfo(device_sm, 132);
+    EXPECT_FALSE(profiler.checkTactic(16, kPackedN, kK, tactic)) << device_sm;
+  }
+  profiler.setDeviceInfo(90, 132);
+  profiler.setCudaKernelType(wo::KernelType::BF16Int4Groupwise, 90);  // Hopper-native weight layout
+  EXPECT_FALSE(profiler.checkTactic(16, kPackedN, kK, tactic));
+  profiler.setCudaKernelType(wo::KernelType::FP16Int4Groupwise, 80);
+  EXPECT_TRUE(profiler.checkTactic(16, kPackedN, kK, tactic));
+  profiler.setCudaKernelType(wo::KernelType::BF16Int4Groupwise, 80);
+  profiler.setGroupSize(64);
+  EXPECT_FALSE(profiler.checkTactic(16, kPackedN, kK, tactic));
+  profiler.setGroupSize(32);
+  profiler.setQuant(4, false, true);
+  EXPECT_FALSE(profiler.checkTactic(16, kPackedN, kK, tactic));
+}
+
 TEST(FpAIntBGemvTest, A100M8DispatchUsesMeasuredWindows) {
   for (int group_size : {32, 64, 128}) {
     for (int k : {1024, 2048, 3072, 4096, 8192}) {

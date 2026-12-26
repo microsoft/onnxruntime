@@ -226,8 +226,9 @@ struct Params {
   bool paired_k = false;
   bool wave_aware = false;
   bool debug = false;
-  // Allows the tensor-core INT8 kernel for BF16 activations with symmetric group-wise INT8 weights, M = 1..8, on
-  // SM 9.0 (device_sm and device_sm_count must be reported). Other launches ignore it.
+  // Allows the tensor-core kernels for BF16 activations with symmetric group-wise weights: INT8 at M = 1..8 on SM 8.9+
+  // and group-32 INT4 at M = 2..16 on SM 9.x (device_sm and device_sm_count must be reported). Other launches ignore
+  // it.
   bool tensor_core = false;
   int decode_variant = 0;
   // Device that runs the launch, reported by the caller (0 = unknown, which selects the device-independent
@@ -236,6 +237,14 @@ struct Params {
   // CUDA runtime on every launch.
   int device_sm = 0;        // major * 10 + minor
   int device_sm_count = 0;  // multiProcessorCount
+  // Fused SwiGLU (MatMulNBits activation = "swiglu"): the n weight columns alternate blocks of 4 gate and 4 up columns,
+  // and `out` is [m, n / 2] = SwiGLU(gate, up) of the activation-type-rounded gate and up values. Served by the scalar
+  // GEMV and the BF16 INT4 tensor-core GEMV; the caller must not select another kernel.
+  bool swiglu = false;
+  // Whether `weight` and `scales` are constants, not written by an earlier kernel in the stream. Under programmatic
+  // dependent launch the tensor-core GEMVs load them before waiting for the producer of the activations, so they use
+  // a plain launch when this is false.
+  bool constant_weights = true;
 
   Params(ConstPointer _act, ConstPointer _act_scale, ConstPointer _weight, ConstPointer _scales, ConstPointer _zeros,
          ConstPointer _bias, Pointer _out, float _alpha, int _m, int _n, int _k, int _groupsize, KernelType _type,
@@ -264,6 +273,10 @@ bool is_supported(int device_arch, int kernel_arch, KernelType kernel_type);
 // FP16/BF16 × symmetric INT4 with group size 32 and SM80-interleaved weights.
 bool LaunchFp16Int4ShortGemm(const Params& params, cudaStream_t stream, int max_m = 16);
 bool LaunchBf16Int4ShortGemm(const Params& params, cudaStream_t stream, int max_m = 16);
+// BF16 / FP16 x symmetric INT4, group size 32, SM80-interleaved weights, 1..16 rows: tensor-core GEMV with deep load
+// pipelining (see int4_tc_gemv.cuh). Returns false without launching for unsupported launches.
+bool LaunchBf16Int4TcGemv(const Params& params, cudaStream_t stream);
+bool LaunchFp16Int4TcGemv(const Params& params, cudaStream_t stream);
 bool LaunchBf16Int8ShortGemm(const Params& params, cudaStream_t stream);
 
 // Dequantizes symmetric INT8 weights in the SM80-interleaved layout that kernel_launcher reads for packing arch 80
@@ -273,6 +286,25 @@ bool LaunchBf16Int8ShortGemm(const Params& params, cudaStream_t stream);
 // unaligned weight/scale/output pointer, or n * k / 32 >= 2^31.
 bool dequantize_int8_interleaved(KernelType type, const void* weight, const void* scales, void* out, int n, int k,
                                  int group_size, cudaStream_t stream);
+
+// INT4 counterpart of dequantize_int8_interleaved for the SM80 interleaved layout, over a slice of n_cols columns
+// (a multiple of dequantize_int4_slice_columns()) whose weights and scales start at the given pointers; scales keep
+// the full matrix's row stride scale_stride. Returns false when the arguments are unsupported.
+bool dequantize_int4_interleaved(KernelType type, const void* weight, const void* scales, void* out, int n_cols,
+                                 int k, int group_size, int scale_stride, cudaStream_t stream);
+int dequantize_int4_slice_columns();
+
+// FP8 prefill operands (fp8_prefill.cuh). dequantize_int4_interleaved_to_fp8 writes a slice like
+// dequantize_int4_interleaved, as FP8 E4M3 bytes of weight / col_scales[c], where col_scales[c] (and
+// col_inv_scales[c] = 1 / col_scales[c]) is the power of two that brings the column's largest possible |weight| into
+// the E4M3 range.
+// quantize_rows_to_fp8 writes each row of a (the activation type of `type`) as E4M3 bytes of value / a_scales[r], with
+// a power-of-two a_scales[r] set by the row's largest |value|. Both return false when the arguments are unsupported.
+bool dequantize_int4_interleaved_to_fp8(KernelType type, const void* weight, const void* scales, uint8_t* out,
+                                        float* col_scales, float* col_inv_scales, int n_cols, int k, int group_size,
+                                        int scale_stride, cudaStream_t stream);
+bool quantize_rows_to_fp8(KernelType type, const void* a, uint8_t* a8, float* a_scales, int m, int k,
+                          cudaStream_t stream);
 
 bool dequantize_int8_interleaved_to_row_int8(KernelType type, const void* weight, const void* scales,
                                              int8_t* w_i8, float* w_scales, int n, int k, int group_size,

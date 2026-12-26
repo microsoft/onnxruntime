@@ -123,18 +123,20 @@ Status Check_Q_K_Latent(const T* query, const T* key, const T* value, const int 
 
 template <typename T = Tensor>
 Status Check_QKV(const T* packed_qkv, const T* value, const int num_heads, const int kv_num_heads, int& token_count,
-                 int& q_hidden_size, int& kv_hidden_size, int& head_size) {
+                 int& q_hidden_size, int& kv_hidden_size, int& head_size, const int extra_heads = 0) {
   const auto& packed_dims = packed_qkv->Shape().GetDims();
   if (packed_dims.size() != 2) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "Input 'query' is expected to have 2 dimensions, got ",
                            packed_dims.size());
   }
   token_count = static_cast<int>(packed_dims[0]);
-  const int64_t packed_hidden_factor = static_cast<int64_t>(num_heads) + 2LL * kv_num_heads;
+  // extra_heads: heads packed after V (the output gate with 'output_gate_packed').
+  const int64_t packed_hidden_factor = static_cast<int64_t>(num_heads) + 2LL * kv_num_heads + extra_heads;
   if (packed_dims[1] % packed_hidden_factor != 0) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
-                           "Packed input 'query' hidden size must be a multiple of num_heads + 2 * kv_num_heads. Got ",
-                           packed_dims[1], " % ", packed_hidden_factor, " == ", packed_dims[1] % packed_hidden_factor);
+                           "Packed input 'query' hidden size must be a multiple of num_heads + 2 * kv_num_heads",
+                           extra_heads > 0 ? " + num_heads (packed output gate)" : "", ". Got ", packed_dims[1], " % ",
+                           packed_hidden_factor, " == ", packed_dims[1] % packed_hidden_factor);
   }
   head_size = static_cast<int>(packed_dims[1] / packed_hidden_factor);
   if (head_size % 8 != 0) {
@@ -556,7 +558,8 @@ Status CheckInputs(const T* query,
                    int v_head_size_attr,
                    int rotary_offset,
                    bool has_explicit_scale,
-                   int max_threads_per_block) {
+                   int max_threads_per_block,
+                   bool output_gate_packed = false) {
   const bool is_quantized_cache = IsQuantizedKVCacheDataType(cache_storage_dtype);
   if (max_threads_per_block > 0 && num_heads > max_threads_per_block) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "num_heads should be no larger than ", max_threads_per_block);
@@ -583,7 +586,11 @@ Status CheckInputs(const T* query,
                                     kv_hidden_size, head_size));
   } else {
     ORT_RETURN_IF_ERROR(Check_QKV(query, value, num_heads, kv_num_heads, token_count, q_hidden_size, kv_hidden_size,
-                                  head_size));
+                                  head_size, output_gate_packed ? num_heads : 0));
+  }
+  if (output_gate_packed && !is_packed_qkv) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                           "'output_gate_packed' requires a packed QKV 'query' (no 'key' / 'value').");
   }
 
   // Effective V head size (§12.2). A V width that differs from head_size is only meaningful when V
@@ -742,6 +749,8 @@ Status CheckInputs(const T* query,
     output_parameters->num_blocks = num_blocks;
     output_parameters->rotary_dim = rotary_dim;
     output_parameters->is_packed_qkv = is_packed_qkv;
+    output_parameters->packed_qkv_stride =
+        is_packed_qkv ? (num_heads + 2 * kv_num_heads + (output_gate_packed ? num_heads : 0)) * head_size : 0;
     output_parameters->scale = scale;
     output_parameters->softcap = softcap;
     output_parameters->use_smooth_softmax = head_sink != nullptr;
