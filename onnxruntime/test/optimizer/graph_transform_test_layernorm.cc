@@ -1930,6 +1930,105 @@ TEST_F(GraphTransformationTests, LayerNormFusionZeroNormalizedDimension) {
   }
 }
 
+static void BuildLayerNormWithAxesInput(ModelTestBuilder& builder, const std::vector<int64_t>& input_shape) {
+  const int64_t hidden_size = input_shape.back();
+  auto* input = builder.MakeInput<float>(input_shape, -1.0f, 1.0f);
+  auto* axes = builder.MakeInitializer<int64_t>({1}, {0});
+  auto* scale = builder.MakeInitializer<float>({hidden_size}, std::vector<float>(hidden_size, 1.0f));
+  auto* bias = builder.MakeInitializer<float>({hidden_size}, std::vector<float>(hidden_size, 0.0f));
+  auto* two = builder.MakeInitializer<float>({}, {2.0f});
+  auto* epsilon = builder.MakeInitializer<float>({}, {1e-5f});
+  auto* mean = builder.MakeIntermediate();
+  auto* centered = builder.MakeIntermediate();
+  auto* squared = builder.MakeIntermediate();
+  auto* variance = builder.MakeIntermediate();
+  auto* variance_epsilon = builder.MakeIntermediate();
+  auto* stddev = builder.MakeIntermediate();
+  auto* normalized = builder.MakeIntermediate();
+  auto* scaled = builder.MakeIntermediate();
+  auto* output = builder.MakeOutput();
+
+  builder.AddNode("ReduceMean", {input, axes}, {mean});
+  builder.AddNode("Sub", {input, mean}, {centered});
+  builder.AddNode("Pow", {centered, two}, {squared});
+  builder.AddNode("ReduceMean", {squared, axes}, {variance});
+  builder.AddNode("Add", {variance, epsilon}, {variance_epsilon});
+  builder.AddNode("Sqrt", {variance_epsilon}, {stddev});
+  builder.AddNode("Div", {centered, stddev}, {normalized});
+  builder.AddNode("Mul", {normalized, scale}, {scaled});
+  builder.AddNode("Add", {scaled, bias}, {output});
+}
+
+TEST_F(GraphTransformationTests, LayerNormFusionRankOneAxisZero) {
+  auto build_test_case = [](ModelTestBuilder& builder) {
+    BuildLayerNormWithAxesInput(builder, {64});
+  };
+  auto check_session = [](InferenceSessionWrapper& session) {
+    const auto counts = CountOpsInGraph(session.GetGraph());
+    ASSERT_EQ(counts.at("LayerNormalization"), 1);
+    ASSERT_EQ(counts.count("ReduceMean"), 0u);
+  };
+
+  const InlinedHashSet<std::string_view> compatible_eps;
+  TransformerTester(build_test_case, check_session, TransformerLevel::Default, TransformerLevel::Level1, 18,
+                    1e-5, 1e-5,
+                    std::make_unique<LayerNormFusion>(compatible_eps, TransformerLevel::Level1));
+}
+
+TEST_F(GraphTransformationTests, LayerNormFusionRankTwoAxisZeroNotFused) {
+  auto build_test_case = [](ModelTestBuilder& builder) {
+    BuildLayerNormWithAxesInput(builder, {64});
+    BuildLayerNormWithAxesInput(builder, {4, 64});
+  };
+  auto check_session = [](InferenceSessionWrapper& session) {
+    const auto counts = CountOpsInGraph(session.GetGraph());
+    ASSERT_EQ(counts.at("LayerNormalization"), 1);
+    ASSERT_EQ(counts.at("ReduceMean"), 2);
+    for (const Node& node : session.GetGraph().Nodes()) {
+      if (node.OpType() == "LayerNormalization") {
+        ASSERT_EQ(node.InputDefs()[0]->Shape()->dim_size(), 1);
+      }
+    }
+  };
+
+  const InlinedHashSet<std::string_view> compatible_eps;
+  TransformerTester(build_test_case, check_session, TransformerLevel::Default, TransformerLevel::Level1, 18,
+                    1e-5, 1e-5,
+                    std::make_unique<LayerNormFusion>(compatible_eps, TransformerLevel::Level1));
+}
+
+TEST_F(GraphTransformationTests, SimplifiedLayerNormFusionRankOneAxisZero) {
+  auto build_test_case = [](ModelTestBuilder& builder) {
+    constexpr int64_t hidden_size = 64;
+    auto* input = builder.MakeInput<float>({hidden_size}, -1.0f, 1.0f);
+    auto* axes = builder.MakeInitializer<int64_t>({1}, {0});
+    auto* scale = builder.MakeInitializer<float>({hidden_size}, std::vector<float>(hidden_size, 1.0f));
+    auto* two = builder.MakeInitializer<float>({}, {2.0f});
+    auto* epsilon = builder.MakeInitializer<float>({}, {1e-5f});
+    auto* squared = builder.MakeIntermediate();
+    auto* mean = builder.MakeIntermediate();
+    auto* variance_epsilon = builder.MakeIntermediate();
+    auto* stddev = builder.MakeIntermediate();
+    auto* normalized = builder.MakeIntermediate();
+    auto* output = builder.MakeOutput();
+
+    builder.AddNode("Pow", {input, two}, {squared});
+    builder.AddNode("ReduceMean", {squared, axes}, {mean});
+    builder.AddNode("Add", {mean, epsilon}, {variance_epsilon});
+    builder.AddNode("Sqrt", {variance_epsilon}, {stddev});
+    builder.AddNode("Div", {input, stddev}, {normalized});
+    builder.AddNode("Mul", {normalized, scale}, {output});
+  };
+  auto check_session = [](InferenceSessionWrapper& session) {
+    const auto counts = CountOpsInGraph(session.GetGraph());
+    ASSERT_EQ(counts.at("SimplifiedLayerNormalization"), 1);
+    ASSERT_EQ(counts.count("ReduceMean"), 0u);
+  };
+
+  TransformerTester(build_test_case, check_session, TransformerLevel::Default, TransformerLevel::Level2, 18,
+                    1e-5, 1e-5, std::make_unique<SimplifiedLayerNormFusion>());
+}
+
 // Current-opset regression tests for LayerNorm and SkipLayerNorm fusions.
 // These construct minimal graphs at the current ONNX opset and verify the optimizer fires.
 
