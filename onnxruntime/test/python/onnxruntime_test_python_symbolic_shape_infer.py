@@ -39,6 +39,27 @@ skipped_models = ["SSD-MobilenetV1", "SSD-int8", "Inception-1-int8"]
 
 
 class TestSymbolicShapeInference(unittest.TestCase):
+    def test_gather_nd_batch_dims(self):
+        for attrs, expected in (
+            ({}, ["batch", 3, 5, 4, 7]),
+            ({"batch_dims": 1}, ["batch", 3, 5, 7]),
+            ({"batch_dims": 2}, ["batch", 3, 5]),
+        ):
+            with self.subTest(attrs=attrs):
+                graph = helper.make_graph(
+                    [helper.make_node("GatherND", ["data", "indices"], ["output"], **attrs)],
+                    "gather_nd",
+                    [
+                        helper.make_tensor_value_info("data", TensorProto.FLOAT, ["batch", 3, 4, 7]),
+                        helper.make_tensor_value_info("indices", TensorProto.INT64, ["batch", 3, 5, 2]),
+                    ],
+                    [helper.make_tensor_value_info("output", TensorProto.FLOAT, None)],
+                )
+                model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)])
+                inferred = SymbolicShapeInference.infer_shapes(model)
+                dims = inferred.graph.output[0].type.tensor_type.shape.dim
+                self.assertEqual([d.dim_param or d.dim_value for d in dims], expected)
+
     def test_shape_preserving_hyper_connection_ops(self):
         cases = {
             "BranchwiseRMSNorm": (
