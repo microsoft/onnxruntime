@@ -1,11 +1,11 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-// MatMulNBits for two to eight rows of A as in speculative verification.
+// MatMulNBits for small M (2..8 rows) and M-tiled intermediate/narrow-N shapes.
 //
-// Every workgroup owns lane_cols * cols_per_lane output columns over the whole K and computes all tile_m rows
-// of A for them. Each 4 bit weight block is read from memory and dequantized once and then used for every row.
-// Lane l works on column group l % lane_cols and on every k_lanes th block of K starting at l / lane_cols. Here
+// Every workgroup owns one M-tile of tile_m (2..8) rows and lane_cols * cols_per_lane output columns over the
+// whole K. Each 4 bit weight block is read from memory and dequantized once and then used for every row in the
+// M-tile. Lane l works on column group l % lane_cols and on every k_lanes th block of K starting at l / lane_cols. Here
 // k_lanes is the workgroup size divided by lane_cols. A lane handles cols_per_lane columns lane_cols apart and
 // loads each A value once for all of them. Rows of A are read straight from the storage buffer and the
 // lane_cols lanes of a k lane read the same address. The k_lanes partial sums of a column are added in workgroup
@@ -67,7 +67,9 @@ fn dequant8(w : u32, zero : output_element_t) -> array<vec4<acc_element_t>, 2> {
 
 $MAIN {
   let n_tile = workgroup_idx % uniforms.num_N_tile;
-  let batch = workgroup_idx / uniforms.num_N_tile;
+  let m_tile = (workgroup_idx / uniforms.num_N_tile) % uniforms.num_M_tile;
+  let batch = workgroup_idx / (uniforms.num_N_tile * uniforms.num_M_tile);
+  let row_base = m_tile * kTileM;
   let col_local = local_idx % kLaneCols;
   let k_lane = local_idx / kLaneCols;
   let col0 = n_tile * kTileN + col_local;
@@ -130,7 +132,8 @@ $MAIN {
 #endif
         }
         for (var r = 0u; r < kTileM; r++) {
-          let a_off = a_base + r * uniforms.K_of_a + blk * 8u + i * 2u;
+          let m_row = min(row_base + r, uniforms.M - 1u);
+          let a_off = a_base + m_row * uniforms.K_of_a + blk * 8u + i * 2u;
           let a0 = vec4<acc_element_t>(a.getByOffset(a_off));
           let a1 = vec4<acc_element_t>(a.getByOffset(a_off + 1u));
           for (var j = 0u; j < kColsPerLane; j++) {
@@ -167,11 +170,12 @@ $MAIN {
       sum += partial[jr][kl * kLaneCols + c];
     }
     let out_col = n_tile * kTileN + j * kLaneCols + c;
-    if (out_col < uniforms.N && batch < uniforms.batch_count) {
+    let out_row = row_base + r;
+    if (out_col < uniforms.N && out_row < uniforms.M && batch < uniforms.batch_count) {
 #if has_bias
       sum += f32(bias.getByOffset(out_col + uniforms.weight_idx * uniforms.N));
 #endif
-      output.setByOffset(batch * uniforms.M * uniforms.N + r * uniforms.N + out_col, output_element_t(sum));
+      output.setByOffset(batch * uniforms.M * uniforms.N + out_row * uniforms.N + out_col, output_element_t(sum));
     }
   }
 }  // MAIN
