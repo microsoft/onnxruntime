@@ -378,6 +378,23 @@ class SymbolicShapeInference:
         else:
             return None
 
+    def _resolve_min_broadcast(self, dims):
+        # For c >= 2, Min(c, s) is 1 iff s is 1, so a valid broadcast requires equality.
+        names = set(dims) - {1}
+        if len(names) < 2:
+            return None
+        remaining = names.copy()
+        for name in names:
+            expr = self.symbolic_dims_.get(name)
+            if not isinstance(expr, sympy.Min) or len(expr.args) != 2:
+                continue
+            for bound, size in (expr.args, expr.args[::-1]):
+                if isinstance(bound, sympy.Integer) and bound >= 2:
+                    key = str(size)
+                    if key in names and self.symbolic_dims_.get(key) == size:
+                        remaining.remove(name)
+        return remaining.pop() if len(remaining) == 1 else None
+
     # broadcast from right to left, and merge symbolic dims if needed
     def _broadcast_shapes(self, shape1, shape2):
         new_shape = []
@@ -392,7 +409,7 @@ class SymbolicShapeInference:
             elif dim2 == 1:
                 new_dim = dim1
             else:
-                new_dim = self._merge_symbols([dim1, dim2])
+                new_dim = self._resolve_min_broadcast([dim1, dim2]) or self._merge_symbols([dim1, dim2])
                 if not new_dim:
                     # warning about unsupported broadcast when not auto merge
                     # note that auto merge has the risk of incorrectly merge symbols while one of them being 1
@@ -564,6 +581,44 @@ class SymbolicShapeInference:
             self.tmp_mp_.graph.CopyFrom(tmp_graph)
 
             self.tmp_mp_ = shape_inference.infer_shapes(self.tmp_mp_)
+
+            if node.domain in ("", "ai.onnx") and node.op_type in {
+                "Add",
+                "And",
+                "BitShift",
+                "BitwiseAnd",
+                "BitwiseOr",
+                "BitwiseXor",
+                "Div",
+                "Equal",
+                "Greater",
+                "GreaterOrEqual",
+                "Less",
+                "LessOrEqual",
+                "MatMulInteger",
+                "Max",
+                "Mean",
+                "Min",
+                "Mod",
+                "Mul",
+                "Or",
+                "Pow",
+                "Sub",
+                "Sum",
+                "Where",
+                "Xor",
+            }:
+                dims = self.tmp_mp_.graph.output[0].type.tensor_type.shape.dim
+                matmul = node.op_type == "MatMulInteger"
+                for axis in range(-len(dims), -2 if matmul else 0):
+                    dim = dims[axis]
+                    if dim.WhichOneof("value") is None or self._is_none_dim(dim.dim_param):
+                        shapes = [self._get_shape(node, i) for i in range(2 if matmul else len(node.input))]
+                        if None in shapes:
+                            break
+                        resolved = self._resolve_min_broadcast([s[axis] for s in shapes if len(s) >= -axis])
+                        if resolved:
+                            dim.dim_param = resolved
 
         for i_o in range(len(node.output)):
             o = node.output[i_o]
