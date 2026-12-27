@@ -2387,7 +2387,7 @@ class SymbolicShapeInference:
                 if key_shape is not None and len(key_shape) == 3:
                     value_shape = self._try_get_shape(node, 2)
                     if value_shape is not None and len(value_shape) == 3:
-                        output_shape[2] = value_shape[2]
+                        output_shape = [query_shape[0], query_shape[1], value_shape[2]]
                     total_sequence_length = key_shape[1]
 
                 output_dtype = self.known_vi_[node.input[0]].type.tensor_type.elem_type
@@ -2410,15 +2410,14 @@ class SymbolicShapeInference:
                 batch_size = query_shape[0]
                 num_heads = get_attribute(node, "num_heads")
 
-                head_size = None
+                def head_size(width):
+                    return width // num_heads if isinstance(width, int) else f"{width}/{num_heads}"
+
                 if len(query_shape) == 3:
-                    head_size = (
-                        int(query_shape[2] / num_heads)
-                        if isinstance(query_shape[2], int)
-                        else f"{query_shape[2]}/{num_heads}"
-                    )
+                    key_head_size = head_size(query_shape[2])
+                    value_head_size = head_size(output_shape[2])
                 else:
-                    head_size = query_shape[4]
+                    key_head_size = value_head_size = query_shape[4]
 
                 past_shape = self._try_get_shape(node, 6)
 
@@ -2428,14 +2427,12 @@ class SymbolicShapeInference:
                     else:
                         total_sequence_length = f"{past_shape[2]}+{total_sequence_length}"
 
-                present_shape = [batch_size, num_heads, total_sequence_length, head_size]
-
                 assert output_dtype is not None
                 if len(node.output) > 2 and node.output[1] and node.output[2]:
-                    vi = self.known_vi_[node.output[1]]
-                    vi.CopyFrom(helper.make_tensor_value_info(vi.name, output_dtype, present_shape))
-                    vi = self.known_vi_[node.output[2]]
-                    vi.CopyFrom(helper.make_tensor_value_info(vi.name, output_dtype, present_shape))
+                    for index, width in enumerate((key_head_size, value_head_size), start=1):
+                        present_shape = [batch_size, num_heads, total_sequence_length, width]
+                        vi = self.known_vi_[node.output[index]]
+                        vi.CopyFrom(helper.make_tensor_value_info(vi.name, output_dtype, present_shape))
 
     def _infer_DecoderMaskedMultiHeadAttention(self, node):  # noqa: N802
         # Output 0 has shape (batch_size, 1, v_hidden_size)
