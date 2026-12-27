@@ -132,10 +132,11 @@ Status WhereDummyDq::InsertDummyDQ(Node& node, Graph& graph, bool& modified, con
   dummy_scale_proto.set_name(graph.GenerateNodeArgName(node.Name() + "_dummy_scale"));
   dummy_scale_proto.set_data_type(dq_node_scale_proto->data_type());
 
-  // Get original float input
-  const ONNX_NAMESPACE::TensorProto* const_node_data_proto = nullptr;
-  graph.GetInitializedTensor(where_inputs[const_idx]->Name(), const_node_data_proto);
-  Initializer initializer(graph, *const_node_data_proto, graph.ModelPath());
+  // Get original float input. SatisfyCondition() also accepts a constant from an outer scope graph.
+  const ONNX_NAMESPACE::TensorProto* const_node_data_proto =
+      graph_utils::GetConstantInitializer(graph, where_inputs[const_idx]->Name(), /*check_outer_scope*/ true);
+  ORT_RETURN_IF(const_node_data_proto == nullptr, "Expected a constant initializer for Where input ", const_idx);
+  Initializer initializer(graph, *const_node_data_proto, graph.ModelPath(), /*check_outer_scope*/ true);
   if (dq_node_scale_proto->data_type() != const_node_data_proto->data_type()) {
     // WhereDummyDq fills the const value to the dummy DQ's scale
     LOGS(logger, WARNING) << "Currently only support existing DQ's scale with same datatype as scalar. "
