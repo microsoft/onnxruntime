@@ -21,6 +21,7 @@ Abstract:
 
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 
@@ -575,6 +576,25 @@ SQ4BitGemmM1Kernel_CompFp32(
         wasm_v128_store(Result + 4, Acc1);
         wasm_v128_store(Result + 8, Acc2);
         wasm_v128_store(Result + 12, Acc3);
+
+        // Scaling the sum of each block is faster, but the sum can overflow when the result still fits in a float.
+        // Compute such columns again with B scaled first. Infinity and NaN in the inputs end up here too.
+        if (!std::all_of(Result, Result + Columns, [](float Value) { return std::isfinite(Value); })) {
+            std::fill_n(Result, PackedCountN, 0.0f);
+            for (size_t k_blk = 0; k_blk < BlockCountK; ++k_blk) {
+                const size_t k = k_blk * BlkLen;
+                const BlockParams Params = LoadBlockParams(BScale, BZeroPoint, Columns, BlockCountK, k_blk);
+                const std::byte* Block = QuantBData + (n * BlockCountK + k_blk * PackedCountN) * BlkDataSize;
+                ForEachBRow(Block, Params.ZeroPoint, std::min(CountK - k, BlkLen), [&](size_t kk, const v128_t(&V)[4]) {
+                    const v128_t AValue = wasm_v128_load32_splat(A + k + kk);
+                    for (size_t i = 0; i < 4; ++i) {
+                        const v128_t Product = wasm_f32x4_mul(AValue, wasm_f32x4_mul(V[i], Params.Scale[i]));
+                        wasm_v128_store(Result + i * 4, wasm_f32x4_add(wasm_v128_load(Result + i * 4), Product));
+                    }
+                });
+            }
+        }
+
         for (size_t i = 0; i < Columns; ++i) {
             C[n + i] = Result[i] + (Bias == nullptr ? 0.0f : Bias[n + i]);
         }

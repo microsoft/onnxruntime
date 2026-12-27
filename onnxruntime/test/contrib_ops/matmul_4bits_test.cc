@@ -647,6 +647,33 @@ TEST(MatMulNBits, WasmSimd_4b_Accuracy4) {
   RunWasmSimdTests(/*accuracy_level*/ 4, /*M*/ 5);
 }
 
+// The sum of a block without the scale does not fit in a float, but the result does. Infinity and NaN in A must stay.
+TEST(MatMulNBits, WasmSimd_4b_Accuracy0_LargeValues) {
+  constexpr int64_t K = 64, N = 17, block_size = 32;
+  constexpr float inf = std::numeric_limits<float>::infinity();
+  constexpr float nan = std::numeric_limits<float>::quiet_NaN();
+  // The first value of A, and the result.
+  const std::pair<float, float> cases[] = {{1e37f, 3.5e37f}, {inf, inf}, {-inf, -inf}, {nan, nan}};
+  for (const auto& [first, expected] : cases) {
+    std::vector<float> a(K, 1e37f);
+    a[0] = first;
+
+    OpTester test("MatMulNBits", 1, kMSDomain);
+    test.AddAttribute<int64_t>("K", K);
+    test.AddAttribute<int64_t>("N", N);
+    test.AddAttribute<int64_t>("block_size", block_size);
+    test.AddAttribute<int64_t>("bits", QBits);
+    test.AddInput<float>("A", {1, K}, a);
+    // Every weight is (15 - 8) / 128.
+    test.AddInput<uint8_t>("B", {N, K / block_size, block_size / 2}, std::vector<uint8_t>(N * K / 2, 0xFF), true);
+    test.AddInput<float>("scales", {N, K / block_size}, std::vector<float>(N * K / block_size, 1.0f / 128), true);
+    test.AddOutput<float>("Y", {1, N}, std::vector<float>(N, expected));
+    test.SetOutputRelErr("Y", 1e-5f);
+    test.ConfigEp(DefaultCpuExecutionProvider());
+    test.RunWithConfig();
+  }
+}
+
 // The float compute type converts whole columns of B. With this K they would not fit in memory.
 TEST(MatMulNBits, WasmSimd_4b_Accuracy0_HugeK) {
   const auto packed_size = [](size_t K) {
