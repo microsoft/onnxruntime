@@ -588,12 +588,18 @@ class TestSymbolicShapeInferenceForOperators(unittest.TestCase):
             helper.make_tensor_value_info("offset", TensorProto.INT32, [2, 16]),
             helper.make_tensor_value_info("lengths", TensorProto.INT32, [3]),
         ]
-        graph = helper.make_graph([node], "packed_qkv", inputs, [helper.make_empty_tensor_value_info("output")])
+        shape = helper.make_node("Shape", ["output"], ["tokens_shape"], end=1)
+        suffix = helper.make_tensor("suffix", TensorProto.INT64, [2], [4, -1])
+        concat = helper.make_node("Concat", ["tokens_shape", "suffix"], ["target"], axis=0)
+        reshape = helper.make_node("Reshape", ["output", "target"], ["unpacked"])
+        outputs = [helper.make_empty_tensor_value_info(name) for name in ("output", "unpacked")]
+        graph = helper.make_graph([node, shape, concat, reshape], "packed_qkv", inputs, outputs, [suffix])
         model = helper.make_model(
             graph, opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid("com.microsoft", 1)]
         )
         inferred = SymbolicShapeInference.infer_shapes(model)
         self.assertEqual(self._tensor_shape(inferred.graph.output[0]), ["tokens", "4*D"])
+        self.assertEqual(self._tensor_shape(inferred.graph.output[1]), ["tokens", 4, "D"])
 
     def test_packed_sparse_attention_indexer_qsa(self):
         node = helper.make_node(

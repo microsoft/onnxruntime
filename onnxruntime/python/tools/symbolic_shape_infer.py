@@ -2322,7 +2322,9 @@ class SymbolicShapeInference:
         else:
             shape_query = self._get_sympy_shape(node, 0)
             assert len(shape_query) == 4
-            output_shape = get_shape_from_sympy_shape([shape_query[0], shape_query[1] * shape_query[3]])
+            symbolic_shape = [shape_query[0], shape_query[1] * shape_query[3]]
+            self._update_computed_dims(symbolic_shape)
+            output_shape = get_shape_from_sympy_shape(symbolic_shape)
 
         output_dtype = self.known_vi_[node.input[0]].type.tensor_type.elem_type
         vi = self.known_vi_[node.output[0]]
