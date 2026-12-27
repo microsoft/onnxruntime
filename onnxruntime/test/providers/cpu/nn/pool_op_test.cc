@@ -643,6 +643,30 @@ TEST(PoolTest, MaxPool_10_DilationPadding_1d) {
            {kTensorrtExecutionProvider, kDmlExecutionProvider});
 }
 
+// auto_pad SAME_* pads for the dilated kernel, so the output size is ceil(input size / stride).
+TEST(PoolTest, MaxPool_12_Dilation_AutoPadSame_1d) {
+  auto run_test = [](const std::string& auto_pad, int64_t dilation, int64_t stride,
+                     const std::vector<float>& expected_vals) {
+    SCOPED_TRACE(auto_pad + " dilation=" + std::to_string(dilation) + " stride=" + std::to_string(stride));
+    OpTester test("MaxPool", 12);
+    test.AddAttribute("auto_pad", auto_pad);
+    test.AddAttribute("strides", std::vector<int64_t>{stride});
+    test.AddAttribute("kernel_shape", std::vector<int64_t>{2});
+    test.AddAttribute("dilations", std::vector<int64_t>{dilation});
+    test.AddInput<float>("X", {1, 1, 6}, {6, 1, 5, 2, 4, 3});
+    test.AddOutput<float>("Y", {1, 1, static_cast<int64_t>(expected_vals.size())}, expected_vals);
+    // TODO: Re-enable DML when fixed #41968513
+    test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider, kDmlExecutionProvider});
+  };
+
+  run_test("SAME_UPPER", 2, 1, {1, 6, 2, 5, 3, 4});
+  run_test("SAME_LOWER", 2, 1, {1, 6, 2, 5, 3, 4});
+  // The total padding is odd, so SAME_UPPER and SAME_LOWER differ.
+  run_test("SAME_UPPER", 3, 1, {5, 6, 4, 5, 2, 4});
+  run_test("SAME_LOWER", 3, 1, {1, 5, 6, 4, 5, 2});
+  run_test("SAME_UPPER", 3, 2, {5, 4, 2});
+}
+
 TEST(PoolTest, MaxPool_10_Dilation_2d) {
   OpTester test("MaxPool", 10);
 
@@ -1342,6 +1366,22 @@ TEST(PoolTest, AveragePool_19_dilation_2d) {
 
   test.AddInput<float>("X", x_dims, x_vals);
   test.AddOutput<float>("Y", expected_dims, expected_vals);
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "",
+           {kCudaExecutionProvider, kCudaNHWCExecutionProvider,
+            kTensorrtExecutionProvider, kOpenVINOExecutionProvider});
+}
+
+TEST(PoolTest, AveragePool_19_Dilation_AutoPadSame_2d) {
+  OpTester test("AveragePool", 19);
+
+  test.AddAttribute("auto_pad", "SAME_UPPER");
+  test.AddAttribute("strides", std::vector<int64_t>{1, 1});
+  test.AddAttribute("dilations", std::vector<int64_t>{2, 2});
+  test.AddAttribute("kernel_shape", std::vector<int64_t>{2, 2});
+
+  // One row and one column of padding on each side.
+  test.AddInput<float>("X", {1, 1, 3, 3}, {1, 2, 3, 4, 5, 8, 7, 12, 9});
+  test.AddOutput<float>("Y", {1, 1, 3, 3}, {5, 6, 5, 7, 5, 7, 5, 6, 5});
   test.Run(OpTester::ExpectResult::kExpectSuccess, "",
            {kCudaExecutionProvider, kCudaNHWCExecutionProvider,
             kTensorrtExecutionProvider, kOpenVINOExecutionProvider});
