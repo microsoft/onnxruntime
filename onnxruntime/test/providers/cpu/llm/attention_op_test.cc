@@ -4,7 +4,6 @@
 #include <cassert>
 #include <cmath>
 #include <limits>
-#include <utility>
 #include "gtest/gtest.h"
 #include "core/session/onnxruntime_cxx_api.h"
 #include "test/common/tensor_op_test_utils.h"
@@ -4299,6 +4298,45 @@ TEST(AttentionTest, Attention_Causal_NonPadKVSeqLen_FlashStructuralEmptyRows_Zer
   GTEST_SKIP() << "Memory Efficient Attention not compiled (onnxruntime_USE_MEMORY_EFFICIENT_ATTENTION=OFF)"
 #endif
 
+static void TestMeaDifferentHeadSizeBuckets(int qk_head_size, int v_head_size) {
+  constexpr int kSeq = 64;
+  for (bool nonpad : {false, true}) {
+    SCOPED_TRACE(::testing::Message() << "QK=" << qk_head_size << " V=" << v_head_size
+                                      << " nonpad=" << nonpad);
+    std::vector<float> q(kSeq * qk_head_size, 0.0f);
+    std::vector<float> k(kSeq * qk_head_size, 0.0f);
+    std::vector<float> v(kSeq * v_head_size, 0.0f);
+    for (int s = 0; s < kSeq; ++s) {
+      for (int h = v_head_size; h < qk_head_size; ++h) {
+        q[s * qk_head_size + h] = 1.0f;
+        k[s * qk_head_size + h] = s >= kSeq / 2 ? 1.0f : 0.0f;
+      }
+      for (int h = 0; h < v_head_size; ++h) {
+        v[s * v_head_size + h] = s >= kSeq / 2 ? 1.0f : 0.0f;
+      }
+    }
+
+    OpTester test("Attention", 24, onnxruntime::kOnnxDomain);
+    test.AddAttribute<float>("scale", 1.0f / (qk_head_size - v_head_size));
+    test.AddInput<MLFloat16>("Q", {1, 1, kSeq, qk_head_size}, ToFloat16(q));
+    test.AddInput<MLFloat16>("K", {1, 1, kSeq, qk_head_size}, ToFloat16(k));
+    test.AddInput<MLFloat16>("V", {1, 1, kSeq, v_head_size}, ToFloat16(v));
+    if (nonpad) {
+      test.AddOptionalInputEdge<bool>();
+      test.AddOptionalInputEdge<MLFloat16>();
+      test.AddOptionalInputEdge<MLFloat16>();
+      test.AddInput<int64_t>("nonpad_kv_seqlen", {1}, {kSeq});
+    }
+    // Half the logits are 0 and half are 1, so each output is sigmoid(1).
+    std::vector<float> expected(kSeq * v_head_size, 1.0f / (1.0f + std::exp(-1.0f)));
+    test.AddOutput<MLFloat16>("Y", {1, 1, kSeq, v_head_size}, ToFloat16(expected), false, 0, 0.02f);
+
+    std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+    execution_providers.push_back(DefaultCudaExecutionProvider());
+    test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+  }
+}
+
 TEST(AttentionTest, Attention_MEA_DifferentHeadSizeBuckets_FP16_CUDA) {
   SKIP_IF_MEA_NOT_COMPILED();
   if (!HasCudaEnvironment(800)) {
@@ -4308,45 +4346,20 @@ TEST(AttentionTest, Attention_MEA_DifferentHeadSizeBuckets_FP16_CUDA) {
       EnvVarMap{{onnxruntime::contrib::attention::kDisableFlashAttention, "1"},
                 {onnxruntime::contrib::attention::kDisableMemoryEfficientAttention, "0"}}};
 
-  constexpr int kSeq = 64;
-  for (const auto& [qk_head_size, v_head_size] :
-       {std::pair{72, 64}, std::pair{128, 64}, std::pair{160, 128}, std::pair{192, 128}}) {
-    for (bool nonpad : {false, true}) {
-      SCOPED_TRACE(::testing::Message() << "QK=" << qk_head_size << " V=" << v_head_size
-                                        << " nonpad=" << nonpad);
-      std::vector<float> q(kSeq * qk_head_size, 0.0f);
-      std::vector<float> k(kSeq * qk_head_size, 0.0f);
-      std::vector<float> v(kSeq * v_head_size, 0.0f);
-      for (int s = 0; s < kSeq; ++s) {
-        for (int h = v_head_size; h < qk_head_size; ++h) {
-          q[s * qk_head_size + h] = 1.0f;
-          k[s * qk_head_size + h] = s >= kSeq / 2 ? 1.0f : 0.0f;
-        }
-        for (int h = 0; h < v_head_size; ++h) {
-          v[s * v_head_size + h] = s >= kSeq / 2 ? 1.0f : 0.0f;
-        }
-      }
+  TestMeaDifferentHeadSizeBuckets(72, 64);
+  TestMeaDifferentHeadSizeBuckets(128, 64);
+}
 
-      OpTester test("Attention", 24, onnxruntime::kOnnxDomain);
-      test.AddAttribute<float>("scale", 1.0f / (qk_head_size - v_head_size));
-      test.AddInput<MLFloat16>("Q", {1, 1, kSeq, qk_head_size}, ToFloat16(q));
-      test.AddInput<MLFloat16>("K", {1, 1, kSeq, qk_head_size}, ToFloat16(k));
-      test.AddInput<MLFloat16>("V", {1, 1, kSeq, v_head_size}, ToFloat16(v));
-      if (nonpad) {
-        test.AddOptionalInputEdge<bool>();
-        test.AddOptionalInputEdge<MLFloat16>();
-        test.AddOptionalInputEdge<MLFloat16>();
-        test.AddInput<int64_t>("nonpad_kv_seqlen", {1}, {kSeq});
-      }
-      // Half the logits are 0 and half are 1, so each output is sigmoid(1).
-      std::vector<float> expected(kSeq * v_head_size, 1.0f / (1.0f + std::exp(-1.0f)));
-      test.AddOutput<MLFloat16>("Y", {1, 1, kSeq, v_head_size}, ToFloat16(expected), false, 0, 0.02f);
-
-      std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
-      execution_providers.push_back(DefaultCudaExecutionProvider());
-      test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
-    }
+TEST(AttentionTest, Attention_MEA_DifferentHeadSizeBucketsLarge_FP16_CUDA) {
+  SKIP_IF_MEA_NOT_COMPILED();
+  if (!HasCudaEnvironment(900) || GetCudaArchitecture() != 900) {
+    GTEST_SKIP() << "Requires SM 90 for the large-bucket shared-memory capacity";
   }
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{onnxruntime::contrib::attention::kDisableFlashAttention, "1"},
+                {onnxruntime::contrib::attention::kDisableMemoryEfficientAttention, "0"}}};
+  TestMeaDifferentHeadSizeBuckets(160, 128);
+  TestMeaDifferentHeadSizeBuckets(192, 128);
 }
 
 // Negative offset (nonpad_kv_seqlen=2 < q_sequence_length=4 -> offset = -2, the wrap-bug regime).
