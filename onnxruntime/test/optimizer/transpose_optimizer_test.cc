@@ -505,6 +505,59 @@ TEST(TransposeOptimizerTests, TestPadNonconst) {
                     /*opset_version*/ {11, 18, 23});
 }
 
+TEST(TransposeOptimizerTests, TestPadSingleAxis) {
+  auto build_graph = [](ModelTestBuilder& builder) {
+    auto* input = builder.MakeInput<float>({2, 3}, {0, 1, 2, 3, 4, 5});
+    auto* transposed = builder.MakeIntermediate();
+    auto* padded = builder.MakeIntermediate();
+    auto* pads = builder.MakeInitializer<int64_t>({2}, {0, 1});
+    auto* axes = builder.MakeInitializer<int64_t>({1}, {1});
+    auto* output = builder.MakeOutput();
+
+    builder.AddNode("Transpose", {input}, {transposed}).AddAttribute("perm", std::vector<int64_t>{1, 0});
+    builder.AddNode("Pad", {transposed, pads, builder.MakeEmptyInput(), axes}, {padded});
+    builder.AddNode("Transpose", {padded}, {output}).AddAttribute("perm", std::vector<int64_t>{1, 0});
+  };
+
+  auto check_graph = [](InferenceSessionWrapper& session) {
+    auto counts = CountOpsInGraph(session.GetGraph());
+    EXPECT_EQ(counts["Transpose"], 0);
+    EXPECT_EQ(counts["Gather"], 0);
+  };
+
+  TransformerTester(build_graph, check_graph, TransformerLevel::Default, TransformerLevel::Level1, {18, 23});
+}
+
+TEST(TransposeOptimizerTests, TestPadUnsortedAxes) {
+  for (bool dynamic_axes : {false, true}) {
+    SCOPED_TRACE(dynamic_axes);
+    auto build_graph = [&](ModelTestBuilder& builder) {
+      auto* input = builder.MakeInput<float>({2, 3, 4}, 0.0f, 1.0f);
+      auto* transposed = builder.MakeIntermediate();
+      auto* padded = builder.MakeIntermediate();
+      // Every dimension grows by two. Reordering pads without accounting for axes
+      // preserves the output shape but puts the data at the wrong offsets.
+      auto* pads = builder.MakeInput<int64_t>({6}, {0, 1, 2, 2, 1, 0});
+      auto* value = builder.MakeInitializer<float>({}, {2.0f});
+      auto* axes = dynamic_axes ? builder.MakeInput<int32_t>({3}, {1, 0, -1})
+                                : builder.MakeInitializer<int64_t>({3}, {1, 0, -1});
+      auto* output = builder.MakeOutput();
+
+      builder.AddNode("Transpose", {input}, {transposed}).AddAttribute("perm", std::vector<int64_t>{1, 2, 0});
+      builder.AddNode("Pad", {transposed, pads, value, axes}, {padded});
+      builder.AddNode("Transpose", {padded}, {output}).AddAttribute("perm", std::vector<int64_t>{2, 0, 1});
+    };
+
+    auto check_graph = [&](InferenceSessionWrapper& session) {
+      auto counts = CountOpsInGraph(session.GetGraph());
+      EXPECT_EQ(counts["Transpose"], dynamic_axes ? 2 : 0);
+      EXPECT_EQ(counts["Gather"], 0);
+    };
+
+    TransformerTester(build_graph, check_graph, TransformerLevel::Default, TransformerLevel::Level1, {18, 23});
+  }
+}
+
 TEST(TransposeOptimizerTests, TestResize) {
   auto build_test_case_1 = [&](ModelTestBuilder& builder) {
     auto* input0_arg = MakeInput<float>(builder, {{4, -1, 2, -1}}, {4, 6, 2, 10}, 0.0, 1.0);
