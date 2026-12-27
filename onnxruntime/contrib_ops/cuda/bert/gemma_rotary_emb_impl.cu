@@ -72,7 +72,7 @@ Status LaunchGemmaRotaryEmbeddingKernel(
     const int num_heads,
     const int seq_len,
     const int dim) {
-  int blocksPerGrid = static_cast<int>(ceil(float(batch_size * num_heads * seq_len * dim) / kThreadsPerBlock));
+  int blocksPerGrid = static_cast<int>(CeilDiv(batch_size * num_heads * seq_len * dim, kThreadsPerBlock));
 
   GemmaRotaryEmb<<<blocksPerGrid, kThreadsPerBlock, 0, stream>>>(
       output1, output2,
