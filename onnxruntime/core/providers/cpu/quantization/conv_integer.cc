@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <algorithm>
+
 #include "core/framework/op_kernel.h"
 #include "core/providers/cpu/nn/conv_attributes.h"
 #include "core/common/safeint.h"
@@ -20,6 +22,15 @@ class ConvInteger : public OpKernel {
   Status Compute(OpKernelContext* context) const override;
 
   ConvAttributes conv_attrs_;
+
+ private:
+  static bool UseDepthwiseKernel(int64_t channels, gsl::span<const int64_t> kernel_shape, int64_t input_image_size,
+                                 concurrency::ThreadPool* thread_pool);
+
+  static Status ComputeDepthwise(OpKernelContext* context, const Tensor& X, const Tensor& W,
+                                 uint8_t X_zero_point, uint8_t W_zero_point,
+                                 gsl::span<const int64_t> kernel_shape, gsl::span<const int64_t> strides,
+                                 gsl::span<const int64_t> dilations, gsl::span<const int64_t> pads, Tensor& Y);
 };
 
 ONNX_OPERATOR_KERNEL_EX(
@@ -88,6 +99,14 @@ Status ConvInteger::Compute(OpKernelContext* context) const {
   const int64_t input_image_size = input_shape.Size();
   const int64_t output_image_size = output_shape.Size();
   const int64_t kernel_size = TensorShape(kernel_shape).Size();
+
+  concurrency::ThreadPool* thread_pool = context->GetOperatorThreadPool();
+
+  if (C == conv_attrs_.group && M == conv_attrs_.group &&
+      UseDepthwiseKernel(C, kernel_shape, input_image_size, thread_pool)) {
+    return ComputeDepthwise(context, *X, *W, input_offset, filter_offset, kernel_shape, strides, dilations, pads, *Y);
+  }
+
   const int64_t X_offset = C / conv_attrs_.group * input_image_size;
   const int64_t Y_offset = Y->Shape().Size() / Y->Shape()[0] / conv_attrs_.group;
   const int64_t W_offset = W->Shape().Size() / conv_attrs_.group;
@@ -109,8 +128,6 @@ Status ConvInteger::Compute(OpKernelContext* context) const {
   }
 
   auto* col_buffer_data = static_cast<uint8_t*>(col_buffer.get());
-
-  concurrency::ThreadPool* thread_pool = context->GetOperatorThreadPool();
 
   const auto* Xdata = static_cast<const uint8_t*>(X->DataRaw());
   const auto* Wdata = static_cast<const uint8_t*>(W->DataRaw());
@@ -213,6 +230,152 @@ Status ConvInteger::Compute(OpKernelContext* context) const {
       Xdata += X_offset;
       Ydata += Y_offset;
     }
+  }
+
+  return Status::OK();
+}
+
+// MlasConvDepthwise computes 8 channels at a time and the remaining ones without vector instructions, which is slower
+// than one MlasGemm per channel. It also needs the input and the output transposed. Measurements show that this isn't
+// worth it for few channels, for 1D, narrow, and small kernels, or when the input or the filter is too large for the
+// caches.
+bool ConvInteger::UseDepthwiseKernel(int64_t channels, gsl::span<const int64_t> kernel_shape, int64_t input_image_size,
+                                     concurrency::ThreadPool* thread_pool) {
+#if defined(MLAS_TARGET_AMD64) || defined(MLAS_TARGET_ARM64)
+  constexpr int64_t min_channels = 32;
+  constexpr int64_t min_kernel_size = 9;
+  constexpr int64_t max_filter_size = 64 * 1024;
+  constexpr int64_t max_input_size = 8 * 1024 * 1024;
+  constexpr int64_t max_single_thread_input_size = 512 * 1024;
+
+  if (channels < min_channels || channels % 8 != 0 || kernel_shape.size() == 1 || kernel_shape.back() == 1) {
+    return false;
+  }
+
+  const int64_t kernel_size = TensorShape(kernel_shape).Size();
+  if (kernel_size < min_kernel_size || channels * kernel_size > max_filter_size) {
+    return false;
+  }
+
+  const bool single_thread = concurrency::ThreadPool::DegreeOfParallelism(thread_pool) == 1;
+  return channels * input_image_size <= (single_thread ? max_single_thread_input_size : max_input_size);
+#else
+  ORT_UNUSED_PARAMETER(channels);
+  ORT_UNUSED_PARAMETER(kernel_shape);
+  ORT_UNUSED_PARAMETER(input_image_size);
+  ORT_UNUSED_PARAMETER(thread_pool);
+  return false;
+#endif
+}
+
+Status ConvInteger::ComputeDepthwise(OpKernelContext* context, const Tensor& X, const Tensor& W,
+                                     uint8_t X_zero_point, uint8_t W_zero_point,
+                                     gsl::span<const int64_t> kernel_shape, gsl::span<const int64_t> strides,
+                                     gsl::span<const int64_t> dilations, gsl::span<const int64_t> pads, Tensor& Y) {
+  const TensorShape input_shape = X.Shape().Slice(2);
+  const TensorShape output_shape = Y.Shape().Slice(2);
+  const size_t batch_size = narrow<size_t>(X.Shape()[0]);
+  const size_t channels = narrow<size_t>(X.Shape()[1]);
+  const size_t input_image_size = narrow<size_t>(input_shape.Size());
+  const size_t output_image_size = narrow<size_t>(output_shape.Size());
+  const size_t kernel_size = narrow<size_t>(TensorShape(kernel_shape).Size());
+
+  AllocatorPtr alloc;
+  ORT_RETURN_IF_ERROR(context->GetTempSpaceAllocator(&alloc));
+  concurrency::ThreadPool* thread_pool = context->GetOperatorThreadPool();
+
+  // MlasConvDepthwise expects the channels in the last dimension of the input and the filter.
+  auto X_nhwc = IAllocator::MakeUniquePtr<uint8_t>(alloc, SafeInt<size_t>(channels) * input_image_size);
+  auto W_hwc = IAllocator::MakeUniquePtr<uint8_t>(alloc, SafeInt<size_t>(channels) * kernel_size);
+  MlasTranspose(static_cast<const uint8_t*>(W.DataRaw()), W_hwc.get(), channels, kernel_size, nullptr);
+
+  const InlinedVector<uint8_t> padding(channels, X_zero_point);
+
+  const auto* Xdata = static_cast<const uint8_t*>(X.DataRaw());
+  auto* Ydata = Y.MutableData<int32_t>();
+
+  const double input_bytes = static_cast<double>(channels);
+  const double output_bytes = static_cast<double>(channels * sizeof(int32_t));
+  const double filter_bytes = static_cast<double>(channels * kernel_size);
+  const TensorOpCost transpose_cost{input_bytes, input_bytes, input_bytes / 4};
+  const TensorOpCost conv_cost{filter_bytes, output_bytes, filter_bytes / 4};
+
+  for (size_t image_id = 0; image_id < batch_size; ++image_id) {
+    // MlasTranspose with a thread pool divides the channels, so that all threads write to the same cache lines.
+    // Divide the image instead, in blocks that stay in the cache.
+    auto transpose_worker = [&](ptrdiff_t first, ptrdiff_t last) {
+      constexpr size_t max_block_size = 256;
+      auto X_block = IAllocator::MakeUniquePtr<uint8_t>(alloc, SafeInt<size_t>(channels) * max_block_size);
+
+      const size_t end = narrow<size_t>(last);
+      size_t block_size;
+      for (size_t start = narrow<size_t>(first); start < end; start += block_size) {
+        block_size = std::min(max_block_size, end - start);
+        for (size_t c = 0; c < channels; ++c) {
+          std::copy_n(Xdata + c * input_image_size + start, block_size, X_block.get() + c * block_size);
+        }
+        MlasTranspose(X_block.get(), X_nhwc.get() + start * channels, channels, block_size, nullptr);
+      }
+    };
+
+    concurrency::ThreadPool::TryParallelFor(thread_pool, narrow<ptrdiff_t>(input_image_size), transpose_cost,
+                                            transpose_worker);
+
+    auto conv_worker = [&](ptrdiff_t first, ptrdiff_t last) {
+      // Up to 32 KB of output for each block, so that it stays in the cache.
+      const size_t max_block_size = std::clamp<size_t>(8192 / channels, 16, 256);
+      InlinedVector<const uint8_t*> indirection(max_block_size * kernel_size);
+      auto Y_nhwc = IAllocator::MakeUniquePtr<int32_t>(alloc, SafeInt<size_t>(channels) * max_block_size);
+      auto Y_nchw = IAllocator::MakeUniquePtr<int32_t>(alloc, SafeInt<size_t>(channels) * max_block_size);
+
+      const size_t end = narrow<size_t>(last);
+      size_t block_size;
+      for (size_t start = narrow<size_t>(first); start < end; start += block_size) {
+        block_size = std::min(max_block_size, end - start);
+
+        math::Im2col<uint8_t, StorageOrder::NHWC>()(
+            X_nhwc.get(),
+            static_cast<int64_t>(channels),
+            input_shape.GetDims().data(),
+            output_shape.GetDims().data(),
+            kernel_shape.data(),
+            strides.data(),
+            dilations.data(),
+            pads.data(),
+            static_cast<ptrdiff_t>(kernel_shape.size()),
+            static_cast<int64_t>(start),
+            static_cast<int64_t>(block_size),
+            indirection.data(),
+            padding.data());
+
+        MlasConvDepthwise(
+            reinterpret_cast<const void* const*>(indirection.data()),
+            X_zero_point,
+            X.IsDataType<int8_t>(),
+            W_hwc.get(),
+            W_zero_point,
+            W.IsDataType<int8_t>(),
+            Y_nhwc.get(),
+            channels,
+            block_size,
+            kernel_size);
+
+        MlasTranspose(
+            reinterpret_cast<const uint32_t*>(Y_nhwc.get()),
+            reinterpret_cast<uint32_t*>(Y_nchw.get()),
+            block_size,
+            channels,
+            nullptr);
+        for (size_t c = 0; c < channels; ++c) {
+          std::copy_n(Y_nchw.get() + c * block_size, block_size, Ydata + c * output_image_size + start);
+        }
+      }
+    };
+
+    concurrency::ThreadPool::TryParallelFor(thread_pool, narrow<ptrdiff_t>(output_image_size), conv_cost, conv_worker);
+
+    Xdata += channels * input_image_size;
+    Ydata += channels * output_image_size;
   }
 
   return Status::OK();
