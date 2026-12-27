@@ -101,7 +101,15 @@ bool GetConv2dSpatialTiledConfig(uint32_t output_channels,
       9 * kChunkVectorChannels * output_vectors_tile * (output_components == 4 ? 16u : 4u);
   config.workgroup_storage_bytes = patch_width * patch_height * 16u + shared_weights_bytes;
   config.pixel_block_width = pixel_block_width;
+  config.wide_tile = wide_tile;
   return true;
+}
+
+bool Conv2dSpatialTiledPrefersWideScalarTile(const Conv2dSpatialTiledConfig& config,
+                                             uint32_t pixel_block_width,
+                                             std::string_view architecture) {
+  return config.output_components == 1 && config.output_vectors_tile <= 2 &&
+         (pixel_block_width == 4 || architecture == "ampere");
 }
 
 bool CanApplyConv2dSpatialTiled(bool is_channels_last, int64_t group, MLDataType data_type,

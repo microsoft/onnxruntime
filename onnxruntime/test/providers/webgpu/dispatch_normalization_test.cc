@@ -158,6 +158,7 @@ TEST(WebGpuDispatchNormalizationTest, Conv2dSpatialTiledConfigAndDeviceLimits) {
   EXPECT_FALSE(GetConv2dSpatialTiledConfig(32, config, false, 3));
   // Low-parallelism vec4 dispatches pair a 4-wide block with 16-wide tiles.
   ASSERT_TRUE(GetConv2dSpatialTiledConfig(128, config, false, 4, /*wide_tile=*/true));
+  EXPECT_TRUE(config.wide_tile);
   EXPECT_EQ(config.output_vectors_tile, 16u);
   EXPECT_EQ(config.tile_width, 16u);
   EXPECT_EQ(config.patch_width, 18u);
@@ -222,15 +223,29 @@ TEST(WebGpuDispatchNormalizationTest, Conv2dSpatialTiledConfigAndDeviceLimits) {
   EXPECT_EQ(config.tile_width, 16u);
   EXPECT_EQ(config.pixel_threads, 32u);
   EXPECT_EQ(config.thread_count, 64u);
+  EXPECT_FALSE(config.wide_tile);
   ASSERT_TRUE(GetConv2dSpatialTiledConfig(2, config, false, 2, /*wide_tile=*/true));
+  EXPECT_TRUE(config.wide_tile);
   EXPECT_EQ(config.tile_width, 32u);
   EXPECT_EQ(config.pixel_threads, 64u);
   EXPECT_EQ(config.thread_count, 128u);
   // Narrow replacement must preserve the wide scalar tile.
   ASSERT_TRUE(GetConv2dSpatialTiledConfig(2, config, true, 2, /*wide_tile=*/true));
+  EXPECT_TRUE(config.wide_tile);
   EXPECT_EQ(config.tile_width, 32u);
   EXPECT_EQ(config.pixel_threads, 64u);
   EXPECT_EQ(config.thread_count, 128u);
+  // Only scalar tiles with at most two output vectors use the 32-wide row.
+  for (uint32_t cout = 1; cout <= 16; ++cout) {
+    Conv2dSpatialTiledConfig scalar_config;
+    ASSERT_TRUE(GetConv2dSpatialTiledConfig(cout, scalar_config));
+    const bool expected_scalar_wide = cout <= 2;
+    EXPECT_EQ(Conv2dSpatialTiledPrefersWideScalarTile(scalar_config, 2, "ampere"), expected_scalar_wide)
+        << "cout=" << cout;
+    EXPECT_EQ(Conv2dSpatialTiledPrefersWideScalarTile(scalar_config, 4, "blackwell"), expected_scalar_wide)
+        << "cout=" << cout;
+    EXPECT_FALSE(Conv2dSpatialTiledPrefersWideScalarTile(scalar_config, 2, "blackwell")) << "cout=" << cout;
+  }
   EXPECT_FALSE(GetConv2dSpatialTiledConfig(17, config));
   EXPECT_FALSE(GetConv2dSpatialTiledConfig(24, config));
   EXPECT_FALSE(GetConv2dSpatialTiledConfig(33, config));

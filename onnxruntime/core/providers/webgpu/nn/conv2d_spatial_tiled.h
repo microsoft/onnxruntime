@@ -27,6 +27,7 @@ struct Conv2dSpatialTiledConfig {
   uint32_t thread_count = 0;
   uint32_t workgroup_storage_bytes = 0;
   uint32_t pixel_block_width = 2;
+  bool wide_tile = false;
 };
 
 // Spatial-tiled 3x3 NHWC support: FP32/FP16, group=1, dilation=1, stride 1,
@@ -45,6 +46,13 @@ bool GetConv2dSpatialTiledConfig(uint32_t output_channels,
 // faster at 4-wide while larger-channel shapes on newer NVIDIA families regress.
 uint32_t Conv2dSpatialTiledPixelBlockWidth(uint32_t subgroup_min_size, std::string_view architecture,
                                            int64_t input_channels, int64_t output_channels);
+
+// Whether a scalar-output config should use the 32-wide tile row instead of its default
+// row width. Only scalar tiles with at most two output vectors benefit, and only on the
+// 4-wide and Ampere paths.
+bool Conv2dSpatialTiledPrefersWideScalarTile(const Conv2dSpatialTiledConfig& config,
+                                             uint32_t pixel_block_width,
+                                             std::string_view architecture);
 
 bool CanApplyConv2dSpatialTiled(bool is_channels_last, int64_t group, MLDataType data_type,
                                 int64_t kernel_height, int64_t kernel_width,
