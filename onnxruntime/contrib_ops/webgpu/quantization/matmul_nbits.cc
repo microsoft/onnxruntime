@@ -183,6 +183,28 @@ bool CanApplyWideTileMatMulNBits(uint32_t M,
   return components_a == 4 && components_b == (nbits == 2 ? 2u : 4u);
 }
 
+// When WideTile would otherwise be selected (no SubgroupMatrix/DP4A), prefer M-tiled SmallM
+// for intermediate M (up to 3/4 of WideTile's M tile: <=24 for FP16, <=12 for FP32) where
+// WideTile wastes work on empty rows, or for narrow N (up to 2 WideTile M tiles) where
+// WideTile's 128-column tile launches too few workgroups to occupy the GPU.
+bool ShouldPreferTiledSmallMOverWideTile(uint32_t batch_count, uint32_t M, uint32_t N, bool is_f16) {
+  if (M <= kSmallMMaxM) {
+    return false;
+  }
+  const uint32_t wide_tile_m = is_f16 ? 32u : 16u;
+  const uint32_t max_tiled_m = (wide_tile_m * 3u) / 4u;
+  if (M <= max_tiled_m) {
+    return true;
+  }
+  const uint32_t max_narrow_m = wide_tile_m * 2u;
+  if (M > max_narrow_m || batch_count >= 32u) {
+    return false;
+  }
+  const uint64_t wide_workgroups =
+      static_cast<uint64_t>(CeilDiv(N, 128u)) * CeilDiv(M, wide_tile_m) * batch_count;
+  return wide_workgroups < 32u;
+}
+
 namespace {
 
 // Shape of the small M program. Up to M = 4 a lane computes one column and 256 lanes split K 32 ways for 8
@@ -211,32 +233,6 @@ bool CanApplySmallMMatMulNBits(uint32_t M, uint32_t dispatch_M, uint32_t K, uint
   return M <= kSmallMMaxM &&
          CanApplySmallMMatMulNBitsFormat(M, dispatch_M, K, block_size, nbits, has_weight_idx_indirect, has_qlora,
                                          single_scale_weights);
-}
-
-// When WideTile would otherwise be selected (no SubgroupMatrix/DP4A), prefer M-tiled SmallM
-// for intermediate M (up to 3/4 of WideTile's M tile: <=24 for FP16, <=12 for FP32) where
-// WideTile wastes work on empty rows, or for narrow N (up to 2 WideTile M tiles) where
-// WideTile's 128-column tile launches too few workgroups to occupy the GPU.
-bool ShouldPreferTiledSmallMOverWideTile(uint32_t batch_count, uint32_t M, uint32_t dispatch_M, uint32_t N,
-                                         uint32_t K, uint32_t block_size, int64_t nbits, bool is_f16,
-                                         bool has_weight_idx_indirect, bool has_qlora, bool single_scale_weights) {
-  if (M <= kSmallMMaxM ||
-      !CanApplySmallMMatMulNBitsFormat(M, dispatch_M, K, block_size, nbits, has_weight_idx_indirect, has_qlora,
-                                       single_scale_weights)) {
-    return false;
-  }
-  const uint32_t wide_tile_m = is_f16 ? 32u : 16u;
-  const uint32_t max_tiled_m = (wide_tile_m * 3u) / 4u;
-  if (M <= max_tiled_m) {
-    return true;
-  }
-  const uint32_t max_narrow_m = wide_tile_m * 2u;
-  if (M > max_narrow_m || batch_count >= 32u) {
-    return false;
-  }
-  const uint64_t wide_workgroups =
-      static_cast<uint64_t>(CeilDiv(N, 128u)) * CeilDiv(M, wide_tile_m) * batch_count;
-  return wide_workgroups < 32u;
 }
 
 Status ApplySmallMMatMulNBits(const Tensor* a, const Tensor* b, const Tensor* scales, const Tensor* zero_points,
@@ -585,9 +581,9 @@ Status ApplyMatMulNBits(const Tensor* a, const Tensor* b, const Tensor* scales, 
   if (!has_qlora_down && CanApplyWideTileMatMulNBits(M, K, block_size, nbits, has_weight_idx_indirect,
                                                      components_a, components_b)) {
     const bool is_f16 = a->DataType() == DataTypeImpl::GetType<MLFloat16>();
-    if (ShouldPreferTiledSmallMOverWideTile(batch_count, M, dispatch_M, N, K, block_size, nbits, is_f16,
-                                            has_weight_idx_indirect, has_qlora_down || has_qlora_up,
-                                            single_scale_weights)) {
+    if (CanApplySmallMMatMulNBitsFormat(M, dispatch_M, K, block_size, nbits, has_weight_idx_indirect,
+                                        has_qlora_down || has_qlora_up, single_scale_weights) &&
+        ShouldPreferTiledSmallMOverWideTile(batch_count, M, N, is_f16)) {
       const bool acc_f32 = is_fp32 || context.EnableMatmulFp32Accumulation();
       return ApplySmallMMatMulNBits(a, b, scales, zero_points, bias, batch_count, M, N, K, zero_blocks_per_col,
                                     context, y, weight_index, acc_f32);

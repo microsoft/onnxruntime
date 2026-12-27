@@ -246,14 +246,19 @@ TEST_F(GraphTransformationTests, MatMulNBitsQLoRAFusionFp32Numerics) {
 TEST_F(GraphTransformationTests, MatMulNBitsQLoRAFusionPrefillWithoutSubgroupMatrices) {
   if (!DefaultWebGpuExecutionProvider()) GTEST_SKIP() << "WebGPU unavailable.";
 
-  RunWebGpuFusionTransformerTest(
-      [](ModelTestBuilder& b) { BuildQLoRA(b, 37, 2048, 128); },
-      [](InferenceSessionWrapper& s) { ASSERT_STATUS_OK(CheckQLoRACount(s.GetGraph(), 1)); },
-      TransformerLevel::Level1, TransformerLevel::Level2, 21, 0.002, 0.001,
-      std::make_unique<MatMulNBitsQLoRAFusion>(), [] {
-        ConfigOptions options;
-        ORT_THROW_IF_ERROR(options.AddConfigEntry(webgpu::options::kDisableFeatures, "subgroupMatrix"));
-        return WebGpuExecutionProviderWithOptions(options); });
+  // Without DP4A, M = 9 and 37 use tiled SmallM (intermediate M and narrow N).
+  // M = 65 keeps the fused WideTile up projection with default accumulation.
+  for (int64_t m : {9, 37, 65}) {
+    SCOPED_TRACE(m);
+    RunWebGpuFusionTransformerTest(
+        [m](ModelTestBuilder& b) { BuildQLoRA(b, m, 2048, 128); },
+        [](InferenceSessionWrapper& s) { ASSERT_STATUS_OK(CheckQLoRACount(s.GetGraph(), 1)); },
+        TransformerLevel::Level1, TransformerLevel::Level2, 21, 0.002, 0.001,
+        std::make_unique<MatMulNBitsQLoRAFusion>(), [] {
+          ConfigOptions options;
+          ORT_THROW_IF_ERROR(options.AddConfigEntry(webgpu::options::kDisableFeatures, "subgroupMatrix"));
+          return WebGpuExecutionProviderWithOptions(options); });
+  }
 }
 
 TEST_F(GraphTransformationTests, MatMulNBitsQLoRAFusionRejectsObservableIntermediate) {
