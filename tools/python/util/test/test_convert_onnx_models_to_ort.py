@@ -10,7 +10,12 @@ from pathlib import Path
 import onnx
 from onnx import TensorProto, helper
 
-from ..convert_onnx_models_to_ort import OptimizationStyle, convert_onnx_models_to_ort
+try:
+    from ..convert_onnx_models_to_ort import OptimizationStyle, convert_onnx_models_to_ort
+except ModuleNotFoundError as error:
+    if error.name not in {"onnxruntime", "onnxruntime.capi"}:
+        raise
+    raise unittest.SkipTest("Conversion requires built ONNX Runtime Python bindings") from error
 
 
 class TestConvertOnnxModelsToOrt(unittest.TestCase):
