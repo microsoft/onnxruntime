@@ -456,8 +456,8 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
       const uint64_t base_workgroups = count_workgroups(spatial_config);
       if (pixel_block_width == 2 && Conv2dSpatialTiledPrefersWeightPrefetch(base_workgroups)) {
         Conv2dSpatialTiledConfig narrow_config;
-        if (GetConv2dSpatialTiledConfig(output_channels_u32, narrow_config, true, pixel_block_width) &&
-            fits_geometry(/*narrow=*/true, pixel_block_width, /*wide_tile=*/false) &&
+        if (GetConv2dSpatialTiledConfig(output_channels_u32, narrow_config, true, pixel_block_width, wide_tile) &&
+            fits_geometry(/*narrow=*/true, pixel_block_width, wide_tile) &&
             fits_device_limits(narrow_config) &&
             Conv2dSpatialTiledPrefersNarrowOutputTile(base_workgroups, count_workgroups(narrow_config))) {
           spatial_config = narrow_config;
