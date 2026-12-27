@@ -982,6 +982,22 @@ class TestSymbolicShapeInferenceForOperators(unittest.TestCase):
         output, present_kv = SymbolicShapeInference.infer_shapes(model, auto_merge=True).graph.output
         return self._tensor_shape(output), self._tensor_shape(present_kv)
 
+    def test_attention_present_with_projected_hidden_size(self):
+        node = helper.make_node("Attention", ["X", "W", "B"], ["Y", "present"], domain="com.microsoft", num_heads=2)
+        inputs = [
+            helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, 3, 16]),
+            helper.make_tensor_value_info("W", TensorProto.FLOAT, [16, 24]),
+            helper.make_tensor_value_info("B", TensorProto.FLOAT, [24]),
+        ]
+        outputs = [helper.make_empty_tensor_value_info(name) for name in node.output]
+        graph = helper.make_graph([node], "attention", inputs, outputs)
+        model = helper.make_model(
+            graph, opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid("com.microsoft", 1)]
+        )
+        result, present = SymbolicShapeInference.infer_shapes(model).graph.output
+        self.assertEqual(self._tensor_shape(result), [1, 3, 8])
+        self.assertEqual(self._tensor_shape(present), [2, 1, 2, 3, 4])
+
     def test_multihead_latent_attention_with_past(self):
         # A preallocated cache keeps its length, a growing one takes total_sequence_length.
         self.assertEqual(self._infer_multihead_latent_attention(1, 3, 64, 10), ([1, 3, 32], [1, 1, 64, 12]))
