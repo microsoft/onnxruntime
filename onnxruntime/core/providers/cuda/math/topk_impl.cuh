@@ -93,15 +93,10 @@ __global__ void BitonicTopK(const T* X, T* V, int64_t* I, const TArray<int64_t> 
     auto i = (tid << 1) - (tid & (len - 1));
     auto j = i + len;
     if (i % dir < aligned_K && j < aligned_dimension) {
-      // Entry j replaces entry i when its key wins, or on a tie when its index is smaller.
-      // The indices are read only on a tie.
+      // Entry i wins a tie, since every index in its half is smaller than those in the half of entry j.
       T a = S_key[i];
       T b = S_key[j];
-      bool take_j = 1 == largest ? b > a : b < a;
-      if (!(a < b) && !(a > b)) {
-        take_j = S_val[j] < S_val[i];
-      }
-      if (take_j) {
+      if (1 == largest ? b > a : b < a) {
         S_key[i] = b;
         S_val[i] = S_val[j];
       }
