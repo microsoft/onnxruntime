@@ -2411,10 +2411,17 @@ class SymbolicShapeInference:
                 num_heads = get_attribute(node, "num_heads")
 
                 def head_size(width):
-                    return width // num_heads if isinstance(width, int) else f"{width}/{num_heads}"
+                    if isinstance(width, int):
+                        return width // num_heads
+                    dims = [self.symbolic_dims_[width] / num_heads]
+                    self._update_computed_dims(dims)
+                    return str(dims[0])
 
                 if len(query_shape) == 3:
-                    key_head_size = head_size(query_shape[2])
+                    key_width = query_shape[2]
+                    if key_shape is not None and len(key_shape) == 3 and isinstance(key_shape[2], int):
+                        key_width = key_shape[2]
+                    key_head_size = head_size(key_width)
                     value_head_size = head_size(output_shape[2])
                 else:
                     key_head_size = value_head_size = query_shape[4]

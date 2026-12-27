@@ -1028,6 +1028,28 @@ class TestSymbolicShapeInferenceForOperators(unittest.TestCase):
         self.assertEqual(self._tensor_shape(key), [1, 2, 3, 4])
         self.assertEqual(self._tensor_shape(value), [1, 2, 3, 6])
 
+    def test_multi_head_attention_consumed_key_cache(self):
+        for width, op, expected in [("hidden", "Add", 3), (8, "Concat", 6)]:
+            with self.subTest(op=op):
+                mha = helper.make_node(
+                    "MultiHeadAttention", ["Q", "K", "V"], ["Y", "key", "value"], domain="com.microsoft", num_heads=2
+                )
+                consumer = helper.make_node(op, ["key", "cache"], ["out"], **({"axis": 2} if op == "Concat" else {}))
+                inputs = [
+                    helper.make_tensor_value_info("Q", TensorProto.FLOAT, [1, 3, "hidden"]),
+                    helper.make_tensor_value_info("K", TensorProto.FLOAT, [1, 3, width]),
+                    helper.make_tensor_value_info("V", TensorProto.FLOAT, [1, 3, 8]),
+                    helper.make_tensor_value_info("cache", TensorProto.FLOAT, [1, 2, 3, 4]),
+                ]
+                graph = helper.make_graph(
+                    [mha, consumer], "cache", inputs, [helper.make_empty_tensor_value_info("out")]
+                )
+                model = helper.make_model(
+                    graph, opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid("com.microsoft", 1)]
+                )
+                out = SymbolicShapeInference.infer_shapes(model).graph.output[0]
+                self.assertEqual(self._tensor_shape(out), [1, 2, expected, 4])
+
     def test_unsqueeze_opset_11(self):
         graph = helper.make_graph(
             [
