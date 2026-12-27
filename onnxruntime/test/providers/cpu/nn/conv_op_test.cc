@@ -1,5 +1,8 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
+
+#include <numeric>
+
 #include "core/graph/constants.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
 #include "default_providers.h"
@@ -1677,6 +1680,27 @@ TEST(ConvTest, Conv_AutoPad_with_non_default_strides) {
 
   // Test with weight as initializer
   TestConvOp(attrs, {X, W}, {X_shape, W_shape}, expected_vals, Y_shape, true);
+}
+
+// With stride > kernel the input can be larger than what the windows span. auto_pad=SAME_* must then use no padding,
+// not a negative amount.
+TEST(ConvTest, SameAutoPadWithStrideLargerThanKernel) {
+  // Height needs one row of padding, while width needs none.
+  std::vector<float> X(4 * 10);
+  std::iota(X.begin(), X.end(), 1.0f);
+  auto run = [&](const std::string& auto_pad, const std::vector<float>& expected) {
+    for (bool weight_is_initializer : {false, true}) {
+      SCOPED_TRACE(MakeString(auto_pad, " weight_is_initializer ", weight_is_initializer));
+      TestConvOp({auto_pad, {1}, 1, {1}, {}, {5}, {}},
+                 {{1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f, 9.0f, 10.0f}, {1.0f}}, {{1, 1, 10}, {1, 1, 1}},
+                 {1.0f, 6.0f}, {1, 1, 2}, weight_is_initializer);
+      TestConvOp({auto_pad, {1, 1}, 1, {3, 1}, {}, {2, 5}, {}},
+                 {X, {1.0f, 1.0f, 1.0f}}, {{1, 1, 4, 10}, {1, 1, 3, 1}},
+                 expected, {1, 1, 2, 2}, weight_is_initializer);
+    }
+  };
+  run("SAME_UPPER", {33.0f, 48.0f, 52.0f, 62.0f});
+  run("SAME_LOWER", {12.0f, 22.0f, 63.0f, 78.0f});
 }
 
 // Verify that non-positive stride/dilation values are rejected by ConvAttributes kernel validation.
