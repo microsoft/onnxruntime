@@ -533,6 +533,11 @@ class MinMaxCalibrater(CalibraterBase):
             raise TypeError(f"compute_data must return a TensorsData not {type(t)}.")
         self.clear_collected_data()
 
+    def _moving_average(self, old, new):
+        # Opposite-signed endpoints can overflow when subtracted in the activation dtype.
+        delta = np.subtract(new, old, dtype=np.float64)
+        return (old + self.averaging_constant * delta).astype(np.result_type(old, new))
+
     def merge_range(self, old_range, new_range):
         if not old_range:
             return new_range
@@ -552,8 +557,8 @@ class MinMaxCalibrater(CalibraterBase):
                 new_min, new_max = new_range[key]
 
             if self.moving_average:
-                min_value = old_min + self.averaging_constant * (new_min - old_min)
-                max_value = old_max + self.averaging_constant * (new_max - old_max)
+                min_value = self._moving_average(old_min, new_min)
+                max_value = self._moving_average(old_max, new_max)
             else:
                 min_value = min(old_min, new_min)
                 max_value = max(old_max, new_max)
@@ -565,6 +570,11 @@ class MinMaxCalibrater(CalibraterBase):
                 new_range[key] = (min_value, max_value)
 
         return new_range
+
+    @staticmethod
+    def _mean_range(values):
+        # The sum can overflow the activation dtype even when the mean fits.
+        return np.nanmean(values, axis=0, dtype=np.float64).astype(values[0].dtype)
 
     def compute_data(self) -> TensorsData:
         """
@@ -597,8 +607,8 @@ class MinMaxCalibrater(CalibraterBase):
         pairs = []
         for i in range(0, len(added_output_names), 2):
             if self.moving_average:
-                min_value_array = np.nanmean(merged_added_output_dict[added_output_names[i]], axis=0)
-                max_value_array = np.nanmean(merged_added_output_dict[added_output_names[i + 1]], axis=0)
+                min_value_array = self._mean_range(merged_added_output_dict[added_output_names[i]])
+                max_value_array = self._mean_range(merged_added_output_dict[added_output_names[i + 1]])
             else:
                 min_value_array = np.nanmin(merged_added_output_dict[added_output_names[i]], axis=0)
                 max_value_array = np.nanmax(merged_added_output_dict[added_output_names[i + 1]], axis=0)
