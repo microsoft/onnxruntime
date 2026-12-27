@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <utility>
 
 #include "core/framework/session_options.h"
 #include "core/platform/env_var_utils.h"
@@ -17,6 +18,53 @@
 
 namespace onnxruntime {
 namespace test {
+
+TEST(MultiHeadAttentionTest, MemoryEfficientDifferentHeadSizeBuckets) {
+#if !USE_MEMORY_EFFICIENT_ATTENTION
+  GTEST_SKIP() << "Memory Efficient Attention not compiled";
+#else
+  if (!HasCudaEnvironment(800)) {
+    GTEST_SKIP() << "Requires CUDA SM 8.0 or newer";
+  }
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{onnxruntime::contrib::attention::kDisableFlashAttention, "1"},
+                {onnxruntime::contrib::attention::kDisableTrtFlashAttention, "1"},
+                {onnxruntime::contrib::attention::kDisableFusedSelfAttention, "1"},
+                {onnxruntime::contrib::attention::kDisableFusedCrossAttention, "1"},
+                {onnxruntime::contrib::attention::kDisableMemoryEfficientAttention, "0"},
+                {onnxruntime::contrib::attention::kEnableCudnnFlashAttention, "0"}}};
+
+  constexpr int kSeq = 64;
+  for (const auto& [qk_head_size, v_head_size] : {std::pair{128, 64}, std::pair{192, 128}}) {
+    SCOPED_TRACE(::testing::Message() << "QK=" << qk_head_size << " V=" << v_head_size);
+    std::vector<float> q(kSeq * qk_head_size, 0.0f);
+    std::vector<float> k(kSeq * qk_head_size, 0.0f);
+    std::vector<float> v(kSeq * v_head_size, 0.0f);
+    for (int s = 0; s < kSeq; ++s) {
+      for (int h = v_head_size; h < qk_head_size; ++h) {
+        q[s * qk_head_size + h] = 1.0f;
+        k[s * qk_head_size + h] = s >= kSeq / 2 ? 1.0f : 0.0f;
+      }
+      for (int h = 0; h < v_head_size; ++h) {
+        v[s * v_head_size + h] = s >= kSeq / 2 ? 1.0f : 0.0f;
+      }
+    }
+
+    OpTester test("MultiHeadAttention", 1, onnxruntime::kMSDomain);
+    test.AddAttribute<int64_t>("num_heads", 1);
+    test.AddAttribute<float>("scale", 1.0f / (qk_head_size - v_head_size));
+    test.AddInput<MLFloat16>("query", {1, kSeq, qk_head_size}, ToFloat16(q));
+    test.AddInput<MLFloat16>("key", {1, kSeq, qk_head_size}, ToFloat16(k));
+    test.AddInput<MLFloat16>("value", {1, kSeq, v_head_size}, ToFloat16(v));
+    std::vector<float> expected(kSeq * v_head_size, 1.0f / (1.0f + std::exp(-1.0f)));
+    test.AddOutput<MLFloat16>("output", {1, kSeq, v_head_size}, ToFloat16(expected), false, 0, 0.02f);
+
+    std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+    execution_providers.push_back(DefaultCudaExecutionProvider());
+    test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+  }
+#endif
+}
 
 static void RunMultiHeadAttentionTest(
     const std::vector<float>& query_data,               // query:                 [batch_size, sequence_length, hidden_size]

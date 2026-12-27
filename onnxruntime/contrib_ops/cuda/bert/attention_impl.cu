@@ -595,7 +595,7 @@ Status EfficientAttention(
   p.output = data.output;
   p.is_kv_bsnh = data.qkv_format == AttentionQkvFormat::Q_K_V_BSNH;
   p.workspace = MemoryEfficientAttentionParams::need_workspace(std::max(parameters.head_size, parameters.v_head_size),
-                                                                sizeof(T) == sizeof(float))
+                                                               sizeof(T) == sizeof(float))
                     ? data.scratch
                     : nullptr;
   p.stream = stream;
