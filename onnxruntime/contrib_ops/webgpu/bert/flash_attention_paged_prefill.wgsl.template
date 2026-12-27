@@ -96,7 +96,7 @@ fn loadq(batch_idx : u32, q_idx_global : u32, head_idx : u32, slice_start : u32)
   // Q row index = cumulative_seqlens_q[batch_idx] + q_idx_global.
   // Cast the i32 storage buffer element to u32 before arithmetic; WGSL
   // forbids mixed-signedness in a single expression.
-  let q_row = u32(cumulative_seqlens_q[batch_idx]) + q_idx_global;
+  let q_row = u32(cumulative_seqlens_q.getByOffset(batch_idx)) + q_idx_global;
   let offset = q_row * head_size_vec * num_heads + head_idx * head_size_vec;
 #else
   // BSNH: [batch_size, sequence_length, num_heads, head_size]
@@ -150,7 +150,7 @@ fn writeo(batch_idx : u32, o_idx_global : u32, head_idx : u32, slice_start : u32
   let offset = (row * uniforms.num_kv_splits + split_idx) * head_size_vec;
 #elif q_varlen
   // Varlen output: raw packed layout [token_count, num_heads, head_size].
-  let q_row = u32(cumulative_seqlens_q[batch_idx]) + o_idx_global;
+  let q_row = u32(cumulative_seqlens_q.getByOffset(batch_idx)) + o_idx_global;
   let offset = q_row * num_heads * head_size_vec + head_idx * head_size_vec;
 #else
   // Output layout matches dense FA: BSNH [batch_size, sequence_length, num_heads, head_size]
@@ -180,7 +180,7 @@ $MAIN {
   // Varlen mode: q_idx_global is dispatch-clamped to max_seqlen_q, but the
   // real per-batch Q length may be shorter. Gate on seqlens_q[batch_idx] to
   // avoid stomping into the next batch's Q / output row.
-  let valid_q = q_idx_global < u32(seqlens_q[batch_idx]);
+  let valid_q = q_idx_global < u32(seqlens_q.getByOffset(batch_idx));
 #else
   let valid_q = q_idx_global < uniforms.new_sequence_length;
 #endif
@@ -191,10 +191,10 @@ $MAIN {
   var previous_max = min_value;
   var previous_denom = 0.0f;
   // Per-batch total KV length (past + new).
-  let total_sequence_length = u32(seqlens_k[batch_idx]) + 1u;
+  let total_sequence_length = u32(seqlens_k.getByOffset(batch_idx)) + 1u;
 
 #if is_unidirectional
-  let q_len_b = u32(seqlens_q[batch_idx]);
+  let q_len_b = u32(seqlens_q.getByOffset(batch_idx));
   let past_sequence_length = total_sequence_length - q_len_b;
   let query_end = past_sequence_length + q_idx_global + 1u;
   // Causal masking loop bound.
@@ -310,7 +310,7 @@ $MAIN {
 #if split_k
     if (slice_start == 0u) {
       let metadata_row = (batch_idx * num_heads + head_idx) * uniforms.new_sequence_length + q_idx_global;
-      metadata[metadata_row * uniforms.num_kv_splits + split_idx] = vec2<f32>(previous_max, previous_denom);
+      metadata.setByOffset(metadata_row * uniforms.num_kv_splits + split_idx, vec2<f32>(previous_max, previous_denom));
     }
 #endif
   }

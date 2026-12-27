@@ -104,8 +104,7 @@ class SessionState {
                profiling::Profiler& profiler,
                const SessionOptions& sess_options,
                PrepackedWeightsContainer* prepacked_weights_container = nullptr,
-               AllocatorMap* parent_allocators = nullptr,
-               AllocatorMap* parent_initializer_allocators = nullptr);
+               const SessionState* parent_session_state = nullptr);
 
   ~SessionState() {
   }
@@ -133,6 +132,11 @@ class SessionState {
 
   /** Get the allocator for a given OrtDevice. The first allocator that matches will be returned. */
   AllocatorPtr GetAllocator(const OrtDevice& device) const noexcept;
+
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+  /** Get the provider that supplied the selected allocator, or nullptr for an environment allocator or missing device. */
+  const IExecutionProvider* GetAllocatorOwner(const OrtDevice& device) const;
+#endif
 
   /**
     Get an allocator for the given OrtDevice that is only used for read-only initializers.
@@ -526,6 +530,10 @@ class SessionState {
 
   AllocatorMap* allocators_;
   AllocatorMap* initializer_allocators_;
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+  InlinedHashMap<OrtDevice, const IExecutionProvider*> allocator_owners_storage_;
+  InlinedHashMap<OrtDevice, const IExecutionProvider*>* allocator_owners_ = &allocator_owners_storage_;
+#endif
 
   OrtValueNameIdxMap ort_value_name_idx_map_;
 

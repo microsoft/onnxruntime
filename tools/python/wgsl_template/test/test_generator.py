@@ -636,6 +636,30 @@ class GeneratorPropertyTest(unittest.TestCase):
 
 
 class GeneratorFunctionTest(unittest.TestCase):
+    def test_storage_access_flags_are_cpp_booleans(self) -> None:
+        out = _gen(
+            "#use .getByOffset .setByOffset\nlet x = input.getByOffset(i, true);\noutput.setByOffset(i, x, false);\n"
+        )
+        self.assertIn('GetByOffset("i", true)', out)
+        self.assertIn('SetByOffset("i", "x", false)', out)
+
+    def test_storage_matrix_and_atomic_accessors(self) -> None:
+        out = _gen(
+            "#use .subgroupMatrixLoad .subgroupMatrixStore .atomicPointer\n"
+            "#param columns\n"
+            "let tile = input.subgroupMatrixLoad(subgroup_matrix_left, f16, columns, 8, row_major, base, stride);\n"
+            "let alias_tile = input.subgroupMatrixLoad(SgMatLeft, row_major, base, stride);\n"
+            "output.subgroupMatrixStore(row_major, base, tile, stride);\n"
+            "atomicAdd(count.atomicPointer(i), 1u);\n"
+        )
+        self.assertIn(
+            'SubgroupMatrixLoad("subgroup_matrix_left", "f16", wgsl_detail::pass_as_string(__param_columns), "8", "row_major", "base", "stride")',
+            out,
+        )
+        self.assertIn('SubgroupMatrixLoad("SgMatLeft", "row_major", "base", "stride")', out)
+        self.assertIn('SubgroupMatrixStore("row_major", "base", "tile", "stride")', out)
+        self.assertIn('AtomicPointer("i")', out)
+
     def test_get_element_at(self) -> None:
         out = _gen("#use getElementAt\nlet x = getElementAt(a, b, c);\n")
         self.assertIn("GetElementAt", out)

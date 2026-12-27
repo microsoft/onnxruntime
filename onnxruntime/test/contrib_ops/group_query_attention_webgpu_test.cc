@@ -87,9 +87,6 @@ TEST(GroupQueryAttentionTest, WebGPU_Fp16DecodeSegmentedKV) {
   options.max_storage_buffer_binding_size = 32 * 1024;
   auto ep = WebGpuExecutionProviderWithTestOptions(options);
   ASSERT_NE(ep, nullptr);
-  if (!webgpu::WebGpuContextFactory::GetContext(ep->GetDeviceId()).DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
-    GTEST_SKIP() << "Requires shader-f16";
-  }
   // Each cache spans two bindings. The last, four-token tile reaches the second binding and the merge.
   CheckSharedKvMean<MLFloat16>(std::move(ep), 132);
 }
@@ -99,9 +96,6 @@ void CheckFp16Q4HadamardRange(int length) {
   ASSERT_STATUS_OK(config.AddConfigEntry(webgpu::options::kKvCacheQuantizationBits, "4"));
   auto ep = WebGpuExecutionProviderWithOptions(config);
   ASSERT_NE(ep, nullptr);
-  if (!webgpu::WebGpuContextFactory::GetContext(ep->GetDeviceId()).DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
-    GTEST_SKIP() << "Requires shader-f16";
-  }
   constexpr int dim = 128;
   OpTester test("GroupQueryAttention", 1, kMSDomain);
   test.AddAttribute<int64_t>("num_heads", 1);
@@ -336,9 +330,6 @@ TEST(GroupQueryAttentionTest, WebGPU_SegmentedQuantizedPrefillAndChunk) {
 TEST(GroupQueryAttentionTest, WebGPU_FP16_HighMagnitude_Scale2_Prefill) {
   auto ep = DefaultWebGpuExecutionProvider();
   ASSERT_NE(ep, nullptr);
-  if (!webgpu::WebGpuContextFactory::GetContext(ep->GetDeviceId()).DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
-    GTEST_SKIP() << "Requires shader-f16";
-  }
   constexpr int seq = 32, heads = 4, dim = 64;
   constexpr float k_step = 1.0f / 16384.0f;
   std::vector<float> q(seq * heads * dim), k(seq * dim), v(seq * dim), expected(q.size());
@@ -379,14 +370,6 @@ TEST(GroupQueryAttentionTest, WebGPU_FP16_HighMagnitude_Scale2_Prefill) {
 }
 
 TEST(GroupQueryAttentionTest, WebGPU_FP16_HighMagnitude_Scale2_SplitReduce) {
-  auto check_ep = DefaultWebGpuExecutionProvider();
-  ASSERT_NE(check_ep, nullptr);
-  if (!webgpu::WebGpuContextFactory::GetContext(check_ep->GetDeviceId())
-           .DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
-    GTEST_SKIP() << "Requires shader-f16";
-  }
-  check_ep.reset();
-
   constexpr int seq = 2, heads = 4, dim = 64;
   constexpr float k_step = 1.0f / 16384.0f;
   const float odds = std::exp(80000.0f * k_step);
@@ -911,14 +894,6 @@ TEST(GroupQueryAttentionTest, WebGPU_BatchedDecode_NonZeroQ_DistinctSeqlens) {
 }
 
 TEST(GroupQueryAttentionTest, WebGPU_Fp16Decode_UnboundedScale_NonPow2HeadSize) {
-  auto check_ep = DefaultWebGpuExecutionProvider();
-  ASSERT_NE(check_ep, nullptr);
-  if (!webgpu::WebGpuContextFactory::GetContext(check_ep->GetDeviceId())
-           .DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
-    GTEST_SKIP() << "Requires shader-f16";
-  }
-  check_ep.reset();
-
   // head_size=96 (head_vec=24, non-power-of-two) and scale=0.5 (bounded_fp16 == false).
   constexpr int heads = 4, kv_heads = 2, reps = heads / kv_heads, dim = 96;
   constexpr int q8_words = 1 + dim / 4;

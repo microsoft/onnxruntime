@@ -572,6 +572,13 @@ class BaseTester {
   void RunWithConfig(size_t* number_of_pre_packed_weights_counter = nullptr,
                      size_t* number_of_shared_pre_packed_weights_counter = nullptr);
 
+  // Test-only hook to override the WebGPU EP created inside the multi-EP RunWithConfig() loop.
+  using WebGpuEpFactoryFn = std::function<std::unique_ptr<IExecutionProvider>()>;
+  BaseTester& ConfigWebGpuEpFactoryForTest(WebGpuEpFactoryFn factory) {
+    webgpu_ep_factory_override_ = std::move(factory);
+    return *this;
+  }
+
   // [[deprecated("Use builder pattern Config* and RunWithConfig")]]
   void Run(ExpectResult expect_result = ExpectResult::kExpectSuccess, const std::string& expected_failure_string = "",
            const std::unordered_set<std::string>& excluded_provider_types = {},
@@ -793,6 +800,14 @@ class BaseTester {
   int number_of_nodes_;
 
   bool testing_function_called_{};  // has the function that performs the actual testing been called yet?
+  bool has_executed_ep_ = false;
+  bool skipped_webgpu_fp16_ = false;
+  bool current_ep_skipped_webgpu_fp16_ = false;
+  WebGpuEpFactoryFn webgpu_ep_factory_override_;
+
+  bool SkipUnsupportedWebGpuFp16(const Status& status, ExpectResult expect_result,
+                                 const std::string& expected_failure_string,
+                                 const std::string& provider_type);
 
   gsl::span<const int64_t> ToDimsSpan(const DimsVariant& dims_var) {
     return std::visit([](auto&& dims) { return gsl::span<const int64_t>(dims); }, dims_var);

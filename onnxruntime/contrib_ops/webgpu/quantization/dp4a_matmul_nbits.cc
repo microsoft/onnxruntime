@@ -137,19 +137,22 @@ Status EnsureDP4AQuantizedInput(const Tensor* a, uint32_t batch_count, uint32_t 
 }
 
 Status DP4AMatMulNBitsProgram::GenerateShaderCode(ShaderHelper& shader) const {
+  const ShaderVariableHelper* bias = nullptr;
+  const ShaderVariableHelper* weight_index_indirect = nullptr;
+  const ShaderVariableHelper* zero_points = nullptr;
   const auto& a = shader.AddInput(
       "input_a", ShaderUsage::UseUniform | ShaderUsage::UseIndicesTypeAlias | ShaderUsage::UseValueTypeAlias);
   const auto& scales_a = shader.AddInput("scales_a", ShaderUsage::UseUniform | ShaderUsage::UseElementTypeAlias);
   const auto& b = shader.AddInput("input_b", ShaderUsage::UseUniform);
   const auto& scales_b = shader.AddInput("scales_b", ShaderUsage::UseUniform);
   if (has_zero_points_) {
-    shader.AddInput("zero_points", ShaderUsage::UseUniform);
+    zero_points = &shader.AddInput("zero_points", ShaderUsage::UseUniform);
   }
   if (has_bias_) {
-    shader.AddInput("bias", ShaderUsage::UseUniform);
+    bias = &shader.AddInput("bias", ShaderUsage::UseUniform);
   }
   if (has_weight_idx_indirect_) {
-    shader.AddInput("weight_index_indirect", ShaderUsage::UseUniform);
+    weight_index_indirect = &shader.AddInput("weight_index_indirect", ShaderUsage::UseUniform);
   }
   if (has_qlora_up_) {
     const auto& lora_t = shader.AddInput("lora_t", ShaderUsage::None);
@@ -171,24 +174,31 @@ Status DP4AMatMulNBitsProgram::GenerateShaderCode(ShaderHelper& shader) const {
       WGSL_TEMPLATE_PARAMETER(per_vec4_qlora_up, per_vec4_qlora_up_),
       WGSL_TEMPLATE_PARAMETER(qc_wave128, SubgroupSize() == 128),
       WGSL_TEMPLATE_PARAMETER(shared_a_qlora_up, shared_a_qlora_up_),
-      WGSL_TEMPLATE_VARIABLE(a, a), WGSL_TEMPLATE_VARIABLE(b, b), WGSL_TEMPLATE_VARIABLE(output, output),
-      WGSL_TEMPLATE_VARIABLE(scales_a, scales_a), WGSL_TEMPLATE_VARIABLE(scales_b, scales_b));
+      WGSL_TEMPLATE_VARIABLE(a, a), WGSL_TEMPLATE_VARIABLE(b, b),
+      WGSL_TEMPLATE_OPTIONAL_VARIABLE(bias, bias),
+      WGSL_TEMPLATE_VARIABLE(output, output),
+      WGSL_TEMPLATE_VARIABLE(scales_a, scales_a), WGSL_TEMPLATE_VARIABLE(scales_b, scales_b),
+      WGSL_TEMPLATE_OPTIONAL_VARIABLE(weight_index_indirect, weight_index_indirect),
+      WGSL_TEMPLATE_OPTIONAL_VARIABLE(zero_points, zero_points));
 }
 
 // scale_A components = 1, b components = 4, output components = 1
 Status DP4AMatMulNBitsKParallelProgram::GenerateShaderCode(ShaderHelper& shader) const {
+  const ShaderVariableHelper* bias = nullptr;
+  const ShaderVariableHelper* weight_index_indirect = nullptr;
+  const ShaderVariableHelper* zero_points = nullptr;
   const auto& a = shader.AddInput("input_a", ShaderUsage::UseUniform);
   const auto& scales_a = shader.AddInput("scales_a", ShaderUsage::UseUniform | ShaderUsage::UseElementTypeAlias);
   const auto& b = shader.AddInput("input_b", ShaderUsage::UseUniform);
   const auto& scales_b = shader.AddInput("scales_b", ShaderUsage::UseUniform);
   if (has_zero_points_) {
-    shader.AddInput("zero_points", ShaderUsage::UseUniform);
+    zero_points = &shader.AddInput("zero_points", ShaderUsage::UseUniform);
   }
   if (has_bias_) {
-    shader.AddInput("bias", ShaderUsage::UseUniform);
+    bias = &shader.AddInput("bias", ShaderUsage::UseUniform);
   }
   if (has_weight_idx_indirect_) {
-    shader.AddInput("weight_index_indirect", ShaderUsage::UseUniform);
+    weight_index_indirect = &shader.AddInput("weight_index_indirect", ShaderUsage::UseUniform);
   }
   if (has_qlora_up_) {
     const auto& lora_t = shader.AddInput("lora_t");
@@ -224,11 +234,14 @@ Status DP4AMatMulNBitsKParallelProgram::GenerateShaderCode(ShaderHelper& shader)
       WGSL_TEMPLATE_PARAMETER(sub_tile_count, sub_tile_count), WGSL_TEMPLATE_PARAMETER(tile_size, tile_size_),
       WGSL_TEMPLATE_PARAMETER(tile_size_k_vec, tile_size_k_vec_), WGSL_TEMPLATE_VARIABLE(a, a),
       WGSL_TEMPLATE_VARIABLE(b, b),
+      WGSL_TEMPLATE_OPTIONAL_VARIABLE(bias, bias),
       WGSL_TEMPLATE_OPTIONAL_VARIABLE(lora_a, lora_a),
       WGSL_TEMPLATE_OPTIONAL_VARIABLE(lora_a_scales, lora_a_scales),
       WGSL_TEMPLATE_OPTIONAL_VARIABLE(lora_down, lora_down),
       WGSL_TEMPLATE_VARIABLE(output, output), WGSL_TEMPLATE_VARIABLE(scales_a, scales_a),
-      WGSL_TEMPLATE_VARIABLE(scales_b, scales_b));
+      WGSL_TEMPLATE_VARIABLE(scales_b, scales_b),
+      WGSL_TEMPLATE_OPTIONAL_VARIABLE(weight_index_indirect, weight_index_indirect),
+      WGSL_TEMPLATE_OPTIONAL_VARIABLE(zero_points, zero_points));
 }
 
 Status ApplyDP4AMatrixMatMulNBits(const Tensor* a, const Tensor* b, const Tensor* scales, const Tensor* zero_points,

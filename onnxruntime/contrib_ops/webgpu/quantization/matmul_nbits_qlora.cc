@@ -304,7 +304,9 @@ class MatMulNBitsQLoRA final : public WebGpuKernel {
       const bool use_wave32_down = base.Is(16, 16, 16) && base.subgroupSize == 32 &&
                                    context.AdapterInfo().backendType == wgpu::BackendType::D3D12 &&
                                    m % 32 == 0 && k_u32 % 512 == 0 &&
-                                   m / 32 <= context.DeviceLimits().maxComputeWorkgroupsPerDimension;
+                                   m / 32 <= context.DeviceLimits().maxComputeWorkgroupsPerDimension &&
+                                   uint64_t{8} * m * 32 * sizeof(float) <=
+                                       context.DeviceLimits().maxStorageBufferBindingSize;
       if (base.Is(8, 16, 16) || use_wave32_down) {
         const auto down_config = SelectSubgroupMatrixConfig(
             context, {{wgpu::SubgroupMatrixComponentType::F16, wgpu::SubgroupMatrixComponentType::F32,

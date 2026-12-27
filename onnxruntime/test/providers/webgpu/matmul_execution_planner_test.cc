@@ -426,21 +426,72 @@ TEST(MatMulExecutionPlannerTest, GemvAutomaticSelectionUsesPerformanceThresholds
   MatMulExecutionPlanner planner;
   MatMulAlgorithmSelectionParams params{};
   params.m = 1;
-  params.n = 16;
+  params.packed_m = 1;
+  params.n = 128;
   params.k = 2048;
   params.can_run_gemv = true;
 
   EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Gemv);
-
-  params.n = 12;
+  params.k = 2049;
   EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
-  params.n = 68;
+  params.k = 128;
+  params.n = 132;
   EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
-  params.n = 16;
-
+  params.n = 4;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
+  params.packed_m = 8;
+  params.m = 8;
+  params.n = 32;
+  params.k = 1024;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Gemv);
+  params.k = 1023;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
+  params.n = 36;
   params.k = 2047;
   EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
+  params.k = 2048;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Gemv);
+  params.n = 12;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
+  params.n = 16;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Gemv);
+  params.n = 64;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Gemv);
+  params.n = 68;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
+  params.n = 36;
   params.k = 8193;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
+}
+
+TEST(MatMulExecutionPlannerTest, GemvAutomaticSelectionIsIndependentOfEpilogue) {
+  MatMulExecutionPlanner planner;
+  MatMulAlgorithmSelectionParams params{};
+  params.m = 1;
+  params.packed_m = 1;
+  params.n = 128;
+  params.k = 8;
+  params.can_run_gemv = true;
+  for (bool has_bias : {false, true}) {
+    for (bool has_fused_activation : {false, true}) {
+      params.has_bias = has_bias;
+      params.has_fused_activation = has_fused_activation;
+      params.k = 8;
+      params.n = 128;
+      EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Gemv);
+      params.k = 128;
+      params.n = 8;
+      EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Gemv);
+      params.k = 2048;
+      params.n = 16;
+      EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Gemv);
+    }
+  }
+  params.n = 8;
+  params.k = 2049;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
+  params.k = 128;
+  params.packed_m = 2;
   EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
 }
 

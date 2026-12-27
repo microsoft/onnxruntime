@@ -151,19 +151,22 @@ class SubgroupMatrixInt8MatMulNBitsProgram final : public Program<SubgroupMatrix
 };
 
 Status SubgroupMatrixInt8MatMulNBitsProgram::GenerateShaderCode(ShaderHelper& shader) const {
-  shader.AddInput("input_a", ShaderUsage::UseUniform);
+  const auto& a = shader.AddInput("input_a", ShaderUsage::UseUniform);
   const auto& b = shader.AddInput("input_b", ShaderUsage::UseUniform);
   const auto& scales_b = shader.AddInput("scales_b", ShaderUsage::UseUniform);
+  const ShaderVariableHelper* zero_points = nullptr;
   if (has_zero_points_) {
-    shader.AddInput("zero_points", ShaderUsage::UseUniform);
+    zero_points = &shader.AddInput("zero_points", ShaderUsage::UseUniform);
   }
+  const ShaderVariableHelper* bias = nullptr;
   if (has_bias_) {
-    shader.AddInput("bias", ShaderUsage::UseUniform);
+    bias = &shader.AddInput("bias", ShaderUsage::UseUniform);
   }
-  shader.AddInput("scales_a", ShaderUsage::UseUniform);
+  const auto& scales_a = shader.AddInput("scales_a", ShaderUsage::UseUniform);
   const bool has_a_row_sums = Int8UsesARowSums(nbits_, has_zero_points_);
+  const ShaderVariableHelper* row_sums_a = nullptr;
   if (has_a_row_sums) {
-    shader.AddInput("row_sums_a", ShaderUsage::UseUniform);
+    row_sums_a = &shader.AddInput("row_sums_a", ShaderUsage::UseUniform);
   }
   const auto& output = shader.AddOutput("output", ShaderUsage::UseUniform | ShaderUsage::UseElementTypeAlias);
 
@@ -180,9 +183,14 @@ Status SubgroupMatrixInt8MatMulNBitsProgram::GenerateShaderCode(ShaderHelper& sh
                              WGSL_TEMPLATE_PARAMETER(tile_k, tile_k_),
                              WGSL_TEMPLATE_PARAMETER(tile_m, tile_m_),
                              WGSL_TEMPLATE_PARAMETER(tile_n, tile_n_),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(bias, bias),
+                             WGSL_TEMPLATE_VARIABLE(input_a, a),
                              WGSL_TEMPLATE_VARIABLE(input_b, b),
                              WGSL_TEMPLATE_VARIABLE(output, output),
-                             WGSL_TEMPLATE_VARIABLE(scales_b, scales_b));
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(row_sums_a, row_sums_a),
+                             WGSL_TEMPLATE_VARIABLE(scales_a, scales_a),
+                             WGSL_TEMPLATE_VARIABLE(scales_b, scales_b),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(zero_points, zero_points));
 }
 
 // row_sums is written only if it is not null.

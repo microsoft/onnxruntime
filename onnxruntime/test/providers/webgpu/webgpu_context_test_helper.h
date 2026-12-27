@@ -19,7 +19,8 @@
 namespace onnxruntime::test {
 
 template <typename TestBody>
-void RunWithExternalCompletionContext(TestBody test_body, bool timed_wait = true) {
+void RunWithExternalCompletionContext(TestBody test_body, bool timed_wait = true,
+                                      gsl::span<const wgpu::FeatureName> optional_features = {}) {
   ConfigOptions options;
   auto owned_ep = WebGpuProviderFactoryCreator::Create(options)->CreateProvider();
   ASSERT_NE(owned_ep, nullptr);
@@ -35,11 +36,16 @@ void RunWithExternalCompletionContext(TestBody test_body, bool timed_wait = true
   auto adapters = instance.EnumerateAdapters(&adapter_options);
   ASSERT_FALSE(adapters.empty());
 
-  const auto device_feature = wgpu::FeatureName::ImplicitDeviceSynchronization;
+  InlinedVector<wgpu::FeatureName> device_features{wgpu::FeatureName::ImplicitDeviceSynchronization};
+  for (const auto feature : optional_features) {
+    if (wgpu::Adapter{adapters.front().Get()}.HasFeature(feature)) {
+      device_features.push_back(feature);
+    }
+  }
   auto lost = std::make_shared<bool>(false);
   wgpu::DeviceDescriptor device_desc{};
-  device_desc.requiredFeatureCount = 1;
-  device_desc.requiredFeatures = &device_feature;
+  device_desc.requiredFeatureCount = device_features.size();
+  device_desc.requiredFeatures = device_features.data();
   device_desc.SetDeviceLostCallback(
       wgpu::CallbackMode::WaitAnyOnly,
       [lost](const wgpu::Device&, wgpu::DeviceLostReason, wgpu::StringView) noexcept { *lost = true; });

@@ -38,6 +38,8 @@ const BROWSER_TEST_CASES = [
 
   // wasm binary override:
   [true, false, './browser-test-wasm-binary-override.js', 'ort.min.js'],
+  // standalone Blob-backed embedded bundle (proxy only, pthreads only, proxy + pthreads):
+  [true, false, './browser-test-wasm-blob-bundle.js', 'ort.wasm.min.js', [], true],
 
   // path override:
   // wasm, path override filenames for both mjs and wasm, same origin
@@ -68,10 +70,14 @@ const BROWSER_TEST_CASES = [
   [true, true, './browser-test-wasm-image-tensor-image.js', 'ort.min.js', ['port=8081']], // pre-post-process
   [true, true, './browser-test-webgpu-custom-device.js', 'ort.webgpu.min.js'], // user-provided GPUDevice
   [true, true, './browser-test-webgpu-custom-device.js', 'ort.jspi.min.js'], // deprecated CDN compatibility
+  // device lost during a run (auto JSPI, then Asyncify). Run each only with SharedArrayBuffer enabled, to save time.
+  [true, false, './browser-test-webgpu-device-lost.js', 'ort.webgpu.min.js', [], true],
+  [true, false, './browser-test-webgpu-device-lost.js', 'ort.webgpu.min.js', ['jspi=false'], true],
   [true, true, './browser-test-webgpu-external-data.js', 'ort.webgpu.min.js'], // external data
   [true, true, './browser-test-webgpu-external-data-blob.js', 'ort.webgpu.min.js'], // external data as Blob (auto JSPI)
   [true, true, './browser-test-webgpu-external-data-blob.js', 'ort.webgpu.min.js', ['jspi=false']], // external data as Blob (Asyncify fallback)
   [true, true, './browser-test-webgpu-external-data-blob.js', 'ort.jspi.min.js'], // deprecated CDN compatibility
+  [true, false, './browser-test-webgpu-external-data-chunked.js', 'ort.webgpu.min.js'], // chunked weight upload (JSPI)
   // Combined JSPI + Asyncify fallback on ort.webgpu (external loader and bundled ESM, single/multi-thread, proxy)
   [true, true, './browser-test-webgpu-jspi-fallback.js', 'ort.webgpu.min.js', ['jspi=auto', 'num_threads=1']],
   [true, true, './browser-test-webgpu-jspi-fallback.js', 'ort.webgpu.min.js', ['jspi=false', 'num_threads=1']],
@@ -104,6 +110,22 @@ const BROWSER_TEST_CASES = [
     './browser-test-webgpu-jspi-fallback.js',
     'ort.webgpu.bundle.min.mjs',
     ['jspi=false', 'num_threads=1', 'proxy=1'],
+  ],
+  [
+    true,
+    true,
+    './browser-test-webgpu-jspi-fallback.js',
+    'ort.webgpu.bundle.min.mjs',
+    ['jspi=auto', 'num_threads=2', 'proxy=1'],
+    true,
+  ],
+  [
+    true,
+    true,
+    './browser-test-webgpu-jspi-fallback.js',
+    'ort.webgpu.bundle.min.mjs',
+    ['jspi=false', 'num_threads=2', 'proxy=1'],
+    true,
   ],
   [
     true,

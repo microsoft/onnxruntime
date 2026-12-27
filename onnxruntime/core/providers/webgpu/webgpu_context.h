@@ -84,6 +84,7 @@ struct PendingKernelInfo {
 struct PendingPipelineBuild {
   std::string name;
   std::vector<int> shape_uniform_ranks;
+  std::vector<uint32_t> view_offset_alignments;
   wgpu::BindGroupLayout bind_group_layout;
   std::shared_ptr<PipelineCallbackContext> callback_context;
   wgpu::Future future;
@@ -206,6 +207,7 @@ struct WebGpuContextConfig {
   };
   bool enable_robustness_explicitly_set{false};
   bool preserve_device{false};
+  bool test_only_default_device{false};
   WeightLoadAccelerationMode weight_load_acceleration_mode{
       WeightLoadAccelerationMode::Off};
   // When true, skip Dawn adapter/device creation and all device-dependent initialization; the context
@@ -215,8 +217,10 @@ struct WebGpuContextConfig {
   uint64_t max_storage_buffer_binding_size{0};
   // Internal test hook. Provider-option parsing never populates this field.
   uint64_t test_only_max_storage_buffer_binding_size{0};
-  // Internal test hook. Provider-option parsing never populates this field.
+  // Internal test hooks. Provider-option parsing never populates these fields.
   uint32_t test_only_max_compute_workgroups_per_dimension{0};
+  uint32_t test_only_max_compute_workgroup_size_x{0};
+  uint32_t test_only_max_compute_invocations_per_workgroup{0};
   uint32_t max_storage_buffers_per_shader_stage{0};
   WebGpuBufferCacheConfig buffer_cache_config{};
   std::optional<uint32_t> adapter_index;
@@ -242,6 +246,7 @@ class WebGpuContextFactory {
   struct WebGpuContextInfo {
     std::unique_ptr<WebGpuContext> context;
     int ref_count;
+    bool test_only_default_device{false};
 #if !defined(__wasm__)
     const OrtDawnCacheInterface* dawn_cache_interface{nullptr};
 #endif
@@ -356,9 +361,9 @@ class WebGpuContext final {
                     const webgpu::BufferManager& buffer_manager,
                     CommandRecordingState& recording);
   void CaptureEnd(CommandRecordingState& recording);
-  void Replay(const std::vector<webgpu::CapturedCommand>& captured_commands,
-              const webgpu::BufferManager& buffer_manager,
-              CommandRecordingState& recording);
+  Status Replay(const std::vector<webgpu::CapturedCommand>& captured_commands,
+                const webgpu::BufferManager& buffer_manager,
+                CommandRecordingState& recording);
   void ReleaseGraphResources(std::vector<webgpu::CapturedCommand>& captured_commands);
 
   Status Flush(const webgpu::BufferManager& buffer_mgr, CommandRecordingState& recording);
@@ -409,10 +414,13 @@ class WebGpuContext final {
   // session-level and run-level profiling.
   void SetProfilingStartTime(TimePoint profiling_start_time);
   void StartProfiling();
-  // Collect pending GPU profiling data into the given events vector.
-  void CollectProfilingData(profiling::Events& events);
+  // Collect pending GPU profiling data into the given events vector and end the profiling window.
+  // Fails when the timestamps can't be read back, e.g. because the device was lost.
+  Status CollectProfilingData(profiling::Events& events);
   // Collect pending GPU profiling data into the shared events_ vector (run-level).
-  void CollectProfilingData();
+  Status CollectProfilingData();
+  // End the profiling window of a failed run without reading back its GPU profiling data.
+  void DiscardProfilingData();
   void EndProfiling(TimePoint, profiling::Events& events);
 
   //
@@ -478,7 +486,9 @@ class WebGpuContext final {
                 uint64_t max_storage_buffer_binding_size,
                 uint64_t test_only_max_storage_buffer_binding_size,
                 uint32_t max_storage_buffers_per_shader_stage,
-                uint32_t test_only_max_compute_workgroups_per_dimension)
+                uint32_t test_only_max_compute_workgroups_per_dimension,
+                uint32_t test_only_max_compute_workgroup_size_x,
+                uint32_t test_only_max_compute_invocations_per_workgroup)
       : instance_{instance},
         device_{device},
         validation_mode_{validation_mode},
@@ -488,7 +498,9 @@ class WebGpuContext final {
         max_storage_buffer_binding_size_{ResolveMaxStorageBufferBindingSize(
             max_storage_buffer_binding_size, test_only_max_storage_buffer_binding_size)},
         max_storage_buffers_per_shader_stage_{max_storage_buffers_per_shader_stage},
-        test_only_max_compute_workgroups_per_dimension_{test_only_max_compute_workgroups_per_dimension} {}
+        test_only_max_compute_workgroups_per_dimension_{test_only_max_compute_workgroups_per_dimension},
+        test_only_max_compute_workgroup_size_x_{test_only_max_compute_workgroup_size_x},
+        test_only_max_compute_invocations_per_workgroup_{test_only_max_compute_invocations_per_workgroup} {}
   ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(WebGpuContext);
 
   void Initialize(const WebGpuContextConfig& config, bool uses_bundled_dawn_procs);
@@ -534,10 +546,16 @@ class WebGpuContext final {
   struct DeviceErrorState {
     std::mutex mutex;
     Status status;
+    // Set when the device is lost, even if an earlier error was recorded in `status`.
+    Status lost_status;
   };
   std::shared_ptr<DeviceErrorState> device_error_state_{std::make_shared<DeviceErrorState>()};
   wgpu::Instance instance_;
   wgpu::Device device_;
+#if defined(__EMSCRIPTEN__)
+  // The lost future of a device created by this context. Every Wait() also waits for it.
+  wgpu::Future device_lost_future_{};
+#endif
 
   webgpu::ValidationMode validation_mode_;
   bool validation_mode_explicitly_set_;
@@ -598,6 +616,8 @@ class WebGpuContext final {
   uint64_t max_storage_buffer_binding_size_;
   uint32_t max_storage_buffers_per_shader_stage_;
   uint32_t test_only_max_compute_workgroups_per_dimension_;
+  uint32_t test_only_max_compute_workgroup_size_x_;
+  uint32_t test_only_max_compute_invocations_per_workgroup_;
   GraphCaptureState graph_capture_state_{GraphCaptureState::Default};
 
   // External vector to store captured commands, owned by EP

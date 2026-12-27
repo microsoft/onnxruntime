@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-#use .getByOffset
+#use .getByOffset .subgroupMatrixLoad .subgroupMatrixStore
 
 const kTileM = 32u;
 const kTileN = 32u;
@@ -31,8 +31,7 @@ $MAIN {
         workgroupBarrier();
 
         for (var inner = 0u; inner < kBlockK; inner += 16u) {
-            let lhs = subgroupMatrixLoad<subgroup_matrix_left<f16, 16, 16>, row_major>(
-                &input_a, m * uniforms.K + k + inner, uniforms.K);
+            let lhs = input_a.subgroupMatrixLoad(subgroup_matrix_left, f16, 16, 16, row_major, m * uniforms.K + k + inner, uniforms.K);
             let rhs = subgroupMatrixLoad<subgroup_matrix_right<f16, 16, 16>, col_major>(
                 &dequantized, n * kWeightStride + inner, kWeightStride);
             accum = subgroupMatrixMultiplyAccumulate(lhs, rhs, accum);
@@ -40,6 +39,5 @@ $MAIN {
         workgroupBarrier();
     }
 
-    subgroupMatrixStore<row_major>(&partials, (workgroup_id.z * uniforms.M + m) * kTileN + n,
-                                   accum, kTileN);
+    partials.subgroupMatrixStore(row_major, (workgroup_id.z * uniforms.M + m) * kTileN + n, accum, kTileN);
 }

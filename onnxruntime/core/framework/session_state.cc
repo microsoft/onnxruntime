@@ -110,8 +110,7 @@ SessionState::SessionState(Graph& graph,
                            profiling::Profiler& profiler,
                            const SessionOptions& sess_options,
                            PrepackedWeightsContainer* prepacked_weights_container,
-                           AllocatorMap* parent_allocators,
-                           AllocatorMap* parent_initializer_allocators)
+                           const SessionState* parent_session_state)
     : graph_(graph),
       execution_providers_(execution_providers),
       logger_(logger),
@@ -129,9 +128,12 @@ SessionState::SessionState(Graph& graph,
 {
   enable_mem_pattern_ = sess_options_.enable_mem_pattern &&
                         sess_options_.execution_mode == ExecutionMode::ORT_SEQUENTIAL;
-  if (parent_allocators) {
-    allocators_ = parent_allocators;
-    initializer_allocators_ = parent_initializer_allocators;
+  if (parent_session_state) {
+    allocators_ = parent_session_state->allocators_;
+    initializer_allocators_ = parent_session_state->initializer_allocators_;
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+    allocator_owners_ = parent_session_state->allocator_owners_;
+#endif
   } else {
     allocators_unique_ptr_ = std::make_unique<AllocatorMap>();
     allocators_ = allocators_unique_ptr_.get();
@@ -149,7 +151,13 @@ SessionState::SessionState(Graph& graph,
         if (alloc->Info().alloc_type == OrtReadOnlyAllocator) {
           initializer_allocators_->insert({alloc->Info().device, alloc});  // DON'T overwrite existing key
         } else {
-          allocators_->insert({alloc->Info().device, alloc});  // DON'T overwrite existing key
+          const auto& device = alloc->Info().device;
+          [[maybe_unused]] const bool inserted = allocators_->try_emplace(device, alloc).second;
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+          if (inserted) {
+            allocator_owners_->try_emplace(device, ep.get());
+          }
+#endif
         }
       }
     }
@@ -169,6 +177,13 @@ AllocatorPtr SessionState::GetAllocator(const OrtDevice& device) const noexcept 
   return nullptr;
 }
 
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+const IExecutionProvider* SessionState::GetAllocatorOwner(const OrtDevice& device) const {
+  const auto it = allocator_owners_->find(device);
+  return it == allocator_owners_->end() ? nullptr : it->second;
+}
+#endif
+
 AllocatorPtr SessionState::GetInitializerAllocator(const OrtDevice& device) const noexcept {
   auto it = initializer_allocators_->find(device);
   if (it != initializer_allocators_->end()) {
@@ -184,6 +199,9 @@ void SessionState::UpdateAllocatorsWithEnvAllocators(const std::vector<Allocator
       (*initializer_allocators_)[env_alloc->Info().device] = env_alloc;
     } else {
       (*allocators_)[env_alloc->Info().device] = env_alloc;
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+      allocator_owners_->erase(env_alloc->Info().device);
+#endif
     }
   }
 }
@@ -1466,7 +1484,7 @@ Status SessionState::CreateSubgraphSessionState() {
           std::make_unique<SessionState>(*subgraph, execution_providers_,
                                          thread_pool_, inter_op_thread_pool_, data_transfer_mgr_,
                                          external_data_loader_mgr_, logger_, profiler_, sess_options_,
-                                         prepacked_weights_container_, allocators_, initializer_allocators_);
+                                         prepacked_weights_container_, this);
 
       // Pass fused function manager to subgraph
       subgraph_session_state->fused_funcs_mgr_.SetFusedFuncs(fused_funcs_mgr_);

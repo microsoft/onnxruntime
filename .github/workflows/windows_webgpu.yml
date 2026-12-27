@@ -104,7 +104,7 @@ jobs:
         working-directory: ${{ github.workspace }}
 
       - name: Use Nuget 6.x
-        uses: nuget/setup-nuget@d105a947828025cd7a980103c35ba2bfae586d0f # v2.0.2
+        uses: nuget/setup-nuget@fd55a6f3b34392fa83fde1454582407d8c714123 # v4.0
         with:
           nuget-version: "6.x"
 
@@ -582,7 +582,7 @@ jobs:
             "@${{ github.workspace }}\RelWithDebInfo\static-plugin-options.txt" `
             --build_dir ${{ github.workspace }} `
             --test `
-            --test_parallel 0
+            --test_parallel 1
           if ($lastExitCode -ne 0) {
             exit $lastExitCode
           }
@@ -1034,7 +1034,7 @@ jobs:
         uses: ./.github/actions/setup-dotnet
 
       - name: Use Nuget 6.x
-        uses: nuget/setup-nuget@d105a947828025cd7a980103c35ba2bfae586d0f # v2.0.2
+        uses: nuget/setup-nuget@fd55a6f3b34392fa83fde1454582407d8c714123 # v4.0
         with:
           nuget-version: "6.x"
 

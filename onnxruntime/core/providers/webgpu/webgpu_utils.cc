@@ -119,13 +119,13 @@ uint32_t SplitKConfig::GetSplitDimInner() const {
 std::string GenerateAtomicAddNonIntegerCode(const ShaderVariableHelper& output, const std::string& offset, const std::string& output_type, const std::string& add_value) {
   std::ostringstream ss;
 
-  std::string get_output_by_offset = output.GetByOffset(offset);
+  std::string output_pointer = output.AtomicPointer(offset);
   ss << "while (true) {\n"
-     << "  let old_output_i32 = atomicLoad(&" << get_output_by_offset << ");\n"
+     << "  let old_output_i32 = atomicLoad(" << output_pointer << ");\n"
      << "  let old_output_" << output_type << " = bitcast<" << output_type << ">(old_output_i32);\n"
      << "  let new_output_" << output_type << " = old_output_" << output_type << " + " << add_value << ";\n"
      << "  let new_output_i32 = bitcast<i32>(new_output_" << output_type << ");\n"
-     << "  let output_compare_exchange = atomicCompareExchangeWeak(&" << get_output_by_offset << ", old_output_i32, new_output_i32);\n"
+     << "  let output_compare_exchange = atomicCompareExchangeWeak(" << output_pointer << ", old_output_i32, new_output_i32);\n"
      << "  if (output_compare_exchange.old_value == old_output_i32) {\n"
      << "    break;\n"
      << "  }\n"

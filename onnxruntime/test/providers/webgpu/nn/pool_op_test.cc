@@ -423,15 +423,6 @@ static void RunGlobalAveragePoolReductionTest(const std::vector<int64_t>& shape,
   if (!ep) {
     GTEST_SKIP() << "WebGPU EP is not available";
   }
-#if !defined(__wasm__) && !defined(ORT_USE_EP_API_ADAPTERS) && !defined(USE_EXTERNAL_DAWN)
-  if constexpr (std::is_same_v<T, MLFloat16>) {
-    auto& webgpu_ep = static_cast<WebGpuExecutionProvider&>(*ep);
-    auto& context = webgpu::WebGpuContextFactory::GetContext(webgpu_ep.GetDeviceId());
-    if (!context.DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
-      GTEST_SKIP() << "WebGPU adapter does not support shader-f16";
-    }
-  }
-#endif
   const auto spatial = TensorShape(shape).Size() / (shape[0] * shape[1]);
   std::vector<T> input;
   input.reserve(TensorShape(shape).Size());

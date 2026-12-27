@@ -27,7 +27,7 @@
 #param tile_m
 #param tile_n
 
-#use .getByOffset .setByOffset
+#use .getByOffset .setByOffset .subgroupMatrixLoad .subgroupMatrixStore
 
 #include "quantization/matmul_nbits_zero_pt.wgsl.template"
 
@@ -146,7 +146,7 @@ fn stage_qlora_activations(global_base_m: u32, local_idx: u32) {
 $MAIN {
   // Resolve the (possibly indirect) weight index once per workgroup.
 #if has_weight_idx_indirect
-  let actual_weight_idx = weight_index_indirect[uniforms.weight_idx];
+  let actual_weight_idx = weight_index_indirect.getByOffset(uniforms.weight_idx);
 #elif has_weight_idx
   let actual_weight_idx = uniforms.weight_idx;
 #else
@@ -215,9 +215,7 @@ $MAIN {
     workgroupBarrier();
 
     for (var sg_mat_k_idx = 0u; sg_mat_k_idx < kSgMatCountK; sg_mat_k_idx++) {
-      var sg_mat_a : SgMatLeft = subgroupMatrixLoad<SgMatLeft, row_major>(&input_a,
-                                                                          sg_mat_offset_a,
-                                                                          kSgMatDimK);
+      var sg_mat_a : SgMatLeft = input_a.subgroupMatrixLoad(SgMatLeft, row_major, sg_mat_offset_a, kSgMatDimK);
       sg_mat_offset_a += kSgMatLeftSize;
 
       let sg_mat_offset_b_0 = sg_mat_k_idx * kSgMatDimK;
@@ -314,7 +312,7 @@ $MAIN {
     let scratch_base = out_m * kTileN + out_n_base;
     let out_base = out_global_m * uniforms.N + out_global_n_base;
 #if has_weight_idx_indirect
-    let bias_offset = weight_index_indirect[uniforms.weight_idx] * uniforms.N;
+    let bias_offset = weight_index_indirect.getByOffset(uniforms.weight_idx) * uniforms.N;
 #elif has_weight_idx
     let bias_offset = uniforms.weight_idx * uniforms.N;
 #else
@@ -322,7 +320,7 @@ $MAIN {
 #endif
     for (var i : u32 = 0; i < ElemsPerThreadRow; i++) {
       if (out_global_n_base + i < uniforms.N) {
-        let val = output_element_t(scratch[scratch_base + i]) + bias[bias_offset + out_global_n_base + i];
+        let val = output_element_t(scratch[scratch_base + i]) + bias.getByOffset(bias_offset + out_global_n_base + i);
         output.setByOffset(out_base + i, val);
       }
     }
@@ -349,18 +347,12 @@ $MAIN {
   if (global_base_m + kTileM <= uniforms.M) {
     let out_base = (global_base_m + sg_idx * kSgMatDimM) * uniforms.N + global_base_n;
     for (var sg_mat_n_idx = 0u; sg_mat_n_idx < kSgMatCountN; sg_mat_n_idx++) {
-      subgroupMatrixStore<row_major>(&output,
-                                     out_base + sg_mat_n_idx * kSgMatDimN,
-                                     sg_mat_acc[sg_mat_n_idx],
-                                     stride);
+      output.subgroupMatrixStore(row_major, out_base + sg_mat_n_idx * kSgMatDimN, sg_mat_acc[sg_mat_n_idx], stride);
     }
   } else {
     let out_base = sg_idx * kSgMatDimM * uniforms.N + global_base_n;
     for (var sg_mat_n_idx = 0u; sg_mat_n_idx < kSgMatCountN; sg_mat_n_idx++) {
-      subgroupMatrixStore<row_major>(&tail_output,
-                                     out_base + sg_mat_n_idx * kSgMatDimN,
-                                     sg_mat_acc[sg_mat_n_idx],
-                                     stride);
+      tail_output.subgroupMatrixStore(row_major, out_base + sg_mat_n_idx * kSgMatDimN, sg_mat_acc[sg_mat_n_idx], stride);
     }
   }
 #else
@@ -369,10 +361,7 @@ $MAIN {
   // including the last - is always fully in bounds.
   let out_base = (global_base_m + sg_idx * kSgMatDimM) * uniforms.N + global_base_n;
   for (var sg_mat_n_idx = 0u; sg_mat_n_idx < kSgMatCountN; sg_mat_n_idx++) {
-    subgroupMatrixStore<row_major>(&output,
-                                   out_base + sg_mat_n_idx * kSgMatDimN,
-                                   sg_mat_acc[sg_mat_n_idx],
-                                   stride);
+    output.subgroupMatrixStore(row_major, out_base + sg_mat_n_idx * kSgMatDimN, sg_mat_acc[sg_mat_n_idx], stride);
   }
 #endif
 #endif

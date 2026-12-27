@@ -16,6 +16,8 @@ class GroupQueryAttentionFusion : public GraphTransformer {
       : GraphTransformer("GroupQueryAttentionFusion", compatible_execution_providers) {
   }
 
+  bool CanPreFilterByCompatibleExecutionProviders() const override { return true; }
+
   Status ApplyImpl(Graph& graph, bool& modified, int graph_level, const logging::Logger& logger) const override;
 };
 

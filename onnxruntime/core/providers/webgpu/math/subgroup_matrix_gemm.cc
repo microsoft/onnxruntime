@@ -129,6 +129,13 @@ class SubgroupMatrixGemmImpl final : public Gemm::GemmOptImpl {
       if (M < tiling->tile_m || N < tiling->tile_n) {
         return Status::OK();
       }
+      // Direct-load subgroupMatrixLoad requires single-segment bindings. Declining falls back to the
+      // generic kernel; for large-buffer perf, prefer the staged path (tile_k > 0) instead.
+      const uint64_t max_binding_size = context.DeviceLimits().maxStorageBufferBindingSize;
+      if (static_cast<uint64_t>(a->SizeInBytes()) > max_binding_size ||
+          static_cast<uint64_t>(b->SizeInBytes()) > max_binding_size) {
+        return Status::OK();
+      }
     }
 
     TensorShape output_shape{{static_cast<int64_t>(M), static_cast<int64_t>(N)}};
@@ -228,6 +235,9 @@ Status GenerateShaderCode8x16x16(ShaderHelper& shader, const ShaderVariableHelpe
                              WGSL_TEMPLATE_PARAMETER(split_k, split_k),
                              WGSL_TEMPLATE_PARAMETER(trans_a, trans_a),
                              WGSL_TEMPLATE_PARAMETER(trans_b, trans_b),
+                             WGSL_TEMPLATE_VARIABLE(input_a, input_a),
+                             WGSL_TEMPLATE_VARIABLE(input_b, input_b),
+                             WGSL_TEMPLATE_VARIABLE(input_c, input_c),
                              WGSL_TEMPLATE_VARIABLE(output, output));
 }
 
