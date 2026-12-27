@@ -2621,6 +2621,56 @@ TEST_F(GraphTransformationTests, BiasSkipLayerNormFusion_WithCast_BiasHiddenSize
                                         TransformerLevel::Level2, 1, nullptr, post_graph_checker));
 }
 
+// A 1D Add bias can broadcast a MatMul output of hidden size 1 to hidden size 4.
+TEST_F(GraphTransformationTests, BiasSkipLayerNormFusion_NoFusion_BiasExpandsMatMulOutput) {
+  for (bool add_at_skip_input : {false, true}) {
+    for (bool symbolic_width : {false, true}) {
+      auto build_test_case = [&](ModelTestBuilder& builder) {
+        auto* matmul_a = builder.MakeInput<float>({2, 3, 4}, -1.0f, 1.0f);
+        NodeArg* matmul_b = nullptr;
+        if (symbolic_width) {
+          matmul_b = builder.MakeInput<float>({4, 1}, -1.0f, 1.0f);
+          TensorShapeProto shape;
+          shape.add_dim()->set_dim_value(4);
+          shape.add_dim()->set_dim_param("N");
+          matmul_b->SetShape(shape);
+        } else {
+          matmul_b = builder.MakeInitializer<float>({4, 1}, -1.0f, 1.0f);
+        }
+        auto* skip = builder.MakeInput<float>({2, 3, 4}, -1.0f, 1.0f);
+        auto* gamma = builder.MakeInitializer<float>({4}, {1.0f, 1.0f, 1.0f, 1.0f});
+        auto* beta = builder.MakeInitializer<float>({4}, {0.0f, 0.0f, 0.0f, 0.0f});
+        auto* bias = builder.MakeInitializer<float>({4}, {0.1f, 0.2f, 0.3f, 0.4f});
+
+        auto* matmul_out = builder.MakeIntermediate();
+        auto* add_out = builder.MakeIntermediate();
+        auto* sln_out = builder.MakeOutput();
+        builder.AddNode("MatMul", {matmul_a, matmul_b}, {matmul_out});
+        builder.AddNode("Add", {matmul_out, bias}, {add_out});
+        if (add_at_skip_input) {
+          builder.AddNode("SkipLayerNormalization", {skip, add_out, gamma, beta}, {sln_out}, kMSDomain);
+        } else {
+          builder.AddNode("SkipLayerNormalization", {add_out, skip, gamma, beta}, {sln_out}, kMSDomain);
+        }
+      };
+      auto post_graph_checker = [](Graph& graph) {
+        auto op_count = CountOpsInGraph(graph);
+        TEST_RETURN_IF_NOT(op_count["Add"] == 1);
+        TEST_RETURN_IF_NOT(op_count["com.microsoft.SkipLayerNormalization"] == 1);
+        for (auto& node : graph.Nodes()) {
+          if (node.OpType() == "SkipLayerNormalization") {
+            TEST_RETURN_IF_NOT(node.InputDefs().size() == 4u);
+          }
+        }
+        return Status::OK();
+      };
+      ASSERT_STATUS_OK(TestGraphTransformer(build_test_case, 17, *logger_,
+                                            std::make_unique<BiasSkipLayerNormFusion>(),
+                                            TransformerLevel::Level2, 1, nullptr, post_graph_checker));
+    }
+  }
+}
+
 // Fusion must NOT occur when the bias is 2D (not 1D).
 TEST_F(GraphTransformationTests, BiasSkipLayerNormFusion_NoFusion_2DBias) {
   auto build_test_case = [](ModelTestBuilder& builder) {
