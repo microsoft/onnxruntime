@@ -376,6 +376,9 @@ class IArena : public IAllocator {
   IArena* AsArena() override { return this; }
   const IArena* AsArena() const override { return this; }
   static IArena* SafeArenaCast(IAllocator* allocator);
+  virtual void* AllocShrinkBeforeExtend(size_t size, Stream* stream) {
+    return (stream != nullptr && IsStreamAware()) ? AllocOnStream(size, stream) : Alloc(size);
+  }
 };
 
 }  // namespace onnxruntime

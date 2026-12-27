@@ -487,7 +487,156 @@ TEST(StreamAwareArenaTest, TwoStreamAllocation) {
   a.Free(stream2_chunk_e);
   a.Free(stream2_chunk_f);
 }
+
+TEST(StreamAwareArenaTest, ShrinkSkipsStreamTaggedChunks) {
+  StreamAwareBFCArena a(std::unique_ptr<IAllocator>(new CPUAllocator()), 1 << 30,
+                        ArenaExtendStrategy::kSameAsRequested);
+  OrtDevice tmp;
+  StreamMock stream1(tmp), stream2(tmp);
+
+  constexpr size_t k4M = 4 * 1024 * 1024;
+  constexpr size_t k10M = 10 * 1024 * 1024;
+
+  void* s1 = a.AllocOnStream(k4M, &stream1);
+  void* s2 = a.AllocOnStream(k4M, &stream2);
+  a.Free(s1);
+  a.Free(s2);
+
+  // Both regions have freed chunks that are still tagged to streams; Shrink must skip them.
+  EXPECT_EQ(a.Shrink(), Status::OK());
+  AllocatorStats stats;
+  a.GetStats(&stats);
+  EXPECT_EQ(stats.num_arena_shrinkages, 0);
+  EXPECT_EQ(stats.num_arena_extensions, 2);
+  EXPECT_EQ(stats.total_allocated_bytes, static_cast<int64_t>(2 * k4M));
+
+  // Release stream1 only; stream2 remains tagged.
+  a.ReleaseStreamBuffers(&stream1);
+
+  // AllocShrinkBeforeExtend misses free bins, shrinks stream1's region, preserves stream2's region, then extends 10M.
+  void* big = a.AllocShrinkBeforeExtend(k10M, &stream1);
+  ASSERT_NE(big, nullptr);
+  a.GetStats(&stats);
+  EXPECT_EQ(stats.num_arena_shrinkages, 1);
+  EXPECT_EQ(stats.num_arena_extensions, 2);
+  EXPECT_EQ(stats.total_allocated_bytes, static_cast<int64_t>(k4M + k10M));
+
+  // Once stream2 is released, its idle region can be shrunk while `big` stays live.
+  a.ReleaseStreamBuffers(&stream2);
+  EXPECT_EQ(a.Shrink(), Status::OK());
+  a.GetStats(&stats);
+  EXPECT_EQ(stats.num_arena_shrinkages, 2);
+  EXPECT_EQ(stats.num_arena_extensions, 1);
+  EXPECT_EQ(stats.total_allocated_bytes, static_cast<int64_t>(k10M));
+
+  a.Free(big);
+}
 #endif
+
+TEST(BFCArenaTest, TestAllocShrinkBeforeExtend) {
+  constexpr size_t k4M = 4 * 1024 * 1024;
+  constexpr size_t k10M = 10 * 1024 * 1024;
+
+  // 1. kSameAsRequested: fragmented idle regions are shrunk before extending for a larger contiguous block,
+  //    and subsequent steady-state reuse does not shrink.
+  {
+    BFCArena a(std::unique_ptr<IAllocator>(new CPUAllocator()), 1 << 30, ArenaExtendStrategy::kSameAsRequested);
+    void* p1 = a.Alloc(k4M);
+    void* p2 = a.Alloc(k4M);
+    a.Free(p1);
+    a.Free(p2);
+
+    AllocatorStats stats;
+    a.GetStats(&stats);
+    EXPECT_EQ(stats.num_arena_extensions, 2);
+    EXPECT_EQ(stats.num_arena_shrinkages, 0);
+    EXPECT_EQ(stats.total_allocated_bytes, static_cast<int64_t>(2 * k4M));
+
+    void* slab = a.AllocShrinkBeforeExtend(k10M, nullptr);
+    ASSERT_NE(slab, nullptr);
+    a.GetStats(&stats);
+    EXPECT_EQ(stats.num_arena_shrinkages, 2);
+    EXPECT_EQ(stats.num_arena_extensions, 1);
+    EXPECT_EQ(stats.total_allocated_bytes, static_cast<int64_t>(k10M));
+
+    // Steady-state reuse (Run 3+): slab fits in existing free bin -> no shrink, no extend.
+    a.Free(slab);
+    void* slab2 = a.AllocShrinkBeforeExtend(k10M, nullptr);
+    EXPECT_EQ(slab2, slab);
+    a.GetStats(&stats);
+    EXPECT_EQ(stats.num_arena_shrinkages, 2);
+    EXPECT_EQ(stats.num_arena_extensions, 1);
+    EXPECT_EQ(stats.total_allocated_bytes, static_cast<int64_t>(k10M));
+
+    a.Free(slab2);
+  }
+
+  // 2. kNextPowerOfTwo: preserves live region 0 (e.g. weights), shrinks idle higher regions,
+  //    extends exact requested size (without rounding up to next power of two), and does not inflate
+  //    curr_region_allocation_bytes_ for subsequent normal allocations.
+  {
+    BFCArena a(std::unique_ptr<IAllocator>(new CPUAllocator()), 1 << 30, ArenaExtendStrategy::kNextPowerOfTwo,
+               /*initial_chunk_size_bytes=*/1 * 1024 * 1024,
+               BFCArena::DEFAULT_MAX_DEAD_BYTES_PER_CHUNK,
+               /*initial_growth_chunk_size_bytes=*/2 * 1024 * 1024);
+    void* weight = a.Alloc(512 * 1024);     // occupies region 0 (1M)
+    void* act1 = a.Alloc(2 * 1024 * 1024);  // extends region 1 (2M)
+    void* act2 = a.Alloc(4 * 1024 * 1024);  // extends region 2 (4M)
+    a.Free(act1);
+    a.Free(act2);
+
+    AllocatorStats stats;
+    a.GetStats(&stats);
+    EXPECT_EQ(stats.num_arena_extensions, 3);
+    EXPECT_EQ(stats.total_allocated_bytes, static_cast<int64_t>((1 + 2 + 4) * 1024 * 1024));
+
+    // Request non-power-of-two 6M slab: should shrink 2M + 4M and extend exact 6M (not 8M).
+    void* slab = a.AllocShrinkBeforeExtend(6 * 1024 * 1024, nullptr);
+    ASSERT_NE(slab, nullptr);
+    a.GetStats(&stats);
+    EXPECT_EQ(stats.num_arena_shrinkages, 2);
+    EXPECT_EQ(stats.num_arena_extensions, 2);  // region 0 (1M) + exact slab region (6M)
+    EXPECT_EQ(stats.total_allocated_bytes, static_cast<int64_t>((1 + 6) * 1024 * 1024));
+
+    // Subsequent regular 2M allocation (e.g. dynamic workspace) should extend by 2M, not 8M.
+    void* ws = a.Alloc(2 * 1024 * 1024);
+    ASSERT_NE(ws, nullptr);
+    a.GetStats(&stats);
+    EXPECT_EQ(stats.num_arena_extensions, 3);
+    EXPECT_EQ(stats.total_allocated_bytes, static_cast<int64_t>((1 + 6 + 2) * 1024 * 1024));
+
+    a.Free(ws);
+    a.Free(slab);
+    a.Free(weight);
+  }
+}
+
+TEST(BFCArenaTest, TestAllocShrinkBeforeExtendPreservesInitialChunkWhenNoShrink) {
+  constexpr int k8M = 8 * 1024 * 1024;
+  constexpr int k2M = 2 * 1024 * 1024;
+  constexpr size_t k1M = 1 * 1024 * 1024;
+  BFCArena a(std::unique_ptr<IAllocator>(new CPUAllocator()), 1 << 30, ArenaExtendStrategy::kNextPowerOfTwo,
+             /*initial_chunk_size_bytes=*/k8M,
+             BFCArena::DEFAULT_MAX_DEAD_BYTES_PER_CHUNK,
+             /*initial_growth_chunk_size_bytes=*/k2M);
+
+  // Exact-size extend on empty arena allocates 1M without clobbering initial_chunk_size_bytes (8M).
+  void* p = a.AllocShrinkBeforeExtend(k1M, nullptr);
+  ASSERT_NE(p, nullptr);
+  AllocatorStats stats;
+  a.GetStats(&stats);
+  EXPECT_EQ(stats.num_arena_shrinkages, 0);
+  EXPECT_EQ(stats.total_allocated_bytes, static_cast<int64_t>(k1M));
+
+  // Next regular Alloc() still uses the preserved 8M initial chunk size (not 2M).
+  void* p2 = a.Alloc(k1M);
+  ASSERT_NE(p2, nullptr);
+  a.GetStats(&stats);
+  EXPECT_EQ(stats.total_allocated_bytes, static_cast<int64_t>(k1M + k8M));
+
+  a.Free(p2);
+  a.Free(p);
+}
 
 TEST(BFCArenaTest, TestExtendStrategy) {
   int64_t extend_delta_bytes = 0;

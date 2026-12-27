@@ -490,22 +490,22 @@ ExecutionFrame::ExecutionFrame(gsl::span<const int> feed_mlvalue_idxs, gsl::span
               static_activation_memory_sizes_in_byte_[location.ToString()] = peak_size;
 #endif
               // the memory pattern buffer will leave in the whole execution.
-#ifdef ORT_ENABLE_STREAM
               // Allocate the memory-pattern buffer on the stream that will actually use it for this
               // device (the user-provided override stream if present, otherwise the device's stream).
               Stream* mem_pattern_stream = nullptr;
+#ifdef ORT_ENABLE_STREAM
               if (alloc->IsStreamAware() && device_streams_) {
                 mem_pattern_stream = device_streams_->GetStreamForDevice(location);
               }
-
-              if (mem_pattern_stream != nullptr) {
+#endif
+              if (auto* arena = alloc->AsArena()) {
+                buffer = arena->AllocShrinkBeforeExtend(peak_size, mem_pattern_stream);
+              } else if (mem_pattern_stream != nullptr) {
                 buffer = alloc->AllocOnStream(peak_size, mem_pattern_stream);
               } else {
                 buffer = alloc->Alloc(peak_size);
               }
-#else
-              buffer = alloc->Alloc(peak_size);
-#endif
+
               // handle allocator that doesn't throw
               if (buffer == nullptr) {
                 // INFO level as this may fire on every run and there may not be much a user can do
