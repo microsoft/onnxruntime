@@ -339,7 +339,7 @@ __global__ void RadixTopK(const T* X, T* V, int64_t* I, const TArray<int64_t> el
     Kth *= sign;
   }
   uint32_t superior = 0, equal = 0;
-  for (int64_t x_i = tid; x_i < dimension; x_i += blockDim.x) {
+  for (int64_t x_i = tid * XPT, x_end = min(dimension, x_i + XPT); x_i < x_end; ++x_i) {
     auto x = X[FROM(x_i)];
     if ((1 == largest && x > Kth) || (0 == largest && x < Kth)) {
       ++superior;
@@ -361,7 +361,7 @@ __global__ void RadixTopK(const T* X, T* V, int64_t* I, const TArray<int64_t> el
   __syncthreads();
   auto equal_quota = K - all_superior - equal;
   auto output_i = superior + LESS(K - all_superior, equal);
-  for (int64_t x_i = tid; x_i < dimension; x_i += blockDim.x) {
+  for (int64_t x_i = tid * XPT, x_end = min(dimension, x_i + XPT); x_i < x_end; ++x_i) {
     auto x = X[FROM(x_i)];
     if ((1 == largest && x > Kth) || (0 == largest && x < Kth)) {
       auto to_i = TO(output_i);
@@ -380,7 +380,7 @@ __global__ void RadixTopK(const T* X, T* V, int64_t* I, const TArray<int64_t> el
   if (1 == sorted) {
     CubT keys[KPT];
     int64_t vals[KPT];
-    for (int64_t k_i = tid, k_c = 0; k_c < KPT; k_i += blockDim.x, ++k_c) {
+    for (int64_t k_i = tid * KPT, k_c = 0; k_c < KPT; ++k_i, ++k_c) {
       if (k_i < K) {
         auto to_i = TO(k_i);
         memcpy(&keys[k_c], &V[to_i], sizeof(CubT));

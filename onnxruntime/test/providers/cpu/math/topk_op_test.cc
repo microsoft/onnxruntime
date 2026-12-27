@@ -937,6 +937,50 @@ TEST(TopKOperator, Top3AllSame) {
 
 #ifdef USE_CUDA
 template <typename T>
+static void RunRadixTopKTieCases() {
+  constexpr int64_t dimension = 1000;
+  for (int64_t largest : {0, 1}) {
+    const T sign = largest ? T(1) : T(-1);
+    std::vector<T> input_vals(dimension * 2, T(0));
+    input_vals[600 * 2] = sign * T(7);
+    input_vals[900 * 2 + 1] = sign * T(7);
+    for (int64_t index : {3, 300, 515, 777, 901, 950}) {
+      input_vals[index * 2] = sign * T(6);
+    }
+    for (int64_t index : {2, 258, 514, 770}) {
+      input_vals[index * 2 + 1] = sign * T(6);
+    }
+    for (int64_t sorted : {0, 1}) {
+      SCOPED_TRACE("largest=" + std::to_string(largest) + ", sorted=" + std::to_string(sorted));
+      RunTest<T>(11, 3, input_vals, {dimension, 2},
+                 {sign * T(7), sign * T(7), sign * T(6), sign * T(6), sign * T(6), sign * T(6)},
+                 {600, 900, 3, 2, 300, 258}, {3, 2}, false, 0, largest, sorted,
+                 OpTester::ExpectResult::kExpectSuccess, "", true);
+    }
+  }
+}
+
+TEST(TopKOperator, RadixTiesAtCutoff) {
+  RunRadixTopKTieCases<float>();
+  RunRadixTopKTieCases<int32_t>();
+}
+
+TEST(TopKOperator, RadixSortedTiesAcrossItemsPerThread) {
+  constexpr int64_t dimension = 2300;
+  const std::vector<int32_t> input_vals(dimension, 1);
+  for (int64_t k : {300, 513, 1025, 2049}) {
+    std::vector<int64_t> expected_indices(k);
+    std::iota(expected_indices.begin(), expected_indices.end(), 0);
+    for (int64_t largest : {0, 1}) {
+      SCOPED_TRACE("k=" + std::to_string(k) + ", largest=" + std::to_string(largest));
+      RunTest<int32_t>(11, k, input_vals, {dimension, 1}, std::vector<int32_t>(k, 1),
+                       expected_indices, {k, 1}, false, 0, largest, 1,
+                       OpTester::ExpectResult::kExpectSuccess, "", true);
+    }
+  }
+}
+
+template <typename T>
 static void RunStableHybridTopKCases(int opset_version,
                                      const std::initializer_list<std::pair<int64_t, int64_t>>& cases) {
   for (const auto& [dimension, k] : cases) {
