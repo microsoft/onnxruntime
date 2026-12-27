@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import logging
 import pathlib
+import tempfile
 import unittest
 
+from onnx import TensorProto, helper
 from testfixtures import LogCapture
 
 from ..usability_checker import analyze_model
@@ -53,6 +55,31 @@ class TestAnalyzer(unittest.TestCase):
                     "1 partitions with a total of 8/8 nodes can be handled by the CoreML MLProgram EP.",
                 ),
                 ("default", "INFO", "Model should perform well with CoreML MLProgram as is: YES"),
+            )
+
+    def test_resize_with_omitted_roi(self):
+        resize = helper.make_node(
+            "Resize",
+            ["X", "", "scales"],
+            ["Y"],
+            mode="nearest",
+            coordinate_transformation_mode="asymmetric",
+            nearest_mode="floor",
+        )
+        graph = helper.make_graph(
+            [resize],
+            "resize",
+            [helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, 1, 2, 2])],
+            [helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, 1, 4, 4])],
+            [helper.make_tensor("scales", TensorProto.FLOAT, [4], [1.0, 1.0, 2.0, 2.0])],
+        )
+        with tempfile.TemporaryDirectory() as directory, LogCapture() as logs:
+            path = pathlib.Path(directory) / "model.onnx"
+            model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)])
+            path.write_bytes(model.SerializeToString())
+            analyze_model(path, skip_optimize=True, logger=_create_logger())
+            logs.check_present(
+                ("default", "INFO", "1 partitions with a total of 1/1 nodes can be handled by the NNAPI EP.")
             )
 
     def test_scan_model(self):

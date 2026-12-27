@@ -315,7 +315,10 @@ def _check_partitioning_for_graph(
         node = nodes_to_process.popleft()
 
         is_op_supported = supported_ops_checker.is_op_supported(node)
-        is_input_shape_supported = not require_fixed_input_sizes or all(_is_fixed_shape_value(i) for i in node.input)
+        # Empty names mark omitted optional inputs, not tensors of unknown shape.
+        is_input_shape_supported = not require_fixed_input_sizes or all(
+            _is_fixed_shape_value(i) for i in node.input if i
+        )
 
         is_rank_supported = True
         if value_info:
