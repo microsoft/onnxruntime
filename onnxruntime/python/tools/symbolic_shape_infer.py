@@ -2340,9 +2340,13 @@ class SymbolicShapeInference:
                 helper.make_tensor_value_info(node.output[1], onnx.TensorProto.INT32, [shape[0], shape[1]])
             )
 
+            cumulative_shape = [self._get_sympy_shape(node, 0)[0] + 1]
+            self._update_computed_dims(cumulative_shape)
             vi_cumulated_seq_len = self.known_vi_[node.output[2]]
             vi_cumulated_seq_len.CopyFrom(
-                helper.make_tensor_value_info(node.output[2], onnx.TensorProto.INT32, ["batch_size + 1"])
+                helper.make_tensor_value_info(
+                    node.output[2], onnx.TensorProto.INT32, get_shape_from_sympy_shape(cumulative_shape)
+                )
             )
 
             vi_max_seq_len = self.known_vi_[node.output[3]]

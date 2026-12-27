@@ -1056,6 +1056,39 @@ class TestSymbolicShapeInferenceForOperators(unittest.TestCase):
         ]
         self._check_shapes(graph, inferred.graph, expected_shapes)
 
+    def test_remove_padding_cumulative_length_uses_input_batch(self):
+        for batch, length in ((2, 3), ("N", "N + 1")):
+            with self.subTest(batch=batch):
+                graph = helper.make_graph(
+                    [
+                        helper.make_node(
+                            "RemovePadding",
+                            ["input", "counts"],
+                            ["packed", "offset", "cumulative", "max_length"],
+                            domain="com.microsoft",
+                        ),
+                        helper.make_node("Shape", ["cumulative"], ["length"]),
+                        helper.make_node("Sub", ["length", "one"], ["batch"]),
+                        helper.make_node("ConstantOfShape", ["batch"], ["recovered"]),
+                    ],
+                    "RemovePadding_Test",
+                    [
+                        helper.make_tensor_value_info("input", TensorProto.FLOAT, [batch, 6, 8]),
+                        helper.make_tensor_value_info("counts", TensorProto.INT32, [batch]),
+                    ],
+                    [
+                        helper.make_tensor_value_info("cumulative", TensorProto.INT32, [None]),
+                        helper.make_tensor_value_info("recovered", TensorProto.FLOAT, [None]),
+                    ],
+                    [helper.make_tensor("one", TensorProto.INT64, [1], [1])],
+                )
+                model = helper.make_model(
+                    graph, opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid("com.microsoft", 1)]
+                )
+                inferred = SymbolicShapeInference.infer_shapes(model)
+                self.assertEqual(self._tensor_shape(inferred.graph.output[0]), [length])
+                self.assertEqual(self._tensor_shape(inferred.graph.output[1]), [batch])
+
     def test_shape_start_end(self):
         graph = helper.make_graph(
             [
