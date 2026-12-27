@@ -4,14 +4,20 @@
 #include <algorithm>
 #include <array>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
 #include "gtest/gtest.h"
 #include <gsl/gsl>
 #include "core/graph/onnx_protobuf.h"
+#include "core/providers/cpu/generator/random.h"
+#include "core/providers/cpu/math/softmax_shared.h"
+#include "contrib_ops/cpu/transformers/generation_shared.h"
+#include "contrib_ops/cpu/transformers/sampling_cpu_helper.h"
 #include "core/session/onnxruntime_cxx_api.h"
 #include "test/common/cuda_op_test_utils.h"
+#include "test/util/include/asserts.h"
 
 #ifdef USE_CUDA
 #include "core/providers/cuda/cuda_provider_options.h"
@@ -21,6 +27,49 @@ extern std::unique_ptr<Ort::Env> ort_env;
 
 namespace onnxruntime {
 namespace test {
+
+// Multinomial returns vocab_size for a batch entry without finite scores. That is not a valid token, so it must not
+// be marked in the presence mask, where it would land in the next batch entry or past the end of the buffer.
+TEST(SamplingTest, PresenceMaskIgnoresInvalidSampledToken_CPU) {
+  constexpr int batch_size = 3;
+  constexpr int vocab_size = 4;
+  constexpr size_t total_count = static_cast<size_t>(batch_size) * vocab_size;
+  constexpr float neg_inf = -std::numeric_limits<float>::infinity();
+
+  contrib::transformers::IGenerationParameters parameters{};
+  parameters.batch_size = batch_size;
+  parameters.vocab_size = vocab_size;
+  parameters.top_p = 0.5f;
+  parameters.filter_value = neg_inf;
+  parameters.min_tokens_to_keep = 1;
+
+  // Only the second batch entry has a finite score.
+  std::vector<float> scores(total_count, neg_inf);
+  scores[vocab_size + 2] = 1.0f;
+  std::vector<float> sorted_scores(total_count);
+  std::vector<float> cumulative_probs(total_count);
+  std::vector<int32_t> next_tokens(batch_size);
+  // The extra element detects a write past the end of the mask.
+  std::vector<int32_t> mask_buffer(total_count + 1, 0);
+
+  contrib::transformers::ISamplingState<float> sampling_state;
+  sampling_state.sorted_scores = sorted_scores;
+  sampling_state.cumulative_probs = cumulative_probs;
+  sampling_state.presence_mask = gsl::make_span(mask_buffer).first(total_count);
+  contrib::transformers::IGreedySearchState<float> greedy_state;
+  greedy_state.next_tokens = next_tokens;
+
+  AllocatorPtr allocator = CPUAllocator::DefaultInstance();
+  gsl::span<float> scores_span(scores);
+  ASSERT_STATUS_OK(contrib::SamplingCpuHelper::Sample<float>(allocator, /*thread_pool=*/nullptr, scores_span,
+                                                             &sampling_state, &greedy_state, &parameters,
+                                                             /*dumper=*/nullptr));
+
+  EXPECT_EQ(next_tokens, (std::vector<int32_t>{vocab_size, 2, vocab_size}));
+  std::vector<int32_t> expected_mask(total_count + 1, 0);
+  expected_mask[vocab_size + 2] = 1;
+  EXPECT_EQ(mask_buffer, expected_mask);
+}
 
 // Leaves only as many unpenalized tokens per batch entry as there are steps. Each step must then pick a token that
 // was not generated before, which requires the penalty to reach every score and the mask to track sampled tokens.

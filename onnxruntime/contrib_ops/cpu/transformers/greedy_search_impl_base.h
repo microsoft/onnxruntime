@@ -247,8 +247,6 @@ Status GreedySearchBase<T, ParametersT>::Initialize() {
   parameters_->output_scores = false;
 
   if (!this->IsCuda()) {
-    // Logits processor is used in CPU only. In CUDA, cuda kernels are used instead.
-    // Initialize processors after CheckInputs so that parameters_->vocab_mask is ready.
     if (!parameters_->presence_mask.empty() && parameters_->presence_penalty != 0.0f) {
       // Sampling marks generated tokens in the mask, so use a copy to keep the op input unmodified.
       // The logits processor reads the same buffer through parameters_->presence_mask.
@@ -258,6 +256,8 @@ Status GreedySearchBase<T, ParametersT>::Initialize() {
       parameters_->presence_mask = presence_mask_;
     }
 
+    // Logits processor is used in CPU only. In CUDA, cuda kernels are used instead.
+    // Initialize processors after CheckInputs so that parameters_->vocab_mask is ready.
     this->logits_processors_.Init(*parameters_);
   }
 
