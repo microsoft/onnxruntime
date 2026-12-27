@@ -20,6 +20,7 @@ from onnxruntime.quantization import quantize_static
 from onnxruntime.quantization.calibrate import (
     CalibrationDataReader,
     CalibrationMethod,
+    HistogramCollector,
     TensorData,
     TensorsData,
     create_calibrator,
@@ -537,6 +538,34 @@ class TestCalibrateMinMaxCalibrator(unittest.TestCase):
         output_min_max_dict = dict(zip(output_names, min_max_pairs, strict=False))
         for output_name, min_max in output_min_max_dict.items():
             np.testing.assert_equal(min_max, tensors_range[output_name].range_value)
+
+
+class TestHistogramCollector(unittest.TestCase):
+    def test_asymmetric_percentile_includes_upper_bin(self):
+        cases = [
+            # Both cutoffs are in the same bin. Trim the outliers, not the whole bin.
+            ([-4.0, *([0.25, 0.75] * 10), 4.0], 90.0, (0.0, 1.0)),
+            # Exact CDF ties select the first bins reaching 25% and 75%.
+            ([-4.0, -2.25, -1.25, 0.25, 0.75, 1.25, 2.25, 4.0], 50.0, (-3.0, 2.0)),
+            # Clip the bin edges to the observed range for one-sided data.
+            ([0.875, 1.0], 99.999, (0.875, 1.0)),
+            ([-1.0, 1.0], 100.0, (-1.0, 1.0)),
+            # The sum of six equal probabilities can round to just below one.
+            ([-4.0, -3.0, -2.0, -1.0, 0.0, 1.0], 100.0, (-4.0, 1.0)),
+        ]
+        for values, percentile, expected in cases:
+            with self.subTest(percentile=percentile, expected=expected):
+                collector = HistogramCollector(
+                    method="percentile",
+                    symmetric=False,
+                    num_bins=8,
+                    num_quantized_bins=128,
+                    percentile=percentile,
+                    scenario="same",
+                )
+                collector.collect({"x": np.array(values, dtype=np.float32)})
+                low, high = collector.compute_collection_result()["x"][:2]
+                self.assertEqual((low, high), expected)
 
 
 class TestCalibrationCache(unittest.TestCase):
