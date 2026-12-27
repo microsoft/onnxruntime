@@ -72,8 +72,8 @@ struct MemoryEfficientAttentionParams {
   void* workspace = nullptr;                // [B, S, N, H_v] when kNeedsOutputAccumulatorBuffer, nullptr otherwise
   void* output = nullptr;                   // [B, S, N, H_v]
 
-  static bool need_workspace(size_t v_head_size, bool is_float) {
-    return (v_head_size > 128 && !is_float);
+  static bool need_workspace(size_t max_head_size, bool is_float) {
+    return (max_head_size > 128 && !is_float);
   }
 };
 

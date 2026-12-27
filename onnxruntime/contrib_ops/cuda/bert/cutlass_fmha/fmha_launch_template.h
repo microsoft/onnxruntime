@@ -3,6 +3,8 @@
 
 #if USE_MEMORY_EFFICIENT_ATTENTION
 
+#include <algorithm>
+
 #if defined(__GNUC__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-parameter"
@@ -335,9 +337,10 @@ void DispatchIsAligned(const MemoryEfficientAttentionParams& params) {
 
 template <typename T, typename ArchTag>
 void DispatchBlockSize(const MemoryEfficientAttentionParams& params) {
-  if (params.v_head_size <= 64) {
+  const int max_head_size = std::max(params.qk_head_size, params.v_head_size);
+  if (max_head_size <= 64) {
     DispatchIsAligned<T, ArchTag, 64, 64, 64>(params);
-  } else if (params.v_head_size <= 128) {
+  } else if (max_head_size <= 128) {
     DispatchIsAligned<T, ArchTag, 32, 128, 128>(params);
   } else {
     DispatchIsAligned<T, ArchTag, 32, 128, kEfficientAttentionMaxHeadSize>(params);
