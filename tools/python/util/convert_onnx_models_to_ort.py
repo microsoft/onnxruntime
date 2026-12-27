@@ -334,7 +334,7 @@ def convert_onnx_models_to_ort(
                 # without runtime optimizations to get a complete set of ops that may be needed for the config file.
                 model_dir = model_path_or_dir if model_path_or_dir.is_dir() else model_path_or_dir.parent
                 temp_output_dir = context_stack.enter_context(
-                    tempfile.TemporaryDirectory(dir=model_dir, suffix=".without_runtime_opt")
+                    tempfile.TemporaryDirectory(dir=output_dir or model_dir, suffix=".without_runtime_opt")
                 )
                 session_options_config_entries_for_second_conversion = session_options_config_entries.copy()
                 # Limit the optimizations to those that can run in a model with runtime optimizations.
