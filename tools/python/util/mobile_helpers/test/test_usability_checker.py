@@ -37,6 +37,9 @@ class TestAnalyzer(unittest.TestCase):
             [a, b],
         )
         self.assertEqual(check_shapes(graph), ([], 0))
+        logger = _create_logger()
+        with self.assertNoLogs(logger, level="WARNING"):
+            self.assertEqual(check_shapes(graph, logger), ([], 0))
         partitions = check_nnapi_partitions(helper.make_model(graph), require_fixed_input_sizes=True)
         self.assertEqual(partitions.num_nodes, 2)
 
@@ -48,6 +51,10 @@ class TestAnalyzer(unittest.TestCase):
             [helper.make_tensor_value_info("B", TensorProto.FLOAT, [2])],
         )
         self.assertEqual(check_shapes(graph), ([], 0))
+        logger = _create_logger()
+        with self.assertLogs(logger, level="WARNING") as captured:
+            check_shapes(graph, logger)
+        self.assertIn("Unable to check shapes", captured.output[0])
         with self.assertRaisesRegex(ValueError, "infer_shapes"):
             check_nnapi_partitions(helper.make_model(graph), require_fixed_input_sizes=True)
 
