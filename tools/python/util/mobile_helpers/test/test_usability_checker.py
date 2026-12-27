@@ -6,9 +6,10 @@ import logging
 import pathlib
 import unittest
 
+from onnx import TensorProto, helper
 from testfixtures import LogCapture
 
-from ..usability_checker import analyze_model
+from ..usability_checker import analyze_model, check_nnapi_partitions, check_shapes
 
 # example usage from <ort root>/tools/python
 # python -m unittest util/mobile_helpers/test/test_usability_checker.py
@@ -27,6 +28,29 @@ def _create_logger():
 
 
 class TestAnalyzer(unittest.TestCase):
+    def test_check_shapes_without_logger_or_intermediate_values(self):
+        x, a, b = (helper.make_tensor_value_info(name, TensorProto.FLOAT, [2]) for name in ("X", "A", "B"))
+        graph = helper.make_graph(
+            [helper.make_node("Abs", ["X"], ["A"]), helper.make_node("Neg", ["X"], ["B"])],
+            "two_outputs",
+            [x],
+            [a, b],
+        )
+        self.assertEqual(check_shapes(graph), ([], 0))
+        partitions = check_nnapi_partitions(helper.make_model(graph), require_fixed_input_sizes=True)
+        self.assertEqual(partitions.num_nodes, 2)
+
+    def test_missing_intermediate_info_without_logger(self):
+        graph = helper.make_graph(
+            [helper.make_node("Abs", ["X"], ["A"]), helper.make_node("Neg", ["A"], ["B"])],
+            "missing_intermediate",
+            [helper.make_tensor_value_info("X", TensorProto.FLOAT, [2])],
+            [helper.make_tensor_value_info("B", TensorProto.FLOAT, [2])],
+        )
+        self.assertEqual(check_shapes(graph), ([], 0))
+        with self.assertRaisesRegex(ValueError, "infer_shapes"):
+            check_nnapi_partitions(helper.make_model(graph), require_fixed_input_sizes=True)
+
     def test_mnist(self):
         """
         Test MNIST which should be fully covered by both NNAPI and CoreML as is.
