@@ -1498,6 +1498,26 @@ class TestSymbolicShapeInferenceForOperators(unittest.TestCase):
         ]
         self._check_shapes(graph, inferred.graph, expected_shapes)
 
+    def test_gemm_float8_transpose_and_output_type(self):
+        for attrs, a, b, dtype in (
+            ({"transB": 1, "dtype": TensorProto.BFLOAT16}, ["M", 8], [4, 8], TensorProto.BFLOAT16),
+            ({"transA": 1}, [8, "M"], [8, 4], TensorProto.FLOAT),
+            ({}, ["M", 8], [8, 4], TensorProto.FLOAT),
+        ):
+            with self.subTest(attrs=attrs):
+                node = helper.make_node("GemmFloat8", ["A", "B"], ["Y"], domain="com.microsoft", **attrs)
+                inputs = [
+                    helper.make_tensor_value_info("A", TensorProto.FLOAT16, a),
+                    helper.make_tensor_value_info("B", TensorProto.FLOAT16, b),
+                ]
+                graph = helper.make_graph([node], "gemm", inputs, [helper.make_empty_tensor_value_info("Y")])
+                model = helper.make_model(
+                    graph, opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid("com.microsoft", 1)]
+                )
+                output = SymbolicShapeInference.infer_shapes(model).graph.output[0]
+                self.assertEqual(self._tensor_shape(output), ["M", 4])
+                self.assertEqual(output.type.tensor_type.elem_type, dtype)
+
     def test_matmulnbits(self):
         """
         Test ORT MatMulNBits op.

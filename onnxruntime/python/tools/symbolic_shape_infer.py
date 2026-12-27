@@ -2549,7 +2549,14 @@ class SymbolicShapeInference:
         self._compute_matmul_shape(node)
 
     def _infer_GemmFloat8(self, node):  # noqa: N802
-        self._compute_matmul_shape(node)
+        a = self._get_shape(node, 0)
+        b = self._get_shape(node, 1)
+        m, k_a = reversed(a) if get_attribute(node, "transA", 0) else a
+        k_b, n = reversed(b) if get_attribute(node, "transB", 0) else b
+        self._check_merged_dims([k_a, k_b], allow_broadcast=False)
+        dtype = get_attribute(node, "dtype", onnx.TensorProto.FLOAT)
+        vi = self.known_vi_[node.output[0]]
+        vi.CopyFrom(helper.make_tensor_value_info(vi.name, dtype, [m, n]))
 
     def _infer_LayerNormalization(self, node):  # noqa: N802
         self._propagate_shape_and_type(node)
