@@ -1015,9 +1015,12 @@ TEST(ConvIntegerTest, Depthwise_u8s8) {
   TestDepthwiseShapes<uint8_t, int8_t>();
 }
 
+// On 32-bit x86 this uses MlasGemm, which can saturate for int8 input and uint8 weights.
+#if !defined(_M_IX86)
 TEST(ConvIntegerTest, Depthwise_s8u8) {
   TestDepthwiseShapes<int8_t, uint8_t>();
 }
+#endif
 
 TEST(ConvIntegerTest, Depthwise_s8s8) {
   TestDepthwiseShapes<int8_t, int8_t>();
