@@ -2606,6 +2606,31 @@ std::string MakeCastBoolModelData(bool append_nontrivial = false) {
   return model_data;
 }
 
+// Single global pooling node with a [N, 3, H, W] input. A dimension of -1 is dynamic.
+std::string MakeGlobalPoolModelData(const std::string& op_type, int64_t n, int64_t h, int64_t w) {
+  onnxruntime::Model model("global_pool_test", false, DefaultLoggingManager().DefaultLogger());
+  auto& graph = model.MainGraph();
+
+  ONNX_NAMESPACE::TypeProto input_type;
+  input_type.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+  auto* shape = input_type.mutable_tensor_type()->mutable_shape();
+  for (int64_t dim : {n, int64_t{3}, h, w}) {
+    auto* shape_dim = shape->add_dim();
+    if (dim != -1) {
+      shape_dim->set_dim_value(dim);
+    }
+  }
+
+  auto& x = graph.GetOrCreateNodeArg("X", &input_type);
+  auto& y = graph.GetOrCreateNodeArg("Y", nullptr);
+  graph.AddNode("pool", op_type, "global pool", {&x}, {&y});
+
+  ORT_THROW_IF_ERROR(graph.Resolve());
+  std::string model_data;
+  model.ToProto().SerializeToString(&model_data);
+  return model_data;
+}
+
 // Single-input model with both Sin and Cos consuming `X`, used by the
 // Sin/Cos tests below.
 std::string MakeSinCosModelData() {
@@ -2640,6 +2665,29 @@ TEST(CoreMLExecutionProviderTest, CastNonArgMaxNeuralNetworkNotSupported) {
   gsl::span<const std::byte> model_span{reinterpret_cast<const std::byte*>(model_data.data()),
                                         model_data.size()};
   TestModelLoad(model_span, MakeCoreMLExecutionProvider(), ExpectedEPNodeAssignment::None);
+}
+
+TEST(CoreMLExecutionProviderTest, GlobalPoolDynamicSpatialDims) {
+  auto check = [](const std::string& op_type, int64_t n, int64_t h, int64_t w,
+                  const std::string& model_format, ExpectedEPNodeAssignment expected) {
+    SCOPED_TRACE(op_type + " " + model_format + " N=" + std::to_string(n) +
+                 " H=" + std::to_string(h) + " W=" + std::to_string(w));
+    const std::string model_data = MakeGlobalPoolModelData(op_type, n, h, w);
+    gsl::span<const std::byte> model_span{reinterpret_cast<const std::byte*>(model_data.data()),
+                                          model_data.size()};
+    TestModelLoad(model_span, MakeCoreMLExecutionProvider(model_format), expected);
+  };
+
+  for (const std::string op_type : {"GlobalAveragePool", "GlobalMaxPool"}) {
+    // NeuralNetwork global pooling is only correct when H and W are both static.
+    check(op_type, 1, -1, -1, "NeuralNetwork", ExpectedEPNodeAssignment::None);
+    check(op_type, 1, -1, 30, "NeuralNetwork", ExpectedEPNodeAssignment::None);
+    check(op_type, 1, 12, -1, "NeuralNetwork", ExpectedEPNodeAssignment::None);
+
+    check(op_type, 1, 12, 30, "NeuralNetwork", ExpectedEPNodeAssignment::All);
+    check(op_type, -1, 12, 30, "NeuralNetwork", ExpectedEPNodeAssignment::All);
+    check(op_type, 1, -1, -1, "MLProgram", ExpectedEPNodeAssignment::All);
+  }
 }
 
 // Load-time partition check on the ML Program path: confirms the EP claims both

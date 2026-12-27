@@ -189,6 +189,13 @@ bool PoolOpBuilder::IsOpSupportedImpl(const Node& node, const OpBuilderInputPara
     return false;
   }
 
+  // CoreML can return incorrect results for NeuralNetwork global pooling when H or W is dynamic.
+  if (!input_params.create_mlprogram && (op_type == "GlobalAveragePool" || op_type == "GlobalMaxPool") &&
+      (input_shape[2] == -1 || input_shape[3] == -1)) {
+    LOGS(logger, VERBOSE) << op_type << " with dynamic spatial dimensions is not supported for NeuralNetwork";
+    return false;
+  }
+
   if (op_type == "AveragePool" || op_type == "MaxPool") {
     NodeAttrHelper helper(node);
 
