@@ -283,7 +283,7 @@ __global__ void MoEGroupRouterWarp128Kernel(
     }
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      if (base_e + j == best_idx) {
+      if (best_val > -FLT_MAX && base_e + j == best_idx) {
         selected[j] = true;
         b[j] = -FLT_MAX;
       }
