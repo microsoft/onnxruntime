@@ -3605,17 +3605,19 @@ TEST(WebGpuContextTest, CheckAndResetUnhealthyContextsDetectsAndEvictsPoisonedId
     ConfigOptions preserve_options;
     ASSERT_STATUS_OK(preserve_options.AddConfigEntry(kPreserveDevice, kPreserveDevice_ON));
 
-    WGPUDevice original_raw = nullptr;
+    // Hold a wgpu::Device handle across eviction so Dawn cannot reuse the freed address
+    // when creating the replacement device below.
+    wgpu::Device original_device;
     {
       auto ep = WebGpuExecutionProviderWithOptions(preserve_options);
       ASSERT_NE(ep, nullptr);
       const auto& ctx = WebGpuContextFactory::GetContext(0);
-      original_raw = ctx.Device().Get();
-      ASSERT_NE(original_raw, nullptr);
+      original_device = ctx.Device();
+      ASSERT_NE(original_device.Get(), nullptr);
       EXPECT_STATUS_OK(WebGpuContextFactory::CheckAndResetUnhealthyContexts());
 
       // Simulate an asynchronous device loss on the preserved context 0 device.
-      ctx.Device().ForceLoss(wgpu::DeviceLostReason::Unknown, "simulated-cross-test-device-loss");
+      original_device.ForceLoss(wgpu::DeviceLostReason::Unknown, "simulated-cross-test-device-loss");
     }
 
     // At test end (ref_count == 0 on preserved context 0), the health check must detect
@@ -3632,7 +3634,7 @@ TEST(WebGpuContextTest, CheckAndResetUnhealthyContextsDetectsAndEvictsPoisonedId
     ASSERT_NE(next_ep, nullptr);
     const auto& next_ctx = WebGpuContextFactory::GetContext(0);
     EXPECT_NE(next_ctx.Device().Get(), nullptr);
-    EXPECT_NE(next_ctx.Device().Get(), original_raw);
+    EXPECT_NE(next_ctx.Device().Get(), original_device.Get());
     EXPECT_STATUS_OK(WebGpuContextFactory::CheckAndResetUnhealthyContexts());
   });
 }
