@@ -167,6 +167,8 @@ def _omit_empty_resize_scales(graph: GraphProto, outer_empty: frozenset[str] = f
             for attr in node.attribute:
                 if attr.name == "value" and attr.type == AttributeProto.TENSOR and 0 in attr.t.dims:
                     empty.add(node.output[0])
+                elif attr.name == "value_floats" and attr.type == AttributeProto.FLOATS and not attr.floats:
+                    empty.add(node.output[0])
     visible = frozenset(empty)
     for node in graph.node:
         if (

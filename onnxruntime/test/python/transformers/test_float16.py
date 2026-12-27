@@ -175,13 +175,21 @@ def _make_constant_of_shape_model():
     return helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)], ir_version=8)
 
 
-def _make_resize_sizes_model(opset):
-    """Create a Resize model that gives sizes, with empty roi and scales Constant nodes (as paddle2onnx exports it)."""
+def _make_resize_sizes_model(opset, scales_attribute="value"):
+    """Create a Resize model that gives sizes, with empty roi and scales Constant nodes (as paddle2onnx exports it).
+
+    The empty scales is written as a zero-length tensor (`value`) or as an empty list of floats (`value_floats`).
+    """
     empty = helper.make_tensor("value", TensorProto.FLOAT, [0], [])
     sizes = helper.make_tensor("value", TensorProto.INT64, [4], [1, 1, 8, 8])
+    scales = helper.make_node("Constant", [], ["scales"])
+    if scales_attribute == "value_floats":
+        scales.attribute.append(helper.make_attribute("value_floats", [], attr_type=onnx.AttributeProto.FLOATS))
+    else:
+        scales.attribute.append(helper.make_attribute("value", empty))
     nodes = [
         helper.make_node("Constant", [], ["roi"], value=empty),
-        helper.make_node("Constant", [], ["scales"], value=empty),
+        scales,
         helper.make_node("Constant", [], ["sizes"], value=sizes),
         helper.make_node("Resize", ["input", "roi", "scales", "sizes"], ["output"], mode="nearest"),
     ]
@@ -393,10 +401,10 @@ class TestFloat16Conversion(unittest.TestCase):
         self.assertEqual(value.data_type, TensorProto.FLOAT16)
         np.testing.assert_array_equal(numpy_helper.to_array(value), np.array([0], dtype=np.float16))
 
-    @parameterized.expand([(13,), (18,)])
-    def test_resize_empty_scales_with_sizes_is_omitted(self, opset):
+    @parameterized.expand([(13, "value"), (13, "value_floats"), (18, "value"), (18, "value_floats")])
+    def test_resize_empty_scales_with_sizes_is_omitted(self, opset, scales_attribute):
         """An empty Constant scales next to sizes means "not given": it must be left out, not hidden behind a Cast."""
-        model = _make_resize_sizes_model(opset)
+        model = _make_resize_sizes_model(opset, scales_attribute)
         converted = convert_float_to_float16(model, keep_io_types=True)
 
         resize = next(node for node in converted.graph.node if node.op_type == "Resize")
