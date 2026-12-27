@@ -370,6 +370,11 @@ MlasQLinearAddKernelHelper(
     const auto VectorScaleRatio_BC = MlasBroadcastFloat32x4(ScaleRatio_BC);
     const auto VectorZeroPointC = _mm_set1_epi16(static_cast<int16_t>(ZeroPointC));
     auto VectorFixedPart = MlasBroadcastFloat32x4(-(ScaleRatio_AC * ZeroPointA + ScaleRatio_BC * ZeroPointB));
+    const auto VectorMinValue = MlasBroadcastFloat32x4((float)((int)std::numeric_limits<DataType>::min() - ZeroPointC));
+    const auto VectorMaxValue = MlasBroadcastFloat32x4((float)((int)std::numeric_limits<DataType>::max() - ZeroPointC));
+    const auto ConvertWithClamp = [&VectorMinValue, &VectorMaxValue](MLAS_FLOAT32X4 Value) {
+        return _mm_cvtps_epi32(_mm_min_ps(_mm_max_ps(Value, VectorMinValue), VectorMaxValue));
+    };
 
     MLAS_FLOAT32X4 va_lo, va_hi, vb_lo, vb_hi;
     if (IsScalarB) {
@@ -394,11 +399,11 @@ MlasQLinearAddKernelHelper(
 
         MLAS_INT32X4 r_lo, r_hi;
         if (IsScalarB) {
-            r_lo = _mm_cvtps_epi32(_mm_add_ps(VectorFixedPart, _mm_mul_ps(va_lo, VectorScaleRatio_AC)));
-            r_hi = _mm_cvtps_epi32(_mm_add_ps(VectorFixedPart, _mm_mul_ps(va_hi, VectorScaleRatio_AC)));
+            r_lo = ConvertWithClamp(_mm_add_ps(VectorFixedPart, _mm_mul_ps(va_lo, VectorScaleRatio_AC)));
+            r_hi = ConvertWithClamp(_mm_add_ps(VectorFixedPart, _mm_mul_ps(va_hi, VectorScaleRatio_AC)));
         } else {
-            r_lo = _mm_cvtps_epi32(_mm_add_ps(_mm_add_ps(VectorFixedPart, _mm_mul_ps(va_lo, VectorScaleRatio_AC)), _mm_mul_ps(vb_lo, VectorScaleRatio_BC)));
-            r_hi = _mm_cvtps_epi32(_mm_add_ps(_mm_add_ps(VectorFixedPart, _mm_mul_ps(va_hi, VectorScaleRatio_AC)), _mm_mul_ps(vb_hi, VectorScaleRatio_BC)));
+            r_lo = ConvertWithClamp(_mm_add_ps(_mm_add_ps(VectorFixedPart, _mm_mul_ps(va_lo, VectorScaleRatio_AC)), _mm_mul_ps(vb_lo, VectorScaleRatio_BC)));
+            r_hi = ConvertWithClamp(_mm_add_ps(_mm_add_ps(VectorFixedPart, _mm_mul_ps(va_hi, VectorScaleRatio_AC)), _mm_mul_ps(vb_hi, VectorScaleRatio_BC)));
         }
         const auto vc_i16x8 = _mm_adds_epi16(_mm_packs_epi32(r_lo, r_hi), VectorZeroPointC);
         MLAS_INT32X4 vc = MlasPackS16_128<DataType>(vc_i16x8, vc_i16x8);
@@ -427,11 +432,11 @@ MlasQLinearAddKernelHelper(
 
         MLAS_INT32X4 r_lo, r_hi;
         if (IsScalarB) {
-            r_lo = _mm_cvtps_epi32(_mm_add_ps(VectorFixedPart, _mm_mul_ps(va_lo, VectorScaleRatio_AC)));
-            r_hi = _mm_cvtps_epi32(_mm_add_ps(VectorFixedPart, _mm_mul_ps(va_hi, VectorScaleRatio_AC)));
+            r_lo = ConvertWithClamp(_mm_add_ps(VectorFixedPart, _mm_mul_ps(va_lo, VectorScaleRatio_AC)));
+            r_hi = ConvertWithClamp(_mm_add_ps(VectorFixedPart, _mm_mul_ps(va_hi, VectorScaleRatio_AC)));
         } else {
-            r_lo = _mm_cvtps_epi32(_mm_add_ps(_mm_add_ps(VectorFixedPart, _mm_mul_ps(va_lo, VectorScaleRatio_AC)), _mm_mul_ps(vb_lo, VectorScaleRatio_BC)));
-            r_hi = _mm_cvtps_epi32(_mm_add_ps(_mm_add_ps(VectorFixedPart, _mm_mul_ps(va_hi, VectorScaleRatio_AC)), _mm_mul_ps(vb_hi, VectorScaleRatio_BC)));
+            r_lo = ConvertWithClamp(_mm_add_ps(_mm_add_ps(VectorFixedPart, _mm_mul_ps(va_lo, VectorScaleRatio_AC)), _mm_mul_ps(vb_lo, VectorScaleRatio_BC)));
+            r_hi = ConvertWithClamp(_mm_add_ps(_mm_add_ps(VectorFixedPart, _mm_mul_ps(va_hi, VectorScaleRatio_AC)), _mm_mul_ps(vb_hi, VectorScaleRatio_BC)));
         }
         const auto vc_i16x8 = _mm_adds_epi16(_mm_packs_epi32(r_lo, r_hi), VectorZeroPointC);
         MLAS_INT32X4 vc = MlasPackS16_128<DataType>(vc_i16x8, vc_i16x8);
@@ -682,7 +687,8 @@ MlasQLinearAddKernelHelper(
     const float ScaleRatio_BC = ScaleB / ScaleC;
     const auto VectorScaleRatio_AC = MlasBroadcastFloat32x4(ScaleRatio_AC);
     const auto VectorScaleRatio_BC = MlasBroadcastFloat32x4(ScaleRatio_BC);
-    auto VectorFixedPart = MlasBroadcastFloat32x4((float)ZeroPointC - (ScaleRatio_AC * ZeroPointA + ScaleRatio_BC * ZeroPointB));
+    auto VectorFixedPart = MlasBroadcastFloat32x4(-(ScaleRatio_AC * ZeroPointA + ScaleRatio_BC * ZeroPointB));
+    const auto VectorZeroPointC = __lsx_vreplgr2vr_h(static_cast<int16_t>(ZeroPointC));
 
     MLAS_FLOAT32X4 va_lo, va_hi, vb_lo, vb_hi;
     if (IsScalarB) {
@@ -719,7 +725,7 @@ MlasQLinearAddKernelHelper(
         }
         tmp = __lsx_vsat_w(r_lo, 15);
         tmp1 = __lsx_vsat_w(r_hi, 15);
-         const auto vc_i16x8 = __lsx_vpickev_h(tmp1, tmp);
+         const auto vc_i16x8 = __lsx_vsadd_h(__lsx_vpickev_h(tmp1, tmp), VectorZeroPointC);
 
         MLAS_INT32X4 vc = MlasPackS16_128<DataType>(vc_i16x8, vc_i16x8);
 
@@ -755,7 +761,7 @@ MlasQLinearAddKernelHelper(
         }
         tmp = __lsx_vsat_w(r_lo, 15);
         tmp1 = __lsx_vsat_w(r_hi, 15);
-        const auto vc_i16x8 = __lsx_vpickev_h(tmp1, tmp);
+        const auto vc_i16x8 = __lsx_vsadd_h(__lsx_vpickev_h(tmp1, tmp), VectorZeroPointC);
 
         MLAS_INT32X4 vc = MlasPackS16_128<DataType>(vc_i16x8, vc_i16x8);
 
