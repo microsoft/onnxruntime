@@ -135,20 +135,35 @@ TEST(WebGpuDispatchNormalizationTest, Conv2dSpatialTiledConfigAndDeviceLimits) {
   EXPECT_EQ(config.thread_count, 256u);
   EXPECT_EQ(config.pixel_block_width, 2u);
   // Adapters that can execute subgroups smaller than 32 threads widen the pixel block;
-  // Turing also uses 4-wide because it measures faster there.
-  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(8, "gen-12lp"), 4u);
-  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(16, "gen-12lp"), 4u);
-  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(32, "ampere"), 2u);
-  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(64, "ampere"), 2u);
-  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(0, "ampere"), 2u);
-  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(32, "turing"), 4u);
-  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(0, "turing"), 4u);
-  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(32, "blackwell"), 2u);
+  // Turing also uses 4-wide because it measures faster there. Low input or output
+  // channel counts also use 4-wide on Ampere.
+  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(8, "gen-12lp", 64, 64), 4u);
+  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(16, "gen-12lp", 64, 64), 4u);
+  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(32, "ampere", 64, 64), 2u);
+  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(64, "ampere", 64, 64), 2u);
+  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(0, "ampere", 64, 64), 2u);
+  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(32, "turing", 64, 64), 4u);
+  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(0, "turing", 64, 64), 4u);
+  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(32, "blackwell", 64, 64), 2u);
+  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(32, "ampere", 32, 64), 4u);
+  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(32, "ampere", 64, 32), 4u);
+  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(32, "ampere", 128, 32), 4u);
+  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(32, "ampere", 64, 128), 2u);
+  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(32, "blackwell", 32, 32), 2u);
+  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(32, "ampere", 32, 2), 2u);
   ASSERT_TRUE(GetConv2dSpatialTiledConfig(32, config, false, 4));
   EXPECT_EQ(config.pixel_block_width, 4u);
   EXPECT_EQ(config.pixel_threads, 16u);
   EXPECT_EQ(config.thread_count, 128u);
   EXPECT_FALSE(GetConv2dSpatialTiledConfig(32, config, false, 3));
+  // Low-parallelism vec4 dispatches pair a 4-wide block with 16-wide tiles.
+  ASSERT_TRUE(GetConv2dSpatialTiledConfig(128, config, false, 4, /*wide_tile=*/true));
+  EXPECT_EQ(config.output_vectors_tile, 16u);
+  EXPECT_EQ(config.tile_width, 16u);
+  EXPECT_EQ(config.patch_width, 18u);
+  EXPECT_EQ(config.pixel_threads, 16u);
+  EXPECT_EQ(config.thread_count, 256u);
+  EXPECT_TRUE(Conv2dSpatialTiledFitsGeometry(1, 64, 64, 384, 64, 64, 128, 1, 1, false, 4, true));
   ASSERT_TRUE(GetConv2dSpatialTiledConfig(256, config));
   EXPECT_EQ(config.output_channels_tile, 64u);
   EXPECT_EQ(config.output_vectors_tile, 16u);
@@ -204,8 +219,13 @@ TEST(WebGpuDispatchNormalizationTest, Conv2dSpatialTiledConfigAndDeviceLimits) {
   EXPECT_EQ(config.output_channels_tile, 2u);
   EXPECT_EQ(config.output_vectors_tile, 2u);
   EXPECT_EQ(config.output_components, 1u);
+  EXPECT_EQ(config.tile_width, 16u);
   EXPECT_EQ(config.pixel_threads, 32u);
   EXPECT_EQ(config.thread_count, 64u);
+  ASSERT_TRUE(GetConv2dSpatialTiledConfig(2, config, false, 2, /*wide_tile=*/true));
+  EXPECT_EQ(config.tile_width, 32u);
+  EXPECT_EQ(config.pixel_threads, 64u);
+  EXPECT_EQ(config.thread_count, 128u);
   EXPECT_FALSE(GetConv2dSpatialTiledConfig(17, config));
   EXPECT_FALSE(GetConv2dSpatialTiledConfig(24, config));
   EXPECT_FALSE(GetConv2dSpatialTiledConfig(33, config));

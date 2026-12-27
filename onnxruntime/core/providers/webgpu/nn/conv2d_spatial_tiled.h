@@ -36,13 +36,15 @@ struct Conv2dSpatialTiledConfig {
 bool GetConv2dSpatialTiledConfig(uint32_t output_channels,
                                  Conv2dSpatialTiledConfig& config,
                                  bool narrow_output_tile = false,
-                                 uint32_t pixel_block_width = 2);
+                                 uint32_t pixel_block_width = 2,
+                                 bool wide_tile = false);
 
 // Pixel-block width for a thread along the tile width: 4-wide halves the per-tile pixel
 // threads (16x8: 32 -> 16; 8x8: 16 -> 8) and total threads. Selected for small-subgroup
-// adapters and for Turing, which measures faster at 4-wide while newer NVIDIA families
-// regress.
-uint32_t Conv2dSpatialTiledPixelBlockWidth(uint32_t subgroup_min_size, std::string_view architecture);
+// adapters, for Turing, and for low input/output channel counts on Ampere, which measure
+// faster at 4-wide while larger-channel shapes on newer NVIDIA families regress.
+uint32_t Conv2dSpatialTiledPixelBlockWidth(uint32_t subgroup_min_size, std::string_view architecture,
+                                           int64_t input_channels, int64_t output_channels);
 
 bool CanApplyConv2dSpatialTiled(bool is_channels_last, int64_t group, MLDataType data_type,
                                 int64_t kernel_height, int64_t kernel_width,
@@ -53,7 +55,8 @@ bool CanApplyConv2dSpatialTiled(bool is_channels_last, int64_t group, MLDataType
 bool Conv2dSpatialTiledFitsGeometry(int64_t batch, int64_t input_height, int64_t input_width,
                                     uint32_t input_channels, int64_t output_height, int64_t output_width,
                                     uint32_t output_channels, uint32_t pad_h, uint32_t pad_w,
-                                    bool narrow_output_tile = false);
+                                    bool narrow_output_tile = false, uint32_t pixel_block_width = 2,
+                                    bool wide_tile = false);
 
 bool Conv2dSpatialTiledFitsDeviceLimits(const Conv2dSpatialTiledConfig& config,
                                         uint32_t max_workgroup_size_x,
@@ -75,7 +78,7 @@ class Conv2dSpatialTiledProgram final : public Program<Conv2dSpatialTiledProgram
   Conv2dSpatialTiledProgram(const Activation& activation, bool has_bias,
                             uint32_t output_components, bool has_residual = false,
                             bool broadcast_residual = false, bool prefetch_weights = false,
-                            uint32_t pixel_block_width = 2)
+                            uint32_t pixel_block_width = 2, bool wide_tile = false)
       : Program("Conv2dSpatialTiled"),
         activation_(activation),
         has_bias_(has_bias),
@@ -83,7 +86,8 @@ class Conv2dSpatialTiledProgram final : public Program<Conv2dSpatialTiledProgram
         prefetch_weights_(prefetch_weights),
         has_residual_(has_residual),
         broadcast_residual_(broadcast_residual),
-        pixel_block_width_(pixel_block_width) {}
+        pixel_block_width_(pixel_block_width),
+        wide_tile_(wide_tile) {}
 
   Status GenerateShaderCode(ShaderHelper& shader) const override;
 
@@ -109,6 +113,7 @@ class Conv2dSpatialTiledProgram final : public Program<Conv2dSpatialTiledProgram
   bool has_residual_;
   bool broadcast_residual_;
   uint32_t pixel_block_width_;
+  bool wide_tile_;
 };
 
 }  // namespace webgpu
