@@ -16,6 +16,7 @@ limitations under the License.
 
 #pragma once
 #include <array>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -97,6 +98,10 @@ class BFCArena : public IArena {
 
   void* AllocShrinkBeforeExtend(size_t size, Stream* /*stream*/) override {
     return AllocateRawInternal(size, false, nullptr, true);
+  }
+
+  void DisableAutoShrink() override {
+    auto_shrink_enabled_.store(false, std::memory_order_release);
   }
 
  protected:
@@ -502,6 +507,10 @@ class BFCArena : public IArena {
   // This is a boolean flag that controls whether the first allocation region
   // is to be considered for shrinkage or not.
   bool consider_first_allocation_region_for_shrinkage_;
+
+  // Set to false when this arena is used by any graph-capture-enabled session so automatic
+  // shrinking cannot free regions still referenced by captured device graphs.
+  std::atomic<bool> auto_shrink_enabled_{true};
 
   ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(BFCArena);
 };

@@ -539,8 +539,9 @@ TEST(BFCArenaTest, TestAllocShrinkBeforeExtend) {
 
   // 1. kSameAsRequested: fragmented idle regions are shrunk before extending for a larger contiguous block,
   //    and subsequent steady-state reuse does not shrink.
+  //    Cap the arena at k10M so the test proves ShrinkNoLock() precedes Extend(k10M) (otherwise 8M + 10M > 10M OOMs).
   {
-    BFCArena a(std::unique_ptr<IAllocator>(new CPUAllocator()), 1 << 30, ArenaExtendStrategy::kSameAsRequested);
+    BFCArena a(std::unique_ptr<IAllocator>(new CPUAllocator()), k10M, ArenaExtendStrategy::kSameAsRequested);
     void* p1 = a.Alloc(k4M);
     void* p2 = a.Alloc(k4M);
     a.Free(p1);
@@ -636,6 +637,38 @@ TEST(BFCArenaTest, TestAllocShrinkBeforeExtendPreservesInitialChunkWhenNoShrink)
 
   a.Free(p2);
   a.Free(p);
+}
+
+TEST(BFCArenaTest, TestAllocShrinkBeforeExtendRespectsDisableAutoShrink) {
+  constexpr size_t k4M = 4 * 1024 * 1024;
+  constexpr size_t k10M = 10 * 1024 * 1024;
+
+  BFCArena a(std::unique_ptr<IAllocator>(new CPUAllocator()), 1 << 30, ArenaExtendStrategy::kSameAsRequested);
+  void* p1 = a.Alloc(k4M);
+  void* p2 = a.Alloc(k4M);
+  a.Free(p1);
+  a.Free(p2);
+
+  // Disable automatic shrinking (as graph-capture-enabled sessions do).
+  a.DisableAutoShrink();
+
+  // AllocShrinkBeforeExtend must not shrink the idle 4M regions before extending 10M.
+  void* slab = a.AllocShrinkBeforeExtend(k10M, nullptr);
+  ASSERT_NE(slab, nullptr);
+  AllocatorStats stats;
+  a.GetStats(&stats);
+  EXPECT_EQ(stats.num_arena_shrinkages, 0);
+  EXPECT_EQ(stats.num_arena_extensions, 3);
+  EXPECT_EQ(stats.total_allocated_bytes, static_cast<int64_t>(2 * k4M + k10M));
+
+  // Explicit Shrink() still reclaims idle regions.
+  EXPECT_EQ(a.Shrink(), Status::OK());
+  a.GetStats(&stats);
+  EXPECT_EQ(stats.num_arena_shrinkages, 2);
+  EXPECT_EQ(stats.num_arena_extensions, 1);
+  EXPECT_EQ(stats.total_allocated_bytes, static_cast<int64_t>(k10M));
+
+  a.Free(slab);
 }
 
 TEST(BFCArenaTest, TestExtendStrategy) {

@@ -336,13 +336,16 @@ void* BFCArena::AllocateRawInternal(size_t num_bytes,
                      << ". bin_num:" << bin_num << " (requested) num_bytes: " << num_bytes << " (actual) rounded_bytes:" << rounded_bytes;
 
   // Try to extend
-  if (shrink_before_extend) {
+  const bool do_shrink_and_exact_extend =
+      shrink_before_extend && auto_shrink_enabled_.load(std::memory_order_acquire);
+  if (do_shrink_and_exact_extend) {
     auto shrink_status = ShrinkNoLock();
     if (!shrink_status.IsOK()) {
       ORT_THROW(shrink_status.ErrorMessage());
     }
   }
-  auto status = Extend(rounded_bytes, shrink_before_extend ? ArenaExtendStrategy::kSameAsRequested : arena_extend_strategy_);
+  auto status =
+      Extend(rounded_bytes, do_shrink_and_exact_extend ? ArenaExtendStrategy::kSameAsRequested : arena_extend_strategy_);
   if (status.IsOK()) {
     chunk = FindChunkPtr(bin_num, rounded_bytes, num_bytes, stream);
     if (chunk != nullptr) {

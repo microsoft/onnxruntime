@@ -519,6 +519,82 @@ class TestInferenceSessionWithCudaGraph(unittest.TestCase):
 
             np.testing.assert_allclose(output, expected_output, rtol=1e-02, atol=1e-02)
 
+    def test_cuda_graph_multi_shape_no_auto_shrink(self):
+        if "CUDAExecutionProvider" not in onnxrt.get_available_providers():
+            return
+
+        # Build a multi-op graph with dynamic batch dim so MemoryPattern allocates an intermediate activation slab:
+        #   t1 = X + 1.0  ->  t2 = Relu(t1)  ->  Y = t2 + t1
+        c1 = numpy_helper.from_array(np.array([1.0], dtype=np.float32), name="c1")
+        graph = helper.make_graph(
+            [
+                helper.make_node("Add", ["X", "c1"], ["t1"]),
+                helper.make_node("Relu", ["t1"], ["t2"]),
+                helper.make_node("Add", ["t2", "t1"], ["Y"]),
+            ],
+            "multi_shape_cuda_graph_test",
+            [helper.make_tensor_value_info("X", TensorProto.FLOAT, ["N", 1024, 1024])],
+            [helper.make_tensor_value_info("Y", TensorProto.FLOAT, ["N", 1024, 1024])],
+            initializer=[c1],
+        )
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)])
+        model.ir_version = 7
+
+        so = onnxrt.SessionOptions()
+        so.enable_mem_pattern = True
+        providers = [
+            ("CUDAExecutionProvider", {"enable_cuda_graph": True, "arena_extend_strategy": "kSameAsRequested"})
+        ]
+        session = onnxrt.InferenceSession(model.SerializeToString(), so, providers=providers)
+
+        def expected(arr):
+            t1 = arr + 1.0
+            return np.maximum(t1, 0.0) + t1
+
+        # 1. Capture small shape (gpu_graph_id=1) — 3 runs (default min_num_runs_before_cuda_graph_capture=2):
+        #    Run 1 records MemoryPattern, Run 2 allocates the slab, Run 3 captures graph 1.
+        small_shape = [2, 1024, 1024]
+        x_small = np.full(small_shape, 1.5, dtype=np.float32)
+        small_helper = CudaGraphHelper(session, {"X": small_shape, "Y": small_shape})
+        ro_small = onnxrt.RunOptions()
+        ro_small.add_run_config_entry("gpu_graph_id", "1")
+        for _ in range(3):
+            small_helper.update_inputs({"X": x_small})
+            small_helper.io_binding.synchronize_inputs()
+            session.run_with_iobinding(small_helper.io_binding, ro_small)
+            small_helper.io_binding.synchronize_outputs()
+            np.testing.assert_allclose(small_helper.get_output("Y"), expected(x_small), rtol=1e-5, atol=1e-5)
+
+        # 2. Capture large shape (gpu_graph_id=2) — 3 runs: Run 2's larger MemoryPattern slab must not auto-shrink
+        #    graph 1's captured region, and Run 3 captures graph 2.
+        large_shape = [8, 1024, 1024]
+        x_large = np.full(large_shape, 2.5, dtype=np.float32)
+        large_helper = CudaGraphHelper(session, {"X": large_shape, "Y": large_shape})
+        ro_large = onnxrt.RunOptions()
+        ro_large.add_run_config_entry("gpu_graph_id", "2")
+        for _ in range(3):
+            large_helper.update_inputs({"X": x_large})
+            large_helper.io_binding.synchronize_inputs()
+            session.run_with_iobinding(large_helper.io_binding, ro_large)
+            large_helper.io_binding.synchronize_outputs()
+            np.testing.assert_allclose(large_helper.get_output("Y"), expected(x_large), rtol=1e-5, atol=1e-5)
+
+        # 3. Replay small graph (gpu_graph_id=1) with updated input data — must not access freed VRAM.
+        x_small_2 = np.full(small_shape, 3.25, dtype=np.float32)
+        small_helper.update_inputs({"X": x_small_2})
+        small_helper.io_binding.synchronize_inputs()
+        session.run_with_iobinding(small_helper.io_binding, ro_small)
+        small_helper.io_binding.synchronize_outputs()
+        np.testing.assert_allclose(small_helper.get_output("Y"), expected(x_small_2), rtol=1e-5, atol=1e-5)
+
+        # 4. Replay large graph (gpu_graph_id=2) with updated input data.
+        x_large_2 = np.full(large_shape, 4.75, dtype=np.float32)
+        large_helper.update_inputs({"X": x_large_2})
+        large_helper.io_binding.synchronize_inputs()
+        session.run_with_iobinding(large_helper.io_binding, ro_large)
+        large_helper.io_binding.synchronize_outputs()
+        np.testing.assert_allclose(large_helper.get_output("Y"), expected(x_large_2), rtol=1e-5, atol=1e-5)
+
 
 if __name__ == "__main__":
     unittest.main()

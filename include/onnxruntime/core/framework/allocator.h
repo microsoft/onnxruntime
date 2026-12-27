@@ -379,6 +379,9 @@ class IArena : public IAllocator {
   virtual void* AllocShrinkBeforeExtend(size_t size, Stream* stream) {
     return (stream != nullptr && IsStreamAware()) ? AllocOnStream(size, stream) : Alloc(size);
   }
+  // Disable automatic arena shrinking (e.g., for sessions with graph capture enabled,
+  // where captured graphs retain raw pointers to arena regions across runs).
+  virtual void DisableAutoShrink() {}
 };
 
 }  // namespace onnxruntime
