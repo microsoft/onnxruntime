@@ -92,6 +92,7 @@ struct ISamplingState {
 
   gsl::span<T> sorted_scores;
   gsl::span<T> cumulative_probs;
+  gsl::span<int32_t> presence_mask;  // shape (batch_size, vocab_size), empty if there is no presence penalty (CPU only)
 };
 
 struct ISequences {

@@ -170,7 +170,19 @@ Status Sample(AllocatorPtr& allocator,
                                                         1,
                                                         generator,
                                                         *sampled_idx));
-  // TODO: update presence_mask()
+
+  // Penalize the sampled tokens from the next step on.
+  gsl::span<int32_t>& presence_mask = sampling_state->presence_mask;
+  if (!presence_mask.empty()) {
+    for (size_t i = 0; i < static_cast<size_t>(parameters->batch_size); i++) {
+      // Multinomial returns vocab_size if a batch entry has no finite score.
+      const int32_t token = next_token_idx[i];
+      if (token >= 0 && token < parameters->vocab_size) {
+        presence_mask[i * parameters->vocab_size + token] = 1;
+      }
+    }
+  }
+
 #ifdef DEBUG_GENERATION
   dumper->Print("sampled_idx", *sampled_idx);
 #endif

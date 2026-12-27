@@ -193,6 +193,7 @@ void PresencePenaltyLogitsProcessor<T>::Process(const ISequences*,
   T* p = next_token_scores.scores.data();
   for (size_t i = 0; i < next_token_scores.scores.size(); i++) {
     *p -= presence_mask_[i] * presence_penalty_;
+    ++p;
   }
 }
 

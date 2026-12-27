@@ -1,10 +1,15 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <algorithm>
+#include <array>
+#include <fstream>
 #include <memory>
+#include <string>
 #include <vector>
 #include "gtest/gtest.h"
 #include <gsl/gsl>
+#include "core/graph/onnx_protobuf.h"
 #include "core/session/onnxruntime_cxx_api.h"
 #include "test/common/cuda_op_test_utils.h"
 
@@ -16,6 +21,105 @@ extern std::unique_ptr<Ort::Env> ort_env;
 
 namespace onnxruntime {
 namespace test {
+
+// Leaves only as many unpenalized tokens per batch entry as there are steps. Each step must then pick a token that
+// was not generated before, which requires the penalty to reach every score and the mask to track sampled tokens.
+TEST(SamplingTest, Gpt2SamplingPresencePenalty_CPU) {
+  constexpr int64_t batch_size = 3;
+  constexpr int64_t sequence_length = 12;
+  constexpr int64_t vocab_size = 1000;
+  constexpr size_t num_steps = 6;
+
+  ONNX_NAMESPACE::ModelProto model;
+  {
+    std::ifstream model_file("testdata/transformers/tiny_gpt2_sampling.onnx", std::ios::binary);
+    ASSERT_TRUE(model.ParseFromIstream(&model_file));
+  }
+
+  auto* graph = model.mutable_graph();
+  auto* mask_input = graph->add_input();
+  mask_input->set_name("presence_mask");
+  auto* mask_type = mask_input->mutable_type()->mutable_tensor_type();
+  mask_type->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_INT32);
+  mask_type->mutable_shape()->add_dim()->set_dim_param("batch_size");
+  mask_type->mutable_shape()->add_dim()->set_dim_value(vocab_size);
+
+  auto sampling_node = std::find_if(graph->mutable_node()->begin(), graph->mutable_node()->end(),
+                                    [](const auto& node) { return node.op_type() == "Sampling"; });
+  ASSERT_NE(sampling_node, graph->mutable_node()->end());
+  while (sampling_node->input_size() < 8) {
+    sampling_node->add_input("");
+  }
+  sampling_node->set_input(7, "presence_mask");
+
+  auto penalty = std::find_if(sampling_node->mutable_attribute()->begin(), sampling_node->mutable_attribute()->end(),
+                              [](const auto& attr) { return attr.name() == "presence_penalty"; });
+  ASSERT_NE(penalty, sampling_node->mutable_attribute()->end());
+  penalty->set_f(1e6f);
+
+  std::string model_data;
+  ASSERT_TRUE(model.SerializeToString(&model_data));
+
+  std::vector<int32_t> input_ids{
+      0, 0, 0, 0, 0, 52, 195, 731, 321, 301, 734, 620,
+      41, 554, 74, 622, 206, 222, 75, 223, 221, 198, 224, 572,
+      0, 0, 0, 52, 328, 219, 328, 206, 288, 227, 896, 328};
+  std::vector<int32_t> max_length{static_cast<int32_t>(sequence_length + num_steps)};
+  std::vector<int32_t> min_length{1};
+  std::vector<float> repetition_penalty{1.0f};
+
+  const std::vector<std::vector<int32_t>> allowed_tokens{
+      {10, 110, 210, 310, 410, 510},
+      {21, 121, 221, 321, 421, 521},
+      {32, 132, 232, 332, 432, 532}};
+  std::vector<int32_t> presence_mask(static_cast<size_t>(batch_size * vocab_size), 1);
+  for (size_t i = 0; i < allowed_tokens.size(); ++i) {
+    for (int32_t token : allowed_tokens[i]) {
+      presence_mask[i * vocab_size + token] = 0;
+    }
+  }
+  const std::vector<int32_t> original_presence_mask = presence_mask;
+
+  const std::array<int64_t, 2> input_ids_shape{batch_size, sequence_length};
+  const std::array<int64_t, 2> presence_mask_shape{batch_size, vocab_size};
+  const std::array<int64_t, 1> parameter_shape{1};
+
+  Ort::MemoryInfo info("Cpu", OrtDeviceAllocator, 0, OrtMemTypeDefault);
+  std::vector<Ort::Value> ort_inputs;
+  ort_inputs.push_back(Ort::Value::CreateTensor(info, input_ids.data(), input_ids.size(),
+                                                input_ids_shape.data(), input_ids_shape.size()));
+  ort_inputs.push_back(Ort::Value::CreateTensor(info, max_length.data(), max_length.size(),
+                                                parameter_shape.data(), parameter_shape.size()));
+  ort_inputs.push_back(Ort::Value::CreateTensor(info, min_length.data(), min_length.size(),
+                                                parameter_shape.data(), parameter_shape.size()));
+  ort_inputs.push_back(Ort::Value::CreateTensor(info, repetition_penalty.data(), repetition_penalty.size(),
+                                                parameter_shape.data(), parameter_shape.size()));
+  ort_inputs.push_back(Ort::Value::CreateTensor(info, presence_mask.data(), presence_mask.size(),
+                                                presence_mask_shape.data(), presence_mask_shape.size()));
+  const char* input_names[] = {"input_ids", "max_length", "min_length", "repetition_penalty", "presence_mask"};
+  const char* const output_names[] = {"sequences"};
+
+  Ort::SessionOptions session_options;
+  Ort::Session session(*ort_env, model_data.data(), model_data.size(), session_options);
+
+  // Run twice to check that no mask state leaks between runs.
+  for (int run = 0; run < 2; ++run) {
+    auto ort_outputs = session.Run(Ort::RunOptions{}, input_names, ort_inputs.data(), ort_inputs.size(),
+                                   output_names, 1);
+    ASSERT_EQ(ort_outputs.size(), 1U);
+    const std::vector<int64_t> expected_shape{batch_size, max_length[0]};
+    ASSERT_EQ(ort_outputs[0].GetTensorTypeAndShapeInfo().GetShape(), expected_shape);
+
+    const int32_t* sequences = ort_outputs[0].GetTensorData<int32_t>();
+    for (size_t i = 0; i < allowed_tokens.size(); ++i) {
+      const int32_t* generated_begin = sequences + i * max_length[0] + sequence_length;
+      std::vector<int32_t> generated(generated_begin, generated_begin + num_steps);
+      std::sort(generated.begin(), generated.end());
+      EXPECT_EQ(generated, allowed_tokens[i]) << "run " << run << ", batch entry " << i;
+    }
+    EXPECT_EQ(presence_mask, original_presence_mask) << "The presence_mask input must not be modified";
+  }
+}
 
 #if defined(__linux__) && !defined(__ANDROID__)
 #if defined(USE_CUDA)
