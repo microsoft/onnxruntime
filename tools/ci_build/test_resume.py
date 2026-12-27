@@ -36,6 +36,25 @@ _ZERO_GTEST_MATCH_RE = re.compile(r"Running\s+0\s+tests\s+from\s+0\s+test\s+(?:s
 _ONNX_TEST_RUNNER_FAIL_RE = re.compile(r"^test\s+(.+?)\s+failed,\s+please fix it\s*$", re.MULTILINE)
 _GTEST_OUTPUT_PREFIX = "--gtest_output=xml:"
 _GTEST_FILTER_PREFIX = "--gtest_filter="
+# Poison / cross-test contamination signatures (Chromium / Dawn GPU testing pattern):
+# - OOM failures often stem from cumulative VRAM leaks/fragmentation across many prior tests
+#   -> fail closed to full target/step rerun so we never false-green by retrying only the victim.
+# - Device/context lost failures often stem from an immediately preceding test (async TDR / fault)
+#   -> expand retry set with a preceding suspect window run in the same process, or fall back to
+#   full target/step rerun if cascading failures exceed the threshold.
+_GPU_OOM_RE = re.compile(
+    r"E_OUTOFMEMORY|VK_ERROR_OUT_OF_DEVICE_MEMORY|VK_ERROR_OUT_OF_HOST_MEMORY|"
+    r"out of (?:device |video |gpu )?memory|gpu oom|cudaErrorMemoryAllocation",
+    re.IGNORECASE,
+)
+_GPU_DEVICE_LOST_RE = re.compile(
+    r"device(?:\s+is)?\s+lost|DeviceLost|\[Device\]\s+is\s+lost|VK_ERROR_DEVICE_LOST|"
+    r"DXGI_ERROR_DEVICE_(?:REMOVED|HUNG|RESET)|context\s+lost|webglcontextlost|"
+    r"WebGPU\s+device\s+(?:lost|became\s+unhealthy)|GPU\s+process\s+crashed",
+    re.IGNORECASE,
+)
+_DEFAULT_POISON_SUSPECT_WINDOW = 5
+_MAX_POISON_CASCADE_FAILURES = 10
 _UNSUPPORTED_DIRECT_CTEST_PROPERTIES = frozenset(
     {
         "DEPENDS",
@@ -155,8 +174,103 @@ class GTestXmlReport:
     total_tests: int = 0
     executed_tests: int = 0
     executed_cases: set[str] = field(default_factory=set)
+    executed_order: list[str] = field(default_factory=list)
     failed_cases: list[str] = field(default_factory=list)
+    failure_messages: dict[str, str] = field(default_factory=dict)
     error_reason: str = ""
+
+
+def classify_gpu_poison_failures(
+    failed_cases: list[str],
+    failure_messages: dict[str, str],
+    executed_order: list[str],
+    *,
+    suspect_window: int = _DEFAULT_POISON_SUSPECT_WINDOW,
+    cascade_limit: int = _MAX_POISON_CASCADE_FAILURES,
+    is_targeted_rerun: bool = False,
+) -> tuple[list[str] | None, str]:
+    """Adjust the retry list when failures exhibit GPU cross-test contamination signatures.
+
+    Returns `(adjusted_cases_or_None_for_full_rerun, reason)`:
+      - Cumulative OOM signature -> `(None, "...")` (fail closed to full target/step rerun).
+      - Device/context lost during a targeted rerun -> `(None, "...")` (fail closed to full rerun
+        so we never loop indefinitely on an incomplete suspect window).
+      - Device/context lost with cascading failures (>= `cascade_limit`) -> `(None, "...")`.
+      - Device/context lost with localized failures -> include up to `suspect_window`
+        immediately preceding executed cases in original execution order so the culprit
+        and victim rerun together in the same process/browser. If order metadata is absent,
+        fail closed to `(None, "...")`.
+      - Normal non-poison failures -> `(failed_cases, "")`.
+    """
+    unique_failed = list(dict.fromkeys(failed_cases))
+    oom_cases: list[str] = []
+    lost_cases: list[str] = []
+    for case in unique_failed:
+        msg = failure_messages.get(case, "")
+        if _GPU_OOM_RE.search(msg):
+            oom_cases.append(case)
+        elif _GPU_DEVICE_LOST_RE.search(msg):
+            lost_cases.append(case)
+
+    if oom_cases:
+        return (
+            None,
+            f"OOM failure detected in {oom_cases[0]!r}; falling back to full rerun to catch cumulative leaks",
+        )
+
+    if not lost_cases:
+        return unique_failed, ""
+
+    if is_targeted_rerun:
+        return (
+            None,
+            f"device/context lost recurred during targeted rerun ({lost_cases[0]!r}); falling back to full rerun",
+        )
+
+    if len(unique_failed) >= cascade_limit:
+        return (
+            None,
+            f"cascading device/context lost ({len(unique_failed)} failures starting at {lost_cases[0]!r}); "
+            "falling back to full rerun",
+        )
+
+    if not executed_order:
+        return (
+            None,
+            f"device/context lost in {lost_cases[0]!r} without execution order; falling back to full rerun",
+        )
+
+    index_by_case = {case: idx for idx, case in enumerate(executed_order)}
+    expanded_indices: set[int] = set()
+    for case in lost_cases:
+        pos = index_by_case.get(case)
+        if pos is None:
+            return (
+                None,
+                f"device/context lost case {case!r} missing from execution order; falling back to full rerun",
+            )
+        start = max(0, pos - max(0, suspect_window))
+        for idx in range(start, pos + 1):
+            expanded_indices.add(idx)
+
+    # Include all other failed cases at their original execution positions to preserve order.
+    unindexed_failed: list[str] = []
+    for case in unique_failed:
+        pos = index_by_case.get(case)
+        if pos is not None:
+            expanded_indices.add(pos)
+        elif case not in unindexed_failed:
+            unindexed_failed.append(case)
+
+    expanded: list[str] = [executed_order[idx] for idx in sorted(expanded_indices)]
+    expanded.extend(unindexed_failed)
+
+    added_suspects = len(expanded) - len(unique_failed)
+    reason = (
+        f"device/context lost in {lost_cases[0]!r}; expanded retry with {added_suspects} preceding "
+        f"suspect case(s) (window={suspect_window}) to detect cross-test contamination"
+    )
+    return expanded, reason
 
 
 def parse_gtest_xml(xml_path: Path) -> GTestXmlReport:
@@ -184,9 +298,11 @@ def parse_gtest_xml(xml_path: Path) -> GTestXmlReport:
     total_tests = 0
     executed_tests = 0
     executed_cases: set[str] = set()
+    executed_order: list[str] = []
     reported_failures = 0
     reported_errors = 0
     failed_cases: list[str] = []
+    failure_messages: dict[str, str] = {}
     seen: set[str] = set()
 
     for suite in suites:
@@ -213,13 +329,24 @@ def parse_gtest_xml(xml_path: Path) -> GTestXmlReport:
             if status == "run" and result != "suppressed":
                 executed_tests += 1
                 if tc_class and tc_name:
-                    executed_cases.add(f"{tc_class}.{tc_name}")
-            has_failure = tc.find("failure") is not None or tc.find("error") is not None
+                    full_exec = f"{tc_class}.{tc_name}"
+                    if full_exec not in executed_cases:
+                        executed_cases.add(full_exec)
+                        executed_order.append(full_exec)
+            fail_elems = [*tc.findall("failure"), *tc.findall("error")]
+            has_failure = bool(fail_elems)
             if has_failure:
                 suite_failed_elements += 1
                 if not tc_class or not tc_name:
                     return GTestXmlReport(valid=False, error_reason="testcase missing classname or name")
                 full_name = f"{tc_class}.{tc_name}"
+                msg_parts = [
+                    part for elem in fail_elems for part in (elem.get("message") or "", elem.text or "") if part
+                ]
+                if msg_parts:
+                    joined = "\n".join(msg_parts)
+                    existing_msg = failure_messages.get(full_name, "")
+                    failure_messages[full_name] = f"{existing_msg}\n{joined}" if existing_msg else joined
                 if full_name not in seen:
                     seen.add(full_name)
                     failed_cases.append(full_name)
@@ -255,7 +382,9 @@ def parse_gtest_xml(xml_path: Path) -> GTestXmlReport:
         total_tests=total_tests,
         executed_tests=executed_tests,
         executed_cases=executed_cases,
+        executed_order=executed_order,
         failed_cases=failed_cases,
+        failure_messages=failure_messages,
     )
 
 
@@ -603,7 +732,7 @@ def _run_targeted_gtest(
     timeout: float | None,
     dll_path: str | None,
     max_filter_len: int = 16000,
-) -> tuple[bool, list[str], str]:
+) -> tuple[bool, list[str], str, dict[str, str], list[str]]:
     """Run only `failed_cases` of a GoogleTest CTest target via chunked `--gtest_filter`.
 
     Uses `--gtest_filter` directly (chunked to stay well below Windows's 32KB CreateProcess
@@ -612,13 +741,13 @@ def _run_targeted_gtest(
     its own temp XML and all batches are merged back into `spec.gtest_xml_path()` so
     downstream test-summary steps retain full counts and failures.
 
-    Returns `(passed, remaining_failed_cases, diagnostic)`.
+    Returns `(passed, remaining_failed_cases, diagnostic, failure_messages, executed_order)`.
     If `remaining_failed_cases` is empty on failure, the caller treats the target as
     requiring a full target rerun on the next attempt (fail-closed).
     """
     unique_cases = list(dict.fromkeys(failed_cases))
     if not spec.command or not unique_cases:
-        return False, [], "empty command or failed_cases"
+        return False, [], "empty command or failed_cases", {}, []
 
     configured_xml_path = spec.gtest_xml_path()
     if configured_xml_path is not None:
@@ -630,7 +759,7 @@ def _run_targeted_gtest(
         base_overhead = len(subprocess.list2cmdline(base_cmd)) + 512
         effective_max_len = min(max_filter_len, 30000 - base_overhead)
         if effective_max_len < 1:
-            return False, [], "base command too long for targeted --gtest_filter on Windows"
+            return False, [], "base command too long for targeted --gtest_filter on Windows", {}, []
     else:
         effective_max_len = max_filter_len
 
@@ -646,6 +775,9 @@ def _run_targeted_gtest(
     patterns = [(_ZERO_GTEST_MATCH_RE, False), *((re.compile(p), False) for p in spec.fail_regexes)]
 
     remaining_failed: list[str] = []
+    failure_messages: dict[str, str] = {}
+    executed_order: list[str] = []
+    executed_seen: set[str] = set()
     last_diag = ""
     batch_xml_files: list[Path] = []
     with tempfile.TemporaryDirectory(prefix="ort_gtest_xml_") as tmp_xml_dir:
@@ -654,7 +786,7 @@ def _run_targeted_gtest(
             if deadline is not None:
                 remaining_timeout = deadline - time.monotonic()
                 if remaining_timeout <= 0:
-                    return False, [], f"timed out after {effective_timeout}s"
+                    return False, [], f"timed out after {effective_timeout}s", {}, []
 
             if multi_batch or configured_xml_path is None:
                 batch_xml_path = Path(tmp_xml_dir) / f"batch_{batch_idx}.results.xml"
@@ -679,33 +811,40 @@ def _run_targeted_gtest(
                     cmd, cwd=spec.working_directory, env=env, timeout=remaining_timeout, match_patterns=patterns
                 )
             except OSError as exc:
-                return False, [], f"failed to launch gtest: {exc}"
+                return False, [], f"failed to launch gtest: {exc}", {}, []
 
             if timed_out:
-                return False, [], f"timed out after {effective_timeout}s"
+                return False, [], f"timed out after {effective_timeout}s", {}, []
 
             # Guard against false-green zero-match filter runs.
             if matched[0]:
-                return False, [], "zero-match --gtest_filter detected (refusing false-green)"
+                return False, [], "zero-match --gtest_filter detected (refusing false-green)", {}, []
 
             for idx, pattern in enumerate(spec.fail_regexes, start=1):
                 if matched[idx]:
-                    return False, [], f"matched CTest FAIL_REGULAR_EXPRESSION {pattern!r}"
+                    return False, [], f"matched CTest FAIL_REGULAR_EXPRESSION {pattern!r}", {}, []
 
             report = parse_gtest_xml(batch_xml_path)
             if not report.valid:
-                return False, [], f"incomplete XML after targeted rerun ({report.error_reason})"
+                return False, [], f"incomplete XML after targeted rerun ({report.error_reason})", {}, []
             missing_cases = [c for c in batch if c not in report.executed_cases]
             if missing_cases:
                 return (
                     False,
                     [],
                     f"targeted rerun did not execute requested case(s): {', '.join(missing_cases[:5])}",
+                    {},
+                    [],
                 )
+            for case in report.executed_order:
+                if case not in executed_seen:
+                    executed_seen.add(case)
+                    executed_order.append(case)
+            failure_messages.update(report.failure_messages)
             batch_xml_files.append(batch_xml_path)
             if returncode != 0 or report.failed_cases:
                 if not report.failed_cases:
-                    return False, [], f"exit code {returncode} without failing cases in XML"
+                    return False, [], f"exit code {returncode} without failing cases in XML", {}, []
                 for case in report.failed_cases:
                     if case not in remaining_failed:
                         remaining_failed.append(case)
@@ -715,8 +854,8 @@ def _run_targeted_gtest(
             _merge_gtest_xml_reports(batch_xml_files, configured_xml_path)
 
     if not remaining_failed:
-        return True, [], ""
-    return False, remaining_failed, last_diag or "targeted gtest failed"
+        return True, [], "", {}, executed_order
+    return False, remaining_failed, last_diag or "targeted gtest failed", failure_messages, executed_order
 
 
 def _run_targeted_onnx_test_runner(
@@ -915,8 +1054,22 @@ def run_ctest_with_resume(
                     xml_p = spec.gtest_xml_path()
                     if xml_p is not None:
                         report = parse_gtest_xml(xml_p)
-                        if report.valid and report.failed_cases and _can_use_gtest_filter(spec, report.failed_cases):
-                            detail = {"kind": "gtest", "failed_cases": report.failed_cases}
+                        if report.valid and report.failed_cases:
+                            retry_cases, poison_reason = classify_gpu_poison_failures(
+                                report.failed_cases, report.failure_messages, report.executed_order
+                            )
+                            if poison_reason:
+                                print(f"[test-resume] {name}: {poison_reason}", flush=True)
+                                summary_lines.append(f"  - `{name}`: {poison_reason}")
+                            if retry_cases and _can_use_gtest_filter(spec, retry_cases):
+                                detail = {"kind": "gtest", "failed_cases": retry_cases}
+                                if poison_reason:
+                                    detail["reason"] = poison_reason
+                            else:
+                                detail = {
+                                    "kind": "ctest",
+                                    "reason": poison_reason or report.error_reason or "fallback to full target",
+                                }
                         else:
                             detail = {"kind": "ctest", "reason": report.error_reason or "fallback to full target"}
                     elif spec.is_onnx_test_runner():
@@ -938,13 +1091,30 @@ def run_ctest_with_resume(
     # 2. Run targeted GoogleTest reruns.
     for name, cases in targets_to_run_gtest.items():
         spec = spec_by_name[name]
-        ok, remaining, diag = _run_targeted_gtest(spec, cases, timeout=timeout_sec, dll_path=dll_path)
+        ok, remaining, diag, fail_msgs, exec_order = _run_targeted_gtest(
+            spec, cases, timeout=timeout_sec, dll_path=dll_path
+        )
         if ok:
             passed_tests.add(name)
             summary_lines.append(f"  - `{name}`: passed ({len(cases)} failed case(s) retried)")
         else:
-            if remaining and _can_use_gtest_filter(spec, remaining):
-                failed_details[name] = {"kind": "gtest", "failed_cases": remaining}
+            if remaining:
+                retry_cases, poison_reason = classify_gpu_poison_failures(
+                    remaining, fail_msgs, exec_order, is_targeted_rerun=True
+                )
+                if poison_reason:
+                    print(f"[test-resume] {name}: {poison_reason}", flush=True)
+                    summary_lines.append(f"  - `{name}`: {poison_reason}")
+                if retry_cases and _can_use_gtest_filter(spec, retry_cases):
+                    detail_entry: dict[str, Any] = {"kind": "gtest", "failed_cases": retry_cases}
+                    if poison_reason:
+                        detail_entry["reason"] = poison_reason
+                    failed_details[name] = detail_entry
+                else:
+                    failed_details[name] = {
+                        "kind": "ctest",
+                        "reason": poison_reason or diag or "targeted gtest failed without clean XML",
+                    }
             else:
                 failed_details[name] = {"kind": "ctest", "reason": diag or "targeted gtest failed without clean XML"}
             summary_lines.append(f"  - `{name}`: still failing ({diag})")
@@ -1001,10 +1171,12 @@ class MochaReport:
     total: int
     failed: list[str]
     executed: set[str] | None = None
+    executed_order: list[str] = field(default_factory=list)
+    failure_messages: dict[str, str] = field(default_factory=dict)
 
 
 def _read_mocha_report_file(path: Path) -> MochaReport | None:
-    """Read a JSON Mocha/Karma report `{completed, total, failed, executed?}`."""
+    """Read a JSON Mocha/Karma report `{completed, total, failed, executed?, executedOrder?, failureMessages?}`."""
     if not path.is_file():
         return None
     try:
@@ -1024,7 +1196,24 @@ def _read_mocha_report_file(path: Path) -> MochaReport | None:
     executed: set[str] | None = None
     if isinstance(executed_raw, list) and all(isinstance(x, str) and x for x in executed_raw):
         executed = set(executed_raw)
-    return MochaReport(completed=completed, total=total, failed=list(dict.fromkeys(failed)), executed=executed)
+    order_raw = data.get("executedOrder")
+    executed_order: list[str] = []
+    if isinstance(order_raw, list) and all(isinstance(x, str) and x for x in order_raw):
+        executed_order = list(dict.fromkeys(order_raw))
+    msgs_raw = data.get("failureMessages")
+    failure_messages: dict[str, str] = (
+        {k: v for k, v in msgs_raw.items() if isinstance(k, str) and isinstance(v, str)}
+        if isinstance(msgs_raw, dict)
+        else {}
+    )
+    return MochaReport(
+        completed=completed,
+        total=total,
+        failed=list(dict.fromkeys(failed)),
+        executed=executed,
+        executed_order=executed_order,
+        failure_messages=failure_messages,
+    )
 
 
 def _report_executed_all_expected_cases(report: MochaReport | None, expected_cases: list[str]) -> bool:
@@ -1063,8 +1252,10 @@ import os
 from pathlib import Path
 
 _EXECUTED = set()
+_EXECUTED_ORDER = []
 _FAILED = []
 _FAILED_SET = set()
+_FAILURE_MESSAGES = {}
 _COLLECTION_ERROR = False
 _ROOTPATH = None
 _INVOCATION_DIR = None
@@ -1093,6 +1284,23 @@ def _normalize_nodeid(nodeid):
     return f"{rel_posix}::{rest}" if rest else rel_posix
 
 
+def _record_executed(nid):
+    if nid not in _EXECUTED:
+        _EXECUTED.add(nid)
+        _EXECUTED_ORDER.append(nid)
+
+
+def _record_failure(nid, report):
+    if nid not in _FAILED_SET:
+        _FAILED_SET.add(nid)
+        _FAILED.append(nid)
+    msg = getattr(report, "longreprtext", "") or ""
+    if msg:
+        existing = _FAILURE_MESSAGES.get(nid, "")
+        combined = f"{existing}\\n{msg}" if existing else msg
+        _FAILURE_MESSAGES[nid] = combined[:4096]
+
+
 def pytest_collectreport(report):
     global _COLLECTION_ERROR
     if report.failed:
@@ -1104,15 +1312,12 @@ def pytest_runtest_logreport(report):
     if report.when == "call":
         # Do not count runtime pytest.skip() inside a test body as verified execution on targeted rerun.
         if not report.skipped:
-            _EXECUTED.add(nid)
-        if report.failed and nid not in _FAILED_SET:
-            _FAILED_SET.add(nid)
-            _FAILED.append(nid)
+            _record_executed(nid)
+        if report.failed:
+            _record_failure(nid, report)
     elif report.failed and report.when in ("setup", "teardown"):
-        _EXECUTED.add(nid)
-        if nid not in _FAILED_SET:
-            _FAILED_SET.add(nid)
-            _FAILED.append(nid)
+        _record_executed(nid)
+        _record_failure(nid, report)
 
 
 def pytest_sessionfinish(session, exitstatus):
@@ -1125,6 +1330,8 @@ def pytest_sessionfinish(session, exitstatus):
         "total": len(_EXECUTED),
         "failed": _FAILED,
         "executed": sorted(_EXECUTED),
+        "executedOrder": _EXECUTED_ORDER,
+        "failureMessages": _FAILURE_MESSAGES,
     }
     out_path = Path(out)
     tmp_path = out_path.with_name(out_path.name + ".tmp")
@@ -1294,7 +1501,17 @@ def run_pybind_step_with_resume(
         entry: dict[str, Any] = {"status": "failed"}
         if report is not None and report.completed and report.failed:
             if not used_filter or _report_executed_all_expected_cases(report, prior_failed):
-                entry["failed_cases"] = report.failed
+                retry_cases, poison_reason = classify_gpu_poison_failures(
+                    report.failed, report.failure_messages, report.executed_order, is_targeted_rerun=used_filter
+                )
+                if poison_reason:
+                    print(f"[test-resume] Pybind ({config}) `{step_id}`: {poison_reason}", flush=True)
+                    if summary_lines is not None:
+                        summary_lines.append(f"- Pybind ({config}) `{step_id}`: {poison_reason}")
+                if retry_cases:
+                    entry["failed_cases"] = retry_cases
+                if poison_reason:
+                    entry["reason"] = poison_reason
         new_cfg[step_id] = entry
         if summary_lines is not None:
             summary_lines.append(f"- Pybind ({config}) `{step_id}` failed (exit code {returncode})")
@@ -1375,7 +1592,16 @@ def run_resumable_step(
             entry: dict[str, Any] = {"status": "failed"}
             if report is not None and report.completed and report.failed:
                 if not used_filter or _report_executed_all_expected_cases(report, prior_failed_nodeids):
-                    entry["failed_cases"] = report.failed
+                    retry_cases, poison_reason = classify_gpu_poison_failures(
+                        report.failed, report.failure_messages, report.executed_order, is_targeted_rerun=used_filter
+                    )
+                    if poison_reason:
+                        print(f"[test-resume] Step `{step_id}`: {poison_reason}", flush=True)
+                        append_github_summary([f"- Step `{step_id}`: {poison_reason}"])
+                    if retry_cases:
+                        entry["failed_cases"] = retry_cases
+                    if poison_reason:
+                        entry["reason"] = poison_reason
             steps[step_id] = entry
             if used_filter:
                 append_github_summary([f"- Resumed step `{step_id}`: still failing (exit code {returncode})"])
@@ -1473,7 +1699,19 @@ def run_resumable_step(
                 # For a targeted rerun, only narrow failed_cases if every previously failed case
                 # was actually executed; otherwise fail closed to a full step rerun on the next attempt.
                 if not prior_failed_cases or _report_executed_all_expected_cases(report, prior_failed_cases):
-                    entry["failed_cases"] = report.failed
+                    retry_cases, poison_reason = classify_gpu_poison_failures(
+                        report.failed,
+                        report.failure_messages,
+                        report.executed_order,
+                        is_targeted_rerun=bool(prior_failed_cases),
+                    )
+                    if poison_reason:
+                        print(f"[test-resume] Step `{step_id}`: {poison_reason}", flush=True)
+                        append_github_summary([f"- Step `{step_id}`: {poison_reason}"])
+                    if retry_cases:
+                        entry["failed_cases"] = retry_cases
+                    if poison_reason:
+                        entry["reason"] = poison_reason
             steps[step_id] = entry
             if prior_failed_cases or prior_passed_e2e:
                 append_github_summary([f"- Resumed step `{step_id}`: still failing (exit code {returncode})"])
@@ -1551,23 +1789,39 @@ if (reportFile || filterFile) {
       }
       const failedSet = new Set();
       const executedSet = new Set();
+      const executedOrder = [];
+      const failureMessages = {};
       let total = 0;
       let hookFailed = false;
       this.on('pass', (test) => {
         total++;
-        if (filterConfig && test && typeof test.fullTitle === 'function') {
-          executedSet.add(test.fullTitle());
+        if (test && typeof test.fullTitle === 'function') {
+          const title = test.fullTitle();
+          if (title) {
+            if (!executedSet.has(title)) {
+              executedOrder.push(title);
+            }
+            executedSet.add(title);
+          }
         }
       });
-      this.on('fail', (test) => {
+      this.on('fail', (test, err) => {
         if (test && test.type === 'hook') {
           hookFailed = true;
         } else if (test && typeof test.fullTitle === 'function') {
           total++;
           const title = test.fullTitle();
-          failedSet.add(title);
-          if (filterConfig) {
+          if (title) {
+            failedSet.add(title);
+            if (!executedSet.has(title)) {
+              executedOrder.push(title);
+            }
             executedSet.add(title);
+            const msg = (err && (err.stack || err.message)) || String(err || '');
+            if (msg) {
+              const combined = failureMessages[title] ? `${failureMessages[title]}\\n${msg}` : msg;
+              failureMessages[title] = combined.slice(0, 4096);
+            }
           }
         }
       });
@@ -1576,7 +1830,13 @@ if (reportFile || filterFile) {
           return;
         }
         try {
-          const payload = { completed: !hookFailed, total, failed: Array.from(failedSet) };
+          const payload = {
+            completed: !hookFailed,
+            total,
+            failed: Array.from(failedSet),
+            executedOrder,
+            failureMessages,
+          };
           if (filterConfig) {
             payload.executed = Array.from(executedSet);
           }
@@ -1665,11 +1925,21 @@ def run_nodejs_tests_with_resume(
             return True, []
 
         entry: dict[str, Any] = {"status": "failed"}
+        summary = [f"- Node.js tests failed (exit code {proc.returncode})"]
         if report is not None and report.completed and report.failed:
             if not use_filter or _report_executed_all_expected_cases(report, prior_failed):
-                entry["failed_cases"] = report.failed
+                retry_cases, poison_reason = classify_gpu_poison_failures(
+                    report.failed, report.failure_messages, report.executed_order, is_targeted_rerun=use_filter
+                )
+                if poison_reason:
+                    print(f"[test-resume] Node.js tests: {poison_reason}", flush=True)
+                    summary.append(f"  - Node.js tests: {poison_reason}")
+                if retry_cases:
+                    entry["failed_cases"] = retry_cases
+                if poison_reason:
+                    entry["reason"] = poison_reason
         new_state["nodejs"] = entry
-        return False, [f"- Node.js tests failed (exit code {proc.returncode})"]
+        return False, summary
     finally:
         report_path.unlink(missing_ok=True)
         filter_path.unlink(missing_ok=True)

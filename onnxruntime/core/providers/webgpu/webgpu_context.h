@@ -279,6 +279,13 @@ class WebGpuContextFactory {
   /// </summary>
   static WebGpuContext& DefaultContext();
 
+  /// <summary>
+  /// Test-only helper: check cached/active contexts for device loss or uncaptured errors,
+  /// and evict any unhealthy idle context so subsequent tests get a clean device.
+  /// Must not be called concurrently with Cleanup().
+  /// </summary>
+  static Status CheckAndResetUnhealthyContexts();
+
  private:
   WebGpuContextFactory() {}
 

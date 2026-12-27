@@ -67,6 +67,8 @@ function createFailedTestsReporter(outputPath, expectedFilterTitles) {
     baseReporterDecorator(this);
     const failedSet = new Set();
     const executedSet = new Set();
+    const executedOrder = [];
+    const failureMessages = {};
     const expectedList = Array.isArray(expectedFilterTitles) ? expectedFilterTitles : [];
     let total = 0;
     let runComplete = false;
@@ -89,11 +91,17 @@ function createFailedTestsReporter(outputPath, expectedFilterTitles) {
       total++;
       const title = [...(result.suite || []), desc].filter(Boolean).join(' ');
       if (title) {
-        if (expectedList.length > 0) {
-          executedSet.add(title);
+        if (!executedSet.has(title)) {
+          executedOrder.push(title);
         }
+        executedSet.add(title);
         if (!result.success) {
           failedSet.add(title);
+          const logText = Array.isArray(result.log) ? result.log.filter(Boolean).join('\n') : '';
+          if (logText) {
+            const combined = failureMessages[title] ? `${failureMessages[title]}\n${logText}` : logText;
+            failureMessages[title] = combined.slice(0, 4096);
+          }
         }
       }
     };
@@ -117,7 +125,13 @@ function createFailedTestsReporter(outputPath, expectedFilterTitles) {
         }
       }
       if (outputPath) {
-        const payload = { completed, total, failed: Array.from(failedSet) };
+        const payload = {
+          completed,
+          total,
+          failed: Array.from(failedSet),
+          executedOrder,
+          failureMessages,
+        };
         if (expectedList.length > 0) {
           payload.executed = Array.from(executedSet);
         }

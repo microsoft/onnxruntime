@@ -512,13 +512,13 @@ class TestCTestResumeEndToEnd(unittest.TestCase):
             )
 
             # Empty failed_cases must fail closed, not return True.
-            ok_empty, rem_empty, _ = test_resume._run_targeted_gtest(spec, [], timeout=30, dll_path=None)
+            ok_empty, rem_empty, *_ = test_resume._run_targeted_gtest(spec, [], timeout=30, dll_path=None)
             self.assertFalse(ok_empty)
             self.assertEqual(rem_empty, [])
 
             # Batch 1 fails on CaseFlaky1, Batch 2 passes on CasePass -> merged XML must retain BOTH counts & failure.
             with mock.patch.dict(os.environ, {"FAKE_MODE": "attempt1"}):
-                ok, rem, _ = test_resume._run_targeted_gtest(
+                ok, rem, *_ = test_resume._run_targeted_gtest(
                     spec,
                     ["SuiteA.CaseFlaky1", "SuiteA.CasePass"],
                     timeout=30,
@@ -535,7 +535,7 @@ class TestCTestResumeEndToEnd(unittest.TestCase):
 
             # Crash during multi-batch must fail closed with empty remaining list and no stale XML.
             with mock.patch.dict(os.environ, {"FAKE_MODE": "crash"}):
-                ok_crash, rem_crash, _ = test_resume._run_targeted_gtest(
+                ok_crash, rem_crash, *_ = test_resume._run_targeted_gtest(
                     spec,
                     ["SuiteA.CaseFlaky1", "SuiteA.CasePass"],
                     timeout=30,
@@ -1045,7 +1045,14 @@ class TestNodeJsMochaResume(unittest.TestCase):
             report = json.loads(report_file.read_text(encoding="utf-8"))
             self.assertEqual(
                 report,
-                {"completed": True, "total": 1, "failed": [], "executed": [tricky_title]},
+                {
+                    "completed": True,
+                    "total": 1,
+                    "failed": [],
+                    "executedOrder": [tricky_title],
+                    "failureMessages": {},
+                    "executed": [tricky_title],
+                },
             )
 
 
@@ -1309,8 +1316,260 @@ class TestWorkflowAndActionWiring(unittest.TestCase):
             report = json.loads(out_file.read_text(encoding="utf-8"))
             self.assertEqual(
                 report,
-                {"completed": True, "total": 2, "failed": [], "executed": ["Suite [a+b] (1) case.1"]},
+                {
+                    "completed": True,
+                    "total": 2,
+                    "failed": [],
+                    "executedOrder": ["Suite [a+b] (1) case.1"],
+                    "failureMessages": {},
+                    "executed": ["Suite [a+b] (1) case.1"],
+                },
             )
+
+    def test_classify_gpu_poison_failures_oom_and_device_lost(self):
+        order = [f"S.Case{i}" for i in range(10)]
+
+        # Non-poison failure: returns unchanged failed list and empty reason.
+        cases, reason = test_resume.classify_gpu_poison_failures(
+            ["S.Case7"], {"S.Case7": "Expected 1.0, got 2.0"}, order
+        )
+        self.assertEqual(cases, ["S.Case7"])
+        self.assertEqual(reason, "")
+
+        # OOM failure: fails closed to full rerun (None).
+        cases, reason = test_resume.classify_gpu_poison_failures(
+            ["S.Case7"],
+            {"S.Case7": "D3D12 failed with E_OUTOFMEMORY while allocating buffer"},
+            order,
+        )
+        self.assertIsNone(cases)
+        self.assertIn("OOM", reason)
+
+        # Localized device lost: expands with K=5 preceding cases in original execution order.
+        cases, reason = test_resume.classify_gpu_poison_failures(
+            ["S.Case7"],
+            {"S.Case7": "WebGPU device lost (DXGI_ERROR_DEVICE_HUNG)"},
+            order,
+        )
+        self.assertEqual(cases, ["S.Case2", "S.Case3", "S.Case4", "S.Case5", "S.Case6", "S.Case7"])
+        self.assertIn("suspect", reason)
+
+        # Device lost near start of suite clamps window to index 0.
+        cases, reason = test_resume.classify_gpu_poison_failures(
+            ["S.Case1"],
+            {"S.Case1": "WebGL context lost during test"},
+            order,
+        )
+        self.assertEqual(cases, ["S.Case0", "S.Case1"])
+        self.assertIn("suspect", reason)
+
+        # Cascading device-lost failures (>= cascade_limit) fail closed to full rerun.
+        cascading = [f"S.Case{i}" for i in range(10)]
+        msgs = dict.fromkeys(cascading, "WebGPU device lost")
+        cases, reason = test_resume.classify_gpu_poison_failures(cascading, msgs, order)
+        self.assertIsNone(cases)
+        self.assertIn("cascading", reason)
+
+        # Device lost without execution order fails closed to full rerun.
+        cases, reason = test_resume.classify_gpu_poison_failures(["S.Case7"], {"S.Case7": "VK_ERROR_DEVICE_LOST"}, [])
+        self.assertIsNone(cases)
+        self.assertIn("execution order", reason)
+
+        # Device lost recurring during a targeted rerun fails closed to full rerun.
+        cases, reason = test_resume.classify_gpu_poison_failures(
+            ["S.Case7"],
+            {"S.Case7": "WebGPU device became unhealthy during test S.Case7: WebGPU device error(1)"},
+            ["S.Case2", "S.Case3", "S.Case7"],
+            is_targeted_rerun=True,
+        )
+        self.assertIsNone(cases)
+        self.assertIn("targeted rerun", reason)
+
+        # Mixed non-lost + lost failures preserve original execution order across all retained cases.
+        cases, reason = test_resume.classify_gpu_poison_failures(
+            ["S.Case1", "S.Case7"],
+            {"S.Case1": "Expected 1, got 2", "S.Case7": "WebGPU device became unhealthy during test S.Case7"},
+            order,
+            suspect_window=2,
+        )
+        self.assertEqual(cases, ["S.Case1", "S.Case5", "S.Case6", "S.Case7"])
+        self.assertIn("suspect", reason)
+
+        # Deterministic validation errors (without device loss/unhealthy) do not trigger poison expansion.
+        cases, reason = test_resume.classify_gpu_poison_failures(
+            ["S.Case7"],
+            {"S.Case7": "WebGPU device error(1): Validation error in WGSL"},
+            order,
+        )
+        self.assertEqual(cases, ["S.Case7"])
+        self.assertEqual(reason, "")
+
+    def test_gtest_xml_poison_classification_expands_suspects_and_falls_back_on_oom(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            xml_lost = d / "lost.xml"
+            xml_lost.write_text(
+                textwrap.dedent(
+                    """\
+                    <?xml version="1.0" encoding="UTF-8"?>
+                    <testsuites tests="4" failures="1" errors="0">
+                      <testsuite name="OpTest" tests="4" failures="1" errors="0">
+                        <testcase name="CaseA" status="run" result="completed" classname="OpTest" />
+                        <testcase name="CaseB" status="run" result="completed" classname="OpTest" />
+                        <testcase name="CaseC" status="run" result="completed" classname="OpTest" />
+                        <testcase name="CaseD" status="run" result="completed" classname="OpTest">
+                          <failure message="WebGPU device lost">DXGI_ERROR_DEVICE_REMOVED</failure>
+                        </testcase>
+                      </testsuite>
+                    </testsuites>
+                    """
+                ),
+                encoding="utf-8",
+            )
+            report = test_resume.parse_gtest_xml(xml_lost)
+            self.assertTrue(report.valid)
+            self.assertEqual(report.executed_order, ["OpTest.CaseA", "OpTest.CaseB", "OpTest.CaseC", "OpTest.CaseD"])
+            retry_cases, reason = test_resume.classify_gpu_poison_failures(
+                report.failed_cases, report.failure_messages, report.executed_order, suspect_window=2
+            )
+            self.assertEqual(retry_cases, ["OpTest.CaseB", "OpTest.CaseC", "OpTest.CaseD"])
+            self.assertIn("suspect", reason)
+
+            xml_oom = d / "oom.xml"
+            xml_oom.write_text(
+                textwrap.dedent(
+                    """\
+                    <?xml version="1.0" encoding="UTF-8"?>
+                    <testsuites tests="2" failures="1" errors="0">
+                      <testsuite name="OpTest" tests="2" failures="1" errors="0">
+                        <testcase name="CaseA" status="run" result="completed" classname="OpTest" />
+                        <testcase name="CaseB" status="run" result="completed" classname="OpTest">
+                          <failure message="VK_ERROR_OUT_OF_DEVICE_MEMORY">out of memory</failure>
+                        </testcase>
+                      </testsuite>
+                    </testsuites>
+                    """
+                ),
+                encoding="utf-8",
+            )
+            oom_report = test_resume.parse_gtest_xml(xml_oom)
+            retry_cases, reason = test_resume.classify_gpu_poison_failures(
+                oom_report.failed_cases, oom_report.failure_messages, oom_report.executed_order
+            )
+            self.assertIsNone(retry_cases)
+            self.assertIn("OOM", reason)
+
+    def test_run_resumable_step_web_poison_expansion_and_oom_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            state_file = d / "state.json"
+            fake_runner = d / "fake_web_runner.py"
+            fake_runner.write_text(
+                textwrap.dedent(
+                    """\
+                    import json, os, sys
+                    from pathlib import Path
+                    out = None
+                    for a in sys.argv[1:]:
+                        if a.startswith("--failed-tests-output="):
+                            out = Path(a.split("=", 1)[1])
+                    mode = os.environ["FAKE_MODE"]
+                    if mode == "device_lost":
+                        payload = {
+                            "completed": True,
+                            "total": 4,
+                            "failed": ["Suite Case3"],
+                            "executedOrder": ["Suite Case0", "Suite Case1", "Suite Case2", "Suite Case3"],
+                            "failureMessages": {"Suite Case3": "Error: WebGPU device lost during test (unknown)"},
+                        }
+                    else:
+                        payload = {
+                            "completed": True,
+                            "total": 2,
+                            "failed": ["Suite Case1"],
+                            "executedOrder": ["Suite Case0", "Suite Case1"],
+                            "failureMessages": {"Suite Case1": "Error: Out of device memory"},
+                        }
+                    out.write_text(json.dumps(payload), encoding="utf-8")
+                    sys.exit(1)
+                    """
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"FAKE_MODE": "device_lost", "GITHUB_RUN_ID": "9", "GITHUB_SHA": "abc"}):
+                rc = test_resume.run_resumable_step(
+                    step_id="webgpu_tests",
+                    state_file=state_file,
+                    command=[sys.executable, str(fake_runner)],
+                    job_key="web-ci",
+                    mode="web",
+                )
+            self.assertEqual(rc, 1)
+            state = json.loads(state_file.read_text(encoding="utf-8"))
+            step_state = state["steps"]["webgpu_tests"]
+            # Device lost expands retry list to include preceding executed cases in order.
+            self.assertEqual(
+                step_state["failed_cases"],
+                ["Suite Case0", "Suite Case1", "Suite Case2", "Suite Case3"],
+            )
+            self.assertIn("suspect", step_state["reason"])
+
+            # OOM falls back to full rerun (no failed_cases stored).
+            state_file2 = d / "state_oom.json"
+            with mock.patch.dict(os.environ, {"FAKE_MODE": "oom", "GITHUB_RUN_ID": "9", "GITHUB_SHA": "abc"}):
+                rc = test_resume.run_resumable_step(
+                    step_id="webgpu_tests",
+                    state_file=state_file2,
+                    command=[sys.executable, str(fake_runner)],
+                    job_key="web-ci",
+                    mode="web",
+                )
+            self.assertEqual(rc, 1)
+            state2 = json.loads(state_file2.read_text(encoding="utf-8"))
+            self.assertNotIn("failed_cases", state2["steps"]["webgpu_tests"])
+            self.assertIn("OOM", state2["steps"]["webgpu_tests"]["reason"])
+
+    def test_pytest_resume_plugin_poison_classification(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            test_file = d / "test_gpu_poison.py"
+            test_file.write_text(
+                textwrap.dedent(
+                    """\
+                    def test_01_setup():
+                        assert True
+
+                    def test_02_culprit():
+                        assert True
+
+                    def test_03_victim_lost():
+                        raise RuntimeError("WebGPU device lost (DXGI_ERROR_DEVICE_HUNG)")
+                    """
+                ),
+                encoding="utf-8",
+            )
+            state_file = d / "state.json"
+            with mock.patch.dict(os.environ, {"GITHUB_RUN_ID": "10", "GITHUB_SHA": "def"}):
+                rc = test_resume.run_resumable_step(
+                    step_id="pytest_gpu",
+                    state_file=state_file,
+                    command=[sys.executable, "-m", "pytest", "-o", "addopts=", str(test_file)],
+                    job_key="mac-webgpu",
+                    cwd=str(d),
+                    mode="pytest",
+                )
+            self.assertEqual(rc, 1)
+            state = json.loads(state_file.read_text(encoding="utf-8"))
+            step_state = state["steps"]["pytest_gpu"]
+            self.assertEqual(
+                step_state["failed_cases"],
+                [
+                    "test_gpu_poison.py::test_01_setup",
+                    "test_gpu_poison.py::test_02_culprit",
+                    "test_gpu_poison.py::test_03_victim_lost",
+                ],
+            )
+            self.assertIn("suspect", step_state["reason"])
 
 
 if __name__ == "__main__":
