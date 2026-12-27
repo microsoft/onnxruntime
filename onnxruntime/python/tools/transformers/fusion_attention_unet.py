@@ -63,7 +63,7 @@ class FusionAttentionUnet(Fusion):
             if reshape_parent and reshape_parent.op_type == "Concat" and len(reshape_parent.input) == 4:
                 num_heads = self.model.get_constant_value(reshape_parent.input[2])
                 if isinstance(num_heads, np.ndarray) and list(num_heads.shape) == [1]:
-                    num_heads = int(num_heads)
+                    num_heads = int(num_heads[0])
         else:
             # we assume that reshape fusion has done, so the shape is a tensor like [0, 0, num_heads, head_size]
             q_shape_value = self.model.get_constant_value(reshape_q.input[1])

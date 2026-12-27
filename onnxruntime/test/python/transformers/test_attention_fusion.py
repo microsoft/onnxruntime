@@ -20,10 +20,12 @@ from parity_utilities import find_transformers_source
 from qwen3_model_generator import create_qwen3_decoder_layer
 
 if find_transformers_source():
+    from fusion_attention_unet import FusionAttentionUnet
     from fusion_options import FusionOptions
     from onnx_model import OnnxModel
     from optimizer import optimize_by_fusion, optimize_model
 else:
+    from onnxruntime.transformers.fusion_attention_unet import FusionAttentionUnet
     from onnxruntime.transformers.fusion_options import FusionOptions
     from onnxruntime.transformers.onnx_model import OnnxModel
     from onnxruntime.transformers.optimizer import optimize_by_fusion, optimize_model
@@ -88,6 +90,29 @@ class TestFusion(unittest.TestCase):
                     optimized_model.get_initializer(expected_initializer.name), expected_initializer
                 )
             )
+
+    def test_unet_torch2_num_heads_from_concat(self):
+        model = onnx.parser.parse_model("""
+            <ir_version: 8, opset_import: ["": 17]>
+            g (float[B,S,64] x, int64[1] batch) => (float[B,S,8,8] y)
+            <int64[1] seq = {-1}, int64[1] heads = {8}, int64[1] dim = {8}> {
+                shape = Concat <axis = 0> (batch, seq, heads, dim)
+                y = Reshape (x, shape)
+            }
+        """)
+        fusion = FusionAttentionUnet(
+            OnnxModel(model),
+            hidden_size=0,
+            num_heads=0,
+            is_cross_attention=False,
+            enable_packed_qkv=False,
+            enable_packed_kv=False,
+        )
+        reshape = model.graph.node[1]
+        for heads, expected in [([8], 8), ([0], 0), ([-1], 0), ([8, 8], 0), ([[8]], 0)]:
+            with self.subTest(heads=heads):
+                model.graph.initializer[1].CopyFrom(numpy_helper.from_array(np.array(heads, dtype=np.int64), "heads"))
+                self.assertEqual(fusion.get_num_heads(reshape, is_torch2=True), expected)
 
     def test_multi_head_attention_fusion(self):
         model = create_bert_attention()
