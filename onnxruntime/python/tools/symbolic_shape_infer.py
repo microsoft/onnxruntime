@@ -2320,9 +2320,9 @@ class SymbolicShapeInference:
         if shape_value is not None and len(shape_value) == 2:
             output_shape = shape_value
         else:
-            shape_query = self._get_shape(node, 0)
-            assert shape_query is not None and len(shape_query) == 4
-            output_shape = [shape_query[0], shape_query[1] * shape_query[3]]
+            shape_query = self._get_sympy_shape(node, 0)
+            assert len(shape_query) == 4
+            output_shape = get_shape_from_sympy_shape([shape_query[0], shape_query[1] * shape_query[3]])
 
         output_dtype = self.known_vi_[node.input[0]].type.tensor_type.elem_type
         vi = self.known_vi_[node.output[0]]

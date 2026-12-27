@@ -575,6 +575,26 @@ class TestSymbolicShapeInferenceForOperators(unittest.TestCase):
         )
         return SymbolicShapeInference.infer_shapes(model, auto_merge=True)
 
+    def test_packed_multi_head_attention_symbolic_head_size(self):
+        node = helper.make_node(
+            "PackedMultiHeadAttention",
+            ["qkv", "", "", "", "offset", "lengths"],
+            ["output"],
+            domain="com.microsoft",
+            num_heads=4,
+        )
+        inputs = [
+            helper.make_tensor_value_info("qkv", TensorProto.FLOAT, ["tokens", 4, 3, "D"]),
+            helper.make_tensor_value_info("offset", TensorProto.INT32, [2, 16]),
+            helper.make_tensor_value_info("lengths", TensorProto.INT32, [3]),
+        ]
+        graph = helper.make_graph([node], "packed_qkv", inputs, [helper.make_empty_tensor_value_info("output")])
+        model = helper.make_model(
+            graph, opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid("com.microsoft", 1)]
+        )
+        inferred = SymbolicShapeInference.infer_shapes(model)
+        self.assertEqual(self._tensor_shape(inferred.graph.output[0]), ["tokens", "4*D"])
+
     def test_packed_sparse_attention_indexer_qsa(self):
         node = helper.make_node(
             "PackedSparseAttentionIndexer",
