@@ -603,13 +603,13 @@ TEST(MatMulNBits, Float32_4b_Accuracy4_ExtremeValues) {
 
 #if defined(MLAS_TARGET_WASM_SIMD)
 // The tests of these cases further below are only built for x64 and ARM64.
-TEST(MatMulNBits, WasmSimd_4b_Accuracy4) {
+static void RunWasmSimdTests(int64_t accuracy_level, int64_t M) {
   for (bool has_zero_point : {false, true}) {
     TestOptions base_opts{};
-    base_opts.M = 5;
+    base_opts.M = M;
     base_opts.N = 33;
     base_opts.K = 1030;
-    base_opts.accuracy_level = 4;
+    base_opts.accuracy_level = accuracy_level;
     base_opts.has_zero_point = has_zero_point;
     base_opts.output_abs_error = 0.1f;
     base_opts.output_rel_error = 0.02f;
@@ -636,6 +636,25 @@ TEST(MatMulNBits, WasmSimd_4b_Accuracy4) {
     }
 #endif
   }
+}
+
+TEST(MatMulNBits, WasmSimd_4b_Accuracy0) {
+  RunWasmSimdTests(/*accuracy_level*/ 0, /*M*/ 1);
+  RunWasmSimdTests(/*accuracy_level*/ 0, /*M*/ 5);
+}
+
+TEST(MatMulNBits, WasmSimd_4b_Accuracy4) {
+  RunWasmSimdTests(/*accuracy_level*/ 4, /*M*/ 5);
+}
+
+// The float compute type converts whole columns of B. With this K they would not fit in memory.
+TEST(MatMulNBits, WasmSimd_4b_Accuracy0_HugeK) {
+  const auto packed_size = [](size_t K) {
+    return MlasQNBitGemmPackQuantBDataSize(/*N*/ 1, K, QBits, /*BlkLen*/ 32, /*HasZeroPoint*/ false, SQNBIT_CompFp32,
+                                           nullptr);
+  };
+  EXPECT_EQ(packed_size(size_t{1} << 20), size_t{1} << 23);
+  EXPECT_EQ(packed_size(size_t{1} << 25), size_t{0});
 }
 
 #ifndef ORT_NO_EXCEPTIONS
