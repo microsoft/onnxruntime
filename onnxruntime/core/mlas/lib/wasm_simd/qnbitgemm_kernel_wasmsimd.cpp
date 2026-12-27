@@ -121,10 +121,8 @@ QNBitGemmPerGemmWorkspaceSize(
     }
 
     // The workspace holds the block quantized int8 copy of A. Every row is padded to whole blocks, so with a 32-bit
-    // size_t the size can overflow although A itself fits in memory. MlasQNBitGemmBatchWorkspaceSize() rounds it up to
-    // the alignment without a check, so round it up here.
-    const SafeInt<size_t> Size = SafeInt<size_t>(M) * MlasDivRoundup(K, BlkLen) * Q8BlkSize(BlkLen);
-    return (Size + Q8BlkAlignment() - 1) / Q8BlkAlignment() * Q8BlkAlignment();
+    // size_t the size can overflow although A itself fits in memory.
+    return SafeInt<size_t>(M) * MlasDivRoundup(K, BlkLen) * Q8BlkSize(BlkLen);
 }
 
 size_t

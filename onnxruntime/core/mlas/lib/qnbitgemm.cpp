@@ -255,7 +255,13 @@ QNBitGemmPerGemmWorkspaceStride(
 {
     const auto Size = QNBitGemmPerGemmWorkspaceSize(M, N, K, BlkBitWidth, BlkLen, HasZeroPoint, ComputeType, BackendKernelSelectorConfig);
     const auto Alignment = QNBitGemmPerGemmWorkspaceAlignment(BlkBitWidth, BlkLen, ComputeType);
-    return MlasDivRoundup(Size, Alignment) * Alignment;
+
+    size_t PaddedSize;
+    if (MlasAddOverflowsSizeT(Size, Alignment - 1, &PaddedSize)) {
+        MLAS_THROW_EX(std::overflow_error, "QNBitGemm per-GEMM workspace size overflow.");
+    }
+
+    return PaddedSize / Alignment * Alignment;
 }
 
 }  // namespace
@@ -292,9 +298,13 @@ MlasQNBitGemmBatchWorkspaceSize(
 
     const size_t Alignment = QNBitGemmPerGemmWorkspaceAlignment(BlkBitWidth, BlkLen, ComputeType);
 
-    const size_t WorkspaceSize = BatchN * PerGemmWorkspaceStride;
+    size_t WorkspaceSize;
+    if (MlasMultiplyOverflowsSizeT(BatchN, PerGemmWorkspaceStride, &WorkspaceSize) ||
+        MlasAddOverflowsSizeT(WorkspaceSize, Alignment - 1, &WorkspaceSize)) {
+        MLAS_THROW_EX(std::overflow_error, "QNBitGemm batch workspace size overflow.");
+    }
 
-    return WorkspaceSize + Alignment - 1;
+    return WorkspaceSize;
 }
 
 size_t MLASCALL

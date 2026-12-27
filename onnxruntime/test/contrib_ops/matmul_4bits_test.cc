@@ -641,14 +641,17 @@ TEST(MatMulNBits, WasmSimd_4b_Accuracy4) {
 #ifndef ORT_NO_EXCEPTIONS
 // size_t has 32 bits. The sizes of the quantized copy of A and of the packed B must not wrap around.
 TEST(MatMulNBits, WasmSimd_4b_BufferSizeOverflow) {
-  const auto workspace_size = [](size_t M, size_t BlkLen) {
-    return MlasQNBitGemmBatchWorkspaceSize(M, /*N*/ 1, /*K*/ 1, /*BatchN*/ 1, QBits, BlkLen,
+  const auto workspace_size = [](size_t M, size_t BlkLen, size_t BatchN = 1) {
+    return MlasQNBitGemmBatchWorkspaceSize(M, /*N*/ 1, /*K*/ 1, BatchN, QBits, BlkLen,
                                            /*HasZeroPoint*/ false, SQNBIT_CompInt8, nullptr);
   };
   EXPECT_GE(workspace_size(1, 256), size_t{256});
   EXPECT_ANY_THROW(workspace_size(size_t{1} << 24, 256));
   // 4 bytes below 4 GB, so it only overflows when it is rounded up to the alignment.
   EXPECT_ANY_THROW(workspace_size(32537631, 128));
+  // One GEMM needs a bit more than 2 GB, so two need more than 4 GB.
+  EXPECT_GT(workspace_size(8259553, 256), size_t{1} << 31);
+  EXPECT_ANY_THROW(workspace_size(8259553, 256, /*BatchN*/ 2));
 
   // One column is padded to 16, so 256 MB of weights need 4 GB.
   const auto packed_size = [](size_t K) {
