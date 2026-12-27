@@ -326,9 +326,8 @@ def _check_partitioning_for_graph(
                         is_rank_supported = False
                         break
 
-        # special-case if we can infer the rank from the length of the 'perms' Transpose attribute
-        # e.g. this works with SegmentAnything where dynamic Reshape operators result in no shape info.
-        if node.op_type == "Transpose" and len(node.attribute[0].ints) > max_rank:
+        # An explicit Transpose perm gives the rank even when a dynamic Reshape left it unknown.
+        if node.op_type == "Transpose" and node.attribute and len(node.attribute[0].ints) > max_rank:
             is_rank_supported = False
 
         is_node_supported = is_op_supported and is_input_shape_supported and is_rank_supported
