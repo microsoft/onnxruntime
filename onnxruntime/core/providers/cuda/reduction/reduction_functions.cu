@@ -28,6 +28,13 @@ constexpr auto MAX_NUM_WARPS_PER_BLOCK = 8;
 constexpr auto MAX_NUM_BLOCKS_IN_GRID_ROW = 256;
 constexpr auto MAX_NUM_GRID_ROWS = 32768;
 
+struct Log {
+  template <typename T>
+  __forceinline__ __device__ T operator()(const T& value) {
+    return _Log(value);
+  }
+};
+
 dim3 compute_block_dim(int num_cols) {
   const int x = GPU_WARP_SIZE_HOST;
   const int y = std::min(MAX_NUM_WARPS_PER_BLOCK, std::max(1, num_cols / (MAX_NUM_ELEMENTS_PER_THREAD * x)));
@@ -145,7 +152,7 @@ __device__ void reduce_all(
     // Compilation time if-else branch controlled by template argument can be
     // optimized out, so there will be no branch in real computation phase.
     if (DivideResultBySize) {
-      // Rounding to a 16-bit TOut hides the error of multiplying by the inverse, which avoids a divide per row.
+      // For a 16-bit TOut, multiply by the inverse to avoid a divide per row. This can change the last bit near a tie.
       const TBuf mean = sizeof(TOut) < sizeof(TBuf) ? result * inverse_num_elements : result / TBuf(num_elements);
       output[0] = TOut(TFinalOp()(mean));
     } else {
@@ -557,7 +564,7 @@ Status reduce_matrix_rows_mean(cudaStream_t stream, const TIn* input, TOut* outp
 template <typename TIn, typename TOut>
 Status reduce_matrix_rows_log_sum(cudaStream_t stream, const TIn* input, TOut* output, int m, int n, void* buffer,
                                   size_t buffer_size) {
-  return detail::call_reduce_matrix_rows_with_final_op<TIn, TOut, Log, false>(
+  return detail::call_reduce_matrix_rows_with_final_op<TIn, TOut, detail::Log, false>(
       stream, input, output, m, n, buffer, buffer_size);
 }
 
@@ -604,7 +611,7 @@ Status reduce_matrix_columns_mean(
 template <typename TIn, typename TOut>
 Status reduce_matrix_columns_log_sum(
     cudaStream_t stream, const TIn* input, TOut* output, int m, int n, void* buffer, size_t buffer_size) {
-  return detail::call_reduce_matrix_columns<TIn, TOut, Identity, Log, false>(
+  return detail::call_reduce_matrix_columns<TIn, TOut, Identity, detail::Log, false>(
       stream, input, output, m, n, buffer, buffer_size);
 }
 
