@@ -528,6 +528,40 @@ TEST(MatMulExecutionPlannerTest, IntelSmallKNSelectionUsesMeasuredShapeRanges) {
   EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
 }
 
+TEST(MatMulExecutionPlannerTest, IntelSmallKNPreservesSplitKAndWideOutputPaths) {
+  intel::IntelMatMulExecutionPlanner planner{intel::CreateSplitKConfig("xe-2lpg")};
+  MatMulAlgorithmSelectionParams params{};
+  params.adapter_architecture = "xe-2lpg";
+  params.a_data_type = params.b_data_type = ONNX_NAMESPACE::TensorProto_DataType_FLOAT16;
+  params.can_run_small_kn = true;
+  params.has_subgroup_capability = true;
+  params.subgroup_size = 16;
+  params.is_vec4 = true;
+
+  struct TestCase {
+    int64_t m;
+    int64_t k;
+    int64_t n;
+    MatMulAlgorithm expected;
+  };
+  constexpr TestCase cases[]{
+      {64, 1024, 24, MatMulAlgorithm::PackedSplitK},
+      {576, 128, 128, MatMulAlgorithm::SmallKN},
+      {576, 132, 128, MatMulAlgorithm::Packed},
+      {576, 128, 132, MatMulAlgorithm::Packed},
+      {576, 256, 256, MatMulAlgorithm::Packed},
+      {577, 256, 256, MatMulAlgorithm::Packed},
+      {576, 32, 512, MatMulAlgorithm::Subgroup},
+  };
+  for (const auto& test_case : cases) {
+    SCOPED_TRACE(::testing::Message() << test_case.m << 'x' << test_case.k << 'x' << test_case.n);
+    params.m = params.packed_m = test_case.m;
+    params.k = test_case.k;
+    params.n = test_case.n;
+    EXPECT_EQ(CreatePlan(planner, params).algorithm, test_case.expected);
+  }
+}
+
 TEST(MatMulExecutionPlannerTest, CommonSmallKNSelectionUsesMeasuredShapeRanges) {
   MatMulExecutionPlanner planner;
   MatMulAlgorithmSelectionParams params{};
