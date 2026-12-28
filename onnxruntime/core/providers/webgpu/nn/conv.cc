@@ -390,8 +390,8 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
     const auto& adapter_info = context.AdapterInfo();
     const uint32_t subgroup_min_size =
         context.HasFeature(wgpu::FeatureName::Subgroups) ? adapter_info.subgroupMinSize : 0u;
-    const uint32_t base_pixel_block_width = Conv2dSpatialTiledPixelBlockWidth(
-        subgroup_min_size, adapter_info.architecture, input_channels, output_channels);
+    const uint32_t base_pixel_block_width =
+        Conv2dSpatialTiledPixelBlockWidth(subgroup_min_size, adapter_info.architecture);
     uint32_t pixel_block_width = base_pixel_block_width;
     Conv2dSpatialTiledConfig spatial_config;
     ORT_RETURN_IF_NOT(GetConv2dSpatialTiledConfig(output_channels_u32, spatial_config, false,
@@ -409,7 +409,6 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
                                                 limits.maxComputeInvocationsPerWorkgroup,
                                                 limits.maxComputeWorkgroupStorageSize);
     };
-    const bool is_ampere = std::string_view{adapter_info.architecture} == "ampere";
     if (storage_buffers <= limits.maxStorageBuffersPerShaderStage &&
         fits_geometry(/*narrow=*/false, base_pixel_block_width, /*wide_tile=*/false) &&
         fits_device_limits(spatial_config)) {
@@ -425,31 +424,14 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
         return static_cast<uint64_t>(batch) * dx * dy * oc_tiles;
       };
       // Scalar-output tiles keep enough threads per workgroup with a 32-wide row on the
-      // 4-wide and Ampere paths; other adapters keep the 16-wide row.
-      if (Conv2dSpatialTiledPrefersWideScalarTile(spatial_config, pixel_block_width,
-                                                  std::string_view{adapter_info.architecture})) {
+      // 4-wide path; other adapters keep the 16-wide row.
+      if (Conv2dSpatialTiledPrefersWideScalarTile(spatial_config, pixel_block_width)) {
         Conv2dSpatialTiledConfig scalar_wide_config;
         if (GetConv2dSpatialTiledConfig(output_channels_u32, scalar_wide_config, false, pixel_block_width,
                                         /*wide_tile=*/true) &&
             fits_geometry(/*narrow=*/false, pixel_block_width, /*wide_tile=*/true) &&
             fits_device_limits(scalar_wide_config)) {
           spatial_config = scalar_wide_config;
-        }
-      }
-      // Low-parallelism vec4 dispatches on Ampere cannot hide shared weight-load latency
-      // behind other workgroups; a 4-wide block with 16-wide tiles halves those loads per
-      // output. Faster newer families regress from the extra register pressure.
-      if (is_ampere && pixel_block_width == 2 && spatial_config.output_components == 4) {
-        Conv2dSpatialTiledConfig wide_config;
-        if (GetConv2dSpatialTiledConfig(output_channels_u32, wide_config, false, 4, /*wide_tile=*/true) &&
-            fits_geometry(/*narrow=*/false, 4, /*wide_tile=*/true) &&
-            fits_device_limits(wide_config)) {
-          const uint64_t wide_workgroups = count_workgroups(wide_config);
-          if (Conv2dSpatialTiledPrefersWeightPrefetch(wide_workgroups) &&
-              wide_workgroups < count_workgroups(spatial_config)) {
-            spatial_config = wide_config;
-            pixel_block_width = 4;
-          }
         }
       }
       const uint64_t base_workgroups = count_workgroups(spatial_config);

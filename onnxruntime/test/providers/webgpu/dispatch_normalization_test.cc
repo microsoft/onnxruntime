@@ -135,36 +135,20 @@ TEST(WebGpuDispatchNormalizationTest, Conv2dSpatialTiledConfigAndDeviceLimits) {
   EXPECT_EQ(config.thread_count, 256u);
   EXPECT_EQ(config.pixel_block_width, 2u);
   // Adapters that can execute subgroups smaller than 32 threads widen the pixel block;
-  // Turing also uses 4-wide because it measures faster there. Low input or output
-  // channel counts also use 4-wide on Ampere.
-  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(8, "gen-12lp", 64, 64), 4u);
-  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(16, "gen-12lp", 64, 64), 4u);
-  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(32, "ampere", 64, 64), 2u);
-  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(64, "ampere", 64, 64), 2u);
-  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(0, "ampere", 64, 64), 2u);
-  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(32, "turing", 64, 64), 4u);
-  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(0, "turing", 64, 64), 4u);
-  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(32, "blackwell", 64, 64), 2u);
-  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(32, "ampere", 32, 64), 4u);
-  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(32, "ampere", 64, 32), 4u);
-  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(32, "ampere", 128, 32), 4u);
-  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(32, "ampere", 64, 128), 2u);
-  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(32, "blackwell", 32, 32), 2u);
-  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(32, "ampere", 32, 2), 2u);
+  // Turing also uses 4-wide because it measures faster there.
+  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(8, "gen-12lp"), 4u);
+  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(16, "gen-12lp"), 4u);
+  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(32, "ampere"), 2u);
+  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(64, "ampere"), 2u);
+  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(0, "ampere"), 2u);
+  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(32, "turing"), 4u);
+  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(0, "turing"), 4u);
+  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(32, "blackwell"), 2u);
   ASSERT_TRUE(GetConv2dSpatialTiledConfig(32, config, false, 4));
   EXPECT_EQ(config.pixel_block_width, 4u);
   EXPECT_EQ(config.pixel_threads, 16u);
   EXPECT_EQ(config.thread_count, 128u);
   EXPECT_FALSE(GetConv2dSpatialTiledConfig(32, config, false, 3));
-  // Low-parallelism vec4 dispatches pair a 4-wide block with 16-wide tiles.
-  ASSERT_TRUE(GetConv2dSpatialTiledConfig(128, config, false, 4, /*wide_tile=*/true));
-  EXPECT_TRUE(config.wide_tile);
-  EXPECT_EQ(config.output_vectors_tile, 16u);
-  EXPECT_EQ(config.tile_width, 16u);
-  EXPECT_EQ(config.patch_width, 18u);
-  EXPECT_EQ(config.pixel_threads, 16u);
-  EXPECT_EQ(config.thread_count, 256u);
-  EXPECT_TRUE(Conv2dSpatialTiledFitsGeometry(1, 64, 64, 384, 64, 64, 128, 1, 1, false, 4, true));
   ASSERT_TRUE(GetConv2dSpatialTiledConfig(256, config));
   EXPECT_EQ(config.output_channels_tile, 64u);
   EXPECT_EQ(config.output_vectors_tile, 16u);
@@ -224,27 +208,19 @@ TEST(WebGpuDispatchNormalizationTest, Conv2dSpatialTiledConfigAndDeviceLimits) {
   EXPECT_EQ(config.pixel_threads, 32u);
   EXPECT_EQ(config.thread_count, 64u);
   EXPECT_FALSE(config.wide_tile);
-  ASSERT_TRUE(GetConv2dSpatialTiledConfig(2, config, false, 2, /*wide_tile=*/true));
+  ASSERT_TRUE(GetConv2dSpatialTiledConfig(2, config, false, 4, /*wide_tile=*/true));
   EXPECT_TRUE(config.wide_tile);
   EXPECT_EQ(config.tile_width, 32u);
-  EXPECT_EQ(config.pixel_threads, 64u);
-  EXPECT_EQ(config.thread_count, 128u);
-  // Narrow replacement must preserve the wide scalar tile.
-  ASSERT_TRUE(GetConv2dSpatialTiledConfig(2, config, true, 2, /*wide_tile=*/true));
-  EXPECT_TRUE(config.wide_tile);
-  EXPECT_EQ(config.tile_width, 32u);
-  EXPECT_EQ(config.pixel_threads, 64u);
-  EXPECT_EQ(config.thread_count, 128u);
-  // Only scalar tiles with at most two output vectors use the 32-wide row.
+  EXPECT_EQ(config.pixel_threads, 32u);
+  EXPECT_EQ(config.thread_count, 64u);
+  // Only 4-wide scalar tiles with at most two output vectors use the 32-wide row.
   for (uint32_t cout = 1; cout <= 16; ++cout) {
     Conv2dSpatialTiledConfig scalar_config;
     ASSERT_TRUE(GetConv2dSpatialTiledConfig(cout, scalar_config));
     const bool expected_scalar_wide = cout <= 2;
-    EXPECT_EQ(Conv2dSpatialTiledPrefersWideScalarTile(scalar_config, 2, "ampere"), expected_scalar_wide)
+    EXPECT_EQ(Conv2dSpatialTiledPrefersWideScalarTile(scalar_config, 4), expected_scalar_wide)
         << "cout=" << cout;
-    EXPECT_EQ(Conv2dSpatialTiledPrefersWideScalarTile(scalar_config, 4, "blackwell"), expected_scalar_wide)
-        << "cout=" << cout;
-    EXPECT_FALSE(Conv2dSpatialTiledPrefersWideScalarTile(scalar_config, 2, "blackwell")) << "cout=" << cout;
+    EXPECT_FALSE(Conv2dSpatialTiledPrefersWideScalarTile(scalar_config, 2)) << "cout=" << cout;
   }
   EXPECT_FALSE(GetConv2dSpatialTiledConfig(17, config));
   EXPECT_FALSE(GetConv2dSpatialTiledConfig(24, config));
@@ -1730,13 +1706,9 @@ TEST_F(WebGpuDispatchExecutionTest, Conv2dSpatialTiledMatchesReference) {
   RunConv2dSpatialTiledCase<float>(Ep(), {1, 9, 7, 16, 96, 1, {1, 1, 1, 1}, true, ActivationKind::None, 0.0f, 0.0f, 0, false, 4});
   RunConv2dSpatialTiledCase<float>(Ep(), {1, 9, 7, 16, 32, 1, {1, 1, 1, 1}, true, ActivationKind::Relu, 0.0f, 0.0f, 0, false, 4});
   RunConv2dSpatialTiledCase<float>(Ep(), {1, 9, 7, 8, 64, 1, {1, 1, 1, 1}, true, ActivationKind::Relu, 0.0f, 0.0f, 0, false, 4});
-  // Wide-tile paths: scalar 32-wide rows (Ampere 2-wide and 4-wide scalar blocks) and
-  // 16-wide rows for low-parallelism 4-wide vec4 dispatches with partial tiles and
-  // multiple input-channel chunks.
-  RunConv2dSpatialTiledCase<float>(Ep(), {1, 11, 13, 8, 2, 1, {1, 1, 1, 1}, true, ActivationKind::None, 0.0f, 0.0f, 0, false, 2, true});
+  // Wide 32-wide scalar rows for 4-wide scalar blocks (Cout <= 2), including partial tiles.
+  RunConv2dSpatialTiledCase<float>(Ep(), {1, 11, 13, 8, 2, 1, {1, 1, 1, 1}, true, ActivationKind::None, 0.0f, 0.0f, 0, false, 4, true});
   RunConv2dSpatialTiledCase<float>(Ep(), {1, 7, 9, 4, 1, 1, {1, 1, 1, 1}, true, ActivationKind::Relu, 0.0f, 0.0f, 0, false, 4, true});
-  RunConv2dSpatialTiledCase<float>(Ep(), {1, 11, 13, 16, 64, 1, {1, 1, 1, 1}, true, ActivationKind::Relu, 0.0f, 0.0f, 0, false, 4, true});
-  RunConv2dSpatialTiledCase<float>(Ep(), {1, 9, 10, 16, 128, 1, {1, 1, 1, 1}, false, ActivationKind::None, 0.0f, 0.0f, 0, false, 4, true});
   if (supports_f16) {
     RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {1, 13, 15, 4, 32, 1, {1, 1, 1, 1}, true, ActivationKind::Relu});
     RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {2, 9, 11, 12, 64, 1, {1, 1, 1, 1}, true, ActivationKind::Gelu});
@@ -1747,10 +1719,8 @@ TEST_F(WebGpuDispatchExecutionTest, Conv2dSpatialTiledMatchesReference) {
     RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {1, 7, 9, 4, 1, 1, {1, 1, 1, 1}, true, ActivationKind::Relu, 0.0f, 0.0f, 0, false, 4});
     RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {1, 9, 7, 16, 96, 1, {1, 1, 1, 1}, true, ActivationKind::None, 0.0f, 0.0f, 0, false, 4});
     RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {1, 9, 7, 8, 64, 1, {1, 1, 1, 1}, true, ActivationKind::Relu, 0.0f, 0.0f, 0, false, 4});
-    RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {1, 11, 13, 8, 2, 1, {1, 1, 1, 1}, true, ActivationKind::None, 0.0f, 0.0f, 0, false, 2, true});
+    RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {1, 11, 13, 8, 2, 1, {1, 1, 1, 1}, true, ActivationKind::None, 0.0f, 0.0f, 0, false, 4, true});
     RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {1, 7, 9, 4, 1, 1, {1, 1, 1, 1}, true, ActivationKind::Relu, 0.0f, 0.0f, 0, false, 4, true});
-    RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {1, 11, 13, 16, 64, 1, {1, 1, 1, 1}, true, ActivationKind::Relu, 0.0f, 0.0f, 0, false, 4, true});
-    RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {1, 9, 10, 16, 128, 1, {1, 1, 1, 1}, false, ActivationKind::None, 0.0f, 0.0f, 0, false, 4, true});
   }
 }
 

@@ -42,17 +42,15 @@ bool GetConv2dSpatialTiledConfig(uint32_t output_channels,
 
 // Pixel-block width for a thread along the tile width: 4-wide halves the per-tile pixel
 // threads (16x8: 32 -> 16; 8x8: 16 -> 8) and total threads. Selected for small-subgroup
-// adapters, for Turing, and for low input/output channel counts on Ampere, which measure
-// faster at 4-wide while larger-channel shapes on newer NVIDIA families regress.
-uint32_t Conv2dSpatialTiledPixelBlockWidth(uint32_t subgroup_min_size, std::string_view architecture,
-                                           int64_t input_channels, int64_t output_channels);
+// adapters and for Turing, which measure faster at 4-wide while newer NVIDIA families
+// regress.
+uint32_t Conv2dSpatialTiledPixelBlockWidth(uint32_t subgroup_min_size, std::string_view architecture);
 
 // Whether a scalar-output config should use the 32-wide tile row instead of its default
-// row width. Only scalar tiles with at most two output vectors benefit, and only on the
-// 4-wide and Ampere paths.
+// row width. The 4-wide pixel block halves the scalar row threads, so at most two output
+// vectors restore the row width with a 32-wide tile.
 bool Conv2dSpatialTiledPrefersWideScalarTile(const Conv2dSpatialTiledConfig& config,
-                                             uint32_t pixel_block_width,
-                                             std::string_view architecture);
+                                             uint32_t pixel_block_width);
 
 bool CanApplyConv2dSpatialTiled(bool is_channels_last, int64_t group, MLDataType data_type,
                                 int64_t kernel_height, int64_t kernel_width,
