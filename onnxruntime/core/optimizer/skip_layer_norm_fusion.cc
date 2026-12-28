@@ -161,9 +161,9 @@ After fusion:
           \    /
     SkipLayerNormalization
 
-SimplifiedLayerNormalization is fused into SkipSimplifiedLayerNormalization in the same way, except that DML and JS only
-support Format 3. In pre-norm models the sum is also the residual input of the next layer, so Add1 may have other
-consumers; they are rewired to the input_skip_bias_sum output (output 3) of SkipSimplifiedLayerNormalization.
+SimplifiedLayerNormalization is fused into SkipSimplifiedLayerNormalization in the same way, except that only Format 3
+is matched. In pre-norm models the sum is also the residual input of the next layer, so Add1 may have other consumers;
+they are rewired to the input_skip_bias_sum output (output 3) of SkipSimplifiedLayerNormalization.
 
 Note: This fusion doesn't consider the following case:
       [Sub1]   [Sub2]
@@ -223,16 +223,15 @@ Status SkipLayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_le
     Node* p_add2 = nullptr;
     Format matched_format = Format::None;
     ProviderType provider_type = ln_node.GetExecutionProviderType();
-    // The DML and JS kernels do not read SkipSimplifiedLayerNormalization's bias from input 3.
-    const bool allow_bias_fusion =
-        !is_simplified || (provider_type != kDmlExecutionProvider && provider_type != kJsExecutionProvider);
 
     // The matcher paths are passed inline via FindPath's std::initializer_list overload. Their
     // backing arrays are stack temporaries, so they stay clear of the GCC 15 -Wfree-nonheap-object
     // false positive that fired on the equivalent local std::vector's heap-buffer destructor.
     std::vector<const Node::EdgeEnd*> edges;
+    // Formats 1 and 2 fold a bias Add. The fused kernels add the bias to input + skip, which rounds differently from
+    // adding it to one of them first, so SimplifiedLayerNormalization leaves that Add in place.
     // Format 1
-    if (allow_bias_fusion &&
+    if (!is_simplified &&
         graph_utils::FindPath(ln_node, true,
                               {{0, 0, "Add", {7, 13, 14}, kOnnxDomain},
                                {0, 0, "Add", {7, 13, 14}, kOnnxDomain}},
@@ -248,7 +247,7 @@ Status SkipLayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_le
       }
     }
 
-    if (allow_bias_fusion && matched_format == Format::None) {
+    if (!is_simplified && matched_format == Format::None) {
       // Format 2
       if (graph_utils::FindPath(ln_node, true,
                                 {{0, 0, "Add", {7, 13, 14}, kOnnxDomain},
