@@ -1231,9 +1231,16 @@ value through memory. The results are the same bits:
 - the quantizers write the INT8 copies in MMA fragment order, so a pipeline stage
   (64 K values) is two bulk copies and a fragment is one shared-memory load;
 - the tiles and their K steps are one sequence that is cut into equal ranges, one
-  per SM. A tile that spans several SMs passes its sums on; as they are exact, the
-  cut cannot change a result. Small outputs share tiles between SMs the same way.
+  per SM. As the sums are exact, the cut cannot change a result. The blocks of a
+  tile add their sums in the order in which they arrive, and the last one writes
+  the output, so no block waits for one that has not started. Small outputs share
+  tiles between SMs the same way.
 - NaN and infinite rows or columns are computed from the unquantized operands.
+
+The kernel belongs to the native SM 12.x sources. Builds without native code for the
+device keep the cuBLAS route: for example a build for `120-real` on SM 12.1, or MSVC
+with CUDA 13 and without `onnxruntime_USE_FP4_QMOE`. INT4 weights then keep CUTLASS.
+`ORT_FPA_INTB_DEBUG=1` prints which kernel ran.
 
 | RTX 5090, BF16, block 32, `M` x `N` x `K` | cuBLAS route | fused | |
 |---|---:|---:|---:|

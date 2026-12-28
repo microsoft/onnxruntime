@@ -13,6 +13,7 @@
 #include "contrib_ops/cuda/llm/fpA_intB_gemv/int8_dequant.cuh"
 #include "core/common/common.h"
 #include "core/providers/cuda/cuda_common.h"
+#include "core/providers/cuda/cuda_per_device_flag.h"
 
 namespace onnxruntime::llm::kernels::w8a8_prefill {
 namespace {
@@ -67,7 +68,7 @@ struct KernelArgs {
   int8_t* weights_i8;
   float* column_scales;
   int32_t* partial_sums;
-  int* flags;
+  int* hand_overs;  // per block and warp, for the tile that starts in the block: K steps claimed, K steps stored
   int num_rows;
   int n;
   int k;
@@ -328,8 +329,8 @@ __global__ void __launch_bounds__(kQuantizeThreads) QuantizeRowsKernel(KernelArg
     }
   }
   if (blockIdx.x == 0) {
-    for (int i = static_cast<int>(threadIdx.x); i < args.num_blocks * kWarps; i += kQuantizeThreads) {
-      args.flags[i] = 0;
+    for (int i = static_cast<int>(threadIdx.x); i < args.num_blocks * kWarps * 2; i += kQuantizeThreads) {
+      args.hand_overs[i] = 0;
     }
   }
   // The weights are quantized by the grid before this one, which may still run. The multiplication waits for this grid
@@ -371,8 +372,8 @@ __device__ __forceinline__ void MultiplyAccumulate(int (&accumulators)[4], const
 
 __device__ __forceinline__ uint4 LoadShared16(uint32_t address) {
   uint4 value;
-  asm("ld.shared.v4.b32 {%0, %1, %2, %3}, [%4];"
-      : "=r"(value.x), "=r"(value.y), "=r"(value.z), "=r"(value.w) : "r"(address));
+  asm volatile("ld.shared.v4.b32 {%0, %1, %2, %3}, [%4];"
+               : "=r"(value.x), "=r"(value.y), "=r"(value.z), "=r"(value.w) : "r"(address));
   return value;
 }
 
@@ -393,17 +394,13 @@ struct Segment {
   int column_tile;
   int first_step;
   int end_step;
-  bool owns_end;    // the last K step of the tile is in this segment, which then writes the output
-  bool owns_begin;  // the first K step is in this segment; otherwise the block before this one has the missing sums
 };
 
-// The tiles x K steps are one sequence that is cut into num_blocks equal ranges, so all SMs finish together. The sums
-// of a tile that spans several blocks go from one to the next and the last one writes the output. INT32 sums are exact,
-// so the cuts do not change a bit. A block starts with the tile that the next block continues and ends with the one
-// that the block before it started: every wait is for the first tile of a block with a lower index, which cannot
-// deadlock however few blocks are resident. If the column index runs fastest, blocks of different row tiles tend to
-// read the same weights at the same time, which a small L2 cache needs; otherwise a block keeps its weights for as many
-// tiles as it can.
+// The tiles x K steps are one sequence that is cut into num_blocks equal ranges, so all SMs finish together. INT32 sums
+// are exact, so the cuts do not change a bit. A block starts with the tile that the next block continues and ends with
+// the one that the block before it started, so the sums of a cut tile are usually complete when its last block needs them
+// (see AddOtherBlocks). If the column index runs fastest, blocks of different row tiles tend to read the same weights at
+// the same time, which a small L2 cache needs; otherwise a block keeps its weights for as many tiles as it can.
 struct Schedule {
   int steps;
   bool columns_first;
@@ -413,6 +410,7 @@ struct Schedule {
   int end_tile;
   int end_tile_step;
   int num_segments;
+  int first_tile_block;  // the block with the first K step of first_tile
 
   __device__ __forceinline__ Schedule(const KernelArgs& args, int block) {
     steps = args.k / kStepValues;
@@ -428,6 +426,14 @@ struct Schedule {
     end_tile = end / steps;
     end_tile_step = end - end_tile * steps;
     num_segments = end_tile - first_tile + (end_tile_step != 0 ? 1 : 0);
+    // Only a sequence of single K steps (grain 1) cuts tiles. The last block that starts at or before step s is the
+    // largest one below (s + 1) * num_blocks / total.
+    first_tile_block = first_tile_step == 0
+                           ? block
+                           : static_cast<int>(((static_cast<int64_t>(first_tile) * steps + 1) * args.num_blocks +
+                                               total - 1) /
+                                              total) -
+                                 1;
   }
   __device__ __forceinline__ Segment operator[](int index) const {
     // The tile cut at the end of the range goes first and the one cut at its begin last.
@@ -448,8 +454,6 @@ struct Schedule {
     segment.column_tile = columns_first ? position : line;
     segment.first_step = tile == first_tile ? first_tile_step : 0;
     segment.end_step = tile == end_tile ? end_tile_step : steps;
-    segment.owns_begin = segment.first_step == 0;
-    segment.owns_end = segment.end_step == steps;
     return segment;
   }
 };
@@ -471,8 +475,8 @@ struct Loader {
     if (issued >= kStages) {
       BarrierWait(full + kStages * 8, (issued / kStages - 1) & 1);
     }
-    // The scales arrive with the last K step of a tile.
-    const bool last = step + 1 == segment.end_step && segment.owns_end;
+    // The scales arrive with the last K step: any block of a tile can be the one that writes its output.
+    const bool last = step + 1 == segment.end_step;
     BarrierExpectBytes(full, last ? kStageBytes : kColumnScaleOffset);
     const uint32_t target = shared + slot * kStageBytes;
     if (last) {
@@ -547,6 +551,57 @@ __device__ __noinline__ void StoreNonFinite(const KernelArgs& args, int row, int
   }
 }
 
+using TileSums = int[kWarpRows / 16][kWarpColumns / 8][4];
+
+// Completes the sums of a warp for a tile that several blocks share. The blocks get here in any order. Each one claims its
+// K steps, adds the sums of those that claimed before it, and stores the result for the next one, until the last one has
+// all of them and returns true. A block waits only for blocks that have claimed the tile, which therefore run already, so
+// this cannot deadlock in whatever order and however few at a time the blocks are scheduled.
+__device__ __forceinline__ bool AddOtherBlocks(const KernelArgs& args, TileSums& sums, int first_block, int own_steps,
+                                               int all_steps, int warp, int lane) {
+  const int slot = first_block * kWarps + warp;
+  int* claimed = args.hand_overs + 2 * slot;
+  int* stored = claimed + 1;
+  int before = lane == 0 ? atomicAdd(claimed, own_steps) : 0;
+  before = __shfl_sync(0xFFFFFFFFu, before, 0);
+  int4* memory = reinterpret_cast<int4*>(args.partial_sums) + static_cast<size_t>(slot) * kAccumulators * 8 + lane;
+  if (before > 0) {
+    int available;
+    do {
+      asm volatile("ld.global.acquire.gpu.u32 %0, [%1];" : "=r"(available) : "l"(stored) : "memory");
+    } while (available != before);
+#pragma unroll
+    for (int m = 0; m < kWarpRows / 16; ++m) {
+#pragma unroll
+      for (int c = 0; c < kWarpColumns / 8; ++c) {
+        const int4 other = memory[(m * (kWarpColumns / 8) + c) * 32];
+        sums[m][c][0] += other.x;
+        sums[m][c][1] += other.y;
+        sums[m][c][2] += other.z;
+        sums[m][c][3] += other.w;
+      }
+    }
+  }
+  if (before + own_steps == all_steps) {
+    return true;
+  }
+  __syncwarp();  // every lane has read the sums that this overwrites
+#pragma unroll
+  for (int m = 0; m < kWarpRows / 16; ++m) {
+#pragma unroll
+    for (int c = 0; c < kWarpColumns / 8; ++c) {
+      memory[(m * (kWarpColumns / 8) + c) * 32] =
+          make_int4(sums[m][c][0], sums[m][c][1], sums[m][c][2], sums[m][c][3]);
+    }
+  }
+  asm volatile("fence.acq_rel.gpu;" ::: "memory");
+  __syncwarp();
+  if (lane == 0) {
+    asm volatile("st.global.release.gpu.u32 [%0], %1;" : : "l"(stored), "r"(before + own_steps) : "memory");
+  }
+  return false;
+}
+
 // One block per SM. Every warp computes its 64 x 64 part of a tile from shared memory at its own pace: a stage only
 // waits for its copies, and is refilled when the last warp has left it.
 template <typename T, int Bits>
@@ -589,7 +644,7 @@ __global__ void __launch_bounds__(kThreads, 1) MultiplyKernel(KernelArgs args) {
     const int first_row = segment.row_tile * kTileRows + warp_row;
     const int first_column = segment.column_tile * kTileColumns + warp_column;
     const bool active = first_row < args.num_rows && first_column < args.n;
-    int sums[kWarpRows / 16][kWarpColumns / 8][4];
+    TileSums sums;
 #pragma unroll
     for (int m = 0; m < kWarpRows / 16; ++m) {
 #pragma unroll
@@ -653,43 +708,12 @@ __global__ void __launch_bounds__(kThreads, 1) MultiplyKernel(KernelArgs args) {
     if (!active) {
       continue;
     }
-    if (!segment.owns_begin) {
-      const int* flag = args.flags + (blockIdx.x - 1) * kWarps + warp;
-      int ready;
-      do {
-        asm volatile("ld.global.acquire.gpu.u32 %0, [%1];" : "=r"(ready) : "l"(flag) : "memory");
-      } while (ready == 0);
-      const int4* source = reinterpret_cast<const int4*>(args.partial_sums) +
-                           (static_cast<size_t>(blockIdx.x - 1) * kWarps + warp) * kAccumulators * 8 + lane;
-#pragma unroll
-      for (int m = 0; m < kWarpRows / 16; ++m) {
-#pragma unroll
-        for (int c = 0; c < kWarpColumns / 8; ++c) {
-          const int4 other = source[(m * (kWarpColumns / 8) + c) * 32];
-          sums[m][c][0] += other.x;
-          sums[m][c][1] += other.y;
-          sums[m][c][2] += other.z;
-          sums[m][c][3] += other.w;
-        }
+    const int own_steps = segment.end_step - segment.first_step;
+    if (own_steps != schedule.steps) {
+      const int first_block = segment.first_step == 0 ? static_cast<int>(blockIdx.x) : schedule.first_tile_block;
+      if (!AddOtherBlocks(args, sums, first_block, own_steps, schedule.steps, warp, lane)) {
+        continue;
       }
-    }
-    if (!segment.owns_end) {
-      int4* target = reinterpret_cast<int4*>(args.partial_sums) +
-                     (static_cast<size_t>(blockIdx.x) * kWarps + warp) * kAccumulators * 8 + lane;
-#pragma unroll
-      for (int m = 0; m < kWarpRows / 16; ++m) {
-#pragma unroll
-        for (int c = 0; c < kWarpColumns / 8; ++c) {
-          target[(m * (kWarpColumns / 8) + c) * 32] =
-              make_int4(sums[m][c][0], sums[m][c][1], sums[m][c][2], sums[m][c][3]);
-        }
-      }
-      asm volatile("fence.acq_rel.gpu;" ::: "memory");
-      __syncwarp();
-      if (lane == 0) {
-        asm volatile("st.global.release.gpu.u32 [%0], 1;" : : "l"(args.flags + blockIdx.x * kWarps + warp) : "memory");
-      }
-      continue;
     }
 
     // A lane has two columns of each of the 8 x 8 tiles of its rows. The four lanes of a row exchange them so that each
@@ -750,7 +774,7 @@ struct Layout {
   size_t weights_i8;
   size_t column_scales;
   size_t partial_sums;
-  size_t flags;
+  size_t hand_overs;
   size_t total;
 };
 
@@ -763,8 +787,8 @@ Layout GetLayout(int num_rows, int n, int k, int num_blocks) {
   layout.weights_i8 = layout.row_scales + Align(rows * sizeof(float));
   layout.column_scales = layout.weights_i8 + Align(columns * k);
   layout.partial_sums = layout.column_scales + Align(columns * sizeof(float));
-  layout.flags = layout.partial_sums + Align(static_cast<size_t>(num_blocks) * kPartialBytes);
-  layout.total = layout.flags + Align(static_cast<size_t>(num_blocks) * kWarps * sizeof(int));
+  layout.hand_overs = layout.partial_sums + Align(static_cast<size_t>(num_blocks) * kPartialBytes);
+  layout.total = layout.hand_overs + Align(static_cast<size_t>(num_blocks) * kWarps * 2 * sizeof(int));
   return layout;
 }
 
@@ -850,6 +874,12 @@ bool IsSupported(int n, int k, int block_size) {
          k % block_size == 0;
 }
 
+bool IsAvailable() {
+  static onnxruntime::cuda::CudaPerDeviceFlag available;
+  return available.Get(
+      [](int /*device*/) { return onnxruntime::cuda::KernelImagesAtLeast(120, MultiplyKernel<__nv_bfloat16, 8>); });
+}
+
 size_t GetWorkspaceSize(int64_t num_rows, int n, int k, int num_sms, bool integrated) {
   const int64_t rows = std::min<int64_t>(num_rows, GetMaxRowsPerLaunch(k, integrated));
   return GetLayout(static_cast<int>(rows), n, k, num_sms).total;
@@ -869,7 +899,7 @@ void Launch(const Params& params, void* workspace, int num_sms, bool integrated,
   args.weights_i8 = reinterpret_cast<int8_t*>(base + layout.weights_i8);
   args.column_scales = reinterpret_cast<float*>(base + layout.column_scales);
   args.partial_sums = reinterpret_cast<int32_t*>(base + layout.partial_sums);
-  args.flags = reinterpret_cast<int*>(base + layout.flags);
+  args.hand_overs = reinterpret_cast<int*>(base + layout.hand_overs);
   args.num_rows = params.num_rows;
   args.n = params.n;
   args.k = params.k;

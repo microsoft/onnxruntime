@@ -28,5 +28,8 @@ namespace test {
 // from OpKernel). See the definition in matmul_nbits_workspace_test.cc.
 size_t GetMatMulNBitsLastComputeWorkspaceBytes(const OpKernel* kernel);
 
+// contrib::cuda::HasFusedW8A8Kernel: whether the provider has the SM 12.x kernel of the W8A8 route for the device.
+bool HasFusedW8A8Kernel(int device_sm);
+
 }  // namespace test
 }  // namespace onnxruntime

@@ -1618,8 +1618,8 @@ TEST(MatMulNBitsWorkspace, W8A8ScratchAgreementAcrossLevels) {
 
 // On SM 12.x the W8A8 route runs in one kernel whose scratch is the INT8 copies and 128 KiB of partial sums per SM.
 TEST(MatMulNBitsWorkspace, FusedW8A8ScratchAgreementAcrossLevels) {
-  if (CudaDeviceComputeCapabilityOrNegative() < 120) {
-    GTEST_SKIP() << "The fused W8A8 prefill kernel requires SM 12.x";
+  if (!HasFusedW8A8Kernel(CudaDeviceComputeCapabilityOrNegative())) {
+    GTEST_SKIP() << "Requires an SM 12.x device and a build with the fused W8A8 prefill kernel for it";
   }
 
   constexpr int64_t kRows = 512;

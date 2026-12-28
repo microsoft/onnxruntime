@@ -160,6 +160,7 @@ inline bool IsValidW8A8PrefillOption(const std::string& option) {
 constexpr const char* kW8A8FusedEnvVar = "ORT_FPA_INTB_W8A8_FUSED";
 // Not inline: the kernel only exists in builds with ORT_ENABLE_BLOCKQUANT_SM120, which not every target that includes this
 // header defines.
+bool HasFusedW8A8Kernel(int device_sm);  // of the current device
 bool UseFusedW8A8(int device_sm, int64_t n, int64_t k, int64_t block_size);
 
 // Returns the minimum M of the W8A8 route for nodes whose attributes and device can take it, else 0. Shared by

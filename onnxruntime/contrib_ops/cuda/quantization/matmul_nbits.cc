@@ -54,13 +54,21 @@ namespace cuda {
 using namespace onnxruntime::cuda;
 
 #if USE_FPA_INTB_GEMM
+bool HasFusedW8A8Kernel([[maybe_unused]] int device_sm) {
+#if defined(ORT_ENABLE_BLOCKQUANT_SM120)
+  return device_sm / 10 == 12 && onnxruntime::llm::kernels::w8a8_prefill::IsAvailable();
+#else
+  return false;
+#endif
+}
+
 bool UseFusedW8A8([[maybe_unused]] int device_sm, [[maybe_unused]] int64_t n, [[maybe_unused]] int64_t k,
                   [[maybe_unused]] int64_t block_size) {
 #if defined(ORT_ENABLE_BLOCKQUANT_SM120)
-  return device_sm >= 120 && n <= std::numeric_limits<int>::max() && k <= std::numeric_limits<int>::max() &&
+  return n <= std::numeric_limits<int>::max() && k <= std::numeric_limits<int>::max() &&
          onnxruntime::llm::kernels::w8a8_prefill::IsSupported(static_cast<int>(n), static_cast<int>(k),
                                                               static_cast<int>(block_size)) &&
-         ParseEnvironmentVariableWithDefault<int>(kW8A8FusedEnvVar, 1) != 0;
+         ParseEnvironmentVariableWithDefault<int>(kW8A8FusedEnvVar, 1) != 0 && HasFusedW8A8Kernel(device_sm);
 #else
   return false;
 #endif
@@ -1896,7 +1904,9 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
             last_compute_workspace_bytes_.store(total_scratch, std::memory_order_relaxed);
             if (fpA_intB_debug) {
               std::cout << "[fpA_intB_debug] M=" << m << " N=" << n << " K=" << k << " nbits=" << nbits_
-                        << " block_size=" << block_size_ << " kernel=w8a8_int8_tc" << std::endl;
+                        << " block_size=" << block_size_ << " kernel=w8a8_int8_tc"
+                        << (sm_ / 10 == 12 && !HasFusedW8A8Kernel(sm_) ? " (no fused kernel in this build)" : "")
+                        << std::endl;
             }
             const int32_t i1 = 1;
             const int32_t i0 = 0;

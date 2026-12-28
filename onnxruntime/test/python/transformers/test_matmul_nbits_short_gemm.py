@@ -434,9 +434,11 @@ def _w8a8_worker(cases, default_min_m=False):
 
 W8A8_FUSED_ENV = "ORT_FPA_INTB_W8A8_FUSED"
 W8A8_FUSED_RECEIPT = f"{W8A8_RECEIPT} fused"
-# (N, K, rows). Partial tiles of 256 rows x 128 columns, tiles that several thread blocks share, and more rows than one
-# launch takes for K = 4096.
+W8A8_NOT_FUSED_RECEIPT = "no fused kernel in this build"
+# (N, K, rows). Partial tiles of 256 rows x 128 columns, tiles that two or many thread blocks share, and more rows than
+# one launch takes for K = 4096.
 W8A8_FUSED_SHAPES = (
+    (128, 8192, (64, 256, 600)),
     (320, 512, (64, 700, 4099)),
     (2048, 4096, (512, 8200)),
     (12352, 2048, (1500,)),
@@ -446,7 +448,7 @@ W8A8_FUSED_SHAPES = (
 def _w8a8_fused_worker():
     """The fused kernel of SM 12.x has the result bits of the cuBLAS route, for 8-bit and for 4-bit weights."""
     target = _cuda_target()
-    if target is None or torch.cuda.get_device_capability()[0] != 12:
+    if target is None or not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12:
         print("SKIP", flush=True)
         return
     rng = np.random.default_rng(20261223)
@@ -504,6 +506,8 @@ class TestMatMulNBitsW8A8Prefill(unittest.TestCase):
         if "SKIP" in result.stdout.splitlines():
             self.skipTest("requires an SM 12.x CUDA device")
         self.assertIn("DONE", result.stdout)
+        if W8A8_NOT_FUSED_RECEIPT in result.stdout:
+            self.skipTest("the build has no fused W8A8 kernel for this device")
         cases = result.stdout.split("CASE ")[1:]
         self.assertEqual(len(cases), 4 * len(W8A8_FUSED_SHAPES) + 1)
         for case, (_, _, rows) in zip(cases[:-1], [s for s in W8A8_FUSED_SHAPES for _ in range(4)], strict=True):
