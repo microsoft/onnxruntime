@@ -570,7 +570,7 @@ TEST_F(WebGpuMatMulGemvTest, PointwiseConvWithNchwBiasFallsBack) {
   }
 }
 
-TEST_F(WebGpuMatMulGemvTest, PointwiseTilingHandlesPartialRowsAndColumns) {
+TEST_F(WebGpuMatMulGemvTest, SmallKNTilingHandlesPartialRowsAndColumns) {
   constexpr int64_t M = 145;
   constexpr int64_t K = 24;
   constexpr int64_t N = 36;
@@ -586,7 +586,7 @@ TEST_F(WebGpuMatMulGemvTest, PointwiseTilingHandlesPartialRowsAndColumns) {
     }
   }
   WebGpuExecutionProviderTestOptions options{};
-  options.forced_matmul_algorithm = webgpu::MatMulAlgorithm::Pointwise;
+  options.forced_matmul_algorithm = webgpu::MatMulAlgorithm::SmallKN;
   auto ep = WebGpuExecutionProviderWithTestOptions(options);
   ASSERT_NE(ep, nullptr);
   SessionOptions session_options;
@@ -597,6 +597,34 @@ TEST_F(WebGpuMatMulGemvTest, PointwiseTilingHandlesPartialRowsAndColumns) {
   test.AddInput<MLFloat16>("W", {N, K, 1, 1}, w, true);
   test.AddInput<MLFloat16>("B", {N}, bias, true);
   test.AddOutput<MLFloat16>("Y", {1, M, 1, N}, expected);
+  test.Config(session_options).ConfigEp(std::move(ep)).RunWithConfig();
+}
+
+TEST_F(WebGpuMatMulGemvTest, SmallKNAcceptsMatMulWithFoldedRows) {
+  constexpr int64_t kBatch = 3;
+  constexpr int64_t M = 25;
+  constexpr int64_t K = 24;
+  constexpr int64_t N = 36;
+  std::vector<MLFloat16> a(kBatch * M * K), b(K * N), expected(kBatch * M * N);
+  for (int64_t row = 0; row < kBatch * M; ++row) {
+    a[row * K] = MLFloat16{static_cast<float>(row % 17 - 8) * 0.125f};
+  }
+  for (int64_t n = 0; n < N; ++n) {
+    b[n] = MLFloat16{static_cast<float>(n % 5 - 2) * 0.25f};
+    for (int64_t row = 0; row < kBatch * M; ++row) {
+      expected[row * N + n] = MLFloat16{a[row * K].ToFloat() * b[n].ToFloat()};
+    }
+  }
+  WebGpuExecutionProviderTestOptions options{};
+  options.forced_matmul_algorithm = webgpu::MatMulAlgorithm::SmallKN;
+  auto ep = WebGpuExecutionProviderWithTestOptions(options);
+  ASSERT_NE(ep, nullptr);
+  SessionOptions session_options;
+  ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  OpTester test("MatMul", 14);
+  test.AddInput<MLFloat16>("A", {kBatch, M, K}, a);
+  test.AddInput<MLFloat16>("B", {K, N}, b);
+  test.AddOutput<MLFloat16>("Y", {kBatch, M, N}, expected);
   test.Config(session_options).ConfigEp(std::move(ep)).RunWithConfig();
 }
 

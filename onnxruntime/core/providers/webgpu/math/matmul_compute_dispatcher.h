@@ -52,8 +52,7 @@ class MatMulComputeDispatcher {
                  const std::vector<const Tensor*>& inputs,
                  Tensor* output,
                  bool is_channels_last,
-                 bool b_is_constant = false,
-                 bool is_pointwise_conv = false);
+                 bool b_is_constant = false);
 
  private:
   void Initialize(const ComputeContextBase& context);

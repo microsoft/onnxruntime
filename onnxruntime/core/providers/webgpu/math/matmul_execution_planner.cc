@@ -56,8 +56,8 @@ bool IsMatMulAlgorithmConfigurationCompatible(const MatMulExecutionPlan& plan) {
       return std::holds_alternative<MatMulSubgroupMatrixConfiguration>(plan.configuration);
     case MatMulAlgorithm::Gemv:
       return std::holds_alternative<MatMulGemvConfiguration>(plan.configuration);
-    case MatMulAlgorithm::Pointwise:
-      return std::holds_alternative<MatMulPointwiseConfiguration>(plan.configuration);
+    case MatMulAlgorithm::SmallKN:
+      return std::holds_alternative<MatMulSmallKNConfiguration>(plan.configuration);
     case MatMulAlgorithm::Naive:
       return std::holds_alternative<MatMulNaiveConfiguration>(plan.configuration);
     case MatMulAlgorithm::Subgroup:
@@ -174,6 +174,11 @@ MatMulAlgorithm MatMulExecutionPlanner::SelectCommonAlgorithm(
   if (params.can_use_subgroup_matrix) {
     return MatMulAlgorithm::SubgroupMatrix;
   }
+  // This range for direct weight loads was measured on Intel, NVIDIA, Adreno, and Apple GPUs.
+  if (params.can_run_small_kn && params.packed_m >= 64 && params.packed_m <= 576 &&
+      params.k >= 16 && params.k <= 24 && params.n >= 20 && params.n <= 24) {
+    return MatMulAlgorithm::SmallKN;
+  }
   if (ShouldUseGemv(params)) {
     return MatMulAlgorithm::Gemv;
   }
@@ -194,8 +199,8 @@ MatMulAlgorithmConfiguration MatMulExecutionPlanner::SelectCommonConfiguration(
       return MatMulSubgroupMatrixConfiguration{};
     case MatMulAlgorithm::Gemv:
       return MatMulGemvConfiguration{};
-    case MatMulAlgorithm::Pointwise:
-      return MatMulPointwiseConfiguration{};
+    case MatMulAlgorithm::SmallKN:
+      return MatMulSmallKNConfiguration{};
     case MatMulAlgorithm::Naive:
       return MatMulNaiveConfiguration{};
     case MatMulAlgorithm::Subgroup:
@@ -234,9 +239,9 @@ Status MatMulExecutionPlanner::ValidateExecutionPlan(
                             IsUint32Dimension(params.k),
                         "MatMul algorithm gemv does not support these inputs or this device.");
       break;
-    case MatMulAlgorithm::Pointwise:
-      ORT_RETURN_IF_NOT(params.can_run_pointwise,
-                        "MatMul algorithm pointwise does not support these inputs or this device.");
+    case MatMulAlgorithm::SmallKN:
+      ORT_RETURN_IF_NOT(params.can_run_small_kn,
+                        "MatMul algorithm small_kn does not support these inputs or this device.");
       break;
     case MatMulAlgorithm::Naive:
       ORT_RETURN_IF_NOT(IsMatMulNaiveOutputSizeValid(params),

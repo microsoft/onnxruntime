@@ -31,7 +31,7 @@ struct MatMulAlgorithmSelectionParams {
   bool use_f32_accumulation = false;
   bool can_use_subgroup_matrix = false;
   bool can_run_gemv = false;
-  bool can_run_pointwise = false;
+  bool can_run_small_kn = false;
   bool has_subgroup_capability = false;
   uint32_t subgroup_size = 0;
   bool is_vec4 = false;
@@ -44,7 +44,7 @@ struct MatMulAlgorithmSelectionParams {
 // Algorithm-specific tuning selected together with the implementation.
 struct MatMulSubgroupMatrixConfiguration {};
 struct MatMulGemvConfiguration {};
-struct MatMulPointwiseConfiguration {};
+struct MatMulSmallKNConfiguration {};
 struct MatMulNaiveConfiguration {};
 struct MatMulSubgroupConfiguration {
   uint32_t subgroup_size = 0;
@@ -71,7 +71,7 @@ using MatMulAlgorithmConfiguration =
     std::variant<MatMulSubgroupMatrixConfiguration,
                  MatMulGemvConfiguration,
                  MatMulNaiveConfiguration,
-                 MatMulPointwiseConfiguration,
+                 MatMulSmallKNConfiguration,
                  MatMulSubgroupConfiguration,
                  MatMulPackedConfiguration>;
 

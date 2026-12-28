@@ -7,7 +7,7 @@
 
 #include "core/common/inlined_containers.h"
 #include "core/providers/cpu/tensor/utils.h"
-#include "core/providers/webgpu/math/matmul_pointwise.h"
+#include "core/providers/webgpu/math/matmul_small_kn.h"
 #include "core/providers/webgpu/shader_helper.h"
 #include "core/providers/webgpu/webgpu_supported_types.h"
 #include "core/providers/webgpu/nn/fuse_utils.h"
@@ -321,16 +321,16 @@ static Status ApplyMatMulGemv(ComputeContext& context,
   return context.RunProgram(program);
 }
 
-static Status ApplyMatMulPointwise(ComputeContext& context,
-                                   const Activation& activation, const std::vector<const Tensor*>& inputs,
-                                   Tensor* output, uint32_t m, uint32_t k, uint32_t n) {
+static Status ApplyMatMulSmallKN(ComputeContext& context,
+                                 const Activation& activation, const std::vector<const Tensor*>& inputs,
+                                 Tensor* output, uint32_t m, uint32_t k, uint32_t n) {
   const auto columns = n / 4;
   const uint32_t column_tile = std::min(columns, 8u);
   constexpr uint32_t workgroup_size = 32;
   const uint32_t rows_per_group = workgroup_size / column_tile;
   const bool full_rows = m % rows_per_group == 0;
   const bool has_bias = inputs.size() > 2;
-  MatMulPointwiseProgram program{activation, has_bias, k, n, column_tile, full_rows};
+  MatMulSmallKNProgram program{activation, has_bias, k, n, column_tile, full_rows};
   program.CacheHint(activation.CacheKey(), has_bias, k, n, full_rows)
       .AddInputs({{inputs[0], ProgramTensorMetadataDependency::Type, ProgramInput::Flatten, 4},
                   {inputs[1], ProgramTensorMetadataDependency::Type, ProgramInput::Flatten, 4}})
@@ -509,8 +509,7 @@ Status MatMulComputeDispatcher::Compute(ComputeContext& context,
                                         const std::vector<const Tensor*>& inputs,
                                         Tensor* output_tensor,
                                         bool is_channels_last,
-                                        bool b_is_constant,
-                                        bool is_pointwise_conv) {
+                                        bool b_is_constant) {
   const auto* a = inputs[0];
   const auto* b = inputs[1];
   const bool has_bias = inputs.size() > 2;
@@ -580,13 +579,13 @@ Status MatMulComputeDispatcher::Compute(ComputeContext& context,
                                ? logical_a_shape.SizeToDimension(logical_a_shape.NumDimensions() - 1)
                                : helper.M();
   const uint64_t packed_batch_size = folds_batch_into_m ? 1 : batch_size;
-  const bool gemv_supports_bias = !has_bias ||
-                                  (is_channels_last && inputs[2] != nullptr && inputs[2]->IsDataType<MLFloat16>() &&
-                                   inputs[2]->Shape().Size() == helper.N());
+  const bool supports_channel_bias =
+      !has_bias || (is_channels_last && inputs[2] != nullptr && inputs[2]->IsDataType<MLFloat16>() &&
+                    inputs[2]->Shape().Size() == helper.N());
   const bool can_run_gemv =
       packed_batch_size == 1 && packed_m >= 1 && packed_m <= 8 &&
       helper.N() > 0 && helper.N() % 4 == 0 && helper.K() > 0 &&
-      gemv_supports_bias &&
+      supports_channel_bias &&
       a->IsDataType<MLFloat16>() && b->IsDataType<MLFloat16>() &&
       output_tensor->IsDataType<MLFloat16>();
 
@@ -606,13 +605,10 @@ Status MatMulComputeDispatcher::Compute(ComputeContext& context,
   selection_params.has_subgroup_capability = has_subgroup_capability;
   selection_params.subgroup_size = subgroup_size.value_or(0);
   selection_params.is_vec4 = helper.K() % 4 == 0 && helper.N() % 4 == 0;
-  const bool pointwise_supports_bias =
-      !has_bias || (inputs[2] != nullptr && inputs[2]->IsDataType<MLFloat16>() &&
-                    inputs[2]->Shape().Size() == helper.N());
-  selection_params.can_run_pointwise =
-      is_pointwise_conv && is_channels_last && packed_batch_size == 1 && packed_m >= 1 && packed_m <= 16384 &&
+  selection_params.can_run_small_kn =
+      is_channels_last && packed_batch_size == 1 && packed_m >= 1 && packed_m <= 16384 &&
       helper.K() > 0 && helper.K() <= 128 && helper.N() > 0 && helper.N() <= 128 &&
-      selection_params.is_vec4 && pointwise_supports_bias && !requires_fp32_accumulation &&
+      selection_params.is_vec4 && supports_channel_bias && !requires_fp32_accumulation &&
       a->IsDataType<MLFloat16>() && b->IsDataType<MLFloat16>() && output_tensor->IsDataType<MLFloat16>();
   selection_params.deterministic_compute = context.KernelContext().GetUseDeterministicCompute();
   selection_params.has_fused_activation = activation.activation_kind_ != ActivationKind::None;
@@ -641,9 +637,9 @@ Status MatMulComputeDispatcher::Compute(ComputeContext& context,
       return intel::ApplyMatMulSubgroup(
           context, activation, inputs, output_tensor, is_channels_last,
           subgroup_configuration->subgroup_size);
-    case MatMulAlgorithm::Pointwise:
-      return ApplyMatMulPointwise(context, activation, inputs, output_tensor, narrow<uint32_t>(packed_m),
-                                  narrow<uint32_t>(helper.K()), narrow<uint32_t>(helper.N()));
+    case MatMulAlgorithm::SmallKN:
+      return ApplyMatMulSmallKN(context, activation, inputs, output_tensor, narrow<uint32_t>(packed_m),
+                                narrow<uint32_t>(helper.K()), narrow<uint32_t>(helper.N()));
     case MatMulAlgorithm::Packed:
       return ApplyMatMulPacked(
           context, activation, inputs, output_tensor, is_channels_last, helper,

@@ -10,11 +10,11 @@
 
 namespace onnxruntime::webgpu {
 
-class MatMulPointwiseProgram final : public Program<MatMulPointwiseProgram> {
+class MatMulSmallKNProgram final : public Program<MatMulSmallKNProgram> {
  public:
-  MatMulPointwiseProgram(const Activation& activation, bool has_bias, uint32_t k, uint32_t n,
-                         uint32_t column_tile, bool full_rows)
-      : Program{"MatMulPointwise"},
+  MatMulSmallKNProgram(const Activation& activation, bool has_bias, uint32_t k, uint32_t n,
+                       uint32_t column_tile, bool full_rows)
+      : Program{"MatMulSmallKN"},
         activation_(activation),
         has_bias_(has_bias),
         k_(k),

@@ -19,14 +19,14 @@ std::optional<MatMulAlgorithm> IntelMatMulExecutionPlanner::SelectVendorAlgorith
   if (params.can_use_subgroup_matrix) {
     return MatMulAlgorithm::SubgroupMatrix;
   }
-  if (params.can_run_pointwise && params.adapter_architecture == "xe-2lpg" &&
+  if (params.can_run_small_kn && params.adapter_architecture == "xe-2lpg" &&
       params.packed_m >= 64 && params.packed_m <= 9216 &&
       params.n >= 16 && params.k >= 8) {
     const bool small_grid = params.packed_m <= 576;
     const bool narrow_channels = params.k <= 16 && params.n <= 32;
     const bool medium_grid = params.packed_m <= 2304 && params.k <= 32 && params.n <= 96;
     if (small_grid || medium_grid || narrow_channels) {
-      return MatMulAlgorithm::Pointwise;
+      return MatMulAlgorithm::SmallKN;
     }
   }
   if (params.has_subgroup_capability &&

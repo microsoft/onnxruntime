@@ -153,7 +153,7 @@ TEST(MatMulAlgorithmNameTest, ReturnsEveryAlgorithmName) {
       {"subgroup", MatMulAlgorithm::Subgroup},
       {"packed", MatMulAlgorithm::Packed},
       {"packed_split_k", MatMulAlgorithm::PackedSplitK},
-      {"pointwise", MatMulAlgorithm::Pointwise},
+      {"small_kn", MatMulAlgorithm::SmallKN},
   };
 
   for (const auto& test_case : test_cases) {
@@ -496,32 +496,70 @@ TEST(MatMulExecutionPlannerTest, GemvAutomaticSelectionIsIndependentOfEpilogue) 
   EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
 }
 
-TEST(MatMulExecutionPlannerTest, IntelPointwiseSelectionUsesMeasuredShapeRanges) {
+TEST(MatMulExecutionPlannerTest, IntelSmallKNSelectionUsesMeasuredShapeRanges) {
   intel::IntelMatMulExecutionPlanner planner;
   MatMulAlgorithmSelectionParams params{};
-  params.can_run_pointwise = true;
+  params.can_run_small_kn = true;
   params.packed_m = params.m = 144;
   params.k = 32;
   params.n = 128;
 
   params.adapter_architecture = "xe-2lpg";
   const auto plan = CreatePlan(planner, params);
-  ASSERT_EQ(plan.algorithm, MatMulAlgorithm::Pointwise);
-  EXPECT_TRUE(std::holds_alternative<MatMulPointwiseConfiguration>(plan.configuration));
+  ASSERT_EQ(plan.algorithm, MatMulAlgorithm::SmallKN);
+  EXPECT_TRUE(std::holds_alternative<MatMulSmallKNConfiguration>(plan.configuration));
   params.can_use_subgroup_matrix = true;
   EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::SubgroupMatrix);
   params.can_use_subgroup_matrix = false;
-  params.can_run_pointwise = false;
+  params.can_run_small_kn = false;
   EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
-  params.can_run_pointwise = true;
+  params.can_run_small_kn = true;
   params.packed_m = params.m = 9216;
   EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
   params.k = params.n = 16;
-  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Pointwise);
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::SmallKN);
   params.adapter_architecture = "gen-12lp";
   EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
   params.adapter_architecture = "xe-3lpg";
   EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
+}
+
+TEST(MatMulExecutionPlannerTest, CommonSmallKNSelectionUsesMeasuredShapeRanges) {
+  MatMulExecutionPlanner planner;
+  MatMulAlgorithmSelectionParams params{};
+  params.can_run_small_kn = true;
+  params.packed_m = params.m = 576;
+  params.k = params.n = 24;
+
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::SmallKN);
+  params.can_use_subgroup_matrix = true;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::SubgroupMatrix);
+  params.can_use_subgroup_matrix = false;
+  params.can_run_small_kn = false;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
+  params.can_run_small_kn = true;
+
+  params.packed_m = params.m = 577;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
+  params.packed_m = params.m = 576;
+  params.k = 12;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
+  params.k = 28;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
+  params.k = 16;
+  params.n = 16;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
+  params.n = 28;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
+
+  params.packed_m = params.m = 64;
+  params.n = 20;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::SmallKN);
+  params.packed_m = params.m = 63;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
+  params.packed_m = params.m = 1;
+  params.can_run_gemv = true;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Gemv);
 }
 
 TEST(MatMulAlgorithmConfigurationTest, GemvUsesTypedEmptyConfiguration) {
