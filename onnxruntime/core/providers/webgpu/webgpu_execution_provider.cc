@@ -834,6 +834,15 @@ std::vector<std::unique_ptr<ComputeCapability>> WebGpuExecutionProvider::GetCapa
       }
     }
 
+    // Check for MatMulNBits
+    if (node.OpType() == "MatMulNBits" && node.Domain() == kMSDomain) {
+      // Current implementation does not support a fused activation. Leave the node to a provider that does (CUDA).
+      const auto& activation = node.GetAttributes().find("activation");
+      if (activation != node.GetAttributes().end() && !activation->second.s().empty()) {
+        continue;
+      }
+    }
+
     if (node.OpType() == "QuantizeLinear" && node.Domain() == kOnnxDomain) {
       const auto& precision = node.GetAttributes().find("precision");
       if (precision != node.GetAttributes().end() &&

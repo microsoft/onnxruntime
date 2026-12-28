@@ -1149,8 +1149,8 @@ the logical rows or the prepacked chunks.
   Level-1 estimate.
 - **Scope.** INT4 weights on the fpA_intB path in the SM80 layout (`weight_prepacked`
   0 or 1; the SM90 layout's GEMV tiles cover fewer than 8 columns), `N % 8 == 0`, no
-  bias. The CPU, WebGPU and JS kernels reject the attribute, and the DML, QNN, WebNN,
-  OpenVINO and MIGraphX execution providers do not claim such nodes; the MatMulNBits
+  bias. The WebGPU, DML, QNN, WebNN, OpenVINO and MIGraphX execution providers do not
+  claim such nodes, and the CPU and JS kernels reject the attribute; the MatMulNBits
   bias, MLP, QKV and QLoRA fusions leave them alone.
 - **Effect.** Muse Glimmer 1.5 30B on H200 (52 gate/up projections, N 39936):
   single-stream decode +2.2% (156 -> 160 tok/s), 16-row speculative verification

@@ -154,6 +154,21 @@ OrtStatus* ORT_API_CALL Ep::GetCapabilityImpl(OrtEp* this_ptr, const OrtGraph* g
       }
     }
 
+    // Check for MatMulNBits
+    if (node.GetOperatorType() == "MatMulNBits" && node.GetDomain() == kMSDomain) {
+      // Current implementation does not support a fused activation. Leave the node to a provider that does (CUDA).
+      std::string activation;
+      for (const auto& attr : node.GetAttributes()) {
+        if (attr.GetName() == "activation") {
+          RETURN_IF_ERROR(attr.GetValue(activation));
+          break;
+        }
+      }
+      if (!activation.empty()) {
+        continue;
+      }
+    }
+
     if (node.GetOperatorType() == "QuantizeLinear" && node.GetDomain() == kOnnxDomain) {
       bool precision_supported = true;
       for (const auto& attr : node.GetAttributes()) {
