@@ -36,6 +36,7 @@ std::string_view pass_as_string(std::string_view sv) {
 // Include template implementations
 
 #include "wgsl_template_gen/generated/math/matmul_gemv.h"  // 512f5afa8421c4630912b0d87d46061d43e1b3226fbbc6c993241b285adf2fc7
+#include "wgsl_template_gen/generated/math/matmul_small_kn.h"  // a8cd54e9742204a32a12ebeef3655a7bc0572524aa8cd8c2518743e5b952dff0
 #include "wgsl_template_gen/generated/math/subgroup_matrix_gemm_8x16x16.h"  // fae3373e2d084ac0ab8f98e5a9698179157ab0d6c2babf8b146a4c98bd7e9299
 #include "wgsl_template_gen/generated/math/subgroup_matrix_gemm_staged_8x16x16.h"  // 51e847f8b07b5e008ff7ccbdf570109d8625ba959bcbab548536eef41172ef1b
 #include "wgsl_template_gen/generated/math/subgroup_matrix_matmul.h"  // 9f7a888a1b870123b7b80647d307d37514be8dd7aa84a60fcec0242374f3db94

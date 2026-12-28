@@ -628,6 +628,71 @@ TEST_F(WebGpuMatMulGemvTest, SmallKNAcceptsMatMulWithFoldedRows) {
   test.Config(session_options).ConfigEp(std::move(ep)).RunWithConfig();
 }
 
+TEST_F(WebGpuMatMulGemvTest, SmallKNAccumulatesAndAppliesEpilogueInFp32) {
+  constexpr int64_t M = 64;
+  constexpr int64_t K = 16;
+  constexpr int64_t N = 20;
+  std::vector<MLFloat16> weights(N * K);
+  for (int64_t n = 0; n < N; ++n) {
+    weights[n * K] = MLFloat16{4.0f};
+    weights[n * K + 1] = MLFloat16{0.0009765625f};
+  }
+
+  ConfigOptions provider_options;
+  ASSERT_STATUS_OK(provider_options.AddConfigEntry(webgpu::options::kEnableMatmulFp32Accumulation, "1"));
+  WebGpuExecutionProviderTestOptions options{};
+  options.forced_matmul_algorithm = webgpu::MatMulAlgorithm::SmallKN;
+  auto ep = WebGpuExecutionProviderWithTestOptions(provider_options, options);
+  ASSERT_NE(ep, nullptr);
+#if !defined(ORT_USE_EP_API_ADAPTERS)
+  if (!webgpu::WebGpuContextFactory::GetContext(ep->GetDeviceId()).DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
+    GTEST_SKIP() << "WebGPU adapter does not support shader-f16.";
+  }
+#endif
+  SessionOptions session_options;
+  ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+
+  // The bias cancels the leading 1. FP16 rounding before adding bias loses the residual.
+  OpTester test("Conv", 11, kMSInternalNHWCDomain);
+  test.AddAttribute("activation", std::string{"Relu"});
+  test.AddInput<MLFloat16>("X", {1, M, 1, K}, std::vector<MLFloat16>(M * K, MLFloat16{0.25f}));
+  test.AddInput<MLFloat16>("W", {N, K, 1, 1}, weights, true);
+  test.AddInput<MLFloat16>("B", {N}, std::vector<MLFloat16>(N, MLFloat16{-1.0f}), true);
+  test.AddOutput<MLFloat16>("Y", {1, M, 1, N}, std::vector<MLFloat16>(M * N, MLFloat16{0.000244140625f}));
+  test.SetOutputAbsErr("Y", 1e-5f);
+  test.Config(session_options).ConfigEp(std::move(ep)).RunWithConfig();
+}
+
+TEST_F(WebGpuMatMulGemvTest, SmallKNSupportsLargeDimensionsAndPaddedDispatch) {
+  // The 67,500 logical workgroups exceed D3D12's per-axis limit.
+  constexpr int64_t M = 54000;
+  constexpr int64_t K = 132;
+  constexpr int64_t N = 132;
+  std::vector<MLFloat16> a(M * K), b(K * N);
+  for (int64_t m = 0; m < M; ++m) {
+    a[m * K + K - 1] = MLFloat16{2.0f};
+  }
+  std::fill_n(b.begin() + (K - 1) * N, N, MLFloat16{0.25f});
+
+  WebGpuExecutionProviderTestOptions options{};
+  options.forced_matmul_algorithm = webgpu::MatMulAlgorithm::SmallKN;
+  auto ep = WebGpuExecutionProviderWithTestOptions(options);
+  ASSERT_NE(ep, nullptr);
+#if !defined(ORT_USE_EP_API_ADAPTERS)
+  if (!webgpu::WebGpuContextFactory::GetContext(ep->GetDeviceId()).DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
+    GTEST_SKIP() << "WebGPU adapter does not support shader-f16.";
+  }
+#endif
+  SessionOptions session_options;
+  ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+
+  OpTester test("MatMul", 14);
+  test.AddInput<MLFloat16>("A", {M, K}, a);
+  test.AddInput<MLFloat16>("B", {K, N}, b);
+  test.AddOutput<MLFloat16>("Y", {M, N}, std::vector<MLFloat16>(M * N, MLFloat16{0.5f}));
+  test.Config(session_options).ConfigEp(std::move(ep)).RunWithConfig();
+}
+
 TEST_F(WebGpuMatMulGemvTest, GuardFallbacks) {
   Run({2, 13}, 13, 16, false);
   Run({9, 2049}, 2049, 48, false);

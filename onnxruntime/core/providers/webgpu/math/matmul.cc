@@ -7,7 +7,6 @@
 
 #include "core/common/inlined_containers.h"
 #include "core/providers/cpu/tensor/utils.h"
-#include "core/providers/webgpu/math/matmul_small_kn.h"
 #include "core/providers/webgpu/shader_helper.h"
 #include "core/providers/webgpu/webgpu_supported_types.h"
 #include "core/providers/webgpu/nn/fuse_utils.h"
@@ -16,6 +15,7 @@
 #include "core/providers/webgpu/vendor/intel/math/matmul_execution_planner.h"
 #include "core/providers/webgpu/vendor/intel/math/matmul.h"
 #include "core/providers/webgpu/webgpu_utils.h"
+#include "core/providers/webgpu/wgsl_templates/wgsl_gen.h"
 
 namespace onnxruntime {
 namespace webgpu {
@@ -321,23 +321,96 @@ static Status ApplyMatMulGemv(ComputeContext& context,
   return context.RunProgram(program);
 }
 
+namespace {
+
+class MatMulSmallKNProgram final : public Program<MatMulSmallKNProgram> {
+ public:
+  MatMulSmallKNProgram(const Activation& activation, bool has_bias, uint32_t constant_k, uint32_t constant_n,
+                       bool full_rows, bool guard_workgroups, bool use_f32_accumulation)
+      : Program{"MatMulSmallKN"},
+        activation_(activation),
+        has_bias_(has_bias),
+        constant_k_(constant_k),
+        constant_n_(constant_n),
+        full_rows_(full_rows),
+        guard_workgroups_(guard_workgroups),
+        use_f32_accumulation_(use_f32_accumulation) {}
+
+  Status GenerateShaderCode(ShaderHelper& shader) const override {
+    const auto& a = shader.AddInput("a", ShaderUsage::None);
+    const auto& b = shader.AddInput("b", ShaderUsage::None);
+    const auto* bias = has_bias_ ? &shader.AddInput("bias", ShaderUsage::None) : nullptr;
+    const auto& output = shader.AddOutput("output", ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
+    const bool has_activation = activation_.activation_kind_ != ActivationKind::None;
+    if (has_activation) {
+      const char* value_type = use_f32_accumulation_ ? "vec4<f32>" : "output_value_t";
+      const char* element_type = use_f32_accumulation_ ? "f32" : "output_element_t";
+      shader.AdditionalImplementation()
+          << GetActivationDeclaration(activation_, value_type, element_type)
+          << "fn small_kn_activate(value_in: " << value_type << ") -> " << value_type << " {\n"
+          << "  var value = value_in;\n"
+          << GetActivationSnippet(activation_, value_type, element_type)
+          << "\n  return value;\n}\n";
+    }
+    return WGSL_TEMPLATE_APPLY(shader, "math/matmul_small_kn.wgsl.template",
+                               WGSL_TEMPLATE_PARAMETER(constant_n_vec, constant_n_ / 4),
+                               WGSL_TEMPLATE_PARAMETER(full_rows, full_rows_),
+                               WGSL_TEMPLATE_PARAMETER(guard_workgroups, guard_workgroups_),
+                               WGSL_TEMPLATE_PARAMETER(has_activation, has_activation),
+                               WGSL_TEMPLATE_PARAMETER(has_bias, has_bias_),
+                               WGSL_TEMPLATE_PARAMETER(unroll_groups, constant_k_ / 4),
+                               WGSL_TEMPLATE_PARAMETER(use_f32_accumulation, use_f32_accumulation_),
+                               WGSL_TEMPLATE_VARIABLE(a, a),
+                               WGSL_TEMPLATE_VARIABLE(b, b),
+                               WGSL_TEMPLATE_OPTIONAL_VARIABLE(bias, bias),
+                               WGSL_TEMPLATE_VARIABLE(output, output));
+  }
+
+  WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES({"M", ProgramUniformVariableDataType::Uint32},
+                                          {"K", ProgramUniformVariableDataType::Uint32},
+                                          {"N", ProgramUniformVariableDataType::Uint32},
+                                          {"workgroup_count", ProgramUniformVariableDataType::Uint32},
+                                          WEBGPU_PROGRAM_ACTIVATION_UNIFORM_VARIABLES);
+
+ private:
+  const Activation activation_;
+  const bool has_bias_;
+  const uint32_t constant_k_;
+  const uint32_t constant_n_;
+  const bool full_rows_;
+  const bool guard_workgroups_;
+  const bool use_f32_accumulation_;
+};
+
+}  // namespace
+
 static Status ApplyMatMulSmallKN(ComputeContext& context,
                                  const Activation& activation, const std::vector<const Tensor*>& inputs,
-                                 Tensor* output, uint32_t m, uint32_t k, uint32_t n) {
+                                 Tensor* output, uint32_t m, uint32_t k, uint32_t n,
+                                 bool use_f32_accumulation) {
   const auto columns = n / 4;
   const uint32_t column_tile = std::min(columns, 8u);
   constexpr uint32_t workgroup_size = 32;
   const uint32_t rows_per_group = workgroup_size / column_tile;
   const bool full_rows = m % rows_per_group == 0;
   const bool has_bias = inputs.size() > 2;
-  MatMulSmallKNProgram program{activation, has_bias, k, n, column_tile, full_rows};
-  program.CacheHint(activation.CacheKey(), has_bias, k, n, full_rows)
+  // Each logical workgroup covers at least one output vec4, so the checked
+  // flat output size also bounds this product.
+  const uint32_t workgroup_count = CeilDiv(m, rows_per_group) * CeilDiv(columns, column_tile);
+  const bool guard_workgroups = workgroup_count > context.DeviceLimits().maxComputeWorkgroupsPerDimension;
+  // Specializing the small channels enables loop unrolling and constant-divisor indexing.
+  // Use uniforms for larger shapes to bound code size and share their shader variants.
+  const uint32_t constant_k = k <= 128 ? k : 0u;
+  const uint32_t constant_n = n <= 128 ? n : 0u;
+  MatMulSmallKNProgram program{activation, has_bias, constant_k, constant_n, full_rows, guard_workgroups,
+                               use_f32_accumulation};
+  program.CacheHint(activation.CacheKey(), has_bias, constant_k, constant_n, full_rows, guard_workgroups, use_f32_accumulation)
       .AddInputs({{inputs[0], ProgramTensorMetadataDependency::Type, ProgramInput::Flatten, 4},
                   {inputs[1], ProgramTensorMetadataDependency::Type, ProgramInput::Flatten, 4}})
       .AddOutput({output, ProgramTensorMetadataDependency::Type, ProgramOutput::Flatten, 4})
-      .AddUniformVariables({{m}})
+      .AddUniformVariables({{m}, {k}, {n}, guard_workgroups ? ProgramUniformVariableValue{workgroup_count} : ProgramUniformVariableValue{}})
       .SetWorkgroupSize(workgroup_size)
-      .SetDispatchGroupSize(CeilDiv(m, rows_per_group) * CeilDiv(columns, column_tile));
+      .SetDispatchGroupSize(workgroup_count);
   if (has_bias) {
     program.AddInput({inputs[2], ProgramTensorMetadataDependency::Type, ProgramInput::Flatten, 4});
   }
@@ -605,10 +678,13 @@ Status MatMulComputeDispatcher::Compute(ComputeContext& context,
   selection_params.has_subgroup_capability = has_subgroup_capability;
   selection_params.subgroup_size = subgroup_size.value_or(0);
   selection_params.is_vec4 = helper.K() % 4 == 0 && helper.N() % 4 == 0;
+  // The shader addresses flat vec4 tensors and workgroups with uint32 indices.
+  constexpr auto max_index = std::numeric_limits<uint32_t>::max();
   selection_params.can_run_small_kn =
-      is_channels_last && packed_batch_size == 1 && packed_m >= 1 && packed_m <= 16384 &&
-      helper.K() > 0 && helper.K() <= 128 && helper.N() > 0 && helper.N() <= 128 &&
-      selection_params.is_vec4 && supports_channel_bias && !requires_fp32_accumulation &&
+      is_channels_last && packed_batch_size == 1 && selection_params.is_vec4 && supports_channel_bias &&
+      packed_m <= max_index && helper.K() <= max_index && helper.N() <= max_index &&
+      a->Shape().Size() / 4 <= max_index && b->Shape().Size() / 4 <= max_index &&
+      output_tensor->Shape().Size() / 4 <= max_index &&
       a->IsDataType<MLFloat16>() && b->IsDataType<MLFloat16>() && output_tensor->IsDataType<MLFloat16>();
   selection_params.deterministic_compute = context.KernelContext().GetUseDeterministicCompute();
   selection_params.has_fused_activation = activation.activation_kind_ != ActivationKind::None;
@@ -639,7 +715,7 @@ Status MatMulComputeDispatcher::Compute(ComputeContext& context,
           subgroup_configuration->subgroup_size);
     case MatMulAlgorithm::SmallKN:
       return ApplyMatMulSmallKN(context, activation, inputs, output_tensor, narrow<uint32_t>(packed_m),
-                                narrow<uint32_t>(helper.K()), narrow<uint32_t>(helper.N()));
+                                narrow<uint32_t>(helper.K()), narrow<uint32_t>(helper.N()), requires_fp32_accumulation);
     case MatMulAlgorithm::Packed:
       return ApplyMatMulPacked(
           context, activation, inputs, output_tensor, is_channels_last, helper,
