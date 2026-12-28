@@ -247,7 +247,7 @@ def run_resumable_step(
 
 
 def _ensure_onnx_test_models_link(cwd: str) -> None:
-    """Mirror `build.py`'s `setup_test_data()` for `--enable_onnx_tests` when invoking CTest directly."""
+    """Link the runner's local ONNX test models (`C:\\local\\models` or `/data/models`) into `cwd` when present."""
     source_models = Path("C:\\local\\models" if os.name == "nt" else "/data/models")
     if not source_models.exists():
         return

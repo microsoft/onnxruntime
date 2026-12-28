@@ -26,6 +26,7 @@ test_resume = importlib.import_module("test_resume")
 CTEST = shutil.which("ctest")
 
 
+@mock.patch.dict(os.environ, {"ORT_DISABLE_TEST_RESUME": ""})
 class TestResumeStateValidation(unittest.TestCase):
     def test_state_binding_and_fail_closed_checks(self):
         with tempfile.TemporaryDirectory() as td:
@@ -155,6 +156,7 @@ class TestResumeStateValidation(unittest.TestCase):
                         self.assertIsNone(test_resume.load_resume_state(state_file, expected_job_key="webgpu_test"))
 
 
+@mock.patch.dict(os.environ, {"ORT_DISABLE_TEST_RESUME": ""})
 class TestStepAndShardResume(unittest.TestCase):
     def test_step_skip_mark_and_disable_override(self):
         with tempfile.TemporaryDirectory() as td:
