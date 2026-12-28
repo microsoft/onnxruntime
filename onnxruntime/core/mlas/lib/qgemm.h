@@ -891,12 +891,14 @@ MlasGemmQuantGetDispatch(
         if (HasUSDot()) {
           GemmQuantDispatch = &MlasGemmU8X8DispatchWasmRelaxedSimd;
         } else {
-          GemmQuantDispatch = &MlasGemmU8X8DispatchWasmSimd;
+          GemmQuantDispatch = GetMlasPlatform().WasmHostIsX86 ?
+            &MlasGemmU8X8DispatchWasmSimd : &MlasGemmU8X8DispatchWasmSimdArm;
         }
     }
 #elif defined(MLAS_TARGET_WASM_SIMD)
     if (!AIsSigned) {
-        GemmQuantDispatch = &MlasGemmU8X8DispatchWasmSimd;
+        GemmQuantDispatch = GetMlasPlatform().WasmHostIsX86 ?
+            &MlasGemmU8X8DispatchWasmSimd : &MlasGemmU8X8DispatchWasmSimdArm;
     }
 #elif defined(MLAS_TARGET_POWER) && (defined(__linux__)  || defined(_AIX)) && defined(POWER10) && \
     ((defined(__GNUC__) && ((__GNUC__ > 10) || (__GNUC__== 10 && __GNUC_MINOR__ >= 2))) || \

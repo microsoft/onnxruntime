@@ -427,10 +427,15 @@ Return Value:
         (N + MLAS_QGEMM_STRIDEN_THREAD_ALIGN - 1) & ~(MLAS_QGEMM_STRIDEN_THREAD_ALIGN - 1);
     const size_t AlignedK = (K + PackedK - 1) & ~(PackedK - 1);
 
-    const size_t BytesRequired =
-        (AlignedN * sizeof(int32_t)) + (AlignedN * AlignedK * sizeof(uint8_t));
+    const uint64_t BytesRequired = uint64_t(AlignedN) * (sizeof(int32_t) + uint64_t(AlignedK));
     const size_t BufferAlignment = MlasGetPreferredBufferAlignment();
-    const size_t AlignedBytesRequired = (BytesRequired + BufferAlignment - 1) &
+
+    // Return 0, for no packing, if the size doesn't fit.
+    if (BytesRequired > std::numeric_limits<size_t>::max() - BufferAlignment) {
+        return 0;
+    }
+
+    const size_t AlignedBytesRequired = (size_t(BytesRequired) + BufferAlignment - 1) &
         ~(BufferAlignment - 1);
 
     MLAS_UNREFERENCED_PARAMETER(BackendKernelSelectorConfig);

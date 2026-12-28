@@ -466,6 +466,16 @@ Return Value:
     this->CastF16ToF32Kernel = nullptr;
     this->CastF32ToF16Kernel = nullptr;
 
+#if defined(MLAS_TARGET_WASM_SIMD)
+    //
+    // WebAssembly can't query the processor. The sign of a generated NaN is not
+    // specified there, and engines return that of the hardware: negative on x86,
+    // positive on ARM. XNNPACK uses the same check.
+    //
+    const volatile float Infinity = std::numeric_limits<float>::infinity();
+    this->WasmHostIsX86 = std::signbit(Infinity - Infinity);
+#endif
+
     //
     // Linear attention: portable baseline for every target. ISA-specific
     // implementations override this in the target-specific blocks below.
