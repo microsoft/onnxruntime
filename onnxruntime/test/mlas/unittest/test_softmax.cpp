@@ -81,6 +81,9 @@ class MlasComputeExpTest : public MlasTestBase {
   // otherwise benign buffer -- that is how the Gelu/Erf kernel bugs fixed in
   // #32631 survived their own random coverage.
   void TestExpFp16Extreme(size_t N, size_t pos, float value) {
+    if (!MlasFp16AccelerationSupported()) {
+      return;
+    }
     MLAS_FP16* Input = BufferInputFp16.GetBuffer(N);
     MLAS_FP16* Output = BufferOutputFp16.GetBuffer(N);
 
