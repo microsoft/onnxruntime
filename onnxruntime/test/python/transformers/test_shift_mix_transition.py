@@ -90,17 +90,23 @@ class TestShiftMixTransition(unittest.TestCase):
 
     def test_matches_reference(self):
         rng = np.random.default_rng(0)
-        hidden, groups = 2048, 32
         for elem_type in (TensorProto.BFLOAT16, TensorProto.FLOAT16):
-            for rows, block, first, last, constant in (
-                (8, 8, True, False, True),
-                (8, 8, False, False, True),
-                (16, 8, False, False, True),  # two blocks: the shift restarts
-                (16, 16, False, True, True),
-                (8, 8, False, False, False),
+            for hidden, groups, rows, block, first, last, constant in (
+                (2048, 32, 8, 8, True, False, True),
+                (2048, 32, 8, 8, False, False, True),
+                (2048, 32, 16, 8, False, False, True),  # two blocks: the shift restarts
+                (2048, 32, 16, 16, False, True, True),
+                (2048, 32, 8, 8, False, False, False),
+                (6656, 416, 16, 16, False, False, True),  # more vectors than the kernels for up to 4096 channels hold
             ):
                 with self.subTest(
-                    elem_type=elem_type, rows=rows, block=block, first=first, last=last, constant=constant
+                    elem_type=elem_type,
+                    hidden=hidden,
+                    rows=rows,
+                    block=block,
+                    first=first,
+                    last=last,
+                    constant=constant,
                 ):
 
                     def value(*shape, scale=1.0, elem_type=elem_type):

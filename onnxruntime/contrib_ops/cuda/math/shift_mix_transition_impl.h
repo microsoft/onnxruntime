@@ -15,7 +15,7 @@ namespace shift_mix {
 // Elements a thread handles at once and the largest width the kernels serve (kMaxVectors vectors per thread).
 constexpr int kVector = 8;
 constexpr int kThreads = 256;
-constexpr int kMaxVectors = 2;
+constexpr int kMaxVectors = 4;  // per thread; rows of up to half of them run on kernels with fewer registers
 constexpr int kMaxHidden = kThreads * kVector * kMaxVectors;
 
 // y = finish(block_output), r = residual + y, normed = norm(r): see the operator ShiftMixTransition. block_output and
