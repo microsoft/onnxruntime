@@ -595,6 +595,7 @@ common::Status SaveInitializedTensors(
       // TODO: if the tensor need be copied, does it have enough room?
       ORT_RETURN_IF_ERROR(planner.GetPreallocatedBuffer(ort_value_index, name, memory_buffer, alloc));
 
+      bool loaded_from_file_source = false;
 #if defined(ENABLE_D3D12_FILE_LOADING)
       Graph::ExternalInitializerFileSource file_source;
       const IExternalDataLoader* file_source_loader = nullptr;
@@ -619,8 +620,10 @@ common::Status SaveInitializedTensors(
             static_cast<FileOffsetType>(file_source.offset), file_source.length,
             alloc, tensor));
         Tensor::InitOrtValue(std::move(tensor), ort_value);
-      } else
+        loaded_from_file_source = true;
+      }
 #endif
+      if (!loaded_from_file_source) {
         // Check if we already have an OrtValue for this initializer on CPU
         if (OrtValue ort_value_from_graph;
             graph.GetOrtValueInitializer(name, ort_value_from_graph)) {
@@ -673,6 +676,7 @@ common::Status SaveInitializedTensors(
             return Status(st.Category(), st.Code(), oss.str());
           }
         }
+      }
     }
 
     // 'name' is a reference to a string within the TensorProto that save_tensor_func may free
