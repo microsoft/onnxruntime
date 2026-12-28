@@ -454,6 +454,9 @@ ORT_API_STATUS_IMPL(OrtModelEditorAPI::AddGraphToModel, _Inout_ OrtModel* model,
 ORT_API_STATUS_IMPL(OrtModelEditorAPI::CreateSessionFromModel, _In_ const OrtEnv* env, _In_ const OrtModel* model,
                     _In_ const OrtSessionOptions* options, _Outptr_ OrtSession** out) {
   API_IMPL_BEGIN
+  ORT_API_RETURN_IF(options != nullptr && options->value.external_initializer_file_sources,
+                    ORT_INVALID_ARGUMENT,
+                    "External initializer file handles are not supported with the Model Editor API.");
 
   std::unique_ptr<onnxruntime::InferenceSession> sess;
   OrtStatus* status = nullptr;
@@ -485,6 +488,9 @@ ORT_API_STATUS_IMPL(OrtModelEditorAPI::CreateModelEditorSession,
                     _In_ const OrtEnv* env, _In_ const ORTCHAR_T* model_path, _In_ const OrtSessionOptions* options,
                     _Outptr_ OrtSession** out) {
   API_IMPL_BEGIN
+  ORT_API_RETURN_IF(options != nullptr && options->value.external_initializer_file_sources,
+                    ORT_INVALID_ARGUMENT,
+                    "External initializer file handles are not supported with the Model Editor API.");
   std::unique_ptr<onnxruntime::InferenceSession> session;
   OrtStatus* status = nullptr;
   *out = nullptr;
@@ -508,6 +514,9 @@ ORT_API_STATUS_IMPL(OrtModelEditorAPI::CreateModelEditorSessionFromArray, _In_ c
                     _In_ const OrtSessionOptions* options,
                     _Outptr_ OrtSession** out) {
   API_IMPL_BEGIN
+  ORT_API_RETURN_IF(options != nullptr && options->value.external_initializer_file_sources,
+                    ORT_INVALID_ARGUMENT,
+                    "External initializer file handles are not supported with the Model Editor API.");
   std::unique_ptr<onnxruntime::InferenceSession> session;
   OrtStatus* status = nullptr;
   *out = nullptr;

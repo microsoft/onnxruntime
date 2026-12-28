@@ -50,6 +50,7 @@ struct IndexedSubGraph;
 class Model;
 struct ModelSavingOptions;
 class OpSignature;
+class RandomAccessFile;
 
 #if !defined(ORT_MINIMAL_BUILD) || defined(ORT_EXTENDED_MINIMAL_BUILD)
 class RuntimeOptimizationRecordContainer;
@@ -773,6 +774,13 @@ class Graph {  // NOLINT(clang-analyzer-optin.performance.Padding): preserve exi
   common::Status InjectExternalInitializersFromFilesInMemory(
       const InlinedHashMap<PathString, std::pair<char*, size_t>>& external_initializer_files,
       bool use_buffers_directly = false);
+
+  /** This function takes externally provided pre-opened file sources for initializers with external
+   *    data and replaces initializers in this graph and its subgraphs with their content.
+   */
+  common::Status InjectExternalInitializersFromFileSources(
+      const InlinedHashMap<PathString, std::shared_ptr<RandomAccessFile>>& files);
+  bool FileSourceInitializersProcessed() const noexcept { return file_source_initializers_processed_; }
 #endif  // !defined(DISABLE_EXTERNAL_INITIALIZERS)
 
 #endif  // !defined(ORT_MINIMAL_BUILD)
@@ -1981,19 +1989,24 @@ class Graph {  // NOLINT(clang-analyzer-optin.performance.Padding): preserve exi
   /// <summary>
   /// Replace initializer with new_initializer.
   /// </summary>
-  /// <param name="new_initializer"></param>
+  /// <param name="new_initializer">Replacement TensorProto whose name, type, and dimensions match the existing initializer.</param>
   /// <param name="ort_value">ort_value with data, may be empty</param>
   /// <param name="must_replace_external">This is true when we replace the initializer with external data
   /// with OrtValue from the customer, in which case we enforce that the original initializer must have external data</param>
-  /// <returns></returns>
+  /// <param name="existing_initializer">Optional mutable pointer to the existing TensorProto in `graph_proto_->mutable_initializer()`
+  /// when already known by the caller, avoiding a linear scan over `graph_proto_->mutable_initializer()`.</param>
+  /// <returns>Status indicating success or failure.</returns>
   Status ReplaceInitializedTensorImpl(ONNX_NAMESPACE::TensorProto new_initializer,
-                                      OrtValue ort_value, bool must_replace_external);
+                                      OrtValue ort_value, bool must_replace_external,
+                                      ONNX_NAMESPACE::TensorProto* existing_initializer = nullptr);
 
   template <typename StringRange>  // range-initializer returning std::string
   std::vector<NodeArg*> CreateNodeArgs(const StringRange& names,
                                        const ArgNameToTypeMap& name_to_type_map);
 
   void ToGraphProtoInternal(ONNX_NAMESPACE::GraphProto& graph_proto) const;
+  void ToGraphProtoForFileSourceChecker(ONNX_NAMESPACE::GraphProto& graph_proto) const;
+  static void NodeToProtoForFileSourceChecker(const Node& node, ONNX_NAMESPACE::NodeProto& node_proto);
 
 #endif  // !defined(ORT_MINIMAL_BUILD)
 
@@ -2107,6 +2120,12 @@ class Graph {  // NOLINT(clang-analyzer-optin.performance.Padding): preserve exi
 #endif  // !defined(ORT_MINIMAL_BUILD) || defined(ORT_EXTENDED_MINIMAL_BUILD)
 
 #if !defined(ORT_MINIMAL_BUILD)
+  // File-source graphs use a payload-free subgraph view for ONNX checking.
+  bool file_source_initializers_injected_ = false;
+#if !defined(DISABLE_EXTERNAL_INITIALIZERS)
+  bool file_source_initializers_processed_ = false;
+#endif
+
   IOnnxRuntimeOpSchemaCollectionPtr schema_registry_;
 
   // Currently to make the ORT in-memory graph work, we have to create a temporary op schema

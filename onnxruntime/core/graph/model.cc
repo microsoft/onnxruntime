@@ -5,13 +5,18 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "core/common/inlined_containers.h"
 #include "core/common/logging/logging.h"
 #include "core/flatbuffers/schema/ort.fbs.h"
 #include "core/flatbuffers/flatbuffers_utils.h"
+#include "core/framework/ort_value.h"
+#include "core/framework/tensor.h"
+#include "core/framework/tensor_external_data_info.h"
 #include "core/framework/tensorprotoutils.h"
 #include "core/graph/model.h"
 #include "core/graph/model_editor_api_types.h"
@@ -49,6 +54,165 @@ using namespace onnxruntime::common;
 namespace onnxruntime {
 
 #if !defined(ORT_MINIMAL_BUILD)
+
+static Status ValidateFileSourceModel(const ModelProto& model) {
+  struct GraphVisit {
+    const GraphProto* graph;
+    bool in_function;
+    bool in_graph_list;
+  };
+  struct AttributeVisit {
+    const AttributeProto* attribute;
+    bool in_function;
+    bool in_graph_list;
+  };
+  InlinedVector<GraphVisit> graphs{{&model.graph(), false, false}};
+  InlinedVector<AttributeVisit> attributes;
+  const auto add_nodes = [&](const auto& nodes, bool in_function, bool in_graph_list) -> Status {
+    for (const auto& node : nodes) {
+      InlinedHashSet<std::string_view> attribute_names;
+      for (const auto& attribute : node.attribute()) {
+        ORT_RETURN_IF(!attribute_names.insert(attribute.name()).second,
+                      "Node has duplicate attribute name: ", attribute.name());
+        attributes.push_back(AttributeVisit{&attribute, in_function, in_graph_list});
+      }
+    }
+    return Status::OK();
+  };
+  const auto has_external_location = [](const TensorProto& tensor) {
+    return tensor.data_location() == TensorProto_DataLocation_EXTERNAL;
+  };
+  const auto has_external_sparse_data = [&](const SparseTensorProto& tensor) {
+    return has_external_location(tensor.values()) || has_external_location(tensor.indices());
+  };
+  for (const auto& function : model.functions()) {
+    ORT_RETURN_IF_ERROR(add_nodes(function.node(), true, false));
+    for (const auto& attribute : function.attribute_proto()) {
+      attributes.push_back(AttributeVisit{&attribute, true, false});
+    }
+  }
+  while (!graphs.empty() || !attributes.empty()) {
+    if (!graphs.empty()) {
+      const auto [graph, in_function, in_graph_list] = graphs.back();
+      graphs.pop_back();
+      InlinedHashSet<std::string> initializer_names;
+      for (const auto& tensor : graph->initializer()) {
+        ORT_RETURN_IF(!initializer_names.insert(tensor.name()).second,
+                      "File-source loading does not support duplicate initializer names: ", tensor.name());
+        ORT_RETURN_IF(has_external_location(tensor) && !utils::HasDataType(tensor),
+                      "External initializer must specify a valid data_type: ", tensor.name());
+        ORT_RETURN_IF(in_function && has_external_location(tensor),
+                      "File-source loading does not support external data in model-local functions.");
+        ORT_RETURN_IF(in_graph_list && has_external_location(tensor),
+                      "File-source loading does not support external data in graph-list attributes.");
+#if !defined(DISABLE_EXTERNAL_INITIALIZERS)
+        if (has_external_location(tensor)) {
+          const auto find_nonempty_embedded_field = [](const TensorProto& proto) -> const char* {
+            if (!proto.float_data().empty()) return "float_data";
+            if (!proto.int32_data().empty()) return "int32_data";
+            if (!proto.string_data().empty()) return "string_data";
+            if (!proto.int64_data().empty()) return "int64_data";
+            if (!proto.raw_data().empty()) return "raw_data";
+            if (!proto.double_data().empty()) return "double_data";
+            if (!proto.uint64_data().empty()) return "uint64_data";
+            return nullptr;
+          };
+          if (const char* value_field = find_nonempty_embedded_field(tensor)) {
+            return ORT_MAKE_STATUS(
+                ONNXRUNTIME, FAIL,
+                "Data of TensorProto ( tensor name: ", tensor.name(),
+                ") is stored externally and should not have data field.", value_field);
+          }
+          ORT_RETURN_IF(utils::HasString(tensor),
+                        "External initializer file sources do not support string tensors.");
+          std::unique_ptr<ExternalDataInfo> info;
+          ORT_RETURN_IF_ERROR(ExternalDataInfo::Create(tensor.external_data(), info));
+          PathString normalized_location;
+          const auto normalize_status =
+              ExternalDataInfo::NormalizeRelativeFileSourceKey(info->GetRelPath(), normalized_location);
+          ORT_RETURN_IF(!normalize_status.IsOK(),
+                        "Invalid external initializer location for tensor ", tensor.name(), ": ",
+                        ORT_TSTR_CONVERT_TO_PRINTABLE_STRING(info->GetRelPath()));
+          size_t bytes = 0;
+          ORT_RETURN_IF_ERROR(utils::GetSizeInBytesFromTensorProto<0>(tensor, &bytes));
+          ORT_RETURN_IF(info->GetOffset() < 0 ||
+                            (info->GetLength() != 0 && info->GetLength() != bytes),
+                        "Invalid registered external initializer range: ", tensor.name());
+        }
+#endif
+      }
+      for (const auto& tensor : graph->sparse_initializer()) {
+        ORT_RETURN_IF(!initializer_names.insert(tensor.values().name()).second,
+                      "File-source loading does not support duplicate initializer names: ", tensor.values().name());
+        ORT_RETURN_IF(has_external_sparse_data(tensor),
+                      "File-source loading does not support external sparse tensors.");
+      }
+      for (const auto& node : graph->node()) {
+        if (node.op_type() == "Constant") {
+          for (const auto& output : node.output()) {
+            ORT_RETURN_IF(!initializer_names.insert(output).second,
+                          "File-source loading does not support duplicate initializer names: ", output);
+          }
+        }
+      }
+      ORT_RETURN_IF_ERROR(add_nodes(graph->node(), in_function, in_graph_list));
+      continue;
+    }
+    const auto [attribute, in_function, in_graph_list] = attributes.back();
+    attributes.pop_back();
+    ORT_RETURN_IF(attribute->has_t() && has_external_location(attribute->t()),
+                  "File-source loading does not support external tensor attributes.");
+    for (const auto& tensor : attribute->tensors()) {
+      ORT_RETURN_IF(has_external_location(tensor),
+                    "File-source loading does not support external tensor attributes.");
+    }
+    ORT_RETURN_IF(attribute->has_sparse_tensor() && has_external_sparse_data(attribute->sparse_tensor()),
+                  "File-source loading does not support external sparse tensors.");
+    for (const auto& tensor : attribute->sparse_tensors()) {
+      ORT_RETURN_IF(has_external_sparse_data(tensor),
+                    "File-source loading does not support external sparse tensors.");
+    }
+    if (attribute->has_g() || attribute->type() == AttributeProto_AttributeType_GRAPH) {
+      const bool has_non_graph_value =
+          attribute->has_f() || attribute->has_i() || attribute->has_s() ||
+          attribute->has_t() || attribute->has_tp() || attribute->has_sparse_tensor() ||
+          attribute->floats_size() > 0 || attribute->ints_size() > 0 ||
+          attribute->strings_size() > 0 || attribute->tensors_size() > 0 ||
+          attribute->graphs_size() > 0 || attribute->type_protos_size() > 0 ||
+          attribute->sparse_tensors_size() > 0;
+      if (in_function && !attribute->ref_attr_name().empty() && !attribute->has_g()) {
+        ORT_RETURN_IF(attribute->type() != AttributeProto_AttributeType_GRAPH || has_non_graph_value,
+                      "Referenced graph attribute has conflicting fields: ", attribute->name());
+      } else {
+        ORT_RETURN_IF(!attribute->has_g() ||
+                          attribute->type() != AttributeProto_AttributeType_GRAPH ||
+                          !attribute->ref_attr_name().empty() || has_non_graph_value,
+                      "Graph attribute has conflicting or missing fields: ", attribute->name());
+        graphs.push_back(GraphVisit{&attribute->g(), in_function, in_graph_list});
+      }
+    }
+    for (const auto& graph : attribute->graphs()) {
+      graphs.push_back(GraphVisit{&graph, in_function, true});
+    }
+  }
+  return Status::OK();
+}
+
+#if !defined(DISABLE_EXTERNAL_INITIALIZERS)
+static Status InjectFileSourcesAndCpuOverrides(Graph& graph, const ModelOptions& options) {
+  if (options.external_initializers != nullptr && !options.external_initializers->empty()) {
+    for (const auto& [name, value] : *options.external_initializers) {
+      ORT_RETURN_IF(
+          value.Get<Tensor>().Location().device.Type() != OrtDevice::CPU,
+          "External initializer overrides must reside on CPU when external initializer file handles are used: ",
+          name);
+    }
+    ORT_RETURN_IF_ERROR(graph.InjectExternalInitializedTensors(
+        *options.external_initializers, options.use_external_initializer_buffers_directly));
+  }
+  return graph.InjectExternalInitializersFromFileSources(*options.external_initializer_file_sources);
+}
+#endif
 
 void Model::RemoveLocalFunctionsProtos(const InlinedHashSet<std::string>& retained) {
   auto* local_functions = model_proto_.mutable_functions();
@@ -200,6 +364,9 @@ Model::Model(const std::string& graph_name,
   }
 
   ORT_THROW_IF_ERROR(ValidateModelSubgraphDepth(model_proto_));
+  if (options.external_initializer_file_sources) {
+    ORT_THROW_IF_ERROR(ValidateFileSourceModel(model_proto_));
+  }
   ORT_THROW_IF_ERROR(ValidateModelLocalFunctionAcyclic(model_local_functions_));
 
   model_local_function_templates_maps_.reserve(model_proto_.functions().size());
@@ -225,6 +392,11 @@ Model::Model(const std::string& graph_name,
   GSL_SUPPRESS(r .11)
   graph_.reset(new Graph(*this, model_proto_.mutable_graph(), *p_domain_to_version, IrVersion(), schema_registry,
                          logger, options.strict_shape_type_inference));
+#if !defined(DISABLE_EXTERNAL_INITIALIZERS)
+  if (options.external_initializer_file_sources) {
+    ORT_THROW_IF_ERROR(InjectFileSourcesAndCpuOverrides(*graph_, options));
+  }
+#endif
 }
 
 Model::Model(const ModelProto& model_proto, const PathString& model_path,
@@ -337,6 +509,9 @@ Model::Model(ModelProto&& model_proto, const PathString& model_path,
   }
 
   ORT_THROW_IF_ERROR(ValidateModelSubgraphDepth(model_proto_));
+  if (options.external_initializer_file_sources) {
+    ORT_THROW_IF_ERROR(ValidateFileSourceModel(model_proto_));
+  }
   ORT_THROW_IF_ERROR(ValidateModelLocalFunctionAcyclic(model_local_functions_));
 
   model_local_function_templates_maps_.reserve(model_proto_.functions().size());
@@ -362,6 +537,11 @@ Model::Model(ModelProto&& model_proto, const PathString& model_path,
   GSL_SUPPRESS(r .11)
   graph_.reset(new Graph(*this, model_proto_.mutable_graph(), domain_to_version, IrVersion(), schema_registry,
                          logger, options.strict_shape_type_inference));
+#if !defined(DISABLE_EXTERNAL_INITIALIZERS)
+  if (options.external_initializer_file_sources) {
+    ORT_THROW_IF_ERROR(InjectFileSourcesAndCpuOverrides(*graph_, options));
+  }
+#endif
 }
 
 const NodeHashMap<std::string, std::unique_ptr<FunctionTemplate>>& Model::GetModelLocalFunctionTemplates() const {
