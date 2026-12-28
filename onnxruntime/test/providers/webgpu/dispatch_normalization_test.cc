@@ -506,7 +506,9 @@ TEST_F(WebGpuDispatchExecutionTest, StorageBindingBudget) {
       }
     }
     program.AddOutput({&output, ProgramTensorMetadataDependency::None}).SetDispatchGroupSize(1);
-    ASSERT_STATUS_NOT_OK_AND_HAS_SUBSTR(RunProgramForStatus(Ep(), program), "after eligible input packing");
+    const auto status = RunProgramForStatus(Ep(), program);
+    ASSERT_STATUS_NOT_OK_AND_HAS_SUBSTR(status, "after eligible input packing");
+    EXPECT_EQ(status.Code(), common::StatusCode::NOT_IMPLEMENTED);
   }
 }
 

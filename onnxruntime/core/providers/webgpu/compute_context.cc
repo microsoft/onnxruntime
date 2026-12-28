@@ -96,6 +96,42 @@ bool CanPack(const ProgramBase& program, const ProgramInput& input) {
   });
 }
 
+// Use spare capacity in an already segmented input when ordinary packing
+// falls one binding short. Never add segments to the larger input.
+bool TryPackSegmentedPair(const ProgramBase& program, const wgpu::Limits& limits,
+                          const InlinedVector<size_t>& candidates, InlinedVector<PackingGroup>& plan) {
+  const auto& inputs = program.Inputs();
+  const uint64_t segment_size = limits.maxStorageBufferBindingSize;
+  for (size_t i : candidates) {
+    if (std::any_of(plan.begin(), plan.end(), [i](const PackingGroup& group) {
+          return std::find(group.indices.begin(), group.indices.end(), i) != group.indices.end();
+        })) {
+      continue;
+    }
+
+    const auto& small = inputs[i];
+    const uint64_t bytes = NumberOfComponents(small.var_type) * small.tensor->DataType()->Size();
+    const uint64_t offset = AlignedOffset(StorageElements(small), small.var_type);
+    for (size_t j = 0; j < inputs.size(); ++j) {
+      const auto& large = inputs[j];
+      if (large.var_type != small.var_type || !CanPack(program, large) ||
+          large.tensor->DataType() != small.tensor->DataType() || large.tensor->SizeInBytes() <= segment_size) {
+        continue;
+      }
+      const uint64_t segments = GetStorageBufferSegmentCount(large.tensor->SizeInBytes(), segment_size);
+      const uint64_t elements = offset + StorageElements(large);
+      // The copy binds both sources and all destination segments simultaneously.
+      if (2 * segments + 1 <= limits.maxStorageBuffersPerShaderStage &&
+          elements <= std::numeric_limits<uint32_t>::max() && elements <= limits.maxBufferSize / bytes &&
+          GetStorageBufferSegmentCount(elements * bytes, segment_size) == segments) {
+        plan.push_back({{i, j}, elements});
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 // Plan before dispatching any copies. Consider small parameters first so that a
 // compatible pair of small inputs wins over a large weight or cache tensor.
 Status PlanPacking(const ProgramBase& program, const wgpu::Limits& limits, uint64_t bindings,
@@ -140,19 +176,34 @@ Status PlanPacking(const ProgramBase& program, const wgpu::Limits& limits, uint6
                return group.indices.size() < 2;
              }),
              plan.end());
-  ORT_RETURN_IF(remaining > limit, "Program ", program.Name(), " needs ", bindings,
-                " storage bindings (", remaining, " after eligible input packing), exceeding ",
-                "maxStorageBuffersPerShaderStage (", limit, ").");
+  if (remaining == limit + 1 && program.SupportsSegmentedInputPacking() &&
+      TryPackSegmentedPair(program, limits, candidates, plan)) {
+    --remaining;
+  }
+  if (remaining > limit) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED, "Program ", program.Name(), " needs ", bindings,
+                           " storage bindings (", remaining, " after eligible input packing), exceeding ",
+                           "maxStorageBuffersPerShaderStage (", limit, ").");
+  }
   return Status::OK();
 }
 
 }  // namespace
 
+Status ComputeContext::ValidateStorageBindings(const ProgramBase& program) const {
+  std::vector<uint32_t> inputs, outputs;
+  const auto bindings = webgpu_context_.program_mgr_->CalculateSegmentsForInputsAndOutputs(program, inputs, outputs);
+  if (bindings <= DeviceLimits().maxStorageBuffersPerShaderStage) return Status::OK();
+  InlinedVector<PackingGroup> plan;
+  return PlanPacking(program, DeviceLimits(), bindings, plan);
+}
+
 Status ComputeContextBase::RunWithPackedInputs(const ProgramBase& program, uint64_t bindings) {
   InlinedVector<PackingGroup> plan;
   ORT_RETURN_IF_ERROR(PlanPacking(program, DeviceLimits(), bindings, plan));
 
-  // Each copy binds a single destination and one binding per source.
+  // Ordinary groups bind one destination and one binding per source.
+  // A segmented pair is already checked against the full copy budget.
   const size_t max_sources = DeviceLimits().maxStorageBuffersPerShaderStage - 1;
   PackedProgram packed_program{program};
   InlinedVector<Tensor> buffers;

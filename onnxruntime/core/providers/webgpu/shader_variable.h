@@ -234,6 +234,7 @@ class ShaderVariableHelper : public ShaderIndicesHelper {
   std::string SetByOffsetImpl(std::string_view offset, std::string_view value, bool use_storage_type) const;
   void ValidateSubgroupMatrixStorage() const;
   std::string StorageOffset(std::string_view offset) const;
+  std::string SegmentName(uint32_t segment) const;
   std::string_view StorageType() const;
   std::string_view ValueType() const;
   std::string_view ElementType() const;

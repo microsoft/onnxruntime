@@ -27,8 +27,8 @@ allocations or copies.
 ## Automatic input packing
 
 The planner considers smaller inputs first and groups compatible tensor and
-shader storage types until the dispatch fits. Each packed buffer must fit in
-one storage binding. The planner can create several such buffers. It pads
+shader storage types until the dispatch fits. Ordinary packing uses one
+binding per packed buffer and can create several such buffers. It pads
 scalar FP16 view offsets to 32-bit word boundaries because subgroup matrix
 loads require aligned offsets and a single segment. These constraints apply
 before shader generation, when the planner cannot yet see the access pattern.
@@ -42,19 +42,26 @@ program.AddInput(ProgramInput::NoPack({input, ProgramTensorMetadataDependency::T
 return context.RunProgram(program);
 ```
 
-Each copy dispatch reserves one binding for the packed destination and uses
-the remaining bindings for sources. On an eight-binding device, 27 compatible
+If the dispatch still needs one fewer binding, programs that support
+segmented views on every input can opt in with `SupportsSegmentedInputPacking`.
+Einsum uses this retry to combine one remaining small input with an already
+segmented input when their combined storage needs no extra segments. The copy
+must fit all source and destination segments in a single dispatch.
+
+Each ordinary copy dispatch reserves one binding for the packed destination
+and uses the remaining bindings for sources. On an eight-binding device, 27 compatible
 inputs that fit in one destination take four copy dispatches. Only the copies
 are batched. The operator still runs once. Copies participate in graph capture
-and replay. Dispatch-local views preserve
-logical shapes and supply offsets in storage elements, including vector
-elements. The original program remains unchanged. The runtime recomputes
-segments and the cache key for the new layout.
+and replay. Dispatch-local views preserve logical shapes and supply offsets
+in storage elements, including vector elements. The original program remains
+unchanged. The runtime recomputes segments and the cache key for the new layout.
 
 Packing cannot reduce output bindings or the segments of a large input. If
-the planner cannot fit the dispatch, it reports the program, binding demand
-and device limit before allocating temporary buffers or recording copies.
-Such a kernel needs smaller batches or a different algorithm. For example,
+the planner cannot fit the dispatch, it returns `NOT_IMPLEMENTED` with the
+program, binding demand and device limit before recording packing copies.
+Use `ValidateStorageBindings` to check a later dispatch before modifying
+caller-owned state, as DynamicSparseAttention does before appending K/V.
+Some kernels need smaller batches or a different algorithm. For example,
 stepwise LSTM can write its sequence output in a separate dispatch.
 
 ## Checks

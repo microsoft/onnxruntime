@@ -265,6 +265,11 @@ void ShaderIndicesHelper::Impl(OStringStream& ss) const {
   }
 }
 
+std::string ShaderVariableHelper::SegmentName(uint32_t segment) const {
+  // Keep numbered segments distinct from every base name, including storage_input11.
+  return segment == 0 ? storage_name_ : MakeString("segment", segment, "_", storage_name_);
+}
+
 void ShaderVariableHelper::Impl(OStringStream& ss) const {
   ShaderIndicesHelper::Impl(ss);
 
@@ -348,7 +353,7 @@ void ShaderVariableHelper::Impl(OStringStream& ss) const {
     // case 0 (base buffer name_)
     SS_APPEND(ss, "    case 0u: { return ", make_get_return_expr(storage_name_), "; }\n");
     for (uint32_t i = 1; i < segments_; ++i) {
-      SS_APPEND(ss, "    case ", i, "u: { return ", make_get_return_expr(storage_name_ + std::to_string(i)), "; }\n");
+      SS_APPEND(ss, "    case ", i, "u: { return ", make_get_return_expr(SegmentName(i)), "; }\n");
     }
     SS_APPEND(ss, "    default: { return ", make_get_return_expr(storage_name_), "; }\n");
     SS_APPEND(ss, "  }\n");
@@ -363,7 +368,7 @@ void ShaderVariableHelper::Impl(OStringStream& ss) const {
     SS_APPEND(ss, "  switch(buffer_index) {\n");
     SS_APPEND(ss, "    case 0u: { return ", storage_name_, "[local_offset]; }\n");
     for (uint32_t i = 1; i < segments_; ++i) {
-      SS_APPEND(ss, "    case ", i, "u: { return ", storage_name_, i, "[local_offset]; }\n");
+      SS_APPEND(ss, "    case ", i, "u: { return ", SegmentName(i), "[local_offset]; }\n");
     }
     SS_APPEND(ss, "    default: { return ", storage_name_, "[local_offset]; }\n");
     SS_APPEND(ss, "  }\n");
@@ -395,7 +400,7 @@ void ShaderVariableHelper::Impl(OStringStream& ss) const {
     SS_APPEND(ss, "  switch(buffer_index) {\n");
     SS_APPEND(ss, "    case 0u: { ", storage_name_, "[local_offset] = ", stored_value, "; return; }\n");
     for (uint32_t i = 1; i < segments_; ++i) {
-      SS_APPEND(ss, "    case ", i, "u: { ", storage_name_, i, "[local_offset] = ", stored_value, "; return; }\n");
+      SS_APPEND(ss, "    case ", i, "u: { ", SegmentName(i), "[local_offset] = ", stored_value, "; return; }\n");
     }
     SS_APPEND(ss, "    default: { ", storage_name_, "[local_offset] = ", stored_value, "; return; }\n");
     SS_APPEND(ss, "  }\n");
@@ -410,7 +415,7 @@ void ShaderVariableHelper::Impl(OStringStream& ss) const {
     SS_APPEND(ss, "  switch(buffer_index) {\n");
     SS_APPEND(ss, "    case 0u: { ", storage_name_, "[local_offset] = value; return; }\n");
     for (uint32_t i = 1; i < segments_; ++i) {
-      SS_APPEND(ss, "    case ", i, "u: { ", storage_name_, i, "[local_offset] = value; return; }\n");
+      SS_APPEND(ss, "    case ", i, "u: { ", SegmentName(i), "[local_offset] = value; return; }\n");
     }
     SS_APPEND(ss, "    default: { ", storage_name_, "[local_offset] = value; return; }\n");
     SS_APPEND(ss, "  }\n");

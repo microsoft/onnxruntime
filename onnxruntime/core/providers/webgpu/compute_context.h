@@ -205,6 +205,9 @@ class ComputeContext final : public ComputeContextBase {
 
   ~ComputeContext() = default;
 
+  // Check a later dispatch before an earlier one modifies caller-owned state.
+  Status ValidateStorageBindings(const ProgramBase& program) const;
+
   //
   // Get the kernel context.
   //

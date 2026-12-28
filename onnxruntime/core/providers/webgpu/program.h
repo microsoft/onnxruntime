@@ -389,6 +389,9 @@ class ProgramBase {
 
   virtual Status GenerateShaderCode(ShaderHelper& shader) const = 0;
 
+  // Only opt in if every input can use segmented views. Matrix loads require a single segment.
+  virtual bool SupportsSegmentedInputPacking() const { return false; }
+
   //
   // Properties Getters
   //

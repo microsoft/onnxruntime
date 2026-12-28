@@ -726,6 +726,52 @@ Status DynamicSparseAttention::ComputeInternal(onnxruntime::webgpu::ComputeConte
       static_cast<uint64_t>(parameters.batch_size) * parameters.sequence_length * parameters.num_heads);
   const bool has_position_ids = parameters.do_rotary && position_ids != nullptr;
 
+  // Check the final layout before initializing or updating any K/V buffers.
+  // Packing itself must run after AppendKv so it sees the new cache contents.
+  DynamicSparseAttentionProgram attention_program(
+      has_selection, local_plus_selected, selected_from_auxiliary, has_auxiliary_value,
+      head_sink != nullptr, use_smooth_softmax);
+  attention_program.CacheHint(has_selection, local_plus_selected, selected_from_auxiliary, has_auxiliary_value,
+                              head_sink != nullptr, use_smooth_softmax)
+      .AddInputs({
+          {&prepared_query, ProgramTensorMetadataDependency::TypeAndRank},
+          {present_key_output, ProgramTensorMetadataDependency::TypeAndRank},
+          {present_value_output, ProgramTensorMetadataDependency::TypeAndRank},
+      });
+  if (selected_from_auxiliary && has_selection) {
+    attention_program.AddInput({auxiliary_key, ProgramTensorMetadataDependency::TypeAndRank});
+    if (has_auxiliary_value) {
+      attention_program.AddInput({auxiliary_value, ProgramTensorMetadataDependency::TypeAndRank});
+    }
+  }
+  if (has_selection) {
+    attention_program.AddInputs({
+        {selected_indices, ProgramTensorMetadataDependency::TypeAndRank},
+        {selected_counts, ProgramTensorMetadataDependency::TypeAndRank},
+    });
+  }
+  attention_program.AddInput({seqlens_k, ProgramTensorMetadataDependency::TypeAndRank});
+  if (head_sink != nullptr) {
+    attention_program.AddInput({head_sink, ProgramTensorMetadataDependency::TypeAndRank});
+  }
+  attention_program
+      .AddOutput({output, ProgramTensorMetadataDependency::TypeAndRank})
+      .AddUniformVariables({
+          {narrow<uint32_t>(parameters.sequence_length)},
+          {narrow<uint32_t>(parameters.num_heads)},
+          {narrow<uint32_t>(parameters.kv_num_heads)},
+          {narrow<uint32_t>(parameters.head_size)},
+          {narrow<uint32_t>(parameters.cache_capacity)},
+          {narrow<uint32_t>(parameters.auxiliary_sequence_length)},
+          {narrow<uint32_t>(parameters.max_selected)},
+          {narrow<uint32_t>(std::max(parameters.local_window_size, 0))},
+          {parameters.scale},
+          {query_workgroups},
+      })
+      .SetDispatchGroupSize(query_workgroups)
+      .SetWorkgroupSize(kAttentionWorkgroupSize);
+  ORT_RETURN_IF_ERROR(context.ValidateStorageBindings(attention_program));
+
   DynamicSparseAttentionPrepareQueryProgram prepare_query_program(
       parameters.is_packed_qkv, parameters.use_qk_norm, parameters.do_rotary,
       parameters.rotary_interleaved, has_position_ids);
@@ -844,49 +890,6 @@ Status DynamicSparseAttention::ComputeInternal(onnxruntime::webgpu::ComputeConte
       .SetDispatchGroupSize(append_workgroups)
       .SetWorkgroupSize(kAttentionWorkgroupSize);
   ORT_RETURN_IF_ERROR(context.RunProgram(append_kv_program));
-
-  DynamicSparseAttentionProgram attention_program(
-      has_selection, local_plus_selected, selected_from_auxiliary, has_auxiliary_value,
-      head_sink != nullptr, use_smooth_softmax);
-  attention_program.CacheHint(has_selection, local_plus_selected, selected_from_auxiliary, has_auxiliary_value,
-                              head_sink != nullptr, use_smooth_softmax)
-      .AddInputs({
-          {&prepared_query, ProgramTensorMetadataDependency::TypeAndRank},
-          {present_key_output, ProgramTensorMetadataDependency::TypeAndRank},
-          {present_value_output, ProgramTensorMetadataDependency::TypeAndRank},
-      });
-  if (selected_from_auxiliary && has_selection) {
-    attention_program.AddInput({auxiliary_key, ProgramTensorMetadataDependency::TypeAndRank});
-    if (has_auxiliary_value) {
-      attention_program.AddInput({auxiliary_value, ProgramTensorMetadataDependency::TypeAndRank});
-    }
-  }
-  if (has_selection) {
-    attention_program.AddInputs({
-        {selected_indices, ProgramTensorMetadataDependency::TypeAndRank},
-        {selected_counts, ProgramTensorMetadataDependency::TypeAndRank},
-    });
-  }
-  attention_program.AddInput({seqlens_k, ProgramTensorMetadataDependency::TypeAndRank});
-  if (head_sink != nullptr) {
-    attention_program.AddInput({head_sink, ProgramTensorMetadataDependency::TypeAndRank});
-  }
-  attention_program
-      .AddOutput({output, ProgramTensorMetadataDependency::TypeAndRank})
-      .AddUniformVariables({
-          {narrow<uint32_t>(parameters.sequence_length)},
-          {narrow<uint32_t>(parameters.num_heads)},
-          {narrow<uint32_t>(parameters.kv_num_heads)},
-          {narrow<uint32_t>(parameters.head_size)},
-          {narrow<uint32_t>(parameters.cache_capacity)},
-          {narrow<uint32_t>(parameters.auxiliary_sequence_length)},
-          {narrow<uint32_t>(parameters.max_selected)},
-          {narrow<uint32_t>(std::max(parameters.local_window_size, 0))},
-          {parameters.scale},
-          {query_workgroups},
-      })
-      .SetDispatchGroupSize(query_workgroups)
-      .SetWorkgroupSize(kAttentionWorkgroupSize);
   return context.RunProgram(attention_program);
 }
 

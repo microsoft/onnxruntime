@@ -195,6 +195,95 @@ class WebGpuStorageBindingTest : public testing::Test {
   wgpu::Device device_;
 };
 
+TEST_F(WebGpuStorageBindingTest, AttentionPreflightPreservesAliasedCaches) {
+  // All full-size floats occupy one binding each. Only the three int32
+  // inputs can share a binding, and only when (max_selected + 2) * 4 fits.
+  for (int width : {64, 62}) {
+    SCOPED_TRACE(width);
+    StorageBindingOpTester test("DynamicSparseAttention", 1, kMSDomain);
+    test.MarkExecuted();
+    test.AddAttribute<int64_t>("num_heads", 1);
+    test.AddAttribute<int64_t>("kv_num_heads", 1);
+    test.AddAttribute<int64_t>("local_window_size", 1);
+    test.AddAttribute("attention_mode", std::string("local_plus_selected"));
+    test.AddAttribute("selected_kv_source", std::string("auxiliary"));
+    test.AddAttribute<int64_t>("auxiliary_kv_shared", 0);
+    test.AddInput<float>("query", {1, 1, 64}, std::vector<float>(64, 0.f));
+    test.AddInput<float>("key", {1, 1, 64}, std::vector<float>(64, 2.f));
+    test.AddInput<float>("value", {1, 1, 64}, std::vector<float>(64, 3.f));
+    test.AddInput<float>("past_key", {1, 1, 1, 64}, std::vector<float>(64, -7.f));
+    test.AddInput<float>("past_value", {1, 1, 1, 64}, std::vector<float>(64, -9.f));
+    test.AddInput<float>("auxiliary_key", {1, 1, 1, 64}, std::vector<float>(64, 4.f));
+    test.AddInput<float>("auxiliary_value", {1, 1, 1, 64}, std::vector<float>(64, 6.f));
+    test.AddInput<int32_t>("selected_indices", {1, width}, std::vector<int32_t>(width, 0));
+    test.AddInput<int32_t>("selected_counts", {1}, {1});
+    test.AddInput<int32_t>("seqlens_k", {1}, {0});
+    test.AddInput<int32_t>("total_sequence_length", {}, {1});
+    test.AddOptionalInputEdge<float>();
+    test.AddOptionalInputEdge<float>();
+    test.AddOptionalInputEdge<int64_t>();
+    test.AddOptionalInputEdge<float>();
+    test.AddOptionalInputEdge<float>();
+    test.AddInput<float>("head_sink", {1}, {0.f});
+    test.AddOutput<float>("output", {1, 1, 64}, std::vector<float>(64, 3.f));
+    test.AddOutput<float>("present_key", {1, 1, 1, 64}, std::vector<float>(64, 2.f));
+    test.AddOutput<float>("present_value", {1, 1, 1, 64}, std::vector<float>(64, 3.f));
+
+    auto& model = test.BuildModel();
+    ASSERT_STATUS_OK(model.MainGraph().Resolve());
+    const std::string bytes = model.ToProto().SerializeAsString();
+    SessionOptions options;
+    ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+    InferenceSession session(options, GetEnvironment());
+    auto provider = CreateEp({}, 256);
+    auto* ep = provider.get();
+    ASSERT_STATUS_OK(session.RegisterExecutionProvider(std::move(provider)));
+    ASSERT_STATUS_OK(session.Load(bytes.data(), static_cast<int>(bytes.size())));
+    ASSERT_STATUS_OK(session.Initialize());
+    auto allocator = session.GetAllocator(OrtMemoryInfo(WEBGPU_BUFFER, OrtDeviceAllocator, ep->GetDevice()));
+    ASSERT_NE(allocator, nullptr);
+    auto transfer = ep->GetDataTransfer();
+    std::unique_ptr<IOBinding> binding;
+    ASSERT_STATUS_OK(session.NewIOBinding(&binding));
+    OrtValue caches[2];
+    for (const auto& input : test.GetInputData()) {
+      if (!input.def.Exists()) continue;
+      const auto& name = input.def.Name();
+      if (name == "past_key" || name == "past_value") {
+        const auto& cpu = input.data.Get<Tensor>();
+        Tensor gpu(cpu.DataType(), cpu.Shape(), allocator);
+        ASSERT_STATUS_OK(transfer->CopyTensor(cpu, gpu));
+        auto& cache = caches[name == "past_key" ? 0 : 1];
+        Tensor::InitOrtValue(std::move(gpu), cache);
+        ASSERT_STATUS_OK(binding->BindInput(name, cache));
+      } else {
+        ASSERT_STATUS_OK(binding->BindInput(name, input.data));
+      }
+    }
+    ASSERT_STATUS_OK(binding->BindOutput("output", ep->GetDevice()));
+    ASSERT_STATUS_OK(binding->BindOutput("present_key", caches[0]));
+    ASSERT_STATUS_OK(binding->BindOutput("present_value", caches[1]));
+    ASSERT_STATUS_OK(binding->SynchronizeInputs());
+    const auto status = session.Run(RunOptions{}, *binding);
+    if (width == 64) {
+      EXPECT_EQ(status.Code(), common::StatusCode::NOT_IMPLEMENTED) << status.ErrorMessage();
+      EXPECT_NE(status.ErrorMessage().find("9 after eligible input packing"), std::string::npos);
+    } else {
+      ASSERT_STATUS_OK(status);
+    }
+    for (int i = 0; i < 2; ++i) {
+      const auto& gpu = caches[i].Get<Tensor>();
+      Tensor result(gpu.DataType(), gpu.Shape(), std::make_shared<CPUAllocator>());
+      ASSERT_STATUS_OK(transfer->CopyTensor(gpu, result));
+      const float expected = width == 64 ? (i == 0 ? -7.f : -9.f) : (i == 0 ? 2.f : 3.f);
+      SCOPED_TRACE(i);
+      for (float value : result.DataAsSpan<float>()) {
+        ASSERT_EQ(value, expected);
+      }
+    }
+  }
+}
+
 TEST_F(WebGpuStorageBindingTest, EinsumManyInputs) {
   for (int count : {7, 8, 9, 17, 33}) {
     SCOPED_TRACE(count);
@@ -402,6 +491,49 @@ TEST_F(WebGpuStorageBindingTest, StepwiseLstmWithSegmentedSequence) {
   Run(test, {}, 256);
 }
 
+TEST_F(WebGpuStorageBindingTest, EinsumNumberedSegments) {
+  // With i=13 the seven vectors pack into two buffers. With i=3 the
+  // second segment of input1 must not collide with the separate input11.
+  for (bool segmented : {false, true}) {
+    const int rows = segmented ? 3 : 13;
+    const int cols = segmented ? 22 : 2;
+    OpTester test("Einsum", 12);
+    std::string equation;
+    for (int i = 0; i < 12; ++i) {
+      if (i) equation += ',';
+      const bool matrix = segmented ? i == 1 : i == 0 || i >= 8;
+      equation += matrix ? "ij" : "i";
+      std::vector<int64_t> shape{rows};
+      if (matrix) shape.push_back(cols);
+      std::vector<float> values(matrix ? rows * cols : rows, i == 11 ? 3.f : 1.f);
+      if (matrix && segmented) values[64] = 5.f;
+      test.AddInput<float>(("X" + std::to_string(i)).c_str(), shape, values);
+    }
+    test.AddAttribute("equation", equation + "->ij");
+    std::vector<float> expected(rows * cols, 3.f);
+    if (segmented) expected[64] = 15.f;
+    test.AddOutput<float>("Y", {rows, cols}, expected);
+    Run(test, {}, 256);
+  }
+}
+
+TEST_F(WebGpuStorageBindingTest, EinsumMixedSegmentPair) {
+  // Four 192-byte vectors and two 288-byte vectors need eight bindings
+  // before the output. A 192+288 pair fits in two segments instead of three.
+  OpTester test("Einsum", 12);
+  test.AddAttribute("equation", std::string("ij,ij,ij,ij,ik,ik->i"));
+  for (int i = 0; i < 6; ++i) {
+    const int cols = i < 4 ? 2 : 3;
+    std::vector<float> values(24 * cols, 1.f);
+    if (i == 4) values[16] = 4.f;  // First element in the second packed segment.
+    test.AddInput<float>(("X" + std::to_string(i)).c_str(), {24, cols}, values);
+  }
+  std::vector<float> expected(24, 6.f);
+  expected[5] = 12.f;
+  test.AddOutput<float>("Y", {24}, expected);
+  Run(test, {}, 256);
+}
+
 TEST_F(WebGpuStorageBindingTest, EinsumMultiplePackedBuffers) {
   // 33 inputs of 12 bytes cannot share a single 256-byte binding.
   // Give each group a distinct non-unit factor to check both backing buffers.
@@ -410,10 +542,14 @@ TEST_F(WebGpuStorageBindingTest, EinsumMultiplePackedBuffers) {
   for (int i = 0; i < 33; ++i) {
     if (i) equation += ',';
     equation += 'i';
-    test.AddInput<float>(("X" + std::to_string(i)).c_str(), {3}, {i == 1 ? 2.f : 1.f, i == 22 ? 3.f : 1.f, 1.f});
+    std::vector<float> values{1.f, 1.f, 1.f};
+    if (i == 0) values = {7.f, 11.f, 13.f};
+    if (i == 20) values = {3.f, 2.f, 1.f};  // Last view in the first buffer.
+    if (i == 21) values = {2.f, 3.f, 5.f};  // First view in the second buffer.
+    test.AddInput<float>(("X" + std::to_string(i)).c_str(), {3}, values);
   }
   test.AddAttribute("equation", equation + "->i");
-  test.AddOutput<float>("Y", {3}, {2.f, 3.f, 1.f});
+  test.AddOutput<float>("Y", {3}, {42.f, 66.f, 65.f});
   Run(test, {}, 256);
 }
 
