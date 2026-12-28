@@ -968,6 +968,52 @@ TEST(MatMulNBitsQLoRA, NarrowKParallelReduction) {
   }
 }
 
+TEST(MatMulNBitsQLoRA, AdrenoNarrowPrefillFp16UpCancellation) {
+#if defined(ORT_USE_EP_API_ADAPTERS)
+  GTEST_SKIP() << "Requires direct adapter capability inspection.";
+#else
+  auto probe = DefaultWebGpuExecutionProvider();
+  ASSERT_NE(probe, nullptr);
+  const auto& gpu = webgpu::WebGpuContextFactory::GetContext(probe->GetDeviceId());
+  const auto& adapter = gpu.AdapterInfo();
+  if (adapter.vendor != std::string_view{"qualcomm"} ||
+      !gpu.DeviceHasFeature(wgpu::FeatureName::SubgroupSizeControl) ||
+      adapter.subgroupMinSize > 128 || adapter.subgroupMaxSize < 128 ||
+      !contrib::webgpu::HasDP4ADeviceSupport(probe->GetDeviceId())) {
+    GTEST_SKIP() << "Requires the Qualcomm wave128 DP4A prefill path.";
+  }
+
+  constexpr int64_t m = 128, n = 16, k = 2048, rank = 32;
+  std::vector<uint8_t> bq(n * rank, 1);
+  for (int64_t col = 0; col < n; ++col) {
+    std::fill_n(bq.begin() + col * rank, rank / 2, uint8_t{255});
+  }
+
+  // The dense CPU reference gives a base of 1 and T of 4 for each rank.
+  // The two halves of the up projection cancel in FP32, but either overflows FP16.
+  constexpr float base = k * 0.125f / 256.0f;
+  OpTester test("MatMulNBitsQLoRA", 1, kMSDomain);
+  test.AddAttribute<int64_t>("K", k);
+  test.AddAttribute<int64_t>("N", n);
+  test.AddAttribute<int64_t>("accuracy_level", 4);
+  test.AddInput<MLFloat16>("X", {m, k}, std::vector<MLFloat16>(m * k, MLFloat16(0.125f)));
+  test.AddInput<uint8_t>("W", {n, k / 32, 16}, std::vector<uint8_t>(n * k / 2, 0x99), true);
+  test.AddInput<MLFloat16>("S", {n, k / 32}, std::vector<MLFloat16>(n * k / 32, MLFloat16(1.0f / 256)), true);
+  test.AddInput<uint8_t>("AQ", {rank, k / 32, 32}, std::vector<uint8_t>(rank * k, 129));
+  test.AddInput<MLFloat16>("AS", {rank, k / 32}, std::vector<MLFloat16>(rank * k / 32, MLFloat16(1.0f / 64)));
+  test.AddInput<uint8_t>("BQ", {n, 1, rank}, bq);
+  test.AddInput<MLFloat16>("BS", {n, 1}, std::vector<MLFloat16>(n, MLFloat16(256.0f)));
+  test.AddOutput<MLFloat16>("Y", {m, n}, std::vector<MLFloat16>(m * n, MLFloat16(base)));
+
+  ConfigOptions options;
+  ASSERT_STATUS_OK(options.AddConfigEntry(webgpu::options::kEnableMatmulFp32Accumulation,
+                                          webgpu::options::kEnableMatmulFp32Accumulation_OFF));
+  std::vector<std::unique_ptr<IExecutionProvider>> eps;
+  eps.push_back(WebGpuExecutionProviderWithOptions(options));
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &eps);
+#endif
+}
+
 TEST(MatMulNBitsQLoRA, DecodeSubgroupReduction) {
 #if defined(ORT_USE_EP_API_ADAPTERS)
   GTEST_SKIP() << "Hardware-specific specialization checks require direct adapter capability inspection.";

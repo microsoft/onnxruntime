@@ -185,8 +185,10 @@ QLoRABaseDispatch GetQLoRABaseDispatch(onnxruntime::webgpu::ComputeContext& cont
   const bool prefer_tiled_small_m = !base.dp4a && !single_scale_weights &&
                                     CanApplyWideTileMatMulNBits(m, k, 32, 4) &&
                                     ShouldPreferTiledSmallMOverWideTile(batch_count, m, n, is_f16);
-  base.separate_up = !base.subgroup_matrix &&
-                     (prefer_tiled_small_m || (base.dp4a && UseTiledQLoRAOutput(context, m, n)));
+  // Keep the narrow K-parallel kernel's FP32 adapter reduction for FP16 inputs.
+  const bool split_tiled_dp4a = base.dp4a && UseTiledQLoRAOutput(context, m, n) &&
+                                !UseDP4AKParallel(m, n, k, kMinMForTileOptimization, false);
+  base.separate_up = !base.subgroup_matrix && (prefer_tiled_small_m || split_tiled_dp4a);
   return base;
 }
 
