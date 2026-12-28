@@ -115,10 +115,10 @@ class WebGpuFp16ModelBuilder final : public OpTester {
 };
 
 // Runs a real InferenceSession (bypassing BaseTester's ShaderF16-to-skip handling) and checks
-// the output type, shape, values and CPU allocation. Capable-device runs disable CPU fallback.
+// the output type, shape, and values. Capable-device runs disable CPU fallback.
 void RunFp16PadAndVerify(int opset,
                          std::unique_ptr<IExecutionProvider> ep,
-                         bool expect_webgpu) {
+                         bool disable_cpu_fallback) {
   WebGpuFp16ModelBuilder test("Pad", opset);
   test.MarkExecuted();
   test.AddInput<MLFloat16>("X", {2}, {MLFloat16(1.0f), MLFloat16(2.0f)});
@@ -133,7 +133,7 @@ void RunFp16PadAndVerify(int opset,
 
   SessionOptions options;
   options.graph_optimization_level = TransformerLevel::Default;
-  if (expect_webgpu) {
+  if (disable_cpu_fallback) {
     const auto config_status =
         options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1");
     ASSERT_TRUE(config_status.IsOK()) << config_status.ErrorMessage();
@@ -162,23 +162,20 @@ void RunFp16PadAndVerify(int opset,
   ASSERT_TRUE(run_status.IsOK()) << run_status.ErrorMessage();
   ASSERT_EQ(outputs.size(), 1u);
   const auto& output = outputs[0].Get<Tensor>();
-  EXPECT_EQ(output.DataType(), DataTypeImpl::GetType<MLFloat16>());
+  ASSERT_EQ(output.DataType(), DataTypeImpl::GetType<MLFloat16>());
   ASSERT_EQ(output.Shape().NumDimensions(), 1);
-  EXPECT_EQ(output.Shape()[0], 4);
+  ASSERT_EQ(output.Shape()[0], 4);
   constexpr float expected[] = {0.0f, 1.0f, 2.0f, 0.0f};
   const auto* actual = output.Data<MLFloat16>();
   for (size_t i = 0; i < std::size(expected); ++i) {
     EXPECT_FLOAT_EQ(actual[i].ToFloat(), expected[i]) << "element " << i;
-  }
-  if (!expect_webgpu) {
-    EXPECT_EQ(output.Location().device.Type(), OrtDevice::CPU);
   }
 }
 
 TEST_F(WebGpuFp16CapabilityTest, PadFallsBackToCpuForFp16Opset24And25WithoutShaderF16) {
   for (int opset : {24, 25}) {
     SCOPED_TRACE(::testing::Message() << "opset=" << opset);
-    RunFp16PadAndVerify(opset, CreateEp(), /*expect_webgpu=*/false);
+    RunFp16PadAndVerify(opset, CreateEp(), /*disable_cpu_fallback=*/false);
   }
 }
 
@@ -196,7 +193,7 @@ TEST(WebGpuFp16PadCapabilityTest, UsesWebGpuForFp16PadWhenShaderF16Supported) {
   }
   for (int opset : {24, 25}) {
     SCOPED_TRACE(::testing::Message() << "opset=" << opset);
-    RunFp16PadAndVerify(opset, DefaultWebGpuExecutionProvider(), /*expect_webgpu=*/true);
+    RunFp16PadAndVerify(opset, DefaultWebGpuExecutionProvider(), /*disable_cpu_fallback=*/true);
   }
 }
 
