@@ -12,13 +12,13 @@
 
 #include "gtest/gtest.h"
 
-#include "core/providers/webgpu/nn/conv_algorithm.h"
 #include "core/providers/webgpu/nn/fuse_utils.h"
-#include "core/providers/webgpu/webgpu_provider_options.h"
 #if !defined(ORT_USE_EP_API_ADAPTERS)
 #include "core/providers/webgpu/nn/conv2d_spatial_tiled.h"
+#include "core/providers/webgpu/nn/conv_algorithm.h"
 #include "core/providers/webgpu/webgpu_context.h"
 #include "core/providers/webgpu/webgpu_provider_factory_creator.h"
+#include "core/providers/webgpu/webgpu_provider_options.h"
 #endif
 #include "core/session/onnxruntime_session_options_config_keys.h"
 #include "default_providers.h"
@@ -432,15 +432,16 @@ TEST(Conv2dSpatialTiledEndToEndTest, FusedActivations) {
   }
 }
 
+#if !defined(ORT_USE_EP_API_ADAPTERS)
 std::unique_ptr<IExecutionProvider> WebGpuExecutionProviderWithConvAlgorithm(ConvAlgorithm algorithm,
                                                                              bool channels_last = true) {
   ConfigOptions provider_options;
-  const std::string name{ConvAlgorithmName(algorithm)};
-  ORT_THROW_IF_ERROR(provider_options.AddConfigEntry(options::kConvAlgorithm, name.c_str()));
+  WebGpuExecutionProviderTestOptions test_options;
+  test_options.forced_conv_algorithm = algorithm;
   if (!channels_last) {
     ORT_THROW_IF_ERROR(provider_options.AddConfigEntry(options::kPreferredLayout, options::kPreferredLayout_NCHW));
   }
-  return WebGpuExecutionProviderWithOptions(provider_options);
+  return WebGpuExecutionProviderWithTestOptions(provider_options, test_options);
 }
 
 TEST(WebGpuConvAlgorithmTest, ForceNchwPointwisePaths) {
@@ -467,9 +468,6 @@ TEST(WebGpuConvAlgorithmTest, ForceNchwPointwisePaths) {
 }
 
 TEST(WebGpuConvAlgorithmTest, ForceOverlappingFp16Paths) {
-#if defined(ORT_USE_EP_API_ADAPTERS)
-  GTEST_SKIP() << "The FP16 feature check requires the built-in WebGPU EP.";
-#else
   for (const auto& [algorithm, program] : {
            std::pair{ConvAlgorithm::Im2ColMatMul, "Im2ColMatMul"},
            std::pair{ConvAlgorithm::SpatialTiled, "Conv2dSpatialTiled"},
@@ -486,16 +484,13 @@ TEST(WebGpuConvAlgorithmTest, ForceOverlappingFp16Paths) {
       }
     }
   }
-#endif
 }
 
-#if !defined(ORT_USE_EP_API_ADAPTERS)
 TEST(WebGpuConvAlgorithmTest, ForceIm2ColWithOddInputChannels) {
   RunConv2dSpatialTiledEndToEndTest<MLFloat16>(true, "SAME_UPPER", true, true, "", {},
                                                WebGpuExecutionProviderWithConvAlgorithm(ConvAlgorithm::Im2ColMatMul),
                                                {.program = "Im2ColMatMul"}, /*cin=*/3);
 }
-#endif
 
 TEST(WebGpuConvAlgorithmTest, ForcedIm2ColRejectsFp32) {
   RunConv2dSpatialTiledEndToEndTest<float>(false, "", true, true, "", {},
@@ -503,7 +498,6 @@ TEST(WebGpuConvAlgorithmTest, ForcedIm2ColRejectsFp32) {
                                            {.error = "Forced WebGPU Conv algorithm im2col_matmul is not available"});
 }
 
-#if !defined(ORT_USE_EP_API_ADAPTERS)
 TEST(WebGpuConvAlgorithmTest, SpatialTiledUsesNarrowTileOnLimitedDevice) {
   uint32_t pixel_block_width;
   {

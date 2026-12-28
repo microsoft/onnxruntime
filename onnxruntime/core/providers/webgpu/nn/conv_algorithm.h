@@ -3,7 +3,6 @@
 
 #pragma once
 
-#include <array>
 #include <string_view>
 
 namespace onnxruntime::webgpu {
@@ -16,16 +15,6 @@ enum class ConvAlgorithm {
   Conv2dMM,
   Grouped,
   Conv3D,
-};
-
-inline constexpr std::array kConvAlgorithms{
-    ConvAlgorithm::SubgroupMatrix,
-    ConvAlgorithm::Im2ColMatMul,
-    ConvAlgorithm::MatMul,
-    ConvAlgorithm::SpatialTiled,
-    ConvAlgorithm::Conv2dMM,
-    ConvAlgorithm::Grouped,
-    ConvAlgorithm::Conv3D,
 };
 
 constexpr std::string_view ConvAlgorithmName(ConvAlgorithm algorithm) {
