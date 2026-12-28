@@ -21,6 +21,7 @@ env:
   OnnxRuntimeBuildDirectory: ${{ github.workspace }}
   DocUpdateNeeded: false
   ONNXRUNTIME_TEST_GPU_DEVICE_ID: "0"
+  ORT_DISABLE_TEST_RESUME: ${{ vars.ORT_DISABLE_TEST_RESUME }}
 
 jobs:
   webgpu_compile_x64_RelWithDebInfo:

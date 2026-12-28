@@ -5,11 +5,17 @@
 Records only the identifiers of independently completed, passing test units
 (workflow steps or fixed GoogleTest shards) in a JSON state file bound to
 `(GITHUB_RUN_ID, GITHUB_SHA, job_key, attempt)`. On a subsequent rerun of the
-same workflow run (`Re-run failed jobs`), already-passed units are skipped and
-every remaining unit runs in full using its original command and environment.
+same workflow run (`Re-run failed jobs` or `Re-run all jobs` — both increment
+`github.run_attempt` under the same `GITHUB_RUN_ID` and `GITHUB_SHA`),
+already-passed units are skipped and every remaining unit runs in full using
+its original command and environment.
+
+To force a full rerun on all jobs (including after rebuilding binaries via
+"Re-run all jobs"), set the repository variable / environment variable
+`ORT_DISABLE_TEST_RESUME=1`.
 
 All resume decisions are fail-closed: missing, corrupt, mismatched, or disabled
-(`ORT_DISABLE_TEST_RESUME=1`) state automatically falls back to running every unit.
+state automatically falls back to running every unit.
 """
 
 from __future__ import annotations
@@ -20,11 +26,13 @@ import json
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
 SCHEMA_VERSION = 1
 _DISABLE_ENV_VAR = "ORT_DISABLE_TEST_RESUME"
+_EMPTY_GTEST_SHARD_RE = re.compile(r"^\s*(?:\d+:\s+)?\[==========\]\s+(?:Running\s+)?0 tests from 0 test suites\b")
 
 
 def is_resume_disabled() -> bool:
@@ -62,11 +70,11 @@ def load_resume_state(
     """Load and validate a resume state file.
 
     Returns None (fail-closed -> full run) if resume is disabled, the file is
-    missing/unreadable/invalid JSON, the schema version differs, the persisted
-    `(run_id, sha, job_key)` does not match the current run, or (when
-    `GITHUB_RUN_ATTEMPT > 1`) the persisted `attempt` fails the ordering check
-    (`< current_attempt` by default, or `<= current_attempt` when
-    `allow_same_attempt=True` for intra-attempt multi-step updates).
+    missing/unreadable/invalid UTF-8/invalid JSON, the schema version is not
+    the exact integer `SCHEMA_VERSION`, the persisted `(run_id, sha, job_key)`
+    does not match the current run, or the persisted `attempt` fails the
+    ordering check (`< current_attempt` by default, or `<= current_attempt`
+    when `allow_same_attempt=True` for intra-attempt multi-step updates).
     """
     if is_resume_disabled() or not state_path:
         return None
@@ -75,9 +83,12 @@ def load_resume_state(
         return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
-    if not isinstance(data, dict) or data.get("version") != SCHEMA_VERSION:
+    if not isinstance(data, dict):
+        return None
+    version = data.get("version")
+    if type(version) is not int or version != SCHEMA_VERSION:
         return None
 
     run_id = os.environ.get("GITHUB_RUN_ID", "") if expected_run_id is None else expected_run_id
@@ -101,7 +112,7 @@ def load_resume_state(
 
     if current_attempt is not None:
         stored_attempt = data.get("attempt")
-        if not isinstance(stored_attempt, int) or isinstance(stored_attempt, bool) or stored_attempt < 1:
+        if type(stored_attempt) is not int or stored_attempt < 1:
             return None
         if allow_same_attempt:
             if stored_attempt > current_attempt:
@@ -163,15 +174,14 @@ def run_resumable_step(
     job_key: str,
     cwd: str | None = None,
     shell_cmd: str | None = None,
-    force_run_if_step_unpassed: str | None = None,
     extra_env: dict[str, str | None] | None = None,
+    fail_on_output_regex: re.Pattern[str] | None = None,
 ) -> int:
     """Run an independent CI test unit, skipping it if already recorded in `passed`."""
     state = _load_or_init_state(state_file, job_key)
     passed: list[str] = state["passed"]
 
-    dependent_unpassed = bool(force_run_if_step_unpassed) and force_run_if_step_unpassed not in passed
-    if step_id in passed and not dependent_unpassed and not is_resume_disabled():
+    if step_id in passed and not is_resume_disabled():
         msg = f"Resumed unit `{step_id}`: already passed in prior attempt; skipping."
         print(f"[test-resume] {msg}", flush=True)
         append_github_summary([f"- {msg}"])
@@ -186,19 +196,54 @@ def run_resumable_step(
             else:
                 env[key] = value
 
-    if shell_cmd is not None:
-        proc = subprocess.run(shell_cmd, cwd=cwd, env=env, shell=True, check=False)
+    output_matched_fail = False
+    if fail_on_output_regex is not None:
+        # Tee combined stdout/stderr live while scanning for forbidden patterns (e.g. empty GTest shard).
+        with subprocess.Popen(
+            shell_cmd if shell_cmd is not None else command,
+            cwd=cwd,
+            env=env,
+            shell=shell_cmd is not None,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        ) as proc:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                try:
+                    sys.stdout.write(line)
+                except UnicodeEncodeError:
+                    enc = sys.stdout.encoding or "utf-8"
+                    sys.stdout.write(line.encode(enc, errors="replace").decode(enc, errors="replace"))
+                sys.stdout.flush()
+                if not output_matched_fail and fail_on_output_regex.search(line):
+                    output_matched_fail = True
+            returncode = proc.wait()
+        if returncode == 0 and output_matched_fail:
+            print(
+                f"[test-resume] Unit `{step_id}` matched failure pattern {fail_on_output_regex.pattern!r}; "
+                "failing to prevent an empty-shard false-green.",
+                file=sys.stderr,
+                flush=True,
+            )
+            returncode = 1
     else:
-        proc = subprocess.run(command, cwd=cwd, env=env, check=False)
+        if shell_cmd is not None:
+            proc_res = subprocess.run(shell_cmd, cwd=cwd, env=env, shell=True, check=False)
+        else:
+            proc_res = subprocess.run(command, cwd=cwd, env=env, check=False)
+        returncode = proc_res.returncode
 
-    if proc.returncode == 0:
+    if returncode == 0:
         if step_id not in passed:
             passed.append(step_id)
     elif step_id in passed:
         passed.remove(step_id)
 
     save_resume_state(state_file, state)
-    return proc.returncode
+    return returncode
 
 
 def _ensure_onnx_test_models_link(cwd: str) -> None:
@@ -239,11 +284,14 @@ def run_ctest_sharded(
     Unit 1 (`<prefix>-other`): all CTest targets except `sharded_target` (`ctest -E ^<sharded_target>$`).
     Units 2..N+1 (`<prefix>-<sharded_target>-shard-0..K-1`): `sharded_target` run via CTest
     (`ctest -R ^<sharded_target>$ --no-tests=error`) with `GTEST_TOTAL_SHARDS=K` and `GTEST_SHARD_INDEX=i`.
+    Each shard also guards against empty GoogleTest selections (`0 tests from 0 test suites`).
 
     Initial attempts and retries execute the exact same shard boundaries, and any failed unit
     reruns completely with its original CTest command and environment (preserving plugin EP
-    and legacy env vars). Note: if `onnxruntime_GENERATE_TEST_REPORTS=ON` is ever enabled on a
-    sharded target, subsequent shards overwrite the single `.results.xml` path (same as ASAN CI).
+    and legacy env vars). Note: `build.py` enables `onnxruntime_GENERATE_TEST_REPORTS=ON` by
+    default, so each shard overwrites the single `onnxruntime_provider_test.<config>.results.xml`
+    report and the final file contains only the last shard's results (same as `windows_build_x64_asan.yml`;
+    no workflow step in `windows_webgpu.yml` consumes that XML).
     """
     if shard_count < 1:
         raise ValueError(f"shard_count must be >= 1 (got {shard_count})")
@@ -283,11 +331,6 @@ def run_ctest_sharded(
         failed_rc = rc
 
     for shard_idx in range(shard_count):
-        print(
-            f"[test-resume] Running {sharded_target} shard {shard_idx + 1}/{shard_count} "
-            f"(GTEST_TOTAL_SHARDS={shard_count}, GTEST_SHARD_INDEX={shard_idx})",
-            flush=True,
-        )
         rc = run_resumable_step(
             step_id=f"{unit_prefix}-{sharded_target}-shard-{shard_idx}",
             state_file=state_file,
@@ -299,6 +342,7 @@ def run_ctest_sharded(
                 "GTEST_SHARD_INDEX": str(shard_idx),
                 "GTEST_SHARD_STATUS_FILE": None,
             },
+            fail_on_output_regex=_EMPTY_GTEST_SHARD_RE,
         )
         if rc != 0 and failed_rc == 0:
             failed_rc = rc
@@ -315,11 +359,6 @@ def _build_cli() -> argparse.ArgumentParser:
     run_step.add_argument("--state-file", required=True, type=Path, help="Path to resume state JSON file.")
     run_step.add_argument("--job-key", required=True, help="Stable identifier for this CI job/matrix leg.")
     run_step.add_argument("--cwd", default=None, help="Working directory for the command.")
-    run_step.add_argument(
-        "--force-run-if-step-unpassed",
-        default=None,
-        help="Do not skip this unit if the named downstream unit has not yet passed (e.g., shader validation).",
-    )
     run_step.add_argument("--shell-cmd", default=None, help="Run this shell command string instead of trailing argv.")
     run_step.add_argument("cmd", nargs=argparse.REMAINDER, help="Command to execute (after `--`).")
 
@@ -376,7 +415,6 @@ def main(argv: list[str] | None = None) -> int:
             job_key=args.job_key,
             cwd=args.cwd,
             shell_cmd=args.shell_cmd,
-            force_run_if_step_unpassed=args.force_run_if_step_unpassed,
         )
 
     if args.subcommand == "run-ctest-sharded":

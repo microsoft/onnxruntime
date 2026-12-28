@@ -91,7 +91,7 @@ class TestResumeStateValidation(unittest.TestCase):
                     test_resume.load_resume_state(future_file, expected_job_key="webgpu_test", allow_same_attempt=True)
                 )
 
-            # Explicit escape hatch disables resume
+            # Explicit escape hatch disables resume even with valid prior state
             with mock.patch.dict(
                 os.environ,
                 {
@@ -104,38 +104,52 @@ class TestResumeStateValidation(unittest.TestCase):
             ):
                 self.assertIsNone(test_resume.load_resume_state(state_file, expected_job_key="webgpu_test"))
 
-            # Corrupt JSON or wrong schema version fails closed
-            state_file.write_text("{not-json", encoding="utf-8")
-            with mock.patch.dict(
-                os.environ,
-                {"GITHUB_RUN_ID": "1001", "GITHUB_SHA": "abc123", "GITHUB_RUN_ATTEMPT": "2"},
-                clear=False,
-            ):
+            # Corrupt JSON, invalid UTF-8, boolean/float version, and wrong schema version all fail closed
+            env_attempt2 = {"GITHUB_RUN_ID": "1001", "GITHUB_SHA": "abc123", "GITHUB_RUN_ATTEMPT": "2"}
+            with mock.patch.dict(os.environ, env_attempt2, clear=False):
+                state_file.write_text("{not-json", encoding="utf-8")
                 self.assertIsNone(test_resume.load_resume_state(state_file, expected_job_key="webgpu_test"))
 
-            state_file.write_text(
-                json.dumps(
-                    {
-                        "version": 999,
-                        "run_id": "1001",
-                        "sha": "abc123",
-                        "job_key": "webgpu_test",
-                        "attempt": 1,
-                        "passed": ["s1"],
-                    }
-                ),
-                encoding="utf-8",
-            )
-            with mock.patch.dict(
-                os.environ,
-                {"GITHUB_RUN_ID": "1001", "GITHUB_SHA": "abc123", "GITHUB_RUN_ATTEMPT": "2"},
-                clear=False,
-            ):
+                state_file.write_bytes(b"\xff\xfe\xfd")
                 self.assertIsNone(test_resume.load_resume_state(state_file, expected_job_key="webgpu_test"))
+
+                for bad_version in (True, 1.0, "1", 999):
+                    with self.subTest(bad_version=bad_version):
+                        state_file.write_text(
+                            json.dumps(
+                                {
+                                    "version": bad_version,
+                                    "run_id": "1001",
+                                    "sha": "abc123",
+                                    "job_key": "webgpu_test",
+                                    "attempt": 1,
+                                    "passed": ["s1"],
+                                }
+                            ),
+                            encoding="utf-8",
+                        )
+                        self.assertIsNone(test_resume.load_resume_state(state_file, expected_job_key="webgpu_test"))
+
+                for bad_attempt in (True, 1.0, "1", 0):
+                    with self.subTest(bad_attempt=bad_attempt):
+                        state_file.write_text(
+                            json.dumps(
+                                {
+                                    "version": 1,
+                                    "run_id": "1001",
+                                    "sha": "abc123",
+                                    "job_key": "webgpu_test",
+                                    "attempt": bad_attempt,
+                                    "passed": ["s1"],
+                                }
+                            ),
+                            encoding="utf-8",
+                        )
+                        self.assertIsNone(test_resume.load_resume_state(state_file, expected_job_key="webgpu_test"))
 
 
 class TestStepAndShardResume(unittest.TestCase):
-    def test_step_skip_and_atomic_downstream_gate(self):
+    def test_step_skip_mark_and_disable_override(self):
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
             state_file = d / "state.json"
@@ -149,7 +163,7 @@ class TestStepAndShardResume(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # Attempt 1: step_a passes, webgpu-ep passes, shader validation fails (webgpu-ep-validated not marked)
+            # Attempt 1: step_a passes, webgpu-ep-validated not marked yet (e.g. shader validation failed)
             with mock.patch.dict(
                 os.environ,
                 {"GITHUB_RUN_ID": "42", "GITHUB_SHA": "sha42", "GITHUB_RUN_ATTEMPT": "1", "FAIL_STEP": "0"},
@@ -165,21 +179,21 @@ class TestStepAndShardResume(unittest.TestCase):
                     0,
                 )
                 self.assertEqual(
-                    test_resume.run_resumable_step(
-                        step_id="webgpu-ep",
-                        state_file=state_file,
-                        command=[sys.executable, str(runner), "webgpu-ep"],
-                        job_key="web_Debug",
-                        force_run_if_step_unpassed="webgpu-ep-validated",
+                    test_resume.main(
+                        [
+                            "is-step-passed",
+                            "--step-id",
+                            "webgpu-ep-validated",
+                            "--state-file",
+                            str(state_file),
+                            "--job-key",
+                            "web_Debug",
+                        ]
                     ),
-                    0,
+                    1,
                 )
 
-            saved1 = json.loads(state_file.read_text(encoding="utf-8"))
-            self.assertEqual(saved1["passed"], ["step_a", "webgpu-ep"])
-            self.assertEqual(ran_log.read_text(encoding="utf-8").splitlines(), ["step_a", "webgpu-ep"])
-
-            # Attempt 2: step_a skips; webgpu-ep MUST rerun because webgpu-ep-validated is not in passed
+            # Attempt 2: step_a skips; mark-step records webgpu-ep-validated
             ran_log.unlink()
             with mock.patch.dict(
                 os.environ,
@@ -195,16 +209,7 @@ class TestStepAndShardResume(unittest.TestCase):
                     ),
                     0,
                 )
-                self.assertEqual(
-                    test_resume.run_resumable_step(
-                        step_id="webgpu-ep",
-                        state_file=state_file,
-                        command=[sys.executable, str(runner), "webgpu-ep"],
-                        job_key="web_Debug",
-                        force_run_if_step_unpassed="webgpu-ep-validated",
-                    ),
-                    0,
-                )
+                self.assertFalse(ran_log.exists())
                 self.assertEqual(
                     test_resume.main(
                         [
@@ -236,26 +241,42 @@ class TestStepAndShardResume(unittest.TestCase):
                     0,
                 )
 
-            self.assertEqual(ran_log.read_text(encoding="utf-8").splitlines(), ["webgpu-ep"])
-
-            # Attempt 3: both step_a and webgpu-ep skip cleanly now that webgpu-ep-validated passed
-            ran_log.unlink()
+            # Attempt 3 with ORT_DISABLE_TEST_RESUME=1 executes every unit despite valid prior state
             with mock.patch.dict(
                 os.environ,
-                {"GITHUB_RUN_ID": "42", "GITHUB_SHA": "sha42", "GITHUB_RUN_ATTEMPT": "3", "FAIL_STEP": "0"},
+                {
+                    "GITHUB_RUN_ID": "42",
+                    "GITHUB_SHA": "sha42",
+                    "GITHUB_RUN_ATTEMPT": "3",
+                    "FAIL_STEP": "0",
+                    "ORT_DISABLE_TEST_RESUME": "1",
+                },
                 clear=False,
             ):
                 self.assertEqual(
+                    test_resume.main(
+                        [
+                            "is-step-passed",
+                            "--step-id",
+                            "webgpu-ep-validated",
+                            "--state-file",
+                            str(state_file),
+                            "--job-key",
+                            "web_Debug",
+                        ]
+                    ),
+                    1,
+                )
+                self.assertEqual(
                     test_resume.run_resumable_step(
-                        step_id="webgpu-ep",
+                        step_id="step_a",
                         state_file=state_file,
-                        command=[sys.executable, str(runner), "webgpu-ep"],
+                        command=[sys.executable, str(runner), "step_a"],
                         job_key="web_Debug",
-                        force_run_if_step_unpassed="webgpu-ep-validated",
                     ),
                     0,
                 )
-            self.assertFalse(ran_log.exists())
+            self.assertEqual(ran_log.read_text(encoding="utf-8").splitlines(), ["step_a"])
 
     def test_run_ctest_sharded_persists_passing_units_and_reruns_only_failed_shard(self):
         with tempfile.TemporaryDirectory() as td:
@@ -264,13 +285,25 @@ class TestStepAndShardResume(unittest.TestCase):
             calls: list[tuple[list[str], str | None, str | None]] = []
 
             def fake_run(cmd, *, cwd, env, check, shell=False):
-                total = env.get("GTEST_TOTAL_SHARDS")
-                idx = env.get("GTEST_SHARD_INDEX")
-                calls.append((list(cmd), total, idx))
-                # Fail shard 2 on attempt 1, pass everything on attempt 2.
-                if os.environ.get("SHARD2_FAIL") == "1" and idx == "2":
-                    return subprocess.CompletedProcess(cmd, 8)
+                calls.append((list(cmd), env.get("GTEST_TOTAL_SHARDS"), env.get("GTEST_SHARD_INDEX")))
                 return subprocess.CompletedProcess(cmd, 0)
+
+            class _FakePopen:
+                def __init__(self, cmd, *, cwd, env, shell, stdout, stderr, text, encoding, errors):
+                    self._idx = env.get("GTEST_SHARD_INDEX")
+                    calls.append((list(cmd), env.get("GTEST_TOTAL_SHARDS"), self._idx))
+                    self.stdout = iter(["[==========] Running 10 tests from 2 test suites.\n"])
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    return False
+
+                def wait(self):
+                    if os.environ.get("SHARD2_FAIL") == "1" and self._idx == "2":
+                        return 8
+                    return 0
 
             with (
                 mock.patch.dict(
@@ -279,6 +312,7 @@ class TestStepAndShardResume(unittest.TestCase):
                     clear=False,
                 ),
                 mock.patch.object(test_resume.subprocess, "run", side_effect=fake_run),
+                mock.patch.object(test_resume.subprocess, "Popen", side_effect=_FakePopen),
             ):
                 rc1 = test_resume.run_ctest_sharded(
                     state_file=state_file,
@@ -295,6 +329,7 @@ class TestStepAndShardResume(unittest.TestCase):
             self.assertEqual(calls[0][1:], (None, None))
             for i in range(4):
                 self.assertIn("-R", calls[i + 1][0])
+                self.assertIn("--no-tests=error", calls[i + 1][0])
                 self.assertEqual(calls[i + 1][1:], ("4", str(i)))
 
             state1 = json.loads(state_file.read_text(encoding="utf-8"))
@@ -317,6 +352,7 @@ class TestStepAndShardResume(unittest.TestCase):
                     clear=False,
                 ),
                 mock.patch.object(test_resume.subprocess, "run", side_effect=fake_run),
+                mock.patch.object(test_resume.subprocess, "Popen", side_effect=_FakePopen),
             ):
                 rc2 = test_resume.run_ctest_sharded(
                     state_file=state_file,
@@ -355,8 +391,13 @@ class TestStepAndShardResume(unittest.TestCase):
                 f"rec = {{'name': sys.argv[1], 'total': os.environ.get('GTEST_TOTAL_SHARDS'), "
                 f"'index': os.environ.get('GTEST_SHARD_INDEX'), 'plugin': os.environ.get('PLUGIN_CFG')}}\n"
                 f"Path({str(log_file)!r}).open('a', encoding='utf-8').write(json.dumps(rec) + '\\n')\n"
-                f"if sys.argv[1] == 'onnxruntime_provider_test' and rec['index'] == '1' and os.environ.get('FAIL_S1') == '1':\n"
-                f"    sys.exit(1)\n",
+                f"if sys.argv[1] == 'onnxruntime_provider_test':\n"
+                f"    if os.environ.get('EMPTY_SHARD1') == '1' and rec['index'] == '1':\n"
+                f"        print('[==========] Running 0 tests from 0 test suites.')\n"
+                f"        sys.exit(0)\n"
+                f"    print('[==========] Running 5 tests from 1 test suite.')\n"
+                f"    if rec['index'] == '1' and os.environ.get('FAIL_S1') == '1':\n"
+                f"        sys.exit(1)\n",
                 encoding="utf-8",
             )
             py = Path(sys.executable).as_posix()
@@ -410,6 +451,27 @@ class TestStepAndShardResume(unittest.TestCase):
                 [{"name": "onnxruntime_provider_test", "total": "2", "index": "1", "plugin": "webgpu_plugin"}],
             )
 
+            # Registered target with an empty GoogleTest shard ("0 tests from 0 test suites") must fail
+            # and must NOT be recorded as passed.
+            empty_state = d / "empty_shard_state.json"
+            with mock.patch.dict(
+                os.environ,
+                {"GITHUB_RUN_ID": "90", "GITHUB_SHA": "sha90", "GITHUB_RUN_ATTEMPT": "1", "EMPTY_SHARD1": "1"},
+                clear=False,
+            ):
+                rc_empty = test_resume.run_ctest_sharded(
+                    state_file=empty_state,
+                    job_key="win_webgpu_plugin",
+                    ctest_path=CTEST,
+                    config="Release",
+                    cwd=str(d),
+                    shard_count=2,
+                )
+            self.assertNotEqual(rc_empty, 0)
+            empty_saved = json.loads(empty_state.read_text(encoding="utf-8"))
+            self.assertNotIn("ctest-onnxruntime_provider_test-shard-1", empty_saved["passed"])
+            self.assertIn("ctest-onnxruntime_provider_test-shard-0", empty_saved["passed"])
+
             # Missing sharded target must fail (--no-tests=error) instead of silently passing with 0 tests.
             missing_state = d / "missing_state.json"
             with mock.patch.dict(
@@ -443,13 +505,14 @@ class TestWorkflowAndActionWiring(unittest.TestCase):
                 doc = yaml.safe_load(path.read_text(encoding="utf-8"))
                 self.assertIsInstance(doc, dict)
 
-    def test_every_resumable_job_uses_consistent_job_key(self):
+    def test_every_resumable_job_uses_consistent_job_key_and_exposes_disable_override(self):
         for wf_path in (
             ROOT / ".github/workflows/windows_webgpu.yml",
             ROOT / ".github/workflows/windows-web-ci-workflow.yml",
             ROOT / ".github/workflows/macos-ci-build-and-test-workflow.yml",
         ):
             doc = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+            wf_env = doc.get("env") or {}
             for job_id, job in doc.get("jobs", {}).items():
                 keys: set[str] = set()
                 has_restore = False
@@ -466,10 +529,17 @@ class TestWorkflowAndActionWiring(unittest.TestCase):
                     for m in re.finditer(r'--job-key\s+"([^"]+)"', run_text):
                         keys.add(m.group(1).strip())
                 if has_restore or has_save or keys:
+                    job_env = job.get("env") or {}
+                    disable_expr = job_env.get("ORT_DISABLE_TEST_RESUME") or wf_env.get("ORT_DISABLE_TEST_RESUME")
                     with self.subTest(workflow=wf_path.name, job=job_id):
                         self.assertTrue(has_restore, f"{job_id} missing restore-test-resume-state")
                         self.assertTrue(has_save, f"{job_id} missing save-test-resume-state")
                         self.assertEqual(len(keys), 1, f"{job_id} has mismatched job_keys: {sorted(keys)}")
+                        self.assertEqual(
+                            disable_expr,
+                            "${{ vars.ORT_DISABLE_TEST_RESUME }}",
+                            f"{job_id} must map vars.ORT_DISABLE_TEST_RESUME into env",
+                        )
 
     def test_non_webgpu_jobs_do_not_enable_test_resume(self):
         mac_doc = yaml.safe_load(
@@ -491,19 +561,21 @@ class TestWorkflowAndActionWiring(unittest.TestCase):
             self.assertNotIn("test-resume", step.get("uses", ""))
             self.assertNotIn("test_resume.py", step.get("run", "") or "")
 
-    def test_restore_action_selects_latest_available_prior_attempt(self):
+    def test_restore_action_validates_download_outcome_and_malformed_state(self):
         action = yaml.safe_load(
             (ROOT / ".github/actions/restore-test-resume-state/action.yml").read_text(encoding="utf-8")
         )
         prev_script = action["runs"]["steps"][0]["run"]
         check_script = action["runs"]["steps"][2]["run"]
+        job_key = "webgpu_test_x64_RelWithDebInfo_vcpkg"
+
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             gh_out1 = root / "gh_output1.txt"
             state_file_win = str(root / "resume" / "test-resume-state.json").replace("/", "\\")
             env1 = {
                 **os.environ,
-                "JOB_KEY": "webgpu_test_x64_RelWithDebInfo_vcpkg",
+                "JOB_KEY": job_key,
                 "RUN_ATTEMPT": "3",
                 "STATE_FILE": state_file_win,
                 "DISABLE_RESUME": "",
@@ -515,82 +587,92 @@ class TestWorkflowAndActionWiring(unittest.TestCase):
             self.assertEqual(res1.returncode, 0, res1.stdout + res1.stderr)
             out1 = dict(line.split("=", 1) for line in gh_out1.read_text(encoding="utf-8").splitlines() if "=" in line)
             self.assertEqual(out1["should_download"], "true")
-            self.assertEqual(out1["artifact_pattern"], "test-resume-webgpu_test_x64_RelWithDebInfo_vcpkg-attempt-*")
+            self.assertEqual(out1["artifact_name"], f"test-resume-{job_key}-attempt-2")
 
-            # Named subdir layout (multi-artifact download)
             staging = Path(out1["staging_dir"])
-            attempt1_dir = staging / "test-resume-webgpu_test_x64_RelWithDebInfo_vcpkg-attempt-1"
-            attempt1_dir.mkdir(parents=True, exist_ok=True)
-            payload1 = json.dumps(
-                {
-                    "version": 1,
-                    "job_key": "webgpu_test_x64_RelWithDebInfo_vcpkg",
-                    "attempt": 1,
-                    "passed": ["ctest-other"],
+            state_path = Path(out1["state_file"])
+
+            def _run_check(*, run_attempt: str, download_outcome: str, out_name: str) -> dict[str, str]:
+                gh_out = root / out_name
+                env = {
+                    **os.environ,
+                    "JOB_KEY": job_key,
+                    "RUN_ATTEMPT": run_attempt,
+                    "STATE_FILE": out1["state_file"],
+                    "STAGING_DIR": out1["staging_dir"],
+                    "DOWNLOAD_OUTCOME": download_outcome,
+                    "GITHUB_OUTPUT": gh_out.as_posix(),
                 }
-            )
-            (attempt1_dir / "test-resume-state.json").write_text(payload1, encoding="utf-8")
+                res = subprocess.run(
+                    [sys.executable, "-c", check_script], env=env, capture_output=True, text=True, check=False
+                )
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                return dict(
+                    line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines() if "=" in line
+                )
 
-            gh_out2 = root / "gh_output2.txt"
-            env2 = {
-                **os.environ,
-                "JOB_KEY": "webgpu_test_x64_RelWithDebInfo_vcpkg",
-                "RUN_ATTEMPT": "3",
-                "STATE_FILE": out1["state_file"],
-                "STAGING_DIR": out1["staging_dir"],
-                "GITHUB_OUTPUT": gh_out2.as_posix(),
-            }
-            res2 = subprocess.run(
-                [sys.executable, "-c", check_script], env=env2, capture_output=True, text=True, check=False
-            )
-            self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
-            out2 = dict(line.split("=", 1) for line in gh_out2.read_text(encoding="utf-8").splitlines() if "=" in line)
-            self.assertEqual(out2["restored"], "true")
-            self.assertEqual(Path(out1["state_file"]).read_text(encoding="utf-8"), payload1)
-
-            # Single-artifact flat layout
-            Path(out1["state_file"]).unlink()
+            # Valid previous-attempt artifact with DOWNLOAD_OUTCOME=success restores cleanly
+            valid_payload = json.dumps({"version": 1, "job_key": job_key, "attempt": 2, "passed": ["ctest-other"]})
             staging.mkdir(parents=True, exist_ok=True)
-            flat_payload = json.dumps(
-                {
-                    "version": 1,
-                    "job_key": "webgpu_test_x64_RelWithDebInfo_vcpkg",
-                    "attempt": 1,
-                    "passed": ["all-backends"],
-                }
-            )
-            (staging / "test-resume-state.json").write_text(flat_payload, encoding="utf-8")
-            gh_out3 = root / "gh_output3.txt"
-            env3 = {**env2, "RUN_ATTEMPT": "2", "GITHUB_OUTPUT": gh_out3.as_posix()}
-            res3 = subprocess.run(
-                [sys.executable, "-c", check_script], env=env3, capture_output=True, text=True, check=False
-            )
-            self.assertEqual(res3.returncode, 0, res3.stdout + res3.stderr)
-            out3 = dict(line.split("=", 1) for line in gh_out3.read_text(encoding="utf-8").splitlines() if "=" in line)
-            self.assertEqual(out3["restored"], "true")
-            self.assertEqual(Path(out1["state_file"]).read_text(encoding="utf-8"), flat_payload)
+            (staging / state_path.name).write_text(valid_payload, encoding="utf-8")
+            out_ok = _run_check(run_attempt="3", download_outcome="success", out_name="out_ok.txt")
+            self.assertEqual(out_ok["restored"], "true")
+            self.assertEqual(state_path.read_text(encoding="utf-8"), valid_payload)
+            self.assertFalse(staging.exists())
 
-            # Flat-layout rejects same/future attempt
-            Path(out1["state_file"]).unlink()
+            # Failed download (e.g. digest mismatch after extraction) MUST ignore valid-looking staged JSON
+            state_path.unlink()
             staging.mkdir(parents=True, exist_ok=True)
-            stale_payload = json.dumps(
-                {
-                    "version": 1,
-                    "job_key": "webgpu_test_x64_RelWithDebInfo_vcpkg",
-                    "attempt": 2,
-                    "passed": ["all-backends"],
-                }
-            )
-            (staging / "test-resume-state.json").write_text(stale_payload, encoding="utf-8")
-            gh_out4 = root / "gh_output4.txt"
-            env4 = {**env2, "RUN_ATTEMPT": "2", "GITHUB_OUTPUT": gh_out4.as_posix()}
-            res4 = subprocess.run(
-                [sys.executable, "-c", check_script], env=env4, capture_output=True, text=True, check=False
-            )
-            self.assertEqual(res4.returncode, 0, res4.stdout + res4.stderr)
-            out4 = dict(line.split("=", 1) for line in gh_out4.read_text(encoding="utf-8").splitlines() if "=" in line)
-            self.assertEqual(out4["restored"], "false")
-            self.assertFalse(Path(out1["state_file"]).exists())
+            (staging / state_path.name).write_text(valid_payload, encoding="utf-8")
+            out_fail_dl = _run_check(run_attempt="3", download_outcome="failure", out_name="out_fail_dl.txt")
+            self.assertEqual(out_fail_dl["restored"], "false")
+            self.assertFalse(state_path.exists())
+            self.assertFalse(staging.exists())
+
+            # Invalid UTF-8, boolean/float version, and wrong/older attempt all fail closed without crashing
+            bad_cases: list[tuple[str, str, bytes]] = [
+                ("invalid_utf8", "3", b"\xff\xfe\xfd"),
+                (
+                    "bool_version",
+                    "3",
+                    json.dumps({"version": True, "job_key": job_key, "attempt": 2, "passed": ["s1"]}).encode("utf-8"),
+                ),
+                (
+                    "float_version",
+                    "3",
+                    json.dumps({"version": 1.0, "job_key": job_key, "attempt": 2, "passed": ["s1"]}).encode("utf-8"),
+                ),
+                (
+                    "stale_older_attempt",
+                    "3",
+                    json.dumps({"version": 1, "job_key": job_key, "attempt": 1, "passed": ["s1"]}).encode("utf-8"),
+                ),
+                (
+                    "same_attempt",
+                    "3",
+                    json.dumps({"version": 1, "job_key": job_key, "attempt": 3, "passed": ["s1"]}).encode("utf-8"),
+                ),
+                (
+                    "bool_attempt",
+                    "2",
+                    json.dumps({"version": 1, "job_key": job_key, "attempt": True, "passed": ["s1"]}).encode("utf-8"),
+                ),
+                (
+                    "float_attempt",
+                    "3",
+                    json.dumps({"version": 1, "job_key": job_key, "attempt": 2.0, "passed": ["s1"]}).encode("utf-8"),
+                ),
+            ]
+            for label, attempt_str, raw_bytes in bad_cases:
+                with self.subTest(case=label):
+                    staging.mkdir(parents=True, exist_ok=True)
+                    (staging / state_path.name).write_bytes(raw_bytes)
+                    out_bad = _run_check(
+                        run_attempt=attempt_str, download_outcome="success", out_name=f"out_{label}.txt"
+                    )
+                    self.assertEqual(out_bad["restored"], "false")
+                    self.assertFalse(state_path.exists())
+                    self.assertFalse(staging.exists())
 
 
 if __name__ == "__main__":

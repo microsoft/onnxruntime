@@ -27,6 +27,7 @@ jobs:
     env:
       webgpu_commandline_extra_flags: "--chromium-flags=--ignore-gpu-blocklist --chromium-flags=--gpu-vendor-id=0x10de"
       CHROME_BIN: 'C:\Program Files\Google\Chrome\Application\chrome.exe'
+      ORT_DISABLE_TEST_RESUME: ${{ vars.ORT_DISABLE_TEST_RESUME }}
 
     timeout-minutes: 60
 
@@ -191,7 +192,7 @@ jobs:
         run: |
           mkdir ${{ runner.temp }}\web\test\webgpu-ep
           dir ${{ runner.temp }}\web\test\webgpu-ep
-          python "${{ github.workspace }}\tools\ci_build\test_resume.py" run-step --step-id webgpu-ep --force-run-if-step-unpassed webgpu-ep-validated --state-file "${{ runner.temp }}\test-resume\test-resume-state.json" --job-key "${{ inputs.job_name }}_build_onnxruntime_web" --shell-cmd "npm test --webgpu-ep -- suite1 ${{ inputs.build_config == 'Debug' && '--log-verbose' || '' }} -b=webgpu -e=chrome ${{ env.webgpu_commandline_extra_flags }} --user-data-dir=${{ runner.temp }}\web\test\webgpu-ep --chromium-flags=--enable-logging --chromium-flags=--v=1"
+          npm test --webgpu-ep -- suite1 ${{ inputs.build_config == 'Debug' && '--log-verbose' || '' }} -b=webgpu -e=chrome ${{ env.webgpu_commandline_extra_flags }} --user-data-dir=${{ runner.temp }}\web\test\webgpu-ep --chromium-flags=--enable-logging --chromium-flags=--v=1
         working-directory: ${{ github.workspace }}\js\web
 
       - name: Validate shader keys - WebGPU EP
