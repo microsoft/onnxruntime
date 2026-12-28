@@ -360,7 +360,8 @@ struct PagedAttentionData {
   // per-split partials when gqa_decode_splits > 1.
   bool use_gqa_decode = false;
   int gqa_decode_splits = 1;
-  bool gqa_decode_wgmma = false;  // PagedGqaDecodePlan::wgmma
+  bool gqa_decode_wgmma = false;    // PagedGqaDecodePlan::wgmma
+  bool gqa_decode_prefill = false;  // PagedGqaDecodePlan::prefill
   float* gqa_partial_o = nullptr;
   float* gqa_partial_ml = nullptr;
   // Its output in NVFP4 values as well (PagedGqaDecodeParams::encoded_output), or null.

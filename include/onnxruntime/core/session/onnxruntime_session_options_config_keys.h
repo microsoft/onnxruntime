@@ -689,6 +689,11 @@ static const char* const kOrtSessionOptionsCudaMatMulNBitsW8A8Prefill = "ep.cuda
 /// CUDA graph capture keeps the default path.
 static const char* const kOrtSessionOptionsCudaMatMulFp4W4A4Prefill = "ep.cuda.matmul_fp4_w4a4_prefill";
 
+/// "1" lets causal PagedAttention nodes with an INT8 cache, per-channel scales and 16 query heads of 128 channels per KV
+/// head run prompts of one sequence on the integer tensor cores of SM 12.0, with INT8 queries and 8-bit probabilities.
+/// Decoding and the verification of drafts keep their precision. Default "0". Overrides ORT_PAGED_ATTENTION_INT8_PREFILL.
+static const char* const kOrtSessionOptionsCudaPagedAttentionInt8Prefill = "ep.cuda.paged_attention_int8_prefill";
+
 /// "1" lets 4-bit MatMulNBits nodes (BF16 or FP16 activations, SM80 weight layout, no zero points, no bias) on SM 9.0
 /// run their large-M products (the rows that take the dequantize + cuBLAS route, see
 /// kOrtSessionOptionsCudaFpAIntBDequantGemmMinM) as FP8 E4M3 GEMMs: activation rows and weight columns are rounded to

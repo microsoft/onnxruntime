@@ -523,6 +523,10 @@ Status LaunchPagedGqaDecode(const PagedGqaDecodeParams& params, cudaStream_t str
   if (params.tokens == 0) {
     return Status::OK();
   }
+  if (params.prefill) {
+    ORT_RETURN_IF_NOT(!params.int4 && params.tree_parent_ids == nullptr, "PagedGqaDecode: no such prompt kernel");
+    return LaunchPagedGqaPrefill(params, stream);
+  }
   const dim3 grid(params.num_splits, params.kv_heads, params.tokens);
   if (params.wgmma) {
 #if defined(COMPILE_HOPPER_TMA_GEMMS)
