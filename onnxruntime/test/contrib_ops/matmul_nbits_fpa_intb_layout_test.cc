@@ -658,6 +658,7 @@ TEST(MatMulNBitsFpAIntBLayoutTest, Bf16Int8ShortGemmParityAndFallbacks) {
   }
 }
 
+#if USE_FPA_INTB_GEMM
 // MatMulNBits activation="swiglu": the N weight rows alternate blocks of 4 gate and 4 up rows, and Y = SiLU(gate) * up
 // has N / 2 columns. Every route must equal the default SwiGLU of the unfused projection's BF16 output: the fused
 // epilogues of the scalar (M = 1) and tensor-core (M = 2..16) INT4 GEMVs, and the staging buffer of the CUTLASS GEMM
@@ -729,7 +730,6 @@ TEST(MatMulNBitsFpAIntBLayoutTest, Bf16Int4SwiGluActivationMatchesUnfusedProject
   }
 }
 
-#if USE_FPA_INTB_GEMM
 namespace {
 
 // The output of a [rows, depth] x INT4 [cols, depth] MatMulNBits (block size 32) with ep.cuda.matmul_nbits_fp8_prefill.
