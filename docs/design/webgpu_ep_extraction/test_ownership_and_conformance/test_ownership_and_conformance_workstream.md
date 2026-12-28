@@ -43,7 +43,7 @@ the sections below define requirements.
 | Exporter and JSON case generation | Done ([#33928](https://github.com/microsoft/onnxruntime/pull/33928)) | |
 | [1. Main-build integration](#1-main-build-integration) | Done ([#33928](https://github.com/microsoft/onnxruntime/pull/33928)) | |
 | [2. Kit and plugin validation CI](#2-kit-and-plugin-validation-ci) | Done ([#33928](https://github.com/microsoft/onnxruntime/pull/33928)) | |
-| [3. Existing EP CI adoption](#3-existing-ep-ci-adoption) | In progress | Built-in EPs run the cases in every lane that runs `onnxruntime_provider_test`, and the Windows WebGPU plugin lane runs them through the runner. The CUDA plugin lanes, the browser, and no-exception lanes remain; see the [migration plan](migration_plan.md#lane-readiness). |
+| [3. Existing EP CI adoption](#3-existing-ep-ci-adoption) | In progress | Every lane that runs `onnxruntime_provider_test` runs the cases, including the CUDA plugin lanes, and the Windows WebGPU plugin lane runs them through the runner. A runner step in the CUDA plugin lanes, the browser, and no-exception lanes remain; see the [migration plan](migration_plan.md#lane-readiness). |
 | [4. Incremental generic migration](#4-incremental-generic-migration) | In progress | The pilot tests (`SoftmaxOperator.Simple`, `SoftmaxOperator.ThreeAndFourDimsLastAxis`, `TransposeOpTest.TwoDim`) and the float32 variants of `MathOpTest.Mul_float` and `MathOpTest.Add_Broadcast_Axis` are migrated; see the [migration plan](migration_plan.md#migration). |
 | [5. WebGPU parity gate](#5-webgpu-parity-gate) | Planned | |
 | [6. Broader migration and kit publication](#6-broader-migration-and-kit-publication) | Planned | Kit publication and release ownership are not yet established. |
