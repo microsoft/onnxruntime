@@ -320,9 +320,9 @@ $MAIN {
         let output_idx = ((batch * uniforms.M + row) * uniforms.N + col) / 4u;
         loop(i, 0, 4) {
             {
-                let result = vec4<output_element_t>(accumulators[i * 4], accumulators[i * 4 + 1],
-                                                     accumulators[i * 4 + 2], accumulators[i * 4 + 3]);
-                output.setByOffset(output_idx + u32(i), result);
+                let result = vec4<acc_element_t>(accumulators[i * 4], accumulators[i * 4 + 1],
+                                                 accumulators[i * 4 + 2], accumulators[i * 4 + 3]);
+                output.setByOffset(output_idx + u32(i), vec4<output_element_t>(result));
             }
         }
     }
