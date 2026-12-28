@@ -395,10 +395,10 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
     Conv2dSpatialTiledConfig spatial_config;
     ORT_RETURN_IF_NOT(GetConv2dSpatialTiledConfig(output_channels_u32, spatial_config, false, pixel_block_width),
                       "Spatial tiled eligibility and configuration disagree.");
-    const auto fits_geometry = [&](bool narrow) {
+    const auto fits_geometry = [&](bool narrow, uint32_t pbw, bool wide_tile) {
       return Conv2dSpatialTiledFitsGeometry(batch, input_height, input_width, input_channels_u32,
                                             output_height, output_width, output_channels_u32,
-                                            updated_pads[0], updated_pads[1], narrow);
+                                            updated_pads[0], updated_pads[1], narrow, pbw, wide_tile);
     };
     const auto fits_device_limits = [&](const Conv2dSpatialTiledConfig& config) {
       return Conv2dSpatialTiledFitsDeviceLimits(config,
@@ -408,10 +408,10 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
                                                 limits.maxComputeWorkgroupStorageSize);
     };
     if (storage_buffers <= limits.maxStorageBuffersPerShaderStage &&
-        fits_geometry(/*narrow=*/false) &&
+        fits_geometry(/*narrow=*/false, pixel_block_width, /*wide_tile=*/false) &&
         fits_device_limits(spatial_config)) {
-      // Geometry validation above guarantees these dimensions fit in uint32_t and that
-      // the dispatch product fits in uint32_t.
+      // Geometry validation guarantees these dimensions fit in uint32_t and the dispatch
+      // product fits in uint32_t.
       const auto out_h = static_cast<uint32_t>(output_height);
       const auto out_w = static_cast<uint32_t>(output_width);
       const auto count_workgroups = [&](const Conv2dSpatialTiledConfig& config) -> uint64_t {
@@ -421,11 +421,23 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
             (output_channels_u32 + config.output_channels_tile - 1) / config.output_channels_tile;
         return static_cast<uint64_t>(batch) * dx * dy * oc_tiles;
       };
+      // Scalar-output tiles keep enough threads per workgroup with a 32-wide row on the
+      // 4-wide path; other adapters keep the 16-wide row.
+      if (Conv2dSpatialTiledPrefersWideScalarTile(spatial_config, pixel_block_width)) {
+        Conv2dSpatialTiledConfig scalar_wide_config;
+        if (GetConv2dSpatialTiledConfig(output_channels_u32, scalar_wide_config, false, pixel_block_width,
+                                        /*wide_tile=*/true) &&
+            fits_geometry(/*narrow=*/false, pixel_block_width, /*wide_tile=*/true) &&
+            fits_device_limits(scalar_wide_config)) {
+          spatial_config = scalar_wide_config;
+        }
+      }
       const uint64_t base_workgroups = count_workgroups(spatial_config);
       if (pixel_block_width == 2 && Conv2dSpatialTiledPrefersWeightPrefetch(base_workgroups)) {
         Conv2dSpatialTiledConfig narrow_config;
-        if (GetConv2dSpatialTiledConfig(output_channels_u32, narrow_config, true, pixel_block_width) &&
-            fits_geometry(/*narrow=*/true) &&
+        if (GetConv2dSpatialTiledConfig(output_channels_u32, narrow_config, true, pixel_block_width,
+                                        spatial_config.wide_tile) &&
+            fits_geometry(/*narrow=*/true, pixel_block_width, spatial_config.wide_tile) &&
             fits_device_limits(narrow_config) &&
             Conv2dSpatialTiledPrefersNarrowOutputTile(base_workgroups, count_workgroups(narrow_config))) {
           spatial_config = narrow_config;
@@ -453,10 +465,12 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
           Conv2dSpatialTiledPrefersWeightPrefetch(
               static_cast<uint64_t>(dispatch_x) * dispatch_y * dispatch_z);
       Conv2dSpatialTiledProgram program(activation_, has_bias, output_components, has_residual,
-                                        broadcast_residual, prefetch_weights, spatial_config.pixel_block_width);
+                                        broadcast_residual, prefetch_weights, spatial_config.pixel_block_width,
+                                        spatial_config.wide_tile);
       program.CacheHint(activation_.CacheKey(), std::to_string(has_bias), std::to_string(has_residual),
                         std::to_string(broadcast_residual), std::to_string(prefetch_weights),
-                        std::to_string(spatial_config.pixel_block_width))
+                        std::to_string(spatial_config.pixel_block_width),
+                        std::to_string(spatial_config.wide_tile))
           .AddInput({input, ProgramTensorMetadataDependency::Type, reduced_input_shape, 4})
           .AddInput({conv_kernel, ProgramTensorMetadataDependency::Type, reduced_weight_shape,
                      static_cast<int>(output_components)});
