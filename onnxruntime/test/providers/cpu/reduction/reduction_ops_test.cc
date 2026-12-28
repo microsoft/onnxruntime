@@ -7303,6 +7303,158 @@ TEST(ReductionOpTest, ReduceMax_EmptySet_DefaultAxes_KeepDims) {
             kTensorrtExecutionProvider, kWebGpuExecutionProvider});
 }
 
+// A NaN anywhere in the reduced slice must win, not only a leading one.
+// See https://github.com/microsoft/onnxruntime/issues/34001.
+//
+// These assertions run on the CPU EP only: it is the provider whose semantics are being
+// fixed here. Other EPs (CUDA, WebGPU, ...) still implement the old behaviour.
+namespace {
+std::vector<std::unique_ptr<IExecutionProvider>> CpuEpOnly() {
+  std::vector<std::unique_ptr<IExecutionProvider>> eps;
+  eps.push_back(DefaultCpuExecutionProvider());
+  return eps;
+}
+}  // namespace
+
+TEST(ReductionOpTest, ReduceMaxMinNaN) {
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  // The FastReduce* dispatcher picks a fast path per layout, but two of its thresholds scale with
+  // the intra-op thread count. One thread makes the selection below deterministic on any machine.
+  SessionOptions so;
+  so.intra_op_param.thread_pool_size = 1;
+  auto run = [&so](const char* op, const std::vector<int64_t>& input_dims, const std::vector<float>& data,
+                   const std::vector<int64_t>& axes, const std::vector<int64_t>& expected_dims,
+                   const std::vector<float>& expected) {
+    auto eps = CpuEpOnly();
+    OpTester test(op, 18);
+    test.AddAttribute("keepdims", static_cast<int64_t>(0));
+    test.AddInput<float>("data", input_dims, data);
+    test.AddInput<int64_t>("axes", {static_cast<int64_t>(axes.size())}, axes);
+    test.AddOutput<float>("reduced", expected_dims, expected);
+    test.Run(so, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &eps);
+  };
+
+  // Whole slice (aggall path).
+  run("ReduceMax", {3}, {1.0f, nan, 3.0f}, {0}, {}, {nan});
+  run("ReduceMin", {3}, {1.0f, nan, 3.0f}, {0}, {}, {nan});
+  // kKR: contiguous last axis.
+  run("ReduceMax", {2, 3}, {1.0f, nan, 3.0f, nan, 1.0f, 3.0f}, {1}, {2}, {nan, nan});
+  run("ReduceMin", {2, 3}, {1.0f, nan, 3.0f, nan, 1.0f, 3.0f}, {1}, {2}, {nan, nan});
+  // Axis 0 below the kRK size threshold: exercises the scalar fallback.
+  run("ReduceMax", {3, 2}, {1.0f, 1.0f, nan, 2.0f, 3.0f, 3.0f}, {0}, {2}, {nan, 3.0f});
+  run("ReduceMin", {3, 2}, {1.0f, 1.0f, nan, 2.0f, 3.0f, 3.0f}, {0}, {2}, {nan, 1.0f});
+  // kKRK: middle axis of a 3-D input.
+  run("ReduceMax", {2, 3, 2}, {1, 1, nan, 2, 3, 3, 4, 4, 5, nan, 6, 6}, {1}, {2, 2}, {nan, 3, 6, nan});
+  run("ReduceMin", {2, 3, 2}, {1, 1, nan, 2, 3, 3, 4, 4, 5, nan, 6, 6}, {1}, {2, 2}, {nan, 1, 4, nan});
+  // kRKR: non-contiguous multi-axis.
+  run("ReduceMax", {2, 3, 2}, {1, 1, nan, 2, 3, 3, 4, 4, 5, nan, 6, 6}, {0, 2}, {3}, {4, nan, 6});
+  run("ReduceMin", {2, 3, 2}, {1, 1, nan, 2, 3, 3, 4, 4, 5, nan, 6, 6}, {0, 2}, {3}, {1, nan, 3});
+
+  // Longer slices so NaNs land in SIMD packet lanes and in the scalar tail (#10514).
+  std::vector<float> slice(37);
+  for (size_t i = 0; i < slice.size(); ++i) slice[i] = static_cast<float>(i + 1);
+  slice[5] = nan;  // packet lane
+  run("ReduceMax", {37}, slice, {0}, {}, {nan});
+  run("ReduceMin", {37}, slice, {0}, {}, {nan});
+  slice[5] = 6.0f;
+  slice[34] = nan;  // scalar tail
+  run("ReduceMax", {37}, slice, {0}, {}, {nan});
+  run("ReduceMin", {37}, slice, {0}, {}, {nan});
+  // kKR: 33 = packets + 1-element tail; NaN in the tail (row 0) and a lane (row 1).
+  std::vector<float> kr(2 * 33);
+  for (size_t i = 0; i < kr.size(); ++i) kr[i] = static_cast<float>(i + 1);
+  kr[32] = nan;
+  kr[33 + 9] = nan;
+  run("ReduceMax", {2, 33}, kr, {1}, {2}, {nan, nan});
+  run("ReduceMin", {2, 33}, kr, {1}, {2}, {nan, nan});
+  // kKRK: kept width 9 spans more than one packet, exercising the vectorized fold and tail.
+  std::vector<float> krk(2 * 3 * 9);
+  for (size_t i = 0; i < krk.size(); ++i) krk[i] = static_cast<float>(i + 1);
+  krk[9] = nan;
+  krk[27 + 17] = nan;
+  std::vector<float> krk_max(18), krk_min(18);
+  for (int c = 0; c < 9; ++c) {  // k=2 is the max, k=0 the min, over the middle axis
+    krk_max[c] = 19.0f + c;
+    krk_min[c] = 1.0f + c;
+    krk_max[9 + c] = 46.0f + c;
+    krk_min[9 + c] = 28.0f + c;
+  }
+  krk_max[0] = krk_min[0] = nan;
+  krk_max[17] = krk_min[17] = nan;
+  run("ReduceMax", {2, 3, 9}, krk, {1}, {2, 9}, krk_max);
+  run("ReduceMin", {2, 3, 9}, krk, {1}, {2, 9}, krk_min);
+}
+
+// The kRK dispatcher only takes the fast path above a size threshold, so pin the intra-op
+// thread count to make the shape below exercise FastReduceRK instead of the scalar fallback.
+TEST(ReductionOpTest, ReduceMaxMinNaNStridedFastPath) {
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  constexpr int64_t rows = 513;
+  std::vector<float> data;
+  data.reserve(static_cast<size_t>(rows * 2));
+  data.push_back(1.0f);
+  data.push_back(2.0f);
+  data.push_back(nan);  // column 0: NaN after the first row
+  data.push_back(3.0f);
+  for (int64_t r = 2; r < rows; ++r) {
+    data.push_back(static_cast<float>(r));
+    data.push_back(static_cast<float>(r + 1));
+  }
+
+  SessionOptions so;
+  so.intra_op_param.thread_pool_size = 1;
+
+  for (const auto& [op, expected] : std::vector<std::pair<const char*, std::vector<float>>>{
+           {"ReduceMax", {nan, static_cast<float>(rows)}},
+           {"ReduceMin", {nan, 2.0f}}}) {
+    auto eps = CpuEpOnly();
+    OpTester test(op, 18);
+    test.AddAttribute("keepdims", static_cast<int64_t>(0));
+    test.AddInput<float>("data", {rows, 2}, data);
+    test.AddInput<int64_t>("axes", {1}, {0});
+    test.AddOutput<float>("reduced", {2}, expected);
+    test.Run(so, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &eps);
+  }
+}
+
+TEST(ReductionOpTest, ArgMaxArgMinNaN) {
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  auto run = [](const char* op, const std::vector<int64_t>& input_dims, const std::vector<float>& data,
+                int64_t axis, int64_t select_last_index, const std::vector<int64_t>& expected_dims,
+                const std::vector<int64_t>& expected) {
+    auto eps = CpuEpOnly();
+    OpTester test(op, 13);
+    test.AddAttribute("axis", axis);
+    test.AddAttribute("keepdims", static_cast<int64_t>(0));
+    test.AddAttribute("select_last_index", select_last_index);
+    test.AddInput<float>("data", input_dims, data);
+    test.AddOutput<int64_t>("reduced", expected_dims, expected);
+    test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &eps);
+  };
+
+  // Index of the first NaN (loop path).
+  run("ArgMax", {2, 3}, {1.0f, nan, 3.0f, nan, 1.0f, 3.0f}, 1, 0, {2}, {1, 0});
+  run("ArgMin", {2, 3}, {1.0f, nan, 3.0f, nan, 1.0f, 3.0f}, 1, 0, {2}, {1, 0});
+  // Index of the first NaN (whole-slice path).
+  run("ArgMax", {3}, {1.0f, 3.0f, nan}, 0, 0, {}, {2});
+  run("ArgMin", {3}, {1.0f, 3.0f, nan}, 0, 0, {}, {2});
+  // Several NaNs: select_last_index=0 keeps the first one, =1 keeps the last one.
+  run("ArgMax", {2, 4}, {1.0f, nan, 3.0f, nan, nan, 1.0f, nan, 3.0f}, 1, 0, {2}, {1, 0});
+  run("ArgMin", {2, 4}, {1.0f, nan, 3.0f, nan, nan, 1.0f, nan, 3.0f}, 1, 0, {2}, {1, 0});
+  run("ArgMax", {2, 4}, {1.0f, nan, 3.0f, nan, nan, 1.0f, nan, 3.0f}, 1, 1, {2}, {3, 2});
+  run("ArgMin", {2, 4}, {1.0f, nan, 3.0f, nan, nan, 1.0f, nan, 3.0f}, 1, 1, {2}, {3, 2});
+  // Slice longer than one SIMD packet: a NaN in the scalar tail must still win the index,
+  // and select_last_index must pick the tail NaN over a packet-lane one.
+  std::vector<float> slice(37);
+  for (size_t i = 0; i < slice.size(); ++i) slice[i] = static_cast<float>(i + 1);
+  slice[34] = nan;
+  run("ArgMax", {37}, slice, 0, 0, {}, {34});
+  run("ArgMin", {37}, slice, 0, 0, {}, {34});
+  slice[5] = nan;
+  run("ArgMax", {37}, slice, 0, 1, {}, {34});
+  run("ArgMin", {37}, slice, 0, 1, {}, {34});
+}
+
 TEST(ReductionOpTest, ReduceProd_EmptySet_DefaultAxes_KeepDims) {
   OpTester test("ReduceProd", 18);
   test.AddAttribute("keepdims", (int64_t)1);
