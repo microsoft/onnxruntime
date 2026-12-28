@@ -41,12 +41,7 @@ std::unique_ptr<IExecutionProvider> CreateWebGpuProvider(bool enable_int64 = fal
   return WebGpuExecutionProviderWithOptions(config);
 }
 
-void RunOnWebGpu(OpTester& test, bool enable_int64 = false) {
-  auto provider = CreateWebGpuProvider(enable_int64);
-  if (!provider) {
-    GTEST_SKIP() << "WebGPU execution provider is not available.";
-  }
-
+void RunOnWebGpu(OpTester& test, std::unique_ptr<IExecutionProvider> provider) {
   SessionOptions session_options;
   session_options.graph_optimization_level = TransformerLevel::Default;
   ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
@@ -154,6 +149,11 @@ TEST(WebGpuRandomTest, RandomNormalAndLike) {
 
   for (const auto& tc : cases) {
     SCOPED_TRACE(tc.name);
+    // Check provider availability before constructing OpTester because ~BaseTester() traps in Debug builds if unrun.
+    auto provider = CreateWebGpuProvider(/*enable_int64=*/false);
+    if (!provider) {
+      GTEST_SKIP() << "WebGPU execution provider is not available.";
+    }
     const bool is_like = tc.like_input != LikeInputType::kNone;
     OpTester test(is_like ? "RandomNormalLike" : "RandomNormal", tc.opset_version);
     if (tc.seed.has_value()) {
@@ -219,7 +219,7 @@ TEST(WebGpuRandomTest, RandomNormalAndLike) {
       }
     });
 
-    RunOnWebGpu(test, /*enable_int64=*/false);
+    RunOnWebGpu(test, std::move(provider));
   }
 }
 
@@ -243,10 +243,21 @@ TEST(WebGpuRandomTest, RandomUniformAndLike) {
       {"UniformLike_Int64ToFP16_Int64Disabled", 7, LikeInputType::kInt64, TensorProto::FLOAT16, TensorProto::FLOAT16, {63, 65}, 1.0f, 9.0f, 102.0f},
       {"UniformLike_BoolToFP32", 22, LikeInputType::kBool, TensorProto::FLOAT, TensorProto::FLOAT, {33, 31}, 0.0f, 1.0f, 103.0f},
       {"UniformLike_Empty", 22, LikeInputType::kFloat, std::nullopt, TensorProto::FLOAT, {2, 0}, 0.0f, 1.0f, 104.0f},
+      // Endpoint regressions ensuring scaled/rounded results never hit the excluded upper bound `high`.
+      {"Uniform_FP32_AdjacentBounds", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {4096}, 1.0f, std::nextafter(1.0f, 2.0f), 105.0f},
+      {"Uniform_FP16_UnitInterval", 22, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {256, 256}, 0.0f, 1.0f, 106.0f},
+      {"Uniform_FP16_AdjacentBounds", 22, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {4096}, 1.0f, 1.0f + 1.0f / 1024.0f, 107.0f},
+      {"Uniform_FP16_NegativeToZero", 22, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {256, 256}, -1.0f, 0.0f, 108.0f},
+      {"UniformLike_FP16_UnitInterval_Unaligned", 22, LikeInputType::kFloat16, std::nullopt, TensorProto::FLOAT16, {255, 255}, 0.0f, 1.0f, 109.0f},
   };
 
   for (const auto& tc : cases) {
     SCOPED_TRACE(tc.name);
+    // Check provider availability before constructing OpTester because ~BaseTester() traps in Debug builds if unrun.
+    auto provider = CreateWebGpuProvider(/*enable_int64=*/false);
+    if (!provider) {
+      GTEST_SKIP() << "WebGPU execution provider is not available.";
+    }
     const bool is_like = tc.like_input != LikeInputType::kNone;
     OpTester test(is_like ? "RandomUniformLike" : "RandomUniform", tc.opset_version);
     if (tc.seed.has_value()) {
@@ -276,14 +287,10 @@ TEST(WebGpuRandomTest, RandomUniformAndLike) {
       for (float v : values) {
         ASSERT_TRUE(std::isfinite(v));
         ASSERT_GE(v, tc.low);
-        if (tc.expected_dtype == TensorProto::FLOAT) {
-          ASSERT_LT(v, tc.high);
-        } else {
-          ASSERT_LE(v, tc.high);
-        }
+        ASSERT_LT(v, tc.high);
       }
 
-      if (expected_size >= 1024) {
+      if (expected_size >= 1024 && (tc.high - tc.low) >= 0.1f) {
         double sum = 0.0;
         for (float v : values) {
           sum += static_cast<double>(v);
@@ -308,13 +315,18 @@ TEST(WebGpuRandomTest, RandomUniformAndLike) {
       }
     });
 
-    RunOnWebGpu(test, /*enable_int64=*/false);
+    RunOnWebGpu(test, std::move(provider));
   }
 }
 
 TEST(WebGpuRandomTest, SeedDeterminismVectorScalarEquivalenceAndRunProgression) {
   auto capture_nth_run = [](const char* op_name, const std::vector<int64_t>& dims, float seed,
                             int num_run_calls, std::vector<float>& captured) {
+    // Check provider availability before constructing OpTester because ~BaseTester() traps in Debug builds if unrun.
+    auto provider = CreateWebGpuProvider(/*enable_int64=*/false);
+    if (!provider) {
+      GTEST_SKIP() << "WebGPU execution provider is not available.";
+    }
     OpTester test(op_name, 22);
     test.AddAttribute("seed", seed);
     test.AddAttribute("shape", dims);
@@ -327,7 +339,7 @@ TEST(WebGpuRandomTest, SeedDeterminismVectorScalarEquivalenceAndRunProgression) 
       const auto span = fetches[0].Get<Tensor>().DataAsSpan<float>();
       captured.assign(span.begin(), span.end());
     });
-    RunOnWebGpu(test);
+    RunOnWebGpu(test, std::move(provider));
   };
 
   for (const char* op_name : {"RandomNormal", "RandomUniform"}) {

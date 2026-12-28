@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <limits>
 #include <optional>
 
 #include "core/framework/random_generator.h"
@@ -32,7 +33,8 @@ class RandomProgram final : public Program<RandomProgram> {
                                           {"offset_lo", ProgramUniformVariableDataType::Uint32},
                                           {"offset_hi", ProgramUniformVariableDataType::Uint32},
                                           {"scale", ProgramUniformVariableDataType::Float32},
-                                          {"bias", ProgramUniformVariableDataType::Float32});
+                                          {"bias", ProgramUniformVariableDataType::Float32},
+                                          {"max_val", ProgramUniformVariableDataType::Float32});
 
  private:
   ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(RandomProgram);
@@ -64,7 +66,8 @@ class RandomBase {
                        int32_t dtype,
                        RandomDistribution distribution,
                        float scale,
-                       float bias) const;
+                       float bias,
+                       float max_val = std::numeric_limits<float>::infinity()) const;
 
  private:
   ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(RandomBase);
@@ -110,8 +113,8 @@ class RandomUniform final : public WebGpuKernel, private RandomBase {
   ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(RandomUniform);
 
   TensorShape shape_;
-  float scale_;
-  float from_;
+  float low_;
+  float high_;
 };
 
 class RandomUniformLike final : public WebGpuKernel, private RandomBase {
@@ -123,8 +126,8 @@ class RandomUniformLike final : public WebGpuKernel, private RandomBase {
  private:
   ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(RandomUniformLike);
 
-  float scale_;
-  float from_;
+  float low_;
+  float high_;
 };
 
 }  // namespace webgpu

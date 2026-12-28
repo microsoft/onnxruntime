@@ -3,11 +3,13 @@
 
 #include "core/providers/webgpu/generator/random.h"
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdint>
 #include <limits>
 
+#include "core/common/float16.h"
 #include "core/providers/webgpu/shader_helper.h"
 #include "core/providers/webgpu/webgpu_supported_types.h"
 
@@ -33,6 +35,45 @@ TensorShape ParseShapeAttribute(const OpKernelInfo& info) {
     ORT_ENFORCE(dim >= 0, "Invalid negative dimension in shape attribute: ", dim);
   }
   return TensorShape(shape_dims);
+}
+
+float StepDownFloat16(MLFloat16 value, float low) noexcept {
+  constexpr uint16_t kSignMask = 0x8000u;
+  constexpr uint16_t kPosInfBits = 0x7C00u;
+  constexpr uint16_t kMaxFiniteBits = 0x7BFFu;     // +65504.0
+  constexpr uint16_t kMinFiniteBits = 0xFBFFu;     // -65504.0
+  constexpr uint16_t kNegMinNormalBits = 0x8400u;  // -2^-14
+  constexpr uint16_t kNegMinSubnormalBits = 0x8001u;
+
+  const uint16_t bits = value.val;
+  if (bits == kPosInfBits) {
+    return MLFloat16::FromBits(kMaxFiniteBits).ToFloat();
+  }
+  if ((bits & static_cast<uint16_t>(~kSignMask)) == 0u) {
+    // Prefer the largest negative normal when it is within [low, 0) so FTZ GPUs do not flush it back to 0.
+    const float neg_min_normal = MLFloat16::FromBits(kNegMinNormalBits).ToFloat();
+    return (low <= neg_min_normal) ? neg_min_normal : MLFloat16::FromBits(kNegMinSubnormalBits).ToFloat();
+  }
+  if ((bits & kSignMask) == 0u) {
+    return MLFloat16::FromBits(static_cast<uint16_t>(bits - 1u)).ToFloat();
+  }
+  if (bits >= kMinFiniteBits) {
+    return MLFloat16::FromBits(kMinFiniteBits).ToFloat();
+  }
+  return MLFloat16::FromBits(static_cast<uint16_t>(bits + 1u)).ToFloat();
+}
+
+float ComputeUniformMaxValue(float low, float high, int32_t dtype) noexcept {
+  if (!std::isfinite(low) || !std::isfinite(high) || !(low < high)) {
+    return std::numeric_limits<float>::infinity();
+  }
+  if (dtype == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16) {
+    const MLFloat16 high_f16(high);
+    const float max_below_high = (high_f16.ToFloat() < high) ? high_f16.ToFloat() : StepDownFloat16(high_f16, low);
+    const float low_f16 = MLFloat16(low).ToFloat();
+    return std::max(max_below_high, low_f16);
+  }
+  return std::nextafter(high, low);
 }
 
 }  // namespace
@@ -174,7 +215,7 @@ fn philox4x32_10(counter: vec4<u32>, key_in: vec2<u32>) -> vec4<u32> {
          << "  let values = z * uniforms.scale + uniforms.bias;\n";
   } else {
     body << "  let u = vec4<f32>(r >> vec4<u32>(8u)) * (1.0 / 16777216.0);\n"
-         << "  let values = u * uniforms.scale + uniforms.bias;\n";
+         << "  let values = min(u * uniforms.scale + uniforms.bias, vec4<f32>(uniforms.max_val));\n";
   }
 
   if (vectorized) {
@@ -218,7 +259,8 @@ Status RandomBase::ComputeRandom(ComputeContext& context,
                                  int32_t dtype,
                                  RandomDistribution distribution,
                                  float scale,
-                                 float bias) const {
+                                 float bias,
+                                 float max_val) const {
   ORT_RETURN_IF_NOT(dtype == ONNX_NAMESPACE::TensorProto_DataType_FLOAT ||
                         dtype == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16,
                     "WebGPU Random operators only support FLOAT and FLOAT16 output types, got: ", dtype);
@@ -267,7 +309,8 @@ Status RandomBase::ComputeRandom(ComputeContext& context,
                             {offset_lo},
                             {offset_hi},
                             {scale},
-                            {bias}});
+                            {bias},
+                            {max_val}});
 
   return context.RunProgram(program);
 }
@@ -307,29 +350,22 @@ RandomUniform::RandomUniform(const OpKernelInfo& info)
     : WebGpuKernel(info),
       RandomBase(info),
       shape_(ParseShapeAttribute(info)),
-      scale_(0.0f),
-      from_(0.0f) {
+      low_(info.GetAttrOrDefault<float>("low", 0.0f)),
+      high_(info.GetAttrOrDefault<float>("high", 1.0f)) {
   SetDTypeIfUndefined(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
-  const float low = info.GetAttrOrDefault<float>("low", 0.0f);
-  const float high = info.GetAttrOrDefault<float>("high", 1.0f);
-  from_ = low;
-  scale_ = high - low;
 }
 
 Status RandomUniform::ComputeInternal(ComputeContext& context) const {
-  return ComputeRandom(context, shape_, GetDType(), RandomDistribution::Uniform, scale_, from_);
+  const int32_t dtype = GetDType();
+  const float max_val = ComputeUniformMaxValue(low_, high_, dtype);
+  return ComputeRandom(context, shape_, dtype, RandomDistribution::Uniform, high_ - low_, low_, max_val);
 }
 
 RandomUniformLike::RandomUniformLike(const OpKernelInfo& info)
     : WebGpuKernel(info),
       RandomBase(info),
-      scale_(0.0f),
-      from_(0.0f) {
-  const float low = info.GetAttrOrDefault<float>("low", 0.0f);
-  const float high = info.GetAttrOrDefault<float>("high", 1.0f);
-  from_ = low;
-  scale_ = high - low;
-}
+      low_(info.GetAttrOrDefault<float>("low", 0.0f)),
+      high_(info.GetAttrOrDefault<float>("high", 1.0f)) {}
 
 Status RandomUniformLike::ComputeInternal(ComputeContext& context) const {
   const Tensor* input_tensor = context.Input(0);
@@ -340,7 +376,8 @@ Status RandomUniformLike::ComputeInternal(ComputeContext& context) const {
     dtype = input_tensor->GetElementType();
   }
 
-  return ComputeRandom(context, input_tensor->Shape(), dtype, RandomDistribution::Uniform, scale_, from_);
+  const float max_val = ComputeUniformMaxValue(low_, high_, dtype);
+  return ComputeRandom(context, input_tensor->Shape(), dtype, RandomDistribution::Uniform, high_ - low_, low_, max_val);
 }
 
 }  // namespace webgpu
