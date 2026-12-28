@@ -1908,6 +1908,18 @@ INSTANTIATE_EXPAND_INPUT_ROWS(half, __nv_fp8_e4m3);
 INSTANTIATE_EXPAND_INPUT_ROWS(__nv_bfloat16, __nv_fp8_e4m3);
 #endif
 #endif
+#if defined(ENABLE_FP4) && defined(USE_FP4_QMOE)
+// The native NVFP4 runner uses these; the unit tests compare the two expansions.
+INSTANTIATE_EXPAND_INPUT_ROWS(half, __nv_fp4_e2m1);
+template const TmaWarpSpecializedGroupedGemmInput::ElementSF* quantizeRowsNvfp4<half>(const half*, void*, int64_t,
+                                                                                      int64_t, cudaStream_t);
+#ifdef ENABLE_BF16
+INSTANTIATE_EXPAND_INPUT_ROWS(__nv_bfloat16, __nv_fp4_e2m1);
+template const TmaWarpSpecializedGroupedGemmInput::ElementSF* quantizeRowsNvfp4<__nv_bfloat16>(const __nv_bfloat16*,
+                                                                                               void*, int64_t, int64_t,
+                                                                                               cudaStream_t);
+#endif
+#endif
 
 enum class ScaleMode : int {
   NO_SCALE = 0,
