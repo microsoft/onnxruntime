@@ -2,9 +2,6 @@
 // Licensed under the MIT License.
 
 #pragma once
-#if !defined(ORT_MINIMAL_BUILD)
-#include <mutex>
-#endif
 #include <unordered_set>
 #include <filesystem>
 
@@ -219,9 +216,7 @@ class GraphViewer {
 
 #if !defined(ORT_MINIMAL_BUILD)
   // The NodeIndex values of the graph nodes sorted in topological order with priority.
-  // Computed lazily on first request for ExecutionOrder::PRIORITY_BASED.
-  mutable std::once_flag priority_topo_order_once_;
-  mutable std::vector<NodeIndex> nodes_in_topological_order_with_priority_;
+  std::vector<NodeIndex> nodes_in_topological_order_with_priority_;
 #endif
 
 #ifdef ENABLE_TRAINING

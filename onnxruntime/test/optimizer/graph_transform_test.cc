@@ -13,10 +13,6 @@
 #include <random>
 #include <sstream>
 
-#if defined(__EMSCRIPTEN__)
-#include <emscripten.h>
-#endif
-
 #include "gtest/gtest.h"
 #include "gmock/gmock.h"
 
@@ -88,6 +84,7 @@
 #include "core/optimizer/relu_clip_fusion.h"
 #include "core/optimizer/reshape_fusion.h"
 #include "core/optimizer/rule_based_graph_transformer.h"
+#include "core/optimizer/selectors_actions/selector_action_transformer.h"
 #include "core/optimizer/slice_concat_to_space_to_depth_fusion.h"
 #include "core/optimizer/slice_elimination.h"
 #include "core/optimizer/stft_decomposition.h"
@@ -497,259 +494,13 @@ TEST_F(GraphTransformationTests, ConstantSharingSkipsSubgraphCapturedExternalCon
   ASSERT_STATUS_OK(mgr.ApplyTransformers(graph, TransformerLevel::Level1, *logger_));
   EXPECT_FALSE(mgr.IsGraphModified());
 }
-// Verify that ConstantFolding on Reshape of a file-backed external-data initializer preserves
-// external data storage (metadata-only fold) while producing the exact reshaped tensor values.
-TEST_F(GraphTransformationTests, ConstantFoldingExternalDataReshapePreservesExternalData) {
-  TemporaryDirectory temp_dir(ORT_TSTR("cf_ext_reshape_test"));
-  const std::filesystem::path dir_path(temp_dir.Path());
-  const PathString data_filepath = (dir_path / ORT_TSTR("weights.bin")).native();
-  const PathString model_filepath = (dir_path / ORT_TSTR("model.onnx")).native();
+#endif  // !defined(__EMSCRIPTEN__)
 
-  // Size > kSmallTensorExternalDataThreshold (127 bytes) so the zero-copy fast path is taken.
-  std::vector<uint8_t> weight_bytes(192);
-  for (size_t i = 0; i < weight_bytes.size(); ++i) {
-    weight_bytes[i] = static_cast<uint8_t>(i & 0xFF);
-  }
-  {
-    std::ofstream ofs(data_filepath, std::ios::binary);
-    ASSERT_TRUE(ofs.good());
-    ofs.write(reinterpret_cast<const char*>(weight_bytes.data()), static_cast<std::streamsize>(weight_bytes.size()));
-    ASSERT_TRUE(ofs.good());
-  }
-
-  // Build an ONNX model: Reshape(ext_weight [4, 4, 12], target_shape [16, -1]) -> out [16, 12].
-  ONNX_NAMESPACE::ModelProto model_proto;
-  model_proto.set_ir_version(ONNX_NAMESPACE::Version::IR_VERSION);
-  auto* opset = model_proto.add_opset_import();
-  opset->set_domain("");
-  opset->set_version(13);
-
-  auto* graph_proto = model_proto.mutable_graph();
-  graph_proto->set_name("ext_reshape_graph");
-
-  auto* ext_init = graph_proto->add_initializer();
-  ext_init->set_name("ext_weight");
-  ext_init->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_UINT8);
-  ext_init->add_dims(4);
-  ext_init->add_dims(4);
-  ext_init->add_dims(12);
-  ext_init->set_data_location(ONNX_NAMESPACE::TensorProto_DataLocation_EXTERNAL);
-  auto* kv_loc = ext_init->add_external_data();
-  kv_loc->set_key("location");
-  kv_loc->set_value("weights.bin");
-  auto* kv_off = ext_init->add_external_data();
-  kv_off->set_key("offset");
-  kv_off->set_value("0");
-  auto* kv_len = ext_init->add_external_data();
-  kv_len->set_key("length");
-  kv_len->set_value("192");
-  // Include a stale prepacked* entry tied to the original [4, 4, 12] shape to verify
-  // metadata-only Reshape folding strips prepacked* metadata on shape change.
-  auto* kv_prepacked = ext_init->add_external_data();
-  kv_prepacked->set_key("prepacked_0");
-  kv_prepacked->set_value("dummy_key|0;192;");
-
-  auto* shape_init = graph_proto->add_initializer();
-  shape_init->set_name("target_shape");
-  shape_init->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
-  shape_init->add_dims(2);
-  shape_init->add_int64_data(16);
-  shape_init->add_int64_data(-1);
-
-  auto* node = graph_proto->add_node();
-  node->set_op_type("Reshape");
-  node->set_name("reshape_ext");
-  node->add_input("ext_weight");
-  node->add_input("target_shape");
-  node->add_output("reshaped_out");
-
-  auto* out_vi = graph_proto->add_output();
-  out_vi->set_name("reshaped_out");
-  auto* out_tt = out_vi->mutable_type()->mutable_tensor_type();
-  out_tt->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_UINT8);
-  out_tt->mutable_shape()->add_dim()->set_dim_value(16);
-  out_tt->mutable_shape()->add_dim()->set_dim_value(12);
-
-  {
-    std::ofstream ofs(model_filepath, std::ios::binary);
-    ASSERT_TRUE(ofs.good());
-    ASSERT_TRUE(model_proto.SerializeToOstream(&ofs));
-  }
-
-  std::shared_ptr<Model> model;
-  ASSERT_STATUS_OK(Model::Load(model_filepath, model, nullptr, *logger_));
-  Graph& graph = model->MainGraph();
-  ASSERT_EQ(CountOpsInGraph(graph)["Reshape"], 1);
-
-  const ConfigOptions empty_config_options;
-  auto cpu_ep = std::make_unique<CPUExecutionProvider>(CPUExecutionProviderInfo());
-  GraphTransformerManager mgr{5};
-  ASSERT_STATUS_OK(mgr.Register(
-      std::make_unique<ConstantFolding>(*cpu_ep, /*skip_dequantize_linear=*/false, empty_config_options),
-      TransformerLevel::Level1));
-  ASSERT_STATUS_OK(mgr.ApplyTransformers(graph, TransformerLevel::Level1, *logger_));
-
-  EXPECT_EQ(CountOpsInGraph(graph)["Reshape"], 0);
-  const ONNX_NAMESPACE::TensorProto* folded = nullptr;
-  ASSERT_TRUE(graph.GetInitializedTensor("reshaped_out", folded));
-  ASSERT_NE(folded, nullptr);
-  // Must stay file-backed external data (no read + copy into memory during ConstantFolding),
-  // and stale prepacked* entries from the original shape must be stripped.
-  EXPECT_TRUE(utils::HasExternalDataInFile(*folded));
-  for (const auto& entry : folded->external_data()) {
-    EXPECT_NE(entry.key().rfind("prepacked", 0), 0u);
-  }
-  ASSERT_EQ(folded->dims_size(), 2);
-  EXPECT_EQ(folded->dims(0), 16);
-  EXPECT_EQ(folded->dims(1), 12);
-
-  // Verify the data is readable and matches the original bytes.
-  Initializer unfolded{graph, *folded, graph.ModelPath()};
-  ASSERT_EQ(unfolded.size(), weight_bytes.size());
-  const uint8_t* ptr = unfolded.data<uint8_t>();
-  for (size_t i = 0; i < weight_bytes.size(); ++i) {
-    EXPECT_EQ(ptr[i], weight_bytes[i]);
-  }
-}
-
-// Verify that ConstantFolding on Reshape of a file-backed external-data initializer with
-// allowzero=0 copies matching input dims for 0 entries, and safely rejects an invalid reshape
-// without modifying the graph or crashing.
-TEST_F(GraphTransformationTests, ConstantFoldingExternalDataReshapeZeroDimAndInvalidShape) {
-  TemporaryDirectory temp_dir(ORT_TSTR("cf_ext_reshape_edge_test"));
-  const std::filesystem::path dir_path(temp_dir.Path());
-  const PathString data_filepath = (dir_path / ORT_TSTR("weights.bin")).native();
-  const PathString model_zero_filepath = (dir_path / ORT_TSTR("model_zero.onnx")).native();
-  const PathString model_bad_filepath = (dir_path / ORT_TSTR("model_bad.onnx")).native();
-
-  // Size > kSmallTensorExternalDataThreshold (127 bytes) so the zero-copy fast path is exercised.
-  const std::vector<uint8_t> weight_bytes(192, 7);
-  {
-    std::ofstream ofs(data_filepath, std::ios::binary);
-    ASSERT_TRUE(ofs.good());
-    ofs.write(reinterpret_cast<const char*>(weight_bytes.data()), static_cast<std::streamsize>(weight_bytes.size()));
-    ASSERT_TRUE(ofs.good());
-  }
-
-  auto build_model = [&](const PathString& out_path, const std::vector<int64_t>& req_shape,
-                         const std::vector<int64_t>& out_dims) {
-    ONNX_NAMESPACE::ModelProto model_proto;
-    model_proto.set_ir_version(ONNX_NAMESPACE::Version::IR_VERSION);
-    auto* opset = model_proto.add_opset_import();
-    opset->set_domain("");
-    opset->set_version(14);
-
-    auto* graph_proto = model_proto.mutable_graph();
-    graph_proto->set_name("ext_reshape_edge_graph");
-
-    auto* ext_init = graph_proto->add_initializer();
-    ext_init->set_name("ext_weight");
-    ext_init->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_UINT8);
-    ext_init->add_dims(16);
-    ext_init->add_dims(12);
-    ext_init->set_data_location(ONNX_NAMESPACE::TensorProto_DataLocation_EXTERNAL);
-    auto* kv_loc = ext_init->add_external_data();
-    kv_loc->set_key("location");
-    kv_loc->set_value("weights.bin");
-    auto* kv_off = ext_init->add_external_data();
-    kv_off->set_key("offset");
-    kv_off->set_value("0");
-    auto* kv_len = ext_init->add_external_data();
-    kv_len->set_key("length");
-    kv_len->set_value("192");
-
-    auto* shape_init = graph_proto->add_initializer();
-    shape_init->set_name("target_shape");
-    shape_init->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
-    shape_init->add_dims(static_cast<int64_t>(req_shape.size()));
-    for (int64_t d : req_shape) {
-      shape_init->add_int64_data(d);
-    }
-
-    auto* node = graph_proto->add_node();
-    node->set_op_type("Reshape");
-    node->set_name("reshape_ext");
-    node->add_input("ext_weight");
-    node->add_input("target_shape");
-    node->add_output("reshaped_out");
-
-    auto* out_vi = graph_proto->add_output();
-    out_vi->set_name("reshaped_out");
-    auto* out_tt = out_vi->mutable_type()->mutable_tensor_type();
-    out_tt->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_UINT8);
-    for (int64_t d : out_dims) {
-      out_tt->mutable_shape()->add_dim()->set_dim_value(d);
-    }
-
-    std::ofstream ofs(out_path, std::ios::binary);
-    ASSERT_TRUE(ofs.good());
-    ASSERT_TRUE(model_proto.SerializeToOstream(&ofs));
-  };
-
-  const ConfigOptions empty_config_options;
-  auto cpu_ep = std::make_unique<CPUExecutionProvider>(CPUExecutionProviderInfo());
-
-  // Case 1: shape [0, 1, -1] with allowzero=0 on input [16, 12] -> [16, 1, 12], preserving external data.
-  build_model(model_zero_filepath, {0, 1, -1}, {16, 1, 12});
-  {
-    std::shared_ptr<Model> model;
-    ASSERT_STATUS_OK(Model::Load(model_zero_filepath, model, nullptr, *logger_));
-    Graph& graph = model->MainGraph();
-
-    GraphTransformerManager mgr{5};
-    ASSERT_STATUS_OK(mgr.Register(
-        std::make_unique<ConstantFolding>(*cpu_ep, /*skip_dequantize_linear=*/false, empty_config_options),
-        TransformerLevel::Level1));
-    ASSERT_STATUS_OK(mgr.ApplyTransformers(graph, TransformerLevel::Level1, *logger_));
-
-    EXPECT_EQ(CountOpsInGraph(graph)["Reshape"], 0);
-    const ONNX_NAMESPACE::TensorProto* folded = nullptr;
-    ASSERT_TRUE(graph.GetInitializedTensor("reshaped_out", folded));
-    EXPECT_TRUE(utils::HasExternalDataInFile(*folded));
-    ASSERT_EQ(folded->dims_size(), 3);
-    EXPECT_EQ(folded->dims(0), 16);
-    EXPECT_EQ(folded->dims(1), 1);
-    EXPECT_EQ(folded->dims(2), 12);
-  }
-
-  // Case 2: invalid shape [20, 20] on 192-element external tensor must not fold or abort.
-  build_model(model_bad_filepath, {20, 20}, {20, 20});
-  {
-    std::shared_ptr<Model> model;
-    ASSERT_STATUS_OK(Model::Load(model_bad_filepath, model, nullptr, *logger_));
-    Graph& graph = model->MainGraph();
-
-    GraphTransformerManager mgr{5};
-    ASSERT_STATUS_OK(mgr.Register(
-        std::make_unique<ConstantFolding>(*cpu_ep, /*skip_dequantize_linear=*/false, empty_config_options),
-        TransformerLevel::Level1));
-    ASSERT_STATUS_OK(mgr.ApplyTransformers(graph, TransformerLevel::Level1, *logger_));
-
-    EXPECT_EQ(CountOpsInGraph(graph)["Reshape"], 1);
-  }
-}
-
-// Regression test: when a file-backed INT64 initializer is reshaped and fed into a downstream
-// Reshape's shape input, ConstantFolding must materialize it (not leave it file-backed) so that
-// ONNX shape inference's getInputData() / ParseData succeeds during UpdateShapeInference.
-TEST_F(GraphTransformationTests, ConstantFoldingExternalDataInt64ChainedReshape) {
-  TemporaryDirectory temp_dir(ORT_TSTR("cf_ext_reshape_chained_int64"));
-  const std::filesystem::path dir_path(temp_dir.Path());
-  const PathString data_filepath = (dir_path / ORT_TSTR("shape_data.bin")).native();
-  const PathString model_filepath = (dir_path / ORT_TSTR("model.onnx")).native();
-
-  const std::vector<int64_t> ext_shape_values = {2, 3};
-  {
-    std::ofstream ofs(data_filepath, std::ios::binary);
-    ASSERT_TRUE(ofs.good());
-    ofs.write(reinterpret_cast<const char*>(ext_shape_values.data()),
-              static_cast<std::streamsize>(ext_shape_values.size() * sizeof(int64_t)));
-    ASSERT_TRUE(ofs.good());
-  }
-
-  // Graph:
-  //   ext_shape_2d ([1, 2], file-backed INT64) -> Reshape([2]) -> shape_1d ([2])
-  //   X ([6], graph input) + shape_1d -> Reshape -> Y ([2, 3])
+// Verify that ConstantFolding's targeted dirty-cone shape inference propagates dirtiness through
+// nested control-flow nodes (outer dynamic If containing an inner constant-condition If whose
+// inlining folds a constant shape) so a downstream Shape node in the parent graph still runs
+// UpdateShapeInference and gets folded.
+TEST_F(GraphTransformationTests, ConstantFoldingTargetedShapeInferenceThroughNestedControlFlow) {
   ONNX_NAMESPACE::ModelProto model_proto;
   model_proto.set_ir_version(ONNX_NAMESPACE::Version::IR_VERSION);
   auto* opset = model_proto.add_opset_import();
@@ -757,7 +508,11 @@ TEST_F(GraphTransformationTests, ConstantFoldingExternalDataInt64ChainedReshape)
   opset->set_version(14);
 
   auto* graph_proto = model_proto.mutable_graph();
-  graph_proto->set_name("chained_ext_int64_reshape_graph");
+  graph_proto->set_name("nested_cf_dirty_cone");
+
+  auto* outer_cond_vi = graph_proto->add_input();
+  outer_cond_vi->set_name("outer_cond");
+  outer_cond_vi->mutable_type()->mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_BOOL);
 
   auto* x_vi = graph_proto->add_input();
   x_vi->set_name("X");
@@ -765,1131 +520,115 @@ TEST_F(GraphTransformationTests, ConstantFoldingExternalDataInt64ChainedReshape)
   x_tt->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
   x_tt->mutable_shape()->add_dim()->set_dim_value(6);
 
-  auto* ext_init = graph_proto->add_initializer();
-  ext_init->set_name("ext_shape_2d");
-  ext_init->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
-  ext_init->add_dims(1);
-  ext_init->add_dims(2);
-  ext_init->set_data_location(ONNX_NAMESPACE::TensorProto_DataLocation_EXTERNAL);
-  auto* kv_loc = ext_init->add_external_data();
-  kv_loc->set_key("location");
-  kv_loc->set_value("shape_data.bin");
-  auto* kv_off = ext_init->add_external_data();
-  kv_off->set_key("offset");
-  kv_off->set_value("0");
-  auto* kv_len = ext_init->add_external_data();
-  kv_len->set_key("length");
-  kv_len->set_value(std::to_string(ext_shape_values.size() * sizeof(int64_t)));
+  // Outer folded constant shape: Add([2, 0], [0, 3]) -> [2, 3].
+  auto* c1 = graph_proto->add_initializer();
+  c1->set_name("c1");
+  c1->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
+  c1->add_dims(2);
+  c1->add_int64_data(2);
+  c1->add_int64_data(0);
 
-  auto* target_1d = graph_proto->add_initializer();
-  target_1d->set_name("target_1d");
-  target_1d->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
-  target_1d->add_dims(1);
-  target_1d->add_int64_data(2);
+  auto* c2 = graph_proto->add_initializer();
+  c2->set_name("c2");
+  c2->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
+  c2->add_dims(2);
+  c2->add_int64_data(0);
+  c2->add_int64_data(3);
 
-  auto* reshape1 = graph_proto->add_node();
-  reshape1->set_op_type("Reshape");
-  reshape1->set_name("reshape_shape");
-  reshape1->add_input("ext_shape_2d");
-  reshape1->add_input("target_1d");
-  reshape1->add_output("shape_1d");
+  auto* inner_cond = graph_proto->add_initializer();
+  inner_cond->set_name("inner_cond");
+  inner_cond->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_BOOL);
+  inner_cond->add_int32_data(1);
 
-  auto* reshape2 = graph_proto->add_node();
-  reshape2->set_op_type("Reshape");
-  reshape2->set_name("reshape_data");
-  reshape2->add_input("X");
-  reshape2->add_input("shape_1d");
-  reshape2->add_output("Y");
+  auto* add_shape = graph_proto->add_node();
+  add_shape->set_op_type("Add");
+  add_shape->set_name("add_shape");
+  add_shape->add_input("c1");
+  add_shape->add_input("c2");
+  add_shape->add_output("computed_shape");
 
-  auto* y_vi = graph_proto->add_output();
-  y_vi->set_name("Y");
-  auto* y_tt = y_vi->mutable_type()->mutable_tensor_type();
-  y_tt->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
-
-  {
-    std::ofstream ofs(model_filepath, std::ios::binary);
-    ASSERT_TRUE(ofs.good());
-    ASSERT_TRUE(model_proto.SerializeToOstream(&ofs));
-  }
-
-  std::shared_ptr<Model> model;
-  ASSERT_STATUS_OK(Model::Load(model_filepath, model, nullptr, *logger_));
-  Graph& graph = model->MainGraph();
-
-  const ConfigOptions empty_config_options;
-  auto cpu_ep = std::make_unique<CPUExecutionProvider>(CPUExecutionProviderInfo());
-  GraphTransformerManager mgr{5};
-  ASSERT_STATUS_OK(mgr.Register(
-      std::make_unique<ConstantFolding>(*cpu_ep, /*skip_dequantize_linear=*/false, empty_config_options),
-      TransformerLevel::Level1));
-  ASSERT_STATUS_OK(mgr.ApplyTransformers(graph, TransformerLevel::Level1, *logger_));
-
-  EXPECT_EQ(CountOpsInGraph(graph)["Reshape"], 1);
-  const ONNX_NAMESPACE::TensorProto* folded_shape = nullptr;
-  ASSERT_TRUE(graph.GetInitializedTensor("shape_1d", folded_shape));
-  ASSERT_NE(folded_shape, nullptr);
-  EXPECT_FALSE(utils::HasExternalDataInFile(*folded_shape));
-
-  const NodeArg* y_arg = graph.GetNodeArg("Y");
-  ASSERT_NE(y_arg, nullptr);
-  ASSERT_NE(y_arg->Shape(), nullptr);
-  ASSERT_EQ(y_arg->Shape()->dim_size(), 2);
-  EXPECT_EQ(y_arg->Shape()->dim(0).dim_value(), 2);
-  EXPECT_EQ(y_arg->Shape()->dim(1).dim_value(), 3);
-
-  // Case 2: Large (> kSmallTensorExternalDataThreshold = 127 bytes) file-backed INT64 initializer
-  // reshaped and fed into a downstream Reshape's shape input. This exercises the INT64/INT32
-  // consumer fallback guard rather than the small-tensor threshold.
-  const PathString large_data_filepath = (dir_path / ORT_TSTR("large_shape_data.bin")).native();
-  const PathString large_model_filepath = (dir_path / ORT_TSTR("large_model.onnx")).native();
-  std::vector<int64_t> large_shape_values(16, 1);  // 16 * 8 = 128 bytes > 127
-  large_shape_values[0] = 2;
-  large_shape_values[1] = 3;
-  {
-    std::ofstream ofs(large_data_filepath, std::ios::binary);
-    ASSERT_TRUE(ofs.good());
-    ofs.write(reinterpret_cast<const char*>(large_shape_values.data()),
-              static_cast<std::streamsize>(large_shape_values.size() * sizeof(int64_t)));
-    ASSERT_TRUE(ofs.good());
-  }
-
-  ONNX_NAMESPACE::ModelProto large_model_proto;
-  large_model_proto.set_ir_version(ONNX_NAMESPACE::Version::IR_VERSION);
-  auto* large_opset = large_model_proto.add_opset_import();
-  large_opset->set_domain("");
-  large_opset->set_version(14);
-
-  auto* large_graph = large_model_proto.mutable_graph();
-  large_graph->set_name("large_chained_ext_int64_reshape_graph");
-
-  auto* lx_vi = large_graph->add_input();
-  lx_vi->set_name("X");
-  auto* lx_tt = lx_vi->mutable_type()->mutable_tensor_type();
-  lx_tt->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
-  lx_tt->mutable_shape()->add_dim()->set_dim_value(6);
-
-  auto* large_ext_init = large_graph->add_initializer();
-  large_ext_init->set_name("ext_shape_2d");
-  large_ext_init->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
-  large_ext_init->add_dims(4);
-  large_ext_init->add_dims(4);
-  large_ext_init->set_data_location(ONNX_NAMESPACE::TensorProto_DataLocation_EXTERNAL);
-  auto* lkv_loc = large_ext_init->add_external_data();
-  lkv_loc->set_key("location");
-  lkv_loc->set_value("large_shape_data.bin");
-  auto* lkv_off = large_ext_init->add_external_data();
-  lkv_off->set_key("offset");
-  lkv_off->set_value("0");
-  auto* lkv_len = large_ext_init->add_external_data();
-  lkv_len->set_key("length");
-  lkv_len->set_value(std::to_string(large_shape_values.size() * sizeof(int64_t)));
-
-  auto* large_target_1d = large_graph->add_initializer();
-  large_target_1d->set_name("target_1d");
-  large_target_1d->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
-  large_target_1d->add_dims(1);
-  large_target_1d->add_int64_data(16);
-
-  auto* lreshape1 = large_graph->add_node();
-  lreshape1->set_op_type("Reshape");
-  lreshape1->set_name("reshape_large_shape");
-  lreshape1->add_input("ext_shape_2d");
-  lreshape1->add_input("target_1d");
-  lreshape1->add_output("shape_1d");
-
-  auto* lreshape2 = large_graph->add_node();
-  lreshape2->set_op_type("Reshape");
-  lreshape2->set_name("reshape_data");
-  lreshape2->add_input("X");
-  lreshape2->add_input("shape_1d");
-  lreshape2->add_output("Y");
-
-  auto* ly_vi = large_graph->add_output();
-  ly_vi->set_name("Y");
-  auto* ly_tt = ly_vi->mutable_type()->mutable_tensor_type();
-  ly_tt->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
-
-  {
-    std::ofstream ofs(large_model_filepath, std::ios::binary);
-    ASSERT_TRUE(ofs.good());
-    ASSERT_TRUE(large_model_proto.SerializeToOstream(&ofs));
-  }
-
-  {
-    std::shared_ptr<Model> large_model;
-    ASSERT_STATUS_OK(Model::Load(large_model_filepath, large_model, nullptr, *logger_));
-    Graph& lgraph = large_model->MainGraph();
-
-    GraphTransformerManager lmgr{5};
-    ASSERT_STATUS_OK(lmgr.Register(
-        std::make_unique<ConstantFolding>(*cpu_ep, /*skip_dequantize_linear=*/false, empty_config_options),
-        TransformerLevel::Level1));
-    ASSERT_STATUS_OK(lmgr.ApplyTransformers(lgraph, TransformerLevel::Level1, *logger_));
-
-    EXPECT_EQ(CountOpsInGraph(lgraph)["Reshape"], 1);
-    const ONNX_NAMESPACE::TensorProto* large_folded_shape = nullptr;
-    ASSERT_TRUE(lgraph.GetInitializedTensor("shape_1d", large_folded_shape));
-    ASSERT_NE(large_folded_shape, nullptr);
-    // Large file-backed tensor stays file-backed; getInputData() loads it on demand for shape inference.
-    EXPECT_TRUE(utils::HasExternalDataInFile(*large_folded_shape));
-
-    const NodeArg* ly_arg = lgraph.GetNodeArg("Y");
-    ASSERT_NE(ly_arg, nullptr);
-    ASSERT_NE(ly_arg->Shape(), nullptr);
-    ASSERT_EQ(ly_arg->Shape()->dim_size(), 16);
-    EXPECT_EQ(ly_arg->Shape()->dim(0).dim_value(), 2);
-    EXPECT_EQ(ly_arg->Shape()->dim(1).dim_value(), 3);
-    for (int i = 2; i < 16; ++i) {
-      EXPECT_EQ(ly_arg->Shape()->dim(i).dim_value(), 1);
-    }
-  }
-}
-
-// Regression test: a constant-condition If branch returns a reshaped >127-byte file-backed INT64
-// tensor with no local consumer inside the branch. After ConstantFolding inlines the If branch,
-// feeding that output as a downstream Reshape's shape input must succeed in shape inference.
-TEST_F(GraphTransformationTests, ConstantFoldingExternalDataIfBranchToReshape) {
-  TemporaryDirectory temp_dir(ORT_TSTR("cf_ext_reshape_if_branch"));
-  const std::filesystem::path dir_path(temp_dir.Path());
-  const PathString data_filepath = (dir_path / ORT_TSTR("if_shape_data.bin")).native();
-  const PathString model_filepath = (dir_path / ORT_TSTR("model.onnx")).native();
-
-  std::vector<int64_t> shape_values(16, 1);  // 128 bytes > kSmallTensorExternalDataThreshold
-  shape_values[0] = 2;
-  shape_values[1] = 3;
-  {
-    std::ofstream ofs(data_filepath, std::ios::binary);
-    ASSERT_TRUE(ofs.good());
-    ofs.write(reinterpret_cast<const char*>(shape_values.data()),
-              static_cast<std::streamsize>(shape_values.size() * sizeof(int64_t)));
-    ASSERT_TRUE(ofs.good());
-  }
-
-  ONNX_NAMESPACE::ModelProto model_proto;
-  model_proto.set_ir_version(ONNX_NAMESPACE::Version::IR_VERSION);
-  auto* opset = model_proto.add_opset_import();
-  opset->set_domain("");
-  opset->set_version(14);
-
-  auto* graph_proto = model_proto.mutable_graph();
-  graph_proto->set_name("if_ext_int64_reshape_graph");
-
-  auto* x_vi = graph_proto->add_input();
-  x_vi->set_name("X");
-  auto* x_tt = x_vi->mutable_type()->mutable_tensor_type();
-  x_tt->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
-  x_tt->mutable_shape()->add_dim()->set_dim_value(6);
-
-  auto* cond_init = graph_proto->add_initializer();
-  cond_init->set_name("cond");
-  cond_init->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_BOOL);
-  cond_init->add_int32_data(1);
-
-  auto build_branch = [&](ONNX_NAMESPACE::GraphProto* branch, const std::string& prefix) {
-    branch->set_name(prefix + "_branch");
-    auto* ext_init = branch->add_initializer();
-    ext_init->set_name(prefix + "_ext_shape_2d");
-    ext_init->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
-    ext_init->add_dims(4);
-    ext_init->add_dims(4);
-    ext_init->set_data_location(ONNX_NAMESPACE::TensorProto_DataLocation_EXTERNAL);
-    auto* kv_loc = ext_init->add_external_data();
-    kv_loc->set_key("location");
-    kv_loc->set_value("if_shape_data.bin");
-    auto* kv_off = ext_init->add_external_data();
-    kv_off->set_key("offset");
-    kv_off->set_value("0");
-    auto* kv_len = ext_init->add_external_data();
-    kv_len->set_key("length");
-    kv_len->set_value(std::to_string(shape_values.size() * sizeof(int64_t)));
-
-    auto* target_1d = branch->add_initializer();
-    target_1d->set_name(prefix + "_target_1d");
-    target_1d->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
-    target_1d->add_dims(1);
-    target_1d->add_int64_data(16);
-
+  auto build_inner_branch = [](ONNX_NAMESPACE::GraphProto* branch, const char* name) {
+    branch->set_name(name);
     auto* reshape = branch->add_node();
     reshape->set_op_type("Reshape");
-    reshape->set_name(prefix + "_reshape");
-    reshape->add_input(prefix + "_ext_shape_2d");
-    reshape->add_input(prefix + "_target_1d");
-    reshape->add_output(prefix + "_shape_out");
+    reshape->set_name(std::string(name) + "_reshape");
+    reshape->add_input("X");
+    reshape->add_input("computed_shape");
+    reshape->add_output(std::string(name) + "_out");
 
     auto* out_vi = branch->add_output();
-    out_vi->set_name(prefix + "_shape_out");
-    auto* out_tt = out_vi->mutable_type()->mutable_tensor_type();
-    out_tt->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
-    out_tt->mutable_shape()->add_dim()->set_dim_value(16);
+    out_vi->set_name(std::string(name) + "_out");
+    out_vi->mutable_type()->mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
   };
 
-  auto* if_node = graph_proto->add_node();
-  if_node->set_op_type("If");
-  if_node->set_name("const_if");
-  if_node->add_input("cond");
-  if_node->add_output("if_shape");
-  auto* then_attr = if_node->add_attribute();
-  then_attr->set_name("then_branch");
-  then_attr->set_type(ONNX_NAMESPACE::AttributeProto_AttributeType_GRAPH);
-  build_branch(then_attr->mutable_g(), "then");
-  auto* else_attr = if_node->add_attribute();
-  else_attr->set_name("else_branch");
-  else_attr->set_type(ONNX_NAMESPACE::AttributeProto_AttributeType_GRAPH);
-  build_branch(else_attr->mutable_g(), "else");
+  auto build_outer_branch = [&](ONNX_NAMESPACE::GraphProto* branch, const char* name, bool nested_if) {
+    branch->set_name(name);
+    if (nested_if) {
+      auto* inner_if = branch->add_node();
+      inner_if->set_op_type("If");
+      inner_if->set_name("inner_const_if");
+      inner_if->add_input("inner_cond");
+      inner_if->add_output("outer_then_out");
 
-  auto* reshape2 = graph_proto->add_node();
-  reshape2->set_op_type("Reshape");
-  reshape2->set_name("reshape_after_if");
-  reshape2->add_input("X");
-  reshape2->add_input("if_shape");
-  reshape2->add_output("Y");
+      auto* t_attr = inner_if->add_attribute();
+      t_attr->set_name("then_branch");
+      t_attr->set_type(ONNX_NAMESPACE::AttributeProto_AttributeType_GRAPH);
+      build_inner_branch(t_attr->mutable_g(), "inner_then");
 
-  auto* y_vi = graph_proto->add_output();
-  y_vi->set_name("Y");
-  auto* y_tt = y_vi->mutable_type()->mutable_tensor_type();
-  y_tt->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+      auto* e_attr = inner_if->add_attribute();
+      e_attr->set_name("else_branch");
+      e_attr->set_type(ONNX_NAMESPACE::AttributeProto_AttributeType_GRAPH);
+      build_inner_branch(e_attr->mutable_g(), "inner_else");
 
-  {
-    std::ofstream ofs(model_filepath, std::ios::binary);
-    ASSERT_TRUE(ofs.good());
-    ASSERT_TRUE(model_proto.SerializeToOstream(&ofs));
-  }
+      auto* out_vi = branch->add_output();
+      out_vi->set_name("outer_then_out");
+      out_vi->mutable_type()->mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+    } else {
+      auto* reshape = branch->add_node();
+      reshape->set_op_type("Reshape");
+      reshape->set_name("outer_else_reshape");
+      reshape->add_input("X");
+      reshape->add_input("computed_shape");
+      reshape->add_output("outer_else_out");
 
-  std::shared_ptr<Model> model;
-  ASSERT_STATUS_OK(Model::Load(model_filepath, model, nullptr, *logger_));
-  Graph& graph = model->MainGraph();
-
-  const ConfigOptions empty_config_options;
-  auto cpu_ep = std::make_unique<CPUExecutionProvider>(CPUExecutionProviderInfo());
-  GraphTransformerManager mgr{5};
-  ASSERT_STATUS_OK(mgr.Register(
-      std::make_unique<ConstantFolding>(*cpu_ep, /*skip_dequantize_linear=*/false, empty_config_options),
-      TransformerLevel::Level1));
-  ASSERT_STATUS_OK(mgr.ApplyTransformers(graph, TransformerLevel::Level1, *logger_));
-
-  EXPECT_EQ(CountOpsInGraph(graph)["If"], 0);
-  EXPECT_EQ(CountOpsInGraph(graph)["Reshape"], 1);
-  const NodeArg* y_arg = graph.GetNodeArg("Y");
-  ASSERT_NE(y_arg, nullptr);
-  ASSERT_NE(y_arg->Shape(), nullptr);
-  ASSERT_EQ(y_arg->Shape()->dim_size(), 16);
-  EXPECT_EQ(y_arg->Shape()->dim(0).dim_value(), 2);
-  EXPECT_EQ(y_arg->Shape()->dim(1).dim_value(), 3);
-  for (int i = 2; i < 16; ++i) {
-    EXPECT_EQ(y_arg->Shape()->dim(i).dim_value(), 1);
-  }
-}
-
-// Regression test: reshaping a >127-byte file-backed FLOAT tensor and feeding it into
-// value-reading FLOAT consumers (OneHot-9 indices, Resize.scales) must succeed in shape inference
-// because getInputData() materializes file-backed external tensors on demand.
-TEST_F(GraphTransformationTests, ConstantFoldingExternalDataFloatValueReadingConsumers) {
-  TemporaryDirectory temp_dir(ORT_TSTR("cf_ext_reshape_float_consumers"));
-  const std::filesystem::path dir_path(temp_dir.Path());
-
-  // Case 1: 128-byte external FLOAT[4, 8] reshaped to [32] -> OneHot(opset 9).
-  {
-    const PathString data_filepath = (dir_path / ORT_TSTR("onehot_indices.bin")).native();
-    const PathString model_filepath = (dir_path / ORT_TSTR("onehot_model.onnx")).native();
-    std::vector<float> indices(32, 0.0f);  // 32 * 4 = 128 bytes > kSmallTensorExternalDataThreshold
-    {
-      std::ofstream ofs(data_filepath, std::ios::binary);
-      ASSERT_TRUE(ofs.good());
-      ofs.write(reinterpret_cast<const char*>(indices.data()),
-                static_cast<std::streamsize>(indices.size() * sizeof(float)));
-      ASSERT_TRUE(ofs.good());
+      auto* out_vi = branch->add_output();
+      out_vi->set_name("outer_else_out");
+      out_vi->mutable_type()->mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
     }
-
-    ONNX_NAMESPACE::ModelProto model_proto;
-    model_proto.set_ir_version(ONNX_NAMESPACE::Version::IR_VERSION);
-    auto* opset = model_proto.add_opset_import();
-    opset->set_domain("");
-    opset->set_version(9);
-
-    auto* graph_proto = model_proto.mutable_graph();
-    graph_proto->set_name("ext_float_onehot_graph");
-
-    auto* ext_init = graph_proto->add_initializer();
-    ext_init->set_name("ext_indices_2d");
-    ext_init->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
-    ext_init->add_dims(4);
-    ext_init->add_dims(8);
-    ext_init->set_data_location(ONNX_NAMESPACE::TensorProto_DataLocation_EXTERNAL);
-    auto* kv_loc = ext_init->add_external_data();
-    kv_loc->set_key("location");
-    kv_loc->set_value("onehot_indices.bin");
-    auto* kv_off = ext_init->add_external_data();
-    kv_off->set_key("offset");
-    kv_off->set_value("0");
-    auto* kv_len = ext_init->add_external_data();
-    kv_len->set_key("length");
-    kv_len->set_value("128");
-
-    auto* target_shape = graph_proto->add_initializer();
-    target_shape->set_name("target_shape");
-    target_shape->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
-    target_shape->add_dims(1);
-    target_shape->add_int64_data(32);
-
-    auto* depth_vi = graph_proto->add_input();
-    depth_vi->set_name("depth");
-    auto* depth_tt = depth_vi->mutable_type()->mutable_tensor_type();
-    depth_tt->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
-    depth_tt->mutable_shape()->add_dim()->set_dim_value(1);
-
-    auto* values_vi = graph_proto->add_input();
-    values_vi->set_name("values");
-    auto* values_tt = values_vi->mutable_type()->mutable_tensor_type();
-    values_tt->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
-    values_tt->mutable_shape()->add_dim()->set_dim_value(2);
-
-    auto* reshape = graph_proto->add_node();
-    reshape->set_op_type("Reshape");
-    reshape->set_name("reshape_indices");
-    reshape->add_input("ext_indices_2d");
-    reshape->add_input("target_shape");
-    reshape->add_output("indices_1d");
-
-    auto* onehot = graph_proto->add_node();
-    onehot->set_op_type("OneHot");
-    onehot->set_name("onehot_node");
-    onehot->add_input("indices_1d");
-    onehot->add_input("depth");
-    onehot->add_input("values");
-    onehot->add_output("Y");
-
-    auto* y_vi = graph_proto->add_output();
-    y_vi->set_name("Y");
-    auto* y_tt = y_vi->mutable_type()->mutable_tensor_type();
-    y_tt->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
-
-    {
-      std::ofstream ofs(model_filepath, std::ios::binary);
-      ASSERT_TRUE(ofs.good());
-      ASSERT_TRUE(model_proto.SerializeToOstream(&ofs));
-    }
-
-    std::shared_ptr<Model> model;
-    ASSERT_STATUS_OK(Model::Load(model_filepath, model, nullptr, *logger_));
-    Graph& graph = model->MainGraph();
-
-    const ConfigOptions empty_config_options;
-    auto cpu_ep = std::make_unique<CPUExecutionProvider>(CPUExecutionProviderInfo());
-    GraphTransformerManager mgr{5};
-    ASSERT_STATUS_OK(mgr.Register(
-        std::make_unique<ConstantFolding>(*cpu_ep, /*skip_dequantize_linear=*/false, empty_config_options),
-        TransformerLevel::Level1));
-    ASSERT_STATUS_OK(mgr.ApplyTransformers(graph, TransformerLevel::Level1, *logger_));
-
-    EXPECT_EQ(CountOpsInGraph(graph)["Reshape"], 0);
-    EXPECT_EQ(CountOpsInGraph(graph)["OneHot"], 1);
-    const NodeArg* y_arg = graph.GetNodeArg("Y");
-    ASSERT_NE(y_arg, nullptr);
-    ASSERT_NE(y_arg->Shape(), nullptr);
-    ASSERT_EQ(y_arg->Shape()->dim_size(), 2);
-    EXPECT_EQ(y_arg->Shape()->dim(0).dim_value(), 32);
-  }
-
-  // Case 2: 128-byte external FLOAT[4, 8] reshaped to [32] -> Resize.scales (opset 11).
-  {
-    const PathString data_filepath = (dir_path / ORT_TSTR("resize_scales.bin")).native();
-    const PathString model_filepath = (dir_path / ORT_TSTR("resize_model.onnx")).native();
-    std::vector<float> scales(32, 1.0f);  // 32 * 4 = 128 bytes > kSmallTensorExternalDataThreshold
-    scales[0] = 2.0f;
-    {
-      std::ofstream ofs(data_filepath, std::ios::binary);
-      ASSERT_TRUE(ofs.good());
-      ofs.write(reinterpret_cast<const char*>(scales.data()),
-                static_cast<std::streamsize>(scales.size() * sizeof(float)));
-      ASSERT_TRUE(ofs.good());
-    }
-
-    ONNX_NAMESPACE::ModelProto model_proto;
-    model_proto.set_ir_version(ONNX_NAMESPACE::Version::IR_VERSION);
-    auto* opset = model_proto.add_opset_import();
-    opset->set_domain("");
-    opset->set_version(11);
-
-    auto* graph_proto = model_proto.mutable_graph();
-    graph_proto->set_name("ext_float_resize_graph");
-
-    auto* x_vi = graph_proto->add_input();
-    x_vi->set_name("X");
-    auto* x_tt = x_vi->mutable_type()->mutable_tensor_type();
-    x_tt->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
-    x_tt->mutable_shape()->add_dim()->set_dim_value(3);
-    for (int i = 1; i < 32; ++i) {
-      x_tt->mutable_shape()->add_dim()->set_dim_value(1);
-    }
-
-    auto* ext_init = graph_proto->add_initializer();
-    ext_init->set_name("ext_scales_2d");
-    ext_init->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
-    ext_init->add_dims(4);
-    ext_init->add_dims(8);
-    ext_init->set_data_location(ONNX_NAMESPACE::TensorProto_DataLocation_EXTERNAL);
-    auto* kv_loc = ext_init->add_external_data();
-    kv_loc->set_key("location");
-    kv_loc->set_value("resize_scales.bin");
-    auto* kv_off = ext_init->add_external_data();
-    kv_off->set_key("offset");
-    kv_off->set_value("0");
-    auto* kv_len = ext_init->add_external_data();
-    kv_len->set_key("length");
-    kv_len->set_value("128");
-
-    auto* target_shape = graph_proto->add_initializer();
-    target_shape->set_name("target_shape");
-    target_shape->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
-    target_shape->add_dims(1);
-    target_shape->add_int64_data(32);
-
-    auto* roi = graph_proto->add_initializer();
-    roi->set_name("roi");
-    roi->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
-    roi->add_dims(0);
-
-    auto* reshape = graph_proto->add_node();
-    reshape->set_op_type("Reshape");
-    reshape->set_name("reshape_scales");
-    reshape->add_input("ext_scales_2d");
-    reshape->add_input("target_shape");
-    reshape->add_output("scales_1d");
-
-    auto* resize = graph_proto->add_node();
-    resize->set_op_type("Resize");
-    resize->set_name("resize_node");
-    resize->add_input("X");
-    resize->add_input("roi");
-    resize->add_input("scales_1d");
-    resize->add_output("Y");
-
-    auto* y_vi = graph_proto->add_output();
-    y_vi->set_name("Y");
-    auto* y_tt = y_vi->mutable_type()->mutable_tensor_type();
-    y_tt->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
-
-    {
-      std::ofstream ofs(model_filepath, std::ios::binary);
-      ASSERT_TRUE(ofs.good());
-      ASSERT_TRUE(model_proto.SerializeToOstream(&ofs));
-    }
-
-    std::shared_ptr<Model> model;
-    ASSERT_STATUS_OK(Model::Load(model_filepath, model, nullptr, *logger_));
-    Graph& graph = model->MainGraph();
-
-    const ConfigOptions empty_config_options;
-    auto cpu_ep = std::make_unique<CPUExecutionProvider>(CPUExecutionProviderInfo());
-    GraphTransformerManager mgr{5};
-    ASSERT_STATUS_OK(mgr.Register(
-        std::make_unique<ConstantFolding>(*cpu_ep, /*skip_dequantize_linear=*/false, empty_config_options),
-        TransformerLevel::Level1));
-    ASSERT_STATUS_OK(mgr.ApplyTransformers(graph, TransformerLevel::Level1, *logger_));
-
-    EXPECT_EQ(CountOpsInGraph(graph)["Reshape"], 0);
-    EXPECT_EQ(CountOpsInGraph(graph)["Resize"], 1);
-    const NodeArg* y_arg = graph.GetNodeArg("Y");
-    ASSERT_NE(y_arg, nullptr);
-    ASSERT_NE(y_arg->Shape(), nullptr);
-    ASSERT_EQ(y_arg->Shape()->dim_size(), 32);
-    EXPECT_EQ(y_arg->Shape()->dim(0).dim_value(), 6);
-  }
-
-  // Case 3: 128-byte external INT64[4, 4] reshaped to [16] -> Gather(Shape(X, start=1), indices)
-  // exercising custom data propagation (`SaveShapeValuesFromDataPropagation`).
-  {
-    const PathString data_filepath = (dir_path / ORT_TSTR("gather_indices.bin")).native();
-    const PathString model_filepath = (dir_path / ORT_TSTR("gather_model.onnx")).native();
-    const std::vector<int64_t> indices(16, 0);
-    {
-      std::ofstream ofs(data_filepath, std::ios::binary);
-      ASSERT_TRUE(ofs.good());
-      ofs.write(reinterpret_cast<const char*>(indices.data()),
-                static_cast<std::streamsize>(indices.size() * sizeof(int64_t)));
-      ASSERT_TRUE(ofs.good());
-    }
-
-    ONNX_NAMESPACE::ModelProto model_proto;
-    model_proto.set_ir_version(ONNX_NAMESPACE::Version::IR_VERSION);
-    auto* opset = model_proto.add_opset_import();
-    opset->set_domain("");
-    opset->set_version(15);
-
-    auto* graph_proto = model_proto.mutable_graph();
-    graph_proto->set_name("ext_int64_gather_shape_prop_graph");
-
-    auto* x_vi = graph_proto->add_input();
-    x_vi->set_name("X");
-    auto* x_tt = x_vi->mutable_type()->mutable_tensor_type();
-    x_tt->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
-    x_tt->mutable_shape()->add_dim()->set_dim_param("batch");
-    x_tt->mutable_shape()->add_dim()->set_dim_value(4);
-
-    auto* ext_init = graph_proto->add_initializer();
-    ext_init->set_name("ext_indices_2d");
-    ext_init->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
-    ext_init->add_dims(4);
-    ext_init->add_dims(4);
-    ext_init->set_data_location(ONNX_NAMESPACE::TensorProto_DataLocation_EXTERNAL);
-    auto* kv_loc = ext_init->add_external_data();
-    kv_loc->set_key("location");
-    kv_loc->set_value("gather_indices.bin");
-    auto* kv_off = ext_init->add_external_data();
-    kv_off->set_key("offset");
-    kv_off->set_value("0");
-    auto* kv_len = ext_init->add_external_data();
-    kv_len->set_key("length");
-    kv_len->set_value("128");
-
-    auto* target_shape = graph_proto->add_initializer();
-    target_shape->set_name("target_shape");
-    target_shape->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
-    target_shape->add_dims(1);
-    target_shape->add_int64_data(16);
-
-    auto* shape_node = graph_proto->add_node();
-    shape_node->set_op_type("Shape");
-    shape_node->set_name("shape_x");
-    shape_node->add_input("X");
-    shape_node->add_output("x_shape");
-    auto* start_attr = shape_node->add_attribute();
-    start_attr->set_name("start");
-    start_attr->set_type(ONNX_NAMESPACE::AttributeProto_AttributeType_INT);
-    start_attr->set_i(1);
-
-    auto* reshape = graph_proto->add_node();
-    reshape->set_op_type("Reshape");
-    reshape->set_name("reshape_indices");
-    reshape->add_input("ext_indices_2d");
-    reshape->add_input("target_shape");
-    reshape->add_output("indices_1d");
-
-    auto* gather = graph_proto->add_node();
-    gather->set_op_type("Gather");
-    gather->set_name("gather_shape");
-    gather->add_input("x_shape");
-    gather->add_input("indices_1d");
-    gather->add_output("Y");
-
-    auto* y_vi = graph_proto->add_output();
-    y_vi->set_name("Y");
-    auto* y_tt = y_vi->mutable_type()->mutable_tensor_type();
-    y_tt->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
-
-    {
-      std::ofstream ofs(model_filepath, std::ios::binary);
-      ASSERT_TRUE(ofs.good());
-      ASSERT_TRUE(model_proto.SerializeToOstream(&ofs));
-    }
-
-    std::shared_ptr<Model> model;
-    ASSERT_STATUS_OK(Model::Load(model_filepath, model, nullptr, *logger_));
-    Graph& graph = model->MainGraph();
-
-    const ConfigOptions empty_config_options;
-    auto cpu_ep = std::make_unique<CPUExecutionProvider>(CPUExecutionProviderInfo());
-    GraphTransformerManager mgr{5};
-    ASSERT_STATUS_OK(mgr.Register(
-        std::make_unique<ConstantFolding>(*cpu_ep, /*skip_dequantize_linear=*/false, empty_config_options),
-        TransformerLevel::Level1));
-    ASSERT_STATUS_OK(mgr.ApplyTransformers(graph, TransformerLevel::Level1, *logger_));
-
-    EXPECT_EQ(CountOpsInGraph(graph)["Reshape"], 0);
-    EXPECT_EQ(CountOpsInGraph(graph)["Gather"], 1);
-    const ONNX_NAMESPACE::TensorProto* folded_indices = nullptr;
-    ASSERT_TRUE(graph.GetInitializedTensor("indices_1d", folded_indices));
-    ASSERT_NE(folded_indices, nullptr);
-    EXPECT_TRUE(utils::HasExternalDataInFile(*folded_indices));
-    const NodeArg* y_arg = graph.GetNodeArg("Y");
-    ASSERT_NE(y_arg, nullptr);
-    ASSERT_NE(y_arg->Shape(), nullptr);
-    ASSERT_EQ(y_arg->Shape()->dim_size(), 1);
-    EXPECT_EQ(y_arg->Shape()->dim(0).dim_value(), 16);
-  }
-
-  // Case 4: Non-vacuous positive proof that custom data propagation (`SaveShapeValuesFromDataPropagation`)
-  // actually reads and propagates values from a file-backed external INT64 initializer:
-  //   X ([batch, 4]) -> Shape(X, start=1) -> x_shape ([1], inferred value [4])
-  //   ext_index (scalar file-backed INT64 = 0) -> Gather(x_shape, ext_index) -> gathered (scalar = 4)
-  //   Unsqueeze(gathered, [0]) -> target_1d ([1], inferred value [4])
-  //   Reshape(Z [batch, 4], target_1d) -> Y ([4])
-  // If external data loading silently failed in SaveShapeValuesFromDataPropagation, Gather would not
-  // propagate scalar value 4, Unsqueeze would leave target_1d unknown, and Y's shape would stay symbolic.
-  {
-    const PathString data_filepath = (dir_path / ORT_TSTR("gather_scalar_index.bin")).native();
-    const PathString model_filepath = (dir_path / ORT_TSTR("gather_scalar_model.onnx")).native();
-    const int64_t index_value = 0;
-    {
-      std::ofstream ofs(data_filepath, std::ios::binary);
-      ASSERT_TRUE(ofs.good());
-      ofs.write(reinterpret_cast<const char*>(&index_value), sizeof(index_value));
-      ASSERT_TRUE(ofs.good());
-    }
-
-    ONNX_NAMESPACE::ModelProto model_proto;
-    model_proto.set_ir_version(ONNX_NAMESPACE::Version::IR_VERSION);
-    auto* opset = model_proto.add_opset_import();
-    opset->set_domain("");
-    opset->set_version(15);
-
-    auto* graph_proto = model_proto.mutable_graph();
-    graph_proto->set_name("ext_int64_gather_scalar_prop_graph");
-
-    auto* x_vi = graph_proto->add_input();
-    x_vi->set_name("X");
-    auto* x_tt = x_vi->mutable_type()->mutable_tensor_type();
-    x_tt->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
-    x_tt->mutable_shape()->add_dim()->set_dim_param("batch");
-    x_tt->mutable_shape()->add_dim()->set_dim_value(4);
-
-    auto* z_vi = graph_proto->add_input();
-    z_vi->set_name("Z");
-    auto* z_tt = z_vi->mutable_type()->mutable_tensor_type();
-    z_tt->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
-    z_tt->mutable_shape()->add_dim()->set_dim_value(2);
-    z_tt->mutable_shape()->add_dim()->set_dim_value(2);
-
-    auto* ext_index = graph_proto->add_initializer();
-    ext_index->set_name("ext_scalar_index");
-    ext_index->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
-    ext_index->set_data_location(ONNX_NAMESPACE::TensorProto_DataLocation_EXTERNAL);
-    auto* kv_loc = ext_index->add_external_data();
-    kv_loc->set_key("location");
-    kv_loc->set_value("gather_scalar_index.bin");
-    auto* kv_off = ext_index->add_external_data();
-    kv_off->set_key("offset");
-    kv_off->set_value("0");
-    auto* kv_len = ext_index->add_external_data();
-    kv_len->set_key("length");
-    kv_len->set_value("8");
-
-    auto* unsq_axes = graph_proto->add_initializer();
-    unsq_axes->set_name("unsq_axes");
-    unsq_axes->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
-    unsq_axes->add_dims(1);
-    unsq_axes->add_int64_data(0);
-
-    auto* shape_node = graph_proto->add_node();
-    shape_node->set_op_type("Shape");
-    shape_node->set_name("shape_x");
-    shape_node->add_input("X");
-    shape_node->add_output("x_shape");
-    auto* start_attr = shape_node->add_attribute();
-    start_attr->set_name("start");
-    start_attr->set_type(ONNX_NAMESPACE::AttributeProto_AttributeType_INT);
-    start_attr->set_i(1);
-
-    auto* gather = graph_proto->add_node();
-    gather->set_op_type("Gather");
-    gather->set_name("gather_scalar");
-    gather->add_input("x_shape");
-    gather->add_input("ext_scalar_index");
-    gather->add_output("gathered_dim");
-
-    auto* unsqueeze = graph_proto->add_node();
-    unsqueeze->set_op_type("Unsqueeze");
-    unsqueeze->set_name("unsq_dim");
-    unsqueeze->add_input("gathered_dim");
-    unsqueeze->add_input("unsq_axes");
-    unsqueeze->add_output("target_1d");
-
-    auto* reshape_z = graph_proto->add_node();
-    reshape_z->set_op_type("Reshape");
-    reshape_z->set_name("reshape_z");
-    reshape_z->add_input("Z");
-    reshape_z->add_input("target_1d");
-    reshape_z->add_output("Y");
-
-    auto* y_vi = graph_proto->add_output();
-    y_vi->set_name("Y");
-    auto* y_tt = y_vi->mutable_type()->mutable_tensor_type();
-    y_tt->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
-
-    {
-      std::ofstream ofs(model_filepath, std::ios::binary);
-      ASSERT_TRUE(ofs.good());
-      ASSERT_TRUE(model_proto.SerializeToOstream(&ofs));
-    }
-
-    std::shared_ptr<Model> model;
-    ASSERT_STATUS_OK(Model::Load(model_filepath, model, nullptr, *logger_));
-    Graph& graph = model->MainGraph();
-
-    const NodeArg* y_arg = graph.GetNodeArg("Y");
-    ASSERT_NE(y_arg, nullptr);
-    ASSERT_NE(y_arg->Shape(), nullptr);
-    ASSERT_EQ(y_arg->Shape()->dim_size(), 1);
-    EXPECT_EQ(y_arg->Shape()->dim(0).dim_value(), 4);
-  }
-
-  // Case 5: Unaligned (odd byte offset = 1) external INT32 scalar initializer consumed by
-  // Gather(Shape(X, start=1), indices) -> Unsqueeze -> Reshape. Verifies that custom data
-  // propagation copies from DataRaw() into aligned INT32 storage before widening without UB.
-  {
-    const PathString data_filepath = (dir_path / ORT_TSTR("gather_unaligned_int32_index.bin")).native();
-    const PathString model_filepath = (dir_path / ORT_TSTR("gather_unaligned_int32_model.onnx")).native();
-    // External data on disk is little-endian per ONNX spec: 1 leading pad byte + INT32(1) at offset 1
-    // (selects dim 1 of Shape(X, start=1) -> value 6).
-    const std::array<uint8_t, 5> ext_bytes = {0xAA, 0x01, 0x00, 0x00, 0x00};
-    {
-      std::ofstream ofs(data_filepath, std::ios::binary);
-      ASSERT_TRUE(ofs.good());
-      ofs.write(reinterpret_cast<const char*>(ext_bytes.data()), static_cast<std::streamsize>(ext_bytes.size()));
-      ASSERT_TRUE(ofs.good());
-    }
-
-    ONNX_NAMESPACE::ModelProto model_proto;
-    model_proto.set_ir_version(ONNX_NAMESPACE::Version::IR_VERSION);
-    auto* opset = model_proto.add_opset_import();
-    opset->set_domain("");
-    opset->set_version(15);
-
-    auto* graph_proto = model_proto.mutable_graph();
-    graph_proto->set_name("ext_int32_unaligned_gather_prop_graph");
-
-    auto* x_vi = graph_proto->add_input();
-    x_vi->set_name("X");
-    auto* x_tt = x_vi->mutable_type()->mutable_tensor_type();
-    x_tt->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
-    x_tt->mutable_shape()->add_dim()->set_dim_param("batch");
-    x_tt->mutable_shape()->add_dim()->set_dim_value(4);
-    x_tt->mutable_shape()->add_dim()->set_dim_value(6);
-
-    auto* z_vi = graph_proto->add_input();
-    z_vi->set_name("Z");
-    auto* z_tt = z_vi->mutable_type()->mutable_tensor_type();
-    z_tt->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
-    z_tt->mutable_shape()->add_dim()->set_dim_value(2);
-    z_tt->mutable_shape()->add_dim()->set_dim_value(3);
-
-    auto* ext_index = graph_proto->add_initializer();
-    ext_index->set_name("ext_unaligned_int32_index");
-    ext_index->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT32);
-    ext_index->set_data_location(ONNX_NAMESPACE::TensorProto_DataLocation_EXTERNAL);
-    auto* kv_loc = ext_index->add_external_data();
-    kv_loc->set_key("location");
-    kv_loc->set_value("gather_unaligned_int32_index.bin");
-    auto* kv_off = ext_index->add_external_data();
-    kv_off->set_key("offset");
-    kv_off->set_value("1");
-    auto* kv_len = ext_index->add_external_data();
-    kv_len->set_key("length");
-    kv_len->set_value("4");
-
-    auto* unsq_axes = graph_proto->add_initializer();
-    unsq_axes->set_name("unsq_axes");
-    unsq_axes->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
-    unsq_axes->add_dims(1);
-    unsq_axes->add_int64_data(0);
-
-    auto* shape_node = graph_proto->add_node();
-    shape_node->set_op_type("Shape");
-    shape_node->set_name("shape_x");
-    shape_node->add_input("X");
-    shape_node->add_output("x_shape");
-    auto* start_attr = shape_node->add_attribute();
-    start_attr->set_name("start");
-    start_attr->set_type(ONNX_NAMESPACE::AttributeProto_AttributeType_INT);
-    start_attr->set_i(1);
-
-    auto* gather = graph_proto->add_node();
-    gather->set_op_type("Gather");
-    gather->set_name("gather_unaligned_int32");
-    gather->add_input("x_shape");
-    gather->add_input("ext_unaligned_int32_index");
-    gather->add_output("gathered_dim");
-
-    auto* unsqueeze = graph_proto->add_node();
-    unsqueeze->set_op_type("Unsqueeze");
-    unsqueeze->set_name("unsq_dim");
-    unsqueeze->add_input("gathered_dim");
-    unsqueeze->add_input("unsq_axes");
-    unsqueeze->add_output("target_1d");
-
-    auto* reshape_z = graph_proto->add_node();
-    reshape_z->set_op_type("Reshape");
-    reshape_z->set_name("reshape_z");
-    reshape_z->add_input("Z");
-    reshape_z->add_input("target_1d");
-    reshape_z->add_output("Y");
-
-    auto* y_vi = graph_proto->add_output();
-    y_vi->set_name("Y");
-    auto* y_tt = y_vi->mutable_type()->mutable_tensor_type();
-    y_tt->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
-
-    {
-      std::ofstream ofs(model_filepath, std::ios::binary);
-      ASSERT_TRUE(ofs.good());
-      ASSERT_TRUE(model_proto.SerializeToOstream(&ofs));
-    }
-
-    std::shared_ptr<Model> model;
-    ASSERT_STATUS_OK(Model::Load(model_filepath, model, nullptr, *logger_));
-    Graph& graph = model->MainGraph();
-
-    const NodeArg* y_arg = graph.GetNodeArg("Y");
-    ASSERT_NE(y_arg, nullptr);
-    ASSERT_NE(y_arg->Shape(), nullptr);
-    ASSERT_EQ(y_arg->Shape()->dim_size(), 1);
-    EXPECT_EQ(y_arg->Shape()->dim(0).dim_value(), 6);
-  }
-}
-#else
-// Regression test on WASM: reshaping a >127-byte Module.MountedFiles external FLOAT tensor into
-// Resize.scales must preserve concrete shape inference via GetExtDataFromTensorProto's WASM loader.
-TEST_F(GraphTransformationTests, ConstantFoldingExternalDataWasmMountedResizeScales) {
-  std::vector<float> scales(32, 1.0f);  // 32 * 4 = 128 bytes > kSmallTensorExternalDataThreshold
-  scales[0] = 2.0f;
-
-  // Under Emscripten Node.js tests, ValidateExternalDataPath checks filesystem existence when
-  // std::filesystem::current_path() succeeds; create a 0-byte placeholder file alongside
-  // Module.MountedFiles while leaving the real 128-byte payload only in Module.MountedFiles
-  // so the test proves the WASM loader runs.
-  const std::filesystem::path placeholder_path("wasm_resize_scales.bin");
-  struct PlaceholderGuard {
-    std::filesystem::path placeholder;
-    ~PlaceholderGuard() {
-      std::error_code ec;
-      std::filesystem::remove(placeholder, ec);
-    }
-  } placeholder_guard{placeholder_path};
-  {
-    std::ofstream ofs(placeholder_path, std::ios::binary);
-    ASSERT_TRUE(ofs.good());
-  }
-
-  // clang-format off
-  EM_ASM(({
-    Module._testPrevMountedFiles = Module.MountedFiles;
-    if (!Module.MountedFiles) {
-      Module.MountedFiles = new Map();
-    }
-    const bytes = new Uint8Array(HEAPU8.buffer, $0, $1).slice();
-    Module.MountedFiles.set('wasm_resize_scales.bin', bytes);
-  }), scales.data(), static_cast<int>(scales.size() * sizeof(float)));
-  // clang-format on
-
-  struct MountedFilesGuard {
-    ~MountedFilesGuard() {
-      // clang-format off
-      EM_ASM(({
-        if (Module.MountedFiles) {
-          Module.MountedFiles.delete('wasm_resize_scales.bin');
-        }
-        Module.MountedFiles = Module._testPrevMountedFiles;
-        delete Module._testPrevMountedFiles;
-      }));
-      // clang-format on
-    }
-  } mounted_guard;
-
-  ONNX_NAMESPACE::ModelProto model_proto;
-  model_proto.set_ir_version(ONNX_NAMESPACE::Version::IR_VERSION);
-  auto* opset = model_proto.add_opset_import();
-  opset->set_domain("");
-  opset->set_version(11);
-
-  auto* graph_proto = model_proto.mutable_graph();
-  graph_proto->set_name("wasm_ext_float_resize_graph");
-
-  auto* x_vi = graph_proto->add_input();
-  x_vi->set_name("X");
-  auto* x_tt = x_vi->mutable_type()->mutable_tensor_type();
-  x_tt->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
-  x_tt->mutable_shape()->add_dim()->set_dim_value(3);
-  for (int i = 1; i < 32; ++i) {
-    x_tt->mutable_shape()->add_dim()->set_dim_value(1);
-  }
-
-  auto* ext_init = graph_proto->add_initializer();
-  ext_init->set_name("ext_scales_2d");
-  ext_init->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
-  ext_init->add_dims(4);
-  ext_init->add_dims(8);
-  ext_init->set_data_location(ONNX_NAMESPACE::TensorProto_DataLocation_EXTERNAL);
-  auto* kv_loc = ext_init->add_external_data();
-  kv_loc->set_key("location");
-  kv_loc->set_value("wasm_resize_scales.bin");
-  auto* kv_off = ext_init->add_external_data();
-  kv_off->set_key("offset");
-  kv_off->set_value("0");
-  auto* kv_len = ext_init->add_external_data();
-  kv_len->set_key("length");
-  kv_len->set_value("128");
-
-  auto* target_shape = graph_proto->add_initializer();
-  target_shape->set_name("target_shape");
-  target_shape->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
-  target_shape->add_dims(1);
-  target_shape->add_int64_data(32);
-
-  auto* roi = graph_proto->add_initializer();
-  roi->set_name("roi");
-  roi->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
-  roi->add_dims(0);
-
-  auto* reshape = graph_proto->add_node();
-  reshape->set_op_type("Reshape");
-  reshape->set_name("reshape_scales");
-  reshape->add_input("ext_scales_2d");
-  reshape->add_input("target_shape");
-  reshape->add_output("scales_1d");
-
-  auto* resize = graph_proto->add_node();
-  resize->set_op_type("Resize");
-  resize->set_name("resize_node");
-  resize->add_input("X");
-  resize->add_input("roi");
-  resize->add_input("scales_1d");
-  resize->add_output("Y");
-
-  auto* y_vi = graph_proto->add_output();
-  y_vi->set_name("Y");
-  auto* y_tt = y_vi->mutable_type()->mutable_tensor_type();
-  y_tt->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
-
-  std::shared_ptr<Model> model;
-  ASSERT_STATUS_OK(Model::Load(std::move(model_proto), model, nullptr, *logger_));
-  Graph& graph = model->MainGraph();
-
-  const ConfigOptions empty_config_options;
-  auto cpu_ep = std::make_unique<CPUExecutionProvider>(CPUExecutionProviderInfo());
-  GraphTransformerManager mgr{5};
-  ASSERT_STATUS_OK(mgr.Register(
-      std::make_unique<ConstantFolding>(*cpu_ep, /*skip_dequantize_linear=*/false, empty_config_options),
-      TransformerLevel::Level1));
-  ASSERT_STATUS_OK(mgr.ApplyTransformers(graph, TransformerLevel::Level1, *logger_));
-
-  EXPECT_EQ(CountOpsInGraph(graph)["Reshape"], 0);
-  EXPECT_EQ(CountOpsInGraph(graph)["Resize"], 1);
-  const ONNX_NAMESPACE::TensorProto* folded_scales = nullptr;
-  ASSERT_TRUE(graph.GetInitializedTensor("scales_1d", folded_scales));
-  ASSERT_NE(folded_scales, nullptr);
-  EXPECT_TRUE(utils::HasExternalDataInFile(*folded_scales));
-  const NodeArg* y_arg = graph.GetNodeArg("Y");
-  ASSERT_NE(y_arg, nullptr);
-  ASSERT_NE(y_arg->Shape(), nullptr);
-  ASSERT_EQ(y_arg->Shape()->dim_size(), 32);
-  EXPECT_EQ(y_arg->Shape()->dim(0).dim_value(), 6);
-}
-
-// Regression test on WASM: a >127-byte Module.MountedFiles external INT64 initializer reshaped to
-// [16] and consumed as Gather(Shape(X, start=1), indices) exercises ORT's custom data-propagation
-// path (`SaveShapeValuesFromDataPropagation`). Using the bounded, platform-aware loader ensures
-// session initialization / UpdateShapeInference succeeds instead of failing on filesystem I/O.
-TEST_F(GraphTransformationTests, ConstantFoldingExternalDataWasmMountedGatherShapePropagation) {
-  std::vector<int64_t> indices(16, 0);  // 16 * 8 = 128 bytes > kSmallTensorExternalDataThreshold
-
-  const std::filesystem::path placeholder_path("wasm_gather_indices.bin");
-  struct PlaceholderGuard {
-    std::filesystem::path placeholder;
-    ~PlaceholderGuard() {
-      std::error_code ec;
-      std::filesystem::remove(placeholder, ec);
-    }
-  } placeholder_guard{placeholder_path};
-  {
-    std::ofstream ofs(placeholder_path, std::ios::binary);
-    ASSERT_TRUE(ofs.good());
-  }
-
-  // clang-format off
-  EM_ASM(({
-    Module._testPrevMountedFiles = Module.MountedFiles;
-    if (!Module.MountedFiles) {
-      Module.MountedFiles = new Map();
-    }
-    const bytes = new Uint8Array(HEAPU8.buffer, $0, $1).slice();
-    Module.MountedFiles.set('wasm_gather_indices.bin', bytes);
-  }), indices.data(), static_cast<int>(indices.size() * sizeof(int64_t)));
-  // clang-format on
-
-  struct MountedFilesGuard {
-    ~MountedFilesGuard() {
-      // clang-format off
-      EM_ASM(({
-        if (Module.MountedFiles) {
-          Module.MountedFiles.delete('wasm_gather_indices.bin');
-        }
-        Module.MountedFiles = Module._testPrevMountedFiles;
-        delete Module._testPrevMountedFiles;
-      }));
-      // clang-format on
-    }
-  } mounted_guard;
-
-  // Graph:
-  //   X ([batch, 4]) -> Shape(start=1) -> s ([1], inferred value [4])
-  //   ext_indices_2d ([4, 4], file-backed INT64) -> Reshape([16]) -> indices_1d ([16])
-  //   Gather(s, indices_1d) -> Y ([16])
-  ONNX_NAMESPACE::ModelProto model_proto;
-  model_proto.set_ir_version(ONNX_NAMESPACE::Version::IR_VERSION);
-  auto* opset = model_proto.add_opset_import();
-  opset->set_domain("");
-  opset->set_version(15);
-
-  auto* graph_proto = model_proto.mutable_graph();
-  graph_proto->set_name("wasm_ext_gather_shape_prop_graph");
-
-  auto* x_vi = graph_proto->add_input();
-  x_vi->set_name("X");
-  auto* x_tt = x_vi->mutable_type()->mutable_tensor_type();
-  x_tt->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
-  x_tt->mutable_shape()->add_dim()->set_dim_param("batch");
-  x_tt->mutable_shape()->add_dim()->set_dim_value(4);
-
-  auto* ext_init = graph_proto->add_initializer();
-  ext_init->set_name("ext_indices_2d");
-  ext_init->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
-  ext_init->add_dims(4);
-  ext_init->add_dims(4);
-  ext_init->set_data_location(ONNX_NAMESPACE::TensorProto_DataLocation_EXTERNAL);
-  auto* kv_loc = ext_init->add_external_data();
-  kv_loc->set_key("location");
-  kv_loc->set_value("wasm_gather_indices.bin");
-  auto* kv_off = ext_init->add_external_data();
-  kv_off->set_key("offset");
-  kv_off->set_value("0");
-  auto* kv_len = ext_init->add_external_data();
-  kv_len->set_key("length");
-  kv_len->set_value("128");
-
-  auto* target_shape = graph_proto->add_initializer();
-  target_shape->set_name("target_shape");
-  target_shape->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
-  target_shape->add_dims(1);
-  target_shape->add_int64_data(16);
+  };
+
+  auto* outer_if = graph_proto->add_node();
+  outer_if->set_op_type("If");
+  outer_if->set_name("outer_dynamic_if");
+  outer_if->add_input("outer_cond");
+  outer_if->add_output("if_out");
+
+  auto* outer_then = outer_if->add_attribute();
+  outer_then->set_name("then_branch");
+  outer_then->set_type(ONNX_NAMESPACE::AttributeProto_AttributeType_GRAPH);
+  build_outer_branch(outer_then->mutable_g(), "outer_then", /*nested_if=*/true);
+
+  auto* outer_else = outer_if->add_attribute();
+  outer_else->set_name("else_branch");
+  outer_else->set_type(ONNX_NAMESPACE::AttributeProto_AttributeType_GRAPH);
+  build_outer_branch(outer_else->mutable_g(), "outer_else", /*nested_if=*/false);
+
+  // Downstream consumer of the dynamic outer If: Identity -> Shape.
+  auto* id = graph_proto->add_node();
+  id->set_op_type("Identity");
+  id->set_name("downstream_id");
+  id->add_input("if_out");
+  id->add_output("id_out");
 
   auto* shape_node = graph_proto->add_node();
   shape_node->set_op_type("Shape");
-  shape_node->set_name("shape_x");
-  shape_node->add_input("X");
-  shape_node->add_output("x_shape");
-  auto* start_attr = shape_node->add_attribute();
-  start_attr->set_name("start");
-  start_attr->set_type(ONNX_NAMESPACE::AttributeProto_AttributeType_INT);
-  start_attr->set_i(1);
-
-  auto* reshape = graph_proto->add_node();
-  reshape->set_op_type("Reshape");
-  reshape->set_name("reshape_indices");
-  reshape->add_input("ext_indices_2d");
-  reshape->add_input("target_shape");
-  reshape->add_output("indices_1d");
-
-  auto* gather = graph_proto->add_node();
-  gather->set_op_type("Gather");
-  gather->set_name("gather_shape");
-  gather->add_input("x_shape");
-  gather->add_input("indices_1d");
-  gather->add_output("Y");
+  shape_node->set_name("downstream_shape");
+  shape_node->add_input("id_out");
+  shape_node->add_output("Y");
 
   auto* y_vi = graph_proto->add_output();
   y_vi->set_name("Y");
-  auto* y_tt = y_vi->mutable_type()->mutable_tensor_type();
-  y_tt->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
+  y_vi->mutable_type()->mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
 
   std::shared_ptr<Model> model;
   ASSERT_STATUS_OK(Model::Load(std::move(model_proto), model, nullptr, *logger_));
@@ -1903,153 +642,188 @@ TEST_F(GraphTransformationTests, ConstantFoldingExternalDataWasmMountedGatherSha
       TransformerLevel::Level1));
   ASSERT_STATUS_OK(mgr.ApplyTransformers(graph, TransformerLevel::Level1, *logger_));
 
-  EXPECT_EQ(CountOpsInGraph(graph)["Reshape"], 0);
-  EXPECT_EQ(CountOpsInGraph(graph)["Gather"], 1);
-  const ONNX_NAMESPACE::TensorProto* folded_indices = nullptr;
-  ASSERT_TRUE(graph.GetInitializedTensor("indices_1d", folded_indices));
-  ASSERT_NE(folded_indices, nullptr);
-  EXPECT_TRUE(utils::HasExternalDataInFile(*folded_indices));
-  const NodeArg* y_arg = graph.GetNodeArg("Y");
-  ASSERT_NE(y_arg, nullptr);
-  ASSERT_NE(y_arg->Shape(), nullptr);
-  ASSERT_EQ(y_arg->Shape()->dim_size(), 1);
-  EXPECT_EQ(y_arg->Shape()->dim(0).dim_value(), 16);
+  // Add([2,0],[0,3]) folded, inner constant If inlined, outer dynamic If's branches resolved to [2, 3],
+  // and downstream Shape folded to constant initializer [2, 3].
+  EXPECT_EQ(CountOpsInGraph(graph)["Add"], 0);
+  EXPECT_EQ(CountOpsInGraph(graph)["Shape"], 0);
+  const ONNX_NAMESPACE::TensorProto* folded_shape = nullptr;
+  ASSERT_TRUE(graph.GetInitializedTensor("Y", folded_shape));
+  ASSERT_NE(folded_shape, nullptr);
+  Initializer shape_init{graph, *folded_shape, graph.ModelPath()};
+  ASSERT_EQ(shape_init.size(), 2);
+  EXPECT_EQ(shape_init.data<int64_t>()[0], 2);
+  EXPECT_EQ(shape_init.data<int64_t>()[1], 3);
+
+  // Single-step dirty-cone propagation (steps = 1): folding Add([2,0], [0,3]) -> [2, 3] must
+  // propagate dirtiness through Reshape -> Identity -> Shape within the SAME ConstantFolding pass
+  // (without relying on a post-step Graph::Resolve() + step 2) so Shape folds in 1 step.
+  {
+    ONNX_NAMESPACE::ModelProto single_step_proto;
+    single_step_proto.set_ir_version(ONNX_NAMESPACE::Version::IR_VERSION);
+    auto* s_opset = single_step_proto.add_opset_import();
+    s_opset->set_domain("");
+    s_opset->set_version(14);
+    auto* s_graph = single_step_proto.mutable_graph();
+    s_graph->set_name("single_step_dirty_cone");
+
+    auto* sx = s_graph->add_input();
+    sx->set_name("X");
+    auto* sx_tt = sx->mutable_type()->mutable_tensor_type();
+    sx_tt->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+    sx_tt->mutable_shape()->add_dim()->set_dim_value(6);
+
+    auto* sc1 = s_graph->add_initializer();
+    sc1->set_name("c1");
+    sc1->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
+    sc1->add_dims(2);
+    sc1->add_int64_data(2);
+    sc1->add_int64_data(0);
+
+    auto* sc2 = s_graph->add_initializer();
+    sc2->set_name("c2");
+    sc2->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
+    sc2->add_dims(2);
+    sc2->add_int64_data(0);
+    sc2->add_int64_data(3);
+
+    auto* s_add = s_graph->add_node();
+    s_add->set_op_type("Add");
+    s_add->set_name("s_add");
+    s_add->add_input("c1");
+    s_add->add_input("c2");
+    s_add->add_output("computed_shape");
+
+    auto* s_reshape = s_graph->add_node();
+    s_reshape->set_op_type("Reshape");
+    s_reshape->set_name("s_reshape");
+    s_reshape->add_input("X");
+    s_reshape->add_input("computed_shape");
+    s_reshape->add_output("reshaped");
+
+    auto* s_id = s_graph->add_node();
+    s_id->set_op_type("Identity");
+    s_id->set_name("s_id");
+    s_id->add_input("reshaped");
+    s_id->add_output("id_out");
+
+    auto* s_shape = s_graph->add_node();
+    s_shape->set_op_type("Shape");
+    s_shape->set_name("s_shape");
+    s_shape->add_input("id_out");
+    s_shape->add_output("Y");
+
+    auto* sy = s_graph->add_output();
+    sy->set_name("Y");
+    sy->mutable_type()->mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
+
+    std::shared_ptr<Model> s_model;
+    ASSERT_STATUS_OK(Model::Load(std::move(single_step_proto), s_model, nullptr, *logger_));
+    Graph& g = s_model->MainGraph();
+
+    GraphTransformerManager one_step_mgr{1};
+    ASSERT_STATUS_OK(one_step_mgr.Register(
+        std::make_unique<ConstantFolding>(*cpu_ep, /*skip_dequantize_linear=*/false, empty_config_options),
+        TransformerLevel::Level1));
+    ASSERT_STATUS_OK(one_step_mgr.ApplyTransformers(g, TransformerLevel::Level1, *logger_));
+
+    EXPECT_EQ(CountOpsInGraph(g)["Add"], 0);
+    EXPECT_EQ(CountOpsInGraph(g)["Shape"], 0);
+    const ONNX_NAMESPACE::TensorProto* s_folded = nullptr;
+    ASSERT_TRUE(g.GetInitializedTensor("Y", s_folded));
+    ASSERT_NE(s_folded, nullptr);
+    Initializer s_init{g, *s_folded, g.ModelPath()};
+    ASSERT_EQ(s_init.size(), 2);
+    EXPECT_EQ(s_init.data<int64_t>()[0], 2);
+    EXPECT_EQ(s_init.data<int64_t>()[1], 3);
+  }
 }
 
-// Non-vacuous WASM test proving SaveShapeValuesFromDataPropagation actually reads and propagates
-// a file-backed external INT64 scalar index from Module.MountedFiles into Gather -> Unsqueeze -> Reshape,
-// inferring concrete output shape [4] (which stays symbolic if custom propagation fails to load data).
-TEST_F(GraphTransformationTests, ConstantFoldingExternalDataWasmMountedGatherScalarValuePropagation) {
-  const int64_t index_value = 0;
+// Verify SelectorActionRegistry preserves deterministic registration order (selector precedence)
+// and domain/opset matching when multiple eligible selectors target the same (domain, op_type).
+TEST_F(GraphTransformationTests, SelectorActionRegistryPreservesSelectorPrecedence) {
+  class RecordingSelector final : public NodeSelector {
+   public:
+    RecordingSelector(std::string tag, bool should_select, std::vector<std::string>& log)
+        : tag_(std::move(tag)), should_select_(should_select), log_(log) {}
 
-  const std::filesystem::path placeholder_path("wasm_gather_scalar_index.bin");
-  struct PlaceholderGuard {
-    std::filesystem::path placeholder;
-    ~PlaceholderGuard() {
-      std::error_code ec;
-      std::filesystem::remove(placeholder, ec);
+    std::optional<NodesToOptimizeIndices> Select(const GraphViewer& /*graph_viewer*/,
+                                                 const Node& node) const override {
+      log_.push_back(tag_);
+      if (!should_select_) {
+        return std::nullopt;
+      }
+      NodesToOptimizeIndicesBuilder builder;
+      builder.target_node = node.Index();
+      return builder.Build();
     }
-  } placeholder_guard{placeholder_path};
-  {
-    std::ofstream ofs(placeholder_path, std::ios::binary);
-    ASSERT_TRUE(ofs.good());
-  }
 
-  // clang-format off
-  EM_ASM(({
-    Module._testPrevMountedFiles = Module.MountedFiles;
-    if (!Module.MountedFiles) {
-      Module.MountedFiles = new Map();
+   private:
+    std::string tag_;
+    bool should_select_;
+    std::vector<std::string>& log_;
+  };
+
+  class RecordingAction final : public Action {
+   public:
+    RecordingAction(std::string tag, std::vector<std::string>& log) : tag_(std::move(tag)), log_(log) {}
+    Status Run(Graph& /*graph*/, const NodesToOptimize& /*selected_nodes*/) const override {
+      log_.push_back("action:" + tag_);
+      return Status::OK();
     }
-    const bytes = new Uint8Array(HEAPU8.buffer, $0, $1).slice();
-    Module.MountedFiles.set('wasm_gather_scalar_index.bin', bytes);
-  }), &index_value, static_cast<int>(sizeof(index_value)));
-  // clang-format on
 
-  struct MountedFilesGuard {
-    ~MountedFilesGuard() {
-      // clang-format off
-      EM_ASM(({
-        if (Module.MountedFiles) {
-          Module.MountedFiles.delete('wasm_gather_scalar_index.bin');
-        }
-        Module.MountedFiles = Module._testPrevMountedFiles;
-        delete Module._testPrevMountedFiles;
-      }));
-      // clang-format on
-    }
-  } mounted_guard;
+   private:
+    std::string tag_;
+    std::vector<std::string>& log_;
+  };
 
-  ONNX_NAMESPACE::ModelProto model_proto;
-  model_proto.set_ir_version(ONNX_NAMESPACE::Version::IR_VERSION);
-  auto* opset = model_proto.add_opset_import();
-  opset->set_domain("");
-  opset->set_version(15);
+  class TestSat final : public SelectorActionTransformer {
+   public:
+    TestSat(SelectorActionRegistry&& registry)
+        : SelectorActionTransformer("TestPrecedenceSat", std::move(registry), SatDirectApplicationContext{}, {}) {}
+  };
 
-  auto* graph_proto = model_proto.mutable_graph();
-  graph_proto->set_name("wasm_ext_gather_scalar_prop_graph");
+  std::vector<std::string> log;
+  SelectorActionRegistry registry;
+  SelectorActionRegistry::OpVersionsMap abs_ops = {{"Abs", {}}};
+  SelectorActionRegistry::OpVersionsMap abs_v1_only = {{"Abs", {1}}};
+  SelectorActionRegistry::OpVersionsMap ms_abs_ops = {{SelectorActionRegistry::OpVersionsMapKey("Abs", kMSDomain), {}}};
 
-  auto* x_vi = graph_proto->add_input();
-  x_vi->set_name("X");
-  auto* x_tt = x_vi->mutable_type()->mutable_tensor_type();
-  x_tt->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
-  x_tt->mutable_shape()->add_dim()->set_dim_param("batch");
-  x_tt->mutable_shape()->add_dim()->set_dim_value(4);
+  // Register 5 selectors targeting "Abs":
+  // 0) different domain com.microsoft:Abs (must NOT match ONNX-domain Abs)
+  // 1) wrong opset version (skipped before Select)
+  // 2) declines selection (called first, returns nullopt)
+  // 3) first eligible selector that matches (must win over #4)
+  // 4) second eligible selector that would also match (must NOT be called)
+  registry.RegisterSelectorAndAction("S_wrong_domain", ms_abs_ops,
+                                     std::make_unique<RecordingSelector>("S_ms", true, log),
+                                     std::make_unique<RecordingAction>("S_ms", log));
+  registry.RegisterSelectorAndAction("S0_wrong_version", abs_v1_only,
+                                     std::make_unique<RecordingSelector>("S0", true, log),
+                                     std::make_unique<RecordingAction>("S0", log));
+  registry.RegisterSelectorAndAction("S1_decline", abs_ops,
+                                     std::make_unique<RecordingSelector>("S1", false, log),
+                                     std::make_unique<RecordingAction>("S1", log));
+  registry.RegisterSelectorAndAction("S2_first_match", abs_ops,
+                                     std::make_unique<RecordingSelector>("S2", true, log),
+                                     std::make_unique<RecordingAction>("S2", log));
+  registry.RegisterSelectorAndAction("S3_second_match", abs_ops,
+                                     std::make_unique<RecordingSelector>("S3", true, log),
+                                     std::make_unique<RecordingAction>("S3", log));
 
-  auto* z_vi = graph_proto->add_input();
-  z_vi->set_name("Z");
-  auto* z_tt = z_vi->mutable_type()->mutable_tensor_type();
-  z_tt->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
-  z_tt->mutable_shape()->add_dim()->set_dim_value(2);
-  z_tt->mutable_shape()->add_dim()->set_dim_value(2);
-
-  auto* ext_index = graph_proto->add_initializer();
-  ext_index->set_name("ext_scalar_index");
-  ext_index->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
-  ext_index->set_data_location(ONNX_NAMESPACE::TensorProto_DataLocation_EXTERNAL);
-  auto* kv_loc = ext_index->add_external_data();
-  kv_loc->set_key("location");
-  kv_loc->set_value("wasm_gather_scalar_index.bin");
-  auto* kv_off = ext_index->add_external_data();
-  kv_off->set_key("offset");
-  kv_off->set_value("0");
-  auto* kv_len = ext_index->add_external_data();
-  kv_len->set_key("length");
-  kv_len->set_value("8");
-
-  auto* unsq_axes = graph_proto->add_initializer();
-  unsq_axes->set_name("unsq_axes");
-  unsq_axes->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
-  unsq_axes->add_dims(1);
-  unsq_axes->add_int64_data(0);
-
-  auto* shape_node = graph_proto->add_node();
-  shape_node->set_op_type("Shape");
-  shape_node->set_name("shape_x");
-  shape_node->add_input("X");
-  shape_node->add_output("x_shape");
-  auto* start_attr = shape_node->add_attribute();
-  start_attr->set_name("start");
-  start_attr->set_type(ONNX_NAMESPACE::AttributeProto_AttributeType_INT);
-  start_attr->set_i(1);
-
-  auto* gather = graph_proto->add_node();
-  gather->set_op_type("Gather");
-  gather->set_name("gather_scalar");
-  gather->add_input("x_shape");
-  gather->add_input("ext_scalar_index");
-  gather->add_output("gathered_dim");
-
-  auto* unsqueeze = graph_proto->add_node();
-  unsqueeze->set_op_type("Unsqueeze");
-  unsqueeze->set_name("unsq_dim");
-  unsqueeze->add_input("gathered_dim");
-  unsqueeze->add_input("unsq_axes");
-  unsqueeze->add_output("target_1d");
-
-  auto* reshape_z = graph_proto->add_node();
-  reshape_z->set_op_type("Reshape");
-  reshape_z->set_name("reshape_z");
-  reshape_z->add_input("Z");
-  reshape_z->add_input("target_1d");
-  reshape_z->add_output("Y");
-
-  auto* y_vi = graph_proto->add_output();
-  y_vi->set_name("Y");
-  auto* y_tt = y_vi->mutable_type()->mutable_tensor_type();
-  y_tt->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
-
+  constexpr const ORTCHAR_T* model_uri = MODEL_FOLDER "abs-id-max.onnx";
   std::shared_ptr<Model> model;
-  ASSERT_STATUS_OK(Model::Load(std::move(model_proto), model, nullptr, *logger_));
+  ASSERT_STATUS_OK(Model::Load(model_uri, model, nullptr, *logger_));
   Graph& graph = model->MainGraph();
 
-  const NodeArg* y_arg = graph.GetNodeArg("Y");
-  ASSERT_NE(y_arg, nullptr);
-  ASSERT_NE(y_arg->Shape(), nullptr);
-  ASSERT_EQ(y_arg->Shape()->dim_size(), 1);
-  EXPECT_EQ(y_arg->Shape()->dim(0).dim_value(), 4);
+  TestSat sat(std::move(registry));
+  bool modified = false;
+  ASSERT_STATUS_OK(sat.Apply(graph, modified, *logger_));
+  EXPECT_TRUE(modified);
+  ASSERT_EQ(log.size(), 3u);
+  EXPECT_EQ(log[0], "S1");
+  EXPECT_EQ(log[1], "S2");
+  EXPECT_EQ(log[2], "action:S2");
 }
-#endif  // !defined(__EMSCRIPTEN__)
 
 TEST_F(GraphTransformationTests, GraphTransformerManagerSkipsMissingOpTypesAndDefersResolve) {
   class ConfigurableTraceTransformer final : public GraphTransformer {

@@ -7,7 +7,6 @@
 #include "core/framework/tensorprotoutils.h"
 
 #include <deque>
-#include <memory>
 #include <type_traits>
 #include <vector>
 

@@ -2764,56 +2764,6 @@ class GraphInferencerImpl : public ONNX_NAMESPACE::GraphInferencer {
 
 // An implementation of the InferenceContext interface required by operator-specific
 // shape inference for onnxruntime graphs.
-namespace {
-// Load a file-backed external initializer into a CPU OrtValue for shape inference / custom data
-// propagation using the platform-aware loader (supporting both native filesystem reads and WASM
-// Module.MountedFiles), enforcing non-throwing bounds checks and a 1 MiB cap.
-constexpr size_t kMaxExternalDataShapeInferenceBytes = 1024 * 1024;  // 1 MiB
-
-bool TryLoadBoundedExternalDataForShapeInference(const TensorProto& initializer,
-                                                 const std::filesystem::path& model_path,
-                                                 OrtValue& out_ort_value) {
-  int64_t num_elements = 1;
-  for (int64_t dim : initializer.dims()) {
-    if (dim < 0 || !SafeMultiply(num_elements, dim, num_elements)) {
-      return false;
-    }
-  }
-  if (static_cast<uint64_t>(num_elements) > std::numeric_limits<size_t>::max()) {
-    return false;
-  }
-  size_t expected_bytes = 0;
-  const Status size_status = utils::GetSizeInBytesFromTensorProto<0>(initializer, &expected_bytes);
-  if (!size_status.IsOK() || expected_bytes > kMaxExternalDataShapeInferenceBytes) {
-    return false;
-  }
-  std::unique_ptr<ExternalDataInfo> external_data_info;
-  if (!ExternalDataInfo::Create(initializer.external_data(), external_data_info).IsOK()) {
-    return false;
-  }
-  const FileOffsetType file_offset = external_data_info->GetOffset();
-  if (file_offset < 0 ||
-      static_cast<uint64_t>(expected_bytes) >
-          static_cast<uint64_t>(std::numeric_limits<FileOffsetType>::max() - file_offset)) {
-    return false;
-  }
-#if defined(__wasm__)
-  if (static_cast<uint64_t>(file_offset) >= 4294967296ULL ||
-      static_cast<uint64_t>(file_offset) + expected_bytes >= 4294967296ULL) {
-    return false;
-  }
-#endif
-  Status status = Status::OK();
-  ORT_TRY {
-    status = utils::GetExtDataFromTensorProto(Env::Default(), model_path, initializer, out_ort_value);
-  }
-  ORT_CATCH(const std::exception&) {
-    return false;
-  }
-  return status.IsOK() && out_ort_value.IsAllocated() && out_ort_value.IsTensor();
-}
-}  // namespace
-
 class InferenceContextImpl : public ONNX_NAMESPACE::InferenceContext {
   using AttributeGraphMap = std::unordered_map<std::string, Graph*>;
 
@@ -2901,9 +2851,8 @@ class InferenceContextImpl : public ONNX_NAMESPACE::InferenceContext {
         ORT_THROW_IF_ERROR(utils::ValidateEmbeddedTensorProtoDataSizeAndShape(*initializer));
       }
 
-      // Check if this is external data (either in-memory OrtValue or file-backed external data).
-      // ONNX shape inference's ParseData() rejects TensorProto_DataLocation_EXTERNAL, so materialize
-      // on demand whenever an op's shape inference actually requests the tensor's values.
+      // Check if this is in-memory external data (data stored in OrtValue)
+      // ONNX shape inference cannot handle external data, so we need to materialize it
       if (utils::HasExternalDataInMemory(*initializer)) {
         // Try to get the OrtValue for this initializer
         OrtValue ort_value;
@@ -2920,20 +2869,6 @@ class InferenceContextImpl : public ONNX_NAMESPACE::InferenceContext {
           ORT_THROW("Initializer ", def->Name(),
                     " has in-memory external data but cannot get OrtValue during shape inference");
         }
-      }
-
-      // Materialize file-backed external tensors on demand when an op's shape inference requests
-      // their values (matching SaveShapeValuesFromDataPropagation). Uses the bounded, platform-aware
-      // helper so both native path-validated filesystem reads and WASM Module.MountedFiles reads work.
-      if (utils::HasExternalDataInFile(*initializer)) {
-        OrtValue ext_ort_value;
-        if (TryLoadBoundedExternalDataForShapeInference(*initializer, graph_.ModelPath(), ext_ort_value)) {
-          auto temp_tensor_proto =
-              utils::TensorToTensorProto(ext_ort_value.Get<Tensor>(), initializer->name(), /*use_tensor_buffer=*/false);
-          temp_tensor_protos_.push_back(std::make_unique<ONNX_NAMESPACE::TensorProto>(std::move(temp_tensor_proto)));
-          return temp_tensor_protos_.back().get();
-        }
-        return nullptr;
       }
 
       return initializer;
@@ -3142,51 +3077,15 @@ Status Graph::SaveShapeValuesFromDataPropagation(const Node& node,
         ORT_RETURN_IF_ERROR(utils::ValidateEmbeddedTensorProtoDataSizeAndShape(*initializer));
       }
 
+      // Get shape from TensorProto as well as element counts.
+      // If shape has dimension size equals zero, it means it's a scalar and has only one element.
       auto tensor_shape = utils::GetTensorShapeFromTensorProto(*initializer);
-
-      // File-backed external data: read via the bounded, platform-aware loader BEFORE calling
-      // tensor_shape.Size() / narrow<size_t>() so huge or malformed external tensors cannot
-      // throw/abort before the 1 MiB cap declines them, and so both native filesystem reads
-      // and WASM Module.MountedFiles reads work seamlessly.
-      if (utils::HasExternalDataInFile(*initializer)) {
-        if (initializer->data_type() == TensorProto_DataType_INT32 ||
-            initializer->data_type() == TensorProto_DataType_INT64) {
-          OrtValue ext_ort_value;
-          if (TryLoadBoundedExternalDataForShapeInference(*initializer, this->ModelPath(), ext_ort_value)) {
-            num_dims = static_cast<int>(tensor_shape.NumDimensions());
-            const Tensor& tensor = ext_ort_value.Get<Tensor>();
-            const size_t num_elems = narrow<size_t>(tensor.Shape().Size());
-            // Native GetExtDataFromTensorProto() may memory-map at an unaligned byte offset, so
-            // read through DataRaw() with memcpy into aligned storage instead of forming a typed
-            // int32_t*/int64_t* span (avoids unaligned-load UB).
-            if (initializer->data_type() == TensorProto_DataType_INT32) {
-              InlinedVector<int32_t> tmp_values(num_elems);
-              if (num_elems > 0) {
-                memcpy(tmp_values.data(), tensor.DataRaw(), num_elems * sizeof(int32_t));
-              }
-              input_values.resize(num_elems);
-              for (size_t i = 0; i < num_elems; ++i) {
-                input_values[i] = static_cast<int64_t>(tmp_values[i]);
-              }
-            } else {
-              input_values.resize(num_elems);
-              if (num_elems > 0) {
-                memcpy(input_values.data(), tensor.DataRaw(), num_elems * sizeof(int64_t));
-              }
-            }
-          }
-        }
-        return Status::OK();
-      }
+      size_t element_cnt = narrow<size_t>(tensor_shape.Size());
 
       // Report the initializer's rank so callers can distinguish a 0-D scalar from a rank-1
       // single-element tensor (both have a single element). Sourcing the rank from the same
       // TensorProto the values come from keeps value and rank consistent.
       num_dims = static_cast<int>(tensor_shape.NumDimensions());
-
-      // Get shape from TensorProto as well as element counts.
-      // If shape has dimension size equals zero, it means it's a scalar and has only one element.
-      size_t element_cnt = narrow<size_t>(tensor_shape.Size());
 
       // Check if this is in-memory external data (data stored in OrtValue)
       if (utils::HasExternalDataInMemory(*initializer)) {
@@ -3202,23 +3101,22 @@ Status Graph::SaveShapeValuesFromDataPropagation(const Node& node,
           };
 
           if (initializer->data_type() == TensorProto_DataType_INT32) {
-            enforce_tensor_element_count_matches(narrow<size_t>(tensor.Shape().Size()));
+            auto data_span = tensor.DataAsSpan<int32_t>();
+            enforce_tensor_element_count_matches(data_span.size());
 
-            InlinedVector<int32_t> tmp_values(element_cnt);
-            if (element_cnt > 0) {
-              memcpy(tmp_values.data(), tensor.DataRaw(), element_cnt * sizeof(int32_t));
-            }
+            size_t index = 0;
             input_values.resize(element_cnt);
-            for (size_t i = 0; i < element_cnt; ++i) {
-              input_values[i] = static_cast<int64_t>(tmp_values[i]);
+            for (const auto& v : data_span) {
+              input_values[index] = static_cast<int64_t>(v);
+              ++index;
             }
           } else if (initializer->data_type() == TensorProto_DataType_INT64) {
-            enforce_tensor_element_count_matches(narrow<size_t>(tensor.Shape().Size()));
+            auto data_span = tensor.DataAsSpan<int64_t>();
+            enforce_tensor_element_count_matches(data_span.size());
 
+            const int64_t* src = data_span.data();
             input_values.resize(element_cnt);
-            if (element_cnt > 0) {
-              memcpy(input_values.data(), tensor.DataRaw(), element_cnt * sizeof(int64_t));
-            }
+            memcpy(input_values.data(), src, element_cnt * sizeof(int64_t));
           }
         } else {
           // If we can't get the OrtValue, it is a bug
@@ -3226,7 +3124,7 @@ Status Graph::SaveShapeValuesFromDataPropagation(const Node& node,
                     " has in-memory external data but cannot get OrtValue during shape inference");
         }
       }
-      // Unpack tensor from raw data or the type specific data field
+      // Unpack tensor from raw data, external data (not in memory) or the type specific data field
       else {
         if (initializer->data_type() == TensorProto_DataType_INT32) {
           InlinedVector<int32_t> tmp_values;

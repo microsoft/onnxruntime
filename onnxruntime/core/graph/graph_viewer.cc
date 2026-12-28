@@ -130,8 +130,11 @@ GraphViewer::GraphViewer(const Graph& graph, const IndexedSubGraph* filter_info)
 #endif
 
 #if !defined(ORT_MINIMAL_BUILD)
-  // Priority-based topological order is computed lazily in GetNodesInTopologicalOrder()
-  // because most GraphViewer instances (e.g., graph optimizers) only request DEFAULT order.
+  graph_->KahnsTopologicalSort(
+      [this](const Node* n) {
+        nodes_in_topological_order_with_priority_.push_back(n->Index());
+      },
+      PriorityNodeCompare());
 #endif
 
 #ifdef ENABLE_TRAINING
@@ -215,6 +218,14 @@ GraphViewer::GraphViewer(const Graph& graph, const IndexedSubGraph* filter_info)
         }
       }
     }
+
+#if !defined(ORT_MINIMAL_BUILD)
+    auto orig_priority_order = std::move(nodes_in_topological_order_with_priority_);
+    nodes_in_topological_order_with_priority_.reserve(filter_info_->nodes.size());
+    std::copy_if(orig_priority_order.cbegin(), orig_priority_order.cend(),
+                 std::back_inserter(nodes_in_topological_order_with_priority_),
+                 [this](NodeIndex idx) { return filtered_node_indices_.count(idx) != 0; });
+#endif
 
 #ifdef ENABLE_TRAINING
     auto orig_mem_efficient_order = std::move(nodes_in_mem_efficient_topological_order_);
@@ -316,19 +327,6 @@ const std::vector<NodeIndex>& GraphViewer::GetNodesInTopologicalOrder(ExecutionO
       return nodes_in_topological_order_;
     case ExecutionOrder::PRIORITY_BASED:
 #if !defined(ORT_MINIMAL_BUILD)
-      std::call_once(priority_topo_order_once_, [this]() {
-        std::vector<NodeIndex> topo_order;
-        topo_order.reserve(
-            filter_info_ ? filter_info_->nodes.size() : static_cast<size_t>(graph_->NumberOfNodes()));
-        graph_->KahnsTopologicalSort(
-            [this, &topo_order](const Node* n) {
-              if (!filter_info_ || filtered_node_indices_.count(n->Index()) != 0) {
-                topo_order.push_back(n->Index());
-              }
-            },
-            PriorityNodeCompare());
-        nodes_in_topological_order_with_priority_ = std::move(topo_order);
-      });
       return nodes_in_topological_order_with_priority_;
 #else
       ORT_THROW("Priority based topological order is not enabled for ORT minimal build.");
