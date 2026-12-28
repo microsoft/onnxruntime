@@ -2130,8 +2130,49 @@ TEST_F(GraphTransformationTests, SkipSimplifiedLayerNormFusionTest) {
                                         TransformerLevel::Level2, 1, nullptr, post_graph_checker));
 }
 
-// SimplifiedLayerNormalization forms that SkipSimplifiedLayerNormalization cannot express, and a gamma computed from the
-// sum, which would create a cycle once the fused node produces both.
+// When only SimplifiedLayerNormalization consumes the Add, the fused node has a single output (no residual output 3).
+// Also verifies that epsilon == 0 remains eligible for fusion.
+TEST_F(GraphTransformationTests, SkipSimplifiedLayerNormFusionSingleConsumer) {
+  auto build_test_case = [](ModelTestBuilder& builder) {
+    constexpr int64_t hidden_size = 8;
+    auto* input = builder.MakeInput<MLFloat16>({{1, 4, hidden_size}});
+    auto* skip = builder.MakeInput<MLFloat16>({{1, 4, hidden_size}});
+    auto* gamma =
+        builder.MakeInitializer<MLFloat16>({hidden_size}, std::vector<MLFloat16>(hidden_size, MLFloat16(1.0f)));
+    auto* residual = builder.MakeIntermediate();
+    builder.AddNode("Add", {input, skip}, {residual});
+    builder.AddNode("SimplifiedLayerNormalization", {residual, gamma}, {builder.MakeOutput()})
+        .AddAttribute("epsilon", 0.0f);
+  };
+
+  auto pre_graph_checker = [](Graph& graph) {
+    for (Node& node : graph.Nodes()) {
+      node.SetExecutionProviderType(kWebGpuExecutionProvider);
+    }
+    return Status::OK();
+  };
+
+  auto post_graph_checker = [](Graph& graph) {
+    auto op_to_count = CountOpsInGraph(graph);
+    TEST_RETURN_IF_NOT(op_to_count["com.microsoft.SkipSimplifiedLayerNormalization"] == 1);
+    TEST_RETURN_IF_NOT(op_to_count["SimplifiedLayerNormalization"] == 0);
+    TEST_RETURN_IF_NOT(op_to_count["Add"] == 0);
+    for (const Node& node : graph.Nodes()) {
+      if (node.OpType() == "SkipSimplifiedLayerNormalization") {
+        TEST_RETURN_IF_NOT(node.InputDefs().size() == 3);
+        TEST_RETURN_IF_NOT(node.OutputDefs().size() == 1);
+        TEST_RETURN_IF_NOT(node.GetAttributes().at("epsilon").f() == 0.0f);
+      }
+    }
+    return Status::OK();
+  };
+
+  ASSERT_STATUS_OK(TestGraphTransformer(build_test_case, 21, *logger_, std::make_unique<SkipLayerNormFusion>(),
+                                        TransformerLevel::Level2, 1, pre_graph_checker, post_graph_checker));
+}
+
+// SimplifiedLayerNormalization forms that SkipSimplifiedLayerNormalization cannot express, providers/types left
+// unfused, and a gamma computed from the sum, which would create a cycle once the fused node produces both.
 TEST_F(GraphTransformationTests, SkipSimplifiedLayerNormFusionUnsupportedNormNoFusion) {
   struct TestCase {
     int64_t hidden_size;
@@ -2140,13 +2181,23 @@ TEST_F(GraphTransformationTests, SkipSimplifiedLayerNormFusionUnsupportedNormNoF
     bool float_gamma;
     bool use_inv_std_var;
     bool gamma_from_sum;
+    float epsilon;
+    const char* provider;
   };
-  for (const TestCase& tc : {TestCase{4, 1, -1, false, false, false},    // broadcast gamma
-                             TestCase{4, 4, 1, false, false, false},     // axis is not the last one
-                             TestCase{4, 4, -1, true, false, false},     // output type differs from input type
-                             TestCase{4, 4, -1, false, true, false},     // inv_std_var output is used
-                             TestCase{0, 0, -1, false, false, false},    // zero hidden size
-                             TestCase{4, 4, -1, false, false, true}}) {  // gamma is computed from the sum
+  for (const TestCase& tc : {
+           TestCase{4, 1, -1, false, false, false, 1e-5f, kWebGpuExecutionProvider},   // broadcast gamma
+           TestCase{4, 4, 1, false, false, false, 1e-5f, kWebGpuExecutionProvider},    // axis is not the last one
+           TestCase{4, 4, -1, true, false, false, 1e-5f, kWebGpuExecutionProvider},    // output type differs
+           TestCase{4, 4, -1, false, true, false, 1e-5f, kWebGpuExecutionProvider},    // inv_std_var output is used
+           TestCase{0, 0, -1, false, false, false, 1e-5f, kWebGpuExecutionProvider},   // zero hidden size
+           TestCase{4, 4, -1, false, false, true, 1e-5f, kWebGpuExecutionProvider},    // gamma computed from sum
+           TestCase{4, 4, -1, false, false, false, -0.01f, kWebGpuExecutionProvider},  // negative epsilon
+           TestCase{4, 4, -1, false, false, false, 1e-5f, kJsExecutionProvider},       // JSEP excluded
+           TestCase{4, 4, -1, false, false, false, 1e-5f, kCpuExecutionProvider},      // CPU fp16 excluded
+       }) {
+    SCOPED_TRACE(MakeString("hidden=", tc.hidden_size, ", gamma=", tc.gamma_size, ", axis=", tc.axis,
+                            ", float_gamma=", tc.float_gamma, ", inv_std_var=", tc.use_inv_std_var,
+                            ", gamma_from_sum=", tc.gamma_from_sum, ", eps=", tc.epsilon, ", ep=", tc.provider));
     auto build_test_case = [&tc](ModelTestBuilder& builder) {
       // The sequence length is 4 so that, with a hidden size of 4, gamma also matches in the axis=1 case.
       auto* input = builder.MakeInput<MLFloat16>({{1, 4, tc.hidden_size}});
@@ -2168,7 +2219,16 @@ TEST_F(GraphTransformationTests, SkipSimplifiedLayerNormFusionUnsupportedNormNoF
       if (tc.use_inv_std_var) {
         outputs.push_back(builder.MakeOutput());
       }
-      builder.AddNode("SimplifiedLayerNormalization", {add_out, gamma}, outputs).AddAttribute("axis", tc.axis);
+      auto& ln = builder.AddNode("SimplifiedLayerNormalization", {add_out, gamma}, outputs);
+      ln.AddAttribute("axis", tc.axis);
+      ln.AddAttribute("epsilon", tc.epsilon);
+    };
+
+    auto pre_graph_checker = [&tc](Graph& graph) {
+      for (Node& node : graph.Nodes()) {
+        node.SetExecutionProviderType(tc.provider);
+      }
+      return Status::OK();
     };
 
     auto post_graph_checker = [](Graph& graph) {
@@ -2178,8 +2238,58 @@ TEST_F(GraphTransformationTests, SkipSimplifiedLayerNormFusionUnsupportedNormNoF
     };
 
     ASSERT_STATUS_OK(TestGraphTransformer(build_test_case, 21, *logger_, std::make_unique<SkipLayerNormFusion>(),
-                                          TransformerLevel::Level2, 1, nullptr, post_graph_checker));
+                                          TransformerLevel::Level2, 1, pre_graph_checker, post_graph_checker));
   }
+}
+
+// On CPU, the standalone FP16 Add rounds 1 + 2^-11 to 1, keeping Y[0,0,0] = 65504 finite.
+// SkipSimplifiedLayerNormalization widens to FP32 before adding, which would overflow Y[0,0,0] to Inf,
+// so CPU FP16 stays unfused.
+TEST_F(GraphTransformationTests, SkipSimplifiedLayerNormFusionCpuFp16RoundingNoFusion) {
+  auto build_test_case = [](ModelTestBuilder& builder) {
+    auto* input = builder.MakeInput<MLFloat16>(
+        {1, 1, 4}, {MLFloat16(1.0f), MLFloat16(1.0f), MLFloat16(1.0f), MLFloat16(1.0f)});
+    auto* skip = builder.MakeInput<MLFloat16>(
+        {1, 1, 4}, {MLFloat16(1.0f / 2048.0f), MLFloat16(0.0f), MLFloat16(0.0f), MLFloat16(0.0f)});
+    auto* gamma = builder.MakeInitializer<MLFloat16>(
+        {4}, {MLFloat16(65504.0f), MLFloat16(1.0f), MLFloat16(1.0f), MLFloat16(1.0f)});
+    auto* residual = builder.MakeIntermediate();
+    builder.AddNode("Add", {input, skip}, {residual});
+    builder.AddNode("SimplifiedLayerNormalization", {residual, gamma}, {builder.MakeOutput()})
+        .AddAttribute("epsilon", 1e-5f);
+  };
+
+  auto check_transformed_graph = [](InferenceSessionWrapper& session) {
+    auto op_to_count = CountOpsInGraph(session.GetGraph());
+    EXPECT_EQ(op_to_count["com.microsoft.SkipSimplifiedLayerNormalization"], 0);
+  };
+
+  TransformerTester(build_test_case, check_transformed_graph, TransformerLevel::Default, TransformerLevel::Level2, 21,
+                    0.0, 0.0, std::make_unique<SkipLayerNormFusion>());
+
+  // Also explicitly verify the Level 2 CPU output stays finite at 65504 (not Inf).
+  Model model("CpuFp16RoundingNoFusion", false, ModelMetaData(), PathString(), IOnnxRuntimeOpSchemaRegistryList(),
+              {{kOnnxDomain, 21}, {kMSDomain, 1}}, {}, *logger_);
+  ModelTestBuilder builder(model.MainGraph());
+  build_test_case(builder);
+  builder.SetGraphOutputs();
+  ASSERT_STATUS_OK(model.MainGraph().Resolve());
+  std::string model_data;
+  ASSERT_TRUE(model.ToProto().SerializeToString(&model_data));
+
+  SessionOptions session_options;
+  session_options.graph_optimization_level = TransformerLevel::Level2;
+  InferenceSessionWrapper session{session_options, GetEnvironment()};
+  ASSERT_STATUS_OK(session.Load(model_data.data(), static_cast<int>(model_data.size())));
+  ASSERT_STATUS_OK(session.Initialize());
+  check_transformed_graph(session);
+
+  std::vector<OrtValue> fetches;
+  ASSERT_STATUS_OK(session.Run(RunOptions{}, builder.feeds_, builder.output_names_, &fetches));
+  ASSERT_EQ(fetches.size(), 1u);
+  const auto output = fetches[0].Get<Tensor>().DataAsSpan<MLFloat16>();
+  ASSERT_EQ(output.size(), 4u);
+  EXPECT_FLOAT_EQ(output[0].ToFloat(), 65504.0f);
 }
 
 // RMSNorm as decomposed by Chromium's WebNN ORT backend.

@@ -197,7 +197,20 @@ Status SkipLayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_le
       continue;
     }
 
+    ProviderType provider_type = ln_node.GetExecutionProviderType();
     if (is_simplified) {
+      // JSEP's SkipLayerNormalization shader cache key omits `simplified`, so regular and simplified skip norms can
+      // alias each other's compiled shader.
+      if (provider_type == kJsExecutionProvider) {
+        continue;
+      }
+      // The CPU SkipLayerNorm kernel widens narrow floats (fp16/bf16) to fp32 before adding input + skip,
+      // dropping the intermediate narrow-float rounding of the standalone Add.
+      const std::string& input_type = *ln_node.InputDefs()[0]->Type();
+      if (provider_type == kCpuExecutionProvider &&
+          (input_type == "tensor(float16)" || input_type == "tensor(bfloat16)")) {
+        continue;
+      }
       // SkipSimplifiedLayerNormalization uses one type for its inputs and outputs, and only the normalized output
       // of SimplifiedLayerNormalization is carried over.
       if (ln_node.InputDefs()[0]->Type() != ln_node.OutputDefs()[0]->Type() ||
@@ -208,6 +221,11 @@ Status SkipLayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_le
       // CheckFirstAdd only accepts 3D inputs, so that is axis -1 (the default) or 2.
       const auto* axis_attr = graph_utils::GetNodeAttribute(ln_node, "axis");
       if (axis_attr != nullptr && axis_attr->i() != -1 && axis_attr->i() != 2) {
+        continue;
+      }
+      // CPU and CUDA SkipSimplifiedLayerNormalization kernels enforce epsilon >= 0 at construction.
+      const auto* epsilon_attr = graph_utils::GetNodeAttribute(ln_node, "epsilon");
+      if (epsilon_attr != nullptr && !(epsilon_attr->f() >= 0.0f)) {
         continue;
       }
     }
@@ -222,7 +240,6 @@ Status SkipLayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_le
     Node* p_add1 = nullptr;
     Node* p_add2 = nullptr;
     Format matched_format = Format::None;
-    ProviderType provider_type = ln_node.GetExecutionProviderType();
 
     // The matcher paths are passed inline via FindPath's std::initializer_list overload. Their
     // backing arrays are stack temporaries, so they stay clear of the GCC 15 -Wfree-nonheap-object
