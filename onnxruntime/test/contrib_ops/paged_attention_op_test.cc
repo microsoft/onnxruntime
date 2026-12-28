@@ -918,7 +918,7 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
       ORT_THROW_IF_ERROR(execution_provider_ptr->GetDataTransfer()->CopyTensor(
           cpu_tree_parent_ids, *tree_parent_ids_value.GetMutable<Tensor>()));
     }
-    // Only a replayed CUDA graph runs a malformed tree; an eager run fails with expected_error above.
+    // Only a replayed CUDA graph runs a malformed tree; an eager run fails with expected_error below.
     std::vector<char> malformed_tree_row(batch_size, 0);
     bool any_malformed_tree_row = false;
     if (has_tree) {
@@ -939,7 +939,8 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
       const auto* bytes = static_cast<const uint8_t*>(cpu_cache.DataRaw());
       return std::vector<uint8_t>(bytes, bytes + cpu_cache.SizeInBytes());
     };
-    const bool snapshot_cache = any_malformed_tree_row && (c.bf16_query || quantized_cache);
+    const bool snapshot_cache =
+        any_malformed_tree_row && (c.bf16_query || quantized_cache || !c.expected_error.empty());
     std::vector<uint8_t> key_cache_before;
     std::vector<uint8_t> value_cache_before;
     if (snapshot_cache) {
@@ -952,6 +953,10 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
       EXPECT_FALSE(run_status.IsOK());
       EXPECT_NE(run_status.ErrorMessage().find(c.expected_error), std::string::npos)
           << run_status.ErrorMessage();
+      if (snapshot_cache) {
+        EXPECT_TRUE(copy_cache_bytes(key_cache_value) == key_cache_before);
+        EXPECT_TRUE(copy_cache_bytes(value_cache_value) == value_cache_before);
+      }
       return;
     }
     ASSERT_STATUS_OK(run_status);
@@ -2236,6 +2241,83 @@ TEST(PagedAttention, CudaGraphReplayFollowsTreeParentIdsOnGqaDecodeKernel) {
   const std::string debug_output = testing::internal::GetCapturedStdout();
   EXPECT_NE(debug_output.find("SdpaKernel=GQA_TC_DECODE"), std::string::npos) << debug_output;
 }
+
+// One token per request runs on the linear backends whatever its parent is, because neither a root (-1) nor a linear
+// token (-2) has ancestors in the step. Every other parent is malformed: an eager run rejects it before K/V are stored,
+// and a replayed CUDA graph returns NaN rows and stores no K/V for its request. The parameter is the backend; the
+// native-cache one depends on the cuDNN version, so any is accepted for "".
+class PagedAttentionSingleTokenTreeTest : public ::testing::TestWithParam<std::string> {
+ protected:
+  void RunCase(IoBindingCase c, const std::vector<std::vector<int32_t>>& tree_parent_ids) {
+    ScopedEnvironmentVariables scoped_env_vars{
+        EnvVarMap{
+            {onnxruntime::contrib::attention::kDisableFlashAttention, "0"},
+            {onnxruntime::contrib::attention::kDisableMemoryEfficientAttention, "0"},
+            {onnxruntime::contrib::attention::kDisableDecoderAttention, "0"},
+            {onnxruntime::contrib::attention::kEnableAttentionKernelDebugInfo, "1"},
+            {"ORT_ENABLE_XQA", "1"},
+            {"ORT_PAGED_GQA_DECODE", "1"}}};
+    c.batch_size = 2;
+    c.cumulative_seqlens_q = {0, 1, 2};
+    c.num_heads = GetParam() == "GQA_TC_DECODE" ? 32 : 8;
+    c.kv_num_heads = 2;
+    c.head_size = 128;
+    c.block_size = 128;
+    c.num_blocks = 8;
+    c.max_num_blocks_per_seq = 3;
+    c.bf16_query = GetParam() == "GQA_TC_DECODE";
+    c.int8_cache = !GetParam().empty();
+    c.per_channel_scales = GetParam() == "GQA_TC_DECODE";
+    c.irregular_layout = true;
+    c.discriminating_attention = true;
+    c.block_table = {5, 1, 7,
+                     2, 6, 0};
+    c.attention_metadata = {1, 264, 258};
+    c.replay_tree_parent_ids = tree_parent_ids;
+
+    OrtCUDAProviderOptionsV2 provider_options{};
+    provider_options.enable_cuda_graph = c.enable_cuda_graph;
+    testing::internal::CaptureStdout();
+    RunIoBindingCase(CudaExecutionProviderWithOptions(&provider_options), kCudaExecutionProvider, true, false, c);
+    const std::string debug_output = testing::internal::GetCapturedStdout();
+    if (c.expected_error.empty()) {
+      EXPECT_NE(debug_output.find("SdpaKernel=" + GetParam()), std::string::npos) << debug_output;
+    }
+  }
+
+  void SetUp() override {
+    if (DefaultCudaExecutionProvider() == nullptr) {
+      GTEST_SKIP() << "CUDA EP not available.";
+    }
+    if (GetCudaArchitecture() < 800) {
+      GTEST_SKIP() << "XQA and the GQA decode kernel require compute capability 8.0 or later.";
+    }
+  }
+};
+
+TEST_P(PagedAttentionSingleTokenTreeTest, EagerRunRejectsMalformedParent) {
+  IoBindingCase c;
+  c.past_seqlens = {125, 257};
+  RunCase(c, {{-1, -2}});
+  c.expected_error = "topological order";
+  for (const std::vector<int32_t>& parents : std::vector<std::vector<int32_t>>{{0, -1}, {-2, 0}, {-1, -3}}) {
+    SCOPED_TRACE(MakeString("parents ", parents[0], ", ", parents[1]));
+    RunCase(c, {parents});
+  }
+}
+
+TEST_P(PagedAttentionSingleTokenTreeTest, CudaGraphReplayValidatesParent) {
+  IoBindingCase c;
+  c.enable_cuda_graph = true;
+  // The malformed requests append at a different offset, so any K/V they stored would change the cache.
+  c.replay_past_seqlens = {{125, 257}, {125, 257}, {129, 257}, {125, 257}, {125, 262}, {125, 257}};
+  RunCase(c, {{-1, -2}, {-2, -1}, {0, -1}, {-1, -1}, {-2, 7}, {-1, -2}});
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Backends,
+    PagedAttentionSingleTokenTreeTest,
+    ::testing::Values("GQA_TC_DECODE", "XQA", ""));
 
 TEST(PagedAttention, Cuda_XqaSpecDecBf16Int8CacheHeadSize256Group6) {
   ScopedEnvironmentVariables scoped_env_vars{

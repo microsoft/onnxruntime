@@ -928,28 +928,34 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
       return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
                              "cos_cache and sin_cache must be passed to PagedAttention when do_rotary = 1");
     }
+    // The parents the device classifies (LaunchClassifyTreeRows). tree_parent_ids selects the backend and is cleared
+    // below where a step runs linear; its values must be valid there too.
+    const Tensor* classified_tree_parent_ids = nullptr;
     if (tree_parent_ids != nullptr) {
       ORT_RETURN_IF_NOT(tree_parent_ids->Shape() == TensorShape({parameters.token_count}),
                         "PagedAttention: tree_parent_ids must have shape [num_tokens]");
       // The host attention_metadata query bound decides from shapes alone, so a step and a CUDA graph captured for
       // its shape take the same kernels (and scratch) whatever the parent values are. One token per sequence has no
-      // tree structure (a root attends exactly as a linear decode token). A verify-sized step keeps the tree-capable
-      // backends, which serve linear (-2) rows too; the device flags malformed rows (LaunchClassifyTreeRows). Larger
-      // steps, e.g. a prefill through a tree-capable graph, are validated on the host and run linear without tree
-      // rows.
+      // tree structure (a root attends exactly as a linear decode token), so it keeps the linear backends. A
+      // verify-sized step keeps the tree-capable backends, which serve linear (-2) rows too. Larger steps, e.g. a
+      // prefill through a tree-capable graph, are validated on the host and run linear without tree rows.
       const int query_bound = attention_metadata != nullptr && attention_metadata->Shape().Size() >= 1
                                   ? attention_metadata->Data<int32_t>()[0]
                                   : 0;
-      if (query_bound == 1) {
-        tree_parent_ids = nullptr;
-      } else if (query_bound > 1 && query_bound <= kMaxTreeQueryTokens) {
-        // Still reject a malformed tree in eager runs (the helper is a no-op during graph capture), but keep the
-        // tree-capable backends even for an all-linear input so the eager step and its captured graph match.
+      if (!skip_input_sanitizer_) {
+        classified_tree_parent_ids = tree_parent_ids;
+      }
+      if (query_bound >= 1 && query_bound <= kMaxTreeQueryTokens) {
+        // Reject malformed parents in eager runs (the helper is a no-op during graph capture), but choose the backend
+        // from the query bound alone, so that the eager step and its captured graph match.
         if (!skip_input_sanitizer_) {
           ORT_RETURN_IF_ERROR(ValidateTreeParentIdsCuda(
               cuda_stream, "PagedAttention", tree_parent_ids->Data<int32_t>(),
               reinterpret_cast<const int32_t*>(cumulative_seqlens_q->Data<int>()),
               parameters.batch_size, parameters.token_count, /*uniform_seq_len=*/0));
+        }
+        if (query_bound == 1) {
+          tree_parent_ids = nullptr;
         }
       } else {
         bool has_tree_rows = true;
@@ -961,6 +967,7 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
         // (including FlashAttention) stay eligible instead of being rejected by the tree-only dispatch restrictions.
         if (!has_tree_rows) {
           tree_parent_ids = nullptr;
+          classified_tree_parent_ids = nullptr;
         }
       }
     }
@@ -1194,10 +1201,10 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
     // programmatic-dependent-launch chain); the tree kernels bound every ancestor walk, so a malformed tree stays
     // memory-safe there.
     IAllocatorUniquePtr<int> tree_row_invalid;
-    if (tree_parent_ids != nullptr && !skip_input_sanitizer_) {
+    if (classified_tree_parent_ids != nullptr) {
       tree_row_invalid = GetScratchBuffer<int>(parameters.batch_size, GetComputeStream(context));
       ORT_RETURN_IF_ERROR(LaunchClassifyTreeRows(
-          tree_parent_ids->Data<int32_t>(), active_cumulative_seqlens_q, tree_row_invalid.get(),
+          classified_tree_parent_ids->Data<int32_t>(), active_cumulative_seqlens_q, tree_row_invalid.get(),
           parameters.batch_size, parameters.token_count, cuda_stream));
     }
     int total_kv_tokens = 0;

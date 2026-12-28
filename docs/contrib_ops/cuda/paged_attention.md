@@ -1017,19 +1017,21 @@ when reusing a directory configured with the feature disabled. INT8 kernels are 
 >   INT8 or packed INT4 `PER_CHANNEL` cache, causal, with `attention_metadata`), sliding-window layers
 >   included: each CTA loads the request's parents once and walks the ancestors with warp shuffles.
 >   Which backends a step takes is decided from shapes alone, so a CUDA graph captured on a linear step
->   serves tree steps too: with `attention_metadata`, a query bound of 1 treats `tree_parent_ids` as
->   omitted (a lone token attends as a linear decode token), and a query bound of 2–32 keeps the
->   tree-capable backends whatever the values (they serve `-2` rows too) without any host readback.
->   Other steps (no metadata, or a larger query bound such as a prefill through a tree-capable graph)
->   are validated on the host in eager runs, which return an error before writing the KV cache for a
->   malformed tree; an input whose every sequence is `-2` is then treated as if `tree_parent_ids` were
->   omitted, so the regular backends (including FlashAttention) stay eligible and the 32-token tree
->   limit does not apply. CUDA graph replay skips the host check because each speculative step replays
+>   serves tree steps too: with `attention_metadata`, a query bound of 1 selects the backends of a
+>   step without `tree_parent_ids` (a lone token attends as a linear decode token), and a query bound
+>   of 2–32 keeps the tree-capable backends whatever the values (they serve `-2` rows too). For other
+>   steps (no metadata, or a larger query bound such as a prefill through a tree-capable graph), an
+>   eager run in which every sequence is `-2` is treated as if `tree_parent_ids` were omitted, so the
+>   regular backends (including FlashAttention) stay eligible and the 32-token tree limit does not
+>   apply. The values are validated in every case, also for a single token, whose parent can only be
+>   `-1` or `-2`: an eager run reads them back and returns an error before writing the KV cache for a
+>   malformed tree. CUDA graph replay skips the host check because each speculative step replays
 >   the captured graph with a new draft tree, so the kernels classify each sequence on device instead
 >   (one extra launch before the prologue and one after attention per layer): a malformed sequence gets
 >   NaN in its output rows and its K/V is not written to the cache. A session that sets
->   `session.paged_attention.skip_input_sanitizer` vouches for `tree_parent_ids` too and skips that
->   classification; the tree kernels bound every ancestor walk, so a malformed tree stays memory-safe.
+>   `session.paged_attention.skip_input_sanitizer` vouches for `tree_parent_ids` too and skips both
+>   checks for query bounds of 1–32; the tree kernels bound every ancestor walk, so a malformed tree
+>   stays memory-safe.
 >   Non-tree speculative width limits remain separate: 2–8 for XQA speculative decode and 2–16 for
 >   portable speculative decode.
 > - Because a quantized cache never reaches Flash's *paged* kernel, the `block_size` tiling
