@@ -6,6 +6,7 @@
 
 #include <limits>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 TEST(QGemmPackB, SizeDoesNotIncludeDynamicQGemmPacking) {
@@ -22,25 +23,29 @@ TEST(QGemmPackB, SizeDoesNotIncludeDynamicQGemmPacking) {
 }
 
 TEST(QGemmPackB, SizeThatDoesNotFitReturnsZero) {
-  if (sizeof(size_t) > sizeof(uint32_t)) {
-    GTEST_SKIP() << "Needs a 32-bit size_t.";
+  const size_t max = std::numeric_limits<size_t>::max();
+  // The last three wrap around when they are rounded up.
+  const std::pair<size_t, size_t> sizes[] = {{max / 3, max / 3}, {16, max}, {max, 16}, {max, max}};
+  for (const auto& [N, K] : sizes) {
+    EXPECT_EQ(MlasGemmPackBSize(N, K, false /* AIsSigned */, true /* BIsSigned */, nullptr), size_t{0})
+        << "N=" << N << ", K=" << K;
   }
-
-  const size_t size = std::numeric_limits<size_t>::max() / 3;
-  EXPECT_EQ(MlasGemmPackBSize(size, size, false /* AIsSigned */, true /* BIsSigned */, nullptr), size_t{0});
 }
 
-#if defined(MLAS_TARGET_WASM_SIMD) && !defined(MLAS_TARGET_WASM_RELAXED_SIMD)
+#if defined(MLAS_TARGET_WASM_SIMD) && !defined(MLAS_TARGET_WASM_RELAXED_SIMD) && !defined(FORCE_GENERIC_ALGORITHMS)
 
-// The largest products, for the kernels of x86 and other hosts. Only the second one packs matrix B ahead.
+// The largest products, and varying values with a zero point for each column, for the kernels of x86 and other hosts.
+// Only the second one packs matrix B ahead.
 template <typename BType, bool Packed>
-static void TestWasmSimdExtremeValues() {
+static void TestWasmSimdKernel() {
   MlasQgemmTest<uint8_t, BType, int32_t, Packed, false> tester;
   const uint8_t b_values[] = {uint8_t(std::numeric_limits<BType>::min()), uint8_t(std::numeric_limits<BType>::max())};
 
   for (size_t M : {1, 3, 7, 14}) {
-    for (size_t N : {1, 8, 23, 33}) {
+    for (size_t N : {1, 8, 15, 23, 33}) {
       for (size_t K : {1, 2, 301}) {
+        tester.Test(M, N, K, 1, 21);
+
         const std::vector<uint8_t> A(M * K, 255);
         std::vector<int32_t> C(M * N);
         std::vector<int32_t> CReference(M * N);
@@ -59,19 +64,19 @@ static void TestWasmSimdExtremeValues() {
   }
 }
 
-TEST(QGemmWasmSimd, ExtremeValuesOnEveryHost) {
+TEST(QGemmWasmSimd, KernelsOfEveryHost) {
   auto& platform = GetMlasPlatform();
   const bool host_is_x86 = platform.WasmHostIsX86;
 
   for (bool is_x86 : {false, true}) {
     SCOPED_TRACE(is_x86 ? "x86" : "not x86");
     platform.WasmHostIsX86 = is_x86;
-    TestWasmSimdExtremeValues<uint8_t, false>();
-    TestWasmSimdExtremeValues<int8_t, false>();
+    TestWasmSimdKernel<uint8_t, false>();
+    TestWasmSimdKernel<int8_t, false>();
     if (!is_x86) {
       ASSERT_GT(MlasGemmPackBSize(16, 16, false /* AIsSigned */, true /* BIsSigned */, nullptr), size_t{0});
-      TestWasmSimdExtremeValues<uint8_t, true>();
-      TestWasmSimdExtremeValues<int8_t, true>();
+      TestWasmSimdKernel<uint8_t, true>();
+      TestWasmSimdKernel<int8_t, true>();
     }
   }
 

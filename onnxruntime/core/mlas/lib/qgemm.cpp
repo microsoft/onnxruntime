@@ -423,20 +423,28 @@ Return Value:
     // Compute the number of bytes required to hold the packed buffer.
     //
 
-    const size_t AlignedN =
-        (N + MLAS_QGEMM_STRIDEN_THREAD_ALIGN - 1) & ~(MLAS_QGEMM_STRIDEN_THREAD_ALIGN - 1);
-    const size_t AlignedK = (K + PackedK - 1) & ~(PackedK - 1);
-
-    const uint64_t BytesRequired = uint64_t(AlignedN) * (sizeof(int32_t) + uint64_t(AlignedK));
     const size_t BufferAlignment = MlasGetPreferredBufferAlignment();
+    size_t AlignedN = 0;
+    size_t AlignedK = 0;
 
     // Return 0, for no packing, if the size doesn't fit.
-    if (BytesRequired > std::numeric_limits<size_t>::max() - BufferAlignment) {
+    if (MlasAddOverflowsSizeT(N, MLAS_QGEMM_STRIDEN_THREAD_ALIGN - 1, &AlignedN) ||
+        MlasAddOverflowsSizeT(K, PackedK - 1, &AlignedK)) {
         return 0;
     }
 
-    const size_t AlignedBytesRequired = (size_t(BytesRequired) + BufferAlignment - 1) &
-        ~(BufferAlignment - 1);
+    AlignedN &= ~(MLAS_QGEMM_STRIDEN_THREAD_ALIGN - 1);
+    AlignedK &= ~(PackedK - 1);
+
+    size_t BytesRequired = 0;
+
+    if (MlasAddOverflowsSizeT(AlignedK, sizeof(int32_t), &BytesRequired) ||
+        MlasMultiplyOverflowsSizeT(AlignedN, BytesRequired, &BytesRequired) ||
+        MlasAddOverflowsSizeT(BytesRequired, BufferAlignment - 1, &BytesRequired)) {
+        return 0;
+    }
+
+    const size_t AlignedBytesRequired = BytesRequired & ~(BufferAlignment - 1);
 
     MLAS_UNREFERENCED_PARAMETER(BackendKernelSelectorConfig);
 
