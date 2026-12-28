@@ -18,6 +18,8 @@ from onnx import TensorProto, helper, numpy_helper
 from parameterized import parameterized
 from parity_utilities import find_transformers_source
 
+import onnxruntime as ort
+
 if find_transformers_source():
     from float16 import convert_float_to_float16
 else:
@@ -403,6 +405,31 @@ class TestFloat16ModelPathConversion(unittest.TestCase):
                 convert_float_to_float16(str(model_path))
             self.assertIs(raised.exception, error)
             self.assertEqual({path.name: path.read_bytes() for path in directory.iterdir()}, original_files)
+
+
+class TestFloat16DynamicQuantizeLinear(unittest.TestCase):
+    """DynamicQuantizeLinear only accepts float32 input, so the op must stay in float32."""
+
+    @parameterized.expand([(True,), (False,)])
+    def test_dynamic_quantize_linear(self, keep_io_types):
+        nodes = [
+            helper.make_node("DynamicQuantizeLinear", ["X"], ["y", "scale", "zero_point"], name="DQL"),
+            helper.make_node("DequantizeLinear", ["y", "scale", "zero_point"], ["Y"], name="DQ"),
+        ]
+        graph = helper.make_graph(
+            nodes,
+            "dynamic_quantize_linear",
+            [helper.make_tensor_value_info("X", TensorProto.FLOAT, [4])],
+            [helper.make_tensor_value_info("Y", TensorProto.FLOAT, [4])],
+        )
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 19)], ir_version=9)
+        data = np.array([-1.0, 0.0, 0.5, 2.0], dtype=np.float32)
+
+        converted = convert_float_to_float16(model, keep_io_types=keep_io_types)
+
+        session = ort.InferenceSession(converted.SerializeToString(), providers=["CPUExecutionProvider"])
+        output = session.run(None, {"X": data if keep_io_types else data.astype(np.float16)})[0]
+        np.testing.assert_allclose(output, data, atol=0.02)
 
 
 if __name__ == "__main__":
