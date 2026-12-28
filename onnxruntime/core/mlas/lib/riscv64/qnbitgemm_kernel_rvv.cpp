@@ -584,6 +584,22 @@ UnpackQbCentered(const uint8_t* packed, size_t len, int8_t offset, int8_t* out)
     }
 }
 
+// Convert float32 lanes to int32 using round-to-nearest-even regardless of
+// the caller's dynamic floating-point rounding mode (frm).
+MLAS_FORCEINLINE vint32m4_t
+CvtFloatToInt32Rne(vfloat32m4_t v, size_t vl)
+{
+#if defined(__riscv_v_intrinsic) && __riscv_v_intrinsic >= 12000
+    return __riscv_vfcvt_x_f_v_i32m4_rm(v, __RISCV_FRM_RNE, vl);
+#else
+    unsigned int saved_frm = 0;
+    __asm__ __volatile__("fsrmi %0, 0" : "=r"(saved_frm) :: "memory");
+    const vint32m4_t iv = __riscv_vfcvt_x_f_v_i32m4(v, vl);
+    __asm__ __volatile__("fsrm %0" :: "r"(saved_frm) : "memory");
+    return iv;
+#endif
+}
+
 void
 RvvQuantizeARow_CompInt8_Impl(size_t BlkLen, const float* A, size_t CountK, std::byte* QuantA)
 {
@@ -615,7 +631,7 @@ RvvQuantizeARow_CompInt8_Impl(size_t BlkLen, const float* A, size_t CountK, std:
             const size_t vl = __riscv_vsetvl_e32m4(len - off);
             vfloat32m4_t v = __riscv_vle32_v_f32m4(a_ptr + off, vl);
             v = __riscv_vfmul_vf_f32m4(v, inv_scale, vl);
-            vint32m4_t iv = __riscv_vfcvt_x_f_v_i32m4(v, vl);
+            vint32m4_t iv = CvtFloatToInt32Rne(v, vl);
             iv = __riscv_vmax_vx_i32m4(iv, -127, vl);
             iv = __riscv_vmin_vx_i32m4(iv, 127, vl);
             const vint16m2_t i16 = __riscv_vncvt_x_x_w_i16m2(iv, vl);
@@ -767,7 +783,7 @@ RvvQuantizeARowComputeBlkSum_CompInt8_Impl(
         for (size_t off = 0; off < len;) {
             const size_t vl = __riscv_vsetvl_e32m4(len - off);
             vfloat32m4_t v = __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(a_ptr + off, vl), inv_scale, vl);
-            vint32m4_t iv = __riscv_vfcvt_x_f_v_i32m4(v, vl);
+            vint32m4_t iv = CvtFloatToInt32Rne(v, vl);
             iv = __riscv_vmax_vx_i32m4(iv, -127, vl);
             iv = __riscv_vmin_vx_i32m4(iv, 127, vl);
             const vint16m2_t i16 = __riscv_vncvt_x_x_w_i16m2(iv, vl);
