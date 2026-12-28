@@ -8,7 +8,7 @@ import unittest
 
 import numpy as np
 from onnx import TensorProto, helper
-from test_gated_delta_net_mixer import _has_cuda, _round
+from test_gated_delta_net_mixer import _cuda_value, _cuda_value_to_numpy, _has_cuda, _round
 
 import onnxruntime
 
@@ -122,6 +122,62 @@ class TestShiftMixTransition(unittest.TestCase):
                     for index, name in enumerate(("output", "residual_out", "finish_mix_out")[: len(got)]):
                         atol = ulp * np.abs(want[index]).max()
                         np.testing.assert_allclose(got[index], want[index], rtol=0, atol=atol, err_msg=name)
+
+    def test_large_norm_weights(self):
+        # The normalized row times these weights fits in bfloat16; the row times the weights would overflow float32.
+        feeds = {
+            "residual": np.full((8, 64), 1024, dtype=np.float32),
+            "norm_weight": np.full(64, 2.0**120, dtype=np.float32),
+        }
+        got = self._run(feeds, TensorProto.BFLOAT16, 8, constant_weights=True)
+        np.testing.assert_allclose(got[0], _reference(feeds, TensorProto.BFLOAT16, 8)[0], rtol=2.0**-7)
+
+    def test_tensors_at_an_element_offset(self):
+        # The kernels read and write 16 bytes at a time, which needs aligned tensors. Others must give the same bits. This
+        # does not include mix_weight: cuBLAS selects its kernel by the alignment of the weights.
+        rng = np.random.default_rng(1)
+        rows, hidden, groups = 8, 512, 8
+        names = ("block_output", "finish_mix", "residual", "norm_weight", "mix_weight", "base_mix")
+        shapes = ((rows, hidden), (rows, 2, hidden), (rows, hidden), (hidden,), (hidden, 4 * groups), (4, hidden))
+        feeds = {
+            name: (rng.standard_normal(shape) * (0.02 if name == "mix_weight" else 1)).astype(np.float16)
+            for name, shape in zip(names, shapes, strict=True)
+        }
+        outputs = {"output": (rows, hidden), "residual_out": (rows, hidden), "finish_mix_out": (rows, 2, hidden)}
+        node = helper.make_node(
+            "ShiftMixTransition", names, list(outputs), domain="com.microsoft", block_length=rows, epsilon=_EPSILON
+        )
+        graph = helper.make_graph(
+            [node],
+            "shift_mix_transition_at_an_offset",
+            [helper.make_tensor_value_info(name, TensorProto.FLOAT16, value.shape) for name, value in feeds.items()],
+            [helper.make_tensor_value_info(name, TensorProto.FLOAT16, shape) for name, shape in outputs.items()],
+        )
+        model = helper.make_model(
+            graph, opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)]
+        )
+        model.ir_version = 10
+        session = onnxruntime.InferenceSession(model.SerializeToString(), providers=["CUDAExecutionProvider"])
+
+        def run(offset):
+            binding = session.io_binding()
+            buffers = {}
+            for name, value in feeds.items():
+                start = 0 if name == "mix_weight" else offset
+                buffers[name] = _cuda_value(np.concatenate([np.zeros(start, np.float16), value.ravel()]))
+                binding.bind_input(name, "cuda", 0, np.float16, value.shape, buffers[name].data_ptr() + 2 * start)
+            for name, shape in outputs.items():
+                buffers[name] = _cuda_value(np.zeros(offset + int(np.prod(shape)), np.float16))
+                binding.bind_output(name, "cuda", 0, np.float16, shape, buffers[name].data_ptr() + 2 * offset)
+            session.run_with_iobinding(binding)
+            return [
+                _cuda_value_to_numpy(buffers[name], np.zeros(offset + int(np.prod(shape)), np.float16))[offset:]
+                for name, shape in outputs.items()
+            ]
+
+        for name, got, want in zip(outputs, run(1), run(0), strict=True):
+            self.assertGreater(np.abs(want).max(), 0)
+            np.testing.assert_array_equal(got, want, err_msg=name)
 
 
 if __name__ == "__main__":

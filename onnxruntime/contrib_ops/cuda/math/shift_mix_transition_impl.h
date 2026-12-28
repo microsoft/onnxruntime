@@ -19,7 +19,7 @@ constexpr int kMaxVectors = 2;
 constexpr int kMaxHidden = kThreads * kVector * kMaxVectors;
 
 // y = finish(block_output), r = residual + y, normed = norm(r): see the operator ShiftMixTransition. block_output and
-// finish_mix are null together. All pointers are 16-byte aligned. With `programmatic` norm_weight must be constant.
+// finish_mix are null together. With `programmatic` norm_weight must be constant.
 template <typename T>
 Status LaunchFinishNorm(cudaStream_t stream, const T* block_output, const T* finish_mix, const T* residual,
                         const T* norm_weight, T* normed, T* residual_out, int rows, int hidden, int block_length,
