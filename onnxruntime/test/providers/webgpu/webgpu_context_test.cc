@@ -3427,7 +3427,11 @@ TEST(WebGpuContextTest, D3D12AcceleratedRegisteredHandleSupportsNonAsciiLogicalN
                                   static_cast<int>(serialized_model.size())));
     const auto init_status = session.Initialize();
     if (!expect_init_ok) {
-      EXPECT_FALSE(init_status.IsOK());
+      ASSERT_FALSE(init_status.IsOK());
+      EXPECT_NE(init_status.ErrorMessage().find("ReOpenFile"), std::string::npos)
+          << init_status.ErrorMessage();
+      EXPECT_EQ(init_status.ErrorMessage().find("Exception during initialization"), std::string::npos)
+          << init_status.ErrorMessage();
       return;
     }
     ASSERT_STATUS_OK(init_status);

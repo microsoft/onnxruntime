@@ -682,13 +682,26 @@ D3D12AcceleratedExternalDataLoader::RegisterLoadCandidate(
     std::string_view tensor_name,
     FileOffsetType data_offset,
     SafeInt<size_t> data_length) const {
+  if (!resolved_acceleration_enabled_) {
+    return common::Status::OK();
+  }
   ORT_RETURN_IF_NOT(
       accelerated_load_batch_ != nullptr &&
           !accelerated_load_batch_->load_candidates_committed,
       "D3D12 accelerated initializer batch has not been started.");
-  return RegisterLoadCandidateForBatch(
+  const auto status = RegisterLoadCandidateForBatch(
       *accelerated_load_batch_, data_file_name, file,
       tensor_name, data_offset, data_length);
+  if (!status.IsOK() && !IsWeightLoadAccelerationRequired(acceleration_mode_)) {
+    LOGS_DEFAULT(WARNING)
+        << "D3D12 accelerated initializer candidate registration failed; "
+           "using the ordinary WebGPU initializer path: "
+        << status.ErrorMessage();
+    resolved_acceleration_enabled_ = false;
+    EndLoad();
+    return common::Status::OK();
+  }
+  return status;
 }
 
 common::Status
