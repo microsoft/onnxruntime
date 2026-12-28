@@ -905,6 +905,24 @@ __global__ void QkNormRotaryTNHVec(T* output, const T* input, const T* cos_cache
   if (fold_enabled && blockIdx.x == 0 && threadIdx.x == 0) {
     *extra.fold_norm_out = fold_norm;
   }
+  // The depth of a node takes as many dependent loads as the node is deep. For a single sequence the warp holds the whole
+  // row instead and follows the parents through its registers. Every lane takes part, so this comes before any return.
+  const bool walk_in_warp = kSpec && tree_parent_ids != nullptr && batch_size == 1 && token_count <= 32;
+  int warp_depth = -1;  // stays -1 for a linear sequence
+  if (walk_in_warp) {
+    const int entry = static_cast<int>(threadIdx.x) & 31;
+    const int parent = entry < token_count ? tree_parent_ids[entry] : -1;
+    if (__shfl_sync(0xffffffffu, parent, 0) != -2) {
+      int cur = task < task_count ? static_cast<int>(task / static_cast<unsigned>(total_heads)) : -1;
+      for (int step = 0; step < 32 && __any_sync(0xffffffffu, cur >= 0); ++step) {
+        const int next_p = __shfl_sync(0xffffffffu, parent, cur & 31);
+        if (cur >= 0) {
+          ++warp_depth;
+          cur = next_p < cur ? next_p : -1;
+        }
+      }
+    }
+  }
   if (task >= task_count) {
     return;
   }
@@ -972,7 +990,9 @@ __global__ void QkNormRotaryTNHVec(T* output, const T* input, const T* cos_cache
     int local_pos = s;
     const int seq_start = cumulative_seqlens_q[b];
     const int seq_len = cumulative_seqlens_q[b + 1] - seq_start;
-    if (kSpec && tree_parent_ids != nullptr && seq_len > 0 && tree_parent_ids[seq_start] != -2) {
+    if (walk_in_warp) {
+      if (warp_depth >= 0) local_pos = warp_depth;
+    } else if (kSpec && tree_parent_ids != nullptr && seq_len > 0 && tree_parent_ids[seq_start] != -2) {
       int cur = s;
       int depth = -1;
       for (int step = 0; step < 32 && cur >= 0 && cur < seq_len; ++step) {

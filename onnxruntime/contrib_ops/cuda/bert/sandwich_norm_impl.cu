@@ -39,6 +39,11 @@ __global__ void __launch_bounds__(kThreads) SandwichNormKernel(const T* __restri
 
   const int64_t base = static_cast<int64_t>(blockIdx.x) * hidden;
   const int vecs = hidden / ILP;
+  // The next kernel waits for this one before it reads the outputs, so it may already start: on an RTX 5090 (SM 12.0) a call
+  // between two projections adds 3 instead of 7 us. SM 9.0 keeps the order it was measured with, below.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+  onnxruntime::cuda::PdlLaunchDependents();
+#endif
   // Issue every global load (residual, update and both scale vectors) before the first reduction, so that their DRAM
   // round trips overlap instead of serializing behind the block reductions; at decode a call is latency bound.
   VecT res[VPT];
@@ -82,7 +87,9 @@ __global__ void __launch_bounds__(kThreads) SandwichNormKernel(const T* __restri
       }
     }
   }
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 1200
   onnxruntime::cuda::PdlLaunchDependents();
+#endif
 
   float r[VPT][ILP];
   if (update != nullptr) {

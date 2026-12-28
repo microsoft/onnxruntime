@@ -2168,7 +2168,8 @@ class PagedAttentionGqaDecodeTreeH128Bf16Int8Test
 // An irregular tree in topological order: the root's first child chain, siblings at several depths, and late branches
 // off shallow nodes, so slot order and depth order differ.
 static std::vector<int32_t> IrregularTreeParents(int width) {
-  static constexpr int32_t kParents[16] = {-1, 0, 1, 0, 2, 3, 1, 4, 4, 6, 0, 7, 9, 2, 11, 12};
+  static constexpr int32_t kParents[32] = {-1, 0, 1, 0, 2, 3, 1, 4, 4, 6, 0, 7, 9, 2, 11, 12,
+                                           15, 3, 16, 0, 18, 10, 20, 14, 22, 5, 24, 19, 26, 27, 1, 28};
   return std::vector<int32_t>(kParents, kParents + width);
 }
 
@@ -2206,9 +2207,9 @@ TEST_P(PagedAttentionGqaDecodeTreeH128Bf16Int8Test, FragmentedUnevenCausal) {
 }
 
 INSTANTIATE_TEST_SUITE_P(
-    TreeWidths2Through16,
+    TreeWidths2Through32,
     PagedAttentionGqaDecodeTreeH128Bf16Int8Test,
-    ::testing::Combine(::testing::Values(2, 5, 8, 9, 16), ::testing::Values(16, 32), ::testing::Values(-1, 64),
+    ::testing::Combine(::testing::Values(2, 5, 8, 9, 16, 17, 32), ::testing::Values(16, 32), ::testing::Values(-1, 64),
                        ::testing::Bool(), ::testing::Values(false)));
 
 INSTANTIATE_TEST_SUITE_P(

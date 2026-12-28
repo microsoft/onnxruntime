@@ -959,6 +959,10 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
               reinterpret_cast<const int32_t*>(cumulative_seqlens_q->Data<int>()),
               parameters.batch_size, parameters.token_count, /*uniform_seq_len=*/0));
         }
+      } else if (skip_input_sanitizer_ && parameters.batch_size == 1 &&
+                 parameters.token_count > tree_verify::kMaxTreeTokensPerSeq) {
+        // The caller vouches for its inputs, and a valid sequence of this length is linear: no need to read it back.
+        tree_parent_ids = nullptr;
       } else {
         bool has_tree_rows = true;
         ORT_RETURN_IF_ERROR(ValidateTreeParentIdsCuda(
@@ -1329,12 +1333,12 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
         PagedGqaDecodeSupported(parameters.num_heads, parameters.kv_num_heads, parameters.head_size,
                                 parameters.block_size);
     const bool gqa_shape_eligible = gqa_shape_or_tree_eligible && tree_parent_ids == nullptr;
-    // Tree speculative verification of up to 16 tokens per sequence on the split-KV GQA kernel, which reads each
+    // Tree speculative verification of up to 32 tokens per sequence on the split-KV GQA kernel, which reads each
     // token's ancestors and depth from tree_parent_ids, so sliding-window layers stay on it too (XQA declines a tree
     // with a local window).
     const bool gqa_tree_step = gqa_shape_or_tree_eligible && tree_parent_ids != nullptr && parameters.is_causal &&
                                (kIsInt8Cache || std::is_same_v<TCACHE, uint8_t>) && has_metadata_bounds &&
-                               max_query_len_bound > 1 && max_query_len_bound <= 16;
+                               max_query_len_bound > 1 && max_query_len_bound <= 32;
     const bool gqa_without_xqa =
         gqa_shape_eligible && ((std::is_same_v<TCACHE, uint8_t> && !int4_xqa_eligible) ||
                                (kIsInt8Cache && !quantized_xqa_eligible));
@@ -1583,7 +1587,8 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
     PagedGqaDecodePlan gqa_decode_plan;
     if constexpr (std::is_same_v<T, BFloat16> && (kIsInt8Cache || std::is_same_v<TCACHE, uint8_t>)) {
       use_gqa_decode = use_xqa_decode && enable_gqa_decode_ &&
-                       (use_xqa_spec_dec ? (parameters.is_causal && max_query_len_bound <= 16) : max_query_len == 1) &&
+                       (use_xqa_spec_dec ? (parameters.is_causal && max_query_len_bound <= (gqa_tree_step ? 32 : 16))
+                                         : max_query_len == 1) &&
                        (tree_parent_ids == nullptr || gqa_tree_step) && parameters.softcap == 0.0f &&
                        !parameters.use_smooth_softmax &&
                        v_quant_type_ == KVQuantizationType::PER_CHANNEL &&
