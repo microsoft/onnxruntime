@@ -2992,12 +2992,13 @@ bool UseTwoPassQsaPrefill(const PackedSparseAttentionIndexerParams& params) {
 
 // Rows of the score matrix. The scores of a prompt chunk can need gigabytes (1 GiB for 4096 rows and the 65539 blocks of
 // a 256K context), so the two-pass selection handles equal groups of rows, whole 16-row tiles of the scorer, whose scores
-// need at most 288 MiB.
+// need at most 288 MiB. A tile that needs more is a group of its own.
 int QsaScoreMatrixRows(const PackedSparseAttentionIndexerParams& params) {
   if (!UseTwoPassQsaPrefill(params)) return params.total_tokens;
   constexpr int64_t kMaxScores = int64_t{288} * 1024 * 1024 / sizeof(float);
   const int64_t rows = params.total_tokens;
-  const int64_t groups = (rows * params.state_capacity + kMaxScores - 1) / kMaxScores;
+  const int64_t max_rows = std::max<int64_t>(kMaxScores / params.state_capacity / 16 * 16, 16);
+  const int64_t groups = (rows + max_rows - 1) / max_rows;
   const int64_t group_rows = (rows + groups - 1) / groups;
   return static_cast<int>(std::min(rows, (group_rows + 15) / 16 * 16));
 }

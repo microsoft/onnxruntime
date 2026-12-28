@@ -1665,6 +1665,21 @@ TEST(PackedSparseAttentionIndexerTest, QsaBFloat16RaggedPrefillScorer) {
   }
 }
 
+// The scores of 1200 rows do not fit in the scratch: the rows are selected in two groups, by the opt-in BF16 scorer in
+// QsaBFloat16TensorCoreScorerInFreshProcess. Every scorer computes these scores exactly, and many of them tie.
+TEST(PackedSparseAttentionIndexerTest, QsaBFloat16PrefillInGroups) {
+  constexpr int kPastBlocks = 300;
+  QsaPackedProblem problem = MakeQsaTwoPassPrefillProblem(1200, kPastBlocks, 65536);
+  for (auto* values : {&problem.query, &problem.key, &problem.past_kv_buffer}) {
+    std::fill(values->begin(), values->end(), 1.0f);
+  }
+  for (int block = 0; block < kPastBlocks; ++block) {
+    std::fill_n(problem.past_key_state.begin() + static_cast<size_t>(block) * problem.head_size, problem.head_size,
+                static_cast<float>(block * 37 % 23 - 11) / 8.0f + 1.0f / 16.0f);
+  }
+  RunQsaPackedTest<BFloat16>(2.0e-2f, std::move(problem), ProviderKind::Cuda);
+}
+
 TEST(PackedSparseAttentionIndexerTest, QsaMalformedStateLengthsAreClamped) {
   QsaPackedProblem problem;
   problem.batch_size = 1;
@@ -1835,6 +1850,7 @@ TEST(PackedSparseAttentionIndexerTest, QsaBFloat16TensorCoreScorerInFreshProcess
   }
   ScopedEnvironmentVariables scoped_env_vars{EnvVarMap{{"ORT_PACKED_SPARSE_INDEXER_TC_SCORE", "1"}}};
   ASSERT_EQ(RunGTestFilterInFreshProcess("PackedSparseAttentionIndexerTest.QsaBFloat16RaggedPrefillScorer:"
+                                         "PackedSparseAttentionIndexerTest.QsaBFloat16PrefillInGroups:"
                                          "PackedSparseAttentionIndexerTest.QsaRaggedPrefill"),
             0);
 }
