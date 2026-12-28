@@ -1108,6 +1108,50 @@ class TestSymbolicShapeInferenceForOperators(unittest.TestCase):
         ]
         self._check_shapes(graph, inferred.graph, expected_shapes)
 
+    def test_gather_from_constant_node_values(self):
+        # Gather on the values of a 1-D Constant node must pick the indexed
+        # elements, like it does for an initializer, so that a shape built
+        # from them is right. https://github.com/microsoft/onnxruntime/issues/35047
+        graph = helper.make_graph(
+            [
+                helper.make_node(
+                    "Constant", [], ["dims"], value=helper.make_tensor("dims", TensorProto.INT64, [2], [6, 4])
+                ),
+                helper.make_node("Gather", ["dims", "first"], ["d0"], axis=0),
+                helper.make_node("Gather", ["dims", "last"], ["d1"], axis=0),
+                helper.make_node("Unsqueeze", ["d0", "axes"], ["u0"]),
+                helper.make_node("Unsqueeze", ["d1", "axes"], ["u1"]),
+                helper.make_node("Concat", ["u0", "u1"], ["shape"], axis=0),
+                helper.make_node("Reshape", ["x", "shape"], ["reshaped"]),
+                helper.make_node(
+                    "Constant",
+                    [],
+                    ["values"],
+                    value=helper.make_tensor("values", TensorProto.FLOAT, [6], [1.0] * 6),
+                ),
+                helper.make_node("Gather", ["values", "pair"], ["picked"], axis=0),
+            ],
+            "Gather_Constant_Test",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [24])],
+            [
+                helper.make_tensor_value_info("reshaped", TensorProto.FLOAT, None),
+                helper.make_tensor_value_info("picked", TensorProto.FLOAT, None),
+            ],
+            [
+                helper.make_tensor("first", TensorProto.INT64, [], [0]),
+                helper.make_tensor("last", TensorProto.INT64, [], [-1]),
+                helper.make_tensor("axes", TensorProto.INT64, [1], [0]),
+                helper.make_tensor("pair", TensorProto.INT64, [2], [0, 1]),
+            ],
+        )
+        model = helper.make_model(graph, producer_name="Gather_Constant_Test_Model")
+        model.opset_import[0].version = 13
+
+        inferred = SymbolicShapeInference.infer_shapes(model, auto_merge=True)
+        output_shapes = {output.name: self._tensor_shape(output) for output in inferred.graph.output}
+        self.assertEqual(output_shapes["reshaped"], [6, 4])
+        self.assertEqual(output_shapes["picked"], [2])
+
     def test_embed_layer_norm(self):
         hidden_size = 32
         initializers = [

@@ -1185,6 +1185,8 @@ class SymbolicShapeInference:
                         self.sympy_data_[node.output[0]] = [data[int(i)] for i in idx]
                     else:
                         self.sympy_data_[node.output[0]] = data[int(idx)]
+                elif type(data) is np.ndarray:
+                    self.sympy_data_[node.output[0]] = np.take(data, idx, axis=0)
                 else:
                     assert idx == 0 or idx == -1
                     self.sympy_data_[node.output[0]] = data
