@@ -4672,9 +4672,7 @@ Status Graph::InjectExternalInitializersFromFileSources(
     return Status::OK();
   };
   bool root_injected = false;
-  ORT_RETURN_IF_ERROR(inject_recursive(inject_recursive, *this, root_injected));
-  file_source_initializers_processed_ = true;
-  return Status::OK();
+  return inject_recursive(inject_recursive, *this, root_injected);
 }
 
 Status Graph::InjectExternalInitializersFromFilesInMemory(

@@ -180,14 +180,26 @@ static Status ValidateFileSourceModel(const ModelProto& model) {
 #if !defined(DISABLE_EXTERNAL_INITIALIZERS)
 static Status InjectFileSourcesAndCpuOverrides(Graph& graph, const ModelOptions& options) {
   if (options.external_initializers != nullptr && !options.external_initializers->empty()) {
+    InlinedHashMap<std::string, OrtValue> matching_overrides;
+    matching_overrides.reserve(options.external_initializers->size());
     for (const auto& [name, value] : *options.external_initializers) {
       ORT_RETURN_IF(
           value.Get<Tensor>().Location().device.Type() != OrtDevice::CPU,
           "External initializer overrides must reside on CPU when external initializer file handles are used: ",
           name);
+      const TensorProto* existing = nullptr;
+      if (graph.GetInitializedTensor(name, existing)) {
+        matching_overrides.emplace(name, value);
+      }
     }
-    ORT_RETURN_IF_ERROR(graph.InjectExternalInitializedTensors(
-        *options.external_initializers, options.use_external_initializer_buffers_directly));
+    if (!matching_overrides.empty()) {
+      ORT_RETURN_IF_ERROR(graph.InjectExternalInitializedTensors(
+          matching_overrides, options.use_external_initializer_buffers_directly));
+      for (const auto& [name, unused_value] : matching_overrides) {
+        (void)unused_value;
+        graph.RecordPreInjectedExternalInitializer(name);
+      }
+    }
   }
   return graph.InjectExternalInitializersFromFileSources(*options.external_initializer_file_sources);
 }

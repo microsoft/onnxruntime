@@ -780,7 +780,12 @@ class Graph {  // NOLINT(clang-analyzer-optin.performance.Padding): preserve exi
    */
   common::Status InjectExternalInitializersFromFileSources(
       const InlinedHashMap<PathString, std::shared_ptr<RandomAccessFile>>& files);
-  bool FileSourceInitializersProcessed() const noexcept { return file_source_initializers_processed_; }
+  void RecordPreInjectedExternalInitializer(const std::string& name) {
+    pre_injected_external_initializers_.insert(name);
+  }
+  bool WasPreInjectedExternalInitializer(const std::string& name) const noexcept {
+    return pre_injected_external_initializers_.contains(name);
+  }
 #endif  // !defined(DISABLE_EXTERNAL_INITIALIZERS)
 
 #endif  // !defined(ORT_MINIMAL_BUILD)
@@ -2123,7 +2128,7 @@ class Graph {  // NOLINT(clang-analyzer-optin.performance.Padding): preserve exi
   // File-source graphs use a payload-free subgraph view for ONNX checking.
   bool file_source_initializers_injected_ = false;
 #if !defined(DISABLE_EXTERNAL_INITIALIZERS)
-  bool file_source_initializers_processed_ = false;
+  InlinedHashSet<std::string> pre_injected_external_initializers_;
 #endif
 
   IOnnxRuntimeOpSchemaCollectionPtr schema_registry_;

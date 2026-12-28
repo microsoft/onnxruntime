@@ -3026,10 +3026,15 @@ common::Status InferenceSession::Initialize() {
                                           kOrtSessionOptionsConfigUseExternalInitializerFileBuffersDirectly, "0") ==
                                       "1";
     if (!session_options_.external_initializers.empty()) {
-      if (graph.FileSourceInitializersProcessed()) {
-        // Validated CPU overrides were already injected during Model construction.
-        InlinedHashMap<std::string, OrtValue>{}.swap(session_options_.external_initializers);
-      } else {
+      for (auto it = session_options_.external_initializers.begin();
+           it != session_options_.external_initializers.end();) {
+        if (graph.WasPreInjectedExternalInitializer(it->first)) {
+          it = session_options_.external_initializers.erase(it);
+        } else {
+          ++it;
+        }
+      }
+      if (!session_options_.external_initializers.empty()) {
         for (auto& [name, value] : session_options_.external_initializers) {
           const auto& tensor = value.Get<Tensor>();
           if (tensor.Location().device.Type() != OrtDevice::CPU) {
