@@ -240,15 +240,6 @@ std::unique_ptr<IExecutionProvider> DefaultRknpuExecutionProvider() {
 #endif
 }
 
-std::unique_ptr<IExecutionProvider> DefaultAclExecutionProvider(bool enable_fast_math) {
-#ifdef USE_ACL
-  return ACLProviderFactoryCreator::Create(enable_fast_math)->CreateProvider();
-#else
-  ORT_UNUSED_PARAMETER(enable_fast_math);
-  return nullptr;
-#endif
-}
-
 std::unique_ptr<IExecutionProvider> DefaultCoreMLExecutionProvider(bool use_mlprogram) {
   // To manually test CoreML model generation on a non-macOS platform, comment out the `&& defined(__APPLE__)` below.
   // The test will create a model but execution of it will obviously fail.
@@ -348,7 +339,14 @@ std::unique_ptr<IExecutionProvider> DefaultWebGpuExecutionProvider(bool is_nhwc)
                                                      webgpu::options::kPreferredLayout_NCHW));
   }
 
+#if defined(_WIN32) && !defined(ORT_USE_EP_API_ADAPTERS)
+  // Reuse the D3D12 device and command queue only across tests using these defaults.
+  WebGpuExecutionProviderTestOptions test_options{};
+  test_options.reuse_default_device = true;
+  return WebGpuExecutionProviderWithTestOptions(config_options, test_options);
+#else
   return WebGpuExecutionProviderWithOptions(config_options);
+#endif
 #else
   ORT_UNUSED_PARAMETER(is_nhwc);
   return nullptr;

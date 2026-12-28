@@ -77,9 +77,10 @@ class Memcpy final : public OpKernel {
   Memcpy(const OpKernelInfo& info) : OpKernel(info) {}
 
   Status Compute(OpKernelContext* ctx) const override {
+    const auto& ep = *static_cast<const WebGpuExecutionProvider*>(Info().GetExecutionProvider());
+    std::lock_guard<std::recursive_mutex> lock{ep.Recording().mutex};
     const auto* X = ctx->Input<Tensor>(0);
     Tensor* Y = ctx->Output(0, X->Shape());
-    const auto& ep = *static_cast<const WebGpuExecutionProvider*>(Info().GetExecutionProvider());
     DataTransfer transfer(ep.BufferManager(), ep.Recording(), ep.GetDeviceId());
     return transfer.CopyTensor(*X, *Y);
   }
@@ -465,6 +466,7 @@ static const BuildKernelCreateInfoFn build_kernel_create_info_function_table[] =
 
     KERNEL_CREATE_INFO_VERSIONED(17, 19, DFT),
     KERNEL_CREATE_INFO(20, DFT),
+    KERNEL_CREATE_INFO(17, STFT),
 
     KERNEL_CREATE_INFO_VERSIONED(1, 9, TopK),
     KERNEL_CREATE_INFO_VERSIONED(10, 10, TopK),
@@ -513,6 +515,8 @@ std::unique_ptr<KernelRegistry> RegisterKernels(bool enable_graph_capture, bool 
 
   // Register int64 Clip kernels with conditional int64 support
   RegisterClipInt64Kernels(*kernel_registry, enable_int64);
+
+  RegisterInt64UnaryKernels(*kernel_registry, enable_int64);
 
   // Register Range kernels with conditional int64 support
   RegisterRangeKernels(*kernel_registry, enable_int64);
@@ -572,6 +576,8 @@ std::unique_ptr<KernelRegistry> RegisterKernels(bool enable_graph_capture, bool 
 #ifndef DISABLE_CONTRIB_OPS
   Status status = ::onnxruntime::contrib::webgpu::RegisterWebGpuContribKernels(*kernel_registry, enable_graph_capture);
   ORT_ENFORCE(status.IsOK(), "Failed to register WebGPU contrib kernels: " + status.ErrorMessage());
+#else
+  ORT_UNUSED_PARAMETER(enable_graph_capture);
 #endif
 
   return kernel_registry;
@@ -661,6 +667,7 @@ WebGpuExecutionProvider::WebGpuExecutionProvider(int context_id,
       multi_rotary_cache_concat_offset_{config.multi_rotary_cache_concat_offset},
       kv_cache_quantization_bits_{config.kv_cache_quantization_bits},
       enable_matmul_fp32_accumulation_{config.enable_matmul_fp32_accumulation},
+      feature_requests_{config.feature_requests},
       forced_matmul_algorithm_{config.forced_matmul_algorithm},
 #if defined(_WIN32) && defined(ENABLE_D3D12_FILE_LOADING)
       weight_load_acceleration_mode_{config.weight_load_acceleration_mode},
@@ -710,6 +717,12 @@ WebGpuExecutionProvider::WebGpuExecutionProvider(int context_id,
   }
 
   WebGpuContextFactory::RetainContext(context_id_);
+}
+
+bool WebGpuExecutionProvider::DeviceHasFeature(wgpu::FeatureName feature) const {
+  return context_.DeviceHasFeature(feature) &&
+         (feature != wgpu::FeatureName::ChromiumExperimentalSubgroupMatrix ||
+          IsWebGpuFeatureEnabled(feature_requests_, WebGpuFeature::SubgroupMatrix));
 }
 
 std::vector<AllocatorPtr> WebGpuExecutionProvider::CreatePreferredAllocators() {
@@ -865,7 +878,8 @@ std::unique_ptr<onnxruntime::IExternalDataLoader> WebGpuExecutionProvider::GetEx
 
   return std::make_unique<webgpu::D3D12AcceleratedExternalDataLoader>(
       context_, context_id_, accelerated_initializer_state_,
-      weight_load_acceleration_mode_);
+      weight_load_acceleration_mode_,
+      IsWebGpuFeatureEnabled(feature_requests_, WebGpuFeature::WeightLoadUma));
 }
 #endif
 
@@ -944,6 +958,7 @@ std::unique_ptr<profiling::EpProfiler> WebGpuExecutionProvider::GetProfiler() {
 }
 
 Status WebGpuExecutionProvider::OnRunStart(const onnxruntime::RunOptions& run_options) {
+  std::lock_guard<std::recursive_mutex> lock{recording_->mutex};
 #if defined(ORT_USE_EP_API_ADAPTERS)
   const bool serialized = webgpu::ep::UseSerializedExecutionMode();
   if (serialized) {
@@ -1010,6 +1025,7 @@ Status WebGpuExecutionProvider::OnRunStart(const onnxruntime::RunOptions& run_op
 }
 
 Status WebGpuExecutionProvider::OnRunEnd(bool /* sync_stream */, const onnxruntime::RunOptions& run_options) {
+  std::lock_guard<std::recursive_mutex> lock{recording_->mutex};
   auto end_run = gsl::finally([&] {
     graph_buffer_mgr_active_ = false;
     run_active_.store(false);
@@ -1019,6 +1035,7 @@ Status WebGpuExecutionProvider::OnRunEnd(bool /* sync_stream */, const onnxrunti
     }
 #endif
   });
+  const bool is_profiling = (session_profiler_ && session_profiler_->Enabled()) || run_options.enable_profiling;
   // When capturing, flushing creates the replay-ready dispatch entries before
   // CaptureEnd() detaches their external storage.
   Status flush_status = context_.Flush(BufferManager(), *recording_);
@@ -1032,6 +1049,9 @@ Status WebGpuExecutionProvider::OnRunEnd(bool /* sync_stream */, const onnxrunti
         commands_it->second.clear();
       }
     }
+    if (is_profiling) {
+      context_.DiscardProfilingData();
+    }
     graph_buffer_mgr_active_ = false;
     if (context_.ValidationMode() >= ValidationMode::Basic) {
       static_cast<void>(context_.PopErrorScope());
@@ -1040,22 +1060,27 @@ Status WebGpuExecutionProvider::OnRunEnd(bool /* sync_stream */, const onnxrunti
     return flush_status;
   }
 
+  Status run_status = Status::OK();
   if (IsGraphCaptureEnabled() && !IsGraphCaptured(current_graph_annotation_id_)) {
     if (current_graph_annotation_id_ != -1 && IsGraphCaptureAllowed()) {
       context_.CaptureEnd(*recording_);
       captured_graph_ids_.insert(current_graph_annotation_id_);
-      ORT_RETURN_IF_ERROR(ReplayGraph(current_graph_annotation_id_));
+      run_status = ReplayGraph(current_graph_annotation_id_);
     } else {
       IncrementRegularRunCountBeforeGraphCapture();
     }
   }
 
-  if (session_profiler_ && session_profiler_->Enabled()) {
+  if (!run_status.IsOK()) {
+    if (is_profiling) {
+      context_.DiscardProfilingData();
+    }
+  } else if (session_profiler_ && session_profiler_->Enabled()) {
     // Session-level profiling: collect into profiler's own events storage.
-    context_.CollectProfilingData(session_profiler_->GpuEvents());
+    run_status = context_.CollectProfilingData(session_profiler_->GpuEvents());
   } else if (run_options.enable_profiling) {
     // Run-level profiling: collect into shared events vector.
-    context_.CollectProfilingData();
+    run_status = context_.CollectProfilingData();
   }
 
 #if defined(ENABLE_PIX_FOR_WEBGPU_EP)
@@ -1069,10 +1094,12 @@ Status WebGpuExecutionProvider::OnRunEnd(bool /* sync_stream */, const onnxrunti
   run_active_.store(false);
 
   if (context_.ValidationMode() >= ValidationMode::Basic) {
-    return context_.PopErrorScope();
-  } else {
-    return Status::OK();
+    // Always pop the scope that OnRunStart pushed, but report the earlier error.
+    Status scope_status = context_.PopErrorScope();
+    ORT_RETURN_IF_ERROR(run_status);
+    return scope_status;
   }
+  return run_status;
 }
 
 bool WebGpuExecutionProvider::IsGraphCaptureEnabled() const {
@@ -1084,6 +1111,7 @@ bool WebGpuExecutionProvider::IsGraphCaptured(int graph_annotation_id) const {
 }
 
 Status WebGpuExecutionProvider::ReplayGraph(int graph_annotation_id, bool /*sync*/) {
+  std::lock_guard<std::recursive_mutex> lock{recording_->mutex};
 #if defined(ORT_USE_EP_API_ADAPTERS)
   const bool serialized_replay = webgpu::ep::UseSerializedExecutionMode() && !IsRunActive();
   if (serialized_replay) {
@@ -1106,17 +1134,22 @@ Status WebGpuExecutionProvider::ReplayGraph(int graph_annotation_id, bool /*sync
   if (session_profiler_ && session_profiler_->Enabled()) {
     context_.StartProfiling();
   }
-  context_.Replay(captured_graphs_.at(graph_annotation_id),
-                  *per_graph_buffer_mgrs_.at(graph_annotation_id),
-                  *recording_);
+  Status status = context_.Replay(captured_graphs_.at(graph_annotation_id),
+                                  *per_graph_buffer_mgrs_.at(graph_annotation_id),
+                                  *recording_);
   if (session_profiler_ && session_profiler_->Enabled()) {
-    // Session-level profiling: collect into profiler's own events storage.
-    context_.CollectProfilingData(session_profiler_->GpuEvents());
+    if (status.IsOK()) {
+      // Session-level profiling: collect into profiler's own events storage.
+      status = context_.CollectProfilingData(session_profiler_->GpuEvents());
+    } else {
+      context_.DiscardProfilingData();
+    }
   }
-  return Status::OK();
+  return status;
 }
 
 Status WebGpuExecutionProvider::ReleaseCapturedGraph(int graph_annotation_id) {
+  std::lock_guard<std::recursive_mutex> lock{recording_->mutex};
   // Release captured commands
   auto cmd_it = captured_graphs_.find(graph_annotation_id);
   if (cmd_it != captured_graphs_.end()) {

@@ -511,18 +511,21 @@ TEST(GroupQueryAttentionFlashWorkspaceTest, RegularFlashAcceptsFastDecodeContrad
 }
 
 TEST(GroupQueryAttentionFlashWorkspaceTest, RoundedHeadSizeControlsOutputAccumulator) {
-  auto problem = FlashProblem();
-  problem.head_size = 72;
-  GQAFlashConfig config;
-  config.total_sequence_length = 4096;
-  config.multi_processor_count = 108;
+  for (const auto& [head_size, expected_rounded] :
+       std::initializer_list<std::pair<int64_t, size_t>>{{72, 96U}, {160, 192U}, {224, 256U}}) {
+    auto problem = FlashProblem();
+    problem.head_size = head_size;
+    GQAFlashConfig config;
+    config.total_sequence_length = 4096;
+    config.multi_processor_count = 108;
 
-  const auto result = GetGQAFlashWorkspaceRecipe(problem, config);
-  ASSERT_TRUE(result.status.IsOK()) << result.status.message;
-  EXPECT_EQ(result.recipe.rounded_head_size, 96U);
-  ASSERT_GT(result.recipe.selected_split_count, 1U);
-  EXPECT_EQ(result.recipe.output_accumulator_bytes,
-            4U * result.recipe.selected_split_count * 2U * 96U);
+    const auto result = GetGQAFlashWorkspaceRecipe(problem, config);
+    ASSERT_TRUE(result.status.IsOK()) << result.status.message;
+    EXPECT_EQ(result.recipe.rounded_head_size, expected_rounded) << "head_size=" << head_size;
+    ASSERT_GT(result.recipe.selected_split_count, 1U);
+    EXPECT_EQ(result.recipe.output_accumulator_bytes,
+              4U * result.recipe.selected_split_count * 2U * expected_rounded);
+  }
 }
 
 TEST(GroupQueryAttentionFlashWorkspaceTest, MatchesLegacySplitAndBufferHelpers) {

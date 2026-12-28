@@ -18,13 +18,13 @@
 #include "core/common/narrow.h"
 #include "core/common/status.h"
 #include "core/framework/config_options.h"
-#include "core/framework/error_code_helper.h"
 #include "core/framework/tensor_shape.h"
 #include "core/framework/tensor.h"
 
 #include "allocator.h"
 #include "node.h"
 #include "kernel_def.h"
+#include "status_conversion.h"
 #include "tensor_helper.h"
 
 namespace onnxruntime {
@@ -206,22 +206,25 @@ struct OpKernelInfo {
 
  private:
   static Status GetAttrImpl(const OrtKernelInfo* info, const char* name, float* out) {
-    return ToStatusAndRelease(Ort::GetApi().KernelInfoGetAttribute_float(info, name, out));
+    return OrtStatusToInternalStatus(Ort::Status{
+        Ort::GetApi().KernelInfoGetAttribute_float(info, name, out)});
   }
 
   static Status GetAttrImpl(const OrtKernelInfo* info, const char* name, int64_t* out) {
-    return ToStatusAndRelease(Ort::GetApi().KernelInfoGetAttribute_int64(info, name, out));
+    return OrtStatusToInternalStatus(Ort::Status{
+        Ort::GetApi().KernelInfoGetAttribute_int64(info, name, out)});
   }
 
   static Status GetAttrImpl(const OrtKernelInfo* info, const char* name, std::string* out) {
     size_t size = 0;
     // Feed nullptr for the data buffer to query the true size of the string attribute.
-    ORT_RETURN_IF_ERROR(ToStatusAndRelease(Ort::GetApi().KernelInfoGetAttribute_string(info, name, nullptr, &size)));
+    ORT_RETURN_IF_ERROR(OrtStatusToInternalStatus(Ort::Status{
+        Ort::GetApi().KernelInfoGetAttribute_string(info, name, nullptr, &size)}));
 
     std::string value;
     value.resize(size);
-    ORT_RETURN_IF_ERROR(
-        ToStatusAndRelease(Ort::GetApi().KernelInfoGetAttribute_string(info, name, value.data(), &size)));
+    ORT_RETURN_IF_ERROR(OrtStatusToInternalStatus(Ort::Status{
+        Ort::GetApi().KernelInfoGetAttribute_string(info, name, value.data(), &size)}));
     value.resize(size - 1);  // remove the terminating character '\0'
     *out = std::move(value);
     return Status::OK();
@@ -229,43 +232,43 @@ struct OpKernelInfo {
 
   static Status GetAttrsImpl(const OrtKernelInfo* info, const char* name, std::vector<float>& out) {
     size_t size = 0;
-    ORT_RETURN_IF_ERROR(
-        ToStatusAndRelease(Ort::GetApi().KernelInfoGetAttributeArray_float(info, name, nullptr, &size)));
+    ORT_RETURN_IF_ERROR(OrtStatusToInternalStatus(Ort::Status{
+        Ort::GetApi().KernelInfoGetAttributeArray_float(info, name, nullptr, &size)}));
 
     std::vector<float> values(size);
-    ORT_RETURN_IF_ERROR(
-        ToStatusAndRelease(Ort::GetApi().KernelInfoGetAttributeArray_float(info, name, values.data(), &size)));
+    ORT_RETURN_IF_ERROR(OrtStatusToInternalStatus(Ort::Status{
+        Ort::GetApi().KernelInfoGetAttributeArray_float(info, name, values.data(), &size)}));
     out.swap(values);
     return Status::OK();
   }
 
   static Status GetAttrsImpl(const OrtKernelInfo* info, const char* name, std::vector<int64_t>& out) {
     size_t size = 0;
-    ORT_RETURN_IF_ERROR(
-        ToStatusAndRelease(Ort::GetApi().KernelInfoGetAttributeArray_int64(info, name, nullptr, &size)));
+    ORT_RETURN_IF_ERROR(OrtStatusToInternalStatus(Ort::Status{
+        Ort::GetApi().KernelInfoGetAttributeArray_int64(info, name, nullptr, &size)}));
 
     std::vector<int64_t> values(size);
-    ORT_RETURN_IF_ERROR(
-        ToStatusAndRelease(Ort::GetApi().KernelInfoGetAttributeArray_int64(info, name, values.data(), &size)));
+    ORT_RETURN_IF_ERROR(OrtStatusToInternalStatus(Ort::Status{
+        Ort::GetApi().KernelInfoGetAttributeArray_int64(info, name, values.data(), &size)}));
     out.swap(values);
     return Status::OK();
   }
 
   static Status GetAttrsImpl(const OrtKernelInfo* info, const char* name, std::vector<std::string>& out) {
     OrtAllocator* allocator = nullptr;
-    ORT_RETURN_IF_ERROR(ToStatusAndRelease(Ort::GetApi().GetAllocatorWithDefaultOptions(&allocator)));
+    ORT_RETURN_IF_ERROR(OrtStatusToInternalStatus(Ort::Status{
+        Ort::GetApi().GetAllocatorWithDefaultOptions(&allocator)}));
     size_t size = 0;
-    ORT_RETURN_IF_ERROR(
-        ToStatusAndRelease(Ort::GetApi().KernelInfoGetAttributeArray_string(info, name, allocator, nullptr, &size)));
+    ORT_RETURN_IF_ERROR(OrtStatusToInternalStatus(Ort::Status{
+        Ort::GetApi().KernelInfoGetAttributeArray_string(info, name, allocator, nullptr, &size)}));
     if (size == 0) {
       out.clear();
       return Status::OK();
     }
 
     char** raw_values = nullptr;
-    ORT_RETURN_IF_ERROR(
-        ToStatusAndRelease(
-            Ort::GetApi().KernelInfoGetAttributeArray_string(info, name, allocator, &raw_values, &size)));
+    ORT_RETURN_IF_ERROR(OrtStatusToInternalStatus(Ort::Status{
+        Ort::GetApi().KernelInfoGetAttributeArray_string(info, name, allocator, &raw_values, &size)}));
 
     // The allocator owns both the array and every string in it, so release them on all exit paths: constructing the
     // std::string copies below can throw. Free through the OrtAllocator function pointer rather than

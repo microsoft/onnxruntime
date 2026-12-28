@@ -46,8 +46,9 @@ bool is_moe_gemv_fused_finalize_supported(int sm, int64_t num_rows, int64_t expe
 // Launches symmetric INT MoE GEMV. group_size <= 0 means per-channel scales;
 // group_size 32/64/128 means block-wise scales laid out as [num_experts, k_blocks, n].
 // T is half or __nv_bfloat16. WeightType is cutlass::uint2b_t, cutlass::uint4b_t, or uint8_t.
+// Returns true when the Tensor Core kernel handled the launch and false when the fallback GEMV path ran.
 template <typename T, typename WeightType>
-void launch_moe_gemv_int_symmetric(
+bool launch_moe_gemv_int_symmetric(
     const T* act, const WeightType* weight, const T* scales, const T* bias, T* out,
     const int64_t* expert_first_token_offset, const int* permuted_row_to_expert, int num_experts, int64_t expanded_num_rows,
     int64_t n, int64_t k, int group_size, int sm, cudaStream_t stream, int tensor_core_min_rows = 33);
@@ -68,6 +69,21 @@ void launch_moe_gemv_int_symmetric_fused_finalize(
     int num_experts, int64_t num_rows, int64_t experts_per_token, int64_t n, int64_t k, int group_size, int sm,
     cudaStream_t stream);
 
+// Single-token (num_rows == 1) variant of launch_moe_gemv_int_symmetric_fused_finalize for INT8
+// per-channel weights without bias. Instead of walking the top_k experts one after another in
+// each block, every lane issues its weight loads for all experts at once. Returns false, launching
+// nothing, when the shape is not covered (currently experts_per_token == 8 and k == 768 only); the
+// caller then falls back to the general fused-finalize kernel.
+//   act:   [experts_per_token, k] FC1 output in permuted order
+//   permuted_row_to_unpermuted_row: [experts_per_token]; for one token the unpermuted row is k_idx
+//   final_scales: [experts_per_token] routing weights indexed by k_idx, or nullptr for 1.0
+// T must be half.
+template <typename T>
+bool launch_moe_gemv_int8_fused_finalize_decode(
+    const T* act, const uint8_t* weight, const T* scales, T* out, const int* permuted_row_to_unpermuted_row,
+    const int* permuted_row_to_expert, const float* final_scales, int num_experts, int64_t experts_per_token,
+    int64_t n, int64_t k, cudaStream_t stream);
+
 // Launches symmetric INT MoE GEMV and fuses interleaved SwiGLU activation.
 // weight/bias use raw FC1 output width n = 2 * inter_size. Scales are
 // [num_experts, n] for group_size <= 0 and [num_experts, k_blocks, n] for
@@ -79,8 +95,9 @@ void launch_moe_gemv_int_symmetric_fused_finalize(
 // the *unexpanded* activation buffer of shape [num_rows, k]; the kernel then reads row
 // `permuted_row_to_source_row[permuted_row] % num_rows`, which lets the caller skip the expansion
 // kernel entirely.
+// Returns true when the Tensor Core kernel handled the launch and false when the fallback GEMV path ran.
 template <typename T, typename WeightType>
-void launch_moe_gemv_int_symmetric_interleaved_swiglu(
+bool launch_moe_gemv_int_symmetric_interleaved_swiglu(
     const T* act, const WeightType* weight, const T* scales, const T* bias, T* out,
     const int64_t* expert_first_token_offset, const int* permuted_row_to_expert, int num_experts, int64_t expanded_num_rows,
     int64_t inter_size, int64_t k, int group_size, int sm, cutlass_kernels::ActivationParams activation_params,

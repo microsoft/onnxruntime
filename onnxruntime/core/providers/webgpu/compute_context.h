@@ -65,6 +65,20 @@ class ComputeContextBase {
     return op_kernel_.Node().OpType();
   }
 
+  template <typename NodeT>
+  static bool NodeHasInput(const NodeT& node, size_t index) {
+    if constexpr (requires { node.InputExists(index); }) {
+      return node.InputExists(index);
+    } else {
+      const auto& input_defs = node.InputDefs();
+      return index < input_defs.size() && input_defs[index] != nullptr && input_defs[index]->Exists();
+    }
+  }
+
+  inline bool NodeInputExists(size_t index) const {
+    return NodeHasInput(op_kernel_.Node(), index);
+  }
+
   //
   // Get various information from the WebGPU context.
   //
@@ -76,7 +90,7 @@ class ComputeContextBase {
     return webgpu_context_.DeviceLimits();
   }
   inline bool HasFeature(wgpu::FeatureName feature) const {
-    return webgpu_context_.DeviceHasFeature(feature);
+    return ep_.DeviceHasFeature(feature);
   }
   inline bool HasWGSLLanguageFeature(wgpu::WGSLLanguageFeatureName feature) const {
     return webgpu_context_.Instance().HasWGSLLanguageFeature(feature);

@@ -1,8 +1,15 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <memory>
+
 #include "gtest/gtest.h"
 
+#include "core/providers/webgpu/math/subgroup_matrix_config.h"
+#include "core/providers/webgpu/math/subgroup_matrix_tiling.h"
+#include "core/providers/webgpu/vendor/intel/math/gemm_subgroup_utils.h"
+#include "core/providers/webgpu/vendor/intel/math/subgroup_matrix_tiling_selector.h"
+#include "core/providers/webgpu/webgpu_provider_options.h"
 #include "test/providers/provider_test_utils.h"
 #include "test/common/tensor_op_test_utils.h"
 #include "default_providers.h"
@@ -50,10 +57,10 @@ static void ComputeExpectedResult(int64_t M, int64_t K, int64_t N,
 
 template <typename T, int version = 13>
 void RunTestTyped(std::initializer_list<int64_t> a_dims, int64_t a_trans, std::initializer_list<int64_t> b_dims,
-                  int64_t b_trans, std::initializer_list<int64_t> c_dims, float alpha = 1.0f, float beta = 1.0f) {
+                  int64_t b_trans, std::initializer_list<int64_t> c_dims, float alpha = 1.0f, float beta = 1.0f,
+                  std::unique_ptr<IExecutionProvider> webgpu_ep = DefaultWebGpuExecutionProvider()) {
   static_assert(std::is_same_v<T, float> || std::is_same_v<T, MLFloat16>, "unexpected type for T");
 
-  auto webgpu_ep = DefaultWebGpuExecutionProvider();
   if (!webgpu_ep) {
     GTEST_SKIP() << "WebGPU execution provider is not available.";
   }
@@ -173,6 +180,88 @@ TEST(Gemm_Large, DISABLED_SubgroupMatrixEdges) {
   RunBothTypes({64, 1024}, 0, {1024, 193}, 0, {193});
   // Small K (still a multiple of 16) keeps split-K minimal over a large M x N grid.
   RunBothTypes({256, 32}, 0, {32, 256}, 0, {256});
+}
+
+// Intel subgroup-matrix staged (shared-memory) path. Partial M/N tiles and a K that
+// is a multiple of 16 but not of the staged tile_k exercise the zero-filled staging
+// loads; the transposes stage the operand in its stored layout and load it
+// column-major from shared memory.
+TEST(Gemm_Large, DISABLED_SubgroupMatrixStaged) {
+  // Many output tiles: wide 64x128 tile, K = 1040 is not a multiple of tile_k.
+  RunBothTypes({1100, 1040}, 0, {1040, 2600}, 0, {2600});
+  // Wide tile with trans_a and trans_b: both column-major shared-memory loads of the
+  // second A and B subgroup matrices (2x2 per subgroup).
+  RunBothTypes({1040, 1100}, 1, {2600, 1040}, 1, {2600});
+  // Fewer tiles: 64x64 tile.
+  RunBothTypes({128, 1024}, 0, {1024, 1024}, 0, {1024});
+  // trans_a (M % 4 == 0) and trans_b with partial tiles, full C and alpha/beta.
+  RunBothTypes({1040, 388}, 1, {404, 1040}, 1, {388, 404}, 1.5f, 1.3f);
+  RunBothTypes({1040, 388}, 1, {1040, 404}, 0, {388, 1});
+  RunBothTypes({388, 1040}, 0, {404, 1040}, 1, {1, 404});
+  // Staging needs vec4 rows: trans_a with M % 4 != 0 and !trans_b with N % 4 != 0
+  // take the direct-load path instead. K = 80 with 8 tiles passes the Xe3-LPG occupancy
+  // check, so only the alignment check sends these shapes to the direct path (with
+  // K = 1024, 6 or 8 tiles would be rejected by the occupancy check first).
+  RunBothTypes({80, 70}, 1, {80, 256}, 0, {256});
+  RunBothTypes({96, 80}, 0, {80, 194}, 0, {194});
+  // A 64x64 grid too small to fill the GPU (8 tiles, K > 256) keeps the direct
+  // tiling and its split-K.
+  RunBothTypes({256, 1024}, 0, {1024, 128}, 0, {128});
+}
+
+namespace {
+
+// The subgroup-matrix config the Gemm kernel requests, and the workgroup limits Dawn reports for
+// Xe3-LPG on D3D12. The 64x64 staged tiling needs 512 invocations and 18 KB of workgroup storage,
+// more than WebGPU's 16 KB default.
+constexpr webgpu::SubgroupMatrixConfig kGemmSubgroupMatrixConfig{
+    wgpu::SubgroupMatrixComponentType::F16, wgpu::SubgroupMatrixComponentType::F16, 8, 16, 16, 32, false};
+
+wgpu::Limits Xe3LpgWorkgroupLimits() {
+  wgpu::Limits limits{};
+  limits.maxComputeInvocationsPerWorkgroup = 1024;
+  limits.maxComputeWorkgroupSizeX = 1024;
+  limits.maxComputeWorkgroupStorageSize = 32768;
+  return limits;
+}
+
+// Runs an f16 Gemm that Xe3-LPG must give to the staged subgroup-matrix kernel. The tiling check
+// needs no device, so a selector or IsStagedTilingSupported change that moves the shape to another
+// path fails on every machine instead of the Gemm still passing on that other path.
+void RunStagedFp16(std::initializer_list<int64_t> a_dims, int64_t a_trans, std::initializer_list<int64_t> b_dims,
+                   int64_t b_trans, std::initializer_list<int64_t> c_dims, float alpha = 1.0f, float beta = 1.0f) {
+  ASSERT_TRUE(a_dims.size() == 2 && b_dims.size() == 2);
+  const int64_t* a = a_dims.begin();
+  const int64_t* b = b_dims.begin();
+  const auto M = static_cast<uint32_t>(a[a_trans ? 1 : 0]);
+  const auto K = static_cast<uint32_t>(a[a_trans ? 0 : 1]);
+  const auto N = static_cast<uint32_t>(b[b_trans ? 0 : 1]);
+  const auto tiling = webgpu::intel::SelectStagedTiling(webgpu::intel::gpu_arch::kXe3Lpg, M, N, K, /*batch=*/1);
+  ASSERT_TRUE(tiling.has_value()) << "the Xe3-LPG selector no longer picks the staged tiling";
+  ASSERT_TRUE(webgpu::IsStagedTilingSupported(Xe3LpgWorkgroupLimits(), kGemmSubgroupMatrixConfig, *tiling, M, N, K,
+                                              a_trans != 0, b_trans != 0));
+
+  // FP32 accumulation sends f16 Gemm past the subgroup-matrix kernel, so pin it off.
+  ConfigOptions options;
+  ASSERT_STATUS_OK(options.AddConfigEntry(webgpu::options::kEnableMatmulFp32Accumulation,
+                                          webgpu::options::kEnableMatmulFp32Accumulation_OFF));
+  RunTestTyped<MLFloat16>(a_dims, a_trans, b_dims, b_trans, c_dims, alpha, beta,
+                          WebGpuExecutionProviderWithOptions(options));
+}
+
+}  // namespace
+
+// Enabled counterpart of DISABLED_SubgroupMatrixStaged, small enough for every run. On Intel
+// Xe3-LPG these shapes take the staged 64x64 tiling (8 tiles with K <= 256 pass the occupancy
+// check), and K = 80 leaves a partial final slice of the 64-deep tile_k. Devices without the staged
+// kernel run another Gemm path, which must match the same reference.
+TEST(GemmSubgroupMatrixTest, StagedFp16) {
+  RunStagedFp16({128, 80}, 0, {80, 256}, 0, {256});
+  // Partial M and N tiles, and no C.
+  RunStagedFp16({100, 80}, 0, {80, 196}, 0, {});
+  RunStagedFp16({80, 100}, 1, {80, 196}, 0, {100, 1});
+  RunStagedFp16({100, 80}, 0, {196, 80}, 1, {1, 196});
+  RunStagedFp16({80, 100}, 1, {196, 80}, 1, {100, 196}, 1.5f, 1.3f);
 }
 
 }  // namespace test

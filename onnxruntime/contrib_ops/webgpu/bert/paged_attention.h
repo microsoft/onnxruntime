@@ -281,6 +281,9 @@ class PagedAttention final : public WebGpuKernel {
   int rotary_offset_;
   bool use_smooth_softmax_;
   bool has_explicit_scale_;
+  // Cache element types that explicit native k_cache_format / v_cache_format attributes require (0 when auto).
+  int32_t k_cache_format_type_ = 0;
+  int32_t v_cache_format_type_ = 0;
 };
 
 }  // namespace webgpu

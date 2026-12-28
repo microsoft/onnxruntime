@@ -70,6 +70,10 @@ stages:
         parameters:
           host_cpu_arch: ${{ parameters.BuildArch }}
 
+      - template: ../templates/setup-vcpkg-cache.yml
+        parameters:
+          key: '$(System.StageName)-${{ parameters.sln_platform }}-$(BuildConfig)'
+
       # need to set PROCESSOR_ARCHITECTURE so the x86 SDK is installed correctly
       - template: ../templates/setup-dotnet.yml
         parameters:
@@ -99,7 +103,7 @@ stages:
           displayName: 'Set build flags for WebGPU cross-compilation'
 
       - powershell: |
-          python tools\ci_build\build.py --build_dir $(Build.BinariesDirectory) ${{ parameters.BuildCommand }} $(BuildCommandExtra) --use_binskim_compliant_compile_flags --parallel --build --update --config $(BuildConfig) --msbuild_extra_options IncludeMobileTargets=false ${{ variables.build_py_lto_flag }}
+          python tools\ci_build\build.py --build_dir $(Build.BinariesDirectory) ${{ parameters.BuildCommand }} $(BuildCommandExtra) --use_vcpkg --use_vcpkg_ms_internal_asset_cache --use_binskim_compliant_compile_flags --parallel --build --update --config $(BuildConfig) --msbuild_extra_options IncludeMobileTargets=false ${{ variables.build_py_lto_flag }}
 
       - ${{ if notIn(parameters['sln_platform'], 'Win32', 'x64') }}:
         # Use cross-compiled protoc
@@ -124,34 +128,6 @@ stages:
           SourceFolder: '$(Build.BinariesDirectory)\$(BuildConfig)\$(BuildConfig)'
           Contents: 'DirectML.dll'
           TargetFolder: '$(Build.SourcesDirectory)\js\node\bin\napi-v6\win32\${{ parameters.sln_platform }}'
-      - powershell: |
-          $dxcZipUrl = "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.8.2502/dxc_2025_02_20.zip"
-          $dxcZipPath = "$(Build.BinariesDirectory)\dxc.zip"
-          $dxcExtractPath = "$(Build.BinariesDirectory)\dxc_extracted"
-          $targetArch = "${{ parameters.sln_platform }}"
-
-          # Download the DXC package
-          Write-Host "Downloading DXC release from $dxcZipUrl"
-          Invoke-WebRequest -Uri $dxcZipUrl -OutFile $dxcZipPath
-
-          # Create extraction directory
-          if (-not (Test-Path $dxcExtractPath)) {
-            New-Item -Path $dxcExtractPath -ItemType Directory -Force
-          }
-
-          # Extract the zip file
-          Write-Host "Extracting DXC package to $dxcExtractPath"
-          Expand-Archive -Path $dxcZipPath -DestinationPath $dxcExtractPath -Force
-
-          # Copy the necessary DLLs to the target directory
-          $sourcePath = Join-Path $dxcExtractPath "bin\$targetArch"
-          $targetPath = "$(Build.SourcesDirectory)\js\node\bin\napi-v6\win32\$targetArch"
-
-          Write-Host "Copying dxcompiler.dll from $sourcePath to $targetPath"
-          Copy-Item -Path "$sourcePath\dxcompiler.dll" -Destination $targetPath -Force
-
-          Write-Host "DXC DLL successfully copied to the target directory"
-        displayName: 'Download and Copy DXC Binaries'
       - template: ../templates/win-esrp-dll.yml
         parameters:
           FolderPath: '$(Build.SourcesDirectory)\js\node\bin\napi-v6\win32\${{ parameters.sln_platform }}'

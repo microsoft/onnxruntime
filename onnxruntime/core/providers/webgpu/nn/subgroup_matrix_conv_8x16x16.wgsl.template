@@ -1,9 +1,9 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-// Subgroup-matrix Conv kernel (F16), 8x16x16 shape: channels-last 2D convolution
-// as an implicit GEMM Y[MxN] = A[MxK] @ B[KxN] (+ optional bias), A the im2col of
-// the input (never materialized in global memory).
+// Subgroup-matrix Conv kernel (F16), 8x16x16 and 16x16x16 shapes: channels-last 2D
+// convolution as an implicit GEMM Y[MxN] = A[MxK] @ B[KxN] (+ optional bias), A the
+// im2col of the input (never materialized in global memory).
 //   M = out_h * out_w, K = kernel_h * kernel_w * Cin, N = Cout
 //
 // A: gathered per K-block into a_scratch (im2col rows are scattered, but
@@ -38,7 +38,7 @@
 #param vec_size
 #param b_is_hwio
 
-#use .getByOffset .setByOffset
+#use .getByOffset .subgroupMatrixLoad .setByOffset
 
 const kSgMatM: u32 = u32(sg_mat_m);              // Subgroup matrix M dimension (rows)
 const kSgMatN: u32 = u32(sg_mat_n);              // Subgroup matrix N dimension (columns)
@@ -246,43 +246,35 @@ $MAIN {
             // global_base_n above, the column offset, 4-byte aligned.
             let b_base = kb * kSgMatK * uniforms.N_b + global_base_n;
             var sg_mat_b0: subgroup_matrix_right<f16, sg_mat_n, sg_mat_k> =
-                subgroupMatrixLoad<subgroup_matrix_right<f16, sg_mat_n, sg_mat_k>, row_major>(
-                    &input_b, b_base + 0 * kSgMatN, uniforms.N_b);
+                input_b.subgroupMatrixLoad(subgroup_matrix_right, f16, sg_mat_n, sg_mat_k, row_major, b_base + 0 * kSgMatN, uniforms.N_b);
 #if sg_mat_count_n >= 2
             var sg_mat_b1: subgroup_matrix_right<f16, sg_mat_n, sg_mat_k> =
-                subgroupMatrixLoad<subgroup_matrix_right<f16, sg_mat_n, sg_mat_k>, row_major>(
-                    &input_b, b_base + 1 * kSgMatN, uniforms.N_b);
+                input_b.subgroupMatrixLoad(subgroup_matrix_right, f16, sg_mat_n, sg_mat_k, row_major, b_base + 1 * kSgMatN, uniforms.N_b);
 #endif
 #if sg_mat_count_n >= 3
             var sg_mat_b2: subgroup_matrix_right<f16, sg_mat_n, sg_mat_k> =
-                subgroupMatrixLoad<subgroup_matrix_right<f16, sg_mat_n, sg_mat_k>, row_major>(
-                    &input_b, b_base + 2 * kSgMatN, uniforms.N_b);
+                input_b.subgroupMatrixLoad(subgroup_matrix_right, f16, sg_mat_n, sg_mat_k, row_major, b_base + 2 * kSgMatN, uniforms.N_b);
 #endif
 #if sg_mat_count_n >= 4
             var sg_mat_b3: subgroup_matrix_right<f16, sg_mat_n, sg_mat_k> =
-                subgroupMatrixLoad<subgroup_matrix_right<f16, sg_mat_n, sg_mat_k>, row_major>(
-                    &input_b, b_base + 3 * kSgMatN, uniforms.N_b);
+                input_b.subgroupMatrixLoad(subgroup_matrix_right, f16, sg_mat_n, sg_mat_k, row_major, b_base + 3 * kSgMatN, uniforms.N_b);
 #endif
 #else
             // OHWI: B is column-major ([N, K], B[k, n] at n*K + k); load col-major, stride K.
             let b_base = global_base_n * uniforms.K + kb * kSgMatK;
             var sg_mat_b0: subgroup_matrix_right<f16, sg_mat_n, sg_mat_k> =
-                subgroupMatrixLoad<subgroup_matrix_right<f16, sg_mat_n, sg_mat_k>, col_major>(
-                    &input_b, b_base + 0 * kSgMatN * uniforms.K, uniforms.K);
+                input_b.subgroupMatrixLoad(subgroup_matrix_right, f16, sg_mat_n, sg_mat_k, col_major, b_base + 0 * kSgMatN * uniforms.K, uniforms.K);
 #if sg_mat_count_n >= 2
             var sg_mat_b1: subgroup_matrix_right<f16, sg_mat_n, sg_mat_k> =
-                subgroupMatrixLoad<subgroup_matrix_right<f16, sg_mat_n, sg_mat_k>, col_major>(
-                    &input_b, b_base + 1 * kSgMatN * uniforms.K, uniforms.K);
+                input_b.subgroupMatrixLoad(subgroup_matrix_right, f16, sg_mat_n, sg_mat_k, col_major, b_base + 1 * kSgMatN * uniforms.K, uniforms.K);
 #endif
 #if sg_mat_count_n >= 3
             var sg_mat_b2: subgroup_matrix_right<f16, sg_mat_n, sg_mat_k> =
-                subgroupMatrixLoad<subgroup_matrix_right<f16, sg_mat_n, sg_mat_k>, col_major>(
-                    &input_b, b_base + 2 * kSgMatN * uniforms.K, uniforms.K);
+                input_b.subgroupMatrixLoad(subgroup_matrix_right, f16, sg_mat_n, sg_mat_k, col_major, b_base + 2 * kSgMatN * uniforms.K, uniforms.K);
 #endif
 #if sg_mat_count_n >= 4
             var sg_mat_b3: subgroup_matrix_right<f16, sg_mat_n, sg_mat_k> =
-                subgroupMatrixLoad<subgroup_matrix_right<f16, sg_mat_n, sg_mat_k>, col_major>(
-                    &input_b, b_base + 3 * kSgMatN * uniforms.K, uniforms.K);
+                input_b.subgroupMatrixLoad(subgroup_matrix_right, f16, sg_mat_n, sg_mat_k, col_major, b_base + 3 * kSgMatN * uniforms.K, uniforms.K);
 #endif
 #endif
 

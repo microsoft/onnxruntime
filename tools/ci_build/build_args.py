@@ -160,7 +160,13 @@ def add_core_build_args(parser: argparse.ArgumentParser) -> None:
         "--build_apple_framework", action="store_true", help="Build a macOS/iOS framework for ONNXRuntime."
     )
     parser.add_argument("--enable_lto", action="store_true", help="Enable Link Time Optimization (LTO).")
-    parser.add_argument("--use_cache", action="store_true", help="Use ccache in CI")
+    parser.add_argument("--use_cache", action="store_true", help="Enable compiler caching in CI")
+    parser.add_argument(
+        "--cache_tool",
+        choices=("ccache", "sccache"),
+        default="ccache",
+        help="Compiler cache to use with --use_cache (default: ccache).",
+    )
     parser.add_argument(
         "--use_binskim_compliant_compile_flags",
         action="store_true",
@@ -435,6 +441,13 @@ def add_windows_specific_args(parser: argparse.ArgumentParser) -> None:
     """Adds arguments specific to Windows builds or Windows cross-compilation."""
     # Build tools / config
     parser.add_argument("--msvc_toolset", help="MSVC toolset version (e.g., 14.11). Must be >=14.40")
+    parser.add_argument(
+        "--use_clang_cl",
+        action="store_true",
+        help="Build with the LLVM clang-cl compiler instead of MSVC cl.exe. "
+        "Requires the Visual Studio generator and the 'C++ Clang Compiler for Windows' component. "
+        "Selects the 'ClangCL' platform toolset. clang-cl is MSVC-ABI compatible.",
+    )
     parser.add_argument("--windows_sdk_version", help="Windows SDK version (e.g., 10.0.19041.0).")
     parser.add_argument("--enable_msvc_static_runtime", action="store_true", help="Statically link MSVC runtimes.")
     parser.add_argument("--caller_framework", type=str, help="Name of the framework calling ONNX Runtime.")
@@ -676,6 +689,7 @@ def add_execution_provider_args(parser: argparse.ArgumentParser) -> None:
     # --- CPU ---
     cpu_group = parser.add_argument_group("CPU Execution Provider")
     cpu_group.add_argument("--no_sve", action="store_true", help="Disable building with SVE support.")
+    cpu_group.add_argument("--no_kleidiai", action="store_true", help="Disable KleidiAI CPU kernel integration.")
     # The following enables building ORT with NCHWc Neon ARM kernels.
     # At the time of writing, it is turned OFF by default because its performance relative to "regular" NCHW kernels
     # is not good at smaller thread counts. But its speed-up is non-negligible with higher thread counts on supporting
@@ -770,17 +784,6 @@ def add_execution_provider_args(parser: argparse.ArgumentParser) -> None:
     # --- Vitis-AI ---
     vitis_group = parser.add_argument_group("Vitis-AI Execution Provider (Xilinx)")
     vitis_group.add_argument("--use_vitisai", action="store_true", help="Enable Vitis-AI EP.")
-
-    # --- ACL (Arm Compute Library) ---
-    acl_group = parser.add_argument_group("[DEPRECATED] ACL Execution Provider")
-    acl_group.add_argument(
-        "--use_acl",
-        action="store_true",
-        help="Enable ACL EP (ARM architectures). The ACL EP is deprecated and will be removed in a future release.",
-    )
-    acl_group.add_argument("--acl_home", help="Path to ACL home directory.")
-    acl_group.add_argument("--acl_libs", help="Path to ACL libraries directory.")
-    acl_group.add_argument("--no_kleidiai", action="store_true", help="Disable KleidiAI integration (used with ACL).")
 
     # --- Qualcomm QMX Library ---
     qmx_group = parser.add_argument_group("QMX kernel library")
@@ -1079,9 +1082,6 @@ def parse_arguments() -> argparse.Namespace:
     if hasattr(args, "enable_cuda_nhwc_ops") and args.enable_cuda_nhwc_ops:
         warnings.warn("The argument '--enable_cuda_nhwc_ops' is deprecated and enabled by default.", FutureWarning)
 
-    if args.use_acl:
-        warnings.warn("The ACL EP is deprecated and will be removed in a future release.", FutureWarning)
-
     # Default behavior (update/build/test) if no action flags are specified
     # Determine if it's a cross-compiled build (approximated by checking common cross-compile flags)
     if not (args.update or args.build or args.test or args.clean or args.gen_doc):
@@ -1102,6 +1102,12 @@ def parse_arguments() -> argparse.Namespace:
     if is_windows():
         if getattr(args, "use_winml", False) and not getattr(args, "enable_wcos", False):
             parser.error("--use_winml requires --enable_wcos to be specified.")
+        # --use_clang_cl only selects the Visual Studio 'ClangCL' platform toolset; CMake validates the target.
+        if args.use_clang_cl:
+            if args.build_wasm or args.android:
+                parser.error("--use_clang_cl is only supported for native Windows builds.")
+            if not (args.cmake_generator or "").startswith("Visual Studio"):
+                parser.error("--use_clang_cl requires a Visual Studio CMake generator.")
         if hasattr(args, "msvc_toolset") and args.msvc_toolset:
             try:
                 # Extract major.minor version parts (e.g., "14.36")

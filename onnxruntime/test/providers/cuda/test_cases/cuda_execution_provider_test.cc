@@ -280,6 +280,25 @@ TEST(CudaProviderInfoTest, V2ProviderOptionsCarryMinNumRunsBeforeCudaGraphCaptur
   EXPECT_EQ(options.at(kMinNumRunsKey), "5");
 }
 
+TEST(CudaProviderInfoTest, ConvPlanCacheSize) {
+  constexpr const char* key = "conv_plan_cache_size";
+  EXPECT_EQ(CUDAExecutionProviderInfo{}.conv_plan_cache_size, 8);
+  EXPECT_EQ(OrtCUDAProviderOptionsV2{}.conv_plan_cache_size, 8);
+
+  const auto info = CUDAExecutionProviderInfo::FromProviderOptions({{key, "64"}});
+  EXPECT_EQ(info.conv_plan_cache_size, 64);
+  const auto options = CUDAExecutionProviderInfo::ToProviderOptions(info);
+  EXPECT_EQ(options.at(key), "64");
+  EXPECT_EQ(CUDAExecutionProviderInfo::FromProviderOptions(options).conv_plan_cache_size, 64);
+  auto v2_options = OrtCUDAProviderOptionsV2{};
+  v2_options.conv_plan_cache_size = 64;
+  EXPECT_EQ(CUDAExecutionProviderInfo::ToProviderOptions(v2_options).at(key), "64");
+  EXPECT_NE(std::hash<CUDAExecutionProviderInfo>{}(info), std::hash<CUDAExecutionProviderInfo>{}(CUDAExecutionProviderInfo{}));
+  for (const char* invalid : {"0", "-1", "many", "2147483648"}) {
+    EXPECT_THROW(CUDAExecutionProviderInfo::FromProviderOptions({{key, invalid}}), std::exception);
+  }
+}
+
 // The per-session device memory limit is the session config entry session.moe.offload.gpu_device_mem_limit. It is
 // not a provider option and not a member of the public OrtCUDAProviderOptionsV2, so the provider-option parser must
 // reject it instead of silently dropping it, and neither serializer may emit it.

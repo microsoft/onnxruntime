@@ -8,8 +8,7 @@
 // The scalar kernel in dispatcher.h is instruction-issue bound on the decode projections (ncu on the Qwen3.8 INT8
 // in_proj, H200: ~11 thread instructions and an FMA pipe at 62% for ~30% of the DRAM bandwidth), because every weight
 // is converted, scaled, repacked and multiplied once per activation row. Here the weights are the mma A operand and the
-// (up to 8) activation rows the B operand, so a weight costs one FMA-pipe instruction of dequantization plus its share
-// of the mma, independent of the row count.
+// (up to 8) activation rows the B operand, so each weight is dequantized once and reused across rows in the MMA.
 //
 // Mapping (per warp and 64-wide K tile; mma m16n8k16, so four mma per tile per 16 columns):
 //   * A rows 0..15 are the 16 real columns of a column tile. Lane (g, t) owns columns g (row g) and g + 8 (row g + 8).
@@ -23,10 +22,10 @@
 //
 // Dequantization. The stored byte is q = value + 128. Placed alone in a bf16 lane, the bits 0x00qq are exactly
 // q * 2^-133 (bf16 subnormals continue linearly into the first normal binade, so this holds for all 0 <= q <= 255).
-// One fma.rn.bf16x2 with 2^126 and -1 turns them into (q - 128) / 128, and a mul.rn.bf16x2 by 128 produces the exact
-// bf16 integer (q - 128) for every code, independent of the scale. A second mul.rn.bf16x2 by the group scale gives the
-// same single bf16 rounding of (q - 128) * scale that the scalar kernel and the CUTLASS path apply across the entire
-// finite bf16 scale range (including subnormal scales down to 2^-133), with no post-accumulation unscaling.
+// One fma.rn.bf16x2 with 2^126 and -1 turns them into the exact (q - 128) / 128. For |scale| < 2^121, multiply
+// the scale by 128 once per group scale, exactly even for subnormals, then multiply by the centered codes.
+// Otherwise retain the original scale and multiply the centered codes by 128 first to avoid pre-scaling overflow.
+// Both orders round (q - 128) * scale to bf16 once, with no post-accumulation unscaling.
 
 #pragma once
 
@@ -97,11 +96,20 @@ constexpr uint32_t kCodeScale = 0x7E807E80u;
 constexpr uint32_t kMinusOne = 0xBF80BF80u;
 constexpr uint32_t kScale128 = 0x43004300u;
 
-// bf16x2 {(q_lo - 128) * scale, (q_hi - 128) * scale} for bytes {q_lo, q_hi} of the lanes of `bytes` (the two bytes
-// are already placed in the low byte of each 16-bit lane) and the scale duplicated into both lanes.
-__device__ __forceinline__ uint32_t Dequant(uint32_t bytes, uint32_t scale) {
-  const uint32_t centered = Bf16x2Mul(Bf16x2Fma(bytes, kCodeScale, kMinusOne), kScale128);
-  return Bf16x2Mul(centered, scale);
+struct DequantScale {
+  uint32_t value;
+  bool unscaled;
+};
+
+__device__ __forceinline__ DequantScale PrepareDequantScale(uint32_t scale) {
+  const bool unscaled = (scale & 0x7FFFu) >= 0x7C00u;  // |scale| >= 2^121 or non-finite.
+  const uint32_t pair = __byte_perm(scale, scale, 0x1010);
+  return {unscaled ? pair : Bf16x2Mul(pair, kScale128), unscaled};
+}
+
+__device__ __forceinline__ uint32_t Dequant(uint32_t bytes, const DequantScale& scale) {
+  const uint32_t centered = Bf16x2Fma(bytes, kCodeScale, kMinusOne);
+  return Bf16x2Mul(scale.unscaled ? Bf16x2Mul(centered, kScale128) : centered, scale.value);
 }
 
 template <int ColTiles>
@@ -136,15 +144,9 @@ __global__ void __launch_bounds__(KWarps * 32, MinBlocks)
   // An interleaved row holds the two real columns of a pair (k bytes each); inside a 64-wide K tile the two columns are
   // consecutive 64-byte segments, and a segment is four 16-byte chunks.
   const int64_t row_bytes = 2 * static_cast<int64_t>(k);
-  const uint8_t* wp[ColTiles][2];
-  const __nv_bfloat16* sp[ColTiles];
-#pragma unroll
-  for (int ct = 0; ct < ColTiles; ++ct) {
-    const int64_t pair = (col0 >> 1) + ct * 8 + (g >> 1);
-    wp[ct][0] = weight + pair * row_bytes + (g & 1) * 64 + t * 16 + warp * 128;
-    wp[ct][1] = wp[ct][0] + 4 * row_bytes;
-    sp[ct] = scales + col0 + ct * kMmaColumns + g;
-  }
+  const uint8_t* w_base =
+      weight + ((col0 >> 1) + (g >> 1)) * row_bytes + (g & 1) * 64 + t * 16 + warp * 128;
+  const __nv_bfloat16* s_base = scales + col0 + g;
   const bool act_valid = g < m;
   const __nv_bfloat16* ap = act + static_cast<int64_t>(g) * k + warp * kTileK + t * 16;
 
@@ -152,10 +154,12 @@ __global__ void __launch_bounds__(KWarps * 32, MinBlocks)
 
   auto load = [&](Stage<ColTiles>& s, int i) {
     const int tile = warp + i * KWarps;
+    const uint8_t* w_tile = w_base + static_cast<int64_t>(i) * (KWarps * 128);
 #pragma unroll
     for (int ct = 0; ct < ColTiles; ++ct) {
-      s.w[ct][0] = LoadWeights(wp[ct][0] + static_cast<int64_t>(i) * (KWarps * 128));
-      s.w[ct][1] = LoadWeights(wp[ct][1] + static_cast<int64_t>(i) * (KWarps * 128));
+      const uint8_t* w_ct = w_tile + static_cast<int64_t>(ct * 8) * row_bytes;
+      s.w[ct][0] = LoadWeights(w_ct);
+      s.w[ct][1] = LoadWeights(w_ct + 4 * row_bytes);
     }
     if (act_valid) {
       s.a[0] = LoadActivations(ap + static_cast<int64_t>(i) * (KWarps * kTileK));
@@ -165,10 +169,11 @@ __global__ void __launch_bounds__(KWarps * 32, MinBlocks)
       s.a[1] = make_uint4(0, 0, 0, 0);
     }
     const int64_t group_row = static_cast<int64_t>((tile * kTileK + t * 16) / GroupSize) * n;
+    const __nv_bfloat16* s_row = s_base + group_row;
 #pragma unroll
     for (int ct = 0; ct < ColTiles; ++ct) {
-      s.s[ct][0] = LoadScale(sp[ct] + group_row);
-      s.s[ct][1] = LoadScale(sp[ct] + group_row + 8);
+      s.s[ct][0] = LoadScale(s_row + ct * kMmaColumns);
+      s.s[ct][1] = LoadScale(s_row + ct * kMmaColumns + 8);
     }
   };
 
@@ -189,8 +194,7 @@ __global__ void __launch_bounds__(KWarps * 32, MinBlocks)
     const uint32_t b1[4] = {s.a[1].x, s.a[1].y, s.a[1].z, s.a[1].w};
 #pragma unroll
     for (int ct = 0; ct < ColTiles; ++ct) {
-      const uint32_t sc[2] = {__byte_perm(s.s[ct][0], s.s[ct][0], 0x1010),
-                              __byte_perm(s.s[ct][1], s.s[ct][1], 0x1010)};
+      const DequantScale sc[2] = {PrepareDequantScale(s.s[ct][0]), PrepareDequantScale(s.s[ct][1])};
       const uint32_t wl[4] = {s.w[ct][0].x, s.w[ct][0].y, s.w[ct][0].z, s.w[ct][0].w};
       const uint32_t wh[4] = {s.w[ct][1].x, s.w[ct][1].y, s.w[ct][1].z, s.w[ct][1].w};
 #pragma unroll
@@ -281,21 +285,19 @@ struct LaunchConfig {
 // Picks the launch configuration from the grid size (n / 16 blocks). The kernel is DRAM-latency bound at decode batch
 // sizes: a second, partly filled wave costs a full block latency, and too few warps per SM leave the memory system
 // idle. So the configuration with the fewest blocks per SM that still holds the whole grid in one wave is used (more
-// warps and deeper loads per SM the smaller the grid). Grids beyond one wave of the widest configuration take
-// whichever of the two narrow configurations needs fewer waves (the 7-block one on a tie). MinBlocks is the
-// occupancy that ptxas reaches for each configuration without spills (checked with -Xptxas -v: 112, 72, 66 and 64
-// registers).
-// H200 (132 SMs), K = 2560 .. 6144, M = 8: N <= 4224 uses 8 warps with depth 4, N <= 6336 8 warps with depth 2,
-// N <= 14784 4 warps with 7 blocks and N <= 16896 4 warps with 8 blocks. Within each window the pick is within about
-// 5% of the best of the four configurations; the legacy scalar kernel is 1.3 - 2.0x slower.
+// warps and deeper loads per SM the smaller the grid):
+//   blocks <= 2 * SMs: 8 warps, depth 4, 2 blocks/SM;  <= 3 * SMs: 8 warps, depth 2, 3 blocks/SM;
+//   <= 4 * SMs: 8 warps, depth 2, 4 blocks/SM;  <= 7 * SMs: 4 warps, 1 col tile, depth 2, 7 blocks/SM (avoids
+//   fractional-wave SM imbalance when N/32 sits near ~2.2-3.5 blocks/SM, e.g. Qwen4 GDN qkvz on 170-SM GPUs).
+// Beyond that, a 4-warp kernel covering two column tiles per block (5 blocks/SM) is used when N is a multiple of 32 and
+// the single-column-tile grid would launch at least 32 blocks per SM (e.g. LM head). Remaining grids use the
+// single-column-tile 4-warp kernel at 8 blocks/SM. MinBlocks sets the occupancy target for the launch bounds.
+// H200 (132 SMs), K = 2560 .. 6144, M = 8: the picks stay within about 5% of the best of the candidate
+// configurations; the legacy scalar kernel is 1.3 - 2.0x slower.
 template <int GroupSize>
 inline LaunchConfig LaunchInt8TcGemvAuto(const __nv_bfloat16* act, const uint8_t* weight, const __nv_bfloat16* scales,
                                          __nv_bfloat16* out, int m, int n, int k, int sm_count, cudaStream_t stream) {
   const int64_t blocks = n / kMmaColumns;
-  auto waves = [&](int blocks_per_sm) {
-    const int64_t slots = static_cast<int64_t>(sm_count) * blocks_per_sm;
-    return (blocks + slots - 1) / slots;
-  };
   if (blocks <= 2 * sm_count) {
     if (!LaunchInt8TcGemv<8, 1, GroupSize, 4, 2>(act, weight, scales, out, m, n, k, stream)) return {0, 0, 0};
     return {8, 4, 2};
@@ -304,9 +306,17 @@ inline LaunchConfig LaunchInt8TcGemvAuto(const __nv_bfloat16* act, const uint8_t
     if (!LaunchInt8TcGemv<8, 1, GroupSize, 2, 3>(act, weight, scales, out, m, n, k, stream)) return {0, 0, 0};
     return {8, 2, 3};
   }
-  if (blocks <= 7 * sm_count || waves(7) <= waves(8)) {
+  if (blocks <= 4 * sm_count) {
+    if (!LaunchInt8TcGemv<8, 1, GroupSize, 2, 4>(act, weight, scales, out, m, n, k, stream)) return {0, 0, 0};
+    return {8, 2, 4};
+  }
+  if (blocks <= 7 * sm_count) {
     if (!LaunchInt8TcGemv<4, 1, GroupSize, 2, 7>(act, weight, scales, out, m, n, k, stream)) return {0, 0, 0};
     return {4, 2, 7};
+  }
+  if ((n % (2 * kMmaColumns)) == 0 && blocks >= 32 * sm_count) {
+    if (!LaunchInt8TcGemv<4, 2, GroupSize, 2, 5>(act, weight, scales, out, m, n, k, stream)) return {0, 0, 0};
+    return {4, 2, 5};
   }
   if (!LaunchInt8TcGemv<4, 1, GroupSize, 2, 8>(act, weight, scales, out, m, n, k, stream)) return {0, 0, 0};
   return {4, 2, 8};

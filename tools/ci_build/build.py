@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import platform
@@ -30,6 +31,7 @@ REPO_DIR = os.path.normpath(os.path.join(SCRIPT_DIR, "..", ".."))
 sys.path.insert(0, os.path.join(REPO_DIR, "tools", "python"))
 import util.android as android  # noqa: E402
 from build_args import parse_arguments  # noqa: E402
+from build_tool_info import get_tool_info  # noqa: E402
 from util import (  # noqa: E402
     generate_android_triplets,
     generate_linux_triplets,
@@ -43,7 +45,6 @@ from util import (  # noqa: E402
     parse_qnn_version_from_sdk_yaml,
     run,
 )
-from vcpkg_tool_info import get_vcpkg_release_tag  # noqa: E402
 
 log = get_logger("build")
 
@@ -190,8 +191,6 @@ def setup_test_data(source_onnx_model_dir, dest_model_dir_name, build_dir, confi
 def use_dev_mode(args):
     if args.compile_no_warning_as_error:
         return False
-    if args.use_acl:
-        return False
     if is_macOS() and (args.ios or args.visionos or args.tvos):
         return False
     if args.use_qnn:
@@ -237,8 +236,6 @@ def number_of_flash_nvcc_threads(args):
 def generate_vcpkg_install_options(build_dir, args):
     # NOTE: each option string should not contain any whitespace.
     vcpkg_install_options = ["--x-feature=tests"]
-    if args.use_acl:
-        vcpkg_install_options.append("--x-feature=acl-ep")
     if args.use_azure:
         vcpkg_install_options.append("--x-feature=azure-ep")
     if args.use_cann:
@@ -397,6 +394,21 @@ def _get_vctools_install_dir(args):
     return None
 
 
+def get_visual_studio_toolset(args, host_arch):
+    """Return the CMake -T value for the Visual Studio generator."""
+    # ClangCL selects the Visual Studio LLVM/clang-cl platform toolset; clang-cl uses the MSVC runtime and
+    # libraries of the selected MSVC tools version.
+    toolset = "ClangCL," if args.use_clang_cl else ""
+    toolset += "host=" + host_arch
+    if args.msvc_toolset:
+        toolset += ",version=" + args.msvc_toolset
+    if args.use_cuda and args.cuda_version:
+        toolset += ",cuda=" + args.cuda_version
+    elif args.use_cuda and args.cuda_home:
+        toolset += ",cuda=" + args.cuda_home
+    return toolset
+
+
 def get_msvc_spectre_lib_dir(args):
     """Return the directory that holds the MSVC Spectre-mitigated CRT/STL static libraries for the
     target architecture, or None if it cannot be located.
@@ -462,8 +474,6 @@ def generate_build_tree(
     nccl_home,
     tensorrt_home,
     migraphx_home,
-    acl_home,
-    acl_libs,
     qnn_home,
     snpe_root,
     cann_home,
@@ -597,7 +607,6 @@ def generate_build_tree(
         + ("ON" if args.enable_session_threadpool_callbacks else "OFF"),
         "-Donnxruntime_BUILD_MS_EXPERIMENTAL_OPS=" + ("ON" if args.ms_experimental else "OFF"),
         "-Donnxruntime_ENABLE_LTO=" + ("ON" if args.enable_lto else "OFF"),
-        "-Donnxruntime_USE_ACL=" + ("ON" if args.use_acl else "OFF"),
         "-Donnxruntime_USE_JSEP=" + ("ON" if args.use_jsep else "OFF"),
         "-Donnxruntime_USE_WEBGPU=" + ("ON" if args.use_webgpu else "OFF"),
         # The WebGPU EP library kind selects these. Emit them unconditionally, including the OFF case, so that
@@ -691,7 +700,7 @@ def generate_build_tree(
                         "git",
                         "clone",
                         "-b",
-                        get_vcpkg_release_tag(),
+                        get_tool_info("vcpkg").version,
                         "https://github.com/microsoft/vcpkg.git",
                         "--recursive",
                     ],
@@ -836,10 +845,10 @@ def generate_build_tree(
     if args.use_cache:
         cmake_args.append("-Donnxruntime_BUILD_CACHE=ON")
         if not (is_windows() and args.cmake_generator != "Ninja"):
-            cmake_args.append("-DCMAKE_CXX_COMPILER_LAUNCHER=ccache")
-            cmake_args.append("-DCMAKE_C_COMPILER_LAUNCHER=ccache")
+            cmake_args.append(f"-DCMAKE_CXX_COMPILER_LAUNCHER={args.cache_tool}")
+            cmake_args.append(f"-DCMAKE_C_COMPILER_LAUNCHER={args.cache_tool}")
             if args.use_cuda:
-                cmake_args.append("-DCMAKE_CUDA_COMPILER_LAUNCHER=ccache")
+                cmake_args.append(f"-DCMAKE_CUDA_COMPILER_LAUNCHER={args.cache_tool}")
     if args.external_graph_transformer_path:
         cmake_args.append("-Donnxruntime_EXTERNAL_TRANSFORMER_SRC_PATH=" + args.external_graph_transformer_path)
 
@@ -897,12 +906,6 @@ def generate_build_tree(
                 add_default_definition(cmake_extra_defines, "protobuf_MSVC_STATIC_RUNTIME", "OFF")
                 add_default_definition(cmake_extra_defines, "ABSL_MSVC_STATIC_RUNTIME", "OFF")
                 add_default_definition(cmake_extra_defines, "gtest_force_shared_crt", "ON")
-
-    if acl_home and os.path.exists(acl_home):
-        cmake_args += ["-Donnxruntime_ACL_HOME=" + acl_home]
-
-    if acl_libs and os.path.exists(acl_libs):
-        cmake_args += ["-Donnxruntime_ACL_LIBS=" + acl_libs]
 
     if nccl_home and os.path.exists(nccl_home):
         cmake_args += ["-Donnxruntime_NCCL_HOME=" + nccl_home]
@@ -1281,6 +1284,7 @@ def generate_build_tree(
         cxxflags = None
         ldflags = None
         nvcc_flags = []
+        use_msvc_spectre_runtime = False
         if is_windows() and not args.android and not args.build_wasm:
             njobs = number_of_parallel_jobs(args)
             if args.use_cuda:
@@ -1308,23 +1312,28 @@ def generate_build_tree(
                 ldflags = ["/profile", "/DYNAMICBASE"]
                 # Address Sanitizer libs do not have a Qspectre version. So they two cannot be both enabled.
                 if not args.enable_address_sanitizer:
-                    cflags += ["/Qspectre"]
-                    # /Qspectre only mitigates ONNX Runtime's own object files. The prebuilt MSVC
-                    # CRT/STL static libraries (libcmt.lib, libcpmt.lib, libvcruntime.lib) that are
-                    # linked into the binaries also have to be the Spectre-mitigated variants,
-                    # otherwise BinSkim BA2024 (EnableSpectreMitigations) still fails. Prepend the
-                    # Spectre lib directory to the linker search path so those libraries are
-                    # resolved ahead of the default (non-mitigated) CRT libraries.
-                    spectre_lib_dir = get_msvc_spectre_lib_dir(args)
-                    if spectre_lib_dir is not None:
-                        ldflags = [f'/LIBPATH:"{spectre_lib_dir}"', *ldflags]
+                    if args.use_clang_cl:
+                        # clang-cl does not implement /Qspectre. CMake links the Spectre-mitigated MSVC runtime
+                        # libraries from the MSVC tools that the generated projects use.
+                        use_msvc_spectre_runtime = True
                     else:
-                        log.warning(
-                            "Could not locate the MSVC Spectre-mitigated CRT/STL libraries. The "
-                            "resulting binaries may fail BinSkim BA2024 (EnableSpectreMitigations). "
-                            "Install the 'C++ Spectre-mitigated libs' component from the Visual "
-                            "Studio installer and build from a Developer Command Prompt."
-                        )
+                        cflags += ["/Qspectre"]
+                        # /Qspectre only mitigates ONNX Runtime's own object files. The prebuilt MSVC
+                        # CRT/STL static libraries (libcmt.lib, libcpmt.lib, libvcruntime.lib) that are
+                        # linked into the binaries also have to be the Spectre-mitigated variants,
+                        # otherwise BinSkim BA2024 (EnableSpectreMitigations) still fails. Prepend the
+                        # Spectre lib directory to the linker search path so those libraries are
+                        # resolved ahead of the default (non-mitigated) CRT libraries.
+                        spectre_lib_dir = get_msvc_spectre_lib_dir(args)
+                        if spectre_lib_dir is not None:
+                            ldflags = [f'/LIBPATH:"{spectre_lib_dir}"', *ldflags]
+                        else:
+                            log.warning(
+                                "Could not locate the MSVC Spectre-mitigated CRT/STL libraries. The "
+                                "resulting binaries may fail BinSkim BA2024 (EnableSpectreMitigations). "
+                                "Install the 'C++ Spectre-mitigated libs' component from the Visual "
+                                "Studio installer and build from a Developer Command Prompt."
+                            )
                 if config == "Release":
                     cflags += ["/O2", "/Ob2", "/DNDEBUG"]
                 elif config == "RelWithDebInfo":
@@ -1416,6 +1425,9 @@ def generate_build_tree(
                 "-DCMAKE_C_FLAGS={}".format(" ".join(cflags)),
                 "-DCMAKE_CXX_FLAGS={}".format(" ".join(cxxflags)),
             ]
+        if is_windows():
+            # Always set the value so a reconfigure does not keep a value cached by an earlier configuration.
+            temp_cmake_args += [f"-Donnxruntime_USE_MSVC_SPECTRE_RUNTIME={'ON' if use_msvc_spectre_runtime else 'OFF'}"]
         if nvcc_flags is not None and len(nvcc_flags) != 0:
             temp_cmake_args += ["-DCMAKE_CUDA_FLAGS_INIT={}".format(" ".join(nvcc_flags))]
         if ldflags is not None and len(ldflags) != 0:
@@ -1638,7 +1650,7 @@ def setup_migraphx_vars(args):
 
 
 def setup_dml_build(args, cmake_path, build_dir, configs):
-    if not args.use_dml:
+    if not args.use_dml or not (args.update or args.build):
         return
 
     if args.dml_path:
@@ -1967,6 +1979,15 @@ def run_onnxruntime_tests(args, source_dir, ctest_path, build_dir, configs):
             )
 
             if not args.disable_contrib_ops:
+                log.info("Testing KV cache format graph variants")
+                run_subprocess(
+                    [sys.executable, "onnxruntime_test_python_kv_cache_format_variant.py"],
+                    cwd=cwd,
+                    dll_path=dll_path,
+                    python_path=python_path,
+                )
+
+            if not args.disable_contrib_ops:
                 log.info("Testing QMoE expert distribution analysis")
                 run_subprocess(
                     [
@@ -1989,6 +2010,9 @@ def run_onnxruntime_tests(args, source_dir, ctest_path, build_dir, configs):
 
             log.info("Testing AutoEP feature")
             run_subprocess([sys.executable, "onnxruntime_test_python_autoep.py"], cwd=cwd, dll_path=dll_path)
+
+            log.info("Testing Python Model Package API")
+            run_subprocess([sys.executable, "onnxruntime_test_python_model_package.py"], cwd=cwd, dll_path=dll_path)
 
             if not args.disable_contrib_ops:
                 run_subprocess([sys.executable, "onnxruntime_test_python_sparse_matmul.py"], cwd=cwd, dll_path=dll_path)
@@ -2126,6 +2150,9 @@ def run_onnxruntime_tests(args, source_dir, ctest_path, build_dir, configs):
                     run_subprocess(
                         [sys.executable, "onnxruntime_test_python_compile_api.py"], cwd=cwd, dll_path=dll_path
                     )
+                    run_subprocess(
+                        [sys.executable, "onnxruntime_test_python_encrypted_ep_context.py"], cwd=cwd, dll_path=dll_path
+                    )
 
                 if not args.skip_onnx_tests:
                     run_subprocess([os.path.join(cwd, "onnx_test_runner"), "test_models"], cwd=cwd)
@@ -2190,7 +2217,6 @@ def build_python_wheel(
     use_tensorrt,
     use_openvino,
     use_vitisai,
-    use_acl,
     use_dml,
     use_webgpu,
     use_cann,
@@ -2238,8 +2264,6 @@ def build_python_wheel(
             args.append("--use_dnnl")
         elif use_vitisai:
             args.append("--use_vitisai")
-        elif use_acl:
-            args.append("--use_acl")
         elif use_dml:
             args.append("--wheel_name_suffix=directml")
         elif use_webgpu:
@@ -2469,13 +2493,35 @@ def run_csharp_tests(
         run_subprocess(cmd_args, cwd=csharp_source_dir)
 
 
-def generate_documentation(source_dir, build_dir, configs, validate):
+def generate_documentation(source_dir, build_dir, configs, validate, use_webgpu=None):
+    if use_webgpu and use_webgpu != "shared_lib":
+        raise BuildError("WebGPU documentation generation requires --use_webgpu shared_lib.")
+
     # Randomly choose one build config
     config = next(iter(configs))
     cwd = get_config_build_dir(build_dir, config)
     if is_windows():
         cwd = os.path.join(cwd, config)
 
+    providers = ["CPU", "CUDA", "DML"]
+    plugin_args = []
+    if use_webgpu:
+        library_name = (
+            "onnxruntime_providers_webgpu.dll"
+            if is_windows()
+            else "libonnxruntime_providers_webgpu.dylib"
+            if is_macOS()
+            else "libonnxruntime_providers_webgpu.so"
+        )
+        library_path = os.path.abspath(os.path.join(cwd, library_name))
+        if not os.path.isfile(library_path):
+            raise BuildError(f"WebGPU documentation requires the built plugin library: {library_path}")
+        providers.append("WebGPU")
+        plugin_args = ["--plugin-ep", f"WebGpuExecutionProvider:{library_path}"]
+
+    artifact_dir = (Path(cwd) / "generated-docs").resolve()
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    metadata_path = artifact_dir / "generation-metadata.json"
     contrib_op_doc_path = os.path.join(source_dir, "docs", "ContribOperators.md")
     opkernel_doc_path = os.path.join(source_dir, "docs", "OperatorKernels.md")
     shutil.copy(os.path.join(source_dir, "tools", "python", "gen_contrib_doc.py"), cwd)
@@ -2485,21 +2531,36 @@ def generate_documentation(source_dir, build_dir, configs, validate):
         [sys.executable, "gen_contrib_doc.py", "--output_path", contrib_op_doc_path, "--domains", "com.microsoft"],
         cwd=cwd,
     )
-    # we currently limit the documentation created by a build to a subset of EP's.
-    # Run get_opkernel_doc.py directly if you need/want documentation from other EPs that are enabled in the build.
+    # Other enabled EPs can be documented by running gen_opkernel_doc.py directly.
     run_subprocess(
         [
             sys.executable,
             "gen_opkernel_doc.py",
             "--output_path",
             opkernel_doc_path,
+            "--metadata_path",
+            str(metadata_path),
             "--providers",
-            "CPU",
-            "CUDA",
-            "DML",
+            *providers,
+            *plugin_args,
         ],
         cwd=cwd,
     )
+
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    metadata["source_commit"] = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source_dir).decode().strip()
+    metadata["build_configuration"] = config
+    metadata["documents"] = {}
+    for doc_path in (opkernel_doc_path, contrib_op_doc_path):
+        document = Path(doc_path)
+        shutil.copy(document, artifact_dir / document.name)
+        metadata["documents"][document.name] = hashlib.sha256(document.read_bytes()).hexdigest()
+    metadata_path.write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    # Signal readiness before validation so stale, but successfully generated, docs are still uploaded.
+    if github_output := os.environ.get("GITHUB_OUTPUT"):
+        with open(github_output, "a", encoding="utf-8") as output:
+            output.write("documentation_generated=true\n")
 
     if validate:
         try:
@@ -2519,7 +2580,7 @@ def generate_documentation(source_dir, build_dir, configs, validate):
                     )
                     log.debug("diff:\n" + diff)  # noqa: G003
 
-            diff_file(opkernel_doc_path, " with CPU, CUDA and DML execution providers enabled")
+            diff_file(opkernel_doc_path, f" with {', '.join(providers)} execution providers enabled")
             diff_file(contrib_op_doc_path)
 
             if have_diff:
@@ -2644,9 +2705,6 @@ def main():
 
     snpe_root = args.snpe_root
 
-    acl_home = args.acl_home
-    acl_libs = args.acl_libs
-
     qnn_home = ""
     if args.use_qnn:
         qnn_home = args.qnn_home
@@ -2711,6 +2769,9 @@ def main():
                     cmake_extra_args = ["-A", "ARM64EC"]
                     if args.buildasx:
                         cmake_extra_args += ["-D", "BUILD_AS_ARM64X=ARM64EC"]
+                if args.use_clang_cl:
+                    # Forward the toolset so configuration rejects the unsupported target instead of using cl.exe.
+                    cmake_extra_args += ["-T", "ClangCL"]
                 cmake_extra_args += ["-G", args.cmake_generator]
                 # Cannot test on host build machine for cross-compiled
                 # builds (Override any user-defined behavior for test if any)
@@ -2732,14 +2793,7 @@ def main():
                     host_arch = "ARM64"
                 else:
                     raise BuildError("unknown python arch")
-                if args.msvc_toolset:
-                    toolset = "host=" + host_arch + ",version=" + args.msvc_toolset
-                else:
-                    toolset = "host=" + host_arch
-                if args.use_cuda and args.cuda_version:
-                    toolset += ",cuda=" + args.cuda_version
-                elif args.use_cuda and args.cuda_home:
-                    toolset += ",cuda=" + args.cuda_home
+                toolset = get_visual_studio_toolset(args, host_arch)
                 if args.windows_sdk_version:
                     target_arch += ",version=" + args.windows_sdk_version
                 cmake_extra_args = ["-A", target_arch, "-T", toolset, "-G", args.cmake_generator]
@@ -2790,8 +2844,6 @@ def main():
             nccl_home,
             tensorrt_home,
             migraphx_home,
-            acl_home,
-            acl_libs,
             qnn_home,
             snpe_root,
             cann_home,
@@ -2852,7 +2904,6 @@ def main():
                 args.use_tensorrt,
                 args.use_openvino,
                 args.use_vitisai,
-                args.use_acl,
                 args.use_dml,
                 args.use_webgpu,
                 args.use_cann,
@@ -2905,7 +2956,7 @@ def main():
         else:
             # assumes build has occurred for easier use in CI where we don't always build via build.py and need to run
             # documentation generation as a separate task post-build
-            generate_documentation(source_dir, build_dir, configs, args.gen_doc == "validate")
+            generate_documentation(source_dir, build_dir, configs, args.gen_doc == "validate", args.use_webgpu)
 
     log.info("Build complete")
 

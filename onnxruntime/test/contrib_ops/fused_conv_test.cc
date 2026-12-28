@@ -4,6 +4,7 @@
 #include "gtest/gtest.h"
 
 #include <array>
+#include <limits>
 
 #include "core/common/narrow.h"
 #include "core/framework/kernel_registry.h"
@@ -546,6 +547,62 @@ TEST(FusedConvTest, Cpu_NhwcDepthwiseConv2D_SymmetricPadding) {
 #endif
 }
 
+TEST(FusedConvTest, Cpu_NhwcDepthwiseConv2D_QuietNaNBias) {
+#if !defined(MLAS_TARGET_ARM64)
+  GTEST_SKIP() << "Float NHWC depthwise fast-path requires Arm64.";
+#else
+  constexpr int64_t height = 8;
+  constexpr int64_t width = 8;
+  constexpr int64_t channels = 8;
+  const vector<int64_t> input_shape = {1, height, width, channels};
+  const vector<int64_t> weight_shape = {channels, 1, 3, 3};
+  const vector<int64_t> pads = {1, 1, 1, 1};
+  const vector<int64_t> strides = {1, 1};
+
+  if (!HasFloatNhwcNoTransposeSupport(input_shape, weight_shape, pads, strides, channels)) {
+    GTEST_SKIP() << "Float NHWC depthwise fast-path is not available on this configuration.";
+  }
+
+  vector<float> input(height * width * channels);
+  vector<float> weights(channels * 3 * 3, 0.0f);
+  vector<float> bias(channels);
+  vector<float> expected_output(input.size());
+  bias[0] = std::numeric_limits<float>::quiet_NaN();
+  for (int64_t channel = 1; channel < channels; ++channel) {
+    bias[channel] = static_cast<float>(channel);
+  }
+
+  for (int64_t channel = 0; channel < channels; ++channel) {
+    const float weight = static_cast<float>(channel + 2);
+    weights[channel * 9 + 4] = weight;
+    for (int64_t pixel = 0; pixel < height * width; ++pixel) {
+      const size_t index = narrow<size_t>(pixel * channels + channel);
+      input[index] = static_cast<float>(pixel + channel + 1);
+      expected_output[index] = input[index] * weight + bias[channel];
+    }
+  }
+
+  const auto run_test = [&](bool bias_is_initializer) {
+    OpTester test("NhwcFusedConv", 1, onnxruntime::kMSDomain);
+    test.AddAttribute("group", channels);
+    test.AddAttribute("kernel_shape", vector<int64_t>{3, 3});
+    test.AddAttribute("pads", pads);
+    test.AddAttribute("strides", strides);
+    test.AddInput<float>("X", input_shape, input);
+    test.AddInput<float>("W", weight_shape, weights, true);
+    test.AddInput<float>("B", {channels}, bias, bias_is_initializer);
+    test.AddOutput<float>("Y", input_shape, expected_output);
+
+    std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+    execution_providers.push_back(DefaultCpuExecutionProvider());
+    test.ConfigEps(std::move(execution_providers)).RunWithConfig();
+  };
+
+  run_test(true);
+  run_test(false);
+#endif
+}
+
 TEST(FusedConvTest, Cpu_NhwcDepthwiseConv2D_Relu_NegativePreActivation) {
 #if !defined(MLAS_TARGET_ARM64)
   GTEST_SKIP() << "Float NHWC depthwise fast-path requires Arm64.";
@@ -582,6 +639,173 @@ TEST(FusedConvTest, Cpu_NhwcDepthwiseConv2D_Relu_NegativePreActivation) {
 
   TestNhwcFusedConvFloatOp(attrs, {X, W}, {X_shape, W_shape}, expected_vals, Y_shape);
   TestNhwcFusedConvFloatOp(attrs, {X, W}, {X_shape, W_shape}, expected_vals, Y_shape, true);
+#endif
+}
+
+// Rank-1 (Conv1d) NHWC convolutions. The NHWC transformer can hand the float
+// NhwcFusedConv kernel a 1-D convolution, which it used to reject with
+// "Conv with channels_last layout currently supports 2D kernels" -- failing
+// session creation for any Conv1d model, e.g. the Whisper encoder's two
+// kernel_shape=[3] convolutions. Layout here is NWC: X is [N, W, C], Y is
+// [N, W', M], and the weight stays [M, C/group, K].
+//
+// The expected values come from a direct reference implementation, and
+// Cpu_Conv1D_NcwCrossCheck below runs the same data through the existing NCW
+// FusedConv path to confirm them independently of the NHWC code.
+namespace {
+const vector<float> kConv1DX = {-5.0f, 2.0f, -2.0f, 5.0f, 1.0f, -3.0f,
+                                4.0f, 0.0f, -4.0f, 3.0f, -1.0f, -5.0f};
+const vector<int64_t> kConv1DXShape = {1, 6, 2};  // NWC
+const vector<float> kConv1DW = {-3.0f, 2.0f, 0.0f, -2.0f, 3.0f, 1.0f,
+                                -1.0f, -3.0f, 2.0f, 0.0f, -2.0f, 3.0f,
+                                1.0f, -1.0f, -3.0f, 2.0f, 0.0f, -2.0f};
+const vector<int64_t> kConv1DWShape = {3, 2, 3};  // [M, C, K]
+const vector<float> kConv1DB = {0.5f, -1.0f, 2.0f};
+const vector<int64_t> kConv1DBShape = {3};
+}  // namespace
+
+// Stride 1, the shape class of Whisper's /conv1/Conv.
+TEST(FusedConvTest, Cpu_NhwcConv1D_Bias_Relu) {
+  ConvOpAndTestAttributes attrs = {
+      "",                     // auto_pad
+      vector<int64_t>{1},     // dilations
+      1,                      // group
+      vector<int64_t>{3},     // kernel_shape
+      vector<int64_t>{1, 1},  // pads
+      vector<int64_t>{1},     // strides
+      "Relu"                  // activation
+  };
+
+  vector<int64_t> Y_shape = {1, 6, 3};
+  auto expected_vals = {1.5f, 21.0f, 3.0f, 19.5f, 0.0f, 6.0f, 0.0f, 12.0f, 0.0f,
+                        14.5f, 0.0f, 0.0f, 0.0f, 0.0f, 23.0f, 0.0f, 16.0f, 5.0f};
+  TestNhwcFusedConvFloatOp(attrs, {kConv1DX, kConv1DW, kConv1DB},
+                           {kConv1DXShape, kConv1DWShape, kConv1DBShape}, expected_vals, Y_shape);
+  TestNhwcFusedConvFloatOp(attrs, {kConv1DX, kConv1DW, kConv1DB},
+                           {kConv1DXShape, kConv1DWShape, kConv1DBShape}, expected_vals, Y_shape, true);
+}
+
+// Stride 2, the shape class of Whisper's /conv2/Conv -- the node in the
+// reported failure.
+TEST(FusedConvTest, Cpu_NhwcConv1D_Strided_Bias_Relu) {
+  ConvOpAndTestAttributes attrs = {
+      "",                     // auto_pad
+      vector<int64_t>{1},     // dilations
+      1,                      // group
+      vector<int64_t>{3},     // kernel_shape
+      vector<int64_t>{1, 1},  // pads
+      vector<int64_t>{2},     // strides
+      "Relu"                  // activation
+  };
+
+  vector<int64_t> Y_shape = {1, 3, 3};
+  auto expected_vals = {1.5f, 21.0f, 3.0f, 0.0f, 12.0f, 0.0f, 0.0f, 0.0f, 23.0f};
+  TestNhwcFusedConvFloatOp(attrs, {kConv1DX, kConv1DW, kConv1DB},
+                           {kConv1DXShape, kConv1DWShape, kConv1DBShape}, expected_vals, Y_shape);
+  TestNhwcFusedConvFloatOp(attrs, {kConv1DX, kConv1DW, kConv1DB},
+                           {kConv1DXShape, kConv1DWShape, kConv1DBShape}, expected_vals, Y_shape, true);
+}
+
+// Fused sum input: exercises the manual-sum path, which converts Z to the
+// computation layout, adds it, then applies the activation.
+TEST(FusedConvTest, Cpu_NhwcConv1D_Bias_Z_Relu) {
+  ConvOpAndTestAttributes attrs = {
+      "",                     // auto_pad
+      vector<int64_t>{1},     // dilations
+      1,                      // group
+      vector<int64_t>{3},     // kernel_shape
+      vector<int64_t>{1, 1},  // pads
+      vector<int64_t>{1},     // strides
+      "Relu"                  // activation
+  };
+
+  vector<float> Z = {-2.0f, -1.0f, 0.0f, 1.0f, 2.0f, -2.0f, -1.0f, 0.0f, 1.0f,
+                     2.0f, -2.0f, -1.0f, 0.0f, 1.0f, 2.0f, -2.0f, -1.0f, 0.0f};
+  vector<int64_t> Z_shape = {1, 6, 3};
+  vector<int64_t> Y_shape = {1, 6, 3};
+  auto expected_vals = {0.0f, 20.0f, 3.0f, 20.5f, 0.0f, 4.0f, 0.0f, 12.0f, 0.0f,
+                        16.5f, 0.0f, 0.0f, 0.0f, 0.0f, 25.0f, 0.0f, 15.0f, 5.0f};
+  TestNhwcFusedConvFloatOp(attrs, {kConv1DX, kConv1DW, kConv1DB, Z},
+                           {kConv1DXShape, kConv1DWShape, kConv1DBShape, Z_shape}, expected_vals, Y_shape);
+  TestNhwcFusedConvFloatOp(attrs, {kConv1DX, kConv1DW, kConv1DB, Z},
+                           {kConv1DXShape, kConv1DWShape, kConv1DBShape, Z_shape}, expected_vals, Y_shape, true);
+}
+
+// The stride-1 data above, transposed to NCW and run through the existing
+// FusedConv kernel. Pins the NHWC expected values to an independent path.
+TEST(FusedConvTest, Cpu_Conv1D_NcwCrossCheck) {
+  ConvOpAndTestAttributes attrs = {
+      "",                     // auto_pad
+      vector<int64_t>{1},     // dilations
+      1,                      // group
+      vector<int64_t>{3},     // kernel_shape
+      vector<int64_t>{1, 1},  // pads
+      vector<int64_t>{1},     // strides
+      "Relu"                  // activation
+  };
+
+  vector<float> X_ncw = {-5.0f, -2.0f, 1.0f, 4.0f, -4.0f, -1.0f,
+                         2.0f, 5.0f, -3.0f, 0.0f, 3.0f, -5.0f};
+  vector<int64_t> X_shape = {1, 2, 6};
+  vector<int64_t> Y_shape = {1, 3, 6};
+  auto expected_vals = {1.5f, 19.5f, 0.0f, 14.5f, 0.0f, 0.0f,
+                        21.0f, 0.0f, 12.0f, 0.0f, 0.0f, 16.0f,
+                        3.0f, 6.0f, 0.0f, 0.0f, 23.0f, 5.0f};
+  TestConvOp(attrs, {X_ncw, kConv1DW, kConv1DB}, {X_shape, kConv1DWShape, kConv1DBShape},
+             expected_vals, Y_shape, /*disable_cpu*/ false, /*disable_cuda*/ true,
+             /*disable_webgpu*/ true);
+}
+
+TEST(FusedConvTest, Cpu_NhwcDepthwiseConv2D_KleidiAiDisabledFallback) {
+#if !defined(MLAS_TARGET_ARM64)
+  GTEST_SKIP() << "Float NHWC depthwise fast-path requires Arm64.";
+#else
+  constexpr int64_t height = 8;
+  constexpr int64_t width = 8;
+  constexpr int64_t channels = 2;
+  const vector<int64_t> input_shape = {1, height, width, channels};
+  const vector<int64_t> weight_shape = {channels, 1, 3, 3};
+  const vector<int64_t> pads = {1, 1, 1, 1};
+  const vector<int64_t> strides = {1, 1};
+
+  if (!HasFloatNhwcNoTransposeSupport(input_shape, weight_shape, pads, strides, channels)) {
+    GTEST_SKIP() << "Float NHWC depthwise fast-path is not available on this configuration.";
+  }
+
+  vector<float> input;
+  vector<float> expected_output;
+  input.reserve(height * width * channels);
+  expected_output.reserve(height * width * channels);
+  for (int64_t pixel = 0; pixel < height * width; ++pixel) {
+    const float channel_zero = static_cast<float>(pixel + 1);
+    const float channel_one = static_cast<float>(pixel + 101);
+    input.push_back(channel_zero);
+    input.push_back(channel_one);
+    expected_output.push_back(2.0f * channel_zero);
+    expected_output.push_back(3.0f * channel_one);
+  }
+
+  vector<float> weights(channels * 3 * 3, 0.0f);
+  weights[4] = 2.0f;
+  weights[9 + 4] = 3.0f;
+
+  OpTester test("NhwcFusedConv", 1, onnxruntime::kMSDomain);
+  test.AddAttribute("group", channels);
+  test.AddAttribute("kernel_shape", vector<int64_t>{3, 3});
+  test.AddAttribute("pads", pads);
+  test.AddAttribute("strides", strides);
+  test.AddAttribute("activation", "Relu");
+  test.AddInput<float>("X", input_shape, input);
+  test.AddInput<float>("W", weight_shape, weights, true);
+  test.AddOutput<float>("Y", input_shape, expected_output);
+
+  SessionOptions session_options;
+  ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsMlasDisableKleidiAi, "1"));
+  test.Config(session_options);
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCpuExecutionProvider());
+  test.ConfigEps(std::move(execution_providers)).RunWithConfig();
 #endif
 }
 #endif

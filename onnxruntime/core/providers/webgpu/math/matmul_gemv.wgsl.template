@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-#use .getByOffset .setByOffset
+#use .getByOffset
 
 var<workgroup> partials: array<vec4<f32>, workgroup_size_x * workgroup_size_y>;
 
@@ -34,6 +34,6 @@ $MAIN {
     workgroupBarrier();
   }
   if (local_id.y == 0u && n_vec < n_vec_count) {
-    output.setByOffset(row * n_vec_count + n_vec, output_value_t(partials[local_idx]));
+    gemv_write(row * n_vec_count + n_vec, n_vec, partials[local_idx]);
   }
 }

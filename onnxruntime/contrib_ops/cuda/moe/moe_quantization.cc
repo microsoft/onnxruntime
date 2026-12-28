@@ -17,6 +17,7 @@
 #include "core/common/float8.h"
 #include "cutlass/numeric_types.h"
 #include "core/common/safeint.h"
+#include "core/providers/cuda/decode_active_rows.h"
 #include "core/providers/cuda/math/unary_elementwise_ops_impl.h"
 #include "contrib_ops/cuda/moe/qmoe_kernels.h"
 #include "contrib_ops/cuda/moe/qmoe_offload_plan.h"
@@ -150,7 +151,7 @@ std::optional<onnxruntime::llm::cutlass_extensions::CutlassGemmConfig> PickPrefi
     }
     return std::nullopt;
   };
-  auto find_ampere = [&](CutlassTileConfig tile) -> std::optional<CutlassGemmConfig> {
+  auto find_ampere = [&](CutlassTileConfig tile, int exact_stages = 0) -> std::optional<CutlassGemmConfig> {
     // QMoE always dispatches with use_fused_moe=false (ENABLE_FUSED_GATED_ACTIVATION is false),
     // which uses DefaultGemmGrouped in moe_gemm_kernels_{fp16,bf16}.cu; under ORT_QUICK_BUILD
     // only stages==4 is instantiated for CtaShape{32,64}x128x64.
@@ -159,6 +160,7 @@ std::optional<onnxruntime::llm::cutlass_extensions::CutlassGemmConfig> PickPrefi
 #if defined(ORT_QUICK_BUILD)
       if (t.stages != 4) continue;
 #endif
+      if (exact_stages > 0 && t.stages != exact_stages) continue;
       if (!t.is_tma_warp_specialized && t.sm_version < 90 && t.tile_config_sm80 == tile &&
           (!best.has_value() || t.stages >= best->stages)) {
         best = t;
@@ -170,16 +172,25 @@ std::optional<onnxruntime::llm::cutlass_extensions::CutlassGemmConfig> PickPrefi
   // dispatcher rejects WarpShape32x64x64), so the lookup finds nothing and the caller keeps its default tactic.
   const CutlassTileConfig mid_tile = weight_only ? CutlassTileConfig::CtaShape64x128x64_WarpShape64x32x64
                                                  : CutlassTileConfig::CtaShape64x128x64_WarpShape32x64x64;
+  // For weight-only 64x128x64 on 99 KB smem GPUs (SM86/89/120), stages=3 achieves 2 CTAs/SM occupancy while keeping
+  // a 3-stage async pipeline, beating both stages=4 (1 CTA/SM) and stages=2.
+  const int preferred_wo_stages = weight_only ? 3 : 0;
   std::optional<CutlassGemmConfig> pick;
   if (rows_per_expert >= 100.0) {
     pick = is_fc2 ? find_tma(CutlassTileConfigSM90::CtaShape128x64x128B, ClusterShape::ClusterShape_2x1x1)
                   : find_tma(CutlassTileConfigSM90::CtaShape128x256x128B, ClusterShape::ClusterShape_2x1x1);
+    if (!pick.has_value() && preferred_wo_stages > 0) {
+      pick = find_ampere(mid_tile, preferred_wo_stages);
+    }
     if (!pick.has_value()) {
       pick = find_ampere(mid_tile);
     }
   } else if (rows_per_expert >= 24.0) {
     if (is_fc2) {
       pick = find_tma(CutlassTileConfigSM90::CtaShape128x64x128B, ClusterShape::ClusterShape_2x1x1);
+    }
+    if (!pick.has_value() && preferred_wo_stages > 0) {
+      pick = find_ampere(mid_tile, preferred_wo_stages);
     }
     if (!pick.has_value()) {
       pick = find_ampere(mid_tile);
@@ -308,24 +319,27 @@ namespace onnxruntime {
 namespace contrib {
 namespace cuda {
 
-#define REGISTER_KERNEL_TYPED(T)                                               \
-  ONNX_OPERATOR_TYPED_KERNEL_EX(                                               \
-      QMoE,                                                                    \
-      kMSDomain,                                                               \
-      1,                                                                       \
-      T,                                                                       \
-      kCudaExecutionProvider,                                                  \
-      (*KernelDefBuilder::Create())                                            \
-          .MayInplace(0, 0)                                                    \
-          .TypeConstraint("T", DataTypeImpl::GetTensorType<T>())               \
-          .TypeConstraint("T1", {DataTypeImpl::GetTensorType<uint8_t>(),       \
-                                 DataTypeImpl::GetTensorType<Float8E4M3FN>()}) \
-          .TypeConstraint("T2", {DataTypeImpl::GetTensorType<float>(),         \
-                                 DataTypeImpl::GetTensorType<MLFloat16>(),     \
-                                 DataTypeImpl::GetTensorType<BFloat16>(),      \
-                                 DataTypeImpl::GetTensorType<Float8E8M0>(),    \
-                                 DataTypeImpl::GetTensorType<Float8E4M3FN>()}) \
-          .TypeConstraint("T4", DataTypeImpl::GetTensorType<float>()),         \
+#define REGISTER_KERNEL_TYPED(T)                                                  \
+  ONNX_OPERATOR_TYPED_KERNEL_EX(                                                  \
+      QMoE,                                                                       \
+      kMSDomain,                                                                  \
+      1,                                                                          \
+      T,                                                                          \
+      kCudaExecutionProvider,                                                     \
+      (*KernelDefBuilder::Create())                                               \
+          .MayInplace(0, 0)                                                       \
+          .TypeConstraint("T", DataTypeImpl::GetTensorType<T>())                  \
+          .TypeConstraint("T1", {DataTypeImpl::GetTensorType<uint8_t>(),          \
+                                 DataTypeImpl::GetTensorType<Float8E4M3FN>()})    \
+          .TypeConstraint("T2", {DataTypeImpl::GetTensorType<float>(),            \
+                                 DataTypeImpl::GetTensorType<MLFloat16>(),        \
+                                 DataTypeImpl::GetTensorType<BFloat16>(),         \
+                                 DataTypeImpl::GetTensorType<Float8E8M0>(),       \
+                                 DataTypeImpl::GetTensorType<Float8E4M3FN>()})    \
+          .TypeConstraint("T4", DataTypeImpl::GetTensorType<float>())             \
+          .TypeConstraint("T_ROUTER", {DataTypeImpl::GetTensorType<float>(),      \
+                                       DataTypeImpl::GetTensorType<MLFloat16>(),  \
+                                       DataTypeImpl::GetTensorType<BFloat16>()}), \
       QMoE);
 
 REGISTER_KERNEL_TYPED(MLFloat16)
@@ -333,8 +347,10 @@ REGISTER_KERNEL_TYPED(BFloat16)
 
 namespace {
 // Name of the node input in `slot`, or empty when the slot is absent.
+// GetKernelInfo() exists only on the adapter OpKernelInfo of the CUDA plugin target, so this is keyed on
+// BUILD_CUDA_EP_AS_PLUGIN rather than ORT_USE_EP_API_ADAPTERS, which in-tree builds can also define.
 std::string GetOffloadInputName(const OpKernelInfo& info, size_t slot) {
-#ifdef ORT_USE_EP_API_ADAPTERS
+#ifdef BUILD_CUDA_EP_AS_PLUGIN
   if (slot < info.GetKernelInfo().GetInputCount()) {
     return info.GetKernelInfo().GetInputName(slot);
   }
@@ -407,6 +423,36 @@ QMoE::QMoE(const OpKernelInfo& op_kernel_info) : CudaKernel(op_kernel_info), MoE
                             "ORT_DISABLE_MOE_GEMV_TC", 0, 0, 1) != 0) {
     moe_tc_min_rows_ = 0;
   }
+  if (const auto w4a8_cfg = op_kernel_info.GetConfigOptions().GetConfigEntry(kQMoEW4A8PrefillConfig);
+      w4a8_cfg.has_value() && !w4a8_cfg->empty()) {
+    std::string val = *w4a8_cfg;
+    std::transform(val.begin(), val.end(), val.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (val == "auto") {
+      w4a8_prefill_min_rows_ = -1;
+      w4a8_prefill_act_mode_ = 2;
+    } else if (val == "0" || val == "off" || val == "false" || val == "disabled") {
+      w4a8_prefill_min_rows_ = 0;
+    } else if (val == "1" || val == "on" || val == "true" || val == "hybrid") {
+      w4a8_prefill_min_rows_ = 128;
+      w4a8_prefill_act_mode_ = 2;
+    } else if (val == "row" || val == "per_row") {
+      w4a8_prefill_min_rows_ = 128;
+      w4a8_prefill_act_mode_ = 0;
+    } else if (val == "group" || val == "per_group") {
+      w4a8_prefill_min_rows_ = 128;
+      w4a8_prefill_act_mode_ = 1;
+    } else {
+      char* end = nullptr;
+      const long parsed = std::strtol(val.c_str(), &end, 10);
+      ORT_ENFORCE(end != val.c_str() && *end == '\0' && parsed >= 0 && parsed <= std::numeric_limits<int>::max(),
+                  kQMoEW4A8PrefillConfig,
+                  " must be 'auto', '0'/'off', '1'/'on'/'hybrid', 'row', 'group', or a non-negative integer, got '",
+                  *w4a8_cfg, "'.");
+      w4a8_prefill_min_rows_ = static_cast<int>(parsed);
+      w4a8_prefill_act_mode_ = 2;
+    }
+  }
   const auto configured_disable_int3_tc_prefill =
       op_kernel_info.GetConfigOptions().GetConfigEntry(kQMoEDisableInt3TensorCorePrefillConfig);
   if (configured_disable_int3_tc_prefill.has_value()) {
@@ -418,6 +464,19 @@ QMoE::QMoE(const OpKernelInfo& op_kernel_info) : CudaKernel(op_kernel_info), MoE
     disable_int3_tc_prefill_ =
         onnxruntime::ParseEnvironmentVariableWithDefault<int>(kQMoEDisableInt3TensorCorePrefill, 0) != 0;
   }
+  enable_int3_grouped_prefill_ = ReadCudaSessionSwitch(
+      op_kernel_info, kOrtSessionOptionsCudaQmoeInt3GroupedPrefill, "ORT_ENABLE_QMOE_INT3_GROUPED_PREFILL", false);
+  enable_int3_tc_compatibility_ = ReadCudaSessionSwitch(
+      op_kernel_info, kOrtSessionOptionsCudaQmoeInt3TcCompatibility, "ORT_ENABLE_QMOE_INT3_TC_COMPATIBILITY", false);
+  int3_tc_compatibility_ulps_ = ReadCudaSessionOption(
+      op_kernel_info, kQMoEInt3TcCompatibilityUlpsConfig,
+      "ORT_QMOE_INT3_TC_COMPATIBILITY_ULPS", 64.0f, 1.0f, 65536.0f);
+  int3_tc_compatibility_fc2_ulps_ = ReadCudaSessionOption(
+      op_kernel_info, kQMoEInt3TcCompatibilityFc2UlpsConfig,
+      "ORT_QMOE_INT3_TC_COMPATIBILITY_FC2_ULPS", int3_tc_compatibility_ulps_, 1.0f, 65536.0f);
+  int3_tc_compatibility_verify_ = ReadCudaSessionSwitch(
+      op_kernel_info, kQMoEInt3TcCompatibilityVerifyConfig,
+      "ORT_QMOE_INT3_TC_COMPATIBILITY_VERIFY", false);
   ORT_ENFORCE(op_kernel_info.GetAttr<int64_t>("expert_weight_bits", &expert_weight_bits_).IsOK());
   ORT_ENFORCE(expert_weight_bits_ == 8 || expert_weight_bits_ == 4 || expert_weight_bits_ == 3 || expert_weight_bits_ == 2,
               "expert_weight_bits must be 2, 3, 4, or 8, but got ", expert_weight_bits_);
@@ -437,6 +496,16 @@ QMoE::QMoE(const OpKernelInfo& op_kernel_info) : CudaKernel(op_kernel_info), MoE
 
   block_size_ = op_kernel_info.GetAttrOrDefault<int64_t>("block_size", -1);
   this->quant_type_ = op_kernel_info.GetAttrOrDefault<std::string>("quant_type", "int");
+  ORT_ENFORCE(!swiglu_limit_after_activation_ ||
+                  ((quant_type_ == "int" &&
+                    (fc1_expert_weight_bits_ == 4 || fc1_expert_weight_bits_ == 8) &&
+                    (fc2_expert_weight_bits_ == 4 || fc2_expert_weight_bits_ == 8) &&
+                    (fc3_expert_weight_bits_ == 4 || fc3_expert_weight_bits_ == 8)) ||
+                   (quant_type_ == "fp8" && block_size_ > 0)),
+              "Post-activation SwiGLU clipping supports only INT4/INT8 and block-FP8 QMoE weights.");
+  ORT_ENFORCE(activation_type_ != onnxruntime::llm::kernels::cutlass_kernels::ActivationType::Geglu ||
+                  quant_type_ == "int",
+              "CUDA QMoE GEGLU currently supports only quant_type='int'.");
   ORT_ENFORCE(quant_type_ == "int" || quant_type_ == "fp4" || quant_type_ == "nvfp4" ||
                   quant_type_ == "fp8" || quant_type_ == "wfp4afp8",
               "quant_type must be 'int', 'fp4', 'nvfp4', 'fp8', or 'wfp4afp8', but got '", quant_type_, "'");
@@ -481,6 +550,7 @@ QMoE::QMoE(const OpKernelInfo& op_kernel_info) : CudaKernel(op_kernel_info), MoE
       op_kernel_info.GetAttrOrDefault<int64_t>("weights_prepacked", static_cast<int64_t>(-1));
   ORT_ENFORCE(weights_prepacked_mode == -1 || weights_prepacked_mode == 0 || weights_prepacked_mode == 1,
               "weights_prepacked must be -1 (default), 0, or 1, but got ", weights_prepacked_mode);
+  weights_prepacked_mode_ = weights_prepacked_mode;
   weights_prepacked_ = (weights_prepacked_mode != 0);
   if (use_int_dequant_fallback) {
     const bool prepacked_int2_or_mixed =
@@ -505,8 +575,11 @@ QMoE::QMoE(const OpKernelInfo& op_kernel_info) : CudaKernel(op_kernel_info), MoE
   ORT_ENFORCE(quant_type_ != "fp8", "QMoE quant_type='fp8' requires USE_FP8_QMOE with CUDA 11.8 or newer.");
   ORT_ENFORCE(quant_type_ != "wfp4afp8", "QMoE quant_type='wfp4afp8' requires USE_FP8_QMOE with CUDA 11.8 or newer.");
 #endif
-  enable_fp8_fused_ = quant_type_ == "fp8" && sm_ >= 80 &&
-                      onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_ENABLE_FP8_FUSED", 1) != 0;
+  const auto fp8_fused_env = onnxruntime::ParseEnvironmentVariable<int>("ORT_ENABLE_FP8_FUSED");
+  enable_fp8_fused_ = quant_type_ == "fp8" && sm_ >= 80 && fp8_fused_env.value_or(1) != 0;
+  force_fp8_fused_ = enable_fp8_fused_ && fp8_fused_env.value_or(0) != 0;
+  fp8_fused_max_rows_ =
+      std::max(1, onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_FP8_FUSED_MAX_ROWS", 8));
 
   using namespace onnxruntime::llm::kernels::cutlass_kernels;
 
@@ -521,9 +594,6 @@ QMoE::QMoE(const OpKernelInfo& op_kernel_info) : CudaKernel(op_kernel_info), MoE
   // The offload backend is set up at the end of the constructor, and only when the policy enables it for this node.
   const auto offload_controller = ParseOffloadPolicy(op_kernel_info);
   if (has_int3_) {
-    ORT_ENFORCE(offload_policy_.mode != onnxruntime::moe_offload::OffloadMode::kRequired,
-                "QMoE offload mode='required' rejected node '", op_kernel_info.node().Name(),
-                "': INT3 is not supported by the QMoE offload backend (requires quant_type='nvfp4' and weights_prepacked=1).");
     ORT_ENFORCE(quant_type_ == "int" && weights_prepacked_mode == 0,
                 "INT3 CUDA QMoE requires quant_type='int' and weights_prepacked=0.");
     ORT_ENFORCE((fc1_expert_weight_bits_ >= 2 && fc1_expert_weight_bits_ <= 4) &&
@@ -534,53 +604,58 @@ QMoE::QMoE(const OpKernelInfo& op_kernel_info) : CudaKernel(op_kernel_info), MoE
                 "INT3 CUDA QMoE requires interleaved fused SwiGLU.");
     ORT_ENFORCE(block_size_ == 32 || block_size_ == 64 || block_size_ == 128,
                 "INT3 CUDA QMoE requires block_size 32, 64, or 128.");
+    if (offload_controller != nullptr) {
+      SetUpOffload(op_kernel_info, *offload_controller);
+    }
+    if (!offload_node_registered_) {
 #ifdef BUILD_CUDA_EP_AS_PLUGIN
-    auto has_optional_input = [&](size_t idx) {
-      return idx < static_cast<size_t>(op_kernel_info.GetInputCount()) &&
-             !op_kernel_info.GetKernelInfo().GetInputName(idx).empty();
-    };
+      auto has_optional_input = [&](size_t idx) {
+        return idx < static_cast<size_t>(op_kernel_info.GetInputCount()) &&
+               !op_kernel_info.GetKernelInfo().GetInputName(idx).empty();
+      };
 #else
-    const auto& input_defs = op_kernel_info.node().InputDefs();
-    auto has_optional_input = [&](size_t idx) {
-      return idx < input_defs.size() && input_defs[idx] != nullptr && input_defs[idx]->Exists();
-    };
+      const auto& input_defs = op_kernel_info.node().InputDefs();
+      auto has_optional_input = [&](size_t idx) {
+        return idx < input_defs.size() && input_defs[idx] != nullptr && input_defs[idx]->Exists();
+      };
 #endif
-    const Tensor* fc1_w_init = nullptr;
-    const Tensor* fc1_s_init = nullptr;
-    const Tensor* fc2_w_init = nullptr;
-    const Tensor* fc2_s_init = nullptr;
-    if (!is_fp16_ && !use_sparse_mixer_ && !disable_int3_tc_prefill_ && int3_tc_min_routes_ > 0 &&
-        (!int3_tc_min_routes_configured || int3_tc_min_routes_ == 1) &&
-        !has_optional_input(11) && !has_optional_input(12) && !has_optional_input(14) &&
-        fc1_expert_weight_bits_ == 3 && fc2_expert_weight_bits_ == 3 && fc3_expert_weight_bits_ == 3 &&
-        block_size_ == 64 && sm_ >= 80 && k_ > 0 && k_ <= 96 && CanUseInt3TcPrePack() &&
-        op_kernel_info.TryGetConstantInput(2, &fc1_w_init) &&
-        op_kernel_info.TryGetConstantInput(3, &fc1_s_init) &&
-        op_kernel_info.TryGetConstantInput(5, &fc2_w_init) &&
-        op_kernel_info.TryGetConstantInput(6, &fc2_s_init) &&
-        fc1_w_init && fc1_s_init && fc2_w_init && fc2_s_init &&
-        fc1_w_init->IsDataType<uint8_t>() && fc2_w_init->IsDataType<uint8_t>() &&
-        fc1_s_init->IsDataType<BFloat16>() && fc2_s_init->IsDataType<BFloat16>() &&
-        fc1_w_init->Shape().NumDimensions() == 3 && fc1_s_init->Shape().NumDimensions() == 3 &&
-        fc2_w_init->Shape().NumDimensions() == 3 && fc2_s_init->Shape().NumDimensions() == 3) {
-      const int64_t experts = fc1_w_init->Shape()[0];
-      const int64_t first_rows = fc1_w_init->Shape()[1];
-      const int64_t hidden = fc2_w_init->Shape()[1];
-      const int64_t inter = first_rows / 2;
-      if (experts > 0 && experts <= 512 && k_ <= experts &&
-          first_rows > 0 && (first_rows % 256) == 0 &&
-          hidden > 0 && (hidden % 512) == 0 &&
-          inter * 16 <= 48 * 1024 && hidden * 16 <= 48 * 1024 &&
-          fc1_w_init->Shape() == TensorShape({experts, first_rows, (hidden * 3) / 8}) &&
-          fc1_s_init->Shape() == TensorShape({experts, first_rows, hidden / 64}) &&
-          fc2_w_init->Shape() == TensorShape({experts, hidden, (inter * 3) / 8}) &&
-          fc2_s_init->Shape() == TensorShape({experts, hidden, inter / 64})) {
-        enable_int3_tc_prepack_ = true;
+      const Tensor* fc1_w_init = nullptr;
+      const Tensor* fc1_s_init = nullptr;
+      const Tensor* fc2_w_init = nullptr;
+      const Tensor* fc2_s_init = nullptr;
+      if (!is_fp16_ && !use_sparse_mixer_ && !disable_int3_tc_prefill_ && int3_tc_min_routes_ > 0 &&
+          (!int3_tc_min_routes_configured || int3_tc_min_routes_ == 1) &&
+          !has_optional_input(11) && !has_optional_input(12) && !has_optional_input(14) &&
+          fc1_expert_weight_bits_ == 3 && fc2_expert_weight_bits_ == 3 && fc3_expert_weight_bits_ == 3 &&
+          block_size_ == 64 && sm_ >= 80 && k_ > 0 && k_ <= 96 && CanUseInt3TcPrePack() &&
+          op_kernel_info.TryGetConstantInput(2, &fc1_w_init) &&
+          op_kernel_info.TryGetConstantInput(3, &fc1_s_init) &&
+          op_kernel_info.TryGetConstantInput(5, &fc2_w_init) &&
+          op_kernel_info.TryGetConstantInput(6, &fc2_s_init) &&
+          fc1_w_init && fc1_s_init && fc2_w_init && fc2_s_init &&
+          fc1_w_init->IsDataType<uint8_t>() && fc2_w_init->IsDataType<uint8_t>() &&
+          fc1_s_init->IsDataType<BFloat16>() && fc2_s_init->IsDataType<BFloat16>() &&
+          fc1_w_init->Shape().NumDimensions() == 3 && fc1_s_init->Shape().NumDimensions() == 3 &&
+          fc2_w_init->Shape().NumDimensions() == 3 && fc2_s_init->Shape().NumDimensions() == 3) {
+        const int64_t experts = fc1_w_init->Shape()[0];
+        const int64_t first_rows = fc1_w_init->Shape()[1];
+        const int64_t hidden = fc2_w_init->Shape()[1];
+        const int64_t inter = first_rows / 2;
+        if (experts > 0 && experts <= 512 && k_ <= experts &&
+            first_rows > 0 && (first_rows % 256) == 0 &&
+            hidden > 0 && (hidden % 512) == 0 &&
+            inter * 16 <= 48 * 1024 && hidden * 16 <= 48 * 1024 &&
+            fc1_w_init->Shape() == TensorShape({experts, first_rows, (hidden * 3) / 8}) &&
+            fc1_s_init->Shape() == TensorShape({experts, first_rows, hidden / 64}) &&
+            fc2_w_init->Shape() == TensorShape({experts, hidden, (inter * 3) / 8}) &&
+            fc2_s_init->Shape() == TensorShape({experts, hidden, inter / 64})) {
+          enable_int3_tc_prepack_ = true;
+        }
       }
     }
     return;
   }
-  enable_int2_prefill_ = quant_type_ == "int" && sm_ >= 80 &&
+  enable_int2_prefill_ = quant_type_ == "int" && !has_int3_ && sm_ >= 80 &&
                          (block_size_ == 32 || block_size_ == 64 || block_size_ == 128) &&
                          (fc1_expert_weight_bits_ == 2 || fc1_expert_weight_bits_ == 4) &&
                          (fc2_expert_weight_bits_ == 2 || fc2_expert_weight_bits_ == 4) &&
@@ -595,7 +670,7 @@ QMoE::QMoE(const OpKernelInfo& op_kernel_info) : CudaKernel(op_kernel_info), MoE
       fp4_deep_gemm_num_experts_ > 0 &&
       onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_FP4_DEEPGEMM", 0) == 1;
 
-  if (quant_type_ == "fp4" || quant_type_ == "nvfp4" || quant_type_ == "fp8" || quant_type_ == "wfp4afp8") {
+  if (!has_int3_ && (quant_type_ == "fp4" || quant_type_ == "nvfp4" || quant_type_ == "fp8" || quant_type_ == "wfp4afp8")) {
     if (quant_type_ == "fp4") {
       ORT_ENFORCE(expert_weight_bits_ == 4, "FP4 quantization requires expert_weight_bits=4");
 #if defined(ENABLE_FP4) && defined(USE_FP4_QMOE)
@@ -828,7 +903,7 @@ QMoE::QMoE(const OpKernelInfo& op_kernel_info) : CudaKernel(op_kernel_info), MoE
             sm_, activation_type_, normalize_routing_weights_, use_sparse_mixer_);
       }
     }
-  } else {
+  } else if (!has_int3_) {
     // Integer quantization (INT4/INT8)
     if (is_fp16) {
       if (use_int_dequant_fallback) {
@@ -891,7 +966,8 @@ std::shared_ptr<onnxruntime::cuda::QMoESessionController> QMoE::ParseOffloadPoli
   std::filesystem::path model_path = GetSessionModelPath();
   ORT_THROW_IF_ERROR(MoeOffloadSessionPolicy::ParseFromConfigOptions(
       op_kernel_info.GetConfigOptions(), model_path, offload_policy_));
-  if (offload_policy_.mode == onnxruntime::moe_offload::OffloadMode::kDisabled) {
+  if (offload_policy_.mode == onnxruntime::moe_offload::OffloadMode::kDisabled ||
+      offload_policy_.mode_inferred_from_moe_packed_only) {
     return nullptr;
   }
 
@@ -944,6 +1020,9 @@ void QMoE::ParseOffloadLayerIndex(const OpKernelInfo& op_kernel_info) {
 }
 
 void QMoE::RegisterDenseLayerHostWeights(const OpKernelInfo& op_kernel_info) {
+  if (!nvfp4_weights_row_major_) {
+    return;
+  }
   const Tensor* fc1_w = nullptr;
   const Tensor* fc1_s = nullptr;
   const Tensor* fc2_w = nullptr;
@@ -990,12 +1069,16 @@ bool QMoE::BuildOffloadDescriptors(const OpKernelInfo& op_kernel_info,
   };
   bool has_unsupported_slot = false;
   int bad_slot_idx = -1;
-  for (int bad_slot : {8, 9, 10, 11, 12, 13, 14, 17, 18, 19, 20}) {
+  for (int bad_slot : {8, 9, 10, 11, 12, 13, 17, 18, 19, 20}) {
     if (input_slot_exists(static_cast<size_t>(bad_slot))) {
       has_unsupported_slot = true;
       bad_slot_idx = bad_slot;
       break;
     }
+  }
+  if (!has_unsupported_slot && input_slot_exists(14) && routing_type_ != 1) {
+    has_unsupported_slot = true;
+    bad_slot_idx = 14;
   }
   const Tensor* fc1_w = nullptr;
   const Tensor* fc1_s = nullptr;
@@ -1017,49 +1100,135 @@ bool QMoE::BuildOffloadDescriptors(const OpKernelInfo& op_kernel_info,
       fc2_s->Location().device.Type() == OrtDevice::CPU;
   if (input_slot_exists(4)) static_cast<void>(op_kernel_info.TryGetConstantInput(4, &fc1_b));
   if (input_slot_exists(7)) static_cast<void>(op_kernel_info.TryGetConstantInput(7, &fc2_b));
-  if (input_slot_exists(15)) static_cast<void>(op_kernel_info.TryGetConstantInput(15, &fc1_g));
-  if (input_slot_exists(16)) static_cast<void>(op_kernel_info.TryGetConstantInput(16, &fc2_g));
+  if (quant_type_ == "nvfp4") {
+    if (input_slot_exists(15)) static_cast<void>(op_kernel_info.TryGetConstantInput(15, &fc1_g));
+    if (input_slot_exists(16)) static_cast<void>(op_kernel_info.TryGetConstantInput(16, &fc2_g));
+  }
+
+  // Offload reads row-major NVFP4 bytes, SM80-prepacked INT4/INT2 bytes, or raw INT3 bytes.
+  // MXFP4 and other weights_prepacked modes are N-packed in the standard path, so admitting them would
+  // change how the same initializer bytes are interpreted.
+  const bool int4_sm80_prepacked =
+      (quant_type_ == "int" && expert_weight_bits_ == 4 &&
+       fc1_expert_weight_bits_ == 4 && fc2_expert_weight_bits_ == 4 && fc3_expert_weight_bits_ == 4 &&
+       weights_prepacked_mode_ == 1 && block_size_ == 32);
+  const bool int3_raw =
+      (quant_type_ == "int" && expert_weight_bits_ == 3 &&
+       fc1_expert_weight_bits_ == 3 && fc2_expert_weight_bits_ == 3 && fc3_expert_weight_bits_ == 3 &&
+       weights_prepacked_mode_ == 0 && (block_size_ == 32 || block_size_ == 64 || block_size_ == 128));
+  const bool int2_sm80_prepacked =
+      (quant_type_ == "int" && expert_weight_bits_ == 2 &&
+       fc1_expert_weight_bits_ == 2 && fc2_expert_weight_bits_ == 2 && fc3_expert_weight_bits_ == 2 &&
+       weights_prepacked_mode_ == 1 && (block_size_ == 32 || block_size_ == 64 || block_size_ == 128));
+  const int64_t scale_group = (int3_raw || int2_sm80_prepacked) ? block_size_ : ((quant_type_ == "nvfp4") ? 16 : 32);
+  const int64_t min_k_tile = (int4_sm80_prepacked || int2_sm80_prepacked) ? 64 : 32;
+  const uint64_t scale_elem_bytes = (quant_type_ == "nvfp4") ? sizeof(uint8_t) : sizeof(uint16_t);
+  const bool weight_and_scale_dtypes_ok =
+      has_const_weights && fc1_w->IsDataType<uint8_t>() && fc2_w->IsDataType<uint8_t>() &&
+      ((quant_type_ == "nvfp4")
+           ? (fc1_s->IsDataType<Float8E4M3FN>() && fc2_s->IsDataType<Float8E4M3FN>())
+           : (is_fp16_ ? (fc1_s->IsDataType<MLFloat16>() && fc2_s->IsDataType<MLFloat16>())
+                       : (fc1_s->IsDataType<BFloat16>() && fc2_s->IsDataType<BFloat16>())));
 
   // Standard QMoE also accepts FC1 [E,2*I,H/2] and FC2 [E,H,I/2] next to the legacy [E,H,I] and [E,I,H/2] weight
-  // shapes, so H and I come from whichever form is present. The block scales ([E,N,K/16] in both forms) must match
+  // shapes, so H and I come from whichever form is present. The block scales ([E,N,K/scale_group]) must match
   // the derived sizes, which keeps the budgets below and the backend's per-expert slicing consistent.
-  const auto bank_dims = has_const_weights
-                             ? onnxruntime::contrib::cuda::qmoe::ResolveNvfp4BankDims(
-                                   fc1_w->Shape(), fc2_w->Shape(), 16, fc1_s->SizeInBytes(), fc2_s->SizeInBytes())
-                             : onnxruntime::contrib::cuda::qmoe::Nvfp4BankDims{};
+  const auto bank_dims =
+      weight_and_scale_dtypes_ok
+          ? (int3_raw ? onnxruntime::contrib::cuda::qmoe::ResolveInt3BankDims(
+                            fc1_w->Shape(), fc2_w->Shape(), scale_group,
+                            fc1_s->SizeInBytes(), fc2_s->SizeInBytes(), scale_elem_bytes)
+                      : onnxruntime::contrib::cuda::qmoe::ResolveNvfp4BankDims(
+                            fc1_w->Shape(), fc2_w->Shape(), scale_group,
+                            fc1_s->SizeInBytes(), fc2_s->SizeInBytes(), scale_elem_bytes,
+                            int2_sm80_prepacked ? 4 : 2, min_k_tile))
+          : onnxruntime::contrib::cuda::qmoe::Nvfp4BankDims{};
+  const bool scale_shapes_ok =
+      bank_dims.valid &&
+      fc1_s->Shape().NumDimensions() == 3 && fc2_s->Shape().NumDimensions() == 3 &&
+      fc1_s->Shape()[0] == fc1_w->Shape()[0] && fc2_s->Shape()[0] == fc1_w->Shape()[0] &&
+      fc1_s->Shape()[1] == 2 * bank_dims.inter && fc1_s->Shape()[2] == bank_dims.hidden / scale_group &&
+      fc2_s->Shape()[1] == bank_dims.hidden && fc2_s->Shape()[2] == bank_dims.inter / scale_group;
+  onnxruntime::contrib::qmoe_shared::Nvfp4ExpertBlockLayout host_layout{};
+  const bool layout_ok =
+      scale_shapes_ok &&
+      (!int4_sm80_prepacked || (bank_dims.hidden % 64 == 0 && bank_dims.inter % 64 == 0)) &&
+      (int3_raw
+           ? onnxruntime::contrib::qmoe_shared::MakeInt3ExpertBlockLayout(
+                 bank_dims.hidden, bank_dims.inter, scale_group, &host_layout)
+       : int2_sm80_prepacked
+           ? onnxruntime::contrib::qmoe_shared::MakeInt2ExpertBlockLayout(
+                 bank_dims.hidden, bank_dims.inter, scale_group, &host_layout)
+           : ((quant_type_ == "nvfp4" || int4_sm80_prepacked)
+                  ? onnxruntime::contrib::qmoe_shared::MakeNvfp4ExpertBlockLayout(
+                        bank_dims.hidden, bank_dims.inter, &host_layout)
+                  : onnxruntime::contrib::qmoe_shared::MakeMxfp4ExpertBlockLayout(
+                        bank_dims.hidden, bank_dims.inter, &host_layout)));
 
   const bool is_interleaved_swiglu =
       (activation_type_ == onnxruntime::llm::kernels::cutlass_kernels::ActivationType::Swiglu) &&
-      (swiglu_fusion_ == 0 || swiglu_fusion_ == 1);
-  const bool nvfp4_globals_ok = (quant_type_ != "nvfp4") || (fc1_g != nullptr && fc2_g != nullptr);
-  // The offload backend reads the raw K-packed row-major bytes. Only NVFP4 with weights_prepacked=1 defines that
-  // layout; MXFP4 and other weights_prepacked modes are N-packed in the standard path, so admitting them would
-  // change how the same initializer bytes are interpreted.
+      (!int3_raw || (!is_situ_ && routing_type_ == 0 && routed_scaling_factor_ == 1.0f)) &&
+      (int3_raw ? (swiglu_fusion_ == 1) : (swiglu_fusion_ == 0 || swiglu_fusion_ == 1));
+  const bool fc1_bias_ok =
+      !input_slot_exists(4) ||
+      (fc1_b != nullptr && fc1_b->Location().device.Type() == OrtDevice::CPU &&
+       (is_fp16_ ? fc1_b->IsDataType<MLFloat16>() : fc1_b->IsDataType<BFloat16>()) &&
+       bank_dims.valid && fc1_b->Shape().NumDimensions() == 2 &&
+       fc1_b->Shape()[0] == fc1_w->Shape()[0] && fc1_b->Shape()[1] == 2 * bank_dims.inter);
+  const bool fc2_bias_ok =
+      !input_slot_exists(7) ||
+      (fc2_b != nullptr && fc2_b->Location().device.Type() == OrtDevice::CPU &&
+       (is_fp16_ ? fc2_b->IsDataType<MLFloat16>() : fc2_b->IsDataType<BFloat16>()) &&
+       bank_dims.valid && fc2_b->Shape().NumDimensions() == 2 &&
+       fc2_b->Shape()[0] == fc1_w->Shape()[0] && fc2_b->Shape()[1] == bank_dims.hidden);
+  const bool biases_ok = fc1_bias_ok && fc2_bias_ok;
+  const bool nvfp4_globals_ok =
+      (quant_type_ != "nvfp4") ||
+      (fc1_g != nullptr && fc2_g != nullptr &&
+       fc1_g->Location().device.Type() == OrtDevice::CPU &&
+       fc2_g->Location().device.Type() == OrtDevice::CPU &&
+       fc1_g->IsDataType<float>() && fc2_g->IsDataType<float>() &&
+       bank_dims.valid &&
+       fc1_g->Shape().Size() >= fc1_w->Shape()[0] &&
+       fc2_g->Shape().Size() >= fc1_w->Shape()[0]);
+  const int effective_offload_sm =
+      onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_TEST_DEVICE_SM", sm_);
+  const bool sm_ok = effective_offload_sm >= 80;
+  const bool topk_ok = bank_dims.valid && k_ > 0 && k_ <= fc1_w->Shape()[0];
   const bool node_eligible =
-      nvfp4_weights_row_major_ &&
-      expert_weight_bits_ == 4 &&
+      sm_ok &&
+      topk_ok &&
+      (nvfp4_weights_row_major_ || int4_sm80_prepacked || int3_raw || int2_sm80_prepacked) &&
+      (expert_weight_bits_ == 4 || int3_raw || int2_sm80_prepacked) &&
       is_interleaved_swiglu &&
       !use_sparse_mixer_ &&
       !has_unsupported_slot &&
       has_const_weights &&
-      bank_dims.valid &&
+      layout_ok &&
+      biases_ok &&
       nvfp4_globals_ok;
 
   if (!node_eligible) {
     ORT_ENFORCE(offload_policy_.mode != onnxruntime::moe_offload::OffloadMode::kRequired,
                 "QMoE offload mode='required' rejected node '", op_kernel_info.node().Name(),
-                "': quant_type='", quant_type_, "', nvfp4_row_major_weights=", nvfp4_weights_row_major_,
-                " (requires quant_type='nvfp4' and weights_prepacked=1)",
+                "': sm=", effective_offload_sm, " (requires >= 80), quant_type='", quant_type_,
+                "', nvfp4_row_major_weights=", nvfp4_weights_row_major_,
+                " (expected 'nvfp4' with weights_prepacked=1, prepacked 'int' INT4 with weights_prepacked=1 and block_size=32, "
+                "prepacked 'int' INT2 with weights_prepacked=1 and block_size in {32,64,128}, "
+                "or raw 'int' INT3 with weights_prepacked=0 and block_size in {32,64,128})",
+                ", int4_sm80_prepacked=", int4_sm80_prepacked, ", int3_raw=", int3_raw,
+                ", int2_sm80_prepacked=", int2_sm80_prepacked,
                 ", swiglu_fusion=", swiglu_fusion_, ", use_sparse_mixer=", use_sparse_mixer_,
                 ", unsupported_slot=", bad_slot_idx, ", has_const_cpu_weights=", has_const_weights,
-                ", valid_bank_shapes=", bank_dims.valid);
+                ", valid_bank_shapes=", layout_ok, ", valid_biases=", biases_ok,
+                ", valid_global_scales=", nvfp4_globals_ok);
     return false;
   }
 
   const int32_t num_e = static_cast<int32_t>(fc1_w->Shape()[0]);
   const int32_t hid = static_cast<int32_t>(bank_dims.hidden);
   const int32_t inter = static_cast<int32_t>(bank_dims.inter);
-  const size_t blk = 16u;
+  const size_t blk = static_cast<size_t>(scale_group);
 
   offload_source_desc_.op_type = "QMoE";
   offload_source_desc_.quant_type = quant_type_;
@@ -1069,7 +1238,7 @@ bool QMoE::BuildOffloadDescriptors(const OpKernelInfo& op_kernel_info,
   offload_source_desc_.hidden_size = hid;
   offload_source_desc_.inter_size = inter;
   offload_source_desc_.block_size = static_cast<int32_t>(blk);
-  offload_source_desc_.weight_bits = 4;
+  offload_source_desc_.weight_bits = static_cast<int32_t>(expert_weight_bits_);
   offload_source_desc_.weights_prepacked = weights_prepacked_;
   offload_source_desc_.placement.device_id = controller.DeviceId();
   offload_source_desc_.shard_spec.global_num_experts = num_e;
@@ -1104,19 +1273,12 @@ bool QMoE::BuildOffloadDescriptors(const OpKernelInfo& op_kernel_info,
   record_slice(onnxruntime::moe_offload::ExpertBankKind::kFc2Bias, 7, fc2_b);
 
   const size_t raw_slot_bytes =
-      static_cast<size_t>(2) * inter * (hid / 2) +
-      static_cast<size_t>(hid) * (inter / 2) +
-      static_cast<size_t>(2) * inter * (hid / blk) +
-      static_cast<size_t>(hid) * (inter / blk) +
+      (fc1_w->SizeInBytes() + fc2_w->SizeInBytes() + fc1_s->SizeInBytes() + fc2_s->SizeInBytes()) /
+          static_cast<size_t>(num_e) +
       2 * sizeof(float);
   const size_t fc1_bias_slot_bytes =
       (fc1_b != nullptr && num_e > 0) ? (fc1_b->SizeInBytes() / static_cast<size_t>(num_e)) : 0;
   const size_t fc2_bias_fixed_bytes = (fc2_b != nullptr) ? fc2_b->SizeInBytes() : 0;
-
-  onnxruntime::contrib::qmoe_shared::Nvfp4ExpertBlockLayout host_layout{};
-  const bool layout_ok = (quant_type_ == "nvfp4")
-                             ? onnxruntime::contrib::qmoe_shared::MakeNvfp4ExpertBlockLayout(hid, inter, &host_layout)
-                             : onnxruntime::contrib::qmoe_shared::MakeMxfp4ExpertBlockLayout(hid, inter, &host_layout);
   const size_t cpu_slot_stride = layout_ok ? host_layout.stride : raw_slot_bytes;
 
   offload_capabilities_.supports_full_gpu_resident = true;
@@ -1186,8 +1348,10 @@ Status QMoE::InitializeAdmittedPlan(const onnxruntime::moe_offload::MoeOffloadSe
   nvfp4_fc1_decode_scale_eligible_ = check_cpu_global_scale_eligible(15);
   nvfp4_fc2_decode_scale_eligible_ = check_cpu_global_scale_eligible(16);
 
-  if (plan.resident_slots >= plan.num_experts && nvfp4_weights_row_major_) {
-    // Full GPU residency admitted for row-major NVFP4: upload CPU tensors to GPU buffers now.
+  if (plan.resident_slots >= plan.num_experts &&
+      (plan.core_resident_slots <= 0 || plan.core_resident_slots >= plan.num_experts) &&
+      nvfp4_weights_row_major_ && !plan.part_of_shared_weight_group) {
+    // Full GPU residency admitted for non-shared, non-elastic row-major NVFP4: upload CPU tensors to GPU buffers now.
     auto copy_input_to_gpu = [&](int slot, IAllocatorUniquePtr<void>& dst) {
       const Tensor* t = nullptr;
       if (Info().TryGetConstantInput(slot, &t) && t != nullptr && t->SizeInBytes() > 0) {
@@ -1204,8 +1368,52 @@ Status QMoE::InitializeAdmittedPlan(const onnxruntime::moe_offload::MoeOffloadSe
     return Status::OK();
   }
 
-  offload_backend_ = std::make_unique<QMoEOffload>(Info(), policy, offload_source_desc_, plan);
+  offload_backend_ = std::make_unique<QMoEOffload>(Info(), policy, offload_source_desc_, plan, this);
   return Status::OK();
+}
+
+bool QMoE::HasElasticSlab() const noexcept {
+  return offload_backend_ ? offload_backend_->HasElasticSlab() : false;
+}
+
+Status QMoE::TryEvictElasticBytes(size_t target_bytes_to_free, size_t& out_freed) noexcept {
+  out_freed = 0;
+  return offload_backend_ ? offload_backend_->TryEvictElasticBytes(target_bytes_to_free, out_freed) : Status::OK();
+}
+
+Status QMoE::TryRestoreElasticBytes(size_t& out_restored) noexcept {
+  out_restored = 0;
+  return offload_backend_ ? offload_backend_->TryRestoreElasticBytes(out_restored) : Status::OK();
+}
+
+int QMoE::NumPeerDevices() const noexcept {
+  return offload_backend_ ? offload_backend_->NumPeerDevices() : 0;
+}
+
+bool QMoE::HasPeerDecode() const noexcept {
+  return offload_backend_ ? offload_backend_->HasPeerDecode() : false;
+}
+
+int QMoE::PeerDeviceId(int peer_idx) const noexcept {
+  return offload_backend_ ? offload_backend_->PeerDeviceId(peer_idx) : -1;
+}
+
+Status QMoE::RecordPeerDecodeStep(int peer_idx, void* peer_stream, int num_rows,
+                                  const volatile int32_t* cancel_flag) {
+  return offload_backend_ ? offload_backend_->RecordPeerDecodeStep(peer_idx, peer_stream, num_rows, cancel_flag)
+                          : Status::OK();
+}
+
+size_t QMoE::EvictElasticBytes(size_t target_bytes_to_free) noexcept {
+  return offload_backend_ ? offload_backend_->EvictElasticBytes(target_bytes_to_free) : 0;
+}
+
+size_t QMoE::RestoreElasticBytes() noexcept {
+  return offload_backend_ ? offload_backend_->RestoreElasticBytes() : 0;
+}
+
+size_t QMoE::CurrentElasticEvictedBytes() const noexcept {
+  return offload_backend_ ? offload_backend_->CurrentElasticEvictedBytes() : 0;
 }
 
 Status QMoE::TryComputeWithOffloadBackend(OpKernelContext* context, bool& handled) const {
@@ -1215,6 +1423,19 @@ Status QMoE::TryComputeWithOffloadBackend(OpKernelContext* context, bool& handle
   const int64_t rows = (in_shape.NumDimensions() == 2)
                            ? in_shape[0]
                            : static_cast<int64_t>(SafeInt<int64_t>(in_shape[0]) * in_shape[1]);
+  const bool fp4_gemv_eligible =
+      quant_type_ == "nvfp4" && nvfp4_weights_row_major_ && enable_fp4_gemv_ && nvfp4_gemv_raw_layout_ &&
+      (k_ == 1 || k_ == 2 || k_ == 4 || k_ == 6 || k_ == 8 || k_ == 10) &&
+      offload_source_desc_.num_experts > 0 && offload_source_desc_.num_experts <= 1022 &&
+      context->Input<Tensor>(4) == nullptr && context->Input<Tensor>(7) == nullptr;
+  QMoEOffload::FullResidentNvfp4View full_view{};
+  if (fp4_gemv_eligible && offload_backend_->TryGetFullResidentNvfp4View(&full_view)) {
+    const int64_t max_gemv_rows = (!is_fp16_ && sm_ >= 89) ? int64_t{4096} : int64_t{256};
+    if (rows <= max_gemv_rows) {
+      handled = false;
+      return Status::OK();
+    }
+  }
   handled = !nvfp4_weights_row_major_ || rows <= offload_policy_.async_max_tokens;
   if (handled) {
     return offload_backend_->ComputeInternal(context);
@@ -1238,6 +1459,13 @@ Status QMoE::LimitOffloadPrefillWave(const MoEParameters& moe_params, bool use_n
   if (per_expert_dequant_bytes == 0) {
     return Status::OK();
   }
+  const size_t per_expert_raw_bytes =
+      (quant_type_ == "nvfp4" && nvfp4_weights_row_major_)
+          ? (static_cast<size_t>(3) * static_cast<size_t>(moe_params.hidden_size) *
+             static_cast<size_t>(moe_params.inter_size) * 9u) /
+                16u
+          : size_t{0};
+  const size_t per_expert_wave_gpu_bytes = per_expert_dequant_bytes + 2u * per_expert_raw_bytes;
   const size_t max_dequant_budget = (offload_policy_.device_working_bytes * 3) / 4;
   ORT_RETURN_IF(offload_policy_.device_working_bytes < per_expert_dequant_bytes ||
                     (offload_policy_.device_working_bytes_explicit && max_dequant_budget < per_expert_dequant_bytes),
@@ -1245,11 +1473,24 @@ Status QMoE::LimitOffloadPrefillWave(const MoEParameters& moe_params, bool use_n
                 " bytes of dequantized weight workspace per expert wave, exceeding configured "
                 "session.moe.offload.device_working_bytes (",
                 offload_policy_.device_working_bytes, " bytes).");
-  const size_t raw_max_wave = max_dequant_budget / per_expert_dequant_bytes;
+  size_t raw_max_wave = max_dequant_budget / per_expert_wave_gpu_bytes;
+  if (per_expert_raw_bytes > 0 && offload_policy_.pinned_bytes > (24ULL << 20)) {
+    const size_t max_by_pinned =
+        static_cast<size_t>(offload_policy_.pinned_bytes - (24ULL << 20)) / (2u * per_expert_raw_bytes);
+    raw_max_wave = std::min(raw_max_wave, std::max<size_t>(size_t{1}, max_by_pinned));
+  }
   const int max_wave_by_working_budget = static_cast<int>(
       std::min<size_t>(std::max<size_t>(size_t{1}, raw_max_wave), static_cast<size_t>(full_active_experts)));
   if (eff_compact_experts <= 0 || eff_compact_experts > max_wave_by_working_budget) {
     eff_compact_experts = max_wave_by_working_budget;
+  }
+  if (eff_compact_experts > 0 && eff_compact_experts < full_active_experts) {
+    int num_passes = (full_active_experts + eff_compact_experts - 1) / eff_compact_experts;
+    // Prefer an even multi-pass count so ping-pong DMA buffers alternate cleanly across layer boundaries.
+    if (num_passes > 1 && (num_passes & 1) != 0) {
+      ++num_passes;
+    }
+    eff_compact_experts = std::max(1, (full_active_experts + num_passes - 1) / num_passes);
   }
   return Status::OK();
 }
@@ -1312,20 +1553,27 @@ bool AcquireOffloadPrefillWeights(const OffloadPrefillWeightRequest& request, in
                                   QMoEPrefillPassDmaView& dma_view, std::optional<QMoEPrefillDmaLease>& dma_lease,
                                   QMoEResidentLayerSlabView& resident_view) {
   static_cast<void>(cudaGetDevice(&device_id));
+  const auto host_global_scale = [](const Tensor* scale, const void* fallback) -> const float* {
+    return (scale != nullptr && scale->Location().device.Type() == OrtDevice::CPU)
+               ? scale->Data<float>()
+               : static_cast<const float*>(fallback);
+  };
+  const float* fc1_g_host = host_global_scale(request.fc1_global_scale, request.fc1_global_scale_fallback);
+  const float* fc2_g_host = host_global_scale(request.fc2_global_scale, request.fc2_global_scale_fallback);
+  QMoEHostBankSignature sig{};
+  sig.fc1_w = request.fc1_weights;
+  sig.fc2_w = request.fc2_weights;
+  sig.fc1_s = request.fc1_block_scales;
+  sig.fc2_s = request.fc2_block_scales;
+  sig.fc1_g = fc1_g_host;
+  sig.fc2_g = fc2_g_host;
   if (request.multi_pass) {
-    const auto host_global_scale = [](const Tensor* scale, const void* fallback) -> const float* {
-      return (scale != nullptr && scale->Location().device.Type() == OrtDevice::CPU)
-                 ? scale->Data<float>()
-                 : static_cast<const float*>(fallback);
-    };
     dma_lease.emplace(device_id, request.stream);
     if (TryPrepareQMoEPrefillDmaLayer(
             device_id, request.layer_index, request.num_experts, request.hidden_size, request.inter_size,
             request.runner_num_experts, request.num_rows, request.element_size,
-            request.fc1_weights, request.fc1_block_scales,
-            host_global_scale(request.fc1_global_scale, request.fc1_global_scale_fallback),
-            request.fc2_weights, request.fc2_block_scales,
-            host_global_scale(request.fc2_global_scale, request.fc2_global_scale_fallback),
+            request.fc1_weights, request.fc1_block_scales, fc1_g_host,
+            request.fc2_weights, request.fc2_block_scales, fc2_g_host,
             request.stream, &dma_view, request.session_scope, request.planned_live_bytes)) {
       return true;
     }
@@ -1333,7 +1581,7 @@ bool AcquireOffloadPrefillWeights(const OffloadPrefillWeightRequest& request, in
   }
   static_cast<void>(TryGetQMoEResidentLayerSlabView(
       device_id, request.layer_index, request.num_experts, request.hidden_size, request.inter_size, &resident_view,
-      request.stream, request.fc1_weights, request.session_scope));
+      request.stream, request.fc1_weights, request.session_scope, &sig));
   return false;
 }
 
@@ -1522,6 +1770,9 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
   }
 
   bool is_fused_swiglu = activation_type_ == onnxruntime::llm::kernels::cutlass_kernels::ActivationType::Swiglu;
+  // GEGLU shares gated shapes, not the SwiGLU-only GEMV/prefill implementations.
+  const bool is_fused_gated = is_fused_swiglu ||
+                              activation_type_ == onnxruntime::llm::kernels::cutlass_kernels::ActivationType::Geglu;
   MoEParameters moe_params;
   // Prefer the cached shapes when PrePack consumed the source initializer.
   const TensorShape& fc1_shape = weights_consumed_by_prepack ? fc1_weights_shape_ : fc1_experts_weights->Shape();
@@ -1534,7 +1785,7 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
       moe_helper::MoEWeightBits{fc1_expert_weight_bits_,
                                 fc2_expert_weight_bits_,
                                 fc3_expert_weight_bits_},
-      is_fused_swiglu, block_size_));
+      is_fused_gated, block_size_));
   if (is_block_fp8) {
     const int64_t fc1_n = is_fused_swiglu ? 2 * moe_params.inter_size : moe_params.inter_size;
     ORT_RETURN_IF_NOT(fc1_shape == TensorShape({moe_params.num_experts, fc1_n, moe_params.hidden_size}) &&
@@ -1571,7 +1822,7 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
                       "INT2 or mixed-width CUDA QMoE requires inter_size to be divisible by block_size, got inter_size=",
                       moe_params.inter_size, " and block_size=", block_size_, ".");
 
-    const int64_t fc1_n = is_fused_swiglu ? moe_params.inter_size * 2 : moe_params.inter_size;
+    const int64_t fc1_n = is_fused_gated ? moe_params.inter_size * 2 : moe_params.inter_size;
     const int64_t fc1_k = moe_params.hidden_size;
     const int64_t fc2_n = moe_params.hidden_size;
     const int64_t fc2_k = moe_params.inter_size;
@@ -1770,7 +2021,7 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
   // Offload-managed NVFP4 keeps raw scales and initializers on the host or in raw GPU copies, which the native
   // block-scaled kernels (swizzled scales, device weight pointers) cannot consume.
   const bool route_native_fp4 =
-      fp4_native_available && !offload_node_registered_ &&
+      fp4_native_available && !offload_node_registered_ && !is_situ_ &&
       (!nvfp4_weights_row_major_ || (packed_fp4_fc1_block_scales_ != nullptr &&
                                      packed_fp4_fc2_block_scales_ != nullptr)) &&
       (fp4_native_max_tokens_per_expert_ <= 0 || avg_tokens_per_expert <= fp4_native_max_tokens_per_expert_) &&
@@ -1781,7 +2032,7 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
         static_cast<int64_t>(moe_params.num_rows) < fp4_prefill_min_tokens_);
 #if defined(HAS_SM90_OR_LATER) && defined(USE_DEEP_GEMM)
   const bool use_fp4_deep_gemm =
-      enable_fp4_deep_gemm_ && moe_params.num_rows > 0 &&
+      enable_fp4_deep_gemm_ && !is_situ_ && moe_params.num_rows > 0 &&
       moe_params.num_rows <= onnxruntime::llm::kernels::deep_gemm_sm90::kMaxTokensPerExpert &&
       moe_params.num_experts == fp4_deep_gemm_num_experts_ &&
       moe_params.hidden_size == onnxruntime::llm::kernels::deep_gemm_sm90::kHiddenSize &&
@@ -1848,17 +2099,35 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
                      packed_fc1_global_scale_ != nullptr && packed_fc2_global_scale_ != nullptr))
            : (gemv_fp4_fc1_scales_ != nullptr && gemv_fp4_fc2_scales_ != nullptr));
   bool use_fp4_gemv = false;
+  QMoEOffload::FullResidentNvfp4View offload_full_view{};
+  const bool has_offload_full_view =
+      offload_backend_ != nullptr && is_nvfp4 && nvfp4_weights_row_major_ &&
+      fc1_experts_bias_optional == nullptr && fc2_experts_bias_optional == nullptr &&
+      offload_backend_->TryGetFullResidentNvfp4View(&offload_full_view);
   const bool fp4_gemv_prologue_supported =
       (k_ == 1 || k_ == 2 || k_ == 4 || k_ == 6 || k_ == 8 || k_ == 10) &&
       moe_params.num_experts <= 1022;
-  if (offload_backend_ == nullptr && is_fp4_family && fp4_decode_regime && enable_fp4_gemv_ && is_fused_swiglu &&
-      fp4_gemv_buffers_ready && fp4_gemv_prologue_supported) {
+  if (!use_fp4_deep_gemm && (offload_backend_ == nullptr || has_offload_full_view) && is_fp4_family &&
+      fp4_decode_regime && enable_fp4_gemv_ && is_fused_swiglu && fp4_gemv_buffers_ready &&
+      fp4_gemv_prologue_supported) {
     namespace gemv = onnxruntime::llm::kernels::moe_gemv;
     const int64_t expanded = moe_params.num_rows * static_cast<int64_t>(k_);
     const int64_t fc1_n = moe_params.inter_size * 2;
     const int gemv_group_size = is_nvfp4 ? 16 : 32;
+    const int64_t max_gemv_rows =
+        (use_raw_nvfp4_gemv && nvfp4_weights_row_major_ && !is_fp16_ && sm_ >= 89) ? int64_t{4096} : int64_t{256};
+    // Ensure the 3 FP4 GEMV scratch buffers (fc1_out [expanded, 2*I], act_out [expanded, I], fc2_out [expanded, H])
+    // respect session.moe.offload.device_working_bytes; otherwise fall back to the tiled prefill runner.
+    bool gemv_fits_offload_budget = true;
+    if (offload_backend_ != nullptr && offload_policy_.device_working_bytes > 0 && expanded > 0) {
+      const size_t elem_bytes = input->DataType()->Size();
+      const size_t gemv_scratch_bytes =
+          SafeInt<size_t>(expanded) *
+          (SafeInt<size_t>(moe_params.inter_size) * 3 + SafeInt<size_t>(moe_params.hidden_size)) * elem_bytes;
+      gemv_fits_offload_budget = gemv_scratch_bytes <= offload_policy_.device_working_bytes;
+    }
     use_fp4_gemv =
-        moe_params.num_rows > 0 && moe_params.num_rows <= 256 && expanded > 0 &&
+        gemv_fits_offload_budget && moe_params.num_rows > 0 && moe_params.num_rows <= max_gemv_rows && expanded > 0 &&
         gemv::is_moe_gemv_fp4_supported(sm_, expanded, fc1_n, moe_params.hidden_size, gemv_group_size,
                                         gemv::MoeGemvConfig::kDefault, fc1_gemv_sm80_layout, use_raw_nvfp4_gemv,
                                         nvfp4_weights_row_major_) &&
@@ -1948,10 +2217,33 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
     }
   }
   const bool use_packed_int = use_packed_int_gemv || use_packed_int_prefill;
-  const bool use_fp8_fused = is_block_fp8 && enable_fp8_fused_ &&
+  // The fused GEMV launches rows * k_ blocks along grid.y, which is limited to 65535. Above the row cutoff,
+  // CUTLASS over dequantized scratch is faster when the dequantized weight scratch fits in budget, while
+  // force_fp8_fused_ or large expert-weight footprints keep the scratch-free fused path.
+  constexpr size_t kMaxAutoFp8DequantWeightBytes = 256ull << 20;
+  const int64_t fp8_active_experts =
+      is_block_fp8
+          ? qmoe::MaxActiveExperts(
+                qmoe::MakeRowTilePlan(moe_params.num_rows, effective_row_tile_size,
+                                      effective_row_tile_size != qmoe::kDisabledRowTileSize),
+                narrow<int>(moe_params.num_experts), narrow<int>(k_))
+          : 0;
+  const size_t fp8_fc1_rows =
+      static_cast<size_t>(moe_params.inter_size) * ((is_fused_swiglu || split_fp8_fc1) ? 2u : 1u);
+  const size_t fp8_dequant_weight_bytes =
+      SafeInt<size_t>(fp8_active_experts) *
+      (SafeInt<size_t>(fp8_fc1_rows) * moe_params.hidden_size +
+       SafeInt<size_t>(moe_params.hidden_size) * moe_params.inter_size) *
+      sizeof(half);
+  const int64_t fp8_max_fused_rows =
+      std::min<int64_t>((force_fp8_fused_ || fp8_dequant_weight_bytes > kMaxAutoFp8DequantWeightBytes)
+                            ? std::numeric_limits<int>::max()
+                            : fp8_fused_max_rows_,
+                        65535 / k_);
+  const bool use_fp8_fused = is_block_fp8 && enable_fp8_fused_ && !is_situ_ &&
                              (kernel_activation_type == ActivationType::Silu ||
                               kernel_activation_type == ActivationType::Swiglu) &&
-                             moe_params.num_rows <= 65535 / k_;
+                             moe_params.num_rows <= fp8_max_fused_rows;
   // Offline-packed SM80 bytes cannot be consumed by the dense dequantization fallback.
   ORT_RETURN_IF(preloaded_int2_or_mixed && !use_packed_int,
                 "INT2 or mixed-width CUDA QMoE with weights_prepacked=1 requires a packed execution path "
@@ -2025,7 +2317,7 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
   // dense grouped-GEMM tile loop, so profiling/sizing the dense runner here would be pure
   // overhead (mutex, two dense-tactic profiling launches, and an unused large workspace
   // allocation). Skip it entirely for that path; workspace_size stays 0.
-  if (!use_packed_int && !use_fp8_fused) {
+  if ((use_fp4_deep_gemm || !use_fp4_gemv) && !use_packed_int && !use_fp8_fused) {
     std::lock_guard<std::mutex> profiler_lock(mGemmProfilerMutex);
 
     // Profiling launches grouped-GEMM kernels, records/synchronizes CUDA events, and
@@ -2212,6 +2504,12 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
 
   bool is_fp16 = input->IsDataType<MLFloat16>();
   bool is_bf16 = input->IsDataType<BFloat16>();
+  const Tensor* router_bias_opt = context->Input<Tensor>(14);
+  auto dtype_code = [](const Tensor* t) -> int {
+    if (!t || t->IsDataType<float>()) return 0;
+    if (t->IsDataType<MLFloat16>()) return 1;
+    return 2;
+  };
   auto route_tile = [&](int64_t row_offset, int64_t tile_rows) {
     onnxruntime::llm::kernels::cutlass_kernels::FusedRoutingParams fused_routing;
     const size_t router_element_offset =
@@ -2221,9 +2519,32 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
     const void* tile_router_probs =
         reinterpret_cast<const char*>(router_probs->DataRaw()) + router_byte_offset;
 
+    if (routing_type_ == 1) {
+      ORT_ENFORCE(moe_params.num_experts <= 512 && k_ <= 32,
+                  "QMoE sigmoid routing supports num_experts <= 512 and k <= 32, got num_experts=",
+                  moe_params.num_experts, ", k=", k_);
+      ORT_ENFORCE(!router_bias_opt || router_bias_opt->Shape() == TensorShape({moe_params.num_experts}),
+                  "QMoE sigmoid routing expects optional input 14 (router_bias) with shape [num_experts].");
+      LaunchSigmoidBiasTopK(
+          tile_router_probs,
+          dtype_code(router_probs),
+          router_bias_opt ? router_bias_opt->DataRaw() : nullptr,
+          dtype_code(router_bias_opt),
+          expert_scales,
+          expert_indices,
+          static_cast<int>(tile_rows),
+          static_cast<int>(moe_params.num_experts),
+          static_cast<int>(k_),
+          normalize_routing_weights_,
+          routed_scaling_factor_,
+          stream);
+      return fused_routing;
+    }
+
     // Fused routing remains limited to an untiled one-row request; a one-row final tile
     // continues using the same routing implementation as the preceding tiles.
     if (!row_tile_plan.IsTiled() && !is_fp4_family && !use_packed_int && !is_block_fp8 &&
+        router_probs->DataType() == input->DataType() &&
         onnxruntime::llm::kernels::cutlass_kernels::isFusedMoeRoutingSupported(
             tile_rows, static_cast<int>(moe_params.num_experts),
             static_cast<int>(moe_params.num_experts) / parallelism_config.ep_size,
@@ -2232,7 +2553,7 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
       fused_routing.token_selected_experts = expert_indices;
       fused_routing.token_final_scales = expert_scales;
       fused_routing.normalize_routing_weights = normalize_routing_weights_;
-    } else if (is_fp16) {
+    } else if (router_probs->IsDataType<MLFloat16>()) {
       LaunchSoftmaxTopK(
           reinterpret_cast<const half*>(tile_router_probs),
           expert_scales,
@@ -2242,7 +2563,7 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
           static_cast<int>(k_),
           normalize_routing_weights_,
           stream);
-    } else if (is_bf16) {
+    } else if (router_probs->IsDataType<BFloat16>()) {
       LaunchSoftmaxTopK(
           reinterpret_cast<const __nv_bfloat16*>(tile_router_probs),
           expert_scales,
@@ -2348,7 +2669,8 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
                                   sorted_experts.get(), routes, inter, fusion,
                                   split_fp8_fc1 || !fusion ? 1.0f : activation_alpha_,
                                   split_fp8_fc1 ? 0.0f : activation_beta_,
-                                  split_fp8_fc1 ? std::numeric_limits<float>::infinity() : swiglu_limit_, stream);
+                                  split_fp8_fc1 ? std::numeric_limits<float>::infinity() : swiglu_limit_,
+                                  swiglu_limit_after_activation_, stream);
         };
         if (fusion) {
           project_and_activate(static_cast<T*>(projection.get()));
@@ -2763,6 +3085,8 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
   }
 
   quant_params.tensor_core_min_rows = moe_tc_min_rows_;
+  quant_params.w4a8_prefill_min_rows = w4a8_prefill_min_rows_;
+  quant_params.w4a8_prefill_act_mode = w4a8_prefill_act_mode_;
   Tensor* output = context->Output(0, input->Shape());
 
   // ---------------------------------------------------------------------------
@@ -2810,6 +3134,8 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
     params.alpha = activation_alpha_;
     params.beta = activation_beta_;
     params.limit = swiglu_limit_;
+    params.swiglu_limit_after_activation = swiglu_limit_after_activation_;
+    params.is_situ = is_situ_;
     params.stream = stream;
     const size_t prefill_bytes = packed_prefill_workspace_bytes;
     auto prefill_workspace = GetScratchBuffer<void>(prefill_bytes, GetComputeStream(context));
@@ -2887,6 +3213,8 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
     act_params.beta = activation_beta_;
     act_params.swiglu_fusion = swiglu_fusion;
     act_params.limit = swiglu_limit_;
+    act_params.swiglu_limit_after_activation = swiglu_limit_after_activation_;
+    act_params.is_situ = is_situ_;
     auto run_packed_int_gemv = [&](auto* type_ptr) {
       using T = std::remove_pointer_t<decltype(type_ptr)>;
       const auto* fc1_bias = fc1_experts_bias_optional
@@ -2967,24 +3295,30 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
     // in gemv_fp4_fc*_weights_decode_.
     // The uploaded packed_fp4_fc*_weights_ copy is only the raw layout for row-major NVFP4 offload nodes; otherwise it is
     // the native K-packed prepack, so ORT_NVFP4_GEMV_RAW_LAYOUT=1 must read the original tensors.
-    const uint8_t* gemv_fc1_weight = use_raw_nvfp4_gemv
-                                         ? ((nvfp4_weights_row_major_ && packed_fp4_fc1_weights_)
-                                                ? static_cast<const uint8_t*>(packed_fp4_fc1_weights_.get())
-                                                : static_cast<const uint8_t*>(fc1_experts_weights->DataRaw()))
-                                         : static_cast<const uint8_t*>(
-                                               ((enable_fp4_sm80_gemm_ && !fc1_gemv_sm80_layout)
-                                                    ? gemv_fp4_fc1_weights_decode_
-                                                    : gemv_fp4_fc1_weights_)
-                                                   .get());
-    const uint8_t* gemv_fc2_weight = use_raw_nvfp4_gemv
-                                         ? ((nvfp4_weights_row_major_ && packed_fp4_fc2_weights_)
-                                                ? static_cast<const uint8_t*>(packed_fp4_fc2_weights_.get())
-                                                : static_cast<const uint8_t*>(fc2_experts_weights->DataRaw()))
-                                         : static_cast<const uint8_t*>(
-                                               ((enable_fp4_sm80_gemm_ && !fc2_gemv_sm80_layout)
-                                                    ? gemv_fp4_fc2_weights_decode_
-                                                    : gemv_fp4_fc2_weights_)
-                                                   .get());
+    const uint8_t* gemv_fc1_weight =
+        has_offload_full_view
+            ? offload_full_view.fc1_w
+            : (use_raw_nvfp4_gemv
+                   ? ((nvfp4_weights_row_major_ && packed_fp4_fc1_weights_)
+                          ? static_cast<const uint8_t*>(packed_fp4_fc1_weights_.get())
+                          : static_cast<const uint8_t*>(fc1_experts_weights->DataRaw()))
+                   : static_cast<const uint8_t*>(
+                         ((enable_fp4_sm80_gemm_ && !fc1_gemv_sm80_layout)
+                              ? gemv_fp4_fc1_weights_decode_
+                              : gemv_fp4_fc1_weights_)
+                             .get()));
+    const uint8_t* gemv_fc2_weight =
+        has_offload_full_view
+            ? offload_full_view.fc2_w
+            : (use_raw_nvfp4_gemv
+                   ? ((nvfp4_weights_row_major_ && packed_fp4_fc2_weights_)
+                          ? static_cast<const uint8_t*>(packed_fp4_fc2_weights_.get())
+                          : static_cast<const uint8_t*>(fc2_experts_weights->DataRaw()))
+                   : static_cast<const uint8_t*>(
+                         ((enable_fp4_sm80_gemm_ && !fc2_gemv_sm80_layout)
+                              ? gemv_fp4_fc2_weights_decode_
+                              : gemv_fp4_fc2_weights_)
+                             .get()));
     // With native FP4 prepacking, packed_fp4_*_block_scales_ holds swizzled scales, so raw GEMV reads the original
     // tensor when it is GPU-resident and uses the uploaded raw copy only for CPU-backed offload initializers.
     auto raw_row_major_ptr = [&](int input_idx, const IAllocatorUniquePtr<void>& uploaded) -> const void* {
@@ -2993,23 +3327,27 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
       return uploaded ? uploaded.get() : (t != nullptr ? t->DataRaw() : nullptr);
     };
     const uint8_t* gemv_fc1_raw_block_scales =
-        nvfp4_weights_row_major_ ? static_cast<const uint8_t*>(raw_row_major_ptr(3, packed_fp4_fc1_block_scales_))
-        : is_nvfp4               ? static_cast<const uint8_t*>((gemv_fp4_fc1_block_raw_ ? gemv_fp4_fc1_block_raw_
-                                                                                        : packed_fp4_fc1_block_scales_)
-                                                                   .get())
-                                 : nullptr;
+        has_offload_full_view      ? offload_full_view.fc1_s
+        : nvfp4_weights_row_major_ ? static_cast<const uint8_t*>(raw_row_major_ptr(3, packed_fp4_fc1_block_scales_))
+        : is_nvfp4                 ? static_cast<const uint8_t*>((gemv_fp4_fc1_block_raw_ ? gemv_fp4_fc1_block_raw_
+                                                                                          : packed_fp4_fc1_block_scales_)
+                                                                     .get())
+                                   : nullptr;
     const uint8_t* gemv_fc2_raw_block_scales =
-        nvfp4_weights_row_major_ ? static_cast<const uint8_t*>(raw_row_major_ptr(6, packed_fp4_fc2_block_scales_))
-        : is_nvfp4               ? static_cast<const uint8_t*>((gemv_fp4_fc2_block_raw_ ? gemv_fp4_fc2_block_raw_
-                                                                                        : packed_fp4_fc2_block_scales_)
-                                                                   .get())
-                                 : nullptr;
+        has_offload_full_view      ? offload_full_view.fc2_s
+        : nvfp4_weights_row_major_ ? static_cast<const uint8_t*>(raw_row_major_ptr(6, packed_fp4_fc2_block_scales_))
+        : is_nvfp4                 ? static_cast<const uint8_t*>((gemv_fp4_fc2_block_raw_ ? gemv_fp4_fc2_block_raw_
+                                                                                          : packed_fp4_fc2_block_scales_)
+                                                                     .get())
+                                   : nullptr;
     const float* gemv_fc1_raw_global_scales =
-        nvfp4_weights_row_major_ ? static_cast<const float*>(raw_row_major_ptr(15, packed_fc1_global_scale_))
-                                 : (is_nvfp4 ? static_cast<const float*>(packed_fc1_global_scale_.get()) : nullptr);
+        has_offload_full_view      ? offload_full_view.fc1_g
+        : nvfp4_weights_row_major_ ? static_cast<const float*>(raw_row_major_ptr(15, packed_fc1_global_scale_))
+                                   : (is_nvfp4 ? static_cast<const float*>(packed_fc1_global_scale_.get()) : nullptr);
     const float* gemv_fc2_raw_global_scales =
-        nvfp4_weights_row_major_ ? static_cast<const float*>(raw_row_major_ptr(16, packed_fc2_global_scale_))
-                                 : (is_nvfp4 ? static_cast<const float*>(packed_fc2_global_scale_.get()) : nullptr);
+        has_offload_full_view      ? offload_full_view.fc2_g
+        : nvfp4_weights_row_major_ ? static_cast<const float*>(raw_row_major_ptr(16, packed_fc2_global_scale_))
+                                   : (is_nvfp4 ? static_cast<const float*>(packed_fc2_global_scale_.get()) : nullptr);
     auto p_r2u_buf = GetScratchBuffer<int>(expanded, GetComputeStream(context));
     auto p_exp_buf = GetScratchBuffer<int>(expanded, GetComputeStream(context));
     auto p_efto_buf = GetScratchBuffer<int64_t>(num_experts + 1, GetComputeStream(context));
@@ -3026,6 +3364,8 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
     act_params.beta = activation_beta_;
     act_params.swiglu_fusion = swiglu_fusion;
     act_params.limit = swiglu_limit_;
+    act_params.swiglu_limit_after_activation = swiglu_limit_after_activation_;
+    act_params.is_situ = is_situ_;
 
     // Decode routing (softmax + top-k + expert maps) in one single-CTA launch for the raw row-major NVFP4 GEMV route;
     // bit-identical to LaunchSoftmaxTopK + fusedBuildExpertMapsSortFirstToken (env ORT_FP4_GEMV_FUSED_ROUTE=0 disables).
@@ -3041,18 +3381,20 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
 #else
     constexpr bool routing_snapshot_active = false;
 #endif
-    if (fp4_gemv_fused_route && use_raw_nvfp4_gemv && nvfp4_weights_row_major_ && sm_ >= 90 &&
-        !routing_snapshot_active && (is_fp16 || is_bf16)) {
+    const int64_t* d_active_rows = (num_rows <= 8) ? onnxruntime::cuda::CapturedDecodeActiveRows(stream) : nullptr;
+    if (!has_offload_full_view && routing_type_ == 0 && fp4_gemv_fused_route && use_raw_nvfp4_gemv &&
+        nvfp4_weights_row_major_ && sm_ >= 90 &&
+        !routing_snapshot_active && router_probs->DataType() == input->DataType() && (is_fp16 || is_bf16)) {
       if (is_fp16) {
         fused_route_launched = LaunchFusedRouteMaps(
             static_cast<const half*>(router_probs->DataRaw()), expert_scales, expert_indices, p_r2u,
             unpermuted_row_to_permuted_row, p_exp, p_efto, static_cast<int>(num_rows), num_experts,
-            static_cast<int>(k_), normalize_routing_weights_, fp4_gemv_pdl, stream);
+            static_cast<int>(k_), normalize_routing_weights_, fp4_gemv_pdl, stream, d_active_rows);
       } else {
         fused_route_launched = LaunchFusedRouteMaps(
             static_cast<const __nv_bfloat16*>(router_probs->DataRaw()), expert_scales, expert_indices, p_r2u,
             unpermuted_row_to_permuted_row, p_exp, p_efto, static_cast<int>(num_rows), num_experts,
-            static_cast<int>(k_), normalize_routing_weights_, fp4_gemv_pdl, stream);
+            static_cast<int>(k_), normalize_routing_weights_, fp4_gemv_pdl, stream, d_active_rows);
       }
     }
     IAllocatorUniquePtr<int> blocked_expert_counts;
@@ -3068,6 +3410,10 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
             expert_indices, SafeInt<size_t>(moe_params.num_rows) * SafeInt<size_t>(k_), stream));
       }
 #endif
+      if (has_offload_full_view) {
+        CUDA_RETURN_IF_ERROR(LaunchQMoERemapExpertIndicesInPlace(
+            expert_indices, offload_full_view.slot_table_dev, expanded, stream));
+      }
       if (!ck::fusedBuildExpertMapsSortFirstToken(
               expert_indices, p_r2u, unpermuted_row_to_permuted_row, p_exp, p_efto,
               num_rows, num_experts, static_cast<int>(k_), 0, num_experts, stream)) {
@@ -3351,7 +3697,7 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
                     fc1_scales != nullptr && fc2_scales != nullptr,
                 "INT2 or mixed-width CUDA QMoE requires raw weights and scales for FC1 and FC2.");
 
-    const int fc1_n = static_cast<int>(is_fused_swiglu ? moe_params.inter_size * 2 : moe_params.inter_size);
+    const int fc1_n = static_cast<int>(is_fused_gated ? moe_params.inter_size * 2 : moe_params.inter_size);
     const int fc1_k = static_cast<int>(moe_params.hidden_size);
     const int fc2_n = static_cast<int>(moe_params.hidden_size);
     const int fc2_k = static_cast<int>(moe_params.inter_size);
@@ -3748,6 +4094,8 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
   activation_params.beta = activation_beta_;
   activation_params.swiglu_fusion = swiglu_fusion;
   activation_params.limit = swiglu_limit_;
+  activation_params.swiglu_limit_after_activation = swiglu_limit_after_activation_;
+  activation_params.is_situ = is_situ_;
   if (split_fp8_fc1) {
     activation_params.alpha = 1.0f;
     activation_params.beta = 0.0f;
@@ -3962,6 +4310,8 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
 }
 
 Status QMoE::ComputeInt3(OpKernelContext* context) const {
+  ORT_RETURN_IF_NOT(!is_situ_ && routing_type_ == 0 && routed_scaling_factor_ == 1.0f,
+                    "INT3 QMoE does not support activation_type='situ' or sigmoid routing.");
   const bool use_prepacked_int3 =
       enable_int3_tc_prepack_ && packed_fc1_weights_ && packed_fc1_scales_ &&
       packed_fc2_weights_ && packed_fc2_scales_;
@@ -4101,8 +4451,16 @@ Status QMoE::ComputeInt3(OpKernelContext* context) const {
   if (rows == 0) return Status::OK();
   const size_t element_size = input->DataType()->Size();
 
-  static const int int3_prefill_min_rows =
-      onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_INT3_PREFILL_MIN_ROWS", 16);
+  static const int int3_prefill_min_rows_env =
+      onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_INT3_PREFILL_MIN_ROWS", -1);
+  // Prepacked INT3 tensor-core decode (Int3TcCoalescedKernel) avoids RepackPrepackedInt3ToSm80Int4ActiveExperts +
+  // TransposeScales + CUTLASS M=32 padding overhead when many experts are sparsely activated (e.g. B=4 verify).
+  const int int3_prefill_min_rows =
+      int3_prefill_min_rows_env >= 0
+          ? int3_prefill_min_rows_env
+          : ((use_prepacked_int3 && params.is_bfloat16 && experts >= 128 && block_size_ == 64)
+                 ? std::max(16, int(512 / std::max<int64_t>(1, k_)) + 1)
+                 : 16);
   namespace ck = onnxruntime::llm::kernels::cutlass_kernels;
   // The Tensor Core path reads packed weights as 8/4/16-byte words (2/3/4 bits) and the activations and biases as
   // 16-byte vectors. Externally bound tensors can start at any element boundary of a larger allocation, so
@@ -4110,8 +4468,28 @@ Status QMoE::ComputeInt3(OpKernelContext* context) const {
   const auto is_aligned = [](const Tensor* tensor, size_t alignment) {
     return tensor == nullptr || reinterpret_cast<uintptr_t>(tensor->DataRaw()) % alignment == 0;
   };
+  params.grouped_rows = 4;
+  const bool grouped_prefill =
+      params.is_bfloat16 && !use_prepacked_int3 && rows >= 32 && experts <= 512 &&
+      block_size_ == 32 && params.fc1.bits == 3 && params.fc2.bits == 3 &&
+      first_zeros == nullptr && second_zeros == nullptr && router_weights == nullptr && !use_sparse_mixer_ &&
+      hidden % 256 == 0 && intermediate % 128 == 0 && is_aligned(input, 16) && is_aligned(output, 16) &&
+      SafeInt<size_t>(params.grouped_rows) * hidden * element_size + params.grouped_rows * sizeof(int) <= GetDeviceProp().sharedMemPerBlockOptin &&
+      SafeInt<size_t>(params.grouped_rows) * intermediate * element_size + params.grouped_rows * sizeof(int) <= GetDeviceProp().sharedMemPerBlockOptin &&
+      enable_int3_grouped_prefill_;
+  params.allow_compact_grouped_workspace = grouped_prefill;
+  if (grouped_prefill) {
+    params.tensor_core_min_routes = 0;
+    if (enable_int3_tc_compatibility_) {
+      params.tensor_core_min_routes = int3_tc_min_routes_;
+      params.tensor_core_compatibility_error = int3_tc_compatibility_ulps_ * 0x1p-24f;
+      params.tensor_core_compatibility_fc2_error = int3_tc_compatibility_fc2_ulps_ * 0x1p-24f;
+      params.tensor_core_compatibility_verify = int3_tc_compatibility_verify_;
+      params.grouped_rows = 8;
+    }
+  }
   const bool can_use_tc_prefill =
-      !disable_int3_tc_prefill_ && rows >= int3_prefill_min_rows &&
+      !grouped_prefill && !disable_int3_tc_prefill_ && rows >= int3_prefill_min_rows &&
       first_zeros == nullptr && second_zeros == nullptr &&
       router_weights == nullptr && !use_sparse_mixer_ &&
       sm_ >= 80 && experts <= 512 &&
@@ -4211,14 +4589,20 @@ Status QMoE::ComputeInt3(OpKernelContext* context) const {
     }
   }
 
+  const size_t routing_words = grouped_prefill ? 10 : 5;
+  const bool tc_compatibility = params.tensor_core_compatibility_error > 0.0f;
+  const size_t compatibility_columns = tc_compatibility ? std::max(hidden, intermediate) : 0;
   const size_t per_row_bytes =
-      SafeInt<size_t>(k_) * (SafeInt<size_t>(intermediate + hidden) * element_size + 5 * sizeof(int));
+      SafeInt<size_t>(k_) * (SafeInt<size_t>(intermediate + hidden) * element_size +
+                             SafeInt<size_t>(compatibility_columns + routing_words) * sizeof(int));
   const size_t budget = std::min<size_t>(int_dequant_max_scratch_bytes_, size_t{64} << 20);
-  ORT_RETURN_IF_NOT(per_row_bytes <= budget, "INT3 QMoE scratch budget cannot accommodate one token.");
-  size_t tile_rows = std::min<size_t>(rows, budget / per_row_bytes);
+  const size_t grouped_header_bytes = (grouped_prefill ? 4 * sizeof(int) : 0) + (tc_compatibility ? 4 * sizeof(int) : 0);
+  ORT_RETURN_IF_NOT(budget > grouped_header_bytes && per_row_bytes <= budget - grouped_header_bytes,
+                    "INT3 QMoE scratch budget cannot accommodate one token.");
+  size_t tile_rows = std::min<size_t>(rows, (budget - grouped_header_bytes) / per_row_bytes);
   if (row_tile_size_ > 0) tile_rows = std::min<size_t>(tile_rows, row_tile_size_);
   if (use_prepacked_int3) {
-    tile_rows = std::min<size_t>(tile_rows, std::max<size_t>(1, 256 / static_cast<size_t>(k_)));
+    tile_rows = std::min<size_t>(tile_rows, std::max<size_t>(1, 512 / static_cast<size_t>(k_)));
   }
   tile_rows = std::min<size_t>(tile_rows, std::numeric_limits<int>::max() / std::max<int64_t>(hidden, SafeInt<int64_t>(k_) * intermediate));
   ORT_RETURN_IF_NOT(tile_rows > 0, "INT3 QMoE dimensions exceed launch limits.");
@@ -4234,6 +4618,23 @@ Status QMoE::ComputeInt3(OpKernelContext* context) const {
   params.fc2_partial = static_cast<char*>(activation.get()) + act_bytes;
   params.experts = selected.get();
   params.routing_scales = scales.get();
+  IAllocatorUniquePtr<int> grouped_workspace;
+  IAllocatorUniquePtr<int> compatibility_workspace;
+  size_t compatibility_workspace_bytes = 0;
+  if (tc_compatibility) {
+    const size_t words = SafeInt<size_t>(routes) * compatibility_columns + 4;
+    compatibility_workspace = GetScratchBuffer<int>(words, GetComputeStream(context));
+    params.tensor_core_compatibility_workspace = compatibility_workspace.get();
+    compatibility_workspace_bytes = SafeInt<size_t>(words) * sizeof(int);
+  }
+  size_t grouped_workspace_bytes = 0;
+  if (grouped_prefill) {
+    const size_t max_tiles = routes / params.grouped_rows + std::min<size_t>(routes, params.num_experts);
+    const size_t grouped_words = SafeInt<size_t>(routes) + 4 + SafeInt<size_t>(max_tiles) * 3;
+    grouped_workspace = GetScratchBuffer<int>(grouped_words, GetComputeStream(context));
+    grouped_workspace_bytes = SafeInt<size_t>(grouped_words) * sizeof(int);
+    params.grouped_shared_memory_limit = GetDeviceProp().sharedMemPerBlockOptin;
+  }
   // Only the tensor-core kernels read the prepacked layout. They load the activations and store the output as 16-byte
   // vectors, and an externally bound tensor can start at any element boundary of a larger allocation. A misaligned
   // binding would select a byte-safe kernel that reads the prepacked weights as raw ones and returns wrong results, so
@@ -4251,6 +4652,7 @@ Status QMoE::ComputeInt3(OpKernelContext* context) const {
   }
   for (int64_t offset = 0; offset < rows; offset += tile_rows) {
     params.rows = narrow<int>(std::min<size_t>(tile_rows, rows - offset));
+    params.grouped_workspace = params.rows >= 32 ? grouped_workspace.get() : nullptr;
     const size_t tile_bytes = SafeInt<size_t>(params.rows) * hidden * element_size;
     const char* tile_input = static_cast<const char*>(input->DataRaw()) + offset * hidden * element_size;
     char* tile_output = static_cast<char*>(output->MutableDataRaw()) + offset * hidden * element_size;
@@ -4305,7 +4707,20 @@ Status QMoE::ComputeInt3(OpKernelContext* context) const {
           selected.get(), SafeInt<size_t>(params.rows) * SafeInt<size_t>(k_), stream));
     }
 #endif
-    CUDA_RETURN_IF_ERROR(LaunchInt3Moe(params, stream));
+    bool used_grouped = false;
+    bool used_tensor_core = false;
+    CUDA_RETURN_IF_ERROR(LaunchInt3Moe(params, stream,
+                                       enable_kernel_debug_info_ ? &used_grouped : nullptr,
+                                       enable_kernel_debug_info_ ? &used_tensor_core : nullptr));
+    if (enable_kernel_debug_info_) {
+      const size_t total_scratch_bytes = SafeInt<size_t>(act_bytes) + fc2_part_bytes +
+                                         SafeInt<size_t>(routes) * 5 * sizeof(int) + grouped_workspace_bytes +
+                                         compatibility_workspace_bytes;
+      PrintQMoEKernelDebugInfo(used_grouped ? "int3_grouped_prefill" : (used_tensor_core ? "int3_tensor_core" : "int3_fallback"),
+                               rows, tile_rows, params.rows, cur_routes, cur_routes,
+                               grouped_workspace_bytes, total_scratch_bytes);
+      std::cout << "QMoE INT3 TensorCore=" << used_tensor_core << std::endl;
+    }
     if (stage_output) {
       CUDA_RETURN_IF_ERROR(
           cudaMemcpyAsync(tile_output, staged_output.get(), tile_bytes, cudaMemcpyDeviceToDevice, stream));

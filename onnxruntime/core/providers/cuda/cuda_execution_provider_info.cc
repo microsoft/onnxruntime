@@ -20,6 +20,7 @@ constexpr const char* kUserComputeStream = "user_compute_stream";
 constexpr const char* kMemLimit = "gpu_mem_limit";
 constexpr const char* kArenaExtendStrategy = "arena_extend_strategy";
 constexpr const char* kCudnnConvAlgoSearch = "cudnn_conv_algo_search";
+constexpr const char* kConvPlanCacheSize = "conv_plan_cache_size";
 constexpr const char* kDoCopyInDefaultStream = "do_copy_in_default_stream";
 constexpr const char* kGpuExternalAlloc = "gpu_external_alloc";
 constexpr const char* kGpuExternalFree = "gpu_external_free";
@@ -40,6 +41,8 @@ constexpr const char* kUseTF32 = "use_tf32";
 constexpr const char* kFuseConvBias = "fuse_conv_bias";
 constexpr const char* kSdpaKernel = "sdpa_kernel";
 constexpr const char* kExternalDataLoaderReadingThreads = "external_data_loader_reading_threads";
+constexpr const char* kExternalDataLoaderPinnedMemoryBytes = "external_data_loader_pinned_memory_bytes";
+constexpr const char* kExternalDataLoaderChunkBytes = "external_data_loader_chunk_bytes";
 
 }  // namespace provider_option_names
 }  // namespace cuda
@@ -115,6 +118,14 @@ CUDAExecutionProviderInfo CUDAExecutionProviderInfo::FromProviderOptions(const P
           .AddAssignmentToEnumReference(
               cuda::provider_option_names::kCudnnConvAlgoSearch,
               ort_cudnn_conv_algo_search_mapping, info.cudnn_conv_algo_search)
+          .AddValueParser(
+              cuda::provider_option_names::kConvPlanCacheSize,
+              [&info](const std::string& value_str) -> Status {
+                ORT_RETURN_IF_ERROR(ParseStringWithClassicLocale(value_str, info.conv_plan_cache_size));
+                ORT_RETURN_IF_NOT(info.conv_plan_cache_size > 0,
+                                  cuda::provider_option_names::kConvPlanCacheSize, " must be a positive integer.");
+                return Status::OK();
+              })
           .AddAssignmentToReference(cuda::provider_option_names::kDoCopyInDefaultStream, info.do_copy_in_default_stream)
           .AddAssignmentToReference(cuda::provider_option_names::kCudnnConvUseMaxWorkspace, info.cudnn_conv_use_max_workspace)
           .AddAssignmentToReference(cuda::provider_option_names::kEnableCudaGraph, info.enable_cuda_graph)
@@ -155,6 +166,51 @@ CUDAExecutionProviderInfo CUDAExecutionProviderInfo::FromProviderOptions(const P
                     cuda::provider_option_names::kExternalDataLoaderReadingThreads,
                     " must be between 0 and ",
                     OrtCUDAProviderOptionsV2::kMaxExternalDataLoaderReadingThreadCount, ".");
+                info.external_data_loader_reading_threads_explicit = true;
+                return Status::OK();
+              })
+          .AddValueParser(
+              cuda::provider_option_names::kExternalDataLoaderPinnedMemoryBytes,
+              [&info](const std::string& value_str) -> Status {
+                ORT_RETURN_IF_ERROR(
+                    ParseStringWithClassicLocale(value_str, info.external_data_loader_pinned_memory_bytes));
+                ORT_RETURN_IF_NOT(
+                    info.external_data_loader_pinned_memory_bytes >=
+                            OrtCUDAProviderOptionsV2::kMinExternalDataLoaderPinnedMemoryBytes &&
+                        info.external_data_loader_pinned_memory_bytes <=
+                            OrtCUDAProviderOptionsV2::kMaxExternalDataLoaderPinnedMemoryBytes &&
+                        (info.external_data_loader_pinned_memory_bytes %
+                         OrtCUDAProviderOptionsV2::kExternalDataLoaderPinnedMemoryAlignment) == 0,
+                    cuda::provider_option_names::kExternalDataLoaderPinnedMemoryBytes,
+                    " must be between ",
+                    OrtCUDAProviderOptionsV2::kMinExternalDataLoaderPinnedMemoryBytes,
+                    " and ",
+                    OrtCUDAProviderOptionsV2::kMaxExternalDataLoaderPinnedMemoryBytes,
+                    " bytes and a multiple of ",
+                    OrtCUDAProviderOptionsV2::kExternalDataLoaderPinnedMemoryAlignment, ".");
+                info.external_data_loader_pinned_memory_bytes_explicit = true;
+                return Status::OK();
+              })
+          .AddValueParser(
+              cuda::provider_option_names::kExternalDataLoaderChunkBytes,
+              [&info](const std::string& value_str) -> Status {
+                ORT_RETURN_IF_ERROR(
+                    ParseStringWithClassicLocale(value_str, info.external_data_loader_chunk_bytes));
+                ORT_RETURN_IF_NOT(
+                    info.external_data_loader_chunk_bytes >=
+                            OrtCUDAProviderOptionsV2::kMinExternalDataLoaderChunkBytes &&
+                        info.external_data_loader_chunk_bytes <=
+                            OrtCUDAProviderOptionsV2::kMaxExternalDataLoaderChunkBytes &&
+                        (info.external_data_loader_chunk_bytes %
+                         OrtCUDAProviderOptionsV2::kExternalDataLoaderChunkAlignment) == 0,
+                    cuda::provider_option_names::kExternalDataLoaderChunkBytes,
+                    " must be between ",
+                    OrtCUDAProviderOptionsV2::kMinExternalDataLoaderChunkBytes,
+                    " and ",
+                    OrtCUDAProviderOptionsV2::kMaxExternalDataLoaderChunkBytes,
+                    " bytes and a multiple of ",
+                    OrtCUDAProviderOptionsV2::kExternalDataLoaderChunkAlignment, ".");
+                info.external_data_loader_chunk_bytes_explicit = true;
                 return Status::OK();
               })
           .AddValueParser(
@@ -199,6 +255,7 @@ ProviderOptions CUDAExecutionProviderInfo::ToProviderOptions(const CUDAExecution
        EnumToName(arena_extend_strategy_mapping, info.arena_extend_strategy)},
       {cuda::provider_option_names::kCudnnConvAlgoSearch,
        EnumToName(ort_cudnn_conv_algo_search_mapping, info.cudnn_conv_algo_search)},
+      {cuda::provider_option_names::kConvPlanCacheSize, MakeStringWithClassicLocale(info.conv_plan_cache_size)},
       {cuda::provider_option_names::kDoCopyInDefaultStream, MakeStringWithClassicLocale(info.do_copy_in_default_stream)},
       {cuda::provider_option_names::kCudnnConvUseMaxWorkspace, MakeStringWithClassicLocale(info.cudnn_conv_use_max_workspace)},
       {cuda::provider_option_names::kEnableCudaGraph, MakeStringWithClassicLocale(info.enable_cuda_graph)},
@@ -216,6 +273,10 @@ ProviderOptions CUDAExecutionProviderInfo::ToProviderOptions(const CUDAExecution
       {cuda::provider_option_names::kFuseConvBias, MakeStringWithClassicLocale(info.fuse_conv_bias)},
       {cuda::provider_option_names::kExternalDataLoaderReadingThreads,
        MakeStringWithClassicLocale(info.external_data_loader_reading_threads)},
+      {cuda::provider_option_names::kExternalDataLoaderPinnedMemoryBytes,
+       MakeStringWithClassicLocale(info.external_data_loader_pinned_memory_bytes)},
+      {cuda::provider_option_names::kExternalDataLoaderChunkBytes,
+       MakeStringWithClassicLocale(info.external_data_loader_chunk_bytes)},
   };
 
   return options;
@@ -229,6 +290,7 @@ ProviderOptions CUDAExecutionProviderInfo::ToProviderOptions(const OrtCUDAProvid
       {cuda::provider_option_names::kMemLimit, MakeStringWithClassicLocale(info.gpu_mem_limit)},
       {cuda::provider_option_names::kArenaExtendStrategy, EnumToName(arena_extend_strategy_mapping, info.arena_extend_strategy)},
       {cuda::provider_option_names::kCudnnConvAlgoSearch, EnumToName(ort_cudnn_conv_algo_search_mapping, info.cudnn_conv_algo_search)},
+      {cuda::provider_option_names::kConvPlanCacheSize, MakeStringWithClassicLocale(info.conv_plan_cache_size)},
       {cuda::provider_option_names::kDoCopyInDefaultStream, MakeStringWithClassicLocale(info.do_copy_in_default_stream)},
       {cuda::provider_option_names::kCudnnConvUseMaxWorkspace, MakeStringWithClassicLocale(info.cudnn_conv_use_max_workspace)},
       {cuda::provider_option_names::kMinNumRunsBeforeCudaGraphCapture,
@@ -245,6 +307,10 @@ ProviderOptions CUDAExecutionProviderInfo::ToProviderOptions(const OrtCUDAProvid
       {cuda::provider_option_names::kSdpaKernel, MakeStringWithClassicLocale(info.sdpa_kernel)},
       {cuda::provider_option_names::kExternalDataLoaderReadingThreads,
        MakeStringWithClassicLocale(info.external_data_loader_reading_threads)},
+      {cuda::provider_option_names::kExternalDataLoaderPinnedMemoryBytes,
+       MakeStringWithClassicLocale(info.external_data_loader_pinned_memory_bytes)},
+      {cuda::provider_option_names::kExternalDataLoaderChunkBytes,
+       MakeStringWithClassicLocale(info.external_data_loader_chunk_bytes)},
   };
 
   return options;

@@ -9,6 +9,7 @@
 #include "core/providers/webgpu/compute_context.h"
 #include "core/providers/webgpu/math/subgroup_matrix_tiling.h"
 #include "core/providers/webgpu/vendor/intel/intel_device_info.h"
+#include "core/providers/webgpu/vendor/intel/math/gemm_subgroup_utils.h"
 #include "core/providers/webgpu/vendor/intel/math/subgroup_matrix_tiling_selector.h"
 
 // Pretuned tile + split-K table baked into the build; consulted before the
@@ -225,6 +226,81 @@ SubgroupMatrixTiling SelectConvTiling(uint32_t N, uint32_t K) {
 
 }  // namespace
 
+// Staged (shared-memory) tiling: a 4x4 grid of subgroups (512 invocations) whose
+// global loads of each tile_k deep A and B slice are shared through workgroup
+// memory, instead of every subgroup re-reading its operands as in the direct
+// tiling. Two shapes, tuned on Xe3-LPG over M 77-8192, N 320-10240, K 320-5120:
+//   wide: 64x128 output tile, 2x2 subgroup matrices per subgroup, tile_k 32,
+//         once there are >= 256 such tiles;
+//   base: 64x64 output tile, 2x1 subgroup matrices per subgroup, tile_k 64,
+//         for smaller outputs.
+// The direct tiling is kept for M < 64 (not measured; the tiles would be mostly
+// padding), for N < 64 or K < 64 (e.g. pointwise Conv with few channels, where
+// the zero-filled part of the staged tile and slice dominates), for 64x64 grids
+// that cannot fill the GPU (16 subgroups per tile and no split-K, so the direct
+// tiling's split-K keeps more subgroups busy) unless K is short (<= 256, little
+// to split) and there are at least 8 tiles over at least two tile columns, and
+// for long K (> 2048) when the 64x64 grid under-fills the GPU (< 48 workgroups,
+// where direct split-K wins). Large long-K grids stay staged: over M 256-8192 it
+// ran 1.1x-2.6x faster than direct, which won only a few M 4096 shapes by <= 1.2x.
+// batch (independent tile grids, MatMul only) scales the tile counts.
+// nullopt leaves the problem to the direct-load table/heuristic.
+std::optional<SubgroupMatrixTiling> SelectStagedTiling(std::string_view arch, uint32_t M, uint32_t N, uint32_t K,
+                                                       uint32_t batch) {
+  // Only tuned on Xe3-LPG so far.
+  if (arch != gpu_arch::kXe3Lpg || K % kSubgroupMatrixK != 0 || M < 64 || N < 64 || K < 64) {
+    return std::nullopt;
+  }
+  auto tile_count = [](uint32_t dim, uint32_t tile) { return uint64_t{(dim + tile - 1) / tile}; };
+  const uint64_t base_tiles = uint64_t{batch} * tile_count(M, 64) * tile_count(N, 64);
+  if (base_tiles * 16 < EffectiveHwSubgroups(arch) && (K > 256 || base_tiles < 8 || tile_count(N, 64) < 2)) {
+    return std::nullopt;
+  }
+  if (K > 2048 && base_tiles < 48) {
+    return std::nullopt;
+  }
+  if (uint64_t{batch} * tile_count(M, 64) * tile_count(N, 128) >= 256) {
+    return SubgroupMatrixTiling{64, 128, /*split_k=*/1, /*sg_grid_m=*/4, /*sg_grid_n=*/4, /*tile_k=*/32};
+  }
+  return SubgroupMatrixTiling{64, 64, /*split_k=*/1, /*sg_grid_m=*/4, /*sg_grid_n=*/4, /*tile_k=*/64};
+}
+
+// Conv staged tiling: 128x64 output tiles on an 8x2 grid of subgroups (512
+// invocations, 2x2 subgroup matrices each) sharing each 32 deep im2col A slice
+// and weight slice through workgroup memory. Tuned on Xe3-LPG against 64x64,
+// 64x128 and 128x128 tiles and tile_k 16 / 64. Used only when its tile grid
+// fills the GPU; below that the direct tiling's split-K keeps more subgroups
+// busy. K < 64 would leave most of each 32 deep slice zero-filled and is left
+// to the direct tiling too, as are outputs of fewer than kMinM rows per image: a
+// big N or batch can still fill the GPU, but the 128 row M tile is then mostly
+// zero padding and split-K is lost. Measured on Xe3-LPG, Conv is slower with
+// staged at M <= 36 and faster from M = 49 (7x7).
+std::optional<SubgroupMatrixTiling> SelectConvStagedTiling(std::string_view arch, uint32_t M, uint32_t N, uint32_t K,
+                                                           uint32_t batch) {
+  constexpr uint32_t kTileM = 128, kTileN = 64, kGridM = 8, kGridN = 2;
+  constexpr uint32_t kMinM = 48;
+  if (arch != gpu_arch::kXe3Lpg || M < kMinM || K % kSubgroupMatrixK != 0 || K < 64) {
+    return std::nullopt;
+  }
+  auto tile_count = [](uint32_t dim, uint32_t tile) { return uint64_t{(dim + tile - 1) / tile}; };
+  const uint64_t subgroups = uint64_t{batch} * tile_count(M, kTileM) * tile_count(N, kTileN) * kGridM * kGridN;
+  if (subgroups < EffectiveHwSubgroups(arch)) {
+    return std::nullopt;
+  }
+  return SubgroupMatrixTiling{kTileM, kTileN, /*split_k=*/1, kGridM, kGridN, /*tile_k=*/32};
+}
+
+SubgroupMatrixTilingSelector CreateSubgroupMatrixStagedTilingSelector(
+    const ComputeContextBase& context) {
+  if (context.AdapterInfo().vendor != std::string_view{"intel"}) {
+    return nullptr;
+  }
+  return [](const ComputeContext& context, uint32_t M, uint32_t N,
+            uint32_t K, uint32_t batch) -> std::optional<SubgroupMatrixTiling> {
+    return SelectStagedTiling(std::string_view{context.AdapterInfo().architecture}, M, N, K, batch);
+  };
+}
+
 SubgroupMatrixTilingSelector CreateSubgroupMatrixTilingSelector(
     const ComputeContextBase& context) {
   if (context.AdapterInfo().vendor != std::string_view{"intel"}) {
@@ -254,6 +330,17 @@ SubgroupMatrixTilingSelector CreateSubgroupMatrixConvTilingSelector(
       return std::nullopt;
     }
     return SelectConvTiling(N, K);
+  };
+}
+
+SubgroupMatrixTilingSelector CreateSubgroupMatrixConvStagedTilingSelector(
+    const ComputeContextBase& context) {
+  if (context.AdapterInfo().vendor != std::string_view{"intel"}) {
+    return nullptr;
+  }
+  return [](const ComputeContext& context, uint32_t M, uint32_t N,
+            uint32_t K, uint32_t batch) -> std::optional<SubgroupMatrixTiling> {
+    return SelectConvStagedTiling(std::string_view{context.AdapterInfo().architecture}, M, N, K, batch);
   };
 }
 

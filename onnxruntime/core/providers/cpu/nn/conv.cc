@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 /* Modifications Copyright (c) Microsoft. */
+// SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
 
 #include <algorithm>
 #include <vector>
@@ -213,7 +214,8 @@ Status Conv<float>::EnsurePackedChannelsLastFilter(concurrency::ThreadPool* thre
                                                    size_t filter_count_per_group,
                                                    size_t input_channels_per_group,
                                                    const TensorShapeVector& kernel_shape,
-                                                   const TensorShapeVector& dilations) const {
+                                                   const TensorShapeVector& dilations,
+                                                   bool is_depthwise) const {
   if (!can_cache_packed_filter_) {
     return Status::OK();
   }
@@ -228,32 +230,53 @@ Status Conv<float>::EnsurePackedChannelsLastFilter(concurrency::ThreadPool* thre
       return;
     }
 
-    packed_filter_group_stride_ =
-        ArmKleidiAI::MlasConvSymmetricChannelsLast2DFloatPackWSize(filter_count_per_group,
-                                                                   input_channels_per_group,
-                                                                   kernel_shape.data(),
-                                                                   dilations.data());
-    if (packed_filter_group_stride_ == 0) {
+    size_t packed_filter_size = 0;
+    if (is_depthwise) {
+      packed_filter_size = ArmKleidiAI::MlasDepthwiseConvPackWeightsAndBiasSize(
+          onnxruntime::narrow<size_t>(conv_attrs_.group),
+          onnxruntime::narrow<size_t>(kernel_shape[0]),
+          onnxruntime::narrow<size_t>(kernel_shape[1]));
+    } else {
+      packed_filter_group_stride_ =
+          ArmKleidiAI::MlasConvSymmetricChannelsLast2DFloatPackWSize(filter_count_per_group,
+                                                                     input_channels_per_group,
+                                                                     kernel_shape.data(),
+                                                                     dilations.data());
+      packed_filter_size = SafeInt<size_t>(packed_filter_group_stride_) *
+                           onnxruntime::narrow<size_t>(conv_attrs_.group);
+    }
+
+    if (packed_filter_size == 0) {
       packed_filter_status_ = ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
                                               "Failed to get KleidiAI packed filter size.");
       return;
     }
 
-    const size_t packed_filter_size =
-        packed_filter_group_stride_ * onnxruntime::narrow<size_t>(conv_attrs_.group);
     packed_filter_ = IAllocator::MakeUniquePtr<void>(alloc, packed_filter_size, true);
     memset(packed_filter_.get(), 0, packed_filter_size);
 
-    ArmKleidiAI::MlasConvSymmetricChannelsLast2DFloatPackW(filter_count_per_group,
-                                                           input_channels_per_group,
-                                                           kernel_shape.data(),
-                                                           dilations.data(),
-                                                           onnxruntime::narrow<size_t>(conv_attrs_.group),
-                                                           constant_filter_tensor_->Data<float>(),
-                                                           constant_bias_tensor_ ? constant_bias_tensor_->Data<float>() : nullptr,
-                                                           packed_filter_.get(),
-                                                           packed_filter_group_stride_,
-                                                           thread_pool);
+    if (is_depthwise) {
+      ArmKleidiAI::MlasDepthwiseConvPackWeightsAndBias(
+          onnxruntime::narrow<size_t>(conv_attrs_.group),
+          onnxruntime::narrow<size_t>(kernel_shape[0]),
+          onnxruntime::narrow<size_t>(kernel_shape[1]),
+          constant_filter_tensor_->Data<float>(),
+          constant_bias_tensor_ ? constant_bias_tensor_->Data<float>() : nullptr,
+          packed_filter_.get());
+    } else {
+      ArmKleidiAI::MlasConvSymmetricChannelsLast2DFloatPackW(filter_count_per_group,
+                                                             input_channels_per_group,
+                                                             kernel_shape.data(),
+                                                             dilations.data(),
+                                                             onnxruntime::narrow<size_t>(conv_attrs_.group),
+                                                             constant_filter_tensor_->Data<float>(),
+                                                             constant_bias_tensor_
+                                                                 ? constant_bias_tensor_->Data<float>()
+                                                                 : nullptr,
+                                                             packed_filter_.get(),
+                                                             packed_filter_group_stride_,
+                                                             thread_pool);
+    }
   });
 
   return packed_filter_status_;
@@ -279,8 +302,17 @@ Status Conv<float>::Compute(OpKernelContext* context) const {
   ORT_RETURN_IF_ERROR(conv_attrs_.ComputeKernelShape(W->Shape(), kernel_shape));
   const size_t kernel_rank = kernel_shape.size();
 
+  // Channels-last supports 2-D kernels, which may take the NHWC fast path, and
+  // 1-D kernels (Conv1d), which always take the layout-conversion fallback
+  // below. An NWC tensor [N, W, C] is laid out exactly as NHWC [N, 1, W, C],
+  // so that fallback handles 1-D with a unit height and no new code path.
+  //
+  // The NHWC transformer can hand this kernel a 1-D convolution; rejecting it
+  // here failed session creation for every Conv1d model on Arm64 (for example
+  // the two kernel_shape=[3] convolutions of the Whisper encoder).
   if (channels_last_) {
-    ORT_RETURN_IF_NOT(kernel_rank == 2, "Conv with channels_last layout currently supports 2D kernels.");
+    ORT_RETURN_IF_NOT(kernel_rank == 1 || kernel_rank == 2,
+                      "Conv with channels_last layout currently supports 1D and 2D kernels.");
   }
 
   ConvPadVector pads(conv_attrs_.pads);
@@ -297,13 +329,17 @@ Status Conv<float>::Compute(OpKernelContext* context) const {
   }
 
   TensorShapeVector Y_dims({N, M});
-  TensorShape input_shape = channels_last_ ? X->Shape().Slice(1, 3) : X->Shape().Slice(2);
+  TensorShape input_shape = channels_last_ ? X->Shape().Slice(1, 1 + kernel_rank) : X->Shape().Slice(2);
   ORT_RETURN_IF_ERROR(conv_attrs_.InferPadsAndOutputShape(input_shape, kernel_shape, strides, dilations, pads, Y_dims));
   if (channels_last_) {
-    Y_dims = {Y_dims[0], Y_dims[2], Y_dims[3], Y_dims[1]};
+    // [N, M, spatial...] -> [N, spatial..., M]
+    TensorShapeVector channels_last_dims{Y_dims[0]};
+    channels_last_dims.insert(channels_last_dims.end(), Y_dims.begin() + 2, Y_dims.end());
+    channels_last_dims.push_back(Y_dims[1]);
+    Y_dims = std::move(channels_last_dims);
   }
   Tensor* Y = context->Output(0, TensorShape(Y_dims));
-  TensorShape output_shape = channels_last_ ? TensorShape(Y_dims).Slice(1, 3) : Y->Shape().Slice(2);
+  TensorShape output_shape = channels_last_ ? TensorShape(Y_dims).Slice(1, 1 + kernel_rank) : Y->Shape().Slice(2);
 
   if (Y->Shape().Size() == 0) {
     return Status::OK();
@@ -351,7 +387,7 @@ Status Conv<float>::Compute(OpKernelContext* context) const {
   std::array<size_t, 2> dilations_size_t{};
   std::array<size_t, 4> pads_size_t{};
   std::array<size_t, 2> strides_size_t{};
-  if (wants_channels_last) {
+  if (wants_channels_last && kernel_rank == 2) {
     ORT_RETURN_IF_NOT(input_shape.NumDimensions() == 2, "Nhwc Conv fast-path expects 2D input shape.");
     for (size_t i = 0; i < 2; ++i) {
       input_shape_size_t[i] = narrow<size_t>(input_shape[i]);
@@ -365,31 +401,35 @@ Status Conv<float>::Compute(OpKernelContext* context) const {
   const size_t group_count = narrow<size_t>(conv_attrs_.group);
   const size_t input_channels_per_group = narrow<size_t>(C / conv_attrs_.group);
   const size_t filter_count_per_group = narrow<size_t>(M / conv_attrs_.group);
-  const bool nhwc_fastpath =
-      wants_channels_last && !sum_present &&
-      (MlasConvSupportsDenseChannelsLast2DFloatKernel(
-           kernel_rank,
-           narrow<size_t>(N),
-           group_count,
-           input_shape_size_t.data(),
-           kernel_shape_size_t.data(),
-           dilations_size_t.data(),
-           pads_size_t.data(),
-           strides_size_t.data(),
-           filter_count_per_group,
-           /*Beta*/ 0.0f) ||
-       MlasConvSupportsDepthwiseChannelsLast2DFloatKernel(
-           kernel_rank,
-           narrow<size_t>(N),
-           group_count,
-           input_channels_per_group,
-           input_shape_size_t.data(),
-           kernel_shape_size_t.data(),
-           dilations_size_t.data(),
-           pads_size_t.data(),
-           strides_size_t.data(),
-           filter_count_per_group,
-           /*Beta*/ 0.0f));
+  const bool dense_nhwc_fastpath =
+      wants_channels_last && kernel_rank == 2 && !sum_present &&
+      MlasConvSupportsDenseChannelsLast2DFloatKernel(
+          kernel_rank,
+          narrow<size_t>(N),
+          group_count,
+          input_shape_size_t.data(),
+          kernel_shape_size_t.data(),
+          dilations_size_t.data(),
+          pads_size_t.data(),
+          strides_size_t.data(),
+          filter_count_per_group,
+          /*Beta*/ 0.0f);
+  const bool depthwise_nhwc_fastpath =
+      wants_channels_last && kernel_rank == 2 && !sum_present &&
+      MlasConvSupportsDepthwiseChannelsLast2DFloatKernel(
+          kernel_rank,
+          narrow<size_t>(N),
+          group_count,
+          input_channels_per_group,
+          input_shape_size_t.data(),
+          kernel_shape_size_t.data(),
+          dilations_size_t.data(),
+          pads_size_t.data(),
+          strides_size_t.data(),
+          filter_count_per_group,
+          /*Beta*/ 0.0f);
+  const bool nhwc_fastpath = mlas_backend_kernel_selector_config_.use_kleidiai &&
+                             (dense_nhwc_fastpath || depthwise_nhwc_fastpath);
 
 #if defined(USE_KLEIDIAI) && defined(MLAS_TARGET_ARM64)
   if (nhwc_fastpath && can_cache_packed_filter_) {
@@ -397,7 +437,8 @@ Status Conv<float>::Compute(OpKernelContext* context) const {
                                                        filter_count_per_group,
                                                        input_channels_per_group,
                                                        kernel_shape,
-                                                       dilations));
+                                                       dilations,
+                                                       depthwise_nhwc_fastpath));
   }
 #endif
 
@@ -467,7 +508,7 @@ Status Conv<float>::Compute(OpKernelContext* context) const {
     if (wants_channels_last && !nhwc_fastpath) {
       const SafeInt<size_t> output_compute_size =
           SafeInt<size_t>(Y->Shape()[0]) * SafeInt<size_t>(M) *
-          SafeInt<size_t>(output_shape[0]) * SafeInt<size_t>(output_shape[1]);
+          SafeInt<size_t>(output_shape.Size());
       float* temp_output = static_cast<float*>(alloc->Alloc(sizeof(float) * output_compute_size));
       output_temp = BufferUniquePtr(temp_output, BufferDeleter(alloc));
       output_compute = temp_output;
@@ -476,12 +517,13 @@ Status Conv<float>::Compute(OpKernelContext* context) const {
     const float* input_compute = Xdata.data();
     BufferUniquePtr input_temp;
     if (wants_channels_last && !nhwc_fastpath) {
-      ORT_RETURN_IF_NOT(X->Shape().NumDimensions() == 4, "Nhwc fallback expects 4D input.");
+      ORT_RETURN_IF_NOT(X->Shape().NumDimensions() == 2 + kernel_rank,
+                        "Nhwc fallback expects an [N, spatial..., C] input.");
       const auto& x_dims = X->Shape().GetDims();
       const int64_t input_n = x_dims[0];
-      const int64_t input_h = x_dims[1];
-      const int64_t input_w = x_dims[2];
-      const int64_t input_c = x_dims[3];
+      const int64_t input_h = kernel_rank == 2 ? x_dims[1] : 1;
+      const int64_t input_w = kernel_rank == 2 ? x_dims[2] : x_dims[1];
+      const int64_t input_c = x_dims.back();
       const SafeInt<size_t> input_elements = SafeInt<size_t>(X->Shape().Size());
       float* temp_input = static_cast<float*>(alloc->Alloc(sizeof(float) * input_elements));
       input_temp = BufferUniquePtr(temp_input, BufferDeleter(alloc));
@@ -500,14 +542,19 @@ Status Conv<float>::Compute(OpKernelContext* context) const {
 
     if (wants_channels_last && !nhwc_fastpath) {
       const auto& y_dims = Y->Shape().GetDims();
-      ORT_RETURN_IF_NOT(y_dims.size() == 4, "Nhwc fallback expects 4D output.");
+      ORT_RETURN_IF_NOT(y_dims.size() == 2 + kernel_rank,
+                        "Nhwc fallback expects an [N, spatial..., M] output.");
+      const int64_t output_n = y_dims[0];
+      const int64_t output_h = kernel_rank == 2 ? y_dims[1] : 1;
+      const int64_t output_w = kernel_rank == 2 ? y_dims[2] : y_dims[1];
+      const int64_t output_c = y_dims.back();
       if (manual_sum) {
         const SafeInt<size_t> output_elements = SafeInt<size_t>(Y->Shape().Size());
         float* sum_nchw = static_cast<float*>(alloc->Alloc(sizeof(float) * output_elements));
         BufferUniquePtr sum_nchw_buffer(sum_nchw, BufferDeleter(alloc));
         ConvertNHWCToNCHW(sum_manual_data,
                           sum_nchw,
-                          y_dims[0], y_dims[3], y_dims[1], y_dims[2], thread_pool);
+                          output_n, output_c, output_h, output_w, thread_pool);
 
         auto output_span = gsl::make_span(output_compute, static_cast<size_t>(output_elements));
         auto sum_span = gsl::make_span(sum_nchw, static_cast<size_t>(output_elements));
@@ -515,7 +562,7 @@ Status Conv<float>::Compute(OpKernelContext* context) const {
           output_span[i] += sum_span[i];
         }
 
-        const auto activation_rows = narrow<size_t>(SafeInt<int64_t>(y_dims[0]) * y_dims[3]);
+        const auto activation_rows = narrow<size_t>(SafeInt<int64_t>(output_n) * output_c);
         const auto activation_cols = narrow<size_t>(output_shape.Size());
         MlasActivation(&activation_, output_compute, nullptr, activation_rows,
                        activation_cols, activation_cols);
@@ -523,7 +570,7 @@ Status Conv<float>::Compute(OpKernelContext* context) const {
 
       ConvertNCHWToNHWC(output_compute,
                         Ydata.data(),
-                        y_dims[0], y_dims[3], y_dims[1], y_dims[2], thread_pool);
+                        output_n, output_c, output_h, output_w, thread_pool);
     }
   } else {
     const int64_t input_image_size = input_shape.Size();

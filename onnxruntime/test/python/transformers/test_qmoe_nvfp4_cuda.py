@@ -342,6 +342,7 @@ class TestQMoENVFP4(unittest.TestCase):
         global_scale=None,
         fc1_global_scale=None,
         fc2_global_scale=None,
+        check_active_rows=False,
     ):
         self._skip_if_no_fp4()
 
@@ -456,9 +457,22 @@ class TestQMoENVFP4(unittest.TestCase):
         iobinding.bind_input("router_probs", "cuda", 0, onnx_elem, router_logits.shape, router_logits.data_ptr())
         iobinding.bind_output("output", "cuda", 0, onnx_elem, output_tensor.shape, output_tensor.data_ptr())
 
+        run_options = None
+        if check_active_rows:
+            eager_options = onnxruntime.RunOptions()
+            eager_options.add_run_config_entry("gpu_graph_id", "-1")
+            torch.cuda.synchronize()
+            session.run_with_iobinding(iobinding, eager_options)
+            iobinding.synchronize_outputs()
+            eager_output = output_tensor.clone()
+            active_word = torch.zeros(1, device=device, dtype=torch.int64)
+            run_options = onnxruntime.RunOptions()
+            run_options.add_run_config_entry("ep.cuda.decode_active_rows_ptr", str(active_word.data_ptr()))
+            torch.cuda.synchronize()
+
         iobinding.synchronize_inputs()
         try:
-            session.run_with_iobinding(iobinding)
+            session.run_with_iobinding(iobinding, run_options)
         except Exception as e:
             msg = str(e)
             if "ENABLE_FP4" in msg or "requires USE_FP4_QMOE" in msg or "stubbed out" in msg:
@@ -468,10 +482,12 @@ class TestQMoENVFP4(unittest.TestCase):
 
         if enable_cuda_graph:
             captured_output = output_tensor.clone()
-            output_tensor.zero_()
-            torch.cuda.synchronize()
-            session.run_with_iobinding(iobinding)
-            iobinding.synchronize_outputs()
+            # The first call completes warmup and capture; replay with the full window.
+            for _ in range(3):
+                output_tensor.zero_()
+                torch.cuda.synchronize()
+                session.run_with_iobinding(iobinding, run_options)
+                iobinding.synchronize_outputs()
             self.assertTrue(torch.equal(captured_output, output_tensor), "NVFP4 CUDA graph replay differs from capture")
 
         ort_output = output_tensor.clone()
@@ -520,6 +536,29 @@ class TestQMoENVFP4(unittest.TestCase):
             f"NVFP4 MoE parity check failed: max_diff={max_diff:.6f} > tolerance={tolerance:.6f} "
             f"(atol={atol}, normwise rtol={rtol_override})",
         )
+
+        if check_active_rows:
+            full_input, full_logits = input_tensor.clone(), router_logits.clone()
+            for count, live in (
+                (2, 2),
+                (5, 5),
+                (1, 1),
+                (num_tokens, num_tokens),
+                (257, num_tokens),
+                (-255, num_tokens),
+            ):
+                with self.subTest(count=count):
+                    input_tensor[:live].copy_(full_input[:live])
+                    router_logits[:live].copy_(full_logits[:live])
+                    input_tensor[live:].fill_(float("nan"))
+                    router_logits[live:].fill_(float("nan"))
+                    output_tensor.fill_(float("nan"))
+                    active_word.fill_(count)
+                    torch.cuda.synchronize()
+                    session.run_with_iobinding(iobinding, run_options)
+                    iobinding.synchronize_outputs()
+                    torch.testing.assert_close(output_tensor[:live], eager_output[:live], rtol=2e-2, atol=2e-2)
+                    torch.testing.assert_close(output_tensor[live:], torch.zeros_like(output_tensor[live:]))
 
         return ort_output
 
@@ -1068,20 +1107,57 @@ class TestQMoENVFP4(unittest.TestCase):
             enable_cuda_graph=True,
         )
 
+    @parameterized.expand(
+        [
+            (256, 8, TensorProto.FLOAT16),
+            (256, 8, TensorProto.BFLOAT16),
+            (512, 10, TensorProto.FLOAT16),
+            (512, 10, TensorProto.BFLOAT16),
+        ]
+    )
+    def test_nvfp4_fused_routing_cuda_graph_active_rows(self, num_experts, top_k, onnx_dtype):
+        if _cuda_sm() < 90:
+            self.skipTest("Fused NVFP4 routing requires SM90+")
+        num_tokens = 6
+        logits = numpy.zeros((num_tokens, num_experts), dtype=numpy.float32)
+        ranks = numpy.arange(top_k)
+        for row in range(num_tokens):
+            # Vary the selected experts across rows, with overlap and no ties at the top-k boundary.
+            logits[row, (row * 11 + ranks * 11) % num_experts] = (ranks + 1) / 8.0
+        self._run_nvfp4_moe_test(
+            hidden_size=128,
+            inter_size=128,
+            num_experts=num_experts,
+            top_k=top_k,
+            num_tokens=num_tokens,
+            onnx_dtype=onnx_dtype,
+            use_swiglu=True,
+            gemv_mode="1",
+            offline_prepacked=True,
+            enable_cuda_graph=True,
+            input_scale=0.5,
+            global_scale=0.005,
+            check_active_rows=True,
+            router_logits_override=logits,
+        )
+
     # Decode GEMV parity cases (row-major weights_prepacked=1, fused SwiGLU FC1) as
     # (default_fc1_decode, default_fc2_decode, optin_fc1_decode, optin_fc2_decode, fc1_scale_ok, fc2_scale_ok, shape).
     # - Cases 1-2: Qwen3.8 shapes (FC1 N=1280 K=2560 -> 8 K lanes, FC2 N=2560 K=640 -> 4 K lanes) at 10/20 expanded
     #   rows, inside the default SM90 envelope.
-    # - Case 3: Qwen3.8 shape at 60 expanded rows; declined by default (ORT_FP4_GEMV_DECODE_KERNEL=1 caps expanded
-    #   rows at 20) and enabled by opt-in ORT_FP4_GEMV_DECODE_KERNEL=2 (up to 80 expanded rows).
-    # - Case 4: Partial last K tile (98 and 34 blocks) at 6 expanded rows.
-    # - Case 5: Controlled global_scale just below 3.98 / 448 (table-free decode branch, eligible by default).
-    # - Case 6: Mixed per-projection scale eligibility (FC1 below 3.98 / 448, FC2 above); default mode runs
+    # - Case 3: Ornith-1.5-122B projection geometry (FC1 N=2048 K=3072, FC2 N=3072 K=1024, top_k=8) at 8 tokens
+    #   (64 expanded rows), inside the default SM90 envelope.
+    # - Case 4: Qwen3.8 shape at 70 expanded rows; declined by default (ORT_FP4_GEMV_DECODE_KERNEL=1 caps expanded
+    #   rows at 64) and enabled by opt-in ORT_FP4_GEMV_DECODE_KERNEL=2 (up to 80 expanded rows).
+    # - Case 5: K > 3072 (hidden_size=5120), declined by default and enabled by opt-in ORT_FP4_GEMV_DECODE_KERNEL=2.
+    # - Case 6: Partial last K tile (98 and 34 blocks) at 6 expanded rows.
+    # - Case 7: Controlled global_scale just below 3.98 / 448 (table-free decode branch, eligible by default).
+    # - Case 8: Mixed per-projection scale eligibility (FC1 below 3.98 / 448, FC2 above); default mode runs
     #   MoeGemvFp4DecodeKernel for FC1 and keeps MoeGemvFp4RawKPackedKernel for FC2.
-    # - Case 7: Controlled global_scale above 3.98 / 448; default mode keeps MoeGemvFp4RawKPackedKernel for both
+    # - Case 9: Controlled global_scale above 3.98 / 448; default mode keeps MoeGemvFp4RawKPackedKernel for both
     #   projections to avoid the slower generic decoder, while opt-in mode (ORT_FP4_GEMV_DECODE_KERNEL=2) exercises
     #   the generic Fp4I2FConverter branch inside MoeGemvFp4DecodeKernel.
-    # - Case 8: K % 32 != 0, declined in all modes in favor of MoeGemvFp4RawKPackedKernel.
+    # - Case 10: K % 32 != 0, declined in all modes in favor of MoeGemvFp4RawKPackedKernel.
     _DECODE_GEMV_CASES = (
         (
             True,
@@ -1102,13 +1178,22 @@ class TestQMoENVFP4(unittest.TestCase):
             dict(hidden_size=2560, inter_size=640, num_experts=16, top_k=10, num_tokens=2, use_bias=True),
         ),
         (
+            True,
+            True,
+            True,
+            True,
+            True,
+            True,
+            dict(hidden_size=3072, inter_size=1024, num_experts=16, top_k=8, num_tokens=8, use_bias=False),
+        ),
+        (
             False,
             False,
             True,
             True,
             True,
             True,
-            dict(hidden_size=2560, inter_size=640, num_experts=16, top_k=10, num_tokens=6, use_bias=False),
+            dict(hidden_size=2560, inter_size=640, num_experts=16, top_k=10, num_tokens=7, use_bias=False),
         ),
         (
             False,
@@ -1220,7 +1305,7 @@ for idx, case in enumerate(json.loads(sys.argv[2])):
         out = test._run_nvfp4_moe_test(onnx_dtype=onnx_dtype, gemv_mode="1", offline_prepacked=True, **case)
     names = sorted({
         e.name for e in prof.events()
-        if "MoeGemvFp4" in e.name or "FusedSoftmaxTopKMapsKernel" in e.name
+        if "MoeGemvFp4" in e.name or "FusedSoftmaxTopKMaps" in e.name
     })
     payload = base64.b64encode(out.view(torch.int16).cpu().numpy().tobytes()).decode()
     print("DECODE_GEMV_RESULT", str(idx), json.dumps(names), payload, sep="\\t", flush=True)
@@ -1402,9 +1487,30 @@ for idx, case in enumerate(json.loads(sys.argv[2])):
             use_swiglu=True,
             input_scale=0.1,
         )
+        base_case_256 = dict(
+            hidden_size=512,
+            inter_size=512,
+            num_experts=256,
+            top_k=8,
+            num_tokens=8,
+            use_bias=False,
+            use_swiglu=True,
+            input_scale=0.1,
+        )
         cases = [
             {**base_case, "enable_cuda_graph": False},
             {**base_case, "enable_cuda_graph": True},
+            *[
+                {
+                    **base_case_256,
+                    "top_k": top_k,
+                    "num_tokens": num_tokens,
+                    "enable_cuda_graph": enable_cuda_graph,
+                }
+                for top_k in (1, 2, 4, 6, 8)
+                for num_tokens in (1, 8)
+                for enable_cuda_graph in (False, True)
+            ],
         ]
         _, baseline_runs = self._run_decode_gemv_subprocess(onnx_dtype, cases, decode_mode=0)
         pdl_cupti, pdl_runs = self._run_decode_gemv_subprocess(
@@ -1435,8 +1541,11 @@ for idx, case in enumerate(json.loads(sys.argv[2])):
                 can_decode_default,
             )
             if pdl_cupti and sm >= 90 and decode_image_available and not case["enable_cuda_graph"]:
+                expected_route_kernel = (
+                    "FusedSoftmaxTopKMaps256Kernel" if case["num_experts"] == 256 else "FusedSoftmaxTopKMapsKernel"
+                )
                 self.assertTrue(
-                    any("FusedSoftmaxTopKMapsKernel" in name for name in pdl_kernels),
+                    any(expected_route_kernel in name for name in pdl_kernels),
                     (case, pdl_kernels),
                 )
             expected = torch.frombuffer(bytearray(base64.b64decode(baseline_payload)), dtype=torch.int16)

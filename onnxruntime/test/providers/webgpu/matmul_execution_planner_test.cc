@@ -1,14 +1,18 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <cstdint>
 #include <limits>
+#include <string_view>
 #include <type_traits>
 
 #include "gtest/gtest.h"
 
+#include "core/graph/onnx_protobuf.h"
 #include "core/providers/webgpu/math/matmul_algorithm.h"
 #include "core/providers/webgpu/math/matmul_execution_planner.h"
 #include "core/providers/webgpu/math/matmul_compute_dispatcher.h"
+#include "core/providers/webgpu/vendor/intel/math/gemm_subgroup.h"
 #include "core/providers/webgpu/vendor/intel/math/gemm_subgroup_utils.h"
 #include "core/providers/webgpu/vendor/intel/math/matmul_execution_planner.h"
 #include "core/providers/webgpu/vendor/intel/math/split_k_config.h"
@@ -422,21 +426,72 @@ TEST(MatMulExecutionPlannerTest, GemvAutomaticSelectionUsesPerformanceThresholds
   MatMulExecutionPlanner planner;
   MatMulAlgorithmSelectionParams params{};
   params.m = 1;
-  params.n = 16;
+  params.packed_m = 1;
+  params.n = 128;
   params.k = 2048;
   params.can_run_gemv = true;
 
   EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Gemv);
-
-  params.n = 12;
+  params.k = 2049;
   EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
-  params.n = 68;
+  params.k = 128;
+  params.n = 132;
   EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
-  params.n = 16;
-
+  params.n = 4;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
+  params.packed_m = 8;
+  params.m = 8;
+  params.n = 32;
+  params.k = 1024;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Gemv);
+  params.k = 1023;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
+  params.n = 36;
   params.k = 2047;
   EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
+  params.k = 2048;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Gemv);
+  params.n = 12;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
+  params.n = 16;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Gemv);
+  params.n = 64;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Gemv);
+  params.n = 68;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
+  params.n = 36;
   params.k = 8193;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
+}
+
+TEST(MatMulExecutionPlannerTest, GemvAutomaticSelectionIsIndependentOfEpilogue) {
+  MatMulExecutionPlanner planner;
+  MatMulAlgorithmSelectionParams params{};
+  params.m = 1;
+  params.packed_m = 1;
+  params.n = 128;
+  params.k = 8;
+  params.can_run_gemv = true;
+  for (bool has_bias : {false, true}) {
+    for (bool has_fused_activation : {false, true}) {
+      params.has_bias = has_bias;
+      params.has_fused_activation = has_fused_activation;
+      params.k = 8;
+      params.n = 128;
+      EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Gemv);
+      params.k = 128;
+      params.n = 8;
+      EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Gemv);
+      params.k = 2048;
+      params.n = 16;
+      EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Gemv);
+    }
+  }
+  params.n = 8;
+  params.k = 2049;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
+  params.k = 128;
+  params.packed_m = 2;
   EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
 }
 
@@ -896,6 +951,118 @@ TEST(MatMulExecutionPlanValidationTest, SubgroupRejectsFoldedBatchDispatchOverfl
   EXPECT_FALSE(planner.CreateExecutionPlan(params, MatMulAlgorithm::Subgroup, plan).IsOK());
   EXPECT_EQ(plan.algorithm, MatMulAlgorithm::Naive);
   EXPECT_TRUE(std::holds_alternative<MatMulNaiveConfiguration>(plan.configuration));
+}
+
+TEST(MatMulSubgroup16Test, KernelAndSubgroupSizeSelection) {
+  EXPECT_TRUE(intel::UseMatMulSubgroup16Kernel(intel::gpu_arch::kGen12Hp, 16));
+  EXPECT_FALSE(intel::UseMatMulSubgroup16Kernel(intel::gpu_arch::kGen12Hp, 8));
+  EXPECT_FALSE(intel::UseMatMulSubgroup16Kernel(intel::gpu_arch::kGen12Hp, 32));
+  for (const std::string_view architecture : {"gen-12lp", "xe-lpg", "xe-2lpg", "xe-3lpg"}) {
+    EXPECT_FALSE(intel::UseMatMulSubgroup16Kernel(architecture, 16)) << architecture;
+    // Other architectures keep the default selection (largest supported size first).
+    EXPECT_EQ(intel::SelectMatMulSubgroupSize(architecture, 8, 32, true), 32u) << architecture;
+  }
+
+  // gen-12hp takes size 16 whenever the device can run it, and otherwise falls back to the default selection.
+  EXPECT_EQ(intel::SelectMatMulSubgroupSize(intel::gpu_arch::kGen12Hp, 8, 32, true), 16u);
+  EXPECT_EQ(intel::SelectMatMulSubgroupSize(intel::gpu_arch::kGen12Hp, 16, 16, false), 16u);
+  EXPECT_FALSE(intel::SelectMatMulSubgroupSize(intel::gpu_arch::kGen12Hp, 8, 32, false).has_value());
+  EXPECT_EQ(intel::SelectMatMulSubgroupSize(intel::gpu_arch::kGen12Hp, 32, 32, true), 32u);
+}
+
+TEST(MatMulSubgroup16Test, RowsPerThread) {
+  // A wide output launches enough workgroups at any height, so only m limits the rows.
+  constexpr uint32_t kWideN = 65536;
+  EXPECT_EQ(intel::MatMulSubgroup16ElementsPerThreadY(8, kWideN, 1, false, true), 1);
+  EXPECT_EQ(intel::MatMulSubgroup16ElementsPerThreadY(16, kWideN, 1, false, true), 2);
+  EXPECT_EQ(intel::MatMulSubgroup16ElementsPerThreadY(32, kWideN, 1, false, true), 4);
+  EXPECT_EQ(intel::MatMulSubgroup16ElementsPerThreadY(4096, kWideN, 1, false, true), 8);
+
+  // f32 accumulators with scalar A loads are capped at 4 rows.
+  EXPECT_EQ(intel::MatMulSubgroup16ElementsPerThreadY(4096, kWideN, 1, /*f32_accumulator=*/true, /*a_vec4=*/false), 4);
+  EXPECT_EQ(intel::MatMulSubgroup16ElementsPerThreadY(4096, kWideN, 1, /*f32_accumulator=*/true, /*a_vec4=*/true), 8);
+
+  // 8 rows launch ceil(n / 64) * ceil(m / 64) workgroups; fewer than 320 drops the rows (to 2 for f16, 4 for f32).
+  EXPECT_EQ(intel::MatMulSubgroup16ElementsPerThreadY(1024, 1280, 1, false, true), 8);  // 20 * 16 = 320
+  EXPECT_EQ(intel::MatMulSubgroup16ElementsPerThreadY(960, 1280, 1, false, true), 4);   // 20 * 15 = 300
+  EXPECT_EQ(intel::MatMulSubgroup16ElementsPerThreadY(64, 512, 1, /*f32_accumulator=*/false, true), 2);
+  EXPECT_EQ(intel::MatMulSubgroup16ElementsPerThreadY(64, 512, 1, /*f32_accumulator=*/true, true), 4);
+
+  // Batches add workgroups (64 x 512 launches 8 with 8 rows), and a huge batch must not overflow.
+  EXPECT_EQ(intel::MatMulSubgroup16ElementsPerThreadY(64, 512, 40, false, true), 8);
+  EXPECT_EQ(intel::MatMulSubgroup16ElementsPerThreadY(64, 512, 39, false, true), 4);
+  EXPECT_EQ(intel::MatMulSubgroup16ElementsPerThreadY(64, 512, std::numeric_limits<uint64_t>::max(), false, true), 8);
+}
+
+TEST(IntelSubgroupAccumulatorTest, SeparateAccumulatorSelection) {
+  const auto use = [](std::string_view architecture, bool sg16, bool is_float, bool is_vec4, bool a_vec4,
+                      int64_t rows) {
+    return intel::UseSeparateAccumulators(architecture, sg16, is_float, is_vec4, a_vec4, rows);
+  };
+  EXPECT_TRUE(use(intel::gpu_arch::kXe2Lpg, false, true, false, false, 8));
+  // Each condition on its own switches it off.
+  EXPECT_FALSE(use(intel::gpu_arch::kXe2Lpg, true, true, false, false, 8));
+  EXPECT_FALSE(use(intel::gpu_arch::kXe2Lpg, false, false, false, false, 8));
+  EXPECT_FALSE(use(intel::gpu_arch::kXe2Lpg, false, true, true, false, 8));
+  EXPECT_FALSE(use(intel::gpu_arch::kXe2Lpg, false, true, false, true, 8));
+  EXPECT_FALSE(use(intel::gpu_arch::kXe2Lpg, false, true, false, false, 4));
+  for (const std::string_view architecture : {"gen-12lp", "gen-12hp", "xe-lpg", "xe-3lpg"}) {
+    EXPECT_FALSE(use(architecture, false, true, false, false, 8)) << architecture;
+  }
+}
+
+TEST(MatMulSubgroup16Test, SplitKReplacesTheSubgroup16KernelOnly) {
+  // Small output with a long K: split-K beats the subgroup-16 kernel, but not the default subgroup kernel.
+  MatMulAlgorithmSelectionParams params{};
+  params.m = 64;
+  params.packed_m = 64;
+  params.n = 512;
+  params.k = 1024;
+  params.batch_size = 1;
+  params.packed_batch_size = 1;
+  params.is_vec4 = true;
+  params.is_channels_last = true;
+  params.has_subgroup_capability = true;
+
+  const SplitKConfig gen12hp_config = intel::CreateSplitKConfig(intel::gpu_arch::kGen12Hp);
+  ASSERT_TRUE(gen12hp_config.UseSplitK(true, ActivationKind::None, 1, 64, 512, 1024));
+  intel::IntelMatMulExecutionPlanner gen12hp_planner{gen12hp_config};
+  params.adapter_architecture = intel::gpu_arch::kGen12Hp;
+  params.subgroup_size = 16;
+  EXPECT_EQ(gen12hp_planner.SelectAlgorithm(params), MatMulAlgorithm::PackedSplitK);
+  params.deterministic_compute = true;
+  EXPECT_EQ(gen12hp_planner.SelectAlgorithm(params), MatMulAlgorithm::Subgroup);
+
+  const SplitKConfig xe2_config = intel::CreateSplitKConfig("xe-2lpg");
+  ASSERT_TRUE(xe2_config.UseSplitK(true, ActivationKind::None, 1, 64, 512, 1024));
+  intel::IntelMatMulExecutionPlanner xe2_planner{xe2_config};
+  params.deterministic_compute = false;
+  params.adapter_architecture = "xe-2lpg";
+  params.subgroup_size = 32;
+  EXPECT_EQ(xe2_planner.SelectAlgorithm(params), MatMulAlgorithm::Subgroup);
+}
+
+TEST(MatMulExecutionPlanValidationTest, Subgroup16GeometryDoublesColumnDispatch) {
+  // 4194304 x 6291456 launches 65536 * 49152 workgroups with the default 32-wide tile, which fits in uint32, but
+  // 65536 * 98304 with the 16-wide subgroup-16 tile, which does not.
+  MatMulExecutionPlanner planner;
+  MatMulAlgorithmSelectionParams params{};
+  params.m = 4194304;
+  params.packed_m = params.m;
+  params.n = 6291456;
+  params.k = 1;
+  params.batch_size = 1;
+  params.packed_batch_size = 1;
+  params.a_data_type = ONNX_NAMESPACE::TensorProto_DataType_FLOAT16;
+  params.has_subgroup_capability = true;
+  params.subgroup_size = 16;
+  MatMulExecutionPlan plan{MatMulAlgorithm::Naive, MatMulNaiveConfiguration{}};
+
+  params.adapter_architecture = "gen-12lp";
+  EXPECT_TRUE(planner.CreateExecutionPlan(params, MatMulAlgorithm::Subgroup, plan).IsOK());
+
+  params.adapter_architecture = intel::gpu_arch::kGen12Hp;
+  EXPECT_FALSE(planner.CreateExecutionPlan(params, MatMulAlgorithm::Subgroup, plan).IsOK());
 }
 
 }  // namespace test

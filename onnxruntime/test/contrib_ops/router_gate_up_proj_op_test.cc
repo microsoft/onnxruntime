@@ -253,6 +253,15 @@ void RunRouterGateUpProjViewTest(const RouterGateUpCase& c, size_t x_offset, siz
 TEST(RouterGateUpProjTest, FusedSingleRow) { RunRouterGateUpProjTest<BFloat16>({1, 512, 128, 64}); }
 TEST(RouterGateUpProjTest, FusedOddRows) { RunRouterGateUpProjTest<BFloat16>({3, 1024, 256, 128}); }
 TEST(RouterGateUpProjTest, FusedEightRows) { RunRouterGateUpProjTest<BFloat16>({8, 2560, 512, 640}); }
+TEST(RouterGateUpProjTest, FusedEightRowsAtTileBoundary) {
+  // (1024/128 + 512/64) * 8 = 128 CTAs selects the 64-column kernel with two of five K iterations preloaded.
+  RunRouterGateUpProjTest<BFloat16>({8, 2560, 1024, 512});
+  RunRouterGateUpProjTest<MLFloat16>({8, 2560, 1024, 512});
+}
+TEST(RouterGateUpProjTest, FusedEightRowsAboveTileBoundary) {
+  RunRouterGateUpProjTest<BFloat16>({8, 2560, 1024, 576});
+  RunRouterGateUpProjTest<MLFloat16>({8, 2560, 1024, 576});
+}
 TEST(RouterGateUpProjTest, FusedClampAndBeta) {
   RunRouterGateUpProjTest<BFloat16>({5, 1024, 128, 64, 0.5f, 1.702f, 1.0f});
 }
@@ -261,6 +270,9 @@ TEST(RouterGateUpProjTest, FusedDynamicWeight) {
 }
 TEST(RouterGateUpProjTest, FusedExplicitActivation) { RunRouterGateUpProjTest<BFloat16>({2, 512, 128, 64}, "swiglu"); }
 TEST(RouterGateUpProjTest, GenericManyRows) { RunRouterGateUpProjTest<BFloat16>({40, 2560, 512, 640}); }
+TEST(RouterGateUpProjTest, GenericVectorizedManyRows) {
+  RunRouterGateUpProjTest<BFloat16>({256, 64, 512, 640, 0.5f, 1.702f, 1.0f});
+}
 TEST(RouterGateUpProjTest, GenericUnalignedK) { RunRouterGateUpProjTest<BFloat16>({4, 200, 48, 24}); }
 
 TEST(RouterGateUpProjTest, Float16FusedSingleRow) { RunRouterGateUpProjTest<MLFloat16>({1, 512, 128, 64}); }
@@ -269,6 +281,9 @@ TEST(RouterGateUpProjTest, Float16FusedClampAndBeta) {
   RunRouterGateUpProjTest<MLFloat16>({5, 1024, 128, 64, 0.5f, 1.702f, 1.0f});
 }
 TEST(RouterGateUpProjTest, Float16GenericManyRows) { RunRouterGateUpProjTest<MLFloat16>({40, 1024, 128, 64}); }
+TEST(RouterGateUpProjTest, Float16GenericVectorizedManyRows) {
+  RunRouterGateUpProjTest<MLFloat16>({256, 64, 512, 640, 0.5f, 1.702f, 1.0f});
+}
 
 // An empty reduction projects to zeros, as MatMul does; the schema accepts K = 0.
 TEST(RouterGateUpProjTest, ZeroReduction) { RunRouterGateUpProjTest<BFloat16>({1, 0, 128, 64}); }

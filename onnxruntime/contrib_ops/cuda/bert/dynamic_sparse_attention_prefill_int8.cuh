@@ -2,8 +2,8 @@
 // Licensed under the MIT License.
 //
 // INT8-cache variant of the tensor-core prefill kernel of DynamicSparseAttention (selected_only, main KV source,
-// bfloat16 query / output, head_size 256). One CTA handles one (query row, KV head); the heads of the GQA group form
-// the M dimension of an m16n8k16 MMA (padded to 16).
+// bfloat16 or float16 query, bfloat16 output, head_size 256). One CTA handles one (query row, KV head); the heads of
+// the GQA group form the M dimension of an m16n8k16 MMA (padded to 16).
 //
 // The same body also serves decode (kSplitK = true): the grid gets a third dimension, each CTA consumes a contiguous
 // range of the row's 64-candidate tiles and writes an un-normalized partial result (running maximum in the natural
@@ -27,7 +27,11 @@
 //     its heads in fp32 as well. A value scale at or below kInt8TcMaxValueScale never takes this path. Above it, a CTA
 //     takes it when one of its heads has a candidate kInt8TcTailDepth nats below its running maximum, about 7 standard
 //     deviations of Gaussian logits over 2048 candidates: a fraction of the CTAs when the standard deviation is about
-//     3 nats, practically none for 1 nat. The documentation lists measurements.
+//     3 nats, practically none for 1 nat. The documentation lists measurements. A new running maximum that is more
+//     than kInt8TcTailDepth nats above the previous one counts the same way. Only a much larger jump (about 87 nats,
+//     where the rescale factor drops below 2^-126) makes ex2.approx.ftz flush the rescale of the accumulator to zero
+//     and erase the earlier tiles' contribution, but the existing kInt8TcTailDepth threshold is reused as a
+//     conservative trigger for the fp32 fallback, so that the rescale never has to be tracked at finer granularity.
 // The gathered int8 rows stay int8 in shared memory (cp.async, double buffered, one tile ahead). A fragment read with
 // ldmatrix is converted to fp16 exactly in registers (1024 + (byte ^ 0x80) - 1152, "magic number" conversion) and
 // consumed by fp16 MMAs with fp32 accumulation, so the per-tile dequantization pass, its shared memory round trip and
@@ -71,7 +75,7 @@ constexpr int kIdxStages = 3;
 // removes it; the softmax denominator is accumulated in fp32 without it. A probability below 2^-29 is a subnormal
 // fp16 value of the tile (kInt8TcTailDepth nats below the running maximum). When some channel has
 // |value_scale| > kInt8TcMaxValueScale (so that |p * V * value_scale| for p <= 2^-40 can exceed 2^-17) and a valid
-// candidate is that deep, the CTA takes AttendRowFp32 instead.
+// candidate is that deep, or a running maximum rises by that much, the CTA takes AttendRowFp32 instead.
 constexpr float kInt8ProbScale = 32768.0f;  // 2^15
 constexpr float kInt8ProbInverseScale = 1.0f / kInt8ProbScale;
 constexpr float kInt8TcMaxValueScale = 65536.0f;  // 2^16
@@ -79,7 +83,8 @@ constexpr float kInt8TcTailDepth = 20.0f;         // nats; 2^-29 is 20.1
 
 // Largest softmax scale served by the kernel below (the op validates it as finite and non-negative). The error
 // bound on Q * key_scale rounded to fp16 grows linearly with it, so a larger scale would send ordinary data to the
-// fp32 fallback; the dispatcher uses the BF16-dequantizing prefill / CUDA-core decode kernels for it instead.
+// fp32 fallback; the dispatcher uses the BF16-dequantizing prefill (the generic kernels for float16 queries, which it
+// would round) / CUDA-core decode kernels for it instead.
 constexpr float kInt8TcMaxScale = 1.0f;
 
 // Largest bound on the change of a logit caused by rounding Q * key_scale to fp16 that the tensor-core path accepts:
@@ -97,6 +102,12 @@ constexpr size_t kInt8SharedBytes = 4 * static_cast<size_t>(kInt8TileBytes) + kI
                                     kMaxGroup * 4 * sizeof(float) + kInt8PBytes;
 // The split-K (decode) variant adds the tile of fp16 probability residuals.
 constexpr size_t kInt8SplitKSharedBytes = kInt8SharedBytes + kInt8PBytes;
+// Two-buffer variant (sK8[1] + sV8[1]) for GPUs with 100 KB shared memory per SM (SM 8.6 / 8.9 / 12.0 / 12.1) so two
+// CTAs can reside per SM concurrently while overlapping V[tile] copy with Q*K^T and K[tile+1] copy with P*V.
+constexpr size_t kInt8TwoBufferSharedBytes = 2 * static_cast<size_t>(kInt8TileBytes) +
+                                             kIdxStages * kTile * sizeof(int32_t) + kMaxGroup * 4 * sizeof(float) +
+                                             kInt8PBytes;
+constexpr size_t kInt8SplitKTwoBufferSharedBytes = kInt8TwoBufferSharedBytes + kInt8PBytes;
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void CpAsync16Zfill(uint32_t smem_dst, const void* gmem_src, bool valid) {
@@ -177,7 +188,15 @@ __device__ __noinline__ void AttendRowFp32(const __nv_bfloat16* __restrict__ que
                                            int query_position, float scale, int group,
                                            __nv_bfloat16* __restrict__ output, float* __restrict__ partial_max,
                                            float* __restrict__ partial_sum, float* __restrict__ partial_output,
-                                           int partial_block, int split_count, int warp, int lane) {
+                                           int partial_block, int split_count, int warp, int lane,
+                                           bool query_fp16 = false,
+                                           const int32_t* __restrict__ page_table = nullptr,
+                                           int main_capacity = 0,
+                                           const int8_t* __restrict__ fallback_key = nullptr,
+                                           const int8_t* __restrict__ fallback_value = nullptr,
+                                           const __nv_bfloat16* __restrict__ output_gate = nullptr,
+                                           InlineQPrepParams q_prep = {},
+                                           int rotary_pos = -1) {
   float ks[8];
   float vs[8];
 #pragma unroll
@@ -185,25 +204,77 @@ __device__ __noinline__ void AttendRowFp32(const __nv_bfloat16* __restrict__ que
     ks[j] = key_scale[lane + j * 32];
     vs[j] = value_scale[lane + j * 32];
   }
+  const __half* query_h = reinterpret_cast<const __half*>(query);
   for (int h = warp; h < group; h += kThreads / 32) {
     float q[8];
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
-      q[j] = __bfloat162float(query[static_cast<int64_t>(h) * kHeadDim + lane + j * 32]);
+      const int64_t q_idx = static_cast<int64_t>(h) * kHeadDim + lane + j * 32;
+      q[j] = query_fp16 ? __half2float(query_h[q_idx]) : __bfloat162float(query[q_idx]);
+    }
+    if constexpr (!kSplitK) {
+      if (q_prep.q_norm_weight != nullptr) {
+        float sq = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) sq += q[j] * q[j];
+#pragma unroll
+        for (int delta = 16; delta > 0; delta >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, delta);
+        const float inv_rms = rsqrtf(sq * (1.0f / static_cast<float>(kHeadDim)) + q_prep.qk_norm_epsilon);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          const int d = lane + j * 32;
+          const float w = q_prep.norm_fp32
+                              ? reinterpret_cast<const float*>(q_prep.q_norm_weight)[d]
+                              : __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(q_prep.q_norm_weight)[d]);
+          q[j] = q[j] * inv_rms * w;
+        }
+      }
+      if (q_prep.rotary_dim > 0 && rotary_pos >= 0 && rotary_pos < q_prep.rotary_max_position) {
+        const int half_rot = q_prep.rotary_dim >> 1;
+        const int half_j = half_rot >> 5;  // rotary_dim in {64, 128, 256} -> half_j in {1, 2, 4}
+        const int64_t cache_row = static_cast<int64_t>(rotary_pos) * half_rot;
+        for (int j = 0; j < half_j; ++j) {
+          const int64_t cache_idx = cache_row + j * 32 + lane;
+          const float c = q_prep.rotary_fp32
+                              ? reinterpret_cast<const float*>(q_prep.cos_cache)[cache_idx]
+                              : __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(q_prep.cos_cache)[cache_idx]);
+          const float s = q_prep.rotary_fp32
+                              ? reinterpret_cast<const float*>(q_prep.sin_cache)[cache_idx]
+                              : __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(q_prep.sin_cache)[cache_idx]);
+          const float a = q[j];
+          const float b = q[j + half_j];
+          q[j] = a * c - b * s;
+          q[j + half_j] = b * c + a * s;
+        }
+      }
     }
     float numerator[8] = {};
     float maximum = -FLT_MAX;
     float denominator = 0.0f;
     for (int i = begin; i < end; ++i) {
       const int index = row_indices[i];
-      if (index < 0 || index >= total || index > query_position) {
+      if (index < 0 || index >= total || index > query_position || (main_capacity > 0 && index >= main_capacity)) {
         continue;
       }
-      const int64_t offset = static_cast<int64_t>(index) * kHeadDim + lane;
+      int phys_index = index;
+      const int8_t* k_src = key;
+      const int8_t* v_src = value;
+      if (page_table != nullptr) {
+        const int sl = page_table[index >> 2];
+        if (sl >= 0) {
+          phys_index = (sl << 2) | (index & 3);
+        } else if (fallback_key != nullptr && fallback_value != nullptr) {
+          k_src = fallback_key;
+          v_src = fallback_value;
+        } else {
+          continue;
+        }
+      }
+      const int64_t offset = static_cast<int64_t>(phys_index) * kHeadDim + lane;
       float dot = 0.0f;
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
-        dot += q[j] * (static_cast<float>(key[offset + j * 32]) * ks[j]);
+        dot += q[j] * (static_cast<float>(k_src[offset + j * 32]) * ks[j]);
       }
 #pragma unroll
       for (int delta = 16; delta > 0; delta /= 2) {
@@ -221,7 +292,7 @@ __device__ __noinline__ void AttendRowFp32(const __nv_bfloat16* __restrict__ que
       denominator = denominator * correction + (shift_exp ? 0.0f : probability);
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
-        const float pv = probability * static_cast<float>(value[offset + j * 32]);
+        const float pv = probability * static_cast<float>(v_src[offset + j * 32]);
         numerator[j] = numerator[j] * correction + pv * (vs[j] * prob_unscale);
       }
       maximum = next_max;
@@ -242,7 +313,12 @@ __device__ __noinline__ void AttendRowFp32(const __nv_bfloat16* __restrict__ que
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
         const int d = lane + j * 32;
-        output[static_cast<int64_t>(h) * kHeadDim + d] = __float2bfloat16_rn(numerator[j] * inverse);
+        const int64_t out_off = static_cast<int64_t>(h) * kHeadDim + d;
+        float v = numerator[j] * inverse;
+        if (output_gate != nullptr) {
+          v *= SigmoidGate(__bfloat162float(output_gate[out_off]));
+        }
+        output[out_off] = __float2bfloat16_rn(v);
       }
     }
   }
@@ -255,7 +331,7 @@ __device__ __noinline__ void AttendRowFp32(const __nv_bfloat16* __restrict__ que
 // key_scale, value_scale: float [kv_heads, 256]. The normalized result goes to output; with kSplitK the partials
 // go to partial_max / partial_sum [rows * num_heads * split_count] and partial_output [.., 256] instead, indexed
 // (row * num_heads + head) * split_count + split (output is unused; partial_output must be 16-byte aligned).
-template <bool kSplitK>
+template <bool kSplitK, bool kTwoBufferSmem = false>
 __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionInt8TcKernel(
     const __nv_bfloat16* __restrict__ query,
     const int8_t* __restrict__ key,
@@ -275,12 +351,24 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionInt8TcKerne
     int max_selected,
     float scale,
     const float* __restrict__ key_scale,
-    const float* __restrict__ value_scale) {
+    const float* __restrict__ value_scale,
+    bool query_fp16 = false,
+    const int32_t* __restrict__ page_table = nullptr,
+    int kv_stride_capacity = 0,
+    const int8_t* __restrict__ fallback_key = nullptr,
+    const int8_t* __restrict__ fallback_value = nullptr,
+    const __nv_bfloat16* __restrict__ output_gate = nullptr,
+    InlineQPrepParams q_prep = {},
+    const int64_t* __restrict__ active_rows = nullptr,
+    const int32_t* __restrict__ union_tile_counts = nullptr,
+    int union_tile_stride_ints = 0,
+    int union_tiles_per_batch = 0) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   extern __shared__ __align__(16) unsigned char smem_raw[];
+  constexpr int kKVStages = kTwoBufferSmem ? 1 : 2;
   unsigned char* sK8 = smem_raw;
-  unsigned char* sV8 = smem_raw + 2 * kInt8TileBytes;
-  int32_t* sIdx = reinterpret_cast<int32_t*>(smem_raw + 4 * kInt8TileBytes);
+  unsigned char* sV8 = smem_raw + kKVStages * kInt8TileBytes;
+  int32_t* sIdx = reinterpret_cast<int32_t*>(smem_raw + 2 * kKVStages * kInt8TileBytes);
   float* sM = reinterpret_cast<float*>(sIdx + kIdxStages * kTile);
   __half* sP = reinterpret_cast<__half*>(sM + kMaxGroup * 4);
   __half* sQ = reinterpret_cast<__half*>(smem_raw);
@@ -293,9 +381,30 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionInt8TcKerne
   const int r0 = lane >> 2;  // MMA row of the C / A fragments (and row + 8)
   const int t = lane & 3;
   const int row = blockIdx.x;
+  if constexpr (kSplitK) {
+    if (row >= ActiveRows(active_rows, static_cast<int>(gridDim.x))) {
+      // Publish empty partials without reading inactive inputs.
+      const int group = num_heads / kv_num_heads;
+      if (tid < group) {
+        const int partial_block =
+            (row * num_heads + static_cast<int>(blockIdx.y) * group + tid) * split_count + static_cast<int>(blockIdx.z);
+        partial_max[partial_block] = -FLT_MAX;
+        partial_sum[partial_block] = 0.0f;
+      }
+      return;
+    }
+  }
   const int kv_head = blockIdx.y;
   const int batch = row / sequence_length;
   const int s = row - batch * sequence_length;
+  if constexpr (!kSplitK) {
+    if (union_tile_counts != nullptr) {
+      const int tile_idx = batch * union_tiles_per_batch + (s >> 3);
+      if (union_tile_counts[static_cast<size_t>(tile_idx) * union_tile_stride_ints] != -1) {
+        return;
+      }
+    }
+  }
   const int group = num_heads / kv_num_heads;
 
   const int64_t total_length = static_cast<int64_t>(seqlens_k[batch]) + 1;
@@ -304,9 +413,13 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionInt8TcKerne
   const int total = valid_length ? static_cast<int>(total_length) : 0;
   const int count = valid_length ? max(0, min(selected_counts[row], max_selected)) : 0;
   const int32_t* row_indices = selected_indices + static_cast<int64_t>(row) * max_selected;
-  const int64_t kv_head_offset = (static_cast<int64_t>(batch) * kv_num_heads + kv_head) * capacity * kHeadDim;
+  const int stride_cap = kv_stride_capacity > 0 ? kv_stride_capacity : capacity;
+  const int64_t kv_head_offset = (static_cast<int64_t>(batch) * kv_num_heads + kv_head) * stride_cap * kHeadDim;
   const int8_t* key_base = key + kv_head_offset;
   const int8_t* value_base = value + kv_head_offset;
+  const int64_t fallback_kv_head_offset = (static_cast<int64_t>(batch) * kv_num_heads + kv_head) * capacity * kHeadDim;
+  const int8_t* fallback_key_base = fallback_key != nullptr ? fallback_key + fallback_kv_head_offset : nullptr;
+  const int8_t* fallback_value_base = fallback_value != nullptr ? fallback_value + fallback_kv_head_offset : nullptr;
 
   // The 64-candidate tiles this CTA consumes: all of the row's for prefill, a contiguous range for a decode split.
   // A split without tiles only publishes an empty partial (maximum -FLT_MAX, sum 0), which the merge skips.
@@ -334,12 +447,110 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionInt8TcKerne
   // head, or when a value_scale is not finite. A finite value_scale above kInt8TcMaxValueScale only arms the check of
   // the probability depth after the tile loop.
   const __nv_bfloat16* query_group = query + (static_cast<int64_t>(row) * num_heads + kv_head * group) * kHeadDim;
+  const int rotary_pos = (!kSplitK && q_prep.rotary_dim > 0)
+                             ? (q_prep.position_ids != nullptr ? static_cast<int>(q_prep.position_ids[row])
+                                                               : query_position)
+                             : -1;
   bool needs_fp32 = false;
   bool large_value_scale = false;
   {
     const int chunk = tid & 31;
     const float4 k0 = *reinterpret_cast<const float4*>(key_scale + kv_head * kHeadDim + chunk * 8);
     const float4 k1 = *reinterpret_cast<const float4*>(key_scale + kv_head * kHeadDim + chunk * 8 + 4);
+    float qn[8];
+    float cs[8];
+    float sn[8];
+    const bool do_inline_norm = !kSplitK && q_prep.q_norm_weight != nullptr;
+    const bool do_inline_rotary =
+        !kSplitK && q_prep.rotary_dim > 0 && rotary_pos >= 0 && rotary_pos < q_prep.rotary_max_position;
+    const int half_lanes = do_inline_rotary ? ((q_prep.rotary_dim >> 1) >> 3) : 0;
+    if (do_inline_norm) {
+      if (q_prep.norm_fp32) {
+        const float4 w0 = *reinterpret_cast<const float4*>(
+            reinterpret_cast<const float*>(q_prep.q_norm_weight) + chunk * 8);
+        const float4 w1 = *reinterpret_cast<const float4*>(
+            reinterpret_cast<const float*>(q_prep.q_norm_weight) + chunk * 8 + 4);
+        qn[0] = w0.x;
+        qn[1] = w0.y;
+        qn[2] = w0.z;
+        qn[3] = w0.w;
+        qn[4] = w1.x;
+        qn[5] = w1.y;
+        qn[6] = w1.z;
+        qn[7] = w1.w;
+      } else {
+        const uint4 w = *reinterpret_cast<const uint4*>(
+            reinterpret_cast<const __nv_bfloat16*>(q_prep.q_norm_weight) + chunk * 8);
+        const float2 w01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w.x));
+        const float2 w23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w.y));
+        const float2 w45 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w.z));
+        const float2 w67 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w.w));
+        qn[0] = w01.x;
+        qn[1] = w01.y;
+        qn[2] = w23.x;
+        qn[3] = w23.y;
+        qn[4] = w45.x;
+        qn[5] = w45.y;
+        qn[6] = w67.x;
+        qn[7] = w67.y;
+      }
+    }
+    if (do_inline_rotary && chunk < 2 * half_lanes) {
+      const int half_rot = q_prep.rotary_dim >> 1;
+      const int cache_col = (chunk < half_lanes ? chunk : chunk - half_lanes) * 8;
+      const int64_t cache_off = static_cast<int64_t>(rotary_pos) * half_rot + cache_col;
+      if (q_prep.rotary_fp32) {
+        const float4 c0 = *reinterpret_cast<const float4*>(reinterpret_cast<const float*>(q_prep.cos_cache) + cache_off);
+        const float4 c1 = *reinterpret_cast<const float4*>(reinterpret_cast<const float*>(q_prep.cos_cache) + cache_off + 4);
+        const float4 s0 = *reinterpret_cast<const float4*>(reinterpret_cast<const float*>(q_prep.sin_cache) + cache_off);
+        const float4 s1 = *reinterpret_cast<const float4*>(reinterpret_cast<const float*>(q_prep.sin_cache) + cache_off + 4);
+        cs[0] = c0.x;
+        cs[1] = c0.y;
+        cs[2] = c0.z;
+        cs[3] = c0.w;
+        cs[4] = c1.x;
+        cs[5] = c1.y;
+        cs[6] = c1.z;
+        cs[7] = c1.w;
+        sn[0] = s0.x;
+        sn[1] = s0.y;
+        sn[2] = s0.z;
+        sn[3] = s0.w;
+        sn[4] = s1.x;
+        sn[5] = s1.y;
+        sn[6] = s1.z;
+        sn[7] = s1.w;
+      } else {
+        const uint4 cu = *reinterpret_cast<const uint4*>(
+            reinterpret_cast<const __nv_bfloat16*>(q_prep.cos_cache) + cache_off);
+        const uint4 su = *reinterpret_cast<const uint4*>(
+            reinterpret_cast<const __nv_bfloat16*>(q_prep.sin_cache) + cache_off);
+        const float2 c01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&cu.x));
+        const float2 c23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&cu.y));
+        const float2 c45 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&cu.z));
+        const float2 c67 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&cu.w));
+        const float2 s01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&su.x));
+        const float2 s23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&su.y));
+        const float2 s45 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&su.z));
+        const float2 s67 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&su.w));
+        cs[0] = c01.x;
+        cs[1] = c01.y;
+        cs[2] = c23.x;
+        cs[3] = c23.y;
+        cs[4] = c45.x;
+        cs[5] = c45.y;
+        cs[6] = c67.x;
+        cs[7] = c67.y;
+        sn[0] = s01.x;
+        sn[1] = s01.y;
+        sn[2] = s23.x;
+        sn[3] = s23.y;
+        sn[4] = s45.x;
+        sn[5] = s45.y;
+        sn[6] = s67.x;
+        sn[7] = s67.y;
+      }
+    }
     if (tid < kHeadDim / 4) {
       const float4 v = *reinterpret_cast<const float4*>(value_scale + kv_head * kHeadDim + tid * 4);
       needs_fp32 = !(fabsf(v.x) <= FLT_MAX) || !(fabsf(v.y) <= FLT_MAX) || !(fabsf(v.z) <= FLT_MAX) ||
@@ -364,14 +575,39 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionInt8TcKerne
       if (r < group) {
         rounding_error = 0.0f;
         const uint4 q = *reinterpret_cast<const uint4*>(query_group + static_cast<int64_t>(r) * kHeadDim + chunk * 8);
-        const float2 q01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.x));
-        const float2 q23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.y));
-        const float2 q45 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.z));
-        const float2 q67 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.w));
-        const __half2 h01 = to_half2(q01.x * k0.x, q01.y * k0.y);
-        const __half2 h23 = to_half2(q23.x * k0.z, q23.y * k0.w);
-        const __half2 h45 = to_half2(q45.x * k1.x, q45.y * k1.y);
-        const __half2 h67 = to_half2(q67.x * k1.z, q67.y * k1.w);
+        const float2 q01 = query_fp16 ? __half22float2(*reinterpret_cast<const __half2*>(&q.x))
+                                      : __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.x));
+        const float2 q23 = query_fp16 ? __half22float2(*reinterpret_cast<const __half2*>(&q.y))
+                                      : __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.y));
+        const float2 q45 = query_fp16 ? __half22float2(*reinterpret_cast<const __half2*>(&q.z))
+                                      : __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.z));
+        const float2 q67 = query_fp16 ? __half22float2(*reinterpret_cast<const __half2*>(&q.w))
+                                      : __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.w));
+        float qv[8] = {q01.x, q01.y, q23.x, q23.y, q45.x, q45.y, q67.x, q67.y};
+        if (do_inline_norm) {
+          float sq = 0.0f;
+#pragma unroll
+          for (int m = 0; m < 8; ++m) sq += qv[m] * qv[m];
+#pragma unroll
+          for (int offset = 16; offset > 0; offset >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, offset);
+          const float inv_rms = rsqrtf(sq * (1.0f / static_cast<float>(kHeadDim)) + q_prep.qk_norm_epsilon);
+#pragma unroll
+          for (int m = 0; m < 8; ++m) qv[m] = qv[m] * inv_rms * qn[m];
+        }
+        if (do_inline_rotary) {
+          const float sgn = chunk < half_lanes ? -1.0f : 1.0f;
+#pragma unroll
+          for (int m = 0; m < 8; ++m) {
+            const float partner = __shfl_xor_sync(0xffffffffu, qv[m], half_lanes);
+            if (chunk < 2 * half_lanes) {
+              qv[m] = qv[m] * cs[m] + sgn * partner * sn[m];
+            }
+          }
+        }
+        const __half2 h01 = to_half2(qv[0] * k0.x, qv[1] * k0.y);
+        const __half2 h23 = to_half2(qv[2] * k0.z, qv[3] * k0.w);
+        const __half2 h45 = to_half2(qv[4] * k1.x, qv[5] * k1.y);
+        const __half2 h67 = to_half2(qv[6] * k1.z, qv[7] * k1.w);
         packed.x = *reinterpret_cast<const uint32_t*>(&h01);
         packed.y = *reinterpret_cast<const uint32_t*>(&h23);
         packed.z = *reinterpret_cast<const uint32_t*>(&h45);
@@ -396,12 +632,15 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionInt8TcKerne
       AttendRowFp32<true>(query_group, key_base, value_base, kv_key_scale, kv_value_scale, row_indices,
                           tile_begin * kTile, min(count, (tile_begin + tiles) * kTile), total, query_position, scale,
                           group, nullptr, partial_max, partial_sum, partial_output, partial_block, split_count, warp,
-                          lane);
+                          lane, query_fp16, page_table, capacity, fallback_key_base, fallback_value_base);
     } else {
+      const int64_t group_off = (static_cast<int64_t>(row) * num_heads + kv_head * group) * kHeadDim;
       AttendRowFp32<false>(query_group, key_base, value_base, kv_key_scale, kv_value_scale, row_indices, 0, count,
                            total, query_position, scale, group,
-                           output + (static_cast<int64_t>(row) * num_heads + kv_head * group) * kHeadDim, nullptr,
-                           nullptr, nullptr, 0, 1, warp, lane);
+                           output + group_off, nullptr,
+                           nullptr, nullptr, 0, 1, warp, lane, query_fp16, page_table, capacity,
+                           fallback_key_base, fallback_value_base,
+                           output_gate != nullptr ? output_gate + group_off : nullptr, q_prep, rotary_pos);
     }
   };
   if (__syncthreads_or(needs_fp32)) {
@@ -424,8 +663,13 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionInt8TcKerne
   // sQ aliases sK8[0]: this barrier also tells the CTA whether the probability depth has to be checked (see below).
   const bool check_tail_depth = __syncthreads_or(large_value_scale);
 
+  // Encodings in sIdx: >= 0 physical hot-cache row; -1 invalid/masked; <= -2 overflow fallback row (-2 - raw).
   auto resolve_index = [&](int raw) -> int {
-    return (raw >= 0 && raw < total && raw <= query_position && raw < capacity) ? raw : -1;
+    if (raw < 0 || raw >= total || raw > query_position || raw >= capacity) return -1;
+    if (page_table == nullptr) return raw;
+    const int sl = page_table[raw >> 2];
+    if (sl >= 0) return (sl << 2) | (raw & 3);
+    return (fallback_key_base != nullptr && fallback_value_base != nullptr) ? (-2 - raw) : -1;
   };
 
   const int first_candidate = tile_begin * kTile;
@@ -443,21 +687,57 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionInt8TcKerne
   const int load_chunk = tid & 15;
 
   // 16 B per lane: 16 lanes per candidate row, 8 rows per pass, 8 passes per tile (K and V).
-  auto issue_tile = [&](int tile, int stage, int idx_buf) {
+  auto issue_k_tile = [&](int stage, int idx_buf) {
 #pragma unroll
     for (int i = 0; i < kTile / 8; ++i) {
       const int cand = i * 8 + (tid >> 4);
       const int index = sIdx[idx_buf * kTile + cand];
-      const bool valid = index >= 0;
-      const int64_t source = static_cast<int64_t>(valid ? index : 0) * kHeadDim + load_chunk * 16;
+      const bool is_fb = index <= -2;
+      const bool valid = index >= 0 || is_fb;
+      const int row_idx = is_fb ? (-2 - index) : (index >= 0 ? index : 0);
+      const int8_t* k_src = is_fb ? fallback_key_base : key_base;
+      const int64_t source = static_cast<int64_t>(row_idx) * kHeadDim + load_chunk * 16;
       const uint32_t offset = static_cast<uint32_t>(stage * kInt8TileBytes + cand * kInt8RowStride + load_chunk * 16);
-      CpAsync16Zfill(k_smem_base + offset, key_base + source, valid);
-      CpAsync16Zfill(v_smem_base + offset, value_base + source, valid);
+      CpAsync16Zfill(k_smem_base + offset, k_src + source, valid);
+    }
+  };
+  auto issue_v_tile = [&](int stage, int idx_buf) {
+#pragma unroll
+    for (int i = 0; i < kTile / 8; ++i) {
+      const int cand = i * 8 + (tid >> 4);
+      const int index = sIdx[idx_buf * kTile + cand];
+      const bool is_fb = index <= -2;
+      const bool valid = index >= 0 || is_fb;
+      const int row_idx = is_fb ? (-2 - index) : (index >= 0 ? index : 0);
+      const int8_t* v_src = is_fb ? fallback_value_base : value_base;
+      const int64_t source = static_cast<int64_t>(row_idx) * kHeadDim + load_chunk * 16;
+      const uint32_t offset = static_cast<uint32_t>(stage * kInt8TileBytes + cand * kInt8RowStride + load_chunk * 16);
+      CpAsync16Zfill(v_smem_base + offset, v_src + source, valid);
+    }
+  };
+  auto issue_tile = [&](int stage, int idx_buf) {
+#pragma unroll
+    for (int i = 0; i < kTile / 8; ++i) {
+      const int cand = i * 8 + (tid >> 4);
+      const int index = sIdx[idx_buf * kTile + cand];
+      const bool is_fb = index <= -2;
+      const bool valid = index >= 0 || is_fb;
+      const int row_idx = is_fb ? (-2 - index) : (index >= 0 ? index : 0);
+      const int8_t* k_src = is_fb ? fallback_key_base : key_base;
+      const int8_t* v_src = is_fb ? fallback_value_base : value_base;
+      const int64_t source = static_cast<int64_t>(row_idx) * kHeadDim + load_chunk * 16;
+      const uint32_t offset = static_cast<uint32_t>(stage * kInt8TileBytes + cand * kInt8RowStride + load_chunk * 16);
+      CpAsync16Zfill(k_smem_base + offset, k_src + source, valid);
+      CpAsync16Zfill(v_smem_base + offset, v_src + source, valid);
     }
   };
 
   if (tiles > 0) {
-    issue_tile(0, 0, 0);
+    if constexpr (kTwoBufferSmem) {
+      issue_k_tile(0, 0);
+    } else {
+      issue_tile(0, 0);
+    }
   }
   CpAsyncCommit();
 
@@ -488,14 +768,19 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionInt8TcKerne
   int idx_next = 1 % kIdxStages;   // (tile + 1) % 3
   int idx_next2 = 2 % kIdxStages;  // (tile + 2) % 3
   for (int tile = 0; tile < tiles; ++tile) {
-    CpAsyncWait<0>();  // K / V of this tile have landed (this thread's copies)
+    CpAsyncWait<0>();  // K (and V in 4-buffer mode) of this tile have landed
     __syncthreads();   // (1) everyone's copies are visible; the previous tile's smem consumers are done
 
-    const int stage = tile & 1;
-    if (tile + 1 < tiles) {
-      issue_tile(tile + 1, stage ^ 1, idx_next);
+    const int stage = kTwoBufferSmem ? 0 : (tile & 1);
+    if constexpr (kTwoBufferSmem) {
+      issue_v_tile(0, idx_cur);
+      CpAsyncCommit();
+    } else {
+      if (tile + 1 < tiles) {
+        issue_tile(stage ^ 1, idx_next);
+      }
+      CpAsyncCommit();
     }
-    CpAsyncCommit();
     // Raw indices of tile + 2: loaded now, resolved and stored at the end of the iteration (hides the load latency).
     int raw_next2 = -1;
     const bool stage_next2 = (tile + 2 < tiles) && tid < kTile;
@@ -533,10 +818,10 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionInt8TcKerne
     const int cbase = warp * 16 + 2 * t;
     const int2 ia = *reinterpret_cast<const int2*>(sIdx + idx_cur * kTile + cbase);
     const int2 ib = *reinterpret_cast<const int2*>(sIdx + idx_cur * kTile + cbase + 8);
-    const bool va0 = ia.x >= 0;
-    const bool va1 = ia.y >= 0;
-    const bool vb0 = ib.x >= 0;
-    const bool vb1 = ib.y >= 0;
+    const bool va0 = ia.x != -1;
+    const bool va1 = ia.y != -1;
+    const bool vb0 = ib.x != -1;
+    const bool vb1 = ib.y != -1;
     const float s00 = va0 ? acc_s[0][0] * scale : -FLT_MAX;
     const float s01 = va1 ? acc_s[0][1] * scale : -FLT_MAX;
     const float s02 = vb0 ? acc_s[1][0] * scale : -FLT_MAX;
@@ -583,13 +868,20 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionInt8TcKerne
     const float p13 = vb1 ? FastExp2(d13 * kLog2e) : 0.0f;
     run_sum0 = run_sum0 * alpha0 + ((p00 + p01) + (p02 + p03));
     run_sum1 = run_sum1 * alpha1 + ((p10 + p11) + (p12 + p13));
-    run_max0 = new_max0;
-    run_max1 = new_max1;
     if (check_tail_depth) {
       const float low0 = fminf(fminf(va0 ? d00 : 0.0f, va1 ? d01 : 0.0f), fminf(vb0 ? d02 : 0.0f, vb1 ? d03 : 0.0f));
       const float low1 = fminf(fminf(va0 ? d10 : 0.0f, va1 ? d11 : 0.0f), fminf(vb0 ? d12 : 0.0f, vb1 ? d13 : 0.0f));
-      lowest_depth = fminf(lowest_depth, fminf(low0, low1));
+      // A new maximum also pushes the candidates accumulated so far that many nats down. A very large jump (about 87
+      // nats or more) makes ex2.approx.ftz flush alpha to zero (below 2^-126), erasing the accumulator that a large
+      // value scale can amplify. The rescale therefore counts as a depth too, and the shared kInt8TcTailDepth threshold
+      // triggers the fp32 fallback long before the flush can happen (an empty accumulator, run_max == -FLT_MAX, has
+      // nothing to lose).
+      const float rescale0 = run_max0 > -FLT_MAX ? run_max0 - new_max0 : 0.0f;
+      const float rescale1 = run_max1 > -FLT_MAX ? run_max1 - new_max1 : 0.0f;
+      lowest_depth = fminf(lowest_depth, fminf(fminf(low0, low1), fminf(rescale0, rescale1)));
     }
+    run_max0 = new_max0;
+    run_max1 = new_max1;
     {
       const float x00 = p00 * kInt8ProbScale;
       const float x01 = p01 * kInt8ProbScale;
@@ -623,7 +915,16 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionInt8TcKerne
             __floats2half2_rn(x12 - f11.x, x13 - f11.y);
       }
     }
-    __syncthreads();  // (3) the probability tile (and its residual) is visible
+    if constexpr (kTwoBufferSmem) {
+      CpAsyncWait<0>();  // V of this tile has landed in sV8[0]
+    }
+    __syncthreads();  // (3) the probability tile (and its residual, plus V in 2-buffer mode) is visible
+    if constexpr (kTwoBufferSmem) {
+      if (tile + 1 < tiles) {
+        issue_k_tile(0, idx_next);
+      }
+      CpAsyncCommit();
+    }
 
     // The maximum rarely changes after the first tiles: skip the accumulator rescale when the whole warp is unchanged.
     if (__any_sync(0xffffffffu, alpha0 != 1.0f || alpha1 != 1.0f)) {
@@ -759,31 +1060,54 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionInt8TcKerne
       const int dim = warp * 64 + chunk * 16 + t * 4;
       const float4 vs = *reinterpret_cast<const float4*>(value_scale + kv_head * kHeadDim + dim);
       if (r0 < group) {
-        __nv_bfloat16* dst = output + (static_cast<int64_t>(row) * num_heads + kv_head * group + r0) * kHeadDim + dim;
-        const __nv_bfloat162 lo =
-            __floats2bfloat162_rn(acc_o[2 * chunk][0] * inv0 * vs.x, acc_o[2 * chunk + 1][0] * inv0 * vs.y);
-        const __nv_bfloat162 hi =
-            __floats2bfloat162_rn(acc_o[2 * chunk][1] * inv0 * vs.z, acc_o[2 * chunk + 1][1] * inv0 * vs.w);
+        const int64_t out_off = (static_cast<int64_t>(row) * num_heads + kv_head * group + r0) * kHeadDim + dim;
+        float v0 = acc_o[2 * chunk][0] * inv0 * vs.x;
+        float v1 = acc_o[2 * chunk + 1][0] * inv0 * vs.y;
+        float v2 = acc_o[2 * chunk][1] * inv0 * vs.z;
+        float v3 = acc_o[2 * chunk + 1][1] * inv0 * vs.w;
+        if (output_gate != nullptr) {
+          const uint2 g = *reinterpret_cast<const uint2*>(output_gate + out_off);
+          const float2 g01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&g.x));
+          const float2 g23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&g.y));
+          v0 *= SigmoidGate(g01.x);
+          v1 *= SigmoidGate(g01.y);
+          v2 *= SigmoidGate(g23.x);
+          v3 *= SigmoidGate(g23.y);
+        }
+        const __nv_bfloat162 lo = __floats2bfloat162_rn(v0, v1);
+        const __nv_bfloat162 hi = __floats2bfloat162_rn(v2, v3);
         uint2 packed;
         packed.x = *reinterpret_cast<const uint32_t*>(&lo);
         packed.y = *reinterpret_cast<const uint32_t*>(&hi);
-        *reinterpret_cast<uint2*>(dst) = packed;
+        *reinterpret_cast<uint2*>(output + out_off) = packed;
       }
       if (r0 + 8 < group) {
-        __nv_bfloat16* dst =
-            output + (static_cast<int64_t>(row) * num_heads + kv_head * group + r0 + 8) * kHeadDim + dim;
-        const __nv_bfloat162 lo =
-            __floats2bfloat162_rn(acc_o[2 * chunk][2] * inv1 * vs.x, acc_o[2 * chunk + 1][2] * inv1 * vs.y);
-        const __nv_bfloat162 hi =
-            __floats2bfloat162_rn(acc_o[2 * chunk][3] * inv1 * vs.z, acc_o[2 * chunk + 1][3] * inv1 * vs.w);
+        const int64_t out_off = (static_cast<int64_t>(row) * num_heads + kv_head * group + r0 + 8) * kHeadDim + dim;
+        float v0 = acc_o[2 * chunk][2] * inv1 * vs.x;
+        float v1 = acc_o[2 * chunk + 1][2] * inv1 * vs.y;
+        float v2 = acc_o[2 * chunk][3] * inv1 * vs.z;
+        float v3 = acc_o[2 * chunk + 1][3] * inv1 * vs.w;
+        if (output_gate != nullptr) {
+          const uint2 g = *reinterpret_cast<const uint2*>(output_gate + out_off);
+          const float2 g01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&g.x));
+          const float2 g23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&g.y));
+          v0 *= SigmoidGate(g01.x);
+          v1 *= SigmoidGate(g01.y);
+          v2 *= SigmoidGate(g23.x);
+          v3 *= SigmoidGate(g23.y);
+        }
+        const __nv_bfloat162 lo = __floats2bfloat162_rn(v0, v1);
+        const __nv_bfloat162 hi = __floats2bfloat162_rn(v2, v3);
         uint2 packed;
         packed.x = *reinterpret_cast<const uint32_t*>(&lo);
         packed.y = *reinterpret_cast<const uint32_t*>(&hi);
-        *reinterpret_cast<uint2*>(dst) = packed;
+        *reinterpret_cast<uint2*>(output + out_off) = packed;
       }
     }
   }
 #else
+  (void)output_gate;
+  (void)q_prep;
   (void)query;
   (void)key;
   (void)value;
@@ -803,6 +1127,11 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionInt8TcKerne
   (void)scale;
   (void)key_scale;
   (void)value_scale;
+  (void)query_fp16;
+  (void)page_table;
+  (void)kv_stride_capacity;
+  (void)fallback_key;
+  (void)fallback_value;
 #endif
 }
 

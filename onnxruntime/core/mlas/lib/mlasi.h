@@ -1788,6 +1788,11 @@ struct MLAS_CONV_SYM_POST_PROCESS_PARAMS {
 enum MlasCoreType { mlas_core_unknown = 0, mlas_core_little = 2, mlas_core_big = 3 };
 
 
+#if defined(__linux__) && defined(MLAS_TARGET_AMD64) && defined(MLAS_ENABLE_TEST_HOOKS)
+bool MlasInitAMX();
+bool MlasAMXCheckOSSupportForTesting(unsigned long bitmask, bool (*probe)(int, void*), void* context);
+#endif
+
 struct MLAS_PLATFORM {
 
     MLAS_PLATFORM(void);
@@ -2262,6 +2267,7 @@ MlasConvDepthwiseFloat_CHW(
 
 #endif
 
+#if defined(MLAS_TARGET_AMD64)
 void
 MlasConvDepthwiseWithMultiplierFloat_CHW(
     const MLAS_CONV_PARAMETERS* Parameters,
@@ -2271,7 +2277,6 @@ MlasConvDepthwiseWithMultiplierFloat_CHW(
     const float* Zeros
     );
 
-#if defined(MLAS_TARGET_AMD64)
 void
 MlasConvDepthwiseMultiplier2CHWKernel7x7S2Avx512F(
     const float* Input,

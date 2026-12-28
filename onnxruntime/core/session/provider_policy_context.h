@@ -14,8 +14,6 @@ namespace onnxruntime {
 struct SelectionInfo {
   OrtEpFactory* ep_factory;
   std::vector<const OrtEpDevice*> devices;
-  std::vector<const OrtHardwareDevice*> hardware_devices;
-  std::vector<const OrtKeyValuePairs*> ep_metadata;
 };
 
 class IEpPolicySelector {
@@ -59,7 +57,7 @@ class ProviderPolicyContext {
   std::vector<const OrtEpDevice*> OrderDevices(const std::vector<const OrtEpDevice*>& devices);
 
   Status LogTelemetry(InferenceSession& sess,
-                      const OrtSessionOptions& options,
+                      const EpSelectionPolicy& policy,
                       const std::vector<const OrtEpDevice*>& execution_devices,
                       const std::vector<const OrtEpDevice*>& devices_selected);
 
