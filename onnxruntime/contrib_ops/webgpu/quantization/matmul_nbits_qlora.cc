@@ -105,11 +105,11 @@ class QLoRABatchedDownProgram final : public Program<QLoRABatchedDownProgram> {
   bool triple_;
 };
 
-// SmallM stores the base projection separately. Compute the rank-32 up projection
-// and add it to that base output in one dispatch.
+// Compute the rank-32 up projection and add it to a separate base output.
 class QLoRAOutputProgram final : public Program<QLoRAOutputProgram> {
  public:
-  explicit QLoRAOutputProgram(bool acc_f32) : Program{"QLoRAOutputVec4"}, acc_f32_(acc_f32) {}
+  explicit QLoRAOutputProgram(bool acc_f32, bool tiled)
+      : Program{tiled ? "QLoRAOutputTiled" : "QLoRAOutputVec4"}, acc_f32_(acc_f32), tiled_(tiled) {}
   ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(QLoRAOutputProgram);
   WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES({"size", ProgramUniformVariableDataType::Uint32},
                                           {"N", ProgramUniformVariableDataType::Uint32},
@@ -120,7 +120,29 @@ class QLoRAOutputProgram final : public Program<QLoRAOutputProgram> {
     const auto& lora_b = shader.AddInput("lora_b");
     const auto& lora_b_scales = shader.AddInput("lora_b_scales");
     const auto& output = shader.AddOutput("output", ShaderUsage::UseElementTypeAlias);
-    ORT_RETURN_IF_ERROR(GenerateQLoRAUp(shader, lora_t, lora_b, lora_b_scales, acc_f32_));
+    ORT_RETURN_IF_ERROR(GenerateQLoRAUp(shader, lora_t, lora_b, lora_b_scales, acc_f32_, tiled_, tiled_, tiled_));
+    if (tiled_) {
+      // Reuse a 32-column block of dequantized up weights across 16 rows.
+      // Each lane stores one vec4. All lanes participate in staging, including tile tails.
+      shader.MainFunctionBody()
+          << "let col_tiles = (uniforms.N + 31u) / 32u;\n"
+          << "let col_start = workgroup_idx % col_tiles * 32u;\n"
+          << "let weight_col = local_idx / 4u;\n"
+          << "let rank4 = local_idx % 4u * 2u;\n"
+          << "let weight_col_global = col_start + weight_col;\n"
+          << "if (weight_col_global < uniforms.N) {\n"
+          << "  qlora_b_tile[qlora_b_tile_offset(weight_col, rank4)] = qlora_weight(weight_col_global, rank4);\n"
+          << "  qlora_b_tile[qlora_b_tile_offset(weight_col, rank4 + 1u)] = qlora_weight(weight_col_global, rank4 + 1u);\n"
+          << "}\n"
+          << "workgroupBarrier();\n"
+          << "let row = workgroup_idx / col_tiles * 16u + local_idx / 8u;\n"
+          << "let col = col_start + local_idx % 8u * 4u;\n"
+          << "if (col < uniforms.N && row < uniforms.size) {\n"
+          << "  let offset = row * (uniforms.N / 4u) + col / 4u;\n"
+          << output.SetByOffset("offset", MakeString(base.GetByOffset("offset"), " + qlora_delta4(row, col)"))
+          << "\n}\n";
+      return Status::OK();
+    }
     const auto value = MakeString(base.GetByOffset("global_idx"),
                                   " + qlora_delta(global_idx / uniforms.N, global_idx % uniforms.N)");
     shader.MainFunctionBody()
@@ -132,12 +154,21 @@ class QLoRAOutputProgram final : public Program<QLoRAOutputProgram> {
 
  private:
   bool acc_f32_;
+  bool tiled_;
 };
+
+bool UseTiledQLoRAOutput(onnxruntime::webgpu::ComputeContext& context, uint32_t rows, uint32_t columns) {
+  // Keep the 128-lane Adreno DP4A base projection free of the up epilogue.
+  // Its lanes already accumulate 16 base columns each.
+  return rows >= 128 && columns % 16 == 0 && context.AdapterInfo().vendor == std::string_view{"qualcomm"} &&
+         context.HasFeature(wgpu::FeatureName::SubgroupSizeControl) &&
+         context.AdapterInfo().subgroupMinSize <= 128 && context.AdapterInfo().subgroupMaxSize >= 128;
+}
 
 struct QLoRABaseDispatch {
   std::optional<SubgroupMatrixConfig> subgroup_matrix;
   bool dp4a;
-  bool prefer_tiled_small_m;
+  bool separate_up;
 };
 
 QLoRABaseDispatch GetQLoRABaseDispatch(onnxruntime::webgpu::ComputeContext& context, const Tensor* y,
@@ -151,9 +182,11 @@ QLoRABaseDispatch GetQLoRABaseDispatch(onnxruntime::webgpu::ComputeContext& cont
   base.dp4a = CanApplyDP4AMatrixMatMulNBits(context, accuracy_level, 32, n, k, 4, GetMaxComponents(k), m, false, y);
   // Fusing the up projection into WideTile would change the base projection's reduction order.
   const bool single_scale_weights = k == 32 && n == 1;
-  base.prefer_tiled_small_m = !base.subgroup_matrix && !base.dp4a && !single_scale_weights &&
-                              CanApplyWideTileMatMulNBits(m, k, 32, 4) &&
-                              ShouldPreferTiledSmallMOverWideTile(batch_count, m, n, is_f16);
+  const bool prefer_tiled_small_m = !base.dp4a && !single_scale_weights &&
+                                    CanApplyWideTileMatMulNBits(m, k, 32, 4) &&
+                                    ShouldPreferTiledSmallMOverWideTile(batch_count, m, n, is_f16);
+  base.separate_up = !base.subgroup_matrix &&
+                     (prefer_tiled_small_m || (base.dp4a && UseTiledQLoRAOutput(context, m, n)));
   return base;
 }
 
@@ -225,17 +258,21 @@ Status ApplyBatchedQLoRADown(onnxruntime::webgpu::ComputeContext& context,
 Status ApplyQLoRAOutput(onnxruntime::webgpu::ComputeContext& context, const Tensor* base, const Tensor* t,
                         const Tensor* b, const Tensor* scales, Tensor* y) {
   const auto size = narrow<uint32_t>(y->Shape().Size());
-  QLoRAOutputProgram program(context.EnableMatmulFp32Accumulation());
+  const auto columns = narrow<uint32_t>(b->Shape()[0]);
+  const auto rows = size / columns;
+  const bool tiled = UseTiledQLoRAOutput(context, rows, columns);
+  const int components = tiled ? 4 : 1;
+  QLoRAOutputProgram program(context.EnableMatmulFp32Accumulation(), tiled);
   program
-      .AddInputs({{base, ProgramTensorMetadataDependency::Type, ProgramInput::Flatten},
+      .AddInputs({{base, ProgramTensorMetadataDependency::Type, ProgramInput::Flatten, components},
                   {t, ProgramTensorMetadataDependency::Type, 4},
                   {b, ProgramTensorMetadataDependency::Type, 16},
                   {scales, ProgramTensorMetadataDependency::Type}})
-      .AddOutput({y, ProgramTensorMetadataDependency::Type, ProgramOutput::Flatten})
+      .AddOutput({y, ProgramTensorMetadataDependency::Type, ProgramOutput::Flatten, components})
       .AddUniformVariables(
-          {{size}, {narrow<uint32_t>(b->Shape()[0])}, {narrow<uint32_t>(y->Shape()[y->Shape().NumDimensions() - 2])}})
-      .SetWorkgroupSize(64)
-      .SetDispatchGroupSize(CeilDiv(size, 64u))
+          {{tiled ? rows : size}, {columns}, {narrow<uint32_t>(y->Shape()[y->Shape().NumDimensions() - 2])}})
+      .SetWorkgroupSize(tiled ? 128 : 64)
+      .SetDispatchGroupSize(tiled ? CeilDiv(rows, 16u) * CeilDiv(columns, 32u) : CeilDiv(size, 64u))
       .CacheHint(context.EnableMatmulFp32Accumulation());
   return context.RunProgram(program);
 }
@@ -326,7 +363,7 @@ class MatMulNBitsQLoRA final : public WebGpuKernel {
     const auto n_u32 = narrow<uint32_t>(n);
     const auto k_u32 = narrow<uint32_t>(k);
     const auto dispatch = GetQLoRABaseDispatch(context, y, batch_count, m, n_u32, k_u32, accuracy_level);
-    const bool fuse_up = m > kSmallMMaxM && !dispatch.prefer_tiled_small_m;
+    const bool fuse_up = m > kSmallMMaxM && !dispatch.separate_up;
     if (rank_a != 0 && dispatch.subgroup_matrix) {
       const auto& base = *dispatch.subgroup_matrix;
       const bool use_wave32_down = base.Is(16, 16, 16) && base.subgroupSize == 32 &&
@@ -443,7 +480,7 @@ Status ApplyMatMulNBitsQLoRAUpWithT(const Tensor* x, const Tensor* w, const Tens
   const auto rows = narrow<uint32_t>(shape.SizeToDimension(shape.NumDimensions() - 1));
   const auto dispatch = GetQLoRABaseDispatch(context, y, 1, rows, narrow<uint32_t>(n), narrow<uint32_t>(k),
                                              accuracy_level);
-  if (dispatch.prefer_tiled_small_m) {
+  if (dispatch.separate_up) {
     return ApplySeparateQLoRAUp(x, w, s, bq, bs, t, k, n, accuracy_level, context, y, &quantized_x);
   }
   return ApplyMatMulNBits(x, w, s, nullptr, nullptr, k, n, 32, accuracy_level, 4, context, y,
