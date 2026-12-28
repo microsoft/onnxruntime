@@ -11,6 +11,8 @@
 #include <utility>
 #include <vector>
 
+#include <gsl/gsl>
+
 #include "gtest/gtest.h"
 
 #include "core/providers/webgpu/webgpu_provider_options.h"
@@ -121,32 +123,7 @@ struct UniformCase {
   std::optional<float> seed;
 };
 
-TEST(WebGpuRandomTest, RandomNormalAndLike) {
-  const std::vector<NormalCase> cases = {
-      {"Normal_FP32_Vectorized_Opset7", 7, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {256, 256}, 1.0f, 10.0f, 123.0f},
-      {"Normal_FP32_Vectorized_Opset22", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {256, 256}, -2.5f, 4.0f, 456.0f},
-      {"Normal_FP16_Vectorized_Opset7", 7, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {256, 256}, 0.0f, 2.0f, 312.0f},
-      {"Normal_FP16_Vectorized_Opset22", 22, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {256, 256}, 1.5f, 3.0f, 789.0f},
-      {"Normal_FP32_UnalignedRem1", 7, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {255, 255}, 1.0f, 10.0f, 123.0f},
-      {"Normal_FP32_UnalignedRem2", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {127, 130}, -1.0f, 5.0f, 321.0f},
-      {"Normal_FP16_UnalignedRem3", 22, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {127, 129}, 0.5f, 1.5f, 654.0f},
-      // The layout transformer requires model opset >= 7; opset 7 exercises the 1-21 kernel registration.
-      {"Normal_DefaultAttrs_Opset7", 7, LikeInputType::kNone, std::nullopt, TensorProto::FLOAT, {128, 128}, 0.0f, 1.0f, std::nullopt},
-      {"Normal_ZeroScale", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {17}, 3.25f, 0.0f, 42.0f},
-      {"Normal_SmallTail1", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {1}, 0.0f, 1.0f, 11.0f},
-      {"Normal_SmallTail2", 22, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {2}, 0.0f, 1.0f, 12.0f},
-      {"Normal_SmallTail3", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {3}, 0.0f, 1.0f, 13.0f},
-      {"Normal_Scalar", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {}, -0.5f, 2.0f, 14.0f},
-      {"Normal_Empty", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {0, 4}, 0.0f, 1.0f, 15.0f},
-      {"NormalLike_InferFP32_Opset7", 7, LikeInputType::kFloat, std::nullopt, TensorProto::FLOAT, {256, 256}, 1.0f, 10.0f, 123.0f},
-      {"NormalLike_InferFP16_Opset22", 22, LikeInputType::kFloat16, std::nullopt, TensorProto::FLOAT16, {255, 255}, -0.5f, 2.0f, 312.0f},
-      {"NormalLike_Int32ToFP32", 22, LikeInputType::kInt32, TensorProto::FLOAT, TensorProto::FLOAT, {128, 129}, 2.0f, 3.0f, 99.0f},
-      {"NormalLike_Int64ToFP32_Int64Disabled", 22, LikeInputType::kInt64, TensorProto::FLOAT, TensorProto::FLOAT, {128, 128}, -1.5f, 2.5f, 101.0f},
-      {"NormalLike_Int64ToFP16_Int64Disabled", 7, LikeInputType::kInt64, TensorProto::FLOAT16, TensorProto::FLOAT16, {63, 65}, 0.25f, 1.25f, 102.0f},
-      {"NormalLike_BoolToFP32", 22, LikeInputType::kBool, TensorProto::FLOAT, TensorProto::FLOAT, {33, 31}, 0.0f, 1.0f, 103.0f},
-      {"NormalLike_Empty", 22, LikeInputType::kFloat, std::nullopt, TensorProto::FLOAT, {3, 0, 2}, 0.0f, 1.0f, 104.0f},
-  };
-
+void RunNormalCases(gsl::span<const NormalCase> cases) {
   for (const auto& tc : cases) {
     SCOPED_TRACE(tc.name);
     // Check provider availability before constructing OpTester because ~BaseTester() traps in Debug builds if unrun.
@@ -223,34 +200,7 @@ TEST(WebGpuRandomTest, RandomNormalAndLike) {
   }
 }
 
-TEST(WebGpuRandomTest, RandomUniformAndLike) {
-  const std::vector<UniformCase> cases = {
-      {"Uniform_FP32_Vectorized_Opset7", 7, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {256, 256}, 0.0f, 10.0f, 123.0f},
-      {"Uniform_FP32_Vectorized_Opset22", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {256, 256}, -8.0f, 4.0f, 456.0f},
-      {"Uniform_FP16_Vectorized_Opset7", 7, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {256, 256}, -5.0f, 5.0f, 312.0f},
-      {"Uniform_FP16_Vectorized_Opset22", 22, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {256, 256}, 0.0f, 8.0f, 789.0f},
-      {"Uniform_FP32_UnalignedRem1", 7, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {255, 255}, -3.0f, 7.0f, 123.0f},
-      {"Uniform_FP32_UnalignedRem2", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {127, 130}, 10.0f, 22.0f, 321.0f},
-      {"Uniform_FP16_UnalignedRem3", 22, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {127, 129}, -2.0f, 6.0f, 654.0f},
-      {"Uniform_DefaultAttrs_Opset7", 7, LikeInputType::kNone, std::nullopt, TensorProto::FLOAT, {128, 128}, 0.0f, 1.0f, std::nullopt},
-      {"Uniform_SmallTail3", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {3}, -1.0f, 1.0f, 13.0f},
-      {"Uniform_Scalar", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {}, 2.0f, 5.0f, 14.0f},
-      {"Uniform_Empty", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {0, 4}, 0.0f, 1.0f, 15.0f},
-      {"UniformLike_InferFP32_Opset7", 7, LikeInputType::kFloat, std::nullopt, TensorProto::FLOAT, {256, 256}, 0.0f, 10.0f, 123.0f},
-      {"UniformLike_InferFP16_Opset22", 22, LikeInputType::kFloat16, std::nullopt, TensorProto::FLOAT16, {255, 255}, -5.0f, 5.0f, 312.0f},
-      {"UniformLike_Int32ToFP32", 22, LikeInputType::kInt32, TensorProto::FLOAT, TensorProto::FLOAT, {128, 129}, -4.0f, 4.0f, 99.0f},
-      {"UniformLike_Int64ToFP32_Int64Disabled", 22, LikeInputType::kInt64, TensorProto::FLOAT, TensorProto::FLOAT, {128, 128}, -2.0f, 6.0f, 101.0f},
-      {"UniformLike_Int64ToFP16_Int64Disabled", 7, LikeInputType::kInt64, TensorProto::FLOAT16, TensorProto::FLOAT16, {63, 65}, 1.0f, 9.0f, 102.0f},
-      {"UniformLike_BoolToFP32", 22, LikeInputType::kBool, TensorProto::FLOAT, TensorProto::FLOAT, {33, 31}, 0.0f, 1.0f, 103.0f},
-      {"UniformLike_Empty", 22, LikeInputType::kFloat, std::nullopt, TensorProto::FLOAT, {2, 0}, 0.0f, 1.0f, 104.0f},
-      // Endpoint regressions ensuring scaled/rounded results never hit the excluded upper bound `high`.
-      {"Uniform_FP32_AdjacentBounds", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {4096}, 1.0f, std::nextafter(1.0f, 2.0f), 105.0f},
-      {"Uniform_FP16_UnitInterval", 22, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {256, 256}, 0.0f, 1.0f, 106.0f},
-      {"Uniform_FP16_AdjacentBounds", 22, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {4096}, 1.0f, 1.0f + 1.0f / 1024.0f, 107.0f},
-      {"Uniform_FP16_NegativeToZero", 22, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {256, 256}, -1.0f, 0.0f, 108.0f},
-      {"UniformLike_FP16_UnitInterval_Unaligned", 22, LikeInputType::kFloat16, std::nullopt, TensorProto::FLOAT16, {255, 255}, 0.0f, 1.0f, 109.0f},
-  };
-
+void RunUniformCases(gsl::span<const UniformCase> cases) {
   for (const auto& tc : cases) {
     SCOPED_TRACE(tc.name);
     // Check provider availability before constructing OpTester because ~BaseTester() traps in Debug builds if unrun.
@@ -317,6 +267,79 @@ TEST(WebGpuRandomTest, RandomUniformAndLike) {
 
     RunOnWebGpu(test, std::move(provider));
   }
+}
+
+TEST(WebGpuRandomTest, RandomNormalAndLike) {
+  const std::vector<NormalCase> cases = {
+      {"Normal_FP32_Vectorized_Opset7", 7, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {256, 256}, 1.0f, 10.0f, 123.0f},
+      {"Normal_FP32_Vectorized_Opset22", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {256, 256}, -2.5f, 4.0f, 456.0f},
+      {"Normal_FP32_UnalignedRem1", 7, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {255, 255}, 1.0f, 10.0f, 123.0f},
+      {"Normal_FP32_UnalignedRem2", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {127, 130}, -1.0f, 5.0f, 321.0f},
+      // The layout transformer requires model opset >= 7; opset 7 exercises the 1-21 kernel registration.
+      {"Normal_DefaultAttrs_Opset7", 7, LikeInputType::kNone, std::nullopt, TensorProto::FLOAT, {128, 128}, 0.0f, 1.0f, std::nullopt},
+      {"Normal_ZeroScale", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {17}, 3.25f, 0.0f, 42.0f},
+      {"Normal_SmallTail1", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {1}, 0.0f, 1.0f, 11.0f},
+      {"Normal_SmallTail3", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {3}, 0.0f, 1.0f, 13.0f},
+      {"Normal_Scalar", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {}, -0.5f, 2.0f, 14.0f},
+      {"Normal_Empty", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {0, 4}, 0.0f, 1.0f, 15.0f},
+      {"NormalLike_InferFP32_Opset7", 7, LikeInputType::kFloat, std::nullopt, TensorProto::FLOAT, {256, 256}, 1.0f, 10.0f, 123.0f},
+      {"NormalLike_Int32ToFP32", 22, LikeInputType::kInt32, TensorProto::FLOAT, TensorProto::FLOAT, {128, 129}, 2.0f, 3.0f, 99.0f},
+      {"NormalLike_Int64ToFP32_Int64Disabled", 22, LikeInputType::kInt64, TensorProto::FLOAT, TensorProto::FLOAT, {128, 128}, -1.5f, 2.5f, 101.0f},
+      {"NormalLike_BoolToFP32", 22, LikeInputType::kBool, TensorProto::FLOAT, TensorProto::FLOAT, {33, 31}, 0.0f, 1.0f, 103.0f},
+      {"NormalLike_Empty", 22, LikeInputType::kFloat, std::nullopt, TensorProto::FLOAT, {3, 0, 2}, 0.0f, 1.0f, 104.0f},
+  };
+  RunNormalCases(cases);
+}
+
+// Separate FP16 cases so non-ShaderF16 adapters that unwind on skip still run all FP32 cases above.
+TEST(WebGpuRandomTest, RandomNormalAndLikeFP16) {
+  const std::vector<NormalCase> cases = {
+      {"Normal_FP16_Vectorized_Opset7", 7, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {256, 256}, 0.0f, 2.0f, 312.0f},
+      {"Normal_FP16_Vectorized_Opset22", 22, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {256, 256}, 1.5f, 3.0f, 789.0f},
+      {"Normal_FP16_UnalignedRem3", 22, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {127, 129}, 0.5f, 1.5f, 654.0f},
+      {"Normal_SmallTail2", 22, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {2}, 0.0f, 1.0f, 12.0f},
+      {"NormalLike_InferFP16_Opset22", 22, LikeInputType::kFloat16, std::nullopt, TensorProto::FLOAT16, {255, 255}, -0.5f, 2.0f, 312.0f},
+      {"NormalLike_Int64ToFP16_Int64Disabled", 7, LikeInputType::kInt64, TensorProto::FLOAT16, TensorProto::FLOAT16, {63, 65}, 0.25f, 1.25f, 102.0f},
+  };
+  RunNormalCases(cases);
+}
+
+TEST(WebGpuRandomTest, RandomUniformAndLike) {
+  const std::vector<UniformCase> cases = {
+      {"Uniform_FP32_Vectorized_Opset7", 7, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {256, 256}, 0.0f, 10.0f, 123.0f},
+      {"Uniform_FP32_Vectorized_Opset22", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {256, 256}, -8.0f, 4.0f, 456.0f},
+      {"Uniform_FP32_UnalignedRem1", 7, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {255, 255}, -3.0f, 7.0f, 123.0f},
+      {"Uniform_FP32_UnalignedRem2", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {127, 130}, 10.0f, 22.0f, 321.0f},
+      {"Uniform_DefaultAttrs_Opset7", 7, LikeInputType::kNone, std::nullopt, TensorProto::FLOAT, {128, 128}, 0.0f, 1.0f, std::nullopt},
+      {"Uniform_SmallTail3", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {3}, -1.0f, 1.0f, 13.0f},
+      {"Uniform_Scalar", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {}, 2.0f, 5.0f, 14.0f},
+      {"Uniform_Empty", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {0, 4}, 0.0f, 1.0f, 15.0f},
+      {"UniformLike_InferFP32_Opset7", 7, LikeInputType::kFloat, std::nullopt, TensorProto::FLOAT, {256, 256}, 0.0f, 10.0f, 123.0f},
+      {"UniformLike_Int32ToFP32", 22, LikeInputType::kInt32, TensorProto::FLOAT, TensorProto::FLOAT, {128, 129}, -4.0f, 4.0f, 99.0f},
+      {"UniformLike_Int64ToFP32_Int64Disabled", 22, LikeInputType::kInt64, TensorProto::FLOAT, TensorProto::FLOAT, {128, 128}, -2.0f, 6.0f, 101.0f},
+      {"UniformLike_BoolToFP32", 22, LikeInputType::kBool, TensorProto::FLOAT, TensorProto::FLOAT, {33, 31}, 0.0f, 1.0f, 103.0f},
+      {"UniformLike_Empty", 22, LikeInputType::kFloat, std::nullopt, TensorProto::FLOAT, {2, 0}, 0.0f, 1.0f, 104.0f},
+      // Endpoint regression ensuring scaled/rounded results never hit the excluded upper bound `high`.
+      {"Uniform_FP32_AdjacentBounds", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {4096}, 1.0f, std::nextafter(1.0f, 2.0f), 105.0f},
+  };
+  RunUniformCases(cases);
+}
+
+// Separate FP16 cases so non-ShaderF16 adapters that unwind on skip still run all FP32 cases above.
+TEST(WebGpuRandomTest, RandomUniformAndLikeFP16) {
+  const std::vector<UniformCase> cases = {
+      {"Uniform_FP16_Vectorized_Opset7", 7, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {256, 256}, -5.0f, 5.0f, 312.0f},
+      {"Uniform_FP16_Vectorized_Opset22", 22, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {256, 256}, 0.0f, 8.0f, 789.0f},
+      {"Uniform_FP16_UnalignedRem3", 22, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {127, 129}, -2.0f, 6.0f, 654.0f},
+      {"UniformLike_InferFP16_Opset22", 22, LikeInputType::kFloat16, std::nullopt, TensorProto::FLOAT16, {255, 255}, -5.0f, 5.0f, 312.0f},
+      {"UniformLike_Int64ToFP16_Int64Disabled", 7, LikeInputType::kInt64, TensorProto::FLOAT16, TensorProto::FLOAT16, {63, 65}, 1.0f, 9.0f, 102.0f},
+      // Endpoint regressions ensuring scaled/rounded results never hit the excluded upper bound `high`.
+      {"Uniform_FP16_UnitInterval", 22, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {256, 256}, 0.0f, 1.0f, 106.0f},
+      {"Uniform_FP16_AdjacentBounds", 22, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {4096}, 1.0f, 1.0f + 1.0f / 1024.0f, 107.0f},
+      {"Uniform_FP16_NegativeToZero", 22, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {256, 256}, -1.0f, 0.0f, 108.0f},
+      {"UniformLike_FP16_UnitInterval_Unaligned", 22, LikeInputType::kFloat16, std::nullopt, TensorProto::FLOAT16, {255, 255}, 0.0f, 1.0f, 109.0f},
+  };
+  RunUniformCases(cases);
 }
 
 TEST(WebGpuRandomTest, SeedDeterminismVectorScalarEquivalenceAndRunProgression) {

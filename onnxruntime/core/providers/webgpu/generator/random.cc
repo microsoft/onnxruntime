@@ -155,7 +155,7 @@ ONNX_OPERATOR_KERNEL_EX(
     RandomUniformLike);
 
 Status RandomProgram::GenerateShaderCode(ShaderHelper& sh) const {
-  const auto& output = sh.AddOutput("output", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
+  const auto& output = sh.AddOutput("output", ShaderUsage::UseValueTypeAlias);
   const bool vectorized = NumberOfComponents(Outputs()[0].var_type) == 4;
 
   // WGSL lacks a 64-bit integer type, so compute the 32x32->64-bit unsigned product for
