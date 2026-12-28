@@ -23,22 +23,18 @@ class ReplaceUpsampleWithResize(Fusion):
         """Initialize."""
         super().__init__(model, "Resize", "Upsample")
 
-    def fuse(
-        self,
-        node: onnx.NodeProto,
-        input_name_to_nodes: dict[str, list[onnx.NodeProto]],
-        output_name_to_node: dict[str, onnx.NodeProto],
-    ):
-        """Replace Upsample with Resize."""
-        resize_node = onnx.helper.make_node("Resize", node.input, node.output, name=node.name)
-        resize_node.attribute.extend(node.attribute)
-
-        self.nodes_to_remove.append(node)
-        self.nodes_to_add.append(resize_node)
-
     def apply(self) -> bool:
-        """Apply."""
-        if super().apply():
-            self.model.topological_sort()
-            return True
-        return False
+        """Rename the nodes in place, in the main graph and in all nested subgraphs."""
+        updated = False
+        graphs = [self.model.graph()]
+        while graphs:
+            for node in graphs.pop().node:
+                if node.op_type == self.search_op_type and node.domain in ("", "ai.onnx"):
+                    node.op_type = self.fused_op_type
+                    updated = True
+                for attribute in node.attribute:
+                    if attribute.type == onnx.AttributeProto.GRAPH:
+                        graphs.append(attribute.g)
+                    elif attribute.type == onnx.AttributeProto.GRAPHS:
+                        graphs.extend(attribute.graphs)
+        return updated

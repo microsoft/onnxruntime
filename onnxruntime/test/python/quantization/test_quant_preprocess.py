@@ -124,6 +124,54 @@ class TestUpsample(unittest.TestCase):
                 )[0]
                 np.testing.assert_allclose(actual, expected, rtol=1e-6)
 
+    def test_upsample_conversion_in_subgraphs(self):
+        """Upsample inside the branches of an If node must be converted too."""
+        input_data = np.arange(4, dtype=np.float32).reshape(1, 1, 2, 2)
+        scales = np.array([1.0, 1.0, 2.0, 2.0], dtype=np.float32)
+        output_shape = (1, 1, 4, 4)
+
+        def make_branch(name):
+            # Both branches capture "input" and "scales" from the outer graph.
+            output = f"{name}_output"
+            node = onnx.helper.make_node("Upsample", ["input", "scales"], [output], name=name, mode="nearest")
+            value_info = onnx.helper.make_tensor_value_info(output, onnx.TensorProto.FLOAT, output_shape)
+            return onnx.helper.make_graph([node], name, [], [value_info])
+
+        graph = onnx.helper.make_graph(
+            [
+                onnx.helper.make_node(
+                    "If",
+                    ["cond"],
+                    ["output"],
+                    name="if_node",
+                    then_branch=make_branch("then_upsample"),
+                    else_branch=make_branch("else_upsample"),
+                )
+            ],
+            "if_graph",
+            [
+                onnx.helper.make_tensor_value_info("cond", onnx.TensorProto.BOOL, ()),
+                onnx.helper.make_tensor_value_info("input", onnx.TensorProto.FLOAT, input_data.shape),
+            ],
+            [onnx.helper.make_tensor_value_info("output", onnx.TensorProto.FLOAT, output_shape)],
+            initializer=[onnx.numpy_helper.from_array(scales, "scales")],
+        )
+        expected = input_data.repeat(2, axis=2).repeat(2, axis=3)
+
+        for opset in (9, 10):
+            with self.subTest(opset=opset):
+                model = onnx.helper.make_model(graph, opset_imports=[onnx.helper.make_opsetid("", opset)])
+                model.ir_version = 7
+
+                output_path = self.temp_path / f"upsample_if_{opset}.onnx"
+                quant_pre_process(model, str(output_path), skip_symbolic_shape=True)
+                onnx.checker.check_model(onnx.load(str(output_path)), full_check=True)
+
+                session = onnxruntime.InferenceSession(str(output_path), providers=["CPUExecutionProvider"])
+                for cond in (True, False):
+                    actual = session.run(None, {"cond": np.array(cond), "input": input_data})[0]
+                    np.testing.assert_allclose(actual, expected)
+
 
 class TestClip(unittest.TestCase):
     def setUp(self):
