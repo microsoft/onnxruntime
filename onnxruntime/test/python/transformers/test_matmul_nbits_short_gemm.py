@@ -13,6 +13,7 @@ import os
 import subprocess
 import sys
 import unittest
+import unittest.mock
 from pathlib import Path
 
 import numpy as np
@@ -313,6 +314,120 @@ class TestMatMulNBitsShortGemm(unittest.TestCase):
 
     def test_int8_short_gemm_disabled_fallback(self):
         self._run_int8_subprocess(disabled=True)
+
+
+def _create_chain_session(target, width, layers, provider_options):
+    """`layers` are the (bits, weights, scale bits) of square MatMulNBits nodes that follow each other directly."""
+    nodes = [helper.make_node("Cast", ["A"], ["x0"], to=TensorProto.BFLOAT16)]
+    initializers = []
+    for i, (bits, weights, scale_bits) in enumerate(layers):
+        nodes.append(
+            helper.make_node(
+                "MatMulNBits",
+                [f"x{i}", f"B{i}", f"scales{i}"],
+                [f"x{i + 1}"],
+                domain="com.microsoft",
+                N=width,
+                K=width,
+                bits=bits,
+                block_size=BLOCK_SIZE,
+            )
+        )
+        initializers += [
+            helper.make_tensor(f"B{i}", TensorProto.UINT8, list(weights.shape), weights.tobytes(), raw=True),
+            helper.make_tensor(
+                f"scales{i}", TensorProto.BFLOAT16, list(scale_bits.shape), scale_bits.tobytes(), raw=True
+            ),
+        ]
+    nodes.append(helper.make_node("Cast", [f"x{len(layers)}"], ["Y"], to=TensorProto.FLOAT))
+    graph = helper.make_graph(
+        nodes,
+        "chain",
+        [helper.make_tensor_value_info("A", TensorProto.FLOAT, ["M", width])],
+        [helper.make_tensor_value_info("Y", TensorProto.FLOAT, ["M", width])],
+        initializers,
+    )
+    model = helper.make_model(
+        graph, opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid("com.microsoft", 1)]
+    )
+    model.ir_version = 10
+    so = ort.SessionOptions()
+    so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    so.add_session_config_entry("ep.cuda.fpa_intb_gemm", "1")
+    so.add_session_config_entry("ep.cuda.fpa_intb_profile_m", "1")
+    so.add_session_config_entry(SHORT_GEMM, "1")
+    if isinstance(target, str):
+        return ort.InferenceSession(model.SerializeToString(), so, providers=[(target, provider_options)])
+    so.add_provider_for_devices([target], provider_options)
+    return ort.InferenceSession(model.SerializeToString(), so)
+
+
+def _plugin_device():
+    return next((d for d in ort.get_ep_devices() if d.ep_name == CUDA_PLUGIN_EP_NAME), None)
+
+
+def _copy_to_device(value, array):
+    if _plugin_device() is None:
+        value.update_inplace(array)
+    else:
+        ort.copy_tensors([ort.OrtValue.ortvalue_from_numpy(array)], [value], None)
+
+
+def _device_value(array):
+    device = _plugin_device()
+    if device is None:
+        return ort.OrtValue.ortvalue_from_numpy(array, "cuda", 0)
+    memory_info = device.memory_info(ort.OrtDeviceMemoryType.DEFAULT)
+    value = ort.OrtValue.ortvalue_from_shape_and_type(array.shape, array.dtype.type, memory_info=memory_info)
+    _copy_to_device(value, array)
+    return value
+
+
+def _to_numpy(value, like):
+    if _plugin_device() is None:
+        return value.numpy()
+    host = np.zeros_like(like)
+    ort.copy_tensors([value], [ort.OrtValue.ortvalue_from_numpy(host)], None)
+    return host
+
+
+class TestMatMulNBitsOverlap(unittest.TestCase):
+    def test_overlapping_projections_read_finished_activations(self):
+        # Every projection lets its successor start early. Until the producer has finished, the successor may only read
+        # its constant weights: activations read too soon would be those of the previous run.
+        target = _cuda_target()
+        if target is None or not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9:
+            self.skipTest("requires a CUDA sm_90+ device")
+        width = 2048
+        rng = np.random.default_rng(7)
+        layers = []
+        for bits, scale in ((8, 3e-4), (4, 5e-3), (4, 5e-3), (8, 3e-4), (8, 3e-4), (4, 5e-3)):
+            weights = rng.integers(0, 256, (width, width // BLOCK_SIZE, BLOCK_SIZE * bits // 8), dtype=np.uint8)
+            _, scale_bits = _bf16_values(rng.uniform(0.5 * scale, 1.5 * scale, (width, width // BLOCK_SIZE)))
+            layers.append((bits, weights, scale_bits))
+        # Alone, a projection follows a Cast, which does not let it start early.
+        single = [_create_chain_session(target, width, [layer], {}) for layer in layers]
+        for prefetch in ("0", "4"):
+            for m in (1, 8):
+                with unittest.mock.patch.dict(os.environ, {"ORT_MATMUL_NBITS_L2_PREFETCH": prefetch}):
+                    chain = _create_chain_session(target, width, layers, {})
+                    graph = _create_chain_session(target, width, layers, {"enable_cuda_graph": "1"})
+                a = np.zeros((m, width), dtype=np.float32)
+                device_a, device_y = _device_value(a), _device_value(a)
+                binding = graph.io_binding()
+                binding.bind_ortvalue_input("A", device_a)
+                binding.bind_ortvalue_output("Y", device_y)
+                for run in range(4):  # the first run captures the CUDA graph, the others replay it
+                    with self.subTest(prefetch=prefetch, m=m, run=run):
+                        a, _ = _bf16_values(rng.standard_normal((m, width)))
+                        expected = a
+                        for session in single:
+                            expected = session.run(None, {"A": expected})[0]
+                        self.assertGreater(np.abs(expected).max(), 0.1)
+                        np.testing.assert_array_equal(chain.run(None, {"A": a})[0], expected)
+                        _copy_to_device(device_a, a)
+                        graph.run_with_iobinding(binding)
+                        np.testing.assert_array_equal(_to_numpy(device_y, a), expected)
 
 
 W8A8_OPTION = "ep.cuda.matmul_nbits_w8a8_prefill"

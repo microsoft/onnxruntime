@@ -1772,10 +1772,12 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
       }
 
       if constexpr (std::is_same_v<T, BFloat16>) {
-        // The tactic profiler times a kernel alone, so it cannot see that this one overlaps its neighbors.
+        // The tactic profiler times a kernel alone, so it cannot see that this one overlaps its neighbors. Activations
+        // bound at an element offset take the path below, which stages them.
         if (programmatic_launch_ && HasConstantWeights() && tensor_core_gemv_ && nbits_ == 8 && m <= 8 &&
             n % 16 == 0 && k % 64 == 0 && k >= 2048 && !has_zero_points_ && !bias_data &&
-            FpAIntBPackingSmForKernel() == 80 && !ctx->GetUseDeterministicCompute()) {
+            FpAIntBPackingSmForKernel() == 80 && reinterpret_cast<uintptr_t>(a_data) % 16 == 0 &&
+            !ctx->GetUseDeterministicCompute()) {
           onnxruntime::llm::kernels::fpA_intB_gemv::Params params(
               a_data, nullptr, fpA_intB_weight, fpA_intB_scale_buffer_.get(), nullptr, nullptr, out_data,
               1.f, m, n, k, static_cast<int>(block_size_), cuda_kernel_type);
