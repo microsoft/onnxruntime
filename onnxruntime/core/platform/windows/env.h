@@ -14,6 +14,8 @@ limitations under the License.
 ==============================================================================*/
 // Portions Copyright (c) Microsoft Corporation
 
+#include <memory>
+
 #include "core/platform/env.h"
 #include "core/platform/windows/telemetry.h"
 #ifdef USE_1DS_TELEMETRY
@@ -22,7 +24,6 @@ limitations under the License.
 #include "core/common/inlined_containers.h"
 #include <Windows.h>
 #include <filesystem>
-#include <memory>
 
 namespace onnxruntime {
 
