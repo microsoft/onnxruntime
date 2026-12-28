@@ -469,7 +469,7 @@ class NVAWQWeightOnlyQuantConfig(WeightOnlyQuantConfig):
             raise ValueError(f'dataset "{dataset_name}" not supported')
 
         dataset2 = dataset2[column][:calib_size]
-        batch_encoded = tokenizer.batch_encode_plus(
+        batch_encoded = tokenizer(
             dataset2, return_tensors="pt", padding=True, truncation=True, max_length=block_size
         )
         batch_encoded = batch_encoded.to(device)
