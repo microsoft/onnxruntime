@@ -159,4 +159,30 @@ TEST(MoeGemmProfilerTest, ReserveFailureFallsBackWithoutGrowingArena) {
   arena->Free(held);
 }
 
+// The NVFP4 kernels read one block scale per 16 values of the weights and of the activations, and FC1 has the outputs of
+// both halves of a gated activation. A read past a buffer that is too small need not fault, so this checks the sizes.
+TEST(MoeGemmProfilerTest, Nvfp4BlockScalesCoverTheirTensors) {
+  using llm::kernels::cutlass_kernels::GemmProfilerBackend;
+  const int sm = llm::common::getSMVersion();
+  if (sm < 80) {
+    GTEST_SKIP() << "MoE GEMM requires SM80 or later";
+  }
+  constexpr int kExperts = 4;
+  constexpr int64_t kHiddenSize = 2048;
+  constexpr int64_t kInterSize = 512;
+  constexpr int kRows = 64;
+  Runner runner(sm, ActivationType::Swiglu, /*normalize_routing_weights=*/true, /*use_sparse_mixer=*/false);
+  for (const auto gemm : {GemmProfilerBackend::GemmToProfile::GEMM_1, GemmProfilerBackend::GemmToProfile::GEMM_2}) {
+    GemmProfilerBackend backend;
+    backend.init(runner, gemm, llm::nvinfer::DataType::kFP4, llm::nvinfer::DataType::kFP4,
+                 llm::nvinfer::DataType::kBF16, kExperts, kTopK, kHiddenSize, kInterSize, /*group_size=*/-1,
+                 ActivationType::Swiglu, /*bias=*/false, /*need_weights=*/true, MOEParallelismConfig{});
+    backend.mSM = 120;  // the sizes do not depend on the device
+    const auto workspaces = backend.getProfilerWorkspaces(kRows, /*is_tma_ws=*/false);
+    EXPECT_GE(workspaces.at("quant_2").first, static_cast<size_t>(kExperts * 2 * kInterSize * kHiddenSize / 16));
+    EXPECT_GE(workspaces.at("quant_5").first, static_cast<size_t>(kExperts * kHiddenSize * kInterSize / 16));
+    EXPECT_GE(workspaces.at("fp4_act_scale_flat").first, static_cast<size_t>(kRows * kTopK * kHiddenSize / 16));
+  }
+}
+
 }  // namespace onnxruntime::test
